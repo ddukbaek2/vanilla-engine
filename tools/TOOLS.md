@@ -1,0 +1,78 @@
+# 도구
+
+## apidoc
+엔진 API 문서 자료(JSON)를 뽑는 도구. (워크스페이스 크레이트 vanilla-engine-apidoc, syn 과 serde_json 만 씀, vanilla.js 의 tools/apidoc.cjs 와 같은 자료 꼴)
+```bash
+cargo run -p vanilla-engine-apidoc -- <판> [--date YYYY-MM-DD] [--counterpart <vanilla.js 의 docs/api/<판>.json>]
+cargo run -p vanilla-engine-apidoc -- <판> --check
+cargo run -p vanilla-engine-apidoc -- <판> --missing [--only <경로 앞>] [--exclude <경로 앞>]
+cargo run -p vanilla-engine-apidoc -- <판> --gaps [--only <경로 앞>] [--exclude <경로 앞>]
+```
+- 첫 줄: src/lib.rs 에서 pub mod 와 pub use 로 밖에서 닿는 공개 API(구조체, 트레이트, 꼴 별칭, 열거, 함수, 상수, 내보낸 매크로, 다시 내보낸 반사 매크로)를 읽어 docs/api/<판>.json 을 쓴다. pub(crate) 와 닿지 않는 모듈의 것은 뺀다. (닿지 않는 모듈의 것도 pub use 로 내보냈으면 넣는다) pub mod 사슬로 닿는 묶음 모듈(아래 모듈을 둔 모듈, vanilla::ui, vanilla::graphics3d::toon 같은)은 아이템이 없어도 모듈 설명이나 예제가 있으면 모듈로 둔다. (크레이트 뿌리는 두지 않는다)
+- 초안 모듈(이름이 experimental 이거나 experimental/ 로 시작하는 것, vanilla::experimental 아래)은 자료와 짝 표에 넣지 않는다. 밖에서 닿지 않는 모듈의 아이템을 초안 모듈에서만 다시 내보냈으면(platform/audio/pannermath 를 experimental::spatialaudio 로만 내보낸 것 같은) 그 아이템도 초안이다. 초안을 가리키는 counterpart 와 짝 표 항목도 뺀다. 코드 품질은 그대로 본다: --check 는 자료 파일과 따로 초안 모듈을 메모리에서 지어 꼴과 빈 칸을 보고("초안 모듈(자료에 넣지 않음)" 줄), --gaps, --missing, doctest 는 초안도 본다. 초안 예제에는 그림 표시를 달지 않는다. (달면 --check 가 자료에 없는 그림으로 알린다)
+- 자료 꼴은 vanilla.js 와 같다. { engine, version, date, modules: [ { name, summary, examples, classes, functions, enums } ] } 이고 설명 칸은 모두 { ko, en } 이다. 러스트 판에서 더한 것:
+  - 클래스 자리에 struct, trait, 꼴 별칭(type)을 두고 kind 칸으로 가른다. 꼴 별칭은 signature 칸에 정의를 둔다. traits 는 구현한 트레이트(derive 포함, 트레이트는 상위 트레이트)다. extends 는 없다.
+  - 멤버 kind: self 를 받는 함수는 method, 받지 않는 연관 함수는 static, 그 가운데 new 는 constructor, 연관 상수는 static, 공개 필드는 field. 모듈 함수는 원본처럼 method, 모듈 상수와 static 은 field.
+  - 열거에 impl 블록의 공개 함수가 있으면 members 칸에 둔다. 값의 value 는 적은 판별 값이나 품은 꼴(Number(f32) 같은)이고 없으면 칸이 없다.
+  - counterpart 는 클래스, 열거, 멤버, 함수에 붙는다. { engine: "vanilla.js", module, class, name } (없는 칸은 뺀다)
+  - source 는 클래스와 열거에도 붙는다.
+- 설명은 rustdoc 문서 주석에서 읽는다. 첫 절이 설명, `# 인자` 의 `` - `이름`: 설명 `` 이 인자 설명, `# 돌려줌` 이 돌려줌 설명, `# 예제` 의 코드 칸이 예제(바로 앞 한 줄 글이 제목, rustdoc 이 숨기는 `# ` 줄은 뺀다)다. 코드 칸 바로 뒤 줄의 `<!-- image: <파일 이름> -->` 은 그 예제의 그림이다. (아래 '예제와 가이드 그림') 문서 주석이 없으면 `//====` 머리 주석 글을 설명으로 쓴다. 꼴은 ARCHITECTURE.md 8장 '코드 꼴'의 문서 주석.
+- ko 는 문서 주석 원문(긴 줄표와 가운뎃점만 쉼표로 바꿈)이고 마크다운 그대로다. en 은 docs/api/translation.en.json(ko 원문 → en) 표에서 가져온다. 표에 없는 ko 는 en 을 빈 글로 두고 몇 개인지 알린다. 한글이 없는 글은 그대로 en 이 된다.
+- since 는 v0.3.2 태그(러스트 판 첫 release)의 소스에서 같은 타입에 같은 이름의 멤버(모듈 함수는 같은 이름)가 있으면 "0.3.2", 없으면 그 판이다. 이름은 밑줄과 대소문자를 빼고 비교한다. (0.3.2 의 이름은 camelCase 였다)
+- date 는 --date, UPDATE.md 의 "# <판> (YYYY-MM-DD)", 이미 있는 자료의 날짜, 오늘(한국 시각) 차례로 정한다.
+- counterpart 는 docs/api/counterpart.<판>.json 의 짝이다. --counterpart 에 vanilla.js 의 자료를 주면 이름으로 짝을 찾아 그 표를 다시 쓴다. (클래스와 열거는 같은 이름, 이름 끝 Base 를 뗀 이름의 멤버도 본다. 멤버는 snake_case 를 camelCase 로, 밑줄과 대소문자를 뺀 이름, get_ / set_ / is_ / has_ 를 뗀 속성과 필드, new 와 constructor. 모듈 함수는 같은 마지막 경로 조각의 모듈을 먼저 고른다) 표는 { engine, counterpartEngine, version, items: [ { "vanilla-engine": { module, class, name }, "vanilla.js": { module, class, name } } ] } 이고, vanilla.js 쪽 자료가 러스트 짝을 채울 때도 쓴다.
+- --missing: 표에 없는 ko 글 목록을 JSON 배열로 낸다. 옮긴 것을 translation.en.json 에 더하고 첫 줄을 다시 돌려 en 빈 칸을 0 으로 만든다.
+- 첫 줄은 가이드 doctest 장 목록 tools/apidoc/src/guide.rs 도 다시 쓴다.
+- --check: docs/api/<판>.json 의 꼴(설명 칸이 { ko, en } 인지, kind, since, 예제 칸, 예제 코드에 한글, 예제 그림)을 검사하고 모듈, 클래스(종류별), 멤버(종류별), 인자, 함수, 열거 수와 짝 수, ko 빈 칸(갈래별), en 빈 칸, 예제 수, since 분포를 찍는다. 필드와 상수의 returns 는 꼴만 담는 칸이라 설명이 비어도 세지 않는다. 가이드는 ko 와 en 의 파일 이름과 코드 칸이 같은지, rust 코드 칸과 en 본문에 한글이 없는지, 업데이트 문서가 있는지, 가이드 doctest 장 목록이 장 파일과 맞는지, 자료와 문서에 긴 줄표나 가운뎃점이 없는지 본다. 그림은 아래 '예제와 가이드 그림'. 오류가 있으면 끝 코드가 1 이다.
+- --gaps: 소스에서 문서가 빈 곳을 파일마다 찍는다. 공개 API 의 빈 설명(모듈 요약, 클래스 요약, 멤버, 인자, 돌려줌, 열거와 그 값), 없는 인자를 적은 곳, 예제 없는 구조체와 트레이트, 제 예제도 클래스 예제도 없는 모듈(아이템이 없는 묶음 모듈은 빼고), src 의 모든 함수 가운데 문서 주석도 머리 주석도 없는 것. 줄 번호는 이름:줄 로 찍는다.
+- --only, --exclude: --missing, --gaps 가 볼 소스를 저장소 기준 경로의 앞부분으로 거른다. (src/ui/, src/base/rect.rs 처럼, 여러 번 줄 수 있다)
+
+### 예제와 가이드 그림
+- 그림은 docs/guide/<판>/images/<파일 이름> 에 둔다. 가이드 ko, en 과 API 예제가 같이 쓴다. 파일 이름은 영문 소문자, 숫자, 점, 밑줄, 하이픈에 .webp, .png, .jpg, .gif 다. (blend-modes.webp 같은) 가로 1600px 이하, 한 장 500KB 안쪽, 되도록 webp. (vanilla.js 와 같은 꼴, 웹 도구 그림은 두 저장소가 같은 파일을 쓴다)
+- API 예제: `# 예제` 의 코드 칸을 닫는 줄 바로 뒤에 `<!-- image: <파일 이름> -->` 한 줄을 둔다. HTML 주석이라 rustdoc 페이지에 보이지 않고 경고도 없다. 자료의 그 예제에 `"image": "<파일 이름>"`(파일 이름만) 칸이 붙는다. 대체 글은 사이트가 예제 제목(en)을 쓴다.
+  ```text
+  /// # 예제
+  /// 더하기 섞기로 빛 겹치기
+  /// ```rust,no_run
+  /// ...
+  /// ```
+  /// <!-- image: blend-modes.webp -->
+  ```
+- 가이드: 본문에 `![설명](../images/<파일 이름>)`. md 파일 옆 폴더 기준 경로라 GitHub 에서도 보인다. ko 와 en 은 같은 그림을 같은 차례로 쓴다.
+- 자료를 쓸 때 코드 칸 바로 뒤가 아닌 그림 표시(예제 절 밖, 제목 글 뒤, 한 예제에 둘)는 그림을 붙이지 못해 이름을 알리고 끝 코드가 1 이다.
+- --check 는 예제 그림과 가이드 그림의 파일 이름 꼴과 파일이 있는지, src 와 macros/src 의 그림 표시가 모두 자료에 들었는지, 가이드 ko 와 en 의 그림이 같은지 보고, 그림 수와 아무도 쓰지 않는 그림 파일 수를 찍는다.
+
+### 예제 검사
+- API 예제는 문서 주석의 코드 칸이라 `cargo test --doc` 이 엔진에 대고 컴파일하고 돌린다. 창이나 GL 이 있어야 하면 `rust,no_run` 으로 컴파일만 한다.
+- 가이드(docs/guide/<판>/ko/*.md)의 rust 코드 칸은 이 크레이트의 라이브러리 자리(tools/apidoc/src/lib.rs)가 doctest 로 검사한다. 장 목록 tools/apidoc/src/guide.rs 는 첫 줄(자료 쓰기)이 장 파일마다 include_str 문서 속성으로 다시 쓰고 --check 가 맞는지 본다. (빌드 스크립트로 짓지 않는 것은 여러 작업 사본이 빌드 폴더를 같이 쓰면 빌드 스크립트 결과가 다른 사본의 것으로 덮여서다) `cargo test --doc -p vanilla-engine-apidoc` (장 하나는 `-- Guide08Drawing` 처럼 파일 이름을 이은 이름으로 거른다) en 가이드의 코드 칸은 ko 와 같아야 한다. (--check)
+- 가이드(docs/guide/<판>/ko, en)와 업데이트(docs/update/<판>.ko.md, .en.md)는 손으로 옮긴다. 업데이트 ko 는 UPDATE.md 의 그 판 절이다.
+
+## CI (플랫폼 확인)
+GitHub Actions 의 `.github/workflows/platforms.yml` 은 손으로만 돈다(workflow_dispatch). 고친 것은 먼저 로컬(맥 본디, 로제타 x86_64, 도커 리눅스, 윈도우는 교차 컴파일 검사)에서 확인하고, 문제가 없을 때 윈도우, 리눅스 마지막 확인으로 한 번 돌린다. CI 로 문제를 찾거나 고치며 되풀이해 돌리지 않는다. 맥은 로컬 기계로 확인하므로 맥 러너는 쓰지 않는다.
+- 데스크탑 둘: 윈도우 서버(windows-latest), 우분투(ubuntu-latest, X11 은 Xvfb, 웨이랜드는 weston headless). 원본 vanilla.js 의 같은 이름 갈래(없으면 dev)를 옆에 받는다. (예제 애셋과 견줄 페이지)
+  - `cargo test --workspace`, `cargo build --examples`, 데스크탑 플랫폼 시험(`cargo test --test desktopplatform -- --ignored`, 같은 기계의 크롬이 찍은 `tests/assets/systemfont/chromemeasure.cjs` 값과 견준다)
+  - 예제 찍기: GPU 가 없어 메사 llvmpipe 소프트웨어 GL 로 그린다. (리눅스는 Xvfb 의 GLX 와 웨이랜드 EGL, 윈도우는 llvmpipe 만 든 메사 opengl32.dll 을 예제 실행 파일 옆에 둔다)
+  - 소리: 가상 장치(LABSN/sound-ci-helpers: 리눅스 PulseAudio, 윈도우 VB-CABLE)로 audiotone 을 돌리고, `tests/assets/*/chrome*.cjs` 로 그 기계의 크롬 기대값을 다시 찍어 `cargo test --lib matches_chrome` 으로 견준다.
+  - 원본 예제 견주기: 원본 예제 페이지를 헤드리스 크롬(WebGL 은 SwiftShader)으로 찍어 러스트 예제 그림과 화소 차이를 낸다.
+  - 리눅스 라이브러리 시험이 신호로 죽으면 gdb 로 다시 돌려 죽은 스레드(시험 이름)와 백트레이스를 남긴다.
+  - 결과(그림, 로그, 크롬 값)는 `platforms-<이름표>` 아티팩트로 올린다.
+- 웹: `cargo build --target wasm32-unknown-unknown --examples`
+- `.github/scripts/captureexamples.cjs <저장 폴더> <이름표> [예제,...]`: 빌드한 `target/debug/examples` 를 찍기 모드(VANILLA_CAPTURE_PATH, VANILLA_CAPTURE_FRAMES, VANILLA_CAPTURE_EXIT)로 돌려 그림과 로그, `<이름표>_capture.json` 을 남긴다. 원본과 같은 장면의 예제는 원본 쿼리와 같은 값의 환경 변수를 준다. (PHYSICS2D_PRESTEP 같은) VANILLA_CI_CAPTURE_TIMEOUT 은 예제마다의 제한 시간 상한(초)이다.
+- `.github/scripts/chromecompare.cjs <vanilla.js 폴더> <그림 폴더> <이름표>`: 원본 예제 다섯(toonstyle, toonmaterial, skeleton2d, physics2d, tilemapshowcase)을 같은 크기와 기기 배율로 찍어 RGB 평균 절대 차이(0 ~ 1), 가장 큰 차이, 2 와 16 을 넘는 화소 몫, 차이 그림(4 배)을 남긴다. puppeteer-core 와 pngjs 를 NODE_PATH 로 준다.
+
+## licenses
+제3자 라이선스 고지 모음 THIRD_PARTY_LICENSES.md 를 짓는 도구. (워크스페이스 크레이트 vanilla-engine-licenses, serde_json 만 씀, cargo-about 같은 바깥 도구 없이 cargo metadata 와 각 크레이트의 라이선스 파일을 읽는다)
+```bash
+cargo run -p vanilla-engine-licenses                                   # 이 저장소의 THIRD_PARTY_LICENSES.md 쓰기
+cargo run -p vanilla-engine-licenses -- --check                        # 파일이 지금 의존과 같은지 (다르면 끝 코드 1)
+cargo run -p vanilla-engine-licenses -- --manifest-path <Cargo.toml> --out <파일> [--all-features]   # 그 패키지(게임)의 의존을 모은 파일
+```
+- 대상: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, x86_64-apple-darwin, aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, wasm32-unknown-unknown 마다 `cargo metadata --filter-platform` 을 읽어 합친다. 뿌리 패키지(가상 워크스페이스면 기본 멤버)에서 일반 의존과 빌드 의존으로 닿는 크레이트를 모으고, 개발 의존과 뿌리 워크스페이스의 멤버는 뺀다.
+- 라이선스 파일: 크레이트 폴더 뿌리의 LICENSE, LICENCE, COPYING, COPYRIGHT, NOTICE, UNLICENSE 가 든 이름의 파일, LICENSES 폴더, Cargo.toml 의 license-file. 갈래는 파일 이름(LICENSE-MIT, LICENSE-APACHE 같은)으로, 이름에 없으면 글의 표준 문구로 읽는다.
+- 라이선스 식: SPDX 식을 읽어 OR 는 하나를 고른다. 크레이트에 그 전문 파일이 있는 것을 먼저, 그 가운데 표기 의무가 가벼운 차례(CC0-1.0, Unlicense, 0BSD, MIT-0, MIT, ISC, BSD-2-Clause, BSD-3-Clause, Zlib, BSL-1.0, Apache-2.0, Unicode, CDLA-Permissive-2.0, MPL-2.0, 그 밖, GPL 계열)로 고른다. AND 는 모두, WITH 는 예외 이름을 함께 적는다. 옛 꼴의 `MIT/Apache-2.0` 은 OR 다.
+- 싣는 것: 고른 라이선스의 전문 파일, NOTICE 와 COPYRIGHT 파일(늘). 갈래를 읽지 못한 파일은 OR 가 없는 식이거나 고른 라이선스의 전문을 못 찾았을 때 싣는다. 같은 글은 한 번만 싣고 크레이트마다 T 번호로 가리킨다. 저작권 줄은 실은 파일에서 읽고, 없으면 Cargo.toml 의 authors 를 적는다.
+- 크레이트에 고른 라이선스의 파일이 없으면 SPDX 표준 전문(tools/licenses/texts 의 MIT, Apache-2.0, BSL-1.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib)을 싣고, 틀이 있는 라이선스는 authors 로 지은 저작권 줄을 붙이고 그렇게 했다고 적는다. 표준 전문도 없으면 알림을 찍는다.
+- MPL-2.0, GPL 계열처럼 실행 파일로 내도 소스를 받을 곳을 알려야 하는 라이선스는 crates.io 판 주소와 저장소를 적는다. (MPL-2.0 3.2 절 (a))
+- 표기 의무가 없는 라이선스(CC0-1.0, Unlicense, 0BSD, MIT-0)로 쓰는 크레이트는 끝 절에 한 줄씩만 둔다.
+- 실린 자료 절: 크레이트가 아닌 제3자 자료(소스에 옮겨 온 셈, 자료 파일)는 THIRD_PARTY_LICENSES.md 의 두 표시 줄(`<!-- vanilla-engine-licenses: bundled materials begin -->`, `end -->`) 사이에 손으로 쓴다. 다시 지을 때 그 사이는 그대로 남는다. (짓는 파일이 .md 면 그 파일에서, 아니면 워크스페이스 뿌리의 THIRD_PARTY_LICENSES.md 에서 읽는다) 의존 크레이트 폴더의 THIRD_PARTY_LICENSES.md 에 그 절이 있으면(게임이 쓰는 vanilla-engine 같은) "Materials bundled in <크레이트> <판>" 아래 싣는다.
+- 개인 경로(~/.cargo 같은)와 시각은 쓰지 않는다. 의존이 같으면 같은 파일이 나와 --check 로 견줄 수 있다.

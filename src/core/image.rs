@@ -1,45 +1,238 @@
 //==============================================================================
-// 이미지. (원본 HTMLImageElement / ImageAsset 자리)
-// - 픽셀은 프리멀티플라이드 알파 RGBA 로 들고 있다. (원본은 텍스처에 올릴 때 UNPACK_PREMULTIPLY_ALPHA 로 같은 일을 한다)
-// - Rc 로 나눠 쓰고, GPU 텍스처는 Graphic 의 ImageTextureCache 가 처음 그릴 때 만든다.
+//! 이미지. (원본 HTMLImageElement / ImageAsset 자리)
+//! - 형식: 원본은 브라우저가 푸는 형식을 모두 받는다. 데스크탑은 image 크레이트로 PNG, JPEG, WebP, GIF(첫 장), BMP, ICO, resvg 로 SVG,
+//!   HEIF 상자는 엔진이 읽고 AV1 은 rav1d 로 풀어 AVIF 를 받는다. (core/avifimage.rs)
+//!   웹은 원본처럼 그림을 늘 브라우저(HTMLImageElement)가 푼다. 애셋을 받을 때(ImageAsset, AssetLoader)와 ImageAsset::load_from_bytes 때 풀어 손잡이에 둔다.
+//!   (platform/web.rs, AVIF 와 애니메이션 PNG 의 첫 장 포함) 웹의 이 길에는 image 크레이트와 엔진 JPEG 해독기를 싣지 않는다.
+//!   그래서 웹의 load_from_memory 와 load_from_memory_with_mime_type 은 바이트를 그 자리에서 풀지 않고 Err 를 돌려준다. (원본에도 그림 바이트를 그 자리에서 푸는 길이 없다)
+//! - 형(MIME)을 아는 바이트(data: 주소)는 load_from_memory_with_mime_type 으로 푼다. 브라우저처럼 형이 image/svg+xml 일 때만 SVG 이고, 그 밖은 내용으로 가린다.
+//!   형을 모르는 바이트(파일)는 load_from_memory 가 내용으로 SVG 까지 가린다. (데스크탑에는 응답의 형이 없다)
+//! - sniff_image_mime_type: WHATWG MIME 스니핑의 그림 표(ICO, CUR, BMP, GIF, WebP, PNG, JPEG)에 AVIF 를 더해 내용으로 형을 고른다. (데스크탑 Material 이 응답의 형 대신 쓴다)
+//! - 색 프로필: 크롬처럼 그림에 박힌 색 공간(PNG 의 cICP, iCCP, gAMA 와 cHRM, JPEG 의 APP2 ICC, WebP 의 ICCP, AVIF 의 colr)을 sRGB 로 바꾼다. (core/colorprofile.rs)
+//!   원본은 WebGL texImage2D 때 브라우저가 바꾼다. 3D 재질(graphics3d/material.rs)은 원본의 createImageBitmap(colorSpaceConversion "none")처럼 바꾸지 않는다.
+//! - 픽셀은 프리멀티플라이드 알파 RGBA 로 들고 있다. (원본은 텍스처에 올릴 때 UNPACK_PREMULTIPLY_ALPHA 로 같은 일을 한다)
+//! - Rc 로 나눠 쓰고, GPU 텍스처는 Graphic 의 ImageTextureCache 가 처음 그릴 때 만든다.
+//! - GPU 에 올린 뒤에는 CPU 픽셀을 놓아 메모리를 돌려준다. (원본은 브라우저가 HTMLImageElement 를 들고 있다)
+//!   픽셀을 다시 읽어야 하는 그림은 set_pixels_retained(true) 로 남긴다. (ShadowImage 는 그림을 받을 때 스스로 남기고, 이미 놓였으면 텍스처에서 되읽는다)
+//!   그림은 올린 텍스처를 기억해, Canvas2D 처럼 Graphic 이 없는 곳도 놓인 픽셀을 텍스처에서 되읽는다. (imagetexturecache::restore_image_pixels_from_texture)
+//!   이 엔진은 GL 컨텍스트를 잃었다 되살리는 길이 없어서 놓은 픽셀로 텍스처를 다시 올릴 일은 없다.
 //==============================================================================
 use crate::base::identifier;
+use crate::core::graphic::GlTexture;
+use std::cell::{Cell, Ref, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
+//==============================================================================
+/// 이미지. (프리멀티플라이드 알파 RGBA 픽셀과 크기, `Rc<Image>` 로 나눠 쓴다)
+/// - GPU 텍스처는 Graphic 이 처음 그릴 때 올리고, 올린 뒤에는 CPU 픽셀을 놓는다. (set_pixels_retained(true) 면 남긴다)
+///
+/// # 예제
+/// 파일에서 읽기
+/// ```rust
+/// use std::path::Path;
+/// use vanilla::Image;
+///
+/// let image = Image::load(Path::new("examples/assets/atlas/icons.png")).unwrap();
+/// assert_eq!((image.get_width(), image.get_height()), (128, 128));
+/// assert!(image.has_pixels());
+/// assert_eq!(image.get_pixels().len(), 128 * 128 * 4);
+/// ```
+///
+/// 코드로 만든 픽셀은 알파를 곱해 든다
+/// ```rust
+/// use vanilla::Image;
+///
+/// let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 255, 255, 255, 128]);
+/// assert_eq!(&image.get_pixels()[0..4], &[255, 0, 0, 255]);
+/// assert_eq!(&image.get_pixels()[4..8], &[128, 128, 128, 128]);
+/// assert_ne!(image.get_instance_id(), Image::create_from_pixels(1, 1, vec![0, 0, 0, 0]).get_instance_id());
+/// ```
+//==============================================================================
 pub struct Image {
-	instanceId: u64,
+	instance_id: u64,
 	width: u32,
 	height: u32,
-	pixels: Vec<u8>,
+	/// 프리멀티플라이드 RGBA. (GPU 에 올린 뒤 놓았으면 비어 있다)
+	pixels: RefCell<Vec<u8>>,
+	/// GPU 에 올린 뒤에도 CPU 픽셀을 남길지.
+	is_pixels_retained: Cell<bool>,
+	/// GPU 에 올린 텍스처. (놓은 픽셀을 되읽을 때 쓴다, 올리기 전에는 None)
+	uploaded_texture: Cell<Option<GlTexture>>,
 }
 
 impl Image {
 	//==============================================================================
-	// 파일에서 읽기. (PNG)
+	/// 파일에서 읽기. (load_from_memory 의 형식, 데스크탑은 읽은 파일을 리소스 사용량에 적는다)
+	///
+	/// # 인자
+	/// - `path`: 읽을 그림 파일 경로.
+	///
+	/// # 돌려줌
+	/// 읽어 푼 그림. 파일을 읽지 못하거나 풀지 못하면 그 까닭을 담은 Err.
 	//==============================================================================
 	pub fn load(path: &Path) -> Result<Rc<Image>, String> {
 		let bytes = std::fs::read(path).map_err(|error| format!("이미지 읽기 실패 ({}): {}", path.display(), error))?;
-		Image::loadFromMemory(&bytes)
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			crate::base::platform::record_loaded_file(&path.to_string_lossy(), bytes.len() as u64);
+		}
+		Image::load_from_memory(&bytes)
 	}
 
 	//==============================================================================
-	// 메모리에서 읽기. (PNG)
+	/// 메모리에서 읽기. (데스크탑, PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO, SVG, AVIF)
+	/// - 웹은 원본처럼 브라우저가 비동기로 푼다. (ImageAsset::load, ImageAsset::load_from_bytes, AssetLoader 가 풀어 손잡이에 둔다) 웹에서 여기를 부르면 Err 다.
+	///
+	/// # 인자
+	/// - `bytes`: 그림 파일의 바이트.
+	///
+	/// # 돌려줌
+	/// 푼 그림. 형식을 모르거나 풀지 못하면 그 까닭을 담은 Err.
+	///
+	/// # 예제
+	/// 파일 바이트로 풀기
+	/// ```rust
+	/// use vanilla::Image;
+	///
+	/// let bytes = std::fs::read("examples/assets/atlas/icons.png").unwrap();
+	/// let image = Image::load_from_memory(&bytes).unwrap();
+	/// assert_eq!(image.get_width(), 128);
+	/// assert!(Image::load_from_memory(b"not an image").is_err());
+	/// ```
 	//==============================================================================
-	pub fn loadFromMemory(bytes: &[u8]) -> Result<Rc<Image>, String> {
-		let dynamicImage = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
-		let rgbaImage = dynamicImage.to_rgba8();
-		let width = rgbaImage.width();
-		let height = rgbaImage.height();
-		let straightPixels = rgbaImage.into_raw();
-		Ok(Image::createFromPixels(width, height, straightPixels))
+	pub fn load_from_memory(bytes: &[u8]) -> Result<Rc<Image>, String> {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			if is_svg_bytes(bytes) {
+				return decode_svg(bytes);
+			}
+		}
+		Image::load_raster_from_memory(bytes)
 	}
 
 	//==============================================================================
-	// 스트레이트 알파 RGBA 픽셀로 생성. (코드로 만든 그림)
+	/// 형을 아는 바이트 읽기. (브라우저처럼 형이 image/svg+xml 이면 SVG, 그 밖은 내용으로 가린 래스터. data: 주소의 그림)
+	/// - 웹은 원본처럼 브라우저가 비동기로 푼다. (여기서는 Err, load_from_memory 와 같다)
+	///
+	/// # 인자
+	/// - `bytes`: 그림의 바이트.
+	/// - `mime_type`: 그림의 형. ("image/png" 처럼, ; 뒤의 매개 변수와 대소문자는 보지 않는다)
+	///
+	/// # 돌려줌
+	/// 푼 그림. 풀지 못하면 그 까닭을 담은 Err. (형이 image/svg+xml 이 아니면 형을 보지 않고 내용으로 가린다)
 	//==============================================================================
-	pub fn createFromPixels(width: u32, height: u32, straightPixels: Vec<u8>) -> Rc<Image> {
-		let mut pixels = straightPixels;
+	pub fn load_from_memory_with_mime_type(bytes: &[u8], mime_type: &str) -> Result<Rc<Image>, String> {
+		let mime_essence = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+		if mime_essence == "image/svg+xml" {
+			#[cfg(not(target_arch = "wasm32"))]
+			{
+				return decode_svg(bytes);
+			}
+			#[cfg(target_arch = "wasm32")]
+			{
+				return Err(String::from("웹의 SVG 는 브라우저가 푼다."));
+			}
+		}
+		Image::load_raster_from_memory(bytes)
+	}
+
+	//==============================================================================
+	/// 래스터 그림 읽기. (웹, 브라우저가 풀므로 그 자리에서는 풀지 않는다)
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	fn load_raster_from_memory(_bytes: &[u8]) -> Result<Rc<Image>, String> {
+		Err(String::from("브라우저가 풀지 못한 그림이다. (웹은 그림을 브라우저가 풀고 바이트를 그 자리에서 풀지 않는다, ImageAsset 이나 AssetLoader 로 읽는다)"))
+	}
+
+	//==============================================================================
+	/// 래스터 그림 읽기. (데스크탑 AVIF 와 엔진 JPEG 해독기, image 크레이트의 형식, 내용으로 가린다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	fn load_raster_from_memory(bytes: &[u8]) -> Result<Rc<Image>, String> {
+		if is_avif_bytes(bytes) {
+			return crate::core::avifimage::decode_avif(bytes);
+		}
+		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
+			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
+			let pixels = match read_embedded_color_profile(bytes) {
+				Some(color_profile) if color_profile.needs_conversion() => color_profile.convert_to_srgb_premultiplied(&decoded.pixels),
+				_ => decoded.pixels,
+			};
+			// JPEG 은 늘 불투명이라 곧은 알파와 곱한 알파가 같다.
+			let (width, height, pixels) = crate::core::jpegimage::apply_orientation(decoded.width, decoded.height, pixels, decoded.orientation);
+			return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
+		}
+		let dynamic_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
+		let rgba_image = dynamic_image.to_rgba8();
+		let width = rgba_image.width();
+		let height = rgba_image.height();
+		let straight_pixels = rgba_image.into_raw();
+		if let Some(color_profile) = read_embedded_color_profile(bytes) {
+			if color_profile.needs_conversion() {
+				return Ok(Image::create_from_premultiplied_pixels(width, height, color_profile.convert_to_srgb_premultiplied(&straight_pixels)));
+			}
+		}
+		Ok(Image::create_from_pixels(width, height, straight_pixels))
+	}
+
+	//==============================================================================
+	/// 래스터 그림을 곧은 알파 RGBA 로 풀기. (마우스 포인터 그림처럼 알파를 곱하지 않은 픽셀이 필요한 곳, JPEG 은 엔진 해독기, 그 밖은 image 크레이트)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn decode_straight_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
+			let image = Image::load_raster_from_memory(bytes)?;
+			let pixels = image.pixels.borrow().clone();
+			return Ok((image.width, image.height, pixels));
+		}
+		let rgba_image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
+		Ok((rgba_image.width(), rgba_image.height(), rgba_image.into_raw()))
+	}
+
+	//==============================================================================
+	/// 프리멀티플라이드 RGBA 픽셀로 생성. (SVG 를 그린 판처럼 이미 알파를 곱한 픽셀)
+	///
+	/// # 인자
+	/// - `width`: 폭. (픽셀)
+	/// - `height`: 높이. (픽셀)
+	/// - `pixels`: 알파를 곱한 RGBA 바이트. (줄마다 왼쪽에서 오른쪽으로, `width * height * 4` 개)
+	///
+	/// # 패닉
+	/// `pixels` 길이가 `width * height * 4` 가 아니면. (원본 `ImageData` 가 길이가 틀리면 예외를 던지는 것과 같다)
+	///
+	/// # 돌려줌
+	/// 새 그림. (새 인스턴스 식별자)
+	//==============================================================================
+	pub fn create_from_premultiplied_pixels(width: u32, height: u32, pixels: Vec<u8>) -> Rc<Image> {
+		assert_pixel_length(width, height, pixels.len());
+		Rc::new(Image {
+			instance_id: identifier::create_instance_id(),
+			width,
+			height,
+			pixels: RefCell::new(pixels),
+			is_pixels_retained: Cell::new(false),
+			uploaded_texture: Cell::new(None),
+		})
+	}
+
+	//==============================================================================
+	/// 스트레이트 알파 RGBA 픽셀로 생성. (코드로 만든 그림)
+	///
+	/// # 인자
+	/// - `width`: 폭. (픽셀)
+	/// - `height`: 높이. (픽셀)
+	/// - `straight_pixels`: 알파를 곱하지 않은 RGBA 바이트. (줄마다 왼쪽에서 오른쪽으로, `width * height * 4` 개, 들일 때 알파를 곱한다)
+	///
+	/// # 패닉
+	/// `straight_pixels` 길이가 `width * height * 4` 가 아니면.
+	///
+	/// # 돌려줌
+	/// 새 그림. (새 인스턴스 식별자)
+	//==============================================================================
+	pub fn create_from_pixels(width: u32, height: u32, straight_pixels: Vec<u8>) -> Rc<Image> {
+		assert_pixel_length(width, height, straight_pixels.len());
+		let mut pixels = straight_pixels;
 		for pixel in pixels.as_chunks_mut::<4>().0 {
 			let alpha = pixel[3] as u32;
 			pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
@@ -47,38 +240,363 @@ impl Image {
 			pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
 		}
 		Rc::new(Image {
-			instanceId: identifier::createInstanceId(),
+			instance_id: identifier::create_instance_id(),
 			width,
 			height,
-			pixels,
+			pixels: RefCell::new(pixels),
+			is_pixels_retained: Cell::new(false),
+			uploaded_texture: Cell::new(None),
 		})
 	}
 
 	//==============================================================================
-	// 인스턴스 식별자.
+	/// 인스턴스 식별자.
+	///
+	/// # 돌려줌
+	/// 만들 때 받은 식별자. (그림마다 다르다, 텍스처 캐시의 열쇠)
 	//==============================================================================
-	pub fn getInstanceId(&self) -> u64 {
-		self.instanceId
+	pub fn get_instance_id(&self) -> u64 {
+		self.instance_id
 	}
 
 	//==============================================================================
-	// 너비. (픽셀)
+	/// 너비. (픽셀)
+	///
+	/// # 돌려줌
+	/// 너비. (픽셀)
 	//==============================================================================
-	pub fn getWidth(&self) -> u32 {
+	pub fn get_width(&self) -> u32 {
 		self.width
 	}
 
 	//==============================================================================
-	// 높이. (픽셀)
+	/// 높이. (픽셀)
+	///
+	/// # 돌려줌
+	/// 높이. (픽셀)
 	//==============================================================================
-	pub fn getHeight(&self) -> u32 {
+	pub fn get_height(&self) -> u32 {
 		self.height
 	}
 
 	//==============================================================================
-	// 프리멀티플라이드 RGBA 픽셀.
+	/// 프리멀티플라이드 RGBA 픽셀. (GPU 에 올린 뒤 놓았으면 빈 배열, has_pixels 로 가린다)
+	///
+	/// # 돌려줌
+	/// 픽셀 바이트를 빌린 것. (위 줄부터 RGBA, 놓았으면 빈 배열)
 	//==============================================================================
-	pub fn getPixels(&self) -> &[u8] {
-		&self.pixels
+	pub fn get_pixels(&self) -> Ref<'_, [u8]> {
+		Ref::map(self.pixels.borrow(), |pixels| pixels.as_slice())
+	}
+
+	//==============================================================================
+	/// CPU 픽셀을 들고 있는지. (GPU 에 올린 뒤 놓았으면 false)
+	///
+	/// # 돌려줌
+	/// 픽셀 배열이 비지 않았으면 true.
+	//==============================================================================
+	pub fn has_pixels(&self) -> bool {
+		!self.pixels.borrow().is_empty()
+	}
+
+	//==============================================================================
+	/// GPU 에 올린 뒤에도 CPU 픽셀을 남길지 설정. (기본 false. 픽셀을 다시 읽는 그림이 켠다)
+	///
+	/// # 인자
+	/// - `is_pixels_retained`: true 면 GPU 에 올린 뒤에도 CPU 픽셀을 남긴다.
+	//==============================================================================
+	pub fn set_pixels_retained(&self, is_pixels_retained: bool) {
+		self.is_pixels_retained.set(is_pixels_retained);
+	}
+
+	//==============================================================================
+	/// GPU 에 올린 뒤에도 CPU 픽셀을 남기는지.
+	///
+	/// # 돌려줌
+	/// 남기게 했으면 true. (처음 false)
+	//==============================================================================
+	pub fn is_pixels_retained(&self) -> bool {
+		self.is_pixels_retained.get()
+	}
+
+	//==============================================================================
+	/// CPU 픽셀 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 그 텍스처와 함께 부른다. 남기게 했으면 그대로 둔다)
+	//==============================================================================
+	pub(crate) fn release_pixels(&self, uploaded_texture: GlTexture) {
+		self.uploaded_texture.set(Some(uploaded_texture));
+		if self.is_pixels_retained.get() {
+			return;
+		}
+		let released_pixels = std::mem::take(&mut *self.pixels.borrow_mut());
+		drop(released_pixels);
+	}
+
+	//==============================================================================
+	/// GPU 에 올린 텍스처. (올리기 전에는 None)
+	//==============================================================================
+	pub(crate) fn get_uploaded_texture(&self) -> Option<GlTexture> {
+		self.uploaded_texture.get()
+	}
+
+	//==============================================================================
+	/// 놓았던 CPU 픽셀 되돌리기. (텍스처에서 되읽은 것)
+	//==============================================================================
+	pub(crate) fn restore_pixels(&self, pixels: Vec<u8>) {
+		*self.pixels.borrow_mut() = pixels;
+	}
+}
+
+//==============================================================================
+/// RGBA 픽셀 길이가 너비x높이x4 인지 확인한다. (아니면 패닉)
+//==============================================================================
+fn assert_pixel_length(width: u32, height: u32, pixel_length: usize) {
+	let expected_length = width as usize * height as usize * 4;
+	assert!(pixel_length == expected_length, "Image: pixel length {} does not match {}x{} RGBA ({})", pixel_length, width, height, expected_length);
+}
+
+//==============================================================================
+/// 내용으로 그림 형 고르기. (WHATWG MIME 스니핑 6.1 의 그림 표에 AVIF 를 더한 것, 모르면 None)
+///
+/// # 인자
+/// - `bytes`: 그림 파일의 앞부분 바이트.
+///
+/// # 돌려줌
+/// "image/x-icon", "image/bmp", "image/gif", "image/webp", "image/png", "image/jpeg", "image/avif" 가운데 하나. 맞는 것이 없으면 None. (SVG 는 가리지 않는다)
+///
+/// # 예제
+/// 파일 머리로 형 고르기
+/// ```rust
+/// use vanilla::core::image::sniff_image_mime_type;
+///
+/// let png_bytes = std::fs::read("examples/assets/atlas/icons.png").unwrap();
+/// assert_eq!(sniff_image_mime_type(&png_bytes), Some("image/png"));
+/// assert_eq!(sniff_image_mime_type(b"GIF89a"), Some("image/gif"));
+/// assert_eq!(sniff_image_mime_type(b"plain text"), None);
+/// ```
+//==============================================================================
+pub fn sniff_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
+	if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00]) {
+		return Some("image/x-icon");
+	}
+	if bytes.starts_with(b"BM") {
+		return Some("image/bmp");
+	}
+	if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+		return Some("image/gif");
+	}
+	if bytes.len() >= 14 && bytes.starts_with(b"RIFF") && &bytes[8..14] == b"WEBPVP" {
+		return Some("image/webp");
+	}
+	if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+		return Some("image/png");
+	}
+	if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+		return Some("image/jpeg");
+	}
+	if is_avif_bytes(bytes) {
+		return Some("image/avif");
+	}
+	None
+}
+
+//==============================================================================
+/// 그림에 박힌 색 프로필. (크롬처럼 PNG 는 cICP, iCCP, sRGB, gAMA, cHRM, JPEG 는 APP2 ICC, WebP 는 ICCP, 그 밖과 없으면 None, 데스크탑)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn read_embedded_color_profile(bytes: &[u8]) -> Option<crate::core::colorprofile::EmbeddedColorProfile> {
+	match sniff_image_mime_type(bytes) {
+		Some("image/png") => {
+			crate::core::colorprofile::read_png_color_profile(bytes)
+		}
+		Some("image/jpeg") => {
+			crate::core::colorprofile::read_jpeg_color_profile(bytes)
+		}
+		Some("image/webp") => {
+			crate::core::colorprofile::read_webp_color_profile(bytes)
+		}
+		_ => {
+			None
+		}
+	}
+}
+
+//==============================================================================
+/// AVIF 바이트인지. (ISO BMFF 의 첫 상자가 ftyp 이고 주 상표나 호환 상표에 avif 나 avis 가 있다)
+//==============================================================================
+fn is_avif_bytes(bytes: &[u8]) -> bool {
+	if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+		return false;
+	}
+	let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+	let box_end = box_size.min(bytes.len());
+	if box_end < 16 {
+		return false;
+	}
+	let is_avif_brand = |brand: &[u8]| -> bool {
+		brand == b"avif" || brand == b"avis"
+	};
+	if is_avif_brand(&bytes[8..12]) {
+		return true;
+	}
+	bytes[16..box_end].chunks_exact(4).any(is_avif_brand)
+}
+
+//==============================================================================
+/// SVG 바이트인지. (앞의 빈칸과 BOM 뒤가 '<' 로 시작하고 앞 4096 바이트 안에 "<svg" 가 있다)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn is_svg_bytes(bytes: &[u8]) -> bool {
+	let head_bytes = &bytes[..bytes.len().min(4096)];
+	let head_text = String::from_utf8_lossy(head_bytes);
+	let trimmed_text = head_text.trim_start_matches('\u{FEFF}').trim_start();
+	trimmed_text.starts_with('<') && trimmed_text.contains("<svg")
+}
+
+//==============================================================================
+/// SVG 풀기. (usvg 로 읽고 그림의 크기(width, height, 없으면 viewBox)로 tiny-skia 에 그린다. 글은 시스템 글꼴로)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_svg(bytes: &[u8]) -> Result<Rc<Image>, String> {
+	static SYSTEM_FONT_DATABASE: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+	let mut options = resvg::usvg::Options::default();
+	// 글이 있는 SVG 만 시스템 글꼴을 읽는다. (처음 한 번)
+	if String::from_utf8_lossy(bytes).contains("<text") {
+		options.fontdb = SYSTEM_FONT_DATABASE.get_or_init(|| {
+			let mut font_database = resvg::usvg::fontdb::Database::new();
+			font_database.load_system_fonts();
+			std::sync::Arc::new(font_database)
+		}).clone();
+	}
+	// SVG 안의 JPEG 도 엔진 해독기로 푼다. (크롬은 SVG 안의 그림도 같은 libjpeg-turbo 로 푼다, 푼 것을 PNG 로 넘겨 resvg 가 그린다)
+	let default_data_resolver = resvg::usvg::ImageHrefResolver::default_data_resolver();
+	let default_string_resolver = resvg::usvg::ImageHrefResolver::default_string_resolver();
+	options.image_href_resolver = resvg::usvg::ImageHrefResolver {
+		resolve_data: Box::new(move |mime_type, data, options| default_data_resolver(mime_type, data, options).map(convert_svg_jpeg_to_png)),
+		resolve_string: Box::new(move |href, options| default_string_resolver(href, options).map(convert_svg_jpeg_to_png)),
+	};
+	let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| format!("SVG 해석 실패: {}", error))?;
+	let image_size = tree.size().to_int_size();
+	let mut pixmap = resvg::tiny_skia::Pixmap::new(image_size.width(), image_size.height()).ok_or_else(|| String::from("SVG 크기가 0"))?;
+	resvg::render(&tree, resvg::tiny_skia::Transform::default(), &mut pixmap.as_mut());
+	Ok(Image::create_from_premultiplied_pixels(image_size.width(), image_size.height(), pixmap.take()))
+}
+
+//==============================================================================
+/// SVG 안의 JPEG 을 엔진 해독기로 풀어 PNG 로 바꾼다. (못 풀면 그대로 둔다)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn convert_svg_jpeg_to_png(image_kind: resvg::usvg::ImageKind) -> resvg::usvg::ImageKind {
+	let resvg::usvg::ImageKind::JPEG(data) = &image_kind else {
+		return image_kind;
+	};
+	let Ok((width, height, pixels)) = Image::decode_straight_pixels(data) else {
+		return image_kind;
+	};
+	let Some(rgba_image) = image::RgbaImage::from_raw(width, height, pixels) else {
+		return image_kind;
+	};
+	let mut png_bytes: Vec<u8> = Vec::new();
+	if rgba_image.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).is_err() {
+		return image_kind;
+	}
+	resvg::usvg::ImageKind::PNG(std::sync::Arc::new(png_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	//==============================================================================
+	/// 놓으면 비고, 남기게 하면 그대로이고, 되돌리면 다시 든다.
+	//==============================================================================
+	#[test]
+	fn release_and_retain_pixels() {
+		let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]);
+		assert!(image.has_pixels());
+		assert_eq!(image.get_pixels()[7], 128);
+		assert!(image.get_uploaded_texture().is_none());
+		let uploaded_texture = glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name"));
+		image.set_pixels_retained(true);
+		image.release_pixels(uploaded_texture);
+		assert!(image.has_pixels());
+		image.set_pixels_retained(false);
+		image.release_pixels(uploaded_texture);
+		assert!(!image.has_pixels());
+		assert_eq!(image.get_uploaded_texture(), Some(uploaded_texture));
+		assert!(image.get_pixels().is_empty());
+		assert_eq!(image.get_width(), 2);
+		image.restore_pixels(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+		assert!(image.has_pixels());
+		assert_eq!(image.get_pixels()[4], 5);
+	}
+
+	//==============================================================================
+	/// 픽셀 길이가 너비x높이x4 가 아니면 만들지 않는다.
+	//==============================================================================
+	#[test]
+	#[should_panic(expected = "pixel length 4 does not match 2x1")]
+	fn create_rejects_wrong_pixel_length() {
+		Image::create_from_premultiplied_pixels(2, 1, vec![0; 4]);
+	}
+
+	//==============================================================================
+	/// 스트레이트 알파 픽셀도 길이가 틀리면 만들지 않는다.
+	//==============================================================================
+	#[test]
+	#[should_panic(expected = "pixel length 9 does not match 1x2")]
+	fn create_from_pixels_rejects_wrong_pixel_length() {
+		Image::create_from_pixels(1, 2, vec![0; 9]);
+	}
+
+	//==============================================================================
+	/// 형식: GIF, BMP, ICO 를 풀고, 데스크탑은 SVG 를 그림 크기로 그린다. (원본은 브라우저가 푸는 형식을 모두 받는다)
+	//==============================================================================
+	#[test]
+	fn load_gif_bmp_ico_and_svg() {
+		let mut source_image = ::image::RgbaImage::new(2, 2);
+		source_image.put_pixel(0, 0, ::image::Rgba([255, 0, 0, 255]));
+		source_image.put_pixel(1, 1, ::image::Rgba([0, 0, 255, 255]));
+		for image_format in [::image::ImageFormat::Gif, ::image::ImageFormat::Bmp, ::image::ImageFormat::Ico] {
+			let mut encoded_bytes: Vec<u8> = Vec::new();
+			::image::DynamicImage::ImageRgba8(source_image.clone()).write_to(&mut std::io::Cursor::new(&mut encoded_bytes), image_format).expect("encode");
+			let image = Image::load_from_memory(&encoded_bytes).expect("decode");
+			assert_eq!((image.get_width(), image.get_height()), (2, 2), "{:?}", image_format);
+			assert_eq!(&image.get_pixels()[0..4], &[255, 0, 0, 255], "{:?}", image_format);
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let svg_text = "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"2\"><rect width=\"2\" height=\"2\" fill=\"#ff0000\"/></svg>";
+			let svg_image = Image::load_from_memory(svg_text.as_bytes()).expect("svg");
+			assert_eq!((svg_image.get_width(), svg_image.get_height()), (4, 2));
+			assert_eq!(&svg_image.get_pixels()[0..4], &[255, 0, 0, 255]);
+			assert_eq!(svg_image.get_pixels()[3 * 4 + 3], 0);
+		}
+	}
+
+	//==============================================================================
+	/// 내용으로 형 고르기(WHATWG 그림 표와 AVIF), 형을 아는 바이트는 image/svg+xml 일 때만 SVG 다.
+	//==============================================================================
+	#[test]
+	fn sniff_and_load_with_mime_type() {
+		assert_eq!(sniff_image_mime_type(&[0x00, 0x00, 0x01, 0x00, 1]), Some("image/x-icon"));
+		assert_eq!(sniff_image_mime_type(&[0x00, 0x00, 0x02, 0x00, 1]), Some("image/x-icon"));
+		assert_eq!(sniff_image_mime_type(b"BM\x00\x00"), Some("image/bmp"));
+		assert_eq!(sniff_image_mime_type(b"GIF89a\x01"), Some("image/gif"));
+		assert_eq!(sniff_image_mime_type(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("image/webp"));
+		assert_eq!(sniff_image_mime_type(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+		assert_eq!(sniff_image_mime_type(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif"), Some("image/avif"));
+		assert_eq!(sniff_image_mime_type(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic"), None);
+		assert_eq!(sniff_image_mime_type(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), None);
+		let mut png_bytes: Vec<u8> = Vec::new();
+		::image::DynamicImage::ImageRgba8(::image::RgbaImage::new(1, 1)).write_to(&mut std::io::Cursor::new(&mut png_bytes), ::image::ImageFormat::Png).expect("png");
+		assert_eq!(sniff_image_mime_type(&png_bytes), Some("image/png"));
+		// 형이 틀려도 래스터는 내용으로 푼다. (브라우저와 같다)
+		assert!(Image::load_from_memory_with_mime_type(&png_bytes, "text/plain").is_ok());
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg' width='3' height='1'/>";
+			assert_eq!(Image::load_from_memory_with_mime_type(svg_bytes, "Image/SVG+XML; charset=utf-8").expect("svg").get_width(), 3);
+			assert!(Image::load_from_memory_with_mime_type(svg_bytes, "image/png").is_err());
+		}
 	}
 }

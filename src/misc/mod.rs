@@ -1,18 +1,22 @@
 //==============================================================================
-// 기타 도구. (원본 src/misc)
-// - 옮기지 않은 것: devtools(UI 에 기대는 큰 개발 도구), dynamicfont(캔버스 글꼴 기법), uibuilder(빈 파일).
+//! 기타 도구. (원본 src/misc)
+//! - 옮기지 않은 것: uibuilder(빈 파일).
 //==============================================================================
 pub mod beepplayer;
 pub mod camera2d;
+pub mod cameragestures;
 pub mod collision2d;
+pub mod devtools;
 pub mod dialogue;
 pub mod floatingtext;
 pub mod focusnavigator;
+pub mod frameprobe;
 pub mod grid;
 pub mod imagescroller;
 pub mod indicator;
 pub mod localization;
 pub mod localstorage;
+pub mod storagetext;
 pub mod nodelayout;
 pub mod pathfinder;
 pub mod persistedstore;
@@ -25,3 +29,10 @@ pub mod toucheffect;
 pub mod typewriter;
 pub mod virtualpad;
 pub mod visual;
+pub mod graphicsqualitygovernor;
+pub mod fixedstepper;
+pub mod loadingprogress;
+pub mod buildinfo;
+pub mod dynamicfont;
+pub mod languagepack;
+pub mod uifont;
