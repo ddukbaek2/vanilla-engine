@@ -1,11 +1,6 @@
 # 업데이트 기록
 
-# 아직 release 에 합치지 않은 것 (release 에 합칠 때 패치 판을 하나 올려 매긴다)
-- 고침(원본과 같게): 여러 줄 입력 필드(UIInputField)의 줄 끝 탭을 크롬 pre-wrap 처럼 공백과 같이 매달리게 했다(줄 나눔 때 줄 폭에서 뺌). 탭 폭보다 좁은 칸에서 "tab\there" 가 크롬은 [0, 4] 인데 엔진은 [0, 3, 4] 로 나뉘던 것이다(textarealayout 의 trim_hanging_spaces 에 탭 추가).
-  - 옮기는 법: 없다. (줄 끝 탭이 든 글의 줄 나눔만 크롬과 같아진다)
-- 고침: UISpinner 점 위치가 리눅스에서 마지막 자리 하나 어긋나던 것(리눅스 glibc 의 cos 가 크롬 V8 과 끝자리가 달라 원본 값과 견주는 시험이 리눅스에서만 실패). cos, sin 을 fdlibm 계열 순수 러스트 libm 크레이트로 불러 맥, 리눅스, 웹이 V8 과 같은 값을 낸다. 새로 받는 의존은 없다(이미 다른 크레이트가 쓰던 판, 라이선스 표기에도 있음).
-- 고침: 가려짐(Hidden)으로 AudioContext 를 멈춘 직후에도 소리 스레드가 한 퀀텀(128 프레임)을 더 그려 currentTime 이 나아가던 것(리눅스 CI 의 page_events_mute_and_unmute 가 가끔 실패). 크롬 audioContext.suspend() 는 약속이 풀린 뒤 시계가 서는 것처럼, 데스크탑 suspend_audio_context 가 소리 스레드가 멈춤을 받을 때까지(최대 200 ms) 기다린 뒤 돌아온다. 멈춘 뒤에는 시계가 나아가지 않는다.
-  - 옮기는 법: 없다. (스피너 점 위치가 마지막 자리 하나 달라질 수 있다)
+# 0.4.0 (2026-11-28)
 
 ## 새 기능과 바뀐 것
 
@@ -742,6 +737,12 @@
   - Pane, PaneStyle: 데스크탑에서 엔진 노드로 짓는 분할 패널(같은 크기 셈과 끌기 셈, 테마 색, 리사이저 커서), PaneStyle 프리셋 노드(PaneElement, set_on_click). PointerCursor::request_element_cursor
   - 입력 필드: 데스크탑 DOM 입력 필드의 되돌리기와 다시 하기(블링크 묶음 규칙, Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, 윈도우 Alt+Backspace), 직접 누르는 필드의 크롬 편집 칸 문맥 메뉴(그림 이모티콘, 실행 취소, 다시 실행, 잘라내기, 복사, 붙여넣기, 일반 텍스트로 붙여넣기, 전체 선택, 쓰기 방향, 검사). 검사는 Engine::request_dev_tools_inspect 로 개발자 도구가 그 노드를 고른다
   - LocalStorage, PersistedStore: 원본이 저장한 짝 없는 서로게이트(잘린 이모지, JSON.stringify 의 \ud83d)를 원래 UTF-16 단위로 지킨다. 전에는 그런 JSON 을 읽지 못해 PersistedStore 가 기본값으로 돌아가고 다음 쓰기에 원본 저장을 덮었다. get_item_code_units, set_item_code_units
+
+- 고침(원본과 같게): 여러 줄 입력 필드(UIInputField)의 줄 끝 탭을 크롬 pre-wrap 처럼 공백과 같이 매달리게 했다(줄 나눔 때 줄 폭에서 뺌). 탭 폭보다 좁은 칸에서 "tab\there" 가 크롬은 [0, 4] 인데 엔진은 [0, 3, 4] 로 나뉘던 것이다(textarealayout 의 trim_hanging_spaces 에 탭 추가).
+  - 옮기는 법: 없다. (줄 끝 탭이 든 글의 줄 나눔만 크롬과 같아진다)
+- 고침: UISpinner 점 위치가 리눅스에서 마지막 자리 하나 어긋나던 것(리눅스 glibc 의 cos 가 크롬 V8 과 끝자리가 달라 원본 값과 견주는 시험이 리눅스에서만 실패). cos, sin 을 fdlibm 계열 순수 러스트 libm 크레이트로 불러 맥, 리눅스, 웹이 V8 과 같은 값을 낸다. 새로 받는 의존은 없다(이미 다른 크레이트가 쓰던 판, 라이선스 표기에도 있음).
+- 고침: 가려짐(Hidden)으로 AudioContext 를 멈춘 직후에도 소리 스레드가 한 퀀텀(128 프레임)을 더 그려 currentTime 이 나아가던 것(리눅스 CI 의 page_events_mute_and_unmute 가 가끔 실패). 크롬 audioContext.suspend() 는 약속이 풀린 뒤 시계가 서는 것처럼, 데스크탑 suspend_audio_context 가 소리 스레드가 멈춤을 받을 때까지(최대 200 ms) 기다린 뒤 돌아온다. 멈춘 뒤에는 시계가 나아가지 않는다.
+  - 옮기는 법: 없다. (스피너 점 위치가 마지막 자리 하나 달라질 수 있다)
 
 ## 도구, 문서, 예제
 

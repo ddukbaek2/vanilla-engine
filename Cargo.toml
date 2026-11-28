@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine"
-version = "0.3.2"
+version = "0.4.0"
 description = "바닐라엔진(Vanilla Engine). vanilla.js 를 러스트로 옮긴 게임 엔진. 데스크탑과 웹(wasm)에서 돈다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다, 라이선스 파일이 없는 크레이트 꾸러미의 고지에 쓰인다)
@@ -75,7 +75,7 @@ harness = false
 
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
-vanilla-engine-macros = { version = "0.3.2", path = "macros" }
+vanilla-engine-macros = { version = "0.4.0", path = "macros" }
 glow = "0.18"
 fontdue = "0.9"
 # 웹 글꼴(WOFF, WOFF2)을 TTF 로 푼다. (원본 기본 글꼴 DOSGothic 이 .woff)

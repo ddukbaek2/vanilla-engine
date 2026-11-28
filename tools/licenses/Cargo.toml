@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-licenses"
-version = "0.3.2"
+version = "0.4.0"
 description = "바닐라엔진(Vanilla Engine)의 제3자 라이선스 모음 짓기. cargo metadata 와 각 크레이트의 라이선스 파일에서 THIRD_PARTY_LICENSES.md 를 쓴다. 게임 저장소에서도 돌린다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

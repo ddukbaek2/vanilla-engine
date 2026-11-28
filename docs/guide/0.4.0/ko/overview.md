@@ -23,7 +23,7 @@
 | 코어 | `Engine`(최대 FPS, 페이지 이벤트, 검증용 화면 저장), `EngineConfiguration`, `Scene` / `SceneBase`, `NodeTree` / `WorldNode` / `NodeId`, `Component` / `ComponentBase`, `TimeManager`, `InputManager`, `InputActions`, `GamepadManager`, `ViewManager`(기준 해상도, 세이프 에어리어, 렌더 배율 상한), `TouchRecognizer`, `PointerCursor` |
 | 렌더링 | `Graphic`(스프라이트, 글, 도형, 스텐실 클립, 블렌드 모드 26 가지), `Paint`, `Sprite`, `Text`, `RichText`, `Mask`, `Outline`, `SoftShade`, `ShadowText`, `ShadowImage`, `Camera2D`, `ShaderProgram`, `ShaderWarmer` |
 | UI | `UIButton`, `UIToggleButton`, `UISlider`, `UIScrollView`, `UISnapScrollView`, `UIScrollBar`, `UIInputField`, `UIProgressView`, `UIProgressRing`, `UIListView`, `UIDropdown`, `UIContextMenu`, `UIDialog`, `UIToast`, `UISpinner`, `UILineChart`, `UIBarChart`, 창 쌓기(`UIWindowLayer`, `UIWindow`, `UIConfirmWindow`), `ButtonMotion`, `ToastMotion`, `UIHitArea`, `UIScale`, `UIDocument`, 제약 기반 레이아웃(`LayoutSolver`, `UINode`, `UIScene`) |
-| 효과 | `ParticleSystem`, `TrailRenderer`, `ShaderSprite`(효과 49 종), `ScreenEffect`(58 종), `HeatHazeEffect`, `Shaker`, `FloatingText` |
+| 효과 | `ParticleSystem`, `TrailRenderer`, `ShaderSprite`(효과 49 종), `ScreenEffect`(59 종), `HeatHazeEffect`, `Shaker`, `FloatingText` |
 | 애니메이션 | `Timeline`(이징 31 종과 계단, 베지어), `Animator`, `Action`, `Tween`, `SpriteAnimator` |
 | 3D | `SkinnedModel`(glTF, GLB, FBX, 스키닝, 모프 타깃), `SkinnedModelRenderer`, `HumanSkinRenderer`, `ShadowMap`, `BloomEffect`, `MultiLevelBloomEffect`, `AmbientOcclusionEffect`, `SubsurfaceScatteringEffect`, `Camera3D`, `Material`, `RenderTarget`, `FullscreenPass` |
 | 툰 3D | `ToonRenderer`, `ToonLightSet`, `ToonMaterial`, `MeshBuilder`, GLB 읽기(`read_glb_arrays` 등), `ToonDrawQueue`, `ToonScreenOutline`, `ToonVfx`, `ToonPostProcess`, `ToonView3D` |
