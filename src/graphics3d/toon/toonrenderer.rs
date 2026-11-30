@@ -27,6 +27,20 @@
 //!   minimum_brightness (기본 0) 는 빛을 받는 몸 색의 밝기 바닥이다. 확산 몫을 바탕색 x 그 값 아래로 내리지 않아 그늘이 새까맣게 가라앉지 않는다. (lilToon 의 明るさの下限, 유니티 툰 셰이더의 최소 밝기와 같은 뜻) 하이라이트, 림, 빛남은 그 위에 그대로 더한다. 0 이면 화면이 그대로다.
 //!   mask_texture 는 텍셀마다 R 을 하이라이트, G 를 림, B 를 매트캡 세기에 곱하는 마스크다. (유니티 툰 셰이더의 High Color Mask, Rim Light Mask, MatCap Mask 를 한 장에 묶음, A 는 뒤 판을 위해 비워 둔다) mask_texture 는 색 자료가 아니니 ToonTextureOptions 의 is_color_data 를 false 로 짓는다.
 //!   UV 는 노멀 맵과 같다. (uv_transform 을 건 UV, 상자 투영이면 상자 UV) 마스크를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
+//!   shade_color_texture 는 그늘 색 텍스처다. (sRGB 색 자료, UV 는 노멀 맵과 같다) shade_color_blend (ToonShadeColorBlend::Multiply 기본이면 바탕색 x 텍셀, Replace 면 텍셀) 로 그늘 쪽 바탕색을 정하고 해를 받는 몫으로 바탕색과 섞는다.
+//!   해를 다 받는 밝은 면은 바탕색 그대로다. (유니티 툰 셰이더의 1st Shade Map, 길티기어 Xrd 의 틴트 텍스처, lilToon 의 그늘 색 텍스처) 그 뒤 빛 셈은 그대로라 그늘 단 색이 다시 곱해진다.
+//!   Replace 로 유니티 툰 셰이더처럼 그림 색을 그대로 보이려면 그늘 램프의 그늘 단 색을 밝게 둔다. (set_shade 의 색, set_shade_ramp)
+//!   face_shadow_texture 는 얼굴 그림자 맵이다. (R 이 문턱, 빛이 face_right 쪽에서 올 때를 그린 것, 색 자료가 아니니 ToonTextureOptions 의 is_color_data 를 false 로, 거리장처럼 매끈하게 그린 것을 권함)
+//!   얼굴은 노멀로 해 그늘을 셈하지 않고, 해 방향을 머리의 수평면에 내려 앞에서 얼마나 돌았는지(앞 0, 옆 0.5, 뒤 1)를 문턱과 견줘 문턱이 크면 빛, 작으면 그늘로 손그림 모양대로 낸다.
+//!   해가 왼쪽이면 u 를 1 - u 로 뒤집어 읽으니 얼굴 UV 는 u = 0.5 를 두고 좌우 대칭이어야 한다. (하이파이 러시, 명조의 얼굴 그림자, 언리얼 툰의 거리장 램프 오프셋)
+//!   face_forward [x, y, z] (월드, 기본 [0, 0, 1]) 는 머리 앞, face_right [x, y, z] (월드, 기본 [1, 0, 0]) 는 얼굴 UV 의 u 가 커지는 쪽이다. face_shadow_softness (기본 0.02) 는 문턱 경계의 부드러움이다.
+//!   해의 램프 자리와 받는 몫만 바뀌고 채움빛, 점광, 그림자 맵은 그대로다. 뼈대 캐릭터는 모형 행렬이 아니라 머리 뼈가 도니 게임이 머리 뼈의 앞과 오른쪽(월드)을 그리기마다 준다.
+//!   hair_highlight_strength, hair_highlight_secondary_strength (기본 0 이면 끔) 를 주면 머리카락 이방성 하이라이트 두 겹을 더한다. (Kajiya-Kay 셈에 Scheuermann 의 접선 옮기기, 붕괴3rd 의 두 겹, 문턱 0.5 의 툰 띠)
+//!   접선은 노멀 맵과 같은 화면 미분 틀에서 머리카락 결을 따라 UV 의 v 쪽(hair_tangent_axis ToonHairTangentAxis::V, 기본, 원본 "v")이나 u 쪽(ToonHairTangentAxis::U, 원본 "u")이다. (모형에 접선 어트리뷰트가 없어도 된다, UV 는 노멀 맵과 같다)
+//!   첫째 겹은 hair_highlight_color [r, g, b] sRGB (기본 흰색), hair_highlight_exponent (기본 80), hair_highlight_shift (기본 0.1, 접선을 노멀 쪽으로 옮겨 띠를 결을 따라 옮김)이다.
+//!   둘째 겹은 hair_highlight_secondary_color (기본 [1, 0.9, 0.8]), hair_highlight_secondary_exponent (기본 20), hair_highlight_secondary_shift (기본 -0.1)이다. hair_highlight_feather (기본 0.1) 는 띠 경계의 부드러움이다.
+//!   hair_shift_texture 는 R 을 텍셀마다 두 겹의 이동에 더하는 잡음이다. (0 ~ 1 을 -0.5 ~ 0.5 로, is_color_data false) 해의 받는 몫과 해 빛색을 곱해 하이라이트에 더하니 specular_scale 과 마스크 텍스처의 R 이 같이 곱해진다.
+//!   그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
 //!   matcap_texture 는 보기 공간 노멀로 읽는 매트캡이다. matcap_strength (기본 1), matcap_blend (ToonMatcapBlend::Multiply 기본, Add)
 //!   outline_color [r, g, b, a] sRGB 는 그 그리기의 껍데기 바깥선 색 (None 이면 set_outline_color), outline_width_scale (기본 1) 은 지은 굵기의 배다.
 //!   outline_offset_z (기본 0) 는 껍데기를 카메라에서 먼 쪽으로 미는 월드 길이다. (몸 앞으로 비치지 않게, 유니티 툰 셰이더의 Offset Z)
@@ -91,7 +105,7 @@ use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowMap, SHA
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonlightset::{ToonLightColorUsage, ToonLightModel, ToonLightSet, ToonPointLight, ToonShade, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
-use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonMatcapBlend, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME};
+use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME};
 
 /// 한 모형이 쓰는 뼈대 수의 상한. (셰이더의 유니폼 배열 크기)
 pub const TOON_MAXIMUM_JOINTS: usize = crate::graphics3d::jointblock::JOINT_BLOCK_MAXIMUM;
@@ -126,6 +140,10 @@ const AMBIENT_OCCLUSION_TEXTURE_UNIT: u32 = 16;
 const NORMAL_TEXTURE_UNIT: u32 = 17;
 /// 마스크 텍스처 유닛. (mask_texture 를 준 그리기만 묶는다. 안 쓰는 그리기는 기능 비트로 샘플러가 프로그램에서 빠진다)
 const MASK_TEXTURE_UNIT: u32 = 18;
+/// 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이동 텍스처 유닛. (준 그리기만 묶는다. 안 쓰는 그리기는 기능 비트로 샘플러가 프로그램에서 빠진다)
+const SHADE_COLOR_TEXTURE_UNIT: u32 = 19;
+const FACE_SHADOW_TEXTURE_UNIT: u32 = 20;
+const HAIR_SHIFT_TEXTURE_UNIT: u32 = 21;
 
 /// 머티리얼이 그리기마다 묶을 수 있는 텍스처 수의 상한. (유닛 8 ~ 15)
 pub const TOON_MAXIMUM_MATERIAL_TEXTURES: usize = 8;
@@ -154,7 +172,7 @@ const UV_LOCATION: u32 = 12;
 
 const MATERIAL_BLOCK_NAME: &str = "ToonDrawMaterial"; // 재질 블록. (몸 프로그램의 재질 값 열아홉을 std140 으로, 유니티 SRP Batcher 의 UnityPerMaterial 꼴)
 const MATERIAL_BLOCK_BINDING: u32 = 0;
-const MATERIAL_BLOCK_FLOAT_COUNT: usize = 52;
+const MATERIAL_BLOCK_FLOAT_COUNT: usize = 76;
 const OUTLINE_BLOCK_NAME: &str = "ToonDrawOutline"; // 바깥선 껍데기의 값 여섯. (vec4, vec3 + float, float 셋 = 12)
 const OUTLINE_BLOCK_BINDING: u32 = 1;
 const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;
@@ -444,14 +462,34 @@ macro_rules! solid_feature_chunk {
 #else
 #define TOON_USES_MASK_TEXTURE (surfaceSettings.x > 0.5)
 #endif
+#ifdef TOON_NO_SHADE_COLOR_TEXTURE
+#define TOON_USES_SHADE_COLOR_TEXTURE false
+#else
+#define TOON_USES_SHADE_COLOR_TEXTURE (surfaceSettings.z > 0.5)
+#endif
+#ifdef TOON_NO_FACE_SHADOW_TEXTURE
+#define TOON_USES_FACE_SHADOW_TEXTURE false
+#else
+#define TOON_USES_FACE_SHADOW_TEXTURE (faceRightSettings.w > 0.5)
+#endif
+#ifdef TOON_NO_HAIR_HIGHLIGHT
+#define TOON_USES_HAIR_HIGHLIGHT false
+#else
+#define TOON_USES_HAIR_HIGHLIGHT (hairHighlightColor.w > 0.0 || hairHighlightSecondaryColor.w > 0.0)
+#endif
+#ifdef TOON_NO_HAIR_SHIFT_TEXTURE
+#define TOON_USES_HAIR_SHIFT_TEXTURE false
+#else
+#define TOON_USES_HAIR_SHIFT_TEXTURE (hairHighlightSettings.z > 0.5)
+#endif
 "
 	};
 }
 
 /// 몸 조각 셰이더의 기능 갈래 이름. (원본 TOON_FEATURE_DEFINE_LIST, 순서가 기능 비트 자리다)
-const TOON_FEATURE_DEFINE_LIST: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture"];
+const TOON_FEATURE_DEFINE_LIST: [&str; 18] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
-const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 14] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE")];
+const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 18] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE")];
 const TOON_FEATURE_BASE_TEXTURE: u32 = 1;
 const TOON_FEATURE_EMISSIVE_TEXTURE: u32 = 2;
 const TOON_FEATURE_DECAL_TEXTURE: u32 = 4;
@@ -466,12 +504,16 @@ const TOON_FEATURE_INTENSITY_LIMIT: u32 = 1024;
 const TOON_FEATURE_NORMAL_MAP: u32 = 2048;
 const TOON_FEATURE_BOX_PROJECTION: u32 = 4096;
 const TOON_FEATURE_MASK_TEXTURE: u32 = 8192;
+const TOON_FEATURE_SHADE_COLOR_TEXTURE: u32 = 16384;
+const TOON_FEATURE_FACE_SHADOW_TEXTURE: u32 = 32768;
+const TOON_FEATURE_HAIR_HIGHLIGHT: u32 = 65536;
+const TOON_FEATURE_HAIR_SHIFT_TEXTURE: u32 = 131072;
 /// 모든 갈래를 쓰는 비트. (기본 몸 프로그램)
 /// 미리 짓기가 한 걸음에 끝내는 프로그램 수. (끝내기의 유니폼 칸 읽기를 프레임에 나눈다, 원본 PREWARM_FINISH_PER_STEP)
 const PREWARM_FINISH_PER_STEP: usize = 3;
-const TOON_FEATURE_ALL: u32 = 16383;
-/// 그리기 꼴이 정하는 기능 비트. (텍스처 다섯과 그림자 받기, 노멀 맵, 상자 투영, 마스크 텍스처, 나머지는 빛 묶음이 정한다, 원본 TOON_FEATURE_DRAW_BITS)
-const TOON_FEATURE_DRAW_BITS: u32 = TOON_FEATURE_BASE_TEXTURE | TOON_FEATURE_EMISSIVE_TEXTURE | TOON_FEATURE_DECAL_TEXTURE | TOON_FEATURE_MATCAP | TOON_FEATURE_ANGEL_RING | TOON_FEATURE_SHADOW | TOON_FEATURE_NORMAL_MAP | TOON_FEATURE_BOX_PROJECTION | TOON_FEATURE_MASK_TEXTURE;
+const TOON_FEATURE_ALL: u32 = 262143;
+/// 그리기 꼴이 정하는 기능 비트. (텍스처 다섯과 그림자 받기, 노멀 맵, 상자 투영, 마스크 텍스처, 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트와 이동 텍스처, 나머지는 빛 묶음이 정한다, 원본 TOON_FEATURE_DRAW_BITS)
+const TOON_FEATURE_DRAW_BITS: u32 = TOON_FEATURE_BASE_TEXTURE | TOON_FEATURE_EMISSIVE_TEXTURE | TOON_FEATURE_DECAL_TEXTURE | TOON_FEATURE_MATCAP | TOON_FEATURE_ANGEL_RING | TOON_FEATURE_SHADOW | TOON_FEATURE_NORMAL_MAP | TOON_FEATURE_BOX_PROJECTION | TOON_FEATURE_MASK_TEXTURE | TOON_FEATURE_SHADE_COLOR_TEXTURE | TOON_FEATURE_FACE_SHADOW_TEXTURE | TOON_FEATURE_HAIR_HIGHLIGHT | TOON_FEATURE_HAIR_SHIFT_TEXTURE;
 /// prewarm_draw_queue_with_options 의 light_feature_list 이름과 기능 비트. (원본 TOON_FEATURE_LIGHT_BIT_TABLE)
 const TOON_FEATURE_LIGHT_BIT_TABLE: [(&str, u32); 5] = [("rampTexture", TOON_FEATURE_RAMP_TEXTURE), ("shadeStops", TOON_FEATURE_SHADE_STOPS), ("rim", TOON_FEATURE_RIM), ("shadeRim", TOON_FEATURE_SHADE_RIM), ("intensityLimit", TOON_FEATURE_INTENSITY_LIMIT)];
 
@@ -544,6 +586,12 @@ layout(std140) uniform ToonDrawMaterial {
 	float shadeOffset;
 	vec4 normalSettings;
 	vec4 surfaceSettings;
+	vec4 faceForwardSettings;
+	vec4 faceRightSettings;
+	vec4 hairHighlightColor;
+	vec4 hairHighlightSecondaryColor;
+	vec4 hairHighlightShape;
+	vec4 hairHighlightSettings;
 };
 uniform sampler2D baseColorTexture;
 uniform sampler2D emissiveTexture;
@@ -552,6 +600,9 @@ uniform sampler2D matcapTexture;
 uniform sampler2D angelRingTexture;
 uniform sampler2D normalMapTexture;
 uniform sampler2D surfaceMaskTexture;
+uniform sampler2D shadeColorTexture;
+uniform sampler2D faceShadowTexture;
+uniform sampler2D hairShiftTexture;
 uniform sampler2DShadow shadowTexture;
 out vec4 fragmentColor;
 const float RECIPROCAL_PI = 0.3183098862;
@@ -803,7 +854,35 @@ float readAmbientOcclusion() {
 ");
 
 /// 몸을 그리는 조각 셰이더의 몸통. (표면 → 표면 조각 → 틴트 → 빛 → 빛 조각 → 합치기)
-const SOLID_FRAGMENT_BODY: &str = "ToonSurface readSurface() {
+/// - 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 결 접선과 이동 잡음은 readSurface 가 읽어 아래 칸에 두고 빛 셈과 합치기가 쓴다.
+///   (텍스처 읽기와 화면 미분을 모든 화소가 함께 도는 표면 셈에 모은다. 빛 셈은 빛 받지 않음 갈래 안이라 쿼드 이웃이 건너뛸 수 있다)
+const SOLID_FRAGMENT_BODY: &str = "vec3 shadeColorTexel;
+float faceLitAmount;
+vec3 hairStrandTangent;
+float hairShiftNoise;
+// 화면 미분 접선 틀. (모형에 접선 어트리뷰트가 없어도 됨, Mikkelsen \"Bump Mapping Unparametrized Surfaces on the GPU\", 노멀 맵과 머리카락 결이 같이 쓴다)
+// 열은 u 쪽 접선, v 쪽 접선, 노멀이다. 두 접선은 긴 쪽을 1 로 맞춘 같은 배다.
+mat3 readTangentFrame(vec3 normal, vec2 uv) {
+	vec3 positionDx = dFdx(worldPosition);
+	vec3 positionDy = dFdy(worldPosition);
+	vec2 uvDx = dFdx(uv);
+	vec2 uvDy = dFdy(uv);
+	vec3 crossDy = cross(positionDy, normal);
+	vec3 crossDx = cross(normal, positionDx);
+	vec3 tangent = crossDy * uvDx.x + crossDx * uvDy.x;
+	vec3 bitangent = crossDy * uvDx.y + crossDx * uvDy.y;
+	float frameScale = inversesqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-12));
+	return mat3(tangent * frameScale, bitangent * frameScale, normal);
+}
+// 머리카락 한 겹의 툰 하이라이트. (Scheuermann, ATI 2004 \"Hair Rendering and Shading\": 접선을 노멀 쪽으로 옮겨 Kajiya-Kay 셈, 문턱 0.5 의 띠로 끊는다)
+float readHairStrand(vec3 tangent, vec3 normal, vec3 halfway, float shift, float exponent) {
+	vec3 shiftedTangent = tangent + normal * shift;
+	shiftedTangent *= inversesqrt(max(dot(shiftedTangent, shiftedTangent), 1e-12));
+	float tangentHalfway = dot(shiftedTangent, halfway);
+	float strand = smoothstep(-1.0, 0.0, tangentHalfway) * pow(sqrt(max(1.0 - tangentHalfway * tangentHalfway, 0.0)), exponent);
+	return smoothstep(0.5 - hairHighlightSettings.x, 0.5 + hairHighlightSettings.x, strand);
+}
+ToonSurface readSurface() {
 	ToonSurface surface;
 #ifdef VANILLA_COLOR_SPACE_LINEAR
 	vec3 color = toLinear(surfaceColor) * toLinear(surfaceTint.rgb);
@@ -851,20 +930,22 @@ const SOLID_FRAGMENT_BODY: &str = "ToonSurface readSurface() {
 	surface.alpha = opacity;
 	surface.emission = emission + toLinear(surfaceEmissive.rgb) * surfaceEmissive.a;
 	surface.normal = normalize(worldNormal);
+	if (TOON_USES_HAIR_HIGHLIGHT) {
+		// 머리카락 결 접선: 노멀 맵과 같은 화면 미분 틀의 v 쪽(hairTangentAxis \"v\", 기본)이나 u 쪽(\"u\") 접선이다. (정점 꼴 그대로, 붕괴3rd \"Anisotropic lighting using Tangent\")
+		// 이동 텍스처의 R 은 텍셀마다 두 겹의 이동에 더할 잡음이다. (0 ~ 1 을 -0.5 ~ 0.5 로)
+		mat3 hairFrame = readTangentFrame(surface.normal, uv);
+		vec3 strandTangent = hairHighlightSettings.y > 0.5 ? hairFrame[0] : hairFrame[1];
+		hairStrandTangent = strandTangent * inversesqrt(max(dot(strandTangent, strandTangent), 1e-12));
+		hairShiftNoise = 0.0;
+		if (TOON_USES_HAIR_SHIFT_TEXTURE) {
+			hairShiftNoise = texture(hairShiftTexture, uv).r - 0.5;
+		}
+	}
 	if (TOON_USES_NORMAL_MAP) {
-		// 노멀 맵: 접선 틀을 화면 미분으로 셈한다. (모형에 접선 어트리뷰트가 없어도 됨, Mikkelsen \"Bump Mapping Unparametrized Surfaces on the GPU\")
+		// 노멀 맵: 접선 틀을 화면 미분으로 셈한다. (readTangentFrame)
 		// normalSettings.y(normalScale) 는 맵 노멀의 xy 배다. (glTF normalTexture.scale, 유니티 노멀 맵 세기와 같은 셈)
 		vec3 mapNormal = texture(normalMapTexture, uv).xyz * 2.0 - 1.0;
-		vec3 positionDx = dFdx(worldPosition);
-		vec3 positionDy = dFdy(worldPosition);
-		vec2 uvDx = dFdx(uv);
-		vec2 uvDy = dFdy(uv);
-		vec3 crossDy = cross(positionDy, surface.normal);
-		vec3 crossDx = cross(surface.normal, positionDx);
-		vec3 tangent = crossDy * uvDx.x + crossDx * uvDy.x;
-		vec3 bitangent = crossDy * uvDx.y + crossDx * uvDy.y;
-		float frameScale = inversesqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-12));
-		surface.normal = normalize(mat3(tangent * frameScale, bitangent * frameScale, surface.normal) * vec3(mapNormal.xy * normalSettings.y, mapNormal.z));
+		surface.normal = normalize(readTangentFrame(surface.normal, uv) * vec3(mapNormal.xy * normalSettings.y, mapNormal.z));
 	}
 	surface.glow = surfaceMaterial.x;
 	surface.isUnlit = surfaceMaterial.y > 0.5;
@@ -885,6 +966,27 @@ const SOLID_FRAGMENT_BODY: &str = "ToonSurface readSurface() {
 		surface.rimMask *= mask.g;
 		surface.matcapMask = mask.b;
 	}
+	if (TOON_USES_SHADE_COLOR_TEXTURE) {
+		// 그늘 색 텍스처: 합치기가 해를 받는 몫으로 그늘 쪽 바탕색을 섞는다. (UV 는 노멀 맵과 같다)
+#ifdef VANILLA_COLOR_SPACE_LINEAR
+		shadeColorTexel = texture(shadeColorTexture, uv).rgb;
+#else
+		shadeColorTexel = toLinear(texture(shadeColorTexture, uv).rgb);
+#endif
+	}
+	if (TOON_USES_FACE_SHADOW_TEXTURE) {
+		// 얼굴 그림자 맵: 해 방향을 머리의 수평면(faceForward, faceRight 가 펼친 면)에 내려 앞에서 얼마나 돌았는지를 텍스처 문턱(R)과 견준다.
+		// 텍스처는 빛이 오른쪽(faceRight)에서 올 때를 그린 것이고 해가 왼쪽이면 u 를 뒤집어 읽는다. (하이파이 러시, 명조, 언리얼 툰의 거리장 램프 오프셋)
+		vec3 faceForward = faceForwardSettings.xyz;
+		vec3 faceRight = faceRightSettings.xyz;
+		vec3 faceUp = normalize(cross(faceForward, faceRight));
+		vec3 toSun = -normalize(sunDirection);
+		vec3 sunFlat = toSun - faceUp * dot(toSun, faceUp);
+		sunFlat *= inversesqrt(max(dot(sunFlat, sunFlat), 1e-12));
+		float lightAmount = 1.0 - (dot(sunFlat, faceForward) * 0.5 + 0.5);
+		vec2 faceUv = dot(sunFlat, faceRight) < 0.0 ? vec2(1.0 - uv.x, uv.y) : uv;
+		faceLitAmount = smoothstep(-faceForwardSettings.w, faceForwardSettings.w, texture(faceShadowTexture, faceUv).r - lightAmount);
+	}
 	return surface;
 }
 ToonLighting readLighting(ToonSurface surface) {
@@ -898,8 +1000,15 @@ ToonLighting readLighting(ToonSurface surface) {
 	vec3 sunLightColor = readLimitedDirectionalColor(sunColor);
 	vec3 toSun = -normalize(sunDirection);
 	float sunCosine = dot(normal, toSun);
-	vec3 sunRamp = readShadeRamp(readToonCoordinate(sunCosine, surface.shadeOffset) * shadow);
-	float sunLevel = readShadeLevel(sunRamp, sunCosine * shadow);
+	float sunCoordinate = readToonCoordinate(sunCosine, surface.shadeOffset) * shadow;
+	float sunLevelCosine = sunCosine * shadow;
+	if (TOON_USES_FACE_SHADOW_TEXTURE) {
+		// 얼굴 그림자 맵: 해의 램프 자리와 받는 몫을 노멀 대신 얼굴 문턱으로 정한다. (채움빛, 점광, 그림자 맵은 그대로)
+		sunCoordinate = faceLitAmount * shadow;
+		sunLevelCosine = sunCoordinate;
+	}
+	vec3 sunRamp = readShadeRamp(sunCoordinate);
+	float sunLevel = readShadeLevel(sunRamp, sunLevelCosine);
 #ifdef TOON_AMBIENT_OCCLUSION
 	// 직접 빛의 가림. (1 - 몫 x (1 - 보임), 칸을 고른 뒤 해, 채움빛, 점광의 확산과 반사광에 곱한다, 몫 0 이나 트인 곳은 정확히 1)
 	float ambientOcclusion = readAmbientOcclusion();
@@ -968,6 +1077,15 @@ ToonLighting readLighting(ToonSurface surface) {
 	}
 	lighting.irradiance = irradiance;
 	lighting.specular = hasSpecular ? specularSum * specularColor * specularLight.x * specularNormalization : vec3(0.0);
+	if (TOON_USES_HAIR_HIGHLIGHT) {
+		// 머리카락 이방성 하이라이트: 두 겹(색, 지수, 이동)을 해의 받는 몫과 해 빛색에 곱해 반사광에 더한다. (합치기에서 specularMask, 마스크 텍스처 R 이 곱해짐)
+		// 에너지 보존 셈이면 확산과 같은 1/π 를 곱해 해 세기에 대한 띠 밝기를 맞춘다.
+		vec3 hairHalfway = normalize(toSun + viewDirection);
+		vec3 hairPrimary = toLinear(hairHighlightColor.rgb) * (hairHighlightColor.w * readHairStrand(hairStrandTangent, normal, hairHalfway, hairHighlightShape.y + hairShiftNoise, hairHighlightShape.x));
+		vec3 hairSecondary = toLinear(hairHighlightSecondaryColor.rgb) * (hairHighlightSecondaryColor.w * readHairStrand(hairStrandTangent, normal, hairHalfway, hairHighlightShape.w + hairShiftNoise, hairHighlightShape.z));
+		float hairEnergyScale = energyNormalized > 0.5 ? RECIPROCAL_PI : 1.0;
+		lighting.specular += (hairPrimary + hairSecondary) * readLightColor(sunLightColor, lightColorUsage.z) * directOcclusion * sunLevel * hairEnergyScale;
+	}
 	lighting.rim = vec3(0.0);
 	if (TOON_USES_RIM) {
 		float rimTerm = pow(1.0 - clamp(dot(normal, viewDirection), 0.0, 1.0), rimLight.a);
@@ -1006,6 +1124,12 @@ void main() {
 	else {
 		ToonLighting lighting = readLighting(surface);
 		applyLight(surface, lighting);
+		if (TOON_USES_SHADE_COLOR_TEXTURE) {
+			// 그늘 색 텍스처: 그늘 쪽 바탕색을 multiply 면 바탕색 x 텍셀, replace 면 텍셀로 두고 해를 받는 몫으로 섞는다. (유니티 툰 셰이더 Shade Map, 길티기어 Xrd 틴트 텍스처, lilToon 그늘 색 텍스처)
+			// mix(그늘, 바탕, 몫) 과 같은 값을 바탕 쪽에서 섞어 몫이 1 인 밝은 면은 바탕색 그대로다.
+			vec3 shadeAlbedo = surfaceSettings.w > 0.5 ? shadeColorTexel : albedo * shadeColorTexel;
+			albedo = mix(albedo, shadeAlbedo, 1.0 - lighting.sunLevel);
+		}
 		float diffuseScale = energyNormalized > 0.5 ? RECIPROCAL_PI : 1.0;
 		// 밝기 바닥: 확산 몫을 바탕색 x minimumBrightness 아래로 내리지 않는다. (lilToon 의 明るさの下限, 유니티 툰 셰이더의 최소 밝기와 같은 뜻, 0 이면 그대로)
 		color = max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y) + lighting.specular * surface.specularMask + lighting.rim * surface.rimMask + emission;
@@ -1731,6 +1855,40 @@ pub struct ToonDrawOptions<'a> {
 	pub minimum_brightness: f64,
 	/// 마스크 텍스처. (텍셀마다 R 을 하이라이트, G 를 림, B 를 매트캡 세기에 곱한다, A 는 뒤 판을 위해 비워 둔다, UV 는 노멀 맵과 같다, 색 자료가 아니니 ToonTextureOptions 의 is_color_data 를 false 로 짓는다, None 이면 없음, 유니티 툰 셰이더의 High Color Mask, Rim Light Mask, MatCap Mask)
 	pub mask_texture: Option<GlTexture>,
+	/// 그늘 색 텍스처. (sRGB 색 자료, UV 는 노멀 맵과 같다, shade_color_blend 로 그늘 쪽 바탕색을 정하고 해를 받는 몫으로 바탕색과 섞는다, 해를 다 받는 밝은 면은 그대로, None 이면 없음, 유니티 툰 셰이더의 1st Shade Map, 길티기어 Xrd 의 틴트 텍스처, lilToon 의 그늘 색 텍스처)
+	pub shade_color_texture: Option<GlTexture>,
+	/// 그늘 색 텍스처를 쓰는 방식. (기본 ToonShadeColorBlend::Multiply 면 그늘 쪽 바탕색 x 텍셀, Replace 면 텍셀)
+	pub shade_color_blend: ToonShadeColorBlend,
+	/// 얼굴 그림자 맵. (R 이 문턱, 빛이 face_right 쪽에서 올 때를 그린 것, 색 자료가 아니니 ToonTextureOptions 의 is_color_data 를 false 로 짓는다, 해의 램프 자리와 받는 몫만 바꾼다, None 이면 없음, 하이파이 러시, 명조의 얼굴 그림자, 언리얼 툰의 거리장 램프 오프셋)
+	pub face_shadow_texture: Option<GlTexture>,
+	/// 얼굴 그림자 맵의 머리 앞. ([x, y, z] 월드, 기본 [0, 0, 1], 길이는 1 로 맞추고 0 이면 기본, 뼈대 캐릭터는 머리 뼈의 앞을 그리기마다 준다)
+	pub face_forward: [f64; 3],
+	/// 얼굴 그림자 맵의 머리 오른쪽. ([x, y, z] 월드, 기본 [1, 0, 0], 얼굴 UV 의 u 가 커지는 쪽, 길이는 1 로 맞추고 0 이면 기본)
+	pub face_right: [f64; 3],
+	/// 얼굴 그림자 맵 문턱 경계의 부드러움. (기본 0.02)
+	pub face_shadow_softness: f64,
+	/// 머리카락 하이라이트 첫째 겹 색. ([r, g, b] sRGB, 기본 흰색)
+	pub hair_highlight_color: [f64; 3],
+	/// 머리카락 하이라이트 첫째 겹 세기. (기본 0 이면 끔, 둘째 겹과 함께 0 이면 기능 비트로 셈이 빠진다)
+	pub hair_highlight_strength: f64,
+	/// 머리카락 하이라이트 첫째 겹 지수. (기본 80, 클수록 띠가 가늘다)
+	pub hair_highlight_exponent: f64,
+	/// 머리카락 하이라이트 첫째 겹 이동. (기본 0.1, 접선을 노멀 쪽으로 옮겨 띠를 결을 따라 옮긴다)
+	pub hair_highlight_shift: f64,
+	/// 머리카락 하이라이트 둘째 겹 색. ([r, g, b] sRGB, 기본 [1, 0.9, 0.8])
+	pub hair_highlight_secondary_color: [f64; 3],
+	/// 머리카락 하이라이트 둘째 겹 세기. (기본 0 이면 끔)
+	pub hair_highlight_secondary_strength: f64,
+	/// 머리카락 하이라이트 둘째 겹 지수. (기본 20)
+	pub hair_highlight_secondary_exponent: f64,
+	/// 머리카락 하이라이트 둘째 겹 이동. (기본 -0.1)
+	pub hair_highlight_secondary_shift: f64,
+	/// 머리카락 하이라이트 띠 경계의 부드러움. (기본 0.1)
+	pub hair_highlight_feather: f64,
+	/// 머리카락 결 접선의 UV 쪽. (기본 ToonHairTangentAxis::V, 원본 hairTangentAxis "v" 와 "u")
+	pub hair_tangent_axis: ToonHairTangentAxis,
+	/// 머리카락 이동 텍스처. (R 을 텍셀마다 두 겹의 이동에 더하는 잡음, 0 ~ 1 을 -0.5 ~ 0.5 로, 색 자료가 아니니 is_color_data 를 false 로, 하이라이트를 켠 그리기만 읽는다, None 이면 없음)
+	pub hair_shift_texture: Option<GlTexture>,
 	/// 매트캡 텍스처. (보기 공간 노멀로 읽는 공 그림, None 이면 없음)
 	pub matcap_texture: Option<GlTexture>,
 	/// 매트캡 세기.
@@ -1809,6 +1967,23 @@ impl Default for ToonDrawOptions<'_> {
 			box_projection_scale: 0.0,
 			minimum_brightness: 0.0,
 			mask_texture: None,
+			shade_color_texture: None,
+			shade_color_blend: ToonShadeColorBlend::Multiply,
+			face_shadow_texture: None,
+			face_forward: FACE_FORWARD,
+			face_right: FACE_RIGHT,
+			face_shadow_softness: 0.02,
+			hair_highlight_color: [1.0; 3],
+			hair_highlight_strength: 0.0,
+			hair_highlight_exponent: 80.0,
+			hair_highlight_shift: 0.1,
+			hair_highlight_secondary_color: [1.0, 0.9, 0.8],
+			hair_highlight_secondary_strength: 0.0,
+			hair_highlight_secondary_exponent: 20.0,
+			hair_highlight_secondary_shift: -0.1,
+			hair_highlight_feather: 0.1,
+			hair_tangent_axis: ToonHairTangentAxis::V,
+			hair_shift_texture: None,
 			matcap_texture: None,
 			matcap_strength: 1.0,
 			matcap_blend: ToonMatcapBlend::Multiply,
@@ -2172,6 +2347,23 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& options.box_projection_scale == other.box_projection_scale
 		&& options.minimum_brightness == other.minimum_brightness
 		&& options.mask_texture == other.mask_texture
+		&& options.shade_color_texture == other.shade_color_texture
+		&& options.shade_color_blend == other.shade_color_blend
+		&& options.face_shadow_texture == other.face_shadow_texture
+		&& options.face_forward == other.face_forward
+		&& options.face_right == other.face_right
+		&& options.face_shadow_softness == other.face_shadow_softness
+		&& options.hair_highlight_color == other.hair_highlight_color
+		&& options.hair_highlight_strength == other.hair_highlight_strength
+		&& options.hair_highlight_exponent == other.hair_highlight_exponent
+		&& options.hair_highlight_shift == other.hair_highlight_shift
+		&& options.hair_highlight_secondary_color == other.hair_highlight_secondary_color
+		&& options.hair_highlight_secondary_strength == other.hair_highlight_secondary_strength
+		&& options.hair_highlight_secondary_exponent == other.hair_highlight_secondary_exponent
+		&& options.hair_highlight_secondary_shift == other.hair_highlight_secondary_shift
+		&& options.hair_highlight_feather == other.hair_highlight_feather
+		&& options.hair_tangent_axis == other.hair_tangent_axis
+		&& options.hair_shift_texture == other.hair_shift_texture
 		&& options.matcap_texture == other.matcap_texture
 		&& options.matcap_strength == other.matcap_strength
 		&& options.matcap_blend == other.matcap_blend
@@ -2188,7 +2380,30 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 }
 
 //==============================================================================
-/// 재질 블록 값 쓰기. (원본 writeMaterialBlockValues, 그리기 꼴을 ToonDrawMaterial 의 float 52 로 푼다, 차례는 셰이더의 블록 선언과 같다)
+/// 얼굴 그림자 맵의 머리 앞 기본값. (월드)
+const FACE_FORWARD: [f64; 3] = [0.0, 0.0, 1.0];
+/// 얼굴 그림자 맵의 머리 오른쪽 기본값. (월드)
+const FACE_RIGHT: [f64; 3] = [1.0, 0.0, 0.0];
+
+//==============================================================================
+/// 단위 벡터. (원본 writeUnitVector, 길이로 나누고 길이가 0 이면 기본 방향)
+//==============================================================================
+fn read_unit_vector(vector: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+	let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+	let source = if length > 0.0 { vector } else { fallback };
+	let scale = if length > 0.0 { 1.0 / length } else { 1.0 };
+	[source[0] * scale, source[1] * scale, source[2] * scale]
+}
+
+//==============================================================================
+/// 머리카락 하이라이트를 켰는지. (원본 isHairHighlightGiven, 두 겹의 세기 가운데 하나라도 0 보다 크면 참)
+//==============================================================================
+fn is_hair_highlight_given(options: &ToonDrawOptions) -> bool {
+	options.hair_highlight_strength > 0.0 || options.hair_highlight_secondary_strength > 0.0
+}
+
+//==============================================================================
+/// 재질 블록 값 쓰기. (원본 writeMaterialBlockValues, 그리기 꼴을 ToonDrawMaterial 의 float 76 으로 푼다, 차례는 셰이더의 블록 선언과 같다)
 //==============================================================================
 fn write_material_block_values(values: &mut [f32], options: &ToonDrawOptions) {
 	let is_given = |texture: Option<GlTexture>| if texture.is_some() { 1.0 } else { 0.0 };
@@ -2198,6 +2413,10 @@ fn write_material_block_values(values: &mut [f32], options: &ToonDrawOptions) {
 	let decal_uv_transform = options.decal_uv_transform;
 	let decal_color = options.decal_color;
 	let angel_ring_color = options.angel_ring_color;
+	let face_forward = read_unit_vector(options.face_forward, FACE_FORWARD);
+	let face_right = read_unit_vector(options.face_right, FACE_RIGHT);
+	let hair_highlight_color = options.hair_highlight_color;
+	let hair_highlight_secondary_color = options.hair_highlight_secondary_color;
 	let list: [f64; MATERIAL_BLOCK_FLOAT_COUNT] = [
 		tint_color[0], tint_color[1], tint_color[2], tint_color[3],
 		emissive_color[0], emissive_color[1], emissive_color[2], options.emissive_intensity,
@@ -2219,7 +2438,13 @@ fn write_material_block_values(values: &mut [f32], options: &ToonDrawOptions) {
 		if options.receives_shadow { 1.0 } else { 0.0 },
 		options.shade_offset,
 		is_given(options.normal_texture), options.normal_scale, options.box_projection_scale.max(0.0), 0.0,
-		is_given(options.mask_texture), options.minimum_brightness.max(0.0), 0.0, 0.0,
+		is_given(options.mask_texture), options.minimum_brightness.max(0.0), is_given(options.shade_color_texture), if options.shade_color_blend == ToonShadeColorBlend::Replace { 1.0 } else { 0.0 },
+		face_forward[0], face_forward[1], face_forward[2], options.face_shadow_softness.max(0.0001),
+		face_right[0], face_right[1], face_right[2], is_given(options.face_shadow_texture),
+		hair_highlight_color[0], hair_highlight_color[1], hair_highlight_color[2], options.hair_highlight_strength.max(0.0),
+		hair_highlight_secondary_color[0], hair_highlight_secondary_color[1], hair_highlight_secondary_color[2], options.hair_highlight_secondary_strength.max(0.0),
+		options.hair_highlight_exponent.max(0.0001), options.hair_highlight_shift, options.hair_highlight_secondary_exponent.max(0.0001), options.hair_highlight_secondary_shift,
+		options.hair_highlight_feather.max(0.0001), if options.hair_tangent_axis == ToonHairTangentAxis::U { 1.0 } else { 0.0 }, if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { 1.0 } else { 0.0 }, 0.0,
 	];
 	for (value, source) in values.iter_mut().zip(list.iter()) {
 		*value = *source as f32;
@@ -3106,7 +3331,7 @@ impl ToonRenderer {
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			solid_program.use_program(gl);
-			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT)] {
+			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT)] {
 				gl.uniform_1_i32(solid_program.get_uniform_location(gl, name).as_ref(), unit as i32);
 			}
 			for program in [&solid_program, &outline_program, &depth_program] {
@@ -3176,7 +3401,7 @@ impl ToonRenderer {
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			solid_program.use_program(gl);
-			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("ambientOcclusionTexture", AMBIENT_OCCLUSION_TEXTURE_UNIT)] {
+			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT), ("ambientOcclusionTexture", AMBIENT_OCCLUSION_TEXTURE_UNIT)] {
 				if !is_ambient_occlusion && name == "ambientOcclusionTexture" {
 					continue;
 				}
@@ -3279,6 +3504,10 @@ impl ToonRenderer {
 			| (if options.normal_texture.is_some() { TOON_FEATURE_NORMAL_MAP } else { 0 })
 			| (if options.box_projection_scale > 0.0 { TOON_FEATURE_BOX_PROJECTION } else { 0 })
 			| (if options.mask_texture.is_some() { TOON_FEATURE_MASK_TEXTURE } else { 0 })
+			| (if options.shade_color_texture.is_some() { TOON_FEATURE_SHADE_COLOR_TEXTURE } else { 0 })
+			| (if options.face_shadow_texture.is_some() { TOON_FEATURE_FACE_SHADOW_TEXTURE } else { 0 })
+			| (if is_hair_highlight_given(options) { TOON_FEATURE_HAIR_HIGHLIGHT } else { 0 })
+			| (if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { TOON_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
 	}
 
 	//==============================================================================
@@ -4864,6 +5093,35 @@ impl ToonRenderer {
 	/// 	Ok(())
 	/// }
 	/// ```
+	///
+	/// 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 (왼쪽부터, 얼굴 맵은 u 가 커질수록 문턱이 커지는 기울기)
+	/// ```rust,no_run
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonHairTangentAxis, ToonPartOptions, ToonRenderer, ToonShadeColorBlend, ToonTextureOptions, Vector3};
+	///
+	/// fn draw_stylized(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.45, 32, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let shade_color_texture = renderer.create_texture(gl, 1, 1, &[200, 120, 150, 255], ToonTextureOptions { is_mipmapped: false, ..ToonTextureOptions::default() })?;
+	/// 	let mut face_shadow_data = vec![0u8; 16 * 4];
+	/// 	for index in 0..16 {
+	/// 		let threshold = (index as f64 / 15.0 * 255.0).round() as u8;
+	/// 		face_shadow_data[index * 4..index * 4 + 4].copy_from_slice(&[threshold, threshold, threshold, 255]);
+	/// 	}
+	/// 	let face_shadow_texture = renderer.create_texture(gl, 16, 1, &face_shadow_data, ToonTextureOptions { is_mipmapped: false, is_color_data: false, ..ToonTextureOptions::default() })?;
+	/// 	renderer.set_sun_direction([-0.8, -0.3, -0.5]);
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.5, 4.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(-1.0, 0.0, 0.0), ToonDrawOptions { shade_color_texture: Some(shade_color_texture), shade_color_blend: ToonShadeColorBlend::Multiply, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { face_shadow_texture: Some(face_shadow_texture), face_forward: [0.0, 0.0, 1.0], face_right: [1.0, 0.0, 0.0], face_shadow_softness: 0.04, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(1.0, 0.0, 0.0), ToonDrawOptions { hair_highlight_strength: 0.7, hair_highlight_exponent: 60.0, hair_highlight_secondary_strength: 0.4, hair_tangent_axis: ToonHairTangentAxis::V, ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	renderer.delete_texture(gl, shade_color_texture);
+	/// 	renderer.delete_texture(gl, face_shadow_texture);
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
 	pub fn draw_mesh(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions) {
 		if options.is_culled && !self.is_visible(mesh, model_matrix) {
@@ -5887,6 +6145,10 @@ impl ToonRenderer {
 		self.bind_texture_unit(gl, ANGEL_RING_TEXTURE_UNIT, options.angel_ring_texture);
 		self.bind_texture_unit(gl, NORMAL_TEXTURE_UNIT, options.normal_texture);
 		self.bind_texture_unit(gl, MASK_TEXTURE_UNIT, options.mask_texture);
+		self.bind_texture_unit(gl, SHADE_COLOR_TEXTURE_UNIT, options.shade_color_texture);
+		self.bind_texture_unit(gl, FACE_SHADOW_TEXTURE_UNIT, options.face_shadow_texture);
+		// 머리카락 이동 텍스처는 하이라이트를 켠 그리기만 묶는다. (원본 DRAW_STATE_HAIR_SHIFT_TEXTURE)
+		self.bind_texture_unit(gl, HAIR_SHIFT_TEXTURE_UNIT, if is_hair_highlight_given(&options) { options.hair_shift_texture } else { None });
 		ToonRenderer::bind_texture_2d(gl, LOCAL_SHADOW_TEXTURE_UNIT, self.local_shadow_input.as_ref().map(|local_shadow_input| local_shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		if let Some(ambient_occlusion_input) = self.ambient_occlusion_input.as_ref() {
 			ToonRenderer::bind_texture_2d(gl, AMBIENT_OCCLUSION_TEXTURE_UNIT, ambient_occlusion_input.texture);

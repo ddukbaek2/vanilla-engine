@@ -455,6 +455,32 @@ fn instance_layout_shader_sources_match_original() {
 }
 
 //==============================================================================
+/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
+//==============================================================================
+#[test]
+fn solid_fragment_shader_sources_match_original() {
+	use crate::ColorSpace;
+	let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+	if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+		println!("(원본 저장소가 없어 몸 조각 셰이더 글 견주기는 건너뜀)");
+		return;
+	}
+	let probe = format!("{}/tests/assets/toonshaderprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+	let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+	assert!(output.status.success(), "원본 셰이더 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+	let text = String::from_utf8(output.stdout).unwrap();
+	let read_field = |name: &str| -> String {
+		let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+		serde_like_unescape(&line[name.len() + 1..])
+	};
+	let layout = crate::ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceShape", 2)]).unwrap();
+	let sources = crate::compose_toon_program_sources(None, Some(&layout), false, ColorSpace::Gamma, &[]);
+	assert_eq!(sources.solid_fragment_shader, read_field("solidfragment"), "몸 조각 셰이더 글");
+	let reduced_sources = crate::compose_toon_program_sources(None, None, true, ColorSpace::Linear, &["shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"]);
+	assert_eq!(reduced_sources.solid_fragment_shader, read_field("solidfragmentreduced"), "갈래를 지운 몸 조각 셰이더 글");
+}
+
+//==============================================================================
 /// 탭과 줄바꿈을 \t, \n, \\ 로 적은 한 줄 풀기. (셰이더 뽑기 도구의 줄 꼴)
 //==============================================================================
 fn serde_like_unescape(text: &str) -> String {

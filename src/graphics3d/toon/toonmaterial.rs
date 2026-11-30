@@ -116,6 +116,53 @@ pub enum ToonMatcapBlend {
 }
 
 //==============================================================================
+/// 그늘 색 텍스처를 쓰는 방식. (Multiply 는 그늘 쪽 바탕색에 텍셀을 곱함, Replace 는 그늘 쪽 바탕색을 텍셀로 바꿈, 원본 ToonShadeColorBlend)
+/// - Multiply 는 길티기어 Xrd 의 틴트 텍스처(그늘에서 얼마나 어두워지는지), Replace 는 유니티 툰 셰이더의 1st Shade Map 과 lilToon 의 그늘 색 텍스처(그늘 색을 그림으로) 꼴이다.
+/// - Replace 로 유니티 툰 셰이더처럼 쓰려면 그늘 램프의 그늘 단 색을 밝게 두어 텍스처 색이 그대로 보이게 한다.
+///
+/// # 예제
+/// 그늘 쪽만 붉은 기를 곱하기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonShadeColorBlend, ToonTextureOptions, Vector3};
+///
+/// fn draw_tinted_shade(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let shade_color_texture = renderer.create_texture(gl, 1, 1, &[230, 150, 170, 255], ToonTextureOptions { is_mipmapped: false, ..ToonTextureOptions::default() })?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { shade_color_texture: Some(shade_color_texture), shade_color_blend: ToonShadeColorBlend::Multiply, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_texture(gl, shade_color_texture);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonShadeColorBlend {
+	/// 그늘 쪽 바탕색에 텍셀을 곱한다.
+	#[default]
+	Multiply,
+	/// 그늘 쪽 바탕색을 텍셀로 바꾼다.
+	Replace,
+}
+
+//==============================================================================
+/// 머리카락 결 접선의 UV 쪽. (V 는 UV 의 v 쪽, U 는 u 쪽, 원본 그리기 꼴 hairTangentAxis 의 "v", "u")
+/// - 접선은 노멀 맵과 같은 화면 미분 틀에서 읽으니 모형에 접선 어트리뷰트가 없어도 된다. 머리카락 결이 v 를 따라 내려가는 UV 면 V(기본), u 를 따라가면 U 다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonHairTangentAxis {
+	/// UV 의 v 쪽 접선. (원본 "v")
+	#[default]
+	V,
+	/// UV 의 u 쪽 접선. (원본 "u")
+	U,
+}
+
+//==============================================================================
 /// 인스턴스 버퍼의 쓰임. (Static 은 한 번 올리고 오래 그림, Dynamic 은 자주 고침)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -63,6 +63,11 @@ harness = false
 name = "toonsurface"
 harness = false
 
+# 툰 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 찍기 시험. (원본 tests/graphics3d/toonstylizechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonstylize"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"
