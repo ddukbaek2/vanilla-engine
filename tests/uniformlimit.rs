@@ -3,6 +3,7 @@
 //! - WebGL2 가 보장하는 최솟값은 MAX_VERTEX_UNIFORM_VECTORS 256, MAX_FRAGMENT_UNIFORM_VECTORS 224 칸이다.
 //!   데스크탑은 4096 이라 넘어도 돌지만 안드로이드(갤럭시 Z 폴드3)는 256 에서 링크에 실패한다.
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
+//!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
 //!   툰 몸 기능 비트를 전부 켠 것(TOON_FEATURE_ALL)과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 바깥선, 그림자 깊이, 선의 판 아홉, 스키닝 렌더러, 피부 렌더러.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 돌린다. GL 컨텍스트를 짓지 못하면 실패한다.
@@ -10,10 +11,11 @@
 //==============================================================================
 use vanilla::{ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, ShaderProgram, SkinnedModelRenderer, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, compose_toon_program_sources};
 
-/// 센 결과 하나. (정점, 조각 칸)
+/// 센 결과 하나. (정점, 조각 칸, 조각 샘플러 수)
 struct Count {
 	vertex_rows: f64,
 	fragment_rows: f64,
+	fragment_samplers: i32,
 	has_joint_block: bool,
 }
 
@@ -46,6 +48,7 @@ fn count_program(gl: &GlContext, program: &ShaderProgram, vertex_source: Option<
 	let native = program.get_program();
 	let mut vertex_rows = 0.0;
 	let mut fragment_rows = 0.0;
+	let mut fragment_samplers = 0;
 	unsafe {
 		let count = gl.get_active_uniforms(native);
 		let indices: Vec<u32> = (0..count).collect();
@@ -66,10 +69,13 @@ fn count_program(gl: &GlContext, program: &ShaderProgram, vertex_source: Option<
 			}
 			if in_source(fragment_source) {
 				fragment_rows += rows;
+				if rows == 0.0 {
+					fragment_samplers += info.size;
+				}
 			}
 		}
 		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
-		Count { vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), has_joint_block }
+		Count { vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, has_joint_block }
 	}
 }
 
@@ -99,7 +105,7 @@ fn main() {
 	let mut toon_count = 0;
 
 	// 툰 몸 기능 비트: 전부 켠 것(TOON_FEATURE_ALL), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠의 조합.
-	let feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit"];
+	let feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection"];
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
 	for name in feature_name_list {
 		feature_set_list.push(vec![name]);
@@ -152,15 +158,18 @@ fn main() {
 	let mut joint_program_count = 0;
 	let mut worst_vertex = 0.0f64;
 	let mut worst_fragment = 0.0f64;
+	let mut worst_samplers = 0;
 	for (name, count) in &count_list {
-		check_count += 2;
+		check_count += 3;
 		assert!(count.vertex_rows <= 256.0, "시험 실패: {} 정점 유니폼 {} 칸이 WebGL2 최솟값 256 칸 안", name, count.vertex_rows);
 		assert!(count.fragment_rows <= 224.0, "시험 실패: {} 조각 유니폼 {} 칸이 WebGL2 최솟값 224 칸 안", name, count.fragment_rows);
+		assert!(count.fragment_samplers <= 16, "시험 실패: {} 조각 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안", name, count.fragment_samplers);
+		worst_samplers = worst_samplers.max(count.fragment_samplers);
 		worst_vertex = worst_vertex.max(count.vertex_rows);
 		worst_fragment = worst_fragment.max(count.fragment_rows);
 		joint_program_count += if count.has_joint_block { 1 } else { 0 };
 	}
 	assert!(toon_count > 100, "시험 실패: 툰 몸 기능 변형을 센 수 ({})", toon_count);
 	assert!(joint_program_count >= 40, "시험 실패: 뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count);
-	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, check_count);
+	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, check_count);
 }
