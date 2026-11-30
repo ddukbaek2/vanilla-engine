@@ -23,7 +23,7 @@ use vanilla::graphics3d::material::decode_image_bytes;
 
 type GlTexture = <glow::Context as glow::HasContext>::Texture;
 use vanilla::{
-	AmbientOcclusionEffect, AssetLoadHandle, GlContext, ImageSource, Rect, UIContextMenu, UIContextMenuItem, UIContextMenuOptions, BlobAsset, BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, Graphic, HumanSkinRenderer, ImageDescription, ImageDescriptionOptions, KeyCode, Material, Matrix4, MouseButton, RenderTarget, RenderTargetOptions, create_bezier_easing, Scene, SceneBase, SeededRandom, ComponentContext, NodeId, NodeTree, ButtonState, Paint, Pivot, TouchRecognizer, UIButton, UILabel, UIView, UIScrollView, UISlider, ShadowMap, SkinnedModel, SubsurfaceScatteringEffect, TextAlign, TextBaseline, Vector2, Vector3, SKIN_SHADING_EYE, SKIN_SHADING_FACIALHAIR, SKIN_SHADING_FLUID, SKIN_SHADING_HAIR, SKIN_SHADING_OCCLUSION, SKIN_SHADING_SKIN, SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_LAYERCOLOR, SKIN_TEXTURE_UNIT_LAYERNORMAL, SKIN_TEXTURE_UNIT_MASKATLAS, SKIN_TEXTURE_UNIT_MICRO,
+	AmbientOcclusionEffect, AssetLoadHandle, GlContext, ImageSource, Rect, UIContextMenu, UIContextMenuItem, UIContextMenuOptions, BlobAsset, BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, Graphic, HumanSkinRenderer, ImageDescription, ImageDescriptionOptions, KeyCode, Material, Matrix4, MouseButton, RenderTarget, RenderTargetOptions, create_bezier_easing, Scene, SceneBase, SeededRandom, ComponentContext, NodeId, NodeTree, ButtonState, Paint, Pivot, TouchRecognizer, UIButton, UILabel, UIView, UIScrollView, UISlider, ShadowMap, SkinnedModel, SubsurfaceScatteringEffect, Text, TextAlign, TextBaseline, Vector2, Vector3, SKIN_SHADING_EYE, SKIN_SHADING_FACIALHAIR, SKIN_SHADING_FLUID, SKIN_SHADING_HAIR, SKIN_SHADING_OCCLUSION, SKIN_SHADING_SKIN, SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_LAYERCOLOR, SKIN_TEXTURE_UNIT_LAYERNORMAL, SKIN_TEXTURE_UNIT_MASKATLAS, SKIN_TEXTURE_UNIT_MICRO,
 };
 
 //==============================================================================
@@ -39,6 +39,20 @@ const EXPRESSION_BUTTON_HEIGHT: f64 = 27.0;
 const EXPRESSION_BUTTON_GAP: f64 = 6.0;
 // 표정 단추 줄 폭 상한. (원본 #expressionPanel max-width: min(760px, 92vw), left: 50% 라 줄 폭은 화면 폭의 반을 넘지 않는다)
 const EXPRESSION_ROW_MAXIMUM_WIDTH: f64 = 760.0;
+// 좁은 화면 경계. (원본 @media (max-width: 720px), 이 폭 이하면 제목, 표정 단추, 크레딧, 옵션 패널이 좁은 화면 꼴)
+const NARROW_SCREEN_WIDTH: f64 = 720.0;
+// 좁은 화면 표정 단추. (원본 좁은 화면 .expressionButton 의 안쪽 여백 6px 9px, 글자 9px, 간격 0.12em 으로 크롬에서 잰 CSS 픽셀 값, 단추 사이 4)
+const EXPRESSION_BUTTON_NARROW_WIDTHS: [f64; 9] = [68.1, 55.9, 46.8, 66.6, 57.3, 68.1, 82.2, 57.4, 79.2];
+const EXPRESSION_BUTTON_NARROW_HEIGHT: f64 = 24.0;
+const EXPRESSION_BUTTON_NARROW_GAP: f64 = 4.0;
+// 제목, 부제 줄 높이 배율. (원본 #titleMain(굵기 200), #titleSub(굵기 300)의 line-height normal 을 크롬에서 잰 값. 글자 크기 x 배율을 반올림하면 맞는다:
+// 제목 24px 은 29, 58px 은 69, 부제 9px 은 11, 12px 은 15)
+const TITLE_LINE_HEIGHT_RATIO: f64 = 1.19;
+const SUBTITLE_LINE_HEIGHT_RATIO: f64 = 1.24;
+// 사이트 단추. (원본 #homeLink: 글자 clamp(9px, 1.2vw, 12px), 간격 0.45em, 안쪽 여백 10px 22px, 테두리 1. 글자 폭은 크롬에서 잰 글자 크기당 16.6, 12px 이면 245.2 x 37, 9px 이면 195.4 x 33)
+const HOME_LINK_TEXT_WIDTH_RATIO: f64 = 16.6;
+// 크레딧 글 노드 수. (좁은 화면에서는 쓸 수 있는 폭을 넘는 줄이 낱말 사이에서 나뉘어 줄이 는다)
+const FOOTER_NODE_COUNT: usize = 12;
 const FOOTER_LINES: [&str; 3] = [
 	"DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM",
 	"CHARACTER: EPIC METAHUMAN (WALTER PRESET, EXPRESSION WRINKLE MAPS, RIGLOGIC BAKED TO ARKIT SHAPES, GROOM CARDS), EXPRESSIONS: ARKIT BLENDSHAPE PRESETS",
@@ -778,7 +792,6 @@ struct FaceResources {
 	thumbnail_pass: FullscreenPass,
 	thumbnail_texture_list: Vec<GlTexture>,
 	image_byte_total: f64,
-	retained_image_byte_total: f64,
 }
 
 //==============================================================================
@@ -828,7 +841,6 @@ struct OldFaceScene {
 	menu_row_label_ids: Vec<(NodeId, NodeId)>,
 	menu_row_band_ids: Vec<NodeId>,
 	frame_start_instant: web_time::Instant,
-	last_tick_instant: Option<web_time::Instant>,
 	menu_test_frame: u32,
 	loading_done_instant: Option<web_time::Instant>,
 }
@@ -851,6 +863,9 @@ struct OldFaceUi {
 	slider_value_ids: Vec<NodeId>,
 	value_texts: Vec<String>,
 	laid_out_panel: (bool, f64, f64),
+	laid_out_narrow: Option<bool>,
+	laid_out_footer: (bool, f64),
+	laid_out_home_font: f64,
 	expression_button_ids: Vec<NodeId>,
 	expression_fill_ids: Vec<NodeId>,
 	home_id: NodeId,
@@ -883,6 +898,11 @@ fn create_label_node(node_tree: &mut NodeTree, parent_id: NodeId, name: &str, si
 	label.set_text_align(text_align);
 	label.set_text_baseline(TextBaseline::Middle);
 	label_id
+}
+
+// 단추 바탕 노드 아래의 글 노드. (바탕의 UIView 가 붙을 때 content 자식을 먼저 만들어 글 노드는 첫 자식이 아니다)
+fn find_label_child(node_tree: &NodeTree, parent_id: NodeId) -> Option<NodeId> {
+	node_tree.get_child_ids(parent_id).iter().copied().find(|child_id| node_tree[*child_id].get_component::<UILabel>().is_some())
 }
 
 // 글자 간격이 있는 글 노드. (CSS letter-spacing 값을 픽셀로 준다)
@@ -945,6 +965,12 @@ impl OldFaceScene {
 			expression_button_ids.push(button_id);
 			expression_fill_ids.push(fill_id);
 		}
+		// 크레딧은 사이트 단추보다 먼저 만든다. (원본 DOM 에서 #footerNote 가 #homeLink 앞이라 겹치면 단추가 덮는다)
+		let mut footer_ids = Vec::new();
+		for line_index in 0..FOOTER_NODE_COUNT {
+			let line = FOOTER_LINES.get(line_index).copied().unwrap_or("");
+			footer_ids.push(create_spaced_label_node(node_tree, root_id, &format!("footer{}", line_index), Vector2::create(1200.0, 18.0), line, 9.5, create_color(242.0, 236.0, 226.0, 0.5), TextAlign::Left, 0.16 * 9.5));
+		}
 		let (home_id, _) = create_pill_button(node_tree, root_id, "home", Vector2::create(245.2, 37.0), "VANILLAPUNCH.COM", 12.0, light, create_color(80.0, 77.0, 76.0, 1.0), create_color(78.0, 72.0, 66.0, 0.75), 18.5, 0.45 * 12.0);
 		// 누르면 새 탭처럼 바닐라펀치 사이트를 연다. (원본 a href, target _blank)
 		if let Some(button) = node_tree[home_id].get_component_mut::<UIButton>() {
@@ -953,10 +979,6 @@ impl OldFaceScene {
 					engine.open_url("https://vanillapunch.com/tools/");
 				}
 			}));
-		}
-		let mut footer_ids = Vec::new();
-		for (line_index, line) in FOOTER_LINES.iter().enumerate() {
-			footer_ids.push(create_spaced_label_node(node_tree, root_id, &format!("footer{}", line_index), Vector2::create(1200.0, 18.0), line, 9.5, create_color(242.0, 236.0, 226.0, 0.5), TextAlign::Left, 0.16 * 9.5));
 		}
 		// 옵션 패널은 맨 뒤에 만든다. (원본 z-index 5, 표정 단추 위에 그려진다)
 		let option_values = self.option_values.clone();
@@ -1105,7 +1127,7 @@ impl OldFaceScene {
 		let loading_fill_id = create_box_node(node_tree, loading_bar_id, "loadingFill", Vector2::create(0.0, 2.0));
 		node_tree[loading_fill_id].add_component(Paint::create_with_color(create_color(212.0, 176.0, 106.0, 0.9)));
 		let loading_detail_id = create_spaced_label_node(node_tree, loading_id, "loadingDetail", Vector2::create(600.0, 11.0), "", 9.0, create_color(242.0, 236.0, 226.0, 0.35), TextAlign::Center, 0.3 * 9.0);
-		self.ui = Some(OldFaceUi { title_id, divider_id, subtitle_id, options_id, options_fill_id, options_title_id, options_hit_id, options_divider_id, options_scroll_id, options_content_height, toggle_state_ids, slider_value_ids, value_texts: vec![String::new(); SLIDER_COUNT + 9], laid_out_panel: (true, 0.0, 0.0), expression_button_ids, expression_fill_ids, home_id, footer_ids, slider_ids, menu_id, loading_id, loading_label_id, loading_bar_id, loading_fill_id, loading_detail_id });
+		self.ui = Some(OldFaceUi { title_id, divider_id, subtitle_id, options_id, options_fill_id, options_title_id, options_hit_id, options_divider_id, options_scroll_id, options_content_height, toggle_state_ids, slider_value_ids, value_texts: vec![String::new(); SLIDER_COUNT + 9], laid_out_panel: (true, 0.0, 0.0), laid_out_narrow: None, laid_out_footer: (false, -1.0), laid_out_home_font: 0.0, expression_button_ids, expression_fill_ids, home_id, footer_ids, slider_ids, menu_id, loading_id, loading_label_id, loading_bar_id, loading_fill_id, loading_detail_id });
 		self.refresh_expression_buttons();
 	}
 
@@ -1123,24 +1145,33 @@ impl OldFaceScene {
 		};
 		let node_tree = self.scene_base.get_node_tree_mut();
 		let center_x = canvas_size.x * 0.5;
-		let title_font = (canvas_size.x * 0.05).clamp(26.0, 58.0);
+		let is_narrow = canvas_size.x <= NARROW_SCREEN_WIDTH;
+		// 제목 글자 clamp(26px, 5vw, 58px), 간격 0.5em. 좁은 화면은 24px, 간격 0.32em. (원본 #titleMain)
+		let title_font = if is_narrow { 24.0 } else { (canvas_size.x * 0.05).clamp(26.0, 58.0) };
 		let sub_font = (canvas_size.x * 0.012).clamp(9.0, 12.0);
 		// 제목과 부제는 원본 text-indent 와 같게 글자 간격의 반만큼 오른쪽으로 둔다.
-		let title_spacing = 0.5 * title_font;
-		node_tree[ui.title_id].set_local_position(Vector2::create(center_x - 450.0 + title_spacing * 0.5, canvas_size.y * 0.07 - 5.0));
+		// 세로: 제목 줄 상자 위 끝이 화면 7%, 그 아래 틈 14 에 가는 줄 1, 틈 12 에 부제 줄 상자. (원본 #titleDivider margin 14px auto 12px, 줄 상자 높이는 글자 크기에 따른다)
+		let title_spacing = title_font * if is_narrow { 0.32 } else { 0.5 };
+		let title_top = canvas_size.y * 0.07;
+		let title_line_height = (title_font * TITLE_LINE_HEIGHT_RATIO).round();
+		node_tree[ui.title_id].set_local_position(Vector2::create(center_x - 450.0 + title_spacing * 0.5, title_top + title_line_height * 0.5 - 40.0));
 		if let Some(label) = node_tree[ui.title_id].get_component_mut::<UILabel>() {
 			label.set_font_size(title_font);
 			label.set_letter_spacing(title_spacing);
 		}
-		node_tree[ui.divider_id].set_local_position(Vector2::create(center_x - 120.0, canvas_size.y * 0.07 - 5.0 + 80.0 + 8.0));
+		// 가는 줄 폭 min(240px, 40vw).
+		let divider_width = 240.0_f64.min(canvas_size.x * 0.4);
+		let divider_top = title_top + title_line_height + 14.0;
+		node_tree[ui.divider_id].set_content_size(Vector2::create(divider_width, 1.0));
+		node_tree[ui.divider_id].set_local_position(Vector2::create(center_x - divider_width * 0.5, divider_top));
 		let sub_spacing = 0.85 * sub_font;
-		node_tree[ui.subtitle_id].set_local_position(Vector2::create(center_x - 300.0 + sub_spacing * 0.5, canvas_size.y * 0.07 - 5.0 + 80.0 + 18.0));
+		let sub_line_height = (sub_font * SUBTITLE_LINE_HEIGHT_RATIO).round();
+		node_tree[ui.subtitle_id].set_local_position(Vector2::create(center_x - 300.0 + sub_spacing * 0.5, divider_top + 1.0 + 12.0 + sub_line_height * 0.5 - 10.0));
 		if let Some(label) = node_tree[ui.subtitle_id].get_component_mut::<UILabel>() {
 			label.set_font_size(sub_font);
 			label.set_letter_spacing(sub_spacing);
 		}
 		// 옵션 패널. (접힘은 제목 알약, 펼침은 폭 372 에 높이는 화면 높이 - 48 까지(원본 updatePanelLimits). 폭 720 이하는 폭 316, 여백 10)
-		let is_narrow = canvas_size.x <= 720.0;
 		let panel_width = if is_collapsed { 122.0 } else if is_narrow { 318.0 } else { 374.0 };
 		let panel_margin = if is_narrow { 10.0 } else { 18.0 };
 		let panel_height = if is_collapsed { 34.0 } else { (34.0 + 1.0 + ui.options_content_height + 1.0).min((hud_top - 30.0).max(120.0) + 2.0) };
@@ -1167,13 +1198,42 @@ impl OldFaceScene {
 			}
 		}
 		// 표정 단추 줄. (원본 flex-wrap: 줄 폭 min(화면 폭의 반, 760, 92vw) 안에 차례로 채우고 넘치면 다음 줄, 줄마다 가운데 맞춤, 맨 아래 줄의 아래 끝이 화면 아래에서 5.5% + 56px)
-		let bottom_y = canvas_size.y - (canvas_size.y * 0.055 + 56.0);
+		// 좁은 화면은 단추 안쪽 여백 6px 9px, 글자 9px, 간격 0.12em, 단추 사이 4, 아래 끝 5.5% + 50px. (원본 @media (max-width: 720px))
+		let (button_widths, button_height, button_gap, button_bottom) = if is_narrow { (&EXPRESSION_BUTTON_NARROW_WIDTHS, EXPRESSION_BUTTON_NARROW_HEIGHT, EXPRESSION_BUTTON_NARROW_GAP, 50.0) } else { (&EXPRESSION_BUTTON_WIDTHS, EXPRESSION_BUTTON_HEIGHT, EXPRESSION_BUTTON_GAP, 56.0) };
+		if ui.laid_out_narrow != Some(is_narrow) {
+			ui.laid_out_narrow = Some(is_narrow);
+			let (font_size, letter_spacing) = if is_narrow { (9.0, 0.12 * 9.0) } else { (10.0, 0.18 * 10.0) };
+			for (button_index, button_id) in ui.expression_button_ids.iter().enumerate() {
+				let size = Vector2::create(button_widths[button_index], button_height);
+				let fill_size = Vector2::create(size.x - 2.0, size.y - 2.0);
+				let round_size = size.y * 0.5;
+				node_tree[*button_id].set_content_size(size);
+				if let Some(paint) = node_tree[*button_id].get_component_mut::<Paint>() {
+					paint.set_round_size(round_size);
+				}
+				let fill_id = ui.expression_fill_ids[button_index];
+				node_tree[fill_id].set_content_size(fill_size);
+				if let Some(view) = node_tree[fill_id].get_component_mut::<UIView>() {
+					view.set_backdrop_corner_radius((round_size - 1.0).min(fill_size.x.min(fill_size.y) * 0.5));
+				}
+				if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
+					paint.set_round_size(round_size - 1.0);
+				}
+				let text_id = find_label_child(node_tree, fill_id).expect("text");
+				node_tree[text_id].set_content_size(fill_size);
+				if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
+					label.set_font_size(font_size);
+					label.set_letter_spacing(letter_spacing);
+				}
+			}
+		}
+		let bottom_y = canvas_size.y - (canvas_size.y * 0.055 + button_bottom);
 		let row_limit = (canvas_size.x * 0.5).min(EXPRESSION_ROW_MAXIMUM_WIDTH).min(canvas_size.x * 0.92);
 		let mut row_ranges: Vec<(usize, usize)> = Vec::new();
 		let mut row_start = 0;
 		let mut row_width = 0.0;
-		for (button_index, button_width) in EXPRESSION_BUTTON_WIDTHS.iter().enumerate() {
-			let next_width = if button_index == row_start { *button_width } else { row_width + EXPRESSION_BUTTON_GAP + button_width };
+		for (button_index, button_width) in button_widths.iter().enumerate() {
+			let next_width = if button_index == row_start { *button_width } else { row_width + button_gap + button_width };
 			if button_index > row_start && next_width > row_limit {
 				row_ranges.push((row_start, button_index));
 				row_start = button_index;
@@ -1183,15 +1243,15 @@ impl OldFaceScene {
 				row_width = next_width;
 			}
 		}
-		row_ranges.push((row_start, EXPRESSION_BUTTON_WIDTHS.len()));
+		row_ranges.push((row_start, button_widths.len()));
 		let row_count = row_ranges.len();
 		for (row_index, (start, end)) in row_ranges.iter().enumerate() {
-			let row_width: f64 = EXPRESSION_BUTTON_WIDTHS[*start..*end].iter().sum::<f64>() + EXPRESSION_BUTTON_GAP * ((end - start - 1) as f64);
+			let row_width: f64 = button_widths[*start..*end].iter().sum::<f64>() + button_gap * ((end - start - 1) as f64);
 			let mut x = center_x - row_width * 0.5;
-			let y = bottom_y - EXPRESSION_BUTTON_HEIGHT - (row_count - 1 - row_index) as f64 * (EXPRESSION_BUTTON_HEIGHT + EXPRESSION_BUTTON_GAP);
+			let y = bottom_y - button_height - (row_count - 1 - row_index) as f64 * (button_height + button_gap);
 			for button_index in *start..*end {
 				node_tree[ui.expression_button_ids[button_index]].set_local_position(Vector2::create(x, y));
-				x += EXPRESSION_BUTTON_WIDTHS[button_index] + EXPRESSION_BUTTON_GAP;
+				x += button_widths[button_index] + button_gap;
 			}
 		}
 		// 로딩 화면은 화면 전체를 덮고, 세 줄(글자 15, 틈 14, 막대 2, 틈 14, 상세 11)을 가운데에 쌓는다. 글자 간격의 반만큼 오른쪽으로 둔다. (원본 text-indent)
@@ -1200,9 +1260,62 @@ impl OldFaceScene {
 		node_tree[ui.loading_label_id].set_local_position(Vector2::create(center_x - 200.0 + 0.6 * 11.0 * 0.5, loading_top));
 		node_tree[ui.loading_bar_id].set_local_position(Vector2::create(center_x - 130.0, loading_top + 29.0));
 		node_tree[ui.loading_detail_id].set_local_position(Vector2::create(center_x - 300.0 + 0.3 * 9.0 * 0.5, loading_top + 45.0));
-		node_tree[ui.home_id].set_local_position(Vector2::create(center_x - 122.6, canvas_size.y - canvas_size.y * 0.055 - 37.0));
-		for (line_index, footer_id) in ui.footer_ids.iter().enumerate() {
-			node_tree[*footer_id].set_local_position(Vector2::create(18.0, canvas_size.y - 16.0 - 18.0 * (FOOTER_LINES.len() - line_index) as f64));
+		// 사이트 단추는 아래에서 5.5%, 가운데. 크기는 글자 크기를 따른다. (좁은 화면에서는 9px 로 줄어 195.4 x 33)
+		let home_font = (canvas_size.x * 0.012).clamp(9.0, 12.0);
+		let home_size = Vector2::create(46.0 + home_font * HOME_LINK_TEXT_WIDTH_RATIO, 22.0 + (home_font * SUBTITLE_LINE_HEIGHT_RATIO).round());
+		if ui.laid_out_home_font != home_font {
+			ui.laid_out_home_font = home_font;
+			let home_spacing = 0.45 * home_font;
+			let fill_size = Vector2::create(home_size.x - 2.0, home_size.y - 2.0);
+			let round_size = home_size.y * 0.5;
+			node_tree[ui.home_id].set_content_size(home_size);
+			if let Some(paint) = node_tree[ui.home_id].get_component_mut::<Paint>() {
+				paint.set_round_size(round_size);
+			}
+			let fill_id = node_tree.get_child_ids(ui.home_id).iter().copied().find(|child_id| node_tree[*child_id].get_component::<Paint>().is_some()).expect("fill");
+			node_tree[fill_id].set_content_size(fill_size);
+			if let Some(view) = node_tree[fill_id].get_component_mut::<UIView>() {
+				view.set_backdrop_corner_radius((round_size - 1.0).min(fill_size.x.min(fill_size.y) * 0.5));
+			}
+			if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
+				paint.set_round_size(round_size - 1.0);
+			}
+			let text_id = find_label_child(node_tree, fill_id).expect("text");
+			node_tree[text_id].set_content_size(fill_size);
+			node_tree[text_id].set_local_position(Vector2::create(home_spacing * 0.5, 0.0));
+			if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
+				label.set_font_size(home_font);
+				label.set_letter_spacing(home_spacing);
+			}
+		}
+		node_tree[ui.home_id].set_local_position(Vector2::create(center_x - home_size.x * 0.5, canvas_size.y - canvas_size.y * 0.055 - home_size.y));
+		// 크레딧. (원본 #footerNote: 왼쪽 18, 아래 16, 글자 9.5px, 간격 0.16em, 줄 높이 1.9.
+		// 좁은 화면은 왼쪽과 오른쪽 10, 아래 10, 글자 8px, 간격 0.08em, 줄 높이 1.6. 쓸 수 있는 폭을 넘는 줄은 원본처럼 낱말 사이에서 나눈다)
+		let (footer_left, footer_bottom, footer_font, footer_spacing, footer_line_height) = if is_narrow { (10.0, 10.0, 8.0, 0.08 * 8.0, 8.0 * 1.6) } else { (18.0, 16.0, 9.5, 0.16 * 9.5, 18.0) };
+		let footer_maximum_width = canvas_size.x - footer_left - if is_narrow { 10.0 } else { 0.0 };
+		let mut footer_line_count = ui.footer_ids.iter().filter(|footer_id| node_tree[**footer_id].is_visible()).count();
+		if ui.laid_out_footer != (is_narrow, footer_maximum_width) {
+			ui.laid_out_footer = (is_narrow, footer_maximum_width);
+			let mut line_list: Vec<String> = Vec::new();
+			for source in FOOTER_LINES.iter() {
+				let mut measure_text = Text::create_with_text(source, footer_font);
+				measure_text.set_letter_spacing(footer_spacing);
+				line_list.extend(measure_text.wrap_lines_without_graphic(footer_maximum_width).unwrap_or_else(|| vec![source.to_string()]));
+			}
+			line_list.truncate(ui.footer_ids.len());
+			footer_line_count = line_list.len();
+			for (node_index, footer_id) in ui.footer_ids.iter().enumerate() {
+				node_tree[*footer_id].set_visible(node_index < footer_line_count);
+				node_tree[*footer_id].set_content_size(Vector2::create(1200.0, footer_line_height));
+				if let Some(label) = node_tree[*footer_id].get_component_mut::<UILabel>() {
+					label.set_text(line_list.get(node_index).map(String::as_str).unwrap_or(""));
+					label.set_font_size(footer_font);
+					label.set_letter_spacing(footer_spacing);
+				}
+			}
+		}
+		for (line_index, footer_id) in ui.footer_ids.iter().enumerate().take(footer_line_count) {
+			node_tree[*footer_id].set_local_position(Vector2::create(footer_left, canvas_size.y - footer_bottom - footer_line_height * (footer_line_count - line_index) as f64));
 		}
 	}
 
@@ -1422,7 +1535,7 @@ impl OldFaceScene {
 			if let Some(paint) = node_tree[*fill_id].get_component_mut::<Paint>() {
 				paint.set_color(if is_active { create_color(232.0, 201.0, 138.0, 0.95) } else { create_color(30.0, 28.0, 30.0, 0.85) });
 			}
-			let text_id = node_tree[*fill_id].get_child(0).expect("text");
+			let text_id = find_label_child(node_tree, *fill_id).expect("text");
 			if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
 				label.set_text_color(if is_active { create_color(42.0, 32.0, 22.0, 1.0) } else { create_color(242.0, 236.0, 226.0, 0.85) });
 			}
@@ -1519,7 +1632,6 @@ impl OldFaceScene {
 			menu_row_label_ids: Vec::new(),
 			menu_row_band_ids: Vec::new(),
 			frame_start_instant: web_time::Instant::now(),
-			last_tick_instant: None,
 			menu_test_frame: 0,
 			loading_done_instant: None,
 		}
@@ -1686,7 +1798,6 @@ impl OldFaceScene {
 			thumbnail_texture_list.push(Material::create_texture(gl, Some(&description), [0, 0, 0, 0])?);
 		}
 		let image_byte_total: f64 = self.image_record_list.borrow().iter().map(|(_, width, height, _)| *width as f64 * *height as f64 * 4.0 * 1.3333).sum();
-		let retained_image_byte_total: f64 = self.image_record_list.borrow().iter().map(|(_, _, _, byte_count)| *byte_count as f64).sum();
 		let mut resources = FaceResources {
 			skin_renderer,
 			model_cache: vec![(HEAD_MODEL_FILE.to_string(), head_model), (HAIR_MODEL_FILE.to_string(), hair_model)],
@@ -1719,7 +1830,6 @@ impl OldFaceScene {
 			thumbnail_pass,
 			thumbnail_texture_list,
 			image_byte_total,
-			retained_image_byte_total,
 		};
 		select_expression(&mut resources, EXPRESSION_DEFINITIONS[0].0);
 		Ok(resources)
