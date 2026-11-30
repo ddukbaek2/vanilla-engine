@@ -1384,6 +1384,8 @@ pub struct ToonMesh {
 	bounding_center: [f64; 3],
 	bounding_radius: f64,
 	vertex_buffer: GlBuffer,
+	/// 몸 꼭짓점 버퍼의 사본. (update_mesh_normals 를 처음 부를 때만 GPU 에서 한 번 읽어 둔다, 그 전에는 None, delete_mesh 가 모형과 함께 버린다)
+	vertex_data_copy: RefCell<Option<Vec<f32>>>,
 	skin_buffer: Option<GlBuffer>,
 	uv_buffer: Option<GlBuffer>,
 	body_index_buffer: GlBuffer,
@@ -4430,6 +4432,85 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 모형의 노멀 다시 올리기. (몸 꼭짓점 버퍼의 노멀 칸만 고침, 실행 중에 구면 노멀을 다시 굽는 슬라이더 같은 것, 원본 updateMeshNormals)
+	/// - 몸 꼭짓점은 VERTEX_FLOAT_COUNT 씩 이어 담겨 노멀이 꼭짓점마다 4 ~ 6 번째 수(바이트 12 ~ 23)에 든다. (attach_body_attributes 의 꼴)
+	/// - 처음 부를 때 몸 꼭짓점 버퍼를 GPU 에서 한 번 읽어 사본을 둔다. (glGetBufferSubData, WebGL2 의 getBufferSubData, 한 번 기다림) 부르지 않는 모형은 사본이 없다.
+	/// - 사본의 노멀 칸에 normals 를 쓰고, 고친 꼭짓점이 든 자리만 bufferSubData 로 올린다. 자리, 색, 재질, 무늬 칸은 사본 값 그대로라 바뀌지 않는다.
+	/// - 몸의 그리기, 인스턴스 그리기, 묶음 그리기가 모두 이 버퍼를 같이 쓴다. 바깥선 껍데기, 경계 구, 그림자 맵(깊이)은 노멀을 쓰지 않아 그대로다.
+	/// - 원래 노멀로 되돌리려면 처음 노멀(MeshBuilder::read_arrays 의 vertex_data 에서 읽어 둔 것)을 다시 올린다.
+	///
+	/// # 인자
+	/// - `gl`: 모형을 올린 GL 컨텍스트.
+	/// - `mesh`: create_mesh 의 결과.
+	/// - `normals`: 꼭짓점마다 노멀 [x, y, z]. (first_vertex 부터 normals.len() / 3 개, blend_sphere_normals 의 결과)
+	/// - `first_vertex`: 고칠 첫 꼭짓점 번호. (0 부터)
+	///
+	/// # 돌려줌
+	/// 고쳤으면 Ok. normals 가 셋씩 나뉘지 않거나 몸 꼭짓점 수를 넘으면 Err(까닭 글). (원본은 던진다)
+	///
+	/// # 예제
+	/// 슬라이더로 머리의 구면 노멀 몫을 바꿀 때마다 다시 올리기
+	/// ```rust,no_run
+	/// use vanilla::{blend_sphere_normals, create_faceted_chunk_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3, VERTEX_FLOAT_COUNT};
+	///
+	/// fn bake_head_normals(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.1, 1.0]), &Matrix4::create_translation(0.0, 1.2, 0.0), "#f8e0c8", ToonPartOptions::default());
+	/// 	let arrays = builder.read_arrays();
+	/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+	/// 	let mut positions = Vec::new();
+	/// 	let mut original_normals = Vec::new();
+	/// 	for vertex in arrays.vertex_data.chunks(VERTEX_FLOAT_COUNT) {
+	/// 		positions.extend(vertex[0..3].iter().map(|value| *value as f64));
+	/// 		original_normals.extend(vertex[3..6].iter().map(|value| *value as f64));
+	/// 	}
+	/// 	let on_slider_change = |renderer: &ToonRenderer, blend: f64| renderer.update_mesh_normals(gl, &mesh, &blend_sphere_normals(&positions, Some(&original_normals), [0.0, 1.2, -0.05], blend), 0);
+	/// 	on_slider_change(&renderer, 0.8)?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.4, 2.5), Vector3::create(0.0, 1.2, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 30.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	on_slider_change(&renderer, 0.0)?;
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_mesh_normals(&self, gl: &crate::GlContext, mesh: &ToonMesh, normals: &[f32], first_vertex: usize) -> Result<(), String> {
+		let mut vertex_data_copy = mesh.vertex_data_copy.borrow_mut();
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.vertex_buffer));
+			if vertex_data_copy.is_none() {
+				let byte_length = gl.get_buffer_parameter_i32(glow::ARRAY_BUFFER, glow::BUFFER_SIZE).max(0) as usize;
+				let mut bytes = vec![0u8; byte_length];
+				gl.get_buffer_sub_data(glow::ARRAY_BUFFER, 0, &mut bytes);
+				*vertex_data_copy = Some(bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect());
+			}
+		}
+		let vertex_data_copy = vertex_data_copy.as_mut().unwrap();
+		let mesh_vertex_count = vertex_data_copy.len() / VERTEX_FLOAT_COUNT;
+		let vertex_count = normals.len() / 3;
+		if normals.len() % 3 != 0 || first_vertex > mesh_vertex_count || vertex_count > mesh_vertex_count - first_vertex {
+			return Err(format!("모형의 노멀을 고칠 자리가 맞지 않는다: {} 번부터 노멀 수 {} 개 (몸 꼭짓점 {} 개)", first_vertex, normals.len(), mesh_vertex_count));
+		}
+		if vertex_count == 0 {
+			return Ok(());
+		}
+		for (vertex_index, normal) in normals.chunks(3).enumerate() {
+			let vertex_offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT;
+			vertex_data_copy[vertex_offset + 3..vertex_offset + 6].copy_from_slice(normal);
+		}
+		// 고친 꼭짓점이 든 자리만 올린다.
+		let float_start = first_vertex * VERTEX_FLOAT_COUNT;
+		let float_end = (first_vertex + vertex_count) * VERTEX_FLOAT_COUNT;
+		unsafe {
+			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (float_start * 4) as i32, float_slice_to_bytes(&vertex_data_copy[float_start..float_end]));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
 	/// 모형의 GL 객체 짓기. (create_mesh 의 몸, 짓다 실패하면 그때까지 지은 버퍼와 버텍스 어레이를 지운다)
 	//==============================================================================
 	fn create_mesh_objects(gl: &crate::GlContext, arrays: &ToonMeshArrays) -> Option<ToonMesh> {
@@ -4517,6 +4598,7 @@ impl ToonRenderer {
 			bounding_center,
 			bounding_radius,
 			vertex_buffer,
+			vertex_data_copy: RefCell::new(None),
 			skin_buffer,
 			uv_buffer,
 			body_index_buffer,

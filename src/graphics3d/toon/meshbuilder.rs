@@ -102,6 +102,25 @@ impl ToonGeometry {
 /// builder.add_part(&create_cylinder_geometry(0.5, 0.5, 0.01, 24), &Matrix4::create_translation(0.0, 0.005, 0.0), "#202020", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
 /// assert_eq!(builder.get_outline_index_count(), outline_index_count);
 /// ```
+///
+/// 각진 머리 덩어리의 그늘을 구면 노멀로 매끈하게
+/// ```rust,no_run
+/// use vanilla::{create_faceted_chunk_geometry, create_part_matrix, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+///
+/// fn draw_smooth_head(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	let head_matrix = create_part_matrix(None, [0.0, 1.2, 0.0], None, Some([1.0, 1.1, 1.0]));
+/// 	builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.0, 1.0]), &head_matrix, "#f8e0c8", ToonPartOptions { sphere_normal_center: [0.0, 0.0, -0.05], sphere_normal_blend: 0.85, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.4, 2.5), Vector3::create(0.0, 1.2, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 30.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct ToonPartOptions {
@@ -113,14 +132,18 @@ pub struct ToonPartOptions {
 	pub has_outline: bool,
 	/// 바깥선 굵기. (기본 DEFAULT_OUTLINE_WIDTH)
 	pub outline_width: f64,
+	/// 구면 노멀 중심 [x, y, z]. (도형 좌표, 행렬을 곱하기 전, 도형은 가운데가 원점이라 기본 [0, 0, 0] 이 부위의 가운데, 짓는 때 행렬로 옮긴다)
+	pub sphere_normal_center: [f64; 3],
+	/// 구면 노멀 몫. (0 ~ 1, 기본 0, 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다, blend_sphere_normals)
+	pub sphere_normal_blend: f64,
 }
 
 impl Default for ToonPartOptions {
 	//==============================================================================
-	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기)
+	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기, 구면 노멀 없음)
 	//==============================================================================
 	fn default() -> ToonPartOptions {
-		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH }
+		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH, sphere_normal_center: [0.0; 3], sphere_normal_blend: 0.0 }
 	}
 }
 
@@ -686,6 +709,138 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 }
 
 //==============================================================================
+/// 구면 노멀 섞기. (꼭짓점 노멀을 중심에서 꼭짓점 쪽 단위 벡터와 섞어, 툰 얼굴과 머리카락의 그늘 경계를 구 하나의 경계처럼 매끈하게, 원본 blendSphereNormals)
+/// - 툰 얼굴과 머리카락은 코, 입, 머리 다발의 잔 굴곡이 그늘 경계에 그대로 찍혀 얼룩진다. 노멀을 둥근 공의 노멀 쪽으로 섞으면 그늘이 한 줄로 흐른다.
+///   정석: 손그림 툰의 부위별 노멀 손질. 길티기어 Xrd(GDC 2015, "we modified the normals on every major feature of the model"), 붕괴3rd(Unite Tokyo 2018 26 쪽, "Facial shading tweak").
+///   결과 = normalize(원래 노멀 x (1 - blend) + 구 노멀 x blend), 구 노멀 = normalize(꼭짓점 자리 - center).
+/// - blend 는 0 ~ 1 로 자른다. 0 이면 원래 노멀을 그대로 베끼고(normals 가 없으면 구 노멀), 1 이면 구 노멀이다.
+/// - normals 가 None 이거나 positions 보다 짧으면 구 노멀만 쓴다.
+/// - 길이가 0 에 가까운 벡터(중심과 겹친 꼭짓점, 반대인 두 노멀의 반반)는 [0, 1, 0] 으로 둔다.
+/// - positions, normals, center 는 같은 좌표여야 한다. (MeshBuilder 의 부위면 짓는 좌표, GLB 면 모형 좌표, 뼈대 모형이면 바인드 자세)
+/// - 짓는 때(또는 슬라이더를 움직일 때) 한 번 셈한다. 셰이더 비용과 기능 비트가 없다. 셈은 f64 로 하고 결과만 f32 로 담는다. (원본의 Float32Array 결과와 같은 값)
+/// - MeshBuilder 부위는 ToonPartOptions 의 sphere_normal_center, sphere_normal_blend 로 준다. GLB 는 얼굴, 머리카락 재질 범위의 꼭짓점에 이 함수를 불러
+///   create_mesh 앞에 vertex_data 에 다시 쓰거나, 실행 중이면 ToonRenderer::update_mesh_normals 로 올린다.
+///
+/// # 인자
+/// - `positions`: 꼭짓점마다 [x, y, z].
+/// - `normals`: 꼭짓점마다 원래 노멀 [x, y, z]. (None 이나 빈 것이면 구 노멀)
+/// - `center`: 구의 중심 [x, y, z]. (positions 와 같은 좌표)
+/// - `blend`: 구 노멀 몫. (0 ~ 1, 0 이면 원래 노멀 그대로)
+///
+/// # 돌려줌
+/// 꼭짓점마다 섞은 단위 노멀 [x, y, z]. (positions 와 같은 길이)
+///
+/// # 예제
+/// 울퉁불퉁한 머리 덩어리의 노멀을 구 노멀 쪽으로 섞기
+/// ```rust
+/// use vanilla::{blend_sphere_normals, create_faceted_chunk_geometry};
+///
+/// let head = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1, 0.95], [1.0, 1.1, 1.0]);
+/// let smooth_normals = blend_sphere_normals(&head.positions, Some(&head.normals), [0.0, 0.0, 0.0], 0.8);
+/// let sphere_normals = blend_sphere_normals(&head.positions, None, [0.0, 0.0, 0.0], 1.0);
+/// let length = (smooth_normals[0] * smooth_normals[0] + smooth_normals[1] * smooth_normals[1] + smooth_normals[2] * smooth_normals[2]).sqrt();
+/// assert_eq!(smooth_normals.len(), head.positions.len());
+/// assert!((length - 1.0).abs() <= 1e-5);
+/// assert_eq!(sphere_normals.len(), head.positions.len());
+/// ```
+///
+/// GLB 의 얼굴과 머리카락 재질 범위 꼭짓점만 구 노멀로 섞고 올리기
+/// ```rust,no_run
+/// use std::collections::HashMap;
+/// use vanilla::{blend_sphere_normals, read_glb_arrays, ToonRenderer, VERTEX_FLOAT_COUNT};
+///
+/// fn upload_smooth_face(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let renderer = ToonRenderer::new(gl)?;
+/// 	let bytes = std::fs::read("../vanilla.js/examples/toonshading/assets/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
+/// 	let mut arrays = read_glb_arrays(&bytes, None, None)?;
+/// 	let blend_table = HashMap::from([("Face_00_SKIN", 0.7), ("Hair_00_HAIR", 0.5)]);
+/// 	for material_range in arrays.material_ranges.clone() {
+/// 		let Some(blend) = blend_table.get(material_range.name.as_str()) else {
+/// 			continue;
+/// 		};
+/// 		let indices = &arrays.index_data[material_range.index_start..material_range.index_start + material_range.index_count];
+/// 		let first_vertex = *indices.iter().min().unwrap() as usize;
+/// 		let last_vertex = *indices.iter().max().unwrap() as usize;
+/// 		let mut positions = Vec::new();
+/// 		let mut normals = Vec::new();
+/// 		let mut minimum = [f64::INFINITY; 3];
+/// 		let mut maximum = [f64::NEG_INFINITY; 3];
+/// 		for vertex_index in first_vertex..=last_vertex {
+/// 			let offset = vertex_index * VERTEX_FLOAT_COUNT;
+/// 			for axis in 0..3 {
+/// 				let position = arrays.vertex_data[offset + axis] as f64;
+/// 				positions.push(position);
+/// 				normals.push(arrays.vertex_data[offset + 3 + axis] as f64);
+/// 				minimum[axis] = minimum[axis].min(position);
+/// 				maximum[axis] = maximum[axis].max(position);
+/// 			}
+/// 		}
+/// 		let center = [(minimum[0] + maximum[0]) / 2.0, (minimum[1] + maximum[1]) / 2.0, (minimum[2] + maximum[2]) / 2.0 - 0.05];
+/// 		let blended = blend_sphere_normals(&positions, Some(&normals), center, *blend);
+/// 		for (vertex_index, normal) in blended.chunks(3).enumerate() {
+/// 			let offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT + 3;
+/// 			arrays.vertex_data[offset..offset + 3].copy_from_slice(normal);
+/// 		}
+/// 	}
+/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+pub fn blend_sphere_normals(positions: &[f64], normals: Option<&[f64]>, center: [f64; 3], blend: f64) -> Vec<f32> {
+	let vertex_count = positions.len() / 3;
+	let mut result = vec![0.0f32; vertex_count * 3];
+	let normals = normals.filter(|normals| normals.len() >= vertex_count * 3 && vertex_count > 0);
+	let sphere_blend = blend.clamp(0.0, 1.0);
+	if let Some(normals) = normals {
+		if sphere_blend <= 0.0 {
+			for (target, normal) in result.iter_mut().zip(normals) {
+				*target = *normal as f32;
+			}
+			return result;
+		}
+	}
+	for vertex_index in 0..vertex_count {
+		let offset = vertex_index * 3;
+		// 구 노멀. (중심에서 꼭짓점 쪽 단위 벡터)
+		let mut sphere_x = positions[offset] - center[0];
+		let mut sphere_y = positions[offset + 1] - center[1];
+		let mut sphere_z = positions[offset + 2] - center[2];
+		let sphere_length = (sphere_x * sphere_x + sphere_y * sphere_y + sphere_z * sphere_z).sqrt();
+		if sphere_length < 0.000001 {
+			sphere_x = 0.0;
+			sphere_y = 1.0;
+			sphere_z = 0.0;
+		}
+		else {
+			sphere_x /= sphere_length;
+			sphere_y /= sphere_length;
+			sphere_z /= sphere_length;
+		}
+		let (original_x, original_y, original_z) = match normals {
+			Some(normals) => (normals[offset], normals[offset + 1], normals[offset + 2]),
+			None => (sphere_x, sphere_y, sphere_z),
+		};
+		// 섞어 다시 단위 길이로.
+		let mixed_x = original_x * (1.0 - sphere_blend) + sphere_x * sphere_blend;
+		let mixed_y = original_y * (1.0 - sphere_blend) + sphere_y * sphere_blend;
+		let mixed_z = original_z * (1.0 - sphere_blend) + sphere_z * sphere_blend;
+		let mixed_length = (mixed_x * mixed_x + mixed_y * mixed_y + mixed_z * mixed_z).sqrt();
+		if mixed_length < 0.000001 {
+			result[offset] = 0.0;
+			result[offset + 1] = 1.0;
+			result[offset + 2] = 0.0;
+			continue;
+		}
+		result[offset] = (mixed_x / mixed_length) as f32;
+		result[offset + 1] = (mixed_y / mixed_length) as f32;
+		result[offset + 2] = (mixed_z / mixed_length) as f32;
+	}
+	result
+}
+
+//==============================================================================
 /// 노멀에 곱할 3x3. (행렬 왼쪽 위 3x3 의 역의 전치, 행 차례)
 ///
 /// # 인자
@@ -912,7 +1067,10 @@ impl MeshBuilder {
 	/// - `geometry`: 도형. (uvs 와 uvs1 은 비어도 된다)
 	/// - `matrix`: 도형에 곱할 자리, 돌림, 크기 행렬.
 	/// - `color_text`: "#rrggbb"
-	/// - `options`: 빛남, 빛을 받지 않음, 바깥선 여부와 굵기. (ToonPartOptions::default() 면 바깥선 있음)
+	/// - `options`: 빛남, 빛을 받지 않음, 바깥선 여부와 굵기, 구면 노멀 중심과 몫. (ToonPartOptions::default() 면 바깥선 있음, 구면 노멀 없음)
+	///   sphere_normal_center 는 도형 좌표다. (행렬을 곱하기 전) 짓는 때 행렬로 옮겨, 곱한 뒤의 꼭짓점 자리와 노멀로 blend_sphere_normals 를 셈한다.
+	///   sphere_normal_blend(0 ~ 1, 기본 0)가 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다. (툰 얼굴과 머리카락의 그늘을 구 하나의 경계처럼 매끈하게)
+	///   감기 맞추기와 바깥선 껍데기는 원래 노멀로 짓는다. (모양은 그대로, 빛 셈의 노멀만 바뀜) 주지 않거나 0 이면 지은 배열이 바이트까지 그대로다.
 	//==============================================================================
 	pub fn add_part(&mut self, geometry: &ToonGeometry, matrix: &Matrix4, color_text: &str, options: ToonPartOptions) {
 		let color = read_color_values(color_text);
@@ -923,6 +1081,18 @@ impl MeshBuilder {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&world_normals[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&[color[0], color[1], color[2], options.glow, unlit, 0.0, 0.0, 0.0, 0.0]);
+		}
+		// 구면 노멀. (몫을 준 부위만, 담은 꼭짓점의 노멀 칸만 바꾼다, 감기와 바깥선은 원래 노멀 world_normals 로 짓는다)
+		if options.sphere_normal_blend > 0.0 {
+			let sphere_normal_center = options.sphere_normal_center;
+			let world_center = matrix.transform_point(sphere_normal_center[0], sphere_normal_center[1], sphere_normal_center[2]);
+			let blended_normals = blend_sphere_normals(&world_positions, Some(&world_normals), [world_center.x, world_center.y, world_center.z], options.sphere_normal_blend);
+			for (vertex_index, blended_normal) in blended_normals.chunks(3).enumerate() {
+				let vertex_offset = (start_index as usize + vertex_index) * VERTEX_FLOAT_COUNT;
+				self.vertices[vertex_offset + 3] = blended_normal[0] as f64;
+				self.vertices[vertex_offset + 4] = blended_normal[1] as f64;
+				self.vertices[vertex_offset + 5] = blended_normal[2] as f64;
+			}
 		}
 		let point_count = world_positions.len() / 3;
 		self.push_uv_values(if geometry.uvs.len() >= point_count * 2 { Some(&geometry.uvs) } else { None }, point_count);
@@ -1528,5 +1698,64 @@ mod tests {
 		assert!((combined.vertex_data[arrays.vertex_data.len()] - (arrays.vertex_data[0] + 2.0)).abs() < 0.0001);
 		assert!((combined.outline_base_data[arrays.outline_base_data.len()] - (arrays.outline_base_data[0] + 2.0)).abs() < 0.0001);
 		assert!(combined.skin_data.is_empty());
+	}
+
+	//==============================================================================
+	/// 구면 노멀 섞기와 add_part 의 구면 노멀이 원본과 바이트까지 같은지. (tests/assets/spherenormalprobe.mjs 를 node 로 불러 원본 결과의 f32 비트를 견줌)
+	/// - 원본 저장소가 없으면(VANILLA_JS_PATH, 기본 ../vanilla.js) 건너뛴다.
+	//==============================================================================
+	#[test]
+	fn blend_sphere_normals_match_original() {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+			println!("(원본 저장소가 없어 구면 노멀 바이트 견주기는 건너뜀)");
+			return;
+		}
+		let probe = format!("{}/tests/assets/spherenormalprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+		let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+		assert!(output.status.success(), "원본 구면 노멀 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+		let text = String::from_utf8(output.stdout).unwrap();
+		let read_field = |name: &str| -> Vec<u32> {
+			let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+			line[name.len() + 1..].split(' ').filter(|value| !value.is_empty()).map(|value| u32::from_str_radix(value, 16).unwrap()).collect()
+		};
+		let read_bits = |values: &[f32]| -> Vec<u32> {
+			values.iter().map(|value| value.to_bits()).collect()
+		};
+		let normalize = |x: f64, y: f64, z: f64| -> [f64; 3] {
+			let length = (x * x + y * y + z * z).sqrt();
+			[x / length, y / length, z / length]
+		};
+		let positions = [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, -0.5, 0.5, 1.5];
+		let normals = [normalize(0.2, 1.0, 0.0), normalize(1.0, 0.0, 0.3), normalize(0.0, -0.4, 1.0)].concat();
+		let center = [0.1, 0.2, -0.1];
+		let head = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1, 0.95], [1.0, 1.1, 1.0]);
+		let build_arrays = |head_matrix: &Matrix4, head_options: ToonPartOptions| -> ToonMeshArrays {
+			let mut builder = MeshBuilder::new();
+			builder.add_part(&create_box_geometry(0.8, 1.0, 0.5), &Matrix4::create_translation(0.0, 0.5, 0.0), "#6080c0", ToonPartOptions::default());
+			builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.0, 1.0]), head_matrix, "#f8e0c8", head_options);
+			builder.read_arrays()
+		};
+		let scaled_matrix = create_part_matrix(None, [0.3, 1.2, -0.2], None, Some([1.0, 1.1, 1.0]));
+		let turned_matrix = create_part_matrix(None, [0.3, 1.2, -0.2], Some([0.0, 0.4, 0.0]), Some([1.0, 1.1, 1.0]));
+		let base_options = ToonPartOptions { outline_width: 0.02, ..ToonPartOptions::default() };
+		let sphere_options = ToonPartOptions { sphere_normal_center: [0.0, 0.0, -0.05], sphere_normal_blend: 0.8, ..base_options };
+		let field_list: [(&str, Vec<f32>); 12] = [
+			("blend0", blend_sphere_normals(&positions, Some(&normals), center, 0.0)),
+			("blend05", blend_sphere_normals(&positions, Some(&normals), center, 0.5)),
+			("blend1", blend_sphere_normals(&positions, Some(&normals), center, 1.0)),
+			("blend03none", blend_sphere_normals(&positions, None, center, 0.3)),
+			("blend2", blend_sphere_normals(&positions, Some(&normals), center, 2.0)),
+			("blendcenter", blend_sphere_normals(&[0.1, 0.2, -0.1, 0.1, 0.2, -0.1], Some(&[1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), center, 0.5)),
+			("blendopposite", blend_sphere_normals(&[1.1, 0.2, -0.1], Some(&[-1.0, 0.0, 0.0]), center, 0.5)),
+			("chunk08", blend_sphere_normals(&head.positions, Some(&head.normals), [0.0, 0.0, 0.0], 0.8)),
+			("scaledplain", build_arrays(&scaled_matrix, base_options).vertex_data),
+			("scaled08", build_arrays(&scaled_matrix, sphere_options).vertex_data),
+			("scaled1", build_arrays(&scaled_matrix, ToonPartOptions { sphere_normal_blend: 1.0, ..base_options }).vertex_data),
+			("turned08", build_arrays(&turned_matrix, sphere_options).vertex_data),
+		];
+		for (name, values) in field_list.iter() {
+			assert_eq!(read_bits(values), read_field(name), "{} 이 원본과 바이트까지 같음", name);
+		}
 	}
 }

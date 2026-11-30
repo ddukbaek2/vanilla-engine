@@ -68,6 +68,11 @@ harness = false
 name = "toonstylize"
 harness = false
 
+# 툰 구면 노멀 다시 올리기 찍기 시험. (원본 tests/graphics3d/toonspherenormalchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonspherenormal"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"
