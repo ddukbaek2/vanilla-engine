@@ -303,6 +303,30 @@ pub(crate) fn is_gl_binding_present(parameter: u32) -> bool {
 }
 
 //==============================================================================
+/// GL 의 번호 붙은 묶인 것(UNIFORM_BUFFER_BINDING 같은)이 있는지. (원본 getIndexedParameter 가 null 이 아닌지)
+/// - glow 웹 컨텍스트의 get_parameter_indexed_i32 는 버퍼 객체를 수로 읽지 못해 늘 0 을 돌려준다. 그래서 같은 컨텍스트를 바로 읽는다. 컨텍스트가 아직 없으면 false.
+//==============================================================================
+pub(crate) fn is_gl_indexed_binding_present(parameter: u32, index: u32) -> bool {
+	ENGINE_GL_CONTEXT.with(|engine_gl_context| {
+		match engine_gl_context.borrow().as_ref() {
+			Some(context) => {
+				match context.get_indexed_parameter(parameter, index) {
+					Ok(value) => {
+						!value.is_null() && !value.is_undefined()
+					}
+					Err(_) => {
+						false
+					}
+				}
+			}
+			None => {
+				false
+			}
+		}
+	})
+}
+
+//==============================================================================
 /// 렌더버퍼 포맷이 받는 멀티샘플 표본 수. (원본 getInternalformatParameter(RENDERBUFFER, 포맷, SAMPLES), 큰 것부터, 못 읽으면 빈 목록)
 /// - WebGL2 는 NUM_SAMPLE_COUNTS 를 받지 않고 SAMPLES 로 Int32Array 를 돌려준다. glow 는 길이를 먼저 알아야 해서 여기서 바로 읽는다.
 //==============================================================================

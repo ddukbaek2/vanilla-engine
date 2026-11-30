@@ -2164,22 +2164,22 @@ impl ToonScreenOutline {
 				crate::core::glstatecache::delete_texture(gl, line_color_texture);
 			}
 			crate::core::glstatecache::delete_vertex_array(gl, self.empty_vertex_array);
-			crate::core::glstatecache::delete_program(gl, self.line_program.get_program());
-			if let Some(Ok(line_morph_program)) = self.line_morph_program.take() {
-				crate::core::glstatecache::delete_program(gl, line_morph_program.get_program());
-			}
-			if let Some(pending_line_morph_program) = self.pending_line_morph_program.take() {
-				crate::core::glstatecache::delete_program(gl, pending_line_morph_program.get_program());
-			}
-			crate::core::glstatecache::delete_program(gl, self.seed_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.seed_gather_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.jump_flood_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.composite_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.edge_mask_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.thin_composite_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.thin_coverage_program.get_program());
-			crate::core::glstatecache::delete_program(gl, self.coverage_blit_program.get_program());
 		}
+		self.line_program.destroy(gl);
+		if let Some(Ok(line_morph_program)) = self.line_morph_program.take() {
+			line_morph_program.destroy(gl);
+		}
+		if let Some(pending_line_morph_program) = self.pending_line_morph_program.take() {
+			pending_line_morph_program.destroy(gl);
+		}
+		self.seed_program.destroy(gl);
+		self.seed_gather_program.destroy(gl);
+		self.jump_flood_program.destroy(gl);
+		self.composite_program.destroy(gl);
+		self.edge_mask_program.destroy(gl);
+		self.thin_composite_program.destroy(gl);
+		self.thin_coverage_program.destroy(gl);
+		self.coverage_blit_program.destroy(gl);
 	}
 }
 

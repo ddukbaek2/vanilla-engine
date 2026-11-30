@@ -8,6 +8,7 @@
 //!   read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)
 //!   save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)
 //! - 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)
+//!   is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)
 //! - 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.
 //! - 데스크탑만 desktop::read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽는다)
 //! - 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)
@@ -38,6 +39,8 @@ pub use desktop::is_text_field_focused;
 pub use web::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_gl_binding_present;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::is_gl_indexed_binding_present;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_default_framebuffer_antialiased;
 #[cfg(target_os = "macos")]

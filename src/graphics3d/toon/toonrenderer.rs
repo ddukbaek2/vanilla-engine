@@ -3543,9 +3543,7 @@ impl ToonRenderer {
 				// 실패한 프로그램은 finish_build 가 지웠다. 나머지를 지운다.
 				for (other_index, other) in program_list.iter().enumerate() {
 					if other_index != index {
-						unsafe {
-							crate::core::glstatecache::delete_program(gl, other.get_program());
-						}
+						other.destroy(gl);
 					}
 				}
 				return Err(error);
@@ -3580,9 +3578,7 @@ impl ToonRenderer {
 	//==============================================================================
 	fn delete_programs(gl: &crate::GlContext, program_list: &[ShaderProgram]) {
 		for program in program_list {
-			unsafe {
-				crate::core::glstatecache::delete_program(gl, program.get_program());
-			}
+			program.destroy(gl);
 		}
 	}
 
@@ -4346,17 +4342,13 @@ impl ToonRenderer {
 			let variant_key_list: Vec<(u32, u32, bool, u32)> = self.solid_variant_table.keys().filter(|variant_key| variant_key.0 == key.0 && variant_key.1 == key.1).copied().collect();
 			for variant_key in variant_key_list {
 				if let Some(Some(entry)) = self.solid_variant_table.remove(&variant_key) {
-					unsafe {
-						crate::core::glstatecache::delete_program(gl, entry.program.get_program());
-					}
+					entry.program.destroy(gl);
 					self.uniform_slot_table.get_mut().remove(&entry.program.get_program());
 				}
 			}
 			// 모서리 어둠 칸은 몸만 제 것이다. (바깥선과 그림자 깊이는 기본 칸이 지운다)
 			if let Some(Some(entry)) = self.ambient_occlusion_program_table.remove(&key) {
-				unsafe {
-					crate::core::glstatecache::delete_program(gl, entry.program.get_program());
-				}
+				entry.program.destroy(gl);
 				self.uniform_slot_table.get_mut().remove(&entry.program.get_program());
 			}
 		}
@@ -4366,11 +4358,9 @@ impl ToonRenderer {
 	/// 세 프로그램 지우기.
 	//==============================================================================
 	fn delete_program_set(gl: &crate::GlContext, program_set: &ToonProgramSet) {
-		unsafe {
-			crate::core::glstatecache::delete_program(gl, program_set.solid.program.get_program());
-			crate::core::glstatecache::delete_program(gl, program_set.outline.program.get_program());
-			crate::core::glstatecache::delete_program(gl, program_set.depth.program.get_program());
-		}
+		program_set.solid.program.destroy(gl);
+		program_set.outline.program.destroy(gl);
+		program_set.depth.program.destroy(gl);
 	}
 
 	//==============================================================================
@@ -4620,9 +4610,7 @@ impl ToonRenderer {
 			ToonRenderer::delete_program_set(gl, program_set);
 		}
 		for entry in self.ambient_occlusion_program_table.values().flatten().chain(self.solid_variant_table.values().flatten()) {
-			unsafe {
-				crate::core::glstatecache::delete_program(gl, entry.program.get_program());
-			}
+			entry.program.destroy(gl);
 		}
 		for pending_build in self.pending_build_table.borrow_mut().drain().map(|(_, pending_build)| pending_build) {
 			ToonRenderer::delete_programs(gl, &pending_build.program_list);

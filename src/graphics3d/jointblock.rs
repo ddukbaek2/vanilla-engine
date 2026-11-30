@@ -5,6 +5,7 @@
 //!   (모바일에서 유니티는 스키닝 행렬을 상수 버퍼로, 언리얼은 뼈 버퍼를 읽어 넘기는 것과 같은 길이다)
 //! - 블록은 std140 이라 mat4 는 열 우선 vec4 넷이고 f32 16 개가 그대로 들어간다. 셰이더 본문은 jointMatrices[번호] 그대로 쓴다.
 //! - 바인딩 자리는 ShaderProgram 이 링크 뒤에 JOINT_BLOCK_BINDING 으로 묶는다.
+//! - 버퍼는 컨텍스트마다 지은 차례로 기억한다. 바인딩 자리에 묶인 버퍼를 지워 자리가 비면 남은 것 가운데 가장 늦게 지은 것을 다시 묶는다. (원본 liveBufferTable 과 같음)
 //! - SkinnedModelRenderer 에 대체 버텍스 셰이더를 줄 때는 `uniform mat4 jointMatrices[96];` 대신 JOINT_BLOCK_GLSL 을 끼운다.
 //!
 //! # 예제
@@ -43,6 +44,11 @@ pub(crate) use joint_block_glsl_source;
 /// 뼈 행렬 블록 선언. (원본 JOINT_BLOCK_GLSL)
 pub const JOINT_BLOCK_GLSL: &str = joint_block_glsl_source!();
 
+thread_local! {
+	/// 컨텍스트마다 살아 있는 뼈 행렬 블록 버퍼. (원본 liveBufferTable, (컨텍스트 자리, 버퍼) 를 지은 차례로, 지운 것은 뺀다, 바인딩 자리를 비우지 않게 지울 때 남은 것을 다시 묶는다)
+	static LIVE_BUFFER_LIST: RefCell<Vec<(usize, GlBuffer)>> = const { RefCell::new(Vec::new()) };
+}
+
 //==============================================================================
 /// 뼈 행렬 블록 버퍼. (원본 JointBlockBuffer, 컨텍스트마다 렌더러가 하나씩 갖는다)
 ///
@@ -54,7 +60,8 @@ pub const JOINT_BLOCK_GLSL: &str = joint_block_glsl_source!();
 /// ```
 //==============================================================================
 pub struct JointBlockBuffer {
-	buffer: GlBuffer,
+	/// 유니폼 버퍼. (지우면 None, 원본 #buffer)
+	buffer: Cell<Option<GlBuffer>>,
 	/// 마지막으로 올린 값. (같으면 올리지 않는다)
 	last_values: RefCell<Vec<f32>>,
 	/// 마지막으로 올린 수. (0 이면 아직 안 올림)
@@ -79,7 +86,8 @@ impl JointBlockBuffer {
 			// 뼈대가 아닌 그리기도 프로그램이 JointBlock 을 쓰는 것으로 잡히므로(셰이더가 분기 안에서 읽어도 블록은 쓰는 것) 바인딩 자리에 버퍼가 늘 묶여 있어야 한다. (안 묶이면 그리기가 INVALID_OPERATION)
 			gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
 			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-			Ok(JointBlockBuffer { buffer, last_values: RefCell::new(vec![0.0; JOINT_BLOCK_MAXIMUM * 16]), last_count: Cell::new(0) })
+			LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow_mut().push((read_context_key(gl), buffer)));
+			Ok(JointBlockBuffer { buffer: Cell::new(Some(buffer)), last_values: RefCell::new(vec![0.0; JOINT_BLOCK_MAXIMUM * 16]), last_count: Cell::new(0) })
 		}
 	}
 
@@ -91,12 +99,15 @@ impl JointBlockBuffer {
 	/// - `values`: 뼈 행렬의 수. (16 의 배수)
 	//==============================================================================
 	pub fn upload(&self, gl: &GlContext, values: &[f32]) {
+		let Some(buffer) = self.buffer.get() else {
+			return;
+		};
 		let count = values.len().min(JOINT_BLOCK_MAXIMUM * 16) / 16 * 16;
 		let source = &values[..count];
 		let mut last_values = self.last_values.borrow_mut();
 		let is_same = count == self.last_count.get() && last_values[..count] == *source;
 		unsafe {
-			gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(self.buffer));
+			gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
 			if is_same {
 				return;
 			}
@@ -107,16 +118,78 @@ impl JointBlockBuffer {
 	}
 
 	//==============================================================================
-	/// 지우기.
+	/// 바인딩 자리에 묶기. (원본 bind, 올리지 않고 JOINT_BLOCK_BINDING 자리에 이 버퍼만 묶는다, 지운 뒤면 아무것도 하지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 만든 GL 컨텍스트.
+	//==============================================================================
+	pub fn bind(&self, gl: &GlContext) {
+		if let Some(buffer) = self.buffer.get() {
+			unsafe {
+				gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지우기. (원본 destroy, 두 번 불러도 한 번만 지운다)
+	/// - 바인딩 자리에 묶인 버퍼를 지우면 GL 이 그 자리를 비운다. 그러면 JointBlock 을 쓰는 다른 렌더러의 그리기(뼈대가 아닌 것도)가 INVALID_OPERATION 이라,
+	///   같은 컨텍스트에 남은 버퍼가 있으면 가장 늦게 지은 것을 그 자리에 다시 묶는다. (자리에 다른 버퍼가 묶여 있으면 건드리지 않는다)
 	///
 	/// # 인자
 	/// - `gl`: 버퍼를 만든 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
+		let Some(buffer) = self.buffer.take() else {
+			return;
+		};
 		unsafe {
-			crate::core::glstatecache::delete_buffer(gl, self.buffer);
+			crate::core::glstatecache::delete_buffer(gl, buffer);
+		}
+		let context_key = read_context_key(gl);
+		let live_buffer = LIVE_BUFFER_LIST.with(|live_buffer_list| {
+			let mut live_buffer_list = live_buffer_list.borrow_mut();
+			if let Some(buffer_index) = live_buffer_list.iter().position(|entry| *entry == (context_key, buffer)) {
+				live_buffer_list.remove(buffer_index);
+			}
+			live_buffer_list.iter().rev().find(|entry| entry.0 == context_key).map(|entry| entry.1)
+		});
+		let Some(live_buffer) = live_buffer else {
+			return;
+		};
+		if gl.is_context_lost() {
+			return;
+		}
+		if !is_joint_block_binding_present(gl) {
+			unsafe {
+				gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(live_buffer));
+			}
 		}
 	}
+}
+
+//==============================================================================
+// 컨텍스트를 가르는 열쇠. (GlContext 의 자리, 원본 liveBufferTable 의 WeakMap 열쇠 자리)
+//==============================================================================
+fn read_context_key(gl: &GlContext) -> usize {
+	gl as *const GlContext as usize
+}
+
+//==============================================================================
+// JOINT_BLOCK_BINDING 자리에 버퍼가 묶여 있는지. (원본 getIndexedParameter(UNIFORM_BUFFER_BINDING, JOINT_BLOCK_BINDING) 가 null 이 아닌지)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn is_joint_block_binding_present(gl: &GlContext) -> bool {
+	unsafe { gl.get_parameter_indexed_i32(glow::UNIFORM_BUFFER_BINDING, JOINT_BLOCK_BINDING) != 0 }
+}
+
+//==============================================================================
+// JOINT_BLOCK_BINDING 자리에 버퍼가 묶여 있는지. (웹은 glow 가 버퍼 객체를 수로 읽지 못해 엔진의 WebGL2 컨텍스트를 바로 읽는다)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn is_joint_block_binding_present(gl: &GlContext) -> bool {
+	let _ = gl;
+	crate::platform::is_gl_indexed_binding_present(glow::UNIFORM_BUFFER_BINDING, JOINT_BLOCK_BINDING)
 }
 
 //==============================================================================
@@ -124,4 +197,49 @@ impl JointBlockBuffer {
 //==============================================================================
 fn bytes_of(values: &[f32]) -> &[u8] {
 	unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+	use super::*;
+
+	//==============================================================================
+	/// 바인딩 자리의 버퍼 이름. (0 이면 빈 자리)
+	//==============================================================================
+	fn read_bound_buffer_name(gl: &GlContext) -> i32 {
+		unsafe { gl.get_parameter_indexed_i32(glow::UNIFORM_BUFFER_BINDING, JOINT_BLOCK_BINDING) }
+	}
+
+	//==============================================================================
+	/// 버퍼 이름. (지웠으면 0)
+	//==============================================================================
+	fn read_buffer_name(joint_block_buffer: &JointBlockBuffer) -> i32 {
+		joint_block_buffer.buffer.get().map_or(0, |buffer| buffer.0.get() as i32)
+	}
+
+	//==============================================================================
+	/// 묶인 버퍼를 지우면 남은 것 가운데 가장 늦게 지은 것을 다시 묶고, 다른 버퍼가 묶여 있으면 건드리지 않고, 두 번 지워도 한 번만 지운다. (원본 toonpassdestroychrome 의 바인딩 갈래, 창 없는 GL 컨텍스트)
+	//==============================================================================
+	#[test]
+	fn destroy_rebinds_latest_live_buffer() {
+		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+			eprintln!("jointblock: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+			return;
+		};
+		let gl = GlContext::from_context(&glow_context);
+		let first = JointBlockBuffer::new(gl).expect("첫 버퍼");
+		let second = JointBlockBuffer::new(gl).expect("둘째 버퍼");
+		let third = JointBlockBuffer::new(gl).expect("셋째 버퍼");
+		assert_eq!(read_bound_buffer_name(gl), read_buffer_name(&third));
+		third.destroy(gl);
+		assert_eq!(read_bound_buffer_name(gl), read_buffer_name(&second), "묶인 것을 지우면 가장 늦게 지은 남은 버퍼");
+		first.bind(gl);
+		second.destroy(gl);
+		assert_eq!(read_bound_buffer_name(gl), read_buffer_name(&first), "다른 버퍼가 묶여 있으면 그대로");
+		first.destroy(gl);
+		first.destroy(gl);
+		assert_eq!(read_bound_buffer_name(gl), 0, "남은 버퍼가 없으면 빈 자리");
+		assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+		assert!(LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow().is_empty()));
+	}
 }

@@ -402,6 +402,51 @@ impl ShaderProgram {
 	pub fn get_program(&self) -> crate::core::graphic::GlProgram {
 		self.program
 	}
+
+	//==============================================================================
+	/// 지우기. (원본 destroy, 쓰는 중인 프로그램이면 먼저 풀고, 맡긴 짓기가 남았으면 그 셰이더도 지운다)
+	/// - GL 은 쓰는 중인 프로그램을 지워도 다른 프로그램을 쓰게 할 때까지 쓰는 프로그램(CURRENT_PROGRAM)으로 남겨 두고,
+	///   다른 프로그램을 쓴 뒤 그 이름을 다시 쓰게 하면 오류다. (OpenGL ES 3.0 과 데스크탑 GL 명세 DeleteProgram 의 늦춘 지우기, 데스크탑은 이름이 사라져 INVALID_VALUE, WebGL 2.0 은 지운 객체를 쓰면 INVALID_OPERATION)
+	///   그래서 그리기 앞에 쓰는 프로그램을 적어 두었다 뒤에 되돌리는 쪽(ToonRenderer, ToonScreenOutline, ToonVfx)이 다음 프레임에 지운 프로그램을 다시 건다.
+	///   지우기 앞에 use_program(None) 으로 풀어 둔다. (bgfx 의 ProgramGL::destroy 와 같은 꼴, 상태 캐시도 None 을 기억한다)
+	/// - 쓰는 프로그램은 상태 캐시가 있으면 GL 에 묻지 않고 읽는다.
+	///
+	/// # 인자
+	/// - `gl`: 프로그램을 만든 GL 컨텍스트.
+	///
+	/// # 예제
+	/// 쓰던 프로그램을 지운 뒤에도 쓰는 프로그램이 지운 것으로 남지 않는다
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, ShaderProgram};
+	///
+	/// const VERTEX_SHADER_SOURCE: &str = "#version 300 es\nvoid main() {\n\tgl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+	/// const FRAGMENT_SHADER_SOURCE: &str = "#version 300 es\nprecision highp float;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = vec4(1.0);\n}\n";
+	///
+	/// fn destroy_program_in_use(graphic: &Graphic) -> Result<(), String> {
+	/// 	let gl = graphic.get_gl();
+	/// 	let shader_program = ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE)?;
+	/// 	shader_program.use_program(gl);
+	/// 	shader_program.destroy(gl);
+	/// 	let current_program = unsafe { gl.get_parameter_program(glow::CURRENT_PROGRAM) };
+	/// 	println!("{}", current_program.is_none());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn destroy(&self, gl: &GlContext) {
+		let program = self.program;
+		let current_program = crate::core::graphic::read_program_binding(gl);
+		unsafe {
+			if current_program == Some(program) {
+				crate::core::glstatecache::use_program(gl, None);
+			}
+			if let Some((vertex_shader, fragment_shader)) = self.pending_shader_list.borrow_mut().take() {
+				gl.delete_shader(vertex_shader);
+				gl.delete_shader(fragment_shader);
+			}
+			crate::core::glstatecache::delete_program(gl, program);
+		}
+	}
 }
 
 //==============================================================================
