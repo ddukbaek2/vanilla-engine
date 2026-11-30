@@ -53,6 +53,11 @@ harness = false
 name = "toonnormalmap"
 harness = false
 
+# 툰 후처리 FXAA 와 대비 적응 샤픈 찍기 시험. (원본 tests/graphics3d/toonfxaachrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonfxaa"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"

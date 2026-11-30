@@ -29,8 +29,12 @@
 //!   반 해상도 GTAO(Jimenez 2016) → 가로 흐림 → 세로 흐림과 온 해상도로 키우기, 세 패스다. 흐림은 깊이와 노멀로 가장자리를 지킨다.
 //!   노멀과 깊이는 화면 바깥선(ToonScreenOutline)의 선의 판을 다시 쓴다. 바깥선이 없는 장면은 선은 긋지 않고 선의 판만 그리는 get_ambient_occlusion_prepass() 를 쓴다.
 //!   ToonDrawQueue::set_post_process(이것) 이면 줄이 선의 판 뒤, 몸 앞에 draw_ambient_occlusion 을 부르고 렌더러에 결과를 건다. 몸 셰이더는 바탕빛(하늘과 땅 빛)에 곱하고, 직접 빛 몫만큼 해, 채움빛, 점광의 확산과 반사광에도 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, 몫 0 이면 바탕빛에만)
+//! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
 //! - 원본과 다른 점: GL 객체를 다시 짓는 설정(set_sample_count, set_resolution_scale, set_bloom_levels, set_bloom_float_color)은 gl 을 받고 Result 를 돌려준다.
+//!   FXAA 의 판과 패스는 end 가 &self 로 처음 지으므로 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다) 짓지 못하면 그 프레임은 FXAA 없이 출력에 바로 낸다. (원본은 예외)
 //==============================================================================
+use std::cell::RefCell;
+
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
 
@@ -309,6 +313,66 @@ void main() {
 }
 ";
 
+/// FXAA 와 대비 적응 샤픈 셰이더. (원본 FXAA_FRAGMENT_SHADER, 예제 toonshading 의 FXAA_FRAGMENTSHADER_SOURCE 를 그대로 옮김, 톤매핑과 색 곡선을 마친 화면 색에 건다, 글자까지 원본과 같다)
+/// - FXAA 는 휘도 대비로 끝 방향을 찾아 그 방향으로 두 번 섞는다. (NVIDIA FXAA 의 가벼운 꼴, 방향 줄임 1/8, 최소 1/128, 최대 8 텍셀)
+/// - sharpenStrength 가 0 보다 크면 FXAA 뒤에 이웃 넷의 대비에 맞춰 날을 세운다. (AMD FidelityFX CAS 와 같은 뜻의 대비 적응 샤픈)
+const FXAA_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sourceTexture;
+uniform vec2 texelSize;
+uniform float sharpenStrength;
+out vec4 fragmentColor;
+
+float luminance(vec3 color) {
+	return dot(color, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 sharpen(vec3 color, vec2 coordinate) {
+	vec3 north = texture(sourceTexture, coordinate + vec2(0.0, -1.0) * texelSize).rgb;
+	vec3 south = texture(sourceTexture, coordinate + vec2(0.0, 1.0) * texelSize).rgb;
+	vec3 west = texture(sourceTexture, coordinate + vec2(-1.0, 0.0) * texelSize).rgb;
+	vec3 east = texture(sourceTexture, coordinate + vec2(1.0, 0.0) * texelSize).rgb;
+	vec3 minimumColor = min(color, min(min(north, south), min(west, east)));
+	vec3 maximumColor = max(color, max(max(north, south), max(west, east)));
+	vec3 contrast = min(minimumColor, 1.0 - maximumColor) / max(maximumColor, vec3(0.001));
+	vec3 weight = sqrt(clamp(contrast, 0.0, 1.0)) * sharpenStrength;
+	vec3 sharpened = (color + (north + south + west + east) * weight) / (1.0 + 4.0 * weight);
+	return mix(color, color * 2.0 - sharpened, weight);
+}
+
+void main() {
+	vec3 colorNorthWest = texture(sourceTexture, fragmentTextureCoordinate + vec2(-1.0, -1.0) * texelSize).rgb;
+	vec3 colorNorthEast = texture(sourceTexture, fragmentTextureCoordinate + vec2(1.0, -1.0) * texelSize).rgb;
+	vec3 colorSouthWest = texture(sourceTexture, fragmentTextureCoordinate + vec2(-1.0, 1.0) * texelSize).rgb;
+	vec3 colorSouthEast = texture(sourceTexture, fragmentTextureCoordinate + vec2(1.0, 1.0) * texelSize).rgb;
+	vec3 colorCenter = texture(sourceTexture, fragmentTextureCoordinate).rgb;
+	float lumaNorthWest = luminance(colorNorthWest);
+	float lumaNorthEast = luminance(colorNorthEast);
+	float lumaSouthWest = luminance(colorSouthWest);
+	float lumaSouthEast = luminance(colorSouthEast);
+	float lumaCenter = luminance(colorCenter);
+	float lumaMinimum = min(lumaCenter, min(min(lumaNorthWest, lumaNorthEast), min(lumaSouthWest, lumaSouthEast)));
+	float lumaMaximum = max(lumaCenter, max(max(lumaNorthWest, lumaNorthEast), max(lumaSouthWest, lumaSouthEast)));
+
+	vec2 direction;
+	direction.x = -((lumaNorthWest + lumaNorthEast) - (lumaSouthWest + lumaSouthEast));
+	direction.y = ((lumaNorthWest + lumaSouthWest) - (lumaNorthEast + lumaSouthEast));
+	float directionReduce = max((lumaNorthWest + lumaNorthEast + lumaSouthWest + lumaSouthEast) * (0.25 * 0.125), 1.0 / 128.0);
+	float reciprocalDirectionMinimum = 1.0 / (min(abs(direction.x), abs(direction.y)) + directionReduce);
+	direction = min(vec2(8.0), max(vec2(-8.0), direction * reciprocalDirectionMinimum)) * texelSize;
+
+	vec3 colorA = 0.5 * (texture(sourceTexture, fragmentTextureCoordinate + direction * (1.0 / 3.0 - 0.5)).rgb + texture(sourceTexture, fragmentTextureCoordinate + direction * (2.0 / 3.0 - 0.5)).rgb);
+	vec3 colorB = colorA * 0.5 + 0.25 * (texture(sourceTexture, fragmentTextureCoordinate + direction * -0.5).rgb + texture(sourceTexture, fragmentTextureCoordinate + direction * 0.5).rgb);
+	float lumaB = luminance(colorB);
+	vec3 color = (lumaB < lumaMinimum || lumaB > lumaMaximum) ? colorA : colorB;
+	if (sharpenStrength > 0.0) {
+		color = sharpen(color, fragmentTextureCoordinate);
+	}
+	fragmentColor = vec4(color, 1.0);
+}
+";
+
 //==============================================================================
 /// 생성 옵션. (원본 생성자의 options, 기본값은 멀티샘플 없음 / 실수 판 / 깊이 16 / 깊이 텍스처 없음)
 ///
@@ -420,6 +484,14 @@ pub struct ToonPostProcess {
 	haze_color: [f64; 3],
 	haze_amount: f64,
 	vignette_strength: f64,
+	/// 합성 뒤 FXAA 를 거는지. (원본 #isFxaaEnabled)
+	is_fxaa_enabled: bool,
+	/// FXAA 뒤 대비 적응 샤픈 세기. (0 이면 없음)
+	sharpen_strength: f64,
+	/// FXAA 패스. (처음 켜고 낼 때 짓는다)
+	fxaa_pass: RefCell<Option<FullscreenPass>>,
+	/// FXAA 가 읽는 합성 결과 판. (출력 크기 RGBA8, 깊이 없음, 처음 켜고 낼 때 짓는다)
+	finish_render_target: RefCell<Option<RenderTarget>>,
 	/// 모서리 어둠 설정. (원본 #ambientOcclusion)
 	ambient_occlusion: ToonAmbientOcclusion,
 	/// 모서리 어둠의 세 패스. (모으기, 가로 흐림, 세로 흐림과 키우기, 처음 셀 때 짓는다)
@@ -555,6 +627,10 @@ impl ToonPostProcess {
 			haze_color: [0.0; 3],
 			haze_amount: 0.0,
 			vignette_strength: 0.0,
+			is_fxaa_enabled: false,
+			sharpen_strength: 0.0,
+			fxaa_pass: RefCell::new(None),
+			finish_render_target: RefCell::new(None),
 			ambient_occlusion: ToonAmbientOcclusion::default(),
 			ambient_occlusion_passes: None,
 			ambient_occlusion_target: None,
@@ -758,9 +834,23 @@ impl ToonPostProcess {
 				bloom_texture = self.bloom_effect.get_result_texture();
 			}
 		}
+		// FXAA 를 켜면 합성을 출력 크기의 판에 그리고, FXAA 패스가 그 판을 읽어 출력에 쓴다. (판이나 패스를 짓지 못하면 출력에 바로 낸다)
+		let is_fxaa_enabled = self.is_fxaa_enabled && self.read_finish_render_target(gl, viewport[2], viewport[3]);
+		if is_fxaa_enabled {
+			if let Some(finish_render_target) = self.finish_render_target.borrow().as_ref() {
+				finish_render_target.bind(gl);
+			}
+			unsafe {
+				gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+			}
+		}
+		else {
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, output_framebuffer);
+				crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
+			}
+		}
 		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, output_framebuffer);
-			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 		}
@@ -814,6 +904,64 @@ impl ToonPostProcess {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
+		if is_fxaa_enabled {
+			let finish_render_target = self.finish_render_target.borrow();
+			let fxaa_pass = self.fxaa_pass.borrow();
+			if let (Some(finish_render_target), Some(fxaa_pass)) = (finish_render_target.as_ref(), fxaa_pass.as_ref()) {
+				unsafe {
+					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, output_framebuffer);
+					crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
+				}
+				fxaa_pass.use_program(gl);
+				unsafe {
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, finish_render_target.get_color_texture(0));
+					gl.uniform_1_i32(fxaa_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+					gl.uniform_2_f64(fxaa_pass.get_uniform_location(gl, "texelSize").as_ref(), 1.0 / finish_render_target.get_width() as f64, 1.0 / finish_render_target.get_height() as f64);
+					gl.uniform_1_f64(fxaa_pass.get_uniform_location(gl, "sharpenStrength").as_ref(), self.sharpen_strength);
+				}
+				fxaa_pass.draw(gl);
+				unsafe {
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// FXAA 가 읽는 합성 결과 판이 그 크기로 있게 하기. (원본 readFinishRenderTarget, 출력 크기 RGBA8, 깊이 없음, 처음에 짓고 크기가 바뀌면 고친다, FXAA 패스도 처음에 짓는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `width`: 출력 너비. (픽셀)
+	/// - `height`: 출력 높이. (픽셀)
+	///
+	/// # 돌려줌
+	/// 판과 패스가 있으면 true. 짓지 못하면 false.
+	//==============================================================================
+	fn read_finish_render_target(&self, gl: &GlContext, width: i32, height: i32) -> bool {
+		let target_width = width.max(1);
+		let target_height = height.max(1);
+		let mut finish_render_target = self.finish_render_target.borrow_mut();
+		if let Some(render_target) = finish_render_target.as_mut() {
+			if (render_target.get_width() != target_width || render_target.get_height() != target_height) && render_target.resize(gl, target_width, target_height).is_err() {
+				return false;
+			}
+		}
+		else {
+			let options = RenderTargetOptions { color_attachment_count: 1, use_float_color: false, sample_count: 0, ..RenderTargetOptions::default() };
+			let Ok(render_target) = RenderTarget::new(gl, target_width, target_height, false, Some(options)) else {
+				return false;
+			};
+			*finish_render_target = Some(render_target);
+		}
+		let mut fxaa_pass = self.fxaa_pass.borrow_mut();
+		if fxaa_pass.is_none() {
+			let Ok(pass) = FullscreenPass::new(gl, FXAA_FRAGMENT_SHADER) else {
+				return false;
+			};
+			*fxaa_pass = Some(pass);
+		}
+		true
 	}
 
 	//==============================================================================
@@ -968,6 +1116,68 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// FXAA 와 대비 적응 샤픈 설정. (합성을 마친 화면 색에 거는 빠른 근사 안티에일리어싱, 처음은 꺼짐)
+	/// - 유니티 URP 카메라의 Fast Approximate Anti-aliasing (FXAA) 와 같은 자리다. MSAA(sample_count)와 함께 써도 되고, MSAA 를 못 쓰거나 끈 기기에서 계단을 줄인다.
+	/// - sharpen_strength 는 FXAA 뒤 이웃 넷의 대비에 맞춘 샤픈 세기다. (0 이면 없음, 0.5 가 예제 값, AMD FidelityFX CAS 와 같은 뜻)
+	/// - 켜면 출력 크기의 RGBA8 판 하나와 전체 화면 패스 하나가 더 든다. (처음 켜고 낼 때 짓는다) 끄면 화면과 비용이 그대로다.
+	///
+	/// # 인자
+	/// - `is_fxaa_enabled`: FXAA 를 걸지.
+	/// - `sharpen_strength`: FXAA 뒤 대비 적응 샤픈 세기. (0 이상, 원본 기본값 0)
+	///
+	/// # 예제
+	/// MSAA 없이 FXAA 와 샤픈으로 계단 줄이기
+	/// ```rust,no_run
+	/// use vanilla::{create_box_geometry, Camera3D, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, Vector3};
+	///
+	/// fn draw_box_with_fxaa(gl: &vanilla::GlContext, width: i32, height: i32) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new_with_options(gl, width, height, ToonPostProcessOptions { sample_count: 0, ..ToonPostProcessOptions::default() })?;
+	/// 	post_process.set_fxaa(true, 0.5);
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_hdr_output(post_process.get_use_float_color());
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#d0a070", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 100.0);
+	/// 	camera.set_aspect_ratio(width as f64 / height as f64);
+	/// 	camera.look_at(Vector3::create(1.5, 1.2, 2.5), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	post_process.begin(gl, [0.1, 0.12, 0.16]);
+	/// 	renderer.begin_frame_with_camera(gl, &camera);
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_rotation_y(0.4), ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	post_process.end(gl, None, [0, 0, width, height]);
+	/// 	println!("{} {}", post_process.is_fxaa_enabled(), post_process.get_sharpen_strength());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_fxaa(&mut self, is_fxaa_enabled: bool, sharpen_strength: f64) {
+		self.is_fxaa_enabled = is_fxaa_enabled;
+		self.sharpen_strength = sharpen_strength.max(0.0);
+	}
+
+	//==============================================================================
+	/// FXAA 를 거는지. (set_fxaa 의 값)
+	///
+	/// # 돌려줌
+	/// FXAA 를 걸면 true.
+	//==============================================================================
+	pub fn is_fxaa_enabled(&self) -> bool {
+		self.is_fxaa_enabled
+	}
+
+	//==============================================================================
+	/// 대비 적응 샤픈 세기. (set_fxaa 의 둘째 값, 0 이면 없음)
+	///
+	/// # 돌려줌
+	/// 샤픈 세기.
+	//==============================================================================
+	pub fn get_sharpen_strength(&self) -> f64 {
+		self.sharpen_strength
+	}
+
+	//==============================================================================
 	/// 씬 렌더 타겟. (다른 후처리를 끼울 때)
 	///
 	/// # 돌려줌
@@ -990,6 +1200,12 @@ impl ToonPostProcess {
 			multi_level_bloom_effect.destroy(gl);
 		}
 		self.composite_pass.destroy(gl);
+		if let Some(fxaa_pass) = self.fxaa_pass.get_mut().take() {
+			fxaa_pass.destroy(gl);
+		}
+		if let Some(mut finish_render_target) = self.finish_render_target.get_mut().take() {
+			finish_render_target.destroy(gl);
+		}
 		self.delete_ambient_occlusion_target(gl);
 		if let Some(passes) = self.ambient_occlusion_passes.take() {
 			for pass in passes.iter() {
@@ -1413,5 +1629,19 @@ mod tests {
 		assert!(AMBIENT_OCCLUSION_BLUR_FRAGMENT_SHADER.ends_with(&blur), "흐림 셰이더가 원본과 다름");
 		let upsample = read_original_template("AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER", "AMBIENT_OCCLUSION_WEIGHT_CHUNK + `").expect("원본 키우기");
 		assert!(AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER.ends_with(&upsample), "키우기 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// FXAA 와 대비 적응 샤픈 셰이더는 원본 FXAA_FRAGMENT_SHADER 와 글자까지 같다. (원본 b2bf1a9)
+	//==============================================================================
+	#[test]
+	fn fxaa_shader_matches_original() {
+		assert!(FXAA_FRAGMENT_SHADER.contains("uniform float sharpenStrength;"));
+		assert!(FXAA_FRAGMENT_SHADER.contains("vec3 sharpen(vec3 color, vec2 coordinate)"));
+		let Some(fxaa) = read_original_template("FXAA_FRAGMENT_SHADER", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(FXAA_FRAGMENT_SHADER, fxaa, "FXAA 셰이더가 원본과 다름");
 	}
 }
