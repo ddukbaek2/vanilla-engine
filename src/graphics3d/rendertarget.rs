@@ -11,10 +11,15 @@
 //! - 원본은 RGBA16F 를 그리려고 EXT_color_buffer_float 를 켠다. 데스크탑 GL 3.3 은 기본으로 되고, 웹은 glow 가 컨텍스트를
 //!   만들 때 켜 둔다.
 //! - GL 객체를 못 만들면 원본은 그대로 진행하지만, 러스트 판은 오류(Result)로 돌려준다.
+//! - GL 객체를 지을 때마다 프로그램 안에서 겹치지 않는 번호(get_resource_serial)를 받는다. GL 이름은 지운 뒤 다시 나올 수 있어, 붙인 것을 견주는 쪽이 이 번호를 함께 본다. (원본은 객체 참조로 견준다)
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer, GlRenderbuffer};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 다음에 줄 GL 객체 지은 번호. (렌더 타겟이 GL 객체를 지을 때마다 하나씩, 0 은 짓지 않은 것)
+static NEXT_RESOURCE_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 //==============================================================================
 /// 렌더 타겟 옵션. (원본 options 객체, 기본값은 컬러 1장 / RGBA8 / 깊이 렌더버퍼 16 비트 / 멀티샘플 없음)
@@ -111,6 +116,8 @@ pub struct RenderTarget {
 	multisample_framebuffer: Option<GlFramebuffer>,
 	multisample_color_renderbuffer_list: Vec<GlRenderbuffer>,
 	multisample_depth_renderbuffer: Option<GlRenderbuffer>,
+	/// 지금 GL 객체를 지은 번호. (create_resources 마다 새 번호, 0 은 짓지 않은 것)
+	resource_serial: u64,
 }
 
 //==============================================================================
@@ -230,6 +237,7 @@ impl RenderTarget {
 			multisample_framebuffer: None,
 			multisample_color_renderbuffer_list: Vec::new(),
 			multisample_depth_renderbuffer: None,
+			resource_serial: 0,
 		};
 		render_target.resize(gl, width, height)?;
 		Ok(render_target)
@@ -272,6 +280,7 @@ impl RenderTarget {
 	/// 다 지었으면 Ok. GL 객체를 못 만들면 Err(GL 의 오류 글).
 	//==============================================================================
 	fn create_resources(&mut self, gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+		self.resource_serial = NEXT_RESOURCE_SERIAL.fetch_add(1, Ordering::Relaxed);
 		let internal_format = if self.use_float_color {
 			glow::RGBA16F
 		}
@@ -593,6 +602,49 @@ impl RenderTarget {
 	//==============================================================================
 	pub fn get_depth_texture(&self) -> Option<GlTexture> {
 		self.depth_texture
+	}
+
+	//==============================================================================
+	/// 깊이 렌더버퍼 반환. (멀티샘플 없이 깊이 텍스처를 쓰지 않을 때만 존재, 원본 getDepthRenderbuffer)
+	/// - 다른 프레임버퍼에 같은 깊이를 붙여 그 깊이로 가리며 그릴 때 쓴다. (ToonPostProcess 의 후처리 뒤 그리기 자리 같은 것)
+	/// - 크기를 바꾸거나 지우면 새 렌더버퍼로 바뀌므로 쥐어 두지 않고 쓸 때마다 꺼낸다.
+	///
+	/// # 돌려줌
+	/// 깊이 렌더버퍼. use_depth 를 켜고 use_depth_texture 를 끄고 멀티샘플이 없을 때만 Some, 아니면 None.
+	///
+	/// # 예제
+	/// 렌더 타겟의 깊이를 다른 프레임버퍼에 붙이기
+	/// ```rust,no_run
+	/// use vanilla::{RenderTarget, RenderTargetOptions};
+	///
+	/// fn share_depth(gl: &vanilla::GlContext) -> Result<bool, String> {
+	/// 	let mut scene_target = RenderTarget::new(gl, 256, 256, true, Some(RenderTargetOptions { depth_bits: 24, ..RenderTargetOptions::default() }))?;
+	/// 	let mut overlay_target = RenderTarget::new(gl, 256, 256, false, None)?;
+	/// 	let is_complete = unsafe {
+	/// 		let framebuffer = gl.create_framebuffer()?;
+	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+	/// 		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, overlay_target.get_color_texture(0), 0);
+	/// 		gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, scene_target.get_depth_renderbuffer());
+	/// 		let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+	/// 		gl.delete_framebuffer(framebuffer);
+	/// 		status == glow::FRAMEBUFFER_COMPLETE
+	/// 	};
+	/// 	overlay_target.destroy(gl);
+	/// 	scene_target.destroy(gl);
+	/// 	Ok(is_complete)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_depth_renderbuffer(&self) -> Option<GlRenderbuffer> {
+		self.depth_renderbuffer
+	}
+
+	//==============================================================================
+	/// GL 객체를 지은 번호 반환. (지을 때마다 새 번호, 같은 GL 이름이 다시 나와도 다른 번호, 머리말)
+	//==============================================================================
+	pub(crate) fn get_resource_serial(&self) -> u64 {
+		self.resource_serial
 	}
 
 	//==============================================================================

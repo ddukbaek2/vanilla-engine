@@ -14,13 +14,21 @@
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
 //! - 모서리 어둠: set_post_process(ToonPostProcess) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
+//! - 후처리 뒤 그리기: 꼴에 is_drawn_after_post_process: true 를 준 모형은 장면(그림자, 선의 판, 모서리 어둠, 몸, 바깥선, 비치는 것)에서 빠지고,
+//!   set_post_process 로 맡긴 ToonPostProcess 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
+//!   차례: 단계 AfterPostProcess 콜백 → 불투명한 것(담은 차례) → 비치는 것(먼 것부터, 묶음과 깊이 먼저는 장면과 같다). 렌더러는 그동안 화면 색(set_hdr_output(false))을 내고 끝나면 되돌린다.
+//!   씬 깊이로 깊이 시험을 해 장면에 가린다. 늘 위에 보이려면 단계 AfterPostProcess 에서 깊이를 비운다. 빛 셈은 장면과 같고 톤매핑만 거치지 않는다. 정한 색 그대로 내려면 빛을 받지 않는 부위(MeshBuilder::add_part 의 is_unlit)로 짓는다.
+//!   후처리를 맡기지 않으면 같은 프레임의 맨 끝(AfterTransparent 뒤)에 그대로 그린다. (URP 도 후처리가 꺼져도 그 자리의 패스는 돈다)
+//!   draw 는 그 프레임의 보기와 보기 투영 행렬을 복사해 두고 후처리에 자리를 넣는다. 그 사이 렌더러 통계(get_frame_statistics)는 후처리 뒤 그리기의 것으로 바뀐다.
+//!   러스트 판은 후처리의 end 를 줄의 end_post_process(gl, renderer, 낼 프레임버퍼, 뷰포트) 로 부른다. 그 자리에서 렌더러와 담은 모형을 빌려 그리기 때문이다.
+//!   (원본은 줄이 렌더러를 쥐고 후처리에 콜백을 넣어 postProcess.end 가 부른다. 러스트 판의 줄은 후처리를 &'a mut 로 빌려 줄이 사는 동안 후처리의 end 를 따로 부를 수 없다)
 //! - 인스턴스 묶음(add_mesh_instanced)은 불투명이면 몸과 바깥선을 한 번에 그리고, 비치면 인스턴스 자리의 가운데로 한 덩어리로 정렬한다.
 //!   인스턴스마다 걸러 그릴 때마다 올린다. (몸, 그림자, 선의 판이 같은 배열을 따로 올림) 오래 두는 것은 add_mesh_instance_buffer 로 한 번 올린 버퍼를 같이 쓴다.
 //! - 인스턴스 버퍼(add_mesh_instance_buffer)는 유니티 Graphics.RenderMeshInstanced 와 GraphicsBuffer, 고도 MultiMesh 꼴이다. 버퍼 전체의 경계로 통째 거르고 다시 올리지 않는다.
 //! - 그림자: draw_shadows(gl, renderer, shadow_map) 가 casts_shadow 가 true 인 불투명한 것만 그림자 깊이로 그린다. draw 보다 먼저 부른다.
 //!   점광과 스포트라이트 그림자는 draw_local_shadows(gl, renderer, shadow_atlas) 가 아틀라스의 칸마다 같은 것을 그린다. (렌더러에 set_local_shadows 로 건다)
 //!   그림자 판의 set_update_mode(ShadowUpdateMode) 를 따른다. 기본 OnChange 는 빛과 드리우개가 그대로면 다시 그리지 않고, 오래 그대로인 것은 구워 두고 움직이는 것만 덧그린다. (화면은 매 프레임 그린 것과 같다)
-//! - 사용: 매 프레임 clear() → add_mesh / add_mesh_instanced / add_mesh_instance_buffer / add_pass → (draw_shadows) → draw(gl, renderer, camera) 나 draw_with_matrices(gl, renderer, 보기 행렬, 투영 행렬)
+//! - 사용: 매 프레임 clear() → add_mesh / add_mesh_instanced / add_mesh_instance_buffer / add_pass → (draw_shadows) → draw(gl, renderer, camera) 나 draw_with_matrices(gl, renderer, 보기 행렬, 투영 행렬) → (후처리를 맡겼으면 end_post_process)
 //!   draw 는 renderer.begin_frame_with_camera 와 end_frame 을 스스로 부른다. draw_with_matrices 는 begin_frame_with_matrices 를 부른다. (직교 원 행렬 카메라)
 //!   화면 사각형(ToonRenderer::set_screen_rect)은 그 전에 건다. clear 는 담은 모형과 단계 콜백을 모두 비운다. (화면 공간 바깥선은 그대로 둔다)
 //! - 원본은 담은 것을 객체 참조로 든다. 러스트 판은 모형과 인스턴스 목록, 단계 콜백을 빌려 담으므로 줄이 그 수명 'a 를 갖는다. (프레임마다 새로 짓거나 clear 뒤 다시 담는다)
@@ -39,6 +47,8 @@ use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
+use crate::graphics3d::toon::toonview3d::ToonViewOutput;
+use crate::graphics3d::GlFramebuffer;
 
 //==============================================================================
 /// 그리기 줄의 단계. (add_pass 의 콜백을 부를 자리)
@@ -46,6 +56,8 @@ use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 /// - AfterOpaque: 불투명한 몸 뒤, 바깥선 껍데기 앞.
 /// - AfterOutline: 바깥선 껍데기와 화면 공간 바깥선 뒤, 비치는 것 앞.
 /// - AfterTransparent: 비치는 것 뒤. (효과)
+/// - AfterPostProcess: 후처리(톤매핑, 블룸, 색 보정) 뒤, FXAA 앞. (set_post_process 로 맡긴 ToonPostProcess 의 end 에서, end_post_process 가 부른다, 화면 색, 씬 깊이)
+///   꼴의 is_drawn_after_post_process 로 보낸 모형보다 먼저 부른다. 여기서 깊이를 비우면 그 모형들이 장면에 가리지 않고 늘 위에 보인다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToonDrawStage {
@@ -57,6 +69,8 @@ pub enum ToonDrawStage {
 	AfterOutline,
 	/// 비치는 것 뒤. (효과)
 	AfterTransparent,
+	/// 후처리(톤매핑, 블룸, 색 보정) 뒤, FXAA 앞.
+	AfterPostProcess,
 }
 
 //==============================================================================
@@ -165,6 +179,12 @@ pub struct ToonDrawQueue<'a> {
 	opaque_index_list: RefCell<Option<Vec<usize>>>,
 	/// 자동 인스턴싱으로 묶은 행렬. (원본 #batchMatrices, 프레임마다 다시 쓴다)
 	batch_matrix_list: RefCell<Vec<Matrix4>>,
+	/// 후처리 뒤 그리기로 보낸 담은 것 수. (원본 #afterPostProcessItemCount, 꼴의 is_drawn_after_post_process)
+	after_post_process_item_count: usize,
+	/// 단계 AfterPostProcess 콜백이 있는지. (원본 #hasAfterPostProcessPass)
+	has_after_post_process_pass: bool,
+	/// 그 프레임의 보기 행렬과 보기 투영 행렬 사본. (원본 #afterPostProcessViewMatrix, #afterPostProcessViewProjectionMatrix, 비치는 것의 깊이와 씬과 같은 깊이를 내는 같은 행렬)
+	after_post_process_matrices: Cell<(Matrix4, Matrix4)>,
 }
 
 thread_local! {
@@ -286,7 +306,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> ToonDrawQueue<'a> {
-		ToonDrawQueue { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()) }
+		ToonDrawQueue { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())) }
 	}
 
 	//==============================================================================
@@ -296,6 +316,8 @@ impl<'a> ToonDrawQueue<'a> {
 		self.item_list.clear();
 		*self.opaque_index_list.get_mut() = None;
 		self.pass_list.borrow_mut().clear();
+		self.after_post_process_item_count = 0;
+		self.has_after_post_process_pass = false;
 	}
 
 	//==============================================================================
@@ -331,6 +353,7 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	/// 툰 후처리 맡기기. (원본 setPostProcess, 모서리 어둠을 켰으면 draw 가 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다, None 이면 맡기지 않음)
 	/// - 화면 공간 바깥선이 있으면 그 선의 판을, 없으면 후처리의 미리 그리기(get_ambient_occlusion_prepass)로 노멀과 깊이만 그린다.
+	/// - 후처리 뒤 그리기(꼴의 is_drawn_after_post_process, 단계 AfterPostProcess)도 이 후처리의 end 에 맡긴다. 그때는 후처리를 end_post_process 로 마친다. (예제는 end_post_process)
 	///
 	/// # 인자
 	/// - `post_process`: ToonPostProcess 나 None. (줄의 수명 동안 빌린다)
@@ -398,6 +421,9 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	pub fn add_pass(&mut self, stage: ToonDrawStage, callback: impl FnMut(&GlContext, &mut ToonRenderer) + 'a) {
 		self.pass_list.borrow_mut().push((stage, Box::new(callback)));
+		if stage == ToonDrawStage::AfterPostProcess {
+			self.has_after_post_process_pass = true;
+		}
 	}
 
 	//==============================================================================
@@ -406,12 +432,13 @@ impl<'a> ToonDrawQueue<'a> {
 	/// # 인자
 	/// - `mesh`: ToonRenderer::create_mesh 의 결과.
 	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
-	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line 도 이 줄이 본다)
+	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, is_drawn_after_post_process 도 이 줄이 본다)
 	//==============================================================================
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
 		let depth_point = model_matrix.transform_point(center[0], center[1], center[2]);
 		*self.opaque_index_list.get_mut() = None;
+		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(ToonDrawItem { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x, depth_point.y, depth_point.z], material_block: Cell::new(0), mirror_sign: Cell::new(0) });
 	}
 
@@ -437,6 +464,7 @@ impl<'a> ToonDrawQueue<'a> {
 			*value /= instance_list.len() as f64;
 		}
 		*self.opaque_index_list.get_mut() = None;
+		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(ToonDrawItem { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0) });
 	}
 
@@ -499,6 +527,7 @@ impl<'a> ToonDrawQueue<'a> {
 			}
 		};
 		*self.opaque_index_list.get_mut() = None;
+		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(ToonDrawItem { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0) });
 	}
 
@@ -645,7 +674,7 @@ impl<'a> ToonDrawQueue<'a> {
 			let mut is_static_caster_list = vec![false; self.item_list.len()];
 			let mut caster_position = 0;
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if item.is_transparent || !item.options.casts_shadow {
+				if item.is_transparent || item.options.is_drawn_after_post_process || !item.options.casts_shadow {
 					continue;
 				}
 				if caster_position >= record_list.len() {
@@ -729,6 +758,7 @@ impl<'a> ToonDrawQueue<'a> {
 		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
 		renderer.begin_frame_with_camera(gl, camera);
 		self.draw_stages(gl, renderer, &|position: [f64; 3]| camera.read_view_depth(position[0], position[1], position[2]));
+		self.schedule_after_post_process(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), Some(&camera.get_view_projection_matrix()));
 		renderer.end_frame(gl);
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
@@ -750,9 +780,221 @@ impl<'a> ToonDrawQueue<'a> {
 		renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
 		let elements = view_matrix.read_elements();
 		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * position[0] + elements[6] * position[1] + elements[10] * position[2] + elements[14]));
+		self.schedule_after_post_process(gl, renderer, view_matrix, projection_matrix, None);
 		renderer.end_frame(gl);
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
+		}
+	}
+
+	//==============================================================================
+	/// 맡긴 후처리를 마치며 후처리 뒤 그리기. (맡긴 ToonPostProcess 의 end 를 부르고, 그 후처리 뒤 자리에서 보낸 것을 그린다)
+	/// - draw 가 보낸 것(꼴의 is_drawn_after_post_process)이나 단계 AfterPostProcess 콜백이 있으면 후처리에 자리를 넣는다. 이 함수가 end 를 부르며 그 자리에서
+	///   단계 콜백 → 불투명한 것 → 비치는 것 차례로 렌더러를 화면 색 출력(set_hdr_output(false))으로 두고 draw 때의 보기 투영 행렬로 그린 뒤 되돌린다.
+	/// - 보낸 것이 없으면 후처리의 end 와 같다. (화면과 비용이 그대로) 후처리를 맡기지 않았으면 아무것도 하지 않는다. (보낸 것은 draw 가 이미 그 프레임 끝에 그렸다)
+	/// - 러스트 판에만 있다. 원본은 줄이 렌더러를 쥐고 후처리에 콜백을 넣어 postProcess.end 가 부른다. 러스트 판의 줄은 후처리를 빌려 쥐어 줄이 사는 동안 후처리의 end 를 따로 부를 수 없고,
+	///   후처리는 렌더러와 담은 모형을 빌린 콜백을 쥘 수 없다. (줄 없이 후처리의 end 로 마치면 보낸 것은 그리지 않고 알린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: draw 에 넘긴 ToonRenderer.
+	/// - `output_framebuffer`: 낼 프레임버퍼. (None 이면 화면, ToonPostProcess::end 와 같다)
+	/// - `viewport`: [x, y, 너비, 높이] 낼 자리. (ToonPostProcess::end 와 같다)
+	///
+	/// # 예제
+	/// 표시만 후처리 뒤 자리로 보내 톤매핑 없이 늘 위에 그리기
+	/// ```rust,no_run
+	/// use vanilla::{create_box_geometry, create_sphere_geometry, Camera3D, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonDrawQueue, ToonDrawStage, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, Vector3};
+	///
+	/// fn draw_marker_on_top(gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new_with_options(gl, width, height, ToonPostProcessOptions { sample_count: 4, ..ToonPostProcessOptions::default() })?;
+	/// 	post_process.set_exposure(1.4);
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_hdr_output(post_process.get_use_float_color());
+	/// 	let mut box_builder = MeshBuilder::new();
+	/// 	box_builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#80a0c0", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+	/// 	let box_mesh = renderer.create_mesh(gl, &box_builder.read_arrays()).ok_or("box mesh")?;
+	/// 	let mut marker_builder = MeshBuilder::new();
+	/// 	marker_builder.add_part(&create_sphere_geometry(0.15, 16, 12, std::f64::consts::PI), &Matrix4::create_identity(), "#ffcc00", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+	/// 	let marker_mesh = renderer.create_mesh(gl, &marker_builder.read_arrays()).ok_or("marker mesh")?;
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 50.0);
+	/// 	camera.set_aspect_ratio(width as f64 / height as f64);
+	/// 	camera.look_at(Vector3::create(0.0, 1.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	post_process.begin(gl, [0.1, 0.12, 0.16]);
+	/// 	let mut queue = ToonDrawQueue::new();
+	/// 	queue.set_post_process(Some(&mut post_process));
+	/// 	queue.add_mesh(&box_mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 	queue.add_mesh(&marker_mesh, &Matrix4::create_translation(0.0, 0.0, -0.8), ToonDrawOptions { is_drawn_after_post_process: true, ..ToonDrawOptions::default() });
+	/// 	queue.add_pass(ToonDrawStage::AfterPostProcess, |pass_gl: &GlContext, _pass_renderer: &mut ToonRenderer| {
+	/// 		unsafe {
+	/// 			pass_gl.clear(glow::DEPTH_BUFFER_BIT);
+	/// 		}
+	/// 	});
+	/// 	queue.draw(gl, &mut renderer, &camera);
+	/// 	queue.end_post_process(gl, &mut renderer, None, [0, 0, width, height]);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn end_post_process(&self, gl: &GlContext, renderer: &mut ToonRenderer, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4]) {
+		let post_process_slot = self.post_process.borrow();
+		let Some(post_process) = post_process_slot.as_ref() else {
+			return;
+		};
+		let mut draw_queue_pass = |pass_gl: &GlContext, _output: ToonViewOutput| {
+			self.draw_after_post_process_frame(pass_gl, renderer);
+		};
+		post_process.end_with_draw_queue_pass(gl, output_framebuffer, viewport, Some(&mut draw_queue_pass));
+	}
+
+	//==============================================================================
+	/// 맡긴 툰 후처리 반환. (원본 getPostProcess, 줄이 빌려 쥔 동안 읽을 때)
+	///
+	/// # 돌려줌
+	/// 맡긴 후처리를 읽는 빌림. 맡기지 않았으면 None. (든 동안 줄은 그리지 못한다)
+	///
+	/// # 예제
+	/// 그리기 줄이 후처리 뒤 자리를 넣었는지 보기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, GlContext, Matrix4, ToonDrawOptions, ToonDrawQueue, ToonMesh, ToonPostProcess, ToonRenderer};
+	///
+	/// fn read_pass_count(gl: &GlContext, renderer: &mut ToonRenderer, post_process: &mut ToonPostProcess, marker_mesh: &ToonMesh, camera: &Camera3D) -> usize {
+	/// 	let mut queue = ToonDrawQueue::new();
+	/// 	queue.set_post_process(Some(post_process));
+	/// 	queue.add_mesh(marker_mesh, &Matrix4::create_identity(), ToonDrawOptions { is_drawn_after_post_process: true, ..ToonDrawOptions::default() });
+	/// 	queue.draw(gl, renderer, camera);
+	/// 	let pass_count = queue.get_post_process().map_or(0, |post_process| post_process.get_after_post_process_pass_count());
+	/// 	queue.end_post_process(gl, renderer, None, [0, 0, 640, 360]);
+	/// 	pass_count
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_post_process(&self) -> Option<std::cell::Ref<'_, ToonPostProcess>> {
+		std::cell::Ref::filter_map(self.post_process.borrow(), |post_process| post_process.as_deref()).ok()
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기 맡기기. (원본 scheduleAfterPostProcess, draw 가 단계를 다 그린 뒤 부른다, 보낸 모형도 단계 콜백도 없으면 아무것도 하지 않음)
+	/// - 후처리를 맡겼으면 보기와 보기 투영 행렬을 복사해 두고 후처리에 자리를 넣는다. (end_post_process 가 draw_after_post_process_frame 을 부른다)
+	/// - 맡기지 않았으면 이 프레임의 맨 끝에 바로 그린다.
+	/// - view_projection_matrix 는 이 프레임을 그린 보기 투영 행렬이다. (None 이면 투영 x 보기)
+	//==============================================================================
+	fn schedule_after_post_process(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, view_projection_matrix: Option<&Matrix4>) {
+		if self.after_post_process_item_count == 0 && !self.has_after_post_process_pass {
+			return;
+		}
+		let post_process_slot = self.post_process.borrow();
+		let Some(post_process) = post_process_slot.as_ref() else {
+			drop(post_process_slot);
+			self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements());
+			return;
+		};
+		let stored_view_projection_matrix = match view_projection_matrix {
+			Some(view_projection_matrix) => {
+				*view_projection_matrix
+			}
+			None => {
+				let mut multiplied_matrix = *projection_matrix;
+				multiplied_matrix.multiply(view_matrix);
+				multiplied_matrix
+			}
+		};
+		self.after_post_process_matrices.set((*view_matrix, stored_view_projection_matrix));
+		if !post_process.has_draw_queue_pass() {
+			post_process.add_draw_queue_pass();
+		}
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기 프레임. (원본 drawAfterPostProcessFrame, 후처리의 end 가 끝 화면 판과 씬 깊이를 묶고 부른다)
+	/// - 렌더러를 화면 색 출력(set_hdr_output(false))으로 두고 draw 때의 보기 투영 행렬로 프레임을 열어 보낸 것을 그린 뒤 되돌린다.
+	//==============================================================================
+	fn draw_after_post_process_frame(&self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let is_hdr_output = renderer.is_hdr_output();
+		renderer.set_hdr_output(false);
+		let (view_matrix, view_projection_matrix) = self.after_post_process_matrices.get();
+		renderer.begin_frame(gl, &view_projection_matrix);
+		self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements());
+		renderer.end_frame(gl);
+		renderer.set_hdr_output(is_hdr_output);
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기로 보낸 것 그리기. (원본 drawAfterPostProcessItems, 프레임 안에서, 단계 AfterPostProcess 콜백 → 불투명한 것 담은 차례 → 비치는 것 먼 것부터)
+	/// - 비치는 것은 장면처럼 묶음(group)을 한 덩어리로 가운데 깊이로 정렬하고, 깊이 먼저(is_depth_prepassed)가 있으면 깊이만 먼저 그린다.
+	/// - view_elements 는 보기 행렬의 원소다. (비치는 것의 보기 깊이)
+	//==============================================================================
+	fn draw_after_post_process_items(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_elements: &[f64; 16]) {
+		self.run_passes(gl, renderer, ToonDrawStage::AfterPostProcess);
+		if self.after_post_process_item_count == 0 {
+			return;
+		}
+		let mut transparent_count = 0;
+		for item in self.item_list.iter() {
+			if !item.options.is_drawn_after_post_process {
+				continue;
+			}
+			if item.is_transparent {
+				transparent_count += 1;
+				continue;
+			}
+			ToonDrawQueue::draw_item(gl, renderer, item, item.options);
+		}
+		if transparent_count == 0 {
+			return;
+		}
+		let mut entry_list: Vec<ToonTransparentEntry> = Vec::new();
+		let mut group_table: HashMap<u32, usize> = HashMap::new();
+		for (item_index, item) in self.item_list.iter().enumerate() {
+			if !item.options.is_drawn_after_post_process || !item.is_transparent {
+				continue;
+			}
+			let position = item.depth_position;
+			let depth = -(view_elements[2] * position[0] + view_elements[6] * position[1] + view_elements[10] * position[2] + view_elements[14]);
+			match item.options.group {
+				Some(group) => {
+					let entry_index = *group_table.entry(group).or_insert_with(|| {
+						entry_list.push(ToonTransparentEntry { depth_sum: 0.0, item_index_list: Vec::new(), is_depth_prepassed: false });
+						entry_list.len() - 1
+					});
+					let entry = &mut entry_list[entry_index];
+					entry.depth_sum += depth;
+					entry.item_index_list.push(item_index);
+					entry.is_depth_prepassed = entry.is_depth_prepassed || item.options.is_depth_prepassed;
+				}
+				None => {
+					entry_list.push(ToonTransparentEntry { depth_sum: depth, item_index_list: vec![item_index], is_depth_prepassed: item.options.is_depth_prepassed });
+				}
+			}
+		}
+		let read_entry_depth = |entry: &ToonTransparentEntry| entry.depth_sum / entry.item_index_list.len() as f64;
+		entry_list.sort_by(|first, second| read_entry_depth(second).total_cmp(&read_entry_depth(first)));
+		unsafe {
+			crate::core::glstatecache::depth_mask(gl, false);
+		}
+		for entry in entry_list.iter() {
+			if entry.is_depth_prepassed {
+				unsafe {
+					crate::core::glstatecache::color_mask(gl, false, false, false, false);
+					crate::core::glstatecache::depth_mask(gl, true);
+				}
+				for item_index in entry.item_index_list.iter() {
+					let item = &self.item_list[*item_index];
+					ToonDrawQueue::draw_item(gl, renderer, item, item.options);
+				}
+				unsafe {
+					crate::core::glstatecache::color_mask(gl, true, true, true, true);
+					crate::core::glstatecache::depth_mask(gl, false);
+				}
+			}
+			for item_index in entry.item_index_list.iter() {
+				let item = &self.item_list[*item_index];
+				ToonDrawQueue::draw_item(gl, renderer, item, item.options);
+			}
+		}
+		unsafe {
+			crate::core::glstatecache::depth_mask(gl, true);
 		}
 	}
 
@@ -798,7 +1040,7 @@ impl<'a> ToonDrawQueue<'a> {
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
 			let mut line_batch = LineBatch::default();
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if item.is_transparent {
+				if item.is_transparent || item.options.is_drawn_after_post_process {
 					continue;
 				}
 				let line_id = item.options.line_id.unwrap_or(item_index as u32 % TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
@@ -920,7 +1162,7 @@ impl<'a> ToonDrawQueue<'a> {
 					}
 				});
 			}
-			let mut key_list: Vec<((u64, u64, u64, u64), usize)> = self.item_list.iter().enumerate().filter(|(_, item)| !item.is_transparent).map(|(item_index, item)| (read_sort_ids(item), item_index)).collect();
+			let mut key_list: Vec<((u64, u64, u64, u64), usize)> = self.item_list.iter().enumerate().filter(|(_, item)| !item.is_transparent && !item.options.is_drawn_after_post_process).map(|(item_index, item)| (read_sort_ids(item), item_index)).collect();
 			key_list.sort_unstable();
 			*self.opaque_index_list.borrow_mut() = Some(key_list.into_iter().map(|(_, item_index)| item_index).collect());
 		}
@@ -992,7 +1234,7 @@ impl<'a> ToonDrawQueue<'a> {
 		let mut entry_list: Vec<ToonTransparentEntry> = Vec::new();
 		let mut group_table: HashMap<u32, usize> = HashMap::new();
 		for (item_index, item) in self.item_list.iter().enumerate() {
-			if !item.is_transparent {
+			if !item.is_transparent || item.options.is_drawn_after_post_process {
 				continue;
 			}
 			let depth = read_depth(item.depth_position);

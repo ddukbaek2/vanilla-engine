@@ -30,10 +30,16 @@
 //!   노멀과 깊이는 화면 바깥선(ToonScreenOutline)의 선의 판을 다시 쓴다. 바깥선이 없는 장면은 선은 긋지 않고 선의 판만 그리는 get_ambient_occlusion_prepass() 를 쓴다.
 //!   ToonDrawQueue::set_post_process(이것) 이면 줄이 선의 판 뒤, 몸 앞에 draw_ambient_occlusion 을 부르고 렌더러에 결과를 건다. 몸 셰이더는 바탕빛(하늘과 땅 빛)에 곱하고, 직접 빛 몫만큼 해, 채움빛, 점광의 확산과 반사광에도 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, 몫 0 이면 바탕빛에만)
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
+//! - 후처리 뒤 그리기: add_after_post_process_pass(콜백) 로 이번 프레임 end 에서 합성(톤매핑, 블룸, 색 보정)을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing)
+//!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
 //! - 원본과 다른 점: GL 객체를 다시 짓는 설정(set_sample_count, set_resolution_scale, set_bloom_levels, set_bloom_float_color)은 gl 을 받고 Result 를 돌려준다.
 //!   FXAA 의 판과 패스는 end 가 &self 로 처음 지으므로 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다) 짓지 못하면 그 프레임은 FXAA 없이 출력에 바로 낸다. (원본은 예외)
+//!   후처리 뒤 그리기의 콜백 목록과 판, 패스도 같은 까닭으로 RefCell 과 Cell 에 둔다. 콜백은 (gl, 출력) 을 받는 FnOnce + 'static 이다. (end 가 한 번 부르고 버린다, 후처리는 수명을 갖지 않으니 쓰는 것을 옮겨 담거나 Rc 로 나눠 든다)
+//!   출력은 ToonView3D 의 ToonViewOutput 이다. (원본 output 객체 { outputFramebuffer, outputViewport })
+//!   그리기 줄은 렌더러와 담은 모형을 빌려 그리므로 콜백을 넣지 않고 자리만 넣고, ToonDrawQueue::end_post_process(gl, 렌더러, 낼 프레임버퍼, 뷰포트) 가 이 end 를 부르며 그 자리에서 그린다.
+//!   원본은 붙인 텍스처와 렌더버퍼를 객체로 견준다. GL 이름은 지운 뒤 다시 나올 수 있어 렌더 타겟이 GL 객체를 지을 때마다 받는 번호를 함께 견준다.
 //==============================================================================
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
@@ -43,10 +49,11 @@ use crate::core::fullscreenpass::FullscreenPass;
 use crate::graphics3d::bloomeffect::BloomEffect;
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer};
+use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer, GlRenderbuffer};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineTarget, ToonOutlineWidthUnit, ToonScreenOutline, ToonScreenOutlineOptions};
+use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 
 /// 화면 공간 모서리 어둠(GTAO) 셰이더의 공용 머리. (선의 판의 노멀과 깊이를 읽는다)
 /// - 깊이는 역투영 행렬로 보기 공간 자리로 되돌려 원근과 직교를 함께 받는다. 노멀은 선의 판의 팔면체 노멀(월드)을 보기 회전으로 돌린다.
@@ -373,6 +380,91 @@ void main() {
 }
 ";
 
+/// 후처리 뒤 그리기 자리의 마지막 옮기기 셰이더. (원본 AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER, FXAA 를 끈 때 끝 화면 판을 출력 뷰포트로 선형 거르기로 옮긴다, 알파는 합성처럼 1)
+const AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sourceTexture;
+out vec4 fragmentColor;
+void main() {
+	fragmentColor = vec4(texture(sourceTexture, fragmentTextureCoordinate).rgb, 1.0);
+}
+";
+
+//==============================================================================
+/// 후처리 뒤 그리기 콜백. (gl, 출력, 원본 addAfterPostProcessPass 의 (webGL2RenderingContext, output) => void)
+/// - 출력은 지금 묶인 끝 화면 프레임버퍼와 그 뷰포트 [0, 0, 너비, 높이] 다. (ToonView3D 그리기 함수의 출력과 같은 꼴)
+//==============================================================================
+pub type ToonAfterPostProcessCallback = Box<dyn FnOnce(&GlContext, ToonViewOutput)>;
+
+//==============================================================================
+/// 후처리 뒤 그리기 하나. (원본 #afterPostProcessPassList 의 칸)
+//==============================================================================
+enum AfterPostProcessPass {
+	/// add_after_post_process_pass 로 넣은 콜백.
+	Callback(ToonAfterPostProcessCallback),
+	/// 그리기 줄의 자리. (ToonDrawQueue::draw 가 넣고 ToonDrawQueue::end_post_process 가 그 자리에서 그린다)
+	DrawQueue,
+}
+
+//==============================================================================
+/// 후처리 뒤 그리기 프레임버퍼에 붙인 깊이. (원본 #afterPostProcessDepthAttachment)
+//==============================================================================
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterPostProcessDepth {
+	/// 씬 깊이가 없다. (GL 객체를 짓지 못한 판)
+	None,
+	/// 씬 깊이 텍스처. (use_depth_texture, 멀티샘플이면 end 앞의 풂이 이미 채웠다)
+	Texture(GlTexture),
+	/// 씬 판의 깊이 렌더버퍼. (멀티샘플 없음)
+	Renderbuffer(GlRenderbuffer),
+	/// 멀티샘플 씬 깊이를 푼 렌더버퍼와 [너비, 높이], 내부 포맷.
+	Resolved(GlRenderbuffer, [i32; 2], u32),
+}
+
+//==============================================================================
+/// 후처리 뒤 그리기 프레임버퍼에 붙인 것. (원본 #afterPostProcessColorTexture, #afterPostProcessDepthAttachment, 렌더 타겟이 GL 객체를 지은 번호를 함께 견준다)
+//==============================================================================
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AfterPostProcessAttachment {
+	color_texture: Option<GlTexture>,
+	depth: AfterPostProcessDepth,
+	finish_resource_serial: u64,
+	scene_resource_serial: u64,
+}
+
+//==============================================================================
+/// 후처리 뒤 그리기의 콜백을 부르는 동안 들고, 끝나면(패닉해도) 넣은 것을 비우고 출력 상태를 되돌리는 가드. (원본 drawAfterPostProcess 의 finally)
+//==============================================================================
+struct AfterPostProcessRestoreGuard<'a> {
+	post_process: &'a ToonPostProcess,
+	gl: &'a GlContext,
+	output_framebuffer: Option<GlFramebuffer>,
+	viewport: [i32; 4],
+	/// end 에 들어올 때 가위가 켜져 있었는지. (출력에 다시 건다)
+	is_scissor_test_enabled: bool,
+}
+
+impl Drop for AfterPostProcessRestoreGuard<'_> {
+	//==============================================================================
+	/// 넣은 것을 비우고, 출력의 프레임버퍼와 뷰포트를 묶고, 깊이 시험과 섞기를 끄고, 가위를 되돌린다.
+	//==============================================================================
+	fn drop(&mut self) {
+		self.post_process.after_post_process_pass_list.borrow_mut().clear();
+		let gl = self.gl;
+		let viewport = self.viewport;
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, self.output_framebuffer);
+			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
+			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			if self.is_scissor_test_enabled {
+				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
+			}
+		}
+	}
+}
+
 //==============================================================================
 /// 생성 옵션. (원본 생성자의 options, 기본값은 멀티샘플 없음 / 실수 판 / 깊이 16 / 깊이 텍스처 없음)
 ///
@@ -502,6 +594,16 @@ pub struct ToonPostProcess {
 	ambient_occlusion_prepass: Option<ToonScreenOutline>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 톤매핑 뒤 화면 색의 곡선, Gamma 는 pow 1 / 2.2, Linear 는 sRGB 표준 곡선)
 	color_space: ColorSpace,
+	/// 이번 프레임의 후처리 뒤 그리기. (원본 #afterPostProcessPassList, end 가 넣은 차례로 부르고 비운다)
+	after_post_process_pass_list: RefCell<Vec<AfterPostProcessPass>>,
+	/// 끝 화면 판의 색과 씬 깊이를 붙인 프레임버퍼. (원본 #afterPostProcessFramebuffer, 처음 쓸 때 짓고, 붙인 것이 바뀌면 다시 짓는다)
+	after_post_process_framebuffer: Cell<Option<GlFramebuffer>>,
+	/// 그 프레임버퍼에 붙인 것. (원본 #afterPostProcessColorTexture, #afterPostProcessDepthAttachment)
+	after_post_process_attachment: Cell<Option<AfterPostProcessAttachment>>,
+	/// 멀티샘플 씬 깊이를 푸는 렌더버퍼와 [너비, 높이], 내부 포맷. (원본 #afterPostProcessDepthRenderbuffer, #afterPostProcessDepthFormat, 깊이 텍스처 없이 멀티샘플일 때만)
+	after_post_process_depth_renderbuffer: Cell<Option<(GlRenderbuffer, [i32; 2], u32)>>,
+	/// FXAA 를 끈 때 끝 화면 판을 출력에 옮기는 패스. (원본 #afterPostProcessCopyPass, 처음 쓸 때 짓는다)
+	after_post_process_copy_pass: RefCell<Option<FullscreenPass>>,
 }
 
 //==============================================================================
@@ -636,6 +738,11 @@ impl ToonPostProcess {
 			ambient_occlusion_target: None,
 			ambient_occlusion_prepass: None,
 			color_space: options.color_space,
+			after_post_process_pass_list: RefCell::new(Vec::new()),
+			after_post_process_framebuffer: Cell::new(None),
+			after_post_process_attachment: Cell::new(None),
+			after_post_process_depth_renderbuffer: Cell::new(None),
+			after_post_process_copy_pass: RefCell::new(None),
 		})
 	}
 
@@ -821,6 +928,14 @@ impl ToonPostProcess {
 	/// - `viewport`: [x, y, 너비, 높이] 낼 자리. (드로잉 버퍼 픽셀, 왼쪽 아래가 원점)
 	//==============================================================================
 	pub fn end(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4]) {
+		self.end_with_draw_queue_pass(gl, output_framebuffer, viewport, None);
+	}
+
+	//==============================================================================
+	/// 마무리하며 그리기 줄의 자리 채우기. (end 의 몸통, ToonDrawQueue::end_post_process 가 그리기 줄의 후처리 뒤 그리기를 넘긴다)
+	/// - draw_queue_pass 가 None 이면 그리기 줄이 넣은 자리는 그리지 않고 알린다. (그 줄의 end_post_process 없이 end 로 마친 것)
+	//==============================================================================
+	pub(crate) fn end_with_draw_queue_pass(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4], draw_queue_pass: Option<&mut dyn FnMut(&GlContext, ToonViewOutput)>) {
 		self.scene_render_target.resolve(gl);
 		let scene_texture = self.scene_render_target.get_color_texture(0);
 		let mut bloom_texture = scene_texture;
@@ -834,9 +949,29 @@ impl ToonPostProcess {
 				bloom_texture = self.bloom_effect.get_result_texture();
 			}
 		}
+		// 후처리 뒤 그리기가 있으면 합성을 씬 판 크기의 끝 화면 판에 그리고, 그 위에 그린 뒤 마지막 패스(FXAA 나 옮기기)가 출력 크기로 키워 쓴다.
+		// (유니티 URP 의 UberPost → AfterRenderingPostProcessing → FinalPost 차례) 가위는 출력의 것이라 판에는 걸지 않는다. (판이나 패스를 짓지 못하면 넣은 것을 버리고 알린다)
+		let has_after_post_process_pass = !self.after_post_process_pass_list.borrow().is_empty();
+		let is_after_post_process_drawn = has_after_post_process_pass && self.read_finish_render_target(gl, self.scene_render_target.get_width(), self.scene_render_target.get_height());
+		if has_after_post_process_pass && !is_after_post_process_drawn {
+			eprintln!("[ToonPostProcess] 후처리 뒤 그리기 판을 짓지 못해 넣은 것을 그리지 않았다.");
+			self.after_post_process_pass_list.borrow_mut().clear();
+		}
+		let is_scissor_test_enabled = is_after_post_process_drawn && unsafe { crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST) };
 		// FXAA 를 켜면 합성을 출력 크기의 판에 그리고, FXAA 패스가 그 판을 읽어 출력에 쓴다. (판이나 패스를 짓지 못하면 출력에 바로 낸다)
-		let is_fxaa_enabled = self.is_fxaa_enabled && self.read_finish_render_target(gl, viewport[2], viewport[3]);
-		if is_fxaa_enabled {
+		let is_fxaa_enabled = !is_after_post_process_drawn && self.is_fxaa_enabled && self.read_finish_render_target(gl, viewport[2], viewport[3]);
+		if is_after_post_process_drawn {
+			unsafe {
+				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
+			}
+			if let Some(finish_render_target) = self.finish_render_target.borrow().as_ref() {
+				finish_render_target.bind(gl);
+			}
+			unsafe {
+				gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+			}
+		}
+		else if is_fxaa_enabled {
 			if let Some(finish_render_target) = self.finish_render_target.borrow().as_ref() {
 				finish_render_target.bind(gl);
 			}
@@ -904,7 +1039,10 @@ impl ToonPostProcess {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
-		if is_fxaa_enabled {
+		if is_after_post_process_drawn {
+			self.draw_after_post_process(gl, output_framebuffer, viewport, is_scissor_test_enabled, draw_queue_pass);
+		}
+		else if is_fxaa_enabled {
 			let finish_render_target = self.finish_render_target.borrow();
 			let fxaa_pass = self.fxaa_pass.borrow();
 			if let (Some(finish_render_target), Some(fxaa_pass)) = (finish_render_target.as_ref(), fxaa_pass.as_ref()) {
@@ -929,6 +1067,7 @@ impl ToonPostProcess {
 
 	//==============================================================================
 	/// FXAA 가 읽는 합성 결과 판이 그 크기로 있게 하기. (원본 readFinishRenderTarget, 출력 크기 RGBA8, 깊이 없음, 처음에 짓고 크기가 바뀌면 고친다, FXAA 패스도 처음에 짓는다)
+	/// - 후처리 뒤 그리기(add_after_post_process_pass)가 있는 프레임은 씬 판 크기로 꺼내 그 위에 그린 뒤 마지막 패스가 읽는다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -962,6 +1101,322 @@ impl ToonPostProcess {
 			*fxaa_pass = Some(pass);
 		}
 		true
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기 넣기. (이번 프레임 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위에 그리고, FXAA 와 출력 앞에 부른다, 원본 addAfterPostProcessPass)
+	/// - 유니티 URP 의 RenderPassEvent.AfterRenderingPostProcessing, HDRP 의 사용자 패스 AfterPostProcess 와 같은 자리다.
+	///   차례: 씬 → (풂) → 블룸 → 합성(톤매핑, 감마, 색 보정, 가장자리) → 후처리 뒤 그리기 → FXAA(set_fxaa) 나 옮기기 → 출력.
+	///   FXAA 는 마지막에 걸어 여기 그린 것의 계단도 줄인다. (URP 는 FXAA 를 사용자 패스 뒤의 FinalPost 에서 건다)
+	/// - 쓰임: 톤매핑과 블룸을 거치지 않고 정한 색 그대로 내야 하는 3D(화면 표시, 아이콘, 표정, 선택 표시, 화면 공간 효과)를 HDR 장면 위에 그린다.
+	/// - 판: 합성 결과를 담은 끝 화면 판(RGBA8, 씬 판 크기 = 출력 x 해상도 배율)에 씬 깊이를 붙인 프레임버퍼를 묶고, 뷰포트를 판 전체로 둔 채 부른다.
+	///   색은 화면 색(감마를 건 색)이다. ToonRenderer 로 그릴 때는 set_hdr_output(false) 로 화면 색을 내고 다시 돌린다. (ToonDrawQueue 의 후처리 뒤 그리기는 스스로 한다)
+	///   깊이는 씬을 그린 그 깊이라 깊이 시험을 켜면 장면에 가리고(ToonRenderer::begin_frame 은 스스로 켠다), 끄면 늘 위에 보인다.
+	///   멀티샘플이면 씬 깊이를 단일 표본으로 풀어 붙인다. 여기 그린 것은 멀티샘플을 받지 않고 FXAA 를 켜면 그것으로 계단을 줄인다. (HDRP 의 AfterPostProcess 와 같다)
+	///   깊이를 쓰면 씬 깊이 텍스처(use_depth_texture)에도 남는다. 붙인 깊이 텍스처를 이 자리의 셰이더가 읽으면 되먹임이라 GL 오류다.
+	/// - 콜백: (gl, output). output 은 지금 묶인 끝 화면 프레임버퍼와 그 뷰포트 [0, 0, 너비, 높이] 다. (ToonView3D 그리기 함수의 ToonViewOutput 과 같은 꼴)
+	///   깊이 시험과 섞기는 꺼진 채로 부른다. 다른 프레임버퍼를 묶었으면 output 의 것으로 돌려 둔다. 콜백 뒤 프레임버퍼, 뷰포트, 깊이 시험, 섞기는 후처리가 다시 건다.
+	/// - 이번 프레임만이다. end 가 넣은 차례로 부르고 비우므로 프레임마다 다시 넣는다. (URP 의 EnqueuePass 처럼) 넣지 않은 프레임은 화면과 비용이 그대로다.
+	/// - 해상도 배율이 1 이 아니면 합성과 이 자리는 씬 판 크기에서 하고 마지막 패스가 키운다. (넣지 않은 프레임은 합성이 바로 출력 크기로 키운다)
+	/// - 콜백은 'static 이다. 렌더러나 모형을 쓰려면 Rc 로 나눠 들거나 옮겨 담는다. ToonDrawQueue 로 담은 것은 꼴의 is_drawn_after_post_process 와 ToonDrawQueue::end_post_process 로 보낸다.
+	///
+	/// # 인자
+	/// - `callback`: (gl, output) 을 받는 함수. (end 가 한 번 부르고 버린다)
+	///
+	/// # 예제
+	/// 톤매핑을 거치지 않은 색으로 장면 깊이에 가리는 표시 그리기
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{create_box_geometry, create_sphere_geometry, Camera3D, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, ToonViewOutput, Vector3};
+	///
+	/// fn draw_marker(gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new_with_options(gl, width, height, ToonPostProcessOptions { sample_count: 4, ..ToonPostProcessOptions::default() })?;
+	/// 	post_process.set_exposure(1.4);
+	/// 	post_process.set_fxaa(true, 0.0);
+	/// 	let renderer = Rc::new(RefCell::new(ToonRenderer::new(gl)?));
+	/// 	let is_hdr_output = post_process.get_use_float_color();
+	/// 	let mut box_builder = MeshBuilder::new();
+	/// 	box_builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#80a0c0", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+	/// 	let box_mesh = renderer.borrow_mut().create_mesh(gl, &box_builder.read_arrays()).ok_or("box mesh")?;
+	/// 	let mut marker_builder = MeshBuilder::new();
+	/// 	marker_builder.add_part(&create_sphere_geometry(0.2, 16, 12, std::f64::consts::PI), &Matrix4::create_identity(), "#ffcc00", ToonPartOptions { has_outline: false, glow: 1.0, ..ToonPartOptions::default() });
+	/// 	let marker_mesh = renderer.borrow_mut().create_mesh(gl, &marker_builder.read_arrays()).ok_or("marker mesh")?;
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 50.0);
+	/// 	camera.set_aspect_ratio(width as f64 / height as f64);
+	/// 	camera.look_at(Vector3::create(1.5, 1.2, 2.5), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.borrow_mut().set_hdr_output(is_hdr_output);
+	/// 	post_process.begin(gl, [0.1, 0.12, 0.16]);
+	/// 	{
+	/// 		let mut renderer = renderer.borrow_mut();
+	/// 		renderer.begin_frame_with_camera(gl, &camera);
+	/// 		renderer.draw_mesh(gl, &box_mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		renderer.end_frame(gl);
+	/// 	}
+	/// 	let pass_renderer = renderer.clone();
+	/// 	let view_projection_matrix = camera.get_view_projection_matrix();
+	/// 	post_process.add_after_post_process_pass(move |pass_gl: &GlContext, _output: ToonViewOutput| {
+	/// 		let mut renderer = pass_renderer.borrow_mut();
+	/// 		renderer.set_hdr_output(false);
+	/// 		renderer.begin_frame(pass_gl, &view_projection_matrix);
+	/// 		renderer.draw_mesh(pass_gl, &marker_mesh, &Matrix4::create_translation(0.4, 0.8, 0.2), ToonDrawOptions::default());
+	/// 		renderer.end_frame(pass_gl);
+	/// 		renderer.set_hdr_output(is_hdr_output);
+	/// 	});
+	/// 	post_process.end(gl, None, [0, 0, width, height]);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_after_post_process_pass(&self, callback: impl FnOnce(&GlContext, ToonViewOutput) + 'static) {
+		self.after_post_process_pass_list.borrow_mut().push(AfterPostProcessPass::Callback(Box::new(callback)));
+	}
+
+	//==============================================================================
+	/// 이번 프레임에 넣은 후처리 뒤 그리기 수 반환. (end 가 부르고 0 으로 비운다, 원본 getAfterPostProcessPassCount)
+	/// - ToonDrawQueue 가 넣은 자리도 하나로 센다.
+	///
+	/// # 돌려줌
+	/// 넣은 콜백 수.
+	//==============================================================================
+	pub fn get_after_post_process_pass_count(&self) -> usize {
+		self.after_post_process_pass_list.borrow().len()
+	}
+
+	//==============================================================================
+	/// 그리기 줄의 자리 넣기. (ToonDrawQueue::draw 가 후처리 뒤로 보낸 것이 있을 때 부른다, 원본은 그리기 줄이 addAfterPostProcessPass 로 콜백을 넣는다)
+	//==============================================================================
+	pub(crate) fn add_draw_queue_pass(&self) {
+		self.after_post_process_pass_list.borrow_mut().push(AfterPostProcessPass::DrawQueue);
+	}
+
+	//==============================================================================
+	/// 그리기 줄의 자리가 이번 프레임에 들었는지. (원본 그리기 줄의 #afterPostProcessRenderer 가 null 이 아닌지와 같은 뜻, 같은 프레임에 두 번 넣지 않게)
+	//==============================================================================
+	pub(crate) fn has_draw_queue_pass(&self) -> bool {
+		self.after_post_process_pass_list.borrow().iter().any(|pass| matches!(pass, AfterPostProcessPass::DrawQueue))
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기와 마지막 패스. (end 가 합성을 끝 화면 판에 그린 뒤 부른다, 원본 drawAfterPostProcess)
+	/// - 끝 화면 판에 씬 깊이를 붙여 묶고 넣은 콜백을 차례로 부른 뒤 비운다. 그 뒤 출력에 FXAA(켰으면)나 옮기기로 쓴다.
+	/// - 콜백이 패닉해도 넣은 것을 비우고 출력의 프레임버퍼, 뷰포트, 깊이 시험, 섞기, 가위를 되돌린다. (원본 finally)
+	//==============================================================================
+	fn draw_after_post_process(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4], is_scissor_test_enabled: bool, mut draw_queue_pass: Option<&mut dyn FnMut(&GlContext, ToonViewOutput)>) {
+		let finish_render_target = self.finish_render_target.borrow();
+		let Some(finish_render_target) = finish_render_target.as_ref() else {
+			self.after_post_process_pass_list.borrow_mut().clear();
+			return;
+		};
+		let width = finish_render_target.get_width();
+		let height = finish_render_target.get_height();
+		let framebuffer = self.read_after_post_process_framebuffer(gl, finish_render_target);
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
+			crate::core::glstatecache::viewport(gl, 0, 0, width, height);
+		}
+		let output = ToonViewOutput { output_framebuffer: framebuffer, output_viewport: [0, 0, width, height] };
+		{
+			let _restore_guard = AfterPostProcessRestoreGuard { post_process: self, gl, output_framebuffer, viewport, is_scissor_test_enabled };
+			// 콜백 안에서 넣은 것도 같은 end 에서 부른다. (원본은 목록 길이를 매번 다시 본다)
+			loop {
+				let pass_list = std::mem::take(&mut *self.after_post_process_pass_list.borrow_mut());
+				if pass_list.is_empty() {
+					break;
+				}
+				for pass in pass_list {
+					match pass {
+						AfterPostProcessPass::Callback(callback) => {
+							callback(gl, output);
+						}
+						AfterPostProcessPass::DrawQueue => {
+							match draw_queue_pass.as_mut() {
+								Some(draw_queue_pass) => {
+									draw_queue_pass(gl, output);
+								}
+								None => {
+									eprintln!("[ToonPostProcess] ToonDrawQueue 가 후처리 뒤로 보낸 것을 그리지 않았다. (그 줄의 end_post_process 로 마친다)");
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		let finish_texture = finish_render_target.get_color_texture(0);
+		unsafe {
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
+		if self.is_fxaa_enabled {
+			if let Some(fxaa_pass) = self.fxaa_pass.borrow().as_ref() {
+				fxaa_pass.use_program(gl);
+				unsafe {
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, finish_texture);
+					gl.uniform_1_i32(fxaa_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+					gl.uniform_2_f64(fxaa_pass.get_uniform_location(gl, "texelSize").as_ref(), 1.0 / width as f64, 1.0 / height as f64);
+					gl.uniform_1_f64(fxaa_pass.get_uniform_location(gl, "sharpenStrength").as_ref(), self.sharpen_strength);
+				}
+				fxaa_pass.draw(gl);
+			}
+		}
+		else {
+			let mut copy_pass = self.after_post_process_copy_pass.borrow_mut();
+			if copy_pass.is_none() {
+				match FullscreenPass::new(gl, AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER) {
+					Ok(pass) => {
+						*copy_pass = Some(pass);
+					}
+					Err(error) => {
+						eprintln!("[ToonPostProcess] 후처리 뒤 그리기의 옮기기 패스를 짓지 못했다. {}", error);
+					}
+				}
+			}
+			if let Some(copy_pass) = copy_pass.as_ref() {
+				copy_pass.use_program(gl);
+				unsafe {
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, finish_texture);
+					gl.uniform_1_i32(copy_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+				}
+				copy_pass.draw(gl);
+			}
+		}
+		unsafe {
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		}
+	}
+
+	//==============================================================================
+	/// 후처리 뒤 그리기 프레임버퍼 꺼내기. (끝 화면 판의 색과 씬 깊이를 붙인 것, 붙인 것이 바뀌면 다시 짓는다, 원본 readAfterPostProcessFramebuffer)
+	/// - 씬 깊이: 깊이 텍스처가 있으면 그것(멀티샘플이면 end 앞의 풂이 이미 채웠다), 멀티샘플이 없으면 씬 판의 깊이 렌더버퍼를 그대로 붙인다.
+	///   깊이 텍스처 없이 멀티샘플이면 같은 포맷의 단일 표본 렌더버퍼에 깊이를 푼다. (blit_framebuffer, 프레임마다)
+	/// - 묶인 프레임버퍼는 이 프레임버퍼로 바뀐다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `finish_render_target`: 합성 결과를 담은 끝 화면 판. (씬 판 크기)
+	///
+	/// # 돌려줌
+	/// 색과 깊이를 붙인 프레임버퍼. GL 객체를 짓지 못하면 None. (기본 프레임버퍼가 묶인다)
+	//==============================================================================
+	fn read_after_post_process_framebuffer(&self, gl: &GlContext, finish_render_target: &RenderTarget) -> Option<GlFramebuffer> {
+		let scene_render_target = &self.scene_render_target;
+		let width = finish_render_target.get_width();
+		let height = finish_render_target.get_height();
+		let color_texture = finish_render_target.get_color_texture(0);
+		let depth_texture = scene_render_target.get_depth_texture();
+		let mut resolved_depth_renderbuffer = None;
+		let depth = match depth_texture {
+			Some(depth_texture) => {
+				AfterPostProcessDepth::Texture(depth_texture)
+			}
+			None if scene_render_target.get_sample_count() == 0 => {
+				match scene_render_target.get_depth_renderbuffer() {
+					Some(depth_renderbuffer) => {
+						AfterPostProcessDepth::Renderbuffer(depth_renderbuffer)
+					}
+					None => {
+						AfterPostProcessDepth::None
+					}
+				}
+			}
+			None => {
+				let internal_format = if scene_render_target.get_depth_bits() == 24 {
+					glow::DEPTH_COMPONENT24
+				}
+				else {
+					glow::DEPTH_COMPONENT16
+				};
+				match self.read_after_post_process_depth_renderbuffer(gl, width, height, internal_format) {
+					Some(depth_renderbuffer) => {
+						resolved_depth_renderbuffer = Some(depth_renderbuffer);
+						AfterPostProcessDepth::Resolved(depth_renderbuffer, [width, height], internal_format)
+					}
+					None => {
+						AfterPostProcessDepth::None
+					}
+				}
+			}
+		};
+		let attachment = AfterPostProcessAttachment { color_texture, depth, finish_resource_serial: finish_render_target.get_resource_serial(), scene_resource_serial: scene_render_target.get_resource_serial() };
+		let mut framebuffer = self.after_post_process_framebuffer.get();
+		if framebuffer.is_none() || self.after_post_process_attachment.get() != Some(attachment) {
+			unsafe {
+				if let Some(previous_framebuffer) = framebuffer.take() {
+					crate::core::glstatecache::delete_framebuffer(gl, previous_framebuffer);
+				}
+				match crate::core::glstatecache::create_framebuffer(gl) {
+					Ok(created_framebuffer) => {
+						crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(created_framebuffer));
+						gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, color_texture, 0);
+						match depth {
+							AfterPostProcessDepth::Texture(depth_texture) => {
+								gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth_texture), 0);
+							}
+							AfterPostProcessDepth::Renderbuffer(depth_renderbuffer) | AfterPostProcessDepth::Resolved(depth_renderbuffer, _, _) => {
+								gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth_renderbuffer));
+							}
+							AfterPostProcessDepth::None => {
+							}
+						}
+						framebuffer = Some(created_framebuffer);
+					}
+					Err(error) => {
+						eprintln!("[ToonPostProcess] 후처리 뒤 그리기 프레임버퍼를 짓지 못했다. {}", error);
+					}
+				}
+			}
+			self.after_post_process_framebuffer.set(framebuffer);
+			self.after_post_process_attachment.set(framebuffer.map(|_| attachment));
+		}
+		unsafe {
+			if let (Some(_), Some(framebuffer)) = (resolved_depth_renderbuffer, framebuffer) {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_framebuffer());
+				crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+			}
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
+		}
+		framebuffer
+	}
+
+	//==============================================================================
+	/// 멀티샘플 씬 깊이를 푸는 렌더버퍼 꺼내기. (크기나 포맷이 바뀌면 다시 짓는다, 원본 readAfterPostProcessDepthRenderbuffer)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `width`: 너비. (픽셀)
+	/// - `height`: 높이. (픽셀)
+	/// - `internal_format`: 깊이 포맷. (씬 판의 멀티샘플 깊이와 같은 DEPTH_COMPONENT16 이나 DEPTH_COMPONENT24)
+	///
+	/// # 돌려줌
+	/// 깊이 렌더버퍼. 짓지 못하면 None.
+	//==============================================================================
+	fn read_after_post_process_depth_renderbuffer(&self, gl: &GlContext, width: i32, height: i32, internal_format: u32) -> Option<GlRenderbuffer> {
+		if let Some((depth_renderbuffer, size, format)) = self.after_post_process_depth_renderbuffer.get() {
+			if size == [width, height] && format == internal_format {
+				return Some(depth_renderbuffer);
+			}
+		}
+		unsafe {
+			if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
+				gl.delete_renderbuffer(depth_renderbuffer);
+			}
+			let depth_renderbuffer = match gl.create_renderbuffer() {
+				Ok(depth_renderbuffer) => {
+					depth_renderbuffer
+				}
+				Err(error) => {
+					eprintln!("[ToonPostProcess] 후처리 뒤 그리기의 깊이 렌더버퍼를 짓지 못했다. {}", error);
+					return None;
+				}
+			};
+			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_renderbuffer));
+			gl.renderbuffer_storage(glow::RENDERBUFFER, internal_format, width, height);
+			gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+			self.after_post_process_depth_renderbuffer.set(Some((depth_renderbuffer, [width, height], internal_format)));
+			Some(depth_renderbuffer)
+		}
 	}
 
 	//==============================================================================
@@ -1215,6 +1670,19 @@ impl ToonPostProcess {
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
 		}
+		unsafe {
+			if let Some(framebuffer) = self.after_post_process_framebuffer.take() {
+				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
+			}
+			self.after_post_process_attachment.set(None);
+			if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
+				gl.delete_renderbuffer(depth_renderbuffer);
+			}
+		}
+		if let Some(copy_pass) = self.after_post_process_copy_pass.get_mut().take() {
+			copy_pass.destroy(gl);
+		}
+		self.after_post_process_pass_list.get_mut().clear();
 	}
 
 	//==============================================================================

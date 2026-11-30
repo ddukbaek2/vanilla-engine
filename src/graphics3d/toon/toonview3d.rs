@@ -13,6 +13,8 @@
 //!   보통 ToonDrawQueue 에 담아 queue.draw(gl, renderer, camera) 하거나 begin_frame_with_camera 와 end_frame 사이에 그린다.
 //!   ToonPostProcess 를 쓰면 renderer.clear_screen_rect() 를 부르고 실수 렌더 타겟에 그린 뒤 end 에 출력의 프레임 버퍼와 뷰포트를 준다.
 //!   (그래야 렌더 스케일, 투명도 층과 상관없이 맞는 자리에 낸다)
+//!   후처리 뒤 그리기(ToonPostProcess::add_after_post_process_pass, ToonDrawOptions 의 is_drawn_after_post_process)는 그 end 안에서 끝 화면 판에 그리고 FXAA 와 함께 출력에 내므로
+//!   렌더 스케일(set_render_scale), 후처리의 해상도 배율과 상관없이 같은 자리에 맞는다. (2D 자르기의 가위는 판에 걸지 않고 출력에 낼 때 다시 건다)
 //! - 렌더 스케일(set_render_scale, 0.05 ~ 4, 기본 1): 1 이 아니면 3D 만 내용 영역의 화면 크기 x 배율의 판(깊이 24, 기본 프레임 버퍼가
 //!   멀티샘플이면 표본 4)에 투명하게 비운 뒤 그리고, 2D 그리기 길로 선형 거르기, source-over 로 늘여 얹는다. (UI 는 기기 화소 그대로,
 //!   유니티 URP renderScale, 언리얼 화면 비율과 같은 뜻) 판은 제 깊이를 쓰므로 set_depth_cleared(false) 로 앞의 3D 깊이를 이어 쓰던 것은 배율이 1 일 때만 된다.

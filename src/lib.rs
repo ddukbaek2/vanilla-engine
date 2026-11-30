@@ -289,7 +289,7 @@ pub use crate::graphics3d::fbxloader::{FbxLoadFuture, FbxLoadHandle};
 pub use crate::graphics3d::material::ImageDescriptionLoadHandle;
 pub use crate::graphics3d::skinnedmodel::{AnimationLoadFuture, AnimationLoadHandle, SkinnedModelLoadHandle};
 pub use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
-pub use crate::graphics3d::toon::toonpostprocess::{ToonAmbientOcclusion, ToonPostProcessOptions};
+pub use crate::graphics3d::toon::toonpostprocess::{ToonAfterPostProcessCallback, ToonAmbientOcclusion, ToonPostProcessOptions};
 pub use crate::graphics3d::toon::toonvfx::ToonBlobShadowOptions;
 pub use crate::base::identifier::create_guid;
 pub use crate::core::component::text::slice_graphemes;

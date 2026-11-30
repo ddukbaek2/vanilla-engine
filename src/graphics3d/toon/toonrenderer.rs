@@ -1839,6 +1839,8 @@ pub struct ToonDrawOptions<'a> {
 	pub group: Option<u32>,
 	/// 묶음의 깊이만 먼저 그릴지. (ToonDrawQueue 만 읽는다)
 	pub is_depth_prepassed: bool,
+	/// 후처리 뒤 그리기 자리로 보낼지. (기본 false, ToonDrawQueue 만 읽는다, 참이면 장면에서 빠지고 맡긴 ToonPostProcess 의 톤매핑, 블룸, 색 보정 뒤 FXAA 앞에 화면 색으로 그린다, 원본 isDrawnAfterPostProcess)
+	pub is_drawn_after_post_process: bool,
 	/// 그림자를 받을지. (false 면 해의 그림자를 보지 않는다)
 	pub receives_shadow: bool,
 	/// 빛을 받는 몫 x 에 더할 값. (그늘 경계를 옮긴다, 길티기어 Xrd 의 꼭짓점 색 문턱, 유니티 툰 셰이더의 Shading Grade Map 꼴, 표면 조각이 surface.shadeOffset 으로 더 고칠 수 있다)
@@ -1960,6 +1962,7 @@ impl Default for ToonDrawOptions<'_> {
 			light_set: None,
 			group: None,
 			is_depth_prepassed: false,
+			is_drawn_after_post_process: false,
 			receives_shadow: true,
 			shade_offset: 0.0,
 			specular_scale: 1.0,
@@ -2036,6 +2039,7 @@ impl std::fmt::Debug for ToonDrawOptions<'_> {
 			.field("light_set", &self.light_set.map(|light_set| light_set.get_id()))
 			.field("group", &self.group)
 			.field("is_depth_prepassed", &self.is_depth_prepassed)
+			.field("is_drawn_after_post_process", &self.is_drawn_after_post_process)
 			.finish()
 	}
 }
@@ -6535,6 +6539,31 @@ impl ToonRenderer {
 	pub fn set_hdr_output(&mut self, is_hdr_output: bool) {
 		self.is_hdr_output = is_hdr_output;
 		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// HDR 출력인지 반환. (set_hdr_output 의 값, 원본 isHdrOutput)
+	///
+	/// # 돌려줌
+	/// 감마를 걸지 않은 선형 색을 내면 true.
+	///
+	/// # 예제
+	/// 후처리 뒤 자리에서 잠깐 화면 색으로 그리고 되돌리기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn draw_screen_color(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_hdr_output(true);
+	/// 	let is_hdr_output = renderer.is_hdr_output();
+	/// 	renderer.set_hdr_output(false);
+	/// 	renderer.set_hdr_output(is_hdr_output);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn is_hdr_output(&self) -> bool {
+		self.is_hdr_output
 	}
 
 	//==============================================================================

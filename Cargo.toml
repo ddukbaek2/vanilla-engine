@@ -73,6 +73,11 @@ harness = false
 name = "toonspherenormal"
 harness = false
 
+# 툰 후처리 뒤 그리기 자리 찍기 시험. (원본 tests/graphics3d/toonafterpostprocesschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonafterpostprocess"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"
