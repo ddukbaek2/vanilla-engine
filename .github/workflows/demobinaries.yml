@@ -2,6 +2,8 @@
 # - 손으로만 돌린다(workflow_dispatch). 맥 판은 맥 기계에서 짓는다(맥 러너는 쓰지 않음).
 # - 입력한 태그의 엔진과 원본 vanilla.js 를 받아 데모 여덟을 release 로 짓고, tools/packagedemos.sh 로 자산과 실행 스크립트를 묶어 아티팩트로 올린다.
 # - 묶는 스크립트는 이 워크플로를 돌린 갈래의 것을 쓴다(옛 태그에 스크립트가 없어도 되게).
+# - 리눅스는 rust:1-bullseye 컨테이너(데비안 11, glibc 2.31)에서 짓는다. 최신 우분투 러너에서 지으면 glibc 2.43 을 요구해 우분투 24.04 같은 배포판에서 열리지 않았다(2026-11-30).
+# - 윈도우는 C 런타임을 실행 파일에 넣는다(+crt-static). VC++ 재배포 패키지가 없는 컴퓨터에서도 열리게.
 
 name: 데모 바이너리
 
@@ -13,22 +15,19 @@ on:
         required: true
         default: v0.4.0
 
+env:
+  DEMO_EXAMPLES: --example toonshading --example oldface --example ancientmountain --example neonhorizon --example uishowcase --example particleeffects --example timelineshowcase --example spriteeffects
+
 jobs:
-  demos:
-    name: 데모 ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x86_64
-            os: windows-latest
-          - platform: linux-x86_64
-            os: ubuntu-latest
-    runs-on: ${{ matrix.os }}
+  windows:
+    name: 데모 windows-x86_64
+    runs-on: windows-latest
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - name: 묶는 스크립트 받기
         uses: actions/checkout@v7
@@ -51,24 +50,67 @@ jobs:
       - name: 러스트
         uses: dtolnay/rust-toolchain@stable
 
-      - name: 리눅스 빌드 헤더
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
-
       - name: 데모 빌드
         working-directory: vanilla-engine
-        run: cargo build --release --example toonshading --example oldface --example ancientmountain --example neonhorizon --example uishowcase --example particleeffects --example timelineshowcase --example spriteeffects
+        run: cargo build --release $DEMO_EXAMPLES
 
       - name: 묶기
         run: |
           version="${{ inputs.tag }}"
-          bash workflow/tools/packagedemos.sh "${version#v}" ${{ matrix.platform }} vanilla-engine/target/release/examples vanilla-engine vanilla.js out
+          bash workflow/tools/packagedemos.sh "${version#v}" windows-x86_64 vanilla-engine/target/release/examples vanilla-engine vanilla.js out
 
       - name: 아티팩트 올리기
         uses: actions/upload-artifact@v7
         with:
-          name: demos-${{ matrix.platform }}
+          name: demos-windows-x86_64
+          path: out/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: 데모 linux-x86_64
+    runs-on: ubuntu-latest
+    container: rust:1-bullseye
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 빌드 헤더와 묶기 도구
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev zip
+          ldd --version | head -n 1
+
+      - name: 묶는 스크립트 받기
+        uses: actions/checkout@v7
+        with:
+          path: workflow
+
+      - name: 엔진 받기 (태그)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          path: vanilla-engine
+
+      - name: 원본 vanilla.js 받기 (태그, 예제 자산)
+        uses: actions/checkout@v7
+        with:
+          repository: ddukbaek2/vanilla.js
+          ref: ${{ inputs.tag }}
+          path: vanilla.js
+
+      - name: 데모 빌드
+        working-directory: vanilla-engine
+        run: cargo build --release $DEMO_EXAMPLES
+
+      - name: 묶기
+        run: |
+          version="${{ inputs.tag }}"
+          bash workflow/tools/packagedemos.sh "${version#v}" linux-x86_64 vanilla-engine/target/release/examples vanilla-engine vanilla.js out
+
+      - name: 아티팩트 올리기
+        uses: actions/upload-artifact@v7
+        with:
+          name: demos-linux-x86_64
           path: out/*.zip
           if-no-files-found: error
