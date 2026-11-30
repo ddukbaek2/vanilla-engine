@@ -32,12 +32,13 @@ use vanilla::{
 // 예제 애셋 폴더. (MetaHuman 자산은 Epic Games 의 것으로 언리얼 엔진 EULA 를 따르고, 이 데모 안에서만 쓴다. 라이선스는 폴더의 ASSETS_LICENSE.md)
 const EXAMPLE_ASSET_DIRECTORY: &str = "examples/oldface_assets";
 
-// 화면 위 UI. (원본 index.html 의 CSS 값을 1280x720 화면 기준 픽셀로 옮긴 것)
-// 표정 단추 너비. (원본 단추는 글자 사이를 띄운 글자 너비 + 안쪽 여백이라 1280 화면에서 잰 값)
+// 화면 위 UI. (원본 index.html 의 CSS 값을 CSS 픽셀 그대로 옮긴 것, 뷰 좌표가 창 안쪽 논리 픽셀이다)
+// 표정 단추 너비. (원본 단추는 글자 사이를 띄운 글자 너비 + 안쪽 여백이라 크롬에서 잰 CSS 픽셀 값)
 const EXPRESSION_BUTTON_WIDTHS: [f64; 9] = [86.0, 70.0, 60.0, 84.0, 72.0, 86.0, 102.0, 73.0, 98.0];
 const EXPRESSION_BUTTON_HEIGHT: f64 = 27.0;
 const EXPRESSION_BUTTON_GAP: f64 = 6.0;
-const EXPRESSION_ROW_LENGTH: usize = 7;
+// 표정 단추 줄 폭 상한. (원본 #expressionPanel max-width: min(760px, 92vw), left: 50% 라 줄 폭은 화면 폭의 반을 넘지 않는다)
+const EXPRESSION_ROW_MAXIMUM_WIDTH: f64 = 760.0;
 const FOOTER_LINES: [&str; 3] = [
 	"DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM",
 	"CHARACTER: EPIC METAHUMAN (WALTER PRESET, EXPRESSION WRINKLE MAPS, RIGLOGIC BAKED TO ARKIT SHAPES, GROOM CARDS), EXPRESSIONS: ARKIT BLENDSHAPE PRESETS",
@@ -1165,13 +1166,29 @@ impl OldFaceScene {
 				paint.set_color(if is_collapsed { create_color(30.0, 28.0, 30.0, 0.9) } else { create_color(14.0, 12.0, 14.0, 0.5) });
 			}
 		}
-		// 표정 단추 두 줄. (가운데 맞춤, 아래 쪽 줄의 아래 끝이 화면 아래에서 5.5% + 56px)
+		// 표정 단추 줄. (원본 flex-wrap: 줄 폭 min(화면 폭의 반, 760, 92vw) 안에 차례로 채우고 넘치면 다음 줄, 줄마다 가운데 맞춤, 맨 아래 줄의 아래 끝이 화면 아래에서 5.5% + 56px)
 		let bottom_y = canvas_size.y - (canvas_size.y * 0.055 + 56.0);
-		let row_ranges = [(0, EXPRESSION_ROW_LENGTH), (EXPRESSION_ROW_LENGTH, EXPRESSION_BUTTON_WIDTHS.len())];
+		let row_limit = (canvas_size.x * 0.5).min(EXPRESSION_ROW_MAXIMUM_WIDTH).min(canvas_size.x * 0.92);
+		let mut row_ranges: Vec<(usize, usize)> = Vec::new();
+		let mut row_start = 0;
+		let mut row_width = 0.0;
+		for (button_index, button_width) in EXPRESSION_BUTTON_WIDTHS.iter().enumerate() {
+			let next_width = if button_index == row_start { *button_width } else { row_width + EXPRESSION_BUTTON_GAP + button_width };
+			if button_index > row_start && next_width > row_limit {
+				row_ranges.push((row_start, button_index));
+				row_start = button_index;
+				row_width = *button_width;
+			}
+			else {
+				row_width = next_width;
+			}
+		}
+		row_ranges.push((row_start, EXPRESSION_BUTTON_WIDTHS.len()));
+		let row_count = row_ranges.len();
 		for (row_index, (start, end)) in row_ranges.iter().enumerate() {
 			let row_width: f64 = EXPRESSION_BUTTON_WIDTHS[*start..*end].iter().sum::<f64>() + EXPRESSION_BUTTON_GAP * ((end - start - 1) as f64);
 			let mut x = center_x - row_width * 0.5;
-			let y = bottom_y - EXPRESSION_BUTTON_HEIGHT - (1 - row_index) as f64 * (EXPRESSION_BUTTON_HEIGHT + EXPRESSION_BUTTON_GAP);
+			let y = bottom_y - EXPRESSION_BUTTON_HEIGHT - (row_count - 1 - row_index) as f64 * (EXPRESSION_BUTTON_HEIGHT + EXPRESSION_BUTTON_GAP);
 			for button_index in *start..*end {
 				node_tree[ui.expression_button_ids[button_index]].set_local_position(Vector2::create(x, y));
 				x += EXPRESSION_BUTTON_WIDTHS[button_index] + EXPRESSION_BUTTON_GAP;
@@ -3104,6 +3121,8 @@ fn main() {
 	engine_configuration.title = String::from("바닐라엔진 graphics3d oldface");
 	engine_configuration.auto_resize_on_window_resize = true;
 	engine_configuration.window_size = Vector2::create(1280.0, 720.0);
+	// 뷰 좌표 = 창 안쪽 논리 픽셀. (원본 화면 위 UI 는 CSS 픽셀이라 창이 커져도 같은 크기, 기준 해상도로 늘리지 않는다)
+	engine_configuration.view_scale_mode = vanilla::ViewScaleMode::None;
 	engine_configuration.maximum_frame_per_second = FRAME_RATE;
 	engine_configuration.asset_directory_paths = vec![PathBuf::from(EXAMPLE_ASSET_DIRECTORY)];
 	let engine = Engine::new(engine_configuration);

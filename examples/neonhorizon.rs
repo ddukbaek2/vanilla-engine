@@ -1491,10 +1491,10 @@ impl NeonHorizonScene {
 			});
 			self.overlay_image_table.insert(link_key.clone(), image);
 		}
-		// 알약 뒤 흐림. (원본 backdrop-filter: blur(8px), border-radius: 999px. 인자는 CSS 와 같은 표준편차 8 에 기기 픽셀 비를 곱한 값, 둥근 모서리 안만)
+		// 알약 뒤 흐림. (원본 backdrop-filter: blur(8px), border-radius: 999px. 인자는 CSS 와 같은 표준편차 8, 노드 좌표 단위라 기기 픽셀 비는 UIView 가 곱한다, 둥근 모서리 안만)
 		{
 			let pill_rect = Rect::create(link_box.position.x, link_box.position.y + entrance_offset_y, link_box.size.x, link_box.size.y);
-			self.backdrop_view.set_backdrop_blur(8.0 * device_scale);
+			self.backdrop_view.set_backdrop_blur(8.0);
 			self.backdrop_view.set_backdrop_corner_radius(pill_rect.size.y * 0.5);
 			let mut transform = NodeTransform::new();
 			transform.set_content_size(pill_rect.size);

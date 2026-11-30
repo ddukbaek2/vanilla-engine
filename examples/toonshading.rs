@@ -441,6 +441,9 @@ enum PanelRowKind {
 	Slider(usize),
 }
 
+// 화면 위 UI 의 CSS 픽셀 배율. (apply_canvas_native_rect 의 창 안쪽 논리 좌표가 원본 CSS 픽셀과 같아 1, 기기 픽셀 비는 엔진이 곱한다. 창이 커져도 원본처럼 UI 는 같은 크기)
+const CSS_PIXEL_SCALE: f64 = 1.0;
+
 const PANEL_WIDTH: f64 = 372.0;
 const PANEL_TITLE_HEIGHT: f64 = 33.0;
 const PANEL_OPTION_ROW_HEIGHT: f64 = 28.0;
@@ -1325,7 +1328,7 @@ impl ToonShadingScene {
 	// 단추 자리 계산. (화면 가운데 아래, 표정 줄 위에 동작 줄이 아니라 아래, 원본은 표정 줄 아래에 동작 줄)
 	//==============================================================================
 	fn layout_buttons(&mut self, graphic: &mut Graphic, native_size: Vector2) {
-		let scale = native_size.x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		graphic.set_font_string(&format!("{}px sans-serif", 10.0 * scale));
 		let row_height = 28.0 * scale;
 		let gap = 6.0 * scale;
@@ -1360,7 +1363,7 @@ impl ToonShadingScene {
 	}
 
 	//==============================================================================
-	// 닿아 있는 손가락 자리. (1280 폭 기준 CSS 픽셀)
+	// 닿아 있는 손가락 자리. (CSS 픽셀)
 	//==============================================================================
 	fn active_touch_positions(engine: &Engine, scale: f64) -> Vec<Vector2> {
 		engine
@@ -1376,7 +1379,7 @@ impl ToonShadingScene {
 	// 두 손가락 줌과 팬. (원본 pointermove: 거리 비로 줌, 가운데 높이 이동이 0.5 를 넘으면 위아래 팬)
 	//==============================================================================
 	fn update_pinch(&mut self, engine: &Engine) {
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		let touch_list = ToonShadingScene::active_touch_positions(engine, scale);
 		if touch_list.len() < 2 {
 			self.is_pinching = false;
@@ -1410,12 +1413,11 @@ impl ToonShadingScene {
 
 	//==============================================================================
 	// 뒤 화면 흐림. (원본 CSS backdrop-filter: blur(반지름 px), 둥근 모서리 안만. 이미 그린 것을 이 자리만 흐린 뒤 바탕을 그린다)
-	// - UIView 의 뒤 화면 흐림(set_backdrop_blur)을 둥근 모서리(set_backdrop_corner_radius) 안에서 부른다. 표준편차는 1280 폭 기준 CSS 픽셀.
+	// - UIView 의 뒤 화면 흐림(set_backdrop_blur)을 둥근 모서리(set_backdrop_corner_radius) 안에서 부른다. 표준편차는 CSS 픽셀.
 	//==============================================================================
 	fn blur_backdrop(view: &mut UIView, graphic: &mut Graphic, rect: Rect, round_size: f64, css_blur: f64) {
-		// 인자는 CSS blur(Npx) 와 같은 표준편차다. (1280 폭을 CSS 폭으로 본 값에 기기 픽셀 비를 곱한 기기 픽셀, 원본 CSS 값 그대로)
-		let canvas_pixel_width = Engine::get_engine().unwrap().get_view_manager().get_canvas_pixel_size().x;
-		view.set_backdrop_blur(css_blur * canvas_pixel_width / 1280.0);
+		// 인자는 CSS blur(Npx) 와 같은 표준편차다. (노드 좌표 단위 = CSS 픽셀, 기기 픽셀 비는 UIView 가 변환 배율로 곱한다)
+		view.set_backdrop_blur(css_blur * CSS_PIXEL_SCALE);
 		view.set_backdrop_corner_radius(round_size);
 		let mut transform = NodeTransform::new();
 		transform.set_content_size(rect.size);
@@ -2837,7 +2839,7 @@ impl Scene for ToonShadingScene {
 		let engine = Engine::get_engine().unwrap();
 		engine.get_view_manager().apply_canvas_native_rect(graphic);
 		let native_size = engine.get_view_manager().get_canvas_native_size();
-		let scale = native_size.x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		graphic.set_text_baseline(TextBaseline::Middle);
 		if self.resources.is_none() {
 			let detail = self.load_error_message.clone().unwrap_or_else(|| String::from("building character"));
@@ -2983,7 +2985,7 @@ impl Scene for ToonShadingScene {
 			return;
 		}
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		// 두 손가락이 닿은 동안은 끌기를 시작하지 않는다. (원본 pointerdown 의 두 번째 포인터)
 		if self.is_pinching || ToonShadingScene::active_touch_positions(engine, scale).len() >= 2 {
 			self.drag_position = None;
@@ -3093,7 +3095,7 @@ impl Scene for ToonShadingScene {
 	fn touch_move(&mut self, _view_input_position: Vector2) {
 		let engine = Engine::get_engine().unwrap();
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		if self.is_pinching {
 			return;
 		}
@@ -3149,7 +3151,7 @@ impl Scene for ToonShadingScene {
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
 		if rect_contains(self.panel_rect, native_position) {
 			if !self.is_panel_collapsed {
-				let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+				let scale = CSS_PIXEL_SCALE;
 				self.panel_scroll = (self.panel_scroll + wheel_delta.y / scale).max(0.0);
 			}
 			return;
