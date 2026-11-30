@@ -44,7 +44,7 @@ use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
-use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -223,7 +223,7 @@ const SHADOW_STATIC_FRAME_COUNT: u32 = 30;
 
 //==============================================================================
 /// 드리우개 기록 쓰기. (원본 writeCasterRecord, 그림자 깊이에 닿는 값을 기록과 견주고 새 값으로 바꾼다, 다르면 true)
-/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
+/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 모프 가중치, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
 /// - 원본은 모형과 재질을 참조로 견준다. 러스트 판은 모형 번호와 재질 번호로 견준다. (지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)
 /// - 인스턴스 버퍼로 담은 것(add_mesh_instance_buffer)은 행렬 대신 그릴 수 하나를 값으로 두고, 버퍼 번호와 고친 횟수(generation)를 기록과 견준다. (원본 writeCasterRecord)
 //==============================================================================
@@ -232,7 +232,8 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &ToonDrawItem) -> 
 	let instance_buffer = item.instance_buffer.map(|instance_buffer| (instance_buffer.get_id(), instance_buffer.get_generation()));
 	let matrix_count = if item.instance_buffer.is_some() { 0 } else { item.instance_list.map_or(1, |instance_list| instance_list.len()) };
 	let joint_count = options.joint_matrices.map_or(0, |joint_matrices| joint_matrices.len());
-	let value_count = matrix_count * 16 + item.instance_buffer.is_some() as usize + joint_count;
+	let morph_weights = read_active_morph_weights(item.mesh, options.morph_weights);
+	let value_count = matrix_count * 16 + item.instance_buffer.is_some() as usize + joint_count + 1 + morph_weights.map_or(0, |morph_weights| morph_weights.len());
 	let mesh_id = Some(item.mesh.get_mesh_id());
 	let material_id = options.material.map(|material| material.get_id());
 	let mirrored_value = match options.is_mirrored {
@@ -286,6 +287,13 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &ToonDrawItem) -> 
 	if let Some(joint_matrices) = options.joint_matrices {
 		for &joint_value in joint_matrices {
 			write(joint_value);
+		}
+	}
+	// 모프 가중치. (모프를 쓰지 않으면 -1 하나, 쓰면 수와 값, read_active_morph_weights)
+	write(morph_weights.map_or(-1.0, |morph_weights| morph_weights.len() as f32));
+	if let Some(morph_weights) = morph_weights {
+		for &morph_weight in morph_weights {
+			write(morph_weight);
 		}
 	}
 	is_changed
@@ -533,25 +541,71 @@ impl<'a> ToonDrawQueue<'a> {
 
 	//==============================================================================
 	/// 담은 것이 그릴 때 쓸 프로그램 변형 읽기. (렌더러의 prewarm_draw_queue 가 부른다, 그리지 않는다, 원본 readProgramRequests)
-	/// - 같은 변형은 한 번만 담는다. (머티리얼, 인스턴스 꼴, 몸 기능 비트가 같은 것)
+	/// - 같은 변형은 한 번만 담는다. (머티리얼, 인스턴스 꼴, 몸 기능 비트, 모프가 같은 것)
+	/// - 모프 타깃이 있는 모형은 지금 가중치와 상관없이 모프를 넣은 변형과 뺀 변형을 둘 다 담는다. (가중치가 장면 중간에 0 에서 바뀌거나 0 으로 돌아가도 프로그램을 짓지 않게, read_active_morph_weights)
+	///   몸을 그리지 않는 것(바깥선 껍데기나 그림자만)도 모프를 넣은 프로그램 칸(몸, 바깥선, 그림자 깊이)을 짓게 is_morphed 로 가른다.
+	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이 있으면 has_morph_line_source 가 참이다. (모프 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>)> = std::collections::HashSet::new();
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
 			let light_set = options.light_set.unwrap_or_else(|| renderer.get_light_set());
-			let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, light_set)) } else { None };
 			let material_id = options.material.map(|material| material.get_id()).unwrap_or(0);
 			let instance_layout = item.instance_buffer.map(|instance_buffer| instance_buffer.get_layout());
 			let instance_layout_id = instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0);
-			if !key_set.insert((material_id, instance_layout_id, feature_mask)) {
-				continue;
+			// 모프 타깃 텍스처가 없으면 가중치와 상관없이 모프 없이 그린다. (read_active_morph_weights)
+			let has_morph_targets = item.mesh.get_morph().is_some();
+			for is_morphed in [false, true] {
+				if is_morphed && !has_morph_targets {
+					continue;
+				}
+				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, light_set, is_morphed)) } else { None };
+				if !key_set.insert((material_id, instance_layout_id, feature_mask, is_morphed)) {
+					continue;
+				}
+				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, is_morphed });
 			}
-			request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask });
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		ToonProgramRequests { is_ambient_occlusion, request_list }
+		ToonProgramRequests { is_ambient_occlusion, request_list, has_morph_line_source: self.has_morph_line_source() }
+	}
+
+	//==============================================================================
+	/// 선의 판에 모프 선의 판이 쓰일지. (선의 판에 그려질 불투명한 모형에 모프 타깃이 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 morphLineSource 가 null 이 아님)
+	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠을 켠 후처리의 미리 그리기다. (원본 readLineSource)
+	//==============================================================================
+	pub(crate) fn has_morph_line_source(&self) -> bool {
+		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
+		has_line_source && self.item_list.iter().any(|item| !item.is_transparent && !item.options.is_drawn_after_post_process && item.mesh.get_morph().is_some())
+	}
+
+	//==============================================================================
+	/// 선의 판 주인의 모프 선의 판 프로그램 미리 짓기. (렌더러의 prewarm_draw_queue 가 부른다, 원본 prepareMorphProgram 과 startLineMorphProgramBuild)
+	/// - is_deferred 면 컴파일만 맡기고 처음 모프 그리기가 끝내 쓴다. 아니면 이 호출 안에서 짓는다. 이미 지었거나 맡겼으면 하지 않는다.
+	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 모프 모형이 있을 때만 부른다. (모프 없는 장면은 예전 그대로)
+	//==============================================================================
+	pub(crate) fn prepare_line_morph_program(&self, gl: &GlContext, is_deferred: bool) {
+		let prepare = |screen_outline: &mut ToonScreenOutline| {
+			if is_deferred {
+				screen_outline.start_line_morph_program_build(gl);
+			}
+			else {
+				screen_outline.prepare_morph_program(gl);
+			}
+		};
+		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
+			prepare(screen_outline);
+			return;
+		}
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			if post_process.is_ambient_occlusion_enabled() {
+				if let Ok(prepass) = post_process.get_ambient_occlusion_prepass(gl) {
+					prepare(prepass);
+				}
+			}
+		}
 	}
 
 	//==============================================================================
@@ -1037,7 +1091,7 @@ impl<'a> ToonDrawQueue<'a> {
 		if screen_outline.begin_line_ids(gl, view_matrix, projection_matrix) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
-			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
+			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
 			let mut line_batch = LineBatch::default();
 			for (item_index, item) in self.item_list.iter().enumerate() {
 				if item.is_transparent || item.options.is_drawn_after_post_process {
@@ -1046,6 +1100,7 @@ impl<'a> ToonDrawQueue<'a> {
 				let line_id = item.options.line_id.unwrap_or(item_index as u32 % TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
 				let line_options = ToonLineDrawOptions {
 					joint_matrices: item.options.joint_matrices,
+					morph_weights: item.options.morph_weights,
 					is_culled: item.options.is_culled,
 					index_start: item.options.index_start,
 					index_count: if item.options.index_count > 0 { Some(item.options.index_count) } else { None },
@@ -1064,7 +1119,8 @@ impl<'a> ToonDrawQueue<'a> {
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(&item.model_matrix) < 0.0);
-				if item.options.joint_matrices.is_some() {
+				// 뼈대와 모프 가중치를 준 것은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치로 모두 그린다)
+				if item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() {
 					self.flush_line_groups(gl, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
 					continue;
@@ -1107,6 +1163,7 @@ impl<'a> ToonDrawQueue<'a> {
 			let item = &self.item_list[group.item_index];
 			let line_options = ToonLineDrawOptions {
 				joint_matrices: None,
+				morph_weights: item.options.morph_weights,
 				is_culled: item.options.is_culled,
 				index_start: item.options.index_start,
 				index_count: if item.options.index_count > 0 { Some(item.options.index_count) } else { None },

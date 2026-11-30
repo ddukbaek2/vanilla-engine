@@ -83,6 +83,11 @@ harness = false
 name = "uniformlimit"
 harness = false
 
+# 툰 모프 타깃 찍기 시험. (원본 tests/graphics3d/toonmorphchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonmorph"
+harness = false
+
 # 해 그림자 치우침 찍기 시험. (원본 tests/graphics3d/shadowbiaschrome.test.mjs 와 같은 장면)
 [[test]]
 name = "shadowbias"

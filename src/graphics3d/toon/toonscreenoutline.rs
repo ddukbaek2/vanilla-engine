@@ -19,6 +19,8 @@
 //!   begin_line_ids 는 그때의 뷰포트를 그리는 영역으로 적어 두고, 선의 판을 그 크기에 맞춰 짓는다. end_line_ids 와 draw_outline 이 프레임버퍼, 뷰포트, 상태를 돌린다.
 //!   ToonDrawQueue::set_screen_outline 으로 맡기면 그리기 줄이 이 차례를 스스로 한다. (엔진 2D 그리기 사이에 끼울 때, 그 전에 Graphic 의 묶음을 내보내고 끝에 restore_render_state)
 //! - 인스턴스마다의 번호는 ToonInstance 의 line_id 다. (원본 인스턴스 객체의 lineId, None 이면 공통 번호)
+//! - 모프 타깃: ToonLineDrawOptions 의 morph_weights(None 이면 모형의 기본 가중치)를 쓰는 그리기는 모프 선의 판 프로그램(TOON_MORPH_GLSL 을 뼈대보다 먼저, 툰 몸과 같은 자리와 노멀)으로 그린다.
+//!   그 프로그램은 처음 모프 그리기 때 짓고, 샘플러는 유닛 22 다. 모프를 쓰지 않는 그리기는 모프를 넣기 전과 같은 프로그램이다.
 //!
 //! # 예제
 //! 툰 화면 공간 바깥선을 한 프레임에 긋기
@@ -58,8 +60,8 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_instance_buffer_sphere, read_matrix_determinant, ToonInstance, ToonInstanceBuffer, ToonMesh, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
-use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer};
+use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
 
 /// 선 번호의 상한. (선의 판에 14 비트로 쓴다, 0 은 빈 곳)
@@ -74,6 +76,8 @@ const DEPTH_TEXTURE_UNIT: u32 = 6;
 const LINE_COLOR_TEXTURE_UNIT: u32 = 4;
 const COMPOSITE_LINE_TEXTURE_UNIT: u32 = 6;
 const COMPOSITE_DEPTH_TEXTURE_UNIT: u32 = 7;
+/// 모프 타깃 텍스처 유닛. (선의 판 정점 셰이더, ToonRenderer 의 모프 유닛과 같은 22)
+const LINE_MORPH_TEXTURE_UNIT: u32 = 22;
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -131,6 +135,8 @@ pub enum ToonOutlineWidthUnit {
 pub struct ToonLineDrawOptions<'a> {
 	/// 뼈대 모형의 본 행렬. (본마다 수 16, TOON_MAXIMUM_JOINTS 개까지, ToonRenderer::draw_mesh 와 같은 자세로 주고, None 이면 자세 없이 그린다)
 	pub joint_matrices: Option<&'a [f32]>,
+	/// 모프 타깃 가중치. (타깃 차례, ToonDrawOptions 의 morph_weights 와 같은 것을 주고, None 이면 모형의 기본 가중치, 원본 morphWeights)
+	pub morph_weights: Option<&'a [f32]>,
 	/// 화면 밖이면 건너뛸지. (경계 구가 절두체 밖이면 그리지 않는다, 기본 true)
 	pub is_culled: bool,
 	/// 몸 번호 버퍼의 일부만. (부품에 다른 번호를 줄 때, 시작 번호와 수, 수가 None 이면 끝까지)
@@ -150,7 +156,7 @@ impl Default for ToonLineDrawOptions<'_> {
 	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬)
 	//==============================================================================
 	fn default() -> Self {
-		ToonLineDrawOptions { joint_matrices: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true }
+		ToonLineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true }
 	}
 }
 
@@ -299,6 +305,16 @@ struct SavedState {
 //==============================================================================
 pub struct ToonScreenOutline {
 	line_program: ShaderProgram,
+	/// 모프 타깃을 거는 선의 판 프로그램. (처음 모프 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 모프 없이 그린다)
+	line_morph_program: Option<Result<ShaderProgram, String>>,
+	/// 미리 짓기가 컴파일을 맡겨 둔 모프 선의 판 프로그램. (ToonRenderer::prewarm_draw_queue, 처음 모프 그리기나 prepare_morph_program 이 끝내 쓴다)
+	pending_line_morph_program: Option<ShaderProgram>,
+	/// 모프 선의 판에 올린 instanced, instanceLineIds, skinned, lineFlags. (같으면 건너뜀, begin_line_ids 가 잊는다)
+	line_morph_uniform_values: [f32; 4],
+	/// 모프 선의 판에 이번 프레임 보기와 투영을 아직 안 올렸는지.
+	is_line_morph_frame_dirty: bool,
+	/// 이번 프레임의 보기와 투영. (모프 선의 판에 올린다)
+	line_view_projection_matrix: Matrix4,
 	seed_program: ShaderProgram,
 	seed_gather_program: ShaderProgram,
 	jump_flood_program: ShaderProgram,
@@ -473,16 +489,28 @@ fn compute_line_widths(widths: [f64; 2], width_unit: ToonOutlineWidthUnit, viewp
 
 impl ToonScreenOutline {
 	//==============================================================================
-	/// 셰이더 소스. ((정점, 조각) 아홉 벌: 번호, 씨앗, 모으기, 넓히기, 섞기, 가는 선의 씨앗 쪽 판, 가는 선 섞기, 줄인 판의 가는 선 덮는 몫, 덮는 몫 판 섞기)
+	/// 셰이더 소스. ((정점, 조각) 아홉 벌: 번호, 씨앗, 모으기, 넓히기, 섞기, 가는 선의 씨앗 쪽 판, 가는 선 섞기, 줄인 판의 가는 선 덮는 몫, 덮는 몫 판 섞기, is_morphed 면 모프 선의 판을 더해 열)
 	///
 	/// # 인자
 	/// - `color_space`: 색 공간. (원본 기본은 엔진의 색 공간, Linear 면 섞기 셰이더에 #define VANILLA_COLOR_SPACE_LINEAR 1 이 들어간다)
+	/// - `is_morphed`: 모프 타깃을 거는 선의 판도 넣을지. (원본 기본 false, true 면 끝에 하나 더해 열, 어트리뷰트 자리는 번호 셰이더와 같다)
 	///
 	/// # 돌려줌
-	/// (정점 셰이더, 조각 셰이더) 아홉. (번호, 씨앗, 모으기, 넓히기, 섞기, 가는 선의 씨앗 쪽 판, 가는 선 섞기, 줄인 판의 가는 선 덮는 몫, 덮는 몫 판 섞기, 번호 셰이더의 어트리뷰트 자리는 TOON_ATTRIBUTE_LOCATIONS)
+	/// (정점 셰이더, 조각 셰이더) 아홉이나 열. (번호, 씨앗, 모으기, 넓히기, 섞기, 가는 선의 씨앗 쪽 판, 가는 선 섞기, 줄인 판의 가는 선 덮는 몫, 덮는 몫 판 섞기, is_morphed 면 모프 선의 판, 번호 셰이더의 어트리뷰트 자리는 TOON_ATTRIBUTE_LOCATIONS)
+	///
+	/// # 예제
+	/// 표정(모프 타깃)을 쓰는 장면은 모프 선의 판까지 넣기
+	/// ```rust
+	/// use vanilla::{ColorSpace, ToonScreenOutline};
+	///
+	/// let sources = ToonScreenOutline::read_program_sources(ColorSpace::Gamma, true);
+	/// assert_eq!(sources.len(), 10);
+	/// assert!(sources[9].0.contains("applyMorphTargets"));
+	/// assert_eq!(ToonScreenOutline::read_program_sources(ColorSpace::Gamma, false).len(), 9);
+	/// ```
 	//==============================================================================
-	pub fn read_program_sources(color_space: ColorSpace) -> [(String, String); 9] {
-		[
+	pub fn read_program_sources(color_space: ColorSpace, is_morphed: bool) -> Vec<(String, String)> {
+		let mut source_list = vec![
 			(String::from(LINE_VERTEX_SHADER), String::from(LINE_FRAGMENT_SHADER)),
 			(String::from(SCREEN_TRIANGLE_VERTEX_SHADER), String::from(SEED_FRAGMENT_SHADER)),
 			(String::from(SCREEN_TRIANGLE_VERTEX_SHADER), String::from(SEED_GATHER_FRAGMENT_SHADER)),
@@ -492,7 +520,11 @@ impl ToonScreenOutline {
 			(String::from(SCREEN_TRIANGLE_VERTEX_SHADER), add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, color_space)),
 			(String::from(SCREEN_TRIANGLE_VERTEX_SHADER), add_coverage_pass_define(&add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, color_space))),
 			(String::from(SCREEN_TRIANGLE_VERTEX_SHADER), String::from(COVERAGE_BLIT_FRAGMENT_SHADER)),
-		]
+		];
+		if is_morphed {
+			source_list.push((String::from(LINE_MORPH_VERTEX_SHADER), String::from(LINE_FRAGMENT_SHADER)));
+		}
+		source_list
 	}
 
 	//==============================================================================
@@ -532,6 +564,11 @@ impl ToonScreenOutline {
 		let empty_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl)? };
 		Ok(ToonScreenOutline {
 			line_program,
+			line_morph_program: None,
+			pending_line_morph_program: None,
+			line_morph_uniform_values: [f32::NAN; 4],
+			is_line_morph_frame_dirty: true,
+			line_view_projection_matrix: Matrix4::create_identity(),
 			seed_program,
 			seed_gather_program,
 			jump_flood_program,
@@ -940,6 +977,9 @@ impl ToonScreenOutline {
 			gl.uniform_matrix_4_f32_slice(self.line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 		}
 		self.line_uniform_values.set([f32::NAN; 4]);
+		self.line_morph_uniform_values = [f32::NAN; 4];
+		self.is_line_morph_frame_dirty = true;
+		self.line_view_projection_matrix = view_projection_matrix;
 		true
 	}
 
@@ -1185,8 +1225,28 @@ impl ToonScreenOutline {
 	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn draw_with_count(&self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: ToonLineDrawOptions, vertex_array: GlVertexArray) {
-		let line_program = &self.line_program;
+	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: ToonLineDrawOptions, vertex_array: GlVertexArray) {
+		// 모프 가중치를 쓰는 그리기는 모프 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (툰 몸과 같은 가림, read_active_morph_weights)
+		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
+		let is_morphed = morph.is_some() && self.ensure_line_morph_program(gl);
+		let line_program = match (is_morphed, self.line_morph_program.as_ref()) {
+			(true, Some(Ok(line_morph_program))) => {
+				line_morph_program
+			}
+			_ => {
+				&self.line_program
+			}
+		};
+		if let (true, Some((morph, morph_weights))) = (is_morphed, morph) {
+			line_program.use_program(gl);
+			if self.is_line_morph_frame_dirty {
+				unsafe {
+					gl.uniform_matrix_4_f32_slice(line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &self.line_view_projection_matrix.elements);
+				}
+				self.is_line_morph_frame_dirty = false;
+			}
+			ToonScreenOutline::upload_line_morph_uniforms(gl, line_program, morph, morph_weights);
+		}
 		let is_skinned = mesh.is_skinned() && options.joint_matrices.is_some();
 		let (_, body_index_count) = mesh.get_body();
 		let index_start = options.index_start.min(body_index_count as usize);
@@ -1196,7 +1256,7 @@ impl ToonScreenOutline {
 		unsafe {
 			gl.uniform_matrix_4_f32_slice(line_program.get_uniform_location(gl, "modelMatrix").as_ref(), false, &model_matrix.elements);
 			// 그리기마다 거의 같은 넷은 바뀔 때만 올린다. (begin_line_ids 가 잊는다)
-			let mut line_uniform_values = self.line_uniform_values.get();
+			let mut line_uniform_values = if is_morphed { self.line_morph_uniform_values } else { self.line_uniform_values.get() };
 			let instanced_value = if instance_count > 0 { 1.0 } else { 0.0 };
 			let line_id_source_value = line_id_source as f32;
 			let skinned_value = if is_skinned { 1.0 } else { 0.0 };
@@ -1217,11 +1277,19 @@ impl ToonScreenOutline {
 				line_uniform_values[3] = line_flags as f32;
 				gl.uniform_1_f64(line_program.get_uniform_location(gl, "lineFlags").as_ref(), line_flags);
 			}
-			self.line_uniform_values.set(line_uniform_values);
+			if is_morphed {
+				self.line_morph_uniform_values = line_uniform_values;
+			}
+			else {
+				self.line_uniform_values.set(line_uniform_values);
+			}
 			if let (true, Some(joint_matrices)) = (is_skinned, options.joint_matrices) {
 				self.joint_block_buffer.upload(gl, joint_matrices);
 			}
 			if index_count == 0 {
+				if is_morphed {
+					self.line_program.use_program(gl);
+				}
 				return;
 			}
 			if is_mirrored {
@@ -1240,6 +1308,116 @@ impl ToonScreenOutline {
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CCW);
 			}
+			if is_morphed {
+				self.line_program.use_program(gl);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 모프 선의 판 프로그램 짓기. (원본 readLineMorphProgram, 없으면 짓는다, 샘플러는 모프 유닛)
+	/// - 짓지 못하면 한 번 알리고 그 뒤로는 모프 없이 그린다. (원본은 던진다)
+	///
+	/// # 돌려줌
+	/// 지어 둔 프로그램이 있으면 true.
+	//==============================================================================
+	fn ensure_line_morph_program(&mut self, gl: &GlContext) -> bool {
+		if self.line_morph_program.is_none() {
+			// 미리 짓기가 컴파일을 맡겨 둔 것이 있으면 그것을 끝내 쓴다. (아직 안 끝났으면 여기서 기다린다, 동작은 그 자리에서 짓는 것과 같다)
+			let built = match self.pending_line_morph_program.take() {
+				Some(pending_program) => {
+					pending_program.finish_build(gl).map(|_| pending_program)
+				}
+				None => {
+					ShaderProgram::create_with_attribute_locations(gl, LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations())
+				}
+			};
+			match built.as_ref() {
+				Ok(line_morph_program) => {
+					unsafe {
+						let previous_program = crate::graphics3d::read_program_binding(gl);
+						line_morph_program.use_program(gl);
+						gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphTexture").as_ref(), LINE_MORPH_TEXTURE_UNIT as i32);
+						crate::core::glstatecache::use_program(gl, previous_program);
+					}
+				}
+				Err(error) => {
+					eprintln!("[ToonScreenOutline] 모프 선의 판 셰이더를 짓지 못해 모프 없이 그린다. {}", error);
+				}
+			}
+			self.line_morph_program = Some(built);
+			self.is_line_morph_frame_dirty = true;
+		}
+		matches!(self.line_morph_program, Some(Ok(_)))
+	}
+
+	//==============================================================================
+	/// 모프 선의 판 프로그램 미리 짓기. (처음 모프 그리기의 멈춤을 피할 때, 원본 prepareMorphProgram, ToonRenderer::prepare_material 의 모프 짝)
+	/// - 그리기 줄의 미리 짓기(ToonRenderer::prewarm_draw_queue)는 선의 판에 모프 타깃이 있는 모형이 담겼으면 이것을 맡아 짓는다. 그리기 줄 없이 그리는 게임이 부른다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 짓지 못하면 false. (한 번 알리고 그 뒤로는 모프 없이 그린다)
+	///
+	/// # 예제
+	/// 표정(모프 타깃)을 쓰는 캐릭터를 불러온 뒤 모프 선의 판을 미리 짓기
+	/// ```rust,no_run
+	/// use vanilla::ToonScreenOutline;
+	///
+	/// fn prepare(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut screen_outline = ToonScreenOutline::new(gl)?;
+	/// 	assert!(screen_outline.prepare_morph_program(gl), "morph line program is not ready");
+	/// 	screen_outline.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn prepare_morph_program(&mut self, gl: &GlContext) -> bool {
+		self.ensure_line_morph_program(gl)
+	}
+
+	//==============================================================================
+	/// 모프 선의 판 프로그램의 컴파일 맡기기. (원본 startLineMorphProgramBuild, ToonRenderer::prewarm_draw_queue 의 맡기는 길이 부른다, 이미 지었거나 맡겼으면 하지 않는다)
+	///
+	/// # 돌려줌
+	/// 새로 맡겼으면 true.
+	//==============================================================================
+	pub(crate) fn start_line_morph_program_build(&mut self, gl: &GlContext) -> bool {
+		if self.line_morph_program.is_some() || self.pending_line_morph_program.is_some() {
+			return false;
+		}
+		match ShaderProgram::create_deferred(gl, LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations()) {
+			Ok(pending_program) => {
+				self.pending_line_morph_program = Some(pending_program);
+				true
+			}
+			Err(_) => {
+				// 컨텍스트를 잃은 탓 같은 실패는 그릴 때 다시 짓고 알린다.
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 모프 선의 판 유니폼 올리기와 텍스처 묶기. (원본 uploadLineMorphUniforms, 그 프로그램을 쓴 뒤, ToonRenderer 의 모프 유니폼과 같은 값)
+	//==============================================================================
+	fn upload_line_morph_uniforms(gl: &GlContext, line_morph_program: &ShaderProgram, morph: &ToonMorphTexture, morph_weights: &[f32]) {
+		let mut morph_weight_values = [0.0f32; MORPH_WEIGHT_VECTOR_COUNT * 4];
+		for (index, value) in morph_weight_values.iter_mut().enumerate().take(morph.target_count.min(morph_weights.len())) {
+			*value = morph_weights[index];
+		}
+		unsafe {
+			gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphTargetCount").as_ref(), morph.target_count as i32);
+			gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphRowsPerTarget").as_ref(), morph.rows_per_target as i32);
+			gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphTextureWidth").as_ref(), morph.texture_width as i32);
+			gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphFirstVertex").as_ref(), morph.first_vertex as i32);
+			gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphVertexCount").as_ref(), morph.vertex_count as i32);
+			gl.uniform_4_f32_slice(line_morph_program.get_uniform_location(gl, "morphWeights[0]").as_ref(), &morph_weight_values);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LINE_MORPH_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(morph.texture));
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
 	}
 
@@ -1987,6 +2165,12 @@ impl ToonScreenOutline {
 			}
 			crate::core::glstatecache::delete_vertex_array(gl, self.empty_vertex_array);
 			crate::core::glstatecache::delete_program(gl, self.line_program.get_program());
+			if let Some(Ok(line_morph_program)) = self.line_morph_program.take() {
+				crate::core::glstatecache::delete_program(gl, line_morph_program.get_program());
+			}
+			if let Some(pending_line_morph_program) = self.pending_line_morph_program.take() {
+				crate::core::glstatecache::delete_program(gl, pending_line_morph_program.get_program());
+			}
 			crate::core::glstatecache::delete_program(gl, self.seed_program.get_program());
 			crate::core::glstatecache::delete_program(gl, self.seed_gather_program.get_program());
 			crate::core::glstatecache::delete_program(gl, self.jump_flood_program.get_program());
@@ -2054,7 +2238,12 @@ fn read_line_attribute_locations() -> Vec<(&'static str, u32)> {
 }
 
 // @shaders-begin
-const LINE_VERTEX_SHADER: &str = concat!("#version 300 es
+/// 선의 판에 노멀과 선 번호를 그리는 정점 셰이더. (원본 composeLineVertexShader 의 두 판, 툰 렌더러의 몸 버텍스 어레이를 그대로 쓴다)
+/// - instanceLineIds: 0 이면 공통 번호, 1 이면 틴트 칸의 x (draw_mesh_instanced 가 담은 것), 2 면 인스턴스 버퍼의 instanceLineId (draw_mesh_instance_buffer).
+/// - 모프 판은 모프 타깃(TOON_MORPH_GLSL)을 뼈대보다 먼저 건다. (툰 몸과 같은 자리, 같은 노멀, 모서리 어둠이 읽는 판도 이것) 모프가 없는 판은 모프를 넣기 전과 글이 바이트까지 같다.
+macro_rules! line_vertex_shader_source {
+	($morph_chunk:expr, $morph_lines:expr, $normal_name:expr, $position_name:expr) => {
+		concat!("#version 300 es
 in vec3 vertexPosition;
 in vec3 vertexNormal;
 in vec4 vertexJoints;
@@ -2074,20 +2263,25 @@ uniform mat4 modelMatrix;
 uniform float lineId;
 out vec3 worldNormal;
 flat out float surfaceLineId;
-mat4 readSkinMatrix() {
+", $morph_chunk, "mat4 readSkinMatrix() {
 	if (skinned < 0.5) {
 		return mat4(1.0);
 	}
 	return jointMatrices[int(vertexJoints.x)] * vertexWeights.x + jointMatrices[int(vertexJoints.y)] * vertexWeights.y + jointMatrices[int(vertexJoints.z)] * vertexWeights.z + jointMatrices[int(vertexJoints.w)] * vertexWeights.w;
 }
 void main() {
-	mat4 skinMatrix = readSkinMatrix();
+", $morph_lines, "	mat4 skinMatrix = readSkinMatrix();
 	mat4 objectMatrix = instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz, 1.0)) : modelMatrix;
-	worldNormal = transpose(inverse(mat3(objectMatrix) * mat3(skinMatrix))) * vertexNormal;
+	worldNormal = transpose(inverse(mat3(objectMatrix) * mat3(skinMatrix))) * ", $normal_name, ";
 	surfaceLineId = instanced < 0.5 || instanceLineIds < 0.5 ? lineId : (instanceLineIds < 1.5 ? instanceTint.x : instanceLineId);
-	gl_Position = viewProjectionMatrix * objectMatrix * skinMatrix * vec4(vertexPosition, 1.0);
+	gl_Position = viewProjectionMatrix * objectMatrix * skinMatrix * vec4(", $position_name, ", 1.0);
 }
-");
+")
+	};
+}
+const LINE_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", "vertexNormal", "vertexPosition");
+/// 모프 타깃을 거는 선의 판 정점 셰이더. (처음 모프 그리기 때 짓는다)
+pub(crate) const LINE_MORPH_VERTEX_SHADER: &str = line_vertex_shader_source!(toon_morph_glsl_source!(), "\tvec3 morphedPosition = vertexPosition;\n\tvec3 morphedNormal = vertexNormal;\n\tapplyMorphTargets(morphedPosition, morphedNormal);\n", "morphedNormal", "morphedPosition");
 
 const LINE_FRAGMENT_SHADER: &str = "#version 300 es
 precision highp float;

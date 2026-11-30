@@ -220,7 +220,7 @@ pub struct ToonMaterialChunks {
 /// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
 /// 		..ToonMaterialChunks::default()
 /// 	});
-/// 	if !renderer.prepare_material(gl, Some(&material), None) {
+/// 	if !renderer.prepare_material(gl, Some(&material), None, false) {
 /// 		return Err(format!("shader failed: {}", material.get_name()));
 /// 	}
 /// 	Ok(())
@@ -349,7 +349,7 @@ pub struct ToonInstanceAttribute {
 /// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition = vertex.localPosition * instanceScale + instanceOffset; }"),
 /// 		..ToonMaterialChunks::default()
 /// 	});
-/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout));
+/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout), false);
 /// 	let data = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.5, 1.0, 0.6, 0.6, 1.0];
 /// 	renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)
 /// }

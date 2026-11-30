@@ -9,6 +9,7 @@
 //!   (0, 0) 이 그림의 왼쪽 위다. (glTF 와 같음) 상자는 면마다 0 ~ 1, 구는 경도와 위도로 0 ~ 1 이다.
 //! - 재질 범위(material_ranges)는 몸의 꼭짓점 번호 가운데 한 재질이 든 자리다. GLB 읽기가 프리미티브마다 담는다. (재질 이름, extras, 텍스처, ToonDrawOptions 의 index_start, index_count)
 //! - 바깥선은 부품의 점마다 같은 굵기로 민 껍데기다. 뒷면만 그리므로 따로 담는다. (inverted hull)
+//! - 모프 타깃(블렌드 셰이프)은 add_morph_targets(몸), add_outline_morph_targets(껍데기)로 담는다. 이름이 같은 타깃은 한 타깃으로 모이고, read_arrays 가 델타가 든 꼭짓점 범위 하나에 촘촘한 델타를 담는다. (ToonRenderer 가 그리기 꼴의 morph_weights 로 건다)
 //! - 삼각형의 감기는 꼭짓점 노멀을 보고 바깥이 앞면이 되게 맞춘다. (뒷면 가리기와 바깥선이 감기에 기댄다)
 //==============================================================================
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use std::f64::consts::PI;
 use serde_json::Value;
 
 use crate::base::matrix4::Matrix4;
+use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::glbmeshreader::ToonSkeleton;
 
 /// 꼭짓점 하나의 수 개수. (자리 3, 노멀 3, 색 3, 재질 2, 무늬 4)
@@ -222,6 +224,16 @@ pub struct ToonMeshArrays {
 	pub uv1_data: Vec<f32>,
 	/// 재질 범위. (GLB 프리미티브마다)
 	pub material_ranges: Vec<ToonMaterialRange>,
+	/// 모프 타깃. (타깃마다 이름과 위치, 노멀 델타, 델타는 morph_vertex_range 의 꼭짓점마다 x, y, z 이고 32 비트 실수로 반올림한 값, 노멀 델타가 없으면 None, 모프 타깃을 담지 않았으면 빈 것)
+	pub morph_targets: Vec<MorphTarget>,
+	/// 타깃마다의 기본 가중치. (morph_targets 와 같은 차례, GLB 의 mesh.weights)
+	pub morph_weights: Vec<f32>,
+	/// 몸의 모프 델타가 든 꼭짓점 범위. ((첫 꼭짓점, 꼭짓점 수), 모프 타깃이 없으면 (0, 0), 범위 밖 꼭짓점은 모프가 없다)
+	pub morph_vertex_range: (usize, usize),
+	/// 바깥선 껍데기의 모프 타깃. (morph_targets 와 같은 차례, 위치 델타만, 껍데기 델타가 없는 타깃은 0, 껍데기 델타를 하나도 담지 않았으면 빈 것)
+	pub outline_morph_targets: Vec<MorphTarget>,
+	/// 껍데기의 모프 델타가 든 꼭짓점 범위. ((첫 꼭짓점, 꼭짓점 수), 없으면 (0, 0))
+	pub outline_morph_vertex_range: (usize, usize),
 }
 
 //==============================================================================
@@ -944,6 +956,60 @@ fn read_normal_key(normal: [f64; 3]) -> (i64, i64, i64) {
 }
 
 //==============================================================================
+/// 모프 위치 델타를 행렬로 옮기기. (왼쪽 위 3x3 만 곱한다, 옮김은 델타에 닿지 않는다)
+//==============================================================================
+fn transform_position_deltas(deltas: &[f64], elements: &[f64; 16]) -> Vec<f64> {
+	let mut result = vec![0.0; deltas.len()];
+	let mut offset = 0;
+	while offset + 2 < deltas.len() {
+		let x = deltas[offset];
+		let y = deltas[offset + 1];
+		let z = deltas[offset + 2];
+		result[offset] = elements[0] * x + elements[4] * y + elements[8] * z;
+		result[offset + 1] = elements[1] * x + elements[5] * y + elements[9] * z;
+		result[offset + 2] = elements[2] * x + elements[6] * y + elements[10] * z;
+		offset += 3;
+	}
+	result
+}
+
+//==============================================================================
+/// 모프 노멀 델타를 노멀 행렬로 옮기기. (MeshBuilder::add_triangles 가 노멀을 노멀 행렬로 옮겨 길이 1 로 줄이는 것과 같은 몫)
+/// - 노멀 행렬을 곱한 뒤 행렬식의 세제곱근으로 나눈다. (닮음 변환이면 노멀 행렬 = 돌림 / 배라 델타가 돌림만 받는다, 고르지 않은 배는 그 근사)
+//==============================================================================
+fn transform_normal_deltas(deltas: &[f64], normal_matrix: &[f64; 9]) -> Vec<f64> {
+	let determinant = normal_matrix[0] * (normal_matrix[4] * normal_matrix[8] - normal_matrix[5] * normal_matrix[7]) - normal_matrix[1] * (normal_matrix[3] * normal_matrix[8] - normal_matrix[5] * normal_matrix[6]) + normal_matrix[2] * (normal_matrix[3] * normal_matrix[7] - normal_matrix[4] * normal_matrix[6]);
+	let scale = if determinant.abs() > 1e-20 { 1.0 / determinant.abs().cbrt() } else { 1.0 };
+	let mut result = vec![0.0; deltas.len()];
+	let mut offset = 0;
+	while offset + 2 < deltas.len() {
+		let x = deltas[offset];
+		let y = deltas[offset + 1];
+		let z = deltas[offset + 2];
+		result[offset] = (normal_matrix[0] * x + normal_matrix[1] * y + normal_matrix[2] * z) * scale;
+		result[offset + 1] = (normal_matrix[3] * x + normal_matrix[4] * y + normal_matrix[5] * z) * scale;
+		result[offset + 2] = (normal_matrix[6] * x + normal_matrix[7] * y + normal_matrix[8] * z) * scale;
+		offset += 3;
+	}
+	result
+}
+
+//==============================================================================
+/// 짓는 동안의 모프 타깃 하나. (이름마다 하나, 원본 #morphTargets 의 { name, weight, chunks, outlineChunks })
+//==============================================================================
+#[derive(Default)]
+struct ToonMorphTargetEntry {
+	/// 타깃 이름.
+	name: String,
+	/// 기본 가중치. (그 이름을 처음 담을 때의 값)
+	weight: f64,
+	/// 몸 델타 조각. ((첫 꼭짓점, 위치 델타, 노멀 델타), 델타는 행렬로 옮긴 것)
+	chunks: Vec<(usize, Vec<f64>, Option<Vec<f64>>)>,
+	/// 껍데기 델타 조각. ((첫 꼭짓점, 위치 델타))
+	outline_chunks: Vec<(usize, Vec<f64>)>,
+}
+
+//==============================================================================
 /// 모형 한 덩어리를 짓는 것.
 ///
 /// # 예제
@@ -1003,6 +1069,8 @@ pub struct MeshBuilder {
 	uv1_values: Vec<f64>,
 	/// 재질 범위. (add_material_range 로 담은 차례)
 	material_ranges: Vec<ToonMaterialRange>,
+	/// 모프 타깃. (이름마다 하나, 처음 담은 차례)
+	morph_targets: Vec<ToonMorphTargetEntry>,
 }
 
 impl MeshBuilder {
@@ -1047,10 +1115,47 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
-	/// 지금까지 담은 몸의 꼭짓점 수. (다음에 담을 꼭짓점의 번호)
+	/// 지금까지 담은 몸의 꼭짓점 수. (다음에 담을 꼭짓점의 번호, add_triangles 앞에 읽어 add_morph_targets 의 first_vertex 로 준다)
+	///
+	/// # 돌려줌
+	/// 몸의 꼭짓점 수. (vertex_data 의 길이 / VERTEX_FLOAT_COUNT)
+	///
+	/// # 예제
+	/// 두 번째 부품의 첫 꼭짓점 번호 읽기
+	/// ```rust
+	/// use vanilla::{create_box_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#a0a0a0", ToonPartOptions::default());
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_part(&create_box_geometry(0.5, 0.5, 0.5), &Matrix4::create_translation(0.0, 1.0, 0.0), "#c08080", ToonPartOptions::default());
+	/// assert!(builder.get_vertex_count() > first_vertex);
+	/// ```
 	//==============================================================================
-	fn get_vertex_count(&self) -> u32 {
-		(self.vertices.len() / VERTEX_FLOAT_COUNT) as u32
+	pub fn get_vertex_count(&self) -> usize {
+		self.vertices.len() / VERTEX_FLOAT_COUNT
+	}
+
+	//==============================================================================
+	/// 지금까지 담은 바깥선 껍데기의 꼭짓점 수. (add_triangle_shell, add_outline_triangles 앞에 읽어 add_outline_morph_targets 의 first_outline_vertex 로 준다)
+	///
+	/// # 돌려줌
+	/// 바깥선 껍데기의 꼭짓점 수. (outline_vertex_data 의 길이 / 3)
+	///
+	/// # 예제
+	/// 껍데기를 담기 전과 뒤의 꼭짓점 수
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let first_outline_vertex = builder.get_outline_vertex_count();
+	/// builder.add_part(&create_sphere_geometry(0.5, 12, 8, PI), &Matrix4::create_identity(), "#f0e0d0", ToonPartOptions { outline_width: 0.02, ..ToonPartOptions::default() });
+	/// assert_eq!(builder.get_outline_vertex_count() - first_outline_vertex, builder.get_vertex_count());
+	/// ```
+	//==============================================================================
+	pub fn get_outline_vertex_count(&self) -> usize {
+		self.outline_positions.len() / 3
 	}
 
 	//==============================================================================
@@ -1076,7 +1181,7 @@ impl MeshBuilder {
 		let color = read_color_values(color_text);
 		let unlit = if options.is_unlit { 1.0 } else { 0.0 };
 		let (world_positions, world_normals) = transform_points(&geometry.positions, &geometry.normals, matrix);
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		for point_index in (0..world_positions.len()).step_by(3) {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&world_normals[point_index..point_index + 3]);
@@ -1117,7 +1222,7 @@ impl MeshBuilder {
 	/// - `is_unlit`: 빛을 받지 않음.
 	//==============================================================================
 	pub fn add_quad(&mut self, corners: [[f64; 3]; 4], normal: [f64; 3], color: [f64; 3], pattern: f64, pattern_color: Option<[f64; 3]>, is_unlit: bool) {
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		let pattern_color = pattern_color.unwrap_or([0.0; 3]);
 		let unlit = if is_unlit { 1.0 } else { 0.0 };
 		for corner in corners {
@@ -1215,7 +1320,7 @@ impl MeshBuilder {
 	//==============================================================================
 	pub fn add_triangles_with_uvs(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, color: [f64; 3], glow: f64, is_unlit: bool, joints: Option<&[f64]>, weights: Option<&[f64]>, uvs: Option<&[f64]>, uvs1: Option<&[f64]>) {
 		let unlit = if is_unlit { 1.0 } else { 0.0 };
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
 		for point_index in (0..world_positions.len()).step_by(3) {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
@@ -1256,6 +1361,185 @@ impl MeshBuilder {
 			let value = uvs.and_then(|uvs| uvs.get(value_index)).copied().unwrap_or(0.0);
 			target.push(value);
 		}
+	}
+
+	//==============================================================================
+	/// 모프 타깃 하나 찾기. (이름이 같은 것의 자리, 없으면 기본 가중치와 함께 더한다)
+	//==============================================================================
+	fn read_morph_target(&mut self, target_name: &str, weight: f64) -> usize {
+		if let Some(target_index) = self.morph_targets.iter().position(|morph_target| morph_target.name == target_name) {
+			return target_index;
+		}
+		self.morph_targets.push(ToonMorphTargetEntry { name: String::from(target_name), weight, chunks: Vec::new(), outline_chunks: Vec::new() });
+		self.morph_targets.len() - 1
+	}
+
+	//==============================================================================
+	/// 방금 담은 몸 꼭짓점들의 모프 타깃(블렌드 셰이프) 담기. (glTF morph targets 의 위치와 노멀 델타, ToonRenderer 가 그리기 꼴의 morph_weights 로 건다)
+	/// - 델타는 add_triangles 에 준 positions 와 같은 차례, 같은 좌표다. matrix 는 그 add_triangles 의 행렬을 준다. (위치 델타는 왼쪽 위 3x3, 노멀 델타는 노멀 행렬로 옮긴다)
+	/// - 이름이 같은 타깃은 한 타깃으로 모은다. (여러 프리미티브와 부품이 한 이름을 나눠 가진다, 유니티의 블렌드 셰이프 이름과 엔진 SkinnedModel::set_morph_weight 처럼 이름 하나가 모두를 움직인다)
+	///   타깃 차례는 처음 담은 차례다. 기본 가중치(GLB 의 mesh.weights)는 그 이름을 처음 담을 때의 값이다.
+	/// - 바깥선 껍데기도 같이 움직이려면 그 껍데기 꼭짓점에 add_outline_morph_targets 를 부른다. (read_glb_arrays 는 둘 다 부른다)
+	///
+	/// # 인자
+	/// - `first_vertex`: 델타의 첫 꼭짓점 번호. (add_triangles 앞에 읽은 get_vertex_count)
+	/// - `morph_targets`: 타깃마다 이름, 위치 델타, 노멀 델타. (델타는 꼭짓점마다 x, y, z, normal_deltas 는 없으면 None)
+	/// - `matrix`: 그 꼭짓점을 담을 때 곱한 행렬.
+	/// - `morph_weights`: 타깃마다의 기본 가중치. (morph_targets 와 같은 차례, None 이거나 모자라면 0, 원본 기본 null)
+	///
+	/// # 돌려줌
+	/// 담았으면 Ok. 델타의 자리가 몸 꼭짓점을 넘거나 위치 델타 수가 3 의 배수가 아니거나 노멀 델타 수가 위치 델타 수와 다르면 Err. (원본은 던진다, 앞의 타깃은 이미 담겼다)
+	///
+	/// # 예제
+	/// 구의 윗반만 부풀리는 타깃을 담기
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, MorphTarget};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let sphere = create_sphere_geometry(0.5, 16, 12, PI);
+	/// let matrix = Matrix4::create_translation(0.0, 1.0, 0.0);
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_triangles(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, [0.9, 0.8, 0.7], 0.0, false, None, None);
+	/// let mut position_deltas = vec![0.0; sphere.positions.len()];
+	/// for point_index in (0..position_deltas.len()).step_by(3) {
+	/// 	let upper = sphere.positions[point_index + 1].max(0.0);
+	/// 	for axis in 0..3 {
+	/// 		position_deltas[point_index + axis] = sphere.normals[point_index + axis] * upper * 0.2;
+	/// 	}
+	/// }
+	/// builder.add_morph_targets(first_vertex, &[MorphTarget { name: String::from("puff"), position_deltas, normal_deltas: None }], &matrix, Some(&[0.25])).unwrap();
+	/// let arrays = builder.read_arrays();
+	/// assert_eq!(arrays.morph_targets.len(), 1);
+	/// assert_eq!(arrays.morph_targets[0].name, "puff");
+	/// assert_eq!(arrays.morph_weights[0], 0.25);
+	/// ```
+	//==============================================================================
+	pub fn add_morph_targets(&mut self, first_vertex: usize, morph_targets: &[MorphTarget], matrix: &Matrix4, morph_weights: Option<&[f64]>) -> Result<(), String> {
+		let elements = matrix.read_elements();
+		let normal_matrix = read_normal_matrix(&elements);
+		let vertex_count = self.get_vertex_count();
+		for (target_index, morph_target) in morph_targets.iter().enumerate() {
+			let delta_vertex_count = morph_target.position_deltas.len() / 3;
+			if !morph_target.position_deltas.len().is_multiple_of(3) || first_vertex + delta_vertex_count > vertex_count {
+				return Err(format!("모프 타깃 {} 의 자리가 맞지 않습니다: {} 번부터 위치 델타 {} 개 (몸 꼭짓점 {} 개)", morph_target.name, first_vertex, morph_target.position_deltas.len(), vertex_count));
+			}
+			if let Some(normal_deltas) = morph_target.normal_deltas.as_ref() {
+				if normal_deltas.len() != morph_target.position_deltas.len() {
+					return Err(format!("모프 타깃 {} 의 노멀 델타 수 {} 가 위치 델타 수 {} 와 다릅니다.", morph_target.name, normal_deltas.len(), morph_target.position_deltas.len()));
+				}
+			}
+			let weight = morph_weights.and_then(|morph_weights| morph_weights.get(target_index)).copied().unwrap_or(0.0);
+			let entry_index = self.read_morph_target(&morph_target.name, weight);
+			let position_deltas = transform_position_deltas(&morph_target.position_deltas, &elements);
+			let normal_deltas = morph_target.normal_deltas.as_ref().map(|normal_deltas| transform_normal_deltas(normal_deltas, &normal_matrix));
+			self.morph_targets[entry_index].chunks.push((first_vertex, position_deltas, normal_deltas));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 방금 담은 바깥선 껍데기 꼭짓점들의 모프 타깃 담기. (위치 델타만, 껍데기의 바탕 자리를 옮기고 미는 쪽은 지은 그대로)
+	/// - 델타는 add_triangle_shell 이나 add_outline_triangles 에 준 positions 와 같은 차례, 같은 좌표다. matrix 는 그 행렬을 준다.
+	/// - 이름은 add_morph_targets 와 같은 타깃으로 모인다. (몸과 같은 가중치로 움직인다)
+	///
+	/// # 인자
+	/// - `first_outline_vertex`: 델타의 첫 껍데기 꼭짓점 번호. (껍데기를 담기 앞에 읽은 get_outline_vertex_count)
+	/// - `morph_targets`: 타깃마다 이름과 위치 델타. (델타는 꼭짓점마다 x, y, z, 노멀 델타는 읽지 않는다)
+	/// - `matrix`: 그 껍데기를 담을 때 곱한 행렬.
+	///
+	/// # 돌려줌
+	/// 담았으면 Ok. 델타의 자리가 껍데기 꼭짓점을 넘거나 위치 델타 수가 3 의 배수가 아니면 Err. (원본은 던진다)
+	///
+	/// # 예제
+	/// 몸과 껍데기에 같은 타깃을 담기
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, MorphTarget};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let sphere = create_sphere_geometry(0.5, 16, 12, PI);
+	/// let matrix = Matrix4::create_identity();
+	/// let mut position_deltas = vec![0.0; sphere.positions.len()];
+	/// for point_index in (1..position_deltas.len()).step_by(3) {
+	/// 	position_deltas[point_index] = 0.3;
+	/// }
+	/// let lift = MorphTarget { name: String::from("lift"), position_deltas, normal_deltas: None };
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_triangles(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, [0.9, 0.8, 0.7], 0.0, false, None, None);
+	/// builder.add_morph_targets(first_vertex, std::slice::from_ref(&lift), &matrix, None).unwrap();
+	/// let first_outline_vertex = builder.get_outline_vertex_count();
+	/// builder.add_triangle_shell(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, 0.02, None, None);
+	/// builder.add_outline_morph_targets(first_outline_vertex, &[lift], &matrix).unwrap();
+	/// let arrays = builder.read_arrays();
+	/// assert_eq!(arrays.outline_morph_targets.len(), 1);
+	/// assert_eq!(arrays.outline_morph_vertex_range.1, sphere.positions.len() / 3);
+	/// ```
+	//==============================================================================
+	pub fn add_outline_morph_targets(&mut self, first_outline_vertex: usize, morph_targets: &[MorphTarget], matrix: &Matrix4) -> Result<(), String> {
+		let elements = matrix.read_elements();
+		let outline_vertex_count = self.get_outline_vertex_count();
+		for morph_target in morph_targets {
+			let delta_vertex_count = morph_target.position_deltas.len() / 3;
+			if !morph_target.position_deltas.len().is_multiple_of(3) || first_outline_vertex + delta_vertex_count > outline_vertex_count {
+				return Err(format!("모프 타깃 {} 의 껍데기 자리가 맞지 않습니다: {} 번부터 위치 델타 {} 개 (껍데기 꼭짓점 {} 개)", morph_target.name, first_outline_vertex, morph_target.position_deltas.len(), outline_vertex_count));
+			}
+			let entry_index = self.read_morph_target(&morph_target.name, 0.0);
+			let position_deltas = transform_position_deltas(&morph_target.position_deltas, &elements);
+			self.morph_targets[entry_index].outline_chunks.push((first_outline_vertex, position_deltas));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 다 지은 모프 타깃 배열. ((morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range), read_arrays 가 쓴다)
+	/// - 몸과 껍데기마다 델타가 든 꼭짓점 범위 하나에 촘촘한 델타를 담는다. (범위 밖은 모프가 없다, 겹쳐 담은 델타는 더한다, 원본 Float32Array 칸 += 처럼 더할 때마다 32 비트 실수로 줄인다)
+	/// - 껍데기 타깃은 몸 타깃과 같은 차례다. (껍데기 델타가 없는 타깃은 0)
+	//==============================================================================
+	#[allow(clippy::type_complexity)]
+	fn read_morph_arrays(&self) -> (Vec<MorphTarget>, Vec<f32>, (usize, usize), Vec<MorphTarget>, (usize, usize)) {
+		let read_range = |ranges: &mut dyn Iterator<Item = (usize, usize)>| -> (usize, usize) {
+			let mut first = usize::MAX;
+			let mut end = 0;
+			for (first_vertex, vertex_count) in ranges {
+				first = first.min(first_vertex);
+				end = end.max(first_vertex + vertex_count);
+			}
+			if first < end { (first, end - first) } else { (0, 0) }
+		};
+		let morph_vertex_range = read_range(&mut self.morph_targets.iter().flat_map(|morph_target| morph_target.chunks.iter().map(|(first_vertex, position_deltas, _)| (*first_vertex, position_deltas.len() / 3))));
+		let outline_morph_vertex_range = read_range(&mut self.morph_targets.iter().flat_map(|morph_target| morph_target.outline_chunks.iter().map(|(first_vertex, position_deltas)| (*first_vertex, position_deltas.len() / 3))));
+		let add_deltas = |target: &mut [f32], deltas: &[f64], offset: usize| {
+			for (index, delta) in deltas.iter().enumerate() {
+				target[offset + index] = (target[offset + index] as f64 + delta) as f32;
+			}
+		};
+		let to_values = |values: Vec<f32>| -> Vec<f64> { values.into_iter().map(|value| value as f64).collect() };
+		let mut morph_targets = Vec::with_capacity(self.morph_targets.len());
+		let mut morph_weights = Vec::with_capacity(self.morph_targets.len());
+		let mut outline_morph_targets = Vec::new();
+		for morph_target in self.morph_targets.iter() {
+			morph_weights.push(morph_target.weight as f32);
+			let mut position_deltas = vec![0.0f32; morph_vertex_range.1 * 3];
+			let has_normal_deltas = morph_target.chunks.iter().any(|(_, _, normal_deltas)| normal_deltas.is_some());
+			let mut normal_deltas = if has_normal_deltas { Some(vec![0.0f32; morph_vertex_range.1 * 3]) } else { None };
+			for (first_vertex, chunk_position_deltas, chunk_normal_deltas) in morph_target.chunks.iter() {
+				let offset = (first_vertex - morph_vertex_range.0) * 3;
+				add_deltas(&mut position_deltas, chunk_position_deltas, offset);
+				if let (Some(normal_deltas), Some(chunk_normal_deltas)) = (normal_deltas.as_mut(), chunk_normal_deltas.as_ref()) {
+					add_deltas(normal_deltas, chunk_normal_deltas, offset);
+				}
+			}
+			morph_targets.push(MorphTarget { name: morph_target.name.clone(), position_deltas: to_values(position_deltas), normal_deltas: normal_deltas.map(to_values) });
+			if outline_morph_vertex_range.1 > 0 {
+				let mut outline_position_deltas = vec![0.0f32; outline_morph_vertex_range.1 * 3];
+				for (first_vertex, chunk_position_deltas) in morph_target.outline_chunks.iter() {
+					add_deltas(&mut outline_position_deltas, chunk_position_deltas, (first_vertex - outline_morph_vertex_range.0) * 3);
+				}
+				outline_morph_targets.push(MorphTarget { name: morph_target.name.clone(), position_deltas: to_values(outline_position_deltas), normal_deltas: None });
+			}
+		}
+		(morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range)
 	}
 
 	//==============================================================================
@@ -1400,6 +1684,8 @@ impl MeshBuilder {
 	///
 	/// # 돌려줌
 	/// 지금까지 담은 것을 복사한 배열. (skeleton 은 None, UV 는 준 꼭짓점이 있을 때만 꼭짓점마다 둘)
+	/// morph_targets 는 morph_vertex_range (첫 꼭짓점, 수) 의 꼭짓점마다 델타이고, morph_weights 는 타깃마다의 기본 가중치다.
+	/// outline_morph_targets 는 같은 차례의 껍데기 타깃(위치 델타만, outline_morph_vertex_range)이다. 모프 타깃을 담지 않았으면 빈 것과 (0, 0) 이다.
 	//==============================================================================
 	pub fn read_arrays(&self) -> ToonMeshArrays {
 		let vertex_count = self.vertices.len() / VERTEX_FLOAT_COUNT;
@@ -1413,6 +1699,7 @@ impl MeshBuilder {
 			uv1_data = self.uv1_values.clone();
 			uv1_data.resize(vertex_count * 2, 0.0);
 		}
+		let (morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range) = self.read_morph_arrays();
 		ToonMeshArrays {
 			vertex_data: to_float32_list(&self.vertices),
 			index_data: self.indices.clone(),
@@ -1427,6 +1714,11 @@ impl MeshBuilder {
 			uv_data: to_float32_list(&uv_data),
 			uv1_data: to_float32_list(&uv1_data),
 			material_ranges: self.material_ranges.clone(),
+			morph_targets,
+			morph_weights,
+			morph_vertex_range,
+			outline_morph_targets,
+			outline_morph_vertex_range,
 		}
 	}
 
@@ -1554,7 +1846,7 @@ impl MeshBuilder {
 	//==============================================================================
 	/// 지어 둔 배열 여럿을 옮겨 한 배열로 잇기. (움직이지 않는 조각을 한 메시로, 돌리거나 키우지 않음, 원본 MeshBuilder.combine)
 	/// - 조각마다 배열과 옮김. 자리에 옮김을 더하고 번호에 앞 조각의 꼭짓점 수를 더한다. 바깥선 껍데기와 껍데기 기준 자리, 안쪽 범위도 같이 옮겨 잇는다.
-	/// - 뼈대는 잇지 않는다. 뼈대가 있는 조각도 쉬는 자세 그대로 움직이지 않는 몸이 된다.
+	/// - 뼈대는 잇지 않는다. 뼈대가 있는 조각도 쉬는 자세 그대로 움직이지 않는 몸이 된다. 모프 타깃도 잇지 않는다. (쉬는 모양 그대로)
 	///
 	/// # 인자
 	/// - `piece_list`: 이을 조각들. (배열과 옮김)

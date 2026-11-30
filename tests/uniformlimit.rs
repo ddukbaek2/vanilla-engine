@@ -4,8 +4,9 @@
 //!   데스크탑은 4096 이라 넘어도 돌지만 안드로이드(갤럭시 Z 폴드3)는 256 에서 링크에 실패한다.
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
-//!   툰 몸 기능 비트를 전부 켠 것(TOON_FEATURE_ALL)과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 바깥선, 그림자 깊이, 선의 판, 툰 효과,
+//!   툰 몸 기능 비트를 전부 켠 것(TOON_FEATURE_ALL)과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
+//!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -18,15 +19,16 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{AmbientOcclusionEffect, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{create_sphere_geometry, AmbientOcclusionEffect, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
-/// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수)
+/// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
 	name: String,
 	is_linked: bool,
 	vertex_rows: f64,
 	fragment_rows: f64,
 	fragment_samplers: i32,
+	vertex_samplers: i32,
 	has_joint_block: bool,
 }
 
@@ -97,6 +99,7 @@ fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_sou
 	let mut vertex_rows = 0.0;
 	let mut fragment_rows = 0.0;
 	let mut fragment_samplers = 0;
+	let mut vertex_samplers = 0;
 	unsafe {
 		let is_linked = gl.get_program_link_status(native);
 		let count = gl.get_active_uniforms(native);
@@ -111,6 +114,9 @@ fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_sou
 			let rows = read_rows(info.utype, info.size);
 			if contains_word(vertex_source, base_name) {
 				vertex_rows += rows;
+				if rows == 0.0 {
+					vertex_samplers += info.size;
+				}
 			}
 			if contains_word(fragment_source, base_name) {
 				fragment_rows += rows;
@@ -121,7 +127,7 @@ fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_sou
 		}
 		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
 		let name = PROGRAM_LABEL.with(|label| label.borrow().clone());
-		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, has_joint_block }
+		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, vertex_samplers, has_joint_block }
 	}
 }
 
@@ -315,7 +321,7 @@ fn main() {
 	let recording_context = unsafe { glow::Context::from_loader_function_cstr(load_recording_function) };
 	let gl: &GlContext = unsafe { &*(&recording_context as *const glow::Context as *const GlContext) };
 
-	// 툰 몸 기능 비트: 전부 켠 것(TOON_FEATURE_ALL), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠의 조합.
+	// 툰 몸 기능 비트: 전부 켠 것(TOON_FEATURE_ALL), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 켜면 세 정점 셰이더에 TOON_MORPH_GLSL)의 조합.
 	let feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"];
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
 	for name in feature_name_list {
@@ -327,23 +333,36 @@ fn main() {
 		for use_layout in [false, true] {
 			for is_ambient_occlusion in [false, true] {
 				for disabled_features in &feature_set_list {
-					let sources = compose_toon_program_sources(if use_material { Some(&material) } else { None }, if use_layout { Some(&layout) } else { None }, is_ambient_occlusion, ColorSpace::Gamma, disabled_features);
-					let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
-					let mut pairs = vec![("solid", &sources.solid_vertex_shader, &sources.solid_fragment_shader)];
-					if disabled_features.is_empty() {
-						pairs.push(("outline", &sources.outline_vertex_shader, &sources.outline_fragment_shader));
-						pairs.push(("depth", &sources.depth_vertex_shader, &sources.depth_fragment_shader));
-					}
-					for (kind, vertex_source, fragment_source) in pairs {
-						with_label(&format!("툰 {} 재질 {} 꼴 {} 어둠 {} 끈 기능 {:?}", kind, use_material, use_layout, is_ambient_occlusion, disabled_features), || ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("툰 프로그램 링크"));
+					for is_morphed in [false, true] {
+						let sources = compose_toon_program_sources(if use_material { Some(&material) } else { None }, if use_layout { Some(&layout) } else { None }, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed);
+						let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+						let mut pairs = vec![("solid", &sources.solid_vertex_shader, &sources.solid_fragment_shader)];
+						if disabled_features.is_empty() {
+							pairs.push(("outline", &sources.outline_vertex_shader, &sources.outline_fragment_shader));
+							pairs.push(("depth", &sources.depth_vertex_shader, &sources.depth_fragment_shader));
+						}
+						for (kind, vertex_source, fragment_source) in pairs {
+							with_label(&format!("툰 {} 재질 {} 꼴 {} 어둠 {} 모프 {} 끈 기능 {:?}", kind, use_material, use_layout, is_ambient_occlusion, is_morphed, disabled_features), || ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("툰 프로그램 링크"));
+						}
 					}
 				}
 			}
 		}
 	}
 	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)
-	let _toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));
+	let toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));
 	let toon_count = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	// 모프 선의 판. (처음 모프 그리기 때 짓는 프로그램, 화면 바깥선의 draw_mesh 에 모프 가중치를 주어 짓게 한다)
+	let mut morph_builder = MeshBuilder::new();
+	let morph_sphere = create_sphere_geometry(0.5, 8, 6, std::f64::consts::PI);
+	morph_builder.add_triangles(&morph_sphere.positions, &morph_sphere.normals, &morph_sphere.indices, &Matrix4::create_identity(), [1.0, 1.0, 1.0], 0.0, false, None, None);
+	morph_builder.add_morph_targets(0, &[MorphTarget { name: String::from("probe"), position_deltas: vec![(0.1f32) as f64; morph_sphere.positions.len()], normal_deltas: None }], &Matrix4::create_identity(), Some(&[1.0])).expect("모프 타깃");
+	let morph_mesh = toon_renderer.create_mesh(gl, &morph_builder.read_arrays()).expect("모프 모형");
+	let mut morph_screen_outline = with_label("모프 선의 판", || ToonScreenOutline::new(gl).expect("모프 선의 판"));
+	if morph_screen_outline.begin_line_ids(gl, &Matrix4::create_identity(), &Matrix4::create_identity()) {
+		with_label("모프 선의 판", || morph_screen_outline.draw_mesh(gl, &morph_mesh, &Matrix4::create_identity(), 1, ToonLineDrawOptions::default()));
+		morph_screen_outline.end_line_ids(gl);
+	}
 	// 원본 objectList 와 같은 차례.
 	let _screen_outline = with_label("선의 판", || ToonScreenOutline::new(gl).expect("선의 판"));
 	let _toon_vfx = with_label("툰 효과", || ToonVfx::new(gl, TOON_VFX_DEFAULT_PARTICLE_CAPACITY).expect("툰 효과"));
@@ -376,10 +395,18 @@ fn main() {
 		check(&mut check_count, count.fragment_samplers <= 16, format!("{} 조각 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안", count.name, count.fragment_samplers));
 	}
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
+	let mut worst_vertex_samplers = 0;
+	let mut morph_program_count = 0;
+	for count in &count_list {
+		worst_vertex_samplers = worst_vertex_samplers.max(count.vertex_samplers);
+		morph_program_count += if count.vertex_samplers > 0 { 1 } else { 0 };
+		check(&mut check_count, count.vertex_samplers <= 16, format!("{} 정점 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안", count.name, count.vertex_samplers));
+	}
+	check(&mut check_count, morph_program_count >= 160, format!("모프 타깃 텍스처를 읽는 프로그램 수 ({})", morph_program_count));
 	if std::env::var("VANILLA_UNIFORM_LIMIT_DETAIL").is_ok_and(|value| value == "1") {
 		for count in &count_list {
-			println!("{} 정점 {} 조각 {} 샘플러 {}", count.name, count.vertex_rows, count.fragment_rows, count.fragment_samplers);
+			println!("{} 정점 {} 조각 {} 샘플러 {} 정점 샘플러 {}", count.name, count.vertex_rows, count.fragment_rows, count.fragment_samplers, count.vertex_samplers);
 		}
 	}
-	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, check_count);
+	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, worst_vertex_samplers, morph_program_count, check_count);
 }
