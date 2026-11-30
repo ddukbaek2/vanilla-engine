@@ -6,7 +6,7 @@
 // - 패스는 원본과 같다: 섀도우 깊이 → 피부 MRT(배경 + 불투명) → 블렌드(머리카락 프린지, 눈꺼풀 차폐, 눈물선) → AO → SSS
 //   → 합성(HDR) → 블룸 → 톤 매핑(LDR) → FXAA(화면) → graphic.restore_render_state() → draw 에서 2D 글.
 // - 원본 OPTIONS 패널(토글 9 개, 슬라이더 38 개, 같은 묶음, 차례, 범위, 기본값, 제목을 눌러 접고 펼침)을 엔진 UI(UISlider, UIScrollView, UIButton)로 짓고
-//   원본이 바꾸는 렌더러 값을 같게 바꾼다. 숫자 키 1 ~ 9 는 토글 전환(원본과 같음). 표정은 4초마다 차례로 바뀌고 단추로 고르면 자동 전환이 멈춘다.
+//   원본이 바꾸는 렌더러 값을 같게 바꾼다. 숫자 키 1 ~ 9 는 토글 전환(원본과 같음). 표정은 단추로 고른다. (처음은 SERIOUS, 원본처럼 저절로 바뀌지 않는다)
 //   MATERIAL GRAPH(왼쪽 노드 패널, 중간 버퍼 실시간 미리보기, 끌기와 휠 스크롤)와 RENDERING INFO(오른쪽 아래 값 상자, GPU 패스 시간은 타이머 질의가 되는 기계에서만)도 원본처럼 있다.
 //   우클릭은 엔진 UIContextMenu 로 RESET VIEW, RESET OPTIONS, TOGGLE MATERIAL GRAPH. 머리 LOD 와 머리카락 단계 모델은 BlobAsset 으로 비동기로 읽어 화면이 멈추지 않는다. 끌기로 궤도 회전, 휠로 줌.
 // - 원본 FRAME RATE 기본처럼 30fps 로 제한하고, 갱신 시간은 원본처럼 지난 시간(0.1초 상한)을 쓴다.
@@ -20,10 +20,12 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use vanilla::graphics3d::material::decode_image_bytes;
+use vanilla::core::textstringtexturecache::measure_text_without_graphic;
 
 type GlTexture = <glow::Context as glow::HasContext>::Texture;
 use vanilla::{
-	AmbientOcclusionEffect, AssetLoadHandle, GlContext, ImageSource, Rect, UIContextMenu, UIContextMenuItem, UIContextMenuOptions, BlobAsset, BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, Graphic, HumanSkinRenderer, ImageDescription, ImageDescriptionOptions, KeyCode, Material, Matrix4, MouseButton, RenderTarget, RenderTargetOptions, create_bezier_easing, Scene, SceneBase, SeededRandom, ComponentContext, NodeId, NodeTree, ButtonState, Paint, Pivot, TouchRecognizer, UIButton, UILabel, UIView, UIScrollView, UISlider, ShadowMap, SkinnedModel, SubsurfaceScatteringEffect, Text, TextAlign, TextBaseline, Vector2, Vector3, SKIN_SHADING_EYE, SKIN_SHADING_FACIALHAIR, SKIN_SHADING_FLUID, SKIN_SHADING_HAIR, SKIN_SHADING_OCCLUSION, SKIN_SHADING_SKIN, SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_LAYERCOLOR, SKIN_TEXTURE_UNIT_LAYERNORMAL, SKIN_TEXTURE_UNIT_MASKATLAS, SKIN_TEXTURE_UNIT_MICRO,
+	Canvas2D, CanvasFillRule, Path2D,
+	AmbientOcclusionEffect, AssetLoadHandle, GlContext, ImageSource, Rect, UIContextMenu, UIContextMenuItem, UIContextMenuOptions, BlobAsset, BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, Graphic, HumanSkinRenderer, ImageDescription, ImageDescriptionOptions, KeyCode, Material, Matrix4, MouseButton, RenderTarget, RenderTargetOptions, create_bezier_easing, Scene, SceneBase, SeededRandom, ComponentContext, NodeId, NodeTree, ButtonState, Image, Outline, Paint, Pivot, Sprite, TouchRecognizer, UIButton, UILabel, UIView, UIScrollView, UISlider, ShadowMap, SkinnedModel, SubsurfaceScatteringEffect, Text, TextAlign, TextBaseline, Vector2, Vector3, SKIN_SHADING_EYE, SKIN_SHADING_FACIALHAIR, SKIN_SHADING_FLUID, SKIN_SHADING_HAIR, SKIN_SHADING_OCCLUSION, SKIN_SHADING_SKIN, SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_LAYERCOLOR, SKIN_TEXTURE_UNIT_LAYERNORMAL, SKIN_TEXTURE_UNIT_MASKATLAS, SKIN_TEXTURE_UNIT_MICRO,
 };
 
 //==============================================================================
@@ -51,13 +53,19 @@ const TITLE_LINE_HEIGHT_RATIO: f64 = 1.19;
 const SUBTITLE_LINE_HEIGHT_RATIO: f64 = 1.24;
 // 사이트 단추. (원본 #homeLink: 글자 clamp(9px, 1.2vw, 12px), 간격 0.45em, 안쪽 여백 10px 22px, 테두리 1. 글자 폭은 크롬에서 잰 글자 크기당 16.6, 12px 이면 245.2 x 37, 9px 이면 195.4 x 33)
 const HOME_LINK_TEXT_WIDTH_RATIO: f64 = 16.6;
-// 크레딧 글 노드 수. (좁은 화면에서는 쓸 수 있는 폭을 넘는 줄이 낱말 사이에서 나뉘어 줄이 는다)
-const FOOTER_NODE_COUNT: usize = 12;
-const FOOTER_LINES: [&str; 3] = [
-	"DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM",
-	"CHARACTER: EPIC METAHUMAN (WALTER PRESET, EXPRESSION WRINKLE MAPS, RIGLOGIC BAKED TO ARKIT SHAPES, GROOM CARDS), EXPRESSIONS: ARKIT BLENDSHAPE PRESETS",
-	"METAHUMAN, EPIC GAMES, DEMO ONLY: METAHUMAN.COM / LICENSE",
+// 크레딧 줄. (원본 #footerNote 의 줄과 그 안의 링크 a 의 글, 주소. 링크 글자는 rgba(242, 236, 226, 0.55), 나머지는 0.42. 링크는 눌러 새 창으로 연다.
+// 좁은 화면에서는 쓸 수 있는 폭을 넘는 줄이 낱말 사이에서 나뉘어 줄이 는다)
+const FOOTER_LINES: [&[(&str, Option<&str>)]; 3] = [
+	&[("DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM", None)],
+	&[("CHARACTER: ", None), ("EPIC METAHUMAN (WALTER PRESET, EXPRESSION WRINKLE MAPS, RIGLOGIC BAKED TO ARKIT SHAPES, GROOM CARDS)", Some("https://www.metahuman.com/")), (", EXPRESSIONS: ARKIT BLENDSHAPE PRESETS", None)],
+	&[("METAHUMAN, EPIC GAMES, DEMO ONLY: ", None), ("METAHUMAN.COM", Some("https://www.metahuman.com/")), (" / ", None), ("LICENSE", Some("https://www.metahuman.com/en-US/license"))],
 ];
+// 단추와 링크 색이 바뀔 때의 옮겨 가기. (원본 .expressionButton transition 0.2s ease, #homeLink transition 0.3s ease. ease 는 cubic-bezier(0.25, 0.1, 0.25, 1))
+const BUTTON_TRANSITION_SECONDS: f64 = 0.2;
+const HOME_TRANSITION_SECONDS: f64 = 0.3;
+// 사이트 단추를 올려 둔 때의 바깥 광채. (원본 #homeLink:hover box-shadow: 0 0 22px rgba(255, 226, 180, 0.3), 그림은 기기 픽셀 2 배로 그린다)
+const HOME_GLOW_BLUR: f64 = 22.0;
+const HOME_GLOW_IMAGE_SCALE: f64 = 2.0;
 
 // 옵션 패널. (원본 optionDefinitions 와 sliderDefinitions 의 차례, 범위, 기본값)
 const TOGGLE_LABELS: [&str; 9] = ["SUBSURFACE SCATTERING", "4K PORE DETAIL", "KEY LIGHT SHADOW", "BLOOM", "AMBIENT OCCLUSION", "EXPRESSION WRINKLE MAPS", "WIREFRAME", "MATERIAL GRAPH", "RENDERING INFO"];
@@ -380,9 +388,6 @@ const DETAIL_TEXTURE_SIZE: f64 = 4096.0;
 // 프레임 제한과 화면 저장 때의 고정 갱신 걸음. (원본 FRAME RATE 기본 30fps)
 const FRAME_RATE: f64 = 30.0;
 const FIXED_TIME_STEP: f64 = 1.0 / FRAME_RATE;
-
-// 표정 자동 전환 간격. (초)
-const EXPRESSION_CYCLE_SECONDS: f64 = 4.0;
 
 // 애셋 파일. (원본 HEAD_LOD_FILES[1], HAIR_LEVEL_DEFINITIONS[3])
 const HEAD_MODEL_FILE: &str = "character_lod1.glb";
@@ -807,7 +812,6 @@ struct OldFaceScene {
 	use_fixed_time_step: bool,
 	elapsed_time: f64,
 	active_expression_index: usize,
-	is_expression_cycle_enabled: bool,
 	next_blink_time: f64,
 	blink_start_time: f64,
 	random: SeededRandom,
@@ -868,8 +872,18 @@ struct OldFaceUi {
 	laid_out_home_font: f64,
 	expression_button_ids: Vec<NodeId>,
 	expression_fill_ids: Vec<NodeId>,
+	/// 표정 단추마다 올려 둔 정도와 고른 정도, 사이트 단추를 올려 둔 정도. (0 ~ 1, 원본 CSS transition 처럼 옮겨 간다)
+	expression_hover_progress: Vec<f64>,
+	expression_active_progress: Vec<f64>,
+	home_hover_progress: f64,
 	home_id: NodeId,
-	footer_ids: Vec<NodeId>,
+	home_fill_id: NodeId,
+	home_glow_id: NodeId,
+	/// 크레딧을 담는 노드와 그 아래 조각 노드. (조각마다 노드, 원본 줄 번호, 줄 안의 x)
+	footer_id: NodeId,
+	footer_runs: Vec<(NodeId, usize, f64)>,
+	footer_line_count: usize,
+	footer_link_ids: Vec<NodeId>,
 	slider_ids: Vec<NodeId>,
 	menu_id: NodeId,
 	loading_id: NodeId,
@@ -881,6 +895,135 @@ struct OldFaceUi {
 
 fn create_color(red: f64, green: f64, blue: f64, alpha: f64) -> Color {
 	Color::create(red / 255.0, green / 255.0, blue / 255.0, alpha)
+}
+
+// 제목 아래 가는 줄 그림. (원본 #titleDivider: linear-gradient(90deg, transparent, rgba(242, 236, 226, 0.7), transparent), 줄 폭에 가로로 늘려 그린다)
+fn create_divider_image() -> Rc<Image> {
+	let mut canvas = Canvas2D::new(480, 2);
+	let mut gradient = canvas.create_linear_gradient(0.0, 0.0, 480.0, 0.0);
+	gradient.add_color_stop(0.0, Color::create(0.949, 0.925, 0.886, 0.0));
+	gradient.add_color_stop(0.5, Color::create(0.949, 0.925, 0.886, 0.7));
+	gradient.add_color_stop(1.0, Color::create(0.949, 0.925, 0.886, 0.0));
+	canvas.set_fill_style(gradient);
+	canvas.fill_rect(0.0, 0.0, 480.0, 2.0);
+	canvas.to_image()
+}
+
+// 두 색 사이. (CSS 색 옮겨 가기처럼 알파를 곱한 RGB 로 섞는다)
+fn mix_color(from: Color, to: Color, ratio: f64) -> Color {
+	let alpha = from.alpha + (to.alpha - from.alpha) * ratio;
+	if alpha <= 0.0 {
+		return Color::create(to.red, to.green, to.blue, 0.0);
+	}
+	let mix_channel = |from_channel: f64, to_channel: f64| (from_channel * from.alpha + (to_channel * to.alpha - from_channel * from.alpha) * ratio) / alpha;
+	Color::create(mix_channel(from.red, to.red), mix_channel(from.green, to.green), mix_channel(from.blue, to.blue), alpha)
+}
+
+// 옮겨 가기 걸음. (지금 값을 목표 쪽으로 걸린 시간만큼, 0 ~ 1)
+fn step_transition(value: f64, target: f64, delta_seconds: f64, duration_seconds: f64) -> f64 {
+	let step = delta_seconds / duration_seconds;
+	if target > value {
+		(value + step).min(target)
+	}
+	else {
+		(value - step).max(target)
+	}
+}
+
+//==============================================================================
+// 알약 단추의 바탕, 테두리, 글자 색.
+//==============================================================================
+#[derive(Clone, Copy)]
+struct PillStyle {
+	fill_color: Color,
+	border_color: Color,
+	text_color: Color,
+}
+
+impl PillStyle {
+	// 셋을 함께 섞기.
+	fn mix(&self, other: &PillStyle, ratio: f64) -> PillStyle {
+		PillStyle { fill_color: mix_color(self.fill_color, other.fill_color, ratio), border_color: mix_color(self.border_color, other.border_color, ratio), text_color: mix_color(self.text_color, other.text_color, ratio) }
+	}
+}
+
+// 표정 단추. (원본 .expressionButton: 바탕 rgba(14, 12, 14, 0.5), 테두리 rgba(242, 236, 226, 0.18), 글자 0.78)
+fn expression_normal_style() -> PillStyle {
+	PillStyle { fill_color: create_color(14.0, 12.0, 14.0, 0.5), border_color: create_color(242.0, 236.0, 226.0, 0.18), text_color: create_color(242.0, 236.0, 226.0, 0.78) }
+}
+
+// 올려 둔 표정 단추. (원본 .expressionButton:hover: 테두리 0.45, 글자 흰색)
+fn expression_hover_style() -> PillStyle {
+	PillStyle { fill_color: create_color(14.0, 12.0, 14.0, 0.5), border_color: create_color(242.0, 236.0, 226.0, 0.45), text_color: create_color(255.0, 255.0, 255.0, 1.0) }
+}
+
+// 고른 표정 단추. (원본 .expressionButton.active: 금빛 바탕과 테두리, 짙은 글자. :hover 보다 뒤라 이긴다)
+fn expression_active_style() -> PillStyle {
+	PillStyle { fill_color: create_color(232.0, 201.0, 138.0, 0.95), border_color: create_color(232.0, 201.0, 138.0, 1.0), text_color: create_color(42.0, 32.0, 22.0, 1.0) }
+}
+
+// 사이트 단추. (원본 #homeLink: 바탕 rgba(14, 12, 14, 0.45), 테두리 rgba(242, 236, 226, 0.3), 글자 0.8)
+fn home_normal_style() -> PillStyle {
+	PillStyle { fill_color: create_color(14.0, 12.0, 14.0, 0.45), border_color: create_color(242.0, 236.0, 226.0, 0.3), text_color: create_color(242.0, 236.0, 226.0, 0.8) }
+}
+
+// 올려 둔 사이트 단추. (원본 #homeLink:hover: 바탕 rgba(40, 34, 30, 0.6), 테두리 rgba(255, 226, 180, 0.85), 글자 흰색)
+fn home_hover_style() -> PillStyle {
+	PillStyle { fill_color: create_color(40.0, 34.0, 30.0, 0.6), border_color: create_color(255.0, 226.0, 180.0, 0.85), text_color: create_color(255.0, 255.0, 255.0, 1.0) }
+}
+
+// 알약 단추 바탕 노드에 꼴 넣기. (바탕 Paint, 테두리 Outline, 글 노드의 글자 색)
+fn apply_pill_style(node_tree: &mut NodeTree, fill_id: NodeId, style: &PillStyle) {
+	if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
+		paint.set_color(style.fill_color);
+	}
+	if let Some(outline) = node_tree[fill_id].get_component_mut::<Outline>() {
+		outline.set_color(style.border_color);
+	}
+	if let Some(text_id) = find_label_child(node_tree, fill_id) {
+		if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
+			label.set_text_color(style.text_color);
+		}
+	}
+}
+
+// 알약 단추 바탕 노드의 크기. (바탕, 뒤 흐림, 테두리는 테두리 상자 전체, 글 노드는 테두리 안쪽 1px. 둥근 크기는 높이의 반, CSS border-radius 999px)
+fn resize_pill_fill(node_tree: &mut NodeTree, fill_id: NodeId, size: Vector2) {
+	let round_size = size.x.min(size.y) * 0.5;
+	node_tree[fill_id].set_content_size(size);
+	if let Some(view) = node_tree[fill_id].get_component_mut::<UIView>() {
+		view.set_backdrop_corner_radius(round_size);
+	}
+	if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
+		paint.set_round_size(round_size);
+	}
+	if let Some(outline) = node_tree[fill_id].get_component_mut::<Outline>() {
+		outline.set_round_size(round_size);
+	}
+	if let Some(text_id) = find_label_child(node_tree, fill_id) {
+		node_tree[text_id].set_content_size(Vector2::create(size.x - 2.0, size.y - 2.0));
+	}
+}
+
+// 사이트 단추의 바깥 광채 그림. (알약 밖으로 번지는 그림자만 남기고 알약 안은 비운다. 돌려주는 값은 그림과 알약 둘레 여백)
+fn create_home_glow_image(size: Vector2) -> (Rc<Image>, f64) {
+	let margin = (HOME_GLOW_BLUR * 2.0).ceil();
+	let image_scale = HOME_GLOW_IMAGE_SCALE;
+	let round_size = size.x.min(size.y) * 0.5 * image_scale;
+	let canvas_width = ((size.x + margin * 2.0) * image_scale).ceil();
+	let canvas_height = ((size.y + margin * 2.0) * image_scale).ceil();
+	let mut canvas = Canvas2D::new(canvas_width as u32, canvas_height as u32);
+	let mut box_path = Path2D::new();
+	box_path.round_rect((margin * image_scale) as f32, (margin * image_scale) as f32, (size.x * image_scale) as f32, (size.y * image_scale) as f32, &[round_size]);
+	let mut frame_path = Path2D::new();
+	frame_path.rect(0.0, 0.0, canvas_width, canvas_height);
+	frame_path.round_rect((margin * image_scale) as f32, (margin * image_scale) as f32, (size.x * image_scale) as f32, (size.y * image_scale) as f32, &[round_size]);
+	canvas.set_shadow_color(create_color(255.0, 226.0, 180.0, 0.3));
+	canvas.set_shadow_blur(HOME_GLOW_BLUR * image_scale);
+	canvas.clip_path(&frame_path, CanvasFillRule::EvenOdd);
+	canvas.set_fill_style(Color::create(0.0, 0.0, 0.0, 1.0));
+	canvas.fill_path(&box_path, CanvasFillRule::NonZero);
+	(canvas.to_image(), margin)
 }
 
 fn create_box_node(node_tree: &mut NodeTree, parent_id: NodeId, name: &str, size: Vector2) -> NodeId {
@@ -914,27 +1057,24 @@ fn create_spaced_label_node(node_tree: &mut NodeTree, parent_id: NodeId, name: &
 	label_id
 }
 
-// 테두리 있는 둥근 단추. (바깥 Paint 가 테두리 색, 안쪽 자식 Paint 가 바탕색. 바탕 노드를 돌려준다)
-fn create_pill_button(node_tree: &mut NodeTree, parent_id: NodeId, name: &str, size: Vector2, text: &str, font_size: f64, text_color: Color, border_color: Color, fill_color: Color, round_size: f64, letter_spacing: f64) -> (NodeId, NodeId) {
+// 테두리 있는 둥근 단추. (CSS 상자처럼 바탕 노드 하나가 테두리 상자 전체에 뒤 흐림, 바탕색, 테두리를 차례로 그리고, 글 노드는 테두리 안쪽 1px 에 둔다. 바탕 노드를 돌려준다)
+// - 뒤 흐림이 먼저(CSS backdrop-filter: blur(8px)), 바탕색이 그 위(background-clip: border-box), 테두리가 맨 위. 셋 다 높이의 반으로 둥글린다.
+// - 단추 틴트가 색을 바꾸지 않게 바탕 노드를 틴트에서 뺀다. (원본은 올려 둔 때 정해 둔 색으로만 바뀌고 누른 때는 그대로다, 색은 refresh_button_styles 가 넣는다)
+fn create_pill_button(node_tree: &mut NodeTree, parent_id: NodeId, name: &str, size: Vector2, text: &str, font_size: f64, style: &PillStyle, letter_spacing: f64) -> (NodeId, NodeId) {
 	let button_id = create_box_node(node_tree, parent_id, name, size);
-	let border_paint = node_tree[button_id].add_component(Paint::create_with_color(border_color));
-	border_paint.set_round_size(round_size);
-	let fill_size = Vector2::create(size.x - 2.0, size.y - 2.0);
-	let fill_id = create_box_node(node_tree, button_id, "fill", fill_size);
-	node_tree[fill_id].set_local_position(Vector2::create(1.0, 1.0));
-	// 뒤 흐림이 먼저(CSS backdrop-filter: blur(8px)), 바탕색이 그 위에.
-	// 둥근 모서리는 바탕과 같은 반지름(CSS border-radius, 알약은 높이의 반까지)으로 흐림도 같은 모양에 깐다.
+	let fill_id = create_box_node(node_tree, button_id, "fill", size);
 	let fill_view = node_tree.add_component(fill_id, UIView::new()).expect("view");
 	fill_view.set_backdrop_blur(8.0);
-	fill_view.set_backdrop_corner_radius((round_size - 1.0).min(fill_size.x.min(fill_size.y) * 0.5));
-	let fill_paint = node_tree[fill_id].add_component(Paint::create_with_color(fill_color));
-	fill_paint.set_round_size(round_size - 1.0);
-	let label_id = create_spaced_label_node(node_tree, fill_id, "text", fill_size, text, font_size, text_color, TextAlign::Center, letter_spacing);
+	node_tree[fill_id].add_component(Paint::create_with_color(style.fill_color));
+	let outline = node_tree.add_component(fill_id, Outline::new()).expect("outline");
+	outline.set_color(style.border_color);
+	outline.set_line_width(1.0);
+	let label_id = create_spaced_label_node(node_tree, fill_id, "text", Vector2::create(size.x - 2.0, size.y - 2.0), text, font_size, style.text_color, TextAlign::Center, letter_spacing);
 	// 원본 text-indent 가 있는 링크는 글자 끝 간격만큼 오른쪽으로 밀어 눈에 가운데로 보이게 한다.
-	if name == "home" {
-		node_tree[label_id].set_local_position(Vector2::create(letter_spacing * 0.5, 0.0));
-	}
-	node_tree.add_component(button_id, UIButton::new());
+	node_tree[label_id].set_local_position(Vector2::create(1.0 + if name == "home" { letter_spacing * 0.5 } else { 0.0 }, 1.0));
+	resize_pill_fill(node_tree, fill_id, size);
+	let button = node_tree.add_component(button_id, UIButton::new()).expect("button");
+	button.exclude_node_from_tint(fill_id);
 	(button_id, fill_id)
 }
 
@@ -946,16 +1086,15 @@ impl OldFaceScene {
 		let pending_expression_index = self.pending_expression_index.clone();
 		let node_tree = self.scene_base.get_node_tree_mut();
 		let root_id = node_tree.get_root_id();
-		let light = create_color(242.0, 236.0, 226.0, 0.95);
 		let title_id = create_spaced_label_node(node_tree, root_id, "title", Vector2::create(900.0, 80.0), "OLD FACE", 58.0, create_color(242.0, 236.0, 226.0, 1.0), TextAlign::Center, 0.5 * 58.0);
 		let divider_id = create_box_node(node_tree, root_id, "divider", Vector2::create(240.0, 1.0));
-		node_tree[divider_id].add_component(Paint::create_with_color(create_color(242.0, 236.0, 226.0, 0.55)));
+		node_tree[divider_id].add_component(Sprite::create_with_image(create_divider_image()));
 		let subtitle_id = create_spaced_label_node(node_tree, root_id, "subtitle", Vector2::create(600.0, 20.0), "VANILLA ENGINE", 12.0, create_color(230.0, 226.0, 220.0, 0.78), TextAlign::Center, 0.85 * 12.0);
 		let mut expression_button_ids = Vec::new();
 		let mut expression_fill_ids = Vec::new();
 		for (expression_index, definition) in EXPRESSION_DEFINITIONS.iter().enumerate() {
 			let size = Vector2::create(EXPRESSION_BUTTON_WIDTHS[expression_index], EXPRESSION_BUTTON_HEIGHT);
-			let (button_id, fill_id) = create_pill_button(node_tree, root_id, definition.0, size, definition.1, 10.0, create_color(242.0, 236.0, 226.0, 0.85), create_color(70.0, 67.0, 68.0, 1.0), create_color(30.0, 28.0, 30.0, 0.85), size.y * 0.5, 0.18 * 10.0);
+			let (button_id, fill_id) = create_pill_button(node_tree, root_id, definition.0, size, definition.1, 10.0, &expression_normal_style(), 0.18 * 10.0);
 			let pending = pending_expression_index.clone();
 			if let Some(button) = node_tree[button_id].get_component_mut::<UIButton>() {
 				button.set_click_event(Box::new(move |_button: &mut UIButton, _context: &mut ComponentContext| {
@@ -966,12 +1105,16 @@ impl OldFaceScene {
 			expression_fill_ids.push(fill_id);
 		}
 		// 크레딧은 사이트 단추보다 먼저 만든다. (원본 DOM 에서 #footerNote 가 #homeLink 앞이라 겹치면 단추가 덮는다)
-		let mut footer_ids = Vec::new();
-		for line_index in 0..FOOTER_NODE_COUNT {
-			let line = FOOTER_LINES.get(line_index).copied().unwrap_or("");
-			footer_ids.push(create_spaced_label_node(node_tree, root_id, &format!("footer{}", line_index), Vector2::create(1200.0, 18.0), line, 9.5, create_color(242.0, 236.0, 226.0, 0.5), TextAlign::Left, 0.16 * 9.5));
+		// 조각 노드는 layout_ui 가 폭에 맞춰 나눈 줄마다 이 노드 아래에 짓는다.
+		let footer_id = create_box_node(node_tree, root_id, "footer", Vector2::create(1.0, 1.0));
+		let (home_id, home_fill_id) = create_pill_button(node_tree, root_id, "home", Vector2::create(245.2, 37.0), "VANILLAPUNCH.COM", 12.0, &home_normal_style(), 0.45 * 12.0);
+		// 올려 둔 때의 바깥 광채는 바탕보다 먼저 그린다. (원본 box-shadow, 알약 안은 비운 그림, 단추 틴트에서 뺀다)
+		let home_glow_id = create_box_node(node_tree, home_id, "glow", Vector2::create(1.0, 1.0));
+		node_tree.set_sibling_index(home_glow_id, 0);
+		node_tree[home_glow_id].set_local_opacity(0.0);
+		if let Some(button) = node_tree[home_id].get_component_mut::<UIButton>() {
+			button.exclude_node_from_tint(home_glow_id);
 		}
-		let (home_id, _) = create_pill_button(node_tree, root_id, "home", Vector2::create(245.2, 37.0), "VANILLAPUNCH.COM", 12.0, light, create_color(80.0, 77.0, 76.0, 1.0), create_color(78.0, 72.0, 66.0, 0.75), 18.5, 0.45 * 12.0);
 		// 누르면 새 탭처럼 바닐라펀치 사이트를 연다. (원본 a href, target _blank)
 		if let Some(button) = node_tree[home_id].get_component_mut::<UIButton>() {
 			button.set_click_event(Box::new(move |_button: &mut UIButton, _context: &mut ComponentContext| {
@@ -1127,8 +1270,10 @@ impl OldFaceScene {
 		let loading_fill_id = create_box_node(node_tree, loading_bar_id, "loadingFill", Vector2::create(0.0, 2.0));
 		node_tree[loading_fill_id].add_component(Paint::create_with_color(create_color(212.0, 176.0, 106.0, 0.9)));
 		let loading_detail_id = create_spaced_label_node(node_tree, loading_id, "loadingDetail", Vector2::create(600.0, 11.0), "", 9.0, create_color(242.0, 236.0, 226.0, 0.35), TextAlign::Center, 0.3 * 9.0);
-		self.ui = Some(OldFaceUi { title_id, divider_id, subtitle_id, options_id, options_fill_id, options_title_id, options_hit_id, options_divider_id, options_scroll_id, options_content_height, toggle_state_ids, slider_value_ids, value_texts: vec![String::new(); SLIDER_COUNT + 9], laid_out_panel: (true, 0.0, 0.0), laid_out_narrow: None, laid_out_footer: (false, -1.0), laid_out_home_font: 0.0, expression_button_ids, expression_fill_ids, home_id, footer_ids, slider_ids, menu_id, loading_id, loading_label_id, loading_bar_id, loading_fill_id, loading_detail_id });
-		self.refresh_expression_buttons();
+		// 처음 고른 표정은 옮겨 가지 않고 바로 금빛이다. (원본은 단추를 만들 때 active 를 붙인다)
+		let expression_active_progress = (0..EXPRESSION_DEFINITIONS.len()).map(|expression_index| if expression_index == self.active_expression_index { 1.0 } else { 0.0 }).collect();
+		self.ui = Some(OldFaceUi { title_id, divider_id, subtitle_id, options_id, options_fill_id, options_title_id, options_hit_id, options_divider_id, options_scroll_id, options_content_height, toggle_state_ids, slider_value_ids, value_texts: vec![String::new(); SLIDER_COUNT + 9], laid_out_panel: (true, 0.0, 0.0), laid_out_narrow: None, laid_out_footer: (false, -1.0), laid_out_home_font: 0.0, expression_button_ids, expression_fill_ids, expression_hover_progress: vec![0.0; EXPRESSION_DEFINITIONS.len()], expression_active_progress, home_hover_progress: 0.0, home_id, home_fill_id, home_glow_id, footer_id, footer_runs: Vec::new(), footer_line_count: 0, footer_link_ids: Vec::new(), slider_ids, menu_id, loading_id, loading_label_id, loading_bar_id, loading_fill_id, loading_detail_id });
+		self.refresh_button_styles(0.0);
 	}
 
 	//==============================================================================
@@ -1205,22 +1350,10 @@ impl OldFaceScene {
 			let (font_size, letter_spacing) = if is_narrow { (9.0, 0.12 * 9.0) } else { (10.0, 0.18 * 10.0) };
 			for (button_index, button_id) in ui.expression_button_ids.iter().enumerate() {
 				let size = Vector2::create(button_widths[button_index], button_height);
-				let fill_size = Vector2::create(size.x - 2.0, size.y - 2.0);
-				let round_size = size.y * 0.5;
 				node_tree[*button_id].set_content_size(size);
-				if let Some(paint) = node_tree[*button_id].get_component_mut::<Paint>() {
-					paint.set_round_size(round_size);
-				}
 				let fill_id = ui.expression_fill_ids[button_index];
-				node_tree[fill_id].set_content_size(fill_size);
-				if let Some(view) = node_tree[fill_id].get_component_mut::<UIView>() {
-					view.set_backdrop_corner_radius((round_size - 1.0).min(fill_size.x.min(fill_size.y) * 0.5));
-				}
-				if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
-					paint.set_round_size(round_size - 1.0);
-				}
+				resize_pill_fill(node_tree, fill_id, size);
 				let text_id = find_label_child(node_tree, fill_id).expect("text");
-				node_tree[text_id].set_content_size(fill_size);
 				if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
 					label.set_font_size(font_size);
 					label.set_letter_spacing(letter_spacing);
@@ -1266,23 +1399,22 @@ impl OldFaceScene {
 		if ui.laid_out_home_font != home_font {
 			ui.laid_out_home_font = home_font;
 			let home_spacing = 0.45 * home_font;
-			let fill_size = Vector2::create(home_size.x - 2.0, home_size.y - 2.0);
-			let round_size = home_size.y * 0.5;
 			node_tree[ui.home_id].set_content_size(home_size);
-			if let Some(paint) = node_tree[ui.home_id].get_component_mut::<Paint>() {
-				paint.set_round_size(round_size);
+			resize_pill_fill(node_tree, ui.home_fill_id, home_size);
+			let text_id = find_label_child(node_tree, ui.home_fill_id).expect("text");
+			node_tree[text_id].set_local_position(Vector2::create(1.0 + home_spacing * 0.5, 1.0));
+			// 광채 그림은 단추 크기마다 다시 그린다.
+			let (glow_image, glow_margin) = create_home_glow_image(home_size);
+			node_tree[ui.home_glow_id].set_local_position(Vector2::create(-glow_margin, -glow_margin));
+			node_tree[ui.home_glow_id].set_content_size(Vector2::create(home_size.x + glow_margin * 2.0, home_size.y + glow_margin * 2.0));
+			match node_tree[ui.home_glow_id].get_component_mut::<Sprite>() {
+				Some(sprite) => {
+					sprite.set_image(Some(glow_image));
+				}
+				None => {
+					node_tree[ui.home_glow_id].add_component(Sprite::create_with_image(glow_image));
+				}
 			}
-			let fill_id = node_tree.get_child_ids(ui.home_id).iter().copied().find(|child_id| node_tree[*child_id].get_component::<Paint>().is_some()).expect("fill");
-			node_tree[fill_id].set_content_size(fill_size);
-			if let Some(view) = node_tree[fill_id].get_component_mut::<UIView>() {
-				view.set_backdrop_corner_radius((round_size - 1.0).min(fill_size.x.min(fill_size.y) * 0.5));
-			}
-			if let Some(paint) = node_tree[fill_id].get_component_mut::<Paint>() {
-				paint.set_round_size(round_size - 1.0);
-			}
-			let text_id = find_label_child(node_tree, fill_id).expect("text");
-			node_tree[text_id].set_content_size(fill_size);
-			node_tree[text_id].set_local_position(Vector2::create(home_spacing * 0.5, 0.0));
 			if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
 				label.set_font_size(home_font);
 				label.set_letter_spacing(home_spacing);
@@ -1293,29 +1425,71 @@ impl OldFaceScene {
 		// 좁은 화면은 왼쪽과 오른쪽 10, 아래 10, 글자 8px, 간격 0.08em, 줄 높이 1.6. 쓸 수 있는 폭을 넘는 줄은 원본처럼 낱말 사이에서 나눈다)
 		let (footer_left, footer_bottom, footer_font, footer_spacing, footer_line_height) = if is_narrow { (10.0, 10.0, 8.0, 0.08 * 8.0, 8.0 * 1.6) } else { (18.0, 16.0, 9.5, 0.16 * 9.5, 18.0) };
 		let footer_maximum_width = canvas_size.x - footer_left - if is_narrow { 10.0 } else { 0.0 };
-		let mut footer_line_count = ui.footer_ids.iter().filter(|footer_id| node_tree[**footer_id].is_visible()).count();
 		if ui.laid_out_footer != (is_narrow, footer_maximum_width) {
-			ui.laid_out_footer = (is_narrow, footer_maximum_width);
-			let mut line_list: Vec<String> = Vec::new();
-			for source in FOOTER_LINES.iter() {
-				let mut measure_text = Text::create_with_text(source, footer_font);
-				measure_text.set_letter_spacing(footer_spacing);
-				line_list.extend(measure_text.wrap_lines_without_graphic(footer_maximum_width).unwrap_or_else(|| vec![source.to_string()]));
-			}
-			line_list.truncate(ui.footer_ids.len());
-			footer_line_count = line_list.len();
-			for (node_index, footer_id) in ui.footer_ids.iter().enumerate() {
-				node_tree[*footer_id].set_visible(node_index < footer_line_count);
-				node_tree[*footer_id].set_content_size(Vector2::create(1200.0, footer_line_height));
-				if let Some(label) = node_tree[*footer_id].get_component_mut::<UILabel>() {
-					label.set_text(line_list.get(node_index).map(String::as_str).unwrap_or(""));
-					label.set_font_size(footer_font);
-					label.set_letter_spacing(footer_spacing);
+			// 줄을 나누고, 줄마다 조각(링크와 그 밖)을 나눠 조각 앞 글의 폭(글자 간격 포함)에 둔다.
+			let mut measure_text = Text::create_with_text("", footer_font);
+			measure_text.set_letter_spacing(footer_spacing);
+			let font_string = measure_text.build_font_string();
+			let measure_width = |text: &str| -> Option<f64> { measure_text_without_graphic(&font_string, text).map(|text_metrics| text_metrics.width + text.chars().count() as f64 * footer_spacing) };
+			let mut is_measured = true;
+			let mut run_list: Vec<(usize, f64, f64, String, Option<&'static str>)> = Vec::new();
+			let mut line_count = 0;
+			for segment_list in FOOTER_LINES.iter() {
+				let source: String = segment_list.iter().map(|segment| segment.0).collect();
+				let mut wrap_text = Text::create_with_text(&source, footer_font);
+				wrap_text.set_letter_spacing(footer_spacing);
+				let line_list = wrap_text.wrap_lines_without_graphic(footer_maximum_width).unwrap_or_else(|| {
+					is_measured = false;
+					vec![source.clone()]
+				});
+				let mut search_offset = 0;
+				for line in line_list.iter() {
+					let line_start = source[search_offset..].find(line.as_str()).map(|offset| offset + search_offset).unwrap_or(search_offset);
+					let line_end = (line_start + line.len()).min(source.len());
+					search_offset = line_end;
+					let mut segment_start = 0;
+					for (segment_text, url) in segment_list.iter() {
+						let segment_end = segment_start + segment_text.len();
+						let run_start = segment_start.max(line_start);
+						let run_end = segment_end.min(line_end);
+						if run_start < run_end {
+							let run_x = measure_width(&source[line_start..run_start]);
+							let run_width = measure_width(&source[run_start..run_end]);
+							is_measured = is_measured && run_x.is_some() && run_width.is_some();
+							run_list.push((line_count, run_x.unwrap_or(0.0), run_width.unwrap_or(0.0), source[run_start..run_end].to_string(), *url));
+						}
+						segment_start = segment_end;
+					}
+					line_count += 1;
 				}
 			}
+			// 글꼴을 아직 못 재면 다음 프레임에 다시 나눈다.
+			if is_measured {
+				ui.laid_out_footer = (is_narrow, footer_maximum_width);
+			}
+			node_tree.destroy_children(ui.footer_id);
+			ui.footer_runs.clear();
+			ui.footer_link_ids.clear();
+			ui.footer_line_count = line_count;
+			for (run_index, (line_index, run_x, run_width, run_text, url)) in run_list.into_iter().enumerate() {
+				let color = if url.is_some() { create_color(242.0, 236.0, 226.0, 0.55) } else { create_color(242.0, 236.0, 226.0, 0.42) };
+				let run_id = create_spaced_label_node(node_tree, ui.footer_id, &format!("footer{}", run_index), Vector2::create(run_width.max(1.0), footer_line_height), &run_text, footer_font, color, TextAlign::Left, footer_spacing);
+				// 링크는 눌러 새 창처럼 연다. (원본 a href target _blank, pointer-events: auto. 단추 틴트는 쓰지 않는다)
+				if let Some(url) = url {
+					let button = node_tree.add_component(run_id, UIButton::new()).expect("button");
+					button.exclude_node_from_tint(run_id);
+					button.set_click_event(Box::new(move |_button: &mut UIButton, _context: &mut ComponentContext| {
+						if let Ok(engine) = Engine::get_engine() {
+							engine.open_url(url);
+						}
+					}));
+					ui.footer_link_ids.push(run_id);
+				}
+				ui.footer_runs.push((run_id, line_index, run_x));
+			}
 		}
-		for (line_index, footer_id) in ui.footer_ids.iter().enumerate().take(footer_line_count) {
-			node_tree[*footer_id].set_local_position(Vector2::create(footer_left, canvas_size.y - footer_bottom - footer_line_height * (footer_line_count - line_index) as f64));
+		for (run_id, line_index, run_x) in ui.footer_runs.iter() {
+			node_tree[*run_id].set_local_position(Vector2::create(footer_left + run_x, canvas_size.y - footer_bottom - footer_line_height * (ui.footer_line_count - line_index) as f64));
 		}
 	}
 
@@ -1398,7 +1572,7 @@ impl OldFaceScene {
 		}
 		let mut panel_id_list = ui.expression_button_ids.clone();
 		panel_id_list.push(ui.options_id);
-		panel_id_list.extend(ui.footer_ids.iter().copied());
+		panel_id_list.push(ui.footer_id);
 		for node_id in panel_id_list {
 			node_tree[node_id].set_local_opacity(panel_progress);
 		}
@@ -1519,27 +1693,34 @@ impl OldFaceScene {
 	}
 
 	//==============================================================================
-	// 고른 표정 단추를 노란 바탕으로. (원본 .expressionButton.active)
+	// 단추 색 옮겨 가기. (원본 CSS: 표정 단추는 올려 두면 :hover, 고르면 .active 로 0.2초, 사이트 단추는 올려 두면 :hover 로 0.3초 ease.
+	// 누르고 있는 동안도 올려 둔 것이다. 단추의 상태는 노드 트리 tick 뒤에 읽는다)
 	//==============================================================================
-	fn refresh_expression_buttons(&mut self) {
+	fn refresh_button_styles(&mut self, delta_seconds: f64) {
 		let active_index = self.active_expression_index;
-		let ui = match &self.ui {
+		let ui = match &mut self.ui {
 			Some(ui) => ui,
 			None => {
 				return;
 			}
 		};
 		let node_tree = self.scene_base.get_node_tree_mut();
-		for (expression_index, fill_id) in ui.expression_fill_ids.iter().enumerate() {
-			let is_active = expression_index == active_index;
-			if let Some(paint) = node_tree[*fill_id].get_component_mut::<Paint>() {
-				paint.set_color(if is_active { create_color(232.0, 201.0, 138.0, 0.95) } else { create_color(30.0, 28.0, 30.0, 0.85) });
-			}
-			let text_id = find_label_child(node_tree, *fill_id).expect("text");
-			if let Some(label) = node_tree[text_id].get_component_mut::<UILabel>() {
-				label.set_text_color(if is_active { create_color(42.0, 32.0, 22.0, 1.0) } else { create_color(242.0, 236.0, 226.0, 0.85) });
-			}
+		let ease = create_bezier_easing(0.25, 0.1, 0.25, 1.0);
+		let is_hovered = |node_tree: &NodeTree, button_id: NodeId| node_tree[button_id].get_component::<UIButton>().map(|button| matches!(button.get_button_state(), ButtonState::Hover | ButtonState::Pressed)).unwrap_or(false);
+		let (normal_style, hover_style, active_style) = (expression_normal_style(), expression_hover_style(), expression_active_style());
+		for expression_index in 0..ui.expression_button_ids.len() {
+			let hover_target = if is_hovered(node_tree, ui.expression_button_ids[expression_index]) { 1.0 } else { 0.0 };
+			let active_target = if expression_index == active_index { 1.0 } else { 0.0 };
+			ui.expression_hover_progress[expression_index] = step_transition(ui.expression_hover_progress[expression_index], hover_target, delta_seconds, BUTTON_TRANSITION_SECONDS);
+			ui.expression_active_progress[expression_index] = step_transition(ui.expression_active_progress[expression_index], active_target, delta_seconds, BUTTON_TRANSITION_SECONDS);
+			let style = normal_style.mix(&hover_style, ease(ui.expression_hover_progress[expression_index])).mix(&active_style, ease(ui.expression_active_progress[expression_index]));
+			apply_pill_style(node_tree, ui.expression_fill_ids[expression_index], &style);
 		}
+		let home_target = if is_hovered(node_tree, ui.home_id) { 1.0 } else { 0.0 };
+		ui.home_hover_progress = step_transition(ui.home_hover_progress, home_target, delta_seconds, HOME_TRANSITION_SECONDS);
+		let home_ratio = ease(ui.home_hover_progress);
+		apply_pill_style(node_tree, ui.home_fill_id, &home_normal_style().mix(&home_hover_style(), home_ratio));
+		node_tree[ui.home_glow_id].set_local_opacity(home_ratio);
 	}
 }
 
@@ -1578,7 +1759,6 @@ impl OldFaceScene {
 			use_fixed_time_step: std::env::var("VANILLA_CAPTURE_PATH").is_ok(),
 			elapsed_time: 0.0,
 			active_expression_index: 0,
-			is_expression_cycle_enabled: true,
 			next_blink_time: 2.5,
 			blink_start_time: -10.0,
 			random: SeededRandom::new(7),
@@ -1940,14 +2120,7 @@ impl OldFaceScene {
 			self.camera_target_distance = (self.camera_target_distance * (1.0 + wheel_delta_y * 0.0012)).clamp(CAMERA_MINIMUM_DISTANCE, CAMERA_MAXIMUM_DISTANCE);
 		}
 		if let Some(selected_index) = selected_index {
-			self.is_expression_cycle_enabled = false;
 			self.change_expression(selected_index);
-		}
-		else if self.is_expression_cycle_enabled {
-			let cycle_index = ((self.elapsed_time / EXPRESSION_CYCLE_SECONDS) as usize) % EXPRESSION_DEFINITIONS.len();
-			if cycle_index != self.active_expression_index {
-				self.change_expression(cycle_index);
-			}
 		}
 	}
 
@@ -1966,6 +2139,7 @@ impl OldFaceScene {
 		let mut button_id_list = ui.expression_button_ids.clone();
 		button_id_list.push(ui.options_id);
 		button_id_list.push(ui.home_id);
+		button_id_list.extend(ui.footer_link_ids.iter().copied());
 		button_id_list.iter().any(|button_id| {
 			let position = node_tree[*button_id].get_local_position();
 			let size = node_tree[*button_id].get_content_size();
@@ -1975,7 +2149,6 @@ impl OldFaceScene {
 
 	fn change_expression(&mut self, expression_index: usize) {
 		self.active_expression_index = expression_index;
-		self.refresh_expression_buttons();
 		if let Some(resources) = &mut self.resources {
 			select_expression(resources, EXPRESSION_DEFINITIONS[expression_index].0);
 		}
@@ -2995,6 +3168,8 @@ impl Scene for OldFaceScene {
 	// 생성. (애셋 바이트 요청, 데스크탑은 그 자리에서 읽힌다)
 	//==============================================================================
 	fn load(&mut self, engine: &Engine) {
+		// 마우스 커서는 엔진이 정한다. (원본 CSS cursor, tick 이 프레임마다 화면 커서를 고르고 단추 위면 손가락)
+		engine.get_pointer_cursor_mut().set_enabled(true);
 		self.create_ui();
 		for (file_name, blob_asset) in self.asset_file_names.iter().zip(self.asset_list.iter_mut()) {
 			blob_asset.load(engine, file_name);
@@ -3044,6 +3219,7 @@ impl Scene for OldFaceScene {
 		self.apply_loading();
 		self.scene_base.get_node_tree_mut().tick(engine, time_delta);
 		self.touch_recognizer.tick_touch(self.scene_base.get_node_tree_mut(), engine);
+		self.refresh_button_styles(time_delta.min(0.1));
 		if self.resources.is_none() {
 			return;
 		}
@@ -3058,6 +3234,10 @@ impl Scene for OldFaceScene {
 		self.statistics.smoothed_frame_seconds = self.statistics.smoothed_frame_seconds * 0.92 + delta_time * 0.08;
 		self.handle_input(engine);
 		self.handle_menu_action();
+		// 마우스 커서. (원본 CSS: 끄는 동안 grabbing, 캔버스는 grab, 옵션 패널과 표정 단추 줄과 메뉴의 단추 아닌 자리는 기본. 단추 위의 손가락은 단추가 알린다)
+		let pointer_position = engine.get_input_manager().get_canvas_native_input_position();
+		let is_over_panel = self.is_pointer_over_panel(pointer_position) || self.is_context_menu_showing();
+		engine.get_pointer_cursor_mut().set_screen_cursor(if self.last_pointer_position.is_some() { "grabbing" } else if is_over_panel { "default" } else { "grab" });
 
 		// 카메라. (목표값 지수 접근)
 		let camera_approach = (delta_time * 5.0).min(1.0);
