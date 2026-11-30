@@ -2,7 +2,7 @@
 # - 손으로만 돌린다(workflow_dispatch). 맥 판은 맥 기계에서 짓는다(맥 러너는 쓰지 않음).
 # - 입력한 태그의 엔진과 원본 vanilla.js 를 받아 데모 여덟을 release 로 짓고, tools/packagedemos.sh 로 자산과 실행 스크립트를 묶어 아티팩트로 올린다.
 # - 묶는 스크립트는 이 워크플로를 돌린 갈래의 것을 쓴다(옛 태그에 스크립트가 없어도 되게).
-# - 리눅스는 rust:1-bullseye 컨테이너(데비안 11, glibc 2.31)에서 짓는다. 최신 우분투 러너에서 지으면 glibc 2.43 을 요구해 우분투 24.04 같은 배포판에서 열리지 않았다(2026-11-30).
+# - 리눅스는 ubuntu:22.04 컨테이너(glibc 2.35)에서 짓는다. 우분투 22.04 이상, 데비안 12 이상에서 열린다. 최신 우분투 러너에서 지으면 glibc 2.43 을 요구해 우분투 24.04 같은 배포판에서 열리지 않았고, 데비안 11 컨테이너는 지원이 끝나 꾸러미 받기가 404 였다(2026-11-30).
 # - 윈도우는 C 런타임을 실행 파일에 넣는다(+crt-static). VC++ 재배포 패키지가 없는 컴퓨터에서도 열리게.
 
 name: 데모 바이너리
@@ -69,16 +69,18 @@ jobs:
   linux:
     name: 데모 linux-x86_64
     runs-on: ubuntu-latest
-    container: rust:1-bullseye
+    container: ubuntu:22.04
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
     steps:
-      - name: 빌드 헤더와 묶기 도구
+      - name: 빌드 헤더, 묶기 도구, 러스트
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev zip
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev zip
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           ldd --version | head -n 1
 
       - name: 묶는 스크립트 받기
