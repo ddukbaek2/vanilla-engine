@@ -79,8 +79,11 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev zip
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          echo "RUSTUP_HOME=/usr/local/rustup" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=/usr/local/cargo" >> "$GITHUB_ENV"
+          echo "/usr/local/cargo/bin" >> "$GITHUB_PATH"
           ldd --version | head -n 1
 
       - name: 묶는 스크립트 받기
