@@ -2597,8 +2597,14 @@ mod tests {
 	use crate::graphics3d::skinnedmodel::SkinnedModel;
 	use std::io::Write;
 
-	/// 예제 애셋 폴더. (이 저장소 옆에 받아 둔 vanilla.js 저장소, 읽기만 한다. 없으면 그 시험은 건너뛴다)
-	const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+	//==============================================================================
+	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
+	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	//==============================================================================
+	fn example_asset_directory() -> std::path::PathBuf {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+	}
 
 	//==============================================================================
 	/// 시험용 노드 레코드. (이름 + 인코딩된 프로퍼티 + 자식)
@@ -2980,7 +2986,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn mannequin_fbx_materials_from_examples() {
-		let mannequin_path = std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("mannequin.fbx");
+		let mannequin_path = example_asset_directory().join("mannequin.fbx");
 		let file_bytes = match std::fs::read(&mannequin_path) {
 			Ok(file_bytes) => {
 				file_bytes
@@ -3017,12 +3023,12 @@ mod tests {
 	#[test]
 	fn load_from_url_uses_engine_assets() {
 		let mut engine_configuration = crate::core::engine::EngineConfiguration::new();
-		engine_configuration.asset_directory_paths = vec![std::path::PathBuf::from(EXAMPLE_ASSET_DIRECTORY)];
+		engine_configuration.asset_directory_paths = vec![example_asset_directory()];
 		let engine = Engine::new(engine_configuration);
 		let missing_load_handle = FbxLoader::load_from_url(&engine, "missing_model.fbx");
 		assert!(missing_load_handle.is_finished());
 		assert_eq!(missing_load_handle.get_scene_data().map(|scene_data_result| scene_data_result.err()), Some(Some(String::from("FbxLoader load failed: missing_model.fbx"))));
-		if !std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("anims").join("walk.fbx").exists() {
+		if !example_asset_directory().join("anims").join("walk.fbx").exists() {
 			eprintln!("walk.fbx 없음, 건너뜀");
 			return;
 		}
@@ -3054,7 +3060,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn walk_fbx_from_examples() {
-		let walk_path = std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("anims").join("walk.fbx");
+		let walk_path = example_asset_directory().join("anims").join("walk.fbx");
 		let file_bytes = match std::fs::read(&walk_path) {
 			Ok(file_bytes) => {
 				file_bytes

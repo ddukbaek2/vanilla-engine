@@ -1915,14 +1915,20 @@ pub fn write_skin_pose(skeleton: &ToonSkeleton, animation_name: &str, time: f64,
 mod pose_adjust_tests {
 	use super::*;
 
-	/// 원본 예제 자산 자리. (fox.glb, 저장소 옆의 vanilla.js)
-	const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+	//==============================================================================
+	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
+	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	//==============================================================================
+	fn example_asset_directory() -> std::path::PathBuf {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+	}
 
 	//==============================================================================
 	/// fox.glb 의 뼈대. (없으면 None)
 	//==============================================================================
 	fn read_fox_skeleton() -> Option<ToonSkeleton> {
-		let glb_bytes = match std::fs::read(std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("fox.glb")) {
+		let glb_bytes = match std::fs::read(example_asset_directory().join("fox.glb")) {
 			Ok(glb_bytes) => {
 				glb_bytes
 			}
