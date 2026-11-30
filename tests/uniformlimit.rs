@@ -4,19 +4,49 @@
 //!   데스크탑은 4096 이라 넘어도 돌지만 안드로이드(갤럭시 Z 폴드3)는 256 에서 링크에 실패한다.
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
-//!   툰 몸 기능 비트를 전부 켠 것(TOON_FEATURE_ALL)과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 바깥선, 그림자 깊이, 선의 판 아홉, 스키닝 렌더러, 피부 렌더러.
+//!   툰 몸 기능 비트를 전부 켠 것(TOON_FEATURE_ALL)과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 바깥선, 그림자 깊이, 선의 판, 툰 효과,
+//!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
+//! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
+//!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
+//!   유니폼 이름이 그 단계 셰이더 소스에 낱말로 나오면 그 단계의 것으로 본다. (원본과 같다)
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 돌린다. GL 컨텍스트를 짓지 못하면 실패한다.
 //! - 실행: cargo test --test uniformlimit
 //==============================================================================
-use vanilla::{ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, ShaderProgram, SkinnedModelRenderer, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, compose_toon_program_sources};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use vanilla::{AmbientOcclusionEffect, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
-/// 센 결과 하나. (정점, 조각 칸, 조각 샘플러 수)
+/// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수)
 struct Count {
+	name: String,
+	is_linked: bool,
 	vertex_rows: f64,
 	fragment_rows: f64,
 	fragment_samplers: i32,
 	has_joint_block: bool,
+}
+
+// 가로챈 함수의 진짜 주소. (glCreateShader, glShaderSource, glAttachShader, glLinkProgram)
+static REAL_CREATE_SHADER: AtomicUsize = AtomicUsize::new(0);
+static REAL_SHADER_SOURCE: AtomicUsize = AtomicUsize::new(0);
+static REAL_ATTACH_SHADER: AtomicUsize = AtomicUsize::new(0);
+static REAL_LINK_PROGRAM: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+	// 셰이더마다 (종류, 소스).
+	static SHADER_TABLE: RefCell<HashMap<u32, (u32, String)>> = RefCell::new(HashMap::new());
+	// 프로그램마다 붙인 셰이더.
+	static ATTACH_TABLE: RefCell<HashMap<u32, Vec<u32>>> = RefCell::new(HashMap::new());
+	// 링크마다 센 결과.
+	static COUNT_LIST: RefCell<Vec<Count>> = const { RefCell::new(Vec::new()) };
+	// 지금 짓는 것의 이름. (실패 글에 넣는다)
+	static PROGRAM_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
+	// 세는 데 쓰는 엔진의 GL 컨텍스트. (가로채지 않은 쪽)
+	static COUNT_GL: Cell<*const GlContext> = const { Cell::new(std::ptr::null()) };
 }
 
 //==============================================================================
@@ -42,45 +72,7 @@ fn read_rows(uniform_type: u32, size: i32) -> f64 {
 }
 
 //==============================================================================
-/// 프로그램의 기본 블록 유니폼을 센다. (이름이 그 단계 소스에 나오면 그 단계의 것으로 본다, 소스를 모르면 둘 다에 센다)
-//==============================================================================
-fn count_program(gl: &GlContext, program: &ShaderProgram, vertex_source: Option<&str>, fragment_source: Option<&str>) -> Count {
-	let native = program.get_program();
-	let mut vertex_rows = 0.0;
-	let mut fragment_rows = 0.0;
-	let mut fragment_samplers = 0;
-	unsafe {
-		let count = gl.get_active_uniforms(native);
-		let indices: Vec<u32> = (0..count).collect();
-		let blocks = if count > 0 { gl.get_active_uniforms_parameter(native, &indices, glow::UNIFORM_BLOCK_INDEX) } else { Vec::new() };
-		for index in 0..count {
-			if blocks[index as usize] != -1 {
-				continue;
-			}
-			let info = gl.get_active_uniform(native, index).unwrap();
-			let base_name = info.name.trim_end_matches("[0]");
-			let rows = read_rows(info.utype, info.size);
-			let in_source = |source: Option<&str>| match source {
-				Some(source) => contains_word(source, base_name),
-				None => true,
-			};
-			if in_source(vertex_source) {
-				vertex_rows += rows;
-			}
-			if in_source(fragment_source) {
-				fragment_rows += rows;
-				if rows == 0.0 {
-					fragment_samplers += info.size;
-				}
-			}
-		}
-		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
-		Count { vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, has_joint_block }
-	}
-}
-
-//==============================================================================
-/// 식별자가 소스에 낱말로 나오는지.
+/// 식별자가 소스에 낱말로 나오는지. (원본의 정규식 \b이름\b 와 같다)
 //==============================================================================
 fn contains_word(source: &str, word: &str) -> bool {
 	let bytes = source.as_bytes();
@@ -97,12 +89,231 @@ fn contains_word(source: &str, word: &str) -> bool {
 	false
 }
 
+//==============================================================================
+/// 링크한 프로그램의 기본 블록 유니폼을 센다. (원본 linkProgram 가로채기와 같은 셈)
+//==============================================================================
+fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_source: &str) -> Count {
+	let native = glow::NativeProgram(NonZeroU32::new(program).expect("프로그램 번호"));
+	let mut vertex_rows = 0.0;
+	let mut fragment_rows = 0.0;
+	let mut fragment_samplers = 0;
+	unsafe {
+		let is_linked = gl.get_program_link_status(native);
+		let count = gl.get_active_uniforms(native);
+		let indices: Vec<u32> = (0..count).collect();
+		let blocks = if count > 0 { gl.get_active_uniforms_parameter(native, &indices, glow::UNIFORM_BLOCK_INDEX) } else { Vec::new() };
+		for index in 0..count {
+			if blocks[index as usize] != -1 {
+				continue;
+			}
+			let info = gl.get_active_uniform(native, index).unwrap();
+			let base_name = info.name.trim_end_matches("[0]");
+			let rows = read_rows(info.utype, info.size);
+			if contains_word(vertex_source, base_name) {
+				vertex_rows += rows;
+			}
+			if contains_word(fragment_source, base_name) {
+				fragment_rows += rows;
+				if rows == 0.0 {
+					fragment_samplers += info.size;
+				}
+			}
+		}
+		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
+		let name = PROGRAM_LABEL.with(|label| label.borrow().clone());
+		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, has_joint_block }
+	}
+}
+
+//==============================================================================
+/// glCreateShader 가로채기. (셰이더 종류를 적는다)
+//==============================================================================
+unsafe extern "system" fn record_create_shader(shader_type: u32) -> u32 {
+	unsafe {
+		let real: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(REAL_CREATE_SHADER.load(Ordering::Relaxed));
+		let shader = real(shader_type);
+		SHADER_TABLE.with(|table| table.borrow_mut().insert(shader, (shader_type, String::new())));
+		shader
+	}
+}
+
+//==============================================================================
+/// glShaderSource 가로채기. (소스를 적는다)
+//==============================================================================
+unsafe extern "system" fn record_shader_source(shader: u32, count: i32, string_list: *const *const c_char, length_list: *const i32) {
+	unsafe {
+		let mut text = String::new();
+		for index in 0..count.max(0) as usize {
+			let pointer = *string_list.add(index);
+			let bytes = if length_list.is_null() || *length_list.add(index) < 0 { CStr::from_ptr(pointer).to_bytes() } else { std::slice::from_raw_parts(pointer as *const u8, *length_list.add(index) as usize) };
+			text.push_str(&String::from_utf8_lossy(bytes));
+		}
+		SHADER_TABLE.with(|table| table.borrow_mut().entry(shader).or_insert((0, String::new())).1 = text);
+		let real: unsafe extern "system" fn(u32, i32, *const *const c_char, *const i32) = std::mem::transmute(REAL_SHADER_SOURCE.load(Ordering::Relaxed));
+		real(shader, count, string_list, length_list);
+	}
+}
+
+//==============================================================================
+/// glAttachShader 가로채기. (프로그램에 붙인 셰이더를 적는다)
+//==============================================================================
+unsafe extern "system" fn record_attach_shader(program: u32, shader: u32) {
+	unsafe {
+		ATTACH_TABLE.with(|table| table.borrow_mut().entry(program).or_default().push(shader));
+		let real: unsafe extern "system" fn(u32, u32) = std::mem::transmute(REAL_ATTACH_SHADER.load(Ordering::Relaxed));
+		real(program, shader);
+	}
+}
+
+//==============================================================================
+/// glLinkProgram 가로채기. (링크한 뒤 바로 센다)
+//==============================================================================
+unsafe extern "system" fn record_link_program(program: u32) {
+	unsafe {
+		let real: unsafe extern "system" fn(u32) = std::mem::transmute(REAL_LINK_PROGRAM.load(Ordering::Relaxed));
+		real(program);
+		let shader_list = ATTACH_TABLE.with(|table| table.borrow_mut().remove(&program).unwrap_or_default());
+		let mut vertex_source = String::new();
+		let mut fragment_source = String::new();
+		for shader in shader_list {
+			if let Some((shader_type, source)) = SHADER_TABLE.with(|table| table.borrow().get(&shader).cloned()) {
+				if shader_type == glow::VERTEX_SHADER {
+					vertex_source = source;
+				}
+				else {
+					fragment_source = source;
+				}
+			}
+		}
+		let gl = &*COUNT_GL.with(|gl| gl.get());
+		let count = count_program(gl, program, &vertex_source, &fragment_source);
+		COUNT_LIST.with(|count_list| count_list.borrow_mut().push(count));
+	}
+}
+
+//==============================================================================
+/// 진짜 GL 함수 주소. (엔진이 지어 현재로 둔 컨텍스트의 것, 맥은 dlsym)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn find_real_function(symbol_name: &CStr) -> *const c_void {
+	extern "C" {
+		fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+	}
+	// RTLD_DEFAULT 는 맥에서 -2.
+	unsafe { dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const c_void }
+}
+
+//==============================================================================
+/// 진짜 GL 함수 주소. (리눅스는 현재 컨텍스트가 EGL 이면 eglGetProcAddress, 아니면 glXGetProcAddressARB, 둘 다 glutin 이 이미 불러 둔 것)
+//==============================================================================
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_real_function(symbol_name: &CStr) -> *const c_void {
+	extern "C" {
+		fn dlopen(file: *const c_char, mode: i32) -> *mut c_void;
+		fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+	}
+	// RTLD_NOW 2 | RTLD_NOLOAD 4. (이미 불러 둔 것만 연다)
+	const OPEN_MODE: i32 = 2 | 4;
+	unsafe {
+		let egl_library = dlopen(b"libEGL.so.1\0".as_ptr() as *const c_char, OPEN_MODE);
+		if !egl_library.is_null() {
+			let get_current_context = dlsym(egl_library, b"eglGetCurrentContext\0".as_ptr() as *const c_char);
+			let get_proc_address = dlsym(egl_library, b"eglGetProcAddress\0".as_ptr() as *const c_char);
+			if !get_current_context.is_null() && !get_proc_address.is_null() {
+				let get_current_context: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(get_current_context);
+				if !get_current_context().is_null() {
+					let get_proc_address: unsafe extern "C" fn(*const c_char) -> *const c_void = std::mem::transmute(get_proc_address);
+					return get_proc_address(symbol_name.as_ptr());
+				}
+			}
+		}
+		for library_name in [b"libGL.so.1\0".as_slice(), b"libGL.so\0".as_slice()] {
+			let glx_library = dlopen(library_name.as_ptr() as *const c_char, OPEN_MODE);
+			if glx_library.is_null() {
+				continue;
+			}
+			let get_proc_address = dlsym(glx_library, b"glXGetProcAddressARB\0".as_ptr() as *const c_char);
+			if !get_proc_address.is_null() {
+				let get_proc_address: unsafe extern "C" fn(*const c_char) -> *const c_void = std::mem::transmute(get_proc_address);
+				return get_proc_address(symbol_name.as_ptr());
+			}
+		}
+		dlsym(std::ptr::null_mut(), symbol_name.as_ptr()) as *const c_void
+	}
+}
+
+//==============================================================================
+/// 진짜 GL 함수 주소. (윈도우는 wglGetProcAddress, 1.1 함수는 opengl32.dll 에서)
+//==============================================================================
+#[cfg(target_os = "windows")]
+fn find_real_function(symbol_name: &CStr) -> *const c_void {
+	#[link(name = "kernel32")]
+	extern "system" {
+		fn LoadLibraryA(file_name: *const c_char) -> *mut c_void;
+		fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *const c_void;
+	}
+	unsafe {
+		let module = LoadLibraryA(b"opengl32.dll\0".as_ptr() as *const c_char);
+		let get_proc_address = GetProcAddress(module, b"wglGetProcAddress\0".as_ptr() as *const c_char);
+		if !get_proc_address.is_null() {
+			let get_proc_address: unsafe extern "system" fn(*const c_char) -> *const c_void = std::mem::transmute(get_proc_address);
+			let address = get_proc_address(symbol_name.as_ptr());
+			// wglGetProcAddress 는 못 찾으면 0, 1, 2, 3, -1 을 준다.
+			if !matches!(address as isize, -1 | 0 | 1 | 2 | 3) {
+				return address;
+			}
+		}
+		GetProcAddress(module, symbol_name.as_ptr())
+	}
+}
+
+//==============================================================================
+/// 가로채는 glow 컨텍스트의 함수 찾기. (넷은 가로채는 함수, 나머지는 진짜)
+//==============================================================================
+fn load_recording_function(symbol_name: &CStr) -> *const c_void {
+	let real = find_real_function(symbol_name);
+	let (slot, record): (&AtomicUsize, *const c_void) = match symbol_name.to_bytes() {
+		b"glCreateShader" => (&REAL_CREATE_SHADER, record_create_shader as *const c_void),
+		b"glShaderSource" => (&REAL_SHADER_SOURCE, record_shader_source as *const c_void),
+		b"glAttachShader" => (&REAL_ATTACH_SHADER, record_attach_shader as *const c_void),
+		b"glLinkProgram" => (&REAL_LINK_PROGRAM, record_link_program as *const c_void),
+		_ => {
+			return real;
+		}
+	};
+	assert!(!real.is_null(), "시험 실패: GL 함수 {:?} 를 찾지 못함", symbol_name);
+	slot.store(real as usize, Ordering::Relaxed);
+	record
+}
+
+//==============================================================================
+/// 이름을 붙이고 짓기.
+//==============================================================================
+fn with_label<T>(label: &str, build: impl FnOnce() -> T) -> T {
+	PROGRAM_LABEL.with(|program_label| *program_label.borrow_mut() = label.to_string());
+	build()
+}
+
+//==============================================================================
+/// 검사 하나. (원본 check 와 같다, 센 수를 올리고 틀리면 실패)
+//==============================================================================
+fn check(check_count: &mut u32, condition: bool, message: String) {
+	*check_count += 1;
+	assert!(condition, "시험 실패: {}", message);
+}
+
 fn main() {
+	let mut check_count = 0u32;
 	let engine = Engine::new(EngineConfiguration::new());
-	let graphic = engine.get_graphic().expect("GL 컨텍스트를 짓지 못함 (화면 서버)");
-	let gl = graphic.get_gl();
-	let mut count_list: Vec<(String, Count)> = Vec::new();
-	let mut toon_count = 0;
+	let graphic = engine.get_graphic();
+	// 원본의 '크롬을 찾음' 검사 자리.
+	check(&mut check_count, graphic.is_some(), String::from("GL 컨텍스트를 짓지 못함 (화면 서버)"));
+	let graphic = graphic.unwrap();
+	let count_gl = graphic.get_gl();
+	COUNT_GL.with(|gl| gl.set(count_gl as *const GlContext));
+	// 같은 GL 컨텍스트(현재)에 가로채는 함수를 끼운 glow 컨텍스트. (GlContext 는 glow::Context 를 repr(transparent) 로 감싼 것)
+	let recording_context = unsafe { glow::Context::from_loader_function_cstr(load_recording_function) };
+	let gl: &GlContext = unsafe { &*(&recording_context as *const glow::Context as *const GlContext) };
 
 	// 툰 몸 기능 비트: 전부 켠 것(TOON_FEATURE_ALL), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠의 조합.
 	let feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"];
@@ -124,52 +335,51 @@ fn main() {
 						pairs.push(("depth", &sources.depth_vertex_shader, &sources.depth_fragment_shader));
 					}
 					for (kind, vertex_source, fragment_source) in pairs {
-						let program = ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("툰 프로그램 링크");
-						count_list.push((format!("툰 {} 재질 {} 꼴 {} 어둠 {} 끈 기능 {:?}", kind, use_material, use_layout, is_ambient_occlusion, disabled_features), count_program(gl, &program, Some(vertex_source), Some(fragment_source))));
-						toon_count += 1;
+						with_label(&format!("툰 {} 재질 {} 꼴 {} 어둠 {} 끈 기능 {:?}", kind, use_material, use_layout, is_ambient_occlusion, disabled_features), || ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("툰 프로그램 링크"));
 					}
 				}
 			}
 		}
 	}
+	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)
+	let _toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));
+	let toon_count = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	// 원본 objectList 와 같은 차례.
+	let _screen_outline = with_label("선의 판", || ToonScreenOutline::new(gl).expect("선의 판"));
+	let _toon_vfx = with_label("툰 효과", || ToonVfx::new(gl, TOON_VFX_DEFAULT_PARTICLE_CAPACITY).expect("툰 효과"));
+	let _shadow_map = with_label("그림자 맵", || ShadowMap::new(gl, 256).expect("그림자 맵"));
+	let _shadow_atlas = with_label("그림자 아틀라스", || ShadowAtlas::new(gl, 256, 128).expect("그림자 아틀라스"));
+	let _skinned_renderer = with_label("스키닝 렌더러", || SkinnedModelRenderer::new(gl, None, None).expect("스키닝 렌더러"));
+	let _human_renderer = with_label("피부 렌더러", || HumanSkinRenderer::new(gl).expect("피부 렌더러"));
+	let _ambient_occlusion = with_label("모서리 어둠 효과", || AmbientOcclusionEffect::new(gl).expect("모서리 어둠 효과"));
+	let _subsurface_scattering = with_label("피부 밑 산란 효과", || SubsurfaceScatteringEffect::new(gl).expect("피부 밑 산란 효과"));
+	let _bloom = with_label("블룸 효과", || BloomEffect::new(gl).expect("블룸 효과"));
+	let _multi_level_bloom = with_label("여러 단 블룸 효과", || MultiLevelBloomEffect::new(gl, 5, true).expect("여러 단 블룸 효과"));
+	let error = unsafe { count_gl.get_error() };
 
-	// 선의 판 아홉 프로그램.
-	for (index, (vertex_source, fragment_source)) in ToonScreenOutline::read_program_sources(ColorSpace::Gamma).iter().enumerate() {
-		let attributes: Vec<(&str, u32)> = if index == 0 { vanilla::TOON_ATTRIBUTE_LOCATIONS.to_vec().into_iter().chain([("instanceLineId", vanilla::TOON_INSTANCE_LINE_ID_LOCATION)]).collect() } else { Vec::new() };
-		let program = ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("선의 판 프로그램 링크");
-		count_list.push((format!("선의 판 {}", index), count_program(gl, &program, Some(vertex_source), Some(fragment_source))));
-	}
-
-	// 렌더러가 짓는 기본 프로그램. (소스를 따로 들지 않아 모든 유니폼을 두 단계에 다 센다)
-	let toon_renderer = ToonRenderer::new(gl).expect("툰 렌더러");
-	count_list.push((String::from("툰 렌더러 몸"), count_program(gl, toon_renderer.get_solid_program(), None, None)));
-	count_list.push((String::from("툰 렌더러 껍데기"), count_program(gl, toon_renderer.get_outline_program(), None, None)));
-	count_list.push((String::from("툰 렌더러 깊이"), count_program(gl, toon_renderer.get_depth_program(), None, None)));
-	let skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스키닝 렌더러");
-	count_list.push((String::from("스키닝 몸"), count_program(gl, &skinned_renderer.get_shader_program(), None, None)));
-	count_list.push((String::from("스키닝 깊이"), count_program(gl, skinned_renderer.get_depth_shader_program(), None, None)));
-	count_list.push((String::from("스키닝 선"), count_program(gl, skinned_renderer.get_wireframe_shader_program(), None, None)));
-	let human_renderer = HumanSkinRenderer::new(gl).expect("피부 렌더러");
-	count_list.push((String::from("피부 몸"), count_program(gl, &human_renderer.get_shader_program(), None, None)));
-	count_list.push((String::from("피부 컷아웃 깊이"), count_program(gl, human_renderer.get_cutout_depth_shader_program(), None, None)));
-	count_list.push((String::from("피부 깊이"), count_program(gl, human_renderer.get_depth_shader_program(), None, None)));
-
-	let mut check_count = 0u32;
+	let count_list = COUNT_LIST.with(|count_list| std::mem::take(&mut *count_list.borrow_mut()));
+	check(&mut check_count, error == glow::NO_ERROR, format!("GL 오류 없음 ({})", error));
+	check(&mut check_count, count_list.len() > 150, format!("센 프로그램 수 ({})", count_list.len()));
+	check(&mut check_count, toon_count > 100, format!("툰 몸 기능 변형을 센 수 ({})", toon_count));
 	let mut joint_program_count = 0;
 	let mut worst_vertex = 0.0f64;
 	let mut worst_fragment = 0.0f64;
 	let mut worst_samplers = 0;
-	for (name, count) in &count_list {
-		check_count += 3;
-		assert!(count.vertex_rows <= 256.0, "시험 실패: {} 정점 유니폼 {} 칸이 WebGL2 최솟값 256 칸 안", name, count.vertex_rows);
-		assert!(count.fragment_rows <= 224.0, "시험 실패: {} 조각 유니폼 {} 칸이 WebGL2 최솟값 224 칸 안", name, count.fragment_rows);
-		assert!(count.fragment_samplers <= 16, "시험 실패: {} 조각 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안", name, count.fragment_samplers);
-		worst_samplers = worst_samplers.max(count.fragment_samplers);
+	for count in &count_list {
+		check(&mut check_count, count.is_linked, format!("{} 링크됨", count.name));
 		worst_vertex = worst_vertex.max(count.vertex_rows);
 		worst_fragment = worst_fragment.max(count.fragment_rows);
 		joint_program_count += if count.has_joint_block { 1 } else { 0 };
+		check(&mut check_count, count.vertex_rows <= 256.0, format!("{} 정점 유니폼 {} 칸이 WebGL2 최솟값 256 칸 안", count.name, count.vertex_rows));
+		check(&mut check_count, count.fragment_rows <= 224.0, format!("{} 조각 유니폼 {} 칸이 WebGL2 최솟값 224 칸 안", count.name, count.fragment_rows));
+		worst_samplers = worst_samplers.max(count.fragment_samplers);
+		check(&mut check_count, count.fragment_samplers <= 16, format!("{} 조각 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안", count.name, count.fragment_samplers));
 	}
-	assert!(toon_count > 100, "시험 실패: 툰 몸 기능 변형을 센 수 ({})", toon_count);
-	assert!(joint_program_count >= 40, "시험 실패: 뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count);
+	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
+	if std::env::var("VANILLA_UNIFORM_LIMIT_DETAIL").is_ok_and(|value| value == "1") {
+		for count in &count_list {
+			println!("{} 정점 {} 조각 {} 샘플러 {}", count.name, count.vertex_rows, count.fragment_rows, count.fragment_samplers);
+		}
+	}
 	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, check_count);
 }
