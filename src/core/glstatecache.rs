@@ -857,8 +857,8 @@ thread_local! {
 	static TEXTURE_CALL_COUNT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
-/// 지금까지 부른 active_texture 와 bind_texture 수. (시험용)
-#[cfg(test)]
+/// 지금까지 부른 active_texture 와 bind_texture 수. (시험용, 읽는 시험은 맥 CGL 컨텍스트로 도는 맥 전용이다)
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn read_texture_call_count() -> (u32, u32) {
 	TEXTURE_CALL_COUNT.with(|count| count.get())
 }
@@ -1338,8 +1338,8 @@ pub(crate) fn is_check_enabled() -> bool {
 	})
 }
 
-/// 검사 모드 켜고 끄기. (시험이 환경 변수 없이 켤 때, 기록도 비운다)
-#[cfg(test)]
+/// 검사 모드 켜고 끄기. (시험이 환경 변수 없이 켤 때, 기록도 비운다. 부르는 시험은 맥 CGL 컨텍스트로 도는 맥 전용이다)
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn set_check_enabled(is_enabled: bool) {
 	STATE_CHECK.with(|state_check| {
 		let mut state_check = state_check.borrow_mut();
@@ -1534,8 +1534,8 @@ thread_local! {
 	static DRAW_RECORD: std::cell::RefCell<(u32, Vec<i32>)> = const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
-/// 지금까지 센 그리기를 읽고 비운다. (시험용, 보통 그리기 수와 인스턴스 그리기의 인스턴스 수 목록)
-#[cfg(test)]
+/// 지금까지 센 그리기를 읽고 비운다. (시험용, 보통 그리기 수와 인스턴스 그리기의 인스턴스 수 목록. 읽는 시험은 맥 CGL 컨텍스트로 도는 맥 전용이다)
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn take_draw_record() -> (u32, Vec<i32>) {
 	DRAW_RECORD.with(|record| std::mem::take(&mut *record.borrow_mut()))
 }

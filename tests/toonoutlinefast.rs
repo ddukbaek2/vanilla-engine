@@ -79,7 +79,6 @@ struct RoomScene {
 	robot_mesh: ToonMesh,
 	view_matrix: Matrix4,
 	perspective_matrix: Matrix4,
-	orthographic_matrix: Matrix4,
 }
 
 //==============================================================================
@@ -107,9 +106,7 @@ fn create_room_scene(gl: &GlContext, renderer: &mut ToonRenderer) -> RoomScene {
 	let view_matrix = Matrix4::create_look_at(Vector3::create(3.2, 3.0, 4.2), Vector3::create(-0.2, 0.3, -0.4), Vector3::create(0.0, 1.0, 0.0));
 	let aspect_ratio = WIDTH as f64 / HEIGHT as f64;
 	let perspective_matrix = Matrix4::create_perspective(0.75, aspect_ratio, 0.1, 40.0);
-	let orthographic_height = 2.6;
-	let orthographic_matrix = Matrix4::create_orthographic(-orthographic_height * aspect_ratio, orthographic_height * aspect_ratio, -orthographic_height, orthographic_height, 0.1, 40.0);
-	RoomScene { floor_mesh, wall_mesh, crate_mesh, robot_mesh, view_matrix, perspective_matrix, orthographic_matrix }
+	RoomScene { floor_mesh, wall_mesh, crate_mesh, robot_mesh, view_matrix, perspective_matrix }
 }
 
 //==============================================================================
@@ -261,6 +258,13 @@ fn main() {
 		let full_count = count_different(&result_table[full], &base_pixels) as f64;
 		let scaled_count = count_different(&result_table[scaled], &base_pixels) as f64;
 		check(&mut check_count, scaled_count > full_count * 0.6 && scaled_count < full_count * 3.0, &format!("{} 의 선 화소가 {} 의 0.6 ~ 3 배 ({} 대 {})", scaled, full, scaled_count, full_count));
+	}
+	// 찍기 판 치우기. (toonambientocclusion 시험과 같게)
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+		gl.delete_framebuffer(target.framebuffer);
+		gl.delete_renderbuffer(target.depth_renderbuffer);
+		gl.delete_texture(target.color_texture);
 	}
 	println!("시험 통과 ({} 검사)", check_count);
 }
