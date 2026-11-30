@@ -1,0 +1,74 @@
+# 판(릴리스)에 붙일 테크 데모 바이너리를 윈도우와 리눅스에서 짓는다.
+# - 손으로만 돌린다(workflow_dispatch). 맥 판은 맥 기계에서 짓는다(맥 러너는 쓰지 않음).
+# - 입력한 태그의 엔진과 원본 vanilla.js 를 받아 데모 여덟을 release 로 짓고, tools/packagedemos.sh 로 자산과 실행 스크립트를 묶어 아티팩트로 올린다.
+# - 묶는 스크립트는 이 워크플로를 돌린 갈래의 것을 쓴다(옛 태그에 스크립트가 없어도 되게).
+
+name: 데모 바이너리
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 엔진과 원본의 태그 (예 v0.4.0)
+        required: true
+        default: v0.4.0
+
+jobs:
+  demos:
+    name: 데모 ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: linux-x86_64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 묶는 스크립트 받기
+        uses: actions/checkout@v7
+        with:
+          path: workflow
+
+      - name: 엔진 받기 (태그)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          path: vanilla-engine
+
+      - name: 원본 vanilla.js 받기 (태그, 예제 자산)
+        uses: actions/checkout@v7
+        with:
+          repository: ddukbaek2/vanilla.js
+          ref: ${{ inputs.tag }}
+          path: vanilla.js
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 리눅스 빌드 헤더
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+
+      - name: 데모 빌드
+        working-directory: vanilla-engine
+        run: cargo build --release --example toonshading --example oldface --example ancientmountain --example neonhorizon --example uishowcase --example particleeffects --example timelineshowcase --example spriteeffects
+
+      - name: 묶기
+        run: |
+          version="${{ inputs.tag }}"
+          bash workflow/tools/packagedemos.sh "${version#v}" ${{ matrix.platform }} vanilla-engine/target/release/examples vanilla-engine vanilla.js out
+
+      - name: 아티팩트 올리기
+        uses: actions/upload-artifact@v7
+        with:
+          name: demos-${{ matrix.platform }}
+          path: out/*.zip
+          if-no-files-found: error
