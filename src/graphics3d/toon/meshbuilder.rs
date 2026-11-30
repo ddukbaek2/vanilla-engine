@@ -1139,6 +1139,61 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
+	/// 받은 모형의 몸으로 꼭짓점마다 굵기가 다른 바깥선 껍데기 짓기. (원본 addTriangleShell 의 widthScales 인자, add_triangle_shell 과 같은 셈에 점마다 미는 길이를 곱한다)
+	/// - width_scales 를 주면 점마다 미는 길이에 곱한다. (꼭짓점마다 바깥선 굵기, lilToon 의 꼭짓점 색 A 를 굵기로 쓰는 것, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선)
+	///   짓기 때 곱하니 셰이더 비용이 없다. 같은 자리의 점(이음매)에 다른 배를 주면 그 자리에서 껍데기가 갈라진다. GLB 는 ToonOutlineOptions 의 outline_width_from_vertex_color 로 COLOR_0 의 알파를 넘긴다.
+	/// - width_scales 가 None 이면 add_triangle_shell 과 같다. 배가 모자란 뒤쪽 점은 1 이다.
+	///
+	/// # 인자
+	/// - `positions`: 몸의 꼭짓점마다 [x, y, z].
+	/// - `normals`: 몸의 꼭짓점마다 [x, y, z] 노멀.
+	/// - `indices`: 삼각형마다 꼭짓점 번호 셋.
+	/// - `matrix`: 꼭짓점에 곱할 행렬.
+	/// - `outline_width`: 껍데기 굵기. (행렬을 곱한 뒤의 길이)
+	/// - `joints`: 꼭짓점마다 뼈대 번호 넷. (없으면 None)
+	/// - `weights`: 꼭짓점마다 무게 넷. (없으면 None)
+	/// - `width_scales`: 꼭짓점마다 굵기 배 하나. (없으면 None, 모두 1)
+	///
+	/// # 예제
+	/// 꼭짓점마다 굵기 배를 주어 위로 갈수록 가는 껍데기 짓기
+	/// ```rust
+	/// use vanilla::{create_faceted_chunk_geometry, Matrix4, MeshBuilder};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let body = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1], [1.0, 0.8, 1.0]);
+	/// let mut width_scales = Vec::new();
+	/// for point_index in (1..body.positions.len()).step_by(3) {
+	/// 	width_scales.push((0.5 - body.positions[point_index]).clamp(0.0, 1.0));
+	/// }
+	/// builder.add_triangles(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), [0.6, 0.55, 0.5], 0.0, false, None, None);
+	/// builder.add_triangle_shell_with_width_scales(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), 0.03, None, None, Some(&width_scales));
+	/// assert_eq!(builder.read_arrays().outline_vertex_data.len(), body.positions.len());
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn add_triangle_shell_with_width_scales(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, outline_width: f64, joints: Option<&[f64]>, weights: Option<&[f64]>, width_scales: Option<&[f64]>) {
+		let Some(width_scales) = width_scales else {
+			self.add_triangle_shell(positions, normals, indices, matrix, outline_width, joints, weights);
+			return;
+		};
+		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
+		let mut offsets = MeshBuilder::read_outline_offsets(&world_positions, &world_normals, outline_width);
+		for point_index in (0..offsets.len()).step_by(3) {
+			let width_scale = width_scales.get(point_index / 3).copied().unwrap_or(1.0);
+			offsets[point_index] *= width_scale;
+			offsets[point_index + 1] *= width_scale;
+			offsets[point_index + 2] *= width_scale;
+		}
+		let start_index = self.get_outline_point_count();
+		for point_index in (0..world_positions.len()).step_by(3) {
+			self.outline_positions.extend_from_slice(&[world_positions[point_index] + offsets[point_index], world_positions[point_index + 1] + offsets[point_index + 1], world_positions[point_index + 2] + offsets[point_index + 2]]);
+			self.outline_base_positions.extend_from_slice(&world_positions[point_index..point_index + 3]);
+		}
+		MeshBuilder::push_shell_triangles(&mut self.outline_indices, indices, None, start_index, &world_positions, &offsets);
+		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3);
+	}
+
+	//==============================================================================
 	/// 바깥선 껍데기의 점과 삼각형 담기.
 	//==============================================================================
 	fn push_outline_shell(&mut self, world_positions: &[f64], world_normals: &[f64], indices: &[u32], flips: Option<&[bool]>, outline_width: f64) {

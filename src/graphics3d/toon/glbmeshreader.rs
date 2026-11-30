@@ -9,6 +9,7 @@
 //!   - 그림은 read_glb_images 로 읽고 decode_glb_image 로 풀어 ToonRenderer::create_texture 에 넘긴다.
 //!   - 재질 extras 의 outline 은 바깥선 껍데기(뒷면만 그림), basic 은 빛을 받지 않는 부품이다.
 //!     바깥선 설정을 주면 그 껍데기는 담지 않고, ".outline" 짝이 있는 노드의 몸으로 점마다 같은 굵기의 껍데기를 새로 짓는다.
+//!     바깥선 설정의 outline_width_from_vertex_color 가 참이면 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선, 셰이더 비용 0)
 //!   - 뼈대(skin)가 있으면 본 노드와 그 거꾸로 묶는 행렬, 움직임(animations)과 그 extras 를 함께 읽는다. 자세는 write_skin_pose 가 셈한다.
 //!     섞은 자세를 스킨 행렬로 짓기 전에 뼈마다 고치려면 pose_adjust 에 고리(ToonPoseAdjust::Hook)나 고침 표(ToonPoseAdjust::Bones, adjust_bones, BoneModifier)를 준다.
 //!   - 부품을 따로 숨기거나 칠하는 모형은 read_glb_node_arrays 로 노드마다 따로 읽는다. (노드 extras 와 비치는 정도를 함께)
@@ -55,6 +56,8 @@ const UNSUPPORTED_EXTENSION_MESSAGES: [(&str, &str); 2] = [
 /// - part_widths: 부품(노드 이름)마다 따로 준 굵기. added_parts: ".outline" 짝이 없어도 껍데기를 지을 부품.
 /// - inner_parts: inner_width 가 0 보다 크면 그 굵기의 껍데기를 하나 더 지어 바깥선 껍데기 끝에 담고 그 자리를 inner_outline_ranges 로 돌려준다.
 ///   inner_parts 와 그 위에 얹힌 inner_over_parts 의 몸이 든 자리는 inner_body_ranges 로 돌려준다. (유리 같은 부위를 둘레의 가는 선과 함께 한 번 더 그릴 때)
+/// - outline_width_from_vertex_color (기본 false) 가 참이면 새로 짓는 껍데기(안쪽 껍데기도)의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (알파 0 은 선 없음, 1 은 width 그대로, COLOR_0 이 없거나 RGB 뿐이면 그대로)
+///   lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선 굵기와 같은 뜻이다. 짓기 때 곱하니 셰이더 비용이 없다. GLB 에 미리 그린 껍데기(재질 extras.outline)는 이미 부풀린 것이라 그대로 둔다.
 ///
 /// # 예제
 /// 부품 하나만 가늘게, 짝이 없는 부품에도 바깥선 껍데기 짓기
@@ -87,6 +90,8 @@ pub struct ToonOutlineOptions {
 	pub inner_over_parts: Vec<String>,
 	/// 안쪽 껍데기 굵기. (0 이면 짓지 않는다)
 	pub inner_width: f64,
+	/// 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱할지. (기본 false, 원본 outlineWidthFromVertexColor, COLOR_0 이 없거나 RGB 뿐이면 그대로)
+	pub outline_width_from_vertex_color: bool,
 }
 
 //==============================================================================
@@ -1108,11 +1113,13 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 //==============================================================================
 /// 노드의 몸으로 바깥선 껍데기 짓기. (색마다 나뉜 프리미티브를 이어 붙여 한 번에 넘긴다, 바깥선 재질은 빼고 노멀이 없는 것은 평평한 노멀로)
 /// - outline_width 는 모형 좌표의 굵기다. 정수 위치 뼈대 메시는 read_skin_bind_scale 로 나눠 메시 좌표로 바꾼다.
+/// - is_width_from_vertex_color 면 꼭짓점마다 COLOR_0 의 알파를 굵기 배로 넘긴다. (VEC3 이거나 COLOR_0 이 없는 프리미티브의 꼭짓점은 1, 정수 색은 glTF 명세대로 정규화로 읽음)
 //==============================================================================
-fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64) -> Result<(), String> {
+fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64, is_width_from_vertex_color: bool) -> Result<(), String> {
 	let mut positions = Vec::new();
 	let mut normals = Vec::new();
 	let mut indices = Vec::new();
+	let mut width_scales = Vec::new();
 	let is_skinned = !node["skin"].is_null();
 	let mut joints = Vec::new();
 	let mut weights = Vec::new();
@@ -1145,7 +1152,11 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		let primitive_indices = read_indices(chunks, primitive, primitive_positions.len() / 3)?;
 		let primitive_joints = if is_skinned { Some(read_accessor(chunks, attributes["JOINTS_0"].as_u64().unwrap_or(0) as usize)?) } else { None };
 		let primitive_weights = if is_skinned { Some(read_weight_accessor(chunks, attributes["WEIGHTS_0"].as_u64().unwrap_or(0) as usize)?) } else { None };
+		let mut primitive_width_scales = if is_width_from_vertex_color { Some(read_vertex_color_alphas(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), primitive_positions.len() / 3)?) } else { None };
 		// 노멀이 없으면 몸과 같이 평평한 노멀로 짓는다. (껍데기는 같은 자리 점을 함께 밀어 이어진다)
+		if primitive_normals.is_none() {
+			primitive_width_scales = primitive_width_scales.map(|alphas| unweld_attribute(&alphas, &primitive_indices, 1));
+		}
 		let (primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, _, _) = match primitive_normals {
 			Some(primitive_normals) => {
 				(primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, None, None)
@@ -1156,6 +1167,9 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		};
 		positions.extend_from_slice(&primitive_positions);
 		normals.extend_from_slice(&primitive_normals);
+		if let Some(primitive_width_scales) = primitive_width_scales {
+			width_scales.extend(primitive_width_scales);
+		}
 		indices.extend(primitive_indices.iter().map(|index| start_index + index));
 		if let (Some(primitive_joints), Some(primitive_weights)) = (primitive_joints, primitive_weights) {
 			joints.extend(primitive_joints);
@@ -1167,15 +1181,38 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	}
 	let identity_matrix = Matrix4::default();
 	let part_matrix = if is_skinned { &identity_matrix } else { matrix };
+	let width_scales = if is_width_from_vertex_color { Some(width_scales.as_slice()) } else { None };
 	if is_skinned {
 		// 정수 위치 뼈대 메시는 메시 좌표가 양자화 칸이라, 굵기를 쉬는 자세의 모형 좌표로 맞춘다. (실수 위치는 메시 좌표 그대로)
 		let shell_width = if has_integer_positions { outline_width / read_skin_bind_scale(chunks, &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize])? } else { outline_width };
-		builder.add_triangle_shell(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights));
+		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales);
 	}
 	else {
-		builder.add_triangle_shell(&positions, &normals, &indices, part_matrix, outline_width, None, None);
+		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, outline_width, None, None, width_scales);
 	}
 	Ok(())
+}
+
+//==============================================================================
+/// 꼭짓점 색 COLOR_0 의 알파. (꼭짓점마다 하나, VEC3 이거나 COLOR_0 이 없으면 모두 1, 정수 색은 glTF 명세대로 늘 정규화로 읽음, 원본 readVertexColorAlphas)
+/// - 알파는 32비트 실수로 둔다. (원본의 Float32Array 와 같은 값)
+//==============================================================================
+fn read_vertex_color_alphas(chunks: &GlbChunks, accessor_index: Option<usize>, vertex_count: usize) -> Result<Vec<f64>, String> {
+	let mut alphas = vec![1.0; vertex_count];
+	let Some(accessor_index) = accessor_index else {
+		return Ok(alphas);
+	};
+	if chunks.json["accessors"][accessor_index]["type"].as_str() != Some("VEC4") {
+		return Ok(alphas);
+	}
+	let colors = read_float_accessor(chunks, accessor_index, true)?;
+	for (vertex_index, alpha) in alphas.iter_mut().enumerate() {
+		if vertex_index * 4 + 3 >= colors.len() {
+			break;
+		}
+		*alpha = (colors[vertex_index * 4 + 3] as f32) as f64;
+	}
+	Ok(alphas)
 }
 
 //==============================================================================
@@ -1365,7 +1402,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 			return Ok(());
 		}
 		if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, options) {
-			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width)?;
+			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color)?;
 		}
 		let node_name = read_node_name(part_node);
 		if options.inner_parts.contains(&node_name) {
@@ -1382,7 +1419,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 	if options.inner_width > 0.0 {
 		for (inner_node, inner_matrix) in inner_nodes.iter() {
 			let inner_start = builder.get_outline_index_count();
-			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width)?;
+			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width, options.outline_width_from_vertex_color)?;
 			let inner_count = builder.get_outline_index_count() - inner_start;
 			if inner_count > 0 {
 				inner_outline_ranges.push((inner_start, inner_count));
@@ -1403,7 +1440,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 ///
 /// # 인자
 /// - `bytes`: GLB 파일 전체.
-/// - `outline_options`: read_glb_arrays 와 같음.
+/// - `outline_options`: read_glb_arrays 와 같음. (outline_width_from_vertex_color 도 같다)
 /// - `color_space`: read_glb_arrays 와 같음. (None 이면 엔진의 색 공간)
 ///
 /// # 돌려줌
@@ -1435,7 +1472,7 @@ pub fn read_glb_node_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOp
 		}
 		if let Some(outline_options) = outline_options {
 			if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, outline_options) {
-				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width)?;
+				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color)?;
 			}
 		}
 		Ok(())

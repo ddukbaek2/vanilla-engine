@@ -58,6 +58,11 @@ harness = false
 name = "toonfxaa"
 harness = false
 
+# 툰 밝기 바닥과 마스크 텍스처 찍기 시험. (원본 tests/graphics3d/toonsurfacechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsurface"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"
