@@ -4,6 +4,7 @@
 
 ## 새 기능과 바뀐 것
 
+- 옮기는 법: 0.4.1 에서 ToonDrawOptions(노멀 맵, 상자 투영, 밝기 바닥, 마스크, 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트)와 ToonPartOptions(구면 노멀 굽기)에 공개 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 `..Default::default()` 로 나머지를 채운다(엔진 예제와 문서는 이미 이 꼴, 원본은 꼴 객체라 해당 없음).
 - 툰 노멀 맵(원본 7059cb8 과 같게, 셰이더 글도 같음, 정석: 유니티 툰 셰이더와 언리얼 툰, glTF normalTexture 처럼 접선 공간 노멀 맵을 받음): ToonDrawOptions 에 normal_texture(접선 공간 노멀 맵, RGB = 노멀 x 0.5 + 0.5, create_texture 의 ToonTextureOptions::is_color_data 를 false 로 지음)와 normal_scale(기본 1, 맵 노멀의 xy 배, glTF normalTexture.scale 과 같은 셈)을 더했다. 접선 틀은 화면 미분으로 셈해 모형에 접선 어트리뷰트가 없어도 된다(Mikkelsen, Bump Mapping Unparametrized Surfaces on the GPU). 노멀 맵을 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
 - 툰 상자 투영(원본 7059cb8 과 같게, 정석: 유니티 Triplanar, 언리얼 WorldAlignedTexture 와 같은 뜻, 면마다 한 축): ToonDrawOptions 에 box_projection_scale(기본 0 이면 끔)을 더했다. 주면 바탕색과 노멀 맵을 모형 좌표의 상자 투영(면 노멀이 가장 큰 축의 나머지 두 좌표 x 값)으로 읽어 UV 없는 모형에도 무늬를 입힌다. 세 축이 비기는 45 도 면은 x, y, z 차례로 골라 화소마다 축이 갈려 지글거리지 않는다.
 - 툰 후처리 FXAA 와 대비 적응 샤픈(원본 b2bf1a9 와 같게, 셰이더 글도 같음, 정석: 유니티 URP 카메라의 Fast Approximate Anti-aliasing (FXAA), AMD FidelityFX CAS 와 같은 뜻의 샤픈): ToonPostProcess::set_fxaa(is_fxaa_enabled, sharpen_strength), is_fxaa_enabled(), get_sharpen_strength() 를 더했다. 켜면 합성(톤매핑, 색 조절)을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 셰이더는 원본 FXAA_FRAGMENT_SHADER 와 글자까지 같다(휘도 대비로 끝 방향을 찾아 두 번 섞고, 샤픈 세기가 0 보다 크면 이웃 넷의 대비에 맞춰 날을 세움). MSAA 와 함께 써도 되고, MSAA 를 못 쓰거나 끈 기기에서 계단을 줄인다. 처음은 꺼짐이고 끄면 화면과 비용이 그대로다(시험 tests/toonfxaa.rs, 원본 tests/graphics3d/toonfxaachrome.test.mjs 와 같은 장면, 같은 검사).
