@@ -186,7 +186,11 @@ const UV_LOCATION: u32 = 12;
 
 const MATERIAL_BLOCK_NAME: &str = "ToonDrawMaterial"; // 재질 블록. (몸 프로그램의 재질 값 열아홉을 std140 으로, 유니티 SRP Batcher 의 UnityPerMaterial 꼴)
 const MATERIAL_BLOCK_BINDING: u32 = 0;
-const MATERIAL_BLOCK_FLOAT_COUNT: usize = 76;
+/// 재질 블록의 vec4 칸 수. (원본 MATERIAL_BLOCK_ROW_COUNT)
+/// - 블록을 늘릴 때는 셰이더 블록 끝(hairHighlightSettings 뒤)에 vec4 칸을 더하고 이 값을 그만큼 올린 뒤 write_material_block_values 에 그 칸을 쓴다.
+///   (std140 에서 vec4 는 채움이 없어 float 자리가 칸 x 4 그대로다, 빈 칸 47 과 75 는 다음 판을 위해 비워 둔다, 시험은 크기를 링크한 프로그램에서 읽는다)
+const MATERIAL_BLOCK_ROW_COUNT: usize = 19;
+pub(crate) const MATERIAL_BLOCK_FLOAT_COUNT: usize = MATERIAL_BLOCK_ROW_COUNT * 4;
 const OUTLINE_BLOCK_NAME: &str = "ToonDrawOutline"; // 바깥선 껍데기의 값 여섯. (vec4, vec3 + float, float 셋 = 12)
 const OUTLINE_BLOCK_BINDING: u32 = 1;
 const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;

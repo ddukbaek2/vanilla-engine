@@ -4,7 +4,7 @@
 //! - 화면 해시는 TOON_BATCH_HASH 가 있으면 줄마다 `해시 이름 값` 으로 찍는다. (고치기 전 코드와 견주기)
 //==============================================================================
 use super::toondrawqueue::{ToonDrawQueue, ToonDrawStage};
-use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, UPLOAD_COUNTS};
+use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, MATERIAL_BLOCK_FLOAT_COUNT, UPLOAD_COUNTS};
 use super::toonscreenoutline::ToonScreenOutline;
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
@@ -185,6 +185,7 @@ unsafe fn glow_context_error(glow_context: &glow::Context) -> u32 {
 
 //==============================================================================
 /// 재질 블록: 값이 같으면 같은 블록, 한도(1024)에서 오래 안 쓴 하나를 내보내고 그 버퍼에 쓴다, 내보낸 뒤에도 화면이 같다.
+/// - 재질 블록의 크기는 링크한 몸 프로그램에서 읽는다. (원본 toondrawbatchchrome 의 UNIFORM_BLOCK_DATA_SIZE, 뒤 기능이 블록 칸을 더해도 시험을 고치지 않는다, 프레임 블록 ToonFrame 과 크기가 달라야 한다)
 //==============================================================================
 #[test]
 fn material_block_shares_values_and_evicts() {
@@ -195,6 +196,17 @@ fn material_block_shares_values_and_evicts() {
 	let gl: &GlContext = GlContext::from_context(&glow_context);
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let solid_program = renderer.get_solid_program().get_program();
+	let read_block_byte_length = |name: &str| -> i32 {
+		unsafe {
+			let block_index = gl.get_uniform_block_index(solid_program, name).expect("몸 프로그램의 블록");
+			gl.get_active_uniform_block_parameter_i32(solid_program, block_index, glow::UNIFORM_BLOCK_DATA_SIZE)
+		}
+	};
+	let material_block_byte_length = read_block_byte_length("ToonDrawMaterial");
+	let frame_block_byte_length = read_block_byte_length("ToonFrame");
+	assert!(material_block_byte_length > 0 && material_block_byte_length % 16 == 0 && material_block_byte_length != frame_block_byte_length, "재질 블록 크기를 프로그램에서 읽음 ({} 바이트, 프레임 블록 {} 바이트와 다름)", material_block_byte_length, frame_block_byte_length);
+	assert_eq!(material_block_byte_length as usize, MATERIAL_BLOCK_FLOAT_COUNT * 4, "올리는 재질 블록 크기가 셰이더 블록과 같음");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.6, 1.6, 1.6), "#c08060");
 	let camera = create_camera();
 	let red = ToonDrawOptions { tint_color: [1.0, 0.2, 0.2, 1.0], tint_amount: Some(0.8), ..ToonDrawOptions::default() };
