@@ -455,7 +455,7 @@ fn instance_layout_shader_sources_match_original() {
 }
 
 //==============================================================================
-/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
+/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
 //==============================================================================
 #[test]
 fn solid_fragment_shader_sources_match_original() {
@@ -478,6 +478,8 @@ fn solid_fragment_shader_sources_match_original() {
 	assert_eq!(sources.solid_fragment_shader, read_field("solidfragment"), "몸 조각 셰이더 글");
 	let reduced_sources = crate::compose_toon_program_sources(None, None, true, ColorSpace::Linear, &["shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"], false);
 	assert_eq!(reduced_sources.solid_fragment_shader, read_field("solidfragmentreduced"), "갈래를 지운 몸 조각 셰이더 글");
+	let point_reduced_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["pointSpot", "pointDecay", "pointRange"], false);
+	assert_eq!(point_reduced_sources.solid_fragment_shader, read_field("solidfragmentpoint"), "점광 갈래를 지운 몸 조각 셰이더 글");
 }
 
 //==============================================================================

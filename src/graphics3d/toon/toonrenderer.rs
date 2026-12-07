@@ -551,14 +551,29 @@ macro_rules! solid_feature_chunk {
 #else
 #define TOON_USES_HAIR_SHIFT_TEXTURE (hairHighlightSettings.z > 0.5)
 #endif
+#ifdef TOON_NO_POINT_SPOT
+#define TOON_USES_POINT_SPOT false
+#else
+#define TOON_USES_POINT_SPOT (spot.w > 0.5)
+#endif
+#ifdef TOON_NO_POINT_DECAY
+#define TOON_USES_POINT_DECAY false
+#else
+#define TOON_USES_POINT_DECAY (shape.x > 0.0)
+#endif
+#ifdef TOON_NO_POINT_RANGE
+#define TOON_USES_POINT_RANGE false
+#else
+#define TOON_USES_POINT_RANGE (lightRange > 0.0)
+#endif
 "
 	};
 }
 
 /// 몸 조각 셰이더의 기능 갈래 이름. (원본 TOON_FEATURE_DEFINE_LIST, 순서가 기능 비트 자리다)
-const TOON_FEATURE_DEFINE_LIST: [&str; 18] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"];
+const TOON_FEATURE_DEFINE_LIST: [&str; 21] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
-const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 18] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE")];
+const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 21] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE")];
 const TOON_FEATURE_BASE_TEXTURE: u32 = 1;
 const TOON_FEATURE_EMISSIVE_TEXTURE: u32 = 2;
 const TOON_FEATURE_DECAL_TEXTURE: u32 = 4;
@@ -577,10 +592,15 @@ const TOON_FEATURE_SHADE_COLOR_TEXTURE: u32 = 16384;
 const TOON_FEATURE_FACE_SHADOW_TEXTURE: u32 = 32768;
 const TOON_FEATURE_HAIR_HIGHLIGHT: u32 = 65536;
 const TOON_FEATURE_HAIR_SHIFT_TEXTURE: u32 = 131072;
-/// 모든 갈래를 쓰는 비트. (기본 몸 프로그램)
+const TOON_FEATURE_POINT_SPOT: u32 = 262144;
+const TOON_FEATURE_POINT_DECAY: u32 = 524288;
+const TOON_FEATURE_POINT_RANGE: u32 = 1048576;
+/// 점광 갈래 비트 셋. (스포트라이트, 거리 감쇠, 반지름, 원본 TOON_FEATURE_POINT_BITS)
+const TOON_FEATURE_POINT_BITS: u32 = TOON_FEATURE_POINT_SPOT | TOON_FEATURE_POINT_DECAY | TOON_FEATURE_POINT_RANGE;
 /// 미리 짓기가 한 걸음에 끝내는 프로그램 수. (끝내기의 유니폼 칸 읽기를 프레임에 나눈다, 원본 PREWARM_FINISH_PER_STEP)
 const PREWARM_FINISH_PER_STEP: usize = 3;
-const TOON_FEATURE_ALL: u32 = 262143;
+/// 모든 갈래를 쓰는 비트. (기본 몸 프로그램)
+const TOON_FEATURE_ALL: u32 = 2097151;
 /// 모프 타깃 비트. (몸 조각 셰이더의 갈래가 아니라 세 정점 셰이더에 TOON_MORPH_GLSL 을 넣은 프로그램 칸을 고른다, 모형에 모프 타깃이 있고 쓰는 가중치가 있는 그리기만 켠다)
 /// - 나머지 비트는 그 칸 안의 몸 기능 갈래를 고른다. 꺼진 그리기는 모프를 넣기 전과 같은 프로그램을 쓴다.
 /// - 몸 기능 갈래 비트(TOON_FEATURE_DEFINE_LIST 의 자리 i 가 비트 i)와 겹치지 않게 높은 자리에 둔다. (갈래가 늘어도 그대로, 원본처럼 32 비트 부호 칸은 쓰지 않는다)
@@ -588,7 +608,32 @@ const TOON_FEATURE_MORPH: u32 = 1073741824;
 /// 그리기 꼴이 정하는 기능 비트. (텍스처 다섯과 그림자 받기, 노멀 맵, 상자 투영, 마스크 텍스처, 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트와 이동 텍스처, 나머지는 빛 묶음이 정한다, 원본 TOON_FEATURE_DRAW_BITS)
 const TOON_FEATURE_DRAW_BITS: u32 = TOON_FEATURE_BASE_TEXTURE | TOON_FEATURE_EMISSIVE_TEXTURE | TOON_FEATURE_DECAL_TEXTURE | TOON_FEATURE_MATCAP | TOON_FEATURE_ANGEL_RING | TOON_FEATURE_SHADOW | TOON_FEATURE_NORMAL_MAP | TOON_FEATURE_BOX_PROJECTION | TOON_FEATURE_MASK_TEXTURE | TOON_FEATURE_SHADE_COLOR_TEXTURE | TOON_FEATURE_FACE_SHADOW_TEXTURE | TOON_FEATURE_HAIR_HIGHLIGHT | TOON_FEATURE_HAIR_SHIFT_TEXTURE | TOON_FEATURE_MORPH;
 /// prewarm_draw_queue_with_options 의 light_feature_list 이름과 기능 비트. (원본 TOON_FEATURE_LIGHT_BIT_TABLE)
-const TOON_FEATURE_LIGHT_BIT_TABLE: [(&str, u32); 5] = [("rampTexture", TOON_FEATURE_RAMP_TEXTURE), ("shadeStops", TOON_FEATURE_SHADE_STOPS), ("rim", TOON_FEATURE_RIM), ("shadeRim", TOON_FEATURE_SHADE_RIM), ("intensityLimit", TOON_FEATURE_INTENSITY_LIMIT)];
+const TOON_FEATURE_LIGHT_BIT_TABLE: [(&str, u32); 8] = [("rampTexture", TOON_FEATURE_RAMP_TEXTURE), ("shadeStops", TOON_FEATURE_SHADE_STOPS), ("rim", TOON_FEATURE_RIM), ("shadeRim", TOON_FEATURE_SHADE_RIM), ("intensityLimit", TOON_FEATURE_INTENSITY_LIMIT), ("pointSpot", TOON_FEATURE_POINT_SPOT), ("pointDecay", TOON_FEATURE_POINT_DECAY), ("pointRange", TOON_FEATURE_POINT_RANGE)];
+
+//==============================================================================
+/// 빛 묶음의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
+/// - 점광이 하나도 없으면 세 비트를 모두 켠다. (점광 고리가 돌지 않으니 글을 빼도 이득이 없고, 점광 없는 장면의 변형이 점광 비트가 생기기 전과 같다)
+//==============================================================================
+fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
+	let point_lights = light_set.get_point_lights();
+	let point_light_count = light_set.get_point_light_count();
+	if point_light_count == 0 {
+		return TOON_FEATURE_POINT_BITS;
+	}
+	let mut mask = 0;
+	for point_light in point_lights.iter().take(point_light_count) {
+		if point_light.direction.is_some() {
+			mask |= TOON_FEATURE_POINT_SPOT;
+		}
+		if point_light.decay > 0.0 {
+			mask |= TOON_FEATURE_POINT_DECAY;
+		}
+		if point_light.range > 0.0 {
+			mask |= TOON_FEATURE_POINT_RANGE;
+		}
+	}
+	mask
+}
 
 /// 몸을 그리는 조각 셰이더의 머리. (유니폼, 표면과 빛 구조, 공용 함수)
 const SOLID_FRAGMENT_HEAD: &str = concat!("#version 300 es
@@ -630,6 +675,7 @@ uniform vec3 pointLightColors[8];
 uniform vec3 pointLightShapes[8];
 uniform vec4 pointLightSpots[8];
 uniform vec2 pointLightCones[8];
+uniform int pointLightCulledMask;
 uniform sampler2DShadow localShadowTexture;
 uniform vec4 lightColorUsage;
 uniform vec3 lightColorUsageExtra;
@@ -870,9 +916,9 @@ vec3 readShadeRampWithWidth(float coordinate, float edgeWidth) {
 	}
 	return color;
 }
-float readShadeLevel(vec3 rampColor, float cosine) {
-	float bottom;
-	float top;
+vec2 readShadeLevelRange() {
+	float bottom = 0.0;
+	float top = 0.0;
 	if (TOON_USES_RAMP_TEXTURE) {
 #ifdef VANILLA_COLOR_SPACE_LINEAR
 		bottom = readLuminance(textureLod(rampTexture, vec2(0.0, 0.5), 0.0).rgb);
@@ -883,7 +929,7 @@ float readShadeLevel(vec3 rampColor, float cosine) {
 #endif
 	}
 	else if (!TOON_USES_SHADE_STOPS) {
-		return clamp(cosine, 0.0, 1.0);
+		return vec2(0.0);
 	}
 	else {
 		bottom = readLuminance(shadeStopColors[0]);
@@ -895,7 +941,16 @@ float readShadeLevel(vec3 rampColor, float cosine) {
 			}
 		}
 	}
-	return clamp((readLuminance(rampColor) - bottom) / max(top - bottom, 0.0001), 0.0, 1.0);
+	return vec2(bottom, top);
+}
+float readShadeLevelWithRange(vec3 rampColor, float cosine, vec2 range) {
+	if (!TOON_USES_RAMP_TEXTURE && !TOON_USES_SHADE_STOPS) {
+		return clamp(cosine, 0.0, 1.0);
+	}
+	return clamp((readLuminance(rampColor) - range.x) / max(range.y - range.x, 0.0001), 0.0, 1.0);
+}
+float readShadeLevel(vec3 rampColor, float cosine) {
+	return readShadeLevelWithRange(rampColor, cosine, readShadeLevelRange());
 }
 float readToonSpecular(vec3 normal, vec3 toLight, vec3 viewDirection) {
 	vec3 halfway = normalize(toLight + viewDirection);
@@ -1081,7 +1136,8 @@ ToonLighting readLighting(ToonSurface surface) {
 		sunLevelCosine = sunCoordinate;
 	}
 	vec3 sunRamp = readShadeRamp(sunCoordinate);
-	float sunLevel = readShadeLevel(sunRamp, sunLevelCosine);
+	vec2 shadeLevelRange = readShadeLevelRange();
+	float sunLevel = readShadeLevelWithRange(sunRamp, sunLevelCosine, shadeLevelRange);
 #ifdef TOON_AMBIENT_OCCLUSION
 	// 직접 빛의 가림. (1 - 몫 x (1 - 보임), 칸을 고른 뒤 해, 채움빛, 점광의 확산과 반사광에 곱한다, 몫 0 이나 트인 곳은 정확히 1)
 	float ambientOcclusion = readAmbientOcclusion();
@@ -1100,10 +1156,19 @@ ToonLighting readLighting(ToonSurface surface) {
 	}
 	vec3 toFill = -normalize(fillDirection);
 	float fillCosine = dot(normal, toFill);
-	irradiance += readLightColor(readLimitedDirectionalColor(fillColor), lightColorUsage.x) * directOcclusion * readShadeLevel(readShadeRamp(readToonCoordinate(fillCosine, surface.shadeOffset)), fillCosine);
+	irradiance += readLightColor(readLimitedDirectionalColor(fillColor), lightColorUsage.x) * directOcclusion * readShadeLevelWithRange(readShadeRamp(readToonCoordinate(fillCosine, surface.shadeOffset)), fillCosine, shadeLevelRange);
+	// 물체별 빛 목록. (렌더러가 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트를 pointLightCulledMask 에 켜 넘긴다, 그 빛은 어느 화소에서도 아래의 반지름 밖 건너뛰기에 걸려 기여가 0 이라 통째로 건너뛴다)
+	// - 비트는 그리기마다 같아 모든 화소가 같은 갈래를 돈다. (도함수가 그대로 정해진다, 값을 올리지 않은 프로그램은 0 이라 모든 빛을 돈다)
+	int pointLightActiveMask = ~pointLightCulledMask & ((1 << pointLightCount) - 1);
 	for (int index = 0; index < 8; ++index) {
 		if (index >= pointLightCount) {
 			break;
+		}
+		if ((pointLightActiveMask >> index) == 0) {
+			break;
+		}
+		if (((pointLightActiveMask >> index) & 1) == 0) {
+			continue;
 		}
 		vec3 toLight = pointLightPositions[index].xyz - surface.worldPosition;
 		float lightDistance = length(toLight);
@@ -1126,22 +1191,22 @@ ToonLighting readLighting(ToonSurface surface) {
 			specularEdgeWidth = max(fwidth(blinn), 0.0001);
 		}
 		// 반지름 밖(window 가 정확히 0)이면 이 빛의 기여가 0 이라 도함수 없는 무거운 셈을 건너뛴다.
-		if (lightRange > 0.0 && shape.y > 0.0 && lightDistance >= lightRange) {
+		if (TOON_USES_POINT_RANGE && shape.y > 0.0 && lightDistance >= lightRange) {
 			continue;
 		}
 		float window = 1.0;
-		if (lightRange > 0.0) {
+		if (TOON_USES_POINT_RANGE) {
 			window = clamp(1.0 - pow(lightDistance / lightRange, shape.y), 0.0, 1.0);
 			window *= window;
 		}
-		float falloff = shape.x > 0.0 ? window / max(pow(lightDistance, shape.x), 0.01) : window;
+		float falloff = TOON_USES_POINT_DECAY ? window / max(pow(lightDistance, shape.x), 0.01) : window;
 		vec4 spot = pointLightSpots[index];
-		if (spot.w > 0.5) {
+		if (TOON_USES_POINT_SPOT) {
 			vec2 cone = pointLightCones[index];
 			float angular = clamp(dot(spot.xyz, -lightDirection) * cone.x + cone.y, 0.0, 1.0);
 			falloff *= angular * angular;
 		}
-		float level = readShadeLevel(readShadeRampWithWidth(rampCoordinate, rampEdgeWidth), cosine * lightShadow);
+		float level = readShadeLevelWithRange(readShadeRampWithWidth(rampCoordinate, rampEdgeWidth), cosine * lightShadow, shadeLevelRange);
 		vec3 pointColor = readLimitedLocalColor(pointLightColors[index] * falloff);
 		irradiance += readLightColor(pointColor, lightColorUsage.x) * directOcclusion * level;
 		if (hasSpecular) {
@@ -1370,7 +1435,7 @@ pub struct ToonProgramSources {
 /// - `instance_layout`: 사용자 어트리뷰트를 선언할 인스턴스 꼴. (None 이면 없음)
 /// - `is_ambient_occlusion`: 몸 조각 셰이더에 TOON_AMBIENT_OCCLUSION 을 정의해 모서리 어둠 텍스처를 바탕빛에 곱할지. (원본 기본 false)
 /// - `color_space`: 색 공간. (원본 기본은 엔진의 색 공간, Linear 면 소스마다 #define VANILLA_COLOR_SPACE_LINEAR 1 이 들어간다)
-/// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
+/// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
 /// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 ///
 /// # 돌려줌
@@ -2310,6 +2375,8 @@ pub struct ToonFrameStatistics {
 	pub drawn_object_count: u32,
 	/// 화면 밖이라 거른 모형 수. (인스턴스는 하나씩 센다)
 	pub culled_object_count: u32,
+	/// 몸 그리기마다 물체별 빛 목록이 걸러 건너뛴 점광 수의 합. (원본 culledPointLightCount)
+	pub culled_point_light_count: u32,
 }
 
 //==============================================================================
@@ -2575,6 +2642,173 @@ const FACE_FORWARD: [f64; 3] = [0.0, 0.0, 1.0];
 const FACE_RIGHT: [f64; 3] = [1.0, 0.0, 0.0];
 
 //==============================================================================
+/// draw_with_count 가 물체별 빛 목록에 쓸 경계. (원본 DRAW_BOUNDS_*, 부르는 쪽이 정하고 draw_with_count 가 읽자마자 모름으로 되돌린다)
+/// - 원본은 인스턴스 그리기와 묶음 그리기가 같은 칸(#instanceData)에 행렬을 담는다. 여기서는 칸이 둘(instance_data, batch_data)이라 갈래도 둘이다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawBounds {
+	/// 모름. (모든 점광을 돈다, 원본 DRAW_BOUNDS_UNKNOWN)
+	Unknown,
+	/// 모형의 경계 구를 모형 행렬로 옮긴 것. (원본 DRAW_BOUNDS_MODEL)
+	Model,
+	/// 인스턴스 올리기 칸(instance_data)의 앞 instance_count 개 행렬마다 모형의 경계 구. (draw_mesh_instanced, 원본 DRAW_BOUNDS_INSTANCE_DATA)
+	InstanceData,
+	/// 묶음 칸(batch_data)의 앞 instance_count 개 행렬마다 모형의 경계 구. (draw_mesh_batch, 원본 DRAW_BOUNDS_INSTANCE_DATA)
+	BatchData,
+	/// 영구 인스턴스 버퍼 전체의 경계 구. (read_instance_buffer_sphere, 꼴에 행렬이 없으면 모름, 원본 DRAW_BOUNDS_INSTANCE_BUFFER)
+	InstanceBuffer,
+}
+/// 물체별 빛 목록이 빛을 거를 때 반지름과 경계 구 반지름의 합에 곱할 여유. (float32 로 셈한 화소 자리의 오차를 덮는다, 원본 POINT_LIGHT_CULL_SCALE)
+const POINT_LIGHT_CULL_SCALE: f64 = 1.001;
+/// 더할 여유. (월드 단위, 원본 POINT_LIGHT_CULL_MARGIN)
+const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
+
+//==============================================================================
+/// 모형 좌표의 경계 구를 아핀 행렬로 옮기기. (원본 writeTransformedSphere, 가운데는 행렬로, 반지름은 가장 큰 크기를 곱한다, is_visible 과 같은 셈)
+///
+/// # 인자
+/// - `center`: 모형 좌표의 가운데.
+/// - `radius`: 모형 좌표의 반지름.
+/// - `elements`: 행렬의 수를 담은 배열. (열 우선 16 개, 맨 아래 줄은 읽지 않는다)
+///
+/// # 돌려줌
+/// [x, y, z, 반지름].
+//==============================================================================
+fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
+	let element = |index: usize| elements[index] as f64;
+	[
+		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
+		element(1) * center[0] + element(5) * center[1] + element(9) * center[2] + element(13),
+		element(2) * center[0] + element(6) * center[1] + element(10) * center[2] + element(14),
+		radius * read_maximum_scale_of(elements),
+	]
+}
+
+//==============================================================================
+/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightSet, #cullLightVersion, #cullLightBits, #cullLightValues)
+//==============================================================================
+struct PointLightCullCache {
+	/// 점광 자리를 담은 빛 묶음 번호와 판 번호.
+	light_set_key: (u32, u64),
+	/// 반지름이 있어 거를 수 있는 점광의 비트.
+	cullable_bits: u32,
+	/// 점광마다 [x, y, z, 반지름]. (반지름이 있는 빛만 채운다)
+	values: [f64; TOON_MAXIMUM_POINT_LIGHTS * 4],
+}
+
+impl PointLightCullCache {
+	//==============================================================================
+	/// 반지름이 있어 거를 수 있는 점광의 비트. (빛 묶음이나 그 판이 바뀌었으면 점광 자리를 다시 담는다)
+	//==============================================================================
+	fn read_cullable_bits(&mut self, light_set: &ToonLightSet) -> u32 {
+		let light_set_key = (light_set.get_id(), light_set.get_version());
+		if self.light_set_key != light_set_key {
+			let mut bits = 0;
+			for (light_index, point_light) in light_set.get_point_lights().iter().take(light_set.get_point_light_count()).enumerate() {
+				if point_light.range > 0.0 {
+					bits |= 1 << light_index;
+					self.values[light_index * 4] = point_light.position[0];
+					self.values[light_index * 4 + 1] = point_light.position[1];
+					self.values[light_index * 4 + 2] = point_light.position[2];
+					self.values[light_index * 4 + 3] = point_light.range;
+				}
+			}
+			self.light_set_key = light_set_key;
+			self.cullable_bits = bits;
+		}
+		self.cullable_bits
+	}
+
+	//==============================================================================
+	/// 경계 구 하나에 반지름이 닿지 않는 점광의 비트. (원본 readSphereCulledMask, candidate_mask 가운데에서만 본다)
+	///
+	/// # 인자
+	/// - `sphere`: [x, y, z, 반지름].
+	/// - `candidate_mask`: 아직 걸러질 수 있는 비트.
+	///
+	/// # 돌려줌
+	/// candidate_mask 가운데 이 구에 닿지 않는 비트.
+	//==============================================================================
+	fn read_sphere_culled_mask(&self, sphere: &[f64; 4], candidate_mask: u32) -> u32 {
+		let mut culled_mask = 0;
+		for light_index in 0..TOON_MAXIMUM_POINT_LIGHTS {
+			let bit = 1 << light_index;
+			if candidate_mask & bit == 0 || self.cullable_bits & bit == 0 {
+				continue;
+			}
+			let offset = light_index * 4;
+			let reach = (self.values[offset + 3] + sphere[3]) * POINT_LIGHT_CULL_SCALE + POINT_LIGHT_CULL_MARGIN;
+			let delta_x = self.values[offset] - sphere[0];
+			let delta_y = self.values[offset + 1] - sphere[1];
+			let delta_z = self.values[offset + 2] - sphere[2];
+			if delta_x * delta_x + delta_y * delta_y + delta_z * delta_z >= reach * reach {
+				culled_mask |= bit;
+			}
+		}
+		culled_mask
+	}
+}
+
+//==============================================================================
+/// 물체별 빛 목록. (원본 readPointLightCulledMask, 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트, 몸 셰이더가 그 빛을 통째로 건너뛴다)
+/// - 정석: 유니티 URP 포워드가 물체(렌더러)의 경계마다 닿는 추가 빛의 번호 목록(unity_LightData, unity_LightIndices)을 넘기고 셰이더가 그 빛만 도는 것,
+///   언리얼 포워드 셰이딩이 빛을 미리 걸러 닿는 빛만 셈하는 것과 같다. 여기서는 점광 여덟을 비트 하나로 넘긴다.
+/// - 화면은 그대로다. 반지름이 있는 빛(range > 0)만 거르고, 경계 구의 모든 자리가 반지름 밖일 때만 거른다(여유 POINT_LIGHT_CULL_SCALE, POINT_LIGHT_CULL_MARGIN).
+///   그 빛은 셰이더의 반지름 밖 건너뛰기(거리 >= 반지름)에 모든 화소가 걸려 기여가 0 이던 빛이다.
+/// - 경계는 화면 거르기(is_visible, is_sphere_in_frustum)와 같은 것을 쓴다. 경계를 모르면(그림 꼴에 행렬이 없는 인스턴스 버퍼, 정점 조각으로 자리를 옮기는 머티리얼, is_culled 가 false) 거르지 않는다.
+///
+/// # 인자
+/// - `cache`: 점광 자리.
+/// - `light_set`: 이 그리기의 빛 묶음.
+/// - `draw_bounds`: 경계의 갈래.
+/// - `mesh`: create_mesh 의 결과.
+/// - `model_matrix`: 모형 행렬.
+/// - `instance_count`: 인스턴스 수.
+/// - `instance_buffer`: create_instance_buffer 의 결과.
+/// - `options`: 그리기 꼴.
+/// - `instance_data`: 인스턴스마다의 행렬을 담은 칸. (DrawBounds::InstanceData 와 DrawBounds::BatchData 에서 읽는다, TOON_INSTANCE_FLOAT_COUNT 개씩)
+///
+/// # 돌려줌
+/// 거른 점광의 비트. (비트 i 가 켜지면 i 번 점광을 건너뛴다, 0 이면 모두 돈다)
+//==============================================================================
+#[allow(clippy::too_many_arguments)]
+fn read_point_light_culled_mask(cache: &mut PointLightCullCache, light_set: &ToonLightSet, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, options: &ToonDrawOptions, instance_data: &[f32]) -> u32 {
+	if draw_bounds == DrawBounds::Unknown || !options.is_culled {
+		return 0;
+	}
+	let cullable_bits = cache.read_cullable_bits(light_set);
+	if cullable_bits == 0 {
+		return 0;
+	}
+	if options.material.is_some_and(|material| !material.get_vertex_chunk().is_empty()) {
+		return 0;
+	}
+	match draw_bounds {
+		DrawBounds::InstanceBuffer => {
+			let Some(sphere) = instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) else {
+				return 0;
+			};
+			cache.read_sphere_culled_mask(&sphere, cullable_bits)
+		}
+		DrawBounds::Model => {
+			cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements), cullable_bits)
+		}
+		_ => {
+			// 인스턴스마다 경계 구를 따로 견준다. (모든 인스턴스에서 반지름 밖인 빛만 남긴다, 합친 구 하나보다 덜 놓친다)
+			let mut culled_mask = cullable_bits;
+			for index in 0..instance_count.max(0) as usize {
+				if culled_mask == 0 {
+					break;
+				}
+				let offset = index * TOON_INSTANCE_FLOAT_COUNT;
+				culled_mask = cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[offset..offset + 16]), culled_mask);
+			}
+			culled_mask
+		}
+	}
+}
+
+//==============================================================================
 /// 단위 벡터. (원본 writeUnitVector, 길이로 나누고 길이가 0 이면 기본 방향)
 //==============================================================================
 fn read_unit_vector(vector: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
@@ -2794,7 +3028,7 @@ pub struct ToonProgramPrewarmOptions<'a, 'q> {
 	pub queue_list: &'a [&'a ToonDrawQueue<'q>],
 	/// 그리기 줄의 모든 그리기에 더 맞춰 볼 빛 묶음. (지금 값의 기능 비트를 쓴다, 원본 lightSetList)
 	pub light_set_list: &'a [&'a ToonLightSet],
-	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit" 중 더 켜질 것의 이름, 원본 lightFeatureList)
+	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange" 중 더 켜질 것의 이름, 뒤 셋은 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, 원본 lightFeatureList)
 	pub light_feature_list: &'a [&'a [&'a str]],
 }
 
@@ -2970,6 +3204,10 @@ pub struct ToonRenderer {
 	pending_build_table: RefCell<HashMap<PendingKey, PendingBuild>>,
 	/// 기능 비트를 셈한 빛 묶음 번호와 판 번호와 빛 묶음 쪽 비트. (원본 #featureLightSet, #featureLightVersion, #featureLightMask)
 	feature_light_cache: Cell<(u32, u64, u32)>,
+	/// 다음 draw_with_count 가 물체별 빛 목록에 쓸 경계. (원본 #drawBoundsKind, 부르는 쪽이 정하고 draw_with_count 가 읽자마자 모름으로 되돌린다)
+	draw_bounds: DrawBounds,
+	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightSet, #cullLightVersion, #cullLightBits, #cullLightValues)
+	point_light_cull: PointLightCullCache,
 	/// 처음 보는 몸 변형을 병렬 컴파일에 맡기고 그동안 기본 몸으로 그릴지. (원본 #isAsyncProgramBuild, 기본 true, 병렬 확장이 있을 때만)
 	is_async_program_build: bool,
 }
@@ -3496,6 +3734,8 @@ impl ToonRenderer {
 			is_async_program_build: true,
 			pending_build_table: RefCell::new(HashMap::new()),
 			feature_light_cache: Cell::new((0, u64::MAX, 0)),
+			draw_bounds: DrawBounds::Unknown,
+			point_light_cull: PointLightCullCache { light_set_key: (0, u64::MAX), cullable_bits: 0, values: [0.0; TOON_MAXIMUM_POINT_LIGHTS * 4] },
 		})
 	}
 
@@ -3714,7 +3954,8 @@ impl ToonRenderer {
 				| (if light_set.get_shade_ramp().positions.len() >= 2 { TOON_FEATURE_SHADE_STOPS } else { 0 })
 				| (if light_set.get_rim_light().power > 0.0 { TOON_FEATURE_RIM } else { 0 })
 				| (if light_set.get_shade_rim_light().power > 0.0 { TOON_FEATURE_SHADE_RIM } else { 0 })
-				| (if light_set.is_light_intensity_limited() { TOON_FEATURE_INTENSITY_LIMIT } else { 0 });
+				| (if light_set.is_light_intensity_limited() { TOON_FEATURE_INTENSITY_LIMIT } else { 0 })
+				| read_point_feature_mask(light_set);
 			self.feature_light_cache.set((light_set.get_id(), light_set.get_version(), mask));
 			mask
 		};
@@ -4051,7 +4292,7 @@ impl ToonRenderer {
 			let mut light_mask = 0;
 			for name in name_list.iter() {
 				let Some((_, bit)) = TOON_FEATURE_LIGHT_BIT_TABLE.iter().find(|(feature_name, _)| feature_name == name) else {
-					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit)", name));
+					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange)", name));
 				};
 				light_mask |= bit;
 			}
@@ -4105,6 +4346,7 @@ impl ToonRenderer {
 			| (if light_set.get_rim_light().power > 0.0 { TOON_FEATURE_RIM } else { 0 })
 			| (if light_set.get_shade_rim_light().power > 0.0 { TOON_FEATURE_SHADE_RIM } else { 0 })
 			| (if light_set.is_light_intensity_limited() { TOON_FEATURE_INTENSITY_LIMIT } else { 0 })
+			| read_point_feature_mask(light_set)
 	}
 
 	//==============================================================================
@@ -5580,6 +5822,7 @@ impl ToonRenderer {
 			return;
 		}
 		self.frame_statistics.drawn_object_count += 1;
+		self.draw_bounds = DrawBounds::Model;
 		self.draw_with_count(gl, mesh, model_matrix, 0, options, None, DRAW_PART_ALL, None);
 	}
 
@@ -5646,7 +5889,11 @@ impl ToonRenderer {
 			}
 			#[cfg(test)]
 			count_instance_upload();
+			// 물체별 빛 목록이 인스턴스마다의 행렬을 읽게 칸을 먼저 돌려놓는다.
+			self.instance_data = instance_data;
+			self.draw_bounds = DrawBounds::InstanceData;
 			self.draw_with_count(gl, mesh, &first_matrix, instance_count as i32, options, None, DRAW_PART_ALL, None);
+			return;
 		}
 		self.instance_data = instance_data;
 	}
@@ -5675,6 +5922,7 @@ impl ToonRenderer {
 			}
 		}
 		self.frame_statistics.drawn_object_count += count as u32;
+		self.draw_bounds = DrawBounds::InstanceBuffer;
 		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, options, Some(instance_buffer), DRAW_PART_ALL, None);
 	}
 
@@ -6292,6 +6540,7 @@ impl ToonRenderer {
 	//==============================================================================
 	pub(crate) fn draw_mesh_body(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions) {
 		self.frame_statistics.drawn_object_count += 1;
+		self.draw_bounds = DrawBounds::Model;
 		self.draw_with_count(gl, mesh, model_matrix, 0, options, None, DRAW_PART_BODY, None);
 	}
 
@@ -6379,6 +6628,7 @@ impl ToonRenderer {
 		};
 		let first_matrix = model_matrices[0];
 		self.batch_data.replace(instance_data);
+		self.draw_bounds = DrawBounds::BatchData;
 		self.draw_with_count(gl, mesh, &first_matrix, count as i32, options, None, parts, Some(vertex_arrays));
 	}
 
@@ -6432,6 +6682,8 @@ impl ToonRenderer {
 	/// 그리기 본체. (instance_count 가 0 이면 보통, 아니면 인스턴스로, instance_buffer 가 있으면 그 꼴로)
 	//==============================================================================
 	fn draw_with_count(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, options: ToonDrawOptions, instance_buffer: Option<&ToonInstanceBuffer>, parts: u32, batch_vertex_arrays: Option<(GlVertexArray, Option<GlVertexArray>)>) {
+		let draw_bounds = self.draw_bounds;
+		self.draw_bounds = DrawBounds::Unknown;
 		let instance_layout = instance_buffer.map(|instance_buffer| &instance_buffer.layout);
 		// 모프 가중치를 쓰는 그리기는 세 정점 셰이더에 모프를 넣은 칸으로 그린다. (아니면 모프를 넣기 전과 같은 칸)
 		let morph_weights = read_active_morph_weights(mesh, options.morph_weights);
@@ -6601,6 +6853,15 @@ impl ToonRenderer {
 		}
 
 		// 몸. (모서리 어둠을 걸었으면 모서리 어둠 몸 프로그램, 짓지 못했으면 기본 칸)
+		// 물체별 빛 목록은 프로그램을 고르기 전에 셈한다. (점광 자리 칸을 고치니 프로그램 칸을 빌리기 전에)
+		let point_light_culled_mask = {
+			let batch_data = self.batch_data.borrow();
+			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
+			read_point_light_culled_mask(&mut self.point_light_cull, options.light_set.unwrap_or(&self.light_set), draw_bounds, mesh, model_matrix, instance_count, instance_buffer, &options, instance_data)
+		};
+		if point_light_culled_mask != 0 {
+			self.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
+		}
 		fn read_variant<'a>(variant_table: &'a HashMap<(u32, u32, bool, u32), Option<ToonProgramEntry>>, variant_key: (u32, u32, bool, u32), base_entry: &'a ToonProgramEntry) -> &'a ToonProgramEntry {
 			match variant_table.get(&variant_key) {
 				Some(Some(entry)) => {
@@ -6627,6 +6888,7 @@ impl ToonRenderer {
 		self.upload_frame_uniforms(gl, solid_entry);
 		let light_set = options.light_set.unwrap_or(&self.light_set);
 		ToonRenderer::upload_light_uniforms(gl, solid_entry, light_set);
+		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", point_light_culled_mask as i32);
 		let ramp_texture = light_set.get_ramp_texture();
 		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices);
 		if let Some(morph_weights) = morph_weights {
@@ -7003,7 +7265,31 @@ impl ToonRenderer {
 	/// 이번 프레임의 그린 수와 거른 수.
 	///
 	/// # 돌려줌
-	/// 이번 프레임의 셈. (draw_call_count, drawn_object_count, culled_object_count)
+	/// 이번 프레임의 셈. (draw_call_count, drawn_object_count, culled_object_count, culled_point_light_count (몸 그리기마다 물체별 빛 목록이 걸러 건너뛴 점광 수의 합))
+	///
+	/// # 예제
+	/// 반지름이 닿지 않는 점광을 그리기마다 건너뛴 수 보기
+	/// ```rust,no_run
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonPointLight, ToonRenderer, Vector3};
+	///
+	/// fn count_skipped_lights(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.4, 16, 10, std::f64::consts::PI), &Matrix4::create_identity(), "#d0c8c0", ToonPartOptions::default());
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("empty mesh")?;
+	/// 	renderer.set_point_lights(&[
+	/// 		ToonPointLight { position: [-2.0, 0.5, 0.0], color: [1.0, 0.6, 0.3], intensity: 3.0, range: 1.0, ..ToonPointLight::default() },
+	/// 		ToonPointLight { position: [2.0, 0.5, 0.0], color: [0.3, 0.6, 1.0], intensity: 3.0, range: 1.0, ..ToonPointLight::default() },
+	/// 	]);
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 2.0, 5.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(-2.0, 0.0, 0.0), ToonDrawOptions::default());
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(2.0, 0.0, 0.0), ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	assert_eq!(renderer.get_frame_statistics().culled_point_light_count, 2, "each sphere should skip the far light");
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
 	pub fn get_frame_statistics(&self) -> ToonFrameStatistics {
 		self.frame_statistics
