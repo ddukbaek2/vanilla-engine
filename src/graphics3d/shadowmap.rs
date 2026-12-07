@@ -161,6 +161,10 @@ pub(crate) struct ShadowCasterRecord {
 	pub(crate) header: [i64; 6],
 	/// 인스턴스 버퍼의 (번호, 고친 횟수). (인스턴스 버퍼로 담은 것만 Some, 고치면 다시 굽는다)
 	pub(crate) instance_buffer: Option<(u64, u64)>,
+	/// 알파 시험 드리우개의 재질 블록 번호. (0 은 알파 시험 없음, 불투명도와 alpha_cutoff 가 그림자 모양을 바꾸니 블록이 바뀐 것을 본다)
+	pub(crate) alpha_test_block: u64,
+	/// 알파 시험 드리우개의 바탕 텍스처. (알파 시험이 아니면 None)
+	pub(crate) alpha_test_texture: Option<crate::core::graphic::GlTexture>,
 	pub(crate) values: Vec<f32>,
 	/// 그대로였던 프레임 수.
 	pub(crate) stable_frame_count: u32,

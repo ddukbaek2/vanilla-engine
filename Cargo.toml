@@ -133,6 +133,11 @@ harness = false
 name = "pointshadowrange"
 harness = false
 
+# 알파 시험 재질의 그림자 찍기 시험. (원본 tests/graphics3d/toonshadowalphatestchrome.test.mjs 와 같은 장면, 같은 화소 수)
+[[test]]
+name = "toonshadowalphatest"
+harness = false
+
 # 그림자 드리우개 차례 찍기 시험. (원본 tests/graphics3d/shadowcasterorderchrome.test.mjs 와 같은 내용)
 [[test]]
 name = "shadowcasterorder"

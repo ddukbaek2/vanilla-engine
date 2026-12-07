@@ -781,6 +781,42 @@ pub fn read_toon_solid_sampler_count(material: Option<&ToonMaterial>, is_ambient
 	read_material_sampler_count(material) + read_builtin_sampler_count(feature_mask, light_feature_mask) + if is_ambient_occlusion { 1 } else { 0 }
 }
 
+/// 몸 조각 셰이더의 재질 블록. (그리기마다 값이 같은 블록 하나, 바인딩 MATERIAL_BLOCK_BINDING, 알파 시험 그림자 깊이 조각 셰이더도 같은 블록을 읽는다, 원본 MATERIAL_BLOCK_CHUNK)
+macro_rules! material_block_chunk {
+	() => {
+		"layout(std140) uniform ToonDrawMaterial {
+	vec4 tintColor;
+	vec4 emissiveColor;
+	vec4 uvTransform;
+	vec4 decalUvTransform;
+	vec4 decalColor;
+	vec4 angelRingSettings;
+	vec3 textureEnabled;
+	float tintAmount;
+	vec3 matcapSettings;
+	float alpha;
+	vec3 angelRingColor;
+	float glowScale;
+	vec2 highlightScale;
+	float colorScale;
+	float softEdge;
+	float alphaCutoff;
+	float premultipliedOutput;
+	float receivesShadow;
+	float shadeOffset;
+	vec4 normalSettings;
+	vec4 surfaceSettings;
+	vec4 faceForwardSettings;
+	vec4 faceRightSettings;
+	vec4 hairHighlightColor;
+	vec4 hairHighlightSecondaryColor;
+	vec4 hairHighlightShape;
+	vec4 hairHighlightSettings;
+};
+"
+	};
+}
+
 /// 몸을 그리는 조각 셰이더의 머리. (유니폼, 표면과 빛 구조, 공용 함수)
 const SOLID_FRAGMENT_HEAD: &str = concat!("#version 300 es
 precision highp float;
@@ -829,36 +865,7 @@ uniform vec4 shadeRimLight;
 #ifdef TOON_AMBIENT_OCCLUSION
 uniform sampler2D ambientOcclusionTexture;
 #endif
-layout(std140) uniform ToonDrawMaterial {
-	vec4 tintColor;
-	vec4 emissiveColor;
-	vec4 uvTransform;
-	vec4 decalUvTransform;
-	vec4 decalColor;
-	vec4 angelRingSettings;
-	vec3 textureEnabled;
-	float tintAmount;
-	vec3 matcapSettings;
-	float alpha;
-	vec3 angelRingColor;
-	float glowScale;
-	vec2 highlightScale;
-	float colorScale;
-	float softEdge;
-	float alphaCutoff;
-	float premultipliedOutput;
-	float receivesShadow;
-	float shadeOffset;
-	vec4 normalSettings;
-	vec4 surfaceSettings;
-	vec4 faceForwardSettings;
-	vec4 faceRightSettings;
-	vec4 hairHighlightColor;
-	vec4 hairHighlightSecondaryColor;
-	vec4 hairHighlightShape;
-	vec4 hairHighlightSettings;
-};
-uniform sampler2D baseColorTexture;
+", material_block_chunk!(), "uniform sampler2D baseColorTexture;
 uniform sampler2D emissiveTexture;
 uniform sampler2D decalTexture;
 uniform sampler2D matcapTexture;
@@ -1535,8 +1542,48 @@ void main() {
 }
 ";
 
+/// 알파 시험(alpha_cutoff > 0) 그리기의 그림자 깊이 셰이더. (유니티 URP ShadowCaster 의 _ALPHATEST_ON 변형 꼴, 렌더러가 그런 그리기를 처음 만날 때 짓는다, 원본 DEPTH_ALPHA_TEST_VERTEX_BODY)
+/// - 몸 조각 셰이더의 readSurface 와 같은 불투명도(alpha x 틴트 알파 x 정점과 인스턴스 틴트 알파 x 바탕 텍스처 알파, 상자 투영이면 상자 UV)를 alphaCutoff 로 버린다.
+/// - 머티리얼 표면 조각(applySurface)이 바꾼 알파는 들지 않는다. (조각은 몸의 표면 구조 전부를 읽어 그림자 깊이에서 돌리지 않는다)
+const DEPTH_ALPHA_TEST_VERTEX_BODY: &str = "out vec3 localPosition;
+out vec2 surfaceUv;
+out float surfaceTintAlpha;
+void main() {
+	ToonVertex vertex = readVertex();
+	applyVertex(vertex);
+	localPosition = vertex.localPosition;
+	surfaceUv = vertex.uv;
+	surfaceTintAlpha = vertex.tint.a;
+	gl_Position = viewProjectionMatrix * vertex.modelMatrix * readSkinMatrix() * vec4(vertex.localPosition, 1.0);
+}
+";
+
+const DEPTH_ALPHA_TEST_FRAGMENT_SHADER: &str = concat!("#version 300 es
+precision highp float;
+in vec3 localPosition;
+in vec2 surfaceUv;
+in float surfaceTintAlpha;
+", material_block_chunk!(), "uniform sampler2D baseColorTexture;
+void main() {
+	float opacity = alpha * tintColor.a * surfaceTintAlpha;
+	if (textureEnabled.x > 0.5) {
+		vec2 uv = surfaceUv * uvTransform.zw + uvTransform.xy;
+		if (normalSettings.z > 0.0) {
+			vec3 localFace = abs(cross(dFdx(localPosition), dFdy(localPosition)));
+			localFace += vec3(0.002, 0.001, 0.0) * (localFace.x + localFace.y + localFace.z);
+			vec2 boxUv = localFace.x >= localFace.y && localFace.x >= localFace.z ? localPosition.zy : (localFace.y >= localFace.z ? localPosition.xz : localPosition.xy);
+			uv = boxUv * normalSettings.z * uvTransform.zw + uvTransform.xy;
+		}
+		opacity *= texture(baseColorTexture, uv).a;
+	}
+	if (opacity < alphaCutoff) {
+		discard;
+	}
+}
+");
+
 //==============================================================================
-/// 세 프로그램의 소스와 어트리뷰트 자리. (compose_toon_program_sources 의 결과)
+/// 세 프로그램과 알파 시험 그림자 깊이의 소스와 어트리뷰트 자리. (compose_toon_program_sources 의 결과)
 ///
 /// # 예제
 /// 머티리얼 조각과 사용자 인스턴스 어트리뷰트가 든 소스 짓기
@@ -1572,6 +1619,10 @@ pub struct ToonProgramSources {
 	pub depth_vertex_shader: String,
 	/// 그림자 깊이 조각 셰이더.
 	pub depth_fragment_shader: String,
+	/// 알파 시험 그림자 깊이 정점 셰이더. (alpha_cutoff 를 준 그리기의 그림자 깊이)
+	pub depth_alpha_test_vertex_shader: String,
+	/// 알파 시험 그림자 깊이 조각 셰이더.
+	pub depth_alpha_test_fragment_shader: String,
 	/// 어트리뷰트 이름과 자리. (TOON_ATTRIBUTE_LOCATIONS 에 인스턴스 꼴의 사용자 어트리뷰트를 더한 것)
 	pub attribute_locations: Vec<(String, u32)>,
 }
@@ -1634,6 +1685,8 @@ pub fn compose_toon_program_sources(material: Option<&ToonMaterial>, instance_la
 		outline_fragment_shader: add_color_space_define(OUTLINE_FRAGMENT_SHADER, color_space),
 		depth_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_VERTEX_BODY), color_space),
 		depth_fragment_shader: add_color_space_define(DEPTH_FRAGMENT_SHADER, color_space),
+		depth_alpha_test_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_ALPHA_TEST_VERTEX_BODY), color_space),
+		depth_alpha_test_fragment_shader: add_color_space_define(DEPTH_ALPHA_TEST_FRAGMENT_SHADER, color_space),
 		attribute_locations,
 	}
 }
@@ -3134,6 +3187,8 @@ enum PendingKey {
 	Set((u32, u32, bool)),
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) 의 모서리 어둠 몸 프로그램.
 	AmbientOcclusion((u32, u32, bool)),
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) 의 알파 시험 그림자 깊이 프로그램. (원본 열쇠 "번호/번호/depthAlphaTest")
+	DepthAlphaTest((u32, u32, bool)),
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) 의 기능 갈래 몸 프로그램.
 	Variant((u32, u32, bool, u32, u32)),
 }
@@ -3160,6 +3215,8 @@ pub(crate) struct ToonProgramRequest<'a> {
 	pub(crate) light_feature_mask: u32,
 	/// 모프 타깃을 넣은 프로그램 칸인지. (몸을 그리지 않는 것도 모프 칸의 바깥선과 그림자 깊이를 짓게 가른다, 원본 isMorphed)
 	pub(crate) is_morphed: bool,
+	/// alpha_cutoff 를 준 그림자 드리우개라 알파 시험 그림자 깊이를 쓰는지. (원본 isShadowAlphaTested, 그림자 그리기가 고르는 것과 같은 조건)
+	pub(crate) is_shadow_alpha_tested: bool,
 }
 
 //==============================================================================
@@ -3373,6 +3430,8 @@ pub struct ToonRenderer {
 	ambient_occlusion_program_table: HashMap<(u32, u32, bool), Option<ToonAmbientOcclusionSet>>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) → 쓰는 기능 갈래만 남긴 몸 프로그램. (원본 programSet.variants, 짓지 못했으면 None 이고 기본 몸 칸으로 그린다)
 	solid_variant_table: HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>,
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) → 알파 시험 그림자 깊이 칸. (원본 programSet.depthAlphaTest, 처음 쓸 때 짓고, 짓지 못했으면 None 이라 알파 시험 없는 그림자 깊이 칸으로 그린다, 모서리 어둠 칸과 상관없이 기본 칸의 것)
+	depth_alpha_test_table: HashMap<(u32, u32, bool), Option<ToonProgramEntry>>,
 	/// 미리 짓기가 컴파일을 맡긴 채 아직 끝내지 않은 프로그램. (원본 #pendingBuilds, 칸의 열쇠 → 프로그램, 그릴 때 꺼내 끝내 쓴다, destroy 가 &self 라 RefCell)
 	pending_build_table: RefCell<HashMap<PendingKey, PendingBuild>>,
 	/// 빛 낱말을 셈한 빛 묶음 번호와 판 번호와 빛 낱말. (원본 #featureLightSet, #featureLightVersion, #featureLightMask)
@@ -3908,6 +3967,7 @@ impl ToonRenderer {
 			ambient_occlusion_program_table: HashMap::new(),
 			solid_variant_table: HashMap::new(),
 			is_async_program_build: true,
+			depth_alpha_test_table: HashMap::new(),
 			pending_build_table: RefCell::new(HashMap::new()),
 			feature_light_cache: Cell::new((0, u64::MAX, 0)),
 			draw_bounds: DrawBounds::Unknown,
@@ -4061,6 +4121,78 @@ impl ToonRenderer {
 			crate::core::glstatecache::use_program(gl, previous_program);
 		}
 		Ok(ToonProgramEntry::new(solid_program))
+	}
+
+	//==============================================================================
+	/// 알파 시험 그림자 깊이 프로그램 하나의 컴파일 시작. (원본 startDepthAlphaTest, is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
+	//==============================================================================
+	fn start_depth_alpha_test_program(gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, is_morphed: bool, is_deferred: bool) -> Result<ShaderProgram, String> {
+		let sources = compose_toon_program_sources(material, instance_layout, false, color_space, &[], is_morphed);
+		let attribute_locations: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+		if is_deferred {
+			ShaderProgram::create_deferred(gl, &sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader, &attribute_locations)
+		}
+		else {
+			ShaderProgram::create_with_attribute_locations(gl, &sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader, &attribute_locations)
+		}
+	}
+
+	//==============================================================================
+	/// 맡긴 알파 시험 그림자 깊이 프로그램 끝내기. (바탕 텍스처 유닛과 재질 블록, 프레임 블록을 정한다, 실패하면 지우고 Err)
+	//==============================================================================
+	fn finish_depth_alpha_test_entry(gl: &crate::GlContext, depth_program: ShaderProgram) -> Result<ToonProgramEntry, String> {
+		depth_program.finish_build(gl)?;
+		unsafe {
+			let previous_program = crate::graphics3d::read_program_binding(gl);
+			depth_program.use_program(gl);
+			gl.uniform_1_i32(depth_program.get_uniform_location(gl, "baseColorTexture").as_ref(), BASE_COLOR_TEXTURE_UNIT as i32);
+			ToonRenderer::bind_uniform_block(gl, &depth_program, MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
+			ToonRenderer::bind_frame_block(gl, &depth_program);
+			crate::core::glstatecache::use_program(gl, previous_program);
+		}
+		Ok(ToonProgramEntry::new(depth_program))
+	}
+
+	//==============================================================================
+	/// 알파 시험 그림자 깊이 프로그램이 있게 하기. (원본 readDepthAlphaTestEntry, alpha_cutoff 를 준 그리기의 그림자 깊이, 처음 쓸 때 짓는다, 짓지 못하면 알리고 None 을 기억해 알파 시험 없는 그림자 깊이 칸으로 그린다)
+	/// - 유니티 URP ShadowCaster 의 _ALPHATEST_ON 변형 꼴이다. 알파 시험 없는 그리기는 지금 그림자 깊이 칸 그대로 쓴다. (비용과 화면 그대로)
+	/// - 모서리 어둠 칸과 상관없이 기본 칸의 것이다. 짓기를 맡긴 것이 끝나지 않았으면 여기서 끝낸다. (알파 시험 없는 그림자로 대신 그리면 그림자 모양이 다르다)
+	//==============================================================================
+	fn ensure_depth_alpha_test(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_morphed: bool) {
+		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
+		if self.depth_alpha_test_table.contains_key(&key) {
+			return;
+		}
+		let started = match self.take_pending_solid(PendingKey::DepthAlphaTest(key)) {
+			Some(program) => {
+				Ok(program)
+			}
+			None => {
+				ToonRenderer::start_depth_alpha_test_program(gl, material, instance_layout, self.color_space, is_morphed, false)
+			}
+		};
+		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
+		self.finish_depth_alpha_test(gl, key, &name, started);
+	}
+
+	//==============================================================================
+	/// 알파 시험 그림자 깊이 프로그램 끝내 칸에 넣기. (ensure_depth_alpha_test 와 미리 짓기 한 걸음이 부른다)
+	//==============================================================================
+	fn finish_depth_alpha_test(&mut self, gl: &crate::GlContext, key: (u32, u32, bool), name: &str, started: Result<ShaderProgram, String>) {
+		let entry = match started.and_then(|program| ToonRenderer::finish_depth_alpha_test_entry(gl, program)) {
+			Ok(entry) => {
+				Some(entry)
+			}
+			Err(error) => {
+				eprintln!("[ToonRenderer] 머티리얼 {} 의 알파 시험 그림자 깊이 셰이더를 짓지 못해 알파 시험 없이 그림자를 그린다. {}", name, error);
+				// 셰이더 탓이면 게임에 한 번 알리고 기억한다. 컨텍스트를 잃은 탓이면 기억하지 않고 되살린 뒤 다시 짓는다.
+				if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
+					return;
+				}
+				None
+			}
+		};
+		self.depth_alpha_test_table.insert(key, entry);
 	}
 
 	//==============================================================================
@@ -4605,8 +4737,8 @@ impl ToonRenderer {
 		}
 		let light_mask_list: Vec<u32> = options.light_set_list.iter().map(|light_set| self.read_light_feature_mask(light_set)).collect(); // 빛 낱말을 이 값으로 바꿔 맞춰 볼 것. (light_set_list)
 		let mut program_requests = queue.read_program_requests(self);
-		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed);
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool)> = program_requests.request_list.iter().map(request_key).collect();
+		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested);
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
 		for other_queue in options.queue_list.iter() {
 			let other_requests = other_queue.read_program_requests(self);
 			program_requests.is_ambient_occlusion = program_requests.is_ambient_occlusion || other_requests.is_ambient_occlusion;
@@ -4618,12 +4750,12 @@ impl ToonRenderer {
 		}
 		let base_count = program_requests.request_list.len();
 		for index in 0..base_count {
-			let (material, instance_layout, base_mask, base_light_mask, is_morphed) = {
+			let (material, instance_layout, base_mask, base_light_mask, is_morphed, is_shadow_alpha_tested) = {
 				let request = &program_requests.request_list[index];
 				let Some(base_mask) = request.feature_mask else {
 					continue;
 				};
-				(request.material, request.instance_layout, base_mask, request.light_feature_mask, request.is_morphed)
+				(request.material, request.instance_layout, base_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested)
 			};
 			let mut light_feature_mask_list: Vec<u32> = Vec::new();
 			for light_mask in light_mask_list.iter() {
@@ -4633,7 +4765,7 @@ impl ToonRenderer {
 				light_feature_mask_list.push(base_light_mask | added_mask);
 			}
 			for light_feature_mask in light_feature_mask_list {
-				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask, is_morphed };
+				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask, is_morphed, is_shadow_alpha_tested };
 				if key_set.insert(request_key(&expanded)) {
 					program_requests.request_list.push(expanded);
 				}
@@ -4656,6 +4788,9 @@ impl ToonRenderer {
 				let is_morphed = request.is_morphed;
 				if !self.ensure_program_set(gl, request.material, request.instance_layout, is_morphed) {
 					continue;
+				}
+				if request.is_shadow_alpha_tested {
+					self.ensure_depth_alpha_test(gl, request.material, request.instance_layout, is_morphed);
 				}
 				if is_ambient_occlusion {
 					self.ensure_ambient_occlusion_program(gl, request.material, request.instance_layout, is_morphed);
@@ -4718,6 +4853,20 @@ impl ToonRenderer {
 			if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, is_ambient_occlusion_variant, self.color_space, &ToonRenderer::read_disabled_features(feature_mask, light_feature_mask), feature_mask & TOON_DRAW_FEATURE_MORPH != 0, true) {
 				self.pending_build_table.borrow_mut().insert(PendingKey::Variant(variant_key), PendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, key) });
 				unit_list.push(PendingKey::Variant(variant_key));
+			}
+		}
+		// 알파 시험 그림자 깊이. (alpha_cutoff 를 준 그림자 드리우개가 있는 머티리얼과 인스턴스 꼴마다 하나, 기본 칸의 것)
+		for request in request_list.request_list.iter() {
+			if !request.is_shadow_alpha_tested {
+				continue;
+			}
+			let key = (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.is_morphed);
+			if matches!(self.program_set_table.get(&key), Some(None)) || self.depth_alpha_test_table.contains_key(&key) || self.pending_build_table.borrow().contains_key(&PendingKey::DepthAlphaTest(key)) {
+				continue;
+			}
+			if let Ok(program) = ToonRenderer::start_depth_alpha_test_program(gl, request.material, request.instance_layout, self.color_space, request.is_morphed, true) {
+				self.pending_build_table.borrow_mut().insert(PendingKey::DepthAlphaTest(key), PendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, (key.0, key.1)) });
+				unit_list.push(PendingKey::DepthAlphaTest(key));
 			}
 		}
 		if !unit_list.is_empty() {
@@ -4811,6 +4960,36 @@ impl ToonRenderer {
 						}
 					}
 				}
+				PendingKey::DepthAlphaTest(key) => {
+					// 알파 시험 그림자 깊이. (기본 칸이 지어진 뒤 끝내 그 칸에 넣는다, 기본 칸을 짓지 못했으면 버린다)
+					if !self.pending_build_table.borrow().contains_key(&unit) {
+						true // 그릴 때 이미 끝냈거나 머티리얼을 지웠다.
+					}
+					else if self.pending_build_table.borrow().contains_key(&PendingKey::Set(key)) {
+						false
+					}
+					else if !matches!(self.program_set_table.get(&key), Some(Some(_))) {
+						// 쓰일 칸이 없다.
+						let taken_build = self.pending_build_table.borrow_mut().remove(&unit);
+						if let Some(pending_build) = taken_build {
+							ToonRenderer::delete_programs(gl, &pending_build.program_list);
+						}
+						true
+					}
+					else {
+						let is_complete = finish_budget > 0 && self.pending_build_table.borrow().get(&unit).is_some_and(|pending_build| pending_build.program_list.iter().all(|program| program.is_build_complete(gl)));
+						if is_complete {
+							let taken_build = self.pending_build_table.borrow_mut().remove(&unit);
+							if let Some(pending_build) = taken_build {
+								if let Some(program) = pending_build.program_list.into_iter().next() {
+									self.finish_depth_alpha_test(gl, key, &pending_build.name, Ok(program));
+								}
+							}
+							finish_budget -= 1;
+						}
+						is_complete
+					}
+				}
 				PendingKey::Variant(variant_key) => {
 					let set_key = (variant_key.0, variant_key.1, variant_key.3 & TOON_DRAW_FEATURE_MORPH != 0);
 					let is_set_waiting = self.pending_build_table.borrow().contains_key(&PendingKey::Set(set_key));
@@ -4869,12 +5048,19 @@ impl ToonRenderer {
 		let material_id = material.get_id();
 		// 미리 짓기가 맡겨 둔 것도 지운다.
 		let pending_key_list: Vec<PendingKey> = self.pending_build_table.borrow().keys().filter(|pending_key| match pending_key {
-			PendingKey::Set(key) | PendingKey::AmbientOcclusion(key) => key.0 == material_id,
+			PendingKey::Set(key) | PendingKey::AmbientOcclusion(key) | PendingKey::DepthAlphaTest(key) => key.0 == material_id,
 			PendingKey::Variant(key) => key.0 == material_id,
 		}).copied().collect();
 		for pending_key in pending_key_list {
 			if let Some(pending_build) = self.pending_build_table.borrow_mut().remove(&pending_key) {
 				ToonRenderer::delete_programs(gl, &pending_build.program_list);
+			}
+		}
+		let alpha_test_key_list: Vec<(u32, u32, bool)> = self.depth_alpha_test_table.keys().filter(|key| key.0 == material_id).copied().collect();
+		for alpha_test_key in alpha_test_key_list {
+			if let Some(Some(entry)) = self.depth_alpha_test_table.remove(&alpha_test_key) {
+				entry.program.destroy(gl);
+				self.uniform_slot_table.get_mut().remove(&entry.program.get_program());
 			}
 		}
 		let mut key_list: Vec<(u32, u32, bool)> = self.program_set_table.keys().filter(|key| key.0 == material_id).copied().collect();
@@ -5160,7 +5346,7 @@ impl ToonRenderer {
 		for program_set in self.program_set_table.values().flatten() {
 			ToonRenderer::delete_program_set(gl, program_set);
 		}
-		for entry in self.ambient_occlusion_program_table.values().flatten().filter_map(|ambient_occlusion_set| ambient_occlusion_set.solid.as_ref()).chain(self.solid_variant_table.values().flatten()) {
+		for entry in self.ambient_occlusion_program_table.values().flatten().filter_map(|ambient_occlusion_set| ambient_occlusion_set.solid.as_ref()).chain(self.solid_variant_table.values().flatten()).chain(self.depth_alpha_test_table.values().flatten()) {
 			entry.program.destroy(gl);
 		}
 		for pending_build in self.pending_build_table.borrow_mut().drain().map(|(_, pending_build)| pending_build) {
@@ -7005,6 +7191,11 @@ impl ToonRenderer {
 		if self.ambient_occlusion_input.is_some() && !self.is_shadow_pass {
 			self.ensure_ambient_occlusion_program(gl, options.material, instance_layout, is_morphed);
 		}
+		// 그림자 패스의 알파 시험 그리기는 알파 시험 그림자 깊이 프로그램으로. (처음 쓸 때 짓는다)
+		let is_alpha_tested_shadow = self.is_shadow_pass && options.alpha_cutoff > 0.0;
+		if is_alpha_tested_shadow {
+			self.ensure_depth_alpha_test(gl, options.material, instance_layout, is_morphed);
+		}
 		// 몸은 쓰는 기능 갈래만 남긴 프로그램으로. (비트는 그리기 꼴와 빛 묶음이 정한다)
 		// 몸 조각 셰이더 샘플러 한도: 머티리얼 텍스처와 이 그리기가 켠 내장 샘플러를 더해 넘으면 그림자, 바깥선, 몸 모두 건너뛰고 한 번 알린다. (원본 readBodyProgramSet)
 		let mut feature_mask = TOON_DRAW_FEATURE_ALL;
@@ -7092,14 +7283,30 @@ impl ToonRenderer {
 		};
 		ToonRenderer::apply_front_face(gl, if is_mirrored { glow::CW } else { glow::CCW });
 
-		// 그림자 패스. (몸의 깊이만)
+		// 그림자 패스. (몸의 깊이만, alpha_cutoff 를 준 그리기는 바탕 텍스처 알파와 틴트 알파로 버리는 알파 시험 그림자 깊이로)
 		if self.is_shadow_pass {
-			let depth_entry = &program_set.depth;
+			let depth_entry = match self.depth_alpha_test_table.get(&key) {
+				Some(Some(alpha_test_entry)) if is_alpha_tested_shadow => {
+					alpha_test_entry
+				}
+				_ => {
+					&program_set.depth
+				}
+			};
 			depth_entry.program.use_program(gl);
 			self.upload_frame_uniforms(gl, depth_entry);
 			self.upload_draw_uniforms(gl, &depth_entry.program, model_matrix, is_skinned, instanced_mode, options.joint_matrices);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, &depth_entry.program, mesh.morph.as_ref(), morph_weights);
+			}
+			if is_alpha_tested_shadow && matches!(self.depth_alpha_test_table.get(&key), Some(Some(_))) {
+				// 재질 블록과 바탕 텍스처. (몸과 같은 블록, 같은 유닛)
+				let mut material_blocks = self.material_blocks.borrow_mut();
+				write_material_block_values(&mut material_blocks.values, &options);
+				let block_index = self.read_uniform_block(gl, &mut material_blocks);
+				self.bind_block(gl, &mut material_blocks, block_index);
+				drop(material_blocks);
+				self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
 			}
 			if let Some(on_before_draw) = options.on_before_draw {
 				on_before_draw(&depth_entry.program, gl, ToonProgramKind::Depth);
@@ -8022,6 +8229,35 @@ mod tests {
 		assert_eq!(ToonRenderer::read_disabled_features(TOON_DRAW_FEATURE_ALL ^ TOON_DRAW_FEATURE_SHADOW, TOON_LIGHT_FEATURE_ALL ^ TOON_LIGHT_FEATURE_RIM), vec!["rim", "shadow"]);
 		assert_eq!(ToonRenderer::read_disabled_features(0, 0), TOON_FEATURE_DEFINE_LIST.to_vec());
 		assert!(ToonRenderer::read_disabled_features(TOON_DRAW_FEATURE_ALL | TOON_DRAW_FEATURE_MORPH, TOON_LIGHT_FEATURE_ALL).is_empty());
+	}
+
+	//==============================================================================
+	/// 알파 시험 그림자 깊이 셰이더와 재질 블록 선언은 원본과 글자까지 같다. 알파 시험 소스는 알파 시험 없는 깊이 소스와 다르고, 알파 시험 없는 깊이 소스에는 discard 가 없다.
+	//==============================================================================
+	#[test]
+	fn depth_alpha_test_shaders_match_original() {
+		let sources = compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &[], false);
+		assert!(sources.depth_alpha_test_fragment_shader.contains("discard"));
+		assert!(!sources.depth_fragment_shader.contains("discard"));
+		assert_ne!(sources.depth_alpha_test_vertex_shader, sources.depth_vertex_shader);
+		assert!(sources.depth_alpha_test_fragment_shader.contains(material_block_chunk!()));
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		let Ok(original) = std::fs::read_to_string(format!("{}/src/graphics3d/toon/toonrenderer.js", path)) else {
+			println!("(원본 저장소가 없어 알파 시험 그림자 깊이 글자 견주기는 건너뜀)");
+			return;
+		};
+		let read_template = |head: &str| -> Option<String> {
+			let start = original.find(head)? + head.len();
+			Some(original[start..start + original[start..].find("`;")?].to_string())
+		};
+		let Some(material_block) = read_template("const MATERIAL_BLOCK_CHUNK = `") else {
+			println!("(원본이 알파 시험 그림자 깊이보다 옛 판이라 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(material_block, material_block_chunk!());
+		assert_eq!(read_template("const DEPTH_ALPHA_TEST_VERTEX_BODY = `").expect("원본 알파 시험 정점 글"), DEPTH_ALPHA_TEST_VERTEX_BODY);
+		let fragment = read_template("const DEPTH_ALPHA_TEST_FRAGMENT_SHADER = `").expect("원본 알파 시험 조각 글").replace("${MATERIAL_BLOCK_CHUNK}", &material_block);
+		assert_eq!(fragment, DEPTH_ALPHA_TEST_FRAGMENT_SHADER);
 	}
 
 	//==============================================================================
