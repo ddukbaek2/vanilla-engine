@@ -273,6 +273,7 @@ macro_rules! frame_block_chunk {
 	float pointLightShadowSlots[8];
 	vec4 shadowBias;
 	float ambientOcclusionDirectLightingStrength;
+	float frameTime;
 };
 "
 	};
@@ -2985,6 +2986,17 @@ fn read_morph_extent(morph_targets: &[MorphTarget]) -> f64 {
 }
 
 //==============================================================================
+/// 엔진 시각을 렌더러의 프레임 시각으로 넘기기. (원본 applyEngineFrameTime, ToonDrawQueue 와 ToonView3D 가 그리기 전에 부른다, 엔진이 없으면 렌더러 값 그대로)
+//==============================================================================
+pub(crate) fn apply_engine_frame_time(renderer: &mut ToonRenderer) {
+	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
+		return;
+	};
+	let time = engine.get_time_manager().get_time();
+	renderer.set_frame_time(time);
+}
+
+//==============================================================================
 /// 그리기가 쓸 모프 가중치. (모형에 모프 타깃이 없거나 가중치가 모두 0 에 가까우면 None, 그 그리기는 모프 없는 프로그램으로 그린다)
 /// - 꼴의 morph_weights 를 주지 않으면 모형의 기본 가중치(GLB 의 mesh.weights)를 쓴다.
 /// - ToonRenderer, ToonScreenOutline, ToonDrawQueue(그림자 캐시의 드리우개 기록, 미리 짓기)가 같은 것으로 가린다. 가중치는 그릴 때마다 읽는다.
@@ -3314,6 +3326,8 @@ pub struct ToonRenderer {
 	light_set: ToonLightSet,
 	outline_color: [f64; 4],
 	is_hdr_output: bool,
+	/// 셰이더 시간 애니메이션이 읽는 프레임 시각. (초, 원본 #frameTime, set_frame_time)
+	frame_time: f64,
 	shadow_input: Option<ToonShadowInput>,
 	is_shadow_pass: bool,
 	/// 프레임 값이 바뀔 때마다 오르는 번호. (프로그램마다 마지막으로 올린 번호와 견준다)
@@ -3865,6 +3879,7 @@ impl ToonRenderer {
 			light_set: ToonLightSet::new(),
 			outline_color: [0.05, 0.05, 0.08, 1.0],
 			is_hdr_output: false,
+			frame_time: 0.0,
 			shadow_input: None,
 			is_shadow_pass: false,
 			frame_serial: 1,
@@ -6385,6 +6400,8 @@ impl ToonRenderer {
 		values[63] = ambient_occlusion_input.map(|input| input.origin[1] as f32).unwrap_or(0.0);
 		// 모서리 어둠이 직접 빛에 미치는 몫. (걸지 않았으면 0)
 		values[168] = ambient_occlusion_input.map(|input| input.direct_lighting_strength as f32).unwrap_or(0.0);
+		// 프레임 시각. (set_frame_time 의 초, 블록 끝의 std140 채움 자리라 블록 크기는 그대로)
+		values[169] = self.frame_time as f32;
 		// 점광 그림자. (칸 넷의 자리, 앞, 위, 첫 칸과 점광마다의 칸 번호, 없으면 0)
 		values[68..164].fill(0.0);
 		if let Some(local_shadow_input) = self.local_shadow_input.as_ref() {
@@ -7524,6 +7541,44 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn get_outline_distance_scale(&self) -> [f64; 3] {
 		self.outline_distance_scale
+	}
+
+	//==============================================================================
+	/// 프레임 시각 설정. (원본 setFrameTime, 셰이더의 시간 애니메이션이 읽는 초, 프레임 블록 ToonFrame 의 frameTime, 기본 0)
+	/// - 유니티 셰이더의 _Time, 언리얼 머티리얼의 Time 노드와 같은 뜻이다. ToonDrawQueue 의 그리기와 ToonView3D 는 엔진 시각(TimeManager::get_time)을 스스로 넘긴다.
+	/// - 렌더러를 바로 쓰면 그리기 전에 넘긴다. 바뀌면 다음 그리기부터 프레임 블록에 들어간다. 쓰는 기능이 없으면 화면은 그대로다.
+	///
+	/// # 인자
+	/// - `seconds`: 프레임 시각. (초, 수가 아니면 0)
+	///
+	/// # 예제
+	/// 엔진 없이 렌더러를 쓸 때 프레임마다 시각 넘기기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn draw_frame(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, seconds: f64) {
+	/// 	renderer.set_frame_time(seconds);
+	/// 	assert_eq!(renderer.get_frame_time(), seconds);
+	/// 	let _ = gl;
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_frame_time(&mut self, seconds: f64) {
+		let frame_time = if seconds.is_finite() { seconds } else { 0.0 };
+		if frame_time != self.frame_time {
+			self.frame_time = frame_time;
+			self.frame_serial += 1;
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 시각 반환. (원본 getFrameTime, set_frame_time 의 값, 기본 0)
+	///
+	/// # 돌려줌
+	/// 프레임 시각. (초)
+	//==============================================================================
+	pub fn get_frame_time(&self) -> f64 {
+		self.frame_time
 	}
 
 	//==============================================================================

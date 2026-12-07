@@ -44,7 +44,7 @@ use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
-use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -809,6 +809,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `camera`: Camera3D.
 	//==============================================================================
 	pub fn draw(&self, gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D) {
+		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
 		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
 		renderer.begin_frame_with_camera(gl, camera);
@@ -830,6 +831,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `projection_matrix`: 투영 행렬.
 	//==============================================================================
 	pub fn draw_with_matrices(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		self.draw_line_ids(gl, renderer, view_matrix, projection_matrix);
 		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix);
 		renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);

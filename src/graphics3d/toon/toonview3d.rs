@@ -35,7 +35,7 @@ use crate::core::graphic::{BlendMode, Graphic, FLOATS_PER_VERTEX};
 use crate::core::node::worldnode::NodeTransform;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-use crate::graphics3d::toon::toonrenderer::ToonRenderer;
+use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, ToonRenderer};
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer};
 
 /// 렌더 스케일 최솟값.
@@ -478,6 +478,7 @@ impl Component for ToonView3D {
 			return;
 		}
 		self.camera.set_aspect_ratio(screen_rect.size.x / screen_rect.size.y);
+		apply_engine_frame_time(&mut renderer.borrow_mut()); // 셰이더 시간 애니메이션의 프레임 시각. (그리기 함수가 렌더러를 바로 써도 엔진 시각)
 		if self.render_scale != 1.0 {
 			self.draw_with_render_scale(graphic, &renderer);
 			return;

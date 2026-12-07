@@ -113,6 +113,11 @@ harness = false
 name = "toonsamplerlimit"
 harness = false
 
+# 툰 프레임 시각 엔진 시험. (원본 tests/graphics3d/toonframetimechrome.test.mjs 의 엔진이 있는 몫)
+[[test]]
+name = "toonframetime"
+harness = false
+
 # 해 그림자 치우침 찍기 시험. (원본 tests/graphics3d/shadowbiaschrome.test.mjs 와 같은 장면)
 [[test]]
 name = "shadowbias"

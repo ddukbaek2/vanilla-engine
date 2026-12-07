@@ -937,3 +937,59 @@ fn morph_prewarm_removes_mid_scene_builds_and_keeps_pixels() {
 	}
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
+
+//==============================================================================
+/// 툰 프레임 시각: 기본 0, set_frame_time 의 값이 프레임 블록으로 셰이더에 닿고, 수가 아니면 0, 엔진이 없으면 그리기 줄이 렌더러 값을 그대로 쓴다.
+/// (원본 tests/graphics3d/toonframetimechrome.test.mjs 의 엔진 없는 몫, 엔진이 있을 때는 tests/toonframetime.rs)
+//==============================================================================
+#[test]
+fn frame_time_reaches_shader_without_engine() {
+	use super::toonmaterial::{ToonMaterial, ToonMaterialChunks};
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let mut builder = MeshBuilder::new();
+	builder.add_part(&create_box_geometry(4.0, 4.0, 0.2), &Matrix4::create_identity(), "#ffffff", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).expect("모형");
+	// 빛을 받지 않는 몸에 fract(frameTime) 을 회색으로 낸다.
+	let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("frameTimeProbe"), surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.isUnlit = true; surface.baseColor = vec3(fract(frameTime)); }"), ..ToonMaterialChunks::default() });
+	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	let projection_matrix = Matrix4::create_perspective(0.8, 1.0, 0.1, 10.0);
+	let options = ToonDrawOptions { material: Some(&material), receives_shadow: false, ..ToonDrawOptions::default() };
+	let read_center = |pixels: &[u8]| pixels[(((SIZE / 2) * SIZE + SIZE / 2) * 4) as usize];
+	let draw_with_renderer = |renderer: &mut ToonRenderer| {
+		target.clear();
+		renderer.begin_frame_with_matrices(gl, &view_matrix, &projection_matrix);
+		renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), options);
+		renderer.end_frame(gl);
+		read_center(&target.read_pixels())
+	};
+	let default_time = renderer.get_frame_time();
+	let at_zero = draw_with_renderer(&mut renderer);
+	renderer.set_frame_time(12.25);
+	let at_quarter = draw_with_renderer(&mut renderer);
+	renderer.set_frame_time(7.75);
+	let at_three_quarter = draw_with_renderer(&mut renderer);
+	renderer.set_frame_time(3.5);
+	let at_half = draw_with_renderer(&mut renderer);
+	renderer.set_frame_time(f64::NAN);
+	let not_number = renderer.get_frame_time();
+	// 엔진이 없으면 그리기 줄은 렌더러 값을 그대로 둔다.
+	let mut queue = ToonDrawQueue::new();
+	queue.add_mesh(&mesh, &Matrix4::create_identity(), options);
+	renderer.set_frame_time(3.5);
+	target.clear();
+	queue.draw_with_matrices(gl, &mut renderer, &view_matrix, &projection_matrix);
+	let queue_time = renderer.get_frame_time();
+	let queue_center = read_center(&target.read_pixels());
+	eprintln!("frameTime 0, 12.25, 7.75, 3.5 의 가운데 화소 {}, {}, {}, {}, 그리기 줄(엔진 없음) 시각 {} 화소 {}", at_zero, at_quarter, at_three_quarter, at_half, queue_time, queue_center);
+	assert!(default_time == 0.0 && at_zero == 0, "기본 프레임 시각 0 ({}, {})", default_time, at_zero);
+	assert!(at_quarter > at_zero && at_half > at_quarter && at_three_quarter > at_half, "frameTime 이 셰이더에 닿음 (fract 0, 0.25, 0.5, 0.75 차례로 밝아짐: {}, {}, {}, {})", at_zero, at_quarter, at_half, at_three_quarter);
+	assert_eq!(not_number, 0.0, "수가 아니면 0");
+	assert!(queue_time == 3.5 && queue_center == at_half, "엔진이 없으면 그리기 줄이 렌더러 값을 그대로 씀 ({}, {})", queue_time, queue_center);
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
