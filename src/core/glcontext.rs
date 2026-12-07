@@ -573,10 +573,11 @@ impl GlContext {
 
 	//==============================================================================
 	/// 프로그램 값 묻기. (원본 getProgramParameter, LINK_STATUS 는 상태 캐시가 보고 기억한다)
+	/// - 웹의 COMPLETION_STATUS(KHR_parallel_shader_compile)는 불로 읽어 1 이나 0 으로 돌려준다. WebGL 은 그 값을 수가 아니라 불로 주는데 glow 의 get_program_parameter_i32 는 수만 읽어 늘 0 이 된다.
 	///
 	/// # 인자
 	/// - `program`: 물을 프로그램.
-	/// - `parameter`: 물을 값. (LINK_STATUS, ACTIVE_UNIFORMS 같은 것)
+	/// - `parameter`: 물을 값. (LINK_STATUS, ACTIVE_UNIFORMS, COMPLETION_STATUS 같은 것)
 	///
 	/// # 돌려줌
 	/// 그 값.
@@ -584,6 +585,11 @@ impl GlContext {
 	pub unsafe fn get_program_parameter_i32(&self, program: GlProgram, parameter: u32) -> i32 {
 		if parameter == glow::LINK_STATUS {
 			return unsafe { glstatecache::get_program_link_status(&self.context, program) } as i32;
+		}
+		// glow 의 웹 get_program_completion_status 는 확장을 켜지 않은 컨텍스트에서 멈추므로(panic) 확장이 있을 때만 그 길로 묻는다.
+		#[cfg(target_arch = "wasm32")]
+		if parameter == glow::COMPLETION_STATUS && self.context.supported_extensions().contains("KHR_parallel_shader_compile") {
+			return unsafe { self.context.get_program_completion_status(program) } as i32;
 		}
 		unsafe { self.context.get_program_parameter_i32(program, parameter) }
 	}
