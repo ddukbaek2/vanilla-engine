@@ -452,9 +452,65 @@ impl ShaderProgram {
 				gl.delete_shader(vertex_shader);
 				gl.delete_shader(fragment_shader);
 			}
+			// 웹: 병렬 컴파일 중(링크 결과를 브라우저가 아직 못 받음)이면 GL 의 지우기는 끝난 뒤로 미룬다. (원본 deleteProgramAfterLink)
+			#[cfg(target_arch = "wasm32")]
+			if !is_link_settled(gl, program) {
+				DEFERRED_DELETION_LIST.with(|list| list.borrow_mut().push(program));
+				return;
+			}
 			crate::core::glstatecache::delete_program(gl, program);
 		}
 	}
+}
+
+// 링크가 끝났다는 것을 아직 모르는 채 지우기를 미룬 프로그램. (웹만, delete_settled_programs 가 프레임마다 끝난 것부터 지운다)
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+	static DEFERRED_DELETION_LIST: RefCell<Vec<crate::core::graphic::GlProgram>> = const { RefCell::new(Vec::new()) };
+}
+
+//==============================================================================
+/// 링크 결과를 브라우저가 받았는지. (원본 isLinkSettled, 확장이 없거나 컨텍스트를 잃었으면 true, 물을 뿐 주 스레드를 막지 않는다)
+/// - 크롬은 KHR_parallel_shader_compile 을 켠 컨텍스트에서 링크마다 GPU 프로세스에 링크가 끝났는지 묻는 쿼리를 걸고 끝날 때까지 다시 묻는다.
+///   크롬 158 은 그 사이 프로그램이 지워지면 지운 프로그램의 링크 결과를 읽어 GL_INVALID_VALUE 를 남기고 다음 getError 가 그것을 돌려준다. (원본 03178f7)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn is_link_settled(gl: &GlContext, program: crate::core::graphic::GlProgram) -> bool {
+	if gl.is_context_lost() || !ShaderProgram::is_parallel_compile_supported(gl) {
+		return true;
+	}
+	unsafe { gl.get_program_parameter_i32(program, COMPLETION_STATUS) != 0 }
+}
+
+//==============================================================================
+/// 미룬 프로그램 가운데 링크 결과를 받은 것 지우기. (프레임마다 부른다, 원본 deleteSettledPrograms, 컨텍스트를 잃었으면 다 지운다)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn delete_settled_programs(gl: &GlContext) {
+	DEFERRED_DELETION_LIST.with(|list| {
+		let mut list = list.borrow_mut();
+		if list.is_empty() {
+			return;
+		}
+		list.retain(|&program| {
+			if is_link_settled(gl, program) {
+				unsafe {
+					crate::core::glstatecache::delete_program(gl, program);
+				}
+				false
+			}
+			else {
+				true
+			}
+		});
+	});
+}
+
+//==============================================================================
+/// 데스크탑은 미루는 일이 없다. (OpenGL 에는 그 크롬 GPU 프로세스 쿼리가 없다)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn delete_settled_programs(_gl: &GlContext) {
 }
 
 //==============================================================================
