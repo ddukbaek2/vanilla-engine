@@ -43,6 +43,64 @@ const DEFAULT_SHADOW_NORMAL_BIAS: f64 = 1.0;
 const CUBE_FACE_FORWARDS: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
 const CUBE_FACE_UPS: [[f64; 3]; 6] = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
 
+/// 점광과 스포트라이트 그림자의 기본 가까운 거리. (read_point_light_shadow_near)
+const POINT_LIGHT_SHADOW_DEFAULT_NEAR: f64 = 0.05;
+/// 빛이 닿는 거리가 끝없음(0)일 때의 그림자 먼 거리. (read_point_light_shadow_far)
+const POINT_LIGHT_SHADOW_DEFAULT_FAR: f64 = 30.0;
+
+//==============================================================================
+/// 점광과 스포트라이트 그림자의 가까운 거리 읽기. (원본 readPointLightShadowNear 와 같다)
+/// - 하한은 0.001 과 빛이 닿는 거리 x 0.01 가운데 작은 쪽이다. (그림자 Near Plane 꼴, 아주 작은 빛도 둘레가 잘리지 않는다)
+/// - 주지 않으면(None) 0.05 와 빛이 닿는 거리 x 0.05 가운데 작은 쪽이다.
+/// - 빛이 닿는 거리가 0 이하(끝없음)면 먼 거리 30 으로 셈한다. 한 번 셈한 값을 다시 넣어도 같은 값이다.
+///
+/// # 인자
+/// - `shadow_near`: 빛이 준 가까운 거리. (없으면 None)
+/// - `range`: 빛이 닿는 거리. (0 이면 끝없음)
+///
+/// # 돌려줌
+/// 그림자 칸의 가까운 거리.
+///
+/// # 예제
+/// ```rust
+/// use vanilla::read_point_light_shadow_near;
+///
+/// assert_eq!(read_point_light_shadow_near(None, 8.0), 0.05);
+/// assert_eq!(read_point_light_shadow_near(None, 0.0025), 0.000125);
+/// assert_eq!(read_point_light_shadow_near(Some(0.0001), 8.0), 0.001);
+/// ```
+//==============================================================================
+pub fn read_point_light_shadow_near(shadow_near: Option<f64>, range: f64) -> f64 {
+	let shadow_range = if range > 0.0 { range } else { POINT_LIGHT_SHADOW_DEFAULT_FAR };
+	match shadow_near {
+		None => POINT_LIGHT_SHADOW_DEFAULT_NEAR.min(shadow_range * 0.05),
+		Some(shadow_near) => (0.001f64).min(shadow_range * 0.01).max(shadow_near),
+	}
+}
+
+//==============================================================================
+/// 점광과 스포트라이트 그림자의 먼 거리 읽기. (원본 readPointLightShadowFar 와 같다, 가까운 거리에 닿아도 빛이 닿는 거리 x 0.01 만큼은 남긴다)
+///
+/// # 인자
+/// - `shadow_near`: read_point_light_shadow_near 의 가까운 거리.
+/// - `range`: 빛이 닿는 거리. (0 이면 30)
+///
+/// # 돌려줌
+/// 그림자 칸의 먼 거리.
+///
+/// # 예제
+/// ```rust
+/// use vanilla::read_point_light_shadow_far;
+///
+/// assert_eq!(read_point_light_shadow_far(0.05, 8.0), 8.0);
+/// assert_eq!(read_point_light_shadow_far(0.05, 0.0), 30.0);
+/// ```
+//==============================================================================
+pub fn read_point_light_shadow_far(shadow_near: f64, range: f64) -> f64 {
+	let shadow_range = if range > 0.0 { range } else { POINT_LIGHT_SHADOW_DEFAULT_FAR };
+	(shadow_near + shadow_range * 0.01).max(shadow_range)
+}
+
 //==============================================================================
 /// 그림자 깊이를 다시 그리는 방식. (원본 ShadowUpdateMode, ShadowMap 과 ShadowAtlas 의 set_update_mode, ToonDrawQueue::draw_shadows 와 draw_local_shadows 가 따른다)
 /// - EveryFrame: 매 프레임 드리우개 전부를 다시 그린다.
@@ -696,7 +754,7 @@ pub struct ShadowAtlasTile {
 /// 	direction: None,
 /// 	outer_cone_angle: 0.0,
 /// 	range: 10.0,
-/// 	shadow_near: 0.05,
+/// 	shadow_near: Some(0.05),
 /// 	casts_shadow: true,
 /// };
 /// let spot_light = ShadowAtlasLightSource {
@@ -719,8 +777,8 @@ pub struct ShadowAtlasLightSource {
 	pub outer_cone_angle: f64,
 	/// 먼 거리. (0 이면 30)
 	pub range: f64,
-	/// 가까운 거리.
-	pub shadow_near: f64,
+	/// 가까운 거리. (None 이면 0.05 와 range x 0.05 가운데 작은 쪽, 하한은 0.001 과 range x 0.01 가운데 작은 쪽, read_point_light_shadow_near)
+	pub shadow_near: Option<f64>,
 	/// 그림자를 드리울지.
 	pub casts_shadow: bool,
 }
@@ -795,8 +853,8 @@ impl ShadowAtlas {
 			if !light_source.casts_shadow || self.light_list.len() >= SHADOW_ATLAS_MAXIMUM_LIGHTS {
 				continue;
 			}
-			let near = light_source.shadow_near.max(0.001);
-			let far = (if light_source.range > 0.0 { light_source.range } else { 30.0 }).max(near + 0.01);
+			let near = read_point_light_shadow_near(light_source.shadow_near, light_source.range);
+			let far = read_point_light_shadow_far(near, light_source.range);
 			let mut light = ShadowAtlasLight { light_index, position: light_source.position, forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0], tangent: 0.0, near, far, first_tile: tile_count };
 			match light_source.direction {
 				Some(direction) => {

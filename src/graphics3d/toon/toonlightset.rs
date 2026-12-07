@@ -47,7 +47,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::core::graphic::GlTexture;
-use crate::graphics3d::shadowmap::ShadowAtlasLightSource;
+use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ShadowAtlasLightSource};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기)
 pub const TOON_MAXIMUM_POINT_LIGHTS: usize = 8;
@@ -95,8 +95,8 @@ pub struct ToonPointLight {
 	pub outer_cone_angle: f64,
 	/// 그림자를 드리울지. (ShadowAtlas 가 칸을 준다)
 	pub casts_shadow: bool,
-	/// 그림자의 가까운 거리. (먼 거리는 range, 0 이면 30)
-	pub shadow_near: f64,
+	/// 그림자의 가까운 거리. (None 이면 0.05 와 range x 0.05 가운데 작은 쪽, 하한은 0.001 과 range x 0.01 가운데 작은 쪽, range 0 은 30 으로 셈, 먼 거리는 range)
+	pub shadow_near: Option<f64>,
 }
 
 impl Default for ToonPointLight {
@@ -104,7 +104,7 @@ impl Default for ToonPointLight {
 	/// 기본값. (원본의 기본 꼴과 같다)
 	//==============================================================================
 	fn default() -> Self {
-		ToonPointLight { position: [0.0; 3], color: [1.0; 3], intensity: 1.0, range: 0.0, decay: 2.0, range_exponent: 4.0, wrap: 0.0, direction: None, inner_cone_angle: 0.0, outer_cone_angle: std::f64::consts::FRAC_PI_4, casts_shadow: false, shadow_near: 0.05 }
+		ToonPointLight { position: [0.0; 3], color: [1.0; 3], intensity: 1.0, range: 0.0, decay: 2.0, range_exponent: 4.0, wrap: 0.0, direction: None, inner_cone_angle: 0.0, outer_cone_angle: std::f64::consts::FRAC_PI_4, casts_shadow: false, shadow_near: None }
 	}
 }
 
@@ -691,7 +691,7 @@ impl ToonLightSet {
 				direction: point_light.direction.map(normalize_direction),
 				inner_cone_angle: point_light.inner_cone_angle.max(0.0),
 				outer_cone_angle: point_light.outer_cone_angle.max(0.0001),
-				shadow_near: point_light.shadow_near.max(0.001),
+				shadow_near: Some(read_point_light_shadow_near(point_light.shadow_near, point_light.range.max(0.0))),
 				..*point_light
 			})
 			.collect();
@@ -902,13 +902,13 @@ mod tests {
 		let mut light_set = ToonLightSet::new();
 		light_set.set_point_lights(&[
 			ToonPointLight { position: [1.0, 2.0, 3.0], range: 4.0, ..ToonPointLight::default() },
-			ToonPointLight { position: [0.0, 3.0, 0.0], range: 6.0, direction: Some([0.0, -1.0, 0.0]), outer_cone_angle: 0.5, casts_shadow: true, shadow_near: 0.0, ..ToonPointLight::default() },
+			ToonPointLight { position: [0.0, 3.0, 0.0], range: 6.0, direction: Some([0.0, -1.0, 0.0]), outer_cone_angle: 0.5, casts_shadow: true, shadow_near: Some(0.0), ..ToonPointLight::default() },
 		]);
 		let light_source_list = light_set.read_shadow_light_sources();
 		assert_eq!(light_source_list.len(), 2);
 		assert!(!light_source_list[0].casts_shadow);
 		assert!(light_source_list[1].casts_shadow);
-		assert!(light_source_list[1].shadow_near > 0.0);
+		assert!(light_source_list[1].shadow_near.unwrap() > 0.0);
 		let usage = light_set.get_light_color_usage();
 		assert!(usage.base && usage.shade && usage.highlight && usage.rim && usage.shade_rim && usage.matcap && usage.angel_ring && usage.outline);
 		light_set.set_light_color_usage(ToonLightColorUsage { outline: false, ..ToonLightColorUsage::default() });
