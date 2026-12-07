@@ -48,6 +48,8 @@ pub use desktop::gamepadhaptics::{release_disconnected_gamepad_haptics, vibrate_
 // 최대 FPS 제한의 프레임 세기. (웹이 쓴다, 원본 engine.js 의 프레임 세기)
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod framelimiter;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod responsecheck;
 // 다시 들어와도 안전한 사건 보내기. (웹 리스너가 쓴다, 프레임 안에서 온 사건은 쌓았다가 프레임 끝에 처리한다)
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod eventqueue;

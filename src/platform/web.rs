@@ -561,7 +561,7 @@ async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>
 	};
 	let response_value = wasm_bindgen_futures::JsFuture::from(response_promise).await.map_err(|error| format!("애셋 받기 실패 ({}): {}", asset_location, describe_js_error(error)))?;
 	let response: web_sys::Response = response_value.dyn_into().map_err(|_| format!("애셋 응답이 아님 ({})", asset_location))?;
-	if !response.ok() {
+	if !is_fetch_response_success(&response, asset_location) {
 		return Err(format!("애셋 받기 실패 ({}): HTTP {}", asset_location, response.status()));
 	}
 	let content_type = read_response_content_type(&response);
@@ -569,6 +569,27 @@ async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>
 	let array_buffer = wasm_bindgen_futures::JsFuture::from(array_buffer_promise).await.map_err(|error| format!("애셋 본문 읽기 실패 ({}): {}", asset_location, describe_js_error(error)))?;
 	let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
 	Ok((bytes, content_type))
+}
+
+//==============================================================================
+/// 응답이 성공인지 보기. (공용 판정 platform/responsecheck.rs, 응답 주소, 요청 주소, 지금 페이지 주소 차례로 스킴을 읽는다)
+//==============================================================================
+pub(crate) fn is_fetch_response_success(response: &web_sys::Response, asset_location: &str) -> bool {
+	if response.ok() {
+		return true;
+	}
+	let mut scheme = crate::platform::responsecheck::read_scheme(&response.url());
+	if scheme.is_none() {
+		scheme = crate::platform::responsecheck::read_scheme(asset_location);
+	}
+	if scheme.is_none() {
+		scheme = web_sys::window()
+			.and_then(|window| js_sys::Reflect::get(&window, &JsValue::from_str("location")).ok())
+			.and_then(|location| js_sys::Reflect::get(&location, &JsValue::from_str("protocol")).ok())
+			.and_then(|protocol| protocol.as_string())
+			.map(|protocol| protocol.trim_end_matches(':').to_ascii_lowercase());
+	}
+	crate::platform::responsecheck::is_response_success(false, response.status(), response.body().is_some(), scheme.as_deref())
 }
 
 //==============================================================================
