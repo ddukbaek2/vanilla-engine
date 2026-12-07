@@ -831,7 +831,7 @@ struct OldFaceScene {
 	applied_sliders: [f64; SLIDER_COUNT],
 	pointer_position: Option<Vector2>,
 	has_pointer_moved: bool,
-	intro_start: web_time::Instant,
+	intro_start_seconds: f64,
 	statistics: RenderStatistics,
 	graph: GraphState,
 	pass_timer: PassTimer,
@@ -846,7 +846,7 @@ struct OldFaceScene {
 	menu_row_band_ids: Vec<NodeId>,
 	frame_start_instant: web_time::Instant,
 	menu_test_frame: u32,
-	loading_done_instant: Option<web_time::Instant>,
+	loading_done_seconds: Option<f64>,
 }
 
 //==============================================================================
@@ -1533,15 +1533,17 @@ impl OldFaceScene {
 			return;
 		}
 		// 다 되면 막대를 채우고 1.4 초 동안 ease 로 사라진다. (원본 opacity 1.4s ease 뒤 pointer-events none)
-		let is_first_done_frame = self.loading_done_instant.is_none();
-		let done_instant = *self.loading_done_instant.get_or_insert_with(web_time::Instant::now);
+		// 시각은 엔진 시계로 읽는다. (찍기 모드는 프레임 번호 x 1/60 초라 실행마다 같은 화면)
+		let now_seconds = Engine::get_engine().unwrap().get_time_manager().get_realtime_since_startup();
+		let is_first_done_frame = self.loading_done_seconds.is_none();
+		let done_seconds = *self.loading_done_seconds.get_or_insert(now_seconds);
 		if is_first_done_frame {
 			node_tree[fill_id].set_content_size(Vector2::create(260.0, 2.0));
 			if let Some(label) = node_tree[detail_id].get_component_mut::<UILabel>() {
 				label.set_text(&format!("WRINKLES.JSON  {} / {}", total, total));
 			}
 		}
-		let progress = (done_instant.elapsed().as_secs_f64() / 1.4).min(1.0);
+		let progress = ((now_seconds - done_seconds) / 1.4).min(1.0);
 		let ease = create_bezier_easing(0.25, 0.1, 0.25, 1.0);
 		if progress >= 1.0 {
 			node_tree[loading_id].set_visible(false);
@@ -1553,7 +1555,7 @@ impl OldFaceScene {
 
 	fn apply_intro(&mut self) {
 		let ease = create_bezier_easing(0.16, 1.0, 0.3, 1.0);
-		let seconds = self.intro_start.elapsed().as_secs_f64();
+		let seconds = Engine::get_engine().unwrap().get_time_manager().get_realtime_since_startup() - self.intro_start_seconds;
 		let title_progress = ease((seconds / 3.2).min(1.0));
 		let panel_progress = ease((seconds / 2.4).min(1.0));
 		let ui = match &self.ui {
@@ -1798,7 +1800,7 @@ impl OldFaceScene {
 			applied_sliders: OptionValues::new().sliders,
 			pointer_position: None,
 			has_pointer_moved: false,
-			intro_start: web_time::Instant::now(),
+			intro_start_seconds: Engine::get_engine().unwrap().get_time_manager().get_realtime_since_startup(),
 			statistics: RenderStatistics { smoothed_frame_seconds: 1.0 / 60.0, draw_call_count: 0, hud_top: 0.0, cpu_frame_milliseconds: 0.0, memory_sample_instant: None, gpu_memory_bytes: 0.0, gpu_memory_text: String::new(), triangle_count: 0.0, vertex_count: 0, morph_target_count: 0, scene_draw_call_count: 0 },
 			graph: GraphState { scroll_offset: 0.0, maximum_scroll: 0.0, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, is_dragging: false, last_pointer_y: 0.0 },
 			pass_timer: PassTimer { is_supported: false, pending_list: Vec::new(), current: None, milliseconds: Vec::new() },
@@ -1813,7 +1815,7 @@ impl OldFaceScene {
 			menu_row_band_ids: Vec::new(),
 			frame_start_instant: web_time::Instant::now(),
 			menu_test_frame: 0,
-			loading_done_instant: None,
+			loading_done_seconds: None,
 		}
 	}
 

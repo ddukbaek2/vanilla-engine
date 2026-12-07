@@ -37,6 +37,8 @@ pub const NEGATIVE_INFINITY: f64 = f64::NEG_INFINITY;
 thread_local! {
 	/// 난수 상태. (xorshift64*, 처음 쓸 때 시각으로 씨앗을 정한다)
 	static RANDOM_STATE: Cell<u64> = const { Cell::new(0) };
+	// 씨앗을 준 난수 상태. (set_random_seed, 있으면 random 이 SeededRandom 과 같은 수열을 쓴다)
+	static SEEDED_RANDOM_STATE: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 //==============================================================================
@@ -345,6 +347,15 @@ pub fn lerp(from: f64, to: f64, time: f64) -> f64 {
 /// 0 이상 1 미만 난수. (2 의 -24 제곱 단위, 스레드마다 상태를 따로 둔다)
 //==============================================================================
 pub fn random() -> f64 {
+	if let Some(seeded_state) = SEEDED_RANDOM_STATE.with(|state| state.get()) {
+		// 씨앗을 준 뒤는 SeededRandom 과 같은 수열이다. (원본 Math.random 의 setRandomSeed 뒤와 같다)
+		let next_state = seeded_state.wrapping_add(0x6D2B79F5);
+		SEEDED_RANDOM_STATE.with(|state| state.set(Some(next_state)));
+		let mut mixed = next_state;
+		mixed = (mixed ^ (mixed >> 15)).wrapping_mul(mixed | 1);
+		mixed ^= mixed.wrapping_add((mixed ^ (mixed >> 7)).wrapping_mul(mixed | 61));
+		return (mixed ^ (mixed >> 14)) as f64 / 4294967296.0;
+	}
 	RANDOM_STATE.with(|random_state| {
 		let mut state = random_state.get();
 		if state == 0 {
@@ -358,6 +369,31 @@ pub fn random() -> f64 {
 		let mixed = state.wrapping_mul(0x2545F4914F6CDD1D);
 		((mixed >> 40) as f64) / ((1u64 << 24) as f64)
 	})
+}
+
+//==============================================================================
+/// 엔진 난수의 씨앗 정하기. (원본 Math.setRandomSeed, 유니티 Random.InitState 꼴)
+/// - 그 뒤로 이 스레드의 random, random_range, random_int, pick_random, shuffle 과 엔진 난수를 쓰는 기능(씨앗 없는 파티클, 떠오르는 글자 같은)이 SeededRandom(씨앗) 과 같은 수열을 쓴다. 같은 씨앗이면 같은 수열이다.
+/// - 찍기 모드(VANILLA_CAPTURE_PATH, 웹은 주소 쿼리 capture)는 엔진 실행자를 만들 때 고정 씨앗으로 불러 실행마다 같은 화면을 찍는다.
+///
+/// # 인자
+/// - `seed`: 씨앗. (0 이면 1 을 쓴다. SeededRandom 과 같다)
+///
+/// # 예제
+/// ```rust
+/// use vanilla::math;
+/// use vanilla::SeededRandom;
+///
+/// math::set_random_seed(42);
+/// let first = math::random();
+/// math::set_random_seed(42);
+/// assert_eq!(math::random(), first);
+/// assert_eq!(first, SeededRandom::new(42).next_value());
+/// ```
+//==============================================================================
+pub fn set_random_seed(seed: u32) {
+	let seed = if seed == 0 { 1 } else { seed };
+	SEEDED_RANDOM_STATE.with(|state| state.set(Some(seed)));
 }
 
 //==============================================================================

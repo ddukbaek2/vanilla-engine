@@ -106,7 +106,6 @@ pub struct LocalTime {
 //==============================================================================
 /// 에포크 초를 달력으로. (협정 세계시 기준, 윈도우 현지 시각 바꾸기와 시험이 쓴다. 1970-01-01 이 목요일)
 //==============================================================================
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn civil_from_epoch_seconds(epoch_seconds: i64) -> LocalTime {
 	let days = epoch_seconds.div_euclid(86400);
 	let seconds_of_day = epoch_seconds.rem_euclid(86400);

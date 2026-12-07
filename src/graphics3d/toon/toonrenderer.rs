@@ -4213,7 +4213,7 @@ impl ToonRenderer {
 		}
 		// 모든 갈래를 켠 몸이 샘플러 한도를 넘어 없으면 기다릴 몸이 없다. (변형을 그 자리에서 끝내 쓴다)
 		let is_fallback_ready = self.is_solid_fallback_ready(key);
-		if self.is_async_program_build && is_fallback_ready && ToonRenderer::is_async_build_available(gl) {
+		if self.is_async_program_build && is_fallback_ready && !ToonRenderer::is_capture_mode() && ToonRenderer::is_async_build_available(gl) {
 			let pending_state = self.pending_build_table.borrow().get(&PendingKey::Variant(key)).map(|pending_build| pending_build.program_list.iter().all(|program| program.is_build_complete(gl)));
 			match pending_state {
 				Some(false) => {
@@ -4393,6 +4393,13 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn create_material(&self, chunks: ToonMaterialChunks) -> ToonMaterial {
 		ToonMaterial::new(chunks)
+	}
+
+	//==============================================================================
+	/// 찍기 모드인지. (찍기 모드는 몸 변형을 그 자리에서 짓는다. 병렬 컴파일이 끝나는 때는 실제 시간이라 맡기면 기본 몸으로 그리는 프레임 수가 실행마다 달라진다, 원본과 같다)
+	//==============================================================================
+	fn is_capture_mode() -> bool {
+		crate::core::engine::Engine::get_engine().map(|engine| engine.is_capture_time_step_fixed()).unwrap_or(false)
 	}
 
 	//==============================================================================

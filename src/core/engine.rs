@@ -89,6 +89,12 @@ const GPU_THROUGHPUT_CHUNK_FRAME_COUNT: u32 = 30;
 /// 찍기 모드의 한 프레임 간격. (밀리초, 1/60 초. 원본 CAPTURE_FRAME_MILLISECONDS 와 같은 셈이 되게 밀리초로 두고 0.001 을 곱한다)
 const CAPTURE_FRAME_MILLISECONDS: f64 = 1000.0 / 60.0;
 
+// 찍기 모드의 엔진 난수 씨앗. (math::set_random_seed, 원본 CAPTURE_RANDOM_SEED 와 같은 값이라 두 엔진이 같은 수열을 쓴다)
+const CAPTURE_RANDOM_SEED: u32 = 20260101;
+
+// 찍기 모드의 현지 시각 기준. (에포크 초, 2026-01-01 12:00:00 을 시간대 없이 UTC 달력으로 본다. 원본과 같다)
+const CAPTURE_LOCAL_TIME_EPOCH_SECONDS: i64 = 1767268800;
+
 //==============================================================================
 /// 엔진 설정.
 /// - EngineConfiguration::new() 의 기본값에서 필요한 칸만 바꿔 Engine::new 에 넘긴다.
@@ -404,6 +410,8 @@ pub struct Engine {
 	gpu_throughput_measurement: RefCell<Option<GpuThroughputMeasurement>>,
 	/// 엔진 루프가 한 번이라도 돌았는지. (measure_gpu_throughput 은 루프가 돈 뒤에만)
 	has_loop_started: Cell<bool>,
+	/// 찍기 모드인지. (EngineRunner 가 찍기 요청을 읽었으면 참. 시각, 난수, 툰 몸 변형 짓기를 실행마다 같게 한다)
+	is_capture_time_step_fixed: Cell<bool>,
 	/// 프레임 번호마다 화면 저장을 받을 함수. (request_frame_capture)
 	frame_capture_handler_map: RefCell<std::collections::HashMap<u64, Vec<FrameCaptureHandler>>>,
 	/// 다음 프레임 첫머리에 캔버스와 뷰 영역을 다시 맞춰 달라고 했는지. (resize)
@@ -455,6 +463,11 @@ impl Engine {
 			crate::core::gpumemorytracker::enable();
 		}
 		crate::platform::document::apply_engine_configuration(&engine_configuration.document_language, &engine_configuration.document_meta_list);
+		// 찍기 모드면 실행마다 같은 화면을 찍게 엔진 난수에 고정 씨앗을 준다. (씬을 만들기 전, 원본 requestFrameCapturesFromUrl 과 같다)
+		let is_capture_mode = CaptureRequest::create_from_environment().is_some();
+		if is_capture_mode {
+			crate::base::math::set_random_seed(CAPTURE_RANDOM_SEED);
+		}
 		let engine = Engine {
 			color_space,
 			engine_configuration: RefCell::new(engine_configuration),
@@ -470,6 +483,7 @@ impl Engine {
 			is_exit_requested: Cell::new(false),
 			gpu_throughput_measurement: RefCell::new(None),
 			has_loop_started: Cell::new(false),
+			is_capture_time_step_fixed: Cell::new(is_capture_mode),
 			frame_capture_handler_map: RefCell::new(std::collections::HashMap::new()),
 			is_resize_requested: Cell::new(false),
 			pending_scene_list: RefCell::new(Vec::new()),
@@ -1411,6 +1425,11 @@ impl Engine {
 	/// ```
 	//==============================================================================
 	pub fn read_local_time(&self, minute_offset: f64) -> platform::LocalTime {
+		if self.is_capture_time_step_fixed.get() {
+			// 찍기 모드는 지금 대신 2026-01-01 12:00:00 에 엔진 시각(프레임 번호 x 1/60 초)을 더한 때를 시간대 없이 UTC 달력으로 본다. (원본과 같다)
+			let capture_milliseconds = CAPTURE_LOCAL_TIME_EPOCH_SECONDS * 1000 + (self.frame_number.get() as f64 * CAPTURE_FRAME_MILLISECONDS + minute_offset * 60000.0).round() as i64;
+			return platform::civil_from_epoch_seconds(capture_milliseconds.div_euclid(1000));
+		}
 		platform::read_local_time(minute_offset)
 	}
 
@@ -1422,6 +1441,13 @@ impl Engine {
 	//==============================================================================
 	pub fn is_exit_requested(&self) -> bool {
 		self.is_exit_requested.get()
+	}
+
+	//==============================================================================
+	/// 찍기 모드인지. (씬 매니저와 툰 렌더러가 읽는다. 찍기 모드면 시각, 난수, 툰 몸 변형 짓기가 실행마다 같다)
+	//==============================================================================
+	pub(crate) fn is_capture_time_step_fixed(&self) -> bool {
+		self.is_capture_time_step_fixed.get()
 	}
 
 	//==============================================================================
