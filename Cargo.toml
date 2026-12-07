@@ -108,6 +108,11 @@ harness = false
 name = "toonpointlightcull"
 harness = false
 
+# 툰 몸 조각 셰이더 샘플러 한도 찍기 시험. (원본 tests/graphics3d/toonsamplerlimitchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsamplerlimit"
+harness = false
+
 # 해 그림자 치우침 찍기 시험. (원본 tests/graphics3d/shadowbiaschrome.test.mjs 와 같은 장면)
 [[test]]
 name = "shadowbias"

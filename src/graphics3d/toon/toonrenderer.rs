@@ -85,6 +85,9 @@
 //!   Linear: 색 텍스처를 sRGB 형식으로 올려 GPU 가 선형으로 풀고, 넘기는 색은 sRGB 표준 곡선으로 선형으로 바꿔 곱하고 섞는다. 화면에 낼 때 같은 곡선으로 sRGB 로 바꾼다.
 //!   셰이더 소스마다 #define VANILLA_COLOR_SPACE_LINEAR 1 이 들어간다. (ToonPostProcess, ToonScreenOutline 도 같은 값으로 짓는다)
 //! - 텍스처 유닛: 점광 그림자 아틀라스 0, 램프 1, 매트캡 2, 해 그림자 3, 바탕색 4, 빛남 5, 데칼 6, 천사 고리 7, 머티리얼 8 ~ 15, 모서리 어둠 16, 모프 타깃 22(정점 셰이더). 유닛 0 의 묶음은 begin_frame 이 적어 두고 end_frame 이 돌린다.
+//!   몸 조각 셰이더 하나가 쓰는 샘플러는 TOON_MAXIMUM_SOLID_SAMPLERS(16, GL 3.3 과 WebGL2 의 MAX_TEXTURE_IMAGE_UNITS 최솟값) 안이어야 한다. 머티리얼 텍스처(유니폼 조각의 sampler 선언)와 그 그리기가 켠 내장 샘플러를 더해
+//!   넘는 그리기는 기기와 상관없이 짓지 않고 건너뛰며(그림자, 바깥선, 몸) 엔진 오류 길로 무엇이 몇 개인지 한 번 알린다. 모든 갈래를 켠 몸은 내장 13 개(모서리 어둠이면 14 개)라
+//!   그 몸이 넘는 머티리얼은 몸을 그리기마다 켠 갈래만 지어 그린다. (read_toon_solid_sampler_count 로 미리 센다)
 //!   유닛마다 묶인 텍스처가 같으면 묶지 않고, 고른 유닛도 그리기마다 0 으로 되돌리지 않는다. (고른 유닛은 end_frame 이 돌린다, 단계 콜백과 on_before_draw 에는 유닛 0 을 고른 채 넘긴다)
 //! - 모서리 어둠: set_ambient_occlusion_texture(ToonPostProcess::draw_ambient_occlusion 의 결과, 직접 빛 몫) 를 건 동안 몸은 TOON_AMBIENT_OCCLUSION 을 정의한 몸 프로그램으로 그린다.
 //!   (원점과 직접 빛 몫은 프레임 블록 ToonFrame 의 칸 ambientOcclusionOrigin, ambientOcclusionDirectLightingStrength 로 올린다, 원본과 같다)
@@ -650,6 +653,131 @@ fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
 //==============================================================================
 fn is_full_feature_mask(feature_mask: u32, light_feature_mask: u32) -> bool {
 	feature_mask & TOON_DRAW_FEATURE_ALL == TOON_DRAW_FEATURE_ALL && light_feature_mask & TOON_LIGHT_FEATURE_ALL == TOON_LIGHT_FEATURE_ALL
+}
+
+//==============================================================================
+/// 몸 조각 셰이더의 내장 샘플러 하나. (원본 TOON_BUILTIN_SAMPLER_LIST 의 칸)
+//==============================================================================
+struct ToonBuiltinSampler {
+	/// 셰이더의 샘플러 이름.
+	name: &'static str,
+	/// 켜면 쓰는 그리기 낱말 비트. (없으면 0)
+	draw_bit: u32,
+	/// 켜면 쓰는 빛 낱말 비트. (없으면 0)
+	light_bit: u32,
+	/// 함께 켜져야 쓰는 그리기 낱말 비트. (없으면 0)
+	required_draw_bit: u32,
+}
+
+/// 몸 조각 셰이더의 내장 샘플러. (원본 TOON_BUILTIN_SAMPLER_LIST, 갈래가 켜져 있으면 프로그램이 쓴다, required_draw_bit 가 있으면 그 갈래도 켜져야 쓴다, 차례는 알림 글의 차례)
+/// - 셰이더가 샘플러를 읽는 자리의 갈래 조건과 같아야 한다. (유니폼 한도 시험이 갈래 조합마다 이 셈과 링크한 프로그램의 활성 샘플러 수를 견준다)
+const TOON_BUILTIN_SAMPLER_LIST: [ToonBuiltinSampler; 13] = [
+	ToonBuiltinSampler { name: "rampTexture", draw_bit: 0, light_bit: TOON_LIGHT_FEATURE_RAMP_TEXTURE, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "shadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "localShadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "baseColorTexture", draw_bit: TOON_DRAW_FEATURE_BASE_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "emissiveTexture", draw_bit: TOON_DRAW_FEATURE_EMISSIVE_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "decalTexture", draw_bit: TOON_DRAW_FEATURE_DECAL_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "matcapTexture", draw_bit: TOON_DRAW_FEATURE_MATCAP, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "angelRingTexture", draw_bit: TOON_DRAW_FEATURE_ANGEL_RING, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "normalMapTexture", draw_bit: TOON_DRAW_FEATURE_NORMAL_MAP, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "surfaceMaskTexture", draw_bit: TOON_DRAW_FEATURE_MASK_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "shadeColorTexture", draw_bit: TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "faceShadowTexture", draw_bit: TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE, light_bit: 0, required_draw_bit: 0 },
+	ToonBuiltinSampler { name: "hairShiftTexture", draw_bit: TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE, light_bit: 0, required_draw_bit: TOON_DRAW_FEATURE_HAIR_HIGHLIGHT },
+];
+/// 모서리 어둠 몸 프로그램(TOON_AMBIENT_OCCLUSION)만 쓰는 샘플러. (원본 TOON_AMBIENT_OCCLUSION_SAMPLER_NAME)
+const TOON_AMBIENT_OCCLUSION_SAMPLER_NAME: &str = "ambientOcclusionTexture";
+
+//==============================================================================
+/// 몸 조각 셰이더가 한 프로그램에서 쓸 수 있는 샘플러 수. (원본 TOON_MAXIMUM_SOLID_SAMPLERS)
+/// - GL 3.3 의 GL_MAX_TEXTURE_IMAGE_UNITS 최솟값이 16 이다. (원본 WebGL2 의 MAX_TEXTURE_IMAGE_UNITS 최솟값도 16 이라 같은 한도)
+///   데스크탑 GPU 는 32 라 넘어도 돌지만 16 인 기기(맥의 크롬, 모바일)는 링크에 실패한다. 렌더러는 기기와 상관없이 이 값으로 센다.
+/// - 머티리얼 텍스처(ToonMaterial 유니폼 조각의 sampler)와 그 그리기가 켠 내장 샘플러를 더해 넘으면 그 그리기를 건너뛰고 알린다. (read_toon_solid_sampler_count)
+//==============================================================================
+pub const TOON_MAXIMUM_SOLID_SAMPLERS: usize = 16;
+
+//==============================================================================
+/// 두 낱말이 켠 내장 샘플러인지. (원본 readBuiltinSamplerCount 와 readBuiltinSamplerNames 의 조건)
+//==============================================================================
+const fn is_builtin_sampler_used(sampler: &ToonBuiltinSampler, feature_mask: u32, light_feature_mask: u32) -> bool {
+	(feature_mask & sampler.draw_bit != 0 || light_feature_mask & sampler.light_bit != 0) && feature_mask & sampler.required_draw_bit == sampler.required_draw_bit
+}
+
+//==============================================================================
+/// 두 낱말이 켠 내장 샘플러 수. (원본 readBuiltinSamplerCount, 모서리 어둠은 빼고)
+//==============================================================================
+const fn read_builtin_sampler_count(feature_mask: u32, light_feature_mask: u32) -> usize {
+	let mut count = 0;
+	let mut index = 0;
+	while index < TOON_BUILTIN_SAMPLER_LIST.len() {
+		if is_builtin_sampler_used(&TOON_BUILTIN_SAMPLER_LIST[index], feature_mask, light_feature_mask) {
+			count += 1;
+		}
+		index += 1;
+	}
+	count
+}
+
+//==============================================================================
+/// 두 낱말이 켠 내장 샘플러 이름. (원본 readBuiltinSamplerNames, 알림 글, 모서리 어둠은 빼고)
+//==============================================================================
+fn read_builtin_sampler_names(feature_mask: u32, light_feature_mask: u32) -> Vec<&'static str> {
+	TOON_BUILTIN_SAMPLER_LIST.iter().filter(|sampler| is_builtin_sampler_used(sampler, feature_mask, light_feature_mask)).map(|sampler| sampler.name).collect()
+}
+
+/// 모든 갈래를 켠 몸 프로그램의 내장 샘플러 수. (원본 TOON_FULL_BUILTIN_SAMPLER_COUNT, 모서리 어둠은 빼고)
+const TOON_FULL_BUILTIN_SAMPLER_COUNT: usize = read_builtin_sampler_count(TOON_DRAW_FEATURE_ALL, TOON_LIGHT_FEATURE_ALL);
+
+//==============================================================================
+/// 머티리얼의 샘플러 수. (원본 readMaterialSamplerCount, None 이면 0)
+//==============================================================================
+fn read_material_sampler_count(material: Option<&ToonMaterial>) -> usize {
+	material.map(|material| material.get_sampler_count()).unwrap_or(0)
+}
+
+//==============================================================================
+/// 몸 조각 셰이더가 쓸 샘플러 수. (원본 readToonSolidSamplerCount, compose_toon_program_sources 와 같은 인자로 지은 몸 프로그램, 머티리얼 텍스처와 내장 샘플러를 더한 것)
+/// - TOON_MAXIMUM_SOLID_SAMPLERS 를 넘는 조합은 렌더러가 짓지 않고 그 그리기를 건너뛰며 알린다. 게임이 머티리얼을 짤 때 미리 셀 수 있다.
+/// - 머티리얼 텍스처는 유니폼 조각의 sampler 선언을 센다. (ToonMaterial::get_sampler_count, 쓰지 않는 선언도 센다)
+/// - 내장 샘플러는 지우지 않은 갈래가 쓰는 것이다. 모든 갈래를 켠 몸은 13 개(모서리 어둠이면 14 개)라 머티리얼 텍스처는 셋(둘)까지 쓸 수 있고, 그리기가 켠 갈래가 적으면 그만큼 더 쓸 수 있다.
+///
+/// # 인자
+/// - `material`: 셰이더 조각을 끼울 머티리얼. (None 이면 빈 조각)
+/// - `is_ambient_occlusion`: 모서리 어둠 몸 프로그램인지.
+/// - `disabled_features`: 지울 기능 갈래. (compose_toon_program_sources 의 disabled_features, 모르는 이름은 패닉한다)
+///
+/// # 돌려줌
+/// 몸 조각 셰이더가 쓰는 샘플러 수.
+///
+/// # 예제
+/// 텍스처 넷을 쓰는 머티리얼이 몇 갈래까지 같이 켤 수 있는지 세기
+/// ```rust
+/// use vanilla::{read_toon_solid_sampler_count, ToonMaterial, ToonMaterialChunks, TOON_MAXIMUM_SOLID_SAMPLERS};
+///
+/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("layered"), uniform_chunk: String::from("uniform sampler2D layerTextures[4];\n"), ..ToonMaterialChunks::default() });
+/// let all_features = read_toon_solid_sampler_count(Some(&material), false, &[]);
+/// let plain = read_toon_solid_sampler_count(Some(&material), false, &["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "normalMap", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"]);
+/// assert_eq!(all_features, 17);
+/// assert_eq!(plain, 7);
+/// assert!(plain <= TOON_MAXIMUM_SOLID_SAMPLERS);
+/// ```
+//==============================================================================
+pub fn read_toon_solid_sampler_count(material: Option<&ToonMaterial>, is_ambient_occlusion: bool, disabled_features: &[&str]) -> usize {
+	let mut feature_mask = TOON_DRAW_FEATURE_ALL;
+	let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
+	for feature in disabled_features {
+		if let Some(index) = TOON_DRAW_FEATURE_LIST.iter().position(|name| name == feature) {
+			feature_mask &= !(1 << index);
+		}
+		else if let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|name| name == feature) {
+			light_feature_mask &= !(1 << index);
+		}
+		else {
+			panic!("unknown toon shader feature: {}", feature);
+		}
+	}
+	read_material_sampler_count(material) + read_builtin_sampler_count(feature_mask, light_feature_mask) + if is_ambient_occlusion { 1 } else { 0 }
 }
 
 /// 몸을 그리는 조각 셰이더의 머리. (유니폼, 표면과 빛 구조, 공용 함수)
@@ -3125,9 +3253,18 @@ impl ToonProgramPrewarm {
 /// 머티리얼과 인스턴스 꼴 하나의 세 프로그램.
 //==============================================================================
 struct ToonProgramSet {
-	solid: ToonProgramEntry,
+	/// 모든 갈래를 켠 몸. (머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 샘플러 한도를 넘으면 None 이고, 그리기마다 켠 갈래만 지은 몸으로 그린다, 원본 solid 가 null)
+	solid: Option<ToonProgramEntry>,
 	outline: ToonProgramEntry,
 	depth: ToonProgramEntry,
+}
+
+//==============================================================================
+/// 모서리 어둠 몸 칸. (원본 readProgramSetVariant 의 "/ao" 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다)
+//==============================================================================
+struct ToonAmbientOcclusionSet {
+	/// 모든 갈래를 켠 모서리 어둠 몸. (머티리얼 텍스처와 모든 갈래의 내장 샘플러에 모서리 어둠 샘플러를 더해 한도를 넘으면 None 이고, 그리기마다 켠 갈래만 지은 몸으로 그린다)
+	solid: Option<ToonProgramEntry>,
 }
 
 //==============================================================================
@@ -3215,8 +3352,8 @@ pub struct ToonRenderer {
 	color_space: ColorSpace,
 	/// 모서리 어둠. (원본 #ambientOcclusionInput, None 이면 기본 몸 프로그램)
 	ambient_occlusion_input: Option<ToonAmbientOcclusionInput>,
-	/// (머티리얼 번호, 인스턴스 꼴 번호) → 모서리 어둠 몸 프로그램. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
-	ambient_occlusion_program_table: HashMap<(u32, u32, bool), Option<ToonProgramEntry>>,
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) → 모서리 어둠 몸 칸. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
+	ambient_occlusion_program_table: HashMap<(u32, u32, bool), Option<ToonAmbientOcclusionSet>>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) → 쓰는 기능 갈래만 남긴 몸 프로그램. (원본 programSet.variants, 짓지 못했으면 None 이고 기본 몸 칸으로 그린다)
 	solid_variant_table: HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>,
 	/// 미리 짓기가 컴파일을 맡긴 채 아직 끝내지 않은 프로그램. (원본 #pendingBuilds, 칸의 열쇠 → 프로그램, 그릴 때 꺼내 끝내 쓴다, destroy 가 &self 라 RefCell)
@@ -3227,6 +3364,8 @@ pub struct ToonRenderer {
 	draw_bounds: DrawBounds,
 	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightSet, #cullLightVersion, #cullLightBits, #cullLightValues)
 	point_light_cull: PointLightCullCache,
+	/// 샘플러 한도를 넘어 알린 것. (원본 #samplerLimitReports, (머티리얼 번호, 그리기 낱말, 빛 낱말, 모서리 어둠을 뺐는지))
+	sampler_limit_report_set: std::collections::HashSet<(u32, u32, u32, bool)>,
 	/// 처음 보는 몸 변형을 병렬 컴파일에 맡기고 그동안 기본 몸으로 그릴지. (원본 #isAsyncProgramBuild, 기본 true, 병렬 확장이 있을 때만)
 	is_async_program_build: bool,
 }
@@ -3755,6 +3894,7 @@ impl ToonRenderer {
 			feature_light_cache: Cell::new((0, u64::MAX, 0)),
 			draw_bounds: DrawBounds::Unknown,
 			point_light_cull: PointLightCullCache { light_set_key: (0, u64::MAX), cullable_bits: 0, values: [0.0; TOON_MAXIMUM_POINT_LIGHTS * 4] },
+			sampler_limit_report_set: std::collections::HashSet::new(),
 		})
 	}
 
@@ -3768,12 +3908,15 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 세 프로그램의 컴파일 시작. (원본 startProgramList, 몸, 바깥선, 깊이 순서, is_deferred 면 결과를 확인하지 않고 맡기기만 한다, 아니면 짓고 확인한다)
+	/// - 모든 갈래를 켠 몸이 샘플러 한도를 넘으면 몸은 짓지 않고 바깥선, 깊이 둘만 돌려준다. (기기에 따라 링크가 실패하니 어느 기기에서나 짓지 않고, 그리기마다 켠 갈래만 지은 몸으로 그린다)
 	//==============================================================================
 	fn start_program_set(gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, is_morphed: bool, is_deferred: bool) -> Result<Vec<ShaderProgram>, String> {
 		let sources = compose_toon_program_sources(material, instance_layout, false, color_space, &[], is_morphed);
 		let attribute_locations: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
 		let mut program_list: Vec<ShaderProgram> = Vec::with_capacity(3);
-		for (vertex_shader_source, fragment_shader_source) in [(&sources.solid_vertex_shader, &sources.solid_fragment_shader), (&sources.outline_vertex_shader, &sources.outline_fragment_shader), (&sources.depth_vertex_shader, &sources.depth_fragment_shader)] {
+		let is_solid_over_limit = read_material_sampler_count(material) + TOON_FULL_BUILTIN_SAMPLER_COUNT > TOON_MAXIMUM_SOLID_SAMPLERS;
+		let source_list = [(&sources.solid_vertex_shader, &sources.solid_fragment_shader), (&sources.outline_vertex_shader, &sources.outline_fragment_shader), (&sources.depth_vertex_shader, &sources.depth_fragment_shader)];
+		for (vertex_shader_source, fragment_shader_source) in source_list.into_iter().skip(if is_solid_over_limit { 1 } else { 0 }) {
 			let result = if is_deferred {
 				ShaderProgram::create_deferred(gl, vertex_shader_source, fragment_shader_source, &attribute_locations)
 			}
@@ -3795,6 +3938,7 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 맡긴 세 프로그램 끝내기. (원본 createProgramSet 의 finishBuild 와 유니폼 정하기, 실패하면 셋 다 지우고 Err)
+	/// - 둘이면 바깥선과 깊이다. (모든 갈래를 켠 몸이 샘플러 한도를 넘어 짓지 않았다, start_program_set)
 	//==============================================================================
 	fn finish_program_set(gl: &crate::GlContext, program_list: Vec<ShaderProgram>) -> Result<ToonProgramSet, String> {
 		for (index, program) in program_list.iter().enumerate() {
@@ -3808,25 +3952,30 @@ impl ToonRenderer {
 				return Err(error);
 			}
 		}
+		let has_solid = program_list.len() == 3;
 		let mut program_iterator = program_list.into_iter();
-		let (Some(solid_program), Some(outline_program), Some(depth_program)) = (program_iterator.next(), program_iterator.next(), program_iterator.next()) else {
+		let solid_program = if has_solid { program_iterator.next() } else { None };
+		let (Some(outline_program), Some(depth_program)) = (program_iterator.next(), program_iterator.next()) else {
 			return Err(String::from("셰이더 프로그램 셋이 아님"));
 		};
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
-			solid_program.use_program(gl);
-			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT)] {
-				gl.uniform_1_i32(solid_program.get_uniform_location(gl, name).as_ref(), unit as i32);
+			if let Some(solid_program) = solid_program.as_ref() {
+				solid_program.use_program(gl);
+				for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT)] {
+					gl.uniform_1_i32(solid_program.get_uniform_location(gl, name).as_ref(), unit as i32);
+				}
+				ToonRenderer::bind_frame_block(gl, solid_program);
+				ToonRenderer::bind_uniform_block(gl, solid_program, MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
 			}
-			for program in [&solid_program, &outline_program, &depth_program] {
+			for program in [&outline_program, &depth_program] {
 				ToonRenderer::bind_frame_block(gl, program);
 			}
-			ToonRenderer::bind_uniform_block(gl, &solid_program, MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
 			ToonRenderer::bind_uniform_block(gl, &outline_program, OUTLINE_BLOCK_NAME, OUTLINE_BLOCK_BINDING);
 			crate::core::glstatecache::use_program(gl, previous_program);
 		}
 		Ok(ToonProgramSet {
-			solid: ToonProgramEntry::new(solid_program),
+			solid: solid_program.map(ToonProgramEntry::new),
 			outline: ToonProgramEntry::new(outline_program),
 			depth: ToonProgramEntry::new(depth_program),
 		})
@@ -3918,6 +4067,14 @@ impl ToonRenderer {
 		if self.ambient_occlusion_program_table.contains_key(&key) {
 			return;
 		}
+		// 모든 갈래를 켠 모서리 어둠 몸이 샘플러 한도를 넘으면 짓지 않는다. (칸은 두고 그리기마다 켠 갈래만 지은 몸으로 그린다, 원본 startProgramList 의 null 몸)
+		if read_material_sampler_count(material) + TOON_FULL_BUILTIN_SAMPLER_COUNT + 1 > TOON_MAXIMUM_SOLID_SAMPLERS {
+			if let Some(program) = self.take_pending_solid(PendingKey::AmbientOcclusion(key)) {
+				program.destroy(gl);
+			}
+			self.ambient_occlusion_program_table.insert(key, Some(ToonAmbientOcclusionSet { solid: None }));
+			return;
+		}
 		// 미리 짓기가 컴파일을 맡겨 둔 것이 있으면 그것을 끝내 쓴다. (아직 안 끝났으면 여기서 기다린다, 동작은 그 자리에서 짓는 것과 같다)
 		let started = match self.take_pending_solid(PendingKey::AmbientOcclusion(key)) {
 			Some(program) => {
@@ -3937,7 +4094,7 @@ impl ToonRenderer {
 	fn finish_ambient_occlusion(&mut self, gl: &crate::GlContext, key: (u32, u32, bool), name: &str, started: Result<ShaderProgram, String>) {
 		let entry = match started.and_then(|program| ToonRenderer::finish_solid_entry(gl, program, true)) {
 			Ok(entry) => {
-				Some(entry)
+				Some(ToonAmbientOcclusionSet { solid: Some(entry) })
 			}
 			Err(error) => {
 				eprintln!("[ToonRenderer] 머티리얼 {} 의 모서리 어둠 셰이더를 짓지 못해 모서리 어둠 없이 그린다. {}", name, error);
@@ -4036,7 +4193,9 @@ impl ToonRenderer {
 		if self.solid_variant_table.contains_key(&key) {
 			return;
 		}
-		if self.is_async_program_build && ToonRenderer::is_async_build_available(gl) {
+		// 모든 갈래를 켠 몸이 샘플러 한도를 넘어 없으면 기다릴 몸이 없다. (변형을 그 자리에서 끝내 쓴다)
+		let is_fallback_ready = self.is_solid_fallback_ready(key);
+		if self.is_async_program_build && is_fallback_ready && ToonRenderer::is_async_build_available(gl) {
 			let pending_state = self.pending_build_table.borrow().get(&PendingKey::Variant(key)).map(|pending_build| pending_build.program_list.iter().all(|program| program.is_build_complete(gl)));
 			match pending_state {
 				Some(false) => {
@@ -4066,6 +4225,71 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 변형을 짓는 동안 대신 그릴 모든 갈래를 켠 몸이 있는지. (원본 readSolidVariant 의 isFallbackReady, 열쇠는 solid_variant_table 의 것)
+	/// - 모든 갈래를 켠 몸이 샘플러 한도를 넘어 짓지 않은 칸이면 false 다. (변형을 그 자리에서 끝내 쓰고, 짓지 못하면 그리기를 건너뛴다)
+	//==============================================================================
+	fn is_solid_fallback_ready(&self, key: (u32, u32, bool, u32, u32)) -> bool {
+		let set_key = (key.0, key.1, key.3 & TOON_DRAW_FEATURE_MORPH != 0);
+		if key.2 {
+			matches!(self.ambient_occlusion_program_table.get(&set_key), Some(Some(ToonAmbientOcclusionSet { solid: Some(_) })))
+		}
+		else {
+			matches!(self.program_set_table.get(&set_key), Some(Some(ToonProgramSet { solid: Some(_), .. })))
+		}
+	}
+
+	//==============================================================================
+	/// 몸 조각 셰이더 샘플러 한도를 넘은 것 알리기. (원본 reportSamplerLimit, 머티리얼, 두 낱말, 모서리 어둠을 뺐는지마다 한 번, 엔진 오류 길 ShaderBuildFailed)
+	/// - `is_ambient_occlusion_dropped`: 모서리 어둠을 더하면 넘어 모서리 어둠 없이 그릴 때 true. (아니면 그리기를 건너뜀)
+	//==============================================================================
+	fn report_sampler_limit(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, feature_mask: u32, light_feature_mask: u32, is_ambient_occlusion_dropped: bool) {
+		let material_id = material.map(|material| material.get_id()).unwrap_or(0);
+		let key = (material_id, feature_mask & TOON_DRAW_FEATURE_ALL, light_feature_mask, is_ambient_occlusion_dropped);
+		if self.sampler_limit_report_set.contains(&key) {
+			return;
+		}
+		let material_sampler_count = read_material_sampler_count(material);
+		let mut builtin_names = read_builtin_sampler_names(feature_mask, light_feature_mask);
+		if is_ambient_occlusion_dropped {
+			builtin_names.push(TOON_AMBIENT_OCCLUSION_SAMPLER_NAME);
+		}
+		let total_count = material_sampler_count + builtin_names.len();
+		let name = material.map(|material| String::from(material.get_name())).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("{}", material_id));
+		let result = if is_ambient_occlusion_dropped { "모서리 어둠 없이 그린다" } else { "그리기를 건너뛴다" };
+		let error = format!("ToonRenderer: 머티리얼 {} 의 몸 조각 셰이더 샘플러 {} 개가 한도 {} 개를 넘어 {}. (머티리얼 텍스처 {} 개, 내장 {} 개: {})", name, total_count, TOON_MAXIMUM_SOLID_SAMPLERS, result, material_sampler_count, builtin_names.len(), builtin_names.join(", "));
+		eprintln!("[ToonRenderer] {}", error);
+		// 컨텍스트를 잃은 탓이면 기억하지 않는다. (되살린 뒤 다시 알린다)
+		if crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
+			self.sampler_limit_report_set.insert(key);
+		}
+	}
+
+	//==============================================================================
+	/// 몸 변형을 그릴 칸 고르기. (원본 readBodyProgramSet, 샘플러 한도로)
+	/// - 머티리얼 텍스처와 그 그리기가 켠 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘으면 None 이다. (그리기를 건너뛴다)
+	/// - 모서리 어둠 칸인데 모서리 어둠 샘플러를 더하면 넘으면 Some(false) 로 기본 칸(모서리 어둠 없음)을 고른다. (모서리 어둠 몸을 짓지 못한 머티리얼과 같은 꼴)
+	///
+	/// # 돌려줌
+	/// 모서리 어둠 칸으로 그릴지. (is_ambient_occlusion 이 false 면 Some(false), 넘으면 None)
+	//==============================================================================
+	fn read_body_ambient_occlusion(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, is_ambient_occlusion: bool, feature_mask: u32, light_feature_mask: u32, is_reported: bool) -> Option<bool> {
+		let sampler_count = read_material_sampler_count(material) + read_builtin_sampler_count(feature_mask, light_feature_mask);
+		if sampler_count > TOON_MAXIMUM_SOLID_SAMPLERS {
+			if is_reported {
+				self.report_sampler_limit(gl, material, feature_mask, light_feature_mask, false);
+			}
+			return None;
+		}
+		if is_ambient_occlusion && sampler_count + 1 > TOON_MAXIMUM_SOLID_SAMPLERS {
+			if is_reported {
+				self.report_sampler_limit(gl, material, feature_mask, light_feature_mask, true);
+			}
+			return Some(false);
+		}
+		Some(is_ambient_occlusion)
+	}
+
+	//==============================================================================
 	/// 기능 갈래 몸 프로그램 끝내 칸에 넣기. (ensure_solid_variant 와 미리 짓기 한 걸음이 부른다)
 	//==============================================================================
 	fn finish_solid_variant(&mut self, gl: &crate::GlContext, key: (u32, u32, bool, u32, u32), name: &str, started: Result<ShaderProgram, String>) {
@@ -4074,10 +4298,19 @@ impl ToonRenderer {
 				Some(entry)
 			}
 			Err(error) => {
-				eprintln!("[ToonRenderer] 기능 갈래 {}/{} 의 몸 셰이더를 짓지 못해 기본 몸 셰이더로 그린다. ({}) {}", key.3, key.4, name, error);
-				// 컨텍스트를 잃은 탓이면 알리지도 기억하지도 않는다. (되살린 뒤 다시 짓는다)
-				if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}/features{}/{}", name, key.3, key.4), &error) {
-					return;
+				if self.is_solid_fallback_ready(key) {
+					eprintln!("[ToonRenderer] 기능 갈래 {}/{} 의 몸 셰이더를 짓지 못해 기본 몸 셰이더로 그린다. ({}) {}", key.3, key.4, name, error);
+					// 컨텍스트를 잃은 탓이면 알리지도 기억하지도 않는다. (되살린 뒤 다시 짓는다)
+					if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}/features{}/{}", name, key.3, key.4), &error) {
+						return;
+					}
+				}
+				else {
+					// 기본 몸이 없으면 그리기를 건너뛴다. 셰이더 탓이면 게임에 한 번 알리고 기억하고, 컨텍스트를 잃은 탓이면 기억하지 않고 되살린 뒤 다시 짓는다. (원본 readSolidVariant)
+					eprintln!("[ToonRenderer] 머티리얼 {} 의 기능 갈래 {}/{} 몸 셰이더를 짓지 못해 그리기를 건너뛴다. {}", name, key.3, key.4, error);
+					if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
+						return;
+					}
 				}
 				None
 			}
@@ -4208,7 +4441,7 @@ impl ToonRenderer {
 	/// - `is_morphed`: 모프 타깃을 넣은 프로그램 칸(몸, 바깥선, 그림자 깊이)을 지을지. (원본 기본 false, 모프 가중치를 쓸 모형은 true 로도 한 번 부른다)
 	///
 	/// # 돌려줌
-	/// 짓지 못하면 false.
+	/// 짓지 못하면 false. (머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘어도 false 이고 무엇이 몇 개인지 알린다, 이때 바깥선과 그림자 깊이는 짓고 몸은 그리기마다 켠 갈래만 지어 그린다)
 	///
 	/// # 예제
 	/// 표정(모프 타깃)을 쓰는 캐릭터의 모프 프로그램까지 미리 짓기
@@ -4224,7 +4457,14 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prepare_material(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_morphed: bool) -> bool {
-		self.ensure_program_set(gl, material, instance_layout, is_morphed)
+		if !self.ensure_program_set(gl, material, instance_layout, is_morphed) {
+			return false;
+		}
+		if read_material_sampler_count(material) + TOON_FULL_BUILTIN_SAMPLER_COUNT > TOON_MAXIMUM_SOLID_SAMPLERS {
+			self.report_sampler_limit(gl, material, TOON_DRAW_FEATURE_ALL, TOON_LIGHT_FEATURE_ALL, false);
+			return false;
+		}
+		true
 	}
 
 	//==============================================================================
@@ -4397,8 +4637,11 @@ impl ToonRenderer {
 				}
 				if let Some(feature_mask) = request.feature_mask {
 					let key = (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
-					let is_ambient_occlusion_drawn = is_ambient_occlusion && matches!(self.ambient_occlusion_program_table.get(&key), Some(Some(_)));
-					self.ensure_solid_variant(gl, request.material, request.instance_layout, is_ambient_occlusion_drawn, feature_mask, request.light_feature_mask);
+					let is_ambient_occlusion_set = is_ambient_occlusion && matches!(self.ambient_occlusion_program_table.get(&key), Some(Some(_)));
+					// 샘플러 한도를 넘는 변형은 짓지 않고, 모서리 어둠을 더해야 넘는 것은 모서리 어둠 없는 변형을 짓는다. (알리지는 않는다)
+					if let Some(is_ambient_occlusion_drawn) = self.read_body_ambient_occlusion(gl, request.material, is_ambient_occlusion_set, feature_mask, request.light_feature_mask, false) {
+						self.ensure_solid_variant(gl, request.material, request.instance_layout, is_ambient_occlusion_drawn, feature_mask, request.light_feature_mask);
+					}
 				}
 			}
 			prepare_line_morph(false);
@@ -4416,7 +4659,11 @@ impl ToonRenderer {
 				}
 			}
 			if is_ambient_occlusion && !self.ambient_occlusion_program_table.contains_key(&key) && !self.pending_build_table.borrow().contains_key(&PendingKey::AmbientOcclusion(key)) {
-				if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, true, self.color_space, &[], is_morphed, true) {
+				if read_material_sampler_count(request.material) + TOON_FULL_BUILTIN_SAMPLER_COUNT + 1 > TOON_MAXIMUM_SOLID_SAMPLERS {
+					// 모든 갈래를 켠 모서리 어둠 몸이 샘플러 한도를 넘으면 짓지 않고 칸만 둔다. (ensure_ambient_occlusion_program 과 같다)
+					self.ambient_occlusion_program_table.insert(key, Some(ToonAmbientOcclusionSet { solid: None }));
+				}
+				else if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, true, self.color_space, &[], is_morphed, true) {
 					self.pending_build_table.borrow_mut().insert(PendingKey::AmbientOcclusion(key), PendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, (key.0, key.1)) });
 					unit_list.push(PendingKey::AmbientOcclusion(key));
 				}
@@ -4432,12 +4679,18 @@ impl ToonRenderer {
 			if is_full_feature_mask(feature_mask, light_feature_mask) {
 				continue;
 			}
+			// 샘플러 한도를 넘는 변형은 짓지 않고, 모서리 어둠을 더해야 넘는 것은 모서리 어둠 없는 변형을 짓는다. (read_body_ambient_occlusion 과 같은 셈)
+			let sampler_count = read_material_sampler_count(request.material) + read_builtin_sampler_count(feature_mask, light_feature_mask);
+			if sampler_count > TOON_MAXIMUM_SOLID_SAMPLERS {
+				continue;
+			}
+			let is_ambient_occlusion_variant = is_ambient_occlusion && sampler_count < TOON_MAXIMUM_SOLID_SAMPLERS;
 			let key = (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0));
-			let variant_key = (key.0, key.1, is_ambient_occlusion, feature_mask, light_feature_mask);
+			let variant_key = (key.0, key.1, is_ambient_occlusion_variant, feature_mask, light_feature_mask);
 			if self.solid_variant_table.contains_key(&variant_key) || self.pending_build_table.borrow().contains_key(&PendingKey::Variant(variant_key)) {
 				continue;
 			}
-			if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, is_ambient_occlusion, self.color_space, &ToonRenderer::read_disabled_features(feature_mask, light_feature_mask), feature_mask & TOON_DRAW_FEATURE_MORPH != 0, true) {
+			if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, is_ambient_occlusion_variant, self.color_space, &ToonRenderer::read_disabled_features(feature_mask, light_feature_mask), feature_mask & TOON_DRAW_FEATURE_MORPH != 0, true) {
 				self.pending_build_table.borrow_mut().insert(PendingKey::Variant(variant_key), PendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, key) });
 				unit_list.push(PendingKey::Variant(variant_key));
 			}
@@ -4606,7 +4859,7 @@ impl ToonRenderer {
 				ToonRenderer::delete_program_set(gl, &program_set);
 				// 지운 프로그램의 이름은 GL 이 다시 줄 수 있어 기억한 유니폼 값도 버린다.
 				let uniform_slot_table = self.uniform_slot_table.get_mut();
-				for program in [&program_set.solid.program, &program_set.outline.program, &program_set.depth.program] {
+				for program in program_set.solid.iter().chain([&program_set.outline, &program_set.depth]).map(|entry| &entry.program) {
 					uniform_slot_table.remove(&program.get_program());
 				}
 			}
@@ -4618,7 +4871,7 @@ impl ToonRenderer {
 				}
 			}
 			// 모서리 어둠 칸은 몸만 제 것이다. (바깥선과 그림자 깊이는 기본 칸이 지운다)
-			if let Some(Some(entry)) = self.ambient_occlusion_program_table.remove(&key) {
+			if let Some(Some(ToonAmbientOcclusionSet { solid: Some(entry) })) = self.ambient_occlusion_program_table.remove(&key) {
 				entry.program.destroy(gl);
 				self.uniform_slot_table.get_mut().remove(&entry.program.get_program());
 			}
@@ -4629,7 +4882,9 @@ impl ToonRenderer {
 	/// 세 프로그램 지우기.
 	//==============================================================================
 	fn delete_program_set(gl: &crate::GlContext, program_set: &ToonProgramSet) {
-		program_set.solid.program.destroy(gl);
+		if let Some(solid) = program_set.solid.as_ref() {
+			solid.program.destroy(gl);
+		}
 		program_set.outline.program.destroy(gl);
 		program_set.depth.program.destroy(gl);
 	}
@@ -4880,7 +5135,7 @@ impl ToonRenderer {
 		for program_set in self.program_set_table.values().flatten() {
 			ToonRenderer::delete_program_set(gl, program_set);
 		}
-		for entry in self.ambient_occlusion_program_table.values().flatten().chain(self.solid_variant_table.values().flatten()) {
+		for entry in self.ambient_occlusion_program_table.values().flatten().filter_map(|ambient_occlusion_set| ambient_occlusion_set.solid.as_ref()).chain(self.solid_variant_table.values().flatten()) {
 			entry.program.destroy(gl);
 		}
 		for pending_build in self.pending_build_table.borrow_mut().drain().map(|(_, pending_build)| pending_build) {
@@ -6724,14 +6979,26 @@ impl ToonRenderer {
 			self.ensure_ambient_occlusion_program(gl, options.material, instance_layout, is_morphed);
 		}
 		// 몸은 쓰는 기능 갈래만 남긴 프로그램으로. (비트는 그리기 꼴와 빛 묶음이 정한다)
+		// 몸 조각 셰이더 샘플러 한도: 머티리얼 텍스처와 이 그리기가 켠 내장 샘플러를 더해 넘으면 그림자, 바깥선, 몸 모두 건너뛰고 한 번 알린다. (원본 readBodyProgramSet)
 		let mut feature_mask = TOON_DRAW_FEATURE_ALL;
 		let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
-		if !self.is_shadow_pass && parts & DRAW_PART_BODY != 0 && options.is_body_drawn {
+		let mut is_ambient_occlusion_drawn = false;
+		if options.is_body_drawn {
 			feature_mask = self.read_feature_mask(&options, is_morphed);
 			light_feature_mask = self.read_light_feature_mask(options.light_set.unwrap_or(&self.light_set));
-			let variant_key = (options.material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
-			let is_ambient_occlusion = self.ambient_occlusion_input.is_some() && matches!(self.ambient_occlusion_program_table.get(&variant_key), Some(Some(_)));
-			self.ensure_solid_variant(gl, options.material, instance_layout, is_ambient_occlusion, feature_mask, light_feature_mask);
+			let set_key = (options.material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
+			let is_ambient_occlusion_set = self.ambient_occlusion_input.is_some() && !self.is_shadow_pass && matches!(self.ambient_occlusion_program_table.get(&set_key), Some(Some(_)));
+			match self.read_body_ambient_occlusion(gl, options.material, is_ambient_occlusion_set, feature_mask, light_feature_mask, true) {
+				Some(is_ambient_occlusion) => {
+					is_ambient_occlusion_drawn = is_ambient_occlusion;
+				}
+				None => {
+					return;
+				}
+			}
+			if !self.is_shadow_pass && parts & DRAW_PART_BODY != 0 {
+				self.ensure_solid_variant(gl, options.material, instance_layout, is_ambient_occlusion_drawn, feature_mask, light_feature_mask);
+			}
 		}
 		let is_skinned = mesh.is_skinned && options.joint_matrices.is_some();
 		let is_instanced = instance_count > 0;
@@ -6893,10 +7160,10 @@ impl ToonRenderer {
 		if point_light_culled_mask != 0 {
 			self.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
 		}
-		fn read_variant<'a>(variant_table: &'a HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>, variant_key: (u32, u32, bool, u32, u32), base_entry: &'a ToonProgramEntry) -> &'a ToonProgramEntry {
+		fn read_variant<'a>(variant_table: &'a HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>, variant_key: (u32, u32, bool, u32, u32), base_entry: Option<&'a ToonProgramEntry>) -> Option<&'a ToonProgramEntry> {
 			match variant_table.get(&variant_key) {
 				Some(Some(entry)) => {
-					entry
+					Some(entry)
 				}
 				_ => {
 					base_entry
@@ -6904,15 +7171,31 @@ impl ToonRenderer {
 			}
 		}
 		let solid_entry = match (self.ambient_occlusion_input.is_some(), self.ambient_occlusion_program_table.get(&key)) {
-			(true, Some(Some(entry))) => {
-				read_variant(&self.solid_variant_table, (key.0, key.1, true, feature_mask, light_feature_mask), entry)
+			(true, Some(Some(ambient_occlusion_set))) if is_ambient_occlusion_drawn => {
+				read_variant(&self.solid_variant_table, (key.0, key.1, true, feature_mask, light_feature_mask), ambient_occlusion_set.solid.as_ref())
+			}
+			(true, Some(Some(_))) => {
+				// 모서리 어둠 샘플러를 더하면 한도를 넘어 모서리 어둠 없이 그린다. (read_body_ambient_occlusion)
+				read_variant(&self.solid_variant_table, (key.0, key.1, false, feature_mask, light_feature_mask), program_set.solid.as_ref())
 			}
 			(true, _) => {
-				&program_set.solid
+				program_set.solid.as_ref()
 			}
 			_ => {
-				read_variant(&self.solid_variant_table, (key.0, key.1, false, feature_mask, light_feature_mask), &program_set.solid)
+				read_variant(&self.solid_variant_table, (key.0, key.1, false, feature_mask, light_feature_mask), program_set.solid.as_ref())
 			}
+		};
+		// 모든 갈래를 켠 몸이 없고 변형도 짓지 못했으면 몸을 건너뛴다. (원본 readSolidVariant 가 null)
+		let Some(solid_entry) = solid_entry else {
+			unsafe {
+				if is_transparent {
+					crate::core::glstatecache::disable(gl, glow::BLEND);
+				}
+			}
+			ToonRenderer::apply_cull_face(gl, glow::BACK);
+			ToonRenderer::apply_front_face(gl, glow::CCW);
+			self.frame_statistics.draw_call_count += draw_call_count;
+			return;
 		};
 		let solid_program = &solid_entry.program;
 		solid_program.use_program(gl);
@@ -7335,14 +7618,14 @@ impl ToonRenderer {
 	/// - `kind`: 프로그램 종류. (몸, 바깥선, 그림자 깊이)
 	///
 	/// # 돌려줌
-	/// 그 프로그램. (아직 짓지 않았거나 짓지 못했으면 None)
+	/// 그 프로그램. (아직 짓지 않았거나 짓지 못했으면 None, 몸은 머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘어 모든 갈래를 켠 몸을 짓지 않았어도 None)
 	//==============================================================================
 	pub fn get_program(&self, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, kind: ToonProgramKind) -> Option<&ShaderProgram> {
 		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), false);
 		let program_set = self.program_set_table.get(&key)?.as_ref()?;
 		Some(match kind {
 			ToonProgramKind::Solid => {
-				&program_set.solid.program
+				&program_set.solid.as_ref()?.program
 			}
 			ToonProgramKind::Outline => {
 				&program_set.outline.program
@@ -7384,7 +7667,7 @@ impl ToonRenderer {
 	///   direct_lighting_strength 만큼 해, 채움빛, 점광의 확산과 반사광에도 1 - 몫 x (1 - 보임) 을 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, URP 의 Direct Lighting Strength)
 	///   테두리빛, 빛남, 매트캡, 천사 고리는 그대로다. 비치는 것(alpha 나 틴트 알파가 1 보다 작음)과 텍스처의 깊이와 다른 면(선의 판에 없던 것)은 곱하지 않는다.
 	/// - None 이면 기본 몸 프로그램으로 돌아가 텍스처를 읽지 않는다. (끈 화면은 건 적이 없을 때와 같다)
-	/// - 머티리얼 텍스처 8 개를 다 쓰는 머티리얼은 조각 셰이더 유닛이 16 개인 기기에서 모서리 어둠 없이 그린다.
+	/// - 머티리얼 텍스처와 그 그리기가 켠 내장 샘플러에 모서리 어둠 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS(16)를 넘는 그리기는 기기와 상관없이 모서리 어둠 없이 그리고 한 번 알린다.
 	///
 	/// # 인자
 	/// - `texture`: 모서리 어둠 결과 텍스처. (r 세기를 건 보임, gba 깊이 24 비트, None 이면 끔)
@@ -7436,7 +7719,8 @@ impl ToonRenderer {
 	/// 몸 프로그램.
 	//==============================================================================
 	pub fn get_solid_program(&self) -> &ShaderProgram {
-		&self.read_default_program_set().solid.program
+		// 기본 칸은 머티리얼 텍스처가 없어 모든 갈래를 켠 몸이 샘플러 한도 안이라 늘 짓는다.
+		&self.read_default_program_set().solid.as_ref().expect("기본 칸은 몸을 늘 짓는다").program
 	}
 
 	//==============================================================================

@@ -4,9 +4,11 @@
 //!   데스크탑은 4096 이라 넘어도 돌지만 안드로이드(갤럭시 Z 폴드3)는 256 에서 링크에 실패한다.
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
-//!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
+//!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 하나씩만 켠 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
+//!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고
+//!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -19,7 +21,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{read_toon_solid_sampler_count, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -30,6 +32,8 @@ struct Count {
 	fragment_samplers: i32,
 	vertex_samplers: i32,
 	has_joint_block: bool,
+	/// 지금 짓는 몸 프로그램에 렌더러가 센 샘플러 수. (-1 이면 몸이 아님, 원본 expectedSolidSamplers)
+	expected_solid_samplers: i32,
 	/// 툰 후처리 합성 프로그램인지. (조각 소스에 vignetteStrength 가 있음)
 	is_toon_composite: bool,
 	/// 툰 후처리 글레어 패스인지. (뽑기, 줄, 얹기)
@@ -51,6 +55,8 @@ thread_local! {
 	static COUNT_LIST: RefCell<Vec<Count>> = const { RefCell::new(Vec::new()) };
 	// 지금 짓는 것의 이름. (실패 글에 넣는다)
 	static PROGRAM_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
+	// 지금 짓는 몸 프로그램에 렌더러가 센 샘플러 수. (-1 이면 몸이 아님)
+	static EXPECTED_SOLID_SAMPLERS: Cell<i32> = const { Cell::new(-1) };
 	// 세는 데 쓰는 엔진의 GL 컨텍스트. (가로채지 않은 쪽)
 	static COUNT_GL: Cell<*const GlContext> = const { Cell::new(std::ptr::null()) };
 }
@@ -131,7 +137,7 @@ fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_sou
 		}
 		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
 		let name = PROGRAM_LABEL.with(|label| label.borrow().clone());
-		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, vertex_samplers, has_joint_block, is_toon_composite: fragment_source.contains("uniform float vignetteStrength;"), is_toon_glare: fragment_source.contains("uniform vec3 thresholdSettings;") || fragment_source.contains("uniform vec4 sampleWeights;") || fragment_source.contains("uniform float glareStrength;") }
+		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, vertex_samplers, has_joint_block, expected_solid_samplers: EXPECTED_SOLID_SAMPLERS.with(|expected| expected.get()), is_toon_composite: fragment_source.contains("uniform float vignetteStrength;"), is_toon_glare: fragment_source.contains("uniform vec3 thresholdSettings;") || fragment_source.contains("uniform vec4 sampleWeights;") || fragment_source.contains("uniform float glareStrength;") }
 	}
 }
 
@@ -331,28 +337,66 @@ fn main() {
 	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange"];
 	let feature_name_list: Vec<&str> = draw_feature_name_list.iter().chain(light_feature_name_list.iter()).copied().collect();
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
-	for name in feature_name_list {
-		feature_set_list.push(vec![name]);
+	for name in feature_name_list.iter() {
+		feature_set_list.push(vec![*name]);
 	}
 	let layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).unwrap();
 	let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("probe"), surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.baseColor *= 0.8; }"), ..ToonMaterialChunks::default() });
+	// 머티리얼 텍스처를 한도(TOON_MAXIMUM_MATERIAL_TEXTURES)까지 쓰는 머티리얼. (표면 조각이 모두 읽는다, 원본과 같은 글)
+	let texture_name_list: Vec<String> = (0..TOON_MAXIMUM_MATERIAL_TEXTURES).map(|index| format!("layerTexture{}", index)).collect();
+	let textured_material = ToonMaterial::new(ToonMaterialChunks {
+		name: String::from("texturedProbe"),
+		uniform_chunk: texture_name_list.iter().map(|name| format!("uniform sampler2D {};\n", name)).collect::<String>(),
+		surface_chunk: format!("void applySurface(inout ToonSurface surface) {{ vec3 sum = vec3(0.0); {} surface.baseColor *= sum * 0.125; }}", texture_name_list.iter().map(|name| format!("sum += texture({}, surface.uv).rgb;", name)).collect::<Vec<String>>().join(" ")),
+		..ToonMaterialChunks::default()
+	});
+	// 지은 몸, 한도를 넘어 짓지 않은 몸, 머티리얼 텍스처 없이 넘은 조합. (원본 samplerCheck)
+	let mut sampler_built_count = 0;
+	let mut sampler_skipped_count = 0;
+	let mut sampler_mismatch_list: Vec<String> = Vec::new();
+	let mut build_sources = |source_material: Option<&ToonMaterial>, source_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, disabled_features: &[&str], is_morphed: bool| {
+		let sources = compose_toon_program_sources(source_material, source_layout, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed);
+		let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+		let label = |kind: &str| format!("툰 {} 재질 {} 꼴 {} 어둠 {} 모프 {} 끈 기능 {:?}", kind, source_material.map(|material| material.get_name()).unwrap_or("없음"), source_layout.is_some(), is_ambient_occlusion, is_morphed, disabled_features);
+		// 렌더러의 셈이 한도를 넘는 조합은 렌더러가 짓지 않으니 시험도 짓지 않는다. (머티리얼이 없거나 텍스처가 없으면 모든 조합이 한도 안이어야 한다)
+		let solid_samplers = read_toon_solid_sampler_count(source_material, is_ambient_occlusion, disabled_features);
+		if solid_samplers > TOON_MAXIMUM_SOLID_SAMPLERS {
+			sampler_skipped_count += 1;
+			if source_material.map(|material| material.get_id()) != Some(textured_material.get_id()) {
+				sampler_mismatch_list.push(format!("over limit without material textures: {}", disabled_features.join(",")));
+			}
+		}
+		else {
+			EXPECTED_SOLID_SAMPLERS.with(|expected| expected.set(solid_samplers as i32));
+			with_label(&label("solid"), || ShaderProgram::create_with_attribute_locations(gl, &sources.solid_vertex_shader, &sources.solid_fragment_shader, &attributes).expect("툰 프로그램 링크"));
+			EXPECTED_SOLID_SAMPLERS.with(|expected| expected.set(-1));
+			sampler_built_count += 1;
+		}
+		if disabled_features.is_empty() {
+			with_label(&label("outline"), || ShaderProgram::create_with_attribute_locations(gl, &sources.outline_vertex_shader, &sources.outline_fragment_shader, &attributes).expect("툰 프로그램 링크"));
+			with_label(&label("depth"), || ShaderProgram::create_with_attribute_locations(gl, &sources.depth_vertex_shader, &sources.depth_fragment_shader, &attributes).expect("툰 프로그램 링크"));
+		}
+	};
 	for use_material in [false, true] {
 		for use_layout in [false, true] {
 			for is_ambient_occlusion in [false, true] {
 				for disabled_features in &feature_set_list {
 					for is_morphed in [false, true] {
-						let sources = compose_toon_program_sources(if use_material { Some(&material) } else { None }, if use_layout { Some(&layout) } else { None }, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed);
-						let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
-						let mut pairs = vec![("solid", &sources.solid_vertex_shader, &sources.solid_fragment_shader)];
-						if disabled_features.is_empty() {
-							pairs.push(("outline", &sources.outline_vertex_shader, &sources.outline_fragment_shader));
-							pairs.push(("depth", &sources.depth_vertex_shader, &sources.depth_fragment_shader));
-						}
-						for (kind, vertex_source, fragment_source) in pairs {
-							with_label(&format!("툰 {} 재질 {} 꼴 {} 어둠 {} 모프 {} 끈 기능 {:?}", kind, use_material, use_layout, is_ambient_occlusion, is_morphed, disabled_features), || ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, &attributes).expect("툰 프로그램 링크"));
-						}
+						build_sources(if use_material { Some(&material) } else { None }, if use_layout { Some(&layout) } else { None }, is_ambient_occlusion, disabled_features, is_morphed);
 					}
 				}
+			}
+		}
+	}
+	// 샘플러 셈: 하나씩만 켠 것까지, 머티리얼 텍스처 8 개를 쓰는 머티리얼과 없는 것. (인스턴스 꼴과 모프는 조각 샘플러를 바꾸지 않아 뺀다)
+	let mut sampler_feature_set_list = feature_set_list.clone();
+	for name in feature_name_list.iter() {
+		sampler_feature_set_list.push(feature_name_list.iter().filter(|other_name| *other_name != name).copied().collect());
+	}
+	for source_material in [None, Some(&textured_material)] {
+		for is_ambient_occlusion in [false, true] {
+			for disabled_features in &sampler_feature_set_list {
+				build_sources(source_material, None, is_ambient_occlusion, disabled_features, false);
 			}
 		}
 	}
@@ -423,6 +467,17 @@ fn main() {
 		worst_samplers = worst_samplers.max(count.fragment_samplers);
 		check(&mut check_count, count.fragment_samplers <= 16, format!("{} 조각 셰이더가 쓰는 샘플러 {} 개가 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안", count.name, count.fragment_samplers));
 	}
+	let mut solid_sampler_check_count = 0;
+	let mut worst_solid_samplers = 0;
+	for count in &count_list {
+		if count.expected_solid_samplers >= 0 {
+			solid_sampler_check_count += 1;
+			worst_solid_samplers = worst_solid_samplers.max(count.fragment_samplers);
+			check(&mut check_count, count.fragment_samplers == count.expected_solid_samplers, format!("{} 몸 조각 샘플러 셈(read_toon_solid_sampler_count {})이 링크한 프로그램의 활성 샘플러 {} 개와 같음", count.name, count.expected_solid_samplers, count.fragment_samplers));
+		}
+	}
+	check(&mut check_count, sampler_mismatch_list.is_empty(), format!("머티리얼 텍스처가 없으면 모든 조합이 한도 안 ({})", sampler_mismatch_list.join("; ")));
+	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
 	let mut worst_vertex_samplers = 0;
 	let mut morph_program_count = 0;
@@ -444,5 +499,5 @@ fn main() {
 	let glare_count_list: Vec<&Count> = count_list.iter().filter(|count| count.is_toon_glare).collect();
 	check(&mut check_count, glare_count_list.len() == 3, format!("툰 후처리 글레어 패스 3 개 (뽑기, 줄, 얹기, {})", glare_count_list.len()));
 	check(&mut check_count, glare_count_list.iter().all(|count| count.fragment_samplers == 1), String::from("글레어 패스마다 조각 샘플러 1 개"));
-	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, worst_vertex_samplers, morph_program_count, check_count);
+	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 몸 샘플러 셈 {} 개 같음(최대 {} 개, 한도 넘어 안 지음 {} 개), 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, 합성 갈래 {} 개, 글레어 패스 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, solid_sampler_check_count, worst_solid_samplers, sampler_skipped_count, worst_vertex_samplers, morph_program_count, composite_count_list.len(), glare_count_list.len(), check_count);
 }
