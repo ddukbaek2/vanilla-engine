@@ -548,7 +548,7 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, bool)> = std::collections::HashSet::new();
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
 			let light_set = options.light_set.unwrap_or_else(|| renderer.get_light_set());
@@ -561,11 +561,12 @@ impl<'a> ToonDrawQueue<'a> {
 				if is_morphed && !has_morph_targets {
 					continue;
 				}
-				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, light_set, is_morphed)) } else { None };
-				if !key_set.insert((material_id, instance_layout_id, feature_mask, is_morphed)) {
+				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
+				let light_feature_mask = if options.is_body_drawn { renderer.read_light_feature_mask(light_set) } else { 0 };
+				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed)) {
 					continue;
 				}
-				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, is_morphed });
+				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed });
 			}
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
