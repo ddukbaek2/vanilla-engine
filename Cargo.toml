@@ -83,6 +83,11 @@ harness = false
 name = "tooncolorlookup"
 harness = false
 
+# 툰 후처리 렌즈 글레어(별빛 줄) 시험. (원본 tests/graphics3d/toonglarechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonglare"
+harness = false
+
 # 툰 후처리 패스를 지운 뒤 다음 프레임의 GL 오류 시험. (원본 tests/graphics3d/toonpassdestroychrome.test.mjs 와 같은 갈래)
 [[test]]
 name = "toonpassdestroy"

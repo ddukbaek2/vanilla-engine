@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{create_sphere_geometry, AmbientOcclusionEffect, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -32,6 +32,8 @@ struct Count {
 	has_joint_block: bool,
 	/// 툰 후처리 합성 프로그램인지. (조각 소스에 vignetteStrength 가 있음)
 	is_toon_composite: bool,
+	/// 툰 후처리 글레어 패스인지. (뽑기, 줄, 얹기)
+	is_toon_glare: bool,
 }
 
 // 가로챈 함수의 진짜 주소. (glCreateShader, glShaderSource, glAttachShader, glLinkProgram)
@@ -129,7 +131,7 @@ fn count_program(gl: &GlContext, program: u32, vertex_source: &str, fragment_sou
 		}
 		let has_joint_block = gl.get_uniform_block_index(native, "JointBlock").is_some();
 		let name = PROGRAM_LABEL.with(|label| label.borrow().clone());
-		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, vertex_samplers, has_joint_block, is_toon_composite: fragment_source.contains("uniform float vignetteStrength;") }
+		Count { name, is_linked, vertex_rows: vertex_rows.ceil(), fragment_rows: fragment_rows.ceil(), fragment_samplers, vertex_samplers, has_joint_block, is_toon_composite: fragment_source.contains("uniform float vignetteStrength;"), is_toon_glare: fragment_source.contains("uniform vec3 thresholdSettings;") || fragment_source.contains("uniform vec4 sampleWeights;") || fragment_source.contains("uniform float glareStrength;") }
 	}
 }
 
@@ -390,6 +392,14 @@ fn main() {
 			});
 		}
 	}
+	// 글레어 패스. (켠 프레임에 처음 짓는다)
+	post_process.set_tone_mapping(ToonToneMapping::Aces, None);
+	post_process.set_color_lookup(None, 1.0, None).expect("색 표 떼기");
+	post_process.set_glare(ToonGlare { is_enabled: true, streak_count: 8, pass_count: 4, ..ToonGlare::default() });
+	with_label("툰 후처리 글레어", || {
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		post_process.end(gl, None, [0, 0, 16, 16]);
+	});
 	let error = unsafe { count_gl.get_error() };
 
 	let count_list = COUNT_LIST.with(|count_list| std::mem::take(&mut *count_list.borrow_mut()));
@@ -428,5 +438,8 @@ fn main() {
 	let worst_composite_samplers = composite_count_list.iter().map(|count| count.fragment_samplers).max().unwrap_or(0);
 	check(&mut check_count, composite_count_list.len() == 10, format!("툰 후처리 합성 갈래 10 개 (곡선 5 x 색 표 둘, {})", composite_count_list.len()));
 	check(&mut check_count, worst_composite_samplers == 4, format!("색 표를 건 합성의 조각 샘플러 4 개 (씬, 블룸, 깊이, 색 표, {})", worst_composite_samplers));
+	let glare_count_list: Vec<&Count> = count_list.iter().filter(|count| count.is_toon_glare).collect();
+	check(&mut check_count, glare_count_list.len() == 3, format!("툰 후처리 글레어 패스 3 개 (뽑기, 줄, 얹기, {})", glare_count_list.len()));
+	check(&mut check_count, glare_count_list.iter().all(|count| count.fragment_samplers == 1), String::from("글레어 패스마다 조각 샘플러 1 개"));
 	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, worst_vertex_samplers, morph_program_count, check_count);
 }

@@ -474,6 +474,145 @@ enum AfterPostProcessDepth {
 	Resolved(GlRenderbuffer, [i32; 2], u32),
 }
 
+// 글레어 기본값. (set_glare 에서 빠진 칸, Kawase 2003 이 권한 감쇠 0.9 ~ 0.95 와 패스 2 ~ 3, 원본 GLARE_DEFAULT_SETTINGS)
+const GLARE_DEFAULT_STREAK_COUNT: i32 = 4;
+const GLARE_DEFAULT_PASS_COUNT: i32 = 3;
+const GLARE_DEFAULT_ATTENUATION: f64 = 0.95;
+const GLARE_DEFAULT_STRENGTH: f64 = 0.5;
+/// 글레어 줄 수와 패스 수 한도. (Kawase 2003 의 2, 4, 6, 8 방향, 패스 4 면 한 줄이 4^4 = 256 텍셀)
+const GLARE_MINIMUM_STREAK_COUNT: i32 = 2;
+const GLARE_MAXIMUM_STREAK_COUNT: i32 = 8;
+const GLARE_MINIMUM_PASS_COUNT: i32 = 1;
+const GLARE_MAXIMUM_PASS_COUNT: i32 = 4;
+/// 글레어 패스마다 표본 수. (Kawase 2003 의 텍스처 단 0 ~ 3, 패스마다 걸음이 이 수의 거듭제곱으로 는다)
+const GLARE_SAMPLE_COUNT: f64 = 4.0;
+// 글레어 밝은 곳 뽑기. (씬을 1/4 해상도로 줄이며 2 x 2 묶음 넷마다 블룸 문턱을 걸고 평균, 블룸의 밝은 곳 판을 1/4 로 줄인 것과 같다)
+// - thresholdSettings: x 문턱 시작(다단 블룸은 문턱), y 문턱 끝(다단 블룸은 무릎), z 0 이면 기본 블룸의 smoothstep, 1 이면 다단 블룸의 부드러운 무릎.
+const GLARE_EXTRACT_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sceneTexture;
+uniform vec2 sceneTexel;
+uniform vec3 thresholdSettings;
+out vec4 outputColor;
+vec3 readBright(vec2 offset) {
+	vec3 color = max(texture(sceneTexture, fragmentTextureCoordinate + sceneTexel * offset).rgb, vec3(0.0));
+	float brightness = max(color.r, max(color.g, color.b));
+	if (thresholdSettings.z < 0.5) {
+		return color * smoothstep(thresholdSettings.x, thresholdSettings.y, brightness);
+	}
+	float knee = thresholdSettings.y;
+	float soft = clamp(brightness - thresholdSettings.x + knee, 0.0, 2.0 * knee);
+	soft = soft * soft / (4.0 * knee + 0.00001);
+	return color * (max(soft, brightness - thresholdSettings.x) / max(brightness, 0.00001));
+}
+void main() {
+	vec3 color = readBright(vec2(-1.0, -1.0)) + readBright(vec2(1.0, -1.0)) + readBright(vec2(-1.0, 1.0)) + readBright(vec2(1.0, 1.0));
+	outputColor = vec4(color * 0.25, 0.0);
+}
+";
+// 글레어 줄 한 패스. (Kawase 2003 Light streak: n 번째 패스는 b = 4^(n-1) 텍셀 걸음으로 표본 s = 0 ~ 3 을 읽어 무게 a^(b x s) 로 더한다, 무게는 그 합으로 나눠 넘긴다)
+// - 그리는 화소에서 줄 방향의 거꾸로 읽어 밝은 점의 빛이 줄 방향으로 뻗는다. 판 밖 표본은 0 이다. (가장자리 화소가 줄로 늘어나지 않게)
+const GLARE_STREAK_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sourceTexture;
+uniform vec2 sampleStep;
+uniform vec4 sampleWeights;
+out vec4 outputColor;
+void main() {
+	vec3 color = vec3(0.0);
+	for (int sampleIndex = 0; sampleIndex < 4; ++sampleIndex) {
+		vec2 sampleCoordinate = fragmentTextureCoordinate - sampleStep * float(sampleIndex);
+		vec2 inside = step(vec2(0.0), sampleCoordinate) * step(sampleCoordinate, vec2(1.0));
+		color += texture(sourceTexture, sampleCoordinate).rgb * (sampleWeights[sampleIndex] * inside.x * inside.y);
+	}
+	outputColor = vec4(color, 0.0);
+}
+";
+// 글레어 얹기. (1/4 해상도 줄의 합을 쌍선형으로 키워 세기(strength / 줄 수)를 곱해 블룸 판에 더하기 섞기로 얹는다)
+const GLARE_ADD_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D glareTexture;
+uniform float glareStrength;
+out vec4 outputColor;
+void main() {
+	outputColor = vec4(texture(glareTexture, fragmentTextureCoordinate).rgb * glareStrength, 0.0);
+}
+";
+
+//==============================================================================
+/// 렌즈 글레어(별빛 줄) 설정. (원본 setGlare 의 { isEnabled, streakCount, passCount, attenuation, strength, rotation })
+/// - 줄 수는 2 ~ 8, 패스 수는 1 ~ 4 의 정수로 반올림해 한도 안에 넣고, 감쇠는 0 ~ 1, 세기는 0 이상으로 자른다. 수가 아닌 칸(NaN 이나 무한)은 기본값이다.
+///
+/// # 예제
+/// 기본값 읽기
+/// ```rust
+/// use vanilla::ToonGlare;
+///
+/// let glare = ToonGlare::default();
+/// assert!(!glare.is_enabled);
+/// assert_eq!((glare.streak_count, glare.pass_count, glare.attenuation, glare.strength, glare.rotation), (4, 3, 0.95, 0.5, 0.0));
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonGlare {
+	/// 켰는지. (기본 false)
+	pub is_enabled: bool,
+	/// 줄 수. (2 ~ 8, 기본 4, 6 이나 8 도 흔함)
+	pub streak_count: i32,
+	/// 줄마다 패스 수. (1 ~ 4, 기본 3)
+	pub pass_count: i32,
+	/// 텍셀마다 감쇠. (0 ~ 1, 기본 0.95, Kawase 는 0.9 ~ 0.95)
+	pub attenuation: f64,
+	/// 밝은 곳 빛 가운데 줄로 가는 몫. (기본 0.5, 1 을 넘어도 됨)
+	pub strength: f64,
+	/// 돌림. (라디안, 화면 오른쪽이 0, 시계 반대쪽이 +, 기본 0)
+	pub rotation: f64,
+}
+
+impl Default for ToonGlare {
+	//==============================================================================
+	/// 기본 설정. (꺼짐, 줄 4, 패스 3, 감쇠 0.95, 세기 0.5, 돌림 0)
+	//==============================================================================
+	fn default() -> ToonGlare {
+		ToonGlare { is_enabled: false, streak_count: GLARE_DEFAULT_STREAK_COUNT, pass_count: GLARE_DEFAULT_PASS_COUNT, attenuation: GLARE_DEFAULT_ATTENUATION, strength: GLARE_DEFAULT_STRENGTH, rotation: 0.0 }
+	}
+}
+
+/// 글레어 설정 다듬기. (원본 readGlareSettings, 수가 아닌 칸은 기본값, 줄 수와 패스 수는 정수로 반올림해 한도 안, 감쇠는 0 ~ 1, 세기는 0 이상)
+fn read_glare_settings(glare: ToonGlare) -> ToonGlare {
+	let read_number = |value: f64, default_value: f64| if value.is_finite() { value } else { default_value };
+	// JS 의 Math.round. (반은 올림)
+	let round = |value: f64| (value + 0.5).floor();
+	ToonGlare {
+		is_enabled: glare.is_enabled,
+		streak_count: round(read_number(glare.streak_count as f64, GLARE_DEFAULT_STREAK_COUNT as f64)).clamp(GLARE_MINIMUM_STREAK_COUNT as f64, GLARE_MAXIMUM_STREAK_COUNT as f64) as i32,
+		pass_count: round(read_number(glare.pass_count as f64, GLARE_DEFAULT_PASS_COUNT as f64)).clamp(GLARE_MINIMUM_PASS_COUNT as f64, GLARE_MAXIMUM_PASS_COUNT as f64) as i32,
+		attenuation: read_number(glare.attenuation, GLARE_DEFAULT_ATTENUATION).clamp(0.0, 1.0),
+		strength: read_number(glare.strength, GLARE_DEFAULT_STRENGTH).max(0.0),
+		rotation: read_number(glare.rotation, 0.0),
+	}
+}
+
+/// 글레어의 세 패스. (밝은 곳 뽑기, 줄, 얹기, 원본 #glarePasses)
+struct GlarePasses {
+	extract_pass: FullscreenPass,
+	streak_pass: FullscreenPass,
+	add_pass: FullscreenPass,
+}
+
+/// 글레어 판. (1/4 해상도 넷: 밝은 곳, 주고받는 둘, 줄 합, 원본 #glareTarget)
+struct GlareTarget {
+	source_render_target: RenderTarget,
+	work_render_target_list: [RenderTarget; 2],
+	sum_render_target: RenderTarget,
+	width: i32,
+	height: i32,
+	use_float_color: bool,
+}
+
 //==============================================================================
 /// 합성 셰이더에 정의 줄 넣기. (원본 addCompositeDefines, #version 다음 줄에 정의마다 한 줄)
 //==============================================================================
@@ -1020,6 +1159,15 @@ pub struct ToonPostProcess {
 	color_lookup_scale: [f64; 3],
 	/// 색 표 입력 범위를 0 ~ 1 로 옮기는 더함. (-아래 끝 / (위 끝 - 아래 끝))
 	color_lookup_offset: [f64; 3],
+	/// 기본 블룸의 문턱 시작과 끝. (글레어도 쓴다, 원본 #bloomThresholdStart, #bloomThresholdEnd)
+	bloom_threshold_start: f64,
+	bloom_threshold_end: f64,
+	/// 글레어 설정. (원본 #glare)
+	glare: ToonGlare,
+	/// 글레어의 세 패스. (처음 그릴 때 짓는다, 원본 #glarePasses)
+	glare_passes: RefCell<Option<GlarePasses>>,
+	/// 글레어 판. (1/4 해상도, 원본 #glareTarget)
+	glare_target: RefCell<Option<GlareTarget>>,
 }
 
 //==============================================================================
@@ -1166,6 +1314,11 @@ impl ToonPostProcess {
 			color_lookup_strength: 1.0,
 			color_lookup_scale: [1.0; 3],
 			color_lookup_offset: [0.0; 3],
+			bloom_threshold_start: 0.9,
+			bloom_threshold_end: 1.6,
+			glare: ToonGlare::default(),
+			glare_passes: RefCell::new(None),
+			glare_target: RefCell::new(None),
 		})
 	}
 
@@ -1370,6 +1523,15 @@ impl ToonPostProcess {
 			else {
 				self.bloom_effect.render(gl, scene_texture);
 				bloom_texture = self.bloom_effect.get_result_texture();
+			}
+			if self.is_glare_drawn() {
+				let bloom_render_target = match self.multi_level_bloom_effect.as_ref() {
+					Some(multi_level_bloom_effect) => multi_level_bloom_effect.get_result_render_target(),
+					None => Some(self.bloom_effect.get_ping_render_target()),
+				};
+				if let Some(bloom_render_target) = bloom_render_target {
+					self.draw_glare(gl, scene_texture, bloom_render_target);
+				}
 			}
 		}
 		// 후처리 뒤 그리기가 있으면 합성을 씬 판 크기의 끝 화면 판에 그리고, 그 위에 그린 뒤 마지막 패스(FXAA 나 옮기기)가 출력 크기로 키워 쓴다.
@@ -1887,6 +2049,8 @@ impl ToonPostProcess {
 	pub fn set_bloom(&mut self, is_bloom_enabled: bool, bloom_strength: f64, threshold_start: f64, threshold_end: f64) {
 		self.is_bloom_enabled = is_bloom_enabled;
 		self.bloom_strength = bloom_strength.max(0.0);
+		self.bloom_threshold_start = threshold_start;
+		self.bloom_threshold_end = threshold_end;
 		self.bloom_effect.set_threshold(threshold_start, threshold_end);
 	}
 
@@ -2335,6 +2499,246 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 렌즈 글레어(별빛 줄) 설정. (원본 setGlare, 기본 꺼짐, 켜면 블룸의 밝은 곳에서 줄 수만큼의 방향으로 빛줄기를 뻗어 블룸 판에 얹는다)
+	/// - 정석: 붕괴3rd 의 렌즈 글레어(Unite Tokyo 2018 발표 48 쪽 "Image Space Glare", "Lens glare", "Star streak", https://docswell.com/s/UnityJapan/KWLQP5-unite-tokyo-20183rd)
+	/// - 셈은 Kawase 2003 GDC 발표 "Frame Buffer Postprocessing Effects in DOUBLE-S.T.E.A.L (Wreckless)" 의 Light streak 꼴이다.
+	///   (발표 자료 http://www.daionet.gr.jp/~masa/archives/GDC2003_DSTEAL.ppt 의 "b = 4^(n-1)", "color weight[s] = a^(b*s)", "a: attenuation(about ~0.9-0.95)", "n=2 or 3 for good results", "2, 4, 6 or 8 directions")
+	///   씬을 1/4 해상도로 줄이며 블룸 문턱(기본 블룸은 set_bloom 의 시작과 끝, 다단 블룸은 set_bloom_levels 의 문턱과 무릎)으로 밝은 곳을 뽑고,
+	///   줄마다 pass_count 번 방향 흐림을 건다. n 번째 패스는 b = 4^(n-1) 텍셀 걸음으로 표본 넷(s = 0 ~ 3)을 읽어 무게 attenuation^(b x s) 로 더한다.
+	///   패스를 거듭하면 한 줄은 0 ~ 4^pass_count - 1 텍셀 거리 d 마다 무게 attenuation^d 가 된다. (패스 3 이면 64 텍셀, 1/4 해상도라 씬 판 화소로 약 256)
+	///   발표 자료는 무게를 나누지 않고 8 비트 판에 그려 패스마다 1 에서 잘린 뒤 끝에 세기를 곱한다. 여기는 실수 판에서 밝기가 터지지 않게 패스마다 무게를 그 합으로 나눈다.
+	///   (줄의 꼴은 같고 상수 배만 다르다, 한 줄의 빛 양이 밝은 곳의 빛 양과 같다) 줄들을 더해 strength / streak_count 를 곱해(DirectX SDK HDRLighting 처럼 줄을 평균) 블룸 판에 더한다.
+	///   그래서 strength 는 밝은 곳 빛 가운데 줄로 가는 몫이고, 줄 수를 바꿔도 줄 전체의 밝기는 같다. 합성에서 블룸 세기(set_bloom)를 같이 곱한다.
+	/// - 줄 방향은 화면 오른쪽이 0, 시계 반대쪽이 + 인 라디안이다. 줄 i 는 밝은 점에서 rotation + 2π x i / streak_count 쪽으로 뻗는다. (4 줄 기본은 오른쪽, 위, 왼쪽, 아래의 십자)
+	/// - 블룸을 끄면(set_bloom 의 켜기 false 나 세기 0) 글레어도 그리지 않는다. 블룸 판에 얹고 블룸 문턱을 같이 쓰기 때문이다.
+	/// - 글레어 판은 씬 판과 같은 정밀도다. (HDR 길은 RGBA16F 라 밝은 곳의 1 을 넘는 밝기가 줄 길이로 이어진다, 밝을수록 줄이 멀리까지 보인다) LDR 길은 RGBA8 이다.
+	///   더하는 블룸 판이 RGBA8(기본 블룸)이면 얹은 값은 1 에서 잘린다.
+	/// - 줄 길이는 1/4 해상도 텍셀로 정해져 있어 씬 판이 클수록(해상도 배율, 화면 크기) 화면에 견준 줄이 짧아진다. (Kawase 원식 그대로) 대각 줄은 쌍선형 읽기로 조금 넓고 흐리다.
+	/// - 비용: 뽑기 1 패스, 줄 x 패스(기본 4 x 3 = 12) 패스, 얹기 1 패스(블룸 판 크기). 줄 패스는 1/4 해상도(씬 판 화소의 1/16)에서 표본 넷이다.
+	///   타일 GPU 는 패스 수가 아프다. 합성 프로그램과 샘플러는 그대로다. 끄면(기본) 패스와 판을 쓰지 않고 화면이 바이트까지 그대로다.
+	/// - 줄 수와 패스 수는 정수로 반올림해 한도 안에 넣고, 감쇠는 0 ~ 1, 세기는 0 이상으로 자른다. 수가 아닌 칸은 기본값이다. (`ToonGlare::default()` 에서 바꿀 칸만 고친다)
+	///
+	/// # 인자
+	/// - `glare`: 글레어 설정.
+	///
+	/// # 예제
+	/// 밝은 점에 여섯 줄 별빛 걸기
+	/// ```rust
+	/// use vanilla::{GlContext, ToonGlare, ToonPostProcess};
+	///
+	/// fn add_star_glare(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	post_process.set_bloom(true, 0.8, 0.9, 1.6);
+	/// 	post_process.set_glare(ToonGlare { is_enabled: true, streak_count: 6, pass_count: 3, attenuation: 0.95, strength: 0.5, rotation: std::f64::consts::PI / 12.0 });
+	/// 	assert_eq!(post_process.get_glare().streak_count, 6);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_glare(&mut self, glare: ToonGlare) {
+		self.glare = read_glare_settings(glare);
+	}
+
+	//==============================================================================
+	/// 렌즈 글레어 설정 반환. (원본 getGlare)
+	///
+	/// # 돌려줌
+	/// 다듬은 설정.
+	///
+	/// # 예제
+	/// 한도 밖의 값이 다듬어진 것 보기
+	/// ```rust
+	/// use vanilla::{GlContext, ToonGlare, ToonPostProcess};
+	///
+	/// fn read_clamped_glare(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	post_process.set_glare(ToonGlare { is_enabled: true, streak_count: 12, pass_count: 2, ..ToonGlare::default() });
+	/// 	let glare = post_process.get_glare();
+	/// 	assert_eq!((glare.streak_count, glare.pass_count, glare.attenuation), (8, 2, 0.95));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_glare(&self) -> ToonGlare {
+		self.glare
+	}
+
+	/// 이번 프레임에 글레어를 그릴지. (켰고 세기가 0 보다 크며, 블룸이 켜져 블룸 세기가 0 보다 클 때, 원본 isGlareDrawn)
+	fn is_glare_drawn(&self) -> bool {
+		self.glare.is_enabled && self.glare.strength > 0.0 && self.is_bloom_enabled && self.bloom_strength > 0.0
+	}
+
+	/// 글레어 패스와 판이 그 크기로 있게 하기. (원본 readGlarePasses, readGlareTarget, 패스는 처음 그릴 때 짓고, 판은 정밀도가 같으면 크기만 맞추고 다르면 다시 짓는다) 짓지 못하면 알리고 false.
+	fn ensure_glare_resources(&self, gl: &GlContext, width: i32, height: i32) -> bool {
+		if self.glare_passes.borrow().is_none() {
+			let created = (|| -> Result<GlarePasses, String> {
+				Ok(GlarePasses { extract_pass: FullscreenPass::new(gl, GLARE_EXTRACT_FRAGMENT_SHADER)?, streak_pass: FullscreenPass::new(gl, GLARE_STREAK_FRAGMENT_SHADER)?, add_pass: FullscreenPass::new(gl, GLARE_ADD_FRAGMENT_SHADER)? })
+			})();
+			match created {
+				Ok(glare_passes) => {
+					*self.glare_passes.borrow_mut() = Some(glare_passes);
+				}
+				Err(message) => {
+					eprintln!("[ToonPostProcess] 글레어 패스를 짓지 못해 그리지 않았다: {}", message);
+					return false;
+				}
+			}
+		}
+		let use_float_color = self.use_float_color;
+		let mut glare_target = self.glare_target.borrow_mut();
+		if let Some(existing_target) = glare_target.as_mut() {
+			if existing_target.use_float_color == use_float_color {
+				if existing_target.width != width || existing_target.height != height {
+					let resized = existing_target.source_render_target.resize(gl, width, height).and_then(|_| existing_target.work_render_target_list[0].resize(gl, width, height)).and_then(|_| existing_target.work_render_target_list[1].resize(gl, width, height)).and_then(|_| existing_target.sum_render_target.resize(gl, width, height));
+					if let Err(message) = resized {
+						eprintln!("[ToonPostProcess] 글레어 판 크기를 바꾸지 못해 그리지 않았다: {}", message);
+						return false;
+					}
+					existing_target.width = width;
+					existing_target.height = height;
+				}
+				return true;
+			}
+		}
+		if let Some(mut old_target) = glare_target.take() {
+			old_target.source_render_target.destroy(gl);
+			old_target.work_render_target_list[0].destroy(gl);
+			old_target.work_render_target_list[1].destroy(gl);
+			old_target.sum_render_target.destroy(gl);
+		}
+		let create_render_target = || RenderTarget::new(gl, width, height, false, Some(RenderTargetOptions { use_float_color, ..RenderTargetOptions::default() }));
+		let created = (|| -> Result<GlareTarget, String> {
+			Ok(GlareTarget { source_render_target: create_render_target()?, work_render_target_list: [create_render_target()?, create_render_target()?], sum_render_target: create_render_target()?, width, height, use_float_color })
+		})();
+		match created {
+			Ok(new_target) => {
+				*glare_target = Some(new_target);
+				true
+			}
+			Err(message) => {
+				eprintln!("[ToonPostProcess] 글레어 판을 짓지 못해 그리지 않았다: {}", message);
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	// 글레어 그리기. (원본 drawGlare, 밝은 곳 뽑기 → 줄마다 방향 흐림 패스 → 블룸 판에 더하기 섞기, set_glare 머리말의 셈)
+	// - 부수 효과: 깊이 시험을 끄고, TEXTURE0 을 활성으로, 프레임버퍼 바인드와 뷰포트가 바뀐다. 섞기는 끄고 섞기 함수는 앞의 것으로 돌린다.
+	//==============================================================================
+	fn draw_glare(&self, gl: &GlContext, scene_texture: Option<GlTexture>, bloom_render_target: &RenderTarget) {
+		let glare = self.glare;
+		let scene_width = self.scene_render_target.get_width();
+		let scene_height = self.scene_render_target.get_height();
+		if !self.ensure_glare_resources(gl, (scene_width >> 2).max(1), (scene_height >> 2).max(1)) {
+			return;
+		}
+		let glare_passes = self.glare_passes.borrow();
+		let glare_target = self.glare_target.borrow();
+		let (Some(passes), Some(target)) = (glare_passes.as_ref(), glare_target.as_ref()) else {
+			return;
+		};
+		let (blend_source_rgb, blend_destination_rgb, blend_source_alpha, blend_destination_alpha) = unsafe {
+			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			let blend_state = (crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_RGB) as u32, crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_RGB) as u32, crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_ALPHA) as u32, crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_ALPHA) as u32);
+			crate::core::glstatecache::blend_func(gl, glow::ONE, glow::ONE);
+			blend_state
+		};
+
+		// 1. 밝은 곳 뽑기. (씬 → 1/4 해상도, 블룸 문턱)
+		let source_render_target = &target.source_render_target;
+		source_render_target.bind(gl);
+		unsafe {
+			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+		}
+		let extract_pass = &passes.extract_pass;
+		extract_pass.use_program(gl);
+		unsafe {
+			gl.uniform_1_i32(extract_pass.get_uniform_location(gl, "sceneTexture").as_ref(), 0);
+			gl.uniform_2_f64(extract_pass.get_uniform_location(gl, "sceneTexel").as_ref(), 1.0 / scene_width as f64, 1.0 / scene_height as f64);
+			if self.multi_level_bloom_effect.is_some() {
+				gl.uniform_3_f64(extract_pass.get_uniform_location(gl, "thresholdSettings").as_ref(), self.bloom_threshold, self.bloom_knee, 1.0);
+			}
+			else {
+				gl.uniform_3_f64(extract_pass.get_uniform_location(gl, "thresholdSettings").as_ref(), self.bloom_threshold_start, self.bloom_threshold_end, 0.0);
+			}
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, scene_texture);
+		}
+		extract_pass.draw(gl);
+
+		// 2. 줄 합 판 비우기.
+		let sum_render_target = &target.sum_render_target;
+		sum_render_target.bind(gl);
+		unsafe {
+			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+		}
+
+		// 3. 줄마다 패스. (마지막 패스는 줄 합 판에 더하기 섞기로)
+		let streak_pass = &passes.streak_pass;
+		streak_pass.use_program(gl);
+		unsafe {
+			gl.uniform_1_i32(streak_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+		}
+		let sample_step_location = streak_pass.get_uniform_location(gl, "sampleStep");
+		let sample_weights_location = streak_pass.get_uniform_location(gl, "sampleWeights");
+		let streak_count = glare.streak_count;
+		let pass_count = glare.pass_count;
+		let attenuation = glare.attenuation;
+		let source_texture = source_render_target.get_color_texture(0);
+		for streak_index in 0..streak_count {
+			let angle = glare.rotation + std::f64::consts::PI * 2.0 * streak_index as f64 / streak_count as f64;
+			let direction_u = angle.cos() / target.width as f64;
+			let direction_v = angle.sin() / target.height as f64;
+			let mut read_texture = source_texture;
+			let mut step_length = 1.0f64;
+			for pass_index in 0..pass_count {
+				let is_last_pass = pass_index == pass_count - 1;
+				let write_render_target = if is_last_pass { sum_render_target } else { &target.work_render_target_list[(pass_index & 1) as usize] };
+				write_render_target.bind(gl);
+				unsafe {
+					if is_last_pass {
+						crate::core::glstatecache::enable(gl, glow::BLEND);
+					}
+					else {
+						crate::core::glstatecache::disable(gl, glow::BLEND);
+						gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+					}
+					gl.uniform_2_f64(sample_step_location.as_ref(), direction_u * step_length, direction_v * step_length);
+					let second_weight = attenuation.powf(step_length);
+					let third_weight = attenuation.powf(step_length * 2.0);
+					let fourth_weight = attenuation.powf(step_length * 3.0);
+					let weight_scale = 1.0 / (1.0 + second_weight + third_weight + fourth_weight);
+					gl.uniform_4_f64(sample_weights_location.as_ref(), weight_scale, second_weight * weight_scale, third_weight * weight_scale, fourth_weight * weight_scale);
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, read_texture);
+				}
+				streak_pass.draw(gl);
+				read_texture = write_render_target.get_color_texture(0);
+				step_length *= GLARE_SAMPLE_COUNT;
+			}
+		}
+
+		// 4. 블룸 판에 얹기. (쌍선형으로 키워 더하기 섞기)
+		bloom_render_target.bind(gl);
+		unsafe {
+			crate::core::glstatecache::enable(gl, glow::BLEND);
+		}
+		let add_pass = &passes.add_pass;
+		add_pass.use_program(gl);
+		unsafe {
+			gl.uniform_1_i32(add_pass.get_uniform_location(gl, "glareTexture").as_ref(), 0);
+			gl.uniform_1_f64(add_pass.get_uniform_location(gl, "glareStrength").as_ref(), glare.strength / streak_count as f64);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, sum_render_target.get_color_texture(0));
+		}
+		add_pass.draw(gl);
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::blend_func_separate(gl, blend_source_rgb, blend_destination_rgb, blend_source_alpha, blend_destination_alpha);
+		}
+	}
+
+	//==============================================================================
 	/// 씬 렌더 타겟. (다른 후처리를 끼울 때)
 	///
 	/// # 돌려줌
@@ -2361,6 +2765,17 @@ impl ToonPostProcess {
 			composite_pass.destroy(gl);
 		}
 		self.color_lookup_texture = None;
+		if let Some(mut glare_target) = self.glare_target.get_mut().take() {
+			glare_target.source_render_target.destroy(gl);
+			glare_target.work_render_target_list[0].destroy(gl);
+			glare_target.work_render_target_list[1].destroy(gl);
+			glare_target.sum_render_target.destroy(gl);
+		}
+		if let Some(glare_passes) = self.glare_passes.get_mut().take() {
+			glare_passes.extract_pass.destroy(gl);
+			glare_passes.streak_pass.destroy(gl);
+			glare_passes.add_pass.destroy(gl);
+		}
 		if let Some(fxaa_pass) = self.fxaa_pass.get_mut().take() {
 			fxaa_pass.destroy(gl);
 		}
@@ -2852,5 +3267,23 @@ mod tests {
 		assert_eq!(ToonToneMapping::Hable.read_default_white_point(), Some(11.2));
 		assert_eq!(ToonToneMapping::Reinhard.read_default_white_point(), Some(4.0));
 		assert_eq!(ToonToneMapping::Linear.read_default_white_point(), None);
+	}
+
+	//==============================================================================
+	/// 글레어 셰이더 셋은 원본과 글자까지 같고, 설정 다듬기는 원본 readGlareSettings 와 같다. (원본 9b79da1)
+	//==============================================================================
+	#[test]
+	fn glare_shaders_match_original() {
+		let glare = read_glare_settings(ToonGlare { is_enabled: true, streak_count: 12, pass_count: 9, attenuation: 1.5, strength: -1.0, rotation: f64::INFINITY });
+		assert_eq!((glare.streak_count, glare.pass_count, glare.attenuation, glare.strength, glare.rotation), (8, 4, 1.0, 0.0, 0.0));
+		let Some(extract) = read_original_template("GLARE_EXTRACT_FRAGMENT_SHADER", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(GLARE_EXTRACT_FRAGMENT_SHADER, extract, "글레어 뽑기 셰이더가 원본과 다름");
+		let streak = read_original_template("GLARE_STREAK_FRAGMENT_SHADER", "`").expect("원본 줄");
+		assert_eq!(GLARE_STREAK_FRAGMENT_SHADER, streak, "글레어 줄 셰이더가 원본과 다름");
+		let add = read_original_template("GLARE_ADD_FRAGMENT_SHADER", "`").expect("원본 얹기");
+		assert_eq!(GLARE_ADD_FRAGMENT_SHADER, add, "글레어 얹기 셰이더가 원본과 다름");
 	}
 }

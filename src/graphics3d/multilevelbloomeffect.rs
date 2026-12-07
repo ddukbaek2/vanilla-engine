@@ -336,6 +336,30 @@ impl MultiLevelBloomEffect {
 	}
 
 	//==============================================================================
+	/// 결과 판 반환. (원본 getResultRenderTarget, render() 이후, 첫 단, 결과에 다른 빛을 더하기 섞기로 얹을 때 묶는다)
+	///
+	/// # 돌려줌
+	/// 첫 단(씬의 반 크기)의 렌더 타겟. 단이 없으면 None.
+	///
+	/// # 예제
+	/// 다단 블룸 결과의 판 읽기
+	/// ```rust
+	/// use vanilla::{GlContext, MultiLevelBloomEffect};
+	///
+	/// fn read_result_target(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut multi_level_bloom_effect = MultiLevelBloomEffect::new(gl, 4, false)?;
+	/// 	multi_level_bloom_effect.resize(gl, 320, 180)?;
+	/// 	let result_render_target = multi_level_bloom_effect.get_result_render_target().unwrap();
+	/// 	assert_eq!(result_render_target.get_width(), 160);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_result_render_target(&self) -> Option<&RenderTarget> {
+		self.level_render_target_list.first()
+	}
+
+	//==============================================================================
 	/// 파괴. (GL 리소스 해제)
 	///
 	/// # 인자
