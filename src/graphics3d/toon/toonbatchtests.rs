@@ -993,3 +993,120 @@ fn frame_time_reaches_shader_without_engine() {
 	assert!(queue_time == 3.5 && queue_center == at_half, "엔진이 없으면 그리기 줄이 렌더러 값을 그대로 씀 ({}, {})", queue_time, queue_center);
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
+
+//==============================================================================
+/// 알파 시험 그림자 요청 한 번의 결과. (원본 크롬 시험 toonprogramsourcevariantchrome 의 한 컨텍스트 몫)
+//==============================================================================
+struct VariantSourceOutcome {
+	request_count: usize,
+	variant_count: usize,
+	alpha_tested_count: usize,
+	source_length_list: Vec<usize>,
+	linked_count: usize,
+	missing_count: usize,
+	unexpected_count: usize,
+	prewarm_built: u32,
+	draw_built: u32,
+}
+
+//==============================================================================
+/// 기능이 다른 그리기 넷(텍스처 없음, 바탕 텍스처, 그림자 받기 끔과 림 빛, 알파 시험 그림자)을 담은 줄을 한 렌더러로 그리거나 미리 짓고 그린다.
+/// - 렌더러가 지은 프로그램의 소스 짝(BUILT_SOURCE_LOG)은 렌더러를 짓는 때부터 센다. is_prewarmed 면 미리 지은 뒤 그림자와 화면을 그리고, 아니면 바로 그린다. is_forced_deferred 면 맡기는 길로 미리 짓는다.
+/// - prewarm_built 는 렌더러를 지은 뒤 미리 짓기까지 지은 수다.
+//==============================================================================
+fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bool, is_forced_deferred: bool) -> VariantSourceOutcome {
+	use crate::core::shaderprogram::{BUILT_PROGRAM_COUNT, BUILT_SOURCE_LOG};
+	BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+	let before_new = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(false);
+	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#c0a080");
+	let texture = renderer.create_texture(gl, 2, 1, &[255, 255, 255, 0, 255, 255, 255, 255], crate::ToonTextureOptions { is_mipmapped: false, ..Default::default() }).expect("텍스처");
+	let mut rim_light_set = renderer.create_light_set();
+	rim_light_set.set_rim_light([0.4, 0.4, 0.5], 3.0, 0.0, 1.0);
+	let mut queue = ToonDrawQueue::new();
+	let options_list = [
+		ToonDrawOptions { has_outline: false, ..ToonDrawOptions::default() },
+		ToonDrawOptions { has_outline: false, base_color_texture: Some(texture), ..ToonDrawOptions::default() },
+		ToonDrawOptions { has_outline: false, receives_shadow: false, light_set: Some(&rim_light_set), ..ToonDrawOptions::default() },
+		ToonDrawOptions { has_outline: false, base_color_texture: Some(texture), alpha_cutoff: 0.5, ..ToonDrawOptions::default() },
+	];
+	for (index, options) in options_list.iter().enumerate() {
+		queue.add_mesh(&mesh, &Matrix4::create_translation(index as f64 * 1.5 - 2.25, 0.0, 0.0), *options);
+	}
+	let camera = create_camera();
+	let mut shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
+	shadow_map.update_light_matrix(Vector3::create(0.0, 0.0, 0.0), Vector3::create(-0.3, -1.0, -0.2), 4.0, 0.1, 20.0);
+	if is_prewarmed {
+		let mut prewarm = renderer.prewarm_draw_queue(gl, &queue);
+		prewarm.wait(gl, &mut renderer);
+	}
+	let prewarm_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_new;
+	let before_draw = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	target.clear();
+	queue.draw_shadows(gl, &mut renderer, &shadow_map);
+	renderer.set_shadow(Some(&shadow_map), 0.7);
+	queue.draw(gl, &mut renderer, &camera);
+	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
+	let linked_set: std::collections::HashSet<(String, String)> = BUILT_SOURCE_LOG.with(|log| log.borrow().iter().cloned().collect());
+	let request_list = queue.read_program_requests(&renderer).request_list;
+	let color_space = renderer.get_color_space();
+	let mut expected_set: std::collections::HashSet<(String, String)> = ToonRenderer::read_program_sources().into_iter().collect();
+	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };
+	for request in request_list.iter() {
+		let source_list = ToonRenderer::read_variant_program_sources(request.material, request.instance_layout, false, color_space, request.is_morphed, request.feature_mask, request.light_feature_mask, request.is_shadow_alpha_tested);
+		outcome.source_length_list.push(source_list.len());
+		outcome.variant_count += source_list[0].1.contains("#define TOON_NO_") as usize;
+		outcome.alpha_tested_count += request.is_shadow_alpha_tested as usize;
+		for pair in source_list {
+			expected_set.insert(pair.clone());
+			if !linked_set.contains(&pair) {
+				outcome.missing_count += 1;
+			}
+		}
+	}
+	outcome.unexpected_count = linked_set.iter().filter(|pair| !expected_set.contains(*pair)).count();
+	shadow_map.destroy(gl);
+	renderer.destroy(gl);
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+	outcome
+}
+
+//==============================================================================
+/// read_variant_program_sources 의 기능 변형. (원본 크롬 시험 toonprogramsourcevariantchrome 과 같은 장면, 같은 검사)
+/// - 그리기 넷이 서로 다른 요청 넷이고 모두 기능을 지운 몸 변형이다. 알파 시험 그림자 요청은 하나이고 그 요청만 넷째 소스가 붙는다.
+/// - 요청마다 read_variant_program_sources 의 소스 짝이 모두 렌더러가 지은 짝에 있고, 렌더러가 지은 짝은 모두 기본(전부 켠 몸)과 요청마다의 결과 안에 있다.
+/// - 낱말을 주지 않으면 세 개(전부 켠 몸, 바깥선, 그림자 깊이)이고 기본과 같다. 알파 시험 그림자를 주면 넷째(알파 시험 그림자 깊이)가 붙는다.
+/// - 미리 짓고(호출 안에서 짓는 길과 맡기는 길 둘 다) 그림자와 화면을 그리면 프로그램을 짓지 않는다. (알파 시험 그림자 깊이도 미리 짓는다)
+//==============================================================================
+#[test]
+fn program_source_variants_match_renderer_built_sources() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	let drawn = run_variant_source_scenario(gl, &target, false, false);
+	assert_eq!(drawn.request_count, 4, "그리기 넷이 서로 다른 요청 넷");
+	assert_eq!(drawn.variant_count, 4, "네 요청 모두 기능을 지운 몸 변형");
+	assert_eq!(drawn.alpha_tested_count, 1, "알파 시험 그림자 요청은 하나");
+	assert_eq!(drawn.source_length_list, vec![3, 3, 3, 4], "알파 시험 그림자 요청만 넷째 소스가 붙는다");
+	assert_eq!(drawn.missing_count, 0, "read_variant_program_sources 의 소스 짝이 모두 렌더러가 지은 짝에 있다");
+	assert_eq!(drawn.unexpected_count, 0, "렌더러가 지은 짝이 모두 read_variant_program_sources 결과 안에 있다");
+	let default_sources = ToonRenderer::read_program_sources();
+	let color_space = crate::core::colorspace::read_engine_color_space();
+	assert_eq!(ToonRenderer::read_variant_program_sources(None, None, false, color_space, false, None, 0, false), default_sources.to_vec(), "낱말 없이 부르면 예전 세 개");
+	let full_sources = ToonRenderer::read_variant_program_sources(None, None, false, color_space, false, None, 0, true);
+	assert_eq!(full_sources.len(), 4, "알파 시험 그림자를 주면 네 개");
+	assert!(full_sources[0] == default_sources[0] && full_sources[2] == default_sources[2], "낱말 없음은 전부 켠 몸과 그림자 깊이 그대로");
+	assert!(full_sources[3].1.contains("discard"), "넷째는 알파 시험으로 버리는 그림자 깊이");
+	eprintln!("읽은 소스 변형: 지은 짝 {}, 요청 {}", drawn.linked_count, drawn.request_count);
+	for is_forced_deferred in [false, true] {
+		let warmed = run_variant_source_scenario(gl, &target, true, is_forced_deferred);
+		assert_eq!(warmed.prewarm_built as usize, drawn.linked_count, "미리 짓기가 지은 수가 그려서 지은 수와 같다 (맡기는 길 {})", is_forced_deferred);
+		assert_eq!(warmed.draw_built, 0, "미리 짓기 뒤 그림자와 화면에서 짓기 없음 (맡기는 길 {})", is_forced_deferred);
+	}
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}

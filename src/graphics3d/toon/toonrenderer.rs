@@ -3891,6 +3891,39 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 머티리얼과 인스턴스 꼴과 그리기 낱말로 렌더러가 그 그리기에 짓는 것과 같은 셰이더 소스. (원본 readProgramSources 의 featureMask, lightFeatureMask, isShadowAlphaTested 를 받는 길)
+	/// - 렌더러가 링크하는 소스와 바이트까지 같아 미리 지을 때(브라우저 프로그램 캐시나 드라이버의 셰이더 캐시)에 걸린다. 낱말을 주지 않으면 read_material_program_sources 와 같다.
+	///
+	/// # 인자
+	/// - `material`: 셰이더 조각을 끼울 머티리얼. (None 이면 빈 조각)
+	/// - `instance_layout`: 인스턴스 꼴. (None 이면 없음)
+	/// - `is_ambient_occlusion`: 모서리 어둠을 켠 프레임의 몸 프로그램인지.
+	/// - `color_space`: 색 공간. (렌더러가 짓는 것과 같은 값을 준다)
+	/// - `is_morphed`: 모프 타깃을 넣은 프로그램인지. (feature_mask 에 모프 비트가 있으면 그것도 같은 뜻이다)
+	/// - `feature_mask`: 몸의 그리기 낱말. (None 이면 모든 갈래를 켠 몸, 렌더러가 그리기 꼴로 정하는 기능 비트와 같은 값을 주면 렌더러가 그 그리기에 짓는 몸과 같은 소스다)
+	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다)
+	/// - `is_shadow_alpha_tested`: alpha_cutoff 를 준 그리기가 그림자를 드리우는지. (true 면 넷째로 알파 시험 그림자 깊이 소스를 붙인다)
+	///
+	/// # 돌려줌
+	/// (정점, 조각) 소스. (몸, 바깥선, 그림자 깊이, is_shadow_alpha_tested 면 알파 시험 그림자 깊이까지)
+	//==============================================================================
+	pub fn read_variant_program_sources(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, is_morphed: bool, feature_mask: Option<u32>, light_feature_mask: u32, is_shadow_alpha_tested: bool) -> Vec<(String, String)> {
+		// 렌더러와 같은 셈: 모든 갈래를 켠 낱말은 기본 몸이고, 아니면 꺼진 갈래를 지운 몸이다. (ensure_solid_variant, start_solid_program)
+		let is_variant = feature_mask.is_some_and(|feature_mask| !is_full_feature_mask(feature_mask, light_feature_mask));
+		let disabled_features = match feature_mask {
+			Some(feature_mask) if is_variant => ToonRenderer::read_disabled_features(feature_mask, light_feature_mask),
+			_ => Vec::new(),
+		};
+		let is_morphed_program = is_morphed || feature_mask.is_some_and(|feature_mask| feature_mask & TOON_DRAW_FEATURE_MORPH != 0);
+		let sources = compose_toon_program_sources(material, instance_layout, is_ambient_occlusion, color_space, &disabled_features, is_morphed_program);
+		let mut source_list = vec![(sources.solid_vertex_shader, sources.solid_fragment_shader), (sources.outline_vertex_shader, sources.outline_fragment_shader), (sources.depth_vertex_shader, sources.depth_fragment_shader)];
+		if is_shadow_alpha_tested {
+			source_list.push((sources.depth_alpha_test_vertex_shader, sources.depth_alpha_test_fragment_shader));
+		}
+		source_list
+	}
+
+	//==============================================================================
 	/// 생성. (기본 세 프로그램을 짓는다, 색 공간은 엔진의 것)
 	///
 	/// # 인자

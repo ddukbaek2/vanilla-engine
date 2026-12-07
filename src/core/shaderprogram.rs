@@ -68,6 +68,8 @@ pub struct ShaderProgram {
 #[cfg(test)]
 thread_local! {
 	pub(crate) static BUILT_PROGRAM_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+	/// 시험이 지은 프로그램의 (정점, 조각) 소스 글. (렌더러가 짓는 소스가 read_variant_program_sources 와 같은지 보는 시험)
+	pub(crate) static BUILT_SOURCE_LOG: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// 링크가 끝났는지 묻는 값. (KHR_parallel_shader_compile 의 COMPLETION_STATUS_KHR)
@@ -103,7 +105,10 @@ impl ShaderProgram {
 	//==============================================================================
 	pub fn create_with_attribute_locations(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
 		#[cfg(test)]
-		BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+		{
+			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
+		}
 		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
 		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
 		unsafe {
@@ -201,7 +206,10 @@ impl ShaderProgram {
 	//==============================================================================
 	pub fn create_deferred(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
 		#[cfg(test)]
-		BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+		{
+			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
+		}
 		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
 		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
 		unsafe {
