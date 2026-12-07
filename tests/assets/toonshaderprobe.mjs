@@ -2,7 +2,8 @@
 // 러스트 시험(src/graphics3d/toon/tooninstancebuffertests.rs)이 node 로 불러 글자까지 견준다.
 // 쓰는 법: node toonshaderprobe.mjs <원본 저장소 경로>
 const root = process.argv[2];
-const vanilla = await import(root + "/import.js");
+const { pathToFileURL } = await import("node:url");
+const vanilla = await import(pathToFileURL(root + "/import.js").href);
 const { composeToonProgramSources, ToonInstanceLayout, ToonScreenOutline, JOINT_BLOCK_GLSL, MORPH_GLSL, TOON_MORPH_GLSL } = vanilla;
 const escape = (text) => text.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n");
 const layout = new ToonInstanceLayout([{ name: "instanceMatrix", size: 16 }, { name: "instanceTint", size: 4 }, { name: "instanceLineId", size: 1 }, { name: "instanceShape", size: 2 }]);

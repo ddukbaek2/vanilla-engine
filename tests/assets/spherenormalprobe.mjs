@@ -2,7 +2,8 @@
 // 러스트 시험(src/graphics3d/toon/meshbuilder.rs 의 blend_sphere_normals_match_original)이 node 로 불러 바이트까지 견준다.
 // 쓰는 법: node spherenormalprobe.mjs <원본 저장소 경로>
 const root = process.argv[2];
-const { blendSphereNormals, MeshBuilder, createBoxGeometry, createFacetedChunkGeometry, createPartMatrix, Matrix4 } = await import(root + "/import.js");
+const { pathToFileURL } = await import("node:url");
+const { blendSphereNormals, MeshBuilder, createBoxGeometry, createFacetedChunkGeometry, createPartMatrix, Matrix4 } = await import(pathToFileURL(root + "/import.js").href);
 const bits = (values) => Array.from(new Uint32Array(new Float32Array(values).buffer), (value) => value.toString(16)).join(" ");
 const normalize = (x, y, z) => {
 	const length = Math.hypot(x, y, z);
