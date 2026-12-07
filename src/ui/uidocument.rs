@@ -4225,7 +4225,7 @@ mod tests {
 		let field_id = node_tree.find_child_by_name(root_id, "InputField1").expect("field");
 		let field = node_tree[field_id].get_component::<UIInputField>().expect("input field");
 		assert_eq!(field.get_placeholder(), "이름을 넣어요");
-		assert_eq!(field.get_text(), "뚝백");
+		assert_eq!(field.get_text(), "한글");
 		assert_eq!(field.get_font_size(), 20.0);
 		assert_eq!(field.get_round_size(), 4.0);
 		assert_eq!(field.get_background_color(), Color::create(0.9, 0.95, 1.0, 1.0));
