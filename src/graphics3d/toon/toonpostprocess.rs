@@ -40,6 +40,7 @@
 //!   원본은 붙인 텍스처와 렌더버퍼를 객체로 견준다. GL 이름은 지운 뒤 다시 나올 수 있어 렌더 타겟이 GL 객체를 지을 때마다 받는 번호를 함께 견준다.
 //==============================================================================
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
@@ -262,6 +263,9 @@ void main() {
 
 // 판을 덮어쓰기 앞에 비울 값. (옛 내용을 읽어 들이지 않게 하는 비우기. invalidate_framebuffer 는 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙어 쓰지 않는다, 원본 ZERO_CLEAR_FLOAT_VALUE)
 const ZERO_CLEAR_FLOAT_VALUE: [f32; 4] = [0.0; 4];
+// 합성 셰이더. (톤매핑 곡선과 색 표는 정의로 고른다, 정의가 없으면 ACES 곡선에 색 표 없음)
+// - TOON_TONE_MAPPING_NEUTRAL, TOON_TONE_MAPPING_HABLE, TOON_TONE_MAPPING_REINHARD, TOON_TONE_MAPPING_LINEAR 가운데 하나를 정의하면 그 곡선을 쓴다. (set_tone_mapping)
+// - TOON_COLOR_LOOKUP 을 정의하면 색 보정(대비) 뒤, 가장자리 어둡게 앞에서 색 표(3D 텍스처)를 읽어 세기만큼 섞는다. (set_color_lookup)
 /// 합성 프래그먼트 셰이더. (씬에 블룸을 더해 HDR 길은 노출, 톤매핑, 감마를 걸고 LDR 길은 그대로 자른 뒤, 밝기(밝힌 자리 안은 1 쪽으로), 채도, 색조, 안개빛, 대비, 가장자리 어둡게 차례로 건다)
 const COMPOSITE_FRAGMENT_SHADER: &str = "#version 300 es
 precision highp float;
@@ -283,11 +287,56 @@ uniform float toneAmount;
 uniform vec3 hazeColor;
 uniform float hazeAmount;
 uniform float vignetteStrength;
+#if defined(TOON_TONE_MAPPING_HABLE) || defined(TOON_TONE_MAPPING_REINHARD)
+uniform float whitePoint;
+#endif
+#ifdef TOON_COLOR_LOOKUP
+precision highp sampler3D;
+uniform sampler3D colorLookupTexture;
+uniform float colorLookupStrength;
+uniform vec3 colorLookupScale;
+uniform vec3 colorLookupOffset;
+#endif
 out vec4 fragmentColor;
+#ifdef TOON_TONE_MAPPING_HABLE
+vec3 mapHableCurve(vec3 color) {
+	return (color * (0.15 * color + 0.10 * 0.50) + 0.20 * 0.02) / (color * (0.15 * color + 0.50) + 0.20 * 0.30) - 0.02 / 0.30;
+}
+#endif
 vec3 mapTone(vec3 color) {
 	color *= exposure;
+#if defined(TOON_TONE_MAPPING_NEUTRAL)
+	float minimumChannel = min(color.r, min(color.g, color.b));
+	float offset = minimumChannel <= 0.08 ? minimumChannel - 6.25 * minimumChannel * minimumChannel : 0.04;
+	color -= offset;
+	float peak = max(color.r, max(color.g, color.b));
+	if (peak <= 0.76) {
+		return clamp(color, 0.0, 1.0);
+	}
+	float newPeak = 1.0 - 0.24 * 0.24 / (peak + 0.24 - 0.76);
+	color *= newPeak / peak;
+	float keep = 1.0 / (0.15 * (peak - newPeak) + 1.0);
+	return clamp(mix(vec3(newPeak), color, keep), 0.0, 1.0);
+#elif defined(TOON_TONE_MAPPING_HABLE)
+	return clamp(mapHableCurve(color * 2.0) / mapHableCurve(vec3(whitePoint)), 0.0, 1.0);
+#elif defined(TOON_TONE_MAPPING_REINHARD)
+	return clamp(color * (1.0 + color / (whitePoint * whitePoint)) / (1.0 + color), 0.0, 1.0);
+#elif defined(TOON_TONE_MAPPING_LINEAR)
+	return clamp(color, 0.0, 1.0);
+#else
 	return clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), 0.0, 1.0);
+#endif
 }
+#ifdef TOON_COLOR_LOOKUP
+vec3 applyColorLookup(vec3 color) {
+	vec3 clampedColor = clamp(color, 0.0, 1.0);
+	float lookupSize = float(textureSize(colorLookupTexture, 0).x);
+	vec3 domainColor = clamp(clampedColor * colorLookupScale + colorLookupOffset, 0.0, 1.0);
+	vec3 lookupCoordinate = domainColor * ((lookupSize - 1.0) / lookupSize) + 0.5 / lookupSize;
+	vec3 lookupColor = texture(colorLookupTexture, lookupCoordinate).rgb;
+	return mix(clampedColor, lookupColor, colorLookupStrength);
+}
+#endif
 #ifdef VANILLA_COLOR_SPACE_LINEAR
 vec3 toOutput(vec3 color) {
 	return mix(color * 12.92, 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), color));
@@ -314,6 +363,9 @@ void main() {
 	color = mix(color, color * toneColor, toneAmount);
 	color = mix(color, hazeColor, hazeAmount * (1.0 - luminance));
 	color = (color - 0.5) * contrast + 0.5;
+#ifdef TOON_COLOR_LOOKUP
+	color = applyColorLookup(color);
+#endif
 	vec2 centered = fragmentTextureCoordinate * 2.0 - 1.0;
 	color *= 1.0 - vignetteStrength * smoothstep(0.45, 1.42, length(centered));
 	fragmentColor = vec4(clamp(color, 0.0, 1.0), 1.0);
@@ -420,6 +472,356 @@ enum AfterPostProcessDepth {
 	Renderbuffer(GlRenderbuffer),
 	/// 멀티샘플 씬 깊이를 푼 렌더버퍼와 [너비, 높이], 내부 포맷.
 	Resolved(GlRenderbuffer, [i32; 2], u32),
+}
+
+//==============================================================================
+/// 합성 셰이더에 정의 줄 넣기. (원본 addCompositeDefines, #version 다음 줄에 정의마다 한 줄)
+//==============================================================================
+fn add_composite_defines(source: &str, define_list: &[&str]) -> String {
+	if define_list.is_empty() {
+		return source.to_string();
+	}
+	let line_end = source.find('\n').unwrap_or(0);
+	let mut define_text = String::new();
+	for define_name in define_list {
+		define_text.push_str("#define ");
+		define_text.push_str(define_name);
+		define_text.push('\n');
+	}
+	format!("{}{}{}", &source[..line_end + 1], define_text, &source[line_end + 1..])
+}
+
+/// 색 표의 텍스처 유닛. (합성은 씬 0, 블룸 1, 깊이 2 를 쓴다, 원본 COLOR_LOOKUP_TEXTURE_UNIT)
+const COLOR_LOOKUP_TEXTURE_UNIT: u32 = 3;
+/// 색 표 크기 한도. (Adobe Cube LUT Specification 1.0 의 3D 표 N 은 2 ~ 256)
+const COLOR_LOOKUP_MINIMUM_SIZE: i32 = 2;
+const COLOR_LOOKUP_MAXIMUM_SIZE: i32 = 256;
+
+//==============================================================================
+/// 툰 후처리의 톤매핑 곡선. (원본 ToonToneMapping, ToonPostProcess::set_tone_mapping, 노출을 곱한 선형 색을 0 ~ 1 로 접는다, 그 뒤 감마나 sRGB 곡선은 그대로)
+/// - Aces: ACES 근사. (Krzysztof Narkowicz 2016, 기본, 지금까지의 화면) 밝은 곳이 노랗게, 채도가 오르는 색조 이동이 있다.
+/// - Neutral: Khronos PBR Neutral. (https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/README.md 명세 식) 0.08 ~ 0.8 의 바탕색을 0.04 만 빼고 그대로 내고 색조가 바뀌지 않는다.
+/// - Hable: Uncharted 2 필름 곡선. (John Hable 2010, http://filmicworlds.com/blog/filmic-tonemapping-operators/ 의 A 0.15, B 0.50, C 0.10, D 0.20, E 0.02, F 0.30, 노출 배 2, 흰 점 W 기본 11.2)
+/// - Reinhard: Reinhard 확장 곡선. (Reinhard 외 2002 UUCS-02-001 식 4, L(1 + L / Lwhite²) / (1 + L), 흰 점 Lwhite 기본 4, 논문은 휘도에 걸고 여기서는 채널마다 건다)
+/// - Linear: 노출만 곱하고 0 ~ 1 로 자른다.
+///
+/// # 예제
+/// 기본 곡선 읽기
+/// ```rust
+/// use vanilla::ToonToneMapping;
+///
+/// assert_eq!(ToonToneMapping::default(), ToonToneMapping::Aces);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ToonToneMapping {
+	/// ACES 근사. (기본)
+	#[default]
+	Aces,
+	/// Khronos PBR Neutral. (색조 이동 없음)
+	Neutral,
+	/// Uncharted 2 필름 곡선. (흰 점 기본 11.2)
+	Hable,
+	/// Reinhard 확장 곡선. (흰 점 기본 4)
+	Reinhard,
+	/// 노출 뒤 자르기.
+	Linear,
+}
+
+impl ToonToneMapping {
+	/// 곡선마다 합성 셰이더 정의. (Aces 는 정의 없음, 원본 TONE_MAPPING_DEFINE_TABLE)
+	fn read_define_name(self) -> Option<&'static str> {
+		match self {
+			ToonToneMapping::Aces => None,
+			ToonToneMapping::Neutral => Some("TOON_TONE_MAPPING_NEUTRAL"),
+			ToonToneMapping::Hable => Some("TOON_TONE_MAPPING_HABLE"),
+			ToonToneMapping::Reinhard => Some("TOON_TONE_MAPPING_REINHARD"),
+			ToonToneMapping::Linear => Some("TOON_TONE_MAPPING_LINEAR"),
+		}
+	}
+
+	/// 곡선마다 기본 흰 점. (Hable 은 Hable 2010 의 W, Reinhard 는 Reinhard 2002 식 4 의 Lwhite, 노출을 곱한 선형 값, 나머지는 없음, 원본 TONE_MAPPING_DEFAULT_WHITE_POINT_TABLE)
+	fn read_default_white_point(self) -> Option<f64> {
+		match self {
+			ToonToneMapping::Hable => Some(11.2),
+			ToonToneMapping::Reinhard => Some(4.0),
+			_ => None,
+		}
+	}
+}
+
+//==============================================================================
+/// 색 표. (원본 readCubeColorLookup, readStripColorLookup 의 결과 { size, data, domainMinimum, domainMaximum, title })
+/// - data 는 N x N x N 칸의 [빨강, 초록, 파랑] 출력 값이고 빨강 번호가 가장 빨리, 파랑 번호가 가장 늦게 바뀐다. (.cube 표 차례)
+///
+/// # 예제
+/// 항등 표 지어 읽기
+/// ```rust
+/// use vanilla::read_cube_color_lookup;
+///
+/// let cube_text = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+/// let color_lookup = read_cube_color_lookup(cube_text).unwrap();
+/// assert_eq!((color_lookup.size, color_lookup.data.len()), (2, 24));
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToonColorLookup {
+	/// 한 변의 칸 수. (2 ~ 256)
+	pub size: i32,
+	/// 출력 값. (size x size x size x 3)
+	pub data: Vec<f32>,
+	/// 입력 범위의 아래 끝. (.cube DOMAIN_MIN, 기본 0)
+	pub domain_minimum: [f64; 3],
+	/// 입력 범위의 위 끝. (.cube DOMAIN_MAX, 기본 1)
+	pub domain_maximum: [f64; 3],
+	/// 제목. (.cube TITLE, 없으면 None)
+	pub title: Option<String>,
+}
+
+//==============================================================================
+/// 띠 그림의 화소. (원본은 Uint8Array 나 Float32Array 를 받는다)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub enum ToonStripPixels<'a> {
+	/// RGBA 0 ~ 255.
+	Bytes(&'a [u8]),
+	/// RGBA 0 ~ 1.
+	Floats(&'a [f32]),
+}
+
+/// .cube 숫자 꼴인지. (명세 5.4: 10 진수, 부호, 정수부나 소수부나 둘 다, e 나 E 지수, 원본 CUBE_NUMBER_PATTERN)
+fn is_cube_number(token: &str) -> bool {
+	let bytes = token.as_bytes();
+	let mut index = 0;
+	if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+		index += 1;
+	}
+	let integer_start = index;
+	while index < bytes.len() && bytes[index].is_ascii_digit() {
+		index += 1;
+	}
+	let integer_count = index - integer_start;
+	let mut fraction_count = 0;
+	if index < bytes.len() && bytes[index] == b'.' {
+		index += 1;
+		let fraction_start = index;
+		while index < bytes.len() && bytes[index].is_ascii_digit() {
+			index += 1;
+		}
+		fraction_count = index - fraction_start;
+	}
+	if integer_count == 0 && fraction_count == 0 {
+		return false;
+	}
+	if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+		index += 1;
+		if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+			index += 1;
+		}
+		let exponent_start = index;
+		while index < bytes.len() && bytes[index].is_ascii_digit() {
+			index += 1;
+		}
+		if index == exponent_start {
+			return false;
+		}
+	}
+	index == bytes.len()
+}
+
+fn read_cube_number(token: &str, line_number: usize) -> Result<f64, String> {
+	if !is_cube_number(token) {
+		return Err(format!("read_cube_color_lookup: {} 줄의 '{}' 은 숫자가 아니다", line_number, token));
+	}
+	token.parse::<f64>().map_err(|_| format!("read_cube_color_lookup: {} 줄의 '{}' 은 숫자가 아니다", line_number, token))
+}
+
+//==============================================================================
+/// .cube 글에서 색 표 읽기. (원본 readCubeColorLookup, Adobe Cube LUT Specification 1.0 의 3D 표)
+/// - 명세: https://wwwimages2.adobe.com/content/dam/acom/en/products/speedgrade/cc/pdfs/cube-lut-specification-1.0.pdf
+///   열쇠말 TITLE "글", DOMAIN_MIN r g b (빠지면 0 0 0), DOMAIN_MAX r g b (빠지면 1 1 1), LUT_3D_SIZE N (2 ~ 256) 이 표 앞에 한 번씩 오고,
+///   표는 N x N x N 줄의 "빨강 초록 파랑" 출력 값이다. 빨강 번호가 가장 빨리, 파랑 번호가 가장 늦게 바뀐다. # 로 시작하는 줄은 주석이다.
+/// - CR 이나 CR LF 줄도 받는다. 1D 표(LUT_1D_SIZE)는 받지 않고 에러로 돌려준다. 명세에 없는 열쇠말(표 앞)은 건너뛴다.
+/// - 틀린 꼴은 Err 로 돌려준다: 크기가 2 ~ 256 밖, 표 줄 수가 N³ 이 아님, 숫자가 아님, 아래 끝이 위 끝보다 작지 않음, 같은 열쇠말 두 번, 표 뒤의 열쇠말.
+///
+/// # 인자
+/// - `text`: .cube 파일 글.
+///
+/// # 돌려줌
+/// 색 표. 틀린 꼴이면 까닭 글.
+///
+/// # 예제
+/// 빨강과 파랑을 바꾸는 2 칸 표를 읽어 후처리에 걸 준비
+/// ```rust
+/// use vanilla::read_cube_color_lookup;
+///
+/// let cube_text = [
+/// 	"TITLE \"swap red and blue\"",
+/// 	"LUT_3D_SIZE 2",
+/// 	"0 0 0", "0 0 1", "0 1 0", "0 1 1", "1 0 0", "1 0 1", "1 1 0", "1 1 1",
+/// ].join("\n");
+/// let color_lookup = read_cube_color_lookup(&cube_text).unwrap();
+/// assert_eq!(color_lookup.title.as_deref(), Some("swap red and blue"));
+/// assert_eq!(color_lookup.size, 2);
+/// assert!(read_cube_color_lookup("LUT_3D_SIZE 1\n0 0 0\n").is_err());
+/// ```
+//==============================================================================
+pub fn read_cube_color_lookup(text: &str) -> Result<ToonColorLookup, String> {
+	let normalized_text = text.replace("\r\n", "\n").replace('\r', "\n");
+	let mut keyword_list: Vec<String> = Vec::new();
+	let mut title: Option<String> = None;
+	let mut size = 0i32;
+	let mut data: Option<Vec<f32>> = None;
+	let mut data_count = 0usize;
+	let mut domain_minimum = [0.0f64; 3];
+	let mut domain_maximum = [1.0f64; 3];
+	for (line_index, raw_line) in normalized_text.split('\n').enumerate() {
+		let line = raw_line.trim();
+		let line_number = line_index + 1;
+		if line.is_empty() || line.starts_with('#') {
+			continue;
+		}
+		let token_list: Vec<&str> = line.split(|character| character == ' ' || character == '\t').filter(|token| !token.is_empty()).collect();
+		let keyword = token_list[0];
+		let first_character = keyword.chars().next().unwrap_or(' ');
+		if first_character.is_ascii_alphabetic() || first_character == '_' {
+			if data_count > 0 {
+				return Err(format!("read_cube_color_lookup: {} 줄의 열쇠말 {} 이 표 뒤에 있다", line_number, keyword));
+			}
+			if keyword_list.iter().any(|known_keyword| known_keyword == keyword) {
+				return Err(format!("read_cube_color_lookup: 열쇠말 {} 이 두 번 있다", keyword));
+			}
+			keyword_list.push(keyword.to_string());
+			if keyword == "TITLE" {
+				let title_text = line[keyword.len()..].trim();
+				let character_count = title_text.chars().count();
+				title = Some(if character_count >= 2 && title_text.starts_with('"') && title_text.ends_with('"') {
+					title_text.chars().skip(1).take(character_count - 2).collect()
+				}
+				else {
+					title_text.to_string()
+				});
+			}
+			else if keyword == "DOMAIN_MIN" || keyword == "DOMAIN_MAX" {
+				if token_list.len() != 4 {
+					return Err(format!("read_cube_color_lookup: {} 줄의 {} 은 숫자 셋이어야 한다", line_number, keyword));
+				}
+				let domain = if keyword == "DOMAIN_MIN" { &mut domain_minimum } else { &mut domain_maximum };
+				for channel_index in 0..3 {
+					domain[channel_index] = read_cube_number(token_list[channel_index + 1], line_number)?;
+				}
+			}
+			else if keyword == "LUT_3D_SIZE" {
+				let size_value = if token_list.len() == 2 { read_cube_number(token_list[1], line_number)? } else { f64::NAN };
+				if size_value.fract() != 0.0 || !size_value.is_finite() || size_value < COLOR_LOOKUP_MINIMUM_SIZE as f64 || size_value > COLOR_LOOKUP_MAXIMUM_SIZE as f64 {
+					return Err(format!("read_cube_color_lookup: LUT_3D_SIZE 는 2 ~ 256 의 정수여야 한다 ({})", line));
+				}
+				size = size_value as i32;
+				data = Some(vec![0.0f32; (size as usize).pow(3) * 3]);
+			}
+			else if keyword == "LUT_1D_SIZE" {
+				return Err(String::from("read_cube_color_lookup: 1D 표(LUT_1D_SIZE)는 받지 않는다"));
+			}
+			continue;
+		}
+		let Some(data) = data.as_mut() else {
+			return Err(format!("read_cube_color_lookup: {} 줄의 표 앞에 LUT_3D_SIZE 가 없다", line_number));
+		};
+		if token_list.len() != 3 {
+			return Err(format!("read_cube_color_lookup: {} 줄의 표 값은 숫자 셋이어야 한다", line_number));
+		}
+		if data_count >= (size as usize).pow(3) {
+			return Err(format!("read_cube_color_lookup: 표 줄이 {}³ 보다 많다", size));
+		}
+		for channel_index in 0..3 {
+			data[data_count * 3 + channel_index] = read_cube_number(token_list[channel_index], line_number)? as f32;
+		}
+		data_count += 1;
+	}
+	let Some(data) = data else {
+		return Err(String::from("read_cube_color_lookup: LUT_3D_SIZE 가 없다"));
+	};
+	let expected_count = (size as usize).pow(3);
+	if data_count != expected_count {
+		return Err(format!("read_cube_color_lookup: 표 줄이 {} 이고 {}³ = {} 이어야 한다", data_count, size, expected_count));
+	}
+	for channel_index in 0..3 {
+		if domain_minimum[channel_index] >= domain_maximum[channel_index] || domain_minimum[channel_index].is_nan() || domain_maximum[channel_index].is_nan() {
+			return Err(String::from("read_cube_color_lookup: DOMAIN_MIN 이 DOMAIN_MAX 보다 작아야 한다"));
+		}
+	}
+	Ok(ToonColorLookup { size, data, domain_minimum, domain_maximum, title })
+}
+
+//==============================================================================
+/// 띠 그림에서 색 표 읽기. (원본 readStripColorLookup, 가로로 N 칸을 이은 너비 N x N, 높이 N 의 그림, 칸 i 가 파랑 번호 i)
+/// - 칸 안에서 가로가 빨강 번호, 세로가 초록 번호다. 유니티 URP 의 Color Lookup 과 언리얼의 색 표(기본 그림 RGBTable16x1.png)가 같은 꼴이다.
+/// - 초록의 방향: 언리얼의 RGBTable16x1.png 는 맨 윗줄이 초록 0 이고(`is_bottom_up` false), 유니티의 NeutralLdrLut.png(1024 x 32)는 맨 아랫줄이 초록 0 이다. (true)
+/// - 그림 화소는 색 변환 없이 읽은 것이어야 한다.
+/// - 너비가 높이의 제곱이 아니거나 높이가 2 보다 작으면 Err.
+///
+/// # 인자
+/// - `width`: 그림 너비. (화소)
+/// - `height`: 그림 높이. (화소, 표의 한 변 N)
+/// - `pixels`: 맨 윗줄부터 RGBA 화소.
+/// - `is_bottom_up`: true 면 맨 아랫줄이 초록 0.
+///
+/// # 돌려줌
+/// 색 표. 틀린 꼴이면 까닭 글.
+///
+/// # 예제
+/// 항등 띠 그림(4 칸)을 지어 읽기
+/// ```rust
+/// use vanilla::{read_strip_color_lookup, ToonStripPixels};
+///
+/// let size = 4usize;
+/// let width = size * size;
+/// let mut data = vec![0u8; width * size * 4];
+/// for y in 0..size {
+/// 	for x in 0..width {
+/// 		let offset = (y * width + x) * 4;
+/// 		data[offset] = ((x % size) as f64 * 255.0 / (size - 1) as f64).round() as u8;
+/// 		data[offset + 1] = (y as f64 * 255.0 / (size - 1) as f64).round() as u8;
+/// 		data[offset + 2] = ((x / size) as f64 * 255.0 / (size - 1) as f64).round() as u8;
+/// 		data[offset + 3] = 255;
+/// 	}
+/// }
+/// let color_lookup = read_strip_color_lookup(width as i32, size as i32, ToonStripPixels::Bytes(&data), false).unwrap();
+/// assert_eq!((color_lookup.size, color_lookup.data.len()), (4, 4 * 4 * 4 * 3));
+/// ```
+//==============================================================================
+pub fn read_strip_color_lookup(width: i32, height: i32, pixels: ToonStripPixels, is_bottom_up: bool) -> Result<ToonColorLookup, String> {
+	let size = height;
+	if !(COLOR_LOOKUP_MINIMUM_SIZE..=COLOR_LOOKUP_MAXIMUM_SIZE).contains(&size) || width != size * size {
+		return Err(format!("read_strip_color_lookup: 띠 그림은 높이 N(2 ~ 256), 너비 N x N 이어야 한다 ({} x {})", width, height));
+	}
+	let pixel_length = match pixels {
+		ToonStripPixels::Bytes(bytes) => bytes.len(),
+		ToonStripPixels::Floats(floats) => floats.len(),
+	};
+	if pixel_length < (width * height * 4) as usize {
+		return Err(String::from("read_strip_color_lookup: 화소 자료가 너비 x 높이 x 4 보다 짧다"));
+	}
+	let size = size as usize;
+	let width = width as usize;
+	let mut data = vec![0.0f32; size * size * size * 3];
+	for blue_index in 0..size {
+		for green_index in 0..size {
+			let row_index = if is_bottom_up { size - 1 - green_index } else { green_index };
+			for red_index in 0..size {
+				let pixel_offset = (row_index * width + blue_index * size + red_index) * 4;
+				let data_offset = (red_index + size * green_index + size * size * blue_index) * 3;
+				for channel_index in 0..3 {
+					data[data_offset + channel_index] = match pixels {
+						// 원본: pixels[i] * (1 / 255) 를 Float32Array 에 담는다.
+						ToonStripPixels::Bytes(bytes) => (bytes[pixel_offset + channel_index] as f64 * (1.0 / 255.0)) as f32,
+						ToonStripPixels::Floats(floats) => floats[pixel_offset + channel_index],
+					};
+				}
+			}
+		}
+	}
+	Ok(ToonColorLookup { size: size as i32, data, domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None })
 }
 
 //==============================================================================
@@ -604,6 +1006,20 @@ pub struct ToonPostProcess {
 	after_post_process_depth_renderbuffer: Cell<Option<(GlRenderbuffer, [i32; 2], u32)>>,
 	/// FXAA 를 끈 때 끝 화면 판을 출력에 옮기는 패스. (원본 #afterPostProcessCopyPass, 처음 쓸 때 짓는다)
 	after_post_process_copy_pass: RefCell<Option<FullscreenPass>>,
+	/// 기본(Aces, 색 표 없음) 밖의 합성 프로그램. (원본 #compositePassTable, 정의 묶음 이름 → 패스, 처음 쓸 때 짓는다)
+	composite_pass_table: RefCell<HashMap<String, FullscreenPass>>,
+	/// 톤매핑 곡선. (원본 #toneMapping)
+	tone_mapping: ToonToneMapping,
+	/// Hable, Reinhard 의 흰 점. (노출을 곱한 선형 값, 원본 #whitePoint)
+	white_point: f64,
+	/// 색 표 3D 텍스처. (None 이면 없음, 원본 #colorLookupTexture)
+	color_lookup_texture: Option<GlTexture>,
+	/// 색 표 섞는 세기. (0 ~ 1)
+	color_lookup_strength: f64,
+	/// 색 표 입력 범위를 0 ~ 1 로 옮기는 곱. (1 / (위 끝 - 아래 끝))
+	color_lookup_scale: [f64; 3],
+	/// 색 표 입력 범위를 0 ~ 1 로 옮기는 더함. (-아래 끝 / (위 끝 - 아래 끝))
+	color_lookup_offset: [f64; 3],
 }
 
 //==============================================================================
@@ -743,6 +1159,13 @@ impl ToonPostProcess {
 			after_post_process_attachment: Cell::new(None),
 			after_post_process_depth_renderbuffer: Cell::new(None),
 			after_post_process_copy_pass: RefCell::new(None),
+			composite_pass_table: RefCell::new(HashMap::new()),
+			tone_mapping: ToonToneMapping::Aces,
+			white_point: 0.0,
+			color_lookup_texture: None,
+			color_lookup_strength: 1.0,
+			color_lookup_scale: [1.0; 3],
+			color_lookup_offset: [0.0; 3],
 		})
 	}
 
@@ -989,7 +1412,12 @@ impl ToonPostProcess {
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 		}
-		let composite_pass = &self.composite_pass;
+		let composite_define_list = self.read_composite_define_list();
+		let composite_pass_key = composite_define_list.join(" ");
+		let is_composite_pass_tabled = !composite_pass_key.is_empty() && self.ensure_composite_pass(gl, &composite_pass_key, &composite_define_list);
+		let composite_pass_table = self.composite_pass_table.borrow();
+		let composite_pass = if is_composite_pass_tabled { composite_pass_table.get(&composite_pass_key).unwrap_or(&self.composite_pass) } else { &self.composite_pass };
+		let is_color_lookup_applied = is_composite_pass_tabled && composite_define_list.contains(&"TOON_COLOR_LOOKUP");
 		composite_pass.use_program(gl);
 		let depth_texture = self.scene_render_target.get_depth_texture();
 		let applied_lit_area = if depth_texture.is_some() {
@@ -1031,14 +1459,32 @@ impl ToonPostProcess {
 			gl.uniform_3_f64(composite_pass.get_uniform_location(gl, "hazeColor").as_ref(), haze_color[0], haze_color[1], haze_color[2]);
 			gl.uniform_1_f64(composite_pass.get_uniform_location(gl, "hazeAmount").as_ref(), self.haze_amount);
 			gl.uniform_1_f64(composite_pass.get_uniform_location(gl, "vignetteStrength").as_ref(), self.vignette_strength);
+			if is_composite_pass_tabled && self.use_float_color && matches!(self.tone_mapping, ToonToneMapping::Hable | ToonToneMapping::Reinhard) {
+				gl.uniform_1_f64(composite_pass.get_uniform_location(gl, "whitePoint").as_ref(), self.white_point);
+			}
+			if is_color_lookup_applied {
+				let color_lookup_scale = self.color_lookup_scale;
+				let color_lookup_offset = self.color_lookup_offset;
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + COLOR_LOOKUP_TEXTURE_UNIT);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, self.color_lookup_texture);
+				gl.uniform_1_i32(composite_pass.get_uniform_location(gl, "colorLookupTexture").as_ref(), COLOR_LOOKUP_TEXTURE_UNIT as i32);
+				gl.uniform_1_f64(composite_pass.get_uniform_location(gl, "colorLookupStrength").as_ref(), self.color_lookup_strength);
+				gl.uniform_3_f64(composite_pass.get_uniform_location(gl, "colorLookupScale").as_ref(), color_lookup_scale[0], color_lookup_scale[1], color_lookup_scale[2]);
+				gl.uniform_3_f64(composite_pass.get_uniform_location(gl, "colorLookupOffset").as_ref(), color_lookup_offset[0], color_lookup_offset[1], color_lookup_offset[2]);
+			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
 		composite_pass.draw(gl);
 		unsafe {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE2);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+			if is_color_lookup_applied {
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + COLOR_LOOKUP_TEXTURE_UNIT);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, None);
+			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
+		drop(composite_pass_table);
 		if is_after_post_process_drawn {
 			self.draw_after_post_process(gl, output_framebuffer, viewport, is_scissor_test_enabled, draw_queue_pass);
 		}
@@ -1633,6 +2079,262 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 톤매핑 곡선 고르기. (원본 setToneMapping, 처음은 Aces)
+	/// - 노출(set_exposure)을 곱한 선형 색에 곡선을 걸어 0 ~ 1 로 접고, 그 뒤 감마나 sRGB 곡선과 색 보정은 그대로다. HDR 길에서만 쓴다. (LDR 길은 톤매핑이 없다)
+	/// - `white_point` 는 Hable 과 Reinhard 의 흰 점이다. (노출을 곱한 선형 값, 이 값 이상이 흰색, 0 보다 큰 수가 아니거나 None 이면 Hable 11.2, Reinhard 4) 다른 곡선은 쓰지 않는다.
+	///   Hable 은 Hable 2010 의 셰이더처럼 노출 배 2 를 곱해 곡선에 넣고 곡선(흰 점)으로 나눈다. Reinhard 는 Reinhard 2002 식 4 를 채널마다 건다. (논문은 휘도에 건다)
+	///   Neutral 은 Khronos PBR Neutral 명세 식 그대로다. (F90 0.04, Ks 0.76, Kd 0.15, 0.08 ~ 0.8 의 색은 0.04 를 빼고 그대로, 색조 이동 없음)
+	/// - 곡선마다 합성 프로그램을 따로 지어(처음 쓸 때) 고른 곡선의 셈만 든다. Aces 는 지금까지의 프로그램 그대로다.
+	///
+	/// # 인자
+	/// - `tone_mapping`: 곡선.
+	/// - `white_point`: Hable, Reinhard 의 흰 점. (None 이면 곡선의 기본)
+	///
+	/// # 예제
+	/// Uncharted 2 필름 곡선의 흰 점을 낮춰 밝은 곳을 일찍 하얗게
+	/// ```rust
+	/// use vanilla::{GlContext, ToonPostProcess, ToonToneMapping};
+	///
+	/// fn use_filmic_curve(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	post_process.set_exposure(1.5);
+	/// 	post_process.set_tone_mapping(ToonToneMapping::Hable, Some(6.0));
+	/// 	assert_eq!(post_process.get_white_point(), 6.0);
+	/// 	post_process.set_tone_mapping(ToonToneMapping::Reinhard, None);
+	/// 	assert_eq!(post_process.get_white_point(), 4.0);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_tone_mapping(&mut self, tone_mapping: ToonToneMapping, white_point: Option<f64>) {
+		let mut applied_white_point = 0.0;
+		if let Some(default_white_point) = tone_mapping.read_default_white_point() {
+			applied_white_point = match white_point {
+				Some(given_white_point) if given_white_point.is_finite() && given_white_point > 0.0 => given_white_point,
+				_ => default_white_point,
+			};
+		}
+		self.tone_mapping = tone_mapping;
+		self.white_point = applied_white_point;
+	}
+
+	//==============================================================================
+	/// 톤매핑 곡선 반환. (원본 getToneMapping)
+	///
+	/// # 돌려줌
+	/// 곡선.
+	//==============================================================================
+	pub fn get_tone_mapping(&self) -> ToonToneMapping {
+		self.tone_mapping
+	}
+
+	//==============================================================================
+	/// 톤매핑 흰 점 반환. (원본 getWhitePoint, Hable, Reinhard 가 쓰는 값, 다른 곡선은 0)
+	///
+	/// # 돌려줌
+	/// 흰 점. (노출을 곱한 선형 값)
+	//==============================================================================
+	pub fn get_white_point(&self) -> f64 {
+		self.white_point
+	}
+
+	//==============================================================================
+	/// 색 표 3D 텍스처 짓기. (원본 createColorLookupTexture, read_cube_color_lookup, read_strip_color_lookup 의 결과)
+	/// - data 는 N x N x N 칸의 [빨강, 초록, 파랑] 출력 값이고 빨강 번호가 가장 빨리, 파랑 번호가 가장 늦게 바뀐다. (.cube 표 차례, 텍스처의 x 가 빨강, y 가 초록, z 가 파랑)
+	/// - RGB16F 3D 텍스처(반정밀 실수, 0 ~ 1 밖의 값도 담는다)에 선형 거르기, 가장자리 붙임으로 올린다. 반정밀이라 1 부근 값의 간격은 1 / 2048 로 8 비트 화면 한 칸(1 / 255)보다 촘촘하다.
+	/// - 다 쓰면 delete_color_lookup_texture 로 지운다. (지은 쪽이 지운다, 후처리의 destroy 는 지우지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `color_lookup`: size 가 2 ~ 256 이고 data 가 size x size x size x 3 개인 색 표.
+	///
+	/// # 돌려줌
+	/// 색 표 3D 텍스처. 크기나 자료 수가 틀리거나 짓지 못하면 까닭 글.
+	///
+	/// # 예제
+	/// 바꾸지 않는 항등 표(17 칸)를 지어 반만 섞기
+	/// ```rust
+	/// use vanilla::{GlContext, ToonColorLookup, ToonPostProcess};
+	///
+	/// fn blend_identity_lookup(gl: &GlContext) -> Result<(), String> {
+	/// 	let size = 17usize;
+	/// 	let mut data = vec![0.0f32; size * size * size * 3];
+	/// 	for blue_index in 0..size {
+	/// 		for green_index in 0..size {
+	/// 			for red_index in 0..size {
+	/// 				let offset = (red_index + size * green_index + size * size * blue_index) * 3;
+	/// 				data[offset] = red_index as f32 / (size - 1) as f32;
+	/// 				data[offset + 1] = green_index as f32 / (size - 1) as f32;
+	/// 				data[offset + 2] = blue_index as f32 / (size - 1) as f32;
+	/// 			}
+	/// 		}
+	/// 	}
+	/// 	let color_lookup = ToonColorLookup { size: size as i32, data, domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None };
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	let color_lookup_texture = post_process.create_color_lookup_texture(gl, &color_lookup)?;
+	/// 	post_process.set_color_lookup(Some(color_lookup_texture), 0.5, None)?;
+	/// 	post_process.set_color_lookup(None, 1.0, None)?;
+	/// 	post_process.delete_color_lookup_texture(gl, Some(color_lookup_texture));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_color_lookup_texture(&self, gl: &GlContext, color_lookup: &ToonColorLookup) -> Result<GlTexture, String> {
+		let size = color_lookup.size;
+		if !(COLOR_LOOKUP_MINIMUM_SIZE..=COLOR_LOOKUP_MAXIMUM_SIZE).contains(&size) {
+			return Err(format!("ToonPostProcess::create_color_lookup_texture: size 는 2 ~ 256 의 정수여야 한다 ({})", size));
+		}
+		let value_count = (size as usize).pow(3) * 3;
+		if color_lookup.data.len() != value_count {
+			return Err(format!("ToonPostProcess::create_color_lookup_texture: data 는 size x size x size x 3 = {} 개여야 한다", value_count));
+		}
+		let data_bytes = unsafe { std::slice::from_raw_parts(color_lookup.data.as_ptr() as *const u8, std::mem::size_of_val(color_lookup.data.as_slice())) };
+		unsafe {
+			let texture = crate::core::glstatecache::create_texture(gl)?;
+			// 한 줄이 4 바이트의 배수라 맞춤 4 로 올린다. (다른 값이 걸려 있어도 줄이 어긋나지 않게 잠깐 바꾼다)
+			let unpack_alignment = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + COLOR_LOOKUP_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, Some(texture));
+			gl.tex_image_3d(glow::TEXTURE_3D, 0, glow::RGB16F as i32, size, size, size, 0, glow::RGB, glow::FLOAT, glow::PixelUnpackData::Slice(Some(data_bytes)));
+			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_R, glow::CLAMP_TO_EDGE as i32);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, None);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
+			Ok(texture)
+		}
+	}
+
+	//==============================================================================
+	/// 색 표 3D 텍스처 지우기. (원본 deleteColorLookupTexture, 지금 건 색 표면 먼저 뗀다, None 이면 하지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `texture`: create_color_lookup_texture 로 지은 텍스처.
+	//==============================================================================
+	pub fn delete_color_lookup_texture(&mut self, gl: &GlContext, texture: Option<GlTexture>) {
+		let Some(texture) = texture else {
+			return;
+		};
+		if self.color_lookup_texture == Some(texture) {
+			self.color_lookup_texture = None;
+		}
+		unsafe {
+			crate::core::glstatecache::delete_texture(gl, texture);
+		}
+	}
+
+	//==============================================================================
+	/// 색 표 걸기. (원본 setColorLookup, None 이면 뗀다, 처음은 없음)
+	/// - 합성에서 색 보정(밝기, 채도, 색조, 안개빛, 대비) 뒤, 가장자리 어둡게 앞의 화면 색 c(감마를 건 색)를 0 ~ 1 로 자르고 색 표로 바꿔, 자른 색과 세기만큼 섞는다. (HDR 길과 LDR 길이 같은 자리)
+	///   색 표 좌표는 c x (N - 1) / N + 0.5 / N 이라 끝 칸의 가운데를 읽는다. GPU 의 3선형 거르기로 칸 사이를 섞는다.
+	/// - `domain` 은 .cube 의 입력 범위다. (아래 끝, 위 끝, read_cube_color_lookup 결과의 domain_minimum, domain_maximum, None 이면 0 ~ 1) c 를 (c - 아래 끝) / (위 끝 - 아래 끝) 로 옮겨 읽는다.
+	/// - 텍스처가 None 이거나 세기가 0 이면 걸지 않아 프로그램과 화면이 그대로다. 걸면 색 표를 읽는 합성 프로그램을 따로 짓는다. (처음 쓸 때)
+	///
+	/// # 인자
+	/// - `texture`: create_color_lookup_texture 로 지은 색 표. (None 이면 뗀다)
+	/// - `strength`: 섞는 세기. (0 ~ 1 로 자른다)
+	/// - `domain`: 입력 범위 (아래 끝, 위 끝). (None 이면 0 ~ 1)
+	///
+	/// # 돌려줌
+	/// 아래 끝이 위 끝보다 작지 않으면 까닭 글. (그때는 아무것도 바꾸지 않는다)
+	///
+	/// # 예제
+	/// .cube 글의 색 표를 80 % 세기로 걸기
+	/// ```rust
+	/// use vanilla::{read_cube_color_lookup, GlContext, ToonPostProcess};
+	///
+	/// fn apply_cube_lookup(gl: &GlContext, cube_text: &str) -> Result<(), String> {
+	/// 	let color_lookup = read_cube_color_lookup(cube_text)?;
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	let color_lookup_texture = post_process.create_color_lookup_texture(gl, &color_lookup)?;
+	/// 	post_process.set_color_lookup(Some(color_lookup_texture), 0.8, Some((color_lookup.domain_minimum, color_lookup.domain_maximum)))?;
+	/// 	assert_eq!(post_process.get_color_lookup_texture(), Some(color_lookup_texture));
+	/// 	assert_eq!(post_process.get_color_lookup_strength(), 0.8);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_color_lookup(&mut self, texture: Option<GlTexture>, strength: f64, domain: Option<([f64; 3], [f64; 3])>) -> Result<(), String> {
+		let (domain_minimum, domain_maximum) = domain.unwrap_or(([0.0; 3], [1.0; 3]));
+		let mut scale = [1.0; 3];
+		let mut offset = [0.0; 3];
+		for channel_index in 0..3 {
+			let domain_range = domain_maximum[channel_index] - domain_minimum[channel_index];
+			if !(domain_range > 0.0) {
+				return Err(String::from("ToonPostProcess::set_color_lookup: domain_minimum 이 domain_maximum 보다 작아야 한다"));
+			}
+			scale[channel_index] = 1.0 / domain_range;
+			offset[channel_index] = -domain_minimum[channel_index] / domain_range;
+		}
+		self.color_lookup_texture = texture;
+		self.color_lookup_strength = strength.clamp(0.0, 1.0);
+		self.color_lookup_scale = scale;
+		self.color_lookup_offset = offset;
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 건 색 표 반환. (원본 getColorLookupTexture)
+	///
+	/// # 돌려줌
+	/// 색 표 3D 텍스처. 없으면 None.
+	//==============================================================================
+	pub fn get_color_lookup_texture(&self) -> Option<GlTexture> {
+		self.color_lookup_texture
+	}
+
+	//==============================================================================
+	/// 색 표 섞는 세기 반환. (원본 getColorLookupStrength)
+	///
+	/// # 돌려줌
+	/// 세기. (0 ~ 1)
+	//==============================================================================
+	pub fn get_color_lookup_strength(&self) -> f64 {
+		self.color_lookup_strength
+	}
+
+	/// 이번 합성에 색 표를 거는지. (텍스처가 있고 세기가 0 보다 클 때, 원본 isColorLookupApplied)
+	fn is_color_lookup_applied(&self) -> bool {
+		self.color_lookup_texture.is_some() && self.color_lookup_strength > 0.0
+	}
+
+	/// 이번 합성 프로그램의 이름과 정의. (톤매핑 곡선과 색 표에 맞는 것, 정의가 없으면 빈 이름 = 생성 때 지은 기본 프로그램, LDR 길은 곡선을 가르지 않는다)
+	fn read_composite_define_list(&self) -> Vec<&'static str> {
+		let mut define_list = Vec::new();
+		if self.use_float_color {
+			if let Some(tone_mapping_define) = self.tone_mapping.read_define_name() {
+				define_list.push(tone_mapping_define);
+			}
+		}
+		if self.is_color_lookup_applied() {
+			define_list.push("TOON_COLOR_LOOKUP");
+		}
+		define_list
+	}
+
+	/// 이번 합성 프로그램이 표에 있게 하기. (원본 readCompositePass, 기본 밖의 것은 처음 쓸 때 짓는다) 짓지 못하면 알리고 false.
+	fn ensure_composite_pass(&self, gl: &GlContext, pass_key: &str, define_list: &[&str]) -> bool {
+		if self.composite_pass_table.borrow().contains_key(pass_key) {
+			return true;
+		}
+		match FullscreenPass::new(gl, &add_color_space_define(&add_composite_defines(COMPOSITE_FRAGMENT_SHADER, define_list), self.color_space)) {
+			Ok(composite_pass) => {
+				self.composite_pass_table.borrow_mut().insert(pass_key.to_string(), composite_pass);
+				true
+			}
+			Err(message) => {
+				eprintln!("[ToonPostProcess] 합성 프로그램({})을 짓지 못해 기본 합성으로 그렸다: {}", pass_key, message);
+				false
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 씬 렌더 타겟. (다른 후처리를 끼울 때)
 	///
 	/// # 돌려줌
@@ -1655,6 +2357,10 @@ impl ToonPostProcess {
 			multi_level_bloom_effect.destroy(gl);
 		}
 		self.composite_pass.destroy(gl);
+		for (_, composite_pass) in self.composite_pass_table.get_mut().drain() {
+			composite_pass.destroy(gl);
+		}
+		self.color_lookup_texture = None;
 		if let Some(fxaa_pass) = self.fxaa_pass.get_mut().take() {
 			fxaa_pass.destroy(gl);
 		}
@@ -2111,5 +2817,40 @@ mod tests {
 			return;
 		};
 		assert_eq!(FXAA_FRAGMENT_SHADER, fxaa, "FXAA 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 합성 셰이더는 원본 COMPOSITE_FRAGMENT_SHADER 와 글자까지 같다. (원본 7aca0c1, 톤매핑 곡선 정의와 색 표 정의가 든 것)
+	//==============================================================================
+	#[test]
+	fn composite_shader_matches_original() {
+		assert!(COMPOSITE_FRAGMENT_SHADER.contains("#ifdef TOON_COLOR_LOOKUP"));
+		assert!(COMPOSITE_FRAGMENT_SHADER.contains("TOON_TONE_MAPPING_HABLE"));
+		let Some(composite) = read_original_template("COMPOSITE_FRAGMENT_SHADER", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(COMPOSITE_FRAGMENT_SHADER, composite, "합성 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 정의 줄은 #version 다음 줄에 하나씩 들어가고, 정의가 없으면 소스가 그대로다. (원본 addCompositeDefines)
+	//==============================================================================
+	#[test]
+	fn composite_defines_follow_version_line() {
+		assert_eq!(add_composite_defines("#version 300 es\nvoid main() {}\n", &[]), "#version 300 es\nvoid main() {}\n");
+		assert_eq!(add_composite_defines("#version 300 es\nvoid main() {}\n", &["A", "B"]), "#version 300 es\n#define A\n#define B\nvoid main() {}\n");
+	}
+
+	//==============================================================================
+	/// 곡선마다 기본 흰 점과 정의 이름. (원본 TONE_MAPPING_DEFAULT_WHITE_POINT_TABLE, TONE_MAPPING_DEFINE_TABLE)
+	//==============================================================================
+	#[test]
+	fn tone_mapping_tables() {
+		assert_eq!(ToonToneMapping::Aces.read_define_name(), None);
+		assert_eq!(ToonToneMapping::Neutral.read_define_name(), Some("TOON_TONE_MAPPING_NEUTRAL"));
+		assert_eq!(ToonToneMapping::Hable.read_default_white_point(), Some(11.2));
+		assert_eq!(ToonToneMapping::Reinhard.read_default_white_point(), Some(4.0));
+		assert_eq!(ToonToneMapping::Linear.read_default_white_point(), None);
 	}
 }

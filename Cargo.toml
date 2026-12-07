@@ -78,6 +78,11 @@ harness = false
 name = "toonafterpostprocess"
 harness = false
 
+# 툰 후처리 색 표(LUT)와 톤매핑 곡선 시험. (원본 tests/graphics3d/tooncolorlookupchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "tooncolorlookup"
+harness = false
+
 # 툰 후처리 패스를 지운 뒤 다음 프레임의 GL 오류 시험. (원본 tests/graphics3d/toonpassdestroychrome.test.mjs 와 같은 갈래)
 [[test]]
 name = "toonpassdestroy"
