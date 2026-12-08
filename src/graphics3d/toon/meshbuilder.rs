@@ -9,6 +9,7 @@
 //!   (0, 0) 이 그림의 왼쪽 위다. (glTF 와 같음) 상자는 면마다 0 ~ 1, 구는 경도와 위도로 0 ~ 1 이다.
 //! - 재질 범위(material_ranges)는 몸의 꼭짓점 번호 가운데 한 재질이 든 자리다. GLB 읽기가 프리미티브마다 담는다. (재질 이름, extras, 텍스처, ToonDrawOptions 의 index_start, index_count)
 //! - 바깥선은 부품의 점마다 같은 굵기로 민 껍데기다. 뒷면만 그리므로 따로 담는다. (inverted hull)
+//! - 모프 타깃(블렌드 셰이프)은 add_morph_targets(몸), add_outline_morph_targets(껍데기)로 담는다. 이름이 같은 타깃은 한 타깃으로 모이고, read_arrays 가 델타가 든 꼭짓점 범위 하나에 촘촘한 델타를 담는다. (ToonRenderer 가 그리기 꼴의 morph_weights 로 건다)
 //! - 삼각형의 감기는 꼭짓점 노멀을 보고 바깥이 앞면이 되게 맞춘다. (뒷면 가리기와 바깥선이 감기에 기댄다)
 //==============================================================================
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use std::f64::consts::PI;
 use serde_json::Value;
 
 use crate::base::matrix4::Matrix4;
+use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::glbmeshreader::ToonSkeleton;
 
 /// 꼭짓점 하나의 수 개수. (자리 3, 노멀 3, 색 3, 재질 2, 무늬 4)
@@ -102,6 +104,25 @@ impl ToonGeometry {
 /// builder.add_part(&create_cylinder_geometry(0.5, 0.5, 0.01, 24), &Matrix4::create_translation(0.0, 0.005, 0.0), "#202020", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
 /// assert_eq!(builder.get_outline_index_count(), outline_index_count);
 /// ```
+///
+/// 각진 머리 덩어리의 그늘을 구면 노멀로 매끈하게
+/// ```rust,no_run
+/// use vanilla::{create_faceted_chunk_geometry, create_part_matrix, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+///
+/// fn draw_smooth_head(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	let head_matrix = create_part_matrix(None, [0.0, 1.2, 0.0], None, Some([1.0, 1.1, 1.0]));
+/// 	builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.0, 1.0]), &head_matrix, "#f8e0c8", ToonPartOptions { sphere_normal_center: [0.0, 0.0, -0.05], sphere_normal_blend: 0.85, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.4, 2.5), Vector3::create(0.0, 1.2, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 30.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct ToonPartOptions {
@@ -113,14 +134,18 @@ pub struct ToonPartOptions {
 	pub has_outline: bool,
 	/// 바깥선 굵기. (기본 DEFAULT_OUTLINE_WIDTH)
 	pub outline_width: f64,
+	/// 구면 노멀 중심 [x, y, z]. (도형 좌표, 행렬을 곱하기 전, 도형은 가운데가 원점이라 기본 [0, 0, 0] 이 부위의 가운데, 짓는 때 행렬로 옮긴다)
+	pub sphere_normal_center: [f64; 3],
+	/// 구면 노멀 몫. (0 ~ 1, 기본 0, 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다, blend_sphere_normals)
+	pub sphere_normal_blend: f64,
 }
 
 impl Default for ToonPartOptions {
 	//==============================================================================
-	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기)
+	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기, 구면 노멀 없음)
 	//==============================================================================
 	fn default() -> ToonPartOptions {
-		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH }
+		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH, sphere_normal_center: [0.0; 3], sphere_normal_blend: 0.0 }
 	}
 }
 
@@ -199,6 +224,16 @@ pub struct ToonMeshArrays {
 	pub uv1_data: Vec<f32>,
 	/// 재질 범위. (GLB 프리미티브마다)
 	pub material_ranges: Vec<ToonMaterialRange>,
+	/// 모프 타깃. (타깃마다 이름과 위치, 노멀 델타, 델타는 morph_vertex_range 의 꼭짓점마다 x, y, z 이고 32 비트 실수로 반올림한 값, 노멀 델타가 없으면 None, 모프 타깃을 담지 않았으면 빈 것)
+	pub morph_targets: Vec<MorphTarget>,
+	/// 타깃마다의 기본 가중치. (morph_targets 와 같은 차례, GLB 의 mesh.weights)
+	pub morph_weights: Vec<f32>,
+	/// 몸의 모프 델타가 든 꼭짓점 범위. ((첫 꼭짓점, 꼭짓점 수), 모프 타깃이 없으면 (0, 0), 범위 밖 꼭짓점은 모프가 없다)
+	pub morph_vertex_range: (usize, usize),
+	/// 바깥선 껍데기의 모프 타깃. (morph_targets 와 같은 차례, 위치 델타만, 껍데기 델타가 없는 타깃은 0, 껍데기 델타를 하나도 담지 않았으면 빈 것)
+	pub outline_morph_targets: Vec<MorphTarget>,
+	/// 껍데기의 모프 델타가 든 꼭짓점 범위. ((첫 꼭짓점, 꼭짓점 수), 없으면 (0, 0))
+	pub outline_morph_vertex_range: (usize, usize),
 }
 
 //==============================================================================
@@ -686,6 +721,138 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 }
 
 //==============================================================================
+/// 구면 노멀 섞기. (꼭짓점 노멀을 중심에서 꼭짓점 쪽 단위 벡터와 섞어, 툰 얼굴과 머리카락의 그늘 경계를 구 하나의 경계처럼 매끈하게, 원본 blendSphereNormals)
+/// - 툰 얼굴과 머리카락은 코, 입, 머리 다발의 잔 굴곡이 그늘 경계에 그대로 찍혀 얼룩진다. 노멀을 둥근 공의 노멀 쪽으로 섞으면 그늘이 한 줄로 흐른다.
+///   정석: 손그림 툰의 부위별 노멀 손질. 길티기어 Xrd(GDC 2015, "we modified the normals on every major feature of the model"), 붕괴3rd(Unite Tokyo 2018 26 쪽, "Facial shading tweak").
+///   결과 = normalize(원래 노멀 x (1 - blend) + 구 노멀 x blend), 구 노멀 = normalize(꼭짓점 자리 - center).
+/// - blend 는 0 ~ 1 로 자른다. 0 이면 원래 노멀을 그대로 베끼고(normals 가 없으면 구 노멀), 1 이면 구 노멀이다.
+/// - normals 가 None 이거나 positions 보다 짧으면 구 노멀만 쓴다.
+/// - 길이가 0 에 가까운 벡터(중심과 겹친 꼭짓점, 반대인 두 노멀의 반반)는 [0, 1, 0] 으로 둔다.
+/// - positions, normals, center 는 같은 좌표여야 한다. (MeshBuilder 의 부위면 짓는 좌표, GLB 면 모형 좌표, 뼈대 모형이면 바인드 자세)
+/// - 짓는 때(또는 슬라이더를 움직일 때) 한 번 셈한다. 셰이더 비용과 기능 비트가 없다. 셈은 f64 로 하고 결과만 f32 로 담는다. (원본의 Float32Array 결과와 같은 값)
+/// - MeshBuilder 부위는 ToonPartOptions 의 sphere_normal_center, sphere_normal_blend 로 준다. GLB 는 얼굴, 머리카락 재질 범위의 꼭짓점에 이 함수를 불러
+///   create_mesh 앞에 vertex_data 에 다시 쓰거나, 실행 중이면 ToonRenderer::update_mesh_normals 로 올린다.
+///
+/// # 인자
+/// - `positions`: 꼭짓점마다 [x, y, z].
+/// - `normals`: 꼭짓점마다 원래 노멀 [x, y, z]. (None 이나 빈 것이면 구 노멀)
+/// - `center`: 구의 중심 [x, y, z]. (positions 와 같은 좌표)
+/// - `blend`: 구 노멀 몫. (0 ~ 1, 0 이면 원래 노멀 그대로)
+///
+/// # 돌려줌
+/// 꼭짓점마다 섞은 단위 노멀 [x, y, z]. (positions 와 같은 길이)
+///
+/// # 예제
+/// 울퉁불퉁한 머리 덩어리의 노멀을 구 노멀 쪽으로 섞기
+/// ```rust
+/// use vanilla::{blend_sphere_normals, create_faceted_chunk_geometry};
+///
+/// let head = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1, 0.95], [1.0, 1.1, 1.0]);
+/// let smooth_normals = blend_sphere_normals(&head.positions, Some(&head.normals), [0.0, 0.0, 0.0], 0.8);
+/// let sphere_normals = blend_sphere_normals(&head.positions, None, [0.0, 0.0, 0.0], 1.0);
+/// let length = (smooth_normals[0] * smooth_normals[0] + smooth_normals[1] * smooth_normals[1] + smooth_normals[2] * smooth_normals[2]).sqrt();
+/// assert_eq!(smooth_normals.len(), head.positions.len());
+/// assert!((length - 1.0).abs() <= 1e-5);
+/// assert_eq!(sphere_normals.len(), head.positions.len());
+/// ```
+///
+/// GLB 의 얼굴과 머리카락 재질 범위 꼭짓점만 구 노멀로 섞고 올리기
+/// ```rust,no_run
+/// use std::collections::HashMap;
+/// use vanilla::{blend_sphere_normals, read_glb_arrays, ToonRenderer, VERTEX_FLOAT_COUNT};
+///
+/// fn upload_smooth_face(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let renderer = ToonRenderer::new(gl)?;
+/// 	let bytes = std::fs::read("../vanilla.js/examples/toonshading/assets/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
+/// 	let mut arrays = read_glb_arrays(&bytes, None, None)?;
+/// 	let blend_table = HashMap::from([("Face_00_SKIN", 0.7), ("Hair_00_HAIR", 0.5)]);
+/// 	for material_range in arrays.material_ranges.clone() {
+/// 		let Some(blend) = blend_table.get(material_range.name.as_str()) else {
+/// 			continue;
+/// 		};
+/// 		let indices = &arrays.index_data[material_range.index_start..material_range.index_start + material_range.index_count];
+/// 		let first_vertex = *indices.iter().min().unwrap() as usize;
+/// 		let last_vertex = *indices.iter().max().unwrap() as usize;
+/// 		let mut positions = Vec::new();
+/// 		let mut normals = Vec::new();
+/// 		let mut minimum = [f64::INFINITY; 3];
+/// 		let mut maximum = [f64::NEG_INFINITY; 3];
+/// 		for vertex_index in first_vertex..=last_vertex {
+/// 			let offset = vertex_index * VERTEX_FLOAT_COUNT;
+/// 			for axis in 0..3 {
+/// 				let position = arrays.vertex_data[offset + axis] as f64;
+/// 				positions.push(position);
+/// 				normals.push(arrays.vertex_data[offset + 3 + axis] as f64);
+/// 				minimum[axis] = minimum[axis].min(position);
+/// 				maximum[axis] = maximum[axis].max(position);
+/// 			}
+/// 		}
+/// 		let center = [(minimum[0] + maximum[0]) / 2.0, (minimum[1] + maximum[1]) / 2.0, (minimum[2] + maximum[2]) / 2.0 - 0.05];
+/// 		let blended = blend_sphere_normals(&positions, Some(&normals), center, *blend);
+/// 		for (vertex_index, normal) in blended.chunks(3).enumerate() {
+/// 			let offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT + 3;
+/// 			arrays.vertex_data[offset..offset + 3].copy_from_slice(normal);
+/// 		}
+/// 	}
+/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+pub fn blend_sphere_normals(positions: &[f64], normals: Option<&[f64]>, center: [f64; 3], blend: f64) -> Vec<f32> {
+	let vertex_count = positions.len() / 3;
+	let mut result = vec![0.0f32; vertex_count * 3];
+	let normals = normals.filter(|normals| normals.len() >= vertex_count * 3 && vertex_count > 0);
+	let sphere_blend = blend.clamp(0.0, 1.0);
+	if let Some(normals) = normals {
+		if sphere_blend <= 0.0 {
+			for (target, normal) in result.iter_mut().zip(normals) {
+				*target = *normal as f32;
+			}
+			return result;
+		}
+	}
+	for vertex_index in 0..vertex_count {
+		let offset = vertex_index * 3;
+		// 구 노멀. (중심에서 꼭짓점 쪽 단위 벡터)
+		let mut sphere_x = positions[offset] - center[0];
+		let mut sphere_y = positions[offset + 1] - center[1];
+		let mut sphere_z = positions[offset + 2] - center[2];
+		let sphere_length = (sphere_x * sphere_x + sphere_y * sphere_y + sphere_z * sphere_z).sqrt();
+		if sphere_length < 0.000001 {
+			sphere_x = 0.0;
+			sphere_y = 1.0;
+			sphere_z = 0.0;
+		}
+		else {
+			sphere_x /= sphere_length;
+			sphere_y /= sphere_length;
+			sphere_z /= sphere_length;
+		}
+		let (original_x, original_y, original_z) = match normals {
+			Some(normals) => (normals[offset], normals[offset + 1], normals[offset + 2]),
+			None => (sphere_x, sphere_y, sphere_z),
+		};
+		// 섞어 다시 단위 길이로.
+		let mixed_x = original_x * (1.0 - sphere_blend) + sphere_x * sphere_blend;
+		let mixed_y = original_y * (1.0 - sphere_blend) + sphere_y * sphere_blend;
+		let mixed_z = original_z * (1.0 - sphere_blend) + sphere_z * sphere_blend;
+		let mixed_length = (mixed_x * mixed_x + mixed_y * mixed_y + mixed_z * mixed_z).sqrt();
+		if mixed_length < 0.000001 {
+			result[offset] = 0.0;
+			result[offset + 1] = 1.0;
+			result[offset + 2] = 0.0;
+			continue;
+		}
+		result[offset] = (mixed_x / mixed_length) as f32;
+		result[offset + 1] = (mixed_y / mixed_length) as f32;
+		result[offset + 2] = (mixed_z / mixed_length) as f32;
+	}
+	result
+}
+
+//==============================================================================
 /// 노멀에 곱할 3x3. (행렬 왼쪽 위 3x3 의 역의 전치, 행 차례)
 ///
 /// # 인자
@@ -789,6 +956,60 @@ fn read_normal_key(normal: [f64; 3]) -> (i64, i64, i64) {
 }
 
 //==============================================================================
+/// 모프 위치 델타를 행렬로 옮기기. (왼쪽 위 3x3 만 곱한다, 옮김은 델타에 닿지 않는다)
+//==============================================================================
+fn transform_position_deltas(deltas: &[f64], elements: &[f64; 16]) -> Vec<f64> {
+	let mut result = vec![0.0; deltas.len()];
+	let mut offset = 0;
+	while offset + 2 < deltas.len() {
+		let x = deltas[offset];
+		let y = deltas[offset + 1];
+		let z = deltas[offset + 2];
+		result[offset] = elements[0] * x + elements[4] * y + elements[8] * z;
+		result[offset + 1] = elements[1] * x + elements[5] * y + elements[9] * z;
+		result[offset + 2] = elements[2] * x + elements[6] * y + elements[10] * z;
+		offset += 3;
+	}
+	result
+}
+
+//==============================================================================
+/// 모프 노멀 델타를 노멀 행렬로 옮기기. (MeshBuilder::add_triangles 가 노멀을 노멀 행렬로 옮겨 길이 1 로 줄이는 것과 같은 몫)
+/// - 노멀 행렬을 곱한 뒤 행렬식의 세제곱근으로 나눈다. (닮음 변환이면 노멀 행렬 = 돌림 / 배라 델타가 돌림만 받는다, 고르지 않은 배는 그 근사)
+//==============================================================================
+fn transform_normal_deltas(deltas: &[f64], normal_matrix: &[f64; 9]) -> Vec<f64> {
+	let determinant = normal_matrix[0] * (normal_matrix[4] * normal_matrix[8] - normal_matrix[5] * normal_matrix[7]) - normal_matrix[1] * (normal_matrix[3] * normal_matrix[8] - normal_matrix[5] * normal_matrix[6]) + normal_matrix[2] * (normal_matrix[3] * normal_matrix[7] - normal_matrix[4] * normal_matrix[6]);
+	let scale = if determinant.abs() > 1e-20 { 1.0 / determinant.abs().cbrt() } else { 1.0 };
+	let mut result = vec![0.0; deltas.len()];
+	let mut offset = 0;
+	while offset + 2 < deltas.len() {
+		let x = deltas[offset];
+		let y = deltas[offset + 1];
+		let z = deltas[offset + 2];
+		result[offset] = (normal_matrix[0] * x + normal_matrix[1] * y + normal_matrix[2] * z) * scale;
+		result[offset + 1] = (normal_matrix[3] * x + normal_matrix[4] * y + normal_matrix[5] * z) * scale;
+		result[offset + 2] = (normal_matrix[6] * x + normal_matrix[7] * y + normal_matrix[8] * z) * scale;
+		offset += 3;
+	}
+	result
+}
+
+//==============================================================================
+/// 짓는 동안의 모프 타깃 하나. (이름마다 하나, 원본 #morphTargets 의 { name, weight, chunks, outlineChunks })
+//==============================================================================
+#[derive(Default)]
+struct ToonMorphTargetEntry {
+	/// 타깃 이름.
+	name: String,
+	/// 기본 가중치. (그 이름을 처음 담을 때의 값)
+	weight: f64,
+	/// 몸 델타 조각. ((첫 꼭짓점, 위치 델타, 노멀 델타), 델타는 행렬로 옮긴 것)
+	chunks: Vec<(usize, Vec<f64>, Option<Vec<f64>>)>,
+	/// 껍데기 델타 조각. ((첫 꼭짓점, 위치 델타))
+	outline_chunks: Vec<(usize, Vec<f64>)>,
+}
+
+//==============================================================================
 /// 모형 한 덩어리를 짓는 것.
 ///
 /// # 예제
@@ -848,6 +1069,8 @@ pub struct MeshBuilder {
 	uv1_values: Vec<f64>,
 	/// 재질 범위. (add_material_range 로 담은 차례)
 	material_ranges: Vec<ToonMaterialRange>,
+	/// 모프 타깃. (이름마다 하나, 처음 담은 차례)
+	morph_targets: Vec<ToonMorphTargetEntry>,
 }
 
 impl MeshBuilder {
@@ -892,10 +1115,47 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
-	/// 지금까지 담은 몸의 꼭짓점 수. (다음에 담을 꼭짓점의 번호)
+	/// 지금까지 담은 몸의 꼭짓점 수. (다음에 담을 꼭짓점의 번호, add_triangles 앞에 읽어 add_morph_targets 의 first_vertex 로 준다)
+	///
+	/// # 돌려줌
+	/// 몸의 꼭짓점 수. (vertex_data 의 길이 / VERTEX_FLOAT_COUNT)
+	///
+	/// # 예제
+	/// 두 번째 부품의 첫 꼭짓점 번호 읽기
+	/// ```rust
+	/// use vanilla::{create_box_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#a0a0a0", ToonPartOptions::default());
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_part(&create_box_geometry(0.5, 0.5, 0.5), &Matrix4::create_translation(0.0, 1.0, 0.0), "#c08080", ToonPartOptions::default());
+	/// assert!(builder.get_vertex_count() > first_vertex);
+	/// ```
 	//==============================================================================
-	fn get_vertex_count(&self) -> u32 {
-		(self.vertices.len() / VERTEX_FLOAT_COUNT) as u32
+	pub fn get_vertex_count(&self) -> usize {
+		self.vertices.len() / VERTEX_FLOAT_COUNT
+	}
+
+	//==============================================================================
+	/// 지금까지 담은 바깥선 껍데기의 꼭짓점 수. (add_triangle_shell, add_outline_triangles 앞에 읽어 add_outline_morph_targets 의 first_outline_vertex 로 준다)
+	///
+	/// # 돌려줌
+	/// 바깥선 껍데기의 꼭짓점 수. (outline_vertex_data 의 길이 / 3)
+	///
+	/// # 예제
+	/// 껍데기를 담기 전과 뒤의 꼭짓점 수
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let first_outline_vertex = builder.get_outline_vertex_count();
+	/// builder.add_part(&create_sphere_geometry(0.5, 12, 8, PI), &Matrix4::create_identity(), "#f0e0d0", ToonPartOptions { outline_width: 0.02, ..ToonPartOptions::default() });
+	/// assert_eq!(builder.get_outline_vertex_count() - first_outline_vertex, builder.get_vertex_count());
+	/// ```
+	//==============================================================================
+	pub fn get_outline_vertex_count(&self) -> usize {
+		self.outline_positions.len() / 3
 	}
 
 	//==============================================================================
@@ -912,17 +1172,32 @@ impl MeshBuilder {
 	/// - `geometry`: 도형. (uvs 와 uvs1 은 비어도 된다)
 	/// - `matrix`: 도형에 곱할 자리, 돌림, 크기 행렬.
 	/// - `color_text`: "#rrggbb"
-	/// - `options`: 빛남, 빛을 받지 않음, 바깥선 여부와 굵기. (ToonPartOptions::default() 면 바깥선 있음)
+	/// - `options`: 빛남, 빛을 받지 않음, 바깥선 여부와 굵기, 구면 노멀 중심과 몫. (ToonPartOptions::default() 면 바깥선 있음, 구면 노멀 없음)
+	///   sphere_normal_center 는 도형 좌표다. (행렬을 곱하기 전) 짓는 때 행렬로 옮겨, 곱한 뒤의 꼭짓점 자리와 노멀로 blend_sphere_normals 를 셈한다.
+	///   sphere_normal_blend(0 ~ 1, 기본 0)가 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다. (툰 얼굴과 머리카락의 그늘을 구 하나의 경계처럼 매끈하게)
+	///   감기 맞추기와 바깥선 껍데기는 원래 노멀로 짓는다. (모양은 그대로, 빛 셈의 노멀만 바뀜) 주지 않거나 0 이면 지은 배열이 바이트까지 그대로다.
 	//==============================================================================
 	pub fn add_part(&mut self, geometry: &ToonGeometry, matrix: &Matrix4, color_text: &str, options: ToonPartOptions) {
 		let color = read_color_values(color_text);
 		let unlit = if options.is_unlit { 1.0 } else { 0.0 };
 		let (world_positions, world_normals) = transform_points(&geometry.positions, &geometry.normals, matrix);
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		for point_index in (0..world_positions.len()).step_by(3) {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&world_normals[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&[color[0], color[1], color[2], options.glow, unlit, 0.0, 0.0, 0.0, 0.0]);
+		}
+		// 구면 노멀. (몫을 준 부위만, 담은 꼭짓점의 노멀 칸만 바꾼다, 감기와 바깥선은 원래 노멀 world_normals 로 짓는다)
+		if options.sphere_normal_blend > 0.0 {
+			let sphere_normal_center = options.sphere_normal_center;
+			let world_center = matrix.transform_point(sphere_normal_center[0], sphere_normal_center[1], sphere_normal_center[2]);
+			let blended_normals = blend_sphere_normals(&world_positions, Some(&world_normals), [world_center.x, world_center.y, world_center.z], options.sphere_normal_blend);
+			for (vertex_index, blended_normal) in blended_normals.chunks(3).enumerate() {
+				let vertex_offset = (start_index as usize + vertex_index) * VERTEX_FLOAT_COUNT;
+				self.vertices[vertex_offset + 3] = blended_normal[0] as f64;
+				self.vertices[vertex_offset + 4] = blended_normal[1] as f64;
+				self.vertices[vertex_offset + 5] = blended_normal[2] as f64;
+			}
 		}
 		let point_count = world_positions.len() / 3;
 		self.push_uv_values(if geometry.uvs.len() >= point_count * 2 { Some(&geometry.uvs) } else { None }, point_count);
@@ -947,7 +1222,7 @@ impl MeshBuilder {
 	/// - `is_unlit`: 빛을 받지 않음.
 	//==============================================================================
 	pub fn add_quad(&mut self, corners: [[f64; 3]; 4], normal: [f64; 3], color: [f64; 3], pattern: f64, pattern_color: Option<[f64; 3]>, is_unlit: bool) {
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		let pattern_color = pattern_color.unwrap_or([0.0; 3]);
 		let unlit = if is_unlit { 1.0 } else { 0.0 };
 		for corner in corners {
@@ -1045,7 +1320,7 @@ impl MeshBuilder {
 	//==============================================================================
 	pub fn add_triangles_with_uvs(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, color: [f64; 3], glow: f64, is_unlit: bool, joints: Option<&[f64]>, weights: Option<&[f64]>, uvs: Option<&[f64]>, uvs1: Option<&[f64]>) {
 		let unlit = if is_unlit { 1.0 } else { 0.0 };
-		let start_index = self.get_vertex_count();
+		let start_index = self.get_vertex_count() as u32;
 		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
 		for point_index in (0..world_positions.len()).step_by(3) {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
@@ -1086,6 +1361,185 @@ impl MeshBuilder {
 			let value = uvs.and_then(|uvs| uvs.get(value_index)).copied().unwrap_or(0.0);
 			target.push(value);
 		}
+	}
+
+	//==============================================================================
+	/// 모프 타깃 하나 찾기. (이름이 같은 것의 자리, 없으면 기본 가중치와 함께 더한다)
+	//==============================================================================
+	fn read_morph_target(&mut self, target_name: &str, weight: f64) -> usize {
+		if let Some(target_index) = self.morph_targets.iter().position(|morph_target| morph_target.name == target_name) {
+			return target_index;
+		}
+		self.morph_targets.push(ToonMorphTargetEntry { name: String::from(target_name), weight, chunks: Vec::new(), outline_chunks: Vec::new() });
+		self.morph_targets.len() - 1
+	}
+
+	//==============================================================================
+	/// 방금 담은 몸 꼭짓점들의 모프 타깃(블렌드 셰이프) 담기. (glTF morph targets 의 위치와 노멀 델타, ToonRenderer 가 그리기 꼴의 morph_weights 로 건다)
+	/// - 델타는 add_triangles 에 준 positions 와 같은 차례, 같은 좌표다. matrix 는 그 add_triangles 의 행렬을 준다. (위치 델타는 왼쪽 위 3x3, 노멀 델타는 노멀 행렬로 옮긴다)
+	/// - 이름이 같은 타깃은 한 타깃으로 모은다. (여러 프리미티브와 부품이 한 이름을 나눠 가진다, 유니티의 블렌드 셰이프 이름과 엔진 SkinnedModel::set_morph_weight 처럼 이름 하나가 모두를 움직인다)
+	///   타깃 차례는 처음 담은 차례다. 기본 가중치(GLB 의 mesh.weights)는 그 이름을 처음 담을 때의 값이다.
+	/// - 바깥선 껍데기도 같이 움직이려면 그 껍데기 꼭짓점에 add_outline_morph_targets 를 부른다. (read_glb_arrays 는 둘 다 부른다)
+	///
+	/// # 인자
+	/// - `first_vertex`: 델타의 첫 꼭짓점 번호. (add_triangles 앞에 읽은 get_vertex_count)
+	/// - `morph_targets`: 타깃마다 이름, 위치 델타, 노멀 델타. (델타는 꼭짓점마다 x, y, z, normal_deltas 는 없으면 None)
+	/// - `matrix`: 그 꼭짓점을 담을 때 곱한 행렬.
+	/// - `morph_weights`: 타깃마다의 기본 가중치. (morph_targets 와 같은 차례, None 이거나 모자라면 0, 원본 기본 null)
+	///
+	/// # 돌려줌
+	/// 담았으면 Ok. 델타의 자리가 몸 꼭짓점을 넘거나 위치 델타 수가 3 의 배수가 아니거나 노멀 델타 수가 위치 델타 수와 다르면 Err. (원본은 던진다, 앞의 타깃은 이미 담겼다)
+	///
+	/// # 예제
+	/// 구의 윗반만 부풀리는 타깃을 담기
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, MorphTarget};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let sphere = create_sphere_geometry(0.5, 16, 12, PI);
+	/// let matrix = Matrix4::create_translation(0.0, 1.0, 0.0);
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_triangles(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, [0.9, 0.8, 0.7], 0.0, false, None, None);
+	/// let mut position_deltas = vec![0.0; sphere.positions.len()];
+	/// for point_index in (0..position_deltas.len()).step_by(3) {
+	/// 	let upper = sphere.positions[point_index + 1].max(0.0);
+	/// 	for axis in 0..3 {
+	/// 		position_deltas[point_index + axis] = sphere.normals[point_index + axis] * upper * 0.2;
+	/// 	}
+	/// }
+	/// builder.add_morph_targets(first_vertex, &[MorphTarget { name: String::from("puff"), position_deltas, normal_deltas: None }], &matrix, Some(&[0.25])).unwrap();
+	/// let arrays = builder.read_arrays();
+	/// assert_eq!(arrays.morph_targets.len(), 1);
+	/// assert_eq!(arrays.morph_targets[0].name, "puff");
+	/// assert_eq!(arrays.morph_weights[0], 0.25);
+	/// ```
+	//==============================================================================
+	pub fn add_morph_targets(&mut self, first_vertex: usize, morph_targets: &[MorphTarget], matrix: &Matrix4, morph_weights: Option<&[f64]>) -> Result<(), String> {
+		let elements = matrix.read_elements();
+		let normal_matrix = read_normal_matrix(&elements);
+		let vertex_count = self.get_vertex_count();
+		for (target_index, morph_target) in morph_targets.iter().enumerate() {
+			let delta_vertex_count = morph_target.position_deltas.len() / 3;
+			if !morph_target.position_deltas.len().is_multiple_of(3) || first_vertex + delta_vertex_count > vertex_count {
+				return Err(format!("모프 타깃 {} 의 자리가 맞지 않습니다: {} 번부터 위치 델타 {} 개 (몸 꼭짓점 {} 개)", morph_target.name, first_vertex, morph_target.position_deltas.len(), vertex_count));
+			}
+			if let Some(normal_deltas) = morph_target.normal_deltas.as_ref() {
+				if normal_deltas.len() != morph_target.position_deltas.len() {
+					return Err(format!("모프 타깃 {} 의 노멀 델타 수 {} 가 위치 델타 수 {} 와 다릅니다.", morph_target.name, normal_deltas.len(), morph_target.position_deltas.len()));
+				}
+			}
+			let weight = morph_weights.and_then(|morph_weights| morph_weights.get(target_index)).copied().unwrap_or(0.0);
+			let entry_index = self.read_morph_target(&morph_target.name, weight);
+			let position_deltas = transform_position_deltas(&morph_target.position_deltas, &elements);
+			let normal_deltas = morph_target.normal_deltas.as_ref().map(|normal_deltas| transform_normal_deltas(normal_deltas, &normal_matrix));
+			self.morph_targets[entry_index].chunks.push((first_vertex, position_deltas, normal_deltas));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 방금 담은 바깥선 껍데기 꼭짓점들의 모프 타깃 담기. (위치 델타만, 껍데기의 바탕 자리를 옮기고 미는 쪽은 지은 그대로)
+	/// - 델타는 add_triangle_shell 이나 add_outline_triangles 에 준 positions 와 같은 차례, 같은 좌표다. matrix 는 그 행렬을 준다.
+	/// - 이름은 add_morph_targets 와 같은 타깃으로 모인다. (몸과 같은 가중치로 움직인다)
+	///
+	/// # 인자
+	/// - `first_outline_vertex`: 델타의 첫 껍데기 꼭짓점 번호. (껍데기를 담기 앞에 읽은 get_outline_vertex_count)
+	/// - `morph_targets`: 타깃마다 이름과 위치 델타. (델타는 꼭짓점마다 x, y, z, 노멀 델타는 읽지 않는다)
+	/// - `matrix`: 그 껍데기를 담을 때 곱한 행렬.
+	///
+	/// # 돌려줌
+	/// 담았으면 Ok. 델타의 자리가 껍데기 꼭짓점을 넘거나 위치 델타 수가 3 의 배수가 아니면 Err. (원본은 던진다)
+	///
+	/// # 예제
+	/// 몸과 껍데기에 같은 타깃을 담기
+	/// ```rust
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, MorphTarget};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let sphere = create_sphere_geometry(0.5, 16, 12, PI);
+	/// let matrix = Matrix4::create_identity();
+	/// let mut position_deltas = vec![0.0; sphere.positions.len()];
+	/// for point_index in (1..position_deltas.len()).step_by(3) {
+	/// 	position_deltas[point_index] = 0.3;
+	/// }
+	/// let lift = MorphTarget { name: String::from("lift"), position_deltas, normal_deltas: None };
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_triangles(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, [0.9, 0.8, 0.7], 0.0, false, None, None);
+	/// builder.add_morph_targets(first_vertex, std::slice::from_ref(&lift), &matrix, None).unwrap();
+	/// let first_outline_vertex = builder.get_outline_vertex_count();
+	/// builder.add_triangle_shell(&sphere.positions, &sphere.normals, &sphere.indices, &matrix, 0.02, None, None);
+	/// builder.add_outline_morph_targets(first_outline_vertex, &[lift], &matrix).unwrap();
+	/// let arrays = builder.read_arrays();
+	/// assert_eq!(arrays.outline_morph_targets.len(), 1);
+	/// assert_eq!(arrays.outline_morph_vertex_range.1, sphere.positions.len() / 3);
+	/// ```
+	//==============================================================================
+	pub fn add_outline_morph_targets(&mut self, first_outline_vertex: usize, morph_targets: &[MorphTarget], matrix: &Matrix4) -> Result<(), String> {
+		let elements = matrix.read_elements();
+		let outline_vertex_count = self.get_outline_vertex_count();
+		for morph_target in morph_targets {
+			let delta_vertex_count = morph_target.position_deltas.len() / 3;
+			if !morph_target.position_deltas.len().is_multiple_of(3) || first_outline_vertex + delta_vertex_count > outline_vertex_count {
+				return Err(format!("모프 타깃 {} 의 껍데기 자리가 맞지 않습니다: {} 번부터 위치 델타 {} 개 (껍데기 꼭짓점 {} 개)", morph_target.name, first_outline_vertex, morph_target.position_deltas.len(), outline_vertex_count));
+			}
+			let entry_index = self.read_morph_target(&morph_target.name, 0.0);
+			let position_deltas = transform_position_deltas(&morph_target.position_deltas, &elements);
+			self.morph_targets[entry_index].outline_chunks.push((first_outline_vertex, position_deltas));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 다 지은 모프 타깃 배열. ((morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range), read_arrays 가 쓴다)
+	/// - 몸과 껍데기마다 델타가 든 꼭짓점 범위 하나에 촘촘한 델타를 담는다. (범위 밖은 모프가 없다, 겹쳐 담은 델타는 더한다, 원본 Float32Array 칸 += 처럼 더할 때마다 32 비트 실수로 줄인다)
+	/// - 껍데기 타깃은 몸 타깃과 같은 차례다. (껍데기 델타가 없는 타깃은 0)
+	//==============================================================================
+	#[allow(clippy::type_complexity)]
+	fn read_morph_arrays(&self) -> (Vec<MorphTarget>, Vec<f32>, (usize, usize), Vec<MorphTarget>, (usize, usize)) {
+		let read_range = |ranges: &mut dyn Iterator<Item = (usize, usize)>| -> (usize, usize) {
+			let mut first = usize::MAX;
+			let mut end = 0;
+			for (first_vertex, vertex_count) in ranges {
+				first = first.min(first_vertex);
+				end = end.max(first_vertex + vertex_count);
+			}
+			if first < end { (first, end - first) } else { (0, 0) }
+		};
+		let morph_vertex_range = read_range(&mut self.morph_targets.iter().flat_map(|morph_target| morph_target.chunks.iter().map(|(first_vertex, position_deltas, _)| (*first_vertex, position_deltas.len() / 3))));
+		let outline_morph_vertex_range = read_range(&mut self.morph_targets.iter().flat_map(|morph_target| morph_target.outline_chunks.iter().map(|(first_vertex, position_deltas)| (*first_vertex, position_deltas.len() / 3))));
+		let add_deltas = |target: &mut [f32], deltas: &[f64], offset: usize| {
+			for (index, delta) in deltas.iter().enumerate() {
+				target[offset + index] = (target[offset + index] as f64 + delta) as f32;
+			}
+		};
+		let to_values = |values: Vec<f32>| -> Vec<f64> { values.into_iter().map(|value| value as f64).collect() };
+		let mut morph_targets = Vec::with_capacity(self.morph_targets.len());
+		let mut morph_weights = Vec::with_capacity(self.morph_targets.len());
+		let mut outline_morph_targets = Vec::new();
+		for morph_target in self.morph_targets.iter() {
+			morph_weights.push(morph_target.weight as f32);
+			let mut position_deltas = vec![0.0f32; morph_vertex_range.1 * 3];
+			let has_normal_deltas = morph_target.chunks.iter().any(|(_, _, normal_deltas)| normal_deltas.is_some());
+			let mut normal_deltas = if has_normal_deltas { Some(vec![0.0f32; morph_vertex_range.1 * 3]) } else { None };
+			for (first_vertex, chunk_position_deltas, chunk_normal_deltas) in morph_target.chunks.iter() {
+				let offset = (first_vertex - morph_vertex_range.0) * 3;
+				add_deltas(&mut position_deltas, chunk_position_deltas, offset);
+				if let (Some(normal_deltas), Some(chunk_normal_deltas)) = (normal_deltas.as_mut(), chunk_normal_deltas.as_ref()) {
+					add_deltas(normal_deltas, chunk_normal_deltas, offset);
+				}
+			}
+			morph_targets.push(MorphTarget { name: morph_target.name.clone(), position_deltas: to_values(position_deltas), normal_deltas: normal_deltas.map(to_values) });
+			if outline_morph_vertex_range.1 > 0 {
+				let mut outline_position_deltas = vec![0.0f32; outline_morph_vertex_range.1 * 3];
+				for (first_vertex, chunk_position_deltas) in morph_target.outline_chunks.iter() {
+					add_deltas(&mut outline_position_deltas, chunk_position_deltas, (first_vertex - outline_morph_vertex_range.0) * 3);
+				}
+				outline_morph_targets.push(MorphTarget { name: morph_target.name.clone(), position_deltas: to_values(outline_position_deltas), normal_deltas: None });
+			}
+		}
+		(morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range)
 	}
 
 	//==============================================================================
@@ -1139,6 +1593,61 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
+	/// 받은 모형의 몸으로 꼭짓점마다 굵기가 다른 바깥선 껍데기 짓기. (원본 addTriangleShell 의 widthScales 인자, add_triangle_shell 과 같은 셈에 점마다 미는 길이를 곱한다)
+	/// - width_scales 를 주면 점마다 미는 길이에 곱한다. (꼭짓점마다 바깥선 굵기, lilToon 의 꼭짓점 색 A 를 굵기로 쓰는 것, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선)
+	///   짓기 때 곱하니 셰이더 비용이 없다. 같은 자리의 점(이음매)에 다른 배를 주면 그 자리에서 껍데기가 갈라진다. GLB 는 ToonOutlineOptions 의 outline_width_from_vertex_color 로 COLOR_0 의 알파를 넘긴다.
+	/// - width_scales 가 None 이면 add_triangle_shell 과 같다. 배가 모자란 뒤쪽 점은 1 이다.
+	///
+	/// # 인자
+	/// - `positions`: 몸의 꼭짓점마다 [x, y, z].
+	/// - `normals`: 몸의 꼭짓점마다 [x, y, z] 노멀.
+	/// - `indices`: 삼각형마다 꼭짓점 번호 셋.
+	/// - `matrix`: 꼭짓점에 곱할 행렬.
+	/// - `outline_width`: 껍데기 굵기. (행렬을 곱한 뒤의 길이)
+	/// - `joints`: 꼭짓점마다 뼈대 번호 넷. (없으면 None)
+	/// - `weights`: 꼭짓점마다 무게 넷. (없으면 None)
+	/// - `width_scales`: 꼭짓점마다 굵기 배 하나. (없으면 None, 모두 1)
+	///
+	/// # 예제
+	/// 꼭짓점마다 굵기 배를 주어 위로 갈수록 가는 껍데기 짓기
+	/// ```rust
+	/// use vanilla::{create_faceted_chunk_geometry, Matrix4, MeshBuilder};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let body = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1], [1.0, 0.8, 1.0]);
+	/// let mut width_scales = Vec::new();
+	/// for point_index in (1..body.positions.len()).step_by(3) {
+	/// 	width_scales.push((0.5 - body.positions[point_index]).clamp(0.0, 1.0));
+	/// }
+	/// builder.add_triangles(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), [0.6, 0.55, 0.5], 0.0, false, None, None);
+	/// builder.add_triangle_shell_with_width_scales(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), 0.03, None, None, Some(&width_scales));
+	/// assert_eq!(builder.read_arrays().outline_vertex_data.len(), body.positions.len());
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn add_triangle_shell_with_width_scales(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, outline_width: f64, joints: Option<&[f64]>, weights: Option<&[f64]>, width_scales: Option<&[f64]>) {
+		let Some(width_scales) = width_scales else {
+			self.add_triangle_shell(positions, normals, indices, matrix, outline_width, joints, weights);
+			return;
+		};
+		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
+		let mut offsets = MeshBuilder::read_outline_offsets(&world_positions, &world_normals, outline_width);
+		for point_index in (0..offsets.len()).step_by(3) {
+			let width_scale = width_scales.get(point_index / 3).copied().unwrap_or(1.0);
+			offsets[point_index] *= width_scale;
+			offsets[point_index + 1] *= width_scale;
+			offsets[point_index + 2] *= width_scale;
+		}
+		let start_index = self.get_outline_point_count();
+		for point_index in (0..world_positions.len()).step_by(3) {
+			self.outline_positions.extend_from_slice(&[world_positions[point_index] + offsets[point_index], world_positions[point_index + 1] + offsets[point_index + 1], world_positions[point_index + 2] + offsets[point_index + 2]]);
+			self.outline_base_positions.extend_from_slice(&world_positions[point_index..point_index + 3]);
+		}
+		MeshBuilder::push_shell_triangles(&mut self.outline_indices, indices, None, start_index, &world_positions, &offsets);
+		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3);
+	}
+
+	//==============================================================================
 	/// 바깥선 껍데기의 점과 삼각형 담기.
 	//==============================================================================
 	fn push_outline_shell(&mut self, world_positions: &[f64], world_normals: &[f64], indices: &[u32], flips: Option<&[bool]>, outline_width: f64) {
@@ -1175,6 +1684,8 @@ impl MeshBuilder {
 	///
 	/// # 돌려줌
 	/// 지금까지 담은 것을 복사한 배열. (skeleton 은 None, UV 는 준 꼭짓점이 있을 때만 꼭짓점마다 둘)
+	/// morph_targets 는 morph_vertex_range (첫 꼭짓점, 수) 의 꼭짓점마다 델타이고, morph_weights 는 타깃마다의 기본 가중치다.
+	/// outline_morph_targets 는 같은 차례의 껍데기 타깃(위치 델타만, outline_morph_vertex_range)이다. 모프 타깃을 담지 않았으면 빈 것과 (0, 0) 이다.
 	//==============================================================================
 	pub fn read_arrays(&self) -> ToonMeshArrays {
 		let vertex_count = self.vertices.len() / VERTEX_FLOAT_COUNT;
@@ -1188,6 +1699,7 @@ impl MeshBuilder {
 			uv1_data = self.uv1_values.clone();
 			uv1_data.resize(vertex_count * 2, 0.0);
 		}
+		let (morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range) = self.read_morph_arrays();
 		ToonMeshArrays {
 			vertex_data: to_float32_list(&self.vertices),
 			index_data: self.indices.clone(),
@@ -1202,6 +1714,11 @@ impl MeshBuilder {
 			uv_data: to_float32_list(&uv_data),
 			uv1_data: to_float32_list(&uv1_data),
 			material_ranges: self.material_ranges.clone(),
+			morph_targets,
+			morph_weights,
+			morph_vertex_range,
+			outline_morph_targets,
+			outline_morph_vertex_range,
 		}
 	}
 
@@ -1329,7 +1846,7 @@ impl MeshBuilder {
 	//==============================================================================
 	/// 지어 둔 배열 여럿을 옮겨 한 배열로 잇기. (움직이지 않는 조각을 한 메시로, 돌리거나 키우지 않음, 원본 MeshBuilder.combine)
 	/// - 조각마다 배열과 옮김. 자리에 옮김을 더하고 번호에 앞 조각의 꼭짓점 수를 더한다. 바깥선 껍데기와 껍데기 기준 자리, 안쪽 범위도 같이 옮겨 잇는다.
-	/// - 뼈대는 잇지 않는다. 뼈대가 있는 조각도 쉬는 자세 그대로 움직이지 않는 몸이 된다.
+	/// - 뼈대는 잇지 않는다. 뼈대가 있는 조각도 쉬는 자세 그대로 움직이지 않는 몸이 된다. 모프 타깃도 잇지 않는다. (쉬는 모양 그대로)
 	///
 	/// # 인자
 	/// - `piece_list`: 이을 조각들. (배열과 옮김)
@@ -1473,5 +1990,64 @@ mod tests {
 		assert!((combined.vertex_data[arrays.vertex_data.len()] - (arrays.vertex_data[0] + 2.0)).abs() < 0.0001);
 		assert!((combined.outline_base_data[arrays.outline_base_data.len()] - (arrays.outline_base_data[0] + 2.0)).abs() < 0.0001);
 		assert!(combined.skin_data.is_empty());
+	}
+
+	//==============================================================================
+	/// 구면 노멀 섞기와 add_part 의 구면 노멀이 원본과 바이트까지 같은지. (tests/assets/spherenormalprobe.mjs 를 node 로 불러 원본 결과의 f32 비트를 견줌)
+	/// - 원본 저장소가 없으면(VANILLA_JS_PATH, 기본 ../vanilla.js) 건너뛴다.
+	//==============================================================================
+	#[test]
+	fn blend_sphere_normals_match_original() {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+			println!("(원본 저장소가 없어 구면 노멀 바이트 견주기는 건너뜀)");
+			return;
+		}
+		let probe = format!("{}/tests/assets/spherenormalprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+		let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+		assert!(output.status.success(), "원본 구면 노멀 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+		let text = String::from_utf8(output.stdout).unwrap();
+		let read_field = |name: &str| -> Vec<u32> {
+			let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+			line[name.len() + 1..].split(' ').filter(|value| !value.is_empty()).map(|value| u32::from_str_radix(value, 16).unwrap()).collect()
+		};
+		let read_bits = |values: &[f32]| -> Vec<u32> {
+			values.iter().map(|value| value.to_bits()).collect()
+		};
+		let normalize = |x: f64, y: f64, z: f64| -> [f64; 3] {
+			let length = (x * x + y * y + z * z).sqrt();
+			[x / length, y / length, z / length]
+		};
+		let positions = [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, -0.5, 0.5, 1.5];
+		let normals = [normalize(0.2, 1.0, 0.0), normalize(1.0, 0.0, 0.3), normalize(0.0, -0.4, 1.0)].concat();
+		let center = [0.1, 0.2, -0.1];
+		let head = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1, 0.95], [1.0, 1.1, 1.0]);
+		let build_arrays = |head_matrix: &Matrix4, head_options: ToonPartOptions| -> ToonMeshArrays {
+			let mut builder = MeshBuilder::new();
+			builder.add_part(&create_box_geometry(0.8, 1.0, 0.5), &Matrix4::create_translation(0.0, 0.5, 0.0), "#6080c0", ToonPartOptions::default());
+			builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.0, 1.0]), head_matrix, "#f8e0c8", head_options);
+			builder.read_arrays()
+		};
+		let scaled_matrix = create_part_matrix(None, [0.3, 1.2, -0.2], None, Some([1.0, 1.1, 1.0]));
+		let turned_matrix = create_part_matrix(None, [0.3, 1.2, -0.2], Some([0.0, 0.4, 0.0]), Some([1.0, 1.1, 1.0]));
+		let base_options = ToonPartOptions { outline_width: 0.02, ..ToonPartOptions::default() };
+		let sphere_options = ToonPartOptions { sphere_normal_center: [0.0, 0.0, -0.05], sphere_normal_blend: 0.8, ..base_options };
+		let field_list: [(&str, Vec<f32>); 12] = [
+			("blend0", blend_sphere_normals(&positions, Some(&normals), center, 0.0)),
+			("blend05", blend_sphere_normals(&positions, Some(&normals), center, 0.5)),
+			("blend1", blend_sphere_normals(&positions, Some(&normals), center, 1.0)),
+			("blend03none", blend_sphere_normals(&positions, None, center, 0.3)),
+			("blend2", blend_sphere_normals(&positions, Some(&normals), center, 2.0)),
+			("blendcenter", blend_sphere_normals(&[0.1, 0.2, -0.1, 0.1, 0.2, -0.1], Some(&[1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), center, 0.5)),
+			("blendopposite", blend_sphere_normals(&[1.1, 0.2, -0.1], Some(&[-1.0, 0.0, 0.0]), center, 0.5)),
+			("chunk08", blend_sphere_normals(&head.positions, Some(&head.normals), [0.0, 0.0, 0.0], 0.8)),
+			("scaledplain", build_arrays(&scaled_matrix, base_options).vertex_data),
+			("scaled08", build_arrays(&scaled_matrix, sphere_options).vertex_data),
+			("scaled1", build_arrays(&scaled_matrix, ToonPartOptions { sphere_normal_blend: 1.0, ..base_options }).vertex_data),
+			("turned08", build_arrays(&turned_matrix, sphere_options).vertex_data),
+		];
+		for (name, values) in field_list.iter() {
+			assert_eq!(read_bits(values), read_field(name), "{} 이 원본과 바이트까지 같음", name);
+		}
 	}
 }

@@ -1541,7 +1541,7 @@ enum FetchedAudio {
 async fn fetch_audio_buffer_or_stream(fetch_promise: js_sys::Promise, asset_url: &str, is_automatic: bool) -> Result<FetchedAudio, String> {
 	let response_value = JsFuture::from(fetch_promise).await.map_err(describe_js_error)?;
 	let response = response_value.dyn_into::<web_sys::Response>().map_err(describe_js_error)?;
-	if !response.ok() {
+	if !crate::platform::web::is_fetch_response_success(&response, asset_url) {
 		return Err(format!("HTTP {}", response.status()));
 	}
 	if is_automatic {

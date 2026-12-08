@@ -443,15 +443,93 @@ fn instance_layout_shader_sources_match_original() {
 		serde_like_unescape(&line[name.len() + 1..])
 	};
 	let layout = crate::ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceShape", 2)]).unwrap();
-	let sources = crate::compose_toon_program_sources(None, Some(&layout), false, ColorSpace::Gamma, &[]);
+	let sources = crate::compose_toon_program_sources(None, Some(&layout), false, ColorSpace::Gamma, &[], false);
 	assert_eq!(sources.solid_vertex_shader, read_field("solid"), "몸 정점 셰이더 글");
 	assert_eq!(sources.outline_vertex_shader, read_field("outline"), "껍데기 정점 셰이더 글");
 	assert_eq!(sources.depth_vertex_shader, read_field("depth"), "깊이 정점 셰이더 글");
-	let line_sources = ToonScreenOutline::read_program_sources(ColorSpace::Gamma);
+	let line_sources = ToonScreenOutline::read_program_sources(ColorSpace::Gamma, false);
 	assert_eq!(line_sources[0].0, read_field("line"), "선의 판 정점 셰이더 글");
 	assert_eq!(crate::JOINT_BLOCK_GLSL, read_field("jointblock"), "뼈 행렬 블록 선언 글");
 	assert_eq!(crate::MORPH_GLSL, read_field("morph"), "모프 타깃 셰이더 글");
 	assert!(sources.solid_vertex_shader.contains("in float instanceLineId;\nin vec2 instanceShape;\n"));
+}
+
+//==============================================================================
+/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
+//==============================================================================
+#[test]
+fn solid_fragment_shader_sources_match_original() {
+	use crate::ColorSpace;
+	let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+	if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+		println!("(원본 저장소가 없어 몸 조각 셰이더 글 견주기는 건너뜀)");
+		return;
+	}
+	let probe = format!("{}/tests/assets/toonshaderprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+	let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+	assert!(output.status.success(), "원본 셰이더 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+	let text = String::from_utf8(output.stdout).unwrap();
+	let read_field = |name: &str| -> String {
+		let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+		serde_like_unescape(&line[name.len() + 1..])
+	};
+	let layout = crate::ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceShape", 2)]).unwrap();
+	let sources = crate::compose_toon_program_sources(None, Some(&layout), false, ColorSpace::Gamma, &[], false);
+	assert_eq!(sources.solid_fragment_shader, read_field("solidfragment"), "몸 조각 셰이더 글");
+	let reduced_sources = crate::compose_toon_program_sources(None, None, true, ColorSpace::Linear, &["shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"], false);
+	assert_eq!(reduced_sources.solid_fragment_shader, read_field("solidfragmentreduced"), "갈래를 지운 몸 조각 셰이더 글");
+	let point_reduced_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["pointSpot", "pointDecay", "pointRange"], false);
+	assert_eq!(point_reduced_sources.solid_fragment_shader, read_field("solidfragmentpoint"), "점광 갈래를 지운 몸 조각 셰이더 글");
+}
+
+//==============================================================================
+/// 모프 타깃 셰이더 글이 원본과 글자까지 같다. (TOON_MORPH_GLSL, 인스턴스 꼴의 모프 몸, 껍데기, 깊이 정점 셰이더, 모프 선의 판 정점 셰이더, 원본 저장소를 node 로 불러 견준다)
+/// - 모프를 끈 글은 모프를 넣기 전과 같다. (instance_layout_shader_sources_match_original 가 본다, 선의 판은 원본 함수의 끈 판과도 견준다)
+//==============================================================================
+#[test]
+fn morph_shader_sources_match_original() {
+	use crate::{ColorSpace, ToonScreenOutline};
+	let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+	if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+		println!("(원본 저장소가 없어 모프 셰이더 글 견주기는 건너뜀)");
+		return;
+	}
+	let probe = format!("{}/tests/assets/toonshaderprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+	let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+	assert!(output.status.success(), "원본 셰이더 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+	let text = String::from_utf8(output.stdout).unwrap();
+	let read_field = |name: &str| -> String {
+		let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+		serde_like_unescape(&line[name.len() + 1..])
+	};
+	assert_eq!(crate::TOON_MORPH_GLSL, read_field("toonmorph"), "툰 모프 타깃 셰이더 글");
+	let layout = crate::ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceShape", 2)]).unwrap();
+	let sources = crate::compose_toon_program_sources(None, Some(&layout), false, ColorSpace::Gamma, &[], true);
+	assert_eq!(sources.solid_vertex_shader, read_field("solidmorph"), "모프 몸 정점 셰이더 글");
+	assert_eq!(sources.outline_vertex_shader, read_field("outlinemorph"), "모프 껍데기 정점 셰이더 글");
+	assert_eq!(sources.depth_vertex_shader, read_field("depthmorph"), "모프 깊이 정점 셰이더 글");
+	assert_eq!(crate::graphics3d::toon::toonscreenoutline::LINE_MORPH_VERTEX_SHADER, read_field("linemorph"), "모프 선의 판 정점 셰이더 글");
+	assert_eq!(ToonScreenOutline::read_program_sources(ColorSpace::Gamma, false)[0].0, read_field("lineplain"), "모프를 끈 선의 판 정점 셰이더 글");
+}
+
+//==============================================================================
+/// 모프 타깃 셰이더 글의 배열 크기가 상수와 같고, 모프를 끈 소스에는 모프 글이 없다. (원본 템플릿의 ${MORPH_WEIGHT_VECTOR_COUNT} 자리)
+//==============================================================================
+#[test]
+fn toon_morph_glsl_matches_constants() {
+	use crate::ColorSpace;
+	let declaration = format!("uniform vec4 morphWeights[{}];", crate::graphics3d::jointblock::MORPH_WEIGHT_VECTOR_COUNT);
+	assert!(crate::TOON_MORPH_GLSL.contains(&declaration));
+	assert_eq!(crate::graphics3d::jointblock::MORPH_WEIGHT_VECTOR_COUNT * 4, crate::TOON_MAXIMUM_MORPH_TARGETS);
+	let plain = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &[], false);
+	let morphed = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &[], true);
+	for (plain_source, morphed_source) in [(&plain.solid_vertex_shader, &morphed.solid_vertex_shader), (&plain.outline_vertex_shader, &morphed.outline_vertex_shader), (&plain.depth_vertex_shader, &morphed.depth_vertex_shader)] {
+		assert!(!plain_source.contains("applyMorphTargets") && !plain_source.contains("TOON_MORPH"));
+		assert!(morphed_source.contains(crate::TOON_MORPH_GLSL) && morphed_source.contains("\tapplyMorphTargets(vertex.localPosition, vertex.localNormal);\n"));
+		// 모프 판은 모프 글 두 자리를 더한 것 말고 같다.
+		assert_eq!(morphed_source.replacen(crate::TOON_MORPH_GLSL, "", 1).replacen("\tapplyMorphTargets(vertex.localPosition, vertex.localNormal);\n", "", 1), **plain_source);
+	}
+	assert_eq!(plain.solid_fragment_shader, morphed.solid_fragment_shader, "조각 셰이더는 모프와 상관없다");
 }
 
 //==============================================================================

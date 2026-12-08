@@ -4,7 +4,7 @@
 
 **한 번 짠 러스트 게임 코드가 데스크탑 창에서도, 웹 브라우저에서도 그대로 돕니다.**
 
-[![version](https://img.shields.io/badge/version-0.4.0-d4b06a?style=flat-square)](UPDATE.md)
+[![version](https://img.shields.io/badge/version-0.4.1-d4b06a?style=flat-square)](UPDATE.md)
 [![license](https://img.shields.io/badge/license-MIT-3f3f46?style=flat-square)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-2021-3f3f46?style=flat-square)](Cargo.toml)
 [![renderer](https://img.shields.io/badge/renderer-OpenGL%203.3%20%2F%20WebGL2-3f3f46?style=flat-square)](src/core/graphic.rs)
@@ -27,6 +27,7 @@
 - **익숙한 노드와 컴포넌트.** ECS 를 새로 배울 필요 없이, 유니티나 코코스처럼 노드에 컴포넌트를 붙여 게임을 짭니다. vanilla.js 와 이름과 흐름이 같아서 자바스크립트 게임을 옮기기도 쉽습니다.
 - **기본으로 빠른 2D.** 자동 배칭과 화면 밖 컬링이 처음부터 켜져 있습니다. 적 3만 2천 마리가 움직이는 장면에서 드로우 콜이 32,008 번에서 73 번으로 줄어듭니다.
 - **바로 쓰는 UI 위젯.** 버튼, 슬라이더, 스크롤 뷰, 리스트 뷰, 드롭다운, 대화 상자, 토스트, 차트, 진행 고리, 창 쌓기와 확인 창, 단추 반응과 토스트 모션, 누름 자리 넓히기, 제약 기반 오토레이아웃, 그리고 한글 조합까지 되는 입력 필드와 리치텍스트가 들어 있습니다.
+- **vanilla.js 와 같은 저작 도구.** UI Editor, Timeline Editor, Particle Editor, Visual Editor 가 저장한 파일(`.uiasset.json`, `.timeline.json`, `.vfx.json`, `.scene.json`, `.prefab.json`)을 vanilla.js 와 같은 형식으로 읽습니다. 도구는 설치 없이 브라우저에서 바로 열립니다(<https://vanillapunch.com/tools/>, [저작 도구 안내](docs/guide/0.4.0/ko/19-authoring-tools.md)).
 - **연출 도구가 엔진 안에.** 파티클, 셰이더 스프라이트 효과 49종, 화면 효과 59종, 트레일, 아지랑이, 이징 31종을 갖춘 타임라인과 애니메이터, 트윈. 블렌드 모드는 Canvas2D 합성 26 가지를 모두 그립니다.
 - **3D 도 같은 화면에서.** glTF/GLB 와 FBX(순수 러스트 로더) 스키닝 모델, PBR 머티리얼, 사람 피부 렌더러, 그림자, 블룸과 다단 블룸, 멀티샘플 렌더 타겟, 앰비언트 오클루전, 서브서피스 스캐터링. 툰 3D 는 그늘 램프 셀 셰이딩(바탕과 1 차, 2 차 그늘의 Step, Feather, 램프 텍스처, 그림자가 그늘 색으로, 단단한 툰 하이라이트와 림, 그늘 쪽 림, 매트캡, 천사 고리, 색마다 빛 색 켜고 끄기, 점광과 스포트라이트 그림자 아틀라스)과 바깥선(거리에 따라 굵기를 맞추고 멀면 사라지는 껍데기, 바로 이웃 경계에서 잡고 점프 플러딩으로 넓히는 화면 공간), 빛 묶음(점광, 스포트라이트, 림, 하이라이트), 셰이더 조각을 끼우는 머티리얼, 인스턴스 꼴과 영구 인스턴스 버퍼, 그리기 단계 콜백, HDR 마무리(MSAA, 다단 블룸, 색 보정), GPU 효과(파티클, 불덩이, 충격파, 자국, 빔, 번개)를 갖췄습니다. 3D 장면 위에 2D UI 를 바로 얹고, 노드 사각형 안에도 3D 를 그립니다.
 - **게임 제작에 필요한 기능까지.** 길찾기, 2D 충돌, 스티어링, 플랫포머 캐릭터 물리, 상태 머신(FSM), 오브젝트 풀, 고정 걸음, 시드 기반 난수(vanilla.js 와 비트까지 같은 수열), 다국어와 언어 묶음, 대화 시스템, 타자기 효과, 로컬 저장소, 입력 동작(키, 패드 단추, 축 묶기), 게임패드와 진동, 카메라 손짓, 애셋 함께 받기와 로딩 진행률, 스프라이트 아틀라스, 소리 표와 음악, 효과음 버스, 화질 자동 조절, 웹소켓(wss 포함).
@@ -542,6 +543,7 @@ cargo run --release --example modelviewer
 - 원본 엔진: <https://github.com/ddukbaek2/vanilla.js>
 - 엔진 소개: <https://vanillapunch.com/tools/#vanilla-engine>
 - 문서: <https://vanillapunch.com/docs/vanilla-engine/>
+- 저작 도구: <https://vanillapunch.com/tools/>
 - 업데이트 소식: <https://vanillapunch.com/news/?kind=patch>
 - 문의: <https://vanillapunch.com/support/>
 

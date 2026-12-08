@@ -2206,6 +2206,7 @@ impl Graphic {
 	//==============================================================================
 	pub fn end_frame(&mut self) {
 		self.flush_batch();
+		crate::core::shaderprogram::delete_settled_programs(GlContext::from_context(&self.gl));
 		if self.frame_number.is_multiple_of(IMAGE_TEXTURE_SWEEP_INTERVAL) {
 			self.image_texture_cache.sweep(GlContext::from_context(&self.gl));
 		}

@@ -9,7 +9,10 @@
 //!   - 그림은 read_glb_images 로 읽고 decode_glb_image 로 풀어 ToonRenderer::create_texture 에 넘긴다.
 //!   - 재질 extras 의 outline 은 바깥선 껍데기(뒷면만 그림), basic 은 빛을 받지 않는 부품이다.
 //!     바깥선 설정을 주면 그 껍데기는 담지 않고, ".outline" 짝이 있는 노드의 몸으로 점마다 같은 굵기의 껍데기를 새로 짓는다.
+//!     바깥선 설정의 outline_width_from_vertex_color 가 참이면 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선, 셰이더 비용 0)
 //!   - 뼈대(skin)가 있으면 본 노드와 그 거꾸로 묶는 행렬, 움직임(animations)과 그 extras 를 함께 읽는다. 자세는 write_skin_pose 가 셈한다.
+//!   - 모프 타깃(primitive.targets 의 POSITION, NORMAL 델타, 희소 접근자 포함)과 이름(mesh.extras.targetNames), 기본 가중치(node.weights, 없으면 mesh.weights)를 읽어 몸과 바깥선 껍데기에 담는다. (MeshBuilder::add_morph_targets, add_outline_morph_targets)
+//!     이름이 같은 타깃은 여러 메시에 걸쳐 한 타깃으로 모인다. 이름이 없으면 target 차례(target0 같은)다. 그릴 때 ToonDrawOptions 의 morph_weights 로 건다.
 //!     섞은 자세를 스킨 행렬로 짓기 전에 뼈마다 고치려면 pose_adjust 에 고리(ToonPoseAdjust::Hook)나 고침 표(ToonPoseAdjust::Bones, adjust_bones, BoneModifier)를 준다.
 //!   - 부품을 따로 숨기거나 칠하는 모형은 read_glb_node_arrays 로 노드마다 따로 읽는다. (노드 extras 와 비치는 정도를 함께)
 //!   - 한 덩이로 읽은 뼈대 모형의 노드 extras 와 부품의 자리, 따르는 본은 read_glb_node_infos 로 따로 읽는다.
@@ -25,6 +28,7 @@ use serde_json::Value;
 use crate::base::matrix4::Matrix4;
 use crate::base::quaternion::Quaternion;
 use crate::base::trigonometry::hypot_list;
+use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays};
 
 /// GLB 의 머리와 덩어리 종류.
@@ -55,6 +59,8 @@ const UNSUPPORTED_EXTENSION_MESSAGES: [(&str, &str); 2] = [
 /// - part_widths: 부품(노드 이름)마다 따로 준 굵기. added_parts: ".outline" 짝이 없어도 껍데기를 지을 부품.
 /// - inner_parts: inner_width 가 0 보다 크면 그 굵기의 껍데기를 하나 더 지어 바깥선 껍데기 끝에 담고 그 자리를 inner_outline_ranges 로 돌려준다.
 ///   inner_parts 와 그 위에 얹힌 inner_over_parts 의 몸이 든 자리는 inner_body_ranges 로 돌려준다. (유리 같은 부위를 둘레의 가는 선과 함께 한 번 더 그릴 때)
+/// - outline_width_from_vertex_color (기본 false) 가 참이면 새로 짓는 껍데기(안쪽 껍데기도)의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (알파 0 은 선 없음, 1 은 width 그대로, COLOR_0 이 없거나 RGB 뿐이면 그대로)
+///   lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선 굵기와 같은 뜻이다. 짓기 때 곱하니 셰이더 비용이 없다. GLB 에 미리 그린 껍데기(재질 extras.outline)는 이미 부풀린 것이라 그대로 둔다.
 ///
 /// # 예제
 /// 부품 하나만 가늘게, 짝이 없는 부품에도 바깥선 껍데기 짓기
@@ -87,6 +93,8 @@ pub struct ToonOutlineOptions {
 	pub inner_over_parts: Vec<String>,
 	/// 안쪽 껍데기 굵기. (0 이면 짓지 않는다)
 	pub inner_width: f64,
+	/// 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱할지. (기본 false, 원본 outlineWidthFromVertexColor, COLOR_0 이 없거나 RGB 뿐이면 그대로)
+	pub outline_width_from_vertex_color: bool,
 }
 
 //==============================================================================
@@ -538,7 +546,8 @@ fn check_required_extensions(json: &Value) -> Result<(), String> {
 /// 접근자 하나를 수 목록으로 읽기. (촘촘한 것과 byteStride 로 띄운 것, 정수는 담긴 값 그대로)
 /// - 바이너리 덩어리(buffers[0]) 밖의 버퍼를 가리키면 Err. (EXT_meshopt_compression 의 fallback 버퍼도 여기 든다)
 /// - 읽을 바이트가 바이너리 덩어리 밖에 걸치면 Err. (0 으로 채우거나 짧게 읽지 않는다, 원본 SkinnedModel 의 접근자 읽기처럼)
-/// - bufferView 가 없으면 glTF 명세대로 0 으로 채운 count 개다. (원본 SkinnedModel 의 접근자 읽기와 같다, sparse 는 읽지 않는다)
+/// - bufferView 가 없으면 glTF 명세대로 0 으로 채운 count 개다. (원본 SkinnedModel 의 접근자 읽기와 같다)
+/// - 희소(sparse) 값은 그 위에 덮는다. (apply_sparse_accessor)
 //==============================================================================
 fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, String> {
 	let accessor = &chunks.json["accessors"][accessor_index];
@@ -577,7 +586,7 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 			buffer_view_index as usize
 		}
 		None => {
-			return Ok(vec![0.0; count * component_count]);
+			return apply_sparse_accessor(chunks, accessor, vec![0.0; count * component_count]);
 		}
 	};
 	let buffer_view = &chunks.json["bufferViews"][buffer_view_index];
@@ -599,28 +608,110 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 	for element_index in 0..count {
 		for component_index in 0..component_count {
 			let offset = element_offset + element_index * stride + component_index * component_size;
-			let bytes = &chunks.binary[offset..offset + component_size];
-			let value = match component_type {
-				5120 => {
-					bytes[0] as i8 as f64
-				}
-				5121 => {
-					bytes[0] as f64
-				}
-				5122 => {
-					i16::from_le_bytes([bytes[0], bytes[1]]) as f64
-				}
-				5123 => {
-					u16::from_le_bytes([bytes[0], bytes[1]]) as f64
-				}
-				5125 => {
-					u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-				}
-				_ => {
-					f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
-				}
-			};
-			values.push(value);
+			values.push(read_component_value(&chunks.binary[offset..offset + component_size], component_type));
+		}
+	}
+	apply_sparse_accessor(chunks, accessor, values)
+}
+
+//==============================================================================
+/// 수 종류 하나의 바이트를 수로 읽기. (glTF componentType, 리틀 엔디언, 정수는 담긴 값 그대로)
+//==============================================================================
+fn read_component_value(bytes: &[u8], component_type: u64) -> f64 {
+	match component_type {
+		5120 => {
+			bytes[0] as i8 as f64
+		}
+		5121 => {
+			bytes[0] as f64
+		}
+		5122 => {
+			i16::from_le_bytes([bytes[0], bytes[1]]) as f64
+		}
+		5123 => {
+			u16::from_le_bytes([bytes[0], bytes[1]]) as f64
+		}
+		5125 => {
+			u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+		}
+		_ => {
+			f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64
+		}
+	}
+}
+
+//==============================================================================
+/// 수 종류 하나의 바이트 수. (5120, 5121 은 1, 5122, 5123 은 2, 나머지는 4)
+//==============================================================================
+fn read_component_size(component_type: u64) -> usize {
+	match component_type {
+		5120 | 5121 => {
+			1
+		}
+		5122 | 5123 => {
+			2
+		}
+		_ => {
+			4
+		}
+	}
+}
+
+//==============================================================================
+/// 희소(sparse) 접근자의 값 덮기. (glTF 2.0 명세 accessor.sparse, 번호 목록의 요소만 값으로 바꾼다, 모프 타깃 델타에 흔히 쓰인다, 엔진 SkinnedModel 의 read_accessor_array 와 같은 셈)
+/// - 희소가 없거나 count 가 0 이면 받은 값 그대로다. 번호가 접근자 count 이상인 요소는 건너뛴다.
+/// - 바이너리 덩어리(buffers[0]) 밖의 버퍼를 가리키거나 읽을 바이트가 바이너리 덩어리 밖에 걸치면 Err.
+//==============================================================================
+fn apply_sparse_accessor(chunks: &GlbChunks, accessor: &Value, mut values: Vec<f64>) -> Result<Vec<f64>, String> {
+	let sparse = &accessor["sparse"];
+	let sparse_count = sparse["count"].as_u64().unwrap_or(0) as usize;
+	if !sparse.is_object() || sparse_count == 0 {
+		return Ok(values);
+	}
+	let component_count = match accessor["type"].as_str().unwrap_or("SCALAR") {
+		"VEC2" => {
+			2
+		}
+		"VEC3" => {
+			3
+		}
+		"VEC4" => {
+			4
+		}
+		"MAT4" => {
+			16
+		}
+		_ => {
+			1
+		}
+	};
+	let count = accessor["count"].as_u64().unwrap_or(0) as usize;
+	let value_component_type = accessor["componentType"].as_u64().unwrap_or(FLOAT_COMPONENT_TYPE);
+	let index_component_type = sparse["indices"]["componentType"].as_u64().unwrap_or(5125);
+	let value_component_size = read_component_size(value_component_type);
+	let index_component_size = read_component_size(index_component_type);
+	let read_view = |view: &Value, byte_length: usize| -> Result<&[u8], String> {
+		let buffer_view = &chunks.json["bufferViews"][view["bufferView"].as_u64().unwrap_or(0) as usize];
+		let buffer_index = buffer_view["buffer"].as_u64().unwrap_or(0);
+		if buffer_index != 0 {
+			return Err(format!("GLB 의 바깥 버퍼(buffers[{}])는 읽지 못합니다. (희소 접근자)", buffer_index));
+		}
+		let start = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize + view["byteOffset"].as_u64().unwrap_or(0) as usize;
+		if start + byte_length > chunks.binary.len() {
+			return Err(format!("GLB 희소 접근자가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", start, start + byte_length, chunks.binary.len()));
+		}
+		Ok(&chunks.binary[start..start + byte_length])
+	};
+	let index_bytes = read_view(&sparse["indices"], sparse_count * index_component_size)?;
+	let value_bytes = read_view(&sparse["values"], sparse_count * component_count * value_component_size)?;
+	for sparse_index in 0..sparse_count {
+		let element_index = read_component_value(&index_bytes[sparse_index * index_component_size..(sparse_index + 1) * index_component_size], index_component_type) as usize;
+		if element_index >= count {
+			continue;
+		}
+		for component_index in 0..component_count {
+			let value_offset = (sparse_index * component_count + component_index) * value_component_size;
+			values[element_index * component_count + component_index] = read_component_value(&value_bytes[value_offset..value_offset + value_component_size], value_component_type);
 		}
 	}
 	Ok(values)
@@ -756,6 +847,68 @@ fn create_flat_normals(positions: &[f64], indices: &[u32], joints: Option<Vec<f6
 }
 
 //==============================================================================
+/// 프리미티브의 모프 타깃 읽기. (glTF 2.0 명세 primitive.targets 의 POSITION, NORMAL 델타, 이름은 mesh.extras.targetNames, 없으면 target 차례)
+/// - 타깃 차례를 glTF 그대로 둔다. (POSITION 이 없는 타깃은 위치 델타 0, mesh.weights 의 차례와 맞는다)
+/// - flat_indices 를 주면 평평한 노멀로 푼 몸이라 델타도 그 번호로 풀고 노멀 델타는 버린다. (평평한 노멀은 삼각형에서 셈한 것이라 노멀 델타가 맞지 않는다)
+/// - 돌려주는 것은 타깃마다 MorphTarget 이다. (타깃이 없으면 빈 목록) 바이너리 덩어리 밖을 읽는 접근자가 있으면 Err.
+//==============================================================================
+fn read_morph_targets(chunks: &GlbChunks, node: &Value, primitive: &Value, flat_indices: Option<&[u32]>) -> Result<Vec<MorphTarget>, String> {
+	let Some(primitive_targets) = primitive["targets"].as_array() else {
+		return Ok(Vec::new());
+	};
+	if primitive_targets.is_empty() {
+		return Ok(Vec::new());
+	}
+	let mesh = &chunks.json["meshes"][node["mesh"].as_u64().unwrap_or(0) as usize];
+	let target_names = mesh["extras"]["targetNames"].as_array();
+	let vertex_count = chunks.json["accessors"][primitive["attributes"]["POSITION"].as_u64().unwrap_or(0) as usize]["count"].as_u64().unwrap_or(0) as usize;
+	let mut morph_targets = Vec::with_capacity(primitive_targets.len());
+	for (target_index, target) in primitive_targets.iter().enumerate() {
+		let mut position_deltas = match target["POSITION"].as_u64() {
+			Some(position_accessor) => {
+				read_float_accessor(chunks, position_accessor as usize, false)?
+			}
+			None => {
+				vec![0.0; vertex_count * 3]
+			}
+		};
+		let mut normal_deltas = match (target["NORMAL"].as_u64(), flat_indices) {
+			(Some(normal_accessor), None) => {
+				Some(read_float_accessor(chunks, normal_accessor as usize, false)?)
+			}
+			_ => {
+				None
+			}
+		};
+		if let Some(flat_indices) = flat_indices {
+			position_deltas = unweld_attribute(&position_deltas, flat_indices, 3);
+			normal_deltas = None;
+		}
+		let name = match target_names.and_then(|target_names| target_names.get(target_index)).and_then(|target_name| target_name.as_str()) {
+			Some(target_name) => {
+				String::from(target_name)
+			}
+			None => {
+				format!("target{}", target_index)
+			}
+		};
+		morph_targets.push(MorphTarget { name, position_deltas, normal_deltas });
+	}
+	Ok(morph_targets)
+}
+
+//==============================================================================
+/// 노드의 모프 기본 가중치. (glTF 2.0 명세: node.weights 가 있으면 그것, 없으면 mesh.weights, 둘 다 없으면 None 이라 모두 0)
+//==============================================================================
+fn read_morph_default_weights(chunks: &GlbChunks, node: &Value) -> Option<Vec<f64>> {
+	let read_weights = |weights: &Value| weights.as_array().map(|weights| weights.iter().map(|weight| weight.as_f64().unwrap_or(0.0)).collect());
+	if node["weights"].is_array() {
+		return read_weights(&node["weights"]);
+	}
+	read_weights(&chunks.json["meshes"][node["mesh"].as_u64().unwrap_or(0) as usize]["weights"])
+}
+
+//==============================================================================
 /// 꼭짓점 번호 읽기. (번호 접근자가 없으면 0 부터 차례로)
 //==============================================================================
 fn read_indices(chunks: &GlbChunks, primitive: &Value, point_count: usize) -> Result<Vec<u32>, String> {
@@ -853,7 +1006,12 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 	let material = read_material(chunks, primitive);
 	if material["extras"]["outline"].as_bool() == Some(true) {
 		if !is_outline_rebuilt {
+			let first_outline_vertex = builder.get_outline_vertex_count();
 			builder.add_outline_triangles(&positions, &indices, part_matrix, joints.as_deref(), weights.as_deref());
+			let outline_morph_targets = read_morph_targets(chunks, node, primitive, None)?;
+			if !outline_morph_targets.is_empty() {
+				builder.add_outline_morph_targets(first_outline_vertex, &outline_morph_targets, part_matrix)?;
+			}
 		}
 		return Ok(());
 	}
@@ -885,6 +1043,7 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 	};
 	let uvs = apply_texture_transform(source_uvs, transformed_texture_info, 0.0);
 	let uvs1 = apply_texture_transform(source_uvs1, transformed_texture_info, 1.0);
+	let source_indices = if normals.is_none() { Some(indices.clone()) } else { None };
 	// 노멀이 없으면 명세대로 평평한 노멀을 짓는다. (꼭짓점을 삼각형마다 따로 푼다)
 	let (positions, normals, indices, joints, weights, uvs, uvs1) = match normals {
 		Some(normals) => {
@@ -914,7 +1073,13 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 	}
 	let is_unlit = material["extras"]["basic"].as_bool() == Some(true);
 	let index_start = builder.get_index_count();
+	let first_vertex = builder.get_vertex_count();
 	builder.add_triangles_with_uvs(&positions, &normals, &indices, part_matrix, color, glow, is_unlit, joints.as_deref(), weights.as_deref(), uvs.as_deref(), uvs1.as_deref());
+	// 모프 타깃. (몸 꼭짓점과 같은 차례, 평평한 노멀로 풀었으면 델타도 같이 푼다)
+	let morph_targets = read_morph_targets(chunks, node, primitive, source_indices.as_deref())?;
+	if !morph_targets.is_empty() {
+		builder.add_morph_targets(first_vertex, &morph_targets, part_matrix, read_morph_default_weights(chunks, node).as_deref())?;
+	}
 	builder.add_material_range(ToonMaterialRange {
 		name: String::from(material["name"].as_str().unwrap_or("")),
 		material_index: primitive["material"].as_u64().map(|material_index| material_index as usize),
@@ -1108,14 +1273,18 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 //==============================================================================
 /// 노드의 몸으로 바깥선 껍데기 짓기. (색마다 나뉜 프리미티브를 이어 붙여 한 번에 넘긴다, 바깥선 재질은 빼고 노멀이 없는 것은 평평한 노멀로)
 /// - outline_width 는 모형 좌표의 굵기다. 정수 위치 뼈대 메시는 read_skin_bind_scale 로 나눠 메시 좌표로 바꾼다.
+/// - is_width_from_vertex_color 면 꼭짓점마다 COLOR_0 의 알파를 굵기 배로 넘긴다. (VEC3 이거나 COLOR_0 이 없는 프리미티브의 꼭짓점은 1, 정수 색은 glTF 명세대로 정규화로 읽음)
 //==============================================================================
-fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64) -> Result<(), String> {
+fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64, is_width_from_vertex_color: bool) -> Result<(), String> {
 	let mut positions = Vec::new();
 	let mut normals = Vec::new();
 	let mut indices = Vec::new();
+	let mut width_scales = Vec::new();
 	let is_skinned = !node["skin"].is_null();
 	let mut joints = Vec::new();
 	let mut weights = Vec::new();
+	// 타깃 차례마다 이름과 위치 델타. (껍데기 꼭짓점 차례로 이어 붙임)
+	let mut morph_target_lists: Vec<MorphTarget> = Vec::new();
 	let mut has_integer_positions = false;
 	let mesh_index = node["mesh"].as_u64().unwrap_or(0) as usize;
 	let primitives = chunks.json["meshes"][mesh_index]["primitives"].as_array().cloned().unwrap_or_default();
@@ -1145,7 +1314,12 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		let primitive_indices = read_indices(chunks, primitive, primitive_positions.len() / 3)?;
 		let primitive_joints = if is_skinned { Some(read_accessor(chunks, attributes["JOINTS_0"].as_u64().unwrap_or(0) as usize)?) } else { None };
 		let primitive_weights = if is_skinned { Some(read_weight_accessor(chunks, attributes["WEIGHTS_0"].as_u64().unwrap_or(0) as usize)?) } else { None };
+		let mut primitive_width_scales = if is_width_from_vertex_color { Some(read_vertex_color_alphas(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), primitive_positions.len() / 3)?) } else { None };
+		let primitive_morph_targets = read_morph_targets(chunks, node, primitive, if primitive_normals.is_none() { Some(primitive_indices.as_slice()) } else { None })?;
 		// 노멀이 없으면 몸과 같이 평평한 노멀로 짓는다. (껍데기는 같은 자리 점을 함께 밀어 이어진다)
+		if primitive_normals.is_none() {
+			primitive_width_scales = primitive_width_scales.map(|alphas| unweld_attribute(&alphas, &primitive_indices, 1));
+		}
 		let (primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, _, _) = match primitive_normals {
 			Some(primitive_normals) => {
 				(primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, None, None)
@@ -1156,6 +1330,25 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		};
 		positions.extend_from_slice(&primitive_positions);
 		normals.extend_from_slice(&primitive_normals);
+		// 모프 타깃도 같은 차례로 잇는다. (타깃이 모자란 프리미티브는 0)
+		let morph_target_count = morph_target_lists.len().max(primitive_morph_targets.len());
+		for target_index in 0..morph_target_count {
+			if target_index >= morph_target_lists.len() {
+				morph_target_lists.push(MorphTarget { name: primitive_morph_targets[target_index].name.clone(), position_deltas: vec![0.0; start_index as usize * 3], normal_deltas: None });
+			}
+			let delta_list = &mut morph_target_lists[target_index].position_deltas;
+			match primitive_morph_targets.get(target_index) {
+				Some(primitive_morph_target) => {
+					delta_list.extend((0..primitive_positions.len()).map(|value_index| primitive_morph_target.position_deltas.get(value_index).copied().unwrap_or(0.0)));
+				}
+				None => {
+					delta_list.resize(delta_list.len() + primitive_positions.len(), 0.0);
+				}
+			}
+		}
+		if let Some(primitive_width_scales) = primitive_width_scales {
+			width_scales.extend(primitive_width_scales);
+		}
 		indices.extend(primitive_indices.iter().map(|index| start_index + index));
 		if let (Some(primitive_joints), Some(primitive_weights)) = (primitive_joints, primitive_weights) {
 			joints.extend(primitive_joints);
@@ -1167,15 +1360,42 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	}
 	let identity_matrix = Matrix4::default();
 	let part_matrix = if is_skinned { &identity_matrix } else { matrix };
+	let width_scales = if is_width_from_vertex_color { Some(width_scales.as_slice()) } else { None };
+	let first_outline_vertex = builder.get_outline_vertex_count();
 	if is_skinned {
 		// 정수 위치 뼈대 메시는 메시 좌표가 양자화 칸이라, 굵기를 쉬는 자세의 모형 좌표로 맞춘다. (실수 위치는 메시 좌표 그대로)
 		let shell_width = if has_integer_positions { outline_width / read_skin_bind_scale(chunks, &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize])? } else { outline_width };
-		builder.add_triangle_shell(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights));
+		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales);
 	}
 	else {
-		builder.add_triangle_shell(&positions, &normals, &indices, part_matrix, outline_width, None, None);
+		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, outline_width, None, None, width_scales);
+	}
+	if !morph_target_lists.is_empty() {
+		builder.add_outline_morph_targets(first_outline_vertex, &morph_target_lists, part_matrix)?;
 	}
 	Ok(())
+}
+
+//==============================================================================
+/// 꼭짓점 색 COLOR_0 의 알파. (꼭짓점마다 하나, VEC3 이거나 COLOR_0 이 없으면 모두 1, 정수 색은 glTF 명세대로 늘 정규화로 읽음, 원본 readVertexColorAlphas)
+/// - 알파는 32비트 실수로 둔다. (원본의 Float32Array 와 같은 값)
+//==============================================================================
+fn read_vertex_color_alphas(chunks: &GlbChunks, accessor_index: Option<usize>, vertex_count: usize) -> Result<Vec<f64>, String> {
+	let mut alphas = vec![1.0; vertex_count];
+	let Some(accessor_index) = accessor_index else {
+		return Ok(alphas);
+	};
+	if chunks.json["accessors"][accessor_index]["type"].as_str() != Some("VEC4") {
+		return Ok(alphas);
+	}
+	let colors = read_float_accessor(chunks, accessor_index, true)?;
+	for (vertex_index, alpha) in alphas.iter_mut().enumerate() {
+		if vertex_index * 4 + 3 >= colors.len() {
+			break;
+		}
+		*alpha = (colors[vertex_index * 4 + 3] as f32) as f64;
+	}
+	Ok(alphas)
 }
 
 //==============================================================================
@@ -1365,7 +1585,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 			return Ok(());
 		}
 		if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, options) {
-			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width)?;
+			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color)?;
 		}
 		let node_name = read_node_name(part_node);
 		if options.inner_parts.contains(&node_name) {
@@ -1382,7 +1602,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 	if options.inner_width > 0.0 {
 		for (inner_node, inner_matrix) in inner_nodes.iter() {
 			let inner_start = builder.get_outline_index_count();
-			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width)?;
+			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width, options.outline_width_from_vertex_color)?;
 			let inner_count = builder.get_outline_index_count() - inner_start;
 			if inner_count > 0 {
 				inner_outline_ranges.push((inner_start, inner_count));
@@ -1403,7 +1623,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 ///
 /// # 인자
 /// - `bytes`: GLB 파일 전체.
-/// - `outline_options`: read_glb_arrays 와 같음.
+/// - `outline_options`: read_glb_arrays 와 같음. (outline_width_from_vertex_color 도 같다)
 /// - `color_space`: read_glb_arrays 와 같음. (None 이면 엔진의 색 공간)
 ///
 /// # 돌려줌
@@ -1435,7 +1655,7 @@ pub fn read_glb_node_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOp
 		}
 		if let Some(outline_options) = outline_options {
 			if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, outline_options) {
-				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width)?;
+				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color)?;
 			}
 		}
 		Ok(())
@@ -1878,14 +2098,20 @@ pub fn write_skin_pose(skeleton: &ToonSkeleton, animation_name: &str, time: f64,
 mod pose_adjust_tests {
 	use super::*;
 
-	/// 원본 예제 자산 자리. (fox.glb, 저장소 옆의 vanilla.js)
-	const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+	//==============================================================================
+	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
+	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	//==============================================================================
+	fn example_asset_directory() -> std::path::PathBuf {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+	}
 
 	//==============================================================================
 	/// fox.glb 의 뼈대. (없으면 None)
 	//==============================================================================
 	fn read_fox_skeleton() -> Option<ToonSkeleton> {
-		let glb_bytes = match std::fs::read(std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("fox.glb")) {
+		let glb_bytes = match std::fs::read(example_asset_directory().join("fox.glb")) {
 			Ok(glb_bytes) => {
 				glb_bytes
 			}

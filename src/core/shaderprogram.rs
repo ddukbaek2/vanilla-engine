@@ -68,6 +68,8 @@ pub struct ShaderProgram {
 #[cfg(test)]
 thread_local! {
 	pub(crate) static BUILT_PROGRAM_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+	/// 시험이 지은 프로그램의 (정점, 조각) 소스 글. (렌더러가 짓는 소스가 read_variant_program_sources 와 같은지 보는 시험)
+	pub(crate) static BUILT_SOURCE_LOG: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// 링크가 끝났는지 묻는 값. (KHR_parallel_shader_compile 의 COMPLETION_STATUS_KHR)
@@ -103,7 +105,10 @@ impl ShaderProgram {
 	//==============================================================================
 	pub fn create_with_attribute_locations(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
 		#[cfg(test)]
-		BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+		{
+			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
+		}
 		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
 		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
 		unsafe {
@@ -201,7 +206,10 @@ impl ShaderProgram {
 	//==============================================================================
 	pub fn create_deferred(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
 		#[cfg(test)]
-		BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+		{
+			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
+		}
 		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
 		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
 		unsafe {
@@ -402,6 +410,107 @@ impl ShaderProgram {
 	pub fn get_program(&self) -> crate::core::graphic::GlProgram {
 		self.program
 	}
+
+	//==============================================================================
+	/// 지우기. (원본 destroy, 쓰는 중인 프로그램이면 먼저 풀고, 맡긴 짓기가 남았으면 그 셰이더도 지운다)
+	/// - GL 은 쓰는 중인 프로그램을 지워도 다른 프로그램을 쓰게 할 때까지 쓰는 프로그램(CURRENT_PROGRAM)으로 남겨 두고,
+	///   다른 프로그램을 쓴 뒤 그 이름을 다시 쓰게 하면 오류다. (OpenGL ES 3.0 과 데스크탑 GL 명세 DeleteProgram 의 늦춘 지우기, 데스크탑은 이름이 사라져 INVALID_VALUE, WebGL 2.0 은 지운 객체를 쓰면 INVALID_OPERATION)
+	///   그래서 그리기 앞에 쓰는 프로그램을 적어 두었다 뒤에 되돌리는 쪽(ToonRenderer, ToonScreenOutline, ToonVfx)이 다음 프레임에 지운 프로그램을 다시 건다.
+	///   지우기 앞에 use_program(None) 으로 풀어 둔다. (bgfx 의 ProgramGL::destroy 와 같은 꼴, 상태 캐시도 None 을 기억한다)
+	/// - 쓰는 프로그램은 상태 캐시가 있으면 GL 에 묻지 않고 읽는다.
+	///
+	/// # 인자
+	/// - `gl`: 프로그램을 만든 GL 컨텍스트.
+	///
+	/// # 예제
+	/// 쓰던 프로그램을 지운 뒤에도 쓰는 프로그램이 지운 것으로 남지 않는다
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, ShaderProgram};
+	///
+	/// const VERTEX_SHADER_SOURCE: &str = "#version 300 es\nvoid main() {\n\tgl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+	/// const FRAGMENT_SHADER_SOURCE: &str = "#version 300 es\nprecision highp float;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = vec4(1.0);\n}\n";
+	///
+	/// fn destroy_program_in_use(graphic: &Graphic) -> Result<(), String> {
+	/// 	let gl = graphic.get_gl();
+	/// 	let shader_program = ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE)?;
+	/// 	shader_program.use_program(gl);
+	/// 	shader_program.destroy(gl);
+	/// 	let current_program = unsafe { gl.get_parameter_program(glow::CURRENT_PROGRAM) };
+	/// 	println!("{}", current_program.is_none());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn destroy(&self, gl: &GlContext) {
+		let program = self.program;
+		let current_program = crate::core::graphic::read_program_binding(gl);
+		unsafe {
+			if current_program == Some(program) {
+				crate::core::glstatecache::use_program(gl, None);
+			}
+			if let Some((vertex_shader, fragment_shader)) = self.pending_shader_list.borrow_mut().take() {
+				gl.delete_shader(vertex_shader);
+				gl.delete_shader(fragment_shader);
+			}
+			// 웹: 병렬 컴파일 중(링크 결과를 브라우저가 아직 못 받음)이면 GL 의 지우기는 끝난 뒤로 미룬다. (원본 deleteProgramAfterLink)
+			#[cfg(target_arch = "wasm32")]
+			if !is_link_settled(gl, program) {
+				DEFERRED_DELETION_LIST.with(|list| list.borrow_mut().push(program));
+				return;
+			}
+			crate::core::glstatecache::delete_program(gl, program);
+		}
+	}
+}
+
+// 링크가 끝났다는 것을 아직 모르는 채 지우기를 미룬 프로그램. (웹만, delete_settled_programs 가 프레임마다 끝난 것부터 지운다)
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+	static DEFERRED_DELETION_LIST: RefCell<Vec<crate::core::graphic::GlProgram>> = const { RefCell::new(Vec::new()) };
+}
+
+//==============================================================================
+/// 링크 결과를 브라우저가 받았는지. (원본 isLinkSettled, 확장이 없거나 컨텍스트를 잃었으면 true, 물을 뿐 주 스레드를 막지 않는다)
+/// - 크롬은 KHR_parallel_shader_compile 을 켠 컨텍스트에서 링크마다 GPU 프로세스에 링크가 끝났는지 묻는 쿼리를 걸고 끝날 때까지 다시 묻는다.
+///   크롬 158 은 그 사이 프로그램이 지워지면 지운 프로그램의 링크 결과를 읽어 GL_INVALID_VALUE 를 남기고 다음 getError 가 그것을 돌려준다. (원본 03178f7)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn is_link_settled(gl: &GlContext, program: crate::core::graphic::GlProgram) -> bool {
+	if gl.is_context_lost() || !ShaderProgram::is_parallel_compile_supported(gl) {
+		return true;
+	}
+	unsafe { gl.get_program_parameter_i32(program, COMPLETION_STATUS) != 0 }
+}
+
+//==============================================================================
+/// 미룬 프로그램 가운데 링크 결과를 받은 것 지우기. (프레임마다 부른다, 원본 deleteSettledPrograms, 컨텍스트를 잃었으면 다 지운다)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn delete_settled_programs(gl: &GlContext) {
+	DEFERRED_DELETION_LIST.with(|list| {
+		let mut list = list.borrow_mut();
+		if list.is_empty() {
+			return;
+		}
+		list.retain(|&program| {
+			if is_link_settled(gl, program) {
+				unsafe {
+					crate::core::glstatecache::delete_program(gl, program);
+				}
+				false
+			}
+			else {
+				true
+			}
+		});
+	});
+}
+
+//==============================================================================
+/// 데스크탑은 미루는 일이 없다. (OpenGL 에는 그 크롬 GPU 프로세스 쿼리가 없다)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn delete_settled_programs(_gl: &GlContext) {
 }
 
 //==============================================================================

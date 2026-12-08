@@ -159,8 +159,8 @@ impl FullscreenPass {
 	/// - `gl`: 패스를 만든 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
+		self.shader_program.destroy(gl);
 		unsafe {
-			crate::core::glstatecache::delete_program(gl, self.shader_program.get_program());
 			crate::core::glstatecache::delete_vertex_array(gl, self.vertex_array);
 		}
 	}

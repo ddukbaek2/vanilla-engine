@@ -31,10 +31,11 @@ pub const MORPH_TEXTURE_UNIT: u32 = 15;
 
 /// 모프 타깃 GLSL 본문. (버텍스 셰이더 삽입, 실수 텍스처의 위치/노멀 델타를 가중 합산, 배열 크기는 MORPH_TARGET_MAXIMUM)
 /// - 텍셀 인덱스 = gl_VertexID, 타깃 블록 = [위치 행들][노멀 행들] 순서.
+/// - 샘플러는 highp 로 적는다. (정점 셰이더의 sampler2D 기본 정밀도는 lowp 라 읽은 델타가 lowp 로 잡혀 모바일 GPU 에서 뭉개질 수 있다, 툰 TOON_MORPH_GLSL 과 같다)
 macro_rules! morphGlslSource {
 	() => {
 		"
-uniform sampler2D morphTexture;
+uniform highp sampler2D morphTexture;
 uniform int morphTargetCount;
 uniform int morphRowsPerTarget;
 uniform int morphTextureWidth;

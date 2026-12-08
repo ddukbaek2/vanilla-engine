@@ -2,12 +2,13 @@
 //! 플랫폼 층.
 //! - 창(또는 캔버스), GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기를 맡는다.
 //! - 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.
-//!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
+//!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
 //!   write_clipboard_text / read_clipboard_text(시스템 클립보드)
 //!   read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)
 //!   read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)
 //!   save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)
 //! - 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)
+//!   is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)
 //! - 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.
 //! - 데스크탑만 desktop::read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽는다)
 //! - 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)
@@ -20,7 +21,7 @@ pub mod document;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
-pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_title, write_clipboard_text, PlatformWindow};
+pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::prepare_graphic;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,7 +30,7 @@ pub use desktop::{read_canvas_client_position, read_client_native_size, read_pag
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
-pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_title, write_clipboard_text, PlatformWindow};
+pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(target_arch = "wasm32")]
 pub use web::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,12 +40,16 @@ pub use web::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_gl_binding_present;
 #[cfg(target_arch = "wasm32")]
+pub(crate) use web::is_gl_indexed_binding_present;
+#[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_default_framebuffer_antialiased;
 #[cfg(target_os = "macos")]
 pub use desktop::gamepadhaptics::{release_disconnected_gamepad_haptics, vibrate_gamepads};
 // 최대 FPS 제한의 프레임 세기. (웹이 쓴다, 원본 engine.js 의 프레임 세기)
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod framelimiter;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod responsecheck;
 // 다시 들어와도 안전한 사건 보내기. (웹 리스너가 쓴다, 프레임 안에서 온 사건은 쌓았다가 프레임 끝에 처리한다)
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod eventqueue;
@@ -101,7 +106,6 @@ pub struct LocalTime {
 //==============================================================================
 /// 에포크 초를 달력으로. (협정 세계시 기준, 윈도우 현지 시각 바꾸기와 시험이 쓴다. 1970-01-01 이 목요일)
 //==============================================================================
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn civil_from_epoch_seconds(epoch_seconds: i64) -> LocalTime {
 	let days = epoch_seconds.div_euclid(86400);
 	let seconds_of_day = epoch_seconds.rem_euclid(86400);

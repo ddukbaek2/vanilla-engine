@@ -66,8 +66,9 @@ use web_time::Instant;
 #[cfg(not(target_os = "windows"))]
 use web_time::SystemTime;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::window::CursorGrabMode;
 use crate::core::inputmanager::{InputDevice, MouseButton as EngineMouseButton};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorIcon, CustomCursor};
@@ -116,6 +117,315 @@ thread_local! {
 	static CUSTOM_CURSOR_TABLE: RefCell<HashMap<String, Option<CustomCursor>>> = RefCell::new(HashMap::new());
 	/// 아직 만들지 않은 그림 커서. (set_cursor 가 넣고, 이벤트 루프가 프레임 뒤에 만들어 건다)
 	static PENDING_CUSTOM_CURSOR: RefCell<Option<CursorValue>> = const { RefCell::new(None) };
+	/// 포인터 잠금 상태. (set_pointer_locked 가 걸고, 이벤트 루프가 이동량을 세고 포커스를 잃으면 푼다)
+	static POINTER_LOCK_STATE: RefCell<PointerLockState> = RefCell::new(PointerLockState::new());
+	/// 투명 커서. (가운데로 되돌리는 잠금에서 커서를 숨길 때 쓴다. winit 윈도우는 커서를 숨긴 채 가두면 창 가운데 1 픽셀에 묶어 움직임을 잃는다)
+	static TRANSPARENT_CURSOR: RefCell<Option<CustomCursor>> = const { RefCell::new(None) };
+}
+
+/// 가운데로 되돌리는 잠금에서 커서가 이만큼(창 크기의 백분율) 가장자리에 다가가면 가운데로 옮긴다. (크로미엄 render_widget_host_view_event_handler.cc 의 kMouseLockBorderPercentage)
+const POINTER_LOCK_BORDER_PERCENTAGE: f64 = 15.0;
+
+//==============================================================================
+/// 포인터 잠금을 거는 길. (운영체제마다 데스크탑 크롬과 같은 이동량이 나오는 길을 고른다)
+//==============================================================================
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PointerLockMode {
+	/// 잠기지 않음.
+	Unlocked,
+	/// 운영체제가 커서를 묶고 상대 이동량을 준다. (맥은 winit Locked 가 CGAssociateMouseAndMouseCursorPosition 으로 묶고 DeviceEvent::MouseMotion 이 NSEvent deltaX/deltaY, 웨이랜드는 잠금 포인터와 상대 포인터)
+	Relative,
+	/// 커서를 창 안에 가두고 가장자리에 다가가면 가운데로 되돌린다. (윈도우, X11. 크로미엄 aura 의 길이고 위치 차이로 이동량을 센다)
+	Recenter,
+}
+
+//==============================================================================
+/// 포인터 잠금 상태와 마우스 이동량 세기. (크로미엄과 같게: 이동량은 화면 좌표(논리 픽셀)를 정수로 자른 차이, blink mouse_event_manager.cc 의 UpdateMouseMovementXY)
+//==============================================================================
+struct PointerLockState {
+	/// 게임이 잠금을 바라는지. (창에 포커스가 없어 못 걸면 다음 누름이나 키 입력에서 다시 건다, 풀리면 false)
+	is_requested: bool,
+	/// 지금 건 길.
+	mode: PointerLockMode,
+	/// 커서를 보이기로 한 값. (잠긴 동안 set_cursor_visible, set_cursor 가 바꾼 것을 적어 두고 풀 때 되돌린다)
+	is_cursor_visible: bool,
+	/// 마지막으로 받은 커서 모양. (가운데로 되돌리는 잠금이 투명 커서로 바꾼 것을 풀 때 되돌린다)
+	last_cursor_value: Option<CursorValue>,
+	/// 마지막 커서 위치. (창 안 논리 좌표, 창을 벗어나면 None)
+	last_cursor_position: Option<(f64, f64)>,
+	/// 가운데로 옮긴 자리. (그 자리로 오는 이동은 이동량에 넣지 않는다, 크로미엄 synthetic_move_position_)
+	synthetic_move_position: Option<(f64, f64)>,
+	/// 잠글 때 커서 자리. (가운데로 되돌리는 잠금을 풀 때 커서를 되돌린다, 크로미엄 pointer_lock_restore_position_)
+	lock_start_position: Option<(f64, f64)>,
+	/// 상대 이동량을 더해 가는 가상 위치. (크로미엄 맥이 잠긴 동안 화면 위치를 movement 만큼 늘려 가는 것과 같다, 논리 좌표)
+	virtual_position: (f64, f64),
+	/// 잠글 때 커서를 가운데로 옮겼으면 첫 상대 이동을 버린다. (옮긴 거리가 섞여 오므로, 크로미엄 맥 _suppressNextLockedMouseMoveForRecenter)
+	is_next_relative_motion_suppressed: bool,
+}
+
+impl PointerLockState {
+	//==============================================================================
+	/// 생성. (잠기지 않고 커서는 보인다)
+	//==============================================================================
+	fn new() -> PointerLockState {
+		PointerLockState {
+			is_requested: false,
+			mode: PointerLockMode::Unlocked,
+			is_cursor_visible: true,
+			last_cursor_value: None,
+			last_cursor_position: None,
+			synthetic_move_position: None,
+			lock_start_position: None,
+			virtual_position: (0.0, 0.0),
+			is_next_relative_motion_suppressed: false,
+		}
+	}
+
+	//==============================================================================
+	/// 잠겨 있는지.
+	//==============================================================================
+	fn is_locked(&self) -> bool {
+		self.mode != PointerLockMode::Unlocked
+	}
+
+	//==============================================================================
+	/// 커서 이동(CursorMoved) 받기.
+	///
+	/// # 인자
+	/// - `position`: 창 안 논리 좌표.
+	/// - `window_size`: 창 안쪽 논리 크기.
+	/// - `tolerance`: 가운데로 옮긴 자리와 같다고 볼 거리. (논리 픽셀, 배율이 소수면 2, 아니면 반올림해 같은 0.5. 크로미엄 MatchesSynthesizedMovePosition)
+	///
+	/// # 돌려줌
+	/// (더할 이동량, 커서를 가운데로 옮겨야 하는지). 잠기지 않았으면 위치 차이, 가운데로 되돌리는 잠금이면 가운데로 옮긴 사건을 빼고 위치 차이, 상대 잠금이면 없음.
+	//==============================================================================
+	fn take_cursor_motion(&mut self, position: (f64, f64), window_size: (f64, f64), tolerance: f64) -> (Option<(f64, f64)>, bool) {
+		match self.mode {
+			PointerLockMode::Relative => {
+				self.last_cursor_position = Some(position);
+				(None, false)
+			}
+			PointerLockMode::Recenter => {
+				if let Some(synthetic_move_position) = self.synthetic_move_position {
+					if (position.0 - synthetic_move_position.0).abs() <= tolerance && (position.1 - synthetic_move_position.1).abs() <= tolerance {
+						self.synthetic_move_position = None;
+						self.last_cursor_position = Some(position);
+						return (None, false);
+					}
+				}
+				let movement = self.last_cursor_position.map(|last_cursor_position| compute_truncated_movement(last_cursor_position, position));
+				self.last_cursor_position = Some(position);
+				(movement, is_near_window_border(position, window_size))
+			}
+			PointerLockMode::Unlocked => {
+				let movement = self.last_cursor_position.map(|last_cursor_position| compute_truncated_movement(last_cursor_position, position));
+				self.last_cursor_position = Some(position);
+				(movement, false)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 상대 이동(DeviceEvent::MouseMotion) 받기. (상대 잠금일 때만 쓴다)
+	///
+	/// # 인자
+	/// - `delta`: 운영체제가 준 이동량. (맥은 NSEvent deltaX/deltaY 로 논리 포인트)
+	///
+	/// # 돌려줌
+	/// 더할 이동량. 상대 잠금이 아니거나 버릴 이동이면 None.
+	//==============================================================================
+	fn take_relative_motion(&mut self, delta: (f64, f64)) -> Option<(f64, f64)> {
+		if self.mode != PointerLockMode::Relative {
+			return None;
+		}
+		if self.is_next_relative_motion_suppressed {
+			self.is_next_relative_motion_suppressed = false;
+			return None;
+		}
+		let previous_position = self.virtual_position;
+		self.virtual_position = (previous_position.0 + delta.0, previous_position.1 + delta.1);
+		Some(compute_truncated_movement(previous_position, self.virtual_position))
+	}
+}
+
+//==============================================================================
+/// 정수로 자른 두 위치의 차이. (크로미엄 blink 는 movementX 를 saturated_cast<int>(지금) - saturated_cast<int>(앞) 으로 셈한다)
+//==============================================================================
+fn compute_truncated_movement(previous_position: (f64, f64), position: (f64, f64)) -> (f64, f64) {
+	(position.0.trunc() - previous_position.0.trunc(), position.1.trunc() - previous_position.1.trunc())
+}
+
+//==============================================================================
+/// 커서가 창 가장자리 띠(크기의 15 퍼센트) 안에 있는지. (크로미엄 ShouldMoveToCenter)
+//==============================================================================
+fn is_near_window_border(position: (f64, f64), window_size: (f64, f64)) -> bool {
+	let border_x = window_size.0 * POINTER_LOCK_BORDER_PERCENTAGE / 100.0;
+	let border_y = window_size.1 * POINTER_LOCK_BORDER_PERCENTAGE / 100.0;
+	position.0 < border_x || position.0 > window_size.0 - border_x || position.1 < border_y || position.1 > window_size.1 - border_y
+}
+
+//==============================================================================
+/// 창 안쪽 논리 크기.
+//==============================================================================
+fn read_window_logical_size(window: &Window) -> (f64, f64) {
+	let scale_factor = window.scale_factor();
+	let physical_size = window.inner_size();
+	(physical_size.width as f64 / scale_factor, physical_size.height as f64 / scale_factor)
+}
+
+//==============================================================================
+/// 커서를 창 가운데로 옮기기. (크로미엄 MoveCursorToCenter: 가운데는 창 크기의 정수 가운데)
+/// - 윈도우는 크로미엄처럼 옮긴 자리를 바로 마지막 위치로 삼고, 다른 운영체제는 그 자리로 오는 사건을 기다려 이동량에서 뺀다.
+//==============================================================================
+fn move_cursor_to_center(window: &Window) {
+	let window_size = read_window_logical_size(window);
+	let center_position = ((window_size.0 / 2.0).floor(), (window_size.1 / 2.0).floor());
+	if window.set_cursor_position(LogicalPosition::new(center_position.0, center_position.1)).is_err() {
+		return;
+	}
+	POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+		if cfg!(target_os = "windows") {
+			pointer_lock_state.last_cursor_position = Some(center_position);
+		}
+		else {
+			pointer_lock_state.synthetic_move_position = Some(center_position);
+		}
+	});
+}
+
+//==============================================================================
+/// 포인터 잠그기. (창에 포커스가 없으면 걸지 않는다. 맥과 웨이랜드는 상대 잠금, 윈도우와 X11 은 가두고 가운데로 되돌리는 잠금)
+///
+/// # 돌려줌
+/// 잠겼으면 true.
+//==============================================================================
+fn lock_pointer(window: &PlatformWindow) -> bool {
+	let (is_locked, last_cursor_position) = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let pointer_lock_state = pointer_lock_state.borrow();
+		(pointer_lock_state.is_locked(), pointer_lock_state.last_cursor_position)
+	});
+	if is_locked {
+		return true;
+	}
+	// 브라우저처럼 포커스가 없는 창은 잠그지 않는다. (맥의 잠금은 화면 전체 커서를 묶는다)
+	if !window.has_focus() {
+		return false;
+	}
+	let window_size = read_window_logical_size(window);
+	let is_cursor_inside = last_cursor_position.is_some_and(|position| position.0 >= 0.0 && position.1 >= 0.0 && position.0 < window_size.0 && position.1 < window_size.1);
+
+	// 운영체제가 커서를 묶는 상대 잠금. (윈도우는 winit Locked 가 날 마우스 이동량(가속 없음)만 줘서 크롬과 다르므로 쓰지 않는다)
+	if !cfg!(target_os = "windows") {
+		// 크로미엄 맥처럼 커서가 창 밖이면 먼저 가운데로 옮기고 첫 상대 이동을 버린다.
+		let center_position = ((window_size.0 / 2.0).floor(), (window_size.1 / 2.0).floor());
+		let is_warped = !is_cursor_inside && window.set_cursor_position(LogicalPosition::new(center_position.0, center_position.1)).is_ok();
+		if window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
+			window.set_cursor_visible(false);
+			POINTER_LOCK_STATE.with(|pointer_lock_state| {
+				let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+				pointer_lock_state.mode = PointerLockMode::Relative;
+				pointer_lock_state.virtual_position = last_cursor_position.filter(|_| is_cursor_inside).unwrap_or(center_position);
+				pointer_lock_state.is_next_relative_motion_suppressed = is_warped;
+				pointer_lock_state.lock_start_position = None;
+			});
+			return true;
+		}
+	}
+
+	// 가두고 가운데로 되돌리는 잠금. (투명 커서로 숨겨야 winit 윈도우가 창 안 전체에 가둔다, 투명 커서가 없으면 그냥 숨긴다)
+	let transparent_cursor = TRANSPARENT_CURSOR.with(|transparent_cursor| transparent_cursor.borrow().clone());
+	match transparent_cursor {
+		Some(transparent_cursor) => {
+			window.set_cursor(transparent_cursor);
+			window.set_cursor_visible(true);
+		}
+		None => {
+			window.set_cursor_visible(false);
+		}
+	}
+	let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+	POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+		pointer_lock_state.mode = PointerLockMode::Recenter;
+		pointer_lock_state.synthetic_move_position = None;
+		pointer_lock_state.lock_start_position = last_cursor_position.filter(|_| is_cursor_inside);
+	});
+	if !is_cursor_inside || last_cursor_position.is_some_and(|position| is_near_window_border(position, window_size)) {
+		move_cursor_to_center(window);
+	}
+	true
+}
+
+//==============================================================================
+/// 포인터 풀기. (묶음을 풀고 커서 모양과 보이기를 잠그기 전으로 되돌린다, 가운데로 되돌리던 잠금은 커서를 잠근 자리로 옮긴다)
+//==============================================================================
+fn unlock_pointer(window: &PlatformWindow) {
+	let (mode, lock_start_position, last_cursor_value, is_cursor_visible) = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+		let mode = pointer_lock_state.mode;
+		pointer_lock_state.mode = PointerLockMode::Unlocked;
+		pointer_lock_state.synthetic_move_position = None;
+		pointer_lock_state.is_next_relative_motion_suppressed = false;
+		(mode, pointer_lock_state.lock_start_position.take(), pointer_lock_state.last_cursor_value.clone(), pointer_lock_state.is_cursor_visible)
+	});
+	if mode == PointerLockMode::Unlocked {
+		return;
+	}
+	let _ = window.set_cursor_grab(CursorGrabMode::None);
+	// 잠긴 동안 걸지 않은 커서 모양을 건다. (가운데로 되돌리던 잠금은 투명 커서를 걷어 낸다)
+	match &last_cursor_value {
+		Some(cursor_value) => {
+			set_cursor(Some(window), cursor_value);
+		}
+		None => {
+			if mode == PointerLockMode::Recenter {
+				window.set_cursor(CursorIcon::Default);
+			}
+		}
+	}
+	if mode == PointerLockMode::Recenter {
+		if let Some(lock_start_position) = lock_start_position {
+			if window.set_cursor_position(LogicalPosition::new(lock_start_position.0, lock_start_position.1)).is_ok() {
+				POINTER_LOCK_STATE.with(|pointer_lock_state| {
+					pointer_lock_state.borrow_mut().last_cursor_position = Some(lock_start_position);
+				});
+			}
+		}
+	}
+	window.set_cursor_visible(is_cursor_visible);
+	POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		pointer_lock_state.borrow_mut().is_cursor_visible = is_cursor_visible;
+	});
+}
+
+//==============================================================================
+/// 포인터 잠금 설정. (원본 Engine.setPointerLocked, 창에 포커스가 없으면 바란 상태만 적고 다음 누름이나 키 입력에서 다시 건다)
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
+/// - `is_locked`: true 면 잠그고, false 면 푼다.
+///
+/// # 돌려줌
+/// 부른 뒤 실제로 잠겨 있으면 true.
+//==============================================================================
+pub fn set_pointer_locked(platform_window: Option<&PlatformWindow>, is_locked: bool) -> bool {
+	let window = match platform_window {
+		Some(window) => {
+			window
+		}
+		None => {
+			return false;
+		}
+	};
+	POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		pointer_lock_state.borrow_mut().is_requested = is_locked;
+	});
+	if is_locked {
+		return lock_pointer(window);
+	}
+	unlock_pointer(window);
+	false
 }
 
 //==============================================================================
@@ -400,6 +710,15 @@ fn create_graphic(gl_display: &glutin::display::Display, preserve_drawing_buffer
 /// - `is_visible`: 보이려면 true.
 //==============================================================================
 pub fn set_cursor_visible(platform_window: Option<&PlatformWindow>, is_visible: bool) {
+	// 포인터가 잠긴 동안은 숨긴 채 두고, 바란 값만 적어 풀 때 되돌린다.
+	let is_pointer_locked = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+		pointer_lock_state.is_cursor_visible = is_visible;
+		pointer_lock_state.is_locked()
+	});
+	if is_pointer_locked {
+		return;
+	}
 	if let Some(window) = platform_window {
 		window.set_cursor_visible(is_visible);
 	}
@@ -422,6 +741,16 @@ pub fn set_cursor(platform_window: Option<&PlatformWindow>, cursor_value: &Curso
 			return;
 		}
 	};
+	// 포인터가 잠긴 동안은 숨긴 채 두고, 받은 모양만 적어 풀 때 되돌린다.
+	let is_pointer_locked = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+		let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+		pointer_lock_state.last_cursor_value = Some(cursor_value.clone());
+		pointer_lock_state.is_cursor_visible = cursor_value.fallback_name != "none" || !cursor_value.image_url.is_empty();
+		pointer_lock_state.is_locked()
+	});
+	if is_pointer_locked {
+		return;
+	}
 	if !cursor_value.image_url.is_empty() {
 		let custom_cursor_key = create_custom_cursor_key(cursor_value, window.scale_factor());
 		let custom_cursor = CUSTOM_CURSOR_TABLE.with(|custom_cursor_table| custom_cursor_table.borrow().get(&custom_cursor_key).cloned());
@@ -1046,6 +1375,15 @@ impl DesktopApplication {
 			}
 		};
 		let window = window_state.window.clone();
+		// 포인터 잠금에 쓸 투명 커서. (가두고 가운데로 되돌리는 잠금만 쓴다, 맥은 상대 잠금이라 만들지 않는다)
+		if !cfg!(target_os = "macos") {
+			if let Ok(transparent_cursor_source) = CustomCursor::from_rgba(vec![0_u8; 16 * 16 * 4], 16, 16, 0, 0) {
+				let transparent_cursor = event_loop.create_custom_cursor(transparent_cursor_source);
+				TRANSPARENT_CURSOR.with(|cursor| {
+					*cursor.borrow_mut() = Some(transparent_cursor);
+				});
+			}
+		}
 		#[cfg(target_os = "windows")]
 		{
 			windowsplatform::install_power_broadcast_hook(&window);
@@ -1228,6 +1566,47 @@ impl DesktopApplication {
 	}
 
 	//==============================================================================
+	/// 거절된 포인터 잠금 다시 걸기. (게임이 바라는데 잠기지 않았으면 누름이나 키 입력 때 다시 걸고, 잠기면 엔진에 알린다)
+	//==============================================================================
+	fn retry_pointer_lock(&mut self) {
+		let is_retry_needed = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+			let pointer_lock_state = pointer_lock_state.borrow();
+			pointer_lock_state.is_requested && !pointer_lock_state.is_locked()
+		});
+		if !is_retry_needed {
+			return;
+		}
+		let window = match &self.window_state {
+			Some(window_state) => {
+				window_state.window.clone()
+			}
+			None => {
+				return;
+			}
+		};
+		let is_pointer_locked = lock_pointer(&window);
+		self.engine_runner.engine.update_pointer_locked(is_pointer_locked);
+	}
+
+	//==============================================================================
+	/// 잠근 포인터 풀기. (Esc 와 포커스 잃음, 바란 상태도 false 로 돌리고 엔진에 PointerUnlocked 로 알린다)
+	//==============================================================================
+	fn release_pointer_lock(&mut self) {
+		let is_pointer_locked = POINTER_LOCK_STATE.with(|pointer_lock_state| pointer_lock_state.borrow().is_locked());
+		if !is_pointer_locked {
+			return;
+		}
+		POINTER_LOCK_STATE.with(|pointer_lock_state| {
+			pointer_lock_state.borrow_mut().is_requested = false;
+		});
+		if let Some(window_state) = &self.window_state {
+			let window = window_state.window.clone();
+			unlock_pointer(&window);
+		}
+		self.engine_runner.engine.update_pointer_locked(false);
+	}
+
+	//==============================================================================
 	/// 손가락. (손가락마다 닿음, 움직임, 뗌을 적고, 첫 손가락은 마우스 왼쪽 단추처럼 터치로 넘긴다)
 	//==============================================================================
 	fn handle_touch(&mut self, touch: winit::event::Touch) {
@@ -1377,6 +1756,11 @@ impl DesktopApplication {
 		CUSTOM_CURSOR_TABLE.with(|custom_cursor_table| {
 			custom_cursor_table.borrow_mut().insert(custom_cursor_key, custom_cursor.clone());
 		});
+		// 포인터가 잠긴 동안은 걸지 않는다. (풀 때 set_cursor 가 만들어 둔 것을 건다)
+		let is_pointer_locked = POINTER_LOCK_STATE.with(|pointer_lock_state| pointer_lock_state.borrow().is_locked());
+		if is_pointer_locked {
+			return;
+		}
 		if let Some(custom_cursor) = custom_cursor {
 			window.set_cursor_visible(true);
 			window.set_cursor(custom_cursor);
@@ -1522,6 +1906,18 @@ impl ApplicationHandler for DesktopApplication {
 		if is_pointer_down {
 			self.engine_runner.engine.dispatch_page_event(PageEvent::PointerDown);
 		}
+		// 포인터 잠금: 잠긴 동안 Esc 는 크롬처럼 잠금을 풀고 게임에 넘기지 않는다. (크로미엄 ExclusiveAccessManager::HandleUserKeyEvent)
+		// 누름이나 Esc 가 아닌 키 입력이면 거절된 잠금을 다시 건다. (브라우저가 사용자 입력 안에서만 잠금을 받는 것과 같다)
+		let is_escape_pressed = matches!(&window_event, WindowEvent::KeyboardInput { event: winit::event::KeyEvent { physical_key: PhysicalKey::Code(winit::keyboard::KeyCode::Escape), state: ElementState::Pressed, .. }, .. });
+		if is_escape_pressed && POINTER_LOCK_STATE.with(|pointer_lock_state| pointer_lock_state.borrow().is_locked()) {
+			self.release_pointer_lock();
+			return;
+		}
+		let is_key_pressed = matches!(&window_event, WindowEvent::KeyboardInput { event: winit::event::KeyEvent { state: ElementState::Pressed, .. }, .. });
+		let is_mouse_pressed = matches!(&window_event, WindowEvent::MouseInput { state: ElementState::Pressed, .. });
+		if is_mouse_pressed || (is_key_pressed && !is_escape_pressed) {
+			self.retry_pointer_lock();
+		}
 		match window_event {
 			WindowEvent::CloseRequested => {
 				event_loop.exit();
@@ -1541,6 +1937,9 @@ impl ApplicationHandler for DesktopApplication {
 					let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
 					input_manager.clear();
 					input_manager.set_touch_released(true);
+					drop(input_manager);
+					// 브라우저처럼 포인터 잠금도 푼다. (포커스가 돌아와도 저절로 다시 잠그지 않는다)
+					self.release_pointer_lock();
 				}
 				let page_event = if is_focused {
 					PageEvent::Focused
@@ -1581,10 +1980,44 @@ impl ApplicationHandler for DesktopApplication {
 				self.text_input_state.handle_ime_event(ime, self.engine_runner.engine.get_input_manager_mut().get_text_input_mut());
 			}
 			WindowEvent::CursorMoved { position, .. } => {
-				self.update_input_position(position.x, position.y);
+				// 마우스 상대 이동량. (크롬처럼 논리 좌표를 정수로 자른 차이, 가운데로 되돌리는 잠금이면 가운데로 옮긴 사건은 빼고 가장자리에 다가가면 다시 옮긴다)
+				let window = self.window_state.as_ref().map(|window_state| window_state.window.clone());
+				let window_size = window.as_ref().map(|window| read_window_logical_size(window)).unwrap_or((0.0, 0.0));
+				let window_scale_factor = window.as_ref().map(|window| window.scale_factor()).unwrap_or(1.0);
+				let tolerance = if window_scale_factor.fract() != 0.0 {
+					2.0
+				}
+				else {
+					0.5
+				};
+				let logical_position = (position.x / window_scale_factor, position.y / window_scale_factor);
+				let (movement, is_recenter_needed, is_pointer_locked) = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+					let mut pointer_lock_state = pointer_lock_state.borrow_mut();
+					let (movement, is_recenter_needed) = pointer_lock_state.take_cursor_motion(logical_position, window_size, tolerance);
+					(movement, is_recenter_needed, pointer_lock_state.is_locked())
+				});
+				// 잠긴 동안 입력 위치는 잠근 때 자리에 둔다. (브라우저의 clientX/Y 와 같다)
+				if !is_pointer_locked {
+					self.update_input_position(position.x, position.y);
+				}
 				let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
+				if let Some(movement) = movement {
+					input_manager.add_mouse_delta(movement.0, movement.1);
+				}
 				input_manager.set_touch_input(false);
 				input_manager.set_last_input_device(InputDevice::Mouse);
+				drop(input_manager);
+				if is_recenter_needed {
+					if let Some(window) = window {
+						move_cursor_to_center(&window);
+					}
+				}
+			}
+			WindowEvent::CursorLeft { .. } => {
+				// 창을 벗어났다 돌아온 첫 이동은 이동량에 넣지 않는다.
+				POINTER_LOCK_STATE.with(|pointer_lock_state| {
+					pointer_lock_state.borrow_mut().last_cursor_position = None;
+				});
 			}
 			WindowEvent::MouseInput { state, button, .. } => {
 				let engine_mouse_button = match button {
@@ -1654,6 +2087,28 @@ impl ApplicationHandler for DesktopApplication {
 			}
 			_ => {
 			}
+		}
+	}
+
+	//==============================================================================
+	/// 장치 이벤트. (상대 잠금 동안 마우스 상대 이동량을 받는다, 맥은 NSEvent deltaX/deltaY 로 크롬 맥과 같은 값)
+	//==============================================================================
+	fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, device_event: DeviceEvent) {
+		if let DeviceEvent::MouseMotion { delta } = device_event {
+			let movement = POINTER_LOCK_STATE.with(|pointer_lock_state| pointer_lock_state.borrow_mut().take_relative_motion(delta));
+			if let Some(movement) = movement {
+				self.engine_runner.engine.get_input_manager_mut().add_mouse_delta(movement.0, movement.1);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이벤트 루프가 끝남. (잠근 포인터를 풀어 둔다, 맥의 잠금은 화면 전체 커서를 묶는다)
+	//==============================================================================
+	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+		if let Some(window_state) = &self.window_state {
+			let window = window_state.window.clone();
+			unlock_pointer(&window);
 		}
 	}
 
@@ -1845,6 +2300,62 @@ fn load_window_icon(icon_path: &std::path::Path) -> Result<Icon, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 마우스 이동량: 잠기지 않았으면 크롬처럼 논리 좌표를 정수로 자른 차이, 첫 이동과 창을 벗어났다 돌아온 첫 이동은 없음.
+	//==============================================================================
+	#[test]
+	fn pointer_lock_unlocked_motion_is_truncated_difference() {
+		let mut pointer_lock_state = PointerLockState::new();
+		let window_size = (800.0, 600.0);
+		assert_eq!(pointer_lock_state.take_cursor_motion((100.7, 50.2), window_size, 0.5), (None, false));
+		assert_eq!(pointer_lock_state.take_cursor_motion((103.2, 49.9), window_size, 0.5), (Some((3.0, -1.0)), false));
+		assert_eq!(pointer_lock_state.take_cursor_motion((103.9, 49.1), window_size, 0.5), (Some((0.0, 0.0)), false));
+		pointer_lock_state.last_cursor_position = None;
+		assert_eq!(pointer_lock_state.take_cursor_motion((10.0, 10.0), window_size, 0.5), (None, false));
+		assert_eq!(pointer_lock_state.take_relative_motion((5.0, 5.0)), None);
+	}
+
+	//==============================================================================
+	/// 가운데로 되돌리는 잠금: 가장자리 띠(15 퍼센트)에 들면 옮기라 하고, 옮긴 자리로 오는 사건은 빼며, 그 앞에 쌓인 사건은 앞 위치와의 차이다.
+	//==============================================================================
+	#[test]
+	fn pointer_lock_recenter_skips_synthetic_move() {
+		let mut pointer_lock_state = PointerLockState::new();
+		pointer_lock_state.mode = PointerLockMode::Recenter;
+		let window_size = (800.0, 600.0);
+		pointer_lock_state.last_cursor_position = Some((400.0, 300.0));
+		assert_eq!(pointer_lock_state.take_cursor_motion((500.0, 310.0), window_size, 0.5), (Some((100.0, 10.0)), false));
+		assert_eq!(pointer_lock_state.take_cursor_motion((690.0, 310.0), window_size, 0.5), (Some((190.0, 0.0)), true));
+		pointer_lock_state.synthetic_move_position = Some((400.0, 300.0));
+		assert_eq!(pointer_lock_state.take_cursor_motion((695.0, 312.0), window_size, 0.5), (Some((5.0, 2.0)), true));
+		assert_eq!(pointer_lock_state.take_cursor_motion((400.0, 300.0), window_size, 0.5), (None, false));
+		assert_eq!(pointer_lock_state.synthetic_move_position, None);
+		assert_eq!(pointer_lock_state.take_cursor_motion((398.0, 301.0), window_size, 0.5), (Some((-2.0, 1.0)), false));
+		pointer_lock_state.synthetic_move_position = Some((400.0, 300.0));
+		assert_eq!(pointer_lock_state.take_cursor_motion((401.5, 298.5), window_size, 2.0), (None, false));
+		assert!(is_near_window_border((50.0, 300.0), window_size));
+		assert!(is_near_window_border((400.0, 590.0), window_size));
+		assert!(!is_near_window_border((400.0, 300.0), window_size));
+	}
+
+	//==============================================================================
+	/// 상대 잠금: 운영체제 이동량을 가상 위치에 더해 정수로 자른 차이를 넘기고(크롬 맥), 잠글 때 커서를 옮겼으면 첫 이동을 버린다. 커서 이동은 이동량에 넣지 않는다.
+	//==============================================================================
+	#[test]
+	fn pointer_lock_relative_motion_accumulates_like_chrome() {
+		let mut pointer_lock_state = PointerLockState::new();
+		pointer_lock_state.mode = PointerLockMode::Relative;
+		pointer_lock_state.virtual_position = (100.0, 100.0);
+		pointer_lock_state.is_next_relative_motion_suppressed = true;
+		assert_eq!(pointer_lock_state.take_relative_motion((250.0, 0.0)), None);
+		assert_eq!(pointer_lock_state.take_relative_motion((0.4, -0.4)), Some((0.0, -1.0)));
+		assert_eq!(pointer_lock_state.take_relative_motion((0.4, -0.4)), Some((0.0, 0.0)));
+		assert_eq!(pointer_lock_state.take_relative_motion((0.4, -0.4)), Some((1.0, -1.0)));
+		assert_eq!(pointer_lock_state.take_relative_motion((-3.0, 2.0)), Some((-3.0, 2.0)));
+		assert_eq!(pointer_lock_state.take_cursor_motion((300.0, 300.0), (800.0, 600.0), 0.5), (None, false));
+		assert!(pointer_lock_state.is_locked());
+	}
 
 	//==============================================================================
 	/// 그림 커서 원본은 그림 파일로 만들고(창 배율과 2 배 그림, 핫스팟은 그림 안으로), 없는 파일은 오류다.

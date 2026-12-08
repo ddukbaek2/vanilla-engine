@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine"
-version = "0.4.0"
+version = "0.4.1"
 description = "바닐라엔진(Vanilla Engine). vanilla.js 를 러스트로 옮긴 게임 엔진. 데스크탑과 웹(wasm)에서 돈다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다, 라이선스 파일이 없는 크레이트 꾸러미의 고지에 쓰인다)
@@ -48,9 +48,74 @@ harness = false
 name = "toonoutlinefast"
 harness = false
 
+# 툰 노멀 맵과 상자 투영 찍기 시험. (원본 tests/graphics3d/toonnormalmapchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonnormalmap"
+harness = false
+
+# 툰 후처리 FXAA 와 대비 적응 샤픈 찍기 시험. (원본 tests/graphics3d/toonfxaachrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonfxaa"
+harness = false
+
+# 툰 밝기 바닥과 마스크 텍스처 찍기 시험. (원본 tests/graphics3d/toonsurfacechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsurface"
+harness = false
+
+# 툰 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 찍기 시험. (원본 tests/graphics3d/toonstylizechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonstylize"
+harness = false
+
+# 툰 구면 노멀 다시 올리기 찍기 시험. (원본 tests/graphics3d/toonspherenormalchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonspherenormal"
+harness = false
+
+# 툰 후처리 뒤 그리기 자리 찍기 시험. (원본 tests/graphics3d/toonafterpostprocesschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonafterpostprocess"
+harness = false
+
+# 툰 후처리 색 표(LUT)와 톤매핑 곡선 시험. (원본 tests/graphics3d/tooncolorlookupchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "tooncolorlookup"
+harness = false
+
+# 툰 후처리 렌즈 글레어(별빛 줄) 시험. (원본 tests/graphics3d/toonglarechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonglare"
+harness = false
+
+# 툰 후처리 패스를 지운 뒤 다음 프레임의 GL 오류 시험. (원본 tests/graphics3d/toonpassdestroychrome.test.mjs 와 같은 갈래)
+[[test]]
+name = "toonpassdestroy"
+harness = false
+
 # 정점, 조각 유니폼 칸 한도 시험. (원본 tests/graphics3d/uniformlimitchrome.test.mjs)
 [[test]]
 name = "uniformlimit"
+harness = false
+
+# 툰 모프 타깃 찍기 시험. (원본 tests/graphics3d/toonmorphchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonmorph"
+harness = false
+
+# 툰 물체별 빛 목록 찍기 시험. (원본 tests/graphics3d/toonpointlightcullchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonpointlightcull"
+harness = false
+
+# 툰 몸 조각 셰이더 샘플러 한도 찍기 시험. (원본 tests/graphics3d/toonsamplerlimitchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsamplerlimit"
+harness = false
+
+# 툰 프레임 시각 엔진 시험. (원본 tests/graphics3d/toonframetimechrome.test.mjs 의 엔진이 있는 몫)
+[[test]]
+name = "toonframetime"
 harness = false
 
 # 해 그림자 치우침 찍기 시험. (원본 tests/graphics3d/shadowbiaschrome.test.mjs 와 같은 장면)
@@ -61,6 +126,16 @@ harness = false
 # 그림자 갱신 방식 찍기 시험. (원본 tests/graphics3d/shadowcachechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "shadowcache"
+harness = false
+
+# 점광 그림자 가까운 면과 먼 면 찍기 시험. (원본 tests/graphics3d/pointshadowrangechrome.test.mjs 와 같은 값, 같은 장면)
+[[test]]
+name = "pointshadowrange"
+harness = false
+
+# 알파 시험 재질의 그림자 찍기 시험. (원본 tests/graphics3d/toonshadowalphatestchrome.test.mjs 와 같은 장면, 같은 화소 수)
+[[test]]
+name = "toonshadowalphatest"
 harness = false
 
 # 그림자 드리우개 차례 찍기 시험. (원본 tests/graphics3d/shadowcasterorderchrome.test.mjs 와 같은 내용)
@@ -75,7 +150,7 @@ harness = false
 
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
-vanilla-engine-macros = { version = "0.4.0", path = "macros" }
+vanilla-engine-macros = { version = "0.4.1", path = "macros" }
 glow = "0.18"
 fontdue = "0.9"
 # 웹 글꼴(WOFF, WOFF2)을 TTF 로 푼다. (원본 기본 글꼴 DOSGothic 이 .woff)

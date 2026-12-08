@@ -5,7 +5,7 @@
 // - 씬 MRT(색 + 뷰 노멀 / 종류) → 블룸 → 림 라이트 + 노출 + ACES + 비네트 합성 → FXAA 순서도 원본과 같다.
 // - 표정 여섯 단추(neutral, happy, relaxed, angry, sad, surprised)와 깜빡임, 동작 여덟 단추(Quaternius Universal Animation Library 클립을 T 포즈 대비 월드 회전 변화로 VRM 뼈에 옮김).
 // - 끌면 돌려 보고(궤도), 휠은 줌, 오른쪽 끌기는 초점 높이.
-// - 자산은 원본 저장소의 것을 읽는다. (../vanilla.js/examples/toonshading/assets, 읽기만 한다)
+// - 자산은 원본 저장소의 것을 엔진 애셋(BlobAsset)으로 읽는다. (../vanilla.js/examples/toonshading/assets, 데스크탑은 애셋 폴더, 웹은 페이지 기준 상대 주소)
 //   캐릭터: VRM1 Constraint Twist Sample (c) 2022 pixiv Inc. (VRM Public License 1.0), 동작: Quaternius Universal Animation Library 1, 2 (CC0)
 // - 실행: cargo run --release --example toonshading  (저장소 루트에서)
 //   화면 저장: VANILLA_CAPTURE_PATH=shots/toonshading_{frame}.png VANILLA_CAPTURE_FRAMES=240 VANILLA_CAPTURE_EXIT=1
@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use vanilla::{
 	Canvas2D, CanvasFillRule, Image, Path2D,
-	BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, GlContext, Graphic, Material, Matrix4, MouseButton, Quaternion, Rect, RenderTarget, RenderTargetOptions, NodeTransform, Scene, SceneBase, ShaderProgram, ShadowMap, SkinnedModel, SkinnedModelRenderer,
-	TextAlign, TextBaseline, TouchPhase, UIView, Vector2, Vector3, JOINT_BLOCK_GLSL, MORPH_GLSL,
+	BlobAsset, BloomEffect, Color, Engine, EngineConfiguration, FullscreenPass, GlContext, Graphic, Material, Matrix4, MouseButton, Quaternion, Rect, RenderTarget, RenderTargetOptions, NodeTransform, Scene, SceneBase, ShaderProgram, ShadowMap, SkinnedModel, SkinnedModelRenderer,
+	create_bezier_easing, TextAlign, TextBaseline, TouchPhase, UIView, Vector2, Vector3, JOINT_BLOCK_GLSL, MORPH_GLSL,
 };
 
 //==============================================================================
@@ -422,6 +422,39 @@ fn rect_contains(rect: Rect, point: Vector2) -> bool {
 	point.x >= rect.position.x && point.x <= rect.position.x + rect.size.x && point.y >= rect.position.y && point.y <= rect.position.y + rect.size.y
 }
 
+// 제목 아래 가는 줄 그림. (원본 #titleDivider: linear-gradient(90deg, transparent, rgba(242, 236, 226, 0.7), transparent), 줄 폭에 가로로 늘려 그린다)
+fn create_divider_image() -> Rc<Image> {
+	let mut canvas = Canvas2D::new(480, 2);
+	let mut gradient = canvas.create_linear_gradient(0.0, 0.0, 480.0, 0.0);
+	gradient.add_color_stop(0.0, Color::create(0.949, 0.925, 0.886, 0.0));
+	gradient.add_color_stop(0.5, Color::create(0.949, 0.925, 0.886, 0.7));
+	gradient.add_color_stop(1.0, Color::create(0.949, 0.925, 0.886, 0.0));
+	canvas.set_fill_style(gradient);
+	canvas.fill_rect(0.0, 0.0, 480.0, 2.0);
+	canvas.to_image()
+}
+
+// 두 색 사이. (CSS 색 옮겨 가기처럼 알파를 곱한 RGB 로 섞는다)
+fn mix_color(from: Color, to: Color, ratio: f64) -> Color {
+	let alpha = from.alpha + (to.alpha - from.alpha) * ratio;
+	if alpha <= 0.0 {
+		return Color::create(to.red, to.green, to.blue, 0.0);
+	}
+	let mix_channel = |from_channel: f64, to_channel: f64| (from_channel * from.alpha + (to_channel * to.alpha - from_channel * from.alpha) * ratio) / alpha;
+	Color::create(mix_channel(from.red, to.red), mix_channel(from.green, to.green), mix_channel(from.blue, to.blue), alpha)
+}
+
+// 옮겨 가기 걸음. (지금 값을 목표 쪽으로 걸린 시간만큼, 0 ~ 1)
+fn step_transition(value: f64, target: f64, delta_seconds: f64, duration_seconds: f64) -> f64 {
+	let step = delta_seconds / duration_seconds;
+	if target > value {
+		(value + step).min(target)
+	}
+	else {
+		(value - step).max(target)
+	}
+}
+
 // 카메라 위치. (목표값을 따라가는 값 + 미세한 자동 흔들림)
 fn compute_camera_position(camera_state: &CameraState, elapsed_time: f64, aspect_ratio: f64) -> [f64; 3] {
 	let sway_yaw = camera_state.yaw + (elapsed_time * 0.19).sin() * 0.015;
@@ -441,7 +474,37 @@ enum PanelRowKind {
 	Slider(usize),
 }
 
+// 화면 위 UI 의 CSS 픽셀 배율. (apply_canvas_native_rect 의 창 안쪽 논리 좌표가 원본 CSS 픽셀과 같아 1, 기기 픽셀 비는 엔진이 곱한다. 창이 커져도 원본처럼 UI 는 같은 크기)
+const CSS_PIXEL_SCALE: f64 = 1.0;
+
+// 좁은 화면 경계. (원본 @media (max-width: 720px), 이 폭 이하면 패널, 제목, 단추, 크레딧이 좁은 화면 꼴)
+const NARROW_SCREEN_WIDTH: f64 = 720.0;
 const PANEL_WIDTH: f64 = 372.0;
+const PANEL_NARROW_WIDTH: f64 = 316.0;
+// 단추 높이. (크롬에서 잰 CSS 픽셀, 안쪽 여백 위아래 + 글자 줄 높이 + 테두리)
+const BUTTON_HEIGHT: f64 = 27.0;
+const BUTTON_NARROW_HEIGHT: f64 = 24.0;
+// 단추 너비. (원본 단추는 글자 사이를 띄운 글자 너비 + 안쪽 여백 + 테두리라 크롬에서 잰 CSS 픽셀 값, EXPRESSION_DEFINITIONS 와 ANIMATION_DEFINITIONS 차례)
+const EXPRESSION_BUTTON_WIDTHS: [f64; 6] = [87.3, 70.9, 87.3, 72.4, 54.0, 102.5];
+const EXPRESSION_BUTTON_NARROW_WIDTHS: [f64; 6] = [69.6, 55.9, 69.6, 57.3, 41.8, 82.2];
+const ANIMATION_BUTTON_WIDTHS: [f64; 8] = [57.4, 63.2, 55.1, 61.3, 53.4, 59.5, 72.6, 72.0];
+const ANIMATION_BUTTON_NARROW_WIDTHS: [f64; 8] = [44.3, 49.5, 42.8, 47.8, 41.3, 46.2, 57.4, 56.9];
+// 제목, 부제 줄 높이 배율. (원본 #titleMain(굵기 200), #titleSub(굵기 300)의 line-height normal 을 크롬에서 잰 값. 글자 크기 x 배율을 반올림하면 맞는다:
+// 제목 24px 은 29, 58px 은 69, 부제 9px 은 11, 12px 은 15)
+const TITLE_LINE_HEIGHT_RATIO: f64 = 1.19;
+const SUBTITLE_LINE_HEIGHT_RATIO: f64 = 1.24;
+// 크레딧 줄. (원본 #footerNote 의 줄과 그 안의 링크 a 의 글, 주소. 링크 글자는 rgba(242, 236, 226, 0.55), 나머지는 0.42. 링크는 눌러 새 창으로 연다)
+const FOOTER_LINES: [&[(&str, Option<&str>)]; 3] = [
+	&[("DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM, RIGHT-DRAG OR TWO FINGERS TO PAN, DOUBLE-CLICK TO FOCUS", None)],
+	&[("CHARACTER: ", None), ("VRM1 CONSTRAINT TWIST SAMPLE \u{00A9} 2022 PIXIV INC. (VRM PUBLIC LICENSE 1.0)", Some("https://github.com/pixiv/three-vrm"))],
+	&[("ANIMATION: ", None), ("QUATERNIUS UNIVERSAL ANIMATION LIBRARY 1, 2 (CC0)", Some("https://opengameart.org/content/universal-animation-library"))],
+];
+// 단추와 링크 색이 바뀔 때의 옮겨 가기. (원본 .expressionButton transition 0.2s ease, #homeLink transition 0.3s ease. ease 는 cubic-bezier(0.25, 0.1, 0.25, 1))
+const BUTTON_TRANSITION_SECONDS: f64 = 0.2;
+const LINK_TRANSITION_SECONDS: f64 = 0.3;
+
+// 사이트 단추 글자 폭. (원본 #homeLink "VANILLAPUNCH.COM" 의 간격 0.45em 을 넣은 글자 폭을 크롬에서 잰 글자 크기당 값)
+const HOME_LINK_TEXT_WIDTH_RATIO: f64 = 16.6;
 const PANEL_TITLE_HEIGHT: f64 = 33.0;
 const PANEL_OPTION_ROW_HEIGHT: f64 = 28.0;
 const PANEL_GROUP_ROW_HEIGHT: f64 = 25.0;
@@ -532,6 +595,33 @@ struct ButtonLayout {
 	rect: Rect,
 	is_expression: bool,
 	name: String,
+}
+
+//==============================================================================
+// 표정, 동작 단추 꼴. (원본 .expressionButton 과 #controlPanel, 좁은 화면은 @media (max-width: 720px) 의 값)
+//==============================================================================
+struct ButtonStyle {
+	is_narrow: bool,
+	font_size: f64,
+	letter_spacing: f64,
+	height: f64,
+	gap: f64,
+	group_gap: f64,
+	bottom_offset: f64,
+}
+
+impl ButtonStyle {
+	fn read(native_size: Vector2, scale: f64) -> ButtonStyle {
+		let is_narrow = native_size.x / scale <= NARROW_SCREEN_WIDTH;
+		if is_narrow {
+			// 글자 9px, 간격 0.12em, 안쪽 여백 6px 9px, 단추 사이 4, 묶음 사이 10, 아래 5.5% + 46px.
+			ButtonStyle { is_narrow, font_size: 9.0 * scale, letter_spacing: 9.0 * 0.12 * scale, height: BUTTON_NARROW_HEIGHT * scale, gap: 4.0 * scale, group_gap: 10.0 * scale, bottom_offset: 46.0 * scale }
+		}
+		else {
+			// 글자 10px, 간격 0.18em, 안쪽 여백 7px 13px, 단추 사이 6, 묶음 사이 8, 아래 5.5% + 52px.
+			ButtonStyle { is_narrow, font_size: 10.0 * scale, letter_spacing: 10.0 * 0.18 * scale, height: BUTTON_HEIGHT * scale, gap: 6.0 * scale, group_gap: 8.0 * scale, bottom_offset: 52.0 * scale }
+		}
+	}
 }
 
 //==============================================================================
@@ -710,6 +800,8 @@ fn read_process_memory_bytes() -> Option<f64> {
 //==============================================================================
 struct ToonShadingScene {
 	scene_base: SceneBase,
+	/// 읽을 애셋. (파일 이름과 BlobAsset, load 에서 요청해 맡기고 create_resources 에서 꺼낸다)
+	asset_list: Vec<(&'static str, BlobAsset)>,
 	resources: Option<Resources>,
 	load_error_message: Option<String>,
 	camera_state: CameraState,
@@ -772,6 +864,16 @@ struct ToonShadingScene {
 	link_glow_image: Option<([u64; 3], Rc<Image>)>,
 	link_rect: Rect,
 	is_link_pressed: bool,
+	/// 크레딧 링크 자리와 주소. (그릴 때 채우고 누름과 뗌이 쓴다)
+	footer_link_list: Vec<(Rect, &'static str)>,
+	pressed_footer_link: Option<usize>,
+	/// 단추마다 올려 둔 정도와 고른 정도, 사이트 링크를 올려 둔 정도. (0 ~ 1, 원본 CSS transition 처럼 옮겨 간다)
+	button_hover_progress: Vec<f64>,
+	button_active_progress: Vec<f64>,
+	link_hover_progress: f64,
+	last_draw_instant: Option<web_time::Instant>,
+	/// 제목 아래 가는 줄 그림. (처음 그릴 때 만든다)
+	divider_image: Option<Rc<Image>>,
 	is_pinching: bool,
 	pinch_last_distance: f64,
 	pinch_last_center_y: f64,
@@ -788,8 +890,13 @@ impl ToonShadingScene {
 			expression_target_weight.insert(name.to_string(), 0.0);
 			expression_current_weight.insert(name.to_string(), 0.0);
 		}
+		let mut asset_list = vec![(MODEL_FILE_NAME, BlobAsset::new()), (REST_POSE_FILE, BlobAsset::new())];
+		for (_, _, file) in ANIMATION_DEFINITIONS.iter() {
+			asset_list.push((*file, BlobAsset::new()));
+		}
 		ToonShadingScene {
 			scene_base: SceneBase::new(),
+			asset_list,
 			resources: None,
 			load_error_message: None,
 			camera_state: CameraState {
@@ -860,6 +967,13 @@ impl ToonShadingScene {
 			link_glow_image: None,
 			link_rect: Rect::create(0.0, 0.0, 0.0, 0.0),
 			is_link_pressed: false,
+			footer_link_list: Vec::new(),
+			pressed_footer_link: None,
+			button_hover_progress: Vec::new(),
+			button_active_progress: Vec::new(),
+			link_hover_progress: 0.0,
+			last_draw_instant: None,
+			divider_image: None,
 			is_pinching: false,
 			pinch_last_distance: 0.0,
 			pinch_last_center_y: 0.0,
@@ -878,9 +992,9 @@ impl ToonShadingScene {
 	// GL 리소스와 모델 만들기.
 	//==============================================================================
 	fn create_resources(&mut self, gl: &GlContext) -> Result<Resources, String> {
-		let asset_directory = PathBuf::from(EXAMPLE_ASSET_DIRECTORY);
-		let read_asset = |file_name: &str| -> Result<Vec<u8>, String> {
-			std::fs::read(asset_directory.join(file_name)).map_err(|error| format!("{} 읽기 실패: {}", file_name, error))
+		let blob_list: Vec<(&str, Option<Rc<Vec<u8>>>)> = self.asset_list.iter().map(|(file_name, blob_asset)| (*file_name, blob_asset.get_blob())).collect();
+		let read_asset = |file_name: &str| -> Result<Rc<Vec<u8>>, String> {
+			blob_list.iter().find(|(name, _)| *name == file_name).and_then(|(_, blob)| blob.clone()).ok_or_else(|| format!("{} 읽기 실패", file_name))
 		};
 		let morph_glsl = MORPH_GLSL;
 		let build_source = |source: &str| -> String { source.replace("${SHADING_COMMON_GLSL}", SHADING_COMMON_GLSL).replace("${MORPH_GLSL}", morph_glsl).replace("${JOINT_BLOCK_GLSL}", JOINT_BLOCK_GLSL).trim().to_string() };
@@ -1324,43 +1438,73 @@ impl ToonShadingScene {
 	//==============================================================================
 	// 단추 자리 계산. (화면 가운데 아래, 표정 줄 위에 동작 줄이 아니라 아래, 원본은 표정 줄 아래에 동작 줄)
 	//==============================================================================
-	fn layout_buttons(&mut self, graphic: &mut Graphic, native_size: Vector2) {
-		let scale = native_size.x / 1280.0;
-		graphic.set_font_string(&format!("{}px sans-serif", 10.0 * scale));
-		let row_height = 28.0 * scale;
-		let gap = 6.0 * scale;
-		let row_gap = 8.0 * scale;
-		let panel_bottom = native_size.y - (native_size.y * 0.055 + 52.0 * scale);
-		let mut row_list: Vec<Vec<(String, String, bool, f64)>> = Vec::new();
-		let mut expression_row = Vec::new();
-		for (name, label) in EXPRESSION_DEFINITIONS.iter() {
+	fn layout_buttons(&mut self, native_size: Vector2) {
+		let scale = CSS_PIXEL_SCALE;
+		let style = ButtonStyle::read(native_size, scale);
+		let mut group_list: Vec<Vec<(String, String, bool, f64)>> = Vec::new();
+		let (expression_widths, animation_widths) = if style.is_narrow { (&EXPRESSION_BUTTON_NARROW_WIDTHS, &ANIMATION_BUTTON_NARROW_WIDTHS) } else { (&EXPRESSION_BUTTON_WIDTHS, &ANIMATION_BUTTON_WIDTHS) };
+		let mut expression_group = Vec::new();
+		for (definition_index, (name, label)) in EXPRESSION_DEFINITIONS.iter().enumerate() {
 			let has_bind = self.resources.as_ref().map(|resources| resources.expression_bind_table.contains_key(*name)).unwrap_or(false);
 			if has_bind {
-				let width = ToonShadingScene::measure_spaced(graphic, label, 1.8 * scale) + 26.0 * scale;
-				expression_row.push((name.to_string(), label.to_string(), true, width));
+				expression_group.push((name.to_string(), label.to_string(), true, expression_widths[definition_index] * scale));
 			}
 		}
-		let mut animation_row = Vec::new();
-		for (name, label, _) in ANIMATION_DEFINITIONS.iter() {
-			let width = ToonShadingScene::measure_spaced(graphic, label, 1.8 * scale) + 26.0 * scale;
-			animation_row.push((name.to_string(), label.to_string(), false, width));
+		let mut animation_group = Vec::new();
+		for (definition_index, (name, label, _)) in ANIMATION_DEFINITIONS.iter().enumerate() {
+			animation_group.push((name.to_string(), label.to_string(), false, animation_widths[definition_index] * scale));
 		}
-		row_list.push(expression_row);
-		row_list.push(animation_row);
+		group_list.push(expression_group);
+		group_list.push(animation_group);
+		// 원본 #controlPanel 은 left: 50% 의 절대 배치라 폭이 화면 폭의 반을 넘지 못하고, max-width 는 min(760px, 92vw)(좁은 화면 94vw)다.
+		// 폭은 두 묶음 중 한 줄로 늘어놓은 폭이 큰 쪽(넘으면 위 상한), 묶음(#expressionPanel, #animationPanel)은 그 폭 안에서 flex-wrap 으로 줄을 나누고 줄마다 가운데 맞춘다.
+		let maximum_width = if style.is_narrow { (native_size.x * 0.5).min(native_size.x * 0.94) } else { (native_size.x * 0.5).min(760.0 * scale).min(native_size.x * 0.92) };
+		let natural_width = group_list.iter().map(|group| group.iter().map(|entry| entry.3).sum::<f64>() + style.gap * (group.len().max(1) - 1) as f64).fold(0.0, f64::max);
+		let widest_button = group_list.iter().flat_map(|group| group.iter().map(|entry| entry.3)).fold(0.0, f64::max);
+		let container_width = natural_width.min(maximum_width).max(widest_button);
+		// 묶음마다 줄 나누기. (다음 단추와 틈을 더해 폭을 넘으면 새 줄)
+		let mut group_line_list: Vec<Vec<Vec<usize>>> = Vec::new();
+		for group in group_list.iter() {
+			let mut line_list: Vec<Vec<usize>> = Vec::new();
+			let mut line_width = 0.0;
+			for (entry_index, entry) in group.iter().enumerate() {
+				let is_line_empty = line_list.last().map(|line| line.is_empty()).unwrap_or(true);
+				let next_width = if is_line_empty { entry.3 } else { line_width + style.gap + entry.3 };
+				if line_list.is_empty() || (!is_line_empty && next_width > container_width) {
+					line_list.push(vec![entry_index]);
+					line_width = entry.3;
+				}
+				else {
+					line_list.last_mut().unwrap().push(entry_index);
+					line_width = next_width;
+				}
+			}
+			group_line_list.push(line_list);
+		}
+		// 아래 끝은 화면 아래에서 5.5% + 52px(좁은 화면 46px), 묶음 사이 틈 8(좁은 화면 10), 줄 사이 틈은 단추 사이 틈과 같다.
+		let panel_bottom = native_size.y - (native_size.y * 0.055 + style.bottom_offset);
+		let group_heights: Vec<f64> = group_line_list.iter().map(|line_list| line_list.len() as f64 * style.height + (line_list.len().max(1) - 1) as f64 * style.gap).collect();
+		let total_height = group_heights.iter().sum::<f64>() + style.group_gap * (group_heights.len().max(1) - 1) as f64;
+		let mut group_top = panel_bottom - total_height;
 		self.button_list.clear();
-		for (row_index, row) in row_list.iter().enumerate() {
-			let total_width: f64 = row.iter().map(|entry| entry.3).sum::<f64>() + gap * (row.len().max(1) - 1) as f64;
-			let mut x = (native_size.x - total_width) * 0.5;
-			let y = panel_bottom - row_height * (2 - row_index) as f64 - row_gap * (1 - row_index as i32).max(0) as f64;
-			for (name, label, is_expression, width) in row.iter() {
-				self.button_list.push(ButtonLayout { label: label.clone(), rect: Rect::create(x, y, *width, row_height), is_expression: *is_expression, name: name.clone() });
-				x += width + gap;
+		for (group_index, line_list) in group_line_list.iter().enumerate() {
+			let group = &group_list[group_index];
+			for (line_index, line) in line_list.iter().enumerate() {
+				let line_width: f64 = line.iter().map(|entry_index| group[*entry_index].3).sum::<f64>() + style.gap * (line.len().max(1) - 1) as f64;
+				let mut x = (native_size.x - line_width) * 0.5;
+				let y = group_top + line_index as f64 * (style.height + style.gap);
+				for entry_index in line.iter() {
+					let (name, label, is_expression, width) = &group[*entry_index];
+					self.button_list.push(ButtonLayout { label: label.clone(), rect: Rect::create(x, y, *width, style.height), is_expression: *is_expression, name: name.clone() });
+					x += width + style.gap;
+				}
 			}
+			group_top += group_heights[group_index] + style.group_gap;
 		}
 	}
 
 	//==============================================================================
-	// 닿아 있는 손가락 자리. (1280 폭 기준 CSS 픽셀)
+	// 닿아 있는 손가락 자리. (CSS 픽셀)
 	//==============================================================================
 	fn active_touch_positions(engine: &Engine, scale: f64) -> Vec<Vector2> {
 		engine
@@ -1376,7 +1520,7 @@ impl ToonShadingScene {
 	// 두 손가락 줌과 팬. (원본 pointermove: 거리 비로 줌, 가운데 높이 이동이 0.5 를 넘으면 위아래 팬)
 	//==============================================================================
 	fn update_pinch(&mut self, engine: &Engine) {
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		let touch_list = ToonShadingScene::active_touch_positions(engine, scale);
 		if touch_list.len() < 2 {
 			self.is_pinching = false;
@@ -1410,12 +1554,11 @@ impl ToonShadingScene {
 
 	//==============================================================================
 	// 뒤 화면 흐림. (원본 CSS backdrop-filter: blur(반지름 px), 둥근 모서리 안만. 이미 그린 것을 이 자리만 흐린 뒤 바탕을 그린다)
-	// - UIView 의 뒤 화면 흐림(set_backdrop_blur)을 둥근 모서리(set_backdrop_corner_radius) 안에서 부른다. 표준편차는 1280 폭 기준 CSS 픽셀.
+	// - UIView 의 뒤 화면 흐림(set_backdrop_blur)을 둥근 모서리(set_backdrop_corner_radius) 안에서 부른다. 표준편차는 CSS 픽셀.
 	//==============================================================================
 	fn blur_backdrop(view: &mut UIView, graphic: &mut Graphic, rect: Rect, round_size: f64, css_blur: f64) {
-		// 인자는 CSS blur(Npx) 와 같은 표준편차다. (1280 폭을 CSS 폭으로 본 값에 기기 픽셀 비를 곱한 기기 픽셀, 원본 CSS 값 그대로)
-		let canvas_pixel_width = Engine::get_engine().unwrap().get_view_manager().get_canvas_pixel_size().x;
-		view.set_backdrop_blur(css_blur * canvas_pixel_width / 1280.0);
+		// 인자는 CSS blur(Npx) 와 같은 표준편차다. (노드 좌표 단위 = CSS 픽셀, 기기 픽셀 비는 UIView 가 변환 배율로 곱한다)
+		view.set_backdrop_blur(css_blur * CSS_PIXEL_SCALE);
 		view.set_backdrop_corner_radius(round_size);
 		let mut transform = NodeTransform::new();
 		transform.set_content_size(rect.size);
@@ -1434,6 +1577,26 @@ impl ToonShadingScene {
 			width += graphic.measure_text(&character.to_string()).width + spacing;
 		}
 		width
+	}
+
+	//==============================================================================
+	// 글자 사이를 띄운 글을 폭에 맞춰 낱말 사이에서 줄 나누기. (CSS 줄바꿈처럼 공백에서만 나누고, 한 낱말이 폭을 넘으면 그 낱말만 한 줄)
+	//==============================================================================
+	fn wrap_spaced_text(graphic: &Graphic, text: &str, maximum_width: f64, spacing: f64) -> Vec<String> {
+		let mut line_list: Vec<String> = Vec::new();
+		let mut line = String::new();
+		for word in text.split(' ') {
+			let candidate = if line.is_empty() { word.to_string() } else { format!("{} {}", line, word) };
+			if !line.is_empty() && ToonShadingScene::measure_spaced(graphic, &candidate, spacing) > maximum_width {
+				line_list.push(std::mem::take(&mut line));
+				line = word.to_string();
+			}
+			else {
+				line = candidate;
+			}
+		}
+		line_list.push(line);
+		line_list
 	}
 
 	//==============================================================================
@@ -1617,9 +1780,9 @@ impl ToonShadingScene {
 				gl.uniform_3_f32(floor_program.get_uniform_location(gl, "glowColor").as_ref(), 0.085, 0.07, 0.05);
 				gl.uniform_2_f32(floor_program.get_uniform_location(gl, "screenResolution").as_ref(), render_width as f32, render_height as f32);
 				gl.uniform_1_f32(floor_program.get_uniform_location(gl, "aspectRatio").as_ref(), aspect_ratio as f32);
-				gl.uniform_3_f32(floor_program.get_uniform_location(gl, "floorColor").as_ref(), 0.05, 0.047, 0.052);
-				gl.uniform_3_f32(floor_program.get_uniform_location(gl, "ringColor").as_ref(), 0.9, 0.72, 0.42);
-				gl.uniform_1_f32(floor_program.get_uniform_location(gl, "ringRadius").as_ref(), 1.05);
+				gl.uniform_3_f32(floor_program.get_uniform_location(gl, "floorColor").as_ref(), 0.03, 0.028, 0.03);
+				gl.uniform_3_f32(floor_program.get_uniform_location(gl, "ringColor").as_ref(), 0.62, 0.48, 0.24);
+				gl.uniform_1_f32(floor_program.get_uniform_location(gl, "ringRadius").as_ref(), 0.78);
 				gl.active_texture(glow::TEXTURE1);
 				gl.bind_texture(glow::TEXTURE_2D, Some(shadow_texture));
 				gl.active_texture(glow::TEXTURE0);
@@ -2062,9 +2225,14 @@ impl ToonShadingScene {
 	fn compute_panel_rect(&self, native_size: Vector2, scale: f64) -> Rect {
 		let row_list = build_panel_rows();
 		let content_height: f64 = row_list.last().map(|row| row.1 + row.2).unwrap_or(0.0);
-		let width = if self.is_panel_collapsed { 120.0 } else { PANEL_WIDTH };
-		let height = if self.is_panel_collapsed { PANEL_TITLE_HEIGHT - 1.0 } else { (PANEL_TITLE_HEIGHT + content_height + 2.0).min((self.panel_hud_top - 18.0 - 12.0).max(120.0)) };
-		Rect::create(native_size.x - (width + 18.0) * scale, 18.0 * scale, width * scale, height * scale)
+		// 좁은 화면은 폭 316, 오른쪽과 위 여백 10. (원본 @media (max-width: 720px) 의 #optionPanel)
+		let is_narrow = native_size.x / scale <= NARROW_SCREEN_WIDTH;
+		// 폭과 높이는 원본 CSS 의 내용 상자 값이고 테두리 1 이 둘레에 붙는다. (box-sizing 이 content-box, 접힘은 min-width 120 에 제목 32)
+		// 펼친 높이는 원본 updatePanelLimits 의 max-height = max(120, 정보 패널 위 - 18 - 12) 를 넘지 않는다.
+		let width = if self.is_panel_collapsed { 120.0 } else if is_narrow { PANEL_NARROW_WIDTH } else { PANEL_WIDTH };
+		let margin = if is_narrow { 10.0 } else { 18.0 };
+		let height = if self.is_panel_collapsed { PANEL_TITLE_HEIGHT - 1.0 } else { (PANEL_TITLE_HEIGHT + content_height).min((self.panel_hud_top - 18.0 - 12.0).max(120.0)) };
+		Rect::create(native_size.x - (width + 2.0 + margin) * scale, margin * scale, (width + 2.0) * scale, (height + 2.0) * scale)
 	}
 
 	//==============================================================================
@@ -2111,27 +2279,29 @@ impl ToonShadingScene {
 		graphic.set_stroke_color(Color::create(0.949, 0.925, 0.886, 0.14));
 		graphic.draw_stroke_round_rect(panel_rect, 12.0 * scale, scale.max(1.0));
 		graphic.set_text_baseline(TextBaseline::Middle);
-		// 제목.
+		// 제목. (내용 상자는 테두리 1 안쪽)
 		graphic.set_font_string(&format!("600 {}px sans-serif", 10.0 * scale));
 		graphic.set_fill_color(Color::create(0.91, 0.788, 0.541, 0.95));
+		let title_center_y = panel_rect.position.y + (1.0 + (PANEL_TITLE_HEIGHT - 1.0) * 0.5) * scale;
 		if self.is_panel_collapsed {
-			ToonShadingScene::draw_spaced_text(graphic, "OPTIONS", panel_rect.position.x + 16.0 * scale, panel_rect.position.y + (PANEL_TITLE_HEIGHT - 1.0) * 0.5 * scale, 3.2 * scale, false);
+			ToonShadingScene::draw_spaced_text(graphic, "OPTIONS", panel_rect.position.x + 17.0 * scale, title_center_y, 3.2 * scale, false);
 			return;
 		}
 		let clip_rect = Rect::create(panel_rect.position.x, panel_rect.position.y, panel_rect.size.x, panel_rect.size.y);
 		graphic.begin_clip_rect(clip_rect, 12.0 * scale);
-		ToonShadingScene::draw_spaced_text(graphic, "OPTIONS", panel_rect.position.x + 16.0 * scale, panel_rect.position.y + (PANEL_TITLE_HEIGHT - 1.0) * 0.5 * scale + title_offset, 3.2 * scale, false);
+		ToonShadingScene::draw_spaced_text(graphic, "OPTIONS", panel_rect.position.x + 17.0 * scale, title_center_y + title_offset, 3.2 * scale, false);
 		graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 0.1));
-		graphic.draw_rect(Rect::create(panel_rect.position.x + scale, panel_rect.position.y + (PANEL_TITLE_HEIGHT - 1.0) * scale + title_offset, panel_rect.size.x - 2.0 * scale, scale.max(1.0)));
-		let content_top = panel_rect.position.y + PANEL_TITLE_HEIGHT * scale + title_offset;
-		let left = panel_rect.position.x;
+		graphic.draw_rect(Rect::create(panel_rect.position.x + scale, panel_rect.position.y + PANEL_TITLE_HEIGHT * scale + title_offset, panel_rect.size.x - 2.0 * scale, scale.max(1.0)));
+		let content_top = panel_rect.position.y + (1.0 + PANEL_TITLE_HEIGHT) * scale + title_offset;
+		let left = panel_rect.position.x + scale;
+		let content_width = panel_rect.size.x - 2.0 * scale;
 		for (kind, row_y, row_height) in row_list.iter() {
 			let top = content_top + row_y * scale;
 			if top + row_height * scale < clip_rect.position.y || top > clip_rect.position.y + clip_rect.size.y {
 				continue;
 			}
 			let center_y = top + row_height * 0.5 * scale;
-			let row_rect = Rect::create(left, top, panel_rect.size.x, row_height * scale);
+			let row_rect = Rect::create(left, top, content_width, row_height * scale);
 			let is_hovered = rect_contains(row_rect, pointer) && rect_contains(clip_rect, pointer);
 			match *kind {
 				PanelRowKind::Option(index) => {
@@ -2153,11 +2323,11 @@ impl ToonShadingScene {
 					ToonShadingScene::draw_spaced_text(graphic, OPTION_DEFINITIONS[index].1, left + 40.0 * scale, center_y, 1.26 * scale, false);
 					graphic.set_font_string(&format!("{}px sans-serif", 9.5 * scale));
 					graphic.set_fill_color(if is_on { Color::create(0.91, 0.788, 0.541, 1.0) } else { Color::create(0.949, 0.925, 0.886, 0.4) });
-					ToonShadingScene::draw_text_right(graphic, if is_on { "ON" } else { "OFF" }, left + panel_rect.size.x - 14.0 * scale, center_y, 1.71 * scale);
+					ToonShadingScene::draw_text_right(graphic, if is_on { "ON" } else { "OFF" }, left + content_width - 14.0 * scale, center_y, 1.71 * scale);
 				}
 				PanelRowKind::Group(group_name) => {
 					graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 0.08));
-					graphic.draw_rect(Rect::create(left + scale, top, panel_rect.size.x - 2.0 * scale, scale.max(1.0)));
+					graphic.draw_rect(Rect::create(left, top, content_width, scale.max(1.0)));
 					graphic.set_font_string(&format!("600 {}px sans-serif", 9.0 * scale));
 					graphic.set_fill_color(Color::create(0.91, 0.788, 0.541, 0.7));
 					ToonShadingScene::draw_spaced_text(graphic, group_name, left + 12.0 * scale, top + (9.0 + 6.0) * scale, 2.7 * scale, false);
@@ -2170,7 +2340,7 @@ impl ToonShadingScene {
 					let label = ToonShadingScene::fit_text(graphic, definition.label, PANEL_LABEL_WIDTH * scale, 0.95 * scale);
 					ToonShadingScene::draw_spaced_text(graphic, &label, left + 12.0 * scale, center_y, 0.95 * scale, false);
 					let track_x = left + (12.0 + PANEL_LABEL_WIDTH + 4.0) * scale;
-					let track_width = (PANEL_WIDTH - 12.0 - 14.0 - PANEL_LABEL_WIDTH - PANEL_VALUE_WIDTH - 14.0) * scale;
+					let track_width = (content_width / scale - 12.0 - 14.0 - PANEL_LABEL_WIDTH - PANEL_VALUE_WIDTH - 14.0) * scale;
 					graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 0.18));
 					graphic.draw_rect(Rect::create(track_x, center_y - scale, track_width, 2.0 * scale));
 					let ratio = clamp_value((value - definition.minimum) / (definition.maximum - definition.minimum), 0.0, 1.0);
@@ -2179,7 +2349,7 @@ impl ToonShadingScene {
 					graphic.draw_circle(thumb_center, 5.0 * scale);
 					graphic.set_font_string(&format!("{}px sans-serif", 9.0 * scale));
 					graphic.set_fill_color(Color::create(0.91, 0.788, 0.541, 0.9));
-					ToonShadingScene::draw_text_right(graphic, &format_slider_value(definition, value), left + panel_rect.size.x - 14.0 * scale, center_y, 0.72 * scale);
+					ToonShadingScene::draw_text_right(graphic, &format_slider_value(definition, value), left + content_width - 14.0 * scale, center_y, 0.72 * scale);
 				}
 			}
 		}
@@ -2318,6 +2488,29 @@ impl ToonShadingScene {
 	}
 
 	//==============================================================================
+	// 옵션 패널에서 누를 수 있는 자리인지. (원본 CSS cursor: pointer 인 #optionTitle, .optionRow, .sliderInput. 묶음 이름 줄과 슬라이더 이름, 값 칸은 아니다)
+	//==============================================================================
+	fn is_panel_pointer_target(&self, native_position: Vector2, scale: f64) -> bool {
+		let local_y = (native_position.y - self.panel_rect.position.y) / scale - 1.0 + self.panel_scroll;
+		if local_y < PANEL_TITLE_HEIGHT {
+			return true;
+		}
+		if self.is_panel_collapsed {
+			return false;
+		}
+		let content_y = local_y - PANEL_TITLE_HEIGHT;
+		let track_x = self.panel_rect.position.x + (1.0 + 12.0 + PANEL_LABEL_WIDTH + 4.0) * scale;
+		let track_width = (self.panel_rect.size.x / scale - 2.0 - 12.0 - 14.0 - PANEL_LABEL_WIDTH - PANEL_VALUE_WIDTH - 14.0) * scale;
+		build_panel_rows().iter().any(|(kind, row_y, row_height)| {
+			content_y >= *row_y && content_y < row_y + row_height && match *kind {
+				PanelRowKind::Option(_) => true,
+				PanelRowKind::Slider(_) => native_position.x >= track_x && native_position.x <= track_x + track_width,
+				PanelRowKind::Group(_) => false,
+			}
+		})
+	}
+
+	//==============================================================================
 	// 시점 맞추기. (RESET VIEW, FOCUS FACE, FOCUS BODY)
 	//==============================================================================
 	fn focus_face(&mut self) {
@@ -2343,8 +2536,8 @@ impl ToonShadingScene {
 	//==============================================================================
 	fn set_slider_from_position(&mut self, slider_index: usize, native_x: f64, scale: f64) {
 		let definition = &SLIDER_DEFINITIONS[slider_index];
-		let track_x = self.panel_rect.position.x + (12.0 + PANEL_LABEL_WIDTH + 4.0) * scale;
-		let track_width = (PANEL_WIDTH - 12.0 - 14.0 - PANEL_LABEL_WIDTH - PANEL_VALUE_WIDTH - 14.0) * scale;
+		let track_x = self.panel_rect.position.x + (1.0 + 12.0 + PANEL_LABEL_WIDTH + 4.0) * scale;
+		let track_width = (self.panel_rect.size.x / scale - 2.0 - 12.0 - 14.0 - PANEL_LABEL_WIDTH - PANEL_VALUE_WIDTH - 14.0) * scale;
 		let ratio = clamp_value((native_x - track_x - 5.0 * scale) / (track_width - 10.0 * scale), 0.0, 1.0);
 		let raw = definition.minimum + ratio * (definition.maximum - definition.minimum);
 		let snapped = definition.minimum + ((raw - definition.minimum) / definition.step).round() * definition.step;
@@ -2651,12 +2844,50 @@ impl Scene for ToonShadingScene {
 	}
 
 	//==============================================================================
+	// 읽기. (캐릭터와 동작 파일을 엔진 애셋으로 요청해 맡긴다, 다 오면 initialize)
+	//==============================================================================
+	fn load(&mut self, engine: &Engine) {
+		// 마우스 커서는 엔진이 정한다. (원본 CSS cursor, draw 가 프레임마다 화면 커서를 고르고 누를 것 위면 손가락)
+		engine.get_pointer_cursor_mut().set_enabled(true);
+		for (file_name, blob_asset) in self.asset_list.iter_mut() {
+			blob_asset.load(engine, file_name);
+		}
+		for (_, blob_asset) in self.asset_list.iter() {
+			self.scene_base.track_asset(blob_asset);
+		}
+	}
+
+	//==============================================================================
+	// 읽는 중 출력. (원본 #loadingOverlay, 받은 파일 수로 막대를 0.85 까지 채우고 아직 받는 파일 이름을 적는다)
+	//==============================================================================
+	fn draw_on_load(&mut self, graphic: &mut Graphic) {
+		let engine = Engine::get_engine().unwrap();
+		engine.get_view_manager().apply_canvas_native_rect(graphic);
+		let native_size = engine.get_view_manager().get_canvas_native_size();
+		let loaded_count = self.asset_list.iter().filter(|(_, blob_asset)| blob_asset.get_blob().is_some()).count();
+		let ratio = loaded_count as f64 / self.asset_list.len().max(1) as f64 * 0.85;
+		let detail = match self.asset_list.iter().find(|(_, blob_asset)| blob_asset.get_blob().is_none()) {
+			Some((file_name, _)) if *file_name == MODEL_FILE_NAME => {
+				MODEL_FILE_NAME
+			}
+			Some(_) => {
+				"loading animation"
+			}
+			None => {
+				"building character"
+			}
+		};
+		ToonShadingScene::draw_loading_overlay(graphic, native_size, CSS_PIXEL_SCALE, 1.0, ratio, detail);
+	}
+
+	//==============================================================================
 	// 초기화. (GL 리소스와 모델을 엔진의 그래픽으로 만든다)
 	//==============================================================================
 	fn initialize(&mut self, engine: &Engine) {
 		// 로딩 화면을 먼저 그리고 다음 프레임에 만든다. (tick 에서)
+		// 폭 720 미만이면 패널을 접은 채 시작한다. (원본 JS innerWidth < 720, CSS 좁은 화면 경계와 달리 720 은 넣지 않는다)
 		let native_size = engine.get_view_manager().get_canvas_native_size();
-		if native_size.x < 720.0 {
+		if native_size.x / CSS_PIXEL_SCALE < NARROW_SCREEN_WIDTH {
 			self.is_panel_collapsed = true;
 		}
 	}
@@ -2837,7 +3068,7 @@ impl Scene for ToonShadingScene {
 		let engine = Engine::get_engine().unwrap();
 		engine.get_view_manager().apply_canvas_native_rect(graphic);
 		let native_size = engine.get_view_manager().get_canvas_native_size();
-		let scale = native_size.x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		graphic.set_text_baseline(TextBaseline::Middle);
 		if self.resources.is_none() {
 			let detail = self.load_error_message.clone().unwrap_or_else(|| String::from("building character"));
@@ -2845,57 +3076,133 @@ impl Scene for ToonShadingScene {
 			ToonShadingScene::draw_loading_overlay(graphic, native_size, scale, 1.0, ratio, &detail);
 			return;
 		}
-		// 제목. (위 7%, 큰 글씨, 가는 줄, 작은 글씨)
-		let title_font_size = (native_size.x / scale * 0.05).clamp(26.0, 58.0) * scale;
+		// 제목. (위 7%, 큰 글씨, 가는 줄, 작은 글씨. 좁은 화면은 글자 24px, 간격 0.32em)
+		let is_narrow_screen = native_size.x / scale <= NARROW_SCREEN_WIDTH;
+		let title_font_size = if is_narrow_screen { 24.0 * scale } else { (native_size.x / scale * 0.05).clamp(26.0, 58.0) * scale };
+		let title_spacing = title_font_size * if is_narrow_screen { 0.32 } else { 0.5 };
+		// 세로: 제목 줄 상자 위 끝이 화면 7%, 그 아래 틈 14 에 가는 줄 1, 틈 12 에 부제 줄 상자. (원본 #titleDivider margin 14px auto 12px)
+		// 줄 상자 높이는 크롬에서 잰 line-height normal. (TITLE_LINE_HEIGHT_RATIO, SUBTITLE_LINE_HEIGHT_RATIO)
 		let title_center_x = native_size.x * 0.5;
-		let title_y = native_size.y * 0.07 + title_font_size * 0.5;
+		let title_line_height = (title_font_size / scale * TITLE_LINE_HEIGHT_RATIO).round() * scale;
+		let title_y = native_size.y * 0.07 + title_line_height * 0.5;
 		graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 1.0));
 		graphic.set_font_string(&format!("200 {}px sans-serif", title_font_size));
-		ToonShadingScene::draw_spaced_text(graphic, "TOON SHADING", title_center_x, title_y, title_font_size * 0.5, true);
-		let divider_y = title_y + title_font_size * 0.5 + 14.0 * scale;
+		ToonShadingScene::draw_spaced_text(graphic, "TOON SHADING", title_center_x, title_y, title_spacing, true);
+		let divider_y = native_size.y * 0.07 + title_line_height + 14.0 * scale;
 		let divider_width = (240.0 * scale).min(native_size.x * 0.4);
-		for step in 0..40 {
-			let ratio = step as f64 / 39.0;
-			let alpha = (1.0 - (ratio * 2.0 - 1.0).abs()) * 0.7;
-			graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, alpha));
-			graphic.draw_rect(Rect::create(title_center_x - divider_width * 0.5 + divider_width * ratio, divider_y, divider_width / 40.0 + 0.5, scale.max(1.0)));
-		}
+		let divider_image = self.divider_image.get_or_insert_with(create_divider_image).clone();
+		graphic.draw_image(&divider_image, Vector2::create(title_center_x - divider_width * 0.5, divider_y), Vector2::create(divider_width, scale.max(1.0)));
 		let sub_font_size = (native_size.x / scale * 0.012).clamp(9.0, 12.0) * scale;
 		graphic.set_fill_color(Color::create(0.902, 0.886, 0.863, 0.78));
 		graphic.set_font_string(&format!("300 {}px sans-serif", sub_font_size));
-		ToonShadingScene::draw_spaced_text(graphic, "VANILLA-ENGINE", title_center_x, divider_y + 12.0 * scale + sub_font_size * 0.5, sub_font_size * 0.85, true);
+		let sub_line_height = (sub_font_size / scale * SUBTITLE_LINE_HEIGHT_RATIO).round() * scale;
+		ToonShadingScene::draw_spaced_text(graphic, "VANILLA ENGINE", title_center_x, divider_y + 13.0 * scale + sub_line_height * 0.5, sub_font_size * 0.85, true);
 
 		// 단추.
-		let button_font_size = 10.0 * scale;
+		let button_style = ButtonStyle::read(native_size, scale);
 		let button_list_snapshot = {
-			self.layout_buttons(graphic, native_size);
+			self.layout_buttons(native_size);
 			self.button_list.iter().map(|button| (button.label.clone(), button.rect, button.is_expression, button.name.clone())).collect::<Vec<_>>()
 		};
-		graphic.set_font_string(&format!("{}px sans-serif", button_font_size));
-		for (label, rect, is_expression, name) in button_list_snapshot.iter() {
+		graphic.set_font_string(&format!("{}px sans-serif", button_style.font_size));
+		// 색 옮겨 가기 걸음. (지난 그리기부터 지난 시간, 0.1 초 상한)
+		let now_instant = web_time::Instant::now();
+		let transition_seconds = self.last_draw_instant.map(|last_instant| now_instant.duration_since(last_instant).as_secs_f64().min(0.1)).unwrap_or(0.0);
+		self.last_draw_instant = Some(now_instant);
+		let ease = create_bezier_easing(0.25, 0.1, 0.25, 1.0);
+		let pointer_position = engine.get_input_manager().get_canvas_native_input_position();
+		// 처음 그리는 단추는 지금 상태 그대로 둔다. (원본은 단추를 만들 때 고른 단추에 active 를 붙여 옮겨 가지 않는다)
+		let is_first_button_draw = self.button_active_progress.len() != button_list_snapshot.len();
+		if is_first_button_draw {
+			self.button_hover_progress = vec![0.0; button_list_snapshot.len()];
+			self.button_active_progress = vec![0.0; button_list_snapshot.len()];
+		}
+		// 단추 꼴. (원본 .expressionButton: 바탕 rgba(14, 12, 14, 0.5), 테두리 rgba(242, 236, 226, 0.18), 글자 0.78.
+		// 올려 두면 테두리 0.45 와 흰 글자(:hover), 고르면 금빛 바탕과 테두리에 짙은 글자(.active 가 :hover 보다 뒤라 이긴다))
+		let normal_style = [Color::create(0.055, 0.047, 0.055, 0.5), Color::create(0.949, 0.925, 0.886, 0.18), Color::create(0.949, 0.925, 0.886, 0.78)];
+		let hover_style = [Color::create(0.055, 0.047, 0.055, 0.5), Color::create(0.949, 0.925, 0.886, 0.45), Color::create(1.0, 1.0, 1.0, 1.0)];
+		let active_style = [Color::create(0.91, 0.788, 0.541, 0.95), Color::create(0.91, 0.788, 0.541, 1.0), Color::create(0.165, 0.125, 0.086, 1.0)];
+		let is_menu_open = self.context_menu_position.is_some();
+		for (button_index, (label, rect, is_expression, name)) in button_list_snapshot.iter().enumerate() {
 			let is_active = if *is_expression { self.active_expression == *name } else { self.active_animation == *name };
-			if is_active {
-				graphic.set_fill_color(Color::create(0.91, 0.788, 0.541, 0.95));
+			let is_hovered = !is_menu_open && rect_contains(*rect, pointer_position);
+			let active_target = if is_active { 1.0 } else { 0.0 };
+			let hover_target = if is_hovered { 1.0 } else { 0.0 };
+			if is_first_button_draw {
+				self.button_active_progress[button_index] = active_target;
 			}
-			else {
-				graphic.set_fill_color(Color::create(0.055, 0.047, 0.055, 0.5));
-			}
+			self.button_active_progress[button_index] = step_transition(self.button_active_progress[button_index], active_target, transition_seconds, BUTTON_TRANSITION_SECONDS);
+			self.button_hover_progress[button_index] = step_transition(self.button_hover_progress[button_index], hover_target, transition_seconds, BUTTON_TRANSITION_SECONDS);
+			let hover_ratio = ease(self.button_hover_progress[button_index]);
+			let active_ratio = ease(self.button_active_progress[button_index]);
+			let style: Vec<Color> = (0..3).map(|part_index| mix_color(mix_color(normal_style[part_index], hover_style[part_index], hover_ratio), active_style[part_index], active_ratio)).collect();
+			graphic.set_fill_color(style[0]);
 			ToonShadingScene::blur_backdrop(&mut self.backdrop_view, graphic, *rect, rect.size.y * 0.5, 8.0);
 			graphic.draw_round_rect(*rect, rect.size.y * 0.5);
-			if is_active {
-				graphic.set_stroke_color(Color::create(0.91, 0.788, 0.541, 1.0));
-			}
-			else {
-				graphic.set_stroke_color(Color::create(0.949, 0.925, 0.886, 0.18));
-			}
+			graphic.set_stroke_color(style[1]);
 			graphic.draw_stroke_round_rect(*rect, rect.size.y * 0.5, scale.max(1.0));
-			if is_active {
-				graphic.set_fill_color(Color::create(0.165, 0.125, 0.086, 1.0));
+			graphic.set_fill_color(style[2]);
+			ToonShadingScene::draw_spaced_text(graphic, label, rect.position.x + rect.size.x * 0.5, rect.position.y + rect.size.y * 0.5, button_style.letter_spacing, true);
+		}
+
+		// 크레딧. (사이트 링크보다 먼저 그려 겹치면 링크 알약이 덮는다, 원본 DOM 차례. 왼쪽 아래, 저작권 있는 자산. 왼쪽 18, 아래 16, 글자 9.5px, 간격 0.16em, 줄 높이 1.9.
+		// 좁은 화면은 왼쪽과 오른쪽 10, 아래 10, 글자 8px, 간격 0.08em, 줄 높이 1.6. 쓸 수 있는 폭을 넘는 줄은 원본처럼 낱말 사이에서 나눈다)
+		let footer_font_size = if is_narrow_screen { 8.0 * scale } else { 9.5 * scale };
+		let footer_spacing = footer_font_size * if is_narrow_screen { 0.08 } else { 0.16 };
+		let footer_left = if is_narrow_screen { 10.0 * scale } else { 18.0 * scale };
+		let footer_bottom = if is_narrow_screen { 10.0 * scale } else { 16.0 * scale };
+		let footer_line_height = footer_font_size * if is_narrow_screen { 1.6 } else { 1.9 };
+		let footer_maximum_width = native_size.x - footer_left - if is_narrow_screen { 10.0 * scale } else { 0.0 };
+		graphic.set_font_string(&format!("{}px sans-serif", footer_font_size));
+		// 줄마다 (글, 원본 줄 안의 첫 글자 차례, 원본 줄 번호). 나눈 줄은 원본 줄에서 낱말 사이 공백 하나를 건너 이어진다.
+		let mut footer_line_list: Vec<(String, usize, usize)> = Vec::new();
+		for (source_index, segment_list) in FOOTER_LINES.iter().enumerate() {
+			let source: String = segment_list.iter().map(|segment| segment.0).collect();
+			let mut character_offset = 0;
+			for line in ToonShadingScene::wrap_spaced_text(graphic, &source, footer_maximum_width, footer_spacing) {
+				let character_count = line.chars().count();
+				footer_line_list.push((line, character_offset, source_index));
+				character_offset += character_count + 1;
 			}
-			else {
-				graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 0.78));
+		}
+		self.footer_link_list.clear();
+		let base_color = Color::create(0.949, 0.925, 0.886, 0.42);
+		let link_color = Color::create(0.949, 0.925, 0.886, 0.55);
+		graphic.set_text_align(TextAlign::Left);
+		for (line_index, (line, character_offset, source_index)) in footer_line_list.iter().enumerate() {
+			let y = native_size.y - footer_bottom - footer_line_height * (footer_line_list.len() - line_index) as f64 + footer_line_height * 0.5;
+			// 글자마다 속한 조각의 색으로 그리고, 링크 조각은 그 줄 안의 자리를 모은다. (원본 #footerNote a)
+			let mut segment_ranges: Vec<(usize, usize, Option<&'static str>)> = Vec::new();
+			let mut segment_start = 0;
+			for (segment_text, url) in FOOTER_LINES[*source_index].iter() {
+				let segment_end = segment_start + segment_text.chars().count();
+				segment_ranges.push((segment_start, segment_end, *url));
+				segment_start = segment_end;
 			}
-			ToonShadingScene::draw_spaced_text(graphic, label, rect.position.x + rect.size.x * 0.5, rect.position.y + rect.size.y * 0.5, 1.8 * scale, true);
+			let mut cursor = footer_left;
+			let mut link_start: Option<(f64, &'static str)> = None;
+			for (character_index, character) in line.chars().enumerate() {
+				let source_character_index = character_offset + character_index;
+				let url = segment_ranges.iter().find(|(start, end, _)| source_character_index >= *start && source_character_index < *end).and_then(|(_, _, url)| *url);
+				if let Some((start_x, start_url)) = link_start {
+					if url != Some(start_url) {
+						self.footer_link_list.push((Rect::create(start_x, y - footer_line_height * 0.5, cursor - start_x, footer_line_height), start_url));
+						link_start = None;
+					}
+				}
+				if link_start.is_none() {
+					if let Some(url) = url {
+						link_start = Some((cursor, url));
+					}
+				}
+				let character_text = character.to_string();
+				graphic.set_fill_color(if url.is_some() { link_color } else { base_color });
+				graphic.draw_fill_text(&character_text, cursor, y);
+				cursor += graphic.measure_text(&character_text).width + footer_spacing;
+			}
+			if let Some((start_x, start_url)) = link_start {
+				self.footer_link_list.push((Rect::create(start_x, y - footer_line_height * 0.5, cursor - start_x, footer_line_height), start_url));
+			}
 		}
 
 		// 사이트 링크. (아래 가운데 알약)
@@ -2903,14 +3210,17 @@ impl Scene for ToonShadingScene {
 		graphic.set_font_string(&format!("300 {}px sans-serif", link_font_size));
 		let link_spacing = link_font_size * 0.45;
 		let link_text = "VANILLAPUNCH.COM";
-		let link_width = ToonShadingScene::measure_spaced(graphic, link_text, link_spacing) + 44.0 * scale;
-		let link_height = link_font_size * 1.2 + 20.0 * scale;
+		// 크기는 원본 #homeLink(안쪽 여백 10px 22px, 테두리 1)를 크롬에서 잰 값. (글자 폭은 글자 크기당 16.6, 12px 이면 245.2 x 37, 9px 이면 195.4 x 33)
+		let link_width = (46.0 + link_font_size / scale * HOME_LINK_TEXT_WIDTH_RATIO) * scale;
+		let link_height = (22.0 + (link_font_size / scale * SUBTITLE_LINE_HEIGHT_RATIO).round()) * scale;
 		let link_rect = Rect::create(title_center_x - link_width * 0.5, native_size.y - native_size.y * 0.055 - link_height, link_width, link_height);
 		self.link_rect = link_rect;
-		let is_link_hovered = rect_contains(link_rect, Engine::get_engine().unwrap().get_input_manager().get_canvas_native_input_position());
+		let is_link_hovered = !is_menu_open && rect_contains(link_rect, pointer_position);
+		self.link_hover_progress = step_transition(self.link_hover_progress, if is_link_hovered { 1.0 } else { 0.0 }, transition_seconds, LINK_TRANSITION_SECONDS);
+		let link_hover_ratio = ease(self.link_hover_progress);
 		ToonShadingScene::blur_backdrop(&mut self.backdrop_view, graphic, link_rect, link_height * 0.5, 8.0);
 		// 올려 둔 때의 광채. (원본 #homeLink:hover box-shadow: 0 0 22px rgba(255, 226, 180, 0.3), 바깥 광채라 알약 안은 비운다)
-		if is_link_hovered {
+		if link_hover_ratio > 0.0 {
 			let glow_margin = (22.0 * scale * 2.0).ceil();
 			let glow_key = [link_rect.size.x.to_bits(), link_rect.size.y.to_bits(), scale.to_bits()];
 			if self.link_glow_image.as_ref().map(|cached| cached.0) != Some(glow_key) {
@@ -2928,30 +3238,34 @@ impl Scene for ToonShadingScene {
 				self.link_glow_image = Some((glow_key, canvas.to_image()));
 			}
 			if let Some((_, glow_image)) = &self.link_glow_image {
+				let global_alpha = graphic.get_global_alpha();
+				graphic.set_global_alpha(global_alpha * link_hover_ratio);
 				graphic.draw_image(glow_image, Vector2::create(link_rect.position.x - glow_margin, link_rect.position.y - glow_margin), Vector2::create(link_rect.size.x + glow_margin * 2.0, link_rect.size.y + glow_margin * 2.0));
+				graphic.set_global_alpha(global_alpha);
 			}
 		}
 		// 올려 둔 때: 글자 흰색, 테두리 금빛, 바탕 짙게. (원본 #homeLink:hover)
-		graphic.set_fill_color(if is_link_hovered { Color::create(0.157, 0.133, 0.118, 0.6) } else { Color::create(0.055, 0.047, 0.055, 0.45) });
+		graphic.set_fill_color(mix_color(Color::create(0.055, 0.047, 0.055, 0.45), Color::create(0.157, 0.133, 0.118, 0.6), link_hover_ratio));
 		graphic.draw_round_rect(link_rect, link_height * 0.5);
-		graphic.set_stroke_color(if is_link_hovered { Color::create(1.0, 0.886, 0.706, 0.85) } else { Color::create(0.949, 0.925, 0.886, 0.3) });
+		graphic.set_stroke_color(mix_color(Color::create(0.949, 0.925, 0.886, 0.3), Color::create(1.0, 0.886, 0.706, 0.85), link_hover_ratio));
 		graphic.draw_stroke_round_rect(link_rect, link_height * 0.5, scale.max(1.0));
-		graphic.set_fill_color(if is_link_hovered { Color::create(1.0, 1.0, 1.0, 1.0) } else { Color::create(0.949, 0.925, 0.886, 0.8) });
+		graphic.set_fill_color(mix_color(Color::create(0.949, 0.925, 0.886, 0.8), Color::create(1.0, 1.0, 1.0, 1.0), link_hover_ratio));
 		ToonShadingScene::draw_spaced_text(graphic, link_text, title_center_x, link_rect.position.y + link_height * 0.5, link_spacing, true);
 
-		// 크레딧. (왼쪽 아래, 저작권 있는 자산)
-		let footer_font_size = 9.5 * scale;
-		graphic.set_font_string(&format!("{}px sans-serif", footer_font_size));
-		graphic.set_fill_color(Color::create(0.949, 0.925, 0.886, 0.42));
-		let footer_line_list = [
-			"DRAG TO ORBIT, WHEEL OR PINCH TO ZOOM, RIGHT-DRAG OR TWO FINGERS TO PAN, DOUBLE-CLICK TO FOCUS",
-			"CHARACTER: VRM1 CONSTRAINT TWIST SAMPLE \u{00A9} 2022 PIXIV INC. (VRM PUBLIC LICENSE 1.0)",
-			"ANIMATION: QUATERNIUS UNIVERSAL ANIMATION LIBRARY 1, 2 (CC0)",
-		];
-		let footer_line_height = footer_font_size * 1.9;
-		for (line_index, line) in footer_line_list.iter().enumerate() {
-			let y = native_size.y - 16.0 * scale - footer_line_height * (footer_line_list.len() - line_index) as f64 + footer_line_height * 0.5;
-			ToonShadingScene::draw_spaced_text(graphic, line, 18.0 * scale, y, footer_font_size * 0.16, false);
+		// 마우스 커서. (원본 CSS: 끄는 동안 grabbing, 캔버스는 grab, 단추와 링크와 옵션 줄과 메뉴 항목은 pointer, 옵션 패널과 메뉴의 나머지는 기본)
+		let is_pointer_target = if let Some(menu_rect) = self.context_menu_rect.filter(|_| is_menu_open) {
+			rect_contains(menu_rect, pointer_position) && ((pointer_position.y - menu_rect.position.y) / scale - 6.0) >= 0.0 && ((pointer_position.y - menu_rect.position.y) / scale - 6.0) < CONTEXT_MENU_ITEMS.len() as f64 * 28.0
+		}
+		else if rect_contains(self.panel_rect, pointer_position) {
+			self.is_panel_pointer_target(pointer_position, scale)
+		}
+		else {
+			button_list_snapshot.iter().any(|(_, rect, _, _)| rect_contains(*rect, pointer_position)) || rect_contains(link_rect, pointer_position) || self.footer_link_list.iter().any(|(rect, _)| rect_contains(*rect, pointer_position))
+		};
+		let is_over_panel = rect_contains(self.panel_rect, pointer_position) || self.context_menu_rect.filter(|_| is_menu_open).map(|menu_rect| rect_contains(menu_rect, pointer_position)).unwrap_or(false);
+		engine.get_pointer_cursor_mut().set_screen_cursor(if self.drag_position.is_some() { "grabbing" } else if is_over_panel { "default" } else { "grab" });
+		if is_pointer_target && self.drag_position.is_none() {
+			engine.get_pointer_cursor().mark_over_button();
 		}
 
 		// 렌더링 정보. (옵션 패널의 높이 한계를 정한다)
@@ -2983,16 +3297,24 @@ impl Scene for ToonShadingScene {
 			return;
 		}
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		// 두 손가락이 닿은 동안은 끌기를 시작하지 않는다. (원본 pointerdown 의 두 번째 포인터)
 		if self.is_pinching || ToonShadingScene::active_touch_positions(engine, scale).len() >= 2 {
 			self.drag_position = None;
 			return;
 		}
 		self.is_link_pressed = false;
+		self.pressed_footer_link = None;
 		if self.context_menu_position.is_none() && rect_contains(self.link_rect, native_position) {
 			self.is_link_pressed = true;
 			return;
+		}
+		// 크레딧 링크. (원본 #footerNote a 는 pointer-events: auto 라 누르면 화면 끌기가 시작되지 않는다)
+		if self.context_menu_position.is_none() {
+			if let Some(link_index) = self.footer_link_list.iter().position(|(rect, _)| rect_contains(*rect, native_position)) {
+				self.pressed_footer_link = Some(link_index);
+				return;
+			}
 		}
 		let (is_right, is_shift) = {
 			let input_manager = engine.get_input_manager();
@@ -3027,11 +3349,12 @@ impl Scene for ToonShadingScene {
 		}
 		// 옵션 패널.
 		if rect_contains(self.panel_rect, native_position) {
-			if (native_position.y - self.panel_rect.position.y) / scale + self.panel_scroll < PANEL_TITLE_HEIGHT {
+			// 내용 상자는 테두리 1 안쪽이다.
+			if (native_position.y - self.panel_rect.position.y) / scale - 1.0 + self.panel_scroll < PANEL_TITLE_HEIGHT {
 				self.is_panel_collapsed = !self.is_panel_collapsed;
 			}
 			else if !self.is_panel_collapsed {
-				let content_y = (native_position.y - self.panel_rect.position.y) / scale + self.panel_scroll - PANEL_TITLE_HEIGHT;
+				let content_y = (native_position.y - self.panel_rect.position.y) / scale - 1.0 + self.panel_scroll - PANEL_TITLE_HEIGHT;
 				for (kind, row_y, row_height) in build_panel_rows().iter() {
 					if content_y >= *row_y && content_y < row_y + row_height {
 						match *kind {
@@ -3093,7 +3416,7 @@ impl Scene for ToonShadingScene {
 	fn touch_move(&mut self, _view_input_position: Vector2) {
 		let engine = Engine::get_engine().unwrap();
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
-		let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+		let scale = CSS_PIXEL_SCALE;
 		if self.is_pinching {
 			return;
 		}
@@ -3133,6 +3456,15 @@ impl Scene for ToonShadingScene {
 			}
 			return;
 		}
+		// 크레딧 링크. (누른 링크 위에서 떼면 그 주소를 새 창으로 연다)
+		if let Some(link_index) = self.pressed_footer_link.take() {
+			if let Some((rect, url)) = self.footer_link_list.get(link_index) {
+				if rect_contains(*rect, engine.get_input_manager().get_canvas_native_input_position()) {
+					engine.open_url(url);
+				}
+			}
+			return;
+		}
 		if self.drag_position.is_some() && self.drag_is_right && !self.has_panned {
 			self.context_menu_position = Some(engine.get_input_manager().get_canvas_native_input_position());
 		}
@@ -3149,7 +3481,7 @@ impl Scene for ToonShadingScene {
 		let native_position = engine.get_input_manager().get_canvas_native_input_position();
 		if rect_contains(self.panel_rect, native_position) {
 			if !self.is_panel_collapsed {
-				let scale = engine.get_view_manager().get_canvas_native_size().x / 1280.0;
+				let scale = CSS_PIXEL_SCALE;
 				self.panel_scroll = (self.panel_scroll + wheel_delta.y / scale).max(0.0);
 			}
 			return;
@@ -3167,6 +3499,7 @@ fn main() {
 	engine_configuration.title = String::from("toon shading (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;
 	engine_configuration.window_size = Vector2::create(1280.0, 720.0);
+	engine_configuration.asset_directory_paths = vec![PathBuf::from(EXAMPLE_ASSET_DIRECTORY)];
 	let engine = Engine::new(engine_configuration);
 	// 렌더 배율 상한 2. (원본 index.html 의 Math.min(devicePixelRatio, 2))
 	engine.get_view_manager_mut().set_max_render_pixel_ratio(2.0);

@@ -6,10 +6,10 @@
 //!   - surface_chunk: void applySurface(inout ToonSurface surface) 를 정의한다. 엔진이 꼭짓점 색, 텍스처, 데칼을 셈한 뒤, 틴트와 빛 전에 부른다.
 //!     ToonSurface { vec3 baseColor (감마 색 공간은 sRGB, 선형 색 공간은 선형, sRGB 색을 섞을 때는 toSurfaceColor 로 바꿔 넣는다), float alpha, vec3 emission (선형), vec3 normal (월드, 단위), float glow (꼭짓점 빛남), bool isUnlit,
 //!                   vec4 detail (꼭짓점 무늬 번호와 무늬 색), vec2 uv, vec2 uv1 (2 번 UV, 없으면 (0, 1)), vec3 localPosition (모형 좌표), vec3 worldPosition, vec3 viewDirection (면에서 카메라 쪽, 단위),
-//!                 float shadeOffset (빛을 받는 몫에 더할 값, 그늘 경계를 옮김), float specularMask (하이라이트 배), float rimMask (림 빛 배) }
+//!                 float shadeOffset (빛을 받는 몫에 더할 값, 그늘 경계를 옮김), float specularMask (하이라이트 배), float rimMask (림 빛 배), float matcapMask (매트캡 세기 배, 그리기 꼴 mask_texture 의 B, 없으면 1) }
 //!   - light_chunk: void applyLight(ToonSurface surface, inout ToonLighting lighting) 를 정의한다. 엔진이 해, 바탕빛, 채움, 점광과 스포트라이트, 하이라이트, 림을 모은 뒤 합치기 전에 부른다.
 //!     ToonLighting { vec3 irradiance (바탕색에 곱할 빛, 그늘 램프를 거친 것), vec3 specular (더할 하이라이트), vec3 rim (더할 림 빛), float shadow (0 ~ 1), float sunLevel (해를 받는 밝기 단계 0 ~ 1) }
-//!   합치기는 바탕색 x irradiance + specular x specularMask + rim x rimMask + 빛남 이다.
+//!   합치기는 max(바탕색 x irradiance, 바탕색 x minimumBrightness) + specular x specularMask + rim x rimMask + 빛남 이다. (minimumBrightness 는 그리기 꼴 minimum_brightness, 기본 0)
 //!   - vertex_chunk: 정점 셰이더(몸, 바깥선, 그림자 깊이 셋 모두)의 맨 위 칸에 들어가고 void applyVertex(inout ToonVertex vertex) 를 정의한다. 월드로 옮기기 전에 부른다.
 //!     ToonVertex { vec3 localPosition, vec3 localNormal, vec3 color, vec2 material, vec4 detail, vec2 uv, vec2 uv1, vec4 tint, vec4 emissive, mat4 modelMatrix }
 //!     인스턴스 꼴(ToonInstanceLayout)의 사용자 어트리뷰트는 그 이름의 in 으로 읽는다. 셋 모두에 들어가므로 몸에만 있는 out 은 쓰지 않는다. (꼭짓점 어트리뷰트 이름 대신 vertex 의 칸을 쓴다)
@@ -116,6 +116,53 @@ pub enum ToonMatcapBlend {
 }
 
 //==============================================================================
+/// 그늘 색 텍스처를 쓰는 방식. (Multiply 는 그늘 쪽 바탕색에 텍셀을 곱함, Replace 는 그늘 쪽 바탕색을 텍셀로 바꿈, 원본 ToonShadeColorBlend)
+/// - Multiply 는 길티기어 Xrd 의 틴트 텍스처(그늘에서 얼마나 어두워지는지), Replace 는 유니티 툰 셰이더의 1st Shade Map 과 lilToon 의 그늘 색 텍스처(그늘 색을 그림으로) 꼴이다.
+/// - Replace 로 유니티 툰 셰이더처럼 쓰려면 그늘 램프의 그늘 단 색을 밝게 두어 텍스처 색이 그대로 보이게 한다.
+///
+/// # 예제
+/// 그늘 쪽만 붉은 기를 곱하기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonShadeColorBlend, ToonTextureOptions, Vector3};
+///
+/// fn draw_tinted_shade(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let shade_color_texture = renderer.create_texture(gl, 1, 1, &[230, 150, 170, 255], ToonTextureOptions { is_mipmapped: false, ..ToonTextureOptions::default() })?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { shade_color_texture: Some(shade_color_texture), shade_color_blend: ToonShadeColorBlend::Multiply, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_texture(gl, shade_color_texture);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonShadeColorBlend {
+	/// 그늘 쪽 바탕색에 텍셀을 곱한다.
+	#[default]
+	Multiply,
+	/// 그늘 쪽 바탕색을 텍셀로 바꾼다.
+	Replace,
+}
+
+//==============================================================================
+/// 머리카락 결 접선의 UV 쪽. (V 는 UV 의 v 쪽, U 는 u 쪽, 원본 그리기 꼴 hairTangentAxis 의 "v", "u")
+/// - 접선은 노멀 맵과 같은 화면 미분 틀에서 읽으니 모형에 접선 어트리뷰트가 없어도 된다. 머리카락 결이 v 를 따라 내려가는 UV 면 V(기본), u 를 따라가면 U 다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonHairTangentAxis {
+	/// UV 의 v 쪽 접선. (원본 "v")
+	#[default]
+	V,
+	/// UV 의 u 쪽 접선. (원본 "u")
+	U,
+}
+
+//==============================================================================
 /// 인스턴스 버퍼의 쓰임. (Static 은 한 번 올리고 오래 그림, Dynamic 은 자주 고침)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,7 +220,7 @@ pub struct ToonMaterialChunks {
 /// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
 /// 		..ToonMaterialChunks::default()
 /// 	});
-/// 	if !renderer.prepare_material(gl, Some(&material), None) {
+/// 	if !renderer.prepare_material(gl, Some(&material), None, false) {
 /// 		return Err(format!("shader failed: {}", material.get_name()));
 /// 	}
 /// 	Ok(())
@@ -184,6 +231,8 @@ pub struct ToonMaterialChunks {
 pub struct ToonMaterial {
 	id: u32,
 	chunks: ToonMaterialChunks,
+	/// 유니폼 조각의 샘플러 수. (원본 #samplerCount, 조각이 바뀌지 않아 지을 때 센다)
+	sampler_count: usize,
 }
 
 impl ToonMaterial {
@@ -197,7 +246,8 @@ impl ToonMaterial {
 	/// 새 머티리얼. (번호는 머티리얼마다 다르다)
 	//==============================================================================
 	pub fn new(chunks: ToonMaterialChunks) -> ToonMaterial {
-		ToonMaterial { id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed), chunks }
+		let sampler_count = read_sampler_count(&chunks.uniform_chunk);
+		ToonMaterial { id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed), chunks, sampler_count }
 	}
 
 	//==============================================================================
@@ -259,6 +309,150 @@ impl ToonMaterial {
 	pub fn get_vertex_chunk(&self) -> &str {
 		&self.chunks.vertex_chunk
 	}
+
+	//==============================================================================
+	/// 유니폼 조각이 선언한 샘플러 수. (원본 getSamplerCount, 몸 조각 셰이더의 샘플러 한도 TOON_MAXIMUM_SOLID_SAMPLERS 를 셀 때 렌더러가 쓴다)
+	/// - 주석을 빼고 uniform 선언 가운데 형식이 sampler 인 것(sampler2D, samplerCube, isampler2D 같은 것)을 센다. 배열은 원소 수다.
+	/// - 쓰지 않는 선언도 센다. (셰이더 컴파일러가 빼 줄지는 기기마다 달라 어느 기기에서나 같게 센다)
+	///
+	/// # 돌려줌
+	/// 샘플러 수. (없으면 0)
+	///
+	/// # 예제
+	/// 배열과 값 유니폼이 섞인 조각의 샘플러 세기
+	/// ```rust
+	/// use vanilla::{ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("stripes"), uniform_chunk: String::from("uniform sampler2D stripeTexture;\nuniform sampler2D noiseTextures[2];\nuniform float stripeShift;\n"), ..ToonMaterialChunks::default() });
+	/// assert_eq!(material.get_sampler_count(), 3);
+	/// ```
+	//==============================================================================
+	pub fn get_sampler_count(&self) -> usize {
+		self.sampler_count
+	}
+}
+
+//==============================================================================
+/// GLSL 글의 sampler 유니폼 수 세기. (원본 readSamplerCount, ToonMaterial::get_sampler_count)
+/// - 원본 정규식과 같은 꼴을 읽는다: 블록 주석, 줄 주석을 빈칸으로 바꾼 뒤 `\buniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+([^;{]+);`.
+///   형식이 `^[iu]?sampler` 로 시작하는 것만 세고, 선언자를 쉼표로 나눠 `[숫자]` 가 있으면 그 수, 없으면 하나.
+//==============================================================================
+fn read_sampler_count(source: &str) -> usize {
+	let text = remove_line_comments(&remove_block_comments(source));
+	let bytes = text.as_bytes();
+	let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+	let is_space = |byte: u8| byte.is_ascii_whitespace() || byte == 0x0b;
+	// 낱말(\w+) 끝 자리.
+	let read_word_end = |start: usize| {
+		let mut end = start;
+		while end < bytes.len() && is_word(bytes[end]) {
+			end += 1;
+		}
+		end
+	};
+	// 빈칸(\s+) 끝 자리. (빈칸이 없으면 start 그대로)
+	let read_space_end = |start: usize| {
+		let mut end = start;
+		while end < bytes.len() && is_space(bytes[end]) {
+			end += 1;
+		}
+		end
+	};
+	let mut count = 0;
+	let mut position = 0;
+	while let Some(found) = text[position..].find("uniform") {
+		let start = position + found;
+		position = start + 1;
+		if start > 0 && is_word(bytes[start - 1]) {
+			continue;
+		}
+		let mut cursor = read_space_end(start + "uniform".len());
+		if cursor == start + "uniform".len() {
+			continue;
+		}
+		// 정밀도는 있어도 되고 없어도 된다. (정밀도 뒤에 빈칸이 없으면 정밀도를 형식으로 본다)
+		let precision_end = read_word_end(cursor);
+		if matches!(&text[cursor..precision_end], "lowp" | "mediump" | "highp") {
+			let after_precision = read_space_end(precision_end);
+			if after_precision > precision_end && read_word_end(after_precision) > after_precision {
+				cursor = after_precision;
+			}
+		}
+		let type_end = read_word_end(cursor);
+		if type_end == cursor {
+			continue;
+		}
+		let declarator_start = read_space_end(type_end);
+		if declarator_start == type_end {
+			continue;
+		}
+		let Some(declarator_length) = text[declarator_start..].find([';', '{']) else {
+			continue;
+		};
+		if declarator_length == 0 || bytes[declarator_start + declarator_length] == b'{' {
+			continue;
+		}
+		let type_name = &text[cursor..type_end];
+		position = declarator_start + declarator_length + 1;
+		if !(type_name.starts_with("sampler") || type_name.starts_with("isampler") || type_name.starts_with("usampler")) {
+			continue;
+		}
+		for declarator in text[declarator_start..declarator_start + declarator_length].split(',') {
+			count += read_array_size(declarator).unwrap_or(1);
+		}
+	}
+	count
+}
+
+//==============================================================================
+/// 선언자의 배열 크기. (원본 /\[\s*(\d+)\s*\]/, 처음 맞는 것, 없으면 None)
+//==============================================================================
+fn read_array_size(declarator: &str) -> Option<usize> {
+	let mut rest = declarator;
+	while let Some(open) = rest.find('[') {
+		let inside = &rest[open + 1..];
+		let trimmed = inside.trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}');
+		let digit_length = trimmed.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+		if digit_length > 0 && trimmed[digit_length..].trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}').starts_with(']') {
+			return trimmed[..digit_length].parse().ok();
+		}
+		rest = inside;
+	}
+	None
+}
+
+//==============================================================================
+/// 블록 주석을 빈칸 하나로. (원본 /\/\*[\s\S]*?\*\//g, 닫지 않은 주석은 그대로)
+//==============================================================================
+fn remove_block_comments(source: &str) -> String {
+	let mut result = String::with_capacity(source.len());
+	let mut rest = source;
+	while let Some(open) = rest.find("/*") {
+		let Some(close) = rest[open + 2..].find("*/") else {
+			break;
+		};
+		result.push_str(&rest[..open]);
+		result.push(' ');
+		rest = &rest[open + 2 + close + 2..];
+	}
+	result.push_str(rest);
+	result
+}
+
+//==============================================================================
+/// 줄 주석을 빈칸 하나로. (원본 /\/\/[^\n]*/g, 줄바꿈은 남긴다)
+//==============================================================================
+fn remove_line_comments(source: &str) -> String {
+	let mut result = String::with_capacity(source.len());
+	let mut rest = source;
+	while let Some(open) = rest.find("//") {
+		result.push_str(&rest[..open]);
+		result.push(' ');
+		rest = &rest[open + 2..];
+		rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+	}
+	result.push_str(rest);
+	result
 }
 
 //==============================================================================
@@ -302,7 +496,7 @@ pub struct ToonInstanceAttribute {
 /// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition = vertex.localPosition * instanceScale + instanceOffset; }"),
 /// 		..ToonMaterialChunks::default()
 /// 	});
-/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout));
+/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout), false);
 /// 	let data = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.5, 1.0, 0.6, 0.6, 1.0];
 /// 	renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)
 /// }
@@ -510,5 +704,23 @@ mod tests {
 		assert!(ToonInstanceLayout::new(&[("instanceLineId", 2)]).is_err());
 		assert!(ToonInstanceLayout::new(&[("instanceLineId", 1), ("first", 1), ("second", 1), ("third", 1)]).is_err());
 		assert!(ToonInstanceLayout::new(&[("instanceLineId", 1), ("first", 1), ("second", 1)]).is_ok());
+	}
+
+	//==============================================================================
+	/// 유니폼 조각의 샘플러 수는 원본 getSamplerCount 의 정규식과 같다. (주석, 정밀도, 배열, 여러 선언자, 블록, 형식 배열, 닫지 않은 주석, 기대값은 원본을 node 로 돌려 얻음)
+	//==============================================================================
+	#[test]
+	fn sampler_count_matches_original_pattern() {
+		let source_list = [
+			("/* uniform sampler2D a; */ uniform highp sampler2D b; // uniform sampler2D c;\nuniform isampler2D d[3], e;\nuniform Block { sampler2D f; };\n", 5),
+			("uniform  lowp\tsamplerCube cubeTexture ;uniform usampler3D volumes[ 2 ];uniform float x;uniform sampler2DShadow s[N];", 4),
+			("uniform highp x;uniform sampler2D[2] y;uniformsampler2D z;myuniform sampler2D w;uniform sampler2D /* unclosed", 0),
+			("uniform mediump\nsampler2D a,\nb[4] ,c;", 6),
+		];
+		for (source, expected) in source_list {
+			let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("t"), uniform_chunk: String::from(source), ..ToonMaterialChunks::default() });
+			assert_eq!(material.get_sampler_count(), expected, "{:?}", source);
+		}
+		assert_eq!(ToonMaterial::new(ToonMaterialChunks::default()).get_sampler_count(), 0);
 	}
 }

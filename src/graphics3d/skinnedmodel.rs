@@ -4065,8 +4065,14 @@ mod tests {
 	use super::*;
 	use serde_json::json;
 
-	/// 예제 애셋 폴더. (이 저장소 옆에 받아 둔 vanilla.js 저장소, 읽기만 한다. 없으면 그 시험은 건너뛴다)
-	const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+	//==============================================================================
+	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
+	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	//==============================================================================
+	fn example_asset_directory() -> std::path::PathBuf {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+	}
 
 	//==============================================================================
 	/// 시험용 GLB 바이너리 버퍼. (바이트를 붙이고 buffer_view 를 기록한다)
@@ -4425,7 +4431,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn fox_glb_from_examples() {
-		let fox_path = std::path::Path::new(EXAMPLE_ASSET_DIRECTORY).join("fox.glb");
+		let fox_path = example_asset_directory().join("fox.glb");
 		let glb_bytes = match std::fs::read(&fox_path) {
 			Ok(glb_bytes) => {
 				glb_bytes

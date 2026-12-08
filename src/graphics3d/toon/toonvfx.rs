@@ -2913,7 +2913,7 @@ impl ToonVfx {
 				crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
 			}
 			for shader_program in [&self.particle_program, &self.fireball_program, &self.band_program, &self.decal_program, &self.beam_program, &self.plume_program, &self.ribbon_program, &self.flash_program] {
-				crate::core::glstatecache::delete_program(gl, shader_program.get_program());
+				shader_program.destroy(gl);
 			}
 			if let Some(atlas_texture) = self.atlas_texture.take() {
 				crate::core::glstatecache::delete_texture(gl, atlas_texture);

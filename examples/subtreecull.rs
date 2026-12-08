@@ -308,7 +308,7 @@ impl SubtreeCullScene {
 					create_rimminer_text_button_node(node_tree, control_id, 0.0, 6.0, 446.0, 44.0, "한국어");
 				}
 				"account" => {
-					create_rimminer_label_node(node_tree, control_id, 0.0, 0.0, 360.0, RIMMINER_ROW_HEIGHT, "뚝백이", 19.0, TextAlign::Left, false);
+					create_rimminer_label_node(node_tree, control_id, 0.0, 0.0, 360.0, RIMMINER_ROW_HEIGHT, "플레이어", 19.0, TextAlign::Left, false);
 					create_rimminer_text_button_node(node_tree, control_id, 370.0, 6.0, 76.0, 44.0, "로그인");
 				}
 				_ => {
