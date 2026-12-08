@@ -651,7 +651,7 @@ impl InputManager {
 	/// use vanilla::{Engine, EngineConfiguration};
 	///
 	/// let engine = Engine::new(EngineConfiguration::new());
-	/// // 창이 없으면 아무것도 하지 않는다. (창이 있으면 커서를 숨기고 멈춘다)
+	/// // Does nothing without a window. (With a window, the cursor is hidden and held in place)
 	/// engine.set_pointer_locked(true);
 	/// let mut input_manager = engine.get_input_manager_mut();
 	/// input_manager.add_mouse_delta(3.0, -2.0);
