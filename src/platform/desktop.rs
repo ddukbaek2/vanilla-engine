@@ -30,6 +30,8 @@
 //! - 렌더 배율 상한(ViewManager.set_max_render_pixel_ratio): 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (desktop/renderscaler.rs)
 //!   입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.
 //! - 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.
+//!   하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)
+//! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다.
 //!   입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.
 //! - 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.
@@ -51,7 +53,7 @@
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{Engine, EngineRunner, PageEvent};
+use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version as GlVersion};
@@ -1275,6 +1277,107 @@ pub fn set_title(platform_window: Option<&PlatformWindow>, title: &str) {
 }
 
 //==============================================================================
+/// 창 방식 설정. (원본 Engine.setWindowMode, 전체 화면은 그 창이 있는 모니터의 경계 없는 전체 화면 winit Fullscreen::Borderless(None))
+/// - 이미 그 방식이면 아무것도 하지 않는다. 검증용 숨긴 창(VANILLA_CAPTURE_PATH)은 화면에 나오지 않게 전체 화면으로 하지 않는다.
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
+/// - `window_mode`: 바꿀 창 방식.
+///
+/// # 돌려줌
+/// 부른 뒤의 실제 창 방식. (창이 없으면 None, 맥은 전체 화면 넘어가기가 끝난 뒤 창 크기 바뀜에서 다시 읽는다)
+//==============================================================================
+pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: WindowMode) -> Option<WindowMode> {
+	let window = match platform_window {
+		Some(window) => {
+			window
+		}
+		None => {
+			return None;
+		}
+	};
+	let is_fullscreen = window.fullscreen().is_some();
+	match window_mode {
+		WindowMode::Fullscreen => {
+			if !is_fullscreen && !is_capture_window_hidden() {
+				window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+			}
+		}
+		WindowMode::Windowed => {
+			if is_fullscreen {
+				window.set_fullscreen(None);
+			}
+		}
+	}
+	get_window_mode(Some(window))
+}
+
+//==============================================================================
+/// 창 방식. (창의 지금 상태, 맥 초록 단추처럼 운영체제가 바꾼 것도 winit 이 적어 맞다)
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이.
+///
+/// # 돌려줌
+/// 창이 없으면 None.
+//==============================================================================
+pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
+	platform_window.map(|window| {
+		if window.fullscreen().is_some() {
+			WindowMode::Fullscreen
+		}
+		else {
+			WindowMode::Windowed
+		}
+	})
+}
+
+//==============================================================================
+/// 창 안쪽 크기 설정. (원본 Engine.setWindowSize, 물리 픽셀, winit request_inner_size)
+/// - 전체 화면 중이거나 너비나 높이가 0 이면 바꾸지 않는다. 바뀐 크기는 WindowEvent::Resized 로 들어온다.
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이. (None 이면 false)
+/// - `width`, `height`: 창 안쪽 크기. (물리 픽셀)
+///
+/// # 돌려줌
+/// 요청을 넘겼으면 true.
+//==============================================================================
+pub fn set_window_size(platform_window: Option<&PlatformWindow>, width: u32, height: u32) -> bool {
+	let window = match platform_window {
+		Some(window) => {
+			window
+		}
+		None => {
+			return false;
+		}
+	};
+	if width == 0 || height == 0 || window.fullscreen().is_some() {
+		return false;
+	}
+	let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+	true
+}
+
+//==============================================================================
+/// 모니터 크기 읽기. (원본 Engine.readMonitorSize, 창이 있는 모니터의 물리 픽셀 크기, winit current_monitor)
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이.
+///
+/// # 돌려줌
+/// (너비, 높이). 창이 없거나 모니터를 모르면 None.
+//==============================================================================
+pub fn read_monitor_size(platform_window: Option<&PlatformWindow>) -> Option<(u32, u32)> {
+	let monitor = platform_window?.current_monitor()?;
+	let monitor_size = monitor.size();
+	if monitor_size.width == 0 || monitor_size.height == 0 {
+		return None;
+	}
+	Some((monitor_size.width, monitor_size.height))
+}
+
+//==============================================================================
 /// 애셋 바이트 읽기. (파일을 그 자리에서 읽고 끝낸다. 엔진 캐시 없이 늘 새로 읽어 is_no_cache 를 켠 웹 fetch 처럼 지금 내용이다. 읽은 파일은 리소스 사용량에 적는다)
 ///
 /// # 인자
@@ -1420,6 +1523,7 @@ impl DesktopApplication {
 		let is_auto_resize = engine_configuration.auto_resize_on_window_resize;
 		let is_virtual_keyboard_ignored = engine_configuration.ignore_virtual_keyboard_resize;
 		let max_canvas_aspect_ratio = engine_configuration.max_canvas_aspect_ratio;
+		let min_canvas_aspect_ratio = engine_configuration.min_canvas_aspect_ratio;
 		drop(engine_configuration);
 		let is_text_field_focused = self.engine_runner.engine.get_input_manager().get_text_input().get_active_field_state().map(|field_state| field_state.use_dominput).unwrap_or(false);
 		let (canvas_left, canvas_top, canvas_width, canvas_height) = if is_auto_resize {
@@ -1435,10 +1539,9 @@ impl DesktopApplication {
 				}
 			}
 			self.applied_client_size = Some((viewport_width, viewport_height));
-			// 캔버스 비 상한이 있으면 원본처럼 캔버스를 줄여 가운데에 둔다. (논리 좌표, 내림)
-			if max_canvas_aspect_ratio > 0.0 {
-				let canvas_width = viewport_width.min(viewport_height * max_canvas_aspect_ratio).floor();
-				let canvas_height = viewport_height.min(viewport_width * max_canvas_aspect_ratio).floor();
+			// 캔버스 비 상한이나 하한이 있으면 원본처럼 캔버스를 줄여 가운데에 둔다. (논리 좌표, 내림)
+			if max_canvas_aspect_ratio > 0.0 || min_canvas_aspect_ratio > 0.0 {
+				let (canvas_width, canvas_height) = crate::platform::fit_canvas_aspect_ratio(viewport_width, viewport_height, max_canvas_aspect_ratio, min_canvas_aspect_ratio);
 				(((viewport_width - canvas_width) * 0.5).floor(), ((viewport_height - canvas_height) * 0.5).floor(), canvas_width, canvas_height)
 			}
 			else {
@@ -1927,6 +2030,10 @@ impl ApplicationHandler for DesktopApplication {
 				self.is_minimized = physical_size.width == 0 || physical_size.height == 0 || is_window_minimized;
 				self.update_page_visibility();
 				self.resize();
+				// 전체 화면이 바뀌면 창 크기도 바뀌어 여기로 온다. (맥 초록 단추처럼 운영체제가 바꾼 것도) 실제 상태를 읽어 바뀌었으면 알린다.
+				if let Some(window_mode) = get_window_mode(self.window_state.as_ref().map(|window_state| &window_state.window)) {
+					self.engine_runner.engine.update_window_mode(window_mode);
+				}
 			}
 			WindowEvent::ScaleFactorChanged { .. } => {
 				self.resize();
