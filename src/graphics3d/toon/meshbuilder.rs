@@ -6,7 +6,7 @@
 //!   무늬 번호와 색의 뜻은 그리는 셰이더가 정한다. (0 이면 무늬 없음)
 //! - 텍스처 좌표(UV)는 꼭짓점 배열 밖의 uv_data 에 꼭짓점마다 2 씩 따로 담는다. UV 를 준 꼭짓점이 하나라도 있으면 나머지는 0 으로 채운다. (도형의 uvs, add_triangles_with_uvs)
 //! - 2 번 UV 도 같은 꼴로 uv1_data 에 담는다. (도형의 uvs1, add_triangles_with_uvs 의 uvs1, GLB 의 TEXCOORD_1, 천사 고리처럼 두 번째 펼침을 읽는 것)
-//!   (0, 0) 이 그림의 왼쪽 위다. (glTF 와 같음) 상자는 면마다 0 ~ 1, 구는 경도와 위도로 0 ~ 1 이다.
+//!   (0, 0) 이 그림의 왼쪽 위다. (glTF 와 같음) 기본 도형은 모두 uvs 를 짓는다. 도형마다의 펼침은 ToonGeometry 와 각 create_*_geometry 설명에 있다.
 //! - 재질 범위(material_ranges)는 몸의 꼭짓점 번호 가운데 한 재질이 든 자리다. GLB 읽기가 프리미티브마다 담는다. (재질 이름, extras, 텍스처, ToonDrawOptions 의 index_start, index_count)
 //! - 바깥선은 부품의 점마다 같은 굵기로 민 껍데기다. 뒷면만 그리므로 따로 담는다. (inverted hull)
 //! - 모프 타깃(블렌드 셰이프)은 add_morph_targets(몸), add_outline_morph_targets(껍데기)로 담는다. 이름이 같은 타깃은 한 타깃으로 모이고, read_arrays 가 델타가 든 꼭짓점 범위 하나에 촘촘한 델타를 담는다. (ToonRenderer 가 그리기 꼴의 morph_weights 로 건다)
@@ -34,12 +34,16 @@ const DEGENERATE_AREA: f64 = 1e-12;
 
 //==============================================================================
 /// 기본 도형. (가운데가 원점인 자리, 노멀, 꼭짓점 번호)
-/// - uvs 는 점마다 텍스처 좌표 둘이다. (상자와 구만 짓는다, 비면 없음)
+/// - uvs 는 점마다 텍스처 좌표 둘이다. (create_*_geometry 가 모두 짓는다, 직접 지은 도형은 비어도 되고 비면 없음)
+///   v 는 위가 0 이다. (그림의 첫 줄이 v 0, GLB 의 TEXCOORD_0 과 같은 방향, 엔진은 그림을 뒤집지 않고 올린다)
+///   정석: 업계 기본 도형(three.js 의 원기둥, 돌려 깎기, 캡슐, 고리, 다면체)의 펼침 자리를 따르고 v 만 1 - v 로 뒤집었다. (같은 그림이 같은 쪽으로 붙는다)
+///   Y 축을 도는 도형(원기둥, 구, 돌려 깎기, 캡슐)의 u 는 +Z 에서 0 이고 +X 쪽으로 늘어 한 바퀴에 1 이다. 이음매(u 0 과 1)에는 원래부터 점이 겹쳐 있다.
+///   다면체(팔면체, 각진 돌덩이)는 면마다 점이 따로라 구와 같은 경도와 위도로 펼친다. 도형마다의 약속은 각 함수 설명에 있다.
 ///
 /// # 예제
 /// 상자 도형의 점, 삼각형, 텍스처 좌표 수 보기
 /// ```rust
-/// use vanilla::create_box_geometry;
+/// use vanilla::{create_box_geometry, create_cylinder_geometry};
 ///
 /// let geometry = create_box_geometry(1.0, 2.0, 3.0);
 /// assert_eq!(geometry.positions.len(), 24 * 3);
@@ -47,6 +51,8 @@ const DEGENERATE_AREA: f64 = 1e-12;
 /// assert_eq!(geometry.indices.len(), 36);
 /// assert_eq!(geometry.uvs.len(), 24 * 2);
 /// assert!(geometry.uvs1.is_empty());
+/// let cylinder = create_cylinder_geometry(0.5, 0.5, 1.0, 16);
+/// assert_eq!(cylinder.uvs.len(), cylinder.positions.len() / 3 * 2);
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
@@ -57,7 +63,7 @@ pub struct ToonGeometry {
 	pub normals: Vec<f64>,
 	/// 삼각형마다 점 번호 셋.
 	pub indices: Vec<u32>,
-	/// 점마다 텍스처 좌표 둘. (상자와 구만 짓는다, 비면 없음)
+	/// 점마다 텍스처 좌표 둘. (기본 도형은 모두 짓는다, 비면 없음)
 	pub uvs: Vec<f64>,
 	/// 점마다 2 번 텍스처 좌표 둘. (비면 없음)
 	pub uvs1: Vec<f64>,
@@ -411,7 +417,9 @@ pub fn create_box_geometry(width: f64, height: f64, depth: f64) -> ToonGeometry 
 /// - `radius`: 모서리 반지름. (반 길이보다 크면 그 축은 다 둥글다)
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형. (면마다 UV 0 ~ 1, create_box_geometry 와 같은 펼침)
+/// - 면이 보는 축 다음 축(X 면은 Y, Y 면은 Z, Z 면은 X)이 u 로 - 쪽이 0, 그다음 축(X 면은 Z, Y 면은 X, Z 면은 Y)이 v 로 + 쪽이 0 이다.
+/// - 둥근 곳은 둥글리기 전 격자의 자리로 잰다. (반지름이 0 이면 상자와 같은 값, 반 길이가 0 인 축은 0.5)
 //==============================================================================
 pub fn create_rounded_box_geometry(width: f64, height: f64, depth: f64, segments: u32, radius: f64) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
@@ -452,6 +460,7 @@ pub fn create_rounded_box_geometry(width: f64, height: f64, depth: f64, segments
 						normal[axis_index] = sign;
 					}
 					geometry.push_point([inner[0] + normal[0] * radius, inner[1] + normal[1] * radius, inner[2] + normal[2] * radius], normal);
+					geometry.push_uv(read_box_face_coordinate(*first_value, half_sizes[first_axis]), 1.0 - read_box_face_coordinate(*second_value, half_sizes[second_axis]));
 				}
 			}
 			let row_length = first_samples.len() as u32;
@@ -476,7 +485,9 @@ pub fn create_rounded_box_geometry(width: f64, height: f64, depth: f64, segments
 /// - `radial_segments`: 둘레 마디 수.
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형.
+/// - 옆면: u 는 둘레 각(+Z 가 0, +X 쪽으로 늘어 한 바퀴에 1, 이음매에 점이 겹침), v 는 위 테두리가 0, 아래 테두리가 1 이다.
+/// - 뚜껑: 원판을 위에서 내려다본 꼴로 펼친다. 가운데가 (0.5, 0.5) 이고 테두리 점은 u = 0.5 + 0.5 cos(각), v = 0.5 - 0.5 sin(각) x 부호(위 1, 아래 -1) 이다.
 //==============================================================================
 pub fn create_cylinder_geometry(radius_top: f64, radius_bottom: f64, height: f64, radial_segments: u32) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
@@ -487,8 +498,11 @@ pub fn create_cylinder_geometry(radius_top: f64, radius_bottom: f64, height: f64
 		let angle = segment_index as f64 / radial_segments as f64 * PI * 2.0;
 		let (sine, cosine) = angle.sin_cos();
 		let normal = [sine / normal_length, slope / normal_length, cosine / normal_length];
+		let u = segment_index as f64 / radial_segments as f64;
 		geometry.push_point([radius_top * sine, half_height, radius_top * cosine], normal);
+		geometry.push_uv(u, 0.0);
 		geometry.push_point([radius_bottom * sine, -half_height, radius_bottom * cosine], normal);
+		geometry.push_uv(u, 1.0);
 	}
 	for segment_index in 0..radial_segments {
 		let top = segment_index * 2;
@@ -500,9 +514,13 @@ pub fn create_cylinder_geometry(radius_top: f64, radius_bottom: f64, height: f64
 		}
 		let center_index = geometry.get_point_count();
 		geometry.push_point([0.0, half_height * sign, 0.0], [0.0, sign, 0.0]);
+		geometry.push_uv(0.5, 0.5);
 		for segment_index in 0..=radial_segments {
 			let angle = segment_index as f64 / radial_segments as f64 * PI * 2.0;
-			geometry.push_point([radius * angle.sin(), half_height * sign, radius * angle.cos()], [0.0, sign, 0.0]);
+			let sine = angle.sin();
+			let cosine = angle.cos();
+			geometry.push_point([radius * sine, half_height * sign, radius * cosine], [0.0, sign, 0.0]);
+			geometry.push_uv(0.5 + cosine * 0.5, 0.5 - sine * 0.5 * sign);
 		}
 		for segment_index in 0..radial_segments {
 			geometry.indices.extend_from_slice(&[center_index, center_index + 1 + segment_index, center_index + 2 + segment_index]);
@@ -552,9 +570,27 @@ pub fn create_sphere_geometry(radius: f64, width_segments: u32, height_segments:
 /// - `segments`: 둘레 마디 수.
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형.
+/// - u 는 둘레 각(+Z 가 0, +X 쪽으로 늘어 한 바퀴에 1, 이음매에 점이 겹침), v 는 옆모습 점의 차례로 마지막 점(위)이 0, 첫 점(아래)이 1 이다. (점 사이 길이와 상관없이 고르게)
 //==============================================================================
 pub fn create_lathe_geometry(points: &[[f64; 2]], segments: u32) -> ToonGeometry {
+	let last_index = points.len().saturating_sub(1).max(1) as f64;
+	let profile_values: Vec<f64> = (0..points.len()).map(|point_index| 1.0 - point_index as f64 / last_index).collect();
+	build_lathe_geometry(points, segments, &profile_values)
+}
+
+//==============================================================================
+/// 돌려 깎기를 옆모습 점마다의 v 와 함께 짓기. (create_lathe_geometry, create_capsule_geometry 가 같이 쓴다)
+///
+/// # 인자
+/// - `points`: 옆모습의 점 [x, y] 들. (아래에서 위로)
+/// - `segments`: 둘레 마디 수.
+/// - `profile_values`: 옆모습 점마다의 v. (points 와 같은 길이)
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형.
+//==============================================================================
+fn build_lathe_geometry(points: &[[f64; 2]], segments: u32, profile_values: &[f64]) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
 	let point_count = points.len();
 	let profile_normals: Vec<[f64; 2]> = (0..point_count).map(|point_index| {
@@ -572,6 +608,7 @@ pub fn create_lathe_geometry(points: &[[f64; 2]], segments: u32) -> ToonGeometry
 			let point = points[point_index];
 			let profile_normal = profile_normals[point_index];
 			geometry.push_point([point[0] * sine, point[1], point[0] * cosine], [profile_normal[0] * sine, profile_normal[1], profile_normal[0] * cosine]);
+			geometry.push_uv(segment_index as f64 / segments as f64, profile_values[point_index]);
 		}
 	}
 	let row_length = point_count as u32;
@@ -594,7 +631,9 @@ pub fn create_lathe_geometry(points: &[[f64; 2]], segments: u32) -> ToonGeometry
 /// - `radial_segments`: 둘레 마디 수.
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형.
+/// - u 는 둘레 각(+Z 가 0, +X 쪽으로 늘어 한 바퀴에 1, 이음매에 점이 겹침), v 는 옆모습을 따라 잰 길이의 몫으로 위 끝이 0, 아래 끝이 1 이다.
+///   (반구와 가운데 원기둥의 텍스처 밀도가 같다, 길이가 모두 0 이면 v 0)
 //==============================================================================
 pub fn create_capsule_geometry(radius: f64, length: f64, cap_segments: u32, radial_segments: u32) -> ToonGeometry {
 	let mut points = Vec::new();
@@ -607,7 +646,16 @@ pub fn create_capsule_geometry(radius: f64, length: f64, cap_segments: u32, radi
 		let angle = segment_index as f64 / cap_segments as f64 * PI * 0.5;
 		points.push([angle.cos() * radius, half_length + angle.sin() * radius]);
 	}
-	create_lathe_geometry(&points, radial_segments)
+	// 옆모습을 따라 잰 길이. (아래 끝에서부터)
+	let mut profile_lengths = vec![0.0f64; points.len()];
+	for point_index in 1..points.len() {
+		let delta_x = points[point_index][0] - points[point_index - 1][0];
+		let delta_y = points[point_index][1] - points[point_index - 1][1];
+		profile_lengths[point_index] = profile_lengths[point_index - 1] + (delta_x * delta_x + delta_y * delta_y).sqrt();
+	}
+	let total_length = profile_lengths.last().copied().unwrap_or(0.0);
+	let profile_values: Vec<f64> = profile_lengths.iter().map(|profile_length| if total_length > 0.0 { 1.0 - profile_length / total_length } else { 0.0 }).collect();
+	build_lathe_geometry(&points, radial_segments, &profile_values)
 }
 
 //==============================================================================
@@ -621,7 +669,9 @@ pub fn create_capsule_geometry(radius: f64, length: f64, cap_segments: u32, radi
 /// - `arc`: 고리를 도는 각. (라디안, 2π 면 온 고리)
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형.
+/// - u 는 고리를 도는 몫으로 +X 가 0 이고 +Y 쪽으로 늘어 arc 끝에서 1 이다. (arc 가 2π 보다 작아도 0 ~ 1 을 다 쓴다)
+/// - v 는 관을 도는 몫으로 관의 바깥 둘레가 1 이고 +Z 쪽으로 돌며 줄어 한 바퀴에 0 이다. 두 이음매 모두 점이 겹쳐 있다.
 //==============================================================================
 pub fn create_torus_geometry(radius: f64, tube: f64, radial_segments: u32, tubular_segments: u32, arc: f64) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
@@ -633,6 +683,7 @@ pub fn create_torus_geometry(radius: f64, tube: f64, radial_segments: u32, tubul
 			let center_y = radius * ring_angle.sin();
 			let normal = [tube_angle.cos() * ring_angle.cos(), tube_angle.cos() * ring_angle.sin(), tube_angle.sin()];
 			geometry.push_point([center_x + normal[0] * tube, center_y + normal[1] * tube, normal[2] * tube], normal);
+			geometry.push_uv(tubular_index as f64 / tubular_segments as f64, 1.0 - radial_index as f64 / radial_segments as f64);
 		}
 	}
 	let row_length = tubular_segments + 1;
@@ -652,7 +703,10 @@ pub fn create_torus_geometry(radius: f64, tube: f64, radial_segments: u32, tubul
 /// - `radius`: 가운데에서 꼭짓점까지.
 ///
 /// # 돌려줌
-/// { positions, normals, indices } 도형.
+/// { positions, normals, indices, uvs } 도형.
+/// - 꼭짓점 방향을 구처럼 펼친다. (read_face_sphere_uvs, 같은 그림을 create_sphere_geometry 와 같은 자리에 붙임)
+///   u 는 경도로 +Z 가 0 이고 +X 쪽으로 늘어 한 바퀴에 1, v 는 위 꼭짓점이 0, 아래 꼭짓점이 1 이다.
+/// - 위아래 꼭짓점은 경도가 없어 면 가운데의 경도를 쓴다. 면 경계가 이음매(+Z 쪽 반 평면)에 놓여 면은 이음매를 걸치지 않고, u 는 모두 0 ~ 1 이다.
 //==============================================================================
 pub fn create_octahedron_geometry(radius: f64) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
@@ -664,6 +718,9 @@ pub fn create_octahedron_geometry(radius: f64) -> ToonGeometry {
 				let start_index = geometry.get_point_count();
 				for corner in corners {
 					geometry.push_point(corner, [sign_x / normal_length, sign_y / normal_length, sign_z / normal_length]);
+				}
+				for uv in read_face_sphere_uvs(corners) {
+					geometry.push_uv(uv[0], uv[1]);
 				}
 				geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2]);
 			}
@@ -682,7 +739,11 @@ pub fn create_octahedron_geometry(radius: f64) -> ToonGeometry {
 /// - `axis_scale`: [x, y, z] 배.
 ///
 /// # 돌려줌
-/// { positions, normals, indices }
+/// { positions, normals, indices, uvs }
+/// - 늘이고 줄이기 전 이십면체의 꼭짓점 방향을 구처럼 펼친다. (read_face_sphere_uvs, create_octahedron_geometry 와 같은 약속, vertex_scales, axis_scale 이 바뀌어도 UV 는 같다)
+///   u 는 경도로 +Z 가 0 이고 +X 쪽으로 늘어 한 바퀴에 1, v 는 위가 0, 아래가 1 이다.
+/// - 이음매(+Z 쪽 반 평면)를 걸치는 면은 0.5 보다 작은 u 에 1 을 더해 그림을 거꾸로 가로지르지 않게 한다. 극을 모서리에 둔 위아래 두 면은 u 가 1 을 넘어 1.25 까지 간다.
+///   (텍스처 반복이 기본이라 이어진다, 점을 나누지 않아 면 수와 바깥선이 그대로)
 //==============================================================================
 pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_scale: [f64; 3]) -> ToonGeometry {
 	let mut geometry = ToonGeometry::default();
@@ -700,6 +761,7 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 		let first = corners[face[0]];
 		let mut second = corners[face[1]];
 		let mut third = corners[face[2]];
+		let mut face_corners = [base_corners[face[0]], base_corners[face[1]], base_corners[face[2]]];
 		let edge_a = [second[0] - first[0], second[1] - first[1], second[2] - first[2]];
 		let edge_b = [third[0] - first[0], third[1] - first[1], third[2] - first[2]];
 		let mut normal = [edge_a[1] * edge_b[2] - edge_a[2] * edge_b[1], edge_a[2] * edge_b[0] - edge_a[0] * edge_b[2], edge_a[0] * edge_b[1] - edge_a[1] * edge_b[0]];
@@ -707,6 +769,7 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 		// 바깥을 보게 차례를 맞춘다.
 		if normal[0] * centroid[0] + normal[1] * centroid[1] + normal[2] * centroid[2] < 0.0 {
 			std::mem::swap(&mut second, &mut third);
+			face_corners.swap(1, 2);
 			normal = [-normal[0], -normal[1], -normal[2]];
 		}
 		let normal_length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(0.000001);
@@ -714,6 +777,9 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 		let start_index = geometry.get_point_count();
 		for corner in [first, second, third] {
 			geometry.push_point(corner, unit_normal);
+		}
+		for uv in read_face_sphere_uvs(face_corners) {
+			geometry.push_uv(uv[0], uv[1]);
 		}
 		geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2]);
 	}
@@ -915,6 +981,65 @@ fn transform_points(positions: &[f64], normals: &[f64], matrix: &Matrix4) -> (Ve
 		}
 	}
 	(world_positions, world_normals)
+}
+
+//==============================================================================
+/// 상자 면 위 한 축의 자리를 0 ~ 1 로. (- 쪽 끝이 0, + 쪽 끝이 1, 반 길이가 0 이면 0.5)
+//==============================================================================
+fn read_box_face_coordinate(value: f64, half_size: f64) -> f64 {
+	if half_size > 0.0 {
+		(value + half_size) / (half_size * 2.0)
+	}
+	else {
+		0.5
+	}
+}
+
+//==============================================================================
+/// 방향의 경도 몫. (Y 축을 도는 각, +Z 가 0 이고 +X 쪽으로 늘어 0 ~ 1, create_sphere_geometry 의 u 와 같은 자리)
+//==============================================================================
+fn read_longitude(direction: [f64; 3]) -> f64 {
+	let longitude = direction[0].atan2(direction[2]) / (PI * 2.0);
+	if longitude < 0.0 {
+		longitude + 1.0
+	}
+	else {
+		longitude
+	}
+}
+
+//==============================================================================
+/// 다면체 면 하나의 텍스처 좌표. (세 꼭짓점 방향을 구처럼 경도와 위도로 펼침, 면마다 점이 따로인 도형용)
+/// - u 는 read_longitude, v 는 위에서 잰 각의 몫이다. (위 0, 아래 1, create_sphere_geometry 와 같음)
+/// - 극(Y 축 위)에 놓인 꼭짓점은 경도가 없으니 면 무게 중심의 경도를 쓴다.
+/// - 면의 u 폭이 0.5 를 넘으면 이음매를 걸친 것이다. 0.5 보다 작은 u 에 1 을 더해 면이 그림을 거꾸로 가로지르지 않게 한다. (그 면의 u 는 1 을 넘는다)
+///
+/// # 인자
+/// - `corners`: 면의 세 꼭짓점 [x, y, z]. (가운데가 원점, 길이는 상관없음)
+///
+/// # 돌려줌
+/// 꼭짓점마다 [u, v].
+//==============================================================================
+fn read_face_sphere_uvs(corners: [[f64; 3]; 3]) -> [[f64; 2]; 3] {
+	let centroid = [corners[0][0] + corners[1][0] + corners[2][0], corners[0][1] + corners[1][1] + corners[2][1], corners[0][2] + corners[1][2] + corners[2][2]];
+	let centroid_longitude = read_longitude(centroid);
+	let mut uvs = [[0.0f64; 2]; 3];
+	for (corner_index, corner) in corners.iter().enumerate() {
+		let horizontal_length = (corner[0] * corner[0] + corner[2] * corner[2]).sqrt();
+		let length = (horizontal_length * horizontal_length + corner[1] * corner[1]).sqrt();
+		let u = if horizontal_length <= length * 1e-9 { centroid_longitude } else { read_longitude(*corner) };
+		uvs[corner_index] = [u, horizontal_length.atan2(corner[1]) / PI];
+	}
+	let minimum = uvs[0][0].min(uvs[1][0]).min(uvs[2][0]);
+	let maximum = uvs[0][0].max(uvs[1][0]).max(uvs[2][0]);
+	if maximum - minimum > 0.5 {
+		for uv in uvs.iter_mut() {
+			if uv[0] < 0.5 {
+				uv[0] += 1.0;
+			}
+		}
+	}
+	uvs
 }
 
 //==============================================================================
@@ -1176,6 +1301,38 @@ impl MeshBuilder {
 	///   sphere_normal_center 는 도형 좌표다. (행렬을 곱하기 전) 짓는 때 행렬로 옮겨, 곱한 뒤의 꼭짓점 자리와 노멀로 blend_sphere_normals 를 셈한다.
 	///   sphere_normal_blend(0 ~ 1, 기본 0)가 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다. (툰 얼굴과 머리카락의 그늘을 구 하나의 경계처럼 매끈하게)
 	///   감기 맞추기와 바깥선 껍데기는 원래 노멀로 짓는다. (모양은 그대로, 빛 셈의 노멀만 바뀜) 주지 않거나 0 이면 지은 배열이 바이트까지 그대로다.
+	/// - 부위마다 다른 텍스처를 주려면 add_part 앞뒤로 get_index_count 를 읽어 그 부위의 몸 번호 자리(시작, 개수)를 적고,
+	///   draw_mesh 의 ToonDrawOptions 에 index_start, index_count 와 base_color_texture 를 주어 그 자리만 그린다. (이름을 붙여 두려면 add_material_range)
+	///
+	/// # 예제
+	/// 기둥과 고리 부위에 다른 바탕 텍스처 주기
+	/// ```rust,no_run
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_cylinder_geometry, create_torus_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonTextureOptions, Vector3};
+	///
+	/// fn draw_textured_parts(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	let pillar_start = builder.get_index_count();
+	/// 	builder.add_part(&create_cylinder_geometry(0.3, 0.3, 1.2, 24), &Matrix4::create_translation(0.0, 0.6, 0.0), "#ffffff", ToonPartOptions::default());
+	/// 	let pillar_count = builder.get_index_count() - pillar_start;
+	/// 	let ring_start = builder.get_index_count();
+	/// 	builder.add_part(&create_torus_geometry(0.45, 0.06, 12, 32, PI * 2.0), &Matrix4::create_translation(0.0, 1.0, 0.0), "#ffffff", ToonPartOptions::default());
+	/// 	let ring_count = builder.get_index_count() - ring_start;
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let stone_texture = renderer.create_texture(gl, 2, 2, &[200, 190, 170, 255, 120, 110, 100, 255, 120, 110, 100, 255, 200, 190, 170, 255], ToonTextureOptions { is_mipmapped: false, is_filtered: false, ..ToonTextureOptions::default() })?;
+	/// 	let gold_texture = renderer.create_texture(gl, 2, 1, &[255, 220, 120, 255, 200, 150, 40, 255], ToonTextureOptions { is_mipmapped: false, ..ToonTextureOptions::default() })?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.2, 3.0), Vector3::create(0.0, 0.7, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { index_start: pillar_start, index_count: pillar_count, base_color_texture: Some(stone_texture), uv_transform: [0.0, 0.0, 4.0, 2.0], ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { index_start: ring_start, index_count: ring_count, base_color_texture: Some(gold_texture), ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	renderer.delete_texture(gl, stone_texture);
+	/// 	renderer.delete_texture(gl, gold_texture);
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
 	pub fn add_part(&mut self, geometry: &ToonGeometry, matrix: &Matrix4, color_text: &str, options: ToonPartOptions) {
 		let color = read_color_values(color_text);
@@ -2048,6 +2205,102 @@ mod tests {
 		];
 		for (name, values) in field_list.iter() {
 			assert_eq!(read_bits(values), read_field(name), "{} 이 원본과 바이트까지 같음", name);
+		}
+	}
+
+	//==============================================================================
+	/// UV 를 견줄 기본 도형들. (이름과 도형, 원본 tests/graphics3d/geometryuv.test.mjs 와 tests/assets/geometryuvprobe.mjs 와 같은 인자)
+	//==============================================================================
+	fn read_uv_geometry_list() -> Vec<(&'static str, ToonGeometry)> {
+		vec![
+			("box", create_box_geometry(1.0, 2.0, 3.0)),
+			("roundedbox", create_rounded_box_geometry(1.0, 0.6, 0.8, 2, 0.1)),
+			("roundedboxflat", create_rounded_box_geometry(1.0, 0.0, 0.8, 1, 0.1)),
+			("cylinder", create_cylinder_geometry(0.5, 0.5, 1.0, 8)),
+			("cone", create_cylinder_geometry(0.0, 0.4, 0.9, 12)),
+			("sphere", create_sphere_geometry(0.5, 12, 8, PI)),
+			("lathe", create_lathe_geometry(&[[0.1, 0.0], [0.3, 0.5], [0.2, 1.0]], 4)),
+			("capsule", create_capsule_geometry(0.5, 1.0, 2, 8)),
+			("torus", create_torus_geometry(1.0, 0.25, 4, 8, PI * 2.0)),
+			("torushalf", create_torus_geometry(0.5, 0.08, 8, 24, PI)),
+			("octahedron", create_octahedron_geometry(1.0)),
+			("chunk", create_faceted_chunk_geometry(0.5, &[1.0, 0.85, 1.1, 0.9], [1.2, 0.6, 1.0])),
+		]
+	}
+
+	//==============================================================================
+	/// 기본 도형이 모두 점마다 UV 둘을 짓고, 값이 약속 안에 있고, 대표 점이 약속대로인지.
+	/// - v 는 모두 0 ~ 1, u 는 각진 돌덩이만 이음매를 걸친 면이 1.25 까지 가고 나머지는 0 ~ 1 이다.
+	//==============================================================================
+	#[test]
+	fn primitive_uvs_cover_every_point() {
+		for (name, geometry) in read_uv_geometry_list() {
+			assert_eq!(geometry.uvs.len(), geometry.positions.len() / 3 * 2, "{} 의 UV 수", name);
+			let maximum_u = if name == "chunk" { 1.25 + 1e-12 } else { 1.0 };
+			for uv in geometry.uvs.chunks(2) {
+				assert!(uv[0] >= 0.0 && uv[0] <= maximum_u, "{} 의 u {}", name, uv[0]);
+				assert!(uv[1] >= 0.0 && uv[1] <= 1.0, "{} 의 v {}", name, uv[1]);
+			}
+		}
+		let expect_near = |values: &[f64], expected: &[f64], message: &str| {
+			for (value, expected_value) in values.iter().zip(expected.iter()) {
+				assert!((value - expected_value).abs() <= 1e-6, "{}: {:?} 이 {:?} 여야 함", message, values, expected);
+			}
+		};
+		// 둥근 상자: 상자와 같은 펼침. (첫 면 -X 의 첫 점은 Y 가 - 끝, Z 가 - 끝)
+		expect_near(&create_rounded_box_geometry(1.0, 0.6, 0.8, 2, 0.1).uvs[0..2], &[0.0, 1.0], "둥근 상자 첫 점");
+		// 반지름 0 인 둥근 상자의 면 모서리는 상자와 같다.
+		let rounded = create_rounded_box_geometry(1.0, 2.0, 3.0, 1, 0.0);
+		let corner_uvs: Vec<f64> = [0usize, 3, 15, 12].iter().flat_map(|point_index| rounded.uvs[point_index * 2..point_index * 2 + 2].to_vec()).collect();
+		expect_near(&corner_uvs, &create_box_geometry(1.0, 2.0, 3.0).uvs[0..8], "반지름 0 둥근 상자의 첫 면 네 모서리");
+		// 원기둥: 옆면 위 테두리 v 0, 아래 1, 둘레 u. 위 뚜껑 가운데 (0.5, 0.5), 각 0 은 (1, 0.5), 각 π/4 는 (0.5 + 0.5 cos, 0.5 - 0.5 sin).
+		let cylinder = create_cylinder_geometry(0.5, 0.5, 1.0, 8);
+		expect_near(&cylinder.uvs[0..6], &[0.0, 0.0, 0.0, 1.0, 0.125, 0.0], "원기둥 옆면");
+		expect_near(&cylinder.uvs[16 * 2..18 * 2], &[1.0, 0.0, 1.0, 1.0], "원기둥 옆면 이음매");
+		expect_near(&cylinder.uvs[18 * 2..21 * 2], &[0.5, 0.5, 1.0, 0.5, 0.853553390593, 0.146446609407], "원기둥 위 뚜껑");
+		// 돌려 깎기: 옆모습 차례로 위가 v 0.
+		expect_near(&create_lathe_geometry(&[[0.1, 0.0], [0.3, 0.5], [0.2, 1.0]], 4).uvs[0..8], &[0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.25, 1.0], "돌려 깎기");
+		// 캡슐: 아래 끝 v 1, 위 끝 v 0, 가운데 원기둥 아래 테두리는 옆모습 길이의 몫. (반구 마디 둘의 현 길이 0.5 x 2 sin(π/8))
+		let capsule = create_capsule_geometry(0.5, 1.0, 2, 8);
+		let chord = 2.0 * 0.5 * (PI / 8.0).sin();
+		expect_near(&[capsule.uvs[1], capsule.uvs[2 * 2 + 1], capsule.uvs[5 * 2 + 1]], &[1.0, 1.0 - chord * 2.0 / (chord * 4.0 + 1.0), 0.0], "캡슐 v");
+		// 고리: u 는 고리 몫, v 는 관 바깥 둘레가 1.
+		let torus = create_torus_geometry(1.0, 0.25, 4, 8, PI * 2.0);
+		expect_near(&[torus.uvs[0], torus.uvs[1], torus.uvs[8 * 2], torus.uvs[8 * 2 + 1], torus.uvs[9 * 2], torus.uvs[9 * 2 + 1]], &[0.0, 1.0, 1.0, 1.0, 0.0, 0.75], "고리");
+		// 팔면체 첫 면 (-X, -Y, -Z): 경도 0.75, 극은 면 가운데 경도 0.625, 0.5. 위도 0.5, 1, 0.5.
+		expect_near(&create_octahedron_geometry(1.0).uvs[0..6], &[0.75, 0.5, 0.625, 1.0, 0.5, 0.5], "팔면체 첫 면");
+		// 각진 돌덩이: 반지름, 꼭짓점 배, 축 배가 바뀌어도 UV 는 같고 면 하나의 u 폭은 0.5 를 넘지 않는다.
+		let chunk = create_faceted_chunk_geometry(0.5, &[], [1.0, 1.0, 1.0]);
+		assert_eq!(chunk.uvs, create_faceted_chunk_geometry(2.0, &[], [1.0, 1.0, 1.0]).uvs);
+		for face_uvs in chunk.uvs.chunks(6) {
+			let face_u = [face_uvs[0], face_uvs[2], face_uvs[4]];
+			assert!(face_u.iter().cloned().fold(f64::MIN, f64::max) - face_u.iter().cloned().fold(f64::MAX, f64::min) <= 0.5 + 1e-12);
+		}
+		assert!((chunk.uvs.chunks(2).map(|uv| uv[0]).fold(f64::MIN, f64::max) - 1.25).abs() <= 1e-12);
+	}
+
+	//==============================================================================
+	/// 기본 도형의 UV 가 원본과 같은지. (tests/assets/geometryuvprobe.mjs 를 node 로 불러 견줌, 삼각 함수의 끝자리 차이만 1e-12 까지 봐줌)
+	/// - 원본 저장소가 없으면(VANILLA_JS_PATH, 기본 ../vanilla.js) 건너뛴다.
+	//==============================================================================
+	#[test]
+	fn primitive_uvs_match_original() {
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		if !std::path::Path::new(&format!("{}/import.js", path)).exists() {
+			println!("(원본 저장소가 없어 도형 UV 견주기는 건너뜀)");
+			return;
+		}
+		let probe = format!("{}/tests/assets/geometryuvprobe.mjs", env!("CARGO_MANIFEST_DIR"));
+		let output = std::process::Command::new("node").arg(&probe).arg(&path).output().expect("node 를 부르지 못함");
+		assert!(output.status.success(), "원본 도형 UV 뽑기 실패: {}", String::from_utf8_lossy(&output.stderr));
+		let text = String::from_utf8(output.stdout).unwrap();
+		for (name, geometry) in read_uv_geometry_list() {
+			let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+			let original: Vec<f64> = line[name.len() + 1..].split(' ').filter(|value| !value.is_empty()).map(|value| value.parse::<f64>().unwrap()).collect();
+			assert_eq!(geometry.uvs.len(), original.len(), "{} 의 UV 수가 원본과 같음", name);
+			for (value_index, (value, original_value)) in geometry.uvs.iter().zip(original.iter()).enumerate() {
+				assert!((value - original_value).abs() <= 1e-12, "{} 의 {} 번째 UV {} 가 원본 {} 과 같음", name, value_index, value, original_value);
+			}
 		}
 	}
 }
