@@ -1501,7 +1501,7 @@ impl Engine {
 	/// 	}
 	/// }));
 	/// engine.add_page_event_listener(&page_event_listener);
-	/// // 창이 없으면 아무것도 하지 않는다.
+	/// // Does nothing without a window.
 	/// engine.set_pointer_locked(true);
 	/// assert!(!engine.is_pointer_locked());
 	/// assert!(!*is_menu_open.borrow());
