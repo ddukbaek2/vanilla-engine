@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -3323,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-apidoc"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "glow",
  "proc-macro2",
@@ -3334,14 +3334,14 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-licenses"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vanilla-engine-macros"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "proc-macro2",
  "quote",

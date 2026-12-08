@@ -71,7 +71,7 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 1);
+const ENGINE_VERSION: Version = Version::create(0, 4, 2);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
 pub(crate) const DEFAULT_ENGINE_TITLE: &str = "바닐라엔진";
