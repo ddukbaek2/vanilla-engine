@@ -341,6 +341,9 @@ impl SoundMuteState {
 				}
 				self.is_window_blurred = false;
 			}
+			PageEvent::PointerLocked | PageEvent::PointerUnlocked => {
+				return;
+			}
 		}
 		if !was_muted && self.read_muted() {
 			self.is_stop_effects_requested = true;

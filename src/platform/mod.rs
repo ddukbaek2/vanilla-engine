@@ -2,7 +2,7 @@
 //! 플랫폼 층.
 //! - 창(또는 캔버스), GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기를 맡는다.
 //! - 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.
-//!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
+//!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
 //!   write_clipboard_text / read_clipboard_text(시스템 클립보드)
 //!   read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)
 //!   read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)
@@ -21,7 +21,7 @@ pub mod document;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
-pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_title, write_clipboard_text, PlatformWindow};
+pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::prepare_graphic;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,7 +30,7 @@ pub use desktop::{read_canvas_client_position, read_client_native_size, read_pag
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
-pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_title, write_clipboard_text, PlatformWindow};
+pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(target_arch = "wasm32")]
 pub use web::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
 #[cfg(not(target_arch = "wasm32"))]

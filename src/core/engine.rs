@@ -268,6 +268,10 @@ pub enum PageEvent {
 	Focused,
 	/// 창을 누름. (pointerdown, 포커스를 알리지 않아도 누르면 창은 포커스를 가진 것이다)
 	PointerDown,
+	/// 포인터가 잠김. (set_pointer_locked(true) 가 받아들여짐, 커서는 숨고 멈추며 마우스 이동량만 들어온다)
+	PointerLocked,
+	/// 포인터 잠금이 풀림. (set_pointer_locked(false), 사용자가 Esc 로 풂, 창이 포커스를 잃음)
+	PointerUnlocked,
 }
 
 /// 페이지 이벤트 리스너. (엔진은 약한 참조로 들어, 리스너를 버리면 더 부르지 않는다)
@@ -430,6 +434,8 @@ pub struct Engine {
 	/// 불러온(create 를 부른) 씬의 핸들. (불러온 차례, get_all_loaded_scenes)
 	loaded_scene_id_list: RefCell<Vec<SceneId>>,
 	is_page_hidden: Cell<bool>,
+	/// 포인터가 실제로 잠겨 있는지. (PointerLocked, PointerUnlocked 페이지 이벤트가 적는다)
+	is_pointer_locked: Cell<bool>,
 	page_event_listener_list: RefCell<Vec<Weak<RefCell<dyn FnMut(PageEvent)>>>>,
 	graphic_context_event_listener_list: RefCell<Vec<Weak<RefCell<dyn FnMut(GraphicContextEvent)>>>>,
 	graphic_error_listener_list: RefCell<Vec<Weak<RefCell<dyn for<'a> FnMut(&'a GraphicError)>>>>,
@@ -497,6 +503,7 @@ impl Engine {
 			pending_unload_scene_id_list: RefCell::new(Vec::new()),
 			loaded_scene_id_list: RefCell::new(Vec::new()),
 			is_page_hidden: Cell::new(false),
+			is_pointer_locked: Cell::new(false),
 			page_event_listener_list: RefCell::new(Vec::new()),
 			graphic_context_event_listener_list: RefCell::new(Vec::new()),
 			graphic_error_listener_list: RefCell::new(Vec::new()),
@@ -1461,6 +1468,80 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 포인터 잠금 설정. (원본 setPointerLocked, 1 인칭 둘러보기처럼 커서를 숨기고 멈춘 채 마우스 이동량만 받을 때)
+	/// - 잠기면 커서는 숨고 움직이지 않으며 입력 매니저의 마우스 이동량(get_mouse_delta_x, get_mouse_delta_y)만 들어온다.
+	/// - 웹은 브라우저가 사용자 입력 처리기 안에서만 잠금을 받는다. 데스크탑은 창에 포커스가 있을 때만 잠근다. 둘 다 거절되면 다음 누름이나 키 입력 때 다시 건다.
+	/// - 사용자가 Esc 로 풀거나 창이 포커스를 잃으면 풀리고 바란 상태도 거짓이 된다. 포커스가 돌아와도 저절로 다시 잠그지 않고, 게임이 다시 부를 때만 잠근다.
+	/// - 잠금이 실제로 바뀌면 페이지 이벤트 PointerLocked, PointerUnlocked 로 알린다. (add_page_event_listener)
+	/// - 플랫폼이 붙기 전(창이 없을 때)에는 아무것도 하지 않는다.
+	///
+	/// # 인자
+	/// - `is_locked`: true 면 잠그고, false 면 푼다.
+	///
+	/// # 예제
+	/// 잠금이 바뀔 때 둘러보기와 멈춤 메뉴 가르기
+	/// ```rust
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, EngineConfiguration, PageEvent, PageEventListener};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let is_menu_open = Rc::new(RefCell::new(false));
+	/// let is_menu_open_for_listener = is_menu_open.clone();
+	/// let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+	/// 	match page_event {
+	/// 		PageEvent::PointerLocked => {
+	/// 			*is_menu_open_for_listener.borrow_mut() = false;
+	/// 		}
+	/// 		PageEvent::PointerUnlocked => {
+	/// 			*is_menu_open_for_listener.borrow_mut() = true;
+	/// 		}
+	/// 		_ => {
+	/// 		}
+	/// 	}
+	/// }));
+	/// engine.add_page_event_listener(&page_event_listener);
+	/// // 창이 없으면 아무것도 하지 않는다.
+	/// engine.set_pointer_locked(true);
+	/// assert!(!engine.is_pointer_locked());
+	/// assert!(!*is_menu_open.borrow());
+	/// ```
+	//==============================================================================
+	pub fn set_pointer_locked(&self, is_locked: bool) {
+		let is_pointer_locked = platform::set_pointer_locked(self.platform_window.borrow().as_ref(), is_locked);
+		self.update_pointer_locked(is_pointer_locked);
+	}
+
+	//==============================================================================
+	/// 포인터가 잠겨 있는지. (원본 isPointerLocked, 바란 상태가 아니라 실제 상태)
+	///
+	/// # 돌려줌
+	/// 잠금이 받아들여진 뒤부터 풀릴 때까지 true.
+	//==============================================================================
+	pub fn is_pointer_locked(&self) -> bool {
+		self.is_pointer_locked.get()
+	}
+
+	//==============================================================================
+	/// 포인터 잠금의 실제 상태 알리기. (플랫폼이 부른다, 바뀌었을 때만 PointerLocked, PointerUnlocked 페이지 이벤트를 넘긴다)
+	///
+	/// # 인자
+	/// - `is_locked`: 지금 실제로 잠겨 있으면 true.
+	//==============================================================================
+	pub(crate) fn update_pointer_locked(&self, is_locked: bool) {
+		if self.is_pointer_locked.get() == is_locked {
+			return;
+		}
+		let page_event = if is_locked {
+			PageEvent::PointerLocked
+		}
+		else {
+			PageEvent::PointerUnlocked
+		};
+		self.dispatch_page_event(page_event);
+	}
+
+	//==============================================================================
 	/// 해상도 다시 맞추기. (원본 resize, 설정을 바꾼 뒤 부르면 플랫폼이 다음 프레임 첫머리에 캔버스와 뷰 영역을 다시 셈하고 씬마다 resize 를 부른다)
 	//==============================================================================
 	pub fn resize(&self) {
@@ -2151,6 +2232,12 @@ impl Engine {
 			}
 			PageEvent::Visible => {
 				self.is_page_hidden.set(false);
+			}
+			PageEvent::PointerLocked => {
+				self.is_pointer_locked.set(true);
+			}
+			PageEvent::PointerUnlocked => {
+				self.is_pointer_locked.set(false);
 			}
 			_ => {
 			}
@@ -3221,6 +3308,7 @@ impl EngineRunner {
 		input_manager.set_touch_released(false);
 		input_manager.set_touch_cancelled(false);
 		input_manager.clear_wheel_delta();
+		input_manager.clear_mouse_delta();
 		input_manager.update_frame_snapshot();
 		input_manager.get_text_input_mut().finish_frame();
 		drop(input_manager);
@@ -3791,6 +3879,34 @@ mod tests {
 		engine.remove_page_event_listener(&page_event_listener);
 		engine.dispatch_page_event(PageEvent::Focused);
 		assert_eq!(received_list.borrow().len(), 3);
+	}
+
+	//==============================================================================
+	/// 포인터 잠금: 실제 상태가 바뀔 때만 PointerLocked, PointerUnlocked 를 넘기고 is_pointer_locked 가 따라간다. 창이 없으면 잠그지 않는다.
+	//==============================================================================
+	#[test]
+	fn pointer_lock_changes_reach_listeners() {
+		let engine = Engine::new(EngineConfiguration::new());
+		let received_list: Rc<RefCell<Vec<PageEvent>>> = Rc::new(RefCell::new(Vec::new()));
+		let received_list_for_listener = received_list.clone();
+		let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+			received_list_for_listener.borrow_mut().push(page_event);
+		}));
+		engine.add_page_event_listener(&page_event_listener);
+		assert!(!engine.is_pointer_locked());
+		engine.set_pointer_locked(true);
+		assert!(!engine.is_pointer_locked());
+		assert!(received_list.borrow().is_empty());
+		engine.update_pointer_locked(true);
+		engine.update_pointer_locked(true);
+		assert!(engine.is_pointer_locked());
+		engine.update_pointer_locked(false);
+		assert!(!engine.is_pointer_locked());
+		engine.dispatch_page_event(PageEvent::PointerLocked);
+		assert!(engine.is_pointer_locked());
+		engine.dispatch_page_event(PageEvent::PointerUnlocked);
+		assert!(!engine.is_pointer_locked());
+		assert_eq!(*received_list.borrow(), vec![PageEvent::PointerLocked, PageEvent::PointerUnlocked, PageEvent::PointerLocked, PageEvent::PointerUnlocked]);
 	}
 
 	//==============================================================================

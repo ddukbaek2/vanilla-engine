@@ -229,6 +229,87 @@ thread_local! {
 	static ENGINE_GL_CONTEXT: RefCell<Option<web_sys::WebGl2RenderingContext>> = const { RefCell::new(None) };
 	/// 웹 실행자를 빌리지 못해(프레임 콜백 안) 쌓아 둔 사건. (프레임 콜백 끝에 처리한다)
 	static WEB_EVENT_QUEUE: EventQueue<WebApplication> = EventQueue::new();
+	/// 게임이 포인터 잠금을 바라는지. (거절되면 다음 사용자 입력에서 다시 건다, 잠금이 풀리면 false)
+	static POINTER_LOCK_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	/// 거절된 잠금 요청의 프라미스를 조용히 받는 콜백. (처리하지 않은 거절이 콘솔에 남지 않게)
+	static POINTER_LOCK_REJECT_CALLBACK: Closure<dyn FnMut(JsValue)> = Closure::new(|_error: JsValue| {
+	});
+}
+
+//==============================================================================
+/// 포인터 잠금 설정. (원본 Engine.setPointerLocked)
+/// - 브라우저는 사용자 입력 처리기 안에서만 잠금을 받는다. true 면 바로 걸어 보고, 거절되면 다음 누름이나 키 입력 처리기 안에서 다시 건다. (add_page_listeners)
+/// - 잠금과 풀림은 브라우저가 pointerlockchange 로 나중에 알리므로, 돌려주는 값은 부른 때의 실제 상태다.
+///
+/// # 인자
+/// - `platform_window`: 엔진 캔버스. (None 이면 아무것도 하지 않는다)
+/// - `is_locked`: true 면 잠그고, false 면 푼다.
+///
+/// # 돌려줌
+/// 부른 때 캔버스가 포인터를 잠그고 있으면 true. 캔버스가 없으면 false.
+//==============================================================================
+pub fn set_pointer_locked(platform_window: Option<&PlatformWindow>, is_locked: bool) -> bool {
+	let canvas = match platform_window {
+		Some(canvas) => {
+			canvas
+		}
+		None => {
+			return false;
+		}
+	};
+	POINTER_LOCK_REQUESTED.with(|pointer_lock_requested| pointer_lock_requested.set(is_locked));
+	let is_pointer_locked = is_canvas_pointer_locked(canvas);
+	if is_locked {
+		if !is_pointer_locked {
+			request_pointer_lock(canvas);
+		}
+	}
+	else if is_pointer_locked {
+		if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+			document.exit_pointer_lock();
+		}
+	}
+	is_pointer_locked
+}
+
+//==============================================================================
+/// 캔버스가 포인터를 잠그고 있는지. (document.pointerLockElement 가 그 캔버스인지)
+//==============================================================================
+fn is_canvas_pointer_locked(canvas: &web_sys::HtmlCanvasElement) -> bool {
+	let canvas_element: &web_sys::Element = canvas.as_ref();
+	web_sys::window()
+		.and_then(|window| window.document())
+		.and_then(|document| document.pointer_lock_element())
+		.map(|pointer_lock_element| &pointer_lock_element == canvas_element)
+		.unwrap_or(false)
+}
+
+//==============================================================================
+/// 캔버스에 포인터 잠금 요청. (돌려받은 프라미스의 거절은 조용히 넘긴다, 다음 사용자 입력에서 다시 건다)
+//==============================================================================
+fn request_pointer_lock(canvas: &web_sys::HtmlCanvasElement) {
+	let canvas_value: &JsValue = canvas.as_ref();
+	let request_function = match js_sys::Reflect::get(canvas_value, &JsValue::from_str("requestPointerLock")).ok().and_then(|value| value.dyn_into::<js_sys::Function>().ok()) {
+		Some(request_function) => {
+			request_function
+		}
+		None => {
+			return;
+		}
+	};
+	let request_result = match request_function.call0(canvas_value) {
+		Ok(request_result) => {
+			request_result
+		}
+		Err(_) => {
+			return;
+		}
+	};
+	if let Ok(promise) = request_result.dyn_into::<js_sys::Promise>() {
+		POINTER_LOCK_REJECT_CALLBACK.with(|reject_callback| {
+			let _ = promise.catch(reject_callback);
+		});
+	}
 }
 
 //==============================================================================
@@ -803,6 +884,8 @@ fn add_pointer_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> 
 			}
 			let mut input_manager = web_application.engine_runner.engine.get_input_manager_mut();
 			input_manager.set_touch_input(false);
+			// 마우스 상대 이동량. (원본처럼 movementX/Y 를 그대로 쌓는다, 포인터가 잠기면 커서는 멈추고 이 값만 바뀐다)
+			input_manager.add_mouse_delta(mouse_event.movement_x() as f64, mouse_event.movement_y() as f64);
 			// 창이 흔들릴 때 나는 작은 움직임은 마우스를 쓴 것으로 보지 않는다.
 			let movement = mouse_event.movement_x().abs() + mouse_event.movement_y().abs();
 			if movement >= MOUSE_DEVICE_MOVE_THRESHOLD {
@@ -1036,6 +1119,42 @@ fn add_page_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> Res
 		window.add_event_listener_with_callback(event_name, page_event_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
 		page_event_callback.forget();
 	}
+
+	// 포인터 잠금이 바뀔 때. (원본 pointerlockchange: 풀리면 바란 상태도 false, 바라지 않는 사이에 앞선 요청이 받아들여졌으면 바로 풀고, 실제 상태가 바뀌면 페이지 이벤트로 알린다)
+	let web_application_cell_for_pointer_lock = web_application_cell.clone();
+	let pointer_lock_change_callback: Closure<dyn FnMut()> = Closure::new(move || {
+		let is_pointer_locked = ENGINE_CANVAS.with(|engine_canvas| engine_canvas.borrow().as_ref().map(is_canvas_pointer_locked).unwrap_or(false));
+		if !is_pointer_locked {
+			POINTER_LOCK_REQUESTED.with(|pointer_lock_requested| pointer_lock_requested.set(false));
+		}
+		else if !POINTER_LOCK_REQUESTED.with(|pointer_lock_requested| pointer_lock_requested.get()) {
+			if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+				document.exit_pointer_lock();
+			}
+		}
+		dispatch_web_event(&web_application_cell_for_pointer_lock, move |web_application| {
+			web_application.engine_runner.engine.update_pointer_locked(is_pointer_locked);
+		});
+	});
+	document.add_event_listener_with_callback("pointerlockchange", pointer_lock_change_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
+	pointer_lock_change_callback.forget();
+
+	// 포인터 잠금 다시 걸기. (브라우저는 사용자 입력 처리기 안에서만 잠금을 받는다, 거절된 요청을 다음 누름이나 키 입력에서 그 자리에서 다시 건다)
+	let pointer_lock_retry_callback: Closure<dyn FnMut()> = Closure::new(move || {
+		if !POINTER_LOCK_REQUESTED.with(|pointer_lock_requested| pointer_lock_requested.get()) {
+			return;
+		}
+		ENGINE_CANVAS.with(|engine_canvas| {
+			if let Some(canvas) = engine_canvas.borrow().as_ref() {
+				if !is_canvas_pointer_locked(canvas) {
+					request_pointer_lock(canvas);
+				}
+			}
+		});
+	});
+	window.add_event_listener_with_callback("pointerdown", pointer_lock_retry_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
+	window.add_event_listener_with_callback("keydown", pointer_lock_retry_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
+	pointer_lock_retry_callback.forget();
 
 	document.add_event_listener_with_callback("visibilitychange", visibility_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
 	document.add_event_listener_with_callback("resume", resume_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;

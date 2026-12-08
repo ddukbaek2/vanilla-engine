@@ -451,6 +451,10 @@ pub struct InputManager {
 	view_input_position: Vector2,
 	wheel_delta_x: f64,
 	wheel_delta_y: f64,
+	/// 이번 프레임에 쌓인 마우스 가로 이동량. (논리 픽셀, 웹 movementX 와 같은 단위)
+	mouse_delta_x: f64,
+	/// 이번 프레임에 쌓인 마우스 세로 이동량. (논리 픽셀, 웹 movementY 와 같은 단위)
+	mouse_delta_y: f64,
 	gamepad_manager: GamepadManager,
 	text_input: TextInput,
 	mouse_buttons_down: [bool; 3],
@@ -492,6 +496,8 @@ impl InputManager {
 			view_input_position: Vector2::zero(),
 			wheel_delta_x: 0.0,
 			wheel_delta_y: 0.0,
+			mouse_delta_x: 0.0,
+			mouse_delta_y: 0.0,
 			gamepad_manager: GamepadManager::new(),
 			text_input: TextInput::new(),
 			mouse_buttons_down: [false; 3],
@@ -559,6 +565,7 @@ impl InputManager {
 		self.is_touch_cancelled = false;
 		self.is_touch_moved = false;
 		self.clear_wheel_delta();
+		self.clear_mouse_delta();
 		self.mouse_buttons_down = [false; 3];
 		self.touch_points.clear();
 	}
@@ -626,6 +633,82 @@ impl InputManager {
 	pub fn clear_wheel_delta(&mut self) {
 		self.wheel_delta_x = 0.0;
 		self.wheel_delta_y = 0.0;
+	}
+
+	//==============================================================================
+	/// 마우스 상대 이동량 누적. (원본 addMouseDelta)
+	/// - 플랫폼이 마우스 이동 사건마다 더하고, 엔진이 프레임 끝과 포커스를 잃을 때 clear_mouse_delta 로 비운다. 포인터가 잠기지 않았을 때도 쌓인다.
+	/// - 포인터가 잠기면(Engine::set_pointer_locked) 커서는 멈추고 이 값만 들어온다. 1 인칭 둘러보기에 쓴다.
+	/// - 단위는 웹 MouseEvent.movementX/Y 와 같은 논리 픽셀이다. 데스크탑은 크롬처럼 화면 좌표(논리 픽셀)를 정수로 자른 차이를 넣는다.
+	///
+	/// # 인자
+	/// - `delta_x`: 가로 이동량. (논리 픽셀, 오른쪽으로 움직이면 양수)
+	/// - `delta_y`: 세로 이동량. (논리 픽셀, 아래로 움직이면 양수)
+	///
+	/// # 예제
+	/// 한 프레임에 쌓인 이동량으로 둘러보기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// // 창이 없으면 아무것도 하지 않는다. (창이 있으면 커서를 숨기고 멈춘다)
+	/// engine.set_pointer_locked(true);
+	/// let mut input_manager = engine.get_input_manager_mut();
+	/// input_manager.add_mouse_delta(3.0, -2.0);
+	/// input_manager.add_mouse_delta(1.0, 0.0);
+	/// let mut yaw = 0.0;
+	/// let mut pitch = 0.0;
+	/// if input_manager.has_mouse_delta() {
+	/// 	yaw += input_manager.get_mouse_delta_x() * 0.002;
+	/// 	pitch -= input_manager.get_mouse_delta_y() * 0.002;
+	/// }
+	/// assert_eq!((input_manager.get_mouse_delta_x(), input_manager.get_mouse_delta_y()), (4.0, -2.0));
+	/// assert!((yaw - 0.008_f64).abs() < 1e-12 && (pitch - 0.004_f64).abs() < 1e-12);
+	/// input_manager.clear_mouse_delta();
+	/// assert!(!input_manager.has_mouse_delta());
+	/// ```
+	//==============================================================================
+	pub fn add_mouse_delta(&mut self, delta_x: f64, delta_y: f64) {
+		self.mouse_delta_x += delta_x;
+		self.mouse_delta_y += delta_y;
+	}
+
+	//==============================================================================
+	/// 이번 프레임의 마우스 가로 이동량. (원본 getMouseDeltaX)
+	///
+	/// # 돌려줌
+	/// 이번 프레임에 쌓인 가로 이동량. (논리 픽셀, 오른쪽으로 움직이면 양수)
+	//==============================================================================
+	pub fn get_mouse_delta_x(&self) -> f64 {
+		self.mouse_delta_x
+	}
+
+	//==============================================================================
+	/// 이번 프레임의 마우스 세로 이동량. (원본 getMouseDeltaY)
+	///
+	/// # 돌려줌
+	/// 이번 프레임에 쌓인 세로 이동량. (논리 픽셀, 아래로 움직이면 양수)
+	//==============================================================================
+	pub fn get_mouse_delta_y(&self) -> f64 {
+		self.mouse_delta_y
+	}
+
+	//==============================================================================
+	/// 이번 프레임에 마우스가 움직였는지. (원본 hasMouseDelta)
+	///
+	/// # 돌려줌
+	/// 가로나 세로 이동량이 0 이 아니면 true.
+	//==============================================================================
+	pub fn has_mouse_delta(&self) -> bool {
+		self.mouse_delta_x != 0.0 || self.mouse_delta_y != 0.0
+	}
+
+	//==============================================================================
+	/// 마우스 이동량 비우기. (원본 clearMouseDelta, 엔진이 프레임 끝과 포커스를 잃을 때 부른다)
+	//==============================================================================
+	pub fn clear_mouse_delta(&mut self) {
+		self.mouse_delta_x = 0.0;
+		self.mouse_delta_y = 0.0;
 	}
 
 	//==============================================================================
@@ -1399,6 +1482,25 @@ impl Default for InputManager {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 마우스 이동량: 한 프레임 동안 쌓이고, clear_mouse_delta 와 clear(포커스 잃음)가 비운다.
+	//==============================================================================
+	#[test]
+	fn mouse_delta_accumulates_and_clears() {
+		let mut input_manager = InputManager::new();
+		assert!(!input_manager.has_mouse_delta());
+		input_manager.add_mouse_delta(3.0, -2.0);
+		input_manager.add_mouse_delta(1.5, 0.0);
+		assert!(input_manager.has_mouse_delta());
+		assert_eq!((input_manager.get_mouse_delta_x(), input_manager.get_mouse_delta_y()), (4.5, -2.0));
+		input_manager.clear_mouse_delta();
+		assert!(!input_manager.has_mouse_delta());
+		assert_eq!((input_manager.get_mouse_delta_x(), input_manager.get_mouse_delta_y()), (0.0, 0.0));
+		input_manager.add_mouse_delta(2.0, 2.0);
+		input_manager.clear();
+		assert!(!input_manager.has_mouse_delta());
+	}
 
 	//==============================================================================
 	/// 마우스 단추: 프레임 사이에 눌렀다 뗀 것도 그 프레임의 누름과 뗌이다.
