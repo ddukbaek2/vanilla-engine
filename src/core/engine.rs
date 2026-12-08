@@ -71,7 +71,7 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 1);
+const ENGINE_VERSION: Version = Version::create(0, 4, 2);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
 pub(crate) const DEFAULT_ENGINE_TITLE: &str = "바닐라엔진";
@@ -188,6 +188,11 @@ pub struct EngineConfiguration {
 	pub ignore_virtual_keyboard_resize: bool,
 	/// 캔버스의 가로세로 비 상한. (창이 그보다 길쭉하면 캔버스를 줄여 창의 가운데에 둔다, 0 이면 제한 없음)
 	pub max_canvas_aspect_ratio: f64,
+	/// 캔버스 가로 나누기 세로의 하한. (원본 minCanvasAspectRatio, 0 이면 제한 없음, 기본 0)
+	/// - auto_resize_on_window_resize 로 맞출 때 창이 그보다 세로로 길면 캔버스의 세로를 그 비까지 줄여 창의 가운데에 둔다. (남는 곳은 바탕)
+	/// - max_canvas_aspect_ratio 는 긴 쪽 나누기 짧은 쪽이라 가로로 길든 세로로 길든 같은 비까지 받는다. 이 값은 세로로 긴 창만 막는다. 둘 다 정하면 둘 다 건다.
+	/// - 예: engine_configuration.min_canvas_aspect_ratio = 1.0; (캔버스가 세로로 길어지지 않게, 가로 화면 게임)
+	pub min_canvas_aspect_ratio: f64,
 	/// 글꼴이 늦게 받아지면 그 글꼴로 구운 글자 가운데 그 글꼴의 글자 범위에 든 것만 버려 다시 굽게 할지. (원본 rebakeTextOnFontLoad, 원본처럼 기본 끔)
 	/// 끄면 받기 전에 다른 글꼴로 구운 글자는 캐시에서 밀려날 때까지 그대로 남는다. (글자 범위로 나눈 글꼴 조각을 그때그때 받는 프로젝트가 켠다)
 	pub rebake_text_on_font_load: bool,
@@ -236,6 +241,7 @@ impl EngineConfiguration {
 			track_gpu_memory: false,
 			ignore_virtual_keyboard_resize: false,
 			max_canvas_aspect_ratio: 0.0,
+			min_canvas_aspect_ratio: 0.0,
 			rebake_text_on_font_load: false,
 			document_language: String::new(),
 			document_meta_list: Vec::new(),
@@ -272,10 +278,27 @@ pub enum PageEvent {
 	PointerLocked,
 	/// 포인터 잠금이 풀림. (set_pointer_locked(false), 사용자가 Esc 로 풂, 창이 포커스를 잃음)
 	PointerUnlocked,
+	/// 전체 화면이 됨. (set_window_mode(WindowMode::Fullscreen) 가 받아들여짐, 운영체제가 바꾼 것도. 웹은 fullscreenchange)
+	FullscreenEntered,
+	/// 전체 화면에서 나옴. (set_window_mode(WindowMode::Windowed), 사용자가 Esc 나 운영체제 단추로 나감)
+	FullscreenExited,
 }
 
 /// 페이지 이벤트 리스너. (엔진은 약한 참조로 들어, 리스너를 버리면 더 부르지 않는다)
 pub type PageEventListener = Rc<RefCell<dyn FnMut(PageEvent)>>;
+
+//==============================================================================
+/// 창 방식. (원본 WindowMode, Engine::set_window_mode, Engine::get_window_mode)
+/// - Windowed: 창. (웹은 브라우저 창 안의 페이지)
+/// - Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다. 해상도를 바꾸는 배타 전체 화면은 없다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMode {
+	/// 창.
+	Windowed,
+	/// 경계 없는 전체 화면.
+	Fullscreen,
+}
 
 //==============================================================================
 /// 그래픽 컨텍스트 이벤트. (원본 GraphicContextEvent, 엔진이 리스너에 그 자리에서 넘긴다)
@@ -436,6 +459,8 @@ pub struct Engine {
 	is_page_hidden: Cell<bool>,
 	/// 포인터가 실제로 잠겨 있는지. (PointerLocked, PointerUnlocked 페이지 이벤트가 적는다)
 	is_pointer_locked: Cell<bool>,
+	/// 전체 화면인지. (FullscreenEntered, FullscreenExited 페이지 이벤트가 적는다)
+	is_fullscreen: Cell<bool>,
 	page_event_listener_list: RefCell<Vec<Weak<RefCell<dyn FnMut(PageEvent)>>>>,
 	graphic_context_event_listener_list: RefCell<Vec<Weak<RefCell<dyn FnMut(GraphicContextEvent)>>>>,
 	graphic_error_listener_list: RefCell<Vec<Weak<RefCell<dyn for<'a> FnMut(&'a GraphicError)>>>>,
@@ -504,6 +529,7 @@ impl Engine {
 			loaded_scene_id_list: RefCell::new(Vec::new()),
 			is_page_hidden: Cell::new(false),
 			is_pointer_locked: Cell::new(false),
+			is_fullscreen: Cell::new(false),
 			page_event_listener_list: RefCell::new(Vec::new()),
 			graphic_context_event_listener_list: RefCell::new(Vec::new()),
 			graphic_error_listener_list: RefCell::new(Vec::new()),
@@ -1542,6 +1568,152 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed 와 FullScreenWindow)
+	/// - 데스크탑은 창을 그 창이 있는 모니터의 경계 없는 전체 화면(winit Fullscreen::Borderless)으로 한다. 모니터 해상도는 바꾸지 않는다.
+	/// - 웹은 원본처럼 Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 한다. 브라우저는 사용자 동작(누름, 키) 처리기 안에서 부른 것만 받고,
+	///   그 밖에서 부르면 거절되어 아무것도 바뀌지 않는다. (다시 걸지 않는다)
+	/// - 전체 화면에서 나오는 것(Windowed)은 사용자 동작이 없어도 된다. 사용자는 Esc(웹)나 운영체제 단추(맥 초록 단추)로도 들어가고 나온다.
+	/// - 실제로 바뀌면 페이지 이벤트 FullscreenEntered, FullscreenExited 로 알린다. (add_page_event_listener, 데스크탑은 부른 때와 창 크기가 바뀐 때 실제 상태를 읽어 알린다)
+	/// - 플랫폼이 붙기 전(창이 없을 때)과 검증용 숨긴 창(VANILLA_CAPTURE_PATH)에서는 전체 화면으로 하지 않는다.
+	///
+	/// # 인자
+	/// - `window_mode`: 바꿀 창 방식.
+	///
+	/// # 예제
+	/// 키를 누르면 창과 전체 화면을 바꾸고, 바뀜을 받기
+	/// ```rust
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, EngineConfiguration, PageEvent, PageEventListener, WindowMode};
+	///
+	/// // Toggle between a window and borderless fullscreen. (Call it from a key or button handler, the web accepts fullscreen only there)
+	/// fn toggle_window_mode(engine: &Engine) {
+	/// 	let window_mode = if engine.get_window_mode() == WindowMode::Fullscreen {
+	/// 		WindowMode::Windowed
+	/// 	}
+	/// 	else {
+	/// 		WindowMode::Fullscreen
+	/// 	};
+	/// 	engine.set_window_mode(window_mode);
+	/// }
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let is_fullscreen = Rc::new(RefCell::new(false));
+	/// let is_fullscreen_for_listener = is_fullscreen.clone();
+	/// let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+	/// 	match page_event {
+	/// 		PageEvent::FullscreenEntered => {
+	/// 			*is_fullscreen_for_listener.borrow_mut() = true;
+	/// 		}
+	/// 		PageEvent::FullscreenExited => {
+	/// 			*is_fullscreen_for_listener.borrow_mut() = false;
+	/// 		}
+	/// 		_ => {
+	/// 		}
+	/// 	}
+	/// }));
+	/// engine.add_page_event_listener(&page_event_listener);
+	/// // Asking for a window while already in a window changes nothing.
+	/// engine.set_window_mode(WindowMode::Windowed);
+	/// assert_eq!(engine.get_window_mode(), WindowMode::Windowed);
+	/// assert!(!*is_fullscreen.borrow());
+	/// ```
+	//==============================================================================
+	pub fn set_window_mode(&self, window_mode: WindowMode) {
+		let window_mode = platform::set_window_mode(self.platform_window.borrow().as_ref(), window_mode);
+		if let Some(window_mode) = window_mode {
+			self.update_window_mode(window_mode);
+		}
+	}
+
+	//==============================================================================
+	/// 창 방식. (원본 getWindowMode, 바란 것이 아니라 실제 상태)
+	/// - 창이 있으면 그 창의 지금 상태를 읽는다. (운영체제가 바꾼 것도 맞다) 창이 없으면 마지막으로 알린 상태다.
+	///
+	/// # 돌려줌
+	/// WindowMode::Windowed 나 WindowMode::Fullscreen.
+	//==============================================================================
+	pub fn get_window_mode(&self) -> WindowMode {
+		let window_mode = platform::get_window_mode(self.platform_window.borrow().as_ref());
+		match window_mode {
+			Some(window_mode) => {
+				window_mode
+			}
+			None => {
+				if self.is_fullscreen.get() {
+					WindowMode::Fullscreen
+				}
+				else {
+					WindowMode::Windowed
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 창 방식의 실제 상태 알리기. (플랫폼이 부른다, 바뀌었을 때만 FullscreenEntered, FullscreenExited 페이지 이벤트를 넘긴다)
+	///
+	/// # 인자
+	/// - `window_mode`: 지금 실제 창 방식.
+	//==============================================================================
+	pub(crate) fn update_window_mode(&self, window_mode: WindowMode) {
+		let is_fullscreen = window_mode == WindowMode::Fullscreen;
+		if self.is_fullscreen.get() == is_fullscreen {
+			return;
+		}
+		let page_event = if is_fullscreen {
+			PageEvent::FullscreenEntered
+		}
+		else {
+			PageEvent::FullscreenExited
+		};
+		self.dispatch_page_event(page_event);
+	}
+
+	//==============================================================================
+	/// 창 안쪽 크기 설정. (원본 setWindowSize, 물리 픽셀, 유니티 Screen.SetResolution 의 창 크기)
+	/// - 데스크탑은 winit request_inner_size 로 창 안쪽(제목 줄과 테두리를 뺀 곳)을 바꾼다. 운영체제가 모니터에 맞춰 줄일 수 있고, 바뀐 크기는 창 크기 바뀜(씬의 resize)으로 들어온다.
+	/// - 전체 화면 중이면 바꾸지 않고 false 다. 창으로 돌아온 뒤 다시 부른다. 너비나 높이가 0 이어도 false 다.
+	/// - 웹은 페이지가 브라우저 창 크기를 바꿀 수 없어 아무것도 하지 않고 false 다. 창이 없을 때도 false 다.
+	///
+	/// # 인자
+	/// - `width`: 창 안쪽 너비. (물리 픽셀)
+	/// - `height`: 창 안쪽 높이. (물리 픽셀)
+	///
+	/// # 돌려줌
+	/// 받아들였으면 true.
+	///
+	/// # 예제
+	/// 모니터의 4 분의 3 크기로 창을 맞춰 보기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// // The size is in physical pixels. Fullscreen, the web and a missing window refuse it.
+	/// if let Some((monitor_width, monitor_height)) = engine.read_monitor_size() {
+	/// 	let is_accepted = engine.set_window_size(monitor_width * 3 / 4, monitor_height * 3 / 4);
+	/// 	println!("window size accepted: {}", is_accepted);
+	/// }
+	/// assert!(!engine.set_window_size(0, 0));
+	/// ```
+	//==============================================================================
+	pub fn set_window_size(&self, width: u32, height: u32) -> bool {
+		platform::set_window_size(self.platform_window.borrow().as_ref(), width, height)
+	}
+
+	//==============================================================================
+	/// 모니터 크기 읽기. (원본 readMonitorSize, 지금 창이 있는 모니터의 물리 픽셀 크기, 유니티 Screen.currentResolution)
+	/// - 데스크탑은 winit current_monitor 의 크기다. 창이 없거나 모니터를 모르면 None.
+	/// - 웹은 원본처럼 screen.width, screen.height 에 devicePixelRatio 를 곱해 반올림한다. (페이지 확대도 배율에 들어 대략의 값이다)
+	///
+	/// # 돌려줌
+	/// 모니터의 (너비, 높이). (물리 픽셀)
+	//==============================================================================
+	pub fn read_monitor_size(&self) -> Option<(u32, u32)> {
+		platform::read_monitor_size(self.platform_window.borrow().as_ref())
+	}
+
+	//==============================================================================
 	/// 해상도 다시 맞추기. (원본 resize, 설정을 바꾼 뒤 부르면 플랫폼이 다음 프레임 첫머리에 캔버스와 뷰 영역을 다시 셈하고 씬마다 resize 를 부른다)
 	//==============================================================================
 	pub fn resize(&self) {
@@ -2238,6 +2410,12 @@ impl Engine {
 			}
 			PageEvent::PointerUnlocked => {
 				self.is_pointer_locked.set(false);
+			}
+			PageEvent::FullscreenEntered => {
+				self.is_fullscreen.set(true);
+			}
+			PageEvent::FullscreenExited => {
+				self.is_fullscreen.set(false);
 			}
 			_ => {
 			}
@@ -3907,6 +4085,36 @@ mod tests {
 		engine.dispatch_page_event(PageEvent::PointerUnlocked);
 		assert!(!engine.is_pointer_locked());
 		assert_eq!(*received_list.borrow(), vec![PageEvent::PointerLocked, PageEvent::PointerUnlocked, PageEvent::PointerLocked, PageEvent::PointerUnlocked]);
+	}
+
+	//==============================================================================
+	/// 창 방식: 실제 상태가 바뀔 때만 FullscreenEntered, FullscreenExited 를 넘기고 전체 화면 상태가 따라간다. 창으로 바꾸기는 창일 때 아무 일도 없다.
+	/// (주 스레드에서는 Engine::new 가 숨긴 창을 지으므로 전체 화면으로 바꾸는 것은 부르지 않는다)
+	//==============================================================================
+	#[test]
+	fn window_mode_changes_reach_listeners() {
+		let engine = Engine::new(EngineConfiguration::new());
+		let received_list: Rc<RefCell<Vec<PageEvent>>> = Rc::new(RefCell::new(Vec::new()));
+		let received_list_for_listener = received_list.clone();
+		let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+			received_list_for_listener.borrow_mut().push(page_event);
+		}));
+		engine.add_page_event_listener(&page_event_listener);
+		assert_eq!(engine.get_window_mode(), WindowMode::Windowed);
+		engine.set_window_mode(WindowMode::Windowed);
+		assert!(received_list.borrow().is_empty());
+		engine.update_window_mode(WindowMode::Fullscreen);
+		engine.update_window_mode(WindowMode::Fullscreen);
+		assert!(engine.is_fullscreen.get());
+		engine.update_window_mode(WindowMode::Windowed);
+		assert!(!engine.is_fullscreen.get());
+		engine.dispatch_page_event(PageEvent::FullscreenEntered);
+		assert!(engine.is_fullscreen.get());
+		engine.dispatch_page_event(PageEvent::FullscreenExited);
+		assert!(!engine.is_fullscreen.get());
+		assert_eq!(*received_list.borrow(), vec![PageEvent::FullscreenEntered, PageEvent::FullscreenExited, PageEvent::FullscreenEntered, PageEvent::FullscreenExited]);
+		assert!(!engine.set_window_size(0, 0));
+		assert_eq!(EngineConfiguration::new().min_canvas_aspect_ratio, 0.0);
 	}
 
 	//==============================================================================

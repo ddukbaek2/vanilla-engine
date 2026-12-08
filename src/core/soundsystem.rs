@@ -341,7 +341,7 @@ impl SoundMuteState {
 				}
 				self.is_window_blurred = false;
 			}
-			PageEvent::PointerLocked | PageEvent::PointerUnlocked => {
+			PageEvent::PointerLocked | PageEvent::PointerUnlocked | PageEvent::FullscreenEntered | PageEvent::FullscreenExited => {
 				return;
 			}
 		}

@@ -26,7 +26,7 @@
 //! ```
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{EngineRunner, PageEvent};
+use crate::core::engine::{EngineRunner, PageEvent, WindowMode};
 use crate::platform::eventqueue::EventQueue;
 use crate::platform::framelimiter::FrameLimiter;
 use crate::core::graphic::Graphic;
@@ -307,6 +307,163 @@ fn request_pointer_lock(canvas: &web_sys::HtmlCanvasElement) {
 	};
 	if let Ok(promise) = request_result.dyn_into::<js_sys::Promise>() {
 		POINTER_LOCK_REJECT_CALLBACK.with(|reject_callback| {
+			let _ = promise.catch(reject_callback);
+		});
+	}
+}
+
+thread_local! {
+	// 전체 화면 요청과 나가기의 거절을 조용히 받는 콜백. (원본처럼 거절은 넘긴다)
+	static FULLSCREEN_REJECT_CALLBACK: Closure<dyn FnMut(JsValue)> = Closure::new(|_error: JsValue| {
+	});
+}
+
+//==============================================================================
+/// 창 방식 설정. (원본 Engine.setWindowMode, Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 하거나 나온다)
+/// - 캔버스만 전체 화면으로 하면 브라우저 기본 스타일(:not(:root):fullscreen)이 너비, 높이, 여백을 덮어 엔진의 캔버스 배치가 어긋난다.
+/// - 브라우저는 사용자 동작 처리기 안에서 부른 requestFullscreen 만 받는다. 거절은 조용히 넘기고 다시 걸지 않는다.
+/// - 요청은 비동기라 바뀜은 fullscreenchange 가 알린다.
+///
+/// # 인자
+/// - `platform_window`: 캔버스. (None 이면 아무것도 하지 않는다)
+/// - `window_mode`: 바꿀 창 방식.
+///
+/// # 돌려줌
+/// 부른 때의 실제 창 방식. (캔버스가 없으면 None)
+//==============================================================================
+pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: WindowMode) -> Option<WindowMode> {
+	let canvas = match platform_window {
+		Some(canvas) => {
+			canvas
+		}
+		None => {
+			return None;
+		}
+	};
+	let document = web_sys::window().and_then(|window| window.document())?;
+	let is_fullscreen = is_canvas_fullscreen(canvas);
+	match window_mode {
+		WindowMode::Fullscreen => {
+			if !is_fullscreen {
+				if let Some(document_element) = document.document_element() {
+					call_fullscreen_function(document_element.as_ref(), "requestFullscreen");
+				}
+			}
+		}
+		WindowMode::Windowed => {
+			if read_fullscreen_element(&document).is_some() {
+				call_fullscreen_function(document.as_ref(), "exitFullscreen");
+			}
+		}
+	}
+	get_window_mode(Some(canvas))
+}
+
+//==============================================================================
+/// 창 방식. (캔버스를 품은 요소가 전체 화면이면 전체 화면, 브라우저 자체의 전체 화면(F11)은 페이지가 알 수 없어 창)
+///
+/// # 인자
+/// - `platform_window`: 캔버스.
+///
+/// # 돌려줌
+/// 캔버스가 없으면 None.
+//==============================================================================
+pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
+	platform_window.map(|canvas| {
+		if is_canvas_fullscreen(canvas) {
+			WindowMode::Fullscreen
+		}
+		else {
+			WindowMode::Windowed
+		}
+	})
+}
+
+//==============================================================================
+/// 창 안쪽 크기 설정. (원본 Engine.setWindowSize, 페이지는 브라우저 창 크기를 바꿀 수 없어 늘 false)
+///
+/// # 인자
+/// - `_platform_window`: 캔버스. (보지 않는다)
+/// - `_width`, `_height`: 창 안쪽 크기. (보지 않는다)
+///
+/// # 돌려줌
+/// 늘 false.
+//==============================================================================
+pub fn set_window_size(_platform_window: Option<&PlatformWindow>, _width: u32, _height: u32) -> bool {
+	false
+}
+
+//==============================================================================
+/// 모니터 크기 읽기. (원본 Engine.readMonitorSize, screen.width, screen.height 에 devicePixelRatio 를 곱해 반올림)
+///
+/// # 인자
+/// - `_platform_window`: 캔버스. (보지 않는다)
+///
+/// # 돌려줌
+/// (너비, 높이). 읽을 수 없으면 None.
+//==============================================================================
+pub fn read_monitor_size(_platform_window: Option<&PlatformWindow>) -> Option<(u32, u32)> {
+	let window = web_sys::window()?;
+	let screen = js_sys::Reflect::get(&window, &JsValue::from_str("screen")).ok()?;
+	let screen_width = js_sys::Reflect::get(&screen, &JsValue::from_str("width")).ok()?.as_f64()?;
+	let screen_height = js_sys::Reflect::get(&screen, &JsValue::from_str("height")).ok()?.as_f64()?;
+	if !(screen_width > 0.0) || !(screen_height > 0.0) {
+		return None;
+	}
+	let device_pixel_ratio = if window.device_pixel_ratio() > 0.0 {
+		window.device_pixel_ratio()
+	}
+	else {
+		1.0
+	};
+	Some(((screen_width * device_pixel_ratio).round() as u32, (screen_height * device_pixel_ratio).round() as u32))
+}
+
+//==============================================================================
+/// 문서의 전체 화면 요소. (document.fullscreenElement, 없으면 None)
+//==============================================================================
+fn read_fullscreen_element(document: &web_sys::Document) -> Option<web_sys::Element> {
+	js_sys::Reflect::get(document.as_ref(), &JsValue::from_str("fullscreenElement")).ok().and_then(|value| value.dyn_into::<web_sys::Element>().ok())
+}
+
+//==============================================================================
+/// 캔버스를 품은 요소가 전체 화면인지. (문서 전체나 캔버스, 그 사이 요소)
+//==============================================================================
+fn is_canvas_fullscreen(canvas: &web_sys::HtmlCanvasElement) -> bool {
+	let fullscreen_element = match web_sys::window().and_then(|window| window.document()).and_then(|document| read_fullscreen_element(&document)) {
+		Some(fullscreen_element) => {
+			fullscreen_element
+		}
+		None => {
+			return false;
+		}
+	};
+	let canvas_node: &web_sys::Node = canvas.as_ref();
+	fullscreen_element.contains(Some(canvas_node))
+}
+
+//==============================================================================
+/// requestFullscreen, exitFullscreen 부르기. (없는 브라우저는 넘기고, 돌려준 약속의 거절은 조용히 받는다)
+//==============================================================================
+fn call_fullscreen_function(target: &JsValue, function_name: &str) {
+	let fullscreen_function = match js_sys::Reflect::get(target, &JsValue::from_str(function_name)).ok().and_then(|value| value.dyn_into::<js_sys::Function>().ok()) {
+		Some(fullscreen_function) => {
+			fullscreen_function
+		}
+		None => {
+			return;
+		}
+	};
+	let call_result = match fullscreen_function.call0(target) {
+		Ok(call_result) => {
+			call_result
+		}
+		Err(_) => {
+			return;
+		}
+	};
+	if let Ok(promise) = call_result.dyn_into::<js_sys::Promise>() {
+		FULLSCREEN_REJECT_CALLBACK.with(|reject_callback| {
 			let _ = promise.catch(reject_callback);
 		});
 	}
@@ -1139,6 +1296,23 @@ fn add_page_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> Res
 	document.add_event_listener_with_callback("pointerlockchange", pointer_lock_change_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
 	pointer_lock_change_callback.forget();
 
+	// 전체 화면이 바뀔 때. (원본 fullscreenchange: setWindowMode, 사용자가 Esc 로 나감, 페이지가 직접 건 것 모두, 실제 상태가 바뀌면 페이지 이벤트로 알린다)
+	let web_application_cell_for_fullscreen = web_application_cell.clone();
+	let fullscreen_change_callback: Closure<dyn FnMut()> = Closure::new(move || {
+		let is_fullscreen = ENGINE_CANVAS.with(|engine_canvas| engine_canvas.borrow().as_ref().map(is_canvas_fullscreen).unwrap_or(false));
+		let window_mode = if is_fullscreen {
+			WindowMode::Fullscreen
+		}
+		else {
+			WindowMode::Windowed
+		};
+		dispatch_web_event(&web_application_cell_for_fullscreen, move |web_application| {
+			web_application.engine_runner.engine.update_window_mode(window_mode);
+		});
+	});
+	document.add_event_listener_with_callback("fullscreenchange", fullscreen_change_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
+	fullscreen_change_callback.forget();
+
 	// 포인터 잠금 다시 걸기. (브라우저는 사용자 입력 처리기 안에서만 잠금을 받는다, 거절된 요청을 다음 누름이나 키 입력에서 그 자리에서 다시 건다)
 	let pointer_lock_retry_callback: Closure<dyn FnMut()> = Closure::new(move || {
 		if !POINTER_LOCK_REQUESTED.with(|pointer_lock_requested| pointer_lock_requested.get()) {
@@ -1451,6 +1625,7 @@ impl WebApplication {
 	/// - auto_resize_on_window_resize 면 캔버스를 창 안쪽(visualViewport 가 있으면 그것)에 맞춘다. 끄면 페이지가 정한 캔버스 크기를 읽는다.
 	/// - ignore_virtual_keyboard_resize 면 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었을 때 세로를 그대로 둔다.
 	/// - max_canvas_aspect_ratio 가 있으면 창이 그보다 길쭉할 때 캔버스를 줄여 가운데에 둔다.
+	/// - min_canvas_aspect_ratio 가 있으면 창이 그보다 세로로 길 때 캔버스의 세로를 줄여 가운데에 둔다.
 	//==============================================================================
 	fn resize_if_changed(&mut self) {
 		let window = match web_sys::window() {
@@ -1465,6 +1640,7 @@ impl WebApplication {
 		let is_auto_resize = engine_configuration.auto_resize_on_window_resize;
 		let is_virtual_keyboard_ignored = engine_configuration.ignore_virtual_keyboard_resize;
 		let max_canvas_aspect_ratio = engine_configuration.max_canvas_aspect_ratio as f64;
+		let min_canvas_aspect_ratio = engine_configuration.min_canvas_aspect_ratio;
 		drop(engine_configuration);
 		let device_pixel_ratio = if window.device_pixel_ratio() > 0.0 {
 			window.device_pixel_ratio()
@@ -1500,9 +1676,8 @@ impl WebApplication {
 				}
 			}
 			window_state.applied_client_size = Some((client_width, client_height));
-			if max_canvas_aspect_ratio > 0.0 {
-				let canvas_width = client_width.min(client_height * max_canvas_aspect_ratio).floor();
-				let canvas_height = client_height.min(client_width * max_canvas_aspect_ratio).floor();
+			if max_canvas_aspect_ratio > 0.0 || min_canvas_aspect_ratio > 0.0 {
+				let (canvas_width, canvas_height) = crate::platform::fit_canvas_aspect_ratio(client_width, client_height, max_canvas_aspect_ratio, min_canvas_aspect_ratio);
 				(canvas_width, canvas_height, Some(((client_width - canvas_width) * 0.5).floor()), Some(((client_height - canvas_height) * 0.5).floor()))
 			}
 			else {

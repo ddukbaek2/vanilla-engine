@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-apidoc"
-version = "0.4.1"
+version = "0.4.2"
 description = "바닐라엔진(Vanilla Engine)의 API 문서 자료 뽑기. 엔진 소스의 문서 주석에서 docs/api/<판>.json 을 쓴다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

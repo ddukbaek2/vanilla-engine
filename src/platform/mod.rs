@@ -4,6 +4,7 @@
 //! - 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.
 //!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
 //!   write_clipboard_text / read_clipboard_text(시스템 클립보드)
+//!   set_window_mode / get_window_mode(창 방식, 실제 상태를 돌려줌), set_window_size(창 안쪽 크기), read_monitor_size(모니터 크기)
 //!   read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)
 //!   read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)
 //!   save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)
@@ -33,6 +34,11 @@ pub mod web;
 pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(target_arch = "wasm32")]
 pub use web::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
+// 창 방식, 창 안쪽 크기, 모니터 크기. (Engine::set_window_mode, get_window_mode, set_window_size, read_monitor_size)
+#[cfg(not(target_arch = "wasm32"))]
+pub use desktop::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
+#[cfg(target_arch = "wasm32")]
+pub use web::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]
@@ -147,6 +153,55 @@ pub(crate) use web::request_clipboard_paste;
 pub(crate) use web::read_renderbuffer_sample_counts;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
+
+//==============================================================================
+/// 캔버스 가로세로 비 제한. (원본 engine.resize 의 maxCanvasAspectRatio, minCanvasAspectRatio 셈, 데스크탑과 웹이 같이 쓴다)
+/// - 상한(긴 쪽 나누기 짧은 쪽)은 가로와 세로를 서로의 그 배까지로 줄인다. 하한(가로 나누기 세로)은 상한을 건 뒤의 가로로 세로를 줄인다.
+/// - 0 이면 그 제한은 끈 것이다. 줄인 쪽은 내림.
+///
+/// # 인자
+/// - `client_width`, `client_height`: 창 안쪽 크기. (논리 좌표)
+/// - `max_canvas_aspect_ratio`: EngineConfiguration.max_canvas_aspect_ratio.
+/// - `min_canvas_aspect_ratio`: EngineConfiguration.min_canvas_aspect_ratio.
+///
+/// # 돌려줌
+/// 캔버스 (너비, 높이).
+//==============================================================================
+pub(crate) fn fit_canvas_aspect_ratio(client_width: f64, client_height: f64, max_canvas_aspect_ratio: f64, min_canvas_aspect_ratio: f64) -> (f64, f64) {
+	let canvas_width = if max_canvas_aspect_ratio > 0.0 {
+		client_width.min(client_height * max_canvas_aspect_ratio).floor()
+	}
+	else {
+		client_width
+	};
+	let mut canvas_height = if max_canvas_aspect_ratio > 0.0 {
+		client_height.min(client_width * max_canvas_aspect_ratio).floor()
+	}
+	else {
+		client_height
+	};
+	if min_canvas_aspect_ratio > 0.0 {
+		canvas_height = canvas_height.min(canvas_width / min_canvas_aspect_ratio).floor();
+	}
+	(canvas_width, canvas_height)
+}
+
+#[cfg(test)]
+mod canvas_aspect_ratio_tests {
+	use super::*;
+
+	//==============================================================================
+	// 상한과 하한이 원본 크롬 시험(windowmodechrome)과 같은 크기를 낸다.
+	//==============================================================================
+	#[test]
+	fn fit_canvas_aspect_ratio_matches_original() {
+		assert_eq!(fit_canvas_aspect_ratio(360.0, 640.0, 0.0, 0.0), (360.0, 640.0));
+		assert_eq!(fit_canvas_aspect_ratio(360.0, 640.0, 0.0, 1.0), (360.0, 360.0));
+		assert_eq!(fit_canvas_aspect_ratio(360.0, 640.0, 1.5, 0.0), (360.0, 540.0));
+		assert_eq!(fit_canvas_aspect_ratio(360.0, 640.0, 1.5, 1.0), (360.0, 360.0));
+		assert_eq!(fit_canvas_aspect_ratio(1000.0, 300.0, 2.0, 1.0), (600.0, 300.0));
+	}
+}
 
 #[cfg(test)]
 mod local_time_tests {
