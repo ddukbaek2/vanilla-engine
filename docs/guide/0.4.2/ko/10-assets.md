@@ -647,6 +647,10 @@ assert!(SpriteAtlas::find_frame("right").is_none());
 - `await` 없이 쓰려면 `load` 에서 `load` 한 뒤 `track_json_asset(&mut scene_base)` 로 JSON 을 씬에 맡기고, `is_loaded()` 가 참이 될 때까지 `draw_on_load` 나 `tick` 에서 `update(engine)` 를 부릅니다. 쪽 그림은 JSON 이 온 뒤 `update` 가 청합니다.
 - 다시 `load` 하는 동안은 원본처럼 앞서 다 읽힌 조각을 그대로 씁니다.
 
+## 읽는 형식과 해독
+
+- 이미지(png, jpg, webp, gif 첫 장, bmp, ico, svg, avif), 텍스트, JSON, 바이너리, 폰트(ttf, otf, woff, woff2), 오디오(webm, ogg 의 Opus 와 Vorbis, mp3, wav, flac, m4a 와 aac 의 AAC)를 지원합니다. 데스크탑은 엔진이 풀고, 웹은 원본처럼 브라우저가 풉니다. 데스크탑 그림은 박힌 색 프로필(PNG 의 cICP, iCCP, gAMA 와 cHRM, JPEG 의 ICC, WebP 의 ICCP, AVIF 의 ICC 와 nclx)을 크롬처럼 sRGB 로 바꾸고(PNG, WebP, AVIF, JPEG 은 크롬 158 과 비트까지 같습니다), JPEG 은 엔진에 짠 해독기(크롬의 libjpeg-turbo 와 같은 정수 셈, 기준선, 프로그레시브, 무손실, CMYK 와 YCCK, EXIF 방향)로 풀고, 움직이는 AVIF 는 크롬처럼 첫 장을 씁니다. 데스크탑 소리는 크롬 decodeAudioData 와 같은 해석기(FLAC, MP3, PCM, Vorbis 는 크롬이 쓰는 symphonia)로 풀고 앞뒤 다듬기, 44100Hz 로 바꾸기(크로미엄 SincResampler 를 옮긴 것)까지 같게 해 길이와 표본이 크롬과 같습니다. (`tests/assets/audio` 의 27 파일을 크롬 158 의 결과와 견줍니다. HE-AAC v1, v2 와 5.1 AAC 도 풉니다)
+
 ## 주의할 점
 
 - 원본의 `load` 는 실패하면 예외를 냅니다. 러스트 판은 예외가 없습니다. 읽기 손잡이가 실패(`is_failed()`, `get_error_message()`)로 끝나고, `await` 하면 `Err(까닭)` 입니다. 씬은 실패한 애셋도 끝난 것으로 칩니다.

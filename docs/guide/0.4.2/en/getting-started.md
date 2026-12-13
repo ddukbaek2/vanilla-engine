@@ -118,39 +118,39 @@ cargo run --release --example modelviewer
 | `quickstart` | Same code as this chapter's first scene |
 | `nodebasics` | Nodes, `Paint`, `Text`, a custom component |
 | `uigallery`, `uigallery2` | Every UI widget |
-| `inputgallery` | Input fields, Korean IME composition, selection, rich text, gamepad vibration test |
-| `effectgallery` | 49 shader sprite effects, screen effects, trails, particles |
-| `particleeffects` | Eighteen particle effects |
-| `spriteeffects` | Sprite shaders, screen effects and staging |
-| `uisample` | Load a uiasset with UIDocument |
-| `uishowcase` | A dashboard app (six uiassets, themes, popups, responsive layout) |
+| `inputgallery` | Input fields, Korean IME composition, selection, rich text, gamepad vibration test (pad A, B, X, Y) |
+| `effectgallery` | 49 shader sprite effects, screen effects, trails, particles (four render shapes, attractors, shake, edge, world space) |
+| `particleeffects` | Eighteen particle effects (fire, fountain, snow, rain, confetti, explosion, fireworks, stardust, embers, bubbles, vortex, magic trail, meteor shower, lightning, galaxy, swarm, volcano, warp) |
+| `spriteeffects` | Sprite shaders, screen effects, and twenty-five staging effects to pick from a list |
+| `uisample` | Build a screen by loading a uiasset (JSON) with UIDocument |
+| `uishowcase` | VANILLA CONSOLE dashboard app (dashboard, store, settings, four component screens, theme switching, popups, toasts, context menu, drag chips, responsive layout) |
 | `misctour` | Camera, path finding, dialogue system, screen shake, floating text |
-| `cameratour` | Camera2D rotation tour: a slowly turning camera, drag to pan, wheel zoom around the cursor, shake, a node scale tween, Indicator |
+| `cameratour` | Camera2D rotation tour: a slowly turning camera, drag to pan, wheel zoom around the cursor, shake, node scale tween, Indicator (the original examples/cameratour) |
 | `timelineshowcase` | Timeline document playback |
 | `modelviewer` | Skinned 3D (glTF, FBX), shadows, bloom |
 | `ancientmountain` | Third-person mountain climb: procedural terrain with three-way texture blending, mannequin run, jump, climb and drop, six foxes, summit flags, shadow map, bloom, motion blur, option panel |
 | `neonhorizon` | Neon grid terrain run: stars and meteors, a fleet, boost streaks, dust particles, bloom, chromatic aberration, film grain, filmic tone map, option panel |
-| `oldface` | Human skin renderer (skin, eyes, hair), shadows, AO, SSS, bloom, expression morphs and wrinkle maps |
-| `engineextras` | Outlines, progress ring, soft shade, mouse cursor, camera gestures, mouse buttons and finger input |
+| `oldface` | The original OLD FACE scene: human skin renderer (skin, eyes, hair), shadows, AO, SSS, bloom, ACES, FXAA, expression morphs and wrinkle maps (number keys for expressions) |
+| `engineextras` | Outlines, progress ring, soft shade, mouse cursor, camera gestures, mouse buttons and finger input (try it by pressing) |
 | `devtoolsshowcase` | Developer tools (F2): hierarchy, inspector, statistics, local storage, settings |
-| `toonshowcase` | Toon 3D: basic shapes and outlines, skeletal animation of a GLB model, cel shading, instancing and off-screen culling, shadows, HDR bloom |
-| `toonshading` | Cel shading of a VRM 1.0 character: ramp, spherical face normals, bangs shadow and see-through, rim light, bloom, FXAA, expression buttons, animation retargeting, node constraints, orbit camera |
-| `toonview` | Toon inside a node rectangle (`ToonView3D`), 2D placed on 3D points with `Camera3D` |
-| `toonfx` | Toon screen-space outlines and GPU effects |
-| `toonpost` | Three variants of toon HDR finishing |
-| `toonmaterial` | Toon material shader snippets, textures and decals, point lights, planar mirror, persistent instance buffers |
-| `toonstyle` | Comparing toon shading and outlines |
+| `toonshowcase` | Toon 3D: basic shapes and outlines, skeletal animation of a GLB model, cel shading, 2,000 instanced rocks with off-screen culling, shadows, HDR bloom |
+| `toonshading` | Cel shading of a VRM 1.0 character (MToon-style ramp, spherical face normals, bangs shadow and see-through, rim light, bloom, FXAA), expression buttons, moving Quaternius animations onto VRM bones, node constraints, orbit camera (the original examples/toonshading) |
+| `toonview` | Toon inside a node rectangle (ToonView3D), 2D placed on 3D points with Camera3D, sorting of see-through parts, toon color grading |
+| `toonfx` | Toon screen-space outlines and GPU effects (bursts, smoke columns, flowing marks, beams, lightning, ribbons, light points) |
+| `toonpost` | Three variants of toon HDR finishing (default, multisample 4 with multi-level bloom, brightness and lit areas on the LDR path), new mark shapes and foot shade |
+| `toonmaterial` | Toon material shader snippets, base color textures and decals, point lights with specular and rim, half-Lambert bands, additive hologram, planar mirror, persistent instance buffers |
+| `toonstyle` | Comparing toon shading and outlines: three shades, shadows, point lights and spotlights, hard highlights, rim, matcap, screen-space outlines (half-size line variant TOON_STYLE_SCALE, per-model forms TOON_STYLE_TOGGLES), shell outlines (TOON_STYLE_SHELL) |
 | `audiotone` | Sound playback, sound effect pool, beeps |
 | `gamepadlist` | List of connected gamepads |
-| `uiscenelayout` | `UIScene` and `UINode` auto layout |
-| `windowshowcase` | Window stacking and confirm windows, screen fade, only presses the UI did not take go to play input |
-| `loadingshowcase` | Loading together with `AssetLoader`, a customized loading screen, build version, `FixedStepper` |
-| `asyncawait` | async/await like the original: a loading task, `wait::seconds`, `wait::next_frame`, `fade_screen_async`, `Promise` |
-| `textnodeextras` | Fitting text to a box, text with animated scale, translucent rings, arcs and segments, sprite atlas, shadow text |
-| `panelayout` | Split panes (`Pane`) |
-| `blendmodes` | All 26 blend modes |
-| `textshaping` | Right-to-left text, synthetic italic and bold, CJK word wrapping, `DynamicFont` |
-| `scenedocument` | Reads a scene file in the vanilla.js visual editor format (`.scene.json`) into a node tree, exports it again and compares |
+| `uiscenelayout` | UIScene and UINode auto layout (safe area guides, margin guides, equal-width buttons, natural text size) |
+| `windowshowcase` | Window stacking and a long-text confirm window, outside press and close all, screen fade, only presses the UI did not take go to play input |
+| `loadingshowcase` | Loading together with AssetLoader (missing files go to the failure list), a customized loading screen, build version, a ball moved by FixedStepper |
+| `asyncawait` | async/await like the original: a loading screen while the load task awaits the atlas, a story task runs in turn through wait::seconds, wait::next_frame, fade_screen_async, Promise |
+| `textnodeextras` | Fitting text to a box, text with animated scale, translucent rings, arcs and segments, sprite atlas, shadow text that shares a baked image |
+| `panelayout` | Split panes (Pane): toolbar, panes resized by dragging, the engine view in the right pane (a DOM element on the web, an engine node on desktop) |
+| `blendmodes` | All 26 blend modes per cell: translucent images and shapes, text, nine-slice, clipping, particles, swapped shaders, translucent render targets |
+| `textshaping` | Text shaping: right-to-left text (Arabic joining), synthetic italic and bold, CJK word wrapping, grapheme cluster display count, italic and underline of shadow text, DynamicFont glyph atlas |
+| `scenedocument` | UI document: reads a scene file (.scene.json) in the vanilla.js visual editor format to build a node tree, then exports it again and compares |
 
 - `modelviewer`, `ancientmountain`, `oldface`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase` and `scenedocument` use example assets from vanilla.js. Clone the vanilla.js repository next to the engine repository. (The `vanilla.js` and `vanilla-engine` folders side by side)
 - The examples write asset paths relative to the repository root, so run them from the repository root.

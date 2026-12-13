@@ -1,12 +1,12 @@
 # Porting from vanilla.js
 
-Vanilla Engine is vanilla.js ported to Rust. The two engines keep no feature gap, and the public API follows the original's usage. What differs is the naming style and a few patterns changed to fit Rust's ownership and borrowing rules. This chapter shows what to change, and how, when porting game code written for vanilla.js to Vanilla Engine: renaming, traits and shared state structs instead of class inheritance, `NodeId` instead of node references, the global engine and the engine passed as an argument, callbacks and `Rc<RefCell>`, `Option` instead of `null`, `Result` instead of exceptions, option structs instead of option objects, and the files both engines share. This chapter exists only in the Rust edition.
+vanilla-engine is vanilla.js ported to Rust. The two engines keep no feature gap, and the public API follows the original's usage. What differs is the naming style and a few patterns changed to fit Rust's ownership and borrowing rules. This chapter shows what to change, and how, when porting game code written for vanilla.js to vanilla-engine: renaming, traits and shared state structs instead of class inheritance, `NodeId` instead of node references, the global engine and the engine passed as an argument, callbacks and `Rc<RefCell>`, `Option` instead of `null`, `Result` instead of exceptions, option structs instead of option objects, and the files both engines share. This chapter exists only in the Rust edition.
 
 ## Renaming
 
 Names follow the Rust rules (Rust API Guidelines C-CASE). Converting an original name with these rules gives the Rust edition's name. Not abbreviating names is the same as the original.
 
-| Kind | Original (vanilla.js) | Vanilla Engine |
+| Kind | Original (vanilla.js) | vanilla-engine |
 | --- | --- | --- |
 | Functions, methods | `setFillColor`, `getLocalPosition` | `set_fill_color`, `get_local_position` (snake_case) |
 | Fields, variables, modules | `referenceResolutionSize`, `autoResizeOnWindowResize` | `reference_resolution_size`, `auto_resize_on_window_resize` |
@@ -81,7 +81,7 @@ const engine = new Engine(engineConfiguration);
 engine.run(new NodeScene());
 ```
 
-Ported to Vanilla Engine, it looks like this.
+Ported to vanilla-engine, it looks like this.
 
 ```rust,no_run
 use vanilla::{Color, Engine, EngineConfiguration, Graphic, Paint, Scene, SceneBase, Vector2};
@@ -152,7 +152,7 @@ fn main() {
 
 Rust has no class inheritance. Shared state is embedded as a struct, and overrides are trait functions.
 
-| Original | Vanilla Engine |
+| Original | vanilla-engine |
 | --- | --- |
 | `class X extends Scene` | A `scene_base: SceneBase` field and `impl Scene for X` |
 | `class X extends GameScene` | A `game_scene_base: GameSceneBase` field, `impl GameScene for X`, `vanilla::game_scene!(X);` |
@@ -247,7 +247,7 @@ assert_eq!(node_tree[spinner_id].get_local_rotation(), 90.0);
 
 ## NodeId Instead of Node References
 
-In the original, a parent holds its child objects in `children[]` and each child points back with `parent`. In Vanilla Engine, the scene's `NodeTree` keeps every node in a single store and links parents and children with `NodeId`. A `NodeId` is a slot number plus a generation number, so the handle of a destroyed node is never reused.
+In the original, a parent holds its child objects in `children[]` and each child points back with `parent`. In vanilla-engine, the scene's `NodeTree` keeps every node in a single store and links parents and children with `NodeId`. A `NodeId` is a slot number plus a generation number, so the handle of a destroyed node is never reused.
 
 ```javascript
 const root = this.getRoot();
@@ -289,7 +289,7 @@ assert!(node_tree.get_node(label_id).is_some());
 
 ## The Global Engine and the Engine as an Argument
 
-The original gets the engine from anywhere with `Engine.getEngine()` or `this.getEngine()`. Vanilla Engine also takes the global engine with `Engine::get_engine()` (the original `Engine.getEngine()`), `SceneBase::get_engine()` (the original `Scene.getEngine()`) and `UIView::get_engine()`. It can be taken anywhere right after `Engine::new`: scene hooks, a component's `tick` and `draw`, callbacks, inside async tasks, and it is always the same `&'static Engine`. All engine functions are `&self`, so you change things directly through the engine you took. Managers come as `Ref` from `get_input_manager()` and `RefMut` from `get_input_manager_mut()`. Use them within one statement; holding one with `let` and borrowing the same manager again stops with a panic that names the function. It is also received through the ways below. All are the same engine.
+The original gets the engine from anywhere with `Engine.getEngine()` or `this.getEngine()`. vanilla-engine also takes the global engine with `Engine::get_engine()` (the original `Engine.getEngine()`), `SceneBase::get_engine()` (the original `Scene.getEngine()`) and `UIView::get_engine()`. It can be taken anywhere right after `Engine::new`: scene hooks, a component's `tick` and `draw`, callbacks, inside async tasks, and it is always the same `&'static Engine`. All engine functions are `&self`, so you change things directly through the engine you took. Managers come as `Ref` from `get_input_manager()` and `RefMut` from `get_input_manager_mut()`. Use them within one statement; holding one with `let` and borrowing the same manager again stops with a panic that names the function. It is also received through the ways below. All are the same engine.
 
 | Place | How it receives the engine |
 | --- | --- |
@@ -309,7 +309,7 @@ The original `engine.getGraphic()` is `engine.get_graphic()` (`get_graphic_mut()
 
 ## Callbacks and Rc<RefCell>
 
-The original's arrow functions capture `this` and outer variables freely. Vanilla Engine takes callbacks as `Box<dyn FnMut(...)>` and the component keeps them, so they cannot capture borrowed values such as the scene's `&mut self`. Capture a `NodeId` and reach other nodes through the context the callback receives, and put values shared with the scene in an `Rc<Cell>` or `Rc<RefCell>`.
+The original's arrow functions capture `this` and outer variables freely. vanilla-engine takes callbacks as `Box<dyn FnMut(...)>` and the component keeps them, so they cannot capture borrowed values such as the scene's `&mut self`. Capture a `NodeId` and reach other nodes through the context the callback receives, and put values shared with the scene in an `Rc<Cell>` or `Rc<RefCell>`.
 
 ```javascript
 let clickCount = 0;
@@ -427,13 +427,13 @@ Option structs such as `ToonDrawOptions`, `RenderTargetOptions`, `UIConfirmWindo
 ## async/await and Reflection
 
 - The original `async load`, `await asset.load(path)`, `await Wait.seconds(1)`, and `fadeScreen(async () => ...)` port to Rust `async`/`await` of the same shape. The difference is that instead of using `this` right on the line after `await`, you touch it inside `scene_context.with(|scene, engine| ...)`. The details are in the "async/await" chapter.
-- The original scans the `get`, `is`, and `set` functions of every object at run time. In Vanilla Engine only types with `#[vanilla::reflect]` on the component's `impl` block and `impl Component` block are reflected. Add the macro to game components that you save in UI documents or show in the developer tools inspector. The details are in the "Reflection Macro #[reflect]" chapter.
+- The original scans the `get`, `is`, and `set` functions of every object at run time. In vanilla-engine only types with `#[vanilla::reflect]` on the component's `impl` block and `impl Component` block are reflected. Add the macro to game components that you save in UI documents or show in the developer tools inspector. The details are in the "Reflection Macro #[reflect]" chapter.
 
 ## Files Both Engines Share
 
 Asset files and files saved by the authoring tools are read and written in the same format by both engines. Leave the files as they are when porting.
 
-| File | Made by (original side) | Read in Vanilla Engine by |
+| File | Made by (original side) | Read in vanilla-engine by |
 | --- | --- | --- |
 | UI document `.scene.json` | The UI editor (`tools/uieditor`), `UIDocument.toJsonText` | `UIDocument::from_json_text`, `to_json_text` (the output matches the original's text down to key order, tab indentation, and number formatting). The kinds the editor registers take one line: `register_editor_types` |
 | Timeline document `.timeline.json` | The timeline editor (`tools/timelineeditor`) | `Timeline::load_from_text`, `Timeline::load_from_url` |
@@ -449,7 +449,7 @@ Asset files and files saved by the authoring tools are read and written in the s
 
 Original `src/` files with no Rust file of the same name were either merged into other files or deliberately not ported (the full list is in chapter 9 of the repository's ARCHITECTURE.md).
 
-| Original | Vanilla Engine |
+| Original | vanilla-engine |
 | --- | --- |
 | `base/node.js`, `core/node/componentnode.js`, `core/node/transformnode.js` | Merged into `WorldNode` and `NodeTree` |
 | `core/scenemanager.js` | `Engine`'s `load_scene`, `unload_scene`, `get_all_loaded_scenes` (`SceneId` instead of scene objects) |

@@ -181,6 +181,29 @@ The two engines keep no feature differences. The remaining differences are only 
 
 Renaming and ownership rules from the porting side are in the "Porting from vanilla.js" chapter.
 
+## Progress
+
+- Version 0.3.2. The version number continues from vanilla.js 0.3.2.
+- Of the original 200 files in vanilla.js, 182 have been ported. (176 with the same name, 6 merged into other files) The other 18 are empty files, dead code, or things Rust's standard library handles (collections, object model helpers), so they were left out on purpose. The list and reasons are in chapter 9 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).
+- `vanilla::experimental` is the place for drafts of features after 0.4.0. (The same place as the `Experimental` namespace in vanilla.js, and the API may change) Features that have grown up are moved to their proper modules and exported directly. The drafts now are six: 2D physics, tilemap, 2D skeleton, spatial sound, save, and spatial partitioning (spatial).
+- The two engines have no feature gap. What truly cannot be matched because of language or platform, and the forms chosen to suit Rust, are collected in chapter 10 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).
+- The macOS (Apple silicon) desktop and Chrome were run and checked on this repository's local machine. Windows and Linux (X11, Wayland) were checked with GitHub Actions runs on 2026-11-27, and since then this check is run by hand only (workflow_dispatch).
+- The platform check on GitHub Actions (`.github/workflows/platforms.yml`) runs the tests and captures the examples on Windows Server 2025 and Ubuntu 26.04 (Xvfb for X11, weston headless for Wayland). It is run by hand only (workflow_dispatch). macOS is checked on a local machine, so no macOS runner is used. The machines have no GPU, so Windows and Linux draw with Mesa llvmpipe software GL, and sound goes through virtual devices (PulseAudio, VB-CABLE, Background Music). Everything compared is Chrome on the same machine.
+  - System fonts and fallback fonts (DirectWrite, fontconfig, CoreText): the advance widths and vertical extents of Chrome Canvas2D measureText (`tests/desktopplatform.rs`)
+  - Audio decoding, the mixer, beeps, PannerNode (including HRTF): Chrome OfflineAudioContext
+  - Five original examples (toonstyle, toonmaterial, skeleton2d, physics2d, tilemapshowcase): pixel difference from headless Chrome images
+  - What remains is the choice of fallback fonts. (chapter 9 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md))
+- The Windows touch keyboard (InputPane) and the touchscreen branch of Linux finger detection could not be run because there is no touch device. Real mobile devices are not tried yet either.
+
+## Code Style
+
+Names follow the Rust rules ([Rust API Guidelines C-CASE](https://rust-lang.github.io/api-guidelines/naming.html)), and everything else uses the same style as vanilla.js.
+
+- Functions, methods, variables, fields, and modules are snake_case, types, traits, and enum values are UpperCamelCase, and constants are SCREAMING_SNAKE_CASE. So vanilla.js `setFillColor` is `set_fill_color`, and `Colors.white` is `Colors::WHITE`. Abbreviations are not used.
+- Braces are always used, `else` starts on a new line, and indentation is a tab.
+- Every function has a `//====` header comment, and the head of each file says which original file it was ported from.
+- rustfmt is not used.
+
 ## Related Types
 
 Engine, EngineConfiguration, Scene, SceneBase, SceneId, NodeTree, NodeId, WorldNode, Component, ComponentBase, ComponentContext, Graphic, EngineContext, SceneContext, TaskHandle, Promise

@@ -1,12 +1,12 @@
 # 원본 vanilla.js 에서 옮겨 오기
 
-바닐라엔진은 vanilla.js 를 러스트로 옮긴 엔진입니다. 두 엔진은 기능 차이를 두지 않고, 공개 API 는 원본의 쓰임새를 따릅니다. 다른 것은 이름 꼴과, 러스트의 소유와 빌림 규칙에 맞춰 바꾼 몇 가지 꼴뿐입니다. 이 장에서는 vanilla.js 로 쓴 게임 코드를 바닐라엔진으로 옮길 때 무엇을 어떻게 바꾸는지 봅니다. 이름 바꾸기, 클래스 상속 대신 트레이트와 공통 상태 구조체, 노드 참조 대신 `NodeId`, 전역 엔진과 인자로 받는 엔진, 콜백과 `Rc<RefCell>`, `null` 대신 `Option`, 예외 대신 `Result`, 선택 인자 객체 대신 옵션 구조체, 두 엔진이 같이 쓰는 파일 차례입니다. 이 장은 러스트 판에만 있습니다.
+vanilla-engine 은 vanilla.js 를 러스트로 옮긴 엔진입니다. 두 엔진은 기능 차이를 두지 않고, 공개 API 는 원본의 쓰임새를 따릅니다. 다른 것은 이름 꼴과, 러스트의 소유와 빌림 규칙에 맞춰 바꾼 몇 가지 꼴뿐입니다. 이 장에서는 vanilla.js 로 쓴 게임 코드를 vanilla-engine 으로 옮길 때 무엇을 어떻게 바꾸는지 봅니다. 이름 바꾸기, 클래스 상속 대신 트레이트와 공통 상태 구조체, 노드 참조 대신 `NodeId`, 전역 엔진과 인자로 받는 엔진, 콜백과 `Rc<RefCell>`, `null` 대신 `Option`, 예외 대신 `Result`, 선택 인자 객체 대신 옵션 구조체, 두 엔진이 같이 쓰는 파일 차례입니다. 이 장은 러스트 판에만 있습니다.
 
 ## 이름 바꾸기
 
 이름은 러스트 규칙(Rust API Guidelines C-CASE)을 따릅니다. 원본 이름을 이 규칙으로 바꾸면 러스트 판의 이름이 됩니다. 이름을 줄이지 않는 것은 원본과 같습니다.
 
-| 갈래 | 원본 (vanilla.js) | 바닐라엔진 |
+| 갈래 | 원본 (vanilla.js) | vanilla-engine |
 | --- | --- | --- |
 | 함수, 메서드 | `setFillColor`, `getLocalPosition` | `set_fill_color`, `get_local_position` (snake_case) |
 | 필드, 변수, 모듈 | `referenceResolutionSize`, `autoResizeOnWindowResize` | `reference_resolution_size`, `auto_resize_on_window_resize` |
@@ -81,7 +81,7 @@ const engine = new Engine(engineConfiguration);
 engine.run(new NodeScene());
 ```
 
-바닐라엔진으로 옮기면 이렇습니다.
+vanilla-engine 으로 옮기면 이렇습니다.
 
 ```rust,no_run
 use vanilla::{Color, Engine, EngineConfiguration, Graphic, Paint, Scene, SceneBase, Vector2};
@@ -152,7 +152,7 @@ fn main() {
 
 러스트에는 클래스 상속이 없습니다. 공통 상태는 구조체로 품고, 덮어쓰기는 트레이트 함수로 둡니다.
 
-| 원본 | 바닐라엔진 |
+| 원본 | vanilla-engine |
 | --- | --- |
 | `class X extends Scene` | 필드 `scene_base: SceneBase` 와 `impl Scene for X` |
 | `class X extends GameScene` | 필드 `game_scene_base: GameSceneBase`, `impl GameScene for X`, `vanilla::game_scene!(X);` |
@@ -247,7 +247,7 @@ assert_eq!(node_tree[spinner_id].get_local_rotation(), 90.0);
 
 ## 노드 참조 대신 NodeId
 
-원본은 부모가 `children[]` 으로 자식 객체를 들고 자식이 `parent` 로 거꾸로 가리킵니다. 바닐라엔진은 씬의 `NodeTree` 가 모든 노드를 저장소 하나에 담고, 부모와 자식을 `NodeId` 로 잇습니다. `NodeId` 는 칸 번호와 세대 번호라서 지운 노드의 핸들은 다시 쓰이지 않습니다.
+원본은 부모가 `children[]` 으로 자식 객체를 들고 자식이 `parent` 로 거꾸로 가리킵니다. vanilla-engine 은 씬의 `NodeTree` 가 모든 노드를 저장소 하나에 담고, 부모와 자식을 `NodeId` 로 잇습니다. `NodeId` 는 칸 번호와 세대 번호라서 지운 노드의 핸들은 다시 쓰이지 않습니다.
 
 ```javascript
 const root = this.getRoot();
@@ -289,7 +289,7 @@ assert!(node_tree.get_node(label_id).is_some());
 
 ## 전역 엔진과 인자로 받는 엔진
 
-원본은 `Engine.getEngine()`, `this.getEngine()` 으로 어디서든 엔진을 꺼냅니다. 바닐라엔진도 `Engine::get_engine()`(원본 `Engine.getEngine()`), `SceneBase::get_engine()`(원본 `Scene.getEngine()`), `UIView::get_engine()` 으로 전역 엔진을 꺼냅니다. `Engine::new` 직후부터 씬의 훅, 컴포넌트의 `tick` 과 `draw`, 콜백, async 작업 안 어디서나 꺼내고, 늘 같은 `&'static Engine` 입니다. 엔진 함수는 모두 `&self` 라서 꺼낸 엔진으로 바로 고칩니다. 매니저는 `get_input_manager()` 가 `Ref`, `get_input_manager_mut()` 이 `RefMut` 을 줍니다. 한 문장 안에서 쓰고, `let` 으로 쥔 채 같은 매니저를 또 빌리면 함수 이름을 적은 패닉으로 멈춥니다. 아래 길로도 받습니다. 모두 같은 엔진입니다.
+원본은 `Engine.getEngine()`, `this.getEngine()` 으로 어디서든 엔진을 꺼냅니다. vanilla-engine 도 `Engine::get_engine()`(원본 `Engine.getEngine()`), `SceneBase::get_engine()`(원본 `Scene.getEngine()`), `UIView::get_engine()` 으로 전역 엔진을 꺼냅니다. `Engine::new` 직후부터 씬의 훅, 컴포넌트의 `tick` 과 `draw`, 콜백, async 작업 안 어디서나 꺼내고, 늘 같은 `&'static Engine` 입니다. 엔진 함수는 모두 `&self` 라서 꺼낸 엔진으로 바로 고칩니다. 매니저는 `get_input_manager()` 가 `Ref`, `get_input_manager_mut()` 이 `RefMut` 을 줍니다. 한 문장 안에서 쓰고, `let` 으로 쥔 채 같은 매니저를 또 빌리면 함수 이름을 적은 패닉으로 멈춥니다. 아래 길로도 받습니다. 모두 같은 엔진입니다.
 
 | 자리 | 엔진을 받는 길 |
 | --- | --- |
@@ -309,7 +309,7 @@ assert!(node_tree.get_node(label_id).is_some());
 
 ## 콜백과 Rc<RefCell>
 
-원본의 화살표 함수는 `this` 와 바깥 변수를 마음대로 붙잡습니다. 바닐라엔진의 콜백은 `Box<dyn FnMut(...)>` 로 받아 컴포넌트가 들고 있으므로, 씬의 `&mut self` 같은 빌린 값을 붙잡을 수 없습니다. 다른 노드는 `NodeId` 를 붙잡아 콜백이 받는 문맥으로 찾고, 씬과 나눠 써야 하는 값은 `Rc<Cell>` 이나 `Rc<RefCell>` 에 담습니다.
+원본의 화살표 함수는 `this` 와 바깥 변수를 마음대로 붙잡습니다. vanilla-engine 의 콜백은 `Box<dyn FnMut(...)>` 로 받아 컴포넌트가 들고 있으므로, 씬의 `&mut self` 같은 빌린 값을 붙잡을 수 없습니다. 다른 노드는 `NodeId` 를 붙잡아 콜백이 받는 문맥으로 찾고, 씬과 나눠 써야 하는 값은 `Rc<Cell>` 이나 `Rc<RefCell>` 에 담습니다.
 
 ```javascript
 let clickCount = 0;
@@ -427,13 +427,13 @@ assert!(shaker.is_shaking());
 ## async/await 와 반사
 
 - 원본 `async load`, `await asset.load(경로)`, `await Wait.seconds(1)`, `fadeScreen(async () => ...)` 는 같은 꼴의 러스트 `async`/`await` 로 옮깁니다. 다른 점은 `await` 다음 줄에서 `this` 를 바로 쓰지 않고 `scene_context.with(|scene, engine| ...)` 안에서 만지는 것입니다. 자세한 것은 "async/await" 장에 있습니다.
-- 원본은 실행 중에 모든 객체의 `get`, `is`, `set` 함수를 훑습니다. 바닐라엔진은 컴포넌트의 `impl` 블록과 `impl Component` 블록에 `#[vanilla::reflect]` 를 붙인 타입만 반사됩니다. UI 문서에 저장하거나 개발자 도구 인스펙터에 보일 게임 컴포넌트는 매크로를 붙입니다. 자세한 것은 "반사 매크로 #[reflect]" 장에 있습니다.
+- 원본은 실행 중에 모든 객체의 `get`, `is`, `set` 함수를 훑습니다. vanilla-engine 은 컴포넌트의 `impl` 블록과 `impl Component` 블록에 `#[vanilla::reflect]` 를 붙인 타입만 반사됩니다. UI 문서에 저장하거나 개발자 도구 인스펙터에 보일 게임 컴포넌트는 매크로를 붙입니다. 자세한 것은 "반사 매크로 #[reflect]" 장에 있습니다.
 
 ## 두 엔진이 같이 쓰는 파일
 
 애셋 파일과 저작 도구가 저장한 파일은 두 엔진이 같은 꼴로 읽고 씁니다. 옮길 때 파일은 그대로 둡니다.
 
-| 파일 | 원본에서 짓는 곳 | 바닐라엔진에서 읽는 곳 |
+| 파일 | 원본에서 짓는 곳 | vanilla-engine 에서 읽는 곳 |
 | --- | --- | --- |
 | UI 문서 `.scene.json` | UI 에디터(`tools/uieditor`), `UIDocument.toJsonText` | `UIDocument::from_json_text`, `to_json_text` (키 차례, 탭 들여쓰기, 수의 글꼴까지 원본이 낸 글과 같습니다). 에디터가 등록하는 종류는 `register_editor_types` 한 줄 |
 | 타임라인 문서 `.timeline.json` | 타임라인 편집기(`tools/timelineeditor`) | `Timeline::load_from_text`, `Timeline::load_from_url` |
@@ -449,7 +449,7 @@ assert!(shaker.is_shaking());
 
 원본 `src/` 의 파일 가운데 러스트 판에 같은 이름의 파일이 없는 것은 다른 파일에 합쳤거나 일부러 옮기지 않은 것입니다. (자세한 목록은 저장소의 ARCHITECTURE.md 9장)
 
-| 원본 | 바닐라엔진 |
+| 원본 | vanilla-engine |
 | --- | --- |
 | `base/node.js`, `core/node/componentnode.js`, `core/node/transformnode.js` | `WorldNode` 와 `NodeTree` 에 합침 |
 | `core/scenemanager.js` | `Engine` 의 `load_scene`, `unload_scene`, `get_all_loaded_scenes` (씬 객체 대신 `SceneId`) |

@@ -1,6 +1,6 @@
 # 반사 매크로 #[reflect]
 
-원본 vanilla.js 는 자바스크립트라 실행 중에 객체의 `get`, `is`, `set` 함수를 훑어 씁니다. UI 문서(`UIDocument`)가 등록한 쓰기 함수가 없는 컴포넌트를 저장하고 읽을 때(`saveByReflection`, `loadByReflection`), 개발자 도구 인스펙터가 컴포넌트의 값을 보일 때(`getComponentProperties`)가 그렇습니다. 러스트에는 실행 중에 함수 목록을 읽는 길이 없어서, 바닐라엔진은 절차 매크로 `#[vanilla::reflect]` 가 컴파일 때 같은 목록과 부르는 코드를 짓습니다. 언리얼의 UHT, Qt 의 moc 와 같은 방식입니다.
+원본 vanilla.js 는 자바스크립트라 실행 중에 객체의 `get`, `is`, `set` 함수를 훑어 씁니다. UI 문서(`UIDocument`)가 등록한 쓰기 함수가 없는 컴포넌트를 저장하고 읽을 때(`saveByReflection`, `loadByReflection`), 개발자 도구 인스펙터가 컴포넌트의 값을 보일 때(`getComponentProperties`)가 그렇습니다. 러스트에는 실행 중에 함수 목록을 읽는 길이 없어서, vanilla-engine 은 절차 매크로 `#[vanilla::reflect]` 가 컴파일 때 같은 목록과 부르는 코드를 짓습니다. 언리얼의 UHT, Qt 의 moc 와 같은 방식입니다.
 
 이 장에서는 컴포넌트에 매크로를 붙이는 법, 게터와 세터를 고르는 규칙, 반사 값의 꼴, 함수와 블록에 붙이는 옵션, 원본 상위 클래스 자리를 잇는 `base`, 반사를 쓰는 곳(UI 문서와 개발자 도구), 빠뜨리면 어떻게 막히는지를 차례로 봅니다. 이 장은 러스트 판에만 있습니다.
 
