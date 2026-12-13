@@ -183,7 +183,7 @@ EngineRunner
 
 ## 진행 상황
 
-- 버전 0.3.2. 버전 번호는 vanilla.js 0.3.2 에서 이어 받았습니다.
+- 버전 번호는 vanilla.js 와 같이 갑니다(0.3.2 에서 이어 받음). 지금 버전은 [UPDATE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md) 맨 위에 있습니다.
 - vanilla.js 의 원본 200 파일 가운데 182 파일을 옮겼습니다. (같은 이름 176, 다른 파일에 합친 것 6) 18 파일은 빈 파일, 죽은 코드, 러스트 표준이 맡는 것(컬렉션, 객체 모델 도우미)이라 일부러 옮기지 않았습니다. 목록과 까닭은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 9장에 있습니다.
 - `vanilla::experimental` 은 0.4.0 뒤 기능의 초안 자리입니다. (vanilla.js 의 `Experimental` 이름 공간과 같은 자리, API 가 바뀔 수 있습니다) 다 자란 기능은 제자리 모듈로 옮겨 바로 내보냅니다. 지금 초안은 2D 물리, 타일맵, 2D 뼈대, 공간 소리, 세이브, 공간 분할(spatial) 여섯입니다.
 - 두 엔진은 기능 차이를 두지 않습니다. 언어나 플랫폼 때문에 정말 맞출 수 없는 것과 러스트에 맞게 정한 꼴은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 10장에 모았습니다.

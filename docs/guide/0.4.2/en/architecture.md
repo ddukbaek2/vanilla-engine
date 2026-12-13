@@ -183,7 +183,7 @@ Renaming and ownership rules from the porting side are in the "Porting from vani
 
 ## Progress
 
-- Version 0.3.2. The version number continues from vanilla.js 0.3.2.
+- The version number moves together with vanilla.js (continued from 0.3.2). The current version is at the top of [UPDATE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md).
 - Of the original 200 files in vanilla.js, 182 have been ported. (176 with the same name, 6 merged into other files) The other 18 are empty files, dead code, or things Rust's standard library handles (collections, object model helpers), so they were left out on purpose. The list and reasons are in chapter 9 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).
 - `vanilla::experimental` is the place for drafts of features after 0.4.0. (The same place as the `Experimental` namespace in vanilla.js, and the API may change) Features that have grown up are moved to their proper modules and exported directly. The drafts now are six: 2D physics, tilemap, 2D skeleton, spatial sound, save, and spatial partitioning (spatial).
 - The two engines have no feature gap. What truly cannot be matched because of language or platform, and the forms chosen to suit Rust, are collected in chapter 10 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).

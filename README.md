@@ -92,6 +92,16 @@ cargo run --example quickstart
 
 ## 샘플
 
+| UI 위젯 | 한글 입력 필드와 리치텍스트 |
+| --- | --- |
+| <img src="docs/images/uigallery.jpg" alt="UI 위젯 갤러리"> | <img src="docs/images/inputgallery.jpg" alt="입력 필드와 리치텍스트"> |
+| **셰이더 스프라이트 49종, 화면 효과, 트레일** | **스키닝 3D, 그림자, 블룸** |
+| <img src="docs/images/effectgallery.jpg" alt="효과 갤러리"> | <img src="docs/images/modelviewer.jpg" alt="3D 모델 보기"> |
+| **타임라인** | **같은 UI 갤러리를 크롬(wasm)에서** |
+| <img src="docs/images/timelineshowcase.jpg" alt="타임라인 쇼케이스"> | <img src="docs/images/web_uigallery.jpg" alt="웹에서 돌린 UI 갤러리"> |
+| **리스트, 스냅 스크롤, 차트, 대화 상자** | **카메라, 길찾기, 대화 시스템, 플로팅 텍스트** |
+| <img src="docs/images/uigallery2.jpg" alt="UI 위젯 갤러리 2"> | <img src="docs/images/misctour.jpg" alt="misc 도구 둘러보기"> |
+
 예제는 `examples/` 에 있고 `cargo run --example <이름>` 으로 돌립니다. 이름과 내용의 목록은 문서의 빠른 시작에 있습니다.
 
 ```bash
