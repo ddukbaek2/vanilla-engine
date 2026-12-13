@@ -1,5 +1,5 @@
 //==============================================================================
-//! 바닐라엔진(Vanilla Engine). 크레이트 이름은 vanilla-engine, 코드에서는 vanilla 로 쓴다.
+//! vanilla-engine. 크레이트 이름은 vanilla-engine, 코드에서는 vanilla 로 쓴다.
 //! - vanilla.js 엔진을 러스트로 옮긴 것이다. 공개 API 는 원본의 쓰임새를 따르고, 이름은 원본 이름을 러스트 규칙으로 바꾼 것이다.
 //! - 원본의 WebGL2 렌더러는 OpenGL 3.3 코어(glow)로, 캔버스와 DOM 이벤트는 창(winit)과 GL 컨텍스트(glutin)로 바꿨다.
 //!   웹(wasm32)으로 빌드하면 원본처럼 캔버스와 WebGL2, request_animation_frame 으로 돈다. (platform/web.rs)
@@ -36,7 +36,7 @@
 //!
 //! fn main() {
 //! 	let mut engine_configuration = EngineConfiguration::new();
-//! 	engine_configuration.title = String::from("Vanilla Engine");
+//! 	engine_configuration.title = String::from("vanilla-engine");
 //! 	engine_configuration.auto_resize_on_window_resize = true;
 //! 	engine_configuration.reference_resolution_size = Vector2::create(1280.0, 720.0);
 //! 	let engine = Engine::new(engine_configuration);

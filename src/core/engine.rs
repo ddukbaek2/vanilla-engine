@@ -74,7 +74,7 @@ use web_time::Instant;
 const ENGINE_VERSION: Version = Version::create(0, 4, 2);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
-pub(crate) const DEFAULT_ENGINE_TITLE: &str = "바닐라엔진";
+pub(crate) const DEFAULT_ENGINE_TITLE: &str = "vanilla-engine";
 
 /// 씬이 맡긴 애셋이 다 끝난 뒤에도 로딩 화면을 더 보이는 시간. (초, 원본 SceneManager.loadScene 의 setTimeout 300)
 const SCENE_LOAD_EXTRA_WAIT_SECONDS: f64 = 0.3;
@@ -211,7 +211,7 @@ impl EngineConfiguration {
 	/// 생성.
 	///
 	/// # 돌려줌
-	/// 기본 설정. (기준 해상도 1280x720, StretchShort, 제목 바닐라엔진, 창 크기 0(기준 해상도), 크기 바꾸기 켬, 수직 동기 켬, 최대 FPS 0(제한 없음), 개발자 도구 켬, 캔버스 id mainCanvas, 안티에일리어싱 켬, 나머지는 끔이거나 빈 값)
+	/// 기본 설정. (기준 해상도 1280x720, StretchShort, 제목 vanilla-engine, 창 크기 0(기준 해상도), 크기 바꾸기 켬, 수직 동기 켬, 최대 FPS 0(제한 없음), 개발자 도구 켬, 캔버스 id mainCanvas, 안티에일리어싱 켬, 나머지는 끔이거나 빈 값)
 	//==============================================================================
 	pub fn new() -> EngineConfiguration {
 		EngineConfiguration {
