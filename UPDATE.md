@@ -6,6 +6,10 @@
 
 - 엔진 이름 표기를 저장소, 크레이트 이름과 같은 vanilla-engine 으로 맞췄다(README, 가이드, 구조 문서, 크레이트 설명). EngineConfiguration.title 의 기본값(데스크탑 창 제목)이 "바닐라엔진" 에서 "vanilla-engine" 으로 바뀌었다. 웹은 전처럼 기본값이면 문서 제목을 건드리지 않는다.
 
+## 고친 것
+
+- 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
+
 # 0.4.2 (2026-12-09)
 
 ## 새 기능과 바뀐 것

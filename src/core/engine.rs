@@ -1100,13 +1100,13 @@ impl Engine {
 	/// 파일이 있는 첫 후보 폴더의 경로. (어디에도 없으면 첫 후보 기준 경로, 후보가 없으면 상대 경로 그대로)
 	//==============================================================================
 	pub fn resolve_asset_path(&self, relative_path: &str) -> PathBuf {
-		for asset_directory_path in &self.engine_configuration.borrow_mut().asset_directory_paths {
+		for asset_directory_path in &self.engine_configuration.borrow().asset_directory_paths {
 			let candidate_path = asset_directory_path.join(relative_path);
 			if candidate_path.exists() {
 				return candidate_path;
 			}
 		}
-		match self.engine_configuration.borrow_mut().asset_directory_paths.first() {
+		match self.engine_configuration.borrow().asset_directory_paths.first() {
 			Some(first_asset_directory_path) => {
 				first_asset_directory_path.join(relative_path)
 			}
@@ -1250,7 +1250,7 @@ impl Engine {
 		if crate::base::dataurl::is_data_url(relative_path) {
 			return relative_path.to_string();
 		}
-		format!("{}{}", self.engine_configuration.borrow_mut().asset_base_url, relative_path)
+		format!("{}{}", self.engine_configuration.borrow().asset_base_url, relative_path)
 	}
 
 	//==============================================================================
@@ -1735,14 +1735,14 @@ impl Engine {
 	/// 그래픽 넘겨받기. (데스크탑 Engine::new 나 플랫폼이 GL 컨텍스트를 만든 뒤 한 번. 기본 폰트를 읽고 엔진에 넣는다)
 	//==============================================================================
 	pub(crate) fn attach_graphic(&self, mut graphic: Graphic) {
-		let is_rebake_text_on_font_load = self.engine_configuration.borrow_mut().rebake_text_on_font_load;
+		let is_rebake_text_on_font_load = self.engine_configuration.borrow().rebake_text_on_font_load;
 		graphic.get_text_string_texture_cache().set_rebake_text_on_font_load(is_rebake_text_on_font_load);
 		self.load_default_fonts(&mut graphic);
 
 		// 웹: 기본 폰트가 아직 없고 default_font_url 이 있으면 거기서 받는다. (받는 동안은 시스템 글꼴로 그린다)
 		#[cfg(target_arch = "wasm32")]
 		{
-			let default_font_url = self.engine_configuration.borrow_mut().default_font_url.clone();
+			let default_font_url = self.engine_configuration.borrow().default_font_url.clone();
 			let has_default_font = graphic.get_text_string_texture_cache().has_default_font();
 			if !has_default_font && !default_font_url.is_empty() {
 				let load_handle = AssetLoadHandle::create_pending(&default_font_url);
@@ -2202,7 +2202,7 @@ impl Engine {
 	/// 초당 최대 프레임 수. (기본 0)
 	//==============================================================================
 	pub fn get_maximum_frame_per_second(&self) -> f64 {
-		self.engine_configuration.borrow_mut().maximum_frame_per_second
+		self.engine_configuration.borrow().maximum_frame_per_second
 	}
 
 	//==============================================================================
@@ -4577,5 +4577,20 @@ mod tests {
 		let png_bytes = encode_png(&[0, 255, 0, 255], 1, 1).expect("png");
 		let image = engine.load_image(&format!("data:image/png;base64,{}", encode_base64(&png_bytes))).expect("data image");
 		assert_eq!((image.get_width(), image.get_height()), (1, 1));
+	}
+
+	//==============================================================================
+	/// 설정을 읽는 함수는 설정을 빌려 둔 채 불러도 된다. (창을 지을 때 설정을 쥔 채 창 아이콘 경로를 풀어도 겹쳐 빌리지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn configuration_readers_work_while_configuration_is_borrowed() {
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.window_icon_path = "icon.png".to_string();
+		let engine = Engine::new(engine_configuration);
+		let borrowed_configuration = engine.get_engine_configuration();
+		let window_icon_path = engine.resolve_asset_path(&borrowed_configuration.window_icon_path);
+		assert!(window_icon_path.ends_with("icon.png"));
+		assert_eq!(engine.get_maximum_frame_per_second(), borrowed_configuration.maximum_frame_per_second);
 	}
 }
