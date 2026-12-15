@@ -125,8 +125,10 @@ pub struct EngineConfiguration {
 	pub view_scale_mode: ViewScaleMode,
 	/// 창 제목. (데스크탑 창 제목, 웹은 비어 있지 않고 기본값이 아니면 원본처럼 시작할 때 문서 제목(document.title)에 쓴다)
 	pub title: String,
-	/// 처음 창 크기. (논리 크기, 0 이면 기준 해상도)
+	/// 처음 창 크기. (논리 크기, 0 이면 기준 해상도. is_window_size_physical 을 켜면 물리 픽셀)
 	pub window_size: Vector2,
+	/// window_size 를 물리 픽셀로 읽을지. (데스크탑, 기본 false. 켜면 set_window_size, read_monitor_size 와 같은 물리 픽셀로 창을 처음부터 그 크기로 짓는다. 저장해 둔 해상도로 다시 열 때 쓴다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기)
+	pub is_window_size_physical: bool,
 	/// 창 크기를 바꿀 수 있는지.
 	pub is_resizable: bool,
 	/// 화면 왼쪽 위에 FPS / 드로우 콜 출력.
@@ -219,6 +221,7 @@ impl EngineConfiguration {
 			view_scale_mode: ViewScaleMode::StretchShort,
 			title: String::from(DEFAULT_ENGINE_TITLE),
 			window_size: Vector2::zero(),
+			is_window_size_physical: false,
 			is_resizable: true,
 			use_statistics: false,
 			use_dev_tools: true,

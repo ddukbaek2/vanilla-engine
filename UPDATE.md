@@ -5,10 +5,15 @@
 ## 새 기능과 바뀐 것
 
 - 엔진 이름 표기를 저장소, 크레이트 이름과 같은 vanilla-engine 으로 맞췄다(README, 가이드, 구조 문서, 크레이트 설명). EngineConfiguration.title 의 기본값(데스크탑 창 제목)이 "바닐라엔진" 에서 "vanilla-engine" 으로 바뀌었다. 웹은 전처럼 기본값이면 문서 제목을 건드리지 않는다.
+- 데스크탑: 엔진 설정 is_window_size_physical(기본 false)을 더했다. 켜면 window_size 를 set_window_size, read_monitor_size 와 같은 물리 픽셀로 읽어 창을 처음부터 그 크기로 짓는다(저장해 둔 해상도로 다시 열 때 기본 크기로 지었다가 바꾸지 않아도 된다). 끄면 전처럼 논리 크기다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기다.
 
 ## 고친 것
 
 - 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
+
+## 옮기는 법
+
+- 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸을 더하거나 `..Default::default()` 로 나머지를 채운다.
 
 # 0.4.2 (2026-12-09)
 

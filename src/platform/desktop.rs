@@ -571,19 +571,35 @@ enum WindowEventLoop<'a> {
 }
 
 //==============================================================================
+/// 처음 창 안쪽 크기 만들기. (설정의 window_size 가 있으면 그것을, 없으면 기준 해상도를 논리 크기로)
+///
+/// # 인자
+/// - `window_size`: 설정의 처음 창 크기. (0 이면 없음)
+/// - `is_window_size_physical`: window_size 를 물리 픽셀로 읽을지.
+/// - `reference_resolution_size`: 기준 해상도. (늘 논리 크기)
+///
+/// # 돌려줌
+/// winit 창 안쪽 크기. (물리 픽셀이면 반올림한 정수)
+//==============================================================================
+fn create_window_inner_size(window_size: Vector2, is_window_size_physical: bool, reference_resolution_size: Vector2) -> winit::dpi::Size {
+	if window_size.x > 0.0 && window_size.y > 0.0 {
+		if is_window_size_physical {
+			return winit::dpi::PhysicalSize::new(window_size.x.round() as u32, window_size.y.round() as u32).into();
+		}
+		return LogicalSize::new(window_size.x, window_size.y).into();
+	}
+	LogicalSize::new(reference_resolution_size.x, reference_resolution_size.y).into()
+}
+
+//==============================================================================
 /// 창과 GL 컨텍스트, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
 //==============================================================================
 fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, is_visible: bool) -> Result<(WindowState, Graphic), String> {
 	let engine_configuration = engine.get_engine_configuration();
-	let window_size = if engine_configuration.window_size.x > 0.0 && engine_configuration.window_size.y > 0.0 {
-		engine_configuration.window_size
-	}
-	else {
-		engine_configuration.reference_resolution_size
-	};
+	let window_inner_size = create_window_inner_size(engine_configuration.window_size, engine_configuration.is_window_size_physical, engine_configuration.reference_resolution_size);
 	let mut window_attributes = Window::default_attributes()
 		.with_title(engine_configuration.title.clone())
-		.with_inner_size(LogicalSize::new(window_size.x, window_size.y))
+		.with_inner_size(window_inner_size)
 		.with_resizable(engine_configuration.is_resizable)
 		.with_visible(is_visible)
 		.with_active(is_visible);
@@ -2518,5 +2534,16 @@ mod tests {
 	fn query_name_becomes_variable_name() {
 		assert_eq!(convert_query_name_to_variable_name("safeArea"), "VANILLA_SAFE_AREA");
 		assert_eq!(convert_query_name_to_variable_name("quality"), "VANILLA_QUALITY");
+	}
+
+	//==============================================================================
+	/// 처음 창 크기: window_size 가 있으면 켠 단위대로(물리 픽셀은 반올림), 없으면 기준 해상도를 늘 논리 크기로.
+	//==============================================================================
+	#[test]
+	fn window_inner_size_follows_configured_unit() {
+		let reference_resolution_size = Vector2::create(1280.0, 720.0);
+		assert_eq!(create_window_inner_size(Vector2::create(1600.0, 900.0), false, reference_resolution_size), winit::dpi::Size::Logical(LogicalSize::new(1600.0, 900.0)));
+		assert_eq!(create_window_inner_size(Vector2::create(2560.4, 1439.6), true, reference_resolution_size), winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(2560, 1440)));
+		assert_eq!(create_window_inner_size(Vector2::zero(), true, reference_resolution_size), winit::dpi::Size::Logical(LogicalSize::new(1280.0, 720.0)));
 	}
 }
