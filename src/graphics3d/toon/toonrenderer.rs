@@ -3882,7 +3882,7 @@ fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorS
 }
 
 /// create_texture_async 가 한 프레임에 올리는 바이트의 기본값. (넘는 그림은 줄 띠로 나눠 프레임마다 올린다, 4 MiB 는 1024 x 1024 RGBA 한 장, 원본과 같다)
-pub const TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+const TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
 //==============================================================================
 /// 풀린 텍스처 그림. (데스크탑은 곧은 알파 RGBA 픽셀, 웹은 브라우저가 푼 ImageBitmap)
@@ -3953,7 +3953,7 @@ impl ToonTextureFuture {
 	/// 한 프레임에 올릴 바이트 정하기. (원본 createTextureAsync 의 uploadBytesPerFrame, 기다리기 전에 부른다)
 	///
 	/// # 인자
-	/// - `upload_bytes_per_frame`: 한 프레임에 올릴 바이트. (기본 TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME, 0 이나 usize::MAX 면 나누지 않는다)
+	/// - `upload_bytes_per_frame`: 한 프레임에 올릴 바이트. (기본 4194304 곧 4 MiB, 0 이나 usize::MAX 면 나누지 않는다)
 	///
 	/// # 돌려줌
 	/// 바꾼 퓨처.
