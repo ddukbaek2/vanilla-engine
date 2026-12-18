@@ -915,6 +915,23 @@ impl HumanSkinRenderer {
 	}
 
 	//==============================================================================
+	/// 월드 옮김을 걸어 불투명 패스 출력. (draw 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 draw 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, 0, world_offset);
+	}
+
+	//==============================================================================
 	/// 블렌드 패스 출력. (머리카락 프린지 / 차폐 / 유체, 호출자가 블렌드 켜고 깊이 쓰기를 끈 뒤 호출)
 	/// - 머리카락과 얼굴 털(프린지를 켰을 때), 차폐, 유체 머티리얼만 그린다.
 	///
@@ -951,6 +968,23 @@ impl HumanSkinRenderer {
 	}
 
 	//==============================================================================
+	/// 월드 옮김을 걸어 블렌드 패스 출력. (draw_blended 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawBlended 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_blended_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, 1, world_offset);
+	}
+
+	//==============================================================================
 	/// 패스 출력. (공통 유니폼 → 드로어블 순회, 패스에 맞는 셰이딩 모드만, pass_mode 0 = 불투명, 1 = 블렌드)
 	///
 	/// # 인자
@@ -965,6 +999,27 @@ impl HumanSkinRenderer {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub fn draw_pass(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, pass_mode: i32) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, pass_mode, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 패스 출력. (draw_pass 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawPass 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `pass_mode`: 패스. (0 = 불투명, 1 = 블렌드)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_pass_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, pass_mode: i32, world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.skinned_model_renderer.read_shifted_model_elements(model_matrix_elements, world_offset);
+		let render_origin = self.skinned_model_renderer.get_render_origin();
+		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
 		self.follow_quality_settings();
 		skinned_model.upload_pending_morph_targets(gl);
 		let shader_program = self.skinned_model_renderer.get_shader_program();
@@ -1051,6 +1106,21 @@ impl HumanSkinRenderer {
 	/// ```
 	//==============================================================================
 	pub fn draw_depth(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16]) {
+		self.draw_depth_with_world_offset(gl, skinned_model, light_view_projection_elements, model_matrix_elements, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 깊이 패스 출력. (draw_depth 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawDepth 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `light_view_projection_elements`: 광원 뷰 투영 행렬 원소. (렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것, ShadowMap::get_relative_light_view_projection_matrix)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_depth_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.skinned_model_renderer.read_shifted_model_elements(model_matrix_elements, world_offset);
 		skinned_model.upload_pending_morph_targets(gl);
 		let depth_shader_program = self.skinned_model_renderer.get_depth_shader_program();
 		let cutout_depth_shader_program = self.get_cutout_depth_shader_program();

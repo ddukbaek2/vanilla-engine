@@ -18,6 +18,11 @@
 //! - 바닥: set_floor_height_reader 로 게임이 바닥 높이를 알려 주면 자국, 충격파, 연기 기둥은 그 높이에, is_grounded 파티클은 그 높이에서 멈춘다. (없으면 0)
 //! - 시계: update(초) 가 이 바탕의 시계를 나아가게 한다. queue 로 넘긴 것은 그 프레임에 한 번 그리고 비운다.
 //! - 그리기: draw(gl, 보기, 투영) 를 툰 모형을 그린 뒤 부른다. 깊이 시험은 켜고 깊이는 쓰지 않으며 미리 곱한 알파로 섞는다. 앞의 상태(프로그램과 버텍스 어레이 포함)를 적어 두었다 돌린다.
+//! - 카메라 상대 렌더링: draw_with_render_origin(gl, 보기, 투영, 렌더 원점) 은 효과의 월드 자리에서 렌더 원점을 f64 로 뺀 값을 GPU 에 올린다. (ToonRenderer::set_camera_relative_rendering 과 같이 쓴다)
+//!   보기는 그 원점을 뺀 점을 받는 것(Camera3D::get_relative_view_matrix)을 주고, 원점은 ToonRenderer::get_render_origin 을 준다.
+//!   GPU 버퍼에 남는 파티클과 빛 점은 파티클 바탕(set_particle_origin, f64)에서 잰 f32 자리로 담고 그릴 때 (바탕 - 렌더 원점) 을 더한다.
+//!   원점에서 먼 장면(10^6 넘는 좌표)은 바탕을 장면 가까이로 옮겨야 파티클이 f32 걸음으로 끊기지 않는다. (언리얼 5 큰 월드 좌표의 나이아가라 시스템 타일)
+//!   렌더 원점을 주지 않고 바탕이 원점이면 예전과 같은 값을 올린다.
 //! - 원본과 다른 점: 효과마다의 options 객체 대신 기본값을 가진 구조체(ToonParticleOptions 등)를 받는다. 범위가 되는 값은 ToonVfxRange 다.
 //!   원본에서 주지 않아도 되는 값(undefined)은 Option 이다. add_lightning 의 life, age 는 ToonLightningOptions 에 함께 든다.
 //!   사건 열쇠는 원본이 수나 글을 받지만 러스트 판은 u64 다. (글 열쇠는 게임이 수로 바꿔 넘긴다)
@@ -53,6 +58,8 @@ pub const TOON_VFX_DEFAULT_PARTICLE_CAPACITY: usize = 3000;
 const PARTICLE_FLOAT_COUNT: usize = 28;
 /// 바닥에 멈추지 않는 파티클의 바닥 높이.
 const NO_FLOOR: f64 = -100000.0;
+/// 파티클 값에서 바닥 높이(look 의 w) 칸.
+const PARTICLE_FLOOR_INDEX: usize = 19;
 /// 불덩이 구와 충격파 띠, 회전체(빔, 연기 기둥)의 나눔. (둘레, 가로질러나 윤곽을 따라)
 const FIREBALL_SEGMENTS: [usize; 2] = [32, 20];
 const BAND_SEGMENTS: [usize; 2] = [96, 8];
@@ -1131,6 +1138,8 @@ struct VfxFrame {
 	camera_up: [f64; 3],
 	/// 원근이면 [자리, 1], 직교면 [카메라 쪽, 0].
 	camera_point: [f64; 4],
+	/// 렌더 원점. (효과의 월드 자리에서 뺀다, 카메라 상대가 아니면 [0, 0, 0])
+	render_origin: [f64; 3],
 }
 
 //==============================================================================
@@ -1248,6 +1257,10 @@ pub struct ToonVfx {
 	seeded_random: SeededRandom,
 	/// (x, z) → 바닥 높이. (None 이면 0)
 	floor_height_reader: Option<Box<dyn Fn(f64, f64) -> f64>>,
+	/// 파티클과 빛 점 자리를 재는 바탕. (f64, set_particle_origin)
+	particle_origin: [f64; 3],
+	/// 파티클 셰이더의 particleOrigin 에 0 아닌 값을 쓴 적이 있는지. (쓴 뒤로는 0 으로 되돌린다)
+	is_particle_origin_written: bool,
 }
 
 //==============================================================================
@@ -1718,6 +1731,8 @@ impl ToonVfx {
 				time: 0.0,
 				seeded_random: SeededRandom::new(164),
 				floor_height_reader: None,
+				particle_origin: [0.0; 3],
+				is_particle_origin_written: false,
 			})
 		}
 	}
@@ -2078,6 +2093,68 @@ impl ToonVfx {
 	}
 
 	//==============================================================================
+	/// 파티클 바탕 정하기. (파티클과 빛 점의 자리를 이 바탕에서 잰 f32 값으로 담는다, 기본 [0, 0, 0], 카메라 상대 렌더링의 큰 좌표 장면)
+	/// - 살아 있는 파티클과 이번 프레임에 넘긴 빛 점은 f64 로 새 바탕에 옮겨 담아 화면 자리가 그대로다. (바꿀 때만, 한 번 버퍼를 다시 올린다)
+	/// - 장면 가까이(플레이어 둘레의 큰 칸, 순간 이동한 자리)로 둔다. 바탕에서 먼 파티클은 f32 걸음으로 끊긴다.
+	///
+	/// # 인자
+	/// - `particle_origin`: 바탕. ([x, y, z] f64)
+	///
+	/// # 예제
+	/// 원점에서 천만 떨어진 장면의 파티클 바탕
+	/// ```rust,no_run
+	/// use vanilla::{ToonParticleOptions, ToonVfx, ToonVfxLook, ToonVfxRange, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+	///
+	/// fn emit_far(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut vfx = ToonVfx::new(gl, TOON_VFX_DEFAULT_PARTICLE_CAPACITY)?;
+	/// 	vfx.set_particle_origin([10000000.0, 0.0, 10000000.0]);
+	/// 	vfx.emit_particles(&ToonParticleOptions { count: 16, position: [10000000.3, 1.0, 10000000.7], look: ToonVfxLook::Ember, speed: ToonVfxRange::new(1.0, 2.0), life: ToonVfxRange::new(0.8, 0.8), ..ToonParticleOptions::default() });
+	/// 	println!("{:?}", vfx.get_particle_origin());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_particle_origin(&mut self, particle_origin: [f64; 3]) {
+		let previous_origin = self.particle_origin;
+		let shift = [previous_origin[0] - particle_origin[0], previous_origin[1] - particle_origin[1], previous_origin[2] - particle_origin[2]];
+		if shift == [0.0; 3] {
+			return;
+		}
+		self.particle_origin = particle_origin;
+		ToonVfx::rebase_particle_values(&mut self.particle_data, self.particle_used_count, shift);
+		ToonVfx::rebase_particle_values(&mut self.glint_data, self.queued_glint_count, shift);
+		if self.particle_used_count > 0 {
+			self.is_particle_dirty = true;
+		}
+	}
+
+	//==============================================================================
+	/// 파티클 바탕.
+	///
+	/// # 돌려줌
+	/// [x, y, z] (f64, set_particle_origin 으로 정한 값, 기본 [0, 0, 0])
+	//==============================================================================
+	pub fn get_particle_origin(&self) -> [f64; 3] {
+		self.particle_origin
+	}
+
+	//==============================================================================
+	/// 파티클 값의 자리와 바닥을 옮겨 담기. (바탕을 바꿀 때, 바닥이 없는 칸은 그대로, 원본처럼 f32 값에 f64 를 더해 f32 로 줄인다)
+	//==============================================================================
+	fn rebase_particle_values(values: &mut [f32], count: usize, shift: [f64; 3]) {
+		for index in 0..count {
+			let offset = index * PARTICLE_FLOAT_COUNT;
+			for axis in 0..3 {
+				values[offset + axis] = (values[offset + axis] as f64 + shift[axis]) as f32;
+			}
+			let floor_value = values[offset + PARTICLE_FLOOR_INDEX];
+			if floor_value as f64 != NO_FLOOR {
+				values[offset + PARTICLE_FLOOR_INDEX] = (floor_value as f64 + shift[1]) as f32;
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 이 바탕의 시계. (초)
 	///
 	/// # 돌려줌
@@ -2200,6 +2277,12 @@ impl ToonVfx {
 				if options.is_grounded { self.read_floor_height(x, z) } else { NO_FLOOR }
 			}
 		};
+		// 낸 자리와 바닥은 파티클 바탕에서 잰 값으로 담는다. (f64 로 먼저 빼고 둘레 값을 더한다)
+		let particle_origin = self.particle_origin;
+		let start_x = x - particle_origin[0];
+		let start_y = y - particle_origin[1];
+		let start_z = z - particle_origin[2];
+		let floor = if floor != NO_FLOOR { floor - particle_origin[1] } else { floor };
 		let direction = options.direction;
 		let direction_length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt().max(0.0001);
 		let axis = [direction[0] / direction_length, direction[1] / direction_length, direction[2] / direction_length];
@@ -2270,7 +2353,7 @@ impl ToonVfx {
 			}
 			let start_time = self.time + delay - options.age;
 			self.write_particle([
-				[x + offset[0], y + offset[1], z + offset[2], start_time],
+				[start_x + offset[0], start_y + offset[1], start_z + offset[2], start_time],
 				[velocity[0], velocity[1], velocity[2], life],
 				[options.gravity, options.drag, size, size_end],
 				[options.color[0], options.color[1], options.color[2], options.ramp as f64],
@@ -2454,8 +2537,9 @@ impl ToonVfx {
 			return;
 		}
 		let [x, y, z] = options.position;
+		let particle_origin = self.particle_origin;
 		let value_list = [
-			[x, y, z, self.time],
+			[x - particle_origin[0], y - particle_origin[1], z - particle_origin[2], self.time],
 			[0.0, 0.0, 0.0, 1000000.0],
 			[0.0, 0.0, options.size, options.size],
 			[options.color[0], options.color[1], options.color[2], options.ramp as f64],
@@ -2540,6 +2624,39 @@ impl ToonVfx {
 	/// - `projection_matrix`: 투영 행렬. (원근이나 직교)
 	//==============================================================================
 	pub fn draw(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		self.draw_with_render_origin(gl, view_matrix, projection_matrix, None);
+	}
+
+	//==============================================================================
+	/// 렌더 원점을 빼고 그리기. (카메라 상대 렌더링, 머리말, 원본 draw 의 세 번째 인자)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 렌더 원점을 뺀 점을 받는 보기 행렬. (Camera3D::get_relative_view_matrix)
+	/// - `projection_matrix`: 투영 행렬. (원근이나 직교)
+	/// - `render_origin`: 렌더 원점. (f64, ToonRenderer::get_render_origin, None 이면 draw 와 같다)
+	///
+	/// # 예제
+	/// 원점에서 백만 떨어진 곳의 효과를 카메라 상대로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, ToonFireballOptions, ToonVfx, Vector3, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+	///
+	/// fn draw_far_effect(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut vfx = ToonVfx::new(gl, TOON_VFX_DEFAULT_PARTICLE_CAPACITY)?;
+	/// 	vfx.set_particle_origin([1000000.0, 0.0, 1000000.0]);
+	/// 	vfx.add_fireball(&ToonFireballOptions { position: [1000000.5, 0.8, 1000000.0], radius: 0.6, life: 1.0, ..ToonFireballOptions::default() });
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(std::f64::consts::FRAC_PI_3, 0.1, 100.0);
+	/// 	camera.look_at(Vector3::create(1000000.0, 2.0, 1000005.0), Vector3::create(1000000.0, 0.5, 1000000.0), Vector3::up());
+	/// 	let eye_position = camera.get_eye_position();
+	/// 	vfx.update(1.0 / 60.0);
+	/// 	vfx.draw_with_render_origin(gl, &camera.get_relative_view_matrix(), &camera.get_projection_matrix(), Some([eye_position.x, eye_position.y, eye_position.z]));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_with_render_origin(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		let render_origin = render_origin.unwrap_or([0.0; 3]);
 		let is_particle_live = self.particle_used_count > 0 && self.time < self.particle_live_until;
 		let time = self.time;
 		let live_lightning_list: Vec<ToonLightningOptions> = self.lightning_list.iter().filter(|lightning| lightning.age >= 0.0).copied().collect();
@@ -2551,7 +2668,7 @@ impl ToonVfx {
 		if self.decal_list.is_empty() && self.shockwave_list.is_empty() && self.fireball_list.is_empty() && self.plume_list.is_empty() && self.flash_list.is_empty() && !is_particle_live && !is_queued {
 			return;
 		}
-		let frame = ToonVfx::read_frame(view_matrix, projection_matrix);
+		let frame = ToonVfx::read_frame(view_matrix, projection_matrix, render_origin);
 		let atlas_texture = match self.read_atlas_texture(gl) {
 			Some(atlas_texture) => {
 				atlas_texture
@@ -2609,7 +2726,7 @@ impl ToonVfx {
 	//==============================================================================
 	/// 그리는 프레임의 카메라. (보기 행렬에서 카메라 쪽, 오른쪽, 위쪽, 자리를 읽는다, 원근이면 빔과 리본이 카메라 자리를 향한다)
 	//==============================================================================
-	fn read_frame(view_matrix: &Matrix4, projection_matrix: &Matrix4) -> VfxFrame {
+	fn read_frame(view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: [f64; 3]) -> VfxFrame {
 		let view_elements = view_matrix.read_elements();
 		let mut view_projection_matrix = *projection_matrix;
 		view_projection_matrix.multiply(view_matrix);
@@ -2627,7 +2744,7 @@ impl ToonVfx {
 		else {
 			[view_direction[0], view_direction[1], view_direction[2], 0.0]
 		};
-		VfxFrame { view_projection_matrix, view_direction, camera_right: [view_elements[0], view_elements[4], view_elements[8]], camera_up: [view_elements[1], view_elements[5], view_elements[9]], camera_point }
+		VfxFrame { view_projection_matrix, view_direction, camera_right: [view_elements[0], view_elements[4], view_elements[8]], camera_up: [view_elements[1], view_elements[5], view_elements[9]], camera_point, render_origin }
 	}
 
 	//==============================================================================
@@ -2674,24 +2791,24 @@ impl ToonVfx {
 			if options.flicker > 0.0 && (decal.age / options.flicker).floor() as i64 % 2 == 1 {
 				fade *= 0.3;
 			}
-			self.draw_decal(gl, decal, fade, heat * heat);
+			self.draw_decal(gl, decal, fade, heat * heat, frame.render_origin);
 		}
 		for decal in self.queued_decal_list.iter() {
-			self.draw_decal(gl, decal, decal.options.alpha, decal.options.heat);
+			self.draw_decal(gl, decal, decal.options.alpha, decal.options.heat, frame.render_origin);
 		}
 	}
 
 	//==============================================================================
 	/// 바닥 자국 하나 그리기. (자국 셰이더와 네 귀퉁이가 묶여 있음)
 	//==============================================================================
-	fn draw_decal(&self, gl: &GlContext, decal: &LiveDecal, alpha: f64, heat: f64) {
+	fn draw_decal(&self, gl: &GlContext, decal: &LiveDecal, alpha: f64, heat: f64, render_origin: [f64; 3]) {
 		let decal_program = &self.decal_program;
 		let options = &decal.options;
 		let start_radius = options.start_radius.unwrap_or(options.radius);
 		let grow = if options.grow_seconds > 0.0 { 1.0 - (1.0 - (decal.age.max(0.0) / options.grow_seconds).min(1.0)).powi(2) } else { 1.0 };
 		let radius = start_radius + (options.radius - start_radius) * grow;
-		set_uniform_vector4(gl, decal_program, "decalShape", [options.x, options.z, radius, decal.angle]);
-		set_uniform_float(gl, decal_program, "decalHeight", decal.floor_height + DECAL_LIFT);
+		set_uniform_vector4(gl, decal_program, "decalShape", [options.x - render_origin[0], options.z - render_origin[2], radius, decal.angle]);
+		set_uniform_float(gl, decal_program, "decalHeight", (decal.floor_height - render_origin[1]) + DECAL_LIFT);
 		set_uniform_float(gl, decal_program, "decalSlot", options.slot.get_index() as f64);
 		set_uniform_float(gl, decal_program, "decalAlpha", alpha);
 		set_uniform_float(gl, decal_program, "decalHeat", heat);
@@ -2728,6 +2845,9 @@ impl ToonVfx {
 			let spread = 1.0 - (1.0 - progress).powi(3);
 			let radius = options.start_radius + (options.end_radius - options.start_radius) * spread;
 			let width = radius.min(options.width * (1.0 - 0.45 * progress));
+			let band_x = options.x - frame.render_origin[0];
+			let band_z = options.z - frame.render_origin[2];
+			let floor_height = shockwave.floor_height - frame.render_origin[1];
 			let alpha = (1.0 - progress).powf(1.3);
 			set_uniform_float(gl, band_program, "bandProgress", progress);
 			set_uniform_float(gl, band_program, "bandRepeat", (options.end_radius * 4.0).round().max(6.0));
@@ -2738,13 +2858,13 @@ impl ToonVfx {
 			set_uniform_float(gl, band_program, "bandRim", options.rim);
 			// 바닥 빛. (띠보다 넓게, 납작하게)
 			set_uniform_float(gl, band_program, "bandFlat", 1.0);
-			set_uniform_vector4(gl, band_program, "bandShape", [options.x, options.z, radius, radius.min(width * 2.6)]);
-			set_uniform_vector2(gl, band_program, "bandLift", 0.0, shockwave.floor_height + GROUND_GLOW_LIFT);
+			set_uniform_vector4(gl, band_program, "bandShape", [band_x, band_z, radius, radius.min(width * 2.6)]);
+			set_uniform_vector2(gl, band_program, "bandLift", 0.0, floor_height + GROUND_GLOW_LIFT);
 			ToonVfx::draw_indexed_mesh(gl, &self.band_mesh);
 			// 말려 오르는 띠.
 			set_uniform_float(gl, band_program, "bandFlat", 0.0);
-			set_uniform_vector4(gl, band_program, "bandShape", [options.x, options.z, radius, width]);
-			set_uniform_vector2(gl, band_program, "bandLift", options.lift * (1.0 - progress * 0.5), shockwave.floor_height + options.height);
+			set_uniform_vector4(gl, band_program, "bandShape", [band_x, band_z, radius, width]);
+			set_uniform_vector2(gl, band_program, "bandLift", options.lift * (1.0 - progress * 0.5), floor_height + options.height);
 			ToonVfx::draw_indexed_mesh(gl, &self.band_mesh);
 		}
 	}
@@ -2771,9 +2891,9 @@ impl ToonVfx {
 			let progress = (plume.age / options.life).min(1.0);
 			let alpha = smooth_step(0.0, 0.08, progress) * (1.0 - smooth_step(0.6, 1.0, progress));
 			let heat = (1.0 - progress * 1.4).max(0.0);
-			set_uniform_vector4(gl, plume_program, "plumeShape", [options.x, options.z, options.height, plume.cap_radius]);
+			set_uniform_vector4(gl, plume_program, "plumeShape", [options.x - frame.render_origin[0], options.z - frame.render_origin[2], options.height, plume.cap_radius]);
 			set_uniform_vector4(gl, plume_program, "plumeMotion", [progress, plume.age, plume.seed, plume.stem_radius]);
-			set_uniform_float(gl, plume_program, "plumeBase", plume.floor_height);
+			set_uniform_float(gl, plume_program, "plumeBase", plume.floor_height - frame.render_origin[1]);
 			set_uniform_vector4(gl, plume_program, "plumeLook", [alpha, heat, options.ramp as f64, plume.age]);
 			set_uniform_vector3(gl, plume_program, "smokeColor", options.smoke_color);
 			ToonVfx::draw_indexed_mesh(gl, &self.lathe_mesh);
@@ -2804,7 +2924,8 @@ impl ToonVfx {
 			let radius = options.radius * (0.25 + 0.75 * grow) * (1.0 + 0.25 * progress);
 			let heat = (1.0 - progress.powf(1.4) * 1.25).max(0.0);
 			let alpha = 1.0 - smooth_step(0.55, 1.0, progress);
-			set_uniform_vector4(gl, fireball_program, "ballCenter", [options.position[0], options.position[1] + options.rise * progress, options.position[2], radius]);
+			let render_origin = frame.render_origin;
+			set_uniform_vector4(gl, fireball_program, "ballCenter", [options.position[0] - render_origin[0], (options.position[1] - render_origin[1]) + options.rise * progress, options.position[2] - render_origin[2], radius]);
 			set_uniform_float(gl, fireball_program, "ballTime", fireball.age);
 			set_uniform_float(gl, fireball_program, "ballSeed", fireball.seed);
 			set_uniform_float(gl, fireball_program, "ballBoil", options.boil);
@@ -2835,7 +2956,8 @@ impl ToonVfx {
 			let axis = [beam.end[0] - start[0], beam.end[1] - start[1], beam.end[2] - start[2]];
 			let beam_length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
 			let sides = read_axis_sides(axis);
-			set_uniform_vector3(gl, beam_program, "beamStart", start);
+			let render_origin = frame.render_origin;
+			set_uniform_vector3(gl, beam_program, "beamStart", [start[0] - render_origin[0], start[1] - render_origin[1], start[2] - render_origin[2]]);
 			set_uniform_vector3(gl, beam_program, "beamAxis", axis);
 			set_uniform_vector3(gl, beam_program, "beamSideA", sides[0]);
 			set_uniform_vector3(gl, beam_program, "beamSideB", sides[1]);
@@ -2854,6 +2976,7 @@ impl ToonVfx {
 			return;
 		}
 		let camera_point = frame.camera_point;
+		let render_origin = frame.render_origin;
 		let mut ribbon_data = std::mem::take(&mut self.ribbon_data);
 		ribbon_data.clear();
 		let mut ribbon_length_list = Vec::with_capacity(self.queued_ribbon_list.len());
@@ -2869,9 +2992,10 @@ impl ToonVfx {
 					ribbon_length += ((point[0] - previous[0]).powi(2) + (point[1] - previous[1]).powi(2) + (point[2] - previous[2]).powi(2)).sqrt();
 				}
 				let tangent = [next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]];
+				let relative_point = [point[0] - render_origin[0], point[1] - render_origin[1], point[2] - render_origin[2]];
 				let mut toward = [camera_point[0], camera_point[1], camera_point[2]];
 				if camera_point[3] > 0.5 {
-					toward = [toward[0] - point[0], toward[1] - point[1], toward[2] - point[2]];
+					toward = [toward[0] - relative_point[0], toward[1] - relative_point[1], toward[2] - relative_point[2]];
 				}
 				let mut side = [tangent[1] * toward[2] - tangent[2] * toward[1], tangent[2] * toward[0] - tangent[0] * toward[2], tangent[0] * toward[1] - tangent[1] * toward[0]];
 				let side_length = (side[0] * side[0] + side[1] * side[1] + side[2] * side[2]).sqrt().max(0.000001);
@@ -2882,7 +3006,7 @@ impl ToonVfx {
 					*value *= half_width / side_length;
 				}
 				for (sign, across) in [(1.0f64, 1.0f64), (-1.0, 0.0)] {
-					ribbon_data.extend_from_slice(&[(point[0] + side[0] * sign) as f32, (point[1] + side[1] * sign) as f32, (point[2] + side[2] * sign) as f32, along as f32, across as f32]);
+					ribbon_data.extend_from_slice(&[(relative_point[0] + side[0] * sign) as f32, (relative_point[1] + side[1] * sign) as f32, (relative_point[2] + side[2] * sign) as f32, along as f32, across as f32]);
 				}
 			}
 			ribbon_length_list.push(ribbon_length);
@@ -2933,6 +3057,13 @@ impl ToonVfx {
 		set_uniform_vector3(gl, particle_program, "cameraUp", frame.camera_up);
 		set_uniform_float(gl, particle_program, "time", self.time);
 		set_uniform_vector3(gl, particle_program, "rimColor", self.rim_color);
+		// 담은 자리는 파티클 바탕에서 잰 값이라 (바탕 - 렌더 원점) 을 더한다. (0 이면 쓰지 않아 예전과 같다)
+		let particle_shift = [self.particle_origin[0] - frame.render_origin[0], self.particle_origin[1] - frame.render_origin[1], self.particle_origin[2] - frame.render_origin[2]];
+		let has_particle_shift = particle_shift != [0.0; 3];
+		if has_particle_shift || self.is_particle_origin_written {
+			set_uniform_vector3(gl, particle_program, "particleOrigin", particle_shift);
+		}
+		self.is_particle_origin_written = has_particle_shift;
 		unsafe {
 			gl.uniform_1_f32_slice(particle_program.get_uniform_location(gl, "lookGains").as_ref(), &self.look_gain_list);
 			if is_particle_live {
@@ -3143,6 +3274,7 @@ uniform mat4 viewProjectionMatrix;
 uniform vec3 viewDirection;
 uniform vec3 cameraRight;
 uniform vec3 cameraUp;
+uniform vec3 particleOrigin;
 uniform float time;
 out vec2 cornerCoordinate;
 out float particleProgress;
@@ -3185,7 +3317,7 @@ void main() {
 		right = (cameraRight * cosine + cameraUp * sine) * size * 0.5;
 		up = (cameraUp * cosine - cameraRight * sine) * size * 0.5;
 	}
-	vec3 worldPosition = position + right * vertexCorner.x + up * vertexCorner.y;
+	vec3 worldPosition = position + right * vertexCorner.x + up * vertexCorner.y + particleOrigin;
 	gl_Position = viewProjectionMatrix * vec4(worldPosition, 1.0);
 	cornerCoordinate = vertexCorner * 0.5 + 0.5;
 	particleProgress = progress;

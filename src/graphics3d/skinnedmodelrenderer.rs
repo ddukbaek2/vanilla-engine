@@ -8,11 +8,16 @@
 //!   원본 템플릿 문자열의 ${MORPH_GLSL} / ${MORPH_TARGET_MAXIMUM} 은 concat! 과 숫자 96 으로 옮겼다. (시험이 둘이 같은지 본다)
 //! - 텍스처 유닛: 0 = base_color, 1 = 섀도우 맵, 2 ~ 8 = 머티리얼 슬롯, 15 = 모프 타깃 텍스처.
 //!   섀도우 맵이 없으면 섀도우 유닛에 1x1 비교 깊이 텍스처를 묶는다. (원본과 같다)
+//! - 카메라 상대 렌더링: set_render_origin(렌더 원점) 뒤의 그리기는 모델 행렬과 카메라 자리에서 그 원점을 f64 로 뺀 값을 올린다. (ToonRenderer::set_camera_relative_rendering 과 같은 꼴)
+//!   보기와 투영은 그 원점을 뺀 점을 받는 것(Camera3D::get_relative_view_projection_matrix), 그림자 행렬도 같은 원점의 것(ShadowMap::get_relative_light_view_projection_matrix)을 준다.
+//!   *_with_world_offset 그리기의 world_offset [x, y, z] 은 모델 행렬 앞에 거는 f64 월드 옮김이다. (큰 자리는 행렬 밖에 두어 f32 걸음으로 끊기지 않는다)
+//!   원점을 주지 않고(None, 기본) world_offset 도 없으면 예전과 같은 값을 올린다.
 //! - 원본과 다른 것:
 //!   - 그리기 함수는 gl 과 &mut SkinnedModel 을 받는다. 바뀐 모프 타깃 업로드(원본 update 6단계)와 와이어프레임 인덱스 업로드를
 //!     여기서 먼저 한다. 행렬 인자는 원본 getElements() 처럼 &[f64; 16] 이다. (matrix.get_elements())
 //!   - set_shadow_map 은 원본처럼 배열을 참조로 들지 않고 16개를 복사해 둔다.
 //!   - 생성은 셰이더 컴파일 실패를 오류(Result)로 돌려준다.
+//!   - 원본 draw, draw_depth, draw_wireframe 의 마지막 인자 worldOffset 은 *_with_world_offset 함수다. (러스트에 기본 인자가 없음)
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
@@ -21,6 +26,7 @@ use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, M
 use crate::graphics3d::material::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::core::gluniform::GlUniformF64;
+use crate::base::matrix4::Matrix4;
 use std::rc::Rc;
 
 //==============================================================================
@@ -342,6 +348,10 @@ pub struct SkinnedModelRenderer {
 	sun_direction: [f64; 3],
 	fog_color: [f64; 3],
 	fog_range: [f64; 2],
+	/// 렌더 원점. ([x, y, z] f64, set_render_origin, 카메라 상대가 아니면 [0, 0, 0])
+	render_origin: [f64; 3],
+	/// 렌더 원점을 뺀 값으로 그리는지.
+	is_relative_pass: bool,
 }
 
 impl SkinnedModelRenderer {
@@ -395,6 +405,8 @@ impl SkinnedModelRenderer {
 			sun_direction: [0.0, 1.0, 0.0],
 			fog_color: [0.8, 0.85, 0.92],
 			fog_range: [55.0, 250.0],
+			render_origin: [0.0; 3],
+			is_relative_pass: false,
 		})
 	}
 
@@ -448,6 +460,26 @@ impl SkinnedModelRenderer {
 	/// - `camera_z`: 카메라 월드 Z.
 	//==============================================================================
 	pub fn draw(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64) {
+		self.draw_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 출력. (draw 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 draw 의 마지막 인자 worldOffset, 머리말의 카메라 상대 렌더링)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 뷰 x 투영 행렬. (열 우선 16개, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `camera_x`: 카메라 월드 X. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 Y.
+	/// - `camera_z`: 카메라 월드 Z.
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음)
+	//==============================================================================
+	pub fn draw_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
+		let render_origin = self.render_origin;
+		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
 		skinned_model.upload_pending_morph_targets(gl);
 		let shader_program = &*self.shader_program;
 		shader_program.use_program(gl);
@@ -548,6 +580,21 @@ impl SkinnedModelRenderer {
 	/// ```
 	//==============================================================================
 	pub fn draw_depth(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16]) {
+		self.draw_depth_with_world_offset(gl, skinned_model, light_view_projection_elements, model_matrix_elements, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 섀도우 깊이 출력. (draw_depth 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawDepth 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델.
+	/// - `light_view_projection_elements`: 빛의 뷰 x 투영 행렬. (열 우선 16개, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음)
+	//==============================================================================
+	pub fn draw_depth_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
 		skinned_model.upload_pending_morph_targets(gl);
 		let depth_shader_program = &self.depth_shader_program;
 		depth_shader_program.use_program(gl);
@@ -591,6 +638,25 @@ impl SkinnedModelRenderer {
 	/// - `alpha`: 선 불투명도. (0 ~ 1, 블렌드를 켜야 반투명이 된다)
 	//==============================================================================
 	pub fn draw_wireframe(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], red: f64, green: f64, blue: f64, alpha: f64) {
+		self.draw_wireframe_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, red, green, blue, alpha, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 와이어프레임 출력. (draw_wireframe 과 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawWireframe 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델.
+	/// - `view_projection_elements`: 뷰 x 투영 행렬. (열 우선 16개, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `red`: 선 색 빨강. (0 ~ 1)
+	/// - `green`: 선 색 초록. (0 ~ 1)
+	/// - `blue`: 선 색 파랑. (0 ~ 1)
+	/// - `alpha`: 선 불투명도. (0 ~ 1)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음)
+	//==============================================================================
+	pub fn draw_wireframe_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], red: f64, green: f64, blue: f64, alpha: f64, world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
 		skinned_model.upload_pending_morph_targets(gl);
 		for drawable_index in 0..skinned_model.get_drawable_list().len() {
 			if skinned_model.get_drawable_list()[drawable_index].wireframe_index_buffer.is_none() {
@@ -674,6 +740,75 @@ impl SkinnedModelRenderer {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, drawable.morph_texture);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
+	}
+
+	//==============================================================================
+	/// 렌더 원점 정하기. (다음 그리기부터 모델 행렬과 카메라 자리에서 이 원점을 뺀 값을 올린다, None 이면 카메라 상대가 아니다, 기본 None, 머리말)
+	/// - 보기와 투영, 그림자 행렬은 같은 원점을 뺀 점을 받는 것을 준다. 원점은 본 패스는 카메라 눈(ToonRenderer::get_render_origin), 깊이 패스는 그림자 초점처럼 패스마다 바꿔도 된다.
+	///
+	/// # 인자
+	/// - `render_origin`: 렌더 원점. ([x, y, z] f64 나 None)
+	///
+	/// # 예제
+	/// 원점에서 백만 떨어진 모델을 카메라 상대로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, Matrix4, SkinnedModel, SkinnedModelRenderer, Vector3};
+	///
+	/// fn draw_far_model(gl: &vanilla::GlContext, skinned_model_renderer: &mut SkinnedModelRenderer, skinned_model: &mut SkinnedModel) {
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(std::f64::consts::FRAC_PI_3, 1.0, 2000.0);
+	/// 	camera.look_at(Vector3::create(1000000.0, 80.0, 1000220.0), Vector3::create(1000000.0, 45.0, 1000000.0), Vector3::up());
+	/// 	let eye_position = camera.get_eye_position();
+	/// 	skinned_model_renderer.set_render_origin(Some([eye_position.x, eye_position.y, eye_position.z]));
+	/// 	let view_projection_matrix = camera.get_relative_view_projection_matrix();
+	/// 	let model_matrix = Matrix4::create_identity();
+	/// 	skinned_model_renderer.draw_with_world_offset(gl, skinned_model, view_projection_matrix.get_elements(), model_matrix.get_elements(), eye_position.x, eye_position.y, eye_position.z, Some([1000000.0, 0.0, 1000000.0]));
+	/// 	println!("{:?}", skinned_model_renderer.get_render_origin());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_render_origin(&mut self, render_origin: Option<[f64; 3]>) {
+		match render_origin {
+			Some(render_origin) => {
+				self.is_relative_pass = true;
+				self.render_origin = render_origin;
+			}
+			None => {
+				self.is_relative_pass = false;
+				self.render_origin = [0.0; 3];
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 렌더 원점. (카메라 상대가 아니면 [0, 0, 0])
+	///
+	/// # 돌려줌
+	/// [x, y, z] (f64)
+	//==============================================================================
+	pub fn get_render_origin(&self) -> [f64; 3] {
+		self.render_origin
+	}
+
+	//==============================================================================
+	/// 그리기의 모델 행렬 수 읽기. (렌더 원점을 정했으면 빼고, world_offset 이 있으면 더한다, f64 로 셈해 f32 칸에 한 번만 줄인다, 원본 readShiftedModelElements)
+	/// - 둘 다 없으면 받은 수를 그대로 돌려준다. (예전과 같은 길)
+	///
+	/// # 인자
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64 나 None)
+	///
+	/// # 돌려줌
+	/// 올릴 모델 행렬. (열 우선 16개)
+	//==============================================================================
+	pub(crate) fn read_shifted_model_elements(&self, model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) -> [f32; 16] {
+		if !self.is_relative_pass && world_offset.is_none() {
+			return *model_matrix_elements;
+		}
+		let offset = world_offset.unwrap_or([0.0; 3]);
+		let render_origin = self.render_origin;
+		let shift = [offset[0] - render_origin[0], offset[1] - render_origin[1], offset[2] - render_origin[2]];
+		crate::graphics3d::toon::toonrenderer::create_shifted_matrix(&Matrix4 { elements: *model_matrix_elements }, shift).elements
 	}
 
 	//==============================================================================
