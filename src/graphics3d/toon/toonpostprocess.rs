@@ -66,6 +66,7 @@ use crate::core::graphic::GlTexture;
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineTarget, ToonOutlineWidthUnit, ToonScreenOutline, ToonScreenOutlineOptions};
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::core::qualitysettings::{QualityItem, QualityValues};
+use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
 
 /// 화면 공간 모서리 어둠(GTAO) 셰이더의 공용 머리. (선의 판의 노멀과 깊이를 읽는다)
 /// - 깊이는 역투영 행렬로 보기 공간 자리로 되돌려 원근과 직교를 함께 받는다. 노멀은 선의 판의 팔면체 노멀(월드)을 보기 회전으로 돌린다.
@@ -1087,6 +1088,39 @@ impl Default for ToonPostProcessOptions {
 }
 
 //==============================================================================
+/// 미리 짓기 옵션. (원본 prewarm 의 options, 지금 상태로는 알 수 없는 것, 기본값은 둘 다 false)
+///
+/// # 예제
+/// 후처리 뒤 그리기를 쓸 장면
+/// ```rust
+/// use vanilla::ToonPostProcessPrewarmOptions;
+///
+/// let options = ToonPostProcessPrewarmOptions { is_after_post_process_drawn: true, ..ToonPostProcessPrewarmOptions::default() };
+/// assert!(!options.is_ambient_occlusion_prepass_drawn);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToonPostProcessPrewarmOptions {
+	/// 후처리 뒤 그리기(add_after_post_process_pass, ToonDrawQueue 의 is_drawn_after_post_process)를 쓸 장면인지. (지금 넣어 둔 것이 있으면 참으로 본다)
+	pub is_after_post_process_drawn: bool,
+	/// 모서리 어둠을 바깥선 없이(get_ambient_occlusion_prepass) 셀 장면인지. (ToonDrawQueue 가 set_screen_outline 없이 모서리 어둠을 켜면 쓴다)
+	pub is_ambient_occlusion_prepass_drawn: bool,
+}
+
+/// 미리 짓기 칸 차례: 톤매핑 곡선과 색 표에 맞는 합성. (원본 칸 이름 composite)
+const PREWARM_UNIT_COMPOSITE: u32 = 0;
+/// FXAA. (원본 fxaa)
+const PREWARM_UNIT_FXAA: u32 = 1;
+/// 후처리 뒤 그리기의 옮기기. (원본 afterPostProcessCopy)
+const PREWARM_UNIT_AFTER_POST_PROCESS_COPY: u32 = 2;
+/// 글레어 셋. (원본 glare, 원본의 넷째 칸 bloomWideBright 는 러스트 BloomEffect 가 해상도 배율을 걸 때 지어 칸이 없다)
+const PREWARM_UNIT_GLARE: u32 = 3;
+/// 모서리 어둠 셋. (원본 ambientOcclusion)
+const PREWARM_UNIT_AMBIENT_OCCLUSION: u32 = 5;
+/// 모서리 어둠의 미리 그리기. (원본 ambientOcclusionPrepass)
+const PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS: u32 = 6;
+
+//==============================================================================
 /// 밝힌 자리. (가운데, 안쪽과 바깥 반지름, 보기와 투영의 역행렬)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
@@ -1802,6 +1836,11 @@ impl ToonPostProcess {
 			};
 			*finish_render_target = Some(render_target);
 		}
+		self.ensure_fxaa_pass(gl)
+	}
+
+	/// FXAA 패스가 있게 하기. (원본 readFxaaPass, 처음 부를 때 짓는다, 끝 화면 판을 읽는 마지막 패스) 짓지 못하면 false.
+	fn ensure_fxaa_pass(&self, gl: &GlContext) -> bool {
 		let mut fxaa_pass = self.fxaa_pass.borrow_mut();
 		if fxaa_pass.is_none() {
 			let Ok(pass) = FullscreenPass::new(gl, FXAA_FRAGMENT_SHADER) else {
@@ -2040,17 +2079,8 @@ impl ToonPostProcess {
 			}
 		}
 		else {
-			let mut copy_pass = self.after_post_process_copy_pass.borrow_mut();
-			if copy_pass.is_none() {
-				match FullscreenPass::new(gl, AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER) {
-					Ok(pass) => {
-						*copy_pass = Some(pass);
-					}
-					Err(error) => {
-						eprintln!("[ToonPostProcess] 후처리 뒤 그리기의 옮기기 패스를 짓지 못했다. {}", error);
-					}
-				}
-			}
+			self.ensure_after_post_process_copy_pass(gl);
+			let copy_pass = self.after_post_process_copy_pass.borrow();
 			if let Some(copy_pass) = copy_pass.as_ref() {
 				copy_pass.use_program(gl);
 				unsafe {
@@ -2062,6 +2092,21 @@ impl ToonPostProcess {
 		}
 		unsafe {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		}
+	}
+
+	/// 후처리 뒤 그리기의 옮기기 패스가 있게 하기. (FXAA 를 끈 때 끝 화면 판을 출력에 옮긴다, 처음 쓸 때 짓는다) 짓지 못하면 알린다.
+	fn ensure_after_post_process_copy_pass(&self, gl: &GlContext) {
+		let mut copy_pass = self.after_post_process_copy_pass.borrow_mut();
+		if copy_pass.is_none() {
+			match FullscreenPass::new(gl, AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER) {
+				Ok(pass) => {
+					*copy_pass = Some(pass);
+				}
+				Err(error) => {
+					eprintln!("[ToonPostProcess] 후처리 뒤 그리기의 옮기기 패스를 짓지 못했다. {}", error);
+				}
+			}
 		}
 	}
 
@@ -2909,8 +2954,8 @@ impl ToonPostProcess {
 		glare.is_enabled && glare.strength > 0.0 && self.is_bloom_enabled && self.bloom_strength > 0.0
 	}
 
-	/// 글레어 패스와 판이 그 크기로 있게 하기. (원본 readGlarePasses, readGlareTarget, 패스는 처음 그릴 때 짓고, 판은 정밀도가 같으면 크기만 맞추고 다르면 다시 짓는다) 짓지 못하면 알리고 false.
-	fn ensure_glare_resources(&self, gl: &GlContext, width: i32, height: i32) -> bool {
+	/// 글레어 세 패스가 있게 하기. (원본 readGlarePasses, 처음 그릴 때 짓는다) 짓지 못하면 알리고 false.
+	fn ensure_glare_passes(&self, gl: &GlContext) -> bool {
 		if self.glare_passes.borrow().is_none() {
 			let created = (|| -> Result<GlarePasses, String> {
 				Ok(GlarePasses { extract_pass: FullscreenPass::new(gl, GLARE_EXTRACT_FRAGMENT_SHADER)?, streak_pass: FullscreenPass::new(gl, GLARE_STREAK_FRAGMENT_SHADER)?, add_pass: FullscreenPass::new(gl, GLARE_ADD_FRAGMENT_SHADER)? })
@@ -2924,6 +2969,14 @@ impl ToonPostProcess {
 					return false;
 				}
 			}
+		}
+		true
+	}
+
+	/// 글레어 패스와 판이 그 크기로 있게 하기. (원본 readGlarePasses, readGlareTarget, 패스는 처음 그릴 때 짓고, 판은 정밀도가 같으면 크기만 맞추고 다르면 다시 짓는다) 짓지 못하면 알리고 false.
+	fn ensure_glare_resources(&self, gl: &GlContext, width: i32, height: i32) -> bool {
+		if !self.ensure_glare_passes(gl) {
+			return false;
 		}
 		let use_float_color = self.use_float_color;
 		let mut glare_target = self.glare_target.borrow_mut();
@@ -3232,6 +3285,68 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 지금 설정이 그릴 때 쓸 프로그램을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp, 언리얼 PSO 미리 캐시 꼴)
+	/// - 처음 쓸 때 짓던 것을 앞당긴다. 품질 단계를 따르는 항목은 지금 품질 값을 먼저 건다. (begin 과 같다) 이미 지은 것과 생성 때 짓는 것(기본 합성, 블룸, 다단 블룸)은 칸에 넣지 않는다.
+	///   칸: 톤매핑 곡선과 색 표에 맞는 합성, FXAA(켰거나 후처리 뒤 그리기가 있을 때), 후처리 뒤 그리기의 옮기기(FXAA 를 끄고 후처리 뒤 그리기가 있을 때),
+	///   글레어 셋(블룸과 함께 켰을 때), 모서리 어둠 셋(켰을 때), 모서리 어둠의 미리 그리기(켜고 options 로 줬을 때).
+	///   (원본은 기본 블룸의 넓게 읽는 밝은 곳 뽑기도 칸으로 짓는다. 러스트 BloomEffect 는 해상도 배율을 걸 때 그것을 지어 둔다)
+	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. (전체 화면 패스는 작아 병렬 컴파일에 맡기지 않는다) 걷는 쪽은 이 후처리다.
+	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
+	/// - 다 짓기 전에 그려도 된다. 아직 안 지은 것은 그릴 때 짓는다. (화면은 같다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트. (품질 값을 걸 때 쓴다)
+	/// - `options`: 지금 상태로는 알 수 없는 것. (ToonPostProcessPrewarmOptions::default() 는 둘 다 아님)
+	///
+	/// # 돌려줌
+	/// 미리 짓기의 진행. (step, wait 의 걷는 쪽은 이 후처리)
+	///
+	/// # 예제
+	/// FXAA 와 글레어를 켠 후처리를 첫 프레임 앞에 미리 짓기
+	/// ```rust,no_run
+	/// use vanilla::{ToonGlare, ToonPostProcess, ToonPostProcessPrewarmOptions};
+	///
+	/// fn prewarm(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	post_process.set_fxaa(true, 0.5);
+	/// 	post_process.set_glare(ToonGlare { is_enabled: true, ..ToonGlare::default() });
+	/// 	let mut prewarm = post_process.prewarm(gl, ToonPostProcessPrewarmOptions::default());
+	/// 	prewarm.wait(gl, &mut post_process);
+	/// 	assert!(prewarm.is_ready());
+	/// 	assert_eq!(prewarm.get_progress(), 1.0);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn prewarm(&self, gl: &GlContext, options: ToonPostProcessPrewarmOptions) -> ShaderProgramPrewarm {
+		self.follow_quality_settings(gl);
+		let is_after_post_process_drawn = options.is_after_post_process_drawn || !self.after_post_process_pass_list.borrow().is_empty();
+		let is_fxaa_enabled = self.is_fxaa_enabled.get();
+		let is_ambient_occlusion_enabled = self.ambient_occlusion.get().is_enabled;
+		let mut unit_list = Vec::new();
+		let composite_pass_key = self.read_composite_define_list().join(" ");
+		if !composite_pass_key.is_empty() && !self.composite_pass_table.borrow().contains_key(&composite_pass_key) {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_COMPOSITE));
+		}
+		if self.fxaa_pass.borrow().is_none() && (is_fxaa_enabled || is_after_post_process_drawn) {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_FXAA));
+		}
+		if self.after_post_process_copy_pass.borrow().is_none() && is_after_post_process_drawn && !is_fxaa_enabled {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AFTER_POST_PROCESS_COPY));
+		}
+		if self.glare_passes.borrow().is_none() && self.is_glare_drawn() {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_GLARE));
+		}
+		if self.ambient_occlusion_passes.is_none() && is_ambient_occlusion_enabled {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION));
+		}
+		if self.ambient_occlusion_prepass.is_none() && is_ambient_occlusion_enabled && options.is_ambient_occlusion_prepass_drawn {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS));
+		}
+		ShaderProgramPrewarm::new(unit_list)
+	}
+
+	//==============================================================================
 	/// 씬 렌더 타겟. (다른 후처리를 끼울 때)
 	///
 	/// # 돌려줌
@@ -3494,28 +3609,8 @@ impl ToonPostProcess {
 		if !self.ensure_ambient_occlusion_target(gl, width, height, cell_width, cell_height) {
 			return None;
 		}
-		if self.ambient_occlusion_passes.is_none() {
-			let occlusion_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_FRAGMENT_SHADER);
-			let blur_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_BLUR_FRAGMENT_SHADER);
-			let upsample_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER);
-			match (occlusion_pass, blur_pass, upsample_pass) {
-				(Ok(occlusion_pass), Ok(blur_pass), Ok(upsample_pass)) => {
-					self.ambient_occlusion_passes = Some([occlusion_pass, blur_pass, upsample_pass]);
-				}
-				(occlusion_pass, blur_pass, upsample_pass) => {
-					for pass in [occlusion_pass, blur_pass, upsample_pass] {
-						match pass {
-							Ok(pass) => {
-								pass.destroy(gl);
-							}
-							Err(error) => {
-								eprintln!("[ToonPostProcess] 모서리 어둠 셰이더를 짓지 못했다. {}", error);
-							}
-						}
-					}
-					return None;
-				}
-			}
+		if !self.ensure_ambient_occlusion_passes(gl) {
+			return None;
 		}
 		let (target, passes) = match (self.ambient_occlusion_target.as_ref(), self.ambient_occlusion_passes.as_ref()) {
 			(Some(target), Some(passes)) => {
@@ -3636,6 +3731,36 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 모서리 어둠의 세 패스가 있게 하기. (원본 readAmbientOcclusionPasses, 처음 셀 때 짓는다) 짓지 못하면 알리고 false.
+	//==============================================================================
+	fn ensure_ambient_occlusion_passes(&mut self, gl: &GlContext) -> bool {
+		if self.ambient_occlusion_passes.is_none() {
+			let occlusion_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_FRAGMENT_SHADER);
+			let blur_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_BLUR_FRAGMENT_SHADER);
+			let upsample_pass = FullscreenPass::new(gl, AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER);
+			match (occlusion_pass, blur_pass, upsample_pass) {
+				(Ok(occlusion_pass), Ok(blur_pass), Ok(upsample_pass)) => {
+					self.ambient_occlusion_passes = Some([occlusion_pass, blur_pass, upsample_pass]);
+				}
+				(occlusion_pass, blur_pass, upsample_pass) => {
+					for pass in [occlusion_pass, blur_pass, upsample_pass] {
+						match pass {
+							Ok(pass) => {
+								pass.destroy(gl);
+							}
+							Err(error) => {
+								eprintln!("[ToonPostProcess] 모서리 어둠 셰이더를 짓지 못했다. {}", error);
+							}
+						}
+					}
+					return false;
+				}
+			}
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 모서리 어둠 판이 그 크기로 있게 하기. (원본 readAmbientOcclusionTarget, 크기가 같으면 있던 것, 다르면 다시 짓는다, 짓지 못하면 false)
 	//==============================================================================
 	fn ensure_ambient_occlusion_target(&mut self, gl: &GlContext, width: i32, height: i32, cell_width: i32, cell_height: i32) -> bool {
@@ -3716,6 +3841,47 @@ impl ToonPostProcess {
 				}
 			}
 		}
+	}
+}
+
+impl ShaderProgramPrewarmSource for ToonPostProcess {
+	//==============================================================================
+	/// 미리 짓기 한 걸음. (원본 advancePrewarm, 칸을 finish_budget 개까지 그 자리에서 짓고 뺀다)
+	//==============================================================================
+	fn advance_prewarm(&mut self, gl: &GlContext, unit_list: &mut Vec<ShaderProgramKey>, finish_budget: usize) -> bool {
+		let mut budget = finish_budget;
+		while budget > 0 && !unit_list.is_empty() {
+			let unit = unit_list.remove(0);
+			budget -= 1;
+			match unit.material_id {
+				PREWARM_UNIT_COMPOSITE => {
+					let composite_define_list = self.read_composite_define_list();
+					let composite_pass_key = composite_define_list.join(" ");
+					if !composite_pass_key.is_empty() {
+						self.ensure_composite_pass(gl, &composite_pass_key, &composite_define_list);
+					}
+				}
+				PREWARM_UNIT_FXAA => {
+					self.ensure_fxaa_pass(gl);
+				}
+				PREWARM_UNIT_AFTER_POST_PROCESS_COPY => {
+					self.ensure_after_post_process_copy_pass(gl);
+				}
+				PREWARM_UNIT_GLARE => {
+					self.ensure_glare_passes(gl);
+				}
+				PREWARM_UNIT_AMBIENT_OCCLUSION => {
+					self.ensure_ambient_occlusion_passes(gl);
+				}
+				PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS => {
+					if let Err(error) = self.get_ambient_occlusion_prepass(gl) {
+						eprintln!("[ToonPostProcess] 모서리 어둠의 미리 그리기를 짓지 못했다. {}", error);
+					}
+				}
+				_ => {}
+			}
+		}
+		unit_list.is_empty()
 	}
 }
 

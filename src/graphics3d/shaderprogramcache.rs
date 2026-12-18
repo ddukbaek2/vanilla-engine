@@ -8,7 +8,9 @@
 //!   지은 프로그램을 패스마다 어떻게 묶어 쓰는지(툰의 몸, 바깥선, 깊이 셋과 그 변형)는 렌더러가 정한다.
 //!   원본은 캐시가 GL 컨텍스트를 들고, 러스트는 GL 객체를 다루는 함수가 gl 을 받는다. (3D 스택의 꼴)
 //! - ShaderProgramPrewarm: 미리 짓기의 진행. (유니티 ShaderVariantCollection.WarmUp 의 진행, 걸음은 렌더러가 ShaderProgramPrewarmSource 로 한다)
+//! - ShaderProgramPrewarmGroup: 장면 미리 짓기 묶음. (여러 렌더러와 후처리의 미리 짓기를 모아 프레임 시간 예산 안에서 나눠 짓고 진행률을 묻는다, 유니티 WarmUpProgressively)
 //! - SHADER_PREWARM_FINISH_PER_STEP: 미리 짓기가 한 걸음에 끝내는 프로그램 수.
+//! - SHADER_PREWARM_TIME_BUDGET: 미리 짓기 묶음이 프레임마다 쓰는 기본 시간 예산. (밀리초)
 //!
 //! # 예제
 //! 툰 몸 변형 하나를 지어 맡긴 짓기에 넣고 꺼내 지우기
@@ -33,6 +35,7 @@ use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
+use web_time::Instant;
 
 //==============================================================================
 /// 미리 짓기가 한 걸음에 끝내는 프로그램 수. (원본 SHADER_PREWARM_FINISH_PER_STEP, 끝내기의 유니폼 칸 읽기를 프레임에 나눈다)
@@ -43,6 +46,16 @@ use std::collections::{HashMap, HashSet};
 /// ```
 //==============================================================================
 pub const SHADER_PREWARM_FINISH_PER_STEP: usize = 3;
+
+//==============================================================================
+/// 미리 짓기 묶음이 프레임마다 쓰는 기본 시간 예산. (밀리초, 원본 SHADER_PREWARM_TIME_BUDGET, ShaderProgramPrewarmGroup::update 에 줄 값)
+///
+/// # 예제
+/// ```rust
+/// assert_eq!(vanilla::SHADER_PREWARM_TIME_BUDGET, 4.0);
+/// ```
+//==============================================================================
+pub const SHADER_PREWARM_TIME_BUDGET: f64 = 4.0;
 
 //==============================================================================
 /// 프로그램 캐시 열쇠. (원본 readProgramKey 의 글, 같은 요청은 같은 열쇠)
@@ -71,6 +84,16 @@ pub struct ShaderProgramKey {
 	pub scene_keyword_mask: u32,
 	/// 간접광 길.
 	pub indirect_mode: IndirectMode,
+}
+
+impl ShaderProgramKey {
+	//==============================================================================
+	/// 셰이더 라이브러리 밖에서 짓는 프로그램(전체 화면 패스, 렌더러가 손수 짓는 변형)을 미리 짓기 칸으로 셀 열쇠. (셰이더 번호 0 은 라이브러리 셰이더가 아니고, 재질 번호 자리에 그 렌더러가 정한 칸 차례를 둔다)
+	/// - 원본은 칸이 아무 값이나 되어 이름 글을 쓴다. 러스트는 칸이 열쇠라 이것으로 같은 뜻을 낸다.
+	//==============================================================================
+	pub(crate) fn create_prewarm_unit(unit_index: u32) -> ShaderProgramKey {
+		ShaderProgramKey { material_id: unit_index, instance_layout_id: 0, shader_id: 0, pass: None, is_ambient_occlusion: false, is_morphed: false, is_alpha_tested: false, material_keyword_mask: None, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere }
+	}
 }
 
 //==============================================================================
@@ -320,6 +343,7 @@ pub trait ShaderProgramPrewarmSource {
 //==============================================================================
 pub struct ShaderProgramPrewarm {
 	unit_list: Vec<ShaderProgramKey>,
+	total_count: usize,
 	is_ready: bool,
 }
 
@@ -329,7 +353,47 @@ impl ShaderProgramPrewarm {
 	//==============================================================================
 	pub fn new(unit_list: Vec<ShaderProgramKey>) -> ShaderProgramPrewarm {
 		let is_ready = unit_list.is_empty();
-		ShaderProgramPrewarm { unit_list, is_ready }
+		let total_count = unit_list.len();
+		ShaderProgramPrewarm { unit_list, total_count, is_ready }
+	}
+
+	//==============================================================================
+	/// 맡긴 칸 수. (원본 getTotalCount, 만들 때의 수, 그 자리에서 이미 지은 것은 들지 않는다)
+	///
+	/// # 예제
+	/// ```rust
+	/// use vanilla::{ShaderLibrary, ShaderProgramCache, ShaderProgramPrewarm, ShaderProgramRequest};
+	///
+	/// let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+	/// let key = ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest::default());
+	/// let prewarm = ShaderProgramPrewarm::new(vec![key, key, key, key]);
+	/// assert_eq!(prewarm.get_total_count(), 4);
+	/// assert_eq!(prewarm.get_finished_count(), 0);
+	/// assert_eq!(prewarm.get_progress(), 0.0);
+	/// ```
+	//==============================================================================
+	pub fn get_total_count(&self) -> usize {
+		self.total_count
+	}
+
+	//==============================================================================
+	/// 끝낸 칸 수. (원본 getFinishedCount, 맡긴 칸에서 빠진 것, 다 지었으면 get_total_count 와 같다)
+	//==============================================================================
+	pub fn get_finished_count(&self) -> usize {
+		if self.is_ready {
+			return self.total_count;
+		}
+		self.total_count.saturating_sub(self.unit_list.len())
+	}
+
+	//==============================================================================
+	/// 진행률. (원본 getProgress, 끝낸 칸 / 맡긴 칸, 0 ~ 1, 맡긴 칸이 없으면 다 지었을 때 1)
+	//==============================================================================
+	pub fn get_progress(&self) -> f64 {
+		if self.total_count == 0 {
+			return if self.is_ready { 1.0 } else { 0.0 };
+		}
+		self.get_finished_count() as f64 / self.total_count as f64
 	}
 
 	//==============================================================================
@@ -361,5 +425,163 @@ impl ShaderProgramPrewarm {
 		}
 		source.advance_prewarm(gl, &mut self.unit_list, usize::MAX);
 		self.is_ready = true;
+	}
+}
+
+//==============================================================================
+/// 장면 미리 짓기 묶음. (원본 ShaderProgramPrewarmGroup, 여러 렌더러와 후처리의 미리 짓기를 모아 프레임 시간 예산 안에서 나눠 짓고 진행률을 묻는다)
+/// - 유니티 ShaderVariantCollection.WarmUpProgressively(변형 수만큼씩 나눠 짓고 끝났는지 돌려줌)와 warmedUpVariantCount, variantCount, 언리얼 PSO 미리 캐시의 남은 수와 같은 자리다.
+/// - 넣는 것: ShaderProgramPrewarm 과 그것으로 바뀌는 것. (ToonRenderer::prewarm_draw_queue 의 ToonProgramPrewarm, ToonPostProcess::prewarm, SkinnedModelRenderer::prewarm 의 결과)
+/// - update(gl, 밀리초, 걷는 쪽 목록) 를 프레임마다 부른다. 넣은 것을 돌아가며 한 걸음씩(SHADER_PREWARM_FINISH_PER_STEP 개까지) 가고, 예산을 다 쓰거나 더 나아갈 것이 없으면(병렬 컴파일을 기다림) 돌아온다.
+///   원본은 걸음 함수가 렌더러를 쥐고, 러스트는 걸음마다 그 미리 짓기를 지은 쪽(ShaderProgramPrewarmSource)을 받는다. 걷는 쪽 목록의 i 번째가 i 번째로 넣은(add 가 돌려준 차례) 미리 짓기를 지은 쪽이다.
+/// - 병렬 컴파일 확장(GL_KHR_parallel_shader_compile, 웹은 KHR_parallel_shader_compile)이 있으면 컴파일은 미리 짓기를 부를 때 맡겨져 GPU 쪽에서 돌고, 예산은 끝내기와 그 자리에서 짓는 것(전체 화면 패스)에 쓴다.
+///   확장이 없으면(데스크톱 GL 대부분) 툰 그리기 줄의 변형은 미리 짓기를 부를 때 그 자리에서 지어져 있고, 후처리와 다른 렌더러의 것은 update 의 예산 안에서 하나씩 짓는다.
+/// - 다 짓기 전에 그려도 된다. 아직 안 지은 것은 그 렌더러가 하던 대로 한다. (그릴 때 그 자리에서 짓거나, 툰 렌더러가 set_async_program_build 로 맡기는 길이면 짓는 동안 기본 변형으로 그린다)
+///
+/// # 예제
+/// 불러오는 동안 장면의 그리기 줄과 후처리를 미리 짓고 프레임마다 나눠 끝내기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ShaderProgramPrewarmGroup, ToonDrawOptions, ToonDrawQueue, ToonPartOptions, ToonPostProcess, ToonPostProcessPrewarmOptions, ToonRenderer, SHADER_PREWARM_TIME_BUDGET};
+///
+/// fn prewarm(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+/// 	post_process.set_fxaa(true, 0.5);
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 16, 10, std::f64::consts::PI), &Matrix4::create_identity(), "#c0d0ff", ToonPartOptions::default());
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("empty mesh")?;
+/// 	let mut queue = ToonDrawQueue::new();
+/// 	queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+/// 	let mut group = ShaderProgramPrewarmGroup::new();
+/// 	group.add(renderer.prewarm_draw_queue(gl, &queue));
+/// 	group.add(post_process.prewarm(gl, ToonPostProcessPrewarmOptions::default()));
+/// 	// Each frame: pass the sources in the order they were added.
+/// 	while !group.update(gl, SHADER_PREWARM_TIME_BUDGET, &mut [&mut renderer, &mut post_process]) {
+/// 		println!("{} / {} ({})", group.get_finished_count(), group.get_total_count(), group.get_progress());
+/// 	}
+/// 	assert!(group.is_ready());
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Default)]
+pub struct ShaderProgramPrewarmGroup {
+	prewarm_list: Vec<ShaderProgramPrewarm>,
+}
+
+impl ShaderProgramPrewarmGroup {
+	//==============================================================================
+	/// 빈 묶음. (비었으면 다 지은 것)
+	//==============================================================================
+	pub fn new() -> ShaderProgramPrewarmGroup {
+		ShaderProgramPrewarmGroup { prewarm_list: Vec::new() }
+	}
+
+	//==============================================================================
+	/// 미리 짓기 넣기. (원본 add)
+	///
+	/// # 인자
+	/// - `prewarm`: 넣을 미리 짓기. (ShaderProgramPrewarm, ToonProgramPrewarm)
+	///
+	/// # 돌려줌
+	/// 넣은 차례. (update 와 wait 의 걷는 쪽 목록에서 이 미리 짓기를 지은 쪽의 자리)
+	///
+	/// # 예제
+	/// ```rust
+	/// use vanilla::{ShaderProgramPrewarm, ShaderProgramPrewarmGroup};
+	///
+	/// let mut group = ShaderProgramPrewarmGroup::new();
+	/// assert_eq!(group.add(ShaderProgramPrewarm::new(Vec::new())), 0);
+	/// assert!(group.is_ready());
+	/// assert_eq!(group.get_total_count(), 0);
+	/// assert_eq!(group.get_progress(), 1.0);
+	/// ```
+	//==============================================================================
+	pub fn add(&mut self, prewarm: impl Into<ShaderProgramPrewarm>) -> usize {
+		self.prewarm_list.push(prewarm.into());
+		self.prewarm_list.len() - 1
+	}
+
+	//==============================================================================
+	/// 프레임마다 부르기. (원본 update, 시간 예산 안에서 넣은 것을 돌아가며 한 걸음씩 간다)
+	/// - 예산을 넘기면 그 자리에서 멈춘다. 한 걸음은 끊지 않으니 예산은 대략이다. (한 걸음은 SHADER_PREWARM_FINISH_PER_STEP 개까지)
+	/// - 한 바퀴를 돌아도 끝낸 것이 없으면(병렬 컴파일이 아직 돌고 있음) 예산이 남아도 돌아온다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `time_budget_milliseconds`: 이번 프레임에 쓸 시간. (밀리초, 보통 SHADER_PREWARM_TIME_BUDGET)
+	/// - `source_list`: 걷는 쪽. (i 번째가 i 번째로 넣은 미리 짓기를 지은 렌더러나 후처리, 모자란 자리의 미리 짓기는 걷지 않는다)
+	///
+	/// # 돌려줌
+	/// 모두 지었으면 true.
+	//==============================================================================
+	pub fn update(&mut self, gl: &GlContext, time_budget_milliseconds: f64, source_list: &mut [&mut dyn ShaderProgramPrewarmSource]) -> bool {
+		let start_instant = Instant::now();
+		let mut is_advanced = true;
+		while is_advanced {
+			is_advanced = false;
+			for (index, prewarm) in self.prewarm_list.iter_mut().enumerate() {
+				if prewarm.is_ready() {
+					continue;
+				}
+				let Some(source) = source_list.get_mut(index) else {
+					continue;
+				};
+				let finished_count = prewarm.get_finished_count();
+				if prewarm.step(gl, &mut **source) || prewarm.get_finished_count() > finished_count {
+					is_advanced = true;
+				}
+				if start_instant.elapsed().as_secs_f64() * 1000.0 >= time_budget_milliseconds {
+					is_advanced = false;
+					break;
+				}
+			}
+		}
+		self.is_ready()
+	}
+
+	//==============================================================================
+	/// 다 지었는지. (원본 isReady, 넣은 것이 모두 다 지었거나 넣은 것이 없으면 true)
+	//==============================================================================
+	pub fn is_ready(&self) -> bool {
+		self.prewarm_list.iter().all(|prewarm| prewarm.is_ready())
+	}
+
+	//==============================================================================
+	/// 다 지을 때까지 기다리기. (원본 wait, 남은 것을 그 자리에서 모두 끝낸다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `source_list`: 걷는 쪽. (update 와 같다)
+	//==============================================================================
+	pub fn wait(&mut self, gl: &GlContext, source_list: &mut [&mut dyn ShaderProgramPrewarmSource]) {
+		for (prewarm, source) in self.prewarm_list.iter_mut().zip(source_list.iter_mut()) {
+			prewarm.wait(gl, &mut **source);
+		}
+	}
+
+	//==============================================================================
+	/// 넣은 것의 맡긴 칸 수 합. (원본 getTotalCount)
+	//==============================================================================
+	pub fn get_total_count(&self) -> usize {
+		self.prewarm_list.iter().map(|prewarm| prewarm.get_total_count()).sum()
+	}
+
+	//==============================================================================
+	/// 넣은 것의 끝낸 칸 수 합. (원본 getFinishedCount)
+	//==============================================================================
+	pub fn get_finished_count(&self) -> usize {
+		self.prewarm_list.iter().map(|prewarm| prewarm.get_finished_count()).sum()
+	}
+
+	//==============================================================================
+	/// 진행률. (원본 getProgress, 끝낸 칸 합 / 맡긴 칸 합, 0 ~ 1, 칸이 없으면 다 지었을 때 1, 로딩 막대에 쓴다)
+	//==============================================================================
+	pub fn get_progress(&self) -> f64 {
+		let total_count = self.get_total_count();
+		if total_count == 0 {
+			return if self.is_ready() { 1.0 } else { 0.0 };
+		}
+		self.get_finished_count() as f64 / total_count as f64
 	}
 }

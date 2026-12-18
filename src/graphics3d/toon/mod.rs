@@ -19,6 +19,8 @@ pub mod toonmaterial;
 #[cfg(all(test, target_os = "macos"))]
 mod toonbatchtests;
 #[cfg(all(test, target_os = "macos"))]
+mod toonprewarmgrouptests;
+#[cfg(all(test, target_os = "macos"))]
 mod tooninstancebuffertests;
 #[cfg(all(test, target_os = "macos"))]
 mod toonshadowqualitytests;

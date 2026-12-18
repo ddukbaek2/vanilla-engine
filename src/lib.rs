@@ -149,7 +149,7 @@ pub use crate::graphics3d::material::{ImageDescription, ImageDescriptionLoadFutu
 pub use crate::graphics3d::materialbase::{CullMode, IndirectSource, MaterialBase};
 pub use crate::graphics3d::shader::{IndirectMode, Shader, ShaderComposeFunction, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS};
 pub use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
-pub use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource, SHADER_PREWARM_FINISH_PER_STEP};
+pub use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmGroup, ShaderProgramPrewarmSource, SHADER_PREWARM_FINISH_PER_STEP, SHADER_PREWARM_TIME_BUDGET};
 pub use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 pub use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowAtlasTile, ShadowMap, ShadowUpdateMode, DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS, SHADOW_PCSS_GLSL, read_point_light_shadow_far, read_point_light_shadow_near, read_shadow_filter_radius, read_shadow_filter_settings};
 pub use crate::graphics3d::skinnedmodel::{AnimationClip, AnimationPath, Drawable, MeshDescription, MorphTarget, Skin, SkinnedModel, SkinnedModelNode, MORPH_TARGET_MAXIMUM};
@@ -301,7 +301,7 @@ pub use crate::graphics3d::fbxloader::{FbxLoadFuture, FbxLoadHandle};
 pub use crate::graphics3d::material::ImageDescriptionLoadHandle;
 pub use crate::graphics3d::skinnedmodel::{AnimationLoadFuture, AnimationLoadHandle, SkinnedModelLoadHandle};
 pub use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
-pub use crate::graphics3d::toon::toonpostprocess::{read_cube_color_lookup, read_strip_color_lookup, ToonAfterPostProcessCallback, ToonAmbientOcclusion, ToonColorLookup, ToonGlare, ToonPostProcessOptions, ToonStripPixels, ToonToneMapping};
+pub use crate::graphics3d::toon::toonpostprocess::{read_cube_color_lookup, read_strip_color_lookup, ToonAfterPostProcessCallback, ToonAmbientOcclusion, ToonColorLookup, ToonGlare, ToonPostProcessOptions, ToonPostProcessPrewarmOptions, ToonStripPixels, ToonToneMapping};
 pub use crate::graphics3d::toon::toonvfx::ToonBlobShadowOptions;
 pub use crate::base::identifier::create_guid;
 pub use crate::core::component::text::slice_graphemes;

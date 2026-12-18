@@ -27,6 +27,7 @@ use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
 use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
+use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarmSource};
 use crate::core::gluniform::GlUniformF64;
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::shadowmap::{shadow_pcss_glsl, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
@@ -1858,6 +1859,15 @@ impl DerefMut for HumanSkinRenderer {
 	//==============================================================================
 	fn deref_mut(&mut self) -> &mut SkinnedModelRenderer {
 		&mut self.skinned_model_renderer
+	}
+}
+
+impl ShaderProgramPrewarmSource for HumanSkinRenderer {
+	//==============================================================================
+	/// 미리 짓기 한 걸음. (SkinnedModelRenderer::prewarm 의 걷는 쪽으로 이 렌더러를 그대로 넣게, 원본은 상속으로 같은 함수)
+	//==============================================================================
+	fn advance_prewarm(&mut self, gl: &GlContext, unit_list: &mut Vec<ShaderProgramKey>, finish_budget: usize) -> bool {
+		self.skinned_model_renderer.advance_prewarm(gl, unit_list, finish_budget)
 	}
 }
 

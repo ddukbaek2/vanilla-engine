@@ -3455,6 +3455,36 @@ impl ToonProgramPrewarm {
 	pub fn wait(&mut self, gl: &crate::GlContext, renderer: &mut ToonRenderer) {
 		self.prewarm.wait(gl, renderer);
 	}
+
+	//==============================================================================
+	/// 맡긴 칸 수. (원본 getTotalCount, 병렬 컴파일 확장이 없어 그 자리에서 지은 것은 들지 않는다)
+	//==============================================================================
+	pub fn get_total_count(&self) -> usize {
+		self.prewarm.get_total_count()
+	}
+
+	//==============================================================================
+	/// 끝낸 칸 수. (원본 getFinishedCount)
+	//==============================================================================
+	pub fn get_finished_count(&self) -> usize {
+		self.prewarm.get_finished_count()
+	}
+
+	//==============================================================================
+	/// 진행률. (원본 getProgress, 0 ~ 1)
+	//==============================================================================
+	pub fn get_progress(&self) -> f64 {
+		self.prewarm.get_progress()
+	}
+}
+
+impl From<ToonProgramPrewarm> for ShaderProgramPrewarm {
+	//==============================================================================
+	/// 공통 진행으로 바꾸기. (ShaderProgramPrewarmGroup::add 에 넣을 때, 걷는 쪽은 그 렌더러)
+	//==============================================================================
+	fn from(toon_prewarm: ToonProgramPrewarm) -> ShaderProgramPrewarm {
+		toon_prewarm.prewarm
+	}
 }
 
 impl ShaderProgramPrewarmSource for ToonRenderer {

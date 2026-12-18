@@ -29,6 +29,7 @@ use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
+use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
 use crate::graphics3d::shadowmap::{create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -824,6 +825,13 @@ impl SkinnedModelRenderer {
 		let Some(define_name) = self.read_shadow_filter_define_name() else {
 			return self.shader_program.clone();
 		};
+		self.read_filter_shader_program(gl, define_name)
+	}
+
+	//==============================================================================
+	/// 거르기 변형 프로그램 꺼내기. (원본 readFilterShaderProgram, 처음 부를 때 짓는다, 짓지 못하면 한 번 알리고 기본 프로그램)
+	//==============================================================================
+	fn read_filter_shader_program(&self, gl: &GlContext, define_name: &'static str) -> Rc<ShaderProgram> {
 		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(name, _)| *name == define_name) {
 			return program.clone();
 		}
@@ -852,7 +860,14 @@ impl SkinnedModelRenderer {
 	/// 지금 거르기의 변형 정의 이름. (원본에 그 이름이 없거나 Pcf3x3 이면 None)
 	//==============================================================================
 	fn read_shadow_filter_define_name(&self) -> Option<&'static str> {
-		let define_name = match self.shadow_filter.get() {
+		self.read_filter_define_name(self.shadow_filter.get())
+	}
+
+	//==============================================================================
+	/// 거르기의 변형 정의 이름. (원본 readShadowFilterDefineName(shadowFilter), 원본에 그 이름이 없거나 Pcf3x3 이면 None)
+	//==============================================================================
+	fn read_filter_define_name(&self, shadow_filter: ShadowFilter) -> Option<&'static str> {
+		let define_name = match shadow_filter {
 			ShadowFilter::Hard => {
 				"SHADOW_FILTER_HARD"
 			}
@@ -867,6 +882,51 @@ impl SkinnedModelRenderer {
 			return None;
 		}
 		Some(define_name)
+	}
+
+	//==============================================================================
+	/// 그릴 때 쓸 본 패스 변형을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp 꼴)
+	/// - 본 패스, 그림자 깊이, 선은 생성 때 짓는다. 처음 쓸 때 짓는 것은 해 그림자 거르기의 변형(SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS)이라 그것을 앞당긴다.
+	/// - 지금 거르기(품질 단계를 따르면 지금 품질 값을 먼저 건다)와 shadow_filter_list 의 거르기 가운데 원본에 그 변형이 있고 아직 짓지 않은 것을 칸으로 맡긴다.
+	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. 걷는 쪽은 이 렌더러다. (HumanSkinRenderer 는 Deref 로 품은 이 렌더러)
+	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
+	///
+	/// # 인자
+	/// - `shadow_filter_list`: 더 지을 거르기. (품질 단계를 바꿀 때 쓸 것)
+	///
+	/// # 돌려줌
+	/// 미리 짓기의 진행. (step, wait 의 걷는 쪽은 이 렌더러)
+	///
+	/// # 예제
+	/// 그림자 품질 단계를 바꿀 때 쓸 PCSS 변형까지 미리 짓기
+	/// ```rust,no_run
+	/// use vanilla::{ShadowFilter, SkinnedModelRenderer};
+	///
+	/// fn prewarm(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = SkinnedModelRenderer::new(gl, None, None)?;
+	/// 	renderer.set_shadow_filter(ShadowFilter::Hard);
+	/// 	let mut prewarm = renderer.prewarm(&[ShadowFilter::Pcss16]);
+	/// 	assert_eq!(prewarm.get_total_count(), 2);
+	/// 	prewarm.wait(gl, &mut renderer);
+	/// 	assert!(prewarm.is_ready());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn prewarm(&self, shadow_filter_list: &[ShadowFilter]) -> ShaderProgramPrewarm {
+		self.follow_quality_settings();
+		let mut define_name_list: Vec<&'static str> = Vec::new();
+		for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
+			let Some(define_name) = self.read_filter_define_name(shadow_filter) else {
+				continue;
+			};
+			let is_built = self.filter_shader_program_list.borrow().iter().any(|(name, _)| *name == define_name);
+			if !is_built && !define_name_list.contains(&define_name) {
+				define_name_list.push(define_name);
+			}
+		}
+		let unit_list = define_name_list.iter().map(|define_name| ShaderProgramKey::create_prewarm_unit(read_filter_prewarm_unit(define_name))).collect();
+		ShaderProgramPrewarm::new(unit_list)
 	}
 
 	//==============================================================================
@@ -1381,6 +1441,35 @@ fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable) {
 		else {
 			crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, drawable.vertex_count as i32);
 		}
+	}
+}
+
+
+//==============================================================================
+/// 거르기 변형 정의 이름의 미리 짓기 칸 차례. (SHADOW_FILTER_HARD 0, SHADOW_FILTER_PCSS 1)
+//==============================================================================
+fn read_filter_prewarm_unit(define_name: &str) -> u32 {
+	if define_name == "SHADOW_FILTER_PCSS" {
+		1
+	}
+	else {
+		0
+	}
+}
+
+impl ShaderProgramPrewarmSource for SkinnedModelRenderer {
+	//==============================================================================
+	/// 미리 짓기 한 걸음. (원본 advancePrewarm, 거르기 변형을 finish_budget 개까지 그 자리에서 짓고 뺀다)
+	//==============================================================================
+	fn advance_prewarm(&mut self, gl: &GlContext, unit_list: &mut Vec<ShaderProgramKey>, finish_budget: usize) -> bool {
+		let mut budget = finish_budget;
+		while budget > 0 && !unit_list.is_empty() {
+			let unit = unit_list.remove(0);
+			budget -= 1;
+			let define_name = if unit.material_id == 1 { "SHADOW_FILTER_PCSS" } else { "SHADOW_FILTER_HARD" };
+			self.read_filter_shader_program(gl, define_name);
+		}
+		unit_list.is_empty()
 	}
 }
 
