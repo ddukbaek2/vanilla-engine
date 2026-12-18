@@ -32,7 +32,17 @@
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
 //! - 후처리 뒤 그리기: add_after_post_process_pass(콜백) 로 이번 프레임 end 에서 합성(톤매핑, 블룸, 색 보정)을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing)
 //!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
-//! - 원본과 다른 점: GL 객체를 다시 짓는 설정(set_sample_count, set_resolution_scale, set_bloom_levels, set_bloom_float_color)은 gl 을 받고 Result 를 돌려준다.
+//! - 후처리 앞 그리기: add_before_post_process_pass(콜백) 로 이번 프레임 end 에서 블룸과 톤매핑에 들어가기 앞, 씬 판(멀티샘플이면 멀티샘플 판, 씬 깊이)에 그린다. (유니티 URP 의 BeforeRenderingPostProcessing)
+//!   그린 것은 블룸, 톤매핑, 색 보정을 같이 받는다. 장면을 다 그린 뒤 그리기를 맡긴 다른 객체(그리기 줄 같은 것)가 end 를 부르는 길에서 쓴다.
+//! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, BloomHighPrecision,
+//!   BloomResolutionScale, BloomMaximumIterationCount, GlareStreakCount, GlarePassCount 를 begin 에서 따르고, Hdr 은 생성 때 읽는다. (바뀜 차례 번호가 달라졌을 때만 건다)
+//!   그 항목의 설정 함수(set_sample_count, set_fxaa, set_ambient_occlusion, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count, set_glare 의 줄 수와 패스 수)를 부르거나
+//!   생성 옵션으로 sample_count 를 0 아닌 값으로, use_float_color 를 false 로 주면 그 항목은 따르지 않는다. 다시 따르게 하려면 set_quality_following.
+//!   해상도 배율(set_resolution_scale)은 품질 항목 RenderScale 을 곱하지 않는다. (RenderScale 은 ToonView3D 가 건다) 엔진이 없으면 따르지 않고 지금 값(보통 단계와 같음)을 쓴다.
+//!   begin 이 &self 라 따름이 바꾸는 값(표본 수, FXAA, 모서리 어둠, 글레어, 두 블룸)은 Cell 과 RefCell 에 두고, 씬 판은 RenderTarget 이 안에서 다시 짓는다. (공개 함수 꼴은 그대로)
+//!   set_glare 는 줄 수와 패스 수 칸이 늘 있으므로 지금 값(get_glare)과 다를 때만 그 항목을 따르지 않는다. (원본은 그 칸을 주고 값이 다를 때, 따르게 두려면 `..post_process.get_glare()` 로 채운다)
+//! - 블룸 값 줄이기: set_bloom_resolution_scale(gl, 배율) 로 블룸 시작 해상도를(기본 반, 사분의 일까지), set_bloom_maximum_iteration_count(gl, 상한) 로 흐림 반복 수(기본 블룸의 흐림 쌍, 다단 블룸의 단 수)를 줄인다. (유니티 URP Bloom 의 Downscale, Max Iterations)
+//! - 원본과 다른 점: GL 객체를 다시 짓는 설정(set_sample_count, set_resolution_scale, set_bloom_levels, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count)은 gl 을 받고 Result 를 돌려준다.
 //!   FXAA 의 판과 패스는 end 가 &self 로 처음 지으므로 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다) 짓지 못하면 그 프레임은 FXAA 없이 출력에 바로 낸다. (원본은 예외)
 //!   후처리 뒤 그리기의 콜백 목록과 판, 패스도 같은 까닭으로 RefCell 과 Cell 에 둔다. 콜백은 (gl, 출력) 을 받는 FnOnce + 'static 이다. (end 가 한 번 부르고 버린다, 후처리는 수명을 갖지 않으니 쓰는 것을 옮겨 담거나 Rc 로 나눠 든다)
 //!   출력은 ToonView3D 의 ToonViewOutput 이다. (원본 output 객체 { outputFramebuffer, outputViewport })
@@ -55,6 +65,7 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space, C
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineTarget, ToonOutlineWidthUnit, ToonScreenOutline, ToonScreenOutlineOptions};
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
+use crate::core::qualitysettings::{QualityItem, QualityValues};
 
 /// 화면 공간 모서리 어둠(GTAO) 셰이더의 공용 머리. (선의 판의 노멀과 깊이를 읽는다)
 /// - 깊이는 역투영 행렬로 보기 공간 자리로 되돌려 원근과 직교를 함께 받는다. 노멀은 선의 판의 팔면체 노멀(월드)을 보기 회전으로 돌린다.
@@ -484,6 +495,14 @@ const GLARE_MINIMUM_STREAK_COUNT: i32 = 2;
 const GLARE_MAXIMUM_STREAK_COUNT: i32 = 8;
 const GLARE_MINIMUM_PASS_COUNT: i32 = 1;
 const GLARE_MAXIMUM_PASS_COUNT: i32 = 4;
+/// 품질 단계를 따르는 항목. (처음은 모두 따른다, 설정 함수를 부르거나 생성 옵션으로 주면 그 항목은 따르지 않는다. 비트 i 가 칸 i, Hdr 은 생성 때만 읽는다, 원본 QUALITY_FOLLOWING_ITEM_LIST)
+const QUALITY_FOLLOWING_ITEM_LIST: [QualityItem; 10] = [QualityItem::PostProcessMsaaSampleCount, QualityItem::Fxaa, QualityItem::AmbientOcclusion, QualityItem::AmbientOcclusionResolutionScale, QualityItem::BloomHighPrecision, QualityItem::BloomResolutionScale, QualityItem::BloomMaximumIterationCount, QualityItem::Hdr, QualityItem::GlareStreakCount, QualityItem::GlarePassCount];
+/// 블룸 시작 해상도 배율의 범위와 기본값. (BloomEffect, MultiLevelBloomEffect 의 set_resolution_scale 과 같은 범위, 기본은 반 해상도)
+const BLOOM_RESOLUTION_SCALE_MINIMUM: f64 = 0.25;
+const BLOOM_RESOLUTION_SCALE_MAXIMUM: f64 = 1.0;
+const BLOOM_RESOLUTION_SCALE_DEFAULT: f64 = 0.5;
+/// 블룸 반복 수 상한의 가장 큰 값. (0 은 제한 없음)
+const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 /// 글레어 패스마다 표본 수. (Kawase 2003 의 텍스처 단 0 ~ 3, 패스마다 걸음이 이 수의 거듭제곱으로 는다)
 const GLARE_SAMPLE_COUNT: f64 = 4.0;
 // 글레어 밝은 곳 뽑기. (씬을 1/4 해상도로 줄이며 2 x 2 묶음 넷마다 블룸 문턱을 걸고 평균, 블룸의 밝은 곳 판을 1/4 로 줄인 것과 같다)
@@ -581,6 +600,28 @@ impl Default for ToonGlare {
 	}
 }
 
+/// 글레어 줄 수 다듬기. (원본 readGlareStreakCount, 한도 안)
+fn read_glare_streak_count(streak_count: i32) -> i32 {
+	streak_count.clamp(GLARE_MINIMUM_STREAK_COUNT, GLARE_MAXIMUM_STREAK_COUNT)
+}
+
+/// 글레어 패스 수 다듬기. (원본 readGlarePassCount, 한도 안)
+fn read_glare_pass_count(pass_count: i32) -> i32 {
+	pass_count.clamp(GLARE_MINIMUM_PASS_COUNT, GLARE_MAXIMUM_PASS_COUNT)
+}
+
+/// 품질 따름 항목의 비트. (QUALITY_FOLLOWING_ITEM_LIST 의 칸, 없는 항목이면 0)
+fn read_quality_following_bit(item: QualityItem) -> u32 {
+	match QUALITY_FOLLOWING_ITEM_LIST.iter().position(|following_item| *following_item == item) {
+		Some(item_index) => {
+			1 << item_index
+		}
+		None => {
+			0
+		}
+	}
+}
+
 /// 글레어 설정 다듬기. (원본 readGlareSettings, 수가 아닌 칸은 기본값, 줄 수와 패스 수는 정수로 반올림해 한도 안, 감쇠는 0 ~ 1, 세기는 0 이상)
 fn read_glare_settings(glare: ToonGlare) -> ToonGlare {
 	let read_number = |value: f64, default_value: f64| if value.is_finite() { value } else { default_value };
@@ -588,8 +629,8 @@ fn read_glare_settings(glare: ToonGlare) -> ToonGlare {
 	let round = |value: f64| (value + 0.5).floor();
 	ToonGlare {
 		is_enabled: glare.is_enabled,
-		streak_count: round(read_number(glare.streak_count as f64, GLARE_DEFAULT_STREAK_COUNT as f64)).clamp(GLARE_MINIMUM_STREAK_COUNT as f64, GLARE_MAXIMUM_STREAK_COUNT as f64) as i32,
-		pass_count: round(read_number(glare.pass_count as f64, GLARE_DEFAULT_PASS_COUNT as f64)).clamp(GLARE_MINIMUM_PASS_COUNT as f64, GLARE_MAXIMUM_PASS_COUNT as f64) as i32,
+		streak_count: read_glare_streak_count(round(read_number(glare.streak_count as f64, GLARE_DEFAULT_STREAK_COUNT as f64)) as i32),
+		pass_count: read_glare_pass_count(round(read_number(glare.pass_count as f64, GLARE_DEFAULT_PASS_COUNT as f64)) as i32),
 		attenuation: read_number(glare.attenuation, GLARE_DEFAULT_ATTENUATION).clamp(0.0, 1.0),
 		strength: read_number(glare.strength, GLARE_DEFAULT_STRENGTH).max(0.0),
 		rotation: read_number(glare.rotation, 0.0),
@@ -1087,18 +1128,17 @@ struct LitArea {
 /// ```
 //==============================================================================
 pub struct ToonPostProcess {
-	/// 씬을 그리는 렌더 타겟. (출력 크기 x 해상도 배율, 멀티샘플이면 end 앞에서 푼다)
+	/// 씬을 그리는 렌더 타겟. (출력 크기 x 해상도 배율, 멀티샘플이면 end 앞에서 푼다, 품질 따름이 begin 에서 표본 수를 바꾸면 안에서 다시 짓는다)
 	scene_render_target: RenderTarget,
-	bloom_effect: BloomEffect,
-	/// 단 수를 주면 쓰는 다단 블룸.
-	multi_level_bloom_effect: Option<MultiLevelBloomEffect>,
+	/// 기본 블룸. (품질 따름이 begin 에서 판을 다시 지으므로 RefCell)
+	bloom_effect: RefCell<BloomEffect>,
+	/// 단 수를 주면 쓰는 다단 블룸. (같은 까닭으로 RefCell)
+	multi_level_bloom_effect: RefCell<Option<MultiLevelBloomEffect>>,
 	composite_pass: FullscreenPass,
 	/// 씬 판이 실수인지. (HDR 길)
 	use_float_color: bool,
 	/// 요청한 멀티샘플 표본 수. (실제 수는 씬 판의 get_sample_count)
-	requested_sample_count: i32,
-	depth_bits: i32,
-	use_depth_texture: bool,
+	requested_sample_count: Cell<i32>,
 	/// resize 로 받은 출력 크기.
 	output_width: i32,
 	output_height: i32,
@@ -1121,7 +1161,7 @@ pub struct ToonPostProcess {
 	haze_amount: f64,
 	vignette_strength: f64,
 	/// 합성 뒤 FXAA 를 거는지. (원본 #isFxaaEnabled)
-	is_fxaa_enabled: bool,
+	is_fxaa_enabled: Cell<bool>,
 	/// FXAA 뒤 대비 적응 샤픈 세기. (0 이면 없음)
 	sharpen_strength: f64,
 	/// FXAA 패스. (처음 켜고 낼 때 짓는다)
@@ -1129,7 +1169,7 @@ pub struct ToonPostProcess {
 	/// FXAA 가 읽는 합성 결과 판. (출력 크기 RGBA8, 깊이 없음, 처음 켜고 낼 때 짓는다)
 	finish_render_target: RefCell<Option<RenderTarget>>,
 	/// 모서리 어둠 설정. (원본 #ambientOcclusion)
-	ambient_occlusion: ToonAmbientOcclusion,
+	ambient_occlusion: Cell<ToonAmbientOcclusion>,
 	/// 모서리 어둠의 세 패스. (모으기, 가로 흐림, 세로 흐림과 키우기, 처음 셀 때 짓는다)
 	ambient_occlusion_passes: Option<[FullscreenPass; 3]>,
 	/// 모서리 어둠 판. (반 해상도 둘, 온 해상도 하나)
@@ -1166,11 +1206,27 @@ pub struct ToonPostProcess {
 	bloom_threshold_start: f64,
 	bloom_threshold_end: f64,
 	/// 글레어 설정. (원본 #glare)
-	glare: ToonGlare,
+	glare: Cell<ToonGlare>,
 	/// 글레어의 세 패스. (처음 그릴 때 짓는다, 원본 #glarePasses)
 	glare_passes: RefCell<Option<GlarePasses>>,
 	/// 글레어 판. (1/4 해상도, 원본 #glareTarget)
 	glare_target: RefCell<Option<GlareTarget>>,
+	/// 품질 단계를 따르는 항목. (QUALITY_FOLLOWING_ITEM_LIST 의 비트, 원본 #qualityFollowingItemSet)
+	quality_following_mask: Cell<u32>,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 begin 에서 다시 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
+	/// 블룸 시작 해상도 배율. (0.25 ~ 1, 기본 0.5)
+	bloom_resolution_scale: Cell<f64>,
+	/// 블룸 반복 수 상한. (0 이면 제한 없음)
+	bloom_maximum_iteration_count: Cell<i32>,
+	/// 기본 블룸의 흐림 쌍 반복 수. (상한을 걸기 전 값)
+	bloom_iteration_count: u32,
+	/// set_bloom_levels 로 받은 다단 블룸 단 수. (상한을 걸기 전 값, 0 이면 기본 블룸)
+	bloom_level_count: usize,
+	/// 씬 판을 푼 뒤 멀티샘플 판을 버리는지. (기본 false)
+	is_multisample_discarded_after_resolve: bool,
+	/// 이번 프레임의 후처리 앞 그리기. (원본 #beforePostProcessPassList, end 가 넣은 차례로 부르고 비운다)
+	before_post_process_pass_list: RefCell<Vec<ToonAfterPostProcessCallback>>,
 }
 
 //==============================================================================
@@ -1257,28 +1313,46 @@ impl ToonPostProcess {
 	/// 새 툰 HDR 마무리. 씬 렌더 타겟, 블룸, 합성 셰이더를 못 지으면 Err(오류 글).
 	//==============================================================================
 	pub fn new_with_options(gl: &GlContext, width: i32, height: i32, options: ToonPostProcessOptions) -> Result<ToonPostProcess, String> {
-		let use_float_color = options.use_float_color && ToonPostProcess::is_float_color_supported(gl);
+		// 품질 따름. (생성 옵션으로 표본 수를 0 아닌 값으로 주거나 use_float_color 를 false 로 주면 그 항목은 따르지 않는다)
+		let mut quality_following_mask = (1u32 << QUALITY_FOLLOWING_ITEM_LIST.len()) - 1;
+		if options.sample_count != 0 {
+			quality_following_mask &= !read_quality_following_bit(QualityItem::PostProcessMsaaSampleCount);
+		}
+		if !options.use_float_color {
+			quality_following_mask &= !read_quality_following_bit(QualityItem::Hdr);
+		}
+		let quality_snapshot = crate::core::engine::read_global_quality_snapshot();
+		let mut is_float_color_requested = options.use_float_color;
+		let mut requested_sample_count = options.sample_count.max(0);
+		if let Some((_, quality_values)) = quality_snapshot.as_ref() {
+			if quality_following_mask & read_quality_following_bit(QualityItem::Hdr) != 0 {
+				is_float_color_requested = quality_values.hdr;
+			}
+			if quality_following_mask & read_quality_following_bit(QualityItem::PostProcessMsaaSampleCount) != 0 {
+				requested_sample_count = quality_values.post_process_msaa_sample_count.max(0);
+			}
+		}
+		let use_float_color = is_float_color_requested && ToonPostProcess::is_float_color_supported(gl);
 		let depth_bits = if options.depth_bits == 24 {
 			24
 		}
 		else {
 			16
 		};
-		let scene_options = RenderTargetOptions { color_attachment_count: 1, use_float_color, use_depth_texture: options.use_depth_texture, sample_count: options.sample_count.max(0), depth_bits };
+		let scene_options = RenderTargetOptions { color_attachment_count: 1, use_float_color, use_depth_texture: options.use_depth_texture, sample_count: requested_sample_count, depth_bits };
 		let scene_render_target = RenderTarget::new(gl, width.max(1), height.max(1), true, Some(scene_options))?;
 		let mut bloom_effect = BloomEffect::new(gl)?;
 		bloom_effect.resize(gl, width.max(1), height.max(1))?;
 		bloom_effect.set_threshold(0.9, 1.6);
+		let bloom_iteration_count = bloom_effect.get_iteration_count();
 		let composite_pass = FullscreenPass::new(gl, &add_color_space_define(COMPOSITE_FRAGMENT_SHADER, options.color_space))?;
-		Ok(ToonPostProcess {
+		let post_process = ToonPostProcess {
 			scene_render_target,
-			bloom_effect,
-			multi_level_bloom_effect: None,
+			bloom_effect: RefCell::new(bloom_effect),
+			multi_level_bloom_effect: RefCell::new(None),
 			composite_pass,
 			use_float_color,
-			requested_sample_count: options.sample_count.max(0),
-			depth_bits,
-			use_depth_texture: options.use_depth_texture,
+			requested_sample_count: Cell::new(requested_sample_count),
 			output_width: width.max(1),
 			output_height: height.max(1),
 			resolution_scale: 1.0,
@@ -1296,11 +1370,11 @@ impl ToonPostProcess {
 			haze_color: [0.0; 3],
 			haze_amount: 0.0,
 			vignette_strength: 0.0,
-			is_fxaa_enabled: false,
+			is_fxaa_enabled: Cell::new(false),
 			sharpen_strength: 0.0,
 			fxaa_pass: RefCell::new(None),
 			finish_render_target: RefCell::new(None),
-			ambient_occlusion: ToonAmbientOcclusion::default(),
+			ambient_occlusion: Cell::new(ToonAmbientOcclusion::default()),
 			ambient_occlusion_passes: None,
 			ambient_occlusion_target: None,
 			ambient_occlusion_prepass: None,
@@ -1319,10 +1393,23 @@ impl ToonPostProcess {
 			color_lookup_offset: [0.0; 3],
 			bloom_threshold_start: 0.9,
 			bloom_threshold_end: 1.6,
-			glare: ToonGlare::default(),
+			glare: Cell::new(ToonGlare::default()),
 			glare_passes: RefCell::new(None),
 			glare_target: RefCell::new(None),
-		})
+			quality_following_mask: Cell::new(quality_following_mask),
+			applied_quality_change_serial: Cell::new(None),
+			bloom_resolution_scale: Cell::new(BLOOM_RESOLUTION_SCALE_DEFAULT),
+			bloom_maximum_iteration_count: Cell::new(0),
+			bloom_iteration_count,
+			bloom_level_count: 0,
+			is_multisample_discarded_after_resolve: false,
+			before_post_process_pass_list: RefCell::new(Vec::new()),
+		};
+		if let Some((change_serial, quality_values)) = quality_snapshot.as_ref() {
+			post_process.applied_quality_change_serial.set(Some(*change_serial));
+			post_process.apply_quality_values(gl, quality_values)?;
+		}
+		Ok(post_process)
 	}
 
 	//==============================================================================
@@ -1366,14 +1453,6 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
-	/// 씬 렌더 타겟 짓기. (출력 크기 x 해상도 배율, 지금 옵션으로)
-	//==============================================================================
-	fn create_scene_render_target(&self, gl: &GlContext) -> Result<RenderTarget, String> {
-		let options = RenderTargetOptions { color_attachment_count: 1, use_float_color: self.use_float_color, use_depth_texture: self.use_depth_texture, sample_count: self.requested_sample_count, depth_bits: self.depth_bits };
-		RenderTarget::new(gl, self.read_scene_width(), self.read_scene_height(), true, Some(options))
-	}
-
-	//==============================================================================
 	/// 씬 판의 너비. (출력 너비 x 해상도 배율, 1 이상)
 	//==============================================================================
 	fn read_scene_width(&self) -> i32 {
@@ -1407,8 +1486,8 @@ impl ToonPostProcess {
 			return Ok(());
 		}
 		self.scene_render_target.resize(gl, scene_width, scene_height)?;
-		self.bloom_effect.resize(gl, scene_width, scene_height)?;
-		if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.as_mut() {
+		self.bloom_effect.get_mut().resize(gl, scene_width, scene_height)?;
+		if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.get_mut().as_mut() {
 			multi_level_bloom_effect.resize(gl, scene_width, scene_height)?;
 		}
 		Ok(())
@@ -1443,6 +1522,7 @@ impl ToonPostProcess {
 
 	//==============================================================================
 	/// 멀티샘플 표본 수 설정. (2 밑이면 없음, 바뀌면 씬 판을 다시 짓는다)
+	/// - 부르면 품질 항목 PostProcessMsaaSampleCount 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1452,14 +1532,21 @@ impl ToonPostProcess {
 	/// 같은 수거나 씬 판을 다시 지었으면 Ok. 새 판을 못 지으면 Err(GL 의 오류 글, 앞의 판은 그대로 둔다).
 	//==============================================================================
 	pub fn set_sample_count(&mut self, gl: &GlContext, sample_count: i32) -> Result<(), String> {
+		self.clear_quality_following(QualityItem::PostProcessMsaaSampleCount);
+		self.apply_sample_count(gl, sample_count)
+	}
+
+	//==============================================================================
+	/// 멀티샘플 표본 수 걸기. (따름을 건드리지 않는다, set_sample_count 와 품질 따름이 같이 쓴다, 같으면 그대로)
+	/// - 씬 판은 지금 크기와 옵션으로 안에서 다시 짓는다. (새 판을 먼저 짓고 못 지으면 앞의 판과 요청 수를 그대로 둔다)
+	//==============================================================================
+	fn apply_sample_count(&self, gl: &GlContext, sample_count: i32) -> Result<(), String> {
 		let safe_sample_count = sample_count.max(0);
-		if safe_sample_count == self.requested_sample_count {
+		if safe_sample_count == self.requested_sample_count.get() {
 			return Ok(());
 		}
-		self.requested_sample_count = safe_sample_count;
-		let scene_render_target = self.create_scene_render_target(gl)?;
-		self.scene_render_target.destroy(gl);
-		self.scene_render_target = scene_render_target;
+		self.scene_render_target.rebuild_with_sample_count(gl, self.read_scene_width(), self.read_scene_height(), safe_sample_count)?;
+		self.requested_sample_count.set(safe_sample_count);
 		Ok(())
 	}
 
@@ -1485,12 +1572,14 @@ impl ToonPostProcess {
 
 	//==============================================================================
 	/// 씬 그리기 시작. (씬 렌더 타겟을 묶고 바탕 색과 깊이로 비운다, HDR 길은 선형 색, LDR 길은 화면 색)
+	/// - 품질 단계를 따르는 항목은 여기서 건다. (바뀜 차례 번호가 달라졌을 때만, 표본 수가 바뀌면 씬 판을 다시 짓는다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
 	/// - `clear_color`: [r, g, b] 바탕 색. (HDR 길은 선형 색, LDR 길은 화면 색)
 	//==============================================================================
 	pub fn begin(&self, gl: &GlContext, clear_color: [f64; 3]) {
+		self.follow_quality_settings(gl);
 		self.scene_render_target.bind(gl);
 		unsafe {
 			crate::core::glstatecache::viewport(gl, 0, 0, self.scene_render_target.get_width(), self.scene_render_target.get_height());
@@ -1517,23 +1606,28 @@ impl ToonPostProcess {
 	/// - draw_queue_pass 가 None 이면 그리기 줄이 넣은 자리는 그리지 않고 알린다. (그 줄의 end_post_process 없이 end 로 마친 것)
 	//==============================================================================
 	pub(crate) fn end_with_draw_queue_pass(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4], draw_queue_pass: Option<&mut dyn FnMut(&GlContext, ToonViewOutput)>) {
+		if !self.before_post_process_pass_list.borrow().is_empty() {
+			self.draw_before_post_process(gl);
+		}
 		crate::core::frameprofiler::begin_gpu_scope(gl, "postProcess");
 		self.scene_render_target.resolve(gl);
 		let scene_texture = self.scene_render_target.get_color_texture(0);
 		let mut bloom_texture = scene_texture;
 		if self.is_bloom_enabled {
-			if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.as_ref() {
+			let bloom_effect = self.bloom_effect.borrow();
+			let multi_level_bloom_effect = self.multi_level_bloom_effect.borrow();
+			if let Some(multi_level_bloom_effect) = multi_level_bloom_effect.as_ref() {
 				multi_level_bloom_effect.render(gl, scene_texture);
 				bloom_texture = multi_level_bloom_effect.get_result_texture();
 			}
 			else {
-				self.bloom_effect.render(gl, scene_texture);
-				bloom_texture = self.bloom_effect.get_result_texture();
+				bloom_effect.render(gl, scene_texture);
+				bloom_texture = bloom_effect.get_result_texture();
 			}
 			if self.is_glare_drawn() {
-				let bloom_render_target = match self.multi_level_bloom_effect.as_ref() {
+				let bloom_render_target = match multi_level_bloom_effect.as_ref() {
 					Some(multi_level_bloom_effect) => multi_level_bloom_effect.get_result_render_target(),
-					None => Some(self.bloom_effect.get_ping_render_target()),
+					None => Some(bloom_effect.get_ping_render_target()),
 				};
 				if let Some(bloom_render_target) = bloom_render_target {
 					self.draw_glare(gl, scene_texture, bloom_render_target);
@@ -1550,7 +1644,7 @@ impl ToonPostProcess {
 		}
 		let is_scissor_test_enabled = is_after_post_process_drawn && unsafe { crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST) };
 		// FXAA 를 켜면 합성을 출력 크기의 판에 그리고, FXAA 패스가 그 판을 읽어 출력에 쓴다. (판이나 패스를 짓지 못하면 출력에 바로 낸다)
-		let is_fxaa_enabled = !is_after_post_process_drawn && self.is_fxaa_enabled && self.read_finish_render_target(gl, viewport[2], viewport[3]);
+		let is_fxaa_enabled = !is_after_post_process_drawn && self.is_fxaa_enabled.get() && self.read_finish_render_target(gl, viewport[2], viewport[3]);
 		if is_after_post_process_drawn {
 			unsafe {
 				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
@@ -1800,6 +1894,76 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 후처리 앞 그리기 넣기. (이번 프레임 end 에서 블룸과 톤매핑 앞, 씬 판에 그린다, 유니티 URP 의 BeforeRenderingPostProcessing, 원본 addBeforePostProcessPass)
+	/// - 콜백은 (gl, 출력) 을 받는다. 출력은 ToonViewOutput 으로 씬 판(멀티샘플이면 멀티샘플 판)과 [0, 0, 씬 판 너비, 높이]다.
+	///   씬 판과 뷰포트를 묶고 부른다. 씬 깊이가 붙어 있어 장면에 가리게 그릴 수 있다. 색은 씬 판의 색(HDR 길은 선형, LDR 길은 화면 색)으로 그린다.
+	/// - 그린 것은 블룸, 글레어, 톤매핑, 색 보정을 같이 받는다. 넣은 차례로 부르고 end 가 비운다. (다음 프레임에는 다시 넣는다)
+	/// - 장면을 다 그린 뒤 end 를 다른 객체가 부르는 길(ToonDrawQueue::end_post_process 같은 것)에서 장면에 무언가를 더 얹을 때 쓴다.
+	///
+	/// # 인자
+	/// - `callback`: (gl, 출력) 을 받는 FnOnce. (end 가 한 번 부르고 버린다)
+	///
+	/// # 예제
+	/// 후처리 앞에 빛나는 점을 얹어 블룸을 같이 받게
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{create_sphere_geometry, Camera3D, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonPostProcess, ToonRenderer, ToonViewOutput, Vector3};
+	///
+	/// fn draw_spark(gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+	/// 	let post_process = ToonPostProcess::new(gl, width, height)?;
+	/// 	let renderer = Rc::new(RefCell::new(ToonRenderer::new(gl)?));
+	/// 	renderer.borrow_mut().set_hdr_output(post_process.get_use_float_color());
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.2, 16, 12, std::f64::consts::PI), &Matrix4::create_identity(), "#fff4d0", ToonPartOptions { has_outline: false, glow: 4.0, ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.borrow_mut().create_mesh(gl, &builder.read_arrays()).ok_or("mesh")?;
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 50.0);
+	/// 	camera.set_aspect_ratio(width as f64 / height as f64);
+	/// 	camera.look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	post_process.begin(gl, [0.02, 0.02, 0.04]);
+	/// 	let pass_renderer = renderer.clone();
+	/// 	post_process.add_before_post_process_pass(move |pass_gl: &GlContext, _output: ToonViewOutput| {
+	/// 		let mut renderer = pass_renderer.borrow_mut();
+	/// 		renderer.begin_frame_with_camera(pass_gl, &camera);
+	/// 		renderer.draw_mesh(pass_gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		renderer.end_frame(pass_gl);
+	/// 	});
+	/// 	post_process.end(gl, None, [0, 0, width, height]);
+	/// 	assert_eq!(post_process.get_before_post_process_pass_count(), 0);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_before_post_process_pass(&self, callback: impl FnOnce(&GlContext, ToonViewOutput) + 'static) {
+		self.before_post_process_pass_list.borrow_mut().push(Box::new(callback));
+	}
+
+	//==============================================================================
+	/// 이번 프레임에 넣은 후처리 앞 그리기 수 반환. (end 가 부르고 0 으로 비운다, 원본 getBeforePostProcessPassCount)
+	///
+	/// # 돌려줌
+	/// 넣은 콜백 수.
+	//==============================================================================
+	pub fn get_before_post_process_pass_count(&self) -> usize {
+		self.before_post_process_pass_list.borrow().len()
+	}
+
+	//==============================================================================
+	/// 후처리 앞 그리기. (원본 drawBeforePostProcess, end 가 씬 판을 풀기 앞에 부른다, 씬 판과 뷰포트를 묶고 넣은 콜백을 차례로 부른다)
+	/// - 목록을 먼저 꺼내 비운 뒤 부르므로 콜백 안에서 다시 넣은 것은 다음 end 에서 그린다.
+	//==============================================================================
+	fn draw_before_post_process(&self, gl: &GlContext) {
+		let pass_list = std::mem::take(&mut *self.before_post_process_pass_list.borrow_mut());
+		let scene_render_target = &self.scene_render_target;
+		scene_render_target.bind(gl);
+		let output = ToonViewOutput { output_framebuffer: scene_render_target.get_framebuffer(), output_viewport: [0, 0, scene_render_target.get_width(), scene_render_target.get_height()] };
+		for callback in pass_list {
+			callback(gl, output);
+		}
+	}
+
+	//==============================================================================
 	/// 그리기 줄의 자리 넣기. (ToonDrawQueue::draw 가 후처리 뒤로 보낸 것이 있을 때 부른다, 원본은 그리기 줄이 addAfterPostProcessPass 로 콜백을 넣는다)
 	//==============================================================================
 	pub(crate) fn add_draw_queue_pass(&self) {
@@ -1863,7 +2027,7 @@ impl ToonPostProcess {
 		unsafe {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
-		if self.is_fxaa_enabled {
+		if self.is_fxaa_enabled.get() {
 			if let Some(fxaa_pass) = self.fxaa_pass.borrow().as_ref() {
 				fxaa_pass.use_program(gl);
 				unsafe {
@@ -2058,7 +2222,7 @@ impl ToonPostProcess {
 		self.bloom_strength = bloom_strength.max(0.0);
 		self.bloom_threshold_start = threshold_start;
 		self.bloom_threshold_end = threshold_end;
-		self.bloom_effect.set_threshold(threshold_start, threshold_end);
+		self.bloom_effect.get_mut().set_threshold(threshold_start, threshold_end);
 	}
 
 	//==============================================================================
@@ -2077,36 +2241,47 @@ impl ToonPostProcess {
 	pub fn set_bloom_levels(&mut self, gl: &GlContext, level_count: usize, threshold: f64, knee: f64) -> Result<(), String> {
 		self.bloom_threshold = threshold.max(0.0);
 		self.bloom_knee = knee.max(0.0);
+		self.bloom_level_count = level_count;
 		if level_count == 0 {
-			if let Some(mut multi_level_bloom_effect) = self.multi_level_bloom_effect.take() {
+			if let Some(mut multi_level_bloom_effect) = self.multi_level_bloom_effect.get_mut().take() {
 				multi_level_bloom_effect.destroy(gl);
 			}
 			return Ok(());
 		}
-		if self.multi_level_bloom_effect.is_none() {
-			let mut multi_level_bloom_effect = MultiLevelBloomEffect::new(gl, level_count, self.use_float_color)?;
-			multi_level_bloom_effect.resize(gl, self.read_scene_width(), self.read_scene_height())?;
-			self.multi_level_bloom_effect = Some(multi_level_bloom_effect);
+		let effective_level_count = self.read_bloom_iteration_count(level_count as u32) as usize;
+		let scene_width = self.read_scene_width();
+		let scene_height = self.read_scene_height();
+		let bloom_resolution_scale = self.bloom_resolution_scale.get();
+		let use_float_color = self.use_float_color;
+		let bloom_threshold = self.bloom_threshold;
+		let bloom_knee = self.bloom_knee;
+		let multi_level_bloom_effect_slot = self.multi_level_bloom_effect.get_mut();
+		if multi_level_bloom_effect_slot.is_none() {
+			let mut multi_level_bloom_effect = MultiLevelBloomEffect::new(gl, effective_level_count, use_float_color)?;
+			multi_level_bloom_effect.set_resolution_scale(gl, bloom_resolution_scale)?;
+			multi_level_bloom_effect.resize(gl, scene_width, scene_height)?;
+			*multi_level_bloom_effect_slot = Some(multi_level_bloom_effect);
 		}
-		if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.as_mut() {
-			multi_level_bloom_effect.set_level_count(gl, level_count)?;
-			multi_level_bloom_effect.set_threshold(self.bloom_threshold, self.bloom_knee);
+		if let Some(multi_level_bloom_effect) = multi_level_bloom_effect_slot.as_mut() {
+			multi_level_bloom_effect.set_level_count(gl, effective_level_count)?;
+			multi_level_bloom_effect.set_threshold(bloom_threshold, bloom_knee);
 		}
 		Ok(())
 	}
 
 	//==============================================================================
-	/// 블룸 단 수 반환. (0 이면 기본 9 탭 블룸)
+	/// 블룸 단 수 반환. (0 이면 기본 9 탭 블룸, 반복 수 상한을 걸었으면 건 뒤의 단 수)
 	///
 	/// # 돌려줌
 	/// 다단 블룸의 단 수. (0 이면 기본 9 탭 블룸)
 	//==============================================================================
 	pub fn get_bloom_level_count(&self) -> usize {
-		self.multi_level_bloom_effect.as_ref().map_or(0, |multi_level_bloom_effect| multi_level_bloom_effect.get_level_count())
+		self.multi_level_bloom_effect.borrow().as_ref().map_or(0, |multi_level_bloom_effect| multi_level_bloom_effect.get_level_count())
 	}
 
 	//==============================================================================
 	/// 기본 9 탭 블룸의 주고받는 판을 실수로. (true 면 RGBA16F, 기본 false 는 RGBA8, 씬 판이 실수가 아니면 무시)
+	/// - 부르면 품질 항목 BloomHighPrecision 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -2116,8 +2291,141 @@ impl ToonPostProcess {
 	/// 바꿨거나 이미 같으면 Ok. 새 판을 못 지으면 Err(GL 의 오류 글, 앞의 판은 그대로 둔다).
 	//==============================================================================
 	pub fn set_bloom_float_color(&mut self, gl: &GlContext, is_float_color: bool) -> Result<(), String> {
+		self.clear_quality_following(QualityItem::BloomHighPrecision);
 		let use_float_color = is_float_color && self.use_float_color;
-		self.bloom_effect.set_use_float_color(gl, use_float_color)
+		self.bloom_effect.get_mut().set_use_float_color(gl, use_float_color)
+	}
+
+	//==============================================================================
+	/// 기본 9 탭 블룸의 주고받는 판이 실수인지 반환. (원본 getBloomFloatColor)
+	///
+	/// # 돌려줌
+	/// RGBA16F 면 true.
+	//==============================================================================
+	pub fn get_bloom_float_color(&self) -> bool {
+		self.bloom_effect.borrow().get_use_float_color()
+	}
+
+	//==============================================================================
+	/// 블룸 시작 해상도 배율 설정. (블룸 판 = 씬 판 x 배율, 0.25 ~ 1, 기본 0.5, 유니티 URP Bloom 의 Downscale 반과 사분의 일, 원본 setBloomResolutionScale)
+	/// - 기본 블룸은 주고받는 판, 다단 블룸은 첫 단의 크기다. 사분의 일이면 블룸 판 화소가 1/4 로 줄어 값이 준다. (번짐은 넓어진다)
+	/// - 부르면 품질 항목 BloomResolutionScale 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution_scale`: 씬 판에 대한 블룸 시작 배율. (0.25 ~ 1)
+	///
+	/// # 돌려줌
+	/// 맞췄으면 Ok. 블룸 판이나 패스를 못 지으면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 폰에서 블룸을 사분의 일 해상도로
+	/// ```rust,no_run
+	/// use vanilla::ToonPostProcess;
+	///
+	/// fn create_light_post_process(gl: &vanilla::GlContext) -> Result<ToonPostProcess, String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 1280, 720)?;
+	/// 	post_process.set_bloom_resolution_scale(gl, 0.25)?;
+	/// 	assert_eq!(post_process.get_bloom_resolution_scale(), 0.25);
+	/// 	Ok(post_process)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_bloom_resolution_scale(&mut self, gl: &GlContext, resolution_scale: f64) -> Result<(), String> {
+		self.clear_quality_following(QualityItem::BloomResolutionScale);
+		self.apply_bloom_resolution_scale(gl, resolution_scale)
+	}
+
+	//==============================================================================
+	/// 블룸 시작 해상도 배율 걸기. (따름을 건드리지 않는다, 수가 아니면 무시)
+	//==============================================================================
+	fn apply_bloom_resolution_scale(&self, gl: &GlContext, resolution_scale: f64) -> Result<(), String> {
+		if !resolution_scale.is_finite() {
+			return Ok(());
+		}
+		let safe_resolution_scale = resolution_scale.clamp(BLOOM_RESOLUTION_SCALE_MINIMUM, BLOOM_RESOLUTION_SCALE_MAXIMUM);
+		self.bloom_resolution_scale.set(safe_resolution_scale);
+		self.bloom_effect.borrow_mut().set_resolution_scale(gl, safe_resolution_scale)?;
+		if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.borrow_mut().as_mut() {
+			multi_level_bloom_effect.set_resolution_scale(gl, safe_resolution_scale)?;
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 블룸 시작 해상도 배율 반환. (원본 getBloomResolutionScale)
+	///
+	/// # 돌려줌
+	/// 씬 판에 대한 블룸 시작 배율. (0.25 ~ 1)
+	//==============================================================================
+	pub fn get_bloom_resolution_scale(&self) -> f64 {
+		self.bloom_resolution_scale.get()
+	}
+
+	//==============================================================================
+	/// 블룸 반복 수 상한 설정. (0 이면 제한 없음, 기본 0, 유니티 URP Bloom 의 Max Iterations, 원본 setBloomMaximumIterationCount)
+	/// - 기본 블룸은 가로, 세로 흐림 한 쌍의 반복 수(지금 2)를, 다단 블룸은 단 수(set_bloom_levels)를 이 값 밑으로 줄인다. 줄이면 패스가 줄고 번짐이 좁아진다.
+	/// - 부르면 품질 항목 BloomMaximumIterationCount 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `maximum_iteration_count`: 반복 수 상한. (0 이면 제한 없음, 0 ~ 16 으로 자름)
+	///
+	/// # 돌려줌
+	/// 맞췄으면 Ok. 다단 블룸 판을 못 지으면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 다단 블룸을 세 단까지만
+	/// ```rust,no_run
+	/// use vanilla::ToonPostProcess;
+	///
+	/// fn limit_bloom_levels(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 1280, 720)?;
+	/// 	post_process.set_bloom_levels(gl, 6, 1.0, 0.25)?;
+	/// 	post_process.set_bloom_maximum_iteration_count(gl, 3)?;
+	/// 	assert_eq!(post_process.get_bloom_level_count(), 3);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_bloom_maximum_iteration_count(&mut self, gl: &GlContext, maximum_iteration_count: i32) -> Result<(), String> {
+		self.clear_quality_following(QualityItem::BloomMaximumIterationCount);
+		self.apply_bloom_maximum_iteration_count(gl, maximum_iteration_count)
+	}
+
+	//==============================================================================
+	/// 블룸 반복 수 상한 걸기. (따름을 건드리지 않는다)
+	//==============================================================================
+	fn apply_bloom_maximum_iteration_count(&self, gl: &GlContext, maximum_iteration_count: i32) -> Result<(), String> {
+		self.bloom_maximum_iteration_count.set(maximum_iteration_count.clamp(0, BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT));
+		self.bloom_effect.borrow_mut().set_iteration_count(self.read_bloom_iteration_count(self.bloom_iteration_count));
+		if let Some(multi_level_bloom_effect) = self.multi_level_bloom_effect.borrow_mut().as_mut() {
+			multi_level_bloom_effect.set_level_count(gl, self.read_bloom_iteration_count(self.bloom_level_count as u32) as usize)?;
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 블룸 반복 수 상한 반환. (원본 getBloomMaximumIterationCount)
+	///
+	/// # 돌려줌
+	/// 반복 수 상한. (0 이면 제한 없음)
+	//==============================================================================
+	pub fn get_bloom_maximum_iteration_count(&self) -> i32 {
+		self.bloom_maximum_iteration_count.get()
+	}
+
+	//==============================================================================
+	/// 상한을 건 반복 수. (상한 0 이면 그대로)
+	//==============================================================================
+	fn read_bloom_iteration_count(&self, iteration_count: u32) -> u32 {
+		let maximum_iteration_count = self.bloom_maximum_iteration_count.get();
+		if maximum_iteration_count > 0 {
+			iteration_count.min(maximum_iteration_count as u32)
+		}
+		else {
+			iteration_count
+		}
 	}
 
 	//==============================================================================
@@ -2225,7 +2533,8 @@ impl ToonPostProcess {
 	/// ```
 	//==============================================================================
 	pub fn set_fxaa(&mut self, is_fxaa_enabled: bool, sharpen_strength: f64) {
-		self.is_fxaa_enabled = is_fxaa_enabled;
+		self.clear_quality_following(QualityItem::Fxaa);
+		self.is_fxaa_enabled.set(is_fxaa_enabled);
 		self.sharpen_strength = sharpen_strength.max(0.0);
 	}
 
@@ -2236,7 +2545,7 @@ impl ToonPostProcess {
 	/// FXAA 를 걸면 true.
 	//==============================================================================
 	pub fn is_fxaa_enabled(&self) -> bool {
-		self.is_fxaa_enabled
+		self.is_fxaa_enabled.get()
 	}
 
 	//==============================================================================
@@ -2524,6 +2833,8 @@ impl ToonPostProcess {
 	/// - 비용: 뽑기 1 패스, 줄 x 패스(기본 4 x 3 = 12) 패스, 얹기 1 패스(블룸 판 크기). 줄 패스는 1/4 해상도(씬 판 화소의 1/16)에서 표본 넷이다.
 	///   타일 GPU 는 패스 수가 아프다. 합성 프로그램과 샘플러는 그대로다. 끄면(기본) 패스와 판을 쓰지 않고 화면이 바이트까지 그대로다.
 	/// - 줄 수와 패스 수는 정수로 반올림해 한도 안에 넣고, 감쇠는 0 ~ 1, 세기는 0 이상으로 자른다. 수가 아닌 칸은 기본값이다. (`ToonGlare::default()` 에서 바꿀 칸만 고친다)
+	/// - 줄 수와 패스 수는 엔진이 있으면 품질 항목 GlareStreakCount, GlarePassCount 를 따른다. 준 값이 지금 값(get_glare)과 다르면 그 항목은 따르지 않고 준 값을 쓴다.
+	///   켬과 세기만 바꾸고 줄 수와 패스 수는 단계에 맡기려면 `..post_process.get_glare()` 로 채운다. (다음 begin 에서 단계 값이 다시 걸린다)
 	///
 	/// # 인자
 	/// - `glare`: 글레어 설정.
@@ -2543,7 +2854,29 @@ impl ToonPostProcess {
 	/// ```
 	//==============================================================================
 	pub fn set_glare(&mut self, glare: ToonGlare) {
-		self.glare = read_glare_settings(glare);
+		let previous_glare = self.glare.get();
+		let next_glare = read_glare_settings(glare);
+		if next_glare.streak_count != previous_glare.streak_count {
+			self.clear_quality_following(QualityItem::GlareStreakCount);
+		}
+		if next_glare.pass_count != previous_glare.pass_count {
+			self.clear_quality_following(QualityItem::GlarePassCount);
+		}
+		self.glare.set(next_glare);
+	}
+
+	//==============================================================================
+	/// 글레어 줄 수와 패스 수에 품질 값 걸기. (따르는 칸만, 원본 applyGlareQuality)
+	//==============================================================================
+	fn apply_glare_quality(&self, quality_values: &QualityValues) {
+		let mut glare = self.glare.get();
+		if self.is_quality_following(QualityItem::GlareStreakCount) {
+			glare.streak_count = read_glare_streak_count(quality_values.glare_streak_count);
+		}
+		if self.is_quality_following(QualityItem::GlarePassCount) {
+			glare.pass_count = read_glare_pass_count(quality_values.glare_pass_count);
+		}
+		self.glare.set(glare);
 	}
 
 	//==============================================================================
@@ -2567,12 +2900,13 @@ impl ToonPostProcess {
 	/// ```
 	//==============================================================================
 	pub fn get_glare(&self) -> ToonGlare {
-		self.glare
+		self.glare.get()
 	}
 
 	/// 이번 프레임에 글레어를 그릴지. (켰고 세기가 0 보다 크며, 블룸이 켜져 블룸 세기가 0 보다 클 때, 원본 isGlareDrawn)
 	fn is_glare_drawn(&self) -> bool {
-		self.glare.is_enabled && self.glare.strength > 0.0 && self.is_bloom_enabled && self.bloom_strength > 0.0
+		let glare = self.glare.get();
+		glare.is_enabled && glare.strength > 0.0 && self.is_bloom_enabled && self.bloom_strength > 0.0
 	}
 
 	/// 글레어 패스와 판이 그 크기로 있게 하기. (원본 readGlarePasses, readGlareTarget, 패스는 처음 그릴 때 짓고, 판은 정밀도가 같으면 크기만 맞추고 다르면 다시 짓는다) 짓지 못하면 알리고 false.
@@ -2634,7 +2968,7 @@ impl ToonPostProcess {
 	// - 부수 효과: 깊이 시험을 끄고, TEXTURE0 을 활성으로, 프레임버퍼 바인드와 뷰포트가 바뀐다. 섞기는 끄고 섞기 함수는 앞의 것으로 돌린다.
 	//==============================================================================
 	fn draw_glare(&self, gl: &GlContext, scene_texture: Option<GlTexture>, bloom_render_target: &RenderTarget) {
-		let glare = self.glare;
+		let glare = self.glare.get();
 		let scene_width = self.scene_render_target.get_width();
 		let scene_height = self.scene_render_target.get_height();
 		if !self.ensure_glare_resources(gl, (scene_width >> 2).max(1), (scene_height >> 2).max(1)) {
@@ -2665,7 +2999,7 @@ impl ToonPostProcess {
 		unsafe {
 			gl.uniform_1_i32(extract_pass.get_uniform_location(gl, "sceneTexture").as_ref(), 0);
 			gl.uniform_2_f64(extract_pass.get_uniform_location(gl, "sceneTexel").as_ref(), 1.0 / scene_width as f64, 1.0 / scene_height as f64);
-			if self.multi_level_bloom_effect.is_some() {
+			if self.multi_level_bloom_effect.borrow().is_some() {
 				gl.uniform_3_f64(extract_pass.get_uniform_location(gl, "thresholdSettings").as_ref(), self.bloom_threshold, self.bloom_knee, 1.0);
 			}
 			else {
@@ -2746,6 +3080,158 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
+	/// 씬 판을 푼 뒤 멀티샘플 판을 버릴지 설정. (기본 false, RenderTarget::set_multisample_discarded_after_resolve 를 씬 판에 건다, 원본 setMultisampleDiscardedAfterResolve)
+	/// - true 면 end 가 멀티샘플 씬 판을 텍스처로 푼 뒤 invalidate_framebuffer 로 푼 색(과 깊이 텍스처를 쓰면 깊이)을 버린다. 다시 지은 씬 판에도 남는다.
+	/// - 기기에 따라 버리기가 오히려 프레임마다 시간을 붙인 일이 있어 기본은 꺼짐이다. 기기에서 켜고 끈 프레임 시간을 재어 이득일 때만 켠다.
+	/// - 데스크톱 GL 은 4.3 이상이나 GL_ARB_invalidate_subdata 가 있을 때, GL ES 는 3.0 이상일 때만 버린다. (없으면 켜도 아무 일도 하지 않는다)
+	///
+	/// # 인자
+	/// - `is_discarded`: 버리면 true.
+	///
+	/// # 예제
+	/// 멀티샘플 씬 판을 푼 뒤 버리기
+	/// ```rust,no_run
+	/// use vanilla::{ToonPostProcess, ToonPostProcessOptions};
+	///
+	/// fn discard_scene_samples(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new_with_options(gl, 640, 360, ToonPostProcessOptions { sample_count: 4, ..ToonPostProcessOptions::default() })?;
+	/// 	post_process.set_multisample_discarded_after_resolve(true);
+	/// 	assert!(post_process.get_scene_render_target().is_multisample_discarded_after_resolve());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_multisample_discarded_after_resolve(&mut self, is_discarded: bool) {
+		self.is_multisample_discarded_after_resolve = is_discarded;
+		self.scene_render_target.set_multisample_discarded_after_resolve(is_discarded);
+	}
+
+	//==============================================================================
+	/// 씬 판을 푼 뒤 멀티샘플 판을 버리는지 반환. (원본 isMultisampleDiscardedAfterResolve)
+	///
+	/// # 돌려줌
+	/// 버리면 true.
+	//==============================================================================
+	pub fn is_multisample_discarded_after_resolve(&self) -> bool {
+		self.is_multisample_discarded_after_resolve
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 따르는 항목: PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, BloomHighPrecision, BloomResolutionScale, BloomMaximumIterationCount, Hdr, GlareStreakCount, GlarePassCount. 다른 항목은 무시한다.
+	/// - true 면 다음 begin 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	/// - Hdr 은 생성 때만 읽는다. (실행 중에 바꿔도 지금 씬 판은 그대로, 다음에 짓는 후처리부터 걸린다)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 게임이 고른 표본 수를 다시 품질 단계에 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ToonPostProcess};
+	///
+	/// fn follow_post_process_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 640, 360)?;
+	/// 	post_process.set_sample_count(gl, 4)?;
+	/// 	assert!(!post_process.is_quality_following(QualityItem::PostProcessMsaaSampleCount));
+	/// 	post_process.set_quality_following(QualityItem::PostProcessMsaaSampleCount, true);
+	/// 	assert!(post_process.is_quality_following(QualityItem::PostProcessMsaaSampleCount));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		let item_bit = read_quality_following_bit(item);
+		if item_bit == 0 {
+			return;
+		}
+		if is_following {
+			self.quality_following_mask.set(self.quality_following_mask.get() | item_bit);
+			self.applied_quality_change_serial.set(None);
+		}
+		else {
+			self.clear_quality_following(item);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		let item_bit = read_quality_following_bit(item);
+		item_bit != 0 && self.quality_following_mask.get() & item_bit != 0
+	}
+
+	//==============================================================================
+	/// 품질 항목 따름 끄기. (설정 함수가 부른다)
+	//==============================================================================
+	fn clear_quality_following(&self, item: QualityItem) {
+		self.quality_following_mask.set(self.quality_following_mask.get() & !read_quality_following_bit(item));
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, begin 이 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	/// - 판을 다시 짓다 실패하면 알리고 앞의 판으로 그린다. (그 번호는 건 것으로 쳐 프레임마다 다시 짓지 않는다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self, gl: &GlContext) {
+		if self.quality_following_mask.get() == 0 {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		if let Err(error) = self.apply_quality_values(gl, &quality_values) {
+			eprintln!("[ToonPostProcess] 품질 단계를 걸다 판을 짓지 못했다: {}", error);
+		}
+	}
+
+	//==============================================================================
+	/// 따르는 항목에 품질 값 걸기. (원본 applyQualitySettings, 생성과 follow_quality_settings 가 쓴다, Hdr 은 생성 때 따로 읽는다)
+	//==============================================================================
+	fn apply_quality_values(&self, gl: &GlContext, quality_values: &QualityValues) -> Result<(), String> {
+		if self.is_quality_following(QualityItem::PostProcessMsaaSampleCount) {
+			self.apply_sample_count(gl, quality_values.post_process_msaa_sample_count)?;
+		}
+		if self.is_quality_following(QualityItem::Fxaa) {
+			self.is_fxaa_enabled.set(quality_values.fxaa);
+		}
+		let is_ambient_occlusion_following = self.is_quality_following(QualityItem::AmbientOcclusion);
+		let is_ambient_occlusion_resolution_following = self.is_quality_following(QualityItem::AmbientOcclusionResolutionScale);
+		if is_ambient_occlusion_following || is_ambient_occlusion_resolution_following {
+			let mut ambient_occlusion = self.ambient_occlusion.get();
+			if is_ambient_occlusion_following {
+				ambient_occlusion.is_enabled = quality_values.ambient_occlusion;
+			}
+			if is_ambient_occlusion_resolution_following && quality_values.ambient_occlusion_resolution_scale.is_finite() {
+				ambient_occlusion.resolution_scale = quality_values.ambient_occlusion_resolution_scale.clamp(0.25, 1.0);
+			}
+			self.ambient_occlusion.set(ambient_occlusion);
+		}
+		if self.is_quality_following(QualityItem::BloomHighPrecision) {
+			self.bloom_effect.borrow_mut().set_use_float_color(gl, quality_values.bloom_high_precision && self.use_float_color)?;
+		}
+		if self.is_quality_following(QualityItem::BloomResolutionScale) {
+			self.apply_bloom_resolution_scale(gl, quality_values.bloom_resolution_scale)?;
+		}
+		if self.is_quality_following(QualityItem::BloomMaximumIterationCount) {
+			self.apply_bloom_maximum_iteration_count(gl, quality_values.bloom_maximum_iteration_count)?;
+		}
+		self.apply_glare_quality(quality_values);
+		Ok(())
+	}
+
+	//==============================================================================
 	/// 씬 렌더 타겟. (다른 후처리를 끼울 때)
 	///
 	/// # 돌려줌
@@ -2763,10 +3249,11 @@ impl ToonPostProcess {
 	//==============================================================================
 	pub fn destroy(&mut self, gl: &GlContext) {
 		self.scene_render_target.destroy(gl);
-		self.bloom_effect.destroy(gl);
-		if let Some(mut multi_level_bloom_effect) = self.multi_level_bloom_effect.take() {
+		self.bloom_effect.get_mut().destroy(gl);
+		if let Some(mut multi_level_bloom_effect) = self.multi_level_bloom_effect.get_mut().take() {
 			multi_level_bloom_effect.destroy(gl);
 		}
+		self.before_post_process_pass_list.get_mut().clear();
 		self.composite_pass.destroy(gl);
 		for (_, composite_pass) in self.composite_pass_table.get_mut().drain() {
 			composite_pass.destroy(gl);
@@ -2825,6 +3312,7 @@ impl ToonPostProcess {
 
 	//==============================================================================
 	/// 모서리 어둠(화면 공간 AO) 설정. (원본 setAmbientOcclusion, 기본 꺼짐, 켜면 draw_ambient_occlusion 이 셈하고 몸 셰이더가 바탕빛에 곱한다)
+	/// - 부르면 품질 항목 AmbientOcclusion, AmbientOcclusionResolutionScale 을 따르지 않고 이 값을 쓴다. 꼴만 정하고 켬과 해상도는 단계에 맡기려면 set_ambient_occlusion_parameters.
 	///
 	/// # 인자
 	/// - `is_enabled`: 켤지.
@@ -2853,13 +3341,50 @@ impl ToonPostProcess {
 	/// ```
 	//==============================================================================
 	pub fn set_ambient_occlusion(&mut self, is_enabled: bool, intensity: f64, radius: f64, resolution_scale: f64, direct_lighting_strength: f64) {
-		self.ambient_occlusion = ToonAmbientOcclusion {
+		self.clear_quality_following(QualityItem::AmbientOcclusion);
+		self.clear_quality_following(QualityItem::AmbientOcclusionResolutionScale);
+		self.ambient_occlusion.set(ToonAmbientOcclusion {
 			is_enabled,
 			intensity: intensity.clamp(0.0, 1.0),
 			radius: radius.max(0.0001),
 			resolution_scale: resolution_scale.clamp(0.25, 1.0),
 			direct_lighting_strength: direct_lighting_strength.clamp(0.0, 1.0),
-		};
+		});
+	}
+
+	//==============================================================================
+	/// 모서리 어둠 꼴 설정. (세기, 반지름, 직접 빛 몫만, 켬과 해상도 배율은 그대로 둔다, 원본 setAmbientOcclusionParameters)
+	/// - 켬과 해상도 배율은 품질 항목 AmbientOcclusion, AmbientOcclusionResolutionScale 이 정하고 꼴은 게임이 정할 때 쓴다. (부르는 것으로 따름을 끄지 않는다)
+	/// - set_ambient_occlusion 은 켬과 해상도까지 한 번에 받아 그 두 항목의 따름을 끈다.
+	///
+	/// # 인자
+	/// - `intensity`: 세기. (0 ~ 1 로 자름)
+	/// - `radius`: 가리는 것을 찾는 반지름. (월드 길이, 0.0001 이상)
+	/// - `direct_lighting_strength`: 직접 빛에 미치는 몫. (0 ~ 1 로 자름)
+	///
+	/// # 예제
+	/// 켬은 품질 단계에 맡기고 꼴만 정하기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ToonPostProcess};
+	///
+	/// fn shape_ambient_occlusion(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 640, 360)?;
+	/// 	post_process.set_ambient_occlusion_parameters(0.7, 0.4, 0.3);
+	/// 	assert!(post_process.is_quality_following(QualityItem::AmbientOcclusion));
+	/// 	assert_eq!(post_process.get_ambient_occlusion().intensity, 0.7);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_ambient_occlusion_parameters(&mut self, intensity: f64, radius: f64, direct_lighting_strength: f64) {
+		let ambient_occlusion = self.ambient_occlusion.get();
+		self.ambient_occlusion.set(ToonAmbientOcclusion {
+			is_enabled: ambient_occlusion.is_enabled,
+			intensity: intensity.clamp(0.0, 1.0),
+			radius: radius.max(0.0001),
+			resolution_scale: ambient_occlusion.resolution_scale,
+			direct_lighting_strength: direct_lighting_strength.clamp(0.0, 1.0),
+		});
 	}
 
 	//==============================================================================
@@ -2869,7 +3394,7 @@ impl ToonPostProcess {
 	/// 설정. (ToonAmbientOcclusion, 베낀 것)
 	//==============================================================================
 	pub fn get_ambient_occlusion(&self) -> ToonAmbientOcclusion {
-		self.ambient_occlusion
+		self.ambient_occlusion.get()
 	}
 
 	//==============================================================================
@@ -2879,7 +3404,7 @@ impl ToonPostProcess {
 	/// 0 ~ 1.
 	//==============================================================================
 	pub fn get_ambient_occlusion_direct_lighting_strength(&self) -> f64 {
-		self.ambient_occlusion.direct_lighting_strength
+		self.ambient_occlusion.get().direct_lighting_strength
 	}
 
 	//==============================================================================
@@ -2889,7 +3414,7 @@ impl ToonPostProcess {
 	/// set_ambient_occlusion 으로 켰으면 true.
 	//==============================================================================
 	pub fn is_ambient_occlusion_enabled(&self) -> bool {
-		self.ambient_occlusion.is_enabled
+		self.ambient_occlusion.get().is_enabled
 	}
 
 	//==============================================================================
@@ -2958,7 +3483,7 @@ impl ToonPostProcess {
 	/// 결과 텍스처. 꺼졌거나 판이나 셰이더를 짓지 못하면 None.
 	//==============================================================================
 	pub fn draw_ambient_occlusion(&mut self, gl: &GlContext, line_target: &ToonLineTarget, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> Option<GlTexture> {
-		let ambient_occlusion = self.ambient_occlusion;
+		let ambient_occlusion = self.ambient_occlusion.get();
 		if !ambient_occlusion.is_enabled {
 			return None;
 		}
@@ -3100,7 +3625,7 @@ impl ToonPostProcess {
 	/// 결과 텍스처. (RGBA8, r 보임, gba 깊이)
 	//==============================================================================
 	pub fn get_ambient_occlusion_texture(&self) -> Option<GlTexture> {
-		match (self.ambient_occlusion.is_enabled, self.ambient_occlusion_target.as_ref()) {
+		match (self.ambient_occlusion.get().is_enabled, self.ambient_occlusion_target.as_ref()) {
 			(true, Some(target)) => {
 				Some(target.result_texture)
 			}
@@ -3292,5 +3817,129 @@ mod tests {
 		assert_eq!(GLARE_STREAK_FRAGMENT_SHADER, streak, "글레어 줄 셰이더가 원본과 다름");
 		let add = read_original_template("GLARE_ADD_FRAGMENT_SHADER", "`").expect("원본 얹기");
 		assert_eq!(GLARE_ADD_FRAGMENT_SHADER, add, "글레어 얹기 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 품질 단계 따름. (원본 tests/graphics3d/toonpostprocessqualitychrome.test.mjs 와 같은 차례)
+	/// 엔진이 없으면 따르지 않고, 단계마다 begin 에서 표본 수, FXAA, 모서리 어둠, 블룸, 글레어를 걸며, 요청한 표본 수가 바뀔 때만 씬 판을 다시 짓는다.
+	/// 설정 함수를 부르거나 생성 옵션으로 주면 그 항목은 따르지 않고, set_quality_following 으로 다시 따른다. 해상도 배율은 RenderScale 을 따르지 않는다.
+	//==============================================================================
+	#[test]
+	fn post_process_follows_engine_quality_settings() {
+		use crate::core::engine::{Engine, EngineConfiguration};
+		use crate::core::qualitysettings::QualityLevel;
+		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+			panic!("창 없는 GL 컨텍스트를 짓지 못함");
+		};
+		let _ = crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = GlContext::from_context(&glow_context);
+		let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
+		let read_sample_count = |requested_sample_count: i32| if requested_sample_count < 2 { 0 } else { requested_sample_count.min(maximum_sample_count) };
+		// 엔진이 없으면 따르지 않고 지금 값(보통 단계와 같음)을 쓴다.
+		let mut free_post_process = ToonPostProcess::new(gl, 64, 32).expect("후처리");
+		free_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((free_post_process.get_scene_render_target().get_sample_count(), free_post_process.is_fxaa_enabled(), free_post_process.is_ambient_occlusion_enabled(), free_post_process.get_bloom_resolution_scale(), free_post_process.get_glare().pass_count), (0, false, false, 0.5, 3));
+		free_post_process.destroy(gl);
+		let engine = Engine::new(EngineConfiguration::new());
+		engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+		let mut post_process = ToonPostProcess::new(gl, 64, 32).expect("후처리");
+		let is_float_color = post_process.get_use_float_color();
+		assert_eq!((post_process.get_scene_render_target().get_sample_count(), post_process.get_glare().pass_count, post_process.get_bloom_float_color()), (0, 2, false));
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((post_process.get_scene_render_target().get_width(), post_process.get_scene_render_target().get_height()), (64, 32), "RenderScale 을 곱하지 않음");
+		// 단계 넷을 실행 중에 바꾼다.
+		engine.get_quality_settings_mut().set_level(QualityLevel::High);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!(post_process.get_scene_render_target().get_sample_count(), read_sample_count(4));
+		assert_eq!((post_process.is_fxaa_enabled(), post_process.is_ambient_occlusion_enabled(), post_process.get_ambient_occlusion().resolution_scale, post_process.get_bloom_float_color(), post_process.get_glare().pass_count), (false, true, 0.5, is_float_color, 3));
+		engine.get_quality_settings_mut().set_level(QualityLevel::Ultra);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!(post_process.get_scene_render_target().get_sample_count(), read_sample_count(8));
+		assert_eq!((post_process.is_fxaa_enabled(), post_process.get_ambient_occlusion().resolution_scale, post_process.get_glare().streak_count), (true, 1.0, 6));
+		engine.get_quality_settings_mut().set_level(QualityLevel::Medium);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((post_process.get_scene_render_target().get_sample_count(), post_process.is_fxaa_enabled(), post_process.is_ambient_occlusion_enabled(), post_process.get_glare().streak_count), (0, false, false, 4));
+		let medium_resource_serial = post_process.get_scene_render_target().get_resource_serial();
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!(post_process.get_scene_render_target().get_resource_serial(), medium_resource_serial, "요청한 표본 수가 같으면 다시 짓지 않는다");
+		// 설정 함수를 부르면 그 항목은 따르지 않고, 다시 따르게 하면 지금 값이 걸린다.
+		post_process.set_fxaa(true, 0.0);
+		post_process.set_sample_count(gl, 2).expect("표본 수");
+		assert!(!post_process.is_quality_following(QualityItem::Fxaa));
+		assert!(!post_process.is_quality_following(QualityItem::PostProcessMsaaSampleCount));
+		engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((post_process.is_fxaa_enabled(), post_process.get_scene_render_target().get_sample_count()), (true, read_sample_count(2)));
+		post_process.set_quality_following(QualityItem::Fxaa, true);
+		post_process.set_quality_following(QualityItem::PostProcessMsaaSampleCount, true);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((post_process.is_fxaa_enabled(), post_process.get_scene_render_target().get_sample_count()), (false, 0));
+		assert!(!post_process.is_quality_following(QualityItem::RenderScale));
+		// 모서리 어둠 꼴만 정하면 켬과 해상도는 계속 단계를 따른다.
+		post_process.set_ambient_occlusion_parameters(0.7, 0.4, 0.3);
+		engine.get_quality_settings_mut().set_level(QualityLevel::High);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let ambient_occlusion = post_process.get_ambient_occlusion();
+		assert_eq!((ambient_occlusion.is_enabled, ambient_occlusion.intensity, ambient_occlusion.radius, ambient_occlusion.direct_lighting_strength), (true, 0.7, 0.4, 0.3));
+		post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
+		assert!(!post_process.is_quality_following(QualityItem::AmbientOcclusion) && !post_process.is_quality_following(QualityItem::AmbientOcclusionResolutionScale));
+		// 글레어는 줄 수와 패스 수를 바꾼 칸만 따르지 않는다.
+		post_process.set_glare(ToonGlare { is_enabled: true, ..post_process.get_glare() });
+		assert!(post_process.is_quality_following(QualityItem::GlareStreakCount) && post_process.is_quality_following(QualityItem::GlarePassCount));
+		post_process.set_glare(ToonGlare { pass_count: 1, ..post_process.get_glare() });
+		assert!(post_process.is_quality_following(QualityItem::GlareStreakCount) && !post_process.is_quality_following(QualityItem::GlarePassCount));
+		engine.get_quality_settings_mut().set_level(QualityLevel::Ultra);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		assert_eq!((post_process.get_glare().streak_count, post_process.get_glare().pass_count), (6, 1));
+		// 블룸 시작 배율과 반복 수 상한.
+		post_process.set_bloom_resolution_scale(gl, 0.25).expect("블룸 배율");
+		assert_eq!((post_process.bloom_effect.borrow().get_ping_render_target().get_width(), post_process.bloom_effect.borrow().get_ping_render_target().get_height()), (16, 8));
+		assert!(!post_process.is_quality_following(QualityItem::BloomResolutionScale));
+		post_process.set_bloom_levels(gl, 6, 1.0, 0.25).expect("다단 블룸");
+		assert_eq!(post_process.get_bloom_level_count(), 6);
+		assert_eq!(post_process.multi_level_bloom_effect.borrow().as_ref().map(|multi_level_bloom_effect| multi_level_bloom_effect.get_resolution_scale()), Some(0.25));
+		post_process.set_bloom_maximum_iteration_count(gl, 3).expect("반복 수 상한");
+		assert_eq!(post_process.get_bloom_level_count(), 3);
+		assert_eq!(post_process.bloom_effect.borrow().get_iteration_count(), 2);
+		post_process.set_bloom_maximum_iteration_count(gl, 1).expect("반복 수 상한");
+		assert_eq!((post_process.get_bloom_level_count(), post_process.bloom_effect.borrow().get_iteration_count()), (1, 1));
+		post_process.set_bloom_maximum_iteration_count(gl, 0).expect("반복 수 상한");
+		assert_eq!((post_process.get_bloom_level_count(), post_process.bloom_effect.borrow().get_iteration_count()), (6, 2));
+		post_process.set_bloom_levels(gl, 0, 1.0, 0.25).expect("기본 블룸");
+		// 멀티샘플 판 버리기는 다시 지은 씬 판에도 남는다.
+		post_process.set_multisample_discarded_after_resolve(true);
+		post_process.set_sample_count(gl, 4).expect("표본 수");
+		assert!(post_process.is_multisample_discarded_after_resolve() && post_process.get_scene_render_target().is_multisample_discarded_after_resolve());
+		// 후처리 앞 그리기는 씬 판에 그려 톤매핑을 받고, end 가 비운다.
+		let mut output_render_target = RenderTarget::new(gl, 64, 32, false, None).expect("출력 판");
+		post_process.set_bloom(false, 0.0, 0.9, 1.6);
+		post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let received_output = std::rc::Rc::new(std::cell::Cell::new(None));
+		let pass_received_output = received_output.clone();
+		post_process.add_before_post_process_pass(move |pass_gl: &GlContext, output: ToonViewOutput| {
+			pass_received_output.set(Some(output.output_viewport));
+			unsafe {
+				crate::core::glstatecache::clear_color(pass_gl, 0.5, 0.5, 0.5, 1.0);
+				pass_gl.clear(glow::COLOR_BUFFER_BIT);
+			}
+		});
+		assert_eq!(post_process.get_before_post_process_pass_count(), 1);
+		post_process.end(gl, output_render_target.get_framebuffer(), [0, 0, 64, 32]);
+		assert_eq!((post_process.get_before_post_process_pass_count(), received_output.get()), (0, Some([0, 0, 64, 32])));
+		let mut pixel = [0u8; 4];
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, output_render_target.get_framebuffer());
+			gl.read_pixels(32, 16, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
+		}
+		assert!(pixel[0] > 40 && pixel[0] == pixel[1] && pixel[1] == pixel[2], "앞 그리기의 회색이 화면에 남아야 함: {:?}", pixel);
+		output_render_target.destroy(gl);
+		post_process.destroy(gl);
+		// 생성 옵션으로 준 항목은 따르지 않는다.
+		let mut option_post_process = ToonPostProcess::new_with_options(gl, 64, 32, ToonPostProcessOptions { sample_count: 2, use_float_color: false, ..ToonPostProcessOptions::default() }).expect("후처리");
+		assert!(!option_post_process.is_quality_following(QualityItem::PostProcessMsaaSampleCount) && !option_post_process.is_quality_following(QualityItem::Hdr));
+		assert!(option_post_process.is_quality_following(QualityItem::Fxaa));
+		assert_eq!((option_post_process.get_scene_render_target().get_sample_count(), option_post_process.get_use_float_color()), (read_sample_count(2), false));
+		option_post_process.destroy(gl);
 	}
 }

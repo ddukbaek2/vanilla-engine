@@ -51,11 +51,14 @@ const POINT_LIGHT_LIMIT_MAXIMUM: i32 = 8;
 /// 사람 피부 그림자 표본 수의 상한. (HumanSkinRenderer 의 표본 표 길이와 같다)
 const SKIN_SHADOW_SAMPLE_COUNT_MAXIMUM: i32 = 24;
 
+/// 블룸 반복 수 상한의 가장 큰 값. (0 은 제한 없음, ToonPostProcess::set_bloom_maximum_iteration_count 와 같은 범위)
+const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
+
 /// 툰 기능 비트의 상한. (원본 Number.MAX_SAFE_INTEGER, JSON 으로 두 엔진이 같은 값을 주고받는다)
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 35;
+const QUALITY_ITEM_COUNT: usize = 37;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -156,7 +159,7 @@ impl QualityLevel {
 ///
 /// assert_eq!(QualityItem::ScreenMsaaSampleCount.as_str(), "screenMsaaSampleCount");
 /// assert_eq!(QualityItem::from_name("renderScale"), Some(QualityItem::RenderScale));
-/// assert_eq!(QualityItem::ALL.len(), 32);
+/// assert_eq!(QualityItem::ALL.len(), 34);
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -195,6 +198,10 @@ pub enum QualityItem {
 	CapsuleAmbientOcclusion,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision,
+	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일, 유니티 URP Bloom 의 Downscale)
+	BloomResolutionScale,
+	/// 블룸 반복 수 상한. (정수, 0 ~ 16, 0 이면 제한 없음, 유니티 URP Bloom 의 Max Iterations)
+	BloomMaximumIterationCount,
 	/// 툰 후처리 장면 판을 실수 판(HDR)으로 지을지. (참, 거짓)
 	Hdr,
 	/// 화면 바깥선 선의 판 몫. (수, 0.25 ~ 1)
@@ -253,6 +260,8 @@ impl QualityItem {
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
 		QualityItem::BloomHighPrecision,
+		QualityItem::BloomResolutionScale,
+		QualityItem::BloomMaximumIterationCount,
 		QualityItem::Hdr,
 		QualityItem::OutlineResolutionScale,
 		QualityItem::ParticleCountRatio,
@@ -331,6 +340,12 @@ impl QualityItem {
 			}
 			QualityItem::BloomHighPrecision => {
 				"bloomHighPrecision"
+			}
+			QualityItem::BloomResolutionScale => {
+				"bloomResolutionScale"
+			}
+			QualityItem::BloomMaximumIterationCount => {
+				"bloomMaximumIterationCount"
 			}
 			QualityItem::Hdr => {
 				"hdr"
@@ -450,6 +465,12 @@ impl QualityItem {
 			}
 			"bloomHighPrecision" => {
 				Some(QualityItem::BloomHighPrecision)
+			}
+			"bloomResolutionScale" => {
+				Some(QualityItem::BloomResolutionScale)
+			}
+			"bloomMaximumIterationCount" => {
+				Some(QualityItem::BloomMaximumIterationCount)
 			}
 			"hdr" => {
 				Some(QualityItem::Hdr)
@@ -682,6 +703,10 @@ pub enum QualityValue {
 	CapsuleAmbientOcclusion(bool),
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision(bool),
+	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1)
+	BloomResolutionScale(f64),
+	/// 블룸 반복 수 상한. (정수, 0 ~ 16, 0 이면 제한 없음)
+	BloomMaximumIterationCount(i32),
 	/// 툰 후처리 장면 판을 실수 판(HDR)으로 지을지. (참, 거짓)
 	Hdr(bool),
 	/// 화면 바깥선 선의 판 몫. (수, 0.25 ~ 1)
@@ -788,6 +813,12 @@ impl QualityValue {
 			QualityValue::BloomHighPrecision(_) => {
 				QualityItem::BloomHighPrecision
 			}
+			QualityValue::BloomResolutionScale(_) => {
+				QualityItem::BloomResolutionScale
+			}
+			QualityValue::BloomMaximumIterationCount(_) => {
+				QualityItem::BloomMaximumIterationCount
+			}
 			QualityValue::Hdr(_) => {
 				QualityItem::Hdr
 			}
@@ -886,6 +917,10 @@ pub struct QualityValues {
 	pub capsule_ambient_occlusion: bool,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	pub bloom_high_precision: bool,
+	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일)
+	pub bloom_resolution_scale: f64,
+	/// 블룸 반복 수 상한. (정수, 0 ~ 16, 0 이면 제한 없음)
+	pub bloom_maximum_iteration_count: i32,
 	/// 툰 후처리 장면 판을 실수 판(HDR)으로 지을지. (참, 거짓)
 	pub hdr: bool,
 	/// 화면 바깥선 선의 판 몫. (수, 0.25 ~ 1)
@@ -974,6 +1009,8 @@ impl QualityValues {
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
 				bloom_high_precision: false,
+				bloom_resolution_scale: 0.5,
+				bloom_maximum_iteration_count: 0,
 				hdr: true,
 				outline_resolution_scale: 0.5,
 				particle_count_ratio: 0.5,
@@ -1013,6 +1050,8 @@ impl QualityValues {
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
 				bloom_high_precision: false,
+				bloom_resolution_scale: 0.5,
+				bloom_maximum_iteration_count: 0,
 				hdr: true,
 				outline_resolution_scale: 1.0,
 				particle_count_ratio: 1.0,
@@ -1024,7 +1063,7 @@ impl QualityValues {
 				screen_space_reflection_resolution_scale: 0.5,
 				screen_space_reflection_step_count: 48,
 				glare_streak_count: 4,
-				glare_pass_count: 2,
+				glare_pass_count: 3,
 				view_normal_target: false,
 				front_hair_shadow_path: FrontHairShadowPath::Mesh,
 				shadow_penetration: true,
@@ -1052,6 +1091,8 @@ impl QualityValues {
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
 				bloom_high_precision: true,
+				bloom_resolution_scale: 0.5,
+				bloom_maximum_iteration_count: 0,
 				hdr: true,
 				outline_resolution_scale: 1.0,
 				particle_count_ratio: 1.0,
@@ -1091,6 +1132,8 @@ impl QualityValues {
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
 				bloom_high_precision: true,
+				bloom_resolution_scale: 0.5,
+				bloom_maximum_iteration_count: 0,
 				hdr: true,
 				outline_resolution_scale: 1.0,
 				particle_count_ratio: 1.0,
@@ -1175,6 +1218,12 @@ impl QualityValues {
 			}
 			QualityItem::BloomHighPrecision => {
 				QualityValue::BloomHighPrecision(self.bloom_high_precision)
+			}
+			QualityItem::BloomResolutionScale => {
+				QualityValue::BloomResolutionScale(self.bloom_resolution_scale)
+			}
+			QualityItem::BloomMaximumIterationCount => {
+				QualityValue::BloomMaximumIterationCount(self.bloom_maximum_iteration_count)
 			}
 			QualityItem::Hdr => {
 				QualityValue::Hdr(self.hdr)
@@ -1291,6 +1340,12 @@ impl QualityValues {
 			}
 			QualityValue::BloomHighPrecision(value) => {
 				self.bloom_high_precision = value;
+			}
+			QualityValue::BloomResolutionScale(value) => {
+				self.bloom_resolution_scale = value;
+			}
+			QualityValue::BloomMaximumIterationCount(value) => {
+				self.bloom_maximum_iteration_count = value;
 			}
 			QualityValue::Hdr(value) => {
 				self.hdr = value;
@@ -2152,6 +2207,15 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::BloomHighPrecision(value) => {
 			Some(QualityValue::BloomHighPrecision(value))
 		}
+		QualityValue::BloomResolutionScale(value) => {
+			if !value.is_finite() {
+				return None;
+			}
+			Some(QualityValue::BloomResolutionScale(value.clamp(0.25, 1.0)))
+		}
+		QualityValue::BloomMaximumIterationCount(value) => {
+			Some(QualityValue::BloomMaximumIterationCount(value.clamp(0, BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT)))
+		}
 		QualityValue::Hdr(value) => {
 			Some(QualityValue::Hdr(value))
 		}
@@ -2348,6 +2412,13 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::BloomHighPrecision => {
 			Some(QualityValue::BloomHighPrecision(json_value.as_bool()?))
 		}
+		QualityItem::BloomResolutionScale => {
+			read_quality_value(QualityValue::BloomResolutionScale(json_value.as_f64()?))
+		}
+		QualityItem::BloomMaximumIterationCount => {
+			let number = read_json_finite_number(json_value)?.floor();
+			Some(QualityValue::BloomMaximumIterationCount(number.clamp(0 as f64, BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT as f64) as i32))
+		}
 		QualityItem::Hdr => {
 			Some(QualityValue::Hdr(json_value.as_bool()?))
 		}
@@ -2510,6 +2581,12 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 			serde_json::Value::from(value)
 		}
 		QualityValue::BloomHighPrecision(value) => {
+			serde_json::Value::from(value)
+		}
+		QualityValue::BloomResolutionScale(value) => {
+			write_json_number(value)
+		}
+		QualityValue::BloomMaximumIterationCount(value) => {
 			serde_json::Value::from(value)
 		}
 		QualityValue::Hdr(value) => {

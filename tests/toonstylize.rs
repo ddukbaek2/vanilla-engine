@@ -288,7 +288,7 @@ fn main() {
 		let shift = if (index / 2) % 2 == 0 { 0 } else { 255 };
 		shift_data[index * 4..index * 4 + 4].copy_from_slice(&[shift, shift, shift, 255]);
 	}
-	let shift_texture = renderer.create_texture(gl, 16, 1, &shift_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false }).expect("이동 텍스처");
+	let shift_texture = renderer.create_texture(gl, 16, 1, &shift_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0 }).expect("이동 텍스처");
 	// 새 꼴을 주지 않은 그림의 재료. (노멀 맵, 마스크, 매트캡, 상자 투영)
 	let mut normal_data = vec![0u8; 4 * 4 * 4];
 	for index in 0..16 {
@@ -301,7 +301,7 @@ fn main() {
 		let red = if (index / 4) % 2 == 0 { 255 } else { 0 };
 		mask_data[index * 4..index * 4 + 4].copy_from_slice(&[red, 255, 255, 0]);
 	}
-	let mask_texture = renderer.create_texture(gl, 4, 4, &mask_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false }).expect("마스크");
+	let mask_texture = renderer.create_texture(gl, 4, 4, &mask_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0 }).expect("마스크");
 	let matcap_texture = renderer.create_texture(gl, 2, 2, &[60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255], ToonTextureOptions { is_mipmapped: false, is_repeated: false, ..ToonTextureOptions::default() }).expect("매트캡");
 	let checker_texture = renderer.create_texture(gl, 2, 2, &[240, 240, 240, 255, 40, 40, 40, 255, 40, 40, 40, 255, 240, 240, 240, 255], ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, ..ToonTextureOptions::default() }).expect("체커");
 	let sphere_view = Matrix4::create_look_at(Vector3::create(0.0, 0.8, 4.4), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));

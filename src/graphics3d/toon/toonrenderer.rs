@@ -2167,7 +2167,9 @@ impl ToonInstanceBuffer {
 }
 
 //==============================================================================
-/// 텍스처를 지을 때의 꼴. (밉맵, 되풀이, 고르게 읽기)
+/// 텍스처를 지을 때의 꼴. (밉맵, 되풀이, 고르게 읽기, 이방성)
+/// - 이방성(anisotropy)은 이 텍스처의 이방성이다. (2 ~ 16, 기본 0 걸지 않음, 밉맵을 짓고 고르게 읽는 텍스처만, 바닥과 길처럼 비스듬히 보는 텍스처에 준다)
+///   기기 한도로 자르고, 품질 항목 TextureAnisotropy 가 0(텍스처마다)이면 이 값을, 1(끔)이나 2 ~ 16 이면 품질 값을 쓴다.
 ///
 /// # 예제
 /// 2x2 매트캡을 밉맵 없이 가장자리 붙임으로 짓기
@@ -2178,6 +2180,16 @@ impl ToonInstanceBuffer {
 /// fn create_matcap_texture(gl: &vanilla::GlContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
 /// 	let pixels = [60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255];
 /// 	renderer.create_texture(gl, 2, 2, &pixels, ToonTextureOptions { is_mipmapped: false, is_repeated: false, ..ToonTextureOptions::default() })
+/// }
+/// ```
+///
+/// 바닥 텍스처에 이방성 8 주기
+/// ```rust,no_run
+/// use vanilla::core::graphic::GlTexture;
+/// use vanilla::{ToonRenderer, ToonTextureOptions};
+///
+/// fn create_floor_texture(gl: &vanilla::GlContext, renderer: &ToonRenderer, pixels: &[u8]) -> Result<GlTexture, String> {
+/// 	renderer.create_texture(gl, 256, 256, pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() })
 /// }
 /// ```
 //==============================================================================
@@ -2191,6 +2203,8 @@ pub struct ToonTextureOptions {
 	pub is_filtered: bool,
 	/// 색인지. (기본 true 면 색, false 면 노멀이나 마스크 같은 자료, 선형 색 공간에서만 가른다: 색은 SRGB8_ALPHA8, 자료는 RGBA8, 감마 색 공간은 늘 RGBA)
 	pub is_color_data: bool,
+	/// 이 텍스처의 이방성. (기본 0 걸지 않음, 2 ~ 16 이 흔하다, 1 이하는 걸지 않음, 기기 한도로 자른다, 원본 options.anisotropy)
+	pub anisotropy: i32,
 }
 
 impl Default for ToonTextureOptions {
@@ -2198,7 +2212,7 @@ impl Default for ToonTextureOptions {
 	/// 기본값. (원본의 기본 꼴과 같다)
 	//==============================================================================
 	fn default() -> Self {
-		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true }
+		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true, anisotropy: 0 }
 	}
 }
 
@@ -3949,7 +3963,7 @@ fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker
 	if !options.is_mipmapped {
 		return;
 	}
-	let requested_anisotropy = if options.is_filtered { 0.0 } else { -1.0 };
+	let requested_anisotropy = crate::graphics3d::texturequality::read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
 	let level_count = read_texture_level_count(width, height);
 	let texture_quality = read_texture_quality();
 	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);

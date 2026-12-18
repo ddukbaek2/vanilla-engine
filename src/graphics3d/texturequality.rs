@@ -10,6 +10,20 @@ use crate::core::graphic::GlTexture;
 use std::cell::{Cell, RefCell};
 
 //==============================================================================
+/// 텍스처 짓기 옵션의 이방성을 텍스처마다 준 이방성으로 읽기. (원본 readRequestedTextureAnisotropy, 가까운 화소 거르기면 -1, 1 이하면 0 = 걸지 않음, 아니면 그 값)
+/// - 기기 한도로 자르는 것은 걸 때 한다. (apply_bound_texture_quality) 품질 항목 TextureAnisotropy 가 0(텍스처마다)이면 이 값을 쓰고, 1 이나 2 ~ 16 이면 품질이 이긴다.
+//==============================================================================
+pub(crate) fn read_requested_texture_anisotropy(is_filtered: bool, anisotropy: i32) -> f64 {
+	if !is_filtered {
+		return -1.0;
+	}
+	if anisotropy <= 1 {
+		return 0.0;
+	}
+	anisotropy as f64
+}
+
+//==============================================================================
 /// 텍스처에 걸 이방성 반환. (원본 readTextureAnisotropy)
 /// - requested_anisotropy 가 음수면 이방성을 쓰지 않는 텍스처(가까운 화소 거르기 같은 것)라 강제도 하지 않고 0 을 돌려준다.
 /// - 0 이면 걸지 않고, 1 이면 끈다.
@@ -183,6 +197,7 @@ mod tests {
 		assert_eq!(read_texture_anisotropy(0.0, 8), 8.0);
 		assert_eq!(read_texture_anisotropy(0.0, 0), 0.0);
 		assert_eq!(read_texture_anisotropy(-1.0, 8), 0.0);
+		assert_eq!((read_requested_texture_anisotropy(true, 8), read_requested_texture_anisotropy(true, 1), read_requested_texture_anisotropy(true, 0), read_requested_texture_anisotropy(false, 8)), (8.0, 0.0, 0.0, -1.0));
 		assert_eq!(read_texture_level_count(1024, 512), 11);
 		assert_eq!(read_texture_level_count(1, 1), 1);
 		assert_eq!(read_texture_level_count(16, 16), 5);

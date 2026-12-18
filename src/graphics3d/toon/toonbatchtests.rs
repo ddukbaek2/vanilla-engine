@@ -1214,3 +1214,46 @@ fn texture_quality_follows_engine_quality_settings() {
 	}
 	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
 }
+
+//==============================================================================
+/// 툰 텍스처마다 이방성. (원본 tests/graphics3d/toonpostprocessqualitychrome.test.mjs 의 이방성 검사와 같은 차례)
+/// 품질 TextureAnisotropy 가 0(텍스처마다)이면 ToonTextureOptions.anisotropy 를 걸고, 가까운 화소 거르기와 1 이하는 걸지 않으며, 품질이 2 ~ 16 이면 품질이 이긴다.
+//==============================================================================
+#[test]
+fn toon_texture_anisotropy_option() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::QualityValue;
+	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
+	use glow::HasContext;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	if !gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic")) {
+		println!("(이방성 확장이 없어 건너뜀)");
+		return;
+	}
+	let engine = Engine::new(EngineConfiguration::new());
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(0));
+	let maximum_anisotropy = unsafe { glow_context.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) };
+	let read_anisotropy = |texture| unsafe {
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		let anisotropy = glow_context.get_tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		anisotropy
+	};
+	let renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let pixels = [0u8; 16 * 16 * 4];
+	let floor_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() }).expect("바닥 텍스처");
+	let plain_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 1, ..ToonTextureOptions::default() }).expect("보통 텍스처");
+	let nearest_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, is_filtered: false, ..ToonTextureOptions::default() }).expect("가까운 화소 텍스처");
+	assert_eq!((read_anisotropy(floor_texture), read_anisotropy(plain_texture), read_anisotropy(nearest_texture)), (8.0f32.min(maximum_anisotropy), 1.0, 1.0));
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(2));
+	let forced_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() }).expect("품질이 이기는 텍스처");
+	assert_eq!(read_anisotropy(forced_texture), 2.0);
+	for texture in [floor_texture, plain_texture, nearest_texture, forced_texture] {
+		renderer.delete_texture(gl, texture);
+	}
+	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+}

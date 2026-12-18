@@ -3,6 +3,8 @@
 //! - 밝은 영역 추출 → 하프 해상도 가우시안 블러 핑퐁. render() 결과 텍스처를 최종 합성 패스에서 가산하는 방식으로 쓴다.
 //! - 셰이더와 패스 순서, 기본값(임계 0.5 ~ 0.95, 반복 2)은 원본과 같다.
 //! - 주고받는 판은 기본 RGBA8 이라 1 을 넘는 밝은 값이 잘린다. set_use_float_color(true) 면 RGBA16F 로 지어 HDR 값을 그대로 흐린다.
+//! - 시작 해상도: set_resolution_scale(배율) 로 주고받는 판을 씬 x 배율로 짓는다. (0.25 ~ 1, 기본 0.5 반 해상도, 유니티 URP Bloom 의 Downscale)
+//!   반보다 작으면 밝은 영역 추출이 판 화소 하나가 덮는 씬 화소 묶음을 네 번 읽어 고르게 줄인다. (기본 0.5 는 지금까지와 같은 프로그램과 판 크기)
 //! - GL 을 쓰는 함수는 gl 을 받고, 생성과 크기 변경은 GL 객체를 못 만들면 오류(Result)를 돌려준다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
@@ -29,6 +31,32 @@ void main() {
 	float extractFactor = smoothstep(thresholdRange.x, thresholdRange.y, brightness);
 	outputColor = vec4(sceneColor * extractFactor, 1.0);
 }";
+
+/// 넓게 읽는 밝은 영역 추출 패스. (시작 해상도가 반보다 작을 때, 판 화소 하나가 덮는 씬 화소 묶음을 쌍선형 네 번으로 고르게 읽어 평균한 뒤 문턱을 건다)
+/// - 한 번 읽기는 쌍선형이라 씬 2 x 2 만 덮어, 1/4 해상도면 4 x 4 묶음 가운데 넷만 읽혀 작은 빛점이 깜빡인다. 네 귀를 sceneTexelOffset 만큼 벌려 읽어 묶음 전체를 덮는다.
+const WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sceneTexture;
+uniform vec2 thresholdRange;
+uniform vec2 sceneTexelOffset;
+out vec4 outputColor;
+vec3 readScene(vec2 offset) {
+	return texture(sceneTexture, fragmentTextureCoordinate + sceneTexelOffset * offset).rgb;
+}
+void main() {
+	vec3 sceneColor = (readScene(vec2(-1.0, -1.0)) + readScene(vec2(1.0, -1.0)) + readScene(vec2(-1.0, 1.0)) + readScene(vec2(1.0, 1.0))) * 0.25;
+	float brightness = max(max(sceneColor.r, sceneColor.g), sceneColor.b);
+	float extractFactor = smoothstep(thresholdRange.x, thresholdRange.y, brightness);
+	outputColor = vec4(sceneColor * extractFactor, 1.0);
+}";
+
+/// 시작 해상도 배율의 가장 작은 값. (유니티 URP Bloom 의 Downscale 사분의 일)
+const BLOOM_RESOLUTION_SCALE_MINIMUM: f64 = 0.25;
+/// 시작 해상도 배율의 가장 큰 값. (씬 판 그대로)
+const BLOOM_RESOLUTION_SCALE_MAXIMUM: f64 = 1.0;
+/// 시작 해상도 배율의 기본값. (반 해상도)
+const BLOOM_RESOLUTION_SCALE_DEFAULT: f64 = 0.5;
 
 /// 9탭 가우시안 블러 패스. (가로/세로 분리)
 const BLUR_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
@@ -82,6 +110,13 @@ pub struct BloomEffect {
 	threshold_start: f64,
 	threshold_end: f64,
 	iteration_count: u32,
+	/// 주고받는 판의 씬에 대한 배율. (0.25 ~ 1, 기본 0.5)
+	resolution_scale: f64,
+	/// resize 로 받은 씬 크기. (0 이면 아직 받지 않음)
+	scene_width: i32,
+	scene_height: i32,
+	/// 넓게 읽는 밝은 영역 추출 패스. (배율을 반보다 작게 처음 줄 때 짓는다, render 가 &self 라 그리기 앞에 짓는다)
+	wide_bright_pass: Option<FullscreenPass>,
 }
 
 impl BloomEffect {
@@ -123,26 +158,86 @@ impl BloomEffect {
 			threshold_start: 0.5,
 			threshold_end: 0.95,
 			iteration_count: 2,
+			resolution_scale: BLOOM_RESOLUTION_SCALE_DEFAULT,
+			scene_width: 0,
+			scene_height: 0,
+			wide_bright_pass: None,
 		})
 	}
 
 	//==============================================================================
-	/// 크기 변경. (씬 해상도 기준, 내부는 하프 해상도)
+	/// 크기 변경. (씬 해상도 기준, 내부는 씬 x 시작 해상도 배율, 기본 하프 해상도)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `scene_width`: 씬 가로 크기. (픽셀, 판은 그 절반, 최소 1)
-	/// - `scene_height`: 씬 세로 크기. (픽셀, 판은 그 절반, 최소 1)
+	/// - `scene_width`: 씬 가로 크기. (픽셀, 판은 그 x 배율을 내림하고 최소 1)
+	/// - `scene_height`: 씬 세로 크기. (픽셀, 판은 그 x 배율을 내림하고 최소 1)
 	///
 	/// # 돌려줌
 	/// 판을 맞췄으면 Ok. 다시 짓다 GL 객체를 못 만들면 Err(GL 의 오류 글).
 	//==============================================================================
 	pub fn resize(&mut self, gl: &GlContext, scene_width: i32, scene_height: i32) -> Result<(), String> {
-		let half_width = (scene_width >> 1).max(1);
-		let half_height = (scene_height >> 1).max(1);
-		self.ping_render_target.resize(gl, half_width, half_height)?;
-		self.pong_render_target.resize(gl, half_width, half_height)?;
+		self.scene_width = scene_width;
+		self.scene_height = scene_height;
+		let target_width = ((scene_width as f64 * self.resolution_scale).floor() as i32).max(1);
+		let target_height = ((scene_height as f64 * self.resolution_scale).floor() as i32).max(1);
+		self.ping_render_target.resize(gl, target_width, target_height)?;
+		self.pong_render_target.resize(gl, target_width, target_height)?;
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 시작 해상도 배율 설정. (주고받는 판 = 씬 x 배율, 0.25 ~ 1, 기본 0.5, 유니티 URP Bloom 의 Downscale 반과 사분의 일)
+	/// - 판 화소가 1/4 로 줄어 추출과 흐림 값이 준다. 흐림 걸음은 판 화소라 같은 반복 수면 화면에 견준 번짐이 넓어진다.
+	/// - 받은 씬 크기가 있으면 판을 바로 다시 짓는다. 반보다 작게 처음 주면 넓게 읽는 추출 패스를 여기서 짓는다. (render 가 &self 라서)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution_scale`: 씬에 대한 배율. (0.25 ~ 1, 수가 아니면 무시)
+	///
+	/// # 돌려줌
+	/// 맞췄으면 Ok. 패스나 판을 못 지으면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 가벼운 기기에서 사분의 일 해상도로 시작하기
+	/// ```rust,no_run
+	/// use vanilla::BloomEffect;
+	///
+	/// fn create_quarter_bloom(gl: &vanilla::GlContext) -> Result<BloomEffect, String> {
+	/// 	let mut bloom_effect = BloomEffect::new(gl)?;
+	/// 	bloom_effect.resize(gl, 1280, 720)?;
+	/// 	bloom_effect.set_resolution_scale(gl, 0.25)?;
+	/// 	assert_eq!(bloom_effect.get_ping_render_target().get_width(), 320);
+	/// 	Ok(bloom_effect)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_resolution_scale(&mut self, gl: &GlContext, resolution_scale: f64) -> Result<(), String> {
+		if !resolution_scale.is_finite() {
+			return Ok(());
+		}
+		let safe_resolution_scale = resolution_scale.clamp(BLOOM_RESOLUTION_SCALE_MINIMUM, BLOOM_RESOLUTION_SCALE_MAXIMUM);
+		if safe_resolution_scale == self.resolution_scale {
+			return Ok(());
+		}
+		if safe_resolution_scale < BLOOM_RESOLUTION_SCALE_DEFAULT && self.wide_bright_pass.is_none() {
+			self.wide_bright_pass = Some(FullscreenPass::new(gl, WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE)?);
+		}
+		self.resolution_scale = safe_resolution_scale;
+		if self.scene_width > 0 && self.scene_height > 0 {
+			self.resize(gl, self.scene_width, self.scene_height)?;
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 시작 해상도 배율 반환.
+	///
+	/// # 돌려줌
+	/// 씬에 대한 배율. (0.25 ~ 1)
+	//==============================================================================
+	pub fn get_resolution_scale(&self) -> f64 {
+		self.resolution_scale
 	}
 
 	//==============================================================================
@@ -167,13 +262,33 @@ impl BloomEffect {
 		unsafe {
 			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
 		}
-		let bright_pass = &self.bright_pass;
+		let resolution_scale = self.resolution_scale;
+		let wide_bright_pass = if resolution_scale < BLOOM_RESOLUTION_SCALE_DEFAULT && self.scene_width > 0 && self.scene_height > 0 {
+			self.wide_bright_pass.as_ref()
+		}
+		else {
+			None
+		};
+		let bright_pass = match wide_bright_pass {
+			Some(wide_bright_pass) => {
+				wide_bright_pass
+			}
+			None => {
+				&self.bright_pass
+			}
+		};
 		bright_pass.use_program(gl);
 		let bright_scene_texture_location = bright_pass.get_uniform_location(gl, "sceneTexture");
 		let bright_threshold_range_location = bright_pass.get_uniform_location(gl, "thresholdRange");
 		unsafe {
 			gl.uniform_1_i32(bright_scene_texture_location.as_ref(), 0);
 			gl.uniform_2_f64(bright_threshold_range_location.as_ref(), self.threshold_start, self.threshold_end);
+			if wide_bright_pass.is_some() {
+				// 판 화소 하나가 덮는 씬 화소 묶음(한 변 1 / 배율)의 네 귀 쪽을 쌍선형으로 읽는다. (묶음 4 면 1 씬 화소, 2 면 0.5 씬 화소 벌림)
+				let offset_texel_count = 0.25 / resolution_scale;
+				let scene_texel_offset_location = bright_pass.get_uniform_location(gl, "sceneTexelOffset");
+				gl.uniform_2_f64(scene_texel_offset_location.as_ref(), offset_texel_count / self.scene_width as f64, offset_texel_count / self.scene_height as f64);
+			}
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, scene_color_texture);
 		}
 		bright_pass.draw(gl);
@@ -315,6 +430,9 @@ impl BloomEffect {
 		self.pong_render_target.destroy(gl);
 		self.bright_pass.destroy(gl);
 		self.blur_pass.destroy(gl);
+		if let Some(wide_bright_pass) = self.wide_bright_pass.take() {
+			wide_bright_pass.destroy(gl);
+		}
 	}
 
 	//==============================================================================
@@ -434,5 +552,35 @@ mod tests {
 		assert!(cleared_list.iter().all(|cleared| *cleared == (glow::COLOR, 0, [0.0; 4])));
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
 		bloom_effect.destroy(GlContext::from_context(&gl));
+	}
+
+	//==============================================================================
+	/// 시작 해상도 배율. (판 크기는 씬 x 배율의 내림, 반보다 작으면 넓은 추출 패스를 짓고 지울 때 같이 지운다, 셰이더는 원본과 글자까지 같다(끝 줄바꿈 빼고), 가짜 GL)
+	//==============================================================================
+	#[test]
+	fn resolution_scale_resizes_targets_and_builds_wide_bright_pass() {
+		let gl = fake_gl::create_context();
+		let mut bloom_effect = BloomEffect::new(GlContext::from_context(&gl)).expect("bloom effect");
+		bloom_effect.resize(GlContext::from_context(&gl), 64, 32).expect("resize");
+		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (32, 16));
+		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
+		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), 0.1).expect("quarter");
+		assert_eq!(bloom_effect.get_resolution_scale(), 0.25);
+		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (16, 8));
+		assert_eq!(read_live_counts(), [2, 2, 3, 3]);
+		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), f64::NAN).expect("not a number");
+		assert_eq!(bloom_effect.get_resolution_scale(), 0.25);
+		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), 0.5).expect("half");
+		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (32, 16));
+		bloom_effect.destroy(GlContext::from_context(&gl));
+		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
+		let original_path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		let Ok(original_source) = std::fs::read_to_string(format!("{}/src/graphics3d/bloomeffect.js", original_path)) else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		let start = original_source.find("const WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE = `").expect("원본 넓은 추출") + "const WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE = `".len();
+		let end = start + original_source[start..].find("`;").expect("원본 넓은 추출 끝");
+		assert_eq!(WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE, original_source[start..end].trim_end(), "넓은 추출 셰이더가 원본과 다름");
 	}
 }
