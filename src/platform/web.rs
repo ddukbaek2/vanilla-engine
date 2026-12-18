@@ -784,8 +784,9 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 
 //==============================================================================
 /// 주소에서 바이트와 응답의 content-type 받기. (is_no_cache 면 원본 TextAsset 처럼 fetch 에 cache: "no-cache" 를 붙인다, 머리가 없으면 content-type 은 None)
+/// - 웹에서 바이트를 통째로 받는 곳(애셋, BuildInfo 의 version.json)은 모두 이것을 쓴다. 성공 판정은 is_fetch_response_success 하나다.
 //==============================================================================
-async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>, Option<String>), String> {
+pub(crate) async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>, Option<String>), String> {
 	let window = web_sys::window().ok_or_else(|| String::from("window 없음"))?;
 	let response_promise = if is_no_cache {
 		let request_init = js_sys::Object::new();
