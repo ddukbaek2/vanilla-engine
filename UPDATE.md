@@ -6,14 +6,18 @@
 
 - 엔진 이름 표기를 저장소, 크레이트 이름과 같은 vanilla-engine 으로 맞췄다(README, 가이드, 구조 문서, 크레이트 설명). EngineConfiguration.title 의 기본값(데스크탑 창 제목)이 "바닐라엔진" 에서 "vanilla-engine" 으로 바뀌었다. 웹은 전처럼 기본값이면 문서 제목을 건드리지 않는다.
 - 데스크탑: 엔진 설정 is_window_size_physical(기본 false)을 더했다. 켜면 window_size 를 set_window_size, read_monitor_size 와 같은 물리 픽셀로 읽어 창을 처음부터 그 크기로 짓는다(저장해 둔 해상도로 다시 열 때 기본 크기로 지었다가 바꾸지 않아도 된다). 끄면 전처럼 논리 크기다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기다.
+- ImageAsset 에 is_image_ready(), wait_for_image_ready()(ImageReadyFuture, Future<Output = Result<Rc<Image>, String>>, spawn_task 안에서 await), add_image_ready_handler(&engine, ImageReadyHandler)(Box<dyn FnOnce(Option<Rc<Image>>)>)를 더했다. 이미 끝났으면 바로 끝나고, 읽기 실패, unload, 다시 읽기, 요청 전 기다리기는 실패로 끝난다(원본과 같음). 데스크톱은 읽기가 곧 풀기라 같은 API 로 같게 동작한다.
+- 세이브 슬롯(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)을 experimental 에서 misc 로 옮겨 vanilla:: 에서 바로 낸다. 이름, 동작, 기록 꼴은 그대로다.
 
 ## 고친 것
 
 - 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
+- 데스크톱: 보이지 않는 창(찍기 모드의 숨긴 창)에 set_pointer_locked(true) 가 잠금을 걸려던 것을 고쳤다. 보이고 포커스가 있는 창만 잠그고, 그 전에는 is_pointer_locked() 가 false 이며, 창이 보이면 그때의 요청대로 다시 건다.
 
 ## 옮기는 법
 
 - 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸을 더하거나 `..Default::default()` 로 나머지를 채운다.
+- 옮기는 법: vanilla::experimental::savegame::X 는 0.4.3 한 판 동안 #[deprecated] 다시 내보내기로 남고 다음 판에 빠진다. use vanilla::{SaveGameManager, SaveSlotOptions} 처럼 바꾼다(rustc 는 이 다시 내보내기에 경고를 내지 않으니 이 줄을 보고 옮긴다).
 
 # 0.4.2 (2026-12-09)
 
