@@ -3839,11 +3839,24 @@ fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8],
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 		// 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (감마 색 공간은 지금까지처럼 RGBA)
-		let mut internal_format = glow::RGBA;
-		if color_space == ColorSpace::Linear {
-			internal_format = if options.is_color_data { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
-		}
+		let internal_format = read_texture_internal_format(options, color_space);
 		gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels[..byte_count])));
+		apply_texture_parameters(gl, options);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		Ok(texture)
+	}
+}
+
+//==============================================================================
+/// 묶인 텍스처에 밉맵과 거르기, 감싸기 걸기. (upload_texture 와 ToonTextureFuture 가 다 올린 뒤 부른다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
+/// - `options`: 밉맵, 되풀이, 고르게 읽기.
+//==============================================================================
+unsafe fn apply_texture_parameters(gl: &crate::GlContext, options: ToonTextureOptions) {
+	unsafe {
 		let wrap = if options.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
 		let magnify_filter = if options.is_filtered { glow::LINEAR } else { glow::NEAREST };
 		let mut minify_filter = magnify_filter;
@@ -3855,9 +3868,340 @@ fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8],
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
+	}
+}
+
+//==============================================================================
+/// 텍스처 내부 형식 고르기. (선형 색 공간의 색 텍스처는 SRGB8_ALPHA8, 선형의 자료는 RGBA8, 감마는 RGBA, upload_texture 와 같다)
+//==============================================================================
+fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorSpace) -> u32 {
+	if color_space == ColorSpace::Linear {
+		return if options.is_color_data { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
+	}
+	glow::RGBA
+}
+
+/// create_texture_async 가 한 프레임에 올리는 바이트의 기본값. (넘는 그림은 줄 띠로 나눠 프레임마다 올린다, 4 MiB 는 1024 x 1024 RGBA 한 장, 원본과 같다)
+pub const TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+
+//==============================================================================
+/// 풀린 텍스처 그림. (데스크탑은 곧은 알파 RGBA 픽셀, 웹은 브라우저가 푼 ImageBitmap)
+//==============================================================================
+enum ToonTextureSource {
+	#[cfg(not(target_arch = "wasm32"))]
+	Pixels(Vec<u8>),
+	#[cfg(target_arch = "wasm32")]
+	Bitmap(web_sys::ImageBitmap),
+}
+
+//==============================================================================
+/// 올리는 중인 텍스처. (줄 띠로 나눠 올릴 때 다음 줄을 기억한다)
+//==============================================================================
+struct ToonTextureUpload {
+	width: u32,
+	height: u32,
+	source: ToonTextureSource,
+	/// 지어 둔 텍스처. (나눠 올리는 첫 띠에서 짓는다)
+	texture: Option<GlTexture>,
+	/// 다음에 올릴 줄.
+	next_row: u32,
+}
+
+//==============================================================================
+/// 맡긴 그림 풀기. (데스크탑은 그림 풀기 일꾼 스레드, 웹은 createImageBitmap 의 프로미스)
+//==============================================================================
+enum ToonTextureDecode {
+	#[cfg(not(target_arch = "wasm32"))]
+	Worker(crate::core::imagedecodepool::ImageDecodeJob),
+	#[cfg(target_arch = "wasm32")]
+	Browser(std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>),
+}
+
+//==============================================================================
+/// 비동기로 짓는 텍스처를 기다리는 퓨처. (ToonRenderer::create_texture_async 가 돌려준다, 원본 createTextureAsync 의 프로미스)
+/// - 엔진 작업 안에서 await 한다. 그림 풀기가 끝날 때까지와 나눠 올리는 띠 사이에는 스스로 깨워 다음 프레임에 다시 본다.
+/// - GL 은 텍스처를 지을 때 받은 컨텍스트를 약한 참조로 들고 프레임마다 다시 잡는다. (그사이 그래픽이 사라지면 실패로 끝난다)
+/// - 다 끝나기 전에 놓으면 나눠 올리던 텍스처는 지운다.
+///
+/// # 예제
+/// 엔진 작업 안에서 그림 파일을 뒤에서 풀어 텍스처로 짓기
+/// ```rust,no_run
+/// use vanilla::core::graphic::GlTexture;
+/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+///
+/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+/// 	let bytes = engine_context.with(|engine| engine.request_asset_bytes("examples/assets/atlas/icons.png")).await?;
+/// 	let texture_future = engine_context.with_graphic(|_, graphic| renderer.create_texture_async(graphic.get_gl(), bytes.to_vec(), ToonTextureOptions::default()));
+/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+/// }
+/// ```
+//==============================================================================
+pub struct ToonTextureFuture {
+	/// 텍스처를 지을 GL 컨텍스트. (Graphic 이 지은 것의 약한 참조)
+	gl_owner: Option<std::rc::Weak<glow::Context>>,
+	options: ToonTextureOptions,
+	color_space: ColorSpace,
+	upload_bytes_per_frame: usize,
+	decode: Option<ToonTextureDecode>,
+	upload: Option<ToonTextureUpload>,
+	/// 이미 정해진 결과. (그 자리에서 끝난 것)
+	result: Option<Result<GlTexture, String>>,
+}
+
+impl ToonTextureFuture {
+	//==============================================================================
+	/// 한 프레임에 올릴 바이트 정하기. (원본 createTextureAsync 의 uploadBytesPerFrame, 기다리기 전에 부른다)
+	///
+	/// # 인자
+	/// - `upload_bytes_per_frame`: 한 프레임에 올릴 바이트. (기본 TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME, 0 이나 usize::MAX 면 나누지 않는다)
+	///
+	/// # 돌려줌
+	/// 바꾼 퓨처.
+	///
+	/// # 예제
+	/// 256 KiB 씩 나눠 올리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, ToonRenderer, ToonTextureFuture, ToonTextureOptions};
+	///
+	/// fn start_upload(gl: &GlContext, renderer: &ToonRenderer, bytes: Vec<u8>) -> ToonTextureFuture {
+	/// 	renderer.create_texture_async(gl, bytes, ToonTextureOptions::default()).with_upload_bytes_per_frame(256 * 1024)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn with_upload_bytes_per_frame(mut self, upload_bytes_per_frame: usize) -> ToonTextureFuture {
+		self.upload_bytes_per_frame = upload_bytes_per_frame;
+		self
+	}
+
+	//==============================================================================
+	/// 풀기가 끝났는지 보기. (끝났으면 올릴 그림, 실패면 까닭, 아직이면 Pending)
+	//==============================================================================
+	fn poll_decode(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<ToonTextureUpload, String>> {
+		let Some(decode) = self.decode.as_mut() else {
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 이미 끝난 퓨처를 다시 기다렸다")));
+		};
+		match decode {
+			#[cfg(not(target_arch = "wasm32"))]
+			ToonTextureDecode::Worker(image_decode_job) => {
+				if image_decode_job.has_worker() && !image_decode_job.is_finished() {
+					context.waker().wake_by_ref();
+					return std::task::Poll::Pending;
+				}
+				let (_, result) = image_decode_job.take_result();
+				self.decode = None;
+				std::task::Poll::Ready(result.map(|(width, height, pixels)| ToonTextureUpload { width, height, source: ToonTextureSource::Pixels(pixels), texture: None, next_row: 0 }))
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureDecode::Browser(bitmap_future) => {
+				let bitmap_result = match std::future::Future::poll(bitmap_future.as_mut(), context) {
+					std::task::Poll::Pending => {
+						return std::task::Poll::Pending;
+					}
+					std::task::Poll::Ready(bitmap_result) => {
+						bitmap_result
+					}
+				};
+				self.decode = None;
+				let bitmap = bitmap_result.ok().and_then(|value| wasm_bindgen::JsCast::dyn_into::<web_sys::ImageBitmap>(value).ok());
+				std::task::Poll::Ready(match bitmap {
+					Some(bitmap) => {
+						Ok(ToonTextureUpload { width: bitmap.width(), height: bitmap.height(), source: ToonTextureSource::Bitmap(bitmap), texture: None, next_row: 0 })
+					}
+					None => {
+						Err(String::from("ToonTextureFuture: 그림을 풀지 못했다"))
+					}
+				})
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵과 거르기를 건다)
+///
+/// # 돌려줌
+/// 다 올렸으면 true.
+//==============================================================================
+unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
+	unsafe {
+		let row_start = upload.next_row;
+		let row_count = band_row_count.min(upload.height - row_start);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
+		match upload.texture {
+			Some(texture) => {
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			}
+			None => {
+				let texture = crate::core::glstatecache::create_texture(gl)?;
+				upload.texture = Some(texture);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, upload.width as i32, upload.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			}
+		}
+		match &upload.source {
+			#[cfg(not(target_arch = "wasm32"))]
+			ToonTextureSource::Pixels(pixels) => {
+				let row_bytes = upload.width as usize * 4;
+				let band_pixels = &pixels[row_start as usize * row_bytes..(row_start + row_count) as usize * row_bytes];
+				gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(band_pixels)));
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureSource::Bitmap(bitmap) => {
+				// 그림 안의 띠는 UNPACK_SKIP_ROWS 로 고른다. (WebGL2, 원본과 같다)
+				let skip_row_count = gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
+				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, row_start as i32);
+				gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
+				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
+			}
+		}
+		upload.next_row = row_start + row_count;
+		let is_finished = upload.next_row >= upload.height;
+		if is_finished {
+			apply_texture_parameters(gl, options);
+		}
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		Ok(texture)
+		Ok(is_finished)
+	}
+}
+
+//==============================================================================
+/// 한 번에 올리기. (나누지 않는 그림, 데스크탑은 create_texture 와 같은 upload_texture)
+//==============================================================================
+fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
+	match &upload.source {
+		#[cfg(not(target_arch = "wasm32"))]
+		ToonTextureSource::Pixels(pixels) => {
+			upload_texture(gl, upload.width, upload.height, pixels, options, color_space)
+		}
+		#[cfg(target_arch = "wasm32")]
+		ToonTextureSource::Bitmap(bitmap) => {
+			unsafe {
+				let texture = crate::core::glstatecache::create_texture(gl)?;
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d_with_image_bitmap(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
+				apply_texture_parameters(gl, options);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+				Ok(texture)
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap(Blob, premultiplyAlpha none, colorSpaceConversion none), 방향은 기본값 from-image)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn start_browser_bitmap_decode(bytes: &[u8]) -> Result<std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>, String> {
+	let byte_array = js_sys::Uint8Array::from(bytes);
+	let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&byte_array)).map_err(|_| String::from("ToonRenderer: Blob 을 짓지 못했다"))?;
+	let bitmap_options = web_sys::ImageBitmapOptions::new();
+	bitmap_options.set_premultiply_alpha(web_sys::PremultiplyAlpha::None);
+	bitmap_options.set_color_space_conversion(web_sys::ColorSpaceConversion::None);
+	let window = web_sys::window().ok_or_else(|| String::from("ToonRenderer: window 가 없다"))?;
+	let promise = window.create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &bitmap_options).map_err(|_| String::from("ToonRenderer: createImageBitmap 을 부르지 못했다"))?;
+	Ok(Box::pin(wasm_bindgen_futures::JsFuture::from(promise)))
+}
+
+impl std::future::Future for ToonTextureFuture {
+	type Output = Result<GlTexture, String>;
+
+	//==============================================================================
+	/// 풀기와 올리기 보기. (풀리면 그 프레임에 첫 띠를 올리고, 나머지 띠는 프레임마다 하나씩, 다 올리면 텍스처)
+	//==============================================================================
+	fn poll(self: std::pin::Pin<&mut ToonTextureFuture>, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<GlTexture, String>> {
+		let this = self.get_mut();
+		if let Some(result) = this.result.take() {
+			return std::task::Poll::Ready(result);
+		}
+		if this.upload.is_none() {
+			match this.poll_decode(context) {
+				std::task::Poll::Pending => {
+					return std::task::Poll::Pending;
+				}
+				std::task::Poll::Ready(Err(error_message)) => {
+					return std::task::Poll::Ready(Err(error_message));
+				}
+				std::task::Poll::Ready(Ok(upload)) => {
+					this.upload = Some(upload);
+				}
+			}
+		}
+		let Some(gl_owner) = this.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade()) else {
+			this.upload = None;
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 텍스처를 지을 GL 컨텍스트가 사라졌다")));
+		};
+		let gl = crate::core::glcontext::GlContext::from_context(&gl_owner);
+		let Some(upload) = this.upload.as_mut() else {
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 올릴 그림이 없다")));
+		};
+		let byte_count = upload.width as usize * upload.height as usize * 4;
+		if upload.width == 0 || upload.height == 0 {
+			this.upload = None;
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 그림 크기가 0 이다")));
+		}
+		let is_split = this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
+		if !is_split {
+			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
+			this.close_upload();
+			return std::task::Poll::Ready(result);
+		}
+		let band_row_count = (this.upload_bytes_per_frame / (upload.width as usize * 4)).max(1).min(u32::MAX as usize) as u32;
+		match unsafe { upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) } {
+			Ok(true) => {
+				let texture = upload.texture.take();
+				this.close_upload();
+				std::task::Poll::Ready(texture.ok_or_else(|| String::from("ToonTextureFuture: 텍스처가 없다")))
+			}
+			Ok(false) => {
+				context.waker().wake_by_ref();
+				std::task::Poll::Pending
+			}
+			Err(error_message) => {
+				this.delete_pending_texture();
+				std::task::Poll::Ready(Err(error_message))
+			}
+		}
+	}
+}
+
+impl ToonTextureFuture {
+	//==============================================================================
+	/// 올린 그림 놓기. (웹은 ImageBitmap 을 닫는다)
+	//==============================================================================
+	fn close_upload(&mut self) {
+		if let Some(upload) = self.upload.take() {
+			#[cfg(target_arch = "wasm32")]
+			{
+				let ToonTextureSource::Bitmap(bitmap) = &upload.source;
+				bitmap.close();
+			}
+			let _ = upload;
+		}
+	}
+
+	//==============================================================================
+	/// 나눠 올리던 텍스처 지우기. (다 올리기 전에 놓거나 실패했을 때)
+	//==============================================================================
+	fn delete_pending_texture(&mut self) {
+		let texture = self.upload.as_mut().and_then(|upload| upload.texture.take());
+		if let (Some(texture), Some(gl_owner)) = (texture, self.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade())) {
+			unsafe {
+				crate::core::glstatecache::delete_texture(crate::core::glcontext::GlContext::from_context(&gl_owner), texture);
+			}
+		}
+		self.close_upload();
+	}
+}
+
+impl Drop for ToonTextureFuture {
+	//==============================================================================
+	/// 놓기. (나눠 올리던 텍스처는 지운다)
+	//==============================================================================
+	fn drop(&mut self) {
+		self.delete_pending_texture();
 	}
 }
 
@@ -5330,6 +5674,73 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn create_texture(&self, gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions) -> Result<GlTexture, String> {
 		upload_texture(gl, width, height, pixels, options, self.color_space)
+	}
+
+	//==============================================================================
+	/// 텍스처를 비동기로 짓기. (그림 파일의 바이트를 주 스레드 밖에서 풀고, 큰 그림은 여러 프레임에 나눠 올린다, 원본 createTextureAsync)
+	/// - 데스크탑은 그림 풀기 일꾼 스레드가 곧은 알파 RGBA 로 푼다. 웹은 createImageBitmap(premultiplyAlpha none, colorSpaceConversion none) 으로 브라우저가 푼다.
+	///   박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않고 EXIF 방향은 따른다. (원본과 같은 3D 텍스처 관례)
+	///   데스크탑은 PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 푼다. (AVIF 와 SVG 는 실패, 웹은 브라우저가 푸는 꼴 모두)
+	/// - 너비 x 높이 x 4 바이트가 한 프레임 몫(with_upload_bytes_per_frame, 기본 4 MiB)을 넘으면 줄 띠로 나눠 프레임마다 하나씩 올린다.
+	///   밉맵은 다 올린 뒤 한 번 짓는다. 나누지 않으면 create_texture 와 같은 길로 올린다. 나눠 올린 것도 화소가 같다.
+	/// - 주소는 받지 않는다. 바이트는 엔진의 request_asset_bytes 로 받아 넘긴다. (원본은 주소도 받는다)
+	/// - gl 이 엔진 Graphic 이 지은 컨텍스트가 아니면 프레임을 건너 닿을 수 없어 이 자리에서 풀고 올린다. (웹은 실패)
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트. (엔진 Graphic 의 것)
+	/// - `bytes`: 그림 파일의 바이트.
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 다 올린 RGBA 텍스처나 실패 까닭으로 끝나는 퓨처. (엔진 작업 안에서 await 한다)
+	///
+	/// # 예제
+	/// 엔진 작업 안에서 바탕색 텍스처를 뒤에서 풀어 짓기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+	///
+	/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+	/// 	let bytes = engine_context.with(|engine| engine.request_asset_bytes("examples/assets/atlas/icons.png")).await?;
+	/// 	let texture_future = engine_context.with_graphic(|_, graphic| renderer.create_texture_async(graphic.get_gl(), bytes.to_vec(), ToonTextureOptions { is_repeated: false, ..ToonTextureOptions::default() }));
+	/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_texture_async(&self, gl: &crate::GlContext, bytes: Vec<u8>, options: ToonTextureOptions) -> ToonTextureFuture {
+		let mut texture_future = ToonTextureFuture {
+			gl_owner: crate::core::decodedimagestore::find_owner_context(gl),
+			options,
+			color_space: self.color_space,
+			upload_bytes_per_frame: TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME,
+			decode: None,
+			upload: None,
+			result: None,
+		};
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(crate::core::image::Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| upload_texture(gl, width, height, &pixels, options, self.color_space)));
+				return texture_future;
+			}
+			texture_future.decode = Some(ToonTextureDecode::Worker(crate::core::imagedecodepool::ImageDecodeJob::start_with(bytes, crate::core::image::Image::decode_texture_straight_pixels)));
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(Err(String::from("ToonRenderer: 엔진 Graphic 의 GL 컨텍스트가 아니라 비동기로 지을 수 없다")));
+				return texture_future;
+			}
+			match start_browser_bitmap_decode(&bytes) {
+				Ok(bitmap_future) => {
+					texture_future.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+				}
+				Err(error_message) => {
+					texture_future.result = Some(Err(error_message));
+				}
+			}
+		}
+		texture_future
 	}
 
 	//==============================================================================
