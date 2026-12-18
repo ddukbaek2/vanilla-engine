@@ -713,8 +713,31 @@ impl Material {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn apply(&self, gl: &GlContext) {
+		self.apply_with_program(gl, &self.shader_program);
+	}
+
+	//==============================================================================
+	/// 주어진 셰이더에 적용. (apply 와 같고 유니폼과 텍스처 유닛을 주어진 셰이더에 넣는다, 원본 apply(shaderProgram))
+	/// - 렌더러가 같은 원본으로 지은 그림자 거르기 변형을 쓸 때 쓴다. (SkinnedModelRenderer::get_active_shader_program) 그 셰이더를 먼저 use_program 해 둔다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader_program`: 유니폼을 넣을 셰이더 프로그램. (use 한 것)
+	///
+	/// # 예제
+	/// 렌더러가 지금 쓰는 본 패스 프로그램에 머티리얼 넣기
+	/// ```rust,no_run
+	/// use vanilla::{Material, SkinnedModelRenderer};
+	///
+	/// fn apply_material(gl: &vanilla::GlContext, renderer: &SkinnedModelRenderer, material: &Material) {
+	/// 	let shader_program = renderer.get_active_shader_program(gl);
+	/// 	shader_program.use_program(gl);
+	/// 	material.apply_with_program(gl, &shader_program);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn apply_with_program(&self, gl: &GlContext, shader_program: &ShaderProgram) {
 		self.texture_quality_tracker.apply_if_changed(gl);
-		let shader_program = &self.shader_program;
 		let base_color_factor_location = shader_program.get_uniform_location(gl, "baseColorFactor");
 		let metallic_factor_location = shader_program.get_uniform_location(gl, "metallicFactor");
 		let roughness_factor_location = shader_program.get_uniform_location(gl, "roughnessFactor");

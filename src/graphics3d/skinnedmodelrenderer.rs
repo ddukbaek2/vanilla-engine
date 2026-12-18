@@ -27,6 +27,9 @@ use crate::graphics3d::material::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
+use crate::core::qualitysettings::{QualityItem, ShadowFilter};
+use crate::graphics3d::shadowmap::{create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 //==============================================================================
@@ -110,7 +113,7 @@ void main() {
 /// 스키닝 프래그먼트 셰이더. (metallic-roughness PBR + 태양/반구 라이팅 + 섀도우 맵 + 거리 안개)
 /// - 노멀 매핑은 화면 공간 미분 기반 코탄젠트 프레임 사용. (탄젠트 어트리뷰트 불필요)
 /// - FBX 스펙큘러/글로스 경로: use_glossiness=1 이면 러프니스 = 1 - 글로스, 스펙큘러 맵은 F0 변조.
-pub const SKINNED_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
+pub const SKINNED_FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 in vec3 worldPosition;
 in vec3 worldNormal;
@@ -130,7 +133,12 @@ uniform float roughnessFactor;
 uniform vec3 emissiveFactor;
 uniform int useGlossiness;
 uniform int useAlphaCutout;
+#ifdef SHADOW_FILTER_PCSS
+uniform highp sampler2D shadowMapTexture;
+uniform vec4 shadowFilterSettings;
+#else
 uniform highp sampler2DShadow shadowMapTexture;
+#endif
 uniform float shadowStrength;
 uniform float shadowTexelSize;
 uniform vec3 sunDirection;
@@ -138,13 +146,22 @@ uniform vec3 cameraPosition;
 uniform vec3 fogColor;
 uniform vec2 fogRange;
 out vec4 outputColor;
+#ifdef SHADOW_FILTER_PCSS
+", shadow_pcss_glsl!(), "#endif
 
+// 섀도우. (품질 항목 ShadowFilter 를 따른다, 기본 3x3 PCF, SHADOW_FILTER_HARD 는 비교 한 번, SHADOW_FILTER_PCSS 는 PCSS)
+// - 깊이 치우침 0.0018 은 3x3 PCF 의 것이고, hard 는 거르기 반지름의 비(1 / 1.5)를 곱한 0.0012 다. (read_shadow_filter_radius, 툰 렌더러와 같은 셈)
 float sampleShadowFactor() {
 	vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
 	projected = projected * 0.5 + 0.5;
 	if (projected.x < 0.0 || projected.x > 1.0 || projected.y < 0.0 || projected.y > 1.0 || projected.z > 1.0) {
 		return 1.0;
 	}
+#if defined(SHADOW_FILTER_PCSS)
+	return readPercentageCloserSoftShadow(shadowMapTexture, vec3(projected.xy, projected.z - 0.0018), shadowTexelSize, shadowFilterSettings, gl_FragCoord.xy);
+#elif defined(SHADOW_FILTER_HARD)
+	return texture(shadowMapTexture, vec3(projected.xy, projected.z - 0.0012));
+#else
 	float shadowSum = 0.0;
 	for (int offsetY = -1; offsetY <= 1; ++offsetY) {
 		for (int offsetX = -1; offsetX <= 1; ++offsetX) {
@@ -153,6 +170,7 @@ float sampleShadowFactor() {
 		}
 	}
 	return shadowSum / 9.0;
+#endif
 }
 
 vec3 applyNormalMap(vec3 geometryNormal) {
@@ -239,7 +257,7 @@ void main() {
 	float fogBlend = smoothstep(fogRange.x, fogRange.y, viewDistance);
 	color = mix(color, fogColor, fogBlend);
 	outputColor = vec4(color, 1.0);
-}";
+}");
 
 /// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함)
 const SKINNED_DEPTH_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
@@ -352,6 +370,26 @@ pub struct SkinnedModelRenderer {
 	render_origin: [f64; 3],
 	/// 렌더 원점을 뺀 값으로 그리는지.
 	is_relative_pass: bool,
+	/// 본 패스 프래그먼트 원본. (그림자 거르기 변형을 지을 때 앞에 정의를 넣는다)
+	fragment_shader_source: String,
+	/// 본 패스 버텍스 원본.
+	vertex_shader_source: String,
+	/// 그림자 거르기 변형 프로그램. (SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 정의, 처음 쓸 때 짓는다, 그리기가 &self 라 RefCell)
+	filter_shader_program_list: RefCell<Vec<(&'static str, Rc<ShaderProgram>)>>,
+	/// 해 그림자 거르기. (ShadowFilter, 그리기 입구의 품질 따름이 &self 로 바꿔 Cell)
+	shadow_filter: Cell<ShadowFilter>,
+	/// 거르기가 품질 항목 ShadowFilter 를 따르는지. (set_shadow_filter 를 부르면 끈다)
+	is_shadow_filter_quality_following: Cell<bool>,
+	/// 해 그림자를 받는지. (품질 항목 ShadowEnabled, 꺼지면 set_shadow_map 으로 받은 그림자를 읽지 않는다)
+	is_shadow_enabled: Cell<bool>,
+	/// 해 그림자 받기가 품질 항목 ShadowEnabled 를 따르는지. (set_shadow_enabled 를 부르면 끈다)
+	is_shadow_enabled_quality_following: Cell<bool>,
+	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
+	/// PCSS 빛 각반지름. (라디안, set_shadow_map_with_light_angular_radius)
+	light_angular_radius: f64,
+	/// PCSS 변형이 그림자 유닛을 날 깊이로 읽을 때 묶는 샘플러 객체. (처음 쓸 때 짓는다)
+	shadow_depth_sampler: Cell<Option<glow::Sampler>>,
 }
 
 impl SkinnedModelRenderer {
@@ -387,7 +425,9 @@ impl SkinnedModelRenderer {
 	pub fn new(gl: &GlContext, fragment_shader_source: Option<&str>, vertex_shader_source: Option<&str>) -> Result<SkinnedModelRenderer, String> {
 		let resolved_fragment_shader_source = fragment_shader_source.unwrap_or(SKINNED_FRAGMENTSHADER_SOURCE);
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(SKINNED_VERTEXSHADER_SOURCE);
-		let shader_program = ShaderProgram::new(gl, resolved_vertex_shader_source.trim(), resolved_fragment_shader_source.trim())?;
+		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
+		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
+		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source)?;
 		let depth_shader_program = ShaderProgram::new(gl, SKINNED_DEPTH_VERTEXSHADER_SOURCE.trim(), SKINNED_DEPTH_FRAGMENTSHADER_SOURCE.trim())?;
 		let wireframe_shader_program = ShaderProgram::new(gl, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE.trim(), SKINNED_WIREFRAME_FRAGMENTSHADER_SOURCE.trim())?;
 		let joint_block_buffer = JointBlockBuffer::new(gl)?;
@@ -407,6 +447,16 @@ impl SkinnedModelRenderer {
 			fog_range: [55.0, 250.0],
 			render_origin: [0.0; 3],
 			is_relative_pass: false,
+			fragment_shader_source,
+			vertex_shader_source,
+			filter_shader_program_list: RefCell::new(Vec::new()),
+			shadow_filter: Cell::new(ShadowFilter::Pcf3x3),
+			is_shadow_filter_quality_following: Cell::new(true),
+			is_shadow_enabled: Cell::new(true),
+			is_shadow_enabled_quality_following: Cell::new(true),
+			applied_quality_change_serial: Cell::new(None),
+			light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS,
+			shadow_depth_sampler: Cell::new(None),
 		})
 	}
 
@@ -481,7 +531,9 @@ impl SkinnedModelRenderer {
 		let render_origin = self.render_origin;
 		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
 		skinned_model.upload_pending_morph_targets(gl);
-		let shader_program = &*self.shader_program;
+		self.follow_quality_settings();
+		let active_shader_program = self.get_active_shader_program(gl);
+		let shader_program = &*active_shader_program;
 		shader_program.use_program(gl);
 		let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
 		let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
@@ -500,8 +552,8 @@ impl SkinnedModelRenderer {
 			gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
 		}
 
-		// 섀도우 맵 수신. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드)
-		match (self.shadow_map_texture, &self.light_view_projection_elements) {
+		// 섀도우 맵 수신. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드, 받기가 꺼지면 받지 않는 쪽)
+		match (self.shadow_map_texture.filter(|_| self.is_shadow_enabled.get()), &self.light_view_projection_elements) {
 			(Some(shadow_map_texture), Some(light_view_projection_elements)) => {
 				let light_view_projection_location = shader_program.get_uniform_location(gl, "lightViewProjectionMatrix");
 				let shadow_texel_size_location = shader_program.get_uniform_location(gl, "shadowTexelSize");
@@ -525,6 +577,7 @@ impl SkinnedModelRenderer {
 				}
 			}
 		}
+		let is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, shader_program);
 
 		let skin_list = skinned_model.get_skin_list();
 		for drawable in skinned_model.get_drawable_list().iter() {
@@ -538,11 +591,297 @@ impl SkinnedModelRenderer {
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, shader_program, drawable);
-			drawable.material.apply(gl);
+			drawable.material.apply_with_program(gl, shader_program);
 			draw_drawable_triangles(gl, drawable);
 		}
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
+		}
+		if is_shadow_depth_read {
+			self.bind_shadow_depth_sampler(gl, false);
+		}
+	}
+
+	//==============================================================================
+	/// 그림자 거르기 유니폼 적용. (PCSS 변형이면 거르기 값을 넣고 그림자 유닛에 비교를 끈 샘플러 객체를 묶는다, 그린 뒤 bind_shadow_depth_sampler(false) 로 푼다, 원본 applyShadowFilterUniforms)
+	/// - 파생 렌더러가 본 패스에서 같이 쓴다. (HumanSkinRenderer::draw_pass)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader_program`: 지금 쓰는 본 패스 프로그램. (get_active_shader_program, use 한 것)
+	///
+	/// # 돌려줌
+	/// PCSS 변형이라 샘플러 객체를 묶었으면 true.
+	//==============================================================================
+	pub(crate) fn apply_shadow_filter_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram) -> bool {
+		let is_pcss_program = self.filter_shader_program_list.borrow().iter().any(|(define_name, program)| *define_name == "SHADOW_FILTER_PCSS" && std::ptr::eq(&**program, shader_program));
+		if !is_pcss_program {
+			return false;
+		}
+		let resolution = 1.0 / self.shadow_texel_size.max(1e-6);
+		let settings = match &self.light_view_projection_elements {
+			Some(light_view_projection_elements) => {
+				read_shadow_filter_settings(&Matrix4 { elements: *light_view_projection_elements }, resolution.round() as i32, self.shadow_filter.get(), self.light_angular_radius)
+			}
+			None => {
+				DEFAULT_SHADOW_FILTER_SETTINGS
+			}
+		};
+		let shadow_filter_settings_location = shader_program.get_uniform_location(gl, "shadowFilterSettings");
+		unsafe {
+			gl.uniform_4_f64(shadow_filter_settings_location.as_ref(), settings[0], settings[1], settings[2], settings[3]);
+		}
+		self.bind_shadow_depth_sampler(gl, true);
+		true
+	}
+
+	//==============================================================================
+	/// 그림자 유닛의 샘플러 객체 걸기. (PCSS 변형이면 비교를 끈 샘플러 객체, 아니면 풀어 텍스처의 비교 설정으로 읽게, 원본 bindShadowDepthSampler)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `is_shadow_depth_read`: 날 깊이로 읽을지.
+	//==============================================================================
+	pub(crate) fn bind_shadow_depth_sampler(&self, gl: &GlContext, is_shadow_depth_read: bool) {
+		unsafe {
+			if !is_shadow_depth_read {
+				gl.bind_sampler(TEXTURE_UNIT_SHADOWMAP, None);
+				return;
+			}
+			if self.shadow_depth_sampler.get().is_none() {
+				match create_shadow_depth_sampler(gl) {
+					Ok(sampler) => {
+						self.shadow_depth_sampler.set(Some(sampler));
+					}
+					Err(error) => {
+						eprintln!("[SkinnedModelRenderer] 날 깊이 샘플러 객체를 짓지 못했다: {}", error);
+						return;
+					}
+				}
+			}
+			gl.bind_sampler(TEXTURE_UNIT_SHADOWMAP, self.shadow_depth_sampler.get());
+		}
+	}
+
+	//==============================================================================
+	/// 해 그림자 거르기 설정. (ShadowFilter, 처음 Pcf3x3, ToonRenderer::set_shadow_filter 와 같은 값, 원본 setShadowFilter)
+	/// - Hard 는 비교 한 번, Pcf3x3 은 기본 거르기, Pcss16 과 Pcss32 는 PCSS 다. 치우침 반지름도 같이 따른다. (read_shadow_filter_radius)
+	/// - 본 패스 원본에 SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 이름이 있으면 그 정의를 넣은 변형을 처음 쓸 때 짓는다. (기본 PBR, HumanSkinRenderer)
+	///   이름이 없는 대체 원본은 어느 거르기든 그 원본 그대로 그린다. (원본이 거르기를 정한다)
+	/// - 부르면 품질 항목 ShadowFilter 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `shadow_filter`: ShadowFilter.
+	///
+	/// # 예제
+	/// 스키닝 모델의 해 그림자를 비교 한 번으로
+	/// ```rust,no_run
+	/// use vanilla::{ShadowFilter, SkinnedModelRenderer};
+	///
+	/// fn use_hard_shadows(renderer: &mut SkinnedModelRenderer) {
+	/// 	renderer.set_shadow_filter(ShadowFilter::Hard);
+	/// 	println!("{:?}", renderer.get_shadow_filter());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_filter(&mut self, shadow_filter: ShadowFilter) {
+		self.is_shadow_filter_quality_following.set(false);
+		self.shadow_filter.set(shadow_filter);
+	}
+
+	//==============================================================================
+	/// 해 그림자 거르기 반환. (원본 getShadowFilter)
+	///
+	/// # 돌려줌
+	/// ShadowFilter.
+	//==============================================================================
+	pub fn get_shadow_filter(&self) -> ShadowFilter {
+		self.shadow_filter.get()
+	}
+
+	//==============================================================================
+	/// 해 그림자 받기 설정. (끄면 set_shadow_map 으로 받은 그림자를 그대로 두고 읽지 않는다, ToonRenderer::set_shadow_enabled 와 같은 값, 원본 setShadowEnabled)
+	/// - 드리우개 패스(draw_depth)는 게임이 돌리니, 끈 동안 건너뛰려면 게임이 is_shadow_enabled 를 보고 건너뛴다.
+	/// - 부르면 품질 항목 ShadowEnabled 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `is_enabled`: 받을지.
+	///
+	/// # 예제
+	/// 받기가 꺼졌으면 드리우개 패스 건너뛰기
+	/// ```rust,no_run
+	/// use vanilla::SkinnedModelRenderer;
+	///
+	/// fn is_depth_pass_needed(renderer: &SkinnedModelRenderer) -> bool {
+	/// 	renderer.is_shadow_enabled()
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_enabled(&mut self, is_enabled: bool) {
+		self.is_shadow_enabled_quality_following.set(false);
+		self.is_shadow_enabled.set(is_enabled);
+	}
+
+	//==============================================================================
+	/// 해 그림자를 받는지 반환. (품질 따름은 그리기 입구에서 걸린다, 드리우개 패스 앞에서 부르면 그 자리에서 따른다, 원본 isShadowEnabled)
+	///
+	/// # 돌려줌
+	/// 받으면 true.
+	//==============================================================================
+	pub fn is_shadow_enabled(&self) -> bool {
+		self.follow_quality_settings();
+		self.is_shadow_enabled.get()
+	}
+
+	//==============================================================================
+	/// 이번 그리기에 쓸 본 패스 프로그램 반환. (해 그림자 거르기의 변형, 원본에 변형 이름이 없거나 Pcf3x3 이면 get_shader_program 과 같다, 원본 getActiveShaderProgram)
+	/// - 같은 원본에 정의만 넣은 프로그램이라 유니폼 이름이 같다. 머티리얼은 Material::apply_with_program(이 프로그램) 으로 넣는다.
+	/// - 변형을 짓지 못하면 한 번 알리고 기본 프로그램으로 그린다. (다시 짓지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 본 패스 프로그램.
+	//==============================================================================
+	pub fn get_active_shader_program(&self, gl: &GlContext) -> Rc<ShaderProgram> {
+		let Some(define_name) = self.read_shadow_filter_define_name() else {
+			return self.shader_program.clone();
+		};
+		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(name, _)| *name == define_name) {
+			return program.clone();
+		}
+		let fragment_shader_source = match self.fragment_shader_source.find('\n') {
+			Some(line_end) if self.fragment_shader_source.starts_with("#version") => {
+				format!("{}#define {}\n{}", &self.fragment_shader_source[..=line_end], define_name, &self.fragment_shader_source[line_end + 1..])
+			}
+			_ => {
+				format!("#define {}\n{}", define_name, self.fragment_shader_source)
+			}
+		};
+		let program = match ShaderProgram::new(gl, &self.vertex_shader_source, &fragment_shader_source) {
+			Ok(program) => {
+				Rc::new(program)
+			}
+			Err(error) => {
+				eprintln!("[SkinnedModelRenderer] 그림자 거르기 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name, error);
+				self.shader_program.clone()
+			}
+		};
+		self.filter_shader_program_list.borrow_mut().push((define_name, program.clone()));
+		program
+	}
+
+	//==============================================================================
+	/// 지금 거르기의 변형 정의 이름. (원본에 그 이름이 없거나 Pcf3x3 이면 None)
+	//==============================================================================
+	fn read_shadow_filter_define_name(&self) -> Option<&'static str> {
+		let define_name = match self.shadow_filter.get() {
+			ShadowFilter::Hard => {
+				"SHADOW_FILTER_HARD"
+			}
+			ShadowFilter::Pcss16 | ShadowFilter::Pcss32 => {
+				"SHADOW_FILTER_PCSS"
+			}
+			ShadowFilter::Pcf3x3 => {
+				return None;
+			}
+		};
+		if !self.fragment_shader_source.contains(define_name) {
+			return None;
+		}
+		Some(define_name)
+	}
+
+	//==============================================================================
+	/// 그림자 치우침 반지름 반환. (텍셀, 지금 거르기의 read_shadow_filter_radius, 파생 렌더러의 셰이더 치우침을 같은 셈으로 맞출 때, 원본 getShadowFilterRadius)
+	///
+	/// # 돌려줌
+	/// 반지름. (Hard 1, 나머지 1.5)
+	//==============================================================================
+	pub fn get_shadow_filter_radius(&self) -> f64 {
+		read_shadow_filter_radius(self.shadow_filter.get())
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴, 원본 setQualityFollowing)
+	/// - 스키닝 모델 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter 둘이다. 다른 항목은 무시한다.
+	/// - true 면 다음 그리기 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::ShadowEnabled, ShadowFilter)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 거르기를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, SkinnedModelRenderer};
+	///
+	/// fn follow_quality(renderer: &mut SkinnedModelRenderer) {
+	/// 	renderer.set_quality_following(QualityItem::ShadowFilter, true);
+	/// 	println!("{}", renderer.is_quality_following(QualityItem::ShadowFilter));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		match item {
+			QualityItem::ShadowFilter => {
+				self.is_shadow_filter_quality_following.set(is_following);
+			}
+			QualityItem::ShadowEnabled => {
+				self.is_shadow_enabled_quality_following.set(is_following);
+			}
+			_ => {
+				return;
+			}
+		}
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (스키닝 모델 렌더러가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		match item {
+			QualityItem::ShadowFilter => {
+				self.is_shadow_filter_quality_following.get()
+			}
+			QualityItem::ShadowEnabled => {
+				self.is_shadow_enabled_quality_following.get()
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, 원본 followQualitySettings)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self) {
+		if !self.is_shadow_filter_quality_following.get() && !self.is_shadow_enabled_quality_following.get() {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		if self.is_shadow_filter_quality_following.get() {
+			self.shadow_filter.set(quality_values.shadow_filter);
+		}
+		if self.is_shadow_enabled_quality_following.get() {
+			self.is_shadow_enabled.set(quality_values.shadow_enabled);
 		}
 	}
 
@@ -818,11 +1157,37 @@ impl SkinnedModelRenderer {
 	/// - `shadow_map_texture`: 섀도우 맵 깊이 텍스처. (None 이면 그림자를 받지 않는다)
 	/// - `light_view_projection_elements`: 빛의 뷰 x 투영 행렬. (16개를 복사해 둔다, None 이면 그림자를 받지 않는다)
 	/// - `texel_size`: 섀도우 맵 텍셀 크기. (1 / 해상도, PCF 표본 간격, 기본 1 / 2048)
+	/// - PCSS 빛 각반지름은 기본값(DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS)이다. (set_shadow_map_with_light_angular_radius)
 	//==============================================================================
 	pub fn set_shadow_map(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64) {
+		self.set_shadow_map_with_light_angular_radius(shadow_map_texture, light_view_projection_elements, texel_size, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS);
+	}
+
+	//==============================================================================
+	/// 섀도우 맵과 PCSS 빛 크기 설정. (set_shadow_map 과 같고 빛 각반지름을 더 받는다, 원본 setShadowMap 의 넷째 인자)
+	///
+	/// # 인자
+	/// - `shadow_map_texture`: 섀도우 맵 깊이 텍스처. (None 이면 그림자를 받지 않는다)
+	/// - `light_view_projection_elements`: 빛의 뷰 x 투영 행렬. (16개를 복사해 둔다, None 이면 그림자를 받지 않는다)
+	/// - `texel_size`: 섀도우 맵 텍셀 크기. (1 / 해상도)
+	/// - `light_angular_radius`: PCSS 빛 각반지름. (라디안, ShadowMap::get_light_angular_radius, 거르기가 PCSS 일 때만 쓴다)
+	///
+	/// # 예제
+	/// 섀도우 맵의 빛 크기까지 넘기기
+	/// ```rust,no_run
+	/// use vanilla::{ShadowMap, SkinnedModelRenderer};
+	///
+	/// fn receive_shadow(renderer: &mut SkinnedModelRenderer, shadow_map: &ShadowMap) {
+	/// 	let light_view_projection_elements = *shadow_map.get_light_view_projection_matrix().get_elements();
+	/// 	renderer.set_shadow_map_with_light_angular_radius(Some(shadow_map.get_depth_texture()), Some(&light_view_projection_elements), 1.0 / shadow_map.get_resolution() as f64, shadow_map.get_light_angular_radius());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_map_with_light_angular_radius(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64, light_angular_radius: f64) {
 		self.shadow_map_texture = shadow_map_texture;
 		self.light_view_projection_elements = light_view_projection_elements.copied();
 		self.shadow_texel_size = texel_size;
+		self.light_angular_radius = light_angular_radius;
 	}
 
 	//==============================================================================

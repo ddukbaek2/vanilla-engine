@@ -105,6 +105,8 @@
 use crate::core::glcontext::GlContext;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::gluniform::GlUniformF64;
@@ -120,7 +122,7 @@ use crate::graphics3d::GlFramebuffer;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
-use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, SHADOW_ATLAS_MAXIMUM_LIGHTS};
+use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonlightset::{ToonLightColorUsage, ToonLightModel, ToonLightSet, ToonPointLight, ToonShade, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
@@ -137,11 +139,11 @@ pub const TOON_MAXIMUM_MORPH_TARGETS: usize = MORPH_TARGET_MAXIMUM;
 ///   Matrix4 원소를 그대로 담으면 아래 줄이 0, 0, 0, 1 이라 빛남이 없다.
 pub const TOON_INSTANCE_FLOAT_COUNT: usize = 20;
 
-/// 해 그림자 치우침. (ShadowMap::set_bias 의 텍셀 단위 값에 곱하는 PCF 반지름, 기울기 비례 치우침의 텍셀 배수, 기울기 상한)
+/// 해 그림자 치우침. (ShadowMap::set_bias 의 텍셀 단위 값에 곱하는 PCF 반지름은 shadowmap 의 read_shadow_filter_radius, 기울기 비례 치우침의 텍셀 배수, 기울기 상한)
 /// - 3x3 PCF 는 가운데에서 1.5 텍셀까지 읽으므로 깊이와 노멀 치우침에 1.5 를 곱한다. (유니티 URP ShadowUtils 의 soft shadow kernel radius, Low 3x3 이 1.5)
+///   품질 항목 ShadowFilter 가 Hard 면 1 이다. (read_shadow_filter_radius, URP 는 부드러운 그림자를 끄면 곱하지 않는다)
 /// - 기울기 비례 치우침은 텍셀 하나 안에서 면의 깊이가 바뀌는 몫(텍셀 크기 x tan(빛과 노멀 사이 각))에 2.5 를 곱한다. (URP 가 HDRP 기본값과 같다고 적은 slope scale 2.5)
 /// - 기울기는 10(약 84 도)에서 자른다. (빛과 거의 나란한 면에서 치우침이 끝없이 커지지 않게, 언리얼의 MaxSlopeDepthBias 와 같은 자리)
-const SHADOW_FILTER_RADIUS: f64 = 1.5;
 const SHADOW_SLOPE_BIAS: f64 = 2.5;
 const SHADOW_MAXIMUM_SLOPE: f64 = 10.0;
 
@@ -216,7 +218,7 @@ pub(crate) const DRAW_PART_BODY: u32 = 2;
 pub(crate) const DRAW_PART_ALL: u32 = 3;
 const FRAME_BLOCK_NAME: &str = "ToonFrame"; // 프레임 블록. (FRAME_BLOCK_CHUNK)
 const FRAME_BLOCK_BINDING: u32 = 2;
-const FRAME_BLOCK_FLOAT_COUNT: usize = 172;
+const FRAME_BLOCK_FLOAT_COUNT: usize = 176;
 /// 프레임 블록 장(유니폼 버퍼 하나)마다 칸 수. (하나면 장을 통째 bind_buffer_base 로 묶어 멈춘 장면의 GL 호출이 값마다 버퍼를 짓던 꼴과 같다, 여럿이면 칸을 bind_buffer_range 로 고른다)
 const FRAME_RING_SLOT_COUNT: usize = 1;
 /// 장을 다시 쓰기 전에 아무 칸도 안 쓰고 지나야 할 begin_frame 수. (GPU 가 아직 읽는 장을 고치지 않는다, 그림자와 선의 판까지 화면 한 장에 begin_frame 이 둘셋이라 화면 세 장 남짓)
@@ -283,6 +285,7 @@ macro_rules! frame_block_chunk {
 	vec4 shadowBias;
 	float ambientOcclusionDirectLightingStrength;
 	float frameTime;
+	vec4 shadowFilterSettings;
 };
 "
 	};
@@ -589,6 +592,11 @@ macro_rules! solid_feature_chunk {
 #else
 #define TOON_USES_SPECULAR (specularLight.x > 0.0)
 #endif
+#ifdef TOON_NO_SOFT_SHADOW
+#define TOON_USES_SOFT_SHADOW false
+#else
+#define TOON_USES_SOFT_SHADOW (shadowFilterSettings.x > 0.5)
+#endif
 "
 	};
 }
@@ -601,13 +609,18 @@ macro_rules! solid_feature_chunk {
 /// - alphaTest 는 버리기 문(discard)이다. alpha_cutoff 를 준 그리기만 켜고, 나머지 몸은 버리기 문이 없는 프로그램을 쓴다. (유니티 URP 의 _ALPHATEST_ON 셰이더 변형)
 /// - pointLights 는 점광 고리 자체다. 빛 묶음이 셰이더에 넘기는 점광이 하나라도 있을 때만 켠다. (유니티 URP 의 _ADDITIONAL_LIGHTS 키워드)
 /// - specular 는 빛 묶음의 하이라이트(반사광)다. 세기가 0 이면 끈다. (유니티 URP 의 _SPECULARHIGHLIGHTS_OFF 키워드, 머리카락 하이라이트는 따로)
-const TOON_FEATURE_DEFINE_LIST: [&str; 24] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular"];
+/// - softShadow 는 해 그림자의 3x3 PCF 다. 품질 항목 ShadowFilter 가 Hard 면 끄고 비교 읽기 한 번(하드웨어 쌍선형 비교)만 남긴다. (유니티 URP 의 _SHADOWS_SOFT 키워드)
+///   켠 몸(기본 몸 포함)은 프레임 블록의 shadowFilterSettings.x 로 다시 갈라, 변형을 짓는 동안 기본 몸으로 그려도 같은 화면이다.
+/// - shadowCompare 는 해 그림자를 비교 샘플러(sampler2DShadow)로 읽는 갈래다. PCSS(Pcss16, Pcss32)면 끄고, 같은 유닛을 비교를 끈 샘플러 객체와 highp sampler2D 로 읽어 손으로 견준다.
+///   (0.4.1 설계 C D1 의 날 깊이 읽기, 샘플러 수가 늘지 않는다) 기본 몸은 비교 갈래라, PCSS 변형을 짓는 동안은 3x3 PCF 로 그린다.
+/// - 그림자 두 비트는 해 그림자를 받지 않는 그리기(그림자 갈래가 꺼진 것)와 받을 그림자가 없을 때 모두 켠다. (글을 바꾸지 않으니 열쇠를 하나로 모은다, read_shadow_feature_mask)
+const TOON_FEATURE_DEFINE_LIST: [&str; 26] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular", "softShadow", "shadowCompare"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
-const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 24] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR")];
+const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 26] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR"), ("softShadow", "TOON_NO_SOFT_SHADOW"), ("shadowCompare", "TOON_NO_SHADOW_COMPARE")];
 /// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 가 그리기 낱말의 비트 i)
 const TOON_DRAW_FEATURE_LIST: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
-const TOON_LIGHT_FEATURE_LIST: [&str; 10] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular"];
+const TOON_LIGHT_FEATURE_LIST: [&str; 12] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare"];
 const TOON_DRAW_FEATURE_BASE_TEXTURE: u32 = 1;
 const TOON_DRAW_FEATURE_EMISSIVE_TEXTURE: u32 = 2;
 const TOON_DRAW_FEATURE_DECAL_TEXTURE: u32 = 4;
@@ -638,10 +651,14 @@ const TOON_LIGHT_FEATURE_POINT_DECAY: u32 = 64;
 const TOON_LIGHT_FEATURE_POINT_RANGE: u32 = 128;
 const TOON_LIGHT_FEATURE_POINT_LIGHTS: u32 = 256;
 const TOON_LIGHT_FEATURE_SPECULAR: u32 = 512;
+const TOON_LIGHT_FEATURE_SOFT_SHADOW: u32 = 1024;
+const TOON_LIGHT_FEATURE_SHADOW_COMPARE: u32 = 2048;
 /// 점광 갈래 비트 셋. (스포트라이트, 거리 감쇠, 반지름, 원본 TOON_LIGHT_FEATURE_POINT_BITS)
 const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_LIGHT_FEATURE_POINT_DECAY | TOON_LIGHT_FEATURE_POINT_RANGE;
+/// 해 그림자 거르기 두 비트. (Pcf3x3 이 둘 다 켠 것, 원본 TOON_LIGHT_FEATURE_SHADOW_BITS)
+const TOON_LIGHT_FEATURE_SHADOW_BITS: u32 = TOON_LIGHT_FEATURE_SOFT_SHADOW | TOON_LIGHT_FEATURE_SHADOW_COMPARE;
 /// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL)
-const TOON_LIGHT_FEATURE_ALL: u32 = 1023;
+const TOON_LIGHT_FEATURE_ALL: u32 = 4095;
 /// 미리 짓기가 한 걸음에 끝내는 프로그램 수. (끝내기의 유니폼 칸 읽기를 프레임에 나눈다, 원본 PREWARM_FINISH_PER_STEP)
 const PREWARM_FINISH_PER_STEP: usize = 3;
 
@@ -668,6 +685,25 @@ fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
 		}
 	}
 	mask
+}
+
+//==============================================================================
+/// 해 그림자 거르기의 빛 낱말 비트 걸기. (softShadow, shadowCompare 두 비트를 거르기대로 바꾼다, 원본 applyShadowFilterFeatureBits)
+/// - Hard 는 softShadow 를 끄고, PCSS 는 shadowCompare 를 끄고, Pcf3x3 은 둘 다 켠다.
+//==============================================================================
+fn apply_shadow_filter_feature_bits(light_feature_mask: u32, shadow_filter: ShadowFilter) -> u32 {
+	let shared_mask = light_feature_mask | TOON_LIGHT_FEATURE_SHADOW_BITS;
+	match shadow_filter {
+		ShadowFilter::Hard => {
+			shared_mask & !TOON_LIGHT_FEATURE_SOFT_SHADOW
+		}
+		ShadowFilter::Pcss16 | ShadowFilter::Pcss32 => {
+			shared_mask & !TOON_LIGHT_FEATURE_SHADOW_COMPARE
+		}
+		ShadowFilter::Pcf3x3 => {
+			shared_mask
+		}
+	}
 }
 
 //==============================================================================
@@ -937,7 +973,11 @@ uniform sampler2D surfaceMaskTexture;
 uniform sampler2D shadeColorTexture;
 uniform sampler2D faceShadowTexture;
 uniform sampler2D hairShiftTexture;
+#ifdef TOON_NO_SHADOW_COMPARE
+uniform highp sampler2D shadowTexture;
+", shadow_pcss_glsl!(), "#else
 uniform sampler2DShadow shadowTexture;
+#endif
 out vec4 fragmentColor;
 const float RECIPROCAL_PI = 0.3183098862;
 struct ToonSurface {
@@ -1016,6 +1056,12 @@ float readShadow() {
 	if (projected.x < 0.0 || projected.x > 1.0 || projected.y < 0.0 || projected.y > 1.0 || projected.z > 1.0) {
 		return 1.0;
 	}
+#ifdef TOON_NO_SHADOW_COMPARE
+	return mix(1.0, readPercentageCloserSoftShadow(shadowTexture, projected, shadowTexelSize, shadowFilterSettings, gl_FragCoord.xy), shadowStrength);
+#else
+	if (!TOON_USES_SOFT_SHADOW) {
+		return mix(1.0, texture(shadowTexture, projected), shadowStrength);
+	}
 	float lit = 0.0;
 	for (int offsetY = -1; offsetY <= 1; ++offsetY) {
 		for (int offsetX = -1; offsetX <= 1; ++offsetX) {
@@ -1023,6 +1069,7 @@ float readShadow() {
 		}
 	}
 	return mix(1.0, lit / 9.0, shadowStrength);
+#endif
 }
 float readLocalShadow(int slot, vec3 position, vec3 normal) {
 	vec4 lightPosition = localShadowPositions[slot];
@@ -2634,16 +2681,25 @@ impl Default for ToonInstance {
 //==============================================================================
 /// 받을 그림자. (깊이 텍스처, 빛의 보기와 투영, 해상도, 세기 0 ~ 1)
 //==============================================================================
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ToonShadowInput {
+	/// 받은 맵의 판. (맵과 나눠 들어 해상도를 바꿔 다시 지은 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
+	target: Rc<Cell<ShadowTarget>>,
 	depth_texture: GlTexture,
 	light_view_projection_matrix: Matrix4,
 	/// f64 로 든 광원 행렬의 바탕. (카메라 상대 렌더링의 그림자 행렬)
 	light_basis: LightBasis,
 	resolution: i32,
 	strength: f64,
-	/// 셰이더 shadowBias 의 값. (read_shadow_bias)
+	/// 맵의 깊이와 노멀 치우침. (텍셀 단위, 거르기가 바뀌면 bias 를 다시 셈한다)
+	depth_bias: f64,
+	normal_bias: f64,
+	/// PCSS 빛 각반지름. (라디안, ShadowMap::get_light_angular_radius)
+	light_angular_radius: f64,
+	/// 셰이더 shadowBias 의 값. (read_shadow_bias, 반지름은 거르기를 따른다)
 	bias: [f64; 4],
+	/// 셰이더 shadowFilterSettings 의 값. (read_shadow_filter_settings)
+	filter_settings: [f64; 4],
 }
 
 //==============================================================================
@@ -2725,6 +2781,8 @@ struct SavedState {
 /// 받을 점광과 스포트라이트 그림자. (ShadowAtlas 에서 읽은 값)
 //==============================================================================
 struct ToonLocalShadowInput {
+	/// 받은 아틀라스의 판. (아틀라스와 나눠 들어 해상도나 칸 나눔이 바뀐 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
+	target: Rc<Cell<ShadowTarget>>,
 	depth_texture: GlTexture,
 	light_list: Vec<ShadowAtlasLight>,
 	grid_size: f64,
@@ -3323,6 +3381,8 @@ struct ToonProgramEntry {
 	light_version: Cell<u64>,
 	/// 점광 자리를 올린 렌더 원점. (원본 entry.lightOrigin)
 	light_origin: Cell<[f64; 3]>,
+	/// 해 그림자를 날 깊이로 읽는 몸인지. (빛 낱말의 shadowCompare 를 끈 PCSS 변형, 원본 entry.isShadowDepthRead, 그릴 때 비교를 끈 샘플러 객체를 묶는다)
+	is_shadow_depth_read: bool,
 }
 
 impl ToonProgramEntry {
@@ -3330,7 +3390,7 @@ impl ToonProgramEntry {
 	/// 프로그램 칸 짓기. (올린 프레임 번호와 빛 묶음은 비운 채로)
 	//==============================================================================
 	fn new(program: ShaderProgram) -> ToonProgramEntry {
-		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]) }
+		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), is_shadow_depth_read: false }
 	}
 }
 
@@ -3405,6 +3465,8 @@ pub struct ToonProgramPrewarmOptions<'a, 'q> {
 	pub light_set_list: &'a [&'a ToonLightSet],
 	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular" 중 더 켜질 것의 이름, pointSpot, pointDecay, pointRange 는 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, specular 는 하이라이트 세기를 0 보다 크게 할 때, 점광이 나타나거나 사라질 때의 짝(pointLights)은 주지 않아도 늘 짓는다, 원본 lightFeatureList)
 	pub light_feature_list: &'a [&'a [&'a str]],
+	/// 해 그림자를 받는 그리기에 더 맞춰 볼 거르기. (품질 단계를 바꿀 때 쓸 거르기의 변형을 미리 짓는다, 지금 거르기는 주지 않아도 짓는다, 원본 shadowFilterList)
+	pub shadow_filter_list: &'a [ShadowFilter],
 }
 
 //==============================================================================
@@ -3578,6 +3640,22 @@ pub struct ToonRenderer {
 	outline_fade_distance: [f64; 2],
 	/// 받을 점광과 스포트라이트 그림자.
 	local_shadow_input: Option<ToonLocalShadowInput>,
+	/// 해 그림자 거르기. (원본 #shadowFilter, 처음 Pcf3x3)
+	shadow_filter: ShadowFilter,
+	/// 해 그림자를 받는지. (품질 항목 ShadowEnabled, 꺼지면 set_shadow 로 받은 그림자를 읽지 않는다)
+	is_shadow_enabled: bool,
+	/// 점광과 스포트라이트 그림자를 받는지. (품질 항목 LocalShadowEnabled)
+	is_local_shadow_enabled: bool,
+	/// 거르기가 품질 항목 ShadowFilter 를 따르는지. (처음 따름, set_shadow_filter 를 부르면 끈다)
+	is_shadow_filter_quality_following: bool,
+	/// 해 그림자 받기가 품질 항목 ShadowEnabled 를 따르는지.
+	is_shadow_enabled_quality_following: bool,
+	/// 점광 그림자 받기가 품질 항목 LocalShadowEnabled 를 따르는지.
+	is_local_shadow_enabled_quality_following: bool,
+	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_quality_change_serial: Option<u64>,
+	/// PCSS 가 해 그림자 유닛을 날 깊이로 읽을 때 묶는 샘플러 객체. (처음 쓸 때 짓는다, 그리기가 &self 로 지어 Cell)
+	shadow_depth_sampler: Cell<Option<glow::Sampler>>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 프로그램의 정의와 색 텍스처 형식을 가른다)
 	color_space: ColorSpace,
 	/// create_texture, create_texture_async 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다, 비동기 퓨처가 같이 쥔다)
@@ -3824,16 +3902,17 @@ pub fn read_camera_roll(view_rotation: &[f32; 9], is_mirrored: bool) -> f64 {
 /// - `resolution`: 그림자 판 한 변의 텍셀 수.
 /// - `depth_bias`: 깊이 치우침. (텍셀 단위)
 /// - `normal_bias`: 노멀 치우침. (텍셀 단위)
+/// - `filter_radius`: 거르기 반지름. (텍셀, 3x3 PCF 는 1.5, read_shadow_filter_radius, 원본은 기본값 인자 SHADOW_FILTER_RADIUS)
 ///
 /// # 돌려줌
 /// [깊이 치우침 (0 ~ 1 깊이), 노멀 치우침 (월드 거리), 기울기 1 의 치우침 (0 ~ 1 깊이), 기울기 상한]
 //==============================================================================
-fn read_shadow_bias(light_view_projection_matrix: &Matrix4, resolution: i32, depth_bias: f64, normal_bias: f64) -> [f64; 4] {
+fn read_shadow_bias(light_view_projection_matrix: &Matrix4, resolution: i32, depth_bias: f64, normal_bias: f64, filter_radius: f64) -> [f64; 4] {
 	let elements = light_view_projection_matrix.read_elements();
 	let width_scale = crate::base::trigonometry::hypot_list(&[elements[0], elements[4], elements[8]]);
 	let depth_scale = crate::base::trigonometry::hypot_list(&[elements[2], elements[6], elements[10]]) * 0.5;
 	let texel_world_size = 2.0 / (width_scale.max(1e-6) * resolution.max(1) as f64);
-	[depth_bias * SHADOW_FILTER_RADIUS * texel_world_size * depth_scale, normal_bias * SHADOW_FILTER_RADIUS * texel_world_size, SHADOW_SLOPE_BIAS * texel_world_size * depth_scale, SHADOW_MAXIMUM_SLOPE]
+	[depth_bias * filter_radius * texel_world_size * depth_scale, normal_bias * filter_radius * texel_world_size, SHADOW_SLOPE_BIAS * texel_world_size * depth_scale, SHADOW_MAXIMUM_SLOPE]
 }
 
 //==============================================================================
@@ -4569,6 +4648,14 @@ impl ToonRenderer {
 			outline_distance_scale: [0.0, 0.5, 4.0],
 			outline_fade_distance: [0.0, 0.0],
 			local_shadow_input: None,
+			shadow_filter: ShadowFilter::Pcf3x3,
+			is_shadow_enabled: true,
+			is_local_shadow_enabled: true,
+			is_shadow_filter_quality_following: true,
+			is_shadow_enabled_quality_following: true,
+			is_local_shadow_enabled_quality_following: true,
+			applied_quality_change_serial: None,
+			shadow_depth_sampler: Cell::new(None),
 			color_space,
 			texture_quality_tracker: std::rc::Rc::new(TextureQualityTracker::new()),
 			ambient_occlusion_input: None,
@@ -5087,7 +5174,8 @@ impl ToonRenderer {
 	//==============================================================================
 	fn finish_solid_variant(&mut self, gl: &crate::GlContext, key: (u32, u32, bool, u32, u32), name: &str, started: Result<ShaderProgram, String>) {
 		let entry = match started.and_then(|program| ToonRenderer::finish_solid_entry(gl, program, key.2)) {
-			Ok(entry) => {
+			Ok(mut entry) => {
+				entry.is_shadow_depth_read = key.4 & TOON_LIGHT_FEATURE_SHADOW_COMPARE == 0;
 				Some(entry)
 			}
 			Err(error) => {
@@ -5318,7 +5406,8 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 그리기 줄에 담긴 것에 게임이 장면 중간에 쓸 조합까지 더해 미리 짓기. (원본 prewarmDrawQueue(queue, options), 유니티 ShaderVariantCollection 처럼 조합 목록을 준다)
 	/// - 줄이 담은 변형에 options 의 빛 기능 조합, 빛 묶음, 다른 줄이 읽은 변형을 더해 지금 담기지 않은 것까지 같은 열쇠로 짓는다. 그 밖은 prewarm_draw_queue 와 같다.
-	/// - 빛 기능 이름이 TOON_LIGHT_FEATURE_LIST(rampTexture 에서 specular 까지) 가운데 하나가 아니면 아무것도 짓지 않고 Err 로 돌려준다. (원본은 던진다)
+	/// - 빛 기능 이름이 TOON_LIGHT_FEATURE_LIST(rampTexture 에서 shadowCompare 까지) 가운데 하나가 아니면 아무것도 짓지 않고 Err 로 돌려준다. (원본은 던진다)
+	/// - shadow_filter_list 의 거르기마다 해 그림자를 받는 몸의 거르기 변형(softShadow, shadowCompare 비트)도 짓는다. (품질 단계를 바꾸는 프레임이 끊기지 않게)
 	/// - 몸마다 점광 고리 비트를 뒤집은 짝도 짓는다. (점광이 처음 나타나거나 모두 사라지는 프레임이 끊기지 않게, prewarm_draw_queue 도 같다)
 	///
 	/// # 인자
@@ -5375,13 +5464,13 @@ impl ToonRenderer {
 			let mut light_mask = 0;
 			for name in name_list.iter() {
 				let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|feature_name| feature_name == name) else {
-					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)", name));
+					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, softShadow, shadowCompare)", name));
 				};
 				light_mask |= 1 << index;
 			}
 			added_mask_list.push(light_mask);
 		}
-		let light_mask_list: Vec<u32> = options.light_set_list.iter().map(|light_set| self.read_light_feature_mask(light_set)).collect(); // 빛 낱말을 이 값으로 바꿔 맞춰 볼 것. (light_set_list)
+		let light_mask_list: Vec<u32> = options.light_set_list.iter().map(|light_set| self.read_light_feature_mask(light_set) & !TOON_LIGHT_FEATURE_SHADOW_BITS).collect(); // 빛 낱말을 이 값으로 바꿔 맞춰 볼 것. (light_set_list, 그림자 두 비트는 요청의 것을 쓴다)
 		let mut program_requests = queue.read_program_requests(self);
 		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested);
 		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
@@ -5405,10 +5494,19 @@ impl ToonRenderer {
 			};
 			let mut light_feature_mask_list: Vec<u32> = Vec::new();
 			for light_mask in light_mask_list.iter() {
-				light_feature_mask_list.push(*light_mask);
+				light_feature_mask_list.push(*light_mask | (base_light_mask & TOON_LIGHT_FEATURE_SHADOW_BITS));
 			}
 			for added_mask in added_mask_list.iter() {
 				light_feature_mask_list.push(base_light_mask | added_mask);
+			}
+			if !options.shadow_filter_list.is_empty() && base_mask & TOON_DRAW_FEATURE_SHADOW != 0 {
+				let mut base_mask_list = vec![base_light_mask];
+				base_mask_list.extend_from_slice(&light_feature_mask_list);
+				for shadow_filter in options.shadow_filter_list.iter() {
+					for light_mask in base_mask_list.iter() {
+						light_feature_mask_list.push(apply_shadow_filter_feature_bits(*light_mask, *shadow_filter));
+					}
+				}
 			}
 			for light_feature_mask in light_feature_mask_list {
 				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask, is_morphed, is_shadow_alpha_tested };
@@ -6177,6 +6275,9 @@ impl ToonRenderer {
 		}
 		unsafe {
 			crate::core::glstatecache::delete_texture(gl, self.empty_shadow_texture);
+			if let Some(shadow_depth_sampler) = self.shadow_depth_sampler.take() {
+				gl.delete_sampler(shadow_depth_sampler);
+			}
 			crate::core::glstatecache::delete_texture(gl, self.white_texture);
 		}
 	}
@@ -6787,6 +6888,8 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn begin_frame_with_render_origin(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		self.texture_quality_tracker.apply_if_changed(gl);
+		self.follow_quality_settings();
+		self.refresh_shadow_inputs();
 		self.apply_render_origin(render_origin);
 		self.view_projection_matrix = *view_projection_matrix;
 		self.frustum_planes = extract_frustum_planes(view_projection_matrix);
@@ -7488,7 +7591,7 @@ impl ToonRenderer {
 	//==============================================================================
 	fn write_frame_block_values(&self, values: &mut [f32; FRAME_BLOCK_FLOAT_COUNT]) {
 		values[0..16].copy_from_slice(&self.view_projection_matrix.elements);
-		let shadow_input = self.shadow_input.as_ref();
+		let shadow_input = self.read_active_shadow_input();
 		let render_origin = self.render_origin;
 		if let Some(shadow_input) = shadow_input {
 			if self.is_relative_pass {
@@ -7527,13 +7630,19 @@ impl ToonRenderer {
 		if let Some(shadow_input) = shadow_input {
 			values[60] = shadow_input.strength as f32;
 			values[61] = (1.0 / shadow_input.resolution.max(1) as f64) as f32;
-			// 해 그림자 치우침. (x 깊이, y 노멀 월드 거리, z 기울기 깊이, w 기울기 상한, read_shadow_bias)
+			// 해 그림자 치우침. (x 깊이, y 노멀 월드 거리, z 기울기 깊이, w 기울기 상한, read_shadow_bias, 반지름은 거르기를 따른다)
 			let shadow_bias = shadow_input.bias;
 			values[164] = shadow_bias[0] as f32;
 			values[165] = shadow_bias[1] as f32;
 			values[166] = shadow_bias[2] as f32;
 			values[167] = shadow_bias[3] as f32;
 		}
+		// 해 그림자 거르기. (x 셈 번호, y 표본 수, z 깊이 1 의 반그림자 텍셀, w 반지름 상한 텍셀, read_shadow_filter_settings, 받을 그림자가 없으면 3x3 PCF 값)
+		let shadow_filter_settings = shadow_input.map(|shadow_input| shadow_input.filter_settings).unwrap_or(DEFAULT_SHADOW_FILTER_SETTINGS);
+		values[172] = shadow_filter_settings[0] as f32;
+		values[173] = shadow_filter_settings[1] as f32;
+		values[174] = shadow_filter_settings[2] as f32;
+		values[175] = shadow_filter_settings[3] as f32;
 		// 모서리 어둠 텍스처의 화면 원점. (이번 프레임 뷰포트의 왼쪽 아래, 걸지 않았으면 0)
 		let ambient_occlusion_input = self.ambient_occlusion_input.as_ref();
 		values[62] = ambient_occlusion_input.map(|input| input.origin[0] as f32).unwrap_or(0.0);
@@ -7544,7 +7653,7 @@ impl ToonRenderer {
 		values[169] = self.frame_time as f32;
 		// 점광 그림자. (칸 넷의 자리, 앞, 위, 첫 칸과 점광마다의 칸 번호, 없으면 0)
 		values[68..164].fill(0.0);
-		if let Some(local_shadow_input) = self.local_shadow_input.as_ref() {
+		if let Some(local_shadow_input) = self.read_active_local_shadow_input() {
 			values[64] = local_shadow_input.grid_size as f32;
 			values[65] = local_shadow_input.tile_size as f32;
 			values[66] = local_shadow_input.texel_size as f32;
@@ -8163,8 +8272,10 @@ impl ToonRenderer {
 		let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
 		let mut is_ambient_occlusion_drawn = false;
 		if options.is_body_drawn {
+			// 그리기마다 건 빛 묶음도 점광 수 한도를 따르게. (바뀜 차례 번호가 같으면 아무것도 안 한다)
+			options.light_set.unwrap_or(&self.light_set).follow_quality_settings();
 			feature_mask = self.read_feature_mask(&options, is_morphed);
-			light_feature_mask = self.read_light_feature_mask(options.light_set.unwrap_or(&self.light_set));
+			light_feature_mask = self.read_shadow_feature_mask(feature_mask, self.read_light_feature_mask(options.light_set.unwrap_or(&self.light_set)), self.read_active_shadow_input().is_some());
 			let set_key = (options.material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
 			let is_ambient_occlusion_set = self.ambient_occlusion_input.is_some() && !self.is_shadow_pass && matches!(self.ambient_occlusion_program_table.get(&set_key), Some(Some(_)));
 			match self.read_body_ambient_occlusion(gl, options.material, is_ambient_occlusion_set, feature_mask, light_feature_mask, true) {
@@ -8426,7 +8537,7 @@ impl ToonRenderer {
 			let block_index = self.read_uniform_block(gl, &mut material_blocks);
 			self.bind_block(gl, &mut material_blocks, block_index);
 		}
-		ToonRenderer::bind_texture_2d(gl, SHADOW_TEXTURE_UNIT, self.shadow_input.map(|shadow_input| shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
+		ToonRenderer::bind_texture_2d(gl, SHADOW_TEXTURE_UNIT, self.read_active_shadow_input().map(|shadow_input| shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
 		self.bind_texture_unit(gl, EMISSIVE_TEXTURE_UNIT, options.emissive_texture);
 		self.bind_texture_unit(gl, DECAL_TEXTURE_UNIT, options.decal_texture);
@@ -8439,7 +8550,7 @@ impl ToonRenderer {
 		self.bind_texture_unit(gl, FACE_SHADOW_TEXTURE_UNIT, options.face_shadow_texture);
 		// 머리카락 이동 텍스처는 하이라이트를 켠 그리기만 묶는다. (원본 DRAW_STATE_HAIR_SHIFT_TEXTURE)
 		self.bind_texture_unit(gl, HAIR_SHIFT_TEXTURE_UNIT, if is_hair_highlight_given(&options) { options.hair_shift_texture } else { None });
-		ToonRenderer::bind_texture_2d(gl, LOCAL_SHADOW_TEXTURE_UNIT, self.local_shadow_input.as_ref().map(|local_shadow_input| local_shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
+		ToonRenderer::bind_texture_2d(gl, LOCAL_SHADOW_TEXTURE_UNIT, self.read_active_local_shadow_input().map(|local_shadow_input| local_shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		if let Some(ambient_occlusion_input) = self.ambient_occlusion_input.as_ref() {
 			ToonRenderer::bind_texture_2d(gl, AMBIENT_OCCLUSION_TEXTURE_UNIT, ambient_occlusion_input.texture);
 		}
@@ -8457,7 +8568,15 @@ impl ToonRenderer {
 		}
 		ToonRenderer::apply_cull_face(gl, glow::BACK);
 		ToonRenderer::apply_vertex_array(gl, body_vertex_array);
+		// PCSS 몸은 해 그림자 유닛을 비교를 끈 샘플러 객체로 읽고, 그린 뒤 바로 풀어 다른 프로그램의 비교 읽기를 지킨다.
+		let is_shadow_depth_read = solid_entry.is_shadow_depth_read;
+		if is_shadow_depth_read {
+			self.bind_shadow_depth_sampler(gl, true);
+		}
 		draw_elements(gl, index_start, index_count);
+		if is_shadow_depth_read {
+			self.bind_shadow_depth_sampler(gl, false);
+		}
 		unsafe {
 			if is_transparent {
 				crate::core::glstatecache::disable(gl, glow::BLEND);
@@ -8689,7 +8808,7 @@ impl ToonRenderer {
 		self.frame_serial += 1;
 		self.local_shadow_input = shadow_atlas.map(|shadow_atlas| {
 			let resolution = shadow_atlas.get_resolution().max(1) as f64;
-			ToonLocalShadowInput { depth_texture: shadow_atlas.get_depth_texture(), light_list: shadow_atlas.get_lights().to_vec(), grid_size: shadow_atlas.get_grid_size() as f64, tile_size: shadow_atlas.get_tile_size() as f64 / resolution, texel_size: 1.0 / resolution, strength: strength.clamp(0.0, 1.0) }
+			ToonLocalShadowInput { target: shadow_atlas.get_shared_target(), depth_texture: shadow_atlas.get_depth_texture(), light_list: shadow_atlas.get_lights().to_vec(), grid_size: shadow_atlas.get_grid_size() as f64, tile_size: shadow_atlas.get_tile_size() as f64 / resolution, texel_size: 1.0 / resolution, strength: strength.clamp(0.0, 1.0) }
 		});
 	}
 
@@ -8817,11 +8936,357 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn set_shadow(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
 		self.frame_serial += 1;
+		let shadow_filter = self.shadow_filter;
 		self.shadow_input = shadow_map.map(|shadow_map| {
 			let light_view_projection_matrix = *shadow_map.get_light_view_projection_matrix();
 			let resolution = shadow_map.get_resolution();
-			ToonShadowInput { depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix, light_basis: *shadow_map.get_light_basis(), resolution, strength, bias: read_shadow_bias(&light_view_projection_matrix, resolution, shadow_map.get_depth_bias(), shadow_map.get_normal_bias()) }
+			let depth_bias = shadow_map.get_depth_bias();
+			let normal_bias = shadow_map.get_normal_bias();
+			let light_angular_radius = shadow_map.get_light_angular_radius();
+			ToonShadowInput { target: shadow_map.get_shared_target(), depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix, light_basis: *shadow_map.get_light_basis(), resolution, strength, depth_bias, normal_bias, light_angular_radius, bias: read_shadow_bias(&light_view_projection_matrix, resolution, depth_bias, normal_bias, read_shadow_filter_radius(shadow_filter)), filter_settings: read_shadow_filter_settings(&light_view_projection_matrix, resolution, shadow_filter, light_angular_radius) }
 		});
+	}
+
+	//==============================================================================
+	/// 받은 해 그림자의 치우침과 거르기 값을 지금 거르기와 판으로 다시 셈하기. (거르기를 바꿀 때와 판을 다시 지었을 때)
+	//==============================================================================
+	fn refresh_shadow_input_values(&mut self) {
+		let shadow_filter = self.shadow_filter;
+		if let Some(shadow_input) = self.shadow_input.as_mut() {
+			shadow_input.bias = read_shadow_bias(&shadow_input.light_view_projection_matrix, shadow_input.resolution, shadow_input.depth_bias, shadow_input.normal_bias, read_shadow_filter_radius(shadow_filter));
+			shadow_input.filter_settings = read_shadow_filter_settings(&shadow_input.light_view_projection_matrix, shadow_input.resolution, shadow_filter, shadow_input.light_angular_radius);
+		}
+	}
+
+	//==============================================================================
+	/// 해 그림자 거르기 설정. (ShadowFilter, 처음 Pcf3x3, 원본 setShadowFilter)
+	/// - Hard 는 비교 읽기 한 번(하드웨어 쌍선형 비교, 유니티 URP 부드러운 그림자 끔), Pcf3x3 은 3x3 PCF, Pcss16 과 Pcss32 는 PCSS(가린 것 찾기와 거르기 16, 32 탭)다.
+	/// - 거르기마다 셰이더 변형이 다르다. (빛 낱말의 softShadow, shadowCompare) 처음 쓰는 거르기는 변형을 짓는 동안 기본 몸(3x3 PCF)으로 그린다.
+	/// - 치우침 반지름도 거르기를 따른다. (read_shadow_filter_radius, Hard 1 텍셀, 나머지 1.5 텍셀)
+	/// - PCSS 빛 크기는 ShadowMap::set_light_angular_radius 다. 점광과 스포트라이트 그림자(아틀라스)는 거르기와 상관없이 3x3 PCF 다.
+	/// - 부르면 품질 항목 ShadowFilter 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `shadow_filter`: ShadowFilter.
+	///
+	/// # 예제
+	/// 해 그림자를 PCSS 32 로
+	/// ```rust,no_run
+	/// use vanilla::{ShadowFilter, ToonRenderer};
+	///
+	/// fn use_soft_shadows(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_shadow_filter(ShadowFilter::Pcss32);
+	/// 	println!("{:?}", renderer.get_shadow_filter());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_filter(&mut self, shadow_filter: ShadowFilter) {
+		self.is_shadow_filter_quality_following = false;
+		self.apply_shadow_filter(shadow_filter);
+	}
+
+	//==============================================================================
+	/// 해 그림자 거르기 걸기. (따름을 건드리지 않는다, set_shadow_filter 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_shadow_filter(&mut self, shadow_filter: ShadowFilter) {
+		if shadow_filter == self.shadow_filter {
+			return;
+		}
+		self.shadow_filter = shadow_filter;
+		self.refresh_shadow_input_values();
+		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// 해 그림자 거르기 반환. (원본 getShadowFilter)
+	///
+	/// # 돌려줌
+	/// ShadowFilter.
+	//==============================================================================
+	pub fn get_shadow_filter(&self) -> ShadowFilter {
+		self.shadow_filter
+	}
+
+	//==============================================================================
+	/// 해 그림자 받기 설정. (끄면 set_shadow 로 받은 그림자를 그대로 두고 읽지 않는다, 유니티 URP 의 Main Light Cast Shadows 끔, 원본 setShadowEnabled)
+	/// - ToonDrawQueue::draw_shadows 도 이 값을 보고 드리우개 패스를 건너뛴다.
+	/// - 부르면 품질 항목 ShadowEnabled 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `is_enabled`: 받을지.
+	///
+	/// # 예제
+	/// 해 그림자 받기를 잠시 끄기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn disable_shadows(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_shadow_enabled(false);
+	/// 	println!("{}", renderer.is_shadow_enabled());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_enabled(&mut self, is_enabled: bool) {
+		self.is_shadow_enabled_quality_following = false;
+		self.apply_shadow_enabled(is_enabled);
+	}
+
+	//==============================================================================
+	/// 해 그림자 받기 걸기. (따름을 건드리지 않는다)
+	//==============================================================================
+	fn apply_shadow_enabled(&mut self, is_enabled: bool) {
+		if is_enabled == self.is_shadow_enabled {
+			return;
+		}
+		self.is_shadow_enabled = is_enabled;
+		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// 해 그림자를 받는지 반환. (원본 isShadowEnabled)
+	///
+	/// # 돌려줌
+	/// 받으면 true.
+	//==============================================================================
+	pub fn is_shadow_enabled(&self) -> bool {
+		self.is_shadow_enabled
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자 받기 설정. (끄면 set_local_shadows 로 받은 아틀라스를 그대로 두고 읽지 않는다, 유니티 URP 의 Additional Lights Cast Shadows 끔, 원본 setLocalShadowEnabled)
+	/// - ToonDrawQueue::draw_local_shadows 도 이 값을 보고 드리우개 패스를 건너뛴다.
+	/// - 부르면 품질 항목 LocalShadowEnabled 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `is_enabled`: 받을지.
+	///
+	/// # 예제
+	/// 점광 그림자 받기를 끄기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn disable_local_shadows(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_local_shadow_enabled(false);
+	/// 	println!("{}", renderer.is_local_shadow_enabled());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_local_shadow_enabled(&mut self, is_enabled: bool) {
+		self.is_local_shadow_enabled_quality_following = false;
+		self.apply_local_shadow_enabled(is_enabled);
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자 받기 걸기. (따름을 건드리지 않는다)
+	//==============================================================================
+	fn apply_local_shadow_enabled(&mut self, is_enabled: bool) {
+		if is_enabled == self.is_local_shadow_enabled {
+			return;
+		}
+		self.is_local_shadow_enabled = is_enabled;
+		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자를 받는지 반환. (원본 isLocalShadowEnabled)
+	///
+	/// # 돌려줌
+	/// 받으면 true.
+	//==============================================================================
+	pub fn is_local_shadow_enabled(&self) -> bool {
+		self.is_local_shadow_enabled
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라와 빛의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 툰 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter, LocalShadowEnabled, PointLightLimit(기본 빛 묶음, ToonLightSet::set_quality_following) 넷이다. 다른 항목은 무시한다.
+	/// - true 면 다음 begin_frame 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::ShadowEnabled, ShadowFilter, LocalShadowEnabled, PointLightLimit)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 거르기를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ShadowFilter, ToonRenderer};
+	///
+	/// fn follow_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_shadow_filter(ShadowFilter::Hard);
+	/// 	renderer.set_quality_following(QualityItem::ShadowFilter, true);
+	/// 	println!("{}", renderer.is_quality_following(QualityItem::ShadowFilter));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		match item {
+			QualityItem::ShadowEnabled => {
+				self.is_shadow_enabled_quality_following = is_following;
+			}
+			QualityItem::ShadowFilter => {
+				self.is_shadow_filter_quality_following = is_following;
+			}
+			QualityItem::LocalShadowEnabled => {
+				self.is_local_shadow_enabled_quality_following = is_following;
+			}
+			QualityItem::PointLightLimit => {
+				self.light_set.set_quality_following(item, is_following);
+				return;
+			}
+			_ => {
+				return;
+			}
+		}
+		if is_following {
+			self.applied_quality_change_serial = None;
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (툰 렌더러가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		match item {
+			QualityItem::ShadowEnabled => {
+				self.is_shadow_enabled_quality_following
+			}
+			QualityItem::ShadowFilter => {
+				self.is_shadow_filter_quality_following
+			}
+			QualityItem::LocalShadowEnabled => {
+				self.is_local_shadow_enabled_quality_following
+			}
+			QualityItem::PointLightLimit => {
+				self.light_set.is_quality_following(item)
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, begin_frame 이 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, 기본 빛 묶음의 점광 수 한도도 따르게 한다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self) {
+		self.light_set.follow_quality_settings();
+		if !self.is_shadow_enabled_quality_following && !self.is_shadow_filter_quality_following && !self.is_local_shadow_enabled_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial = Some(change_serial);
+		if self.is_shadow_enabled_quality_following {
+			self.apply_shadow_enabled(quality_values.shadow_enabled);
+		}
+		if self.is_shadow_filter_quality_following {
+			self.apply_shadow_filter(quality_values.shadow_filter);
+		}
+		if self.is_local_shadow_enabled_quality_following {
+			self.apply_local_shadow_enabled(quality_values.local_shadow_enabled);
+		}
+	}
+
+	//==============================================================================
+	/// 받은 그림자 판이 해상도를 바꿨으면 새 텍스처로 다시 받기. (원본 refreshShadowInputs, begin_frame 이 부른다, ShadowMap::set_resolution, ShadowAtlas::set_resolution 이나 품질 따름으로 판을 다시 지었을 때, 아틀라스는 칸 나눔이 바뀌었을 때도)
+	/// - 러스트는 받은 객체를 들 수 없어 맵과 나눠 든 판(Rc<Cell<ShadowTarget>>)을 견준다. 빛 행렬과 아틀라스 빛 목록은 set_shadow, set_local_shadows 때의 것 그대로다.
+	//==============================================================================
+	fn refresh_shadow_inputs(&mut self) {
+		let mut is_shadow_changed = false;
+		if let Some(shadow_input) = self.shadow_input.as_mut() {
+			let target = shadow_input.target.get();
+			if target.depth_texture != shadow_input.depth_texture || target.resolution != shadow_input.resolution {
+				shadow_input.depth_texture = target.depth_texture;
+				shadow_input.resolution = target.resolution;
+				is_shadow_changed = true;
+			}
+		}
+		if is_shadow_changed {
+			self.refresh_shadow_input_values();
+			self.frame_serial += 1;
+		}
+		if let Some(local_shadow_input) = self.local_shadow_input.as_mut() {
+			let target = local_shadow_input.target.get();
+			let resolution = target.resolution.max(1) as f64;
+			let tile_size = target.tile_size as f64 / resolution;
+			if target.depth_texture != local_shadow_input.depth_texture || target.grid_size as f64 != local_shadow_input.grid_size || tile_size != local_shadow_input.tile_size {
+				local_shadow_input.depth_texture = target.depth_texture;
+				local_shadow_input.grid_size = target.grid_size as f64;
+				local_shadow_input.tile_size = tile_size;
+				local_shadow_input.texel_size = 1.0 / resolution;
+				self.frame_serial += 1;
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이번 프레임에 읽을 해 그림자. (받을 그림자가 있고 받기가 켜졌을 때, 아니면 None, 원본 readActiveShadowInput)
+	//==============================================================================
+	fn read_active_shadow_input(&self) -> Option<&ToonShadowInput> {
+		if self.is_shadow_enabled { self.shadow_input.as_ref() } else { None }
+	}
+
+	//==============================================================================
+	/// 이번 프레임에 읽을 점광과 스포트라이트 그림자. (받을 아틀라스가 있고 받기가 켜졌을 때, 아니면 None, 원본 readActiveLocalShadowInput)
+	//==============================================================================
+	fn read_active_local_shadow_input(&self) -> Option<&ToonLocalShadowInput> {
+		if self.is_local_shadow_enabled { self.local_shadow_input.as_ref() } else { None }
+	}
+
+	//==============================================================================
+	/// 그리기가 쓰는 해 그림자 거르기 비트를 빛 낱말에 걸기. (softShadow, shadowCompare, 원본 readShadowFeatureMask)
+	/// - 해 그림자를 받지 않는 그리기와 받을 그림자가 없을 때는 두 비트를 모두 켠다. (그림자 글이 돌지 않으니 열쇠를 하나로 모은다)
+	/// - Hard 는 softShadow 를 끄고, PCSS 는 shadowCompare 를 끈다. (PCSS 변형에서 softShadow 는 글을 바꾸지 않아 켠다)
+	/// - is_shadow_received 는 해 그림자를 받는 프레임인지다. (그리기는 받은 그림자가 있고 받기가 켜졌는지, 미리 짓기는 받기가 켜졌는지만 본다, 원본 기본값 인자)
+	//==============================================================================
+	pub(crate) fn read_shadow_feature_mask(&self, feature_mask: u32, light_feature_mask: u32, is_shadow_received: bool) -> u32 {
+		if feature_mask & TOON_DRAW_FEATURE_SHADOW == 0 || !is_shadow_received {
+			return light_feature_mask | TOON_LIGHT_FEATURE_SHADOW_BITS;
+		}
+		apply_shadow_filter_feature_bits(light_feature_mask, self.shadow_filter)
+	}
+
+	//==============================================================================
+	/// 해 그림자 유닛의 샘플러 객체 걸기. (PCSS 변형이면 비교를 끈 샘플러 객체, 아니면 풀어 텍스처의 비교 설정으로 읽게, 원본 bindShadowDepthSampler)
+	/// - 샘플러 객체는 처음 쓸 때 짓는다. 짓지 못하면 묶지 않는다. (그 프레임 PCSS 몸의 읽기는 정의되지 않은 값이라 한 번 알린다)
+	//==============================================================================
+	fn bind_shadow_depth_sampler(&self, gl: &crate::GlContext, is_shadow_depth_read: bool) {
+		unsafe {
+			if !is_shadow_depth_read {
+				gl.bind_sampler(SHADOW_TEXTURE_UNIT, None);
+				return;
+			}
+			if self.shadow_depth_sampler.get().is_none() {
+				match create_shadow_depth_sampler(gl) {
+					Ok(sampler) => {
+						self.shadow_depth_sampler.set(Some(sampler));
+					}
+					Err(error) => {
+						eprintln!("[ToonRenderer] 날 깊이 샘플러 객체를 짓지 못했다: {}", error);
+						return;
+					}
+				}
+			}
+			gl.bind_sampler(SHADOW_TEXTURE_UNIT, self.shadow_depth_sampler.get());
+		}
 	}
 
 	//==============================================================================
@@ -9044,11 +9509,11 @@ mod tests {
 	#[test]
 	fn shadow_bias_matches_original() {
 		let orthographic_matrix = Matrix4::create_orthographic(-40.0, 40.0, -40.0, 40.0, 1.0, 100.0);
-		assert_eq!(read_shadow_bias(&orthographic_matrix, 512, 1.0, 1.0), [0.002367424204942037, 0.2343749965075404, 0.003945707008236728, 10.0]);
-		assert_eq!(read_shadow_bias(&orthographic_matrix, 2048, 0.5, 2.0), [0.00029592802561775465, 0.1171874982537702, 0.000986426752059182, 10.0]);
+		assert_eq!(read_shadow_bias(&orthographic_matrix, 512, 1.0, 1.0, read_shadow_filter_radius(ShadowFilter::Pcf3x3)), [0.002367424204942037, 0.2343749965075404, 0.003945707008236728, 10.0]);
+		assert_eq!(read_shadow_bias(&orthographic_matrix, 2048, 0.5, 2.0, read_shadow_filter_radius(ShadowFilter::Pcf3x3)), [0.00029592802561775465, 0.1171874982537702, 0.000986426752059182, 10.0]);
 		let mut light_matrix = Matrix4::create_orthographic(-8.0, 8.0, -8.0, 8.0, 1.0, 100.0);
 		light_matrix.multiply(&Matrix4::create_look_at(Vector3::create(5.0, 50.0, 15.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0)));
-		assert_eq!(read_shadow_bias(&light_matrix, 2048, 1.0, 1.0), [0.00011837121009714387, 0.011718749747447212, 0.00019728535016190642, 10.0]);
+		assert_eq!(read_shadow_bias(&light_matrix, 2048, 1.0, 1.0, read_shadow_filter_radius(ShadowFilter::Pcf3x3)), [0.00011837121009714387, 0.011718749747447212, 0.00019728535016190642, 10.0]);
 	}
 
 	//==============================================================================
@@ -9247,7 +9712,7 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 프레임 값은 프레임 블록 ToonFrame(std140, 172 float)으로만 올린다. 세 프로그램의 정점 셰이더와 몸, 바깥선 조각 셰이더가 같은 선언을 쓰고, 선언은 원본과 글자까지 같다. (원본 jsubo 의 FRAME_BLOCK_CHUNK)
+	/// 프레임 값은 프레임 블록 ToonFrame(std140, 176 float)으로만 올린다. 세 프로그램의 정점 셰이더와 몸, 바깥선 조각 셰이더가 같은 선언을 쓰고, 선언은 원본과 글자까지 같다. (원본 jsubo 의 FRAME_BLOCK_CHUNK)
 	//==============================================================================
 	#[test]
 	fn frame_values_are_declared_in_frame_block_like_original() {
@@ -9273,7 +9738,7 @@ mod tests {
 		let chunk = &original[start..start + original[start..].find("`;").expect("원본 블록 끝")];
 		assert_eq!(chunk, FRAME_BLOCK_CHUNK);
 		assert!(FRAME_BLOCK_CHUNK.contains("float ambientOcclusionDirectLightingStrength;"));
-		assert_eq!(FRAME_BLOCK_FLOAT_COUNT, 172);
+		assert_eq!(FRAME_BLOCK_FLOAT_COUNT, 176);
 		assert_eq!(FRAME_BLOCK_BINDING, 2);
 	}
 }

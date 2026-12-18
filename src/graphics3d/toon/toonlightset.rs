@@ -44,9 +44,11 @@
 //! assert_eq!(light_set.get_point_light_count(), 1);
 //! ```
 //==============================================================================
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::core::graphic::GlTexture;
+use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ShadowAtlasLightSource};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기)
@@ -347,7 +349,8 @@ fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
 #[derive(Debug)]
 pub struct ToonLightSet {
 	id: u32,
-	version: u64,
+	/// 고친 판. (품질 따름이 &self 로 한도를 바꿀 때도 올라 Cell)
+	version: Cell<u64>,
 	sun_direction: [f64; 3],
 	sun_color: [f64; 3],
 	sky_color: [f64; 3],
@@ -361,10 +364,15 @@ pub struct ToonLightSet {
 	is_light_intensity_limited: bool,
 	specular: ToonSpecular,
 	point_light_list: Vec<ToonPointLight>,
-	point_light_limit: usize,
+	/// 셰이더에 넣을 점광 수의 한도. (품질 항목 PointLightLimit 을 따르면 그리기 입구에서 &self 로 바뀌어 Cell)
+	point_light_limit: Cell<usize>,
 	shade_ramp: ToonShadeRamp,
 	ramp_texture: Option<GlTexture>,
 	light_model: ToonLightModel,
+	/// 점광 수의 한도가 품질 항목 PointLightLimit 을 따르는지. (처음 따름, set_point_light_limit 을 부르면 끈다)
+	is_point_light_limit_quality_following: Cell<bool>,
+	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 }
 
 impl Default for ToonLightSet {
@@ -386,7 +394,7 @@ impl Clone for ToonLightSet {
 	fn clone(&self) -> Self {
 		ToonLightSet {
 			id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed),
-			version: self.version,
+			version: self.version.clone(),
 			sun_direction: self.sun_direction,
 			sun_color: self.sun_color,
 			sky_color: self.sky_color,
@@ -399,10 +407,12 @@ impl Clone for ToonLightSet {
 			is_light_intensity_limited: self.is_light_intensity_limited,
 			specular: self.specular,
 			point_light_list: self.point_light_list.clone(),
-			point_light_limit: self.point_light_limit,
+			point_light_limit: self.point_light_limit.clone(),
 			shade_ramp: self.shade_ramp.clone(),
 			ramp_texture: self.ramp_texture,
 			light_model: self.light_model,
+			is_point_light_limit_quality_following: self.is_point_light_limit_quality_following.clone(),
+			applied_quality_change_serial: self.applied_quality_change_serial.clone(),
 		}
 	}
 }
@@ -417,7 +427,7 @@ impl ToonLightSet {
 	pub fn new() -> ToonLightSet {
 		let mut light_set = ToonLightSet {
 			id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed),
-			version: 0,
+			version: Cell::new(0),
 			sun_direction: [-0.4, -1.0, -0.3],
 			sun_color: [0.84, 0.8, 0.74],
 			sky_color: [0.3, 0.33, 0.42],
@@ -430,10 +440,12 @@ impl ToonLightSet {
 			is_light_intensity_limited: true,
 			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
 			point_light_list: Vec::new(),
-			point_light_limit: TOON_MAXIMUM_POINT_LIGHTS,
+			point_light_limit: Cell::new(TOON_MAXIMUM_POINT_LIGHTS),
 			shade_ramp: ToonShadeRamp::default(),
 			ramp_texture: None,
 			light_model: ToonLightModel::default(),
+			is_point_light_limit_quality_following: Cell::new(true),
+			applied_quality_change_serial: Cell::new(None),
 		};
 		light_set.set_shade(ToonShade::default());
 		light_set
@@ -442,8 +454,8 @@ impl ToonLightSet {
 	//==============================================================================
 	/// 고친 판 올리기.
 	//==============================================================================
-	fn mark_changed(&mut self) {
-		self.version += 1;
+	fn mark_changed(&self) {
+		self.version.set(self.version.get() + 1);
 	}
 
 	//==============================================================================
@@ -463,7 +475,7 @@ impl ToonLightSet {
 	/// 판 번호.
 	//==============================================================================
 	pub fn get_version(&self) -> u64 {
-		self.version
+		self.version.get()
 	}
 
 	//==============================================================================
@@ -723,13 +735,99 @@ impl ToonLightSet {
 
 	//==============================================================================
 	/// 셰이더에 넣을 점광 수의 한도 설정. (0 ~ TOON_MAXIMUM_POINT_LIGHTS, 가벼운 길에서 줄인다)
+	/// - 부르면 품질 항목 PointLightLimit 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `point_light_limit`: 한도.
 	//==============================================================================
 	pub fn set_point_light_limit(&mut self, point_light_limit: usize) {
-		self.point_light_limit = point_light_limit.min(TOON_MAXIMUM_POINT_LIGHTS);
+		self.is_point_light_limit_quality_following.set(false);
+		self.apply_point_light_limit(point_light_limit);
 		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 점광 수의 한도 걸기. (따름을 건드리지 않는다, 값이 바뀌었으면 true, 원본 applyPointLightLimit)
+	//==============================================================================
+	fn apply_point_light_limit(&self, point_light_limit: usize) -> bool {
+		let next_point_light_limit = point_light_limit.min(TOON_MAXIMUM_POINT_LIGHTS);
+		let is_changed = next_point_light_limit != self.point_light_limit.get();
+		self.point_light_limit.set(next_point_light_limit);
+		is_changed
+	}
+
+	//==============================================================================
+	/// 점광 수의 한도 반환. (원본 getPointLightLimit)
+	///
+	/// # 돌려줌
+	/// 한도. (0 ~ TOON_MAXIMUM_POINT_LIGHTS)
+	//==============================================================================
+	pub fn get_point_light_limit(&self) -> usize {
+		self.point_light_limit.get()
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 URP 의 Per Object Limit 를 렌더 파이프라인 애셋에서 받는 꼴)
+	/// - 빛 묶음이 따르는 항목은 PointLightLimit 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 그리기에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::PointLightLimit)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 점광 수 한도를 품질 단계에 다시 맡기기
+	/// ```rust
+	/// use vanilla::{QualityItem, ToonLightSet};
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// light_set.set_point_light_limit(2);
+	/// assert!(!light_set.is_quality_following(QualityItem::PointLightLimit));
+	/// light_set.set_quality_following(QualityItem::PointLightLimit, true);
+	/// assert!(light_set.is_quality_following(QualityItem::PointLightLimit));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::PointLightLimit {
+			return;
+		}
+		self.is_point_light_limit_quality_following.set(is_following);
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (빛 묶음이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		item == QualityItem::PointLightLimit && self.is_point_light_limit_quality_following.get()
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, ToonRenderer 가 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 걸고, 한도가 바뀌었을 때만 판 번호를 올린다)
+	/// - 그리기 옵션으로 받은 빛 묶음은 &ToonLightSet 이라 한도와 판은 Cell 이다. (원본은 객체 안 값을 바로 고친다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self) {
+		if !self.is_point_light_limit_quality_following.get() {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		if self.apply_point_light_limit(quality_values.point_light_limit.max(0) as usize) {
+			self.mark_changed();
+		}
 	}
 
 	//==============================================================================
@@ -739,7 +837,7 @@ impl ToonLightSet {
 	/// 셰이더에 넣을 점광 수.
 	//==============================================================================
 	pub fn get_point_light_count(&self) -> usize {
-		self.point_light_list.len().min(self.point_light_limit)
+		self.point_light_list.len().min(self.point_light_limit.get())
 	}
 
 	//==============================================================================

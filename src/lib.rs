@@ -147,7 +147,7 @@ pub use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 pub use crate::graphics3d::bloomeffect::BloomEffect;
 pub use crate::graphics3d::material::{ImageDescription, ImageDescriptionLoadFuture, ImageDescriptionOptions, ImageSource, Material, MaterialDescription};
 pub use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-pub use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowAtlasTile, ShadowMap, ShadowUpdateMode, DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION, SHADOW_ATLAS_MAXIMUM_LIGHTS, read_point_light_shadow_far, read_point_light_shadow_near};
+pub use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowAtlasTile, ShadowMap, ShadowUpdateMode, DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS, SHADOW_PCSS_GLSL, read_point_light_shadow_far, read_point_light_shadow_near, read_shadow_filter_radius, read_shadow_filter_settings};
 pub use crate::graphics3d::skinnedmodel::{AnimationClip, AnimationPath, Drawable, MeshDescription, MorphTarget, Skin, SkinnedModel, SkinnedModelNode, MORPH_TARGET_MAXIMUM};
 pub use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 pub use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};

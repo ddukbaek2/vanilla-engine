@@ -14,12 +14,18 @@
 //!   begin_render 가 &self 로 캐시를 고치므로 캐시는 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다)
 //! - 카메라 상대 렌더링: 광원 보기의 이동(텍셀 맞춤을 한 것)과 초점을 f64 로 들고(LightBasis), get_relative_light_view_projection_matrix(원점) 가 원점을 뺀 점을 받는 행렬을 짓는다.
 //!   아틀라스 칸은 빛의 자리를 원점에 둔 relative_view_projection_matrix 와 빛의 f64 자리 position 을 같이 든다. (ToonRenderer::set_camera_relative_rendering)
+//! - 품질 따름: new_from_quality 로 지으면 해상도가 품질 항목(ShadowResolution, LocalShadowResolution, LocalShadowTileResolution)을 따르고 begin_render 가 바뀜 차례 번호를 보고 다시 짓는다.
+//!   begin_render 와 ToonDrawQueue 가 &self 로 받으므로 판(프레임버퍼, 깊이 텍스처, 해상도)은 Rc<Cell> 에, 아틀라스 칸 나눔은 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다)
+//!   판을 받은 ToonRenderer 는 같은 Rc 를 들고 begin_frame 에서 새 판으로 바꿔 든다. (원본은 받은 객체를 든다)
+//! - 해 그림자 거르기(ShadowFilter)의 셰이더 값과 치우침 반지름, PCSS 셰이더 조각은 여기 두고 ToonRenderer 와 SkinnedModelRenderer 가 같이 쓴다. (read_shadow_filter_settings, read_shadow_filter_radius, SHADOW_PCSS_GLSL)
 //==============================================================================
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use crate::base::matrix4::Matrix4;
 use crate::base::vector3::Vector3;
 use crate::core::graphic::GlTexture;
+use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::GlFramebuffer;
 
 //==============================================================================
@@ -40,6 +46,80 @@ pub const SHADOW_ATLAS_MAXIMUM_LIGHTS: usize = 4;
 /// 해 그림자 치우침의 기본값. (그림자 텍셀 단위, 유니티 URP 애셋의 Depth Bias 1, Normal Bias 1 과 같은 단위와 값)
 const DEFAULT_SHADOW_DEPTH_BIAS: f64 = 1.0;
 const DEFAULT_SHADOW_NORMAL_BIAS: f64 = 1.0;
+
+/// 해 그림자 거르기의 치우침 반지름. (텍셀, ShadowMap::set_bias 의 텍셀 단위 치우침에 곱한다, read_shadow_filter_radius)
+/// - 거르기가 받는 자리에서 멀리 읽을수록 치우침도 키운다. 유니티 URP ShadowUtils.GetShadowBias 는 부드러운 그림자일 때만 깊이와 노멀 치우침에
+///   커널 반지름(Low 3x3 1.5, Medium 5x5 2.5, High 7x7 3.5)을 곱하고, 부드러운 그림자를 끄면 곱하지 않는다. (1 배)
+/// - hard 는 1, pcf3x3 은 1.5 다. PCSS 는 거르기 반지름이 반그림자 폭을 따라 바뀌어 pcf3x3 과 같은 1.5 를 바탕으로 두고, 기울기 비례 치우침이 나머지를 맡는다.
+const SHADOW_FILTER_HARD_RADIUS: f64 = 1.0;
+const SHADOW_FILTER_SOFT_RADIUS: f64 = 1.5;
+
+/// PCSS 빛의 처음 각반지름. (라디안, 0.4.1 설계 C D1 의 기본값, ShadowMap::set_light_angular_radius)
+/// - 해는 평행광이라 빛의 크기를 각도로 받는다. 반그림자 폭 = (받는 깊이 - 가린 깊이) x tan(각반지름). (유니티 HDRP 방향광의 Angular Diameter 와 같은 뜻, 그 값의 반)
+pub const DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS: f64 = 0.02;
+
+/// PCSS 가린 것 찾기와 거르기 반지름의 상한. (텍셀, 0.4.1 설계 C D1 의 maximumRadius)
+const SHADOW_PCSS_MAXIMUM_RADIUS: f64 = 16.0;
+
+/// 해 그림자 거르기 셈 번호. (read_shadow_filter_settings 의 첫 칸, 셰이더가 읽는 값)
+const SHADOW_FILTER_MODE_HARD: f64 = 0.0;
+const SHADOW_FILTER_MODE_PCF: f64 = 1.0;
+const SHADOW_FILTER_MODE_PCSS: f64 = 2.0;
+
+/// PCSS 셰이더 조각. (툰 렌더러와 스킨 모델 렌더러가 같이 쓴다, 날 깊이를 읽는 highp sampler2D 로 손으로 견준다, 원본 SHADOW_PCSS_GLSL 과 같은 글)
+/// - 셈은 Fernando 2005 NVIDIA "Percentage-Closer Soft Shadows" 의 세 걸음이다. 1 가린 것 찾기(받는 깊이보다 앞인 깊이의 평균),
+///   2 반그림자 폭 = (받는 깊이 - 가린 깊이) x 깊이 범위 x tan(빛 각반지름) / 텍셀 월드 크기(평행광의 기하), 3 그 폭으로 거르기(손으로 견준 비율).
+/// - 표본은 보겔 원판(황금각 나선)이고 화소마다 인터리브드 그래디언트 잡음(Jimenez 2014)으로 돌린다. 표본 수가 16 이든 32 든 원판을 고르게 덮는다. (멈춘 화면은 실행마다 같다)
+/// - filterSettings 는 read_shadow_filter_settings 의 값이다. (x 셈 번호, y 표본 수, z 깊이 1 의 반그림자 텍셀, w 반지름 상한 텍셀)
+/// - projected 는 0 ~ 1 의 그림자 판 자리와 치우침을 건 받는 깊이다. 판 밖은 부르는 쪽이 거른다.
+/// - 셰이더 글을 concat! 으로 붙이는 곳이 쓰게 매크로로 두고, 같은 글을 상수 SHADOW_PCSS_GLSL 로도 내보낸다.
+macro_rules! shadow_pcss_glsl {
+	() => {
+		"float readShadowRotationNoise(vec2 fragmentCoordinate) {
+	return fract(52.9829189 * fract(dot(fragmentCoordinate, vec2(0.06711056, 0.00583715))));
+}
+vec2 readShadowVogelOffset(int sampleIndex, int sampleCount, float rotation) {
+	float radius = sqrt((float(sampleIndex) + 0.5) / float(sampleCount));
+	float angle = float(sampleIndex) * 2.39996323 + rotation;
+	return vec2(cos(angle), sin(angle)) * radius;
+}
+float readPercentageCloserSoftShadow(highp sampler2D depthTexture, vec3 projected, float texelSize, vec4 filterSettings, vec2 fragmentCoordinate) {
+	int sampleCount = int(filterSettings.y);
+	float rotation = readShadowRotationNoise(fragmentCoordinate) * 6.28318531;
+	float searchRadius = clamp(projected.z * filterSettings.z, 1.0, filterSettings.w) * texelSize;
+	float blockerDepthSum = 0.0;
+	float blockerCount = 0.0;
+	for (int sampleIndex = 0; sampleIndex < 32; ++sampleIndex) {
+		if (sampleIndex >= sampleCount) {
+			break;
+		}
+		float depth = texture(depthTexture, projected.xy + readShadowVogelOffset(sampleIndex, sampleCount, rotation) * searchRadius).r;
+		if (depth < projected.z) {
+			blockerDepthSum += depth;
+			blockerCount += 1.0;
+		}
+	}
+	if (blockerCount < 0.5) {
+		return 1.0;
+	}
+	float blockerDepth = blockerDepthSum / blockerCount;
+	float filterRadius = clamp((projected.z - blockerDepth) * filterSettings.z, 1.0, filterSettings.w) * texelSize;
+	float lit = 0.0;
+	for (int sampleIndex = 0; sampleIndex < 32; ++sampleIndex) {
+		if (sampleIndex >= sampleCount) {
+			break;
+		}
+		float depth = texture(depthTexture, projected.xy + readShadowVogelOffset(sampleIndex, sampleCount, rotation) * filterRadius).r;
+		lit += projected.z <= depth ? 1.0 : 0.0;
+	}
+	return lit / float(max(sampleCount, 1));
+}
+"
+	};
+}
+pub(crate) use shadow_pcss_glsl;
+/// PCSS 셰이더 조각 글. (shadow_pcss_glsl 매크로와 같은 글, 게임의 대체 셰이더가 같은 PCSS 를 쓸 때 원본 SHADOW_PCSS_GLSL 처럼 붙인다, 함수 readPercentageCloserSoftShadow(highp sampler2D, vec3, float, vec4, vec2))
+pub const SHADOW_PCSS_GLSL: &str = shadow_pcss_glsl!();
 
 /// 점광 큐브 여섯 면의 앞쪽과 위쪽. (+x, -x, +y, -y, +z, -z 차례, 오른쪽은 앞쪽 x 위쪽, 셰이더의 면 고르기와 같다)
 const CUBE_FACE_FORWARDS: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
@@ -101,6 +181,127 @@ pub fn read_point_light_shadow_near(shadow_near: Option<f64>, range: f64) -> f64
 pub fn read_point_light_shadow_far(shadow_near: f64, range: f64) -> f64 {
 	let shadow_range = if range > 0.0 { range } else { POINT_LIGHT_SHADOW_DEFAULT_FAR };
 	(shadow_near + shadow_range * 0.01).max(shadow_range)
+}
+
+//==============================================================================
+/// 해 그림자 거르기의 치우침 반지름. (텍셀, ShadowMap::set_bias 의 텍셀 단위 치우침에 곱하는 값, 툰 렌더러와 스킨 모델 렌더러가 같이 쓴다, 원본 readShadowFilterRadius)
+/// - Hard 는 1(유니티 URP 의 부드러운 그림자를 끈 것), 나머지는 1.5(3x3 PCF 가 가운데에서 1.5 텍셀까지 읽는다, URP Low 3x3 의 커널 반지름)다.
+///
+/// # 인자
+/// - `shadow_filter`: ShadowFilter.
+///
+/// # 돌려줌
+/// 반지름. (텍셀)
+///
+/// # 예제
+/// 거르기마다의 치우침 반지름
+/// ```rust
+/// use vanilla::{read_shadow_filter_radius, ShadowFilter};
+///
+/// assert_eq!(read_shadow_filter_radius(ShadowFilter::Hard), 1.0);
+/// assert_eq!(read_shadow_filter_radius(ShadowFilter::Pcf3x3), 1.5);
+/// ```
+//==============================================================================
+pub fn read_shadow_filter_radius(shadow_filter: ShadowFilter) -> f64 {
+	if shadow_filter == ShadowFilter::Hard {
+		SHADOW_FILTER_HARD_RADIUS
+	}
+	else {
+		SHADOW_FILTER_SOFT_RADIUS
+	}
+}
+
+//==============================================================================
+/// 해 그림자 거르기 셰이더 값. (툰 렌더러 프레임 블록의 shadowFilterSettings, 스킨 모델 렌더러의 같은 이름 유니폼, 원본 readShadowFilterSettings)
+/// - [셈 번호 (0 Hard, 1 Pcf3x3, 2 PCSS), 표본 수, 깊이 1 의 반그림자 텍셀, 반지름 상한 텍셀].
+/// - PCSS 의 반그림자 텍셀은 깊이 범위(깊이 0 ~ 1 의 월드 거리) x tan(빛 각반지름) / 텍셀 월드 크기다. 깊이 범위와 텍셀 크기는 직교 빛 행렬에서 읽는다. (해 그림자 치우침과 같은 셈)
+///
+/// # 인자
+/// - `light_view_projection_matrix`: 빛 보기 투영 행렬. (직교)
+/// - `resolution`: 그림자 판 한 변의 텍셀 수.
+/// - `shadow_filter`: ShadowFilter.
+/// - `light_angular_radius`: 빛 각반지름. (라디안, 0 ~ 0.5 로 자른다, 원본 기본값 인자는 DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS)
+///
+/// # 돌려줌
+/// [셈 번호, 표본 수, 깊이 1 의 반그림자 텍셀, 반지름 상한 텍셀]
+///
+/// # 예제
+/// PCSS 16 의 셰이더 값
+/// ```rust
+/// use vanilla::{read_shadow_filter_settings, Matrix4, ShadowFilter, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
+///
+/// let light_matrix = Matrix4::create_orthographic(-4.0, 4.0, -4.0, 4.0, 0.5, 20.0);
+/// let settings = read_shadow_filter_settings(&light_matrix, 2048, ShadowFilter::Pcss16, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS);
+/// assert_eq!((settings[0], settings[1], settings[3]), (2.0, 16.0, 16.0));
+/// ```
+//==============================================================================
+pub fn read_shadow_filter_settings(light_view_projection_matrix: &Matrix4, resolution: i32, shadow_filter: ShadowFilter, light_angular_radius: f64) -> [f64; 4] {
+	match shadow_filter {
+		ShadowFilter::Hard => {
+			[SHADOW_FILTER_MODE_HARD, 1.0, 0.0, 0.0]
+		}
+		ShadowFilter::Pcss16 | ShadowFilter::Pcss32 => {
+			let elements = light_view_projection_matrix.read_elements();
+			let width_scale = crate::base::trigonometry::hypot_list(&[elements[0], elements[4], elements[8]]);
+			let depth_scale = crate::base::trigonometry::hypot_list(&[elements[2], elements[6], elements[10]]) * 0.5;
+			let texel_world_size = 2.0 / (width_scale.max(1e-6) * resolution.max(1) as f64);
+			let depth_range = 1.0 / depth_scale.max(1e-6);
+			let angular_radius = light_angular_radius.clamp(0.0, 0.5);
+			let sample_count = if shadow_filter == ShadowFilter::Pcss32 { 32.0 } else { 16.0 };
+			[SHADOW_FILTER_MODE_PCSS, sample_count, depth_range * angular_radius.tan() / texel_world_size, SHADOW_PCSS_MAXIMUM_RADIUS]
+		}
+		ShadowFilter::Pcf3x3 => {
+			DEFAULT_SHADOW_FILTER_SETTINGS
+		}
+	}
+}
+
+/// 3x3 PCF 의 거르기 셰이더 값. (받을 그림자가 없을 때 툰 렌더러가 프레임 블록에 쓰는 값, read_shadow_filter_settings 의 Pcf3x3)
+pub(crate) const DEFAULT_SHADOW_FILTER_SETTINGS: [f64; 4] = [SHADOW_FILTER_MODE_PCF, 9.0, 0.0, 0.0];
+
+//==============================================================================
+/// 날 깊이 읽기 샘플러 객체 짓기. (비교를 끄고 가장 가까운 텍셀, PCSS 가 비교 깊이 텍스처를 sampler2D 로 읽을 때 그 유닛에 묶는다, 원본 createShadowDepthSampler)
+/// - 깊이 형식(DEPTH_COMPONENT24)은 비교를 끄면 선형 거르기를 받지 않아 NEAREST 다. (OpenGL ES 3.0 3.8.13, 거르기를 받지 않는 형식에 LINEAR 면 불완전 텍스처)
+/// - 샘플러 객체는 텍스처의 비교 설정을 덮어쓴다. 쓴 뒤 bind_sampler(유닛, None) 로 풀어 다른 프로그램의 비교 읽기를 지킨다.
+//==============================================================================
+pub(crate) fn create_shadow_depth_sampler(gl: &crate::GlContext) -> Result<glow::Sampler, String> {
+	unsafe {
+		let sampler = gl.create_sampler()?;
+		gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+		gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+		gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+		gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+		gl.sampler_parameter_i32(sampler, glow::TEXTURE_COMPARE_MODE, glow::NONE as i32);
+		Ok(sampler)
+	}
+}
+
+//==============================================================================
+/// 품질 값의 그림자 해상도를 기기 한도로 줄이기. (원본 readQualityShadowResolution 의 readEffectiveValue, 한도는 GL MAX_TEXTURE_SIZE)
+//==============================================================================
+fn read_limited_shadow_resolution(gl: &crate::GlContext, resolution: i32) -> i32 {
+	let maximum_texture_size = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_TEXTURE_SIZE) };
+	if maximum_texture_size > 0 {
+		resolution.min(maximum_texture_size).max(1)
+	}
+	else {
+		resolution.max(1)
+	}
+}
+
+//==============================================================================
+/// 그림자 판. (프레임버퍼, 깊이 텍스처, 한 변, 아틀라스는 격자와 칸 한 변까지, Rc<Cell> 로 ToonRenderer 와 나눠 든다)
+/// - 해상도를 바꿔 다시 지으면 새 판으로 바뀌고, 판을 받은 ToonRenderer 는 begin_frame 에서 다른 것을 보고 새 판으로 바꿔 든다. (원본은 받은 객체를 든다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowTarget {
+	pub(crate) framebuffer: GlFramebuffer,
+	pub(crate) depth_texture: GlTexture,
+	pub(crate) resolution: i32,
+	/// 아틀라스 격자 한 변. (해 그림자 맵은 1)
+	pub(crate) grid_size: i32,
+	/// 아틀라스 칸 한 변. (픽셀, 해 그림자 맵은 해상도)
+	pub(crate) tile_size: i32,
 }
 
 //==============================================================================
@@ -449,9 +650,8 @@ fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
 /// ```
 //==============================================================================
 pub struct ShadowMap {
-	framebuffer: GlFramebuffer,
-	depth_texture: GlTexture,
-	resolution: i32,
+	/// 판. (프레임버퍼, 깊이 텍스처, 해상도, 받은 ToonRenderer 와 나눠 든다)
+	target: Rc<Cell<ShadowTarget>>,
 	light_view_projection_matrix: Matrix4,
 	/// f64 로 든 광원 행렬의 바탕. (원본 #lightBasis, 카메라 상대 렌더링)
 	light_basis: LightBasis,
@@ -463,6 +663,12 @@ pub struct ShadowMap {
 	focus_step: f64,
 	/// 갱신 방식과 구운 판. (원본 createShadowCache)
 	shadow_cache: RefCell<ShadowCache>,
+	/// PCSS 빛 각반지름. (라디안)
+	light_angular_radius: f64,
+	/// 해상도가 품질 항목 ShadowResolution 을 따르는지. (new_from_quality 로 지으면 따름, set_resolution 을 부르면 끈다)
+	is_resolution_quality_following: Cell<bool>,
+	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 }
 
 impl ShadowMap {
@@ -480,7 +686,46 @@ impl ShadowMap {
 	pub fn new(gl: &crate::GlContext, resolution: i32) -> Result<ShadowMap, String> {
 		let (framebuffer, depth_texture) = create_depth_target(gl, resolution)?;
 		let identity_matrix = Matrix4::create_identity();
-		Ok(ShadowMap { framebuffer, depth_texture, resolution, light_view_projection_matrix: identity_matrix, light_basis: create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]), depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)) })
+		Ok(ShadowMap { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution })), light_view_projection_matrix: identity_matrix, light_basis: create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]), depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)), light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, is_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는 생성. (원본 new ShadowMap(gl) 처럼 해상도를 주지 않은 것, 러스트는 기본값 인자가 없어 따로 둔다)
+	/// - 해상도는 품질 항목 ShadowResolution(기기 MAX_TEXTURE_SIZE 로 줄인 값)이고, begin_render 가 품질 단계가 바뀐 다음 프레임에 다시 짓는다.
+	/// - 엔진이 없으면 DEFAULT_SHADOWMAP_RESOLUTION(2048)으로 짓고 따르지 않는다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 새 섀도우 맵. 텍스처나 프레임버퍼를 못 만들면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 품질 단계를 따르는 해 그림자 맵
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ShadowMap};
+	///
+	/// fn create_shadow_map(gl: &vanilla::GlContext) -> Result<ShadowMap, String> {
+	/// 	let shadow_map = ShadowMap::new_from_quality(gl)?;
+	/// 	println!("{} {}", shadow_map.get_resolution(), shadow_map.is_quality_following(QualityItem::ShadowResolution));
+	/// 	Ok(shadow_map)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn new_from_quality(gl: &crate::GlContext) -> Result<ShadowMap, String> {
+		let quality_snapshot = crate::core::engine::read_global_quality_snapshot();
+		let resolution = match &quality_snapshot {
+			Some((_, quality_values)) => {
+				read_limited_shadow_resolution(gl, quality_values.shadow_resolution)
+			}
+			None => {
+				DEFAULT_SHADOWMAP_RESOLUTION
+			}
+		};
+		let shadow_map = ShadowMap::new(gl, resolution)?;
+		shadow_map.is_resolution_quality_following.set(true);
+		shadow_map.applied_quality_change_serial.set(quality_snapshot.map(|(change_serial, _)| change_serial));
+		Ok(shadow_map)
 	}
 
 	//==============================================================================
@@ -535,7 +780,7 @@ impl ShadowMap {
 		let mut view_matrix = Matrix4::create_look_at(eye_position, focus_position, up_direction);
 
 		// 텍셀 스냅. (광원 공간 이동 성분을 텍셀 크기로 양자화, 떨림 방지)
-		let world_units_per_texel = (extent * 2.0) / self.resolution as f64;
+		let world_units_per_texel = (extent * 2.0) / self.target.get().resolution as f64;
 		let view_elements = &mut view_matrix.elements;
 		view_elements[12] = (round_half_up(view_elements[12] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
 		view_elements[13] = (round_half_up(view_elements[13] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
@@ -603,7 +848,165 @@ impl ShadowMap {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn begin_render(&self, gl: &crate::GlContext) {
-		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.framebuffer);
+		self.follow_quality_settings(gl);
+		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.target.get().framebuffer);
+	}
+
+	//==============================================================================
+	/// 해상도 바꾸기. (깊이 판과 구운 판을 지운 뒤 새 크기로 다시 짓고, 다음 그리기에서 전부 다시 그린다, 갱신 방식은 그대로, 원본 setResolution)
+	/// - 부르면 품질 항목 ShadowResolution 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	/// - 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 set_shadow 로 받은 맵의 새 텍스처로 바꿔 든다. 텍스처를 직접 넘긴 곳(SkinnedModelRenderer::set_shadow_map)은 다시 넘긴다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution`: 깊이 텍스처 한 변의 크기. (픽셀, 1 이상)
+	///
+	/// # 예제
+	/// 그림자 판을 1024 로 줄이기
+	/// ```rust,no_run
+	/// use vanilla::ShadowMap;
+	///
+	/// fn shrink_shadow_map(gl: &vanilla::GlContext) {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 2048).unwrap();
+	/// 	shadow_map.set_resolution(gl, 1024);
+	/// 	println!("{}", shadow_map.get_resolution());
+	/// 	shadow_map.destroy(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_resolution(&mut self, gl: &crate::GlContext, resolution: i32) {
+		self.is_resolution_quality_following.set(false);
+		self.apply_resolution(gl, resolution);
+	}
+
+	//==============================================================================
+	/// 해상도 걸기. (따름을 건드리지 않는다, set_resolution 과 품질 따름이 같이 쓴다, 판을 못 지으면 앞의 판을 그대로 두고 알린다)
+	//==============================================================================
+	fn apply_resolution(&self, gl: &crate::GlContext, resolution: i32) {
+		let next_resolution = resolution.max(1);
+		let target = self.target.get();
+		if next_resolution == target.resolution {
+			return;
+		}
+		let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution) {
+			Ok(depth_target) => {
+				depth_target
+			}
+			Err(error) => {
+				eprintln!("[ShadowMap] 해상도 {} 의 판을 짓지 못했다: {}", next_resolution, error);
+				return;
+			}
+		};
+		unsafe {
+			crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
+			crate::core::glstatecache::delete_texture(gl, target.depth_texture);
+		}
+		let mut shadow_cache = self.shadow_cache.borrow_mut();
+		shadow_cache.delete(gl);
+		shadow_cache.resolution = next_resolution;
+		shadow_cache.is_update_requested = true;
+		self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: 1, tile_size: next_resolution });
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 빛의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 해 그림자 맵이 따르는 항목은 ShadowResolution 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 begin_render 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::ShadowResolution)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 해상도를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ShadowMap};
+	///
+	/// fn follow_quality(gl: &vanilla::GlContext) {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024).unwrap();
+	/// 	shadow_map.set_quality_following(QualityItem::ShadowResolution, true);
+	/// 	println!("{}", shadow_map.is_quality_following(QualityItem::ShadowResolution));
+	/// 	shadow_map.destroy(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::ShadowResolution {
+			return;
+		}
+		self.is_resolution_quality_following.set(is_following);
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (해 그림자 맵이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		item == QualityItem::ShadowResolution && self.is_resolution_quality_following.get()
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, ToonDrawQueue::draw_shadows 와 begin_render 가 부른다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self, gl: &crate::GlContext) {
+		if !self.is_resolution_quality_following.get() {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		self.apply_resolution(gl, read_limited_shadow_resolution(gl, quality_values.shadow_resolution));
+	}
+
+	//==============================================================================
+	/// PCSS 빛 각반지름 설정. (라디안, 해의 겉보기 크기의 반, 클수록 가린 것에서 멀어질수록 그림자가 넓게 흐려진다, 원본 setLightAngularRadius)
+	/// - 품질 항목 ShadowFilter 가 Pcss16, Pcss32 일 때만 쓴다. 0 ~ 0.5 로 자른다. (기본 DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, 수가 아니면 기본값)
+	///
+	/// # 인자
+	/// - `light_angular_radius`: 각반지름. (라디안)
+	///
+	/// # 예제
+	/// 해를 조금 더 크게
+	/// ```rust,no_run
+	/// use vanilla::ShadowMap;
+	///
+	/// fn widen_sun(shadow_map: &mut ShadowMap) {
+	/// 	shadow_map.set_light_angular_radius(0.04);
+	/// 	println!("{}", shadow_map.get_light_angular_radius());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_light_angular_radius(&mut self, light_angular_radius: f64) {
+		self.light_angular_radius = if light_angular_radius.is_finite() { light_angular_radius.clamp(0.0, 0.5) } else { DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS };
+	}
+
+	//==============================================================================
+	/// PCSS 빛 각반지름 반환. (원본 getLightAngularRadius)
+	///
+	/// # 돌려줌
+	/// 각반지름. (라디안)
+	//==============================================================================
+	pub fn get_light_angular_radius(&self) -> f64 {
+		self.light_angular_radius
+	}
+
+	//==============================================================================
+	/// 받은 ToonRenderer 가 나눠 드는 판. (해상도를 바꿔 다시 지으면 바뀐다)
+	//==============================================================================
+	pub(crate) fn get_shared_target(&self) -> Rc<Cell<ShadowTarget>> {
+		self.target.clone()
 	}
 
 	//==============================================================================
@@ -673,7 +1076,7 @@ impl ShadowMap {
 	/// 깊이 전용 프레임버퍼. (컬러 어태치먼트 없음)
 	//==============================================================================
 	pub fn get_framebuffer(&self) -> GlFramebuffer {
-		self.framebuffer
+		self.target.get().framebuffer
 	}
 
 	//==============================================================================
@@ -683,7 +1086,7 @@ impl ShadowMap {
 	/// 비교 샘플링(sampler2DShadow)용 깊이 텍스처. (DEPTH_COMPONENT24)
 	//==============================================================================
 	pub fn get_depth_texture(&self) -> GlTexture {
-		self.depth_texture
+		self.target.get().depth_texture
 	}
 
 	//==============================================================================
@@ -693,7 +1096,7 @@ impl ShadowMap {
 	/// 깊이 텍스처 한 변의 텍셀 수.
 	//==============================================================================
 	pub fn get_resolution(&self) -> i32 {
-		self.resolution
+		self.target.get().resolution
 	}
 
 	//==============================================================================
@@ -802,8 +1205,8 @@ impl ShadowMap {
 	//==============================================================================
 	pub fn destroy(&self, gl: &crate::GlContext) {
 		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, self.framebuffer);
-			crate::core::glstatecache::delete_texture(gl, self.depth_texture);
+			crate::core::glstatecache::delete_framebuffer(gl, self.target.get().framebuffer);
+			crate::core::glstatecache::delete_texture(gl, self.target.get().depth_texture);
 		}
 		self.shadow_cache.borrow_mut().delete(gl);
 	}
@@ -947,17 +1350,21 @@ pub struct ShadowAtlasLightSource {
 /// ```
 //==============================================================================
 pub struct ShadowAtlas {
-	framebuffer: GlFramebuffer,
-	depth_texture: GlTexture,
-	resolution: i32,
+	/// 판. (프레임버퍼, 깊이 텍스처, 한 변, 격자 한 변, 칸 한 변, 받은 ToonRenderer 와 나눠 든다)
+	target: Rc<Cell<ShadowTarget>>,
 	/// 칸마다 바라는 한 변. (픽셀)
-	tile_resolution: i32,
-	grid_size: i32,
-	tile_size: i32,
+	tile_resolution: Cell<i32>,
 	light_list: Vec<ShadowAtlasLight>,
-	tile_list: Vec<ShadowAtlasTile>,
+	/// 칸 목록. (begin_render 의 품질 따름이 &self 로 다시 나누므로 RefCell)
+	tile_list: RefCell<Vec<ShadowAtlasTile>>,
 	/// 갱신 방식과 구운 판. (원본 createShadowCache)
 	shadow_cache: RefCell<ShadowCache>,
+	/// 한 변이 품질 항목 LocalShadowResolution 을 따르는지. (new_from_quality 로 지으면 따름, set_resolution 을 부르면 끈다)
+	is_resolution_quality_following: Cell<bool>,
+	/// 칸 한 변이 품질 항목 LocalShadowTileResolution 을 따르는지.
+	is_tile_resolution_quality_following: Cell<bool>,
+	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 }
 
 impl ShadowAtlas {
@@ -976,7 +1383,47 @@ impl ShadowAtlas {
 	//==============================================================================
 	pub fn new(gl: &crate::GlContext, resolution: i32, tile_resolution: i32) -> Result<ShadowAtlas, String> {
 		let (framebuffer, depth_texture) = create_depth_target(gl, resolution)?;
-		Ok(ShadowAtlas { framebuffer, depth_texture, resolution, tile_resolution: tile_resolution.min(resolution).max(1), grid_size: 1, tile_size: resolution, light_list: Vec::new(), tile_list: Vec::new(), shadow_cache: RefCell::new(ShadowCache::new(resolution)) })
+		Ok(ShadowAtlas { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution })), tile_resolution: Cell::new(tile_resolution.min(resolution).max(1)), light_list: Vec::new(), tile_list: RefCell::new(Vec::new()), shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), is_tile_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는 생성. (원본 new ShadowAtlas(gl) 처럼 한 변과 칸 한 변을 주지 않은 것, 러스트는 기본값 인자가 없어 따로 둔다)
+	/// - 한 변과 칸 한 변은 품질 항목 LocalShadowResolution, LocalShadowTileResolution(기기 MAX_TEXTURE_SIZE 로 줄인 값)이고, begin_render 가 품질 단계가 바뀐 다음 프레임에 다시 짓는다.
+	/// - 엔진이 없으면 DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION 으로 짓고 따르지 않는다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 새 그림자 아틀라스. 텍스처나 프레임버퍼를 못 만들면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 품질 단계를 따르는 점광 그림자 아틀라스
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ShadowAtlas};
+	///
+	/// fn create_shadow_atlas(gl: &vanilla::GlContext) -> Result<ShadowAtlas, String> {
+	/// 	let shadow_atlas = ShadowAtlas::new_from_quality(gl)?;
+	/// 	println!("{} {}", shadow_atlas.get_resolution(), shadow_atlas.is_quality_following(QualityItem::LocalShadowResolution));
+	/// 	Ok(shadow_atlas)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn new_from_quality(gl: &crate::GlContext) -> Result<ShadowAtlas, String> {
+		let quality_snapshot = crate::core::engine::read_global_quality_snapshot();
+		let (resolution, tile_resolution) = match &quality_snapshot {
+			Some((_, quality_values)) => {
+				(read_limited_shadow_resolution(gl, quality_values.local_shadow_resolution), read_limited_shadow_resolution(gl, quality_values.local_shadow_tile_resolution))
+			}
+			None => {
+				(DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION)
+			}
+		};
+		let shadow_atlas = ShadowAtlas::new(gl, resolution, tile_resolution)?;
+		shadow_atlas.is_resolution_quality_following.set(true);
+		shadow_atlas.is_tile_resolution_quality_following.set(true);
+		shadow_atlas.applied_quality_change_serial.set(quality_snapshot.map(|(change_serial, _)| change_serial));
+		Ok(shadow_atlas)
 	}
 
 	//==============================================================================
@@ -1013,34 +1460,34 @@ impl ShadowAtlas {
 			}
 			self.light_list.push(light);
 		}
-		self.tile_size = read_shadow_atlas_tile_size(self.resolution, self.tile_resolution, tile_count);
-		self.grid_size = (self.resolution / self.tile_size).max(1);
-		self.tile_list.clear();
-		for light_position in 0..self.light_list.len() {
-			let light = self.light_list[light_position];
-			if light.tangent > 0.0 {
-				let tile = self.create_tile(light.position, light.forward, light.up, light.tangent, light.near, light.far);
-				self.tile_list.push(tile);
-				continue;
-			}
-			for face_index in 0..6 {
-				let tile = self.create_tile(light.position, CUBE_FACE_FORWARDS[face_index], CUBE_FACE_UPS[face_index], 1.0, light.near, light.far);
-				self.tile_list.push(tile);
-			}
-		}
+		self.layout_tiles();
 	}
 
 	//==============================================================================
-	/// 칸 하나 짓기. (지금까지 지은 칸 수로 격자 자리를 정하고, 바탕 보기 행렬과 원근 투영을 곱한다)
+	/// 빛 목록으로 칸 크기와 자리 셈하기. (원본 layoutTiles, update_lights 와 해상도를 바꿀 때)
 	//==============================================================================
-	fn create_tile(&self, position: [f64; 3], forward: [f64; 3], up: [f64; 3], tangent: f64, near: f64, far: f64) -> ShadowAtlasTile {
-		let tile_index = self.tile_list.len() as i32;
-		let projection_matrix = Matrix4::create_perspective(2.0 * tangent.atan(), 1.0, near, far);
-		let mut view_projection_matrix = projection_matrix;
-		view_projection_matrix.multiply(&create_basis_view_matrix(position, forward, up));
-		let mut relative_view_projection_matrix = projection_matrix;
-		relative_view_projection_matrix.multiply(&create_basis_view_matrix([0.0; 3], forward, up));
-		ShadowAtlasTile { view_projection_matrix, relative_view_projection_matrix, position, x: (tile_index % self.grid_size) * self.tile_size, y: (tile_index / self.grid_size) * self.tile_size, size: self.tile_size }
+	fn layout_tiles(&self) {
+		let mut tile_count = 0usize;
+		for light in &self.light_list {
+			tile_count += if light.tangent > 0.0 { 1 } else { 6 };
+		}
+		let mut target = self.target.get();
+		target.tile_size = read_shadow_atlas_tile_size(target.resolution, self.tile_resolution.get(), tile_count);
+		target.grid_size = (target.resolution / target.tile_size).max(1);
+		self.target.set(target);
+		let mut tile_list = self.tile_list.borrow_mut();
+		tile_list.clear();
+		for light in &self.light_list {
+			if light.tangent > 0.0 {
+				let tile = create_tile(&target, tile_list.len(), light.position, light.forward, light.up, light.tangent, light.near, light.far);
+				tile_list.push(tile);
+				continue;
+			}
+			for face_index in 0..6 {
+				let tile = create_tile(&target, tile_list.len(), light.position, CUBE_FACE_FORWARDS[face_index], CUBE_FACE_UPS[face_index], 1.0, light.near, light.far);
+				tile_list.push(tile);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -1051,7 +1498,162 @@ impl ShadowAtlas {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn begin_render(&self, gl: &crate::GlContext) {
-		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.framebuffer);
+		self.follow_quality_settings(gl);
+		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.target.get().framebuffer);
+	}
+
+	//==============================================================================
+	/// 한 변과 칸 한 변 바꾸기. (깊이 판과 구운 판을 지운 뒤 새 크기로 다시 짓고 지금 빛 목록으로 칸을 다시 나눈다, 다음 그리기에서 전부 다시 그린다, 원본 setResolution)
+	/// - 부르면 품질 항목 LocalShadowResolution, LocalShadowTileResolution 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	/// - 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 set_local_shadows 로 받은 아틀라스의 새 텍스처와 칸으로 바꿔 든다.
+	/// - 원본의 tileResolution 기본값 인자(지금 값)는 러스트에 기본값 인자가 없어 늘 준다. (get_tile_resolution 으로 지금 값을 줄 수 있다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution`: 아틀라스 한 변의 크기. (픽셀, 1 이상)
+	/// - `tile_resolution`: 칸마다 바라는 한 변. (픽셀, 한 변을 넘으면 한 변)
+	///
+	/// # 예제
+	/// 점광 그림자 아틀라스를 1024 와 512 로 줄이기
+	/// ```rust,no_run
+	/// use vanilla::{ShadowAtlas, ShadowAtlasLightSource};
+	///
+	/// fn shrink_shadow_atlas(gl: &vanilla::GlContext) {
+	/// 	let mut shadow_atlas = ShadowAtlas::new(gl, 2048, 1024).unwrap();
+	/// 	shadow_atlas.update_lights(&[ShadowAtlasLightSource { position: [0.0, 3.0, 0.0], direction: None, outer_cone_angle: 0.0, range: 8.0, shadow_near: None, casts_shadow: true }]);
+	/// 	shadow_atlas.set_resolution(gl, 1024, 512);
+	/// 	println!("{} {} {}", shadow_atlas.get_resolution(), shadow_atlas.get_tile_resolution(), shadow_atlas.get_tile_size());
+	/// 	shadow_atlas.destroy(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_resolution(&mut self, gl: &crate::GlContext, resolution: i32, tile_resolution: i32) {
+		self.is_resolution_quality_following.set(false);
+		self.is_tile_resolution_quality_following.set(false);
+		self.apply_resolution(gl, resolution, tile_resolution);
+	}
+
+	//==============================================================================
+	/// 한 변과 칸 한 변 걸기. (따름을 건드리지 않는다, set_resolution 과 품질 따름이 같이 쓴다, 판을 못 지으면 앞의 판을 그대로 두고 알린다)
+	//==============================================================================
+	fn apply_resolution(&self, gl: &crate::GlContext, resolution: i32, tile_resolution: i32) {
+		let next_resolution = resolution.max(1);
+		let next_tile_resolution = tile_resolution.min(next_resolution).max(1);
+		let target = self.target.get();
+		if next_resolution == target.resolution && next_tile_resolution == self.tile_resolution.get() {
+			return;
+		}
+		if next_resolution != target.resolution {
+			let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution) {
+				Ok(depth_target) => {
+					depth_target
+				}
+				Err(error) => {
+					eprintln!("[ShadowAtlas] 한 변 {} 의 판을 짓지 못했다: {}", next_resolution, error);
+					return;
+				}
+			};
+			unsafe {
+				crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
+				crate::core::glstatecache::delete_texture(gl, target.depth_texture);
+			}
+			let mut shadow_cache = self.shadow_cache.borrow_mut();
+			shadow_cache.delete(gl);
+			shadow_cache.resolution = next_resolution;
+			self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: target.grid_size, tile_size: target.tile_size });
+		}
+		self.tile_resolution.set(next_tile_resolution);
+		self.shadow_cache.borrow_mut().is_update_requested = true;
+		self.layout_tiles();
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 빛의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 점광 그림자 아틀라스가 따르는 항목은 LocalShadowResolution, LocalShadowTileResolution 둘이다. 다른 항목은 무시한다.
+	/// - true 면 다음 begin_render 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::LocalShadowResolution, QualityItem::LocalShadowTileResolution)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 아틀라스 크기를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ShadowAtlas};
+	///
+	/// fn follow_quality(gl: &vanilla::GlContext) {
+	/// 	let mut shadow_atlas = ShadowAtlas::new(gl, 1024, 512).unwrap();
+	/// 	shadow_atlas.set_quality_following(QualityItem::LocalShadowResolution, true);
+	/// 	shadow_atlas.set_quality_following(QualityItem::LocalShadowTileResolution, true);
+	/// 	println!("{}", shadow_atlas.is_quality_following(QualityItem::LocalShadowResolution));
+	/// 	shadow_atlas.destroy(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		match item {
+			QualityItem::LocalShadowResolution => {
+				self.is_resolution_quality_following.set(is_following);
+			}
+			QualityItem::LocalShadowTileResolution => {
+				self.is_tile_resolution_quality_following.set(is_following);
+			}
+			_ => {
+				return;
+			}
+		}
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (아틀라스가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		match item {
+			QualityItem::LocalShadowResolution => {
+				self.is_resolution_quality_following.get()
+			}
+			QualityItem::LocalShadowTileResolution => {
+				self.is_tile_resolution_quality_following.get()
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, ToonDrawQueue::draw_local_shadows 와 begin_render 가 부른다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self, gl: &crate::GlContext) {
+		if !self.is_resolution_quality_following.get() && !self.is_tile_resolution_quality_following.get() {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		let resolution = if self.is_resolution_quality_following.get() { read_limited_shadow_resolution(gl, quality_values.local_shadow_resolution) } else { self.target.get().resolution };
+		let tile_resolution = if self.is_tile_resolution_quality_following.get() { read_limited_shadow_resolution(gl, quality_values.local_shadow_tile_resolution) } else { self.tile_resolution.get() };
+		self.apply_resolution(gl, resolution, tile_resolution);
+	}
+
+	//==============================================================================
+	/// 받은 ToonRenderer 가 나눠 드는 판. (해상도를 바꾸거나 칸을 다시 나누면 바뀐다)
+	//==============================================================================
+	pub(crate) fn get_shared_target(&self) -> Rc<Cell<ShadowTarget>> {
+		self.target.clone()
 	}
 
 	//==============================================================================
@@ -1122,7 +1724,7 @@ impl ShadowAtlas {
 	/// - `tile_index`: 칸 번호. (0 ~ get_tile_count() - 1, 밖이면 패닉)
 	//==============================================================================
 	pub fn begin_tile(&self, gl: &crate::GlContext, tile_index: usize) {
-		let tile = self.tile_list[tile_index];
+		let tile = self.tile_list.borrow()[tile_index];
 		unsafe {
 			crate::core::glstatecache::viewport(gl, tile.x, tile.y, tile.size, tile.size);
 		}
@@ -1164,7 +1766,7 @@ impl ShadowAtlas {
 	/// 칸마다 바라는 한 변. (픽셀)
 	//==============================================================================
 	pub fn get_tile_resolution(&self) -> i32 {
-		self.tile_resolution
+		self.tile_resolution.get()
 	}
 
 	//==============================================================================
@@ -1174,7 +1776,7 @@ impl ShadowAtlas {
 	/// 칸 수. (스포트라이트 1, 점광 6 씩 더한 것)
 	//==============================================================================
 	pub fn get_tile_count(&self) -> usize {
-		self.tile_list.len()
+		self.tile_list.borrow().len()
 	}
 
 	//==============================================================================
@@ -1184,10 +1786,10 @@ impl ShadowAtlas {
 	/// - `tile_index`: 칸 번호. (0 ~ get_tile_count() - 1, 밖이면 패닉)
 	///
 	/// # 돌려줌
-	/// 그 칸의 보기와 투영, 빛의 자리를 원점에 둔 보기와 투영, 빛의 f64 자리, 칸 자리, 크기.
+	/// 그 칸의 보기와 투영, 빛의 자리를 원점에 둔 보기와 투영, 빛의 f64 자리, 칸 자리, 크기. (값으로 돌려준다, 칸 나눔은 begin_render 의 품질 따름이 &self 로 다시 짓는다)
 	//==============================================================================
-	pub fn get_tile(&self, tile_index: usize) -> &ShadowAtlasTile {
-		&self.tile_list[tile_index]
+	pub fn get_tile(&self, tile_index: usize) -> ShadowAtlasTile {
+		self.tile_list.borrow()[tile_index]
 	}
 
 	//==============================================================================
@@ -1197,7 +1799,7 @@ impl ShadowAtlas {
 	/// 격자 한 변의 칸 수.
 	//==============================================================================
 	pub fn get_grid_size(&self) -> i32 {
-		self.grid_size
+		self.target.get().grid_size
 	}
 
 	//==============================================================================
@@ -1207,7 +1809,7 @@ impl ShadowAtlas {
 	/// 칸 한 변. (픽셀)
 	//==============================================================================
 	pub fn get_tile_size(&self) -> i32 {
-		self.tile_size
+		self.target.get().tile_size
 	}
 
 	//==============================================================================
@@ -1217,7 +1819,7 @@ impl ShadowAtlas {
 	/// 깊이 텍스처 한 변의 텍셀 수.
 	//==============================================================================
 	pub fn get_resolution(&self) -> i32 {
-		self.resolution
+		self.target.get().resolution
 	}
 
 	//==============================================================================
@@ -1227,7 +1829,7 @@ impl ShadowAtlas {
 	/// 아틀라스 깊이 텍스처의 GL 손잡이.
 	//==============================================================================
 	pub fn get_depth_texture(&self) -> GlTexture {
-		self.depth_texture
+		self.target.get().depth_texture
 	}
 
 	//==============================================================================
@@ -1237,7 +1839,7 @@ impl ShadowAtlas {
 	/// 깊이만 붙은 프레임버퍼의 GL 손잡이.
 	//==============================================================================
 	pub fn get_framebuffer(&self) -> GlFramebuffer {
-		self.framebuffer
+		self.target.get().framebuffer
 	}
 
 	//==============================================================================
@@ -1248,11 +1850,24 @@ impl ShadowAtlas {
 	//==============================================================================
 	pub fn destroy(&self, gl: &crate::GlContext) {
 		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, self.framebuffer);
-			crate::core::glstatecache::delete_texture(gl, self.depth_texture);
+			crate::core::glstatecache::delete_framebuffer(gl, self.target.get().framebuffer);
+			crate::core::glstatecache::delete_texture(gl, self.target.get().depth_texture);
 		}
 		self.shadow_cache.borrow_mut().delete(gl);
 	}
+}
+
+//==============================================================================
+/// 칸 하나 짓기. (칸 번호로 격자 자리를 정하고, 바탕 보기 행렬과 원근 투영을 곱한다)
+//==============================================================================
+fn create_tile(target: &ShadowTarget, tile_index: usize, position: [f64; 3], forward: [f64; 3], up: [f64; 3], tangent: f64, near: f64, far: f64) -> ShadowAtlasTile {
+	let tile_index = tile_index as i32;
+	let projection_matrix = Matrix4::create_perspective(2.0 * tangent.atan(), 1.0, near, far);
+	let mut view_projection_matrix = projection_matrix;
+	view_projection_matrix.multiply(&create_basis_view_matrix(position, forward, up));
+	let mut relative_view_projection_matrix = projection_matrix;
+	relative_view_projection_matrix.multiply(&create_basis_view_matrix([0.0; 3], forward, up));
+	ShadowAtlasTile { view_projection_matrix, relative_view_projection_matrix, position, x: (tile_index % target.grid_size) * target.tile_size, y: (tile_index / target.grid_size) * target.tile_size, size: target.tile_size }
 }
 
 //==============================================================================

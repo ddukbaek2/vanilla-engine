@@ -651,7 +651,14 @@ impl<'a> ToonDrawQueue<'a> {
 					continue;
 				}
 				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
-				let light_feature_mask = if options.is_body_drawn { renderer.read_light_feature_mask(light_set) } else { 0 };
+				let light_feature_mask = match feature_mask {
+					Some(feature_mask) => {
+						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set), renderer.is_shadow_enabled())
+					}
+					None => {
+						0
+					}
+				};
 				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested)) {
 					continue;
 				}
@@ -708,6 +715,13 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `shadow_map`: ShadowMap.
 	//==============================================================================
 	pub fn draw_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_map: &ShadowMap) {
+		// 렌더러가 해 그림자를 받지 않으면(품질 항목 ShadowEnabled 가 꺼짐, set_shadow_enabled(false)) 드리우개 패스를 건너뛴다. (판의 갱신 방식과 구운 판은 그대로)
+		// 그림자 패스는 begin_frame 앞에 돌아 렌더러의 품질 따름을 먼저 건다. (같은 프레임의 받기와 같은 값, 바뀜 차례 번호가 같으면 아무것도 안 한다)
+		renderer.follow_quality_settings();
+		if !renderer.is_shadow_enabled() {
+			return;
+		}
+		shadow_map.follow_quality_settings(gl);
 		crate::core::frameprofiler::begin_gpu_scope(gl, "shadowMap");
 		let mut light_key = Vec::with_capacity(24);
 		light_key.extend_from_slice(&shadow_map.get_light_view_projection_matrix().elements);
@@ -734,6 +748,12 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `shadow_atlas`: ShadowAtlas. (update_lights 를 부른 것)
 	//==============================================================================
 	pub fn draw_local_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_atlas: &ShadowAtlas) {
+		// 렌더러가 점광 그림자를 받지 않으면(품질 항목 LocalShadowEnabled 가 꺼짐, set_local_shadow_enabled(false)) 드리우개 패스를 건너뛴다.
+		renderer.follow_quality_settings();
+		if !renderer.is_local_shadow_enabled() {
+			return;
+		}
+		shadow_atlas.follow_quality_settings(gl);
 		crate::core::frameprofiler::begin_gpu_scope(gl, "localShadowMap");
 		let tile_count = shadow_atlas.get_tile_count();
 		let mut light_key = Vec::with_capacity(2 + tile_count * 25);
