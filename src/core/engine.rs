@@ -169,7 +169,7 @@ pub struct EngineConfiguration {
 	pub asset_base_url: String,
 	/// 창 크기가 바뀌면 캔버스를 창에 맞춘다. (원본처럼 기본은 끔. 켜면 visualViewport 크기에 맞추고 캔버스 비 상한을 건다. 끄면 웹은 페이지가 정한 캔버스 크기를 읽는다)
 	/// 데스크탑 창은 캔버스가 창을 가득 채운 페이지와 같아, 끄면 창 크기 그대로이고 화면 키보드에 줄지 않으며 캔버스 비 상한도 걸지 않는다.
-	/// 웹에서 끄면 캔버스의 CSS 크기(style 의 width, height)는 게임(페이지)이 정해야 한다. CSS 크기가 없으면 처음 읽은 크기로 고정한다. (화소 수를 정할 때마다 화면 배율만큼 자라지 않게)
+	/// 웹에서 끄면 캔버스의 CSS 크기(style 의 width, height)는 게임(페이지)이 정한다. 페이지가 CSS 크기를 주지 않았으면(보이는 크기가 화소 수를 따라가면) 엔진이 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게, 원본과 같다)
 	pub auto_resize_on_window_resize: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 캔버스에 남긴다. (원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않아 지난 프레임 그림 위에 그린다.
 	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/desktop/preserveddrawingbuffer.rs)

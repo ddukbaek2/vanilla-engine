@@ -1624,7 +1624,7 @@ impl WebApplication {
 	//==============================================================================
 	/// 창 크기나 배율이 바뀌었으면 캔버스를 맞추고 뷰 영역을 다시 계산. (원본 engine.resize 와 view_manager.calculate_view_rect)
 	/// - auto_resize_on_window_resize 면 캔버스를 창 안쪽(visualViewport 가 있으면 그것)에 맞춘다. 끄면 페이지가 정한 캔버스 크기를 읽는다.
-	///   끄면 캔버스의 CSS 크기는 게임(페이지)이 정해야 한다. CSS 크기가 없으면 처음 읽은 크기로 고정한다. (화소 수를 정할 때마다 화면 배율만큼 자라지 않게)
+	///   끄면 캔버스의 CSS 크기는 게임(페이지)이 정한다. CSS 크기가 없으면(보이는 크기가 화소 수를 따라가면) 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게)
 	/// - ignore_virtual_keyboard_resize 면 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었을 때 세로를 그대로 둔다.
 	/// - max_canvas_aspect_ratio 가 있으면 창이 그보다 길쭉할 때 캔버스를 줄여 가운데에 둔다.
 	/// - min_canvas_aspect_ratio 가 있으면 창이 그보다 세로로 길 때 캔버스의 세로를 줄여 가운데에 둔다.
@@ -1708,15 +1708,24 @@ impl WebApplication {
 			let _ = canvas_style.set_property("margin-left", &margin_left);
 			let _ = canvas_style.set_property("margin-top", &margin_top);
 		}
-		else if canvas_style.get_property_value("width").map(|value| value.is_empty()).unwrap_or(false) {
-			// 페이지가 CSS 크기를 안 준 캔버스는 화소 크기가 그대로 CSS 크기가 되어, 화소 수를 정할 때마다 배율만큼 커진다(프레임마다 자라 몇만 화소가 된다). 처음 읽은 CSS 크기로 고정한다.
-			let _ = canvas_style.set_property("width", &format!("{}px", canvas_width));
-			let _ = canvas_style.set_property("height", &format!("{}px", canvas_height));
-		}
 		let canvas_pixel_width = (canvas_width * device_pixel_ratio).round() as u32;
 		let canvas_pixel_height = (canvas_height * device_pixel_ratio).round() as u32;
 		window_state.canvas.set_width(canvas_pixel_width);
 		window_state.canvas.set_height(canvas_pixel_height);
+		// 끈 채 페이지가 캔버스의 CSS 크기를 주지 않았으면, 캔버스가 보이는 크기가 곧 화소 수라 화소 수를 맞출 때마다 화면 배율만큼 따라 커진다(프레임마다 자라 몇만 화소가 된다).
+		// 화소 수를 맞춘 뒤 보이는 크기가 화소 수와 같아지고 읽은 크기와 달라졌으면 그때만 읽은 크기를 CSS 크기로 넣어 고정한다.
+		// (CSS 크기가 있으면 인라인이든 스타일시트든 화소 수를 바꿔도 보이는 크기가 그대로라 아무것도 하지 않는다, 원본 ViewManager.calculateViewRect 와 같다)
+		if !is_auto_resize {
+			let shown_canvas_rect = window_state.canvas.get_bounding_client_rect();
+			let shown_canvas_width = shown_canvas_rect.width().round();
+			let shown_canvas_height = shown_canvas_rect.height().round();
+			let is_shown_as_pixel_size = shown_canvas_width == canvas_pixel_width as f64 && shown_canvas_height == canvas_pixel_height as f64;
+			let is_shown_size_changed = shown_canvas_width != canvas_width || shown_canvas_height != canvas_height;
+			if is_shown_as_pixel_size && is_shown_size_changed {
+				let _ = canvas_style.set_property("width", &format!("{}px", canvas_width));
+				let _ = canvas_style.set_property("height", &format!("{}px", canvas_height));
+			}
+		}
 		self.engine_runner.engine.get_view_manager_mut().calculate_view_rect(canvas_pixel_width, canvas_pixel_height, device_pixel_ratio as f64);
 		self.engine_runner.notify_scene_resize();
 	}
