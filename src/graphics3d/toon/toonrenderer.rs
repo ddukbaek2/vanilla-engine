@@ -7429,6 +7429,7 @@ impl ToonRenderer {
 		if point_light_culled_mask != 0 {
 			self.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
 		}
+		// 변형 표에서 변형 열쇠의 프로그램을 찾고, 없거나 지어지지 않았으면 바탕 프로그램을 돌려준다.
 		fn read_variant<'a>(variant_table: &'a HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>, variant_key: (u32, u32, bool, u32, u32), base_entry: Option<&'a ToonProgramEntry>) -> Option<&'a ToonProgramEntry> {
 			match variant_table.get(&variant_key) {
 				Some(Some(entry)) => {

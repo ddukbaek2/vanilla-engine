@@ -1375,7 +1375,8 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 false)
-/// - `width`, `height`: 창 안쪽 크기. (물리 픽셀)
+/// - `width`: 창 안쪽 너비. (물리 픽셀)
+/// - `height`: 창 안쪽 높이. (물리 픽셀)
 ///
 /// # 돌려줌
 /// 요청을 넘겼으면 true.

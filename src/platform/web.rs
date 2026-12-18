@@ -384,7 +384,8 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 ///
 /// # 인자
 /// - `_platform_window`: 캔버스. (보지 않는다)
-/// - `_width`, `_height`: 창 안쪽 크기. (보지 않는다)
+/// - `_width`: 창 안쪽 너비. (보지 않는다)
+/// - `_height`: 창 안쪽 높이. (보지 않는다)
 ///
 /// # 돌려줌
 /// 늘 false.

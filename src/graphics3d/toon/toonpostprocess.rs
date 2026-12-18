@@ -768,6 +768,9 @@ fn is_cube_number(token: &str) -> bool {
 	index == bytes.len()
 }
 
+/// .cube 표의 숫자 한 낱말 읽기. (숫자 꼴이 아니면 줄 번호와 함께 Err)
+/// - `token`: 읽을 낱말.
+/// - `line_number`: 에러 글에 적을 줄 번호.
 fn read_cube_number(token: &str, line_number: usize) -> Result<f64, String> {
 	if !is_cube_number(token) {
 		return Err(format!("read_cube_color_lookup: {} 줄의 '{}' 은 숫자가 아니다", line_number, token));

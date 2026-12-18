@@ -37,6 +37,10 @@ pub struct Guide20Reflection;
 pub struct Guide21AsyncAwait;
 #[doc = include_str!("../../../docs/guide/0.4.2/ko/22-porting-from-vanillajs.md")]
 pub struct Guide22PortingFromVanillajs;
+#[doc = include_str!("../../../docs/guide/0.4.2/ko/23-technical-notes.md")]
+pub struct Guide23TechnicalNotes;
+#[doc = include_str!("../../../docs/guide/0.4.2/ko/24-dependencies.md")]
+pub struct Guide24Dependencies;
 #[doc = include_str!("../../../docs/guide/0.4.2/ko/architecture.md")]
 pub struct GuideArchitecture;
 #[doc = include_str!("../../../docs/guide/0.4.2/ko/getting-started.md")]

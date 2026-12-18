@@ -105,9 +105,9 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 - 의존을 바꾸면 `cargo run -p vanilla-engine-licenses` 로 다시 짓고, `cargo run -p vanilla-engine-licenses -- --check` 로 파일이 지금 의존과 같은지 봅니다. (도구는 [tools/TOOLS.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md) 의 licenses)
 - 게임을 낼 때는 게임의 의존까지 모은 고지 파일을 지어 실행 파일과 함께 냅니다. 게임 자신의 라이선스는 게임의 몫이고, 이 파일은 제3자 고지만 담습니다. 엔진이 실은 자료의 절도 엔진 크레이트에서 읽어 함께 들어갑니다.
   ```bash
-  # 엔진 저장소를 받아 둔 자리에서 (게임이 엔진을 경로나 git 으로 의존할 때)
-  cargo run --manifest-path <엔진 저장소>/Cargo.toml -p vanilla-engine-licenses -- --manifest-path <게임>/Cargo.toml --out <게임>/dist/THIRD_PARTY_LICENSES.txt
-  # 또는 도구를 한 번 깔아 두고
+  # Where you have the engine repository (when the game depends on the engine by path or git)
+  cargo run --manifest-path <engine repository>/Cargo.toml -p vanilla-engine-licenses -- --manifest-path <game>/Cargo.toml --out <game>/dist/THIRD_PARTY_LICENSES.txt
+  # Or install the tool once
   cargo install --git https://github.com/ddukbaek2/vanilla-engine vanilla-engine-licenses
   vanilla-engine-licenses --manifest-path Cargo.toml --out dist/THIRD_PARTY_LICENSES.txt
   ```
