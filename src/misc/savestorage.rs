@@ -1,6 +1,5 @@
 //==============================================================================
-//! 세이브 저장소와 클라우드 자리. (원본 src/experimental/savegame/savestorage.js)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다.
+//! 세이브 저장소와 클라우드 자리. (원본 src/misc/savestorage.js)
 //! - SaveStorage: 세이브 기록을 글로 두는 곳. 기본은 엔진 LocalStorage 위의 LocalSaveStorage 다.
 //!   (웹 localStorage, 데스크탑 앱 폴더의 localstorage.json. 데스크탑 파일은 LocalStorage 가 임시 파일에 쓴 뒤 이름을 바꿔 끼운다)
 //! - MemorySaveStorage: 메모리에만 두는 저장소. (시험, 저장하지 않는 체험판)
@@ -15,7 +14,7 @@ use std::collections::BTreeMap;
 /// - 기본 구현은 아무것도 두지 않는다. (원본 SaveStorage 의 기본 메서드와 같다) 구현하는 쪽이 필요한 함수만 다시 정의한다.
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::SaveStorage;
+/// use vanilla::SaveStorage;
 ///
 /// struct PrintSaveStorage;
 ///
@@ -90,7 +89,7 @@ pub trait SaveStorage {
 /// 엔진 LocalStorage 위의 저장소. (기본)
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::{LocalSaveStorage, SaveStorage};
+/// use vanilla::{LocalSaveStorage, SaveStorage};
 ///
 /// let mut storage = LocalSaveStorage::new();
 /// storage.write_text("example.savestorage.key", "value");
@@ -169,7 +168,7 @@ impl SaveStorage for LocalSaveStorage {
 /// 메모리에만 두는 저장소. (시험, 끄면 없어진다)
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::{MemorySaveStorage, SaveStorage};
+/// use vanilla::{MemorySaveStorage, SaveStorage};
 ///
 /// let mut storage = MemorySaveStorage::new();
 /// storage.write_text("save.slot.a.0", "text");
@@ -252,7 +251,7 @@ impl SaveStorage for MemorySaveStorage {
 /// - 기본 구현은 아무것도 하지 않는다. (원본 SaveCloudProvider 의 기본 메서드와 같다, 올리기 false, 받기 None, 목록은 빈 것)
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::SaveCloudProvider;
+/// use vanilla::SaveCloudProvider;
 /// use std::collections::HashMap;
 ///
 /// struct MemoryCloud {

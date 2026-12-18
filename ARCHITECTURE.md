@@ -28,7 +28,7 @@ src/effect/          ParticleSystem, ShaderSprite, ScreenEffect, TrailRenderer, 
 src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFinder, Collision2D, Steering2D, NodeLayout, LocalStorage, PersistedStore,
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
-                     GraphicsQualityGovernor, BuildInfo, DevTools(F2 하이어라키/인스펙터)
+                     GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
 src/graphics3d/      Material, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core)
 src/graphics3d/toon/ 툰 3D: MeshBuilder, glbmeshreader, ToonRenderer, ToonLightSet, ToonMaterial, ToonDrawQueue, ToonScreenOutline, ToonVfx, ToonPostProcess, ToonView3D

@@ -167,6 +167,8 @@ pub use crate::misc::localstorage::LocalStorage;
 pub use crate::misc::nodelayout::{NodeLayout, NodeLayoutFanOptions};
 pub use crate::misc::pathfinder::PathFinder;
 pub use crate::misc::persistedstore::{PersistedStore, PersistedStoreSubscription};
+pub use crate::misc::savegamemanager::{calculate_crc32, SaveGameError, SaveGameLoadResult, SaveGameManager, SaveSlotInfo, SaveSlotOptions};
+pub use crate::misc::savestorage::{LocalSaveStorage, MemorySaveStorage, SaveCloudProvider, SaveStorage};
 pub use crate::misc::platformerbody::PlatformerBody;
 pub use crate::misc::pointergesture::{PointerGesture, PointerGestureOptions};
 pub use crate::misc::shaker::{Shaker, ShakerOptions};

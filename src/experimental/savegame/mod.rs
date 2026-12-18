@@ -1,28 +1,34 @@
 //==============================================================================
-//! 세이브 슬롯. (원본 src/experimental/savegame/)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다.
-//! - SaveGameManager: 여러 칸 저장(칸마다 이름, 저장 시각, 판, 미리보기 그림 자리, 크기, metadata), 판 옮기기(판마다 함수 사슬),
-//!   원자적 쓰기(두 키 번갈아 쓰기와 순번), 깨진 기록 알아보기(CRC-32), 자동 저장, 내보내기와 들여오기(JSON), 클라우드 자리(SaveCloudProvider, 인터페이스만).
-//! - 저장소는 엔진 LocalStorage 위의 LocalSaveStorage 가 기본이다. (웹 localStorage, 데스크탑 localstorage.json, 원본과 같은 키와 기록 꼴)
-//!   SaveStorage 를 구현해 바꿔 낄 수 있다. (MemorySaveStorage 는 메모리만)
-//! - 유니티는 엔진에 칸 체계가 없고(PlayerPrefs 의 키 값), 언리얼은 USaveGame 과 UGameplayStatics::SaveGameToSlot(칸 이름, 사용자 번호)이다.
-//!   판 옮기기, 두 벌 쓰기, 체크섬, 자동 저장, 내보내기는 두 엔진 모두 게임이 짓는 몫이라 여기서 엔진이 맡는다.
-//! # 예제
-//! ```
-//! use vanilla::experimental::savegame::{SaveGameManager, SaveSlotOptions};
-//! use serde_json::json;
-//!
-//! let mut save_game_manager = SaveGameManager::new("example.savegame", 1);
-//! let options = SaveSlotOptions { name: "Chapter 1".to_string(), metadata: json!({ "playSeconds": 600 }), ..SaveSlotOptions::default() };
-//! save_game_manager.save("slot1", &json!({ "hp": 30, "position": [3, 4] }), &options).expect("save");
-//! let result = save_game_manager.load("slot1").expect("load");
-//! assert_eq!(result.data["hp"], 30);
-//! assert_eq!(result.info.metadata["playSeconds"], 600);
-//! save_game_manager.delete("slot1");
-//! ```
+//! 세이브 슬롯의 옛 자리. (원본 src/experimental/experimental.js 의 세이브 슬롯 다시 내보내기)
+//! - 세이브 슬롯은 제자리(misc 의 savegamemanager, savestorage)로 옮겨 `vanilla::` 에서 바로 낸다. (`vanilla::SaveGameManager` 같은 것)
+//! - 이 다시 내보내기는 한 판 동안만 두고 뺀다. 이름과 동작은 제자리의 것과 같다.
 //==============================================================================
-mod savegamemanager;
-mod savestorage;
+#[deprecated(note = "세이브 슬롯은 vanilla:: 에서 바로 낸다 (vanilla::SaveGameManager 같은 것). 이 자리는 다음 판에 빠진다")]
+pub use crate::misc::savegamemanager::{calculate_crc32, SaveGameError, SaveGameLoadResult, SaveGameManager, SaveSlotInfo, SaveSlotOptions};
+#[deprecated(note = "세이브 저장소는 vanilla:: 에서 바로 낸다 (vanilla::SaveStorage 같은 것). 이 자리는 다음 판에 빠진다")]
+pub use crate::misc::savestorage::{LocalSaveStorage, MemorySaveStorage, SaveCloudProvider, SaveStorage};
 
-pub use savegamemanager::{calculate_crc32, SaveGameError, SaveGameLoadResult, SaveGameManager, SaveSlotInfo, SaveSlotOptions};
-pub use savestorage::{LocalSaveStorage, MemorySaveStorage, SaveCloudProvider, SaveStorage};
+#[cfg(test)]
+#[allow(deprecated)]
+mod tests {
+	//==============================================================================
+	/// 옛 자리는 제자리와 같은 타입, 함수, 트레이트를 다시 낸다. (원본 tests/misc/savegame.test.mjs 의 옛 자리 확인과 같다)
+	//==============================================================================
+	#[test]
+	fn old_path_reexports_same_items() {
+		let save_game_manager: crate::SaveGameManager = super::SaveGameManager::new("oldpath.savegame", 1);
+		let _ = save_game_manager;
+		let options: crate::SaveSlotOptions = super::SaveSlotOptions::default();
+		let _ = options;
+		let error: crate::SaveGameError = super::SaveGameError::NotFound;
+		assert_eq!(error, crate::SaveGameError::NotFound);
+		assert_eq!(super::calculate_crc32(b"123456789"), crate::calculate_crc32(b"123456789"));
+		let memory_save_storage: Box<dyn super::SaveStorage> = Box::new(crate::MemorySaveStorage::new());
+		let _ = memory_save_storage;
+		let local_save_storage: Box<dyn crate::SaveStorage> = Box::new(super::LocalSaveStorage::new());
+		let _ = local_save_storage;
+		let _: Option<Box<dyn crate::SaveCloudProvider>> = None::<Box<dyn super::SaveCloudProvider>>;
+		let _: Option<crate::SaveSlotInfo> = None::<super::SaveSlotInfo>;
+		let _: Option<crate::SaveGameLoadResult> = None::<super::SaveGameLoadResult>;
+	}
+}

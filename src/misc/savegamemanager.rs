@@ -1,6 +1,5 @@
 //==============================================================================
-//! 세이브 슬롯 관리. (원본 src/experimental/savegame/savegamemanager.js)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다.
+//! 세이브 슬롯 관리. (원본 src/misc/savegamemanager.js)
 //! - 칸(slot)마다 JSON 자료 하나와 머리(이름, 저장 시각, 판, 미리보기 그림, 크기, 게임이 정한 metadata)를 둔다.
 //! - 기록 꼴: `"VSAVE1 <CRC-32 16진 8자>\n<머리 JSON>\n<자료 JSON>"`. CRC-32(IEEE 802.3, zlib 과 같은 다항식)는 둘째 줄부터 끝까지의 UTF-8 에 대해 셈한다.
 //!   원본(JS)과 같은 꼴이라 두 엔진이 서로의 세이브를 읽는다. (같은 키를 쓰는 저장소일 때)
@@ -15,6 +14,23 @@
 //! - 자동 저장: set_autosave 로 칸, 간격, 자료를 주는 함수를 걸고 매 프레임 update 를 부른다.
 //! - 내보내기와 들여오기: export_slot 은 기록을 그대로 담은 JSON 글, import_slot 은 체크섬을 보고 다른 칸에도 들인다.
 //! - 클라우드: set_cloud_provider 로 SaveCloudProvider 를 꽂으면 저장마다 올리고, pull_from_cloud 로 더 새 것을 받아 들인다. (인터페이스만)
+//! - 저장소는 엔진 LocalStorage 위의 LocalSaveStorage 가 기본이다. (웹 localStorage, 데스크탑 localstorage.json, 원본과 같은 키와 기록 꼴)
+//!   SaveStorage 를 구현해 바꿔 낄 수 있다. (MemorySaveStorage 는 메모리만)
+//! - 유니티는 엔진에 칸 체계가 없고(PlayerPrefs 의 키 값), 언리얼은 USaveGame 과 UGameplayStatics::SaveGameToSlot(칸 이름, 사용자 번호)이다.
+//!   판 옮기기, 두 벌 쓰기, 체크섬, 자동 저장, 내보내기는 두 엔진 모두 게임이 짓는 몫이라 여기서 엔진이 맡는다.
+//! # 예제
+//! ```
+//! use vanilla::{SaveGameManager, SaveSlotOptions};
+//! use serde_json::json;
+//!
+//! let mut save_game_manager = SaveGameManager::new("example.savegame", 1);
+//! let options = SaveSlotOptions { name: "Chapter 1".to_string(), metadata: json!({ "playSeconds": 600 }), ..SaveSlotOptions::default() };
+//! save_game_manager.save("slot1", &json!({ "hp": 30, "position": [3, 4] }), &options).expect("save");
+//! let result = save_game_manager.load("slot1").expect("load");
+//! assert_eq!(result.data["hp"], 30);
+//! assert_eq!(result.info.metadata["playSeconds"], 600);
+//! save_game_manager.delete("slot1");
+//! ```
 //==============================================================================
 use super::savestorage::{LocalSaveStorage, SaveCloudProvider, SaveStorage};
 use crate::misc::storagetext::{self, JsonSurrogateTable};
@@ -41,7 +57,7 @@ const MAXIMUM_SLOT_ID_LENGTH: usize = 64;
 ///
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::calculate_crc32;
+/// use vanilla::calculate_crc32;
 ///
 /// assert_eq!(calculate_crc32(b"123456789"), 0xCBF43926);
 /// assert_eq!(calculate_crc32(b""), 0);
@@ -74,7 +90,7 @@ pub fn calculate_crc32(bytes: &[u8]) -> u32 {
 /// 칸 하나의 머리.
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
+/// use vanilla::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
 /// use serde_json::json;
 ///
 /// let mut save_game_manager = SaveGameManager::new("example.info", 1);
@@ -111,7 +127,7 @@ pub struct SaveSlotInfo {
 /// 저장할 때 주는 머리 값.
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::SaveSlotOptions;
+/// use vanilla::SaveSlotOptions;
 /// use serde_json::json;
 ///
 /// let options = SaveSlotOptions { name: "Chapter 1".to_string(), metadata: json!({ "playSeconds": 600 }), ..SaveSlotOptions::default() };
@@ -252,7 +268,7 @@ pub enum SaveGameError {
 /// 읽은 결과.
 /// # 예제
 /// ```
-/// use vanilla::experimental::savegame::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
+/// use vanilla::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
 /// use serde_json::json;
 ///
 /// let mut save_game_manager = SaveGameManager::new("example.result", 1);
@@ -411,7 +427,7 @@ fn parse_record_text(record_text: &str, expected_slot_id: Option<&str>) -> Optio
 /// # 예제
 /// 칸에 저장하고 판 옮겨 읽기
 /// ```
-/// use vanilla::experimental::savegame::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
+/// use vanilla::{MemorySaveStorage, SaveGameManager, SaveSlotOptions};
 /// use serde_json::json;
 ///
 /// let mut save_game_manager = SaveGameManager::new("example", 2);
@@ -1242,7 +1258,7 @@ mod tests {
 		assert!(!cloud_texts.borrow().contains_key("cloud"));
 	}
 
-	// 원본(JS) SaveGameManager 가 같은 값으로 쓴 기록. (vanilla.js tests/experimental/savegame.test.mjs 에도 같은 글이 있다)
+	// 원본(JS) SaveGameManager 가 같은 값으로 쓴 기록. (vanilla.js tests/misc/savegame.test.mjs 에도 같은 글이 있다)
 	const ORIGINAL_RECORD_TEXT: &str = "VSAVE1 08bf5351\n{\"format\":\"vanilla-save\",\"formatVersion\":1,\"slotId\":\"slot1\",\"sequence\":1,\"name\":\"첫 칸\",\"savedTime\":1764100000000,\"version\":1,\"previewImage\":\"\",\"byteSize\":48,\"metadata\":{\"playSeconds\":75}}\n{\"hp\":10,\"name\":\"모험가\",\"items\":[\"검\",0.5]}";
 
 	//==============================================================================
@@ -1265,7 +1281,7 @@ mod tests {
 		assert_eq!(result.data["items"][1], 0.5);
 	}
 
-	// 원본(JS)이 수 글꼴, 객체 칸 차례, 음수 시각을 담아 쓴 기록. (vanilla.js tests/experimental/savegame.test.mjs 의 NUMBER_RECORD_TEXT 와 같은 글)
+	// 원본(JS)이 수 글꼴, 객체 칸 차례, 음수 시각을 담아 쓴 기록. (vanilla.js tests/misc/savegame.test.mjs 의 NUMBER_RECORD_TEXT 와 같은 글)
 	const NUMBER_RECORD_TEXT: &str = "VSAVE1 7e16634d\n{\"format\":\"vanilla-save\",\"formatVersion\":1,\"slotId\":\"slot1\",\"sequence\":1,\"name\":\"수\",\"savedTime\":0,\"version\":2,\"previewImage\":\"\",\"byteSize\":144,\"metadata\":{\"2\":3,\"10\":2,\"b\":1}}\n{\"7\":\"seven\",\"whole\":1,\"negativeZero\":0,\"large\":1e+21,\"small\":1.5e-7,\"big\":123456789012345680000,\"01\":\"zero one\",\"fraction\":0.30000000000000004}";
 
 	// 기록 머리 한 군데를 바꾸고 체크섬을 다시 셈한다.

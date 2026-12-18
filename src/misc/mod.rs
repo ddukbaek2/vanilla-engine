@@ -20,6 +20,8 @@ pub mod storagetext;
 pub mod nodelayout;
 pub mod pathfinder;
 pub mod persistedstore;
+pub mod savegamemanager;
+pub mod savestorage;
 pub mod platformerbody;
 pub mod pointergesture;
 pub mod shaker;
