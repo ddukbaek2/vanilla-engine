@@ -4,6 +4,7 @@
 
 ## 새 기능과 바뀐 것
 
+- 예제, 시험, 데모 묶음이 쓰는 자산(toonshading, ancientmountain, timelineshowcase, tilemapshowcase, 약 27MB)을 이 저장소 examples/assets 에 복사해, 소스를 받아 빌드할 때 vanilla.js 저장소를 옆에 받지 않아도 된다. 출처 고지는 THIRD_PARTY_LICENSES.md, tools/packagedemos.sh 는 원본 저장소 인자를 받지 않는다.
 - 엔진 이름 표기를 저장소, 크레이트 이름과 같은 vanilla-engine 으로 맞췄다(README, 가이드, 구조 문서, 크레이트 설명). EngineConfiguration.title 의 기본값(데스크탑 창 제목)이 "바닐라엔진" 에서 "vanilla-engine" 으로 바뀌었다. 웹은 전처럼 기본값이면 문서 제목을 건드리지 않는다.
 - 데스크탑: 엔진 설정 is_window_size_physical(기본 false)을 더했다. 켜면 window_size 를 set_window_size, read_monitor_size 와 같은 물리 픽셀로 읽어 창을 처음부터 그 크기로 짓는다(저장해 둔 해상도로 다시 열 때 기본 크기로 지었다가 바꾸지 않아도 된다). 끄면 전처럼 논리 크기다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기다.
 - ImageAsset 에 is_image_ready(), wait_for_image_ready()(ImageReadyFuture, Future<Output = Result<Rc<Image>, String>>, spawn_task 안에서 await), add_image_ready_handler(&engine, ImageReadyHandler)(Box<dyn FnOnce(Option<Rc<Image>>)>)를 더했다. 이미 끝났으면 바로 끝나고, 읽기 실패, unload, 다시 읽기, 요청 전 기다리기는 실패로 끝난다(원본과 같음). 데스크톱은 읽기가 곧 풀기라 같은 API 로 같게 동작한다.
@@ -36,6 +37,7 @@
 
 ## 옮기는 법
 
+- tools/packagedemos.sh 를 부를 때 넘기던 vanilla.js 저장소 경로 인자를 뺀다.
 - ToonTextureOptions 를 칸을 다 적어 지었다면 anisotropy: 0 을 더하거나 ..ToonTextureOptions::default() 로 바꾼다. set_glare 에서 줄 수와 패스 수를 품질 단계에 맡기려면 ..get_glare() 로 채운다(지금 값과 다른 칸만 따름을 끈다). 품질 단계가 툰 후처리 값을 정하는 것은 원본과 같다.
 - ToonDrawOptions, ToonInstance, ToonLineDrawOptions 를 모든 칸을 적어 짓던 코드는 world_offset: None 이나 ..Default::default() 를 더한다. ShadowAtlasTile 을 직접 짓던 코드는 relative_view_projection_matrix 와 position 을 더한다.
 - Engine 길(screen_msaa_path = ScreenMsaaPath::Engine)에서는 GlContext 의 read_pixels 같은 읽기 함수와 bind_framebuffer(None) 이 화면 판을 가리킨다.
