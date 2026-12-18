@@ -44,7 +44,7 @@ use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
-use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, read_relative_view, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -125,7 +125,7 @@ struct LineBatch {
 	matrix_list: Vec<Matrix4>,
 	id_list: Vec<u32>,
 	group_list: Vec<LineGroup>,
-	group_table: HashMap<(usize, u8, bool, usize, usize), usize>,
+	group_table: HashMap<(usize, u8, bool, usize, usize, Option<[u64; 3]>), usize>,
 	/// 이 프레임 선의 판에서 지금까지 쓴 묶음 자리 수. (프레임마다 같은 차례로 자리를 준다)
 	slot_count: usize,
 }
@@ -185,6 +185,8 @@ pub struct ToonDrawQueue<'a> {
 	has_after_post_process_pass: bool,
 	/// 그 프레임의 보기 행렬과 보기 투영 행렬 사본. (원본 #afterPostProcessViewMatrix, #afterPostProcessViewProjectionMatrix, 비치는 것의 깊이와 씬과 같은 깊이를 내는 같은 행렬)
 	after_post_process_matrices: Cell<(Matrix4, Matrix4)>,
+	/// 그 프레임의 렌더 원점. (원본 #afterPostProcessRenderOrigin, 카메라 상대가 아니면 None)
+	after_post_process_render_origin: Cell<Option<[f64; 3]>>,
 }
 
 thread_local! {
@@ -304,7 +306,80 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &ToonDrawItem, alp
 			write(morph_weight);
 		}
 	}
+	write_caster_world_offsets(record, item) || is_changed
+}
+
+//==============================================================================
+/// 드리우개 기록의 f64 월드 옮김 쓰기. (꼴의 world_offset 과 인스턴스마다의 world_offset, f32 기록 칸에 넣으면 큰 좌표의 작은 움직임을 놓쳐 따로 든다, 원본 writeCasterWorldOffsets)
+/// - 옮김이 하나도 없으면 기록하지 않는다. (예전과 같은 기록)
+///
+/// # 돌려줌
+/// 앞의 프레임과 다르면 true.
+//==============================================================================
+fn write_caster_world_offsets(record: &mut ShadowCasterRecord, item: &ToonDrawItem) -> bool {
+	let instance_list = if item.instance_buffer.is_some() { None } else { item.instance_list };
+	let has_world_offset = item.options.world_offset.is_some() || instance_list.is_some_and(|instance_list| instance_list.iter().any(|instance| instance.world_offset.is_some()));
+	if !has_world_offset {
+		let was_written = record.world_offsets.is_some();
+		record.world_offsets = None;
+		return was_written;
+	}
+	let value_count = 3 + instance_list.map_or(0, |instance_list| instance_list.len() * 3);
+	let mut is_changed = false;
+	let offsets = match record.world_offsets.as_mut() {
+		Some(offsets) if offsets.len() == value_count => {
+			offsets
+		}
+		_ => {
+			is_changed = true;
+			record.world_offsets.insert(vec![0.0; value_count])
+		}
+	};
+	let mut write = |index: usize, world_offset: Option<[f64; 3]>| {
+		let values = world_offset.unwrap_or([0.0; 3]);
+		for axis in 0..3 {
+			// 값으로 견준다. (원본 !== 와 같이 NaN 은 늘 다르고, 0 과 -0 은 같다)
+			if offsets[index + axis] != values[axis] || values[axis].is_nan() {
+				offsets[index + axis] = values[axis];
+				is_changed = true;
+			}
+		}
+	};
+	write(0, item.options.world_offset);
+	if let Some(instance_list) = instance_list {
+		for (instance_index, instance) in instance_list.iter().enumerate() {
+			write(3 + instance_index * 3, instance.world_offset);
+		}
+	}
 	is_changed
+}
+
+//==============================================================================
+/// f64 수 셋을 f32 칸 여섯에 나눠 담기. (높은 자리 셋, 낮은 자리 셋, 열쇠에서 큰 좌표의 작은 차이를 놓치지 않게, 원본 writeSplitValues)
+//==============================================================================
+fn push_split_values(values: &mut Vec<f32>, source: [f64; 3]) {
+	let high = source.map(|value| value as f32);
+	values.extend_from_slice(&high);
+	for axis in 0..3 {
+		values.push((source[axis] - high[axis] as f64) as f32);
+	}
+}
+
+//==============================================================================
+/// 렌더 원점에서 잰 보기 깊이. (카메라 상대 보기의 원소와 f64 자리, 비치는 것의 차례, 원본 readRelativeViewDepth)
+//==============================================================================
+fn read_relative_view_depth(view_elements: &[f64; 16], render_origin: [f64; 3], position: [f64; 3]) -> f64 {
+	let relative_x = position[0] - render_origin[0];
+	let relative_y = position[1] - render_origin[1];
+	let relative_z = position[2] - render_origin[2];
+	-(view_elements[2] * relative_x + view_elements[6] * relative_y + view_elements[10] * relative_z + view_elements[14])
+}
+
+//==============================================================================
+/// 선의 판 묶음 열쇠의 월드 옮김. (값이 같으면 같은 열쇠, 0 과 -0 은 같게)
+//==============================================================================
+fn read_world_offset_key(world_offset: Option<[f64; 3]>) -> Option<[u64; 3]> {
+	world_offset.map(|values| values.map(|value| (value + 0.0).to_bits()))
 }
 
 //==============================================================================
@@ -322,7 +397,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> ToonDrawQueue<'a> {
-		ToonDrawQueue { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())) }
+		ToonDrawQueue { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None) }
 	}
 
 	//==============================================================================
@@ -453,9 +528,10 @@ impl<'a> ToonDrawQueue<'a> {
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
 		let depth_point = model_matrix.transform_point(center[0], center[1], center[2]);
+		let world_offset = options.world_offset.unwrap_or([0.0; 3]);
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(ToonDrawItem { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x, depth_point.y, depth_point.z], material_block: Cell::new(0), mirror_sign: Cell::new(0) });
+		self.item_list.push(ToonDrawItem { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0) });
 	}
 
 	//==============================================================================
@@ -472,8 +548,9 @@ impl<'a> ToonDrawQueue<'a> {
 		}
 		let mut depth_position = [0.0f64; 3];
 		for instance in instance_list {
+			let world_offset = instance.world_offset.or(options.world_offset).unwrap_or([0.0; 3]);
 			for (axis, value) in depth_position.iter_mut().enumerate() {
-				*value += (instance.model_matrix.elements[12 + axis]) as f64;
+				*value += (instance.model_matrix.elements[12 + axis]) as f64 + world_offset[axis];
 			}
 		}
 		for value in depth_position.iter_mut() {
@@ -534,12 +611,13 @@ impl<'a> ToonDrawQueue<'a> {
 		if instance_count == 0 {
 			return;
 		}
+		let world_offset = options.world_offset.unwrap_or([0.0; 3]);
 		let depth_position = match read_instance_buffer_sphere(mesh, instance_buffer) {
 			Some(sphere) => {
-				[sphere[0], sphere[1], sphere[2]]
+				[sphere[0] + world_offset[0], sphere[1] + world_offset[1], sphere[2] + world_offset[2]]
 			}
 			None => {
-				[0.0; 3]
+				world_offset
 			}
 		};
 		*self.opaque_index_list.get_mut() = None;
@@ -630,9 +708,13 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	pub fn draw_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_map: &ShadowMap) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "shadowMap");
-		let mut light_key = Vec::with_capacity(17);
+		let mut light_key = Vec::with_capacity(24);
 		light_key.extend_from_slice(&shadow_map.get_light_view_projection_matrix().elements);
 		light_key.push(shadow_map.get_resolution() as f32);
+		// 카메라 상대 렌더링의 그림자 패스는 f64 빛 이동으로 그린다. (f32 행렬이 같아도 큰 좌표의 작은 움직임에 다시 굽게)
+		let is_camera_relative = renderer.is_camera_relative_rendering();
+		light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
+		push_split_values(&mut light_key, if is_camera_relative { shadow_map.get_light_basis().translation } else { [0.0; 3] });
 		self.draw_shadow_casters(gl, renderer, shadow_map.get_shadow_cache(), light_key, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_pass(gl, shadow_map);
 		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
@@ -653,14 +735,17 @@ impl<'a> ToonDrawQueue<'a> {
 	pub fn draw_local_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_atlas: &ShadowAtlas) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "localShadowMap");
 		let tile_count = shadow_atlas.get_tile_count();
-		let mut light_key = Vec::with_capacity(1 + tile_count * 19);
+		let mut light_key = Vec::with_capacity(2 + tile_count * 25);
 		light_key.push(shadow_atlas.get_resolution() as f32);
+		let is_camera_relative = renderer.is_camera_relative_rendering();
+		light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
 		for tile_index in 0..tile_count {
 			let tile = shadow_atlas.get_tile(tile_index);
 			light_key.extend_from_slice(&tile.view_projection_matrix.elements);
 			light_key.push(tile.x as f32);
 			light_key.push(tile.y as f32);
 			light_key.push(tile.size as f32);
+			push_split_values(&mut light_key, if is_camera_relative { tile.position } else { [0.0; 3] }); // f64 빛 자리. (카메라 상대 렌더링의 칸 원점)
 		}
 		self.draw_shadow_casters(gl, renderer, shadow_atlas.get_shadow_cache(), light_key, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_atlas_pass(gl, shadow_atlas);
@@ -826,11 +911,28 @@ impl<'a> ToonDrawQueue<'a> {
 	pub fn draw(&self, gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
-		self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
-		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
-		renderer.begin_frame_with_camera(gl, camera);
-		self.draw_stages(gl, renderer, &|position: [f64; 3]| camera.read_view_depth(position[0], position[1], position[2]));
-		self.schedule_after_post_process(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), Some(&camera.get_view_projection_matrix()));
+		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
+			// 카메라 상대 렌더링이면 선의 판, 모서리 어둠, 비치는 것의 깊이, 후처리 뒤 그리기도 렌더러와 같은 상대 보기와 원점(카메라 눈)으로 한다.
+			let eye_position = camera.get_eye_position();
+			let render_origin = [eye_position.x, eye_position.y, eye_position.z];
+			let relative_view_matrix = camera.get_relative_view_matrix();
+			let projection_matrix = camera.get_projection_matrix();
+			self.draw_line_ids(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, &projection_matrix);
+			renderer.begin_frame_with_camera(gl, camera);
+			let relative_view_elements = relative_view_matrix.read_elements();
+			self.draw_stages(gl, renderer, &|position: [f64; 3]| read_relative_view_depth(&relative_view_elements, render_origin, position));
+			self.schedule_after_post_process(gl, renderer, &relative_view_matrix, &projection_matrix, Some(&camera.get_relative_view_projection_matrix()), Some(render_origin));
+			is_ambient_occlusion_applied
+		}
+		else {
+			self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
+			renderer.begin_frame_with_camera(gl, camera);
+			self.draw_stages(gl, renderer, &|position: [f64; 3]| camera.read_view_depth(position[0], position[1], position[2]));
+			self.schedule_after_post_process(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), Some(&camera.get_view_projection_matrix()), None);
+			is_ambient_occlusion_applied
+		};
 		renderer.end_frame(gl);
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
@@ -850,12 +952,25 @@ impl<'a> ToonDrawQueue<'a> {
 	pub fn draw_with_matrices(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
-		self.draw_line_ids(gl, renderer, view_matrix, projection_matrix);
-		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix);
-		renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
-		let elements = view_matrix.read_elements();
-		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * position[0] + elements[6] * position[1] + elements[10] * position[2] + elements[14]));
-		self.schedule_after_post_process(gl, renderer, view_matrix, projection_matrix, None);
+		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
+			let (relative_view_matrix, render_origin) = read_relative_view(view_matrix);
+			self.draw_line_ids(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, projection_matrix);
+			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
+			let relative_view_elements = relative_view_matrix.read_elements();
+			self.draw_stages(gl, renderer, &|position: [f64; 3]| read_relative_view_depth(&relative_view_elements, render_origin, position));
+			self.schedule_after_post_process(gl, renderer, &relative_view_matrix, projection_matrix, None, Some(render_origin));
+			is_ambient_occlusion_applied
+		}
+		else {
+			self.draw_line_ids(gl, renderer, view_matrix, projection_matrix, None);
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix);
+			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
+			let elements = view_matrix.read_elements();
+			self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * position[0] + elements[6] * position[1] + elements[10] * position[2] + elements[14]));
+			self.schedule_after_post_process(gl, renderer, view_matrix, projection_matrix, None, None);
+			is_ambient_occlusion_applied
+		};
 		renderer.end_frame(gl);
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
@@ -956,16 +1071,17 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - 맡기지 않았으면 이 프레임의 맨 끝에 바로 그린다.
 	/// - view_projection_matrix 는 이 프레임을 그린 보기 투영 행렬이다. (None 이면 투영 x 보기)
 	//==============================================================================
-	fn schedule_after_post_process(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, view_projection_matrix: Option<&Matrix4>) {
+	fn schedule_after_post_process(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, view_projection_matrix: Option<&Matrix4>, render_origin: Option<[f64; 3]>) {
 		if self.after_post_process_item_count == 0 && !self.has_after_post_process_pass {
 			return;
 		}
 		let post_process_slot = self.post_process.borrow();
 		let Some(post_process) = post_process_slot.as_ref() else {
 			drop(post_process_slot);
-			self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements());
+			self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements(), render_origin.unwrap_or([0.0; 3]));
 			return;
 		};
+		self.after_post_process_render_origin.set(render_origin);
 		let stored_view_projection_matrix = match view_projection_matrix {
 			Some(view_projection_matrix) => {
 				*view_projection_matrix
@@ -990,8 +1106,9 @@ impl<'a> ToonDrawQueue<'a> {
 		let is_hdr_output = renderer.is_hdr_output();
 		renderer.set_hdr_output(false);
 		let (view_matrix, view_projection_matrix) = self.after_post_process_matrices.get();
-		renderer.begin_frame(gl, &view_projection_matrix);
-		self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements());
+		let render_origin = self.after_post_process_render_origin.get();
+		renderer.begin_frame_with_render_origin(gl, &view_projection_matrix, render_origin);
+		self.draw_after_post_process_items(gl, renderer, &view_matrix.read_elements(), render_origin.unwrap_or([0.0; 3]));
 		renderer.end_frame(gl);
 		renderer.set_hdr_output(is_hdr_output);
 	}
@@ -1001,7 +1118,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - 비치는 것은 장면처럼 묶음(group)을 한 덩어리로 가운데 깊이로 정렬하고, 깊이 먼저(is_depth_prepassed)가 있으면 깊이만 먼저 그린다.
 	/// - view_elements 는 보기 행렬의 원소다. (비치는 것의 보기 깊이)
 	//==============================================================================
-	fn draw_after_post_process_items(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_elements: &[f64; 16]) {
+	fn draw_after_post_process_items(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_elements: &[f64; 16], render_origin: [f64; 3]) {
 		self.run_passes(gl, renderer, ToonDrawStage::AfterPostProcess);
 		if self.after_post_process_item_count == 0 {
 			return;
@@ -1026,8 +1143,7 @@ impl<'a> ToonDrawQueue<'a> {
 			if !item.options.is_drawn_after_post_process || !item.is_transparent {
 				continue;
 			}
-			let position = item.depth_position;
-			let depth = -(view_elements[2] * position[0] + view_elements[6] * position[1] + view_elements[10] * position[2] + view_elements[14]);
+			let depth = read_relative_view_depth(view_elements, render_origin, item.depth_position);
 			match item.options.group {
 				Some(group) => {
 					let entry_index = *group_table.entry(group).or_insert_with(|| {
@@ -1077,17 +1193,17 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	/// 화면 공간 바깥선의 선의 판 그리기. (맡긴 것이 없으면 아무것도 하지 않음, 불투명한 것만, 화면 사각형이 있으면 그 사각형을 그리는 영역으로)
 	//==============================================================================
-	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠을 켰으면 후처리의 미리 그리기, 둘 다 아니면 그리지 않는다)
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
-			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix);
+			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix, render_origin);
 			return;
 		}
 		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
 			if post_process.is_ambient_occlusion_enabled() {
 				match post_process.get_ambient_occlusion_prepass(gl) {
 					Ok(prepass) => {
-						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix);
+						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix, render_origin);
 					}
 					Err(error) => {
 						eprintln!("[ToonDrawQueue] 모서리 어둠의 미리 그리기를 짓지 못했다. {}", error);
@@ -1100,7 +1216,7 @@ impl<'a> ToonDrawQueue<'a> {
 	//==============================================================================
 	/// 선의 판 주인에 불투명한 것 그리기. (draw_line_ids 가 부른다)
 	//==============================================================================
-	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ToonScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ToonScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		let mut viewport = [0i32; 4];
 		unsafe {
 			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
@@ -1110,7 +1226,7 @@ impl<'a> ToonDrawQueue<'a> {
 				crate::core::glstatecache::viewport(gl, viewport[0] + left, viewport[1] + bottom, (screen_rect.size.x.round() as i32).max(1), (screen_rect.size.y.round() as i32).max(1));
 			}
 		}
-		if screen_outline.begin_line_ids(gl, view_matrix, projection_matrix) {
+		if screen_outline.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, render_origin) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
@@ -1129,6 +1245,7 @@ impl<'a> ToonDrawQueue<'a> {
 					is_mirrored: item.options.is_mirrored,
 					has_screen_outline: item.options.has_screen_outline,
 					has_crease_line: item.options.has_crease_line,
+					world_offset: item.options.world_offset,
 				};
 				if let Some(instance_buffer) = item.instance_buffer {
 					self.flush_line_groups(gl, screen_outline, &mut line_batch);
@@ -1147,11 +1264,11 @@ impl<'a> ToonDrawQueue<'a> {
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
 					continue;
 				}
-				if !screen_outline.accept_mesh(item.mesh, &item.model_matrix, item.options.is_culled) {
+				if !screen_outline.accept_mesh(item.mesh, &item.model_matrix, item.options.is_culled, item.options.world_offset) {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count);
+				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -1192,6 +1309,7 @@ impl<'a> ToonDrawQueue<'a> {
 				is_mirrored: item.options.is_mirrored,
 				has_screen_outline: item.options.has_screen_outline,
 				has_crease_line: item.options.has_crease_line,
+				world_offset: item.options.world_offset,
 			};
 			screen_outline.draw_mesh_batch(gl, item.mesh, &ordered_matrices, &ordered_ids, line_options, line_batch.slot_count, group.is_mirrored);
 			line_batch.slot_count += 1;
@@ -1267,7 +1385,7 @@ impl<'a> ToonDrawQueue<'a> {
 				let first_item_index = opaque_index_list[position];
 				let item = &self.item_list[first_item_index];
 				position += 1;
-				if item.is_instanced() || (item.options.is_culled && !renderer.is_visible(item.mesh, &item.model_matrix)) {
+				if item.is_instanced() || (item.options.is_culled && !renderer.is_draw_visible(item.mesh, &item.model_matrix, &item.options)) {
 					ToonDrawQueue::draw_item(gl, renderer, item, item.options);
 					continue;
 				}
@@ -1370,7 +1488,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// 자동 인스턴싱으로 묶을 수 있는지. (원본 isBatchableItem, 같은 모형, 같은 재질 블록, 같은 감기, 선 번호와 묶음 말고 푼 칸이 모두 같은 보통 모형 하나씩)
 	//==============================================================================
 	fn is_batchable_item(item: &ToonDrawItem, other: &ToonDrawItem) -> bool {
-		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get() == item.material_block.get() && other.mirror_sign.get() == item.mirror_sign.get() && is_same_batch_state(&item.options, &other.options)
+		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get() == item.material_block.get() && other.mirror_sign.get() == item.mirror_sign.get() && is_same_batch_state(&item.options, &other.options) && item.options.world_offset == other.options.world_offset
 	}
 
 	//==============================================================================
@@ -1389,7 +1507,7 @@ impl<'a> ToonDrawQueue<'a> {
 				break;
 			}
 			position += 1;
-			if other.options.is_culled && !renderer.is_visible(other.mesh, &other.model_matrix) {
+			if other.options.is_culled && !renderer.is_draw_visible(other.mesh, &other.model_matrix, &other.options) {
 				ToonDrawQueue::draw_item(gl, renderer, other, other.options);
 				continue;
 			}
@@ -1408,7 +1526,7 @@ impl<'a> ToonDrawQueue<'a> {
 		while position < caster_index_list.len() {
 			let item = &self.item_list[caster_index_list[position]];
 			position += 1;
-			if item.is_instanced() || (item.options.is_culled && !renderer.is_visible(item.mesh, &item.model_matrix)) {
+			if item.is_instanced() || (item.options.is_culled && !renderer.is_draw_visible(item.mesh, &item.model_matrix, &item.options)) {
 				ToonDrawQueue::draw_item(gl, renderer, item, item.options);
 				continue;
 			}

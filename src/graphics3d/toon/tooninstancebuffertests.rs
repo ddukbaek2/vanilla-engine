@@ -214,7 +214,7 @@ fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usiz
 	}
 	// 인스턴스 버퍼. (행렬 16, 틴트 4, 선 번호 1, draw_mesh_instanced 가 올리는 꼴과 같은 수)
 	let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).expect("꼴");
-	let instance_list: Vec<Vec<ToonInstance>> = rock_list.iter().map(|batch| batch.iter().map(|rock| ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity }).collect()).collect();
+	let instance_list: Vec<Vec<ToonInstance>> = rock_list.iter().map(|batch| batch.iter().map(|rock| ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity, world_offset: None }).collect()).collect();
 	let mut instance_list = instance_list;
 	let buffer_list: Vec<Option<ToonInstanceBuffer>> = rock_list.iter().map(|batch| {
 		if !is_buffer {
@@ -254,7 +254,7 @@ fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usiz
 			rock.model_matrix = Matrix4::create_translation(elements[12] as f64 + 0.45, 0.5, elements[14] as f64);
 			rock.tint_color = [1.0, 0.35, 0.3, 1.0];
 			rock.line_id = 30;
-			instance_list[batch][12] = ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity };
+			instance_list[batch][12] = ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity, world_offset: None };
 			if let Some(instance_buffer) = buffer_list[batch].as_ref() {
 				renderer.update_instance_buffer_range(gl, instance_buffer, 12, &write_instance(rock)).expect("일부 고치기");
 			}

@@ -21,6 +21,8 @@
 //! - 인스턴스마다의 번호는 ToonInstance 의 line_id 다. (원본 인스턴스 객체의 lineId, None 이면 공통 번호)
 //! - 모프 타깃: ToonLineDrawOptions 의 morph_weights(None 이면 모형의 기본 가중치)를 쓰는 그리기는 모프 선의 판 프로그램(TOON_MORPH_GLSL 을 뼈대보다 먼저, 툰 몸과 같은 자리와 노멀)으로 그린다.
 //!   그 프로그램은 처음 모프 그리기 때 짓고, 샘플러는 유닛 22 다. 모프를 쓰지 않는 그리기는 모프를 넣기 전과 같은 프로그램이다.
+//! - 카메라 상대 렌더링: begin_line_ids_with_render_origin(보기, 투영, 렌더 원점) 은 그 원점을 뺀 점을 받는 보기로 시작하고, 모형 행렬과 world_offset 에서 그 원점을 f64 로 빼서 그린다. (ToonRenderer::get_render_origin 과 같은 원점)
+//!   ToonLineDrawOptions 와 ToonInstance 의 world_offset 은 ToonDrawOptions 의 것과 같은 f64 월드 옮김이다.
 //!
 //! # 예제
 //! 툰 화면 공간 바깥선을 한 프레임에 긋기
@@ -60,7 +62,7 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, create_shifted_matrix, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
 use crate::core::qualitysettings::QualityItem;
@@ -150,6 +152,8 @@ pub struct ToonLineDrawOptions<'a> {
 	pub has_screen_outline: bool,
 	/// 꺾임 선을 낼지.
 	pub has_crease_line: bool,
+	/// 모형 행렬 앞에 거는 f64 월드 옮김. ([x, y, z], None 이면 없음, ToonDrawOptions 의 world_offset 과 같은 것, 원본 worldOffset)
+	pub world_offset: Option<[f64; 3]>,
 }
 
 impl Default for ToonLineDrawOptions<'_> {
@@ -157,7 +161,7 @@ impl Default for ToonLineDrawOptions<'_> {
 	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬)
 	//==============================================================================
 	fn default() -> Self {
-		ToonLineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true }
+		ToonLineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None }
 	}
 }
 
@@ -347,6 +351,12 @@ pub struct ToonScreenOutline {
 	applied_quality_change_serial: Cell<Option<u64>>,
 	is_hdr_output: bool,
 	frame: Option<LineFrame>,
+	/// 이번 프레임의 렌더 원점. (원본 #renderOrigin, 카메라 상대 렌더링, None 이면 월드 원점)
+	render_origin: Option<[f64; 3]>,
+	/// 선의 판 프로그램에 올린 instanceOrigin. (원본 #lineInstanceOrigin, GL 처음 값 0)
+	line_instance_origin: [f64; 3],
+	/// 모프 선의 판 프로그램에 올린 instanceOrigin. (원본 #lineMorphInstanceOrigin)
+	line_morph_instance_origin: [f64; 3],
 	saved_state: Option<SavedState>,
 	is_drawing_line_ids: bool,
 	instance_data: Vec<f32>,
@@ -598,6 +608,9 @@ impl ToonScreenOutline {
 			applied_quality_change_serial: Cell::new(None),
 			is_hdr_output: false,
 			frame: None,
+			render_origin: None,
+			line_instance_origin: [0.0; 3],
+			line_morph_instance_origin: [0.0; 3],
 			saved_state: None,
 			is_drawing_line_ids: false,
 			instance_data: Vec::new(),
@@ -1023,7 +1036,24 @@ impl ToonScreenOutline {
 	/// 선의 판을 짓지 못했으면 false. (그때 draw_mesh 는 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn begin_line_ids(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> bool {
+		self.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, None)
+	}
+
+	//==============================================================================
+	/// 렌더 원점을 주어 번호 그리기 시작. (begin_line_ids 와 같고, 원점을 주면 카메라 상대 렌더링이다, 원본 beginLineIds 의 셋째 인자)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 보기 행렬. (render_origin 을 주면 그 원점을 뺀 점을 받는 것)
+	/// - `projection_matrix`: 투영 행렬. (원근이나 직교)
+	/// - `render_origin`: 렌더 원점. ([x, y, z] f64, None 이면 월드 원점, 주면 모형 행렬과 world_offset 에서 그 원점을 뺀다, ToonRenderer::get_render_origin)
+	///
+	/// # 돌려줌
+	/// 선의 판을 짓지 못했으면 false. (그때 draw_mesh 는 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn begin_line_ids_with_render_origin(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> bool {
 		self.follow_quality_settings();
+		self.render_origin = render_origin;
 		let mut viewport = [0i32; 4];
 		unsafe {
 			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
@@ -1090,13 +1120,14 @@ impl ToonScreenOutline {
 		if !self.is_drawing_line_ids {
 			return;
 		}
+		let model_matrix = &self.read_shifted_model_matrix(model_matrix, options.world_offset);
 		if options.is_culled && !self.is_visible(mesh, model_matrix) {
 			return;
 		}
 		self.add_drawn_distance(mesh, model_matrix);
 		let is_mirrored = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
 		let (body_vertex_array, _) = mesh.get_body();
-		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array);
+		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None);
 	}
 
 	//==============================================================================
@@ -1105,12 +1136,25 @@ impl ToonScreenOutline {
 	/// # 돌려줌
 	/// 그릴 것이면 true.
 	//==============================================================================
-	pub(crate) fn accept_mesh(&mut self, mesh: &ToonMesh, model_matrix: &Matrix4, is_culled: bool) -> bool {
+	pub(crate) fn accept_mesh(&mut self, mesh: &ToonMesh, model_matrix: &Matrix4, is_culled: bool, world_offset: Option<[f64; 3]>) -> bool {
+		let model_matrix = &self.read_shifted_model_matrix(model_matrix, world_offset);
 		if !self.is_drawing_line_ids || (is_culled && !self.is_visible(mesh, model_matrix)) {
 			return false;
 		}
 		self.add_drawn_distance(mesh, model_matrix);
 		true
+	}
+
+	//==============================================================================
+	/// 그리기의 모형 행렬 읽기. (렌더 원점이 있으면 빼고, world_offset 이 있으면 더한다, 둘 다 없으면 받은 것 그대로, 원본 readShiftedModelElements)
+	//==============================================================================
+	fn read_shifted_model_matrix(&self, model_matrix: &Matrix4, world_offset: Option<[f64; 3]>) -> Matrix4 {
+		if self.render_origin.is_none() && world_offset.is_none() {
+			return *model_matrix;
+		}
+		let origin = self.render_origin.unwrap_or([0.0; 3]);
+		let offset = world_offset.unwrap_or([0.0; 3]);
+		create_shifted_matrix(model_matrix, [offset[0] - origin[0], offset[1] - origin[1], offset[2] - origin[2]])
 	}
 
 	//==============================================================================
@@ -1132,13 +1176,15 @@ impl ToonScreenOutline {
 		let count = model_matrices.len();
 		let (body_vertex_array, _) = mesh.get_body();
 		if count == 1 {
-			self.draw_with_count(gl, mesh, &model_matrices[0], 0, line_ids[0], 0, is_mirrored, options, body_vertex_array);
+			let model_matrix = self.read_shifted_model_matrix(&model_matrices[0], options.world_offset);
+			self.draw_with_count(gl, mesh, &model_matrix, 0, line_ids[0], 0, is_mirrored, options, body_vertex_array, None);
 			return;
 		}
 		let float_count = count * TOON_INSTANCE_FLOAT_COUNT;
 		let mut instance_data = std::mem::take(&mut self.instance_data);
 		instance_data.clear();
 		for (model_matrix, &line_id) in model_matrices.iter().zip(line_ids.iter()) {
+			let model_matrix = self.read_shifted_model_matrix(model_matrix, options.world_offset);
 			instance_data.extend_from_slice(&model_matrix.elements);
 			instance_data.extend_from_slice(&[line_id.min(TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID) as f32, 0.0, 0.0, 1.0]);
 		}
@@ -1185,7 +1231,7 @@ impl ToonScreenOutline {
 			}
 		};
 		self.instance_data = instance_data;
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array);
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array, None);
 	}
 
 	//==============================================================================
@@ -1206,12 +1252,13 @@ impl ToonScreenOutline {
 		instance_data.clear();
 		let mut instance_count = 0;
 		for instance in instance_list {
-			if options.is_culled && !self.is_visible(mesh, &instance.model_matrix) {
+			let model_matrix = self.read_shifted_model_matrix(&instance.model_matrix, instance.world_offset.or(options.world_offset));
+			if options.is_culled && !self.is_visible(mesh, &model_matrix) {
 				continue;
 			}
-			self.add_drawn_distance(mesh, &instance.model_matrix);
+			self.add_drawn_distance(mesh, &model_matrix);
 			let instance_line_id = instance.line_id.unwrap_or(line_id);
-			instance_data.extend_from_slice(&instance.model_matrix.elements);
+			instance_data.extend_from_slice(&model_matrix.elements);
 			instance_data.extend_from_slice(&[(instance_line_id as f64) as f32, 0.0, 0.0, 1.0]);
 			instance_count += 1;
 		}
@@ -1224,7 +1271,7 @@ impl ToonScreenOutline {
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_instance_upload();
 			let (body_vertex_array, _) = mesh.get_body();
-			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array);
+			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array, None);
 		}
 		self.instance_data = instance_data;
 	}
@@ -1285,8 +1332,17 @@ impl ToonScreenOutline {
 		if count == 0 {
 			return;
 		}
+		// 버퍼 전체의 옮김. (렌더 원점 빼기와 world_offset, 셰이더의 instanceOrigin 으로 건다)
+		let has_shift = self.render_origin.is_some() || options.world_offset.is_some();
+		let shift_matrix = self.read_shifted_model_matrix(&Matrix4::create_identity(), options.world_offset);
+		let shift = [shift_matrix.elements[12] as f64, shift_matrix.elements[13] as f64, shift_matrix.elements[14] as f64];
 		if options.is_culled {
-			if let (Some(sphere), Some(frame)) = (read_instance_buffer_sphere(mesh, instance_buffer), self.frame.as_ref()) {
+			if let (Some(mut sphere), Some(frame)) = (read_instance_buffer_sphere(mesh, instance_buffer), self.frame.as_ref()) {
+				if has_shift {
+					sphere[0] += shift[0];
+					sphere[1] += shift[1];
+					sphere[2] += shift[2];
+				}
 				if !is_sphere_in_frustum(&frame.frustum_planes, &sphere) {
 					return;
 				}
@@ -1302,6 +1358,9 @@ impl ToonScreenOutline {
 					let offset = instance_index * layout_float_count + matrix_offset;
 					let mut model_matrix = Matrix4::create_identity();
 					model_matrix.elements.copy_from_slice(&data[offset..offset + 16]);
+					if has_shift {
+						model_matrix = create_shifted_matrix(&model_matrix, shift);
+					}
 					if !options.is_culled || self.is_visible(mesh, &model_matrix) {
 						self.add_drawn_distance(mesh, &model_matrix);
 					}
@@ -1311,14 +1370,15 @@ impl ToonScreenOutline {
 		let Some((body_vertex_array, _)) = instance_buffer.read_vertex_arrays(gl, mesh) else {
 			return;
 		};
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array);
+		let instance_origin = if has_shift { Some(shift) } else { None };
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array, instance_origin);
 	}
 
 	//==============================================================================
 	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: ToonLineDrawOptions, vertex_array: GlVertexArray) {
+	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: ToonLineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>) {
 		// 모프 가중치를 쓰는 그리기는 모프 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (툰 몸과 같은 가림, read_active_morph_weights)
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let is_morphed = morph.is_some() && self.ensure_line_morph_program(gl);
@@ -1366,6 +1426,15 @@ impl ToonScreenOutline {
 				gl.uniform_1_f64(line_program.get_uniform_location(gl, "skinned").as_ref(), skinned_value as f64);
 			}
 			gl.uniform_1_f64(line_program.get_uniform_location(gl, "lineId").as_ref(), line_id.min(TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID) as f64);
+			// 인스턴스 행렬의 옮김. (올린 값과 다를 때만, 쓰지 않으면 GL 부름이 예전과 같다)
+			if instance_count > 0 {
+				let origin = instance_origin.unwrap_or([0.0; 3]);
+				let written_origin = if is_morphed { &mut self.line_morph_instance_origin } else { &mut self.line_instance_origin };
+				if *written_origin != origin {
+					*written_origin = origin;
+					gl.uniform_3_f64(line_program.get_uniform_location(gl, "instanceOrigin").as_ref(), origin[0], origin[1], origin[2]);
+				}
+			}
 			if line_uniform_values[3] != line_flags as f32 {
 				line_uniform_values[3] = line_flags as f32;
 				gl.uniform_1_f64(line_program.get_uniform_location(gl, "lineFlags").as_ref(), line_flags);
@@ -1439,6 +1508,7 @@ impl ToonScreenOutline {
 				}
 			}
 			self.line_morph_program = Some(built);
+			self.line_morph_instance_origin = [0.0; 3]; // 새 프로그램의 유니폼은 0 이다.
 			self.is_line_morph_frame_dirty = true;
 		}
 		matches!(self.line_morph_program, Some(Ok(_)))
@@ -2353,6 +2423,7 @@ uniform float instanced;
 uniform float instanceLineIds;
 uniform mat4 viewProjectionMatrix;
 uniform mat4 modelMatrix;
+uniform vec3 instanceOrigin;
 uniform float lineId;
 out vec3 worldNormal;
 flat out float surfaceLineId;
@@ -2364,7 +2435,7 @@ flat out float surfaceLineId;
 }
 void main() {
 ", $morph_lines, "	mat4 skinMatrix = readSkinMatrix();
-	mat4 objectMatrix = instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz, 1.0)) : modelMatrix;
+	mat4 objectMatrix = instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz + instanceOrigin, 1.0)) : modelMatrix;
 	worldNormal = transpose(inverse(mat3(objectMatrix) * mat3(skinMatrix))) * ", $normal_name, ";
 	surfaceLineId = instanced < 0.5 || instanceLineIds < 0.5 ? lineId : (instanceLineIds < 1.5 ? instanceTint.x : instanceLineId);
 	gl_Position = viewProjectionMatrix * objectMatrix * skinMatrix * vec4(", $position_name, ", 1.0);
