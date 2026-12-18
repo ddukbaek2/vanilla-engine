@@ -103,9 +103,55 @@ void main() {{
 ", ROUND_RECT_COVERAGE_SOURCE)
 }
 
+//==============================================================================
+/// 둥근 판 바탕 섞기 패스 셰이더 소스. (섞기 모드 다섯에서 쓴다, 흐린 칸을 영역 크기로 읽어 떠 온 바탕과 그 모드로 섞고, 덮임 비율로 바탕과 잇는다, 원본 ROUND_RECT_BLEND_FRAGMENTSHADER_SOURCE 와 같은 글)
+/// - 섞기 모드 다섯(SourceIn, DestinationIn, Copy, SourceOut, DestinationAtop)은 덮임을 원본 알파로 곱해서는 앤티에일리어싱이 되지 않는다.
+///   (바탕 쪽 계수가 0 이나 원본 알파라서 덮임이 작은 화소도 바탕을 지운다) 그래서 엔진 둥근 네모(멀티샘플)와 스키아처럼 결과 = 바탕과 섞은 값을 덮임 비율로 바탕과 이은 것으로 한다.
+/// - 원본 색은 묶음 셰이더가 깔 때 내는 색과 같다. (틴트를 섞고 전역 투명도를 곱한다) 부르는 쪽은 결과를 Copy 섞기로, 틴트와 전역 투명도 없이 깐다.
+/// - 바탕은 떠 온 칸(흐리기 전 화면 그대로)이다. 판을 깔 때 영역의 화면은 떠 온 때와 같다. (영역에 닿는 묶음은 떠 오기 전에 그렸다)
+/// - blendModeIndex: 1 SourceIn, 2 DestinationIn, 3 Copy, 4 SourceOut, 5 DestinationAtop. (미리 곱한 알파의 포터 더프 식)
+///
+/// # 돌려줌
+/// 조각 셰이더 소스.
+//==============================================================================
+fn build_round_rect_blend_fragment_shader_source() -> String {
+	format!("#version 300 es
+precision highp float;
+uniform sampler2D sourceTexture;
+uniform sampler2D backdropTexture;
+uniform vec2 regionSize;
+uniform ivec2 backdropOffset;
+uniform vec4 tintColor;
+uniform float globalAlpha;
+uniform int blendModeIndex;
+{}
+out vec4 outputColor;
+void main() {{
+	vec2 pixelPoint = gl_FragCoord.xy;
+	vec4 textureColor = texture(sourceTexture, pixelPoint / regionSize);
+	vec4 sourceColor = vec4(mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a) * globalAlpha, textureColor.a * globalAlpha);
+	vec4 destinationColor = texelFetch(backdropTexture, backdropOffset + ivec2(pixelPoint), 0);
+	vec4 blendedColor = sourceColor * (1.0 - destinationColor.a) + destinationColor * sourceColor.a;
+	if (blendModeIndex == 1) {{
+		blendedColor = sourceColor * destinationColor.a;
+	}}
+	else if (blendModeIndex == 2) {{
+		blendedColor = destinationColor * sourceColor.a;
+	}}
+	else if (blendModeIndex == 3) {{
+		blendedColor = sourceColor;
+	}}
+	else if (blendModeIndex == 4) {{
+		blendedColor = sourceColor * (1.0 - destinationColor.a);
+	}}
+	outputColor = mix(destinationColor, blendedColor, calculateRoundRectCoverage(pixelPoint));
+}}
+", ROUND_RECT_COVERAGE_SOURCE)
+}
+
 /// 칸 쓰임. (같은 크기라도 쓰임이 다르면 다른 칸을 쓴다, 한 패스가 읽는 칸과 쓰는 칸이 같지 않게, 줄이기는 패스마다 둘을 번갈아 쓴다)
 /// - 마지막 패스는 결과 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2)에 쓴다. 세로를 건너뛰면 가로가 결과 칸에 쓴다.
-/// - 줄여 흐린 판의 둥근 가리기는 그 다음 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2 + 1)에 쓴다.
+/// - 줄여 흐린 판의 둥근 가리기와 둥근 판 바탕 섞기는 그 다음 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2 + 1)에 쓴다.
 const TARGET_USAGE_DOWNSAMPLE_EVEN: u32 = 0;
 const TARGET_USAGE_DOWNSAMPLE_ODD: u32 = 1;
 const TARGET_USAGE_HORIZONTAL: u32 = 2;
@@ -367,6 +413,8 @@ pub(crate) struct BackdropBlurRenderer {
 	round_masked_gaussian_pass: Option<FullscreenPass>,
 	/// 둥근 가리기 패스. (지연 생성)
 	round_rect_mask_pass: Option<FullscreenPass>,
+	/// 둥근 판 바탕 섞기 패스. (지연 생성)
+	round_rect_blend_pass: Option<FullscreenPass>,
 	/// 담아 둔 칸. ((형식, 폭, 높이, 쓰임) → 칸)
 	target_table: HashMap<(u32, i32, i32, u32), BackdropBlurTarget>,
 	/// 프레임 번호. (begin_frame 마다 1 씩)
@@ -388,6 +436,7 @@ impl BackdropBlurRenderer {
 			gaussian_pass: None,
 			round_masked_gaussian_pass: None,
 			round_rect_mask_pass: None,
+			round_rect_blend_pass: None,
 			target_table: HashMap::new(),
 			frame_serial: 0,
 			last_pass_count: 0,
@@ -633,6 +682,57 @@ impl BackdropBlurRenderer {
 		}
 		Self::set_round_rect_mask_uniforms(gl, round_rect_mask_pass, mask_value_list);
 		round_rect_mask_pass.draw(gl);
+		Ok(target)
+	}
+
+	//==============================================================================
+	/// 흐린 칸을 둥근 판 꼴로 떠 온 바탕과 섞기. (섞기 모드 다섯에서 blur 바로 뒤에 부른다, 영역 크기 칸에 바탕과 섞은 값을 덮임 비율로 바탕과 이어 담는다, 패스 하나, 원본 blendRoundRect)
+	/// - 부르는 쪽은 돌려준 칸을 Copy 섞기로, 틴트와 전역 투명도 없이 덮임이 0 보다 큰 화소에만 깐다. (build_round_rect_blend_fragment_shader_source)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `source`: blur 가 가리기 없이 돌려준 흐린 칸.
+	/// - `backdrop`: 떠 온 칸. (blur 에 준 것)
+	/// - `source_rect`: 칸 안의 영역. (blur 에 준 것, [x, y, 폭, 높이] 텍셀, 아래 줄이 0)
+	/// - `mask_value_list`: 가리기 값 11 개. (blur 의 mask_value_list)
+	/// - `blend_mode_index`: 섞기 모드 번호. (1 SourceIn, 2 DestinationIn, 3 Copy, 4 SourceOut, 5 DestinationAtop)
+	/// - `tint_value_list`: 틴트 색 넷. (빨강, 초록, 파랑, 알파, 틴트가 없으면 알파 0)
+	/// - `global_alpha`: 전역 투명도.
+	/// - `is_float_target`, `is_source_filterable`, `result_slot`: blur 에 준 것과 같은 값.
+	///
+	/// # 돌려줌
+	/// 섞은 칸. (영역 크기, 미리 곱한 알파) 셰이더나 칸을 짓지 못하면 그 오류 글.
+	//==============================================================================
+	pub(crate) fn blend_round_rect(&mut self, gl: &GlContext, source: BackdropBlurTarget, backdrop: BackdropBlurSource, source_rect: [i32; 4], mask_value_list: &[f32; 11], blend_mode_index: i32, tint_value_list: [f32; 4], global_alpha: f32, is_float_target: bool, is_source_filterable: bool, result_slot: u32) -> Result<BackdropBlurTarget, String> {
+		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
+		let region_width = source_rect[2];
+		let region_height = source_rect[3];
+		let target = self.ensure_target(gl, internal_format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
+		if self.round_rect_blend_pass.is_none() {
+			self.round_rect_blend_pass = Some(FullscreenPass::new(gl, &build_round_rect_blend_fragment_shader_source())?);
+		}
+		let round_rect_blend_pass = self.round_rect_blend_pass.as_ref().unwrap();
+		unsafe {
+			gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
+			gl.viewport(0, 0, target.width, target.height);
+		}
+		round_rect_blend_pass.use_program(gl);
+		unsafe {
+			gl.active_texture(glow::TEXTURE1);
+			gl.bind_texture(glow::TEXTURE_2D, Some(backdrop.texture));
+			gl.active_texture(glow::TEXTURE0);
+			gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
+			gl.uniform_1_i32(round_rect_blend_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+			gl.uniform_1_i32(round_rect_blend_pass.get_uniform_location(gl, "backdropTexture").as_ref(), 1);
+			gl.uniform_2_f32(round_rect_blend_pass.get_uniform_location(gl, "regionSize").as_ref(), region_width as f32, region_height as f32);
+			gl.uniform_2_i32(round_rect_blend_pass.get_uniform_location(gl, "backdropOffset").as_ref(), source_rect[0], source_rect[1]);
+			gl.uniform_4_f32(round_rect_blend_pass.get_uniform_location(gl, "tintColor").as_ref(), tint_value_list[0], tint_value_list[1], tint_value_list[2], tint_value_list[3]);
+			gl.uniform_1_f32(round_rect_blend_pass.get_uniform_location(gl, "globalAlpha").as_ref(), global_alpha);
+			gl.uniform_1_i32(round_rect_blend_pass.get_uniform_location(gl, "blendModeIndex").as_ref(), blend_mode_index);
+		}
+		Self::set_round_rect_mask_uniforms(gl, round_rect_blend_pass, mask_value_list);
+		round_rect_blend_pass.draw(gl);
+		self.last_pass_count += 1;
 		Ok(target)
 	}
 

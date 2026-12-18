@@ -6209,12 +6209,15 @@ impl Graphic {
 	///   (삼각형과 멀티샘플로 내는 가장자리는 GPU 와 드라이버마다 표본 자리가 달라 두 엔진과 크롬이 어긋난다, 해석적 덮임은 같은 셈이면 같은 값이다)
 	///   깔 때는 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 덮는다. (영역 줄마다 그 구간을 CPU 에서 같은 셈으로 찾고, 구간이 같은 줄은 하나로 잇는다)
 	///   덮임 0 인 화소(둥근 꼴 밖의 영역 귀퉁이)는 그림이 덮은 자리가 아니라서 섞기 모드 다섯(SourceIn 같은, 덮은 자리만 바꾼다)에서도 그대로다.
+	///   그 다섯 모드는 덮임을 원본 알파로 곱해서는 가장자리가 바탕을 지우므로, 떠 온 바탕과 그 모드로 섞은 값을 덮임 비율로 바탕과 이은 칸을 Copy 섞기로 깐다.
+	///   (엔진 둥근 네모의 멀티샘플 가장자리, 스키아와 같은 뜻, 다른 모드는 덮임을 원본 알파로 곱한 것이 그와 같다)
 	/// - 앞서 그린 것을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
 	///   묶어 둔 것은 영역에 닿을 때만 먼저 그린다. 닿지 않으면 남겨 두어, 겹치지 않는 판 여럿의 흐림 패스가 화면 그리기를 사이사이 끊지 않는다.
 	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
 	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
 	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
 	///   둥근 판은 줄이지 않으면 마지막 가우스가 덮임을 곱하고, 줄였으면 영역 크기로 늘려 읽으며 덮임을 곱하는 가리기 패스 하나가 더 든다.
+	///   섞기 모드 다섯의 둥근 판은 가리기 대신 바탕 섞기 패스 하나가 들고, 그 앞뒤로 묶음을 한 번씩 그린다.
 	///
 	/// # 인자
 	/// - `rect`: 깔 사각형. (지금 변환 좌표)
@@ -6321,7 +6324,21 @@ impl Graphic {
 		let result_slot = self.prepare_backdrop_blur_batch(region_left_x as f32, region_top_y as f32, region_right_x as f32, region_bottom_y as f32);
 		self.begin_gpu_scope("backdropBlur");
 		let framebuffer = self.get_current_framebuffer();
-		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot, if is_round_masked { Some(&mask_value_list) } else { None }) {
+		// 섞기 모드 다섯이면 둥근 판을 떠 온 바탕과 섞는다. (가리기 대신)
+		let coverage_blend_mode_index = if is_round_masked {
+			match self.blend_mode {
+				BlendMode::SourceIn => 1,
+				BlendMode::DestinationIn => 2,
+				BlendMode::Copy => 3,
+				BlendMode::SourceOut => 4,
+				BlendMode::DestinationAtop => 5,
+				_ => 0,
+			}
+		}
+		else {
+			0
+		};
+		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot, if is_round_masked { Some(&mask_value_list) } else { None }, coverage_blend_mode_index) {
 			Ok(blurred_texture) => {
 				blurred_texture
 			}
@@ -6346,6 +6363,15 @@ impl Graphic {
 		if is_round_masked {
 			// 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 깐다. (영역 줄마다 구간을 찾고, 구간이 같은 줄은 사각형 하나로 잇는다)
 			// 화소 경계의 사각형은 멀티샘플 표본을 모두 덮거나 하나도 덮지 않는다. 정점 배열이 차면 그때까지 깐 것을 넘기고 이어 쓴다.
+			// 바탕과 섞은 칸이면 Copy 섞기로, 틴트와 전역 투명도 없이 깔고 되돌린다. (섞기 모드가 바뀌면 묶음을 그리므로 앞뒤로 한 번씩 그린다)
+			let blend_mode = self.blend_mode;
+			let global_alpha = self.global_alpha;
+			let image_tint_color = self.image_tint_color;
+			if coverage_blend_mode_index > 0 {
+				self.set_blend_mode(BlendMode::Copy);
+				self.global_alpha = 1.0;
+				self.image_tint_color = None;
+			}
 			let region_width = backdrop_rect.width;
 			let region_height = backdrop_rect.height;
 			// 축에 맞는 판은 둥근 모서리 사이 줄(그리는 좌표의 세로 자리가 모서리 원 가운데 사이인 줄)의 구간이 모두 같아 한 번만 잰다.
@@ -6387,6 +6413,12 @@ impl Graphic {
 					run_end_column = end_column;
 				}
 			}
+			self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+			if coverage_blend_mode_index > 0 {
+				self.global_alpha = global_alpha;
+				self.image_tint_color = image_tint_color;
+				self.set_blend_mode(blend_mode);
+			}
 		}
 		else {
 			offset = self.write_backdrop_blur_vertex(offset, left_x, top_y, backdrop_rect);
@@ -6395,8 +6427,8 @@ impl Graphic {
 			offset = self.write_backdrop_blur_vertex(offset, left_x, bottom_y, backdrop_rect);
 			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
 			offset = self.write_backdrop_blur_vertex(offset, right_x, bottom_y, backdrop_rect);
+			self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
 		}
-		self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
 		self.backdrop_blur_result_generation = self.batch_generation;
 		self.backdrop_blur_result_count = result_slot + 1;
 		true
@@ -6473,7 +6505,7 @@ impl Graphic {
 	/// # 돌려줌
 	/// 흐린 칸의 텍스처. (영역 전체를 덮는다) 떠 오기나 흐리기에 실패하면 그 오류 글.
 	//==============================================================================
-	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32, mask_value_list: Option<&[f32; 11]>) -> Result<GlTexture, String> {
+	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32, mask_value_list: Option<&[f32; 11]>, coverage_blend_mode_index: i32) -> Result<GlTexture, String> {
 		self.copy_backdrop(framebuffer, backdrop_rect)?;
 		let backdrop_target = self.ensure_backdrop_target(framebuffer)?;
 		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
@@ -6495,7 +6527,14 @@ impl Graphic {
 		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
 		let resolution_scale = self.backdrop_blur_resolution_scale;
 		self.release_color_mask();
-		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, mask_value_list)?;
+		let mut blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, if coverage_blend_mode_index == 0 { mask_value_list } else { None })?;
+		if let (Some(mask_value_list), true) = (mask_value_list, coverage_blend_mode_index > 0) {
+			let tint_value_list = match self.image_tint_color {
+				Some(image_tint_color) => [image_tint_color.red as f32, image_tint_color.green as f32, image_tint_color.blue as f32, image_tint_color.alpha as f32],
+				None => [0.0, 0.0, 0.0, 0.0],
+			};
+			blurred_target = self.backdrop_blur_renderer.blend_round_rect(GlContext::from_context(&self.gl), blurred_target, source, source_rect, mask_value_list, coverage_blend_mode_index, tint_value_list, self.global_alpha as f32, is_float_target, is_source_filterable, result_slot)?;
+		}
 		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
 		Ok(blurred_target.texture)
 	}
@@ -9888,7 +9927,13 @@ mod tests {
 			([160.0, 150.0], [140.0, 60.0], 0.3, 20.0, 6.0),
 		];
 
-		/// 섞기 모드 시험 장면 그리기. (줄무늬 바탕 위에 둥근 흐린 판 셋을 그 섞기 모드로, None 이면 판 없이, 원본 backdropblurblendchrome 과 같은 장면)
+		/// 섞기 모드 시험의 단색 둥근 네모. (draw_round_rect, 가운데, 크기, 돌림 라디안, 모서리 반지름, 색, 원본 backdropblurblendchrome 의 ROUND_RECT_LIST)
+		const BACKDROP_BLUR_BLEND_ROUND_RECT_LIST: [([f64; 2], [f64; 2], f64, f64, [u8; 3]); 2] = [
+			([275.0, 140.0], [60.0, 50.0], 0.0, 16.0, [250, 210, 30]),
+			([40.0, 160.0], [60.0, 50.0], 0.4, 14.0, [20, 160, 60]),
+		];
+
+		/// 섞기 모드 시험 장면 그리기. (줄무늬 바탕 위에 둥근 흐린 판 셋과 단색 둥근 네모 둘을 그 섞기 모드로, None 이면 판 없이, 원본 backdropblurblendchrome 과 같은 장면)
 		fn render_backdrop_blur_blend_scene(graphic: &mut Graphic, blend_mode: Option<BlendMode>) -> Vec<u8> {
 			let mut pattern_list: Vec<([f64; 4], [u8; 3])> = vec![([0.0, 0.0, GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64], [240, 240, 240])];
 			let mut stripe_x = 0;
@@ -9916,6 +9961,14 @@ mod tests {
 					graphic.draw_backdrop_blur(Rect::create(-size[0] / 2.0, -size[1] / 2.0, size[0], size[1]), *round_size, *sigma);
 					graphic.pop_state();
 				}
+				for (center, size, angle, round_size, color) in BACKDROP_BLUR_BLEND_ROUND_RECT_LIST.iter() {
+					graphic.push_state();
+					graphic.translate(center[0], center[1]);
+					graphic.rotate(*angle);
+					graphic.set_fill_color(Color::create_from_bytes(color[0], color[1], color[2], 255));
+					graphic.draw_round_rect(Rect::create(-size[0] / 2.0, -size[1] / 2.0, size[0], size[1]), *round_size);
+					graphic.pop_state();
+				}
 				graphic.set_blend_mode(BlendMode::Normal);
 			}
 			graphic.flush_batch();
@@ -9923,8 +9976,10 @@ mod tests {
 			pixel_list
 		}
 
-		/// 섞기 모드 다섯(SourceIn, DestinationIn, Copy, SourceOut, DestinationAtop)에서 둥근 흐린 판이 둥근 꼴 밖의 영역 귀퉁이를 바꾸지 않는지. (원본 backdropblurblendchrome)
+		/// 섞기 모드 다섯(SourceIn, DestinationIn, Copy, SourceOut, DestinationAtop)에서 둥근 흐린 판이 엔진 둥근 네모(draw_round_rect)와 같은 뜻으로 섞이는지. (원본 backdropblurblendchrome)
 		/// - 그 다섯은 그림이 덮은 자리만 바꾸고, 둥근 판의 가리기 덮임이 0 인 화소는 덮은 자리가 아니다. 둥근 꼴에서 1 화소 넘게 떨어진 영역 화소가 판 없는 장면과 바이트까지 같아야 한다.
+		/// - 가장자리 띠와 안쪽은 결과 = 그 모드로 섞은 값을 덮임 비율로 바탕과 이은 것. 불투명 바탕과 불투명 그림에서는 SourceIn, Copy 가 Normal 과 같고,
+		///   DestinationIn, DestinationAtop 은 바탕 그대로, SourceOut 은 바탕 x (1 - 덮임)이다. (미리 곱한 색, 흐린 판의 덮임은 엔진과 같은 해석적 셈, 둥근 네모의 덮임은 Normal 장면에서 거꾸로 읽는다)
 		/// - 판 안은 Normal, SourceIn, Copy, SourceOut 에서 판 없는 장면과 다르다. (흐린 그림이 실제로 깔린다)
 		/// - SCREEN_DUMP_DIRECTORY 를 주면 모드마다 backdropblurblend_<모드>.rgba 를 남긴다. (원본 시험이 남긴 것과 견주기)
 		#[test]
@@ -9947,6 +10002,9 @@ mod tests {
 				(Some(BlendMode::DestinationAtop), "destination-atop", false),
 			];
 			let none_pixel_list = render_backdrop_blur_blend_scene(&mut graphic, None);
+			let over_pixel_list = render_backdrop_blur_blend_scene(&mut graphic, Some(BlendMode::Normal));
+			let mut shape_list: Vec<([f64; 2], [f64; 2], f64, f64, Option<[u8; 3]>)> = BACKDROP_BLUR_BLEND_PANEL_LIST.iter().map(|(center, size, angle, round_size, _)| (*center, *size, *angle, *round_size, None)).collect();
+			shape_list.extend(BACKDROP_BLUR_BLEND_ROUND_RECT_LIST.iter().map(|(center, size, angle, round_size, color)| (*center, *size, *angle, *round_size, Some(*color))));
 			for (blend_mode, mode_name, is_inside_changed) in mode_list.iter() {
 				let pixel_list = if blend_mode.is_some() { render_backdrop_blur_blend_scene(&mut graphic, *blend_mode) } else { none_pixel_list.clone() };
 				if let Ok(dump_directory) = std::env::var("SCREEN_DUMP_DIRECTORY") {
@@ -9955,7 +10013,7 @@ mod tests {
 				if blend_mode.is_none() {
 					continue;
 				}
-				for (panel_index, (center, size, angle, round_size, _)) in BACKDROP_BLUR_BLEND_PANEL_LIST.iter().enumerate() {
+				for (shape_index, (center, size, angle, round_size, shape_color)) in shape_list.iter().enumerate() {
 					let (cosine, sine) = (angle.cos(), angle.sin());
 					let extent_x = cosine.abs() * size[0] / 2.0 + sine.abs() * size[1] / 2.0;
 					let extent_y = sine.abs() * size[0] / 2.0 + cosine.abs() * size[1] / 2.0;
@@ -9963,6 +10021,8 @@ mod tests {
 					let mut corner_pixel_count = 0;
 					let mut corner_different_count = 0;
 					let mut inside_different_count = 0;
+					let mut band_pixel_count = 0;
+					let mut maximum_deviation: f64 = 0.0;
 					for pixel_y in (center[1] - extent_y).floor() as i32..(center[1] + extent_y).ceil() as i32 {
 						for pixel_x in (center[0] - extent_x).floor() as i32..(center[0] + extent_x).ceil() as i32 {
 							let offset_x = pixel_x as f64 + 0.5 - center[0];
@@ -9975,16 +10035,68 @@ mod tests {
 							if distance > 1.0 {
 								corner_pixel_count += 1;
 								corner_different_count += is_different as i32;
+								continue;
 							}
-							else if distance < -2.0 {
+							if distance < -2.0 {
 								inside_different_count += is_different as i32;
+							}
+							// 이 화소가 덮임 비율로 섞였을 때의 기대 값과의 어긋남. (미리 곱한 색 셋)
+							let mut deviation: f64 = 0.0;
+							match blend_mode.unwrap() {
+								BlendMode::SourceIn | BlendMode::Copy => {
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - over_pixel_list[pixel_offset + channel_index] as f64).abs());
+									}
+								}
+								BlendMode::DestinationIn | BlendMode::DestinationAtop => {
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64).abs());
+									}
+								}
+								BlendMode::SourceOut => {
+									let coverage = match shape_color {
+										None => {
+											let edge_parameter = ((distance + 0.75) / 1.5).clamp(0.0, 1.0);
+											1.0 - edge_parameter * edge_parameter * (3.0 - 2.0 * edge_parameter)
+										}
+										Some(color) => {
+											let mut best_channel_index = 0;
+											for channel_index in 1..3 {
+												if (color[channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64).abs() > (color[best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64).abs() {
+													best_channel_index = channel_index;
+												}
+											}
+											let color_distance = color[best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64;
+											if color_distance.abs() < 60.0 {
+												continue;
+											}
+											(over_pixel_list[pixel_offset + best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64) / color_distance
+										}
+									};
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64 * (1.0 - coverage)).abs());
+									}
+								}
+								_ => {
+									continue;
+								}
+							}
+							maximum_deviation = maximum_deviation.max(deviation);
+							if distance.abs() < 0.75 {
+								band_pixel_count += 1;
 							}
 						}
 					}
-					assert!(corner_pixel_count > 100, "{} 판 {} 귀퉁이 화소 수 {}", mode_name, panel_index, corner_pixel_count);
-					assert_eq!(corner_different_count, 0, "{} 판 {} 둥근 꼴 밖의 영역 귀퉁이는 판 없는 장면과 같다", mode_name, panel_index);
+					let shape_name = if shape_color.is_none() { "흐린 판" } else { "둥근 네모" };
+					assert!(corner_pixel_count > 50, "{} {} {} 귀퉁이 화소 수 {}", mode_name, shape_name, shape_index, corner_pixel_count);
+					assert_eq!(corner_different_count, 0, "{} {} {} 둥근 꼴 밖의 영역 귀퉁이는 판 없는 장면과 같다", mode_name, shape_name, shape_index);
+					if *blend_mode != Some(BlendMode::Normal) {
+						assert!(band_pixel_count > 50, "{} {} {} 띠 화소 수 {}", mode_name, shape_name, shape_index, band_pixel_count);
+						let deviation_limit = if shape_color.is_none() || *blend_mode != Some(BlendMode::SourceOut) { 1.0 } else { 3.0 };
+						assert!(maximum_deviation <= deviation_limit, "{} {} {} 덮임 비율로 바탕과 이은 값과의 어긋남 {}", mode_name, shape_name, shape_index, maximum_deviation);
+					}
 					if *is_inside_changed {
-						assert!(inside_different_count > 500, "{} 판 {} 판 안은 흐린 그림이 깔려 바뀐다 ({})", mode_name, panel_index, inside_different_count);
+						assert!(inside_different_count > 500, "{} {} {} 판 안은 그림이 깔려 바뀐다 ({})", mode_name, shape_name, shape_index, inside_different_count);
 					}
 				}
 			}
