@@ -5,6 +5,8 @@
 ## 새 기능과 바뀐 것
 
 - 재질 바탕 MaterialBase 와 CullMode, IndirectSource(원본과 같음), Material::get_material_base, ToonMaterial::get_material_base. 이번에는 값만 담고 렌더러는 아직 읽지 않는다.
+- 공통 셰이더 객체(원본과 같음): Shader, ShaderLibrary(vanilla/toon, vanilla/lit, vanilla/skin), ShaderPass, IndirectMode, ShaderProgramCache, ShaderProgramPrewarm, SHADER_MAXIMUM_SAMPLERS, SHADER_PREWARM_FINISH_PER_STEP, 그리고 러스트 꼴의 ShaderDescription, ShaderSampler, ShaderPassSources, ShaderProgramRequest, ShaderComposeFunction, ShaderProgramKey, ShaderPendingBuild, ShaderProgramPrewarmSource. ToonRenderer::get_shader, get_program_cache, SkinnedModelRenderer::new_with_shader, get_shader.
+- 툰 기능 덜기(원본과 같음): set_feature_quality_mask, get_feature_quality_mask, read_feature_quality_mask, 품질 항목 ToonFeatureMask 따름, 프레임 통계 ambient_occlusion_skipped_draw_count.
 - 그림자 품질 항목을 렌더러가 따른다(원본과 같음): ShadowMap, ShadowAtlas 해상도, shadow_enabled, local_shadow_enabled, point_light_limit, shadow_filter.
 - 해 그림자 거르기 hard 와 PCSS 16, 32 탭(원본과 같음), 툰, 스킨 PBR, 사람 피부가 같은 그림자 셈. set_light_angular_radius, 미리 짓기 shadow_filter_list, ShadowMap::new_from_quality, set_shadow_map_with_light_angular_radius, Material::apply_with_program. ShadowMap 과 ShadowAtlas 의 set_resolution 은 gl 을 받는다.
 - 예제, 시험, 데모 묶음이 쓰는 자산(toonshading, ancientmountain, timelineshowcase, tilemapshowcase, 약 27MB)을 이 저장소 examples/assets 에 복사해, 소스를 받아 빌드할 때 vanilla.js 저장소를 옆에 받지 않아도 된다. 출처 고지는 THIRD_PARTY_LICENSES.md, tools/packagedemos.sh 는 원본 저장소 인자를 받지 않는다.
@@ -32,6 +34,7 @@
 
 ## 고친 것
 
+- 두 엔진 셰이더 넷(스킨 PBR, 사람 피부, 모서리 어둠, 피부 속 산란)의 GLSL 주석을 같은 글로 맞춰 3D 셰이더 프로그램 122 개의 소스가 두 엔진에서 모두 같다(코드는 전부터 같았음).
 - UIView 뒤 흐림이 섞기 모드(source-in 같은 다섯)를 무시하고 늘 바탕과 섞던 것을 고쳤다. 둥근 판은 둥근 꼴이 덮은 화소만 바꾸고, 가장자리 띠는 덮임 비율로 바탕과 잇는다(엔진 둥근 네모와 같은 뜻, 원본과 같음).
 - 사람 피부 렌더러의 머리카락 셰이딩이 실행마다 화소가 흔들리던 것을 고쳤다(원본과 같음). 고친 뒤 oldface 데모의 머리카락 화소가 예전 판과 조금 다르다(눈으로는 같음).
 - ShadowMap::update_light_matrix 가 set_focus_step 을 켰을 때 광원 눈 거리를 앞뒤를 넓힌 뒤의 거리로 셈해, 가까운 거리가 막히는 값에서 원본과 다른 광원 행렬을 내던 것을 고쳤다(원본처럼 넓히기 전 거리로 셈함).
