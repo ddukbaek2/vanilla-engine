@@ -186,6 +186,11 @@ pub struct EngineConfiguration {
 	/// - 켜면 엔진이 처음 짓는 자원까지 센다. 나중에 켜려면 Engine::enable_gpu_memory_tracking 이고 그 뒤에 지은 것부터 센다.
 	/// - 예: engine_configuration.track_gpu_memory = true; (프로파일링 때)
 	pub track_gpu_memory: bool,
+	/// 프레임 프로파일러(개발용)를 처음부터 켤지. (원본 useFrameProfiler, 기본 false) 끄면 프레임마다 깃발 하나만 보고 지나가 화면과 동작이 그대로다.
+	/// - 켜면 최근 120 프레임의 프레임 간격, CPU 시간(update, draw 갈래), GPU 시간과 이름 붙은 GPU 범위를 모아 화면 오른쪽 위에 보이고 Engine::read_frame_profile 로 읽는다.
+	/// - 데스크탑은 환경 변수 VANILLA_PROFILE, 웹은 주소의 ?profile 로도 켜진다. (값이 0 이면 켜지 않는다) 나중에 켜려면 Engine::set_frame_profiler_enabled(true).
+	/// - 예: engine_configuration.use_frame_profiler = true; (기기마다 병목 재기)
+	pub use_frame_profiler: bool,
 	/// 화면 키보드: 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었으면 크기를 그대로 둔다. (auto_resize_on_window_resize 일 때,
 	/// 데스크탑은 크롬 윈도우처럼 터치 키보드가 visualViewport 를 줄인다. 맥과 리눅스는 크롬처럼 줄지 않는다)
 	pub ignore_virtual_keyboard_resize: bool,
@@ -243,6 +248,7 @@ impl EngineConfiguration {
 			preserve_drawing_buffer: false,
 			antialias: true,
 			track_gpu_memory: false,
+			use_frame_profiler: false,
 			ignore_virtual_keyboard_resize: false,
 			max_canvas_aspect_ratio: 0.0,
 			min_canvas_aspect_ratio: 0.0,
@@ -497,6 +503,7 @@ impl Engine {
 		if engine_configuration.track_gpu_memory {
 			crate::core::gpumemorytracker::enable();
 		}
+		let is_frame_profiler_requested = engine_configuration.use_frame_profiler;
 		crate::platform::document::apply_engine_configuration(&engine_configuration.document_language, &engine_configuration.document_meta_list);
 		// 찍기 모드면 실행마다 같은 화면을 찍게 엔진 난수에 고정 씨앗을 준다. (씬을 만들기 전, 원본 requestFrameCapturesFromUrl 과 같다)
 		let is_capture_mode = CaptureRequest::create_from_environment().is_some();
@@ -548,6 +555,11 @@ impl Engine {
 		#[cfg(not(target_arch = "wasm32"))]
 		if let Some(graphic) = crate::platform::prepare_graphic(engine) {
 			engine.attach_graphic(graphic);
+		}
+		// 프레임 프로파일러. (앞 엔진이 켠 것은 잊고, 설정이나 VANILLA_PROFILE, 웹 ?profile 이 켠다. 값이 0 이면 켜지 않는다)
+		crate::core::frameprofiler::reset();
+		if is_frame_profiler_requested || is_frame_profiler_requested_by_environment() {
+			engine.set_frame_profiler_enabled(true);
 		}
 		engine
 	}
@@ -1880,6 +1892,86 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 프레임 프로파일러 켜고 끄기. (원본 Engine.setFrameProfilerEnabled, 개발용, Graphic::set_frame_profiler_enabled 와 같다)
+	/// - 다음 엔진 프레임 첫머리에 걸린다. 켜면 화면 오른쪽 위에 프레임 프로파일 창을 그리고, 웹은 window.vanillaFrameProfile 로도 읽게 한다.
+	/// - 끄면 GPU 질의를 지우고 모은 값을 버린다. 다시 켜면 처음부터 센다. 처음부터 켜려면 EngineConfiguration::use_frame_profiler 나 VANILLA_PROFILE(웹은 ?profile).
+	///
+	/// # 인자
+	/// - `enabled`: 켤지.
+	///
+	/// # 예제
+	/// 프레임 프로파일러를 켜고 끄기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_frame_profiler_enabled(true);
+	/// assert!(engine.is_frame_profiler_enabled());
+	/// engine.set_frame_profiler_enabled(false);
+	/// assert!(!engine.is_frame_profiler_enabled());
+	/// ```
+	//==============================================================================
+	pub fn set_frame_profiler_enabled(&self, enabled: bool) {
+		crate::core::frameprofiler::set_requested(enabled);
+		#[cfg(target_arch = "wasm32")]
+		if enabled {
+			crate::core::frameprofiler::define_frame_profile_window_value();
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러가 켜져 있는지. (원본 Engine.isFrameProfilerEnabled)
+	///
+	/// # 돌려줌
+	/// 켜 달라고 했으면 true.
+	///
+	/// # 예제
+	/// 기본은 꺼져 있다
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// println!("{}", engine.is_frame_profiler_enabled());
+	/// ```
+	//==============================================================================
+	pub fn is_frame_profiler_enabled(&self) -> bool {
+		crate::core::frameprofiler::is_requested()
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일 읽기. (원본 Engine.readFrameProfile, 개발용)
+	/// - 최근 FRAME_PROFILE_FRAME_COUNT(120) 프레임의 시간마다 FrameTimeStatistics(밀리초, 가운데값은 짝수 개면 가운데 둘의 평균, 90 % 값은 가장 가까운 순위)를 준다.
+	/// - frame_time 은 프레임 시작 사이 간격이라 화면 주사율 칸으로 뭉친다. 병목은 cpu_time(그 갈래 update_time, draw_time)과 gpu_time 으로 본다.
+	/// - gpu_time 은 루트 범위 frame 의 GPU 시간이고, gpu_scope_list 는 처음 연 차례의 범위들이다. (첫째가 frame)
+	///   GPU 값은 2 ~ 4 프레임 늦게 들어온다. 타이머 질의가 없는 기기는 is_gpu_timer_supported 가 false, gpu_time 이 None, gpu_scope_list 가 빈 목록이다.
+	/// - draw_call_count, triangle_count 는 지난 프레임의 2D 와 툰 렌더러 그리기를 더한 것이다.
+	/// - 헤드리스에서 잴 때는 프레임을 세지 말고 VANILLA_PROFILE=1 로 켠 뒤 찍기 모드(VANILLA_CAPTURE_PATH, VANILLA_CAPTURE_FRAMES=600, VANILLA_CAPTURE_EXIT=1)와 함께 써서
+	///   찍을 때 표준 오류에 남는 "Engine: 프레임 프로파일 ..." 줄을 읽는다. (웹은 ?profile 과 window.vanillaFrameProfile)
+	///
+	/// # 돌려줌
+	/// 프레임 프로파일. (꺼져 있거나 켠 뒤 엔진 프레임이 아직 돌지 않았으면 None)
+	///
+	/// # 예제
+	/// 프레임 프로파일러를 켜고 CPU 와 GPU 가운데값 읽기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let mut engine_configuration = EngineConfiguration::new();
+	/// engine_configuration.use_frame_profiler = true;
+	/// let engine = Engine::new(engine_configuration);
+	/// if let Some(frame_profile) = engine.read_frame_profile() {
+	/// 	match frame_profile.gpu_time {
+	/// 		Some(gpu_time) => println!("cpu {:.2} ms, gpu {:.2} ms", frame_profile.cpu_time.median, gpu_time.median),
+	/// 		None => println!("cpu {:.2} ms, gpu not supported", frame_profile.cpu_time.median),
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_frame_profile(&self) -> Option<crate::core::frameprofiler::FrameProfile> {
+		crate::core::frameprofiler::read_profile()
+	}
+
+	//==============================================================================
 	/// 그래픽. (원본 getGraphic, 씬의 load, initialize, tick 이나 컴포넌트의 tick 에서 GL 자원(텍스처, 렌더 타겟, 셰이더 프로그램, 툰 렌더러 같은)을 짓는다)
 	/// - 원본 생성자처럼 데스크탑은 Engine::new 가 주 스레드에서 숨긴 창과 GL 컨텍스트를 지어 바로 있다. (run 은 그 창을 보인다)
 	///   GL 을 지을 수 없는 기계(화면 없는 CI 같은)나 주 스레드가 아닌 곳(단위 시험)에서는 run 이 창을 열 때까지 None 이다. 웹은 run 이 캔버스를 잡을 때까지 None 이다.
@@ -2977,6 +3069,10 @@ impl EngineRunner {
 		match save_result {
 			Ok(()) => {
 				eprintln!("Engine: 화면 저장 {} ({}x{})", output_path, width, height);
+				// 프레임 프로파일러가 켜져 있으면 찍을 때 한 줄을 남긴다. (헤드리스 재기, 원본 콘솔 줄과 같은 꼴)
+				if let Some(frame_profile) = crate::core::frameprofiler::read_profile() {
+					eprintln!("Engine: 프레임 프로파일 {}", crate::core::frameprofiler::read_frame_profile_text_list(&frame_profile).join(", "));
+				}
 			}
 			Err(error) => {
 				eprintln!("Engine: 화면 저장 실패 {}: {}", output_path, error);
@@ -3262,7 +3358,7 @@ impl EngineRunner {
 	/// - `is_tick_enabled`: false 면 씬을 갱신하지 않고 그리기만 한다. (질문 창이 떠 있거나 GPU 처리량을 재는 중)
 	/// - `loading_time`: 로딩 중인 씬을 진행할 때의 (씬 불러오기 시계 초, 그림 올리기 시간 한도 밀리초). None 이면 로딩 화면만 그린다.
 	//==============================================================================
-	fn tick_and_draw_scenes(&mut self, time_delta: f64, is_tick_enabled: bool, loading_time: Option<(f64, f64)>, is_context_lost: bool) {
+	fn tick_and_draw_scenes(&mut self, time_delta: f64, is_tick_enabled: bool, loading_time: Option<(f64, f64)>, is_context_lost: bool, is_frame_profiled: bool) {
 		// 그리기 통계. (지난 프레임 값을 넘겨 두고 이번 프레임을 새로 센다)
 		if !is_context_lost {
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
@@ -3284,6 +3380,9 @@ impl EngineRunner {
 			}
 			if !scene.get_scene_base().is_loaded() {
 				if !is_context_lost {
+					if is_frame_profiled {
+						crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+					}
 					self.engine.with_graphic(|engine, graphic| {
 						engine.view_manager.borrow_mut().apply_view_rect(graphic);
 						scene.draw_on_load(graphic);
@@ -3294,6 +3393,9 @@ impl EngineRunner {
 
 			// 갱신. (씬의 터치 훅은 원본 Scene.tickTouch 처럼 tick 안의 터치 다음, 질문 창이 떠 있거나 GPU 처리량을 재는 프레임은 건너뛴다)
 			if is_tick_enabled {
+				if is_frame_profiled {
+					crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Update);
+				}
 				scene.tick(time_delta);
 				dispatch_scene_touch(self.engine, scene.as_mut());
 			}
@@ -3301,6 +3403,9 @@ impl EngineRunner {
 			// 출력. (컨텍스트를 잃은 동안은 건너뛴다)
 			if is_context_lost {
 				continue;
+			}
+			if is_frame_profiled {
+				crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
 			}
 			self.engine.with_graphic(|engine, graphic| {
 				engine.view_manager.borrow_mut().apply_view_rect(graphic);
@@ -3317,10 +3422,23 @@ impl EngineRunner {
 		scene_list.append(&mut self.scene_list);
 		self.scene_list = scene_list;
 
-		// 개발 정보 출력.
-		if !is_context_lost && self.engine.get_engine_configuration().use_statistics {
+		// 개발 정보 출력. (프레임 프로파일러가 켜져 있으면 프로파일 창도 그리고, 정보창의 GPU 시간을 statistics 범위로 잰다)
+		let is_statistics_used = self.engine.get_engine_configuration().use_statistics;
+		if !is_context_lost && (is_statistics_used || is_frame_profiled) {
 			self.engine.with_graphic(|engine, graphic| {
-				draw_statistics(engine, graphic);
+				if is_frame_profiled {
+					crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+					graphic.flush_batch();
+					crate::core::frameprofiler::begin_gpu_scope(graphic.get_gl(), "statistics");
+				}
+				if is_statistics_used {
+					draw_statistics(engine, graphic);
+				}
+				if is_frame_profiled {
+					draw_frame_profile(engine, graphic);
+					graphic.flush_batch();
+					crate::core::frameprofiler::end_gpu_scope(graphic.get_gl());
+				}
 			});
 		}
 
@@ -3363,7 +3481,7 @@ impl EngineRunner {
 		}
 		let start_instant = Instant::now();
 		for _ in 0..chunk_frame_count {
-			self.tick_and_draw_scenes(time_delta, false, None, false);
+			self.tick_and_draw_scenes(time_delta, false, None, false, false);
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
 			}
@@ -3405,6 +3523,14 @@ impl EngineRunner {
 			return;
 		}
 
+		// 프레임 프로파일러. (켜져 있을 때만 프레임을 시작한다, 꺼져 있으면 깃발만 본다, 원본 Graphic.beginFrameProfile)
+		let mut is_frame_profiled = false;
+		if crate::core::frameprofiler::is_active() || crate::core::frameprofiler::is_requested() {
+			if let Some(graphic) = self.engine.get_graphic() {
+				is_frame_profiled = crate::core::frameprofiler::begin_frame_profile(graphic.get_gl());
+			}
+		}
+
 		// 바이트가 온 글꼴 등록.
 		self.register_pending_fonts();
 
@@ -3413,6 +3539,9 @@ impl EngineRunner {
 
 		// 렌더러 처리.
 		let canvas_pixel_size = self.engine.get_view_manager().get_canvas_pixel_size();
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+		}
 		match self.engine.get_graphic_mut() {
 			Some(mut graphic) => {
 				if !is_context_lost {
@@ -3422,6 +3551,9 @@ impl EngineRunner {
 			None => {
 				return;
 			}
+		}
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Update);
 		}
 
 		// 시간 처리.
@@ -3476,7 +3608,10 @@ impl EngineRunner {
 		}
 
 		// 씬 갱신과 그리기. (엔진 프레임과 GPU 처리량 재기가 같은 길로 그린다)
-		self.tick_and_draw_scenes(time_delta, !is_modal_dialog_open, Some((scene_load_seconds, image_upload_time_limit_milliseconds)), is_context_lost);
+		self.tick_and_draw_scenes(time_delta, !is_modal_dialog_open, Some((scene_load_seconds, image_upload_time_limit_milliseconds)), is_context_lost, is_frame_profiled);
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Other);
+		}
 
 		// 마우스 커서. (켜져 있고 바뀌었을 때만 플랫폼에 넘긴다)
 		let is_coarse_pointer = platform::is_coarse_pointer();
@@ -3499,6 +3634,12 @@ impl EngineRunner {
 		if !is_context_lost {
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
+			}
+		}
+		// 프레임 프로파일 끝. (열린 GPU 범위를 닫고 CPU 시간을 넣는다, 화면 저장은 재지 않는다)
+		if is_frame_profiled {
+			if let Some(graphic) = self.engine.get_graphic() {
+				crate::core::frameprofiler::end_frame(graphic.get_gl());
 			}
 		}
 		self.capture_frame_if_requested();
@@ -3598,6 +3739,60 @@ fn draw_statistics(engine: &Engine, graphic: &mut Graphic) {
 		next_statistics_text_rect.size.y += 16.0;
 	}
 	engine.statistics_text_rect.set(next_statistics_text_rect);
+}
+
+//==============================================================================
+/// 프레임 프로파일 창 그리기. (원본 drawFrameProfile, 화면 오른쪽 위 1.4 배, 정보창과 같은 꼴, 시간은 가운데값 / 90 % 값 / 최대값 밀리초)
+//==============================================================================
+fn draw_frame_profile(engine: &Engine, graphic: &mut Graphic) {
+	let frame_profile = match crate::core::frameprofiler::read_profile() {
+		Some(frame_profile) => {
+			frame_profile
+		}
+		None => {
+			return;
+		}
+	};
+	let text_list = crate::core::frameprofiler::read_frame_profile_text_list(&frame_profile);
+
+	// 캔버스 픽셀 기본 변환에 1.4 배. (정보창과 같다)
+	graphic.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+	graphic.scale(1.4, 1.4);
+	graphic.set_font_string("16px DOSGothic");
+	graphic.set_text_align(TextAlign::Left);
+	graphic.set_text_baseline(TextBaseline::Top);
+
+	// 가장 긴 줄로 오른쪽에 붙인다.
+	let mut text_width: f64 = 0.0;
+	for text in text_list.iter() {
+		let text_metrics = graphic.measure_text(text);
+		text_width = text_width.max(text_metrics.width);
+	}
+	let canvas_pixel_size = engine.get_view_manager().get_canvas_pixel_size();
+	let text_x = canvas_pixel_size.x / 1.4 - 16.0 - text_width;
+	let text_y = 16.0;
+
+	// 배경과 글.
+	graphic.set_fill_color(Color::create(0.0, 0.0, 0.0, 0.6));
+	graphic.draw_round_rect(Rect::create(text_x - 10.0, text_y - 10.0, text_width + 20.0, text_list.len() as f64 * 16.0 + 20.0), 12.0);
+	graphic.set_fill_color(Color::white());
+	for (text_index, text) in text_list.iter().enumerate() {
+		graphic.draw_fill_text(text, text_x, text_y + text_index as f64 * 16.0);
+	}
+}
+
+//==============================================================================
+/// 환경이 프레임 프로파일러를 켜는지. (데스크탑 VANILLA_PROFILE, 웹 주소 쿼리 ?profile, 값이 "0" 이면 켜지 않는다, 원본 isFrameProfilerRequestedByUrl)
+//==============================================================================
+fn is_frame_profiler_requested_by_environment() -> bool {
+	match platform::read_page_query_value("profile") {
+		Some(value) => {
+			value != "0"
+		}
+		None => {
+			false
+		}
+	}
 }
 
 //==============================================================================

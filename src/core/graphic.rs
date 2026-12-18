@@ -4904,6 +4904,10 @@ impl Graphic {
 		self.last_frame_geometry_cache_hit_count = self.geometry_cache_hit_count;
 		self.last_frame_geometry_rebuild_count = self.geometry_rebuild_count;
 		self.last_frame_retained_batch_count = self.retained_batch_count;
+		// 프레임 프로파일러의 2D 그리기 수. (지난 프레임 값, 꺼져 있으면 깃발 하나만 본다)
+		if crate::core::frameprofiler::is_active() {
+			crate::core::frameprofiler::record_two_dimensional_draw_counts(self.last_frame_draw_call_count, self.get_last_frame_triangle_count());
+		}
 		self.geometry_cache_hit_count = 0;
 		self.geometry_rebuild_count = 0;
 		self.retained_batch_count = 0;
@@ -7648,6 +7652,91 @@ impl Graphic {
 			canvas_bytes = pixel_count * 8 * sample_count + if sample_count > 1 { pixel_count * 4 } else { 0 };
 		}
 		crate::core::gpumemorytracker::read_usage(canvas_bytes)
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러 켜고 끄기. (원본 Graphic.setFrameProfilerEnabled, 개발용, Engine::set_frame_profiler_enabled 와 같다, 웹의 window 값은 Engine 쪽이 건다)
+	/// - 엔진이 다음 프레임 첫머리에 건다. 끄면 GPU 질의를 지우고 모은 값을 버린다. 다시 켜면 처음부터 센다.
+	/// - 꺼져 있으면(기본) 엔진과 렌더러가 깃발 하나만 보고 지나가 프레임에 드는 일이 없다.
+	///
+	/// # 인자
+	/// - `enabled`: 켤지.
+	///
+	/// # 예제
+	/// 프레임 프로파일러 켜기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// if let Some(graphic) = engine.get_graphic() {
+	/// 	graphic.set_frame_profiler_enabled(true);
+	/// 	assert!(graphic.is_frame_profiler_enabled());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_frame_profiler_enabled(&self, enabled: bool) {
+		crate::core::frameprofiler::set_requested(enabled);
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러가 켜져 있는지. (원본 Graphic.isFrameProfilerEnabled)
+	///
+	/// # 돌려줌
+	/// 켜 달라고 했으면 true. (set_frame_profiler_enabled 의 값, 엔진이 거는 것은 다음 프레임 첫머리)
+	//==============================================================================
+	pub fn is_frame_profiler_enabled(&self) -> bool {
+		crate::core::frameprofiler::is_requested()
+	}
+
+	//==============================================================================
+	/// 이름 붙은 GPU 범위 열기. (원본 Graphic.beginGpuScope, 프레임 프로파일러가 켜져 있을 때만 잰다, 꺼져 있으면 깃발 하나만 본다)
+	/// - 닫을 때까지 GPU 가 그린 시간을 그 이름으로 모은다. 범위 안에서 범위를 열어도 된다. (안 범위 시간은 바깥 범위 total 에도 든다)
+	/// - 열고 닫기는 짝이 맞아야 하고 프레임 안에서 닫는다. (프레임 끝에 열린 범위는 엔진이 닫는다)
+	/// - 엔진이 이름을 붙인 범위: frame(엔진 프레임 전체), shadowMap, localShadowMap, toonDrawQueue, postProcess, statistics(정보창).
+	///
+	/// # 인자
+	/// - `name`: 범위 이름.
+	///
+	/// # 예제
+	/// 게임의 물 그리기를 범위로 재기
+	/// ```rust
+	/// use vanilla::{Color, Graphic, Rect};
+	///
+	/// fn draw_water(graphic: &mut Graphic) {
+	/// 	graphic.begin_gpu_scope("water");
+	/// 	graphic.set_fill_color(Color::create(0.19, 0.5, 0.75, 1.0));
+	/// 	graphic.draw_rect(Rect::create(0.0, 200.0, 640.0, 160.0));
+	/// 	graphic.flush_batch();
+	/// 	graphic.end_gpu_scope();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn begin_gpu_scope(&self, name: &str) {
+		if !crate::core::frameprofiler::is_active() {
+			return;
+		}
+		crate::core::frameprofiler::begin_gpu_scope(self.get_gl(), name);
+	}
+
+	//==============================================================================
+	/// 이름 붙은 GPU 범위 닫기. (원본 Graphic.endGpuScope, 맨 안쪽 범위를 닫는다)
+	/// - 묶어 그리기로 쌓인 것은 범위를 닫기 전에 flush_batch 로 내보내야 그 범위에 든다.
+	//==============================================================================
+	pub fn end_gpu_scope(&self) {
+		if !crate::core::frameprofiler::is_active() {
+			return;
+		}
+		crate::core::frameprofiler::end_gpu_scope(self.get_gl());
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일 읽기. (원본 Graphic.readFrameProfile, 개발용, Engine::read_frame_profile 과 같다)
+	///
+	/// # 돌려줌
+	/// 프레임 프로파일. (꺼져 있거나 켠 뒤 엔진 프레임이 아직 돌지 않았으면 None)
+	//==============================================================================
+	pub fn read_frame_profile(&self) -> Option<crate::core::frameprofiler::FrameProfile> {
+		crate::core::frameprofiler::read_profile()
 	}
 
 	//==============================================================================
