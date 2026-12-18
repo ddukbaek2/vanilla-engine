@@ -7,12 +7,16 @@
 //!   - 축마다 시그마가 4 텍셀(스키아 SkShaderBlurAlgorithm::kMaxLinearSigma)을 넘으면 줄여 흐린다. 줄이는 단계 수와 칸 크기는 스키아 FilterResult::rescale 과 같다.
 //!     단계 수는 downscale_step_count(4 / 시그마) 이고(1 / 배율을 올림한 수의 다음 2 의 거듭제곱 지수, 마지막 단계 배율이 0.9 이상이면 하나 줄임), 가운데를 기준으로 반씩 줄인다.
 //!     가운데 단계는 논리 경계를 올림한 화소에 한 화소씩 덧대고, 마지막 단계는 2 x ceil(길이 x 2^-단계 / 2) 화소로 영역을 꼭 채운다. 첫 단계는 거울, 그 뒤는 붙이기로 읽는다.
+//!     단계는 BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT(2) 개까지 한 패스로 몬다. 패스는 마지막 단계 칸의 텍셀에서 단계마다의 쌍선형 읽기(두 텍셀과 무게)를 거꾸로 따라가
+//!     첫 단계가 읽을 자리를 모으고, 그 자리를 원본에서 쌍선형으로 읽어 무게대로 더한다. (단계마다 따로 그린 것과 같은 셈, 가운데 단계 칸의 8 비트 반올림만 없다)
+//!     패스 하나는 렌더 패스 하나라 GPU 와 명령 버퍼의 고정 값이 들어, 단계를 따로 그리면 판마다 단계 수만큼 그 값이 붙는다.
 //!     줄인 칸의 시그마는 시그마 x 칸 크기 / 영역 크기를 4 로 자른 것이다. (FilterResult::blur 의 lowResSigma)
 //!   - 낟알은 3 시그마까지이고, 시그마가 0.03 이하인 축은 흐리지 않는다. (스키아 SkBlurEngine::SigmaToRadius, IsEffectivelyIdentity)
 //!   - 낟알은 이웃한 두 텍셀을 쌍선형 읽기 하나로 묶는다. (ScreenEffect 의 gaussian_blur 와 같은 셈)
 //! - 해상도 배율을 주면 줄이는 배율을 4 / 시그마 와 해상도 배율 가운데 작은 것으로 삼는다. (같은 단계 셈이라 2 의 거듭제곱 칸으로 내려간다)
 //! - 떠 온 칸을 쌍선형으로 읽을 수 없으면(웹에서 RGBA32F 인데 OES_texture_float_linear 가 없음) 영역을 RGBA16F 칸에 blit_framebuffer 로 옮겨 그것을 읽는다.
-//! - 칸은 형식과 크기와 쓰임(옮김, 줄이기 둘, 가로, 세로)마다 담아 두고, 지난 프레임에 쓰지 않은 것은 프레임 첫머리에 지운다. (begin_frame)
+//! - 칸은 형식과 크기와 쓰임(옮김, 줄이기 둘, 가로, 결과)마다 담아 두고, 지난 프레임에 쓰지 않은 것은 프레임 첫머리에 지운다. (begin_frame)
+//!   결과 칸은 부르는 쪽이 준 결과 칸 번호마다 따로 둔다. 아직 그리지 않은 묶음이 앞 흐림의 결과를 읽는 동안 다음 흐림이 그 칸을 덮지 않게 한다.
 //==============================================================================
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
@@ -24,6 +28,9 @@ use std::collections::HashMap;
 //==============================================================================
 /// 한 패스의 시그마 한도. (텍셀, 넘으면 반씩 줄인다, 스키아 kMaxLinearSigma)
 pub(crate) const BACKDROP_BLUR_MAXIMUM_PASS_SIGMA: f64 = 4.0;
+/// 줄이기 패스 하나가 몰아 셈하는 단계 수 한도. (화소마다 원본 읽기 4^(단계 - 1) 번, 원본 BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT)
+/// - 더 몰면 출력 칸의 화소는 적은데 화소마다 읽기가 많아 GPU 가 읽기 기다림을 숨기지 못한다. (맥 크롬 2560x1440 판 셋에서 넷을 몰면 둘보다 0.37 ms 더 듦, 1280x720 에서는 둘과 넷이 같음)
+pub(crate) const BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT: u32 = 2;
 /// 흐리지 않는 것과 같은 시그마. (이 값 이하인 축은 흐리지 않는다, 스키아 IsEffectivelyIdentity)
 pub(crate) const BACKDROP_BLUR_IDENTITY_SIGMA: f64 = 0.03;
 
@@ -47,40 +54,92 @@ vec4 sampleClamped(vec2 localPoint) {
 }
 ";
 
-/// 칸 쓰임. (같은 크기라도 쓰임이 다르면 다른 칸을 쓴다, 한 패스가 읽는 칸과 쓰는 칸이 같지 않게, 줄이기는 단계마다 둘을 번갈아 쓴다)
+/// 칸 쓰임. (같은 크기라도 쓰임이 다르면 다른 칸을 쓴다, 한 패스가 읽는 칸과 쓰는 칸이 같지 않게, 줄이기는 패스마다 둘을 번갈아 쓴다)
+/// - 마지막 패스는 결과 칸(TARGET_USAGE_RESULT + 결과 칸 번호)에 쓴다. 세로를 건너뛰면 가로가 결과 칸에 쓴다.
 const TARGET_USAGE_DOWNSAMPLE_EVEN: u32 = 0;
 const TARGET_USAGE_DOWNSAMPLE_ODD: u32 = 1;
 const TARGET_USAGE_HORIZONTAL: u32 = 2;
-const TARGET_USAGE_VERTICAL: u32 = 3;
 const TARGET_USAGE_SOURCE_COPY: u32 = 4;
+const TARGET_USAGE_RESULT: u32 = 5;
 /// 하나로 줄이지 않는 마지막 단계 배율 한도. (스키아 downscale_step_count 의 kMultiPassLimit 과 kNearIdentityLimit = 1 - kRoundEpsilon)
 const MULTI_PASS_STEP_LIMIT: f64 = 0.9;
 const NEAR_IDENTITY_STEP_LIMIT: f64 = 1.0 - 1e-3;
 
 //==============================================================================
-/// 줄이기 패스 셰이더 소스. (목표 칸 화소 가운데를 원본 영역 안 자리로 옮겨 쌍선형으로 읽는다, 뷰포트는 목표 칸 전체, 첫 단계는 거울 그 뒤는 붙이기)
-///
-/// # 돌려줌
-/// 원본 DOWNSAMPLE_FRAGMENTSHADER_SOURCE 와 같은 글.
-//==============================================================================
-fn build_downsample_fragment_shader_source() -> String {
-	format!("#version 300 es
-precision highp float;
-{}
-uniform vec2 targetToSourceScale;
-uniform vec2 targetToSourceOffset;
+/// 줄이기 패스의 셰이더 머리. (본문은 build_downsample_fragment_shader_source 가 몬 단계 수마다 짓는다, 원본 DOWNSAMPLE_FRAGMENTSHADER_HEAD_SOURCE)
+/// - stepMappingList[j] 는 단계 j 가 짓는 칸의 텍셀 자리 t 를 그 단계가 읽는 칸의 자리 t x 배율 + 밀기로 옮기는 값이다. (가로 배율, 가로 밀기, 세로 배율, 세로 밀기)
+/// - levelSizeList[j] 는 단계 j 가 읽는 칸의 크기다. (j 가 1 이상일 때 쓴다, 그 칸을 붙여 읽는 쌍선형의 자리 자르기)
+/// - 원본은 첫 패스면 거울로, 그 뒤는 붙여 읽는다. (isMirrorSample)
+const DOWNSAMPLE_FRAGMENTSHADER_HEAD_SOURCE: &str = "
 uniform int isMirrorSample;
 out vec4 outputColor;
+vec4 sampleSource(vec2 sourcePoint) {
+	if (isMirrorSample == 1) {
+		return sampleMirrored(sourcePoint);
+	}
+	return sampleClamped(sourcePoint);
+}
+";
+
+//==============================================================================
+/// 줄이기 패스 셰이더 소스 짓기. (몬 단계 수마다 하나, 단계마다의 읽을 자리와 무게를 상수 이름의 변수로 풀어 쓴다, 원본 createDownsampleFragmentShaderSource)
+/// - 마지막 단계부터 단계 1 까지 축마다 읽을 자리를 두 텍셀(무게 1 - 소수, 소수)로 늘려 가고, 단계 0 은 그 자리마다 원본을 쌍선형으로 한 번 읽어 무게대로 더한다.
+///   한 단계면 원본을 한 번 읽는 셰이더다. 두 단계면 축마다 자리 2 개, 원본 읽기 4 번이다.
+/// - 셰이더 안 배열을 변수 번호로 읽지 않는다. (GPU 에 따라 그 배열을 레지스터 밖에 둔다)
+///
+/// # 인자
+/// - `merged_step_count`: 몬 단계 수. (1 ~ BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT)
+///
+/// # 돌려줌
+/// 원본과 같은 글.
+//==============================================================================
+pub(crate) fn build_downsample_fragment_shader_source(merged_step_count: u32) -> String {
+	// (축 이름, 자리 성분, 배율 성분, 밀기 성분)
+	let axis_list = [("X", "x", "x", "y"), ("Y", "y", "z", "w")];
+	let mut line_list: Vec<String> = Vec::new();
+	for (axis_name, coordinate, _, _) in axis_list.iter() {
+		line_list.push(format!("\tfloat point{}_0_0 = gl_FragCoord.{};", axis_name, coordinate));
+		line_list.push(format!("\tfloat weight{}_0_0 = 1.0;", axis_name));
+	}
+	let mut entry_count = 1;
+	let mut stage_index = 0;
+	let mut step_index = merged_step_count as i32 - 1;
+	while step_index >= 1 {
+		for entry_index in 0..entry_count {
+			for (axis_name, coordinate, ratio, shift) in axis_list.iter() {
+				let entry_name = format!("{}_{}_{}", axis_name, stage_index, entry_index);
+				let first_child_name = format!("{}_{}_{}", axis_name, stage_index + 1, entry_index * 2);
+				let second_child_name = format!("{}_{}_{}", axis_name, stage_index + 1, entry_index * 2 + 1);
+				line_list.push(format!("\tfloat sample{} = clamp(point{} * stepMappingList[{}].{} + stepMappingList[{}].{}, 0.5, levelSizeList[{}].{} - 0.5) - 0.5;", entry_name, entry_name, step_index, ratio, step_index, shift, step_index, coordinate));
+				line_list.push(format!("\tfloat base{} = floor(sample{});", entry_name, entry_name));
+				line_list.push(format!("\tfloat fraction{} = sample{} - base{};", entry_name, entry_name, entry_name));
+				line_list.push(format!("\tfloat point{} = base{} + 0.5;", first_child_name, entry_name));
+				line_list.push(format!("\tfloat weight{} = weight{} * (1.0 - fraction{});", first_child_name, entry_name, entry_name));
+				line_list.push(format!("\tfloat point{} = min(base{} + 1.5, levelSizeList[{}].{} - 0.5);", second_child_name, entry_name, step_index, coordinate));
+				line_list.push(format!("\tfloat weight{} = weight{} * fraction{};", second_child_name, entry_name, entry_name));
+			}
+		}
+		entry_count *= 2;
+		stage_index += 1;
+		step_index -= 1;
+	}
+	line_list.push("\tvec4 sum = vec4(0.0);".to_string());
+	for index_y in 0..entry_count {
+		for index_x in 0..entry_count {
+			let name_x = format!("X_{}_{}", stage_index, index_x);
+			let name_y = format!("Y_{}_{}", stage_index, index_y);
+			line_list.push(format!("\tsum += sampleSource(vec2(point{} * stepMappingList[0].x + stepMappingList[0].y, point{} * stepMappingList[0].z + stepMappingList[0].w)) * (weight{} * weight{});", name_x, name_y, name_x, name_y));
+		}
+	}
+	line_list.push("\toutputColor = sum;".to_string());
+	format!("#version 300 es
+precision highp float;
+{}{}uniform vec4 stepMappingList[{}];
+uniform vec2 levelSizeList[{}];
 void main() {{
-	vec2 sourcePoint = gl_FragCoord.xy * targetToSourceScale + targetToSourceOffset;
-	if (isMirrorSample == 1) {{
-		outputColor = sampleMirrored(sourcePoint);
-	}}
-	else {{
-		outputColor = sampleClamped(sourcePoint);
-	}}
+{}
 }}
-", MIRROR_SAMPLE_SOURCE)
+", MIRROR_SAMPLE_SOURCE, DOWNSAMPLE_FRAGMENTSHADER_HEAD_SOURCE, merged_step_count, merged_step_count, line_list.join("\n"))
 }
 
 //==============================================================================
@@ -244,8 +303,8 @@ pub(crate) struct BackdropBlurSource {
 /// UI 뒤 흐림 그리개. (원본 BackdropBlurRenderer)
 //==============================================================================
 pub(crate) struct BackdropBlurRenderer {
-	/// 줄이기 패스. (지연 생성)
-	downsample_pass: Option<FullscreenPass>,
+	/// 몬 단계 수마다의 줄이기 패스. (칸 번호는 단계 수 - 1, 지연 생성)
+	downsample_pass_list: Vec<Option<FullscreenPass>>,
 	/// 한 축 가우스 패스. (지연 생성)
 	gaussian_pass: Option<FullscreenPass>,
 	/// 담아 둔 칸. ((형식, 폭, 높이, 쓰임) → 칸)
@@ -265,7 +324,7 @@ impl BackdropBlurRenderer {
 	//==============================================================================
 	pub(crate) fn new() -> BackdropBlurRenderer {
 		BackdropBlurRenderer {
-			downsample_pass: None,
+			downsample_pass_list: (0..BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT).map(|_| None).collect(),
 			gaussian_pass: None,
 			target_table: HashMap::new(),
 			frame_serial: 0,
@@ -308,11 +367,12 @@ impl BackdropBlurRenderer {
 	/// - `resolution_scale`: 해상도 배율. (0 보다 크고 1 이하)
 	/// - `is_float_target`: 실수 칸(RGBA16F)에 흐릴지. (거짓이면 RGBA8)
 	/// - `is_source_filterable`: 떠 온 칸을 쌍선형으로 읽을 수 있는지. (거짓이면 영역을 RGBA16F 칸에 옮겨 읽는다)
+	/// - `result_slot`: 결과 칸 번호. (번호가 다르면 다른 칸에 담는다, 아직 그리지 않은 앞 결과를 덮지 않게)
 	///
 	/// # 돌려줌
 	/// 흐린 칸. (영역 전체를 덮는다, 쌍선형 거르기, 가장자리 붙이기) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
-	pub(crate) fn blur(&mut self, gl: &GlContext, source: BackdropBlurSource, source_rect: [i32; 4], sigma_x: f64, sigma_y: f64, resolution_scale: f64, is_float_target: bool, is_source_filterable: bool) -> Result<BackdropBlurTarget, String> {
+	pub(crate) fn blur(&mut self, gl: &GlContext, source: BackdropBlurSource, source_rect: [i32; 4], sigma_x: f64, sigma_y: f64, resolution_scale: f64, is_float_target: bool, is_source_filterable: bool, result_slot: u32) -> Result<BackdropBlurTarget, String> {
 		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
 		let region_width = source_rect[2];
 		let region_height = source_rect[3];
@@ -355,29 +415,47 @@ impl BackdropBlurRenderer {
 		let mut current_level_x = describe_backdrop_blur_level(region_width, 0, 0);
 		let mut current_level_y = describe_backdrop_blur_level(region_height, 0, 0);
 
-		// 줄이기. (단계마다 두 축을 한 패스로, 첫 단계는 영역 밖을 거울로, 그 뒤는 붙여 읽는다)
+		// 줄이기. (BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT 단계까지 두 축을 한 패스로 몰아 셈한다, 첫 패스는 영역 밖을 거울로, 그 뒤는 붙여 읽는다)
 		let step_count = step_count_x.max(step_count_y);
-		for step_index in 1..=step_count {
-			let next_level_x = describe_backdrop_blur_level(region_width, step_count_x, step_index);
-			let next_level_y = describe_backdrop_blur_level(region_height, step_count_y, step_index);
-			let usage = if step_index % 2 == 0 { TARGET_USAGE_DOWNSAMPLE_EVEN } else { TARGET_USAGE_DOWNSAMPLE_ODD };
-			let target = self.ensure_target(gl, internal_format, next_level_x.size, next_level_y.size, usage)?;
-			let downsample_pass = self.downsample_pass.as_ref().unwrap();
+		let mut step_mapping_value_list = [0.0f32; BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT as usize * 4];
+		let mut level_size_value_list = [0.0f32; BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT as usize * 2];
+		let mut downsample_pass_index = 0;
+		let mut first_step_index = 1;
+		while first_step_index <= step_count {
+			let merged_step_count = BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT.min(step_count - first_step_index + 1);
+			for merged_step_index in 0..merged_step_count {
+				let next_level_x = describe_backdrop_blur_level(region_width, step_count_x, first_step_index + merged_step_index);
+				let next_level_y = describe_backdrop_blur_level(region_height, step_count_y, first_step_index + merged_step_index);
+				// 지을 칸의 텍셀 t 를 영역 자리 x = 지을 칸 offset + t x 지을 칸 scale 로, 다시 읽는 칸의 텍셀 (x - 읽는 칸 offset) / 읽는 칸 scale 로.
+				let mapping_offset = merged_step_index as usize * 4;
+				step_mapping_value_list[mapping_offset] = (next_level_x.scale / current_level_x.scale) as f32;
+				step_mapping_value_list[mapping_offset + 1] = ((next_level_x.offset - current_level_x.offset) / current_level_x.scale) as f32;
+				step_mapping_value_list[mapping_offset + 2] = (next_level_y.scale / current_level_y.scale) as f32;
+				step_mapping_value_list[mapping_offset + 3] = ((next_level_y.offset - current_level_y.offset) / current_level_y.scale) as f32;
+				let size_offset = merged_step_index as usize * 2;
+				level_size_value_list[size_offset] = current_level_x.size as f32;
+				level_size_value_list[size_offset + 1] = current_level_y.size as f32;
+				current_level_x = next_level_x;
+				current_level_y = next_level_y;
+			}
+			let usage = if downsample_pass_index % 2 == 0 { TARGET_USAGE_DOWNSAMPLE_ODD } else { TARGET_USAGE_DOWNSAMPLE_EVEN };
+			let target = self.ensure_target(gl, internal_format, current_level_x.size, current_level_y.size, usage)?;
+			self.ensure_downsample_pass(gl, merged_step_count)?;
+			let downsample_pass = self.downsample_pass_list[merged_step_count as usize - 1].as_ref().unwrap();
 			Self::begin_pass(gl, downsample_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
-			// 목표 텍셀 t 를 영역 자리 x = 목표 offset + t x 목표 scale 로, 다시 원본 텍셀 (x - 원본 offset) / 원본 scale 로.
 			unsafe {
-				gl.uniform_2_f32(downsample_pass.get_uniform_location(gl, "targetToSourceScale").as_ref(), (next_level_x.scale / current_level_x.scale) as f32, (next_level_y.scale / current_level_y.scale) as f32);
-				gl.uniform_2_f32(downsample_pass.get_uniform_location(gl, "targetToSourceOffset").as_ref(), ((next_level_x.offset - current_level_x.offset) / current_level_x.scale) as f32, ((next_level_y.offset - current_level_y.offset) / current_level_y.scale) as f32);
-				gl.uniform_1_i32(downsample_pass.get_uniform_location(gl, "isMirrorSample").as_ref(), if step_index == 1 { 1 } else { 0 });
+				gl.uniform_4_f32_slice(downsample_pass.get_uniform_location(gl, "stepMappingList").as_ref(), &step_mapping_value_list[..merged_step_count as usize * 4]);
+				gl.uniform_2_f32_slice(downsample_pass.get_uniform_location(gl, "levelSizeList").as_ref(), &level_size_value_list[..merged_step_count as usize * 2]);
+				gl.uniform_1_i32(downsample_pass.get_uniform_location(gl, "isMirrorSample").as_ref(), if first_step_index == 1 { 1 } else { 0 });
 			}
 			downsample_pass.draw(gl);
 			pass_count += 1;
+			downsample_pass_index += 1;
 			current_texture = target.texture;
 			current_texture_width = target.width;
 			current_texture_height = target.height;
 			current_rect = [0.0, 0.0, target.width as f32, target.height as f32];
-			current_level_x = next_level_x;
-			current_level_y = next_level_y;
+			first_step_index += merged_step_count;
 		}
 
 		// 가로, 세로 가우스. (줄인 축의 시그마는 칸 크기 / 영역 크기를 곱해 4 로 자르고, 0.03 이하인 축은 건너뛴다)
@@ -386,8 +464,11 @@ impl BackdropBlurRenderer {
 		let pass_sigma_x = if step_count_x > 0 { (sigma_x * blur_width as f64 / region_width as f64).min(BACKDROP_BLUR_MAXIMUM_PASS_SIGMA) } else { sigma_x };
 		let pass_sigma_y = if step_count_y > 0 { (sigma_y * blur_height as f64 / region_height as f64).min(BACKDROP_BLUR_MAXIMUM_PASS_SIGMA) } else { sigma_y };
 		let mut result_target: Option<BackdropBlurTarget> = None;
-		if pass_sigma_x > BACKDROP_BLUR_IDENTITY_SIGMA {
-			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, TARGET_USAGE_HORIZONTAL)?;
+		let is_horizontal_pass_drawn = pass_sigma_x > BACKDROP_BLUR_IDENTITY_SIGMA;
+		let is_vertical_pass_drawn = pass_sigma_y > BACKDROP_BLUR_IDENTITY_SIGMA || !is_horizontal_pass_drawn;
+		if is_horizontal_pass_drawn {
+			let horizontal_usage = if is_vertical_pass_drawn { TARGET_USAGE_HORIZONTAL } else { TARGET_USAGE_RESULT + result_slot };
+			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, horizontal_usage)?;
 			let gaussian_pass = self.gaussian_pass.as_ref().unwrap();
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
 			unsafe {
@@ -403,9 +484,9 @@ impl BackdropBlurRenderer {
 			current_rect[0] = 0.0;
 			current_rect[1] = 0.0;
 		}
-		if pass_sigma_y > BACKDROP_BLUR_IDENTITY_SIGMA || result_target.is_none() {
+		if is_vertical_pass_drawn {
 			// 가로를 건너뛰었으면 결과를 제 칸에 담아야 하므로 세로를 늘 그린다. (시그마가 0.03 이하면 가운데 텍셀만 옮긴다)
-			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, TARGET_USAGE_VERTICAL)?;
+			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, TARGET_USAGE_RESULT + result_slot)?;
 			let gaussian_pass = self.gaussian_pass.as_ref().unwrap();
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
 			unsafe {
@@ -473,12 +554,27 @@ impl BackdropBlurRenderer {
 	}
 
 	//==============================================================================
-	/// 줄이기와 가우스 패스 준비. (처음 부를 때 짓는다)
+	/// 줄이기 패스 준비. (몬 단계 수마다 하나, 처음 부를 때 짓는다, 원본 ensureDownsamplePass)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `merged_step_count`: 몬 단계 수. (1 ~ BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT)
+	///
+	/// # 돌려줌
+	/// 셰이더를 짓지 못하면 그 오류 글.
+	//==============================================================================
+	fn ensure_downsample_pass(&mut self, gl: &GlContext, merged_step_count: u32) -> Result<(), String> {
+		let pass_index = merged_step_count as usize - 1;
+		if self.downsample_pass_list[pass_index].is_none() {
+			self.downsample_pass_list[pass_index] = Some(FullscreenPass::new(gl, &build_downsample_fragment_shader_source(merged_step_count))?);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 가우스 패스 준비. (처음 부를 때 짓는다)
 	//==============================================================================
 	fn ensure_passes(&mut self, gl: &GlContext) -> Result<(), String> {
-		if self.downsample_pass.is_none() {
-			self.downsample_pass = Some(FullscreenPass::new(gl, &build_downsample_fragment_shader_source())?);
-		}
 		if self.gaussian_pass.is_none() {
 			self.gaussian_pass = Some(FullscreenPass::new(gl, &build_gaussian_fragment_shader_source())?);
 		}

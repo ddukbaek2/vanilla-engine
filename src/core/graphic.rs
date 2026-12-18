@@ -133,6 +133,8 @@ const BATCH_CLIP_SLOT_CAPACITY: usize = 32;
 
 /// 묶어 그리기의 텍스처 칸 수 상한. (기기의 MAX_TEXTURE_IMAGE_UNITS 와 이 값 가운데 작은 것, PixiJS 와 같은 16, 원본과 같음)
 const BATCH_TEXTURE_SLOT_LIMIT: usize = 16;
+/// 묶음에 남겨 둘 수 있는 UI 뒤 흐림 결과 수. (넘으면 묶음을 먼저 그린다, 결과 칸이 끝없이 늘지 않게, 원본 BACKDROP_BLUR_PENDING_RESULT_LIMIT)
+const BACKDROP_BLUR_PENDING_RESULT_LIMIT: u32 = 16;
 
 /// 자르지 않는 칸의 사각형 끝. (디바이스 픽셀, f32 로 정확한 2^24)
 const BATCH_UNCLIPPED_EXTENT: f32 = 16777216.0;
@@ -146,6 +148,36 @@ const CLIP_EDGE_EPSILON: f64 = 1.0 / 256.0;
 fn is_clip_edge_on_pixel_center(edge: f64) -> bool {
 	let fraction = edge - edge.floor();
 	(fraction - 0.5).abs() < CLIP_EDGE_EPSILON
+}
+
+//==============================================================================
+/// 묶음 정점 배열의 삼각형이 사각형에 닿는지. (정점은 BATCH_FLOATS_PER_VERTEX 간격, 앞 둘이 화면 화소 자리, 삼각형마다 경계 상자로 본다, 원본 isVertexDataOverlappingRect)
+/// - 경계 상자가 사각형과 변만 맞닿으면 닿지 않는다고 본다. (그 삼각형은 사각형 안의 화소 표본을 덮지 않는다)
+/// - 셋으로 나누어떨어지지 않는 남은 정점은 닿는다고 본다.
+//==============================================================================
+fn is_vertex_data_overlapping_rect(vertex_data: &[f32], vertex_offset: usize, vertex_count: usize, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> bool {
+	let triangle_count = vertex_count / 3;
+	if triangle_count * 3 != vertex_count {
+		return true;
+	}
+	let mut offset = vertex_offset * BATCH_FLOATS_PER_VERTEX;
+	for _ in 0..triangle_count {
+		let first_x = vertex_data[offset];
+		let first_y = vertex_data[offset + 1];
+		let second_x = vertex_data[offset + BATCH_FLOATS_PER_VERTEX];
+		let second_y = vertex_data[offset + BATCH_FLOATS_PER_VERTEX + 1];
+		let third_x = vertex_data[offset + BATCH_FLOATS_PER_VERTEX * 2];
+		let third_y = vertex_data[offset + BATCH_FLOATS_PER_VERTEX * 2 + 1];
+		offset += BATCH_FLOATS_PER_VERTEX * 3;
+		let minimum_x = first_x.min(second_x).min(third_x);
+		let maximum_x = first_x.max(second_x).max(third_x);
+		let minimum_y = first_y.min(second_y).min(third_y);
+		let maximum_y = first_y.max(second_y).max(third_y);
+		if maximum_x > left_x && minimum_x < right_x && maximum_y > top_y && minimum_y < bottom_y {
+			return true;
+		}
+	}
+	false
 }
 
 /// 묶어 그리기 버텍스 셰이더. (정점은 쌓을 때 이미 디바이스 픽셀 좌표로 바꿔 둔다, 원본과 같음)
@@ -1819,6 +1851,10 @@ pub struct Graphic {
 	applied_backdrop_blur_quality_change_serial: Option<u64>,
 	/// UI 뒤 흐림 그리개. (GL 자원은 처음 흐릴 때 짓는다)
 	backdrop_blur_renderer: BackdropBlurRenderer,
+	/// 흐림 결과를 묶음에 넣었을 때의 묶음 번호. (batch_generation 과 다르면 그 결과는 이미 그렸다)
+	backdrop_blur_result_generation: i64,
+	/// 그 묶음에 넣은 흐림 결과 칸 번호의 다음 번호.
+	backdrop_blur_result_count: u32,
 	fill_color: Color,
 	stroke_color: Color,
 	white_color: Color,
@@ -2050,6 +2086,8 @@ impl Graphic {
 			is_backdrop_blur_resolution_scale_quality_following: true,
 			applied_backdrop_blur_quality_change_serial: None,
 			backdrop_blur_renderer: BackdropBlurRenderer::new(),
+			backdrop_blur_result_generation: -1,
+			backdrop_blur_result_count: 0,
 			fill_color: Color::black(),
 			stroke_color: Color::black(),
 			white_color: Color::white(),
@@ -6025,10 +6063,11 @@ impl Graphic {
 	/// UI 뒤 흐림 그리기. (원본 drawBackdropBlur, 사각형 아래의 지금 화면을 흐려 그 꼴로 깐다, CSS backdrop-filter: blur(), 언리얼 UMG Background Blur)
 	/// - 사각형의 화면 경계 상자(화소 경계로 넓히고 화면으로 자른 것)를 지금 프레임버퍼에서 떠 오고, 그 밖은 경계에서 거울로 비춰 흐린다. (크롬과 같다)
 	///   흐린 그림은 draw_round_rect 와 같은 삼각형으로 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. (같은 둥근 크기의 Paint 와 꼴이 같다)
-	/// - 앞서 묶어 둔 것을 먼저 그려 그 화면을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
+	/// - 앞서 그린 것을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
+	///   묶어 둔 것은 영역에 닿을 때만 먼저 그린다. 닿지 않으면 남겨 두어, 겹치지 않는 판 여럿의 흐림 패스가 화면 그리기를 사이사이 끊지 않는다.
 	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
 	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
-	///   떠 오기 한 번, 줄이기 패스(시그마 4 이하는 0, 12 는 2, 40 은 4), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
 	///
 	/// # 인자
 	/// - `rect`: 깔 사각형. (지금 변환 좌표)
@@ -6097,11 +6136,12 @@ impl Graphic {
 			height: (region_bottom_y - region_top_y) as i32,
 		};
 
+		// 떠 와서 흐린다. (묶어 둔 것이 영역에 닿으면 먼저 그리고, 닿지 않으면 남겨 둔다)
 		self.break_geometry_record();
-		self.flush_batch();
+		let result_slot = self.prepare_backdrop_blur_batch(region_left_x as f32, region_top_y as f32, region_right_x as f32, region_bottom_y as f32);
 		self.begin_gpu_scope("backdropBlur");
 		let framebuffer = self.get_current_framebuffer();
-		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y) {
+		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot) {
 			Ok(blurred_texture) => {
 				blurred_texture
 			}
@@ -6144,7 +6184,73 @@ impl Graphic {
 		}
 		let white_color = self.get_white_color();
 		self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+		self.backdrop_blur_result_generation = self.batch_generation;
+		self.backdrop_blur_result_count = result_slot + 1;
 		true
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 앞의 묶음 정리. (떠 올 영역에 닿는 것이 묶음에 쌓여 있으면 먼저 그리고, 이번 흐림 결과를 담을 칸 번호를 돌려준다, 원본 prepareBackdropBlurBatch)
+	/// - 묶음에 쌓인 것이 영역에 닿지 않으면 그리지 않고 남겨 둔다. 영역의 화면 화소는 이미 그려진 그대로라 떠 온 값이 같다.
+	///   그러면 이어지는 여러 흐림이 화면 그리기를 사이사이 끊지 않고, 흐림 패스를 몰아 돌린 뒤 남은 묶음과 흐린 판을 한 번에 그린다.
+	///   (타일 기반 GPU 는 그리던 화면을 끊고 다른 칸에 그렸다 돌아올 때마다 화면을 메모리에 내렸다 다시 올린다, 맥 크롬 판 셋에서 0.1 ms 쯤 줄어듦을 잼)
+	/// - 남겨 둔 묶음이 앞 흐림의 결과 칸을 읽으므로 결과 칸 번호를 늘려 다른 칸에 담는다. 남긴 결과가 한도에 이르면 묶음을 먼저 그린다.
+	///
+	/// # 인자
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 영역. (화면 화소, 위 줄이 0)
+	///
+	/// # 돌려줌
+	/// 결과 칸 번호.
+	//==============================================================================
+	fn prepare_backdrop_blur_batch(&mut self, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> u32 {
+		let mut pending_result_count = 0;
+		if self.batch_vertex_count > 0 && self.backdrop_blur_result_generation == self.batch_generation {
+			pending_result_count = self.backdrop_blur_result_count;
+		}
+		if pending_result_count >= BACKDROP_BLUR_PENDING_RESULT_LIMIT || self.is_batch_overlapping_rect(left_x, top_y, right_x, bottom_y) {
+			self.flush_batch();
+			pending_result_count = 0;
+		}
+		pending_result_count
+	}
+
+	//==============================================================================
+	/// 묶음에 쌓인 삼각형이 사각형에 닿는지. (삼각형마다 경계 상자로 본다, 기하 캐시에서 미뤄 둔 조각은 그 정점을 본다, 원본 isBatchOverlappingRect)
+	///
+	/// # 인자
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 사각형. (화면 화소, 위 줄이 0)
+	///
+	/// # 돌려줌
+	/// 닿는 삼각형이 있으면 참.
+	//==============================================================================
+	fn is_batch_overlapping_rect(&self, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> bool {
+		let batch_vertex_count = self.batch_vertex_count;
+		if batch_vertex_count == 0 {
+			return false;
+		}
+		if self.batch_retained_flush.is_none() || self.batch_deferred_segment_count == 0 {
+			return is_vertex_data_overlapping_rect(&self.batch_vertex_data, 0, batch_vertex_count, left_x, top_y, right_x, bottom_y);
+		}
+		let mut vertex_offset = 0;
+		for segment in self.batch_segment_list.iter() {
+			let is_overlapping = match &segment.deferred_vertex_data {
+				Some(world_vertex_data) => {
+					is_vertex_data_overlapping_rect(world_vertex_data, 0, segment.vertex_count, left_x, top_y, right_x, bottom_y)
+				}
+				None => {
+					is_vertex_data_overlapping_rect(&self.batch_vertex_data, vertex_offset, segment.vertex_count, left_x, top_y, right_x, bottom_y)
+				}
+			};
+			if is_overlapping {
+				return true;
+			}
+			vertex_offset += segment.vertex_count;
+		}
+		// 조각이 정점 수를 다 덮지 못했으면 남은 정점은 묶음 배열에 있다.
+		if vertex_offset < batch_vertex_count {
+			return is_vertex_data_overlapping_rect(&self.batch_vertex_data, vertex_offset, batch_vertex_count - vertex_offset, left_x, top_y, right_x, bottom_y);
+		}
+		false
 	}
 
 	//==============================================================================
@@ -6153,7 +6259,7 @@ impl Graphic {
 	/// # 돌려줌
 	/// 흐린 칸의 텍스처. (영역 전체를 덮는다) 떠 오기나 흐리기에 실패하면 그 오류 글.
 	//==============================================================================
-	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64) -> Result<GlTexture, String> {
+	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32) -> Result<GlTexture, String> {
 		self.copy_backdrop(framebuffer, backdrop_rect)?;
 		let backdrop_target = self.ensure_backdrop_target(framebuffer)?;
 		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
@@ -6175,7 +6281,7 @@ impl Graphic {
 		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
 		let resolution_scale = self.backdrop_blur_resolution_scale;
 		self.release_color_mask();
-		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable)?;
+		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot)?;
 		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
 		Ok(blurred_target.texture)
 	}
