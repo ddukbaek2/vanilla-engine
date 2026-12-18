@@ -5,6 +5,7 @@
 //! - 그림 경로(image_path)는 원본이 sprite.imagePath 로 덧붙여 쓰는 값이다. UI 문서(UIDocument)가 그림 대신 이 경로를 적고 읽는다. 그리기에는 쓰지 않는다.
 //==============================================================================
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::paint::Paint;
@@ -436,6 +437,28 @@ impl Sprite {
 	}
 
 	//==============================================================================
+	/// 선형 그러데이션 설정. (이미지가 없을 때 색 대신 그러데이션으로 칠한다, 원본은 Paint 를 상속해 같은 함수를 쓴다)
+	///
+	/// # 인자
+	/// - `linear_gradient`: 칠할 그러데이션. (None 이면 색으로 칠한다, 처음 None)
+	//==============================================================================
+	#[reflect(skip)]
+	pub fn set_linear_gradient(&mut self, linear_gradient: Option<LinearGradient>) {
+		self.paint.set_linear_gradient(linear_gradient);
+	}
+
+	//==============================================================================
+	/// 선형 그러데이션 반환.
+	///
+	/// # 돌려줌
+	/// 이미지가 없을 때 칠하는 그러데이션. (없으면 None)
+	//==============================================================================
+	#[reflect(skip)]
+	pub fn get_linear_gradient(&self) -> Option<&LinearGradient> {
+		self.paint.get_linear_gradient()
+	}
+
+	//==============================================================================
 	/// 그리기 입력을 기하 캐시 열쇠에 적기. (UIImageView 가 함께 쓴다)
 	//==============================================================================
 	pub(crate) fn write_sprite_geometry_key(&self, transform: &NodeTransform, geometry_key: &mut GeometryKey) {
@@ -453,6 +476,7 @@ impl Sprite {
 		geometry_key.add(self.image_rect);
 		geometry_key.add(self.nine_slice);
 		geometry_key.add(transform.get_content_size());
+		self.paint.write_linear_gradient_geometry_key(geometry_key);
 	}
 
 	//==============================================================================

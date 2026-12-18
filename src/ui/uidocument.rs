@@ -45,6 +45,7 @@
 //! - Sprite 의 nineSlice 는 원본이 쓰는 꼴([왼쪽, 위, 왼쪽 + 오른쪽, 위 + 아래], Rect 의 left, top, right, bottom)을 원본처럼 거꾸로 풀어 읽는다.
 //==============================================================================
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::asset::{Asset, AssetLoadHandle};
@@ -2761,12 +2762,69 @@ fn collect_image_paths(value: &Value, image_path_list: &mut Vec<String>) {
 }
 
 //==============================================================================
+/// 선형 그러데이션 쓰기. (Paint, Sprite 공용, 그러데이션이 있을 때만 linearGradient 칸에 각도와 [자리, 빨강, 초록, 파랑, 알파] 목록을 적는다, 원본 saveLinearGradientProperty)
+//==============================================================================
+fn save_linear_gradient_property(linear_gradient: Option<&LinearGradient>, component_data: &mut Map<String, Value>) {
+	let linear_gradient = match linear_gradient {
+		Some(linear_gradient) => {
+			linear_gradient
+		}
+		None => {
+			return;
+		}
+	};
+	let mut color_stop_values = Vec::new();
+	for color_stop_index in 0..linear_gradient.get_color_stop_count() {
+		let color_stop_color = linear_gradient.get_color_stop_color(color_stop_index);
+		color_stop_values.push(Value::Array(vec![
+			UIDocument::number_to_value(linear_gradient.get_color_stop_offset(color_stop_index)),
+			UIDocument::number_to_value(color_stop_color.red),
+			UIDocument::number_to_value(color_stop_color.green),
+			UIDocument::number_to_value(color_stop_color.blue),
+			UIDocument::number_to_value(color_stop_color.alpha),
+		]));
+	}
+	let mut gradient_data = Map::new();
+	write_value(&mut gradient_data, "angle", UIDocument::number_to_value(linear_gradient.get_angle()));
+	write_value(&mut gradient_data, "colorStops", Value::Array(color_stop_values));
+	write_value(component_data, "linearGradient", Value::Object(gradient_data));
+}
+
+//==============================================================================
+/// 선형 그러데이션 읽기. (Paint, Sprite 공용, linearGradient 칸이 없으면 None, 꼴이 틀린 멈춤은 건너뛴다, 원본 loadLinearGradientProperty)
+//==============================================================================
+fn load_linear_gradient_property(component_data: &Map<String, Value>) -> Option<LinearGradient> {
+	let gradient_data = component_data.get("linearGradient")?.as_object()?;
+	let mut linear_gradient = LinearGradient::new();
+	if let Some(angle) = read_number(gradient_data, "angle") {
+		linear_gradient.set_angle(angle);
+	}
+	if let Some(Value::Array(color_stop_values)) = gradient_data.get("colorStops") {
+		for color_stop_value in color_stop_values.iter() {
+			let number_list: Vec<f64> = match color_stop_value.as_array() {
+				Some(item_values) => {
+					item_values.iter().filter_map(|item_value| item_value.as_f64()).collect()
+				}
+				None => {
+					continue;
+				}
+			};
+			if number_list.len() == 5 {
+				linear_gradient.add_color_stop(number_list[0], Color::create(number_list[1], number_list[2], number_list[3], number_list[4]));
+			}
+		}
+	}
+	Some(linear_gradient)
+}
+
+//==============================================================================
 /// Paint 쓰기.
 //==============================================================================
 fn save_paint(paint: &Paint, _save_context: &UIDocumentSaveContext) -> Map<String, Value> {
 	let mut component_data = Map::new();
 	write_value(&mut component_data, "color", UIDocument::color_to_array(paint.get_color()));
 	write_value(&mut component_data, "roundSize", UIDocument::number_to_value(paint.get_round_size()));
+	save_linear_gradient_property(paint.get_linear_gradient(), &mut component_data);
 	component_data
 }
 
@@ -2779,6 +2837,9 @@ fn load_paint(paint: &mut Paint, component_data: &Map<String, Value>, _load_cont
 	}
 	if let Some(round_size) = read_number(component_data, "roundSize") {
 		paint.set_round_size(round_size);
+	}
+	if let Some(linear_gradient) = load_linear_gradient_property(component_data) {
+		paint.set_linear_gradient(Some(linear_gradient));
 	}
 }
 
@@ -2799,6 +2860,7 @@ fn save_sprite(sprite: &Sprite, save_context: &UIDocumentSaveContext) -> Map<Str
 	]));
 	write_value(&mut component_data, "spriteDrawMode", Value::from(find_name(&SPRITE_DRAW_MODE_NAME_TABLE, sprite.get_sprite_draw_mode())));
 	write_value(&mut component_data, "spriteBlendMode", Value::from(sprite.get_sprite_blend_mode().get_name()));
+	save_linear_gradient_property(sprite.get_linear_gradient(), &mut component_data);
 	component_data
 }
 
@@ -2839,6 +2901,9 @@ fn load_sprite_fields(sprite: &mut Sprite, component_data: &Map<String, Value>) 
 	}
 	if let Some(sprite_blend_mode) = read_string(component_data, "spriteBlendMode").and_then(BlendMode::from_name) {
 		sprite.set_sprite_blend_mode(sprite_blend_mode);
+	}
+	if let Some(linear_gradient) = load_linear_gradient_property(component_data) {
+		sprite.set_linear_gradient(Some(linear_gradient));
 	}
 	bound_image_path
 }
@@ -3689,6 +3754,49 @@ mod tests {
 		assert_eq!(UIDocument::find_node_by_path(&node_tree, root_id, "/panel/button"), Some(button_id));
 		assert_eq!(UIDocument::find_node_by_path(&node_tree, root_id, "/"), Some(root_id));
 		assert_eq!(UIDocument::find_node_by_path(&node_tree, root_id, "/panel/missing"), None);
+	}
+
+	//==============================================================================
+	/// Paint 와 Sprite 의 선형 그러데이션을 원본과 같은 칸으로 적고 읽는다. (그러데이션이 있을 때만 linearGradient, 원본 tests/base/lineargradient.test.mjs)
+	//==============================================================================
+	#[test]
+	fn paint_linear_gradient_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.create_node("Root");
+		let panel_id = node_tree.create_child(root_id, "Panel");
+		let mut saved_gradient = LinearGradient::new();
+		saved_gradient.set_angle(45.0);
+		saved_gradient.add_color_stop(0.0, Color::create(1.0, 0.0, 0.0, 1.0));
+		saved_gradient.add_color_stop(0.25, Color::create(0.0, 1.0, 0.0, 0.5));
+		saved_gradient.add_color_stop(1.0, Color::create(0.0, 0.0, 1.0, 1.0));
+		let panel_paint = node_tree[panel_id].add_component(Paint::new());
+		panel_paint.set_linear_gradient(Some(saved_gradient));
+		panel_paint.set_round_size(12.0);
+		let plain_id = node_tree.create_child(root_id, "Plain");
+		node_tree[plain_id].add_component(Paint::new());
+		let sprite_id = node_tree.create_child(root_id, "Sprite");
+		let sprite = node_tree[sprite_id].add_component(Sprite::new());
+		sprite.set_linear_gradient(Some(LinearGradient::create("#000000", "#ffffff", 270.0)));
+
+		let mut document = UIDocument::new();
+		let json_text = document.to_json_text(&mut node_tree, root_id, true);
+		let document_data: Value = serde_json::from_str(&json_text).unwrap();
+		let children = &document_data["root"]["children"];
+		assert_eq!(children[0]["components"][0]["linearGradient"].to_string(), "{\"angle\":45,\"colorStops\":[[0,1,0,0,1],[0.25,0,1,0,0.5],[1,0,0,1,1]]}");
+		assert!(children[1]["components"][0].get("linearGradient").is_none(), "그러데이션이 없으면 칸이 없다");
+		assert_eq!(children[2]["components"][0]["linearGradient"].to_string(), "{\"angle\":270,\"colorStops\":[[0,0,0,0,1],[1,1,1,1,1]]}");
+
+		let restored_root_id = document.from_json_text(&mut node_tree, &json_text).unwrap();
+		let restored_panel_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Panel").unwrap();
+		let restored_gradient = node_tree[restored_panel_id].get_component::<Paint>().unwrap().get_linear_gradient().unwrap().clone();
+		assert_eq!(restored_gradient.get_angle(), 45.0);
+		assert_eq!(restored_gradient.get_color_stop_count(), 3);
+		assert_eq!(restored_gradient.get_color_stop_color(1), Color::create(0.0, 1.0, 0.0, 0.5));
+		let restored_plain_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Plain").unwrap();
+		assert!(node_tree[restored_plain_id].get_component::<Paint>().unwrap().get_linear_gradient().is_none());
+		let restored_sprite_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Sprite").unwrap();
+		assert_eq!(node_tree[restored_sprite_id].get_component::<Sprite>().unwrap().get_linear_gradient().unwrap().get_angle(), 270.0);
+		assert_eq!(document.to_json_text(&mut node_tree, restored_root_id, true), json_text, "다시 적은 글이 같다");
 	}
 
 	//==============================================================================

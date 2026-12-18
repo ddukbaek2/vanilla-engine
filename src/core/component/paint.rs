@@ -2,6 +2,7 @@
 //! 색 채우기 컴포넌트. (노드 content_size 영역을 단색 / 둥근 사각형으로 칠한다)
 //==============================================================================
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::rect::Rect;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::{GeometryKey, Graphic};
@@ -10,6 +11,7 @@ use crate::core::node::worldnode::NodeTransform;
 //==============================================================================
 /// 색 채우기 컴포넌트. (노드 content_size 영역을 한 색으로 칠한다)
 /// - 둥근 크기가 0 보다 크면 둥근 사각형, 아니면 곧은 사각형으로 칠한다. (처음 흰색, 둥근 크기 0)
+/// - 선형 그러데이션(set_linear_gradient)을 주면 색 대신 그러데이션으로 칠한다. (둥근 크기는 그대로 지킨다)
 /// - 그리기만 하므로 tick 을 받지 않는다. Sprite 는 그림이 없을 때 이것으로 칠한다.
 ///
 /// # 예제
@@ -34,6 +36,7 @@ pub struct Paint {
 	component_base: ComponentBase,
 	color: Color,
 	round_size: f64,
+	linear_gradient: Option<LinearGradient>,
 }
 
 #[crate::reflect]
@@ -49,6 +52,7 @@ impl Paint {
 			component_base: ComponentBase::new(),
 			color: Color::white(),
 			round_size: 0.0,
+			linear_gradient: None,
 		}
 	}
 
@@ -83,17 +87,40 @@ impl Paint {
 	}
 
 	//==============================================================================
-	/// 그리기 입력을 기하 캐시 열쇠에 적기. (색, 둥근 크기, 내용 크기, Sprite 가 이미지 없을 때도 쓴다)
+	/// 그리기 입력을 기하 캐시 열쇠에 적기. (색, 둥근 크기, 내용 크기, 그러데이션, Sprite 가 이미지 없을 때도 쓴다)
 	//==============================================================================
 	pub(crate) fn write_paint_geometry_key(&self, transform: &NodeTransform, geometry_key: &mut GeometryKey) {
 		geometry_key.add(self.get_color());
 		geometry_key.add(self.round_size);
 		geometry_key.add(transform.get_content_size());
+		self.write_linear_gradient_geometry_key(geometry_key);
+	}
+
+	//==============================================================================
+	/// 선형 그러데이션을 기하 캐시 열쇠에 적기. (그러데이션이 있을 때만 적는다, Sprite 도 쓴다, 원본 writeLinearGradientGeometryKey)
+	//==============================================================================
+	pub(crate) fn write_linear_gradient_geometry_key(&self, geometry_key: &mut GeometryKey) {
+		let linear_gradient = match &self.linear_gradient {
+			Some(linear_gradient) => {
+				linear_gradient
+			}
+			None => {
+				return;
+			}
+		};
+		geometry_key.add(linear_gradient.get_angle());
+		let color_stop_count = linear_gradient.get_color_stop_count();
+		geometry_key.add(color_stop_count);
+		for color_stop_index in 0..color_stop_count {
+			geometry_key.add(linear_gradient.get_color_stop_offset(color_stop_index));
+			geometry_key.add(linear_gradient.get_color_stop_color(color_stop_index));
+		}
 	}
 
 	//==============================================================================
 	/// 출력. (Sprite 가 이미지 없을 때도 이것을 쓴다)
 	/// - 노드 content 좌표의 (0, 0, content_size 너비, 높이) 사각형을 지금 색으로 채운다. Graphic 의 채우기 색이 이 색으로 바뀐다.
+	/// - 그러데이션이 있으면 색 대신 그러데이션으로 칠하고 채우기 색은 바꾸지 않는다.
 	///
 	/// # 인자
 	/// - `transform`: 칠할 노드 트랜스폼. (content_size 를 읽는다)
@@ -104,6 +131,10 @@ impl Paint {
 		let color = self.get_color();
 		let rect = Rect::create(0.0, 0.0, content_size.x, content_size.y);
 
+		if let Some(linear_gradient) = &self.linear_gradient {
+			graphic.draw_round_rect_with_linear_gradient(rect, self.round_size, linear_gradient);
+			return;
+		}
 		graphic.set_fill_color(color);
 		if self.round_size > 0.0 {
 			graphic.draw_round_rect(rect, self.round_size);
@@ -151,6 +182,43 @@ impl Paint {
 	//==============================================================================
 	pub fn get_round_size(&self) -> f64 {
 		self.round_size
+	}
+
+	//==============================================================================
+	/// 선형 그러데이션 설정. (주면 색 대신 그러데이션으로 칠한다, 둥근 크기는 그대로 지킨다)
+	///
+	/// # 인자
+	/// - `linear_gradient`: 칠할 그러데이션. (None 이면 색으로 칠한다)
+	///
+	/// # 예제
+	/// 위에서 아래로 두 색인 둥근 판
+	/// ```rust
+	/// use vanilla::{LinearGradient, NodeTree, Paint, Vector2};
+	///
+	/// let mut node_tree = NodeTree::new();
+	/// let root_id = node_tree.get_root_id();
+	/// let panel_id = node_tree.create_child(root_id, "Panel");
+	/// node_tree[panel_id].set_content_size(Vector2::create(200.0, 120.0));
+	/// let paint = node_tree.add_component(panel_id, Paint::new()).unwrap();
+	/// paint.set_linear_gradient(Some(LinearGradient::create("#3366ff", "#99ccff", 180.0)));
+	/// paint.set_round_size(16.0);
+	///
+	/// let paint = node_tree[panel_id].get_component::<Paint>().unwrap();
+	/// assert_eq!(paint.get_linear_gradient().unwrap().get_color_stop_count(), 2);
+	/// ```
+	//==============================================================================
+	pub fn set_linear_gradient(&mut self, linear_gradient: Option<LinearGradient>) {
+		self.linear_gradient = linear_gradient;
+	}
+
+	//==============================================================================
+	/// 선형 그러데이션 반환.
+	///
+	/// # 돌려줌
+	/// 칠하는 그러데이션. (없으면 None)
+	//==============================================================================
+	pub fn get_linear_gradient(&self) -> Option<&LinearGradient> {
+		self.linear_gradient.as_ref()
 	}
 }
 
@@ -209,7 +277,7 @@ impl Component for Paint {
 	}
 
 	//==============================================================================
-	/// 그리기 입력 적기. (색, 둥근 크기, 내용 크기, 원본 Paint.writeGeometryKey)
+	/// 그리기 입력 적기. (색, 둥근 크기, 내용 크기, 그러데이션, 원본 Paint.writeGeometryKey)
 	//==============================================================================
 	#[reflect(skip)]
 	fn write_geometry_key(&self, transform: &NodeTransform, geometry_key: &mut GeometryKey) -> bool {

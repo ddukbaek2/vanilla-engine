@@ -22,6 +22,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
 use crate::base::rect::Rect;
 use crate::base::transformmatrix::TransformMatrix;
@@ -462,6 +463,69 @@ const BATCH_RETAINED_FLUSH_CAPACITY: usize = 32;
 /// 라운드 사각형 / 원의 코너 아크 분할 수.
 const CORNER_SEGMENT_COUNT: usize = 8;
 const ROUND_RECT_POSITION_COUNT: usize = 4 * (CORNER_SEGMENT_COUNT + 1);
+
+/// 선형 그러데이션 판의 점 수 한도. (둥근 사각형의 점에 색 멈춤 선 둘로 자를 때 늘어나는 둘을 더한 것, 원본 GRADIENT_POLYGON_CAPACITY)
+const GRADIENT_POLYGON_CAPACITY: usize = ROUND_RECT_POSITION_COUNT + 2;
+/// 선형 그러데이션 판을 한 번에 그리는 정점 수 한도. (차면 그때까지 적은 것을 그리고 이어 적는다, 원본 GRADIENT_VERTEX_CHUNK)
+const GRADIENT_VERTEX_CHUNK: usize = 6 * 256;
+/// 그러데이션 자리가 판 끝과 이만큼 안에서 같으면 그 쪽은 자르지 않는다. (셈의 오차로 너비 0 의 조각을 짓지 않게, 원본 GRADIENT_OFFSET_EPSILON)
+const GRADIENT_OFFSET_EPSILON: f64 = 1e-9;
+
+//==============================================================================
+/// 볼록 다각형을 그러데이션 자리의 한쪽만 남기고 자르기. (Sutherland-Hodgman, 점마다 x, y, 그러데이션 자리, 원본 clipGradientPolygon)
+/// - 자른 변 위의 새 점은 자리를 경계 값 그대로 둔다. (띠 끝의 색이 멈춤 색과 같게)
+///
+/// # 인자
+/// - `source_data`: 자를 다각형. (점마다 x, y, 자리)
+/// - `source_count`: 자를 다각형의 점 수.
+/// - `target_data`: 자른 다각형을 적을 칸. (점이 source_count + 1 개까지 들어가야 한다)
+/// - `bound`: 자르는 자리.
+/// - `is_keeping_above`: true 면 자리가 bound 이상인 쪽, false 면 이하인 쪽을 남긴다.
+///
+/// # 돌려줌
+/// 자른 다각형의 점 수.
+//==============================================================================
+fn clip_gradient_polygon(source_data: &[f64], source_count: usize, target_data: &mut [f64], bound: f64, is_keeping_above: bool) -> usize {
+	let mut target_count = 0;
+	for point_index in 0..source_count {
+		let mut next_index = point_index + 1;
+		if next_index == source_count {
+			next_index = 0;
+		}
+		let current_x = source_data[point_index * 3];
+		let current_y = source_data[point_index * 3 + 1];
+		let current_offset = source_data[point_index * 3 + 2];
+		let next_x = source_data[next_index * 3];
+		let next_y = source_data[next_index * 3 + 1];
+		let next_offset = source_data[next_index * 3 + 2];
+		let is_current_inside = if is_keeping_above {
+			current_offset >= bound
+		}
+		else {
+			current_offset <= bound
+		};
+		let is_next_inside = if is_keeping_above {
+			next_offset >= bound
+		}
+		else {
+			next_offset <= bound
+		};
+		if is_current_inside {
+			target_data[target_count * 3] = current_x;
+			target_data[target_count * 3 + 1] = current_y;
+			target_data[target_count * 3 + 2] = current_offset;
+			target_count += 1;
+		}
+		if is_current_inside != is_next_inside {
+			let ratio = (bound - current_offset) / (next_offset - current_offset);
+			target_data[target_count * 3] = current_x + (next_x - current_x) * ratio;
+			target_data[target_count * 3 + 1] = current_y + (next_y - current_y) * ratio;
+			target_data[target_count * 3 + 2] = bound;
+			target_count += 1;
+		}
+	}
+	target_count
+}
 
 /// 둥근 사각형 꼭짓점의 단위 원 좌표 표. (코너 4 개 x 분할 9 개, 우상 → 우하 → 좌하 → 좌상)
 fn build_round_rect_unit_table() -> [(f64, f64); ROUND_RECT_POSITION_COUNT] {
@@ -5547,6 +5611,212 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 선형 그러데이션으로 라운드 사각형 출력. (CSS linear-gradient, Canvas2D createLinearGradient 와 같은 색, 원본 drawRoundRectWithLinearGradient)
+	/// - 그러데이션 선은 사각형 가운데를 지나 각도 쪽으로 놓이고, 길이는 네 귀퉁이가 자리 0 과 1 에 닿는 길이다. (CSS 와 같다)
+	/// - 판(draw_round_rect 와 같은 점의 볼록 다각형)을 색 멈춤 자리의 선으로 잘라 띠마다 첫 점 기준 팬으로 나누고, 꼭짓점에 그 자리의 색을 싣는다.
+	///   띠 안에서 색은 자리의 일차 함수라 꼭짓점 색 보간이 화소마다 셈한 색과 같다. (멈춤 사이를 더 나누지 않는다, 멈춤이 0 과 1 의 둘이면 자르지 않는다)
+	/// - 정점 색 쿼드(draw_colored_quads)로 그려 묶음에 이어 쌓인다. 채우기 색은 쓰지도 바꾸지도 않는다.
+	/// - 각도의 사인, 코사인은 원본이 도는 크롬의 Math.sin, cos 와 같은 비트를 내는 셈을 쓴다. (정점이 원본과 같은 f32 가 된다)
+	///
+	/// # 인자
+	/// - `rect`: 칠할 사각형. (픽셀)
+	/// - `round_size`: 모서리 반지름. (0 이하면 각진 사각형, 짧은 변의 반을 넘으면 반으로 자른다)
+	/// - `linear_gradient`: 칠할 그러데이션. (색 멈춤이 없거나 그러데이션 선의 길이가 0 이면 그리지 않는다)
+	///
+	/// # 예제
+	/// 위에서 아래로 두 색인 둥근 판
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, LinearGradient, Rect};
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	let linear_gradient = LinearGradient::create("#3366ff", "#99ccff", 180.0);
+	/// 	graphic.draw_round_rect_with_linear_gradient(Rect::create(220.0, 120.0, 200.0, 120.0), 16.0, &linear_gradient);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_round_rect_with_linear_gradient(&mut self, rect: Rect, round_size: f64, linear_gradient: &LinearGradient) {
+		let color_stop_count = linear_gradient.get_color_stop_count();
+		if color_stop_count == 0 {
+			return;
+		}
+
+		// 그러데이션 선의 쪽. (CSS 각도, 직각은 셈의 오차 없는 값)
+		let width = rect.size.x;
+		let height = rect.size.y;
+		let angle = linear_gradient.get_angle();
+		let normalized_angle = ((angle % 360.0) + 360.0) % 360.0;
+		let mut direction_x = 0.0;
+		let mut direction_y = 0.0;
+		if normalized_angle == 0.0 {
+			direction_y = -1.0;
+		}
+		else if normalized_angle == 90.0 {
+			direction_x = 1.0;
+		}
+		else if normalized_angle == 180.0 {
+			direction_y = 1.0;
+		}
+		else if normalized_angle == 270.0 {
+			direction_x = -1.0;
+		}
+		else {
+			let radian = normalized_angle * math::PI / 180.0;
+			direction_x = crate::base::trigonometry::sin(radian);
+			direction_y = -crate::base::trigonometry::cos(radian);
+		}
+		let gradient_length = (width * direction_x).abs() + (height * direction_y).abs();
+		if !(gradient_length > 0.0) {
+			return;
+		}
+		let center_x = rect.position.x + width * 0.5;
+		let center_y = rect.position.y + height * 0.5;
+
+		// 판의 점과 점마다의 그러데이션 자리. (둥근 사각형은 draw_round_rect 와 같은 점, 아니면 네 귀퉁이)
+		let mut source_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+		let mut source_count = 0;
+		if round_size > 0.0 {
+			let positions = self.build_round_rect_positions(rect, round_size);
+			for (position_index, position) in positions.iter().enumerate() {
+				source_data[position_index * 3] = position.x;
+				source_data[position_index * 3 + 1] = position.y;
+			}
+			source_count = ROUND_RECT_POSITION_COUNT;
+		}
+		else {
+			let left_x = rect.position.x;
+			let top_y = rect.position.y;
+			let right_x = left_x + width;
+			let bottom_y = top_y + height;
+			let corner_list = [(left_x, top_y), (right_x, top_y), (right_x, bottom_y), (left_x, bottom_y)];
+			for (corner_x, corner_y) in corner_list {
+				source_data[source_count * 3] = corner_x;
+				source_data[source_count * 3 + 1] = corner_y;
+				source_count += 1;
+			}
+		}
+		let mut minimum_offset = f64::INFINITY;
+		let mut maximum_offset = f64::NEG_INFINITY;
+		for point_index in 0..source_count {
+			let point_x = source_data[point_index * 3];
+			let point_y = source_data[point_index * 3 + 1];
+			let offset = ((point_x - center_x) * direction_x + (point_y - center_y) * direction_y) / gradient_length + 0.5;
+			source_data[point_index * 3 + 2] = offset;
+			minimum_offset = minimum_offset.min(offset);
+			maximum_offset = maximum_offset.max(offset);
+		}
+
+		// 띠마다 판을 잘라 팬으로 적는다. (첫 띠는 첫 멈춤 앞, 끝 띠는 끝 멈춤 뒤라 한 색, 그 사이 띠는 두 멈춤 사이를 곧게 섞는다)
+		let white_texture = self.get_white_texture();
+		self.get_particle_vertex_data(GRADIENT_VERTEX_CHUNK * PARTICLE_FLOATS_PER_VERTEX);
+		let mut vertex_count = 0;
+		for band_index in 0..=color_stop_count {
+			let is_first_band = band_index == 0;
+			let is_last_band = band_index == color_stop_count;
+			let lower_offset = if is_first_band {
+				f64::NEG_INFINITY
+			}
+			else {
+				linear_gradient.get_color_stop_offset(band_index - 1)
+			};
+			let upper_offset = if is_last_band {
+				f64::INFINITY
+			}
+			else {
+				linear_gradient.get_color_stop_offset(band_index)
+			};
+			// 판과 겹치지 않거나 너비가 없는 띠는 건너뛴다.
+			if upper_offset <= lower_offset || upper_offset <= minimum_offset + GRADIENT_OFFSET_EPSILON || lower_offset >= maximum_offset - GRADIENT_OFFSET_EPSILON {
+				continue;
+			}
+			let mut band_data = source_data;
+			let mut band_count = source_count;
+			if lower_offset > minimum_offset + GRADIENT_OFFSET_EPSILON {
+				let mut lower_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+				band_count = clip_gradient_polygon(&band_data, band_count, &mut lower_data, lower_offset, true);
+				band_data = lower_data;
+			}
+			if upper_offset < maximum_offset - GRADIENT_OFFSET_EPSILON {
+				let mut upper_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+				band_count = clip_gradient_polygon(&band_data, band_count, &mut upper_data, upper_offset, false);
+				band_data = upper_data;
+			}
+			if band_count < 3 {
+				continue;
+			}
+
+			// 띠 양 끝의 색.
+			let lower_color = linear_gradient.get_color_stop_color(if is_first_band {
+				0
+			}
+			else {
+				band_index - 1
+			});
+			let upper_color = linear_gradient.get_color_stop_color(if is_last_band {
+				color_stop_count - 1
+			}
+			else {
+				band_index
+			});
+			let is_single_color = is_first_band || is_last_band;
+			let band_length = upper_offset - lower_offset;
+
+			// 정점 칸이 모자라면 적은 것을 먼저 그린다. (넓이 0 의 삼각형 하나를 붙일 자리를 남긴다)
+			let band_vertex_count = (band_count - 2) * 3;
+			if vertex_count + band_vertex_count + 3 > GRADIENT_VERTEX_CHUNK {
+				self.draw_gradient_vertices(vertex_count, white_texture);
+				vertex_count = 0;
+			}
+			for triangle_index in 1..band_count - 1 {
+				for corner_index in 0..3 {
+					let mut point_index = 0;
+					if corner_index > 0 {
+						point_index = triangle_index + corner_index - 1;
+					}
+					let mut ratio = 0.0;
+					if !is_single_color {
+						ratio = (band_data[point_index * 3 + 2] - lower_offset) / band_length;
+						ratio = ratio.max(0.0).min(1.0);
+					}
+					let target_offset = vertex_count * PARTICLE_FLOATS_PER_VERTEX;
+					let vertex_values: [f32; PARTICLE_FLOATS_PER_VERTEX] = [
+						band_data[point_index * 3] as f32,
+						band_data[point_index * 3 + 1] as f32,
+						0.5,
+						0.5,
+						(lower_color.red * (1.0 - ratio) + upper_color.red * ratio) as f32,
+						(lower_color.green * (1.0 - ratio) + upper_color.green * ratio) as f32,
+						(lower_color.blue * (1.0 - ratio) + upper_color.blue * ratio) as f32,
+						(lower_color.alpha * (1.0 - ratio) + upper_color.alpha * ratio) as f32,
+					];
+					self.particle_vertex_data[target_offset..target_offset + PARTICLE_FLOATS_PER_VERTEX].copy_from_slice(&vertex_values);
+					vertex_count += 1;
+				}
+			}
+		}
+		self.draw_gradient_vertices(vertex_count, white_texture);
+	}
+
+	//==============================================================================
+	/// 적어 둔 그러데이션 정점 그리기. (정점 수를 쿼드 단위인 6 의 배수로 채워 draw_colored_quads 로 넘긴다, 원본 drawGradientVertices)
+	/// - 삼각형 하나가 남으면 마지막 점을 세 번 적은 넓이 0 의 삼각형을 붙인다. (셰이더 섞기 모드는 6 개씩 묶어 아래를 떠 온다)
+	//==============================================================================
+	fn draw_gradient_vertices(&mut self, vertex_count: usize, white_texture: GlTexture) {
+		if vertex_count == 0 {
+			return;
+		}
+		let mut padded_vertex_count = vertex_count;
+		if padded_vertex_count % 6 != 0 {
+			let last_offset = (vertex_count - 1) * PARTICLE_FLOATS_PER_VERTEX;
+			for _ in 0..3 {
+				let target_offset = padded_vertex_count * PARTICLE_FLOATS_PER_VERTEX;
+				self.particle_vertex_data.copy_within(last_offset..last_offset + PARTICLE_FLOATS_PER_VERTEX, target_offset);
+				padded_vertex_count += 1;
+			}
+		}
+		self.draw_colored_quads(padded_vertex_count, white_texture);
+	}
+
+	//==============================================================================
 	/// 라운드 사각형 외곽선 출력.
 	/// - set_stroke_color()
 	///
@@ -8270,6 +8540,176 @@ mod tests {
 			assert_eq!(fill_entry.pen_offset_x, 2.0, "채우기 여백");
 			let fill_entry_twice = graphic.get_text_entry(TextDrawKind::Fill, "Hamburg", 0.0, 2.0, TextDirection::Ltr).expect("fill entry 2x");
 			assert_eq!(fill_entry_twice.pen_offset_x, 1.0, "채우기 여백 (배율 2, 논리 픽셀)");
+		}
+
+		/// 그러데이션 시험 화면 너비. (원본 paintgradientchrome 과 같다)
+		const GRADIENT_WIDTH: i32 = 320;
+		/// 그러데이션 시험 화면 높이.
+		const GRADIENT_HEIGHT: i32 = 200;
+		/// 그러데이션 시험 바탕색.
+		const GRADIENT_BACKGROUND_BYTES: [u8; 3] = [48, 64, 80];
+
+		/// 그러데이션 시험 판 하나. (사각형, 모서리 반지름, 각도, (자리, 빨강, 초록, 파랑, 알파) 멈춤, 원본 CASE_LIST)
+		struct GradientCase {
+			rect: [f64; 4],
+			round_size: f64,
+			angle: f64,
+			stop_list: Vec<[f64; 5]>,
+		}
+
+		/// 그러데이션 시험 판 넷. (원본 paintgradientchrome 의 CASE_LIST 와 같다)
+		fn create_gradient_cases() -> Vec<GradientCase> {
+			vec![
+				GradientCase { rect: [10.0, 10.0, 140.0, 80.0], round_size: 16.0, angle: 180.0, stop_list: vec![[0.0, 255.0, 51.0, 102.0, 1.0], [1.0, 51.0, 102.0, 255.0, 1.0]] },
+				GradientCase { rect: [170.0, 10.0, 140.0, 80.0], round_size: 20.0, angle: 30.0, stop_list: vec![[0.0, 255.0, 255.0, 0.0, 1.0], [0.4, 0.0, 200.0, 255.0, 0.3], [1.0, 255.0, 0.0, 128.0, 0.9]] },
+				GradientCase { rect: [10.0, 110.0, 140.0, 80.0], round_size: 0.0, angle: 90.0, stop_list: vec![[0.0, 0.0, 0.0, 0.0, 1.0], [0.5, 255.0, 255.0, 255.0, 1.0], [0.5, 255.0, 0.0, 0.0, 1.0], [1.0, 0.0, 255.0, 0.0, 1.0]] },
+				GradientCase { rect: [170.0, 110.0, 140.0, 80.0], round_size: 10.0, angle: 225.0, stop_list: vec![[0.2, 255.0, 255.0, 255.0, 1.0], [0.8, 32.0, 32.0, 32.0, 1.0]] },
+			]
+		}
+
+		/// 화소 가운데가 판 테두리에서 안쪽으로 떨어진 거리. (둥근 사각형의 부호 거리, 안쪽이 양수, 원본 readInsideDistance)
+		fn read_gradient_inside_distance(gradient_case: &GradientCase, point_x: f64, point_y: f64) -> f64 {
+			let [left, top, width, height] = gradient_case.rect;
+			let radius = gradient_case.round_size.min(width / 2.0).min(height / 2.0);
+			let local_x = (point_x - (left + width / 2.0)).abs() - (width / 2.0 - radius);
+			let local_y = (point_y - (top + height / 2.0)).abs() - (height / 2.0 - radius);
+			let outside_length = local_x.max(0.0).hypot(local_y.max(0.0));
+			-(outside_length + local_x.max(local_y).min(0.0) - radius)
+		}
+
+		/// Canvas2D 명세 셈의 기대 색. (멈춤 사이를 알파를 곱하지 않고 곧게 섞어 바탕 위에 얹는다, 0 ~ 255, 원본 readExpectedColor)
+		fn read_gradient_expected_color(gradient_case: &GradientCase, point_x: f64, point_y: f64) -> [f64; 3] {
+			let [left, top, width, height] = gradient_case.rect;
+			let radian = gradient_case.angle * math::PI / 180.0;
+			let direction_x = radian.sin();
+			let direction_y = -radian.cos();
+			let gradient_length = (width * direction_x).abs() + (height * direction_y).abs();
+			let offset = ((point_x - (left + width / 2.0)) * direction_x + (point_y - (top + height / 2.0)) * direction_y) / gradient_length + 0.5;
+			let stop_list = &gradient_case.stop_list;
+			let mut upper_index = 0;
+			while upper_index < stop_list.len() && stop_list[upper_index][0] <= offset {
+				upper_index += 1;
+			}
+			let color: [f64; 4] = if upper_index == 0 {
+				[stop_list[0][1], stop_list[0][2], stop_list[0][3], stop_list[0][4]]
+			}
+			else if upper_index == stop_list.len() {
+				let last_stop = stop_list[stop_list.len() - 1];
+				[last_stop[1], last_stop[2], last_stop[3], last_stop[4]]
+			}
+			else {
+				let lower_stop = stop_list[upper_index - 1];
+				let upper_stop = stop_list[upper_index];
+				let ratio = (offset - lower_stop[0]) / (upper_stop[0] - lower_stop[0]);
+				[1, 2, 3, 4].map(|index| lower_stop[index] * (1.0 - ratio) + upper_stop[index] * ratio)
+			};
+			let alpha = color[3];
+			[0, 1, 2].map(|index| color[index] * alpha + GRADIENT_BACKGROUND_BYTES[index] as f64 * (1.0 - alpha))
+		}
+
+		/// Paint 의 선형 그러데이션이 Canvas2D 명세 셈의 색과 같고, 단색 장면과 드로 콜 수가 같은지. (원본 paintgradientchrome 과 같은 판, 같은 검사)
+		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn linear_gradient_matches_canvas_interpolation() {
+			let gl = match crate::core::glstatecache::tests::create_surfaceless_context().and_then(|gl| Rc::try_unwrap(gl).ok()) {
+				Some(gl) => {
+					gl
+				}
+				None => {
+					eprintln!("graphic: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+					return;
+				}
+			};
+			let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).unwrap();
+			unsafe {
+				let gl = graphic.get_gl();
+				let texture = gl.create_texture().unwrap();
+				gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, GRADIENT_WIDTH, GRADIENT_HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+				let renderbuffer = gl.create_renderbuffer().unwrap();
+				gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer));
+				gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, GRADIENT_WIDTH, GRADIENT_HEIGHT);
+				let framebuffer = gl.create_framebuffer().unwrap();
+				gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+				gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(renderbuffer));
+			}
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			let case_list = create_gradient_cases();
+
+			// 그러데이션 장면과 단색 장면을 그려 화소와 드로 콜 수를 받는다.
+			let render_scene = |graphic: &mut Graphic, is_solid: bool| -> (Vec<u8>, u32) {
+				graphic.begin_frame_statistics();
+				let mut background_transform = NodeTransform::default();
+				background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+				let [background_red, background_green, background_blue] = GRADIENT_BACKGROUND_BYTES;
+				let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+				graphic.draw_component(&mut background_paint, &background_transform);
+				for gradient_case in case_list.iter() {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(gradient_case.rect[2], gradient_case.rect[3]));
+					let mut paint = crate::core::component::paint::Paint::new();
+					paint.set_round_size(gradient_case.round_size);
+					if is_solid {
+						paint.set_color("#808080");
+					}
+					else {
+						let mut linear_gradient = LinearGradient::new();
+						linear_gradient.set_angle(gradient_case.angle);
+						for stop in gradient_case.stop_list.iter() {
+							linear_gradient.add_color_stop(stop[0], Color::create(stop[1] / 255.0, stop[2] / 255.0, stop[3] / 255.0, stop[4]));
+						}
+						paint.set_linear_gradient(Some(linear_gradient));
+					}
+					graphic.push_state();
+					graphic.translate(gradient_case.rect[0], gradient_case.rect[1]);
+					graphic.draw_component(&mut paint, &transform);
+					graphic.pop_state();
+				}
+				graphic.flush_batch();
+				let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+				graphic.begin_frame_statistics();
+				(pixel_list, graphic.get_last_frame_draw_call_count())
+			};
+			let (gradient_pixels, gradient_draw_call_count) = render_scene(&mut graphic, false);
+			let (_, solid_draw_call_count) = render_scene(&mut graphic, true);
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &gradient_pixels).unwrap();
+			}
+
+			// 판마다 테두리에서 2 화소 안쪽의 화소를 기대 색에 견준다.
+			let mut compared_pixel_count = 0;
+			let mut maximum_expected_difference: f64 = 0.0;
+			for gradient_case in case_list.iter() {
+				let [left, top, width, height] = gradient_case.rect.map(|value| value as i32);
+				for pixel_y in top..top + height {
+					for pixel_x in left..left + width {
+						let center_x = pixel_x as f64 + 0.5;
+						let center_y = pixel_y as f64 + 0.5;
+						if read_gradient_inside_distance(gradient_case, center_x, center_y) < 2.0 {
+							continue;
+						}
+						let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+						let expected_color = read_gradient_expected_color(gradient_case, center_x, center_y);
+						for channel_index in 0..3 {
+							maximum_expected_difference = maximum_expected_difference.max((gradient_pixels[pixel_offset + channel_index] as f64 - expected_color[channel_index]).abs());
+						}
+						compared_pixel_count += 1;
+					}
+				}
+			}
+			assert!(compared_pixel_count > 30000, "견준 화소 수 {}", compared_pixel_count);
+			assert!(maximum_expected_difference <= 1.0, "기대 색과의 차이 {}", maximum_expected_difference);
+			// 판 밖(왼쪽 위 둥근 모서리 밖)은 바탕색 그대로다.
+			let corner_offset = ((11 * GRADIENT_WIDTH + 11) * 4) as usize;
+			assert_eq!(gradient_pixels[corner_offset..corner_offset + 3], GRADIENT_BACKGROUND_BYTES, "둥근 모서리 밖");
+			// 가운데에서 끊어지는 판: 끊는 자리 바로 왼쪽은 흰색에 가깝고 오른쪽은 빨강이다. (x 79 와 80)
+			let left_of_stop_offset = ((150 * GRADIENT_WIDTH + 79) * 4) as usize;
+			let right_of_stop_offset = ((150 * GRADIENT_WIDTH + 80) * 4) as usize;
+			assert!(gradient_pixels[left_of_stop_offset + 1] >= 250 && gradient_pixels[left_of_stop_offset + 2] >= 250, "끊는 자리 왼쪽 {:?}", &gradient_pixels[left_of_stop_offset..left_of_stop_offset + 3]);
+			assert!(gradient_pixels[right_of_stop_offset] >= 250 && gradient_pixels[right_of_stop_offset + 1] <= 5, "끊는 자리 오른쪽 {:?}", &gradient_pixels[right_of_stop_offset..right_of_stop_offset + 3]);
+			assert_eq!(gradient_draw_call_count, solid_draw_call_count, "단색 장면과 드로 콜 수");
+			println!("견준 화소 {}, 기대 색과 가장 큰 차이 {:.3}, 드로 콜 {}", compared_pixel_count, maximum_expected_difference, gradient_draw_call_count);
 		}
 
 		/// 기하 캐시 시험의 칸 하나. (둥근 칸, 배경, 글)
