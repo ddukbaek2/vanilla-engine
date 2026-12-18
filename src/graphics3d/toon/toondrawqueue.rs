@@ -497,7 +497,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `options`: add_mesh 와 같다.
 	///
 	/// # 예제
-	/// 광부의 바위 밭을 한 번 올린 버퍼로 그리고 하나만 고치기
+	/// 같은 모양을 여러 개 놓은 밭을 한 번 올린 버퍼로 그리고 하나만 고치기
 	/// ```rust,no_run
 	/// use vanilla::{create_octahedron_geometry, Camera3D, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, ToonDrawQueue, ToonPartOptions, ToonRenderer, ToonScreenOutline, Vector3};
 	///

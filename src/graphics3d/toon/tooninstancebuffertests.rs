@@ -1,6 +1,6 @@
 //==============================================================================
-//! 툰 인스턴스 버퍼 길 시험. (원본 vanilla.js tests/graphics3d/tooninstancebufferchrome.test.mjs 와 같은 검사, 같은 장면 toonminerscene.mjs)
-//! - 숨긴 GL 컨텍스트(창을 띄우지 않는다)에서 광부 mid 꼴 장면을 240 x 160 프레임버퍼에 두 길로 그린다.
+//! 툰 인스턴스 버퍼 길 시험. (원본 vanilla.js tests/graphics3d/tooninstancebufferchrome.test.mjs 와 같은 검사, 같은 장면 tooninstancescene.mjs)
+//! - 숨긴 GL 컨텍스트(창을 띄우지 않는다)에서 인스턴스 버퍼 mid 꼴 장면을 240 x 160 프레임버퍼에 두 길로 그린다.
 //!   array 는 ToonDrawQueue::add_mesh_instanced, buffer 는 add_mesh_instance_buffer. 몸, 바깥선 껍데기, 해 그림자(OnChange), 선의 판(인스턴스마다 다른 선 번호, set_line_color 색)을 켠다.
 //! - 프레임마다 두 길의 화소가 바이트까지 같은지 본다. 바위 하나를 옮기고 틴트와 선 번호를 바꾼 뒤(buffer 는 update_instance_buffer_range 하나) 다음 프레임에 두 길 모두 바뀌고 같은지 본다.
 //! - 그림자 캐시: 구워진 뒤 그대로인 프레임은 그림자 깊이를 그리지 않고, 버퍼를 고친 프레임은 다시 굽는다. (버퍼의 generation)
@@ -164,7 +164,7 @@ fn read_upload_total() -> u32 {
 }
 
 //==============================================================================
-/// 광부 mid 꼴 장면을 한 길로 frame_count 프레임 그리기. (원본 createMinerScene 의 장면, edit_frame 에서 바위 하나를 고친다)
+/// 인스턴스 버퍼 mid 꼴 장면을 한 길로 frame_count 프레임 그리기. (원본 createInstanceScene 의 장면, edit_frame 에서 바위 하나를 고친다)
 /// - 돌려줌: 프레임마다의 결과.
 //==============================================================================
 fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usize, edit_frame: usize, chunk_count: usize) -> Vec<FrameResult> {
