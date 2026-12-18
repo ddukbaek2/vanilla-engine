@@ -13,7 +13,11 @@
 //! - 점광 수의 한도: 품질 항목 PointLightLimit 을 따른다. (유니티 URP 의 Per Object Limit, set_point_light_limit 을 부르면 따르지 않는다)
 //! - 색은 모두 선형 색이다. (HDR 이면 1 을 넘어도 된다)
 //! - 고치면 판 번호(get_version)가 오른다. (품질 따름이 &self 로 한도를 바꿀 때도 올라 Cell)
-//! - 앞으로 간접광(SH 환경광, 라이트 프로브 무리, 라이트맵 목록), 반사(환경맵, 반사 프로브), 안개가 이 장면 빛에 붙는다. 그림자 판과 아틀라스는 지금 프레임마다 하나라 렌더러가 받는다. (ToonRenderer::set_shadow, set_local_shadows)
+//! - 받는 그림자: 해 그림자 판(ShadowMap)과 점광, 스포트라이트 그림자 아틀라스(ShadowAtlas)를 세기와 함께 쥔다. (set_shadow_map, set_shadow_atlas)
+//!   판과 아틀라스는 부르는 쪽이 짓고 그리고 지운다. 바꾸면 빛 판 번호(get_version)가 아니라 그림자 판 번호(get_shadow_version)가 오른다. (빛 값을 다시 올리지 않는다)
+//!   렌더러는 기본 빛 묶음의 장면 빛에서 프레임마다 하나를 읽는다. (ToonRenderer::set_shadow, set_local_shadows 는 이것을 고치는 겉, 그리기마다 준 빛 묶음의 받는 그림자는 읽지 않는다)
+//!   원본은 판 객체를 쥐고 러스트는 판이 나눠 주는 판 자리(해상도를 바꿔 다시 지은 것을 알아봄)와 받을 때 읽은 값(빛 행렬, 치우침, 아틀라스 칸)을 쥔다.
+//! - 앞으로 간접광(SH 환경광, 라이트 프로브 무리, 라이트맵 목록), 반사(환경맵, 반사 프로브), 안개가 이 장면 빛에 붙는다.
 //!
 //! # 예제
 //! 해와 반구 바탕빛, 채움 빛, 스포트라이트 하나를 건 장면 빛
@@ -28,10 +32,14 @@
 //! ```
 //==============================================================================
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::base::matrix4::Matrix4;
+use crate::core::graphic::GlTexture;
+
 use crate::core::qualitysettings::QualityItem;
-use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ShadowAtlasLightSource};
+use crate::graphics3d::shadowmap::{read_point_light_shadow_near, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowMap, ShadowTarget};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 모든 셰이딩 모형이 같다)
 pub const LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS: usize = 8;
@@ -132,6 +140,46 @@ pub struct LightEnvironment {
 	is_point_light_limit_quality_following: Cell<bool>,
 	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
 	applied_quality_change_serial: Cell<Option<u64>>,
+	/// 받을 해 그림자 판. (받을 때 읽은 값, 없으면 None)
+	shadow_map: Option<ReceivedShadowMap>,
+	/// 해 그림자 세기.
+	shadow_strength: f64,
+	/// 받을 점광과 스포트라이트 그림자 아틀라스. (받을 때 읽은 값, 없으면 None)
+	shadow_atlas: Option<ReceivedShadowAtlas>,
+	/// 아틀라스 그림자 세기.
+	shadow_atlas_strength: f64,
+	/// 받는 그림자를 바꿀 때마다 오르는 번호.
+	shadow_version: u64,
+}
+
+//==============================================================================
+/// 장면 빛이 받은 해 그림자 판. (원본은 ShadowMap 객체를 쥔다, set_shadow_map 때 판에서 읽은 값)
+//==============================================================================
+#[derive(Clone, Debug)]
+pub(crate) struct ReceivedShadowMap {
+	/// 판과 나눠 드는 판 자리. (해상도를 바꿔 다시 지은 것을 렌더러가 알아본다)
+	pub(crate) target: Rc<Cell<ShadowTarget>>,
+	pub(crate) depth_texture: GlTexture,
+	pub(crate) light_view_projection_matrix: Matrix4,
+	pub(crate) light_basis: LightBasis,
+	pub(crate) resolution: i32,
+	pub(crate) depth_bias: f64,
+	pub(crate) normal_bias: f64,
+	pub(crate) light_angular_radius: f64,
+}
+
+//==============================================================================
+/// 장면 빛이 받은 점광과 스포트라이트 그림자 아틀라스. (원본은 ShadowAtlas 객체를 쥔다, set_shadow_atlas 때 아틀라스에서 읽은 값)
+//==============================================================================
+#[derive(Clone, Debug)]
+pub(crate) struct ReceivedShadowAtlas {
+	/// 아틀라스와 나눠 드는 판 자리. (해상도나 칸 나눔이 바뀐 것을 렌더러가 알아본다)
+	pub(crate) target: Rc<Cell<ShadowTarget>>,
+	pub(crate) depth_texture: GlTexture,
+	pub(crate) light_list: Vec<ShadowAtlasLight>,
+	pub(crate) grid_size: i32,
+	pub(crate) tile_size: i32,
+	pub(crate) resolution: i32,
 }
 
 impl Default for LightEnvironment {
@@ -164,6 +212,11 @@ impl Clone for LightEnvironment {
 			point_light_limit: self.point_light_limit.clone(),
 			is_point_light_limit_quality_following: self.is_point_light_limit_quality_following.clone(),
 			applied_quality_change_serial: self.applied_quality_change_serial.clone(),
+			shadow_map: self.shadow_map.clone(),
+			shadow_strength: self.shadow_strength,
+			shadow_atlas: self.shadow_atlas.clone(),
+			shadow_atlas_strength: self.shadow_atlas_strength,
+			shadow_version: self.shadow_version,
 		}
 	}
 }
@@ -189,6 +242,11 @@ impl LightEnvironment {
 			point_light_limit: Cell::new(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS),
 			is_point_light_limit_quality_following: Cell::new(true),
 			applied_quality_change_serial: Cell::new(None),
+			shadow_map: None,
+			shadow_strength: 0.6,
+			shadow_atlas: None,
+			shadow_atlas_strength: 1.0,
+			shadow_version: 0,
 		}
 	}
 
@@ -486,6 +544,137 @@ impl LightEnvironment {
 	//==============================================================================
 	pub fn get_point_light_count(&self) -> usize {
 		self.point_light_list.len().min(self.point_light_limit.get())
+	}
+
+	//==============================================================================
+	/// 받을 해 그림자 판 설정. (ShadowMap 이나 None, 세기 0 ~ 1, 그림자 판 번호가 오른다)
+	/// - 판의 판 자리와 지금 빛 행렬, 치우침을 읽어 쥔다. (빛 행렬을 다시 정했으면 다시 건다, 원본은 판 객체를 쥔다)
+	///
+	/// # 인자
+	/// - `shadow_map`: 받을 ShadowMap. (None 이면 해 그림자를 받지 않는다)
+	/// - `strength`: 그림자 세기 0 ~ 1. (원본 기본 0.6)
+	///
+	/// # 예제
+	/// 렌더러의 기본 장면 빛에 해 그림자 판 걸기
+	/// ```rust,no_run
+	/// use vanilla::{ShadowMap, ToonRenderer, Vector3};
+	///
+	/// fn receive_shadow(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut shadow_map = ShadowMap::new(gl, 512)?;
+	/// 	shadow_map.update_light_matrix(Vector3::create(0.0, 0.0, 0.0), Vector3::create(-0.3, -1.0, -0.2), 4.0, 0.5, 20.0);
+	/// 	let light_environment = renderer.get_light_set_mut().get_light_environment_mut();
+	/// 	light_environment.set_shadow_map(Some(&shadow_map), 0.8);
+	/// 	assert!(light_environment.has_shadow_map());
+	/// 	assert_eq!(light_environment.get_shadow_strength(), 0.8);
+	/// 	light_environment.set_shadow_map(None, 0.6);
+	/// 	shadow_map.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_map(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
+		self.shadow_map = shadow_map.map(|shadow_map| ReceivedShadowMap { target: shadow_map.get_shared_target(), depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(), light_basis: *shadow_map.get_light_basis(), resolution: shadow_map.get_resolution(), depth_bias: shadow_map.get_depth_bias(), normal_bias: shadow_map.get_normal_bias(), light_angular_radius: shadow_map.get_light_angular_radius() });
+		self.shadow_strength = strength;
+		self.shadow_version += 1;
+	}
+
+	//==============================================================================
+	/// 받은 해 그림자 판 반환. (원본 getShadowMap, 받을 때 읽은 값, 없으면 None)
+	//==============================================================================
+	pub(crate) fn get_received_shadow_map(&self) -> Option<&ReceivedShadowMap> {
+		self.shadow_map.as_ref()
+	}
+
+	//==============================================================================
+	/// 해 그림자 판을 받는지.
+	///
+	/// # 돌려줌
+	/// 받을 판이 있으면 true.
+	//==============================================================================
+	pub fn has_shadow_map(&self) -> bool {
+		self.shadow_map.is_some()
+	}
+
+	//==============================================================================
+	/// 해 그림자 세기 반환.
+	///
+	/// # 돌려줌
+	/// set_shadow_map 의 세기. (처음 0.6)
+	//==============================================================================
+	pub fn get_shadow_strength(&self) -> f64 {
+		self.shadow_strength
+	}
+
+	//==============================================================================
+	/// 받을 점광과 스포트라이트 그림자 아틀라스 설정. (ShadowAtlas 나 None, 세기 0 ~ 1, 그림자 판 번호가 오른다)
+	/// - 아틀라스는 이 장면 빛의 점광 목록으로 지은 것이어야 한다. (ShadowAtlas::update_lights(read_shadow_light_sources()))
+	///
+	/// # 인자
+	/// - `shadow_atlas`: 받을 ShadowAtlas. (None 이면 점광 그림자를 받지 않는다)
+	/// - `strength`: 그림자 세기 0 ~ 1. (원본 기본 1)
+	///
+	/// # 예제
+	/// 스포트라이트 그림자 아틀라스를 장면 빛에 걸기
+	/// ```rust,no_run
+	/// use vanilla::{LightEnvironment, ShadowAtlas, ToonPointLight, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION};
+	///
+	/// fn receive_local_shadows(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut light_environment = LightEnvironment::new();
+	/// 	light_environment.set_point_lights(&[ToonPointLight { position: [0.0, 3.0, 0.0], color: [1.0, 0.9, 0.8], intensity: 4.0, range: 8.0, direction: Some([0.0, -1.0, 0.0]), inner_cone_angle: 0.3, outer_cone_angle: 0.6, casts_shadow: true, ..ToonPointLight::default() }]);
+	/// 	let mut shadow_atlas = ShadowAtlas::new(gl, 1024, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION)?;
+	/// 	shadow_atlas.update_lights(&light_environment.read_shadow_light_sources());
+	/// 	let shadow_version = light_environment.get_shadow_version();
+	/// 	light_environment.set_shadow_atlas(Some(&shadow_atlas), 0.8);
+	/// 	assert!(light_environment.has_shadow_atlas());
+	/// 	assert_ne!(light_environment.get_shadow_version(), shadow_version);
+	/// 	light_environment.set_shadow_atlas(None, 1.0);
+	/// 	shadow_atlas.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_atlas(&mut self, shadow_atlas: Option<&ShadowAtlas>, strength: f64) {
+		self.shadow_atlas = shadow_atlas.map(|shadow_atlas| ReceivedShadowAtlas { target: shadow_atlas.get_shared_target(), depth_texture: shadow_atlas.get_depth_texture(), light_list: shadow_atlas.get_lights().to_vec(), grid_size: shadow_atlas.get_grid_size(), tile_size: shadow_atlas.get_tile_size(), resolution: shadow_atlas.get_resolution() });
+		self.shadow_atlas_strength = strength;
+		self.shadow_version += 1;
+	}
+
+	//==============================================================================
+	/// 받은 점광 그림자 아틀라스 반환. (원본 getShadowAtlas, 받을 때 읽은 값, 없으면 None)
+	//==============================================================================
+	pub(crate) fn get_received_shadow_atlas(&self) -> Option<&ReceivedShadowAtlas> {
+		self.shadow_atlas.as_ref()
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자 아틀라스를 받는지.
+	///
+	/// # 돌려줌
+	/// 받을 아틀라스가 있으면 true.
+	//==============================================================================
+	pub fn has_shadow_atlas(&self) -> bool {
+		self.shadow_atlas.is_some()
+	}
+
+	//==============================================================================
+	/// 아틀라스 그림자 세기 반환.
+	///
+	/// # 돌려줌
+	/// set_shadow_atlas 의 세기. (처음 1)
+	//==============================================================================
+	pub fn get_shadow_atlas_strength(&self) -> f64 {
+		self.shadow_atlas_strength
+	}
+
+	//==============================================================================
+	/// 그림자 판 번호 반환. (set_shadow_map, set_shadow_atlas 마다 오른다, 빛 판 번호 get_version 과 따로)
+	///
+	/// # 돌려줌
+	/// 그림자 판 번호.
+	//==============================================================================
+	pub fn get_shadow_version(&self) -> u64 {
+		self.shadow_version
 	}
 }
 

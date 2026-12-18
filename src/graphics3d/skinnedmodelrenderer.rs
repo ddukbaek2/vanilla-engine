@@ -1223,7 +1223,7 @@ impl SkinnedModelRenderer {
 		let offset = world_offset.unwrap_or([0.0; 3]);
 		let render_origin = self.render_origin;
 		let shift = [offset[0] - render_origin[0], offset[1] - render_origin[1], offset[2] - render_origin[2]];
-		crate::graphics3d::toon::toonrenderer::create_shifted_matrix(&Matrix4 { elements: *model_matrix_elements }, shift).elements
+		crate::graphics3d::renderer3d::create_shifted_matrix(&Matrix4 { elements: *model_matrix_elements }, shift).elements
 	}
 
 	//==============================================================================

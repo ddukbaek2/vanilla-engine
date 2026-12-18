@@ -27,6 +27,7 @@ pub mod jointblock;
 pub mod lightenvironment;
 pub mod material;
 pub mod materialbase;
+pub mod renderer3d;
 pub mod rendertarget;
 pub mod shader;
 pub mod shaderprogramcache;

@@ -388,7 +388,7 @@ fn instance_buffer_bounds_and_culling() {
 		matrix.multiply(&Matrix4::create_look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0)));
 		matrix
 	};
-	let planes = super::toonrenderer::extract_frustum_planes(&view_projection);
+	let planes = crate::graphics3d::renderer3d::extract_frustum_planes(&view_projection);
 	assert!(super::toonrenderer::is_sphere_in_frustum(&planes, &[0.0, 0.0, 0.0, 1.0]));
 	assert!(!super::toonrenderer::is_sphere_in_frustum(&planes, &[0.0, 0.0, 20.0, 1.0]));
 	// 고치기: 범위 안은 사본과 경계가 따라가고 generation 이 는다, 범위 밖은 Err 이고 그대로.
