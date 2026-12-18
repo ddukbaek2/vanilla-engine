@@ -15,6 +15,8 @@
 
 - 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
 - 데스크톱: 보이지 않는 창(찍기 모드의 숨긴 창)에 set_pointer_locked(true) 가 잠금을 걸려던 것을 고쳤다. 보이고 포커스가 있는 창만 잠그고, 그 전에는 is_pointer_locked() 가 false 이며, 창이 보이면 그때의 요청대로 다시 건다.
+- 웹: auto_resize_on_window_resize 를 끈 캔버스에 스타일시트로 크기를 주어도 첫 크기의 인라인 CSS 크기로 박아 창 크기를 못 따라가던 것을 고쳤다. 화소 수를 맞춘 뒤 보이는 크기가 화소 수를 따라갈 때(CSS 크기가 없을 때)만 처음 읽은 크기로 고정한다(원본과 같은 판정).
+- 웹: BuildInfo 가 version.json 을 받을 때 앱 스킴(capacitor: 같은)과 file: 의 status 0 응답을 실패로 쳐 빌드 판을 못 읽던 것을 고쳤다. 애셋 받기와 같은 공용 받기와 판정을 쓴다.
 
 ## 옮기는 법
 
