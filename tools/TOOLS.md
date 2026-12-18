@@ -1,5 +1,16 @@
 # 도구
 
+## projecttemplate
+새 게임 프로젝트의 틀. (Cargo.toml, src/main.rs, assets/, 엔진 워크스페이스에서는 exclude 로 뺀 독립 패키지)
+```bash
+cp -R tools/projecttemplate ../mygame   # 복사한 뒤 Cargo.toml 의 name 을 게임 이름으로 바꾼다
+cargo run --manifest-path ../mygame/Cargo.toml
+```
+- 빈 씬 하나에 엔진 이름과 사이트 링크만 그린다. 게임 콘텐츠는 없다.
+- Cargo.toml 은 엔진을 git 으로 받는다. (판을 묶으려면 tag, 엔진 저장소를 옆에 두고 고치려면 path 로 바꾼다)
+- main.rs 에 `quality_level: Some(QualityLevel::High)` 한 줄이 드러나 있다. vanilla-engine 트랙 기본 셋업은 보통에서 높음이고, 낮음, 보통, 최고도 고를 수 있다. 처음 값이 이 게임의 처음 화면이다.
+- 원본 vanilla.js 의 `node tools/project.cjs create` 에 해당한다.
+
 ## apidoc
 엔진 API 문서 자료(JSON)를 뽑는 도구. (워크스페이스 크레이트 vanilla-engine-apidoc, syn 과 serde_json 만 씀, vanilla.js 의 tools/apidoc.cjs 와 같은 자료 꼴)
 ```bash
