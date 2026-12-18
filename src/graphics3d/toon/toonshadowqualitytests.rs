@@ -229,6 +229,14 @@ fn toon_shadow_follows_quality_settings() {
 	let followed = draw_frame(gl, &mut renderer, &scene, &shadow_map, &shadow_atlas);
 	assert_eq!((renderer.get_shadow_filter(), shadow_map.get_resolution(), shadow_atlas.get_resolution(), shadow_atlas.get_tile_resolution(), renderer.get_light_set().get_point_light_limit()), (ShadowFilter::Pcss16, 2048, 2048, 1024, 8), "다시 따름");
 	assert!(followed.pixels == pixels_list[2] && followed.error == 0, "다시 따른 높음 화면이 처음 높음 화면과 같다");
+	// 툰 기능 덜기: 품질 항목 ToonFeatureMask 를 다음 begin_frame 에 따른다. (덜지 않는 softShadow 는 버린다, 직접 걸면 따름을 끈다)
+	let feature_mask_before = renderer.get_feature_quality_mask();
+	engine.get_quality_settings_mut().set_value(QualityValue::ToonFeatureMask(ToonRenderer::read_feature_quality_mask(&["matcap", "softShadow"]).expect("기능 이름")));
+	let reduced = draw_frame(gl, &mut renderer, &scene, &shadow_map, &shadow_atlas);
+	let feature_mask_followed = renderer.get_feature_quality_mask();
+	renderer.set_feature_quality_mask(0);
+	assert_eq!((feature_mask_before, feature_mask_followed, renderer.get_feature_quality_mask(), renderer.is_quality_following(QualityItem::ToonFeatureMask), reduced.error), (0, 8 * 65536, 0, false, 0), "툰 기능 덜기가 품질 항목 ToonFeatureMask 를 따름");
+	engine.get_quality_settings_mut().clear_value(QualityItem::ToonFeatureMask);
 	// 받기를 끄는 설정 함수.
 	renderer.set_shadow_enabled(false);
 	renderer.set_local_shadow_enabled(false);

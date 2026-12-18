@@ -662,6 +662,25 @@ const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_
 const TOON_LIGHT_FEATURE_SHADOW_BITS: u32 = TOON_LIGHT_FEATURE_SOFT_SHADOW | TOON_LIGHT_FEATURE_SHADOW_COMPARE;
 /// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL)
 const TOON_LIGHT_FEATURE_ALL: u32 = 4095;
+/// 품질 항목 ToonFeatureMask 가 덜지 않는 그리기 갈래. (alphaTest 는 버리기 문이라 빼면 구멍이 메워져 화면 뜻이 바뀐다, 원본 TOON_QUALITY_KEPT_DRAW_FEATURES)
+const TOON_QUALITY_KEPT_DRAW_FEATURES: u32 = TOON_DRAW_FEATURE_ALPHA_TEST;
+/// 품질 항목 ToonFeatureMask 가 덜지 않는 빛 갈래. (해 그림자 거르기 두 비트는 품질 항목 ShadowFilter 와 묶은 그림자 샘플러가 정한다, 원본 TOON_QUALITY_KEPT_LIGHT_FEATURES)
+const TOON_QUALITY_KEPT_LIGHT_FEATURES: u32 = TOON_LIGHT_FEATURE_SHADOW_BITS;
+/// 품질 덜기 값에서 그리기 낱말을 가르는 배수. (값 = 그리기 낱말 비트 x 이 값 + 빛 낱말 비트, 몸 변형 열쇠와 같은 꼴, 원본 TOON_LIGHT_FEATURE_KEY_SCALE)
+const TOON_FEATURE_QUALITY_KEY_SCALE: u64 = 65536;
+
+//==============================================================================
+/// 품질 항목 ToonFeatureMask 를 덜 그리기 낱말과 빛 낱말로 풀기. (원본 readQualityFeatureMasks)
+/// - 모르는 비트와 덜지 않는 갈래(alphaTest, 해 그림자 거르기 두 비트)는 버린다.
+///
+/// # 돌려줌
+/// (덜 그리기 낱말, 덜 빛 낱말).
+//==============================================================================
+fn read_quality_feature_masks(toon_feature_mask: u64) -> (u32, u32) {
+	let draw_mask = ((toon_feature_mask / TOON_FEATURE_QUALITY_KEY_SCALE) as u32 & TOON_DRAW_FEATURE_ALL) & !TOON_QUALITY_KEPT_DRAW_FEATURES;
+	let light_mask = ((toon_feature_mask % TOON_FEATURE_QUALITY_KEY_SCALE) as u32 & TOON_LIGHT_FEATURE_ALL) & !TOON_QUALITY_KEPT_LIGHT_FEATURES;
+	(draw_mask, light_mask)
+}
 
 //==============================================================================
 /// 빛 묶음의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광이 있으면 점광 고리 비트를 켜고, 그 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
@@ -736,8 +755,9 @@ fn read_point_lights_twin_mask(light_feature_mask: u32) -> u32 {
 //==============================================================================
 /// 미리 지을 변형 목록에 점광 고리 비트를 뒤집은 짝 더하기. (원본 expandPrewarmRequests 의 끝, 같은 열쇠는 한 번만)
 /// - 점광이 처음 나타나거나 모두 사라지는 프레임의 첫 그리기에서 몸을 짓느라 끊기지 않게 한다. (유니티 ShaderVariantCollection 에 추가 빛 키워드를 켠 것과 끈 것을 같이 넣는 꼴)
+/// - quality_light_feature_mask 는 품질 덜기가 덜어 낸 빛 갈래다. (짝에서도 끈다)
 //==============================================================================
-fn append_point_lights_twins(program_requests: &mut ToonProgramRequests) {
+fn append_point_lights_twins(program_requests: &mut ToonProgramRequests, quality_light_feature_mask: u32) {
 	let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested);
 	let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
 	let expanded_count = program_requests.request_list.len();
@@ -746,7 +766,7 @@ fn append_point_lights_twins(program_requests: &mut ToonProgramRequests) {
 		let Some(feature_mask) = request.feature_mask else {
 			continue;
 		};
-		let twin = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: Some(feature_mask), light_feature_mask: read_point_lights_twin_mask(request.light_feature_mask), is_morphed: request.is_morphed, is_shadow_alpha_tested: request.is_shadow_alpha_tested };
+		let twin = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: Some(feature_mask), light_feature_mask: read_point_lights_twin_mask(request.light_feature_mask) & !quality_light_feature_mask, is_morphed: request.is_morphed, is_shadow_alpha_tested: request.is_shadow_alpha_tested };
 		if key_set.insert(request_key(&twin)) {
 			program_requests.request_list.push(twin);
 		}
@@ -2763,6 +2783,8 @@ pub struct ToonFrameStatistics {
 	pub culled_object_count: u32,
 	/// 몸 그리기마다 물체별 빛 목록이 걸러 건너뛴 점광 수의 합. (원본 culledPointLightCount)
 	pub culled_point_light_count: u32,
+	/// 머티리얼 샘플러가 많아 모서리 어둠 없이 그린 몸 그리기 수. (원본 ambientOcclusionSkippedDrawCount)
+	pub ambient_occlusion_skipped_draw_count: u32,
 }
 
 //==============================================================================
@@ -3732,6 +3754,14 @@ pub struct ToonRenderer {
 	is_shadow_enabled_quality_following: bool,
 	/// 점광 그림자 받기가 품질 항목 LocalShadowEnabled 를 따르는지.
 	is_local_shadow_enabled_quality_following: bool,
+	/// 덜어 낼 기능 비트. (품질 항목 ToonFeatureMask 꼴, 그리기 낱말 비트 x 65536 + 빛 낱말 비트, 0 이면 덜지 않음)
+	feature_quality_mask: u64,
+	/// 덜어 낼 그리기 낱말. (read_quality_feature_masks)
+	quality_draw_feature_mask: u32,
+	/// 덜어 낼 빛 낱말. (read_quality_feature_masks)
+	quality_light_feature_mask: u32,
+	/// 덜 기능이 품질 항목 ToonFeatureMask 를 따르는지.
+	is_feature_mask_quality_following: bool,
 	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
 	applied_quality_change_serial: Option<u64>,
 	/// PCSS 가 해 그림자 유닛을 날 깊이로 읽을 때 묶는 샘플러 객체. (처음 쓸 때 짓는다, 그리기가 &self 로 지어 Cell)
@@ -4730,6 +4760,10 @@ impl ToonRenderer {
 			is_shadow_filter_quality_following: true,
 			is_shadow_enabled_quality_following: true,
 			is_local_shadow_enabled_quality_following: true,
+			feature_quality_mask: 0,
+			quality_draw_feature_mask: 0,
+			quality_light_feature_mask: 0,
+			is_feature_mask_quality_following: true,
 			applied_quality_change_serial: None,
 			shadow_depth_sampler: Cell::new(None),
 			color_space,
@@ -5041,7 +5075,7 @@ impl ToonRenderer {
 		let is_alpha_tested = options.alpha_cutoff > 0.0 || KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.get());
 		#[cfg(not(test))]
 		let is_alpha_tested = options.alpha_cutoff > 0.0;
-		(if options.base_color_texture.is_some() { TOON_DRAW_FEATURE_BASE_TEXTURE } else { 0 })
+		let feature_mask = (if options.base_color_texture.is_some() { TOON_DRAW_FEATURE_BASE_TEXTURE } else { 0 })
 			| (if options.emissive_texture.is_some() { TOON_DRAW_FEATURE_EMISSIVE_TEXTURE } else { 0 })
 			| (if options.decal_texture.is_some() { TOON_DRAW_FEATURE_DECAL_TEXTURE } else { 0 })
 			| (if options.matcap_texture.is_some() { TOON_DRAW_FEATURE_MATCAP } else { 0 })
@@ -5054,8 +5088,9 @@ impl ToonRenderer {
 			| (if options.face_shadow_texture.is_some() { TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE } else { 0 })
 			| (if is_hair_highlight_given(options) { TOON_DRAW_FEATURE_HAIR_HIGHLIGHT } else { 0 })
 			| (if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
-			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 })
-			| morph_mask
+			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 });
+		// 품질 항목 ToonFeatureMask 가 덜어 낸 갈래는 끈다. (그 갈래를 지운 몸 변형으로 그린다)
+		(feature_mask & !self.quality_draw_feature_mask) | morph_mask
 	}
 
 	//==============================================================================
@@ -5230,6 +5265,7 @@ impl ToonRenderer {
 		if is_ambient_occlusion && sampler_count + 1 > TOON_MAXIMUM_SOLID_SAMPLERS {
 			if is_reported {
 				self.report_sampler_limit(gl, material, feature_mask, light_feature_mask, true);
+				self.frame_statistics.ambient_occlusion_skipped_draw_count += 1;
 			}
 			return Some(false);
 		}
@@ -5492,7 +5528,7 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn prewarm_draw_queue(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue) -> ToonProgramPrewarm {
 		let mut request_list = queue.read_program_requests(self);
-		append_point_lights_twins(&mut request_list);
+		append_point_lights_twins(&mut request_list, self.quality_light_feature_mask);
 		let has_morph_line_source = request_list.has_morph_line_source;
 		self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
 			if has_morph_line_source {
@@ -5607,13 +5643,13 @@ impl ToonRenderer {
 				}
 			}
 			for light_feature_mask in light_feature_mask_list {
-				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask, is_morphed, is_shadow_alpha_tested };
+				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask: light_feature_mask & !self.quality_light_feature_mask, is_morphed, is_shadow_alpha_tested };
 				if key_set.insert(request_key(&expanded)) {
 					program_requests.request_list.push(expanded);
 				}
 			}
 		}
-		append_point_lights_twins(&mut program_requests);
+		append_point_lights_twins(&mut program_requests, self.quality_light_feature_mask);
 		Ok(program_requests)
 	}
 
@@ -9193,12 +9229,99 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 덜어 낼 기능 설정. (원본 setFeatureQualityMask, 품질 항목 ToonFeatureMask 와 같은 값, 언리얼 r.MaterialQualityLevel 처럼 셰이더 갈래를 덜어 낸 변형으로 그린다)
+	/// - 값 = 그리기 낱말 비트 x 65536 + 빛 낱말 비트. (get_shader() 의 read_material_keyword_mask 와 read_scene_keyword_mask 로 짓는다, read_feature_quality_mask)
+	/// - 덜어 낸 갈래는 그 그리기가 켜도 셰이더에서 빠진다. alphaTest 와 해 그림자 거르기 두 비트(softShadow, shadowCompare)는 덜지 않는다.
+	/// - 부르면 품질 항목 ToonFeatureMask 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `feature_mask`: 덜어 낼 기능 비트. (0 이면 덜지 않음)
+	///
+	/// # 예제
+	/// 매트캡과 림을 덜어 낸 변형으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn reduce_features(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["matcap", "rim"])?);
+	/// 	assert_eq!(renderer.get_feature_quality_mask(), 8 * 65536 + 4);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_feature_quality_mask(&mut self, feature_mask: u64) {
+		self.is_feature_mask_quality_following = false;
+		self.apply_feature_quality_mask(feature_mask);
+	}
+
+	//==============================================================================
+	/// 덜어 낼 기능 걸기. (따름을 건드리지 않는다, set_feature_quality_mask 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_feature_quality_mask(&mut self, feature_mask: u64) {
+		let (draw_mask, light_mask) = read_quality_feature_masks(feature_mask);
+		let next_feature_mask = draw_mask as u64 * TOON_FEATURE_QUALITY_KEY_SCALE + light_mask as u64;
+		if next_feature_mask == self.feature_quality_mask {
+			return;
+		}
+		self.feature_quality_mask = next_feature_mask;
+		self.quality_draw_feature_mask = draw_mask;
+		self.quality_light_feature_mask = light_mask;
+		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// 덜어 낼 기능 반환. (원본 getFeatureQualityMask, 덜지 않는 갈래와 모르는 비트를 버린 값)
+	///
+	/// # 돌려줌
+	/// 덜어 낼 기능 비트. (그리기 낱말 비트 x 65536 + 빛 낱말 비트)
+	//==============================================================================
+	pub fn get_feature_quality_mask(&self) -> u64 {
+		self.feature_quality_mask
+	}
+
+	//==============================================================================
+	/// 기능 이름으로 덜어 낼 기능 비트 짓기. (원본 ToonRenderer.readFeatureQualityMask, 그리기 낱말과 빛 낱말 이름 어느 쪽이든, 품질 항목 ToonFeatureMask 의 값)
+	///
+	/// # 인자
+	/// - `feature_name_list`: 기능 이름. (그리기 낱말: baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, 빛 낱말: rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)
+	///
+	/// # 돌려줌
+	/// 덜어 낼 기능 비트. (모르는 이름이면 Err)
+	///
+	/// # 예제
+	/// 품질 설정에 툰 노멀 맵과 하이라이트 덜기 걸기
+	/// ```rust
+	/// use vanilla::ToonRenderer;
+	///
+	/// let feature_mask = ToonRenderer::read_feature_quality_mask(&["normalMap", "specular"]).unwrap();
+	/// assert_eq!(feature_mask, 64 * 65536 + 512);
+	/// assert!(ToonRenderer::read_feature_quality_mask(&["unknown"]).is_err());
+	/// ```
+	//==============================================================================
+	pub fn read_feature_quality_mask(feature_name_list: &[&str]) -> Result<u64, String> {
+		let shader = read_toon_shader();
+		let mut draw_mask: u32 = 0;
+		let mut light_mask: u32 = 0;
+		for name in feature_name_list {
+			let draw_bit = shader.read_material_keyword_bit(name);
+			let light_bit = shader.read_scene_keyword_bit(name);
+			if draw_bit == 0 && light_bit == 0 {
+				return Err(format!("ToonRenderer::read_feature_quality_mask: 알 수 없는 기능 이름 {}", name));
+			}
+			draw_mask |= draw_bit;
+			light_mask |= light_bit;
+		}
+		Ok(draw_mask as u64 * TOON_FEATURE_QUALITY_KEY_SCALE + light_mask as u64)
+	}
+
+	//==============================================================================
 	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라와 빛의 'Use settings from Render Pipeline Asset' 꼴)
-	/// - 툰 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter, LocalShadowEnabled, PointLightLimit(기본 빛 묶음, ToonLightSet::set_quality_following) 넷이다. 다른 항목은 무시한다.
+	/// - 툰 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter, LocalShadowEnabled, ToonFeatureMask, PointLightLimit(기본 빛 묶음, ToonLightSet::set_quality_following) 다섯이다. 다른 항목은 무시한다.
 	/// - true 면 다음 begin_frame 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
 	///
 	/// # 인자
-	/// - `item`: 품질 항목. (QualityItem::ShadowEnabled, ShadowFilter, LocalShadowEnabled, PointLightLimit)
+	/// - `item`: 품질 항목. (QualityItem::ShadowEnabled, ShadowFilter, LocalShadowEnabled, ToonFeatureMask, PointLightLimit)
 	/// - `is_following`: 따를지.
 	///
 	/// # 예제
@@ -9225,6 +9348,9 @@ impl ToonRenderer {
 			}
 			QualityItem::LocalShadowEnabled => {
 				self.is_local_shadow_enabled_quality_following = is_following;
+			}
+			QualityItem::ToonFeatureMask => {
+				self.is_feature_mask_quality_following = is_following;
 			}
 			QualityItem::PointLightLimit => {
 				self.light_set.set_quality_following(item, is_following);
@@ -9259,6 +9385,9 @@ impl ToonRenderer {
 			QualityItem::LocalShadowEnabled => {
 				self.is_local_shadow_enabled_quality_following
 			}
+			QualityItem::ToonFeatureMask => {
+				self.is_feature_mask_quality_following
+			}
 			QualityItem::PointLightLimit => {
 				self.light_set.is_quality_following(item)
 			}
@@ -9273,7 +9402,7 @@ impl ToonRenderer {
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&mut self) {
 		self.light_set.follow_quality_settings();
-		if !self.is_shadow_enabled_quality_following && !self.is_shadow_filter_quality_following && !self.is_local_shadow_enabled_quality_following {
+		if !self.is_shadow_enabled_quality_following && !self.is_shadow_filter_quality_following && !self.is_local_shadow_enabled_quality_following && !self.is_feature_mask_quality_following {
 			return;
 		}
 		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
@@ -9291,6 +9420,9 @@ impl ToonRenderer {
 		}
 		if self.is_local_shadow_enabled_quality_following {
 			self.apply_local_shadow_enabled(quality_values.local_shadow_enabled);
+		}
+		if self.is_feature_mask_quality_following {
+			self.apply_feature_quality_mask(quality_values.toon_feature_mask);
 		}
 	}
 
@@ -9347,6 +9479,7 @@ impl ToonRenderer {
 	/// - is_shadow_received 는 해 그림자를 받는 프레임인지다. (그리기는 받은 그림자가 있고 받기가 켜졌는지, 미리 짓기는 받기가 켜졌는지만 본다, 원본 기본값 인자)
 	//==============================================================================
 	pub(crate) fn read_shadow_feature_mask(&self, feature_mask: u32, light_feature_mask: u32, is_shadow_received: bool) -> u32 {
+		let light_feature_mask = light_feature_mask & !self.quality_light_feature_mask; // 품질 항목 ToonFeatureMask 가 덜어 낸 빛 갈래는 끈다.
 		if feature_mask & TOON_DRAW_FEATURE_SHADOW == 0 || !is_shadow_received {
 			return light_feature_mask | TOON_LIGHT_FEATURE_SHADOW_BITS;
 		}

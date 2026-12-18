@@ -196,8 +196,16 @@ fn main() {
 	};
 	renderer.set_ambient_occlusion_texture(Some(ambient_occlusion_texture), 0.5);
 	let narrow_ambient_occlusion_frame = draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let ambient_occlusion_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
+	// 4-1. 품질 덜기(ToonFeatureMask)로 매트캡을 덜면 16 이라 모서리 어둠을 그대로 건다. (덜어 낸 갈래는 프로그램 열쇠에서 빠진다)
+	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["matcap"]).expect("기능 이름"));
+	draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let reduced_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
+	let reduced_sampler_count = read_toon_solid_sampler_count(Some(&narrow.material), true, &["matcap"]);
+	renderer.set_feature_quality_mask(0);
 	renderer.set_ambient_occlusion_texture(None, 0.0);
 	let narrow_plain_frame = draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let plain_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
 	let ambient_occlusion_error_list: Vec<GraphicError> = error_list.borrow()[error_count_after_narrow..].to_vec();
 	// 5. prepare_material 과 프로그램 반환.
 	let error_count_before_prepare = error_list.borrow().len();
@@ -230,6 +238,8 @@ fn main() {
 	check(&mut check_count, narrow_drawn > 500 && error_count_after_narrow == 1, "한도에 꼭 맞는 16 개는 그대로 그림");
 	check(&mut check_count, ambient_occlusion_drawn > 500 && ambient_occlusion_difference == 0, &format!("모서리 어둠을 더하면 넘는 그리기는 모서리 어둠 없이 그림 (걸지 않은 것과 다른 화소 {})", ambient_occlusion_difference));
 	check(&mut check_count, ambient_occlusion_error_list.len() == 1 && ambient_occlusion_error_list[0].error.contains("모서리 어둠 없이") && ambient_occlusion_error_list[0].error.contains("ambientOcclusionTexture"), "모서리 어둠을 뺀 것을 한 번 알림");
+	check(&mut check_count, ambient_occlusion_skipped_draw_count == 1 && plain_skipped_draw_count == 0, &format!("프레임 통계의 모서리 어둠 건너뛴 그리기 수 ({}, {})", ambient_occlusion_skipped_draw_count, plain_skipped_draw_count));
+	check(&mut check_count, reduced_sampler_count == 16 && reduced_skipped_draw_count == 0, &format!("품질 덜기로 매트캡을 덜면 모서리 어둠을 건너뛰지 않음 ({}, {})", reduced_sampler_count, reduced_skipped_draw_count));
 	check(&mut check_count, !prepare_wide && prepare_narrow, &format!("prepare_material 은 모든 갈래를 켠 몸이 넘으면 false ({}, {})", prepare_wide, prepare_narrow));
 	check(&mut check_count, prepare_error_list.len() == 1 && prepare_error_list[0].name.contains("wideProbe"), "prepare_material 이 넘는 것을 알림");
 	check(&mut check_count, !is_wide_solid_program && is_wide_outline_program, "모든 갈래를 켠 몸이 넘는 머티리얼은 몸 프로그램 없이 바깥선과 그림자 깊이만 지음");
