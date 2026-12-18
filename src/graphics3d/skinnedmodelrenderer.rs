@@ -150,8 +150,8 @@ out vec4 outputColor;
 #ifdef SHADOW_FILTER_PCSS
 ", shadow_pcss_glsl!(), "#endif
 
-// 섀도우. (품질 항목 ShadowFilter 를 따른다, 기본 3x3 PCF, SHADOW_FILTER_HARD 는 비교 한 번, SHADOW_FILTER_PCSS 는 PCSS)
-// - 깊이 치우침 0.0018 은 3x3 PCF 의 것이고, hard 는 거르기 반지름의 비(1 / 1.5)를 곱한 0.0012 다. (read_shadow_filter_radius, 툰 렌더러와 같은 셈)
+// 섀도우. (품질 항목 shadowFilter 를 따른다, 기본 3x3 PCF, SHADOW_FILTER_HARD 는 비교 한 번, SHADOW_FILTER_PCSS 는 PCSS)
+// - 깊이 치우침 0.0018 은 3x3 PCF 의 것이고, hard 는 거르기 반지름의 비(1 / 1.5)를 곱한 0.0012 다. (툰 렌더러의 거르기 반지름과 같은 셈)
 float sampleShadowFactor() {
 	vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
 	projected = projected * 0.5 + 0.5;

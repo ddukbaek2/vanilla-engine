@@ -150,7 +150,7 @@ layout(location = 3) out vec4 normalOutput;
 
 const float PI = 3.14159265;
 
-/// 포아송 원판. (24 표본, 프래그먼트마다 회전, 앞쪽 표본부터 쓴다)
+// 포아송 원판. (24 표본, 프래그먼트마다 회전, 앞쪽 표본부터 쓴다)
 const vec2 POISSON_DISK[24] = vec2[](
 	vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
 	vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893),
@@ -167,7 +167,7 @@ float interleavedGradientNoise(vec2 screenPosition) {
 ", shadow_pcss_glsl!(), "#endif
 
 // 섀도우. (회전 포아송 PCF, 비교 샘플러, 경사 비례 바이어스)
-// - 품질 항목 ShadowFilter 를 따른다. (SkinnedModelRenderer::set_shadow_filter) Pcf3x3 은 이 회전 포아송 PCF, SHADOW_FILTER_HARD 는 비교 한 번(치우침에 거르기 반지름의 비 1 / 1.5), SHADOW_FILTER_PCSS 는 PCSS 다.
+// - 품질 항목 shadowFilter 를 따른다. (SkinnedModelRenderer 의 그림자 거르기 설정) 기본 3x3 PCF 는 이 회전 포아송 PCF, SHADOW_FILTER_HARD 는 비교 한 번(치우침에 거르기 반지름의 비 1 / 1.5), SHADOW_FILTER_PCSS 는 PCSS 다.
 float sampleShadowFactor(float normalDotLight) {
 	vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
 	projected = projected * 0.5 + 0.5;

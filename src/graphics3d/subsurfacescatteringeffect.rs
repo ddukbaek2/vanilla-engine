@@ -37,7 +37,7 @@ uniform float aspectRatio;
 uniform vec2 depthRange;
 out vec4 outputColor;
 
-/// 화면 높이 대비 최대 산란 폭. (커널 표본 수가 고정이라 이보다 넓으면 표본 간격이 벌어진다)
+// 화면 높이 대비 최대 산란 폭. (커널 표본 수가 고정이라 이보다 넓으면 표본 간격이 벌어진다)
 const float MAXIMUM_PROJECTED_WIDTH = 0.05;
 
 float linearizeDepth(float depthSample) {
