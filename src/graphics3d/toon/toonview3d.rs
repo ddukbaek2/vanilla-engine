@@ -42,8 +42,6 @@ use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer};
 const MINIMUM_RENDER_SCALE: f64 = 0.05;
 /// 렌더 스케일 최댓값.
 const MAXIMUM_RENDER_SCALE: f64 = 4.0;
-/// 렌더 스케일 판의 멀티샘플 표본 수. (기본 프레임 버퍼가 멀티샘플일 때, 데스크탑 캔버스의 표본 수와 같다)
-const RENDER_SCALE_SAMPLE_COUNT: i32 = 4;
 
 //==============================================================================
 /// 그리기 함수. (렌더러, 카메라, 화면 사각형, GL, 출력)
@@ -177,6 +175,8 @@ pub struct ToonView3D {
 	render_scale: f64,
 	/// 배율 판. (처음 쓸 때 짓는다)
 	render_scale_target: Option<RenderTarget>,
+	/// 배율 판을 지을 때 바란 표본 수. (화면 표본 수, 바뀌면 판을 다시 짓는다)
+	render_scale_sample_count: i32,
 	/// 배율 판을 지은 GL 컨텍스트의 약한 손잡이. (detach 와 Drop 이 판을 지울 때 쓴다)
 	gl_context: Weak<glow::Context>,
 }
@@ -201,6 +201,7 @@ impl ToonView3D {
 			screen_rect: Rect::zero(),
 			render_scale: 1.0,
 			render_scale_target: None,
+			render_scale_sample_count: 0,
 			gl_context: Weak::new(),
 		}
 	}
@@ -517,12 +518,15 @@ impl ToonView3D {
 		let render_scale = self.render_scale;
 		let target_width = ((screen_rect.size.x * render_scale).round() as i32).max(1);
 		let target_height = ((screen_rect.size.y * render_scale).round() as i32).max(1);
-		let sample_count = if graphic.is_framebuffer_multisampled() { RENDER_SCALE_SAMPLE_COUNT } else { 0 };
+		// 화면이 멀티샘플이면 판도 같은 표본 수의 멀티샘플로 그린다. (Graphic::get_screen_sample_count, 품질 항목 screen_msaa_sample_count 를 실행 중 바꾸면 따라간다)
+		let screen_sample_count = graphic.get_screen_sample_count();
+		let sample_count = if screen_sample_count >= 2 { screen_sample_count } else { 0 };
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(graphic.get_tracked_gl()) {
 			self.gl_context = gl_context;
 		}
 		let camera = &self.camera;
 		let render_scale_target = &mut self.render_scale_target;
+		let render_scale_sample_count = &mut self.render_scale_sample_count;
 		let render_scale_value = &mut self.render_scale;
 		let draw_callback = match self.draw_callback.as_mut() {
 			Some(draw_callback) => {
@@ -533,7 +537,7 @@ impl ToonView3D {
 			}
 		};
 		let color_texture = graphic.run_external_pass(false, |gl| {
-			let target = read_render_scale_target(gl, render_scale_target, render_scale_value, target_width, target_height, sample_count)?;
+			let target = read_render_scale_target(gl, render_scale_target, render_scale_sample_count, render_scale_value, target_width, target_height, sample_count)?;
 			// 2D 자르기의 스텐실과 가위는 화면 것이라 판에는 걸지 않는다. (얹을 때 2D 길이 자른다)
 			let (is_stencil_test_enabled, is_scissor_test_enabled, clear_color, color_write_mask) = unsafe {
 				let mut clear_color = [0.0f32; 4];
@@ -630,14 +634,21 @@ fn read_output(gl: &GlContext, x: f64, y: f64, width: f64, height: f64) -> ToonV
 }
 
 //==============================================================================
-/// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
+/// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 표본 수가 바뀌었으면 다시 짓는다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
 //==============================================================================
-fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+	// 화면 표본 수가 바뀌었으면 판을 다시 짓는다. (품질 항목 screen_msaa_sample_count 를 실행 중 바꾼 때)
+	if render_scale_target.is_some() && *render_scale_sample_count != sample_count {
+		if let Some(mut target) = render_scale_target.take() {
+			target.destroy(gl);
+		}
+	}
 	if render_scale_target.is_none() {
 		let options = RenderTargetOptions { sample_count, depth_bits: 24, ..RenderTargetOptions::default() };
 		match RenderTarget::new(gl, width, height, true, Some(options)) {
 			Ok(target) => {
 				*render_scale_target = Some(target);
+				*render_scale_sample_count = sample_count;
 			}
 			Err(error) => {
 				eprintln!("[ToonView3D] 렌더 스케일 판을 짓지 못해 화면에 바로 그립니다. {}", error);

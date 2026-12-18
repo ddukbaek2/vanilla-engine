@@ -224,7 +224,8 @@ pub struct EngineConfiguration {
 	/// - 예: engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
 	pub quality_values: Vec<QualityValue>,
 	/// 화면 MSAA 길. (원본 screenMsaaPath, ScreenMsaaPath::Engine 이 기본, 생성 때 정한다)
-	/// - Engine 은 창(캔버스)을 멀티샘플 없이 짓고 엔진이 화면 판(멀티샘플 렌더버퍼)에 그려 프레임 끝에 창으로 푼다. 실행 중 바꾼 screen_msaa_sample_count 가 다음 프레임부터 걸린다.
+	/// - Engine 은 실행 중 바꾼 screen_msaa_sample_count 가 다음 프레임부터 걸린다. 바라는 표본 수가 창(캔버스)과 다르면 엔진이 화면 판(멀티샘플 렌더버퍼)에 그려 프레임 끝에 창으로 푼다.
+	///   웹은 원본처럼 캔버스를 antialias 없이 짓고, 데스크탑은 창을 처음 표본 수로 지어 같은 수일 때는 창에 바로 그린다. (맥 GL 은 같은 4 표본이어도 창과 렌더버퍼의 가장자리 화소가 달라 기본 화면을 지키려고)
 	/// - Canvas 는 처음 screen_msaa_sample_count 로 창의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)을 정하고, 실행 중 바꾸면 다음 실행부터 걸린다.
 	pub screen_msaa_path: ScreenMsaaPath,
 }
@@ -504,6 +505,8 @@ pub struct Engine {
 	pending_unload_resolver_list: RefCell<Vec<(Option<SceneId>, PromiseResolver<()>)>>,
 	/// 품질 설정. (EngineConfiguration 의 quality_level, quality_values 로 짓는다, 원본 #qualitySettings)
 	quality_settings: RefCell<QualitySettings>,
+	/// 엔진이 그래픽에 마지막으로 건 품질 설정 바뀜 차례 번호. (원본 #appliedQualityChangeSerial)
+	applied_quality_change_serial: Cell<u64>,
 }
 
 impl Engine {
@@ -579,6 +582,7 @@ impl Engine {
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
 			quality_settings: RefCell::new(quality_settings),
+			applied_quality_change_serial: Cell::new(0),
 		};
 		// 데스크탑: 원본 생성자처럼 지금 그래픽을 짓는다. (주 스레드면 이벤트 루프와 숨긴 창, GL 컨텍스트를 만들고 run 은 그 창을 보인다. 못 지으면 지금처럼 run 이 짓는다)
 		// 엔진은 지우지 않는다. 프로그램 끝까지 사는 자리에 두고 전역 엔진으로 적어, 만든 직후부터 Engine::get_engine 이 이 엔진을 준다.
@@ -1798,7 +1802,33 @@ impl Engine {
 			}
 		}
 		self.quality_settings.borrow_mut().read_device_limits_from(graphic.get_gl());
+		// 화면 MSAA 길과 표본 수를 그래픽에 건다. (그 뒤로는 바뀔 때마다 프레임 첫머리에서 건다, 원본 Engine 생성자)
+		let screen_msaa_path = self.engine_configuration.borrow().screen_msaa_path;
+		graphic.set_screen_msaa_path(screen_msaa_path);
+		self.apply_screen_sample_count(&mut graphic);
 		*self.graphic.borrow_mut() = Some(graphic);
+	}
+
+	//==============================================================================
+	/// 품질 항목 screen_msaa_sample_count 를 그래픽에 걸기. (바뀜 차례 번호를 기억한다)
+	//==============================================================================
+	fn apply_screen_sample_count(&self, graphic: &mut Graphic) {
+		let quality_settings = self.quality_settings.borrow();
+		graphic.set_screen_sample_count(quality_settings.read_values().screen_msaa_sample_count);
+		self.applied_quality_change_serial.set(quality_settings.get_change_serial());
+	}
+
+	//==============================================================================
+	/// 바뀐 화면 MSAA 표본 수를 그래픽에 걸기. (원본 Engine.updateEngine, 품질 설정 바뀜 차례 번호가 달라졌을 때만)
+	//==============================================================================
+	fn apply_quality_changes_to_graphic(&self) {
+		let change_serial = self.quality_settings.borrow().get_change_serial();
+		if change_serial == self.applied_quality_change_serial.get() {
+			return;
+		}
+		if let Some(mut graphic) = self.get_graphic_mut() {
+			self.apply_screen_sample_count(&mut graphic);
+		}
 	}
 
 	//==============================================================================
@@ -3612,6 +3642,7 @@ impl EngineRunner {
 		};
 		match self.engine.get_graphic_mut() {
 			Some(mut graphic) => {
+				graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 				graphic.apply_settings(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 			}
 			None => {
@@ -3621,10 +3652,16 @@ impl EngineRunner {
 			}
 		}
 		let start_instant = Instant::now();
-		for _ in 0..chunk_frame_count {
+		for frame_index in 0..chunk_frame_count {
+			if frame_index > 0 {
+				if let Some(mut graphic) = self.engine.get_graphic_mut() {
+					graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
+				}
+			}
 			self.tick_and_draw_scenes(time_delta, false, None, false, false);
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
+				graphic.end_screen_frame();
 			}
 		}
 		if let Some(graphic) = self.engine.get_graphic() {
@@ -3678,6 +3715,9 @@ impl EngineRunner {
 		// 품질 설정의 바뀜 알림. (지난 프레임 뒤로 바꾼 것을 프레임 첫머리에 한 번 모아 부른다, 원본 Engine.updateEngine 과 같은 자리)
 		self.engine.dispatch_quality_changes();
 
+		// 바뀐 화면 MSAA 표본 수를 그래픽에 건다. (Engine 길이면 아래 화면 프레임 시작에서 화면 판을 다시 짓는다)
+		self.engine.apply_quality_changes_to_graphic();
+
 		// 컨텍스트를 잃은 동안은 그리지 않고 씬 갱신만 한다. (원본 Engine.updateEngine 의 isContextLost)
 		let is_context_lost = self.engine.get_graphic().map(|graphic| graphic.is_context_lost()).unwrap_or(false);
 
@@ -3689,6 +3729,8 @@ impl EngineRunner {
 		match self.engine.get_graphic_mut() {
 			Some(mut graphic) => {
 				if !is_context_lost {
+					// 화면 판을 먼저 묶어 이 프레임의 그리기가 모두 화면 판에 간다. (Engine 길)
+					graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 					graphic.apply_settings(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 				}
 			}
@@ -3778,6 +3820,8 @@ impl EngineRunner {
 		if !is_context_lost {
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
+				// 화면 판을 창으로 푼다. (Engine 길, 화면 찍기 앞)
+				graphic.end_screen_frame();
 			}
 		}
 		// 프레임 프로파일 끝. (열린 GPU 범위를 닫고 CPU 시간을 넣는다, 화면 저장은 재지 않는다)

@@ -109,8 +109,6 @@ const WHEEL_LINE_PIXEL_SIZE: f64 = 40.0;
 /// 두 프레임 사이에 벽시계가 단조 시계보다 이만큼 넘게 더 흐르면 시스템이 잠들었다 깬 것으로 본다. (초, 맥과 리눅스)
 #[cfg(not(target_os = "windows"))]
 const SYSTEM_SLEEP_GAP_SECONDS: f64 = 2.0;
-/// 기본 프레임버퍼의 멀티샘플 표본 수. (크롬 WebGL antialias 의 표본 수 기본값, 블링크 WebglPreferences.msaa_sample_count)
-const MULTISAMPLE_COUNT: u8 = 4;
 
 thread_local! {
 	/// 창 안에서 캔버스의 왼쪽 위. (논리 좌표, 캔버스 비 상한으로 가운데에 둘 때만 0 이 아니다)
@@ -643,16 +641,19 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 		}
 	}
 
-	// 깊이 24 / 스텐실 8 비트에 멀티샘플 4 인 설정. (원본 WebGL 컨텍스트의 기본 depth: true 와 antialias: true, 깊이는 3D 가 쓴다)
-	// - 크롬은 antialias 캔버스를 min(4, GL_MAX_SAMPLES) 표본의 MSAA 로 칠한다. (블링크 DrawingBuffer::Initialize 의 sample_count_, WebglPreferences.msaa_sample_count 기본 4)
-	// - 멀티샘플을 묻지 않으면 맥 CGL 은 멀티샘플 없는 설정 하나만 주어 도형 가장자리가 계단이 된다. 그래서 먼저 4 를 묻고,
-	//   4 이상인 설정이 없으면 묻지 않고 다시 골라 4 에 가까운 것을 쓴다. (크롬도 기기 최대가 4 보다 작으면 그 수로 칠한다)
-	// - 엔진 설정 antialias 를 끄면(원본 컨텍스트 속성 antialias: false) 멀티샘플을 묻지 않고 표본이 가장 적은 설정을 고른다.
-	let is_antialias = engine_configuration.antialias;
+	// 깊이 24 / 스텐실 8 비트 설정. (원본 WebGL 컨텍스트의 기본 depth: true, 깊이는 3D 가 쓴다)
+	// - 창은 처음 품질 항목 screen_msaa_sample_count 표본으로 짓는다. (원본 antialias 캔버스, 크롬은 min(4, GL_MAX_SAMPLES) 표본으로 칠한다)
+	//   화면 MSAA 길이 Engine(기본)이면 실행 중 바꾼 표본 수가 창과 다를 때만 엔진 화면 판이 맡고, 같으면 창에 바로 그린다.
+	//   (맥 GL 은 같은 4 표본이어도 창과 멀티샘플 렌더버퍼의 가장자리 화소가 달라, 원본처럼 창을 멀티샘플 없이 지으면 기본 화면이 바뀐다)
+	//   멀티샘플을 묻지 않으면 맥 CGL 은 멀티샘플 없는 설정 하나만 주어 도형 가장자리가 계단이 된다. 그래서 먼저 그 수를 묻고,
+	//   그만한 설정이 없으면 묻지 않고 다시 골라 그 수에 가까운 것을 쓴다. (크롬도 기기 최대가 4 보다 작으면 그 수로 칠한다)
+	// - 표본 수가 2 보다 작으면(엔진 설정 antialias 를 끈 것 포함) 멀티샘플을 묻지 않고 표본이 가장 적은 설정을 고른다.
+	let window_sample_count = read_window_sample_count(engine);
+	let is_antialias = window_sample_count >= 2;
 	let config_template_builder = ConfigTemplateBuilder::new().with_alpha_size(8).with_depth_size(24).with_stencil_size(8);
 	let build_display = |window_attributes: WindowAttributes, config_template_builder: ConfigTemplateBuilder| {
 		let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attributes));
-		let picker = |configs: Box<dyn Iterator<Item = Config> + '_>| pick_config(configs, is_antialias);
+		let picker = |configs: Box<dyn Iterator<Item = Config> + '_>| pick_config(configs, window_sample_count);
 		match window_event_loop {
 			WindowEventLoop::EventLoop(event_loop) => {
 				display_builder.build(event_loop, config_template_builder, picker)
@@ -663,7 +664,7 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 		}
 	};
 	let multisampled_built = if is_antialias {
-		build_display(window_attributes.clone(), config_template_builder.clone().with_multisampling(MULTISAMPLE_COUNT)).ok()
+		build_display(window_attributes.clone(), config_template_builder.clone().with_multisampling(window_sample_count)).ok()
 	}
 	else {
 		None
@@ -2398,9 +2399,21 @@ fn is_capture_window_hidden() -> bool {
 }
 
 //==============================================================================
-/// GL 설정 고르기. (스텐실 8 비트 이상, 멀티샘플은 4 에 가까운 것, 4 를 넘으면 작은 쪽. is_antialias 가 거짓이면 표본이 가장 적은 것)
+/// 창에 묻는 멀티샘플 표본 수. (품질 항목 screen_msaa_sample_count, 2 보다 작으면 0, 화면 MSAA 길과 상관없이 처음 값으로 짓는다)
 //==============================================================================
-fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, is_antialias: bool) -> Config {
+fn read_window_sample_count(engine: &Engine) -> u8 {
+	let sample_count = engine.get_quality_settings().read_values().screen_msaa_sample_count;
+	if sample_count < 2 {
+		return 0;
+	}
+	sample_count.min(u8::MAX as i32) as u8
+}
+
+//==============================================================================
+/// GL 설정 고르기. (스텐실 8 비트 이상, 멀티샘플은 바라는 수에 가까운 것, 그 수를 넘으면 작은 쪽. 바라는 수가 2 보다 작으면 표본이 가장 적은 것)
+//==============================================================================
+fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, window_sample_count: u8) -> Config {
+	let is_antialias = window_sample_count >= 2;
 	let config_list: Vec<Config> = configs.collect();
 	let mut best_config: Option<Config> = None;
 	for config in config_list.iter() {
@@ -2417,11 +2430,11 @@ fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, is_antialias: boo
 				if !is_antialias {
 					sample_count < current_sample_count
 				}
-				else if sample_count <= 4 {
-					current_sample_count > 4 || sample_count > current_sample_count
+				else if sample_count <= window_sample_count {
+					current_sample_count > window_sample_count || sample_count > current_sample_count
 				}
 				else {
-					current_sample_count > 4 && sample_count < current_sample_count
+					current_sample_count > window_sample_count && sample_count < current_sample_count
 				}
 			}
 		};

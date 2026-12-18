@@ -1,7 +1,7 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 90 개)을 뺀 351 개다. 같은 이름, 같은 꼴로 안의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 99 개)을 뺀 342 개다. 같은 이름, 같은 꼴로 안의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
@@ -1431,61 +1431,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `internal_format`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `width`: glow 의 같은 인자.
-	/// - `height`: glow 의 같은 인자.
-	/// - `border`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn copy_tex_image_2d(&self, target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) {
-		unsafe { self.context.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `x_offset`: glow 의 같은 인자.
-	/// - `y_offset`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `width`: glow 의 같은 인자.
-	/// - `height`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn copy_tex_sub_image_2d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { self.context.copy_tex_sub_image_2d(target, level, x_offset, y_offset, x, y, width, height) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `x_offset`: glow 의 같은 인자.
-	/// - `y_offset`: glow 의 같은 인자.
-	/// - `z_offset`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `width`: glow 의 같은 인자.
-	/// - `height`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn copy_tex_sub_image_3d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, z_offset: i32, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { self.context.copy_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, x, y, width, height) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `query`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
@@ -1637,17 +1582,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn named_framebuffer_draw_buffers(&self, framebuffer: Option<glow::Framebuffer>, buffers: &[u32]) {
 		unsafe { self.context.named_framebuffer_draw_buffers(framebuffer, buffers) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `buffers`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn draw_buffers(&self, buffers: &[u32]) {
-		unsafe { self.context.draw_buffers(buffers) }
 	}
 
 	//==============================================================================
@@ -2229,22 +2163,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn get_named_framebuffer_parameter_i32(&self, framebuffer: Option<glow::Framebuffer>, parameter: u32) -> i32 {
 		unsafe { self.context.get_named_framebuffer_parameter_i32(framebuffer, parameter) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `parameter`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_framebuffer_attachment_parameter_i32(&self, target: u32, attachment: u32, parameter: u32) -> i32 {
-		unsafe { self.context.get_framebuffer_attachment_parameter_i32(target, attachment, parameter) }
 	}
 
 	//==============================================================================
@@ -3195,34 +3113,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachments`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn invalidate_framebuffer(&self, target: u32, attachments: &[u32]) {
-		unsafe { self.context.invalidate_framebuffer(target, attachments) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachments`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `width`: glow 의 같은 인자.
-	/// - `height`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn invalidate_sub_framebuffer(&self, target: u32, attachments: &[u32], x: i32, y: i32, width: i32, height: i32) {
-		unsafe { self.context.invalidate_sub_framebuffer(target, attachments, x, y, width, height) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `factor`: glow 의 같은 인자.
 	/// - `units`: glow 의 같은 인자.
 	//==============================================================================
@@ -4163,40 +4053,12 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `src`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn read_buffer(&self, src: u32) {
-		unsafe { self.context.read_buffer(src) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `framebuffer`: glow 의 같은 인자.
 	/// - `src`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
 	pub unsafe fn named_framebuffer_read_buffer(&self, framebuffer: Option<glow::Framebuffer>, src: u32) {
 		unsafe { self.context.named_framebuffer_read_buffer(framebuffer, src) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `width`: glow 의 같은 인자.
-	/// - `height`: glow 의 같은 인자.
-	/// - `format`: glow 의 같은 인자.
-	/// - `gltype`: glow 의 같은 인자.
-	/// - `pixels`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn read_pixels(&self, x: i32, y: i32, width: i32, height: i32, format: u32, gltype: u32, pixels: glow::PixelPackData) {
-		unsafe { self.context.read_pixels(x, y, width, height, format, gltype, pixels) }
 	}
 
 	//==============================================================================

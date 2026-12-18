@@ -36,6 +36,7 @@ pub mod imagetexturecache;
 pub mod inputmanager;
 pub mod pointercursor;
 pub mod qualitysettings;
+pub(crate) mod screenframebuffer;
 pub mod reflection;
 pub mod node;
 pub mod scene;

@@ -1890,6 +1890,14 @@ pub struct Graphic {
 	is_clip_scissor_enabled: bool,
 	/// 기본 프레임버퍼가 멀티샘플인지. (-1 모름, 0 아님, 1 멀티샘플)
 	framebuffer_sample_state: i32,
+	/// 화면 MSAA 길. (원본 #screenMsaaPath, 엔진이 붙일 때 엔진 설정의 screen_msaa_path 로 정한다, 따로 지은 Graphic 은 Canvas)
+	screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath,
+	/// 엔진 화면 판. (원본 #screenFramebuffer, Engine 길일 때만)
+	screen_framebuffer: Option<crate::core::screenframebuffer::ScreenFramebuffer>,
+	/// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 생성 때 읽음, 멀티샘플이 아니면 0)
+	canvas_sample_count: i32,
+	/// 바라는 화면 표본 수. (원본 #requestedScreenSampleCount, Canvas 길에서는 다음 실행부터 걸린다)
+	requested_screen_sample_count: i32,
 	is_culling_enabled: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 남기는지. (원본 생성 인자 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않는다)
 	is_drawing_buffer_preserved: bool,
@@ -1981,6 +1989,8 @@ impl Graphic {
 		// 기본 셰이더, 버텍스 어레이, 버텍스 버퍼, 흰 텍스처, 고정 렌더 상태.
 		let vertex_data = vec![0.0f32; VERTEX_CAPACITY * FLOATS_PER_VERTEX];
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&gl, &vertex_data)?;
+		// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 멀티샘플이 아니면 0)
+		let canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&*gl, glow::SAMPLES) }.max(0);
 
 		Ok(Graphic {
 			gl,
@@ -2085,6 +2095,10 @@ impl Graphic {
 			stencil_clip_depth: 0,
 			is_clip_scissor_enabled: false,
 			framebuffer_sample_state: -1,
+			screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath::Canvas,
+			screen_framebuffer: None,
+			canvas_sample_count,
+			requested_screen_sample_count: canvas_sample_count,
 			is_culling_enabled: true,
 			is_drawing_buffer_preserved: preserve_drawing_buffer,
 			color_space,
@@ -2237,8 +2251,9 @@ impl Graphic {
 		self.batch_clip_rect_count = 1;
 		self.apply_blend_mode(BlendMode::Normal);
 
-		// 기본 프레임버퍼가 멀티샘플인지 처음 한 번 읽어 둔다. (프레임 첫머리는 기본 프레임버퍼를 칠한다)
-		if self.framebuffer_sample_state < 0 {
+		// 기본 프레임버퍼가 멀티샘플인지 처음 한 번 읽어 둔다. (프레임 첫머리는 기본 프레임버퍼를 칠한다, 엔진 화면 판을 묶은 동안은 읽지 않고 판의 표본 수를 따른다)
+		let is_screen_framebuffer_bound = self.screen_framebuffer.as_ref().map(|screen_framebuffer| screen_framebuffer.has_framebuffer()).unwrap_or(false);
+		if self.framebuffer_sample_state < 0 && !is_screen_framebuffer_bound {
 			if let Some(is_multisampled) = read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)) {
 				self.framebuffer_sample_state = if is_multisampled {
 					1
@@ -3251,16 +3266,18 @@ impl Graphic {
 				DEFAULT_FRAMEBUFFER_COLOR_BUFFER
 			}
 		};
+		// 엔진 화면 판이 묶였으면 GlContext 가 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임으로 읽는다.
+		let gl = GlContext::from_context(&self.gl);
 		unsafe {
-			let component_type = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
+			let component_type = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
 			if component_type == glow::FLOAT {
-				let red_size = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
+				let red_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
 				if red_size > 16 {
 					return OffscreenFormat::Rgba32Float;
 				}
 				return OffscreenFormat::Rgba16Float;
 			}
-			let alpha_size = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
+			let alpha_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
 			if alpha_size > 0 {
 				OffscreenFormat::Rgba8
 			}
@@ -7355,6 +7372,11 @@ impl Graphic {
 	/// - 멀티샘플로 보면 셰이더 자르기를 정수 경계에만 써 어느 쪽이든 스텐실과 화소가 같다.
 	//==============================================================================
 	pub(crate) fn is_framebuffer_multisampled(&self) -> bool {
+		if let Some(screen_framebuffer) = &self.screen_framebuffer {
+			if screen_framebuffer.has_framebuffer() {
+				return screen_framebuffer.get_sample_count() > 1;
+			}
+		}
 		self.framebuffer_sample_state != 0
 	}
 
@@ -7678,7 +7700,7 @@ impl Graphic {
 		let mut bottom_up_pixels = vec![0u8; row_byte_count * height];
 		unsafe {
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
+			GlContext::from_context(&self.gl).read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
 		}
 		let mut top_down_pixels = vec![0u8; row_byte_count * height];
 		for row_index in 0..height {
@@ -7693,6 +7715,132 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 화면 MSAA 표본 수 읽기. (원본 getScreenSampleCount, Engine 길이면 엔진 화면 판의 표본 수, Canvas 길이면 창(캔버스)의 표본 수)
+	///
+	/// # 돌려줌
+	/// 표본 수. (멀티샘플이 아니면 0)
+	///
+	/// # 예제
+	/// 화면 MSAA 표본 수를 보이고 실행 중 바꾸기
+	/// ```rust,no_run
+	/// use vanilla::{Engine, Graphic, QualityValue};
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	graphic.set_fill_color("#ffffff");
+	/// 	graphic.draw_fill_text(&format!("MSAA {} ({:?})", graphic.get_screen_sample_count(), graphic.get_screen_msaa_path()), 16.0, 32.0);
+	/// }
+	///
+	/// fn lower_quality() {
+	/// 	Engine::get_engine().unwrap().get_quality_settings_mut().set_value(QualityValue::ScreenMsaaSampleCount(2));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_screen_sample_count(&self) -> i32 {
+		let Some(screen_framebuffer) = &self.screen_framebuffer else {
+			return self.canvas_sample_count;
+		};
+		if screen_framebuffer.has_framebuffer() || self.is_context_lost() {
+			return screen_framebuffer.get_sample_count();
+		}
+		screen_framebuffer.read_limited_sample_count(GlContext::from_context(&self.gl))
+	}
+
+	//==============================================================================
+	/// 화면 MSAA 길 읽기. (원본 getScreenMsaaPath)
+	///
+	/// # 돌려줌
+	/// ScreenMsaaPath::Engine 이나 ScreenMsaaPath::Canvas.
+	//==============================================================================
+	pub fn get_screen_msaa_path(&self) -> crate::core::qualitysettings::ScreenMsaaPath {
+		self.screen_msaa_path
+	}
+
+	//==============================================================================
+	/// 엔진 화면 판을 창에 푸는 길 읽기. (원본 getScreenMsaaResolvePath)
+	///
+	/// # 돌려줌
+	/// ScreenMsaaResolvePath::None(판 없음), Direct(블릿 한 번), TwoPass(같은 형식 판을 거친 두 번).
+	//==============================================================================
+	pub fn get_screen_msaa_resolve_path(&self) -> crate::core::qualitysettings::ScreenMsaaResolvePath {
+		match &self.screen_framebuffer {
+			Some(screen_framebuffer) => {
+				screen_framebuffer.get_resolve_path()
+			}
+			None => {
+				crate::core::qualitysettings::ScreenMsaaResolvePath::None
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 바라는 화면 MSAA 를 다음 실행부터 걸 수 있는지. (원본 isScreenMsaaRestartPending, Canvas 길에서 켜고 끄기가 창과 다를 때 참)
+	///
+	/// # 돌려줌
+	/// 다음 실행부터면 참.
+	//==============================================================================
+	pub fn is_screen_msaa_restart_pending(&self) -> bool {
+		if self.screen_framebuffer.is_some() {
+			return false;
+		}
+		let is_requested_multisampled = self.requested_screen_sample_count >= 2;
+		let is_canvas_multisampled = self.canvas_sample_count >= 2;
+		is_requested_multisampled != is_canvas_multisampled
+	}
+
+	//==============================================================================
+	/// 화면 MSAA 길 정하기. (엔진이 붙일 때 한 번, 원본은 생성 인자 screenMsaaPath, Engine 이면 엔진 화면 판을 둔다)
+	//==============================================================================
+	pub(crate) fn set_screen_msaa_path(&mut self, screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath) {
+		self.screen_msaa_path = screen_msaa_path;
+		if screen_msaa_path == crate::core::qualitysettings::ScreenMsaaPath::Engine {
+			if self.screen_framebuffer.is_none() {
+				self.screen_framebuffer = Some(crate::core::screenframebuffer::ScreenFramebuffer::new(self.is_drawing_buffer_preserved, self.requested_screen_sample_count, self.canvas_sample_count));
+			}
+		}
+		else if let Some(mut screen_framebuffer) = self.screen_framebuffer.take() {
+			screen_framebuffer.destroy_framebuffer(GlContext::from_context(&self.gl));
+		}
+	}
+
+	//==============================================================================
+	/// 바라는 화면 표본 수 정하기. (원본 setScreenSampleCount, 엔진이 품질 항목 screen_msaa_sample_count 가 바뀔 때 부른다, Engine 길은 다음 프레임부터 걸린다)
+	//==============================================================================
+	pub(crate) fn set_screen_sample_count(&mut self, sample_count: i32) {
+		let requested_sample_count = sample_count.max(0);
+		self.requested_screen_sample_count = requested_sample_count;
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.set_requested_sample_count(requested_sample_count);
+		}
+	}
+
+	//==============================================================================
+	/// 화면 프레임 시작. (원본 beginScreenFrame, 엔진이 apply_settings 앞에 부른다, 엔진 화면 판을 짓거나 고쳐 묶는다)
+	//==============================================================================
+	pub(crate) fn begin_screen_frame(&mut self, drawing_buffer_width: i32, drawing_buffer_height: i32) {
+		if self.screen_framebuffer.is_none() || self.is_context_lost() {
+			return;
+		}
+		let gl = GlContext::from_context(&self.gl);
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.begin_frame(gl, drawing_buffer_width, drawing_buffer_height);
+		}
+	}
+
+	//==============================================================================
+	/// 화면 프레임 끝. (원본 endScreenFrame, 엔진이 end_frame 뒤에 부른다, 묶음을 내보내고 엔진 화면 판을 창에 푼다)
+	//==============================================================================
+	pub(crate) fn end_screen_frame(&mut self) {
+		if self.screen_framebuffer.is_none() || self.is_context_lost() {
+			return;
+		}
+		self.flush_batch();
+		let gl = GlContext::from_context(&self.gl);
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.present(gl);
+		}
+	}
+
+	//==============================================================================
 	/// 앞의 GL 명령을 GPU 가 다 그리길 기다리기. (원본 waitGpuForGpuThroughput, 읽는 프레임버퍼의 1 화소를 읽는다, GPU 처리량 재기)
 	/// - 읽는 프레임버퍼가 기본이 아니면 잠깐 기본으로 바꿨다가 되돌린다.
 	//==============================================================================
@@ -7704,7 +7852,7 @@ impl Graphic {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, None);
 			}
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			GlContext::from_context(&self.gl).read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, previous_read_framebuffer);
 			}
@@ -7880,10 +8028,19 @@ impl Graphic {
 	pub fn read_gpu_memory_usage(&self) -> crate::core::gpumemorytracker::GpuMemoryUsage {
 		self.enable_gpu_memory_tracking();
 		// 캔버스의 기본 프레임 버퍼. (색 4 바이트 + 깊이와 스텐실 4 바이트, 멀티샘플이면 샘플 수 4 를 곱하고 풀어 낸 색 한 장을 더한다, 샘플 수는 드라이버 몫이라 4 로 셈한 이름값)
+		// - 엔진 화면 판을 쓰면 창의 표본 수는 생성 때 읽은 값이다. (화면 판의 렌더버퍼는 렌더버퍼 몫으로 따로 센다)
 		let mut canvas_bytes: u64 = 0;
 		if !self.is_context_lost() {
 			let pixel_count = (self.applied_viewport_width.max(0) as u64) * (self.applied_viewport_height.max(0) as u64);
-			let sample_count: u64 = if read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)).unwrap_or(self.framebuffer_sample_state != 0) { 4 } else { 1 };
+			let is_canvas_multisampled = match &self.screen_framebuffer {
+				Some(_) => {
+					self.canvas_sample_count >= 2
+				}
+				None => {
+					read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)).unwrap_or(self.framebuffer_sample_state != 0)
+				}
+			};
+			let sample_count: u64 = if is_canvas_multisampled { 4 } else { 1 };
 			canvas_bytes = pixel_count * 8 * sample_count + if sample_count > 1 { pixel_count * 4 } else { 0 };
 		}
 		crate::core::gpumemorytracker::read_usage(canvas_bytes)
@@ -7986,6 +8143,9 @@ impl Graphic {
 	pub(crate) fn restore_context_resources(&mut self) -> Result<(), String> {
 		crate::core::glstatecache::reset(&self.gl);
 		self.forget_geometry();
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.forget(GlContext::from_context(&self.gl));
+		}
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&self.gl, &self.vertex_data)?;
 		self.shader_program = shader_program;
 		self.vertex_array = vertex_array;

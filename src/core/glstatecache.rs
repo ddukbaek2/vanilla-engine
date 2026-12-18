@@ -39,6 +39,9 @@ const BLEND_EQUATION_LIST: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow
 /// 바뀌지 않는 한도 값 가운데 i32 하나로 읽는 것. (처음 읽을 때 한 번 묻고 기억한다)
 const CONSTANT_PARAMETER_LIST: [u32; 17] = [glow::MAX_TEXTURE_SIZE, glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS, glow::MAX_RENDERBUFFER_SIZE, glow::MAX_SAMPLES, glow::MAX_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_ATTRIBS, glow::MAX_VERTEX_UNIFORM_VECTORS, glow::MAX_FRAGMENT_UNIFORM_VECTORS, glow::MAX_VARYING_VECTORS, glow::MAX_DRAW_BUFFERS, glow::MAX_COLOR_ATTACHMENTS, glow::MAX_UNIFORM_BUFFER_BINDINGS, glow::MAX_UNIFORM_BLOCK_SIZE];
 
+/// 화면 판을 읽기 전에 그 영역(x, y, 가로, 세로)을 같은 형식의 멀티샘플 없는 판에 풀고 그 판을 돌려주는 함수. (엔진 화면 판이 단다)
+pub(crate) type ScreenReadResolver = Rc<dyn Fn(&glow::Context, i32, i32, i32, i32) -> Option<GlFramebuffer>>;
+
 thread_local! {
 	/// 컨텍스트마다 하나인 상태 캐시. (원본 stateCacheTable, 컨텍스트가 사라지면 다음에 걸 때 치운다)
 	static STATE_CACHE_LIST: RefCell<Vec<(Weak<glow::Context>, Rc<GlStateCache>)>> = const { RefCell::new(Vec::new()) };
@@ -76,6 +79,8 @@ pub(crate) struct GlStateCache {
 	deleted_vertex_array_set: RefCell<HashSet<GlVertexArray>>,
 	deleted_buffer_set: RefCell<HashSet<GlBuffer>>,
 	buffer_element_table: RefCell<HashMap<GlBuffer, bool>>, // 버퍼마다 처음 묶은 대상이 ELEMENT_ARRAY_BUFFER 인지. (WebGL 은 둘 사이를 오가며 묶지 못하게 한다)
+	screen_framebuffer: Cell<Option<GlFramebuffer>>, // 엔진 화면 판. (있으면 기본 프레임 버퍼 묶기가 이것을 묶고 묶음 읽기는 None 으로 답한다, 원본 WebGLStateCache 의 #screenFramebuffer, reset 이 잊지 않는다)
+	screen_read_resolver: RefCell<Option<ScreenReadResolver>>, // 화면 판을 읽기 전에 푸는 함수. (화면 판과 같이 단다)
 }
 
 impl GlStateCache {
@@ -112,6 +117,8 @@ impl GlStateCache {
 			deleted_vertex_array_set: RefCell::new(HashSet::new()),
 			deleted_buffer_set: RefCell::new(HashSet::new()),
 			buffer_element_table: RefCell::new(HashMap::new()),
+			screen_framebuffer: Cell::new(None),
+			screen_read_resolver: RefCell::new(None),
 		}
 	}
 
@@ -266,8 +273,24 @@ pub(crate) fn reset(gl: &impl GlowContextSource) {
 //==============================================================================
 // 프레임 버퍼.
 //==============================================================================
-/// 프레임 버퍼 묶기. (원본 bindFramebuffer)
+/// 프레임 버퍼 묶기. (원본 bindFramebuffer, 엔진 화면 판이 있으면 기본 프레임 버퍼(None) 대신 화면 판을 묶는다)
 pub(crate) unsafe fn bind_framebuffer(gl: &impl GlowContextSource, target: u32, framebuffer: Option<GlFramebuffer>) {
+	let gl = gl.read_glow_context();
+	let framebuffer = match framebuffer {
+		Some(framebuffer) => {
+			Some(framebuffer)
+		}
+		None => {
+			read_screen_framebuffer(gl)
+		}
+	};
+	unsafe {
+		bind_exact_framebuffer(gl, target, framebuffer);
+	}
+}
+
+/// 프레임 버퍼를 그대로 묶기. (화면 판으로 돌리지 않는다, None 이면 진짜 기본 프레임 버퍼(창, 캔버스), 화면 판을 창에 풀 때 쓴다)
+pub(crate) unsafe fn bind_exact_framebuffer(gl: &impl GlowContextSource, target: u32, framebuffer: Option<GlFramebuffer>) {
 	let gl = gl.read_glow_context();
 	note_call(|| format!("bind_framebuffer(0x{:X}, {:?})", target, framebuffer));
 	unsafe {
@@ -322,6 +345,10 @@ pub(crate) unsafe fn delete_framebuffer(gl: &impl GlowContextSource, framebuffer
 			return;
 		};
 		state_cache.deleted_framebuffer_set.borrow_mut().insert(framebuffer);
+		if state_cache.screen_framebuffer.get() == Some(framebuffer) {
+			state_cache.screen_framebuffer.set(None);
+			*state_cache.screen_read_resolver.borrow_mut() = None;
+		}
 		if state_cache.draw_framebuffer.get() == Some(Some(framebuffer)) {
 			state_cache.draw_framebuffer.set(Some(None));
 		}
@@ -1144,12 +1171,17 @@ pub(crate) fn read_draw_framebuffer(gl: &impl GlowContextSource, query: impl FnO
 		let Some(state_cache) = state_cache else {
 			return query();
 		};
-		if let Some(framebuffer) = state_cache.draw_framebuffer.get() {
-			return framebuffer;
-		}
-		let framebuffer = query();
-		state_cache.draw_framebuffer.set(Some(framebuffer));
-		framebuffer
+		let framebuffer = match state_cache.draw_framebuffer.get() {
+			Some(framebuffer) => {
+				framebuffer
+			}
+			None => {
+				let framebuffer = query();
+				state_cache.draw_framebuffer.set(Some(framebuffer));
+				framebuffer
+			}
+		};
+		hide_screen_framebuffer(state_cache, framebuffer)
 	})
 }
 
@@ -1160,13 +1192,136 @@ pub(crate) fn read_reading_framebuffer(gl: &impl GlowContextSource, query: impl 
 		let Some(state_cache) = state_cache else {
 			return query();
 		};
-		if let Some(framebuffer) = state_cache.read_framebuffer.get() {
-			return framebuffer;
-		}
-		let framebuffer = query();
-		state_cache.read_framebuffer.set(Some(framebuffer));
-		framebuffer
+		let framebuffer = match state_cache.read_framebuffer.get() {
+			Some(framebuffer) => {
+				framebuffer
+			}
+			None => {
+				let framebuffer = query();
+				state_cache.read_framebuffer.set(Some(framebuffer));
+				framebuffer
+			}
+		};
+		hide_screen_framebuffer(state_cache, framebuffer)
 	})
+}
+
+/// 화면 판을 기본 프레임 버퍼(None)로 보이기. (묶음 읽기가 화면 판을 캔버스처럼 답한다, 원본 getParameter 의 FRAMEBUFFER_BINDING 과 같다)
+fn hide_screen_framebuffer(state_cache: &GlStateCache, framebuffer: Option<GlFramebuffer>) -> Option<GlFramebuffer> {
+	if framebuffer.is_some() && framebuffer == state_cache.screen_framebuffer.get() {
+		return None;
+	}
+	framebuffer
+}
+
+//==============================================================================
+// 엔진 화면 판. (원본 WebGLStateCache 의 setScreenFramebuffer, 기본 프레임 버퍼 가상화)
+// - 화면 판이 있는 동안 기본 프레임 버퍼를 묶는 bind_framebuffer(None) 은 화면 판을 묶고, 묶음 읽기는 화면 판을 None 으로 답한다.
+//   그래서 화면을 뜻하던 엔진과 게임 코드가 고치지 않고 화면 판에 그린다. 프레임 끝에 화면 판이 bind_exact_framebuffer 로 창에 푼다.
+// - 화면 판을 읽는 호출(read_pixels, copy_tex_image_2d 같은 것)은 with_screen_read 가 그 영역을 먼저 푼 판에서 읽게 한다. (멀티샘플 판은 바로 읽을 수 없다)
+//==============================================================================
+/// 화면 판 달기. (None 이면 떼고, 기본 프레임 버퍼 묶기가 다시 창을 묶는다)
+pub(crate) fn set_screen_framebuffer(gl: &impl GlowContextSource, screen_framebuffer: Option<GlFramebuffer>, screen_read_resolver: Option<ScreenReadResolver>) {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| {
+		let Some(state_cache) = state_cache else {
+			return;
+		};
+		state_cache.screen_framebuffer.set(screen_framebuffer);
+		*state_cache.screen_read_resolver.borrow_mut() = screen_read_resolver;
+	});
+}
+
+/// 단 화면 판 읽기. (없으면 None)
+pub(crate) fn read_screen_framebuffer(gl: &impl GlowContextSource) -> Option<GlFramebuffer> {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| state_cache.and_then(|state_cache| state_cache.screen_framebuffer.get()))
+}
+
+/// 대상에 화면 판이 묶여 있는지. (READ_FRAMEBUFFER 는 읽기 묶음, 나머지는 그리기 묶음을 본다)
+pub(crate) fn is_screen_framebuffer_bound(gl: &impl GlowContextSource, target: u32) -> bool {
+	let gl = gl.read_glow_context();
+	let Some(screen_framebuffer) = read_screen_framebuffer(gl) else {
+		return false;
+	};
+	let binding_parameter = if target == glow::READ_FRAMEBUFFER {
+		glow::READ_FRAMEBUFFER_BINDING
+	}
+	else {
+		glow::DRAW_FRAMEBUFFER_BINDING
+	};
+	let bound_framebuffer = with_state_cache(gl, |state_cache| {
+		let cell = match state_cache {
+			Some(state_cache) => {
+				if target == glow::READ_FRAMEBUFFER {
+					state_cache.read_framebuffer.get()
+				}
+				else {
+					state_cache.draw_framebuffer.get()
+				}
+			}
+			None => {
+				None
+			}
+		};
+		match cell {
+			Some(framebuffer) => {
+				framebuffer
+			}
+			None => unsafe { gl.get_parameter_framebuffer(binding_parameter) },
+		}
+	});
+	bound_framebuffer == Some(screen_framebuffer)
+}
+
+/// 화면 판을 읽는 호출 감싸기. (읽기 묶음이 화면 판이면 그 영역을 푼 판을 읽기 묶음으로 두고 부른 뒤 화면 판으로 되돌린다, 아니면 그대로 부른다)
+pub(crate) unsafe fn with_screen_read<R>(gl: &impl GlowContextSource, x: i32, y: i32, width: i32, height: i32, read_function: impl FnOnce() -> R) -> R {
+	let gl = gl.read_glow_context();
+	if !is_screen_framebuffer_bound(gl, glow::READ_FRAMEBUFFER) {
+		return read_function();
+	}
+	let screen_framebuffer = read_screen_framebuffer(gl);
+	let screen_read_resolver = with_state_cache(gl, |state_cache| state_cache.and_then(|state_cache| state_cache.screen_read_resolver.borrow().clone()));
+	let resolve_framebuffer = match screen_read_resolver {
+		Some(screen_read_resolver) => {
+			screen_read_resolver(gl, x, y, width, height)
+		}
+		None => {
+			None
+		}
+	};
+	let Some(resolve_framebuffer) = resolve_framebuffer else {
+		return read_function();
+	};
+	unsafe {
+		bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(resolve_framebuffer));
+	}
+	let result = read_function();
+	unsafe {
+		bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, screen_framebuffer);
+	}
+	result
+}
+
+/// 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임 이름으로. (대상에 화면 판이 묶였을 때, BACK 과 COLOR 는 COLOR_ATTACHMENT0, DEPTH 는 DEPTH_ATTACHMENT, STENCIL 은 STENCIL_ATTACHMENT)
+pub(crate) fn translate_screen_attachment(gl: &impl GlowContextSource, target: u32, attachment: u32) -> u32 {
+	if !is_screen_framebuffer_bound(gl, target) {
+		return attachment;
+	}
+	match attachment {
+		glow::BACK | glow::BACK_LEFT | glow::FRONT | glow::FRONT_LEFT | glow::COLOR => {
+			glow::COLOR_ATTACHMENT0
+		}
+		glow::DEPTH => {
+			glow::DEPTH_ATTACHMENT
+		}
+		glow::STENCIL => {
+			glow::STENCIL_ATTACHMENT
+		}
+		_ => {
+			attachment
+		}
+	}
 }
 
 /// 쓰는 프로그램 읽기. (원본 getParameter(CURRENT_PROGRAM))

@@ -70,7 +70,7 @@ impl PreservedDrawingBuffer {
 			return;
 		}
 		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
+			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.saved_texture));
 			gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, render_width, render_height, 0);
@@ -90,7 +90,7 @@ impl PreservedDrawingBuffer {
 			return;
 		}
 		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
+			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::color_mask(gl, true, true, true, true);
 			if self.saved_width != render_width || self.saved_height != render_height {
 				let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);

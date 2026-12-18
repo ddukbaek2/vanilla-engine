@@ -66,7 +66,7 @@ impl RenderScaler {
 			let is_stencil_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST);
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 			let is_depth_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::DEPTH_TEST);
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
+			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.source_texture));
 			gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, render_width, render_height, 0);
