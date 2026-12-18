@@ -178,7 +178,7 @@ pub use crate::misc::virtualpad::{VirtualPad, VirtualPadState};
 pub use crate::resource::audioasset::{AudioAsset, AudioLoadFuture, AudioLoadHandle, AudioLoadType, AUTOMATIC_STREAMING_BYTE_THRESHOLD};
 pub use crate::resource::blobasset::BlobAsset;
 pub use crate::resource::fontasset::{FontAsset, FontLoadFuture, FontLoadHandle};
-pub use crate::resource::imageasset::ImageAsset;
+pub use crate::resource::imageasset::{ImageAsset, ImageReadyFuture, ImageReadyHandler};
 pub use crate::resource::textasset::{JsonAsset, TextAsset};
 pub use crate::ui::buttonmotion::{set_button_motion_area, shake_button, ButtonLitHandler, ButtonMotion, ButtonMotionArea, ButtonMotionStyle};
 pub use crate::ui::popupmotion::{PopupMotion, PopupMotionEvent, PopupMotionOptions, PopupMotionState};
