@@ -29,6 +29,7 @@ use crate::base::transformmatrix::TransformMatrix;
 use crate::base::vector2::Vector2;
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
+use crate::core::backdropblurrenderer::{BackdropBlurRenderer, BackdropBlurSource, BACKDROP_BLUR_IDENTITY_SIGMA};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::textshaping::ShapingDirection;
 use crate::core::textstringtexturecache::{TextDrawKind, TextEntry, TextMetrics, TextStringTextureCache};
@@ -1806,6 +1807,12 @@ pub struct Graphic {
 	opacity_layer_target_pool: Vec<OpacityLayerTarget>,
 	/// 셰이더 섞기로 함께 그릴 파티클 쿼드의 영역. (저장소를 다시 쓴다)
 	particle_group_rect_list: Vec<BackdropRect>,
+	/// UI 뒤 흐림을 그리는지. (set_backdrop_blur_enabled, 처음 참)
+	is_backdrop_blur_enabled: bool,
+	/// UI 뒤 흐림의 해상도 배율. (set_backdrop_blur_resolution_scale, 처음 1)
+	backdrop_blur_resolution_scale: f64,
+	/// UI 뒤 흐림 그리개. (GL 자원은 처음 흐릴 때 짓는다)
+	backdrop_blur_renderer: BackdropBlurRenderer,
 	fill_color: Color,
 	stroke_color: Color,
 	white_color: Color,
@@ -2021,6 +2028,9 @@ impl Graphic {
 			opacity_layer_stack: Vec::new(),
 			opacity_layer_target_pool: Vec::new(),
 			particle_group_rect_list: Vec::with_capacity(SHADER_BLEND_PARTICLE_GROUP_CAPACITY),
+			is_backdrop_blur_enabled: true,
+			backdrop_blur_resolution_scale: 1.0,
+			backdrop_blur_renderer: BackdropBlurRenderer::new(),
 			fill_color: Color::black(),
 			stroke_color: Color::black(),
 			white_color: Color::white(),
@@ -2218,6 +2228,7 @@ impl Graphic {
 		self.state_stack_depth = 0;
 		self.is_uploaded_uniform_known = false;
 		self.framebuffer_format_table.clear();
+		self.backdrop_blur_renderer.begin_frame(GlContext::from_context(&self.gl));
 		self.transform_matrix.set_identity();
 		self.global_alpha = 1.0;
 		self.image_tint_color = None;
@@ -5856,6 +5867,230 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// UI 뒤 흐림 켜기 설정. (원본 setBackdropBlurEnabled, 품질 설정, 끄면 draw_backdrop_blur 가 그리지 않고 BackdropBlur 는 대신 칠할 색을 칠한다)
+	///
+	/// # 인자
+	/// - `is_backdrop_blur_enabled`: 그리면 참. (처음 참, 언리얼 Slate.ForceBackgroundBlurLowQualityOverride 의 반대)
+	//==============================================================================
+	pub fn set_backdrop_blur_enabled(&mut self, is_backdrop_blur_enabled: bool) {
+		self.is_backdrop_blur_enabled = is_backdrop_blur_enabled;
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 켜기 반환. (원본 isBackdropBlurEnabled)
+	///
+	/// # 돌려줌
+	/// 그리면 참.
+	//==============================================================================
+	pub fn is_backdrop_blur_enabled(&self) -> bool {
+		self.is_backdrop_blur_enabled
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 해상도 배율 설정. (원본 setBackdropBlurResolutionScale, 품질 설정, 흐림을 셈할 칸을 화면 화소의 이 배율로 시작한다)
+	/// - 큰 시그마는 배율과 관계없이 한 패스의 시그마가 4 텍셀 안에 들 때까지 반씩 줄인다. 배율은 작은 시그마까지 줄여 값을 아낄 때 쓴다. (1 보다 작으면 크롬과 화소가 달라진다)
+	///
+	/// # 인자
+	/// - `resolution_scale`: 해상도 배율. (1 / 16 ~ 1 로 자른다, 유한한 수가 아니거나 0 이하면 무시한다, 처음 1)
+	//==============================================================================
+	pub fn set_backdrop_blur_resolution_scale(&mut self, resolution_scale: f64) {
+		if !resolution_scale.is_finite() || resolution_scale <= 0.0 {
+			return;
+		}
+		self.backdrop_blur_resolution_scale = resolution_scale.max(1.0 / 16.0).min(1.0);
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 해상도 배율 반환. (원본 getBackdropBlurResolutionScale)
+	///
+	/// # 돌려줌
+	/// 해상도 배율.
+	//==============================================================================
+	pub fn get_backdrop_blur_resolution_scale(&self) -> f64 {
+		self.backdrop_blur_resolution_scale
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 그리기. (원본 drawBackdropBlur, 사각형 아래의 지금 화면을 흐려 그 꼴로 깐다, CSS backdrop-filter: blur(), 언리얼 UMG Background Blur)
+	/// - 사각형의 화면 경계 상자(화소 경계로 넓히고 화면으로 자른 것)를 지금 프레임버퍼에서 떠 오고, 그 밖은 경계에서 거울로 비춰 흐린다. (크롬과 같다)
+	///   흐린 그림은 draw_round_rect 와 같은 삼각형으로 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. (같은 둥근 크기의 Paint 와 꼴이 같다)
+	/// - 앞서 묶어 둔 것을 먼저 그려 그 화면을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
+	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
+	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
+	///   떠 오기 한 번, 줄이기 패스(시그마 4 이하는 0, 12 는 2, 40 은 4), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///
+	/// # 인자
+	/// - `rect`: 깔 사각형. (지금 변환 좌표)
+	/// - `round_size`: 모서리 반지름. (0 이하면 각진 사각형, 짧은 변의 반을 넘으면 반으로 자른다)
+	/// - `sigma`: 흐림 시그마. (지금 변환 좌표, CSS blur() 의 길이와 같은 뜻, 화소로 바꿔 0.03 이하면 그리지 않는다)
+	///
+	/// # 돌려줌
+	/// 흐린 화면을 깔았으면 참. (꺼졌거나, 화면 밖이거나, 흐림이 없거나, 크기가 없거나, 셰이더나 칸을 짓지 못하면 거짓)
+	///
+	/// # 예제
+	/// 그림 위에 흐린 둥근 판 깔기
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, Rect, Vector2};
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	graphic.set_fill_color("#3366ff");
+	/// 	graphic.draw_circle(Vector2::create(320.0, 180.0), 120.0);
+	/// 	graphic.draw_backdrop_blur(Rect::create(200.0, 120.0, 240.0, 120.0), 16.0, 12.0);
+	/// 	graphic.set_fill_color("rgba(255, 255, 255, 0.3)");
+	/// 	graphic.draw_round_rect(Rect::create(200.0, 120.0, 240.0, 120.0), 16.0);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_backdrop_blur(&mut self, rect: Rect, round_size: f64, sigma: f64) -> bool {
+		if !self.is_backdrop_blur_enabled || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
+			return false;
+		}
+		let transform_matrix = self.transform_matrix;
+		let sigma_x = sigma * transform_matrix.a.hypot(transform_matrix.b);
+		let sigma_y = sigma * transform_matrix.c.hypot(transform_matrix.d);
+		if sigma_x <= BACKDROP_BLUR_IDENTITY_SIGMA && sigma_y <= BACKDROP_BLUR_IDENTITY_SIGMA {
+			return false;
+		}
+
+		let left_x = rect.position.x;
+		let top_y = rect.position.y;
+		let right_x = left_x + rect.size.x;
+		let bottom_y = top_y + rect.size.y;
+		let mut minimum_x = f64::INFINITY;
+		let mut minimum_y = f64::INFINITY;
+		let mut maximum_x = f64::NEG_INFINITY;
+		let mut maximum_y = f64::NEG_INFINITY;
+		for corner_index in 0..4 {
+			let corner_x = if corner_index == 0 || corner_index == 3 { left_x } else { right_x };
+			let corner_y = if corner_index < 2 { top_y } else { bottom_y };
+			let device_x = transform_matrix.a * corner_x + transform_matrix.c * corner_y + transform_matrix.e;
+			let device_y = transform_matrix.b * corner_x + transform_matrix.d * corner_y + transform_matrix.f;
+			minimum_x = minimum_x.min(device_x);
+			minimum_y = minimum_y.min(device_y);
+			maximum_x = maximum_x.max(device_x);
+			maximum_y = maximum_y.max(device_y);
+		}
+		let viewport_width = self.applied_viewport_width;
+		let viewport_height = self.applied_viewport_height;
+		let region_left_x = minimum_x.floor().max(0.0);
+		let region_top_y = minimum_y.floor().max(0.0);
+		let region_right_x = maximum_x.ceil().min(viewport_width as f64);
+		let region_bottom_y = maximum_y.ceil().min(viewport_height as f64);
+		if !(region_right_x > region_left_x && region_bottom_y > region_top_y) {
+			return false;
+		}
+		let backdrop_rect = BackdropRect {
+			x: region_left_x as i32,
+			y: viewport_height - region_bottom_y as i32,
+			width: (region_right_x - region_left_x) as i32,
+			height: (region_bottom_y - region_top_y) as i32,
+		};
+
+		self.break_geometry_record();
+		self.flush_batch();
+		self.begin_gpu_scope("backdropBlur");
+		let framebuffer = self.get_current_framebuffer();
+		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y) {
+			Ok(blurred_texture) => {
+				blurred_texture
+			}
+			Err(error) => {
+				eprintln!("Graphic: backdrop blur failed: {}", error);
+				unsafe {
+					crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+				}
+				self.restore_render_state();
+				self.end_gpu_scope();
+				return false;
+			}
+		};
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+		}
+		self.restore_render_state();
+		self.end_gpu_scope();
+
+		let mut offset = 0;
+		if round_size > 0.0 {
+			let positions = self.build_round_rect_positions(rect, round_size);
+			let first_position = positions[0];
+			for position_index in 1..positions.len() - 1 {
+				if offset + 3 * FLOATS_PER_VERTEX > self.vertex_data.len() {
+					break;
+				}
+				offset = self.write_backdrop_blur_vertex(offset, first_position.x, first_position.y, backdrop_rect);
+				offset = self.write_backdrop_blur_vertex(offset, positions[position_index].x, positions[position_index].y, backdrop_rect);
+				offset = self.write_backdrop_blur_vertex(offset, positions[position_index + 1].x, positions[position_index + 1].y, backdrop_rect);
+			}
+		}
+		else {
+			offset = self.write_backdrop_blur_vertex(offset, left_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, left_x, bottom_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, left_x, bottom_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, bottom_y, backdrop_rect);
+		}
+		let white_color = self.get_white_color();
+		self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+		true
+	}
+
+	//==============================================================================
+	/// 그릴 영역 아래를 떠 와 흐리기. (draw_backdrop_blur 가 묶음을 내보낸 뒤 부른다, 프레임버퍼와 렌더 상태는 부르는 쪽이 되살린다)
+	///
+	/// # 돌려줌
+	/// 흐린 칸의 텍스처. (영역 전체를 덮는다) 떠 오기나 흐리기에 실패하면 그 오류 글.
+	//==============================================================================
+	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64) -> Result<GlTexture, String> {
+		self.copy_backdrop(framebuffer, backdrop_rect)?;
+		let backdrop_target = self.ensure_backdrop_target(framebuffer)?;
+		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
+		let is_float_format = offscreen_format == OffscreenFormat::Rgba16Float || offscreen_format == OffscreenFormat::Rgba32Float;
+		// RGBA32F 칸은 웹에서 OES_texture_float_linear 가 있어야 쌍선형으로 읽는다. (데스크탑 GL 3.3 은 늘 읽는다)
+		#[cfg(not(target_arch = "wasm32"))]
+		let (is_float_target, is_source_filterable) = (is_float_format, true);
+		#[cfg(target_arch = "wasm32")]
+		let (is_float_target, is_source_filterable) = {
+			let supported_extensions = self.gl.supported_extensions();
+			(is_float_format && supported_extensions.contains("EXT_color_buffer_float"), offscreen_format != OffscreenFormat::Rgba32Float || supported_extensions.contains("OES_texture_float_linear"))
+		};
+		let source = BackdropBlurSource {
+			texture: backdrop_target.texture,
+			framebuffer: backdrop_target.framebuffer,
+			width: backdrop_target.width,
+			height: backdrop_target.height,
+		};
+		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
+		let resolution_scale = self.backdrop_blur_resolution_scale;
+		self.release_color_mask();
+		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable)?;
+		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
+		Ok(blurred_target.texture)
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 정점 하나 적기. (원본 writeBackdropBlurVertex, 위치는 지금 변환 좌표, 텍스처 좌표는 화면 자리를 흐린 칸에 맞춘 것)
+	///
+	/// # 돌려줌
+	/// 적은 뒤의 오프셋.
+	//==============================================================================
+	fn write_backdrop_blur_vertex(&mut self, offset: usize, position_x: f64, position_y: f64, backdrop_rect: BackdropRect) -> usize {
+		let transform_matrix = self.transform_matrix;
+		let device_x = transform_matrix.a * position_x + transform_matrix.c * position_y + transform_matrix.e;
+		let device_y = transform_matrix.b * position_x + transform_matrix.d * position_y + transform_matrix.f;
+		let region_bottom_y = (self.applied_viewport_height - backdrop_rect.y) as f64;
+		let vertex_values: [f32; 4] = [
+			position_x as f32,
+			position_y as f32,
+			((device_x - backdrop_rect.x as f64) / backdrop_rect.width as f64) as f32,
+			((region_bottom_y - device_y) / backdrop_rect.height as f64) as f32,
+		];
+		self.vertex_data[offset..offset + 4].copy_from_slice(&vertex_values);
+		offset + 4
+	}
+
+	//==============================================================================
 	/// 원 출력.
 	/// - set_fill_color()
 	///
@@ -7692,7 +7927,7 @@ impl Graphic {
 	/// 이름 붙은 GPU 범위 열기. (원본 Graphic.beginGpuScope, 프레임 프로파일러가 켜져 있을 때만 잰다, 꺼져 있으면 깃발 하나만 본다)
 	/// - 닫을 때까지 GPU 가 그린 시간을 그 이름으로 모은다. 범위 안에서 범위를 열어도 된다. (안 범위 시간은 바깥 범위 total 에도 든다)
 	/// - 열고 닫기는 짝이 맞아야 하고 프레임 안에서 닫는다. (프레임 끝에 열린 범위는 엔진이 닫는다)
-	/// - 엔진이 이름을 붙인 범위: frame(엔진 프레임 전체), shadowMap, localShadowMap, toonDrawQueue, postProcess, statistics(정보창).
+	/// - 엔진이 이름을 붙인 범위: frame(엔진 프레임 전체), shadowMap, localShadowMap, toonDrawQueue, postProcess, backdropBlur(UI 뒤 흐림), statistics(정보창).
 	///
 	/// # 인자
 	/// - `name`: 범위 이름.
@@ -7775,6 +8010,7 @@ impl Graphic {
 		self.particle_blend_shader_program = None;
 		self.backdrop_target_table.clear();
 		self.framebuffer_format_table.clear();
+		self.backdrop_blur_renderer = BackdropBlurRenderer::new();
 		self.layer_target = None;
 		self.opacity_layer_stack.clear();
 		self.opacity_layer_target_pool.clear();
@@ -8888,6 +9124,149 @@ mod tests {
 			// 그리는 사각형. (번진 꼴을 밀고 3 시그마 + 1 만큼 넓힌다, 원본 tests/core/boxshadow.test.mjs 와 같은 셈)
 			assert_eq!(drawn_rect_list[0], Some(Rect::create(-25.0, -19.0, 150.0, 110.0)), "흐림 16 의 그리는 사각형");
 			assert_eq!(drawn_rect_list[2], Some(Rect::create(-5.0, -5.0, 108.0, 63.0)), "흐림 없는 그리는 사각형");
+		}
+
+		/// UI 뒤 흐림 시험 바탕색. (원본 backdropblurchrome 과 같은 값)
+		const BACKDROP_BLUR_BACKGROUND_BYTES: [u8; 3] = [240, 240, 240];
+
+		/// UI 뒤 흐림 시험의 판 하나. (사각형 [왼쪽, 위, 폭, 높이], 모서리 반지름, 시그마, 덧칠 색 [빨강, 초록, 파랑, 알파] 또는 None)
+		struct BackdropBlurCase {
+			rect: [f64; 4],
+			round_size: f64,
+			sigma: f64,
+			overlay_color: Option<[f64; 4]>,
+		}
+
+		/// UI 뒤 흐림 시험 장면 그리기. (원본 backdropblurchrome 의 엔진 장면: 바탕, 줄무늬, 흐린 판 다섯, mode 는 "blur", "none", "zero", "fallback")
+		///
+		/// # 돌려줌
+		/// (위 줄부터의 RGBA 화소, 드로 콜 수)
+		fn render_backdrop_blur_scene(graphic: &mut Graphic, mode: &str) -> (Vec<u8>, u32) {
+			let mut pattern_list: Vec<([f64; 4], [u8; 3])> = Vec::new();
+			let mut stripe_x = 0;
+			while stripe_x < GRADIENT_WIDTH {
+				pattern_list.push(([stripe_x as f64, 0.0, 8.0, GRADIENT_HEIGHT as f64], [40, 90, 200]));
+				stripe_x += 16;
+			}
+			let mut band_y = 10;
+			while band_y < GRADIENT_HEIGHT {
+				pattern_list.push(([0.0, band_y as f64, GRADIENT_WIDTH as f64, 10.0], [230, 60, 40]));
+				band_y += 36;
+			}
+			pattern_list.push(([60.0, 60.0, 30.0, 30.0], [20, 160, 60]));
+			pattern_list.push(([228.0, 132.0, 24.0, 40.0], [250, 210, 30]));
+			let case_list = [
+				BackdropBlurCase { rect: [12.0, 14.0, 80.0, 56.0], round_size: 0.0, sigma: 2.0, overlay_color: None },
+				BackdropBlurCase { rect: [110.0, 14.0, 90.0, 56.0], round_size: 12.0, sigma: 6.0, overlay_color: None },
+				BackdropBlurCase { rect: [218.0, 14.0, 90.0, 70.0], round_size: 20.0, sigma: 12.0, overlay_color: Some([255.0, 255.0, 255.0, 0.3]) },
+				BackdropBlurCase { rect: [20.0, 100.0, 130.0, 84.0], round_size: 16.0, sigma: 24.0, overlay_color: None },
+				BackdropBlurCase { rect: [170.0, 104.0, 136.0, 80.0], round_size: 0.0, sigma: 40.0, overlay_color: None },
+			];
+
+			graphic.begin_frame_statistics();
+			graphic.set_backdrop_blur_enabled(mode != "fallback");
+			let mut background_transform = NodeTransform::default();
+			background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+			let [background_red, background_green, background_blue] = BACKDROP_BLUR_BACKGROUND_BYTES;
+			let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+			graphic.draw_component(&mut background_paint, &background_transform);
+			for (pattern_rect, pattern_color) in pattern_list.iter() {
+				let mut transform = NodeTransform::default();
+				transform.set_content_size(Vector2::create(pattern_rect[2], pattern_rect[3]));
+				let mut paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(pattern_color[0], pattern_color[1], pattern_color[2], 255));
+				graphic.push_state();
+				graphic.translate(pattern_rect[0], pattern_rect[1]);
+				graphic.draw_component(&mut paint, &transform);
+				graphic.pop_state();
+			}
+			if mode != "none" {
+				for backdrop_blur_case in case_list.iter() {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(backdrop_blur_case.rect[2], backdrop_blur_case.rect[3]));
+					let mut backdrop_blur = crate::core::component::backdropblur::BackdropBlur::new();
+					backdrop_blur.set_blur_sigma(if mode == "zero" { 0.0 } else { backdrop_blur_case.sigma });
+					backdrop_blur.set_round_size(backdrop_blur_case.round_size);
+					backdrop_blur.set_fallback_color("rgba(255, 255, 255, 0.5)");
+					graphic.push_state();
+					graphic.translate(backdrop_blur_case.rect[0], backdrop_blur_case.rect[1]);
+					graphic.draw_component(&mut backdrop_blur, &transform);
+					if let Some(overlay_color) = backdrop_blur_case.overlay_color {
+						if mode != "zero" {
+							let mut paint = crate::core::component::paint::Paint::create_with_color(Color::create(overlay_color[0] / 255.0, overlay_color[1] / 255.0, overlay_color[2] / 255.0, overlay_color[3]));
+							paint.set_round_size(backdrop_blur_case.round_size);
+							graphic.draw_component(&mut paint, &transform);
+						}
+					}
+					graphic.pop_state();
+				}
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			graphic.begin_frame_statistics();
+			let draw_call_count = graphic.get_last_frame_draw_call_count();
+			(pixel_list, draw_call_count)
+		}
+
+		/// BackdropBlur 가 원본 backdropblurchrome 과 같은 장면을 그리는지. (원본은 크롬 CSS backdrop-filter 와 견준다, 여기서는 판 밖이 판 없는 장면과 바이트까지 같고,
+		/// 시그마 0 은 아무것도 깔지 않고, 흐림을 끄면 대신 칠할 색을 칠하고, 쓰지 않은 칸은 두 프레임 뒤 지워지는지 본다)
+		/// - SCREEN_DUMP_PATH 를 주면 흐린 장면 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn backdrop_blur_draws_same_scene() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let (none_pixel_list, none_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "none");
+			let (blur_pixel_list, blur_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "blur");
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &blur_pixel_list).unwrap();
+			}
+			let (zero_pixel_list, zero_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "zero");
+			let (fallback_pixel_list, _) = render_backdrop_blur_scene(&mut graphic, "fallback");
+			let read_pixel_bytes = |pixel_list: &Vec<u8>, pixel_x: i32, pixel_y: i32| -> [u8; 3] {
+				let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+				[pixel_list[pixel_offset], pixel_list[pixel_offset + 1], pixel_list[pixel_offset + 2]]
+			};
+			// 판 밖 화소는 판 없는 장면과 바이트까지 같다. (판 테두리에서 2 화소 밖까지 건너뛴다)
+			let is_near_case = |pixel_x: i32, pixel_y: i32| -> bool {
+				let case_rect_list = [[12, 14, 80, 56], [110, 14, 90, 56], [218, 14, 90, 70], [20, 100, 130, 84], [170, 104, 136, 80]];
+				case_rect_list.iter().any(|case_rect| pixel_x >= case_rect[0] - 2 && pixel_x < case_rect[0] + case_rect[2] + 2 && pixel_y >= case_rect[1] - 2 && pixel_y < case_rect[1] + case_rect[3] + 2)
+			};
+			let mut outside_pixel_count = 0;
+			for pixel_y in 0..GRADIENT_HEIGHT {
+				for pixel_x in 0..GRADIENT_WIDTH {
+					if is_near_case(pixel_x, pixel_y) {
+						continue;
+					}
+					outside_pixel_count += 1;
+					assert_eq!(read_pixel_bytes(&blur_pixel_list, pixel_x, pixel_y), read_pixel_bytes(&none_pixel_list, pixel_x, pixel_y), "판 밖 ({}, {})", pixel_x, pixel_y);
+				}
+			}
+			assert!(outside_pixel_count > 20000, "판 밖 화소 수 {}", outside_pixel_count);
+			// 흐린 판 안은 판 없는 장면과 다르다. (줄무늬가 섞인다)
+			assert_ne!(read_pixel_bytes(&blur_pixel_list, 52, 42), read_pixel_bytes(&none_pixel_list, 52, 42), "시그마 2 판 가운데");
+			assert_ne!(read_pixel_bytes(&blur_pixel_list, 238, 144), read_pixel_bytes(&none_pixel_list, 238, 144), "시그마 40 판 가운데");
+			// 시그마 0 은 아무것도 깔지 않는다. (화소와 드로 콜이 판 없는 장면과 같다)
+			assert!(zero_pixel_list == none_pixel_list, "시그마 0 은 판 없는 장면과 같다");
+			assert_eq!(zero_draw_call_count, none_draw_call_count, "시그마 0 드로 콜");
+			assert!(blur_draw_call_count > none_draw_call_count, "흐림은 패스만큼 드로 콜이 는다 ({} > {})", blur_draw_call_count, none_draw_call_count);
+			// 흐림을 끄면 대신 칠할 색(흰색 알파 0.5)을 칠한다. (바탕 240 은 240 x 0.5 + 127.5)
+			let fallback_pixel = read_pixel_bytes(&fallback_pixel_list, 85, 142);
+			let none_pixel = read_pixel_bytes(&none_pixel_list, 85, 142);
+			for channel_index in 0..3 {
+				let expected_value = none_pixel[channel_index] as f64 * 0.5 + 127.5;
+				assert!((fallback_pixel[channel_index] as f64 - expected_value).abs() <= 1.0, "대신 칠할 색 {:?} {:?}", fallback_pixel, none_pixel);
+			}
+			// 쓰지 않은 칸은 두 프레임 뒤 지워진다.
+			assert!(graphic.backdrop_blur_renderer.get_target_count() > 0, "흐린 칸이 남아 있다");
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			assert_eq!(graphic.backdrop_blur_renderer.get_target_count(), 0, "쓰지 않은 칸 지움");
 		}
 
 		/// 기하 캐시 시험의 칸 하나. (둥근 칸, 배경, 글)

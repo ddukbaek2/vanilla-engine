@@ -6,6 +6,8 @@ pub mod asset;
 pub mod audiobus;
 pub mod audiomanager;
 pub mod audioplayer;
+// UI 뒤 흐림 그리개. (Graphic::draw_backdrop_blur 가 쓴다)
+pub(crate) mod backdropblurrenderer;
 pub mod colorglyph;
 // 색 공간. (3D 빛 셈의 감마와 선형)
 pub mod colorspace;
