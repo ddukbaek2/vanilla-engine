@@ -1,6 +1,9 @@
 //==============================================================================
 //! 툰 빛 묶음. (vanilla.js graphics3d/toon/toonlightset.js 의 ToonLightSet)
 //! - ToonRenderer 가 몸을 칠할 빛과 툰 빛 반응을 한 덩어리로 든다. 렌더러는 기본 묶음 하나를 들고, set_light 같은 렌더러의 빛 설정은 그 묶음을 고친다.
+//! - 장면 빛(해, 바탕빛, 채움 빛, 점광과 스포트라이트, 점광 수의 한도)은 LightEnvironment 가, 툰 빛 반응(그늘 램프, 램프 텍스처, 하이라이트, 림, 그늘 쪽 림, 빛 색 쓰기, 빛 세기 막기, 빛 꼴)은 ToonLightResponse 가 쥔다.
+//!   이 묶음은 둘을 하나씩 쥐는 겉이고 아래 함수는 그 둘에 그대로 넘긴다. get_light_environment_mut, get_light_response_mut 로 둘을 꺼내 바로 고쳐도 된다. 툰 렌더러는 둘을 꺼내 읽는다.
+//!   판 번호는 둘의 판 번호를 더한 것이라 어느 쪽을 고쳐도 오른다. 점광 꼴(ToonPointLight)은 lightenvironment, 빛 반응의 값 꼴(ToonShade 같은)은 toonlightresponse 에 있고 여기서도 그대로 내보낸다.
 //!   그리기마다 ToonDrawOptions 의 light_set 으로 다른 묶음을 줄 수 있다. (재질마다 그늘 색이 다를 때)
 //! - 해(주광): 방향(sun_direction)은 빛이 나아가는 쪽이다. 면에서 해 쪽을 가리키는 방향의 반대다. (위에서 내리쬐면 [0, -1, 0]) 그림자를 받는다.
 //! - 바탕빛: 하늘색과 땅색을 노멀의 위아래(N.y x 0.5 + 0.5)로 섞는다. (반구 빛)
@@ -44,285 +47,22 @@
 //! assert_eq!(light_set.get_point_light_count(), 1);
 //! ```
 //==============================================================================
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::core::graphic::GlTexture;
 use crate::core::qualitysettings::QualityItem;
-use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ShadowAtlasLightSource};
+use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::shadowmap::ShadowAtlasLightSource;
+use crate::graphics3d::toon::toonlightresponse::ToonLightResponse;
 
-/// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기)
-pub const TOON_MAXIMUM_POINT_LIGHTS: usize = 8;
+pub use crate::graphics3d::lightenvironment::ToonPointLight;
+pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightModel, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
 
-/// 그늘 램프 칸 수의 상한. (셰이더의 유니폼 배열 크기)
-pub const TOON_MAXIMUM_BAND_STEPS: usize = 8;
+/// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 장면 빛의 상한과 같다)
+pub const TOON_MAXIMUM_POINT_LIGHTS: usize = LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS;
 
 /// 빛 묶음마다 다른 번호를 주는 셈. (0 은 쓰지 않는다)
 static NEXT_LIGHT_SET_ID: AtomicU32 = AtomicU32::new(1);
-
-//==============================================================================
-/// 점광이나 스포트라이트 하나. (원본 setPointLights 의 객체 하나)
-///
-/// # 예제
-/// 아래를 비추는 스포트라이트 하나
-/// ```rust
-/// use vanilla::{ToonLightSet, ToonPointLight};
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_point_lights(&[ToonPointLight { position: [0.0, 4.0, 0.0], color: [1.0, 0.9, 0.7], intensity: 4.0, range: 8.0, direction: Some([0.0, -1.0, 0.0]), inner_cone_angle: 0.25, outer_cone_angle: 0.5, ..ToonPointLight::default() }]);
-/// assert_eq!(light_set.get_point_lights()[0].direction, Some([0.0, -1.0, 0.0]));
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToonPointLight {
-	/// 월드 자리.
-	pub position: [f64; 3],
-	/// 선형 색.
-	pub color: [f64; 3],
-	/// 색에 곱할 세기.
-	pub intensity: f64,
-	/// 창의 범위. (0 이면 끝없음)
-	pub range: f64,
-	/// 거리 감쇠 지수. (0 이면 거리 감쇠 없음)
-	pub decay: f64,
-	/// 창 꼴 지수.
-	pub range_exponent: f64,
-	/// 감싸기 몫. (0 이면 램버트)
-	pub wrap: f64,
-	/// 빛이 나아가는 쪽. (Some 이면 스포트라이트)
-	pub direction: Option<[f64; 3]>,
-	/// 스포트라이트 안쪽 원뿔 반각. (라디안, 여기까지 다 밝다)
-	pub inner_cone_angle: f64,
-	/// 스포트라이트 바깥 원뿔 반각. (라디안, 여기서 0 이 된다)
-	pub outer_cone_angle: f64,
-	/// 그림자를 드리울지. (ShadowAtlas 가 칸을 준다)
-	pub casts_shadow: bool,
-	/// 그림자의 가까운 거리. (None 이면 0.05 와 range x 0.05 가운데 작은 쪽, 하한은 0.001 과 range x 0.01 가운데 작은 쪽, range 0 은 30 으로 셈, 먼 거리는 range)
-	pub shadow_near: Option<f64>,
-}
-
-impl Default for ToonPointLight {
-	//==============================================================================
-	/// 기본값. (원본의 기본 꼴과 같다)
-	//==============================================================================
-	fn default() -> Self {
-		ToonPointLight { position: [0.0; 3], color: [1.0; 3], intensity: 1.0, range: 0.0, decay: 2.0, range_exponent: 4.0, wrap: 0.0, direction: None, inner_cone_angle: 0.0, outer_cone_angle: std::f64::consts::FRAC_PI_4, casts_shadow: false, shadow_near: None }
-	}
-}
-
-//==============================================================================
-/// 색마다 빛 색을 곱할지. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 true)
-/// - 바탕, 그늘, 하이라이트는 끄면 빛의 휘도(회색)를 받고, 나머지는 끄면 빛을 받지 않는다.
-///
-/// # 예제
-/// 그늘과 바깥선은 빛 색에 물들지 않게
-/// ```rust
-/// use vanilla::{ToonLightColorUsage, ToonLightSet};
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_light_color_usage(ToonLightColorUsage { shade: false, outline: false, ..ToonLightColorUsage::default() });
-/// assert!(light_set.get_light_color_usage().base);
-/// assert!(!light_set.get_light_color_usage().shade);
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ToonLightColorUsage {
-	/// 바탕.
-	pub base: bool,
-	/// 그늘.
-	pub shade: bool,
-	/// 하이라이트.
-	pub highlight: bool,
-	/// 림.
-	pub rim: bool,
-	/// 그늘 쪽 림.
-	pub shade_rim: bool,
-	/// 매트캡.
-	pub matcap: bool,
-	/// 천사 고리.
-	pub angel_ring: bool,
-	/// 껍데기 바깥선.
-	pub outline: bool,
-}
-
-impl Default for ToonLightColorUsage {
-	//==============================================================================
-	/// 기본값. (모두 켬)
-	//==============================================================================
-	fn default() -> Self {
-		ToonLightColorUsage { base: true, shade: true, highlight: true, rim: true, shade_rim: true, matcap: true, angel_ring: true, outline: true }
-	}
-}
-
-//==============================================================================
-/// 그늘 쪽 림 빛. (선형 색과 거듭제곱, 거듭제곱이 0 이하면 없음)
-///
-/// # 예제
-/// 그늘 쪽에 푸른 테
-/// ```rust
-/// use vanilla::ToonLightSet;
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_rim_light([0.8, 0.75, 0.6], 3.0, 0.1, 1.0);
-/// light_set.set_shade_rim_light([0.2, 0.3, 0.6], 2.5);
-/// assert_eq!(light_set.get_shade_rim_light().power, 2.5);
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToonShadeRimLight {
-	/// 더할 선형 색. ([r, g, b])
-	pub color: [f64; 3],
-	/// 거듭제곱. (0 이하면 없음)
-	pub power: f64,
-}
-
-//==============================================================================
-/// 빛 꼴. (is_energy_normalized 바탕색 x 빛을 π 로 나눌지)
-///
-/// # 예제
-/// 빛 세기를 조도로 주는 빛 꼴
-/// ```rust
-/// use vanilla::{ToonLightModel, ToonLightSet};
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_light_model(ToonLightModel { is_energy_normalized: true });
-/// assert!(light_set.get_light_model().is_energy_normalized);
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ToonLightModel {
-	/// 바탕색 x 빛을 π 로 나눌지. (하이라이트에는 (exponent + 8) / 8π 를 곱한다, 기본 false)
-	pub is_energy_normalized: bool,
-}
-
-//==============================================================================
-/// 그늘 셋. (유니티 툰 셰이더의 바탕, 1 차 그늘, 2 차 그늘과 그 경계의 Step, Feather, second_step 이 0 이하면 2 차 그늘 없음)
-///
-/// # 예제
-/// 따뜻한 1 차 그늘과 짙은 2 차 그늘
-/// ```rust
-/// use vanilla::{ToonLightSet, ToonShade};
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_shade(ToonShade { step: 0.5, feather: 0.03, color: [0.8, 0.62, 0.6], second_step: 0.2, second_feather: 0.03, second_color: [0.5, 0.36, 0.42], is_half_lambert: true });
-/// assert_eq!(light_set.get_shade_ramp().positions, vec![0.0, 0.2, 0.5]);
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToonShade {
-	/// 바탕과 1 차 그늘의 경계. (빛을 받는 몫 x 의 자리, 반 램버트면 0.5 가 해와 직각인 면)
-	pub step: f64,
-	/// 바탕과 1 차 그늘 경계의 부드러움.
-	pub feather: f64,
-	/// 1 차 그늘 색. (바탕색과 빛에 곱하는 선형 배)
-	pub color: [f64; 3],
-	/// 1 차와 2 차 그늘의 경계. (0 이하면 2 차 그늘 없음)
-	pub second_step: f64,
-	/// 1 차와 2 차 그늘 경계의 부드러움.
-	pub second_feather: f64,
-	/// 2 차 그늘 색.
-	pub second_color: [f64; 3],
-	/// x 를 반 램버트로 셀지.
-	pub is_half_lambert: bool,
-}
-
-impl Default for ToonShade {
-	//==============================================================================
-	/// 기본값. (원본의 기본 꼴과 같다)
-	//==============================================================================
-	fn default() -> Self {
-		ToonShade { step: 0.5, feather: 0.02, color: [0.5, 0.48, 0.66], second_step: 0.0, second_feather: 0.02, second_color: [0.32, 0.3, 0.48], is_half_lambert: true }
-	}
-}
-
-//==============================================================================
-/// 그늘 램프. (칸마다 자리, 선형 색, 부드러움, 칸이 비면 부드러운 램버트, 첫 칸의 자리와 부드러움은 쓰지 않는다)
-///
-/// # 예제
-/// 세 칸 램프를 바로 주기
-/// ```rust
-/// use vanilla::ToonLightSet;
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_shade_ramp(&[0.0, 0.4, 0.62], &[[0.3, 0.3, 0.45], [0.62, 0.6, 0.75], [1.0, 1.0, 1.0]], &[0.0, 0.05, 0.02], true);
-/// let shade_ramp = light_set.get_shade_ramp();
-/// assert_eq!(shade_ramp.positions, vec![0.0, 0.4, 0.62]);
-/// assert!(shade_ramp.is_half_lambert);
-/// ```
-//==============================================================================
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ToonShadeRamp {
-	/// 칸마다의 자리. (빛을 받는 몫 x, 오름차순)
-	pub positions: Vec<f64>,
-	/// 칸마다의 선형 [r, g, b] 배.
-	pub colors: Vec<[f64; 3]>,
-	/// 칸마다의 부드러움. (그 칸으로 넘어가는 너비)
-	pub feathers: Vec<f64>,
-	/// x 를 dot x 0.5 + 0.5 로 셀지. (아니면 max(dot, 0))
-	pub is_half_lambert: bool,
-}
-
-//==============================================================================
-/// 림 빛. (선형 색, 거듭제곱, 부드러움 0 ~ 1, 해를 받는 쪽에만 둘 몫 0 ~ 1)
-///
-/// # 예제
-/// 해 쪽에만 서는 단단한 테
-/// ```rust
-/// use vanilla::ToonLightSet;
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_rim_light([0.6, 0.65, 0.8], 2.5, 0.0, 1.0);
-/// let rim_light = light_set.get_rim_light();
-/// assert_eq!((rim_light.feather, rim_light.light_mask), (0.0, 1.0));
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToonRimLight {
-	/// 더할 선형 색. ([r, g, b])
-	pub color: [f64; 3],
-	/// 거듭제곱. (클수록 테가 가늘다, 0 이면 없음)
-	pub power: f64,
-	/// 0 이면 단단한 테, 1 이면 부드러운 테.
-	pub feather: f64,
-	/// 1 이면 해를 받는 쪽에만 테를 둔다. (0 ~ 1)
-	pub light_mask: f64,
-}
-
-//==============================================================================
-/// 하이라이트. (세기, 블린 퐁 지수, 부드러움 0 ~ 1, 선형 색)
-///
-/// # 예제
-/// 부드러운 하이라이트
-/// ```rust
-/// use vanilla::ToonLightSet;
-///
-/// let mut light_set = ToonLightSet::new();
-/// light_set.set_specular(0.4, 32.0, 1.0, [1.0, 0.95, 0.9]);
-/// assert_eq!(light_set.get_specular().exponent, 32.0);
-/// ```
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToonSpecular {
-	/// 세기. (0 이면 없음)
-	pub strength: f64,
-	/// 블린 퐁 지수. (클수록 작은 점, 1 밑으로 내리지 않는다)
-	pub exponent: f64,
-	/// 부드러움. (0 이면 단단한 툰 점, 1 이면 부드러운 블린 퐁)
-	pub feather: f64,
-	/// 선형 [r, g, b].
-	pub color: [f64; 3],
-}
-
-//==============================================================================
-/// 3 수 벡터 길이를 1 로. (길이 0 이면 아래쪽)
-//==============================================================================
-fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
-	let length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
-	if length <= 0.0 {
-		return [0.0, -1.0, 0.0];
-	}
-	[direction[0] / length, direction[1] / length, direction[2] / length]
-}
 
 //==============================================================================
 /// 툰 빛 묶음. (머리말 참고)
@@ -349,30 +89,10 @@ fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
 #[derive(Debug)]
 pub struct ToonLightSet {
 	id: u32,
-	/// 고친 판. (품질 따름이 &self 로 한도를 바꿀 때도 올라 Cell)
-	version: Cell<u64>,
-	sun_direction: [f64; 3],
-	sun_color: [f64; 3],
-	sky_color: [f64; 3],
-	ground_color: [f64; 3],
-	fill_direction: [f64; 3],
-	fill_color: [f64; 3],
-	rim_light: ToonRimLight,
-	shade_rim_light: ToonShadeRimLight,
-	light_color_usage: ToonLightColorUsage,
-	/// 빛마다 받은 몫을 1 로 막는지.
-	is_light_intensity_limited: bool,
-	specular: ToonSpecular,
-	point_light_list: Vec<ToonPointLight>,
-	/// 셰이더에 넣을 점광 수의 한도. (품질 항목 PointLightLimit 을 따르면 그리기 입구에서 &self 로 바뀌어 Cell)
-	point_light_limit: Cell<usize>,
-	shade_ramp: ToonShadeRamp,
-	ramp_texture: Option<GlTexture>,
-	light_model: ToonLightModel,
-	/// 점광 수의 한도가 품질 항목 PointLightLimit 을 따르는지. (처음 따름, set_point_light_limit 을 부르면 끈다)
-	is_point_light_limit_quality_following: Cell<bool>,
-	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
-	applied_quality_change_serial: Cell<Option<u64>>,
+	/// 장면 빛.
+	light_environment: LightEnvironment,
+	/// 툰 빛 반응.
+	light_response: ToonLightResponse,
 }
 
 impl Default for ToonLightSet {
@@ -392,28 +112,7 @@ impl Clone for ToonLightSet {
 	/// 복제. (값은 같고 번호는 새로)
 	//==============================================================================
 	fn clone(&self) -> Self {
-		ToonLightSet {
-			id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed),
-			version: self.version.clone(),
-			sun_direction: self.sun_direction,
-			sun_color: self.sun_color,
-			sky_color: self.sky_color,
-			ground_color: self.ground_color,
-			fill_direction: self.fill_direction,
-			fill_color: self.fill_color,
-			rim_light: self.rim_light,
-			shade_rim_light: self.shade_rim_light,
-			light_color_usage: self.light_color_usage,
-			is_light_intensity_limited: self.is_light_intensity_limited,
-			specular: self.specular,
-			point_light_list: self.point_light_list.clone(),
-			point_light_limit: self.point_light_limit.clone(),
-			shade_ramp: self.shade_ramp.clone(),
-			ramp_texture: self.ramp_texture,
-			light_model: self.light_model,
-			is_point_light_limit_quality_following: self.is_point_light_limit_quality_following.clone(),
-			applied_quality_change_serial: self.applied_quality_change_serial.clone(),
-		}
+		ToonLightSet { id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed), light_environment: self.light_environment.clone(), light_response: self.light_response.clone() }
 	}
 }
 
@@ -425,37 +124,7 @@ impl ToonLightSet {
 	/// 새 빛 묶음. (번호는 묶음마다 다르다)
 	//==============================================================================
 	pub fn new() -> ToonLightSet {
-		let mut light_set = ToonLightSet {
-			id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed),
-			version: Cell::new(0),
-			sun_direction: [-0.4, -1.0, -0.3],
-			sun_color: [0.84, 0.8, 0.74],
-			sky_color: [0.3, 0.33, 0.42],
-			ground_color: [0.17, 0.16, 0.15],
-			fill_direction: [0.0, -1.0, 0.0],
-			fill_color: [0.0; 3],
-			rim_light: ToonRimLight { color: [0.0; 3], power: 0.0, feather: 1.0, light_mask: 0.0 },
-			shade_rim_light: ToonShadeRimLight { color: [0.0; 3], power: 0.0 },
-			light_color_usage: ToonLightColorUsage::default(),
-			is_light_intensity_limited: true,
-			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
-			point_light_list: Vec::new(),
-			point_light_limit: Cell::new(TOON_MAXIMUM_POINT_LIGHTS),
-			shade_ramp: ToonShadeRamp::default(),
-			ramp_texture: None,
-			light_model: ToonLightModel::default(),
-			is_point_light_limit_quality_following: Cell::new(true),
-			applied_quality_change_serial: Cell::new(None),
-		};
-		light_set.set_shade(ToonShade::default());
-		light_set
-	}
-
-	//==============================================================================
-	/// 고친 판 올리기.
-	//==============================================================================
-	fn mark_changed(&self) {
-		self.version.set(self.version.get() + 1);
+		ToonLightSet { id: NEXT_LIGHT_SET_ID.fetch_add(1, Ordering::Relaxed), light_environment: LightEnvironment::new(), light_response: ToonLightResponse::new() }
 	}
 
 	//==============================================================================
@@ -469,13 +138,65 @@ impl ToonLightSet {
 	}
 
 	//==============================================================================
-	/// 판 번호 반환. (고칠 때마다 오른다)
+	/// 판 번호 반환. (고칠 때마다 오른다, 장면 빛과 툰 빛 반응의 판 번호를 더한 것)
 	///
 	/// # 돌려줌
 	/// 판 번호.
 	//==============================================================================
 	pub fn get_version(&self) -> u64 {
-		self.version.get()
+		self.light_environment.get_version() + self.light_response.get_version()
+	}
+
+	//==============================================================================
+	/// 장면 빛 반환. (해, 바탕빛, 채움 빛, 점광)
+	///
+	/// # 돌려줌
+	/// 이 묶음이 쥔 장면 빛.
+	//==============================================================================
+	pub fn get_light_environment(&self) -> &LightEnvironment {
+		&self.light_environment
+	}
+
+	//==============================================================================
+	/// 고칠 장면 빛 반환. (고치면 이 묶음의 판 번호도 오른다)
+	///
+	/// # 돌려줌
+	/// 이 묶음이 쥔 장면 빛.
+	///
+	/// # 예제
+	/// 빛 묶음의 장면 빛을 바로 고치기
+	/// ```rust
+	/// use vanilla::ToonLightSet;
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// let first_version = light_set.get_version();
+	/// light_set.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
+	/// assert!(light_set.get_version() > first_version);
+	/// assert_eq!(light_set.get_fill_light().1[2], 0.18);
+	/// ```
+	//==============================================================================
+	pub fn get_light_environment_mut(&mut self) -> &mut LightEnvironment {
+		&mut self.light_environment
+	}
+
+	//==============================================================================
+	/// 툰 빛 반응 반환. (그늘 램프, 하이라이트, 림, 빛 색 쓰기, 빛 세기 막기, 빛 꼴)
+	///
+	/// # 돌려줌
+	/// 이 묶음이 쥔 툰 빛 반응.
+	//==============================================================================
+	pub fn get_light_response(&self) -> &ToonLightResponse {
+		&self.light_response
+	}
+
+	//==============================================================================
+	/// 고칠 툰 빛 반응 반환. (고치면 이 묶음의 판 번호도 오른다)
+	///
+	/// # 돌려줌
+	/// 이 묶음이 쥔 툰 빛 반응.
+	//==============================================================================
+	pub fn get_light_response_mut(&mut self) -> &mut ToonLightResponse {
+		&mut self.light_response
 	}
 
 	//==============================================================================
@@ -488,11 +209,7 @@ impl ToonLightSet {
 	/// - `ground_color`: 아래를 보는 면의 바탕빛. [r, g, b]
 	//==============================================================================
 	pub fn set_light(&mut self, sun_direction: [f64; 3], sun_color: [f64; 3], sky_color: [f64; 3], ground_color: [f64; 3]) {
-		self.sun_direction = sun_direction;
-		self.sun_color = sun_color;
-		self.sky_color = sky_color;
-		self.ground_color = ground_color;
-		self.mark_changed();
+		self.light_environment.set_light(sun_direction, sun_color, sky_color, ground_color);
 	}
 
 	//==============================================================================
@@ -502,8 +219,7 @@ impl ToonLightSet {
 	/// - `sun_direction`: [x, y, z]
 	//==============================================================================
 	pub fn set_sun_direction(&mut self, sun_direction: [f64; 3]) {
-		self.sun_direction = sun_direction;
-		self.mark_changed();
+		self.light_environment.set_sun_direction(sun_direction);
 	}
 
 	//==============================================================================
@@ -513,7 +229,7 @@ impl ToonLightSet {
 	/// [x, y, z]
 	//==============================================================================
 	pub fn get_sun_direction(&self) -> [f64; 3] {
-		self.sun_direction
+		self.light_environment.get_sun_direction()
 	}
 
 	//==============================================================================
@@ -523,7 +239,7 @@ impl ToonLightSet {
 	/// 선형 [r, g, b].
 	//==============================================================================
 	pub fn get_sun_color(&self) -> [f64; 3] {
-		self.sun_color
+		self.light_environment.get_sun_color()
 	}
 
 	//==============================================================================
@@ -533,7 +249,7 @@ impl ToonLightSet {
 	/// 선형 [r, g, b].
 	//==============================================================================
 	pub fn get_sky_color(&self) -> [f64; 3] {
-		self.sky_color
+		self.light_environment.get_sky_color()
 	}
 
 	//==============================================================================
@@ -543,7 +259,7 @@ impl ToonLightSet {
 	/// 선형 [r, g, b].
 	//==============================================================================
 	pub fn get_ground_color(&self) -> [f64; 3] {
-		self.ground_color
+		self.light_environment.get_ground_color()
 	}
 
 	//==============================================================================
@@ -554,9 +270,7 @@ impl ToonLightSet {
 	/// - `fill_color`: 선형 [r, g, b].
 	//==============================================================================
 	pub fn set_fill_light(&mut self, fill_direction: [f64; 3], fill_color: [f64; 3]) {
-		self.fill_direction = normalize_direction(fill_direction);
-		self.fill_color = fill_color;
-		self.mark_changed();
+		self.light_environment.set_fill_light(fill_direction, fill_color);
 	}
 
 	//==============================================================================
@@ -566,7 +280,7 @@ impl ToonLightSet {
 	/// (방향, 색). (방향은 길이 1)
 	//==============================================================================
 	pub fn get_fill_light(&self) -> ([f64; 3], [f64; 3]) {
-		(self.fill_direction, self.fill_color)
+		self.light_environment.get_fill_light()
 	}
 
 	//==============================================================================
@@ -579,8 +293,7 @@ impl ToonLightSet {
 	/// - `rim_light_mask`: 1 이면 해를 받는 쪽에만 테를 둔다. (원본 기본 0)
 	//==============================================================================
 	pub fn set_rim_light(&mut self, rim_color: [f64; 3], rim_power: f64, rim_feather: f64, rim_light_mask: f64) {
-		self.rim_light = ToonRimLight { color: rim_color, power: rim_power.max(0.0), feather: rim_feather.clamp(0.0, 1.0), light_mask: rim_light_mask.clamp(0.0, 1.0) };
-		self.mark_changed();
+		self.light_response.set_rim_light(rim_color, rim_power, rim_feather, rim_light_mask);
 	}
 
 	//==============================================================================
@@ -590,7 +303,7 @@ impl ToonLightSet {
 	/// 림 빛. (색, 거듭제곱, 부드러움, 해를 받는 쪽에만 둘 몫)
 	//==============================================================================
 	pub fn get_rim_light(&self) -> ToonRimLight {
-		self.rim_light
+		self.light_response.get_rim_light()
 	}
 
 	//==============================================================================
@@ -601,8 +314,7 @@ impl ToonLightSet {
 	/// - `shade_rim_power`: 거듭제곱. (0 이면 없음)
 	//==============================================================================
 	pub fn set_shade_rim_light(&mut self, shade_rim_color: [f64; 3], shade_rim_power: f64) {
-		self.shade_rim_light = ToonShadeRimLight { color: shade_rim_color, power: shade_rim_power.max(0.0) };
-		self.mark_changed();
+		self.light_response.set_shade_rim_light(shade_rim_color, shade_rim_power);
 	}
 
 	//==============================================================================
@@ -612,7 +324,7 @@ impl ToonLightSet {
 	/// 그늘 쪽 림 빛. (색, 거듭제곱)
 	//==============================================================================
 	pub fn get_shade_rim_light(&self) -> ToonShadeRimLight {
-		self.shade_rim_light
+		self.light_response.get_shade_rim_light()
 	}
 
 	//==============================================================================
@@ -622,8 +334,7 @@ impl ToonLightSet {
 	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선)
 	//==============================================================================
 	pub fn set_light_color_usage(&mut self, light_color_usage: ToonLightColorUsage) {
-		self.light_color_usage = light_color_usage;
-		self.mark_changed();
+		self.light_response.set_light_color_usage(light_color_usage);
 	}
 
 	//==============================================================================
@@ -633,7 +344,7 @@ impl ToonLightSet {
 	/// 색마다 빛 색을 곱할지의 참 거짓.
 	//==============================================================================
 	pub fn get_light_color_usage(&self) -> ToonLightColorUsage {
-		self.light_color_usage
+		self.light_response.get_light_color_usage()
 	}
 
 	//==============================================================================
@@ -647,8 +358,7 @@ impl ToonLightSet {
 	/// - `is_limited`: true 면 막는다.
 	//==============================================================================
 	pub fn set_light_intensity_limited(&mut self, is_limited: bool) {
-		self.is_light_intensity_limited = is_limited;
-		self.mark_changed();
+		self.light_response.set_light_intensity_limited(is_limited);
 	}
 
 	//==============================================================================
@@ -658,7 +368,7 @@ impl ToonLightSet {
 	/// 막으면 true.
 	//==============================================================================
 	pub fn is_light_intensity_limited(&self) -> bool {
-		self.is_light_intensity_limited
+		self.light_response.is_light_intensity_limited()
 	}
 
 	//==============================================================================
@@ -671,8 +381,7 @@ impl ToonLightSet {
 	/// - `specular_color`: 선형 [r, g, b]. (원본 기본 흰색)
 	//==============================================================================
 	pub fn set_specular(&mut self, specular_strength: f64, specular_exponent: f64, specular_feather: f64, specular_color: [f64; 3]) {
-		self.specular = ToonSpecular { strength: specular_strength.max(0.0), exponent: specular_exponent.max(1.0), feather: specular_feather.clamp(0.0, 1.0), color: specular_color };
-		self.mark_changed();
+		self.light_response.set_specular(specular_strength, specular_exponent, specular_feather, specular_color);
 	}
 
 	//==============================================================================
@@ -682,7 +391,7 @@ impl ToonLightSet {
 	/// 하이라이트. (세기, 지수, 부드러움, 색)
 	//==============================================================================
 	pub fn get_specular(&self) -> ToonSpecular {
-		self.specular
+		self.light_response.get_specular()
 	}
 
 	//==============================================================================
@@ -692,22 +401,7 @@ impl ToonLightSet {
 	/// - `point_light_list`: 점광과 스포트라이트의 목록. (direction 이 Some 이면 스포트라이트)
 	//==============================================================================
 	pub fn set_point_lights(&mut self, point_light_list: &[ToonPointLight]) {
-		self.point_light_list = point_light_list
-			.iter()
-			.take(TOON_MAXIMUM_POINT_LIGHTS)
-			.map(|point_light| ToonPointLight {
-				range: point_light.range.max(0.0),
-				decay: point_light.decay.max(0.0),
-				range_exponent: point_light.range_exponent.max(0.0001),
-				wrap: point_light.wrap.max(0.0),
-				direction: point_light.direction.map(normalize_direction),
-				inner_cone_angle: point_light.inner_cone_angle.max(0.0),
-				outer_cone_angle: point_light.outer_cone_angle.max(0.0001),
-				shadow_near: Some(read_point_light_shadow_near(point_light.shadow_near, point_light.range.max(0.0))),
-				..*point_light
-			})
-			.collect();
-		self.mark_changed();
+		self.light_environment.set_point_lights(point_light_list);
 	}
 
 	//==============================================================================
@@ -717,7 +411,7 @@ impl ToonLightSet {
 	/// set_point_lights 가 채운 꼴의 목록.
 	//==============================================================================
 	pub fn get_point_lights(&self) -> &[ToonPointLight] {
-		&self.point_light_list
+		self.light_environment.get_point_lights()
 	}
 
 	//==============================================================================
@@ -727,10 +421,7 @@ impl ToonLightSet {
 	/// 점광마다 하나인 그림자 아틀라스 빛 꼴. (자리, 방향, 바깥 원뿔 반각, 범위, 그림자의 가까운 거리, 그림자를 드리울지)
 	//==============================================================================
 	pub fn read_shadow_light_sources(&self) -> Vec<ShadowAtlasLightSource> {
-		self.point_light_list
-			.iter()
-			.map(|point_light| ShadowAtlasLightSource { position: point_light.position, direction: point_light.direction, outer_cone_angle: point_light.outer_cone_angle, range: point_light.range, shadow_near: point_light.shadow_near, casts_shadow: point_light.casts_shadow })
-			.collect()
+		self.light_environment.read_shadow_light_sources()
 	}
 
 	//==============================================================================
@@ -741,19 +432,7 @@ impl ToonLightSet {
 	/// - `point_light_limit`: 한도.
 	//==============================================================================
 	pub fn set_point_light_limit(&mut self, point_light_limit: usize) {
-		self.is_point_light_limit_quality_following.set(false);
-		self.apply_point_light_limit(point_light_limit);
-		self.mark_changed();
-	}
-
-	//==============================================================================
-	/// 점광 수의 한도 걸기. (따름을 건드리지 않는다, 값이 바뀌었으면 true, 원본 applyPointLightLimit)
-	//==============================================================================
-	fn apply_point_light_limit(&self, point_light_limit: usize) -> bool {
-		let next_point_light_limit = point_light_limit.min(TOON_MAXIMUM_POINT_LIGHTS);
-		let is_changed = next_point_light_limit != self.point_light_limit.get();
-		self.point_light_limit.set(next_point_light_limit);
-		is_changed
+		self.light_environment.set_point_light_limit(point_light_limit);
 	}
 
 	//==============================================================================
@@ -763,7 +442,7 @@ impl ToonLightSet {
 	/// 한도. (0 ~ TOON_MAXIMUM_POINT_LIGHTS)
 	//==============================================================================
 	pub fn get_point_light_limit(&self) -> usize {
-		self.point_light_limit.get()
+		self.light_environment.get_point_light_limit()
 	}
 
 	//==============================================================================
@@ -788,13 +467,7 @@ impl ToonLightSet {
 	/// ```
 	//==============================================================================
 	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
-		if item != QualityItem::PointLightLimit {
-			return;
-		}
-		self.is_point_light_limit_quality_following.set(is_following);
-		if is_following {
-			self.applied_quality_change_serial.set(None);
-		}
+		self.light_environment.set_quality_following(item, is_following);
 	}
 
 	//==============================================================================
@@ -807,7 +480,7 @@ impl ToonLightSet {
 	/// 따르면 true. (빛 묶음이 따르지 않는 항목이면 false)
 	//==============================================================================
 	pub fn is_quality_following(&self, item: QualityItem) -> bool {
-		item == QualityItem::PointLightLimit && self.is_point_light_limit_quality_following.get()
+		self.light_environment.is_quality_following(item)
 	}
 
 	//==============================================================================
@@ -815,19 +488,7 @@ impl ToonLightSet {
 	/// - 그리기 옵션으로 받은 빛 묶음은 &ToonLightSet 이라 한도와 판은 Cell 이다. (원본은 객체 안 값을 바로 고친다)
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&self) {
-		if !self.is_point_light_limit_quality_following.get() {
-			return;
-		}
-		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
-			return;
-		};
-		if self.applied_quality_change_serial.get() == Some(change_serial) {
-			return;
-		}
-		self.applied_quality_change_serial.set(Some(change_serial));
-		if self.apply_point_light_limit(quality_values.point_light_limit.max(0) as usize) {
-			self.mark_changed();
-		}
+		self.light_environment.follow_quality_settings();
 	}
 
 	//==============================================================================
@@ -837,7 +498,7 @@ impl ToonLightSet {
 	/// 셰이더에 넣을 점광 수.
 	//==============================================================================
 	pub fn get_point_light_count(&self) -> usize {
-		self.point_light_list.len().min(self.point_light_limit.get())
+		self.light_environment.get_point_light_count()
 	}
 
 	//==============================================================================
@@ -847,11 +508,7 @@ impl ToonLightSet {
 	/// - `shade`: 그늘 셋. (경계와 부드러움과 색, 2 차 그늘, 반 램버트)
 	//==============================================================================
 	pub fn set_shade(&mut self, shade: ToonShade) {
-		if shade.second_step > 0.0 {
-			self.set_shade_ramp(&[0.0, shade.second_step, shade.step], &[shade.second_color, shade.color, [1.0; 3]], &[0.0, shade.second_feather, shade.feather], shade.is_half_lambert);
-			return;
-		}
-		self.set_shade_ramp(&[0.0, shade.step], &[shade.color, [1.0; 3]], &[0.0, shade.feather], shade.is_half_lambert);
+		self.light_response.set_shade(shade);
 	}
 
 	//==============================================================================
@@ -864,26 +521,14 @@ impl ToonLightSet {
 	/// - `is_half_lambert`: x 를 dot x 0.5 + 0.5 로 셀지. (아니면 max(dot, 0))
 	//==============================================================================
 	pub fn set_shade_ramp(&mut self, positions: &[f64], colors: &[[f64; 3]], feathers: &[f64], is_half_lambert: bool) {
-		let stop_count = positions.len().min(colors.len()).min(TOON_MAXIMUM_BAND_STEPS);
-		self.shade_ramp = if stop_count < 2 {
-			ToonShadeRamp { positions: Vec::new(), colors: Vec::new(), feathers: Vec::new(), is_half_lambert }
-		}
-		else {
-			ToonShadeRamp {
-				positions: positions[..stop_count].to_vec(),
-				colors: colors[..stop_count].to_vec(),
-				feathers: (0..stop_count).map(|stop_index| feathers.get(stop_index).copied().unwrap_or(0.0).max(0.0)).collect(),
-				is_half_lambert,
-			}
-		};
-		self.mark_changed();
+		self.light_response.set_shade_ramp(positions, colors, feathers, is_half_lambert);
 	}
 
 	//==============================================================================
 	/// 그늘 램프 끄기. (부드러운 램버트)
 	//==============================================================================
 	pub fn clear_shade_ramp(&mut self) {
-		self.set_shade_ramp(&[], &[], &[], false);
+		self.light_response.clear_shade_ramp();
 	}
 
 	//==============================================================================
@@ -893,7 +538,7 @@ impl ToonLightSet {
 	/// 그늘 램프. (칸마다의 자리, 색, 부드러움과 반 램버트인지)
 	//==============================================================================
 	pub fn get_shade_ramp(&self) -> &ToonShadeRamp {
-		&self.shade_ramp
+		self.light_response.get_shade_ramp()
 	}
 
 	//==============================================================================
@@ -903,21 +548,7 @@ impl ToonLightSet {
 	/// - `band_count`: 칸 수. (0 이면 부드럽게)
 	//==============================================================================
 	pub fn set_band_count(&mut self, band_count: u32) {
-		let count = (band_count as usize).min(TOON_MAXIMUM_BAND_STEPS - 1);
-		if count == 0 {
-			self.clear_shade_ramp();
-			return;
-		}
-		let mut positions = vec![0.0];
-		let mut colors = vec![[0.0; 3]];
-		let mut feathers = vec![0.0];
-		for band_index in 1..=count {
-			let value = band_index as f64 / count as f64;
-			positions.push((band_index as f64 - 0.5) / count as f64);
-			colors.push([value; 3]);
-			feathers.push(0.0);
-		}
-		self.set_shade_ramp(&positions, &colors, &feathers, false);
+		self.light_response.set_band_count(band_count);
 	}
 
 	//==============================================================================
@@ -929,18 +560,7 @@ impl ToonLightSet {
 	/// - `is_half_lambert`: dot x 0.5 + 0.5 를 문턱에 댈지.
 	//==============================================================================
 	pub fn set_band_ramp(&mut self, thresholds: &[f64], values: &[f64], is_half_lambert: bool) {
-		let value_count = values.len().min(TOON_MAXIMUM_BAND_STEPS);
-		let mut positions = vec![0.0];
-		let mut colors = Vec::new();
-		let mut feathers = vec![0.0];
-		for (value_index, value) in values.iter().take(value_count).enumerate() {
-			colors.push([*value; 3]);
-			if value_index > 0 {
-				positions.push(thresholds.get(value_index - 1).copied().unwrap_or(1e9));
-				feathers.push(0.0);
-			}
-		}
-		self.set_shade_ramp(&positions, &colors, &feathers, is_half_lambert);
+		self.light_response.set_band_ramp(thresholds, values, is_half_lambert);
 	}
 
 	//==============================================================================
@@ -951,9 +571,7 @@ impl ToonLightSet {
 	/// - `is_half_lambert`: x 를 반 램버트로 셀지. (원본 기본 true)
 	//==============================================================================
 	pub fn set_ramp_texture(&mut self, ramp_texture: Option<GlTexture>, is_half_lambert: bool) {
-		self.ramp_texture = ramp_texture;
-		self.shade_ramp.is_half_lambert = is_half_lambert;
-		self.mark_changed();
+		self.light_response.set_ramp_texture(ramp_texture, is_half_lambert);
 	}
 
 	//==============================================================================
@@ -963,7 +581,7 @@ impl ToonLightSet {
 	/// 램프 텍스처. (없으면 None)
 	//==============================================================================
 	pub fn get_ramp_texture(&self) -> Option<GlTexture> {
-		self.ramp_texture
+		self.light_response.get_ramp_texture()
 	}
 
 	//==============================================================================
@@ -973,8 +591,7 @@ impl ToonLightSet {
 	/// - `light_model`: 빛 꼴. (is_energy_normalized)
 	//==============================================================================
 	pub fn set_light_model(&mut self, light_model: ToonLightModel) {
-		self.light_model = light_model;
-		self.mark_changed();
+		self.light_response.set_light_model(light_model);
 	}
 
 	//==============================================================================
@@ -984,7 +601,7 @@ impl ToonLightSet {
 	/// 빛 꼴. (is_energy_normalized)
 	//==============================================================================
 	pub fn get_light_model(&self) -> ToonLightModel {
-		self.light_model
+		self.light_response.get_light_model()
 	}
 }
 

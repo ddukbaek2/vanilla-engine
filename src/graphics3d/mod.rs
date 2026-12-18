@@ -24,6 +24,7 @@ pub mod ambientocclusioneffect;
 pub mod bloomeffect;
 pub mod fbxloader;
 pub mod jointblock;
+pub mod lightenvironment;
 pub mod material;
 pub mod materialbase;
 pub mod rendertarget;

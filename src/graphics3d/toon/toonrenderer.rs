@@ -127,7 +127,9 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space, C
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
-use crate::graphics3d::toon::toonlightset::{ToonLightColorUsage, ToonLightModel, ToonLightSet, ToonPointLight, ToonShade, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight};
+use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightModel, ToonShade, TOON_MAXIMUM_BAND_STEPS};
+use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME};
 
@@ -683,12 +685,12 @@ fn read_quality_feature_masks(toon_feature_mask: u64) -> (u32, u32) {
 }
 
 //==============================================================================
-/// 빛 묶음의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광이 있으면 점광 고리 비트를 켜고, 그 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
+/// 장면 빛의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광이 있으면 점광 고리 비트를 켜고, 그 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
 /// - 점광이 하나도 없으면 점광 고리 비트를 끄고 세 비트는 모두 켠다. (고리를 통째로 빼니 세 비트는 글을 바꾸지 않는다, 열쇠를 하나로 모은다)
 //==============================================================================
-fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
-	let point_lights = light_set.get_point_lights();
-	let point_light_count = light_set.get_point_light_count();
+fn read_point_feature_mask(light_environment: &LightEnvironment) -> u32 {
+	let point_lights = light_environment.get_point_lights();
+	let point_light_count = light_environment.get_point_light_count();
 	if point_light_count == 0 {
 		return TOON_LIGHT_FEATURE_POINT_BITS;
 	}
@@ -3170,7 +3172,8 @@ impl PointLightCullCache {
 		if self.light_set_key != light_set_key || self.origin != render_origin {
 			self.origin = render_origin;
 			let mut bits = 0;
-			for (light_index, point_light) in light_set.get_point_lights().iter().take(light_set.get_point_light_count()).enumerate() {
+			let light_environment = light_set.get_light_environment();
+			for (light_index, point_light) in light_environment.get_point_lights().iter().take(light_environment.get_point_light_count()).enumerate() {
 				if point_light.range > 0.0 {
 					bits |= 1 << light_index;
 					self.values[light_index * 4] = point_light.position[0] - render_origin[0];
@@ -5108,13 +5111,15 @@ impl ToonRenderer {
 		if cached_id == light_set.get_id() && cached_version == light_set.get_version() {
 			return cached_mask;
 		}
-		let light_mask = (if light_set.get_ramp_texture().is_some() { TOON_LIGHT_FEATURE_RAMP_TEXTURE } else { 0 })
-			| (if light_set.get_shade_ramp().positions.len() >= 2 { TOON_LIGHT_FEATURE_SHADE_STOPS } else { 0 })
-			| (if light_set.get_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_RIM } else { 0 })
-			| (if light_set.get_shade_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_SHADE_RIM } else { 0 })
-			| (if light_set.is_light_intensity_limited() { TOON_LIGHT_FEATURE_INTENSITY_LIMIT } else { 0 })
-			| read_point_feature_mask(light_set)
-			| (if light_set.get_specular().strength > 0.0 { TOON_LIGHT_FEATURE_SPECULAR } else { 0 });
+		let light_environment = light_set.get_light_environment();
+		let light_response = light_set.get_light_response();
+		let light_mask = (if light_response.get_ramp_texture().is_some() { TOON_LIGHT_FEATURE_RAMP_TEXTURE } else { 0 })
+			| (if light_response.get_shade_ramp().positions.len() >= 2 { TOON_LIGHT_FEATURE_SHADE_STOPS } else { 0 })
+			| (if light_response.get_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_RIM } else { 0 })
+			| (if light_response.get_shade_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_SHADE_RIM } else { 0 })
+			| (if light_response.is_light_intensity_limited() { TOON_LIGHT_FEATURE_INTENSITY_LIMIT } else { 0 })
+			| read_point_feature_mask(light_environment)
+			| (if light_response.get_specular().strength > 0.0 { TOON_LIGHT_FEATURE_SPECULAR } else { 0 });
 		self.feature_light_cache.set((light_set.get_id(), light_set.get_version(), light_mask));
 		light_mask
 	}
@@ -7806,7 +7811,7 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 몸 프로그램의 빛 묶음 올리기. (같은 묶음, 같은 판이면 건너뛴다)
+	/// 몸 프로그램의 빛 묶음 올리기. (같은 묶음, 같은 판이면 건너뛴다, 장면 빛과 툰 빛 반응을 꺼내 읽는다)
 	//==============================================================================
 	fn upload_light_uniforms(gl: &crate::GlContext, entry: &ToonProgramEntry, light_set: &ToonLightSet, render_origin: [f64; 3]) {
 		if entry.light_set_id.get() == light_set.get_id() && entry.light_version.get() == light_set.get_version() && entry.light_origin.get() == render_origin {
@@ -7816,14 +7821,16 @@ impl ToonRenderer {
 		entry.light_version.set(light_set.get_version());
 		entry.light_origin.set(render_origin);
 		let program = &entry.program;
-		let sun_direction = light_set.get_sun_direction();
-		let sun_color = light_set.get_sun_color();
-		let sky_color = light_set.get_sky_color();
-		let ground_color = light_set.get_ground_color();
-		let (fill_direction, fill_color) = light_set.get_fill_light();
-		let rim_light = light_set.get_rim_light();
-		let specular = light_set.get_specular();
-		let shade_ramp = light_set.get_shade_ramp();
+		let light_environment = light_set.get_light_environment();
+		let light_response = light_set.get_light_response();
+		let sun_direction = light_environment.get_sun_direction();
+		let sun_color = light_environment.get_sun_color();
+		let sky_color = light_environment.get_sky_color();
+		let ground_color = light_environment.get_ground_color();
+		let (fill_direction, fill_color) = light_environment.get_fill_light();
+		let rim_light = light_response.get_rim_light();
+		let specular = light_response.get_specular();
+		let shade_ramp = light_response.get_shade_ramp();
 		let mut shade_position_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS];
 		let mut shade_feather_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS];
 		let mut shade_color_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS * 3];
@@ -7833,13 +7840,13 @@ impl ToonRenderer {
 			shade_feather_values[stop_index] = (shade_ramp.feathers[stop_index]) as f32;
 			shade_color_values[stop_index * 3..stop_index * 3 + 3].copy_from_slice(&shade_ramp.colors[stop_index].map(|value| value as f32));
 		}
-		let point_light_count = light_set.get_point_light_count();
+		let point_light_count = light_environment.get_point_light_count();
 		let mut position_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 4];
 		let mut color_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 3];
 		let mut shape_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 3];
 		let mut spot_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 4];
 		let mut cone_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 2];
-		for (light_index, point_light) in light_set.get_point_lights().iter().take(point_light_count).enumerate() {
+		for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
 			position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, point_light.range as f32]);
 			color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
 			shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[point_light.decay as f32, point_light.range_exponent as f32, point_light.wrap as f32]);
@@ -7858,22 +7865,22 @@ impl ToonRenderer {
 			gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
 			gl.uniform_4_f64(program.get_uniform_location(gl, "rimLight").as_ref(), rim_light.color[0], rim_light.color[1], rim_light.color[2], rim_light.power);
 			gl.uniform_2_f64(program.get_uniform_location(gl, "rimShape").as_ref(), rim_light.feather, rim_light.light_mask);
-			let shade_rim_light = light_set.get_shade_rim_light();
+			let shade_rim_light = light_response.get_shade_rim_light();
 			gl.uniform_4_f64(program.get_uniform_location(gl, "shadeRimLight").as_ref(), shade_rim_light.color[0], shade_rim_light.color[1], shade_rim_light.color[2], shade_rim_light.power);
-			let light_color_usage = light_set.get_light_color_usage();
+			let light_color_usage = light_response.get_light_color_usage();
 			let read_usage = |is_used: bool| if is_used { 1.0 } else { 0.0 };
 			gl.uniform_4_f64(program.get_uniform_location(gl, "lightColorUsage").as_ref(), read_usage(light_color_usage.base), read_usage(light_color_usage.shade), read_usage(light_color_usage.highlight), read_usage(light_color_usage.rim));
 			gl.uniform_3_f64(program.get_uniform_location(gl, "lightColorUsageExtra").as_ref(), read_usage(light_color_usage.shade_rim), read_usage(light_color_usage.matcap), read_usage(light_color_usage.angel_ring));
 			gl.uniform_3_f64(program.get_uniform_location(gl, "specularLight").as_ref(), specular.strength, specular.exponent, specular.feather);
 			gl.uniform_3_f64(program.get_uniform_location(gl, "specularColor").as_ref(), specular.color[0], specular.color[1], specular.color[2]);
-			gl.uniform_1_f64(program.get_uniform_location(gl, "energyNormalized").as_ref(), if light_set.get_light_model().is_energy_normalized { 1.0 } else { 0.0 });
-			gl.uniform_1_f64(program.get_uniform_location(gl, "lightIntensityLimit").as_ref(), if light_set.is_light_intensity_limited() { 1.0 } else { 0.0 });
+			gl.uniform_1_f64(program.get_uniform_location(gl, "energyNormalized").as_ref(), if light_response.get_light_model().is_energy_normalized { 1.0 } else { 0.0 });
+			gl.uniform_1_f64(program.get_uniform_location(gl, "lightIntensityLimit").as_ref(), if light_response.is_light_intensity_limited() { 1.0 } else { 0.0 });
 			gl.uniform_1_i32(program.get_uniform_location(gl, "shadeStopCount").as_ref(), shade_stop_count as i32);
 			gl.uniform_1_f32_slice(program.get_uniform_location(gl, "shadeStopPositions").as_ref(), &shade_position_values);
 			gl.uniform_1_f32_slice(program.get_uniform_location(gl, "shadeStopFeathers").as_ref(), &shade_feather_values);
 			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "shadeStopColors").as_ref(), &shade_color_values);
 			gl.uniform_1_f64(program.get_uniform_location(gl, "shadeHalfLambert").as_ref(), if shade_ramp.is_half_lambert { 1.0 } else { 0.0 });
-			gl.uniform_1_f64(program.get_uniform_location(gl, "rampTextureEnabled").as_ref(), if light_set.get_ramp_texture().is_some() { 1.0 } else { 0.0 });
+			gl.uniform_1_f64(program.get_uniform_location(gl, "rampTextureEnabled").as_ref(), if light_response.get_ramp_texture().is_some() { 1.0 } else { 0.0 });
 			gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), point_light_count as i32);
 			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
 			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
@@ -8397,8 +8404,8 @@ impl ToonRenderer {
 		let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
 		let mut is_ambient_occlusion_drawn = false;
 		if options.is_body_drawn {
-			// 그리기마다 건 빛 묶음도 점광 수 한도를 따르게. (바뀜 차례 번호가 같으면 아무것도 안 한다)
-			options.light_set.unwrap_or(&self.light_set).follow_quality_settings();
+			// 그리기마다 건 빛 묶음의 장면 빛도 점광 수 한도를 따르게. (바뀜 차례 번호가 같으면 아무것도 안 한다)
+			options.light_set.unwrap_or(&self.light_set).get_light_environment().follow_quality_settings();
 			feature_mask = self.read_feature_mask(&options, is_morphed);
 			light_feature_mask = self.read_shadow_feature_mask(feature_mask, self.read_light_feature_mask(options.light_set.unwrap_or(&self.light_set)), self.read_active_shadow_input().is_some());
 			let set_key = (options.material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_morphed);
@@ -8555,7 +8562,7 @@ impl ToonRenderer {
 			// 선 값은 블록 하나로. (몸의 재질 블록과 같은 꼴)
 			let outline_color = options.outline_color.unwrap_or(self.outline_color);
 			let outline_light_set = options.light_set.unwrap_or(&self.light_set);
-			let outline_light_color = if outline_light_set.get_light_color_usage().outline { read_outline_light_color(outline_light_set.get_sun_color()) } else { [1.0; 3] };
+			let outline_light_color = if outline_light_set.get_light_response().get_light_color_usage().outline { read_outline_light_color(outline_light_set.get_light_environment().get_sun_color()) } else { [1.0; 3] };
 			{
 				let mut outline_blocks = self.outline_blocks.borrow_mut();
 				let outline_values = [outline_color[0], outline_color[1], outline_color[2], outline_color[3], outline_light_color[0], outline_light_color[1], outline_light_color[2], options.outline_width_scale.max(0.0), options.outline_offset_z, options.alpha, premultiplied_output, 0.0];
@@ -8650,7 +8657,7 @@ impl ToonRenderer {
 		let light_set = options.light_set.unwrap_or(&self.light_set);
 		ToonRenderer::upload_light_uniforms(gl, solid_entry, light_set, self.render_origin);
 		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", point_light_culled_mask as i32);
-		let ramp_texture = light_set.get_ramp_texture();
+		let ramp_texture = light_set.get_light_response().get_ramp_texture();
 		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
 		if let Some(morph_weights) = morph_weights {
 			self.upload_morph_uniforms(gl, solid_program, mesh.morph.as_ref(), morph_weights);
