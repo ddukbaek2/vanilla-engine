@@ -159,7 +159,7 @@ impl QualityLevel {
 ///
 /// assert_eq!(QualityItem::ScreenMsaaSampleCount.as_str(), "screenMsaaSampleCount");
 /// assert_eq!(QualityItem::from_name("renderScale"), Some(QualityItem::RenderScale));
-/// assert_eq!(QualityItem::ALL.len(), 34);
+/// assert_eq!(QualityItem::ALL.len(), 37);
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2668,7 +2668,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 35);
+		assert_eq!(QualityItem::ALL.len(), 37);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");
