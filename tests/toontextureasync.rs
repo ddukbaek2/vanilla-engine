@@ -3,6 +3,7 @@
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 create_texture_async 가 일꾼 스레드에서 풀어 지은 텍스처가
 //!   같은 픽셀을 create_texture 로 올린 것과 0 층, 1 층(밉맵)까지 바이트가 같은지 본다. 줄 띠로 나눠 여러 번 폴링해 올린 것도 같은지 본다.
 //! - 선형 색 공간 렌더러(SRGB8_ALPHA8)도, 엔진 해독기로 푸는 JPEG 도 나눠 올린 것과 한 번에 올린 것이 같은지 본다.
+//! - create_texture_async_from_path 가 애셋 경로로 지은 것이 같은 파일 바이트로 지은 것과 같고, 없는 경로는 실패로 끝나는지 본다.
 //! - 다 지은 뒤 유닛 0 이 골라져 있고 GL 오류가 없는지, 풀지 못하는 바이트는 실패로 끝나는지 본다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test toontextureasync
@@ -133,6 +134,15 @@ fn main() {
 	let jpeg_different = count_different(gl, jpeg_split_texture, jpeg_whole_texture, 11, 9);
 	println!("  u_base420.jpg 11x9 나눠 올린 것과 한 번에 올린 것 다른 바이트 {}", jpeg_different);
 	check(&mut check_count, jpeg_different == 0, "JPEG 나눠 올린 것이 한 번에 올린 것과 같음");
+	// 애셋 경로로 지은 것은 같은 파일 바이트로 지은 것과 같다. 없는 경로는 실패로 끝난다.
+	let (jpeg_path_result, _) = run_future(gamma_renderer.create_texture_async_from_path(&engine, gl, "tests/assets/jpeg/u_base420.jpg", ToonTextureOptions::default()));
+	let jpeg_path_texture = jpeg_path_result.expect("JPEG 애셋 경로");
+	let jpeg_path_different = count_different(gl, jpeg_path_texture, jpeg_whole_texture, 11, 9);
+	println!("  u_base420.jpg 애셋 경로로 지은 것과 바이트로 지은 것 다른 바이트 {}", jpeg_path_different);
+	check(&mut check_count, jpeg_path_different == 0, "애셋 경로로 지은 것이 바이트로 지은 것과 같음");
+	let (missing_path_result, _) = run_future(gamma_renderer.create_texture_async_from_path(&engine, gl, "tests/assets/jpeg/missing.jpg", ToonTextureOptions::default()));
+	check(&mut check_count, missing_path_result.is_err(), "없는 애셋 경로는 실패");
+	gamma_renderer.delete_texture(gl, jpeg_path_texture);
 	gamma_renderer.delete_texture(gl, jpeg_whole_texture);
 	gamma_renderer.delete_texture(gl, jpeg_split_texture);
 	let (broken_result, _) = run_future(gamma_renderer.create_texture_async(gl, vec![1, 2, 3, 4], ToonTextureOptions::default()));

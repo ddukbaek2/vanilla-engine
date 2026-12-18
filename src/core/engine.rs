@@ -1262,7 +1262,7 @@ impl Engine {
 	/// 웹 애셋 주소. (asset_base_url + 상대 경로, data: 주소는 그대로)
 	//==============================================================================
 	#[cfg(target_arch = "wasm32")]
-	fn create_asset_url(&self, relative_path: &str) -> String {
+	pub(crate) fn create_asset_url(&self, relative_path: &str) -> String {
 		if crate::base::dataurl::is_data_url(relative_path) {
 			return relative_path.to_string();
 		}

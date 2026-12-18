@@ -3907,18 +3907,24 @@ struct ToonTextureUpload {
 	next_row: u32,
 }
 
+/// 웹에서 애셋 주소를 받는 퓨처. (엔진의 공용 받기 fetch_bytes, 바이트와 응답의 content-type)
+#[cfg(target_arch = "wasm32")]
+type ToonTextureFetchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<u8>, Option<String>), String>>>>;
+
 //==============================================================================
-/// 맡긴 그림 풀기. (데스크탑은 그림 풀기 일꾼 스레드, 웹은 createImageBitmap 의 프로미스)
+/// 맡긴 그림 풀기. (데스크탑은 그림 풀기 일꾼 스레드, 웹은 주소 받기와 createImageBitmap 의 프로미스)
 //==============================================================================
 enum ToonTextureDecode {
 	#[cfg(not(target_arch = "wasm32"))]
 	Worker(crate::core::imagedecodepool::ImageDecodeJob),
 	#[cfg(target_arch = "wasm32")]
+	Fetch(ToonTextureFetchFuture),
+	#[cfg(target_arch = "wasm32")]
 	Browser(std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>),
 }
 
 //==============================================================================
-/// 비동기로 짓는 텍스처를 기다리는 퓨처. (ToonRenderer::create_texture_async 가 돌려준다, 원본 createTextureAsync 의 프로미스)
+/// 비동기로 짓는 텍스처를 기다리는 퓨처. (ToonRenderer::create_texture_async 와 create_texture_async_from_path 가 돌려준다, 원본 createTextureAsync 의 프로미스)
 /// - 엔진 작업 안에서 await 한다. 그림 풀기가 끝날 때까지와 나눠 올리는 띠 사이에는 스스로 깨워 다음 프레임에 다시 본다.
 /// - GL 은 텍스처를 지을 때 받은 컨텍스트를 약한 참조로 들고 프레임마다 다시 잡는다. (그사이 그래픽이 사라지면 실패로 끝난다)
 /// - 다 끝나기 전에 놓으면 나눠 올리던 텍스처는 지운다.
@@ -3990,6 +3996,28 @@ impl ToonTextureFuture {
 				let (_, result) = image_decode_job.take_result();
 				self.decode = None;
 				std::task::Poll::Ready(result.map(|(width, height, pixels)| ToonTextureUpload { width, height, source: ToonTextureSource::Pixels(pixels), texture: None, next_row: 0 }))
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureDecode::Fetch(fetch_future) => {
+				let fetch_result = match std::future::Future::poll(fetch_future.as_mut(), context) {
+					std::task::Poll::Pending => {
+						return std::task::Poll::Pending;
+					}
+					std::task::Poll::Ready(fetch_result) => {
+						fetch_result
+					}
+				};
+				self.decode = None;
+				// 받은 바이트는 바이트 길과 같이 브라우저에 풀기를 맡긴다.
+				match fetch_result.and_then(|(bytes, _)| start_browser_bitmap_decode(&bytes)) {
+					Ok(bitmap_future) => {
+						self.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+						self.poll_decode(context)
+					}
+					Err(error_message) => {
+						std::task::Poll::Ready(Err(error_message))
+					}
+				}
 			}
 			#[cfg(target_arch = "wasm32")]
 			ToonTextureDecode::Browser(bitmap_future) => {
@@ -5683,7 +5711,7 @@ impl ToonRenderer {
 	///   데스크탑은 PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 푼다. (AVIF 와 SVG 는 실패, 웹은 브라우저가 푸는 꼴 모두)
 	/// - 너비 x 높이 x 4 바이트가 한 프레임 몫(with_upload_bytes_per_frame, 기본 4 MiB)을 넘으면 줄 띠로 나눠 프레임마다 하나씩 올린다.
 	///   밉맵은 다 올린 뒤 한 번 짓는다. 나누지 않으면 create_texture 와 같은 길로 올린다. 나눠 올린 것도 화소가 같다.
-	/// - 주소는 받지 않는다. 바이트는 엔진의 request_asset_bytes 로 받아 넘긴다. (원본은 주소도 받는다)
+	/// - 애셋 경로나 주소는 create_texture_async_from_path 가 받는다. (원본은 createTextureAsync 한 함수가 둘 다 받는다)
 	/// - gl 이 엔진 Graphic 이 지은 컨텍스트가 아니면 프레임을 건너 닿을 수 없어 이 자리에서 풀고 올린다. (웹은 실패)
 	///
 	/// # 인자
@@ -5708,15 +5736,7 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn create_texture_async(&self, gl: &crate::GlContext, bytes: Vec<u8>, options: ToonTextureOptions) -> ToonTextureFuture {
-		let mut texture_future = ToonTextureFuture {
-			gl_owner: crate::core::decodedimagestore::find_owner_context(gl),
-			options,
-			color_space: self.color_space,
-			upload_bytes_per_frame: TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME,
-			decode: None,
-			upload: None,
-			result: None,
-		};
+		let mut texture_future = self.create_texture_future(gl, options);
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			if texture_future.gl_owner.is_none() {
@@ -5741,6 +5761,79 @@ impl ToonRenderer {
 			}
 		}
 		texture_future
+	}
+
+	//==============================================================================
+	/// 애셋 경로나 주소로 텍스처를 비동기로 짓기. (원본 createTextureAsync 에 주소를 준 것, 읽은 바이트는 create_texture_async 와 같은 길로 푼다)
+	/// - 데스크탑은 엔진의 애셋 경로 풀기(Engine::resolve_asset_path, 애셋 폴더 후보)로 파일을 찾아 그 자리에서 읽는다. (Engine::request_asset_bytes 와 같다, data: 주소도 된다)
+	///   풀기는 그림 풀기 일꾼 스레드가 한다. PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 풀고 AVIF 와 SVG 는 실패다.
+	/// - 웹은 엔진의 공용 받기로 asset_base_url + 경로를 받은 뒤 createImageBitmap 으로 푼다. (받는 동안과 푸는 동안 프레임은 계속 돈다)
+	/// - 파일이나 주소를 받지 못하면 그 까닭으로 끝난다. 나눠 올리기(with_upload_bytes_per_frame)와 GL 컨텍스트 규칙은 create_texture_async 와 같다.
+	///
+	/// # 인자
+	/// - `engine`: 애셋 경로를 풀고 받을 엔진.
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트. (엔진 Graphic 의 것)
+	/// - `asset_path`: 애셋 폴더 기준 상대 경로나 "data:" 주소. (웹은 asset_base_url 기준)
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 다 올린 RGBA 텍스처나 실패 까닭으로 끝나는 퓨처. (엔진 작업 안에서 await 한다)
+	///
+	/// # 예제
+	/// 엔진 작업 안에서 애셋 경로로 바탕색 텍스처 짓기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+	///
+	/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+	/// 	let texture_future = engine_context.with_graphic(|engine, graphic| renderer.create_texture_async_from_path(engine, graphic.get_gl(), "examples/assets/atlas/icons.png", ToonTextureOptions::default()));
+	/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_texture_async_from_path(&self, engine: &crate::core::engine::Engine, gl: &crate::GlContext, asset_path: &str, options: ToonTextureOptions) -> ToonTextureFuture {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let load_handle = engine.request_asset_bytes(asset_path);
+			match load_handle.get_bytes() {
+				Some(bytes) => {
+					self.create_texture_async(gl, bytes.as_ref().clone(), options)
+				}
+				None => {
+					let mut texture_future = self.create_texture_future(gl, options);
+					texture_future.result = Some(Err(load_handle.get_error_message().unwrap_or_else(|| format!("ToonRenderer: 텍스처 그림을 읽지 못했다 ({})", asset_path))));
+					texture_future
+				}
+			}
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			let mut texture_future = self.create_texture_future(gl, options);
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(Err(String::from("ToonRenderer: 엔진 Graphic 의 GL 컨텍스트가 아니라 비동기로 지을 수 없다")));
+				return texture_future;
+			}
+			let asset_url = engine.create_asset_url(asset_path);
+			texture_future.decode = Some(ToonTextureDecode::Fetch(Box::pin(async move {
+				crate::platform::web::fetch_bytes(&asset_url, false).await
+			})));
+			texture_future
+		}
+	}
+
+	//==============================================================================
+	/// 아직 아무것도 맡기지 않은 텍스처 퓨처 짓기. (create_texture_async 와 create_texture_async_from_path 가 같이 쓴다)
+	//==============================================================================
+	fn create_texture_future(&self, gl: &crate::GlContext, options: ToonTextureOptions) -> ToonTextureFuture {
+		ToonTextureFuture {
+			gl_owner: crate::core::decodedimagestore::find_owner_context(gl),
+			options,
+			color_space: self.color_space,
+			upload_bytes_per_frame: TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME,
+			decode: None,
+			upload: None,
+			result: None,
+		}
 	}
 
 	//==============================================================================
