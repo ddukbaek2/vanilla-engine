@@ -26,6 +26,7 @@ use crate::graphics3d::material::{Material, TEXTURE_UNIT_BASECOLOR, TEXTURE_UNIT
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
+use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use crate::core::gluniform::GlUniformF64;
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::shadowmap::{shadow_pcss_glsl, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
@@ -752,6 +753,45 @@ pub fn create_cutout_depth_vertex_shader_source() -> String {
 }
 
 //==============================================================================
+/// 사람 피부 셰이더의 패스 하나 소스 짓기. (원본 composeSkinShaderSources, SKIN_SHADER 의 소스 짓기, 키워드 없음, 여섯 셰이딩 모드는 유니폼 갈래)
+/// - shadow_caster 의 알파 시험은 머리카락 컷아웃 그림자 깊이고, 알파 시험 없는 그림자 깊이는 PBR 셰이더(vanilla/lit)의 것을 같이 쓴다.
+//==============================================================================
+fn compose_skin_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	match request.pass? {
+		ShaderPass::Forward => {
+			Some(ShaderPassSources { vertex_shader: String::from(create_skin_vertex_shader_source().trim()), fragment_shader: String::from(SKIN_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		ShaderPass::ShadowCaster if request.is_alpha_tested => {
+			Some(ShaderPassSources { vertex_shader: String::from(create_cutout_depth_vertex_shader_source().trim()), fragment_shader: String::from(CUTOUT_DEPTH_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		ShaderPass::ShadowCaster => {
+			crate::graphics3d::skinnedmodelrenderer::read_lit_shader().read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() })
+		}
+		_ => {
+			None
+		}
+	}
+}
+
+thread_local! {
+	/// 사람 피부 셰이더. (원본 SKIN_SHADER, ShaderLibrary 의 "vanilla/skin", 피부, 눈, 머리카락, 차폐, 유체, 얼굴 털 셰이딩, 키워드 없음)
+	/// - HumanSkinRenderer 가 이 셰이더의 소스로 그린다. 셈을 피부 재질로 옮기는 것은 뒤 단계다.
+	static SKIN_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/skin",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster],
+		compose_sources: Some(compose_skin_shader_sources),
+		..ShaderDescription::default()
+	}));
+}
+
+//==============================================================================
+/// 사람 피부 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때 부른다)
+//==============================================================================
+pub(crate) fn read_skin_shader() -> Rc<Shader> {
+	SKIN_SHADER.with(Rc::clone)
+}
+
+//==============================================================================
 /// 인체 피부 렌더러.
 /// - 출력은 MRT 넷이다. (0 확산 조도 + 산란 마스크, 1 선형 알베도 + 커버리지, 2 스펙큘러, 3 월드 노멀)
 ///
@@ -865,10 +905,10 @@ impl HumanSkinRenderer {
 	/// 새 피부 렌더러. (기본 3점 조명, 그림자 강도 0, 그림자 표본 12, 머리카락 프린지 켜짐, 주름 맵 꺼짐) 셰이더 컴파일에 실패하면 Err(오류 글).
 	//==============================================================================
 	pub fn new(gl: &GlContext) -> Result<HumanSkinRenderer, String> {
-		let skin_vertex_shader_source = create_skin_vertex_shader_source();
-		let skinned_model_renderer = SkinnedModelRenderer::new(gl, Some(SKIN_FRAGMENTSHADER_SOURCE), Some(&skin_vertex_shader_source))?;
-		let cutout_depth_vertex_shader_source = create_cutout_depth_vertex_shader_source();
-		let cutout_depth_shader_program = ShaderProgram::new(gl, cutout_depth_vertex_shader_source.trim(), CUTOUT_DEPTH_FRAGMENTSHADER_SOURCE.trim())?;
+		let skin_shader = read_skin_shader();
+		let skinned_model_renderer = SkinnedModelRenderer::new_with_shader(gl, Rc::clone(&skin_shader))?;
+		let cutout_depth_sources = skin_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() }).ok_or_else(|| String::from("HumanSkinRenderer: 컷아웃 그림자 깊이 소스 없음"))?;
+		let cutout_depth_shader_program = ShaderProgram::new(gl, &cutout_depth_sources.vertex_shader, &cutout_depth_sources.fragment_shader)?;
 		let mut human_skin_renderer = HumanSkinRenderer {
 			skinned_model_renderer,
 			cutout_depth_shader_program,

@@ -27,6 +27,8 @@ pub mod jointblock;
 pub mod material;
 pub mod materialbase;
 pub mod rendertarget;
+pub mod shader;
+pub mod shaderprogramcache;
 pub mod shadowmap;
 pub mod skinnedmodel;
 pub mod skinnedmodelasset;

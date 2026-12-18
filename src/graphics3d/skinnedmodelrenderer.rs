@@ -22,6 +22,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
+use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::material::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
@@ -317,6 +318,41 @@ void main() {
 }";
 
 //==============================================================================
+/// PBR 셰이더의 패스 하나 소스 짓기. (원본 composeLitShaderSources, LIT_SHADER 의 소스 짓기, 키워드 없음, 해 그림자 거르기 변형은 렌더러가 정의를 끼운다)
+//==============================================================================
+fn compose_lit_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	match request.pass? {
+		ShaderPass::Forward => {
+			Some(ShaderPassSources { vertex_shader: String::from(SKINNED_VERTEXSHADER_SOURCE.trim()), fragment_shader: String::from(SKINNED_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		ShaderPass::ShadowCaster => {
+			Some(ShaderPassSources { vertex_shader: String::from(SKINNED_DEPTH_VERTEXSHADER_SOURCE.trim()), fragment_shader: String::from(SKINNED_DEPTH_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		_ => {
+			None
+		}
+	}
+}
+
+thread_local! {
+	/// PBR 셰이더. (원본 LIT_SHADER, ShaderLibrary 의 "vanilla/lit", 스키닝과 모프를 받는 메탈릭 러프니스 몸과 그림자 깊이, 키워드 없음)
+	/// - SkinnedModelRenderer 가 이 셰이더의 소스로 그린다. 셈을 공통 조명 조각과 Lit 재질로 옮기는 것은 뒤 단계다.
+	static LIT_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/lit",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster],
+		compose_sources: Some(compose_lit_shader_sources),
+		..ShaderDescription::default()
+	}));
+}
+
+//==============================================================================
+/// PBR 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때 부른다)
+//==============================================================================
+pub(crate) fn read_lit_shader() -> Rc<Shader> {
+	LIT_SHADER.with(Rc::clone)
+}
+
+//==============================================================================
 /// 스킨드 모델 렌더러.
 ///
 /// # 예제
@@ -352,6 +388,8 @@ void main() {
 /// <!-- image: model-viewer.webp -->
 //==============================================================================
 pub struct SkinnedModelRenderer {
+	/// 그리는 셰이더. (원본 #shader, 대체 소스로 지었으면 None)
+	shader: Option<Rc<Shader>>,
 	shader_program: Rc<ShaderProgram>,
 	depth_shader_program: ShaderProgram,
 	wireframe_shader_program: ShaderProgram,
@@ -423,16 +461,54 @@ impl SkinnedModelRenderer {
 	/// ```
 	//==============================================================================
 	pub fn new(gl: &GlContext, fragment_shader_source: Option<&str>, vertex_shader_source: Option<&str>) -> Result<SkinnedModelRenderer, String> {
-		let resolved_fragment_shader_source = fragment_shader_source.unwrap_or(SKINNED_FRAGMENTSHADER_SOURCE);
-		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(SKINNED_VERTEXSHADER_SOURCE);
+		SkinnedModelRenderer::create(gl, fragment_shader_source, vertex_shader_source, None)
+	}
+
+	//==============================================================================
+	/// 셰이더로 렌더러 짓기. (원본 constructor 의 넷째 인자 shader, 그 셰이더의 forward 와 shadow_caster 패스로 그린다, HumanSkinRenderer 는 "vanilla/skin")
+	///
+	/// # 인자
+	/// - `gl`: 셰이더를 지을 GL 컨텍스트.
+	/// - `shader`: 그릴 셰이더. (forward 와 shadow_caster 패스를 내고, 같은 어트리뷰트, 출력 규약을 지켜야 한다)
+	///
+	/// # 돌려줌
+	/// 새 렌더러. 셰이더가 두 패스를 내지 않거나 컴파일에 실패하면 Err(오류 글).
+	///
+	/// # 예제
+	/// 엔진 PBR 셰이더로 짓기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, ShaderLibrary, SkinnedModelRenderer};
+	///
+	/// fn create_renderer(gl: &GlContext) -> SkinnedModelRenderer {
+	/// 	let renderer = SkinnedModelRenderer::new_with_shader(gl, ShaderLibrary::find("vanilla/lit").unwrap()).unwrap();
+	/// 	assert_eq!(renderer.get_shader().map(|shader| shader.get_name()), Some("vanilla/lit"));
+	/// 	renderer
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn new_with_shader(gl: &GlContext, shader: Rc<Shader>) -> Result<SkinnedModelRenderer, String> {
+		SkinnedModelRenderer::create(gl, None, None, Some(shader))
+	}
+
+	//==============================================================================
+	/// 렌더러 짓기의 몸. (대체 소스가 셰이더의 소스보다 먼저다, 셰이더가 없고 대체 소스도 없으면 "vanilla/lit")
+	//==============================================================================
+	fn create(gl: &GlContext, fragment_shader_source: Option<&str>, vertex_shader_source: Option<&str>, shader: Option<Rc<Shader>>) -> Result<SkinnedModelRenderer, String> {
+		let is_source_replaced = fragment_shader_source.is_some() || vertex_shader_source.is_some();
+		let draw_shader = shader.clone().unwrap_or_else(read_lit_shader);
+		let forward_sources = draw_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::Forward), ..ShaderProgramRequest::default() }).ok_or_else(|| format!("SkinnedModelRenderer: 셰이더 {} 는 forward 패스를 내지 않는다", draw_shader.get_name()))?;
+		let shadow_caster_sources = draw_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() }).ok_or_else(|| format!("SkinnedModelRenderer: 셰이더 {} 는 shadowCaster 패스를 내지 않는다", draw_shader.get_name()))?;
+		let resolved_fragment_shader_source = fragment_shader_source.unwrap_or(&forward_sources.fragment_shader);
+		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
 		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source)?;
-		let depth_shader_program = ShaderProgram::new(gl, SKINNED_DEPTH_VERTEXSHADER_SOURCE.trim(), SKINNED_DEPTH_FRAGMENTSHADER_SOURCE.trim())?;
+		let depth_shader_program = ShaderProgram::new(gl, &shadow_caster_sources.vertex_shader, &shadow_caster_sources.fragment_shader)?;
 		let wireframe_shader_program = ShaderProgram::new(gl, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE.trim(), SKINNED_WIREFRAME_FRAGMENTSHADER_SOURCE.trim())?;
 		let joint_block_buffer = JointBlockBuffer::new(gl)?;
 		let empty_shadow_texture = SkinnedModelRenderer::create_empty_shadow_texture(gl)?;
 		Ok(SkinnedModelRenderer {
+			shader: if shader.is_some() || !is_source_replaced { Some(draw_shader) } else { None },
 			shader_program: Rc::new(shader_program),
 			depth_shader_program,
 			wireframe_shader_program,
@@ -1243,6 +1319,23 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn get_empty_shadow_texture(&self) -> GlTexture {
 		self.empty_shadow_texture
+	}
+
+	//==============================================================================
+	/// 그리는 셰이더. (원본 getShader, 기본은 "vanilla/lit", HumanSkinRenderer 는 "vanilla/skin", 대체 소스로 지었으면 None)
+	///
+	/// # 예제
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SkinnedModelRenderer};
+	///
+	/// fn check_shader(gl: &GlContext) {
+	/// 	let renderer = SkinnedModelRenderer::new(gl, None, None).unwrap();
+	/// 	assert_eq!(renderer.get_shader().map(|shader| shader.get_name()), Some("vanilla/lit"));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_shader(&self) -> Option<&Shader> {
+		self.shader.as_deref()
 	}
 
 	//==============================================================================
