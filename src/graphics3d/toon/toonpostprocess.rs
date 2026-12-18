@@ -1512,6 +1512,7 @@ impl ToonPostProcess {
 	/// - draw_queue_pass 가 None 이면 그리기 줄이 넣은 자리는 그리지 않고 알린다. (그 줄의 end_post_process 없이 end 로 마친 것)
 	//==============================================================================
 	pub(crate) fn end_with_draw_queue_pass(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4], draw_queue_pass: Option<&mut dyn FnMut(&GlContext, ToonViewOutput)>) {
+		crate::core::frameprofiler::begin_gpu_scope(gl, "postProcess");
 		self.scene_render_target.resolve(gl);
 		let scene_texture = self.scene_render_target.get_color_texture(0);
 		let mut bloom_texture = scene_texture;
@@ -1671,6 +1672,7 @@ impl ToonPostProcess {
 				}
 			}
 		}
+		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
 	//==============================================================================

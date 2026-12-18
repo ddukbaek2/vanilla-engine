@@ -7313,6 +7313,8 @@ impl ToonRenderer {
 				}
 			}
 			draw_call_count += 1;
+			// 프레임 프로파일러의 그리기 수. (삼각형은 인스턴스 수를 곱한다, 꺼져 있으면 깃발 하나만 본다)
+			crate::core::frameprofiler::count_draw(count, instance_count);
 		};
 		ToonRenderer::apply_front_face(gl, if is_mirrored { glow::CW } else { glow::CCW });
 

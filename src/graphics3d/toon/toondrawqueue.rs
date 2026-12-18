@@ -629,6 +629,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `shadow_map`: ShadowMap.
 	//==============================================================================
 	pub fn draw_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_map: &ShadowMap) {
+		crate::core::frameprofiler::begin_gpu_scope(gl, "shadowMap");
 		let mut light_key = Vec::with_capacity(17);
 		light_key.extend_from_slice(&shadow_map.get_light_view_projection_matrix().elements);
 		light_key.push(shadow_map.get_resolution() as f32);
@@ -637,6 +638,7 @@ impl<'a> ToonDrawQueue<'a> {
 		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
 			self.draw_caster_list(gl, renderer, caster_index_list);
 		});
+		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
 	//==============================================================================
@@ -649,6 +651,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `shadow_atlas`: ShadowAtlas. (update_lights 를 부른 것)
 	//==============================================================================
 	pub fn draw_local_shadows(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_atlas: &ShadowAtlas) {
+		crate::core::frameprofiler::begin_gpu_scope(gl, "localShadowMap");
 		let tile_count = shadow_atlas.get_tile_count();
 		let mut light_key = Vec::with_capacity(1 + tile_count * 19);
 		light_key.push(shadow_atlas.get_resolution() as f32);
@@ -667,6 +670,7 @@ impl<'a> ToonDrawQueue<'a> {
 				self.draw_caster_list(gl, renderer, caster_index_list);
 			}
 		});
+		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
 	//==============================================================================
@@ -820,6 +824,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `camera`: Camera3D.
 	//==============================================================================
 	pub fn draw(&self, gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D) {
+		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
 		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
@@ -830,6 +835,7 @@ impl<'a> ToonDrawQueue<'a> {
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
 		}
+		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
 	//==============================================================================
@@ -842,6 +848,7 @@ impl<'a> ToonDrawQueue<'a> {
 	/// - `projection_matrix`: 투영 행렬.
 	//==============================================================================
 	pub fn draw_with_matrices(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		self.draw_line_ids(gl, renderer, view_matrix, projection_matrix);
 		let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix);
@@ -853,6 +860,7 @@ impl<'a> ToonDrawQueue<'a> {
 		if is_ambient_occlusion_applied {
 			renderer.set_ambient_occlusion_texture(None, 0.0);
 		}
+		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
 	//==============================================================================
