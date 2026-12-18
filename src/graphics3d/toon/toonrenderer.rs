@@ -3425,8 +3425,8 @@ pub struct ToonRenderer {
 	local_shadow_input: Option<ToonLocalShadowInput>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 프로그램의 정의와 색 텍스처 형식을 가른다)
 	color_space: ColorSpace,
-	/// create_texture 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다)
-	texture_quality_tracker: TextureQualityTracker,
+	/// create_texture, create_texture_async 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다, 비동기 퓨처가 같이 쥔다)
+	texture_quality_tracker: std::rc::Rc<TextureQualityTracker>,
 	/// 모서리 어둠. (원본 #ambientOcclusionInput, None 이면 기본 몸 프로그램)
 	ambient_occlusion_input: Option<ToonAmbientOcclusionInput>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) → 모서리 어둠 몸 칸. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
@@ -3852,6 +3852,31 @@ fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8],
 }
 
 //==============================================================================
+/// 다 올린 밉맵 텍스처에 품질(이방성, 해상도 한계)을 걸고 다시 걸기 목록에 넣기. (create_texture 와 ToonTextureFuture 가 같이 쓴다, 밉맵이 아니면 하지 않는다)
+/// - 원본은 올리는 자리에서 건다. 처음 값이면 아무것도 걸지 않아 GL 호출이 같다.
+//==============================================================================
+fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, width: u32, height: u32, options: ToonTextureOptions) {
+	if !options.is_mipmapped {
+		return;
+	}
+	let requested_anisotropy = if options.is_filtered { 0.0 } else { -1.0 };
+	let level_count = read_texture_level_count(width, height);
+	let texture_quality = read_texture_quality();
+	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
+	let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
+	if anisotropy > 0.0 || base_level > 0 {
+		unsafe {
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
+	}
+	texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
+}
+
+//==============================================================================
 /// 묶인 텍스처에 밉맵과 거르기, 감싸기 걸기. (upload_texture 와 ToonTextureFuture 가 다 올린 뒤 부른다)
 ///
 /// # 인자
@@ -3955,6 +3980,8 @@ pub struct ToonTextureFuture {
 	upload: Option<ToonTextureUpload>,
 	/// 이미 정해진 결과. (그 자리에서 끝난 것)
 	result: Option<Result<GlTexture, String>>,
+	/// 다 올린 밉맵 텍스처를 넣을 품질 다시 걸기 목록. (지은 툰 렌더러의 것)
+	texture_quality_tracker: std::rc::Rc<TextureQualityTracker>,
 }
 
 impl ToonTextureFuture {
@@ -4176,6 +4203,9 @@ impl std::future::Future for ToonTextureFuture {
 		let is_split = this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
 		if !is_split {
 			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
+			if let Ok(texture) = result {
+				apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+			}
 			this.close_upload();
 			return std::task::Poll::Ready(result);
 		}
@@ -4183,6 +4213,9 @@ impl std::future::Future for ToonTextureFuture {
 		match unsafe { upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) } {
 			Ok(true) => {
 				let texture = upload.texture.take();
+				if let Some(texture) = texture {
+					apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+				}
 				this.close_upload();
 				std::task::Poll::Ready(texture.ok_or_else(|| String::from("ToonTextureFuture: 텍스처가 없다")))
 			}
@@ -4371,7 +4404,7 @@ impl ToonRenderer {
 			outline_fade_distance: [0.0, 0.0],
 			local_shadow_input: None,
 			color_space,
-			texture_quality_tracker: TextureQualityTracker::new(),
+			texture_quality_tracker: std::rc::Rc::new(TextureQualityTracker::new()),
 			ambient_occlusion_input: None,
 			ambient_occlusion_program_table: HashMap::new(),
 			solid_variant_table: HashMap::new(),
@@ -5707,24 +5740,7 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn create_texture(&self, gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions) -> Result<GlTexture, String> {
 		let texture = upload_texture(gl, width, height, pixels, options, self.color_space)?;
-		if options.is_mipmapped {
-			// 품질 걸기. (원본은 올리는 자리에서 걸고, 처음 값이면 아무것도 걸지 않아 GL 호출이 같다)
-			let requested_anisotropy = if options.is_filtered { 0.0 } else { -1.0 };
-			let level_count = read_texture_level_count(width, height);
-			let texture_quality = read_texture_quality();
-			let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
-			let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
-			if anisotropy > 0.0 || base_level > 0 {
-				unsafe {
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-					apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-				}
-			}
-			self.texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
-		}
+		apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
 		Ok(texture)
 	}
 
@@ -5764,7 +5780,11 @@ impl ToonRenderer {
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			if texture_future.gl_owner.is_none() {
-				texture_future.result = Some(crate::core::image::Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| upload_texture(gl, width, height, &pixels, options, self.color_space)));
+				texture_future.result = Some(crate::core::image::Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| {
+					let texture = upload_texture(gl, width, height, &pixels, options, self.color_space)?;
+					apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
+					Ok(texture)
+				}));
 				return texture_future;
 			}
 			texture_future.decode = Some(ToonTextureDecode::Worker(crate::core::imagedecodepool::ImageDecodeJob::start_with(bytes, crate::core::image::Image::decode_texture_straight_pixels)));
@@ -5857,6 +5877,7 @@ impl ToonRenderer {
 			decode: None,
 			upload: None,
 			result: None,
+			texture_quality_tracker: self.texture_quality_tracker.clone(),
 		}
 	}
 
