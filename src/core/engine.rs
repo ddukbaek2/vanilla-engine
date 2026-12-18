@@ -438,7 +438,7 @@ pub struct Engine {
 	pointer_cursor: RefCell<PointerCursor>,
 	audio_manager: RefCell<AudioManager>,
 	pub(crate) platform_window: RefCell<Option<PlatformWindow>>,
-	frame_number: Cell<u64>,
+	pub(crate) frame_number: Cell<u64>,
 	version: Version,
 	is_exit_requested: Cell<bool>,
 	/// 그래픽. (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넣는다. 그리기 함수와 with_graphic 에 내어 준 동안은 비어 있다)
@@ -478,6 +478,8 @@ pub struct Engine {
 	modal_dialog_list: RefCell<std::collections::VecDeque<crate::core::modaldialog::ModalDialog>>,
 	/// 개발자 도구에서 고를 노드. (크롬 문맥 메뉴의 검사 자리, 그 노드를 가진 씬의 DevTools 가 꺼낸다)
 	dev_tools_inspect_request: std::cell::Cell<Option<crate::core::node::nodetree::NodeId>>,
+	/// 전역 LOD 배율. (LodGroup 의 화면 높이 비율에 곱한다, 기본 1)
+	lod_bias: Cell<f64>,
 	/// async 작업의 실행기. (EngineRunner 가 프레임마다 폴링한다)
 	pub(crate) task_executor: TaskExecutor,
 	/// 씬 내리기가 끝나면 풀 Promise. (unload_scene_async 는 그 씬, unload_all_scenes_async 는 그때의 모든 씬)
@@ -546,6 +548,7 @@ impl Engine {
 			graphic_error_listener_list: RefCell::new(Vec::new()),
 			modal_dialog_list: RefCell::new(std::collections::VecDeque::new()),
 			dev_tools_inspect_request: std::cell::Cell::new(None),
+			lod_bias: Cell::new(1.0),
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
 		};
@@ -2299,6 +2302,44 @@ impl Engine {
 	//==============================================================================
 	pub fn get_maximum_frame_per_second(&self) -> f64 {
 		self.engine_configuration.borrow().maximum_frame_per_second
+	}
+
+	//==============================================================================
+	/// 전역 LOD 배율 설정. (원본 setLodBias, 유니티 QualitySettings.lodBias, 실행 중에 바꿀 수 있다)
+	/// - LodGroup 이 화면 높이 비율에 곱한다. 1 보다 크면 멀리까지 고운 단계를 쓰고, 작으면 가까이서도 거친 단계로 바꾼다.
+	/// - 0 보다 크고 유한한 수가 아니면 1 로 둔다.
+	///
+	/// # 인자
+	/// - `lod_bias`: LOD 배율. (기본 1)
+	///
+	/// # 예제
+	/// 낮은 품질에서 거친 단계로 일찍 바꾸기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_lod_bias(0.7);
+	/// assert_eq!(engine.get_lod_bias(), 0.7);
+	/// engine.set_lod_bias(-1.0);
+	/// assert_eq!(engine.get_lod_bias(), 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_lod_bias(&self, lod_bias: f64) {
+		if !lod_bias.is_finite() || lod_bias <= 0.0 {
+			self.lod_bias.set(1.0);
+			return;
+		}
+		self.lod_bias.set(lod_bias);
+	}
+
+	//==============================================================================
+	/// 전역 LOD 배율 반환.
+	///
+	/// # 돌려줌
+	/// LOD 배율. (기본 1)
+	//==============================================================================
+	pub fn get_lod_bias(&self) -> f64 {
+		self.lod_bias.get()
 	}
 
 	//==============================================================================
