@@ -10,6 +10,7 @@
 - 세이브 슬롯(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)을 experimental 에서 misc 로 옮겨 vanilla:: 에서 바로 낸다. 이름, 동작, 기록 꼴은 그대로다.
 - Paint 선형 그러데이션: LinearGradient(CSS linear-gradient 와 같은 각도, 처음 180 위에서 아래로, 색 멈춤 둘 이상)와 Paint::set_linear_gradient, get_linear_gradient. 둥근 크기를 그대로 지키고 멈춤 사이는 Canvas2D 처럼 알파를 곱하지 않고 곧게 섞는다. 정점 색으로 그려 단색 Paint 와 같은 묶음에 쌓인다. 그림이 없는 Sprite 도 같다. Graphic::draw_round_rect_with_linear_gradient 를 더했고, UIDocument 는 linearGradient 칸으로 적고 읽는다.
 - BoxShadow 컴포넌트: 노드 content_size 의 둥근 네모가 드리우는 바깥 그림자(색, 밀기, 흐림 반경, 번짐, 모서리 반지름, CSS box-shadow 와 같은 뜻). 판을 칠하는 Paint 앞에 붙인다. 상자 밑은 잘라 내지 않는다. UIDocument 기본 표와 에디터 표에 들었다.
+- 프레임 프로파일러(개발용, 원본과 같음): EngineConfiguration::use_frame_profiler 나 환경 변수 VANILLA_PROFILE=1(웹은 주소 꼬리 ?profile)로 켜면 최근 120 프레임(FRAME_PROFILE_FRAME_COUNT)의 frame, cpu(update, draw), gpu 를 가운데값, 90 % 값, 최대값으로 모은다. 화면 오른쪽 위에 보이고 Engine::read_frame_profile() -> Option<FrameProfile>(웹은 window.vanillaFrameProfile 도)로 읽는다. set_frame_profiler_enabled, is_frame_profiler_enabled 로 실행 중에 켜고 끈다. GPU 는 데스크탑 GL TIME_ELAPSED, 웹 EXT_disjoint_timer_query_webgl2 질의로 엔진 범위(frame, shadowMap, localShadowMap, toonDrawQueue, postProcess, statistics)마다 total 과 self 를 재고, 게임은 Graphic::begin_gpu_scope(name), end_gpu_scope() 로 제 범위를 연다. 새 타입 FrameProfile, FrameTimeStatistics, GpuScopeProfile. 질의가 없는 기기는 CPU 시간과 그리기 수(툰 포함)만 낸다. 끄면(기본) 화면과 동작이 그대로다.
 
 ## 고친 것
 
@@ -20,7 +21,7 @@
 
 ## 옮기는 법
 
-- 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸을 더하거나 `..Default::default()` 로 나머지를 채운다.
+- 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
 - 옮기는 법: vanilla::experimental::savegame::X 는 0.4.3 한 판 동안 #[deprecated] 다시 내보내기로 남고 다음 판에 빠진다. use vanilla::{SaveGameManager, SaveSlotOptions} 처럼 바꾼다(rustc 는 이 다시 내보내기에 경고를 내지 않으니 이 줄을 보고 옮긴다).
 
 # 0.4.2 (2026-12-09)
