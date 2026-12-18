@@ -15,6 +15,8 @@
 - ToonRenderer::create_texture_async(gl, bytes, options) 가 ToonTextureFuture 를 돌려준다(엔진 작업에서 await). 주 스레드 밖에서 풀고, with_upload_bytes_per_frame(기본 4 MiB)을 넘는 그림은 줄 띠로 나눠 프레임마다 올린다(밉맵은 끝에 한 번). 애셋 경로나 주소는 create_texture_async_from_path(engine, gl, 경로, options) 로 준다(데스크탑은 애셋 폴더에서 읽고, 웹은 asset_base_url 기준으로 받는다, 원본 createTextureAsync 에 주소를 준 것과 같다). 데스크탑은 AVIF 와 SVG 를 풀지 못해 실패로 끝난다.
 - LodGroup, LodLevel: 거리에 따라 모형을 바꾸고 멀면 끈다(원본과 같은 셈, 유니티 LODGroup 꼴). 단계는 LodLevel { screen_relative_height, nodes }, update(camera) 는 고르기만, update_in_tree(camera, tree) 는 단계 노드 보이기까지 맞춘다. 원본에서 -1 인 값은 None. force_level, get_current_level, is_culled, set_bounds_from_mesh, calculate_screen_relative_height. Engine::set_lod_bias, get_lod_bias(전역 LOD 배율, 기본 1).
 - BackdropBlur 컴포넌트와 Graphic::draw_backdrop_blur 를 더했다(원본과 같은 셈, 같은 셰이더). set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 로 품질을 고르고, 끄면 대신 칠할 색을 칠한다.
+- 품질 단계 QualitySettings(QualityLevel, QualityItem, QualityValue, QualityValues, 기본 보통, Engine::get_quality_settings, EngineConfiguration 의 quality_level, quality_values). 원본과 같은 항목을 엔진 객체가 따른다(뷰 매니저, ToonView3D render_scale, ToonScreenOutline, ToonVfx, HumanSkinRenderer, 재질과 툰 텍스처의 이방성과 밉맵 한계). set_quality_following, is_quality_following, 설정 함수를 직접 부르면 따름을 끈다.
+- 화면 MSAA 길 EngineConfiguration::screen_msaa_path(ScreenMsaaPath::Canvas 기본, Engine). 데스크탑 창 표본 수는 처음 screen_msaa_sample_count 를 따르고, Engine 길은 실행 중 바로 바꾼다(창 표본 수와 같으면 창에 바로 그리고 다르면 화면 판). Graphic::get_screen_sample_count 와 짝 함수. ToonView3D 배율 판 MSAA 가 고정 4 대신 화면 표본 수를 따른다.
 
 ## 고친 것
 
@@ -25,7 +27,8 @@
 
 ## 옮기는 법
 
-- 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
+- Engine 길(screen_msaa_path = ScreenMsaaPath::Engine)에서는 GlContext 의 read_pixels 같은 읽기 함수와 bind_framebuffer(None) 이 화면 판을 가리킨다.
+- 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler, quality_level, quality_values, screen_msaa_path 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
 - 옮기는 법: vanilla::experimental::savegame::X 는 0.4.3 한 판 동안 #[deprecated] 다시 내보내기로 남고 다음 판에 빠진다. use vanilla::{SaveGameManager, SaveSlotOptions} 처럼 바꾼다(rustc 는 이 다시 내보내기에 경고를 내지 않으니 이 줄을 보고 옮긴다).
 
 # 0.4.2 (2026-12-09)
