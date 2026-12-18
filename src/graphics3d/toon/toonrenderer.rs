@@ -111,6 +111,7 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, Gl
 use crate::graphics3d::GlFramebuffer;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
+use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowMap, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonlightset::{ToonLightColorUsage, ToonLightModel, ToonLightSet, ToonPointLight, ToonShade, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_POINT_LIGHTS};
@@ -3424,6 +3425,8 @@ pub struct ToonRenderer {
 	local_shadow_input: Option<ToonLocalShadowInput>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 프로그램의 정의와 색 텍스처 형식을 가른다)
 	color_space: ColorSpace,
+	/// create_texture 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다)
+	texture_quality_tracker: TextureQualityTracker,
 	/// 모서리 어둠. (원본 #ambientOcclusionInput, None 이면 기본 몸 프로그램)
 	ambient_occlusion_input: Option<ToonAmbientOcclusionInput>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모프 칸인지) → 모서리 어둠 몸 칸. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
@@ -4368,6 +4371,7 @@ impl ToonRenderer {
 			outline_fade_distance: [0.0, 0.0],
 			local_shadow_input: None,
 			color_space,
+			texture_quality_tracker: TextureQualityTracker::new(),
 			ambient_occlusion_input: None,
 			ambient_occlusion_program_table: HashMap::new(),
 			solid_variant_table: HashMap::new(),
@@ -5689,6 +5693,7 @@ impl ToonRenderer {
 	///   GPU 가 읽을 때 선형으로 풀어 거르기와 밉맵이 선형 공간에서 일어나고, 셰이더는 받은 값을 선형 색으로 그대로 쓴다. (유니티, 언리얼의 sRGB 텍스처와 같음)
 	///   노멀, 마스크, 번호 같은 자료 텍스처는 is_color_data: false 로 RGBA8 에 그대로 올린다. (머티리얼 조각이 읽는 자료)
 	/// - 감마 색 공간(기본)은 is_color_data 와 상관없이 RGBA 로 올리고 셰이더가 색 텍스처를 pow 2.2 로 선형으로 바꾼다. (지금까지와 같음)
+	/// - 밉맵 텍스처는 품질 항목 TextureAnisotropy(강제일 때, 가까운 화소 거르기는 빼고)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 따른다. 올릴 때 걸고, 바뀌면 다음 begin_frame 에서 다시 건다.
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 지을 GL 컨텍스트.
@@ -5701,7 +5706,26 @@ impl ToonRenderer {
 	/// 지은 RGBA 텍스처. 너비나 높이가 0 이거나 바이트가 모자라거나 텍스처를 짓지 못하면 Err(오류 글).
 	//==============================================================================
 	pub fn create_texture(&self, gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions) -> Result<GlTexture, String> {
-		upload_texture(gl, width, height, pixels, options, self.color_space)
+		let texture = upload_texture(gl, width, height, pixels, options, self.color_space)?;
+		if options.is_mipmapped {
+			// 품질 걸기. (원본은 올리는 자리에서 걸고, 처음 값이면 아무것도 걸지 않아 GL 호출이 같다)
+			let requested_anisotropy = if options.is_filtered { 0.0 } else { -1.0 };
+			let level_count = read_texture_level_count(width, height);
+			let texture_quality = read_texture_quality();
+			let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
+			let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
+			if anisotropy > 0.0 || base_level > 0 {
+				unsafe {
+					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + BASE_COLOR_TEXTURE_UNIT);
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+					apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+				}
+			}
+			self.texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
+		}
+		Ok(texture)
 	}
 
 	//==============================================================================
@@ -5844,6 +5868,7 @@ impl ToonRenderer {
 	/// - `texture`: 지울 텍스처.
 	//==============================================================================
 	pub fn delete_texture(&self, gl: &crate::GlContext, texture: GlTexture) {
+		self.texture_quality_tracker.remove(texture);
 		unsafe {
 			crate::core::glstatecache::delete_texture(gl, texture);
 		}
@@ -6516,6 +6541,7 @@ impl ToonRenderer {
 	/// - `view_projection_matrix`: 보기와 투영 행렬. (투영 x 보기)
 	//==============================================================================
 	pub fn begin_frame(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4) {
+		self.texture_quality_tracker.apply_if_changed(gl);
 		self.view_projection_matrix = *view_projection_matrix;
 		self.frustum_planes = extract_frustum_planes(view_projection_matrix);
 		let frame_camera = read_frame_camera(view_projection_matrix);

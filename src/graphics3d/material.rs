@@ -24,6 +24,7 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -355,6 +356,19 @@ pub struct Material {
 	owns_textures: bool,
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처의 GPU 바이트 수. (밉맵 포함)
 	texture_byte_count: usize,
+	/// 기본 슬롯 그림 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, create_instance 사본과 같이 쓴다)
+	texture_quality_tracker: Rc<TextureQualityTracker>,
+}
+
+//==============================================================================
+/// 지은 텍스처와 그 값. (GPU 바이트 수, 밉 단계 수, 텍스처마다 준 이방성, 올릴 때 건 품질 값의 바뀜 차례 번호)
+//==============================================================================
+struct TextureCreation {
+	texture: GlTexture,
+	byte_count: usize,
+	level_count: u32,
+	requested_anisotropy: f64,
+	quality_change_serial: Option<u64>,
 }
 
 impl Material {
@@ -388,6 +402,7 @@ impl Material {
 			subsurface_factor: Cell::new(1.0),
 			owns_textures: true,
 			texture_byte_count: 0,
+			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 		}
 	}
 
@@ -464,6 +479,8 @@ impl Material {
 	/// 텍스처 생성. (이미지 서술 → GL 텍스처, 없으면 1x1 단색 대체)
 	/// - is_color_data: sRGB 로 저장된 색 텍스처, 하드웨어 디코드(SRGB8_ALPHA8)로 선형 공간 샘플링.
 	/// - anisotropy: 이방성 필터 단계. (확장 미지원 시 무시)
+	/// - 품질 항목 TextureAnisotropy(텍스처마다, 끔, 강제)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 올릴 때의 값으로 건다. 돌려준 텍스처는 부른 쪽 것이라 뒤에 품질이 바뀌어도 다시 걸지 않는다.
+	///   (기본 슬롯 텍스처는 머티리얼이 들고 있어 apply 에서 다시 건다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -487,23 +504,26 @@ impl Material {
 	/// ```
 	//==============================================================================
 	pub fn create_texture(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<GlTexture, String> {
-		let (texture, _) = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
-		Ok(texture)
+		let texture_creation = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
+		Ok(texture_creation.texture)
 	}
 
 	//==============================================================================
 	/// 기본 슬롯 텍스처 생성. (create_texture 와 같고, 지은 GPU 바이트를 이 머티리얼의 텍스처 바이트 수에 더한다)
 	//==============================================================================
 	fn create_owned_texture(&mut self, gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<GlTexture, String> {
-		let (texture, byte_count) = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
-		self.texture_byte_count += byte_count;
-		Ok(texture)
+		let texture_creation = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
+		self.texture_byte_count += texture_creation.byte_count;
+		if texture_creation.level_count > 1 {
+			self.texture_quality_tracker.add(texture_creation.texture, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
+		}
+		Ok(texture_creation.texture)
 	}
 
 	//==============================================================================
 	/// 텍스처 생성 본문. (GL 텍스처와 GPU 바이트 수, 단색은 1x1 4 바이트, 그림은 밉맵까지)
 	//==============================================================================
-	fn create_texture_with_byte_count(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<(GlTexture, usize), String> {
+	fn create_texture_with_byte_count(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<TextureCreation, String> {
 		let has_bytes = image_description.map(|description| !description.bytes.is_empty()).unwrap_or(false);
 		let has_source = image_description.map(|description| description.source.is_some()).unwrap_or(false);
 		let image_description = match image_description {
@@ -515,7 +535,7 @@ impl Material {
 					let texture = crate::core::glstatecache::create_texture(gl)?;
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 					gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&fallback_color)));
-					Ok((texture, 4))
+					Ok(TextureCreation { texture, byte_count: 4, level_count: 1, requested_anisotropy: 0.0, quality_change_serial: None })
 				};
 			}
 		};
@@ -551,15 +571,11 @@ impl Material {
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-			if image_description.anisotropy > 0.0 {
-				let has_anisotropic_extension = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
-				if has_anisotropic_extension {
-					let maximum_anisotropy = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-					let anisotropy = image_description.anisotropy.min(maximum_anisotropy as f64);
-					gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy as f32);
-				}
-			}
-			Ok((texture, compute_mipmap_byte_count(width, height)))
+			let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
+			let level_count = read_texture_level_count(width, height);
+			let texture_quality = read_texture_quality();
+			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+			Ok(TextureCreation { texture, byte_count: compute_mipmap_byte_count(width, height), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
 		}
 	}
 
@@ -697,6 +713,7 @@ impl Material {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn apply(&self, gl: &GlContext) {
+		self.texture_quality_tracker.apply_if_changed(gl);
 		let shader_program = &self.shader_program;
 		let base_color_factor_location = shader_program.get_uniform_location(gl, "baseColorFactor");
 		let metallic_factor_location = shader_program.get_uniform_location(gl, "metallicFactor");
@@ -811,6 +828,7 @@ impl Material {
 			subsurface_factor: Cell::new(self.subsurface_factor.get()),
 			owns_textures: false,
 			texture_byte_count: 0,
+			texture_quality_tracker: self.texture_quality_tracker.clone(),
 		}
 	}
 
@@ -943,6 +961,7 @@ impl Material {
 				crate::core::glstatecache::delete_texture(gl, texture);
 			}
 		}
+		self.texture_quality_tracker.clear();
 	}
 }
 

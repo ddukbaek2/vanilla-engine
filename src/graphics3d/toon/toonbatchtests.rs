@@ -1164,3 +1164,53 @@ fn quality_following_objects_follow_engine_quality_settings() {
 	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.8, 0.5, 0.5, 4));
 	assert!(!outline.is_quality_following(QualityItem::RenderScale));
 }
+
+//==============================================================================
+/// 텍스처 품질. (원본 tests/core/qualitysettingschrome.test.mjs 의 텍스처 품질 검사와 같은 차례)
+/// 낮음 단계(이방성 끔 1, 해상도 한계 1)로 재질과 툰 텍스처가 올라가고, 바뀌면 툰 렌더러가 다음 begin_frame 에서 다시 걸며, 재질 create_texture 로 돌려준 텍스처는 다시 걸지 않는다.
+//==============================================================================
+#[test]
+fn texture_quality_follows_engine_quality_settings() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::{QualityLevel, QualityValue};
+	use crate::graphics3d::material::{ImageDescription, ImageSource, Material};
+	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
+	use glow::HasContext;
+	use std::rc::Rc;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let engine = Engine::new(EngineConfiguration::new());
+	let has_anisotropy = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
+	let read_texture_state = |texture| unsafe {
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		let base_level = glow_context.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL);
+		let anisotropy = if has_anisotropy { glow_context.get_tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT) } else { -1.0 };
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		(base_level, anisotropy)
+	};
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	let image_source = ImageSource { width: 16, height: 16, pixels: vec![0; 16 * 16 * 4] };
+	let image_description = ImageDescription { source: Some(Rc::new(image_source)), anisotropy: 2.0, ..ImageDescription::default() };
+	let material_texture = Material::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
+	let low_anisotropy = if has_anisotropy { 1.0 } else { -1.0 };
+	assert_eq!(read_texture_state(material_texture), (1, low_anisotropy));
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let toon_texture = renderer.create_texture(gl, 16, 16, &[0; 16 * 16 * 4], ToonTextureOptions::default()).expect("툰 텍스처");
+	assert_eq!(read_texture_state(toon_texture), (1, low_anisotropy));
+	engine.get_quality_settings_mut().set_level(QualityLevel::Medium);
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(4));
+	assert_eq!(read_texture_state(toon_texture).0, 1);
+	renderer.begin_frame(gl, &Matrix4::create_identity());
+	renderer.end_frame(gl);
+	let forced_anisotropy = if has_anisotropy { 4.0 } else { -1.0 };
+	assert_eq!(read_texture_state(toon_texture), (0, forced_anisotropy));
+	assert_eq!(read_texture_state(material_texture).0, 1);
+	renderer.delete_texture(gl, toon_texture);
+	unsafe {
+		crate::core::glstatecache::delete_texture(gl, material_texture);
+	}
+	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+}
