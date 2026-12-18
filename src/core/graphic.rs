@@ -1811,6 +1811,12 @@ pub struct Graphic {
 	is_backdrop_blur_enabled: bool,
 	/// UI 뒤 흐림의 해상도 배율. (set_backdrop_blur_resolution_scale, 처음 1)
 	backdrop_blur_resolution_scale: f64,
+	/// UI 뒤 흐림 켜기가 품질 항목 BackdropBlurEnabled 를 따르는지. (처음 따름, set_backdrop_blur_enabled 를 부르면 끈다)
+	is_backdrop_blur_enabled_quality_following: bool,
+	/// UI 뒤 흐림 해상도 배율이 품질 항목 BackdropBlurResolutionScale 을 따르는지. (처음 따름, set_backdrop_blur_resolution_scale 을 부르면 끈다)
+	is_backdrop_blur_resolution_scale_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
+	applied_backdrop_blur_quality_change_serial: Option<u64>,
 	/// UI 뒤 흐림 그리개. (GL 자원은 처음 흐릴 때 짓는다)
 	backdrop_blur_renderer: BackdropBlurRenderer,
 	fill_color: Color,
@@ -2040,6 +2046,9 @@ impl Graphic {
 			particle_group_rect_list: Vec::with_capacity(SHADER_BLEND_PARTICLE_GROUP_CAPACITY),
 			is_backdrop_blur_enabled: true,
 			backdrop_blur_resolution_scale: 1.0,
+			is_backdrop_blur_enabled_quality_following: true,
+			is_backdrop_blur_resolution_scale_quality_following: true,
+			applied_backdrop_blur_quality_change_serial: None,
 			backdrop_blur_renderer: BackdropBlurRenderer::new(),
 			fill_color: Color::black(),
 			stroke_color: Color::black(),
@@ -5890,6 +5899,7 @@ impl Graphic {
 	/// - `is_backdrop_blur_enabled`: 그리면 참. (처음 참, 언리얼 Slate.ForceBackgroundBlurLowQualityOverride 의 반대)
 	//==============================================================================
 	pub fn set_backdrop_blur_enabled(&mut self, is_backdrop_blur_enabled: bool) {
+		self.is_backdrop_blur_enabled_quality_following = false;
 		self.is_backdrop_blur_enabled = is_backdrop_blur_enabled;
 	}
 
@@ -5914,7 +5924,91 @@ impl Graphic {
 		if !resolution_scale.is_finite() || resolution_scale <= 0.0 {
 			return;
 		}
+		self.is_backdrop_blur_resolution_scale_quality_following = false;
 		self.backdrop_blur_resolution_scale = resolution_scale.max(1.0 / 16.0).min(1.0);
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 그래픽이 따르는 항목은 BackdropBlurEnabled 와 BackdropBlurResolutionScale 둘이다. 다른 항목은 무시한다.
+	/// - set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 을 부르면 그 항목은 따르지 않고 준 값을 쓴다.
+	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::BackdropBlurEnabled, QualityItem::BackdropBlurResolutionScale)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// UI 뒤 흐림 켜기를 게임이 정했다가 다시 품질 단계에 맡기기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let mut graphic = engine.get_graphic_mut();
+	/// if let Some(graphic) = graphic.as_mut() {
+	/// 	graphic.set_backdrop_blur_enabled(false);
+	/// 	assert!(!graphic.is_quality_following(QualityItem::BackdropBlurEnabled));
+	/// 	graphic.set_quality_following(QualityItem::BackdropBlurEnabled, true);
+	/// 	assert!(graphic.is_quality_following(QualityItem::BackdropBlurEnabled));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: crate::core::qualitysettings::QualityItem, is_following: bool) {
+		match item {
+			crate::core::qualitysettings::QualityItem::BackdropBlurEnabled => {
+				self.is_backdrop_blur_enabled_quality_following = is_following;
+			}
+			crate::core::qualitysettings::QualityItem::BackdropBlurResolutionScale => {
+				self.is_backdrop_blur_resolution_scale_quality_following = is_following;
+			}
+			_ => {
+				return;
+			}
+		}
+		if is_following {
+			self.applied_backdrop_blur_quality_change_serial = None;
+		}
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (그래픽이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: crate::core::qualitysettings::QualityItem) -> bool {
+		match item {
+			crate::core::qualitysettings::QualityItem::BackdropBlurEnabled => {
+				self.is_backdrop_blur_enabled_quality_following
+			}
+			crate::core::qualitysettings::QualityItem::BackdropBlurResolutionScale => {
+				self.is_backdrop_blur_resolution_scale_quality_following
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 엔진이 프레임 머리에 부른다, 바뀜 차례 번호가 달라졌을 때만 따르는 항목을 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self, quality_settings: &crate::core::qualitysettings::QualitySettings) {
+		let change_serial = quality_settings.get_change_serial();
+		if self.applied_backdrop_blur_quality_change_serial == Some(change_serial) {
+			return;
+		}
+		self.applied_backdrop_blur_quality_change_serial = Some(change_serial);
+		let quality_values = quality_settings.read_values();
+		if self.is_backdrop_blur_enabled_quality_following {
+			self.is_backdrop_blur_enabled = quality_values.backdrop_blur_enabled;
+		}
+		if self.is_backdrop_blur_resolution_scale_quality_following {
+			self.backdrop_blur_resolution_scale = quality_values.backdrop_blur_resolution_scale;
+		}
 	}
 
 	//==============================================================================

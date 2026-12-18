@@ -5,11 +5,16 @@
 //!   자동이면 처음부터 가벼운 길(set_auto_lite_default, 손가락 기기 같은 것)이거나 FrameProbe 가 처지는 기기로 잰 때 가벼운 길이다.
 //! - 매 프레임 update(프레임 초, 최대 프레임) 를 부르면 자동일 때만 FrameProbe 로 잰다. 가벼운 길이 바뀐 프레임에 true 를 돌려준다.
 //! - 렌더 배율 상한: set_render_pixel_ratio_limits(보통, 가벼운 길) 로 주고 apply_render_pixel_ratio(view_manager) 가 바뀔 때만 건다. (0 이면 제한 없음)
+//! - 품질 단계 짝: set_quality_levels(보통, 가벼운 길) 로 주고 apply_quality_level(quality_settings) 가 is_lite 에 맞는 단계로 바꾼다. (단계 짝을 주지 않으면 건드리지 않는다)
+//!   자동 조절은 게임이 거버너를 지어 update 를 부를 때만 돈다. 엔진은 거버너를 짓지 않고 몰래 단계를 깎지 않는다.
 //! - 가벼운 길에서 무엇을 줄일지(그림자, 바깥선, 효과, 그리는 수)는 게임이 is_lite 를 읽어 정한다.
 //! - 주소: apply_search_text 는 쿼리 글("?light", "?a=1&light=0")을 받는다. 원본 URLSearchParams 처럼 읽는다.
 //!   (앞의 ? 하나를 떼고 & 로 나누며 빈 조각은 건너뛰고, 처음 = 에서 이름과 값을 가르고, + 는 빈칸, %XX 는 바이트로 풀어 UTF-8 로 읽는다. 같은 이름이 여럿이면 첫 값)
 //!   apply_page_query 는 웹에서 페이지 주소의 쿼리를 읽는다. 데스크탑은 페이지 주소가 없어 환경 변수 `VANILLA_<이름>`(대문자 뱀꼴, light → `VANILLA_LIGHT`)을 읽는다.
 //==============================================================================
+use crate::core::qualitysettings::{QualityLevel, QualitySettings};
+#[cfg(test)]
+use crate::core::qualitysettings::QualityValue;
 use crate::core::viewmanager::ViewManager;
 use crate::misc::frameprobe::FrameProbe;
 use crate::platform;
@@ -59,6 +64,8 @@ pub struct GraphicsQualityGovernor {
 	normal_max_render_pixel_ratio: f64,
 	lite_max_render_pixel_ratio: f64,
 	was_lite: bool,
+	normal_quality_level: Option<QualityLevel>,
+	lite_quality_level: Option<QualityLevel>,
 }
 
 impl Default for GraphicsQualityGovernor {
@@ -86,6 +93,8 @@ impl GraphicsQualityGovernor {
 			normal_max_render_pixel_ratio: 0.0,
 			lite_max_render_pixel_ratio: 0.0,
 			was_lite: false,
+			normal_quality_level: None,
+			lite_quality_level: None,
 		}
 	}
 
@@ -326,6 +335,81 @@ impl GraphicsQualityGovernor {
 		view_manager.set_max_render_pixel_ratio(max_render_pixel_ratio);
 		true
 	}
+
+	//==============================================================================
+	/// 품질 단계 짝 설정. (보통 길과 가벼운 길에서 고를 QualityLevel)
+	///
+	/// # 인자
+	/// - `normal_quality_level`: 가벼운 길이 아닐 때 고를 단계.
+	/// - `lite_quality_level`: 가벼운 길일 때 고를 단계.
+	///
+	/// # 예제
+	/// 가벼운 길로 바뀌면 품질 단계를 낮추기
+	/// ```rust
+	/// use vanilla::{GraphicsQualityGovernor, QualityLevel, QualitySettings};
+	///
+	/// let mut governor = GraphicsQualityGovernor::new();
+	/// governor.set_quality_levels(QualityLevel::High, QualityLevel::Low);
+	/// governor.set_lite_override(Some(true));
+	/// let mut quality_settings = QualitySettings::new(QualityLevel::High, &[]);
+	/// let is_applied = governor.apply_quality_level(&mut quality_settings);
+	/// assert!(is_applied);
+	/// assert_eq!(quality_settings.get_level(), QualityLevel::Low);
+	/// assert_eq!(governor.get_normal_quality_level(), Some(QualityLevel::High));
+	/// assert_eq!(governor.get_lite_quality_level(), Some(QualityLevel::Low));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_levels(&mut self, normal_quality_level: QualityLevel, lite_quality_level: QualityLevel) {
+		self.normal_quality_level = Some(normal_quality_level);
+		self.lite_quality_level = Some(lite_quality_level);
+	}
+
+	//==============================================================================
+	/// 보통 길의 품질 단계 반환. (원본 getNormalQualityLevel)
+	///
+	/// # 돌려줌
+	/// 보통 길의 단계. (주지 않았으면 None)
+	//==============================================================================
+	pub fn get_normal_quality_level(&self) -> Option<QualityLevel> {
+		self.normal_quality_level
+	}
+
+	//==============================================================================
+	/// 가벼운 길의 품질 단계 반환. (원본 getLiteQualityLevel)
+	///
+	/// # 돌려줌
+	/// 가벼운 길의 단계. (주지 않았으면 None)
+	//==============================================================================
+	pub fn get_lite_quality_level(&self) -> Option<QualityLevel> {
+		self.lite_quality_level
+	}
+
+	//==============================================================================
+	/// 품질 단계 걸기. (지금 길에 맞는 단계가 QualitySettings 의 지금 단계와 다를 때만, 걸었으면 true)
+	/// - 덮어쓴 항목은 건드리지 않는다. 단계 짝을 주지 않았으면 아무것도 하지 않는다.
+	///
+	/// # 인자
+	/// - `quality_settings`: 단계를 걸 품질 설정.
+	///
+	/// # 돌려줌
+	/// 새 단계를 걸었으면 true. (같아서 그대로 두었거나 단계 짝이 없으면 false)
+	//==============================================================================
+	pub fn apply_quality_level(&self, quality_settings: &mut QualitySettings) -> bool {
+		let (Some(normal_quality_level), Some(lite_quality_level)) = (self.normal_quality_level, self.lite_quality_level) else {
+			return false;
+		};
+		let quality_level = if self.is_lite() {
+			lite_quality_level
+		}
+		else {
+			normal_quality_level
+		};
+		if quality_settings.get_level() == quality_level {
+			return false;
+		}
+		quality_settings.set_level(quality_level);
+		true
+	}
 }
 
 //==============================================================================
@@ -426,5 +510,48 @@ mod tests {
 		assert!(governor.apply_render_pixel_ratio(&mut view_manager));
 		assert_eq!(view_manager.get_max_render_pixel_ratio(), 2.0);
 		assert!(!governor.apply_render_pixel_ratio(&mut view_manager));
+	}
+
+	//==============================================================================
+	/// 단계 짝을 주지 않으면 건드리지 않고, 가벼운 길에 따라 단계를 걸고 같으면 걸지 않는다. 덮어쓴 항목은 그대로다.
+	//==============================================================================
+	#[test]
+	fn quality_levels_apply_by_lite_path() {
+		let mut governor = GraphicsQualityGovernor::new();
+		let mut quality_settings = QualitySettings::new(QualityLevel::High, &[]);
+		governor.set_lite_override(Some(true));
+		assert_eq!(governor.get_normal_quality_level(), None);
+		assert!(!governor.apply_quality_level(&mut quality_settings));
+		assert_eq!(quality_settings.get_level(), QualityLevel::High);
+
+		quality_settings.set_value(QualityValue::RenderScale(0.5));
+		governor.set_quality_levels(QualityLevel::High, QualityLevel::Low);
+		assert_eq!(governor.get_lite_quality_level(), Some(QualityLevel::Low));
+		assert!(governor.apply_quality_level(&mut quality_settings));
+		assert_eq!(quality_settings.get_level(), QualityLevel::Low);
+		assert!(!governor.apply_quality_level(&mut quality_settings));
+		assert_eq!(quality_settings.read_values().render_scale, 0.5);
+		assert!(!quality_settings.read_values().shadow_enabled);
+		governor.set_lite_override(Some(false));
+		assert!(governor.apply_quality_level(&mut quality_settings));
+		assert_eq!(quality_settings.get_level(), QualityLevel::High);
+	}
+
+	//==============================================================================
+	/// 자동으로 처지는 기기를 재면 가벼운 길로 가고 단계가 내려간다. (update 를 부를 때만)
+	//==============================================================================
+	#[test]
+	fn slow_frames_lower_quality_level() {
+		let mut governor = GraphicsQualityGovernor::new();
+		let mut quality_settings = QualitySettings::new(QualityLevel::Ultra, &[]);
+		governor.set_quality_levels(QualityLevel::Ultra, QualityLevel::Low);
+		governor.get_frame_probe_mut().set_seconds(0.0, 1.0);
+		assert!(!governor.apply_quality_level(&mut quality_settings));
+		for _ in 0..40 {
+			governor.update(0.05, 60.0);
+		}
+		assert!(governor.is_lite());
+		assert!(governor.apply_quality_level(&mut quality_settings));
+		assert_eq!(quality_settings.get_level(), QualityLevel::Low);
 	}
 }

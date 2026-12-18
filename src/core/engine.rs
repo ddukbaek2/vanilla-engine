@@ -501,6 +501,10 @@ pub struct Engine {
 	dev_tools_inspect_request: std::cell::Cell<Option<crate::core::node::nodetree::NodeId>>,
 	/// 전역 LOD 배율. (LodGroup 의 화면 높이 비율에 곱한다, 기본 1)
 	lod_bias: Cell<f64>,
+	/// 전역 LOD 배율이 품질 항목 LodBias 를 따르는지. (처음 따름, set_lod_bias 를 부르면 끈다)
+	is_lod_bias_quality_following: Cell<bool>,
+	/// LOD 배율을 마지막으로 따른 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
+	applied_lod_bias_quality_change_serial: Cell<Option<u64>>,
 	/// async 작업의 실행기. (EngineRunner 가 프레임마다 폴링한다)
 	pub(crate) task_executor: TaskExecutor,
 	/// 씬 내리기가 끝나면 풀 Promise. (unload_scene_async 는 그 씬, unload_all_scenes_async 는 그때의 모든 씬)
@@ -581,6 +585,8 @@ impl Engine {
 			modal_dialog_list: RefCell::new(std::collections::VecDeque::new()),
 			dev_tools_inspect_request: std::cell::Cell::new(None),
 			lod_bias: Cell::new(1.0),
+			is_lod_bias_quality_following: Cell::new(true),
+			applied_lod_bias_quality_change_serial: Cell::new(None),
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
 			quality_settings: RefCell::new(quality_settings),
@@ -1833,6 +1839,16 @@ impl Engine {
 	//==============================================================================
 	fn apply_quality_changes_to_graphic(&self) {
 		let change_serial = self.quality_settings.borrow().get_change_serial();
+		// 그래픽(UI 뒤 흐림)과 엔진(LOD 배율)이 따르는 품질 항목. (바뀜 차례 번호가 달라졌을 때만)
+		if let Some(mut graphic) = self.get_graphic_mut() {
+			graphic.follow_quality_settings(&self.quality_settings.borrow());
+		}
+		if self.applied_lod_bias_quality_change_serial.get() != Some(change_serial) {
+			self.applied_lod_bias_quality_change_serial.set(Some(change_serial));
+			if self.is_lod_bias_quality_following.get() {
+				self.lod_bias.set(self.quality_settings.borrow().read_values().lod_bias);
+			}
+		}
 		if change_serial == self.applied_quality_change_serial.get() {
 			return;
 		}
@@ -2449,6 +2465,7 @@ impl Engine {
 	/// 전역 LOD 배율 설정. (원본 setLodBias, 유니티 QualitySettings.lodBias, 실행 중에 바꿀 수 있다)
 	/// - LodGroup 이 화면 높이 비율에 곱한다. 1 보다 크면 멀리까지 고운 단계를 쓰고, 작으면 가까이서도 거친 단계로 바꾼다.
 	/// - 0 보다 크고 유한한 수가 아니면 1 로 둔다.
+	/// - 부르면 품질 항목 LodBias 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `lod_bias`: LOD 배율. (기본 1)
@@ -2466,11 +2483,59 @@ impl Engine {
 	/// ```
 	//==============================================================================
 	pub fn set_lod_bias(&self, lod_bias: f64) {
+		self.is_lod_bias_quality_following.set(false);
 		if !lod_bias.is_finite() || lod_bias <= 0.0 {
 			self.lod_bias.set(1.0);
 			return;
 		}
 		self.lod_bias.set(lod_bias);
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 엔진이 따르는 항목은 LodBias 하나다. 다른 항목은 무시한다. (화면 MSAA 는 항상 품질 설정을 따른다)
+	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::LodBias)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// LOD 배율을 게임이 정했다가 다시 품질 단계에 맡기기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_lod_bias(0.7);
+	/// assert!(!engine.is_quality_following(QualityItem::LodBias));
+	/// engine.set_quality_following(QualityItem::LodBias, true);
+	/// assert!(engine.is_quality_following(QualityItem::LodBias));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&self, item: crate::core::qualitysettings::QualityItem, is_following: bool) {
+		if item != crate::core::qualitysettings::QualityItem::LodBias {
+			return;
+		}
+		self.is_lod_bias_quality_following.set(is_following);
+		if is_following {
+			self.applied_lod_bias_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (엔진이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: crate::core::qualitysettings::QualityItem) -> bool {
+		if item != crate::core::qualitysettings::QualityItem::LodBias {
+			return false;
+		}
+		self.is_lod_bias_quality_following.get()
 	}
 
 	//==============================================================================
@@ -4198,6 +4263,28 @@ mod tests {
 	use super::*;
 	use crate::core::scene::SceneBase;
 	use std::cell::Cell;
+
+	//==============================================================================
+	/// LOD 배율은 처음 품질 항목을 따르고, set_lod_bias 를 부르면 따르지 않고, 다시 따르게 하면 단계 값을 건다.
+	//==============================================================================
+	#[test]
+	fn lod_bias_follows_quality_item() {
+		use crate::core::qualitysettings::QualityItem;
+		let engine = Engine::new(EngineConfiguration::new());
+		assert!(engine.is_quality_following(QualityItem::LodBias));
+		assert!(!engine.is_quality_following(QualityItem::RenderScale));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Low);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 0.4);
+		engine.set_lod_bias(1.5);
+		assert!(!engine.is_quality_following(QualityItem::LodBias));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Ultra);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 1.5);
+		engine.set_quality_following(QualityItem::LodBias, true);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 2.0);
+	}
 
 	//==============================================================================
 	/// 시험용 씬. (create, destroy, 페이지 복원 훅이 불린 수를 센다)

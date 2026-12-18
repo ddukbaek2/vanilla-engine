@@ -55,7 +55,7 @@ const SKIN_SHADOW_SAMPLE_COUNT_MAXIMUM: i32 = 24;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 32;
+const QUALITY_ITEM_COUNT: usize = 35;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -225,6 +225,12 @@ pub enum QualityItem {
 	FrontHairShadowPath,
 	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration,
+	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
+	LodBias,
+	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
+	BackdropBlurEnabled,
+	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
+	BackdropBlurResolutionScale,
 }
 
 impl QualityItem {
@@ -262,6 +268,9 @@ impl QualityItem {
 		QualityItem::ViewNormalTarget,
 		QualityItem::FrontHairShadowPath,
 		QualityItem::ShadowPenetration,
+		QualityItem::LodBias,
+		QualityItem::BackdropBlurEnabled,
+		QualityItem::BackdropBlurResolutionScale,
 	];
 
 	//==============================================================================
@@ -367,6 +376,15 @@ impl QualityItem {
 			}
 			QualityItem::ShadowPenetration => {
 				"shadowPenetration"
+			}
+			QualityItem::LodBias => {
+				"lodBias"
+			}
+			QualityItem::BackdropBlurEnabled => {
+				"backdropBlurEnabled"
+			}
+			QualityItem::BackdropBlurResolutionScale => {
+				"backdropBlurResolutionScale"
 			}
 		}
 	}
@@ -477,6 +495,15 @@ impl QualityItem {
 			}
 			"shadowPenetration" => {
 				Some(QualityItem::ShadowPenetration)
+			}
+			"lodBias" => {
+				Some(QualityItem::LodBias)
+			}
+			"backdropBlurEnabled" => {
+				Some(QualityItem::BackdropBlurEnabled)
+			}
+			"backdropBlurResolutionScale" => {
+				Some(QualityItem::BackdropBlurResolutionScale)
 			}
 			_ => {
 				None
@@ -685,6 +712,12 @@ pub enum QualityValue {
 	FrontHairShadowPath(FrontHairShadowPath),
 	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration(bool),
+	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
+	LodBias(f64),
+	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
+	BackdropBlurEnabled(bool),
+	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
+	BackdropBlurResolutionScale(f64),
 }
 
 impl QualityValue {
@@ -800,6 +833,15 @@ impl QualityValue {
 			QualityValue::ShadowPenetration(_) => {
 				QualityItem::ShadowPenetration
 			}
+			QualityValue::LodBias(_) => {
+				QualityItem::LodBias
+			}
+			QualityValue::BackdropBlurEnabled(_) => {
+				QualityItem::BackdropBlurEnabled
+			}
+			QualityValue::BackdropBlurResolutionScale(_) => {
+				QualityItem::BackdropBlurResolutionScale
+			}
 		}
 	}
 }
@@ -874,6 +916,12 @@ pub struct QualityValues {
 	pub front_hair_shadow_path: FrontHairShadowPath,
 	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	pub shadow_penetration: bool,
+	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
+	pub lod_bias: f64,
+	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
+	pub backdrop_blur_enabled: bool,
+	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
+	pub backdrop_blur_resolution_scale: f64,
 }
 
 impl Default for QualityValues {
@@ -941,6 +989,9 @@ impl QualityValues {
 				view_normal_target: false,
 				front_hair_shadow_path: FrontHairShadowPath::Mesh,
 				shadow_penetration: false,
+				lod_bias: 0.4,
+				backdrop_blur_enabled: false,
+				backdrop_blur_resolution_scale: 0.25,
 				}
 			}
 			QualityLevel::Medium => {
@@ -977,6 +1028,9 @@ impl QualityValues {
 				view_normal_target: false,
 				front_hair_shadow_path: FrontHairShadowPath::Mesh,
 				shadow_penetration: true,
+				lod_bias: 1.0,
+				backdrop_blur_enabled: true,
+				backdrop_blur_resolution_scale: 1.0,
 				}
 			}
 			QualityLevel::High => {
@@ -1013,6 +1067,9 @@ impl QualityValues {
 				view_normal_target: true,
 				front_hair_shadow_path: FrontHairShadowPath::ScreenSpace,
 				shadow_penetration: true,
+				lod_bias: 1.0,
+				backdrop_blur_enabled: true,
+				backdrop_blur_resolution_scale: 1.0,
 				}
 			}
 			QualityLevel::Ultra => {
@@ -1049,6 +1106,9 @@ impl QualityValues {
 				view_normal_target: true,
 				front_hair_shadow_path: FrontHairShadowPath::ScreenSpace,
 				shadow_penetration: true,
+				lod_bias: 2.0,
+				backdrop_blur_enabled: true,
+				backdrop_blur_resolution_scale: 1.0,
 				}
 			}
 		}
@@ -1161,6 +1221,15 @@ impl QualityValues {
 			QualityItem::ShadowPenetration => {
 				QualityValue::ShadowPenetration(self.shadow_penetration)
 			}
+			QualityItem::LodBias => {
+				QualityValue::LodBias(self.lod_bias)
+			}
+			QualityItem::BackdropBlurEnabled => {
+				QualityValue::BackdropBlurEnabled(self.backdrop_blur_enabled)
+			}
+			QualityItem::BackdropBlurResolutionScale => {
+				QualityValue::BackdropBlurResolutionScale(self.backdrop_blur_resolution_scale)
+			}
 		}
 	}
 
@@ -1267,6 +1336,15 @@ impl QualityValues {
 			}
 			QualityValue::ShadowPenetration(value) => {
 				self.shadow_penetration = value;
+			}
+			QualityValue::LodBias(value) => {
+				self.lod_bias = value;
+			}
+			QualityValue::BackdropBlurEnabled(value) => {
+				self.backdrop_blur_enabled = value;
+			}
+			QualityValue::BackdropBlurResolutionScale(value) => {
+				self.backdrop_blur_resolution_scale = value;
 			}
 		}
 	}
@@ -2128,6 +2206,21 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::ShadowPenetration(value) => {
 			Some(QualityValue::ShadowPenetration(value))
 		}
+		QualityValue::LodBias(value) => {
+			if !value.is_finite() {
+				return None;
+			}
+			Some(QualityValue::LodBias(value.clamp(0.1, 8.0)))
+		}
+		QualityValue::BackdropBlurEnabled(value) => {
+			Some(QualityValue::BackdropBlurEnabled(value))
+		}
+		QualityValue::BackdropBlurResolutionScale(value) => {
+			if !value.is_finite() {
+				return None;
+			}
+			Some(QualityValue::BackdropBlurResolutionScale(value.clamp(0.0625, 1.0)))
+		}
 	}
 }
 
@@ -2307,6 +2400,15 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::ShadowPenetration => {
 			Some(QualityValue::ShadowPenetration(json_value.as_bool()?))
 		}
+		QualityItem::LodBias => {
+			read_quality_value(QualityValue::LodBias(json_value.as_f64()?))
+		}
+		QualityItem::BackdropBlurEnabled => {
+			Some(QualityValue::BackdropBlurEnabled(json_value.as_bool()?))
+		}
+		QualityItem::BackdropBlurResolutionScale => {
+			read_quality_value(QualityValue::BackdropBlurResolutionScale(json_value.as_f64()?))
+		}
 	}
 }
 
@@ -2455,6 +2557,15 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::ShadowPenetration(value) => {
 			serde_json::Value::from(value)
 		}
+		QualityValue::LodBias(value) => {
+			write_json_number(value)
+		}
+		QualityValue::BackdropBlurEnabled(value) => {
+			serde_json::Value::from(value)
+		}
+		QualityValue::BackdropBlurResolutionScale(value) => {
+			write_json_number(value)
+		}
 	}
 }
 
@@ -2473,6 +2584,44 @@ mod tests {
 		assert_eq!(quality_settings.read_values().screen_msaa_sample_count, 4);
 		assert_eq!(quality_settings.read_values().shadow_filter, ShadowFilter::Pcf3x3);
 		assert!(!quality_settings.is_custom());
+	}
+
+	//==============================================================================
+	/// LOD 배율과 UI 뒤 흐림 항목의 단계 값, 이름, 범위 자르기. (원본 시험과 같은 값)
+	//==============================================================================
+	#[test]
+	fn lod_bias_and_backdrop_blur_items() {
+		assert_eq!(QualityItem::ALL.len(), 35);
+		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
+		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
+		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");
+		let expected_list = [
+			(QualityLevel::Low, 0.4, false, 0.25),
+			(QualityLevel::Medium, 1.0, true, 1.0),
+			(QualityLevel::High, 1.0, true, 1.0),
+			(QualityLevel::Ultra, 2.0, true, 1.0),
+		];
+		for (level, lod_bias, backdrop_blur_enabled, backdrop_blur_resolution_scale) in expected_list {
+			let quality_values = QualityValues::from_level(level);
+			assert_eq!(quality_values.lod_bias, lod_bias);
+			assert_eq!(quality_values.backdrop_blur_enabled, backdrop_blur_enabled);
+			assert_eq!(quality_values.backdrop_blur_resolution_scale, backdrop_blur_resolution_scale);
+		}
+		let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		quality_settings.set_value(QualityValue::LodBias(100.0));
+		assert_eq!(quality_settings.read_values().lod_bias, 8.0);
+		quality_settings.set_value(QualityValue::LodBias(0.0));
+		assert_eq!(quality_settings.read_values().lod_bias, 0.1);
+		quality_settings.set_value(QualityValue::BackdropBlurResolutionScale(0.0));
+		assert_eq!(quality_settings.read_values().backdrop_blur_resolution_scale, 0.0625);
+		let change_serial = quality_settings.get_change_serial();
+		quality_settings.set_value(QualityValue::LodBias(f64::NAN));
+		assert_eq!(quality_settings.get_change_serial(), change_serial);
+		let json_text = quality_settings.to_json();
+		let mut other_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		assert!(other_settings.apply_json(&json_text).is_ok());
+		assert_eq!(other_settings.read_values().lod_bias, 0.1);
+		assert!(json_text.contains("lodBias"));
 	}
 
 	//==============================================================================
