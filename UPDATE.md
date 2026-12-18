@@ -8,6 +8,8 @@
 - 데스크탑: 엔진 설정 is_window_size_physical(기본 false)을 더했다. 켜면 window_size 를 set_window_size, read_monitor_size 와 같은 물리 픽셀로 읽어 창을 처음부터 그 크기로 짓는다(저장해 둔 해상도로 다시 열 때 기본 크기로 지었다가 바꾸지 않아도 된다). 끄면 전처럼 논리 크기다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기다.
 - ImageAsset 에 is_image_ready(), wait_for_image_ready()(ImageReadyFuture, Future<Output = Result<Rc<Image>, String>>, spawn_task 안에서 await), add_image_ready_handler(&engine, ImageReadyHandler)(Box<dyn FnOnce(Option<Rc<Image>>)>)를 더했다. 이미 끝났으면 바로 끝나고, 읽기 실패, unload, 다시 읽기, 요청 전 기다리기는 실패로 끝난다(원본과 같음). 데스크톱은 읽기가 곧 풀기라 같은 API 로 같게 동작한다.
 - 세이브 슬롯(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)을 experimental 에서 misc 로 옮겨 vanilla:: 에서 바로 낸다. 이름, 동작, 기록 꼴은 그대로다.
+- Paint 선형 그러데이션: LinearGradient(CSS linear-gradient 와 같은 각도, 처음 180 위에서 아래로, 색 멈춤 둘 이상)와 Paint::set_linear_gradient, get_linear_gradient. 둥근 크기를 그대로 지키고 멈춤 사이는 Canvas2D 처럼 알파를 곱하지 않고 곧게 섞는다. 정점 색으로 그려 단색 Paint 와 같은 묶음에 쌓인다. 그림이 없는 Sprite 도 같다. Graphic::draw_round_rect_with_linear_gradient 를 더했고, UIDocument 는 linearGradient 칸으로 적고 읽는다.
+- BoxShadow 컴포넌트: 노드 content_size 의 둥근 네모가 드리우는 바깥 그림자(색, 밀기, 흐림 반경, 번짐, 모서리 반지름, CSS box-shadow 와 같은 뜻). 판을 칠하는 Paint 앞에 붙인다. 상자 밑은 잘라 내지 않는다. UIDocument 기본 표와 에디터 표에 들었다.
 
 ## 고친 것
 
