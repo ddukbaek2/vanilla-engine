@@ -57,6 +57,7 @@ use crate::core::image::Image;
 use crate::core::inputmanager::InputManager;
 use crate::core::modaldialog::{ModalDialogHandle, ModalDialogKind};
 use crate::core::pointercursor::PointerCursor;
+use crate::core::qualitysettings::{QualityLevel, QualitySettings, QualityValue, ScreenMsaaPath};
 use crate::core::scene::{Scene, SceneId};
 use crate::core::task::{self, EngineContext, Promise, PromiseResolver, SceneContext, TaskExecutor, TaskHandle};
 use crate::core::timemanager::TimeManager;
@@ -181,6 +182,7 @@ pub struct EngineConfiguration {
 	///   true 면 캔버스 자체가 MSAA 라 화면에 옮기는 패스와 UI 가 표본마다 섞여 값이 더 든다.
 	///   (맥미니 2560x1440 툰 후처리 장면 GPU 처리량 6.89 → 6.49 ms, 끈 판 6.81 → 5.22 ms, 원본 같은 장면에서 잰 값)
 	/// - 예: engine_configuration.antialias = false; (ToonPostProcess 를 쓰는 게임)
+	/// - false 는 처음 품질 항목 screen_msaa_sample_count 를 0 으로 덮어쓴 것과 같다. (quality_values 가 준 값이 이긴다)
 	pub antialias: bool,
 	/// GPU 메모리 셈(개발용)을 처음부터 켤지. (원본 trackGpuMemory, 기본 false, 생성 때 정한다) 끄면 GL 짓기와 크기 정하기 호출이 깃발 하나만 보고 지나가 프레임에 드는 일이 없다.
 	/// - 켜면 엔진이 처음 짓는 자원까지 센다. 나중에 켜려면 Engine::enable_gpu_memory_tracking 이고 그 뒤에 지은 것부터 센다.
@@ -212,6 +214,19 @@ pub struct EngineConfiguration {
 	/// 3D 색 공간. (원본 colorSpace, 기본 Gamma, 생성 때 정한다. Linear 면 툰 렌더러, 후처리, 화면 바깥선, GLB 읽기가 선형 공간에서 빛을 셈한다, colorspace.rs 머리말)
 	/// - 2D(Graphic 의 2D 묶음, 글자, UI)는 어느 값이든 감마 공간에서 합성한다.
 	pub color_space: ColorSpace,
+	/// 처음 품질 단계. (원본 qualityLevel, None 이면 엔진 기본 QualityLevel::Medium 이 지금 엔진의 처음 값이다)
+	/// - 엔진이 이 단계로 품질 설정(Engine::get_quality_settings)을 짓는다. 실행 중에는 품질 설정의 set_level 로 바꾼다.
+	/// - 게임이 '처음 값은 최고' 를 원하면 처음 실행 때 set_level 로 고른다.
+	/// - 예: engine_configuration.quality_level = Some(QualityLevel::High);
+	pub quality_level: Option<QualityLevel>,
+	/// 처음 덮어쓸 품질 항목. (원본 qualityValues, 처음 빈 목록) 단계 값 위에 항목만 덮어쓴다.
+	/// - antialias 가 false 면 ScreenMsaaSampleCount(0) 을 덮어쓴 것과 같고, 여기에 ScreenMsaaSampleCount 를 주면 그 값이 이긴다.
+	/// - 예: engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
+	pub quality_values: Vec<QualityValue>,
+	/// 화면 MSAA 길. (원본 screenMsaaPath, ScreenMsaaPath::Engine 이 기본, 생성 때 정한다)
+	/// - Engine 은 창(캔버스)을 멀티샘플 없이 짓고 엔진이 화면 판(멀티샘플 렌더버퍼)에 그려 프레임 끝에 창으로 푼다. 실행 중 바꾼 screen_msaa_sample_count 가 다음 프레임부터 걸린다.
+	/// - Canvas 는 처음 screen_msaa_sample_count 로 창의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)을 정하고, 실행 중 바꾸면 다음 실행부터 걸린다.
+	pub screen_msaa_path: ScreenMsaaPath,
 }
 
 impl EngineConfiguration {
@@ -256,6 +271,9 @@ impl EngineConfiguration {
 			document_language: String::new(),
 			document_meta_list: Vec::new(),
 			color_space: ColorSpace::Gamma,
+			quality_level: None,
+			quality_values: Vec::new(),
+			screen_msaa_path: ScreenMsaaPath::Engine,
 		}
 	}
 }
@@ -484,6 +502,8 @@ pub struct Engine {
 	pub(crate) task_executor: TaskExecutor,
 	/// 씬 내리기가 끝나면 풀 Promise. (unload_scene_async 는 그 씬, unload_all_scenes_async 는 그때의 모든 씬)
 	pending_unload_resolver_list: RefCell<Vec<(Option<SceneId>, PromiseResolver<()>)>>,
+	/// 품질 설정. (EngineConfiguration 의 quality_level, quality_values 로 짓는다, 원본 #qualitySettings)
+	quality_settings: RefCell<QualitySettings>,
 }
 
 impl Engine {
@@ -502,6 +522,13 @@ impl Engine {
 		let reference_resolution_size = engine_configuration.reference_resolution_size;
 		let view_scale_mode = engine_configuration.view_scale_mode;
 		let color_space = engine_configuration.color_space;
+		// 처음 품질 값. (antialias false 는 화면 MSAA 0 을 덮어쓴 것과 같고, quality_values 가 준 값이 이긴다)
+		let mut initial_quality_value_list = Vec::new();
+		if !engine_configuration.antialias {
+			initial_quality_value_list.push(QualityValue::ScreenMsaaSampleCount(0));
+		}
+		initial_quality_value_list.extend_from_slice(&engine_configuration.quality_values);
+		let quality_settings = QualitySettings::new(engine_configuration.quality_level.unwrap_or_default(), &initial_quality_value_list);
 		if engine_configuration.track_gpu_memory {
 			crate::core::gpumemorytracker::enable();
 		}
@@ -551,6 +578,7 @@ impl Engine {
 			lod_bias: Cell::new(1.0),
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
+			quality_settings: RefCell::new(quality_settings),
 		};
 		// 데스크탑: 원본 생성자처럼 지금 그래픽을 짓는다. (주 스레드면 이벤트 루프와 숨긴 창, GL 컨텍스트를 만들고 run 은 그 창을 보인다. 못 지으면 지금처럼 run 이 짓는다)
 		// 엔진은 지우지 않는다. 프로그램 끝까지 사는 자리에 두고 전역 엔진으로 적어, 만든 직후부터 Engine::get_engine 이 이 엔진을 준다.
@@ -1769,6 +1797,7 @@ impl Engine {
 				*self.pending_default_font_handle.borrow_mut() = Some(load_handle);
 			}
 		}
+		self.quality_settings.borrow_mut().read_device_limits_from(graphic.get_gl());
 		*self.graphic.borrow_mut() = Some(graphic);
 	}
 
@@ -2254,6 +2283,77 @@ impl Engine {
 	//==============================================================================
 	pub fn get_color_space(&self) -> ColorSpace {
 		self.color_space
+	}
+
+	//==============================================================================
+	/// 품질 설정 반환. (원본 getQualitySettings, EngineConfiguration 의 quality_level, quality_values 로 지은 것)
+	/// - 바꾸려면 get_quality_settings_mut 이다. 바뀜 알림은 다음 프레임 첫머리에 엔진이 빌림을 놓고 부르므로 알림 안에서 다시 빌려도 된다.
+	///
+	/// # 돌려줌
+	/// 엔진의 품질 설정.
+	///
+	/// # 예제
+	/// 처음 단계와 덮어쓴 값 읽기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem, QualityLevel, QualityValue};
+	///
+	/// let mut engine_configuration = EngineConfiguration::new();
+	/// engine_configuration.quality_level = Some(QualityLevel::Low);
+	/// engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
+	/// let engine = Engine::new(engine_configuration);
+	/// let quality_settings = engine.get_quality_settings();
+	/// assert_eq!(quality_settings.get_level(), QualityLevel::Low);
+	/// assert_eq!(quality_settings.get_value(QualityItem::RenderScale), QualityValue::RenderScale(0.75));
+	/// ```
+	//==============================================================================
+	#[track_caller]
+	pub fn get_quality_settings(&self) -> Ref<'_, QualitySettings> {
+		crate::core::globalengine::borrow_engine_field(&self.quality_settings, "Engine::get_quality_settings", "품질 설정")
+	}
+
+	//==============================================================================
+	/// 품질 설정 반환. (변경용)
+	/// - 플레이어 설정 화면에서 단계를 고르거나 항목을 바꾼다. 바꾼 값은 다음 프레임부터 걸린다.
+	///
+	/// # 돌려줌
+	/// 엔진의 품질 설정.
+	///
+	/// # 예제
+	/// 플레이어가 고른 단계와 화면 MSAA 걸기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityLevel, QualityValue};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let mut quality_settings = engine.get_quality_settings_mut();
+	/// quality_settings.set_level(QualityLevel::High);
+	/// quality_settings.set_value(QualityValue::ScreenMsaaSampleCount(2));
+	/// assert_eq!(quality_settings.read_values().screen_msaa_sample_count, 2);
+	/// ```
+	//==============================================================================
+	#[track_caller]
+	pub fn get_quality_settings_mut(&self) -> RefMut<'_, QualitySettings> {
+		crate::core::globalengine::borrow_engine_field_mut(&self.quality_settings, "Engine::get_quality_settings_mut", "품질 설정")
+	}
+
+	//==============================================================================
+	/// 품질 설정의 모아 둔 바뀜 알리기. (프레임 첫머리, 빌림을 놓고 리스너를 부른다, 알림 중에 뺀 리스너는 부르지 않는다)
+	//==============================================================================
+	fn dispatch_quality_changes(&self) {
+		let notification = self.quality_settings.borrow_mut().take_change_notification();
+		let notification = match notification {
+			Some(notification) => {
+				notification
+			}
+			None => {
+				return;
+			}
+		};
+		for (listener_id, listener) in notification.listener_entry_list.iter() {
+			if !self.quality_settings.borrow().is_listener_registered(*listener_id) {
+				continue;
+			}
+			notification.call_listener(listener);
+		}
 	}
 
 	//==============================================================================
@@ -3575,6 +3675,9 @@ impl EngineRunner {
 		// 바이트가 온 글꼴 등록.
 		self.register_pending_fonts();
 
+		// 품질 설정의 바뀜 알림. (지난 프레임 뒤로 바꾼 것을 프레임 첫머리에 한 번 모아 부른다, 원본 Engine.updateEngine 과 같은 자리)
+		self.engine.dispatch_quality_changes();
+
 		// 컨텍스트를 잃은 동안은 그리지 않고 씬 갱신만 한다. (원본 Engine.updateEngine 의 isContextLost)
 		let is_context_lost = self.engine.get_graphic().map(|graphic| graphic.is_context_lost()).unwrap_or(false);
 
@@ -4834,5 +4937,45 @@ mod tests {
 		let window_icon_path = engine.resolve_asset_path(&borrowed_configuration.window_icon_path);
 		assert!(window_icon_path.ends_with("icon.png"));
 		assert_eq!(engine.get_maximum_frame_per_second(), borrowed_configuration.maximum_frame_per_second);
+	}
+
+	//==============================================================================
+	/// 품질 설정: antialias false 는 화면 MSAA 0, quality_values 가 이기고, 단계 기본은 보통이다.
+	/// 바뀜 알림은 프레임 첫머리에 한 번 가고, 알림 안에서 품질 설정을 다시 빌려도 된다.
+	//==============================================================================
+	#[test]
+	fn quality_settings_follow_configuration_and_notify_at_frame_start() {
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.antialias = false;
+		let engine = Engine::new(engine_configuration);
+		assert_eq!(engine.get_quality_settings().get_level(), QualityLevel::Medium);
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 0);
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.antialias = false;
+		engine_configuration.quality_values = vec![QualityValue::ScreenMsaaSampleCount(2)];
+		let engine = Engine::new(engine_configuration);
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 2);
+
+		let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+		let mut engine_runner = EngineRunner::new(Engine::new(EngineConfiguration::new()), CountingScene::create_boxed(&counts[0], &counts[1], &counts[2]));
+		let engine = engine_runner.engine;
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 4);
+		let received_list: Rc<RefCell<Vec<(QualityLevel, Vec<crate::core::qualitysettings::QualityItem>)>>> = Rc::new(RefCell::new(Vec::new()));
+		let listener_received_list = received_list.clone();
+		engine.get_quality_settings_mut().add_change_listener(Box::new(move |_values, changed_item_list| {
+			let level = Engine::get_engine().unwrap().get_quality_settings().get_level();
+			listener_received_list.borrow_mut().push((level, changed_item_list.to_vec()));
+		}));
+		engine_runner.update_engine();
+		assert!(received_list.borrow().is_empty());
+		engine.get_quality_settings_mut().set_level(QualityLevel::High);
+		engine.get_quality_settings_mut().set_value(QualityValue::Fxaa(true));
+		assert!(received_list.borrow().is_empty());
+		engine_runner.update_engine();
+		engine_runner.update_engine();
+		let received_list = received_list.borrow();
+		assert_eq!(received_list.len(), 1);
+		assert_eq!(received_list[0].0, QualityLevel::High);
+		assert!(received_list[0].1.contains(&crate::core::qualitysettings::QualityItem::Fxaa));
 	}
 }
