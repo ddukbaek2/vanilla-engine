@@ -1,6 +1,7 @@
 //==============================================================================
 //! 툰 머티리얼과 인스턴스 꼴. (vanilla.js graphics3d/toon/toonmaterial.js)
 //! - ToonMaterial: ToonRenderer 의 몸 셰이더에 끼울 셰이더 조각, 게임마다의 확장 자리.
+//!   번호, 이름, 조각과 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 든다. 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다.
 //!   엔진의 표준 기능(텍스처, 빛, 틴트, 섞기)으로 되지 않는 무늬나 연출만 조각으로 넣는다. 조각이 없는 칸은 엔진의 빈 함수가 들어간다.
 //!   - uniform_chunk: 조각 셰이더의 맨 위 칸에 들어간다. 유니폼, 상수, 함수, 정점 조각이 내보낸 in 을 적는다.
 //!   - surface_chunk: void applySurface(inout ToonSurface surface) 를 정의한다. 엔진이 꼭짓점 색, 텍스처, 데칼을 셈한 뒤, 틴트와 빛 전에 부른다.
@@ -64,6 +65,7 @@
 //! ```
 //! <!-- image: toon-material.webp -->
 //==============================================================================
+use crate::graphics3d::materialbase::{CullMode, MaterialBase};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -85,8 +87,7 @@ pub const TOON_INSTANCE_LINE_ID_NAME: &str = "instanceLineId";
 /// 선 번호 어트리뷰트의 자리. (사용자 어트리뷰트의 마지막 자리, 선의 판 셰이더가 이 자리에서 읽는다)
 pub const TOON_INSTANCE_LINE_ID_LOCATION: u32 = TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + TOON_MAXIMUM_INSTANCE_ATTRIBUTES as u32 - 1;
 
-/// 머티리얼과 인스턴스 꼴마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 기본)
-static NEXT_MATERIAL_ID: AtomicU32 = AtomicU32::new(1);
+/// 인스턴스 꼴마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 기본, 머티리얼 번호는 MaterialBase 가 준다)
 static NEXT_INSTANCE_LAYOUT_ID: AtomicU32 = AtomicU32::new(1);
 
 //==============================================================================
@@ -229,8 +230,8 @@ pub struct ToonMaterialChunks {
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct ToonMaterial {
-	id: u32,
-	chunks: ToonMaterialChunks,
+	/// 번호, 이름, 조각과 재질 상태. (원본은 MaterialBase 를 상속한다, 면 버리기 처음 값 Back, 안개 받음 처음 값 false)
+	material_base: MaterialBase,
 	/// 유니폼 조각의 샘플러 수. (원본 #samplerCount, 조각이 바뀌지 않아 지을 때 센다)
 	sampler_count: usize,
 }
@@ -247,7 +248,31 @@ impl ToonMaterial {
 	//==============================================================================
 	pub fn new(chunks: ToonMaterialChunks) -> ToonMaterial {
 		let sampler_count = read_sampler_count(&chunks.uniform_chunk);
-		ToonMaterial { id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed), chunks, sampler_count }
+		let material_base = MaterialBase::new(chunks);
+		material_base.initialize_defaults(CullMode::Back, false);
+		ToonMaterial { material_base, sampler_count }
+	}
+
+	//==============================================================================
+	/// 재질 바탕 반환. (그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개, 원본은 ToonMaterial 이 MaterialBase 를 상속해 바로 부른다)
+	/// - 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다.
+	///
+	/// # 돌려줌
+	/// 이 머티리얼의 재질 바탕.
+	///
+	/// # 예제
+	/// 툰 재질의 처음 값 읽기
+	/// ```rust
+	/// use vanilla::{CullMode, ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// assert_eq!(material.get_material_base().get_cull_mode(), CullMode::Back);
+	/// assert!(!material.get_material_base().get_receives_fog());
+	/// assert_eq!(material.get_material_base().get_id(), material.get_id());
+	/// ```
+	//==============================================================================
+	pub fn get_material_base(&self) -> &MaterialBase {
+		&self.material_base
 	}
 
 	//==============================================================================
@@ -257,7 +282,7 @@ impl ToonMaterial {
 	/// 머티리얼 번호.
 	//==============================================================================
 	pub fn get_id(&self) -> u32 {
-		self.id
+		self.material_base.get_id()
 	}
 
 	//==============================================================================
@@ -267,7 +292,7 @@ impl ToonMaterial {
 	/// 이름. (주지 않았으면 빈 글)
 	//==============================================================================
 	pub fn get_name(&self) -> &str {
-		&self.chunks.name
+		self.material_base.get_name()
 	}
 
 	//==============================================================================
@@ -277,7 +302,7 @@ impl ToonMaterial {
 	/// 유니폼 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_uniform_chunk(&self) -> &str {
-		&self.chunks.uniform_chunk
+		self.material_base.get_uniform_chunk()
 	}
 
 	//==============================================================================
@@ -287,7 +312,7 @@ impl ToonMaterial {
 	/// 표면 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_surface_chunk(&self) -> &str {
-		&self.chunks.surface_chunk
+		self.material_base.get_surface_chunk()
 	}
 
 	//==============================================================================
@@ -297,7 +322,7 @@ impl ToonMaterial {
 	/// 빛 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_light_chunk(&self) -> &str {
-		&self.chunks.light_chunk
+		self.material_base.get_light_chunk()
 	}
 
 	//==============================================================================
@@ -307,7 +332,7 @@ impl ToonMaterial {
 	/// 정점 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_vertex_chunk(&self) -> &str {
-		&self.chunks.vertex_chunk
+		self.material_base.get_vertex_chunk()
 	}
 
 	//==============================================================================

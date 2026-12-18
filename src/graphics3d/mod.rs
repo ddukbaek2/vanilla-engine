@@ -25,6 +25,7 @@ pub mod bloomeffect;
 pub mod fbxloader;
 pub mod jointblock;
 pub mod material;
+pub mod materialbase;
 pub mod rendertarget;
 pub mod shadowmap;
 pub mod skinnedmodel;

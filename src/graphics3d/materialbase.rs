@@ -1,0 +1,570 @@
+//==============================================================================
+//! 재질 바탕. (vanilla.js graphics3d/materialbase.js)
+//! - MaterialBase: 모든 셰이딩 모형의 재질이 같이 드는 상태. PBR Material 과 ToonMaterial 이 하나씩 들고 get_material_base 로 내준다.
+//!   (원본은 MaterialBase 를 상속한다. 러스트는 컴포넌트의 ComponentBase 와 get_component_base 처럼 담아서 내준다)
+//! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
+//!   유니티 Material(renderQueue, EnableKeyword), 언리얼 Blend Mode 와 Two Sided, 고도 BaseMaterial3D, three.js Material(side, depthTest, depthWrite, alphaTest) 의 공통 칸과 같은 자리다.
+//! - 이 판에서는 값을 담아 두기만 하고 렌더러는 아직 읽지 않는다. 그리기는 지금처럼 렌더러와 그리기 꼴(그리기 옵션)이 정한다.
+//! - 셰이더 조각과 이름은 생성 때 받고 바뀌지 않는다. (ToonMaterial 이 몸 셰이더에 끼운다, 렌더러가 번호로 프로그램을 캐시한다)
+//! - 값을 바꾸는 함수는 &self 로 받고(Cell, RefCell), 값이 실제로 바뀔 때만 바뀜 차례 번호(get_version)를 하나 올린다.
+//==============================================================================
+use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// 그리기 차례 값의 범위. (-1 은 셰이딩 모형과 그리기 꼴이 정함, 유니티 Material.renderQueue 와 같은 범위)
+const RENDER_QUEUE_FROM_SHADER: i32 = -1;
+const RENDER_QUEUE_MAXIMUM: i32 = 5000;
+
+/// 재질마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 재질 없음)
+static NEXT_MATERIAL_ID: AtomicU32 = AtomicU32::new(1);
+
+//==============================================================================
+/// 면 버리기. (Back 은 뒷면을 버림, Front 는 앞면을 버림, Off 는 양면을 그림)
+/// - 유니티 셰이더의 Cull Back, Front, Off 와 같다. (three.js 의 side FrontSide, BackSide, DoubleSide 와 거꾸로 짝이다)
+///
+/// # 예제
+/// 양면으로 그릴 재질
+/// ```rust
+/// use vanilla::{CullMode, ToonMaterial, ToonMaterialChunks};
+///
+/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("leaf"), ..ToonMaterialChunks::default() });
+/// material.get_material_base().set_cull_mode(CullMode::Off);
+/// assert_eq!(material.get_material_base().get_cull_mode(), CullMode::Off);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CullMode {
+	/// 뒷면을 버린다. (툰 재질의 처음 값)
+	#[default]
+	Back,
+	/// 앞면을 버린다. (뒷면만 그린다)
+	Front,
+	/// 버리지 않고 양면을 그린다. (PBR 재질 Material 의 처음 값)
+	Off,
+}
+
+//==============================================================================
+/// 간접광(바탕빛)을 받는 길. (Auto 는 렌더러가 정함, Hemisphere 는 하늘과 땅 반구, Probe 는 라이트 프로브, Lightmap 은 구운 라이트맵)
+/// - 유니티 MeshRenderer 의 Receive Global Illumination(Light Probes, Lightmaps) 자리다. 반구 밖의 길은 렌더러가 그 길을 갖춘 판부터 읽는다.
+///
+/// # 예제
+/// 정적 배경 재질이 라이트맵을 받게 하기
+/// ```rust
+/// use vanilla::{IndirectSource, ToonMaterial, ToonMaterialChunks};
+///
+/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+/// material.get_material_base().set_receives_indirect(IndirectSource::Lightmap);
+/// assert_eq!(material.get_material_base().get_receives_indirect(), IndirectSource::Lightmap);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndirectSource {
+	/// 렌더러가 정한다. (처음 값)
+	#[default]
+	Auto,
+	/// 하늘과 땅 반구 바탕빛.
+	Hemisphere,
+	/// 라이트 프로브.
+	Probe,
+	/// 구운 라이트맵.
+	Lightmap,
+}
+
+//==============================================================================
+/// 재질 바탕. (모든 셰이딩 모형의 재질이 같이 드는 상태, 원본 MaterialBase)
+///
+/// # 예제
+/// 재질의 그리기 상태를 정하고 바뀜 차례 번호로 다시 올릴지 가르기
+/// ```rust
+/// use vanilla::{CullMode, ToonBlendMode, ToonMaterial, ToonMaterialChunks};
+///
+/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("glass"), ..ToonMaterialChunks::default() });
+/// let material_base = material.get_material_base();
+/// let version = material_base.get_version();
+/// material_base.set_blend_mode(Some(ToonBlendMode::Premultiplied));
+/// material_base.set_render_queue(3000);
+/// material_base.set_depth_write(false);
+/// material_base.set_cull_mode(CullMode::Off);
+/// material_base.enable_keyword("rimLight");
+/// assert_ne!(material_base.get_version(), version);
+/// assert!(material_base.is_keyword_enabled("rimLight"));
+/// ```
+//==============================================================================
+#[derive(Clone, Debug)]
+pub struct MaterialBase {
+	id: u32,
+	version: Cell<u32>,
+	chunks: ToonMaterialChunks,
+	/// 그리기 차례 값. (-1 이면 셰이딩 모형과 그리기 꼴이 정함)
+	render_queue: Cell<i32>,
+	/// 섞는 방식. (None 이면 섞지 않음, 불투명)
+	blend_mode: Cell<Option<ToonBlendMode>>,
+	cull_mode: Cell<CullMode>,
+	depth_test: Cell<bool>,
+	depth_write: Cell<bool>,
+	/// 알파 시험 문턱. (0 이면 끔)
+	alpha_cutoff: Cell<f64>,
+	keyword_set: RefCell<BTreeSet<String>>,
+	casts_shadow: Cell<bool>,
+	receives_shadow: Cell<bool>,
+	receives_indirect: Cell<IndirectSource>,
+	receives_fog: Cell<bool>,
+}
+
+impl MaterialBase {
+	//==============================================================================
+	/// 생성.
+	///
+	/// # 인자
+	/// - `chunks`: 이름과 셰이더 조각. (빈 글인 칸은 엔진의 빈 함수, 툰 밖의 재질은 ToonMaterialChunks::default())
+	///
+	/// # 돌려줌
+	/// 새 재질 바탕. (번호는 재질마다 다르다, 그리기 차례 -1, 섞지 않음, 면 버리기 Back, 깊이 시험과 쓰기 켬, 알파 시험 꺼짐, 키워드 없음, 그림자 드리움과 받음 켬, 간접광 Auto, 안개 받음 켬)
+	//==============================================================================
+	pub fn new(chunks: ToonMaterialChunks) -> MaterialBase {
+		MaterialBase {
+			id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed),
+			version: Cell::new(0),
+			chunks,
+			render_queue: Cell::new(RENDER_QUEUE_FROM_SHADER),
+			blend_mode: Cell::new(None),
+			cull_mode: Cell::new(CullMode::Back),
+			depth_test: Cell::new(true),
+			depth_write: Cell::new(true),
+			alpha_cutoff: Cell::new(0.0),
+			keyword_set: RefCell::new(BTreeSet::new()),
+			casts_shadow: Cell::new(true),
+			receives_shadow: Cell::new(true),
+			receives_indirect: Cell::new(IndirectSource::Auto),
+			receives_fog: Cell::new(true),
+		}
+	}
+
+	//==============================================================================
+	/// 셰이딩 모형마다의 처음 값 넣기. (원본 initializeDefaults, 담는 재질의 생성이 부른다, 바뀜 차례 번호를 올리지 않는다)
+	//==============================================================================
+	pub(crate) fn initialize_defaults(&self, cull_mode: CullMode, receives_fog: bool) {
+		self.cull_mode.set(cull_mode);
+		self.receives_fog.set(receives_fog);
+	}
+
+	//==============================================================================
+	/// 같은 상태의 새 재질 바탕 만들기. (원본 copyMaterialBaseFrom, 새 번호, 바뀜 차례 번호 0, 사본을 만드는 재질이 부른다)
+	//==============================================================================
+	pub(crate) fn create_copy(&self) -> MaterialBase {
+		let mut material_base = self.clone();
+		material_base.id = NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed);
+		material_base.version = Cell::new(0);
+		material_base
+	}
+
+	//==============================================================================
+	/// 값이 바뀜. (바뀜 차례 번호를 하나 올린다)
+	//==============================================================================
+	fn mark_changed(&self) {
+		self.version.set(self.version.get().wrapping_add(1));
+	}
+
+	//==============================================================================
+	/// 번호 반환. (재질마다 다르다, 1 부터)
+	///
+	/// # 돌려줌
+	/// 재질 번호.
+	//==============================================================================
+	pub fn get_id(&self) -> u32 {
+		self.id
+	}
+
+	//==============================================================================
+	/// 바뀜 차례 번호 반환. (생성 때 0, 값을 바꾸는 함수가 값을 바꿀 때마다 하나 커진다)
+	/// - 렌더러가 재질 블록을 다시 올릴지 가를 때 쓴다. (지난번에 본 번호와 다르면 다시 올린다)
+	///
+	/// # 돌려줌
+	/// 바뀜 차례 번호.
+	///
+	/// # 예제
+	/// 같은 값을 두 번 넣으면 한 번만 바뀐다
+	/// ```rust
+	/// use vanilla::{ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// material.get_material_base().set_alpha_cutoff(0.5);
+	/// material.get_material_base().set_alpha_cutoff(0.5);
+	/// assert_eq!(material.get_material_base().get_version(), 1);
+	/// ```
+	//==============================================================================
+	pub fn get_version(&self) -> u32 {
+		self.version.get()
+	}
+
+	//==============================================================================
+	/// 이름 반환. (알림 글에 쓴다)
+	///
+	/// # 돌려줌
+	/// 이름. (주지 않았으면 빈 글)
+	//==============================================================================
+	pub fn get_name(&self) -> &str {
+		&self.chunks.name
+	}
+
+	//==============================================================================
+	/// 유니폼 조각 반환.
+	///
+	/// # 돌려줌
+	/// 유니폼 조각. (없으면 빈 글)
+	//==============================================================================
+	pub fn get_uniform_chunk(&self) -> &str {
+		&self.chunks.uniform_chunk
+	}
+
+	//==============================================================================
+	/// 표면 조각 반환.
+	///
+	/// # 돌려줌
+	/// 표면 조각. (없으면 빈 글)
+	//==============================================================================
+	pub fn get_surface_chunk(&self) -> &str {
+		&self.chunks.surface_chunk
+	}
+
+	//==============================================================================
+	/// 빛 조각 반환.
+	///
+	/// # 돌려줌
+	/// 빛 조각. (없으면 빈 글)
+	//==============================================================================
+	pub fn get_light_chunk(&self) -> &str {
+		&self.chunks.light_chunk
+	}
+
+	//==============================================================================
+	/// 정점 조각 반환.
+	///
+	/// # 돌려줌
+	/// 정점 조각. (없으면 빈 글)
+	//==============================================================================
+	pub fn get_vertex_chunk(&self) -> &str {
+		&self.chunks.vertex_chunk
+	}
+
+	//==============================================================================
+	/// 그리기 차례 값 설정. (-1 이면 셰이딩 모형과 그리기 꼴이 정함)
+	/// - 유니티 Material.renderQueue 와 같은 값이다. 배경 1000, 불투명 2000, 알파 시험 2450, 비치는 것 3000, 겹쳐 그리기 4000 꼴로 쓴다.
+	/// - -1 ~ 5000 안으로 넣는다.
+	///
+	/// # 인자
+	/// - `render_queue`: 그리기 차례 값.
+	///
+	/// # 예제
+	/// 범위 밖의 값은 끝으로 넣는다
+	/// ```rust
+	/// use vanilla::{ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// material.get_material_base().set_render_queue(9000);
+	/// assert_eq!(material.get_material_base().get_render_queue(), 5000);
+	/// ```
+	//==============================================================================
+	pub fn set_render_queue(&self, render_queue: i32) {
+		let safe_render_queue = render_queue.clamp(RENDER_QUEUE_FROM_SHADER, RENDER_QUEUE_MAXIMUM);
+		if safe_render_queue == self.render_queue.get() {
+			return;
+		}
+		self.render_queue.set(safe_render_queue);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 그리기 차례 값 반환.
+	///
+	/// # 돌려줌
+	/// 그리기 차례 값. (-1 이면 셰이딩 모형과 그리기 꼴이 정함)
+	//==============================================================================
+	pub fn get_render_queue(&self) -> i32 {
+		self.render_queue.get()
+	}
+
+	//==============================================================================
+	/// 섞는 방식 설정. (None 이면 섞지 않음, 불투명)
+	///
+	/// # 인자
+	/// - `blend_mode`: 섞는 방식.
+	//==============================================================================
+	pub fn set_blend_mode(&self, blend_mode: Option<ToonBlendMode>) {
+		if blend_mode == self.blend_mode.get() {
+			return;
+		}
+		self.blend_mode.set(blend_mode);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 섞는 방식 반환.
+	///
+	/// # 돌려줌
+	/// 섞는 방식. (섞지 않으면 None)
+	//==============================================================================
+	pub fn get_blend_mode(&self) -> Option<ToonBlendMode> {
+		self.blend_mode.get()
+	}
+
+	//==============================================================================
+	/// 면 버리기 설정.
+	///
+	/// # 인자
+	/// - `cull_mode`: 면 버리기.
+	//==============================================================================
+	pub fn set_cull_mode(&self, cull_mode: CullMode) {
+		if cull_mode == self.cull_mode.get() {
+			return;
+		}
+		self.cull_mode.set(cull_mode);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 면 버리기 반환.
+	///
+	/// # 돌려줌
+	/// 면 버리기. (처음 값은 ToonMaterial 이 Back, Material 이 Off)
+	//==============================================================================
+	pub fn get_cull_mode(&self) -> CullMode {
+		self.cull_mode.get()
+	}
+
+	//==============================================================================
+	/// 깊이 시험 설정. (처음 true)
+	///
+	/// # 인자
+	/// - `depth_test`: 깊이 시험을 할지.
+	//==============================================================================
+	pub fn set_depth_test(&self, depth_test: bool) {
+		if depth_test == self.depth_test.get() {
+			return;
+		}
+		self.depth_test.set(depth_test);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 깊이 시험 반환.
+	///
+	/// # 돌려줌
+	/// 깊이 시험을 하는지.
+	//==============================================================================
+	pub fn get_depth_test(&self) -> bool {
+		self.depth_test.get()
+	}
+
+	//==============================================================================
+	/// 깊이 쓰기 설정. (처음 true, 비치는 재질은 흔히 끈다)
+	///
+	/// # 인자
+	/// - `depth_write`: 깊이를 쓸지.
+	//==============================================================================
+	pub fn set_depth_write(&self, depth_write: bool) {
+		if depth_write == self.depth_write.get() {
+			return;
+		}
+		self.depth_write.set(depth_write);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 깊이 쓰기 반환.
+	///
+	/// # 돌려줌
+	/// 깊이를 쓰는지.
+	//==============================================================================
+	pub fn get_depth_write(&self) -> bool {
+		self.depth_write.get()
+	}
+
+	//==============================================================================
+	/// 알파 시험 문턱 설정. (0 이면 끔, 알파가 문턱보다 작은 조각을 버린다)
+	/// - 0 ~ 1 안으로 넣는다. 수가 아니면(NaN) 0 이다. (유니티 _ALPHATEST_ON 과 _Cutoff, 언리얼 Masked 의 Opacity Mask Clip Value 자리)
+	///
+	/// # 인자
+	/// - `alpha_cutoff`: 알파 시험 문턱. (0 ~ 1)
+	//==============================================================================
+	pub fn set_alpha_cutoff(&self, alpha_cutoff: f64) {
+		let safe_alpha_cutoff = if alpha_cutoff.is_nan() { 0.0 } else { alpha_cutoff.clamp(0.0, 1.0) };
+		if safe_alpha_cutoff == self.alpha_cutoff.get() {
+			return;
+		}
+		self.alpha_cutoff.set(safe_alpha_cutoff);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 알파 시험 문턱 반환.
+	///
+	/// # 돌려줌
+	/// 알파 시험 문턱. (0 이면 끔)
+	//==============================================================================
+	pub fn get_alpha_cutoff(&self) -> f64 {
+		self.alpha_cutoff.get()
+	}
+
+	//==============================================================================
+	/// 재질 키워드 켜기. (셰이딩 모형의 셰이더 변형을 고르는 이름, 유니티 Material.EnableKeyword 와 같다)
+	/// - 빈 글은 받지 않는다.
+	///
+	/// # 인자
+	/// - `keyword`: 켤 키워드.
+	///
+	/// # 예제
+	/// 키워드를 켜고 끄고 목록 읽기
+	/// ```rust
+	/// use vanilla::{ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// let material_base = material.get_material_base();
+	/// material_base.enable_keyword("normalMap");
+	/// material_base.enable_keyword("alphaTest");
+	/// material_base.disable_keyword("normalMap");
+	/// assert_eq!(material_base.read_keyword_list(), vec![String::from("alphaTest")]);
+	/// ```
+	//==============================================================================
+	pub fn enable_keyword(&self, keyword: &str) {
+		if keyword.is_empty() || self.keyword_set.borrow().contains(keyword) {
+			return;
+		}
+		self.keyword_set.borrow_mut().insert(String::from(keyword));
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 재질 키워드 끄기. (켜지 않은 키워드면 아무것도 하지 않는다)
+	///
+	/// # 인자
+	/// - `keyword`: 끌 키워드.
+	//==============================================================================
+	pub fn disable_keyword(&self, keyword: &str) {
+		if !self.keyword_set.borrow_mut().remove(keyword) {
+			return;
+		}
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 재질 키워드가 켜졌는지 반환.
+	///
+	/// # 인자
+	/// - `keyword`: 볼 키워드.
+	///
+	/// # 돌려줌
+	/// 켜졌으면 true.
+	//==============================================================================
+	pub fn is_keyword_enabled(&self, keyword: &str) -> bool {
+		self.keyword_set.borrow().contains(keyword)
+	}
+
+	//==============================================================================
+	/// 켠 재질 키워드 목록 읽기. (이름 차례로 늘어놓은 새 목록)
+	///
+	/// # 돌려줌
+	/// 켠 키워드. (없으면 빈 목록)
+	//==============================================================================
+	pub fn read_keyword_list(&self) -> Vec<String> {
+		self.keyword_set.borrow().iter().cloned().collect()
+	}
+
+	//==============================================================================
+	/// 그림자 드리움 설정. (처음 true)
+	///
+	/// # 인자
+	/// - `casts_shadow`: 그림자 판에 그릴지.
+	//==============================================================================
+	pub fn set_casts_shadow(&self, casts_shadow: bool) {
+		if casts_shadow == self.casts_shadow.get() {
+			return;
+		}
+		self.casts_shadow.set(casts_shadow);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 그림자 드리움 반환.
+	///
+	/// # 돌려줌
+	/// 그림자 판에 그리는지.
+	//==============================================================================
+	pub fn get_casts_shadow(&self) -> bool {
+		self.casts_shadow.get()
+	}
+
+	//==============================================================================
+	/// 그림자 받음 설정. (처음 true)
+	///
+	/// # 인자
+	/// - `receives_shadow`: 그림자를 받을지.
+	//==============================================================================
+	pub fn set_receives_shadow(&self, receives_shadow: bool) {
+		if receives_shadow == self.receives_shadow.get() {
+			return;
+		}
+		self.receives_shadow.set(receives_shadow);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 그림자 받음 반환.
+	///
+	/// # 돌려줌
+	/// 그림자를 받는지.
+	//==============================================================================
+	pub fn get_receives_shadow(&self) -> bool {
+		self.receives_shadow.get()
+	}
+
+	//==============================================================================
+	/// 간접광 받는 길 설정.
+	///
+	/// # 인자
+	/// - `receives_indirect`: 간접광 받는 길.
+	//==============================================================================
+	pub fn set_receives_indirect(&self, receives_indirect: IndirectSource) {
+		if receives_indirect == self.receives_indirect.get() {
+			return;
+		}
+		self.receives_indirect.set(receives_indirect);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 간접광 받는 길 반환.
+	///
+	/// # 돌려줌
+	/// 간접광 받는 길. (처음 Auto)
+	//==============================================================================
+	pub fn get_receives_indirect(&self) -> IndirectSource {
+		self.receives_indirect.get()
+	}
+
+	//==============================================================================
+	/// 안개 받음 설정.
+	///
+	/// # 인자
+	/// - `receives_fog`: 안개를 받을지.
+	//==============================================================================
+	pub fn set_receives_fog(&self, receives_fog: bool) {
+		if receives_fog == self.receives_fog.get() {
+			return;
+		}
+		self.receives_fog.set(receives_fog);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 안개 받음 반환.
+	///
+	/// # 돌려줌
+	/// 안개를 받는지. (처음 값은 Material 이 true, ToonMaterial 이 false)
+	//==============================================================================
+	pub fn get_receives_fog(&self) -> bool {
+		self.receives_fog.get()
+	}
+}

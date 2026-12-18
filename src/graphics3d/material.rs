@@ -3,6 +3,7 @@
 //! - 셰이더 템플릿 참조 + metallic-roughness PBR 파라미터/텍스처, 포맷 중립. 모델은 머티리얼 인스턴스를 적용만 한다.
 //! - 임포터가 만든 중립 머티리얼 서술(팩터 + 이미지 바이트, MaterialDescription)로부터 GL 텍스처를 만든다.
 //! - FBX 의 스펙큘러/글로스 맵은 glossiness 경로로 러프니스를 근사한다.
+//! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 든다. 면 버리기 처음 값은 Off 다. 이 판에서는 렌더러가 아직 읽지 않는다.
 //! - 텍스처 유닛 배치는 원본과 같다: 0 = base_color, 1 = 섀도우 맵 전용(사용 금지), 2 ~ 8 = normal / metallicRoughness /
 //!   glossiness / occlusion / emissive / specular / opacity, 추가 슬롯은 9 이상.
 //! - 원본과 다른 것:
@@ -24,6 +25,8 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::materialbase::{CullMode, MaterialBase};
+use crate::graphics3d::toon::toonmaterial::ToonMaterialChunks;
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, IntoFuture};
@@ -335,6 +338,8 @@ pub struct MaterialDescription {
 /// ```
 //==============================================================================
 pub struct Material {
+	/// 재질 상태. (원본은 MaterialBase 를 상속한다, 면 버리기 처음 값 Off, 안개 받음 처음 값 true)
+	material_base: MaterialBase,
 	shader_program: Rc<ShaderProgram>,
 	base_color_factor: Cell<[f64; 3]>,
 	metallic_factor: f64,
@@ -382,7 +387,10 @@ impl Material {
 	/// 팩터가 흰색, 메탈릭 1, 러프니스 1 이고 기본 슬롯 텍스처가 모두 None 인 머티리얼. (서브서피스 팩터 1, 알파 컷아웃 꺼짐)
 	//==============================================================================
 	pub fn new(shader_program: Rc<ShaderProgram>) -> Material {
+		let material_base = MaterialBase::new(ToonMaterialChunks::default());
+		material_base.initialize_defaults(CullMode::Off, true);
 		Material {
+			material_base,
 			shader_program,
 			base_color_factor: Cell::new([1.0, 1.0, 1.0]),
 			metallic_factor: 1.0,
@@ -832,6 +840,7 @@ impl Material {
 	//==============================================================================
 	pub fn create_instance(&self) -> Material {
 		Material {
+			material_base: self.material_base.create_copy(),
 			shader_program: self.shader_program.clone(),
 			base_color_factor: Cell::new(self.base_color_factor.get()),
 			metallic_factor: self.metallic_factor,
@@ -853,6 +862,35 @@ impl Material {
 			texture_byte_count: 0,
 			texture_quality_tracker: self.texture_quality_tracker.clone(),
 		}
+	}
+
+	//==============================================================================
+	/// 재질 바탕 반환. (그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개, 원본은 Material 이 MaterialBase 를 상속해 바로 부른다)
+	/// - 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다. 면 버리기 처음 값은 Off 다. (스킨 모델 렌더러가 양면을 그린다)
+	/// - create_instance 사본은 상태를 베끼고 번호는 새로 받는다.
+	///
+	/// # 돌려줌
+	/// 이 머티리얼의 재질 바탕.
+	///
+	/// # 예제
+	/// 사본에만 라이트맵 받기를 켜기
+	/// ```rust
+	/// use std::rc::Rc;
+	/// use vanilla::{CullMode, IndirectSource, Material, ShaderProgram};
+	///
+	/// fn check(shader_program: Rc<ShaderProgram>) {
+	/// 	let shared_material = Material::new(shader_program);
+	/// 	assert_eq!(shared_material.get_material_base().get_cull_mode(), CullMode::Off);
+	/// 	let instance_material = shared_material.create_instance();
+	/// 	instance_material.get_material_base().set_receives_indirect(IndirectSource::Lightmap);
+	/// 	assert_eq!(shared_material.get_material_base().get_receives_indirect(), IndirectSource::Auto);
+	/// 	assert_ne!(instance_material.get_material_base().get_id(), shared_material.get_material_base().get_id());
+	/// }
+	/// let _ = check;
+	/// ```
+	//==============================================================================
+	pub fn get_material_base(&self) -> &MaterialBase {
+		&self.material_base
 	}
 
 	//==============================================================================
