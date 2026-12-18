@@ -12,6 +12,8 @@
 //! - 해 그림자 치우침은 set_bias(깊이, 노멀) 의 그림자 텍셀 단위 값이다. (기본 1, 1, 유니티 URP 의 Depth Bias, Normal Bias 와 같은 단위, 받는 쪽 ToonRenderer 가 텍셀 크기와 기울기를 곱해 건다)
 //! - 그림자 갱신 방식(원본 ShadowUpdateMode)은 ShadowMap 과 ShadowAtlas 가 하나씩 가진 그림자 깊이 캐시(원본 createShadowCache)에 둔다. ToonDrawQueue 가 견주고 begin_render 가 그 결정대로 묶는다.
 //!   begin_render 가 &self 로 캐시를 고치므로 캐시는 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다)
+//! - 카메라 상대 렌더링: 광원 보기의 이동(텍셀 맞춤을 한 것)과 초점을 f64 로 들고(LightBasis), get_relative_light_view_projection_matrix(원점) 가 원점을 뺀 점을 받는 행렬을 짓는다.
+//!   아틀라스 칸은 빛의 자리를 원점에 둔 relative_view_projection_matrix 와 빛의 f64 자리 position 을 같이 든다. (ToonRenderer::set_camera_relative_rendering)
 //==============================================================================
 use std::cell::RefCell;
 
@@ -170,6 +172,8 @@ pub(crate) struct ShadowCasterRecord {
 	pub(crate) stable_frame_count: u32,
 	/// 구운 판에 들었는지.
 	pub(crate) is_static: bool,
+	/// f64 월드 옮김. (꼴의 world_offset 셋과 인스턴스마다 셋, 옮김이 하나도 없으면 None, 원본 record.worldOffsets)
+	pub(crate) world_offsets: Option<Vec<f64>>,
 }
 
 //==============================================================================
@@ -332,6 +336,82 @@ fn create_basis_view_matrix(position: [f64; 3], forward: [f64; 3], up: [f64; 3])
 }
 
 //==============================================================================
+/// f64 로 든 광원 행렬의 바탕. (투영, 보기의 돌림, f64 이동, 초점, 원본 createLightBasis 의 결과)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LightBasis {
+	/// 광원 투영.
+	pub(crate) projection_matrix: Matrix4,
+	/// 보기의 돌림 3x3. (열 차례, f32 보기 행렬의 칸 그대로)
+	pub(crate) rotation: [f32; 9],
+	/// 보기의 이동. (f64, x 와 y 는 텍셀 크기로 맞춘 것)
+	pub(crate) translation: [f64; 3],
+	/// 초점. (f64)
+	pub(crate) focus_position: [f64; 3],
+}
+
+//==============================================================================
+/// 광원 행렬의 바탕 짓기. (투영, 보기의 돌림, f64 이동, 초점)
+/// - 보기의 돌림은 f32 보기 행렬의 칸 그대로다. 이동은 눈의 f64 자리와 그 돌림으로 다시 셈하고 x, y 를 텍셀 크기로 맞춘다. (update_light_matrix 의 텍셀 스냅과 같은 셈)
+/// - eye 가 None 이면 보기 행렬의 f32 이동을 그대로 쓴다. (update_light_matrix 전)
+///
+/// # 인자
+/// - `projection_matrix`: 광원 투영.
+/// - `view_matrix`: 광원 보기. (텍셀 맞춤을 한 것)
+/// - `eye`: (눈의 f64 자리, 텍셀 하나의 월드 크기) 나 None.
+/// - `focus_position`: 초점.
+///
+/// # 돌려줌
+/// 광원 행렬의 바탕.
+//==============================================================================
+fn create_light_basis(projection_matrix: &Matrix4, view_matrix: &Matrix4, eye: Option<(Vector3, f64)>, focus_position: [f64; 3]) -> LightBasis {
+	let view_elements = &view_matrix.elements;
+	let rotation = [view_elements[0], view_elements[1], view_elements[2], view_elements[4], view_elements[5], view_elements[6], view_elements[8], view_elements[9], view_elements[10]];
+	let mut translation = [view_elements[12] as f64, view_elements[13] as f64, view_elements[14] as f64];
+	if let Some((position, units_per_texel)) = eye {
+		let element = |index: usize| rotation[index] as f64;
+		let translation_x = -(element(0) * position.x + element(3) * position.y + element(6) * position.z);
+		let translation_y = -(element(1) * position.x + element(4) * position.y + element(7) * position.z);
+		let translation_z = -(element(2) * position.x + element(5) * position.y + element(8) * position.z);
+		translation = [round_half_up(translation_x / units_per_texel) * units_per_texel, round_half_up(translation_y / units_per_texel) * units_per_texel, translation_z];
+	}
+	LightBasis { projection_matrix: *projection_matrix, rotation, translation, focus_position }
+}
+
+//==============================================================================
+/// 광원 바탕으로 카메라 상대 뷰 투영 행렬 짓기. (투영 x [돌림 | 이동 + 돌림 x 원점], f64 로 셈하고 f32 행렬에 담는다, 원본 createRelativeLightViewProjectionMatrix)
+///
+/// # 인자
+/// - `light_basis`: create_light_basis 의 결과.
+/// - `render_origin`: 원점으로 삼을 월드 자리.
+///
+/// # 돌려줌
+/// 새 행렬.
+//==============================================================================
+pub(crate) fn create_relative_light_view_projection_matrix(light_basis: &LightBasis, render_origin: [f64; 3]) -> Matrix4 {
+	let rotation = light_basis.rotation;
+	let translation = light_basis.translation;
+	let element = |index: usize| rotation[index] as f64;
+	let mut view_matrix = Matrix4::create_identity();
+	let view_elements = &mut view_matrix.elements;
+	view_elements[0] = rotation[0];
+	view_elements[1] = rotation[1];
+	view_elements[2] = rotation[2];
+	view_elements[4] = rotation[3];
+	view_elements[5] = rotation[4];
+	view_elements[6] = rotation[5];
+	view_elements[8] = rotation[6];
+	view_elements[9] = rotation[7];
+	view_elements[10] = rotation[8];
+	view_elements[12] = (translation[0] + (element(0) * render_origin[0] + element(3) * render_origin[1] + element(6) * render_origin[2])) as f32;
+	view_elements[13] = (translation[1] + (element(1) * render_origin[0] + element(4) * render_origin[1] + element(7) * render_origin[2])) as f32;
+	view_elements[14] = (translation[2] + (element(2) * render_origin[0] + element(5) * render_origin[1] + element(8) * render_origin[2])) as f32;
+	let mut view_projection_matrix = light_basis.projection_matrix;
+	view_projection_matrix.multiply(&view_matrix);
+	view_projection_matrix
+}
+
+//==============================================================================
 /// 3 수 벡터 길이를 1 로. (길이 0 이면 아래쪽)
 //==============================================================================
 fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
@@ -373,6 +453,8 @@ pub struct ShadowMap {
 	depth_texture: GlTexture,
 	resolution: i32,
 	light_view_projection_matrix: Matrix4,
+	/// f64 로 든 광원 행렬의 바탕. (원본 #lightBasis, 카메라 상대 렌더링)
+	light_basis: LightBasis,
 	/// 깊이 치우침. (그림자 텍셀 단위)
 	depth_bias: f64,
 	/// 노멀 치우침. (그림자 텍셀 단위)
@@ -397,7 +479,8 @@ impl ShadowMap {
 	//==============================================================================
 	pub fn new(gl: &crate::GlContext, resolution: i32) -> Result<ShadowMap, String> {
 		let (framebuffer, depth_texture) = create_depth_target(gl, resolution)?;
-		Ok(ShadowMap { framebuffer, depth_texture, resolution, light_view_projection_matrix: Matrix4::create_identity(), depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)) })
+		let identity_matrix = Matrix4::create_identity();
+		Ok(ShadowMap { framebuffer, depth_texture, resolution, light_view_projection_matrix: identity_matrix, light_basis: create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]), depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)) })
 	}
 
 	//==============================================================================
@@ -460,6 +543,55 @@ impl ShadowMap {
 		let mut light_view_projection_matrix = orthographic_matrix;
 		light_view_projection_matrix.multiply(&view_matrix);
 		self.light_view_projection_matrix = light_view_projection_matrix;
+		self.light_basis = create_light_basis(&orthographic_matrix, &view_matrix, Some((eye_position, world_units_per_texel)), [focus_position.x, focus_position.y, focus_position.z]);
+	}
+
+	//==============================================================================
+	/// 초점 자리 반환. (마지막 update_light_matrix 의 초점, 칸으로 끊어 옮겼으면 옮긴 자리, f64)
+	///
+	/// # 돌려줌
+	/// [x, y, z]. (update_light_matrix 전에는 원점)
+	//==============================================================================
+	pub fn get_focus_position(&self) -> [f64; 3] {
+		self.light_basis.focus_position
+	}
+
+	//==============================================================================
+	/// 카메라 상대 광원 뷰 투영 행렬 반환. (월드 자리에서 render_origin 을 뺀 점을 받는다, f64 로 셈한다)
+	/// - 광원 보기의 이동(텍셀 맞춤을 한 것)을 f64 로 들고 render_origin 만큼 옮긴 뒤 f32 행렬로 짓는다.
+	///   원점에서 먼 장면에서도 get_light_view_projection_matrix 처럼 이동 칸이 f32 걸음으로 끊기지 않는다. (ToonRenderer 의 카메라 상대 렌더링)
+	///
+	/// # 인자
+	/// - `render_origin`: 원점으로 삼을 월드 자리. (f64)
+	///
+	/// # 돌려줌
+	/// 카메라 상대 광원 뷰 투영 행렬.
+	///
+	/// # 예제
+	/// 원점에서 백만 떨어진 초점의 광원 행렬을 초점 상대로
+	/// ```rust,no_run
+	/// use vanilla::{ShadowMap, Vector3};
+	///
+	/// fn aim_far_sun(gl: &vanilla::GlContext) {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024).unwrap();
+	/// 	shadow_map.update_light_matrix(Vector3::create(1000000.0, 0.0, 1000000.0), Vector3::create(-0.4, -1.0, -0.3), 20.0, 0.5, 100.0);
+	/// 	let focus_position = shadow_map.get_focus_position();
+	/// 	let relative_matrix = shadow_map.get_relative_light_view_projection_matrix(focus_position);
+	/// 	let clip_point = relative_matrix.transform_point(0.5, 0.0, 0.0);
+	/// 	println!("{} {} {}", clip_point.x, clip_point.y, clip_point.z);
+	/// 	shadow_map.destroy(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_relative_light_view_projection_matrix(&self, render_origin: [f64; 3]) -> Matrix4 {
+		create_relative_light_view_projection_matrix(&self.light_basis, render_origin)
+	}
+
+	//==============================================================================
+	/// f64 로 든 광원 행렬의 바탕 반환. (ToonRenderer::set_shadow 가 그때의 것을 쥔다)
+	//==============================================================================
+	pub(crate) fn get_light_basis(&self) -> &LightBasis {
+		&self.light_basis
 	}
 
 	//==============================================================================
@@ -737,6 +869,10 @@ pub struct ShadowAtlasLight {
 pub struct ShadowAtlasTile {
 	/// 칸의 보기와 투영.
 	pub view_projection_matrix: Matrix4,
+	/// 빛의 자리를 원점에 둔 칸의 보기와 투영. (월드 자리에서 position 을 뺀 점을 받는다, 카메라 상대 렌더링)
+	pub relative_view_projection_matrix: Matrix4,
+	/// 빛의 자리. (f64)
+	pub position: [f64; 3],
 	/// 칸의 왼쪽 아래 x. (픽셀)
 	pub x: i32,
 	/// 칸의 왼쪽 아래 y. (픽셀)
@@ -898,9 +1034,12 @@ impl ShadowAtlas {
 	//==============================================================================
 	fn create_tile(&self, position: [f64; 3], forward: [f64; 3], up: [f64; 3], tangent: f64, near: f64, far: f64) -> ShadowAtlasTile {
 		let tile_index = self.tile_list.len() as i32;
-		let mut view_projection_matrix = Matrix4::create_perspective(2.0 * tangent.atan(), 1.0, near, far);
+		let projection_matrix = Matrix4::create_perspective(2.0 * tangent.atan(), 1.0, near, far);
+		let mut view_projection_matrix = projection_matrix;
 		view_projection_matrix.multiply(&create_basis_view_matrix(position, forward, up));
-		ShadowAtlasTile { view_projection_matrix, x: (tile_index % self.grid_size) * self.tile_size, y: (tile_index / self.grid_size) * self.tile_size, size: self.tile_size }
+		let mut relative_view_projection_matrix = projection_matrix;
+		relative_view_projection_matrix.multiply(&create_basis_view_matrix([0.0; 3], forward, up));
+		ShadowAtlasTile { view_projection_matrix, relative_view_projection_matrix, position, x: (tile_index % self.grid_size) * self.tile_size, y: (tile_index / self.grid_size) * self.tile_size, size: self.tile_size }
 	}
 
 	//==============================================================================
@@ -1044,7 +1183,7 @@ impl ShadowAtlas {
 	/// - `tile_index`: 칸 번호. (0 ~ get_tile_count() - 1, 밖이면 패닉)
 	///
 	/// # 돌려줌
-	/// 그 칸의 보기와 투영, 자리, 크기.
+	/// 그 칸의 보기와 투영, 빛의 자리를 원점에 둔 보기와 투영, 빛의 f64 자리, 칸 자리, 크기.
 	//==============================================================================
 	pub fn get_tile(&self, tile_index: usize) -> &ShadowAtlasTile {
 		&self.tile_list[tile_index]

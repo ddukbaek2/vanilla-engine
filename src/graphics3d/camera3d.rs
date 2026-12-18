@@ -14,6 +14,10 @@
 //!   시야각, 보이는 높이, 가까운 거리, 먼 거리, 가로 세로 비는 마지막으로 준 값 그대로다. set_perspective, set_orthographic, look_at 을 부르면 원 행렬을 버리고 셈하는 길로 돌아간다.
 //! - 보기 덧붙임: set_view_offset(자리, 돌림) 은 카메라 지역 축의 덧붙임을 마지막에 건다. (CameraShake 의 흔들림, 걸음 흔들림, 반동 같은 것, 셈하는 길과 원 행렬 모두)
 //!   보기 행렬과 그 뒤의 행렬, project_to_view, unproject_to_plane 은 덧붙인 카메라로 돈다. get_eye_position, get_target_position, get_up_direction 은 덧붙이기 앞 값이다.
+//! - 카메라 상대 행렬: get_relative_view_matrix, get_relative_view_projection_matrix 는 눈(get_eye_position)을 원점에 둔 보기와 그 투영이다. (유니티 HDRP 의 카메라 상대 렌더링)
+//!   눈과 보는 곳은 f64 로 들고 그 차이로 돌림만 지으므로, 원점에서 먼 자리(10^6 넘는 좌표)에서도 f32 행렬의 걸음(0.0625 같은)으로 끊기지 않는다.
+//!   ToonRenderer::set_camera_relative_rendering(true) 가 이 행렬과 눈의 자리를 쓴다. 원 행렬 길은 받은 보기 행렬의 이동을 버린 것이고 눈은 그 행렬에서 뽑은 값이다. (f32 라 큰 좌표에서는 look_at 길을 쓴다)
+//! - 깊이 범위: set_clip_distances 로 가까운 거리와 먼 거리만 바꾸고, fit_clip_distances(가운데, 반지름, ..) 가 장면 경계와 카메라 거리로 둘을 맞춘다. (행성에서 풀 한 포기까지 줌하는 장면)
 //==============================================================================
 use std::cell::Cell;
 
@@ -63,6 +67,10 @@ struct CameraMatrices {
 	projection_matrix: Matrix4,
 	view_projection_matrix: Matrix4,
 	inverse_view_projection_matrix: Matrix4,
+	/// 눈을 원점에 둔 보기 행렬. (get_relative_view_matrix)
+	relative_view_matrix: Matrix4,
+	/// 투영 x 눈을 원점에 둔 보기.
+	relative_view_projection_matrix: Matrix4,
 }
 
 //==============================================================================
@@ -139,7 +147,7 @@ impl Camera3D {
 			eye_position: Vector3::create(0.0, 0.0, 10.0),
 			target_position: Vector3::create(0.0, 0.0, 0.0),
 			up_direction: Vector3::create(0.0, 1.0, 0.0),
-			matrices: Cell::new(CameraMatrices { view_matrix: identity_matrix, projection_matrix: identity_matrix, view_projection_matrix: identity_matrix, inverse_view_projection_matrix: identity_matrix }),
+			matrices: Cell::new(CameraMatrices { view_matrix: identity_matrix, projection_matrix: identity_matrix, view_projection_matrix: identity_matrix, inverse_view_projection_matrix: identity_matrix, relative_view_matrix: identity_matrix, relative_view_projection_matrix: identity_matrix }),
 			is_matrix_dirty: Cell::new(true),
 			raw_matrices: None,
 			view_offset_position: Vector3::zero(),
@@ -432,15 +440,31 @@ impl Camera3D {
 				(Matrix4::create_look_at(self.eye_position, self.target_position, self.up_direction), self.create_projection_matrix())
 			}
 		};
+		// 카메라 상대 보기. (원 행렬은 이동 칸을 버린 것, 셈하는 길은 f64 눈과 보는 곳의 차이로 지은 돌림)
+		let mut relative_view_matrix = match self.raw_matrices {
+			Some([raw_view_matrix, _]) => {
+				let mut relative_view_matrix = raw_view_matrix;
+				relative_view_matrix.elements[12] = 0.0;
+				relative_view_matrix.elements[13] = 0.0;
+				relative_view_matrix.elements[14] = 0.0;
+				relative_view_matrix
+			}
+			None => {
+				Matrix4::create_look_at(Vector3::zero(), self.target_position.subtract(self.eye_position), self.up_direction)
+			}
+		};
 		let offset_position = self.view_offset_position;
 		let offset_rotation = self.view_offset_rotation;
 		let has_view_offset = offset_position.x != 0.0 || offset_position.y != 0.0 || offset_position.z != 0.0 || offset_rotation.x != 0.0 || offset_rotation.y != 0.0 || offset_rotation.z != 0.0;
 		if has_view_offset {
 			view_matrix = create_offset_view_matrix(&view_matrix, offset_position, offset_rotation);
+			relative_view_matrix = create_offset_view_matrix(&relative_view_matrix, offset_position, offset_rotation);
 		}
 		let mut view_projection_matrix = projection_matrix;
 		view_projection_matrix.multiply(&view_matrix);
-		let matrices = CameraMatrices { view_matrix, projection_matrix, view_projection_matrix, inverse_view_projection_matrix: Matrix4::create_inverse(&view_projection_matrix) };
+		let mut relative_view_projection_matrix = projection_matrix;
+		relative_view_projection_matrix.multiply(&relative_view_matrix);
+		let matrices = CameraMatrices { view_matrix, projection_matrix, view_projection_matrix, inverse_view_projection_matrix: Matrix4::create_inverse(&view_projection_matrix), relative_view_matrix, relative_view_projection_matrix };
 		self.matrices.set(matrices);
 		self.is_matrix_dirty.set(false);
 		matrices
@@ -498,6 +522,98 @@ impl Camera3D {
 	//==============================================================================
 	pub fn get_inverse_view_projection_matrix(&self) -> Matrix4 {
 		self.read_matrices().inverse_view_projection_matrix
+	}
+
+	//==============================================================================
+	/// 카메라 상대 보기 행렬 반환. (눈을 원점에 둔 보기, 돌림과 보기 덧붙임만, 월드 자리에서 get_eye_position 을 뺀 점을 받는다)
+	///
+	/// # 돌려줌
+	/// 카메라 상대 보기 행렬.
+	///
+	/// # 예제
+	/// 원점에서 백만 떨어진 카메라의 상대 보기로 점 옮기기
+	/// ```rust
+	/// use vanilla::{Camera3D, Vector3};
+	///
+	/// let mut camera = Camera3D::new();
+	/// camera.set_perspective(0.8, 0.1, 100.0);
+	/// camera.look_at(Vector3::create(1000000.0, 2.0, 1000005.0), Vector3::create(1000000.0, 0.0, 1000000.0), Vector3::up());
+	/// let eye_position = camera.get_eye_position();
+	/// let relative_view_matrix = camera.get_relative_view_matrix();
+	/// let view_point = relative_view_matrix.transform_point(1000000.25 - eye_position.x, 0.0 - eye_position.y, 1000000.0 - eye_position.z);
+	/// assert!((view_point.x - 0.25).abs() < 0.0001);
+	/// assert!(view_point.z < 0.0);
+	/// ```
+	//==============================================================================
+	pub fn get_relative_view_matrix(&self) -> Matrix4 {
+		self.read_matrices().relative_view_matrix
+	}
+
+	//==============================================================================
+	/// 카메라 상대 보기와 투영 행렬 반환. (투영 x 눈을 원점에 둔 보기, 월드 자리에서 get_eye_position 을 뺀 점을 받는다)
+	///
+	/// # 돌려줌
+	/// 카메라 상대 보기와 투영 행렬.
+	//==============================================================================
+	pub fn get_relative_view_projection_matrix(&self) -> Matrix4 {
+		self.read_matrices().relative_view_projection_matrix
+	}
+
+	//==============================================================================
+	/// 가까운 거리와 먼 거리만 바꾸기. (원근이나 직교, 시야각과 보이는 높이는 그대로, 원 행렬을 쓰는 동안에는 값만 담는다)
+	///
+	/// # 인자
+	/// - `near_distance`: 가까운 거리. (월드 단위)
+	/// - `far_distance`: 먼 거리. (월드 단위)
+	//==============================================================================
+	pub fn set_clip_distances(&mut self, near_distance: f64, far_distance: f64) {
+		if near_distance == self.near_distance && far_distance == self.far_distance {
+			return;
+		}
+		self.near_distance = near_distance;
+		self.far_distance = far_distance;
+		self.is_matrix_dirty.set(true);
+	}
+
+	//==============================================================================
+	/// 장면 경계로 가까운 거리와 먼 거리 맞추기. (경계 구의 보는 쪽 깊이 앞뒤로, 줌마다 부른다)
+	/// - 먼 거리는 구의 깊이 + 반지름, 가까운 거리는 구의 깊이 - 반지름이다. 가까운 거리는 minimum_near_distance 와 먼 거리 / maximum_depth_ratio 보다 작아지지 않는다.
+	///   원근 깊이의 정밀도는 가까운 거리에 달렸다. (깊이 d 의 한 칸은 대략 d x d / (가까운 거리 x 2^24), 24 비트 깊이)
+	///   그래서 행성처럼 큰 것을 멀리서 볼 때는 가까운 거리를 키우고, 풀 한 포기까지 다가가면 줄여 늘 장면 앞뒤에 맞춘다.
+	/// - 구가 눈 뒤에 있으면 먼 거리는 minimum_near_distance 의 두 배다. 셈은 눈과 가운데의 f64 차이로 한다.
+	///
+	/// # 인자
+	/// - `center_position`: 장면 경계 구의 가운데. (월드 자리)
+	/// - `radius`: 장면 경계 구의 반지름. (월드 단위)
+	/// - `minimum_near_distance`: 가까운 거리의 아래 끝. (원본 기본 0.01)
+	/// - `maximum_depth_ratio`: 먼 거리 / 가까운 거리의 위 끝. (원본 기본 100000)
+	///
+	/// # 예제
+	/// 행성 둘레로 다가가며 깊이 범위 맞추기
+	/// ```rust
+	/// use vanilla::{Camera3D, Vector3};
+	///
+	/// let mut camera = Camera3D::new();
+	/// camera.set_perspective(0.8, 0.1, 1000.0);
+	/// let planet_center = Vector3::create(0.0, -6000000.0, 0.0);
+	/// camera.look_at(Vector3::create(0.0, 20000000.0, 0.0), planet_center, Vector3::create(0.0, 0.0, -1.0));
+	/// camera.fit_clip_distances(planet_center, 6000000.0, 0.01, 100000.0);
+	/// assert!((camera.get_near_distance() - 20000000.0).abs() < 1.0);
+	/// camera.look_at(Vector3::create(0.0, 1.7, 0.0), Vector3::create(0.0, 1.6, -3.0), Vector3::up());
+	/// camera.fit_clip_distances(Vector3::create(0.0, 0.0, -20.0), 40.0, 0.01, 100000.0);
+	/// assert!(camera.get_near_distance() < 0.01 + 0.0001);
+	/// ```
+	//==============================================================================
+	pub fn fit_clip_distances(&mut self, center_position: Vector3, radius: f64, minimum_near_distance: f64, maximum_depth_ratio: f64) {
+		let eye_position = self.eye_position;
+		let forward = self.target_position.subtract(eye_position).normalize();
+		let depth = forward.x * (center_position.x - eye_position.x) + forward.y * (center_position.y - eye_position.y) + forward.z * (center_position.z - eye_position.z);
+		let far_distance = (depth + radius).max(minimum_near_distance * 2.0);
+		let mut near_distance = (depth - radius).max(far_distance / maximum_depth_ratio.max(1.0)).max(minimum_near_distance);
+		if near_distance >= far_distance {
+			near_distance = far_distance * 0.5;
+		}
+		self.set_clip_distances(near_distance, far_distance);
 	}
 
 	//==============================================================================
@@ -725,5 +841,87 @@ mod tests {
 		raw_camera.set_perspective(0.8, 0.1, 100.0);
 		assert!(!raw_camera.has_raw_matrices());
 		assert!(!raw_camera.is_orthographic());
+	}
+
+	//==============================================================================
+	/// 큰 자리로 옮긴 카메라의 상대 보기와 상대 보기 투영. (2 진 소수라 f64 빼기에서 값이 그대로, 원본 시험 readRelativeElements)
+	//==============================================================================
+	fn read_relative_matrices(base_distance: f64) -> (Camera3D, Matrix4, Matrix4) {
+		let mut camera = Camera3D::new();
+		camera.set_perspective(0.9, 0.1, 60.0);
+		camera.set_aspect_ratio(4.0 / 3.0);
+		camera.look_at(Vector3::create(base_distance + 0.5, 3.0, base_distance + 6.0), Vector3::create(base_distance, 0.5, base_distance), Vector3::up());
+		let relative_view_matrix = camera.get_relative_view_matrix();
+		let relative_view_projection_matrix = camera.get_relative_view_projection_matrix();
+		(camera, relative_view_matrix, relative_view_projection_matrix)
+	}
+
+	//==============================================================================
+	/// 눈이 원점에서 10^6, 10^7 떨어져도 상대 행렬이 원점 둘레의 것과 같고, 상대 보기는 이동 칸이 0 이고 돌림은 원래 보기와 같다. (원본 tests/graphics3d/camerarelative.test.mjs 1)
+	//==============================================================================
+	#[test]
+	fn relative_matrices_match_origin_far_from_origin() {
+		let (origin_camera, origin_view_matrix, origin_view_projection_matrix) = read_relative_matrices(0.0);
+		for base_distance in [1000000.0, 10000000.0] {
+			let (_, far_view_matrix, far_view_projection_matrix) = read_relative_matrices(base_distance);
+			assert_eq!(far_view_matrix, origin_view_matrix, "상대 보기 행렬이 원점 둘레와 같음 {}", base_distance);
+			assert_eq!(far_view_projection_matrix, origin_view_projection_matrix, "상대 보기 투영 행렬이 원점 둘레와 같음 {}", base_distance);
+		}
+		assert_eq!([origin_view_matrix.elements[12], origin_view_matrix.elements[13], origin_view_matrix.elements[14]], [0.0; 3]);
+		let view_matrix = origin_camera.get_view_matrix();
+		for index in [0, 1, 2, 4, 5, 6, 8, 9, 10] {
+			assert_eq!(origin_view_matrix.elements[index], view_matrix.elements[index], "상대 보기 돌림 칸 {}", index);
+		}
+		// f32 보기 행렬은 10^7 에서 이동 칸의 걸음이 1, 10^6 에서 0.0625 다. (상대 행렬이 없으면 떨린다)
+		assert_eq!((10000000.0f64 + 0.3) as f32 as f64 - 10000000.0, 0.0);
+		assert_eq!((1000000.0f64 + 0.3) as f32 as f64 - 1000000.0, 0.3125);
+	}
+
+	//==============================================================================
+	/// 카메라를 옮기면 상대 행렬도 다시 셈하고, 원 행렬 카메라는 받은 보기의 이동 칸을 0 으로 둔 것이 상대 보기다. (원본 시험 2, 3)
+	//==============================================================================
+	#[test]
+	fn relative_matrices_follow_camera_and_raw_matrices() {
+		let mut moving_camera = Camera3D::new();
+		moving_camera.set_perspective(0.9, 0.1, 60.0);
+		moving_camera.look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::zero(), Vector3::up());
+		let first_matrix = moving_camera.get_relative_view_projection_matrix();
+		moving_camera.look_at(Vector3::create(5.0, 0.0, 0.0), Vector3::zero(), Vector3::up());
+		assert_ne!(moving_camera.get_relative_view_projection_matrix(), first_matrix, "look_at 뒤 상대 행렬을 다시 셈");
+		let mut raw_camera = Camera3D::new();
+		let raw_view_matrix = Matrix4::create_look_at(Vector3::create(3.0, 4.0, 5.0), Vector3::zero(), Vector3::up());
+		raw_camera.set_matrices(&raw_view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 50.0));
+		let raw_relative_matrix = raw_camera.get_relative_view_matrix();
+		assert_eq!(raw_relative_matrix.elements[0..12], raw_view_matrix.elements[0..12]);
+		assert_eq!(raw_relative_matrix.elements[12..16], [0.0, 0.0, 0.0, 1.0]);
+	}
+
+	//==============================================================================
+	/// fit_clip_distances 는 경계 구의 앞뒤를 덮고 깊이 비를 넘지 않으며, set_clip_distances 는 투영을 다시 짓는다. (원본 시험 4, 같은 값)
+	//==============================================================================
+	#[test]
+	fn fit_clip_distances_cover_bounding_sphere() {
+		let mut camera = Camera3D::new();
+		camera.set_perspective(0.8, 0.1, 100.0);
+		camera.look_at(Vector3::create(0.0, 0.0, 7000000.0), Vector3::zero(), Vector3::up());
+		camera.fit_clip_distances(Vector3::zero(), 6400000.0, 0.01, 100000.0);
+		assert!((camera.get_far_distance() - 13400000.0).abs() < 1e-6, "행성 둘레 먼 거리");
+		assert!((camera.get_near_distance() - 600000.0).abs() < 1e-6, "행성 둘레 가까운 거리");
+		camera.look_at(Vector3::create(0.0, 6400001.5, 0.0), Vector3::create(1.0, 6400001.5, 0.0), Vector3::up());
+		camera.fit_clip_distances(Vector3::create(2.0, 6400001.0, 0.0), 0.5, 0.01, 100000.0);
+		assert!((camera.get_far_distance() - 2.5).abs() < 1e-6, "풀잎 둘레 먼 거리");
+		assert!((camera.get_near_distance() - 1.5).abs() < 1e-6, "풀잎 둘레 가까운 거리");
+		camera.look_at(Vector3::zero(), Vector3::create(0.0, 0.0, -1.0), Vector3::up());
+		camera.fit_clip_distances(Vector3::zero(), 1000.0, 0.01, 10000.0);
+		assert!((camera.get_far_distance() - 1000.0).abs() < 1e-9, "구 안 먼 거리");
+		assert!((camera.get_near_distance() - 0.1).abs() < 1e-9, "구 안 가까운 거리");
+		camera.fit_clip_distances(Vector3::create(0.0, 0.0, 50.0), 1.0, 0.01, 10000.0);
+		assert!((camera.get_far_distance() - 0.02).abs() < 1e-12, "뒤의 구 먼 거리");
+		assert!((camera.get_near_distance() - 0.01).abs() < 1e-12, "뒤의 구 가까운 거리");
+		camera.set_clip_distances(0.5, 20.0);
+		assert_eq!(camera.get_near_distance(), 0.5);
+		assert_eq!(camera.get_far_distance(), 20.0);
+		let projection_matrix = camera.get_projection_matrix();
+		assert!((projection_matrix.elements[14] as f64 - (-(2.0 * 20.0 * 0.5) / (20.0 - 0.5)) as f32 as f64).abs() < 1e-6, "set_clip_distances 투영 칸");
 	}
 }
