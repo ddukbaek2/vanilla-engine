@@ -596,9 +596,9 @@ impl FrontHairShadowPath {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ScreenMsaaPath {
 	/// 엔진이 화면 판을 지어 MSAA 를 맡는다. (실행 중 바꾼 표본 수가 다음 프레임부터 걸린다)
-	#[default]
 	Engine,
-	/// 창이나 캔버스의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)로 맡는다. (만들 때의 값으로 정해지고, 실행 중 바꾸면 다음 실행부터 걸린다)
+	/// 창이나 캔버스의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)로 맡는다. (기본, 만들 때의 값으로 정해지고, 실행 중 바꾸면 다음 실행부터 걸린다)
+	#[default]
 	Canvas,
 }
 

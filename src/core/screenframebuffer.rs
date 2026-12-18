@@ -682,6 +682,15 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 화면 MSAA 길의 기본이 Canvas 인지. (실기기로 재기 전에는 창과 캔버스를 지금과 같게 짓는다, 원본 EngineConfiguration.screenMsaaPath 와 같다)
+	//==============================================================================
+	#[test]
+	fn screen_msaa_path_defaults_to_canvas() {
+		assert_eq!(ScreenMsaaPath::default(), ScreenMsaaPath::Canvas);
+		assert_eq!(crate::core::engine::EngineConfiguration::default().screen_msaa_path, ScreenMsaaPath::Canvas);
+	}
+
+	//==============================================================================
 	/// 화면 판이 기본 프레임 버퍼를 가상화하는지. (None 묶기가 화면 판을 묶고, 묶음 읽기는 None, 읽기는 풀어 읽고, 0 으로 바꾸면 판을 지운다)
 	//==============================================================================
 	#[test]

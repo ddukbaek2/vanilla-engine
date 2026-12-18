@@ -223,10 +223,12 @@ pub struct EngineConfiguration {
 	/// - antialias 가 false 면 ScreenMsaaSampleCount(0) 을 덮어쓴 것과 같고, 여기에 ScreenMsaaSampleCount 를 주면 그 값이 이긴다.
 	/// - 예: engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
 	pub quality_values: Vec<QualityValue>,
-	/// 화면 MSAA 길. (원본 screenMsaaPath, ScreenMsaaPath::Engine 이 기본, 생성 때 정한다)
+	/// 화면 MSAA 길. (원본 screenMsaaPath, ScreenMsaaPath::Canvas 가 기본, 생성 때 정한다)
+	/// - 기본이 Canvas 인 까닭: 안드로이드 크롬은 antialias 캔버스를 타일 안에서 싸게 풀지만 엔진 화면 판은 그 길을 못 써 더 비쌀 수 있어(짐작, 안 잼), 실기기로 재기 전에는 창과 캔버스의 속성과 동작을 지금과 같게 둔다. (두 엔진 같은 기본)
+	/// - Canvas 는 처음 screen_msaa_sample_count 로 창의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)을 정하고, 실행 중 바꾸면 다음 실행부터 걸린다. (Graphic::is_screen_msaa_restart_pending)
 	/// - Engine 은 실행 중 바꾼 screen_msaa_sample_count 가 다음 프레임부터 걸린다. 바라는 표본 수가 창(캔버스)과 다르면 엔진이 화면 판(멀티샘플 렌더버퍼)에 그려 프레임 끝에 창으로 푼다.
 	///   웹은 원본처럼 캔버스를 antialias 없이 짓고, 데스크탑은 창을 처음 표본 수로 지어 같은 수일 때는 창에 바로 그린다. (맥 GL 은 같은 4 표본이어도 창과 렌더버퍼의 가장자리 화소가 달라 기본 화면을 지키려고)
-	/// - Canvas 는 처음 screen_msaa_sample_count 로 창의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)을 정하고, 실행 중 바꾸면 다음 실행부터 걸린다.
+	/// - 실행 중 화면 MSAA 를 바꾸는 게임이 Engine 을 고른다. 예: engine_configuration.screen_msaa_path = ScreenMsaaPath::Engine; (설정 화면에서 MSAA 를 바로 바꾸는 게임)
 	pub screen_msaa_path: ScreenMsaaPath,
 }
 
@@ -274,7 +276,7 @@ impl EngineConfiguration {
 			color_space: ColorSpace::Gamma,
 			quality_level: None,
 			quality_values: Vec::new(),
-			screen_msaa_path: ScreenMsaaPath::Engine,
+			screen_msaa_path: ScreenMsaaPath::Canvas,
 		}
 	}
 }
@@ -2352,6 +2354,7 @@ impl Engine {
 	//==============================================================================
 	/// 품질 설정 반환. (변경용)
 	/// - 플레이어 설정 화면에서 단계를 고르거나 항목을 바꾼다. 바꾼 값은 다음 프레임부터 걸린다.
+	///   화면 MSAA(screen_msaa_sample_count)만 기본 Canvas 길에서 다음 실행부터 걸린다. (EngineConfiguration::screen_msaa_path 가 Engine 이면 다음 프레임부터)
 	///
 	/// # 돌려줌
 	/// 엔진의 품질 설정.

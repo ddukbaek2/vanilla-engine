@@ -1592,7 +1592,7 @@ impl WebApplication {
 		// 원본 graphic.js 와 같은 컨텍스트 옵션.
 		let context_options = js_sys::Object::new();
 		let preserve_drawing_buffer = self.engine_runner.engine.get_engine_configuration().preserve_drawing_buffer;
-		// 화면 MSAA 길이 Engine(기본)이면 캔버스를 antialias 없이 짓고 엔진 화면 판이 MSAA 를 맡는다. (원본 Engine 생성자와 같다, Canvas 길이면 품질 항목 screen_msaa_sample_count 가 2 이상일 때만 antialias)
+		// 화면 MSAA 길이 Engine 이면 캔버스를 antialias 없이 짓고 엔진 화면 판이 MSAA 를 맡는다. (원본 Engine 생성자와 같다, Canvas(기본) 길이면 품질 항목 screen_msaa_sample_count 가 2 이상일 때만 antialias)
 		let is_antialias = self.engine_runner.engine.get_engine_configuration().screen_msaa_path == crate::core::qualitysettings::ScreenMsaaPath::Canvas && self.engine_runner.engine.get_quality_settings().read_values().screen_msaa_sample_count >= 2;
 		for (option_name, option_value) in [("alpha", false), ("stencil", true), ("premultipliedAlpha", true), ("preserveDrawingBuffer", preserve_drawing_buffer), ("antialias", is_antialias)] {
 			js_sys::Reflect::set(&context_options, &JsValue::from_str(option_name), &JsValue::from_bool(option_value)).map_err(describe_js_error)?;

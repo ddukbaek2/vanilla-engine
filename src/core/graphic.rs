@@ -7721,9 +7721,13 @@ impl Graphic {
 	/// 표본 수. (멀티샘플이 아니면 0)
 	///
 	/// # 예제
-	/// 화면 MSAA 표본 수를 보이고 실행 중 바꾸기
+	/// 화면 MSAA 표본 수를 보이고 실행 중 바꾸기 (엔진 설정 screen_msaa_path 가 ScreenMsaaPath::Engine 일 때 다음 프레임부터 걸린다)
 	/// ```rust,no_run
-	/// use vanilla::{Engine, Graphic, QualityValue};
+	/// use vanilla::{Engine, EngineConfiguration, Graphic, QualityValue, ScreenMsaaPath};
+	///
+	/// fn configure(engine_configuration: &mut EngineConfiguration) {
+	/// 	engine_configuration.screen_msaa_path = ScreenMsaaPath::Engine;
+	/// }
 	///
 	/// fn draw(graphic: &mut Graphic) {
 	/// 	graphic.set_fill_color("#ffffff");
