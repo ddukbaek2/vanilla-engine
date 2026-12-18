@@ -16,6 +16,7 @@
 //!   반사를 쓰는 쪽은 `&dyn Component` 를 `&dyn Reflect` 로 올려 부른다. (트레이트 업캐스팅)
 //!   구체 타입으로 꺼내기(C++ RTTI 의 dynamic_cast 자리)는 AsAny 다.
 //==============================================================================
+pub mod boxshadow;
 pub mod mask;
 pub mod outline;
 pub mod paint;

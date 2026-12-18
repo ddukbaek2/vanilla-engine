@@ -95,6 +95,7 @@ pub use crate::core::audioplayer::AudioPlayer;
 pub use crate::core::asset::{Asset, AssetBase, AssetLoadFuture, AssetLoadHandle, AssetLoadState, AssetType};
 pub use crate::core::component::mask::Mask;
 pub use crate::core::component::outline::Outline;
+pub use crate::core::component::boxshadow::BoxShadow;
 pub use crate::core::component::paint::Paint;
 pub use crate::core::component::richtext::{RichText, RichTextAttributes, RichTextLayout, RichTextRun, RichTextSegment};
 pub use crate::core::component::sprite::{Sprite, SpriteBlendMode, SpriteDrawMode};

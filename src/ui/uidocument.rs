@@ -10,7 +10,7 @@
 //!   - 원본처럼 쓰기, 읽기 함수(원본 COMPONENT_PROPERTY_TABLE 의 propertyHandler)가 없는 종류는 반사로 쓰고 읽는다. (saveByReflection, loadByReflection)
 //!     원본은 실행 중에 객체의 get, is, set 함수를 훑고, 러스트 판은 `#[reflect]` 매크로가 컴파일 때 지은 목록을 쓴다. (core/reflection.rs)
 //!     반사로 다루는 종류는 `#[reflect]` 를 붙인 컴포넌트뿐이다. (엔진 컴포넌트는 모두 붙였다) 원본은 모든 객체가 반사된다.
-//!     원본 표에서 반사로 저장하는 Outline, SoftShade, ShadowText, UIProgressRing 도 반사로 쓰고 읽는다. 원본 반사 결과와 같은 키(머리 대문자: Color, LineWidth,
+//!     원본 표에서 반사로 저장하는 Outline, BoxShadow, SoftShade, ShadowText, UIProgressRing 도 반사로 쓰고 읽는다. 원본 반사 결과와 같은 키(머리 대문자: Color, LineWidth,
 //!     GizmoVisible, Enable, ComponentType 등)와 차례다. 원본 ShadowText 의 FontFace 는 글꼴 객체라 적히지 않는다. 러스트 판의 글꼴 이름 글(get_font_family)은
 //!     `#[reflect(unsaved)]` 로 속성 목록에는 두고 저장에서 뺐다.
 //!   - 트리를 받는 반사 세터(UISnapScrollView 의 SnapCurrentIndex 같은 것)도 원본처럼 읽는 그 자리에서 부른다. 읽는 컴포넌트를 트리에서 잠깐 꺼내 읽기 문맥에 트리를 쥐여 준다.
@@ -51,6 +51,7 @@ use crate::base::vector2::Vector2;
 use crate::core::asset::{Asset, AssetLoadHandle};
 use crate::core::component::mask::Mask;
 use crate::core::component::outline::Outline;
+use crate::core::component::boxshadow::BoxShadow;
 use crate::core::component::paint::Paint;
 use crate::core::component::richtext::RichText;
 use crate::core::component::shadowimage::ShadowImage;
@@ -861,7 +862,7 @@ impl UIDocument {
 	//==============================================================================
 	/// 생성. (원본 표의 엔진 컴포넌트를 등록해 둔다)
 	/// # 돌려줌
-	/// 엔진 컴포넌트(Paint, Sprite, Text, RichText, Mask, Outline, SoftShade, ShadowText, UIProgressRing, UILabel, UIImageView, UIButton, UIToggleButton, UIProgressView, UISlider, UIScrollView, ShadowImage)를 등록한 새 문서. 노드 종류는 없고 이미지 해석기도 없다.
+	/// 엔진 컴포넌트(Paint, Sprite, Text, RichText, Mask, Outline, BoxShadow, SoftShade, ShadowText, UIProgressRing, UILabel, UIImageView, UIButton, UIToggleButton, UIProgressView, UISlider, UIScrollView, ShadowImage)를 등록한 새 문서. 노드 종류는 없고 이미지 해석기도 없다.
 	//==============================================================================
 	pub fn new() -> UIDocument {
 		let mut document = UIDocument {
@@ -878,7 +879,7 @@ impl UIDocument {
 
 	//==============================================================================
 	/// 엔진 컴포넌트 등록. (원본 COMPONENT_TYPE_TABLE 차례, 끝에 러스트 판이 더한 ShadowImage)
-	/// - 원본 COMPONENT_PROPERTY_TABLE 에 쓰기, 읽기 함수가 있는 종류는 그 함수와, 없는 종류(Outline, SoftShade, ShadowText, UIProgressRing)는 반사로 등록한다.
+	/// - 원본 COMPONENT_PROPERTY_TABLE 에 쓰기, 읽기 함수가 있는 종류는 그 함수와, 없는 종류(Outline, BoxShadow, SoftShade, ShadowText, UIProgressRing)는 반사로 등록한다.
 	//==============================================================================
 	fn register_engine_component_types(&mut self) {
 		self.register_component_type_with_handler("Paint", Paint::new, save_paint, load_paint);
@@ -887,6 +888,7 @@ impl UIDocument {
 		self.register_component_type_with_handler("RichText", RichText::new, save_rich_text, load_rich_text);
 		self.register_component_type_with_handler("Mask", Mask::new, save_mask, load_mask);
 		self.register_component_type("Outline", Outline::new);
+		self.register_component_type("BoxShadow", BoxShadow::new);
 		self.register_component_type("SoftShade", SoftShade::new);
 		self.register_component_type("ShadowText", ShadowText::new);
 		self.register_component_type("UIProgressRing", UIProgressRing::new);
@@ -907,6 +909,7 @@ impl UIDocument {
 	/// - 원본도 기본 표에는 없어 게임이 등록해야 읽는다. 에디터가 저장한 문서를 읽는 게임은 이것을 한 번 부른다.
 	//==============================================================================
 	pub fn register_editor_types(&mut self) {
+		self.register_editor_component_type("BoxShadow", BoxShadow::new);
 		self.register_editor_component_type("ButtonMotion", ButtonMotion::new);
 		self.register_editor_component_type("HeatHazeEffect", HeatHazeEffect::new);
 		self.register_editor_component_type("Mask", Mask::new);
@@ -3757,6 +3760,34 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// BoxShadow 를 원본과 같은 반사 칸으로 적고 읽는다. (원본 tests/core/boxshadow.test.mjs)
+	//==============================================================================
+	#[test]
+	fn box_shadow_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.create_node("Root");
+		let card_id = node_tree.create_child(root_id, "Card");
+		node_tree[card_id].set_content_size(Vector2::create(120.0, 80.0));
+		let saved_shadow = node_tree[card_id].add_component(BoxShadow::new());
+		saved_shadow.set_color(Color::create(0.1, 0.2, 0.3, 0.6));
+		saved_shadow.set_offset(Vector2::create(2.0, 6.0));
+		saved_shadow.set_blur_radius(12.0);
+		saved_shadow.set_spread_radius(-1.5);
+		saved_shadow.set_round_size(10.0);
+		let mut document = UIDocument::new();
+		let json_text = document.to_json_text(&mut node_tree, root_id, true);
+		let document_data: Value = serde_json::from_str(&json_text).unwrap();
+		assert_eq!(document_data["root"]["children"][0]["components"][0].to_string(), "{\"Color\":[0.1,0.2,0.3,0.6],\"Offset\":[2,6],\"BlurRadius\":12,\"SpreadRadius\":-1.5,\"RoundSize\":10,\"GizmoVisible\":false,\"Enable\":true,\"ComponentType\":\"BoxShadow\",\"type\":\"BoxShadow\"}");
+		let restored_root_id = document.from_json_text(&mut node_tree, &json_text).unwrap();
+		let restored_card_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Card").unwrap();
+		let restored_shadow = node_tree[restored_card_id].get_component::<BoxShadow>().unwrap();
+		assert_eq!(restored_shadow.get_offset(), Vector2::create(2.0, 6.0));
+		assert_eq!((restored_shadow.get_blur_radius(), restored_shadow.get_spread_radius(), restored_shadow.get_round_size()), (12.0, -1.5, 10.0));
+		assert_eq!(restored_shadow.get_color().alpha, 0.6);
+		assert_eq!(document.to_json_text(&mut node_tree, restored_root_id, true), json_text, "다시 적은 글이 같다");
+	}
+
+	//==============================================================================
 	/// Paint 와 Sprite 의 선형 그러데이션을 원본과 같은 칸으로 적고 읽는다. (그러데이션이 있을 때만 linearGradient, 원본 tests/base/lineargradient.test.mjs)
 	//==============================================================================
 	#[test]
@@ -4469,7 +4500,7 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 원본 에디터가 등록하는 컴포넌트 35 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
+	/// 원본 에디터가 등록하는 컴포넌트 36 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
 	//==============================================================================
 	#[test]
 	fn editor_components_match_original() {
@@ -4482,7 +4513,7 @@ mod tests {
 			assert!(document.create_component(&mut node_tree, node_id, type_name).is_some(), "{} 를 지을 수 없다", type_name);
 			assert_built_and_round_trip_match(&mut document, &mut node_tree, node_id, expected_node_data, type_name);
 		}
-		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(35));
+		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(36));
 	}
 
 	//==============================================================================

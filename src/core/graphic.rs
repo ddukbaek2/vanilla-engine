@@ -8607,17 +8607,15 @@ mod tests {
 			[0, 1, 2].map(|index| color[index] * alpha + GRADIENT_BACKGROUND_BYTES[index] as f64 * (1.0 - alpha))
 		}
 
-		/// Paint 의 선형 그러데이션이 Canvas2D 명세 셈의 색과 같고, 단색 장면과 드로 콜 수가 같은지. (원본 paintgradientchrome 과 같은 판, 같은 검사)
-		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
-		#[test]
-		fn linear_gradient_matches_canvas_interpolation() {
+		/// 주어진 크기의 화면(색 텍스처와 깊이 스텐실을 붙인 프레임버퍼)에 그리는 시험용 Graphic. (창 없는 GL 컨텍스트를 못 지으면 None)
+		fn create_sized_test_graphic(width: i32, height: i32) -> Option<Graphic> {
 			let gl = match crate::core::glstatecache::tests::create_surfaceless_context().and_then(|gl| Rc::try_unwrap(gl).ok()) {
 				Some(gl) => {
 					gl
 				}
 				None => {
 					eprintln!("graphic: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
-					return;
+					return None;
 				}
 			};
 			let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).unwrap();
@@ -8625,16 +8623,31 @@ mod tests {
 				let gl = graphic.get_gl();
 				let texture = gl.create_texture().unwrap();
 				gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, GRADIENT_WIDTH, GRADIENT_HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
 				let renderbuffer = gl.create_renderbuffer().unwrap();
 				gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer));
-				gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, GRADIENT_WIDTH, GRADIENT_HEIGHT);
+				gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, width, height);
 				let framebuffer = gl.create_framebuffer().unwrap();
 				gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
 				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
 				gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(renderbuffer));
 			}
-			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			graphic.apply_settings(width, height);
+			Some(graphic)
+		}
+
+		/// Paint 의 선형 그러데이션이 Canvas2D 명세 셈의 색과 같고, 단색 장면과 드로 콜 수가 같은지. (원본 paintgradientchrome 과 같은 판, 같은 검사)
+		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn linear_gradient_matches_canvas_interpolation() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
 			let case_list = create_gradient_cases();
 
 			// 그러데이션 장면과 단색 장면을 그려 화소와 드로 콜 수를 받는다.
@@ -8710,6 +8723,82 @@ mod tests {
 			assert!(gradient_pixels[right_of_stop_offset] >= 250 && gradient_pixels[right_of_stop_offset + 1] <= 5, "끊는 자리 오른쪽 {:?}", &gradient_pixels[right_of_stop_offset..right_of_stop_offset + 3]);
 			assert_eq!(gradient_draw_call_count, solid_draw_call_count, "단색 장면과 드로 콜 수");
 			println!("견준 화소 {}, 기대 색과 가장 큰 차이 {:.3}, 드로 콜 {}", compared_pixel_count, maximum_expected_difference, gradient_draw_call_count);
+		}
+
+		/// BoxShadow 시험 화면 바탕색. (원본 boxshadowchrome 과 같다)
+		const BOX_SHADOW_BACKGROUND_BYTES: [u8; 3] = [240, 240, 240];
+
+		/// BoxShadow 시험 판 하나. (사각형, 모서리 반지름, 그림자 색 [빨강, 초록, 파랑 0 ~ 255, 알파], 밀기, 흐림 반경, 번짐, 원본 CASE_LIST)
+		struct BoxShadowCase {
+			rect: [f64; 4],
+			round_size: f64,
+			color: [f64; 4],
+			offset: [f64; 2],
+			blur_radius: f64,
+			spread_radius: f64,
+		}
+
+		/// BoxShadow 가 원본 boxshadowchrome 과 같은 장면을 그리는지. (원본은 크롬 CSS box-shadow 와 견준다, 여기서는 흐림 없는 그림자의 꼴, 색과 그리는 사각형을 본다)
+		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn box_shadow_draws_same_scene() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let case_list = [
+				BoxShadowCase { rect: [30.0, 30.0, 100.0, 60.0], round_size: 12.0, color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 6.0], blur_radius: 16.0, spread_radius: 0.0 },
+				BoxShadowCase { rect: [190.0, 30.0, 100.0, 60.0], round_size: 4.0, color: [30.0, 60.0, 200.0, 0.6], offset: [8.0, -4.0], blur_radius: 10.0, spread_radius: 6.0 },
+				BoxShadowCase { rect: [40.0, 125.0, 90.0, 45.0], round_size: 4.0, color: [0.0, 0.0, 0.0, 0.8], offset: [4.0, 4.0], blur_radius: 0.0, spread_radius: 8.0 },
+				BoxShadowCase { rect: [190.0, 120.0, 100.0, 50.0], round_size: 20.0, color: [0.0, 0.0, 0.0, 0.7], offset: [0.0, 0.0], blur_radius: 20.0, spread_radius: -6.0 },
+			];
+			let mut background_transform = NodeTransform::default();
+			background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+			let [background_red, background_green, background_blue] = BOX_SHADOW_BACKGROUND_BYTES;
+			let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+			graphic.draw_component(&mut background_paint, &background_transform);
+			let mut drawn_rect_list = Vec::new();
+			for box_shadow_case in case_list.iter() {
+				let mut transform = NodeTransform::default();
+				transform.set_content_size(Vector2::create(box_shadow_case.rect[2], box_shadow_case.rect[3]));
+				let mut box_shadow = crate::core::component::boxshadow::BoxShadow::new();
+				box_shadow.set_color(Color::create(box_shadow_case.color[0] / 255.0, box_shadow_case.color[1] / 255.0, box_shadow_case.color[2] / 255.0, box_shadow_case.color[3]));
+				box_shadow.set_offset(Vector2::create(box_shadow_case.offset[0], box_shadow_case.offset[1]));
+				box_shadow.set_blur_radius(box_shadow_case.blur_radius);
+				box_shadow.set_spread_radius(box_shadow_case.spread_radius);
+				box_shadow.set_round_size(box_shadow_case.round_size);
+				let mut paint = crate::core::component::paint::Paint::create_with_color(Color::white());
+				paint.set_round_size(box_shadow_case.round_size);
+				graphic.push_state();
+				graphic.translate(box_shadow_case.rect[0], box_shadow_case.rect[1]);
+				drawn_rect_list.push(box_shadow.calculate_drawn_rect(&transform, &mut graphic));
+				graphic.draw_component(&mut box_shadow, &transform);
+				graphic.draw_component(&mut paint, &transform);
+				graphic.pop_state();
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &pixel_list).unwrap();
+			}
+			let read_pixel_bytes = |pixel_x: i32, pixel_y: i32| -> [u8; 3] {
+				let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+				[pixel_list[pixel_offset], pixel_list[pixel_offset + 1], pixel_list[pixel_offset + 2]]
+			};
+			// 흐림 없는 그림자: 번진 꼴 왼쪽 위(36, 121) 귀퉁이 밖은 바탕, 안은 검정 알파 0.8 (240 x 0.2 = 48), 판 안은 흰색.
+			assert_eq!(read_pixel_bytes(36, 121), BOX_SHADOW_BACKGROUND_BYTES, "번진 그림자 둥근 귀퉁이 밖");
+			assert_eq!(read_pixel_bytes(37, 150), [48, 48, 48], "흐림 없는 그림자 안");
+			assert_eq!(read_pixel_bytes(80, 145), [255, 255, 255], "판 안");
+			// 흐린 그림자는 판 아래쪽(밀기 6)이 위쪽보다 짙고, 흐림이 닿지 않는 곳은 바탕 그대로다.
+			assert!(read_pixel_bytes(80, 93)[0] < read_pixel_bytes(80, 27)[0], "밀린 쪽이 짙다");
+			assert_eq!(read_pixel_bytes(2, 2), BOX_SHADOW_BACKGROUND_BYTES, "그림자 밖");
+			// 그리는 사각형. (번진 꼴을 밀고 3 시그마 + 1 만큼 넓힌다, 원본 tests/core/boxshadow.test.mjs 와 같은 셈)
+			assert_eq!(drawn_rect_list[0], Some(Rect::create(-25.0, -19.0, 150.0, 110.0)), "흐림 16 의 그리는 사각형");
+			assert_eq!(drawn_rect_list[2], Some(Rect::create(-5.0, -5.0, 108.0, 63.0)), "흐림 없는 그리는 사각형");
 		}
 
 		/// 기하 캐시 시험의 칸 하나. (둥근 칸, 배경, 글)
