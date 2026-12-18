@@ -12,7 +12,7 @@
 - BoxShadow 컴포넌트: 노드 content_size 의 둥근 네모가 드리우는 바깥 그림자(색, 밀기, 흐림 반경, 번짐, 모서리 반지름, CSS box-shadow 와 같은 뜻). 판을 칠하는 Paint 앞에 붙인다. 상자 밑은 잘라 내지 않는다. UIDocument 기본 표와 에디터 표에 들었다.
 - 프레임 프로파일러(개발용, 원본과 같음): EngineConfiguration::use_frame_profiler 나 환경 변수 VANILLA_PROFILE=1(웹은 주소 꼬리 ?profile)로 켜면 최근 120 프레임(FRAME_PROFILE_FRAME_COUNT)의 frame, cpu(update, draw), gpu 를 가운데값, 90 % 값, 최대값으로 모은다. 화면 오른쪽 위에 보이고 Engine::read_frame_profile() -> Option<FrameProfile>(웹은 window.vanillaFrameProfile 도)로 읽는다. set_frame_profiler_enabled, is_frame_profiler_enabled 로 실행 중에 켜고 끈다. GPU 는 데스크탑 GL TIME_ELAPSED, 웹 EXT_disjoint_timer_query_webgl2 질의로 엔진 범위(frame, shadowMap, localShadowMap, toonDrawQueue, postProcess, statistics)마다 total 과 self 를 재고, 게임은 Graphic::begin_gpu_scope(name), end_gpu_scope() 로 제 범위를 연다. 새 타입 FrameProfile, FrameTimeStatistics, GpuScopeProfile. 질의가 없는 기기는 CPU 시간과 그리기 수(툰 포함)만 낸다. 끄면(기본) 화면과 동작이 그대로다.
 - 데스크탑은 다 받은 그림을 일꾼 스레드(1 ~ 4 개)가 미리 푼다(색 프로필 바꾸기 그대로, 화소 같음). 일꾼이 아직 못 푼 그림을 찾으면 주 스레드가 그 자리에서 풀어 동기로 쓰는 코드도 그대로다. ImageAsset::is_image_decoded_off_main_thread() 를 더했다.
-- ToonRenderer::create_texture_async(gl, bytes, options) 가 ToonTextureFuture 를 돌려준다(엔진 작업에서 await). 주 스레드 밖에서 풀고, with_upload_bytes_per_frame(기본 4 MiB)을 넘는 그림은 줄 띠로 나눠 프레임마다 올린다(밉맵은 끝에 한 번).
+- ToonRenderer::create_texture_async(gl, bytes, options) 가 ToonTextureFuture 를 돌려준다(엔진 작업에서 await). 주 스레드 밖에서 풀고, with_upload_bytes_per_frame(기본 4 MiB)을 넘는 그림은 줄 띠로 나눠 프레임마다 올린다(밉맵은 끝에 한 번). 애셋 경로나 주소는 create_texture_async_from_path(engine, gl, 경로, options) 로 준다(데스크탑은 애셋 폴더에서 읽고, 웹은 asset_base_url 기준으로 받는다, 원본 createTextureAsync 에 주소를 준 것과 같다). 데스크탑은 AVIF 와 SVG 를 풀지 못해 실패로 끝난다.
 
 ## 고친 것
 
