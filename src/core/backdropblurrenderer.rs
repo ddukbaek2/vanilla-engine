@@ -54,21 +54,16 @@ vec4 sampleClamped(vec2 localPoint) {
 }
 ";
 
-/// 둥근 가리기 패스 셰이더 소스. (영역 크기 칸의 화소마다 흐린 칸을 쌍선형으로 읽고 둥근 네모의 덮임을 곱한다, 미리 곱한 알파, 원본 ROUND_RECT_MASK_FRAGMENTSHADER_SOURCE 와 같은 글)
+/// 둥근 네모 덮임 셈 글. (둥근 가리기 패스와 가린 가우스 패스가 함께 쓴다, 원본 ROUND_RECT_COVERAGE_SOURCE 와 같은 글)
 /// - 화소 가운데 p(영역 텍셀, 아래 줄이 0)를 그리는 좌표 L = localFromPixel 행렬 x p + localOffset 으로 옮겨 둥근 네모의 부호 거리(roundRect 가운데와 반 크기, roundRadius)를 잰다.
 /// - 거리를 화소로 바꾸는 배율은 거리가 가장 빨리 느는 쪽(둥근 네모의 바깥 방향 n)으로 p 를 한 화소 옮길 때 L 이 움직이는 길이 |localFromPixel 의 전치 x n| 이다. (돌리기와 축마다 다른 배율도 받는다)
 /// - 덮임은 1 - smoothstep(-0.75, 0.75, 화소 거리)다. (옛 ScreenEffect 영역 합성의 둥근 모서리와 같은 셈)
-const ROUND_RECT_MASK_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
-precision highp float;
-uniform sampler2D sourceTexture;
-uniform vec2 regionSize;
+const ROUND_RECT_COVERAGE_SOURCE: &str = "
 uniform vec4 localFromPixel;
 uniform vec2 localOffset;
 uniform vec4 roundRect;
 uniform float roundRadius;
-out vec4 outputColor;
-void main() {
-	vec2 pixelPoint = gl_FragCoord.xy;
+float calculateRoundRectCoverage(vec2 pixelPoint) {
 	vec2 localPoint = vec2(dot(localFromPixel.xy, pixelPoint), dot(localFromPixel.zw, pixelPoint)) + localOffset;
 	vec2 centerOffset = localPoint - roundRect.xy;
 	vec2 cornerOffset = abs(centerOffset) - (roundRect.zw - roundRadius);
@@ -83,14 +78,34 @@ void main() {
 	normalDirection *= vec2(centerOffset.x < 0.0 ? -1.0 : 1.0, centerOffset.y < 0.0 ? -1.0 : 1.0);
 	vec2 pixelGradient = vec2(localFromPixel.x * normalDirection.x + localFromPixel.z * normalDirection.y, localFromPixel.y * normalDirection.x + localFromPixel.w * normalDirection.y);
 	float pixelDistance = localDistance / length(pixelGradient);
-	float coverage = 1.0 - smoothstep(-0.75, 0.75, pixelDistance);
-	outputColor = texture(sourceTexture, pixelPoint / regionSize) * coverage;
+	return 1.0 - smoothstep(-0.75, 0.75, pixelDistance);
 }
 ";
 
+//==============================================================================
+/// 둥근 가리기 패스 셰이더 소스. (줄여 흐린 칸을 영역 크기 칸에 쌍선형으로 늘려 읽고 둥근 네모 덮임을 곱한다, 미리 곱한 알파, 원본 ROUND_RECT_MASK_FRAGMENTSHADER_SOURCE 와 같은 글)
+/// - 흐린 칸이 영역보다 작을 때만 쓴다. 덮임은 화면 화소마다 재야 하는데, 화면에 깔 때는 모든 그리기가 함께 쓰는 묶음 셰이더(텍스처 하나 x 정점 색)를 지나므로 거기서는 잴 수 없다.
+///
+/// # 돌려줌
+/// 조각 셰이더 소스.
+//==============================================================================
+fn build_round_rect_mask_fragment_shader_source() -> String {
+	format!("#version 300 es
+precision highp float;
+uniform sampler2D sourceTexture;
+uniform vec2 regionSize;
+{}
+out vec4 outputColor;
+void main() {{
+	vec2 pixelPoint = gl_FragCoord.xy;
+	outputColor = texture(sourceTexture, pixelPoint / regionSize) * calculateRoundRectCoverage(pixelPoint);
+}}
+", ROUND_RECT_COVERAGE_SOURCE)
+}
+
 /// 칸 쓰임. (같은 크기라도 쓰임이 다르면 다른 칸을 쓴다, 한 패스가 읽는 칸과 쓰는 칸이 같지 않게, 줄이기는 패스마다 둘을 번갈아 쓴다)
 /// - 마지막 패스는 결과 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2)에 쓴다. 세로를 건너뛰면 가로가 결과 칸에 쓴다.
-/// - 둥근 가리기(mask_round_rect)는 그 다음 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2 + 1)에 쓴다.
+/// - 줄여 흐린 판의 둥근 가리기는 그 다음 칸(TARGET_USAGE_RESULT + 결과 칸 번호 x 2 + 1)에 쓴다.
 const TARGET_USAGE_DOWNSAMPLE_EVEN: u32 = 0;
 const TARGET_USAGE_DOWNSAMPLE_ODD: u32 = 1;
 const TARGET_USAGE_HORIZONTAL: u32 = 2;
@@ -178,15 +193,21 @@ void main() {{
 }
 
 //==============================================================================
-/// 한 축 가우스 패스 셰이더 소스. (목표 칸은 원본 영역과 같은 크기, 이웃 두 텍셀을 무게 자리 하나로 읽는다, 낟알은 ceil(3 시그마)까지)
+/// 한 축 가우스 패스 셰이더 소스. (목표 칸은 원본 영역과 같은 크기, 이웃 두 텍셀을 무게 자리 하나로 읽는다, 낟알은 ceil(3 시그마)까지, 원본 createGaussianFragmentShaderSource)
+/// - 가리면 결과에 둥근 네모 덮임을 곱한다. (줄이지 않아 목표 칸이 영역 크기일 때 마지막 패스가 둥근 가리기를 겸한다)
+///
+/// # 인자
+/// - `is_round_masked`: 둥근 네모 덮임을 곱할지.
 ///
 /// # 돌려줌
-/// 원본 GAUSSIAN_FRAGMENTSHADER_SOURCE 와 같은 글.
+/// 원본과 같은 글.
 //==============================================================================
-fn build_gaussian_fragment_shader_source() -> String {
+fn build_gaussian_fragment_shader_source(is_round_masked: bool) -> String {
+	let coverage_source = if is_round_masked { ROUND_RECT_COVERAGE_SOURCE } else { "" };
+	let coverage_factor = if is_round_masked { " * calculateRoundRectCoverage(gl_FragCoord.xy)" } else { "" };
 	format!("#version 300 es
 precision highp float;
-{}
+{}{}
 uniform vec2 blurDirection;
 uniform float sigma;
 out vec4 outputColor;
@@ -194,7 +215,7 @@ void main() {{
 	vec2 centerPoint = gl_FragCoord.xy;
 	vec4 sum = sampleMirrored(centerPoint);
 	if (sigma <= {}) {{
-		outputColor = sum;
+		outputColor = sum{};
 		return;
 	}}
 	float tapRadius = ceil(sigma * 3.0);
@@ -213,9 +234,9 @@ void main() {{
 		sum += (sampleMirrored(centerPoint + sampleOffset) + sampleMirrored(centerPoint - sampleOffset)) * pairWeight;
 		total += 2.0 * pairWeight;
 	}}
-	outputColor = sum / total;
+	outputColor = sum / total{};
 }}
-", MIRROR_SAMPLE_SOURCE, BACKDROP_BLUR_IDENTITY_SIGMA)
+", MIRROR_SAMPLE_SOURCE, coverage_source, BACKDROP_BLUR_IDENTITY_SIGMA, coverage_factor, coverage_factor)
 }
 
 //==============================================================================
@@ -342,6 +363,8 @@ pub(crate) struct BackdropBlurRenderer {
 	downsample_pass_list: Vec<Option<FullscreenPass>>,
 	/// 한 축 가우스 패스. (지연 생성)
 	gaussian_pass: Option<FullscreenPass>,
+	/// 둥근 네모 덮임을 곱하는 한 축 가우스 패스. (지연 생성)
+	round_masked_gaussian_pass: Option<FullscreenPass>,
 	/// 둥근 가리기 패스. (지연 생성)
 	round_rect_mask_pass: Option<FullscreenPass>,
 	/// 담아 둔 칸. ((형식, 폭, 높이, 쓰임) → 칸)
@@ -363,6 +386,7 @@ impl BackdropBlurRenderer {
 		BackdropBlurRenderer {
 			downsample_pass_list: (0..BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT).map(|_| None).collect(),
 			gaussian_pass: None,
+			round_masked_gaussian_pass: None,
 			round_rect_mask_pass: None,
 			target_table: HashMap::new(),
 			frame_serial: 0,
@@ -406,11 +430,13 @@ impl BackdropBlurRenderer {
 	/// - `is_float_target`: 실수 칸(RGBA16F)에 흐릴지. (거짓이면 RGBA8)
 	/// - `is_source_filterable`: 떠 온 칸을 쌍선형으로 읽을 수 있는지. (거짓이면 영역을 RGBA16F 칸에 옮겨 읽는다)
 	/// - `result_slot`: 결과 칸 번호. (번호가 다르면 다른 칸에 담는다, 아직 그리지 않은 앞 결과를 덮지 않게)
+	/// - `mask_value_list`: 둥근 가리기 값 11 개. (localFromPixel 행렬 가로 행 둘, localOffset 둘, 둥근 네모 가운데 둘과 반 크기 둘, 모서리 반지름, 모두 그리는 좌표, 반지름은 반 크기를 넘지 않게 부르는 쪽이 자른다)
+	///   주면 결과에 둥근 네모 덮임을 곱한다. (미리 곱한 알파, 줄이지 않으면 마지막 가우스 패스가, 줄이면 영역 크기의 가리기 패스 하나가 한다, 결과는 영역 크기)
 	///
 	/// # 돌려줌
 	/// 흐린 칸. (영역 전체를 덮는다, 쌍선형 거르기, 가장자리 붙이기) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
-	pub(crate) fn blur(&mut self, gl: &GlContext, source: BackdropBlurSource, source_rect: [i32; 4], sigma_x: f64, sigma_y: f64, resolution_scale: f64, is_float_target: bool, is_source_filterable: bool, result_slot: u32) -> Result<BackdropBlurTarget, String> {
+	pub(crate) fn blur(&mut self, gl: &GlContext, source: BackdropBlurSource, source_rect: [i32; 4], sigma_x: f64, sigma_y: f64, resolution_scale: f64, is_float_target: bool, is_source_filterable: bool, result_slot: u32, mask_value_list: Option<&[f32; 11]>) -> Result<BackdropBlurTarget, String> {
 		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
 		let region_width = source_rect[2];
 		let region_height = source_rect[3];
@@ -504,11 +530,20 @@ impl BackdropBlurRenderer {
 		let mut result_target: Option<BackdropBlurTarget> = None;
 		let is_horizontal_pass_drawn = pass_sigma_x > BACKDROP_BLUR_IDENTITY_SIGMA;
 		let is_vertical_pass_drawn = pass_sigma_y > BACKDROP_BLUR_IDENTITY_SIGMA || !is_horizontal_pass_drawn;
+		// 흐린 칸이 영역 크기면(줄이지 않았으면) 마지막 가우스 패스가 둥근 가리기를 겸한다.
+		let folded_mask_value_list = if blur_width == region_width && blur_height == region_height { mask_value_list } else { None };
+		if folded_mask_value_list.is_some() && self.round_masked_gaussian_pass.is_none() {
+			self.round_masked_gaussian_pass = Some(FullscreenPass::new(gl, &build_gaussian_fragment_shader_source(true))?);
+		}
 		if is_horizontal_pass_drawn {
 			let horizontal_usage = if is_vertical_pass_drawn { TARGET_USAGE_HORIZONTAL } else { TARGET_USAGE_RESULT + result_slot * 2 };
 			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, horizontal_usage)?;
-			let gaussian_pass = self.gaussian_pass.as_ref().unwrap();
+			let horizontal_mask_value_list = if is_vertical_pass_drawn { None } else { folded_mask_value_list };
+			let gaussian_pass = if horizontal_mask_value_list.is_some() { self.round_masked_gaussian_pass.as_ref().unwrap() } else { self.gaussian_pass.as_ref().unwrap() };
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
+			if let Some(mask_value_list) = horizontal_mask_value_list {
+				Self::set_round_rect_mask_uniforms(gl, gaussian_pass, mask_value_list);
+			}
 			unsafe {
 				gl.uniform_2_f32(gaussian_pass.get_uniform_location(gl, "blurDirection").as_ref(), 1.0, 0.0);
 				gl.uniform_1_f32(gaussian_pass.get_uniform_location(gl, "sigma").as_ref(), pass_sigma_x as f32);
@@ -525,8 +560,11 @@ impl BackdropBlurRenderer {
 		if is_vertical_pass_drawn {
 			// 가로를 건너뛰었으면 결과를 제 칸에 담아야 하므로 세로를 늘 그린다. (시그마가 0.03 이하면 가운데 텍셀만 옮긴다)
 			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, TARGET_USAGE_RESULT + result_slot * 2)?;
-			let gaussian_pass = self.gaussian_pass.as_ref().unwrap();
+			let gaussian_pass = if folded_mask_value_list.is_some() { self.round_masked_gaussian_pass.as_ref().unwrap() } else { self.gaussian_pass.as_ref().unwrap() };
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
+			if let Some(mask_value_list) = folded_mask_value_list {
+				Self::set_round_rect_mask_uniforms(gl, gaussian_pass, mask_value_list);
+			}
 			unsafe {
 				gl.uniform_2_f32(gaussian_pass.get_uniform_location(gl, "blurDirection").as_ref(), 0.0, 1.0);
 				gl.uniform_1_f32(gaussian_pass.get_uniform_location(gl, "sigma").as_ref(), pass_sigma_y as f32);
@@ -535,34 +573,54 @@ impl BackdropBlurRenderer {
 			pass_count += 1;
 			result_target = Some(target);
 		}
+		let mut result_target = result_target.unwrap();
+		// 줄였으면 영역 크기 칸에 늘려 읽으며 가린다.
+		if let (Some(mask_value_list), None) = (mask_value_list, folded_mask_value_list) {
+			result_target = self.draw_round_rect_mask(gl, result_target, region_width, region_height, mask_value_list, internal_format, result_slot)?;
+			pass_count += 1;
+		}
 		self.last_pass_count = pass_count;
-		Ok(result_target.unwrap())
+		Ok(result_target)
 	}
 
 	//==============================================================================
-	/// 흐린 칸에 둥근 네모 가리기. (blur 바로 뒤에 부른다, 영역 크기 칸에 흐린 칸을 덮임만큼 곱해 담는다, 패스 하나, 원본 maskRoundRect)
-	/// - 부르는 쪽은 돌려준 칸을 영역 사각형 그대로 깐다. 덮임이 0 인 화소는 투명이라 그 자리의 화면은 그대로다.
+	/// 둥근 가리기 유니폼 올리기. (가리기 값 11 개, blur 의 mask_value_list, 원본 setRoundRectMaskUniforms)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `source`: blur 가 돌려준 흐린 칸.
+	/// - `pass`: 덮임 셈을 가진 패스. (프로그램을 쓰는 중)
+	/// - `mask_value_list`: 가리기 값 11 개.
+	//==============================================================================
+	fn set_round_rect_mask_uniforms(gl: &GlContext, pass: &FullscreenPass, mask_value_list: &[f32; 11]) {
+		unsafe {
+			gl.uniform_4_f32(pass.get_uniform_location(gl, "localFromPixel").as_ref(), mask_value_list[0], mask_value_list[1], mask_value_list[2], mask_value_list[3]);
+			gl.uniform_2_f32(pass.get_uniform_location(gl, "localOffset").as_ref(), mask_value_list[4], mask_value_list[5]);
+			gl.uniform_4_f32(pass.get_uniform_location(gl, "roundRect").as_ref(), mask_value_list[6], mask_value_list[7], mask_value_list[8], mask_value_list[9]);
+			gl.uniform_1_f32(pass.get_uniform_location(gl, "roundRadius").as_ref(), mask_value_list[10]);
+		}
+	}
+
+	//==============================================================================
+	/// 줄여 흐린 칸에 둥근 네모 가리기. (blur 가 부른다, 영역 크기 칸에 늘려 읽은 흐린 값을 덮임만큼 곱해 담는다, 패스 하나, 원본 drawRoundRectMask)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `source`: 줄여 흐린 칸.
 	/// - `region_width`, `region_height`: 영역 크기. (화소)
-	/// - `mask_value_list`: 가리기 값 11 개. (localFromPixel 행렬 가로 행 둘, localOffset 둘, 둥근 네모 가운데 둘과 반 크기 둘, 모서리 반지름, 모두 그리는 좌표, 반지름은 반 크기를 넘지 않게 부르는 쪽이 자른다)
-	/// - `is_float_target`, `is_source_filterable`, `result_slot`: blur 에 준 것과 같은 값.
+	/// - `mask_value_list`: 가리기 값 11 개.
+	/// - `internal_format`: 칸 형식.
+	/// - `result_slot`: 결과 칸 번호.
 	///
 	/// # 돌려줌
 	/// 가린 칸. (영역 크기, 미리 곱한 알파) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
-	pub(crate) fn mask_round_rect(&mut self, gl: &GlContext, source: BackdropBlurTarget, region_width: i32, region_height: i32, mask_value_list: &[f32; 11], is_float_target: bool, is_source_filterable: bool, result_slot: u32) -> Result<BackdropBlurTarget, String> {
-		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
+	fn draw_round_rect_mask(&mut self, gl: &GlContext, source: BackdropBlurTarget, region_width: i32, region_height: i32, mask_value_list: &[f32; 11], internal_format: u32, result_slot: u32) -> Result<BackdropBlurTarget, String> {
 		let target = self.ensure_target(gl, internal_format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
 		if self.round_rect_mask_pass.is_none() {
-			self.round_rect_mask_pass = Some(FullscreenPass::new(gl, ROUND_RECT_MASK_FRAGMENTSHADER_SOURCE)?);
+			self.round_rect_mask_pass = Some(FullscreenPass::new(gl, &build_round_rect_mask_fragment_shader_source())?);
 		}
 		let round_rect_mask_pass = self.round_rect_mask_pass.as_ref().unwrap();
 		unsafe {
-			gl.disable(glow::BLEND);
-			gl.disable(glow::SCISSOR_TEST);
 			gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
 			gl.viewport(0, 0, target.width, target.height);
 		}
@@ -572,13 +630,9 @@ impl BackdropBlurRenderer {
 			gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
 			gl.uniform_1_i32(round_rect_mask_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
 			gl.uniform_2_f32(round_rect_mask_pass.get_uniform_location(gl, "regionSize").as_ref(), region_width as f32, region_height as f32);
-			gl.uniform_4_f32(round_rect_mask_pass.get_uniform_location(gl, "localFromPixel").as_ref(), mask_value_list[0], mask_value_list[1], mask_value_list[2], mask_value_list[3]);
-			gl.uniform_2_f32(round_rect_mask_pass.get_uniform_location(gl, "localOffset").as_ref(), mask_value_list[4], mask_value_list[5]);
-			gl.uniform_4_f32(round_rect_mask_pass.get_uniform_location(gl, "roundRect").as_ref(), mask_value_list[6], mask_value_list[7], mask_value_list[8], mask_value_list[9]);
-			gl.uniform_1_f32(round_rect_mask_pass.get_uniform_location(gl, "roundRadius").as_ref(), mask_value_list[10]);
 		}
+		Self::set_round_rect_mask_uniforms(gl, round_rect_mask_pass, mask_value_list);
 		round_rect_mask_pass.draw(gl);
-		self.last_pass_count += 1;
 		Ok(target)
 	}
 
@@ -657,7 +711,7 @@ impl BackdropBlurRenderer {
 	//==============================================================================
 	fn ensure_passes(&mut self, gl: &GlContext) -> Result<(), String> {
 		if self.gaussian_pass.is_none() {
-			self.gaussian_pass = Some(FullscreenPass::new(gl, &build_gaussian_fragment_shader_source())?);
+			self.gaussian_pass = Some(FullscreenPass::new(gl, &build_gaussian_fragment_shader_source(false))?);
 		}
 		Ok(())
 	}

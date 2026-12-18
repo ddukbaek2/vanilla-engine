@@ -151,6 +151,167 @@ fn is_clip_edge_on_pixel_center(edge: f64) -> bool {
 }
 
 //==============================================================================
+/// 둥근 흐림 판 가리기의 덮임이 0 이 되는 화소 거리. (덮임 1 - smoothstep(-0.75, 0.75, 거리), 이 거리 이상인 화소는 깔지 않는다, 원본 BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE)
+//==============================================================================
+const BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE: f64 = 0.75;
+
+//==============================================================================
+/// 둥근 흐림 판 가리기의 화소 거리. (BackdropBlurRenderer 가 셰이더에서 재는 둥근 네모 덮임과 같은 셈, 덮임은 1 - smoothstep(-0.75, 0.75, 거리), 원본 measureRoundRectPixelDistance)
+///
+/// # 인자
+/// - `mask_shape_list`: 가리기 값 11 개. (localFromPixel 행렬 가로 행 둘, localOffset 둘, 둥근 네모 가운데 둘과 반 크기 둘, 모서리 반지름)
+/// - `pixel_x`, `pixel_y`: 화소 가운데의 영역 텍셀 자리. (아래 줄이 0)
+///
+/// # 돌려줌
+/// 화소 거리. (둥근 네모 밖이 양수, BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE 이상이면 덮임 0)
+//==============================================================================
+fn measure_round_rect_pixel_distance(mask_shape_list: &[f64; 11], pixel_x: f64, pixel_y: f64) -> f64 {
+	let local_x = mask_shape_list[0] * pixel_x + mask_shape_list[1] * pixel_y + mask_shape_list[4];
+	let local_y = mask_shape_list[2] * pixel_x + mask_shape_list[3] * pixel_y + mask_shape_list[5];
+	let center_offset_x = local_x - mask_shape_list[6];
+	let center_offset_y = local_y - mask_shape_list[7];
+	let radius = mask_shape_list[10];
+	let corner_offset_x = center_offset_x.abs() - (mask_shape_list[8] - radius);
+	let corner_offset_y = center_offset_y.abs() - (mask_shape_list[9] - radius);
+	let outside_x = corner_offset_x.max(0.0);
+	let outside_y = corner_offset_y.max(0.0);
+	let local_distance = (outside_x * outside_x + outside_y * outside_y).sqrt() + corner_offset_x.max(corner_offset_y).min(0.0) - radius;
+	let mut normal_x = 0.0;
+	let mut normal_y = 1.0;
+	if corner_offset_x > 0.0 && corner_offset_y > 0.0 {
+		let corner_length = (corner_offset_x * corner_offset_x + corner_offset_y * corner_offset_y).sqrt();
+		normal_x = corner_offset_x / corner_length;
+		normal_y = corner_offset_y / corner_length;
+	}
+	else if corner_offset_x > corner_offset_y {
+		normal_x = 1.0;
+		normal_y = 0.0;
+	}
+	if center_offset_x < 0.0 {
+		normal_x = -normal_x;
+	}
+	if center_offset_y < 0.0 {
+		normal_y = -normal_y;
+	}
+	let gradient_x = mask_shape_list[0] * normal_x + mask_shape_list[2] * normal_y;
+	let gradient_y = mask_shape_list[1] * normal_x + mask_shape_list[3] * normal_y;
+	local_distance / (gradient_x * gradient_x + gradient_y * gradient_y).sqrt()
+}
+
+//==============================================================================
+/// 직선과 축에 맞는 상자의 교차 구간. (직선은 기준 + t x 방향, 구간은 t 로, 원본 intersectLineWithBox)
+///
+/// # 인자
+/// - `base_x`, `base_y`: 기준.
+/// - `direction_x`, `direction_y`: 방향.
+/// - `minimum_x`, `minimum_y`, `maximum_x`, `maximum_y`: 상자.
+///
+/// # 돌려줌
+/// 만나면 (처음 t, 끝 t).
+//==============================================================================
+fn intersect_line_with_box(base_x: f64, base_y: f64, direction_x: f64, direction_y: f64, minimum_x: f64, minimum_y: f64, maximum_x: f64, maximum_y: f64) -> Option<(f64, f64)> {
+	let mut start_t = f64::NEG_INFINITY;
+	let mut end_t = f64::INFINITY;
+	if direction_x == 0.0 {
+		if base_x < minimum_x || base_x > maximum_x {
+			return None;
+		}
+	}
+	else {
+		let first_t = (minimum_x - base_x) / direction_x;
+		let second_t = (maximum_x - base_x) / direction_x;
+		start_t = start_t.max(first_t.min(second_t));
+		end_t = end_t.min(first_t.max(second_t));
+	}
+	if direction_y == 0.0 {
+		if base_y < minimum_y || base_y > maximum_y {
+			return None;
+		}
+	}
+	else {
+		let first_t = (minimum_y - base_y) / direction_y;
+		let second_t = (maximum_y - base_y) / direction_y;
+		start_t = start_t.max(first_t.min(second_t));
+		end_t = end_t.min(first_t.max(second_t));
+	}
+	if !(start_t <= end_t) {
+		return None;
+	}
+	Some((start_t, end_t))
+}
+
+//==============================================================================
+/// 둥근 흐림 판이 덮는 화소 구간 찾기. (영역 한 줄에서 가리기 덮임이 0 보다 큰 화소, 곧 화소 거리가 BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE 보다 작은 화소의 처음과 끝, 원본 findRoundRectCoveredSpan)
+/// - 둥근 네모를 그 거리만큼 넉넉히 넓힌 꼴(가로로 넓힌 상자, 세로로 넓힌 상자, 귀퉁이 원 넷, 덮임이 0 보다 큰 화소를 모두 품는다)과 줄이 만나는 구간에서 시작해
+///   양 끝에서 안으로 화소마다 거리를 재며 좁힌다. (축에 맞고 축 배율이 같은 판은 거의 좁힐 일이 없다)
+/// - 두 엔진이 같은 64 비트 셈으로 같은 구간을 얻는다.
+///
+/// # 인자
+/// - `mask_shape_list`: 가리기 값 11 개. (measure_round_rect_pixel_distance)
+/// - `region_width`: 영역 폭. (화소)
+/// - `pixel_y`: 줄 가운데의 영역 텍셀 세로 자리. (아래 줄이 0)
+///
+/// # 돌려줌
+/// (처음 화소, 끝 화소 다음). 없으면 둘이 같다.
+//==============================================================================
+fn find_round_rect_covered_span(mask_shape_list: &[f64; 11], region_width: i32, pixel_y: f64) -> (i32, i32) {
+	let direction_x = mask_shape_list[0];
+	let direction_y = mask_shape_list[2];
+	let base_x = mask_shape_list[1] * pixel_y + mask_shape_list[4];
+	let base_y = mask_shape_list[3] * pixel_y + mask_shape_list[5];
+	let center_x = mask_shape_list[6];
+	let center_y = mask_shape_list[7];
+	let half_width = mask_shape_list[8];
+	let half_height = mask_shape_list[9];
+	let radius = mask_shape_list[10];
+	let inner_half_width = half_width - radius;
+	let inner_half_height = half_height - radius;
+	// 화소 거리 한도를 그리는 좌표로 바꾼 넓힘. (가로 변, 세로 변은 그 축의 배율, 귀퉁이는 배율의 가장 큰 값을 넘는 행렬 크기)
+	let expand_x = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[0] * mask_shape_list[0] + mask_shape_list[1] * mask_shape_list[1]).sqrt();
+	let expand_y = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[2] * mask_shape_list[2] + mask_shape_list[3] * mask_shape_list[3]).sqrt();
+	let expand_corner = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[0] * mask_shape_list[0] + mask_shape_list[1] * mask_shape_list[1] + mask_shape_list[2] * mask_shape_list[2] + mask_shape_list[3] * mask_shape_list[3]).sqrt();
+	let mut start_t = f64::INFINITY;
+	let mut end_t = f64::NEG_INFINITY;
+	if let Some((first_t, second_t)) = intersect_line_with_box(base_x, base_y, direction_x, direction_y, center_x - half_width - expand_x, center_y - inner_half_height, center_x + half_width + expand_x, center_y + inner_half_height) {
+		start_t = start_t.min(first_t);
+		end_t = end_t.max(second_t);
+	}
+	if let Some((first_t, second_t)) = intersect_line_with_box(base_x, base_y, direction_x, direction_y, center_x - inner_half_width, center_y - half_height - expand_y, center_x + inner_half_width, center_y + half_height + expand_y) {
+		start_t = start_t.min(first_t);
+		end_t = end_t.max(second_t);
+	}
+	let corner_radius = radius + expand_corner;
+	let direction_length_squared = direction_x * direction_x + direction_y * direction_y;
+	for corner_index in 0..4 {
+		let offset_x = base_x - (if corner_index % 2 == 0 { center_x - inner_half_width } else { center_x + inner_half_width });
+		let offset_y = base_y - (if corner_index < 2 { center_y - inner_half_height } else { center_y + inner_half_height });
+		let half_linear = offset_x * direction_x + offset_y * direction_y;
+		let constant = offset_x * offset_x + offset_y * offset_y - corner_radius * corner_radius;
+		let discriminant = half_linear * half_linear - direction_length_squared * constant;
+		if discriminant > 0.0 {
+			let root = discriminant.sqrt();
+			start_t = start_t.min((-half_linear - root) / direction_length_squared);
+			end_t = end_t.max((-half_linear + root) / direction_length_squared);
+		}
+	}
+	if !(start_t <= end_t) {
+		return (0, 0);
+	}
+	let mut first_column = (start_t - 0.5).ceil().max(0.0);
+	let mut last_column = (end_t - 0.5).floor().min((region_width - 1) as f64);
+	while first_column <= last_column && measure_round_rect_pixel_distance(mask_shape_list, first_column + 0.5, pixel_y) >= BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE {
+		first_column += 1.0;
+	}
+	while last_column >= first_column && measure_round_rect_pixel_distance(mask_shape_list, last_column + 0.5, pixel_y) >= BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE {
+		last_column -= 1.0;
+	}
+	if first_column > last_column {
+		return (0, 0);
+	}
+	(first_column as i32, last_column as i32 + 1)
+}
+
+//==============================================================================
 /// 묶음 정점 배열의 삼각형이 사각형에 닿는지. (정점은 BATCH_FLOATS_PER_VERTEX 간격, 앞 둘이 화면 화소 자리, 삼각형마다 경계 상자로 본다, 원본 isVertexDataOverlappingRect)
 /// - 경계 상자가 사각형과 변만 맞닿으면 닿지 않는다고 본다. (그 삼각형은 사각형 안의 화소 표본을 덮지 않는다)
 /// - 셋으로 나누어떨어지지 않는 남은 정점은 닿는다고 본다.
@@ -6044,13 +6205,16 @@ impl Graphic {
 	/// UI 뒤 흐림 그리기. (원본 drawBackdropBlur, 사각형 아래의 지금 화면을 흐려 그 꼴로 깐다, CSS backdrop-filter: blur(), 언리얼 UMG Background Blur)
 	/// - 사각형의 화면 경계 상자(화소 경계로 넓히고 화면으로 자른 것)를 지금 프레임버퍼에서 떠 오고, 그 밖은 경계에서 거울로 비춰 흐린다. (크롬과 같다)
 	///   흐린 그림은 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. 각진 판은 사각형 두 삼각형으로 깐다.
-	///   둥근 판은 흐린 칸에 둥근 네모의 해석적 덮임(화소 가운데에서 잰 부호 거리, 가장자리 1.5 화소에 걸쳐 부드럽게)을 곱한 영역 칸을 화면 영역 사각형으로 깐다.
+	///   둥근 판은 흐린 칸에 둥근 네모의 해석적 덮임(화소 가운데에서 잰 부호 거리, 가장자리 1.5 화소에 걸쳐 부드럽게)을 곱한 영역 칸을 깐다.
 	///   (삼각형과 멀티샘플로 내는 가장자리는 GPU 와 드라이버마다 표본 자리가 달라 두 엔진과 크롬이 어긋난다, 해석적 덮임은 같은 셈이면 같은 값이다)
+	///   깔 때는 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 덮는다. (영역 줄마다 그 구간을 CPU 에서 같은 셈으로 찾고, 구간이 같은 줄은 하나로 잇는다)
+	///   덮임 0 인 화소(둥근 꼴 밖의 영역 귀퉁이)는 그림이 덮은 자리가 아니라서 섞기 모드 다섯(SourceIn 같은, 덮은 자리만 바꾼다)에서도 그대로다.
 	/// - 앞서 그린 것을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
 	///   묶어 둔 것은 영역에 닿을 때만 먼저 그린다. 닿지 않으면 남겨 두어, 겹치지 않는 판 여럿의 흐림 패스가 화면 그리기를 사이사이 끊지 않는다.
 	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
 	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
-	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 둥근 판이면 가리기 하나, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///   둥근 판은 줄이지 않으면 마지막 가우스가 덮임을 곱하고, 줄였으면 영역 크기로 늘려 읽으며 덮임을 곱하는 가리기 패스 하나가 더 든다.
 	///
 	/// # 인자
 	/// - `rect`: 깔 사각형. (지금 변환 좌표)
@@ -6129,27 +6293,28 @@ impl Graphic {
 		let inverse_b = -transform_matrix.b / determinant;
 		let inverse_c = -transform_matrix.c / determinant;
 		let inverse_d = transform_matrix.a / determinant;
-		let mut mask_value_list = [0.0f32; 11];
+		let mut mask_shape_list = [0.0f64; 11];
 		if is_round_masked {
 			// 영역 텍셀 p(아래 줄이 0)의 화면 자리는 (영역 왼쪽 + p.x, 영역 아래 - p.y), 그리는 좌표는 역행렬로 되돌린 것이다.
 			let offset_x = region_left_x - transform_matrix.e;
 			let offset_y = region_bottom_y - transform_matrix.f;
 			let half_width = (right_x - left_x) / 2.0;
 			let half_height = (bottom_y - top_y) / 2.0;
-			mask_value_list = [
-				inverse_a as f32,
-				(-inverse_c) as f32,
-				inverse_b as f32,
-				(-inverse_d) as f32,
-				(inverse_a * offset_x + inverse_c * offset_y) as f32,
-				(inverse_b * offset_x + inverse_d * offset_y) as f32,
-				(left_x + half_width) as f32,
-				(top_y + half_height) as f32,
-				half_width as f32,
-				half_height as f32,
-				round_size.min(half_width).min(half_height) as f32,
+			mask_shape_list = [
+				inverse_a,
+				-inverse_c,
+				inverse_b,
+				-inverse_d,
+				inverse_a * offset_x + inverse_c * offset_y,
+				inverse_b * offset_x + inverse_d * offset_y,
+				left_x + half_width,
+				top_y + half_height,
+				half_width,
+				half_height,
+				round_size.min(half_width).min(half_height),
 			];
 		}
+		let mask_value_list = mask_shape_list.map(|value| value as f32);
 
 		// 떠 와서 흐린다. (묶어 둔 것이 영역에 닿으면 먼저 그리고, 닿지 않으면 남겨 둔다)
 		self.break_geometry_record();
@@ -6176,21 +6341,52 @@ impl Graphic {
 		self.restore_render_state();
 		self.end_gpu_scope();
 
+		let white_color = self.get_white_color();
 		let mut offset = 0;
 		if is_round_masked {
-			// 화면 영역 사각형의 네 귀퉁이를 그리는 좌표로 되돌려 write_quad 와 같은 차례로 깐다. (영역은 화소 경계라 멀티샘플 표본이 모두 덮인다)
-			let mut corner_list = [(0.0f64, 0.0f64); 4];
-			for corner_index in 0..4 {
-				let device_x = (if corner_index % 2 == 0 { region_left_x } else { region_right_x }) - transform_matrix.e;
-				let device_y = (if corner_index < 2 { region_top_y } else { region_bottom_y }) - transform_matrix.f;
-				corner_list[corner_index] = (inverse_a * device_x + inverse_c * device_y, inverse_b * device_x + inverse_d * device_y);
+			// 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 깐다. (영역 줄마다 구간을 찾고, 구간이 같은 줄은 사각형 하나로 잇는다)
+			// 화소 경계의 사각형은 멀티샘플 표본을 모두 덮거나 하나도 덮지 않는다. 정점 배열이 차면 그때까지 깐 것을 넘기고 이어 쓴다.
+			let region_width = backdrop_rect.width;
+			let region_height = backdrop_rect.height;
+			// 축에 맞는 판은 둥근 모서리 사이 줄(그리는 좌표의 세로 자리가 모서리 원 가운데 사이인 줄)의 구간이 모두 같아 한 번만 잰다.
+			let is_axis_aligned = mask_shape_list[1] == 0.0 && mask_shape_list[2] == 0.0;
+			let inner_half_height = mask_shape_list[9] - mask_shape_list[10];
+			let mut inner_span: Option<(i32, i32)> = None;
+			let mut run_start_row = 0;
+			let mut run_first_column = 0;
+			let mut run_end_column = 0;
+			for row_index in 0..=region_height {
+				let mut first_column = 0;
+				let mut end_column = 0;
+				if row_index < region_height {
+					let pixel_y = region_height as f64 - row_index as f64 - 0.5;
+					let is_inner_row = is_axis_aligned && (mask_shape_list[3] * pixel_y + mask_shape_list[5] - mask_shape_list[7]).abs() < inner_half_height;
+					match inner_span {
+						Some((inner_first_column, inner_end_column)) if is_inner_row => {
+							first_column = inner_first_column;
+							end_column = inner_end_column;
+						}
+						_ => {
+							(first_column, end_column) = find_round_rect_covered_span(&mask_shape_list, region_width, pixel_y);
+							if is_inner_row {
+								inner_span = Some((first_column, end_column));
+							}
+						}
+					}
+				}
+				if row_index == region_height || first_column != run_first_column || end_column != run_end_column {
+					if run_end_column > run_first_column {
+						if offset + 6 * FLOATS_PER_VERTEX > VERTEX_CAPACITY * FLOATS_PER_VERTEX {
+							self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+							offset = 0;
+						}
+						offset = self.write_backdrop_blur_device_quad(offset, region_left_x + run_first_column as f64, region_top_y + run_start_row as f64, region_left_x + run_end_column as f64, region_top_y + row_index as f64, backdrop_rect);
+					}
+					run_start_row = row_index;
+					run_first_column = first_column;
+					run_end_column = end_column;
+				}
 			}
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[0].0, corner_list[0].1, backdrop_rect);
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[1].0, corner_list[1].1, backdrop_rect);
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[2].0, corner_list[2].1, backdrop_rect);
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[2].0, corner_list[2].1, backdrop_rect);
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[1].0, corner_list[1].1, backdrop_rect);
-			offset = self.write_backdrop_blur_vertex(offset, corner_list[3].0, corner_list[3].1, backdrop_rect);
 		}
 		else {
 			offset = self.write_backdrop_blur_vertex(offset, left_x, top_y, backdrop_rect);
@@ -6200,7 +6396,6 @@ impl Graphic {
 			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
 			offset = self.write_backdrop_blur_vertex(offset, right_x, bottom_y, backdrop_rect);
 		}
-		let white_color = self.get_white_color();
 		self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
 		self.backdrop_blur_result_generation = self.batch_generation;
 		self.backdrop_blur_result_count = result_slot + 1;
@@ -6300,12 +6495,43 @@ impl Graphic {
 		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
 		let resolution_scale = self.backdrop_blur_resolution_scale;
 		self.release_color_mask();
-		let mut blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot)?;
-		if let Some(mask_value_list) = mask_value_list {
-			blurred_target = self.backdrop_blur_renderer.mask_round_rect(GlContext::from_context(&self.gl), blurred_target, backdrop_rect.width, backdrop_rect.height, mask_value_list, is_float_target, is_source_filterable, result_slot)?;
-		}
+		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, mask_value_list)?;
 		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
 		Ok(blurred_target.texture)
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 화면 사각형 정점 여섯 적기. (화면 화소 경계의 사각형을 그리는 좌표로 되돌려 write_quad 와 같은 차례로 적는다, 지금 변환은 역행렬이 있어야 한다, 원본 writeBackdropBlurDeviceQuad)
+	///
+	/// # 인자
+	/// - `offset`: 정점 배열에서 적을 자리. (플로트 단위)
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 사각형. (화면 화소, 위 줄이 0)
+	/// - `backdrop_rect`: 떠 온 영역.
+	///
+	/// # 돌려줌
+	/// 적은 뒤의 오프셋.
+	//==============================================================================
+	fn write_backdrop_blur_device_quad(&mut self, offset: usize, left_x: f64, top_y: f64, right_x: f64, bottom_y: f64, backdrop_rect: BackdropRect) -> usize {
+		let transform_matrix = self.transform_matrix;
+		let determinant = transform_matrix.a * transform_matrix.d - transform_matrix.b * transform_matrix.c;
+		let inverse_a = transform_matrix.d / determinant;
+		let inverse_b = -transform_matrix.b / determinant;
+		let inverse_c = -transform_matrix.c / determinant;
+		let inverse_d = transform_matrix.a / determinant;
+		let left_offset_x = left_x - transform_matrix.e;
+		let right_offset_x = right_x - transform_matrix.e;
+		let top_offset_y = top_y - transform_matrix.f;
+		let bottom_offset_y = bottom_y - transform_matrix.f;
+		let top_left = (inverse_a * left_offset_x + inverse_c * top_offset_y, inverse_b * left_offset_x + inverse_d * top_offset_y);
+		let top_right = (inverse_a * right_offset_x + inverse_c * top_offset_y, inverse_b * right_offset_x + inverse_d * top_offset_y);
+		let bottom_left = (inverse_a * left_offset_x + inverse_c * bottom_offset_y, inverse_b * left_offset_x + inverse_d * bottom_offset_y);
+		let bottom_right = (inverse_a * right_offset_x + inverse_c * bottom_offset_y, inverse_b * right_offset_x + inverse_d * bottom_offset_y);
+		let mut offset = self.write_backdrop_blur_vertex(offset, top_left.0, top_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, top_right.0, top_right.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, bottom_left.0, bottom_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, bottom_left.0, bottom_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, top_right.0, top_right.1, backdrop_rect);
+		self.write_backdrop_blur_vertex(offset, bottom_right.0, bottom_right.1, backdrop_rect)
 	}
 
 	//==============================================================================
@@ -9653,6 +9879,115 @@ mod tests {
 			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
 			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
 			assert_eq!(graphic.backdrop_blur_renderer.get_target_count(), 0, "쓰지 않은 칸 지움");
+		}
+
+		/// 섞기 모드 시험의 둥근 흐린 판. (가운데, 크기, 돌림 라디안, 모서리 반지름, 시그마, 원본 backdropblurblendchrome 의 PANEL_LIST)
+		const BACKDROP_BLUR_BLEND_PANEL_LIST: [([f64; 2], [f64; 2], f64, f64, f64); 3] = [
+			([80.0, 60.0], [120.0, 80.0], 0.0, 24.0, 8.0),
+			([230.0, 55.0], [120.0, 70.0], 0.0, 16.0, 3.0),
+			([160.0, 150.0], [140.0, 60.0], 0.3, 20.0, 6.0),
+		];
+
+		/// 섞기 모드 시험 장면 그리기. (줄무늬 바탕 위에 둥근 흐린 판 셋을 그 섞기 모드로, None 이면 판 없이, 원본 backdropblurblendchrome 과 같은 장면)
+		fn render_backdrop_blur_blend_scene(graphic: &mut Graphic, blend_mode: Option<BlendMode>) -> Vec<u8> {
+			let mut pattern_list: Vec<([f64; 4], [u8; 3])> = vec![([0.0, 0.0, GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64], [240, 240, 240])];
+			let mut stripe_x = 0;
+			while stripe_x < GRADIENT_WIDTH {
+				pattern_list.push(([stripe_x as f64, 0.0, 8.0, GRADIENT_HEIGHT as f64], [40, 90, 200]));
+				stripe_x += 16;
+			}
+			let mut band_y = 10;
+			while band_y < GRADIENT_HEIGHT {
+				pattern_list.push(([0.0, band_y as f64, GRADIENT_WIDTH as f64, 10.0], [230, 60, 40]));
+				band_y += 36;
+			}
+			graphic.begin_frame_statistics();
+			graphic.set_backdrop_blur_enabled(true);
+			for (pattern_rect, pattern_color) in pattern_list.iter() {
+				graphic.set_fill_color(Color::create_from_bytes(pattern_color[0], pattern_color[1], pattern_color[2], 255));
+				graphic.draw_rect(Rect::create(pattern_rect[0], pattern_rect[1], pattern_rect[2], pattern_rect[3]));
+			}
+			if let Some(blend_mode) = blend_mode {
+				graphic.set_blend_mode(blend_mode);
+				for (center, size, angle, round_size, sigma) in BACKDROP_BLUR_BLEND_PANEL_LIST.iter() {
+					graphic.push_state();
+					graphic.translate(center[0], center[1]);
+					graphic.rotate(*angle);
+					graphic.draw_backdrop_blur(Rect::create(-size[0] / 2.0, -size[1] / 2.0, size[0], size[1]), *round_size, *sigma);
+					graphic.pop_state();
+				}
+				graphic.set_blend_mode(BlendMode::Normal);
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			pixel_list
+		}
+
+		/// 섞기 모드 다섯(SourceIn, DestinationIn, Copy, SourceOut, DestinationAtop)에서 둥근 흐린 판이 둥근 꼴 밖의 영역 귀퉁이를 바꾸지 않는지. (원본 backdropblurblendchrome)
+		/// - 그 다섯은 그림이 덮은 자리만 바꾸고, 둥근 판의 가리기 덮임이 0 인 화소는 덮은 자리가 아니다. 둥근 꼴에서 1 화소 넘게 떨어진 영역 화소가 판 없는 장면과 바이트까지 같아야 한다.
+		/// - 판 안은 Normal, SourceIn, Copy, SourceOut 에서 판 없는 장면과 다르다. (흐린 그림이 실제로 깔린다)
+		/// - SCREEN_DUMP_DIRECTORY 를 주면 모드마다 backdropblurblend_<모드>.rgba 를 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn backdrop_blur_keeps_uncovered_corner_in_blend_modes() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let mode_list: [(Option<BlendMode>, &str, bool); 7] = [
+				(None, "none", false),
+				(Some(BlendMode::Normal), "source-over", true),
+				(Some(BlendMode::SourceIn), "source-in", true),
+				(Some(BlendMode::DestinationIn), "destination-in", false),
+				(Some(BlendMode::Copy), "copy", true),
+				(Some(BlendMode::SourceOut), "source-out", true),
+				(Some(BlendMode::DestinationAtop), "destination-atop", false),
+			];
+			let none_pixel_list = render_backdrop_blur_blend_scene(&mut graphic, None);
+			for (blend_mode, mode_name, is_inside_changed) in mode_list.iter() {
+				let pixel_list = if blend_mode.is_some() { render_backdrop_blur_blend_scene(&mut graphic, *blend_mode) } else { none_pixel_list.clone() };
+				if let Ok(dump_directory) = std::env::var("SCREEN_DUMP_DIRECTORY") {
+					std::fs::write(std::path::Path::new(&dump_directory).join(format!("backdropblurblend_{}.rgba", mode_name)), &pixel_list).unwrap();
+				}
+				if blend_mode.is_none() {
+					continue;
+				}
+				for (panel_index, (center, size, angle, round_size, _)) in BACKDROP_BLUR_BLEND_PANEL_LIST.iter().enumerate() {
+					let (cosine, sine) = (angle.cos(), angle.sin());
+					let extent_x = cosine.abs() * size[0] / 2.0 + sine.abs() * size[1] / 2.0;
+					let extent_y = sine.abs() * size[0] / 2.0 + cosine.abs() * size[1] / 2.0;
+					let radius = round_size.min(size[0] / 2.0).min(size[1] / 2.0);
+					let mut corner_pixel_count = 0;
+					let mut corner_different_count = 0;
+					let mut inside_different_count = 0;
+					for pixel_y in (center[1] - extent_y).floor() as i32..(center[1] + extent_y).ceil() as i32 {
+						for pixel_x in (center[0] - extent_x).floor() as i32..(center[0] + extent_x).ceil() as i32 {
+							let offset_x = pixel_x as f64 + 0.5 - center[0];
+							let offset_y = pixel_y as f64 + 0.5 - center[1];
+							let corner_x = (cosine * offset_x + sine * offset_y).abs() - (size[0] / 2.0 - radius);
+							let corner_y = (-sine * offset_x + cosine * offset_y).abs() - (size[1] / 2.0 - radius);
+							let distance = corner_x.max(0.0).hypot(corner_y.max(0.0)) + corner_x.max(corner_y).min(0.0) - radius;
+							let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+							let is_different = pixel_list[pixel_offset..pixel_offset + 4] != none_pixel_list[pixel_offset..pixel_offset + 4];
+							if distance > 1.0 {
+								corner_pixel_count += 1;
+								corner_different_count += is_different as i32;
+							}
+							else if distance < -2.0 {
+								inside_different_count += is_different as i32;
+							}
+						}
+					}
+					assert!(corner_pixel_count > 100, "{} 판 {} 귀퉁이 화소 수 {}", mode_name, panel_index, corner_pixel_count);
+					assert_eq!(corner_different_count, 0, "{} 판 {} 둥근 꼴 밖의 영역 귀퉁이는 판 없는 장면과 같다", mode_name, panel_index);
+					if *is_inside_changed {
+						assert!(inside_different_count > 500, "{} 판 {} 판 안은 흐린 그림이 깔려 바뀐다 ({})", mode_name, panel_index, inside_different_count);
+					}
+				}
+			}
 		}
 
 		/// 기하 캐시 시험의 칸 하나. (둥근 칸, 배경, 글)
