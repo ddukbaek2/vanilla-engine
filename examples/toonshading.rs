@@ -5,7 +5,7 @@
 // - 씬 MRT(색 + 뷰 노멀 / 종류) → 블룸 → 림 라이트 + 노출 + ACES + 비네트 합성 → FXAA 순서도 원본과 같다.
 // - 표정 여섯 단추(neutral, happy, relaxed, angry, sad, surprised)와 깜빡임, 동작 여덟 단추(Quaternius Universal Animation Library 클립을 T 포즈 대비 월드 회전 변화로 VRM 뼈에 옮김).
 // - 끌면 돌려 보고(궤도), 휠은 줌, 오른쪽 끌기는 초점 높이.
-// - 자산은 원본 저장소의 것을 엔진 애셋(BlobAsset)으로 읽는다. (../vanilla.js/examples/toonshading/assets, 데스크탑은 애셋 폴더, 웹은 페이지 기준 상대 주소)
+// - 자산은 이 저장소의 것을 엔진 애셋(BlobAsset)으로 읽는다. (examples/assets/toonshading, 데스크탑은 애셋 폴더, 웹은 페이지 기준 상대 주소)
 //   캐릭터: VRM1 Constraint Twist Sample (c) 2022 pixiv Inc. (VRM Public License 1.0), 동작: Quaternius Universal Animation Library 1, 2 (CC0)
 // - 실행: cargo run --release --example toonshading  (저장소 루트에서)
 //   화면 저장: VANILLA_CAPTURE_PATH=shots/toonshading_{frame}.png VANILLA_CAPTURE_FRAMES=240 VANILLA_CAPTURE_EXIT=1
@@ -23,8 +23,8 @@ use vanilla::{
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-// 원본 예제 자산 폴더. (vanilla.js 저장소를 이 저장소 옆에 받아 둔 것으로 본다. 읽기만 한다)
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/toonshading/assets";
+// 예제 자산 폴더. (이 저장소 안, 읽기만 한다)
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/toonshading";
 const MODEL_FILE_NAME: &str = "VRM1_Constraint_Twist_Sample.vrm";
 const CAMERA_FIELD_OF_VIEW: f64 = 0.5;
 const CAMERA_NEAR_DISTANCE: f64 = 0.05;

@@ -22,7 +22,7 @@ use vanilla::{Color, HeatHazeEffect, Indicator, Engine, EngineConfiguration, Gam
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/timelineshowcase/assets";
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/timelineshowcase";
 const VIEW_WIDTH: f64 = 1280.0;
 const VIEW_HEIGHT: f64 = 720.0;
 const DOCUMENT_WIDTH: f64 = 960.0;

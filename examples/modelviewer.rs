@@ -21,8 +21,8 @@ use vanilla::{
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-// 원본 예제 애셋 폴더. (vanilla.js 저장소를 이 저장소 옆에 받아 둔 것으로 본다. 읽기만 한다)
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+// 예제 애셋 폴더. (이 저장소 안, 읽기만 한다)
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/ancientmountain";
 
 // 섀도우 맵 해상도.
 const SHADOWMAP_RESOLUTION: i32 = 2048;

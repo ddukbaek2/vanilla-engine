@@ -19,7 +19,7 @@ use vanilla::{Color, Engine, EngineConfiguration, Graphic, NodeId, NodeTree, Piv
 //==============================================================================
 const SCENE_FILE_PATH: &str = "scenedocument.scene.json";
 const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets";
-const IMAGE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/timelineshowcase/assets";
+const IMAGE_ASSET_DIRECTORY: &str = "examples/assets/timelineshowcase";
 const VIEW_WIDTH: f64 = 1280.0;
 const VIEW_HEIGHT: f64 = 720.0;
 

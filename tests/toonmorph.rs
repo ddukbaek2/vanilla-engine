@@ -9,7 +9,7 @@
 //! - 원본은 그리기 줄에 준 가중치 배열을 그 자리에서 고친다. 러스트 판은 그리기 줄이 꼴의 조각을 빌려 두므로 같은 모형, 같은 행렬에 값만 다른 조각(0 다음 1)을 준다. (드리우개 기록은 값으로 견주니 같은 검사)
 //! - 예제 toonshading 의 VRM 을 read_glb_arrays 로 읽은 툰 모형과, 예제처럼 SkinnedModel 로 읽은 모형에 같은 표정(VRM preset 의 바인딩) 가중치를 주고,
 //!   툰 몸 정점 셰이더(TOON_MORPH_GLSL)와 예제의 MORPH_GLSL 이 낸 꼭짓점 자리와 노멀을 변환 피드백으로 받아 견준다.
-//!   VRM 은 원본 저장소(VANILLA_JS_PATH, 없으면 이 저장소 옆 ../vanilla.js)의 examples/toonshading/assets 에서 읽는다. 없으면 그 검사만 건너뛰고 알린다.
+//!   VRM 은 이 저장소의 examples/assets/toonshading 에서 읽는다. 없으면 그 검사만 건너뛰고 알린다.
 //!   툰 쪽 꼭짓점은 지은 배열(vertex_data)로 올린 버텍스 어레이로 읽는다. (원본은 모형의 bodyVertexArray, 같은 꼭짓점 자료)
 //! - GL 오류 없음. SCREEN_DUMP_PATH 를 주면 찍은 그림을 .rgba 로 남긴다. (원본 시험의 같은 이름 파일과 화면 견주기)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -676,8 +676,7 @@ fn main() {
 	let scene_error = unsafe { gl.get_error() };
 
 	// 2. 예제 toonshading 의 VRM.
-	let vanilla_js_path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
-	let vrm_path = std::path::Path::new(&vanilla_js_path).join("examples").join("toonshading").join("assets").join("VRM1_Constraint_Twist_Sample.vrm");
+	let vrm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("assets").join("toonshading").join("VRM1_Constraint_Twist_Sample.vrm");
 	let vrm_result = match std::fs::read(&vrm_path) {
 		Ok(bytes) => {
 			Some(read_vrm_result(&mut scene, &bytes))

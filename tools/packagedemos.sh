@@ -1,17 +1,17 @@
 #!/bin/bash
 #==============================================================================
 # 판(릴리스)에 붙일 테크 데모 바이너리 묶음을 짓는다.
-# - 쓰는 법: tools/packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <원본 vanilla.js 저장소> <낼 폴더>
-#   예: tools/packagedemos.sh 0.4.0 macos-universal target/release/examples . ../vanilla.js out
-# - 데모는 자산을 실행할 때의 현재 폴더 기준 상대 경로로 읽는다(examples/assets/..., ../vanilla.js/examples/.../assets).
-#   그래서 묶음 안에 vanilla-engine 폴더와 vanilla.js 폴더를 저장소와 같은 꼴로 두고, 실행 스크립트가 vanilla-engine 폴더로 들어가 실행한다.
+# - 쓰는 법: tools/packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <낼 폴더>
+#   예: tools/packagedemos.sh 0.4.0 macos-universal target/release/examples . out
+# - 데모는 자산을 실행할 때의 현재 폴더 기준 상대 경로로 읽는다(examples/assets/..., examples/oldface_assets).
+#   그래서 묶음 안에 vanilla-engine 폴더를 저장소와 같은 꼴로 두고, 실행 스크립트가 vanilla-engine 폴더로 들어가 실행한다.
 # - 윈도우는 실행 파일 끝에 .exe 가 붙고 실행 스크립트는 .bat, 맥은 .command, 리눅스는 .sh 다.
 # - 맥은 서명과 공증을 하지 않은 실행 파일이라 처음 열 때 운영체제가 막을 수 있다(README 에 여는 법).
 #==============================================================================
 set -e
-version="$1"; platform="$2"; executableDirectory="$3"; enginePath="$4"; originalPath="$5"; outputPath="$6"
-if [ -z "$version" ] || [ -z "$platform" ] || [ -z "$executableDirectory" ] || [ -z "$enginePath" ] || [ -z "$originalPath" ] || [ -z "$outputPath" ]; then
-	echo "쓰는 법: packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <원본 vanilla.js 저장소> <낼 폴더>" >&2
+version="$1"; platform="$2"; executableDirectory="$3"; enginePath="$4"; outputPath="$5"
+if [ -z "$version" ] || [ -z "$platform" ] || [ -z "$executableDirectory" ] || [ -z "$enginePath" ] || [ -z "$outputPath" ]; then
+	echo "쓰는 법: packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <낼 폴더>" >&2
 	exit 1
 fi
 demoList="toonshading oldface ancientmountain neonhorizon uishowcase particleeffects timelineshowcase spriteeffects"
@@ -22,23 +22,18 @@ esac
 packageName="vanilla-engine-$version-demos-$platform"
 stagePath="$outputPath/$packageName"
 rm -rf "$stagePath"
-mkdir -p "$stagePath/vanilla-engine/examples" "$stagePath/vanilla.js/examples"
+mkdir -p "$stagePath/vanilla-engine/examples"
 
 # 실행 파일
 for demo in $demoList; do
 	cp "$executableDirectory/$demo$executableSuffix" "$stagePath/vanilla-engine/$demo$executableSuffix"
 done
 
-# 엔진 저장소의 예제 자산과 라이선스
+# 엔진 저장소의 예제 자산(원본 저장소에서 옮겨 온 toonshading, ancientmountain, timelineshowcase, tilemapshowcase 자산 포함)과 라이선스
 cp -R "$enginePath/examples/assets" "$stagePath/vanilla-engine/examples/assets"
 cp -R "$enginePath/examples/oldface_assets" "$stagePath/vanilla-engine/examples/oldface_assets"
 cp "$enginePath/LICENSE" "$enginePath/THIRD_PARTY_LICENSES.md" "$stagePath/vanilla-engine/"
 
-# 원본 저장소의 예제 자산(toonshading, ancientmountain, timelineshowcase 가 ../vanilla.js/examples/<이름>/assets 를 읽음)
-for demo in toonshading ancientmountain timelineshowcase; do
-	mkdir -p "$stagePath/vanilla.js/examples/$demo"
-	cp -R "$originalPath/examples/$demo/assets" "$stagePath/vanilla.js/examples/$demo/assets"
-done
 find "$stagePath" -name ".DS_Store" -delete
 
 # 실행 스크립트

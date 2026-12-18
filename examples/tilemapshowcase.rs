@@ -21,7 +21,7 @@ use vanilla::{Color, Component, ComponentBase, Engine, EngineConfiguration, Grap
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/tilemapshowcase/assets";
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/tilemapshowcase";
 const VIEW_WIDTH: f64 = 1280.0;
 const VIEW_HEIGHT: f64 = 720.0;
 const MAP_FILE_LIST: [&str; 3] = ["orthogonal.tmj", "isometric.tmj", "hexagonal.tmj"];

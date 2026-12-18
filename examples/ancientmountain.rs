@@ -5,7 +5,7 @@
 //   그림자(OFF, SIMPLE 블롭, REALTIME 섀도우 맵), 블룸, 방사형 모션 블러, 비네트, 필름 그레인, ACES 톤맵, 충돌 링과 같은 옵션 패널도 같다.
 // - 조작: W A S D 이동, SHIFT 질주, 방향키나 마우스 왼쪽 드래그 시점, SPACE 나 마우스 왼쪽 클릭 점프(X), O 나 마우스 오른쪽 클릭 상호작용(O), 게임패드(왼스틱, 오른스틱, A, B, R2).
 //   화면 오른쪽 아래의 X, O 단추는 마우스로도 누를 수 있다.
-// - 자산은 원본 저장소(vanilla.js 를 이 저장소 옆에 받아 둔 것)의 examples/ancientmountain/assets 를 읽기만 한다. 라이선스는 THIRD_PARTY_LICENSES.md 의 예제 자산 절.
+// - 자산은 이 저장소의 examples/assets/ancientmountain 을 읽기만 한다. 라이선스는 THIRD_PARTY_LICENSES.md 의 예제 자산 절.
 //   마네킹과 클립은 Quaternius Universal Animation Library (CC0), 여우는 Khronos glTF-Sample-Assets 의 Fox (모형 PixelMannen CC0, 리깅과 애니메이션 tomkranis CC BY 4.0, glTF 변환 AsoboStudio 와 scurest CC BY 4.0),
 //   풀, 바위, 흙, 볼더 그림은 이 저장소를 위해 Google 생성 AI 로 만든 것이다.
 // - 갱신은 화면 저장 중에는 프레임마다 1/60초 고정이고, 평소에는 실제 시간이다.
@@ -25,7 +25,7 @@ use vanilla::{BloomEffect, Canvas2D, CanvasTextAlign, CanvasTextBaseline, Color,
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/ancientmountain";
 const EXIT_SECONDS: f64 = 60.0;
 const FIXED_TIME_STEP: f64 = 1.0 / 60.0;
 const SHADOWMAP_RESOLUTION: i32 = 2048;
@@ -3472,9 +3472,6 @@ fn main() {
 	engine_configuration.auto_resize_on_window_resize = true;
 	engine_configuration.window_size = vanilla::Vector2::create(1280.0, 720.0);
 	engine_configuration.asset_directory_paths = vec![PathBuf::from(EXAMPLE_ASSET_DIRECTORY)];
-	if let Ok(home_directory) = std::env::var("HOME") {
-		engine_configuration.asset_directory_paths.push(PathBuf::from(home_directory).join("Github/vanilla.js/examples/ancientmountain/assets"));
-	}
 	let engine = Engine::new(engine_configuration);
 	// 렌더 배율 상한 2. (원본 index.html 의 Math.min(devicePixelRatio, 2))
 	engine.get_view_manager_mut().set_max_render_pixel_ratio(2.0);

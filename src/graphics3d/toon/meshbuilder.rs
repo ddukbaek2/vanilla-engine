@@ -829,7 +829,7 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 ///
 /// fn upload_smooth_face(gl: &vanilla::GlContext) -> Result<(), String> {
 /// 	let renderer = ToonRenderer::new(gl)?;
-/// 	let bytes = std::fs::read("../vanilla.js/examples/toonshading/assets/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
+/// 	let bytes = std::fs::read("examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
 /// 	let mut arrays = read_glb_arrays(&bytes, None, None)?;
 /// 	let blend_table = HashMap::from([("Face_00_SKIN", 0.7), ("Hair_00_HAIR", 0.5)]);
 /// 	for material_range in arrays.material_ranges.clone() {
