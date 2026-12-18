@@ -20,6 +20,7 @@
 - 툰 몸 셰이더 기능 변형 셋(알파 시험 8192, 점광 고리 256, 반사광 512, 모두 켠 값 16383)과 알파 시험 불투명을 순 불투명 다음에 그리는 차례(원본과 같음). 맥 네이티브 GL 은 버리기 문이 빠진 셰이더를 드라이버가 다르게 최적화해, 툰 그늘 문턱에 걸린 낱 화소가 예전 판과 0.003 ~ 0.12 % 다를 수 있다(크롬은 같음).
 - BackdropBlur 컴포넌트와 Graphic::draw_backdrop_blur 를 더했다(원본과 같은 셈, 같은 셰이더). set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 로 품질을 고르고, 끄면 대신 칠할 색을 칠한다.
 - UI 뒤 흐림(Graphic::draw_backdrop_blur, BackdropBlur)이 흐림 영역에 닿지 않는 그리기 묶음은 먼저 그리지 않고 남기고, 줄이기 두 단계를 한 패스로 셈한다(원본과 같음).
+- UIView::set_backdrop_blur 가 Graphic::draw_backdrop_blur 길로 흐린다(공개 API 그대로, 원본과 같음, 흐림 구현 하나로 합침). 큰 흐림이 크롬 backdrop-filter 와 더 맞고(흐림 40 에서 평균 차이 4.78 이 0.07), 렌더 타겟과 투명도 층 안에서도 흐리며, 품질의 UI 뒤 흐림을 끄면 흐리지 않고 배경색만 칠한다. 1280x720 판 셋에서 프레임에 더하는 값이 화소 비율 1 에서 0.79 ms 가 0.25 ms, 화소 비율 2 에서 4.53 ms 가 0.69 ms 로 줄었다.
 - 품질 단계 QualitySettings(QualityLevel, QualityItem, QualityValue, QualityValues, 기본 보통, Engine::get_quality_settings, EngineConfiguration 의 quality_level, quality_values). 원본과 같은 항목을 엔진 객체가 따른다(뷰 매니저, ToonView3D render_scale, ToonScreenOutline, ToonVfx, HumanSkinRenderer, 재질과 툰 텍스처의 이방성과 밉맵 한계). set_quality_following, is_quality_following, 설정 함수를 직접 부르면 따름을 끈다.
 - 화면 MSAA 길 EngineConfiguration::screen_msaa_path(ScreenMsaaPath::Canvas 기본, Engine). 데스크탑 창 표본 수는 처음 screen_msaa_sample_count 를 따르고, Engine 길은 실행 중 바로 바꾼다(창 표본 수와 같으면 창에 바로 그리고 다르면 화면 판). Graphic::get_screen_sample_count 와 짝 함수. ToonView3D 배율 판 MSAA 가 고정 4 대신 화면 표본 수를 따른다.
 - GraphicsQualityGovernor 에 set_quality_levels, get_normal_quality_level, get_lite_quality_level, apply_quality_level 을 더했다. 품질 항목 LodBias, BackdropBlurEnabled, BackdropBlurResolutionScale 과 QualityValues 칸 lod_bias, backdrop_blur_enabled, backdrop_blur_resolution_scale 을 더했다(단계 값은 원본과 같다). Engine 과 Graphic 에 set_quality_following, is_quality_following 을 더했다.
@@ -28,6 +29,7 @@
 
 ## 고친 것
 
+- UIView 뒤 흐림이 섞기 모드(source-in 같은 다섯)를 무시하고 늘 바탕과 섞던 것을 고쳤다. 둥근 판은 둥근 꼴이 덮은 화소만 바꾸고, 가장자리 띠는 덮임 비율로 바탕과 잇는다(엔진 둥근 네모와 같은 뜻, 원본과 같음).
 - 사람 피부 렌더러의 머리카락 셰이딩이 실행마다 화소가 흔들리던 것을 고쳤다(원본과 같음). 고친 뒤 oldface 데모의 머리카락 화소가 예전 판과 조금 다르다(눈으로는 같음).
 - ShadowMap::update_light_matrix 가 set_focus_step 을 켰을 때 광원 눈 거리를 앞뒤를 넓힌 뒤의 거리로 셈해, 가까운 거리가 막히는 값에서 원본과 다른 광원 행렬을 내던 것을 고쳤다(원본처럼 넓히기 전 거리로 셈함).
 - 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
