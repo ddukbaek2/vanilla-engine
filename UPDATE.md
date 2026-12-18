@@ -4,6 +4,7 @@
 
 ## 새 기능과 바뀐 것
 
+- 재질 바탕 MaterialBase 와 CullMode, IndirectSource(원본과 같음), Material::get_material_base, ToonMaterial::get_material_base. 이번에는 값만 담고 렌더러는 아직 읽지 않는다.
 - 그림자 품질 항목을 렌더러가 따른다(원본과 같음): ShadowMap, ShadowAtlas 해상도, shadow_enabled, local_shadow_enabled, point_light_limit, shadow_filter.
 - 해 그림자 거르기 hard 와 PCSS 16, 32 탭(원본과 같음), 툰, 스킨 PBR, 사람 피부가 같은 그림자 셈. set_light_angular_radius, 미리 짓기 shadow_filter_list, ShadowMap::new_from_quality, set_shadow_map_with_light_angular_radius, Material::apply_with_program. ShadowMap 과 ShadowAtlas 의 set_resolution 은 gl 을 받는다.
 - 예제, 시험, 데모 묶음이 쓰는 자산(toonshading, ancientmountain, timelineshowcase, tilemapshowcase, 약 27MB)을 이 저장소 examples/assets 에 복사해, 소스를 받아 빌드할 때 vanilla.js 저장소를 옆에 받지 않아도 된다. 출처 고지는 THIRD_PARTY_LICENSES.md, tools/packagedemos.sh 는 원본 저장소 인자를 받지 않는다.
