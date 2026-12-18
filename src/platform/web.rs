@@ -664,6 +664,7 @@ pub fn request_asset_bytes(asset_location: String, load_handle: AssetLoadHandle,
 				if let Some(mime_type) = browser_mime_type {
 					if let Some(image) = decode_browser_image(&bytes, &mime_type).await {
 						load_handle.set_decoded_image(image);
+						load_handle.mark_image_decoded_off_main_thread();
 					}
 				}
 				load_handle.set_content_type(content_type);
@@ -739,6 +740,7 @@ pub(crate) fn request_image_bytes_decode(bytes: Vec<u8>, load_handle: AssetLoadH
 		match decode_browser_image(&bytes, "").await {
 			Some(image) => {
 				load_handle.set_decoded_image(image);
+				load_handle.mark_image_decoded_off_main_thread();
 				load_handle.finish(Ok(bytes));
 			}
 			None => {

@@ -25,7 +25,6 @@
 use crate::core::asset::{Asset, AssetLoadHandle};
 use crate::core::engine::Engine;
 use crate::core::task;
-use crate::core::image::Image;
 use crate::core::textshaping::FontFaceDescriptors;
 use crate::resource::audioasset::AudioAsset;
 use crate::resource::blobasset::BlobAsset;
@@ -612,6 +611,12 @@ impl AssetLoader {
 	//==============================================================================
 	fn decode_loaded_images(&self) {
 		let mut state = self.state.borrow_mut();
+		// 새로 다 받은 그림을 먼저 모두 일꾼 스레드에 맡긴 뒤 차례대로 받는다. (여러 장을 같이 푼다, 데스크탑)
+		for entry in state.entry_list.iter() {
+			if let AssetLoaderEntryKind::Image { is_decode_checked: false } = &entry.kind {
+				entry.load_handle.start_image_decode();
+			}
+		}
 		for entry in state.entry_list.iter_mut() {
 			let load_handle = entry.load_handle.clone();
 			if let AssetLoaderEntryKind::Image { is_decode_checked } = &mut entry.kind {
@@ -631,7 +636,7 @@ impl AssetLoader {
 						continue;
 					}
 				};
-				match Image::load_from_memory(&bytes) {
+				match load_handle.decode_image_bytes(&bytes) {
 					Ok(image) => {
 						load_handle.set_decoded_image(image);
 					}

@@ -28,7 +28,6 @@
 //! - rav1d 의 asm 은 끈 채 쓴다. (Cargo.toml)
 //==============================================================================
 use crate::core::colorprofile::{get_avif_color_space, EmbeddedColorProfile};
-use crate::core::image::Image;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::{DAV1D_MC_BT2020_NCL, DAV1D_MC_BT470BG, DAV1D_MC_BT601, DAV1D_MC_BT709, DAV1D_MC_FCC, DAV1D_MC_IDENTITY, DAV1D_MC_SMPTE240, DAV1D_MC_SMPTE_YCGCO, DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422};
@@ -37,7 +36,6 @@ use rav1d::src::lib::{dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_de
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::rc::Rc;
 
 /// 해독에 쓰는 스레드 수의 끝. (그림 한 장)
 const MAXIMUM_DECODE_THREAD_COUNT: usize = 8;
@@ -665,8 +663,12 @@ struct DecodedAvifFrame {
 /// - 크롬 CrabbyAvif 의 Source::Auto 처럼 주 상표가 avis 면 트랙, avif 면 주 그림 항목(pitm), 그 밖은 트랙이 있으면 트랙이다.
 /// - 상표에 avif 가 있으면 meta 가, avis 가 있으면 moov 가 있어야 한다. (avif 상표와 meta 가 함께 있으면 moov 는 없어도 된다)
 /// - 움직이는 그림도 첫 장만 푼다. 크롬은 Canvas2D drawImage 와 WebGL texImage2D 에서 늘 첫 장을 쓴다.
+/// - Image 를 만들지 않고 알파를 곱한 RGBA 픽셀을 돌려준다. (그림 풀기 일꾼 스레드에서도 부른다, 인스턴스 식별자는 주 스레드가 Image 를 만들 때 받는다)
+///
+/// # 돌려줌
+/// (너비, 높이, 알파를 곱한 RGBA 픽셀). 못 풀면 까닭.
 //==============================================================================
-pub(crate) fn decode_avif(bytes: &[u8]) -> Result<Rc<Image>, String> {
+pub(crate) fn decode_avif_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 	let top_box_list = split_boxes(bytes)?;
 	let file_type_content = top_box_list.iter().find(|(box_type, _)| box_type == b"ftyp").map(|(_, content)| *content).ok_or_else(|| String::from("AVIF 에 ftyp 상자가 없습니다."))?;
 	let mut file_type_reader = BoxReader::new(file_type_content);
@@ -708,7 +710,7 @@ pub(crate) fn decode_avif(bytes: &[u8]) -> Result<Rc<Image>, String> {
 		let meta_content = meta_content.ok_or_else(|| String::from("AVIF 에 meta 상자가 없습니다."))?;
 		decode_primary_item(bytes, meta_content)?
 	};
-	create_avif_image(frame)
+	create_avif_pixels(frame)
 }
 
 //==============================================================================
@@ -768,12 +770,12 @@ fn decode_track_first_frame(file_bytes: &[u8], track_list: &[AvifTrack]) -> Resu
 }
 
 //==============================================================================
-/// 풀어 낸 첫 장으로 그림 짓기. (colr 의 nclx 가 있으면 순서 머리 CICP 대신 쓰고, ICC 가 있으면 그것을, 없으면 nclx 의 원색과 전달 특성을 색 프로필로)
+/// 풀어 낸 첫 장으로 알파를 곱한 RGBA 픽셀 짓기. (colr 의 nclx 가 있으면 순서 머리 CICP 대신 쓰고, ICC 가 있으면 그것을, 없으면 nclx 의 원색과 전달 특성을 색 프로필로)
 /// - 크롬 AVIFImageDecoder: ICC 를 읽지 못하거나 색 그림과 맞지 않는 프로필(흑백은 회색이나 RGB, 그 밖은 RGB), SkColorSpace 로 못 바꾸는 nclx 면 그림 풀기에 실패한다.
 /// - 원색과 전달 특성이 모두 미지정(2)이고 ICC 가 없으면 바꾸지 않는다.
 /// - 높은 비트 깊이는 크롬처럼 반정밀로 풀어 바꾼다. 색이 알파로 곱해진(prem) 그림은 바꾸지 않는다.
 //==============================================================================
-fn create_avif_image(frame: DecodedAvifFrame) -> Result<Rc<Image>, String> {
+fn create_avif_pixels(frame: DecodedAvifFrame) -> Result<(u32, u32, Vec<u8>), String> {
 	let DecodedAvifFrame { mut color_picture, alpha_picture, property_list, is_premultiplied } = frame;
 	if let Some(alpha_picture) = alpha_picture.as_ref() {
 		if alpha_picture.width != color_picture.width || alpha_picture.height != color_picture.height {
@@ -867,12 +869,10 @@ fn create_avif_image(frame: DecodedAvifFrame) -> Result<Rc<Image>, String> {
 			mirror_pixels(&mut pixels, width, height, *axis);
 		}
 	}
-	if is_pixels_premultiplied {
-		Ok(Image::create_from_premultiplied_pixels(width as u32, height as u32, pixels))
+	if !is_pixels_premultiplied {
+		crate::core::image::premultiply_straight_pixels(&mut pixels);
 	}
-	else {
-		Ok(Image::create_from_pixels(width as u32, height as u32, pixels))
-	}
+	Ok((width as u32, height as u32, pixels))
 }
 
 //==============================================================================
@@ -1786,6 +1786,7 @@ fn visit_rgba_values(picture: &DecodedAv1Picture, alpha_picture: Option<&Decoded
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::core::image::Image;
 
 	/// 맥 ImageIO 가 쓴 16 x 16 AVIF. (위 반은 불투명, 아래 반은 알파 128, 왼쪽 반 빨강, 오른쪽 반 파랑, 알파 보조 형 urn:mpeg:hevc:2015:auxid:1)
 	const TINY_ALPHA_AVIF_HEX: &str = concat!(

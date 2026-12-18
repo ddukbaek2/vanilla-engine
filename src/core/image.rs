@@ -104,11 +104,31 @@ impl Image {
 	pub fn load_from_memory(bytes: &[u8]) -> Result<Rc<Image>, String> {
 		#[cfg(not(target_arch = "wasm32"))]
 		{
-			if is_svg_bytes(bytes) {
-				return decode_svg(bytes);
-			}
+			let (width, height, pixels) = Image::decode_premultiplied_pixels(bytes)?;
+			Ok(Image::create_from_premultiplied_pixels(width, height, pixels))
 		}
-		Image::load_raster_from_memory(bytes)
+		#[cfg(target_arch = "wasm32")]
+		{
+			Image::load_raster_from_memory(bytes)
+		}
+	}
+
+	//==============================================================================
+	/// 그림 파일의 바이트를 알파를 곱한 RGBA 픽셀로 풀기. (데스크탑, load_from_memory 와 같은 형식과 같은 바이트, Image 는 만들지 않는다)
+	/// - 그림 풀기 일꾼 스레드(decodedimagestore)도 부른다. Image 를 만들지 않아 인스턴스 식별자(노드, 트윈과 같이 쓰는 셈)를 쓰지 않는다.
+	///
+	/// # 인자
+	/// - `bytes`: 그림 파일의 바이트.
+	///
+	/// # 돌려줌
+	/// (너비, 높이, 알파를 곱한 RGBA 픽셀). 형식을 모르거나 풀지 못하면 그 까닭을 담은 Err.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn decode_premultiplied_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+		if is_svg_bytes(bytes) {
+			return decode_svg_pixels(bytes);
+		}
+		decode_raster_premultiplied_pixels(bytes)
 	}
 
 	//==============================================================================
@@ -127,7 +147,8 @@ impl Image {
 		if mime_essence == "image/svg+xml" {
 			#[cfg(not(target_arch = "wasm32"))]
 			{
-				return decode_svg(bytes);
+				let (width, height, pixels) = decode_svg_pixels(bytes)?;
+				return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
 			}
 			#[cfg(target_arch = "wasm32")]
 			{
@@ -150,30 +171,8 @@ impl Image {
 	//==============================================================================
 	#[cfg(not(target_arch = "wasm32"))]
 	fn load_raster_from_memory(bytes: &[u8]) -> Result<Rc<Image>, String> {
-		if is_avif_bytes(bytes) {
-			return crate::core::avifimage::decode_avif(bytes);
-		}
-		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
-			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
-			let pixels = match read_embedded_color_profile(bytes) {
-				Some(color_profile) if color_profile.needs_conversion() => color_profile.convert_to_srgb_premultiplied(&decoded.pixels),
-				_ => decoded.pixels,
-			};
-			// JPEG 은 늘 불투명이라 곧은 알파와 곱한 알파가 같다.
-			let (width, height, pixels) = crate::core::jpegimage::apply_orientation(decoded.width, decoded.height, pixels, decoded.orientation);
-			return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
-		}
-		let dynamic_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
-		let rgba_image = dynamic_image.to_rgba8();
-		let width = rgba_image.width();
-		let height = rgba_image.height();
-		let straight_pixels = rgba_image.into_raw();
-		if let Some(color_profile) = read_embedded_color_profile(bytes) {
-			if color_profile.needs_conversion() {
-				return Ok(Image::create_from_premultiplied_pixels(width, height, color_profile.convert_to_srgb_premultiplied(&straight_pixels)));
-			}
-		}
-		Ok(Image::create_from_pixels(width, height, straight_pixels))
+		let (width, height, pixels) = decode_raster_premultiplied_pixels(bytes)?;
+		Ok(Image::create_from_premultiplied_pixels(width, height, pixels))
 	}
 
 	//==============================================================================
@@ -182,11 +181,31 @@ impl Image {
 	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn decode_straight_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
-			let image = Image::load_raster_from_memory(bytes)?;
-			let pixels = image.pixels.borrow().clone();
-			return Ok((image.width, image.height, pixels));
+			// JPEG 은 늘 불투명이라 곧은 알파와 곱한 알파가 같다.
+			return decode_raster_premultiplied_pixels(bytes);
 		}
 		let rgba_image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
+		Ok((rgba_image.width(), rgba_image.height(), rgba_image.into_raw()))
+	}
+
+	//==============================================================================
+	/// 텍스처용 곧은 알파 RGBA 로 풀기. (데스크탑, 툰 렌더러 create_texture_async 의 풀기, 원본 createImageBitmap 의 premultiplyAlpha none, colorSpaceConversion none)
+	/// - 박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않는다. JPEG 은 엔진 해독기로 풀고 EXIF 방향을 따른다. 그 밖은 image 크레이트(PNG, WebP, GIF 의 첫 장, BMP, ICO)다.
+	/// - AVIF 와 SVG 는 받지 않는다. (decode_straight_pixels 와 같다)
+	///
+	/// # 인자
+	/// - `bytes`: 그림 파일의 바이트.
+	///
+	/// # 돌려줌
+	/// (너비, 높이, 곧은 알파 RGBA 픽셀). 풀지 못하면 까닭.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn decode_texture_straight_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
+			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
+			return Ok(crate::core::jpegimage::apply_orientation(decoded.width, decoded.height, decoded.pixels, decoded.orientation));
+		}
+		let rgba_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?.to_rgba8();
 		Ok((rgba_image.width(), rgba_image.height(), rgba_image.into_raw()))
 	}
 
@@ -233,12 +252,7 @@ impl Image {
 	pub fn create_from_pixels(width: u32, height: u32, straight_pixels: Vec<u8>) -> Rc<Image> {
 		assert_pixel_length(width, height, straight_pixels.len());
 		let mut pixels = straight_pixels;
-		for pixel in pixels.as_chunks_mut::<4>().0 {
-			let alpha = pixel[3] as u32;
-			pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
-			pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
-			pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
-		}
+		premultiply_straight_pixels(&mut pixels);
 		Rc::new(Image {
 			instance_id: identifier::create_instance_id(),
 			width,
@@ -456,7 +470,7 @@ fn is_svg_bytes(bytes: &[u8]) -> bool {
 /// SVG 풀기. (usvg 로 읽고 그림의 크기(width, height, 없으면 viewBox)로 tiny-skia 에 그린다. 글은 시스템 글꼴로)
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
-fn decode_svg(bytes: &[u8]) -> Result<Rc<Image>, String> {
+fn decode_svg_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 	static SYSTEM_FONT_DATABASE: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
 	let mut options = resvg::usvg::Options::default();
 	// 글이 있는 SVG 만 시스템 글꼴을 읽는다. (처음 한 번)
@@ -478,7 +492,60 @@ fn decode_svg(bytes: &[u8]) -> Result<Rc<Image>, String> {
 	let image_size = tree.size().to_int_size();
 	let mut pixmap = resvg::tiny_skia::Pixmap::new(image_size.width(), image_size.height()).ok_or_else(|| String::from("SVG 크기가 0"))?;
 	resvg::render(&tree, resvg::tiny_skia::Transform::default(), &mut pixmap.as_mut());
-	Ok(Image::create_from_premultiplied_pixels(image_size.width(), image_size.height(), pixmap.take()))
+	Ok((image_size.width(), image_size.height(), pixmap.take()))
+}
+
+//==============================================================================
+/// 래스터 그림을 알파를 곱한 RGBA 픽셀로 풀기. (데스크탑 AVIF 와 엔진 JPEG 해독기, image 크레이트의 형식, 내용으로 가린다, 박힌 색 프로필은 sRGB 로 바꾼다)
+/// - Image 를 만들지 않는다. (그림 풀기 일꾼 스레드도 부른다)
+///
+/// # 인자
+/// - `bytes`: 그림 파일의 바이트.
+///
+/// # 돌려줌
+/// (너비, 높이, 알파를 곱한 RGBA 픽셀). 풀지 못하면 그 까닭.
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_raster_premultiplied_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+	if is_avif_bytes(bytes) {
+		return crate::core::avifimage::decode_avif_pixels(bytes);
+	}
+	if sniff_image_mime_type(bytes) == Some("image/jpeg") {
+		let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
+		let pixels = match read_embedded_color_profile(bytes) {
+			Some(color_profile) if color_profile.needs_conversion() => color_profile.convert_to_srgb_premultiplied(&decoded.pixels),
+			_ => decoded.pixels,
+		};
+		// JPEG 은 늘 불투명이라 곧은 알파와 곱한 알파가 같다.
+		return Ok(crate::core::jpegimage::apply_orientation(decoded.width, decoded.height, pixels, decoded.orientation));
+	}
+	let dynamic_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
+	let rgba_image = dynamic_image.to_rgba8();
+	let width = rgba_image.width();
+	let height = rgba_image.height();
+	let mut pixels = rgba_image.into_raw();
+	if let Some(color_profile) = read_embedded_color_profile(bytes) {
+		if color_profile.needs_conversion() {
+			return Ok((width, height, color_profile.convert_to_srgb_premultiplied(&pixels)));
+		}
+	}
+	premultiply_straight_pixels(&mut pixels);
+	Ok((width, height, pixels))
+}
+
+//==============================================================================
+/// 곧은 알파 RGBA 픽셀에 알파를 곱하기. (반올림, 크롬 WebGL 의 UNPACK_PREMULTIPLY_ALPHA_WEBGL 과 같은 셈, Image::create_from_pixels 가 쓴다)
+///
+/// # 인자
+/// - `pixels`: 곧은 알파 RGBA 바이트. (그 자리에서 곱한 값으로 바뀐다)
+//==============================================================================
+pub(crate) fn premultiply_straight_pixels(pixels: &mut [u8]) {
+	for pixel in pixels.as_chunks_mut::<4>().0 {
+		let alpha = pixel[3] as u32;
+		pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
+		pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
+		pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
+	}
 }
 
 //==============================================================================

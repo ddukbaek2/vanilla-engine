@@ -89,6 +89,11 @@ pub struct AssetLoadHandle {
 	is_json_parse_requested: Rc<Cell<bool>>,
 	/// 풀린 그림을 올릴 주인. (ImageAsset::load 가 엔진에 든 Graphic 의 GL 컨텍스트 번호를 건다, None 이면 모른다)
 	image_owner: Rc<Cell<Option<usize>>>,
+	/// 일꾼 스레드에 맡긴 그림 풀기. (데스크탑, 그림 손잡이가 바이트를 다 받으면 맡기고 처음 그림을 찾을 때 받아 간다)
+	#[cfg(not(target_arch = "wasm32"))]
+	image_decode_job: Rc<RefCell<Option<crate::core::imagedecodepool::ImageDecodeJob>>>,
+	/// 그림을 주 스레드 밖에서 풀었는지. (데스크탑 일꾼 스레드, 웹 브라우저의 img.decode)
+	is_image_decoded_off_main_thread: Rc<Cell<bool>>,
 }
 
 impl std::fmt::Debug for AssetLoadHandle {
@@ -119,6 +124,9 @@ impl AssetLoadHandle {
 			is_image_decode_requested: Rc::new(Cell::new(false)),
 			is_json_parse_requested: Rc::new(Cell::new(false)),
 			image_owner: Rc::new(Cell::new(None)),
+			#[cfg(not(target_arch = "wasm32"))]
+			image_decode_job: Rc::new(RefCell::new(None)),
+			is_image_decoded_off_main_thread: Rc::new(Cell::new(false)),
 		}
 	}
 
@@ -141,6 +149,9 @@ impl AssetLoadHandle {
 			is_image_decode_requested: Rc::new(Cell::new(false)),
 			is_json_parse_requested: Rc::new(Cell::new(false)),
 			image_owner: Rc::new(Cell::new(None)),
+			#[cfg(not(target_arch = "wasm32"))]
+			image_decode_job: Rc::new(RefCell::new(None)),
+			is_image_decoded_off_main_thread: Rc::new(Cell::new(false)),
 		}
 	}
 
@@ -285,6 +296,74 @@ impl AssetLoadHandle {
 	//==============================================================================
 	pub fn request_image_decode(&self) {
 		self.is_image_decode_requested.set(true);
+		self.start_image_decode();
+	}
+
+	//==============================================================================
+	/// 다 받은 그림 바이트를 일꾼 스레드에 맡기기. (데스크탑, 이미 맡겼거나 풀어 두었거나 아직 받는 중이면 하지 않는다, 웹은 브라우저가 풀어 하지 않는다)
+	//==============================================================================
+	pub(crate) fn start_image_decode(&self) {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			if self.image_decode_job.borrow().is_some() || self.decoded_image.borrow().is_some() {
+				return;
+			}
+			if let AssetLoadState::Loaded(bytes) = &*self.load_state.borrow() {
+				*self.image_decode_job.borrow_mut() = Some(crate::core::imagedecodepool::ImageDecodeJob::start(bytes));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 받은 바이트를 그림으로 풀기. (데스크탑은 일꾼에 맡긴 것이 있으면 그 결과를 받고, 없으면 그 자리에서 푼다. 바이트는 같다)
+	///
+	/// # 인자
+	/// - `bytes`: 이 손잡이가 받은 바이트.
+	///
+	/// # 돌려줌
+	/// 푼 그림. 풀지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn decode_image_bytes(&self, bytes: &[u8]) -> Result<Rc<Image>, String> {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let image_decode_job = self.image_decode_job.borrow_mut().take();
+			if let Some(image_decode_job) = image_decode_job {
+				let (is_decoded_by_worker, result) = image_decode_job.take_result();
+				let (width, height, pixels) = result?;
+				self.is_image_decoded_off_main_thread.set(is_decoded_by_worker);
+				return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
+			}
+		}
+		Image::load_from_memory(bytes)
+	}
+
+	//==============================================================================
+	/// 그림을 주 스레드 밖에서 풀었다고 적기. (웹 플랫폼이 브라우저 img.decode 로 푼 그림에 적는다)
+	//==============================================================================
+	#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+	pub(crate) fn mark_image_decoded_off_main_thread(&self) {
+		self.is_image_decoded_off_main_thread.set(true);
+	}
+
+	//==============================================================================
+	/// 그림을 주 스레드 밖에서 풀었는지. (막지 않는다, 원본 DecodedImageStore.isDecodedOffMainThread 자리)
+	/// - 데스크탑은 일꾼 스레드가 푼 그림을 받았거나, 일꾼이 다 풀어 두어 받기만 하면 되는 때 true 다.
+	/// - 웹은 브라우저가 img.decode 로 비동기로 푼 그림이면 true 다. (풀린 픽셀은 주 스레드의 캔버스에서 읽는다)
+	///
+	/// # 돌려줌
+	/// 주 스레드 밖에서 풀었으면 true. 아직 풀지 않았거나 주 스레드가 직접 풀었으면 false.
+	//==============================================================================
+	pub(crate) fn is_image_decoded_off_main_thread(&self) -> bool {
+		if self.is_image_decoded_off_main_thread.get() {
+			return true;
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			if let Some(image_decode_job) = self.image_decode_job.borrow().as_ref() {
+				return image_decode_job.is_decoded();
+			}
+		}
+		false
 	}
 
 	//==============================================================================
@@ -332,6 +411,9 @@ impl AssetLoadHandle {
 			}
 		};
 		*self.load_state.borrow_mut() = load_state;
+		if self.is_image_decode_requested.get() {
+			self.start_image_decode();
+		}
 	}
 }
 
@@ -401,7 +483,7 @@ impl Future for AssetLoadFuture {
 			AssetLoadState::Loaded(bytes) => {
 				// 그림 손잡이: 웹은 받을 때 브라우저가 풀어 두었고, 아니면 여기서 풀어 본다. (AssetLoader 의 그림과 같다)
 				if load_handle.is_image_decode_requested.get() && load_handle.get_decoded_image().is_none() {
-					match Image::load_from_memory(&bytes) {
+					match load_handle.decode_image_bytes(&bytes) {
 						Ok(image) => {
 							load_handle.set_decoded_image(image);
 						}

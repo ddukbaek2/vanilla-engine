@@ -60,3 +60,6 @@ pub(crate) mod blurshadow;
 pub(crate) mod colorprofile;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod jpegimage;
+// 그림 풀기 일꾼 스레드. (데스크탑, 웹은 브라우저가 푼다)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod imagedecodepool;
