@@ -14,6 +14,7 @@
 - 데스크탑은 다 받은 그림을 일꾼 스레드(1 ~ 4 개)가 미리 푼다(색 프로필 바꾸기 그대로, 화소 같음). 일꾼이 아직 못 푼 그림을 찾으면 주 스레드가 그 자리에서 풀어 동기로 쓰는 코드도 그대로다. ImageAsset::is_image_decoded_off_main_thread() 를 더했다.
 - ToonRenderer::create_texture_async(gl, bytes, options) 가 ToonTextureFuture 를 돌려준다(엔진 작업에서 await). 주 스레드 밖에서 풀고, with_upload_bytes_per_frame(기본 4 MiB)을 넘는 그림은 줄 띠로 나눠 프레임마다 올린다(밉맵은 끝에 한 번). 애셋 경로나 주소는 create_texture_async_from_path(engine, gl, 경로, options) 로 준다(데스크탑은 애셋 폴더에서 읽고, 웹은 asset_base_url 기준으로 받는다, 원본 createTextureAsync 에 주소를 준 것과 같다). 데스크탑은 AVIF 와 SVG 를 풀지 못해 실패로 끝난다.
 - LodGroup, LodLevel: 거리에 따라 모형을 바꾸고 멀면 끈다(원본과 같은 셈, 유니티 LODGroup 꼴). 단계는 LodLevel { screen_relative_height, nodes }, update(camera) 는 고르기만, update_in_tree(camera, tree) 는 단계 노드 보이기까지 맞춘다. 원본에서 -1 인 값은 None. force_level, get_current_level, is_culled, set_bounds_from_mesh, calculate_screen_relative_height. Engine::set_lod_bias, get_lod_bias(전역 LOD 배율, 기본 1).
+- BackdropBlur 컴포넌트와 Graphic::draw_backdrop_blur 를 더했다(원본과 같은 셈, 같은 셰이더). set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 로 품질을 고르고, 끄면 대신 칠할 색을 칠한다.
 
 ## 고친 것
 
