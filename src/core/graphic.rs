@@ -6043,12 +6043,14 @@ impl Graphic {
 	//==============================================================================
 	/// UI 뒤 흐림 그리기. (원본 drawBackdropBlur, 사각형 아래의 지금 화면을 흐려 그 꼴로 깐다, CSS backdrop-filter: blur(), 언리얼 UMG Background Blur)
 	/// - 사각형의 화면 경계 상자(화소 경계로 넓히고 화면으로 자른 것)를 지금 프레임버퍼에서 떠 오고, 그 밖은 경계에서 거울로 비춰 흐린다. (크롬과 같다)
-	///   흐린 그림은 draw_round_rect 와 같은 삼각형으로 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. (같은 둥근 크기의 Paint 와 꼴이 같다)
+	///   흐린 그림은 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. 각진 판은 사각형 두 삼각형으로 깐다.
+	///   둥근 판은 흐린 칸에 둥근 네모의 해석적 덮임(화소 가운데에서 잰 부호 거리, 가장자리 1.5 화소에 걸쳐 부드럽게)을 곱한 영역 칸을 화면 영역 사각형으로 깐다.
+	///   (삼각형과 멀티샘플로 내는 가장자리는 GPU 와 드라이버마다 표본 자리가 달라 두 엔진과 크롬이 어긋난다, 해석적 덮임은 같은 셈이면 같은 값이다)
 	/// - 앞서 그린 것을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
 	///   묶어 둔 것은 영역에 닿을 때만 먼저 그린다. 닿지 않으면 남겨 두어, 겹치지 않는 판 여럿의 흐림 패스가 화면 그리기를 사이사이 끊지 않는다.
 	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
 	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
-	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 둥근 판이면 가리기 하나, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
 	///
 	/// # 인자
 	/// - `rect`: 깔 사각형. (지금 변환 좌표)
@@ -6117,12 +6119,44 @@ impl Graphic {
 			height: (region_bottom_y - region_top_y) as i32,
 		};
 
+		// 둥근 판은 화면 화소에서 그리는 좌표로 되돌리는 역행렬이 있어야 덮임을 잰다. (넓이 없는 변환이면 그리지 않는다)
+		let determinant = transform_matrix.a * transform_matrix.d - transform_matrix.b * transform_matrix.c;
+		let is_round_masked = round_size > 0.0;
+		if is_round_masked && !(determinant.abs() > 0.0 && determinant.is_finite()) {
+			return false;
+		}
+		let inverse_a = transform_matrix.d / determinant;
+		let inverse_b = -transform_matrix.b / determinant;
+		let inverse_c = -transform_matrix.c / determinant;
+		let inverse_d = transform_matrix.a / determinant;
+		let mut mask_value_list = [0.0f32; 11];
+		if is_round_masked {
+			// 영역 텍셀 p(아래 줄이 0)의 화면 자리는 (영역 왼쪽 + p.x, 영역 아래 - p.y), 그리는 좌표는 역행렬로 되돌린 것이다.
+			let offset_x = region_left_x - transform_matrix.e;
+			let offset_y = region_bottom_y - transform_matrix.f;
+			let half_width = (right_x - left_x) / 2.0;
+			let half_height = (bottom_y - top_y) / 2.0;
+			mask_value_list = [
+				inverse_a as f32,
+				(-inverse_c) as f32,
+				inverse_b as f32,
+				(-inverse_d) as f32,
+				(inverse_a * offset_x + inverse_c * offset_y) as f32,
+				(inverse_b * offset_x + inverse_d * offset_y) as f32,
+				(left_x + half_width) as f32,
+				(top_y + half_height) as f32,
+				half_width as f32,
+				half_height as f32,
+				round_size.min(half_width).min(half_height) as f32,
+			];
+		}
+
 		// 떠 와서 흐린다. (묶어 둔 것이 영역에 닿으면 먼저 그리고, 닿지 않으면 남겨 둔다)
 		self.break_geometry_record();
 		let result_slot = self.prepare_backdrop_blur_batch(region_left_x as f32, region_top_y as f32, region_right_x as f32, region_bottom_y as f32);
 		self.begin_gpu_scope("backdropBlur");
 		let framebuffer = self.get_current_framebuffer();
-		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot) {
+		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot, if is_round_masked { Some(&mask_value_list) } else { None }) {
 			Ok(blurred_texture) => {
 				blurred_texture
 			}
@@ -6143,17 +6177,20 @@ impl Graphic {
 		self.end_gpu_scope();
 
 		let mut offset = 0;
-		if round_size > 0.0 {
-			let positions = self.build_round_rect_positions(rect, round_size);
-			let first_position = positions[0];
-			for position_index in 1..positions.len() - 1 {
-				if offset + 3 * FLOATS_PER_VERTEX > self.vertex_data.len() {
-					break;
-				}
-				offset = self.write_backdrop_blur_vertex(offset, first_position.x, first_position.y, backdrop_rect);
-				offset = self.write_backdrop_blur_vertex(offset, positions[position_index].x, positions[position_index].y, backdrop_rect);
-				offset = self.write_backdrop_blur_vertex(offset, positions[position_index + 1].x, positions[position_index + 1].y, backdrop_rect);
+		if is_round_masked {
+			// 화면 영역 사각형의 네 귀퉁이를 그리는 좌표로 되돌려 write_quad 와 같은 차례로 깐다. (영역은 화소 경계라 멀티샘플 표본이 모두 덮인다)
+			let mut corner_list = [(0.0f64, 0.0f64); 4];
+			for corner_index in 0..4 {
+				let device_x = (if corner_index % 2 == 0 { region_left_x } else { region_right_x }) - transform_matrix.e;
+				let device_y = (if corner_index < 2 { region_top_y } else { region_bottom_y }) - transform_matrix.f;
+				corner_list[corner_index] = (inverse_a * device_x + inverse_c * device_y, inverse_b * device_x + inverse_d * device_y);
 			}
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[0].0, corner_list[0].1, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[1].0, corner_list[1].1, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[2].0, corner_list[2].1, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[2].0, corner_list[2].1, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[1].0, corner_list[1].1, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, corner_list[3].0, corner_list[3].1, backdrop_rect);
 		}
 		else {
 			offset = self.write_backdrop_blur_vertex(offset, left_x, top_y, backdrop_rect);
@@ -6236,11 +6273,12 @@ impl Graphic {
 
 	//==============================================================================
 	/// 그릴 영역 아래를 떠 와 흐리기. (draw_backdrop_blur 가 묶음을 내보낸 뒤 부른다, 프레임버퍼와 렌더 상태는 부르는 쪽이 되살린다)
+	/// - 가리기 값을 주면 흐린 칸에 둥근 네모 가리기를 건 영역 칸을 돌려준다. (BackdropBlurRenderer::mask_round_rect)
 	///
 	/// # 돌려줌
 	/// 흐린 칸의 텍스처. (영역 전체를 덮는다) 떠 오기나 흐리기에 실패하면 그 오류 글.
 	//==============================================================================
-	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32) -> Result<GlTexture, String> {
+	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32, mask_value_list: Option<&[f32; 11]>) -> Result<GlTexture, String> {
 		self.copy_backdrop(framebuffer, backdrop_rect)?;
 		let backdrop_target = self.ensure_backdrop_target(framebuffer)?;
 		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
@@ -6262,7 +6300,10 @@ impl Graphic {
 		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
 		let resolution_scale = self.backdrop_blur_resolution_scale;
 		self.release_color_mask();
-		let blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot)?;
+		let mut blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot)?;
+		if let Some(mask_value_list) = mask_value_list {
+			blurred_target = self.backdrop_blur_renderer.mask_round_rect(GlContext::from_context(&self.gl), blurred_target, backdrop_rect.width, backdrop_rect.height, mask_value_list, is_float_target, is_source_filterable, result_slot)?;
+		}
 		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
 		Ok(blurred_target.texture)
 	}
