@@ -513,6 +513,8 @@ impl ShadowMap {
 		let up_direction = read_light_up_direction(normalized_direction);
 
 		// 초점 끊어 옮기기. (focus_step > 0 일 때만, 초점을 월드 칸의 배수로 옮겨 칸 안에서는 행렬을 그대로 둔다. 어긋남은 축마다 칸의 절반이라 빛 공간으로는 칸의 0.87 배 안, 덮는 너비와 깊이에 칸만큼 여유)
+		// 광원 눈의 거리는 넓히기 전의 가깝고 먼 거리로 셈한다. (원본과 같은 차례, 눈은 끊은 초점에서 늘 받은 거리만큼, 깊이 판은 넓힌 만큼 앞뒤로)
+		let eye_distance = (near_distance + far_distance) * 0.5;
 		let focus_step = self.focus_step;
 		let mut focus_position = focus_position;
 		let mut extent = extent;
@@ -528,7 +530,6 @@ impl ShadowMap {
 			far_distance += focus_step;
 			near_distance = (near_distance - focus_step).max(near_distance * 0.1);
 		}
-		let eye_distance = (near_distance + far_distance) * 0.5;
 		let eye_offset = normalized_direction.multiply_scalar(-eye_distance);
 		let eye_position = focus_position.add(eye_offset);
 		let mut view_matrix = Matrix4::create_look_at(eye_position, focus_position, up_direction);

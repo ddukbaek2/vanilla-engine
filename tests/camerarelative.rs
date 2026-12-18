@@ -4,13 +4,21 @@
 //!   원점, 10^6, 10^7 에 두고 160 x 120 프레임버퍼에 그린다. 켜면 셋의 화소가 바이트까지 같아야 하고, 끄고 행렬에 큰 자리를 그대로 두면 원점 장면과 달라진다.
 //! - 끄고 0.05 씩 옮긴 프레임은 f32 걸음(10^6 은 0.0625, 10^7 은 1)에 묶여 같은 그림이 되풀이된다. (떨림을 수로 본다)
 //! - 원점 장면에서 켠 것과 끈 것이 바이트까지 같은지 적는다. (기본 값을 가르는 근거)
+//! - 효과와 스킨 모형 장면: 툰 효과(파티클, 빛 점, 불덩이, 충격파, 바닥 자국, 연기 기둥, 빔, 리본), 스킨 모형 렌더러와 사람 피부 렌더러(그림자 깊이, 그림자 받기)를
+//!   렌더 원점, world_offset, 파티클 바탕으로 원점, 10^6, 10^7 에 두고 그린다. 셋의 화소가 바이트까지 같아야 한다.
+//!   스킨 모형은 tests/assets/glbquantization/skinned_float.glb (원본 tests/graphics3d/testdata/skinned_float.glb 와 같은 바이트, 뼈 하나 네 꼭짓점)
+//! - 광원 행렬의 초점 끊기(ShadowMap::set_focus_step)에서 가까운 거리가 줄어드는 값의 행렬 원소를 원본과 같은 수로 본다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test camerarelative
 //==============================================================================
-use vanilla::{create_box_geometry, create_octahedron_geometry, Camera3D, Engine, EngineConfiguration, GlContext, Matrix4, MeshBuilder, ShadowAtlas, ShadowMap, ShadowUpdateMode, ToonBufferUsage, ToonDrawOptions, ToonDrawQueue, ToonGeometry, ToonInstance, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer, ToonScreenOutline, Vector3};
+use vanilla::{create_box_geometry, create_octahedron_geometry, Camera3D, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, ShadowAtlas, ShadowMap, ShadowUpdateMode, SkinnedModel, SkinnedModelRenderer, ToonBeamOptions, ToonBufferUsage, ToonDecalOptions, ToonDrawOptions, ToonDrawQueue, ToonFireballOptions, ToonGeometry, ToonGlintOptions, ToonInstance, ToonMesh, ToonParticleOptions, ToonPartOptions, ToonPlumeOptions, ToonPointLight, ToonRenderer, ToonRibbonOptions, ToonScreenOutline, ToonShockwaveOptions, ToonVfx, ToonVfxDecalMode, ToonVfxLook, ToonVfxRange, ToonVfxShape, Vector3, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 const WIDTH: usize = 160;
 const HEIGHT: usize = 120;
+
+/// 초점 끊기 광원 행렬의 기댓값. (초점 (1.3, 0.2, -2.7), 빛 (-0.4, -1, -0.3), 덮는 반 8, 가까운 0.5, 먼 40.5, 칸 2, 원본 camerarelativechrome.test.mjs 와 같은 수)
+/// - 눈의 거리는 넓히기 전의 (0.5 + 40.5) / 2 = 20.5, 가까운 거리는 0.5 - 2 가 0.05 로 막힌다.
+const FOCUS_STEP_EXPECTED_ELEMENTS: [f64; 16] = [0.06000000238418579, -0.07155417650938034, -0.016856107860803604, 0.0, 0.0, 0.04472136124968529, -0.04214026778936386, 0.0, -0.08000000566244125, -0.053665634244680405, -0.012642080895602703, 0.0, -0.279296875, 0.03515625, -0.0280854981392622, 1.0];
 
 //==============================================================================
 /// 장면을 그리는 꼴. (원본 mode 의 "relative", "plain", "offset")
@@ -156,6 +164,102 @@ fn render_scene(gl: &GlContext, target: &CaptureTarget, base_distance: f64, mode
 }
 
 //==============================================================================
+/// 효과와 스킨 모형 장면 하나 그리기. (원본 renderEffectScene, mode: Relative 렌더 원점과 world_offset 과 파티클 바탕, Plain 원점 없이 행렬과 자리에 큰 값, Offset 원점 없이 world_offset)
+/// - 효과는 장면마다 새로 짓는다. (씨앗 난수와 파티클 칸이 처음부터 같게)
+///
+/// # 돌려줌
+/// (화소 RGBA, GL 오류)
+//==============================================================================
+fn render_effect_scene(gl: &GlContext, target: &CaptureTarget, skinned_model_renderer: &mut SkinnedModelRenderer, human_skin_renderer: &mut HumanSkinRenderer, skinned_model: &mut SkinnedModel, human_model: &mut SkinnedModel, base_distance: f64, mode: SceneMode) -> (Vec<u8>, u32) {
+	let is_relative = mode == SceneMode::Relative;
+	let is_plain = mode == SceneMode::Plain;
+	let world_offset = if is_plain { None } else { Some([base_distance, 0.0, base_distance]) };
+	let local = if is_plain { base_distance } else { 0.0 };
+	let mut camera = Camera3D::new();
+	camera.set_perspective(0.9, 0.1, 60.0);
+	camera.set_aspect_ratio(WIDTH as f64 / HEIGHT as f64);
+	camera.look_at(Vector3::create(base_distance + 0.5, 3.0, base_distance + 6.0), Vector3::create(base_distance, 0.5, base_distance), Vector3::up());
+	let eye_position = camera.get_eye_position();
+	let eye_origin = [eye_position.x, eye_position.y, eye_position.z];
+	let view_projection_matrix = if is_relative { camera.get_relative_view_projection_matrix() } else { camera.get_view_projection_matrix() };
+	let skinned_matrix = Matrix4::create_translation(local - 1.0, 0.5, local);
+	let human_matrix = Matrix4::create_translation(local + 1.0, 0.5, local - 0.5);
+	let mut shadow_map = ShadowMap::new(gl, 1024).expect("시험 실패: 그림자 판");
+	shadow_map.update_light_matrix(Vector3::create(base_distance, 0.0, base_distance), Vector3::create(0.0, -1.0, 0.0), 8.0, 0.5, 40.5);
+	let focus_position = shadow_map.get_focus_position();
+	unsafe {
+		gl.enable(glow::DEPTH_TEST);
+		gl.depth_mask(true);
+		gl.disable(glow::CULL_FACE);
+		gl.disable(glow::BLEND);
+	}
+	shadow_map.begin_render(gl);
+	let depth_matrix = if is_relative { shadow_map.get_relative_light_view_projection_matrix(focus_position) } else { *shadow_map.get_light_view_projection_matrix() };
+	skinned_model_renderer.set_render_origin(if is_relative { Some(focus_position) } else { None });
+	skinned_model_renderer.draw_depth_with_world_offset(gl, skinned_model, depth_matrix.get_elements(), skinned_matrix.get_elements(), world_offset);
+	human_skin_renderer.set_render_origin(if is_relative { Some(focus_position) } else { None });
+	human_skin_renderer.draw_depth_with_world_offset(gl, human_model, depth_matrix.get_elements(), human_matrix.get_elements(), world_offset);
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
+		gl.viewport(0, 0, WIDTH as i32, HEIGHT as i32);
+		gl.clear_color(0.1, 0.1, 0.12, 1.0);
+		gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+	}
+	let receive_matrix = if is_relative { shadow_map.get_relative_light_view_projection_matrix(eye_origin) } else { *shadow_map.get_light_view_projection_matrix() };
+	let render_origin = if is_relative { Some(eye_origin) } else { None };
+	skinned_model_renderer.set_render_origin(render_origin);
+	skinned_model_renderer.set_shadow_map(Some(shadow_map.get_depth_texture()), Some(receive_matrix.get_elements()), 1.0 / 1024.0);
+	skinned_model_renderer.set_shadow_strength(1.0);
+	human_skin_renderer.set_render_origin(render_origin);
+	human_skin_renderer.set_shadow_map(Some(shadow_map.get_depth_texture()), Some(receive_matrix.get_elements()), 1.0 / 1024.0);
+	human_skin_renderer.set_shadow_strength(1.0);
+	skinned_model_renderer.draw_with_world_offset(gl, skinned_model, view_projection_matrix.get_elements(), skinned_matrix.get_elements(), eye_origin[0], eye_origin[1], eye_origin[2], world_offset);
+	human_skin_renderer.draw_with_world_offset(gl, human_model, view_projection_matrix.get_elements(), human_matrix.get_elements(), eye_origin[0], eye_origin[1], eye_origin[2], world_offset);
+	unsafe {
+		gl.enable(glow::BLEND);
+		gl.depth_mask(false);
+	}
+	human_skin_renderer.draw_blended_with_world_offset(gl, human_model, view_projection_matrix.get_elements(), human_matrix.get_elements(), eye_origin[0], eye_origin[1], eye_origin[2], world_offset);
+	unsafe {
+		gl.depth_mask(true);
+		gl.disable(glow::BLEND);
+	}
+	let mut vfx = ToonVfx::new(gl, TOON_VFX_DEFAULT_PARTICLE_CAPACITY).expect("시험 실패: 툰 효과");
+	if is_relative {
+		vfx.set_particle_origin([base_distance, 0.0, base_distance]);
+	}
+	let base = base_distance;
+	vfx.emit_particles(&ToonParticleOptions { count: 24, position: [base + 0.5, 1.0, base - 0.5], shape: ToonVfxShape::Sphere, radius: 0.25, speed: ToonVfxRange::new(1.0, 2.0), gravity: 2.0, size: ToonVfxRange::new(0.08, 0.16), life: ToonVfxRange::new(1.5, 2.0), look: ToonVfxLook::Soft, color: [1.0, 0.8, 0.4], ramp: 0, is_grounded: true, ..ToonParticleOptions::default() });
+	vfx.emit_particles(&ToonParticleOptions { count: 12, position: [base - 0.5, 0.5, base + 1.0], speed: ToonVfxRange::new(2.0, 3.0), size: ToonVfxRange::new(0.05, 0.08), life: ToonVfxRange::new(1.5, 2.0), look: ToonVfxLook::Streak, stretch: 0.05, color: [1.0, 1.0, 1.0], ramp: 0, ..ToonParticleOptions::default() });
+	vfx.add_fireball(&ToonFireballOptions { position: [base - 1.5, 1.0, base - 1.0], radius: 0.5, life: 2.0, ramp: 0, ..ToonFireballOptions::default() });
+	vfx.add_shockwave(&ToonShockwaveOptions { x: base + 1.5, z: base + 0.5, start_radius: 0.25, end_radius: 2.0, width: 0.5, life: 2.0, ramp: 0, ..ToonShockwaveOptions::default() });
+	vfx.add_decal(&ToonDecalOptions { x: base - 0.5, z: base + 0.5, radius: 0.75, life: 5.0, mode: ToonVfxDecalMode::Scorch, ramp: 0, ..ToonDecalOptions::default() });
+	vfx.add_plume(&ToonPlumeOptions { x: base + 2.0, z: base - 1.5, height: 2.0, life: 3.0, ramp: 0, ..ToonPlumeOptions::default() });
+	vfx.update(0.25);
+	vfx.queue_beam(&ToonBeamOptions { start: [base - 2.0, 0.5, base], end: [base + 2.0, 1.5, base - 1.0], radius: 0.125, alpha: 1.0, ramp: 0, wobble: 0.125, flow_speed: 4.0, grain_repeat: 0.5, seed: 2.0, ..ToonBeamOptions::default() });
+	vfx.queue_ribbon(ToonRibbonOptions { points: vec![[base - 1.0, 2.0, base + 1.0], [base, 2.5, base + 0.5], [base + 1.0, 2.0, base + 1.0]], width: 0.25, color: [0.6, 0.8, 1.0], ramp: 0, alpha: 1.0, grain_repeat: 2.0, flow: Some(0.0), ..ToonRibbonOptions::default() });
+	vfx.queue_glint(&ToonGlintOptions { position: [base + 0.25, 1.5, base + 1.0], size: 0.5, look: ToonVfxLook::Star, color: [1.0, 1.0, 1.0], ramp: 0, alpha: 1.0, ..ToonGlintOptions::default() });
+	if is_relative {
+		vfx.draw_with_render_origin(gl, &camera.get_relative_view_matrix(), &camera.get_projection_matrix(), Some(eye_origin));
+	}
+	else {
+		vfx.draw(gl, &camera.get_view_matrix(), &camera.get_projection_matrix());
+	}
+	let mut pixels = vec![0u8; WIDTH * HEIGHT * 4];
+	let error = unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
+		gl.read_pixels(0, 0, WIDTH as i32, HEIGHT as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+		gl.get_error()
+	};
+	skinned_model_renderer.set_shadow_map(None, None, 1.0 / 1024.0);
+	human_skin_renderer.set_shadow_map(None, None, 1.0 / 1024.0);
+	vfx.destroy(gl);
+	shadow_map.destroy(gl);
+	(pixels, error)
+}
+
+//==============================================================================
 /// 다른 화소 수. (RGB 가운데 하나라도 다르면)
 //==============================================================================
 fn count_different(first: &[u8], second: &[u8]) -> usize {
@@ -194,6 +298,43 @@ fn main() {
 		check_count += 1;
 		assert!(condition, "시험 실패: {}", message);
 	};
+	let model_bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/assets/glbquantization/skinned_float.glb")).expect("시험 실패: 스킨 모형 파일");
+	let mut skinned_model_renderer = SkinnedModelRenderer::new(gl, None, None).expect("시험 실패: 스킨 모형 렌더러");
+	let mut human_skin_renderer = HumanSkinRenderer::new(gl).expect("시험 실패: 사람 피부 렌더러");
+	let mut skinned_model = SkinnedModel::load_from_bytes(gl, &model_bytes, &skinned_model_renderer).expect("시험 실패: 스킨 모형");
+	let mut human_model = SkinnedModel::load_from_bytes(gl, &model_bytes, &human_skin_renderer).expect("시험 실패: 사람 피부 모형");
+	skinned_model.update(0.0);
+	human_model.update(0.0);
+	let mut effect_scenes = Vec::new();
+	for (base_distance, mode) in [(0.0, SceneMode::Plain), (0.0, SceneMode::Offset), (0.0, SceneMode::Relative), (1000000.0, SceneMode::Relative), (10000000.0, SceneMode::Relative), (10000000.0, SceneMode::Plain)] {
+		effect_scenes.push(render_effect_scene(gl, &target, &mut skinned_model_renderer, &mut human_skin_renderer, &mut skinned_model, &mut human_model, base_distance, mode));
+	}
+	skinned_model.destroy(gl);
+	human_model.destroy(gl);
+	let effect_error_list: Vec<u32> = effect_scenes.iter().map(|(_, error)| *error).collect();
+	let effect_lit_count = count_lit(&effect_scenes[2].0);
+	let effect_offset_vs_plain = count_different(&effect_scenes[1].0, &effect_scenes[0].0);
+	let effect_relative_vs_plain_at_origin = count_different(&effect_scenes[2].0, &effect_scenes[0].0);
+	let effect_relative_million_vs_origin = count_different(&effect_scenes[3].0, &effect_scenes[2].0);
+	let effect_relative_ten_million_vs_origin = count_different(&effect_scenes[4].0, &effect_scenes[2].0);
+	let effect_plain_ten_million_vs_origin = count_different(&effect_scenes[5].0, &effect_scenes[0].0);
+	println!("camerarelative 효과와 스킨 모형 값: errors {:?}, lit {}, offset_vs_plain {}, relative_vs_plain_at_origin {}, relative_million_vs_origin {}, relative_ten_million_vs_origin {}, plain_ten_million_vs_origin {}", effect_error_list, effect_lit_count, effect_offset_vs_plain, effect_relative_vs_plain_at_origin, effect_relative_million_vs_origin, effect_relative_ten_million_vs_origin, effect_plain_ten_million_vs_origin);
+	check(effect_error_list.iter().all(|&error| error == 0), format!("효과와 스킨 모형 장면 GL 오류 없음 {:?}", effect_error_list));
+	check(effect_lit_count > 500, format!("효과와 스킨 모형 장면이 그려짐 ({})", effect_lit_count));
+	check(effect_offset_vs_plain == 0, format!("효과와 스킨 모형: 원점 없이 world_offset [0, 0, 0] 은 행렬만 준 것과 같음 ({})", effect_offset_vs_plain));
+	check(effect_relative_million_vs_origin == 0, format!("효과와 스킨 모형: 켜면 10^6 이 원점과 바이트까지 같음 ({})", effect_relative_million_vs_origin));
+	check(effect_relative_ten_million_vs_origin == 0, format!("효과와 스킨 모형: 켜면 10^7 이 원점과 바이트까지 같음 ({})", effect_relative_ten_million_vs_origin));
+	check(effect_plain_ten_million_vs_origin > 200, format!("효과와 스킨 모형: 끄면 10^7 이 원점과 크게 다름 ({})", effect_plain_ten_million_vs_origin));
+	// 초점 끊기에서 가까운 거리가 줄어드는 값의 광원 행렬. (원본과 같은 수)
+	let mut focus_step_shadow_map = ShadowMap::new(gl, 1024).expect("시험 실패: 그림자 판");
+	focus_step_shadow_map.set_focus_step(2.0);
+	focus_step_shadow_map.update_light_matrix(Vector3::create(1.3, 0.2, -2.7), Vector3::create(-0.4, -1.0, -0.3), 8.0, 0.5, 40.5);
+	let focus_step_elements = focus_step_shadow_map.get_light_view_projection_matrix().elements;
+	let focus_step_focus = focus_step_shadow_map.get_focus_position();
+	focus_step_shadow_map.destroy(gl);
+	check(focus_step_focus == [2.0, 0.0, -2.0], format!("초점 끊기: 초점이 2 칸으로 끊김 ({:?})", focus_step_focus));
+	check(FOCUS_STEP_EXPECTED_ELEMENTS.iter().zip(focus_step_elements.iter()).all(|(&expected, &value)| (value as f64 - expected).abs() <= 0.000001 * expected.abs().max(1.0)), format!("초점 끊기: 광원 행렬이 원본과 같은 수 ({:?})", focus_step_elements));
+	println!("효과와 스킨 모형 원점 장면 켠 것과 끈 것의 다른 화소 수: {}", effect_relative_vs_plain_at_origin);
 	let (plain_origin, plain_origin_error) = render_scene(gl, &target, 0.0, SceneMode::Plain, 0.0, false);
 	let (offset_origin, offset_origin_error) = render_scene(gl, &target, 0.0, SceneMode::Offset, 0.0, false);
 	let (relative_origin, relative_origin_error) = render_scene(gl, &target, 0.0, SceneMode::Relative, 0.0, false);
