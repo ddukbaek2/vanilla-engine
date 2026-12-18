@@ -1623,6 +1623,7 @@ impl WebApplication {
 	//==============================================================================
 	/// 창 크기나 배율이 바뀌었으면 캔버스를 맞추고 뷰 영역을 다시 계산. (원본 engine.resize 와 view_manager.calculate_view_rect)
 	/// - auto_resize_on_window_resize 면 캔버스를 창 안쪽(visualViewport 가 있으면 그것)에 맞춘다. 끄면 페이지가 정한 캔버스 크기를 읽는다.
+	///   끄면 캔버스의 CSS 크기는 게임(페이지)이 정해야 한다. CSS 크기가 없으면 처음 읽은 크기로 고정한다. (화소 수를 정할 때마다 화면 배율만큼 자라지 않게)
 	/// - ignore_virtual_keyboard_resize 면 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었을 때 세로를 그대로 둔다.
 	/// - max_canvas_aspect_ratio 가 있으면 창이 그보다 길쭉할 때 캔버스를 줄여 가운데에 둔다.
 	/// - min_canvas_aspect_ratio 가 있으면 창이 그보다 세로로 길 때 캔버스의 세로를 줄여 가운데에 둔다.
