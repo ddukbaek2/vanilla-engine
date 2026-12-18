@@ -6,6 +6,7 @@
 
 - 재질 바탕 MaterialBase 와 CullMode, IndirectSource(원본과 같음), Material::get_material_base, ToonMaterial::get_material_base. 이번에는 값만 담고 렌더러는 아직 읽지 않는다.
 - 공통 셰이더 객체(원본과 같음): Shader, ShaderLibrary(vanilla/toon, vanilla/lit, vanilla/skin), ShaderPass, IndirectMode, ShaderProgramCache, ShaderProgramPrewarm, SHADER_MAXIMUM_SAMPLERS, SHADER_PREWARM_FINISH_PER_STEP, 그리고 러스트 꼴의 ShaderDescription, ShaderSampler, ShaderPassSources, ShaderProgramRequest, ShaderComposeFunction, ShaderProgramKey, ShaderPendingBuild, ShaderProgramPrewarmSource. ToonRenderer::get_shader, get_program_cache, SkinnedModelRenderer::new_with_shader, get_shader.
+- 장면 빛 LightEnvironment 와 툰 빛 반응 ToonLightResponse 를 ToonLightSet 에서 갈랐다(원본과 같음). get_light_environment(_mut), get_light_response(_mut), LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS. ToonLightSet 의 지금 함수는 그대로 돈다.
 - 툰 기능 덜기(원본과 같음): set_feature_quality_mask, get_feature_quality_mask, read_feature_quality_mask, 품질 항목 ToonFeatureMask 따름, 프레임 통계 ambient_occlusion_skipped_draw_count.
 - 그림자 품질 항목을 렌더러가 따른다(원본과 같음): ShadowMap, ShadowAtlas 해상도, shadow_enabled, local_shadow_enabled, point_light_limit, shadow_filter.
 - 해 그림자 거르기 hard 와 PCSS 16, 32 탭(원본과 같음), 툰, 스킨 PBR, 사람 피부가 같은 그림자 셈. set_light_angular_radius, 미리 짓기 shadow_filter_list, ShadowMap::new_from_quality, set_shadow_map_with_light_angular_radius, Material::apply_with_program. ShadowMap 과 ShadowAtlas 의 set_resolution 은 gl 을 받는다.
