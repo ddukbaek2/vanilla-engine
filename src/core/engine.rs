@@ -4510,10 +4510,12 @@ mod tests {
 		});
 		engine_runner.apply_pending_scenes();
 		assert_eq!(second_counts[0].get(), 1);
-		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), 0.0);
+		// 맡긴 것이 없는 씬은 apply_pending_scenes 가 엔진 시작 뒤 실제 초로 끝난 때를 찍는다. 그 때에 견준 시각을 넘긴다. (느린 기계에서도 같은 결과)
+		let created_time = engine_runner.scene_list[1].get_scene_base_mut().mark_tracked_assets_finished(0.0);
+		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), created_time);
 		engine_runner.poll_tasks();
 		assert!(record_list.borrow().is_empty());
-		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), 0.31);
+		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), created_time + 0.31);
 		engine_runner.poll_tasks();
 		assert_eq!(*record_list.borrow(), vec![String::from("loaded")]);
 		engine_runner.apply_pending_scenes();
