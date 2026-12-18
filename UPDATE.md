@@ -19,6 +19,7 @@
 - 품질 단계 QualitySettings(QualityLevel, QualityItem, QualityValue, QualityValues, 기본 보통, Engine::get_quality_settings, EngineConfiguration 의 quality_level, quality_values). 원본과 같은 항목을 엔진 객체가 따른다(뷰 매니저, ToonView3D render_scale, ToonScreenOutline, ToonVfx, HumanSkinRenderer, 재질과 툰 텍스처의 이방성과 밉맵 한계). set_quality_following, is_quality_following, 설정 함수를 직접 부르면 따름을 끈다.
 - 화면 MSAA 길 EngineConfiguration::screen_msaa_path(ScreenMsaaPath::Canvas 기본, Engine). 데스크탑 창 표본 수는 처음 screen_msaa_sample_count 를 따르고, Engine 길은 실행 중 바로 바꾼다(창 표본 수와 같으면 창에 바로 그리고 다르면 화면 판). Graphic::get_screen_sample_count 와 짝 함수. ToonView3D 배율 판 MSAA 가 고정 4 대신 화면 표본 수를 따른다.
 - GraphicsQualityGovernor 에 set_quality_levels, get_normal_quality_level, get_lite_quality_level, apply_quality_level 을 더했다. 품질 항목 LodBias, BackdropBlurEnabled, BackdropBlurResolutionScale 과 QualityValues 칸 lod_bias, backdrop_blur_enabled, backdrop_blur_resolution_scale 을 더했다(단계 값은 원본과 같다). Engine 과 Graphic 에 set_quality_following, is_quality_following 을 더했다.
+- 툰 후처리가 품질 단계를 따른다(원본과 같은 항목, bloom_resolution_scale, bloom_maximum_iteration_count 새 항목). set_bloom_resolution_scale, set_bloom_maximum_iteration_count(gl 을 받고 Result), set_multisample_discarded_after_resolve(데스크톱 GL 4.3 이상이나 GL_ARB_invalidate_subdata, GL ES 3.0 이상에서만 부르고 맥 GL 4.1 에서는 아무 일도 안 함), add_before_post_process_pass, ToonTextureOptions.anisotropy. begin(&self) 그대로 장면 판을 다시 짓는다(공개 시그니처 그대로).
 - 새 프로젝트 템플릿 tools/projecttemplate(Cargo.toml, src/main.rs, assets). 빈 씬, 엔진 이름과 사이트 링크, 품질 단계 한 줄(quality_level: Some(QualityLevel::High), 트랙 기본)이 든다. 복사해 Cargo.toml 의 name 만 바꿔 쓴다.
 
 ## 고친 것
@@ -30,6 +31,7 @@
 
 ## 옮기는 법
 
+- ToonTextureOptions 를 칸을 다 적어 지었다면 anisotropy: 0 을 더하거나 ..ToonTextureOptions::default() 로 바꾼다. set_glare 에서 줄 수와 패스 수를 품질 단계에 맡기려면 ..get_glare() 로 채운다(지금 값과 다른 칸만 따름을 끈다). 품질 단계가 툰 후처리 값을 정하는 것은 원본과 같다.
 - ToonDrawOptions, ToonInstance, ToonLineDrawOptions 를 모든 칸을 적어 짓던 코드는 world_offset: None 이나 ..Default::default() 를 더한다. ShadowAtlasTile 을 직접 짓던 코드는 relative_view_projection_matrix 와 position 을 더한다.
 - Engine 길(screen_msaa_path = ScreenMsaaPath::Engine)에서는 GlContext 의 read_pixels 같은 읽기 함수와 bind_framebuffer(None) 이 화면 판을 가리킨다.
 - 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler, quality_level, quality_values, screen_msaa_path 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
