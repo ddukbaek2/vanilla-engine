@@ -8,7 +8,7 @@
 //! - 원본의 지운 버퍼로 그리기 시험은 러스트 소유권이 막으므로 없다. (delete_instance_buffer 는 버퍼를 가져간다)
 //==============================================================================
 use super::toondrawqueue::ToonDrawQueue;
-use super::toonrenderer::{ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonRenderer, DISABLE_FEATURE_VARIANTS, INSTANCE_UPLOAD_COUNT, UPLOAD_COUNTS};
+use super::toonrenderer::{ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonRenderer, DISABLE_FEATURE_VARIANTS, INSTANCE_UPLOAD_COUNT, KEEP_ALPHA_TEST_BRANCH, UPLOAD_COUNTS};
 use super::toonscreenoutline::{ToonOutlineWidthUnit, ToonScreenOutline};
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
@@ -347,6 +347,8 @@ fn instance_buffer_path_matches_array_path() {
 fn instance_buffer_works_with_body_variants() {
 	let glow_context = create_context();
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let with_variants = run_scene(gl, &target, true, 2, 1, 1);
 	DISABLE_FEATURE_VARIANTS.with(|flag| flag.set(true));
@@ -455,7 +457,7 @@ fn instance_layout_shader_sources_match_original() {
 }
 
 //==============================================================================
-/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
+/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 버리기 문과 점광 고리와 반사광을 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
 //==============================================================================
 #[test]
 fn solid_fragment_shader_sources_match_original() {
@@ -480,6 +482,9 @@ fn solid_fragment_shader_sources_match_original() {
 	assert_eq!(reduced_sources.solid_fragment_shader, read_field("solidfragmentreduced"), "갈래를 지운 몸 조각 셰이더 글");
 	let point_reduced_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["pointSpot", "pointDecay", "pointRange"], false);
 	assert_eq!(point_reduced_sources.solid_fragment_shader, read_field("solidfragmentpoint"), "점광 갈래를 지운 몸 조각 셰이더 글");
+	let lean_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["alphaTest", "pointLights", "specular"], false);
+	assert_eq!(lean_sources.solid_fragment_shader, read_field("solidfragmentlean"), "버리기 문과 점광 고리와 반사광을 지운 몸 조각 셰이더 글");
+	assert!(!lean_sources.solid_fragment_shader.contains("discard;") || lean_sources.solid_fragment_shader.contains("#define TOON_NO_ALPHA_TEST\n"), "버리기 문을 지운 꼴은 TOON_NO_ALPHA_TEST 를 정의한다");
 }
 
 //==============================================================================

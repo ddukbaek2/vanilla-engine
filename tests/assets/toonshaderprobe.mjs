@@ -13,6 +13,8 @@ const lineSources = ToonScreenOutline.readProgramSources("gamma");
 const reducedSources = composeToonProgramSources(null, null, true, "linear", ["shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"]);
 // 점광 갈래(스포트라이트, 거리 감쇠, 반지름)를 지운 꼴.
 const pointReducedSources = composeToonProgramSources(null, null, false, "gamma", ["pointSpot", "pointDecay", "pointRange"]);
+// 버리기 문(alphaTest), 점광 고리(pointLights), 반사광(specular)을 지운 꼴.
+const leanSources = composeToonProgramSources(null, null, false, "gamma", ["alphaTest", "pointLights", "specular"]);
 // 모프 타깃 판: 인스턴스 꼴의 세 정점 셰이더(isMorphed 참)와 모프 선의 판 정점 셰이더. (선의 판 짓는 함수는 내보내지 않아 원본 파일에서 함수 글을 그대로 꺼내 부른다)
 const morphSources = composeToonProgramSources(null, layout, false, "gamma", [], true);
 const fs = await import("node:fs");
@@ -27,6 +29,7 @@ const output = [
 	["solidfragment", sources.solidFragmentShader],
 	["solidfragmentreduced", reducedSources.solidFragmentShader],
 	["solidfragmentpoint", pointReducedSources.solidFragmentShader],
+	["solidfragmentlean", leanSources.solidFragmentShader],
 	["line", lineSources[0].vertexShader],
 	["jointblock", JOINT_BLOCK_GLSL],
 	["morph", MORPH_GLSL],

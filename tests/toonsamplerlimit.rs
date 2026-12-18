@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use vanilla::core::graphic::{GlFramebuffer, GlTexture};
-use vanilla::{create_sphere_geometry, read_toon_solid_sampler_count, Engine, EngineConfiguration, GlContext, GraphicError, GraphicErrorKind, GraphicErrorListener, Matrix4, MeshBuilder, ToonDrawOptions, ToonLightSet, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonProgramKind, ToonRenderer, ToonTextureOptions, Vector3, TOON_MAXIMUM_SOLID_SAMPLERS};
+use vanilla::{create_sphere_geometry, read_toon_solid_sampler_count, Engine, EngineConfiguration, GlContext, GraphicError, GraphicErrorKind, GraphicErrorListener, Matrix4, MeshBuilder, ToonDrawOptions, ToonLightSet, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonProgramKind, ToonRenderer, ToonTextureOptions, Vector3, TOON_MAXIMUM_SOLID_SAMPLERS};
 
 /// 찍는 너비. (원본 캔버스와 같다)
 const WIDTH: usize = 192;
@@ -143,7 +143,9 @@ fn main() {
 	}
 	let mut ramp_light_set = ToonLightSet::new();
 	ramp_light_set.set_ramp_texture(Some(renderer.create_texture(gl, 8, 1, &ramp_data, ToonTextureOptions::default()).expect("램프 텍스처")), true);
-	// 내장 샘플러를 모두 켜는 그리기 꼴. (램프 빛 묶음과 그림자까지 13 개)
+	// 점광 그림자 샘플러(localShadowTexture)는 점광이 있는 빛 묶음의 몸만 쓴다. (점광 고리 갈래)
+	ramp_light_set.set_point_lights(&[ToonPointLight { position: [0.0, 1.5, 2.0], color: [1.0, 0.9, 0.8], intensity: 0.4, range: 6.0, ..ToonPointLight::default() }]);
+	// 내장 샘플러를 모두 켜는 그리기 꼴. (램프 빛 묶음, 점광, 그림자까지 13 개)
 	let all_builtin_options = ToonDrawOptions {
 		light_set: Some(&ramp_light_set),
 		base_color_texture: Some(make_texture(gl, &renderer, 1, true)),

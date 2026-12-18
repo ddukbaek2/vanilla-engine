@@ -584,6 +584,11 @@ macro_rules! solid_feature_chunk {
 #else
 #define TOON_USES_POINT_RANGE (lightRange > 0.0)
 #endif
+#ifdef TOON_NO_SPECULAR
+#define TOON_USES_SPECULAR false
+#else
+#define TOON_USES_SPECULAR (specularLight.x > 0.0)
+#endif
 "
 	};
 }
@@ -593,13 +598,16 @@ macro_rules! solid_feature_chunk {
 /// - 이 목록은 지운 갈래의 #define 을 소스에 넣는 차례다. (차례가 소스 글이라 새 이름은 뒤에 붙인다)
 /// - 비트는 두 낱말에 둔다. 그리기 낱말(그리기 꼴이 켜는 것, TOON_DRAW_FEATURE_LIST 의 자리 i 가 비트 i)과 빛 낱말(빛 묶음이 켜는 것, TOON_LIGHT_FEATURE_LIST).
 ///   원본은 갈래가 32 를 넘어 자바스크립트 비트 연산(32 비트 정수) 하나에 담기지 않아 나눴고, 러스트도 같은 이름과 차례를 쓴다. 프로그램 열쇠도 두 낱말을 쓴다.
-const TOON_FEATURE_DEFINE_LIST: [&str; 21] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange"];
+/// - alphaTest 는 버리기 문(discard)이다. alpha_cutoff 를 준 그리기만 켜고, 나머지 몸은 버리기 문이 없는 프로그램을 쓴다. (유니티 URP 의 _ALPHATEST_ON 셰이더 변형)
+/// - pointLights 는 점광 고리 자체다. 빛 묶음이 셰이더에 넘기는 점광이 하나라도 있을 때만 켠다. (유니티 URP 의 _ADDITIONAL_LIGHTS 키워드)
+/// - specular 는 빛 묶음의 하이라이트(반사광)다. 세기가 0 이면 끈다. (유니티 URP 의 _SPECULARHIGHLIGHTS_OFF 키워드, 머리카락 하이라이트는 따로)
+const TOON_FEATURE_DEFINE_LIST: [&str; 24] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
-const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 21] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE")];
+const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 24] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR")];
 /// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 가 그리기 낱말의 비트 i)
-const TOON_DRAW_FEATURE_LIST: [&str; 13] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture"];
+const TOON_DRAW_FEATURE_LIST: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
-const TOON_LIGHT_FEATURE_LIST: [&str; 8] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange"];
+const TOON_LIGHT_FEATURE_LIST: [&str; 10] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular"];
 const TOON_DRAW_FEATURE_BASE_TEXTURE: u32 = 1;
 const TOON_DRAW_FEATURE_EMISSIVE_TEXTURE: u32 = 2;
 const TOON_DRAW_FEATURE_DECAL_TEXTURE: u32 = 4;
@@ -613,8 +621,9 @@ const TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE: u32 = 512;
 const TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE: u32 = 1024;
 const TOON_DRAW_FEATURE_HAIR_HIGHLIGHT: u32 = 2048;
 const TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE: u32 = 4096;
+const TOON_DRAW_FEATURE_ALPHA_TEST: u32 = 8192;
 /// 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL)
-const TOON_DRAW_FEATURE_ALL: u32 = 8191;
+const TOON_DRAW_FEATURE_ALL: u32 = 16383;
 /// 모프 타깃 비트. (그리기 낱말, 몸 조각 셰이더의 갈래가 아니라 세 정점 셰이더에 TOON_MORPH_GLSL 을 넣은 프로그램 칸을 고른다, 모형에 모프 타깃이 있고 쓰는 가중치가 있는 그리기만 켠다)
 /// - 나머지 비트는 그 칸 안의 몸 기능 갈래를 고른다. 꺼진 그리기는 모프를 넣기 전과 같은 프로그램을 쓴다.
 /// - 그리기 갈래 비트와 겹치지 않게 높은 자리에 둔다. (갈래가 늘어도 그대로, 원본처럼 32 비트 부호 칸은 쓰지 않는다)
@@ -627,16 +636,18 @@ const TOON_LIGHT_FEATURE_INTENSITY_LIMIT: u32 = 16;
 const TOON_LIGHT_FEATURE_POINT_SPOT: u32 = 32;
 const TOON_LIGHT_FEATURE_POINT_DECAY: u32 = 64;
 const TOON_LIGHT_FEATURE_POINT_RANGE: u32 = 128;
+const TOON_LIGHT_FEATURE_POINT_LIGHTS: u32 = 256;
+const TOON_LIGHT_FEATURE_SPECULAR: u32 = 512;
 /// 점광 갈래 비트 셋. (스포트라이트, 거리 감쇠, 반지름, 원본 TOON_LIGHT_FEATURE_POINT_BITS)
 const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_LIGHT_FEATURE_POINT_DECAY | TOON_LIGHT_FEATURE_POINT_RANGE;
 /// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL)
-const TOON_LIGHT_FEATURE_ALL: u32 = 255;
+const TOON_LIGHT_FEATURE_ALL: u32 = 1023;
 /// 미리 짓기가 한 걸음에 끝내는 프로그램 수. (끝내기의 유니폼 칸 읽기를 프레임에 나눈다, 원본 PREWARM_FINISH_PER_STEP)
 const PREWARM_FINISH_PER_STEP: usize = 3;
 
 //==============================================================================
-/// 빛 묶음의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
-/// - 점광이 하나도 없으면 세 비트를 모두 켠다. (점광 고리가 돌지 않으니 글을 빼도 이득이 없고, 점광 없는 장면의 변형이 점광 비트가 생기기 전과 같다)
+/// 빛 묶음의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광이 있으면 점광 고리 비트를 켜고, 그 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
+/// - 점광이 하나도 없으면 점광 고리 비트를 끄고 세 비트는 모두 켠다. (고리를 통째로 빼니 세 비트는 글을 바꾸지 않는다, 열쇠를 하나로 모은다)
 //==============================================================================
 fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
 	let point_lights = light_set.get_point_lights();
@@ -644,7 +655,7 @@ fn read_point_feature_mask(light_set: &ToonLightSet) -> u32 {
 	if point_light_count == 0 {
 		return TOON_LIGHT_FEATURE_POINT_BITS;
 	}
-	let mut mask = 0;
+	let mut mask = TOON_LIGHT_FEATURE_POINT_LIGHTS;
 	for point_light in point_lights.iter().take(point_light_count) {
 		if point_light.direction.is_some() {
 			mask |= TOON_LIGHT_FEATURE_POINT_SPOT;
@@ -667,6 +678,45 @@ fn is_full_feature_mask(feature_mask: u32, light_feature_mask: u32) -> bool {
 }
 
 //==============================================================================
+/// 점광 세 갈래(스포트라이트, 거리 감쇠, 반지름)를 모두 켠 빛 낱말. (원본 readWidePointFeatureMask, 점광 고리를 켠 낱말만 넓히고, 끈 낱말은 그대로)
+/// - 넓힌 변형은 좁힌 변형과 같은 화면이다. (세 갈래는 빛마다의 값으로 다시 가른다) 좁힌 변형이 아직 없을 때 대신 그린다. (ensure_solid_variant)
+//==============================================================================
+fn read_wide_point_feature_mask(light_feature_mask: u32) -> u32 {
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_LIGHTS == 0 {
+		return light_feature_mask;
+	}
+	light_feature_mask | TOON_LIGHT_FEATURE_POINT_BITS
+}
+
+//==============================================================================
+/// 점광 고리 비트를 뒤집은 빛 낱말. (원본 readPointLightsTwinMask, 미리 짓기가 점광이 나타나거나 사라질 때의 몸을 함께 짓는다, 점광 세 갈래는 모두 켠다)
+/// - 켜는 쪽은 넓힌 변형이라 점광이 나타난 첫 그리기가 그것으로 그린다. 끄는 쪽은 점광이 없는 빛 묶음의 낱말과 같다. (read_point_feature_mask)
+//==============================================================================
+fn read_point_lights_twin_mask(light_feature_mask: u32) -> u32 {
+	(light_feature_mask ^ TOON_LIGHT_FEATURE_POINT_LIGHTS) | TOON_LIGHT_FEATURE_POINT_BITS
+}
+
+//==============================================================================
+/// 미리 지을 변형 목록에 점광 고리 비트를 뒤집은 짝 더하기. (원본 expandPrewarmRequests 의 끝, 같은 열쇠는 한 번만)
+/// - 점광이 처음 나타나거나 모두 사라지는 프레임의 첫 그리기에서 몸을 짓느라 끊기지 않게 한다. (유니티 ShaderVariantCollection 에 추가 빛 키워드를 켠 것과 끈 것을 같이 넣는 꼴)
+//==============================================================================
+fn append_point_lights_twins(program_requests: &mut ToonProgramRequests) {
+	let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested);
+	let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
+	let expanded_count = program_requests.request_list.len();
+	for index in 0..expanded_count {
+		let request = &program_requests.request_list[index];
+		let Some(feature_mask) = request.feature_mask else {
+			continue;
+		};
+		let twin = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: Some(feature_mask), light_feature_mask: read_point_lights_twin_mask(request.light_feature_mask), is_morphed: request.is_morphed, is_shadow_alpha_tested: request.is_shadow_alpha_tested };
+		if key_set.insert(request_key(&twin)) {
+			program_requests.request_list.push(twin);
+		}
+	}
+}
+
+//==============================================================================
 /// 몸 조각 셰이더의 내장 샘플러 하나. (원본 TOON_BUILTIN_SAMPLER_LIST 의 칸)
 //==============================================================================
 struct ToonBuiltinSampler {
@@ -678,24 +728,26 @@ struct ToonBuiltinSampler {
 	light_bit: u32,
 	/// 함께 켜져야 쓰는 그리기 낱말 비트. (없으면 0)
 	required_draw_bit: u32,
+	/// 함께 켜져야 쓰는 빛 낱말 비트. (없으면 0)
+	required_light_bit: u32,
 }
 
-/// 몸 조각 셰이더의 내장 샘플러. (원본 TOON_BUILTIN_SAMPLER_LIST, 갈래가 켜져 있으면 프로그램이 쓴다, required_draw_bit 가 있으면 그 갈래도 켜져야 쓴다, 차례는 알림 글의 차례)
+/// 몸 조각 셰이더의 내장 샘플러. (원본 TOON_BUILTIN_SAMPLER_LIST, 갈래가 켜져 있으면 프로그램이 쓴다, required_draw_bit 나 required_light_bit 가 있으면 그 갈래도 켜져야 쓴다, 차례는 알림 글의 차례)
 /// - 셰이더가 샘플러를 읽는 자리의 갈래 조건과 같아야 한다. (유니폼 한도 시험이 갈래 조합마다 이 셈과 링크한 프로그램의 활성 샘플러 수를 견준다)
 const TOON_BUILTIN_SAMPLER_LIST: [ToonBuiltinSampler; 13] = [
-	ToonBuiltinSampler { name: "rampTexture", draw_bit: 0, light_bit: TOON_LIGHT_FEATURE_RAMP_TEXTURE, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "shadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "localShadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "baseColorTexture", draw_bit: TOON_DRAW_FEATURE_BASE_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "emissiveTexture", draw_bit: TOON_DRAW_FEATURE_EMISSIVE_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "decalTexture", draw_bit: TOON_DRAW_FEATURE_DECAL_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "matcapTexture", draw_bit: TOON_DRAW_FEATURE_MATCAP, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "angelRingTexture", draw_bit: TOON_DRAW_FEATURE_ANGEL_RING, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "normalMapTexture", draw_bit: TOON_DRAW_FEATURE_NORMAL_MAP, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "surfaceMaskTexture", draw_bit: TOON_DRAW_FEATURE_MASK_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "shadeColorTexture", draw_bit: TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "faceShadowTexture", draw_bit: TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE, light_bit: 0, required_draw_bit: 0 },
-	ToonBuiltinSampler { name: "hairShiftTexture", draw_bit: TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE, light_bit: 0, required_draw_bit: TOON_DRAW_FEATURE_HAIR_HIGHLIGHT },
+	ToonBuiltinSampler { name: "rampTexture", draw_bit: 0, light_bit: TOON_LIGHT_FEATURE_RAMP_TEXTURE, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "shadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "localShadowTexture", draw_bit: TOON_DRAW_FEATURE_SHADOW, light_bit: 0, required_draw_bit: 0, required_light_bit: TOON_LIGHT_FEATURE_POINT_LIGHTS },
+	ToonBuiltinSampler { name: "baseColorTexture", draw_bit: TOON_DRAW_FEATURE_BASE_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "emissiveTexture", draw_bit: TOON_DRAW_FEATURE_EMISSIVE_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "decalTexture", draw_bit: TOON_DRAW_FEATURE_DECAL_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "matcapTexture", draw_bit: TOON_DRAW_FEATURE_MATCAP, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "angelRingTexture", draw_bit: TOON_DRAW_FEATURE_ANGEL_RING, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "normalMapTexture", draw_bit: TOON_DRAW_FEATURE_NORMAL_MAP, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "surfaceMaskTexture", draw_bit: TOON_DRAW_FEATURE_MASK_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "shadeColorTexture", draw_bit: TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "faceShadowTexture", draw_bit: TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE, light_bit: 0, required_draw_bit: 0, required_light_bit: 0 },
+	ToonBuiltinSampler { name: "hairShiftTexture", draw_bit: TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE, light_bit: 0, required_draw_bit: TOON_DRAW_FEATURE_HAIR_HIGHLIGHT, required_light_bit: 0 },
 ];
 /// 모서리 어둠 몸 프로그램(TOON_AMBIENT_OCCLUSION)만 쓰는 샘플러. (원본 TOON_AMBIENT_OCCLUSION_SAMPLER_NAME)
 const TOON_AMBIENT_OCCLUSION_SAMPLER_NAME: &str = "ambientOcclusionTexture";
@@ -712,7 +764,7 @@ pub const TOON_MAXIMUM_SOLID_SAMPLERS: usize = 16;
 /// 두 낱말이 켠 내장 샘플러인지. (원본 readBuiltinSamplerCount 와 readBuiltinSamplerNames 의 조건)
 //==============================================================================
 const fn is_builtin_sampler_used(sampler: &ToonBuiltinSampler, feature_mask: u32, light_feature_mask: u32) -> bool {
-	(feature_mask & sampler.draw_bit != 0 || light_feature_mask & sampler.light_bit != 0) && feature_mask & sampler.required_draw_bit == sampler.required_draw_bit
+	(feature_mask & sampler.draw_bit != 0 || light_feature_mask & sampler.light_bit != 0) && feature_mask & sampler.required_draw_bit == sampler.required_draw_bit && light_feature_mask & sampler.required_light_bit == sampler.required_light_bit
 }
 
 //==============================================================================
@@ -1286,7 +1338,7 @@ ToonLighting readLighting(ToonSurface surface) {
 	vec3 viewDirection = surface.viewDirection;
 	float shadow = TOON_USES_SHADOW ? readShadow() : 1.0;
 	float specularNormalization = energyNormalized > 0.5 ? (specularLight.y + 8.0) * RECIPROCAL_PI / 8.0 : 1.0;
-	bool hasSpecular = specularLight.x > 0.0;
+	bool hasSpecular = TOON_USES_SPECULAR;
 	vec3 specularSum = vec3(0.0);
 	vec3 sunLightColor = readLimitedDirectionalColor(sunColor);
 	vec3 toSun = -normalize(sunDirection);
@@ -1322,6 +1374,8 @@ ToonLighting readLighting(ToonSurface surface) {
 	irradiance += readLightColor(readLimitedDirectionalColor(fillColor), lightColorUsage.x) * directOcclusion * readShadeLevelWithRange(readShadeRamp(readToonCoordinate(fillCosine, surface.shadeOffset)), fillCosine, shadeLevelRange);
 	// 물체별 빛 목록. (렌더러가 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트를 pointLightCulledMask 에 켜 넘긴다, 그 빛은 어느 화소에서도 아래의 반지름 밖 건너뛰기에 걸려 기여가 0 이라 통째로 건너뛴다)
 	// - 비트는 그리기마다 같아 모든 화소가 같은 갈래를 돈다. (도함수가 그대로 정해진다, 값을 올리지 않은 프로그램은 0 이라 모든 빛을 돈다)
+	// - 점광이 없는 빛 묶음의 몸은 고리를 통째로 뺀다. (TOON_NO_POINT_LIGHTS, 유니티 URP 의 _ADDITIONAL_LIGHTS 키워드처럼 점광 그림자 샘플러도 빠진다)
+#ifndef TOON_NO_POINT_LIGHTS
 	int pointLightActiveMask = ~pointLightCulledMask & ((1 << pointLightCount) - 1);
 	for (int index = 0; index < 8; ++index) {
 		if (index >= pointLightCount) {
@@ -1379,6 +1433,7 @@ ToonLighting readLighting(ToonSurface surface) {
 			specularSum += readLightColor(pointColor, lightColorUsage.z) * directOcclusion * readToonSpecularWithWidth(blinn, specularEdgeWidth) * level;
 		}
 	}
+#endif
 	lighting.irradiance = irradiance;
 	lighting.specular = hasSpecular ? specularSum * specularColor * specularLight.x * specularNormalization : vec3(0.0);
 	if (TOON_USES_HAIR_HIGHLIGHT) {
@@ -1410,9 +1465,12 @@ ToonLighting readLighting(ToonSurface surface) {
 void main() {
 	ToonSurface surface = readSurface();
 	applySurface(surface);
+	// 알파 시험. (alphaCutoff 를 준 그리기의 몸만 버리기 문을 가진다, 그 밖은 TOON_NO_ALPHA_TEST 로 문이 없어 이른 깊이 시험이 그대로 걸린다, 유니티 URP 의 _ALPHATEST_ON 변형)
+#ifndef TOON_NO_ALPHA_TEST
 	if (alphaCutoff > 0.0 && surface.alpha < alphaCutoff) {
 		discard;
 	}
+#endif
 #ifdef VANILLA_COLOR_SPACE_LINEAR
 	vec3 tintLinear = toLinear(tintColor.rgb);
 	vec3 albedo = tintAmount < 0.0 ? surface.baseColor * tintLinear : mix(surface.baseColor, tintLinear, tintAmount);
@@ -1645,7 +1703,7 @@ pub struct ToonProgramSources {
 /// - `instance_layout`: 사용자 어트리뷰트를 선언할 인스턴스 꼴. (None 이면 없음)
 /// - `is_ambient_occlusion`: 몸 조각 셰이더에 TOON_AMBIENT_OCCLUSION 을 정의해 모서리 어둠 텍스처를 바탕빛에 곱할지. (원본 기본 false)
 /// - `color_space`: 색 공간. (원본 기본은 엔진의 색 공간, Linear 면 소스마다 #define VANILLA_COLOR_SPACE_LINEAR 1 이 들어간다)
-/// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
+/// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange, alphaTest, pointLights, specular 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
 /// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 ///
 /// # 돌려줌
@@ -2712,6 +2770,9 @@ thread_local! {
 	pub(crate) static DISABLE_FEATURE_VARIANTS: Cell<bool> = const { Cell::new(false) };
 	/// 시험이 병렬 컴파일 확장 없이도 맡기는 길로 미리 짓게 할 때.
 	pub(crate) static FORCE_DEFERRED_PREWARM: Cell<bool> = const { Cell::new(false) };
+	/// 시험이 alpha_cutoff 를 주지 않은 몸에도 버리기 문(alphaTest 갈래)을 둔 채 그릴 때.
+	/// - 맥 GL 드라이버는 버리기 문이 없는 몸(이른 깊이 시험)을 프로그램 꼴마다 조금씩 다르게 셈해, 묶음과 낱개, 기본 몸과 변형처럼 프로그램 꼴끼리 화면을 견주는 시험에서 몇 화소가 1 씩 다를 수 있다. 그 시험은 버리기 문을 둔 채 견준다.
+	pub(crate) static KEEP_ALPHA_TEST_BRANCH: Cell<bool> = const { Cell::new(false) };
 	pub(crate) static BUILT_FEATURE_VARIANTS: Cell<u32> = const { Cell::new(0) };
 	/// 시험이 미리 짓기가 GPU 로 명령을 보낸(flush) 횟수를 셀 때.
 	pub(crate) static PREWARM_FLUSH_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -3342,7 +3403,7 @@ pub struct ToonProgramPrewarmOptions<'a, 'q> {
 	pub queue_list: &'a [&'a ToonDrawQueue<'q>],
 	/// 그리기 줄의 모든 그리기에 더 맞춰 볼 빛 묶음. (지금 값의 기능 비트를 쓴다, 원본 lightSetList)
 	pub light_set_list: &'a [&'a ToonLightSet],
-	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange" 중 더 켜질 것의 이름, 뒤 셋은 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, 원본 lightFeatureList)
+	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular" 중 더 켜질 것의 이름, pointSpot, pointDecay, pointRange 는 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, specular 는 하이라이트 세기를 0 보다 크게 할 때, 점광이 나타나거나 사라질 때의 짝(pointLights)은 주지 않아도 늘 짓는다, 원본 lightFeatureList)
 	pub light_feature_list: &'a [&'a [&'a str]],
 }
 
@@ -4413,7 +4474,8 @@ impl ToonRenderer {
 	/// - `color_space`: 색 공간. (렌더러가 짓는 것과 같은 값을 준다)
 	/// - `is_morphed`: 모프 타깃을 넣은 프로그램인지. (feature_mask 에 모프 비트가 있으면 그것도 같은 뜻이다)
 	/// - `feature_mask`: 몸의 그리기 낱말. (None 이면 모든 갈래를 켠 몸, 렌더러가 그리기 꼴로 정하는 기능 비트와 같은 값을 주면 렌더러가 그 그리기에 짓는 몸과 같은 소스다)
-	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다)
+	///   비트 i 는 baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, alphaTest 차례이고, 1073741824 는 모프 타깃이다. (모프 비트가 있으면 is_morphed 와 같다, alphaTest 는 alpha_cutoff 를 준 그리기)
+	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다, 비트 i 는 rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular 차례, pointLights 는 셰이더에 넘기는 점광이 있을 때, specular 는 하이라이트 세기가 0 보다 클 때)
 	/// - `is_shadow_alpha_tested`: alpha_cutoff 를 준 그리기가 그림자를 드리우는지. (true 면 넷째로 알파 시험 그림자 깊이 소스를 붙인다)
 	///
 	/// # 돌려줌
@@ -4822,6 +4884,10 @@ impl ToonRenderer {
 		if DISABLE_FEATURE_VARIANTS.with(|flag| flag.get()) {
 			return TOON_DRAW_FEATURE_ALL | morph_mask;
 		}
+		#[cfg(test)]
+		let is_alpha_tested = options.alpha_cutoff > 0.0 || KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.get());
+		#[cfg(not(test))]
+		let is_alpha_tested = options.alpha_cutoff > 0.0;
 		(if options.base_color_texture.is_some() { TOON_DRAW_FEATURE_BASE_TEXTURE } else { 0 })
 			| (if options.emissive_texture.is_some() { TOON_DRAW_FEATURE_EMISSIVE_TEXTURE } else { 0 })
 			| (if options.decal_texture.is_some() { TOON_DRAW_FEATURE_DECAL_TEXTURE } else { 0 })
@@ -4835,6 +4901,7 @@ impl ToonRenderer {
 			| (if options.face_shadow_texture.is_some() { TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE } else { 0 })
 			| (if is_hair_highlight_given(options) { TOON_DRAW_FEATURE_HAIR_HIGHLIGHT } else { 0 })
 			| (if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
+			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 })
 			| morph_mask
 	}
 
@@ -4858,7 +4925,8 @@ impl ToonRenderer {
 			| (if light_set.get_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_RIM } else { 0 })
 			| (if light_set.get_shade_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_SHADE_RIM } else { 0 })
 			| (if light_set.is_light_intensity_limited() { TOON_LIGHT_FEATURE_INTENSITY_LIMIT } else { 0 })
-			| read_point_feature_mask(light_set);
+			| read_point_feature_mask(light_set)
+			| (if light_set.get_specular().strength > 0.0 { TOON_LIGHT_FEATURE_SPECULAR } else { 0 });
 		self.feature_light_cache.set((light_set.get_id(), light_set.get_version(), light_mask));
 		light_mask
 	}
@@ -4894,6 +4962,10 @@ impl ToonRenderer {
 		if self.solid_variant_table.contains_key(&key) {
 			return;
 		}
+		// 점광 세 갈래를 좁힌 변형이 없고 넓힌 변형이 지어져 있으면 그것으로 그린다. (미리 짓기가 점광이 나타날 때를 위해 지은 것, 화면이 같다, read_variant 가 고른다)
+		if !self.pending_build_table.borrow().contains_key(&PendingKey::Variant(key)) && self.read_wide_point_variant_key(key).is_some() {
+			return;
+		}
 		// 모든 갈래를 켠 몸이 샘플러 한도를 넘어 없으면 기다릴 몸이 없다. (변형을 그 자리에서 끝내 쓴다)
 		let is_fallback_ready = self.is_solid_fallback_ready(key);
 		if self.is_async_program_build && is_fallback_ready && !ToonRenderer::is_capture_mode() && ToonRenderer::is_async_build_available(gl) {
@@ -4923,6 +4995,26 @@ impl ToonRenderer {
 		};
 		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
 		self.finish_solid_variant(gl, key, &name, started);
+	}
+
+	//==============================================================================
+	/// 지어진 넓힌 점광 변형의 열쇠. (원본 readSolidVariant 의 넓힌 변형 고르기, 열쇠는 solid_variant_table 의 것)
+	/// - 빛 낱말이 점광 고리를 켜고 세 갈래 가운데 하나라도 끈 것이고, 세 갈래를 모두 켠 변형이 지어져 있으면(짓다 실패한 것 빼고) 그 열쇠다. 아니면 None.
+	//==============================================================================
+	fn read_wide_point_variant_key(&self, key: (u32, u32, bool, u32, u32)) -> Option<(u32, u32, bool, u32, u32)> {
+		let wide_light_feature_mask = read_wide_point_feature_mask(key.4);
+		if wide_light_feature_mask == key.4 {
+			return None;
+		}
+		let wide_key = (key.0, key.1, key.2, key.3, wide_light_feature_mask);
+		match self.solid_variant_table.get(&wide_key) {
+			Some(Some(_)) => {
+				Some(wide_key)
+			}
+			_ => {
+				None
+			}
+		}
 	}
 
 	//==============================================================================
@@ -5184,6 +5276,7 @@ impl ToonRenderer {
 	/// - 그리기 줄이 쓰는 인스턴스 꼴이 생기면 그 꼴의 변형도 같은 열쇠로 짓는다. (ToonProgramRequest 의 instance_layout)
 	/// - 모프 타깃이 있는 모형은 지금 가중치와 상관없이 모프를 넣은 것과 뺀 것을 둘 다 짓는다. (몸, 깊이 먼저 그리기, 바깥선 껍데기, 그림자 깊이, 몸 없이 껍데기나 그림자만, 선의 판에 그려지면 그 선의 판 주인의 모프 선의 판까지)
 	///   모프 선의 판은 선의 판 주인(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)이 든다. 맡기는 길에서는 컴파일을 맡겨 두고 처음 모프 그리기가 끝내 쓴다. (원본은 미리 짓기 걸음이 끝낸다, 러스트 미리 짓기는 선의 판 주인을 빌려 두지 않는다)
+	/// - 몸마다 점광 고리 비트를 뒤집은 짝도 짓는다. (점광이 처음 나타나거나 모두 사라지는 프레임에 몸을 짓느라 끊기지 않게, 켜는 쪽은 점광 세 갈래를 모두 켠 넓은 변형이라 어떤 점광이 나타나도 그것으로 그린다)
 	///
 	/// # 인자
 	/// - `gl`: 렌더러를 지은 GL 컨텍스트.
@@ -5212,7 +5305,8 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue) -> ToonProgramPrewarm {
-		let request_list = queue.read_program_requests(self);
+		let mut request_list = queue.read_program_requests(self);
+		append_point_lights_twins(&mut request_list);
 		let has_morph_line_source = request_list.has_morph_line_source;
 		self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
 			if has_morph_line_source {
@@ -5224,7 +5318,8 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 그리기 줄에 담긴 것에 게임이 장면 중간에 쓸 조합까지 더해 미리 짓기. (원본 prewarmDrawQueue(queue, options), 유니티 ShaderVariantCollection 처럼 조합 목록을 준다)
 	/// - 줄이 담은 변형에 options 의 빛 기능 조합, 빛 묶음, 다른 줄이 읽은 변형을 더해 지금 담기지 않은 것까지 같은 열쇠로 짓는다. 그 밖은 prewarm_draw_queue 와 같다.
-	/// - 빛 기능 이름이 rampTexture, shadeStops, rim, shadeRim, intensityLimit 가 아니면 아무것도 짓지 않고 Err 로 돌려준다. (원본은 던진다)
+	/// - 빛 기능 이름이 TOON_LIGHT_FEATURE_LIST(rampTexture 에서 specular 까지) 가운데 하나가 아니면 아무것도 짓지 않고 Err 로 돌려준다. (원본은 던진다)
+	/// - 몸마다 점광 고리 비트를 뒤집은 짝도 짓는다. (점광이 처음 나타나거나 모두 사라지는 프레임이 끊기지 않게, prewarm_draw_queue 도 같다)
 	///
 	/// # 인자
 	/// - `gl`: 렌더러를 지은 GL 컨텍스트.
@@ -5280,7 +5375,7 @@ impl ToonRenderer {
 			let mut light_mask = 0;
 			for name in name_list.iter() {
 				let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|feature_name| feature_name == name) else {
-					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange)", name));
+					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)", name));
 				};
 				light_mask |= 1 << index;
 			}
@@ -5322,6 +5417,7 @@ impl ToonRenderer {
 				}
 			}
 		}
+		append_point_lights_twins(&mut program_requests);
 		Ok(program_requests)
 	}
 
@@ -5398,7 +5494,14 @@ impl ToonRenderer {
 			let is_ambient_occlusion_variant = is_ambient_occlusion && sampler_count < TOON_MAXIMUM_SOLID_SAMPLERS;
 			let key = (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0));
 			let variant_key = (key.0, key.1, is_ambient_occlusion_variant, feature_mask, light_feature_mask);
-			if self.solid_variant_table.contains_key(&variant_key) || self.pending_build_table.borrow().contains_key(&PendingKey::Variant(variant_key)) {
+			if self.solid_variant_table.contains_key(&variant_key) {
+				continue;
+			}
+			// 앞선 미리 짓기가 맡겨 두고 끝내지 않은 것은 이 미리 짓기가 끝낸다. (점광 고리 짝처럼 그리기가 바로 쓰지 않는 변형이 맡긴 채 남지 않게)
+			if self.pending_build_table.borrow().contains_key(&PendingKey::Variant(variant_key)) {
+				if !unit_list.contains(&PendingKey::Variant(variant_key)) {
+					unit_list.push(PendingKey::Variant(variant_key));
+				}
 				continue;
 			}
 			if let Ok(program) = ToonRenderer::start_solid_program(gl, request.material, request.instance_layout, is_ambient_occlusion_variant, self.color_space, &ToonRenderer::read_disabled_features(feature_mask, light_feature_mask), feature_mask & TOON_DRAW_FEATURE_MORPH != 0, true) {
@@ -8256,14 +8359,25 @@ impl ToonRenderer {
 		if point_light_culled_mask != 0 {
 			self.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
 		}
-		// 변형 표에서 변형 열쇠의 프로그램을 찾고, 없거나 지어지지 않았으면 바탕 프로그램을 돌려준다.
+		// 변형 표에서 변형 열쇠의 프로그램을 찾고, 그 열쇠가 없으면 점광 세 갈래를 넓힌 변형을, 그것도 없거나 지어지지 않았으면 바탕 프로그램을 돌려준다. (ensure_solid_variant 가 넓힌 변형을 고르고 돌아간 그리기)
 		fn read_variant<'a>(variant_table: &'a HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>, variant_key: (u32, u32, bool, u32, u32), base_entry: Option<&'a ToonProgramEntry>) -> Option<&'a ToonProgramEntry> {
 			match variant_table.get(&variant_key) {
 				Some(Some(entry)) => {
 					Some(entry)
 				}
-				_ => {
+				Some(None) => {
 					base_entry
+				}
+				None => {
+					let wide_key = (variant_key.0, variant_key.1, variant_key.2, variant_key.3, read_wide_point_feature_mask(variant_key.4));
+					match variant_table.get(&wide_key) {
+						Some(Some(entry)) if wide_key != variant_key => {
+							Some(entry)
+						}
+						_ => {
+							base_entry
+						}
+					}
 				}
 			}
 		}
