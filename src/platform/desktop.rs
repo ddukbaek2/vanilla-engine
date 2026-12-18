@@ -1833,6 +1833,8 @@ impl DesktopApplication {
 			self.virtual_keyboard_inset = virtual_keyboard_inset;
 			self.engine_runner.engine.is_resize_requested.set(true);
 		}
+		// 뷰 매니저가 따르는 품질 항목(렌더 배율 상한)을 건다. (원본 Engine.updateEngine 의 followQualitySettings, 바뀜 차례 번호가 달라졌을 때만)
+		self.engine_runner.engine.follow_view_manager_quality_settings();
 		// 렌더 배율 상한을 바꿨으면 프레임 머리에서 창 크기 바뀜과 같은 길로 맞춘다. (원본 Engine 의 isViewRectPending, 그리는 중에 바꾸면 그 프레임이 까맣다)
 		if self.engine_runner.engine.get_view_manager().is_view_rect_pending() || self.engine_runner.engine.is_resize_requested.get() {
 			self.engine_runner.engine.is_resize_requested.set(false);

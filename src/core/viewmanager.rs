@@ -23,6 +23,7 @@
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::graphic::Graphic;
+use crate::core::qualitysettings::{QualityItem, QualitySettings};
 use crate::platform;
 
 //==============================================================================
@@ -200,6 +201,10 @@ pub struct ViewManager {
 	view_size: Vector2,
 	/// 렌더에 쓸 배율 상한. (0 이면 제한 없음)
 	max_render_pixel_ratio: f64,
+	/// 렌더 배율 상한이 품질 항목 MaxRenderPixelRatio 를 따르는지. (처음 따름, set_max_render_pixel_ratio 를 부르면 끈다)
+	is_max_render_pixel_ratio_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
+	applied_quality_change_serial: Option<u64>,
 	/// 다음 프레임 머리에 뷰 영역을 다시 셈할지. (렌더 배율 상한을 바꿨을 때, calculate_view_rect 가 내린다)
 	is_view_rect_pending: bool,
 	/// 세이프 에어리어 강제값. (CSS 픽셀, 위 / 오른쪽 / 아래 / 왼쪽)
@@ -231,6 +236,8 @@ impl ViewManager {
 			view_native_rect: Rect::zero(),
 			view_size: Vector2::zero(),
 			max_render_pixel_ratio: 0.0,
+			is_max_render_pixel_ratio_quality_following: true,
+			applied_quality_change_serial: None,
 			is_view_rect_pending: false,
 			safe_area_override: None,
 			ignored_safe_area_sides: Vec::new(),
@@ -530,17 +537,87 @@ impl ViewManager {
 	/// - 캔버스 크기는 다음 프레임 머리에서 창 크기 바뀜과 같은 길(Engine::resize)로 맞춘다. (씬도 화면 영역이 바뀐 것을 받는다)
 	///   프레임 가운데(tick, draw)에서 캔버스 크기를 바꾸면 그리기 버퍼가 비워지는데 그 프레임은 앞서 맞춘 뷰포트로 그려 한 프레임이 까맣다.
 	/// - 웹은 캔버스 드로잉 버퍼를 줄이고, 데스크탑은 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (desktop/renderscaler.rs)
+	/// - 부르면 품질 항목 MaxRenderPixelRatio 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `max_render_pixel_ratio`: 렌더 배율 상한. (0 이면 제한 없음, 음수는 0 으로 둔다)
 	//==============================================================================
 	pub fn set_max_render_pixel_ratio(&mut self, max_render_pixel_ratio: f64) {
+		self.is_max_render_pixel_ratio_quality_following = false;
+		self.apply_max_render_pixel_ratio(max_render_pixel_ratio);
+	}
+
+	//==============================================================================
+	/// 렌더 배율 상한 걸기. (따름을 건드리지 않는다, set_max_render_pixel_ratio 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_max_render_pixel_ratio(&mut self, max_render_pixel_ratio: f64) {
 		let next_max_render_pixel_ratio = max_render_pixel_ratio.max(0.0);
 		if next_max_render_pixel_ratio == self.max_render_pixel_ratio {
 			return;
 		}
 		self.max_render_pixel_ratio = next_max_render_pixel_ratio;
 		self.is_view_rect_pending = true;
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 뷰 매니저가 따르는 항목은 MaxRenderPixelRatio 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::MaxRenderPixelRatio)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 렌더 배율 상한을 게임이 정했다가 다시 품질 단계에 맡기기
+	/// ```rust
+	/// use vanilla::{QualityItem, ViewManager, ViewScaleMode, Vector2};
+	///
+	/// let mut view_manager = ViewManager::new(Vector2::create(1280.0, 720.0), ViewScaleMode::ReferenceResolution);
+	/// view_manager.set_max_render_pixel_ratio(1.0);
+	/// assert!(!view_manager.is_quality_following(QualityItem::MaxRenderPixelRatio));
+	/// view_manager.set_quality_following(QualityItem::MaxRenderPixelRatio, true);
+	/// assert!(view_manager.is_quality_following(QualityItem::MaxRenderPixelRatio));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::MaxRenderPixelRatio {
+			return;
+		}
+		self.is_max_render_pixel_ratio_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial = None;
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (뷰 매니저가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::MaxRenderPixelRatio {
+			return false;
+		}
+		self.is_max_render_pixel_ratio_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 플랫폼이 프레임 머리의 뷰 영역 다시 셈 앞에 부른다, 바뀜 차례 번호가 달라졌을 때만 따르는 항목을 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self, quality_settings: &QualitySettings) {
+		let change_serial = quality_settings.get_change_serial();
+		if self.applied_quality_change_serial == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial = Some(change_serial);
+		if self.is_max_render_pixel_ratio_quality_following {
+			self.apply_max_render_pixel_ratio(quality_settings.read_values().max_render_pixel_ratio);
+		}
 	}
 
 	//==============================================================================
@@ -958,5 +1035,32 @@ mod tests {
 		reduced_view_manager.calculate_view_rect(640, 360, 1.0);
 		assert_eq!(reduced_view_manager.get_canvas_native_size(), Vector2::create(640.0, 360.0));
 		assert_eq!(reduced_view_manager.convert_client_to_view(320.0, 180.0), Vector2::create(640.0, 360.0));
+	}
+
+	//==============================================================================
+	/// 렌더 배율 상한의 품질 따름. (낮음 단계 2 를 따르고, 게임이 정하면 따르지 않고, 다시 따르면 항목 값, 원본 qualitysettingschrome 시험과 같은 차례)
+	//==============================================================================
+	#[test]
+	fn max_render_pixel_ratio_follows_quality_settings() {
+		use crate::core::qualitysettings::{QualityLevel, QualityValue};
+		let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		let mut view_manager = create_view_manager(1280, 720, ViewScaleMode::ReferenceResolution);
+		view_manager.follow_quality_settings(&quality_settings);
+		assert_eq!(view_manager.get_max_render_pixel_ratio(), 0.0);
+		assert!(!view_manager.is_view_rect_pending());
+		quality_settings.set_level(QualityLevel::Low);
+		view_manager.follow_quality_settings(&quality_settings);
+		assert_eq!(view_manager.get_max_render_pixel_ratio(), 2.0);
+		assert!(view_manager.is_view_rect_pending());
+		assert!(view_manager.is_quality_following(QualityItem::MaxRenderPixelRatio));
+		view_manager.set_max_render_pixel_ratio(1.5);
+		quality_settings.set_value(QualityValue::MaxRenderPixelRatio(3.0));
+		view_manager.follow_quality_settings(&quality_settings);
+		assert_eq!(view_manager.get_max_render_pixel_ratio(), 1.5);
+		assert!(!view_manager.is_quality_following(QualityItem::MaxRenderPixelRatio));
+		view_manager.set_quality_following(QualityItem::MaxRenderPixelRatio, true);
+		view_manager.follow_quality_settings(&quality_settings);
+		assert_eq!(view_manager.get_max_render_pixel_ratio(), 3.0);
+		assert!(!view_manager.is_quality_following(QualityItem::RenderScale));
 	}
 }

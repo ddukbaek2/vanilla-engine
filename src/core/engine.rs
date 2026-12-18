@@ -1819,6 +1819,14 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 뷰 매니저가 따르는 품질 항목 걸기. (원본 Engine.updateEngine 의 viewManager.followQualitySettings, 플랫폼이 프레임 머리의 뷰 영역 다시 셈 앞에 부른다)
+	//==============================================================================
+	pub(crate) fn follow_view_manager_quality_settings(&self) {
+		let quality_settings = self.get_quality_settings();
+		self.get_view_manager_mut().follow_quality_settings(&quality_settings);
+	}
+
+	//==============================================================================
 	/// 바뀐 화면 MSAA 표본 수를 그래픽에 걸기. (원본 Engine.updateEngine, 품질 설정 바뀜 차례 번호가 달라졌을 때만)
 	//==============================================================================
 	fn apply_quality_changes_to_graphic(&self) {
@@ -3847,6 +3855,16 @@ impl EngineRunner {
 /// - 변환을 장치 픽셀 단위 기본으로 되돌리고 1.4 배로 그린다. 배경 판(검정 60%, 둥근 모서리 12)은 앞 프레임에 쌓은 글 영역으로 그린다.
 /// - 글꼴은 "16px DOSGothic"(없으면 시스템 글꼴), 왼쪽 위 기준, 흰색. 빈 글 줄은 그리지 않고 자리만 16 내린다.
 //==============================================================================
+//==============================================================================
+/// 전역 엔진의 품질 설정 바뀜 차례 번호와 지금 값 읽기. (품질 항목을 따르는 엔진 객체가 그리기 입구에서 쓴다)
+/// - 엔진이 없거나 품질 설정을 빌려 쓰는 중이면 None. (그 객체는 따르지 않고 지금 값을 쓴다)
+//==============================================================================
+pub(crate) fn read_global_quality_snapshot() -> Option<(u64, crate::core::qualitysettings::QualityValues)> {
+	let engine = crate::core::globalengine::get_global_engine().ok()?;
+	let quality_settings = engine.quality_settings.try_borrow().ok()?;
+	Some((quality_settings.get_change_serial(), quality_settings.read_values()))
+}
+
 fn draw_statistics(engine: &Engine, graphic: &mut Graphic) {
 	let mut text_position = Vector2::create(16.0, 16.0);
 	let mut next_statistics_text_rect = engine.statistics_text_rect.get();

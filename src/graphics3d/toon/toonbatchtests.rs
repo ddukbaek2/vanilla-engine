@@ -1110,3 +1110,57 @@ fn program_source_variants_match_renderer_built_sources() {
 	}
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
+
+//==============================================================================
+/// 품질 따름. (원본 tests/core/qualitysettingschrome.test.mjs 의 따름 검사와 같은 차례)
+/// 낮음 단계 값(툰 뷰 0.8, 바깥선 0.5, 파티클 0.5, 피부 그림자 4)을 따르고, 게임이 정하면 그 값을 지키고, 다시 따르면 단계 값으로 돌아간다.
+//==============================================================================
+#[test]
+fn quality_following_objects_follow_engine_quality_settings() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::{QualityItem, QualityLevel};
+	use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
+	use crate::graphics3d::toon::toonvfx::ToonVfx;
+	use crate::graphics3d::toon::toonview3d::ToonView3D;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let engine = Engine::new(EngineConfiguration::new());
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	let mut view = ToonView3D::new();
+	let mut outline = ToonScreenOutline::new(gl).expect("화면 바깥선");
+	let mut vfx = ToonVfx::new(gl, 64).expect("툰 파티클");
+	let mut skin_renderer = HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.8, 0.5, 0.5, 4));
+	view.set_render_scale(0.6);
+	outline.set_resolution_scale(0.75);
+	vfx.set_count_ratio(0.25);
+	skin_renderer.set_shadow_sample_count(20);
+	engine.get_quality_settings_mut().set_level(QualityLevel::Ultra);
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.6, 0.75, 0.25, 20));
+	assert!(!view.is_quality_following(QualityItem::RenderScale));
+	assert!(!outline.is_quality_following(QualityItem::OutlineResolutionScale));
+	assert!(!vfx.is_quality_following(QualityItem::ParticleCountRatio));
+	assert!(!skin_renderer.is_quality_following(QualityItem::SkinShadowSampleCount));
+	view.set_quality_following(QualityItem::RenderScale, true);
+	outline.set_quality_following(QualityItem::OutlineResolutionScale, true);
+	vfx.set_quality_following(QualityItem::ParticleCountRatio, true);
+	skin_renderer.set_quality_following(QualityItem::SkinShadowSampleCount, true);
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.8, 0.5, 0.5, 4));
+	assert!(!outline.is_quality_following(QualityItem::RenderScale));
+}

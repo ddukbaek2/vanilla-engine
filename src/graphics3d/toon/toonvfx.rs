@@ -33,6 +33,8 @@ use crate::base::vector2::Vector2;
 use crate::misc::shaker::{Shaker, ShakerOptions};
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
+use crate::core::qualitysettings::QualityItem;
+use std::cell::Cell;
 use crate::graphics3d::toon::meshbuilder::read_color_values;
 
 /// 아틀라스. (픽셀, 왼쪽 반은 연기 플립북 4 x 4 칸, 오른쪽 반은 128 픽셀 칸 열여섯)
@@ -1199,6 +1201,10 @@ pub struct ToonVfx {
 	particle_live_until: f64,
 	/// 내는 파티클 수에 곱하는 몫.
 	count_ratio: f64,
+	/// 몫이 품질 항목 ParticleCountRatio 를 따르는지. (처음 따름, set_count_ratio 를 부르면 끈다)
+	is_count_ratio_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음에 낼 때 다시 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 	/// 불덩이 구.
 	sphere_mesh: IndexedMesh,
 	/// 충격파 띠.
@@ -1683,6 +1689,8 @@ impl ToonVfx {
 				is_particle_dirty: false,
 				particle_live_until: 0.0,
 				count_ratio: 1.0,
+				is_count_ratio_quality_following: true,
+				applied_quality_change_serial: Cell::new(None),
 				sphere_mesh,
 				band_mesh,
 				lathe_mesh,
@@ -1859,12 +1867,87 @@ impl ToonVfx {
 
 	//==============================================================================
 	/// 내는 파티클 수의 몫 설정. (폰이나 가벼운 길에서 수만 줄임, 0 ~ 1, 내면 적어도 하나)
+	/// - 부르면 품질 항목 ParticleCountRatio 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `count_ratio`: 내는 파티클 수에 곱하는 몫. (0 ~ 1)
 	//==============================================================================
 	pub fn set_count_ratio(&mut self, count_ratio: f64) {
+		self.is_count_ratio_quality_following = false;
+		self.apply_count_ratio(count_ratio);
+	}
+
+	//==============================================================================
+	/// 내는 파티클 수의 몫 걸기. (따름을 건드리지 않는다, set_count_ratio 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_count_ratio(&mut self, count_ratio: f64) {
 		self.count_ratio = count_ratio.clamp(0.0, 1.0);
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 툰 파티클가 따르는 항목은 ParticleCountRatio 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 프레임 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::ParticleCountRatio)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 파티클 수 몫을 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ToonVfx};
+	///
+	/// fn follow_particle_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut vfx = ToonVfx::new(gl, 4096)?;
+	/// 	vfx.set_count_ratio(0.5);
+	/// 	vfx.set_quality_following(QualityItem::ParticleCountRatio, true);
+	/// 	assert!(vfx.is_quality_following(QualityItem::ParticleCountRatio));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::ParticleCountRatio {
+			return;
+		}
+		self.is_count_ratio_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (툰 파티클가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::ParticleCountRatio {
+			return false;
+		}
+		self.is_count_ratio_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 프레임 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self) {
+		if !self.is_count_ratio_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		self.apply_count_ratio(quality_values.particle_count_ratio);
 	}
 
 	//==============================================================================
@@ -2106,6 +2189,7 @@ impl ToonVfx {
 		if !self.register_event_key(options.key) {
 			return;
 		}
+		self.follow_quality_settings();
 		let count = self.read_count(options.count);
 		let [x, y, z] = options.position;
 		let floor = match options.floor {

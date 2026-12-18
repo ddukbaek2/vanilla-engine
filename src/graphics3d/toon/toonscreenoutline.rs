@@ -63,6 +63,7 @@ use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, read_matrix_determinant, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
+use crate::core::qualitysettings::QualityItem;
 
 /// 선 번호의 상한. (선의 판에 14 비트로 쓴다, 0 은 빈 곳)
 pub const TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID: u32 = 16383;
@@ -340,6 +341,10 @@ pub struct ToonScreenOutline {
 	crease_width: f64,
 	crease_opacity: f64,
 	resolution_scale: f64,
+	/// 선의 판 몫이 품질 항목 OutlineResolutionScale 을 따르는지. (처음 따름, set_resolution_scale 을 부르면 끈다)
+	is_resolution_scale_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 begin_line_ids 에서 다시 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 	is_hdr_output: bool,
 	frame: Option<LineFrame>,
 	saved_state: Option<SavedState>,
@@ -589,6 +594,8 @@ impl ToonScreenOutline {
 			crease_width: 1.0,
 			crease_opacity: 1.0,
 			resolution_scale: 1.0,
+			is_resolution_scale_quality_following: true,
+			applied_quality_change_serial: Cell::new(None),
 			is_hdr_output: false,
 			frame: None,
 			saved_state: None,
@@ -851,12 +858,97 @@ impl ToonScreenOutline {
 	///   굵은 선은 선의 판 해상도에서 점프 플러딩을 하고 섞을 때 거리를 그리는 영역 픽셀로 곱해 잰다. 어느 길이든 선 굵기는 그리는 영역 픽셀(set_width)이고 선 자리는 몫이 작을수록 가장자리가 부드러워진다.
 	/// - get_line_target() 의 line_texture, depth_texture 해상도는 그리는 영역 x 몫이다. (굵기 0 이면 선의 판만 그리는 동작은 그대로, 해상도만 그리는 영역과 다를 수 있다)
 	/// - CSS 화소당 1.5 화소로 맞추려면 몫 = 1.5 / (그리는 버퍼 화소 / CSS 화소) 로 준다.
+	/// - 부르면 품질 항목 OutlineResolutionScale 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `resolution_scale`: 0.25 ~ 1. (1 이면 그리는 영역 해상도 그대로)
 	//==============================================================================
 	pub fn set_resolution_scale(&mut self, resolution_scale: f64) {
+		self.is_resolution_scale_quality_following = false;
+		self.apply_resolution_scale(resolution_scale);
+	}
+
+	//==============================================================================
+	/// 선의 판 해상도 몫 걸기. (따름을 건드리지 않는다, set_resolution_scale 과 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_resolution_scale(&mut self, resolution_scale: f64) {
 		self.resolution_scale = resolution_scale.clamp(0.25, 1.0);
+	}
+
+	//==============================================================================
+	/// 선의 판 해상도 몫 반환. (원본 getResolutionScale)
+	///
+	/// # 돌려줌
+	/// 0.25 ~ 1. (1 이면 그리는 영역 해상도 그대로)
+	//==============================================================================
+	pub fn get_resolution_scale(&self) -> f64 {
+		self.resolution_scale
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 화면 바깥선가 따르는 항목은 OutlineResolutionScale 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 프레임 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::OutlineResolutionScale)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 선의 판 몫을 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{QualityItem, ToonScreenOutline};
+	///
+	/// fn follow_outline_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut outline = ToonScreenOutline::new(gl)?;
+	/// 	outline.set_resolution_scale(0.5);
+	/// 	outline.set_quality_following(QualityItem::OutlineResolutionScale, true);
+	/// 	assert!(outline.is_quality_following(QualityItem::OutlineResolutionScale));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::OutlineResolutionScale {
+			return;
+		}
+		self.is_resolution_scale_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (화면 바깥선가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::OutlineResolutionScale {
+			return false;
+		}
+		self.is_resolution_scale_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 프레임 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self) {
+		if !self.is_resolution_scale_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		self.apply_resolution_scale(quality_values.outline_resolution_scale);
 	}
 
 	//==============================================================================
@@ -931,6 +1023,7 @@ impl ToonScreenOutline {
 	/// 선의 판을 짓지 못했으면 false. (그때 draw_mesh 는 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn begin_line_ids(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> bool {
+		self.follow_quality_settings();
 		let mut viewport = [0i32; 4];
 		unsafe {
 			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);

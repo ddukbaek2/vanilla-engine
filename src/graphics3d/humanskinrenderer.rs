@@ -27,6 +27,8 @@ use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
 use crate::core::gluniform::GlUniformF64;
+use crate::core::qualitysettings::QualityItem;
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -791,7 +793,12 @@ pub struct HumanSkinRenderer {
 	shadow_strength: f64,
 	shadow_texel_size: f64,
 	shadow_softness: f64,
-	shadow_sample_count: i32,
+	/// 그림자 표본 수. (품질 따름이 &self 인 그리기 입구에서 바꾸므로 Cell)
+	shadow_sample_count: Cell<i32>,
+	/// 그림자 표본 수가 품질 항목 SkinShadowSampleCount 를 따르는지. (처음 따름, set_shadow_sample_count 를 부르면 끈다)
+	is_shadow_sample_count_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 그리기에서 다시 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 	hair_sway: [f64; 3],
 	use_hair_fringe: bool,
 	light_directions: [f32; 9],
@@ -848,7 +855,9 @@ impl HumanSkinRenderer {
 			shadow_strength: 0.0,
 			shadow_texel_size: 1.0 / 2048.0,
 			shadow_softness: 2.5,
-			shadow_sample_count: 12,
+			shadow_sample_count: Cell::new(12),
+			is_shadow_sample_count_quality_following: true,
+			applied_quality_change_serial: Cell::new(None),
 			hair_sway: [0.0, 0.0, 1.5],
 			use_hair_fringe: true,
 			light_directions: [0.0; 9],
@@ -956,6 +965,7 @@ impl HumanSkinRenderer {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub fn draw_pass(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, pass_mode: i32) {
+		self.follow_quality_settings();
 		skinned_model.upload_pending_morph_targets(gl);
 		let shader_program = self.skinned_model_renderer.get_shader_program();
 		let shader_program = &*shader_program;
@@ -1186,7 +1196,7 @@ impl HumanSkinRenderer {
 		unsafe {
 			gl.uniform_1_i32(shadow_map_texture_location.as_ref(), TEXTURE_UNIT_SHADOWMAP as i32);
 			gl.uniform_1_f64(shadow_softness_location.as_ref(), self.shadow_softness);
-			gl.uniform_1_i32(shadow_sample_count_location.as_ref(), self.shadow_sample_count);
+			gl.uniform_1_i32(shadow_sample_count_location.as_ref(), self.shadow_sample_count.get());
 		}
 		match (self.shadow_map_texture, &self.light_view_projection_elements) {
 			(Some(shadow_map_texture), Some(light_view_projection_elements)) => {
@@ -1250,12 +1260,97 @@ impl HumanSkinRenderer {
 
 	//==============================================================================
 	/// 그림자 표본 수 설정. (1 ~ 24, 많을수록 부드럽고 느리다)
+	/// - 부르면 품질 항목 SkinShadowSampleCount 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `shadow_sample_count`: 표본 수. (1 ~ 24 로 자른다, 기본 12)
 	//==============================================================================
 	pub fn set_shadow_sample_count(&mut self, shadow_sample_count: i32) {
-		self.shadow_sample_count = shadow_sample_count.clamp(1, SHADOW_SAMPLE_COUNT);
+		self.is_shadow_sample_count_quality_following = false;
+		self.apply_shadow_sample_count(shadow_sample_count);
+	}
+
+	//==============================================================================
+	/// 그림자 표본 수 걸기. (따름을 건드리지 않는다, set_shadow_sample_count 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_shadow_sample_count(&self, shadow_sample_count: i32) {
+		self.shadow_sample_count.set(shadow_sample_count.clamp(1, SHADOW_SAMPLE_COUNT));
+	}
+
+	//==============================================================================
+	/// 그림자 표본 수 반환. (원본 getShadowSampleCount)
+	///
+	/// # 돌려줌
+	/// 표본 수. (1 ~ 24)
+	//==============================================================================
+	pub fn get_shadow_sample_count(&self) -> i32 {
+		self.shadow_sample_count.get()
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 사람 피부 렌더러가 따르는 항목은 SkinShadowSampleCount 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 프레임 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::SkinShadowSampleCount)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 그림자 표본 수를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{HumanSkinRenderer, QualityItem};
+	///
+	/// fn follow_skin_shadow_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = HumanSkinRenderer::new(gl)?;
+	/// 	renderer.set_shadow_sample_count(4);
+	/// 	renderer.set_quality_following(QualityItem::SkinShadowSampleCount, true);
+	/// 	assert!(renderer.is_quality_following(QualityItem::SkinShadowSampleCount));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::SkinShadowSampleCount {
+			return;
+		}
+		self.is_shadow_sample_count_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (사람 피부 렌더러가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::SkinShadowSampleCount {
+			return false;
+		}
+		self.is_shadow_sample_count_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 프레임 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self) {
+		if !self.is_shadow_sample_count_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		self.apply_shadow_sample_count(quality_values.skin_shadow_sample_count);
 	}
 
 	//==============================================================================
