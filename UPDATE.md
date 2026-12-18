@@ -15,6 +15,7 @@
 - ToonRenderer::create_texture_async(gl, bytes, options) 가 ToonTextureFuture 를 돌려준다(엔진 작업에서 await). 주 스레드 밖에서 풀고, with_upload_bytes_per_frame(기본 4 MiB)을 넘는 그림은 줄 띠로 나눠 프레임마다 올린다(밉맵은 끝에 한 번). 애셋 경로나 주소는 create_texture_async_from_path(engine, gl, 경로, options) 로 준다(데스크탑은 애셋 폴더에서 읽고, 웹은 asset_base_url 기준으로 받는다, 원본 createTextureAsync 에 주소를 준 것과 같다). 데스크탑은 AVIF 와 SVG 를 풀지 못해 실패로 끝난다.
 - LodGroup, LodLevel: 거리에 따라 모형을 바꾸고 멀면 끈다(원본과 같은 셈, 유니티 LODGroup 꼴). 단계는 LodLevel { screen_relative_height, nodes }, update(camera) 는 고르기만, update_in_tree(camera, tree) 는 단계 노드 보이기까지 맞춘다. 원본에서 -1 인 값은 None. force_level, get_current_level, is_culled, set_bounds_from_mesh, calculate_screen_relative_height. Engine::set_lod_bias, get_lod_bias(전역 LOD 배율, 기본 1).
 - 카메라 상대 렌더링(원본과 같음): ToonRenderer::set_camera_relative_rendering, get_render_origin, begin_frame_with_render_origin, ToonDrawOptions, ToonInstance, ToonLineDrawOptions 의 world_offset, ToonScreenOutline::begin_line_ids_with_render_origin. Camera3D::get_relative_view_matrix, get_relative_view_projection_matrix, set_clip_distances, fit_clip_distances(기본값 인자가 없어 넷을 다 줌, 0.01, 100000). ShadowMap::get_focus_position, get_relative_light_view_projection_matrix, ShadowAtlasTile 의 relative_view_projection_matrix 와 position.
+- 카메라 상대 렌더링을 툰 이펙트와 스킨 모형 렌더러로 넓혔다(원본과 같음). ToonVfx::draw_with_render_origin, set_particle_origin, get_particle_origin, SkinnedModelRenderer::set_render_origin, get_render_origin, draw_with_world_offset, draw_depth_with_world_offset, draw_wireframe_with_world_offset, HumanSkinRenderer 의 draw, draw_blended, draw_pass, draw_depth 의 _with_world_offset 짝.
 - BackdropBlur 컴포넌트와 Graphic::draw_backdrop_blur 를 더했다(원본과 같은 셈, 같은 셰이더). set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 로 품질을 고르고, 끄면 대신 칠할 색을 칠한다.
 - 품질 단계 QualitySettings(QualityLevel, QualityItem, QualityValue, QualityValues, 기본 보통, Engine::get_quality_settings, EngineConfiguration 의 quality_level, quality_values). 원본과 같은 항목을 엔진 객체가 따른다(뷰 매니저, ToonView3D render_scale, ToonScreenOutline, ToonVfx, HumanSkinRenderer, 재질과 툰 텍스처의 이방성과 밉맵 한계). set_quality_following, is_quality_following, 설정 함수를 직접 부르면 따름을 끈다.
 - 화면 MSAA 길 EngineConfiguration::screen_msaa_path(ScreenMsaaPath::Canvas 기본, Engine). 데스크탑 창 표본 수는 처음 screen_msaa_sample_count 를 따르고, Engine 길은 실행 중 바로 바꾼다(창 표본 수와 같으면 창에 바로 그리고 다르면 화면 판). Graphic::get_screen_sample_count 와 짝 함수. ToonView3D 배율 판 MSAA 가 고정 4 대신 화면 표본 수를 따른다.
@@ -24,6 +25,7 @@
 
 ## 고친 것
 
+- ShadowMap::update_light_matrix 가 set_focus_step 을 켰을 때 광원 눈 거리를 앞뒤를 넓힌 뒤의 거리로 셈해, 가까운 거리가 막히는 값에서 원본과 다른 광원 행렬을 내던 것을 고쳤다(원본처럼 넓히기 전 거리로 셈함).
 - 데스크탑: EngineConfiguration.window_icon_path 를 채우면 창을 지을 때 'already borrowed' 로 멈추던 것을 고쳤다. 설정을 읽기만 하는 함수(resolve_asset_path, get_maximum_frame_per_second, 웹 애셋 주소와 기본 폰트 주소 읽기)가 설정을 쓰기용으로 빌리던 것을 읽기용으로 바꿔, get_engine_configuration() 을 쥔 채 불러도 된다.
 - 데스크톱: 보이지 않는 창(찍기 모드의 숨긴 창)에 set_pointer_locked(true) 가 잠금을 걸려던 것을 고쳤다. 보이고 포커스가 있는 창만 잠그고, 그 전에는 is_pointer_locked() 가 false 이며, 창이 보이면 그때의 요청대로 다시 건다.
 - 웹: auto_resize_on_window_resize 를 끈 캔버스에 스타일시트로 크기를 주어도 첫 크기의 인라인 CSS 크기로 박아 창 크기를 못 따라가던 것을 고쳤다. 화소 수를 맞춘 뒤 보이는 크기가 화소 수를 따라갈 때(CSS 크기가 없을 때)만 처음 읽은 크기로 고정한다(원본과 같은 판정).
