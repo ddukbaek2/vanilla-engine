@@ -525,9 +525,9 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 모서리 어둠 셈하고 렌더러에 걸기. (원본 drawAmbientOcclusion, 켜지 않았으면 아무것도 하지 않고 false)
+	/// 모서리 어둠 셈하고 렌더러에 걸기. (원본 drawAmbientOcclusion, 켜지 않았으면 아무것도 하지 않고 false, render_origin 은 카메라 상대 렌더링의 렌더 원점으로 캡슐 가림이 월드 자리를 되찾는 데 쓴다)
 	//==============================================================================
-	fn draw_ambient_occlusion(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> bool {
+	fn draw_ambient_occlusion(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> bool {
 		let mut post_process_slot = self.post_process.borrow_mut();
 		let post_process = match post_process_slot.as_mut() {
 			Some(post_process) if post_process.is_ambient_occlusion_enabled() => {
@@ -542,7 +542,7 @@ impl<'a> DrawQueue3D<'a> {
 			Some(screen_outline) => {
 				match screen_outline.get_line_target() {
 					Some(line_target) => {
-						post_process.draw_ambient_occlusion(gl, line_target, view_matrix, projection_matrix)
+						post_process.draw_ambient_occlusion_with_render_origin(gl, line_target, view_matrix, projection_matrix, render_origin)
 					}
 					None => {
 						None
@@ -550,7 +550,7 @@ impl<'a> DrawQueue3D<'a> {
 				}
 			}
 			None => {
-				post_process.draw_ambient_occlusion_with_prepass(gl, view_matrix, projection_matrix)
+				post_process.draw_ambient_occlusion_with_prepass_and_render_origin(gl, view_matrix, projection_matrix, render_origin)
 			}
 		};
 		match texture {
@@ -1001,7 +1001,7 @@ impl<'a> DrawQueue3D<'a> {
 			let relative_view_matrix = camera.get_relative_view_matrix();
 			let projection_matrix = camera.get_projection_matrix();
 			self.draw_line_ids(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
-			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, &projection_matrix);
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
 			renderer.begin_frame_with_camera(gl, camera);
 			let relative_view_elements = relative_view_matrix.read_elements();
 			self.draw_stages(gl, renderer, &|position: [f64; 3]| read_relative_view_depth(&relative_view_elements, render_origin, position));
@@ -1010,7 +1010,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		else {
 			self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
-			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix());
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
 			renderer.begin_frame_with_camera(gl, camera);
 			self.draw_stages(gl, renderer, &|position: [f64; 3]| camera.read_view_depth(position[0], position[1], position[2]));
 			self.schedule_after_post_process(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), Some(&camera.get_view_projection_matrix()), None);
@@ -1038,7 +1038,7 @@ impl<'a> DrawQueue3D<'a> {
 		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
 			let (relative_view_matrix, render_origin) = read_relative_view(view_matrix);
 			self.draw_line_ids(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
-			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, projection_matrix);
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
 			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
 			let relative_view_elements = relative_view_matrix.read_elements();
 			self.draw_stages(gl, renderer, &|position: [f64; 3]| read_relative_view_depth(&relative_view_elements, render_origin, position));
@@ -1047,7 +1047,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		else {
 			self.draw_line_ids(gl, renderer, view_matrix, projection_matrix, None);
-			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix);
+			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix, None);
 			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
 			let elements = view_matrix.read_elements();
 			self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * position[0] + elements[6] * position[1] + elements[10] * position[2] + elements[14]));

@@ -248,6 +248,11 @@ fn main() {
 	let is_capsule_enabled = post_process.is_ambient_occlusion_enabled();
 	let capsule_frame = draw_frame(gl, &mut post_process, &mut renderer, &floor_mesh, &view_matrix, &projection_matrix, &target);
 	let capsule_occlusion = read_occlusion(gl, &post_process);
+	// 그리기 줄의 카메라 상대 렌더링 길. (렌더 원점이 캡슐 가림까지 넘어가야 같은 자리에 걸린다)
+	renderer.set_camera_relative_rendering(true);
+	draw_frame(gl, &mut post_process, &mut renderer, &floor_mesh, &view_matrix, &projection_matrix, &target);
+	let relative_queue_occlusion = read_occlusion(gl, &post_process);
+	renderer.set_camera_relative_rendering(false);
 	post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
 	let both_frame = draw_frame(gl, &mut post_process, &mut renderer, &floor_mesh, &view_matrix, &projection_matrix, &target);
 	let both_occlusion = read_occlusion(gl, &post_process);
@@ -340,6 +345,7 @@ fn main() {
 		let product = (gtao_occlusion[index] as f64 * capsule_occlusion[index] as f64 / 255.0).round() as i32;
 		check(&mut check_count, gtao_occlusion[index] >= 250, &format!("GTAO 만 켠 트인 바닥 {} 판 r 이 거의 255 ({})", probe.name, gtao_occlusion[index]));
 		check(&mut check_count, (both_occlusion[index] as i32 - product).abs() <= 1, &format!("GTAO 와 캡슐 {} 판 r 이 GTAO 와 캡슐의 곱과 1 안 ({}, {})", probe.name, both_occlusion[index], product));
+		check(&mut check_count, (relative_queue_occlusion[index] as i32 - capsule_occlusion[index] as i32).abs() <= 1, &format!("그리기 줄 카메라 상대 렌더링 {} 판 r 이 월드 보기와 1 안 ({}, {})", probe.name, relative_queue_occlusion[index], capsule_occlusion[index]));
 		check(&mut check_count, (relative_occlusion[index] as i32 - direct_occlusion[index] as i32).abs() <= 1, &format!("카메라 상대 렌더링 {} 판 r 이 월드 보기와 1 안 ({}, {})", probe.name, relative_occlusion[index], direct_occlusion[index]));
 	}
 	check(&mut check_count, read_luminance(&both_frame, near.pixel) < read_luminance(&off_frame, near.pixel) - 2.0, "GTAO 와 캡슐도 가까운 바닥이 어두워짐");
