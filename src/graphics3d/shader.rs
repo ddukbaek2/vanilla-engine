@@ -626,7 +626,7 @@ impl ShaderLibrary {
 
 //==============================================================================
 // 셰이더 키워드 낱말 시험. (원본 tests/graphics3d/shaderkeywordword.test.mjs 와 같은 값)
-// - 재질 낱말의 남긴 비트(툰의 LOD 교차 페이드 14, 모프 30)를 키워드가 건너뛰는지, 지금 툰 그리기 갈래 14 개가 비트 0 ~ 13 그대로인지 본다.
+// - 재질 낱말의 남긴 비트(툰의 LOD 교차 페이드 14, 모프 30)를 키워드가 건너뛰는지, 지금 툰 그리기 갈래 24 개가 비트 0 ~ 13, 15 ~ 24 인지 본다. (더하는 갈래 shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation 이 14 를 건너뜀)
 // - 재질 낱말 31 비트, 장면 낱말 22 비트가 차면 셰이더를 지을 때 패닉하는지, 두 낱말을 엮은 변형 열쇠가 가장 큰 값까지 되풀리는지 본다.
 //==============================================================================
 #[cfg(test)]
@@ -655,14 +655,14 @@ mod keyword_word_tests {
 
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 일곱은 남긴 비트 14 를 건너뛴 15 ~ 21. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열은 남긴 비트 14 를 건너뛴 15 ~ 24. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 21);
+		assert_eq!(toon_draw_list.len(), 24);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture,hatching,parallax,emissionAnimation");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
 		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
@@ -670,7 +670,10 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("rampRowControl"), 524288);
 		assert_eq!(toon_shader.read_material_keyword_bit("matcapTransform"), 1048576);
 		assert_eq!(toon_shader.read_material_keyword_bit("matcapNormalTexture"), 2097152);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152);
+		assert_eq!(toon_shader.read_material_keyword_bit("hatching"), 4194304);
+		assert_eq!(toon_shader.read_material_keyword_bit("parallax"), 8388608);
+		assert_eq!(toon_shader.read_material_keyword_bit("emissionAnimation"), 16777216);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216);
 		// 툰 빛 갈래 16 개는 비트 0 ~ 15. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15)
 		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
@@ -680,12 +683,16 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 65535);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
-		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 14);
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 15);
 		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("matcapNormalTexture"), 0), 0);
 		assert_eq!(toon_shader.read_sampler_name_list(toon_shader.read_material_keyword_bit("matcap") | toon_shader.read_material_keyword_bit("matcapNormalTexture"), 0).join(","), "matcapTexture,matcapNormalTexture");
+		// 해칭 무늬와 시차의 컨트롤 텍스처, 시차와 머리카락 이동은 컨트롤 텍스처 하나, 빛남 애니메이션은 샘플러를 더하지 않음.
+		assert_eq!(toon_shader.read_sampler_name_list(toon_shader.read_material_keyword_bit("hatching") | toon_shader.read_material_keyword_bit("parallax"), 0).join(","), "hatchingTexture,controlTexture");
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("parallax") | toon_shader.read_material_keyword_bit("hairShiftTexture") | toon_shader.read_material_keyword_bit("hairHighlight"), 0), 1);
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("emissionAnimation"), 0), 0);
 
 		// 2. 남긴 비트를 건너뛴 자리: 키워드 29 개면 비트 0 ~ 13, 15 ~ 29 를 받는다.
 		let wide_shader = create_shader(29, 22, LOD_FADE_BIT | MORPH_BIT);
