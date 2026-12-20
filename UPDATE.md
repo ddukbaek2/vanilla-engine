@@ -10,6 +10,7 @@
 - 3D 렌더러 바탕 Renderer3D 를 더했다(원본과 같음). ToonRenderer 는 Renderer3D 를 품고 Deref, DerefMut 으로 그 함수를 그대로 쓴다. FrameStatistics3D, FrameCamera3D 를 더했고 ToonFrameStatistics, ToonFrameCamera 는 그 별칭으로 남는다. LightEnvironment 가 받는 그림자 판과 아틀라스를 쥐고(set_shadow_map, set_shadow_atlas, has_shadow_map, has_shadow_atlas, get_shadow_strength, get_shadow_atlas_strength, get_shadow_version), ToonRenderer::set_shadow 와 set_local_shadows 는 기본 장면 빛에 거는 겉 함수다.
 - 장면 미리 짓기 묶음 ShaderProgramPrewarmGroup(update(gl, 밀리초, 걷는 쪽), get_progress, is_ready, wait, SHADER_PREWARM_TIME_BUDGET)과 ToonPostProcess::prewarm(ToonPostProcessPrewarmOptions), SkinnedModelRenderer::prewarm 을 더했다(원본과 같음). 진행률 함수 셋을 공통과 툰 미리 짓기에 더했고 From<ToonProgramPrewarm> 으로 묶음에 넣는다.
 - Renderer3D 가 메시 짓기와 고치기, 지우기, 인스턴싱 꼴 InstanceLayout3D 와 인스턴스 버퍼, 모프 타깃 텍스처, 뼈 행렬 버퍼, 텍스처 짓기(비동기 포함)와 품질 다시 걸기, 색 공간을 맡는다(원본과 같음). ToonRenderer 는 Deref 로 같은 함수를 그대로 쓰고, 정점 속성 자리 ATTRIBUTE_LOCATIONS_3D 를 더했다. ToonInstanceLayout 은 InstanceLayout3D 의 다른 이름이고 TOON_ATTRIBUTE_LOCATIONS 는 같은 값이다. ToonMesh, ToonInstanceBuffer, ToonTextureOptions, ToonTextureFuture 같은 타입 이름과 옛 모듈 경로도 그대로 쓴다.
+- Renderer3D 가 그리기 길(재질 블록과 블록 캐시, 장면 빛 올리기, 물체별 점광 목록)을 맡고, 셰이딩 모형은 재질 값만 채운다(원본과 같음). Renderer3D 의 그리기 함수는 재질 바탕 Option<&MaterialBase> 를 받는다. MaterialBase::get_sampler_count 를 더했고 ToonMaterial::get_sampler_count 는 같은 값을 돌려준다.
 - 툰 기능 덜기(원본과 같음): set_feature_quality_mask, get_feature_quality_mask, read_feature_quality_mask, 품질 항목 ToonFeatureMask 따름, 프레임 통계 ambient_occlusion_skipped_draw_count.
 - 그림자 품질 항목을 렌더러가 따른다(원본과 같음): ShadowMap, ShadowAtlas 해상도, shadow_enabled, local_shadow_enabled, point_light_limit, shadow_filter.
 - 해 그림자 거르기 hard 와 PCSS 16, 32 탭(원본과 같음), 툰, 스킨 PBR, 사람 피부가 같은 그림자 셈. set_light_angular_radius, 미리 짓기 shadow_filter_list, ShadowMap::new_from_quality, set_shadow_map_with_light_angular_radius, Material::apply_with_program. ShadowMap 과 ShadowAtlas 의 set_resolution 은 gl 을 받는다.
@@ -48,6 +49,7 @@
 - 웹: auto_resize_on_window_resize 를 끈 캔버스에 스타일시트로 크기를 주어도 첫 크기의 인라인 CSS 크기로 박아 창 크기를 못 따라가던 것을 고쳤다. 화소 수를 맞춘 뒤 보이는 크기가 화소 수를 따라갈 때(CSS 크기가 없을 때)만 처음 읽은 크기로 고정한다(원본과 같은 판정).
 - 웹: BuildInfo 가 version.json 을 받을 때 앱 스킴(capacitor: 같은)과 file: 의 status 0 응답을 실패로 쳐 빌드 판을 못 읽던 것을 고쳤다. 애셋 받기와 같은 공용 받기와 판정을 쓴다.
 - Engine::get_frame_number 가 엔진을 만들자마자 1 이던 것을, 원본처럼 run 전에는 0, run 을 부르면 1, 프레임을 마칠 때마다 1 씩 늘게 고쳤다(원본과 같음).
+- 품질 덜기(set_feature_quality_mask)를 건 동안 덜어 낸 변형이 지어지는 사이 대신 그리는 기본 몸과 넓힌 변형이 덜어 낸 갈래를 그리던 것을 고쳤다(원본과 같음). 짓는 동안의 화면이 다 지은 뒤의 화면과 같다.
 
 ## 옮기는 법
 
