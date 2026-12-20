@@ -47,6 +47,7 @@
 - 데스크톱: 보이지 않는 창(찍기 모드의 숨긴 창)에 set_pointer_locked(true) 가 잠금을 걸려던 것을 고쳤다. 보이고 포커스가 있는 창만 잠그고, 그 전에는 is_pointer_locked() 가 false 이며, 창이 보이면 그때의 요청대로 다시 건다.
 - 웹: auto_resize_on_window_resize 를 끈 캔버스에 스타일시트로 크기를 주어도 첫 크기의 인라인 CSS 크기로 박아 창 크기를 못 따라가던 것을 고쳤다. 화소 수를 맞춘 뒤 보이는 크기가 화소 수를 따라갈 때(CSS 크기가 없을 때)만 처음 읽은 크기로 고정한다(원본과 같은 판정).
 - 웹: BuildInfo 가 version.json 을 받을 때 앱 스킴(capacitor: 같은)과 file: 의 status 0 응답을 실패로 쳐 빌드 판을 못 읽던 것을 고쳤다. 애셋 받기와 같은 공용 받기와 판정을 쓴다.
+- Engine::get_frame_number 가 엔진을 만들자마자 1 이던 것을, 원본처럼 run 전에는 0, run 을 부르면 1, 프레임을 마칠 때마다 1 씩 늘게 고쳤다(원본과 같음).
 
 ## 옮기는 법
 
@@ -57,6 +58,7 @@
 - Engine 길(screen_msaa_path = ScreenMsaaPath::Engine)에서는 GlContext 의 read_pixels 같은 읽기 함수와 bind_framebuffer(None) 이 화면 판을 가리킨다.
 - 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler, quality_level, quality_values, screen_msaa_path 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
 - 옮기는 법: vanilla::experimental::savegame::X 는 0.4.3 한 판 동안 #[deprecated] 다시 내보내기로 남고 다음 판에 빠진다. use vanilla::{SaveGameManager, SaveSlotOptions} 처럼 바꾼다(rustc 는 이 다시 내보내기에 경고를 내지 않으니 이 줄을 보고 옮긴다).
+- Engine::get_frame_number 를 run 전에 읽어 1 을 기대하던 자리는 0 을 받는다. run 뒤의 값은 그대로다.
 
 # 0.4.2 (2026-12-09)
 
