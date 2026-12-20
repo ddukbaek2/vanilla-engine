@@ -302,7 +302,7 @@ pub use crate::core::engine::FrameCaptureHandler;
 pub use crate::base::fsm::StateChangeRequester;
 pub use crate::graphics3d::fbxloader::{FbxLoadFuture, FbxLoadHandle};
 pub use crate::graphics3d::material::ImageDescriptionLoadHandle;
-pub use crate::graphics3d::skinnedmodel::{AnimationLoadFuture, AnimationLoadHandle, SkinnedModelLoadHandle};
+pub use crate::graphics3d::skinnedmodel::{AnimationLoadFuture, AnimationLoadHandle, SkinnedModelLoadHandle, SkinnedVertexAttribute, SkinnedVertexLayout};
 pub use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 pub use crate::graphics3d::toon::toonpostprocess::{ToonAfterPostProcessCallback, ToonAmbientOcclusion, ToonCapsule, ToonCapsuleOcclusion, ToonColorLookup, ToonGlare, ToonPostProcessOptions, ToonPostProcessPrewarmOptions, ToonStripPixels, ToonToneMapping};
 pub use crate::graphics3d::toon::toonvfx::ToonBlobShadowOptions;

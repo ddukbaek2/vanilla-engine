@@ -19,6 +19,7 @@
 - ToonDrawOptions 에 컨트롤 텍스처 control_texture 와 이동 배 hair_shift_scale 을 더했다. hair_shift_texture 만 주면 화면이 전과 같다(원본과 같음).
 - 프레임 시각 set_frame_time, get_frame_time 을 Renderer3D 로 옮겼다. ToonRenderer 에서는 Deref 로 그대로 쓴다(원본과 같음).
 - 툰 그늘 경계 옮김과 밝기 천장, 빛 색 쓰기 몫: ToonDrawOptions 에 shade_grade_strength, maximum_brightness(기본 0 이면 끔)를, 빛 색 쓰기 몫 ToonLightColorUsageAmount(f64 칸, from_usage)와 ToonRenderer, ToonLightSet, ToonLightResponse 의 set_light_color_usage_amount, ToonLightSet, ToonLightResponse 의 get_light_color_usage_amount, 소스 짓기 compose_toon_program_sources_with_enabled_features 를 더했다. set_light_color_usage, get_light_color_usage 꼴은 그대로이고, get_light_color_usage 는 몫이 0 보다 큰 칸을 true 로 돌려준다(원본과 같음).
+- SkinnedModel 드로어블을 엔진 표준 꼭짓점 꼴로 짓고 GLB TEXCOORD_1 과 FBX 두 번째 UV 레이어를 second_texture_coordinates 로 읽는다. 옛 꼴 사용자 정점 셰이더는 그 꼴에 맞춘 버텍스 어레이로 그대로 그린다(SkinnedModel::read_vertex_layout, read_drawable_vertex_array, SkinnedVertexLayout, SkinnedVertexAttribute 더함). 화면은 전과 같다(원본과 같음).
 - 툰 기능 덜기(원본과 같음): set_feature_quality_mask, get_feature_quality_mask, read_feature_quality_mask, 품질 항목 ToonFeatureMask 따름, 프레임 통계 ambient_occlusion_skipped_draw_count.
 - 그림자 품질 항목을 렌더러가 따른다(원본과 같음): ShadowMap, ShadowAtlas 해상도, shadow_enabled, local_shadow_enabled, point_light_limit, shadow_filter.
 - 해 그림자 거르기 hard 와 PCSS 16, 32 탭(원본과 같음), 툰, 스킨 PBR, 사람 피부가 같은 그림자 셈. set_light_angular_radius, 미리 짓기 shadow_filter_list, ShadowMap::new_from_quality, set_shadow_map_with_light_angular_radius, Material::apply_with_program. ShadowMap 과 ShadowAtlas 의 set_resolution 은 gl 을 받는다.
@@ -71,6 +72,7 @@
 - 옮기는 법: 0.4.3 에서 EngineConfiguration 에 is_window_size_physical, use_frame_profiler, quality_level, quality_values, screen_msaa_path 칸이 늘었다. 모든 칸을 적어 짓던 구조체 리터럴은 컴파일이 깨지니 이 칸들을 더하거나 `..Default::default()` 로 나머지를 채운다.
 - 옮기는 법: vanilla::experimental::savegame::X 는 0.4.3 한 판 동안 #[deprecated] 다시 내보내기로 남고 다음 판에 빠진다. use vanilla::{SaveGameManager, SaveSlotOptions} 처럼 바꾼다(rustc 는 이 다시 내보내기에 경고를 내지 않으니 이 줄을 보고 옮긴다).
 - Engine::get_frame_number 를 run 전에 읽어 1 을 기대하던 자리는 0 을 받는다. run 뒤의 값은 그대로다.
+- SkinnedModel 의 drawable 버텍스 어레이는 이제 엔진 표준 꼭짓점 꼴이다. 그것을 옛 꼴 셰이더로 직접 묶어 그리던 코드는 셰이더를 표준 꼴로 바꾸거나 read_vertex_layout 과 read_drawable_vertex_array 를 쓴다. SkinnedModelRenderer 생성자로 넘긴 사용자 셰이더는 엔진이 맞추니 바꿀 것이 없다. MeshDescription, FbxCornerArrays, FbxGeometry 를 모든 칸을 적어 짓던 코드는 second_texture_coordinates: None 을 더한다.
 
 # 0.4.2 (2026-12-09)
 
