@@ -64,4 +64,5 @@ for (const exampleName of exampleNameList) {
 	}
 }
 console.log("찍은 그림: " + outputDirectory);
-process.exit(failureCount > 0 ? 1 : 0);
+// 끝 코드만 정하고 스스로 끝나게 둔다. (node 25 에서 process.exit 는 V8 힙을 닫기 전에 일꾼 스레드를 기다려, 백그라운드 컴파일이 GC 를 기다리던 중이면 영영 멈춘다. 보통 끝내기는 힙을 닫으며 그 기다림을 풀어 준다)
+process.exitCode = failureCount > 0 ? 1 : 0;
