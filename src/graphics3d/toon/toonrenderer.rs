@@ -42,6 +42,9 @@
 //!   첫째 겹은 hair_highlight_color [r, g, b] sRGB (기본 흰색), hair_highlight_exponent (기본 80), hair_highlight_shift (기본 0.1, 접선을 노멀 쪽으로 옮겨 띠를 결을 따라 옮김)이다.
 //!   둘째 겹은 hair_highlight_secondary_color (기본 [1, 0.9, 0.8]), hair_highlight_secondary_exponent (기본 20), hair_highlight_secondary_shift (기본 -0.1)이다. hair_highlight_feather (기본 0.1) 는 띠 경계의 부드러움이다.
 //!   hair_shift_texture 는 R 을 텍셀마다 두 겹의 이동에 더하는 잡음이다. (0 ~ 1 을 -0.5 ~ 0.5 로, is_color_data false) 해의 받는 몫과 해 빛색을 곱해 하이라이트에 더하니 specular_scale 과 마스크 텍스처의 R 이 같이 곱해진다.
+//!   control_texture 는 채널마다 다른 값을 묶은 컨트롤 텍스처다. (색 자료가 아니니 is_color_data false, UV 는 노멀 맵과 같다) R 은 머리카락 하이라이트 이동 잡음이고, G, B, A 는 다음 기능의 자리다.
+//!   hair_shift_scale (기본 0 이면 끔) 은 R 잡음의 배다. (0 ~ 1 을 (R - 0.5) x 배로, 1 이면 hair_shift_texture 와 같은 화소) hair_shift_texture 는 control_texture 의 R 과 hair_shift_scale 1 과 같다.
+//!   control_texture 를 주면 hair_shift_texture 는 쓰지 않는다. (한 유닛을 같이 쓴다, 유니티 HDRP Mask Map 처럼 채널을 한 장에 묶는 꼴)
 //!   그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
 //!   matcap_texture 는 보기 공간 노멀로 읽는 매트캡이다. matcap_strength (기본 1), matcap_blend (ToonMatcapBlend::Multiply 기본, Add)
 //!   outline_color [r, g, b, a] sRGB 는 그 그리기의 껍데기 바깥선 색 (None 이면 set_outline_color), outline_width_scale (기본 1) 은 지은 굵기의 배다.
@@ -120,7 +123,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::materialbase::MaterialBase;
-use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS};
+use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS, SHADER_VARIANT_KEY_SCALE};
 use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
@@ -173,10 +176,12 @@ const AMBIENT_OCCLUSION_TEXTURE_UNIT: u32 = 16;
 const NORMAL_TEXTURE_UNIT: u32 = 17;
 /// 마스크 텍스처 유닛. (mask_texture 를 준 그리기만 묶는다. 안 쓰는 그리기는 기능 비트로 샘플러가 프로그램에서 빠진다)
 const MASK_TEXTURE_UNIT: u32 = 18;
-/// 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이동 텍스처 유닛. (준 그리기만 묶는다. 안 쓰는 그리기는 기능 비트로 샘플러가 프로그램에서 빠진다)
+/// 그늘 색 텍스처, 얼굴 그림자 맵, 컨트롤 텍스처 유닛. (준 그리기만 묶는다. 안 쓰는 그리기는 기능 비트로 샘플러가 프로그램에서 빠진다)
+/// - 컨트롤 텍스처는 채널마다 다른 값을 묶은 한 장이다. (R 머리카락 하이라이트 이동, 나머지 채널은 다음 기능의 자리, 유니티 HDRP Mask Map 처럼 채널을 묶는 꼴)
+///   hair_shift_texture 는 컨트롤 텍스처의 R 과 hair_shift_scale 1 로 그린다. (같은 유닛, 같은 셈)
 const SHADE_COLOR_TEXTURE_UNIT: u32 = 19;
 const FACE_SHADOW_TEXTURE_UNIT: u32 = 20;
-const HAIR_SHIFT_TEXTURE_UNIT: u32 = 21;
+const CONTROL_TEXTURE_UNIT: u32 = 21;
 /// 모프 가중치를 쓰지 않는 것으로 보는 크기. (셰이더 applyMorphTargets 가 건너뛰는 값과 같다)
 const MORPH_WEIGHT_EPSILON: f64 = 0.0001;
 
@@ -192,6 +197,8 @@ const OUTLINE_BLOCK_BINDING: u32 = 1;
 const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;
 /// 그리기 갈래마다 재질 블록에서 갈래를 켜는 float 자리. (원본 TOON_MATERIAL_BLOCK_FEATURE_INDICES, TOON_DRAW_FEATURE_LIST 차례, 셰이더의 TOON_USES_* 가 읽는 값, 품질 덜기가 지운 갈래는 0 으로 둔다)
 /// - 재질 블록의 칸 수는 Renderer3D 의 MATERIAL_BLOCK_ROW_COUNT 다. (블록을 늘릴 때는 그 값과 write_material_block_values 를 같이 고친다)
+///   새 몸 기능은 그 값을 읽는 셈과 같은 걸음에서 칸을 더한다. (읽지 않는 칸을 미리 두면 블록마다 올리고 견주는 값만 는다, 기능 갈래를 켜는 값은 이 표에도 적는다)
+///   hairHighlightSettings.z (74) 는 머리카락 하이라이트 이동 배다. (0 이면 끔, hair_shift_texture 는 1)
 const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 14] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[]];
 /// 묶음 자리마다 버텍스 어레이를 지어 둘 모형 수. (넘으면 그 자리의 것을 모두 지우고 다시)
 const BATCH_SLOT_MESH_LIMIT: usize = 8;
@@ -542,7 +549,7 @@ macro_rules! solid_feature_chunk {
 #ifdef TOON_NO_HAIR_SHIFT_TEXTURE
 #define TOON_USES_HAIR_SHIFT_TEXTURE false
 #else
-#define TOON_USES_HAIR_SHIFT_TEXTURE (hairHighlightSettings.z > 0.5)
+#define TOON_USES_HAIR_SHIFT_TEXTURE (hairHighlightSettings.z != 0.0)
 #endif
 #ifdef TOON_NO_POINT_SPOT
 #define TOON_USES_POINT_SPOT false
@@ -576,7 +583,9 @@ macro_rules! solid_feature_chunk {
 /// 몸 조각 셰이더의 기능 갈래 이름. (원본 TOON_FEATURE_DEFINE_LIST, 갈래가 켜져 있으면 그 갈래를 쓰는 그리기, 꺼져 있으면 TOON_NO_* 를 정의해 글을 뺀다)
 /// - 렌더러가 그리기의 텍스처, 빛 묶음, 그림자 입력을 보고 스스로 비트를 정한다. (유니티 셰이더 키워드 변형과 같은 꼴, 게임이 이름을 적지 않는다)
 /// - 이 목록은 지운 갈래의 #define 을 소스에 넣는 차례다. (차례가 소스 글이라 새 이름은 뒤에 붙인다)
-/// - 비트는 두 낱말에 둔다. 그리기 낱말(그리기 꼴이 켜는 것, TOON_DRAW_FEATURE_LIST 의 자리 i 가 비트 i)과 빛 낱말(빛 묶음이 켜는 것, TOON_LIGHT_FEATURE_LIST).
+/// - 비트는 두 낱말에 둔다. 그리기 낱말(그리기 꼴이 켜는 것, TOON_DRAW_FEATURE_LIST)과 빛 낱말(빛 묶음이 켜는 것, TOON_LIGHT_FEATURE_LIST, 자리 i 가 비트 i).
+///   그리기 낱말은 프로그램 칸 비트 둘(LOD 교차 페이드 비트 14, 모프 비트 30)을 같이 든다. 그리기 갈래는 그 둘을 건너뛰고 차례로 비트를 받는다. (툰 셰이더의 reserved_material_keyword_mask)
+///   그래서 지금 갈래 14 개는 비트 0 ~ 13 그대로이고, 새 갈래는 TOON_DRAW_FEATURE_LIST 끝에 붙이면 비트 15 부터 받는다. 그리기 낱말은 갈래 29 개, 빛 낱말은 22 개까지 든다. (넘으면 셰이더를 지을 때 패닉한다)
 ///   원본은 갈래가 32 를 넘어 자바스크립트 비트 연산(32 비트 정수) 하나에 담기지 않아 나눴고, 러스트도 같은 이름과 차례를 쓴다. 프로그램 열쇠도 두 낱말을 쓴다.
 /// - alphaTest 는 버리기 문(discard)이다. alpha_cutoff 를 준 그리기만 켜고, 나머지 몸은 버리기 문이 없는 프로그램을 쓴다. (유니티 URP 의 _ALPHATEST_ON 셰이더 변형)
 /// - pointLights 는 점광 고리 자체다. 빛 묶음이 셰이더에 넘기는 점광이 하나라도 있을 때만 켠다. (유니티 URP 의 _ADDITIONAL_LIGHTS 키워드)
@@ -589,7 +598,7 @@ macro_rules! solid_feature_chunk {
 const TOON_FEATURE_DEFINE_LIST: [&str; 26] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular", "softShadow", "shadowCompare"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
 const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 26] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR"), ("softShadow", "TOON_NO_SOFT_SHADOW"), ("shadowCompare", "TOON_NO_SHADOW_COMPARE")];
-/// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 가 그리기 낱말의 비트 i)
+/// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 의 비트는 TOON_DRAW_FEATURE_BIT_LIST)
 const TOON_DRAW_FEATURE_LIST: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
 const TOON_LIGHT_FEATURE_LIST: [&str; 12] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare"];
@@ -607,8 +616,10 @@ const TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE: u32 = 1024;
 const TOON_DRAW_FEATURE_HAIR_HIGHLIGHT: u32 = 2048;
 const TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE: u32 = 4096;
 const TOON_DRAW_FEATURE_ALPHA_TEST: u32 = 8192;
-/// 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL)
-const TOON_DRAW_FEATURE_ALL: u32 = 16383;
+/// 그리기 갈래 자리마다의 그리기 낱말 비트. (원본 TOON_DRAW_FEATURE_BIT_LIST, 프로그램 칸 비트 TOON_PROGRAM_SLOT_BITS 를 건너뛴 차례, 툰 셰이더의 read_material_keyword_bit 와 같다)
+const TOON_DRAW_FEATURE_BIT_LIST: [u32; TOON_DRAW_FEATURE_LIST.len()] = read_toon_draw_feature_bit_list();
+/// 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL, 프로그램 칸 비트는 빼고, 지금 16383)
+const TOON_DRAW_FEATURE_ALL: u32 = read_toon_draw_feature_all();
 /// 모프 타깃 비트. (그리기 낱말, 몸 조각 셰이더의 갈래가 아니라 세 정점 셰이더에 TOON_MORPH_GLSL 을 넣은 프로그램 칸을 고른다, 모형에 모프 타깃이 있고 쓰는 가중치가 있는 그리기만 켠다)
 /// - 나머지 비트는 그 칸 안의 몸 기능 갈래를 고른다. 꺼진 그리기는 모프를 넣기 전과 같은 프로그램을 쓴다.
 /// - 그리기 갈래 비트와 겹치지 않게 높은 자리에 둔다. (갈래가 늘어도 그대로, 원본처럼 32 비트 부호 칸은 쓰지 않는다)
@@ -634,25 +645,60 @@ const TOON_LIGHT_FEATURE_SHADOW_COMPARE: u32 = 2048;
 const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_LIGHT_FEATURE_POINT_DECAY | TOON_LIGHT_FEATURE_POINT_RANGE;
 /// 해 그림자 거르기 두 비트. (Pcf3x3 이 둘 다 켠 것, 원본 TOON_LIGHT_FEATURE_SHADOW_BITS)
 const TOON_LIGHT_FEATURE_SHADOW_BITS: u32 = TOON_LIGHT_FEATURE_SOFT_SHADOW | TOON_LIGHT_FEATURE_SHADOW_COMPARE;
-/// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL)
-const TOON_LIGHT_FEATURE_ALL: u32 = 4095;
+/// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL, 지금 4095)
+const TOON_LIGHT_FEATURE_ALL: u32 = (1 << TOON_LIGHT_FEATURE_LIST.len()) - 1;
 /// 품질 항목 ToonFeatureMask 가 덜지 않는 그리기 갈래. (alphaTest 는 버리기 문이라 빼면 구멍이 메워져 화면 뜻이 바뀐다, 원본 TOON_QUALITY_KEPT_DRAW_FEATURES)
 const TOON_QUALITY_KEPT_DRAW_FEATURES: u32 = TOON_DRAW_FEATURE_ALPHA_TEST;
 /// 품질 항목 ToonFeatureMask 가 덜지 않는 빛 갈래. (해 그림자 거르기 두 비트는 품질 항목 ShadowFilter 와 묶은 그림자 샘플러가 정한다, 원본 TOON_QUALITY_KEPT_LIGHT_FEATURES)
 const TOON_QUALITY_KEPT_LIGHT_FEATURES: u32 = TOON_LIGHT_FEATURE_SHADOW_BITS;
-/// 품질 덜기 값에서 그리기 낱말을 가르는 배수. (값 = 그리기 낱말 비트 x 이 값 + 빛 낱말 비트, 몸 변형 열쇠와 같은 꼴, 원본 TOON_LIGHT_FEATURE_KEY_SCALE)
-const TOON_FEATURE_QUALITY_KEY_SCALE: u64 = 65536;
+/// 품질 덜기 값에서 그리기 낱말을 가르는 배수. (값 = 그리기 낱말 비트 x 이 값 + 빛 낱말 비트, 몸 변형 열쇠와 같은 꼴, Shader::read_variant_key, 원본 TOON_LIGHT_FEATURE_KEY_SCALE)
+const TOON_FEATURE_QUALITY_KEY_SCALE: u64 = SHADER_VARIANT_KEY_SCALE;
+/// 품질 덜기 값의 가장 큰 값. (2^53 - 1, 원본 Number.MAX_SAFE_INTEGER, 넘으면 이 값으로 본다)
+const TOON_FEATURE_QUALITY_MAXIMUM: u64 = 9007199254740991;
 
 //==============================================================================
-/// 품질 항목 ToonFeatureMask 를 덜 그리기 낱말과 빛 낱말로 풀기. (원본 readQualityFeatureMasks)
+/// 그리기 갈래 자리마다의 비트 짓기. (프로그램 칸 비트를 건너뛰고 낮은 비트부터, 툰 셰이더가 reserved_material_keyword_mask 로 주는 비트와 같다)
+//==============================================================================
+const fn read_toon_draw_feature_bit_list() -> [u32; TOON_DRAW_FEATURE_LIST.len()] {
+	let mut bit_list = [0u32; TOON_DRAW_FEATURE_LIST.len()];
+	let mut feature_index = 0;
+	let mut bit_index = 0;
+	while feature_index < bit_list.len() {
+		let bit = 1u32 << bit_index;
+		if TOON_PROGRAM_SLOT_BITS & bit == 0 {
+			bit_list[feature_index] = bit;
+			feature_index += 1;
+		}
+		bit_index += 1;
+	}
+	bit_list
+}
+
+//==============================================================================
+/// 모든 그리기 갈래 비트 짓기. (TOON_DRAW_FEATURE_BIT_LIST 를 모두 켠 낱말)
+//==============================================================================
+const fn read_toon_draw_feature_all() -> u32 {
+	let bit_list = read_toon_draw_feature_bit_list();
+	let mut mask = 0;
+	let mut index = 0;
+	while index < bit_list.len() {
+		mask |= bit_list[index];
+		index += 1;
+	}
+	mask
+}
+
+//==============================================================================
+/// 품질 항목 ToonFeatureMask 를 덜 그리기 낱말과 빛 낱말로 풀기. (원본 readQualityFeatureMasks, 값 = 그리기 낱말 비트 x 4194304 + 빛 낱말 비트)
 /// - 모르는 비트와 덜지 않는 갈래(alphaTest, 해 그림자 거르기 두 비트)는 버린다.
 ///
 /// # 돌려줌
 /// (덜 그리기 낱말, 덜 빛 낱말).
 //==============================================================================
 fn read_quality_feature_masks(toon_feature_mask: u64) -> (u32, u32) {
-	let draw_mask = ((toon_feature_mask / TOON_FEATURE_QUALITY_KEY_SCALE) as u32 & TOON_DRAW_FEATURE_ALL) & !TOON_QUALITY_KEPT_DRAW_FEATURES;
-	let light_mask = ((toon_feature_mask % TOON_FEATURE_QUALITY_KEY_SCALE) as u32 & TOON_LIGHT_FEATURE_ALL) & !TOON_QUALITY_KEPT_LIGHT_FEATURES;
+	let (material_keyword_mask, scene_keyword_mask) = Shader::read_variant_keyword_masks(toon_feature_mask.min(TOON_FEATURE_QUALITY_MAXIMUM));
+	let draw_mask = (material_keyword_mask & TOON_DRAW_FEATURE_ALL) & !TOON_QUALITY_KEPT_DRAW_FEATURES;
+	let light_mask = (scene_keyword_mask & TOON_LIGHT_FEATURE_ALL) & !TOON_QUALITY_KEPT_LIGHT_FEATURES;
 	(draw_mask, light_mask)
 }
 
@@ -769,7 +815,7 @@ const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 13] = [
 	ShaderSampler { name: "surfaceMaskTexture", keyword: "maskTexture", requires: None },
 	ShaderSampler { name: "shadeColorTexture", keyword: "shadeColorTexture", requires: None },
 	ShaderSampler { name: "faceShadowTexture", keyword: "faceShadowTexture", requires: None },
-	ShaderSampler { name: "hairShiftTexture", keyword: "hairShiftTexture", requires: Some("hairHighlight") },
+	ShaderSampler { name: "controlTexture", keyword: "hairShiftTexture", requires: Some("hairHighlight") },
 ];
 
 thread_local! {
@@ -783,6 +829,7 @@ thread_local! {
 		scene_keyword_list: &TOON_LIGHT_FEATURE_LIST,
 		keyword_order: &TOON_FEATURE_DEFINE_LIST,
 		sampler_list: &TOON_BUILTIN_SAMPLER_LIST,
+		reserved_material_keyword_mask: TOON_PROGRAM_SLOT_BITS,
 		compose_sources: Some(compose_toon_shader_sources),
 		..ShaderDescription::default()
 	}));
@@ -862,7 +909,7 @@ pub fn read_toon_solid_sampler_count(material: Option<&ToonMaterial>, is_ambient
 	let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
 	for feature in disabled_features {
 		if let Some(index) = TOON_DRAW_FEATURE_LIST.iter().position(|name| name == feature) {
-			feature_mask &= !(1 << index);
+			feature_mask &= !TOON_DRAW_FEATURE_BIT_LIST[index];
 		}
 		else if let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|name| name == feature) {
 			light_feature_mask &= !(1 << index);
@@ -967,7 +1014,7 @@ uniform sampler2D normalMapTexture;
 uniform sampler2D surfaceMaskTexture;
 uniform sampler2D shadeColorTexture;
 uniform sampler2D faceShadowTexture;
-uniform sampler2D hairShiftTexture;
+uniform sampler2D controlTexture;
 #ifdef TOON_NO_SHADOW_COMPARE
 uniform highp sampler2D shadowTexture;
 ", shadow_pcss_glsl!(), "#else
@@ -1323,7 +1370,7 @@ ToonSurface readSurface() {
 		hairStrandTangent = strandTangent * inversesqrt(max(dot(strandTangent, strandTangent), 1e-12));
 		hairShiftNoise = 0.0;
 		if (TOON_USES_HAIR_SHIFT_TEXTURE) {
-			hairShiftNoise = texture(hairShiftTexture, uv).r - 0.5;
+			hairShiftNoise = (texture(controlTexture, uv).r - 0.5) * hairHighlightSettings.z;
 		}
 	}
 	if (TOON_USES_NORMAL_MAP) {
@@ -2090,6 +2137,10 @@ pub struct ToonDrawOptions<'a> {
 	pub hair_tangent_axis: ToonHairTangentAxis,
 	/// 머리카락 이동 텍스처. (R 을 텍셀마다 두 겹의 이동에 더하는 잡음, 0 ~ 1 을 -0.5 ~ 0.5 로, 색 자료가 아니니 is_color_data 를 false 로, 하이라이트를 켠 그리기만 읽는다, None 이면 없음)
 	pub hair_shift_texture: Option<GlTexture>,
+	/// 컨트롤 텍스처. (원본 controlTexture, 채널마다 다른 값을 묶은 한 장, R 은 머리카락 하이라이트 이동 잡음, G, B, A 는 다음 기능의 자리, 색 자료가 아니니 is_color_data 를 false 로, UV 는 노멀 맵과 같다, 주면 hair_shift_texture 는 쓰지 않는다, None 이면 없음)
+	pub control_texture: Option<GlTexture>,
+	/// 컨트롤 텍스처 R 잡음의 머리카락 하이라이트 이동 배. (원본 hairShiftScale, 기본 0 이면 끔, (R - 0.5) x 배, 1 이면 hair_shift_texture 와 같은 화소, control_texture 를 줄 때만 본다)
+	pub hair_shift_scale: f64,
 	/// 매트캡 텍스처. (보기 공간 노멀로 읽는 공 그림, None 이면 없음)
 	pub matcap_texture: Option<GlTexture>,
 	/// 매트캡 세기.
@@ -2191,6 +2242,8 @@ impl Default for ToonDrawOptions<'_> {
 			hair_highlight_feather: 0.1,
 			hair_tangent_axis: ToonHairTangentAxis::V,
 			hair_shift_texture: None,
+			control_texture: None,
+			hair_shift_scale: 0.0,
 			matcap_texture: None,
 			matcap_strength: 1.0,
 			matcap_blend: ToonMatcapBlend::Multiply,
@@ -2475,6 +2528,8 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& options.hair_highlight_feather == other.hair_highlight_feather
 		&& options.hair_tangent_axis == other.hair_tangent_axis
 		&& options.hair_shift_texture == other.hair_shift_texture
+		&& options.control_texture == other.control_texture
+		&& options.hair_shift_scale == other.hair_shift_scale
 		&& options.matcap_texture == other.matcap_texture
 		&& options.matcap_strength == other.matcap_strength
 		&& options.matcap_blend == other.matcap_blend
@@ -2507,17 +2562,6 @@ fn read_unit_vector(vector: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
 }
 
 //==============================================================================
-/// 엔진 시각을 렌더러의 프레임 시각으로 넘기기. (원본 applyEngineFrameTime, ToonDrawQueue 와 ToonView3D 가 그리기 전에 부른다, 엔진이 없으면 렌더러 값 그대로)
-//==============================================================================
-pub(crate) fn apply_engine_frame_time(renderer: &mut ToonRenderer) {
-	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
-		return;
-	};
-	let time = engine.get_time_manager().get_time();
-	renderer.set_frame_time(time);
-}
-
-//==============================================================================
 /// 그리기가 쓸 모프 가중치. (모형에 모프 타깃이 없거나 가중치가 모두 0 에 가까우면 None, 그 그리기는 모프 없는 프로그램으로 그린다)
 /// - 꼴의 morph_weights 를 주지 않으면 모형의 기본 가중치(GLB 의 mesh.weights)를 쓴다.
 /// - ToonRenderer, ToonScreenOutline, ToonDrawQueue(그림자 캐시의 드리우개 기록, 미리 짓기)가 같은 것으로 가린다. 가중치는 그릴 때마다 읽는다.
@@ -2537,6 +2581,31 @@ pub(crate) fn read_active_morph_weights<'w>(mesh: &'w ToonMesh, morph_weights: O
 //==============================================================================
 fn is_hair_highlight_given(options: &ToonDrawOptions) -> bool {
 	options.hair_highlight_strength > 0.0 || options.hair_highlight_secondary_strength > 0.0
+}
+
+//==============================================================================
+/// 컨트롤 텍스처 고르기. (원본 readControlTexture, control_texture 를 주었으면 그것, 아니면 hair_shift_texture, 둘 다 없으면 None)
+//==============================================================================
+fn read_control_texture(options: &ToonDrawOptions) -> Option<GlTexture> {
+	options.control_texture.or(options.hair_shift_texture)
+}
+
+//==============================================================================
+/// 머리카락 하이라이트 이동 배. (원본 readHairShiftScale, 컨트롤 텍스처 R 잡음에 곱하는 값, 0 이면 끔)
+/// - control_texture 를 주었으면 hair_shift_scale (기본 0, 수가 아니면 0), 아니면 hair_shift_texture 를 주었을 때 1, 둘 다 없으면 0 이다.
+//==============================================================================
+fn read_hair_shift_scale(options: &ToonDrawOptions) -> f64 {
+	if options.control_texture.is_some() {
+		return if options.hair_shift_scale.is_finite() { options.hair_shift_scale } else { 0.0 };
+	}
+	if options.hair_shift_texture.is_some() { 1.0 } else { 0.0 }
+}
+
+//==============================================================================
+/// 컨트롤 텍스처 유닛에 묶을 텍스처. (원본 DRAW_STATE_CONTROL_TEXTURE, 머리카락 하이라이트를 켜고 이동 배가 0 이 아닌 그리기만, 아니면 None)
+//==============================================================================
+fn read_bound_control_texture(options: &ToonDrawOptions) -> Option<GlTexture> {
+	if is_hair_highlight_given(options) && read_hair_shift_scale(options) != 0.0 { read_control_texture(options) } else { None }
 }
 
 //==============================================================================
@@ -2567,7 +2636,7 @@ fn read_removed_point_parts(light_feature_mask: u32) -> u32 {
 fn write_masked_material_block_values(values: &mut [f32], options: &ToonDrawOptions, removed_feature_mask: u32) {
 	write_material_block_values(values, options);
 	for (feature_index, index_list) in TOON_MATERIAL_BLOCK_FEATURE_INDICES.iter().enumerate() {
-		if removed_feature_mask & (1 << feature_index) == 0 {
+		if removed_feature_mask & TOON_DRAW_FEATURE_BIT_LIST[feature_index] == 0 {
 			continue;
 		}
 		for &index in index_list.iter() {
@@ -2618,7 +2687,7 @@ fn write_material_block_values(values: &mut [f32], options: &ToonDrawOptions) {
 		hair_highlight_color[0], hair_highlight_color[1], hair_highlight_color[2], options.hair_highlight_strength.max(0.0),
 		hair_highlight_secondary_color[0], hair_highlight_secondary_color[1], hair_highlight_secondary_color[2], options.hair_highlight_secondary_strength.max(0.0),
 		options.hair_highlight_exponent.max(0.0001), options.hair_highlight_shift, options.hair_highlight_secondary_exponent.max(0.0001), options.hair_highlight_secondary_shift,
-		options.hair_highlight_feather.max(0.0001), if options.hair_tangent_axis == ToonHairTangentAxis::U { 1.0 } else { 0.0 }, if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { 1.0 } else { 0.0 }, 0.0,
+		options.hair_highlight_feather.max(0.0001), if options.hair_tangent_axis == ToonHairTangentAxis::U { 1.0 } else { 0.0 }, if is_hair_highlight_given(options) { read_hair_shift_scale(options) } else { 0.0 }, 0.0,
 	];
 	for (value, source) in values.iter_mut().zip(list.iter()) {
 		*value = *source as f32;
@@ -2934,8 +3003,6 @@ pub struct ToonRenderer {
 	light_set: ToonLightSet,
 	outline_color: [f64; 4],
 	is_hdr_output: bool,
-	/// 셰이더 시간 애니메이션이 읽는 프레임 시각. (초, 원본 #frameTime, set_frame_time)
-	frame_time: f64,
 	shadow_input: Option<ToonShadowInput>,
 	/// 바깥선 블록(ToonDrawOutline)의 갈래. (값이 같은 블록은 하나, 재질 블록(ToonDrawMaterial)의 갈래는 Renderer3D 가 든다)
 	outline_blocks: RefCell<BlockCache>,
@@ -2969,7 +3036,7 @@ pub struct ToonRenderer {
 	is_shadow_enabled_quality_following: bool,
 	/// 점광 그림자 받기가 품질 항목 LocalShadowEnabled 를 따르는지.
 	is_local_shadow_enabled_quality_following: bool,
-	/// 덜어 낼 기능 비트. (품질 항목 ToonFeatureMask 꼴, 그리기 낱말 비트 x 65536 + 빛 낱말 비트, 0 이면 덜지 않음)
+	/// 덜어 낼 기능 비트. (품질 항목 ToonFeatureMask 꼴, 그리기 낱말 비트 x 4194304 + 빛 낱말 비트, 0 이면 덜지 않음)
 	feature_quality_mask: u64,
 	/// 덜어 낼 그리기 낱말. (read_quality_feature_masks)
 	quality_draw_feature_mask: u32,
@@ -3242,7 +3309,6 @@ impl ToonRenderer {
 			light_set: ToonLightSet::new(),
 			outline_color: [0.05, 0.05, 0.08, 1.0],
 			is_hdr_output: false,
-			frame_time: 0.0,
 			shadow_input: None,
 			outline_blocks: RefCell::new(BlockCache::new(OUTLINE_BLOCK_BINDING, OUTLINE_BLOCK_FLOAT_COUNT)),
 			batch_slots: RefCell::new(Vec::new()),
@@ -3340,7 +3406,7 @@ impl ToonRenderer {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			if let Some(solid_program) = solid_program.as_ref() {
 				solid_program.use_program(gl);
-				for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT)] {
+				for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT)] {
 					gl.uniform_1_i32(solid_program.get_uniform_location(gl, name).as_ref(), unit as i32);
 				}
 				ToonRenderer::bind_frame_block(gl, solid_program);
@@ -3404,7 +3470,7 @@ impl ToonRenderer {
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			solid_program.use_program(gl);
-			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("hairShiftTexture", HAIR_SHIFT_TEXTURE_UNIT), ("ambientOcclusionTexture", AMBIENT_OCCLUSION_TEXTURE_UNIT)] {
+			for (name, unit) in [("shadowTexture", SHADOW_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("emissiveTexture", EMISSIVE_TEXTURE_UNIT), ("decalTexture", DECAL_TEXTURE_UNIT), ("rampTexture", RAMP_TEXTURE_UNIT), ("matcapTexture", MATCAP_TEXTURE_UNIT), ("localShadowTexture", LOCAL_SHADOW_TEXTURE_UNIT), ("angelRingTexture", ANGEL_RING_TEXTURE_UNIT), ("normalMapTexture", NORMAL_TEXTURE_UNIT), ("surfaceMaskTexture", MASK_TEXTURE_UNIT), ("shadeColorTexture", SHADE_COLOR_TEXTURE_UNIT), ("faceShadowTexture", FACE_SHADOW_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT), ("ambientOcclusionTexture", AMBIENT_OCCLUSION_TEXTURE_UNIT)] {
 				if !is_ambient_occlusion && name == "ambientOcclusionTexture" {
 					continue;
 				}
@@ -3583,7 +3649,7 @@ impl ToonRenderer {
 			| (if options.shade_color_texture.is_some() { TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE } else { 0 })
 			| (if options.face_shadow_texture.is_some() { TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE } else { 0 })
 			| (if is_hair_highlight_given(options) { TOON_DRAW_FEATURE_HAIR_HIGHLIGHT } else { 0 })
-			| (if is_hair_highlight_given(options) && options.hair_shift_texture.is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
+			| (if read_bound_control_texture(options).is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
 			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 });
 		// 품질 항목 ToonFeatureMask 가 덜어 낸 갈래는 끈다. (그 갈래를 지운 몸 변형으로 그린다)
 		(feature_mask & !self.quality_draw_feature_mask) | morph_mask
@@ -3628,7 +3694,7 @@ impl ToonRenderer {
 				}
 				None => {
 					let index = TOON_DRAW_FEATURE_LIST.iter().position(|draw_name| draw_name == *name).expect("그리기 갈래 이름");
-					feature_mask & (1 << index) != 0
+					feature_mask & TOON_DRAW_FEATURE_BIT_LIST[index] != 0
 				}
 			};
 			!is_enabled
@@ -4993,7 +5059,7 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 프레임 블록의 값 쓰기. (FRAME_BLOCK_CHUNK 의 std140 자리, 보기와 투영과 카메라 칸은 Renderer3D 가 쓰고 여기서는 HDR, 그림자, 바깥선, 모서리 어둠, 시각, 점광 그림자 칸을 쓴다, 그림자나 점광 그림자가 없으면 그 행렬, 치우침과 아틀라스 칸은 앞의 값 그대로)
+	/// 프레임 블록의 값 쓰기. (FRAME_BLOCK_CHUNK 의 std140 자리, 보기와 투영과 카메라와 프레임 시각 칸은 Renderer3D 가 쓰고 여기서는 HDR, 그림자, 바깥선, 모서리 어둠, 점광 그림자 칸을 쓴다, 그림자나 점광 그림자가 없으면 그 행렬, 치우침과 아틀라스 칸은 앞의 값 그대로)
 	//==============================================================================
 	fn write_frame_block_values(&self, values: &mut [f32; FRAME_BLOCK_FLOAT_COUNT]) {
 		self.renderer.write_frame_block_values(values);
@@ -5038,8 +5104,6 @@ impl ToonRenderer {
 		values[63] = ambient_occlusion_input.map(|input| input.origin[1] as f32).unwrap_or(0.0);
 		// 모서리 어둠이 직접 빛에 미치는 몫. (걸지 않았으면 0)
 		values[168] = ambient_occlusion_input.map(|input| input.direct_lighting_strength as f32).unwrap_or(0.0);
-		// 프레임 시각. (set_frame_time 의 초, 블록 끝의 std140 채움 자리라 블록 크기는 그대로)
-		values[169] = self.frame_time as f32;
 		// 점광 그림자. (칸 넷의 자리, 앞, 위, 첫 칸과 점광마다의 칸 번호, 없으면 0)
 		values[68..164].fill(0.0);
 		if let Some(local_shadow_input) = self.read_active_local_shadow_input() {
@@ -5814,8 +5878,8 @@ impl ToonRenderer {
 		self.bind_texture_unit(gl, MASK_TEXTURE_UNIT, options.mask_texture);
 		self.bind_texture_unit(gl, SHADE_COLOR_TEXTURE_UNIT, options.shade_color_texture);
 		self.bind_texture_unit(gl, FACE_SHADOW_TEXTURE_UNIT, options.face_shadow_texture);
-		// 머리카락 이동 텍스처는 하이라이트를 켠 그리기만 묶는다. (원본 DRAW_STATE_HAIR_SHIFT_TEXTURE)
-		self.bind_texture_unit(gl, HAIR_SHIFT_TEXTURE_UNIT, if is_hair_highlight_given(&options) { options.hair_shift_texture } else { None });
+		// 컨트롤 텍스처는 머리카락 하이라이트 이동을 쓰는 그리기만 묶는다. (원본 DRAW_STATE_CONTROL_TEXTURE)
+		self.bind_texture_unit(gl, CONTROL_TEXTURE_UNIT, read_bound_control_texture(&options));
 		ToonRenderer::bind_texture_2d(gl, LOCAL_SHADOW_TEXTURE_UNIT, self.read_active_local_shadow_input().map(|local_shadow_input| local_shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		if let Some(ambient_occlusion_input) = self.ambient_occlusion_input.as_ref() {
 			ToonRenderer::bind_texture_2d(gl, AMBIENT_OCCLUSION_TEXTURE_UNIT, ambient_occlusion_input.texture);
@@ -6133,44 +6197,6 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 프레임 시각 설정. (원본 setFrameTime, 셰이더의 시간 애니메이션이 읽는 초, 프레임 블록 ToonFrame 의 frameTime, 기본 0)
-	/// - 유니티 셰이더의 _Time, 언리얼 머티리얼의 Time 노드와 같은 뜻이다. ToonDrawQueue 의 그리기와 ToonView3D 는 엔진 시각(TimeManager::get_time)을 스스로 넘긴다.
-	/// - 렌더러를 바로 쓰면 그리기 전에 넘긴다. 바뀌면 다음 그리기부터 프레임 블록에 들어간다. 쓰는 기능이 없으면 화면은 그대로다.
-	///
-	/// # 인자
-	/// - `seconds`: 프레임 시각. (초, 수가 아니면 0)
-	///
-	/// # 예제
-	/// 엔진 없이 렌더러를 쓸 때 프레임마다 시각 넘기기
-	/// ```rust,no_run
-	/// use vanilla::ToonRenderer;
-	///
-	/// fn draw_frame(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, seconds: f64) {
-	/// 	renderer.set_frame_time(seconds);
-	/// 	assert_eq!(renderer.get_frame_time(), seconds);
-	/// 	let _ = gl;
-	/// }
-	/// ```
-	//==============================================================================
-	pub fn set_frame_time(&mut self, seconds: f64) {
-		let frame_time = if seconds.is_finite() { seconds } else { 0.0 };
-		if frame_time != self.frame_time {
-			self.frame_time = frame_time;
-			self.renderer.mark_frame_changed();
-		}
-	}
-
-	//==============================================================================
-	/// 프레임 시각 반환. (원본 getFrameTime, set_frame_time 의 값, 기본 0)
-	///
-	/// # 돌려줌
-	/// 프레임 시각. (초)
-	//==============================================================================
-	pub fn get_frame_time(&self) -> f64 {
-		self.frame_time
-	}
-
-	//==============================================================================
 	/// HDR 출력 설정. (true 면 감마를 걸지 않은 선형 색을 낸다, ToonPostProcess 의 실수 렌더 타겟에 그릴 때)
 	///
 	/// # 인자
@@ -6397,7 +6423,7 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 덜어 낼 기능 설정. (원본 setFeatureQualityMask, 품질 항목 ToonFeatureMask 와 같은 값, 언리얼 r.MaterialQualityLevel 처럼 셰이더 갈래를 덜어 낸 변형으로 그린다)
-	/// - 값 = 그리기 낱말 비트 x 65536 + 빛 낱말 비트. (get_shader() 의 read_material_keyword_mask 와 read_scene_keyword_mask 로 짓는다, read_feature_quality_mask)
+	/// - 값 = 그리기 낱말 비트 x 4194304 + 빛 낱말 비트. (get_shader() 의 read_material_keyword_mask 와 read_scene_keyword_mask 로 짓는다, read_feature_quality_mask)
 	/// - 덜어 낸 갈래는 그 그리기가 켜도 셰이더에서 빠진다. alphaTest 와 해 그림자 거르기 두 비트(softShadow, shadowCompare)는 덜지 않는다.
 	/// - 덜어 낸 변형을 짓는 동안(병렬 컴파일, set_async_program_build) 대신 그리는 모든 갈래를 켠 기본 몸과 점광을 넓힌 변형도 덜어 낸 갈래의 값을 꺼 올려 그 갈래가 보이지 않는다. (짓는 동안의 화면 = 다 지은 뒤의 화면)
 	/// - 부르면 품질 항목 ToonFeatureMask 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
@@ -6413,7 +6439,7 @@ impl ToonRenderer {
 	/// fn reduce_features(gl: &vanilla::GlContext) -> Result<(), String> {
 	/// 	let mut renderer = ToonRenderer::new(gl)?;
 	/// 	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["matcap", "rim"])?);
-	/// 	assert_eq!(renderer.get_feature_quality_mask(), 8 * 65536 + 4);
+	/// 	assert_eq!(renderer.get_feature_quality_mask(), 8 * 4194304 + 4);
 	/// 	Ok(())
 	/// }
 	/// ```
@@ -6442,7 +6468,7 @@ impl ToonRenderer {
 	/// 덜어 낼 기능 반환. (원본 getFeatureQualityMask, 덜지 않는 갈래와 모르는 비트를 버린 값)
 	///
 	/// # 돌려줌
-	/// 덜어 낼 기능 비트. (그리기 낱말 비트 x 65536 + 빛 낱말 비트)
+	/// 덜어 낼 기능 비트. (그리기 낱말 비트 x 4194304 + 빛 낱말 비트)
 	//==============================================================================
 	pub fn get_feature_quality_mask(&self) -> u64 {
 		self.feature_quality_mask
@@ -6463,7 +6489,7 @@ impl ToonRenderer {
 	/// use vanilla::ToonRenderer;
 	///
 	/// let feature_mask = ToonRenderer::read_feature_quality_mask(&["normalMap", "specular"]).unwrap();
-	/// assert_eq!(feature_mask, 64 * 65536 + 512);
+	/// assert_eq!(feature_mask, 64 * 4194304 + 512);
 	/// assert!(ToonRenderer::read_feature_quality_mask(&["unknown"]).is_err());
 	/// ```
 	//==============================================================================
@@ -7005,6 +7031,15 @@ mod tests {
 		assert_eq!(word_names, define_names);
 		assert_eq!(TOON_DRAW_FEATURE_ALL, (1 << TOON_DRAW_FEATURE_LIST.len()) - 1);
 		assert_eq!(TOON_LIGHT_FEATURE_ALL, (1 << TOON_LIGHT_FEATURE_LIST.len()) - 1);
+		// 그리기 갈래 비트는 툰 셰이더가 남긴 비트(프로그램 칸)를 건너뛰고 주는 비트와 같다. (원본 TOON_DRAW_FEATURE_BIT_LIST)
+		let toon_shader = read_toon_shader();
+		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), TOON_PROGRAM_SLOT_BITS);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), TOON_DRAW_FEATURE_ALL);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), TOON_LIGHT_FEATURE_ALL);
+		for (index, name) in TOON_DRAW_FEATURE_LIST.iter().enumerate() {
+			assert_eq!(toon_shader.read_material_keyword_bit(name), TOON_DRAW_FEATURE_BIT_LIST[index], "{}", name);
+		}
+		assert_eq!(TOON_DRAW_FEATURE_ALL & TOON_PROGRAM_SLOT_BITS, 0);
 		assert!(TOON_DRAW_FEATURE_MORPH > TOON_DRAW_FEATURE_ALL);
 		// 지울 갈래는 낱말과 상관없이 예전 차례다. (셰이더 글이 바이트까지 같다)
 		assert_eq!(ToonRenderer::read_disabled_features(TOON_DRAW_FEATURE_ALL ^ TOON_DRAW_FEATURE_SHADOW, TOON_LIGHT_FEATURE_ALL ^ TOON_LIGHT_FEATURE_RIM), vec!["rim", "shadow"]);

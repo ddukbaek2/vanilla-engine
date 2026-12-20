@@ -125,6 +125,15 @@ pub enum IndirectMode {
 //==============================================================================
 pub const SHADER_MAXIMUM_SAMPLERS: usize = 16;
 
+/// 재질 낱말에서 키워드와 남긴 비트가 쓰는 비트 수. (비트 0 ~ 30, 원본 SHADER_MATERIAL_KEYWORD_BIT_COUNT, 원본의 32 비트 정수 연산과 같게 부호 칸 31 은 쓰지 않는다)
+const SHADER_MATERIAL_KEYWORD_BIT_COUNT: u32 = 31;
+/// 장면 낱말에서 키워드가 쓰는 비트 수. (비트 0 ~ 21, 원본 SHADER_SCENE_KEYWORD_BIT_COUNT)
+const SHADER_SCENE_KEYWORD_BIT_COUNT: u32 = 22;
+/// 변형 열쇠에서 재질 낱말에 곱하는 수. (2^22, 원본 SHADER_VARIANT_KEY_SCALE, 재질 낱말 31 비트와 곱해 2^53 안이라 원본의 수로도 정확하다)
+pub(crate) const SHADER_VARIANT_KEY_SCALE: u64 = 4194304;
+/// 변형 열쇠의 가장 큰 값. (2^53 - 1, 원본 Number.MAX_SAFE_INTEGER)
+const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
+
 //==============================================================================
 /// 셰이더의 내장 샘플러 하나. (원본 Shader 설명의 samplerList 칸)
 /// - keyword 키워드가 켜져 있으면 프로그램이 쓰고, requires 가 있으면 그 키워드도 켜져야 쓴다. (재질 키워드나 장면 키워드 어느 쪽이든)
@@ -197,10 +206,12 @@ pub struct ShaderDescription<'a> {
 	pub name: &'a str,
 	/// 내는 패스.
 	pub pass_list: &'a [ShaderPass],
-	/// 재질 키워드. (자리 i 가 재질 키워드 마스크의 비트 i, 31 개까지)
+	/// 재질 키워드. (자리 i 가 남긴 비트를 건너뛴 i 번째 비트, 남긴 비트가 없으면 비트 i, 남긴 비트와 합쳐 31 개까지)
 	pub material_keyword_list: &'a [&'a str],
-	/// 장면 키워드. (자리 i 가 장면 키워드 마스크의 비트 i, 31 개까지)
+	/// 장면 키워드. (자리 i 가 장면 키워드 마스크의 비트 i, 22 개까지)
 	pub scene_keyword_list: &'a [&'a str],
+	/// 재질 낱말에서 키워드에 주지 않을 비트. (원본 reservedMaterialKeywordMask, 기본 0, 렌더러가 프로그램 칸을 고르는 비트를 재질 낱말에 같이 둘 때, 비트 31 은 쓸 수 없다)
+	pub reserved_material_keyword_mask: u32,
 	/// 꺼진 키워드를 정의로 넣는 차례. (소스 글의 차례, 비면 재질 키워드 다음 장면 키워드)
 	pub keyword_order: &'a [&'a str],
 	/// 내장 샘플러. (키워드가 켜면 쓰는 것, 샘플러 한도 셈)
@@ -262,21 +273,29 @@ pub struct Shader {
 	indirect_mode_list: Vec<IndirectMode>,
 	full_material_keyword_mask: u32,
 	full_scene_keyword_mask: u32,
+	/// 재질 키워드 자리마다의 비트. (남긴 비트를 건너뛴 차례)
+	material_keyword_bits: Vec<u32>,
+	/// 재질 낱말에서 키워드가 받지 않는 비트. (렌더러의 프로그램 칸 비트)
+	reserved_material_keyword_mask: u32,
 	compose_sources: Option<ShaderComposeFunction>,
 }
 
 impl Shader {
 	//==============================================================================
 	/// 셰이더 짓기. (원본 new Shader(description))
-	/// - 키워드가 갈래마다 31 개를 넘거나, 정의 차례나 샘플러에 모르는 키워드가 있으면 패닉한다. (원본은 던진다)
+	/// - 재질 키워드가 남긴 비트를 뺀 31 비트에 담기지 않거나, 장면 키워드가 22 개를 넘거나, 비트 31 을 남기거나, 정의 차례나 샘플러에 모르는 키워드가 있으면 패닉한다. (원본은 던진다)
+	/// - 재질 키워드는 남긴 비트(reserved_material_keyword_mask)를 건너뛰고 낮은 비트부터 차례로 받는다.
 	//==============================================================================
 	pub fn new(description: ShaderDescription) -> Shader {
 		let name = String::from(description.name);
-		assert!(description.material_keyword_list.len() <= 31 && description.scene_keyword_list.len() <= 31, "Shader {}: keywords are limited to 31 per group", name);
+		let reserved_material_keyword_mask = description.reserved_material_keyword_mask;
+		assert!(reserved_material_keyword_mask >> SHADER_MATERIAL_KEYWORD_BIT_COUNT == 0, "Shader {}: reserved material bits must be within bits 0 to {}", name, SHADER_MATERIAL_KEYWORD_BIT_COUNT - 1);
+		let material_keyword_bits: Vec<u32> = (0..SHADER_MATERIAL_KEYWORD_BIT_COUNT).map(|bit_index| 1u32 << bit_index).filter(|bit| reserved_material_keyword_mask & bit == 0).take(description.material_keyword_list.len()).collect();
+		assert!(material_keyword_bits.len() == description.material_keyword_list.len() && description.scene_keyword_list.len() <= SHADER_SCENE_KEYWORD_BIT_COUNT as usize, "Shader {}: keywords do not fit the words (material {}, free bits {}, scene {}, scene limit {})", name, description.material_keyword_list.len(), material_keyword_bits.len(), description.scene_keyword_list.len(), SHADER_SCENE_KEYWORD_BIT_COUNT);
 		let material_keyword_list: Vec<String> = description.material_keyword_list.iter().map(|keyword| String::from(*keyword)).collect();
 		let scene_keyword_list: Vec<String> = description.scene_keyword_list.iter().map(|keyword| String::from(*keyword)).collect();
 		let keyword_order: Vec<String> = if description.keyword_order.is_empty() { material_keyword_list.iter().chain(scene_keyword_list.iter()).cloned().collect() } else { description.keyword_order.iter().map(|keyword| String::from(*keyword)).collect() };
-		let full_material_keyword_mask = if material_keyword_list.is_empty() { 0 } else { (1u32 << material_keyword_list.len()) - 1 };
+		let full_material_keyword_mask = material_keyword_bits.iter().fold(0u32, |mask, bit| mask | bit);
 		let full_scene_keyword_mask = if scene_keyword_list.is_empty() { 0 } else { (1u32 << scene_keyword_list.len()) - 1 };
 		let mut shader = Shader {
 			id: NEXT_SHADER_ID.fetch_add(1, Ordering::Relaxed),
@@ -289,6 +308,8 @@ impl Shader {
 			indirect_mode_list: if description.indirect_mode_list.is_empty() { vec![IndirectMode::Hemisphere] } else { description.indirect_mode_list.to_vec() },
 			full_material_keyword_mask,
 			full_scene_keyword_mask,
+			material_keyword_bits,
+			reserved_material_keyword_mask,
 			compose_sources: description.compose_sources,
 		};
 		for keyword in shader.keyword_order.iter() {
@@ -333,7 +354,7 @@ impl Shader {
 	}
 
 	//==============================================================================
-	/// 재질 키워드. (자리 i 가 비트 i)
+	/// 재질 키워드. (자리 i 의 비트는 read_material_keyword_bit, 남긴 비트가 없으면 비트 i)
 	//==============================================================================
 	pub fn get_material_keyword_list(&self) -> &[String] {
 		&self.material_keyword_list
@@ -350,7 +371,7 @@ impl Shader {
 	/// 재질 키워드 하나의 비트. (모르는 이름이면 0)
 	//==============================================================================
 	pub fn read_material_keyword_bit(&self, name: &str) -> u32 {
-		self.material_keyword_list.iter().position(|keyword| keyword == name).map(|index| 1u32 << index).unwrap_or(0)
+		self.material_keyword_list.iter().position(|keyword| keyword == name).map(|index| self.material_keyword_bits[index]).unwrap_or(0)
 	}
 
 	//==============================================================================
@@ -409,6 +430,47 @@ impl Shader {
 	//==============================================================================
 	pub fn is_full_keyword_mask(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> bool {
 		material_keyword_mask & self.full_material_keyword_mask == self.full_material_keyword_mask && scene_keyword_mask & self.full_scene_keyword_mask == self.full_scene_keyword_mask
+	}
+
+	//==============================================================================
+	/// 재질 낱말에서 키워드에 주지 않은 비트. (원본 getReservedMaterialKeywordMask, 생성 때 받은 reserved_material_keyword_mask)
+	//==============================================================================
+	pub fn get_reserved_material_keyword_mask(&self) -> u32 {
+		self.reserved_material_keyword_mask
+	}
+
+	//==============================================================================
+	/// 두 낱말을 변형 하나의 열쇠로 엮기. (원본 Shader.readVariantKey, 재질 낱말 x 4194304 + 장면 낱말, 2^53 안의 정수)
+	/// - 재질 낱말은 비트 31 개, 장면 낱말은 비트 22 개 안이어야 되풀 수 있다. 렌더러의 변형 열쇠와 품질 항목 ToonFeatureMask 의 값이 이 꼴이다.
+	///
+	/// # 예제
+	/// 툰 몸 변형의 두 낱말을 열쇠로 엮고 되풀기
+	/// ```rust
+	/// use vanilla::{Shader, ShaderLibrary};
+	///
+	/// let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+	/// let material_keyword_mask = toon_shader.read_material_keyword_mask(&["baseTexture", "shadow"]).unwrap();
+	/// let scene_keyword_mask = toon_shader.read_scene_keyword_mask(&["rim"]).unwrap();
+	/// let variant_key = Shader::read_variant_key(material_keyword_mask, scene_keyword_mask);
+	/// assert_eq!(variant_key, 33 * 4194304 + 4);
+	/// assert_eq!(Shader::read_variant_keyword_masks(variant_key), (material_keyword_mask, scene_keyword_mask));
+	/// ```
+	//==============================================================================
+	pub fn read_variant_key(material_keyword_mask: u32, scene_keyword_mask: u32) -> u64 {
+		material_keyword_mask as u64 * SHADER_VARIANT_KEY_SCALE + scene_keyword_mask as u64
+	}
+
+	//==============================================================================
+	/// 변형 열쇠를 두 낱말로 되풀기. (원본 Shader.readVariantKeywordMasks, read_variant_key 의 거꾸로, 2^53 - 1 을 넘으면 두 낱말 0)
+	///
+	/// # 돌려줌
+	/// (재질 낱말, 장면 낱말).
+	//==============================================================================
+	pub fn read_variant_keyword_masks(variant_key: u64) -> (u32, u32) {
+		if variant_key > SHADER_VARIANT_KEY_MAXIMUM {
+			return (0, 0);
+		}
+		((variant_key / SHADER_VARIANT_KEY_SCALE) as u32, (variant_key % SHADER_VARIANT_KEY_SCALE) as u32)
 	}
 
 	//==============================================================================
@@ -549,5 +611,86 @@ impl ShaderLibrary {
 	pub fn read_name_list() -> Vec<String> {
 		ShaderLibrary::ensure_builtin_shaders();
 		SHADER_TABLE.with(|table| table.borrow().iter().map(|shader| String::from(shader.get_name())).collect())
+	}
+}
+
+//==============================================================================
+// 셰이더 키워드 낱말 시험. (원본 tests/graphics3d/shaderkeywordword.test.mjs 와 같은 값)
+// - 재질 낱말의 남긴 비트(툰의 LOD 교차 페이드 14, 모프 30)를 키워드가 건너뛰는지, 지금 툰 그리기 갈래 14 개가 비트 0 ~ 13 그대로인지 본다.
+// - 재질 낱말 31 비트, 장면 낱말 22 비트가 차면 셰이더를 지을 때 패닉하는지, 두 낱말을 엮은 변형 열쇠가 가장 큰 값까지 되풀리는지 본다.
+//==============================================================================
+#[cfg(test)]
+mod keyword_word_tests {
+	use super::*;
+	use crate::graphics3d::toon::toonrenderer::ToonRenderer;
+	use std::collections::HashSet;
+
+	const LOD_FADE_BIT: u32 = 16384;
+	const MORPH_BIT: u32 = 1073741824;
+
+	// 소스를 내지 않는 셰이더 짓기. (이름 material0.., scene0..)
+	fn create_shader(material_count: usize, scene_count: usize, reserved_mask: u32) -> Shader {
+		let material_names: Vec<String> = (0..material_count).map(|index| format!("material{}", index)).collect();
+		let scene_names: Vec<String> = (0..scene_count).map(|index| format!("scene{}", index)).collect();
+		let material_list: Vec<&str> = material_names.iter().map(|name| name.as_str()).collect();
+		let scene_list: Vec<&str> = scene_names.iter().map(|name| name.as_str()).collect();
+		Shader::new(ShaderDescription { name: "test/keywordword", pass_list: &[ShaderPass::Forward], material_keyword_list: &material_list, scene_keyword_list: &scene_list, reserved_material_keyword_mask: reserved_mask, ..ShaderDescription::default() })
+	}
+
+	fn is_panicked(material_count: usize, scene_count: usize, reserved_mask: u32) -> bool {
+		std::panic::catch_unwind(|| {
+			create_shader(material_count, scene_count, reserved_mask);
+		}).is_err()
+	}
+
+	#[test]
+	fn keyword_words() {
+		// 1. 툰 셰이더: 지금 그리기 갈래는 비트 0 ~ 13 그대로, 남긴 비트는 LOD 교차 페이드와 모프.
+		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
+		assert_eq!(toon_draw_list.len(), 14);
+		for (index, name) in toon_draw_list.iter().enumerate() {
+			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
+		}
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 4095);
+		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
+
+		// 2. 남긴 비트를 건너뛴 자리: 키워드 29 개면 비트 0 ~ 13, 15 ~ 29 를 받는다.
+		let wide_shader = create_shader(29, 22, LOD_FADE_BIT | MORPH_BIT);
+		assert_eq!(wide_shader.read_material_keyword_bit("material13"), 8192);
+		assert_eq!(wide_shader.read_material_keyword_bit("material14"), 32768);
+		assert_eq!(wide_shader.read_material_keyword_bit("material28"), 536870912);
+		assert_eq!(wide_shader.get_full_material_keyword_mask(), 0x7fff_ffff - LOD_FADE_BIT - MORPH_BIT);
+		assert_eq!(wide_shader.get_full_material_keyword_mask() & (LOD_FADE_BIT | MORPH_BIT), 0);
+		assert_eq!(wide_shader.read_scene_keyword_bit("scene21"), 2097152);
+		assert_eq!(wide_shader.read_disabled_keyword_list(wide_shader.get_full_material_keyword_mask() & !32768, u32::MAX), vec!["material14"]);
+		assert_eq!(wide_shader.read_disabled_keyword_list(LOD_FADE_BIT | MORPH_BIT, 0).len(), 29 + 22);
+
+		// 3. 낱말에 담기지 않으면 지을 때 패닉한다.
+		let previous_hook = std::panic::take_hook();
+		std::panic::set_hook(Box::new(|_| {}));
+		let panicked = [is_panicked(30, 0, LOD_FADE_BIT | MORPH_BIT), is_panicked(31, 0, 0), is_panicked(32, 0, 0), is_panicked(0, 23, 0), is_panicked(1, 0, 1u32 << 31)];
+		std::panic::set_hook(previous_hook);
+		assert_eq!(panicked, [true, false, true, true, true]);
+
+		// 4. 변형 열쇠: 두 낱말을 엮고 되푼다. (가장 큰 값은 2^53 - 1)
+		assert_eq!(Shader::read_variant_key(0x7fff_ffff, (1 << 22) - 1), 9007199254740991);
+		let sample_list = [(0, 0), (1, 0), (0, 1), (16383, 4095), (MORPH_BIT | LOD_FADE_BIT | 16383, 4095), (wide_shader.get_full_material_keyword_mask(), (1 << 22) - 1), (0x7fff_ffff, (1 << 22) - 1), (536870912, 2097152)];
+		for (material_keyword_mask, scene_keyword_mask) in sample_list {
+			assert_eq!(Shader::read_variant_keyword_masks(Shader::read_variant_key(material_keyword_mask, scene_keyword_mask)), (material_keyword_mask, scene_keyword_mask));
+		}
+		let mut key_set = HashSet::new();
+		for material_bit in 0..31 {
+			for scene_bit in 0..22 {
+				key_set.insert(Shader::read_variant_key(1 << material_bit, 1 << scene_bit));
+			}
+		}
+		assert_eq!(key_set.len(), 31 * 22);
+		assert_eq!(Shader::read_variant_keyword_masks(u64::MAX), (0, 0));
+
+		// 5. 품질 덜기 값은 변형 열쇠와 같은 꼴이다.
+		assert_eq!(ToonRenderer::read_feature_quality_mask(&["matcap", "rim"]).unwrap(), Shader::read_variant_key(8, 4));
+		assert_eq!(ToonRenderer::read_feature_quality_mask(&["matcap", "rim"]).unwrap(), 8 * 4194304 + 4);
 	}
 }

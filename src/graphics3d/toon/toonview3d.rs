@@ -36,7 +36,8 @@ use crate::core::node::worldnode::NodeTransform;
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, ToonRenderer};
+use crate::graphics3d::renderer3d::apply_engine_frame_time;
+use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer};
 
 /// 렌더 스케일 최솟값.

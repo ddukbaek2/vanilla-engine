@@ -4,6 +4,7 @@
 //!   기기와 상관없이 짓지 않고 건너뛰며(그림자, 바깥선, 몸 모두) 엔진 오류 길(ShaderBuildFailed)로 무엇이 몇 개인지 한 번 알린다.
 //! - 넘지 않는 그리기는 그대로 그린다. 모든 갈래를 켠 몸이 한도를 넘는 머티리얼도 그리기가 켠 갈래가 적으면 그 갈래만 지은 몸으로 그린다.
 //! - 모서리 어둠 샘플러를 더해야 넘는 그리기는 모서리 어둠 없이 그리고 알린다. prepare_material 은 모든 갈래를 켠 몸이 넘으면 false 와 알림이다.
+//! - 컨트롤 텍스처(control_texture, 머리카락 이동을 켠 그리기)도 내장 샘플러로 센다. 옛 꼴 hair_shift_texture 로 그린 넘는 그리기도 같은 셈으로 건너뛴다.
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 192 x 96 프레임버퍼(RGBA8, 깊이 24, MSAA 없음)에 그린다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test toonsamplerlimit
@@ -158,7 +159,8 @@ fn main() {
 		shade_color_texture: Some(make_texture(gl, &renderer, 8, true)),
 		face_shadow_texture: Some(make_texture(gl, &renderer, 9, false)),
 		hair_highlight_strength: 1.0,
-		hair_shift_texture: Some(make_texture(gl, &renderer, 10, false)),
+		control_texture: Some(make_texture(gl, &renderer, 10, false)),
+		hair_shift_scale: 1.0,
 		..ToonDrawOptions::default()
 	};
 	let scene = Scene {
@@ -177,6 +179,10 @@ fn main() {
 	let over_count = read_toon_solid_sampler_count(Some(&wide.material), false, &[]);
 	let over_frame_list = [draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, over_options)]), draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, over_options)])];
 	let over_error_list: Vec<GraphicError> = error_list.borrow().clone();
+	// 1-1. 옛 꼴 hair_shift_texture 로 같은 갈래를 켠 넘는 그리기. (같은 열쇠라 다시 알리지 않고 건너뛴다)
+	let legacy_over_options = ToonDrawOptions { control_texture: None, hair_shift_scale: 0.0, hair_shift_texture: Some(make_texture(gl, &renderer, 13, false)), ..over_options };
+	let legacy_over_frame = draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, legacy_over_options)]);
+	let legacy_over_error_count = error_list.borrow().len();
 	// 2. 넘지 않는 그리기: 같은 머티리얼에 내장 갈래를 적게. (모든 갈래를 켠 몸은 없어도 그린다)
 	let fit_options = ToonDrawOptions { material: Some(&wide.material), textures: &wide_textures, light_set: Some(&ramp_light_set), base_color_texture: Some(make_texture(gl, &renderer, 11, true)), normal_texture: Some(make_texture(gl, &renderer, 12, false)), ..ToonDrawOptions::default() };
 	let fit_frame = draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, fit_options)]);
@@ -232,7 +238,9 @@ fn main() {
 	check(&mut check_count, over_error_list.len() == 1, &format!("넘는 그리기 알림은 한 번 ({})", over_error_list.len()));
 	check(&mut check_count, over_error_list[0].kind == GraphicErrorKind::ShaderBuildFailed && over_error_list[0].name.contains("wideProbe"), "알림의 kind 와 머티리얼 이름");
 	let over_message = &over_error_list[0].error;
-	check(&mut check_count, over_message.contains("21 개") && over_message.contains("머티리얼 텍스처 8 개") && over_message.contains("내장 13 개") && over_message.contains("hairShiftTexture"), &format!("알림 글이 무엇이 몇 개인지 말함 ({})", over_message));
+	check(&mut check_count, over_message.contains("21 개") && over_message.contains("머티리얼 텍스처 8 개") && over_message.contains("내장 13 개") && over_message.contains("controlTexture"), &format!("알림 글이 무엇이 몇 개인지 말함 ({})", over_message));
+	let legacy_over_skipped = count_different_pixels(&legacy_over_frame, &reference);
+	check(&mut check_count, legacy_over_skipped == 0 && legacy_over_error_count == 1, &format!("옛 꼴 hair_shift_texture 로 넘는 그리기도 건너뛰고 다시 알리지 않음 (바뀐 화소 {}, 알림 {})", legacy_over_skipped, legacy_over_error_count));
 	check(&mut check_count, fit_drawn > 500 && plain_fit_drawn > 500, &format!("같은 머티리얼도 켠 갈래가 적으면 그림 ({}, {})", fit_drawn, plain_fit_drawn));
 	check(&mut check_count, error_count_after_fit == 1, "넘지 않는 그리기는 알리지 않음");
 	check(&mut check_count, narrow_drawn > 500 && error_count_after_narrow == 1, "한도에 꼭 맞는 16 개는 그대로 그림");

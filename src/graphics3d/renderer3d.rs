@@ -493,6 +493,8 @@ pub struct Renderer3D {
 	pub(crate) view_rotation: [f32; 9],
 	/// 이번 프레임의 카메라 기울임을 되돌리는 각. (라디안, 천사 고리)
 	pub(crate) camera_roll: f64,
+	/// 셰이더 시간 애니메이션이 읽는 프레임 시각. (초, 원본 #frameTime, set_frame_time, 프레임 블록의 frameTime)
+	frame_time: f64,
 	/// 카메라 상대 렌더링을 켰는지. (원본 #isCameraRelativeRendering, set_camera_relative_rendering)
 	pub(crate) is_camera_relative_rendering: bool,
 	/// 지금 패스가 렌더 원점을 뺀 값으로 그리는지. (원본 #isRelativePass)
@@ -544,6 +546,7 @@ impl Renderer3D {
 			is_scissor_applied: false,
 			view_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
 			camera_roll: 0.0,
+			frame_time: 0.0,
 			is_camera_relative_rendering: false,
 			is_relative_pass: false,
 			render_origin: [0.0; 3],
@@ -1214,6 +1217,45 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 프레임 시각 설정. (원본 setFrameTime, 셰이더의 시간 애니메이션이 읽는 초, 프레임 블록의 frameTime, 기본 0)
+	/// - 유니티 셰이더의 _Time, 언리얼 머티리얼의 Time 노드와 같은 뜻이다. ToonDrawQueue 의 그리기와 ToonView3D 는 엔진 시각(TimeManager::get_time)을 스스로 넘긴다.
+	/// - 렌더러를 바로 쓰면 그리기 전에 넘긴다. 바뀌면 다음 그리기부터 프레임 블록에 들어간다. 쓰는 기능이 없으면 화면은 그대로다.
+	/// - 프레임 블록은 셰이딩 모형이 같이 쓰는 바탕 칸이라 시각도 바탕(Renderer3D)에 둔다. (ToonRenderer 도 Deref 로 이 함수를 그대로 쓴다)
+	///
+	/// # 인자
+	/// - `seconds`: 프레임 시각. (초, 수가 아니면 0)
+	///
+	/// # 예제
+	/// 엔진 없이 렌더러를 쓸 때 프레임마다 시각 넘기기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn draw_frame(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, seconds: f64) {
+	/// 	renderer.set_frame_time(seconds);
+	/// 	assert_eq!(renderer.get_frame_time(), seconds);
+	/// 	let _ = gl;
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_frame_time(&mut self, seconds: f64) {
+		let frame_time = if seconds.is_finite() { seconds } else { 0.0 };
+		if frame_time != self.frame_time {
+			self.frame_time = frame_time;
+			self.mark_frame_changed();
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 시각 반환. (원본 getFrameTime, set_frame_time 의 값, 기본 0)
+	///
+	/// # 돌려줌
+	/// 프레임 시각. (초)
+	//==============================================================================
+	pub fn get_frame_time(&self) -> f64 {
+		self.frame_time
+	}
+
+	//==============================================================================
 	/// 기억한 GL 묶음 잊기. (원본 forgetAllUniformValues 의 바탕 몫, 프레임 블록과 재질 블록 묶음을 잊는다)
 	//==============================================================================
 	pub(crate) fn forget_all_uniform_values(&self) {
@@ -1374,7 +1416,7 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
-	/// 프레임 블록의 값 쓰기. (바탕의 칸: 보기와 투영, 카메라 자리와 방향, 보기 돌림, 카메라 기울임, 원본 writeFrameBlockValues)
+	/// 프레임 블록의 값 쓰기. (바탕의 칸: 보기와 투영, 카메라 자리와 방향, 보기 돌림, 카메라 기울임, 프레임 시각, 원본 writeFrameBlockValues)
 	///
 	/// # 인자
 	/// - `values`: 쓸 곳.
@@ -1398,6 +1440,8 @@ impl Renderer3D {
 		}
 		values[56] = self.camera_roll.cos() as f32;
 		values[57] = self.camera_roll.sin() as f32;
+		// 프레임 시각. (set_frame_time 의 초, 블록 끝의 std140 채움 자리라 블록 크기는 그대로)
+		values[169] = self.frame_time as f32;
 	}
 
 	//==============================================================================
@@ -3831,4 +3875,15 @@ impl Drop for ToonTextureFuture {
 	fn drop(&mut self) {
 		self.delete_pending_texture();
 	}
+}
+
+//==============================================================================
+/// 엔진 시각을 렌더러의 프레임 시각으로 넘기기. (원본 applyEngineFrameTime, DrawQueue3D 와 ToonView3D 가 그리기 전에 부른다, 엔진이 없으면 렌더러 값 그대로)
+//==============================================================================
+pub(crate) fn apply_engine_frame_time(renderer: &mut Renderer3D) {
+	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
+		return;
+	};
+	let time = engine.get_time_manager().get_time();
+	renderer.set_frame_time(time);
 }

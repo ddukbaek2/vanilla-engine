@@ -197,7 +197,10 @@ fn program_source_hash_matches_table() {
 	let table = &mut source_table;
 	// 툰 렌더러. (GL 없이 짓는 소스)
 	let gamma = ColorSpace::Gamma;
-	let draw_feature_all: u32 = (1 << DRAW_FEATURE_NAMES.len()) - 1;
+	// 그리기 낱말 비트는 툰 셰이더가 준다. (프로그램 칸 비트 14, 30 을 건너뛰니 자리 i 가 비트 i 라고 셈하지 않는다)
+	let toon_shader = crate::graphics3d::shader::ShaderLibrary::find("vanilla/toon").unwrap();
+	let draw_feature_bit_list: Vec<u32> = DRAW_FEATURE_NAMES.iter().map(|name| toon_shader.read_material_keyword_bit(name)).collect();
+	let draw_feature_all: u32 = draw_feature_bit_list.iter().fold(0, |mask, bit| mask | bit);
 	let light_feature_all: u32 = (1 << LIGHT_FEATURE_NAMES.len()) - 1;
 	add_sources(table, "toon/default", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
 	add_sources(table, "toon/linear", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, false, None, 0, false), Some(&TOON_SET_NAMES));
@@ -205,7 +208,7 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "toon/morph", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, true, None, 0, false), Some(&TOON_SET_NAMES));
 	add_sources(table, "toon/shadowalphatest", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all, true)[3..], Some(&["depthalphatest"]));
 	for (index, name) in DRAW_FEATURE_NAMES.iter().enumerate() {
-		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all & !(1 << index)), light_feature_all, false);
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all & !draw_feature_bit_list[index]), light_feature_all, false);
 		add_sources(table, &format!("toon/drawoff/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
 	for (index, name) in LIGHT_FEATURE_NAMES.iter().enumerate() {
