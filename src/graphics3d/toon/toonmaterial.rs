@@ -66,29 +66,9 @@
 //! <!-- image: toon-material.webp -->
 //==============================================================================
 use crate::graphics3d::materialbase::{CullMode, MaterialBase};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-/// 인스턴스 꼴에 넣을 수 있는 사용자 어트리뷰트 수의 상한. (어트리뷰트 자리 13, 14, 15)
-pub const TOON_MAXIMUM_INSTANCE_ATTRIBUTES: usize = 3;
-
-/// 사용자 인스턴스 어트리뷰트의 첫 자리.
-pub const TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION: u32 = 13;
-
-/// 인스턴스 꼴에서 엔진이 모형 행렬로 읽는 이름. (수 16)
-pub const TOON_INSTANCE_MATRIX_NAME: &str = "instanceMatrix";
-
-/// 인스턴스 꼴에서 엔진이 곱하는 색으로 읽는 이름. (수 4)
-pub const TOON_INSTANCE_TINT_NAME: &str = "instanceTint";
-
-/// 인스턴스 꼴에서 화면 공간 바깥선이 인스턴스마다의 선 번호로 읽는 이름. (수 1, 1 ~ TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID)
-pub const TOON_INSTANCE_LINE_ID_NAME: &str = "instanceLineId";
-
-/// 선 번호 어트리뷰트의 자리. (사용자 어트리뷰트의 마지막 자리, 선의 판 셰이더가 이 자리에서 읽는다)
-pub const TOON_INSTANCE_LINE_ID_LOCATION: u32 = TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + TOON_MAXIMUM_INSTANCE_ATTRIBUTES as u32 - 1;
-
-/// 인스턴스 꼴마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 기본, 머티리얼 번호는 MaterialBase 가 준다)
-static NEXT_INSTANCE_LAYOUT_ID: AtomicU32 = AtomicU32::new(1);
+pub use crate::graphics3d::renderer3d::{ToonInstanceAttribute, TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION, TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_LINE_ID_NAME, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME, TOON_MAXIMUM_INSTANCE_ATTRIBUTES};
+use crate::graphics3d::renderer3d::InstanceLayout3D;
 
 //==============================================================================
 /// 섞는 방식. (Alpha 는 곧은 알파 SRC_ALPHA, Premultiplied 는 미리 곱한 알파 ONE, Additive 는 더하기 ONE, ONE)
@@ -481,213 +461,18 @@ fn remove_line_comments(source: &str) -> String {
 }
 
 //==============================================================================
-/// 인스턴스 어트리뷰트 하나. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
+/// 인스턴스 꼴. (옛 이름, Renderer3D 가 쓰는 InstanceLayout3D 와 같은 타입)
 ///
 /// # 예제
-/// 사용자 어트리뷰트의 자리 읽기
+/// 옛 이름으로 꼴 짓기
 /// ```rust
-/// use vanilla::ToonInstanceLayout;
+/// use vanilla::{InstanceLayout3D, ToonInstanceLayout};
 ///
-/// let layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceShape", 4)]).unwrap();
-/// let attributes = layout.get_attributes();
-/// assert_eq!(attributes[0].location, None);
-/// assert_eq!((attributes[1].offset, attributes[1].location), (16, Some(13)));
+/// let layout: InstanceLayout3D = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4)]).unwrap();
+/// assert_eq!(layout.get_float_count(), 20);
 /// ```
 //==============================================================================
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToonInstanceAttribute {
-	/// 이름. (셰이더의 in 이름, instanceMatrix 와 instanceTint 는 엔진이 읽는다)
-	pub name: String,
-	/// 수 개수. (instanceMatrix 16, instanceTint 4, 사용자 어트리뷰트 1 ~ 4)
-	pub size: usize,
-	/// 인스턴스 하나 안에서의 자리. (수 단위)
-	pub offset: usize,
-	/// 어트리뷰트 자리. (사용자 어트리뷰트와 instanceLineId 만 Some, 사용자 어트리뷰트는 TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION 부터 차례로)
-	pub location: Option<u32>,
-}
-
-//==============================================================================
-/// 인스턴스 꼴. (머리말 참고, 어트리뷰트 이름과 크기의 차례)
-///
-/// # 예제
-/// 행렬 없이 자리와 크기만 담는 꼴
-/// ```rust,no_run
-/// use vanilla::{ToonBufferUsage, ToonInstanceBuffer, ToonInstanceLayout, ToonMaterialChunks, ToonRenderer};
-///
-/// fn create_scatter(gl: &vanilla::GlContext, renderer: &mut ToonRenderer) -> Result<ToonInstanceBuffer, String> {
-/// 	let instance_layout = ToonInstanceLayout::new(&[("instanceOffset", 3), ("instanceScale", 1), ("instanceTint", 4)])?;
-/// 	let material = renderer.create_material(ToonMaterialChunks {
-/// 		name: String::from("scatter"),
-/// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition = vertex.localPosition * instanceScale + instanceOffset; }"),
-/// 		..ToonMaterialChunks::default()
-/// 	});
-/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout), false);
-/// 	let data = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.5, 1.0, 0.6, 0.6, 1.0];
-/// 	renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)
-/// }
-/// ```
-//==============================================================================
-#[derive(Clone, Debug)]
-pub struct ToonInstanceLayout {
-	id: u32,
-	attribute_list: Vec<ToonInstanceAttribute>,
-	float_count: usize,
-	has_matrix: bool,
-	has_tint: bool,
-	has_line_id: bool,
-}
-
-//==============================================================================
-/// 셰이더 이름으로 쓸 수 있는지. (글자나 _ 로 시작하고 글자, 숫자, _ 만)
-//==============================================================================
-fn is_shader_name(name: &str) -> bool {
-	let mut characters = name.chars();
-	match characters.next() {
-		Some(first) if first.is_ascii_alphabetic() || first == '_' => {
-			characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-		}
-		_ => {
-			false
-		}
-	}
-}
-
-impl ToonInstanceLayout {
-	//==============================================================================
-	/// 생성. ((이름, 크기) 목록, 이름이 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 너무 많으면 Err)
-	///
-	/// # 인자
-	/// - `attributes`: (이름, 크기) 의 배열.
-	///
-	/// # 돌려줌
-	/// 지은 꼴. 이름이 셰이더 이름이 아니거나 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 TOON_MAXIMUM_INSTANCE_ATTRIBUTES 개를 넘으면 Err(까닭 글).
-	//==============================================================================
-	pub fn new(attributes: &[(&str, usize)]) -> Result<ToonInstanceLayout, String> {
-		let mut attribute_list = Vec::new();
-		let mut float_count = 0;
-		let mut has_matrix = false;
-		let mut has_tint = false;
-		let mut name_set = HashSet::new();
-		let mut custom_count = 0usize;
-		let has_line_id = attributes.iter().any(|(name, _)| *name == TOON_INSTANCE_LINE_ID_NAME);
-		let maximum_custom_count = if has_line_id { TOON_MAXIMUM_INSTANCE_ATTRIBUTES - 1 } else { TOON_MAXIMUM_INSTANCE_ATTRIBUTES };
-		for (name, size) in attributes.iter().copied() {
-			if !is_shader_name(name) || !name_set.insert(name) {
-				return Err(format!("인스턴스 어트리뷰트 이름이 맞지 않는다: {}", name));
-			}
-			let mut location = None;
-			if name == TOON_INSTANCE_MATRIX_NAME {
-				if size != 16 {
-					return Err(String::from("instanceMatrix 의 크기는 16 이다."));
-				}
-				has_matrix = true;
-			}
-			else if name == TOON_INSTANCE_TINT_NAME {
-				if size != 4 {
-					return Err(String::from("instanceTint 의 크기는 4 이다."));
-				}
-				has_tint = true;
-			}
-			else if name == TOON_INSTANCE_LINE_ID_NAME {
-				if size != 1 {
-					return Err(String::from("instanceLineId 의 크기는 1 이다."));
-				}
-				location = Some(TOON_INSTANCE_LINE_ID_LOCATION);
-			}
-			else {
-				if !(1..=4).contains(&size) {
-					return Err(format!("인스턴스 어트리뷰트 {} 의 크기는 1 ~ 4 이다.", name));
-				}
-				if custom_count >= maximum_custom_count {
-					return Err(format!("사용자 인스턴스 어트리뷰트는 {} 개까지다. (instanceLineId 가 있으면 하나 적다)", maximum_custom_count));
-				}
-				location = Some(TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + custom_count as u32);
-				custom_count += 1;
-			}
-			attribute_list.push(ToonInstanceAttribute { name: String::from(name), size, offset: float_count, location });
-			float_count += size;
-		}
-		Ok(ToonInstanceLayout { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id })
-	}
-
-	//==============================================================================
-	/// 번호 반환. (꼴마다 다르다)
-	///
-	/// # 돌려줌
-	/// 꼴 번호.
-	//==============================================================================
-	pub fn get_id(&self) -> u32 {
-		self.id
-	}
-
-	//==============================================================================
-	/// 어트리뷰트 목록 반환.
-	///
-	/// # 돌려줌
-	/// 어트리뷰트 목록. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
-	//==============================================================================
-	pub fn get_attributes(&self) -> &[ToonInstanceAttribute] {
-		&self.attribute_list
-	}
-
-	//==============================================================================
-	/// 인스턴스 하나의 수 개수.
-	///
-	/// # 돌려줌
-	/// 인스턴스 하나의 수 개수.
-	//==============================================================================
-	pub fn get_float_count(&self) -> usize {
-		self.float_count
-	}
-
-	//==============================================================================
-	/// 모형 행렬이 있는지.
-	///
-	/// # 돌려줌
-	/// instanceMatrix 가 있으면 true.
-	//==============================================================================
-	pub fn has_matrix(&self) -> bool {
-		self.has_matrix
-	}
-
-	//==============================================================================
-	/// 틴트가 있는지.
-	///
-	/// # 돌려줌
-	/// instanceTint 가 있으면 true.
-	//==============================================================================
-	pub fn has_tint(&self) -> bool {
-		self.has_tint
-	}
-
-	//==============================================================================
-	/// 인스턴스마다의 선 번호가 있는지.
-	///
-	/// # 돌려줌
-	/// instanceLineId 가 있으면 true.
-	//==============================================================================
-	pub fn has_line_id(&self) -> bool {
-		self.has_line_id
-	}
-
-	//==============================================================================
-	/// 사용자 어트리뷰트의 셰이더 선언. (in float / vec2 / vec3 / vec4 이름;)
-	///
-	/// # 돌려줌
-	/// 사용자 어트리뷰트마다 한 줄인 in 선언. (없으면 빈 글)
-	//==============================================================================
-	pub fn read_declaration_source(&self) -> String {
-		let type_names = ["", "float", "vec2", "vec3", "vec4"];
-		let mut source = String::new();
-		for attribute in self.attribute_list.iter() {
-			if attribute.location.is_none() {
-				continue;
-			}
-			source.push_str(&format!("in {} {};\n", type_names[attribute.size], attribute.name));
-		}
-		source
-	}
-}
+pub type ToonInstanceLayout = InstanceLayout3D;
 
 #[cfg(test)]
 mod tests {
