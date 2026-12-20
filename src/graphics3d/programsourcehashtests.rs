@@ -8,7 +8,7 @@
 //! - `VANILLA_DUMP_PROGRAM_SOURCE=<폴더>` 를 주면 이름마다 정점과 조각 글을 <이름의 / 를 _ 로>.vert, .frag 로 쓴다. (표와 다를 때 글을 견줄 때, 원본 판 --dump 와 같은 꼴)
 //! - 떠내는 것:
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
-//!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬, 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
+//!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
 //!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
@@ -222,6 +222,14 @@ fn program_source_hash_matches_table() {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
 		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
+	// 빛 쪽 더하는 갈래도 켤 때만 들어간다. (light_feature_all 밖, 하나씩 켠 몸, rampRowControl 은 기대는 rampRows 와 같이)
+	let ramp_rows_bit = toon_shader.read_scene_keyword_bit("rampRows");
+	for name in ["rampRows", "specularRamp"] {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
+		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	add_sources(table, "toon/drawon/rampRowControl", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit("rampRowControl")), light_feature_all | ramp_rows_bit, false)[..1], Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/lighton/rampRowsSpecularRamp", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, false, Some(draw_feature_all), light_feature_all | ramp_rows_bit | toon_shader.read_scene_keyword_bit("specularRamp"), false)[..1], Some(&TOON_SET_NAMES));
 	let instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceGlow", 2)]).expect("인스턴스 꼴");
 	add_sources(table, "toon/instance", &ToonRenderer::read_variant_program_sources(None, Some(&instance_layout), false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
 	let material = ToonMaterial::new(ToonMaterialChunks {

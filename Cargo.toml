@@ -83,6 +83,11 @@ harness = false
 name = "toonsunvertex"
 harness = false
 
+# 툰 여러 줄 램프와 반사 램프 찍기 시험. (원본 tests/graphics3d/toonramprowschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonramprows"
+harness = false
+
 # 툰 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 찍기 시험. (원본 tests/graphics3d/toonstylizechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonstylize"

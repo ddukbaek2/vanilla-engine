@@ -13,10 +13,12 @@
 //!   부드러움이 화소 하나 너비(fwidth)보다 작으면 그 너비로 막아 경계가 계단지지 않는다.
 //!   set_shade 는 바탕, 1 차 그늘, 2 차 그늘 셋으로, set_shade_ramp 는 칸을 바로, set_band_count 는 고른 칸으로, set_band_ramp 는 회색 칸으로 램프를 짓는다.
 //!   set_ramp_texture 를 주면 칸 대신 그 텍스처의 가로(x 를 u 로, v 는 0.5)를 읽는다. 칸이 없으면(clear_shade_ramp, set_band_count(0)) 부드러운 램버트다.
+//!   set_ramp_texture_with_options 의 ToonRampTextureOptions { row_count, has_specular_rows } 로 한 장에 확산 램프 여러 줄과 반사 램프 줄을 둔다. (그리기의 ramp_row, ramp_row_from_control 이 줄을 고른다, ToonLightResponse 머리말)
 //! - 빛마다: 해는 램프 색을 통째로 받아 그늘도 해의 색으로 물든다. 채움 빛, 점광, 스포트라이트는 램프의 밝기 단계(바닥 칸이 0, 맨 위 칸이 1)를 받아 등진 면을 밝히지 않는다.
 //! - 채움 빛(fill): 그림자를 받지 않는 둘째 방향광. 방향의 뜻은 해와 같다. 기본 색 0 이면 없다.
 //! - 하이라이트(정반사): 블린 퐁 pow(max(dot(N, H), 0), exponent) 를 0.5 에서 가른 단단한 점(부드러움 0)에서 그대로의 부드러운 빛(부드러움 1)까지. 색 x 세기 x 빛 색 x 빛을 받는 단계.
 //!   해와 점광, 스포트라이트 모두에 선다. 기본 세기 0 이면 없다.
+//!   반사 램프(set_specular_ramp 의 칸이나 램프 텍스처의 반사 줄)가 있으면 0.5 문턱과 색 대신 블린 퐁 값을 램프 좌표로 읽은 색이다. (ToonLightResponse 머리말)
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
 //! - 빛 색 쓰기(set_light_color_usage): 색마다 빛 색을 곱할지 고른다. 끄면 바탕, 그늘, 하이라이트는 빛의 세기(0.299 R + 0.587 G + 0.114 B)만, 림과 매트캡과 천사 고리와 바깥선은 빛을 받지 않는다. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 켬)
@@ -58,6 +60,7 @@ use crate::graphics3d::toon::toonlightresponse::ToonLightResponse;
 
 pub use crate::graphics3d::lightenvironment::ToonPointLight;
 pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
+pub use crate::graphics3d::toon::toonlightresponse::{ToonRampTextureOptions, ToonSpecularRamp, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 장면 빛의 상한과 같다)
 pub const TOON_MAXIMUM_POINT_LIGHTS: usize = LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS;
@@ -605,6 +608,55 @@ impl ToonLightSet {
 	//==============================================================================
 	pub fn set_ramp_texture(&mut self, ramp_texture: Option<GlTexture>, is_half_lambert: bool) {
 		self.light_response.set_ramp_texture(ramp_texture, is_half_lambert);
+	}
+
+	//==============================================================================
+	/// 줄 꼴을 받는 램프 텍스처 설정. (ToonLightResponse::set_ramp_texture_with_options, 여러 줄과 반사 줄)
+	///
+	/// # 인자
+	/// - `ramp_texture`: 램프 텍스처나 None.
+	/// - `is_half_lambert`: x 를 반 램버트로 셀지. (원본 기본 true)
+	/// - `options`: 줄 꼴. (row_count 확산 줄 수, has_specular_rows 확산 줄 아래에 반사 줄을 같은 수만큼 두었는지)
+	//==============================================================================
+	pub fn set_ramp_texture_with_options(&mut self, ramp_texture: Option<GlTexture>, is_half_lambert: bool, options: ToonRampTextureOptions) {
+		self.light_response.set_ramp_texture_with_options(ramp_texture, is_half_lambert, options);
+	}
+
+	//==============================================================================
+	/// 램프 텍스처의 줄 꼴 반환. (set_ramp_texture 로 주었으면 줄 하나)
+	///
+	/// # 돌려줌
+	/// 줄 꼴.
+	//==============================================================================
+	pub fn get_ramp_texture_options(&self) -> ToonRampTextureOptions {
+		self.light_response.get_ramp_texture_options()
+	}
+
+	//==============================================================================
+	/// 반사 램프 설정. (칸마다 자리, 선형 색, 부드러움, 칸은 2 ~ TOON_MAXIMUM_SPECULAR_RAMP_STEPS, 둘보다 적으면 비운다, ToonLightResponse::set_specular_ramp)
+	///
+	/// # 인자
+	/// - `specular_ramp`: 반사 램프.
+	//==============================================================================
+	pub fn set_specular_ramp(&mut self, specular_ramp: ToonSpecularRamp) {
+		self.light_response.set_specular_ramp(specular_ramp);
+	}
+
+	//==============================================================================
+	/// 반사 램프 끄기. (ToonLightResponse::clear_specular_ramp)
+	//==============================================================================
+	pub fn clear_specular_ramp(&mut self) {
+		self.light_response.clear_specular_ramp();
+	}
+
+	//==============================================================================
+	/// 반사 램프 반환. (칸이 비면 없음)
+	///
+	/// # 돌려줌
+	/// 반사 램프.
+	//==============================================================================
+	pub fn get_specular_ramp(&self) -> &ToonSpecularRamp {
+		self.light_response.get_specular_ramp()
 	}
 
 	//==============================================================================

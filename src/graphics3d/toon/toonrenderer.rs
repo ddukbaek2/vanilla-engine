@@ -6,7 +6,7 @@
 //! - 빛: ToonLightSet 하나를 기본으로 든다. 해(방향과 색, 그림자), 하늘색과 땅색의 바탕빛, 채움 빛, 점광과 스포트라이트(TOON_MAXIMUM_POINT_LIGHTS 까지), 림 빛, 하이라이트, 빛 꼴(÷π).
 //!   셀 셰이딩은 그늘 램프다. (유니티 툰 셰이더의 바탕, 1 차 그늘, 2 차 그늘과 Step, Feather, 그림자는 그늘 색으로 들어간다, 경계는 fwidth 로 계단 없이, 램프 텍스처도 된다)
 //!   해는 램프 색을 통째로, 채움 빛과 점광과 스포트라이트는 램프의 밝기 단계를 받는다. 하이라이트와 림은 단단한 툰 꼴에서 부드러운 꼴까지. 셈은 toonlightset.rs 머리말에 있다.
-//!   set_light, set_sun_direction, set_fill_light, set_shade, set_shade_ramp, clear_shade_ramp, set_band_count, set_band_ramp, set_ramp_texture, set_rim_light, set_specular, set_point_lights,
+//!   set_light, set_sun_direction, set_fill_light, set_shade, set_shade_ramp, clear_shade_ramp, set_band_count, set_band_ramp, set_ramp_texture, set_ramp_texture_with_options, set_specular_ramp, clear_specular_ramp, set_rim_light, set_specular, set_point_lights,
 //!   set_point_light_limit, set_light_model 은 기본 묶음을 고친다. 그리기마다 ToonDrawOptions 의 light_set 으로 다른 묶음(create_light_set)을 줄 수 있다.
 //! - 노멀: 모형 행렬과 본 행렬의 왼쪽 위 3x3 의 역행렬의 전치로 옮긴다. (늘이고 줄인 모형도 빛이 맞다, 정점 조각이 고친 행렬도 같다)
 //! - 재질: 꼭짓점의 색(sRGB), 빛남(바탕색에 곱해 더함), 빛을 받지 않음. 꼭짓점 UV(arrays.uv_data, 2 씩)가 있으면 텍스처를 읽는다.
@@ -46,10 +46,15 @@
 //!   첫째 겹은 hair_highlight_color [r, g, b] sRGB (기본 흰색), hair_highlight_exponent (기본 80), hair_highlight_shift (기본 0.1, 접선을 노멀 쪽으로 옮겨 띠를 결을 따라 옮김)이다.
 //!   둘째 겹은 hair_highlight_secondary_color (기본 [1, 0.9, 0.8]), hair_highlight_secondary_exponent (기본 20), hair_highlight_secondary_shift (기본 -0.1)이다. hair_highlight_feather (기본 0.1) 는 띠 경계의 부드러움이다.
 //!   hair_shift_texture 는 R 을 텍셀마다 두 겹의 이동에 더하는 잡음이다. (0 ~ 1 을 -0.5 ~ 0.5 로, is_color_data false) 해의 받는 몫과 해 빛색을 곱해 하이라이트에 더하니 specular_scale 과 마스크 텍스처의 R 이 같이 곱해진다.
-//!   control_texture 는 채널마다 다른 값을 묶은 컨트롤 텍스처다. (색 자료가 아니니 is_color_data false, UV 는 노멀 맵과 같다) R 은 머리카락 하이라이트 이동 잡음이고, G, B, A 는 다음 기능의 자리다.
+//!   control_texture 는 채널마다 다른 값을 묶은 컨트롤 텍스처다. (색 자료가 아니니 is_color_data false, UV 는 노멀 맵과 같다) R 은 머리카락 하이라이트 이동 잡음, G 는 램프 줄 고르기(ramp_row_from_control)이고, B, A 는 다음 기능의 자리다.
 //!   hair_shift_scale (기본 0 이면 끔) 은 R 잡음의 배다. (0 ~ 1 을 (R - 0.5) x 배로, 1 이면 hair_shift_texture 와 같은 화소) hair_shift_texture 는 control_texture 의 R 과 hair_shift_scale 1 과 같다.
 //!   control_texture 를 주면 hair_shift_texture 는 쓰지 않는다. (한 유닛을 같이 쓴다, 유니티 HDRP Mask Map 처럼 채널을 한 장에 묶는 꼴)
 //!   그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
+//!   ramp_row (기본 0) 는 여러 줄 램프 텍스처(빛 묶음 set_ramp_texture_with_options 의 row_count)에서 이 그리기가 읽을 확산 줄이다. (0 부터, 확산 줄 수 - 1 로 막는다, 반사 줄이 있으면 반사도 같은 줄)
+//!   ramp_row_from_control (기본 false) 이 true 고 control_texture 를 주면 텍셀마다 G x (확산 줄 수 - 1) 을 반올림한 줄을 읽는다. (ramp_row 대신, 피부, 옷, 머리카락을 한 재질에서 다른 램프로, 붕괴3rd 의 Multi-Channel 2D Ramp)
+//!   한 줄 램프 텍스처나 램프 텍스처가 없는 빛 묶음이면 두 꼴 모두 화면에 닿지 않는다. 확산 줄이 둘 이상이거나 반사 줄이 있는 빛 묶음만 빛 기능 비트 rampRows 로, G 로 고르는 그리기만 기능 비트 rampRowControl 로 그 셈을 넣은 몸 변형으로 그린다.
+//!   specular_ramp_offset_strength (기본 0) 는 반사 램프 좌표 옮김 세기다. 반사 램프(빛 묶음 set_specular_ramp 나 램프 텍스처의 반사 줄)를 쓰는 빛 묶음에서 mask_texture 의 A 를 (A x 2 - 1) x 세기로 블린 퐁 값에 더해 램프를 읽는다.
+//!   (언리얼 툰 프로필의 specular_ramp_offset_texture, A 는 shade_grade_strength 와 같은 채널이다) 반사 램프를 쓰지 않는 빛 묶음이면 화면에 닿지 않는다.
 //!   vertex_shade_offset_channel (ToonVertexDetailChannel 의 X, Y, Z, W, 기본 None 이면 끔) 을 주면 꼭짓점 무늬 칸(vertexDetail)의 그 채널 c 로 (c x 2 - 1) x vertex_shade_offset_scale (기본 1) 을
 //!   shade_offset 처럼 빛을 받는 몫에 더한다. (0.5 는 그대로, 해, 채움 빛, 점광 모두, 길티기어 Xrd 의 꼭짓점 색 문턱)
 //!   vertex_diffuse_channel (기본 None 이면 끔) 을 주면 k = mix(1, 그 채널, vertex_diffuse_strength (0 ~ 1, 기본 1)) 로 해를 받는 몫(그림자를 곱하기 전) c 를 mix(1, c, k) 로 바꾼다.
@@ -150,7 +155,7 @@ use crate::graphics3d::renderer3d::{index_slice_to_bytes, read_maximum_scale, up
 pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
 pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
-use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonShade, TOON_MAXIMUM_BAND_STEPS};
+use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonShade, ToonSpecularRamp, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
 use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
@@ -217,7 +222,7 @@ const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;
 ///   normalSettings.w (47) 는 그늘 경계 옮김 세기(shade_grade_strength), hairHighlightSettings.w (75) 는 밝기 천장(maximum_brightness)이다. (0 이면 끔, 더하는 갈래만 읽는다)
 ///   블록 선언은 모든 몸 프로그램의 글이라 칸을 더하면 끈 그리기의 프로그램 글도 바뀐다. 더하는 갈래는 비어 있던 이 두 칸을 써 블록 선언과 크기가 그대로다.
 ///   빈 칸이 다 차서 vertexShade 와 sunOverride 는 블록이 아니라 켠 몸에만 선언하는 기본 블록 유니폼(vertexShadeSettings vec4, sunDirectionOverride vec3)을 그리기마다 올린다. (끈 몸의 글이 그대로다)
-const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 18] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75], &[], &[]];
+const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 19] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75], &[], &[], &[]];
 /// 묶음 자리마다 버텍스 어레이를 지어 둘 모형 수. (넘으면 그 자리의 것을 모두 지우고 다시)
 const BATCH_SLOT_MESH_LIMIT: usize = 8;
 /// draw_with_count 가 그릴 것. (바깥선 껍데기, 몸, 둘 다)
@@ -617,15 +622,18 @@ macro_rules! solid_feature_chunk {
 ///   켠 그리기만 그 글을 넣은 몸 변형으로 그린다. (유니티 shader_feature 의 켤 때 컴파일되는 키워드와 같은 꼴, insert_added_features)
 ///   shadeGrade 는 그늘 경계 옮김 텍스처(마스크 텍스처의 A, shade_grade_strength), maximumBrightness 는 확산 몫의 밝기 천장이다.
 ///   vertexShade 는 꼭짓점 무늬 칸의 채널로 그늘 문턱과 해 확산 세기를 바꾸는 것(vertex_shade_offset_channel, vertex_diffuse_channel), sunOverride 는 해 방향 덮기(sun_direction_override)다.
+///   rampRowControl 은 컨트롤 텍스처 G 로 램프 줄 고르기(ramp_row_from_control)다. 빛 낱말의 rampRows 가 켜진 몸에만 글이 들어간다.
+///   빛 낱말에도 더하는 갈래가 있다. rampRows 는 여러 줄 램프 텍스처(ToonRampTextureOptions 의 row_count 가 2 이상이거나 반사 줄), specularRamp 는 반사 램프(set_specular_ramp 의 칸이나 램프 텍스처의 반사 줄)다.
+///   rampRows 는 램프 텍스처 갈래(rampTexture)가 켜진 몸에만 글이 들어간다. (read_active_added_features)
 const TOON_FEATURE_DEFINE_LIST: [&str; 26] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular", "softShadow", "shadowCompare"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
 const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 26] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR"), ("softShadow", "TOON_NO_SOFT_SHADOW"), ("shadowCompare", "TOON_NO_SHADOW_COMPARE")];
 /// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 의 비트는 TOON_DRAW_FEATURE_BIT_LIST)
-const TOON_DRAW_FEATURE_LIST: [&str; 18] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"];
-/// 더하는 갈래. (원본 TOON_ADDED_FEATURE_LIST, 켤 때만 몸 글에 들어간다, TOON_DRAW_FEATURE_LIST 의 끝)
-const TOON_ADDED_FEATURE_LIST: [&str; 4] = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"];
+const TOON_DRAW_FEATURE_LIST: [&str; 19] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl"];
+/// 더하는 갈래. (원본 TOON_ADDED_FEATURE_LIST, 켤 때만 몸 글에 들어간다, 그리기 갈래는 TOON_DRAW_FEATURE_LIST 의 끝, 빛 갈래는 TOON_LIGHT_FEATURE_LIST 의 끝)
+const TOON_ADDED_FEATURE_LIST: [&str; 7] = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "rampRows", "specularRamp"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
-const TOON_LIGHT_FEATURE_LIST: [&str; 12] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare"];
+const TOON_LIGHT_FEATURE_LIST: [&str; 14] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp"];
 const TOON_DRAW_FEATURE_BASE_TEXTURE: u32 = 1;
 const TOON_DRAW_FEATURE_EMISSIVE_TEXTURE: u32 = 2;
 const TOON_DRAW_FEATURE_DECAL_TEXTURE: u32 = 4;
@@ -648,8 +656,10 @@ const TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS: u32 = 65536;
 const TOON_DRAW_FEATURE_VERTEX_SHADE: u32 = 131072;
 /// 비트 18.
 const TOON_DRAW_FEATURE_SUN_OVERRIDE: u32 = 262144;
+/// 비트 19.
+const TOON_DRAW_FEATURE_RAMP_ROW_CONTROL: u32 = 524288;
 /// 더하는 갈래 비트. (원본 TOON_DRAW_FEATURE_ADDED, 기본 몸에 없는 갈래)
-const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS | TOON_DRAW_FEATURE_VERTEX_SHADE | TOON_DRAW_FEATURE_SUN_OVERRIDE;
+const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS | TOON_DRAW_FEATURE_VERTEX_SHADE | TOON_DRAW_FEATURE_SUN_OVERRIDE | TOON_DRAW_FEATURE_RAMP_ROW_CONTROL;
 /// 그리기 갈래 자리마다의 그리기 낱말 비트. (원본 TOON_DRAW_FEATURE_BIT_LIST, 프로그램 칸 비트 TOON_PROGRAM_SLOT_BITS 를 건너뛴 차례, 툰 셰이더의 read_material_keyword_bit 와 같다)
 const TOON_DRAW_FEATURE_BIT_LIST: [u32; TOON_DRAW_FEATURE_LIST.len()] = read_toon_draw_feature_bit_list();
 /// 기본 몸이 지닌 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL, 프로그램 칸 비트와 더하는 갈래는 빼고, 지금 16383)
@@ -675,12 +685,16 @@ const TOON_LIGHT_FEATURE_POINT_LIGHTS: u32 = 256;
 const TOON_LIGHT_FEATURE_SPECULAR: u32 = 512;
 const TOON_LIGHT_FEATURE_SOFT_SHADOW: u32 = 1024;
 const TOON_LIGHT_FEATURE_SHADOW_COMPARE: u32 = 2048;
+const TOON_LIGHT_FEATURE_RAMP_ROWS: u32 = 4096;
+const TOON_LIGHT_FEATURE_SPECULAR_RAMP: u32 = 8192;
+/// 빛 낱말의 더하는 갈래 비트. (원본 TOON_LIGHT_FEATURE_ADDED, 기본 몸에 없는 갈래)
+const TOON_LIGHT_FEATURE_ADDED: u32 = TOON_LIGHT_FEATURE_RAMP_ROWS | TOON_LIGHT_FEATURE_SPECULAR_RAMP;
 /// 점광 갈래 비트 셋. (스포트라이트, 거리 감쇠, 반지름, 원본 TOON_LIGHT_FEATURE_POINT_BITS)
 const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_LIGHT_FEATURE_POINT_DECAY | TOON_LIGHT_FEATURE_POINT_RANGE;
 /// 해 그림자 거르기 두 비트. (Pcf3x3 이 둘 다 켠 것, 원본 TOON_LIGHT_FEATURE_SHADOW_BITS)
 const TOON_LIGHT_FEATURE_SHADOW_BITS: u32 = TOON_LIGHT_FEATURE_SOFT_SHADOW | TOON_LIGHT_FEATURE_SHADOW_COMPARE;
-/// 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL, 지금 4095)
-const TOON_LIGHT_FEATURE_ALL: u32 = (1 << TOON_LIGHT_FEATURE_LIST.len()) - 1;
+/// 기본 몸이 지닌 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL, 더하는 갈래는 빼고, 지금 4095)
+const TOON_LIGHT_FEATURE_ALL: u32 = ((1 << TOON_LIGHT_FEATURE_LIST.len()) - 1) & !TOON_LIGHT_FEATURE_ADDED;
 /// 품질 항목 ToonFeatureMask 가 덜지 않는 그리기 갈래. (alphaTest 는 버리기 문이라 빼면 구멍이 메워져 화면 뜻이 바뀐다, 원본 TOON_QUALITY_KEPT_DRAW_FEATURES)
 const TOON_QUALITY_KEPT_DRAW_FEATURES: u32 = TOON_DRAW_FEATURE_ALPHA_TEST;
 /// 품질 항목 ToonFeatureMask 가 덜지 않는 빛 갈래. (해 그림자 거르기 두 비트는 품질 항목 ShadowFilter 와 묶은 그림자 샘플러가 정한다, 원본 TOON_QUALITY_KEPT_LIGHT_FEATURES)
@@ -725,15 +739,38 @@ const fn read_toon_draw_feature_all() -> u32 {
 //==============================================================================
 /// 품질 항목 ToonFeatureMask 를 덜 그리기 낱말과 빛 낱말로 풀기. (원본 readQualityFeatureMasks, 값 = 그리기 낱말 비트 x 4194304 + 빛 낱말 비트)
 /// - 모르는 비트와 덜지 않는 갈래(alphaTest, 해 그림자 거르기 두 비트)는 버린다.
+/// - 기대는 갈래도 같이 던다. 램프 텍스처(rampTexture)를 덜면 그 줄(rampRows)을, 램프 줄을 덜면 컨트롤 텍스처 G 줄 고르기(rampRowControl)를, 하이라이트(specular)를 덜면 반사 램프(specularRamp)를 던다.
 ///
 /// # 돌려줌
 /// (덜 그리기 낱말, 덜 빛 낱말).
 //==============================================================================
 fn read_quality_feature_masks(toon_feature_mask: u64) -> (u32, u32) {
 	let (material_keyword_mask, scene_keyword_mask) = Shader::read_variant_keyword_masks(toon_feature_mask.min(TOON_FEATURE_QUALITY_MAXIMUM));
-	let draw_mask = (material_keyword_mask & (TOON_DRAW_FEATURE_ALL | TOON_DRAW_FEATURE_ADDED)) & !TOON_QUALITY_KEPT_DRAW_FEATURES;
-	let light_mask = (scene_keyword_mask & TOON_LIGHT_FEATURE_ALL) & !TOON_QUALITY_KEPT_LIGHT_FEATURES;
+	let mut draw_mask = (material_keyword_mask & (TOON_DRAW_FEATURE_ALL | TOON_DRAW_FEATURE_ADDED)) & !TOON_QUALITY_KEPT_DRAW_FEATURES;
+	let mut light_mask = (scene_keyword_mask & (TOON_LIGHT_FEATURE_ALL | TOON_LIGHT_FEATURE_ADDED)) & !TOON_QUALITY_KEPT_LIGHT_FEATURES;
+	if light_mask & TOON_LIGHT_FEATURE_RAMP_TEXTURE != 0 {
+		light_mask |= TOON_LIGHT_FEATURE_RAMP_ROWS;
+	}
+	if light_mask & TOON_LIGHT_FEATURE_SPECULAR != 0 {
+		light_mask |= TOON_LIGHT_FEATURE_SPECULAR_RAMP;
+	}
+	if light_mask & TOON_LIGHT_FEATURE_RAMP_ROWS != 0 {
+		draw_mask |= TOON_DRAW_FEATURE_RAMP_ROW_CONTROL;
+	}
 	(draw_mask, light_mask)
+}
+
+//==============================================================================
+/// 빛 반응의 램프 쪽 더하는 갈래 비트. (원본 readRampFeatureMask, rampRows, specularRamp)
+/// - rampRows 는 램프 텍스처가 있고 확산 줄이 둘 이상이거나 반사 줄이 있을 때다. (한 줄 텍스처는 지금 몸 그대로)
+/// - specularRamp 는 하이라이트 세기가 0 보다 크고, 반사 램프 칸이 둘 이상이거나 램프 텍스처에 반사 줄이 있을 때다.
+//==============================================================================
+fn read_ramp_feature_mask(light_response: &ToonLightResponse, has_ramp_texture: bool, is_specular: bool) -> u32 {
+	let ramp_texture_options = light_response.get_ramp_texture_options();
+	let has_specular_rows = has_ramp_texture && ramp_texture_options.has_specular_rows;
+	let is_ramp_rows = has_ramp_texture && (ramp_texture_options.row_count >= 2 || has_specular_rows);
+	let is_specular_ramp = is_specular && (light_response.get_specular_ramp().positions.len() >= 2 || has_specular_rows);
+	(if is_ramp_rows { TOON_LIGHT_FEATURE_RAMP_ROWS } else { 0 }) | (if is_specular_ramp { TOON_LIGHT_FEATURE_SPECULAR_RAMP } else { 0 })
 }
 
 //==============================================================================
@@ -789,10 +826,10 @@ fn read_program_slot(is_morphed: bool, is_lod_faded: bool) -> u32 {
 
 //==============================================================================
 /// 두 낱말이 모든 갈래를 켰는지. (원본 isFullFeatureMask, 그렇면 갈래를 지우지 않은 기본 몸 프로그램을 쓴다, 모프 비트와 LOD 교차 페이드 비트는 보지 않는다)
-/// - 더하는 갈래(TOON_DRAW_FEATURE_ADDED)를 켠 낱말은 기본 몸이 아니다. (기본 몸에 그 글이 없다)
+/// - 더하는 갈래(TOON_DRAW_FEATURE_ADDED, TOON_LIGHT_FEATURE_ADDED)를 켠 낱말은 기본 몸이 아니다. (기본 몸에 그 글이 없다)
 //==============================================================================
 fn is_full_feature_mask(feature_mask: u32, light_feature_mask: u32) -> bool {
-	feature_mask & TOON_DRAW_FEATURE_ADDED == 0 && TOON_SHADER.with(|shader| shader.is_full_keyword_mask(feature_mask | TOON_DRAW_FEATURE_ADDED, light_feature_mask))
+	feature_mask & TOON_DRAW_FEATURE_ADDED == 0 && light_feature_mask & TOON_LIGHT_FEATURE_ADDED == 0 && TOON_SHADER.with(|shader| shader.is_full_keyword_mask(feature_mask | TOON_DRAW_FEATURE_ADDED, light_feature_mask | TOON_LIGHT_FEATURE_ADDED))
 }
 
 //==============================================================================
@@ -837,7 +874,8 @@ fn append_point_lights_twins(program_requests: &mut ToonProgramRequests, quality
 
 /// 몸 조각 셰이더의 내장 샘플러. (원본 TOON_BUILTIN_SAMPLER_LIST, keyword 갈래가 켜져 있으면 프로그램이 쓴다, requires 가 있으면 그 갈래도 켜져야 쓴다, 차례는 알림 글의 차례)
 /// - 셰이더가 샘플러를 읽는 자리의 갈래 조건과 같아야 한다. (유니폼 한도 시험이 갈래 조합마다 이 셈과 링크한 프로그램의 활성 샘플러 수를 견준다)
-const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 13] = [
+/// - 같은 샘플러를 여러 갈래가 쓰면 같은 이름의 칸을 갈래마다 둔다. (셰이더가 이름마다 한 번 센다)
+const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 14] = [
 	ShaderSampler { name: "rampTexture", keyword: "rampTexture", requires: None },
 	ShaderSampler { name: "shadowTexture", keyword: "shadow", requires: None },
 	ShaderSampler { name: "localShadowTexture", keyword: "shadow", requires: Some("pointLights") },
@@ -851,6 +889,8 @@ const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 13] = [
 	ShaderSampler { name: "shadeColorTexture", keyword: "shadeColorTexture", requires: None },
 	ShaderSampler { name: "faceShadowTexture", keyword: "faceShadowTexture", requires: None },
 	ShaderSampler { name: "controlTexture", keyword: "hairShiftTexture", requires: Some("hairHighlight") },
+	// 컨트롤 텍스처 G 로 램프 줄 고르기. (머리카락 이동과 같은 유닛)
+	ShaderSampler { name: "controlTexture", keyword: "rampRowControl", requires: Some("rampRows") },
 ];
 
 thread_local! {
@@ -902,8 +942,50 @@ fn read_builtin_sampler_names(feature_mask: u32, light_feature_mask: u32) -> Vec
 	TOON_SHADER.with(|shader| shader.read_sampler_name_list(feature_mask, light_feature_mask).into_iter().map(String::from).collect())
 }
 
-/// 모든 갈래를 켠 몸 프로그램의 내장 샘플러 수. (원본 TOON_FULL_BUILTIN_SAMPLER_COUNT, 모서리 어둠은 빼고)
-const TOON_FULL_BUILTIN_SAMPLER_COUNT: usize = TOON_BUILTIN_SAMPLER_LIST.len();
+/// 모든 갈래를 켠 몸 프로그램의 내장 샘플러 수. (원본 TOON_FULL_BUILTIN_SAMPLER_COUNT, 모서리 어둠은 빼고, 샘플러 이름마다 하나)
+const TOON_FULL_BUILTIN_SAMPLER_COUNT: usize = read_unique_sampler_name_count(&TOON_BUILTIN_SAMPLER_LIST);
+
+//==============================================================================
+/// 두 글이 같은지. (const fn 에서 쓰는 바이트 견주기)
+//==============================================================================
+const fn is_same_text(first: &str, second: &str) -> bool {
+	let first_bytes = first.as_bytes();
+	let second_bytes = second.as_bytes();
+	if first_bytes.len() != second_bytes.len() {
+		return false;
+	}
+	let mut index = 0;
+	while index < first_bytes.len() {
+		if first_bytes[index] != second_bytes[index] {
+			return false;
+		}
+		index += 1;
+	}
+	true
+}
+
+//==============================================================================
+/// 샘플러 칸 목록의 서로 다른 이름 수. (같은 샘플러를 여러 갈래가 쓰는 칸은 한 번 센다)
+//==============================================================================
+const fn read_unique_sampler_name_count(sampler_list: &[ShaderSampler<'static>]) -> usize {
+	let mut count = 0;
+	let mut index = 0;
+	while index < sampler_list.len() {
+		let mut is_counted = false;
+		let mut previous_index = 0;
+		while previous_index < index {
+			if is_same_text(sampler_list[previous_index].name, sampler_list[index].name) {
+				is_counted = true;
+			}
+			previous_index += 1;
+		}
+		if !is_counted {
+			count += 1;
+		}
+		index += 1;
+	}
+	count
+}
 
 //==============================================================================
 /// 머티리얼의 샘플러 수. (원본 readMaterialSamplerCount, None 이면 0)
@@ -940,8 +1022,52 @@ fn read_material_sampler_count(material: Option<&ToonMaterial>) -> usize {
 /// ```
 //==============================================================================
 pub fn read_toon_solid_sampler_count(material: Option<&ToonMaterial>, is_ambient_occlusion: bool, disabled_features: &[&str]) -> usize {
+	read_toon_solid_sampler_count_with_enabled_features(material, is_ambient_occlusion, disabled_features, &[])
+}
+
+//==============================================================================
+/// 더하는 갈래를 넣은 몸 조각 셰이더가 쓸 샘플러 수. (원본 readToonSolidSamplerCount 의 넷째 인자 enabledFeatures 를 준 것, compose_toon_program_sources_with_enabled_features 와 같은 인자로 지은 몸)
+/// - 더하는 갈래는 enabled_features 에 준 것만 센다. (rampRowControl 은 컨트롤 텍스처를 읽지만 머리카락 이동과 같은 샘플러라 둘을 같이 켜도 하나다)
+///
+/// # 인자
+/// - `material`: 셰이더 조각을 끼울 머티리얼. (None 이면 빈 조각)
+/// - `is_ambient_occlusion`: 모서리 어둠 몸 프로그램인지.
+/// - `disabled_features`: 지울 기능 갈래. (모르는 이름은 패닉한다)
+/// - `enabled_features`: 넣을 더하는 갈래. (모르는 이름은 패닉한다)
+///
+/// # 돌려줌
+/// 몸 조각 셰이더가 쓰는 샘플러 수.
+///
+/// # 예제
+/// 머리카락 이동을 지운 몸에 컨트롤 텍스처 G 줄 고르기를 넣으면 컨트롤 텍스처 하나가 다시 든다
+/// ```rust
+/// use vanilla::{read_toon_solid_sampler_count, read_toon_solid_sampler_count_with_enabled_features};
+///
+/// let without_shift = read_toon_solid_sampler_count(None, false, &["hairShiftTexture"]);
+/// assert_eq!(without_shift, 12);
+/// assert_eq!(read_toon_solid_sampler_count_with_enabled_features(None, false, &["hairShiftTexture"], &["rampRowControl", "rampRows"]), 13);
+/// assert_eq!(read_toon_solid_sampler_count_with_enabled_features(None, false, &[], &["rampRowControl", "rampRows", "specularRamp"]), 13);
+/// ```
+///
+/// # Panics
+/// disabled_features 나 enabled_features 에 모르는 이름이 있으면 패닉한다. (원본은 던진다)
+//==============================================================================
+pub fn read_toon_solid_sampler_count_with_enabled_features(material: Option<&ToonMaterial>, is_ambient_occlusion: bool, disabled_features: &[&str], enabled_features: &[&str]) -> usize {
 	let mut feature_mask = TOON_DRAW_FEATURE_ALL;
 	let mut light_feature_mask = TOON_LIGHT_FEATURE_ALL;
+	for feature in enabled_features {
+		if !TOON_ADDED_FEATURE_LIST.contains(feature) {
+			panic!("unknown toon shader added feature: {}", feature);
+		}
+	}
+	for feature in read_active_added_features(enabled_features, disabled_features) {
+		if let Some(index) = TOON_DRAW_FEATURE_LIST.iter().position(|name| *name == feature) {
+			feature_mask |= TOON_DRAW_FEATURE_BIT_LIST[index];
+		}
+		else if let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|name| *name == feature) {
+			light_feature_mask |= 1 << index;
+		}
+	}
 	for feature in disabled_features {
 		if let Some(index) = TOON_DRAW_FEATURE_LIST.iter().position(|name| name == feature) {
 			feature_mask &= !TOON_DRAW_FEATURE_BIT_LIST[index];
@@ -1825,7 +1951,7 @@ fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 ///   유니티 툰 셰이더 _Is_BLD 내장 빛 방향 (<https://github.com/Unity-Technologies/com.unity.toonshader/blob/7b14526/com.unity.toonshader/Runtime/Shaders/UnityToon.shader>)
 ///   lilToon ライト方向のオーバーライド, オブジェクトの向きに追従 (<https://lilxyzw.github.io/lilToon/ja_JP/base/lighting.html>)
 ///   명조 (<https://www.unrealengine.com/en-US/developer-interviews/exploring-the-post-apocalyptic-charm-of-asg-open-worlds-in-wuthering-waves>) "we set up an independent character lighting pipeline."
-const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 8] = [
+const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 14] = [
 	("shadeGrade", "\t\tvec3 mask = texture(surfaceMaskTexture, uv).rgb;\n", "\t\tvec4 maskTexel = texture(surfaceMaskTexture, uv);\n\t\tvec3 mask = maskTexel.rgb;\n\t\t// 그늘 경계 옮김: A 를 -1 ~ 1 로 펴 shadeGradeStrength(normalSettings.w) 를 곱해 빛을 받는 몫에 더한다. (0.5 는 그대로)\n\t\tsurface.shadeOffset += (maskTexel.a * 2.0 - 1.0) * normalSettings.w;\n"),
 	("maximumBrightness", "\t\tcolor = max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y) + ", "\t\t// 밝기 천장: 확산 몫을 바탕색 x maximumBrightness(hairHighlightSettings.w) 위로 올리지 않는다. (lilToon 의 明るさの上限)\n\t\tcolor = min(max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y), albedo * hairHighlightSettings.w) + "),
 	("vertexShade", "vec3 shadeColorTexel;\nfloat faceLitAmount;\n", "// 꼭짓점 그늘 값. (x 문턱 채널, y 문턱 배, z 확산 채널, w 확산 세기, 채널 -1 은 없음, 0 ~ 3 은 무늬 칸 x ~ w)\nuniform vec4 vertexShadeSettings;\n// 무늬 칸의 한 채널. (채널 0 ~ 3)\nfloat readVertexShadeChannel(float channel) {\n\treturn dot(surfaceDetail, vec4(equal(vec4(channel), vec4(0.0, 1.0, 2.0, 3.0))));\n}\nvec3 shadeColorTexel;\nfloat faceLitAmount;\n"),
@@ -1834,17 +1960,49 @@ const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 8] = [
 	("sunOverride", "vec3 shadeColorTexel;\nfloat faceLitAmount;\n", "// 해 방향 덮기. (빛이 나아가는 월드 방향, 렌더러가 그리기마다 그리기 꼴로 셈해 올린다)\nuniform vec3 sunDirectionOverride;\nvec3 shadeColorTexel;\nfloat faceLitAmount;\n"),
 	("sunOverride", "\t\tvec3 toSun = -normalize(sunDirection);\n", "\t\tvec3 toSun = -normalize(sunDirectionOverride);\n"),
 	("sunOverride", "\n\tvec3 toSun = -normalize(sunDirection);\n", "\n\t// 해 방향 덮기: 해의 확산, 하이라이트, 머리카락 하이라이트, 림 그늘이 덮은 방향을 쓴다. (그림자 맵은 진짜 해 그대로)\n\tvec3 toSun = -normalize(sunDirectionOverride);\n"),
+	("rampRows", "\tsurface.uv1 = surfaceUv1;\n", "\tsurface.uv1 = surfaceUv1;\n\t// 램프 줄: 그리기가 고른 확산 줄(rampRow)을 확산 줄 수 안으로 막아 그 줄의 가운데를 읽는다. (v = (줄 + 0.5) / 전체 줄 수)\n\trampTextureRow = min(rampRow, rampTextureRows.x - 1.0);\n\trampTextureV = (rampTextureRow + 0.5) / rampTextureRows.y;\n"),
+	("rampRowControl", "\trampTextureRow = min(rampRow, rampTextureRows.x - 1.0);\n", "\t// 컨트롤 텍스처 G 로 줄 고르기: 0 ~ 1 을 확산 줄 0 ~ (확산 줄 수 - 1) 로 반올림한다. (한 재질에 여러 줄의 램프를 섞는다)\n\trampTextureRow = floor(texture(controlTexture, uv).g * (rampTextureRows.x - 1.0) + 0.5);\n"),
+	("specularRamp", "\t\tsurface.matcapMask = mask.b;\n", "\t\tsurface.matcapMask = mask.b;\n\t\t// 반사 램프 좌표 옮김: A 를 -1 ~ 1 로 펴 specularRampOffsetStrength 를 곱한다. (언리얼 툰 프로필의 specular_ramp_offset_texture, 그늘 경계 옮김과 같은 채널)\n\t\tspecularRampOffset = (texture(surfaceMaskTexture, uv).a * 2.0 - 1.0) * specularRampOffsetStrength;\n"),
+	("specularRamp", "\t\tspecularSum += readLightColor(sunLightColor, lightColorUsage.z) * directOcclusion * readToonSpecular(normal, toSun, viewDirection) * sunLevel;\n", "\t\t// 반사 램프: 블린 퐁 값을 램프 좌표로 읽은 색이 0.5 문턱과 하이라이트 색을 대신한다. (붕괴3rd 의 Specular ramp, 언리얼 툰 프로필의 specular_ramp)\n\t\tfloat sunBlinn = pow(max(dot(normal, normalize(toSun + viewDirection)), 0.0), specularLight.y);\n\t\tspecularSum += readLightColor(sunLightColor, lightColorUsage.z) * directOcclusion * readSpecularRamp(sunBlinn, max(fwidth(sunBlinn), 0.0001)) * sunLevel;\n"),
+	("specularRamp", "readToonSpecularWithWidth(blinn, specularEdgeWidth) * level;\n", "readSpecularRamp(blinn, specularEdgeWidth) * level;\n"),
+	("specularRamp", "\tlighting.specular = hasSpecular ? specularSum * specularColor * specularLight.x * specularNormalization : vec3(0.0);\n", "\t// 반사 램프는 색을 램프가 정해 하이라이트 색을 곱하지 않는다.\n\tlighting.specular = hasSpecular ? specularSum * specularLight.x * specularNormalization : vec3(0.0);\n"),
+];
+
+/// 더하는 갈래의 몸 조각 셰이더 머리 글. (원본 TOON_ADDED_FEATURE_HEAD_GLSL_TABLE, 켠 갈래만 SOLID_FRAGMENT_HEAD 의 닻 글을 바꿔 넣는다, 본문 표와 같은 꼴, 원본 표와 같은 차례)
+/// - rampRows 여러 줄 램프: 램프 텍스처를 읽는 세 함수(readShadeRamp, readShadeRampWithWidth, readShadeLevelRange)의 v 0.5 를 고른 줄의 v 로 바꾼다. (줄 r 은 (r + 0.5) / 전체 줄 수)
+///   본문에서 그리기의 rampRow 를 확산 줄 수 안으로 막아 줄을 고르고, rampRowControl 이면 컨트롤 텍스처 G x (확산 줄 수 - 1) 을 반올림한 줄이다. 값은 빛 유니폼 rampTextureRows 와 그리기 유니폼 rampRow 다.
+///   붕괴3rd (<https://docswell.com/s/UnityJapan/KWLQP5-unite-tokyo-20183rd>) 23 쪽 "Multi-Channel 2D Ramp", 25 쪽 "For both diffuse & highlight"
+/// - specularRamp 반사 램프: 해와 점광의 하이라이트를 블린 퐁 값 + 좌표 옮김을 램프 좌표로 읽은 색으로 바꾼다. (0.5 문턱과 하이라이트 색 곱을 대신한다)
+///   램프 텍스처의 반사 줄(확산 줄 수 + 고른 줄)이 먼저, 다음은 반사 램프 칸(그늘 램프 칸과 같은 셈, 4 칸까지)이다. 좌표 옮김은 (마스크 텍스처 A x 2 - 1) x specularRampOffsetStrength 다.
+///   붕괴3rd (위 주소) 23 쪽 "Specular ramp"
+///   언리얼 툰 프로필 specular_ramp, specular_ramp_offset_texture (<https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/ToonProfileStruct>) "Defines the specular ramp."
+const TOON_ADDED_FEATURE_HEAD_GLSL_TABLE: [(&str, &str, &str); 6] = [
+	("rampRows", "uniform float rampTextureEnabled;\nuniform sampler2D rampTexture;\n", "uniform float rampTextureEnabled;\nuniform sampler2D rampTexture;\n// 여러 줄 램프. (x 확산 줄 수, y 전체 줄 수, 줄 r 은 v = (r + 0.5) / 전체 줄 수, 반사 줄은 확산 줄 수만큼 아래)\n#define TOON_RAMP_ROWS\nuniform vec2 rampTextureRows;\n// 그리기가 고른 확산 줄. (0 부터, 셰이더가 확산 줄 수 - 1 로 막는다)\nuniform float rampRow;\n// 이 화소가 읽는 확산 줄과 그 v. (readSurface 가 정한다)\nfloat rampTextureRow = 0.0;\nfloat rampTextureV = 0.5;\n"),
+	("rampRows", "vec3 readShadeRamp(float coordinate) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb);\n", "vec3 readShadeRamp(float coordinate) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb);\n"),
+	("rampRows", "vec3 readShadeRampWithWidth(float coordinate, float edgeWidth) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb);\n", "vec3 readShadeRampWithWidth(float coordinate, float edgeWidth) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb);\n"),
+	("rampRows", "\t\tbottom = readLuminance(textureLod(rampTexture, vec2(0.0, 0.5), 0.0).rgb);\n\t\ttop = readLuminance(textureLod(rampTexture, vec2(1.0, 0.5), 0.0).rgb);\n#else\n\t\tbottom = readLuminance(toLinear(textureLod(rampTexture, vec2(0.0, 0.5), 0.0).rgb));\n\t\ttop = readLuminance(toLinear(textureLod(rampTexture, vec2(1.0, 0.5), 0.0).rgb));\n", "\t\tbottom = readLuminance(textureLod(rampTexture, vec2(0.0, rampTextureV), 0.0).rgb);\n\t\ttop = readLuminance(textureLod(rampTexture, vec2(1.0, rampTextureV), 0.0).rgb);\n#else\n\t\tbottom = readLuminance(toLinear(textureLod(rampTexture, vec2(0.0, rampTextureV), 0.0).rgb));\n\t\ttop = readLuminance(toLinear(textureLod(rampTexture, vec2(1.0, rampTextureV), 0.0).rgb));\n"),
+	("specularRamp", "uniform vec3 specularLight;\nuniform vec3 specularColor;\n", "uniform vec3 specularLight;\nuniform vec3 specularColor;\n// 반사 램프 칸. (칸마다 자리, 부드러움, 선형 색, 2 ~ 4 칸, 0 이면 램프 텍스처의 반사 줄이나 0.5 문턱)\nuniform int specularStopCount;\nuniform float specularStopPositions[4];\nuniform float specularStopFeathers[4];\nuniform vec3 specularStopColors[4];\n// 반사 램프 좌표 옮김 세기. (그리기마다, 마스크 텍스처 A 를 -1 ~ 1 로 펴 곱한다)\nuniform float specularRampOffsetStrength;\n// 이 화소의 반사 램프 좌표 옮김. (readSurface 가 정한다)\nfloat specularRampOffset = 0.0;\n"),
+	("specularRamp", "float readToonSpecularWithWidth(float blinn, float edgeWidth) {\n\treturn mix(smoothstep(0.5 - edgeWidth, 0.5 + edgeWidth, blinn), blinn, specularLight.z);\n}\n", "float readToonSpecularWithWidth(float blinn, float edgeWidth) {\n\treturn mix(smoothstep(0.5 - edgeWidth, 0.5 + edgeWidth, blinn), blinn, specularLight.z);\n}\n// 반사 램프 읽기. (블린 퐁 값과 좌표 옮김의 합을 램프 좌표로, 램프 텍스처의 반사 줄이 먼저, 다음은 반사 램프 칸, 둘 다 없으면 0.5 문턱 x 하이라이트 색)\nvec3 readSpecularRamp(float blinn, float edgeWidth) {\n\tfloat coordinate = blinn + specularRampOffset;\n#ifdef TOON_RAMP_ROWS\n\tif (TOON_USES_RAMP_TEXTURE && rampTextureRows.y > rampTextureRows.x + 0.5) {\n\t\tvec2 rampUv = vec2(clamp(coordinate, 0.0, 1.0), (rampTextureRows.x + rampTextureRow + 0.5) / rampTextureRows.y);\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, rampUv, 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, rampUv, 0.0).rgb);\n#endif\n\t}\n#endif\n\tif (specularStopCount >= 2) {\n\t\tvec3 color = specularStopColors[0];\n\t\tfor (int index = 1; index < 4; ++index) {\n\t\t\tif (index >= specularStopCount) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tfloat feather = max(specularStopFeathers[index], edgeWidth);\n\t\t\tcolor = mix(color, specularStopColors[index], clamp((coordinate - specularStopPositions[index] + feather) / feather, 0.0, 1.0));\n\t\t}\n\t\treturn color;\n\t}\n\treturn specularColor * mix(smoothstep(0.5 - edgeWidth, 0.5 + edgeWidth, coordinate), coordinate, specularLight.z);\n}\n"),
 ];
 
 //==============================================================================
-/// 몸 조각 셰이더 본문에 더하는 갈래 넣기. (원본 insertAddedFeatures, TOON_ADDED_FEATURE_GLSL_TABLE 차례, 켠 갈래의 닻 글을 바꾼다)
+/// 넣을 더하는 갈래 고르기. (원본 readActiveAddedFeatures, 켤 갈래 가운데 지울 갈래에 없고 기대는 갈래가 들어가는 것, 소스 짓기와 샘플러 셈이 같이 쓴다)
+/// - rampRows 는 램프 텍스처 갈래(rampTexture)를 지우지 않은 몸에만, rampRowControl 은 rampRows 가 들어가는 몸에만 넣는다. (기대는 글이 없으면 셈이 없어 넣지 않는다)
+//==============================================================================
+fn read_active_added_features<'a>(enabled_features: &[&'a str], disabled_features: &[&str]) -> Vec<&'a str> {
+	let is_ramp_rows_active = enabled_features.contains(&"rampRows") && !disabled_features.contains(&"rampRows") && !disabled_features.contains(&"rampTexture");
+	enabled_features.iter().copied().filter(|feature| !disabled_features.contains(feature) && ((*feature != "rampRows" && *feature != "rampRowControl") || is_ramp_rows_active)).collect()
+}
+
+//==============================================================================
+/// 몸 조각 셰이더 글에 더하는 갈래 넣기. (원본 insertAddedFeatures, 표의 차례, 켠 갈래의 닻 글을 바꾼다, 본문은 TOON_ADDED_FEATURE_GLSL_TABLE, 머리는 TOON_ADDED_FEATURE_HEAD_GLSL_TABLE)
 ///
 /// # Panics
-/// 닻 글이 하나가 아니면 패닉한다. (원본은 던진다, 툰 몸 본문에는 늘 하나다)
+/// 닻 글이 하나가 아니면 패닉한다. (원본은 던진다, 툰 몸 글에는 늘 하나다)
 //==============================================================================
-fn insert_added_features(fragment_body: &str, enabled_features: &[&str]) -> String {
+fn insert_added_features(fragment_body: &str, enabled_features: &[&str], glsl_table: &[(&str, &str, &str)]) -> String {
 	let mut body = String::from(fragment_body);
-	for (feature, anchor, glsl) in TOON_ADDED_FEATURE_GLSL_TABLE.iter() {
+	for (feature, anchor, glsl) in glsl_table.iter() {
 		if !enabled_features.contains(feature) {
 			continue;
 		}
@@ -1970,7 +2128,7 @@ pub fn compose_toon_program_sources_with_lod_fade(material: Option<&ToonMaterial
 /// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange, alphaTest, pointLights, specular 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
 /// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 /// - `is_lod_faded`: 조각 셰이더 넷(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)에 LOD 교차 페이드 디더를 넣을지. (false 면 compose_toon_program_sources 와 바이트까지 같다, 렌더러는 꼴의 lod_fade 가 1 보다 작은 그리기만 참으로 짓는다)
-/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness, vertexShade, sunOverride 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 그 갈래의 꼴을 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다)
+/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, rampRows, specularRamp 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 그 갈래의 꼴을 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다, rampRows 는 rampTexture 를 지우지 않을 때만, rampRowControl 은 rampRows 가 들어갈 때만 넣는다)
 ///
 /// # 돌려줌
 /// 세 프로그램의 소스와 어트리뷰트 자리. (ToonProgramSources)
@@ -2040,7 +2198,10 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 			}
 		}
 	}
-	let solid_fragment_head = if !fragment_defines.is_empty() { SOLID_FRAGMENT_HEAD.replacen("#version 300 es\n", &format!("#version 300 es\n{}", fragment_defines), 1) } else { String::from(SOLID_FRAGMENT_HEAD) };
+	// 더하는 갈래는 켠 것만 몸 머리와 본문에 넣는다. (없으면 머리와 본문 그대로)
+	let added_features = read_active_added_features(enabled_features, disabled_features);
+	let solid_fragment_head_source = if added_features.is_empty() { String::from(SOLID_FRAGMENT_HEAD) } else { insert_added_features(SOLID_FRAGMENT_HEAD, &added_features, &TOON_ADDED_FEATURE_HEAD_GLSL_TABLE) };
+	let solid_fragment_head = if !fragment_defines.is_empty() { solid_fragment_head_source.replacen("#version 300 es\n", &format!("#version 300 es\n{}", fragment_defines), 1) } else { solid_fragment_head_source };
 	// LOD 교차 페이드 칸은 조각 셰이더 넷에 디더를 넣는다. (아니면 넣기 전과 같은 글)
 	let read_fragment = |fragment_shader: String| -> String {
 		if is_lod_faded {
@@ -2050,9 +2211,7 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 			fragment_shader
 		}
 	};
-	// 더하는 갈래는 켠 것만 몸 본문에 넣는다. (없으면 본문 그대로)
-	let added_features: Vec<&str> = enabled_features.iter().copied().filter(|feature| !disabled_features.contains(feature)).collect();
-	let solid_fragment_body = if added_features.is_empty() { String::from(SOLID_FRAGMENT_BODY) } else { insert_added_features(SOLID_FRAGMENT_BODY, &added_features) };
+	let solid_fragment_body = if added_features.is_empty() { String::from(SOLID_FRAGMENT_BODY) } else { insert_added_features(SOLID_FRAGMENT_BODY, &added_features, &TOON_ADDED_FEATURE_GLSL_TABLE) };
 	ToonProgramSources {
 		solid_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, SOLID_VERTEX_BODY), color_space),
 		solid_fragment_shader: add_color_space_define(&read_fragment(format!("{}{}{}{}{}", solid_fragment_head, uniform_chunk, surface_chunk, light_chunk, solid_fragment_body)), color_space),
@@ -2069,7 +2228,8 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 //==============================================================================
 /// 툰 셰이더의 패스 하나 소스 짓기. (원본 composeToonShaderSources, TOON_SHADER 의 소스 짓기, Shader::read_program_sources 가 푼 요청)
 /// - 몸 패스는 두 마스크가 모든 갈래를 켰으면 기본 몸이고, 아니면 꺼진 갈래를 지운 몸이다. 바깥선과 그림자 깊이는 갈래를 지우지 않는다.
-/// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride)는 재질 낱말에 그 비트가 있을 때만 몸에 넣는다. 재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다.
+/// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl)는 재질 낱말에, 빛 쪽 더하는 갈래(rampRows, specularRamp)는 장면 낱말에 그 비트가 있을 때만 몸에 넣는다.
+///   재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다. 장면 낱말이 없으면 빛 쪽 갈래를 넣지 않는다.
 //==============================================================================
 fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
 	// 깊이와 노멀 판은 재질과 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판)
@@ -2089,8 +2249,15 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 	let enabled_features: Vec<&str> = match (request.pass, request.material_keyword_mask) {
 		(Some(ShaderPass::Forward), Some(material_keyword_mask)) => {
 			TOON_ADDED_FEATURE_LIST.iter().copied().filter(|feature| {
-				let index = TOON_DRAW_FEATURE_LIST.iter().position(|name| name == feature).expect("더하는 갈래 이름");
-				material_keyword_mask & TOON_DRAW_FEATURE_BIT_LIST[index] != 0
+				match TOON_DRAW_FEATURE_LIST.iter().position(|name| name == feature) {
+					Some(index) => {
+						material_keyword_mask & TOON_DRAW_FEATURE_BIT_LIST[index] != 0
+					}
+					None => {
+						let index = TOON_LIGHT_FEATURE_LIST.iter().position(|name| name == feature).expect("더하는 갈래 이름");
+						request.scene_keyword_mask.is_some_and(|scene_keyword_mask| scene_keyword_mask & (1 << index) != 0)
+					}
+				}
 			}).collect()
 		}
 		_ => {
@@ -2289,7 +2456,7 @@ pub struct ToonDrawOptions<'a> {
 	pub hair_tangent_axis: ToonHairTangentAxis,
 	/// 머리카락 이동 텍스처. (R 을 텍셀마다 두 겹의 이동에 더하는 잡음, 0 ~ 1 을 -0.5 ~ 0.5 로, 색 자료가 아니니 is_color_data 를 false 로, 하이라이트를 켠 그리기만 읽는다, None 이면 없음)
 	pub hair_shift_texture: Option<GlTexture>,
-	/// 컨트롤 텍스처. (원본 controlTexture, 채널마다 다른 값을 묶은 한 장, R 은 머리카락 하이라이트 이동 잡음, G, B, A 는 다음 기능의 자리, 색 자료가 아니니 is_color_data 를 false 로, UV 는 노멀 맵과 같다, 주면 hair_shift_texture 는 쓰지 않는다, None 이면 없음)
+	/// 컨트롤 텍스처. (원본 controlTexture, 채널마다 다른 값을 묶은 한 장, R 은 머리카락 하이라이트 이동 잡음, G 는 램프 줄 고르기(ramp_row_from_control), B, A 는 다음 기능의 자리, 색 자료가 아니니 is_color_data 를 false 로, UV 는 노멀 맵과 같다, 주면 hair_shift_texture 는 쓰지 않는다, None 이면 없음)
 	pub control_texture: Option<GlTexture>,
 	/// 컨트롤 텍스처 R 잡음의 머리카락 하이라이트 이동 배. (원본 hairShiftScale, 기본 0 이면 끔, (R - 0.5) x 배, 1 이면 hair_shift_texture 와 같은 화소, control_texture 를 줄 때만 본다)
 	pub hair_shift_scale: f64,
@@ -2314,6 +2481,17 @@ pub struct ToonDrawOptions<'a> {
 	pub sun_direction_space: ToonSunDirectionSpace,
 	/// 해 방향 덮기의 합치기. (원본 sunDirectionBlend, 기본 ToonSunDirectionBlend::Replace 면 덮은 방향, Add 면 장면 해 방향(길이 1)에 덮은 방향(준 길이가 무게)을 더해 정규화)
 	pub sun_direction_blend: ToonSunDirectionBlend,
+	/// 여러 줄 램프 텍스처에서 읽을 확산 줄. (원본 rampRow, 기본 0, 확산 줄 수 - 1 로 막는다, 반사 줄이 있으면 반사도 같은 줄)
+	/// - 빛 묶음의 램프 텍스처가 확산 줄 둘 이상이거나 반사 줄을 가질 때만 화면에 닿는다. (ToonLightSet::set_ramp_texture_with_options, 빛 기능 비트 rampRows)
+	/// - 붕괴3rd 의 Multi-Channel 2D Ramp 처럼 재질마다 다른 램프를 한 텍스처의 줄로 고른다.
+	pub ramp_row: u32,
+	/// 컨트롤 텍스처 G 로 램프 줄 고르기. (원본 rampRowFromControl, 기본 false, true 고 control_texture 를 주면 텍셀마다 G x (확산 줄 수 - 1) 을 반올림한 줄, ramp_row 는 보지 않는다)
+	/// - 여러 줄 램프 텍스처를 쓰는 빛 묶음에서만 기능 비트 rampRowControl 로 그 셈을 넣은 몸 변형으로 그린다. (피부, 옷, 머리카락을 한 재질에서 다른 램프로)
+	pub ramp_row_from_control: bool,
+	/// 반사 램프 좌표 옮김 세기. (원본 specularRampOffsetStrength, 기본 0 이면 끔, 음수도 받는다, 유한한 수가 아니면 0)
+	/// - 반사 램프(ToonLightSet::set_specular_ramp 나 램프 텍스처의 반사 줄)를 쓰는 빛 묶음에서 mask_texture 의 A 를 (A x 2 - 1) x 세기로 블린 퐁 값에 더해 램프를 읽는다.
+	/// - 언리얼 툰 프로필의 specular_ramp_offset_texture 와 같은 뜻이다. A 는 shade_grade_strength 와 같은 채널이다.
+	pub specular_ramp_offset_strength: f64,
 	/// 매트캡 텍스처. (보기 공간 노멀로 읽는 공 그림, None 이면 없음)
 	pub matcap_texture: Option<GlTexture>,
 	/// 매트캡 세기.
@@ -2426,6 +2604,9 @@ impl Default for ToonDrawOptions<'_> {
 			sun_direction_override: None,
 			sun_direction_space: ToonSunDirectionSpace::Object,
 			sun_direction_blend: ToonSunDirectionBlend::Replace,
+			ramp_row: 0,
+			ramp_row_from_control: false,
+			specular_ramp_offset_strength: 0.0,
 			matcap_texture: None,
 			matcap_strength: 1.0,
 			matcap_blend: ToonMatcapBlend::Multiply,
@@ -2722,6 +2903,9 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& read_sun_direction_override(options) == read_sun_direction_override(other)
 		&& options.sun_direction_space == other.sun_direction_space
 		&& options.sun_direction_blend == other.sun_direction_blend
+		&& options.ramp_row == other.ramp_row
+		&& options.ramp_row_from_control == other.ramp_row_from_control
+		&& read_specular_ramp_offset_strength(options) == read_specular_ramp_offset_strength(other)
 		&& options.matcap_texture == other.matcap_texture
 		&& options.matcap_strength == other.matcap_strength
 		&& options.matcap_blend == other.matcap_blend
@@ -2877,10 +3061,31 @@ fn read_sun_override_direction(direction: [f64; 3], space: ToonSunDirectionSpace
 }
 
 //==============================================================================
-/// 컨트롤 텍스처 유닛에 묶을 텍스처. (원본 DRAW_STATE_CONTROL_TEXTURE, 머리카락 하이라이트를 켜고 이동 배가 0 이 아닌 그리기만, 아니면 None)
+/// 머리카락 하이라이트 이동으로 컨트롤 텍스처를 읽는지. (원본 isHairShifted, 머리카락 하이라이트를 켜고 이동 배가 0 이 아니고 읽을 텍스처가 있는 그리기)
+//==============================================================================
+fn is_hair_shifted(options: &ToonDrawOptions) -> bool {
+	is_hair_highlight_given(options) && read_hair_shift_scale(options) != 0.0 && read_control_texture(options).is_some()
+}
+
+//==============================================================================
+/// 컨트롤 텍스처 G 로 램프 줄을 고르는지. (원본 isRampRowControlled, ramp_row_from_control 이 true 고 control_texture 를 준 그리기)
+//==============================================================================
+fn is_ramp_row_controlled(options: &ToonDrawOptions) -> bool {
+	options.ramp_row_from_control && options.control_texture.is_some()
+}
+
+//==============================================================================
+/// 컨트롤 텍스처 유닛에 묶을 텍스처. (원본 DRAW_STATE_CONTROL_TEXTURE, 머리카락 하이라이트 이동이나 램프 줄 고르기를 쓰는 그리기만, 아니면 None)
 //==============================================================================
 fn read_bound_control_texture(options: &ToonDrawOptions) -> Option<GlTexture> {
-	if is_hair_highlight_given(options) && read_hair_shift_scale(options) != 0.0 { read_control_texture(options) } else { None }
+	if is_hair_shifted(options) || is_ramp_row_controlled(options) { read_control_texture(options) } else { None }
+}
+
+//==============================================================================
+/// 반사 램프 좌표 옮김 세기. (원본 readSpecularRampOffsetStrength, 유한한 수면 그 값, 음수도 받는다, 아니면 0)
+//==============================================================================
+fn read_specular_ramp_offset_strength(options: &ToonDrawOptions) -> f64 {
+	if options.specular_ramp_offset_strength.is_finite() { options.specular_ramp_offset_strength } else { 0.0 }
 }
 
 //==============================================================================
@@ -3110,7 +3315,7 @@ pub struct ToonProgramPrewarmOptions<'a, 'q> {
 	pub queue_list: &'a [&'a ToonDrawQueue<'q>],
 	/// 그리기 줄의 모든 그리기에 더 맞춰 볼 빛 묶음. (지금 값의 기능 비트를 쓴다, 원본 lightSetList)
 	pub light_set_list: &'a [&'a ToonLightSet],
-	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular" 중 더 켜질 것의 이름, pointSpot, pointDecay, pointRange 는 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, specular 는 하이라이트 세기를 0 보다 크게 할 때, 점광이 나타나거나 사라질 때의 짝(pointLights)은 주지 않아도 늘 짓는다, 원본 lightFeatureList)
+	/// 더 맞춰 볼 빛 묶음 쪽 기능 조합. (조합마다 "rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "rampRows", "specularRamp" 중 더 켜질 것의 이름, rampRows 는 여러 줄 램프 텍스처, specularRamp 는 반사 램프, pointSpot, pointDecay, pointRange 는 점광 가운데 스포트라이트, 거리 감쇠, 반지름을 쓰는 빛이 생길 때, specular 는 하이라이트 세기를 0 보다 크게 할 때, 점광이 나타나거나 사라질 때의 짝(pointLights)은 주지 않아도 늘 짓는다, 원본 lightFeatureList)
 	pub light_feature_list: &'a [&'a [&'a str]],
 	/// 해 그림자를 받는 그리기에 더 맞춰 볼 거르기. (품질 단계를 바꿀 때 쓸 거르기의 변형을 미리 짓는다, 지금 거르기는 주지 않아도 짓는다, 원본 shadowFilterList)
 	pub shadow_filter_list: &'a [ShadowFilter],
@@ -3533,8 +3738,8 @@ impl ToonRenderer {
 	/// - `feature_mask`: 몸의 그리기 낱말. (None 이면 모든 갈래를 켠 몸, 렌더러가 그리기 꼴로 정하는 기능 비트와 같은 값을 주면 렌더러가 그 그리기에 짓는 몸과 같은 소스다)
 	///   비트 i 는 baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, alphaTest 차례이고, 1073741824 는 모프 타깃이다. (모프 비트가 있으면 is_morphed 와 같다, alphaTest 는 alpha_cutoff 를 준 그리기)
 	///   16384 는 LOD 교차 페이드 디더다. (있으면 몸, 바깥선, 그림자 깊이 소스 모두 디더를 넣은 칸의 것, 꼴의 lod_fade 가 1 보다 작은 그리기)
-	///   32768 은 shadeGrade, 65536 은 maximumBrightness, 131072 는 vertexShade, 262144 는 sunOverride 다. (켤 때만 몸 소스에 셈을 더하는 갈래, 꼴의 shade_grade_strength 와 mask_texture, maximum_brightness, vertex_shade_offset_channel 이나 vertex_diffuse_channel, sun_direction_override 를 준 그리기)
-	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다, 비트 i 는 rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular 차례, pointLights 는 셰이더에 넘기는 점광이 있을 때, specular 는 하이라이트 세기가 0 보다 클 때)
+	///   32768 은 shadeGrade, 65536 은 maximumBrightness, 131072 는 vertexShade, 262144 는 sunOverride, 524288 은 rampRowControl 이다. (켤 때만 몸 소스에 셈을 더하는 갈래, 꼴의 shade_grade_strength 와 mask_texture, maximum_brightness, vertex_shade_offset_channel 이나 vertex_diffuse_channel, sun_direction_override, ramp_row_from_control 과 control_texture 를 준 그리기)
+	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다, 비트 i 는 rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, softShadow, shadowCompare, rampRows, specularRamp 차례, pointLights 는 셰이더에 넘기는 점광이 있을 때, specular 는 하이라이트 세기가 0 보다 클 때, 4096 rampRows 와 8192 specularRamp 는 켤 때만 몸 소스에 셈을 더하는 갈래)
 	/// - `is_shadow_alpha_tested`: alpha_cutoff 를 준 그리기가 그림자를 드리우는지. (true 면 넷째로 알파 시험 그림자 깊이 소스를 붙인다)
 	///
 	/// # 돌려줌
@@ -3940,12 +4145,13 @@ impl ToonRenderer {
 			| (if options.shade_color_texture.is_some() { TOON_DRAW_FEATURE_SHADE_COLOR_TEXTURE } else { 0 })
 			| (if options.face_shadow_texture.is_some() { TOON_DRAW_FEATURE_FACE_SHADOW_TEXTURE } else { 0 })
 			| (if is_hair_highlight_given(options) { TOON_DRAW_FEATURE_HAIR_HIGHLIGHT } else { 0 })
-			| (if read_bound_control_texture(options).is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
+			| (if is_hair_shifted(options) { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
 			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 })
 			| (if read_shade_grade_strength(options) > 0.0 { TOON_DRAW_FEATURE_SHADE_GRADE } else { 0 })
 			| (if read_maximum_brightness(options) > 0.0 { TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS } else { 0 })
 			| (if is_vertex_shade_given(options) { TOON_DRAW_FEATURE_VERTEX_SHADE } else { 0 })
-			| (if read_sun_direction_override(options).is_some() { TOON_DRAW_FEATURE_SUN_OVERRIDE } else { 0 });
+			| (if read_sun_direction_override(options).is_some() { TOON_DRAW_FEATURE_SUN_OVERRIDE } else { 0 })
+			| (if is_ramp_row_controlled(options) { TOON_DRAW_FEATURE_RAMP_ROW_CONTROL } else { 0 });
 		// 품질 항목 ToonFeatureMask 가 덜어 낸 갈래는 끈다. (그 갈래를 지운 몸 변형으로 그린다)
 		(feature_mask & !self.quality_draw_feature_mask) | morph_mask
 	}
@@ -3967,13 +4173,16 @@ impl ToonRenderer {
 		}
 		let light_environment = light_set.get_light_environment();
 		let light_response = light_set.get_light_response();
-		let light_mask = (if light_response.get_ramp_texture().is_some() { TOON_LIGHT_FEATURE_RAMP_TEXTURE } else { 0 })
+		let has_ramp_texture = light_response.get_ramp_texture().is_some();
+		let is_specular = light_response.get_specular().strength > 0.0;
+		let light_mask = (if has_ramp_texture { TOON_LIGHT_FEATURE_RAMP_TEXTURE } else { 0 })
 			| (if light_response.get_shade_ramp().positions.len() >= 2 { TOON_LIGHT_FEATURE_SHADE_STOPS } else { 0 })
 			| (if light_response.get_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_RIM } else { 0 })
 			| (if light_response.get_shade_rim_light().power > 0.0 { TOON_LIGHT_FEATURE_SHADE_RIM } else { 0 })
 			| (if light_response.is_light_intensity_limited() { TOON_LIGHT_FEATURE_INTENSITY_LIMIT } else { 0 })
 			| read_point_feature_mask(light_environment)
-			| (if light_response.get_specular().strength > 0.0 { TOON_LIGHT_FEATURE_SPECULAR } else { 0 });
+			| (if is_specular { TOON_LIGHT_FEATURE_SPECULAR } else { 0 })
+			| read_ramp_feature_mask(light_response, has_ramp_texture, is_specular);
 		self.feature_light_cache.set((light_set.get_id(), light_set.get_version(), light_mask));
 		light_mask
 	}
@@ -4016,7 +4225,7 @@ impl ToonRenderer {
 		// 모든 갈래를 켠 몸이 샘플러 한도를 넘어 없으면 기다릴 몸이 없다. (변형을 그 자리에서 끝내 쓴다)
 		let is_fallback_ready = self.is_solid_fallback_ready(key);
 		// 더하는 갈래를 켠 변형은 기본 몸에 그 갈래가 없어 대신 그리면 화면이 다르다. (맡기지 않고 그 자리에서 끝내 쓴다, 미리 짓기가 맡겨 둔 것은 그것을 끝낸다, 원본 isFallbackSame)
-		let is_fallback_same = is_fallback_ready && feature_mask & TOON_DRAW_FEATURE_ADDED == 0;
+		let is_fallback_same = is_fallback_ready && feature_mask & TOON_DRAW_FEATURE_ADDED == 0 && light_feature_mask & TOON_LIGHT_FEATURE_ADDED == 0;
 		if self.program_cache.is_async_build_active() && is_fallback_same && ToonRenderer::is_async_build_available(gl) {
 			let pending_state = self.program_cache.get_pending_build(&self.read_pending_program_key(PendingKey::Variant(key))).map(|pending_build| pending_build.program_list.iter().all(|program| program.is_build_complete(gl)));
 			match pending_state {
@@ -4462,7 +4671,7 @@ impl ToonRenderer {
 			let mut light_mask = 0;
 			for name in name_list.iter() {
 				let Some(index) = TOON_LIGHT_FEATURE_LIST.iter().position(|feature_name| feature_name == name) else {
-					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, softShadow, shadowCompare)", name));
+					return Err(format!("ToonRenderer::prewarm_draw_queue_with_options: 알 수 없는 빛 기능 이름 {} (rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, softShadow, shadowCompare, rampRows, specularRamp)", name));
 				};
 				light_mask |= 1 << index;
 			}
@@ -5525,6 +5734,28 @@ impl ToonRenderer {
 			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "shadeStopColors").as_ref(), &shade_color_values);
 			gl.uniform_1_f64(program.get_uniform_location(gl, "shadeHalfLambert").as_ref(), if shade_ramp.is_half_lambert { 1.0 } else { 0.0 });
 			gl.uniform_1_f64(program.get_uniform_location(gl, "rampTextureEnabled").as_ref(), if light_response.get_ramp_texture().is_some() && !is_removed(TOON_LIGHT_FEATURE_RAMP_TEXTURE) { 1.0 } else { 0.0 });
+			// 여러 줄 램프와 반사 램프는 그 갈래를 켠 몸만 기본 블록 유니폼으로 올린다. (재질 블록에 빈 칸이 없어서다, 원본과 같은 자리)
+			if entry.light_feature_mask & TOON_LIGHT_FEATURE_RAMP_ROWS != 0 {
+				let ramp_texture_options = light_response.get_ramp_texture_options();
+				let row_count = ramp_texture_options.row_count as f64;
+				gl.uniform_2_f64(program.get_uniform_location(gl, "rampTextureRows").as_ref(), row_count, if ramp_texture_options.has_specular_rows { row_count * 2.0 } else { row_count });
+			}
+			if entry.light_feature_mask & TOON_LIGHT_FEATURE_SPECULAR_RAMP != 0 {
+				let specular_ramp = light_response.get_specular_ramp();
+				let specular_stop_count = specular_ramp.positions.len().min(TOON_MAXIMUM_SPECULAR_RAMP_STEPS);
+				let mut specular_position_values = [0.0f32; TOON_MAXIMUM_SPECULAR_RAMP_STEPS];
+				let mut specular_feather_values = [0.0f32; TOON_MAXIMUM_SPECULAR_RAMP_STEPS];
+				let mut specular_color_values = [0.0f32; TOON_MAXIMUM_SPECULAR_RAMP_STEPS * 3];
+				for stop_index in 0..specular_stop_count {
+					specular_position_values[stop_index] = specular_ramp.positions[stop_index] as f32;
+					specular_feather_values[stop_index] = specular_ramp.feathers[stop_index] as f32;
+					specular_color_values[stop_index * 3..stop_index * 3 + 3].copy_from_slice(&specular_ramp.colors[stop_index].map(|value| value as f32));
+				}
+				gl.uniform_1_i32(program.get_uniform_location(gl, "specularStopCount").as_ref(), specular_stop_count as i32);
+				gl.uniform_1_f32_slice(program.get_uniform_location(gl, "specularStopPositions").as_ref(), &specular_position_values);
+				gl.uniform_1_f32_slice(program.get_uniform_location(gl, "specularStopFeathers").as_ref(), &specular_feather_values);
+				gl.uniform_3_f32_slice(program.get_uniform_location(gl, "specularStopColors").as_ref(), &specular_color_values);
+			}
 		}
 	}
 
@@ -6213,6 +6444,13 @@ impl ToonRenderer {
 			let sun_direction = read_sun_override_direction(direction, options.sun_direction_space, options.sun_direction_blend, model_matrix.get_elements(), &self.renderer.view_rotation, light_set.get_sun_direction());
 			self.write_uniform_floats(gl, solid_program, "sunDirectionOverride", 3, [sun_direction[0], sun_direction[1], sun_direction[2], 0.0]);
 		}
+		// 램프 줄과 반사 램프 좌표 옮김 세기도 그 빛 갈래를 켠 몸만 그리기마다 올린다.
+		if solid_entry.light_feature_mask & TOON_LIGHT_FEATURE_RAMP_ROWS != 0 {
+			self.write_uniform_floats(gl, solid_program, "rampRow", 1, [options.ramp_row as f64, 0.0, 0.0, 0.0]);
+		}
+		if solid_entry.light_feature_mask & TOON_LIGHT_FEATURE_SPECULAR_RAMP != 0 {
+			self.write_uniform_floats(gl, solid_program, "specularRampOffsetStrength", 1, [read_specular_ramp_offset_strength(&options), 0.0, 0.0, 0.0]);
+		}
 		// 재질 값은 블록 하나로. (값이 같은 블록은 하나, 그리기마다 bind_buffer_base 하나)
 		{
 			let block_index = self.renderer.read_material_block_index(gl, |values| write_masked_material_block_values(values, &options, removed_draw_mask));
@@ -6229,7 +6467,7 @@ impl ToonRenderer {
 		self.bind_texture_unit(gl, MASK_TEXTURE_UNIT, options.mask_texture);
 		self.bind_texture_unit(gl, SHADE_COLOR_TEXTURE_UNIT, options.shade_color_texture);
 		self.bind_texture_unit(gl, FACE_SHADOW_TEXTURE_UNIT, options.face_shadow_texture);
-		// 컨트롤 텍스처는 머리카락 하이라이트 이동을 쓰는 그리기만 묶는다. (원본 DRAW_STATE_CONTROL_TEXTURE)
+		// 컨트롤 텍스처는 머리카락 하이라이트 이동이나 램프 줄 고르기를 쓰는 그리기만 묶는다. (원본 DRAW_STATE_CONTROL_TEXTURE)
 		self.bind_texture_unit(gl, CONTROL_TEXTURE_UNIT, read_bound_control_texture(&options));
 		ToonRenderer::bind_texture_2d(gl, LOCAL_SHADOW_TEXTURE_UNIT, self.read_active_local_shadow_input().map(|local_shadow_input| local_shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		if let Some(ambient_occlusion_input) = self.ambient_occlusion_input.as_ref() {
@@ -6418,6 +6656,59 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn set_ramp_texture(&mut self, ramp_texture: Option<GlTexture>, is_half_lambert: bool) {
 		self.light_set.set_ramp_texture(ramp_texture, is_half_lambert);
+	}
+
+	//==============================================================================
+	/// 여러 줄 램프 텍스처 설정. (ToonLightSet::set_ramp_texture_with_options, 원본 setRampTexture 의 셋째 인자 options)
+	/// - 줄 r 은 v = (r + 0.5) / 전체 줄 수에서 읽는다. 위에서 row_count 줄이 확산 줄이고, has_specular_rows 면 그 아래 row_count 줄이 반사 줄이다.
+	/// - 그리기마다 ToonDrawOptions 의 ramp_row 나 ramp_row_from_control 로 줄을 고른다. (붕괴3rd 의 Multi-Channel 2D Ramp)
+	///
+	/// # 인자
+	/// - `ramp_texture`: create_texture 로 지은 램프 텍스처나 None.
+	/// - `is_half_lambert`: 반 램버트로 셀지.
+	/// - `options`: 줄 수와 반사 줄. (ToonRampTextureOptions::default() 면 set_ramp_texture 와 같다)
+	///
+	/// # 예제
+	/// 확산 줄 셋과 반사 줄 셋을 가진 램프 텍스처
+	/// ```rust,no_run
+	/// use vanilla::{ToonRampTextureOptions, ToonRenderer};
+	///
+	/// fn setup(renderer: &mut ToonRenderer, ramp_texture: vanilla::core::graphic::GlTexture) {
+	/// 	renderer.set_ramp_texture_with_options(Some(ramp_texture), true, ToonRampTextureOptions { row_count: 3, has_specular_rows: true });
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_ramp_texture_with_options(&mut self, ramp_texture: Option<GlTexture>, is_half_lambert: bool, options: ToonRampTextureOptions) {
+		self.light_set.set_ramp_texture_with_options(ramp_texture, is_half_lambert, options);
+	}
+
+	//==============================================================================
+	/// 반사 램프 설정. (ToonLightSet::set_specular_ramp, 원본 setSpecularRamp, 하이라이트의 블린 퐁 값을 램프 좌표로 읽은 색)
+	/// - 칸은 4 개까지, 그늘 램프 칸과 같은 셈이다. 램프 텍스처에 반사 줄이 있으면 그것이 먼저다.
+	///
+	/// # 인자
+	/// - `specular_ramp`: 칸 자리, 색, 부드러움. (칸이 둘보다 적으면 비운 것과 같다)
+	///
+	/// # 예제
+	/// 어두운 파랑에서 밝은 하늘색으로 가는 반사 램프
+	/// ```rust,no_run
+	/// use vanilla::{ToonRenderer, ToonSpecularRamp};
+	///
+	/// fn setup(renderer: &mut ToonRenderer) {
+	/// 	renderer.set_specular(1.0, 16.0, 0.0, [1.0, 1.0, 1.0]);
+	/// 	renderer.set_specular_ramp(ToonSpecularRamp { positions: vec![0.0, 0.3, 0.8], colors: vec![[0.0, 0.0, 0.0], [0.05, 0.2, 0.6], [0.25, 0.5, 1.0]], feathers: vec![0.0, 0.0, 0.0] });
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_specular_ramp(&mut self, specular_ramp: ToonSpecularRamp) {
+		self.light_set.set_specular_ramp(specular_ramp);
+	}
+
+	//==============================================================================
+	/// 반사 램프 비우기. (ToonLightSet::clear_specular_ramp, 원본 clearSpecularRamp, 0.5 문턱의 하이라이트로)
+	//==============================================================================
+	pub fn clear_specular_ramp(&mut self) {
+		self.light_set.clear_specular_ramp();
 	}
 
 	//==============================================================================
@@ -6839,7 +7130,7 @@ impl ToonRenderer {
 	/// 기능 이름으로 덜어 낼 기능 비트 짓기. (원본 ToonRenderer.readFeatureQualityMask, 그리기 낱말과 빛 낱말 이름 어느 쪽이든, 품질 항목 ToonFeatureMask 의 값)
 	///
 	/// # 인자
-	/// - `feature_name_list`: 기능 이름. (그리기 낱말: baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, shadeGrade, maximumBrightness, vertexShade, sunOverride, 빛 낱말: rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)
+	/// - `feature_name_list`: 기능 이름. (그리기 낱말: baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, 빛 낱말: rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, rampRows, specularRamp)
 	///
 	/// # 돌려줌
 	/// 덜어 낼 기능 비트. (모르는 이름이면 Err)

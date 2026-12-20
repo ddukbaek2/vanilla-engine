@@ -137,6 +137,7 @@ const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
 //==============================================================================
 /// 셰이더의 내장 샘플러 하나. (원본 Shader 설명의 samplerList 칸)
 /// - keyword 키워드가 켜져 있으면 프로그램이 쓰고, requires 가 있으면 그 키워드도 켜져야 쓴다. (재질 키워드나 장면 키워드 어느 쪽이든)
+/// - 여러 키워드가 쓰는 한 샘플러는 같은 이름의 칸을 키워드마다 둔다. 셀 때는 이름마다 한 번 센다. (셰이더에 한 번 선언되니)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderSampler<'a> {
@@ -492,17 +493,26 @@ impl Shader {
 	}
 
 	//==============================================================================
-	/// 두 마스크가 쓰는 내장 샘플러 이름. (설명의 차례, 알림 글)
+	/// 두 마스크가 쓰는 내장 샘플러 이름. (설명의 차례, 알림 글, 같은 이름은 한 번)
 	//==============================================================================
 	pub fn read_sampler_name_list(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> Vec<&str> {
-		self.sampler_list.iter().filter(|sampler| Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask)).map(|sampler| sampler.name.as_str()).collect()
+		let mut name_list: Vec<&str> = Vec::new();
+		for sampler in self.sampler_list.iter() {
+			if Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !name_list.contains(&sampler.name.as_str()) {
+				name_list.push(sampler.name.as_str());
+			}
+		}
+		name_list
 	}
 
 	//==============================================================================
-	/// 두 마스크가 쓰는 내장 샘플러 수. (재질 텍스처는 빼고, SHADER_MAXIMUM_SAMPLERS 와 견준다)
+	/// 두 마스크가 쓰는 내장 샘플러 수. (재질 텍스처는 빼고, SHADER_MAXIMUM_SAMPLERS 와 견준다, 같은 이름은 한 번 센다)
 	//==============================================================================
 	pub fn read_sampler_count(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> usize {
-		self.sampler_list.iter().filter(|sampler| Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask)).count()
+		// 그리기마다 부르니 목록을 짓지 않고 센다. (앞 칸에 같은 이름이 이미 쓰였으면 세지 않는다)
+		self.sampler_list.iter().enumerate().filter(|(index, sampler)| {
+			Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !self.sampler_list[..*index].iter().any(|previous| previous.name == sampler.name && Shader::is_sampler_used(previous, material_keyword_mask, scene_keyword_mask))
+		}).count()
 	}
 
 	//==============================================================================
@@ -645,21 +655,31 @@ mod keyword_word_tests {
 
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 넷은 남긴 비트 14 를 건너뛴 15 ~ 18. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 다섯은 남긴 비트 14 를 건너뛴 15 ~ 19. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 18);
+		assert_eq!(toon_draw_list.len(), 19);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
 		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
 		assert_eq!(toon_shader.read_material_keyword_bit("sunOverride"), 262144);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 4095);
+		assert_eq!(toon_shader.read_material_keyword_bit("rampRowControl"), 524288);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288);
+		// 툰 빛 갈래 14 개는 비트 0 ~ 13. (더하는 갈래 rampRows 12, specularRamp 13)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp");
+		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
+		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 16383);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
+		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 13);
+		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);
 
 		// 2. 남긴 비트를 건너뛴 자리: 키워드 29 개면 비트 0 ~ 13, 15 ~ 29 를 받는다.
 		let wide_shader = create_shader(29, 22, LOD_FADE_BIT | MORPH_BIT);
