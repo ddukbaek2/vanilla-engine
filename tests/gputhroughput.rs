@@ -3,6 +3,7 @@
 //! - Engine::run 이 도는 숨긴 창(찍기 모드 환경 변수)에서 씬의 initialize 가 Engine::measure_gpu_throughput 을 부른다.
 //!   잰 프레임 수와 덩이 수, 프레임당 시간이 0 보다 큰지, 재는 동안 엔진 시간과 프레임 번호가 서 있는지, 씬의 tick 을 부르지 않는지,
 //!   0 프레임과 재는 중 또 부르기는 Err 로 풀리는지, 다 재면 엔진 루프가 이어 도는지(tick 이 다시 불림) 본다.
+//! - 같은 창에서 프레임 번호가 원본 getFrameNumber 처럼 run 전에는 0, 첫 프레임이 1 이고 프레임을 마칠 때마다 1 씩 느는지도 본다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test gputhroughput
 //==============================================================================
@@ -95,8 +96,18 @@ fn main() {
 	let tick_count = Rc::new(Cell::new(0));
 	let draw_count = Rc::new(Cell::new(0));
 	let finished_tick_count = Rc::new(Cell::new(None));
+	// 프레임 번호: run 전에는 0 이다. 1, 2, 3 번 프레임을 다 그린 뒤 부르는 찍기 함수가 그때의 번호를 남긴다.
+	assert_eq!(engine.get_frame_number(), 0, "run 전 프레임 번호는 0");
+	let captured_frame_number_list: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+	for requested_frame_number in 1..=3 {
+		let captured_frame_number_list = captured_frame_number_list.clone();
+		engine.request_frame_capture(requested_frame_number, Box::new(move |_png_bytes: &[u8]| {
+			captured_frame_number_list.borrow_mut().push(Engine::get_engine().unwrap().get_frame_number());
+		}));
+	}
 	engine.run(Box::new(ThroughputScene { scene_base: SceneBase::new(), tick_count: tick_count.clone(), draw_count, finished_tick_count: finished_tick_count.clone(), draw_log: Rc::new(RefCell::new(Vec::new())) })).expect("엔진 실행");
 	let finished = finished_tick_count.get().expect("재기가 끝나지 않았다");
 	assert!(tick_count.get() > finished, "다 재면 엔진 루프가 이어 돎 (tick {} 번째에서 끝, 뒤 {} 번)", finished, tick_count.get());
+	assert_eq!(*captured_frame_number_list.borrow(), vec![1, 2, 3], "첫 프레임이 1 이고 프레임을 마칠 때마다 1 씩 늚");
 	println!("GPU 처리량 재기 시험 통과");
 }

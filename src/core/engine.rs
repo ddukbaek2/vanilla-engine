@@ -440,7 +440,7 @@ enum PendingFontOperation {
 /// use vanilla::{Engine, EngineConfiguration};
 ///
 /// let engine = Engine::new(EngineConfiguration::new());
-/// assert_eq!(engine.get_frame_number(), 1);
+/// assert_eq!(engine.get_frame_number(), 0);
 /// assert!(!engine.get_version_string().is_empty());
 /// engine.get_time_manager_mut().set_time_scale(0.5);
 /// assert_eq!(engine.get_time_manager().get_time_scale(), 0.5);
@@ -558,7 +558,7 @@ impl Engine {
 			audio_manager: RefCell::new(AudioManager::new()),
 			platform_window: RefCell::new(None),
 			graphic: RefCell::new(None),
-			frame_number: Cell::new(1),
+			frame_number: Cell::new(0),
 			version: ENGINE_VERSION,
 			is_exit_requested: Cell::new(false),
 			gpu_throughput_measurement: RefCell::new(None),
@@ -659,7 +659,7 @@ impl Engine {
 	/// let reader_id = node_tree.create_child(root_id, "reader");
 	/// node_tree[reader_id].add_component(FrameReader {
 	/// 	component_base: ComponentBase::new(),
-	/// 	frame_number: 0,
+	/// 	frame_number: u64::MAX,
 	/// });
 	/// node_tree.tick(engine, 0.016);
 	/// let frame_number = node_tree[reader_id].get_component::<FrameReader>().unwrap().frame_number;
@@ -2939,10 +2939,10 @@ impl Engine {
 	}
 
 	//==============================================================================
-	/// 지금 프레임의 번호. (원본처럼 첫 프레임이 1, 검증용 화면 저장의 프레임 번호도 이것)
+	/// 지금 프레임의 번호. (원본처럼 run 전에는 0 이고 첫 프레임이 1, 검증용 화면 저장의 프레임 번호도 이것)
 	///
 	/// # 돌려줌
-	/// 지금 프레임 번호. (프레임이 끝날 때마다 1 씩 는다)
+	/// 지금 프레임 번호. (run 을 부르면 1 이 되고 프레임을 마칠 때마다 1 씩 는다)
 	//==============================================================================
 	pub fn get_frame_number(&self) -> u64 {
 		self.frame_number.get()
@@ -3201,6 +3201,8 @@ impl EngineRunner {
 	//==============================================================================
 	pub(crate) fn new(engine: &'static Engine, scene: Box<dyn Scene>) -> EngineRunner {
 		engine.load_scene(scene);
+		// 엔진을 돌리기 시작하면 프레임 번호가 0 에서 1 이 된다. (원본 run 의 startEngine)
+		engine.frame_number.set(engine.frame_number.get() + 1);
 		EngineRunner {
 			engine,
 			scene_list: Vec::new(),
@@ -4742,12 +4744,25 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 프레임 번호: run 전에는 0, 엔진을 돌리기 시작하면 1 이다. (원본 run 의 startEngine)
+	/// (프레임을 마칠 때마다 1 씩 느는 것은 그래픽이 있어야 해서 tests/gputhroughput.rs 가 숨긴 창에서 본다)
+	//==============================================================================
+	#[test]
+	fn frame_number_is_zero_before_run_and_one_when_running() {
+		let engine = Engine::new(EngineConfiguration::new());
+		assert_eq!(engine.get_frame_number(), 0, "run 전에는 0");
+		let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+		let engine_runner = EngineRunner::new(engine, CountingScene::create_boxed(&counts[0], &counts[1], &counts[2]));
+		assert_eq!(engine_runner.engine.get_frame_number(), 1, "돌리기 시작하면 1");
+	}
+
+	//==============================================================================
 	/// 프레임 찍기 요청과 프레임 번호가 맞게 오가는지 시험한다.
 	//==============================================================================
 	#[test]
 	fn frame_capture_request_and_frame_numbers() {
 		let engine = Engine::new(EngineConfiguration::new());
-		assert_eq!(engine.get_frame_number(), 1);
+		assert_eq!(engine.get_frame_number(), 0);
 		engine.frame_number.set(5);
 		engine.request_frame_capture(2, Box::new(|_png_bytes: &[u8]| {}));
 		engine.request_frame_capture(9, Box::new(|_png_bytes: &[u8]| {}));

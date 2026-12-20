@@ -1381,7 +1381,8 @@ mod tests {
 				scene.value += 1;
 				engine.get_frame_number()
 			});
-			assert_eq!(frame_number, 1);
+			// run 전이라 프레임 번호는 0 이다.
+			assert_eq!(frame_number, 0);
 			// 창 없는 시험이라 엔진에 그래픽이 없다.
 			assert!(scene_context.with_graphic(|_scene, _engine, _graphic| ()).is_none());
 			wait::next_frame().await;
