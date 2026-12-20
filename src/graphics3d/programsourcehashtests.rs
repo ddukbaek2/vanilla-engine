@@ -218,7 +218,7 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "toon/alloff", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(0), 0, false)[..1], Some(&TOON_SET_NAMES));
 	add_sources(table, "toon/lodfade", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | 16384), light_feature_all, true), Some(&TOON_SET_NAMES));
 	// 더하는 갈래는 켤 때만 몸 글에 들어간다. (draw_feature_all 밖, 하나씩 켠 몸)
-	for name in ["shadeGrade", "maximumBrightness"] {
+	for name in ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"] {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
 		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}

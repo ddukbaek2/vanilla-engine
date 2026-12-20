@@ -50,6 +50,17 @@
 //!   hair_shift_scale (기본 0 이면 끔) 은 R 잡음의 배다. (0 ~ 1 을 (R - 0.5) x 배로, 1 이면 hair_shift_texture 와 같은 화소) hair_shift_texture 는 control_texture 의 R 과 hair_shift_scale 1 과 같다.
 //!   control_texture 를 주면 hair_shift_texture 는 쓰지 않는다. (한 유닛을 같이 쓴다, 유니티 HDRP Mask Map 처럼 채널을 한 장에 묶는 꼴)
 //!   그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
+//!   vertex_shade_offset_channel (ToonVertexDetailChannel 의 X, Y, Z, W, 기본 None 이면 끔) 을 주면 꼭짓점 무늬 칸(vertexDetail)의 그 채널 c 로 (c x 2 - 1) x vertex_shade_offset_scale (기본 1) 을
+//!   shade_offset 처럼 빛을 받는 몫에 더한다. (0.5 는 그대로, 해, 채움 빛, 점광 모두, 길티기어 Xrd 의 꼭짓점 색 문턱)
+//!   vertex_diffuse_channel (기본 None 이면 끔) 을 주면 k = mix(1, 그 채널, vertex_diffuse_strength (0 ~ 1, 기본 1)) 로 해를 받는 몫(그림자를 곱하기 전) c 를 mix(1, c, k) 로 바꾼다.
+//!   (k 가 0 이면 늘 밝음, 붕괴3rd 의 꼭짓점 색 마스크로 얼굴 확산 줄이기, 얼굴 그림자 맵을 준 그리기는 얼굴 문턱으로 정한 몫에 건다) 채움 빛과 점광은 그대로다.
+//!   무늬 칸은 ToonPartOptions::detail, MeshBuilder::write_vertex_details, read_glb_arrays_with_options 의 ToonVertexColorUsage::Detail(COLOR_0 의 RGBA) 로 담는다.
+//!   무늬 칸을 쓰는 셰이더 조각(머티리얼)의 모형에는 이 채널을 고르지 않는다. 채널을 고른 그리기만 기능 비트 vertexShade 로 그 셈을 넣은 몸 변형으로 그린다. (문턱 배 0, 확산 세기 0 은 끈 것)
+//!   sun_direction_override [x, y, z] (기본 None 이면 끔, 빛이 나아가는 쪽) 를 주면 그 그리기의 해 방향을 덮는다. 해의 확산, 하이라이트, 머리카락 하이라이트, 림, 림 그늘, 얼굴 그림자 맵이 덮은 방향을 쓰고 해 그림자 맵은 진짜 해 그대로다.
+//!   sun_direction_space (ToonSunDirectionSpace::Object 기본이면 모형 행렬의 3x3 을 곱함, View 면 카메라 공간, World 면 월드) 로 방향을 읽어 모형이나 카메라가 돌아도 같은 쪽을 밝게 둔다.
+//!   sun_direction_blend (ToonSunDirectionBlend::Replace 기본이면 덮은 방향, Add 면 장면 해 방향(길이 1)에 덮은 방향(준 길이가 무게)을 더해 정규화) 로 합친다.
+//!   (길티기어 Xrd 의 캐릭터마다 빛 방향, 유니티 툰 셰이더의 내장 빛 방향, lilToon 의 ライト方向のオーバーライド, 명조의 캐릭터 빛 파이프라인) 렌더러가 그리기마다 월드 방향으로 셈해 올리고, 준 그리기만 기능 비트 sunOverride 로 그린다.
+//!   Object 공간의 그리기는 자동 인스턴싱으로 묶지 않는다. draw_mesh_instanced 는 첫 인스턴스의 행렬, draw_mesh_instance_buffer 는 단위 행렬로 셈한다. (인스턴스마다 돌리지 않는다)
 //!   matcap_texture 는 보기 공간 노멀로 읽는 매트캡이다. matcap_strength (기본 1), matcap_blend (ToonMatcapBlend::Multiply 기본, Add)
 //!   outline_color [r, g, b, a] sRGB 는 그 그리기의 껍데기 바깥선 색 (None 이면 set_outline_color), outline_width_scale (기본 1) 은 지은 굵기의 배다.
 //!   outline_offset_z (기본 0) 는 껍데기를 카메라에서 먼 쪽으로 미는 월드 길이다. (몸 앞으로 비치지 않게, 유니티 툰 셰이더의 Offset Z)
@@ -142,7 +153,7 @@ pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
 use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonShade, TOON_MAXIMUM_BAND_STEPS};
 use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
-use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
+use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
 
 /// 한 모형이 쓰는 뼈대 수의 상한. (셰이더의 유니폼 배열 크기)
 pub const TOON_MAXIMUM_JOINTS: usize = crate::graphics3d::jointblock::JOINT_BLOCK_MAXIMUM;
@@ -205,7 +216,8 @@ const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;
 ///   hairHighlightSettings.z (74) 는 머리카락 하이라이트 이동 배다. (0 이면 끔, hair_shift_texture 는 1)
 ///   normalSettings.w (47) 는 그늘 경계 옮김 세기(shade_grade_strength), hairHighlightSettings.w (75) 는 밝기 천장(maximum_brightness)이다. (0 이면 끔, 더하는 갈래만 읽는다)
 ///   블록 선언은 모든 몸 프로그램의 글이라 칸을 더하면 끈 그리기의 프로그램 글도 바뀐다. 더하는 갈래는 비어 있던 이 두 칸을 써 블록 선언과 크기가 그대로다.
-const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 16] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75]];
+///   빈 칸이 다 차서 vertexShade 와 sunOverride 는 블록이 아니라 켠 몸에만 선언하는 기본 블록 유니폼(vertexShadeSettings vec4, sunDirectionOverride vec3)을 그리기마다 올린다. (끈 몸의 글이 그대로다)
+const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 18] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75], &[], &[]];
 /// 묶음 자리마다 버텍스 어레이를 지어 둘 모형 수. (넘으면 그 자리의 것을 모두 지우고 다시)
 const BATCH_SLOT_MESH_LIMIT: usize = 8;
 /// draw_with_count 가 그릴 것. (바깥선 껍데기, 몸, 둘 다)
@@ -604,13 +616,14 @@ macro_rules! solid_feature_chunk {
 /// - 더하는 갈래(TOON_ADDED_FEATURE_LIST)는 거꾸로 켤 때만 글이 들어간다. 모든 갈래를 켠 기본 몸에는 없고 TOON_NO_ 정의도 내지 않으니(TOON_FEATURE_DEFINE_LIST 밖), 끈 그리기의 프로그램은 갈래를 더하기 전과 바이트까지 같다.
 ///   켠 그리기만 그 글을 넣은 몸 변형으로 그린다. (유니티 shader_feature 의 켤 때 컴파일되는 키워드와 같은 꼴, insert_added_features)
 ///   shadeGrade 는 그늘 경계 옮김 텍스처(마스크 텍스처의 A, shade_grade_strength), maximumBrightness 는 확산 몫의 밝기 천장이다.
+///   vertexShade 는 꼭짓점 무늬 칸의 채널로 그늘 문턱과 해 확산 세기를 바꾸는 것(vertex_shade_offset_channel, vertex_diffuse_channel), sunOverride 는 해 방향 덮기(sun_direction_override)다.
 const TOON_FEATURE_DEFINE_LIST: [&str; 26] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular", "softShadow", "shadowCompare"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
 const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 26] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR"), ("softShadow", "TOON_NO_SOFT_SHADOW"), ("shadowCompare", "TOON_NO_SHADOW_COMPARE")];
 /// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 의 비트는 TOON_DRAW_FEATURE_BIT_LIST)
-const TOON_DRAW_FEATURE_LIST: [&str; 16] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness"];
+const TOON_DRAW_FEATURE_LIST: [&str; 18] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"];
 /// 더하는 갈래. (원본 TOON_ADDED_FEATURE_LIST, 켤 때만 몸 글에 들어간다, TOON_DRAW_FEATURE_LIST 의 끝)
-const TOON_ADDED_FEATURE_LIST: [&str; 2] = ["shadeGrade", "maximumBrightness"];
+const TOON_ADDED_FEATURE_LIST: [&str; 4] = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
 const TOON_LIGHT_FEATURE_LIST: [&str; 12] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare"];
 const TOON_DRAW_FEATURE_BASE_TEXTURE: u32 = 1;
@@ -631,8 +644,12 @@ const TOON_DRAW_FEATURE_ALPHA_TEST: u32 = 8192;
 const TOON_DRAW_FEATURE_SHADE_GRADE: u32 = 32768;
 /// 비트 16.
 const TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS: u32 = 65536;
+/// 비트 17.
+const TOON_DRAW_FEATURE_VERTEX_SHADE: u32 = 131072;
+/// 비트 18.
+const TOON_DRAW_FEATURE_SUN_OVERRIDE: u32 = 262144;
 /// 더하는 갈래 비트. (원본 TOON_DRAW_FEATURE_ADDED, 기본 몸에 없는 갈래)
-const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS;
+const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS | TOON_DRAW_FEATURE_VERTEX_SHADE | TOON_DRAW_FEATURE_SUN_OVERRIDE;
 /// 그리기 갈래 자리마다의 그리기 낱말 비트. (원본 TOON_DRAW_FEATURE_BIT_LIST, 프로그램 칸 비트 TOON_PROGRAM_SLOT_BITS 를 건너뛴 차례, 툰 셰이더의 read_material_keyword_bit 와 같다)
 const TOON_DRAW_FEATURE_BIT_LIST: [u32; TOON_DRAW_FEATURE_LIST.len()] = read_toon_draw_feature_bit_list();
 /// 기본 몸이 지닌 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL, 프로그램 칸 비트와 더하는 갈래는 빼고, 지금 16383)
@@ -1789,7 +1806,8 @@ fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 	format!("{}{}{}\tapplyLodFade();\n{}", &fragment_shader[..main_index + 1], TOON_LOD_FADE_GLSL, &fragment_shader[main_index + 1..body_index], &fragment_shader[body_index..])
 }
 
-/// 더하는 갈래의 몸 조각 셰이더 글. (원본 TOON_ADDED_FEATURE_GLSL_TABLE, (이름, 닻 글, 바꿀 글), 켠 갈래만 SOLID_FRAGMENT_BODY 의 닻 글 한 줄을 바꿔 넣는다, 끈 몸은 글이 그대로라 셈이 늘지 않는다, insert_added_features)
+/// 더하는 갈래의 몸 조각 셰이더 글. (원본 TOON_ADDED_FEATURE_GLSL_TABLE, (이름, 닻 글, 바꿀 글), 켠 갈래만 SOLID_FRAGMENT_BODY 의 닻 글을 바꿔 넣는다, 끈 몸은 글이 그대로라 셈이 늘지 않는다, insert_added_features)
+/// - 표 차례대로 바꾼다. 한 갈래가 여러 닻을 바꿀 수 있고, 닻 글은 바꿀 때 본문에 하나뿐이어야 한다. (원본 표와 같은 차례)
 /// - shadeGrade 그늘 경계 옮김 텍스처: 마스크 텍스처를 한 번 읽어 RGB 는 그대로 쓰고 A 를 (A x 2 - 1) x shade_grade_strength 로 빛을 받는 몫(shadeOffset)에 더한다.
 ///   0.5 는 그대로, 밝을수록 빛 쪽, 어두울수록 그늘 쪽으로 경계가 옮는다. 해, 채움 빛, 점광이 모두 받는 몫이다. (마스크 갈래 안이라 마스크를 덜면 같이 빠진다)
 ///   유니티 툰 셰이더 Shading Grade Map, Shading Position Map (<https://docs.unity3d.com/Packages/com.unity.toonshader@0.16/manual/Basic.html>)
@@ -1798,13 +1816,28 @@ fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 ///   언리얼 툰 프로필 diffuse_ramp_offset_texture (<https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/ToonProfileStruct>) "It is recommended for it to be grey scale level in [0, 1], internally remapped to [-1, 1] for positive and negative offset. A distance field is recommended."
 /// - maximumBrightness 밝기 천장: 확산 몫을 바탕색 x maximum_brightness 위로 올리지 않는다. (채널마다, 바닥 minimum_brightness 뒤라 clamp(빛, 바닥, 천장) 과 같다, 하이라이트, 림, 빛남은 위에 그대로 더한다)
 ///   lilToon 明るさの上限 (<https://lilxyzw.github.io/lilToon/ja_JP/base/lighting.html>) "ライティングで明るくなる限度です。白飛びを防ぎます。", 셈 "RGB = clamp(RGB, _LightMinLimit, _LightMaxLimit);"
-const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 2] = [
+/// - vertexShade 꼭짓점 그늘: 꼭짓점 무늬 칸(vertexDetail)의 고른 채널로 그늘 문턱을 옮기고(채널 x 2 - 1 에 배를 곱해 빛을 받는 몫에 더함, 해, 채움 빛, 점광 모두)
+///   해의 확산 세기를 줄인다. (k = mix(1, 채널, 세기), 해를 받는 몫(그림자를 곱하기 전) c 를 mix(1, c, k) 로, k 가 0 이면 늘 밝음) 값은 기본 블록 유니폼 vertexShadeSettings 하나다.
+///   길티기어 Xrd (GDC 2015, <https://gdcvault.com/play/1022031/>) 19 쪽 "We used a channel from the Vertex Colors as an offset on the Threshold."
+///   붕괴3rd (<https://docswell.com/s/UnityJapan/KWLQP5-unite-tokyo-20183rd>) 26 쪽 "Vertex color Mask control diffuse intensity", "Facial shading tweak", "Reduce diffuse shading"
+/// - sunOverride 해 방향 덮기: 해의 toSun(확산, 하이라이트, 머리카락 하이라이트, 림 그늘, 얼굴 그림자 맵)을 렌더러가 그리기마다 셈해 올린 월드 방향 sunDirectionOverride 로 바꾼다. (그림자 맵은 진짜 해 그대로)
+///   길티기어 Xrd (위 주소) 20 쪽 "Each character has his or her own dedicated light vector"
+///   유니티 툰 셰이더 _Is_BLD 내장 빛 방향 (<https://github.com/Unity-Technologies/com.unity.toonshader/blob/7b14526/com.unity.toonshader/Runtime/Shaders/UnityToon.shader>)
+///   lilToon ライト方向のオーバーライド, オブジェクトの向きに追従 (<https://lilxyzw.github.io/lilToon/ja_JP/base/lighting.html>)
+///   명조 (<https://www.unrealengine.com/en-US/developer-interviews/exploring-the-post-apocalyptic-charm-of-asg-open-worlds-in-wuthering-waves>) "we set up an independent character lighting pipeline."
+const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 8] = [
 	("shadeGrade", "\t\tvec3 mask = texture(surfaceMaskTexture, uv).rgb;\n", "\t\tvec4 maskTexel = texture(surfaceMaskTexture, uv);\n\t\tvec3 mask = maskTexel.rgb;\n\t\t// 그늘 경계 옮김: A 를 -1 ~ 1 로 펴 shadeGradeStrength(normalSettings.w) 를 곱해 빛을 받는 몫에 더한다. (0.5 는 그대로)\n\t\tsurface.shadeOffset += (maskTexel.a * 2.0 - 1.0) * normalSettings.w;\n"),
 	("maximumBrightness", "\t\tcolor = max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y) + ", "\t\t// 밝기 천장: 확산 몫을 바탕색 x maximumBrightness(hairHighlightSettings.w) 위로 올리지 않는다. (lilToon 의 明るさの上限)\n\t\tcolor = min(max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y), albedo * hairHighlightSettings.w) + "),
+	("vertexShade", "vec3 shadeColorTexel;\nfloat faceLitAmount;\n", "// 꼭짓점 그늘 값. (x 문턱 채널, y 문턱 배, z 확산 채널, w 확산 세기, 채널 -1 은 없음, 0 ~ 3 은 무늬 칸 x ~ w)\nuniform vec4 vertexShadeSettings;\n// 무늬 칸의 한 채널. (채널 0 ~ 3)\nfloat readVertexShadeChannel(float channel) {\n\treturn dot(surfaceDetail, vec4(equal(vec4(channel), vec4(0.0, 1.0, 2.0, 3.0))));\n}\nvec3 shadeColorTexel;\nfloat faceLitAmount;\n"),
+	("vertexShade", "\tsurface.shadeOffset = shadeOffset;\n", "\tsurface.shadeOffset = shadeOffset;\n\tif (vertexShadeSettings.x >= 0.0) {\n\t\t// 꼭짓점 그늘 문턱: 채널을 -1 ~ 1 로 펴 문턱 배를 곱해 빛을 받는 몫에 더한다. (0.5 는 그대로)\n\t\tsurface.shadeOffset += (readVertexShadeChannel(vertexShadeSettings.x) * 2.0 - 1.0) * vertexShadeSettings.y;\n\t}\n"),
+	("vertexShade", "\tvec3 sunRamp = readShadeRamp(sunCoordinate);\n", "\tif (vertexShadeSettings.z >= 0.0) {\n\t\t// 꼭짓점 확산 세기: 해를 받는 몫(그림자를 곱하기 전) c 를 mix(1, c, k) 로, k = mix(1, 채널, 확산 세기). (k 가 0 이면 늘 밝음)\n\t\tfloat diffuseAmount = mix(1.0, readVertexShadeChannel(vertexShadeSettings.z), vertexShadeSettings.w);\n\t\tsunCoordinate = mix(shadow, sunCoordinate, diffuseAmount);\n\t\tsunLevelCosine = mix(shadow, sunLevelCosine, diffuseAmount);\n\t}\n\tvec3 sunRamp = readShadeRamp(sunCoordinate);\n"),
+	("sunOverride", "vec3 shadeColorTexel;\nfloat faceLitAmount;\n", "// 해 방향 덮기. (빛이 나아가는 월드 방향, 렌더러가 그리기마다 그리기 꼴로 셈해 올린다)\nuniform vec3 sunDirectionOverride;\nvec3 shadeColorTexel;\nfloat faceLitAmount;\n"),
+	("sunOverride", "\t\tvec3 toSun = -normalize(sunDirection);\n", "\t\tvec3 toSun = -normalize(sunDirectionOverride);\n"),
+	("sunOverride", "\n\tvec3 toSun = -normalize(sunDirection);\n", "\n\t// 해 방향 덮기: 해의 확산, 하이라이트, 머리카락 하이라이트, 림 그늘이 덮은 방향을 쓴다. (그림자 맵은 진짜 해 그대로)\n\tvec3 toSun = -normalize(sunDirectionOverride);\n"),
 ];
 
 //==============================================================================
-/// 몸 조각 셰이더 본문에 더하는 갈래 넣기. (원본 insertAddedFeatures, TOON_ADDED_FEATURE_LIST 차례, 갈래마다 닻 글 한 줄을 바꾼다)
+/// 몸 조각 셰이더 본문에 더하는 갈래 넣기. (원본 insertAddedFeatures, TOON_ADDED_FEATURE_GLSL_TABLE 차례, 켠 갈래의 닻 글을 바꾼다)
 ///
 /// # Panics
 /// 닻 글이 하나가 아니면 패닉한다. (원본은 던진다, 툰 몸 본문에는 늘 하나다)
@@ -1937,7 +1970,7 @@ pub fn compose_toon_program_sources_with_lod_fade(material: Option<&ToonMaterial
 /// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange, alphaTest, pointLights, specular 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
 /// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 /// - `is_lod_faded`: 조각 셰이더 넷(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)에 LOD 교차 페이드 디더를 넣을지. (false 면 compose_toon_program_sources 와 바이트까지 같다, 렌더러는 꼴의 lod_fade 가 1 보다 작은 그리기만 참으로 짓는다)
-/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 shade_grade_strength 나 maximum_brightness 를 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다)
+/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness, vertexShade, sunOverride 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 그 갈래의 꼴을 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다)
 ///
 /// # 돌려줌
 /// 세 프로그램의 소스와 어트리뷰트 자리. (ToonProgramSources)
@@ -2036,7 +2069,7 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 //==============================================================================
 /// 툰 셰이더의 패스 하나 소스 짓기. (원본 composeToonShaderSources, TOON_SHADER 의 소스 짓기, Shader::read_program_sources 가 푼 요청)
 /// - 몸 패스는 두 마스크가 모든 갈래를 켰으면 기본 몸이고, 아니면 꺼진 갈래를 지운 몸이다. 바깥선과 그림자 깊이는 갈래를 지우지 않는다.
-/// - 더하는 갈래(shadeGrade, maximumBrightness)는 재질 낱말에 그 비트가 있을 때만 몸에 넣는다. 재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다.
+/// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride)는 재질 낱말에 그 비트가 있을 때만 몸에 넣는다. 재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다.
 //==============================================================================
 fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
 	// 깊이와 노멀 판은 재질과 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판)
@@ -2260,6 +2293,27 @@ pub struct ToonDrawOptions<'a> {
 	pub control_texture: Option<GlTexture>,
 	/// 컨트롤 텍스처 R 잡음의 머리카락 하이라이트 이동 배. (원본 hairShiftScale, 기본 0 이면 끔, (R - 0.5) x 배, 1 이면 hair_shift_texture 와 같은 화소, control_texture 를 줄 때만 본다)
 	pub hair_shift_scale: f64,
+	/// 꼭짓점 그늘 문턱 채널. (원본 vertexShadeOffsetChannel, 기본 None 이면 끔, 꼭짓점 무늬 칸(vertexDetail)의 그 채널 c 로 (c x 2 - 1) x vertex_shade_offset_scale 을 shade_offset 처럼 빛을 받는 몫에 더한다)
+	/// - 0.5 는 그대로, 해, 채움 빛, 점광 모두다. (길티기어 Xrd 의 꼭짓점 색 문턱) 무늬 칸은 ToonPartOptions::detail, MeshBuilder::write_vertex_details, read_glb_arrays_with_options 의 ToonVertexColorUsage::Detail(COLOR_0 의 RGBA) 로 담는다.
+	/// - 무늬 칸을 쓰는 셰이더 조각(머티리얼)의 모형에는 이 채널을 고르지 않는다. 채널을 고른 그리기만 기능 비트 vertexShade 로 그 셈을 넣은 몸 변형으로 그린다. (문턱 배 0 은 끈 것)
+	pub vertex_shade_offset_channel: Option<ToonVertexDetailChannel>,
+	/// 꼭짓점 그늘 문턱 배. (원본 vertexShadeOffsetScale, 기본 1, 유한한 수가 아니면 1, 0 이면 끔)
+	pub vertex_shade_offset_scale: f64,
+	/// 꼭짓점 확산 세기 채널. (원본 vertexDiffuseChannel, 기본 None 이면 끔, k = mix(1, 그 채널, vertex_diffuse_strength) 로 해를 받는 몫(그림자를 곱하기 전) c 를 mix(1, c, k) 로 바꾼다)
+	/// - k 가 0 이면 늘 밝다. (붕괴3rd 의 꼭짓점 색 마스크로 얼굴 확산 줄이기, 얼굴 그림자 맵을 준 그리기는 얼굴 문턱으로 정한 몫에 건다) 채움 빛과 점광은 그대로다.
+	pub vertex_diffuse_channel: Option<ToonVertexDetailChannel>,
+	/// 꼭짓점 확산 세기. (원본 vertexDiffuseStrength, 0 ~ 1 로 자른다, 기본 1, 유한한 수가 아니면 1, 0 이면 끔)
+	pub vertex_diffuse_strength: f64,
+	/// 해 방향 덮기. (원본 sunDirectionOverride, [x, y, z] 빛이 나아가는 쪽, 기본 None 이면 끔, 길이가 0 이거나 유한한 수가 아니면 끔)
+	/// - 해의 확산, 하이라이트, 머리카락 하이라이트, 림, 림 그늘, 얼굴 그림자 맵이 덮은 방향을 쓰고 해 그림자 맵은 진짜 해 그대로다.
+	/// - 길티기어 Xrd 의 캐릭터마다 빛 방향, 유니티 툰 셰이더의 내장 빛 방향, lilToon 의 ライト方向のオーバーライド, 명조의 캐릭터 빛 파이프라인과 같은 뜻이다.
+	/// - 렌더러가 그리기마다 월드 방향으로 셈해 올리고, 준 그리기만 기능 비트 sunOverride 로 그린다. Object 공간의 그리기는 자동 인스턴싱으로 묶지 않는다.
+	///   draw_mesh_instanced 는 첫 인스턴스의 행렬, draw_mesh_instance_buffer 는 단위 행렬로 셈한다. (인스턴스마다 돌리지 않는다)
+	pub sun_direction_override: Option<[f64; 3]>,
+	/// 해 방향 덮기의 공간. (원본 sunDirectionSpace, 기본 ToonSunDirectionSpace::Object 면 모형 행렬의 3x3 을 곱함, View 면 카메라 공간, World 면 월드)
+	pub sun_direction_space: ToonSunDirectionSpace,
+	/// 해 방향 덮기의 합치기. (원본 sunDirectionBlend, 기본 ToonSunDirectionBlend::Replace 면 덮은 방향, Add 면 장면 해 방향(길이 1)에 덮은 방향(준 길이가 무게)을 더해 정규화)
+	pub sun_direction_blend: ToonSunDirectionBlend,
 	/// 매트캡 텍스처. (보기 공간 노멀로 읽는 공 그림, None 이면 없음)
 	pub matcap_texture: Option<GlTexture>,
 	/// 매트캡 세기.
@@ -2365,6 +2419,13 @@ impl Default for ToonDrawOptions<'_> {
 			hair_shift_texture: None,
 			control_texture: None,
 			hair_shift_scale: 0.0,
+			vertex_shade_offset_channel: None,
+			vertex_shade_offset_scale: 1.0,
+			vertex_diffuse_channel: None,
+			vertex_diffuse_strength: 1.0,
+			sun_direction_override: None,
+			sun_direction_space: ToonSunDirectionSpace::Object,
+			sun_direction_blend: ToonSunDirectionBlend::Replace,
 			matcap_texture: None,
 			matcap_strength: 1.0,
 			matcap_blend: ToonMatcapBlend::Multiply,
@@ -2584,11 +2645,15 @@ struct BatchSlot {
 //==============================================================================
 /// 자동 인스턴싱으로 묶을 수 있는 꼴인지. (원본 isSameBatchState, 그리기 줄이 같은 모형, 같은 재질 블록의 이어진 것을 draw_mesh_batch 한 번으로 그린다)
 /// - 선 번호, 묶음, 깊이 먼저, 그림자 드리우기, 거르기 말고 모든 칸이 같아야 한다. (거르기는 그리기 줄이 하나씩 먼저 한다)
-/// - 뼈대 행렬, 모프 가중치, 그리기 앞 함수가 있거나 비치는 것은 묶지 않는다. (그리기마다 다를 수 있다)
+/// - 뼈대 행렬, 모프 가중치, 그리기 앞 함수가 있거나 비치는 것, 모형 공간 해 방향 덮기는 묶지 않는다. (그리기마다 다를 수 있다)
 ///   모프 가중치를 주지 않은 그리기는 같은 모형의 기본 가중치로 그리니 묶는다. (인스턴스가 모두 같은 표정)
 //==============================================================================
 pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOptions) -> bool {
 	if options.joint_matrices.is_some() || options.morph_weights.is_some() || options.on_before_draw.is_some() || options.alpha < 1.0 || options.tint_color[3] < 1.0 || options.blend_mode != ToonBlendMode::Alpha {
+		return false;
+	}
+	// 모형 공간 해 방향 덮기는 그리기마다 모형 행렬로 셈하니 묶지 않는다. (묶으면 첫 모형의 행렬로 모두 그린다)
+	if read_sun_direction_override(options).is_some() && options.sun_direction_space == ToonSunDirectionSpace::Object {
 		return false;
 	}
 	if other.joint_matrices.is_some() || other.morph_weights.is_some() || other.on_before_draw.is_some() {
@@ -2653,6 +2718,10 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& options.hair_shift_texture == other.hair_shift_texture
 		&& options.control_texture == other.control_texture
 		&& options.hair_shift_scale == other.hair_shift_scale
+		&& read_vertex_shade_settings(options) == read_vertex_shade_settings(other)
+		&& read_sun_direction_override(options) == read_sun_direction_override(other)
+		&& options.sun_direction_space == other.sun_direction_space
+		&& options.sun_direction_blend == other.sun_direction_blend
 		&& options.matcap_texture == other.matcap_texture
 		&& options.matcap_strength == other.matcap_strength
 		&& options.matcap_blend == other.matcap_blend
@@ -2738,6 +2807,73 @@ fn read_shade_grade_strength(options: &ToonDrawOptions) -> f64 {
 //==============================================================================
 fn read_maximum_brightness(options: &ToonDrawOptions) -> f64 {
 	if options.maximum_brightness.is_finite() && options.maximum_brightness > 0.0 { options.maximum_brightness } else { 0.0 }
+}
+
+//==============================================================================
+/// 꼭짓점 그늘 값. (원본 readVertexShadeOffsetChannel, readVertexShadeOffsetScale, readVertexDiffuseChannel, readVertexDiffuseStrength, 셰이더의 vertexShadeSettings)
+/// - x 문턱 채널(0 ~ 3, 끄면 -1), y 문턱 배(유한한 수면 그 값, 아니면 1), z 확산 채널(끄면 -1), w 확산 세기(유한한 수면 0 ~ 1 로 자른 값, 아니면 1)다.
+/// - 문턱 채널은 문턱 배가 0 이면, 확산 채널은 확산 세기가 0 이면 끈다.
+//==============================================================================
+fn read_vertex_shade_settings(options: &ToonDrawOptions) -> [f64; 4] {
+	let offset_scale = if options.vertex_shade_offset_scale.is_finite() { options.vertex_shade_offset_scale } else { 1.0 };
+	let diffuse_strength = if options.vertex_diffuse_strength.is_finite() { options.vertex_diffuse_strength.clamp(0.0, 1.0) } else { 1.0 };
+	let read_channel = |channel: Option<ToonVertexDetailChannel>, is_enabled: bool| match channel {
+		Some(channel) if is_enabled => channel.get_index() as f64,
+		_ => -1.0,
+	};
+	[read_channel(options.vertex_shade_offset_channel, offset_scale != 0.0), offset_scale, read_channel(options.vertex_diffuse_channel, diffuse_strength > 0.0), diffuse_strength]
+}
+
+//==============================================================================
+/// 꼭짓점 그늘을 켰는지. (문턱 채널이나 확산 채널이 켜졌으면 참, 기능 비트 vertexShade)
+//==============================================================================
+fn is_vertex_shade_given(options: &ToonDrawOptions) -> bool {
+	let settings = read_vertex_shade_settings(options);
+	settings[0] >= 0.0 || settings[2] >= 0.0
+}
+
+//==============================================================================
+/// 해 방향 덮기의 방향. (원본 readSunDirectionOverride, 유한한 수 셋이고 길이가 0 보다 크면 그 방향, 아니면 None 끔)
+//==============================================================================
+fn read_sun_direction_override(options: &ToonDrawOptions) -> Option<[f64; 3]> {
+	let direction = options.sun_direction_override?;
+	if direction.iter().all(|value| value.is_finite()) && direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2] > 0.0 { Some(direction) } else { None }
+}
+
+//==============================================================================
+/// 해 방향 덮기의 월드 방향 셈. (원본 writeSunOverrideDirection, 빛이 나아가는 쪽, 길이 1)
+/// - 준 방향 d 를 공간대로 월드로 옮긴다: Object 는 모형 행렬의 3x3 x d, View 는 보기 돌림의 전치 x d, World 는 d 그대로.
+/// - Replace 는 옮긴 방향을 정규화한 것, Add 는 장면 해 방향(길이 1)에 옮긴 방향을 더해 정규화한 것이다. (준 길이가 덧셈의 무게, Object 면 모형 행렬의 크기도 곱해진다)
+/// - 셈한 길이가 0 이면(Add 로 장면 해와 정확히 맞섬) 장면 해 방향이다.
+//==============================================================================
+fn read_sun_override_direction(direction: [f64; 3], space: ToonSunDirectionSpace, blend: ToonSunDirectionBlend, model_elements: &[f32; 16], view_rotation: &[f32; 9], sun_direction: [f64; 3]) -> [f64; 3] {
+	let [x, y, z] = direction;
+	let mut world = direction;
+	match space {
+		ToonSunDirectionSpace::Object => {
+			let element = |index: usize| model_elements[index] as f64;
+			world = [element(0) * x + element(4) * y + element(8) * z, element(1) * x + element(5) * y + element(9) * z, element(2) * x + element(6) * y + element(10) * z];
+		}
+		ToonSunDirectionSpace::View => {
+			let element = |index: usize| view_rotation[index] as f64;
+			world = [element(0) * x + element(1) * y + element(2) * z, element(3) * x + element(4) * y + element(5) * z, element(6) * x + element(7) * y + element(8) * z];
+		}
+		ToonSunDirectionSpace::World => {}
+	}
+	let sun_length = crate::base::trigonometry::hypot_list(&sun_direction);
+	if blend == ToonSunDirectionBlend::Add && sun_length > 0.0 {
+		world = [world[0] + sun_direction[0] / sun_length, world[1] + sun_direction[1] / sun_length, world[2] + sun_direction[2] / sun_length];
+	}
+	let world_length = crate::base::trigonometry::hypot_list(&world);
+	if world_length > 0.000001 {
+		[world[0] / world_length, world[1] / world_length, world[2] / world_length]
+	}
+	else if sun_length > 0.0 {
+		[sun_direction[0] / sun_length, sun_direction[1] / sun_length, sun_direction[2] / sun_length]
+	}
+	else {
+		[0.0, -1.0, 0.0]
+	}
 }
 
 //==============================================================================
@@ -3397,7 +3533,7 @@ impl ToonRenderer {
 	/// - `feature_mask`: 몸의 그리기 낱말. (None 이면 모든 갈래를 켠 몸, 렌더러가 그리기 꼴로 정하는 기능 비트와 같은 값을 주면 렌더러가 그 그리기에 짓는 몸과 같은 소스다)
 	///   비트 i 는 baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, alphaTest 차례이고, 1073741824 는 모프 타깃이다. (모프 비트가 있으면 is_morphed 와 같다, alphaTest 는 alpha_cutoff 를 준 그리기)
 	///   16384 는 LOD 교차 페이드 디더다. (있으면 몸, 바깥선, 그림자 깊이 소스 모두 디더를 넣은 칸의 것, 꼴의 lod_fade 가 1 보다 작은 그리기)
-	///   32768 은 shadeGrade, 65536 은 maximumBrightness 다. (켤 때만 몸 소스에 셈을 더하는 갈래, 꼴의 shade_grade_strength 와 mask_texture, maximum_brightness 를 준 그리기)
+	///   32768 은 shadeGrade, 65536 은 maximumBrightness, 131072 는 vertexShade, 262144 는 sunOverride 다. (켤 때만 몸 소스에 셈을 더하는 갈래, 꼴의 shade_grade_strength 와 mask_texture, maximum_brightness, vertex_shade_offset_channel 이나 vertex_diffuse_channel, sun_direction_override 를 준 그리기)
 	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다, 비트 i 는 rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular 차례, pointLights 는 셰이더에 넘기는 점광이 있을 때, specular 는 하이라이트 세기가 0 보다 클 때)
 	/// - `is_shadow_alpha_tested`: alpha_cutoff 를 준 그리기가 그림자를 드리우는지. (true 면 넷째로 알파 시험 그림자 깊이 소스를 붙인다)
 	///
@@ -3807,7 +3943,9 @@ impl ToonRenderer {
 			| (if read_bound_control_texture(options).is_some() { TOON_DRAW_FEATURE_HAIR_SHIFT_TEXTURE } else { 0 })
 			| (if is_alpha_tested { TOON_DRAW_FEATURE_ALPHA_TEST } else { 0 })
 			| (if read_shade_grade_strength(options) > 0.0 { TOON_DRAW_FEATURE_SHADE_GRADE } else { 0 })
-			| (if read_maximum_brightness(options) > 0.0 { TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS } else { 0 });
+			| (if read_maximum_brightness(options) > 0.0 { TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS } else { 0 })
+			| (if is_vertex_shade_given(options) { TOON_DRAW_FEATURE_VERTEX_SHADE } else { 0 })
+			| (if read_sun_direction_override(options).is_some() { TOON_DRAW_FEATURE_SUN_OVERRIDE } else { 0 });
 		// 품질 항목 ToonFeatureMask 가 덜어 낸 갈래는 끈다. (그 갈래를 지운 몸 변형으로 그린다)
 		(feature_mask & !self.quality_draw_feature_mask) | morph_mask
 	}
@@ -4974,6 +5112,28 @@ impl ToonRenderer {
 	/// 	Ok(())
 	/// }
 	/// ```
+	///
+	/// 해 방향 덮기와 꼭짓점 그늘 (왼쪽은 모형을 돌려도 모형의 왼쪽 위가 밝음, 가운데는 카메라 왼쪽 위에서 비춤, 오른쪽은 무늬 칸 x 로 문턱을 옮기고 y 로 확산을 줄임, 원본 drawMesh 의 같은 예제)
+	/// ```rust,no_run
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, Vector3};
+	///
+	/// fn draw_sun_override(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.45, 32, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, detail: [0.7, 0.5, 0.0, 0.0], ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.5, 4.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	let mut turned = Matrix4::create_translation(-1.0, 0.0, 0.0);
+	/// 	turned.multiply(&Matrix4::create_rotation_y(1.2));
+	/// 	renderer.draw_mesh(gl, &mesh, &turned, ToonDrawOptions { sun_direction_override: Some([1.0, -1.0, -0.5]), sun_direction_space: ToonSunDirectionSpace::Object, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { sun_direction_override: Some([1.0, -1.0, -1.0]), sun_direction_space: ToonSunDirectionSpace::View, sun_direction_blend: ToonSunDirectionBlend::Replace, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(1.0, 0.0, 0.0), ToonDrawOptions { vertex_shade_offset_channel: Some(ToonVertexDetailChannel::X), vertex_shade_offset_scale: 0.5, vertex_diffuse_channel: Some(ToonVertexDetailChannel::Y), vertex_diffuse_strength: 1.0, ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
 	pub fn draw_mesh(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions) {
 		let model_matrix = &self.read_shifted_model_matrix(model_matrix, options.world_offset);
@@ -6044,6 +6204,15 @@ impl ToonRenderer {
 		if is_lod_faded {
 			self.write_uniform_floats(gl, solid_program, "lodFade", 1, [lod_fade, 0.0, 0.0, 0.0]);
 		}
+		// 꼭짓점 그늘과 해 방향 덮기는 그 갈래를 켠 몸만 기본 블록 유니폼으로 그리기마다 올린다. (재질 블록에 빈 칸이 없어서다, 같은 값이면 건너뛴다)
+		if feature_mask & TOON_DRAW_FEATURE_VERTEX_SHADE != 0 {
+			self.write_uniform_floats(gl, solid_program, "vertexShadeSettings", 4, read_vertex_shade_settings(&options));
+		}
+		let sun_direction_override = if feature_mask & TOON_DRAW_FEATURE_SUN_OVERRIDE != 0 { read_sun_direction_override(&options) } else { None };
+		if let Some(direction) = sun_direction_override {
+			let sun_direction = read_sun_override_direction(direction, options.sun_direction_space, options.sun_direction_blend, model_matrix.get_elements(), &self.renderer.view_rotation, light_set.get_sun_direction());
+			self.write_uniform_floats(gl, solid_program, "sunDirectionOverride", 3, [sun_direction[0], sun_direction[1], sun_direction[2], 0.0]);
+		}
 		// 재질 값은 블록 하나로. (값이 같은 블록은 하나, 그리기마다 bind_buffer_base 하나)
 		{
 			let block_index = self.renderer.read_material_block_index(gl, |values| write_masked_material_block_values(values, &options, removed_draw_mask));
@@ -6670,7 +6839,7 @@ impl ToonRenderer {
 	/// 기능 이름으로 덜어 낼 기능 비트 짓기. (원본 ToonRenderer.readFeatureQualityMask, 그리기 낱말과 빛 낱말 이름 어느 쪽이든, 품질 항목 ToonFeatureMask 의 값)
 	///
 	/// # 인자
-	/// - `feature_name_list`: 기능 이름. (그리기 낱말: baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, shadeGrade, maximumBrightness, 빛 낱말: rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)
+	/// - `feature_name_list`: 기능 이름. (그리기 낱말: baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, shadeGrade, maximumBrightness, vertexShade, sunOverride, 빛 낱말: rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular)
 	///
 	/// # 돌려줌
 	/// 덜어 낼 기능 비트. (모르는 이름이면 Err)
@@ -7231,6 +7400,8 @@ mod tests {
 		assert_eq!(toon_shader.get_full_material_keyword_mask(), TOON_DRAW_FEATURE_ALL | TOON_DRAW_FEATURE_ADDED);
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), TOON_DRAW_FEATURE_SHADE_GRADE);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS);
+		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), TOON_DRAW_FEATURE_VERTEX_SHADE);
+		assert_eq!(toon_shader.read_material_keyword_bit("sunOverride"), TOON_DRAW_FEATURE_SUN_OVERRIDE);
 		assert_eq!(toon_shader.get_full_scene_keyword_mask(), TOON_LIGHT_FEATURE_ALL);
 		for (index, name) in TOON_DRAW_FEATURE_LIST.iter().enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), TOON_DRAW_FEATURE_BIT_LIST[index], "{}", name);

@@ -78,6 +78,11 @@ harness = false
 name = "toonlightadjust"
 harness = false
 
+# 툰 해 방향 덮기와 꼭짓점 그늘 찍기 시험. (원본 tests/graphics3d/toonsunvertexchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsunvertex"
+harness = false
+
 # 툰 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 찍기 시험. (원본 tests/graphics3d/toonstylizechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonstylize"

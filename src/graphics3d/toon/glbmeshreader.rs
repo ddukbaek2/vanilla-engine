@@ -14,6 +14,7 @@
 //!   - 모프 타깃(primitive.targets 의 POSITION, NORMAL 델타, 희소 접근자 포함)과 이름(mesh.extras.targetNames), 기본 가중치(node.weights, 없으면 mesh.weights)를 읽어 몸과 바깥선 껍데기에 담는다. (MeshBuilder::add_morph_targets, add_outline_morph_targets)
 //!     이름이 같은 타깃은 여러 메시에 걸쳐 한 타깃으로 모인다. 이름이 없으면 target 차례(target0 같은)다. 그릴 때 ToonDrawOptions 의 morph_weights 로 건다.
 //!     섞은 자세를 스킨 행렬로 짓기 전에 뼈마다 고치려면 pose_adjust 에 고리(ToonPoseAdjust::Hook)나 고침 표(ToonPoseAdjust::Bones, adjust_bones, BoneModifier)를 준다.
+//!   - 읽기 꼴(ToonGlbReadOptions)의 vertex_color_usage 가 ToonVertexColorUsage::Detail 이면 COLOR_0 의 RGBA 를 꼭짓점 무늬 칸(vertexDetail)에 담는다. (read_glb_arrays_with_options, 툰 렌더러의 꼭짓점 그늘 채널이 읽는다)
 //!   - 부품을 따로 숨기거나 칠하는 모형은 read_glb_node_arrays 로 노드마다 따로 읽는다. (노드 extras 와 비치는 정도를 함께)
 //!   - 한 덩이로 읽은 뼈대 모형의 노드 extras 와 부품의 자리, 따르는 본은 read_glb_node_infos 로 따로 읽는다.
 //!   - 꼭짓점 속성을 정수로 담은 GLB(KHR_mesh_quantization)도 읽는다. 정규화 정수는 glTF 명세의 공식으로 나누고, 텍스처 좌표는 재질 텍스처의 KHR_texture_transform 을 구워 넣는다.
@@ -95,6 +96,61 @@ pub struct ToonOutlineOptions {
 	pub inner_width: f64,
 	/// 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱할지. (기본 false, 원본 outlineWidthFromVertexColor, COLOR_0 이 없거나 RGB 뿐이면 그대로)
 	pub outline_width_from_vertex_color: bool,
+}
+
+//==============================================================================
+/// GLB 꼭짓점 색(COLOR_0)의 쓰임. (ToonGlbReadOptions 의 vertex_color_usage, 원본 ToonVertexColorUsage)
+/// - Color (기본) 는 glTF 의 꼭짓점 색 그대로의 뜻이다. 엔진은 몸 색을 재질의 baseColorFactor 로 담고 COLOR_0 을 무늬 칸에 넣지 않는다. (지금까지와 같은 배열)
+/// - Detail 은 COLOR_0 의 RGBA 를 꼭짓점 무늬 칸(vertexDetail 의 x, y, z, w)에 담는다. 몸 색은 COLOR_0 을 곱하지 않은 재질 색이다. (꼭짓점 색을 그늘 손질 값으로 쓰는 툰 모형)
+///   툰 렌더러의 vertex_shade_offset_channel, vertex_diffuse_channel 이 그 채널을 읽는다. RGB 뿐인 COLOR_0 은 A 가 1, COLOR_0 이 없으면 glTF 의 기본값대로 모두 1 이다.
+///   길티기어 Xrd (GDC 2015, <https://gdcvault.com/play/1022031/>) 19 쪽 "We used a channel from the Vertex Colors as an offset on the Threshold."
+///   붕괴3rd (<https://docswell.com/s/UnityJapan/KWLQP5-unite-tokyo-20183rd>) 26 쪽 "Vertex color Mask control diffuse intensity"
+///   무늬 칸을 쓰는 셰이더 조각(머티리얼)으로 그릴 모형에는 Detail 을 고르지 않는다. (같은 칸을 두 뜻으로 읽는다)
+///
+/// # 예제
+/// 꼭짓점 색을 무늬 칸으로 읽어 R 로 그늘 문턱, G 로 해 확산 세기를 손질하기
+/// ```rust,no_run
+/// use vanilla::{read_glb_arrays_with_options, Matrix4, ToonDrawOptions, ToonGlbReadOptions, ToonRenderer, ToonVertexColorUsage, ToonVertexDetailChannel, Vector3};
+///
+/// fn draw_detail_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let read_options = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail };
+/// 	let arrays = read_glb_arrays_with_options(bytes, None, None, Some(&read_options))?;
+/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 60.0, 160.0), Vector3::create(0.0, 30.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 1.0, 1000.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { vertex_shade_offset_channel: Some(ToonVertexDetailChannel::X), vertex_diffuse_channel: Some(ToonVertexDetailChannel::Y), ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonVertexColorUsage {
+	/// glTF 의 꼭짓점 색 그대로. (무늬 칸에 넣지 않음, 원본 "color")
+	#[default]
+	Color,
+	/// COLOR_0 의 RGBA 를 꼭짓점 무늬 칸에. (원본 "detail")
+	Detail,
+}
+
+//==============================================================================
+/// GLB 읽기 꼴. (read_glb_arrays_with_options, read_glb_node_arrays_with_options 의 read_options, 원본 readGlbArrays 의 넷째 인자 readOptions)
+/// - 기본 꼴은 read_glb_arrays 와 같은 배열을 짓는다.
+///
+/// # 예제
+/// ```rust
+/// use vanilla::{ToonGlbReadOptions, ToonVertexColorUsage};
+///
+/// let read_options = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail };
+/// assert_eq!(ToonGlbReadOptions::default().vertex_color_usage, ToonVertexColorUsage::Color);
+/// assert_ne!(read_options, ToonGlbReadOptions::default());
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToonGlbReadOptions {
+	/// 꼭짓점 색의 쓰임. (원본 vertexColorUsage, 기본 ToonVertexColorUsage::Color, Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에)
+	pub vertex_color_usage: ToonVertexColorUsage,
 }
 
 //==============================================================================
@@ -983,9 +1039,10 @@ fn read_material<'a>(chunks: &'a GlbChunks, primitive: &Value) -> &'a Value {
 /// 프리미티브 하나 담기. (바깥선 껍데기는 바깥선 배열에, 나머지는 색과 빛남과 함께)
 /// - 뼈대로 움직이는 프리미티브는 노드 행렬을 쓰지 않는다. (glTF 의 약속, 자리는 본이 정한다)
 /// - part_node 는 재질 범위의 node_name 으로 쓸 부품 노드다. (visit_mesh_nodes 가 넘긴 것)
+/// - vertex_color_usage 가 Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에 담는다. (평평한 노멀로 풀었으면 같은 번호로 푼다)
 /// - 바이너리 덩어리 밖의 버퍼를 가리키는 접근자가 있으면 Err.
 //==============================================================================
-fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, primitive: &Value, matrix: &Matrix4, is_outline_rebuilt: bool, part_node: &Value, color_space: ColorSpace) -> Result<(), String> {
+fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, primitive: &Value, matrix: &Matrix4, is_outline_rebuilt: bool, part_node: &Value, color_space: ColorSpace, vertex_color_usage: ToonVertexColorUsage) -> Result<(), String> {
 	let mode = primitive["mode"].as_u64().unwrap_or(TRIANGLES_MODE);
 	let attributes = &primitive["attributes"];
 	let position_accessor = match attributes["POSITION"].as_u64() {
@@ -1075,6 +1132,19 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 	let index_start = builder.get_index_count();
 	let first_vertex = builder.get_vertex_count();
 	builder.add_triangles_with_uvs(&positions, &normals, &indices, part_matrix, color, glow, is_unlit, joints.as_deref(), weights.as_deref(), uvs.as_deref(), uvs1.as_deref());
+	if vertex_color_usage == ToonVertexColorUsage::Detail {
+		// 꼭짓점 색을 무늬 칸에. (평평한 노멀로 풀었으면 같은 번호로 푼다)
+		let source_vertex_count = chunks.json["accessors"][position_accessor]["count"].as_u64().unwrap_or(0) as usize;
+		let color_values = read_vertex_color_values(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), source_vertex_count)?;
+		match source_indices.as_deref() {
+			Some(source_indices) => {
+				builder.write_vertex_details(first_vertex, &unweld_attribute(&color_values, source_indices, 4));
+			}
+			None => {
+				builder.write_vertex_details(first_vertex, &color_values);
+			}
+		}
+	}
 	// 모프 타깃. (몸 꼭짓점과 같은 차례, 평평한 노멀로 풀었으면 델타도 같이 푼다)
 	let morph_targets = read_morph_targets(chunks, node, primitive, source_indices.as_deref())?;
 	if !morph_targets.is_empty() {
@@ -1377,6 +1447,27 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 }
 
 //==============================================================================
+/// 꼭짓점 색 COLOR_0 의 RGBA. (원본 readVertexColorValues, 꼭짓점마다 넷, VEC3 이면 A 가 1, COLOR_0 이 없으면 glTF 의 기본값대로 모두 1, 정수 색은 glTF 명세대로 늘 정규화로 읽음)
+//==============================================================================
+fn read_vertex_color_values(chunks: &GlbChunks, accessor_index: Option<usize>, vertex_count: usize) -> Result<Vec<f64>, String> {
+	let mut values = vec![1.0; vertex_count * 4];
+	let Some(accessor_index) = accessor_index else {
+		return Ok(values);
+	};
+	let component_count = if chunks.json["accessors"][accessor_index]["type"].as_str() == Some("VEC4") { 4 } else { 3 };
+	let colors = read_float_accessor(chunks, accessor_index, true)?;
+	for vertex_index in 0..vertex_count {
+		if (vertex_index + 1) * component_count > colors.len() {
+			break;
+		}
+		for component_index in 0..component_count {
+			values[vertex_index * 4 + component_index] = (colors[vertex_index * component_count + component_index] as f32) as f64;
+		}
+	}
+	Ok(values)
+}
+
+//==============================================================================
 /// 꼭짓점 색 COLOR_0 의 알파. (꼭짓점마다 하나, VEC3 이거나 COLOR_0 이 없으면 모두 1, 정수 색은 glTF 명세대로 늘 정규화로 읽음, 원본 readVertexColorAlphas)
 /// - 알파는 32비트 실수로 둔다. (원본의 Float32Array 와 같은 값)
 //==============================================================================
@@ -1567,7 +1658,35 @@ fn read_primitives(chunks: &GlbChunks, node: &Value) -> Vec<Value> {
 /// MeshBuilder::read_arrays 의 꼴과 skeleton (없으면 None), inner_outline_ranges, inner_body_ranges. (ToonRenderer::create_mesh 에 넘긴다) GLB 가 아니거나 덩어리가 잘렸거나 모자라거나 JSON 을 읽지 못하면 Err(까닭 글).
 //==============================================================================
 pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>) -> Result<ToonMeshArrays, String> {
+	read_glb_arrays_with_options(bytes, outline_options, color_space, None)
+}
+
+//==============================================================================
+/// 읽기 꼴을 받는 read_glb_arrays. (원본 readGlbArrays 의 넷째 인자 readOptions)
+///
+/// # 인자
+/// - `bytes`: GLB 파일 전체. (read_glb_arrays 와 같음)
+/// - `outline_options`: 바깥선 껍데기를 새로 지을 설정. (read_glb_arrays 와 같음, None 이면 GLB 의 껍데기 그대로)
+/// - `color_space`: 꼭짓점 색의 색 공간. (read_glb_arrays 와 같음, None 이면 엔진의 색 공간)
+/// - `read_options`: 읽기 꼴. (None 이면 기본 꼴, read_glb_arrays 와 같은 배열)
+///   vertex_color_usage 가 ToonVertexColorUsage::Detail 이면 COLOR_0 의 RGBA 를 꼭짓점 무늬 칸에 담는다. (툰 렌더러의 꼭짓점 그늘 채널이 읽는다, ToonVertexColorUsage 설명)
+///
+/// # 돌려줌
+/// read_glb_arrays 와 같음.
+///
+/// # 예제
+/// 꼭짓점 색을 무늬 칸으로 읽기
+/// ```rust,no_run
+/// use vanilla::{read_glb_arrays_with_options, ToonGlbReadOptions, ToonMeshArrays, ToonVertexColorUsage};
+///
+/// fn read_detail_model(bytes: &[u8]) -> Result<ToonMeshArrays, String> {
+/// 	read_glb_arrays_with_options(bytes, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail }))
+/// }
+/// ```
+//==============================================================================
+pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<ToonMeshArrays, String> {
 	let vertex_color_space = color_space.unwrap_or_else(read_engine_color_space);
+	let vertex_color_usage = read_options.map(|read_options| read_options.vertex_color_usage).unwrap_or_default();
 	let chunks = read_glb_chunks(bytes)?;
 	let mut builder = MeshBuilder::new();
 	let is_outline_rebuilt = outline_options.is_some();
@@ -1579,7 +1698,7 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 	visit_mesh_nodes(&chunks, &mut |node: &Value, matrix: &Matrix4, part_node: &Value| {
 		let body_start = builder.get_index_count();
 		for primitive in read_primitives(&chunks, node).iter() {
-			add_primitive(&mut builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space)?;
+			add_primitive(&mut builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage)?;
 		}
 		if !is_outline_rebuilt {
 			return Ok(());
@@ -1630,7 +1749,35 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 /// 노드 이름마다 부품의 배열과 extras, alpha. GLB 가 아니거나 덩어리가 잘렸거나 모자라거나 JSON 을 읽지 못하면 Err(까닭 글).
 //==============================================================================
 pub fn read_glb_node_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>) -> Result<HashMap<String, ToonPartArrays>, String> {
+	read_glb_node_arrays_with_options(bytes, outline_options, color_space, None)
+}
+
+//==============================================================================
+/// 읽기 꼴을 받는 read_glb_node_arrays. (원본 readGlbNodeArrays 의 넷째 인자 readOptions)
+///
+/// # 인자
+/// - `bytes`: GLB 파일 전체. (read_glb_node_arrays 와 같음)
+/// - `outline_options`: 바깥선 껍데기를 새로 지을 설정. (read_glb_node_arrays 와 같음)
+/// - `color_space`: 꼭짓점 색의 색 공간. (read_glb_node_arrays 와 같음, None 이면 엔진의 색 공간)
+/// - `read_options`: 읽기 꼴. (read_glb_arrays_with_options 와 같음, None 이면 read_glb_node_arrays 와 같은 배열)
+///
+/// # 돌려줌
+/// read_glb_node_arrays 와 같음.
+///
+/// # 예제
+/// 부품마다 꼭짓점 색을 무늬 칸으로 읽기
+/// ```rust,no_run
+/// use std::collections::HashMap;
+/// use vanilla::{read_glb_node_arrays_with_options, ToonGlbReadOptions, ToonPartArrays, ToonVertexColorUsage};
+///
+/// fn read_detail_parts(bytes: &[u8]) -> Result<HashMap<String, ToonPartArrays>, String> {
+/// 	read_glb_node_arrays_with_options(bytes, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail }))
+/// }
+/// ```
+//==============================================================================
+pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<HashMap<String, ToonPartArrays>, String> {
 	let vertex_color_space = color_space.unwrap_or_else(read_engine_color_space);
+	let vertex_color_usage = read_options.map(|read_options| read_options.vertex_color_usage).unwrap_or_default();
 	let chunks = read_glb_chunks(bytes)?;
 	let mut builders: HashMap<String, MeshBuilder> = HashMap::new();
 	let mut part_extras: HashMap<String, Value> = HashMap::new();
@@ -1645,7 +1792,7 @@ pub fn read_glb_node_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOp
 			part_extras.insert(part_name.clone(), part_node["extras"].clone());
 		}
 		for primitive in read_primitives(&chunks, node).iter() {
-			add_primitive(builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space)?;
+			add_primitive(builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage)?;
 			let material = read_material(&chunks, primitive);
 			if material["alphaMode"].as_str() == Some("BLEND") {
 				let base_color = read_float_array(&material["pbrMetallicRoughness"]["baseColorFactor"], [1.0; 4]);

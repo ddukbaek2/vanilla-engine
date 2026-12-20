@@ -645,17 +645,19 @@ mod keyword_word_tests {
 
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 둘은 남긴 비트 14 를 건너뛴 15, 16. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 넷은 남긴 비트 14 를 건너뛴 15 ~ 18. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 16);
+		assert_eq!(toon_draw_list.len(), 18);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(format!("{},{}", toon_draw_list[14], toon_draw_list[15]), "shadeGrade,maximumBrightness");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536);
+		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
+		assert_eq!(toon_shader.read_material_keyword_bit("sunOverride"), 262144);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144);
 		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 4095);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 

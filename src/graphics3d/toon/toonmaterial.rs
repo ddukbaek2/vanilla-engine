@@ -131,6 +131,117 @@ pub enum ToonShadeColorBlend {
 }
 
 //==============================================================================
+/// 해 방향 덮기(그리기 꼴 sun_direction_override)의 방향을 읽는 공간. (Object 는 모형 행렬, View 는 카메라, World 는 월드 그대로, 원본 ToonSunDirectionSpace)
+/// - Object 는 모형이 돌면 빛도 같이 돌아 모형의 같은 쪽이 늘 밝고, View 는 카메라가 돌아도 화면의 같은 쪽이 밝다. (lilToon 의 オブジェクトの向きに追従, 길티기어 Xrd 의 캐릭터마다 빛 방향)
+///
+/// # 예제
+/// 모형을 돌려도 모형의 왼쪽 위가 밝게
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonSunDirectionSpace, Vector3};
+///
+/// fn draw_object_lit(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_rotation_y(1.2), ToonDrawOptions { sun_direction_override: Some([1.0, -1.0, -0.5]), sun_direction_space: ToonSunDirectionSpace::Object, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonSunDirectionSpace {
+	/// 모형 행렬의 3x3 을 곱한다. (원본 "object")
+	#[default]
+	Object,
+	/// 보기 회전의 역(전치)을 곱한다. (카메라 공간의 방향, 원본 "view")
+	View,
+	/// 월드 방향 그대로. (원본 "world")
+	World,
+}
+
+//==============================================================================
+/// 해 방향 덮기를 장면 해 방향과 합치는 방식. (Replace 는 덮은 방향으로 바꿈, Add 는 장면 해 방향에 더해 정규화, 원본 ToonSunDirectionBlend)
+/// - Replace 는 유니티 툰 셰이더의 내장 빛 방향(_Is_BLD), Add 는 lilToon 의 ライト方向のオーバーライド 꼴이다.
+///
+/// # 예제
+/// 장면 해에 위쪽 빛을 조금 더하기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonSunDirectionBlend, ToonSunDirectionSpace, Vector3};
+///
+/// fn draw_added_sun(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { sun_direction_override: Some([0.0, -0.5, 0.0]), sun_direction_space: ToonSunDirectionSpace::World, sun_direction_blend: ToonSunDirectionBlend::Add, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonSunDirectionBlend {
+	/// 덮은 방향으로 바꾼다. (원본 "replace")
+	#[default]
+	Replace,
+	/// 장면 해 방향(길이 1)에 덮은 방향(준 길이가 무게)을 더해 정규화한다. (원본 "add")
+	Add,
+}
+
+//==============================================================================
+/// 꼭짓점 무늬 칸(vertexDetail, vec4)의 채널. (그리기 꼴 vertex_shade_offset_channel, vertex_diffuse_channel 이 고른다, 원본 ToonVertexDetailChannel)
+///
+/// # 예제
+/// 무늬 칸 x 로 그늘 문턱을 옮기고 y 로 확산 세기를 줄이기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonVertexDetailChannel, Vector3};
+///
+/// fn draw_vertex_shaded(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { detail: [0.7, 0.4, 0.0, 0.0], ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { vertex_shade_offset_channel: Some(ToonVertexDetailChannel::X), vertex_diffuse_channel: Some(ToonVertexDetailChannel::Y), ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToonVertexDetailChannel {
+	/// 무늬 칸 첫째. (GLB 의 ToonVertexColorUsage::Detail 이면 COLOR_0 의 R, 원본 "x")
+	X,
+	/// 둘째. (G, 원본 "y")
+	Y,
+	/// 셋째. (B, 원본 "z")
+	Z,
+	/// 넷째. (A, 원본 "w")
+	W,
+}
+
+impl ToonVertexDetailChannel {
+	//==============================================================================
+	/// 채널 번호. (X 0, Y 1, Z 2, W 3, 셰이더의 vertexShadeSettings 에 올리는 값, 원본 readVertexDetailChannelIndex)
+	//==============================================================================
+	pub(crate) fn get_index(self) -> usize {
+		match self {
+			ToonVertexDetailChannel::X => 0,
+			ToonVertexDetailChannel::Y => 1,
+			ToonVertexDetailChannel::Z => 2,
+			ToonVertexDetailChannel::W => 3,
+		}
+	}
+}
+
+//==============================================================================
 /// 머리카락 결 접선의 UV 쪽. (V 는 UV 의 v 쪽, U 는 u 쪽, 원본 그리기 꼴 hairTangentAxis 의 "v", "u")
 /// - 접선은 노멀 맵과 같은 화면 미분 틀에서 읽으니 모형에 접선 어트리뷰트가 없어도 된다. 머리카락 결이 v 를 따라 내려가는 UV 면 V(기본), u 를 따라가면 U 다.
 //==============================================================================

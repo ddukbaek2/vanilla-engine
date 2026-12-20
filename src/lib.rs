@@ -157,7 +157,7 @@ pub use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAs
 pub use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
 pub use crate::graphics3d::jointblock::{JOINT_BLOCK_GLSL, JOINT_BLOCK_MAXIMUM};
 pub use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
-pub use crate::graphics3d::toon::glbmeshreader::{adjust_bones, read_animation_swing, read_glb_arrays, read_glb_node_arrays, read_glb_node_infos, write_skin_pose, BoneModifier, BoneModifyMode, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonNodeInfo, ToonOutlineOptions, ToonPartArrays, ToonPoseAdjust, ToonPoseBlend, ToonSkeleton, ToonSkeletonNode, ToonSwingScales};
+pub use crate::graphics3d::toon::glbmeshreader::{adjust_bones, read_animation_swing, read_glb_arrays, read_glb_arrays_with_options, read_glb_node_arrays, read_glb_node_arrays_with_options, read_glb_node_infos, write_skin_pose, BoneModifier, BoneModifyMode, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonGlbReadOptions, ToonNodeInfo, ToonOutlineOptions, ToonPartArrays, ToonPoseAdjust, ToonPoseBlend, ToonSkeleton, ToonSkeletonNode, ToonSwingScales, ToonVertexColorUsage};
 pub use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_lathe_geometry, create_octahedron_geometry, create_part_matrix, create_rounded_box_geometry, create_sphere_geometry, create_torus_geometry, read_color_values, MeshBuilder, ToonGeometry, ToonMeshArrays, ToonPartOptions, ToonQuad, DEFAULT_OUTLINE_WIDTH, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 pub use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, AfterPostProcessCallback, AmbientOcclusionSettings, CapsuleOcclusion, ColorLookup, ColorLookupStripPixels, GlareSettings, OcclusionCapsule, PostProcessStack, PostProcessStackOptions, PostProcessStackPrewarmOptions, ToneMapping};
 pub use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
@@ -311,7 +311,7 @@ pub use crate::core::component::text::slice_graphemes;
 pub use crate::core::graphic::ImageSmoothingQuality;
 pub use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonLightResponse, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
-pub use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
+pub use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
 pub use crate::graphics3d::toon::toonrenderer::{compose_toon_program_sources, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_lod_fade, read_toon_solid_sampler_count, create_reflection_matrix, is_sphere_in_frustum, read_instance_buffer_sphere, ToonBeforeDrawCallback, ToonFrameCamera, ToonProgramKind, ToonProgramSources, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, TOON_MORPH_GLSL};
 pub use crate::graphics3d::toon::toondrawqueue::{ToonDrawStage, ToonPassCallback};
 pub use crate::graphics3d::toon::meshbuilder::ToonMaterialRange;
