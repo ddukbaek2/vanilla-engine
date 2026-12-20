@@ -20,6 +20,7 @@
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
 //! - 빛 색 쓰기(set_light_color_usage): 색마다 빛 색을 곱할지 고른다. 끄면 바탕, 그늘, 하이라이트는 빛의 세기(0.299 R + 0.587 G + 0.114 B)만, 림과 매트캡과 천사 고리와 바깥선은 빛을 받지 않는다. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 켬)
+//!   참 거짓 말고 0 ~ 1 몫(set_light_color_usage_amount, ToonLightColorUsageAmount)도 받아 그 몫만큼 빛 색을 섞는다. (true 는 1, false 는 0, lilToon 의 ライトのモノクロ化 를 색마다 둔 꼴, get_light_color_usage_amount 는 늘 몫으로 준다)
 //! - 빛 세기 막기(set_light_intensity_limited): 빛마다 받은 몫을 1 로 막는다. 해와 채움 빛은 채널마다 1 로 자르고, 점광과 스포트라이트는 감쇠까지 곱한 색의 세기가 1 을 넘으면 세기로 나눈다.
 //!   (유니티 툰 셰이더의 Limit Light Intensity, 기본 켬) HDR 블룸에 센 빛을 쓰려면 끈다.
 //!   옛 게임 셰이더(빛 세기를 막지 않던 것)를 옮길 때나 세기 1 을 넘는 점광, HDR 블룸을 쓸 때는 set_light_intensity_limited(false).
@@ -56,7 +57,7 @@ use crate::graphics3d::shadowmap::ShadowAtlasLightSource;
 use crate::graphics3d::toon::toonlightresponse::ToonLightResponse;
 
 pub use crate::graphics3d::lightenvironment::ToonPointLight;
-pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightModel, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
+pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 장면 빛의 상한과 같다)
 pub const TOON_MAXIMUM_POINT_LIGHTS: usize = LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS;
@@ -331,7 +332,7 @@ impl ToonLightSet {
 	/// 빛 색 쓰기 설정. (색마다 빛 색을 곱할지)
 	///
 	/// # 인자
-	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선)
+	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선, true 는 몫 1, false 는 몫 0 이다. 0 ~ 1 사이 몫은 set_light_color_usage_amount)
 	//==============================================================================
 	pub fn set_light_color_usage(&mut self, light_color_usage: ToonLightColorUsage) {
 		self.light_response.set_light_color_usage(light_color_usage);
@@ -345,6 +346,38 @@ impl ToonLightSet {
 	//==============================================================================
 	pub fn get_light_color_usage(&self) -> ToonLightColorUsage {
 		self.light_response.get_light_color_usage()
+	}
+
+	//==============================================================================
+	/// 빛 색 쓰기를 0 ~ 1 몫으로 설정. (원본 setLightColorUsageAmount, 그 몫만큼 빛 색을 섞는다, 1 은 true, 0 은 false 와 같다, 0 ~ 1 밖은 자르고 NaN 은 0)
+	/// - 바탕, 그늘, 하이라이트는 mix(빛의 세기, 빛 색, 몫), 나머지는 mix(흰색, 빛 색, 몫)이다. (lilToon ライトのモノクロ化 "RGB = lerp(RGB, Mono, _MonochromeLighting);")
+	///
+	/// # 인자
+	/// - `light_color_usage_amount`: 색마다 빛 색을 쓰는 몫. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선)
+	///
+	/// # 예제
+	/// 그늘 쪽 림은 빛 색을 4 분의 1 만
+	/// ```rust
+	/// use vanilla::{ToonLightColorUsageAmount, ToonLightSet};
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// light_set.set_light_color_usage_amount(ToonLightColorUsageAmount { shade_rim: 0.25, ..ToonLightColorUsageAmount::default() });
+	/// assert_eq!(light_set.get_light_color_usage_amount().shade_rim, 0.25);
+	/// assert_eq!(light_set.get_light_color_usage_amount().base, 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_light_color_usage_amount(&mut self, light_color_usage_amount: ToonLightColorUsageAmount) {
+		self.light_response.set_light_color_usage_amount(light_color_usage_amount);
+	}
+
+	//==============================================================================
+	/// 빛 색 쓰기를 0 ~ 1 몫으로 반환. (원본 getLightColorUsageAmount, true 는 1, false 는 0, 셰이더가 쓰는 값)
+	///
+	/// # 돌려줌
+	/// 색마다 빛 색을 쓰는 몫.
+	//==============================================================================
+	pub fn get_light_color_usage_amount(&self) -> ToonLightColorUsageAmount {
+		self.light_response.get_light_color_usage_amount()
 	}
 
 	//==============================================================================

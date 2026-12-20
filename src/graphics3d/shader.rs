@@ -212,7 +212,7 @@ pub struct ShaderDescription<'a> {
 	pub scene_keyword_list: &'a [&'a str],
 	/// 재질 낱말에서 키워드에 주지 않을 비트. (원본 reservedMaterialKeywordMask, 기본 0, 렌더러가 프로그램 칸을 고르는 비트를 재질 낱말에 같이 둘 때, 비트 31 은 쓸 수 없다)
 	pub reserved_material_keyword_mask: u32,
-	/// 꺼진 키워드를 정의로 넣는 차례. (소스 글의 차례, 비면 재질 키워드 다음 장면 키워드)
+	/// 꺼진 키워드를 정의로 넣는 차례. (소스 글의 차례, 비면 재질 키워드 다음 장면 키워드, 담지 않은 키워드는 꺼져도 read_disabled_keyword_list 에 나오지 않는다. 켤 때만 소스에 글을 더하는 키워드는 빼 둔다)
 	pub keyword_order: &'a [&'a str],
 	/// 내장 샘플러. (키워드가 켜면 쓰는 것, 샘플러 한도 셈)
 	pub sampler_list: &'a [ShaderSampler<'a>],
@@ -645,14 +645,17 @@ mod keyword_word_tests {
 
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 지금 그리기 갈래는 비트 0 ~ 13 그대로, 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 둘은 남긴 비트 14 를 건너뛴 15, 16. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 14);
-		for (index, name) in toon_draw_list.iter().enumerate() {
+		assert_eq!(toon_draw_list.len(), 16);
+		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383);
+		assert_eq!(format!("{},{}", toon_draw_list[14], toon_draw_list[15]), "shadeGrade,maximumBrightness");
+		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
+		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536);
 		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 4095);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 

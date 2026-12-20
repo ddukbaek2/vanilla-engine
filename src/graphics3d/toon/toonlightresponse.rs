@@ -14,6 +14,10 @@
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
 //! - 빛 색 쓰기(set_light_color_usage): 색마다 빛 색을 곱할지 고른다. 끄면 바탕, 그늘, 하이라이트는 빛의 세기(0.299 R + 0.587 G + 0.114 B)만, 림과 매트캡과 천사 고리와 바깥선은 빛을 받지 않는다. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 켬)
+//!   set_light_color_usage_amount 는 참 거짓 대신 0 ~ 1 수(ToonLightColorUsageAmount)를 받아 그 몫만큼 섞는다. (true 는 1, false 는 0 과 같은 화면, lilToon 의 ライトのモノクロ化 를 색마다 둔 꼴)
+//!   바탕, 그늘, 하이라이트는 mix(빛의 세기, 빛 색, 몫), 나머지는 mix(흰색, 빛 색, 몫)이다. 흑백 값은 엔진의 세기 가중 그대로다. (lilToon 은 (R + G + B) / 3)
+//!   lilToon ライトのモノクロ化 (<https://lilxyzw.github.io/lilToon/ja_JP/base/lighting.html>) "ライトの彩度です。", 셈 "RGB = lerp(RGB, Mono, _MonochromeLighting);",
+//!   유니티 툰 셰이더 씬 빛 (<https://docs.unity3d.com/Packages/com.unity.toonshader@0.16/manual/SceneLight.html>)
 //! - 빛 세기 막기(set_light_intensity_limited): 빛마다 받은 몫을 1 로 막는다. 해와 채움 빛은 채널마다 1 로 자르고, 점광과 스포트라이트는 감쇠까지 곱한 색의 세기가 1 을 넘으면 세기로 나눈다.
 //!   (유니티 툰 셰이더의 Limit Light Intensity, 기본 켬) HDR 블룸에 센 빛을 쓰려면 끈다.
 //! - 빛 꼴: set_light_model(ToonLightModel { is_energy_normalized }) 가 true 면 바탕색 x 빛을 π 로 나누고 하이라이트에 (exponent + 8) / 8π 를 곱한다.
@@ -83,6 +87,95 @@ impl Default for ToonLightColorUsage {
 	//==============================================================================
 	fn default() -> Self {
 		ToonLightColorUsage { base: true, shade: true, highlight: true, rim: true, shade_rim: true, matcap: true, angel_ring: true, outline: true }
+	}
+}
+
+//==============================================================================
+/// 색마다 빛 색을 쓰는 몫. (0 ~ 1, 원본 setLightColorUsage 에 수를 준 꼴, 기본 모두 1)
+/// - 그 몫만큼 빛 색을 섞는다. 바탕, 그늘, 하이라이트는 mix(빛의 세기, 빛 색, 몫), 나머지는 mix(흰색, 빛 색, 몫)이다. (1 은 ToonLightColorUsage 의 true, 0 은 false 와 같은 화면)
+/// - lilToon 의 ライトのモノクロ化(빛의 채도)를 색마다 둔 꼴이다. 0 ~ 1 밖은 자르고 NaN 은 0 으로 받는다.
+///
+/// # 예제
+/// 그늘은 빛 색을 반만, 바깥선은 빛을 받지 않게
+/// ```rust
+/// use vanilla::{ToonLightColorUsageAmount, ToonLightSet};
+///
+/// let mut light_set = ToonLightSet::new();
+/// light_set.set_light_color_usage_amount(ToonLightColorUsageAmount { shade: 0.5, outline: 0.0, ..ToonLightColorUsageAmount::default() });
+/// assert_eq!(light_set.get_light_color_usage_amount().shade, 0.5);
+/// assert_eq!(light_set.get_light_color_usage_amount().base, 1.0);
+/// assert!(light_set.get_light_color_usage().shade);
+/// assert!(!light_set.get_light_color_usage().outline);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonLightColorUsageAmount {
+	/// 바탕.
+	pub base: f64,
+	/// 그늘.
+	pub shade: f64,
+	/// 하이라이트.
+	pub highlight: f64,
+	/// 림.
+	pub rim: f64,
+	/// 그늘 쪽 림.
+	pub shade_rim: f64,
+	/// 매트캡.
+	pub matcap: f64,
+	/// 천사 고리.
+	pub angel_ring: f64,
+	/// 껍데기 바깥선.
+	pub outline: f64,
+}
+
+impl Default for ToonLightColorUsageAmount {
+	//==============================================================================
+	/// 기본값. (모두 1)
+	//==============================================================================
+	fn default() -> Self {
+		ToonLightColorUsageAmount { base: 1.0, shade: 1.0, highlight: 1.0, rim: 1.0, shade_rim: 1.0, matcap: 1.0, angel_ring: 1.0, outline: 1.0 }
+	}
+}
+
+impl ToonLightColorUsageAmount {
+	//==============================================================================
+	/// 참 거짓 빛 색 쓰기를 몫으로. (true 는 1, false 는 0)
+	///
+	/// # 인자
+	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓.
+	///
+	/// # 돌려줌
+	/// 색마다의 몫.
+	//==============================================================================
+	pub fn from_usage(light_color_usage: ToonLightColorUsage) -> ToonLightColorUsageAmount {
+		let read_amount = |is_used: bool| if is_used { 1.0 } else { 0.0 };
+		ToonLightColorUsageAmount {
+			base: read_amount(light_color_usage.base),
+			shade: read_amount(light_color_usage.shade),
+			highlight: read_amount(light_color_usage.highlight),
+			rim: read_amount(light_color_usage.rim),
+			shade_rim: read_amount(light_color_usage.shade_rim),
+			matcap: read_amount(light_color_usage.matcap),
+			angel_ring: read_amount(light_color_usage.angel_ring),
+			outline: read_amount(light_color_usage.outline),
+		}
+	}
+
+	//==============================================================================
+	/// 0 ~ 1 로 자른 몫. (NaN 은 0)
+	//==============================================================================
+	fn clamped(self) -> ToonLightColorUsageAmount {
+		let read_amount = |amount: f64| if amount.is_nan() { 0.0 } else { amount.clamp(0.0, 1.0) };
+		ToonLightColorUsageAmount {
+			base: read_amount(self.base),
+			shade: read_amount(self.shade),
+			highlight: read_amount(self.highlight),
+			rim: read_amount(self.rim),
+			shade_rim: read_amount(self.shade_rim),
+			matcap: read_amount(self.matcap),
+			angel_ring: read_amount(self.angel_ring),
+			outline: read_amount(self.outline),
+		}
 	}
 }
 
@@ -267,7 +360,7 @@ pub struct ToonLightResponse {
 	version: u64,
 	rim_light: ToonRimLight,
 	shade_rim_light: ToonShadeRimLight,
-	light_color_usage: ToonLightColorUsage,
+	light_color_usage: ToonLightColorUsageAmount,
 	/// 빛마다 받은 몫을 1 로 막는지.
 	is_light_intensity_limited: bool,
 	specular: ToonSpecular,
@@ -321,7 +414,7 @@ impl ToonLightResponse {
 			version: 0,
 			rim_light: ToonRimLight { color: [0.0; 3], power: 0.0, feather: 1.0, light_mask: 0.0 },
 			shade_rim_light: ToonShadeRimLight { color: [0.0; 3], power: 0.0 },
-			light_color_usage: ToonLightColorUsage::default(),
+			light_color_usage: ToonLightColorUsageAmount::default(),
 			is_light_intensity_limited: true,
 			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
 			shade_ramp: ToonShadeRamp::default(),
@@ -409,10 +502,10 @@ impl ToonLightResponse {
 	/// 빛 색 쓰기 설정. (색마다 빛 색을 곱할지)
 	///
 	/// # 인자
-	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선)
+	/// - `light_color_usage`: 색마다 빛 색을 곱할지의 참 거짓. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선, true 는 몫 1, false 는 몫 0 이다. 0 ~ 1 사이 몫은 set_light_color_usage_amount)
 	//==============================================================================
 	pub fn set_light_color_usage(&mut self, light_color_usage: ToonLightColorUsage) {
-		self.light_color_usage = light_color_usage;
+		self.light_color_usage = ToonLightColorUsageAmount::from_usage(light_color_usage);
 		self.mark_changed();
 	}
 
@@ -420,9 +513,40 @@ impl ToonLightResponse {
 	/// 빛 색 쓰기 반환.
 	///
 	/// # 돌려줌
-	/// 색마다 빛 색을 곱할지의 참 거짓.
+	/// 색마다 빛 색을 곱할지의 참 거짓. (몫이 0 보다 크면 true, set_light_color_usage_amount 로 준 0 ~ 1 몫은 get_light_color_usage_amount 로 읽는다)
 	//==============================================================================
 	pub fn get_light_color_usage(&self) -> ToonLightColorUsage {
+		let amount = self.light_color_usage;
+		ToonLightColorUsage {
+			base: amount.base > 0.0,
+			shade: amount.shade > 0.0,
+			highlight: amount.highlight > 0.0,
+			rim: amount.rim > 0.0,
+			shade_rim: amount.shade_rim > 0.0,
+			matcap: amount.matcap > 0.0,
+			angel_ring: amount.angel_ring > 0.0,
+			outline: amount.outline > 0.0,
+		}
+	}
+
+	//==============================================================================
+	/// 빛 색 쓰기를 0 ~ 1 몫으로 설정. (원본 setLightColorUsageAmount, setLightColorUsage 에 수를 준 것과 같다, 0 ~ 1 밖은 자르고 NaN 은 0)
+	///
+	/// # 인자
+	/// - `light_color_usage_amount`: 색마다 빛 색을 쓰는 몫. (바탕, 그늘, 하이라이트, 림, 그늘 쪽 림, 매트캡, 천사 고리, 껍데기 바깥선)
+	//==============================================================================
+	pub fn set_light_color_usage_amount(&mut self, light_color_usage_amount: ToonLightColorUsageAmount) {
+		self.light_color_usage = light_color_usage_amount.clamped();
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 빛 색 쓰기를 0 ~ 1 몫으로 반환. (원본 getLightColorUsageAmount, true 는 1, false 는 0, 셰이더가 쓰는 값)
+	///
+	/// # 돌려줌
+	/// 색마다 빛 색을 쓰는 몫.
+	//==============================================================================
+	pub fn get_light_color_usage_amount(&self) -> ToonLightColorUsageAmount {
 		self.light_color_usage
 	}
 
