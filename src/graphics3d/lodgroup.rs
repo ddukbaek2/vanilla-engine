@@ -13,7 +13,15 @@
 //!   단계가 바뀌지 않는 동안 게임이 바꾼 보이기는 그대로 둔다.
 //! - 툰 3D 처럼 프레임마다 그리기 줄에 담는 그리기는 update 가 돌려준 단계 번호로 그 단계의 모형을 담는다. (끔이면 담지 않는다)
 //! - 강제 단계: force_level(Some(번호)) 는 카메라와 상관없이 그 단계를 쓴다. (단계 수 이상이면 끔, None 이면 풀고 카메라로 고른다, 유니티 ForceLOD)
-//! - 교차 페이드(디더)는 아직 없다. 단계가 바뀌는 프레임에 바로 바뀐다.
+//! - 교차 페이드(set_fade_mode(LodFadeMode::CrossFade), 기본은 None 이라 바로 바뀐다): 유니티 LODGroup 의 CrossFade 와 animateCrossFading 꼴로 시간에 따라 바꾼다.
+//!   단계가 바뀌면 앞 단계(나가는 단계)와 새 단계(들어오는 단계)를 set_cross_fade_duration 의 초(기본 0.5, 유니티 crossFadeAnimationDuration) 동안 같이 켜 둔다.
+//!   시간은 엔진 시간(TimeManager::get_time)이다. 엔진이 없으면 시간이 흐르지 않아 바로 바뀐다. 길이가 0 이어도 바로 바뀐다.
+//!   바꾸는 동안 다시 앞 단계로 돌아오면 두 단계를 맞바꾸고 보이는 몫이 끊기지 않게 이어 간다. 다른 단계로 가면 들어오던 단계에서 새로 바꾼다. (나가던 단계는 바로 끈다)
+//! - 페이드 값(get_level_fade, 툰 그리기 꼴 lod_fade 에 그대로 준다): 1 이면 다 보이고 0 이면 그리지 않는다. 바꾸는 동안 진행이 t(0 ~ 1)면
+//!   나가는 단계는 1 - t (양수, 1 에서 0 으로), 들어오는 단계는 -(1 - t) (음수, -1 에서 0 으로)다. 크기가 같아 두 단계의 디더 무늬가 서로 엇갈린다.
+//!   양수 x 는 4x4 디더 문턱 (번호 + 0.5) / 16 이 x 보다 작은 화소를 남기고, 음수 x 는 문턱이 -x 이상인 화소를 남긴다. 그래서 두 단계가 한 화소를 같이 덮거나 같이 비우지 않는다.
+//!   (유니티 unity_LODFade.x 와 언리얼 DitherFactor 처럼 부호로 엇갈린 무늬를 고른다, 보이는 몫은 양수면 x, 음수면 1 + x)
+//! - 바꾸는 동안 노드: update_in_tree 가 두 단계의 노드를 모두 켜 둔다. 바꾸기가 끝나면 나가는 단계의 노드를 끈다. 끔으로 바뀌는 동안은 is_culled 가 참이어도 마지막 단계가 페이드 값을 가진다.
 //! - 원본과 다른 것: 단계의 노드는 NodeTree 의 번호(NodeId)다. 원본 update 가 노드의 setVisible 을 부르는 자리는 트리를 받는 update_in_tree 이고,
 //!   update 는 고르기만 한다. (그 단계의 노드 보이기는 다음 update_in_tree 가 맞춘다) 원본 setLevels 의 { screenRelativeHeight, nodes } 는 LodLevel 이다.
 //!   원본에서 -1 인 '아직 고르지 않음'(getCurrentLevel)과 '강제 단계 없음'(getForcedLevel, forceLevel 의 음수)은 None 이다.
@@ -31,6 +39,35 @@ use crate::graphics3d::toon::toonrenderer::ToonMesh;
 const DEFAULT_SIZE: f64 = 0.5;
 /// 단계가 바뀌는 문턱의 기본 여유. (문턱의 비율, 문턱을 이만큼 넘어야 바뀐다)
 const DEFAULT_TRANSITION_MARGIN: f64 = 0.05;
+/// 교차 페이드의 기본 길이. (초, 유니티 LODGroup.crossFadeAnimationDuration 의 기본 0.5 초)
+const DEFAULT_CROSS_FADE_DURATION: f64 = 0.5;
+
+//==============================================================================
+/// LOD 그룹의 단계 바꾸기 꼴. (LodGroup::set_fade_mode, 유니티 LODGroup.fadeMode 의 None 과 CrossFade, 원본 LodFadeMode 와 같다)
+/// - None: 단계가 바뀌는 프레임에 바로 바뀐다. (기본)
+/// - CrossFade: 나가는 단계와 들어오는 단계를 정한 시간(set_cross_fade_duration) 동안 같이 그리고, 둘을 서로 엇갈린 디더 무늬로 지워 바꾼다.
+///   단계마다의 페이드 값은 get_level_fade 이고, 툰 그리기 꼴 lod_fade 에 그대로 준다. (언리얼 Dithered LOD Transition 과 같은 꼴)
+///
+/// # 예제
+/// 단계를 교차 페이드로 바꾸기
+/// ```rust
+/// use vanilla::{LodFadeMode, LodGroup};
+///
+/// let mut lod_group = LodGroup::new();
+/// lod_group.set_fade_mode(LodFadeMode::CrossFade);
+/// lod_group.set_cross_fade_duration(0.3);
+/// assert_eq!(lod_group.get_fade_mode(), LodFadeMode::CrossFade);
+/// assert_eq!(LodFadeMode::default(), LodFadeMode::None);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LodFadeMode {
+	/// 바로 바꾼다. (기본)
+	#[default]
+	None,
+	/// 디더로 교차 페이드한다.
+	CrossFade,
+}
 
 //==============================================================================
 /// LOD 그룹의 단계 하나. (원본 setLevels 의 { screenRelativeHeight, nodes })
@@ -168,6 +205,28 @@ fn read_transformed_bounds(center: [f64; 3], radius: f64, elements: &[f64; 16]) 
 /// assert_eq!(level_index, 2);
 /// assert!(!node_tree[high_id].is_visible() && !node_tree[middle_id].is_visible() && node_tree[low_id].is_visible());
 /// ```
+///
+/// 교차 페이드로 두 단계를 같이 그리기
+/// ```rust
+/// use vanilla::{Camera3D, LodFadeMode, LodGroup, LodLevel, ToonDrawOptions, Vector3};
+///
+/// let mut lod_group = LodGroup::new();
+/// lod_group.set_levels(vec![LodLevel::new(0.3, Vec::new()), LodLevel::new(0.08, Vec::new())]);
+/// lod_group.set_fade_mode(LodFadeMode::CrossFade);
+/// let mut camera = Camera3D::new();
+/// camera.set_perspective(0.8, 0.1, 1000.0);
+/// camera.look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::zero(), Vector3::up());
+/// lod_group.update(&camera);
+/// // Every level with a non-zero fade is drawn: queue.add_mesh(&mesh_list[level_index], &model_matrix, options)
+/// let mut option_list = Vec::new();
+/// for level_index in 0..lod_group.get_level_count() {
+/// 	let lod_fade = lod_group.get_level_fade(level_index);
+/// 	if lod_fade != 0.0 {
+/// 		option_list.push((level_index, ToonDrawOptions { lod_fade, ..ToonDrawOptions::default() }));
+/// 	}
+/// }
+/// assert_eq!(option_list.len(), 1);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct LodGroup {
@@ -181,6 +240,18 @@ pub struct LodGroup {
 	selected_frame_number: Option<u64>,
 	distance: f64,
 	screen_relative_height: f64,
+	/// 단계 바꾸기 꼴.
+	fade_mode: LodFadeMode,
+	/// 교차 페이드 길이. (초)
+	cross_fade_duration: f64,
+	/// 나가는 단계. (None 이면 바꾸는 중이 아님, 단계 수면 끔에서 들어옴)
+	fading_level: Option<usize>,
+	/// 바꾸기를 시작한 엔진 시간. (초)
+	fade_start_time: f64,
+	/// 바꾸기 진행. (0 ~ 1, 바꾸는 중이 아니면 1)
+	fade_progress: f64,
+	/// 노드 보이기를 맞춘 나가는 단계. (None 이면 없음)
+	applied_fading_level: Option<usize>,
 }
 
 impl Default for LodGroup {
@@ -194,7 +265,7 @@ impl Default for LodGroup {
 
 impl LodGroup {
 	//==============================================================================
-	/// 만들기. (단계 없음, 기준 점 원점, 기준 크기 0.5, 여유 0.05)
+	/// 만들기. (단계 없음, 기준 점 원점, 기준 크기 0.5, 여유 0.05, 바로 바꿈, 교차 페이드 길이 0.5 초)
 	///
 	/// # 돌려줌
 	/// LOD 그룹.
@@ -211,6 +282,12 @@ impl LodGroup {
 			selected_frame_number: None,
 			distance: 0.0,
 			screen_relative_height: 0.0,
+			fade_mode: LodFadeMode::None,
+			cross_fade_duration: DEFAULT_CROSS_FADE_DURATION,
+			fading_level: None,
+			fade_start_time: 0.0,
+			fade_progress: 1.0,
+			applied_fading_level: None,
 		}
 	}
 
@@ -257,6 +334,9 @@ impl LodGroup {
 		self.current_level = None;
 		self.applied_level = None;
 		self.selected_frame_number = None;
+		self.fading_level = None;
+		self.fade_progress = 1.0;
+		self.applied_fading_level = None;
 	}
 
 	//==============================================================================
@@ -387,6 +467,101 @@ impl LodGroup {
 	}
 
 	//==============================================================================
+	/// 단계 바꾸기 꼴 설정. (None 으로 바꾸면 바꾸던 것을 바로 끝낸다)
+	///
+	/// # 인자
+	/// - `fade_mode`: 단계 바꾸기 꼴. (기본 None)
+	//==============================================================================
+	pub fn set_fade_mode(&mut self, fade_mode: LodFadeMode) {
+		self.fade_mode = fade_mode;
+		if fade_mode == LodFadeMode::None {
+			self.fading_level = None;
+			self.fade_progress = 1.0;
+		}
+	}
+
+	//==============================================================================
+	/// 단계 바꾸기 꼴 반환.
+	///
+	/// # 돌려줌
+	/// 단계 바꾸기 꼴.
+	//==============================================================================
+	pub fn get_fade_mode(&self) -> LodFadeMode {
+		self.fade_mode
+	}
+
+	//==============================================================================
+	/// 교차 페이드 길이 설정. (0 이상의 유한한 초, 아니면 무시한다, 0 이면 바로 바꾼다)
+	///
+	/// # 인자
+	/// - `seconds`: 나가는 단계와 들어오는 단계를 같이 그리는 시간. (초, 기본 0.5)
+	//==============================================================================
+	pub fn set_cross_fade_duration(&mut self, seconds: f64) {
+		if !(seconds >= 0.0) || seconds == f64::INFINITY {
+			return;
+		}
+		self.cross_fade_duration = seconds;
+	}
+
+	//==============================================================================
+	/// 교차 페이드 길이 반환.
+	///
+	/// # 돌려줌
+	/// 초.
+	//==============================================================================
+	pub fn get_cross_fade_duration(&self) -> f64 {
+		self.cross_fade_duration
+	}
+
+	//==============================================================================
+	/// 단계의 페이드 값 반환. (툰 그리기 꼴 lod_fade 에 그대로 준다, 모듈 머리말)
+	/// - 바꾸는 중이 아니면 지금 단계는 1, 나머지는 0 이다. 바꾸는 중이면 나가는 단계는 1 - t, 들어오는 단계는 -(1 - t), 나머지는 0 이다.
+	///
+	/// # 인자
+	/// - `level_index`: 단계 번호.
+	///
+	/// # 돌려줌
+	/// 페이드 값. (-1 ~ 1, 0 이면 그리지 않는다, 범위 밖 번호와 끔은 0)
+	///
+	/// # 예제
+	/// 단계마다 페이드 값 읽기
+	/// ```rust
+	/// use vanilla::{Camera3D, LodGroup, LodLevel, Vector3};
+	///
+	/// let mut lod_group = LodGroup::new();
+	/// lod_group.set_levels(vec![LodLevel::new(0.4, Vec::new()), LodLevel::new(0.1, Vec::new())]);
+	/// lod_group.set_size(1.0);
+	/// let mut camera = Camera3D::new();
+	/// camera.set_perspective(std::f64::consts::PI / 2.0, 0.1, 1000.0);
+	/// camera.look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::zero(), Vector3::up());
+	/// lod_group.update(&camera);
+	/// assert_eq!([lod_group.get_level_fade(0), lod_group.get_level_fade(1), lod_group.get_level_fade(2)], [0.0, 1.0, 0.0]);
+	/// ```
+	//==============================================================================
+	pub fn get_level_fade(&self, level_index: usize) -> f64 {
+		let current_level = match self.current_level {
+			Some(current_level) if level_index < self.level_list.len() => current_level,
+			_ => return 0.0,
+		};
+		if let Some(fading_level) = self.fading_level {
+			let remaining = 1.0 - self.fade_progress;
+			if level_index == current_level {
+				return -remaining;
+			}
+			if level_index == fading_level {
+				return remaining;
+			}
+			return 0.0;
+		}
+		if level_index == current_level {
+			1.0
+		}
+		else {
+			0.0
+		}
+	}
+
+	//==============================================================================
 	/// 단계 고르기. (엔진 프레임마다 처음 부를 때만 카메라로 재고 고른다, 노드 보이기는 update_in_tree 가 맞춘다)
 	///
 	/// # 인자
@@ -417,9 +592,11 @@ impl LodGroup {
 	pub fn update(&mut self, camera: &Camera3D) -> usize {
 		let mut lod_bias = 1.0;
 		let mut frame_number = None;
+		let mut time = None;
 		if let Ok(engine) = Engine::get_engine() {
 			lod_bias = engine.get_lod_bias();
 			frame_number = Some(engine.get_frame_number());
+			time = Some(engine.get_time_manager().get_time());
 		}
 		let level_count = self.level_list.len();
 		let is_selected_this_frame = frame_number.is_some() && frame_number == self.selected_frame_number;
@@ -436,12 +613,57 @@ impl LodGroup {
 		if let Some(forced_level) = self.forced_level {
 			level = forced_level.min(level_count);
 		}
+		self.update_fade(level, time);
 		self.current_level = Some(level);
 		level
 	}
 
 	//==============================================================================
-	/// 단계 고르기와 노드 켜고 끄기. (원본 update, 고른 뒤 단계가 바뀌었으면 노드의 set_visible 로 맞춘다)
+	/// 교차 페이드 바꾸기 진행. (새 단계가 지금 단계와 다르면 바꾸기를 시작하거나 되돌리고, 엔진 시간으로 진행을 셈한다)
+	/// - 꼴이 None 이거나 엔진 시간이 없으면 바꾸지 않는다. (바로 바뀐다)
+	//==============================================================================
+	fn update_fade(&mut self, level: usize, time: Option<f64>) {
+		let time = match time {
+			Some(time) if self.fade_mode == LodFadeMode::CrossFade => time,
+			_ => {
+				self.fading_level = None;
+				self.fade_progress = 1.0;
+				return;
+			}
+		};
+		let mut progress = self.read_fade_progress(time);
+		if let Some(previous_level) = self.current_level {
+			if level != previous_level {
+				if self.fading_level == Some(level) && progress < 1.0 {
+					// 앞 단계로 돌아온다. (두 단계를 맞바꾸고 진행을 1 - 진행으로, 보이는 몫이 끊기지 않는다)
+					self.fade_start_time = time - (1.0 - progress) * self.cross_fade_duration;
+				}
+				else {
+					self.fade_start_time = time;
+				}
+				self.fading_level = Some(previous_level);
+				progress = self.read_fade_progress(time);
+			}
+		}
+		if progress >= 1.0 {
+			self.fading_level = None;
+		}
+		self.fade_progress = if self.fading_level.is_some() { progress } else { 1.0 };
+	}
+
+	//==============================================================================
+	/// 교차 페이드 진행 셈하기. (바꾸는 중이 아니거나 길이가 0 이면 1)
+	//==============================================================================
+	fn read_fade_progress(&self, time: f64) -> f64 {
+		let duration = self.cross_fade_duration;
+		if self.fading_level.is_none() || !(duration > 0.0) {
+			return 1.0;
+		}
+		((time - self.fade_start_time) / duration).clamp(0.0, 1.0)
+	}
+
+	//==============================================================================
+	/// 단계 고르기와 노드 켜고 끄기. (원본 update, 고른 뒤 단계가 바뀌었으면 노드의 set_visible 로 맞춘다, 교차 페이드 동안은 두 단계 노드를 켠다)
 	///
 	/// # 인자
 	/// - `camera`: 주 카메라.
@@ -457,41 +679,54 @@ impl LodGroup {
 	}
 
 	//==============================================================================
-	/// 노드 보이기 맞추기. (맞춘 단계에서 바뀔 때만, 처음이면 모든 단계 노드를 끄고 새 단계 노드를 켠다)
+	/// 노드 보이기 맞추기. (맞춘 단계나 나가는 단계가 바뀔 때만, 처음이면 모든 단계 노드를 끄고 새 단계 노드를 켠다)
+	/// - 앞에 켜 둔 두 단계의 노드 가운데 새 두 단계에 없는 것을 끄고, 새로 켜지는 단계의 노드를 켠다. (그대로인 단계의 노드는 건드리지 않는다)
 	//==============================================================================
 	fn apply_level_in_tree(&mut self, level: usize, node_tree: &mut NodeTree) {
-		if self.applied_level == Some(level) {
+		let fading_level = self.fading_level;
+		let previous_level = self.applied_level;
+		let previous_fading_level = self.applied_fading_level;
+		if previous_level == Some(level) && previous_fading_level == fading_level {
 			return;
 		}
-		let empty_nodes: Vec<NodeId> = Vec::new();
-		let next_nodes = match self.level_list.get(level) {
-			Some(next_level) => &next_level.nodes,
-			None => &empty_nodes,
-		};
-		match self.applied_level {
+		let next_nodes = read_level_nodes(&self.level_list, Some(level));
+		let fading_nodes = read_level_nodes(&self.level_list, fading_level);
+		let is_kept = |node_id: &NodeId| next_nodes.contains(node_id) || fading_nodes.contains(node_id);
+		match previous_level {
 			None => {
 				for other_level in &self.level_list {
 					for node_id in &other_level.nodes {
-						if !next_nodes.contains(node_id) {
+						if !is_kept(node_id) {
 							set_node_visible(node_tree, *node_id, false);
 						}
 					}
 				}
 			}
-			Some(applied_level) => {
-				if let Some(previous_level) = self.level_list.get(applied_level) {
-					for node_id in &previous_level.nodes {
-						if !next_nodes.contains(node_id) {
-							set_node_visible(node_tree, *node_id, false);
-						}
+			Some(_) => {
+				for node_id in read_level_nodes(&self.level_list, previous_level) {
+					if !is_kept(node_id) {
+						set_node_visible(node_tree, *node_id, false);
+					}
+				}
+				for node_id in read_level_nodes(&self.level_list, previous_fading_level) {
+					if !is_kept(node_id) {
+						set_node_visible(node_tree, *node_id, false);
 					}
 				}
 			}
 		}
-		for node_id in next_nodes {
-			set_node_visible(node_tree, *node_id, true);
+		if previous_level != Some(level) {
+			for node_id in next_nodes {
+				set_node_visible(node_tree, *node_id, true);
+			}
+		}
+		if fading_level != previous_level && fading_level != previous_fading_level {
+			for node_id in fading_nodes {
+				set_node_visible(node_tree, *node_id, true);
+			}
 		}
 		self.applied_level = Some(level);
+		self.applied_fading_level = fading_level;
 	}
 
 	//==============================================================================
@@ -532,6 +767,16 @@ impl LodGroup {
 	//==============================================================================
 	pub fn get_screen_relative_height(&self) -> f64 {
 		self.screen_relative_height
+	}
+}
+
+//==============================================================================
+/// 단계의 노드 목록. (None 이나 범위 밖 번호, 끔이면 빈 목록)
+//==============================================================================
+fn read_level_nodes(level_list: &[LodLevel], level_index: Option<usize>) -> &[NodeId] {
+	match level_index.and_then(|index| level_list.get(index)) {
+		Some(lod_level) => &lod_level.nodes,
+		None => &[],
 	}
 }
 
@@ -761,6 +1006,95 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 교차 페이드: 시작, 가운데, 끝의 페이드 값, 두 단계의 값은 크기가 같고 부호가 엇갈림, 바꾸는 동안 두 단계 노드를 켬, 되돌아오기, 끔으로와 끔에서, None 으로 끝내기.
+	/// (원본 lodgroup.test.mjs 의 같은 절, 같은 시간과 같은 값)
+	//==============================================================================
+	#[test]
+	fn cross_fade() {
+		let engine = Engine::new(EngineConfiguration::new());
+		engine.get_time_manager_mut().set_maximum_time_delta(100.0);
+		engine.get_time_manager_mut().update(0.0);
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.get_root_id();
+		let node_list = [node_tree.create_child(root_id, "high"), node_tree.create_child(root_id, "middle"), node_tree.create_child(root_id, "low")];
+		let mut lod_group = create_group([vec![node_list[0]], vec![node_list[1]], vec![node_list[2]]]);
+		let read_fades = |lod_group: &LodGroup| [0, 1, 2, 3].map(|level_index| lod_group.get_level_fade(level_index));
+		let read_nodes = |node_tree: &NodeTree| node_list.iter().map(|node_id| if node_tree[*node_id].is_visible() { '1' } else { '0' }).collect::<String>();
+		let mut frame_number = 0;
+		let mut step = |lod_group: &mut LodGroup, node_tree: &mut NodeTree, time: f64, distance: f64| {
+			frame_number += 1;
+			engine.frame_number.set(frame_number);
+			engine.get_time_manager_mut().update(time);
+			lod_group.update_in_tree(&create_camera(distance), node_tree)
+		};
+		assert_eq!(lod_group.get_fade_mode(), LodFadeMode::None, "꼴 기본 None");
+		assert_eq!(lod_group.get_cross_fade_duration(), 0.5, "교차 페이드 길이 기본 0.5 초");
+		lod_group.set_cross_fade_duration(-1.0);
+		lod_group.set_cross_fade_duration(f64::NAN);
+		lod_group.set_cross_fade_duration(f64::INFINITY);
+		assert_eq!(lod_group.get_cross_fade_duration(), 0.5, "음수, NaN, 무한 길이는 무시");
+		assert_eq!(read_fades(&lod_group), [0.0; 4], "고르기 앞은 모두 0");
+		lod_group.set_fade_mode(LodFadeMode::CrossFade);
+		assert_eq!(step(&mut lod_group, &mut node_tree, 0.0, 1.0), 0, "처음 고르기");
+		assert_eq!(read_fades(&lod_group), [1.0, 0.0, 0.0, 0.0], "처음은 바꾸지 않음");
+		assert_eq!(step(&mut lod_group, &mut node_tree, 1.0, 3.0), 1, "단계 1 로");
+		assert_eq!(read_fades(&lod_group), [1.0, -1.0, 0.0, 0.0], "시작: 나가는 단계 1, 들어오는 단계 -1");
+		assert_eq!(read_nodes(&node_tree), "110", "바꾸는 동안 두 단계 노드를 켬");
+		step(&mut lod_group, &mut node_tree, 1.125, 3.0);
+		assert_eq!(read_fades(&lod_group), [0.75, -0.75, 0.0, 0.0], "진행 0.25");
+		step(&mut lod_group, &mut node_tree, 1.25, 3.0);
+		assert_eq!(lod_group.get_level_fade(0), -lod_group.get_level_fade(1), "가운데: 크기가 같고 부호가 엇갈림 (서로 엇갈린 디더)");
+		assert_eq!(lod_group.get_level_fade(0) + (1.0 + lod_group.get_level_fade(1)), 1.0, "보이는 몫의 합은 1");
+		assert_eq!(read_nodes(&node_tree), "110", "가운데도 두 단계 노드");
+		step(&mut lod_group, &mut node_tree, 1.5, 3.0);
+		assert_eq!(read_fades(&lod_group), [0.0, 1.0, 0.0, 0.0], "끝: 지금 단계만 1");
+		assert_eq!(read_nodes(&node_tree), "010", "끝나면 나가는 단계 노드를 끔");
+		// 되돌아오기.
+		step(&mut lod_group, &mut node_tree, 2.0, 1.0);
+		assert_eq!(read_fades(&lod_group), [-1.0, 1.0, 0.0, 0.0], "단계 0 으로 시작");
+		step(&mut lod_group, &mut node_tree, 2.1875, 1.0);
+		assert_eq!(read_fades(&lod_group), [-0.625, 0.625, 0.0, 0.0], "진행 0.375");
+		assert_eq!(lod_group.update_in_tree(&create_camera(3.0), &mut node_tree), 0, "같은 프레임에 다시 부르면 고르지 않음");
+		assert_eq!(read_fades(&lod_group), [-0.625, 0.625, 0.0, 0.0], "같은 프레임은 진행도 그대로");
+		assert_eq!(step(&mut lod_group, &mut node_tree, 2.1875, 3.0), 1, "다음 프레임에 단계 1 로 되돌아옴");
+		assert_eq!(read_fades(&lod_group), [0.375, -0.375, 0.0, 0.0], "되돌아오면 두 단계를 맞바꾸고 보이는 몫이 이어짐 (단계 0 은 0.375 그대로)");
+		assert_eq!(read_nodes(&node_tree), "110", "되돌아오는 동안 두 단계 노드");
+		step(&mut lod_group, &mut node_tree, 2.5, 3.0);
+		assert_eq!(read_fades(&lod_group), [0.0, 1.0, 0.0, 0.0], "되돌아온 바꾸기의 끝");
+		// 끔으로, 끔에서.
+		assert_eq!(step(&mut lod_group, &mut node_tree, 3.0, 30.0), 3, "끔으로");
+		assert!(lod_group.is_culled(), "끔으로 바꾸는 동안도 is_culled");
+		assert_eq!(read_fades(&lod_group), [0.0, 1.0, 0.0, 0.0], "끔으로: 마지막 단계가 나간다");
+		assert_eq!(read_nodes(&node_tree), "010", "끔으로 바꾸는 동안 나가는 단계 노드는 켬");
+		step(&mut lod_group, &mut node_tree, 3.25, 30.0);
+		assert_eq!(read_fades(&lod_group), [0.0, 0.5, 0.0, 0.0], "끔으로 진행 0.5");
+		step(&mut lod_group, &mut node_tree, 3.5, 30.0);
+		assert_eq!((read_fades(&lod_group), read_nodes(&node_tree)), ([0.0; 4], "000".to_string()), "끔으로 끝");
+		assert_eq!(step(&mut lod_group, &mut node_tree, 4.0, 10.0), 2, "끔에서 단계 2 로");
+		assert_eq!((read_fades(&lod_group), read_nodes(&node_tree)), ([0.0, 0.0, -1.0, 0.0], "001".to_string()), "끔에서: 들어오는 단계만");
+		step(&mut lod_group, &mut node_tree, 4.25, 10.0);
+		assert_eq!(lod_group.get_level_fade(2), -0.5, "끔에서 진행 0.5");
+		lod_group.set_fade_mode(LodFadeMode::None);
+		assert_eq!(read_fades(&lod_group), [0.0, 0.0, 1.0, 0.0], "None 으로 바꾸면 바로 끝");
+		// 길이 0 은 바로 바뀐다.
+		lod_group.set_fade_mode(LodFadeMode::CrossFade);
+		lod_group.set_cross_fade_duration(0.0);
+		step(&mut lod_group, &mut node_tree, 5.0, 1.0);
+		assert_eq!((read_fades(&lod_group), read_nodes(&node_tree)), ([1.0, 0.0, 0.0, 0.0], "100".to_string()), "길이 0 은 바로");
+	}
+
+	//==============================================================================
+	/// 교차 페이드: 엔진이 없으면 시간이 흐르지 않아 바로 바뀐다.
+	//==============================================================================
+	#[test]
+	fn cross_fade_without_engine() {
+		let mut lod_group = create_empty_group();
+		lod_group.set_fade_mode(LodFadeMode::CrossFade);
+		read_levels(&mut lod_group, &[1.0, 3.0]);
+		assert_eq!([0, 1, 2, 3].map(|level_index| lod_group.get_level_fade(level_index)), [0.0, 1.0, 0.0, 0.0], "엔진이 없으면 바로");
+	}
+
+	//==============================================================================
 	/// 툰 모형의 경계: 경계 구를 모형 행렬로 옮기고 반지름에 가장 큰 축 길이를 곱한다.
 	//==============================================================================
 	#[test]
@@ -782,6 +1116,7 @@ mod gltests {
 	use crate::core::glcontext::GlContext;
 	use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 	use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer};
+	use crate::graphics3d::shadowmap::{ShadowMap, ShadowUpdateMode};
 	use crate::{create_box_geometry, create_sphere_geometry, MeshBuilder, ToonPartOptions};
 
 	const SIZE: i32 = 96;
@@ -926,6 +1261,151 @@ mod gltests {
 		renderer.delete_mesh(gl, high_mesh);
 		renderer.delete_mesh(gl, middle_mesh);
 		renderer.delete_mesh(gl, low_mesh);
+		renderer.destroy(gl);
+	}
+
+	//==============================================================================
+	/// 화소마다 덮었는지 읽는다. (검정이 아니면 1)
+	//==============================================================================
+	fn read_cover(gl: &GlContext, raw: &glow::Context, framebuffer: glow::Framebuffer) -> (Vec<u8>, u64) {
+		use glow::HasContext;
+		let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+			raw.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+		}
+		let cover = pixels.chunks(4).map(|pixel| if pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0 { 1 } else { 0 }).collect();
+		let hash = pixels.iter().fold(0xcbf29ce484222325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3));
+		(cover, hash)
+	}
+
+	//==============================================================================
+	/// 4x4 바이어 문턱. (TOON_LOD_FADE_GLSL 과 같은 셈)
+	//==============================================================================
+	fn read_bayer_threshold(x: i32, y: i32) -> f64 {
+		let crossed = (x ^ y) & 3;
+		let dither_index = ((crossed & 1) << 3) | ((y & 1) << 2) | (crossed & 2) | ((y >> 1) & 1);
+		(dither_index as f64 + 0.5) / 16.0
+	}
+
+	//==============================================================================
+	/// LOD 교차 페이드 디더를 본다. (원본 tests/graphics3d/lodgroupchrome.test.mjs 4 와 같은 장면, 같은 값)
+	/// - 화면을 다 덮는 상자를 lod_fade f 와 -f 로 따로 그리면 두 화소 묶음이 겹치지도 비지도 않고(f 0.3, 0.5, 0.8), 남는 화소가 바이어 문턱 그대로다.
+	/// - lod_fade 1 은 주지 않은 것과 같은 화면, 0 은 아무것도 남기지 않는다.
+	/// - 해 그림자가 바닥에 남긴 화소 수는 lod_fade 0.5 면 1 의 것보다 적고 0 보다 많다. (그림자 깊이도 디더로 지운다, 원본은 72, 14, 0)
+	//==============================================================================
+	#[test]
+	fn cross_fade_dither_cover_and_shadow() {
+		use glow::HasContext;
+		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+			panic!("창 없는 GL 컨텍스트를 짓지 못함");
+		};
+		let _ = crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = GlContext::from_context(&glow_context);
+		let framebuffer = create_framebuffer(gl, &glow_context);
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		let create_mesh = |renderer: &mut ToonRenderer, geometry: &crate::ToonGeometry, color: &str| {
+			let mut builder = MeshBuilder::new();
+			builder.add_part(geometry, &Matrix4::create_identity(), color, ToonPartOptions::default());
+			renderer.create_mesh(gl, &builder.read_arrays()).expect("모형")
+		};
+		let wall_mesh = create_mesh(&mut renderer, &create_box_geometry(40.0, 40.0, 1.0), "#e0a070");
+		let mut camera = Camera3D::new();
+		camera.set_perspective(std::f64::consts::PI / 2.0, 0.1, 100.0);
+		camera.set_aspect_ratio(1.0);
+		camera.look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::up());
+		let model_matrix = Matrix4::create_identity();
+		let draw_cover = |renderer: &mut ToonRenderer, options: ToonDrawOptions| {
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
+				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
+				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+			}
+			let mut queue = ToonDrawQueue::new();
+			queue.add_mesh(&wall_mesh, &model_matrix, options);
+			queue.draw(gl, renderer, &camera);
+			read_cover(gl, &glow_context, framebuffer)
+		};
+		let (full_cover, full_hash) = draw_cover(&mut renderer, ToonDrawOptions::default());
+		let (_, one_hash) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: 1.0, ..ToonDrawOptions::default() });
+		let (zero_cover, _) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: 0.0, ..ToonDrawOptions::default() });
+		let size = SIZE as usize;
+		for fade in [0.3, 0.5, 0.8] {
+			let (fade_in, _) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: fade, ..ToonDrawOptions::default() });
+			let (fade_out, _) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: -fade, ..ToonDrawOptions::default() });
+			let mut full_count = 0;
+			let mut in_count = 0;
+			let mut overlap_count = 0;
+			let mut hole_count = 0;
+			let mut pattern_miss_count = 0;
+			for y in 0..size {
+				for x in 0..size {
+					let index = y * size + x;
+					full_count += full_cover[index] as usize;
+					in_count += fade_in[index] as usize;
+					overlap_count += (fade_in[index] & fade_out[index]) as usize;
+					hole_count += (full_cover[index] & (1 - (fade_in[index] | fade_out[index]))) as usize;
+					let is_kept = if read_bayer_threshold(x as i32, y as i32) < fade { 1 } else { 0 };
+					pattern_miss_count += (fade_in[index] != (full_cover[index] & is_kept)) as usize;
+				}
+			}
+			assert_eq!(full_count, size * size, "lod_fade {}: 상자가 화면을 다 덮음", fade);
+			assert!(overlap_count == 0 && hole_count == 0, "lod_fade {} 와 {}: 겹치지도 비지도 않음 (겹침 {}, 빔 {})", fade, -fade, overlap_count, hole_count);
+			assert_eq!(pattern_miss_count, 0, "lod_fade {}: 남는 화소가 바이어 문턱 그대로", fade);
+			let kept_cell_count = (0..16).filter(|dither_index| (*dither_index as f64 + 0.5) / 16.0 < fade).count();
+			assert_eq!(in_count, size * size * kept_cell_count / 16, "lod_fade {}: 남는 몫 {}/16", fade, kept_cell_count);
+		}
+		assert_eq!(full_hash, one_hash, "lod_fade 1 은 주지 않은 것과 같은 화면");
+		assert_eq!(zero_cover.iter().map(|&value| value as usize).sum::<usize>(), 0, "lod_fade 0 은 아무것도 남기지 않음");
+
+		// 해 그림자. (해가 비스듬히 비추는 바닥 위 상자, 그림자 드리우기를 끈 같은 그리기와 다른 화소 = 그림자)
+		let ground_mesh = create_mesh(&mut renderer, &create_box_geometry(12.0, 0.2, 12.0), "#d0d0d0");
+		let caster_mesh = create_mesh(&mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#e0a070");
+		let mut shadow_map = ShadowMap::new(gl, 512).expect("그림자 판");
+		shadow_map.set_update_mode(ShadowUpdateMode::EveryFrame, 1);
+		shadow_map.update_light_matrix(Vector3::create(0.0, 0.0, 0.0), Vector3::create(-1.0, -1.0, 0.0), 8.0, 0.5, 40.5);
+		renderer.set_sun_direction([-1.0, -1.0, 0.0]);
+		let mut shadow_camera = Camera3D::new();
+		shadow_camera.set_perspective(std::f64::consts::PI / 2.0, 0.1, 100.0);
+		shadow_camera.set_aspect_ratio(1.0);
+		shadow_camera.look_at(Vector3::create(0.0, 8.0, 0.01), Vector3::create(0.0, 0.0, 0.0), Vector3::up());
+		let ground_matrix = Matrix4::create_translation(0.0, -0.1, 0.0);
+		let caster_matrix = Matrix4::create_translation(0.0, 2.0, 0.0);
+		let read_shadow_pixels = |renderer: &mut ToonRenderer, lod_fade: f64, casts_shadow: bool| {
+			let mut queue = ToonDrawQueue::new();
+			queue.add_mesh(&ground_mesh, &ground_matrix, ToonDrawOptions::default());
+			queue.add_mesh(&caster_mesh, &caster_matrix, ToonDrawOptions { lod_fade, casts_shadow, ..ToonDrawOptions::default() });
+			queue.draw_shadows(gl, renderer, &shadow_map);
+			renderer.set_shadow(Some(&shadow_map), 0.8);
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
+				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
+				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+			}
+			queue.draw(gl, renderer, &shadow_camera);
+			let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+				glow_context.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+			}
+			pixels
+		};
+		let mut shadow_count_list = Vec::new();
+		for lod_fade in [1.0, 0.5, 0.0] {
+			let shadowed = read_shadow_pixels(&mut renderer, lod_fade, true);
+			let unshadowed = read_shadow_pixels(&mut renderer, lod_fade, false);
+			shadow_count_list.push(shadowed.chunks(4).zip(unshadowed.chunks(4)).filter(|(left, right)| left[..3] != right[..3]).count());
+		}
+		let [full_shadow_count, half_shadow_count, zero_shadow_count] = [shadow_count_list[0], shadow_count_list[1], shadow_count_list[2]];
+		assert!(full_shadow_count > 0 && half_shadow_count > 0 && half_shadow_count < full_shadow_count && zero_shadow_count == 0, "그림자도 디더로 줄어듦 (lod_fade 1, 0.5, 0 의 그림자 화소 {:?})", shadow_count_list);
+		eprintln!("LOD 교차 페이드 그림자 화소 {:?}", shadow_count_list);
+		assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+		shadow_map.destroy(gl);
+		renderer.delete_mesh(gl, wall_mesh);
+		renderer.delete_mesh(gl, ground_mesh);
+		renderer.delete_mesh(gl, caster_mesh);
 		renderer.destroy(gl);
 	}
 }

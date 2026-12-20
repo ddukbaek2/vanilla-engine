@@ -51,7 +51,7 @@ use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 use crate::graphics3d::renderer3d::{read_matrix_determinant, read_relative_view};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::toon::toonmaterial::ToonMaterial;
-use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -284,7 +284,7 @@ const SHADOW_STATIC_FRAME_COUNT: u32 = 30;
 
 //==============================================================================
 /// 드리우개 기록 쓰기. (원본 writeCasterRecord, 그림자 깊이에 닿는 값을 기록과 견주고 새 값으로 바꾼다, 다르면 true)
-/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 모프 가중치, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
+/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 모프 가중치, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기, LOD 교차 페이드 값. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
 /// - 원본은 모형과 재질을 참조로 견준다. 러스트 판은 모형 번호와 재질 번호로 견준다. (지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)
 /// - 인스턴스 버퍼로 담은 것(add_mesh_instance_buffer)은 행렬 대신 그릴 수 하나를 값으로 두고, 버퍼 번호와 고친 횟수(generation)를 기록과 견준다. (원본 writeCasterRecord)
 /// - 알파 시험 드리우개(alpha_cutoff > 0)는 재질 블록(불투명도, alpha_cutoff, UV)과 바탕 텍스처, 인스턴스 틴트 알파도 그림자 모양이라 견준다. (alpha_test_block 이 0 이면 보지 않는다)
@@ -297,7 +297,7 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	let morph_weights = read_active_morph_weights(item.mesh, options.morph_weights);
 	let alpha_test_texture = if alpha_test_block != 0 { options.base_color_texture } else { None };
 	let tint_count = if alpha_test_block != 0 && item.instance_list.is_some() { matrix_count } else { 0 };
-	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 1 + morph_weights.map_or(0, |morph_weights| morph_weights.len());
+	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len());
 	let mesh_id = Some(item.mesh.get_mesh_id());
 	let material_id = options.material.map(|material| material.get_id());
 	let mirrored_value = match options.is_mirrored {
@@ -365,6 +365,8 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 			write(morph_weight);
 		}
 	}
+	// LOD 교차 페이드 값. (디더가 그림자 깊이의 모양을 바꾼다)
+	write(read_lod_fade(options.lod_fade) as f32);
 	write_caster_world_offsets(record, item) || is_changed
 }
 
@@ -686,14 +688,14 @@ impl<'a> DrawQueue3D<'a> {
 
 	//==============================================================================
 	/// 담은 것이 그릴 때 쓸 프로그램 변형 읽기. (렌더러의 prewarm_draw_queue 가 부른다, 그리지 않는다, 원본 readProgramRequests)
-	/// - 같은 변형은 한 번만 담는다. (머티리얼, 인스턴스 꼴, 몸 기능 비트, 모프가 같은 것)
+	/// - 같은 변형은 한 번만 담는다. (머티리얼, 인스턴스 꼴, 몸 기능 비트, 모프, LOD 교차 페이드가 같은 것)
 	/// - 모프 타깃이 있는 모형은 지금 가중치와 상관없이 모프를 넣은 변형과 뺀 변형을 둘 다 담는다. (가중치가 장면 중간에 0 에서 바뀌거나 0 으로 돌아가도 프로그램을 짓지 않게, read_active_morph_weights)
 	///   몸을 그리지 않는 것(바깥선 껍데기나 그림자만)도 모프를 넣은 프로그램 칸(몸, 바깥선, 그림자 깊이)을 짓게 is_morphed 로 가른다.
 	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이 있으면 has_morph_line_source 가 참이다. (모프 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool)> = std::collections::HashSet::new();
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
 			let light_set = options.light_set.unwrap_or_else(|| renderer.get_light_set());
@@ -704,6 +706,8 @@ impl<'a> DrawQueue3D<'a> {
 			let has_morph_targets = item.mesh.get_morph().is_some();
 			// 알파 시험 그림자 깊이를 쓰는 드리우개. (그림자 그리기가 고르는 것과 같은 조건)
 			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(renderer, item) && options.alpha_cutoff > 0.0;
+			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
+			let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
 			for is_morphed in [false, true] {
 				if is_morphed && !has_morph_targets {
 					continue;
@@ -717,10 +721,10 @@ impl<'a> DrawQueue3D<'a> {
 						0
 					}
 				};
-				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested)) {
+				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested, is_lod_faded)) {
 					continue;
 				}
-				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested });
+				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested });
 			}
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());

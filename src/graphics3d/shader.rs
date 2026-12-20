@@ -171,6 +171,8 @@ pub struct ShaderProgramRequest<'a> {
 	pub scene_keyword_mask: Option<u32>,
 	/// 모프 타깃을 넣은 정점 셰이더인지.
 	pub is_morphed: bool,
+	/// LOD 교차 페이드 디더를 넣은 조각 셰이더인지. (원본 isLodFaded, 툰은 몸, 바깥선, 그림자 깊이 조각 셰이더에 넣는다)
+	pub is_lod_faded: bool,
 	/// 모서리 어둠 몸인지.
 	pub is_ambient_occlusion: bool,
 	/// 알파 시험 그림자 깊이인지. (shadow_caster 패스)

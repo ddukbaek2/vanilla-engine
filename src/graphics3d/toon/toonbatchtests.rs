@@ -654,6 +654,65 @@ fn program_prewarm_removes_first_frame_builds_and_keeps_pixels() {
 }
 
 //==============================================================================
+/// LOD 교차 페이드 변형 미리 짓기 한 갈래. (원본 크롬 시험 toonprogramprewarmchrome 의 6 번 readFadeFrame)
+/// - 페이드 없는 그리기 줄을 동기로 미리 짓고 한 번 그린 뒤, 같은 그리기를 lod_fade 0.5 로 다시 담아 그린 프레임의 (지은 프로그램 수, 화면 해시) 를 돌려준다.
+//==============================================================================
+fn run_lod_fade_prewarm(gl: &GlContext, target: &Target, is_lod_fade_prewarmed: bool) -> (u32, u64) {
+	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
+	use crate::ToonMaterialChunks;
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(false);
+	let mesh = create_mesh(gl, &mut renderer, &create_sphere_geometry(0.4, 12, 8, std::f64::consts::PI), "#c8b090");
+	let material = renderer.create_material(ToonMaterialChunks { name: String::from("tint"), surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.baseColor *= 0.8; }"), ..Default::default() });
+	let mut rim_light_set = renderer.create_light_set();
+	rim_light_set.set_rim_light([0.6, 0.65, 0.8], 2.5, 0.0, 1.0);
+	let camera = create_camera();
+	let fill_queue = |lod_fade: f64| {
+		let mut queue = ToonDrawQueue::new();
+		queue.add_mesh(&mesh, &Matrix4::create_translation(-1.2, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, lod_fade, ..ToonDrawOptions::default() });
+		queue.add_mesh(&mesh, &Matrix4::create_translation(1.2, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, light_set: Some(&rim_light_set), lod_fade, ..ToonDrawOptions::default() });
+		queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 1.0), ToonDrawOptions { casts_shadow: false, material: Some(&material), lod_fade, ..ToonDrawOptions::default() });
+		queue
+	};
+	let queue = fill_queue(1.0);
+	let options = crate::ToonProgramPrewarmOptions { lod_fade: is_lod_fade_prewarmed, ..crate::ToonProgramPrewarmOptions::default() };
+	let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &options).expect("미리 짓기");
+	prewarm.wait(gl, &mut renderer);
+	target.clear();
+	queue.draw(gl, &mut renderer, &camera);
+	let faded_queue = fill_queue(0.5);
+	target.clear();
+	let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	faded_queue.draw(gl, &mut renderer, &camera);
+	let built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+	let hash = read_hash(&target.read_pixels());
+	drop(faded_queue);
+	drop(queue);
+	renderer.destroy(gl);
+	(built, hash)
+}
+
+//==============================================================================
+/// LOD 교차 페이드 변형은 미리 짓기 꼴의 lod_fade 를 줄 때만 짓는다. (주지 않으면 lod_fade 를 처음 준 프레임이 디더 칸을 짓고, 주면 짓지 않는다, 화면은 같다)
+//==============================================================================
+#[test]
+fn lod_fade_prewarm_builds_dither_variants_only_when_asked() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	let (unwarmed_built, unwarmed_hash) = run_lod_fade_prewarm(gl, &target, false);
+	let (warmed_built, warmed_hash) = run_lod_fade_prewarm(gl, &target, true);
+	eprintln!("LOD 교차 페이드 미리 짓기: 꼴 없이 페이드 프레임 짓기 {}, lod_fade 꼴로 {}", unwarmed_built, warmed_built);
+	assert!(unwarmed_built > 0, "lod_fade 를 주지 않으면 페이드 프레임이 디더 칸을 짓는다 ({})", unwarmed_built);
+	assert_eq!(warmed_built, 0, "lod_fade 를 주면 페이드 프레임이 짓지 않는다");
+	assert_eq!(unwarmed_hash, warmed_hash, "미리 지은 페이드 화면이 같다");
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
 /// 장면 중간에 빛 묶음 쪽 기능 비트가 바뀌는 장면 하나를 그리고 프레임마다 (지은 프로그램 수, 화면 해시) 를 돌려준다. (원본 크롬 시험 toonprogramprewarmchrome 의 5 번 runSteps)
 /// - 림, 림에 음영 림, 램프 텍스처가 차례로 켜진다. 빛 묶음을 바꾸므로 프레임마다 그리기 줄을 다시 담는다.
 /// - mode 0: 미리 짓기 없이 동기, 1: 지금 빛만 미리 짓고 동기, 2: light_feature_list 로 미리 짓고 동기, 3: light_set_list 로 미리 짓고 동기, 4: 미리 짓기 없이 맡기고 기본 몸으로(기본값, 맡기는 길 강제), 5: 4 와 같고 단계마다 지어질 때까지 한 번 더 그린다.

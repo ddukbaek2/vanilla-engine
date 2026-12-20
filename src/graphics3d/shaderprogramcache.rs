@@ -76,6 +76,8 @@ pub struct ShaderProgramKey {
 	pub is_ambient_occlusion: bool,
 	/// 모프 타깃을 넣은 것인지.
 	pub is_morphed: bool,
+	/// LOD 교차 페이드 디더를 넣은 것인지. (원본 열쇠의 /lodFade)
+	pub is_lod_faded: bool,
 	/// 알파 시험 그림자 깊이인지.
 	pub is_alpha_tested: bool,
 	/// 재질 키워드 마스크. (None 이면 모두 켬)
@@ -92,7 +94,7 @@ impl ShaderProgramKey {
 	/// - 원본은 칸이 아무 값이나 되어 이름 글을 쓴다. 러스트는 칸이 열쇠라 이것으로 같은 뜻을 낸다.
 	//==============================================================================
 	pub(crate) fn create_prewarm_unit(unit_index: u32) -> ShaderProgramKey {
-		ShaderProgramKey { material_id: unit_index, instance_layout_id: 0, shader_id: 0, pass: None, is_ambient_occlusion: false, is_morphed: false, is_alpha_tested: false, material_keyword_mask: None, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere }
+		ShaderProgramKey { material_id: unit_index, instance_layout_id: 0, shader_id: 0, pass: None, is_ambient_occlusion: false, is_morphed: false, is_lod_faded: false, is_alpha_tested: false, material_keyword_mask: None, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere }
 	}
 }
 
@@ -152,6 +154,8 @@ impl ShaderProgramCache {
 	/// let morphed = ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
 	/// assert_eq!(morphed, ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() }));
 	/// assert_ne!(morphed, ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest::default()));
+	/// let lod_faded = ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest { is_lod_faded: true, ..ShaderProgramRequest::default() });
+	/// assert!(lod_faded != morphed && lod_faded != ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest::default()));
 	/// ```
 	//==============================================================================
 	pub fn read_program_key(shader: &Shader, request: &ShaderProgramRequest) -> ShaderProgramKey {
@@ -162,6 +166,7 @@ impl ShaderProgramCache {
 			pass: request.pass,
 			is_ambient_occlusion: request.is_ambient_occlusion,
 			is_morphed: request.is_morphed,
+			is_lod_faded: request.is_lod_faded,
 			is_alpha_tested: request.is_alpha_tested,
 			material_keyword_mask: request.material_keyword_mask,
 			scene_keyword_mask: if request.material_keyword_mask.is_some() { request.scene_keyword_mask.unwrap_or(0) } else { 0 },
