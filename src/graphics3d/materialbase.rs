@@ -111,6 +111,8 @@ pub struct MaterialBase {
 	receives_shadow: Cell<bool>,
 	receives_indirect: Cell<IndirectSource>,
 	receives_fog: Cell<bool>,
+	/// 유니폼 조각의 샘플러 수. (원본 #samplerCount, 조각이 바뀌지 않아 지을 때 센다)
+	sampler_count: usize,
 }
 
 impl MaterialBase {
@@ -124,6 +126,7 @@ impl MaterialBase {
 	/// 새 재질 바탕. (번호는 재질마다 다르다, 그리기 차례 -1, 섞지 않음, 면 버리기 Back, 깊이 시험과 쓰기 켬, 알파 시험 꺼짐, 키워드 없음, 그림자 드리움과 받음 켬, 간접광 Auto, 안개 받음 켬)
 	//==============================================================================
 	pub fn new(chunks: ToonMaterialChunks) -> MaterialBase {
+		let sampler_count = read_sampler_count(&chunks.uniform_chunk);
 		MaterialBase {
 			id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed),
 			version: Cell::new(0),
@@ -139,6 +142,7 @@ impl MaterialBase {
 			receives_shadow: Cell::new(true),
 			receives_indirect: Cell::new(IndirectSource::Auto),
 			receives_fog: Cell::new(true),
+			sampler_count,
 		}
 	}
 
@@ -247,6 +251,27 @@ impl MaterialBase {
 	//==============================================================================
 	pub fn get_vertex_chunk(&self) -> &str {
 		&self.chunks.vertex_chunk
+	}
+
+	//==============================================================================
+	/// 유니폼 조각이 선언한 샘플러 수. (원본 getSamplerCount, 렌더러가 몸 조각 셰이더의 샘플러 한도를 셀 때 쓴다, 툰은 TOON_MAXIMUM_SOLID_SAMPLERS)
+	/// - 주석을 빼고 uniform 선언 가운데 형식이 sampler 인 것(sampler2D, samplerCube, isampler2D 같은 것)을 센다. 배열은 원소 수다.
+	/// - 쓰지 않는 선언도 센다. (셰이더 컴파일러가 빼 줄지는 기기마다 달라 어느 기기에서나 같게 센다)
+	///
+	/// # 돌려줌
+	/// 샘플러 수. (없으면 0)
+	///
+	/// # 예제
+	/// 배열과 값 유니폼이 섞인 조각의 샘플러 세기
+	/// ```rust
+	/// use vanilla::{MaterialBase, ToonMaterialChunks};
+	///
+	/// let material_base = MaterialBase::new(ToonMaterialChunks { name: String::from("stripes"), uniform_chunk: String::from("uniform sampler2D stripeTexture;\nuniform sampler2D noiseTextures[2];\nuniform float stripeShift;\n"), ..ToonMaterialChunks::default() });
+	/// assert_eq!(material_base.get_sampler_count(), 3);
+	/// ```
+	//==============================================================================
+	pub fn get_sampler_count(&self) -> usize {
+		self.sampler_count
 	}
 
 	//==============================================================================
@@ -567,4 +592,127 @@ impl MaterialBase {
 	pub fn get_receives_fog(&self) -> bool {
 		self.receives_fog.get()
 	}
+}
+
+//==============================================================================
+/// GLSL 글의 sampler 유니폼 수 세기. (원본 readSamplerCount, MaterialBase::get_sampler_count)
+/// - 원본 정규식과 같은 꼴을 읽는다: 블록 주석, 줄 주석을 빈칸으로 바꾼 뒤 `\buniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+([^;{]+);`.
+///   형식이 `^[iu]?sampler` 로 시작하는 것만 세고, 선언자를 쉼표로 나눠 `[숫자]` 가 있으면 그 수, 없으면 하나.
+//==============================================================================
+fn read_sampler_count(source: &str) -> usize {
+	let text = remove_line_comments(&remove_block_comments(source));
+	let bytes = text.as_bytes();
+	let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+	let is_space = |byte: u8| byte.is_ascii_whitespace() || byte == 0x0b;
+	// 낱말(\w+) 끝 자리.
+	let read_word_end = |start: usize| {
+		let mut end = start;
+		while end < bytes.len() && is_word(bytes[end]) {
+			end += 1;
+		}
+		end
+	};
+	// 빈칸(\s+) 끝 자리. (빈칸이 없으면 start 그대로)
+	let read_space_end = |start: usize| {
+		let mut end = start;
+		while end < bytes.len() && is_space(bytes[end]) {
+			end += 1;
+		}
+		end
+	};
+	let mut count = 0;
+	let mut position = 0;
+	while let Some(found) = text[position..].find("uniform") {
+		let start = position + found;
+		position = start + 1;
+		if start > 0 && is_word(bytes[start - 1]) {
+			continue;
+		}
+		let mut cursor = read_space_end(start + "uniform".len());
+		if cursor == start + "uniform".len() {
+			continue;
+		}
+		// 정밀도는 있어도 되고 없어도 된다. (정밀도 뒤에 빈칸이 없으면 정밀도를 형식으로 본다)
+		let precision_end = read_word_end(cursor);
+		if matches!(&text[cursor..precision_end], "lowp" | "mediump" | "highp") {
+			let after_precision = read_space_end(precision_end);
+			if after_precision > precision_end && read_word_end(after_precision) > after_precision {
+				cursor = after_precision;
+			}
+		}
+		let type_end = read_word_end(cursor);
+		if type_end == cursor {
+			continue;
+		}
+		let declarator_start = read_space_end(type_end);
+		if declarator_start == type_end {
+			continue;
+		}
+		let Some(declarator_length) = text[declarator_start..].find([';', '{']) else {
+			continue;
+		};
+		if declarator_length == 0 || bytes[declarator_start + declarator_length] == b'{' {
+			continue;
+		}
+		let type_name = &text[cursor..type_end];
+		position = declarator_start + declarator_length + 1;
+		if !(type_name.starts_with("sampler") || type_name.starts_with("isampler") || type_name.starts_with("usampler")) {
+			continue;
+		}
+		for declarator in text[declarator_start..declarator_start + declarator_length].split(',') {
+			count += read_array_size(declarator).unwrap_or(1);
+		}
+	}
+	count
+}
+
+//==============================================================================
+/// 선언자의 배열 크기. (원본 /\[\s*(\d+)\s*\]/, 처음 맞는 것, 없으면 None)
+//==============================================================================
+fn read_array_size(declarator: &str) -> Option<usize> {
+	let mut rest = declarator;
+	while let Some(open) = rest.find('[') {
+		let inside = &rest[open + 1..];
+		let trimmed = inside.trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}');
+		let digit_length = trimmed.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+		if digit_length > 0 && trimmed[digit_length..].trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}').starts_with(']') {
+			return trimmed[..digit_length].parse().ok();
+		}
+		rest = inside;
+	}
+	None
+}
+
+//==============================================================================
+/// 블록 주석을 빈칸 하나로. (원본 /\/\*[\s\S]*?\*\//g, 닫지 않은 주석은 그대로)
+//==============================================================================
+fn remove_block_comments(source: &str) -> String {
+	let mut result = String::with_capacity(source.len());
+	let mut rest = source;
+	while let Some(open) = rest.find("/*") {
+		let Some(close) = rest[open + 2..].find("*/") else {
+			break;
+		};
+		result.push_str(&rest[..open]);
+		result.push(' ');
+		rest = &rest[open + 2 + close + 2..];
+	}
+	result.push_str(rest);
+	result
+}
+
+//==============================================================================
+/// 줄 주석을 빈칸 하나로. (원본 /\/\/[^\n]*/g, 줄바꿈은 남긴다)
+//==============================================================================
+fn remove_line_comments(source: &str) -> String {
+	let mut result = String::with_capacity(source.len());
+	let mut rest = source;
+	while let Some(open) = rest.find("//") {
+		result.push_str(&rest[..open]);
+		result.push(' ');
+		rest = &rest[open + 2..];
+		rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+	}
+	result.push_str(rest);
+	result
 }

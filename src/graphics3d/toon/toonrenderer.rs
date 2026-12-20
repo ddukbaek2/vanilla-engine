@@ -125,9 +125,12 @@ use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCac
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight};
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_block_hash, read_matrix_determinant, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
-use crate::graphics3d::renderer3d::{index_slice_to_bytes, read_maximum_scale, read_maximum_scale_of, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
-pub use crate::graphics3d::renderer3d::{read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
+use crate::graphics3d::renderer3d::{float_slice_to_bytes, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
+use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
+pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
+use crate::graphics3d::renderer3d::{index_slice_to_bytes, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
+pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
+pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
 use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightModel, ToonShade, TOON_MAXIMUM_BAND_STEPS};
 use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
@@ -184,17 +187,12 @@ pub const TOON_MAXIMUM_MATERIAL_TEXTURES: usize = 8;
 pub const TOON_ATTRIBUTE_LOCATIONS: [(&str, u32); 13] = ATTRIBUTE_LOCATIONS_3D;
 
 const MATERIAL_BLOCK_NAME: &str = "ToonDrawMaterial"; // 재질 블록. (몸 프로그램의 재질 값 열아홉을 std140 으로, 유니티 SRP Batcher 의 UnityPerMaterial 꼴)
-const MATERIAL_BLOCK_BINDING: u32 = 0;
-/// 재질 블록의 vec4 칸 수. (원본 MATERIAL_BLOCK_ROW_COUNT)
-/// - 블록을 늘릴 때는 셰이더 블록 끝(hairHighlightSettings 뒤)에 vec4 칸을 더하고 이 값을 그만큼 올린 뒤 write_material_block_values 에 그 칸을 쓴다.
-///   (std140 에서 vec4 는 채움이 없어 float 자리가 칸 x 4 그대로다, 빈 칸 47 과 75 는 다음 판을 위해 비워 둔다, 시험은 크기를 링크한 프로그램에서 읽는다)
-const MATERIAL_BLOCK_ROW_COUNT: usize = 19;
-pub(crate) const MATERIAL_BLOCK_FLOAT_COUNT: usize = MATERIAL_BLOCK_ROW_COUNT * 4;
 const OUTLINE_BLOCK_NAME: &str = "ToonDrawOutline"; // 바깥선 껍데기의 값 여섯. (vec4, vec3 + float, float 셋 = 12)
 const OUTLINE_BLOCK_BINDING: u32 = 1;
 const OUTLINE_BLOCK_FLOAT_COUNT: usize = 12;
-/// 블록 갈래마다 기억할 블록 수. (넘으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 buffer_sub_data 로 쓴다, 갈래를 통째 지우지 않는다)
-const MATERIAL_BLOCK_LIMIT: usize = 1024;
+/// 그리기 갈래마다 재질 블록에서 갈래를 켜는 float 자리. (원본 TOON_MATERIAL_BLOCK_FEATURE_INDICES, TOON_DRAW_FEATURE_LIST 차례, 셰이더의 TOON_USES_* 가 읽는 값, 품질 덜기가 지운 갈래는 0 으로 둔다)
+/// - 재질 블록의 칸 수는 Renderer3D 의 MATERIAL_BLOCK_ROW_COUNT 다. (블록을 늘릴 때는 그 값과 write_material_block_values 를 같이 고친다)
+const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 14] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[]];
 /// 묶음 자리마다 버텍스 어레이를 지어 둘 모형 수. (넘으면 그 자리의 것을 모두 지우고 다시)
 const BATCH_SLOT_MESH_LIMIT: usize = 8;
 /// draw_with_count 가 그릴 것. (바깥선 껍데기, 몸, 둘 다)
@@ -1835,23 +1833,6 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 }
 
 //==============================================================================
-/// 모형을 인스턴스 버퍼로 그릴 때의 월드 경계 구. (버퍼의 경계에 모형의 경계 구를 가장 큰 크기로 더한 것, 걸러도 빠지는 화소가 없다, 원본 readInstanceBufferSphere)
-///
-/// # 인자
-/// - `mesh`: ToonRenderer::create_mesh 의 결과.
-/// - `instance_buffer`: create_instance_buffer 의 결과.
-///
-/// # 돌려줌
-/// [x, y, z, 반지름]. 꼴에 행렬이 없어 경계를 모르면 None.
-//==============================================================================
-pub fn read_instance_buffer_sphere(mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer) -> Option<[f64; 4]> {
-	let bounds = instance_buffer.bounds.get()?;
-	let (center, bounding_radius) = mesh.get_bounding_sphere();
-	let mesh_reach = crate::base::trigonometry::hypot_list(&center) + bounding_radius;
-	Some([bounds.center[0], bounds.center[1], bounds.center[2], bounds.radius + bounds.scale * mesh_reach])
-}
-
-//==============================================================================
 /// 구가 절두체 안에 드는지. (extract_frustum_planes 의 면 여섯, 원본 isSphereInFrustum)
 ///
 /// # 인자
@@ -2300,6 +2281,8 @@ thread_local! {
 	/// - 맥 GL 드라이버는 버리기 문이 없는 몸(이른 깊이 시험)을 프로그램 꼴마다 조금씩 다르게 셈해, 묶음과 낱개, 기본 몸과 변형처럼 프로그램 꼴끼리 화면을 견주는 시험에서 몇 화소가 1 씩 다를 수 있다. 그 시험은 버리기 문을 둔 채 견준다.
 	pub(crate) static KEEP_ALPHA_TEST_BRANCH: Cell<bool> = const { Cell::new(false) };
 	pub(crate) static BUILT_FEATURE_VARIANTS: Cell<u32> = const { Cell::new(0) };
+	/// 시험이 품질 덜기가 지운 갈래를 끈 값으로 몸을 그린 횟수를 셀 때. (덜어 낸 변형을 짓는 동안 대신 그린 기본 몸과 넓힌 변형)
+	pub(crate) static MASKED_FALLBACK_DRAWS: Cell<u32> = const { Cell::new(0) };
 	/// 시험이 미리 짓기가 GPU 로 명령을 보낸(flush) 횟수를 셀 때.
 	pub(crate) static PREWARM_FLUSH_COUNT: Cell<u32> = const { Cell::new(0) };
 }
@@ -2312,42 +2295,6 @@ pub(crate) fn count_upload(kind: usize) {
 		list[kind] += 1;
 		counts.set(list);
 	});
-}
-
-//==============================================================================
-/// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)
-//==============================================================================
-struct UniformBlock {
-	buffer: GlBuffer,
-	bits: Vec<u32>,
-	hash: u32,
-	serial: u64,
-	is_used: bool,
-}
-
-//==============================================================================
-/// 블록 갈래. (원본 createBlockCache, 같은 꼴의 유니폼 블록을 값으로 하나씩 기억하는 칸)
-//==============================================================================
-struct BlockCache {
-	binding: u32,
-	/// 이번에 쓴 값. (read_uniform_block 이 해시로 찾는다)
-	values: Vec<f32>,
-	table: HashMap<u32, Vec<usize>>,
-	/// 지은 차례. (내보낼 것을 고르는 고리)
-	blocks: Vec<UniformBlock>,
-	hand: usize,
-	/// 묶었다고 아는 블록의 serial. (같으면 bind_buffer_base 를 건너뛴다)
-	bound_serial: u64,
-	next_serial: u64,
-}
-
-impl BlockCache {
-	//==============================================================================
-	/// 새로 만든다.
-	//==============================================================================
-	fn new(binding: u32, float_count: usize) -> BlockCache {
-		BlockCache { binding, values: vec![0.0; float_count], table: HashMap::new(), blocks: Vec::new(), hand: 0, bound_serial: 0, next_serial: 1 }
-	}
 }
 
 //==============================================================================
@@ -2450,184 +2397,6 @@ const FACE_FORWARD: [f64; 3] = [0.0, 0.0, 1.0];
 const FACE_RIGHT: [f64; 3] = [1.0, 0.0, 0.0];
 
 //==============================================================================
-/// draw_with_count 가 물체별 빛 목록에 쓸 경계. (원본 DRAW_BOUNDS_*, 부르는 쪽이 정하고 draw_with_count 가 읽자마자 모름으로 되돌린다)
-/// - 원본은 인스턴스 그리기와 묶음 그리기가 같은 칸(#instanceData)에 행렬을 담는다. 여기서는 칸이 둘(instance_data, batch_data)이라 갈래도 둘이다.
-//==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrawBounds {
-	/// 모름. (모든 점광을 돈다, 원본 DRAW_BOUNDS_UNKNOWN)
-	Unknown,
-	/// 모형의 경계 구를 모형 행렬로 옮긴 것. (원본 DRAW_BOUNDS_MODEL)
-	Model,
-	/// 인스턴스 올리기 칸(instance_data)의 앞 instance_count 개 행렬마다 모형의 경계 구. (draw_mesh_instanced, 원본 DRAW_BOUNDS_INSTANCE_DATA)
-	InstanceData,
-	/// 묶음 칸(batch_data)의 앞 instance_count 개 행렬마다 모형의 경계 구. (draw_mesh_batch, 원본 DRAW_BOUNDS_INSTANCE_DATA)
-	BatchData,
-	/// 영구 인스턴스 버퍼 전체의 경계 구. (read_instance_buffer_sphere, 꼴에 행렬이 없으면 모름, 원본 DRAW_BOUNDS_INSTANCE_BUFFER)
-	InstanceBuffer,
-}
-/// 물체별 빛 목록이 빛을 거를 때 반지름과 경계 구 반지름의 합에 곱할 여유. (float32 로 셈한 화소 자리의 오차를 덮는다, 원본 POINT_LIGHT_CULL_SCALE)
-const POINT_LIGHT_CULL_SCALE: f64 = 1.001;
-/// 더할 여유. (월드 단위, 원본 POINT_LIGHT_CULL_MARGIN)
-const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
-
-//==============================================================================
-/// 모형 좌표의 경계 구를 아핀 행렬로 옮기기. (원본 writeTransformedSphere, 가운데는 행렬로, 반지름은 가장 큰 크기를 곱한다, is_visible 과 같은 셈)
-///
-/// # 인자
-/// - `center`: 모형 좌표의 가운데.
-/// - `radius`: 모형 좌표의 반지름.
-/// - `elements`: 행렬의 수를 담은 배열. (열 우선 16 개, 맨 아래 줄은 읽지 않는다)
-///
-/// # 돌려줌
-/// [x, y, z, 반지름].
-//==============================================================================
-fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
-	let element = |index: usize| elements[index] as f64;
-	[
-		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
-		element(1) * center[0] + element(5) * center[1] + element(9) * center[2] + element(13),
-		element(2) * center[0] + element(6) * center[1] + element(10) * center[2] + element(14),
-		radius * read_maximum_scale_of(elements),
-	]
-}
-
-//==============================================================================
-/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightSet, #cullLightVersion, #cullLightBits, #cullLightValues)
-//==============================================================================
-struct PointLightCullCache {
-	/// 점광 자리를 담은 빛 묶음 번호와 판 번호.
-	light_set_key: (u32, u64),
-	/// 반지름이 있어 거를 수 있는 점광의 비트.
-	cullable_bits: u32,
-	/// 점광마다 [x, y, z, 반지름]. (반지름이 있는 빛만 채운다, 자리는 origin 에서 잰 것)
-	values: [f64; TOON_MAXIMUM_POINT_LIGHTS * 4],
-	/// 점광 자리를 잰 렌더 원점. (원본 #cullLightOrigin)
-	origin: [f64; 3],
-}
-
-impl PointLightCullCache {
-	//==============================================================================
-	/// 반지름이 있어 거를 수 있는 점광의 비트. (빛 묶음이나 그 판이 바뀌었으면 점광 자리를 다시 담는다)
-	//==============================================================================
-	fn read_cullable_bits(&mut self, light_set: &ToonLightSet, render_origin: [f64; 3]) -> u32 {
-		let light_set_key = (light_set.get_id(), light_set.get_version());
-		if self.light_set_key != light_set_key || self.origin != render_origin {
-			self.origin = render_origin;
-			let mut bits = 0;
-			let light_environment = light_set.get_light_environment();
-			for (light_index, point_light) in light_environment.get_point_lights().iter().take(light_environment.get_point_light_count()).enumerate() {
-				if point_light.range > 0.0 {
-					bits |= 1 << light_index;
-					self.values[light_index * 4] = point_light.position[0] - render_origin[0];
-					self.values[light_index * 4 + 1] = point_light.position[1] - render_origin[1];
-					self.values[light_index * 4 + 2] = point_light.position[2] - render_origin[2];
-					self.values[light_index * 4 + 3] = point_light.range;
-				}
-			}
-			self.light_set_key = light_set_key;
-			self.cullable_bits = bits;
-		}
-		self.cullable_bits
-	}
-
-	//==============================================================================
-	/// 경계 구 하나에 반지름이 닿지 않는 점광의 비트. (원본 readSphereCulledMask, candidate_mask 가운데에서만 본다)
-	///
-	/// # 인자
-	/// - `sphere`: [x, y, z, 반지름].
-	/// - `candidate_mask`: 아직 걸러질 수 있는 비트.
-	///
-	/// # 돌려줌
-	/// candidate_mask 가운데 이 구에 닿지 않는 비트.
-	//==============================================================================
-	fn read_sphere_culled_mask(&self, sphere: &[f64; 4], candidate_mask: u32) -> u32 {
-		let mut culled_mask = 0;
-		for light_index in 0..TOON_MAXIMUM_POINT_LIGHTS {
-			let bit = 1 << light_index;
-			if candidate_mask & bit == 0 || self.cullable_bits & bit == 0 {
-				continue;
-			}
-			let offset = light_index * 4;
-			let reach = (self.values[offset + 3] + sphere[3]) * POINT_LIGHT_CULL_SCALE + POINT_LIGHT_CULL_MARGIN;
-			let delta_x = self.values[offset] - sphere[0];
-			let delta_y = self.values[offset + 1] - sphere[1];
-			let delta_z = self.values[offset + 2] - sphere[2];
-			if delta_x * delta_x + delta_y * delta_y + delta_z * delta_z >= reach * reach {
-				culled_mask |= bit;
-			}
-		}
-		culled_mask
-	}
-}
-
-//==============================================================================
-/// 물체별 빛 목록. (원본 readPointLightCulledMask, 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트, 몸 셰이더가 그 빛을 통째로 건너뛴다)
-/// - 정석: 유니티 URP 포워드가 물체(렌더러)의 경계마다 닿는 추가 빛의 번호 목록(unity_LightData, unity_LightIndices)을 넘기고 셰이더가 그 빛만 도는 것,
-///   언리얼 포워드 셰이딩이 빛을 미리 걸러 닿는 빛만 셈하는 것과 같다. 여기서는 점광 여덟을 비트 하나로 넘긴다.
-/// - 화면은 그대로다. 반지름이 있는 빛(range > 0)만 거르고, 경계 구의 모든 자리가 반지름 밖일 때만 거른다(여유 POINT_LIGHT_CULL_SCALE, POINT_LIGHT_CULL_MARGIN).
-///   그 빛은 셰이더의 반지름 밖 건너뛰기(거리 >= 반지름)에 모든 화소가 걸려 기여가 0 이던 빛이다.
-/// - 경계는 화면 거르기(is_visible, is_sphere_in_frustum)와 같은 것을 쓴다. 경계를 모르면(그림 꼴에 행렬이 없는 인스턴스 버퍼, 정점 조각으로 자리를 옮기는 머티리얼, is_culled 가 false) 거르지 않는다.
-///
-/// # 인자
-/// - `cache`: 점광 자리.
-/// - `light_set`: 이 그리기의 빛 묶음.
-/// - `draw_bounds`: 경계의 갈래.
-/// - `mesh`: create_mesh 의 결과.
-/// - `model_matrix`: 모형 행렬.
-/// - `instance_count`: 인스턴스 수.
-/// - `instance_buffer`: create_instance_buffer 의 결과.
-/// - `options`: 그리기 꼴.
-/// - `instance_data`: 인스턴스마다의 행렬을 담은 칸. (DrawBounds::InstanceData 와 DrawBounds::BatchData 에서 읽는다, TOON_INSTANCE_FLOAT_COUNT 개씩)
-/// - `render_origin`: 지금 패스의 렌더 원점. (점광 자리를 이 원점에서 잰다, 카메라 상대가 아니면 원점)
-/// - `instance_buffer_shift`: 영구 인스턴스 버퍼 그리기의 월드 옮김. (경계 구에 더한다, None 이면 없음)
-///
-/// # 돌려줌
-/// 거른 점광의 비트. (비트 i 가 켜지면 i 번 점광을 건너뛴다, 0 이면 모두 돈다)
-//==============================================================================
-#[allow(clippy::too_many_arguments)]
-fn read_point_light_culled_mask(cache: &mut PointLightCullCache, light_set: &ToonLightSet, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, options: &ToonDrawOptions, instance_data: &[f32], render_origin: [f64; 3], instance_buffer_shift: Option<[f64; 3]>) -> u32 {
-	if draw_bounds == DrawBounds::Unknown || !options.is_culled {
-		return 0;
-	}
-	let cullable_bits = cache.read_cullable_bits(light_set, render_origin);
-	if cullable_bits == 0 {
-		return 0;
-	}
-	if options.material.is_some_and(|material| !material.get_vertex_chunk().is_empty()) {
-		return 0;
-	}
-	match draw_bounds {
-		DrawBounds::InstanceBuffer => {
-			let Some(mut sphere) = instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) else {
-				return 0;
-			};
-			if let Some(shift) = instance_buffer_shift {
-				sphere[0] += shift[0];
-				sphere[1] += shift[1];
-				sphere[2] += shift[2];
-			}
-			cache.read_sphere_culled_mask(&sphere, cullable_bits)
-		}
-		DrawBounds::Model => {
-			cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements), cullable_bits)
-		}
-		_ => {
-			// 인스턴스마다 경계 구를 따로 견준다. (모든 인스턴스에서 반지름 밖인 빛만 남긴다, 합친 구 하나보다 덜 놓친다)
-			let mut culled_mask = cullable_bits;
-			for index in 0..instance_count.max(0) as usize {
-				if culled_mask == 0 {
-					break;
-				}
-				let offset = index * TOON_INSTANCE_FLOAT_COUNT;
-				culled_mask = cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[offset..offset + 16]), culled_mask);
-			}
-			culled_mask
-		}
-	}
-}
-
-//==============================================================================
 /// 단위 벡터. (원본 writeUnitVector, 길이로 나누고 길이가 0 이면 기본 방향)
 //==============================================================================
 fn read_unit_vector(vector: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
@@ -2668,6 +2437,43 @@ pub(crate) fn read_active_morph_weights<'w>(mesh: &'w ToonMesh, morph_weights: O
 //==============================================================================
 fn is_hair_highlight_given(options: &ToonDrawOptions) -> bool {
 	options.hair_highlight_strength > 0.0 || options.hair_highlight_secondary_strength > 0.0
+}
+
+//==============================================================================
+/// 빛 낱말의 점광 갈래를 장면 빛 올리기에서 뺄 갈래로. (원본 readRemovedPointParts, Renderer3D::upload_light_environment_uniforms 의 LIGHT_UPLOAD_NO_POINT_*)
+//==============================================================================
+fn read_removed_point_parts(light_feature_mask: u32) -> u32 {
+	let mut parts = 0;
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_LIGHTS != 0 {
+		parts |= LIGHT_UPLOAD_NO_POINT_LIGHTS;
+	}
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_SPOT != 0 {
+		parts |= LIGHT_UPLOAD_NO_POINT_SPOT;
+	}
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_DECAY != 0 {
+		parts |= LIGHT_UPLOAD_NO_POINT_DECAY;
+	}
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_RANGE != 0 {
+		parts |= LIGHT_UPLOAD_NO_POINT_RANGE;
+	}
+	parts
+}
+
+//==============================================================================
+/// 품질 덜기가 지운 그리기 갈래를 끈 재질 블록 값 쓰기. (원본 readMaskedMaterialBlock, 그 갈래를 아직 가진 몸 프로그램으로 그릴 때, 덜어 낸 변형과 같은 화면)
+/// - 갈래를 켜는 값(TOON_MATERIAL_BLOCK_FEATURE_INDICES, 셰이더의 TOON_USES_* 가 읽는 값)만 0 으로 둔다. 셰이더는 그 갈래를 지운 변형과 같은 셈을 한다.
+/// - removed_feature_mask 가 0 이면 write_material_block_values 와 같다.
+//==============================================================================
+fn write_masked_material_block_values(values: &mut [f32], options: &ToonDrawOptions, removed_feature_mask: u32) {
+	write_material_block_values(values, options);
+	for (feature_index, index_list) in TOON_MATERIAL_BLOCK_FEATURE_INDICES.iter().enumerate() {
+		if removed_feature_mask & (1 << feature_index) == 0 {
+			continue;
+		}
+		for &index in index_list.iter() {
+			values[index] = 0.0;
+		}
+	}
 }
 
 //==============================================================================
@@ -2728,16 +2534,22 @@ struct ToonProgramEntry {
 	light_version: Cell<u64>,
 	/// 점광 자리를 올린 렌더 원점. (원본 entry.lightOrigin)
 	light_origin: Cell<[f64; 3]>,
+	/// 빛을 올릴 때 끈 빛 갈래. (원본 entry.lightRemovedMask, upload_light_uniforms)
+	light_removed_mask: Cell<u32>,
 	/// 해 그림자를 날 깊이로 읽는 몸인지. (빛 낱말의 shadowCompare 를 끈 PCSS 변형, 원본 entry.isShadowDepthRead, 그릴 때 비교를 끈 샘플러 객체를 묶는다)
 	is_shadow_depth_read: bool,
+	/// 이 몸이 지닌 그리기 갈래. (원본 entry.featureMask, 기능 갈래 몸은 그 열쇠의 그리기 낱말, 모든 갈래를 켠 기본 몸은 TOON_DRAW_FEATURE_ALL, 품질 덜기가 지운 갈래를 끌지 가른다)
+	feature_mask: u32,
+	/// 이 몸이 지닌 빛 갈래. (원본 entry.lightFeatureMask, 기본 몸은 TOON_LIGHT_FEATURE_ALL)
+	light_feature_mask: u32,
 }
 
 impl ToonProgramEntry {
 	//==============================================================================
-	/// 프로그램 칸 짓기. (올린 프레임 번호와 빛 묶음은 비운 채로)
+	/// 프로그램 칸 짓기. (올린 프레임 번호와 빛 묶음은 비운 채로, 모든 갈래를 지닌 몸으로)
 	//==============================================================================
 	fn new(program: ShaderProgram) -> ToonProgramEntry {
-		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), is_shadow_depth_read: false }
+		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), light_removed_mask: Cell::new(0), is_shadow_depth_read: false, feature_mask: TOON_DRAW_FEATURE_ALL, light_feature_mask: TOON_LIGHT_FEATURE_ALL }
 	}
 }
 
@@ -3021,8 +2833,7 @@ pub struct ToonRenderer {
 	/// 셰이더 시간 애니메이션이 읽는 프레임 시각. (초, 원본 #frameTime, set_frame_time)
 	frame_time: f64,
 	shadow_input: Option<ToonShadowInput>,
-	/// 재질 블록(ToonDrawMaterial)과 바깥선 블록(ToonDrawOutline)의 갈래. (값이 같은 블록은 하나)
-	material_blocks: RefCell<BlockCache>,
+	/// 바깥선 블록(ToonDrawOutline)의 갈래. (값이 같은 블록은 하나, 재질 블록(ToonDrawMaterial)의 갈래는 Renderer3D 가 든다)
 	outline_blocks: RefCell<BlockCache>,
 	/// 자동 인스턴싱 묶음 자리. (색 패스와 그림자 패스가 따로 센다)
 	batch_slots: RefCell<Vec<BatchSlot>>,
@@ -3082,8 +2893,6 @@ pub struct ToonRenderer {
 	feature_light_cache: Cell<(u32, u64, u32)>,
 	/// 다음 draw_with_count 가 물체별 빛 목록에 쓸 경계. (원본 #drawBoundsKind, 부르는 쪽이 정하고 draw_with_count 가 읽자마자 모름으로 되돌린다)
 	draw_bounds: DrawBounds,
-	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightSet, #cullLightVersion, #cullLightBits, #cullLightValues)
-	point_light_cull: PointLightCullCache,
 	/// 영구 인스턴스 버퍼 그리기의 월드 옮김. (draw_mesh_instance_buffer 가 정하고 draw_with_count 가 읽는다, None 이면 없음)
 	instance_buffer_shift: Option<[f64; 3]>,
 	/// instanceOrigin 유니폼에 0 아닌 값을 쓴 적이 있는지. (쓴 뒤로는 다른 인스턴스 그리기에서 0 으로 되돌린다)
@@ -3185,15 +2994,6 @@ fn read_outline_light_color(sun_color: [f64; 3]) -> [f64; 3] {
 	else {
 		[sun_color[0] / intensity, sun_color[1] / intensity, sun_color[2] / intensity]
 	}
-}
-
-//==============================================================================
-/// 스포트라이트 원뿔의 각 감쇠 배와 덧셈. (glTF KHR_lights_punctual, 각 감쇠는 clamp(cos 각 x 배 + 덧셈, 0, 1) 의 제곱)
-//==============================================================================
-fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
-	let outer_cosine = outer_cone_angle.cos();
-	let cone_scale = 1.0 / (inner_cone_angle.min(outer_cone_angle).cos() - outer_cosine).max(0.001);
-	(cone_scale, -outer_cosine * cone_scale)
 }
 
 //==============================================================================
@@ -3338,7 +3138,6 @@ impl ToonRenderer {
 			is_hdr_output: false,
 			frame_time: 0.0,
 			shadow_input: None,
-			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
 			outline_blocks: RefCell::new(BlockCache::new(OUTLINE_BLOCK_BINDING, OUTLINE_BLOCK_FLOAT_COUNT)),
 			batch_slots: RefCell::new(Vec::new()),
 			shadow_batch_slots: RefCell::new(Vec::new()),
@@ -3370,7 +3169,6 @@ impl ToonRenderer {
 			shader: read_toon_shader(),
 			feature_light_cache: Cell::new((0, u64::MAX, 0)),
 			draw_bounds: DrawBounds::Unknown,
-			point_light_cull: PointLightCullCache { light_set_key: (0, u64::MAX), cullable_bits: 0, values: [0.0; TOON_MAXIMUM_POINT_LIGHTS * 4], origin: [0.0; 3] },
 			instance_buffer_shift: None,
 			is_instance_origin_written: Cell::new(false),
 		})
@@ -3872,6 +3670,8 @@ impl ToonRenderer {
 		let entry = match started.and_then(|program| ToonRenderer::finish_solid_entry(gl, program, key.2)) {
 			Ok(mut entry) => {
 				entry.is_shadow_depth_read = key.4 & TOON_LIGHT_FEATURE_SHADOW_COMPARE == 0;
+				entry.feature_mask = key.3;
+				entry.light_feature_mask = key.4;
 				Some(entry)
 			}
 			Err(error) => {
@@ -4005,9 +3805,10 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 처음 보는 몸 변형을 맡기고 기본 몸으로 그릴지 정하기. (원본 setAsyncProgramBuild, 기본 true, 병렬 컴파일 확장이 없으면 이 값과 상관없이 그 자리에서 짓는다)
+	/// - 품질 덜기(set_feature_quality_mask)를 건 동안 기본 몸으로 그리는 그리기는 덜어 낸 갈래의 값을 꺼 올린다. (짓는 동안의 화면이 덜어 낸 변형의 화면과 같다)
 	///
 	/// # 인자
-	/// - `is_async`: true 면 장면 중간에 처음 보는 몸 변형을 그 자리에서 짓지 않고, 다 지어질 때까지 전부 켠 기본 몸(같은 화면)으로 그린다. false 면 그 자리에서 짓고 기다린다.
+	/// - `is_async`: true 면 장면 중간에 처음 보는 몸 변형을 그 자리에서 짓지 않고, 다 지어질 때까지 전부 켠 기본 몸(같은 화면, 품질 덜기가 지운 갈래는 끈 값으로)으로 그린다. false 면 그 자리에서 짓고 기다린다.
 	///
 	/// # 예제
 	/// ```rust,no_run
@@ -4627,7 +4428,7 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 렌더러 지우기. (모든 프로그램과 빈 텍스처, 프레임 블록 버퍼는 Renderer3D 가, 모형과 인스턴스 버퍼와 텍스처는 따로)
+	/// 렌더러 지우기. (모든 프로그램과 빈 텍스처, 프레임 블록과 재질 블록 버퍼는 Renderer3D 가, 모형과 인스턴스 버퍼와 텍스처는 따로)
 	///
 	/// # 인자
 	/// - `gl`: 렌더러를 지은 GL 컨텍스트.
@@ -4641,16 +4442,7 @@ impl ToonRenderer {
 		}
 		self.program_cache.destroy(gl);
 		self.uniform_slot_table.borrow_mut().clear();
-		for block_cache in [&self.material_blocks, &self.outline_blocks] {
-			let mut block_cache = block_cache.borrow_mut();
-			for block in block_cache.blocks.drain(..) {
-				unsafe {
-					crate::core::glstatecache::delete_buffer(gl, block.buffer);
-				}
-			}
-			block_cache.table.clear();
-			block_cache.bound_serial = 0;
-		}
+		clear_block_cache(gl, &mut self.outline_blocks.borrow_mut()); // 재질 블록은 Renderer3D 가 지운다.
 		for slot_list in [&self.batch_slots, &self.shadow_batch_slots] {
 			for slot in slot_list.borrow_mut().drain(..) {
 				ToonRenderer::delete_batch_slot(gl, slot);
@@ -5133,26 +4925,26 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 몸 프로그램의 빛 묶음 올리기. (같은 묶음, 같은 판이면 건너뛴다, 장면 빛과 툰 빛 반응을 꺼내 읽는다)
+	/// 몸 프로그램의 빛 묶음 올리기. (원본 uploadLightUniforms, 같은 묶음, 같은 판, 같은 렌더 원점, 같은 덜기면 건너뛴다)
+	/// - 장면 빛(해, 바탕빛, 채움 빛, 점광)은 Renderer3D::upload_light_environment_uniforms 가, 툰 빛 반응(림, 하이라이트, 그늘 램프, 빛 색 쓰기, 세기 막기)은 여기서 올린다.
+	/// - removed_light_mask 는 품질 덜기가 지웠는데 이 프로그램이 아직 가진 빛 갈래다. 그 갈래는 셰이더가 쓰지 않게 하는 값(림과 음영 림 세기 0, 하이라이트 세기 0, 램프 텍스처 끔,
+	///   음영 단 0, 세기 막기 끔, 점광 갈래는 LIGHT_UPLOAD_NO_POINT_*)으로 올려 그 갈래를 지운 변형과 같은 화면이 된다.
 	//==============================================================================
-	fn upload_light_uniforms(gl: &crate::GlContext, entry: &ToonProgramEntry, light_set: &ToonLightSet, render_origin: [f64; 3]) {
-		if entry.light_set_id.get() == light_set.get_id() && entry.light_version.get() == light_set.get_version() && entry.light_origin.get() == render_origin {
+	fn upload_light_uniforms(&self, gl: &crate::GlContext, entry: &ToonProgramEntry, light_set: &ToonLightSet, removed_light_mask: u32) {
+		let render_origin = self.renderer.render_origin;
+		if entry.light_set_id.get() == light_set.get_id() && entry.light_version.get() == light_set.get_version() && entry.light_origin.get() == render_origin && entry.light_removed_mask.get() == removed_light_mask {
 			return;
 		}
 		entry.light_set_id.set(light_set.get_id());
 		entry.light_version.set(light_set.get_version());
 		entry.light_origin.set(render_origin);
+		entry.light_removed_mask.set(removed_light_mask);
 		let program = &entry.program;
-		let light_environment = light_set.get_light_environment();
 		let light_response = light_set.get_light_response();
-		let sun_direction = light_environment.get_sun_direction();
-		let sun_color = light_environment.get_sun_color();
-		let sky_color = light_environment.get_sky_color();
-		let ground_color = light_environment.get_ground_color();
-		let (fill_direction, fill_color) = light_environment.get_fill_light();
 		let rim_light = light_response.get_rim_light();
 		let specular = light_response.get_specular();
 		let shade_ramp = light_response.get_shade_ramp();
+		let is_removed = |bit: u32| removed_light_mask & bit != 0;
 		let mut shade_position_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS];
 		let mut shade_feather_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS];
 		let mut shade_color_values = [0.0f32; TOON_MAXIMUM_BAND_STEPS * 3];
@@ -5162,53 +4954,26 @@ impl ToonRenderer {
 			shade_feather_values[stop_index] = (shade_ramp.feathers[stop_index]) as f32;
 			shade_color_values[stop_index * 3..stop_index * 3 + 3].copy_from_slice(&shade_ramp.colors[stop_index].map(|value| value as f32));
 		}
-		let point_light_count = light_environment.get_point_light_count();
-		let mut position_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 4];
-		let mut color_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 3];
-		let mut shape_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 3];
-		let mut spot_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 4];
-		let mut cone_values = [0.0f32; TOON_MAXIMUM_POINT_LIGHTS * 2];
-		for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
-			position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, point_light.range as f32]);
-			color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
-			shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[point_light.decay as f32, point_light.range_exponent as f32, point_light.wrap as f32]);
-			if let Some(direction) = point_light.direction {
-				let (cone_scale, cone_offset) = read_spot_cone(point_light.inner_cone_angle, point_light.outer_cone_angle);
-				spot_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(direction[0]) as f32, (direction[1]) as f32, (direction[2]) as f32, 1.0]);
-				cone_values[light_index * 2..light_index * 2 + 2].copy_from_slice(&[cone_scale as f32, cone_offset as f32]);
-			}
-		}
+		self.renderer.upload_light_environment_uniforms(gl, program, light_set.get_light_environment(), read_removed_point_parts(removed_light_mask));
 		unsafe {
-			gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
-			gl.uniform_4_f64(program.get_uniform_location(gl, "rimLight").as_ref(), rim_light.color[0], rim_light.color[1], rim_light.color[2], rim_light.power);
+			gl.uniform_4_f64(program.get_uniform_location(gl, "rimLight").as_ref(), rim_light.color[0], rim_light.color[1], rim_light.color[2], if is_removed(TOON_LIGHT_FEATURE_RIM) { 0.0 } else { rim_light.power });
 			gl.uniform_2_f64(program.get_uniform_location(gl, "rimShape").as_ref(), rim_light.feather, rim_light.light_mask);
 			let shade_rim_light = light_response.get_shade_rim_light();
-			gl.uniform_4_f64(program.get_uniform_location(gl, "shadeRimLight").as_ref(), shade_rim_light.color[0], shade_rim_light.color[1], shade_rim_light.color[2], shade_rim_light.power);
+			gl.uniform_4_f64(program.get_uniform_location(gl, "shadeRimLight").as_ref(), shade_rim_light.color[0], shade_rim_light.color[1], shade_rim_light.color[2], if is_removed(TOON_LIGHT_FEATURE_SHADE_RIM) { 0.0 } else { shade_rim_light.power });
 			let light_color_usage = light_response.get_light_color_usage();
 			let read_usage = |is_used: bool| if is_used { 1.0 } else { 0.0 };
 			gl.uniform_4_f64(program.get_uniform_location(gl, "lightColorUsage").as_ref(), read_usage(light_color_usage.base), read_usage(light_color_usage.shade), read_usage(light_color_usage.highlight), read_usage(light_color_usage.rim));
 			gl.uniform_3_f64(program.get_uniform_location(gl, "lightColorUsageExtra").as_ref(), read_usage(light_color_usage.shade_rim), read_usage(light_color_usage.matcap), read_usage(light_color_usage.angel_ring));
-			gl.uniform_3_f64(program.get_uniform_location(gl, "specularLight").as_ref(), specular.strength, specular.exponent, specular.feather);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "specularLight").as_ref(), if is_removed(TOON_LIGHT_FEATURE_SPECULAR) { 0.0 } else { specular.strength }, specular.exponent, specular.feather);
 			gl.uniform_3_f64(program.get_uniform_location(gl, "specularColor").as_ref(), specular.color[0], specular.color[1], specular.color[2]);
 			gl.uniform_1_f64(program.get_uniform_location(gl, "energyNormalized").as_ref(), if light_response.get_light_model().is_energy_normalized { 1.0 } else { 0.0 });
-			gl.uniform_1_f64(program.get_uniform_location(gl, "lightIntensityLimit").as_ref(), if light_response.is_light_intensity_limited() { 1.0 } else { 0.0 });
-			gl.uniform_1_i32(program.get_uniform_location(gl, "shadeStopCount").as_ref(), shade_stop_count as i32);
+			gl.uniform_1_f64(program.get_uniform_location(gl, "lightIntensityLimit").as_ref(), if light_response.is_light_intensity_limited() && !is_removed(TOON_LIGHT_FEATURE_INTENSITY_LIMIT) { 1.0 } else { 0.0 });
+			gl.uniform_1_i32(program.get_uniform_location(gl, "shadeStopCount").as_ref(), if is_removed(TOON_LIGHT_FEATURE_SHADE_STOPS) { 0 } else { shade_stop_count as i32 });
 			gl.uniform_1_f32_slice(program.get_uniform_location(gl, "shadeStopPositions").as_ref(), &shade_position_values);
 			gl.uniform_1_f32_slice(program.get_uniform_location(gl, "shadeStopFeathers").as_ref(), &shade_feather_values);
 			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "shadeStopColors").as_ref(), &shade_color_values);
 			gl.uniform_1_f64(program.get_uniform_location(gl, "shadeHalfLambert").as_ref(), if shade_ramp.is_half_lambert { 1.0 } else { 0.0 });
-			gl.uniform_1_f64(program.get_uniform_location(gl, "rampTextureEnabled").as_ref(), if light_response.get_ramp_texture().is_some() { 1.0 } else { 0.0 });
-			gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), point_light_count as i32);
-			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
-			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
-			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightShapes").as_ref(), &shape_values);
-			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightSpots").as_ref(), &spot_values);
-			gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
+			gl.uniform_1_f64(program.get_uniform_location(gl, "rampTextureEnabled").as_ref(), if light_response.get_ramp_texture().is_some() && !is_removed(TOON_LIGHT_FEATURE_RAMP_TEXTURE) { 1.0 } else { 0.0 });
 		}
 	}
 
@@ -5353,7 +5118,6 @@ impl ToonRenderer {
 	fn forget_all_uniform_values(&self) {
 		self.uniform_serial.set(self.uniform_serial.get() + 1);
 		self.renderer.forget_all_uniform_values();
-		self.material_blocks.borrow_mut().bound_serial = 0;
 		self.outline_blocks.borrow_mut().bound_serial = 0;
 	}
 
@@ -5440,107 +5204,8 @@ impl ToonRenderer {
 	/// 블록 번호. (지을 때마다 새로 주고 0 은 없음, 한도에서 내보낸 자리에 새 값이 와도 다른 번호)
 	//==============================================================================
 	pub(crate) fn read_material_block(&self, gl: &crate::GlContext, options: &ToonDrawOptions) -> u64 {
-		let mut block_cache = self.material_blocks.borrow_mut();
-		write_material_block_values(&mut block_cache.values, options);
-		let block_index = self.read_uniform_block(gl, &mut block_cache);
-		block_cache.blocks[block_index].serial
-	}
-
-	//==============================================================================
-	/// 값이 같은 블록 찾기. (원본 readUniformBlock, 없으면 지어 올린다, MATERIAL_BLOCK_LIMIT 에 닿으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 쓴다)
-	/// - 내보낼 블록은 시계 꼴(second chance)로 고른다. 지은 차례의 고리를 돌며 쓴 표시(bind_block)가 있으면 지우고 넘어가고, 없으면 그것을 내보낸다.
-	///
-	/// # 돌려줌
-	/// block_cache.blocks 의 자리.
-	//==============================================================================
-	fn read_uniform_block(&self, gl: &crate::GlContext, block_cache: &mut BlockCache) -> usize {
-		let value_count = block_cache.values.len();
-		let mut bits_storage = [0u32; MATERIAL_BLOCK_FLOAT_COUNT];
-		for (bit, value) in bits_storage[..value_count].iter_mut().zip(block_cache.values.iter()) {
-			*bit = value.to_bits();
-		}
-		let bits = &bits_storage[..value_count];
-		let hash = read_block_hash(bits);
-		if let Some(index_list) = block_cache.table.get(&hash) {
-			for &block_index in index_list {
-				if block_cache.blocks[block_index].bits == bits {
-					return block_index;
-				}
-			}
-		}
-		let serial = block_cache.next_serial;
-		block_cache.next_serial += 1;
-		let block_index;
-		if block_cache.blocks.len() >= MATERIAL_BLOCK_LIMIT {
-			let mut hand = block_cache.hand;
-			loop {
-				if block_cache.blocks[hand].is_used {
-					block_cache.blocks[hand].is_used = false;
-					hand = (hand + 1) % block_cache.blocks.len();
-					continue;
-				}
-				break;
-			}
-			let victim_hash = block_cache.blocks[hand].hash;
-			if let Some(index_list) = block_cache.table.get_mut(&victim_hash) {
-				index_list.retain(|&index| index != hand);
-				if index_list.is_empty() {
-					block_cache.table.remove(&victim_hash);
-				}
-			}
-			if block_cache.bound_serial == block_cache.blocks[hand].serial {
-				block_cache.bound_serial = 0;
-			}
-			let buffer = block_cache.blocks[hand].buffer;
-			#[cfg(test)]
-			count_upload(1);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-				gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, float_slice_to_bytes(&block_cache.values));
-				crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-			}
-			block_cache.blocks[hand] = UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true };
-			block_cache.hand = (hand + 1) % block_cache.blocks.len();
-			block_index = hand;
-		}
-		else {
-			let buffer = match unsafe { crate::core::glstatecache::create_buffer(gl) } {
-				Ok(buffer) => {
-					buffer
-				}
-				Err(_) => {
-					// 버퍼를 지을 수 없으면 마지막 블록을 그대로 쓴다. (그릴 수는 있다)
-					return block_cache.blocks.len().saturating_sub(1);
-				}
-			};
-			#[cfg(test)]
-			count_upload(1);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-				gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, float_slice_to_bytes(&block_cache.values), glow::STATIC_DRAW);
-				crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-			}
-			block_cache.blocks.push(UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true });
-			block_index = block_cache.blocks.len() - 1;
-		}
-		block_cache.table.entry(hash).or_default().push(block_index);
-		block_index
-	}
-
-	//==============================================================================
-	/// 블록 묶기. (원본 bindBlock, 그 바인딩 자리에 이미 묶였으면 건너뛴다)
-	//==============================================================================
-	fn bind_block(&self, gl: &crate::GlContext, block_cache: &mut BlockCache, block_index: usize) {
-		let block = &mut block_cache.blocks[block_index];
-		block.is_used = true; // 내보낼 블록 고르기의 쓴 표시. (read_uniform_block)
-		if block.serial != block_cache.bound_serial {
-			#[cfg(test)]
-			count_upload(2);
-			unsafe {
-				gl.bind_buffer_base(glow::UNIFORM_BUFFER, block_cache.binding, Some(block.buffer));
-			}
-			block_cache.bound_serial = block.serial;
-		}
+		let block_index = self.renderer.read_material_block_index(gl, |values| write_material_block_values(values, options));
+		self.renderer.read_material_block_serial(block_index)
 	}
 
 	//==============================================================================
@@ -5820,11 +5485,8 @@ impl ToonRenderer {
 			}
 			if is_alpha_tested_shadow && matches!(self.depth_alpha_test_table.get(&key), Some(Some(_))) {
 				// 재질 블록과 바탕 텍스처. (몸과 같은 블록, 같은 유닛)
-				let mut material_blocks = self.material_blocks.borrow_mut();
-				write_material_block_values(&mut material_blocks.values, &options);
-				let block_index = self.read_uniform_block(gl, &mut material_blocks);
-				self.bind_block(gl, &mut material_blocks, block_index);
-				drop(material_blocks);
+				let block_index = self.renderer.read_material_block_index(gl, |values| write_material_block_values(values, &options));
+				self.renderer.bind_material_block(gl, block_index);
 				self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
 			}
 			if let Some(on_before_draw) = options.on_before_draw {
@@ -5880,8 +5542,8 @@ impl ToonRenderer {
 				for (value, source) in outline_blocks.values.iter_mut().zip(outline_values.iter()) {
 					*value = *source as f32;
 				}
-				let block_index = self.read_uniform_block(gl, &mut outline_blocks);
-				self.bind_block(gl, &mut outline_blocks, block_index);
+				let block_index = read_uniform_block(gl, &mut outline_blocks);
+				bind_block(gl, &mut outline_blocks, block_index);
 			}
 			if let Some(on_before_draw) = options.on_before_draw {
 				on_before_draw(outline_program, gl, ToonProgramKind::Outline);
@@ -5908,7 +5570,7 @@ impl ToonRenderer {
 		let point_light_culled_mask = {
 			let batch_data = self.batch_data.borrow();
 			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
-			read_point_light_culled_mask(&mut self.point_light_cull, options.light_set.unwrap_or(&self.light_set), draw_bounds, mesh, model_matrix, instance_count, instance_buffer, &options, instance_data, self.renderer.render_origin, self.instance_buffer_shift)
+			self.renderer.read_point_light_culled_mask(options.light_set.unwrap_or(&self.light_set).get_light_environment(), draw_bounds, mesh, model_matrix, instance_count, instance_buffer, options.material.map(|material| material.get_material_base()), options.is_culled, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift)
 		};
 		if point_light_culled_mask != 0 {
 			self.renderer.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
@@ -5966,7 +5628,12 @@ impl ToonRenderer {
 		solid_program.use_program(gl);
 		self.upload_frame_block(gl);
 		let light_set = options.light_set.unwrap_or(&self.light_set);
-		ToonRenderer::upload_light_uniforms(gl, solid_entry, light_set, self.renderer.render_origin);
+		// 품질 덜기가 지웠는데 이 몸이 아직 가진 갈래. (덜어 낸 변형을 짓는 동안 대신 그리는 기본 몸과 넓힌 변형, 그 갈래는 끈 값으로 올려 덜어 낸 변형과 같은 화면, 꼭 맞는 변형이면 0)
+		let removed_draw_mask = self.quality_draw_feature_mask & solid_entry.feature_mask;
+		let removed_light_mask = self.quality_light_feature_mask & solid_entry.light_feature_mask;
+		#[cfg(test)]
+		MASKED_FALLBACK_DRAWS.with(|count| count.set(count.get() + u32::from(removed_draw_mask | removed_light_mask != 0)));
+		self.upload_light_uniforms(gl, solid_entry, light_set, removed_light_mask);
 		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", point_light_culled_mask as i32);
 		let ramp_texture = light_set.get_light_response().get_ramp_texture();
 		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
@@ -5975,10 +5642,8 @@ impl ToonRenderer {
 		}
 		// 재질 값은 블록 하나로. (값이 같은 블록은 하나, 그리기마다 bind_buffer_base 하나)
 		{
-			let mut material_blocks = self.material_blocks.borrow_mut();
-			write_material_block_values(&mut material_blocks.values, &options);
-			let block_index = self.read_uniform_block(gl, &mut material_blocks);
-			self.bind_block(gl, &mut material_blocks, block_index);
+			let block_index = self.renderer.read_material_block_index(gl, |values| write_masked_material_block_values(values, &options, removed_draw_mask));
+			self.renderer.bind_material_block(gl, block_index);
 		}
 		ToonRenderer::bind_texture_2d(gl, SHADOW_TEXTURE_UNIT, self.read_active_shadow_input().map(|shadow_input| shadow_input.depth_texture).unwrap_or(self.empty_shadow_texture));
 		self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
@@ -6576,6 +6241,7 @@ impl ToonRenderer {
 	/// 덜어 낼 기능 설정. (원본 setFeatureQualityMask, 품질 항목 ToonFeatureMask 와 같은 값, 언리얼 r.MaterialQualityLevel 처럼 셰이더 갈래를 덜어 낸 변형으로 그린다)
 	/// - 값 = 그리기 낱말 비트 x 65536 + 빛 낱말 비트. (get_shader() 의 read_material_keyword_mask 와 read_scene_keyword_mask 로 짓는다, read_feature_quality_mask)
 	/// - 덜어 낸 갈래는 그 그리기가 켜도 셰이더에서 빠진다. alphaTest 와 해 그림자 거르기 두 비트(softShadow, shadowCompare)는 덜지 않는다.
+	/// - 덜어 낸 변형을 짓는 동안(병렬 컴파일, set_async_program_build) 대신 그리는 모든 갈래를 켠 기본 몸과 점광을 넓힌 변형도 덜어 낸 갈래의 값을 꺼 올려 그 갈래가 보이지 않는다. (짓는 동안의 화면 = 다 지은 뒤의 화면)
 	/// - 부르면 품질 항목 ToonFeatureMask 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자

@@ -26,7 +26,11 @@ use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::GlFramebuffer;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use crate::core::gluniform::GlUniformF64;
+use crate::core::shaderprogram::ShaderProgram;
+use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
@@ -501,6 +505,10 @@ pub struct Renderer3D {
 	pub(crate) texture_quality_tracker: Rc<TextureQualityTracker>,
 	/// 뼈 행렬 유니폼 블록의 버퍼. (뼈 행렬 96 개는 기본 블록 정점 유니폼 한도를 넘어 블록으로 올린다, 셰이딩 모형의 렌더러가 생성 때 짓는다)
 	pub(crate) joint_block_buffer: Option<JointBlockBuffer>,
+	/// 재질 블록 갈래. (원본 #materialBlocks, 값이 같은 재질 블록은 하나, 셰이딩 모형이 재질 값을 쓴다, read_material_block_index)
+	pub(crate) material_blocks: RefCell<BlockCache>,
+	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
+	pub(crate) point_light_cull: PointLightCullCache,
 }
 
 impl Default for Renderer3D {
@@ -542,11 +550,13 @@ impl Renderer3D {
 			color_space: read_engine_color_space(),
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 			joint_block_buffer: None,
+			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
+			point_light_cull: PointLightCullCache::new(),
 		}
 	}
 
 	//==============================================================================
-	/// 렌더러 지우기. (프레임 블록 버퍼와 뼈 행렬 블록 버퍼, 모형과 인스턴스 버퍼와 텍스처는 따로)
+	/// 렌더러 지우기. (프레임 블록 버퍼와 뼈 행렬 블록 버퍼와 재질 블록 버퍼, 모형과 인스턴스 버퍼와 텍스처는 따로)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -564,6 +574,7 @@ impl Renderer3D {
 		if let Some(joint_block_buffer) = &self.joint_block_buffer {
 			joint_block_buffer.destroy(gl);
 		}
+		clear_block_cache(gl, &mut self.material_blocks.borrow_mut());
 	}
 
 	//==============================================================================
@@ -1203,10 +1214,163 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
-	/// 기억한 GL 묶음 잊기. (원본 forgetAllUniformValues 의 바탕 몫, 프레임 블록 묶음을 잊는다)
+	/// 기억한 GL 묶음 잊기. (원본 forgetAllUniformValues 의 바탕 몫, 프레임 블록과 재질 블록 묶음을 잊는다)
 	//==============================================================================
 	pub(crate) fn forget_all_uniform_values(&self) {
 		self.frame_ring.borrow_mut().bound_buffer = None;
+		self.material_blocks.borrow_mut().bound_serial = 0;
+	}
+
+	//==============================================================================
+	/// 재질 블록 고르기. (원본 readMaterialBlock, 셰이딩 모형이 write_values 로 재질 값을 쓰고, 값이 같은 블록은 하나다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `write_values`: 재질 블록의 값 MATERIAL_BLOCK_FLOAT_COUNT 개를 쓰는 함수. (툰은 write_material_block_values)
+	///
+	/// # 돌려줌
+	/// 재질 블록 갈래의 자리. (bind_material_block, read_material_block_serial 에 넘긴다)
+	//==============================================================================
+	pub(crate) fn read_material_block_index(&self, gl: &crate::GlContext, write_values: impl FnOnce(&mut [f32])) -> usize {
+		let mut block_cache = self.material_blocks.borrow_mut();
+		write_values(&mut block_cache.values);
+		read_uniform_block(gl, &mut block_cache)
+	}
+
+	//==============================================================================
+	/// 재질 블록의 번호. (지을 때마다 새로 주고 0 은 없음, 한도에서 내보낸 자리에 새 값이 와도 다른 번호, 그리기 줄이 정렬과 자동 인스턴싱의 열쇠로 쓴다)
+	//==============================================================================
+	pub(crate) fn read_material_block_serial(&self, block_index: usize) -> u64 {
+		self.material_blocks.borrow().blocks[block_index].serial
+	}
+
+	//==============================================================================
+	/// 재질 블록 묶기. (원본 bindMaterialBlock, 이미 묶였으면 건너뛴다)
+	//==============================================================================
+	pub(crate) fn bind_material_block(&self, gl: &crate::GlContext, block_index: usize) {
+		bind_block(gl, &mut self.material_blocks.borrow_mut(), block_index);
+	}
+
+	//==============================================================================
+	/// 장면 빛 올리기. (원본 uploadLightEnvironmentUniforms, 해, 반구 바탕빛, 채움 빛, 점광과 스포트라이트를 지금 프로그램의 유니폼으로, 점광 자리는 렌더 원점을 뺀 값)
+	/// - removed_point_parts 는 품질 덜기로 셰이더에서 뺀 점광 갈래를, 그 갈래를 지우지 않은 프로그램에서도 기여가 없게 올린다. (LIGHT_UPLOAD_NO_POINT_*)
+	///   그 값은 그 갈래를 지운 프로그램이 읽지 않는 값이라 지운 프로그램과 같은 화면이 된다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `program`: 올릴 프로그램. (use_program 한 것)
+	/// - `light_environment`: 장면 빛.
+	/// - `removed_point_parts`: 기여를 없앨 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
+	//==============================================================================
+	pub(crate) fn upload_light_environment_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, light_environment: &LightEnvironment, removed_point_parts: u32) {
+		let render_origin = self.render_origin;
+		let sun_direction = light_environment.get_sun_direction();
+		let sun_color = light_environment.get_sun_color();
+		let sky_color = light_environment.get_sky_color();
+		let ground_color = light_environment.get_ground_color();
+		let (fill_direction, fill_color) = light_environment.get_fill_light();
+		let point_light_count = light_environment.get_point_light_count();
+		let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+		let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+		let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+		let mut spot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+		let mut cone_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 2];
+		let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
+		let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
+		let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
+		for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
+			position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
+			color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
+			shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
+			if let Some(direction) = point_light.direction.filter(|_| !is_spot_removed) {
+				let (cone_scale, cone_offset) = read_spot_cone(point_light.inner_cone_angle, point_light.outer_cone_angle);
+				spot_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(direction[0]) as f32, (direction[1]) as f32, (direction[2]) as f32, 1.0]);
+				cone_values[light_index * 2..light_index * 2 + 2].copy_from_slice(&[cone_scale as f32, cone_offset as f32]);
+			}
+		}
+		let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
+		unsafe {
+			gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
+			gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
+			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
+			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
+			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightShapes").as_ref(), &shape_values);
+			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightSpots").as_ref(), &spot_values);
+			gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
+		}
+	}
+
+	//==============================================================================
+	/// 물체별 빛 목록. (원본 readPointLightCulledMask, 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트, 셰이더가 그 빛을 통째로 건너뛴다)
+	/// - 정석: 유니티 URP 포워드가 물체(렌더러)의 경계마다 닿는 추가 빛의 번호 목록(unity_LightData, unity_LightIndices)을 넘기고 셰이더가 그 빛만 도는 것,
+	///   언리얼 포워드 셰이딩이 빛을 미리 걸러 닿는 빛만 셈하는 것과 같다. 여기서는 점광 여덟을 비트 하나로 넘긴다.
+	/// - 화면은 그대로다. 반지름이 있는 빛(range > 0)만 거르고, 경계 구의 모든 자리가 반지름 밖일 때만 거른다(여유 POINT_LIGHT_CULL_SCALE, POINT_LIGHT_CULL_MARGIN).
+	///   그 빛은 셰이더의 반지름 밖 건너뛰기(거리 >= 반지름)에 모든 화소가 걸려 기여가 0 이던 빛이다.
+	/// - 경계는 화면 거르기(is_visible, is_sphere_in_frustum)와 같은 것을 쓴다. 경계를 모르면(그림 꼴에 행렬이 없는 인스턴스 버퍼, 정점 조각으로 자리를 옮기는 재질, is_culled 가 false) 거르지 않는다.
+	///
+	/// # 인자
+	/// - `light_environment`: 이 그리기의 장면 빛.
+	/// - `draw_bounds`: 경계의 갈래.
+	/// - `mesh`: create_mesh 의 결과.
+	/// - `model_matrix`: 모형 행렬.
+	/// - `instance_count`: 인스턴스 수.
+	/// - `instance_buffer`: create_instance_buffer 의 결과.
+	/// - `material`: 이 그리기의 재질 바탕. (정점 조각이 있으면 거르지 않는다, 없으면 None)
+	/// - `is_culled`: 화면 밖을 거르는 그리기인지. (false 면 거르지 않는다)
+	/// - `instance_data`: 인스턴스마다의 행렬을 담은 칸. (DrawBounds::InstanceData 와 DrawBounds::BatchData 에서 읽는다)
+	/// - `instance_stride`: instance_data 의 인스턴스 하나의 float 수. (앞 16 개가 행렬)
+	/// - `instance_buffer_shift`: 영구 인스턴스 버퍼 그리기의 월드 옮김. (경계 구에 더한다, None 이면 없음)
+	///
+	/// # 돌려줌
+	/// 거른 점광의 비트. (비트 i 가 켜지면 i 번 점광을 건너뛴다, 0 이면 모두 돈다)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn read_point_light_culled_mask(&mut self, light_environment: &LightEnvironment, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, material: Option<&MaterialBase>, is_culled: bool, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>) -> u32 {
+		if draw_bounds == DrawBounds::Unknown || !is_culled {
+			return 0;
+		}
+		let render_origin = self.render_origin;
+		let cache = &mut self.point_light_cull;
+		let cullable_bits = cache.read_cullable_bits(light_environment, render_origin);
+		if cullable_bits == 0 {
+			return 0;
+		}
+		if material.is_some_and(|material| !material.get_vertex_chunk().is_empty()) {
+			return 0;
+		}
+		match draw_bounds {
+			DrawBounds::InstanceBuffer => {
+				let Some(mut sphere) = instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) else {
+					return 0;
+				};
+				if let Some(shift) = instance_buffer_shift {
+					sphere[0] += shift[0];
+					sphere[1] += shift[1];
+					sphere[2] += shift[2];
+				}
+				cache.read_sphere_culled_mask(&sphere, cullable_bits)
+			}
+			DrawBounds::Model => {
+				cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements), cullable_bits)
+			}
+			_ => {
+				// 인스턴스마다 경계 구를 따로 견준다. (모든 인스턴스에서 반지름 밖인 빛만 남긴다, 합친 구 하나보다 덜 놓친다)
+				let mut culled_mask = cullable_bits;
+				for index in 0..instance_count.max(0) as usize {
+					if culled_mask == 0 {
+						break;
+					}
+					let offset = index * instance_stride;
+					culled_mask = cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[offset..offset + 16]), culled_mask);
+				}
+				culled_mask
+			}
+		}
 	}
 
 	//==============================================================================
@@ -2887,6 +3051,315 @@ pub(crate) fn read_maximum_scale_of(elements: &[f32]) -> f64 {
 	let scale_y = crate::base::trigonometry::hypot_list(&[elements[4], elements[5], elements[6]]);
 	let scale_z = crate::base::trigonometry::hypot_list(&[elements[8], elements[9], elements[10]]);
 	scale_x.max(scale_y).max(scale_z)
+}
+
+//==============================================================================
+/// 모형을 인스턴스 버퍼로 그릴 때의 월드 경계 구. (버퍼의 경계에 모형의 경계 구를 가장 큰 크기로 더한 것, 걸러도 빠지는 화소가 없다, 원본 readInstanceBufferSphere)
+///
+/// # 인자
+/// - `mesh`: create_mesh 의 결과.
+/// - `instance_buffer`: create_instance_buffer 의 결과.
+///
+/// # 돌려줌
+/// [x, y, z, 반지름]. 꼴에 행렬이 없어 경계를 모르면 None.
+//==============================================================================
+pub fn read_instance_buffer_sphere(mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer) -> Option<[f64; 4]> {
+	let bounds = instance_buffer.bounds.get()?;
+	let (center, bounding_radius) = mesh.get_bounding_sphere();
+	let mesh_reach = crate::base::trigonometry::hypot_list(&center) + bounding_radius;
+	Some([bounds.center[0], bounds.center[1], bounds.center[2], bounds.radius + bounds.scale * mesh_reach])
+}
+
+/// 재질 블록의 바인딩 자리. (원본 MATERIAL_BLOCK_BINDING, 셰이딩 모형의 재질 값 블록, 툰은 ToonDrawMaterial)
+pub(crate) const MATERIAL_BLOCK_BINDING: u32 = 0;
+/// 재질 블록의 vec4 칸 수. (원본 MATERIAL_BLOCK_ROW_COUNT)
+/// - 블록을 늘릴 때는 셰이더 블록 끝(hairHighlightSettings 뒤)에 vec4 칸을 더하고 이 값을 그만큼 올린 뒤 셰이딩 모형의 재질 값 쓰기(툰은 write_material_block_values)에 그 칸을 쓴다.
+///   (std140 에서 vec4 는 채움이 없어 float 자리가 칸 x 4 그대로다, 빈 칸 47 과 75 는 다음 판을 위해 비워 둔다, 시험은 크기를 링크한 프로그램에서 읽는다)
+pub(crate) const MATERIAL_BLOCK_ROW_COUNT: usize = 19;
+/// 재질 블록의 float 수. (원본 MATERIAL_BLOCK_FLOAT_COUNT)
+pub(crate) const MATERIAL_BLOCK_FLOAT_COUNT: usize = MATERIAL_BLOCK_ROW_COUNT * 4;
+/// 블록 갈래마다 기억할 블록 수. (넘으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 buffer_sub_data 로 쓴다, 갈래를 통째 지우지 않는다)
+const MATERIAL_BLOCK_LIMIT: usize = 1024;
+/// 장면 빛 올리기에서 기여를 없앨 점광 갈래: 점광 고리. (원본 LIGHT_UPLOAD_NO_POINT_LIGHTS, 점광 수를 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_LIGHTS: u32 = 1;
+/// 스포트라이트. (원본 LIGHT_UPLOAD_NO_POINT_SPOT, 방향과 원뿔을 올리지 않는다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_SPOT: u32 = 2;
+/// 거리 줄어듦. (원본 LIGHT_UPLOAD_NO_POINT_DECAY, 줄어듦 지수를 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_DECAY: u32 = 4;
+/// 반지름. (원본 LIGHT_UPLOAD_NO_POINT_RANGE, 반지름을 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_RANGE: u32 = 8;
+
+//==============================================================================
+/// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)
+//==============================================================================
+pub(crate) struct UniformBlock {
+	pub(crate) buffer: GlBuffer,
+	pub(crate) bits: Vec<u32>,
+	pub(crate) hash: u32,
+	pub(crate) serial: u64,
+	pub(crate) is_used: bool,
+}
+
+//==============================================================================
+/// 블록 갈래. (원본 createBlockCache, 같은 꼴의 유니폼 블록을 값으로 하나씩 기억하는 칸)
+//==============================================================================
+pub(crate) struct BlockCache {
+	pub(crate) binding: u32,
+	/// 이번에 쓴 값. (read_uniform_block 이 해시로 찾는다)
+	pub(crate) values: Vec<f32>,
+	pub(crate) table: HashMap<u32, Vec<usize>>,
+	/// 지은 차례. (내보낼 것을 고르는 고리)
+	pub(crate) blocks: Vec<UniformBlock>,
+	pub(crate) hand: usize,
+	/// 묶었다고 아는 블록의 serial. (같으면 bind_buffer_base 를 건너뛴다)
+	pub(crate) bound_serial: u64,
+	pub(crate) next_serial: u64,
+}
+
+impl BlockCache {
+	//==============================================================================
+	/// 새로 만든다.
+	//==============================================================================
+	pub(crate) fn new(binding: u32, float_count: usize) -> BlockCache {
+		BlockCache { binding, values: vec![0.0; float_count], table: HashMap::new(), blocks: Vec::new(), hand: 0, bound_serial: 0, next_serial: 1 }
+	}
+}
+
+//==============================================================================
+/// 값이 같은 블록 찾기. (원본 readUniformBlock, 없으면 지어 올린다, MATERIAL_BLOCK_LIMIT 에 닿으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 쓴다)
+/// - 내보낼 블록은 시계 꼴(second chance)로 고른다. 지은 차례의 고리를 돌며 쓴 표시(bind_block)가 있으면 지우고 넘어가고, 없으면 그것을 내보낸다.
+///
+/// # 돌려줌
+/// block_cache.blocks 의 자리.
+//==============================================================================
+pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockCache) -> usize {
+	let value_count = block_cache.values.len();
+	let mut bits_storage = [0u32; MATERIAL_BLOCK_FLOAT_COUNT];
+	for (bit, value) in bits_storage[..value_count].iter_mut().zip(block_cache.values.iter()) {
+		*bit = value.to_bits();
+	}
+	let bits = &bits_storage[..value_count];
+	let hash = read_block_hash(bits);
+	if let Some(index_list) = block_cache.table.get(&hash) {
+		for &block_index in index_list {
+			if block_cache.blocks[block_index].bits == bits {
+				return block_index;
+			}
+		}
+	}
+	let serial = block_cache.next_serial;
+	block_cache.next_serial += 1;
+	let block_index;
+	if block_cache.blocks.len() >= MATERIAL_BLOCK_LIMIT {
+		let mut hand = block_cache.hand;
+		loop {
+			if block_cache.blocks[hand].is_used {
+				block_cache.blocks[hand].is_used = false;
+				hand = (hand + 1) % block_cache.blocks.len();
+				continue;
+			}
+			break;
+		}
+		let victim_hash = block_cache.blocks[hand].hash;
+		if let Some(index_list) = block_cache.table.get_mut(&victim_hash) {
+			index_list.retain(|&index| index != hand);
+			if index_list.is_empty() {
+				block_cache.table.remove(&victim_hash);
+			}
+		}
+		if block_cache.bound_serial == block_cache.blocks[hand].serial {
+			block_cache.bound_serial = 0;
+		}
+		let buffer = block_cache.blocks[hand].buffer;
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(1);
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, float_slice_to_bytes(&block_cache.values));
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+		}
+		block_cache.blocks[hand] = UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true };
+		block_cache.hand = (hand + 1) % block_cache.blocks.len();
+		block_index = hand;
+	}
+	else {
+		let buffer = match unsafe { crate::core::glstatecache::create_buffer(gl) } {
+			Ok(buffer) => {
+				buffer
+			}
+			Err(_) => {
+				// 버퍼를 지을 수 없으면 마지막 블록을 그대로 쓴다. (그릴 수는 있다)
+				return block_cache.blocks.len().saturating_sub(1);
+			}
+		};
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(1);
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+			gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, float_slice_to_bytes(&block_cache.values), glow::STATIC_DRAW);
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+		}
+		block_cache.blocks.push(UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true });
+		block_index = block_cache.blocks.len() - 1;
+	}
+	block_cache.table.entry(hash).or_default().push(block_index);
+	block_index
+}
+
+//==============================================================================
+/// 블록 묶기. (원본 bindBlock, 그 바인딩 자리에 이미 묶였으면 건너뛴다)
+//==============================================================================
+pub(crate) fn bind_block(gl: &crate::GlContext, block_cache: &mut BlockCache, block_index: usize) {
+	let block = &mut block_cache.blocks[block_index];
+	block.is_used = true; // 내보낼 블록 고르기의 쓴 표시. (read_uniform_block)
+	if block.serial != block_cache.bound_serial {
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(2);
+		unsafe {
+			gl.bind_buffer_base(glow::UNIFORM_BUFFER, block_cache.binding, Some(block.buffer));
+		}
+		block_cache.bound_serial = block.serial;
+	}
+}
+
+//==============================================================================
+/// 블록 갈래 비우기. (원본 clearBlockCache, 모든 블록 버퍼를 지운다)
+//==============================================================================
+pub(crate) fn clear_block_cache(gl: &crate::GlContext, block_cache: &mut BlockCache) {
+	for block in block_cache.blocks.drain(..) {
+		unsafe {
+			crate::core::glstatecache::delete_buffer(gl, block.buffer);
+		}
+	}
+	block_cache.table.clear();
+	block_cache.bound_serial = 0;
+}
+
+//==============================================================================
+/// 그리기가 물체별 빛 목록에 쓸 경계. (원본 DRAW_BOUNDS_*, 부르는 쪽이 정하고 그리기가 읽자마자 모름으로 되돌린다)
+/// - 원본은 인스턴스 그리기와 묶음 그리기가 같은 칸(#instanceData)에 행렬을 담는다. 툰 렌더러는 칸이 둘(instance_data, batch_data)이라 갈래도 둘이다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawBounds {
+	/// 모름. (모든 점광을 돈다, 원본 DRAW_BOUNDS_UNKNOWN)
+	Unknown,
+	/// 모형의 경계 구를 모형 행렬로 옮긴 것. (원본 DRAW_BOUNDS_MODEL)
+	Model,
+	/// 인스턴스 올리기 칸의 앞 instance_count 개 행렬마다 모형의 경계 구. (원본 DRAW_BOUNDS_INSTANCE_DATA)
+	InstanceData,
+	/// 묶음 칸의 앞 instance_count 개 행렬마다 모형의 경계 구. (원본 DRAW_BOUNDS_INSTANCE_DATA)
+	BatchData,
+	/// 영구 인스턴스 버퍼 전체의 경계 구. (read_instance_buffer_sphere, 꼴에 행렬이 없으면 모름, 원본 DRAW_BOUNDS_INSTANCE_BUFFER)
+	InstanceBuffer,
+}
+/// 물체별 빛 목록이 빛을 거를 때 반지름과 경계 구 반지름의 합에 곱할 여유. (float32 로 셈한 화소 자리의 오차를 덮는다, 원본 POINT_LIGHT_CULL_SCALE)
+const POINT_LIGHT_CULL_SCALE: f64 = 1.001;
+/// 더할 여유. (월드 단위, 원본 POINT_LIGHT_CULL_MARGIN)
+const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
+
+//==============================================================================
+/// 모형 좌표의 경계 구를 아핀 행렬로 옮기기. (원본 writeTransformedSphere, 가운데는 행렬로, 반지름은 가장 큰 크기를 곱한다, 화면 거르기와 같은 셈)
+///
+/// # 인자
+/// - `center`: 모형 좌표의 가운데.
+/// - `radius`: 모형 좌표의 반지름.
+/// - `elements`: 행렬의 수를 담은 배열. (열 우선 16 개, 맨 아래 줄은 읽지 않는다)
+///
+/// # 돌려줌
+/// [x, y, z, 반지름].
+//==============================================================================
+fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
+	let element = |index: usize| elements[index] as f64;
+	[
+		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
+		element(1) * center[0] + element(5) * center[1] + element(9) * center[2] + element(13),
+		element(2) * center[0] + element(6) * center[1] + element(10) * center[2] + element(14),
+		radius * read_maximum_scale_of(elements),
+	]
+}
+
+//==============================================================================
+/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
+//==============================================================================
+pub(crate) struct PointLightCullCache {
+	/// 점광 자리를 담은 장면 빛 번호와 판 번호.
+	light_environment_key: (u32, u64),
+	/// 반지름이 있어 거를 수 있는 점광의 비트.
+	cullable_bits: u32,
+	/// 점광마다 [x, y, z, 반지름]. (반지름이 있는 빛만 채운다, 자리는 origin 에서 잰 것)
+	values: [f64; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4],
+	/// 점광 자리를 잰 렌더 원점. (원본 #cullLightOrigin)
+	origin: [f64; 3],
+}
+
+impl PointLightCullCache {
+	//==============================================================================
+	/// 새로 만든다. (아무 장면 빛도 담지 않은 채로)
+	//==============================================================================
+	fn new() -> PointLightCullCache {
+		PointLightCullCache { light_environment_key: (0, u64::MAX), cullable_bits: 0, values: [0.0; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4], origin: [0.0; 3] }
+	}
+
+	//==============================================================================
+	/// 반지름이 있어 거를 수 있는 점광의 비트. (장면 빛이나 그 판이 바뀌었으면 점광 자리를 다시 담는다)
+	//==============================================================================
+	fn read_cullable_bits(&mut self, light_environment: &LightEnvironment, render_origin: [f64; 3]) -> u32 {
+		let light_environment_key = (light_environment.get_id(), light_environment.get_version());
+		if self.light_environment_key != light_environment_key || self.origin != render_origin {
+			self.origin = render_origin;
+			let mut bits = 0;
+			for (light_index, point_light) in light_environment.get_point_lights().iter().take(light_environment.get_point_light_count()).enumerate() {
+				if point_light.range > 0.0 {
+					bits |= 1 << light_index;
+					self.values[light_index * 4] = point_light.position[0] - render_origin[0];
+					self.values[light_index * 4 + 1] = point_light.position[1] - render_origin[1];
+					self.values[light_index * 4 + 2] = point_light.position[2] - render_origin[2];
+					self.values[light_index * 4 + 3] = point_light.range;
+				}
+			}
+			self.light_environment_key = light_environment_key;
+			self.cullable_bits = bits;
+		}
+		self.cullable_bits
+	}
+
+	//==============================================================================
+	/// 경계 구 하나에 반지름이 닿지 않는 점광의 비트. (원본 readSphereCulledMask, candidate_mask 가운데에서만 본다)
+	///
+	/// # 인자
+	/// - `sphere`: [x, y, z, 반지름].
+	/// - `candidate_mask`: 아직 걸러질 수 있는 비트.
+	///
+	/// # 돌려줌
+	/// candidate_mask 가운데 이 구에 닿지 않는 비트.
+	//==============================================================================
+	fn read_sphere_culled_mask(&self, sphere: &[f64; 4], candidate_mask: u32) -> u32 {
+		let mut culled_mask = 0;
+		for light_index in 0..LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
+			let bit = 1 << light_index;
+			if candidate_mask & bit == 0 || self.cullable_bits & bit == 0 {
+				continue;
+			}
+			let offset = light_index * 4;
+			let reach = (self.values[offset + 3] + sphere[3]) * POINT_LIGHT_CULL_SCALE + POINT_LIGHT_CULL_MARGIN;
+			let delta_x = self.values[offset] - sphere[0];
+			let delta_y = self.values[offset + 1] - sphere[1];
+			let delta_z = self.values[offset + 2] - sphere[2];
+			if delta_x * delta_x + delta_y * delta_y + delta_z * delta_z >= reach * reach {
+				culled_mask |= bit;
+			}
+		}
+		culled_mask
+	}
+}
+
+//==============================================================================
+/// 스포트라이트 원뿔의 각 감쇠 배와 덧셈. (glTF KHR_lights_punctual, 각 감쇠는 clamp(cos 각 x 배 + 덧셈, 0, 1) 의 제곱)
+//==============================================================================
+fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
+	let outer_cosine = outer_cone_angle.cos();
+	let cone_scale = 1.0 / (inner_cone_angle.min(outer_cone_angle).cos() - outer_cosine).max(0.001);
+	(cone_scale, -outer_cosine * cone_scale)
 }
 
 //==============================================================================

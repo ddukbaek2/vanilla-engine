@@ -4,7 +4,7 @@
 //! - 화면 해시는 TOON_BATCH_HASH 가 있으면 줄마다 `해시 이름 값` 으로 찍는다. (고치기 전 코드와 견주기)
 //==============================================================================
 use super::toondrawqueue::{ToonDrawQueue, ToonDrawStage};
-use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, KEEP_ALPHA_TEST_BRANCH, MATERIAL_BLOCK_FLOAT_COUNT, UPLOAD_COUNTS};
+use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, KEEP_ALPHA_TEST_BRANCH, MASKED_FALLBACK_DRAWS, MATERIAL_BLOCK_FLOAT_COUNT, UPLOAD_COUNTS};
 use super::toonscreenoutline::ToonScreenOutline;
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
@@ -771,6 +771,85 @@ fn prewarm_options_and_async_program_build_keep_pixels() {
 	let error = renderer.prewarm_draw_queue_with_options(gl, &queue, &crate::ToonProgramPrewarmOptions { light_feature_list: &bad_list, ..crate::ToonProgramPrewarmOptions::default() }).err().expect("잘못된 이름은 Err");
 	assert!(error.contains("noSuchFeature"), "{}", error);
 	renderer.destroy(gl);
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 품질 덜기를 건 렌더러로 상자, 공, 바닥을 한 프레임 그리기. (원본 크롬 시험 toonqualitymaskfallbackchrome 의 drawScene, 렌더러를 새로 짓는다)
+/// - 돌려줌: (화소, 그 프레임에 다 지은 기능 갈래 몸 수, 덜어 낸 갈래를 끈 값으로 기본 몸이나 넓힌 변형을 그린 수)
+//==============================================================================
+fn draw_quality_mask_scene(gl: &GlContext, target: &Target, feature_name_list: Option<&[&str]>, is_async: bool) -> (Vec<u8>, u32, u32) {
+	use crate::ToonPointLight;
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(is_async);
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_async));
+	renderer.set_feature_quality_mask(feature_name_list.map(|name_list| ToonRenderer::read_feature_quality_mask(name_list).expect("덜기 이름")).unwrap_or(0));
+	renderer.set_rim_light([0.9, 0.8, 1.0], 3.0, 0.6, 0.0);
+	renderer.set_specular(0.6, 24.0, 0.0, [1.0, 1.0, 1.0]);
+	renderer.set_point_lights(&[
+		ToonPointLight { position: [-1.2, 1.4, 1.2], color: [1.0, 0.6, 0.3], intensity: 2.5, range: 5.0, decay: 2.0, ..ToonPointLight::default() },
+		ToonPointLight { position: [1.2, 2.4, 0.8], color: [0.4, 0.7, 1.0], intensity: 3.0, range: 6.0, decay: 2.0, direction: Some([-0.3, -1.0, -0.2]), inner_cone_angle: 0.3, outer_cone_angle: 0.6, ..ToonPointLight::default() },
+	]);
+	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#c0a080");
+	let sphere_mesh = create_mesh(gl, &mut renderer, &create_sphere_geometry(0.6, 20, 14, std::f64::consts::PI), "#8090c0");
+	let glow_pixels: [u8; 16] = [255, 80, 40, 255, 40, 255, 80, 255, 40, 80, 255, 255, 255, 255, 40, 255];
+	let matcap_pixels: [u8; 16] = [60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255];
+	let texture_options = crate::ToonTextureOptions { is_mipmapped: false, ..crate::ToonTextureOptions::default() };
+	let glow_texture = renderer.create_texture(gl, 2, 2, &glow_pixels, texture_options).expect("빛남 텍스처");
+	let matcap_texture = renderer.create_texture(gl, 2, 2, &matcap_pixels, texture_options).expect("매트캡 텍스처");
+	let mut floor_matrix = Matrix4::create_translation(0.0, -0.05, 0.0);
+	floor_matrix.multiply(&Matrix4::create_scale(6.0, 0.1, 5.0));
+	let box_matrix = Matrix4::create_translation(-0.9, 0.5, 0.0);
+	let sphere_matrix = Matrix4::create_translation(0.9, 0.6, 0.0);
+	let camera = create_camera();
+	let before = BUILT_FEATURE_VARIANTS.with(|count| count.get());
+	let fallback_before = MASKED_FALLBACK_DRAWS.with(|count| count.get());
+	let mut queue = ToonDrawQueue::new();
+	queue.add_mesh(&box_mesh, &box_matrix, ToonDrawOptions { casts_shadow: false, emissive_texture: Some(glow_texture), emissive_intensity: 0.8, ..ToonDrawOptions::default() });
+	queue.add_mesh(&sphere_mesh, &sphere_matrix, ToonDrawOptions { casts_shadow: false, matcap_texture: Some(matcap_texture), matcap_strength: 0.6, ..ToonDrawOptions::default() });
+	queue.add_mesh(&box_mesh, &floor_matrix, ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+	target.clear();
+	queue.draw(gl, &mut renderer, &camera);
+	let pixels = target.read_pixels();
+	let built = BUILT_FEATURE_VARIANTS.with(|count| count.get()) - before;
+	let fallback_draw_count = MASKED_FALLBACK_DRAWS.with(|count| count.get()) - fallback_before;
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+	renderer.delete_texture(gl, glow_texture);
+	renderer.delete_texture(gl, matcap_texture);
+	renderer.destroy(gl);
+	(pixels, built, fallback_draw_count)
+}
+
+//==============================================================================
+/// 품질 덜기를 건 렌더러가 덜어 낸 변형을 짓는 동안 대신 그리는 모든 갈래를 켠 기본 몸은 덜어 낸 갈래를 그리지 않는다. (원본 크롬 시험 toonqualitymaskfallbackchrome)
+/// - 맡기는 렌더러(FORCE_DEFERRED_PREWARM, 처음 보는 변형의 첫 그리기는 기본 몸)와 그 자리에서 덜어 낸 변형을 짓는 렌더러의 화면이 바이트까지 같다. (짓는 동안의 화면 = 다 지은 뒤의 화면)
+/// - 덜기를 걸지 않은 화면과는 다르다. (지운 갈래가 정말 화면에 나오는 장면인지 확인)
+//==============================================================================
+#[test]
+fn quality_mask_fallback_body_keeps_pixels() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
+	let target = create_target(gl);
+	let (unmasked_pixels, _, _) = draw_quality_mask_scene(gl, &target, None, false);
+	let first_case: &[&str] = &["rim", "specular", "pointSpot", "pointDecay", "emissiveTexture", "matcap"];
+	let second_case: &[&str] = &["pointLights", "rim"];
+	for feature_name_list in [first_case, second_case] {
+		let (fallback_pixels, _, fallback_draw_count) = draw_quality_mask_scene(gl, &target, Some(feature_name_list), true);
+		let (variant_pixels, variant_built, variant_fallback_draw_count) = draw_quality_mask_scene(gl, &target, Some(feature_name_list), false);
+		let different = fallback_pixels.iter().zip(variant_pixels.iter()).filter(|(first, second)| first != second).count();
+		let unmasked_different = unmasked_pixels.iter().zip(variant_pixels.iter()).filter(|(first, second)| first != second).count();
+		eprintln!("품질 덜기 {:?}: 다른 바이트 {}, 덜기 없는 화면과 다른 바이트 {}, 기본 몸으로 그린 수 {}/{}", feature_name_list, different, unmasked_different, fallback_draw_count, variant_fallback_draw_count);
+		assert!(fallback_draw_count > 0, "맡기는 렌더러는 처음 보는 변형을 모든 갈래를 켠 기본 몸으로 그린다");
+		assert_eq!(variant_fallback_draw_count, 0, "그 자리에서 짓는 렌더러는 기본 몸으로 그리지 않는다");
+		assert!(variant_built > 0, "그 자리에서 짓는 렌더러는 덜어 낸 변형으로 그린다");
+		assert!(unmasked_different > 100, "덜어 낸 갈래가 화면에 나오는 장면이다 ({})", unmasked_different);
+		assert_eq!(different, 0, "기본 몸으로 그린 화면이 덜어 낸 변형의 화면과 바이트까지 같다");
+	}
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
 
