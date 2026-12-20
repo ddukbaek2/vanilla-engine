@@ -436,7 +436,7 @@ impl ShaderProgramPrewarm {
 //==============================================================================
 /// 장면 미리 짓기 묶음. (원본 ShaderProgramPrewarmGroup, 여러 렌더러와 후처리의 미리 짓기를 모아 프레임 시간 예산 안에서 나눠 짓고 진행률을 묻는다)
 /// - 유니티 ShaderVariantCollection.WarmUpProgressively(변형 수만큼씩 나눠 짓고 끝났는지 돌려줌)와 warmedUpVariantCount, variantCount, 언리얼 PSO 미리 캐시의 남은 수와 같은 자리다.
-/// - 넣는 것: ShaderProgramPrewarm 과 그것으로 바뀌는 것. (ToonRenderer::prewarm_draw_queue 의 ToonProgramPrewarm, ToonPostProcess::prewarm, SkinnedModelRenderer::prewarm 의 결과)
+/// - 넣는 것: ShaderProgramPrewarm 과 그것으로 바뀌는 것. (ToonRenderer::prewarm_draw_queue 의 ToonProgramPrewarm, PostProcessStack::prewarm, SkinnedModelRenderer::prewarm 의 결과)
 /// - update(gl, 밀리초, 걷는 쪽 목록) 를 프레임마다 부른다. 넣은 것을 돌아가며 한 걸음씩(SHADER_PREWARM_FINISH_PER_STEP 개까지) 가고, 예산을 다 쓰거나 더 나아갈 것이 없으면(병렬 컴파일을 기다림) 돌아온다.
 ///   원본은 걸음 함수가 렌더러를 쥐고, 러스트는 걸음마다 그 미리 짓기를 지은 쪽(ShaderProgramPrewarmSource)을 받는다. 걷는 쪽 목록의 i 번째가 i 번째로 넣은(add 가 돌려준 차례) 미리 짓기를 지은 쪽이다.
 /// - 병렬 컴파일 확장(GL_KHR_parallel_shader_compile, 웹은 KHR_parallel_shader_compile)이 있으면 컴파일은 미리 짓기를 부를 때 맡겨져 GPU 쪽에서 돌고, 예산은 끝내기와 그 자리에서 짓는 것(전체 화면 패스)에 쓴다.
@@ -446,10 +446,10 @@ impl ShaderProgramPrewarm {
 /// # 예제
 /// 불러오는 동안 장면의 그리기 줄과 후처리를 미리 짓고 프레임마다 나눠 끝내기
 /// ```rust,no_run
-/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ShaderProgramPrewarmGroup, ToonDrawOptions, ToonDrawQueue, ToonPartOptions, ToonPostProcess, ToonPostProcessPrewarmOptions, ToonRenderer, SHADER_PREWARM_TIME_BUDGET};
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ShaderProgramPrewarmGroup, ToonDrawOptions, ToonDrawQueue, ToonPartOptions, PostProcessStack, PostProcessStackPrewarmOptions, ToonRenderer, SHADER_PREWARM_TIME_BUDGET};
 ///
 /// fn prewarm(gl: &vanilla::GlContext) -> Result<(), String> {
-/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+/// 	let mut post_process = PostProcessStack::new(gl, 320, 180)?;
 /// 	post_process.set_fxaa(true, 0.5);
 /// 	let mut renderer = ToonRenderer::new(gl)?;
 /// 	let mut builder = MeshBuilder::new();
@@ -459,7 +459,7 @@ impl ShaderProgramPrewarm {
 /// 	queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
 /// 	let mut group = ShaderProgramPrewarmGroup::new();
 /// 	group.add(renderer.prewarm_draw_queue(gl, &queue));
-/// 	group.add(post_process.prewarm(gl, ToonPostProcessPrewarmOptions::default()));
+/// 	group.add(post_process.prewarm(gl, PostProcessStackPrewarmOptions::default()));
 /// 	// Each frame: pass the sources in the order they were added.
 /// 	while !group.update(gl, SHADER_PREWARM_TIME_BUDGET, &mut [&mut renderer, &mut post_process]) {
 /// 		println!("{} / {} ({})", group.get_finished_count(), group.get_total_count(), group.get_progress());

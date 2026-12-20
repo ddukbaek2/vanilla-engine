@@ -1,7 +1,7 @@
 //==============================================================================
 //! 3D 그리기 줄. (vanilla.js graphics3d/drawqueue3d.js 의 DrawQueue3D, 재질을 아는 줄, 옛 이름 ToonDrawQueue 는 같은 타입)
 //! - 한 프레임에 그릴 모형을 담아 두었다가 ToonRenderer 로 차례를 맞춰 그린다.
-//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
+//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
 //!   불투명한 것은 그리기 차례 값(재질의 get_render_queue, 정하지 않았으면 불투명 2000, alpha_cutoff 를 준 알파 시험 2450), 셰이더, 재질, 모형, 바탕색 텍스처 차례로 그린다.
 //!   그래서 알파 시험은 순 불투명한 것을 다 그린 뒤에 같은 열쇠 차례로 그린다. (유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음인 꼴)
 //!   → 비치는 것(그리기 차례 값, 카메라에서 먼 것부터, 깊이는 쓰지 않음) → AfterTransparent.
@@ -11,14 +11,14 @@
 //! - 묶음: 꼴의 group 이 같은 비치는 것은 한 덩어리로 가운데 깊이(담긴 것의 평균)로 정렬하고 담은 차례로 그린다.
 //!   is_depth_prepassed 가 묶음 안에 하나라도 있으면 그 덩어리는 깊이만 먼저 그린 뒤 같은 깊이(LEQUAL)인 화소에만 색을 칠한다.
 //!   여러 부품이 겹친 홀로그램이 두 겹으로 밝지 않고 한 덩어리로 비친다. 덩어리끼리는 먼 것부터라 서로 비친다.
-//! - 화면 공간 바깥선: set_screen_outline(ToonScreenOutline) 을 주면 draw 가 몸 앞에 불투명한 것을 선의 판에 그리고, 바깥선 껍데기 뒤에 섞는다.
+//! - 화면 공간 바깥선: set_screen_outline(ScreenOutline) 을 주면 draw 가 몸 앞에 불투명한 것을 선의 판에 그리고, 바깥선 껍데기 뒤에 섞는다.
 //!   번호는 꼴의 line_id (None 이면 담은 차례 + 1, 인스턴스는 ToonInstance 의 line_id, 인스턴스 버퍼는 꼴의 instanceLineId 칸이 먼저), 모형마다 has_screen_outline, has_crease_line 으로 끄고 켠다.
-//!   비치는 것은 선의 판에 그리지 않는다. 화면 사각형(ToonRenderer::set_screen_rect)이 있으면 그 사각형을 선의 판의 그리는 영역으로 쓴다.
+//!   선의 판에는 셰이더가 DepthNormals 패스(ShaderPass::DepthNormals)를 내는 불투명한 것만 그린다. (비치는 것과 후처리 뒤 그리기는 빼고, 지금은 툰 셰이더가 그 패스를 낸다) 화면 사각형(ToonRenderer::set_screen_rect)이 있으면 그 사각형을 선의 판의 그리는 영역으로 쓴다.
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
-//! - 모서리 어둠: set_post_process(ToonPostProcess) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
+//! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
 //! - 후처리 뒤 그리기: 꼴에 is_drawn_after_post_process: true 를 준 모형은 장면(그림자, 선의 판, 모서리 어둠, 몸, 바깥선, 비치는 것)에서 빠지고,
-//!   set_post_process 로 맡긴 ToonPostProcess 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
+//!   set_post_process 로 맡긴 PostProcessStack 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
 //!   차례: 단계 AfterPostProcess 콜백 → 불투명한 것(담은 차례) → 비치는 것(먼 것부터, 묶음과 깊이 먼저는 장면과 같다). 렌더러는 그동안 화면 색(set_hdr_output(false))을 내고 끝나면 되돌린다.
 //!   씬 깊이로 깊이 시험을 해 장면에 가린다. 늘 위에 보이려면 단계 AfterPostProcess 에서 깊이를 비운다. 빛 셈은 장면과 같고 톤매핑만 거치지 않는다. 정한 색 그대로 내려면 빛을 받지 않는 부위(MeshBuilder::add_part 의 is_unlit)로 짓는다.
 //!   후처리를 맡기지 않으면 같은 프레임의 맨 끝(AfterTransparent 뒤)에 그대로 그린다. (URP 도 후처리가 꺼져도 그 자리의 패스는 돈다)
@@ -52,8 +52,8 @@ use crate::graphics3d::renderer3d::{read_matrix_determinant, read_relative_view}
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::toon::toonmaterial::ToonMaterial;
 use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
-use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
-use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
+use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::graphics3d::GlFramebuffer;
 
@@ -63,7 +63,7 @@ use crate::graphics3d::GlFramebuffer;
 /// - AfterOpaque: 불투명한 몸 뒤, 재질 추가 패스(툰 바깥선 껍데기) 앞.
 /// - AfterOutline: 재질 추가 패스(툰 바깥선 껍데기)와 화면 공간 바깥선 뒤, 비치는 것 앞.
 /// - AfterTransparent: 비치는 것 뒤. (효과)
-/// - AfterPostProcess: 후처리(톤매핑, 블룸, 색 보정) 뒤, FXAA 앞. (set_post_process 로 맡긴 ToonPostProcess 의 end 에서, end_post_process 가 부른다, 화면 색, 씬 깊이)
+/// - AfterPostProcess: 후처리(톤매핑, 블룸, 색 보정) 뒤, FXAA 앞. (set_post_process 로 맡긴 PostProcessStack 의 end 에서, end_post_process 가 부른다, 화면 색, 씬 깊이)
 ///   꼴의 is_drawn_after_post_process 로 보낸 모형보다 먼저 부른다. 여기서 깊이를 비우면 그 모형들이 장면에 가리지 않고 늘 위에 보인다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +154,7 @@ struct TransparentEntry3D {
 /// # 예제
 /// 모형마다 바깥선 꼴 정하기
 /// ```rust,no_run
-/// use vanilla::{create_box_geometry, create_faceted_chunk_geometry, Camera3D, Matrix4, MeshBuilder, ToonDrawOptions, DrawQueue3D, ToonPartOptions, ToonRenderer, ToonScreenOutline, Vector3};
+/// use vanilla::{create_box_geometry, create_faceted_chunk_geometry, Camera3D, Matrix4, MeshBuilder, ToonDrawOptions, DrawQueue3D, ToonPartOptions, ToonRenderer, ScreenOutline, Vector3};
 ///
 /// fn draw_scene(gl: &vanilla::GlContext) -> Result<(), String> {
 /// 	let mut renderer = ToonRenderer::new(gl)?;
@@ -167,7 +167,7 @@ struct TransparentEntry3D {
 /// 	let mut camera = Camera3D::new();
 /// 	camera.set_perspective(0.8, 0.1, 100.0);
 /// 	camera.look_at(Vector3::create(0.0, 2.0, 4.0), Vector3::create(0.0, 0.4, 0.0), Vector3::create(0.0, 1.0, 0.0));
-/// 	let mut screen_outline = ToonScreenOutline::new(gl)?;
+/// 	let mut screen_outline = ScreenOutline::new(gl)?;
 /// 	let mut queue = DrawQueue3D::new();
 /// 	queue.set_screen_outline(Some(&mut screen_outline));
 /// 	queue.add_mesh(&floor_mesh, &Matrix4::create_identity(), ToonDrawOptions { line_id: Some(1), has_screen_outline: false, ..ToonDrawOptions::default() });
@@ -181,9 +181,9 @@ struct TransparentEntry3D {
 pub struct DrawQueue3D<'a> {
 	item_list: Vec<DrawItem3D<'a>>,
 	pass_list: RefCell<Vec<(DrawStage3D, DrawPassCallback3D<'a>)>>,
-	screen_outline: RefCell<Option<&'a mut ToonScreenOutline>>,
+	screen_outline: RefCell<Option<&'a mut ScreenOutline>>,
 	/// 툰 후처리. (모서리 어둠을 몸 앞에 셈한다, 없으면 None)
-	post_process: RefCell<Option<&'a mut ToonPostProcess>>,
+	post_process: RefCell<Option<&'a mut PostProcessStack>>,
 	/// 정렬한 불투명한 것의 차례. (원본 opaqueItemList, 담거나 비우면 None, 처음 그릴 때 만든다)
 	opaque_index_list: RefCell<Option<Vec<usize>>>,
 	/// 자동 인스턴싱으로 묶은 행렬. (원본 #batchMatrices, 프레임마다 다시 쓴다)
@@ -275,6 +275,21 @@ fn read_item_shader<'r>(renderer: &'r ToonRenderer, _material: Option<&ToonMater
 //==============================================================================
 fn is_shadow_caster(renderer: &ToonRenderer, item: &DrawItem3D) -> bool {
 	item.options.casts_shadow && item.options.material.is_none_or(|material| material.get_material_base().get_casts_shadow()) && read_item_shader(renderer, item.options.material).has_pass(ShaderPass::ShadowCaster)
+}
+
+//==============================================================================
+/// 재질의 DepthNormals 패스로 선의 판(깊이와 노멀 판)에 그리는지. (원본 resolveItems 의 drawsDepthNormals)
+/// - 불투명하고 후처리 뒤 그리기가 아니며 셰이더가 DepthNormals 패스를 내는 것. (툰이 아닌 셰이더도 그 패스를 내면 그린다)
+//==============================================================================
+fn is_depth_normals_drawn(renderer: &ToonRenderer, item: &DrawItem3D) -> bool {
+	is_depth_normals_drawn_with_shader(read_item_shader(renderer, item.options.material), item)
+}
+
+//==============================================================================
+/// 그 셰이더로 선의 판에 그리는지. (is_depth_normals_drawn 의 셈, 렌더러 없이 셰이더를 받는 길)
+//==============================================================================
+fn is_depth_normals_drawn_with_shader(shader: &Shader, item: &DrawItem3D) -> bool {
+	!item.is_transparent && !item.options.is_drawn_after_post_process && shader.has_pass(ShaderPass::DepthNormals)
 }
 
 //==============================================================================
@@ -486,9 +501,9 @@ impl<'a> DrawQueue3D<'a> {
 	/// 화면 공간 바깥선 맡기기. (draw 가 선의 판을 그리고 바깥선 껍데기 뒤에 섞는다, None 이면 맡기지 않음)
 	///
 	/// # 인자
-	/// - `screen_outline`: ToonScreenOutline 이나 None. (줄의 수명 동안 빌린다)
+	/// - `screen_outline`: ScreenOutline 이나 None. (줄의 수명 동안 빌린다)
 	//==============================================================================
-	pub fn set_screen_outline(&mut self, screen_outline: Option<&'a mut ToonScreenOutline>) {
+	pub fn set_screen_outline(&mut self, screen_outline: Option<&'a mut ScreenOutline>) {
 		self.screen_outline = RefCell::new(screen_outline);
 	}
 
@@ -508,9 +523,9 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 후처리 뒤 그리기(꼴의 is_drawn_after_post_process, 단계 AfterPostProcess)도 이 후처리의 end 에 맡긴다. 그때는 후처리를 end_post_process 로 마친다. (예제는 end_post_process)
 	///
 	/// # 인자
-	/// - `post_process`: ToonPostProcess 나 None. (줄의 수명 동안 빌린다)
+	/// - `post_process`: PostProcessStack 나 None. (줄의 수명 동안 빌린다)
 	//==============================================================================
-	pub fn set_post_process(&mut self, post_process: Option<&'a mut ToonPostProcess>) {
+	pub fn set_post_process(&mut self, post_process: Option<&'a mut PostProcessStack>) {
 		self.post_process = RefCell::new(post_process);
 	}
 
@@ -637,7 +652,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 예제
 	/// 같은 모양을 여러 개 놓은 밭을 한 번 올린 버퍼로 그리고 하나만 고치기
 	/// ```rust,no_run
-	/// use vanilla::{create_octahedron_geometry, Camera3D, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, DrawQueue3D, ToonPartOptions, ToonRenderer, ToonScreenOutline, Vector3};
+	/// use vanilla::{create_octahedron_geometry, Camera3D, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, DrawQueue3D, ToonPartOptions, ToonRenderer, ScreenOutline, Vector3};
 	///
 	/// fn draw_rocks(gl: &vanilla::GlContext) -> Result<(), String> {
 	/// 	let mut renderer = ToonRenderer::new(gl)?;
@@ -655,7 +670,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 	let mut camera = Camera3D::new();
 	/// 	camera.set_perspective(0.8, 0.1, 50.0);
 	/// 	camera.look_at(Vector3::create(0.0, 5.0, 6.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
-	/// 	let mut outline = ToonScreenOutline::new(gl)?;
+	/// 	let mut outline = ScreenOutline::new(gl)?;
 	/// 	let mut queue = DrawQueue3D::new();
 	/// 	queue.set_screen_outline(Some(&mut outline));
 	/// 	queue.add_mesh_instance_buffer(&rock_mesh, &instance_buffer, 25, ToonDrawOptions::default());
@@ -737,7 +752,12 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub(crate) fn has_morph_line_source(&self) -> bool {
 		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		has_line_source && self.item_list.iter().any(|item| !item.is_transparent && !item.options.is_drawn_after_post_process && item.mesh.get_morph().is_some())
+		if !has_line_source {
+			return false;
+		}
+		// 선의 판에 그려지는 것은 재질의 DepthNormals 패스를 내는 것이다. (렌더러 없이 부르는 미리 짓기 길이라 그리기 줄을 그리는 ToonRenderer 의 셰이더, 곧 read_item_shader 가 주는 툰 셰이더로 본다)
+		let toon_shader = crate::graphics3d::toon::toonrenderer::read_toon_shader();
+		self.item_list.iter().any(|item| is_depth_normals_drawn_with_shader(&toon_shader, item) && item.mesh.get_morph().is_some())
 	}
 
 	//==============================================================================
@@ -746,7 +766,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 모프 모형이 있을 때만 부른다. (모프 없는 장면은 예전 그대로)
 	//==============================================================================
 	pub(crate) fn prepare_line_morph_program(&self, gl: &GlContext, is_deferred: bool) {
-		let prepare = |screen_outline: &mut ToonScreenOutline| {
+		let prepare = |screen_outline: &mut ScreenOutline| {
 			if is_deferred {
 				screen_outline.start_line_morph_program_build(gl);
 			}
@@ -1062,7 +1082,7 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 맡긴 후처리를 마치며 후처리 뒤 그리기. (맡긴 ToonPostProcess 의 end 를 부르고, 그 후처리 뒤 자리에서 보낸 것을 그린다)
+	/// 맡긴 후처리를 마치며 후처리 뒤 그리기. (맡긴 PostProcessStack 의 end 를 부르고, 그 후처리 뒤 자리에서 보낸 것을 그린다)
 	/// - draw 가 보낸 것(꼴의 is_drawn_after_post_process)이나 단계 AfterPostProcess 콜백이 있으면 후처리에 자리를 넣는다. 이 함수가 end 를 부르며 그 자리에서
 	///   단계 콜백 → 불투명한 것 → 비치는 것 차례로 렌더러를 화면 색 출력(set_hdr_output(false))으로 두고 draw 때의 보기 투영 행렬로 그린 뒤 되돌린다.
 	/// - 보낸 것이 없으면 후처리의 end 와 같다. (화면과 비용이 그대로) 후처리를 맡기지 않았으면 아무것도 하지 않는다. (보낸 것은 draw 가 이미 그 프레임 끝에 그렸다)
@@ -1072,16 +1092,16 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
 	/// - `renderer`: draw 에 넘긴 ToonRenderer.
-	/// - `output_framebuffer`: 낼 프레임버퍼. (None 이면 화면, ToonPostProcess::end 와 같다)
-	/// - `viewport`: [x, y, 너비, 높이] 낼 자리. (ToonPostProcess::end 와 같다)
+	/// - `output_framebuffer`: 낼 프레임버퍼. (None 이면 화면, PostProcessStack::end 와 같다)
+	/// - `viewport`: [x, y, 너비, 높이] 낼 자리. (PostProcessStack::end 와 같다)
 	///
 	/// # 예제
 	/// 표시만 후처리 뒤 자리로 보내 톤매핑 없이 늘 위에 그리기
 	/// ```rust,no_run
-	/// use vanilla::{create_box_geometry, create_sphere_geometry, Camera3D, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, DrawQueue3D, DrawStage3D, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, Vector3};
+	/// use vanilla::{create_box_geometry, create_sphere_geometry, Camera3D, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, DrawQueue3D, DrawStage3D, ToonPartOptions, PostProcessStack, PostProcessStackOptions, ToonRenderer, Vector3};
 	///
 	/// fn draw_marker_on_top(gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
-	/// 	let mut post_process = ToonPostProcess::new_with_options(gl, width, height, ToonPostProcessOptions { sample_count: 4, ..ToonPostProcessOptions::default() })?;
+	/// 	let mut post_process = PostProcessStack::new_with_options(gl, width, height, PostProcessStackOptions { sample_count: 4, ..PostProcessStackOptions::default() })?;
 	/// 	post_process.set_exposure(1.4);
 	/// 	let mut renderer = ToonRenderer::new(gl)?;
 	/// 	renderer.set_hdr_output(post_process.get_use_float_color());
@@ -1131,9 +1151,9 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 예제
 	/// 그리기 줄이 후처리 뒤 자리를 넣었는지 보기
 	/// ```rust,no_run
-	/// use vanilla::{Camera3D, GlContext, Matrix4, ToonDrawOptions, DrawQueue3D, ToonMesh, ToonPostProcess, ToonRenderer};
+	/// use vanilla::{Camera3D, GlContext, Matrix4, ToonDrawOptions, DrawQueue3D, ToonMesh, PostProcessStack, ToonRenderer};
 	///
-	/// fn read_pass_count(gl: &GlContext, renderer: &mut ToonRenderer, post_process: &mut ToonPostProcess, marker_mesh: &ToonMesh, camera: &Camera3D) -> usize {
+	/// fn read_pass_count(gl: &GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, marker_mesh: &ToonMesh, camera: &Camera3D) -> usize {
 	/// 	let mut queue = DrawQueue3D::new();
 	/// 	queue.set_post_process(Some(post_process));
 	/// 	queue.add_mesh(marker_mesh, &Matrix4::create_identity(), ToonDrawOptions { is_drawn_after_post_process: true, ..ToonDrawOptions::default() });
@@ -1144,7 +1164,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// }
 	/// ```
 	//==============================================================================
-	pub fn get_post_process(&self) -> Option<std::cell::Ref<'_, ToonPostProcess>> {
+	pub fn get_post_process(&self) -> Option<std::cell::Ref<'_, PostProcessStack>> {
 		std::cell::Ref::filter_map(self.post_process.borrow(), |post_process| post_process.as_deref()).ok()
 	}
 
@@ -1275,7 +1295,7 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 화면 공간 바깥선의 선의 판 그리기. (맡긴 것이 없으면 아무것도 하지 않음, 불투명한 것만, 화면 사각형이 있으면 그 사각형을 그리는 영역으로)
+	/// 화면 공간 바깥선의 선의 판 그리기. (재질의 DepthNormals 패스, 맡긴 것이 없으면 아무것도 하지 않음, 그 패스를 내는 불투명한 것만, 화면 사각형이 있으면 그 사각형을 그리는 영역으로)
 	//==============================================================================
 	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠을 켰으면 후처리의 미리 그리기, 둘 다 아니면 그리지 않는다)
@@ -1298,9 +1318,9 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 선의 판 주인에 불투명한 것 그리기. (draw_line_ids 가 부른다)
+	/// 선의 판 주인에 DepthNormals 패스를 내는 불투명한 것 그리기. (draw_line_ids 가 부른다)
 	//==============================================================================
-	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ToonScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		let mut viewport = [0i32; 4];
 		unsafe {
 			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
@@ -1316,11 +1336,11 @@ impl<'a> DrawQueue3D<'a> {
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
 			let mut line_batch = LineBatch::default();
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if item.is_transparent || item.options.is_drawn_after_post_process {
+				if !is_depth_normals_drawn(renderer, item) {
 					continue;
 				}
-				let line_id = item.options.line_id.unwrap_or(item_index as u32 % TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
-				let line_options = ToonLineDrawOptions {
+				let line_id = item.options.line_id.unwrap_or(item_index as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
+				let line_options = LineDrawOptions {
 					joint_matrices: item.options.joint_matrices,
 					morph_weights: item.options.morph_weights,
 					is_culled: item.options.is_culled,
@@ -1373,7 +1393,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 선의 판 묶음 그리기. (원본 flushLineGroups, 모은 묶음마다 행렬과 번호를 이어 담아 인스턴스 그리기 한 번, 묶음과 모은 것을 비운다)
 	//==============================================================================
-	fn flush_line_groups(&self, gl: &GlContext, screen_outline: &mut ToonScreenOutline, line_batch: &mut LineBatch) {
+	fn flush_line_groups(&self, gl: &GlContext, screen_outline: &mut ScreenOutline, line_batch: &mut LineBatch) {
 		let mut ordered_matrices: Vec<Matrix4> = Vec::new();
 		let mut ordered_ids: Vec<u32> = Vec::new();
 		for group in line_batch.group_list.iter() {
@@ -1384,7 +1404,7 @@ impl<'a> DrawQueue3D<'a> {
 				ordered_ids.push(line_batch.id_list[position]);
 			}
 			let item = &self.item_list[group.item_index];
-			let line_options = ToonLineDrawOptions {
+			let line_options = LineDrawOptions {
 				joint_matrices: None,
 				morph_weights: item.options.morph_weights,
 				is_culled: item.options.is_culled,

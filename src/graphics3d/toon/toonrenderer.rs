@@ -773,12 +773,12 @@ const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 13] = [
 ];
 
 thread_local! {
-	/// 툰 셰이더. (원본 TOON_SHADER, ShaderLibrary 의 "vanilla/toon", 재질 키워드는 그리기 낱말, 장면 키워드는 빛 낱말, 패스는 몸, 바깥선 껍데기, 그림자 깊이)
+	/// 툰 셰이더. (원본 TOON_SHADER, ShaderLibrary 의 "vanilla/toon", 재질 키워드는 그리기 낱말, 장면 키워드는 빛 낱말, 패스는 몸, 바깥선 껍데기, 그림자 깊이, 깊이와 노멀)
 	/// - 꺼진 키워드는 TOON_FEATURE_DEFINE_LIST 차례로 TOON_NO_ 정의가 된다. (compose_toon_program_sources 의 disabled_features)
 	/// - shadow_caster 패스의 알파 시험(is_alpha_tested)은 alpha_cutoff 를 준 그리기의 그림자 깊이다. (유니티 URP ShadowCaster 의 _ALPHATEST_ON)
 	static TOON_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
 		name: "vanilla/toon",
-		pass_list: &[ShaderPass::Forward, ShaderPass::Outline, ShaderPass::ShadowCaster],
+		pass_list: &[ShaderPass::Forward, ShaderPass::Outline, ShaderPass::ShadowCaster, ShaderPass::DepthNormals],
 		material_keyword_list: &TOON_DRAW_FEATURE_LIST,
 		scene_keyword_list: &TOON_LIGHT_FEATURE_LIST,
 		keyword_order: &TOON_FEATURE_DEFINE_LIST,
@@ -1891,6 +1891,10 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 /// - 몸 패스는 두 마스크가 모든 갈래를 켰으면 기본 몸이고, 아니면 꺼진 갈래를 지운 몸이다. 바깥선과 그림자 깊이는 갈래를 지우지 않는다.
 //==============================================================================
 fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	// 깊이와 노멀 판은 재질과 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판)
+	if request.pass == Some(ShaderPass::DepthNormals) {
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed));
+	}
 	let disabled_features: Vec<&str> = match (request.pass, request.material_keyword_mask) {
 		(Some(ShaderPass::Forward), Some(material_keyword_mask)) => {
 			let scene_keyword_mask = request.scene_keyword_mask.unwrap_or(TOON_LIGHT_FEATURE_ALL);

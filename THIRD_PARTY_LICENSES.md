@@ -584,7 +584,7 @@ SOFTWARE.
 No notice is required for these. They are listed so that the origin of the code is clear.
 
 - `src/effect/screeneffect.rs`, `src/effect/shadersprite.rs`, `src/graphics3d/toon/toonvfx.rs` (hash21, hashPoint): the fmix32 finalizer of MurmurHash3 by Austin Appleby (https://github.com/aappleby/smhasher/blob/master/src/MurmurHash3.cpp): "MurmurHash3 was written by Austin Appleby, and is placed in the public domain. The author hereby disclaims copyright to this source code."
-- `src/effect/screeneffect.rs` (tonemap), `src/graphics3d/toon/toonpostprocess.rs`: the ACES filmic curve fit by Krzysztof Narkowicz (https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/): "Fitted curve's HLSL source code (free to use under public domain CC0 or MIT license)". Used under CC0.
+- `src/effect/screeneffect.rs` (tonemap), `src/graphics3d/postprocessstack.rs`: the ACES filmic curve fit by Krzysztof Narkowicz (https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/): "Fitted curve's HLSL source code (free to use under public domain CC0 or MIT license)". Used under CC0.
 - The environment BRDF fit of `src/graphics3d/humanskinrenderer.rs` and the shader hash above are written for this engine. (The split sum integral is fitted by the engine's own least squares, not taken from another fit)
 ### Example assets (examples/assets/ancientmountain, toonshading, timelineshowcase, tilemapshowcase)
 

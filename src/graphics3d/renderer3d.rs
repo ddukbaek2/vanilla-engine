@@ -103,7 +103,7 @@ pub const TOON_INSTANCE_MATRIX_NAME: &str = "instanceMatrix";
 /// 인스턴스 꼴에서 엔진이 곱하는 색으로 읽는 이름. (수 4)
 pub const TOON_INSTANCE_TINT_NAME: &str = "instanceTint";
 
-/// 인스턴스 꼴에서 화면 공간 바깥선이 인스턴스마다의 선 번호로 읽는 이름. (수 1, 1 ~ TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID)
+/// 인스턴스 꼴에서 화면 공간 바깥선이 인스턴스마다의 선 번호로 읽는 이름. (수 1, 1 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID)
 pub const TOON_INSTANCE_LINE_ID_NAME: &str = "instanceLineId";
 
 /// 선 번호 어트리뷰트의 자리. (사용자 어트리뷰트의 마지막 자리, 선의 판 셰이더가 이 자리에서 읽는다)
@@ -1409,12 +1409,12 @@ impl Renderer3D {
 	/// # 예제
 	/// 선형 색 공간 렌더러를 짓고 같은 값으로 후처리와 화면 바깥선 짓기
 	/// ```rust,no_run
-	/// use vanilla::{ColorSpace, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, ToonRendererOptions, ToonScreenOutline, ToonScreenOutlineOptions};
+	/// use vanilla::{ColorSpace, PostProcessStack, PostProcessStackOptions, ToonRenderer, ToonRendererOptions, ScreenOutline, ScreenOutlineOptions};
 	///
 	/// fn create_linear_set(gl: &vanilla::GlContext) -> Result<(), String> {
 	/// 	let renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear })?;
-	/// 	let post_process = ToonPostProcess::new_with_options(gl, 320, 180, ToonPostProcessOptions { color_space: renderer.get_color_space(), ..ToonPostProcessOptions::default() })?;
-	/// 	let screen_outline = ToonScreenOutline::new_with_options(gl, ToonScreenOutlineOptions { color_space: renderer.get_color_space() })?;
+	/// 	let post_process = PostProcessStack::new_with_options(gl, 320, 180, PostProcessStackOptions { color_space: renderer.get_color_space(), ..PostProcessStackOptions::default() })?;
+	/// 	let screen_outline = ScreenOutline::new_with_options(gl, ScreenOutlineOptions { color_space: renderer.get_color_space() })?;
 	/// 	assert_eq!(post_process.get_color_space(), ColorSpace::Linear);
 	/// 	assert_eq!(screen_outline.get_color_space(), ColorSpace::Linear);
 	/// 	Ok(())

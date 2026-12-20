@@ -513,7 +513,7 @@ fn morph_shader_sources_match_original() {
 	assert_eq!(sources.solid_vertex_shader, read_field("solidmorph"), "모프 몸 정점 셰이더 글");
 	assert_eq!(sources.outline_vertex_shader, read_field("outlinemorph"), "모프 껍데기 정점 셰이더 글");
 	assert_eq!(sources.depth_vertex_shader, read_field("depthmorph"), "모프 깊이 정점 셰이더 글");
-	assert_eq!(crate::graphics3d::toon::toonscreenoutline::LINE_MORPH_VERTEX_SHADER, read_field("linemorph"), "모프 선의 판 정점 셰이더 글");
+	assert_eq!(crate::graphics3d::screenoutline::LINE_MORPH_VERTEX_SHADER, read_field("linemorph"), "모프 선의 판 정점 셰이더 글");
 	assert_eq!(ToonScreenOutline::read_program_sources(ColorSpace::Gamma, false)[0].0, read_field("lineplain"), "모프를 끈 선의 판 정점 셰이더 글");
 }
 

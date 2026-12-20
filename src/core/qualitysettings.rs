@@ -51,7 +51,7 @@ const POINT_LIGHT_LIMIT_MAXIMUM: i32 = 8;
 /// 사람 피부 그림자 표본 수의 상한. (HumanSkinRenderer 의 표본 표 길이와 같다)
 const SKIN_SHADOW_SAMPLE_COUNT_MAXIMUM: i32 = 24;
 
-/// 블룸 반복 수 상한의 가장 큰 값. (0 은 제한 없음, ToonPostProcess::set_bloom_maximum_iteration_count 와 같은 범위)
+/// 블룸 반복 수 상한의 가장 큰 값. (0 은 제한 없음, PostProcessStack::set_bloom_maximum_iteration_count 와 같은 범위)
 const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 
 /// 툰 기능 비트의 상한. (원본 Number.MAX_SAFE_INTEGER, JSON 으로 두 엔진이 같은 값을 주고받는다)
@@ -222,9 +222,9 @@ pub enum QualityItem {
 	ScreenSpaceReflectionResolutionScale,
 	/// 화면 공간 반사 광선 걸음 수. (정수, 1 ~ 256)
 	ScreenSpaceReflectionStepCount,
-	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, ToonPostProcess::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
+	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, PostProcessStack::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
 	GlareStreakCount,
-	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, ToonPostProcess::set_glare 의 pass_count 와 같은 범위)
+	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, PostProcessStack::set_glare 의 pass_count 와 같은 범위)
 	GlarePassCount,
 	/// 보기 노멀 판(MRT)을 쓸 때 지을지. (참, 거짓)
 	ViewNormalTarget,
@@ -727,9 +727,9 @@ pub enum QualityValue {
 	ScreenSpaceReflectionResolutionScale(f64),
 	/// 화면 공간 반사 광선 걸음 수. (정수, 1 ~ 256)
 	ScreenSpaceReflectionStepCount(i32),
-	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, ToonPostProcess::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
+	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, PostProcessStack::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
 	GlareStreakCount(i32),
-	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, ToonPostProcess::set_glare 의 pass_count 와 같은 범위)
+	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, PostProcessStack::set_glare 의 pass_count 와 같은 범위)
 	GlarePassCount(i32),
 	/// 보기 노멀 판(MRT)을 쓸 때 지을지. (참, 거짓)
 	ViewNormalTarget(bool),
@@ -941,9 +941,9 @@ pub struct QualityValues {
 	pub screen_space_reflection_resolution_scale: f64,
 	/// 화면 공간 반사 광선 걸음 수. (정수, 1 ~ 256)
 	pub screen_space_reflection_step_count: i32,
-	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, ToonPostProcess::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
+	/// 렌즈 글레어 줄 수. (반올림한 정수, 2 ~ 8, PostProcessStack::set_glare 의 streak_count 와 같은 범위. 글레어를 켜는 것은 게임 몫)
 	pub glare_streak_count: i32,
-	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, ToonPostProcess::set_glare 의 pass_count 와 같은 범위)
+	/// 렌즈 글레어 줄마다 흐림 패스 수. (반올림한 정수, 1 ~ 4, PostProcessStack::set_glare 의 pass_count 와 같은 범위)
 	pub glare_pass_count: i32,
 	/// 보기 노멀 판(MRT)을 쓸 때 지을지. (참, 거짓)
 	pub view_normal_target: bool,
@@ -2331,7 +2331,7 @@ fn read_device_limits_from_gl(gl: &GlContext) -> Option<QualityDeviceLimits> {
 	if has_anisotropic_extension {
 		maximum_anisotropy = unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) };
 	}
-	let is_float_color_supported = crate::graphics3d::toon::toonpostprocess::ToonPostProcess::is_float_color_supported(gl);
+	let is_float_color_supported = crate::graphics3d::postprocessstack::PostProcessStack::is_float_color_supported(gl);
 	Some(QualityDeviceLimits {
 		maximum_sample_count,
 		maximum_anisotropy,
