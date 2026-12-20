@@ -21,6 +21,7 @@
 //!   반사 램프(set_specular_ramp 의 칸이나 램프 텍스처의 반사 줄)가 있으면 0.5 문턱과 색 대신 블린 퐁 값을 램프 좌표로 읽은 색이다. (ToonLightResponse 머리말)
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
+//! - 림 그늘(set_rim_shade)은 가장자리(프레넬)의 확산에 색을 곱해 그늘처럼 어둡게, 역광(set_backlight, ToonBacklight)은 해가 뒤에 있을 때 가장자리에 빛을 더한다. (셈은 ToonLightResponse 머리말, lilToon 의 RimShade, 逆光ライト)
 //! - 빛 색 쓰기(set_light_color_usage): 색마다 빛 색을 곱할지 고른다. 끄면 바탕, 그늘, 하이라이트는 빛의 세기(0.299 R + 0.587 G + 0.114 B)만, 림과 매트캡과 천사 고리와 바깥선은 빛을 받지 않는다. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 켬)
 //!   참 거짓 말고 0 ~ 1 몫(set_light_color_usage_amount, ToonLightColorUsageAmount)도 받아 그 몫만큼 빛 색을 섞는다. (true 는 1, false 는 0, lilToon 의 ライトのモノクロ化 를 색마다 둔 꼴, get_light_color_usage_amount 는 늘 몫으로 준다)
 //! - 빛 세기 막기(set_light_intensity_limited): 빛마다 받은 몫을 1 로 막는다. 해와 채움 빛은 채널마다 1 로 자르고, 점광과 스포트라이트는 감쇠까지 곱한 색의 세기가 1 을 넘으면 세기로 나눈다.
@@ -61,6 +62,7 @@ use crate::graphics3d::toon::toonlightresponse::ToonLightResponse;
 pub use crate::graphics3d::lightenvironment::ToonPointLight;
 pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonRimLight, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, TOON_MAXIMUM_BAND_STEPS};
 pub use crate::graphics3d::toon::toonlightresponse::{ToonRampTextureOptions, ToonSpecularRamp, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
+pub use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonRimShade};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 장면 빛의 상한과 같다)
 pub const TOON_MAXIMUM_POINT_LIGHTS: usize = LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS;
@@ -329,6 +331,75 @@ impl ToonLightSet {
 	//==============================================================================
 	pub fn get_shade_rim_light(&self) -> ToonShadeRimLight {
 		self.light_response.get_shade_rim_light()
+	}
+
+	//==============================================================================
+	/// 림 그늘 설정. (ToonLightResponse::set_rim_shade, 가장자리의 확산에 색을 곱한다, 세기가 0 이하면 없음)
+	///
+	/// # 인자
+	/// - `color`: 곱할 선형 색. [r, g, b]
+	/// - `strength`: 세기. (0 ~ 1, 0 이면 없음)
+	/// - `border`: 그늘이 갈리는 프레넬 값. (원본 기본 0.5)
+	/// - `feather`: 경계의 반 너비. (원본 기본 0.1)
+	/// - `fresnel_power`: 프레넬 거듭제곱. (원본 기본 1)
+	/// - `normal_strength`: 노멀 맵을 따르는 몫. (원본 기본 1)
+	///
+	/// # 예제
+	/// 림 그늘을 걸었다가 세기 0 으로 끄기
+	/// ```rust
+	/// use vanilla::ToonLightSet;
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// light_set.set_rim_shade([0.3, 0.3, 0.45], 0.7, 0.5, 0.1, 1.5, 1.0);
+	/// assert_eq!(light_set.get_rim_shade().border, 0.5);
+	/// light_set.set_rim_shade([0.5, 0.5, 0.5], 0.0, 0.5, 0.1, 1.0, 1.0);
+	/// assert_eq!(light_set.get_rim_shade().strength, 0.0);
+	/// ```
+	//==============================================================================
+	pub fn set_rim_shade(&mut self, color: [f64; 3], strength: f64, border: f64, feather: f64, fresnel_power: f64, normal_strength: f64) {
+		self.light_response.set_rim_shade(color, strength, border, feather, fresnel_power, normal_strength);
+	}
+
+	//==============================================================================
+	/// 림 그늘 반환.
+	///
+	/// # 돌려줌
+	/// 림 그늘. (색, 세기, 범위, 흐림, 프레넬 거듭제곱, 노멀 맵을 따르는 몫)
+	//==============================================================================
+	pub fn get_rim_shade(&self) -> ToonRimShade {
+		self.light_response.get_rim_shade()
+	}
+
+	//==============================================================================
+	/// 역광 설정. (ToonLightResponse::set_backlight, 해가 뒤에 있을 때 가장자리에 드는 빛, 색이 모두 0 이하면 없음)
+	///
+	/// # 인자
+	/// - `backlight`: 역광. (ToonBacklight::default() 는 없음)
+	///
+	/// # 예제
+	/// 역광을 걸었다가 기본값으로 끄기
+	/// ```rust
+	/// use vanilla::{ToonBacklight, ToonLightSet};
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// light_set.set_backlight(ToonBacklight { color: [1.0, 0.75, 0.5], is_backface_disabled: false, ..ToonBacklight::default() });
+	/// assert!(!light_set.get_backlight().is_backface_disabled);
+	/// light_set.set_backlight(ToonBacklight::default());
+	/// assert_eq!(light_set.get_backlight().color, [0.0; 3]);
+	/// ```
+	//==============================================================================
+	pub fn set_backlight(&mut self, backlight: ToonBacklight) {
+		self.light_response.set_backlight(backlight);
+	}
+
+	//==============================================================================
+	/// 역광 반환.
+	///
+	/// # 돌려줌
+	/// 역광.
+	//==============================================================================
+	pub fn get_backlight(&self) -> ToonBacklight {
+		self.light_response.get_backlight()
 	}
 
 	//==============================================================================

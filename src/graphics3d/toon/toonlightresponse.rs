@@ -22,6 +22,13 @@
 //!   해와 점광, 스포트라이트 모두에 선다. 기본 세기 0 이면 없다.
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
+//! - 림 그늘(set_rim_shade): 림을 그늘로 쓴다. 프레넬 f = pow(1 - max(dot(N, V), 0), fresnel_power) 를 border 에서 feather 너비로 가른 값 x 세기 x 림 마스크(마스크 텍스처 G 와 그리기의 rim_scale)만큼
+//!   확산(해, 바탕빛, 채움 빛, 점광)에 림 그늘 색을 곱한다. N 은 모형 노멀과 노멀 맵을 얹은 노멀을 normal_strength 로 섞은 것이다. 기본 세기 0 이면 없다.
+//!   lilToon RimShade (<https://lilxyzw.github.io/lilToon/ja_JP/color/rimshade.html>) "挙動としてはリムライトがそのまま影として動作するようになったもの"
+//! - 역광(set_backlight): 해가 뒤에 있을 때 가장자리에 드는 빛을 림에 더한다. (T 는 해 쪽, V 는 카메라 쪽)
+//!   범위 값 e = mix(dot(N, -T) x 0.5 + 0.5, 1 - max(dot(N, V), 0), view_influence) 를 border 에서 feather 너비로 가르고, mix(1, max(dot(-T, V), 0), directivity) 를 곱한다.
+//!   receives_shadow 면 해 그림자를 곱하고, is_backface_disabled 면 뒷면(gl_FrontFacing 이 거짓)에서 끈다. 색 x 해 빛 색(림의 빛 색 쓰기) x 림 마스크로 더한다. 기본 색 0 이면 없다.
+//!   lilToon 逆光ライト (<https://lilxyzw.github.io/lilToon/ja_JP/reflections/backlight.html>) "光が後ろから当たった状態（逆光）で特に効果が出るようになっています。" (문서에 셈이 없어 칸 이름과 뜻으로 지은 셈이다)
 //! - 빛 색 쓰기(set_light_color_usage): 색마다 빛 색을 곱할지 고른다. 끄면 바탕, 그늘, 하이라이트는 빛의 세기(0.299 R + 0.587 G + 0.114 B)만, 림과 매트캡과 천사 고리와 바깥선은 빛을 받지 않는다. (유니티 툰 셰이더의 Is_LightColor_*, 기본 모두 켬)
 //!   set_light_color_usage_amount 는 참 거짓 대신 0 ~ 1 수(ToonLightColorUsageAmount)를 받아 그 몫만큼 섞는다. (true 는 1, false 는 0 과 같은 화면, lilToon 의 ライトのモノクロ化 를 색마다 둔 꼴)
 //!   바탕, 그늘, 하이라이트는 mix(빛의 세기, 빛 색, 몫), 나머지는 mix(흰색, 빛 색, 몫)이다. 흑백 값은 엔진의 세기 가중 그대로다. (lilToon 은 (R + G + B) / 3)
@@ -386,6 +393,91 @@ pub struct ToonRimLight {
 }
 
 //==============================================================================
+/// 림 그늘. (원본 getRimShade 의 꼴, 가장자리의 확산에 색을 곱한다, 세기 0 이면 없음)
+/// - 셈은 mix(1, color, smoothstep(border - feather, border + feather, pow(1 - max(dot(N, V), 0), fresnel_power)) x strength x 림 마스크) 를 확산에 곱한다.
+///   feather 가 화소 하나 너비(fwidth)보다 작으면 그 너비로 막는다. (림 마스크는 마스크 텍스처 G 와 그리기의 rim_scale)
+///
+/// # 예제
+/// 가장자리를 푸른 그늘로 어둡게
+/// ```rust
+/// use vanilla::{ToonLightSet, ToonRimShade};
+///
+/// let mut light_set = ToonLightSet::new();
+/// light_set.set_rim_shade([0.35, 0.38, 0.55], 0.8, 0.6, 0.15, 2.0, 1.0);
+/// let rim_shade: ToonRimShade = light_set.get_rim_shade();
+/// assert_eq!((rim_shade.strength, rim_shade.fresnel_power), (0.8, 2.0));
+/// assert_eq!(ToonRimShade::default().strength, 0.0);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonRimShade {
+	/// 곱할 선형 색. ([r, g, b], 검정에 가까울수록 진한 그늘, 기본 [0.5, 0.5, 0.5])
+	pub color: [f64; 3],
+	/// 세기. (0 ~ 1, 기본 0 이면 없음)
+	pub strength: f64,
+	/// 그늘이 갈리는 프레넬 값. (기본 0.5, 작을수록 넓다)
+	pub border: f64,
+	/// 경계의 반 너비. (기본 0.1, 0 이상)
+	pub feather: f64,
+	/// 프레넬 거듭제곱. (기본 1, 클수록 가늘다, 0.0001 이상)
+	pub fresnel_power: f64,
+	/// 노멀 맵을 따르는 몫. (기본 1, 0 이면 모형 노멀만, 0 ~ 1)
+	pub normal_strength: f64,
+}
+
+impl Default for ToonRimShade {
+	//==============================================================================
+	/// 기본값. (원본 생성자의 림 그늘과 같다, 세기 0 이라 없음)
+	//==============================================================================
+	fn default() -> Self {
+		ToonRimShade { color: [0.5; 3], strength: 0.0, border: 0.5, feather: 0.1, fresnel_power: 1.0, normal_strength: 1.0 }
+	}
+}
+
+//==============================================================================
+/// 역광. (원본 setBacklight 의 꼴, 해가 뒤에 있을 때 가장자리에 드는 빛, 색이 모두 0 이하면 없음)
+/// - 셈은 smoothstep(border - feather, border + feather, e) x mix(1, max(dot(-T, V), 0), directivity) 에 그림자 받기와 뒷면 끄기를 곱한 몫으로 색 x 해 빛 색을 림에 더한다.
+///   e = mix(dot(N, -T) x 0.5 + 0.5, 1 - max(dot(N, V), 0), view_influence), T 는 해 쪽, V 는 카메라 쪽이다. feather 가 화소 하나 너비보다 작으면 그 너비로 막는다.
+///
+/// # 예제
+/// 해가 뒤에 있을 때 가장자리에 서는 따뜻한 역광
+/// ```rust
+/// use vanilla::{ToonBacklight, ToonLightSet};
+///
+/// let mut light_set = ToonLightSet::new();
+/// light_set.set_backlight(ToonBacklight { color: [0.9, 0.7, 0.45], border: 0.4, feather: 0.08, ..ToonBacklight::default() });
+/// let backlight = light_set.get_backlight();
+/// assert_eq!((backlight.directivity, backlight.is_backface_disabled), (1.0, true));
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonBacklight {
+	/// 더할 선형 색. ([r, g, b], 기본 [0, 0, 0] 이면 없음)
+	pub color: [f64; 3],
+	/// 범위 값이 갈리는 자리. (기본 0.35)
+	pub border: f64,
+	/// 경계의 반 너비. (기본 0.05, 0 이상)
+	pub feather: f64,
+	/// 해가 뒤에 있는 몫을 따르는 몫. (0 ~ 1, 기본 1, 0 이면 해가 앞이어도 켜진다)
+	pub directivity: f64,
+	/// 범위 값이 프레넬(시선 방향)을 따르는 몫. (0 ~ 1, 기본 1, 0 이면 해 반대쪽 반 램버트)
+	pub view_influence: f64,
+	/// 해 그림자를 받는지. (기본 true)
+	pub receives_shadow: bool,
+	/// 뒷면에서 끄는지. (기본 true)
+	pub is_backface_disabled: bool,
+}
+
+impl Default for ToonBacklight {
+	//==============================================================================
+	/// 기본값. (원본 생성자의 역광과 같다, 색 0 이라 없음)
+	//==============================================================================
+	fn default() -> Self {
+		ToonBacklight { color: [0.0; 3], border: 0.35, feather: 0.05, directivity: 1.0, view_influence: 1.0, receives_shadow: true, is_backface_disabled: true }
+	}
+}
+
+//==============================================================================
 /// 하이라이트. (세기, 블린 퐁 지수, 부드러움 0 ~ 1, 선형 색)
 ///
 /// # 예제
@@ -432,6 +524,10 @@ pub struct ToonLightResponse {
 	version: u64,
 	rim_light: ToonRimLight,
 	shade_rim_light: ToonShadeRimLight,
+	/// 림 그늘.
+	rim_shade: ToonRimShade,
+	/// 역광.
+	backlight: ToonBacklight,
 	light_color_usage: ToonLightColorUsageAmount,
 	/// 빛마다 받은 몫을 1 로 막는지.
 	is_light_intensity_limited: bool,
@@ -467,6 +563,8 @@ impl Clone for ToonLightResponse {
 			version: self.version,
 			rim_light: self.rim_light,
 			shade_rim_light: self.shade_rim_light,
+			rim_shade: self.rim_shade,
+			backlight: self.backlight,
 			light_color_usage: self.light_color_usage,
 			is_light_intensity_limited: self.is_light_intensity_limited,
 			specular: self.specular,
@@ -492,6 +590,8 @@ impl ToonLightResponse {
 			version: 0,
 			rim_light: ToonRimLight { color: [0.0; 3], power: 0.0, feather: 1.0, light_mask: 0.0 },
 			shade_rim_light: ToonShadeRimLight { color: [0.0; 3], power: 0.0 },
+			rim_shade: ToonRimShade::default(),
+			backlight: ToonBacklight::default(),
 			light_color_usage: ToonLightColorUsageAmount::default(),
 			is_light_intensity_limited: true,
 			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
@@ -576,6 +676,73 @@ impl ToonLightResponse {
 	//==============================================================================
 	pub fn get_shade_rim_light(&self) -> ToonShadeRimLight {
 		self.shade_rim_light
+	}
+
+	//==============================================================================
+	/// 림 그늘 설정. (원본 setRimShade, 림을 그늘로, 가장자리의 확산에 색을 곱한다, 세기가 0 이하면 없음, 셈은 ToonRimShade)
+	///
+	/// # 인자
+	/// - `color`: 곱할 선형 색. [r, g, b] (검정에 가까울수록 진한 그늘)
+	/// - `strength`: 세기. (0 ~ 1 로 자른다, 0 이면 없음)
+	/// - `border`: 그늘이 갈리는 프레넬 값. (원본 기본 0.5, 작을수록 넓다)
+	/// - `feather`: 경계의 반 너비. (원본 기본 0.1, 음수는 0)
+	/// - `fresnel_power`: 프레넬 거듭제곱. (원본 기본 1, 클수록 가늘다, 0.0001 아래는 0.0001)
+	/// - `normal_strength`: 노멀 맵을 따르는 몫. (원본 기본 1, 0 이면 모형 노멀만, 0 ~ 1 로 자른다)
+	///
+	/// # 예제
+	/// 가장자리를 푸른 그늘로 어둡게
+	/// ```rust
+	/// use vanilla::ToonLightResponse;
+	///
+	/// let mut light_response = ToonLightResponse::new();
+	/// light_response.set_rim_shade([0.35, 0.38, 0.55], 0.8, 0.6, 0.15, 2.0, 1.0);
+	/// assert_eq!(light_response.get_rim_shade().strength, 0.8);
+	/// ```
+	//==============================================================================
+	pub fn set_rim_shade(&mut self, color: [f64; 3], strength: f64, border: f64, feather: f64, fresnel_power: f64, normal_strength: f64) {
+		self.rim_shade = ToonRimShade { color, strength: strength.clamp(0.0, 1.0), border, feather: feather.max(0.0), fresnel_power: fresnel_power.max(0.0001), normal_strength: normal_strength.clamp(0.0, 1.0) };
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 림 그늘 반환. (원본 getRimShade, 기본 세기 0 은 없음)
+	///
+	/// # 돌려줌
+	/// 림 그늘. (색, 세기, 범위, 흐림, 프레넬 거듭제곱, 노멀 맵을 따르는 몫)
+	//==============================================================================
+	pub fn get_rim_shade(&self) -> ToonRimShade {
+		self.rim_shade
+	}
+
+	//==============================================================================
+	/// 역광 설정. (원본 setBacklight, 해가 뒤에 있을 때 가장자리에 드는 빛, 색이 모두 0 이하면 없음, 셈은 ToonBacklight)
+	///
+	/// # 인자
+	/// - `backlight`: 역광. (feather 는 음수면 0, directivity 와 view_influence 는 0 ~ 1 로 자른다, 원본에서 주지 않은 칸은 ToonBacklight::default() 의 값)
+	///
+	/// # 예제
+	/// 해가 뒤에 있을 때 가장자리에 서는 따뜻한 역광
+	/// ```rust
+	/// use vanilla::{ToonBacklight, ToonLightResponse};
+	///
+	/// let mut light_response = ToonLightResponse::new();
+	/// light_response.set_backlight(ToonBacklight { color: [0.9, 0.7, 0.45], border: 0.4, feather: 0.08, ..ToonBacklight::default() });
+	/// assert_eq!(light_response.get_backlight().view_influence, 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_backlight(&mut self, backlight: ToonBacklight) {
+		self.backlight = ToonBacklight { feather: backlight.feather.max(0.0), directivity: backlight.directivity.clamp(0.0, 1.0), view_influence: backlight.view_influence.clamp(0.0, 1.0), ..backlight };
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 역광 반환. (원본 getBacklight, 기본 색 [0, 0, 0] 은 없음)
+	///
+	/// # 돌려줌
+	/// 역광.
+	//==============================================================================
+	pub fn get_backlight(&self) -> ToonBacklight {
+		self.backlight
 	}
 
 	//==============================================================================

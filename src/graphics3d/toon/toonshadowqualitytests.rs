@@ -235,7 +235,7 @@ fn toon_shadow_follows_quality_settings() {
 	let reduced = draw_frame(gl, &mut renderer, &scene, &shadow_map, &shadow_atlas);
 	let feature_mask_followed = renderer.get_feature_quality_mask();
 	renderer.set_feature_quality_mask(0);
-	assert_eq!((feature_mask_before, feature_mask_followed, renderer.get_feature_quality_mask(), renderer.is_quality_following(QualityItem::ToonFeatureMask), reduced.error), (0, 8 * 4194304, 0, false, 0), "툰 기능 덜기가 품질 항목 ToonFeatureMask 를 따름");
+	assert_eq!((feature_mask_before, feature_mask_followed, renderer.get_feature_quality_mask(), renderer.is_quality_following(QualityItem::ToonFeatureMask), reduced.error), (0, (8 + 1048576 + 2097152) * 4194304, 0, false, 0), "툰 기능 덜기가 품질 항목 ToonFeatureMask 를 따름 (매트캡을 덜면 기대는 matcapTransform, matcapNormalTexture 도)");
 	engine.get_quality_settings_mut().clear_value(QualityItem::ToonFeatureMask);
 	// 받기를 끄는 설정 함수.
 	renderer.set_shadow_enabled(false);

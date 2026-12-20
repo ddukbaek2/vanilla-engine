@@ -655,31 +655,37 @@ mod keyword_word_tests {
 
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 다섯은 남긴 비트 14 를 건너뛴 15 ~ 19. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 일곱은 남긴 비트 14 를 건너뛴 15 ~ 21. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 19);
+		assert_eq!(toon_draw_list.len(), 21);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
 		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
 		assert_eq!(toon_shader.read_material_keyword_bit("sunOverride"), 262144);
 		assert_eq!(toon_shader.read_material_keyword_bit("rampRowControl"), 524288);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288);
-		// 툰 빛 갈래 14 개는 비트 0 ~ 13. (더하는 갈래 rampRows 12, specularRamp 13)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp");
+		assert_eq!(toon_shader.read_material_keyword_bit("matcapTransform"), 1048576);
+		assert_eq!(toon_shader.read_material_keyword_bit("matcapNormalTexture"), 2097152);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152);
+		// 툰 빛 갈래 16 개는 비트 0 ~ 15. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 16383);
+		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
+		assert_eq!(toon_shader.read_scene_keyword_bit("backlight"), 32768);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 65535);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
-		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 13);
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 14);
 		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("matcapNormalTexture"), 0), 0);
+		assert_eq!(toon_shader.read_sampler_name_list(toon_shader.read_material_keyword_bit("matcap") | toon_shader.read_material_keyword_bit("matcapNormalTexture"), 0).join(","), "matcapTexture,matcapNormalTexture");
 
 		// 2. 남긴 비트를 건너뛴 자리: 키워드 29 개면 비트 0 ~ 13, 15 ~ 29 를 받는다.
 		let wide_shader = create_shader(29, 22, LOD_FADE_BIT | MORPH_BIT);
