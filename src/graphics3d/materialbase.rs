@@ -4,7 +4,7 @@
 //!   (원본은 MaterialBase 를 상속한다. 러스트는 컴포넌트의 ComponentBase 와 get_component_base 처럼 담아서 내준다)
 //! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
 //!   유니티 Material(renderQueue, EnableKeyword), 언리얼 Blend Mode 와 Two Sided, 고도 BaseMaterial3D, three.js Material(side, depthTest, depthWrite, alphaTest) 의 공통 칸과 같은 자리다.
-//! - 이 판에서는 값을 담아 두기만 하고 렌더러는 아직 읽지 않는다. 그리기는 지금처럼 렌더러와 그리기 꼴(그리기 옵션)이 정한다.
+//! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다. 그 밖의 값은 담아 두기만 하고 렌더러는 아직 읽지 않는다. 그리기는 지금처럼 렌더러와 그리기 꼴(그리기 옵션)이 정한다.
 //! - 셰이더 조각과 이름은 생성 때 받고 바뀌지 않는다. (ToonMaterial 이 몸 셰이더에 끼운다, 렌더러가 번호로 프로그램을 캐시한다)
 //! - 값을 바꾸는 함수는 &self 로 받고(Cell, RefCell), 값이 실제로 바뀔 때만 바뀜 차례 번호(get_version)를 하나 올린다.
 //==============================================================================
