@@ -6,6 +6,7 @@
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
 //!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 하나씩만 켠 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
+//!   툰 후처리는 곡선마다 색 표를 건 것과 뺀 합성, 글레어, 모서리 어둠 셋, 캡슐 가림 둘(GTAO 와 곱한 키우기, 캡슐만)을 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
 //!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
@@ -446,6 +447,18 @@ fn main() {
 	with_label("툰 후처리 글레어", || {
 		post_process.begin(gl, [0.0, 0.0, 0.0]);
 		post_process.end(gl, None, [0, 0, 16, 16]);
+	});
+	// 모서리 어둠 셋과 캡슐 가림 둘. (GTAO 와 캡슐을 곱한 키우기, 캡슐만, 미리 짓기로 짓는다)
+	post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+	post_process.set_capsule_occlusion(Some(&vanilla::ToonCapsuleOcclusion { capsules: vec![vanilla::ToonCapsule { start: [0.0, 0.0, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..vanilla::ToonCapsuleOcclusion::default() }));
+	with_label("툰 후처리 모서리 어둠과 캡슐 가림", || {
+		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+		prewarm.wait(gl, &mut post_process);
+	});
+	post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
+	with_label("툰 후처리 캡슐 가림만", || {
+		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+		prewarm.wait(gl, &mut post_process);
 	});
 	let error = unsafe { count_gl.get_error() };
 

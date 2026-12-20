@@ -49,6 +49,11 @@ harness = false
 name = "toonambientocclusion"
 harness = false
 
+# 툰 캐릭터 캡슐 가림 찍기 시험. (원본 tests/graphics3d/tooncapsuleocclusionchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "tooncapsuleocclusion"
+harness = false
+
 [[test]]
 name = "toonoutlinefast"
 harness = false

@@ -11,7 +11,7 @@
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
-//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임.
+//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
@@ -26,7 +26,7 @@ use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::toon::toonmaterial::{ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
-use crate::graphics3d::toon::toonpostprocess::{ToonColorLookup, ToonGlare, ToonPostProcess, ToonPostProcessOptions, ToonToneMapping};
+use crate::graphics3d::toon::toonpostprocess::{ToonCapsule, ToonCapsuleOcclusion, ToonColorLookup, ToonGlare, ToonPostProcess, ToonPostProcessOptions, ToonToneMapping};
 use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::toon::toonscreenoutline::ToonScreenOutline;
 use crate::graphics3d::toon::toonvfx::ToonVfx;
@@ -315,6 +315,22 @@ fn program_source_hash_matches_table() {
 		}
 		occlusion_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
 		occlusion_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	run_step(table, "toonpostprocess/capsuleocclusion", || {
+		let mut capsule_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("캡슐 가림 후처리");
+		capsule_post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+		capsule_post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [0.0, 0.2, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		capsule_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = capsule_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		capsule_post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
+		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		capsule_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
 	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
 	assert_eq!(gl_error, 0, "GL 오류 없음");

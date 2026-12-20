@@ -29,6 +29,8 @@
 //!   반 해상도 GTAO(Jimenez 2016) → 가로 흐림 → 세로 흐림과 온 해상도로 키우기, 세 패스다. 흐림은 깊이와 노멀로 가장자리를 지킨다.
 //!   노멀과 깊이는 화면 바깥선(ToonScreenOutline)의 선의 판을 다시 쓴다. 바깥선이 없는 장면은 선은 긋지 않고 선의 판만 그리는 get_ambient_occlusion_prepass() 를 쓴다.
 //!   ToonDrawQueue::set_post_process(이것) 이면 줄이 선의 판 뒤, 몸 앞에 draw_ambient_occlusion 을 부르고 렌더러에 결과를 건다. 몸 셰이더는 바탕빛(하늘과 땅 빛)에 곱하고, 직접 빛 몫만큼 해, 채움빛, 점광의 확산과 반사광에도 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, 몫 0 이면 바탕빛에만)
+//! - 캐릭터 캡슐 가림: set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules, strength, maximum_distance })) 로 월드 캡슐(8 개까지, 게임이 뼈 자리로 프레임마다)을 건다. (기본 없음, 언리얼 Capsule Shadows 의 캡슐 간접 가림 갈래)
+//!   모서리 어둠의 키우기 패스가 화소의 자리와 노멀로 캡슐 가림을 곱해 같은 판에 쓴다. 모서리 어둠을 끄고 캡슐만 걸면 같은 판에 캡슐 가림만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로다.
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
 //! - 후처리 뒤 그리기: add_after_post_process_pass(콜백) 로 이번 프레임 end 에서 합성(톤매핑, 블룸, 색 보정)을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing)
 //!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
@@ -272,6 +274,70 @@ void main() {
 	fragmentColor = vec4(1.0 - intensity * (1.0 - visibility), packDepth(depth));
 }
 ");
+/// 캐릭터 캡슐 가림 셈. (원본 AMBIENT_OCCLUSION_CAPSULE_CHUNK, 언리얼 Capsule Shadows 의 캡슐 간접 가림 갈래, 캐릭터를 뼈 자리의 캡슐로 보고 둘레 바닥과 벽을 엷게 어둡힌다)
+/// - 캡슐마다 선분에서 화소와 가장 가까운 점 c 의 구로 가림을 센다. d = c - p, a = clamp(dot(n, d / |d|), 0, 1) x (r / |d|)^2 x (1 - smoothstep(최대 x 0.5, 최대, |d|)).
+///   보임 = 캡슐마다 clamp(1 - a x 세기, 0, 1) 의 곱. (구 가림 해석식 Quilez 2006 <https://iquilezles.org/articles/sphereao/> 를 캡슐로 넓힌 근사라 짐작이다, 셈 원문은 못 찾았다)
+/// - 자리와 노멀은 보기 공간이다. (캡슐은 그릴 때 보기 행렬로 옮겨 넘긴다) 유니폼 17 칸: 시작(xyz, w 반지름) 8, 끝(xyz, w 최대 거리) 8, 개수와 세기.
+macro_rules! ambient_occlusion_capsule_chunk {
+	() => {
+		"
+uniform vec4 capsuleStarts[8];
+uniform vec4 capsuleEnds[8];
+uniform vec2 capsuleParameters;
+float readCapsuleVisibility(vec3 position, vec3 normal) {
+	float visibility = 1.0;
+	int capsuleCount = int(capsuleParameters.x + 0.5);
+	for (int index = 0; index < 8; ++index) {
+		if (index >= capsuleCount) {
+			break;
+		}
+		vec3 start = capsuleStarts[index].xyz;
+		vec3 segment = capsuleEnds[index].xyz - start;
+		float along = clamp(dot(position - start, segment) / max(dot(segment, segment), 0.000001), 0.0, 1.0);
+		vec3 delta = start + segment * along - position;
+		float capsuleDistance = max(length(delta), 0.0001);
+		float radiusRatio = capsuleStarts[index].w / capsuleDistance;
+		float maximumDistance = capsuleEnds[index].w;
+		float occlusion = clamp(dot(normal, delta / capsuleDistance), 0.0, 1.0) * radiusRatio * radiusRatio * (1.0 - smoothstep(maximumDistance * 0.5, maximumDistance, capsuleDistance));
+		visibility *= clamp(1.0 - occlusion * capsuleParameters.y, 0.0, 1.0);
+	}
+	return visibility;
+}
+"
+	};
+}
+/// 키우기의 마지막 줄. (원본 AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE, 키우기에 캡슐 가림을 얹은 갈래는 키우기 글에서 이 줄만 바꾸고 main 앞에 캡슐 셈을 넣는다, 기본 키우기 글은 그대로)
+const AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE: &str = "fragmentColor = vec4(1.0 - intensity * (1.0 - visibility), packDepth(depth));";
+/// 캡슐 가림을 곱한 키우기의 마지막 줄. (원본 AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE)
+const AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE: &str = "fragmentColor = vec4((1.0 - intensity * (1.0 - visibility)) * readCapsuleVisibility(position, normal), packDepth(depth));";
+/// 캡슐 가림만. (원본 AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER, GTAO 를 끄고 캡슐만 켠 프레임, 선의 판 해상도로 키우기와 같은 판에 r 캡슐 보임, gba 깊이 24 비트를 쓴다)
+const AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER: &str = concat!(ambient_occlusion_common_chunk!(), ambient_occlusion_capsule_chunk!(), "
+vec3 packDepth(float depth) {
+	float value = floor(depth * 16777215.0 + 0.5);
+	float high = floor(value / 65536.0);
+	float middle = floor((value - high * 65536.0) / 256.0);
+	return vec3(high, middle, value - high * 65536.0 - middle * 256.0) / 255.0;
+}
+void main() {
+	ivec2 pixel = ivec2(gl_FragCoord.xy);
+	float depth = readDepth(pixel);
+	if (depth >= 1.0) {
+		fragmentColor = vec4(1.0);
+		return;
+	}
+	fragmentColor = vec4(readCapsuleVisibility(readViewPosition(pixel, depth), readViewNormal(pixel)), packDepth(depth));
+}
+");
+/// 캡슐 가림 캡슐 수 한도. (원본 CAPSULE_OCCLUSION_MAXIMUM_COUNT, 셰이더 배열 크기)
+const CAPSULE_OCCLUSION_MAXIMUM_COUNT: usize = 8;
+
+//==============================================================================
+/// 키우기에 캡슐 가림을 곱한 셰이더 글. (원본 AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_FRAGMENT_SHADER, GTAO 와 캡슐을 함께 켠 프레임, 결과 = 세기를 건 GTAO 보임 x 캡슐 보임)
+/// - 키우기 글의 main 앞에 캡슐 셈을 넣고 마지막 줄만 바꾼다. (원본과 같은 바꾸기, 글자까지 같다)
+//==============================================================================
+fn read_capsule_upsample_fragment_shader() -> String {
+	AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER.replacen("void main() {", concat!(ambient_occlusion_capsule_chunk!(), "void main() {"), 1).replacen(AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE, AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE, 1)
+}
 
 // 판을 덮어쓰기 앞에 비울 값. (옛 내용을 읽어 들이지 않게 하는 비우기. invalidate_framebuffer 는 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙어 쓰지 않는다, 원본 ZERO_CLEAR_FLOAT_VALUE)
 const ZERO_CLEAR_FLOAT_VALUE: [f32; 4] = [0.0; 4];
@@ -1119,6 +1185,8 @@ const PREWARM_UNIT_GLARE: u32 = 3;
 const PREWARM_UNIT_AMBIENT_OCCLUSION: u32 = 5;
 /// 모서리 어둠의 미리 그리기. (원본 ambientOcclusionPrepass)
 const PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS: u32 = 6;
+/// 캡슐 가림 패스. (원본 capsuleOcclusion, GTAO 를 켰으면 캡슐을 곱한 키우기, 껐으면 캡슐만 쓰는 패스)
+const PREWARM_UNIT_CAPSULE_OCCLUSION: u32 = 7;
 
 //==============================================================================
 /// 밝힌 자리. (가운데, 안쪽과 바깥 반지름, 보기와 투영의 역행렬)
@@ -1210,6 +1278,14 @@ pub struct ToonPostProcess {
 	ambient_occlusion_target: Option<AmbientOcclusionTarget>,
 	/// 바깥선이 없는 장면의 노멀과 깊이 미리 그리기. (선은 긋지 않는다)
 	ambient_occlusion_prepass: Option<ToonScreenOutline>,
+	/// 캐릭터 캡슐 가림 설정. (원본 #capsuleOcclusion, 캡슐이 없으면 꺼짐)
+	capsule_occlusion: ToonCapsuleOcclusion,
+	/// 키우기에 캡슐 가림을 곱한 패스. (원본 #capsuleOcclusionUpsamplePass, GTAO 와 캡슐을 함께 켠 프레임, 처음 셀 때 짓는다)
+	capsule_occlusion_upsample_pass: Option<FullscreenPass>,
+	/// 캡슐 가림만 쓰는 패스. (원본 #capsuleOcclusionPass, GTAO 를 끄고 캡슐만 켠 프레임, 처음 셀 때 짓는다)
+	capsule_occlusion_pass: Option<FullscreenPass>,
+	/// 품질 단계가 건 모서리 어둠 켬. (원본 #qualityAmbientOcclusion, 품질 항목 AmbientOcclusion 을 따르는 동안 캡슐 가림도 이 값을 따른다, 아직 걸지 않았으면 None)
+	quality_ambient_occlusion: Cell<Option<bool>>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 톤매핑 뒤 화면 색의 곡선, Gamma 는 pow 1 / 2.2, Linear 는 sRGB 표준 곡선)
 	color_space: ColorSpace,
 	/// 이번 프레임의 후처리 뒤 그리기. (원본 #afterPostProcessPassList, end 가 넣은 차례로 부르고 비운다)
@@ -1296,6 +1372,60 @@ impl Default for ToonAmbientOcclusion {
 	//==============================================================================
 	fn default() -> Self {
 		ToonAmbientOcclusion { is_enabled: false, intensity: 0.5, radius: 0.5, resolution_scale: 0.5, direct_lighting_strength: 0.0 }
+	}
+}
+
+//==============================================================================
+/// 캐릭터 캡슐 가림의 캡슐 하나. (원본 setCapsuleOcclusion 의 capsules 원소 { start, end, radius }, 월드 자리)
+///
+/// # 예제
+/// 오른 다리 캡슐
+/// ```rust
+/// use vanilla::ToonCapsule;
+///
+/// let capsule = ToonCapsule { start: [0.15, 0.1, 0.0], end: [0.15, 0.8, 0.0], radius: 0.12 };
+/// assert_eq!(capsule.radius, 0.12);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonCapsule {
+	/// 선분 시작. ([x, y, z] 월드)
+	pub start: [f64; 3],
+	/// 선분 끝. ([x, y, z] 월드)
+	pub end: [f64; 3],
+	/// 반지름. (월드 길이, 0 이상으로 자름)
+	pub radius: f64,
+}
+
+//==============================================================================
+/// 캐릭터 캡슐 가림 설정. (원본 setCapsuleOcclusion, getCapsuleOcclusion 의 { capsules, strength, maximumDistance })
+///
+/// # 예제
+/// 기본값 읽기
+/// ```rust
+/// use vanilla::ToonCapsuleOcclusion;
+///
+/// let capsule_occlusion = ToonCapsuleOcclusion::default();
+/// assert!(capsule_occlusion.capsules.is_empty());
+/// assert_eq!((capsule_occlusion.strength, capsule_occlusion.maximum_distance), (1.0, None));
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToonCapsuleOcclusion {
+	/// 캡슐 목록. (월드, 8 개까지, 넘는 것은 버린다, 비었으면 꺼짐)
+	pub capsules: Vec<ToonCapsule>,
+	/// 세기. (0 ~ 1 로 자름, 기본 1)
+	pub strength: f64,
+	/// 가림이 닿는 최대 거리. (월드 길이, 0.0001 이상, None 이면 캡슐마다 반지름 x 4)
+	pub maximum_distance: Option<f64>,
+}
+
+impl Default for ToonCapsuleOcclusion {
+	//==============================================================================
+	/// 기본값. (캡슐 없음, 세기 1, 최대 거리는 반지름 x 4)
+	//==============================================================================
+	fn default() -> Self {
+		ToonCapsuleOcclusion { capsules: Vec::new(), strength: 1.0, maximum_distance: None }
 	}
 }
 
@@ -1412,6 +1542,10 @@ impl ToonPostProcess {
 			ambient_occlusion_passes: None,
 			ambient_occlusion_target: None,
 			ambient_occlusion_prepass: None,
+			capsule_occlusion: ToonCapsuleOcclusion::default(),
+			capsule_occlusion_upsample_pass: None,
+			capsule_occlusion_pass: None,
+			quality_ambient_occlusion: Cell::new(None),
 			color_space: options.color_space,
 			after_post_process_pass_list: RefCell::new(Vec::new()),
 			after_post_process_framebuffer: Cell::new(None),
@@ -3265,6 +3399,7 @@ impl ToonPostProcess {
 			let mut ambient_occlusion = self.ambient_occlusion.get();
 			if is_ambient_occlusion_following {
 				ambient_occlusion.is_enabled = quality_values.ambient_occlusion;
+				self.quality_ambient_occlusion.set(Some(quality_values.ambient_occlusion));
 			}
 			if is_ambient_occlusion_resolution_following && quality_values.ambient_occlusion_resolution_scale.is_finite() {
 				ambient_occlusion.resolution_scale = quality_values.ambient_occlusion_resolution_scale.clamp(0.25, 1.0);
@@ -3288,7 +3423,8 @@ impl ToonPostProcess {
 	/// 지금 설정이 그릴 때 쓸 프로그램을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp, 언리얼 PSO 미리 캐시 꼴)
 	/// - 처음 쓸 때 짓던 것을 앞당긴다. 품질 단계를 따르는 항목은 지금 품질 값을 먼저 건다. (begin 과 같다) 이미 지은 것과 생성 때 짓는 것(기본 합성, 블룸, 다단 블룸)은 칸에 넣지 않는다.
 	///   칸: 톤매핑 곡선과 색 표에 맞는 합성, FXAA(켰거나 후처리 뒤 그리기가 있을 때), 후처리 뒤 그리기의 옮기기(FXAA 를 끄고 후처리 뒤 그리기가 있을 때),
-	///   글레어 셋(블룸과 함께 켰을 때), 모서리 어둠 셋(켰을 때), 모서리 어둠의 미리 그리기(켜고 options 로 줬을 때).
+	///   글레어 셋(블룸과 함께 켰을 때), 모서리 어둠 셋(켰을 때), 캡슐 가림 패스(캡슐 가림이 걸렸을 때, GTAO 를 켰으면 캡슐을 곱한 키우기, 껐으면 캡슐만 쓰는 패스),
+	///   모서리 어둠의 미리 그리기(GTAO 나 캡슐 가림이 걸리고 options 로 줬을 때).
 	///   (원본은 기본 블룸의 넓게 읽는 밝은 곳 뽑기도 칸으로 짓는다. 러스트 BloomEffect 는 해상도 배율을 걸 때 그것을 지어 둔다)
 	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. (전체 화면 패스는 작아 병렬 컴파일에 맡기지 않는다) 걷는 쪽은 이 후처리다.
 	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
@@ -3323,6 +3459,7 @@ impl ToonPostProcess {
 		let is_after_post_process_drawn = options.is_after_post_process_drawn || !self.after_post_process_pass_list.borrow().is_empty();
 		let is_fxaa_enabled = self.is_fxaa_enabled.get();
 		let is_ambient_occlusion_enabled = self.ambient_occlusion.get().is_enabled;
+		let is_capsule_occlusion_applied = self.is_capsule_occlusion_applied();
 		let mut unit_list = Vec::new();
 		let composite_pass_key = self.read_composite_define_list().join(" ");
 		if !composite_pass_key.is_empty() && !self.composite_pass_table.borrow().contains_key(&composite_pass_key) {
@@ -3340,7 +3477,10 @@ impl ToonPostProcess {
 		if self.ambient_occlusion_passes.is_none() && is_ambient_occlusion_enabled {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION));
 		}
-		if self.ambient_occlusion_prepass.is_none() && is_ambient_occlusion_enabled && options.is_ambient_occlusion_prepass_drawn {
+		if is_capsule_occlusion_applied && (if is_ambient_occlusion_enabled { self.capsule_occlusion_upsample_pass.is_none() } else { self.capsule_occlusion_pass.is_none() }) {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_CAPSULE_OCCLUSION));
+		}
+		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied) && options.is_ambient_occlusion_prepass_drawn {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS));
 		}
 		ShaderProgramPrewarm::new(unit_list)
@@ -3396,6 +3536,9 @@ impl ToonPostProcess {
 			for pass in passes.iter() {
 				pass.destroy(gl);
 			}
+		}
+		for capsule_occlusion_pass in [self.capsule_occlusion_upsample_pass.take(), self.capsule_occlusion_pass.take()].into_iter().flatten() {
+			capsule_occlusion_pass.destroy(gl);
 		}
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
@@ -3523,13 +3666,94 @@ impl ToonPostProcess {
 	}
 
 	//==============================================================================
-	/// 모서리 어둠을 켰는지. (원본 isAmbientOcclusionEnabled)
+	/// 모서리 어둠 판을 셀지. (원본 isAmbientOcclusionEnabled, GTAO 를 켰거나 캡슐 가림이 걸렸으면 true)
+	/// - 그리기 줄은 이것으로 선의 판(없으면 미리 그리기), draw_ambient_occlusion, 몸의 모서리 어둠 프로그램을 고른다. GTAO 만의 켬은 get_ambient_occlusion().is_enabled.
 	///
 	/// # 돌려줌
-	/// set_ambient_occlusion 으로 켰으면 true.
+	/// set_ambient_occlusion 으로 켰거나 is_capsule_occlusion_applied 면 true.
 	//==============================================================================
 	pub fn is_ambient_occlusion_enabled(&self) -> bool {
-		self.ambient_occlusion.get().is_enabled
+		self.ambient_occlusion.get().is_enabled || self.is_capsule_occlusion_applied()
+	}
+
+	//==============================================================================
+	/// 캐릭터 캡슐 가림 설정. (원본 setCapsuleOcclusion, 언리얼 Capsule Shadows 의 캡슐 간접 가림 갈래, 기본 없음)
+	/// - 캐릭터를 뼈 자리의 캡슐로 보고 둘레 바닥과 벽을 엷게 어둡힌다. 캡슐은 월드 자리이고 게임이 뼈 자리로 프레임마다 다시 건다. (8 개까지, 넘는 것은 버린다)
+	/// - 셈: 캡슐마다 선분에서 화소와 가장 가까운 점 c, d = c - p, a = clamp(dot(n, d / |d|), 0, 1) x (r / |d|)^2 x (1 - smoothstep(최대 x 0.5, 최대, |d|)),
+	///   보임 = 캡슐마다 clamp(1 - a x 세기, 0, 1) 의 곱이다. 구 가림 해석식(Quilez 2006 <https://iquilezles.org/articles/sphereao/>)을 캡슐로 넓힌 근사라 짐작이다. (셈 원문은 못 찾았다)
+	///   최대 거리 밖의 화소는 보임이 정확히 1 이라 화면이 그대로다. 캡슐 표면 자체(노멀이 캡슐 바깥을 보는 곳)는 내적이 0 이라 어둡히지 않는다.
+	/// - 자리: 모서리 어둠의 키우기 패스가 화소의 자리(깊이와 역투영)와 노멀(선의 판)로 캡슐 보임을 곱해 모서리 어둠 판에 쓴다. (결과 = 세기를 건 GTAO 보임 x 캡슐 보임)
+	///   GTAO 를 끄고(set_ambient_occlusion(false, ..)) 캡슐만 걸면 같은 판에 캡슐 보임만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로이고 직접 빛 몫(set_ambient_occlusion, set_ambient_occlusion_parameters 의 셋째 인자)을 같이 쓴다.
+	/// - 품질 항목 AmbientOcclusion 을 따르는 동안은 그 단계가 모서리 어둠을 끄면(Low, Medium) 캡슐 가림도 끈다. 엔진이 없으면 늘 건다.
+	///   단계와 상관없이 걸려면 set_quality_following(QualityItem::AmbientOcclusion, false) 나 set_ambient_occlusion 으로 그 항목의 따름을 끈다.
+	/// - None 이나 빈 캡슐 목록이면 끈다. 끄면 프로그램과 화면이 그대로다. 안에 베껴 두므로 프레임마다 불러도 처음 뒤로는 새로 잡지 않는다.
+	///
+	/// # 인자
+	/// - `capsule_occlusion`: 캡슐 가림. (None 이면 끔, 세기는 0 ~ 1 로, 반지름은 0 이상으로, 최대 거리는 0.0001 이상으로 자름)
+	///
+	/// # 예제
+	/// 캐릭터 다리와 몸의 캡슐을 프레임마다 걸기
+	/// ```rust,no_run
+	/// use vanilla::{ToonCapsule, ToonCapsuleOcclusion, ToonPostProcess};
+	///
+	/// fn apply_capsules(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut post_process = ToonPostProcess::new(gl, 320, 180)?;
+	/// 	let capsule_occlusion = ToonCapsuleOcclusion {
+	/// 		capsules: vec![
+	/// 			ToonCapsule { start: [-0.15, 0.1, 0.0], end: [-0.15, 0.8, 0.0], radius: 0.12 },
+	/// 			ToonCapsule { start: [0.15, 0.1, 0.0], end: [0.15, 0.8, 0.0], radius: 0.12 },
+	/// 			ToonCapsule { start: [0.0, 0.9, 0.0], end: [0.0, 1.4, 0.0], radius: 0.25 },
+	/// 		],
+	/// 		strength: 0.8,
+	/// 		..ToonCapsuleOcclusion::default()
+	/// 	};
+	/// 	post_process.set_capsule_occlusion(Some(&capsule_occlusion));
+	/// 	assert!(post_process.is_ambient_occlusion_enabled());
+	/// 	assert_eq!(post_process.get_capsule_occlusion().capsules.len(), 3);
+	/// 	post_process.set_capsule_occlusion(None);
+	/// 	assert!(!post_process.is_ambient_occlusion_enabled());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_capsule_occlusion(&mut self, capsule_occlusion: Option<&ToonCapsuleOcclusion>) {
+		let capsule_list = &mut self.capsule_occlusion.capsules;
+		capsule_list.clear();
+		if let Some(source) = capsule_occlusion {
+			for capsule in source.capsules.iter().take(CAPSULE_OCCLUSION_MAXIMUM_COUNT) {
+				capsule_list.push(ToonCapsule { start: capsule.start, end: capsule.end, radius: capsule.radius.max(0.0) });
+			}
+		}
+		let (strength, maximum_distance) = match capsule_occlusion {
+			Some(source) if !capsule_list.is_empty() => {
+				(source.strength, source.maximum_distance.map(|maximum_distance| maximum_distance.max(0.0001)))
+			}
+			_ => {
+				(1.0, None)
+			}
+		};
+		self.capsule_occlusion.strength = strength.clamp(0.0, 1.0);
+		self.capsule_occlusion.maximum_distance = maximum_distance;
+	}
+
+	//==============================================================================
+	/// 캐릭터 캡슐 가림 설정 반환. (원본 getCapsuleOcclusion)
+	///
+	/// # 돌려줌
+	/// 설정. (꺼졌으면 빈 목록, maximum_distance 가 None 이면 캡슐마다 반지름 x 4)
+	//==============================================================================
+	pub fn get_capsule_occlusion(&self) -> &ToonCapsuleOcclusion {
+		&self.capsule_occlusion
+	}
+
+	//==============================================================================
+	/// 캐릭터 캡슐 가림이 이번 프레임에 걸리는지. (원본 isCapsuleOcclusionApplied, 캡슐이 있고, 품질 항목 AmbientOcclusion 을 따르는 동안은 그 단계가 모서리 어둠을 켰을 때)
+	///
+	/// # 돌려줌
+	/// 걸리면 true.
+	//==============================================================================
+	pub fn is_capsule_occlusion_applied(&self) -> bool {
+		!self.capsule_occlusion.capsules.is_empty() && (!self.is_quality_following(QualityItem::AmbientOcclusion) || self.quality_ambient_occlusion.get() != Some(false))
 	}
 
 	//==============================================================================
@@ -3570,10 +3794,43 @@ impl ToonPostProcess {
 	/// 결과 텍스처. (draw_ambient_occlusion 과 같다)
 	//==============================================================================
 	pub fn draw_ambient_occlusion_with_prepass(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> Option<GlTexture> {
+		self.draw_ambient_occlusion_with_prepass_and_render_origin(gl, view_matrix, projection_matrix, None)
+	}
+
+	//==============================================================================
+	/// 미리 그리기의 선의 판으로 모서리 어둠 셈하기, 카메라 상대 렌더링. (draw_ambient_occlusion_with_render_origin 에 get_ambient_occlusion_prepass 의 선의 판을 준 것과 같다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬. (render_origin 을 주면 그 원점을 뺀 점을 받는 것)
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬.
+	/// - `render_origin`: 렌더 원점. ([x, y, z] f64, None 이면 월드 원점, 캡슐 자리에서 뺀다, 미리 그리기의 begin_line_ids_with_render_origin 과 같은 원점)
+	///
+	/// # 돌려줌
+	/// 결과 텍스처. (draw_ambient_occlusion 과 같다)
+	///
+	/// # 예제
+	/// 카메라 상대 렌더링에서 미리 그리기로 캡슐 가림 셈하기
+	/// ```rust,no_run
+	/// use vanilla::{Matrix4, ToonCapsule, ToonCapsuleOcclusion, ToonPostProcess};
+	///
+	/// fn draw_capsules(gl: &vanilla::GlContext, post_process: &mut ToonPostProcess, relative_view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: [f64; 3]) {
+	/// 	post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [1000.0, 0.2, 0.0], end: [1000.0, 1.2, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+	/// 	if let Ok(prepass) = post_process.get_ambient_occlusion_prepass(gl) {
+	/// 		if prepass.begin_line_ids_with_render_origin(gl, relative_view_matrix, projection_matrix, Some(render_origin)) {
+	/// 			prepass.end_line_ids(gl);
+	/// 		}
+	/// 	}
+	/// 	let texture = post_process.draw_ambient_occlusion_with_prepass_and_render_origin(gl, relative_view_matrix, projection_matrix, Some(render_origin));
+	/// 	assert!(texture.is_some());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_ambient_occlusion_with_prepass_and_render_origin(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> Option<GlTexture> {
 		let prepass = self.ambient_occlusion_prepass.take()?;
 		let texture = match prepass.get_line_target() {
 			Some(line_target) => {
-				self.draw_ambient_occlusion(gl, line_target, view_matrix, projection_matrix)
+				self.draw_ambient_occlusion_with_render_origin(gl, line_target, view_matrix, projection_matrix, render_origin)
 			}
 			None => {
 				None
@@ -3587,6 +3844,7 @@ impl ToonPostProcess {
 	/// 모서리 어둠 셈하기. (원본 drawAmbientOcclusion, 선의 판의 노멀과 깊이로 반 해상도 GTAO → 가로 흐림 → 세로 흐림과 키우기, 꺼졌으면 None)
 	/// - 결과 텍스처는 선의 판 크기의 RGBA8 이다. (r 세기를 건 보임, gba 깊이 24 비트) ToonRenderer::set_ambient_occlusion_texture 에 준다.
 	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 텍스처 유닛, 깊이 시험, 섞기, 가위, 면 가리기를 되돌린다.
+	/// - 캡슐 가림(set_capsule_occlusion)이 걸렸으면 키우기가 캡슐 보임을 곱하고, GTAO 를 껐으면 캡슐 보임만 쓰는 패스 하나만 그린다. (렌더 원점은 월드 원점)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -3598,8 +3856,44 @@ impl ToonPostProcess {
 	/// 결과 텍스처. 꺼졌거나 판이나 셰이더를 짓지 못하면 None.
 	//==============================================================================
 	pub fn draw_ambient_occlusion(&mut self, gl: &GlContext, line_target: &ToonLineTarget, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> Option<GlTexture> {
+		self.draw_ambient_occlusion_with_render_origin(gl, line_target, view_matrix, projection_matrix, None)
+	}
+
+	//==============================================================================
+	/// 모서리 어둠 셈하기, 카메라 상대 렌더링. (원본 drawAmbientOcclusion 의 넷째 인자 renderOrigin, draw_ambient_occlusion 과 같고 캡슐 자리에서 렌더 원점을 뺀다)
+	/// - 캡슐은 월드 자리라 카메라 상대 렌더링이면 선의 판과 같은 렌더 원점을 준다. (view_matrix 가 그 원점을 뺀 점을 받는 보기일 때)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `line_target`: 이번 프레임의 선의 판. (ToonScreenOutline::get_line_target)
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬. (render_origin 을 주면 그 원점을 뺀 점을 받는 것)
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬.
+	/// - `render_origin`: 렌더 원점. ([x, y, z] f64, None 이면 월드 원점, ToonScreenOutline::begin_line_ids_with_render_origin 과 같은 원점)
+	///
+	/// # 돌려줌
+	/// 결과 텍스처. 꺼졌거나 판이나 셰이더를 짓지 못하면 None.
+	///
+	/// # 예제
+	/// 바깥선의 선의 판으로 카메라 상대 렌더링의 캡슐 가림 셈하기
+	/// ```rust,no_run
+	/// use vanilla::{Matrix4, ToonCapsule, ToonCapsuleOcclusion, ToonPostProcess, ToonScreenOutline};
+	///
+	/// fn draw_capsules(gl: &vanilla::GlContext, post_process: &mut ToonPostProcess, outline: &mut ToonScreenOutline, relative_view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: [f64; 3]) {
+	/// 	post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [1000.0, 0.2, 0.0], end: [1000.0, 1.2, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+	/// 	if outline.begin_line_ids_with_render_origin(gl, relative_view_matrix, projection_matrix, Some(render_origin)) {
+	/// 		outline.end_line_ids(gl);
+	/// 	}
+	/// 	if let Some(line_target) = outline.get_line_target() {
+	/// 		let texture = post_process.draw_ambient_occlusion_with_render_origin(gl, line_target, relative_view_matrix, projection_matrix, Some(render_origin));
+	/// 		assert!(texture.is_some());
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_ambient_occlusion_with_render_origin(&mut self, gl: &GlContext, line_target: &ToonLineTarget, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> Option<GlTexture> {
 		let ambient_occlusion = self.ambient_occlusion.get();
-		if !ambient_occlusion.is_enabled {
+		let is_capsule_occlusion_applied = self.is_capsule_occlusion_applied();
+		if !ambient_occlusion.is_enabled && !is_capsule_occlusion_applied {
 			return None;
 		}
 		let width = line_target.width;
@@ -3609,14 +3903,25 @@ impl ToonPostProcess {
 		if !self.ensure_ambient_occlusion_target(gl, width, height, cell_width, cell_height) {
 			return None;
 		}
-		if !self.ensure_ambient_occlusion_passes(gl) {
+		if ambient_occlusion.is_enabled && !self.ensure_ambient_occlusion_passes(gl) {
 			return None;
 		}
-		let (target, passes) = match (self.ambient_occlusion_target.as_ref(), self.ambient_occlusion_passes.as_ref()) {
-			(Some(target), Some(passes)) => {
-				(target, passes)
+		if is_capsule_occlusion_applied && !self.ensure_capsule_occlusion_pass(gl, ambient_occlusion.is_enabled) {
+			return None;
+		}
+		let target = self.ambient_occlusion_target.as_ref()?;
+		let passes = if ambient_occlusion.is_enabled { Some(self.ambient_occlusion_passes.as_ref()?) } else { None };
+		let result_pass = match (is_capsule_occlusion_applied, ambient_occlusion.is_enabled, passes) {
+			(true, true, _) => {
+				self.capsule_occlusion_upsample_pass.as_ref()?
 			}
-			_ => {
+			(true, false, _) => {
+				self.capsule_occlusion_pass.as_ref()?
+			}
+			(false, _, Some(passes)) => {
+				&passes[2]
+			}
+			(false, _, None) => {
 				return None;
 			}
 		};
@@ -3660,40 +3965,47 @@ impl ToonPostProcess {
 				gl.uniform_1_f64(pass.get_uniform_location(gl, "planeTolerance").as_ref(), ambient_occlusion.radius * 0.1);
 			};
 
-			// 1. 반 해상도 GTAO. (빈 칸 유닛 2 에는 결과 판이 아닌 흐림 판을 묶어 둔다)
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.occlusion_framebuffer));
-			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
-			crate::core::glstatecache::viewport(gl, 0, 0, cell_width, cell_height);
-			let occlusion_pass = &passes[0];
-			bind_common(occlusion_pass, target.blur_texture);
-			gl.uniform_4_f64(occlusion_pass.get_uniform_location(gl, "projectionRow").as_ref(), projection_elements[3] as f64, projection_elements[7] as f64, projection_elements[11] as f64, projection_elements[15] as f64);
-			gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "isPerspective").as_ref(), if projection_elements[11].abs() > 0.5 { 1.0 } else { 0.0 });
-			gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "radius").as_ref(), ambient_occlusion.radius);
-			gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "pixelsPerUnit").as_ref(), 0.5 * (projection_elements[0] as f64).abs() * width as f64);
-			occlusion_pass.draw(gl);
+			// 1. ~ 3. 은 GTAO 를 켰을 때만. (캡슐만 걸면 4. 의 캡슐 패스 하나다)
+			if let Some(passes) = passes {
+				// 1. 반 해상도 GTAO. (빈 칸 유닛 2 에는 결과 판이 아닌 흐림 판을 묶어 둔다)
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.occlusion_framebuffer));
+				gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+				crate::core::glstatecache::viewport(gl, 0, 0, cell_width, cell_height);
+				let occlusion_pass = &passes[0];
+				bind_common(occlusion_pass, target.blur_texture);
+				gl.uniform_4_f64(occlusion_pass.get_uniform_location(gl, "projectionRow").as_ref(), projection_elements[3] as f64, projection_elements[7] as f64, projection_elements[11] as f64, projection_elements[15] as f64);
+				gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "isPerspective").as_ref(), if projection_elements[11].abs() > 0.5 { 1.0 } else { 0.0 });
+				gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "radius").as_ref(), ambient_occlusion.radius);
+				gl.uniform_1_f64(occlusion_pass.get_uniform_location(gl, "pixelsPerUnit").as_ref(), 0.5 * (projection_elements[0] as f64).abs() * width as f64);
+				occlusion_pass.draw(gl);
 
-			// 2. 가로 흐림. (반 해상도, GTAO 판에서 흐림 판으로)
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.blur_framebuffer));
-			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
-			bind_common(&passes[1], target.occlusion_texture);
-			gl.uniform_2_i32(passes[1].get_uniform_location(gl, "blurDirection").as_ref(), 1, 0);
-			passes[1].draw(gl);
+				// 2. 가로 흐림. (반 해상도, GTAO 판에서 흐림 판으로)
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.blur_framebuffer));
+				gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+				bind_common(&passes[1], target.occlusion_texture);
+				gl.uniform_2_i32(passes[1].get_uniform_location(gl, "blurDirection").as_ref(), 1, 0);
+				passes[1].draw(gl);
 
-			// 3. 세로 흐림. (반 해상도, 흐림 판에서 GTAO 판으로, 판 둘을 돌려 쓴다)
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.occlusion_framebuffer));
-			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
-			bind_common(&passes[1], target.blur_texture);
-			gl.uniform_2_i32(passes[1].get_uniform_location(gl, "blurDirection").as_ref(), 0, 1);
-			passes[1].draw(gl);
+				// 3. 세로 흐림. (반 해상도, 흐림 판에서 GTAO 판으로, 판 둘을 돌려 쓴다)
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.occlusion_framebuffer));
+				gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
+				bind_common(&passes[1], target.blur_texture);
+				gl.uniform_2_i32(passes[1].get_uniform_location(gl, "blurDirection").as_ref(), 0, 1);
+				passes[1].draw(gl);
+			}
 
-			// 4. 키우기. (선의 판 해상도, 세기를 건다)
+			// 4. 키우기. (선의 판 해상도, 세기를 건다, 캡슐 가림이 걸렸으면 캡슐 보임을 곱하고 GTAO 를 껐으면 캡슐 보임만)
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.result_framebuffer));
 			gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
 			crate::core::glstatecache::viewport(gl, 0, 0, width, height);
-			let upsample_pass = &passes[2];
-			bind_common(upsample_pass, target.occlusion_texture);
-			gl.uniform_1_f64(upsample_pass.get_uniform_location(gl, "intensity").as_ref(), ambient_occlusion.intensity);
-			upsample_pass.draw(gl);
+			bind_common(result_pass, target.occlusion_texture);
+			if ambient_occlusion.is_enabled {
+				gl.uniform_1_f64(result_pass.get_uniform_location(gl, "intensity").as_ref(), ambient_occlusion.intensity);
+			}
+			if is_capsule_occlusion_applied {
+				apply_capsule_occlusion_uniforms(gl, result_pass, &self.capsule_occlusion, view_elements, render_origin);
+			}
+			result_pass.draw(gl);
 
 			for unit in [2u32, 1, 0] {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit);
@@ -3720,7 +4032,7 @@ impl ToonPostProcess {
 	/// 결과 텍스처. (RGBA8, r 보임, gba 깊이)
 	//==============================================================================
 	pub fn get_ambient_occlusion_texture(&self) -> Option<GlTexture> {
-		match (self.ambient_occlusion.get().is_enabled, self.ambient_occlusion_target.as_ref()) {
+		match (self.is_ambient_occlusion_enabled(), self.ambient_occlusion_target.as_ref()) {
 			(true, Some(target)) => {
 				Some(target.result_texture)
 			}
@@ -3753,6 +4065,27 @@ impl ToonPostProcess {
 							}
 						}
 					}
+					return false;
+				}
+			}
+		}
+		true
+	}
+
+	//==============================================================================
+	/// 캡슐 가림 패스가 있게 하기. (원본 readCapsuleOcclusionUpsamplePass, readCapsuleOcclusionPass, 처음 셀 때 짓는다) 짓지 못하면 알리고 false.
+	/// - `is_upsample`: true 면 키우기에 캡슐 가림을 곱한 패스(GTAO 와 함께), false 면 캡슐 가림만 쓰는 패스.
+	//==============================================================================
+	fn ensure_capsule_occlusion_pass(&mut self, gl: &GlContext, is_upsample: bool) -> bool {
+		let slot = if is_upsample { &mut self.capsule_occlusion_upsample_pass } else { &mut self.capsule_occlusion_pass };
+		if slot.is_none() {
+			let pass = if is_upsample { FullscreenPass::new(gl, &read_capsule_upsample_fragment_shader()) } else { FullscreenPass::new(gl, AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER) };
+			match pass {
+				Ok(pass) => {
+					*slot = Some(pass);
+				}
+				Err(error) => {
+					eprintln!("[ToonPostProcess] 캡슐 가림 셰이더를 짓지 못했다. {}", error);
 					return false;
 				}
 			}
@@ -3844,6 +4177,37 @@ impl ToonPostProcess {
 	}
 }
 
+//==============================================================================
+/// 캡슐 가림 유니폼 걸기. (원본 applyCapsuleOcclusionUniforms, 캡슐을 렌더 원점을 빼고 보기 행렬로 옮겨 보기 공간 자리로, 쓰고 있는 프로그램에)
+/// - 시작 xyz 와 w 반지름, 끝 xyz 와 w 최대 거리(주지 않았으면 반지름 x 4), 개수와 세기. (셈 차례와 f64 셈은 원본과 같다)
+//==============================================================================
+fn apply_capsule_occlusion_uniforms(gl: &GlContext, pass: &FullscreenPass, capsule_occlusion: &ToonCapsuleOcclusion, elements: &[f32; 16], render_origin: Option<[f64; 3]>) {
+	let origin = render_origin.unwrap_or([0.0; 3]);
+	let mut start_values = [0.0f32; CAPSULE_OCCLUSION_MAXIMUM_COUNT * 4];
+	let mut end_values = [0.0f32; CAPSULE_OCCLUSION_MAXIMUM_COUNT * 4];
+	let element = |index: usize| elements[index] as f64;
+	let write_point = |values: &mut [f32], offset: usize, point: [f64; 3]| {
+		let x = point[0] - origin[0];
+		let y = point[1] - origin[1];
+		let z = point[2] - origin[2];
+		values[offset] = (element(0) * x + element(4) * y + element(8) * z + element(12)) as f32;
+		values[offset + 1] = (element(1) * x + element(5) * y + element(9) * z + element(13)) as f32;
+		values[offset + 2] = (element(2) * x + element(6) * y + element(10) * z + element(14)) as f32;
+	};
+	let capsule_count = capsule_occlusion.capsules.len().min(CAPSULE_OCCLUSION_MAXIMUM_COUNT);
+	for (index, capsule) in capsule_occlusion.capsules.iter().take(capsule_count).enumerate() {
+		write_point(&mut start_values, index * 4, capsule.start);
+		write_point(&mut end_values, index * 4, capsule.end);
+		start_values[index * 4 + 3] = capsule.radius as f32;
+		end_values[index * 4 + 3] = capsule_occlusion.maximum_distance.unwrap_or(capsule.radius * 4.0) as f32;
+	}
+	unsafe {
+		gl.uniform_4_f32_slice(pass.get_uniform_location(gl, "capsuleStarts").as_ref(), &start_values);
+		gl.uniform_4_f32_slice(pass.get_uniform_location(gl, "capsuleEnds").as_ref(), &end_values);
+		gl.uniform_2_f64(pass.get_uniform_location(gl, "capsuleParameters").as_ref(), capsule_count as f64, capsule_occlusion.strength);
+	}
+}
+
 impl ShaderProgramPrewarmSource for ToonPostProcess {
 	//==============================================================================
 	/// 미리 짓기 한 걸음. (원본 advancePrewarm, 칸을 finish_budget 개까지 그 자리에서 짓고 뺀다)
@@ -3872,6 +4236,9 @@ impl ShaderProgramPrewarmSource for ToonPostProcess {
 				}
 				PREWARM_UNIT_AMBIENT_OCCLUSION => {
 					self.ensure_ambient_occlusion_passes(gl);
+				}
+				PREWARM_UNIT_CAPSULE_OCCLUSION => {
+					self.ensure_capsule_occlusion_pass(gl, self.ambient_occlusion.get().is_enabled);
 				}
 				PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS => {
 					if let Err(error) = self.get_ambient_occlusion_prepass(gl) {
@@ -3916,6 +4283,31 @@ mod tests {
 		assert!(AMBIENT_OCCLUSION_BLUR_FRAGMENT_SHADER.ends_with(&blur), "흐림 셰이더가 원본과 다름");
 		let upsample = read_original_template("AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER", "AMBIENT_OCCLUSION_WEIGHT_CHUNK + `").expect("원본 키우기");
 		assert!(AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER.ends_with(&upsample), "키우기 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 캡슐 가림 조각과 캡슐만 셰이더, 키우기 셰이더의 바꿀 줄은 원본과 글자까지 같다. (키우기 캡슐 판은 기본 키우기에서 같은 두 바꿈으로 짓는다)
+	//==============================================================================
+	#[test]
+	fn capsule_occlusion_shaders_match_original() {
+		let capsule_upsample = read_capsule_upsample_fragment_shader();
+		assert_eq!(capsule_upsample.matches(ambient_occlusion_capsule_chunk!()).count(), 1);
+		assert!(capsule_upsample.contains(AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE));
+		assert!(!capsule_upsample.contains(AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE));
+		assert!(AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER.contains(AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE));
+		assert!(AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER.starts_with(concat!(ambient_occlusion_common_chunk!(), ambient_occlusion_capsule_chunk!())));
+		let Some(chunk) = read_original_template("AMBIENT_OCCLUSION_CAPSULE_CHUNK", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(ambient_occlusion_capsule_chunk!(), chunk, "캡슐 가림 조각이 원본과 다름");
+		let capsule = read_original_template("AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER", "AMBIENT_OCCLUSION_CAPSULE_CHUNK + `").expect("원본 캡슐만");
+		assert!(AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER.ends_with(&capsule), "캡슐만 셰이더가 원본과 다름");
+		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
+		let source = std::fs::read_to_string(format!("{}/src/graphics3d/toon/toonpostprocess.js", path)).expect("원본");
+		for (name, line) in [("AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE", AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE), ("AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE", AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE)] {
+			assert!(source.contains(&format!("const {} = \"{}\";", name, line)), "{} 가 원본과 다름", name);
+		}
 	}
 
 	//==============================================================================
