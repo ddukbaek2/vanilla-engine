@@ -12,7 +12,7 @@
 //! 대체 스키닝 버텍스 셰이더에 뼈 행렬 블록 끼우기
 //! ```rust
 //! use vanilla::{JOINT_BLOCK_GLSL, JOINT_BLOCK_MAXIMUM};
-//! let vertex_shader_source = format!("#version 300 es\nlayout(location = 0) in vec3 vertexPosition;\nlayout(location = 3) in uvec4 vertexJoints;\nlayout(location = 4) in vec4 vertexWeights;\n{}\nvoid main() {{\n\tmat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x] + vertexWeights.y * jointMatrices[vertexJoints.y];\n\tgl_Position = skinMatrix * vec4(vertexPosition, 1.0);\n}}", JOINT_BLOCK_GLSL);
+//! let vertex_shader_source = format!("#version 300 es\nlayout(location = 0) in vec3 vertexPosition;\nlayout(location = 5) in vec4 vertexJoints;\nlayout(location = 6) in vec4 vertexWeights;\n{}\nvoid main() {{\n\tmat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)] + vertexWeights.y * jointMatrices[int(vertexJoints.y)];\n\tgl_Position = skinMatrix * vec4(vertexPosition, 1.0);\n}}", JOINT_BLOCK_GLSL);
 //! assert!(vertex_shader_source.contains("uniform JointBlock"));
 //! assert_eq!(JOINT_BLOCK_MAXIMUM, 96);
 //! ```

@@ -20,12 +20,12 @@
 //!   - 원본 draw, draw_depth, draw_wireframe 의 마지막 인자 worldOffset 은 *_with_world_offset 함수다. (러스트에 기본 인자가 없음)
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use crate::core::graphic::GlTexture;
+use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::material::TEXTURE_UNIT_SHADOWMAP;
-use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
+use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
@@ -76,13 +76,13 @@ void applyMorphTargets(inout vec3 position, inout vec3 normal) {
 /// 모프 타깃 GLSL. (원본 MORPH_GLSL, 파생 렌더러가 대체 버텍스 셰이더에 넣어 쓴다)
 pub const MORPH_GLSL: &str = morphGlslSource!();
 
-/// 스키닝 버텍스 셰이더. (모프 타깃 → 조인트 4개 가중 혼합, 어트리뷰트 위치 고정)
+/// 스키닝 버텍스 셰이더. (모프 타깃 → 조인트 4개 가중 혼합, 어트리뷰트 위치는 엔진 표준 꼭짓점 꼴 ATTRIBUTE_LOCATIONS_3D, UV 는 vertexUv 의 xy)
 pub const SKINNED_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 vertexNormal;
-layout(location = 2) in vec2 vertexTextureCoordinate;
-layout(location = 3) in uvec4 vertexJoints;
-layout(location = 4) in vec4 vertexWeights;
+layout(location = 5) in vec4 vertexJoints;
+layout(location = 6) in vec4 vertexWeights;
+layout(location = 12) in vec4 vertexUv;
 uniform mat4 modelMatrix;
 uniform mat4 viewProjectionMatrix;
 uniform mat4 lightViewProjectionMatrix;
@@ -99,14 +99,14 @@ void main() {
 	vec3 morphedNormal = safeNormal;
 	applyMorphTargets(morphedPosition, morphedNormal);
 
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-		+ vertexWeights.y * jointMatrices[vertexJoints.y]
-		+ vertexWeights.z * jointMatrices[vertexJoints.z]
-		+ vertexWeights.w * jointMatrices[vertexJoints.w];
+	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 	vec4 skinnedPosition = modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 	worldPosition = skinnedPosition.xyz;
 	worldNormal = normalize(mat3(modelMatrix) * mat3(skinMatrix) * normalize(morphedNormal));
-	fragmentTextureCoordinate = vertexTextureCoordinate;
+	fragmentTextureCoordinate = vertexUv.xy;
 	lightSpacePosition = lightViewProjectionMatrix * skinnedPosition;
 	gl_Position = viewProjectionMatrix * skinnedPosition;
 }
@@ -261,11 +261,11 @@ void main() {
 	outputColor = vec4(color, 1.0);
 }");
 
-/// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함)
+/// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함, 엔진 표준 꼭짓점 꼴)
 const SKINNED_DEPTH_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
 layout(location = 0) in vec3 vertexPosition;
-layout(location = 3) in uvec4 vertexJoints;
-layout(location = 4) in vec4 vertexWeights;
+layout(location = 5) in vec4 vertexJoints;
+layout(location = 6) in vec4 vertexWeights;
 uniform mat4 modelMatrix;
 uniform mat4 lightViewProjectionMatrix;
 ", joint_block_glsl_source!(), "
@@ -274,10 +274,10 @@ void main() {
 	vec3 morphedPosition = vertexPosition;
 	vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
 	applyMorphTargets(morphedPosition, morphedNormal);
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-		+ vertexWeights.y * jointMatrices[vertexJoints.y]
-		+ vertexWeights.z * jointMatrices[vertexJoints.z]
-		+ vertexWeights.w * jointMatrices[vertexJoints.w];
+	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 	gl_Position = lightViewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 }
 ");
@@ -288,11 +288,11 @@ precision highp float;
 void main() {
 }";
 
-/// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력)
+/// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력, 엔진 표준 꼭짓점 꼴)
 const SKINNED_WIREFRAME_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
 layout(location = 0) in vec3 vertexPosition;
-layout(location = 3) in uvec4 vertexJoints;
-layout(location = 4) in vec4 vertexWeights;
+layout(location = 5) in vec4 vertexJoints;
+layout(location = 6) in vec4 vertexWeights;
 uniform mat4 modelMatrix;
 uniform mat4 viewProjectionMatrix;
 ", joint_block_glsl_source!(), "
@@ -301,10 +301,10 @@ void main() {
 	vec3 morphedPosition = vertexPosition;
 	vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
 	applyMorphTargets(morphedPosition, morphedNormal);
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-		+ vertexWeights.y * jointMatrices[vertexJoints.y]
-		+ vertexWeights.z * jointMatrices[vertexJoints.z]
-		+ vertexWeights.w * jointMatrices[vertexJoints.w];
+	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 	gl_Position = viewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 }
 ");
@@ -429,12 +429,16 @@ pub struct SkinnedModelRenderer {
 	light_angular_radius: f64,
 	/// PCSS 변형이 그림자 유닛을 날 깊이로 읽을 때 묶는 샘플러 객체. (처음 쓸 때 짓는다)
 	shadow_depth_sampler: Cell<Option<glow::Sampler>>,
+	/// 프로그램마다 읽는 꼭짓점 꼴. (SkinnedModel::read_vertex_layout, 표준 꼴이면 None, 처음 그릴 때 읽는다, 그리기가 &self 라 RefCell)
+	vertex_layout_list: RefCell<Vec<(GlProgram, Option<Rc<SkinnedVertexLayout>>)>>,
 }
 
 impl SkinnedModelRenderer {
 	//==============================================================================
 	/// 생성. (대체 프래그먼트 / 버텍스 셰이더 소스, None 이면 기본 PBR / 기본 스키닝)
-	/// - 대체 버텍스 셰이더는 같은 어트리뷰트 위치 / 출력 규약을 지켜야 한다.
+	/// - 대체 버텍스 셰이더는 같은 출력 규약을 지켜야 한다. 어트리뷰트는 이름으로 찾아 붙인다: 엔진 표준 꼭짓점 꼴 ATTRIBUTE_LOCATIONS_3D 의
+	///   vertexPosition 0, vertexNormal 1, vertexJoints 5(vec4), vertexWeights 6, vertexUv 12(xy UV, zw 2 번 UV)면 드로어블의 버텍스 어레이로 그대로 그리고,
+	///   옛 꼴(vertexTextureCoordinate 2, vertexJoints 3 의 uvec4, vertexWeights 4)이나 다른 자리면 그 자리와 형식에 맞춘 버텍스 어레이를 따로 지어 그린다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -534,6 +538,7 @@ impl SkinnedModelRenderer {
 			applied_quality_change_serial: Cell::new(None),
 			light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS,
 			shadow_depth_sampler: Cell::new(None),
+			vertex_layout_list: RefCell::new(Vec::new()),
 		})
 	}
 
@@ -655,6 +660,7 @@ impl SkinnedModelRenderer {
 			}
 		}
 		let is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, shader_program);
+		let vertex_layout = self.read_vertex_layout(gl, shader_program);
 
 		let skin_list = skinned_model.get_skin_list();
 		for drawable in skinned_model.get_drawable_list().iter() {
@@ -669,7 +675,7 @@ impl SkinnedModelRenderer {
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, shader_program, drawable);
 			drawable.material.apply_with_program(gl, shader_program);
-			draw_drawable_triangles(gl, drawable);
+			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 		}
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
@@ -1079,6 +1085,7 @@ impl SkinnedModelRenderer {
 			gl.uniform_matrix_4_f32_slice(light_view_projection_location.as_ref(), false, light_view_projection_elements);
 			gl.uniform_matrix_4_f32_slice(model_matrix_location.as_ref(), false, model_matrix_elements);
 		}
+		let vertex_layout = self.read_vertex_layout(gl, depth_shader_program);
 		let skin_list = skinned_model.get_skin_list();
 		for drawable in skinned_model.get_drawable_list().iter() {
 			let skin = match skin_list.get(drawable.skin_index) {
@@ -1091,7 +1098,7 @@ impl SkinnedModelRenderer {
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, depth_shader_program, drawable);
-			draw_drawable_triangles(gl, drawable);
+			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 		}
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
@@ -1427,14 +1434,27 @@ impl SkinnedModelRenderer {
 	pub fn get_wireframe_shader_program(&self) -> &ShaderProgram {
 		&self.wireframe_shader_program
 	}
+
+	//==============================================================================
+	/// 프로그램이 읽는 꼭짓점 꼴. (SkinnedModel::read_vertex_layout 을 프로그램마다 한 번 읽어 담아 둔다, 표준 꼴이면 None, 원본 readVertexLayout)
+	//==============================================================================
+	fn read_vertex_layout(&self, gl: &GlContext, shader_program: &ShaderProgram) -> Option<Rc<SkinnedVertexLayout>> {
+		let program = shader_program.get_program();
+		if let Some((_program, vertex_layout)) = self.vertex_layout_list.borrow().iter().find(|(listed_program, _vertex_layout)| *listed_program == program) {
+			return vertex_layout.clone();
+		}
+		let vertex_layout = SkinnedModel::read_vertex_layout(gl, shader_program).map(Rc::new);
+		self.vertex_layout_list.borrow_mut().push((program, vertex_layout.clone()));
+		vertex_layout
+	}
 }
 
 //==============================================================================
-/// 드로어블 삼각형 출력. (인덱스가 있으면 drawElements, 없으면 drawArrays)
+/// 드로어블 삼각형 출력. (인덱스가 있으면 drawElements, 없으면 drawArrays, vertex_array 는 프로그램의 꼭짓점 꼴에 맞춘 것)
 //==============================================================================
-fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable) {
+fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable, vertex_array: GlVertexArray) {
 	unsafe {
-		crate::core::glstatecache::bind_vertex_array(gl, Some(drawable.vertex_array));
+		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
 		if drawable.is_indexed {
 			crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
 		}

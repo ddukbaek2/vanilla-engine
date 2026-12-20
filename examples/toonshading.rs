@@ -3728,8 +3728,8 @@ const TOON_FRAGMENTSHADER_SOURCE: &str = r####"#version 300 es
 
 const HAIR_MASK_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 	layout(location = 0) in vec3 vertexPosition;
-	layout(location = 3) in uvec4 vertexJoints;
-	layout(location = 4) in vec4 vertexWeights;
+	layout(location = 5) in vec4 vertexJoints;
+	layout(location = 6) in vec4 vertexWeights;
 	uniform mat4 modelMatrix;
 	uniform mat4 viewProjectionMatrix;
 	${JOINT_BLOCK_GLSL}
@@ -3738,10 +3738,10 @@ const HAIR_MASK_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 		vec3 morphedPosition = vertexPosition;
 		vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
 		applyMorphTargets(morphedPosition, morphedNormal);
-		mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-			+ vertexWeights.y * jointMatrices[vertexJoints.y]
-			+ vertexWeights.z * jointMatrices[vertexJoints.z]
-			+ vertexWeights.w * jointMatrices[vertexJoints.w];
+		mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+			+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+			+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+			+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 		gl_Position = viewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 	}
 	"####;
@@ -3757,9 +3757,9 @@ const HAIR_MASK_FRAGMENTSHADER_SOURCE: &str = r####"#version 300 es
 const OUTLINE_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 	layout(location = 0) in vec3 vertexPosition;
 	layout(location = 1) in vec3 vertexNormal;
-	layout(location = 2) in vec2 vertexTextureCoordinate;
-	layout(location = 3) in uvec4 vertexJoints;
-	layout(location = 4) in vec4 vertexWeights;
+	layout(location = 5) in vec4 vertexJoints;
+	layout(location = 6) in vec4 vertexWeights;
+	layout(location = 12) in vec4 vertexUv;
 	uniform mat4 modelMatrix;
 	uniform mat4 viewProjectionMatrix;
 	${JOINT_BLOCK_GLSL}
@@ -3777,14 +3777,14 @@ const OUTLINE_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 		vec3 morphedPosition = vertexPosition;
 		vec3 morphedNormal = safeNormal;
 		applyMorphTargets(morphedPosition, morphedNormal);
-		mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-			+ vertexWeights.y * jointMatrices[vertexJoints.y]
-			+ vertexWeights.z * jointMatrices[vertexJoints.z]
-			+ vertexWeights.w * jointMatrices[vertexJoints.w];
+		mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+			+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+			+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+			+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 		vec4 skinnedPosition = modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 		worldNormal = normalize(mat3(modelMatrix) * mat3(skinMatrix) * normalize(morphedNormal));
-		fragmentTextureCoordinate = vertexTextureCoordinate;
-		float mask = useOutlineMask == 1 ? textureLod(outlineMaskTexture, vertexTextureCoordinate, 0.0).r : 1.0;
+		fragmentTextureCoordinate = vertexUv.xy;
+		float mask = useOutlineMask == 1 ? textureLod(outlineMaskTexture, vertexUv.xy, 0.0).r : 1.0;
 		vec4 clipPosition = viewProjectionMatrix * skinnedPosition;
 		vec3 clipNormal = mat3(viewProjectionMatrix) * worldNormal;
 		vec2 screenNormal = normalize(clipNormal.xy + vec2(0.000001, 0.0));

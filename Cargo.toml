@@ -168,6 +168,11 @@ harness = false
 name = "gputhroughput"
 harness = false
 
+# 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)
+[[test]]
+name = "skinnedvertexlayout"
+harness = false
+
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
 vanilla-engine-macros = { version = "0.4.2", path = "macros" }
