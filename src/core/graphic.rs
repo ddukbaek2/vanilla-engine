@@ -3485,7 +3485,11 @@ impl Graphic {
 				*offscreen_format
 			}
 			None => {
-				let offscreen_format = self.read_framebuffer_format(framebuffer);
+				let mut offscreen_format = self.read_framebuffer_format(framebuffer);
+				// 알파 없는 기본 프레임버퍼라도 RGB8 칸으로 옮기기를 막는 기기가 있어 처음 한 번 옮겨 보고 막히면 RGBA8 로 떠 온다. (원본과 같음)
+				if offscreen_format == OffscreenFormat::Rgb8 && !self.is_blit_to_format_allowed(framebuffer, offscreen_format)? {
+					offscreen_format = OffscreenFormat::Rgba8;
+				}
 				self.framebuffer_format_table.insert(framebuffer, offscreen_format);
 				offscreen_format
 			}
@@ -3501,6 +3505,33 @@ impl Graphic {
 		let backdrop_target = self.create_offscreen_target(framebuffer, offscreen_format, viewport_width, viewport_height)?;
 		self.backdrop_target_table.insert(offscreen_format, backdrop_target);
 		Ok(backdrop_target)
+	}
+
+	//==============================================================================
+	/// 프레임버퍼를 그 형식의 칸으로 blit_framebuffer 할 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 형식을 처음 고를 때 한 번)
+	/// - 알파 없는 멀티샘플 기본 프레임버퍼(웹 alpha: false, antialias)를 RGB8 칸으로 푸는 옮기기를 맥 인텔 GPU 의 ANGLE Metal(크롬 159, UHD Graphics 630)이
+	///   INVALID_OPERATION 으로 막는다. (RGBA8 칸은 된다) 막히면 칸이 비어 뒤 흐림이 검은 판을 흐렸다.
+	//==============================================================================
+	fn is_blit_to_format_allowed(&self, framebuffer: Option<GlFramebuffer>, offscreen_format: OffscreenFormat) -> Result<bool, String> {
+		unsafe {
+			for _ in 0..8 {
+				// 앞서 쌓인 오류를 비운다.
+				if self.gl.get_error() == glow::NO_ERROR {
+					break;
+				}
+			}
+		}
+		let probe_target = self.create_offscreen_target(framebuffer, offscreen_format, 1, 1)?;
+		let is_allowed = unsafe {
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, framebuffer);
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::DRAW_FRAMEBUFFER, Some(probe_target.framebuffer));
+			self.gl.blit_framebuffer(0, 0, 1, 1, 0, 0, 1, 1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			let is_allowed = self.gl.get_error() == glow::NO_ERROR;
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+			is_allowed
+		};
+		self.destroy_offscreen_target(probe_target);
+		Ok(is_allowed)
 	}
 
 	//==============================================================================
@@ -10172,7 +10203,8 @@ mod tests {
 					assert_eq!(corner_different_count, 0, "{} {} {} 둥근 꼴 밖의 영역 귀퉁이는 판 없는 장면과 같다", mode_name, shape_name, shape_index);
 					if *blend_mode != Some(BlendMode::Normal) {
 						assert!(band_pixel_count > 50, "{} {} {} 띠 화소 수 {}", mode_name, shape_name, shape_index, band_pixel_count);
-						let deviation_limit = if shape_color.is_none() || *blend_mode != Some(BlendMode::SourceOut) { 1.0 } else { 3.0 };
+						// 흐린 판의 source-out 띠는 GPU 의 실수 셈 차이로 덮임이 화소 0.01 ~ 0.02 거리만큼 갈린다. (맥 인텔 GPU 에서 255 단계 중 1.25, 애플 GPU 는 1 이하)
+						let deviation_limit = if *blend_mode == Some(BlendMode::SourceOut) { if shape_color.is_none() { 2.0 } else { 3.0 } } else { 1.0 };
 						assert!(maximum_deviation <= deviation_limit, "{} {} {} 덮임 비율로 바탕과 이은 값과의 어긋남 {}", mode_name, shape_name, shape_index, maximum_deviation);
 					}
 					if *is_inside_changed {
