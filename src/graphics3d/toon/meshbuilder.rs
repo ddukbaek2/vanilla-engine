@@ -1304,6 +1304,47 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
+	/// 담은 몸 꼭짓점의 색 쓰기. (원본 writeVertexColors, first_vertex 부터 colors 의 3 개씩, 꼭짓점마다 다른 몸 색, 구워 둔 꼭짓점 그늘이나 그라데이션)
+	/// - get_vertex_count 로 부위의 첫 꼭짓점을 읽어 두고 부위를 담은 뒤 그 자리에 쓴다.
+	/// - 값은 add_triangles 의 color 와 같은 뜻이다. (바탕 텍스처에 곱하는 몸 색, 0 ~ 1)
+	///
+	/// # 인자
+	/// - `first_vertex`: 쓸 첫 꼭짓점 번호. (get_vertex_count 로 읽은 값)
+	/// - `colors`: 꼭짓점마다 [r, g, b] 셋씩 이은 값.
+	///
+	/// # Panics
+	/// colors 의 길이가 3 의 배수가 아니거나 자리가 담은 꼭짓점 밖이면 패닉한다. (원본은 던진다)
+	///
+	/// # 예제
+	/// 구의 아래쪽 꼭짓점만 어둡게 (세로 그라데이션)
+	/// ```rust
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let geometry = create_sphere_geometry(0.5, 16, 8, std::f64::consts::PI);
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_part(&geometry, &Matrix4::create_identity(), "#ffffff", ToonPartOptions::default());
+	/// let mut colors = Vec::new();
+	/// for position in geometry.positions.chunks(3) {
+	/// 	let shade = 0.5 + position[1];
+	/// 	colors.extend_from_slice(&[shade, shade, shade]);
+	/// }
+	/// builder.write_vertex_colors(first_vertex, &colors);
+	/// assert_eq!(builder.read_arrays().vertex_data[6], (0.5 + geometry.positions[1]) as f32);
+	/// ```
+	//==============================================================================
+	pub fn write_vertex_colors(&mut self, first_vertex: usize, colors: &[f64]) {
+		let vertex_count = colors.len() / 3;
+		if !colors.len().is_multiple_of(3) || first_vertex + vertex_count > self.get_vertex_count() {
+			panic!("vertex colors are out of range: {}, {}", first_vertex, colors.len());
+		}
+		for (vertex_index, color) in colors.chunks(3).enumerate() {
+			let offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT + 6;
+			self.vertices[offset..offset + 3].copy_from_slice(color);
+		}
+	}
+
+	//==============================================================================
 	/// 지금까지 담은 바깥선 껍데기의 꼭짓점 수. (add_triangle_shell, add_outline_triangles 앞에 읽어 add_outline_morph_targets 의 first_outline_vertex 로 준다)
 	///
 	/// # 돌려줌

@@ -6875,7 +6875,7 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 이미지 나인패치 출력.
+	/// 이미지 나인패치 출력. (그림 전체를 아홉 조각으로)
 	/// - nine_slice 의 position.x / position.y / size.x / size.y 가 각각 왼쪽 / 위 / 오른쪽 / 아래 두께.
 	///
 	/// # 인자
@@ -6896,65 +6896,35 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_image_with_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, nine_slice: Rect) {
-		let source_width = image.get_width() as f64;
-		let source_height = image.get_height() as f64;
-		let destination_x = position.x.floor();
-		let destination_y = position.y.floor();
-		let left = nine_slice.position.x;
-		let top = nine_slice.position.y;
-		let right = nine_slice.size.x;
-		let bottom = nine_slice.size.y;
+		self.draw_image_with_image_rect_and_nine_slice(image, position, size, Rect::zero(), nine_slice);
+	}
 
-		// 최소 사이즈 제한 적용.
-		let destination_width = size.x.ceil().max(left + right);
-		let destination_height = size.y.ceil().max(top + bottom);
-
-		let has_horizontal = left > 0.0 || right > 0.0;
-		let has_vertical = top > 0.0 || bottom > 0.0;
-
-		if has_horizontal && has_vertical {
-			// 가로세로 다 쪼개기.
-			let center_source_width = source_width - left - right;
-			let center_source_height = source_height - top - bottom;
-			let center_destination_width = destination_width - left - right;
-			let center_destination_height = destination_height - top - bottom;
-
-			// 위쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, left, top, destination_x, destination_y, left + 1.0, top + 1.0);
-			self.draw_image_with_source_and_destination(image, left, 0.0, center_source_width, top, destination_x + left, destination_y, center_destination_width + 1.0, top + 1.0);
-			self.draw_image_with_source_and_destination(image, source_width - right, 0.0, right, top, destination_x + destination_width - right, destination_y, right, top + 1.0);
-
-			// 가운데쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, top, left, center_source_height, destination_x, destination_y + top, left + 1.0, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, left, top, center_source_width, center_source_height, destination_x + left, destination_y + top, center_destination_width + 1.0, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, source_width - right, top, right, center_source_height, destination_x + destination_width - right, destination_y + top, right, center_destination_height + 1.0);
-
-			// 아래쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, source_height - bottom, left, bottom, destination_x, destination_y + destination_height - bottom, left + 1.0, bottom);
-			self.draw_image_with_source_and_destination(image, left, source_height - bottom, center_source_width, bottom, destination_x + left, destination_y + destination_height - bottom, center_destination_width + 1.0, bottom);
-			self.draw_image_with_source_and_destination(image, source_width - right, source_height - bottom, right, bottom, destination_x + destination_width - right, destination_y + destination_height - bottom, right, bottom);
-		}
-		else if has_horizontal {
-			// 가로만 쪼개기.
-			let center_source_width = source_width - left - right;
-			let center_destination_width = destination_width - left - right;
-
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, left, source_height, destination_x, destination_y, left + 1.0, destination_height);
-			self.draw_image_with_source_and_destination(image, left, 0.0, center_source_width, source_height, destination_x + left, destination_y, center_destination_width + 1.0, destination_height);
-			self.draw_image_with_source_and_destination(image, source_width - right, 0.0, right, source_height, destination_x + destination_width - right, destination_y, right, destination_height);
-		}
-		else if has_vertical {
-			// 세로만 쪼개기.
-			let center_source_height = source_height - top - bottom;
-			let center_destination_height = destination_height - top - bottom;
-
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, source_width, top, destination_x, destination_y, destination_width, top + 1.0);
-			self.draw_image_with_source_and_destination(image, 0.0, top, source_width, center_source_height, destination_x, destination_y + top, destination_width, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, 0.0, source_height - bottom, source_width, bottom, destination_x, destination_y + destination_height - bottom, destination_width, bottom);
-		}
-		else {
-			// 쪼개기 없음.
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, source_width, source_height, destination_x, destination_y, destination_width, destination_height);
+	//==============================================================================
+	/// 그림 조각 안에서 이미지 나인패치 출력. (원본 drawImageWithImageRectAndNineSlice, 아틀라스의 한 조각을 아홉 조각으로, 유니티 스프라이트 에디터의 테두리와 같은 뜻)
+	/// - 경계 두께는 조각의 가장자리에서 잰다. 조각이 비었으면 그림 전체다. (draw_image_with_nine_slice 와 같음)
+	///
+	/// # 인자
+	/// - `image`: 그릴 이미지.
+	/// - `position`: 왼쪽 위. (픽셀, 내림한다)
+	/// - `size`: 그릴 크기. (픽셀, 올림하고, 양쪽 두께의 합보다 작으면 그 합)
+	/// - `image_rect`: 그림 안의 조각. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체)
+	/// - `nine_slice`: 네 테두리 두께. (조각의 픽셀이자 그릴 픽셀, 두께가 모두 0 이면 그냥 늘려 그린다)
+	///
+	/// # 예제
+	/// 512x512 아틀라스의 (256, 0, 128, 64) 조각을 테두리 16 픽셀은 두고 400x64 로 늘리기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Rect, Vector2};
+	///
+	/// fn draw_panel(graphic: &mut Graphic, atlas_image: &Rc<Image>) {
+	/// 	graphic.draw_image_with_image_rect_and_nine_slice(atlas_image, Vector2::create(20.0, 20.0), Vector2::create(400.0, 64.0), Rect::create(256.0, 0.0, 128.0, 64.0), Rect::create(16.0, 16.0, 16.0, 16.0));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_image_with_image_rect_and_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) {
+		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice);
+		for rect in rect_list {
+			self.draw_image_with_source_and_destination(image, rect[0], rect[1], rect[2], rect[3], rect[4], rect[5], rect[6], rect[7]);
 		}
 	}
 
@@ -9018,6 +8988,116 @@ fn measure_backdrop_rect(vertex_values: &[f32], floats_per_vertex: usize, matrix
 fn float_slice_to_bytes(values: &[f32]) -> &[u8] {
 	unsafe {
 		std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+	}
+}
+
+//==============================================================================
+/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice 의 나누기 셈, GL 없이 시험한다)
+/// - 사각형마다 [원본 왼쪽, 원본 위, 원본 너비, 원본 높이, 그릴 왼쪽, 그릴 위, 그릴 너비, 그릴 높이] 이다.
+/// - image_rect 가 비었으면 image_width x image_height 그림 전체를 나눈다.
+//==============================================================================
+fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) -> Vec<[f64; 8]> {
+	let mut rect_list = Vec::with_capacity(9);
+	let is_whole_image = image_rect.is_zero();
+	let source_x = if is_whole_image { 0.0 } else { image_rect.position.x };
+	let source_y = if is_whole_image { 0.0 } else { image_rect.position.y };
+	let source_width = if is_whole_image { image_width } else { image_rect.size.x };
+	let source_height = if is_whole_image { image_height } else { image_rect.size.y };
+	let destination_x = position.x.floor();
+	let destination_y = position.y.floor();
+	let left = nine_slice.position.x;
+	let top = nine_slice.position.y;
+	let right = nine_slice.size.x;
+	let bottom = nine_slice.size.y;
+
+	// 최소 사이즈 제한 적용.
+	let destination_width = size.x.ceil().max(left + right);
+	let destination_height = size.y.ceil().max(top + bottom);
+
+	let has_horizontal = left > 0.0 || right > 0.0;
+	let has_vertical = top > 0.0 || bottom > 0.0;
+
+	if has_horizontal && has_vertical {
+		// 가로세로 다 쪼개기.
+		let center_source_width = source_width - left - right;
+		let center_source_height = source_height - top - bottom;
+		let center_destination_width = destination_width - left - right;
+		let center_destination_height = destination_height - top - bottom;
+
+		// 위쪽.
+		rect_list.push([source_x, source_y, left, top, destination_x, destination_y, left + 1.0, top + 1.0]);
+		rect_list.push([source_x + left, source_y, center_source_width, top, destination_x + left, destination_y, center_destination_width + 1.0, top + 1.0]);
+		rect_list.push([source_x + source_width - right, source_y, right, top, destination_x + destination_width - right, destination_y, right, top + 1.0]);
+
+		// 가운데쪽.
+		rect_list.push([source_x, source_y + top, left, center_source_height, destination_x, destination_y + top, left + 1.0, center_destination_height + 1.0]);
+		rect_list.push([source_x + left, source_y + top, center_source_width, center_source_height, destination_x + left, destination_y + top, center_destination_width + 1.0, center_destination_height + 1.0]);
+		rect_list.push([source_x + source_width - right, source_y + top, right, center_source_height, destination_x + destination_width - right, destination_y + top, right, center_destination_height + 1.0]);
+
+		// 아래쪽.
+		rect_list.push([source_x, source_y + source_height - bottom, left, bottom, destination_x, destination_y + destination_height - bottom, left + 1.0, bottom]);
+		rect_list.push([source_x + left, source_y + source_height - bottom, center_source_width, bottom, destination_x + left, destination_y + destination_height - bottom, center_destination_width + 1.0, bottom]);
+		rect_list.push([source_x + source_width - right, source_y + source_height - bottom, right, bottom, destination_x + destination_width - right, destination_y + destination_height - bottom, right, bottom]);
+	}
+	else if has_horizontal {
+		// 가로만 쪼개기.
+		let center_source_width = source_width - left - right;
+		let center_destination_width = destination_width - left - right;
+
+		rect_list.push([source_x, source_y, left, source_height, destination_x, destination_y, left + 1.0, destination_height]);
+		rect_list.push([source_x + left, source_y, center_source_width, source_height, destination_x + left, destination_y, center_destination_width + 1.0, destination_height]);
+		rect_list.push([source_x + source_width - right, source_y, right, source_height, destination_x + destination_width - right, destination_y, right, destination_height]);
+	}
+	else if has_vertical {
+		// 세로만 쪼개기.
+		let center_source_height = source_height - top - bottom;
+		let center_destination_height = destination_height - top - bottom;
+
+		rect_list.push([source_x, source_y, source_width, top, destination_x, destination_y, destination_width, top + 1.0]);
+		rect_list.push([source_x, source_y + top, source_width, center_source_height, destination_x, destination_y + top, destination_width, center_destination_height + 1.0]);
+		rect_list.push([source_x, source_y + source_height - bottom, source_width, bottom, destination_x, destination_y + destination_height - bottom, destination_width, bottom]);
+	}
+	else {
+		// 쪼개기 없음.
+		rect_list.push([source_x, source_y, source_width, source_height, destination_x, destination_y, destination_width, destination_height]);
+	}
+	rect_list
+}
+
+#[cfg(test)]
+mod nine_slice_image_rect_tests {
+	//==============================================================================
+	//! 그림 조각 안 나인 슬라이스 시험. (원본 tests/core/nineslicerect.test.mjs 와 같은 검사)
+	//! - 조각의 왼쪽 위만큼 원본 자리를 옮겨 아홉 조각을 나누고, 그릴 자리와 크기는 그림 전체로 나눌 때와 같다.
+	//! - 조각이 비었으면 그림 전체다. 가로만, 세로만, 쪼개기 없음 갈래도 조각 안에서 나눈다.
+	//==============================================================================
+	use super::read_nine_slice_rects;
+	use crate::{Rect, Vector2};
+
+	#[test]
+	fn nine_slice_follows_image_rect() {
+		let position = Vector2::create(10.4, 20.6);
+		let size = Vector2::create(400.0, 64.0);
+		let frame_rect = Rect::create(256.0, 0.0, 128.0, 64.0);
+		let slice_list = [Rect::create(16.0, 16.0, 16.0, 16.0), Rect::create(16.0, 0.0, 8.0, 0.0), Rect::create(0.0, 12.0, 0.0, 20.0), Rect::zero()];
+		for nine_slice in slice_list {
+			// 조각 안의 결과는 128x64 그림 하나를 나눈 것을 조각 자리만큼 옮긴 것과 같다.
+			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice);
+			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice).into_iter().map(|mut rect| {
+				rect[0] += frame_rect.position.x;
+				rect[1] += frame_rect.position.y;
+				rect
+			}).collect();
+			assert_eq!(frame_rects, expected_rects);
+			// 조각이 비었으면 그림 전체.
+			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice);
+			assert_eq!(whole_rects.last().map(|rect| rect[0] + rect[2]), Some(512.0));
+		}
+		// 가로세로 쪼개기의 첫 조각과 끝 조각 자리. (원본 시험과 같은 수)
+		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0));
+		assert_eq!(corner_rects.len(), 9);
+		assert_eq!(corner_rects[0], [256.0, 0.0, 16.0, 16.0, 10.0, 20.0, 17.0, 17.0]);
+		assert_eq!(corner_rects[8], [368.0, 48.0, 16.0, 16.0, 394.0, 68.0, 16.0, 16.0]);
 	}
 }
 

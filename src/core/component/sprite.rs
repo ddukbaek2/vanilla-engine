@@ -52,7 +52,7 @@ fn read_flip_offset(content_size: Vector2, flip: Vector2) -> Vector2 {
 pub enum SpriteDrawMode {
 	/// 그림(image_rect 조각, 비면 그림 전체)을 노드 content_size 에 늘려 그린다.
 	Simple,
-	/// 나인슬라이스. 네 귀퉁이는 그대로 두고 변과 가운데를 늘려 그림 전체를 content_size 에 그린다. (image_rect 는 쓰지 않는다, content_size 가 왼쪽 + 오른쪽이나 위 + 아래보다 작으면 그리지 않는다)
+	/// 나인슬라이스. 네 귀퉁이는 그대로 두고 변과 가운데를 늘려 그림(image_rect 조각, 비면 그림 전체)을 content_size 에 그린다. (content_size 가 왼쪽 + 오른쪽이나 위 + 아래보다 작으면 그리지 않는다)
 	Sliced,
 	/// image_rect 조각(비면 그림 전체)을 제 크기로 content_size 영역에 되풀이해 깔고, 영역 밖은 자른다.
 	Tiled,
@@ -206,7 +206,7 @@ impl Sprite {
 	/// 나인슬라이스 영역 설정. (position.x / position.y / size.x / size.y = 왼쪽 / 위 / 오른쪽 / 아래)
 	///
 	/// # 인자
-	/// - `nine_slice`: 그림 가장자리에서 늘이지 않을 두께. (픽셀, Sliced 일 때만 쓴다)
+	/// - `nine_slice`: 그림 가장자리에서 늘이지 않을 두께. (픽셀, Sliced 일 때만 쓴다, image_rect 조각이 있으면 그 조각의 가장자리에서 잰다)
 	///
 	/// # 예제
 	/// 가장자리 16 픽셀을 지키는 판
@@ -315,7 +315,7 @@ impl Sprite {
 	/// 이미지 영역 설정. (비우면 전체)
 	///
 	/// # 인자
-	/// - `image_rect`: 그림 안의 영역. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체, Sliced 는 쓰지 않는다)
+	/// - `image_rect`: 그림 안의 영역. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체, Sliced 는 이 조각 안에서 아홉 조각)
 	//==============================================================================
 	pub fn set_image_rect(&mut self, image_rect: Rect) {
 		self.image_rect = image_rect;
@@ -617,8 +617,9 @@ impl Component for Sprite {
 				graphic.draw_image_with_image_rect(&image, position, content_size, image_rect);
 			}
 			SpriteDrawMode::Sliced => {
+				// 그림 영역 조각이 있으면 그 조각 안에서 아홉 조각. (아틀라스 프레임, 비었으면 그림 전체)
 				let nine_slice = self.get_nine_slice();
-				graphic.draw_image_with_nine_slice(&image, position, content_size, nine_slice);
+				graphic.draw_image_with_image_rect_and_nine_slice(&image, position, content_size, self.get_image_rect(), nine_slice);
 			}
 			SpriteDrawMode::Tiled => {
 				let mut image_rect = self.get_image_rect();

@@ -259,7 +259,7 @@ impl UIImageView {
 	/// 나인슬라이스 영역 설정.
 	///
 	/// # 인자
-	/// - `nine_slice`: 나인슬라이스 테두리. (position.x, position.y, size.x, size.y 가 왼쪽, 위, 오른쪽, 아래 두께, 픽셀. 출력 방식이 Sliced 일 때 쓰고, 노드 content 크기가 테두리 합보다 작으면 그리지 않는다)
+	/// - `nine_slice`: 나인슬라이스 테두리. (position.x, position.y, size.x, size.y 가 왼쪽, 위, 오른쪽, 아래 두께, 픽셀. 출력 방식이 Sliced 일 때 쓰고, 그림 영역 조각이 있으면 그 조각을 나누며, 노드 content 크기가 테두리 합보다 작으면 그리지 않는다)
 	//==============================================================================
 	pub fn set_nine_slice(&mut self, nine_slice: Rect) {
 		self.sprite.set_nine_slice(nine_slice);

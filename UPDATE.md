@@ -50,6 +50,8 @@
 - GraphicsQualityGovernor 에 set_quality_levels, get_normal_quality_level, get_lite_quality_level, apply_quality_level 을 더했다. 품질 항목 LodBias, BackdropBlurEnabled, BackdropBlurResolutionScale 과 QualityValues 칸 lod_bias, backdrop_blur_enabled, backdrop_blur_resolution_scale 을 더했다(단계 값은 원본과 같다). Engine 과 Graphic 에 set_quality_following, is_quality_following 을 더했다.
 - 툰 후처리가 품질 단계를 따른다(원본과 같은 항목, bloom_resolution_scale, bloom_maximum_iteration_count 새 항목). set_bloom_resolution_scale, set_bloom_maximum_iteration_count(gl 을 받고 Result), set_multisample_discarded_after_resolve(데스크톱 GL 4.3 이상이나 GL_ARB_invalidate_subdata, GL ES 3.0 이상에서만 부르고 맥 GL 4.1 에서는 아무 일도 안 함), add_before_post_process_pass, ToonTextureOptions.anisotropy. begin(&self) 그대로 장면 판을 다시 짓는다(공개 시그니처 그대로).
 - 새 프로젝트 템플릿 tools/projecttemplate(Cargo.toml, src/main.rs, assets). 빈 씬, 엔진 이름과 사이트 링크, 품질 단계 한 줄(quality_level: Some(QualityLevel::High), 트랙 기본)이 든다. 복사해 Cargo.toml 의 name 만 바꿔 쓴다.
+- GLB 꼭짓점 색 쓰임 ToonVertexColorUsage::BaseColor(ToonGlbReadOptions 의 vertex_color_usage). COLOR_0 의 RGB 를 재질 baseColorFactor 에 곱해 꼭짓점 몸 색으로 담는다(원본과 같음). 기본 Color 는 그대로다. MeshBuilder::write_vertex_colors(first_vertex, colors) 로 꼭짓점마다 몸 색을 쓸 수 있다.
+- Graphic::draw_image_with_image_rect_and_nine_slice(image, position, size, image_rect, nine_slice): 그림 안 조각(아틀라스 프레임)을 아홉 조각으로 나눠 그린다. 조각이 비면 draw_image_with_nine_slice 와 같다.
 
 ## 고친 것
 
@@ -64,6 +66,7 @@
 - 웹: BuildInfo 가 version.json 을 받을 때 앱 스킴(capacitor: 같은)과 file: 의 status 0 응답을 실패로 쳐 빌드 판을 못 읽던 것을 고쳤다. 애셋 받기와 같은 공용 받기와 판정을 쓴다.
 - Engine::get_frame_number 가 엔진을 만들자마자 1 이던 것을, 원본처럼 run 전에는 0, run 을 부르면 1, 프레임을 마칠 때마다 1 씩 늘게 고쳤다(원본과 같음).
 - 품질 덜기(set_feature_quality_mask)를 건 동안 덜어 낸 변형이 지어지는 사이 대신 그리는 기본 몸과 넓힌 변형이 덜어 낸 갈래를 그리던 것을 고쳤다(원본과 같음). 짓는 동안의 화면이 다 지은 뒤의 화면과 같다.
+- Sprite 의 Sliced 가 그림 영역 조각(set_image_rect, set_frame 으로 건 아틀라스 프레임)을 무시하고 그림 전체를 아홉 조각으로 나누던 것을 고쳤다. 조각이 있으면 그 조각 안에서 나누고, 없으면 지금처럼 그림 전체다(원본과 같음, UIImageView 도 같음).
 
 ## 옮기는 법
 

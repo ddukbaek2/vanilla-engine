@@ -106,6 +106,9 @@ pub struct ToonOutlineOptions {
 ///   길티기어 Xrd (GDC 2015, <https://gdcvault.com/play/1022031/>) 19 쪽 "We used a channel from the Vertex Colors as an offset on the Threshold."
 ///   붕괴3rd (<https://docswell.com/s/UnityJapan/KWLQP5-unite-tokyo-20183rd>) 26 쪽 "Vertex color Mask control diffuse intensity"
 ///   무늬 칸을 쓰는 셰이더 조각(머티리얼)으로 그릴 모형에는 Detail 을 고르지 않는다. (같은 칸을 두 뜻으로 읽는다)
+/// - BaseColor 는 COLOR_0 의 RGB 를 재질의 baseColorFactor 에 곱해 꼭짓점 몸 색으로 담는다. (glTF 2.0 명세 3.9.2 의 뜻, 꼭짓점 색은 바탕색에 곱하는 선형 값, <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#metallic-roughness-material>)
+///   선형 값끼리 곱한 뒤 색 공간 곡선으로 담는다. A 는 쓰지 않는다. COLOR_0 이 없는 프리미티브는 Color 와 같은 배열이다. (구워 둔 꼭짓점 그늘, 꼭짓점 그라데이션)
+///   빛남 세기는 몸 색에 곱하는 값이라 꼭짓점 색이 어두운 자리는 빛남도 같은 비율로 어두워진다.
 ///
 /// # 예제
 /// 꼭짓점 색을 무늬 칸으로 읽어 R 로 그늘 문턱, G 로 해 확산 세기를 손질하기
@@ -132,6 +135,8 @@ pub enum ToonVertexColorUsage {
 	Color,
 	/// COLOR_0 의 RGBA 를 꼭짓점 무늬 칸에. (원본 "detail")
 	Detail,
+	/// COLOR_0 의 RGB 를 baseColorFactor 에 곱해 꼭짓점 몸 색으로. (원본 "baseColor")
+	BaseColor,
 }
 
 //==============================================================================
@@ -149,7 +154,7 @@ pub enum ToonVertexColorUsage {
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToonGlbReadOptions {
-	/// 꼭짓점 색의 쓰임. (원본 vertexColorUsage, 기본 ToonVertexColorUsage::Color, Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에)
+	/// 꼭짓점 색의 쓰임. (원본 vertexColorUsage, 기본 ToonVertexColorUsage::Color, Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에, BaseColor 면 COLOR_0 의 RGB 를 몸 색에 곱함)
 	pub vertex_color_usage: ToonVertexColorUsage,
 }
 
@@ -1040,6 +1045,7 @@ fn read_material<'a>(chunks: &'a GlbChunks, primitive: &Value) -> &'a Value {
 /// - 뼈대로 움직이는 프리미티브는 노드 행렬을 쓰지 않는다. (glTF 의 약속, 자리는 본이 정한다)
 /// - part_node 는 재질 범위의 node_name 으로 쓸 부품 노드다. (visit_mesh_nodes 가 넘긴 것)
 /// - vertex_color_usage 가 Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에 담는다. (평평한 노멀로 풀었으면 같은 번호로 푼다)
+/// - vertex_color_usage 가 BaseColor 면 COLOR_0 의 RGB 를 바탕색에 곱해 꼭짓점 몸 색으로 담는다. (COLOR_0 이 없으면 그대로)
 /// - 바이너리 덩어리 밖의 버퍼를 가리키는 접근자가 있으면 Err.
 //==============================================================================
 fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, primitive: &Value, matrix: &Matrix4, is_outline_rebuilt: bool, part_node: &Value, color_space: ColorSpace, vertex_color_usage: ToonVertexColorUsage) -> Result<(), String> {
@@ -1144,6 +1150,26 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 				builder.write_vertex_details(first_vertex, &color_values);
 			}
 		}
+	}
+	else if vertex_color_usage == ToonVertexColorUsage::BaseColor && attributes["COLOR_0"].is_u64() {
+		// 꼭짓점 색을 바탕색에 곱해 몸 색으로. (선형 값끼리 곱한 뒤 색 공간 곡선, 평평한 노멀로 풀었으면 같은 번호로 푼다)
+		let source_vertex_count = chunks.json["accessors"][position_accessor]["count"].as_u64().unwrap_or(0) as usize;
+		let source_color_values = read_vertex_color_values(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), source_vertex_count)?;
+		let color_values = match source_indices.as_deref() {
+			Some(source_indices) => {
+				unweld_attribute(&source_color_values, source_indices, 4)
+			}
+			None => {
+				source_color_values
+			}
+		};
+		let mut vertex_colors = Vec::with_capacity(color_values.len() / 4 * 3);
+		for vertex_color in color_values.chunks(4) {
+			for channel_index in 0..3 {
+				vertex_colors.push(encode(base_color[channel_index] * vertex_color[channel_index]));
+			}
+		}
+		builder.write_vertex_colors(first_vertex, &vertex_colors);
 	}
 	// 모프 타깃. (몸 꼭짓점과 같은 차례, 평평한 노멀로 풀었으면 델타도 같이 푼다)
 	let morph_targets = read_morph_targets(chunks, node, primitive, source_indices.as_deref())?;
