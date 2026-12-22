@@ -8,7 +8,7 @@
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   툰 후처리는 곡선마다 색 표를 건 것과 뺀 합성, 글레어, 모서리 어둠 셋, 캡슐 가림 둘(GTAO 와 곱한 키우기, 캡슐만)을 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
-//!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고
+//!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고(맥 밖에서는 드라이버가 안 쓰는 샘플러를 빼기도 해 셈이 모자라지 않는지 보고)
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
@@ -489,7 +489,10 @@ fn main() {
 		if count.expected_solid_samplers >= 0 {
 			solid_sampler_check_count += 1;
 			worst_solid_samplers = worst_solid_samplers.max(count.fragment_samplers);
-			check(&mut check_count, count.fragment_samplers == count.expected_solid_samplers, format!("{} 몸 조각 샘플러 셈(read_toon_solid_sampler_count {})이 링크한 프로그램의 활성 샘플러 {} 개와 같음", count.name, count.expected_solid_samplers, count.fragment_samplers));
+			// 드라이버는 읽은 값이 결과에 닿지 않는 샘플러를 활성 목록에서 뺄 수 있다. (메사는 하이라이트, 림, 매트캡을 다 끈 마스크 텍스처를 뺀다, 맥 드라이버와 크롬은 빼지 않는다)
+			// 렌더러의 셈이 활성 샘플러보다 적으면 한도를 넘긴 프로그램을 짓게 되니 어느 드라이버에서나 안 되고, 더 많이 세지 않는지는 빼지 않는 맥에서 본다.
+			let is_same_count = if cfg!(target_os = "macos") { count.fragment_samplers == count.expected_solid_samplers } else { count.fragment_samplers <= count.expected_solid_samplers };
+			check(&mut check_count, is_same_count, format!("{} 몸 조각 샘플러 셈(read_toon_solid_sampler_count {})이 링크한 프로그램의 활성 샘플러 {} 개와 맞음", count.name, count.expected_solid_samplers, count.fragment_samplers));
 		}
 	}
 	check(&mut check_count, sampler_mismatch_list.is_empty(), format!("머티리얼 텍스처가 없으면 모든 조합이 한도 안 ({})", sampler_mismatch_list.join("; ")));
@@ -515,5 +518,5 @@ fn main() {
 	let glare_count_list: Vec<&Count> = count_list.iter().filter(|count| count.is_toon_glare).collect();
 	check(&mut check_count, glare_count_list.len() == 3, format!("툰 후처리 글레어 패스 3 개 (뽑기, 줄, 얹기, {})", glare_count_list.len()));
 	check(&mut check_count, glare_count_list.iter().all(|count| count.fragment_samplers == 1), String::from("글레어 패스마다 조각 샘플러 1 개"));
-	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 몸 샘플러 셈 {} 개 같음(최대 {} 개, 한도 넘어 안 지음 {} 개), 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, 합성 갈래 {} 개, 글레어 패스 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, solid_sampler_check_count, worst_solid_samplers, sampler_skipped_count, worst_vertex_samplers, morph_program_count, composite_count_list.len(), glare_count_list.len(), check_count);
+	println!("유니폼 칸 한도 시험 통과 (프로그램 {} 개, 정점 최대 {} 칸, 조각 최대 {} 칸, 조각 샘플러 최대 {} 개, 몸 샘플러 셈 {} 개 맞음(최대 {} 개, 한도 넘어 안 지음 {} 개), 정점 샘플러 최대 {} 개, 모프 프로그램 {} 개, 합성 갈래 {} 개, 글레어 패스 {} 개, {} 개 확인)", count_list.len(), worst_vertex, worst_fragment, worst_samplers, solid_sampler_check_count, worst_solid_samplers, sampler_skipped_count, worst_vertex_samplers, morph_program_count, composite_count_list.len(), glare_count_list.len(), check_count);
 }
