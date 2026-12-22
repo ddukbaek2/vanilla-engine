@@ -11,9 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 엔진과 원본의 태그 (예 v0.4.0)
+        description: 엔진의 태그 (예 v0.4.3, 판 내기 전에 지어 보려면 dev)
         required: true
-        default: v0.4.0
 
 env:
   DEMO_EXAMPLES: --example toonshading --example oldface --example ancientmountain --example neonhorizon --example uishowcase --example particleeffects --example timelineshowcase --example spriteeffects
@@ -77,7 +76,8 @@ jobs:
           echo "RUSTUP_HOME=/usr/local/rustup" >> "$GITHUB_ENV"
           echo "CARGO_HOME=/usr/local/cargo" >> "$GITHUB_ENV"
           echo "/usr/local/cargo/bin" >> "$GITHUB_PATH"
-          ldd --version | head -n 1
+          # head 는 첫 줄만 읽고 닫아 앞 명령이 SIGPIPE 로 끝날 때가 있다(pipefail 이라 단계가 실패). sed 는 끝까지 읽는다.
+          ldd --version | sed -n 1p
 
       - name: 묶는 스크립트 받기
         uses: actions/checkout@v7
