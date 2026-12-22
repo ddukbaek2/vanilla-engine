@@ -4678,6 +4678,23 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 모든 갈래를 켠 몸이 샘플러 한도를 넘어 미리 짓지 않은 것 경고하기. (원본 warnFullBodySamplerLimit, 머티리얼마다 한 번)
+	/// - 그리기는 켠 갈래만 지은 몸으로 되므로 오류가 아니다. (그리기 하나가 켠 갈래로도 넘으면 report_sampler_limit 이 오류로 알린다)
+	//==============================================================================
+	fn warn_full_body_sampler_limit(&mut self, material: Option<&ToonMaterial>) {
+		let material_id = material.map(|material| material.get_id()).unwrap_or(0);
+		// 알림 열쇠: 패스를 비워 그리기 하나의 알림(몸 패스)과 가른다.
+		let key = ShaderProgramKey { material_id, instance_layout_id: 0, shader_id: self.shader.get_id(), pass: None, is_ambient_occlusion: false, is_morphed: false, is_lod_faded: false, is_alpha_tested: false, material_keyword_mask: None, scene_keyword_mask: 0, indirect_mode: crate::graphics3d::shader::IndirectMode::Hemisphere };
+		if self.program_cache.is_sampler_limit_reported(&key) {
+			return;
+		}
+		let material_sampler_count = read_material_sampler_count(material);
+		let name = material.map(|material| String::from(material.get_name())).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("{}", material_id));
+		eprintln!("[ToonRenderer] 머티리얼 {} 은 모든 기능을 켠 몸 셰이더의 샘플러가 {} 개로 한도 {} 개를 넘어 그 몸을 미리 짓지 않는다. 그리기마다 켠 기능만 넣은 몸을 처음 그릴 때 지어 그린다. (머티리얼 텍스처 {} 개, 내장 {} 개)", name, material_sampler_count + TOON_FULL_BUILTIN_SAMPLER_COUNT, TOON_MAXIMUM_SOLID_SAMPLERS, material_sampler_count, TOON_FULL_BUILTIN_SAMPLER_COUNT);
+		self.program_cache.add_sampler_limit_report(key);
+	}
+
+	//==============================================================================
 	/// 몸 조각 셰이더 샘플러 한도를 넘은 것 알리기. (원본 reportSamplerLimit, 머티리얼, 두 낱말, 모서리 어둠을 뺐는지마다 한 번, 엔진 오류 길 ShaderBuildFailed)
 	/// - `is_ambient_occlusion_dropped`: 모서리 어둠을 더하면 넘어 모서리 어둠 없이 그릴 때 true. (아니면 그리기를 건너뜀)
 	//==============================================================================
@@ -4924,7 +4941,7 @@ impl ToonRenderer {
 	/// - `is_morphed`: 모프 타깃을 넣은 프로그램 칸(몸, 바깥선, 그림자 깊이)을 지을지. (원본 기본 false, 모프 가중치를 쓸 모형은 true 로도 한 번 부른다)
 	///
 	/// # 돌려줌
-	/// 짓지 못하면 false. (머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘어도 false 이고 무엇이 몇 개인지 알린다, 이때 바깥선과 그림자 깊이는 짓고 몸은 그리기마다 켠 갈래만 지어 그린다)
+	/// 짓지 못하면 false. (머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘어도 false 이고 무엇이 몇 개인지 콘솔에 경고한다, 이때 바깥선과 그림자 깊이는 짓고 몸은 그리기마다 켠 갈래만 지어 그린다)
 	///
 	/// # 예제
 	/// 표정(모프 타깃)을 쓰는 캐릭터의 모프 프로그램까지 미리 짓기
@@ -4944,7 +4961,7 @@ impl ToonRenderer {
 			return false;
 		}
 		if read_material_sampler_count(material) + TOON_FULL_BUILTIN_SAMPLER_COUNT > TOON_MAXIMUM_SOLID_SAMPLERS {
-			self.report_sampler_limit(gl, material, TOON_DRAW_FEATURE_ALL, TOON_LIGHT_FEATURE_ALL, false);
+			self.warn_full_body_sampler_limit(material);
 			return false;
 		}
 		true

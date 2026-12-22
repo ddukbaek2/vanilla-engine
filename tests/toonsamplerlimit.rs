@@ -3,7 +3,7 @@
 //! - 머티리얼 텍스처(유니폼 조각의 sampler)와 그 그리기가 켠 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS(16)를 넘는 그리기는
 //!   기기와 상관없이 짓지 않고 건너뛰며(그림자, 바깥선, 몸 모두) 엔진 오류 길(ShaderBuildFailed)로 무엇이 몇 개인지 한 번 알린다.
 //! - 넘지 않는 그리기는 그대로 그린다. 모든 갈래를 켠 몸이 한도를 넘는 머티리얼도 그리기가 켠 갈래가 적으면 그 갈래만 지은 몸으로 그린다.
-//! - 모서리 어둠 샘플러를 더해야 넘는 그리기는 모서리 어둠 없이 그리고 알린다. prepare_material 은 모든 갈래를 켠 몸이 넘으면 false 와 알림이다.
+//! - 모서리 어둠 샘플러를 더해야 넘는 그리기는 모서리 어둠 없이 그리고 알린다. prepare_material 은 모든 갈래를 켠 몸이 넘으면 false 와 콘솔 경고이고, 그리기는 되므로 오류 길로는 알리지 않는다.
 //! - 컨트롤 텍스처(control_texture, 머리카락 이동을 켠 그리기)도 내장 샘플러로 센다. 옛 꼴 hair_shift_texture 로 그린 넘는 그리기도 같은 셈으로 건너뛴다.
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 192 x 96 프레임버퍼(RGBA8, 깊이 24, MSAA 없음)에 그린다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -249,7 +249,7 @@ fn main() {
 	check(&mut check_count, ambient_occlusion_skipped_draw_count == 1 && plain_skipped_draw_count == 0, &format!("프레임 통계의 모서리 어둠 건너뛴 그리기 수 ({}, {})", ambient_occlusion_skipped_draw_count, plain_skipped_draw_count));
 	check(&mut check_count, reduced_sampler_count == 16 && reduced_skipped_draw_count == 0, &format!("품질 덜기로 매트캡을 덜면 모서리 어둠을 건너뛰지 않음 ({}, {})", reduced_sampler_count, reduced_skipped_draw_count));
 	check(&mut check_count, !prepare_wide && prepare_narrow, &format!("prepare_material 은 모든 갈래를 켠 몸이 넘으면 false ({}, {})", prepare_wide, prepare_narrow));
-	check(&mut check_count, prepare_error_list.len() == 1 && prepare_error_list[0].name.contains("wideProbe"), "prepare_material 이 넘는 것을 알림");
+	check(&mut check_count, prepare_error_list.is_empty(), &format!("prepare_material 은 그리기가 되므로 오류 길로 알리지 않음 ({})", prepare_error_list.len()));
 	check(&mut check_count, !is_wide_solid_program && is_wide_outline_program, "모든 갈래를 켠 몸이 넘는 머티리얼은 몸 프로그램 없이 바깥선과 그림자 깊이만 지음");
 	check(&mut check_count, error == 0, &format!("GL 오류 없음 ({})", error));
 	renderer.delete_mesh(gl, mesh);
