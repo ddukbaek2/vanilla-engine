@@ -167,6 +167,11 @@ harness = false
 name = "pointshadowrange"
 harness = false
 
+# 점광 그림자의 면 경계 찍기 시험. (원본 tests/graphics3d/pointshadowfaceedgechrome.test.mjs 와 같은 값, 같은 장면)
+[[test]]
+name = "pointshadowfaceedge"
+harness = false
+
 # 카메라 상대 렌더링 찍기 시험. (원본 tests/graphics3d/camerarelativechrome.test.mjs 와 같은 장면, 같은 값)
 [[test]]
 name = "camerarelative"
