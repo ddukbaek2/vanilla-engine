@@ -663,7 +663,8 @@ unsafe fn create_color_texture(gl: &GlContext, color_internal_format: u32, width
 	}
 }
 
-#[cfg(test)]
+// 창 없는 GL 컨텍스트(CGL)로 그려 보는 시험이라 맥에서만 짓는다. (glstatecache 의 tests::create_surfaceless_context)
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
 	use super::*;
 	use crate::base::color::Color;

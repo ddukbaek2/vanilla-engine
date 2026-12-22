@@ -172,6 +172,11 @@ harness = false
 name = "pointshadowfaceedge"
 harness = false
 
+# 거리장 글자 찍기 시험. (그 운영체제의 시스템 글꼴, 원본 tests/core/textdistancefieldchrome.test.mjs 와 같은 글자와 배율)
+[[test]]
+name = "textdistancefield"
+harness = false
+
 # 카메라 상대 렌더링 찍기 시험. (원본 tests/graphics3d/camerarelativechrome.test.mjs 와 같은 장면, 같은 값)
 [[test]]
 name = "camerarelative"

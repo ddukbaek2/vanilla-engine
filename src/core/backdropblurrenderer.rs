@@ -832,7 +832,7 @@ impl BackdropBlurRenderer {
 	/// # 돌려줌
 	/// 칸 수.
 	//==============================================================================
-	#[cfg(test)]
+	#[cfg(all(test, target_os = "macos"))]
 	pub(crate) fn get_target_count(&self) -> usize {
 		self.target_table.len()
 	}

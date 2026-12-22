@@ -4387,6 +4387,7 @@ mod tests {
 	/// 엔진이 없으면 따르지 않고, 단계마다 begin 에서 표본 수, FXAA, 모서리 어둠, 블룸, 글레어를 걸며, 요청한 표본 수가 바뀔 때만 씬 판을 다시 짓는다.
 	/// 설정 함수를 부르거나 생성 옵션으로 주면 그 항목은 따르지 않고, set_quality_following 으로 다시 따른다. 해상도 배율은 RenderScale 을 따르지 않는다.
 	//==============================================================================
+	#[cfg(target_os = "macos")]
 	#[test]
 	fn post_process_follows_engine_quality_settings() {
 		use crate::core::engine::{Engine, EngineConfiguration};
