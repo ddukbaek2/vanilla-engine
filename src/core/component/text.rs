@@ -35,7 +35,7 @@ use crate::base::math;
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
-use crate::core::graphic::{detect_text_direction, GeometryKey, Graphic, TextAlign, TextBaseline, TextDirection};
+use crate::core::graphic::{detect_text_direction, GeometryKey, Graphic, TextAlign, TextBaseline, TextDirection, TextRenderMode};
 use unicode_segmentation::UnicodeSegmentation;
 use crate::core::node::worldnode::NodeTransform;
 
@@ -597,6 +597,8 @@ pub struct Text {
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Inherit 면 그리는 때의 Graphic 방식을 따른다)
+	text_render_mode: TextRenderMode,
 	word_wrap_width: f64,
 	wrap_mode: TextWrapMode,
 	line_spacing: f64,
@@ -639,6 +641,7 @@ impl Text {
 		geometry_key.add(self.text_align as u32);
 		geometry_key.add(self.text_baseline as u32);
 		geometry_key.add(self.text_direction as u32);
+		geometry_key.add(self.text_render_mode as u32);
 		geometry_key.add(self.word_wrap_width);
 		geometry_key.add(self.wrap_mode as u32);
 		geometry_key.add(self.line_spacing);
@@ -674,6 +677,7 @@ impl Text {
 			text_align: TextAlign::Center,
 			text_baseline: TextBaseline::Middle,
 			text_direction: TextDirection::Inherit,
+			text_render_mode: TextRenderMode::Inherit,
 			word_wrap_width: 0.0,
 			wrap_mode: TextWrapMode::Word,
 			line_spacing: 1.25,
@@ -1974,6 +1978,38 @@ impl Text {
 	}
 
 	//==============================================================================
+	/// 글자를 그리는 방식 설정. (Graphic::set_text_render_mode 를 이 글자에만 걸기, 원본 setTextRenderMode)
+	///
+	/// # 인자
+	/// - `text_render_mode`: 글자를 그리는 방식. (처음 Inherit, 그리는 때의 Graphic 방식을 따른다)
+	///
+	/// # 예제
+	/// 이 글자만 거리장으로 그리기
+	/// ```rust
+	/// use vanilla::{Text, TextRenderMode};
+	///
+	/// let mut text = Text::new();
+	/// text.set_text("Distance field");
+	/// assert_eq!(text.get_text_render_mode(), TextRenderMode::Inherit);
+	/// text.set_text_render_mode(TextRenderMode::DistanceField);
+	/// assert_eq!(text.get_text_render_mode(), TextRenderMode::DistanceField);
+	/// ```
+	//==============================================================================
+	pub fn set_text_render_mode(&mut self, text_render_mode: TextRenderMode) {
+		self.text_render_mode = text_render_mode;
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 반환.
+	///
+	/// # 돌려줌
+	/// 글자를 그리는 방식.
+	//==============================================================================
+	pub fn get_text_render_mode(&self) -> TextRenderMode {
+		self.text_render_mode
+	}
+
+	//==============================================================================
 	/// 세로 기준선 설정.
 	///
 	/// # 인자
@@ -2092,7 +2128,18 @@ impl Component for Text {
 		if self.text.is_empty() {
 			return;
 		}
-		let content_size = transform.get_content_size();
+		let previous_text_render_mode = graphic.get_text_render_mode();
+		graphic.set_text_render_mode(self.text_render_mode);
+		self.draw_text(transform.get_content_size(), graphic);
+		graphic.set_text_render_mode(previous_text_render_mode);
+	}
+}
+
+impl Text {
+	//==============================================================================
+	/// 글 그리기. (draw 의 몸통, 글자 그리는 방식을 건 뒤 부른다)
+	//==============================================================================
+	fn draw_text(&mut self, content_size: Vector2, graphic: &mut Graphic) {
 		if self.is_wrapped() {
 			self.update_layout(graphic, content_size.x);
 			self.draw_wrapped_text(graphic, content_size.x, content_size.y);

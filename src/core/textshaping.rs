@@ -2520,9 +2520,99 @@ fn rasterize_core_text_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_siz
 }
 
 //==============================================================================
+/// 윤곽을 가로로 옮겨 넘기는 받개. (글꼴 단위, rasterize_glyph_outline 이 쓴다)
+//==============================================================================
+struct ShiftedOutlineBuilder<'builder> {
+	outline_builder: &'builder mut dyn rustybuzz::ttf_parser::OutlineBuilder,
+	offset_x: f32,
+}
+
+impl rustybuzz::ttf_parser::OutlineBuilder for ShiftedOutlineBuilder<'_> {
+	//==============================================================================
+	/// 새 윤곽 시작.
+	//==============================================================================
+	fn move_to(&mut self, position_x: f32, position_y: f32) {
+		self.outline_builder.move_to(position_x + self.offset_x, position_y);
+	}
+
+	//==============================================================================
+	/// 곧은 선.
+	//==============================================================================
+	fn line_to(&mut self, position_x: f32, position_y: f32) {
+		self.outline_builder.line_to(position_x + self.offset_x, position_y);
+	}
+
+	//==============================================================================
+	/// 2 차 곡선.
+	//==============================================================================
+	fn quad_to(&mut self, control_x: f32, control_y: f32, position_x: f32, position_y: f32) {
+		self.outline_builder.quad_to(control_x + self.offset_x, control_y, position_x + self.offset_x, position_y);
+	}
+
+	//==============================================================================
+	/// 3 차 곡선.
+	//==============================================================================
+	fn curve_to(&mut self, first_control_x: f32, first_control_y: f32, second_control_x: f32, second_control_y: f32, position_x: f32, position_y: f32) {
+		self.outline_builder.curve_to(first_control_x + self.offset_x, first_control_y, second_control_x + self.offset_x, second_control_y, position_x + self.offset_x, position_y);
+	}
+
+	//==============================================================================
+	/// 윤곽 닫기.
+	//==============================================================================
+	fn close(&mut self) {
+		self.outline_builder.close();
+	}
+}
+
+//==============================================================================
+/// 글꼴 윤곽을 그대로 칠한 글리프 래스터. (거리장 글자의 바탕)
+/// - 운영체제의 글자 다듬기(힌팅, ClearType, 감마 전보정)를 거치지 않아 운영체제가 달라도 같은 모양이고, 가장자리가 화소 하나 안에 든다.
+/// - 제 색을 가진 글리프와 윤곽이 없는 글리프(비트맵 글꼴, 빈칸)는 rasterize_glyph_at 과 같다.
+///
+/// # 인자
+/// - `face`: 그릴 얼굴. (가짜 굵게, 가짜 기울임을 입힐지 함께)
+/// - `glyph_index`: 글리프 번호.
+/// - `pixel_size`: 글자 크기. (픽셀)
+/// - `subpixel_x`: 서브픽셀 가로 자리. (0 이상 1 미만)
+///
+/// # 돌려줌
+/// 래스터. (rasterize_glyph_at 과 같은 꼴)
+//==============================================================================
+pub(crate) fn rasterize_glyph_outline(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32) -> GlyphRaster {
+	let is_color_glyph = face.font.has_color_tables && colorglyph::has_color_glyph(face.font.get_shaping_face(), glyph_index);
+	if !is_color_glyph {
+		let scale = pixel_size / face.font.units_per_em;
+		let draw_outline = |outline_builder: &mut dyn rustybuzz::ttf_parser::OutlineBuilder| -> bool {
+			let mut shifted_outline_builder = ShiftedOutlineBuilder {
+				outline_builder,
+				offset_x: subpixel_x / scale,
+			};
+			face.font.draw_glyph_outline(glyph_index, pixel_size, &mut shifted_outline_builder)
+		};
+		if let Some((coverage, width, height, left_x, top_y)) = crate::core::analyticrasterizer::rasterize_outline(&draw_outline, scale) {
+			let mut glyph_raster = GlyphRaster {
+				coverage,
+				width,
+				height,
+				left_x,
+				top_y,
+				color_pixels: None,
+			};
+			if face.is_synthetic_bold {
+				apply_synthetic_bold(&mut glyph_raster, pixel_size);
+			}
+			if face.is_synthetic_italic {
+				apply_synthetic_italic(&mut glyph_raster);
+			}
+			return glyph_raster;
+		}
+	}
+	rasterize_glyph_at(face, glyph_index, pixel_size, subpixel_x, [255, 255, 255])
+}
+
+//==============================================================================
 /// 가짜 굵게 입히기. (덮인 정도를 반지름만큼 넓히고 그만큼 상자를 키운다, 맥 CoreText 마스크와 같은 셈)
 //==============================================================================
-#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 fn apply_synthetic_bold(glyph_raster: &mut GlyphRaster, pixel_size: f32) {
 	if glyph_raster.width == 0 || glyph_raster.height == 0 {
 		return;

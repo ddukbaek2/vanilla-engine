@@ -18,7 +18,7 @@ use crate::base::vector2::Vector2;
 use crate::core::component::richtext::{RichText, RichTextAttributes};
 use crate::core::component::text::{Text, TextWrapMode};
 use crate::core::component::{Component, ComponentBase};
-use crate::core::graphic::{GeometryKey, Graphic, TextAlign, TextBaseline, TextDirection};
+use crate::core::graphic::{GeometryKey, Graphic, TextAlign, TextBaseline, TextDirection, TextRenderMode};
 use crate::core::node::nodetree::{NodeId, NodeTree};
 use crate::core::node::worldnode::NodeTransform;
 use crate::ui::uiview::UIView;
@@ -631,6 +631,26 @@ impl UILabel {
 	//==============================================================================
 	pub fn get_text_direction(&self) -> TextDirection {
 		self.rich_text.get_text_direction()
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 설정. (Text::set_text_render_mode 와 같다, 원본 setTextRenderMode)
+	///
+	/// # 인자
+	/// - `text_render_mode`: 글자를 그리는 방식. (처음 Inherit, 그리는 때의 Graphic 방식을 따른다)
+	//==============================================================================
+	pub fn set_text_render_mode(&mut self, text_render_mode: TextRenderMode) {
+		self.rich_text.set_text_render_mode(text_render_mode);
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 반환.
+	///
+	/// # 돌려줌
+	/// 글자를 그리는 방식.
+	//==============================================================================
+	pub fn get_text_render_mode(&self) -> TextRenderMode {
+		self.rich_text.get_text_render_mode()
 	}
 
 	//==============================================================================

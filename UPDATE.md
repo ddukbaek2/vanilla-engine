@@ -52,6 +52,7 @@
 - 새 프로젝트 템플릿 tools/projecttemplate(Cargo.toml, src/main.rs, assets). 빈 씬, 엔진 이름과 사이트 링크, 품질 단계 한 줄(quality_level: Some(QualityLevel::High), 트랙 기본)이 든다. 복사해 Cargo.toml 의 name 만 바꿔 쓴다.
 - GLB 꼭짓점 색 쓰임 ToonVertexColorUsage::BaseColor(ToonGlbReadOptions 의 vertex_color_usage). COLOR_0 의 RGB 를 재질 baseColorFactor 에 곱해 꼭짓점 몸 색으로 담는다(원본과 같음). 기본 Color 는 그대로다. MeshBuilder::write_vertex_colors(first_vertex, colors) 로 꼭짓점마다 몸 색을 쓸 수 있다.
 - Graphic::draw_image_with_image_rect_and_nine_slice(image, position, size, image_rect, nine_slice): 그림 안 조각(아틀라스 프레임)을 아홉 조각으로 나눠 그린다. 조각이 비면 draw_image_with_nine_slice 와 같다.
+- 거리장(SDF) 글자: TextRenderMode(Inherit, Bitmap, DistanceField)와 Graphic::set_text_render_mode, get_text_render_mode, Text, RichText, UILabel 의 같은 함수를 더했다(원본과 같음). DistanceField 는 글자 윤곽까지의 거리를 구워 두고 셰이더가 화면 화소 기준으로 가장자리를 세워, 배율, 회전, 소수 자리에 상관없이 가장자리가 화소 하나 폭으로 또렷하다(배율 2.61 에서 두 화소 넘게 번진 가장자리가 50.6% 에서 8.9%). 데스크탑은 글꼴 윤곽을 그대로 칠한 것을 바탕으로 삼아 운영체제의 힌팅과 ClearType 번짐이 들지 않고, 윈도우, 맥, 리눅스가 같은 모양이다(맥은 운영체제가 획을 굵게 칠하던 몫이 빠져 구운 그림보다 가늘다). 기본은 Bitmap 이라 화면은 전과 같다. TextStringTextureCache::get_entry_with_distance_field, calculate_distance_field_scale, TextEntry.glyph_distance_ranges 도 더했다.
 
 ## 고친 것
 

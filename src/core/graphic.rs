@@ -59,6 +59,26 @@ pub type GlFramebuffer = <glow::Context as glow::HasContext>::Framebuffer;
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
+/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드)
+const DISTANCE_FIELD_TINT_ALPHA: f64 = -2.0;
+
+/// 거리장 글자의 덮인 정도 함수. (기본, 묶음, 셰이더 섞기 프래그먼트 셰이더가 같이 쓴다, 원본과 같은 글)
+/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceRange 는 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것이다.
+/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 윤곽 둘레 화소 하나 폭으로 가장자리를 세운다.
+/// - 셰이더 글에 concat! 으로 끼우려고 글자 그대로 내는 매크로로 둔다.
+macro_rules! distance_field_function_source {
+	() => {
+"float calculateDistanceFieldCoverage(float distanceValue, vec2 distanceRange, vec2 horizontalDelta, vec2 verticalDelta) {
+	vec2 horizontalStep = horizontalDelta / distanceRange;
+	vec2 verticalStep = verticalDelta / distanceRange;
+	float pixelStep = sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x));
+	float screenRange = 1.0 / clamp(pixelStep, 0.0001, 1.0);
+	return clamp((distanceValue - 0.5) * screenRange + 0.5, 0.0, 1.0);
+}
+"
+	};
+}
+
 /// 버텍스 셰이더. (픽셀 좌표 → 클립 좌표)
 const VERTEXSHADER_SOURCE: &str = "#version 300 es
 in vec2 vertexPosition;
@@ -76,7 +96,8 @@ void main() {
 /// 프래그먼트 셰이더. (프리멀티플라이드 알파 출력)
 /// - 단색 도형은 1x1 흰색 텍스처를 바인드해 같은 경로로 처리한다.
 /// - tintColor 는 이미지 실루엣(알파) 안쪽에만 색을 덮는 틴트. (alpha 0 이면 비활성)
-const FRAGMENTSHADER_SOURCE: &str = "#version 300 es
+/// - tintColor 의 알파가 -2 면 거리장 글자다. (distance_field_function_source, 빨강과 초록 칸은 거리장이 담는 거리, 틴트는 mainColor 에 미리 곱해 둔다)
+const FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 in vec2 fragmentTextureCoordinate;
 uniform sampler2D mainTexture;
@@ -85,14 +106,21 @@ uniform vec4 tintColor;
 uniform float globalAlpha;
 uniform float textureLodBias;
 out vec4 outputColor;
+", distance_field_function_source!(), "
 void main() {
 	vec4 textureColor = texture(mainTexture, fragmentTextureCoordinate, textureLodBias);
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
+	if (tintColor.a < -1.5) {
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		tintedColor = textureColor.rgb;
+	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
 	vec3 finalColor = tintedColor * mainColor.rgb * mainColor.a * globalAlpha;
 	outputColor = vec4(finalColor, finalAlpha);
 }
-";
+");
 
 /// 파티클 배치 버텍스 셰이더. (정점마다 색을 실어 한 번의 드로우로 수백 개를 그린다)
 const PARTICLE_VERTEXSHADER_SOURCE: &str = "#version 300 es
@@ -366,7 +394,7 @@ void main() {
 	fragmentTintColor = vertexTintColor;
 	fragmentTextureSlot = int(vertexSlot.x + 0.5);
 	fragmentClipRect = clipRectList[int(vertexSlot.y + 0.5)];
-	fragmentParticleAlpha = vertexTintColor.a < 0.0 ? vertexTintColor.r : -1.0;
+	fragmentParticleAlpha = vertexTintColor.a < 0.0 && vertexTintColor.a > -1.5 ? vertexTintColor.r : -1.0;
 }
 ";
 
@@ -374,7 +402,8 @@ void main() {
 /// 묶어 그리기 프래그먼트 셰이더 글 짓기. (기본 셰이더와 같은 셈. 정점 색은 mainColor.rgb * mainColor.a * globalAlpha 와 mainColor.a * globalAlpha, 원본 createBatchFragmentShaderSource 와 같은 글)
 /// - 텍스처는 칸 수만큼의 샘플러 배열에 묶고 칸 번호로 고른다. (GLSL ES 3.00 은 샘플러 배열을 상수로만 짚을 수 있어 칸마다 갈래를 둔다, PixiJS 와 같은 꼴)
 /// - 자르기는 화소 가운데(gl_FragCoord)를 디바이스 픽셀로 옮겨 사각형 [왼쪽, 오른쪽) x [위, 아래) 밖이면 버린다. (스텐실에 사각형을 그려 자른 것과 화소까지 같다)
-/// - 틴트 알파가 음수인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
+/// - 틴트 알파가 -1 인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
+/// - 틴트 알파가 -2 인 정점은 거리장 글자다. 틴트 빨강과 초록 칸에 거리장이 담는 거리를 싣는다. (distance_field_function_source)
 //==============================================================================
 fn create_batch_fragment_shader_source(texture_slot_count: usize) -> String {
 	let mut texture_sample_source = String::new();
@@ -403,13 +432,20 @@ uniform sampler2D mainTextureList[{}];
 uniform float textureLodBias;
 uniform float framebufferHeight;
 out vec4 outputColor;
+{}
 void main() {{
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec2 devicePosition = vec2(gl_FragCoord.x, framebufferHeight - gl_FragCoord.y);
 	if (devicePosition.x < fragmentClipRect.x || devicePosition.y < fragmentClipRect.y || devicePosition.x >= fragmentClipRect.z || devicePosition.y >= fragmentClipRect.w) {{
 		discard;
 	}}
 	vec4 textureColor = vec4(0.0);
-{}	if (fragmentParticleAlpha >= 0.0) {{
+{}	if (fragmentTintColor.a < -1.5) {{
+		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor.rg, horizontalDelta, verticalDelta);
+		return;
+	}}
+	if (fragmentParticleAlpha >= 0.0) {{
 		float finalAlpha = textureColor.a * fragmentColor.a * fragmentParticleAlpha;
 		vec3 finalColor = textureColor.rgb * fragmentColor.rgb * fragmentColor.a * fragmentParticleAlpha;
 		outputColor = vec4(finalColor, finalAlpha);
@@ -419,7 +455,7 @@ void main() {{
 	outputColor = vec4(tintedColor * fragmentColor.rgb, textureColor.a * fragmentColor.a);
 }}
 ",
-		texture_slot_count, texture_sample_source
+		texture_slot_count, distance_field_function_source!(), texture_sample_source
 	)
 }
 
@@ -589,10 +625,17 @@ uniform vec4 tintColor;
 uniform float globalAlpha;
 uniform float textureLodBias;
 out vec4 outputColor;
+", distance_field_function_source!(), "
 ", blend_function_source!(), "
 void main() {
 	vec4 textureColor = texture(mainTexture, fragmentTextureCoordinate, textureLodBias);
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
+	if (tintColor.a < -1.5) {
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		tintedColor = textureColor.rgb;
+	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
 	vec3 finalColor = tintedColor * mainColor.rgb * mainColor.a * globalAlpha;
 	outputColor = blendWithBackdrop(vec4(finalColor, finalAlpha));
@@ -1138,6 +1181,30 @@ crate::core::reflection::impl_reflect_names!(TextBaseline, [
 ]);
 
 //==============================================================================
+/// 글자를 그리는 방식. (Graphic::set_text_render_mode, Text::set_text_render_mode, UILabel::set_text_render_mode 의 값, 원본 TextRenderMode)
+/// - Bitmap 은 화면 배율로 구운 글자 그림을 그대로 찍는다. 운영체제의 글자 다듬기(힌팅, 번짐)가 든 꼴이라 브라우저 글자와 같다.
+/// - DistanceField 는 글자 윤곽까지의 거리를 구워 두고 셰이더가 화면 화소 기준으로 가장자리를 세운다. (유니티 TextMeshPro 와 같은 방식)
+///   배율, 회전, 소수 자리에 상관없이 가장자리가 화소 하나 폭으로 또렷하고, 크기가 움직이는 글자도 다시 굽는 일이 적다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextRenderMode {
+	/// 물려받기. (글자 컴포넌트의 처음 값, 그리는 때의 Graphic 방식을 따른다. Graphic 에 주면 바꾸지 않는다)
+	#[default]
+	Inherit,
+	/// 구운 글자 그림. (Graphic 의 처음 값)
+	Bitmap,
+	/// 거리장.
+	DistanceField,
+}
+
+// 글자를 그리는 방식의 반사 값. (원본 글)
+crate::core::reflection::impl_reflect_names!(TextRenderMode, [
+	(TextRenderMode::Inherit, "inherit"),
+	(TextRenderMode::Bitmap, "bitmap"),
+	(TextRenderMode::DistanceField, "distanceField"),
+]);
+
+//==============================================================================
 /// 글자 방향. (원본 "inherit" | "ltr" | "rtl" | "auto", Canvas2D direction)
 /// - Inherit 는 Graphic 에서는 왼쪽에서 오른쪽으로 본다. 글자 컴포넌트에서는 그리는 때의 Graphic 방향을 따른다는 뜻이다.
 /// - Auto 는 문자열마다 처음 나오는 방향이 강한 글자로 정한다. (HTML 의 dir="auto", 없으면 왼쪽에서 오른쪽)
@@ -1294,6 +1361,8 @@ struct GraphicState {
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 }
 
 //==============================================================================
@@ -1737,6 +1806,8 @@ pub(crate) struct GeometryCache {
 	global_alpha: f64,
 	blend_mode: BlendMode,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 	is_text_bake_scale_moving: bool,
 	tint_color: Option<Color>,
 	command_list: Vec<GeometryCommand>,
@@ -1748,6 +1819,7 @@ pub(crate) struct GeometryCache {
 	end_text_align: TextAlign,
 	end_text_baseline: TextBaseline,
 	end_text_direction: TextDirection,
+	end_text_render_mode: TextRenderMode,
 }
 
 impl GeometryCache {
@@ -1766,6 +1838,7 @@ impl GeometryCache {
 			global_alpha: 0.0,
 			blend_mode: BlendMode::Normal,
 			text_direction: TextDirection::Ltr,
+			text_render_mode: TextRenderMode::Bitmap,
 			is_text_bake_scale_moving: false,
 			tint_color: None,
 			command_list: Vec::new(),
@@ -1777,6 +1850,7 @@ impl GeometryCache {
 			end_text_align: TextAlign::Left,
 			end_text_baseline: TextBaseline::Alphabetic,
 			end_text_direction: TextDirection::Ltr,
+			end_text_render_mode: TextRenderMode::Bitmap,
 		}
 	}
 
@@ -2024,6 +2098,8 @@ pub struct Graphic {
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 	clip_stack: Vec<ClipEntry>,
 	projection_matrix_array: [f32; 9],
 	model_matrix_array: [f32; 9],
@@ -2257,6 +2333,7 @@ impl Graphic {
 			text_align: TextAlign::Start,
 			text_baseline: TextBaseline::Alphabetic,
 			text_direction: TextDirection::Inherit,
+			text_render_mode: TextRenderMode::Bitmap,
 			clip_stack: Vec::new(),
 			projection_matrix_array: [0.0; 9],
 			model_matrix_array: [0.0; 9],
@@ -2825,6 +2902,7 @@ impl Graphic {
 			state_snapshot.text_align = self.text_align;
 			state_snapshot.text_baseline = self.text_baseline;
 			state_snapshot.text_direction = self.text_direction;
+			state_snapshot.text_render_mode = self.text_render_mode;
 		}
 		else {
 			self.state_stack.push(GraphicState {
@@ -2838,6 +2916,7 @@ impl Graphic {
 				text_align: self.text_align,
 				text_baseline: self.text_baseline,
 				text_direction: self.text_direction,
+				text_render_mode: self.text_render_mode,
 			});
 		}
 		self.state_stack_depth += 1;
@@ -2862,6 +2941,7 @@ impl Graphic {
 		self.text_align = state_snapshot.text_align;
 		self.text_baseline = state_snapshot.text_baseline;
 		self.text_direction = state_snapshot.text_direction;
+		self.text_render_mode = state_snapshot.text_render_mode;
 		let blend_mode = state_snapshot.blend_mode;
 		if self.blend_mode != blend_mode {
 			self.set_blend_mode(blend_mode);
@@ -4165,7 +4245,7 @@ impl Graphic {
 
 		let matrix = self.transform_matrix;
 		let mut is_state_same = is_input_same && geometry_cache.is_valid && geometry_cache.generation == self.geometry_cache_generation;
-		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
+		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.text_render_mode == self.text_render_mode && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
 		is_state_same = is_state_same && geometry_cache.matrix.a == matrix.a && geometry_cache.matrix.b == matrix.b && geometry_cache.matrix.c == matrix.c && geometry_cache.matrix.d == matrix.d;
 		if is_state_same {
 			is_state_same = match (geometry_cache.tint_color, self.image_tint_color) {
@@ -4223,6 +4303,7 @@ impl Graphic {
 		geometry_cache.global_alpha = self.global_alpha;
 		geometry_cache.blend_mode = self.blend_mode;
 		geometry_cache.text_direction = self.text_direction;
+		geometry_cache.text_render_mode = self.text_render_mode;
 		geometry_cache.is_text_bake_scale_moving = self.is_text_bake_scale_moving;
 		geometry_cache.tint_color = self.image_tint_color;
 		self.geometry_rebuild_count += 1;
@@ -4255,6 +4336,7 @@ impl Graphic {
 		geometry_cache.end_text_align = self.text_align;
 		geometry_cache.end_text_baseline = self.text_baseline;
 		geometry_cache.end_text_direction = self.text_direction;
+		geometry_cache.end_text_render_mode = self.text_render_mode;
 		geometry_cache.is_valid = true;
 		geometry_cache
 	}
@@ -4273,6 +4355,7 @@ impl Graphic {
 		self.text_align = geometry_cache.end_text_align;
 		self.text_baseline = geometry_cache.end_text_baseline;
 		self.text_direction = geometry_cache.end_text_direction;
+		self.text_render_mode = geometry_cache.end_text_render_mode;
 	}
 
 	//==============================================================================
@@ -7289,6 +7372,50 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 글자를 그리는 방식 설정. (처음은 TextRenderMode::Bitmap, 이 뒤에 그리는 글부터 걸린다, 원본 setTextRenderMode)
+	/// - 한 번 DistanceField 로 바꿔 두면 방식을 따로 정하지 않은(Inherit) 글자 컴포넌트가 모두 거리장으로 그린다. push_state, pop_state 에 든다.
+	/// - 거리장은 채움과 바깥선을 다 그린다. 이모지처럼 제 색을 가진 글자는 거리장 방식에서도 그림으로 그린다.
+	/// - 이때는 거리장을 쓰지 않고 구운 그림으로 그린다: 글자 안티앨리어싱을 끈 때, 셰이더를 바꿔 끼운 때.
+	///
+	/// # 인자
+	/// - `text_render_mode`: 글자를 그리는 방식. (Inherit 면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 모든 글자를 거리장으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
+	/// 	graphic.push_state();
+	/// 	graphic.translate(320.0, 180.0);
+	/// 	graphic.rotate(0.1);
+	/// 	graphic.scale(1.7, 1.7);
+	/// 	graphic.set_font_string("24px default");
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("Sharp at any scale", 0.0, 0.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_render_mode(&mut self, text_render_mode: TextRenderMode) {
+		if text_render_mode != TextRenderMode::Inherit {
+			self.text_render_mode = text_render_mode;
+		}
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 반환.
+	///
+	/// # 돌려줌
+	/// Bitmap 이나 DistanceField.
+	//==============================================================================
+	pub fn get_text_render_mode(&self) -> TextRenderMode {
+		self.text_render_mode
+	}
+
+	//==============================================================================
 	/// 텍스트 베이크 스케일 계산. (현재 변환 행렬 기반, 양자화 단위는 set_text_bake_scale_step)
 	///
 	/// # 돌려줌
@@ -7403,6 +7530,10 @@ impl Graphic {
 		// 글리프 사각형을 문자열 사각형 자리에 놓아 그린다. (같은 아틀라스 장의 글리프는 한 번에 넘겨 묶음에 들어간다)
 		let white_color = self.get_white_color();
 		let draw_color = color.unwrap_or(white_color);
+		if let Some(glyph_distance_ranges) = entry.glyph_distance_ranges.clone() {
+			self.write_distance_field_text_quads(entry, &glyph_distance_ranges, quad_x, quad_y, draw_color);
+			return;
+		}
 		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
 		let mut float_count = 0;
 		let mut run_texture: Option<GlTexture> = None;
@@ -7424,6 +7555,43 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 거리장 글 엔트리의 글리프 쿼드를 그리기. (write_text_entry_quads 가 자리를 셈한 뒤 부른다, 원본 writeDistanceFieldTextQuads)
+	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리를 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 제 색을 가진 글리프(담는 거리가 0)는 그림과 같은 길로 그린다.
+	//==============================================================================
+	fn write_distance_field_text_quads(&mut self, entry: &TextEntry, glyph_distance_ranges: &[[f64; 2]], quad_x: f64, quad_y: f64, draw_color: Color) {
+		let image_tint_color = self.image_tint_color;
+		let mut distance_field_color = draw_color;
+		if let Some(image_tint_color) = image_tint_color {
+			distance_field_color.red *= 1.0 + (image_tint_color.red - 1.0) * image_tint_color.alpha;
+			distance_field_color.green *= 1.0 + (image_tint_color.green - 1.0) * image_tint_color.alpha;
+			distance_field_color.blue *= 1.0 + (image_tint_color.blue - 1.0) * image_tint_color.alpha;
+		}
+		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
+		let mut glyph_index = 0;
+		while glyph_index < entry.glyph_textures.len() {
+			// 같은 장의 글리프를 한 번에 넘긴다. (장이 같으면 담는 거리도 같다)
+			let texture = entry.glyph_textures[glyph_index];
+			let [range_x, range_y] = glyph_distance_ranges[glyph_index];
+			let mut float_count = 0;
+			while glyph_index < entry.glyph_textures.len() && entry.glyph_textures[glyph_index] == texture && float_count <= maximum_float_count {
+				let glyph_rect = &entry.glyph_rects[glyph_index];
+				float_count = self.write_quad(float_count, quad_x + glyph_rect[0], quad_y + glyph_rect[1], quad_x + glyph_rect[2], quad_y + glyph_rect[3], glyph_rect[4], glyph_rect[5], glyph_rect[6], glyph_rect[7]);
+				glyph_index += 1;
+			}
+			if range_x > 0.0 {
+				self.image_tint_color = Some(Color::create(range_x, range_y, 0.0, DISTANCE_FIELD_TINT_ALPHA));
+				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, distance_field_color);
+			}
+			else {
+				self.image_tint_color = image_tint_color;
+				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, draw_color);
+			}
+		}
+		self.image_tint_color = image_tint_color;
+	}
+
+	//==============================================================================
 	/// 텍스트 채움 출력. (Canvas2D fillText 대응)
 	/// - set_fill_color() / set_font_string() / set_text_align() / set_text_baseline()
 	///
@@ -7439,9 +7607,8 @@ impl Graphic {
 
 		// 글자는 흰색으로 굽고 그릴 때 색을 곱한다.
 		let fill_color = self.get_fill_color();
-		let bake_scale = self.calculate_text_bake_scale();
 		let text_direction = self.resolve_text_direction(text);
-		let entry = self.get_text_entry(TextDrawKind::Fill, text, 0.0, bake_scale, text_direction);
+		let entry = self.find_text_entry(TextDrawKind::Fill, text, 0.0, text_direction);
 		if let Some(entry) = entry {
 			self.draw_text_entry(entry, x, y, Some(fill_color), text_direction);
 		}
@@ -7463,21 +7630,41 @@ impl Graphic {
 		}
 
 		let stroke_color = self.get_stroke_color();
-		let bake_scale = self.calculate_text_bake_scale();
 		let text_direction = self.resolve_text_direction(text);
-		let entry = self.get_text_entry(TextDrawKind::Stroke, text, line_width, bake_scale, text_direction);
+		let entry = self.find_text_entry(TextDrawKind::Stroke, text, line_width, text_direction);
 		if let Some(entry) = entry {
 			self.draw_text_entry(entry, x, y, Some(stroke_color), text_direction);
 		}
 	}
 
 	//==============================================================================
+	/// 지금 글자 그리는 방식으로 글 배치 엔트리 받기. (거리장을 쓸 수 없는 때는 구운 그림으로, 원본 findTextEntry)
+	//==============================================================================
+	fn find_text_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, text_direction: TextDirection) -> Option<TextEntry> {
+		if self.text_render_mode == TextRenderMode::DistanceField && self.shader_program_override.is_none() && self.text_string_texture_cache.is_text_antialias_on() {
+			let distance_field_scale = self.text_string_texture_cache.calculate_distance_field_scale(&self.font_string, self.transform_matrix.get_maximum_scale());
+			if distance_field_scale > 0.0 {
+				return self.get_text_entry_with_distance_field(text_draw_kind, text, line_width, distance_field_scale, text_direction, true);
+			}
+		}
+		let bake_scale = self.calculate_text_bake_scale();
+		self.get_text_entry(text_draw_kind, text, line_width, bake_scale, text_direction)
+	}
+
+	//==============================================================================
 	/// 현재 폰트 문자열로 구운 문자열 반환. (없으면 굽는다)
 	//==============================================================================
 	fn get_text_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, bake_scale: f64, text_direction: TextDirection) -> Option<TextEntry> {
+		self.get_text_entry_with_distance_field(text_draw_kind, text, line_width, bake_scale, text_direction, false)
+	}
+
+	//==============================================================================
+	/// 현재 폰트 문자열로 구운 문자열 반환. (get_text_entry 에 거리장으로 구울지를 더한 것)
+	//==============================================================================
+	fn get_text_entry_with_distance_field(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, bake_scale: f64, text_direction: TextDirection, is_distance_field: bool) -> Option<TextEntry> {
 		let shaping_direction = text_direction.to_shaping_direction();
 		if !self.text_string_texture_cache.has_pending_deleted_textures() {
-			if let Some(entry) = self.text_string_texture_cache.find_entry(text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction) {
+			if let Some(entry) = self.text_string_texture_cache.find_entry(text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field) {
 				return Some(entry);
 			}
 		}
@@ -7488,7 +7675,7 @@ impl Graphic {
 			self.flush_batch();
 			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
 		}
-		let entry = self.text_string_texture_cache.get_entry(GlContext::from_context(&self.gl), text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction);
+		let entry = self.text_string_texture_cache.get_entry_with_distance_field(GlContext::from_context(&self.gl), text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field);
 		if self.text_string_texture_cache.has_pending_deleted_textures() {
 			self.flush_batch();
 			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
@@ -10365,6 +10552,212 @@ mod tests {
 			let text_pixel_count = cached_frame_list[0].0.chunks(4).filter(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200).count();
 			assert!(text_pixel_count > 100, "글이 그려지지 않았다: 흰 화소 {}", text_pixel_count);
 			assert!(failure_list.is_empty(), "기하 캐시가 틀렸다: {:?}", failure_list);
+		}
+
+		/// 거리장 글자 시험 칸의 크기.
+		const TEXT_TARGET_WIDTH: i32 = 640;
+		const TEXT_TARGET_HEIGHT: i32 = 480;
+
+		//==============================================================================
+		/// 검게 비운 칸에 그리고 화소 읽기. (위 줄부터 RGBA, GL 오류가 없어야 한다)
+		//==============================================================================
+		fn capture_text_scene(graphic: &mut Graphic, draw: &dyn Fn(&mut Graphic)) -> Vec<u8> {
+			graphic.flush_batch();
+			unsafe {
+				let gl = graphic.get_gl();
+				gl.clear_color(0.0, 0.0, 0.0, 1.0);
+				gl.clear(glow::COLOR_BUFFER_BIT);
+			}
+			graphic.push_state();
+			draw(graphic);
+			graphic.flush_batch();
+			graphic.pop_state();
+			let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+			let mut pixels = vec![0u8; row_bytes * TEXT_TARGET_HEIGHT as usize];
+			unsafe {
+				crate::core::glstatecache::pixel_store_i32(&graphic.gl, glow::PACK_ALIGNMENT, 1);
+				graphic.gl.read_pixels(0, 0, TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+				assert_eq!(graphic.gl.get_error(), glow::NO_ERROR);
+			}
+			pixels.chunks_exact(row_bytes).rev().flatten().copied().collect()
+		}
+
+		//==============================================================================
+		/// 가로로 훑어 바탕에서 글자 속까지 중간 화소가 둘 넘는 가장자리의 몫. ((가장자리 수, 몫))
+		//==============================================================================
+		fn measure_blurred_edge_ratio(pixels: &[u8]) -> (usize, f64) {
+			let mut edge_count = 0;
+			let mut blurred_count = 0;
+			for row in pixels.chunks_exact((TEXT_TARGET_WIDTH * 4) as usize) {
+				let mut middle_count: Option<usize> = None;
+				for pixel in row.chunks_exact(4) {
+					if pixel[0] < 20 {
+						middle_count = Some(0);
+					}
+					else if pixel[0] > 235 {
+						if let Some(count) = middle_count.filter(|count| *count <= 5) {
+							edge_count += 1;
+							blurred_count += usize::from(count >= 2);
+						}
+						middle_count = None;
+					}
+					else {
+						middle_count = middle_count.map(|count| count + 1);
+					}
+				}
+			}
+			(edge_count, blurred_count as f64 / edge_count.max(1) as f64)
+		}
+
+		//==============================================================================
+		/// 가장 밝은 화소의 색.
+		//==============================================================================
+		fn read_brightest_color(pixels: &[u8]) -> [i32; 3] {
+			pixels.chunks_exact(4).map(|pixel| [i32::from(pixel[0]), i32::from(pixel[1]), i32::from(pixel[2])]).max_by_key(|color| color.iter().sum::<i32>()).unwrap_or_default()
+		}
+
+		//==============================================================================
+		/// 거리장 글자: 어중간한 배율에서 가장자리가 구운 그림보다 또렷하고, 색, 틴트, 바깥선, 섞기, 묶지 않고 그리기가 맞고, 자리와 배율이 조금 바뀌어도 다시 굽지 않는다. (원본 textdistancefieldchrome 과 같은 장면과 상한)
+		/// - SCREEN_DUMP_DIRECTORY 를 주면 구운 그림과 거리장으로 그린 화소를 .rgba 로 남긴다.
+		//==============================================================================
+		#[test]
+		fn distance_field_text_is_sharper_and_colored_right() {
+			let Some(font_source) = crate::platform::find_fallback_font_file("저", 400, false, false) else {
+				eprintln!("graphic: 한글 글꼴을 찾지 못해 건너뜀");
+				return;
+			};
+			let Some(mut graphic) = create_sized_test_graphic(TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT) else {
+				return;
+			};
+			let text_string_texture_cache = graphic.get_text_string_texture_cache();
+			text_string_texture_cache.set_default_font(false, std::fs::read(&font_source.path).expect("font file")).expect("font");
+			text_string_texture_cache.set_system_font_fallback_enabled(true);
+
+			let draw_line_list = |text_render_mode: TextRenderMode| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(text_render_mode);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_fill_color(Color::white());
+					for (line_index, (font_size, text)) in [(18.4, "저장하기 Save 12"), (11.0, "손님이 바라는 것 28"), (14.0, "30,000 7/14 850")].iter().enumerate() {
+						graphic.push_state();
+						graphic.translate(20.37, 70.4 + line_index as f64 * 70.0);
+						graphic.scale(2.61, 2.61);
+						graphic.set_font_string(&format!("{font_size}px default"));
+						graphic.draw_fill_text(text, 0.0, 0.0);
+						graphic.pop_state();
+					}
+				}
+			};
+			let bitmap_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap));
+			let distance_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField));
+			if let Ok(dump_directory) = std::env::var("SCREEN_DUMP_DIRECTORY") {
+				std::fs::write(std::path::Path::new(&dump_directory).join("textbitmap.rgba"), &bitmap_pixels).unwrap();
+				std::fs::write(std::path::Path::new(&dump_directory).join("textdistancefield.rgba"), &distance_pixels).unwrap();
+			}
+			let (bitmap_edge_count, bitmap_ratio) = measure_blurred_edge_ratio(&bitmap_pixels);
+			let (distance_edge_count, distance_ratio) = measure_blurred_edge_ratio(&distance_pixels);
+			eprintln!("두 화소 넘게 번진 가장자리: 구운 그림 {:.1}%, 거리장 {:.1}%", bitmap_ratio * 100.0, distance_ratio * 100.0);
+			assert!(bitmap_edge_count > 300 && distance_edge_count > 300, "가장자리 수 {bitmap_edge_count}, {distance_edge_count}");
+			assert!(distance_ratio < 0.15 && distance_ratio < bitmap_ratio * 0.5, "번진 가장자리 {bitmap_ratio}, {distance_ratio}");
+			let sum_ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|pixel| f64::from(pixel[0])).sum::<f64>();
+			// 맥 CoreText 는 글자를 부드럽게 하며 획을 굵게 칠한다. 거리장은 글꼴 윤곽 그대로라 그만큼 적다. (이 글꼴에서 0.76)
+			let ink_ratio = sum_ink(&distance_pixels) / sum_ink(&bitmap_pixels);
+			assert!(ink_ratio > 0.7 && ink_ratio < 1.05, "잉크 양 비율 {ink_ratio}");
+
+			// 묶지 않고 그려도 같은 화소.
+			graphic.set_batching_enabled(false);
+			let unbatched_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField));
+			graphic.set_batching_enabled(true);
+			let unbatched_maximum = unbatched_pixels.iter().zip(distance_pixels.iter()).map(|(first, second)| first.abs_diff(*second)).max().unwrap_or(0);
+			assert!(unbatched_maximum <= 2, "묶지 않고 그린 것과의 차이 {unbatched_maximum}");
+
+			// 자리와 배율이 조금 바뀐 글자는 다시 굽지 않는다. (18 px 의 2.61 배와 2.2 배는 모두 48 텍셀)
+			let draw_moved = |scale: f64, offset: f64| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_font_string("18px default");
+					graphic.translate(20.0 + offset, 100.0 + offset);
+					graphic.scale(scale, scale);
+					graphic.draw_fill_text("움직이는 글자 123", 0.0, 0.0);
+				}
+			};
+			capture_text_scene(&mut graphic, &draw_moved(2.61, 0.0));
+			let baked_glyph_count = graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count;
+			capture_text_scene(&mut graphic, &draw_moved(2.2, 0.43));
+			assert_eq!(graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count, baked_glyph_count);
+
+			// 기울인 큰 글자의 속 색: 글자 색, 전역 알파, 틴트, 셰이더 섞기.
+			fn draw_colored(graphic: &mut Graphic) {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("bold 60px default");
+				graphic.translate(60.0, 160.0);
+				graphic.rotate(0.2);
+				graphic.set_fill_color(Color::create_from_bytes(255, 128, 64, 255));
+				graphic.draw_fill_text("글자 I", 0.0, 0.0);
+			}
+			let is_near = |actual: [i32; 3], expected: [i32; 3]| actual.iter().zip(expected.iter()).all(|(first, second)| (first - second).abs() <= 2);
+			let plain_color = read_brightest_color(&capture_text_scene(&mut graphic, &draw_colored));
+			assert!(is_near(plain_color, [255, 128, 64]), "글자 색 {plain_color:?}");
+			let alpha_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_global_alpha(0.5);
+				draw_colored(graphic);
+			}));
+			assert!(is_near(alpha_color, [128, 64, 32]), "전역 알파 {alpha_color:?}");
+			let tint_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_image_tint_color(Some(Color::create(0.0, 0.5, 1.0, 0.5)));
+				draw_colored(graphic);
+			}));
+			assert!(is_near(tint_color, [128, 96, 64]), "틴트 {tint_color:?}");
+			let blend_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_fill_color(Color::create_from_bytes(128, 128, 128, 255));
+				graphic.draw_rect(Rect::create(0.0, 0.0, f64::from(TEXT_TARGET_WIDTH), f64::from(TEXT_TARGET_HEIGHT)));
+				graphic.set_blend_mode(BlendMode::Lighten);
+				draw_colored(graphic);
+			}));
+			assert!(is_near(blend_color, [255, 128, 128]), "셰이더 섞기 {blend_color:?}");
+
+			// 바깥선은 획의 양옆 띠 둘.
+			let stroke_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("bold 120px default");
+				graphic.set_stroke_color(Color::create(1.0, 0.0, 0.0, 1.0));
+				graphic.draw_stroke_text("I", 100.0, 200.0, 8.0);
+			});
+			let stroke_row: Vec<bool> = (80..180).map(|column| stroke_pixels[((155 * TEXT_TARGET_WIDTH + column) * 4) as usize] > 128).collect();
+			let mut stroke_pattern = stroke_row.clone();
+			stroke_pattern.dedup();
+			assert_eq!(stroke_pattern, [false, true, false, true, false]);
+			let stroke_width = stroke_row.iter().filter(|is_stroke| **is_stroke).count();
+			assert!((14..=18).contains(&stroke_width), "바깥선 띠 둘의 너비 {stroke_width}");
+
+			// 이모지는 제 색으로.
+			let emoji_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("60px default");
+				graphic.set_fill_color(Color::white());
+				graphic.draw_fill_text("😀", 100.0, 160.0);
+			});
+			let yellow_count = emoji_pixels.chunks_exact(4).filter(|pixel| pixel[0] > 150 && pixel[2] < pixel[0] - 60).count();
+			assert!(yellow_count > 500, "이모지의 노란 화소 {yellow_count}");
+
+			// 안티앨리어싱을 끄면 구운 그림으로 돌아간다.
+			graphic.set_text_antialias_enabled(false);
+			let aliased_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("20px default");
+				graphic.set_fill_color(Color::white());
+				graphic.draw_fill_text("Dot 글자", 40.0, 100.0);
+			});
+			graphic.set_text_antialias_enabled(true);
+			assert!(aliased_pixels.chunks_exact(4).all(|pixel| pixel[0] == 0 || pixel[0] == 255));
+			assert!(sum_ink(&aliased_pixels) > 50.0 * 255.0);
+
+			// 방식은 상태에 들고, Inherit 는 바꾸지 않는다.
+			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::Bitmap);
+			graphic.set_text_render_mode(TextRenderMode::DistanceField);
+			graphic.set_text_render_mode(TextRenderMode::Inherit);
+			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
 		}
 
 		/// 묶음 CPU 배열은 사각형 512 개로 시작해 모자라면 한도(8192)까지 두 배씩 늘고, 늘려도 쌓인 정점은 그대로다. (원본 ensureBatchVertexCapacity 와 같은 내용)

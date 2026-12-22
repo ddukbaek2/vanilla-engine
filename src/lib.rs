@@ -287,7 +287,7 @@ pub use crate::ui::buttonmotion::attach_button_motion;
 pub use crate::ui::toastmotion::attach_toast_motion;
 pub use crate::misc::devtools::DevTools;
 pub use crate::core::component::text::{count_graphemes, split_graphemes, split_words, TextWrappedSize};
-pub use crate::core::graphic::{detect_text_direction, TextDirection};
+pub use crate::core::graphic::{detect_text_direction, TextDirection, TextRenderMode};
 pub use crate::core::textshaping::{FontFaceDescriptors, ShapingDirection};
 pub use crate::core::textstringtexturecache::TextMetrics;
 pub use crate::misc::dynamicfont::{DynamicFont, GlyphInfo};

@@ -34,6 +34,9 @@
 //! - 글자 안티앨리어싱(set_text_antialias_enabled, 원본 setTextAntialiasEnabled): 끄면 구운 글자의 알파를 문턱값 128 로 0 과 255 로 가르고 텍스처를 NEAREST 로 뽑는다.
 //!   도트 글꼴을 설계 크기의 정수 배로 그리는 프로젝트가 끈다. 원본은 모듈 전역 값이고 이미 구운 글자는 그대로 둔다.
 //!   여기서는 캐시가 들고, 켜짐 여부를 키에 넣어 바꾼 다음 그리는 글자부터 바로 그 방식으로 굽는다. (rasterize_text 는 원본 ShadowText 처럼 받지 않는다)
+//! - 거리장 글자(get_entry_with_distance_field, TextRenderMode::DistanceField): 화면 크기에 가까운 정해진 크기로 글자 덩어리를 한 번만 굽고 윤곽까지의 거리를 제 장에 담는다. (distancefield.rs)
+//!   셰이더가 화면 화소 기준으로 가장자리를 다시 세우므로 배율, 회전, 소수 자리와 상관없이 또렷하다. 바탕은 글꼴 윤곽을 그대로 칠한 것이라(힌팅과 ClearType 없음) 운영체제가 달라도 같은 모양이다.
+//!   제 색을 가진 글리프(이모지)는 거리장으로 담지 못해 같은 크기의 그림으로 굽는다. 문자열째 굽는 글(오른쪽에서 왼쪽 글, 웹)은 이모지가 섞이면 글 전체를 그림으로 굽는다.
 //! - 글 재기(measure_text)는 폰트 문자열과 글이 같으면 다시 재지 않는다. (원본 measureTextMetrics 의 캐시, 2048 개)
 //!   원본은 넘칠 때마다 가장 오래 안 쓴 하나를 버린다. 여기서는 넘치면 오래 안 쓴 반을 한 번에 버린다. (하나씩 찾으면 넘친 뒤로 잴 때마다 2048 개를 훑는다)
 //!   글꼴을 새로 등록하면 비운다. (원본은 웹 글꼴이 받아지면 비운다) measure_text 가 &self 라 캐시는 RefCell 에 든다.
@@ -44,6 +47,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::base::color::Color;
+use crate::core::distancefield::{align_distance_field_size, create_distance_field, select_distance_field_font_size, DISTANCE_FIELD_SAMPLE_SCALE, DISTANCE_FIELD_SPREAD};
 use crate::core::textshaping::{self, FontFaceDescriptors, LoadedFont, RegisteredFontFace, ResolvedFontFace, ShapedText, ShapingDirection};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
@@ -240,6 +244,12 @@ const MAXIMUM_ATLAS_FONT_SIZE: f32 = 256.0;
 const GLYPH_CELL_GUTTER: i32 = 1;
 /// 글리프 칸 위아래에 가장자리 줄을 되풀이해 굽는 줄 수. (세로 소수 자리에서 칸 끝을 넘어 뽑아도 예전 문자열 텍스처의 CLAMP_TO_EDGE 처럼 칸의 가장자리 줄이 나온다, 원본과 같다)
 const GLYPH_EDGE_ROW_COUNT: i32 = 1;
+/// 거리장이 담는 거리만큼 잉크 둘레에 더하는 여백. (굽는 화소, 원본 DISTANCE_FIELD_PADDING)
+const DISTANCE_FIELD_PADDING: i32 = DISTANCE_FIELD_SPREAD * DISTANCE_FIELD_SAMPLE_SCALE;
+/// 흰색으로 구운 화소의 색 칸이 알파와 이보다 더 다르면 제 색을 가진 글리프(이모지)로 본다.
+const COLOR_GLYPH_CHANNEL_DIFFERENCE: u8 = 16;
+/// 폰트 문자열마다 읽어 둔 글자 크기 수의 상한. (넘으면 비운다, 원본 MAXIMUM_FONT_SIZE_COUNT)
+const MAXIMUM_FONT_SIZE_COUNT: usize = 256;
 /// 잉크 경계를 기억하는 글리프 래스터 수 상한. (넘으면 비운다)
 const MAXIMUM_GLYPH_INK_COUNT: usize = 16384;
 /// 글 재기 캐시 상한. (원본과 같음)
@@ -287,6 +297,8 @@ pub struct TextEntry {
 	pub glyph_textures: Rc<[crate::core::graphic::GlTexture]>,
 	/// 글리프 사각형. (문자열 사각형 왼쪽 위 기준 논리 좌표의 왼, 위, 오른, 아래와 아틀라스 텍스처 좌표 u0, v0, u1, v1)
 	pub glyph_rects: Rc<[[f64; 8]]>,
+	/// 거리장 글자면 글리프마다 거리장이 담는 거리를 텍스처 좌표로 적은 (가로, 세로). (제 색을 가진 글리프는 0, 0. 거리장이 아닌 엔트리는 None)
+	pub glyph_distance_ranges: Option<Rc<[[f64; 2]]>>,
 	/// 글 캐시의 엔트리 열쇠. (touch_entry 가 찾는다)
 	pub(crate) entry_hash: u64,
 	/// 전진폭.
@@ -556,6 +568,7 @@ struct SystemFontState {
 struct CachedTextEntry {
 	text_draw_kind: TextDrawKind,
 	is_antialias: bool,
+	is_distance_field: bool,
 	direction: ShapingDirection,
 	text: String,
 	font_string: String,
@@ -606,6 +619,7 @@ enum GlyphKey {
 		text_draw_kind: TextDrawKind,
 		scaled_line_width_bits: u32,
 		is_antialias: bool,
+		is_distance_field: bool,
 	},
 	WholeText {
 		text: String,
@@ -615,11 +629,13 @@ enum GlyphKey {
 		text_draw_kind: TextDrawKind,
 		line_width_bits: u64,
 		is_antialias: bool,
+		is_distance_field: bool,
 	},
 }
 
 //==============================================================================
 /// 아틀라스에 구운 글리프 하나. (길이 단위는 배율을 곱한 픽셀)
+/// - 거리장 글자의 칸은 atlas_x, atlas_y, cell_width, cell_height 가 텍셀이고 텍셀 하나가 굽는 픽셀 DISTANCE_FIELD_SAMPLE_SCALE 개다.
 /// - 칸 안에서 첫 글리프의 원점(정수 자리)은 (origin_x, baseline_y) 다. (문자열째는 칸 왼쪽 위)
 //==============================================================================
 struct AtlasGlyph {
@@ -634,6 +650,8 @@ struct AtlasGlyph {
 	cell_height: i32,
 	origin_x: i32,
 	baseline_y: i32,
+	/// 거리장 장에 놓을지. (거리장 글자의 제 색을 가진 글리프는 거짓)
+	is_distance_field: bool,
 }
 
 //==============================================================================
@@ -655,6 +673,8 @@ struct AtlasPage {
 	height: i32,
 	/// 가까운 텍셀로 뽑는지. (안티앨리어싱을 끈 글자)
 	is_nearest: bool,
+	/// 거리장을 담는 장인지.
+	is_distance_field: bool,
 	/// 칸 하나만 담는 장인지. (한 장보다 큰 칸)
 	is_dedicated: bool,
 	shelf_list: Vec<AtlasShelf>,
@@ -677,8 +697,9 @@ impl CachedTextEntry {
 	//==============================================================================
 	/// 키가 같은지. (선 두께와 배율은 비트로 맞춘다)
 	//==============================================================================
-	fn is_same_key(&self, text_draw_kind: TextDrawKind, is_antialias: bool, direction: ShapingDirection, text: &str, font_string: &str, line_width: f64, bake_scale: f64) -> bool {
-		self.text_draw_kind == text_draw_kind && self.is_antialias == is_antialias && self.direction == direction && self.line_width.to_bits() == line_width.to_bits() && self.bake_scale.to_bits() == bake_scale.to_bits() && self.font_string == font_string && self.text == text
+	#[allow(clippy::too_many_arguments)]
+	fn is_same_key(&self, text_draw_kind: TextDrawKind, is_antialias: bool, direction: ShapingDirection, text: &str, font_string: &str, line_width: f64, bake_scale: f64, is_distance_field: bool) -> bool {
+		self.text_draw_kind == text_draw_kind && self.is_antialias == is_antialias && self.is_distance_field == is_distance_field && self.direction == direction && self.line_width.to_bits() == line_width.to_bits() && self.bake_scale.to_bits() == bake_scale.to_bits() && self.font_string == font_string && self.text == text
 	}
 }
 
@@ -743,6 +764,8 @@ pub struct TextStringTextureCache {
 	frame_number: u64,
 	/// 구운 글리프 칸. (원본 #glyphs)
 	glyph_table: HashMap<GlyphKey, AtlasGlyph>,
+	/// 폰트 문자열마다 읽어 둔 글자 크기. (픽셀, 거리장 글자의 굽는 배율을 고를 때마다 폰트 문자열을 다시 읽지 않게)
+	font_pixel_size_table: HashMap<String, f64>,
 	/// 글리프 래스터 열쇠마다 잉크 경계. (칸을 묶을 때 다시 래스터하지 않게, 글꼴 주소가 다시 쓰이지 않게 약한 참조를 함께 둔다)
 	glyph_ink_table: HashMap<GlyphRasterKey, (GlyphInk, std::rc::Weak<LoadedFont>)>,
 	/// 아틀라스 장 목록. (연 차례)
@@ -798,6 +821,7 @@ impl TextStringTextureCache {
 			entry_count: 0,
 			frame_number: 0,
 			glyph_table: HashMap::new(),
+			font_pixel_size_table: HashMap::new(),
 			glyph_ink_table: HashMap::new(),
 			atlas_page_list: Vec::new(),
 			next_atlas_page_id: 1,
@@ -1848,24 +1872,107 @@ impl TextStringTextureCache {
 	/// ```
 	//==============================================================================
 	pub fn get_entry(&mut self, gl: &GlContext, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection) -> Option<TextEntry> {
+		self.get_entry_with_distance_field(gl, text_draw_kind, text, font_string, line_width, bake_scale, direction, false)
+	}
+
+	//==============================================================================
+	/// 거리장 글자를 굽는 배율. (get_entry_with_distance_field 의 bake_scale 로 준다, 원본 calculateDistanceFieldScale)
+	/// - 화면 크기(글자 크기 x 변환 배율)보다 크거나 같은 거리장 글자 크기(16, 24, 32, 48, 64, 96, 128)를 골라, 그 크기의 두 배로 굽는다.
+	///
+	/// # 인자
+	/// - `font_string`: 폰트 문자열. (Canvas2D font 꼴, parse_font_string)
+	/// - `maximum_scale`: 지금 변환의 가장 큰 배율.
+	///
+	/// # 돌려줌
+	/// 굽는 배율. (글자 크기나 배율이 0 이면 0, 거리장으로 굽지 못한다)
+	///
+	/// # 예제
+	/// 화면에서 47 픽셀인 글자는 48 텍셀 거리장을 두 배로 크게 굽는다
+	/// ```rust
+	/// use vanilla::core::textstringtexturecache::TextStringTextureCache;
+	///
+	/// let mut text_string_texture_cache = TextStringTextureCache::new();
+	/// assert_eq!(text_string_texture_cache.calculate_distance_field_scale("16px default", 47.0 / 16.0), 6.0);
+	/// assert_eq!(text_string_texture_cache.calculate_distance_field_scale("16px default", 0.0), 0.0);
+	/// ```
+	//==============================================================================
+	pub fn calculate_distance_field_scale(&mut self, font_string: &str, maximum_scale: f64) -> f64 {
+		let font_pixel_size = match self.font_pixel_size_table.get(font_string) {
+			Some(font_pixel_size) => {
+				*font_pixel_size
+			}
+			None => {
+				let font_pixel_size = f64::from(parse_font_string(font_string).font_size);
+				if self.font_pixel_size_table.len() >= MAXIMUM_FONT_SIZE_COUNT {
+					self.font_pixel_size_table.clear();
+				}
+				self.font_pixel_size_table.insert(font_string.to_string(), font_pixel_size);
+				font_pixel_size
+			}
+		};
+		let device_font_size = font_pixel_size * maximum_scale;
+		if device_font_size.is_nan() || device_font_size <= 0.0 {
+			return 0.0;
+		}
+		select_distance_field_font_size(device_font_size) * f64::from(DISTANCE_FIELD_SAMPLE_SCALE) / font_pixel_size
+	}
+
+	//==============================================================================
+	/// 문자열의 글 배치 엔트리 반환. (get_entry 에 거리장으로 구울지를 더한 것, 원본 getEntry 의 isDistanceField)
+	/// - 거리장이면 엔트리의 glyph_distance_ranges 에 글리프마다 거리장이 담는 거리가 든다. 그리는 쪽 셰이더가 그 값으로 가장자리를 세운다. (Graphic::draw_text_entry)
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 만들 GL 컨텍스트.
+	/// - `text_draw_kind`: 굽는 방식.
+	/// - `text`: 구울 글.
+	/// - `font_string`: 폰트 문자열. (Canvas2D font 꼴, parse_font_string)
+	/// - `line_width`: 외곽선 두께. (논리 픽셀, Stroke 로 구울 때만 쓰지만 키에는 늘 든다)
+	/// - `bake_scale`: 굽는 배율. (거리장이면 calculate_distance_field_scale 의 값)
+	/// - `direction`: 문단 방향.
+	/// - `is_distance_field`: 거리장으로 구울지.
+	///
+	/// # 돌려줌
+	/// 글 배치 엔트리. (get_entry 와 같다)
+	///
+	/// # 예제
+	/// 화면 배율 2.5 에 맞는 거리장 글자 받기
+	/// ```rust,no_run
+	/// use vanilla::core::textstringtexturecache::{TextDrawKind, TextStringTextureCache};
+	/// use vanilla::ShapingDirection;
+	///
+	/// fn bake_distance_field(text_string_texture_cache: &mut TextStringTextureCache, gl: &vanilla::GlContext) {
+	/// 	let bake_scale = text_string_texture_cache.calculate_distance_field_scale("20px default", 2.5);
+	/// 	let entry = text_string_texture_cache.get_entry_with_distance_field(gl, TextDrawKind::Fill, "Hello", "20px default", 0.0, bake_scale, ShapingDirection::LeftToRight, true);
+	/// 	assert!(entry.is_none_or(|entry| entry.glyph_distance_ranges.is_some()));
+	/// }
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn get_entry_with_distance_field(&mut self, gl: &GlContext, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection, is_distance_field: bool) -> Option<TextEntry> {
 		if text.is_empty() {
 			return None;
 		}
 		self.delete_pending_textures(gl);
-		if let Some(entry) = self.find_entry(text_draw_kind, text, font_string, line_width, bake_scale, direction) {
+		if let Some(entry) = self.find_entry(text_draw_kind, text, font_string, line_width, bake_scale, direction, is_distance_field) {
 			return Some(entry);
 		}
 
-		let (mut entry, atlas_page_id_list) = self.build_entry(gl, text_draw_kind, text, font_string, line_width, bake_scale, direction)?;
+		let (mut entry, atlas_page_id_list) = if is_distance_field {
+			self.build_distance_field_entry(gl, text_draw_kind, text, font_string, line_width, bake_scale, direction)?
+		}
+		else {
+			self.build_entry(gl, text_draw_kind, text, font_string, line_width, bake_scale, direction)?
+		};
 		if self.entry_count >= MAXIMUM_ENTRY_COUNT {
 			self.evict_oldest_entry();
 		}
 		let is_antialias = self.is_text_antialias_enabled;
-		let entry_hash = create_entry_hash(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale);
+		let entry_hash = create_entry_hash(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale, is_distance_field);
 		entry.entry_hash = entry_hash;
 		self.entry_table.entry(entry_hash).or_default().push(CachedTextEntry {
 			text_draw_kind,
 			is_antialias,
+			is_distance_field,
 			direction,
 			text: text.to_string(),
 			font_string: font_string.to_string(),
@@ -1900,13 +2007,14 @@ impl TextStringTextureCache {
 	//==============================================================================
 	/// 이미 배치한 엔트리 찾기. (GL 을 건드리지 않는다, 없으면 None. 찾으면 엔트리와 그 엔트리가 쓰는 장의 사용 번호를 올린다)
 	//==============================================================================
-	pub(crate) fn find_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection) -> Option<TextEntry> {
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn find_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection, is_distance_field: bool) -> Option<TextEntry> {
 		let is_antialias = self.is_text_antialias_enabled;
-		let entry_hash = create_entry_hash(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale);
+		let entry_hash = create_entry_hash(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale, is_distance_field);
 		self.use_serial += 1;
 		let use_serial = self.use_serial;
 		let cached_text_entry_list = self.entry_table.get_mut(&entry_hash)?;
-		let cached_text_entry = cached_text_entry_list.iter_mut().find(|cached_text_entry| cached_text_entry.is_same_key(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale))?;
+		let cached_text_entry = cached_text_entry_list.iter_mut().find(|cached_text_entry| cached_text_entry.is_same_key(text_draw_kind, is_antialias, direction, text, font_string, line_width, bake_scale, is_distance_field))?;
 		cached_text_entry.last_use_serial = use_serial;
 		for atlas_page_id in &cached_text_entry.atlas_page_id_list {
 			if let Some(atlas_page) = self.atlas_page_list.iter_mut().find(|atlas_page| atlas_page.id == *atlas_page_id) {
@@ -2540,6 +2648,7 @@ impl TextStringTextureCache {
 				text_draw_kind,
 				scaled_line_width_bits,
 				is_antialias,
+				is_distance_field: false,
 			};
 			if let Some(glyph) = self.glyph_table.get(&glyph_key) {
 				if let Some(atlas_page_id) = glyph.atlas_page_id {
@@ -2631,6 +2740,7 @@ impl TextStringTextureCache {
 				entry_hash: 0,
 				glyph_textures: Rc::from(glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_list),
+				glyph_distance_ranges: None,
 				advance_width: f64::from(advance_width) / bake_scale,
 				font_ascent: f64::from(font_ascent) / bake_scale,
 				font_descent: f64::from(font_descent) / bake_scale,
@@ -2640,6 +2750,255 @@ impl TextStringTextureCache {
 				quad_height: height as f64 / bake_scale,
 			},
 			atlas_page_id_list,
+		))
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 글을 배치하고 처음 보는 글리프를 거리장으로 굽기. (build_entry 의 거리장 판, 원본 buildEntry 의 isDistanceField)
+	/// - 글자 덩어리는 놓이는 소수 자리와 상관없이 한 번만 굽고, 셰이핑한 자리에 소수 자리째 놓는다.
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn build_distance_field_entry(&mut self, gl: &GlContext, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection) -> Option<(TextEntry, Vec<u64>)> {
+		let font_description = parse_font_string(font_string);
+		let face_list = self.resolve_covering_face_list(text, &font_description);
+		if face_list.is_empty() || self.is_browser_raster {
+			// 웹: 브라우저 Canvas2D 로 문자열째 구운 것을 거리장으로 바꾼다.
+			#[cfg(target_arch = "wasm32")]
+			{
+				let whole_text_bitmap = bake_system_font_bitmap(text_draw_kind, text, &font_description, line_width, bake_scale, true, direction)?;
+				return self.build_whole_distance_field_entry(gl, whole_text_bitmap, text_draw_kind, text, font_string, line_width, bake_scale, direction);
+			}
+			#[cfg(not(target_arch = "wasm32"))]
+			{
+				return None;
+			}
+		}
+
+		// 외곽선 반두께와 잉크 둘레 여백. (build_entry 와 같다, 거리장이 담는 거리는 거리장으로 바꿀 때 더한다)
+		let (stroke_radius, padding, scaled_line_width_bits) = match text_draw_kind {
+			TextDrawKind::Stroke => {
+				let stroke_radius = (((line_width * bake_scale) as f32) * 0.5).max(0.5);
+				(stroke_radius, stroke_radius.ceil() as i32 + 2, ((line_width * bake_scale) as f32).to_bits())
+			}
+			TextDrawKind::Fill => {
+				(0.0, 2, 0)
+			}
+		};
+		let pixel_size = calculate_effective_font_size((f64::from(font_description.font_size) * bake_scale) as f32);
+		let system_font_measure = create_system_font_measure(&font_description, pixel_size);
+		let shaped_text: ShapedText = textshaping::shape_text(&face_list, text, pixel_size, direction, system_font_measure.as_deref());
+		let has_system_piece = shaped_text.glyph_list.iter().any(|shaped_glyph| shaped_glyph.face_index == textshaping::SYSTEM_FACE_INDEX);
+		if has_system_piece || direction != ShapingDirection::LeftToRight || has_right_to_left_character(text) {
+			// 오른쪽에서 왼쪽 글, 브라우저 시스템 글꼴 조각이 든 글은 문자열째.
+			let laid_out_text = lay_out_text(&face_list, &font_description, text, pixel_size, direction, padding, WHITE_LUMINANCE_COLOR)?;
+			let mut coverage = laid_out_text.coverage;
+			if text_draw_kind == TextDrawKind::Stroke {
+				coverage = build_stroke_coverage(&coverage, laid_out_text.width, laid_out_text.height, stroke_radius);
+			}
+			let whole_text_bitmap = WholeTextBitmap {
+				pixels: compose_text_pixels(&coverage, laid_out_text.color_pixels.as_deref()),
+				width: laid_out_text.width,
+				height: laid_out_text.height,
+				origin_x: f64::from(laid_out_text.origin_x),
+				baseline_y: laid_out_text.baseline_y as f64,
+				advance_width: f64::from(laid_out_text.advance_width),
+				font_ascent: f64::from(laid_out_text.font_ascent),
+				font_descent: f64::from(laid_out_text.font_descent),
+			};
+			return self.build_whole_distance_field_entry(gl, whole_text_bitmap, text_draw_kind, text, font_string, line_width, bake_scale, direction);
+		}
+		let advance_width = shaped_text.advance_width;
+		let (font_ascent, font_descent) = read_line_metrics(&face_list[0].font, pixel_size);
+		let use_serial = self.use_serial;
+
+		// 글자 덩어리마다 글리프 모으기. (build_entry 와 같은 덩어리)
+		let chunk_start_list = split_text_chunk_starts(text);
+		let mut chunk_member_list: Vec<(usize, usize)> = shaped_text.glyph_list.iter().enumerate().map(|(glyph_order, shaped_glyph)| {
+			(chunk_start_list.partition_point(|chunk_start| *chunk_start <= shaped_glyph.cluster_start).saturating_sub(1), glyph_order)
+		}).collect();
+		chunk_member_list.sort_by_key(|(chunk_index, _)| *chunk_index);
+		let mut chunk_list: Vec<(usize, Vec<usize>)> = Vec::new();
+		for (chunk_index, glyph_order) in chunk_member_list {
+			match chunk_list.last_mut() {
+				Some(chunk) if chunk.0 == chunk_index => {
+					chunk.1.push(glyph_order);
+				}
+				_ => {
+					chunk_list.push((chunk_index, vec![glyph_order]));
+				}
+			}
+		}
+
+		// 칸 찾기. (덩어리 첫 글리프의 자리를 원점으로 삼아, 덩어리가 어디에 놓이든 열쇠가 같다)
+		let mut glyph_position_list: Vec<(GlyphKey, f32, f32)> = Vec::with_capacity(chunk_list.len());
+		let mut pending_glyph_list: Vec<PendingGlyph> = Vec::new();
+		for (_, glyph_order_list) in &chunk_list {
+			let first_glyph = &shaped_text.glyph_list[glyph_order_list[0]];
+			let (chunk_x, chunk_y) = (first_glyph.position_x, first_glyph.position_y);
+			let member_key_list: Vec<(GlyphRasterKey, i32, i32)> = glyph_order_list.iter().map(|glyph_order| {
+				let shaped_glyph = &shaped_text.glyph_list[*glyph_order];
+				let face = &face_list[shaped_glyph.face_index];
+				let (integer_x, subpixel_x, integer_y) = split_glyph_position(shaped_glyph.position_x - chunk_x, shaped_glyph.position_y - chunk_y, true);
+				let glyph_raster_key = GlyphRasterKey {
+					font_address: Rc::as_ptr(&face.font) as usize,
+					is_synthetic_bold: face.is_synthetic_bold,
+					is_synthetic_italic: face.is_synthetic_italic,
+					glyph_index: shaped_glyph.glyph_index,
+					pixel_size_bits: pixel_size.to_bits(),
+					subpixel_x_bits: subpixel_x.to_bits(),
+				};
+				(glyph_raster_key, integer_x, integer_y)
+			}).collect();
+			let glyph_key = GlyphKey::Glyphs {
+				glyph_list: member_key_list.clone(),
+				text_draw_kind,
+				scaled_line_width_bits,
+				is_antialias: true,
+				is_distance_field: true,
+			};
+			if let Some(glyph) = self.glyph_table.get(&glyph_key) {
+				if let Some(atlas_page_id) = glyph.atlas_page_id {
+					if let Some(atlas_page) = self.atlas_page_list.iter_mut().find(|atlas_page| atlas_page.id == atlas_page_id) {
+						atlas_page.last_use_serial = use_serial;
+					}
+				}
+			}
+			else if !pending_glyph_list.iter().any(|pending_glyph| pending_glyph.glyph_key == glyph_key) {
+				let mut font_list: Vec<std::rc::Weak<LoadedFont>> = Vec::new();
+				let mut raster_list: Vec<(textshaping::GlyphRaster, i32, i32)> = Vec::with_capacity(member_key_list.len());
+				for (glyph_order, (glyph_raster_key, integer_x, integer_y)) in glyph_order_list.iter().zip(member_key_list.iter()) {
+					let face = &face_list[shaped_text.glyph_list[*glyph_order].face_index];
+					if !font_list.iter().any(|weak_font| std::ptr::eq(weak_font.as_ptr(), Rc::as_ptr(&face.font))) {
+						font_list.push(Rc::downgrade(&face.font));
+					}
+					let glyph_raster = textshaping::rasterize_glyph_outline(face, glyph_raster_key.glyph_index, pixel_size, f32::from_bits(glyph_raster_key.subpixel_x_bits));
+					if glyph_raster.width > 0 && glyph_raster.height > 0 {
+						raster_list.push((glyph_raster, *integer_x, *integer_y));
+					}
+				}
+				if raster_list.is_empty() {
+					// 빈칸은 칸이 없는 글리프로 적어 두어 다시 래스터하지 않는다.
+					pending_glyph_list.push(PendingGlyph {
+						glyph_key: glyph_key.clone(),
+						pixels: Vec::new(),
+						glyph: AtlasGlyph {
+							font_list,
+							atlas_page_id: None,
+							atlas_x: 0,
+							atlas_y: 0,
+							cell_width: 0,
+							cell_height: 0,
+							origin_x: 0,
+							baseline_y: 0,
+							is_distance_field: true,
+						},
+					});
+				}
+				else {
+					let member_list: Vec<(&textshaping::GlyphRaster, i32, i32)> = raster_list.iter().map(|(glyph_raster, integer_x, integer_y)| (glyph_raster, *integer_x, *integer_y)).collect();
+					let (line_ascent, line_descent) = read_line_metrics(&face_list[first_glyph.face_index].font, pixel_size);
+					let pending_glyph = compose_atlas_chunk(&member_list, font_list, text_draw_kind, stroke_radius, true, padding, line_ascent, line_descent, glyph_key.clone());
+					pending_glyph_list.push(convert_to_distance_field(pending_glyph));
+				}
+			}
+			glyph_position_list.push((glyph_key, chunk_x, chunk_y));
+		}
+		if !pending_glyph_list.is_empty() {
+			self.bake_glyphs(gl, pending_glyph_list, true);
+		}
+
+		// 문자열 사각형과 글리프 사각형. (칸은 여백째 그리므로 문자열 사각형으로 자르지 않는다)
+		let origin_x = f64::from(padding);
+		let baseline_y = f64::from(padding) + f64::from(font_ascent.ceil());
+		let mut glyph_rect_builder = DistanceFieldRectBuilder::default();
+		for (glyph_key, chunk_x, chunk_y) in &glyph_position_list {
+			if let Some(glyph) = self.glyph_table.get(glyph_key) {
+				let cell_left = origin_x + f64::from(*chunk_x) - f64::from(glyph.origin_x);
+				let cell_top = baseline_y - f64::from(*chunk_y) - f64::from(glyph.baseline_y);
+				glyph_rect_builder.append(&self.atlas_page_list, glyph, cell_left, cell_top, bake_scale);
+			}
+		}
+		Some((
+			TextEntry {
+				entry_hash: 0,
+				glyph_textures: Rc::from(glyph_rect_builder.glyph_texture_list),
+				glyph_rects: Rc::from(glyph_rect_builder.glyph_rect_list),
+				glyph_distance_ranges: Some(Rc::from(glyph_rect_builder.glyph_distance_range_list)),
+				advance_width: f64::from(advance_width) / bake_scale,
+				font_ascent: f64::from(font_ascent) / bake_scale,
+				font_descent: f64::from(font_descent) / bake_scale,
+				pen_offset_x: origin_x / bake_scale,
+				baseline_offset_y: baseline_y / bake_scale,
+				quad_width: (origin_x * 2.0 + f64::from(advance_width)) / bake_scale,
+				quad_height: (baseline_y + f64::from(font_descent.ceil()) + f64::from(padding)) / bake_scale,
+			},
+			glyph_rect_builder.atlas_page_id_list,
+		))
+	}
+
+	//==============================================================================
+	/// 문자열째 구운 비트맵을 거리장 칸 하나로 굽고 엔트리 짓기. (오른쪽에서 왼쪽 글, 브라우저로 굽는 웹)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn build_whole_distance_field_entry(&mut self, gl: &GlContext, whole_text_bitmap: WholeTextBitmap, text_draw_kind: TextDrawKind, text: &str, font_string: &str, line_width: f64, bake_scale: f64, direction: ShapingDirection) -> Option<(TextEntry, Vec<u64>)> {
+		let width = whole_text_bitmap.width;
+		let height = whole_text_bitmap.height;
+		if width <= 0 || height <= 0 {
+			return None;
+		}
+		let glyph_key = GlyphKey::WholeText {
+			text: text.to_string(),
+			font_string: font_string.to_string(),
+			direction,
+			bake_scale_bits: bake_scale.to_bits(),
+			text_draw_kind,
+			line_width_bits: line_width.to_bits(),
+			is_antialias: true,
+			is_distance_field: true,
+		};
+		if let Some(atlas_page_id) = self.glyph_table.get(&glyph_key).and_then(|glyph| glyph.atlas_page_id) {
+			let use_serial = self.use_serial;
+			if let Some(atlas_page) = self.atlas_page_list.iter_mut().find(|atlas_page| atlas_page.id == atlas_page_id) {
+				atlas_page.last_use_serial = use_serial;
+			}
+		}
+		else {
+			let pending_glyph = PendingGlyph {
+				glyph_key: glyph_key.clone(),
+				pixels: whole_text_bitmap.pixels,
+				glyph: AtlasGlyph {
+					font_list: Vec::new(),
+					atlas_page_id: None,
+					atlas_x: 0,
+					atlas_y: 0,
+					cell_width: width,
+					cell_height: height,
+					origin_x: 0,
+					baseline_y: 0,
+					is_distance_field: false,
+				},
+			};
+			self.bake_glyphs(gl, vec![convert_to_distance_field(pending_glyph)], true);
+		}
+		let mut glyph_rect_builder = DistanceFieldRectBuilder::default();
+		if let Some(glyph) = self.glyph_table.get(&glyph_key) {
+			glyph_rect_builder.append(&self.atlas_page_list, glyph, -f64::from(glyph.origin_x), -f64::from(glyph.baseline_y), bake_scale);
+		}
+		Some((
+			TextEntry {
+				entry_hash: 0,
+				glyph_textures: Rc::from(glyph_rect_builder.glyph_texture_list),
+				glyph_rects: Rc::from(glyph_rect_builder.glyph_rect_list),
+				glyph_distance_ranges: Some(Rc::from(glyph_rect_builder.glyph_distance_range_list)),
+				advance_width: whole_text_bitmap.advance_width / bake_scale,
+				font_ascent: whole_text_bitmap.font_ascent / bake_scale,
+				font_descent: whole_text_bitmap.font_descent / bake_scale,
+				pen_offset_x: whole_text_bitmap.origin_x / bake_scale,
+				baseline_offset_y: whole_text_bitmap.baseline_y / bake_scale,
+				quad_width: width as f64 / bake_scale,
+				quad_height: height as f64 / bake_scale,
+			},
+			glyph_rect_builder.atlas_page_id_list,
 		))
 	}
 
@@ -2662,6 +3021,7 @@ impl TextStringTextureCache {
 			text_draw_kind,
 			line_width_bits: line_width.to_bits(),
 			is_antialias,
+			is_distance_field: false,
 		};
 		if !self.glyph_table.contains_key(&glyph_key) {
 			let pending_glyph = PendingGlyph {
@@ -2676,6 +3036,7 @@ impl TextStringTextureCache {
 					cell_height: height,
 					origin_x: 0,
 					baseline_y: 0,
+					is_distance_field: false,
 				},
 			};
 			self.bake_glyphs(gl, vec![pending_glyph], is_antialias);
@@ -2699,6 +3060,7 @@ impl TextStringTextureCache {
 				entry_hash: 0,
 				glyph_textures: Rc::from(glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_list),
+				glyph_distance_ranges: None,
 				advance_width: whole_text_bitmap.advance_width / bake_scale,
 				font_ascent: whole_text_bitmap.font_ascent / bake_scale,
 				font_descent: whole_text_bitmap.font_descent / bake_scale,
@@ -2756,7 +3118,7 @@ impl TextStringTextureCache {
 			let glyph = &mut pending_glyph.glyph;
 			if glyph.cell_width > 0 && glyph.cell_height > 0 {
 				let allocated_height = glyph.cell_height + GLYPH_EDGE_ROW_COUNT * 2;
-				if let Some((atlas_page_id, atlas_x, atlas_y)) = self.allocate_glyph_cell(gl, glyph.cell_width, allocated_height, is_nearest) {
+				if let Some((atlas_page_id, atlas_x, atlas_y)) = self.allocate_glyph_cell(gl, glyph.cell_width, allocated_height, is_nearest, glyph.is_distance_field) {
 					glyph.atlas_page_id = Some(atlas_page_id);
 					glyph.atlas_x = atlas_x;
 					glyph.atlas_y = atlas_y + GLYPH_EDGE_ROW_COUNT;
@@ -2829,21 +3191,21 @@ impl TextStringTextureCache {
 	///   (TextMeshPro 여러 장 아틀라스처럼, 앞 장의 남은 틈을 채우면 한 문자열의 글리프가 여러 장에 흩어져 드로 콜이 나뉜다)
 	/// - 이번 엔트리가 쓰는 장(사용 번호가 지금 번호)은 비우지 않는다. 그것뿐이면 상한을 넘겨 새 장을 연다. 한 장보다 큰 칸은 제 크기의 장을 따로 연다.
 	//==============================================================================
-	fn allocate_glyph_cell(&mut self, gl: &GlContext, width: i32, height: i32, is_nearest: bool) -> Option<(u64, i32, i32)> {
+	fn allocate_glyph_cell(&mut self, gl: &GlContext, width: i32, height: i32, is_nearest: bool, is_distance_field: bool) -> Option<(u64, i32, i32)> {
 		if width > ATLAS_PAGE_SIZE || height > ATLAS_PAGE_SIZE {
 			self.make_room_for_atlas_page();
-			let atlas_page_index = self.create_atlas_page(gl, width, height, is_nearest, true)?;
+			let atlas_page_index = self.create_atlas_page(gl, width, height, is_nearest, is_distance_field, true)?;
 			let atlas_page = &mut self.atlas_page_list[atlas_page_index];
 			atlas_page.next_shelf_y = height;
 			return Some((atlas_page.id, 0, 0));
 		}
-		if let Some(atlas_page_index) = self.atlas_page_list.iter().rposition(|atlas_page| atlas_page.is_nearest == is_nearest && !atlas_page.is_dedicated) {
+		if let Some(atlas_page_index) = self.atlas_page_list.iter().rposition(|atlas_page| atlas_page.is_nearest == is_nearest && atlas_page.is_distance_field == is_distance_field && !atlas_page.is_dedicated) {
 			if let Some(placed) = try_place_glyph_cell(&mut self.atlas_page_list[atlas_page_index], width, height, self.use_serial) {
 				return Some(placed);
 			}
 		}
 		self.make_room_for_atlas_page();
-		let atlas_page_index = self.create_atlas_page(gl, ATLAS_PAGE_SIZE, ATLAS_PAGE_SIZE, is_nearest, false)?;
+		let atlas_page_index = self.create_atlas_page(gl, ATLAS_PAGE_SIZE, ATLAS_PAGE_SIZE, is_nearest, is_distance_field, false)?;
 		try_place_glyph_cell(&mut self.atlas_page_list[atlas_page_index], width, height, self.use_serial)
 	}
 
@@ -2864,7 +3226,7 @@ impl TextStringTextureCache {
 	//==============================================================================
 	/// 아틀라스 장 만들기. (원본 createAtlasPage, 빈 텍셀로 채운 텍스처, 만든 장의 차례)
 	//==============================================================================
-	fn create_atlas_page(&mut self, gl: &GlContext, width: i32, height: i32, is_nearest: bool, is_dedicated: bool) -> Option<usize> {
+	fn create_atlas_page(&mut self, gl: &GlContext, width: i32, height: i32, is_nearest: bool, is_distance_field: bool, is_dedicated: bool) -> Option<usize> {
 		let texture_filter = if is_nearest {
 			glow::NEAREST
 		}
@@ -2891,6 +3253,7 @@ impl TextStringTextureCache {
 			width,
 			height,
 			is_nearest,
+			is_distance_field,
 			is_dedicated,
 			shelf_list: Vec::new(),
 			next_shelf_y: 0,
@@ -3315,6 +3678,116 @@ fn compose_atlas_chunk(member_list: &[(&textshaping::GlyphRaster, i32, i32)], fo
 			cell_height,
 			origin_x,
 			baseline_y,
+			is_distance_field: false,
+		},
+	}
+}
+
+//==============================================================================
+/// 거리장 글자의 글리프 사각형 모으기. (엔트리의 glyph_textures, glyph_rects, glyph_distance_ranges 와 쓰는 장 번호)
+//==============================================================================
+#[derive(Default)]
+struct DistanceFieldRectBuilder {
+	glyph_texture_list: Vec<crate::core::graphic::GlTexture>,
+	glyph_rect_list: Vec<[f64; 8]>,
+	glyph_distance_range_list: Vec<[f64; 2]>,
+	atlas_page_id_list: Vec<u64>,
+}
+
+impl DistanceFieldRectBuilder {
+	//==============================================================================
+	/// 칸 하나를 사각형으로 더하기. (자리는 문자열 사각형 왼쪽 위 기준의 굽는 픽셀, 칸을 잡지 못한 글리프와 빈칸은 건너뛴다)
+	//==============================================================================
+	fn append(&mut self, atlas_page_list: &[AtlasPage], glyph: &AtlasGlyph, cell_left: f64, cell_top: f64, bake_scale: f64) {
+		let atlas_page = match glyph.atlas_page_id.and_then(|atlas_page_id| atlas_page_list.iter().find(|atlas_page| atlas_page.id == atlas_page_id)) {
+			Some(atlas_page) => {
+				atlas_page
+			}
+			None => {
+				return;
+			}
+		};
+		let (page_width, page_height) = (f64::from(atlas_page.width), f64::from(atlas_page.height));
+		let sample_scale = f64::from(DISTANCE_FIELD_SAMPLE_SCALE);
+		self.glyph_texture_list.push(atlas_page.texture);
+		self.glyph_rect_list.push([
+			cell_left / bake_scale,
+			cell_top / bake_scale,
+			(cell_left + f64::from(glyph.cell_width) * sample_scale) / bake_scale,
+			(cell_top + f64::from(glyph.cell_height) * sample_scale) / bake_scale,
+			f64::from(glyph.atlas_x) / page_width,
+			f64::from(glyph.atlas_y) / page_height,
+			f64::from(glyph.atlas_x + glyph.cell_width) / page_width,
+			f64::from(glyph.atlas_y + glyph.cell_height) / page_height,
+		]);
+		let distance_range = if atlas_page.is_distance_field {
+			f64::from(DISTANCE_FIELD_SPREAD * 2)
+		}
+		else {
+			0.0
+		};
+		self.glyph_distance_range_list.push([distance_range / page_width, distance_range / page_height]);
+		if !self.atlas_page_id_list.contains(&atlas_page.id) {
+			self.atlas_page_id_list.push(atlas_page.id);
+		}
+	}
+}
+
+//==============================================================================
+/// 구운 칸을 거리장 칸으로 바꾸기. (칸 둘레에 거리장이 담는 거리만큼 여백을 더한다, 원본 uploadDistanceFieldGlyph)
+/// - 제 색을 가진 화소가 있으면 거리장 텍셀 크기로 줄인 그림으로 둔다. (흰색으로 구운 프리멀티플라이드 RGBA 는 네 칸이 같다)
+//==============================================================================
+fn convert_to_distance_field(pending_glyph: PendingGlyph) -> PendingGlyph {
+	let source_width = pending_glyph.glyph.cell_width;
+	let source_height = pending_glyph.glyph.cell_height;
+	let source_pixels = &pending_glyph.pixels;
+	let is_color_glyph = source_pixels.chunks_exact(4).any(|pixel| pixel[..3].iter().any(|value| pixel[3].abs_diff(*value) > COLOR_GLYPH_CHANNEL_DIFFERENCE));
+	let width = align_distance_field_size(source_width + DISTANCE_FIELD_PADDING * 2);
+	let height = align_distance_field_size(source_height + DISTANCE_FIELD_PADDING * 2);
+	let texel_width = width / DISTANCE_FIELD_SAMPLE_SCALE;
+	let texel_height = height / DISTANCE_FIELD_SAMPLE_SCALE;
+	let mut pixels = Vec::with_capacity((texel_width * texel_height * 4) as usize);
+	if is_color_glyph {
+		// 텍셀마다 화소 네 개의 평균. (여백은 투명)
+		for row in 0..texel_height {
+			for column in 0..texel_width {
+				let mut sum_list = [0u32; 4];
+				for sample_index in 0..4 {
+					let source_x = column * DISTANCE_FIELD_SAMPLE_SCALE + (sample_index & 1) - DISTANCE_FIELD_PADDING;
+					let source_y = row * DISTANCE_FIELD_SAMPLE_SCALE + (sample_index >> 1) - DISTANCE_FIELD_PADDING;
+					if source_x < 0 || source_y < 0 || source_x >= source_width || source_y >= source_height {
+						continue;
+					}
+					let source_offset = ((source_y * source_width + source_x) * 4) as usize;
+					for (sum, value) in sum_list.iter_mut().zip(&source_pixels[source_offset..source_offset + 4]) {
+						*sum += u32::from(*value);
+					}
+				}
+				pixels.extend(sum_list.iter().map(|sum| ((sum + 2) / 4) as u8));
+			}
+		}
+	}
+	else {
+		let mut coverage = vec![0u8; (width * height) as usize];
+		for position_y in 0..source_height {
+			for position_x in 0..source_width {
+				coverage[((position_y + DISTANCE_FIELD_PADDING) * width + position_x + DISTANCE_FIELD_PADDING) as usize] = source_pixels[((position_y * source_width + position_x) * 4 + 3) as usize];
+			}
+		}
+		for value in create_distance_field(&coverage, width, height) {
+			pixels.extend_from_slice(&[value; 4]);
+		}
+	}
+	PendingGlyph {
+		glyph_key: pending_glyph.glyph_key,
+		pixels,
+		glyph: AtlasGlyph {
+			cell_width: texel_width,
+			cell_height: texel_height,
+			origin_x: pending_glyph.glyph.origin_x + DISTANCE_FIELD_PADDING,
+			baseline_y: pending_glyph.glyph.baseline_y + DISTANCE_FIELD_PADDING,
+			is_distance_field: !is_color_glyph,
+			..pending_glyph.glyph
 		},
 	}
 }
@@ -3460,10 +3933,12 @@ fn peek_color_font_tables(font_path: &std::path::Path) -> bool {
 //==============================================================================
 /// 구운 문자열 키의 해시. (방식, 안티앨리어싱, 문단 방향, 폰트 문자열, 선 두께, 배율, 글)
 //==============================================================================
-fn create_entry_hash(text_draw_kind: TextDrawKind, is_antialias: bool, direction: ShapingDirection, text: &str, font_string: &str, line_width: f64, bake_scale: f64) -> u64 {
+#[allow(clippy::too_many_arguments)]
+fn create_entry_hash(text_draw_kind: TextDrawKind, is_antialias: bool, direction: ShapingDirection, text: &str, font_string: &str, line_width: f64, bake_scale: f64, is_distance_field: bool) -> u64 {
 	let mut hasher = DefaultHasher::new();
 	text_draw_kind.hash(&mut hasher);
 	is_antialias.hash(&mut hasher);
+	is_distance_field.hash(&mut hasher);
 	direction.hash(&mut hasher);
 	font_string.hash(&mut hasher);
 	line_width.to_bits().hash(&mut hasher);
@@ -5034,16 +5509,18 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn entry_key_matches_only_same_key() {
-		let first_hash = create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5);
-		let second_hash = create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5);
+		let first_hash = create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false);
+		let second_hash = create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false);
 		assert_eq!(first_hash, second_hash);
-		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Stroke, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5));
-		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 2.0));
-		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, false, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5));
+		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Stroke, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false));
+		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 2.0, false));
+		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, false, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false));
+		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, true));
 		let texture_entry = TextEntry {
 			entry_hash: 0,
 			glyph_textures: Rc::from(vec![glow::NativeTexture(std::num::NonZeroU32::new(1).expect("one"))]),
 			glyph_rects: Rc::from(vec![[0.0; 8]]),
+			glyph_distance_ranges: None,
 			advance_width: 0.0,
 			font_ascent: 0.0,
 			font_descent: 0.0,
@@ -5055,6 +5532,7 @@ mod tests {
 		let cached_text_entry = CachedTextEntry {
 			text_draw_kind: TextDrawKind::Fill,
 			is_antialias: true,
+			is_distance_field: false,
 			direction: ShapingDirection::LeftToRight,
 			text: String::from("가나다"),
 			font_string: String::from("16px default"),
@@ -5064,11 +5542,12 @@ mod tests {
 			atlas_page_id_list: Vec::new(),
 			last_use_serial: 0,
 		};
-		assert!(cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5));
-		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, false, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5));
-		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나", "16px default", 0.0, 1.5));
-		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "bold 16px default", 0.0, 1.5));
-		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 2.0, 1.5));
+		assert!(cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false));
+		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, false, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, false));
+		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나", "16px default", 0.0, 1.5, false));
+		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "bold 16px default", 0.0, 1.5, false));
+		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 2.0, 1.5, false));
+		assert!(!cached_text_entry.is_same_key(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, true));
 	}
 
 	//==============================================================================

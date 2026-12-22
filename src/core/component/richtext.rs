@@ -18,7 +18,7 @@ use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::text::{Text, TextWrapMode};
 use crate::core::component::{Component, ComponentBase};
-use crate::core::graphic::{detect_text_direction, Graphic, TextAlign, TextBaseline, TextDirection};
+use crate::core::graphic::{detect_text_direction, Graphic, TextAlign, TextBaseline, TextDirection, TextRenderMode};
 use crate::core::node::worldnode::NodeTransform;
 
 //==============================================================================
@@ -910,6 +910,27 @@ impl RichText {
 	}
 
 	//==============================================================================
+	/// 글자를 그리는 방식 설정. (품은 Text 에 넘긴다, 원본 setTextRenderMode)
+	///
+	/// # 인자
+	/// - `text_render_mode`: 글자를 그리는 방식.
+	//==============================================================================
+	pub fn set_text_render_mode(&mut self, text_render_mode: TextRenderMode) {
+		self.text.set_text_render_mode(text_render_mode);
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 반환.
+	///
+	/// # 돌려줌
+	/// 글자를 그리는 방식.
+	//==============================================================================
+	#[reflect(skip)]
+	pub fn get_text_render_mode(&self) -> TextRenderMode {
+		self.text.get_text_render_mode()
+	}
+
+	//==============================================================================
 	/// 보일 글자 수 설정. (품은 Text 에 넘긴다, -1 이면 전체. 마크업이 있는 글은 원본처럼 자르지 않는다)
 	///
 	/// # 인자
@@ -1110,7 +1131,10 @@ impl Component for RichText {
 			self.text.draw(transform, graphic);
 			return;
 		}
+		let previous_text_render_mode = graphic.get_text_render_mode();
+		graphic.set_text_render_mode(self.text.get_text_render_mode());
 		self.draw_segments(graphic, transform.get_content_size());
+		graphic.set_text_render_mode(previous_text_render_mode);
 	}
 }
 
