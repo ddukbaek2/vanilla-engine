@@ -3,7 +3,7 @@
 //! - meshbuilder: 기본 도형과 모형 짓기, 바깥선 껍데기
 //! - glbmeshreader: GLB 를 꼭짓점 배열로 읽기, 뼈대와 움직임, 자세 셈
 //! - toonrenderer: 셀 셰이딩, 바깥선, 뼈대 자세, GPU 인스턴싱, 화면 밖 거르기, 그림자로 그리기
-//! - toonpostprocess: HDR 실수 렌더 타겟, 블룸, 톤매핑
+//! - toonpostprocess, toonscreenoutline: 옛 이름 (후처리 묶음은 graphics3d::postprocessstack, 화면 공간 바깥선은 graphics3d::screenoutline 로 옮겼다)
 //==============================================================================
 pub mod glbmeshreader;
 pub mod meshbuilder;
@@ -14,8 +14,13 @@ pub mod toonview3d;
 pub mod toonscreenoutline;
 pub mod toonvfx;
 pub mod toonlightset;
+pub mod toonlightresponse;
 pub mod toonmaterial;
 #[cfg(all(test, target_os = "macos"))]
 mod toonbatchtests;
 #[cfg(all(test, target_os = "macos"))]
+mod toonprewarmgrouptests;
+#[cfg(all(test, target_os = "macos"))]
 mod tooninstancebuffertests;
+#[cfg(all(test, target_os = "macos"))]
+mod toonshadowqualitytests;

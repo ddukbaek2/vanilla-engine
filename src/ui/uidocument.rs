@@ -10,7 +10,7 @@
 //!   - 원본처럼 쓰기, 읽기 함수(원본 COMPONENT_PROPERTY_TABLE 의 propertyHandler)가 없는 종류는 반사로 쓰고 읽는다. (saveByReflection, loadByReflection)
 //!     원본은 실행 중에 객체의 get, is, set 함수를 훑고, 러스트 판은 `#[reflect]` 매크로가 컴파일 때 지은 목록을 쓴다. (core/reflection.rs)
 //!     반사로 다루는 종류는 `#[reflect]` 를 붙인 컴포넌트뿐이다. (엔진 컴포넌트는 모두 붙였다) 원본은 모든 객체가 반사된다.
-//!     원본 표에서 반사로 저장하는 Outline, SoftShade, ShadowText, UIProgressRing 도 반사로 쓰고 읽는다. 원본 반사 결과와 같은 키(머리 대문자: Color, LineWidth,
+//!     원본 표에서 반사로 저장하는 Outline, BoxShadow, BackdropBlur, SoftShade, ShadowText, UIProgressRing 도 반사로 쓰고 읽는다. 원본 반사 결과와 같은 키(머리 대문자: Color, LineWidth,
 //!     GizmoVisible, Enable, ComponentType 등)와 차례다. 원본 ShadowText 의 FontFace 는 글꼴 객체라 적히지 않는다. 러스트 판의 글꼴 이름 글(get_font_family)은
 //!     `#[reflect(unsaved)]` 로 속성 목록에는 두고 저장에서 뺐다.
 //!   - 트리를 받는 반사 세터(UISnapScrollView 의 SnapCurrentIndex 같은 것)도 원본처럼 읽는 그 자리에서 부른다. 읽는 컴포넌트를 트리에서 잠깐 꺼내 읽기 문맥에 트리를 쥐여 준다.
@@ -45,11 +45,14 @@
 //! - Sprite 의 nineSlice 는 원본이 쓰는 꼴([왼쪽, 위, 왼쪽 + 오른쪽, 위 + 아래], Rect 의 left, top, right, bottom)을 원본처럼 거꾸로 풀어 읽는다.
 //==============================================================================
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::asset::{Asset, AssetLoadHandle};
 use crate::core::component::mask::Mask;
 use crate::core::component::outline::Outline;
+use crate::core::component::backdropblur::BackdropBlur;
+use crate::core::component::boxshadow::BoxShadow;
 use crate::core::component::paint::Paint;
 use crate::core::component::richtext::RichText;
 use crate::core::component::shadowimage::ShadowImage;
@@ -860,7 +863,7 @@ impl UIDocument {
 	//==============================================================================
 	/// 생성. (원본 표의 엔진 컴포넌트를 등록해 둔다)
 	/// # 돌려줌
-	/// 엔진 컴포넌트(Paint, Sprite, Text, RichText, Mask, Outline, SoftShade, ShadowText, UIProgressRing, UILabel, UIImageView, UIButton, UIToggleButton, UIProgressView, UISlider, UIScrollView, ShadowImage)를 등록한 새 문서. 노드 종류는 없고 이미지 해석기도 없다.
+	/// 엔진 컴포넌트(Paint, Sprite, Text, RichText, Mask, Outline, BoxShadow, BackdropBlur, SoftShade, ShadowText, UIProgressRing, UILabel, UIImageView, UIButton, UIToggleButton, UIProgressView, UISlider, UIScrollView, ShadowImage)를 등록한 새 문서. 노드 종류는 없고 이미지 해석기도 없다.
 	//==============================================================================
 	pub fn new() -> UIDocument {
 		let mut document = UIDocument {
@@ -877,7 +880,7 @@ impl UIDocument {
 
 	//==============================================================================
 	/// 엔진 컴포넌트 등록. (원본 COMPONENT_TYPE_TABLE 차례, 끝에 러스트 판이 더한 ShadowImage)
-	/// - 원본 COMPONENT_PROPERTY_TABLE 에 쓰기, 읽기 함수가 있는 종류는 그 함수와, 없는 종류(Outline, SoftShade, ShadowText, UIProgressRing)는 반사로 등록한다.
+	/// - 원본 COMPONENT_PROPERTY_TABLE 에 쓰기, 읽기 함수가 있는 종류는 그 함수와, 없는 종류(Outline, BoxShadow, BackdropBlur, SoftShade, ShadowText, UIProgressRing)는 반사로 등록한다.
 	//==============================================================================
 	fn register_engine_component_types(&mut self) {
 		self.register_component_type_with_handler("Paint", Paint::new, save_paint, load_paint);
@@ -886,6 +889,8 @@ impl UIDocument {
 		self.register_component_type_with_handler("RichText", RichText::new, save_rich_text, load_rich_text);
 		self.register_component_type_with_handler("Mask", Mask::new, save_mask, load_mask);
 		self.register_component_type("Outline", Outline::new);
+		self.register_component_type("BoxShadow", BoxShadow::new);
+		self.register_component_type("BackdropBlur", BackdropBlur::new);
 		self.register_component_type("SoftShade", SoftShade::new);
 		self.register_component_type("ShadowText", ShadowText::new);
 		self.register_component_type("UIProgressRing", UIProgressRing::new);
@@ -906,6 +911,8 @@ impl UIDocument {
 	/// - 원본도 기본 표에는 없어 게임이 등록해야 읽는다. 에디터가 저장한 문서를 읽는 게임은 이것을 한 번 부른다.
 	//==============================================================================
 	pub fn register_editor_types(&mut self) {
+		self.register_editor_component_type("BackdropBlur", BackdropBlur::new);
+		self.register_editor_component_type("BoxShadow", BoxShadow::new);
 		self.register_editor_component_type("ButtonMotion", ButtonMotion::new);
 		self.register_editor_component_type("HeatHazeEffect", HeatHazeEffect::new);
 		self.register_editor_component_type("Mask", Mask::new);
@@ -2761,12 +2768,69 @@ fn collect_image_paths(value: &Value, image_path_list: &mut Vec<String>) {
 }
 
 //==============================================================================
+/// 선형 그러데이션 쓰기. (Paint, Sprite 공용, 그러데이션이 있을 때만 linearGradient 칸에 각도와 [자리, 빨강, 초록, 파랑, 알파] 목록을 적는다, 원본 saveLinearGradientProperty)
+//==============================================================================
+fn save_linear_gradient_property(linear_gradient: Option<&LinearGradient>, component_data: &mut Map<String, Value>) {
+	let linear_gradient = match linear_gradient {
+		Some(linear_gradient) => {
+			linear_gradient
+		}
+		None => {
+			return;
+		}
+	};
+	let mut color_stop_values = Vec::new();
+	for color_stop_index in 0..linear_gradient.get_color_stop_count() {
+		let color_stop_color = linear_gradient.get_color_stop_color(color_stop_index);
+		color_stop_values.push(Value::Array(vec![
+			UIDocument::number_to_value(linear_gradient.get_color_stop_offset(color_stop_index)),
+			UIDocument::number_to_value(color_stop_color.red),
+			UIDocument::number_to_value(color_stop_color.green),
+			UIDocument::number_to_value(color_stop_color.blue),
+			UIDocument::number_to_value(color_stop_color.alpha),
+		]));
+	}
+	let mut gradient_data = Map::new();
+	write_value(&mut gradient_data, "angle", UIDocument::number_to_value(linear_gradient.get_angle()));
+	write_value(&mut gradient_data, "colorStops", Value::Array(color_stop_values));
+	write_value(component_data, "linearGradient", Value::Object(gradient_data));
+}
+
+//==============================================================================
+/// 선형 그러데이션 읽기. (Paint, Sprite 공용, linearGradient 칸이 없으면 None, 꼴이 틀린 멈춤은 건너뛴다, 원본 loadLinearGradientProperty)
+//==============================================================================
+fn load_linear_gradient_property(component_data: &Map<String, Value>) -> Option<LinearGradient> {
+	let gradient_data = component_data.get("linearGradient")?.as_object()?;
+	let mut linear_gradient = LinearGradient::new();
+	if let Some(angle) = read_number(gradient_data, "angle") {
+		linear_gradient.set_angle(angle);
+	}
+	if let Some(Value::Array(color_stop_values)) = gradient_data.get("colorStops") {
+		for color_stop_value in color_stop_values.iter() {
+			let number_list: Vec<f64> = match color_stop_value.as_array() {
+				Some(item_values) => {
+					item_values.iter().filter_map(|item_value| item_value.as_f64()).collect()
+				}
+				None => {
+					continue;
+				}
+			};
+			if number_list.len() == 5 {
+				linear_gradient.add_color_stop(number_list[0], Color::create(number_list[1], number_list[2], number_list[3], number_list[4]));
+			}
+		}
+	}
+	Some(linear_gradient)
+}
+
+//==============================================================================
 /// Paint 쓰기.
 //==============================================================================
 fn save_paint(paint: &Paint, _save_context: &UIDocumentSaveContext) -> Map<String, Value> {
 	let mut component_data = Map::new();
 	write_value(&mut component_data, "color", UIDocument::color_to_array(paint.get_color()));
 	write_value(&mut component_data, "roundSize", UIDocument::number_to_value(paint.get_round_size()));
+	save_linear_gradient_property(paint.get_linear_gradient(), &mut component_data);
 	component_data
 }
 
@@ -2779,6 +2843,9 @@ fn load_paint(paint: &mut Paint, component_data: &Map<String, Value>, _load_cont
 	}
 	if let Some(round_size) = read_number(component_data, "roundSize") {
 		paint.set_round_size(round_size);
+	}
+	if let Some(linear_gradient) = load_linear_gradient_property(component_data) {
+		paint.set_linear_gradient(Some(linear_gradient));
 	}
 }
 
@@ -2799,6 +2866,7 @@ fn save_sprite(sprite: &Sprite, save_context: &UIDocumentSaveContext) -> Map<Str
 	]));
 	write_value(&mut component_data, "spriteDrawMode", Value::from(find_name(&SPRITE_DRAW_MODE_NAME_TABLE, sprite.get_sprite_draw_mode())));
 	write_value(&mut component_data, "spriteBlendMode", Value::from(sprite.get_sprite_blend_mode().get_name()));
+	save_linear_gradient_property(sprite.get_linear_gradient(), &mut component_data);
 	component_data
 }
 
@@ -2839,6 +2907,9 @@ fn load_sprite_fields(sprite: &mut Sprite, component_data: &Map<String, Value>) 
 	}
 	if let Some(sprite_blend_mode) = read_string(component_data, "spriteBlendMode").and_then(BlendMode::from_name) {
 		sprite.set_sprite_blend_mode(sprite_blend_mode);
+	}
+	if let Some(linear_gradient) = load_linear_gradient_property(component_data) {
+		sprite.set_linear_gradient(Some(linear_gradient));
 	}
 	bound_image_path
 }
@@ -3692,6 +3763,101 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// BoxShadow 를 원본과 같은 반사 칸으로 적고 읽는다. (원본 tests/core/boxshadow.test.mjs)
+	//==============================================================================
+	#[test]
+	fn box_shadow_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.create_node("Root");
+		let card_id = node_tree.create_child(root_id, "Card");
+		node_tree[card_id].set_content_size(Vector2::create(120.0, 80.0));
+		let saved_shadow = node_tree[card_id].add_component(BoxShadow::new());
+		saved_shadow.set_color(Color::create(0.1, 0.2, 0.3, 0.6));
+		saved_shadow.set_offset(Vector2::create(2.0, 6.0));
+		saved_shadow.set_blur_radius(12.0);
+		saved_shadow.set_spread_radius(-1.5);
+		saved_shadow.set_round_size(10.0);
+		let mut document = UIDocument::new();
+		let json_text = document.to_json_text(&mut node_tree, root_id, true);
+		let document_data: Value = serde_json::from_str(&json_text).unwrap();
+		assert_eq!(document_data["root"]["children"][0]["components"][0].to_string(), "{\"Color\":[0.1,0.2,0.3,0.6],\"Offset\":[2,6],\"BlurRadius\":12,\"SpreadRadius\":-1.5,\"RoundSize\":10,\"GizmoVisible\":false,\"Enable\":true,\"ComponentType\":\"BoxShadow\",\"type\":\"BoxShadow\"}");
+		let restored_root_id = document.from_json_text(&mut node_tree, &json_text).unwrap();
+		let restored_card_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Card").unwrap();
+		let restored_shadow = node_tree[restored_card_id].get_component::<BoxShadow>().unwrap();
+		assert_eq!(restored_shadow.get_offset(), Vector2::create(2.0, 6.0));
+		assert_eq!((restored_shadow.get_blur_radius(), restored_shadow.get_spread_radius(), restored_shadow.get_round_size()), (12.0, -1.5, 10.0));
+		assert_eq!(restored_shadow.get_color().alpha, 0.6);
+		assert_eq!(document.to_json_text(&mut node_tree, restored_root_id, true), json_text, "다시 적은 글이 같다");
+	}
+
+	//==============================================================================
+	/// BackdropBlur 를 원본과 같은 반사 칸으로 적고 읽는다. (원본 tests/core/backdropblur.test.mjs)
+	//==============================================================================
+	#[test]
+	fn backdrop_blur_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.create_node("Root");
+		let glass_id = node_tree.create_child(root_id, "Glass");
+		node_tree[glass_id].set_content_size(Vector2::create(120.0, 80.0));
+		let saved_blur = node_tree[glass_id].add_component(BackdropBlur::new());
+		saved_blur.set_blur_sigma(16.0);
+		saved_blur.set_round_size(12.0);
+		saved_blur.set_fallback_color(Color::create(0.9, 0.9, 0.95, 0.8));
+		let mut document = UIDocument::new();
+		let json_text = document.to_json_text(&mut node_tree, root_id, true);
+		let document_data: Value = serde_json::from_str(&json_text).unwrap();
+		assert_eq!(document_data["root"]["children"][0]["components"][0].to_string(), "{\"BlurSigma\":16,\"RoundSize\":12,\"FallbackColor\":[0.9,0.9,0.95,0.8],\"GizmoVisible\":false,\"Enable\":true,\"ComponentType\":\"BackdropBlur\",\"type\":\"BackdropBlur\"}");
+		let restored_root_id = document.from_json_text(&mut node_tree, &json_text).unwrap();
+		let restored_glass_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Glass").unwrap();
+		let restored_blur = node_tree[restored_glass_id].get_component::<BackdropBlur>().unwrap();
+		assert_eq!((restored_blur.get_blur_sigma(), restored_blur.get_round_size(), restored_blur.get_fallback_color().alpha), (16.0, 12.0, 0.8));
+		assert_eq!(document.to_json_text(&mut node_tree, restored_root_id, true), json_text, "다시 적은 글이 같다");
+	}
+
+	//==============================================================================
+	/// Paint 와 Sprite 의 선형 그러데이션을 원본과 같은 칸으로 적고 읽는다. (그러데이션이 있을 때만 linearGradient, 원본 tests/base/lineargradient.test.mjs)
+	//==============================================================================
+	#[test]
+	fn paint_linear_gradient_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let root_id = node_tree.create_node("Root");
+		let panel_id = node_tree.create_child(root_id, "Panel");
+		let mut saved_gradient = LinearGradient::new();
+		saved_gradient.set_angle(45.0);
+		saved_gradient.add_color_stop(0.0, Color::create(1.0, 0.0, 0.0, 1.0));
+		saved_gradient.add_color_stop(0.25, Color::create(0.0, 1.0, 0.0, 0.5));
+		saved_gradient.add_color_stop(1.0, Color::create(0.0, 0.0, 1.0, 1.0));
+		let panel_paint = node_tree[panel_id].add_component(Paint::new());
+		panel_paint.set_linear_gradient(Some(saved_gradient));
+		panel_paint.set_round_size(12.0);
+		let plain_id = node_tree.create_child(root_id, "Plain");
+		node_tree[plain_id].add_component(Paint::new());
+		let sprite_id = node_tree.create_child(root_id, "Sprite");
+		let sprite = node_tree[sprite_id].add_component(Sprite::new());
+		sprite.set_linear_gradient(Some(LinearGradient::create("#000000", "#ffffff", 270.0)));
+
+		let mut document = UIDocument::new();
+		let json_text = document.to_json_text(&mut node_tree, root_id, true);
+		let document_data: Value = serde_json::from_str(&json_text).unwrap();
+		let children = &document_data["root"]["children"];
+		assert_eq!(children[0]["components"][0]["linearGradient"].to_string(), "{\"angle\":45,\"colorStops\":[[0,1,0,0,1],[0.25,0,1,0,0.5],[1,0,0,1,1]]}");
+		assert!(children[1]["components"][0].get("linearGradient").is_none(), "그러데이션이 없으면 칸이 없다");
+		assert_eq!(children[2]["components"][0]["linearGradient"].to_string(), "{\"angle\":270,\"colorStops\":[[0,0,0,0,1],[1,1,1,1,1]]}");
+
+		let restored_root_id = document.from_json_text(&mut node_tree, &json_text).unwrap();
+		let restored_panel_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Panel").unwrap();
+		let restored_gradient = node_tree[restored_panel_id].get_component::<Paint>().unwrap().get_linear_gradient().unwrap().clone();
+		assert_eq!(restored_gradient.get_angle(), 45.0);
+		assert_eq!(restored_gradient.get_color_stop_count(), 3);
+		assert_eq!(restored_gradient.get_color_stop_color(1), Color::create(0.0, 1.0, 0.0, 0.5));
+		let restored_plain_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Plain").unwrap();
+		assert!(node_tree[restored_plain_id].get_component::<Paint>().unwrap().get_linear_gradient().is_none());
+		let restored_sprite_id = UIDocument::find_node_by_path(&node_tree, restored_root_id, "/Sprite").unwrap();
+		assert_eq!(node_tree[restored_sprite_id].get_component::<Sprite>().unwrap().get_linear_gradient().unwrap().get_angle(), 270.0);
+		assert_eq!(document.to_json_text(&mut node_tree, restored_root_id, true), json_text, "다시 적은 글이 같다");
+	}
+
+	//==============================================================================
 	/// 같은 문서로 적고 읽은 복제본은 본의 그림을 그대로 쓴다. (해석기와 load_images 없이, UIListView::set_template_node 의 길, 원본 serializedImageMap)
 	//==============================================================================
 	#[test]
@@ -4361,7 +4527,7 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 원본 에디터가 등록하는 컴포넌트 35 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
+	/// 원본 에디터가 등록하는 컴포넌트 37 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
 	//==============================================================================
 	#[test]
 	fn editor_components_match_original() {
@@ -4374,7 +4540,7 @@ mod tests {
 			assert!(document.create_component(&mut node_tree, node_id, type_name).is_some(), "{} 를 지을 수 없다", type_name);
 			assert_built_and_round_trip_match(&mut document, &mut node_tree, node_id, expected_node_data, type_name);
 		}
-		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(35));
+		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(37));
 	}
 
 	//==============================================================================

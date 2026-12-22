@@ -1,5 +1,5 @@
 //==============================================================================
-//! 바닐라엔진 절차 매크로. (원본 vanilla.js 의 실행 중 반사 자리)
+//! vanilla-engine 절차 매크로. (원본 vanilla.js 의 실행 중 반사 자리)
 //! - 원본은 자바스크립트라 실행 중에 객체의 프로토타입을 훑어 get, is, set 함수를 찾는다.
 //!   (ui/uidocument.js 의 collectReflectedProperties, misc/devtools.js 의 getComponentProperties)
 //!   러스트에는 실행 중 반사가 없어, 언리얼의 UHT(UPROPERTY), Qt 의 moc 처럼 컴파일 때 코드를 지어 같은 일을 한다.

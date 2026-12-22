@@ -822,6 +822,140 @@ impl GlContext {
 	}
 
 	//==============================================================================
+	/// 화소 읽기. (원본 readPixels, 엔진 화면 판을 읽으면 그 영역을 먼저 풀어 읽는다)
+	///
+	/// # 인자
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
+	/// - `format`: 화소 형식.
+	/// - `gltype`: 화소 자료형.
+	/// - `pixels`: 받을 자리.
+	//==============================================================================
+	pub unsafe fn read_pixels(&self, x: i32, y: i32, width: i32, height: i32, format: u32, gltype: u32, pixels: glow::PixelPackData) {
+		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.read_pixels(x, y, width, height, format, gltype, pixels)) }
+	}
+
+	//==============================================================================
+	/// 읽기 프레임 버퍼에서 텍스처로 옮기기. (원본 copyTexImage2D, 엔진 화면 판을 읽으면 그 영역을 먼저 푼다)
+	///
+	/// # 인자
+	/// - `target`: 텍스처 대상.
+	/// - `level`: 밉 단계.
+	/// - `internal_format`: 텍스처 형식.
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
+	/// - `border`: 0.
+	//==============================================================================
+	pub unsafe fn copy_tex_image_2d(&self, target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) {
+		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)) }
+	}
+
+	//==============================================================================
+	/// 읽기 프레임 버퍼에서 텍스처 일부로 옮기기. (원본 copyTexSubImage2D, 엔진 화면 판을 읽으면 그 영역을 먼저 푼다)
+	///
+	/// # 인자
+	/// - `target`: 텍스처 대상.
+	/// - `level`: 밉 단계.
+	/// - `x_offset`: 텍스처 안의 가로 자리.
+	/// - `y_offset`: 텍스처 안의 세로 자리.
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
+	//==============================================================================
+	pub unsafe fn copy_tex_sub_image_2d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, x: i32, y: i32, width: i32, height: i32) {
+		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_2d(target, level, x_offset, y_offset, x, y, width, height)) }
+	}
+
+	//==============================================================================
+	/// 읽기 프레임 버퍼에서 3D 텍스처 한 층으로 옮기기. (원본 copyTexSubImage3D, 엔진 화면 판을 읽으면 그 영역을 먼저 푼다)
+	///
+	/// # 인자
+	/// - `target`: 텍스처 대상.
+	/// - `level`: 밉 단계.
+	/// - `x_offset`: 텍스처 안의 가로 자리.
+	/// - `y_offset`: 텍스처 안의 세로 자리.
+	/// - `z_offset`: 텍스처 안의 층.
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
+	//==============================================================================
+	pub unsafe fn copy_tex_sub_image_3d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, z_offset: i32, x: i32, y: i32, width: i32, height: i32) {
+		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, x, y, width, height)) }
+	}
+
+	//==============================================================================
+	/// 프레임 버퍼 붙임 값 읽기. (원본 getFramebufferAttachmentParameter, 엔진 화면 판이 묶였으면 BACK, DEPTH, STENCIL 을 화면 판의 붙임으로 읽는다)
+	///
+	/// # 인자
+	/// - `target`: 프레임 버퍼 대상.
+	/// - `attachment`: 붙임.
+	/// - `parameter`: 읽을 값.
+	///
+	/// # 돌려줌
+	/// GL 이 돌려주는 값.
+	//==============================================================================
+	pub unsafe fn get_framebuffer_attachment_parameter_i32(&self, target: u32, attachment: u32, parameter: u32) -> i32 {
+		let attachment = glstatecache::translate_screen_attachment(&self.context, target, attachment);
+		unsafe { self.context.get_framebuffer_attachment_parameter_i32(target, attachment, parameter) }
+	}
+
+	//==============================================================================
+	/// 프레임 버퍼 내용 버리기. (원본 invalidateFramebuffer, 엔진 화면 판이 묶였으면 기본 프레임 버퍼 붙임 이름을 화면 판의 붙임으로)
+	///
+	/// # 인자
+	/// - `target`: 프레임 버퍼 대상.
+	/// - `attachments`: 버릴 붙임.
+	//==============================================================================
+	pub unsafe fn invalidate_framebuffer(&self, target: u32, attachments: &[u32]) {
+		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(&self.context, target, *attachment)).collect();
+		unsafe { self.context.invalidate_framebuffer(target, &attachment_list) }
+	}
+
+	//==============================================================================
+	/// 프레임 버퍼 일부 내용 버리기. (원본 invalidateSubFramebuffer, 엔진 화면 판이 묶였으면 기본 프레임 버퍼 붙임 이름을 화면 판의 붙임으로)
+	///
+	/// # 인자
+	/// - `target`: 프레임 버퍼 대상.
+	/// - `attachments`: 버릴 붙임.
+	/// - `x`: 버릴 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 버릴 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 버릴 영역의 너비. (픽셀)
+	/// - `height`: 버릴 영역의 높이. (픽셀)
+	//==============================================================================
+	pub unsafe fn invalidate_sub_framebuffer(&self, target: u32, attachments: &[u32], x: i32, y: i32, width: i32, height: i32) {
+		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(&self.context, target, *attachment)).collect();
+		unsafe { self.context.invalidate_sub_framebuffer(target, &attachment_list, x, y, width, height) }
+	}
+
+	//==============================================================================
+	/// 읽을 색 버퍼 고르기. (원본 readBuffer, 엔진 화면 판이 읽기 묶음이면 BACK 을 COLOR_ATTACHMENT0 으로)
+	///
+	/// # 인자
+	/// - `src`: 읽을 버퍼.
+	//==============================================================================
+	pub unsafe fn read_buffer(&self, src: u32) {
+		let src = glstatecache::translate_screen_attachment(&self.context, glow::READ_FRAMEBUFFER, src);
+		unsafe { self.context.read_buffer(src) }
+	}
+
+	//==============================================================================
+	/// 그릴 색 버퍼 고르기. (원본 drawBuffers, 엔진 화면 판이 그리기 묶음이면 BACK 을 COLOR_ATTACHMENT0 으로)
+	///
+	/// # 인자
+	/// - `buffers`: 그릴 버퍼 목록.
+	//==============================================================================
+	pub unsafe fn draw_buffers(&self, buffers: &[u32]) {
+		let buffer_list: Vec<u32> = buffers.iter().map(|buffer| glstatecache::translate_screen_attachment(&self.context, glow::DRAW_FRAMEBUFFER, *buffer)).collect();
+		unsafe { self.context.draw_buffers(&buffer_list) }
+	}
+
+	//==============================================================================
 	/// 쓰는 프로그램 읽기. (원본 getParameter(CURRENT_PROGRAM), 기억한 값으로 답한다)
 	///
 	/// # 인자

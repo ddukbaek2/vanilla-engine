@@ -3,6 +3,7 @@
 //! - 셰이더 템플릿 참조 + metallic-roughness PBR 파라미터/텍스처, 포맷 중립. 모델은 머티리얼 인스턴스를 적용만 한다.
 //! - 임포터가 만든 중립 머티리얼 서술(팩터 + 이미지 바이트, MaterialDescription)로부터 GL 텍스처를 만든다.
 //! - FBX 의 스펙큘러/글로스 맵은 glossiness 경로로 러프니스를 근사한다.
+//! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 든다. 면 버리기 처음 값은 Off 다. 이 판에서는 렌더러가 아직 읽지 않는다.
 //! - 텍스처 유닛 배치는 원본과 같다: 0 = base_color, 1 = 섀도우 맵 전용(사용 금지), 2 ~ 8 = normal / metallicRoughness /
 //!   glossiness / occlusion / emissive / specular / opacity, 추가 슬롯은 9 이상.
 //! - 원본과 다른 것:
@@ -24,6 +25,9 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::materialbase::{CullMode, MaterialBase};
+use crate::graphics3d::toon::toonmaterial::ToonMaterialChunks;
+use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::cell::{Cell, RefCell};
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -334,6 +338,8 @@ pub struct MaterialDescription {
 /// ```
 //==============================================================================
 pub struct Material {
+	/// 재질 상태. (원본은 MaterialBase 를 상속한다, 면 버리기 처음 값 Off, 안개 받음 처음 값 true)
+	material_base: MaterialBase,
 	shader_program: Rc<ShaderProgram>,
 	base_color_factor: Cell<[f64; 3]>,
 	metallic_factor: f64,
@@ -355,6 +361,19 @@ pub struct Material {
 	owns_textures: bool,
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처의 GPU 바이트 수. (밉맵 포함)
 	texture_byte_count: usize,
+	/// 기본 슬롯 그림 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, create_instance 사본과 같이 쓴다)
+	texture_quality_tracker: Rc<TextureQualityTracker>,
+}
+
+//==============================================================================
+/// 지은 텍스처와 그 값. (GPU 바이트 수, 밉 단계 수, 텍스처마다 준 이방성, 올릴 때 건 품질 값의 바뀜 차례 번호)
+//==============================================================================
+struct TextureCreation {
+	texture: GlTexture,
+	byte_count: usize,
+	level_count: u32,
+	requested_anisotropy: f64,
+	quality_change_serial: Option<u64>,
 }
 
 impl Material {
@@ -368,7 +387,10 @@ impl Material {
 	/// 팩터가 흰색, 메탈릭 1, 러프니스 1 이고 기본 슬롯 텍스처가 모두 None 인 머티리얼. (서브서피스 팩터 1, 알파 컷아웃 꺼짐)
 	//==============================================================================
 	pub fn new(shader_program: Rc<ShaderProgram>) -> Material {
+		let material_base = MaterialBase::new(ToonMaterialChunks::default());
+		material_base.initialize_defaults(CullMode::Off, true);
 		Material {
+			material_base,
 			shader_program,
 			base_color_factor: Cell::new([1.0, 1.0, 1.0]),
 			metallic_factor: 1.0,
@@ -388,6 +410,7 @@ impl Material {
 			subsurface_factor: Cell::new(1.0),
 			owns_textures: true,
 			texture_byte_count: 0,
+			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 		}
 	}
 
@@ -464,6 +487,8 @@ impl Material {
 	/// 텍스처 생성. (이미지 서술 → GL 텍스처, 없으면 1x1 단색 대체)
 	/// - is_color_data: sRGB 로 저장된 색 텍스처, 하드웨어 디코드(SRGB8_ALPHA8)로 선형 공간 샘플링.
 	/// - anisotropy: 이방성 필터 단계. (확장 미지원 시 무시)
+	/// - 품질 항목 TextureAnisotropy(텍스처마다, 끔, 강제)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 올릴 때의 값으로 건다. 돌려준 텍스처는 부른 쪽 것이라 뒤에 품질이 바뀌어도 다시 걸지 않는다.
+	///   (기본 슬롯 텍스처는 머티리얼이 들고 있어 apply 에서 다시 건다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -487,23 +512,26 @@ impl Material {
 	/// ```
 	//==============================================================================
 	pub fn create_texture(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<GlTexture, String> {
-		let (texture, _) = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
-		Ok(texture)
+		let texture_creation = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
+		Ok(texture_creation.texture)
 	}
 
 	//==============================================================================
 	/// 기본 슬롯 텍스처 생성. (create_texture 와 같고, 지은 GPU 바이트를 이 머티리얼의 텍스처 바이트 수에 더한다)
 	//==============================================================================
 	fn create_owned_texture(&mut self, gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<GlTexture, String> {
-		let (texture, byte_count) = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
-		self.texture_byte_count += byte_count;
-		Ok(texture)
+		let texture_creation = Material::create_texture_with_byte_count(gl, image_description, fallback_color)?;
+		self.texture_byte_count += texture_creation.byte_count;
+		if texture_creation.level_count > 1 {
+			self.texture_quality_tracker.add(texture_creation.texture, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
+		}
+		Ok(texture_creation.texture)
 	}
 
 	//==============================================================================
 	/// 텍스처 생성 본문. (GL 텍스처와 GPU 바이트 수, 단색은 1x1 4 바이트, 그림은 밉맵까지)
 	//==============================================================================
-	fn create_texture_with_byte_count(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<(GlTexture, usize), String> {
+	fn create_texture_with_byte_count(gl: &GlContext, image_description: Option<&ImageDescription>, fallback_color: [u8; 4]) -> Result<TextureCreation, String> {
 		let has_bytes = image_description.map(|description| !description.bytes.is_empty()).unwrap_or(false);
 		let has_source = image_description.map(|description| description.source.is_some()).unwrap_or(false);
 		let image_description = match image_description {
@@ -515,7 +543,7 @@ impl Material {
 					let texture = crate::core::glstatecache::create_texture(gl)?;
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 					gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&fallback_color)));
-					Ok((texture, 4))
+					Ok(TextureCreation { texture, byte_count: 4, level_count: 1, requested_anisotropy: 0.0, quality_change_serial: None })
 				};
 			}
 		};
@@ -551,15 +579,11 @@ impl Material {
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-			if image_description.anisotropy > 0.0 {
-				let has_anisotropic_extension = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
-				if has_anisotropic_extension {
-					let maximum_anisotropy = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-					let anisotropy = image_description.anisotropy.min(maximum_anisotropy as f64);
-					gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy as f32);
-				}
-			}
-			Ok((texture, compute_mipmap_byte_count(width, height)))
+			let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
+			let level_count = read_texture_level_count(width, height);
+			let texture_quality = read_texture_quality();
+			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+			Ok(TextureCreation { texture, byte_count: compute_mipmap_byte_count(width, height), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
 		}
 	}
 
@@ -697,7 +721,31 @@ impl Material {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn apply(&self, gl: &GlContext) {
-		let shader_program = &self.shader_program;
+		self.apply_with_program(gl, &self.shader_program);
+	}
+
+	//==============================================================================
+	/// 주어진 셰이더에 적용. (apply 와 같고 유니폼과 텍스처 유닛을 주어진 셰이더에 넣는다, 원본 apply(shaderProgram))
+	/// - 렌더러가 같은 원본으로 지은 그림자 거르기 변형을 쓸 때 쓴다. (SkinnedModelRenderer::get_active_shader_program) 그 셰이더를 먼저 use_program 해 둔다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader_program`: 유니폼을 넣을 셰이더 프로그램. (use 한 것)
+	///
+	/// # 예제
+	/// 렌더러가 지금 쓰는 본 패스 프로그램에 머티리얼 넣기
+	/// ```rust,no_run
+	/// use vanilla::{Material, SkinnedModelRenderer};
+	///
+	/// fn apply_material(gl: &vanilla::GlContext, renderer: &SkinnedModelRenderer, material: &Material) {
+	/// 	let shader_program = renderer.get_active_shader_program(gl);
+	/// 	shader_program.use_program(gl);
+	/// 	material.apply_with_program(gl, &shader_program);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn apply_with_program(&self, gl: &GlContext, shader_program: &ShaderProgram) {
+		self.texture_quality_tracker.apply_if_changed(gl);
 		let base_color_factor_location = shader_program.get_uniform_location(gl, "baseColorFactor");
 		let metallic_factor_location = shader_program.get_uniform_location(gl, "metallicFactor");
 		let roughness_factor_location = shader_program.get_uniform_location(gl, "roughnessFactor");
@@ -792,6 +840,7 @@ impl Material {
 	//==============================================================================
 	pub fn create_instance(&self) -> Material {
 		Material {
+			material_base: self.material_base.create_copy(),
 			shader_program: self.shader_program.clone(),
 			base_color_factor: Cell::new(self.base_color_factor.get()),
 			metallic_factor: self.metallic_factor,
@@ -811,7 +860,37 @@ impl Material {
 			subsurface_factor: Cell::new(self.subsurface_factor.get()),
 			owns_textures: false,
 			texture_byte_count: 0,
+			texture_quality_tracker: self.texture_quality_tracker.clone(),
 		}
+	}
+
+	//==============================================================================
+	/// 재질 바탕 반환. (그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개, 원본은 Material 이 MaterialBase 를 상속해 바로 부른다)
+	/// - 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다. 면 버리기 처음 값은 Off 다. (스킨 모델 렌더러가 양면을 그린다)
+	/// - create_instance 사본은 상태를 베끼고 번호는 새로 받는다.
+	///
+	/// # 돌려줌
+	/// 이 머티리얼의 재질 바탕.
+	///
+	/// # 예제
+	/// 사본에만 라이트맵 받기를 켜기
+	/// ```rust
+	/// use std::rc::Rc;
+	/// use vanilla::{CullMode, IndirectSource, Material, ShaderProgram};
+	///
+	/// fn check(shader_program: Rc<ShaderProgram>) {
+	/// 	let shared_material = Material::new(shader_program);
+	/// 	assert_eq!(shared_material.get_material_base().get_cull_mode(), CullMode::Off);
+	/// 	let instance_material = shared_material.create_instance();
+	/// 	instance_material.get_material_base().set_receives_indirect(IndirectSource::Lightmap);
+	/// 	assert_eq!(shared_material.get_material_base().get_receives_indirect(), IndirectSource::Auto);
+	/// 	assert_ne!(instance_material.get_material_base().get_id(), shared_material.get_material_base().get_id());
+	/// }
+	/// let _ = check;
+	/// ```
+	//==============================================================================
+	pub fn get_material_base(&self) -> &MaterialBase {
+		&self.material_base
 	}
 
 	//==============================================================================
@@ -943,6 +1022,7 @@ impl Material {
 				crate::core::glstatecache::delete_texture(gl, texture);
 			}
 		}
+		self.texture_quality_tracker.clear();
 	}
 }
 

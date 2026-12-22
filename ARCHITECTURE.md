@@ -1,9 +1,9 @@
-# 바닐라엔진 구조 설계 문서
+# vanilla-engine 구조 설계 문서
 
 vanilla.js 를 러스트로 옮긴 엔진의 구성과 소유 구조를 정리한 문서다. "무엇이 무엇을 만들고, 들고 있고, 어떤 순서로 굴러가는가"를 본다. 원본 구조는 vanilla.js 의 ARCHITECTURE.md 에 있고, 여기서는 러스트 판에서 달라진 것을 중심으로 적는다.
 
 - 기준: 2026-11-26 (dev)
-- 이름: 바닐라엔진(Vanilla Engine). 저장소와 크레이트 이름은 `vanilla-engine`, 코드에서는 `vanilla` (`use vanilla::...`)
+- 이름: vanilla-engine. 저장소와 크레이트 이름은 `vanilla-engine`, 코드에서는 `vanilla` (`use vanilla::...`)
 
 ## 1. 전체 배치
 
@@ -28,7 +28,7 @@ src/effect/          ParticleSystem, ShaderSprite, ScreenEffect, TrailRenderer, 
 src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFinder, Collision2D, Steering2D, NodeLayout, LocalStorage, PersistedStore,
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
-                     GraphicsQualityGovernor, BuildInfo, DevTools(F2 하이어라키/인스펙터)
+                     GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
 src/graphics3d/      Material, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core)
 src/graphics3d/toon/ 툰 3D: MeshBuilder, glbmeshreader, ToonRenderer, ToonLightSet, ToonMaterial, ToonDrawQueue, ToonScreenOutline, ToonVfx, ToonPostProcess, ToonView3D

@@ -1,0 +1,9 @@
+[package]
+name = "mygame"
+version = "0.1.0"
+edition = "2021"
+
+# 엔진 한 크레이트만 의존한다. (반사 매크로는 엔진이 vanilla::reflect 로 다시 내보낸다)
+# 판을 묶으려면 branch, tag, rev 키를 더한다. (예: tag = "v0.4.3") 엔진 저장소를 옆에 받아 고치며 쓸 때는 path = "../vanilla-engine" 로 바꾼다.
+[dependencies]
+vanilla-engine = { git = "https://github.com/ddukbaek2/vanilla-engine" }

@@ -26,7 +26,12 @@ use crate::graphics3d::material::{Material, TEXTURE_UNIT_BASECOLOR, TEXTURE_UNIT
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
+use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
+use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarmSource};
 use crate::core::gluniform::GlUniformF64;
+use crate::core::qualitysettings::QualityItem;
+use crate::graphics3d::shadowmap::{shadow_pcss_glsl, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -75,7 +80,7 @@ const SHADOW_SAMPLE_COUNT: i32 = 24;
 /// - 차폐 / 유체: 블렌드 패스 전용, 눈꺼풀 차폐 메시는 조도만 어둡게, 눈물선 / 침은 스펙큘러만 얹는다.
 /// - 얼굴 털(눈썹 / 수염): 머리카락과 같은 셰이딩이지만 흔들림은 적용하지 않는다.
 /// - 출력 0: 확산 조도(rgb) + SSS 마스크(a) / 1: 선형 알베도(rgb) + 커버리지(a) / 2: 스펙큘러(rgb) / 3: 월드 노멀(rgb).
-pub const SKIN_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
+pub const SKIN_FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 precision highp int;
 in vec3 worldPosition;
@@ -100,7 +105,12 @@ uniform int useAlphaCutout;
 uniform float subsurfaceFactor;
 uniform int shadingMode;
 uniform int passMode;
+#ifdef SHADOW_FILTER_PCSS
+uniform highp sampler2D shadowMapTexture;
+uniform vec4 shadowFilterSettings;
+#else
 uniform highp sampler2DShadow shadowMapTexture;
+#endif
 uniform float shadowStrength;
 uniform float shadowTexelSize;
 uniform float shadowSoftness;
@@ -141,7 +151,7 @@ layout(location = 3) out vec4 normalOutput;
 
 const float PI = 3.14159265;
 
-/// 포아송 원판. (24 표본, 프래그먼트마다 회전, 앞쪽 표본부터 쓴다)
+// 포아송 원판. (24 표본, 프래그먼트마다 회전, 앞쪽 표본부터 쓴다)
 const vec2 POISSON_DISK[24] = vec2[](
 	vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
 	vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893),
@@ -154,8 +164,11 @@ const vec2 POISSON_DISK[24] = vec2[](
 float interleavedGradientNoise(vec2 screenPosition) {
 	return fract(52.9829189 * fract(dot(screenPosition, vec2(0.06711056, 0.00583715))));
 }
+#ifdef SHADOW_FILTER_PCSS
+", shadow_pcss_glsl!(), "#endif
 
 // 섀도우. (회전 포아송 PCF, 비교 샘플러, 경사 비례 바이어스)
+// - 품질 항목 shadowFilter 를 따른다. (SkinnedModelRenderer 의 그림자 거르기 설정) 기본 3x3 PCF 는 이 회전 포아송 PCF, SHADOW_FILTER_HARD 는 비교 한 번(치우침에 거르기 반지름의 비 1 / 1.5), SHADOW_FILTER_PCSS 는 PCSS 다.
 float sampleShadowFactor(float normalDotLight) {
 	vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
 	projected = projected * 0.5 + 0.5;
@@ -163,6 +176,11 @@ float sampleShadowFactor(float normalDotLight) {
 		return 1.0;
 	}
 	float bias = 0.0012 + 0.0035 * (1.0 - normalDotLight);
+#if defined(SHADOW_FILTER_PCSS)
+	return readPercentageCloserSoftShadow(shadowMapTexture, vec3(projected.xy, projected.z - bias), shadowTexelSize, shadowFilterSettings, gl_FragCoord.xy);
+#elif defined(SHADOW_FILTER_HARD)
+	return texture(shadowMapTexture, vec3(projected.xy, projected.z - bias * (1.0 / 1.5)));
+#else
 	float angle = interleavedGradientNoise(gl_FragCoord.xy) * 2.0 * PI;
 	float cosine = cos(angle);
 	float sine = sin(angle);
@@ -177,6 +195,7 @@ float sampleShadowFactor(float normalDotLight) {
 		shadowSum += texture(shadowMapTexture, vec3(projected.xy + tapOffset, projected.z - bias));
 	}
 	return shadowSum / float(max(shadowSampleCount, 1));
+#endif
 }
 
 // 화면 공간 미분 코탄젠트 프레임. (탄젠트 어트리뷰트 불필요)
@@ -472,11 +491,10 @@ void shadeEye(vec2 textureCoordinate, vec3 geometryNormal, vec3 viewDirection, m
 }
 
 //==============================================================================
-// 머리카락. (기본 색 rgb + 커버리지 a, 12 = 카드 탄젠트 rgb + 가닥 좌표 a)
+// 머리카락. (기본 색 rgb + 커버리지 a, 12 = 카드 탄젠트 rgb + 가닥 좌표 a, 두 표본은 main 이 discard 앞에서 읽어 넘긴다)
 //==============================================================================
-void shadeHair(vec2 textureCoordinate, vec3 geometryNormal, vec3 viewDirection, mat3 tangentFrame, float coverage) {
-	vec3 albedo = decodeSrgb(texture(baseColorTexture, textureCoordinate).rgb) * baseColorFactor;
-	vec4 tangentSample = texture(layerNormalTexture, textureCoordinate);
+void shadeHair(vec4 baseColorSample, vec4 tangentSample, vec3 geometryNormal, vec3 viewDirection, mat3 tangentFrame, float coverage) {
+	vec3 albedo = decodeSrgb(baseColorSample.rgb) * baseColorFactor;
 	vec3 cardTangent = tangentSample.xyz * 2.0 - 1.0;
 	vec3 strandTangent = normalize(tangentFrame * cardTangent);
 	float strandCoordinate = tangentSample.a;
@@ -574,11 +592,26 @@ void shadeOverlay(vec2 textureCoordinate, vec3 geometryNormal, vec3 viewDirectio
 void main() {
 	vec2 textureCoordinate = fragmentTextureCoordinate;
 
+	// 도함수(dFdx, dFdy)와 밉을 스스로 고르는 texture 는 discard 앞에서 셈한다. (쿼드의 네 조각이 다 살아 있을 때)
+	// 쿼드 일부가 discard 된 뒤의 도함수는 GLSL ES 3.00 에서 정해지지 않아(6.4 절), 가장자리 조각의 밉 고르기와 가닥 탄젠트가 GPU 와 실행에 따라 달랐다.
+	vec3 geometryNormal = normalize(worldNormal);
+	vec3 viewDirection = normalize(cameraPosition - worldPosition);
+	if (dot(geometryNormal, viewDirection) < 0.0) {
+		geometryNormal = -geometryNormal;
+	}
+	mat3 tangentFrame = computeTangentFrame(geometryNormal);
+
 	// 커버리지. (머리카락은 기본 색 알파, 그 외 컷아웃 머티리얼은 오파시티 텍스처 알파)
+	// 머리카락은 셰이딩에 쓰는 두 표본을 여기서 읽고 바로 버린다. 컷아웃은 피부 셰이딩이 텍스처를 여럿 읽어 버리기를 끝으로 미룬다.
 	float coverage = 1.0;
 	bool isHairMode = shadingMode == 2 || shadingMode == 5;
+	bool isCutoutDiscarded = false;
+	vec4 hairBaseColorSample = vec4(0.0);
+	vec4 hairTangentSample = vec4(0.0);
 	if (isHairMode) {
-		coverage = texture(baseColorTexture, textureCoordinate).a;
+		hairBaseColorSample = texture(baseColorTexture, textureCoordinate);
+		hairTangentSample = texture(layerNormalTexture, textureCoordinate);
+		coverage = hairBaseColorSample.a;
 		if (passMode == 0 && coverage < 0.5) {
 			discard;
 		}
@@ -589,23 +622,14 @@ void main() {
 	}
 	else if (useAlphaCutout == 1) {
 		float opacity = texture(opacityTexture, textureCoordinate).a;
-		if (opacity < 0.5) {
-			discard;
-		}
+		isCutoutDiscarded = opacity < 0.5;
 	}
-
-	vec3 geometryNormal = normalize(worldNormal);
-	vec3 viewDirection = normalize(cameraPosition - worldPosition);
-	if (dot(geometryNormal, viewDirection) < 0.0) {
-		geometryNormal = -geometryNormal;
-	}
-	mat3 tangentFrame = computeTangentFrame(geometryNormal);
 
 	if (shadingMode == 1) {
 		shadeEye(textureCoordinate, geometryNormal, viewDirection, tangentFrame);
 	}
 	else if (isHairMode) {
-		shadeHair(textureCoordinate, geometryNormal, viewDirection, tangentFrame, coverage);
+		shadeHair(hairBaseColorSample, hairTangentSample, geometryNormal, viewDirection, tangentFrame, coverage);
 	}
 	else if (shadingMode == 3 || shadingMode == 4) {
 		shadeOverlay(textureCoordinate, geometryNormal, viewDirection);
@@ -613,16 +637,19 @@ void main() {
 	else {
 		shadeSkin(textureCoordinate, geometryNormal, viewDirection, tangentFrame);
 	}
+	if (isCutoutDiscarded) {
+		discard;
+	}
 }
-";
+");
 
-/// 피부 버텍스 셰이더 앞부분. (원본 템플릿의 ${MORPH_GLSL} 앞, 기본 스키닝 / 모프 경로 + 머리카락 흔들림)
+/// 피부 버텍스 셰이더 앞부분. (원본 템플릿의 ${MORPH_GLSL} 앞, 기본 스키닝 / 모프 경로 + 머리카락 흔들림, 엔진 표준 꼭짓점 꼴)
 const SKIN_VERTEXSHADER_HEAD_SOURCE: &str = concat!("#version 300 es
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 vertexNormal;
-layout(location = 2) in vec2 vertexTextureCoordinate;
-layout(location = 3) in uvec4 vertexJoints;
-layout(location = 4) in vec4 vertexWeights;
+layout(location = 5) in vec4 vertexJoints;
+layout(location = 6) in vec4 vertexWeights;
+layout(location = 12) in vec4 vertexUv;
 uniform mat4 modelMatrix;
 uniform mat4 viewProjectionMatrix;
 uniform mat4 lightViewProjectionMatrix;
@@ -645,15 +672,15 @@ void main() {
 	vec3 morphedNormal = safeNormal;
 	applyMorphTargets(morphedPosition, morphedNormal);
 
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-		+ vertexWeights.y * jointMatrices[vertexJoints.y]
-		+ vertexWeights.z * jointMatrices[vertexJoints.z]
-		+ vertexWeights.w * jointMatrices[vertexJoints.w];
+	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 	vec4 skinnedPosition = modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 
 	// 머리카락 흔들림. (hairSway: x 진폭(m), y 시간, z 주파수, 가닥 끝일수록, 낮은 주파수 여러 겹)
 	if (shadingMode == 2 && hairSway.x > 0.0) {
-		float strandCoordinate = textureLod(layerNormalTexture, vertexTextureCoordinate, 0.0).a;
+		float strandCoordinate = textureLod(layerNormalTexture, vertexUv.xy, 0.0).a;
 		float tip = strandCoordinate * strandCoordinate;
 		float phase = skinnedPosition.x * 7.0 + skinnedPosition.y * 5.0 + hairSway.y * hairSway.z;
 		vec3 offset = vec3(sin(phase) * 0.6 + sin(phase * 2.3 + 1.7) * 0.25, -abs(sin(phase * 0.7 + 0.4)) * 0.12, cos(phase * 1.3) * 0.35);
@@ -661,18 +688,18 @@ void main() {
 	}
 	worldPosition = skinnedPosition.xyz;
 	worldNormal = normalize(mat3(modelMatrix) * mat3(skinMatrix) * normalize(morphedNormal));
-	fragmentTextureCoordinate = vertexTextureCoordinate;
+	fragmentTextureCoordinate = vertexUv.xy;
 	lightSpacePosition = lightViewProjectionMatrix * skinnedPosition;
 	gl_Position = viewProjectionMatrix * skinnedPosition;
 }
 ";
 
-/// 컷아웃 깊이 버텍스 셰이더 앞부분. (섀도우 맵 캐스팅, 머리카락 / 속눈썹의 투명 영역을 오파시티로 제거하기 위해 UV 를 넘긴다)
+/// 컷아웃 깊이 버텍스 셰이더 앞부분. (섀도우 맵 캐스팅, 머리카락 / 속눈썹의 투명 영역을 오파시티로 제거하기 위해 UV 를 넘긴다, 엔진 표준 꼭짓점 꼴)
 const CUTOUT_DEPTH_VERTEXSHADER_HEAD_SOURCE: &str = concat!("#version 300 es
 layout(location = 0) in vec3 vertexPosition;
-layout(location = 2) in vec2 vertexTextureCoordinate;
-layout(location = 3) in uvec4 vertexJoints;
-layout(location = 4) in vec4 vertexWeights;
+layout(location = 5) in vec4 vertexJoints;
+layout(location = 6) in vec4 vertexWeights;
+layout(location = 12) in vec4 vertexUv;
 uniform mat4 modelMatrix;
 uniform mat4 lightViewProjectionMatrix;
 ", joint_block_glsl_source!(), "
@@ -685,11 +712,11 @@ void main() {
 	vec3 morphedPosition = vertexPosition;
 	vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
 	applyMorphTargets(morphedPosition, morphedNormal);
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-		+ vertexWeights.y * jointMatrices[vertexJoints.y]
-		+ vertexWeights.z * jointMatrices[vertexJoints.z]
-		+ vertexWeights.w * jointMatrices[vertexJoints.w];
-	fragmentTextureCoordinate = vertexTextureCoordinate;
+	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
+	fragmentTextureCoordinate = vertexUv.xy;
 	gl_Position = lightViewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 }
 ";
@@ -724,6 +751,45 @@ pub fn create_skin_vertex_shader_source() -> String {
 //==============================================================================
 pub fn create_cutout_depth_vertex_shader_source() -> String {
 	format!("{}{}{}", CUTOUT_DEPTH_VERTEXSHADER_HEAD_SOURCE, MORPH_GLSL, CUTOUT_DEPTH_VERTEXSHADER_TAIL_SOURCE)
+}
+
+//==============================================================================
+/// 사람 피부 셰이더의 패스 하나 소스 짓기. (원본 composeSkinShaderSources, SKIN_SHADER 의 소스 짓기, 키워드 없음, 여섯 셰이딩 모드는 유니폼 갈래)
+/// - shadow_caster 의 알파 시험은 머리카락 컷아웃 그림자 깊이고, 알파 시험 없는 그림자 깊이는 PBR 셰이더(vanilla/lit)의 것을 같이 쓴다.
+//==============================================================================
+fn compose_skin_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	match request.pass? {
+		ShaderPass::Forward => {
+			Some(ShaderPassSources { vertex_shader: String::from(create_skin_vertex_shader_source().trim()), fragment_shader: String::from(SKIN_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		ShaderPass::ShadowCaster if request.is_alpha_tested => {
+			Some(ShaderPassSources { vertex_shader: String::from(create_cutout_depth_vertex_shader_source().trim()), fragment_shader: String::from(CUTOUT_DEPTH_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
+		}
+		ShaderPass::ShadowCaster => {
+			crate::graphics3d::skinnedmodelrenderer::read_lit_shader().read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() })
+		}
+		_ => {
+			None
+		}
+	}
+}
+
+thread_local! {
+	/// 사람 피부 셰이더. (원본 SKIN_SHADER, ShaderLibrary 의 "vanilla/skin", 피부, 눈, 머리카락, 차폐, 유체, 얼굴 털 셰이딩, 키워드 없음)
+	/// - HumanSkinRenderer 가 이 셰이더의 소스로 그린다. 셈을 피부 재질로 옮기는 것은 뒤 단계다.
+	static SKIN_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/skin",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster],
+		compose_sources: Some(compose_skin_shader_sources),
+		..ShaderDescription::default()
+	}));
+}
+
+//==============================================================================
+/// 사람 피부 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때 부른다)
+//==============================================================================
+pub(crate) fn read_skin_shader() -> Rc<Shader> {
+	SKIN_SHADER.with(Rc::clone)
 }
 
 //==============================================================================
@@ -791,7 +857,12 @@ pub struct HumanSkinRenderer {
 	shadow_strength: f64,
 	shadow_texel_size: f64,
 	shadow_softness: f64,
-	shadow_sample_count: i32,
+	/// 그림자 표본 수. (품질 따름이 &self 인 그리기 입구에서 바꾸므로 Cell)
+	shadow_sample_count: Cell<i32>,
+	/// 그림자 표본 수가 품질 항목 SkinShadowSampleCount 를 따르는지. (처음 따름, set_shadow_sample_count 를 부르면 끈다)
+	is_shadow_sample_count_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 그리기에서 다시 건다)
+	applied_quality_change_serial: Cell<Option<u64>>,
 	hair_sway: [f64; 3],
 	use_hair_fringe: bool,
 	light_directions: [f32; 9],
@@ -835,10 +906,10 @@ impl HumanSkinRenderer {
 	/// 새 피부 렌더러. (기본 3점 조명, 그림자 강도 0, 그림자 표본 12, 머리카락 프린지 켜짐, 주름 맵 꺼짐) 셰이더 컴파일에 실패하면 Err(오류 글).
 	//==============================================================================
 	pub fn new(gl: &GlContext) -> Result<HumanSkinRenderer, String> {
-		let skin_vertex_shader_source = create_skin_vertex_shader_source();
-		let skinned_model_renderer = SkinnedModelRenderer::new(gl, Some(SKIN_FRAGMENTSHADER_SOURCE), Some(&skin_vertex_shader_source))?;
-		let cutout_depth_vertex_shader_source = create_cutout_depth_vertex_shader_source();
-		let cutout_depth_shader_program = ShaderProgram::new(gl, cutout_depth_vertex_shader_source.trim(), CUTOUT_DEPTH_FRAGMENTSHADER_SOURCE.trim())?;
+		let skin_shader = read_skin_shader();
+		let skinned_model_renderer = SkinnedModelRenderer::new_with_shader(gl, Rc::clone(&skin_shader))?;
+		let cutout_depth_sources = skin_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() }).ok_or_else(|| String::from("HumanSkinRenderer: 컷아웃 그림자 깊이 소스 없음"))?;
+		let cutout_depth_shader_program = ShaderProgram::new(gl, &cutout_depth_sources.vertex_shader, &cutout_depth_sources.fragment_shader)?;
 		let mut human_skin_renderer = HumanSkinRenderer {
 			skinned_model_renderer,
 			cutout_depth_shader_program,
@@ -848,7 +919,9 @@ impl HumanSkinRenderer {
 			shadow_strength: 0.0,
 			shadow_texel_size: 1.0 / 2048.0,
 			shadow_softness: 2.5,
-			shadow_sample_count: 12,
+			shadow_sample_count: Cell::new(12),
+			is_shadow_sample_count_quality_following: true,
+			applied_quality_change_serial: Cell::new(None),
 			hair_sway: [0.0, 0.0, 1.5],
 			use_hair_fringe: true,
 			light_directions: [0.0; 9],
@@ -906,6 +979,23 @@ impl HumanSkinRenderer {
 	}
 
 	//==============================================================================
+	/// 월드 옮김을 걸어 불투명 패스 출력. (draw 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 draw 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, 0, world_offset);
+	}
+
+	//==============================================================================
 	/// 블렌드 패스 출력. (머리카락 프린지 / 차폐 / 유체, 호출자가 블렌드 켜고 깊이 쓰기를 끈 뒤 호출)
 	/// - 머리카락과 얼굴 털(프린지를 켰을 때), 차폐, 유체 머티리얼만 그린다.
 	///
@@ -942,6 +1032,23 @@ impl HumanSkinRenderer {
 	}
 
 	//==============================================================================
+	/// 월드 옮김을 걸어 블렌드 패스 출력. (draw_blended 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawBlended 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_blended_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, 1, world_offset);
+	}
+
+	//==============================================================================
 	/// 패스 출력. (공통 유니폼 → 드로어블 순회, 패스에 맞는 셰이딩 모드만, pass_mode 0 = 불투명, 1 = 블렌드)
 	///
 	/// # 인자
@@ -956,8 +1063,30 @@ impl HumanSkinRenderer {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub fn draw_pass(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, pass_mode: i32) {
+		self.draw_pass_with_world_offset(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, pass_mode, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 패스 출력. (draw_pass 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawPass 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 투영 x 보기 행렬 원소. (열 우선 4x4, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `camera_x`: 카메라 월드 x. (f64, 렌더 원점을 빼서 올린다)
+	/// - `camera_y`: 카메라 월드 y.
+	/// - `camera_z`: 카메라 월드 z.
+	/// - `pass_mode`: 패스. (0 = 불투명, 1 = 블렌드)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_pass_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, pass_mode: i32, world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.skinned_model_renderer.read_shifted_model_elements(model_matrix_elements, world_offset);
+		let render_origin = self.skinned_model_renderer.get_render_origin();
+		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
+		self.follow_quality_settings();
 		skinned_model.upload_pending_morph_targets(gl);
-		let shader_program = self.skinned_model_renderer.get_shader_program();
+		let shader_program = self.skinned_model_renderer.get_active_shader_program(gl);
 		let shader_program = &*shader_program;
 		shader_program.use_program(gl);
 		let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
@@ -970,6 +1099,7 @@ impl HumanSkinRenderer {
 		}
 		self.apply_environment_uniforms(gl, shader_program);
 		self.apply_shadow_uniforms(gl, shader_program);
+		let is_shadow_depth_read = self.skinned_model_renderer.apply_shadow_filter_uniforms(gl, shader_program);
 		let pass_mode_location = shader_program.get_uniform_location(gl, "passMode");
 		let hair_sway_location = shader_program.get_uniform_location(gl, "hairSway");
 		let shading_mode_location = shader_program.get_uniform_location(gl, "shadingMode");
@@ -1005,11 +1135,14 @@ impl HumanSkinRenderer {
 			unsafe {
 				gl.uniform_1_i32(shading_mode_location.as_ref(), shading_mode);
 			}
-			drawable.material.apply(gl);
+			drawable.material.apply_with_program(gl, shader_program);
 			draw_drawable_triangles(gl, drawable);
 		}
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
+		}
+		if is_shadow_depth_read {
+			self.skinned_model_renderer.bind_shadow_depth_sampler(gl, false);
 		}
 	}
 
@@ -1041,6 +1174,21 @@ impl HumanSkinRenderer {
 	/// ```
 	//==============================================================================
 	pub fn draw_depth(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16]) {
+		self.draw_depth_with_world_offset(gl, skinned_model, light_view_projection_elements, model_matrix_elements, None);
+	}
+
+	//==============================================================================
+	/// 월드 옮김을 걸어 깊이 패스 출력. (draw_depth 와 같고 모델 행렬 앞에 f64 월드 옮김을 건다, 원본 drawDepth 의 마지막 인자 worldOffset)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `light_view_projection_elements`: 광원 뷰 투영 행렬 원소. (렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것, ShadowMap::get_relative_light_view_projection_matrix)
+	/// - `model_matrix_elements`: 모델 행렬 원소. (열 우선 4x4)
+	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음, SkinnedModelRenderer 머리말의 카메라 상대 렌더링)
+	//==============================================================================
+	pub fn draw_depth_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.skinned_model_renderer.read_shifted_model_elements(model_matrix_elements, world_offset);
 		skinned_model.upload_pending_morph_targets(gl);
 		let depth_shader_program = self.skinned_model_renderer.get_depth_shader_program();
 		let cutout_depth_shader_program = self.get_cutout_depth_shader_program();
@@ -1172,7 +1320,7 @@ impl HumanSkinRenderer {
 
 	//==============================================================================
 	/// 섀도우 유니폼 적용. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드)
-	/// - 섀도우 맵과 광원 행렬이 둘 다 있으면 설정한 강도를 쓰고, 아니면 강도 0 과 빈 섀도우 텍스처를 묶는다.
+	/// - 섀도우 맵과 광원 행렬이 둘 다 있고 받기가 켜졌으면(SkinnedModelRenderer::is_shadow_enabled) 설정한 강도를 쓰고, 아니면 강도 0 과 빈 섀도우 텍스처를 묶는다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1186,9 +1334,9 @@ impl HumanSkinRenderer {
 		unsafe {
 			gl.uniform_1_i32(shadow_map_texture_location.as_ref(), TEXTURE_UNIT_SHADOWMAP as i32);
 			gl.uniform_1_f64(shadow_softness_location.as_ref(), self.shadow_softness);
-			gl.uniform_1_i32(shadow_sample_count_location.as_ref(), self.shadow_sample_count);
+			gl.uniform_1_i32(shadow_sample_count_location.as_ref(), self.shadow_sample_count.get());
 		}
-		match (self.shadow_map_texture, &self.light_view_projection_elements) {
+		match (self.shadow_map_texture.filter(|_| self.skinned_model_renderer.is_shadow_enabled()), &self.light_view_projection_elements) {
 			(Some(shadow_map_texture), Some(light_view_projection_elements)) => {
 				let light_view_projection_location = shader_program.get_uniform_location(gl, "lightViewProjectionMatrix");
 				let shadow_texel_size_location = shader_program.get_uniform_location(gl, "shadowTexelSize");
@@ -1219,9 +1367,34 @@ impl HumanSkinRenderer {
 	/// - `shadow_map_texture`: 섀도우 깊이 텍스처. (None 이면 그림자를 받지 않는다)
 	/// - `light_view_projection_elements`: 광원 뷰 투영 행렬 원소. (None 이면 그림자를 받지 않는다)
 	/// - `texel_size`: 섀도우 텍셀 크기. (1 / 섀도우 맵 해상도)
+	/// - PCSS 빛 각반지름은 기본값이다. (set_shadow_map_with_light_angular_radius)
 	//==============================================================================
 	pub fn set_shadow_map(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64) {
-		self.skinned_model_renderer.set_shadow_map(shadow_map_texture, light_view_projection_elements, texel_size);
+		self.set_shadow_map_with_light_angular_radius(shadow_map_texture, light_view_projection_elements, texel_size, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS);
+	}
+
+	//==============================================================================
+	/// 섀도우 맵과 PCSS 빛 크기 설정. (set_shadow_map 과 같고 빛 각반지름을 기반 렌더러에 더 넘긴다, 원본 setShadowMap 의 넷째 인자)
+	///
+	/// # 인자
+	/// - `shadow_map_texture`: 섀도우 깊이 텍스처. (None 이면 그림자를 받지 않는다)
+	/// - `light_view_projection_elements`: 광원 뷰 투영 행렬 원소. (None 이면 그림자를 받지 않는다)
+	/// - `texel_size`: 섀도우 텍셀 크기. (1 / 섀도우 맵 해상도)
+	/// - `light_angular_radius`: PCSS 빛 각반지름. (라디안, ShadowMap::get_light_angular_radius, 거르기가 PCSS 일 때만 쓴다)
+	///
+	/// # 예제
+	/// 섀도우 맵의 빛 크기까지 넘기기
+	/// ```rust,no_run
+	/// use vanilla::{HumanSkinRenderer, ShadowMap};
+	///
+	/// fn receive_shadow(renderer: &mut HumanSkinRenderer, shadow_map: &ShadowMap) {
+	/// 	let light_view_projection_elements = *shadow_map.get_light_view_projection_matrix().get_elements();
+	/// 	renderer.set_shadow_map_with_light_angular_radius(Some(shadow_map.get_depth_texture()), Some(&light_view_projection_elements), 1.0 / shadow_map.get_resolution() as f64, shadow_map.get_light_angular_radius());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_map_with_light_angular_radius(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64, light_angular_radius: f64) {
+		self.skinned_model_renderer.set_shadow_map_with_light_angular_radius(shadow_map_texture, light_view_projection_elements, texel_size, light_angular_radius);
 		self.shadow_map_texture = shadow_map_texture;
 		self.light_view_projection_elements = light_view_projection_elements.copied();
 		self.shadow_texel_size = texel_size;
@@ -1250,12 +1423,99 @@ impl HumanSkinRenderer {
 
 	//==============================================================================
 	/// 그림자 표본 수 설정. (1 ~ 24, 많을수록 부드럽고 느리다)
+	/// - 부르면 품질 항목 SkinShadowSampleCount 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `shadow_sample_count`: 표본 수. (1 ~ 24 로 자른다, 기본 12)
 	//==============================================================================
 	pub fn set_shadow_sample_count(&mut self, shadow_sample_count: i32) {
-		self.shadow_sample_count = shadow_sample_count.clamp(1, SHADOW_SAMPLE_COUNT);
+		self.is_shadow_sample_count_quality_following = false;
+		self.apply_shadow_sample_count(shadow_sample_count);
+	}
+
+	//==============================================================================
+	/// 그림자 표본 수 걸기. (따름을 건드리지 않는다, set_shadow_sample_count 와 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_shadow_sample_count(&self, shadow_sample_count: i32) {
+		self.shadow_sample_count.set(shadow_sample_count.clamp(1, SHADOW_SAMPLE_COUNT));
+	}
+
+	//==============================================================================
+	/// 그림자 표본 수 반환. (원본 getShadowSampleCount)
+	///
+	/// # 돌려줌
+	/// 표본 수. (1 ~ 24)
+	//==============================================================================
+	pub fn get_shadow_sample_count(&self) -> i32 {
+		self.shadow_sample_count.get()
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 사람 피부 렌더러가 따르는 항목은 SkinShadowSampleCount 와 기반 렌더러의 ShadowEnabled, ShadowFilter 다. 다른 항목은 무시한다.
+	/// - true 면 다음 프레임 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::SkinShadowSampleCount)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 그림자 표본 수를 품질 단계에 다시 맡기기
+	/// ```rust,no_run
+	/// use vanilla::{HumanSkinRenderer, QualityItem};
+	///
+	/// fn follow_skin_shadow_quality(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = HumanSkinRenderer::new(gl)?;
+	/// 	renderer.set_shadow_sample_count(4);
+	/// 	renderer.set_quality_following(QualityItem::SkinShadowSampleCount, true);
+	/// 	assert!(renderer.is_quality_following(QualityItem::SkinShadowSampleCount));
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::SkinShadowSampleCount {
+			self.skinned_model_renderer.set_quality_following(item, is_following);
+			return;
+		}
+		self.is_shadow_sample_count_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (사람 피부 렌더러가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::SkinShadowSampleCount {
+			return self.skinned_model_renderer.is_quality_following(item);
+		}
+		self.is_shadow_sample_count_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 프레임 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&self) {
+		self.skinned_model_renderer.follow_quality_settings();
+		if !self.is_shadow_sample_count_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial.get() == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial.set(Some(change_serial));
+		self.apply_shadow_sample_count(quality_values.skin_shadow_sample_count);
 	}
 
 	//==============================================================================
@@ -1599,6 +1859,15 @@ impl DerefMut for HumanSkinRenderer {
 	//==============================================================================
 	fn deref_mut(&mut self) -> &mut SkinnedModelRenderer {
 		&mut self.skinned_model_renderer
+	}
+}
+
+impl ShaderProgramPrewarmSource for HumanSkinRenderer {
+	//==============================================================================
+	/// 미리 짓기 한 걸음. (SkinnedModelRenderer::prewarm 의 걷는 쪽으로 이 렌더러를 그대로 넣게, 원본은 상속으로 같은 함수)
+	//==============================================================================
+	fn advance_prewarm(&mut self, gl: &GlContext, unit_list: &mut Vec<ShaderProgramKey>, finish_budget: usize) -> bool {
+		self.skinned_model_renderer.advance_prewarm(gl, unit_list, finish_budget)
 	}
 }
 

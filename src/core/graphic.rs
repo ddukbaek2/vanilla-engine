@@ -22,12 +22,14 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::base::color::Color;
+use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
 use crate::base::rect::Rect;
 use crate::base::transformmatrix::TransformMatrix;
 use crate::base::vector2::Vector2;
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
+use crate::core::backdropblurrenderer::{BackdropBlurRenderer, BackdropBlurSource, BACKDROP_BLUR_IDENTITY_SIGMA};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::textshaping::ShapingDirection;
 use crate::core::textstringtexturecache::{TextDrawKind, TextEntry, TextMetrics, TextStringTextureCache};
@@ -57,6 +59,26 @@ pub type GlFramebuffer = <glow::Context as glow::HasContext>::Framebuffer;
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
+/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드)
+const DISTANCE_FIELD_TINT_ALPHA: f64 = -2.0;
+
+/// 거리장 글자의 덮인 정도 함수. (기본, 묶음, 셰이더 섞기 프래그먼트 셰이더가 같이 쓴다, 원본과 같은 글)
+/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceRange 는 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것이다.
+/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 윤곽 둘레 화소 하나 폭으로 가장자리를 세운다.
+/// - 셰이더 글에 concat! 으로 끼우려고 글자 그대로 내는 매크로로 둔다.
+macro_rules! distance_field_function_source {
+	() => {
+"float calculateDistanceFieldCoverage(float distanceValue, vec2 distanceRange, vec2 horizontalDelta, vec2 verticalDelta) {
+	vec2 horizontalStep = horizontalDelta / distanceRange;
+	vec2 verticalStep = verticalDelta / distanceRange;
+	float pixelStep = sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x));
+	float screenRange = 1.0 / clamp(pixelStep, 0.0001, 1.0);
+	return clamp((distanceValue - 0.5) * screenRange + 0.5, 0.0, 1.0);
+}
+"
+	};
+}
+
 /// 버텍스 셰이더. (픽셀 좌표 → 클립 좌표)
 const VERTEXSHADER_SOURCE: &str = "#version 300 es
 in vec2 vertexPosition;
@@ -74,7 +96,8 @@ void main() {
 /// 프래그먼트 셰이더. (프리멀티플라이드 알파 출력)
 /// - 단색 도형은 1x1 흰색 텍스처를 바인드해 같은 경로로 처리한다.
 /// - tintColor 는 이미지 실루엣(알파) 안쪽에만 색을 덮는 틴트. (alpha 0 이면 비활성)
-const FRAGMENTSHADER_SOURCE: &str = "#version 300 es
+/// - tintColor 의 알파가 -2 면 거리장 글자다. (distance_field_function_source, 빨강과 초록 칸은 거리장이 담는 거리, 틴트는 mainColor 에 미리 곱해 둔다)
+const FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 in vec2 fragmentTextureCoordinate;
 uniform sampler2D mainTexture;
@@ -83,14 +106,21 @@ uniform vec4 tintColor;
 uniform float globalAlpha;
 uniform float textureLodBias;
 out vec4 outputColor;
+", distance_field_function_source!(), "
 void main() {
 	vec4 textureColor = texture(mainTexture, fragmentTextureCoordinate, textureLodBias);
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
+	if (tintColor.a < -1.5) {
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		tintedColor = textureColor.rgb;
+	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
 	vec3 finalColor = tintedColor * mainColor.rgb * mainColor.a * globalAlpha;
 	outputColor = vec4(finalColor, finalAlpha);
 }
-";
+");
 
 /// 파티클 배치 버텍스 셰이더. (정점마다 색을 실어 한 번의 드로우로 수백 개를 그린다)
 const PARTICLE_VERTEXSHADER_SOURCE: &str = "#version 300 es
@@ -131,6 +161,8 @@ const BATCH_CLIP_SLOT_CAPACITY: usize = 32;
 
 /// 묶어 그리기의 텍스처 칸 수 상한. (기기의 MAX_TEXTURE_IMAGE_UNITS 와 이 값 가운데 작은 것, PixiJS 와 같은 16, 원본과 같음)
 const BATCH_TEXTURE_SLOT_LIMIT: usize = 16;
+/// 묶음에 남겨 둘 수 있는 UI 뒤 흐림 결과 수. (넘으면 묶음을 먼저 그린다, 결과 칸이 끝없이 늘지 않게, 원본 BACKDROP_BLUR_PENDING_RESULT_LIMIT)
+const BACKDROP_BLUR_PENDING_RESULT_LIMIT: u32 = 16;
 
 /// 자르지 않는 칸의 사각형 끝. (디바이스 픽셀, f32 로 정확한 2^24)
 const BATCH_UNCLIPPED_EXTENT: f32 = 16777216.0;
@@ -144,6 +176,197 @@ const CLIP_EDGE_EPSILON: f64 = 1.0 / 256.0;
 fn is_clip_edge_on_pixel_center(edge: f64) -> bool {
 	let fraction = edge - edge.floor();
 	(fraction - 0.5).abs() < CLIP_EDGE_EPSILON
+}
+
+//==============================================================================
+/// 둥근 흐림 판 가리기의 덮임이 0 이 되는 화소 거리. (덮임 1 - smoothstep(-0.75, 0.75, 거리), 이 거리 이상인 화소는 깔지 않는다, 원본 BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE)
+//==============================================================================
+const BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE: f64 = 0.75;
+
+//==============================================================================
+/// 둥근 흐림 판 가리기의 화소 거리. (BackdropBlurRenderer 가 셰이더에서 재는 둥근 네모 덮임과 같은 셈, 덮임은 1 - smoothstep(-0.75, 0.75, 거리), 원본 measureRoundRectPixelDistance)
+///
+/// # 인자
+/// - `mask_shape_list`: 가리기 값 11 개. (localFromPixel 행렬 가로 행 둘, localOffset 둘, 둥근 네모 가운데 둘과 반 크기 둘, 모서리 반지름)
+/// - `pixel_x`, `pixel_y`: 화소 가운데의 영역 텍셀 자리. (아래 줄이 0)
+///
+/// # 돌려줌
+/// 화소 거리. (둥근 네모 밖이 양수, BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE 이상이면 덮임 0)
+//==============================================================================
+fn measure_round_rect_pixel_distance(mask_shape_list: &[f64; 11], pixel_x: f64, pixel_y: f64) -> f64 {
+	let local_x = mask_shape_list[0] * pixel_x + mask_shape_list[1] * pixel_y + mask_shape_list[4];
+	let local_y = mask_shape_list[2] * pixel_x + mask_shape_list[3] * pixel_y + mask_shape_list[5];
+	let center_offset_x = local_x - mask_shape_list[6];
+	let center_offset_y = local_y - mask_shape_list[7];
+	let radius = mask_shape_list[10];
+	let corner_offset_x = center_offset_x.abs() - (mask_shape_list[8] - radius);
+	let corner_offset_y = center_offset_y.abs() - (mask_shape_list[9] - radius);
+	let outside_x = corner_offset_x.max(0.0);
+	let outside_y = corner_offset_y.max(0.0);
+	let local_distance = (outside_x * outside_x + outside_y * outside_y).sqrt() + corner_offset_x.max(corner_offset_y).min(0.0) - radius;
+	let mut normal_x = 0.0;
+	let mut normal_y = 1.0;
+	if corner_offset_x > 0.0 && corner_offset_y > 0.0 {
+		let corner_length = (corner_offset_x * corner_offset_x + corner_offset_y * corner_offset_y).sqrt();
+		normal_x = corner_offset_x / corner_length;
+		normal_y = corner_offset_y / corner_length;
+	}
+	else if corner_offset_x > corner_offset_y {
+		normal_x = 1.0;
+		normal_y = 0.0;
+	}
+	if center_offset_x < 0.0 {
+		normal_x = -normal_x;
+	}
+	if center_offset_y < 0.0 {
+		normal_y = -normal_y;
+	}
+	let gradient_x = mask_shape_list[0] * normal_x + mask_shape_list[2] * normal_y;
+	let gradient_y = mask_shape_list[1] * normal_x + mask_shape_list[3] * normal_y;
+	local_distance / (gradient_x * gradient_x + gradient_y * gradient_y).sqrt()
+}
+
+//==============================================================================
+/// 직선과 축에 맞는 상자의 교차 구간. (직선은 기준 + t x 방향, 구간은 t 로, 원본 intersectLineWithBox)
+///
+/// # 인자
+/// - `base_x`, `base_y`: 기준.
+/// - `direction_x`, `direction_y`: 방향.
+/// - `minimum_x`, `minimum_y`, `maximum_x`, `maximum_y`: 상자.
+///
+/// # 돌려줌
+/// 만나면 (처음 t, 끝 t).
+//==============================================================================
+fn intersect_line_with_box(base_x: f64, base_y: f64, direction_x: f64, direction_y: f64, minimum_x: f64, minimum_y: f64, maximum_x: f64, maximum_y: f64) -> Option<(f64, f64)> {
+	let mut start_t = f64::NEG_INFINITY;
+	let mut end_t = f64::INFINITY;
+	if direction_x == 0.0 {
+		if base_x < minimum_x || base_x > maximum_x {
+			return None;
+		}
+	}
+	else {
+		let first_t = (minimum_x - base_x) / direction_x;
+		let second_t = (maximum_x - base_x) / direction_x;
+		start_t = start_t.max(first_t.min(second_t));
+		end_t = end_t.min(first_t.max(second_t));
+	}
+	if direction_y == 0.0 {
+		if base_y < minimum_y || base_y > maximum_y {
+			return None;
+		}
+	}
+	else {
+		let first_t = (minimum_y - base_y) / direction_y;
+		let second_t = (maximum_y - base_y) / direction_y;
+		start_t = start_t.max(first_t.min(second_t));
+		end_t = end_t.min(first_t.max(second_t));
+	}
+	if !(start_t <= end_t) {
+		return None;
+	}
+	Some((start_t, end_t))
+}
+
+//==============================================================================
+/// 둥근 흐림 판이 덮는 화소 구간 찾기. (영역 한 줄에서 가리기 덮임이 0 보다 큰 화소, 곧 화소 거리가 BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE 보다 작은 화소의 처음과 끝, 원본 findRoundRectCoveredSpan)
+/// - 둥근 네모를 그 거리만큼 넉넉히 넓힌 꼴(가로로 넓힌 상자, 세로로 넓힌 상자, 귀퉁이 원 넷, 덮임이 0 보다 큰 화소를 모두 품는다)과 줄이 만나는 구간에서 시작해
+///   양 끝에서 안으로 화소마다 거리를 재며 좁힌다. (축에 맞고 축 배율이 같은 판은 거의 좁힐 일이 없다)
+/// - 두 엔진이 같은 64 비트 셈으로 같은 구간을 얻는다.
+///
+/// # 인자
+/// - `mask_shape_list`: 가리기 값 11 개. (measure_round_rect_pixel_distance)
+/// - `region_width`: 영역 폭. (화소)
+/// - `pixel_y`: 줄 가운데의 영역 텍셀 세로 자리. (아래 줄이 0)
+///
+/// # 돌려줌
+/// (처음 화소, 끝 화소 다음). 없으면 둘이 같다.
+//==============================================================================
+fn find_round_rect_covered_span(mask_shape_list: &[f64; 11], region_width: i32, pixel_y: f64) -> (i32, i32) {
+	let direction_x = mask_shape_list[0];
+	let direction_y = mask_shape_list[2];
+	let base_x = mask_shape_list[1] * pixel_y + mask_shape_list[4];
+	let base_y = mask_shape_list[3] * pixel_y + mask_shape_list[5];
+	let center_x = mask_shape_list[6];
+	let center_y = mask_shape_list[7];
+	let half_width = mask_shape_list[8];
+	let half_height = mask_shape_list[9];
+	let radius = mask_shape_list[10];
+	let inner_half_width = half_width - radius;
+	let inner_half_height = half_height - radius;
+	// 화소 거리 한도를 그리는 좌표로 바꾼 넓힘. (가로 변, 세로 변은 그 축의 배율, 귀퉁이는 배율의 가장 큰 값을 넘는 행렬 크기)
+	let expand_x = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[0] * mask_shape_list[0] + mask_shape_list[1] * mask_shape_list[1]).sqrt();
+	let expand_y = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[2] * mask_shape_list[2] + mask_shape_list[3] * mask_shape_list[3]).sqrt();
+	let expand_corner = BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE * (mask_shape_list[0] * mask_shape_list[0] + mask_shape_list[1] * mask_shape_list[1] + mask_shape_list[2] * mask_shape_list[2] + mask_shape_list[3] * mask_shape_list[3]).sqrt();
+	let mut start_t = f64::INFINITY;
+	let mut end_t = f64::NEG_INFINITY;
+	if let Some((first_t, second_t)) = intersect_line_with_box(base_x, base_y, direction_x, direction_y, center_x - half_width - expand_x, center_y - inner_half_height, center_x + half_width + expand_x, center_y + inner_half_height) {
+		start_t = start_t.min(first_t);
+		end_t = end_t.max(second_t);
+	}
+	if let Some((first_t, second_t)) = intersect_line_with_box(base_x, base_y, direction_x, direction_y, center_x - inner_half_width, center_y - half_height - expand_y, center_x + inner_half_width, center_y + half_height + expand_y) {
+		start_t = start_t.min(first_t);
+		end_t = end_t.max(second_t);
+	}
+	let corner_radius = radius + expand_corner;
+	let direction_length_squared = direction_x * direction_x + direction_y * direction_y;
+	for corner_index in 0..4 {
+		let offset_x = base_x - (if corner_index % 2 == 0 { center_x - inner_half_width } else { center_x + inner_half_width });
+		let offset_y = base_y - (if corner_index < 2 { center_y - inner_half_height } else { center_y + inner_half_height });
+		let half_linear = offset_x * direction_x + offset_y * direction_y;
+		let constant = offset_x * offset_x + offset_y * offset_y - corner_radius * corner_radius;
+		let discriminant = half_linear * half_linear - direction_length_squared * constant;
+		if discriminant > 0.0 {
+			let root = discriminant.sqrt();
+			start_t = start_t.min((-half_linear - root) / direction_length_squared);
+			end_t = end_t.max((-half_linear + root) / direction_length_squared);
+		}
+	}
+	if !(start_t <= end_t) {
+		return (0, 0);
+	}
+	let mut first_column = (start_t - 0.5).ceil().max(0.0);
+	let mut last_column = (end_t - 0.5).floor().min((region_width - 1) as f64);
+	while first_column <= last_column && measure_round_rect_pixel_distance(mask_shape_list, first_column + 0.5, pixel_y) >= BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE {
+		first_column += 1.0;
+	}
+	while last_column >= first_column && measure_round_rect_pixel_distance(mask_shape_list, last_column + 0.5, pixel_y) >= BACKDROP_BLUR_COVERAGE_EDGE_DISTANCE {
+		last_column -= 1.0;
+	}
+	if first_column > last_column {
+		return (0, 0);
+	}
+	(first_column as i32, last_column as i32 + 1)
+}
+
+//==============================================================================
+/// 묶음 정점 배열의 삼각형이 사각형에 닿는지. (정점은 BATCH_FLOATS_PER_VERTEX 간격, 앞 둘이 화면 화소 자리, 삼각형마다 경계 상자로 본다, 원본 isVertexDataOverlappingRect)
+/// - 경계 상자가 사각형과 변만 맞닿으면 닿지 않는다고 본다. (그 삼각형은 사각형 안의 화소 표본을 덮지 않는다)
+/// - 셋으로 나누어떨어지지 않는 남은 정점은 닿는다고 본다.
+//==============================================================================
+fn is_vertex_data_overlapping_rect(vertex_data: &[f32], vertex_offset: usize, vertex_count: usize, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> bool {
+	let triangle_count = vertex_count / 3;
+	if triangle_count * 3 != vertex_count {
+		return true;
+	}
+	let mut offset = vertex_offset * BATCH_FLOATS_PER_VERTEX;
+	for _ in 0..triangle_count {
+		let first_x = vertex_data[offset];
+		let first_y = vertex_data[offset + 1];
+		let second_x = vertex_data[offset + BATCH_FLOATS_PER_VERTEX];
+		let second_y = vertex_data[offset + BATCH_FLOATS_PER_VERTEX + 1];
+		let third_x = vertex_data[offset + BATCH_FLOATS_PER_VERTEX * 2];
+		let third_y = vertex_data[offset + BATCH_FLOATS_PER_VERTEX * 2 + 1];
+		offset += BATCH_FLOATS_PER_VERTEX * 3;
+		let minimum_x = first_x.min(second_x).min(third_x);
+		let maximum_x = first_x.max(second_x).max(third_x);
+		let minimum_y = first_y.min(second_y).min(third_y);
+		let maximum_y = first_y.max(second_y).max(third_y);
+		if maximum_x > left_x && minimum_x < right_x && maximum_y > top_y && minimum_y < bottom_y {
+			return true;
+		}
+	}
+	false
 }
 
 /// 묶어 그리기 버텍스 셰이더. (정점은 쌓을 때 이미 디바이스 픽셀 좌표로 바꿔 둔다, 원본과 같음)
@@ -171,7 +394,7 @@ void main() {
 	fragmentTintColor = vertexTintColor;
 	fragmentTextureSlot = int(vertexSlot.x + 0.5);
 	fragmentClipRect = clipRectList[int(vertexSlot.y + 0.5)];
-	fragmentParticleAlpha = vertexTintColor.a < 0.0 ? vertexTintColor.r : -1.0;
+	fragmentParticleAlpha = vertexTintColor.a < 0.0 && vertexTintColor.a > -1.5 ? vertexTintColor.r : -1.0;
 }
 ";
 
@@ -179,7 +402,8 @@ void main() {
 /// 묶어 그리기 프래그먼트 셰이더 글 짓기. (기본 셰이더와 같은 셈. 정점 색은 mainColor.rgb * mainColor.a * globalAlpha 와 mainColor.a * globalAlpha, 원본 createBatchFragmentShaderSource 와 같은 글)
 /// - 텍스처는 칸 수만큼의 샘플러 배열에 묶고 칸 번호로 고른다. (GLSL ES 3.00 은 샘플러 배열을 상수로만 짚을 수 있어 칸마다 갈래를 둔다, PixiJS 와 같은 꼴)
 /// - 자르기는 화소 가운데(gl_FragCoord)를 디바이스 픽셀로 옮겨 사각형 [왼쪽, 오른쪽) x [위, 아래) 밖이면 버린다. (스텐실에 사각형을 그려 자른 것과 화소까지 같다)
-/// - 틴트 알파가 음수인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
+/// - 틴트 알파가 -1 인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
+/// - 틴트 알파가 -2 인 정점은 거리장 글자다. 틴트 빨강과 초록 칸에 거리장이 담는 거리를 싣는다. (distance_field_function_source)
 //==============================================================================
 fn create_batch_fragment_shader_source(texture_slot_count: usize) -> String {
 	let mut texture_sample_source = String::new();
@@ -208,13 +432,20 @@ uniform sampler2D mainTextureList[{}];
 uniform float textureLodBias;
 uniform float framebufferHeight;
 out vec4 outputColor;
+{}
 void main() {{
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec2 devicePosition = vec2(gl_FragCoord.x, framebufferHeight - gl_FragCoord.y);
 	if (devicePosition.x < fragmentClipRect.x || devicePosition.y < fragmentClipRect.y || devicePosition.x >= fragmentClipRect.z || devicePosition.y >= fragmentClipRect.w) {{
 		discard;
 	}}
 	vec4 textureColor = vec4(0.0);
-{}	if (fragmentParticleAlpha >= 0.0) {{
+{}	if (fragmentTintColor.a < -1.5) {{
+		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor.rg, horizontalDelta, verticalDelta);
+		return;
+	}}
+	if (fragmentParticleAlpha >= 0.0) {{
 		float finalAlpha = textureColor.a * fragmentColor.a * fragmentParticleAlpha;
 		vec3 finalColor = textureColor.rgb * fragmentColor.rgb * fragmentColor.a * fragmentParticleAlpha;
 		outputColor = vec4(finalColor, finalAlpha);
@@ -224,7 +455,7 @@ void main() {{
 	outputColor = vec4(tintedColor * fragmentColor.rgb, textureColor.a * fragmentColor.a);
 }}
 ",
-		texture_slot_count, texture_sample_source
+		texture_slot_count, distance_field_function_source!(), texture_sample_source
 	)
 }
 
@@ -394,10 +625,17 @@ uniform vec4 tintColor;
 uniform float globalAlpha;
 uniform float textureLodBias;
 out vec4 outputColor;
+", distance_field_function_source!(), "
 ", blend_function_source!(), "
 void main() {
 	vec4 textureColor = texture(mainTexture, fragmentTextureCoordinate, textureLodBias);
+	vec2 horizontalDelta = dFdx(fragmentTextureCoordinate);
+	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
+	if (tintColor.a < -1.5) {
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		tintedColor = textureColor.rgb;
+	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
 	vec3 finalColor = tintedColor * mainColor.rgb * mainColor.a * globalAlpha;
 	outputColor = blendWithBackdrop(vec4(finalColor, finalAlpha));
@@ -462,6 +700,69 @@ const BATCH_RETAINED_FLUSH_CAPACITY: usize = 32;
 /// 라운드 사각형 / 원의 코너 아크 분할 수.
 const CORNER_SEGMENT_COUNT: usize = 8;
 const ROUND_RECT_POSITION_COUNT: usize = 4 * (CORNER_SEGMENT_COUNT + 1);
+
+/// 선형 그러데이션 판의 점 수 한도. (둥근 사각형의 점에 색 멈춤 선 둘로 자를 때 늘어나는 둘을 더한 것, 원본 GRADIENT_POLYGON_CAPACITY)
+const GRADIENT_POLYGON_CAPACITY: usize = ROUND_RECT_POSITION_COUNT + 2;
+/// 선형 그러데이션 판을 한 번에 그리는 정점 수 한도. (차면 그때까지 적은 것을 그리고 이어 적는다, 원본 GRADIENT_VERTEX_CHUNK)
+const GRADIENT_VERTEX_CHUNK: usize = 6 * 256;
+/// 그러데이션 자리가 판 끝과 이만큼 안에서 같으면 그 쪽은 자르지 않는다. (셈의 오차로 너비 0 의 조각을 짓지 않게, 원본 GRADIENT_OFFSET_EPSILON)
+const GRADIENT_OFFSET_EPSILON: f64 = 1e-9;
+
+//==============================================================================
+/// 볼록 다각형을 그러데이션 자리의 한쪽만 남기고 자르기. (Sutherland-Hodgman, 점마다 x, y, 그러데이션 자리, 원본 clipGradientPolygon)
+/// - 자른 변 위의 새 점은 자리를 경계 값 그대로 둔다. (띠 끝의 색이 멈춤 색과 같게)
+///
+/// # 인자
+/// - `source_data`: 자를 다각형. (점마다 x, y, 자리)
+/// - `source_count`: 자를 다각형의 점 수.
+/// - `target_data`: 자른 다각형을 적을 칸. (점이 source_count + 1 개까지 들어가야 한다)
+/// - `bound`: 자르는 자리.
+/// - `is_keeping_above`: true 면 자리가 bound 이상인 쪽, false 면 이하인 쪽을 남긴다.
+///
+/// # 돌려줌
+/// 자른 다각형의 점 수.
+//==============================================================================
+fn clip_gradient_polygon(source_data: &[f64], source_count: usize, target_data: &mut [f64], bound: f64, is_keeping_above: bool) -> usize {
+	let mut target_count = 0;
+	for point_index in 0..source_count {
+		let mut next_index = point_index + 1;
+		if next_index == source_count {
+			next_index = 0;
+		}
+		let current_x = source_data[point_index * 3];
+		let current_y = source_data[point_index * 3 + 1];
+		let current_offset = source_data[point_index * 3 + 2];
+		let next_x = source_data[next_index * 3];
+		let next_y = source_data[next_index * 3 + 1];
+		let next_offset = source_data[next_index * 3 + 2];
+		let is_current_inside = if is_keeping_above {
+			current_offset >= bound
+		}
+		else {
+			current_offset <= bound
+		};
+		let is_next_inside = if is_keeping_above {
+			next_offset >= bound
+		}
+		else {
+			next_offset <= bound
+		};
+		if is_current_inside {
+			target_data[target_count * 3] = current_x;
+			target_data[target_count * 3 + 1] = current_y;
+			target_data[target_count * 3 + 2] = current_offset;
+			target_count += 1;
+		}
+		if is_current_inside != is_next_inside {
+			let ratio = (bound - current_offset) / (next_offset - current_offset);
+			target_data[target_count * 3] = current_x + (next_x - current_x) * ratio;
+			target_data[target_count * 3 + 1] = current_y + (next_y - current_y) * ratio;
+			target_data[target_count * 3 + 2] = bound;
+			target_count += 1;
+		}
+	}
+	target_count
+}
 
 /// 둥근 사각형 꼭짓점의 단위 원 좌표 표. (코너 4 개 x 분할 9 개, 우상 → 우하 → 좌하 → 좌상)
 fn build_round_rect_unit_table() -> [(f64, f64); ROUND_RECT_POSITION_COUNT] {
@@ -880,6 +1181,30 @@ crate::core::reflection::impl_reflect_names!(TextBaseline, [
 ]);
 
 //==============================================================================
+/// 글자를 그리는 방식. (Graphic::set_text_render_mode, Text::set_text_render_mode, UILabel::set_text_render_mode 의 값, 원본 TextRenderMode)
+/// - Bitmap 은 화면 배율로 구운 글자 그림을 그대로 찍는다. 운영체제의 글자 다듬기(힌팅, 번짐)가 든 꼴이라 브라우저 글자와 같다.
+/// - DistanceField 는 글자 윤곽까지의 거리를 구워 두고 셰이더가 화면 화소 기준으로 가장자리를 세운다. (유니티 TextMeshPro 와 같은 방식)
+///   배율, 회전, 소수 자리에 상관없이 가장자리가 화소 하나 폭으로 또렷하고, 크기가 움직이는 글자도 다시 굽는 일이 적다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextRenderMode {
+	/// 물려받기. (글자 컴포넌트의 처음 값, 그리는 때의 Graphic 방식을 따른다. Graphic 에 주면 바꾸지 않는다)
+	#[default]
+	Inherit,
+	/// 구운 글자 그림. (Graphic 의 처음 값)
+	Bitmap,
+	/// 거리장.
+	DistanceField,
+}
+
+// 글자를 그리는 방식의 반사 값. (원본 글)
+crate::core::reflection::impl_reflect_names!(TextRenderMode, [
+	(TextRenderMode::Inherit, "inherit"),
+	(TextRenderMode::Bitmap, "bitmap"),
+	(TextRenderMode::DistanceField, "distanceField"),
+]);
+
+//==============================================================================
 /// 글자 방향. (원본 "inherit" | "ltr" | "rtl" | "auto", Canvas2D direction)
 /// - Inherit 는 Graphic 에서는 왼쪽에서 오른쪽으로 본다. 글자 컴포넌트에서는 그리는 때의 Graphic 방향을 따른다는 뜻이다.
 /// - Auto 는 문자열마다 처음 나오는 방향이 강한 글자로 정한다. (HTML 의 dir="auto", 없으면 왼쪽에서 오른쪽)
@@ -1036,6 +1361,8 @@ struct GraphicState {
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 }
 
 //==============================================================================
@@ -1479,6 +1806,8 @@ pub(crate) struct GeometryCache {
 	global_alpha: f64,
 	blend_mode: BlendMode,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 	is_text_bake_scale_moving: bool,
 	tint_color: Option<Color>,
 	command_list: Vec<GeometryCommand>,
@@ -1490,6 +1819,7 @@ pub(crate) struct GeometryCache {
 	end_text_align: TextAlign,
 	end_text_baseline: TextBaseline,
 	end_text_direction: TextDirection,
+	end_text_render_mode: TextRenderMode,
 }
 
 impl GeometryCache {
@@ -1508,6 +1838,7 @@ impl GeometryCache {
 			global_alpha: 0.0,
 			blend_mode: BlendMode::Normal,
 			text_direction: TextDirection::Ltr,
+			text_render_mode: TextRenderMode::Bitmap,
 			is_text_bake_scale_moving: false,
 			tint_color: None,
 			command_list: Vec::new(),
@@ -1519,6 +1850,7 @@ impl GeometryCache {
 			end_text_align: TextAlign::Left,
 			end_text_baseline: TextBaseline::Alphabetic,
 			end_text_direction: TextDirection::Ltr,
+			end_text_render_mode: TextRenderMode::Bitmap,
 		}
 	}
 
@@ -1734,6 +2066,8 @@ pub struct Graphic {
 	backdrop_target_table: HashMap<OffscreenFormat, OffscreenTarget>,
 	/// 프레임버퍼마다 색 텍스처 형식. (None 은 기본 프레임버퍼, 프레임마다 잊는다)
 	framebuffer_format_table: HashMap<Option<GlFramebuffer>, OffscreenFormat>,
+	/// 창(캔버스)을 RGB8 칸으로 옮길 수 있는지. (처음 떠 올 때 한 번 옮겨 보고 컨텍스트가 사는 동안 기억한다, None 이면 아직)
+	is_canvas_blit_to_rgb8_allowed: Option<bool>,
 	/// 바꿔 끼운 셰이더로 먼저 그려 둘 덧그림 칸. (처음 쓸 때 만든다)
 	layer_target: Option<OffscreenTarget>,
 	/// 열린 투명도 층. (begin_opacity_layer 가 쌓는다)
@@ -1742,6 +2076,22 @@ pub struct Graphic {
 	opacity_layer_target_pool: Vec<OpacityLayerTarget>,
 	/// 셰이더 섞기로 함께 그릴 파티클 쿼드의 영역. (저장소를 다시 쓴다)
 	particle_group_rect_list: Vec<BackdropRect>,
+	/// UI 뒤 흐림을 그리는지. (set_backdrop_blur_enabled, 처음 참)
+	is_backdrop_blur_enabled: bool,
+	/// UI 뒤 흐림의 해상도 배율. (set_backdrop_blur_resolution_scale, 처음 1)
+	backdrop_blur_resolution_scale: f64,
+	/// UI 뒤 흐림 켜기가 품질 항목 BackdropBlurEnabled 를 따르는지. (처음 따름, set_backdrop_blur_enabled 를 부르면 끈다)
+	is_backdrop_blur_enabled_quality_following: bool,
+	/// UI 뒤 흐림 해상도 배율이 품질 항목 BackdropBlurResolutionScale 을 따르는지. (처음 따름, set_backdrop_blur_resolution_scale 을 부르면 끈다)
+	is_backdrop_blur_resolution_scale_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
+	applied_backdrop_blur_quality_change_serial: Option<u64>,
+	/// UI 뒤 흐림 그리개. (GL 자원은 처음 흐릴 때 짓는다)
+	backdrop_blur_renderer: BackdropBlurRenderer,
+	/// 흐림 결과를 묶음에 넣었을 때의 묶음 번호. (batch_generation 과 다르면 그 결과는 이미 그렸다)
+	backdrop_blur_result_generation: i64,
+	/// 그 묶음에 넣은 흐림 결과 칸 번호의 다음 번호.
+	backdrop_blur_result_count: u32,
 	fill_color: Color,
 	stroke_color: Color,
 	white_color: Color,
@@ -1750,6 +2100,8 @@ pub struct Graphic {
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
 	text_direction: TextDirection,
+	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
+	text_render_mode: TextRenderMode,
 	clip_stack: Vec<ClipEntry>,
 	projection_matrix_array: [f32; 9],
 	model_matrix_array: [f32; 9],
@@ -1819,6 +2171,14 @@ pub struct Graphic {
 	is_clip_scissor_enabled: bool,
 	/// 기본 프레임버퍼가 멀티샘플인지. (-1 모름, 0 아님, 1 멀티샘플)
 	framebuffer_sample_state: i32,
+	/// 화면 MSAA 길. (원본 #screenMsaaPath, 엔진이 붙일 때 엔진 설정의 screen_msaa_path 로 정한다, 따로 지은 Graphic 은 Canvas)
+	screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath,
+	/// 엔진 화면 판. (원본 #screenFramebuffer, Engine 길일 때만)
+	screen_framebuffer: Option<crate::core::screenframebuffer::ScreenFramebuffer>,
+	/// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 생성 때 읽음, 멀티샘플이 아니면 0)
+	canvas_sample_count: i32,
+	/// 바라는 화면 표본 수. (원본 #requestedScreenSampleCount, Canvas 길에서는 다음 실행부터 걸린다)
+	requested_screen_sample_count: i32,
 	is_culling_enabled: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 남기는지. (원본 생성 인자 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않는다)
 	is_drawing_buffer_preserved: bool,
@@ -1910,6 +2270,8 @@ impl Graphic {
 		// 기본 셰이더, 버텍스 어레이, 버텍스 버퍼, 흰 텍스처, 고정 렌더 상태.
 		let vertex_data = vec![0.0f32; VERTEX_CAPACITY * FLOATS_PER_VERTEX];
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&gl, &vertex_data)?;
+		// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 멀티샘플이 아니면 0)
+		let canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&*gl, glow::SAMPLES) }.max(0);
 
 		Ok(Graphic {
 			gl,
@@ -1953,10 +2315,19 @@ impl Graphic {
 			particle_blend_shader_program: None,
 			backdrop_target_table: HashMap::new(),
 			framebuffer_format_table: HashMap::new(),
+			is_canvas_blit_to_rgb8_allowed: None,
 			layer_target: None,
 			opacity_layer_stack: Vec::new(),
 			opacity_layer_target_pool: Vec::new(),
 			particle_group_rect_list: Vec::with_capacity(SHADER_BLEND_PARTICLE_GROUP_CAPACITY),
+			is_backdrop_blur_enabled: true,
+			backdrop_blur_resolution_scale: 1.0,
+			is_backdrop_blur_enabled_quality_following: true,
+			is_backdrop_blur_resolution_scale_quality_following: true,
+			applied_backdrop_blur_quality_change_serial: None,
+			backdrop_blur_renderer: BackdropBlurRenderer::new(),
+			backdrop_blur_result_generation: -1,
+			backdrop_blur_result_count: 0,
 			fill_color: Color::black(),
 			stroke_color: Color::black(),
 			white_color: Color::white(),
@@ -1965,6 +2336,7 @@ impl Graphic {
 			text_align: TextAlign::Start,
 			text_baseline: TextBaseline::Alphabetic,
 			text_direction: TextDirection::Inherit,
+			text_render_mode: TextRenderMode::Bitmap,
 			clip_stack: Vec::new(),
 			projection_matrix_array: [0.0; 9],
 			model_matrix_array: [0.0; 9],
@@ -2011,6 +2383,10 @@ impl Graphic {
 			stencil_clip_depth: 0,
 			is_clip_scissor_enabled: false,
 			framebuffer_sample_state: -1,
+			screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath::Canvas,
+			screen_framebuffer: None,
+			canvas_sample_count,
+			requested_screen_sample_count: canvas_sample_count,
 			is_culling_enabled: true,
 			is_drawing_buffer_preserved: preserve_drawing_buffer,
 			color_space,
@@ -2154,6 +2530,7 @@ impl Graphic {
 		self.state_stack_depth = 0;
 		self.is_uploaded_uniform_known = false;
 		self.framebuffer_format_table.clear();
+		self.backdrop_blur_renderer.begin_frame(GlContext::from_context(&self.gl));
 		self.transform_matrix.set_identity();
 		self.global_alpha = 1.0;
 		self.image_tint_color = None;
@@ -2162,8 +2539,9 @@ impl Graphic {
 		self.batch_clip_rect_count = 1;
 		self.apply_blend_mode(BlendMode::Normal);
 
-		// 기본 프레임버퍼가 멀티샘플인지 처음 한 번 읽어 둔다. (프레임 첫머리는 기본 프레임버퍼를 칠한다)
-		if self.framebuffer_sample_state < 0 {
+		// 기본 프레임버퍼가 멀티샘플인지 처음 한 번 읽어 둔다. (프레임 첫머리는 기본 프레임버퍼를 칠한다, 엔진 화면 판을 묶은 동안은 읽지 않고 판의 표본 수를 따른다)
+		let is_screen_framebuffer_bound = self.screen_framebuffer.as_ref().map(|screen_framebuffer| screen_framebuffer.has_framebuffer()).unwrap_or(false);
+		if self.framebuffer_sample_state < 0 && !is_screen_framebuffer_bound {
 			if let Some(is_multisampled) = read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)) {
 				self.framebuffer_sample_state = if is_multisampled {
 					1
@@ -2380,25 +2758,6 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 그래픽을 쓰는 바깥 패스 돌리기. (run_external_pass 와 같은 앞뒤 일을 하고, 패스가 GL 컨텍스트 대신 이 Graphic 을 받는다. ScreenEffect 처럼 Graphic 을 받는 패스가 쓴다)
-	///
-	/// # 인자
-	/// - `is_depth_cleared`: 패스 앞에서 깊이를 비울지.
-	/// - `pass`: 돌릴 패스. (Graphic 을 받는다)
-	//==============================================================================
-	pub(crate) fn run_external_graphic_pass<R>(&mut self, is_depth_cleared: bool, pass: impl FnOnce(&mut Graphic) -> R) -> R {
-		self.break_geometry_record();
-		self.flush_batch();
-		if is_depth_cleared {
-			self.clear_depth_buffer();
-		}
-		let shader_clip_count = self.write_shader_clips_to_stencil(true);
-		self.release_color_mask();
-		let guard = ExternalPassGuard { graphic: self, shader_clip_count };
-		pass(&mut *guard.graphic)
-	}
-
-	//==============================================================================
 	/// 이미지 스무딩 활성화 여부 설정.
 	/// - 도트(픽셀) 스프라이트 게임은 false 로 설정해 선명하게 렌더링.
 	///
@@ -2546,6 +2905,7 @@ impl Graphic {
 			state_snapshot.text_align = self.text_align;
 			state_snapshot.text_baseline = self.text_baseline;
 			state_snapshot.text_direction = self.text_direction;
+			state_snapshot.text_render_mode = self.text_render_mode;
 		}
 		else {
 			self.state_stack.push(GraphicState {
@@ -2559,6 +2919,7 @@ impl Graphic {
 				text_align: self.text_align,
 				text_baseline: self.text_baseline,
 				text_direction: self.text_direction,
+				text_render_mode: self.text_render_mode,
 			});
 		}
 		self.state_stack_depth += 1;
@@ -2583,6 +2944,7 @@ impl Graphic {
 		self.text_align = state_snapshot.text_align;
 		self.text_baseline = state_snapshot.text_baseline;
 		self.text_direction = state_snapshot.text_direction;
+		self.text_render_mode = state_snapshot.text_render_mode;
 		let blend_mode = state_snapshot.blend_mode;
 		if self.blend_mode != blend_mode {
 			self.set_blend_mode(blend_mode);
@@ -3176,16 +3538,18 @@ impl Graphic {
 				DEFAULT_FRAMEBUFFER_COLOR_BUFFER
 			}
 		};
+		// 엔진 화면 판이 묶였으면 GlContext 가 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임으로 읽는다.
+		let gl = GlContext::from_context(&self.gl);
 		unsafe {
-			let component_type = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
+			let component_type = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
 			if component_type == glow::FLOAT {
-				let red_size = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
+				let red_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
 				if red_size > 16 {
 					return OffscreenFormat::Rgba32Float;
 				}
 				return OffscreenFormat::Rgba16Float;
 			}
-			let alpha_size = self.gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
+			let alpha_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
 			if alpha_size > 0 {
 				OffscreenFormat::Rgba8
 			}
@@ -3204,7 +3568,24 @@ impl Graphic {
 				*offscreen_format
 			}
 			None => {
-				let offscreen_format = self.read_framebuffer_format(framebuffer);
+				let mut offscreen_format = self.read_framebuffer_format(framebuffer);
+				// 알파 없는 창(캔버스)이라도 RGB8 칸으로 옮기기를 막는 기기가 있어 처음 한 번 옮겨 보고 막히면 RGBA8 로 떠 온다. (원본과 같음)
+				// 형식 표는 프레임마다 잊지만 이 답은 창이 바뀌지 않으니 기억한다. (get_error 는 GPU 를 기다린다) 엔진 화면 판과 렌더 타겟은 형식이 같은 칸이라 늘 된다.
+				if offscreen_format == OffscreenFormat::Rgb8 && framebuffer.is_none() && crate::core::glstatecache::read_screen_framebuffer(&self.gl).is_none() {
+					let is_allowed = match self.is_canvas_blit_to_rgb8_allowed {
+						Some(is_allowed) => {
+							is_allowed
+						}
+						None => {
+							let is_allowed = self.is_blit_to_format_allowed(framebuffer, offscreen_format)?;
+							self.is_canvas_blit_to_rgb8_allowed = Some(is_allowed);
+							is_allowed
+						}
+					};
+					if !is_allowed {
+						offscreen_format = OffscreenFormat::Rgba8;
+					}
+				}
 				self.framebuffer_format_table.insert(framebuffer, offscreen_format);
 				offscreen_format
 			}
@@ -3220,6 +3601,33 @@ impl Graphic {
 		let backdrop_target = self.create_offscreen_target(framebuffer, offscreen_format, viewport_width, viewport_height)?;
 		self.backdrop_target_table.insert(offscreen_format, backdrop_target);
 		Ok(backdrop_target)
+	}
+
+	//==============================================================================
+	/// 프레임버퍼를 그 형식의 칸으로 blit_framebuffer 할 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 컨텍스트마다 처음 한 번)
+	/// - 알파 없는 멀티샘플 기본 프레임버퍼(웹 alpha: false, antialias)를 RGB8 칸으로 푸는 옮기기를 맥 인텔 GPU 의 ANGLE Metal(크롬 159, UHD Graphics 630)이
+	///   INVALID_OPERATION 으로 막는다. (RGBA8 칸은 된다) 막히면 칸이 비어 뒤 흐림이 검은 판을 흐렸다.
+	//==============================================================================
+	fn is_blit_to_format_allowed(&self, framebuffer: Option<GlFramebuffer>, offscreen_format: OffscreenFormat) -> Result<bool, String> {
+		unsafe {
+			for _ in 0..8 {
+				// 앞서 쌓인 오류를 비운다.
+				if self.gl.get_error() == glow::NO_ERROR {
+					break;
+				}
+			}
+		}
+		let probe_target = self.create_offscreen_target(framebuffer, offscreen_format, 1, 1)?;
+		let is_allowed = unsafe {
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, framebuffer);
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::DRAW_FRAMEBUFFER, Some(probe_target.framebuffer));
+			self.gl.blit_framebuffer(0, 0, 1, 1, 0, 0, 1, 1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			let is_allowed = self.gl.get_error() == glow::NO_ERROR;
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+			is_allowed
+		};
+		self.destroy_offscreen_target(probe_target);
+		Ok(is_allowed)
 	}
 
 	//==============================================================================
@@ -3853,7 +4261,7 @@ impl Graphic {
 
 		let matrix = self.transform_matrix;
 		let mut is_state_same = is_input_same && geometry_cache.is_valid && geometry_cache.generation == self.geometry_cache_generation;
-		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
+		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.text_render_mode == self.text_render_mode && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
 		is_state_same = is_state_same && geometry_cache.matrix.a == matrix.a && geometry_cache.matrix.b == matrix.b && geometry_cache.matrix.c == matrix.c && geometry_cache.matrix.d == matrix.d;
 		if is_state_same {
 			is_state_same = match (geometry_cache.tint_color, self.image_tint_color) {
@@ -3911,6 +4319,7 @@ impl Graphic {
 		geometry_cache.global_alpha = self.global_alpha;
 		geometry_cache.blend_mode = self.blend_mode;
 		geometry_cache.text_direction = self.text_direction;
+		geometry_cache.text_render_mode = self.text_render_mode;
 		geometry_cache.is_text_bake_scale_moving = self.is_text_bake_scale_moving;
 		geometry_cache.tint_color = self.image_tint_color;
 		self.geometry_rebuild_count += 1;
@@ -3943,6 +4352,7 @@ impl Graphic {
 		geometry_cache.end_text_align = self.text_align;
 		geometry_cache.end_text_baseline = self.text_baseline;
 		geometry_cache.end_text_direction = self.text_direction;
+		geometry_cache.end_text_render_mode = self.text_render_mode;
 		geometry_cache.is_valid = true;
 		geometry_cache
 	}
@@ -3961,6 +4371,7 @@ impl Graphic {
 		self.text_align = geometry_cache.end_text_align;
 		self.text_baseline = geometry_cache.end_text_baseline;
 		self.text_direction = geometry_cache.end_text_direction;
+		self.text_render_mode = geometry_cache.end_text_render_mode;
 	}
 
 	//==============================================================================
@@ -4840,6 +5251,10 @@ impl Graphic {
 		self.last_frame_geometry_cache_hit_count = self.geometry_cache_hit_count;
 		self.last_frame_geometry_rebuild_count = self.geometry_rebuild_count;
 		self.last_frame_retained_batch_count = self.retained_batch_count;
+		// 프레임 프로파일러의 2D 그리기 수. (지난 프레임 값, 꺼져 있으면 깃발 하나만 본다)
+		if crate::core::frameprofiler::is_active() {
+			crate::core::frameprofiler::record_two_dimensional_draw_counts(self.last_frame_draw_call_count, self.get_last_frame_triangle_count());
+		}
 		self.geometry_cache_hit_count = 0;
 		self.geometry_rebuild_count = 0;
 		self.retained_batch_count = 0;
@@ -5547,6 +5962,212 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 선형 그러데이션으로 라운드 사각형 출력. (CSS linear-gradient, Canvas2D createLinearGradient 와 같은 색, 원본 drawRoundRectWithLinearGradient)
+	/// - 그러데이션 선은 사각형 가운데를 지나 각도 쪽으로 놓이고, 길이는 네 귀퉁이가 자리 0 과 1 에 닿는 길이다. (CSS 와 같다)
+	/// - 판(draw_round_rect 와 같은 점의 볼록 다각형)을 색 멈춤 자리의 선으로 잘라 띠마다 첫 점 기준 팬으로 나누고, 꼭짓점에 그 자리의 색을 싣는다.
+	///   띠 안에서 색은 자리의 일차 함수라 꼭짓점 색 보간이 화소마다 셈한 색과 같다. (멈춤 사이를 더 나누지 않는다, 멈춤이 0 과 1 의 둘이면 자르지 않는다)
+	/// - 정점 색 쿼드(draw_colored_quads)로 그려 묶음에 이어 쌓인다. 채우기 색은 쓰지도 바꾸지도 않는다.
+	/// - 각도의 사인, 코사인은 원본이 도는 크롬의 Math.sin, cos 와 같은 비트를 내는 셈을 쓴다. (정점이 원본과 같은 f32 가 된다)
+	///
+	/// # 인자
+	/// - `rect`: 칠할 사각형. (픽셀)
+	/// - `round_size`: 모서리 반지름. (0 이하면 각진 사각형, 짧은 변의 반을 넘으면 반으로 자른다)
+	/// - `linear_gradient`: 칠할 그러데이션. (색 멈춤이 없거나 그러데이션 선의 길이가 0 이면 그리지 않는다)
+	///
+	/// # 예제
+	/// 위에서 아래로 두 색인 둥근 판
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, LinearGradient, Rect};
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	let linear_gradient = LinearGradient::create("#3366ff", "#99ccff", 180.0);
+	/// 	graphic.draw_round_rect_with_linear_gradient(Rect::create(220.0, 120.0, 200.0, 120.0), 16.0, &linear_gradient);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_round_rect_with_linear_gradient(&mut self, rect: Rect, round_size: f64, linear_gradient: &LinearGradient) {
+		let color_stop_count = linear_gradient.get_color_stop_count();
+		if color_stop_count == 0 {
+			return;
+		}
+
+		// 그러데이션 선의 쪽. (CSS 각도, 직각은 셈의 오차 없는 값)
+		let width = rect.size.x;
+		let height = rect.size.y;
+		let angle = linear_gradient.get_angle();
+		let normalized_angle = ((angle % 360.0) + 360.0) % 360.0;
+		let mut direction_x = 0.0;
+		let mut direction_y = 0.0;
+		if normalized_angle == 0.0 {
+			direction_y = -1.0;
+		}
+		else if normalized_angle == 90.0 {
+			direction_x = 1.0;
+		}
+		else if normalized_angle == 180.0 {
+			direction_y = 1.0;
+		}
+		else if normalized_angle == 270.0 {
+			direction_x = -1.0;
+		}
+		else {
+			let radian = normalized_angle * math::PI / 180.0;
+			direction_x = crate::base::trigonometry::sin(radian);
+			direction_y = -crate::base::trigonometry::cos(radian);
+		}
+		let gradient_length = (width * direction_x).abs() + (height * direction_y).abs();
+		if !(gradient_length > 0.0) {
+			return;
+		}
+		let center_x = rect.position.x + width * 0.5;
+		let center_y = rect.position.y + height * 0.5;
+
+		// 판의 점과 점마다의 그러데이션 자리. (둥근 사각형은 draw_round_rect 와 같은 점, 아니면 네 귀퉁이)
+		let mut source_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+		let mut source_count = 0;
+		if round_size > 0.0 {
+			let positions = self.build_round_rect_positions(rect, round_size);
+			for (position_index, position) in positions.iter().enumerate() {
+				source_data[position_index * 3] = position.x;
+				source_data[position_index * 3 + 1] = position.y;
+			}
+			source_count = ROUND_RECT_POSITION_COUNT;
+		}
+		else {
+			let left_x = rect.position.x;
+			let top_y = rect.position.y;
+			let right_x = left_x + width;
+			let bottom_y = top_y + height;
+			let corner_list = [(left_x, top_y), (right_x, top_y), (right_x, bottom_y), (left_x, bottom_y)];
+			for (corner_x, corner_y) in corner_list {
+				source_data[source_count * 3] = corner_x;
+				source_data[source_count * 3 + 1] = corner_y;
+				source_count += 1;
+			}
+		}
+		let mut minimum_offset = f64::INFINITY;
+		let mut maximum_offset = f64::NEG_INFINITY;
+		for point_index in 0..source_count {
+			let point_x = source_data[point_index * 3];
+			let point_y = source_data[point_index * 3 + 1];
+			let offset = ((point_x - center_x) * direction_x + (point_y - center_y) * direction_y) / gradient_length + 0.5;
+			source_data[point_index * 3 + 2] = offset;
+			minimum_offset = minimum_offset.min(offset);
+			maximum_offset = maximum_offset.max(offset);
+		}
+
+		// 띠마다 판을 잘라 팬으로 적는다. (첫 띠는 첫 멈춤 앞, 끝 띠는 끝 멈춤 뒤라 한 색, 그 사이 띠는 두 멈춤 사이를 곧게 섞는다)
+		let white_texture = self.get_white_texture();
+		self.get_particle_vertex_data(GRADIENT_VERTEX_CHUNK * PARTICLE_FLOATS_PER_VERTEX);
+		let mut vertex_count = 0;
+		for band_index in 0..=color_stop_count {
+			let is_first_band = band_index == 0;
+			let is_last_band = band_index == color_stop_count;
+			let lower_offset = if is_first_band {
+				f64::NEG_INFINITY
+			}
+			else {
+				linear_gradient.get_color_stop_offset(band_index - 1)
+			};
+			let upper_offset = if is_last_band {
+				f64::INFINITY
+			}
+			else {
+				linear_gradient.get_color_stop_offset(band_index)
+			};
+			// 판과 겹치지 않거나 너비가 없는 띠는 건너뛴다.
+			if upper_offset <= lower_offset || upper_offset <= minimum_offset + GRADIENT_OFFSET_EPSILON || lower_offset >= maximum_offset - GRADIENT_OFFSET_EPSILON {
+				continue;
+			}
+			let mut band_data = source_data;
+			let mut band_count = source_count;
+			if lower_offset > minimum_offset + GRADIENT_OFFSET_EPSILON {
+				let mut lower_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+				band_count = clip_gradient_polygon(&band_data, band_count, &mut lower_data, lower_offset, true);
+				band_data = lower_data;
+			}
+			if upper_offset < maximum_offset - GRADIENT_OFFSET_EPSILON {
+				let mut upper_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
+				band_count = clip_gradient_polygon(&band_data, band_count, &mut upper_data, upper_offset, false);
+				band_data = upper_data;
+			}
+			if band_count < 3 {
+				continue;
+			}
+
+			// 띠 양 끝의 색.
+			let lower_color = linear_gradient.get_color_stop_color(if is_first_band {
+				0
+			}
+			else {
+				band_index - 1
+			});
+			let upper_color = linear_gradient.get_color_stop_color(if is_last_band {
+				color_stop_count - 1
+			}
+			else {
+				band_index
+			});
+			let is_single_color = is_first_band || is_last_band;
+			let band_length = upper_offset - lower_offset;
+
+			// 정점 칸이 모자라면 적은 것을 먼저 그린다. (넓이 0 의 삼각형 하나를 붙일 자리를 남긴다)
+			let band_vertex_count = (band_count - 2) * 3;
+			if vertex_count + band_vertex_count + 3 > GRADIENT_VERTEX_CHUNK {
+				self.draw_gradient_vertices(vertex_count, white_texture);
+				vertex_count = 0;
+			}
+			for triangle_index in 1..band_count - 1 {
+				for corner_index in 0..3 {
+					let mut point_index = 0;
+					if corner_index > 0 {
+						point_index = triangle_index + corner_index - 1;
+					}
+					let mut ratio = 0.0;
+					if !is_single_color {
+						ratio = (band_data[point_index * 3 + 2] - lower_offset) / band_length;
+						ratio = ratio.max(0.0).min(1.0);
+					}
+					let target_offset = vertex_count * PARTICLE_FLOATS_PER_VERTEX;
+					let vertex_values: [f32; PARTICLE_FLOATS_PER_VERTEX] = [
+						band_data[point_index * 3] as f32,
+						band_data[point_index * 3 + 1] as f32,
+						0.5,
+						0.5,
+						(lower_color.red * (1.0 - ratio) + upper_color.red * ratio) as f32,
+						(lower_color.green * (1.0 - ratio) + upper_color.green * ratio) as f32,
+						(lower_color.blue * (1.0 - ratio) + upper_color.blue * ratio) as f32,
+						(lower_color.alpha * (1.0 - ratio) + upper_color.alpha * ratio) as f32,
+					];
+					self.particle_vertex_data[target_offset..target_offset + PARTICLE_FLOATS_PER_VERTEX].copy_from_slice(&vertex_values);
+					vertex_count += 1;
+				}
+			}
+		}
+		self.draw_gradient_vertices(vertex_count, white_texture);
+	}
+
+	//==============================================================================
+	/// 적어 둔 그러데이션 정점 그리기. (정점 수를 쿼드 단위인 6 의 배수로 채워 draw_colored_quads 로 넘긴다, 원본 drawGradientVertices)
+	/// - 삼각형 하나가 남으면 마지막 점을 세 번 적은 넓이 0 의 삼각형을 붙인다. (셰이더 섞기 모드는 6 개씩 묶어 아래를 떠 온다)
+	//==============================================================================
+	fn draw_gradient_vertices(&mut self, vertex_count: usize, white_texture: GlTexture) {
+		if vertex_count == 0 {
+			return;
+		}
+		let mut padded_vertex_count = vertex_count;
+		if padded_vertex_count % 6 != 0 {
+			let last_offset = (vertex_count - 1) * PARTICLE_FLOATS_PER_VERTEX;
+			for _ in 0..3 {
+				let target_offset = padded_vertex_count * PARTICLE_FLOATS_PER_VERTEX;
+				self.particle_vertex_data.copy_within(last_offset..last_offset + PARTICLE_FLOATS_PER_VERTEX, target_offset);
+				padded_vertex_count += 1;
+			}
+		}
+		self.draw_colored_quads(padded_vertex_count, white_texture);
+	}
+
+	//==============================================================================
 	/// 라운드 사각형 외곽선 출력.
 	/// - set_stroke_color()
 	///
@@ -5579,6 +6200,528 @@ impl Graphic {
 			positions.push(Vector2::create(position_x, position_y));
 		}
 		positions
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 켜기 설정. (원본 setBackdropBlurEnabled, 품질 설정, 끄면 draw_backdrop_blur 가 그리지 않고 BackdropBlur 는 대신 칠할 색을 칠한다)
+	///
+	/// # 인자
+	/// - `is_backdrop_blur_enabled`: 그리면 참. (처음 참, 언리얼 Slate.ForceBackgroundBlurLowQualityOverride 의 반대)
+	//==============================================================================
+	pub fn set_backdrop_blur_enabled(&mut self, is_backdrop_blur_enabled: bool) {
+		self.is_backdrop_blur_enabled_quality_following = false;
+		self.is_backdrop_blur_enabled = is_backdrop_blur_enabled;
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 켜기 반환. (원본 isBackdropBlurEnabled)
+	///
+	/// # 돌려줌
+	/// 그리면 참.
+	//==============================================================================
+	pub fn is_backdrop_blur_enabled(&self) -> bool {
+		self.is_backdrop_blur_enabled
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 해상도 배율 설정. (원본 setBackdropBlurResolutionScale, 품질 설정, 흐림을 셈할 칸을 화면 화소의 이 배율로 시작한다)
+	/// - 큰 시그마는 배율과 관계없이 한 패스의 시그마가 4 텍셀 안에 들 때까지 반씩 줄인다. 배율은 작은 시그마까지 줄여 값을 아낄 때 쓴다. (1 보다 작으면 크롬과 화소가 달라진다)
+	///
+	/// # 인자
+	/// - `resolution_scale`: 해상도 배율. (1 / 16 ~ 1 로 자른다, 유한한 수가 아니거나 0 이하면 무시한다, 처음 1)
+	//==============================================================================
+	pub fn set_backdrop_blur_resolution_scale(&mut self, resolution_scale: f64) {
+		if !resolution_scale.is_finite() || resolution_scale <= 0.0 {
+			return;
+		}
+		self.is_backdrop_blur_resolution_scale_quality_following = false;
+		self.backdrop_blur_resolution_scale = resolution_scale.max(1.0 / 16.0).min(1.0);
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 그래픽이 따르는 항목은 BackdropBlurEnabled 와 BackdropBlurResolutionScale 둘이다. 다른 항목은 무시한다.
+	/// - set_backdrop_blur_enabled, set_backdrop_blur_resolution_scale 을 부르면 그 항목은 따르지 않고 준 값을 쓴다.
+	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::BackdropBlurEnabled, QualityItem::BackdropBlurResolutionScale)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// UI 뒤 흐림 켜기를 게임이 정했다가 다시 품질 단계에 맡기기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let mut graphic = engine.get_graphic_mut();
+	/// if let Some(graphic) = graphic.as_mut() {
+	/// 	graphic.set_backdrop_blur_enabled(false);
+	/// 	assert!(!graphic.is_quality_following(QualityItem::BackdropBlurEnabled));
+	/// 	graphic.set_quality_following(QualityItem::BackdropBlurEnabled, true);
+	/// 	assert!(graphic.is_quality_following(QualityItem::BackdropBlurEnabled));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: crate::core::qualitysettings::QualityItem, is_following: bool) {
+		match item {
+			crate::core::qualitysettings::QualityItem::BackdropBlurEnabled => {
+				self.is_backdrop_blur_enabled_quality_following = is_following;
+			}
+			crate::core::qualitysettings::QualityItem::BackdropBlurResolutionScale => {
+				self.is_backdrop_blur_resolution_scale_quality_following = is_following;
+			}
+			_ => {
+				return;
+			}
+		}
+		if is_following {
+			self.applied_backdrop_blur_quality_change_serial = None;
+		}
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (그래픽이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: crate::core::qualitysettings::QualityItem) -> bool {
+		match item {
+			crate::core::qualitysettings::QualityItem::BackdropBlurEnabled => {
+				self.is_backdrop_blur_enabled_quality_following
+			}
+			crate::core::qualitysettings::QualityItem::BackdropBlurResolutionScale => {
+				self.is_backdrop_blur_resolution_scale_quality_following
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 엔진이 프레임 머리에 부른다, 바뀜 차례 번호가 달라졌을 때만 따르는 항목을 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self, quality_settings: &crate::core::qualitysettings::QualitySettings) {
+		let change_serial = quality_settings.get_change_serial();
+		if self.applied_backdrop_blur_quality_change_serial == Some(change_serial) {
+			return;
+		}
+		self.applied_backdrop_blur_quality_change_serial = Some(change_serial);
+		let quality_values = quality_settings.read_values();
+		if self.is_backdrop_blur_enabled_quality_following {
+			self.is_backdrop_blur_enabled = quality_values.backdrop_blur_enabled;
+		}
+		if self.is_backdrop_blur_resolution_scale_quality_following {
+			self.backdrop_blur_resolution_scale = quality_values.backdrop_blur_resolution_scale;
+		}
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 해상도 배율 반환. (원본 getBackdropBlurResolutionScale)
+	///
+	/// # 돌려줌
+	/// 해상도 배율.
+	//==============================================================================
+	pub fn get_backdrop_blur_resolution_scale(&self) -> f64 {
+		self.backdrop_blur_resolution_scale
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 그리기. (원본 drawBackdropBlur, 사각형 아래의 지금 화면을 흐려 그 꼴로 깐다, CSS backdrop-filter: blur(), 언리얼 UMG Background Blur)
+	/// - 사각형의 화면 경계 상자(화소 경계로 넓히고 화면으로 자른 것)를 지금 프레임버퍼에서 떠 오고, 그 밖은 경계에서 거울로 비춰 흐린다. (크롬과 같다)
+	///   흐린 그림은 지금 변환, 전역 투명도, 섞기 모드, 자르기를 지켜 깐다. 각진 판은 사각형 두 삼각형으로 깐다.
+	///   둥근 판은 흐린 칸에 둥근 네모의 해석적 덮임(화소 가운데에서 잰 부호 거리, 가장자리 1.5 화소에 걸쳐 부드럽게)을 곱한 영역 칸을 깐다.
+	///   (삼각형과 멀티샘플로 내는 가장자리는 GPU 와 드라이버마다 표본 자리가 달라 두 엔진과 크롬이 어긋난다, 해석적 덮임은 같은 셈이면 같은 값이다)
+	///   깔 때는 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 덮는다. (영역 줄마다 그 구간을 CPU 에서 같은 셈으로 찾고, 구간이 같은 줄은 하나로 잇는다)
+	///   덮임 0 인 화소(둥근 꼴 밖의 영역 귀퉁이)는 그림이 덮은 자리가 아니라서 섞기 모드 다섯(SourceIn 같은, 덮은 자리만 바꾼다)에서도 그대로다.
+	///   그 다섯 모드는 덮임을 원본 알파로 곱해서는 가장자리가 바탕을 지우므로, 떠 온 바탕과 그 모드로 섞은 값을 덮임 비율로 바탕과 이은 칸을 Copy 섞기로 깐다.
+	///   (엔진 둥근 네모의 멀티샘플 가장자리, 스키아와 같은 뜻, 다른 모드는 덮임을 원본 알파로 곱한 것이 그와 같다)
+	/// - 앞서 그린 것을 흐리고, 깐 그림은 묶음에 이어 쌓인다. 투명도 층(begin_opacity_layer) 안이면 그 층에 그린 것만 흐린다. (CSS 의 Backdrop Root 와 같다)
+	///   묶어 둔 것은 영역에 닿을 때만 먼저 그린다. 닿지 않으면 남겨 두어, 겹치지 않는 판 여럿의 흐림 패스가 화면 그리기를 사이사이 끊지 않는다.
+	/// - 시그마는 지금 변환의 축 배율을 곱해 화소로 바꾼다. (돌린 사각형은 경계 상자를 화면 축으로 흐린다)
+	/// - 셈과 값: 축마다 배율(4 / 시그마 와 해상도 배율 가운데 작은 것)까지 가운데를 기준으로 반씩 줄여 가로, 세로 가우스로 흐린다. (크롬 스키아와 같은 단계)
+	///   떠 오기 한 번, 줄이기 패스(두 단계를 한 패스로 몬다, 시그마 4 이하는 0, 12 는 1, 40 은 2), 가우스 둘, 그리기 하나다. GPU 범위 이름은 backdropBlur 다. (프레임 프로파일러)
+	///   둥근 판은 줄이지 않으면 마지막 가우스가 덮임을 곱하고, 줄였으면 영역 크기로 늘려 읽으며 덮임을 곱하는 가리기 패스 하나가 더 든다.
+	///   섞기 모드 다섯의 둥근 판은 가리기 대신 바탕 섞기 패스 하나가 들고, 그 앞뒤로 묶음을 한 번씩 그린다.
+	///
+	/// # 인자
+	/// - `rect`: 깔 사각형. (지금 변환 좌표)
+	/// - `round_size`: 모서리 반지름. (0 이하면 각진 사각형, 짧은 변의 반을 넘으면 반으로 자른다)
+	/// - `sigma`: 흐림 시그마. (지금 변환 좌표, CSS blur() 의 길이와 같은 뜻, 화소로 바꿔 0.03 이하면 그리지 않는다)
+	///
+	/// # 돌려줌
+	/// 흐린 화면을 깔았으면 참. (꺼졌거나, 화면 밖이거나, 흐림이 없거나, 크기가 없거나, 셰이더나 칸을 짓지 못하면 거짓)
+	///
+	/// # 예제
+	/// 그림 위에 흐린 둥근 판 깔기
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, Rect, Vector2};
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	graphic.set_fill_color("#3366ff");
+	/// 	graphic.draw_circle(Vector2::create(320.0, 180.0), 120.0);
+	/// 	graphic.draw_backdrop_blur(Rect::create(200.0, 120.0, 240.0, 120.0), 16.0, 12.0);
+	/// 	graphic.set_fill_color("rgba(255, 255, 255, 0.3)");
+	/// 	graphic.draw_round_rect(Rect::create(200.0, 120.0, 240.0, 120.0), 16.0);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_backdrop_blur(&mut self, rect: Rect, round_size: f64, sigma: f64) -> bool {
+		if !self.is_backdrop_blur_enabled || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
+			return false;
+		}
+		let transform_matrix = self.transform_matrix;
+		let sigma_x = sigma * transform_matrix.a.hypot(transform_matrix.b);
+		let sigma_y = sigma * transform_matrix.c.hypot(transform_matrix.d);
+		if sigma_x <= BACKDROP_BLUR_IDENTITY_SIGMA && sigma_y <= BACKDROP_BLUR_IDENTITY_SIGMA {
+			return false;
+		}
+
+		let left_x = rect.position.x;
+		let top_y = rect.position.y;
+		let right_x = left_x + rect.size.x;
+		let bottom_y = top_y + rect.size.y;
+		let mut minimum_x = f64::INFINITY;
+		let mut minimum_y = f64::INFINITY;
+		let mut maximum_x = f64::NEG_INFINITY;
+		let mut maximum_y = f64::NEG_INFINITY;
+		for corner_index in 0..4 {
+			let corner_x = if corner_index == 0 || corner_index == 3 { left_x } else { right_x };
+			let corner_y = if corner_index < 2 { top_y } else { bottom_y };
+			let device_x = transform_matrix.a * corner_x + transform_matrix.c * corner_y + transform_matrix.e;
+			let device_y = transform_matrix.b * corner_x + transform_matrix.d * corner_y + transform_matrix.f;
+			minimum_x = minimum_x.min(device_x);
+			minimum_y = minimum_y.min(device_y);
+			maximum_x = maximum_x.max(device_x);
+			maximum_y = maximum_y.max(device_y);
+		}
+		let viewport_width = self.applied_viewport_width;
+		let viewport_height = self.applied_viewport_height;
+		let region_left_x = minimum_x.floor().max(0.0);
+		let region_top_y = minimum_y.floor().max(0.0);
+		let region_right_x = maximum_x.ceil().min(viewport_width as f64);
+		let region_bottom_y = maximum_y.ceil().min(viewport_height as f64);
+		if !(region_right_x > region_left_x && region_bottom_y > region_top_y) {
+			return false;
+		}
+		let backdrop_rect = BackdropRect {
+			x: region_left_x as i32,
+			y: viewport_height - region_bottom_y as i32,
+			width: (region_right_x - region_left_x) as i32,
+			height: (region_bottom_y - region_top_y) as i32,
+		};
+
+		// 둥근 판은 화면 화소에서 그리는 좌표로 되돌리는 역행렬이 있어야 덮임을 잰다. (넓이 없는 변환이면 그리지 않는다)
+		let determinant = transform_matrix.a * transform_matrix.d - transform_matrix.b * transform_matrix.c;
+		let is_round_masked = round_size > 0.0;
+		if is_round_masked && !(determinant.abs() > 0.0 && determinant.is_finite()) {
+			return false;
+		}
+		let inverse_a = transform_matrix.d / determinant;
+		let inverse_b = -transform_matrix.b / determinant;
+		let inverse_c = -transform_matrix.c / determinant;
+		let inverse_d = transform_matrix.a / determinant;
+		let mut mask_shape_list = [0.0f64; 11];
+		if is_round_masked {
+			// 영역 텍셀 p(아래 줄이 0)의 화면 자리는 (영역 왼쪽 + p.x, 영역 아래 - p.y), 그리는 좌표는 역행렬로 되돌린 것이다.
+			let offset_x = region_left_x - transform_matrix.e;
+			let offset_y = region_bottom_y - transform_matrix.f;
+			let half_width = (right_x - left_x) / 2.0;
+			let half_height = (bottom_y - top_y) / 2.0;
+			mask_shape_list = [
+				inverse_a,
+				-inverse_c,
+				inverse_b,
+				-inverse_d,
+				inverse_a * offset_x + inverse_c * offset_y,
+				inverse_b * offset_x + inverse_d * offset_y,
+				left_x + half_width,
+				top_y + half_height,
+				half_width,
+				half_height,
+				round_size.min(half_width).min(half_height),
+			];
+		}
+		let mask_value_list = mask_shape_list.map(|value| value as f32);
+
+		// 떠 와서 흐린다. (묶어 둔 것이 영역에 닿으면 먼저 그리고, 닿지 않으면 남겨 둔다)
+		self.break_geometry_record();
+		let result_slot = self.prepare_backdrop_blur_batch(region_left_x as f32, region_top_y as f32, region_right_x as f32, region_bottom_y as f32);
+		self.begin_gpu_scope("backdropBlur");
+		let framebuffer = self.get_current_framebuffer();
+		// 섞기 모드 다섯이면 둥근 판을 떠 온 바탕과 섞는다. (가리기 대신)
+		let coverage_blend_mode_index = if is_round_masked {
+			match self.blend_mode {
+				BlendMode::SourceIn => 1,
+				BlendMode::DestinationIn => 2,
+				BlendMode::Copy => 3,
+				BlendMode::SourceOut => 4,
+				BlendMode::DestinationAtop => 5,
+				_ => 0,
+			}
+		}
+		else {
+			0
+		};
+		let blurred_texture = match self.blur_backdrop(framebuffer, backdrop_rect, sigma_x, sigma_y, result_slot, if is_round_masked { Some(&mask_value_list) } else { None }, coverage_blend_mode_index) {
+			Ok(blurred_texture) => {
+				blurred_texture
+			}
+			Err(error) => {
+				eprintln!("Graphic: backdrop blur failed: {}", error);
+				unsafe {
+					crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+				}
+				self.restore_render_state();
+				self.end_gpu_scope();
+				return false;
+			}
+		};
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
+		}
+		self.restore_render_state();
+		self.end_gpu_scope();
+
+		let white_color = self.get_white_color();
+		let mut offset = 0;
+		if is_round_masked {
+			// 덮임이 0 보다 큰 화소만 화소 경계의 사각형으로 깐다. (영역 줄마다 구간을 찾고, 구간이 같은 줄은 사각형 하나로 잇는다)
+			// 화소 경계의 사각형은 멀티샘플 표본을 모두 덮거나 하나도 덮지 않는다. 정점 배열이 차면 그때까지 깐 것을 넘기고 이어 쓴다.
+			// 바탕과 섞은 칸이면 Copy 섞기로, 틴트와 전역 투명도 없이 깔고 되돌린다. (섞기 모드가 바뀌면 묶음을 그리므로 앞뒤로 한 번씩 그린다)
+			let blend_mode = self.blend_mode;
+			let global_alpha = self.global_alpha;
+			let image_tint_color = self.image_tint_color;
+			if coverage_blend_mode_index > 0 {
+				self.set_blend_mode(BlendMode::Copy);
+				self.global_alpha = 1.0;
+				self.image_tint_color = None;
+			}
+			let region_width = backdrop_rect.width;
+			let region_height = backdrop_rect.height;
+			// 축에 맞는 판은 둥근 모서리 사이 줄(그리는 좌표의 세로 자리가 모서리 원 가운데 사이인 줄)의 구간이 모두 같아 한 번만 잰다.
+			let is_axis_aligned = mask_shape_list[1] == 0.0 && mask_shape_list[2] == 0.0;
+			let inner_half_height = mask_shape_list[9] - mask_shape_list[10];
+			let mut inner_span: Option<(i32, i32)> = None;
+			let mut run_start_row = 0;
+			let mut run_first_column = 0;
+			let mut run_end_column = 0;
+			for row_index in 0..=region_height {
+				let mut first_column = 0;
+				let mut end_column = 0;
+				if row_index < region_height {
+					let pixel_y = region_height as f64 - row_index as f64 - 0.5;
+					let is_inner_row = is_axis_aligned && (mask_shape_list[3] * pixel_y + mask_shape_list[5] - mask_shape_list[7]).abs() < inner_half_height;
+					match inner_span {
+						Some((inner_first_column, inner_end_column)) if is_inner_row => {
+							first_column = inner_first_column;
+							end_column = inner_end_column;
+						}
+						_ => {
+							(first_column, end_column) = find_round_rect_covered_span(&mask_shape_list, region_width, pixel_y);
+							if is_inner_row {
+								inner_span = Some((first_column, end_column));
+							}
+						}
+					}
+				}
+				if row_index == region_height || first_column != run_first_column || end_column != run_end_column {
+					if run_end_column > run_first_column {
+						if offset + 6 * FLOATS_PER_VERTEX > VERTEX_CAPACITY * FLOATS_PER_VERTEX {
+							self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+							offset = 0;
+						}
+						offset = self.write_backdrop_blur_device_quad(offset, region_left_x + run_first_column as f64, region_top_y + run_start_row as f64, region_left_x + run_end_column as f64, region_top_y + row_index as f64, backdrop_rect);
+					}
+					run_start_row = row_index;
+					run_first_column = first_column;
+					run_end_column = end_column;
+				}
+			}
+			self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+			if coverage_blend_mode_index > 0 {
+				self.global_alpha = global_alpha;
+				self.image_tint_color = image_tint_color;
+				self.set_blend_mode(blend_mode);
+			}
+		}
+		else {
+			offset = self.write_backdrop_blur_vertex(offset, left_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, left_x, bottom_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, left_x, bottom_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, top_y, backdrop_rect);
+			offset = self.write_backdrop_blur_vertex(offset, right_x, bottom_y, backdrop_rect);
+			self.draw_vertices(offset / FLOATS_PER_VERTEX, blurred_texture, white_color);
+		}
+		self.backdrop_blur_result_generation = self.batch_generation;
+		self.backdrop_blur_result_count = result_slot + 1;
+		true
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 앞의 묶음 정리. (떠 올 영역에 닿는 것이 묶음에 쌓여 있으면 먼저 그리고, 이번 흐림 결과를 담을 칸 번호를 돌려준다, 원본 prepareBackdropBlurBatch)
+	/// - 묶음에 쌓인 것이 영역에 닿지 않으면 그리지 않고 남겨 둔다. 영역의 화면 화소는 이미 그려진 그대로라 떠 온 값이 같다.
+	///   그러면 이어지는 여러 흐림이 화면 그리기를 사이사이 끊지 않고, 흐림 패스를 몰아 돌린 뒤 남은 묶음과 흐린 판을 한 번에 그린다.
+	///   (타일 기반 GPU 는 그리던 화면을 끊고 다른 칸에 그렸다 돌아올 때마다 화면을 메모리에 내렸다 다시 올린다, 맥 크롬 판 셋에서 0.1 ms 쯤 줄어듦을 잼)
+	/// - 남겨 둔 묶음이 앞 흐림의 결과 칸을 읽으므로 결과 칸 번호를 늘려 다른 칸에 담는다. 남긴 결과가 한도에 이르면 묶음을 먼저 그린다.
+	///
+	/// # 인자
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 영역. (화면 화소, 위 줄이 0)
+	///
+	/// # 돌려줌
+	/// 결과 칸 번호.
+	//==============================================================================
+	fn prepare_backdrop_blur_batch(&mut self, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> u32 {
+		let mut pending_result_count = 0;
+		if self.batch_vertex_count > 0 && self.backdrop_blur_result_generation == self.batch_generation {
+			pending_result_count = self.backdrop_blur_result_count;
+		}
+		if pending_result_count >= BACKDROP_BLUR_PENDING_RESULT_LIMIT || self.is_batch_overlapping_rect(left_x, top_y, right_x, bottom_y) {
+			self.flush_batch();
+			pending_result_count = 0;
+		}
+		pending_result_count
+	}
+
+	//==============================================================================
+	/// 묶음에 쌓인 삼각형이 사각형에 닿는지. (삼각형마다 경계 상자로 본다, 기하 캐시에서 미뤄 둔 조각은 그 정점을 본다, 원본 isBatchOverlappingRect)
+	///
+	/// # 인자
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 사각형. (화면 화소, 위 줄이 0)
+	///
+	/// # 돌려줌
+	/// 닿는 삼각형이 있으면 참.
+	//==============================================================================
+	fn is_batch_overlapping_rect(&self, left_x: f32, top_y: f32, right_x: f32, bottom_y: f32) -> bool {
+		let batch_vertex_count = self.batch_vertex_count;
+		if batch_vertex_count == 0 {
+			return false;
+		}
+		if self.batch_retained_flush.is_none() || self.batch_deferred_segment_count == 0 {
+			return is_vertex_data_overlapping_rect(&self.batch_vertex_data, 0, batch_vertex_count, left_x, top_y, right_x, bottom_y);
+		}
+		let mut vertex_offset = 0;
+		for segment in self.batch_segment_list.iter() {
+			let is_overlapping = match &segment.deferred_vertex_data {
+				Some(world_vertex_data) => {
+					is_vertex_data_overlapping_rect(world_vertex_data, 0, segment.vertex_count, left_x, top_y, right_x, bottom_y)
+				}
+				None => {
+					is_vertex_data_overlapping_rect(&self.batch_vertex_data, vertex_offset, segment.vertex_count, left_x, top_y, right_x, bottom_y)
+				}
+			};
+			if is_overlapping {
+				return true;
+			}
+			vertex_offset += segment.vertex_count;
+		}
+		// 조각이 정점 수를 다 덮지 못했으면 남은 정점은 묶음 배열에 있다.
+		if vertex_offset < batch_vertex_count {
+			return is_vertex_data_overlapping_rect(&self.batch_vertex_data, vertex_offset, batch_vertex_count - vertex_offset, left_x, top_y, right_x, bottom_y);
+		}
+		false
+	}
+
+	//==============================================================================
+	/// 그릴 영역 아래를 떠 와 흐리기. (draw_backdrop_blur 가 묶음을 내보낸 뒤 부른다, 프레임버퍼와 렌더 상태는 부르는 쪽이 되살린다)
+	/// - 가리기 값을 주면 흐린 칸에 둥근 네모 가리기를 건 영역 칸을 돌려준다. (BackdropBlurRenderer::mask_round_rect)
+	///
+	/// # 돌려줌
+	/// 흐린 칸의 텍스처. (영역 전체를 덮는다) 떠 오기나 흐리기에 실패하면 그 오류 글.
+	//==============================================================================
+	fn blur_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect, sigma_x: f64, sigma_y: f64, result_slot: u32, mask_value_list: Option<&[f32; 11]>, coverage_blend_mode_index: i32) -> Result<GlTexture, String> {
+		self.copy_backdrop(framebuffer, backdrop_rect)?;
+		let backdrop_target = self.ensure_backdrop_target(framebuffer)?;
+		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
+		let is_float_format = offscreen_format == OffscreenFormat::Rgba16Float || offscreen_format == OffscreenFormat::Rgba32Float;
+		// RGBA32F 칸은 웹에서 OES_texture_float_linear 가 있어야 쌍선형으로 읽는다. (데스크탑 GL 3.3 은 늘 읽는다)
+		#[cfg(not(target_arch = "wasm32"))]
+		let (is_float_target, is_source_filterable) = (is_float_format, true);
+		#[cfg(target_arch = "wasm32")]
+		let (is_float_target, is_source_filterable) = {
+			let supported_extensions = self.gl.supported_extensions();
+			(is_float_format && supported_extensions.contains("EXT_color_buffer_float"), offscreen_format != OffscreenFormat::Rgba32Float || supported_extensions.contains("OES_texture_float_linear"))
+		};
+		let source = BackdropBlurSource {
+			texture: backdrop_target.texture,
+			framebuffer: backdrop_target.framebuffer,
+			width: backdrop_target.width,
+			height: backdrop_target.height,
+		};
+		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
+		let resolution_scale = self.backdrop_blur_resolution_scale;
+		self.release_color_mask();
+		let mut blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, if coverage_blend_mode_index == 0 { mask_value_list } else { None })?;
+		if let (Some(mask_value_list), true) = (mask_value_list, coverage_blend_mode_index > 0) {
+			let tint_value_list = match self.image_tint_color {
+				Some(image_tint_color) => [image_tint_color.red as f32, image_tint_color.green as f32, image_tint_color.blue as f32, image_tint_color.alpha as f32],
+				None => [0.0, 0.0, 0.0, 0.0],
+			};
+			blurred_target = self.backdrop_blur_renderer.blend_round_rect(GlContext::from_context(&self.gl), blurred_target, source, source_rect, mask_value_list, coverage_blend_mode_index, tint_value_list, self.global_alpha as f32, is_float_target, is_source_filterable, result_slot)?;
+		}
+		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
+		Ok(blurred_target.texture)
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림의 화면 사각형 정점 여섯 적기. (화면 화소 경계의 사각형을 그리는 좌표로 되돌려 write_quad 와 같은 차례로 적는다, 지금 변환은 역행렬이 있어야 한다, 원본 writeBackdropBlurDeviceQuad)
+	///
+	/// # 인자
+	/// - `offset`: 정점 배열에서 적을 자리. (플로트 단위)
+	/// - `left_x`, `top_y`, `right_x`, `bottom_y`: 사각형. (화면 화소, 위 줄이 0)
+	/// - `backdrop_rect`: 떠 온 영역.
+	///
+	/// # 돌려줌
+	/// 적은 뒤의 오프셋.
+	//==============================================================================
+	fn write_backdrop_blur_device_quad(&mut self, offset: usize, left_x: f64, top_y: f64, right_x: f64, bottom_y: f64, backdrop_rect: BackdropRect) -> usize {
+		let transform_matrix = self.transform_matrix;
+		let determinant = transform_matrix.a * transform_matrix.d - transform_matrix.b * transform_matrix.c;
+		let inverse_a = transform_matrix.d / determinant;
+		let inverse_b = -transform_matrix.b / determinant;
+		let inverse_c = -transform_matrix.c / determinant;
+		let inverse_d = transform_matrix.a / determinant;
+		let left_offset_x = left_x - transform_matrix.e;
+		let right_offset_x = right_x - transform_matrix.e;
+		let top_offset_y = top_y - transform_matrix.f;
+		let bottom_offset_y = bottom_y - transform_matrix.f;
+		let top_left = (inverse_a * left_offset_x + inverse_c * top_offset_y, inverse_b * left_offset_x + inverse_d * top_offset_y);
+		let top_right = (inverse_a * right_offset_x + inverse_c * top_offset_y, inverse_b * right_offset_x + inverse_d * top_offset_y);
+		let bottom_left = (inverse_a * left_offset_x + inverse_c * bottom_offset_y, inverse_b * left_offset_x + inverse_d * bottom_offset_y);
+		let bottom_right = (inverse_a * right_offset_x + inverse_c * bottom_offset_y, inverse_b * right_offset_x + inverse_d * bottom_offset_y);
+		let mut offset = self.write_backdrop_blur_vertex(offset, top_left.0, top_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, top_right.0, top_right.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, bottom_left.0, bottom_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, bottom_left.0, bottom_left.1, backdrop_rect);
+		offset = self.write_backdrop_blur_vertex(offset, top_right.0, top_right.1, backdrop_rect);
+		self.write_backdrop_blur_vertex(offset, bottom_right.0, bottom_right.1, backdrop_rect)
+	}
+
+	//==============================================================================
+	/// UI 뒤 흐림 정점 하나 적기. (원본 writeBackdropBlurVertex, 위치는 지금 변환 좌표, 텍스처 좌표는 화면 자리를 흐린 칸에 맞춘 것)
+	///
+	/// # 돌려줌
+	/// 적은 뒤의 오프셋.
+	//==============================================================================
+	fn write_backdrop_blur_vertex(&mut self, offset: usize, position_x: f64, position_y: f64, backdrop_rect: BackdropRect) -> usize {
+		let transform_matrix = self.transform_matrix;
+		let device_x = transform_matrix.a * position_x + transform_matrix.c * position_y + transform_matrix.e;
+		let device_y = transform_matrix.b * position_x + transform_matrix.d * position_y + transform_matrix.f;
+		let region_bottom_y = (self.applied_viewport_height - backdrop_rect.y) as f64;
+		let vertex_values: [f32; 4] = [
+			position_x as f32,
+			position_y as f32,
+			((device_x - backdrop_rect.x as f64) / backdrop_rect.width as f64) as f32,
+			((region_bottom_y - device_y) / backdrop_rect.height as f64) as f32,
+		];
+		self.vertex_data[offset..offset + 4].copy_from_slice(&vertex_values);
+		offset + 4
 	}
 
 	//==============================================================================
@@ -5862,7 +7005,7 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 이미지 나인패치 출력.
+	/// 이미지 나인패치 출력. (그림 전체를 아홉 조각으로)
 	/// - nine_slice 의 position.x / position.y / size.x / size.y 가 각각 왼쪽 / 위 / 오른쪽 / 아래 두께.
 	///
 	/// # 인자
@@ -5883,65 +7026,35 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_image_with_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, nine_slice: Rect) {
-		let source_width = image.get_width() as f64;
-		let source_height = image.get_height() as f64;
-		let destination_x = position.x.floor();
-		let destination_y = position.y.floor();
-		let left = nine_slice.position.x;
-		let top = nine_slice.position.y;
-		let right = nine_slice.size.x;
-		let bottom = nine_slice.size.y;
+		self.draw_image_with_image_rect_and_nine_slice(image, position, size, Rect::zero(), nine_slice);
+	}
 
-		// 최소 사이즈 제한 적용.
-		let destination_width = size.x.ceil().max(left + right);
-		let destination_height = size.y.ceil().max(top + bottom);
-
-		let has_horizontal = left > 0.0 || right > 0.0;
-		let has_vertical = top > 0.0 || bottom > 0.0;
-
-		if has_horizontal && has_vertical {
-			// 가로세로 다 쪼개기.
-			let center_source_width = source_width - left - right;
-			let center_source_height = source_height - top - bottom;
-			let center_destination_width = destination_width - left - right;
-			let center_destination_height = destination_height - top - bottom;
-
-			// 위쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, left, top, destination_x, destination_y, left + 1.0, top + 1.0);
-			self.draw_image_with_source_and_destination(image, left, 0.0, center_source_width, top, destination_x + left, destination_y, center_destination_width + 1.0, top + 1.0);
-			self.draw_image_with_source_and_destination(image, source_width - right, 0.0, right, top, destination_x + destination_width - right, destination_y, right, top + 1.0);
-
-			// 가운데쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, top, left, center_source_height, destination_x, destination_y + top, left + 1.0, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, left, top, center_source_width, center_source_height, destination_x + left, destination_y + top, center_destination_width + 1.0, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, source_width - right, top, right, center_source_height, destination_x + destination_width - right, destination_y + top, right, center_destination_height + 1.0);
-
-			// 아래쪽.
-			self.draw_image_with_source_and_destination(image, 0.0, source_height - bottom, left, bottom, destination_x, destination_y + destination_height - bottom, left + 1.0, bottom);
-			self.draw_image_with_source_and_destination(image, left, source_height - bottom, center_source_width, bottom, destination_x + left, destination_y + destination_height - bottom, center_destination_width + 1.0, bottom);
-			self.draw_image_with_source_and_destination(image, source_width - right, source_height - bottom, right, bottom, destination_x + destination_width - right, destination_y + destination_height - bottom, right, bottom);
-		}
-		else if has_horizontal {
-			// 가로만 쪼개기.
-			let center_source_width = source_width - left - right;
-			let center_destination_width = destination_width - left - right;
-
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, left, source_height, destination_x, destination_y, left + 1.0, destination_height);
-			self.draw_image_with_source_and_destination(image, left, 0.0, center_source_width, source_height, destination_x + left, destination_y, center_destination_width + 1.0, destination_height);
-			self.draw_image_with_source_and_destination(image, source_width - right, 0.0, right, source_height, destination_x + destination_width - right, destination_y, right, destination_height);
-		}
-		else if has_vertical {
-			// 세로만 쪼개기.
-			let center_source_height = source_height - top - bottom;
-			let center_destination_height = destination_height - top - bottom;
-
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, source_width, top, destination_x, destination_y, destination_width, top + 1.0);
-			self.draw_image_with_source_and_destination(image, 0.0, top, source_width, center_source_height, destination_x, destination_y + top, destination_width, center_destination_height + 1.0);
-			self.draw_image_with_source_and_destination(image, 0.0, source_height - bottom, source_width, bottom, destination_x, destination_y + destination_height - bottom, destination_width, bottom);
-		}
-		else {
-			// 쪼개기 없음.
-			self.draw_image_with_source_and_destination(image, 0.0, 0.0, source_width, source_height, destination_x, destination_y, destination_width, destination_height);
+	//==============================================================================
+	/// 그림 조각 안에서 이미지 나인패치 출력. (원본 drawImageWithImageRectAndNineSlice, 아틀라스의 한 조각을 아홉 조각으로, 유니티 스프라이트 에디터의 테두리와 같은 뜻)
+	/// - 경계 두께는 조각의 가장자리에서 잰다. 조각이 비었으면 그림 전체다. (draw_image_with_nine_slice 와 같음)
+	///
+	/// # 인자
+	/// - `image`: 그릴 이미지.
+	/// - `position`: 왼쪽 위. (픽셀, 내림한다)
+	/// - `size`: 그릴 크기. (픽셀, 올림하고, 양쪽 두께의 합보다 작으면 그 합)
+	/// - `image_rect`: 그림 안의 조각. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체)
+	/// - `nine_slice`: 네 테두리 두께. (조각의 픽셀이자 그릴 픽셀, 두께가 모두 0 이면 그냥 늘려 그린다)
+	///
+	/// # 예제
+	/// 512x512 아틀라스의 (256, 0, 128, 64) 조각을 테두리 16 픽셀은 두고 400x64 로 늘리기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Rect, Vector2};
+	///
+	/// fn draw_panel(graphic: &mut Graphic, atlas_image: &Rc<Image>) {
+	/// 	graphic.draw_image_with_image_rect_and_nine_slice(atlas_image, Vector2::create(20.0, 20.0), Vector2::create(400.0, 64.0), Rect::create(256.0, 0.0, 128.0, 64.0), Rect::create(16.0, 16.0, 16.0, 16.0));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_image_with_image_rect_and_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) {
+		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice);
+		for rect in rect_list {
+			self.draw_image_with_source_and_destination(image, rect[0], rect[1], rect[2], rect[3], rect[4], rect[5], rect[6], rect[7]);
 		}
 	}
 
@@ -6275,6 +7388,50 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 글자를 그리는 방식 설정. (처음은 TextRenderMode::Bitmap, 이 뒤에 그리는 글부터 걸린다, 원본 setTextRenderMode)
+	/// - 한 번 DistanceField 로 바꿔 두면 방식을 따로 정하지 않은(Inherit) 글자 컴포넌트가 모두 거리장으로 그린다. push_state, pop_state 에 든다.
+	/// - 거리장은 채움과 바깥선을 다 그린다. 이모지처럼 제 색을 가진 글자는 거리장 방식에서도 그림으로 그린다.
+	/// - 이때는 거리장을 쓰지 않고 구운 그림으로 그린다: 글자 안티앨리어싱을 끈 때, 셰이더를 바꿔 끼운 때.
+	///
+	/// # 인자
+	/// - `text_render_mode`: 글자를 그리는 방식. (Inherit 면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 모든 글자를 거리장으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
+	/// 	graphic.push_state();
+	/// 	graphic.translate(320.0, 180.0);
+	/// 	graphic.rotate(0.1);
+	/// 	graphic.scale(1.7, 1.7);
+	/// 	graphic.set_font_string("24px default");
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("Sharp at any scale", 0.0, 0.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_render_mode(&mut self, text_render_mode: TextRenderMode) {
+		if text_render_mode != TextRenderMode::Inherit {
+			self.text_render_mode = text_render_mode;
+		}
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 방식 반환.
+	///
+	/// # 돌려줌
+	/// Bitmap 이나 DistanceField.
+	//==============================================================================
+	pub fn get_text_render_mode(&self) -> TextRenderMode {
+		self.text_render_mode
+	}
+
+	//==============================================================================
 	/// 텍스트 베이크 스케일 계산. (현재 변환 행렬 기반, 양자화 단위는 set_text_bake_scale_step)
 	///
 	/// # 돌려줌
@@ -6389,6 +7546,10 @@ impl Graphic {
 		// 글리프 사각형을 문자열 사각형 자리에 놓아 그린다. (같은 아틀라스 장의 글리프는 한 번에 넘겨 묶음에 들어간다)
 		let white_color = self.get_white_color();
 		let draw_color = color.unwrap_or(white_color);
+		if let Some(glyph_distance_ranges) = entry.glyph_distance_ranges.clone() {
+			self.write_distance_field_text_quads(entry, &glyph_distance_ranges, quad_x, quad_y, draw_color);
+			return;
+		}
 		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
 		let mut float_count = 0;
 		let mut run_texture: Option<GlTexture> = None;
@@ -6410,6 +7571,43 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 거리장 글 엔트리의 글리프 쿼드를 그리기. (write_text_entry_quads 가 자리를 셈한 뒤 부른다, 원본 writeDistanceFieldTextQuads)
+	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리를 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 제 색을 가진 글리프(담는 거리가 0)는 그림과 같은 길로 그린다.
+	//==============================================================================
+	fn write_distance_field_text_quads(&mut self, entry: &TextEntry, glyph_distance_ranges: &[[f64; 2]], quad_x: f64, quad_y: f64, draw_color: Color) {
+		let image_tint_color = self.image_tint_color;
+		let mut distance_field_color = draw_color;
+		if let Some(image_tint_color) = image_tint_color {
+			distance_field_color.red *= 1.0 + (image_tint_color.red - 1.0) * image_tint_color.alpha;
+			distance_field_color.green *= 1.0 + (image_tint_color.green - 1.0) * image_tint_color.alpha;
+			distance_field_color.blue *= 1.0 + (image_tint_color.blue - 1.0) * image_tint_color.alpha;
+		}
+		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
+		let mut glyph_index = 0;
+		while glyph_index < entry.glyph_textures.len() {
+			// 같은 장의 글리프를 한 번에 넘긴다. (장이 같으면 담는 거리도 같다)
+			let texture = entry.glyph_textures[glyph_index];
+			let [range_x, range_y] = glyph_distance_ranges[glyph_index];
+			let mut float_count = 0;
+			while glyph_index < entry.glyph_textures.len() && entry.glyph_textures[glyph_index] == texture && float_count <= maximum_float_count {
+				let glyph_rect = &entry.glyph_rects[glyph_index];
+				float_count = self.write_quad(float_count, quad_x + glyph_rect[0], quad_y + glyph_rect[1], quad_x + glyph_rect[2], quad_y + glyph_rect[3], glyph_rect[4], glyph_rect[5], glyph_rect[6], glyph_rect[7]);
+				glyph_index += 1;
+			}
+			if range_x > 0.0 {
+				self.image_tint_color = Some(Color::create(range_x, range_y, 0.0, DISTANCE_FIELD_TINT_ALPHA));
+				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, distance_field_color);
+			}
+			else {
+				self.image_tint_color = image_tint_color;
+				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, draw_color);
+			}
+		}
+		self.image_tint_color = image_tint_color;
+	}
+
+	//==============================================================================
 	/// 텍스트 채움 출력. (Canvas2D fillText 대응)
 	/// - set_fill_color() / set_font_string() / set_text_align() / set_text_baseline()
 	///
@@ -6425,9 +7623,8 @@ impl Graphic {
 
 		// 글자는 흰색으로 굽고 그릴 때 색을 곱한다.
 		let fill_color = self.get_fill_color();
-		let bake_scale = self.calculate_text_bake_scale();
 		let text_direction = self.resolve_text_direction(text);
-		let entry = self.get_text_entry(TextDrawKind::Fill, text, 0.0, bake_scale, text_direction);
+		let entry = self.find_text_entry(TextDrawKind::Fill, text, 0.0, text_direction);
 		if let Some(entry) = entry {
 			self.draw_text_entry(entry, x, y, Some(fill_color), text_direction);
 		}
@@ -6449,21 +7646,41 @@ impl Graphic {
 		}
 
 		let stroke_color = self.get_stroke_color();
-		let bake_scale = self.calculate_text_bake_scale();
 		let text_direction = self.resolve_text_direction(text);
-		let entry = self.get_text_entry(TextDrawKind::Stroke, text, line_width, bake_scale, text_direction);
+		let entry = self.find_text_entry(TextDrawKind::Stroke, text, line_width, text_direction);
 		if let Some(entry) = entry {
 			self.draw_text_entry(entry, x, y, Some(stroke_color), text_direction);
 		}
 	}
 
 	//==============================================================================
+	/// 지금 글자 그리는 방식으로 글 배치 엔트리 받기. (거리장을 쓸 수 없는 때는 구운 그림으로, 원본 findTextEntry)
+	//==============================================================================
+	fn find_text_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, text_direction: TextDirection) -> Option<TextEntry> {
+		if self.text_render_mode == TextRenderMode::DistanceField && self.shader_program_override.is_none() && self.text_string_texture_cache.is_text_antialias_on() {
+			let distance_field_scale = self.text_string_texture_cache.calculate_distance_field_scale(&self.font_string, self.transform_matrix.get_maximum_scale());
+			if distance_field_scale > 0.0 {
+				return self.get_text_entry_with_distance_field(text_draw_kind, text, line_width, distance_field_scale, text_direction, true);
+			}
+		}
+		let bake_scale = self.calculate_text_bake_scale();
+		self.get_text_entry(text_draw_kind, text, line_width, bake_scale, text_direction)
+	}
+
+	//==============================================================================
 	/// 현재 폰트 문자열로 구운 문자열 반환. (없으면 굽는다)
 	//==============================================================================
 	fn get_text_entry(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, bake_scale: f64, text_direction: TextDirection) -> Option<TextEntry> {
+		self.get_text_entry_with_distance_field(text_draw_kind, text, line_width, bake_scale, text_direction, false)
+	}
+
+	//==============================================================================
+	/// 현재 폰트 문자열로 구운 문자열 반환. (get_text_entry 에 거리장으로 구울지를 더한 것)
+	//==============================================================================
+	fn get_text_entry_with_distance_field(&mut self, text_draw_kind: TextDrawKind, text: &str, line_width: f64, bake_scale: f64, text_direction: TextDirection, is_distance_field: bool) -> Option<TextEntry> {
 		let shaping_direction = text_direction.to_shaping_direction();
 		if !self.text_string_texture_cache.has_pending_deleted_textures() {
-			if let Some(entry) = self.text_string_texture_cache.find_entry(text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction) {
+			if let Some(entry) = self.text_string_texture_cache.find_entry(text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field) {
 				return Some(entry);
 			}
 		}
@@ -6474,7 +7691,7 @@ impl Graphic {
 			self.flush_batch();
 			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
 		}
-		let entry = self.text_string_texture_cache.get_entry(GlContext::from_context(&self.gl), text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction);
+		let entry = self.text_string_texture_cache.get_entry_with_distance_field(GlContext::from_context(&self.gl), text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field);
 		if self.text_string_texture_cache.has_pending_deleted_textures() {
 			self.flush_batch();
 			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
@@ -6846,6 +8063,11 @@ impl Graphic {
 	/// - 멀티샘플로 보면 셰이더 자르기를 정수 경계에만 써 어느 쪽이든 스텐실과 화소가 같다.
 	//==============================================================================
 	pub(crate) fn is_framebuffer_multisampled(&self) -> bool {
+		if let Some(screen_framebuffer) = &self.screen_framebuffer {
+			if screen_framebuffer.has_framebuffer() {
+				return screen_framebuffer.get_sample_count() > 1;
+			}
+		}
 		self.framebuffer_sample_state != 0
 	}
 
@@ -7169,7 +8391,7 @@ impl Graphic {
 		let mut bottom_up_pixels = vec![0u8; row_byte_count * height];
 		unsafe {
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
+			GlContext::from_context(&self.gl).read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
 		}
 		let mut top_down_pixels = vec![0u8; row_byte_count * height];
 		for row_index in 0..height {
@@ -7184,6 +8406,136 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 화면 MSAA 표본 수 읽기. (원본 getScreenSampleCount, Engine 길이면 엔진 화면 판의 표본 수, Canvas 길이면 창(캔버스)의 표본 수)
+	///
+	/// # 돌려줌
+	/// 표본 수. (멀티샘플이 아니면 0)
+	///
+	/// # 예제
+	/// 화면 MSAA 표본 수를 보이고 실행 중 바꾸기 (엔진 설정 screen_msaa_path 가 ScreenMsaaPath::Engine 일 때 다음 프레임부터 걸린다)
+	/// ```rust,no_run
+	/// use vanilla::{Engine, EngineConfiguration, Graphic, QualityValue, ScreenMsaaPath};
+	///
+	/// fn configure(engine_configuration: &mut EngineConfiguration) {
+	/// 	engine_configuration.screen_msaa_path = ScreenMsaaPath::Engine;
+	/// }
+	///
+	/// fn draw(graphic: &mut Graphic) {
+	/// 	graphic.set_fill_color("#ffffff");
+	/// 	graphic.draw_fill_text(&format!("MSAA {} ({:?})", graphic.get_screen_sample_count(), graphic.get_screen_msaa_path()), 16.0, 32.0);
+	/// }
+	///
+	/// fn lower_quality() {
+	/// 	Engine::get_engine().unwrap().get_quality_settings_mut().set_value(QualityValue::ScreenMsaaSampleCount(2));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_screen_sample_count(&self) -> i32 {
+		let Some(screen_framebuffer) = &self.screen_framebuffer else {
+			return self.canvas_sample_count;
+		};
+		if screen_framebuffer.has_framebuffer() || self.is_context_lost() {
+			return screen_framebuffer.get_sample_count();
+		}
+		screen_framebuffer.read_limited_sample_count(GlContext::from_context(&self.gl))
+	}
+
+	//==============================================================================
+	/// 화면 MSAA 길 읽기. (원본 getScreenMsaaPath)
+	///
+	/// # 돌려줌
+	/// ScreenMsaaPath::Engine 이나 ScreenMsaaPath::Canvas.
+	//==============================================================================
+	pub fn get_screen_msaa_path(&self) -> crate::core::qualitysettings::ScreenMsaaPath {
+		self.screen_msaa_path
+	}
+
+	//==============================================================================
+	/// 엔진 화면 판을 창에 푸는 길 읽기. (원본 getScreenMsaaResolvePath)
+	///
+	/// # 돌려줌
+	/// ScreenMsaaResolvePath::None(판 없음), Direct(블릿 한 번), TwoPass(같은 형식 판을 거친 두 번).
+	//==============================================================================
+	pub fn get_screen_msaa_resolve_path(&self) -> crate::core::qualitysettings::ScreenMsaaResolvePath {
+		match &self.screen_framebuffer {
+			Some(screen_framebuffer) => {
+				screen_framebuffer.get_resolve_path()
+			}
+			None => {
+				crate::core::qualitysettings::ScreenMsaaResolvePath::None
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 바라는 화면 MSAA 를 다음 실행부터 걸 수 있는지. (원본 isScreenMsaaRestartPending, Canvas 길에서 켜고 끄기가 창과 다를 때 참)
+	///
+	/// # 돌려줌
+	/// 다음 실행부터면 참.
+	//==============================================================================
+	pub fn is_screen_msaa_restart_pending(&self) -> bool {
+		if self.screen_framebuffer.is_some() {
+			return false;
+		}
+		let is_requested_multisampled = self.requested_screen_sample_count >= 2;
+		let is_canvas_multisampled = self.canvas_sample_count >= 2;
+		is_requested_multisampled != is_canvas_multisampled
+	}
+
+	//==============================================================================
+	/// 화면 MSAA 길 정하기. (엔진이 붙일 때 한 번, 원본은 생성 인자 screenMsaaPath, Engine 이면 엔진 화면 판을 둔다)
+	//==============================================================================
+	pub(crate) fn set_screen_msaa_path(&mut self, screen_msaa_path: crate::core::qualitysettings::ScreenMsaaPath) {
+		self.screen_msaa_path = screen_msaa_path;
+		if screen_msaa_path == crate::core::qualitysettings::ScreenMsaaPath::Engine {
+			if self.screen_framebuffer.is_none() {
+				self.screen_framebuffer = Some(crate::core::screenframebuffer::ScreenFramebuffer::new(self.is_drawing_buffer_preserved, self.requested_screen_sample_count, self.canvas_sample_count));
+			}
+		}
+		else if let Some(mut screen_framebuffer) = self.screen_framebuffer.take() {
+			screen_framebuffer.destroy_framebuffer(GlContext::from_context(&self.gl));
+		}
+	}
+
+	//==============================================================================
+	/// 바라는 화면 표본 수 정하기. (원본 setScreenSampleCount, 엔진이 품질 항목 screen_msaa_sample_count 가 바뀔 때 부른다, Engine 길은 다음 프레임부터 걸린다)
+	//==============================================================================
+	pub(crate) fn set_screen_sample_count(&mut self, sample_count: i32) {
+		let requested_sample_count = sample_count.max(0);
+		self.requested_screen_sample_count = requested_sample_count;
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.set_requested_sample_count(requested_sample_count);
+		}
+	}
+
+	//==============================================================================
+	/// 화면 프레임 시작. (원본 beginScreenFrame, 엔진이 apply_settings 앞에 부른다, 엔진 화면 판을 짓거나 고쳐 묶는다)
+	//==============================================================================
+	pub(crate) fn begin_screen_frame(&mut self, drawing_buffer_width: i32, drawing_buffer_height: i32) {
+		if self.screen_framebuffer.is_none() || self.is_context_lost() {
+			return;
+		}
+		let gl = GlContext::from_context(&self.gl);
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.begin_frame(gl, drawing_buffer_width, drawing_buffer_height);
+		}
+	}
+
+	//==============================================================================
+	/// 화면 프레임 끝. (원본 endScreenFrame, 엔진이 end_frame 뒤에 부른다, 묶음을 내보내고 엔진 화면 판을 창에 푼다)
+	//==============================================================================
+	pub(crate) fn end_screen_frame(&mut self) {
+		if self.screen_framebuffer.is_none() || self.is_context_lost() {
+			return;
+		}
+		self.flush_batch();
+		let gl = GlContext::from_context(&self.gl);
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.present(gl);
+		}
+	}
+
+	//==============================================================================
 	/// 앞의 GL 명령을 GPU 가 다 그리길 기다리기. (원본 waitGpuForGpuThroughput, 읽는 프레임버퍼의 1 화소를 읽는다, GPU 처리량 재기)
 	/// - 읽는 프레임버퍼가 기본이 아니면 잠깐 기본으로 바꿨다가 되돌린다.
 	//==============================================================================
@@ -7195,7 +8547,7 @@ impl Graphic {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, None);
 			}
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			GlContext::from_context(&self.gl).read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, previous_read_framebuffer);
 			}
@@ -7371,13 +8723,107 @@ impl Graphic {
 	pub fn read_gpu_memory_usage(&self) -> crate::core::gpumemorytracker::GpuMemoryUsage {
 		self.enable_gpu_memory_tracking();
 		// 캔버스의 기본 프레임 버퍼. (색 4 바이트 + 깊이와 스텐실 4 바이트, 멀티샘플이면 샘플 수 4 를 곱하고 풀어 낸 색 한 장을 더한다, 샘플 수는 드라이버 몫이라 4 로 셈한 이름값)
+		// - 엔진 화면 판을 쓰면 창의 표본 수는 생성 때 읽은 값이다. (화면 판의 렌더버퍼는 렌더버퍼 몫으로 따로 센다)
 		let mut canvas_bytes: u64 = 0;
 		if !self.is_context_lost() {
 			let pixel_count = (self.applied_viewport_width.max(0) as u64) * (self.applied_viewport_height.max(0) as u64);
-			let sample_count: u64 = if read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)).unwrap_or(self.framebuffer_sample_state != 0) { 4 } else { 1 };
+			let is_canvas_multisampled = match &self.screen_framebuffer {
+				Some(_) => {
+					self.canvas_sample_count >= 2
+				}
+				None => {
+					read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)).unwrap_or(self.framebuffer_sample_state != 0)
+				}
+			};
+			let sample_count: u64 = if is_canvas_multisampled { 4 } else { 1 };
 			canvas_bytes = pixel_count * 8 * sample_count + if sample_count > 1 { pixel_count * 4 } else { 0 };
 		}
 		crate::core::gpumemorytracker::read_usage(canvas_bytes)
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러 켜고 끄기. (원본 Graphic.setFrameProfilerEnabled, 개발용, Engine::set_frame_profiler_enabled 와 같다, 웹의 window 값은 Engine 쪽이 건다)
+	/// - 엔진이 다음 프레임 첫머리에 건다. 끄면 GPU 질의를 지우고 모은 값을 버린다. 다시 켜면 처음부터 센다.
+	/// - 꺼져 있으면(기본) 엔진과 렌더러가 깃발 하나만 보고 지나가 프레임에 드는 일이 없다.
+	///
+	/// # 인자
+	/// - `enabled`: 켤지.
+	///
+	/// # 예제
+	/// 프레임 프로파일러 켜기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// if let Some(graphic) = engine.get_graphic() {
+	/// 	graphic.set_frame_profiler_enabled(true);
+	/// 	assert!(graphic.is_frame_profiler_enabled());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_frame_profiler_enabled(&self, enabled: bool) {
+		crate::core::frameprofiler::set_requested(enabled);
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러가 켜져 있는지. (원본 Graphic.isFrameProfilerEnabled)
+	///
+	/// # 돌려줌
+	/// 켜 달라고 했으면 true. (set_frame_profiler_enabled 의 값, 엔진이 거는 것은 다음 프레임 첫머리)
+	//==============================================================================
+	pub fn is_frame_profiler_enabled(&self) -> bool {
+		crate::core::frameprofiler::is_requested()
+	}
+
+	//==============================================================================
+	/// 이름 붙은 GPU 범위 열기. (원본 Graphic.beginGpuScope, 프레임 프로파일러가 켜져 있을 때만 잰다, 꺼져 있으면 깃발 하나만 본다)
+	/// - 닫을 때까지 GPU 가 그린 시간을 그 이름으로 모은다. 범위 안에서 범위를 열어도 된다. (안 범위 시간은 바깥 범위 total 에도 든다)
+	/// - 열고 닫기는 짝이 맞아야 하고 프레임 안에서 닫는다. (프레임 끝에 열린 범위는 엔진이 닫는다)
+	/// - 엔진이 이름을 붙인 범위: frame(엔진 프레임 전체), shadowMap, localShadowMap, toonDrawQueue, postProcess, backdropBlur(UI 뒤 흐림), statistics(정보창).
+	///
+	/// # 인자
+	/// - `name`: 범위 이름.
+	///
+	/// # 예제
+	/// 게임의 물 그리기를 범위로 재기
+	/// ```rust
+	/// use vanilla::{Color, Graphic, Rect};
+	///
+	/// fn draw_water(graphic: &mut Graphic) {
+	/// 	graphic.begin_gpu_scope("water");
+	/// 	graphic.set_fill_color(Color::create(0.19, 0.5, 0.75, 1.0));
+	/// 	graphic.draw_rect(Rect::create(0.0, 200.0, 640.0, 160.0));
+	/// 	graphic.flush_batch();
+	/// 	graphic.end_gpu_scope();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn begin_gpu_scope(&self, name: &str) {
+		if !crate::core::frameprofiler::is_active() {
+			return;
+		}
+		crate::core::frameprofiler::begin_gpu_scope(self.get_gl(), name);
+	}
+
+	//==============================================================================
+	/// 이름 붙은 GPU 범위 닫기. (원본 Graphic.endGpuScope, 맨 안쪽 범위를 닫는다)
+	/// - 묶어 그리기로 쌓인 것은 범위를 닫기 전에 flush_batch 로 내보내야 그 범위에 든다.
+	//==============================================================================
+	pub fn end_gpu_scope(&self) {
+		if !crate::core::frameprofiler::is_active() {
+			return;
+		}
+		crate::core::frameprofiler::end_gpu_scope(self.get_gl());
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일 읽기. (원본 Graphic.readFrameProfile, 개발용, Engine::read_frame_profile 과 같다)
+	///
+	/// # 돌려줌
+	/// 프레임 프로파일. (꺼져 있거나 켠 뒤 엔진 프레임이 아직 돌지 않았으면 None)
+	//==============================================================================
+	pub fn read_frame_profile(&self) -> Option<crate::core::frameprofiler::FrameProfile> {
+		crate::core::frameprofiler::read_profile()
 	}
 
 	//==============================================================================
@@ -7392,6 +8838,9 @@ impl Graphic {
 	pub(crate) fn restore_context_resources(&mut self) -> Result<(), String> {
 		crate::core::glstatecache::reset(&self.gl);
 		self.forget_geometry();
+		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
+			screen_framebuffer.forget(GlContext::from_context(&self.gl));
+		}
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&self.gl, &self.vertex_data)?;
 		self.shader_program = shader_program;
 		self.vertex_array = vertex_array;
@@ -7416,6 +8865,8 @@ impl Graphic {
 		self.particle_blend_shader_program = None;
 		self.backdrop_target_table.clear();
 		self.framebuffer_format_table.clear();
+		self.is_canvas_blit_to_rgb8_allowed = None;
+		self.backdrop_blur_renderer = BackdropBlurRenderer::new();
 		self.layer_target = None;
 		self.opacity_layer_stack.clear();
 		self.opacity_layer_target_pool.clear();
@@ -7772,6 +9223,119 @@ fn measure_backdrop_rect(vertex_values: &[f32], floats_per_vertex: usize, matrix
 fn float_slice_to_bytes(values: &[f32]) -> &[u8] {
 	unsafe {
 		std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+	}
+}
+
+//==============================================================================
+/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice 의 나누기 셈, GL 없이 시험한다)
+/// - 사각형마다 [원본 왼쪽, 원본 위, 원본 너비, 원본 높이, 그릴 왼쪽, 그릴 위, 그릴 너비, 그릴 높이] 이다.
+/// - image_rect 가 비었으면 image_width x image_height 그림 전체를 나눈다.
+//==============================================================================
+fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) -> Vec<[f64; 8]> {
+	let mut rect_list = Vec::with_capacity(9);
+	let is_whole_image = image_rect.is_zero();
+	let source_x = if is_whole_image { 0.0 } else { image_rect.position.x };
+	let source_y = if is_whole_image { 0.0 } else { image_rect.position.y };
+	let source_width = if is_whole_image { image_width } else { image_rect.size.x };
+	let source_height = if is_whole_image { image_height } else { image_rect.size.y };
+	let destination_x = position.x.floor();
+	let destination_y = position.y.floor();
+	let left = nine_slice.position.x;
+	let top = nine_slice.position.y;
+	let right = nine_slice.size.x;
+	let bottom = nine_slice.size.y;
+
+	// 최소 사이즈 제한 적용.
+	let destination_width = size.x.ceil().max(left + right);
+	let destination_height = size.y.ceil().max(top + bottom);
+
+	let has_horizontal = left > 0.0 || right > 0.0;
+	let has_vertical = top > 0.0 || bottom > 0.0;
+
+	if has_horizontal && has_vertical {
+		// 가로세로 다 쪼개기.
+		let center_source_width = source_width - left - right;
+		let center_source_height = source_height - top - bottom;
+		let center_destination_width = destination_width - left - right;
+		let center_destination_height = destination_height - top - bottom;
+
+		// 위쪽.
+		rect_list.push([source_x, source_y, left, top, destination_x, destination_y, left + 1.0, top + 1.0]);
+		rect_list.push([source_x + left, source_y, center_source_width, top, destination_x + left, destination_y, center_destination_width + 1.0, top + 1.0]);
+		rect_list.push([source_x + source_width - right, source_y, right, top, destination_x + destination_width - right, destination_y, right, top + 1.0]);
+
+		// 가운데쪽.
+		rect_list.push([source_x, source_y + top, left, center_source_height, destination_x, destination_y + top, left + 1.0, center_destination_height + 1.0]);
+		rect_list.push([source_x + left, source_y + top, center_source_width, center_source_height, destination_x + left, destination_y + top, center_destination_width + 1.0, center_destination_height + 1.0]);
+		rect_list.push([source_x + source_width - right, source_y + top, right, center_source_height, destination_x + destination_width - right, destination_y + top, right, center_destination_height + 1.0]);
+
+		// 아래쪽.
+		rect_list.push([source_x, source_y + source_height - bottom, left, bottom, destination_x, destination_y + destination_height - bottom, left + 1.0, bottom]);
+		rect_list.push([source_x + left, source_y + source_height - bottom, center_source_width, bottom, destination_x + left, destination_y + destination_height - bottom, center_destination_width + 1.0, bottom]);
+		rect_list.push([source_x + source_width - right, source_y + source_height - bottom, right, bottom, destination_x + destination_width - right, destination_y + destination_height - bottom, right, bottom]);
+	}
+	else if has_horizontal {
+		// 가로만 쪼개기.
+		let center_source_width = source_width - left - right;
+		let center_destination_width = destination_width - left - right;
+
+		rect_list.push([source_x, source_y, left, source_height, destination_x, destination_y, left + 1.0, destination_height]);
+		rect_list.push([source_x + left, source_y, center_source_width, source_height, destination_x + left, destination_y, center_destination_width + 1.0, destination_height]);
+		rect_list.push([source_x + source_width - right, source_y, right, source_height, destination_x + destination_width - right, destination_y, right, destination_height]);
+	}
+	else if has_vertical {
+		// 세로만 쪼개기.
+		let center_source_height = source_height - top - bottom;
+		let center_destination_height = destination_height - top - bottom;
+
+		rect_list.push([source_x, source_y, source_width, top, destination_x, destination_y, destination_width, top + 1.0]);
+		rect_list.push([source_x, source_y + top, source_width, center_source_height, destination_x, destination_y + top, destination_width, center_destination_height + 1.0]);
+		rect_list.push([source_x, source_y + source_height - bottom, source_width, bottom, destination_x, destination_y + destination_height - bottom, destination_width, bottom]);
+	}
+	else {
+		// 쪼개기 없음.
+		rect_list.push([source_x, source_y, source_width, source_height, destination_x, destination_y, destination_width, destination_height]);
+	}
+	rect_list
+}
+
+#[cfg(test)]
+mod nine_slice_image_rect_tests {
+	//==============================================================================
+	//! 그림 조각 안 나인 슬라이스 시험. (원본 tests/core/nineslicerect.test.mjs 와 같은 검사)
+	//! - 조각의 왼쪽 위만큼 원본 자리를 옮겨 아홉 조각을 나누고, 그릴 자리와 크기는 그림 전체로 나눌 때와 같다.
+	//! - 조각이 비었으면 그림 전체다. 가로만, 세로만, 쪼개기 없음 갈래도 조각 안에서 나눈다.
+	//==============================================================================
+	use super::read_nine_slice_rects;
+	use crate::{Rect, Vector2};
+
+	//==============================================================================
+	/// 조각을 주면 원본 자리만 조각의 왼쪽 위만큼 옮고 그릴 자리와 크기는 그대로인지. (빈 조각, 가로만, 세로만, 쪼개기 없음)
+	//==============================================================================
+	#[test]
+	fn nine_slice_follows_image_rect() {
+		let position = Vector2::create(10.4, 20.6);
+		let size = Vector2::create(400.0, 64.0);
+		let frame_rect = Rect::create(256.0, 0.0, 128.0, 64.0);
+		let slice_list = [Rect::create(16.0, 16.0, 16.0, 16.0), Rect::create(16.0, 0.0, 8.0, 0.0), Rect::create(0.0, 12.0, 0.0, 20.0), Rect::zero()];
+		for nine_slice in slice_list {
+			// 조각 안의 결과는 128x64 그림 하나를 나눈 것을 조각 자리만큼 옮긴 것과 같다.
+			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice);
+			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice).into_iter().map(|mut rect| {
+				rect[0] += frame_rect.position.x;
+				rect[1] += frame_rect.position.y;
+				rect
+			}).collect();
+			assert_eq!(frame_rects, expected_rects);
+			// 조각이 비었으면 그림 전체.
+			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice);
+			assert_eq!(whole_rects.last().map(|rect| rect[0] + rect[2]), Some(512.0));
+		}
+		// 가로세로 쪼개기의 첫 조각과 끝 조각 자리. (원본 시험과 같은 수)
+		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0));
+		assert_eq!(corner_rects.len(), 9);
+		assert_eq!(corner_rects[0], [256.0, 0.0, 16.0, 16.0, 10.0, 20.0, 17.0, 17.0]);
+		assert_eq!(corner_rects[8], [368.0, 48.0, 16.0, 16.0, 394.0, 68.0, 16.0, 16.0]);
 	}
 }
 
@@ -8272,6 +9836,591 @@ mod tests {
 			assert_eq!(fill_entry_twice.pen_offset_x, 1.0, "채우기 여백 (배율 2, 논리 픽셀)");
 		}
 
+		/// 그러데이션 시험 화면 너비. (원본 paintgradientchrome 과 같다)
+		const GRADIENT_WIDTH: i32 = 320;
+		/// 그러데이션 시험 화면 높이.
+		const GRADIENT_HEIGHT: i32 = 200;
+		/// 그러데이션 시험 바탕색.
+		const GRADIENT_BACKGROUND_BYTES: [u8; 3] = [48, 64, 80];
+
+		/// 그러데이션 시험 판 하나. (사각형, 모서리 반지름, 각도, (자리, 빨강, 초록, 파랑, 알파) 멈춤, 원본 CASE_LIST)
+		struct GradientCase {
+			rect: [f64; 4],
+			round_size: f64,
+			angle: f64,
+			stop_list: Vec<[f64; 5]>,
+		}
+
+		/// 그러데이션 시험 판 넷. (원본 paintgradientchrome 의 CASE_LIST 와 같다)
+		fn create_gradient_cases() -> Vec<GradientCase> {
+			vec![
+				GradientCase { rect: [10.0, 10.0, 140.0, 80.0], round_size: 16.0, angle: 180.0, stop_list: vec![[0.0, 255.0, 51.0, 102.0, 1.0], [1.0, 51.0, 102.0, 255.0, 1.0]] },
+				GradientCase { rect: [170.0, 10.0, 140.0, 80.0], round_size: 20.0, angle: 30.0, stop_list: vec![[0.0, 255.0, 255.0, 0.0, 1.0], [0.4, 0.0, 200.0, 255.0, 0.3], [1.0, 255.0, 0.0, 128.0, 0.9]] },
+				GradientCase { rect: [10.0, 110.0, 140.0, 80.0], round_size: 0.0, angle: 90.0, stop_list: vec![[0.0, 0.0, 0.0, 0.0, 1.0], [0.5, 255.0, 255.0, 255.0, 1.0], [0.5, 255.0, 0.0, 0.0, 1.0], [1.0, 0.0, 255.0, 0.0, 1.0]] },
+				GradientCase { rect: [170.0, 110.0, 140.0, 80.0], round_size: 10.0, angle: 225.0, stop_list: vec![[0.2, 255.0, 255.0, 255.0, 1.0], [0.8, 32.0, 32.0, 32.0, 1.0]] },
+			]
+		}
+
+		/// 화소 가운데가 판 테두리에서 안쪽으로 떨어진 거리. (둥근 사각형의 부호 거리, 안쪽이 양수, 원본 readInsideDistance)
+		fn read_gradient_inside_distance(gradient_case: &GradientCase, point_x: f64, point_y: f64) -> f64 {
+			let [left, top, width, height] = gradient_case.rect;
+			let radius = gradient_case.round_size.min(width / 2.0).min(height / 2.0);
+			let local_x = (point_x - (left + width / 2.0)).abs() - (width / 2.0 - radius);
+			let local_y = (point_y - (top + height / 2.0)).abs() - (height / 2.0 - radius);
+			let outside_length = local_x.max(0.0).hypot(local_y.max(0.0));
+			-(outside_length + local_x.max(local_y).min(0.0) - radius)
+		}
+
+		/// Canvas2D 명세 셈의 기대 색. (멈춤 사이를 알파를 곱하지 않고 곧게 섞어 바탕 위에 얹는다, 0 ~ 255, 원본 readExpectedColor)
+		fn read_gradient_expected_color(gradient_case: &GradientCase, point_x: f64, point_y: f64) -> [f64; 3] {
+			let [left, top, width, height] = gradient_case.rect;
+			let radian = gradient_case.angle * math::PI / 180.0;
+			let direction_x = radian.sin();
+			let direction_y = -radian.cos();
+			let gradient_length = (width * direction_x).abs() + (height * direction_y).abs();
+			let offset = ((point_x - (left + width / 2.0)) * direction_x + (point_y - (top + height / 2.0)) * direction_y) / gradient_length + 0.5;
+			let stop_list = &gradient_case.stop_list;
+			let mut upper_index = 0;
+			while upper_index < stop_list.len() && stop_list[upper_index][0] <= offset {
+				upper_index += 1;
+			}
+			let color: [f64; 4] = if upper_index == 0 {
+				[stop_list[0][1], stop_list[0][2], stop_list[0][3], stop_list[0][4]]
+			}
+			else if upper_index == stop_list.len() {
+				let last_stop = stop_list[stop_list.len() - 1];
+				[last_stop[1], last_stop[2], last_stop[3], last_stop[4]]
+			}
+			else {
+				let lower_stop = stop_list[upper_index - 1];
+				let upper_stop = stop_list[upper_index];
+				let ratio = (offset - lower_stop[0]) / (upper_stop[0] - lower_stop[0]);
+				[1, 2, 3, 4].map(|index| lower_stop[index] * (1.0 - ratio) + upper_stop[index] * ratio)
+			};
+			let alpha = color[3];
+			[0, 1, 2].map(|index| color[index] * alpha + GRADIENT_BACKGROUND_BYTES[index] as f64 * (1.0 - alpha))
+		}
+
+		/// 주어진 크기의 화면(색 텍스처와 깊이 스텐실을 붙인 프레임버퍼)에 그리는 시험용 Graphic. (창 없는 GL 컨텍스트를 못 지으면 None)
+		fn create_sized_test_graphic(width: i32, height: i32) -> Option<Graphic> {
+			let gl = match crate::core::glstatecache::tests::create_surfaceless_context().and_then(|gl| Rc::try_unwrap(gl).ok()) {
+				Some(gl) => {
+					gl
+				}
+				None => {
+					eprintln!("graphic: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+					return None;
+				}
+			};
+			let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).unwrap();
+			unsafe {
+				let gl = graphic.get_gl();
+				let texture = gl.create_texture().unwrap();
+				gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+				let renderbuffer = gl.create_renderbuffer().unwrap();
+				gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer));
+				gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, width, height);
+				let framebuffer = gl.create_framebuffer().unwrap();
+				gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+				gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(renderbuffer));
+			}
+			graphic.apply_settings(width, height);
+			Some(graphic)
+		}
+
+		/// Paint 의 선형 그러데이션이 Canvas2D 명세 셈의 색과 같고, 단색 장면과 드로 콜 수가 같은지. (원본 paintgradientchrome 과 같은 판, 같은 검사)
+		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn linear_gradient_matches_canvas_interpolation() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let case_list = create_gradient_cases();
+
+			// 그러데이션 장면과 단색 장면을 그려 화소와 드로 콜 수를 받는다.
+			let render_scene = |graphic: &mut Graphic, is_solid: bool| -> (Vec<u8>, u32) {
+				graphic.begin_frame_statistics();
+				let mut background_transform = NodeTransform::default();
+				background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+				let [background_red, background_green, background_blue] = GRADIENT_BACKGROUND_BYTES;
+				let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+				graphic.draw_component(&mut background_paint, &background_transform);
+				for gradient_case in case_list.iter() {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(gradient_case.rect[2], gradient_case.rect[3]));
+					let mut paint = crate::core::component::paint::Paint::new();
+					paint.set_round_size(gradient_case.round_size);
+					if is_solid {
+						paint.set_color("#808080");
+					}
+					else {
+						let mut linear_gradient = LinearGradient::new();
+						linear_gradient.set_angle(gradient_case.angle);
+						for stop in gradient_case.stop_list.iter() {
+							linear_gradient.add_color_stop(stop[0], Color::create(stop[1] / 255.0, stop[2] / 255.0, stop[3] / 255.0, stop[4]));
+						}
+						paint.set_linear_gradient(Some(linear_gradient));
+					}
+					graphic.push_state();
+					graphic.translate(gradient_case.rect[0], gradient_case.rect[1]);
+					graphic.draw_component(&mut paint, &transform);
+					graphic.pop_state();
+				}
+				graphic.flush_batch();
+				let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+				graphic.begin_frame_statistics();
+				(pixel_list, graphic.get_last_frame_draw_call_count())
+			};
+			let (gradient_pixels, gradient_draw_call_count) = render_scene(&mut graphic, false);
+			let (_, solid_draw_call_count) = render_scene(&mut graphic, true);
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &gradient_pixels).unwrap();
+			}
+
+			// 판마다 테두리에서 2 화소 안쪽의 화소를 기대 색에 견준다.
+			let mut compared_pixel_count = 0;
+			let mut maximum_expected_difference: f64 = 0.0;
+			for gradient_case in case_list.iter() {
+				let [left, top, width, height] = gradient_case.rect.map(|value| value as i32);
+				for pixel_y in top..top + height {
+					for pixel_x in left..left + width {
+						let center_x = pixel_x as f64 + 0.5;
+						let center_y = pixel_y as f64 + 0.5;
+						if read_gradient_inside_distance(gradient_case, center_x, center_y) < 2.0 {
+							continue;
+						}
+						let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+						let expected_color = read_gradient_expected_color(gradient_case, center_x, center_y);
+						for channel_index in 0..3 {
+							maximum_expected_difference = maximum_expected_difference.max((gradient_pixels[pixel_offset + channel_index] as f64 - expected_color[channel_index]).abs());
+						}
+						compared_pixel_count += 1;
+					}
+				}
+			}
+			assert!(compared_pixel_count > 30000, "견준 화소 수 {}", compared_pixel_count);
+			assert!(maximum_expected_difference <= 1.0, "기대 색과의 차이 {}", maximum_expected_difference);
+			// 판 밖(왼쪽 위 둥근 모서리 밖)은 바탕색 그대로다.
+			let corner_offset = ((11 * GRADIENT_WIDTH + 11) * 4) as usize;
+			assert_eq!(gradient_pixels[corner_offset..corner_offset + 3], GRADIENT_BACKGROUND_BYTES, "둥근 모서리 밖");
+			// 가운데에서 끊어지는 판: 끊는 자리 바로 왼쪽은 흰색에 가깝고 오른쪽은 빨강이다. (x 79 와 80)
+			let left_of_stop_offset = ((150 * GRADIENT_WIDTH + 79) * 4) as usize;
+			let right_of_stop_offset = ((150 * GRADIENT_WIDTH + 80) * 4) as usize;
+			assert!(gradient_pixels[left_of_stop_offset + 1] >= 250 && gradient_pixels[left_of_stop_offset + 2] >= 250, "끊는 자리 왼쪽 {:?}", &gradient_pixels[left_of_stop_offset..left_of_stop_offset + 3]);
+			assert!(gradient_pixels[right_of_stop_offset] >= 250 && gradient_pixels[right_of_stop_offset + 1] <= 5, "끊는 자리 오른쪽 {:?}", &gradient_pixels[right_of_stop_offset..right_of_stop_offset + 3]);
+			assert_eq!(gradient_draw_call_count, solid_draw_call_count, "단색 장면과 드로 콜 수");
+			println!("견준 화소 {}, 기대 색과 가장 큰 차이 {:.3}, 드로 콜 {}", compared_pixel_count, maximum_expected_difference, gradient_draw_call_count);
+		}
+
+		/// BoxShadow 시험 화면 바탕색. (원본 boxshadowchrome 과 같다)
+		const BOX_SHADOW_BACKGROUND_BYTES: [u8; 3] = [240, 240, 240];
+
+		/// BoxShadow 시험 판 하나. (사각형, 모서리 반지름, 그림자 색 [빨강, 초록, 파랑 0 ~ 255, 알파], 밀기, 흐림 반경, 번짐, 원본 CASE_LIST)
+		struct BoxShadowCase {
+			rect: [f64; 4],
+			round_size: f64,
+			color: [f64; 4],
+			offset: [f64; 2],
+			blur_radius: f64,
+			spread_radius: f64,
+		}
+
+		/// BoxShadow 가 원본 boxshadowchrome 과 같은 장면을 그리는지. (원본은 크롬 CSS box-shadow 와 견준다, 여기서는 흐림 없는 그림자의 꼴, 색과 그리는 사각형을 본다)
+		/// - SCREEN_DUMP_PATH 를 주면 찍은 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn box_shadow_draws_same_scene() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let case_list = [
+				BoxShadowCase { rect: [30.0, 30.0, 100.0, 60.0], round_size: 12.0, color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 6.0], blur_radius: 16.0, spread_radius: 0.0 },
+				BoxShadowCase { rect: [190.0, 30.0, 100.0, 60.0], round_size: 4.0, color: [30.0, 60.0, 200.0, 0.6], offset: [8.0, -4.0], blur_radius: 10.0, spread_radius: 6.0 },
+				BoxShadowCase { rect: [40.0, 125.0, 90.0, 45.0], round_size: 4.0, color: [0.0, 0.0, 0.0, 0.8], offset: [4.0, 4.0], blur_radius: 0.0, spread_radius: 8.0 },
+				BoxShadowCase { rect: [190.0, 120.0, 100.0, 50.0], round_size: 20.0, color: [0.0, 0.0, 0.0, 0.7], offset: [0.0, 0.0], blur_radius: 20.0, spread_radius: -6.0 },
+			];
+			let mut background_transform = NodeTransform::default();
+			background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+			let [background_red, background_green, background_blue] = BOX_SHADOW_BACKGROUND_BYTES;
+			let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+			graphic.draw_component(&mut background_paint, &background_transform);
+			let mut drawn_rect_list = Vec::new();
+			for box_shadow_case in case_list.iter() {
+				let mut transform = NodeTransform::default();
+				transform.set_content_size(Vector2::create(box_shadow_case.rect[2], box_shadow_case.rect[3]));
+				let mut box_shadow = crate::core::component::boxshadow::BoxShadow::new();
+				box_shadow.set_color(Color::create(box_shadow_case.color[0] / 255.0, box_shadow_case.color[1] / 255.0, box_shadow_case.color[2] / 255.0, box_shadow_case.color[3]));
+				box_shadow.set_offset(Vector2::create(box_shadow_case.offset[0], box_shadow_case.offset[1]));
+				box_shadow.set_blur_radius(box_shadow_case.blur_radius);
+				box_shadow.set_spread_radius(box_shadow_case.spread_radius);
+				box_shadow.set_round_size(box_shadow_case.round_size);
+				let mut paint = crate::core::component::paint::Paint::create_with_color(Color::white());
+				paint.set_round_size(box_shadow_case.round_size);
+				graphic.push_state();
+				graphic.translate(box_shadow_case.rect[0], box_shadow_case.rect[1]);
+				drawn_rect_list.push(box_shadow.calculate_drawn_rect(&transform, &mut graphic));
+				graphic.draw_component(&mut box_shadow, &transform);
+				graphic.draw_component(&mut paint, &transform);
+				graphic.pop_state();
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &pixel_list).unwrap();
+			}
+			let read_pixel_bytes = |pixel_x: i32, pixel_y: i32| -> [u8; 3] {
+				let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+				[pixel_list[pixel_offset], pixel_list[pixel_offset + 1], pixel_list[pixel_offset + 2]]
+			};
+			// 흐림 없는 그림자: 번진 꼴 왼쪽 위(36, 121) 귀퉁이 밖은 바탕, 안은 검정 알파 0.8 (240 x 0.2 = 48), 판 안은 흰색.
+			assert_eq!(read_pixel_bytes(36, 121), BOX_SHADOW_BACKGROUND_BYTES, "번진 그림자 둥근 귀퉁이 밖");
+			assert_eq!(read_pixel_bytes(37, 150), [48, 48, 48], "흐림 없는 그림자 안");
+			assert_eq!(read_pixel_bytes(80, 145), [255, 255, 255], "판 안");
+			// 흐린 그림자는 판 아래쪽(밀기 6)이 위쪽보다 짙고, 흐림이 닿지 않는 곳은 바탕 그대로다.
+			assert!(read_pixel_bytes(80, 93)[0] < read_pixel_bytes(80, 27)[0], "밀린 쪽이 짙다");
+			assert_eq!(read_pixel_bytes(2, 2), BOX_SHADOW_BACKGROUND_BYTES, "그림자 밖");
+			// 그리는 사각형. (번진 꼴을 밀고 3 시그마 + 1 만큼 넓힌다, 원본 tests/core/boxshadow.test.mjs 와 같은 셈)
+			assert_eq!(drawn_rect_list[0], Some(Rect::create(-25.0, -19.0, 150.0, 110.0)), "흐림 16 의 그리는 사각형");
+			assert_eq!(drawn_rect_list[2], Some(Rect::create(-5.0, -5.0, 108.0, 63.0)), "흐림 없는 그리는 사각형");
+		}
+
+		/// UI 뒤 흐림 시험 바탕색. (원본 backdropblurchrome 과 같은 값)
+		const BACKDROP_BLUR_BACKGROUND_BYTES: [u8; 3] = [240, 240, 240];
+
+		/// UI 뒤 흐림 시험의 판 하나. (사각형 [왼쪽, 위, 폭, 높이], 모서리 반지름, 시그마, 덧칠 색 [빨강, 초록, 파랑, 알파] 또는 None)
+		struct BackdropBlurCase {
+			rect: [f64; 4],
+			round_size: f64,
+			sigma: f64,
+			overlay_color: Option<[f64; 4]>,
+		}
+
+		/// UI 뒤 흐림 시험 장면 그리기. (원본 backdropblurchrome 의 엔진 장면: 바탕, 줄무늬, 흐린 판 다섯, mode 는 "blur", "none", "zero", "fallback")
+		///
+		/// # 돌려줌
+		/// (위 줄부터의 RGBA 화소, 드로 콜 수)
+		fn render_backdrop_blur_scene(graphic: &mut Graphic, mode: &str) -> (Vec<u8>, u32) {
+			let mut pattern_list: Vec<([f64; 4], [u8; 3])> = Vec::new();
+			let mut stripe_x = 0;
+			while stripe_x < GRADIENT_WIDTH {
+				pattern_list.push(([stripe_x as f64, 0.0, 8.0, GRADIENT_HEIGHT as f64], [40, 90, 200]));
+				stripe_x += 16;
+			}
+			let mut band_y = 10;
+			while band_y < GRADIENT_HEIGHT {
+				pattern_list.push(([0.0, band_y as f64, GRADIENT_WIDTH as f64, 10.0], [230, 60, 40]));
+				band_y += 36;
+			}
+			pattern_list.push(([60.0, 60.0, 30.0, 30.0], [20, 160, 60]));
+			pattern_list.push(([228.0, 132.0, 24.0, 40.0], [250, 210, 30]));
+			let case_list = [
+				BackdropBlurCase { rect: [12.0, 14.0, 80.0, 56.0], round_size: 0.0, sigma: 2.0, overlay_color: None },
+				BackdropBlurCase { rect: [110.0, 14.0, 90.0, 56.0], round_size: 12.0, sigma: 6.0, overlay_color: None },
+				BackdropBlurCase { rect: [218.0, 14.0, 90.0, 70.0], round_size: 20.0, sigma: 12.0, overlay_color: Some([255.0, 255.0, 255.0, 0.3]) },
+				BackdropBlurCase { rect: [20.0, 100.0, 130.0, 84.0], round_size: 16.0, sigma: 24.0, overlay_color: None },
+				BackdropBlurCase { rect: [170.0, 104.0, 136.0, 80.0], round_size: 0.0, sigma: 40.0, overlay_color: None },
+			];
+
+			graphic.begin_frame_statistics();
+			graphic.set_backdrop_blur_enabled(mode != "fallback");
+			let mut background_transform = NodeTransform::default();
+			background_transform.set_content_size(Vector2::create(GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64));
+			let [background_red, background_green, background_blue] = BACKDROP_BLUR_BACKGROUND_BYTES;
+			let mut background_paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(background_red, background_green, background_blue, 255));
+			graphic.draw_component(&mut background_paint, &background_transform);
+			for (pattern_rect, pattern_color) in pattern_list.iter() {
+				let mut transform = NodeTransform::default();
+				transform.set_content_size(Vector2::create(pattern_rect[2], pattern_rect[3]));
+				let mut paint = crate::core::component::paint::Paint::create_with_color(Color::create_from_bytes(pattern_color[0], pattern_color[1], pattern_color[2], 255));
+				graphic.push_state();
+				graphic.translate(pattern_rect[0], pattern_rect[1]);
+				graphic.draw_component(&mut paint, &transform);
+				graphic.pop_state();
+			}
+			if mode != "none" {
+				for backdrop_blur_case in case_list.iter() {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(backdrop_blur_case.rect[2], backdrop_blur_case.rect[3]));
+					let mut backdrop_blur = crate::core::component::backdropblur::BackdropBlur::new();
+					backdrop_blur.set_blur_sigma(if mode == "zero" { 0.0 } else { backdrop_blur_case.sigma });
+					backdrop_blur.set_round_size(backdrop_blur_case.round_size);
+					backdrop_blur.set_fallback_color("rgba(255, 255, 255, 0.5)");
+					graphic.push_state();
+					graphic.translate(backdrop_blur_case.rect[0], backdrop_blur_case.rect[1]);
+					graphic.draw_component(&mut backdrop_blur, &transform);
+					if let Some(overlay_color) = backdrop_blur_case.overlay_color {
+						if mode != "zero" {
+							let mut paint = crate::core::component::paint::Paint::create_with_color(Color::create(overlay_color[0] / 255.0, overlay_color[1] / 255.0, overlay_color[2] / 255.0, overlay_color[3]));
+							paint.set_round_size(backdrop_blur_case.round_size);
+							graphic.draw_component(&mut paint, &transform);
+						}
+					}
+					graphic.pop_state();
+				}
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			graphic.begin_frame_statistics();
+			let draw_call_count = graphic.get_last_frame_draw_call_count();
+			(pixel_list, draw_call_count)
+		}
+
+		/// BackdropBlur 가 원본 backdropblurchrome 과 같은 장면을 그리는지. (원본은 크롬 CSS backdrop-filter 와 견준다, 여기서는 판 밖이 판 없는 장면과 바이트까지 같고,
+		/// 시그마 0 은 아무것도 깔지 않고, 흐림을 끄면 대신 칠할 색을 칠하고, 쓰지 않은 칸은 두 프레임 뒤 지워지는지 본다)
+		/// - SCREEN_DUMP_PATH 를 주면 흐린 장면 화소를 .rgba 로 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn backdrop_blur_draws_same_scene() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let (none_pixel_list, none_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "none");
+			let (blur_pixel_list, blur_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "blur");
+			if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
+				std::fs::write(dump_path, &blur_pixel_list).unwrap();
+			}
+			let (zero_pixel_list, zero_draw_call_count) = render_backdrop_blur_scene(&mut graphic, "zero");
+			let (fallback_pixel_list, _) = render_backdrop_blur_scene(&mut graphic, "fallback");
+			let read_pixel_bytes = |pixel_list: &Vec<u8>, pixel_x: i32, pixel_y: i32| -> [u8; 3] {
+				let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+				[pixel_list[pixel_offset], pixel_list[pixel_offset + 1], pixel_list[pixel_offset + 2]]
+			};
+			// 판 밖 화소는 판 없는 장면과 바이트까지 같다. (판 테두리에서 2 화소 밖까지 건너뛴다)
+			let is_near_case = |pixel_x: i32, pixel_y: i32| -> bool {
+				let case_rect_list = [[12, 14, 80, 56], [110, 14, 90, 56], [218, 14, 90, 70], [20, 100, 130, 84], [170, 104, 136, 80]];
+				case_rect_list.iter().any(|case_rect| pixel_x >= case_rect[0] - 2 && pixel_x < case_rect[0] + case_rect[2] + 2 && pixel_y >= case_rect[1] - 2 && pixel_y < case_rect[1] + case_rect[3] + 2)
+			};
+			let mut outside_pixel_count = 0;
+			for pixel_y in 0..GRADIENT_HEIGHT {
+				for pixel_x in 0..GRADIENT_WIDTH {
+					if is_near_case(pixel_x, pixel_y) {
+						continue;
+					}
+					outside_pixel_count += 1;
+					assert_eq!(read_pixel_bytes(&blur_pixel_list, pixel_x, pixel_y), read_pixel_bytes(&none_pixel_list, pixel_x, pixel_y), "판 밖 ({}, {})", pixel_x, pixel_y);
+				}
+			}
+			assert!(outside_pixel_count > 20000, "판 밖 화소 수 {}", outside_pixel_count);
+			// 흐린 판 안은 판 없는 장면과 다르다. (줄무늬가 섞인다)
+			assert_ne!(read_pixel_bytes(&blur_pixel_list, 52, 42), read_pixel_bytes(&none_pixel_list, 52, 42), "시그마 2 판 가운데");
+			assert_ne!(read_pixel_bytes(&blur_pixel_list, 238, 144), read_pixel_bytes(&none_pixel_list, 238, 144), "시그마 40 판 가운데");
+			// 시그마 0 은 아무것도 깔지 않는다. (화소와 드로 콜이 판 없는 장면과 같다)
+			assert!(zero_pixel_list == none_pixel_list, "시그마 0 은 판 없는 장면과 같다");
+			assert_eq!(zero_draw_call_count, none_draw_call_count, "시그마 0 드로 콜");
+			assert!(blur_draw_call_count > none_draw_call_count, "흐림은 패스만큼 드로 콜이 는다 ({} > {})", blur_draw_call_count, none_draw_call_count);
+			// 흐림을 끄면 대신 칠할 색(흰색 알파 0.5)을 칠한다. (바탕 240 은 240 x 0.5 + 127.5)
+			let fallback_pixel = read_pixel_bytes(&fallback_pixel_list, 85, 142);
+			let none_pixel = read_pixel_bytes(&none_pixel_list, 85, 142);
+			for channel_index in 0..3 {
+				let expected_value = none_pixel[channel_index] as f64 * 0.5 + 127.5;
+				assert!((fallback_pixel[channel_index] as f64 - expected_value).abs() <= 1.0, "대신 칠할 색 {:?} {:?}", fallback_pixel, none_pixel);
+			}
+			// 쓰지 않은 칸은 두 프레임 뒤 지워진다.
+			assert!(graphic.backdrop_blur_renderer.get_target_count() > 0, "흐린 칸이 남아 있다");
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			graphic.apply_settings(GRADIENT_WIDTH, GRADIENT_HEIGHT);
+			assert_eq!(graphic.backdrop_blur_renderer.get_target_count(), 0, "쓰지 않은 칸 지움");
+		}
+
+		/// 섞기 모드 시험의 둥근 흐린 판. (가운데, 크기, 돌림 라디안, 모서리 반지름, 시그마, 원본 backdropblurblendchrome 의 PANEL_LIST)
+		const BACKDROP_BLUR_BLEND_PANEL_LIST: [([f64; 2], [f64; 2], f64, f64, f64); 3] = [
+			([80.0, 60.0], [120.0, 80.0], 0.0, 24.0, 8.0),
+			([230.0, 55.0], [120.0, 70.0], 0.0, 16.0, 3.0),
+			([160.0, 150.0], [140.0, 60.0], 0.3, 20.0, 6.0),
+		];
+
+		/// 섞기 모드 시험의 단색 둥근 네모. (draw_round_rect, 가운데, 크기, 돌림 라디안, 모서리 반지름, 색, 원본 backdropblurblendchrome 의 ROUND_RECT_LIST)
+		const BACKDROP_BLUR_BLEND_ROUND_RECT_LIST: [([f64; 2], [f64; 2], f64, f64, [u8; 3]); 2] = [
+			([275.0, 140.0], [60.0, 50.0], 0.0, 16.0, [250, 210, 30]),
+			([40.0, 160.0], [60.0, 50.0], 0.4, 14.0, [20, 160, 60]),
+		];
+
+		/// 섞기 모드 시험 장면 그리기. (줄무늬 바탕 위에 둥근 흐린 판 셋과 단색 둥근 네모 둘을 그 섞기 모드로, None 이면 판 없이, 원본 backdropblurblendchrome 과 같은 장면)
+		fn render_backdrop_blur_blend_scene(graphic: &mut Graphic, blend_mode: Option<BlendMode>) -> Vec<u8> {
+			let mut pattern_list: Vec<([f64; 4], [u8; 3])> = vec![([0.0, 0.0, GRADIENT_WIDTH as f64, GRADIENT_HEIGHT as f64], [240, 240, 240])];
+			let mut stripe_x = 0;
+			while stripe_x < GRADIENT_WIDTH {
+				pattern_list.push(([stripe_x as f64, 0.0, 8.0, GRADIENT_HEIGHT as f64], [40, 90, 200]));
+				stripe_x += 16;
+			}
+			let mut band_y = 10;
+			while band_y < GRADIENT_HEIGHT {
+				pattern_list.push(([0.0, band_y as f64, GRADIENT_WIDTH as f64, 10.0], [230, 60, 40]));
+				band_y += 36;
+			}
+			graphic.begin_frame_statistics();
+			graphic.set_backdrop_blur_enabled(true);
+			for (pattern_rect, pattern_color) in pattern_list.iter() {
+				graphic.set_fill_color(Color::create_from_bytes(pattern_color[0], pattern_color[1], pattern_color[2], 255));
+				graphic.draw_rect(Rect::create(pattern_rect[0], pattern_rect[1], pattern_rect[2], pattern_rect[3]));
+			}
+			if let Some(blend_mode) = blend_mode {
+				graphic.set_blend_mode(blend_mode);
+				for (center, size, angle, round_size, sigma) in BACKDROP_BLUR_BLEND_PANEL_LIST.iter() {
+					graphic.push_state();
+					graphic.translate(center[0], center[1]);
+					graphic.rotate(*angle);
+					graphic.draw_backdrop_blur(Rect::create(-size[0] / 2.0, -size[1] / 2.0, size[0], size[1]), *round_size, *sigma);
+					graphic.pop_state();
+				}
+				for (center, size, angle, round_size, color) in BACKDROP_BLUR_BLEND_ROUND_RECT_LIST.iter() {
+					graphic.push_state();
+					graphic.translate(center[0], center[1]);
+					graphic.rotate(*angle);
+					graphic.set_fill_color(Color::create_from_bytes(color[0], color[1], color[2], 255));
+					graphic.draw_round_rect(Rect::create(-size[0] / 2.0, -size[1] / 2.0, size[0], size[1]), *round_size);
+					graphic.pop_state();
+				}
+				graphic.set_blend_mode(BlendMode::Normal);
+			}
+			graphic.flush_batch();
+			let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+			pixel_list
+		}
+
+		/// 섞기 모드 다섯(SourceIn, DestinationIn, Copy, SourceOut, DestinationAtop)에서 둥근 흐린 판이 엔진 둥근 네모(draw_round_rect)와 같은 뜻으로 섞이는지. (원본 backdropblurblendchrome)
+		/// - 그 다섯은 그림이 덮은 자리만 바꾸고, 둥근 판의 가리기 덮임이 0 인 화소는 덮은 자리가 아니다. 둥근 꼴에서 1 화소 넘게 떨어진 영역 화소가 판 없는 장면과 바이트까지 같아야 한다.
+		/// - 가장자리 띠와 안쪽은 결과 = 그 모드로 섞은 값을 덮임 비율로 바탕과 이은 것. 불투명 바탕과 불투명 그림에서는 SourceIn, Copy 가 Normal 과 같고,
+		///   DestinationIn, DestinationAtop 은 바탕 그대로, SourceOut 은 바탕 x (1 - 덮임)이다. (미리 곱한 색, 흐린 판의 덮임은 엔진과 같은 해석적 셈, 둥근 네모의 덮임은 Normal 장면에서 거꾸로 읽는다)
+		/// - 판 안은 Normal, SourceIn, Copy, SourceOut 에서 판 없는 장면과 다르다. (흐린 그림이 실제로 깔린다)
+		/// - SCREEN_DUMP_DIRECTORY 를 주면 모드마다 backdropblurblend_<모드>.rgba 를 남긴다. (원본 시험이 남긴 것과 견주기)
+		#[test]
+		fn backdrop_blur_keeps_uncovered_corner_in_blend_modes() {
+			let mut graphic = match create_sized_test_graphic(GRADIENT_WIDTH, GRADIENT_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			let mode_list: [(Option<BlendMode>, &str, bool); 7] = [
+				(None, "none", false),
+				(Some(BlendMode::Normal), "source-over", true),
+				(Some(BlendMode::SourceIn), "source-in", true),
+				(Some(BlendMode::DestinationIn), "destination-in", false),
+				(Some(BlendMode::Copy), "copy", true),
+				(Some(BlendMode::SourceOut), "source-out", true),
+				(Some(BlendMode::DestinationAtop), "destination-atop", false),
+			];
+			let none_pixel_list = render_backdrop_blur_blend_scene(&mut graphic, None);
+			let over_pixel_list = render_backdrop_blur_blend_scene(&mut graphic, Some(BlendMode::Normal));
+			let mut shape_list: Vec<([f64; 2], [f64; 2], f64, f64, Option<[u8; 3]>)> = BACKDROP_BLUR_BLEND_PANEL_LIST.iter().map(|(center, size, angle, round_size, _)| (*center, *size, *angle, *round_size, None)).collect();
+			shape_list.extend(BACKDROP_BLUR_BLEND_ROUND_RECT_LIST.iter().map(|(center, size, angle, round_size, color)| (*center, *size, *angle, *round_size, Some(*color))));
+			for (blend_mode, mode_name, is_inside_changed) in mode_list.iter() {
+				let pixel_list = if blend_mode.is_some() { render_backdrop_blur_blend_scene(&mut graphic, *blend_mode) } else { none_pixel_list.clone() };
+				if let Ok(dump_directory) = std::env::var("SCREEN_DUMP_DIRECTORY") {
+					std::fs::write(std::path::Path::new(&dump_directory).join(format!("backdropblurblend_{}.rgba", mode_name)), &pixel_list).unwrap();
+				}
+				if blend_mode.is_none() {
+					continue;
+				}
+				for (shape_index, (center, size, angle, round_size, shape_color)) in shape_list.iter().enumerate() {
+					let (cosine, sine) = (angle.cos(), angle.sin());
+					let extent_x = cosine.abs() * size[0] / 2.0 + sine.abs() * size[1] / 2.0;
+					let extent_y = sine.abs() * size[0] / 2.0 + cosine.abs() * size[1] / 2.0;
+					let radius = round_size.min(size[0] / 2.0).min(size[1] / 2.0);
+					let mut corner_pixel_count = 0;
+					let mut corner_different_count = 0;
+					let mut inside_different_count = 0;
+					let mut band_pixel_count = 0;
+					let mut maximum_deviation: f64 = 0.0;
+					for pixel_y in (center[1] - extent_y).floor() as i32..(center[1] + extent_y).ceil() as i32 {
+						for pixel_x in (center[0] - extent_x).floor() as i32..(center[0] + extent_x).ceil() as i32 {
+							let offset_x = pixel_x as f64 + 0.5 - center[0];
+							let offset_y = pixel_y as f64 + 0.5 - center[1];
+							let corner_x = (cosine * offset_x + sine * offset_y).abs() - (size[0] / 2.0 - radius);
+							let corner_y = (-sine * offset_x + cosine * offset_y).abs() - (size[1] / 2.0 - radius);
+							let distance = corner_x.max(0.0).hypot(corner_y.max(0.0)) + corner_x.max(corner_y).min(0.0) - radius;
+							let pixel_offset = ((pixel_y * GRADIENT_WIDTH + pixel_x) * 4) as usize;
+							let is_different = pixel_list[pixel_offset..pixel_offset + 4] != none_pixel_list[pixel_offset..pixel_offset + 4];
+							if distance > 1.0 {
+								corner_pixel_count += 1;
+								corner_different_count += is_different as i32;
+								continue;
+							}
+							if distance < -2.0 {
+								inside_different_count += is_different as i32;
+							}
+							// 이 화소가 덮임 비율로 섞였을 때의 기대 값과의 어긋남. (미리 곱한 색 셋)
+							let mut deviation: f64 = 0.0;
+							match blend_mode.unwrap() {
+								BlendMode::SourceIn | BlendMode::Copy => {
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - over_pixel_list[pixel_offset + channel_index] as f64).abs());
+									}
+								}
+								BlendMode::DestinationIn | BlendMode::DestinationAtop => {
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64).abs());
+									}
+								}
+								BlendMode::SourceOut => {
+									let coverage = match shape_color {
+										None => {
+											let edge_parameter = ((distance + 0.75) / 1.5).clamp(0.0, 1.0);
+											1.0 - edge_parameter * edge_parameter * (3.0 - 2.0 * edge_parameter)
+										}
+										Some(color) => {
+											let mut best_channel_index = 0;
+											for channel_index in 1..3 {
+												if (color[channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64).abs() > (color[best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64).abs() {
+													best_channel_index = channel_index;
+												}
+											}
+											let color_distance = color[best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64;
+											if color_distance.abs() < 60.0 {
+												continue;
+											}
+											(over_pixel_list[pixel_offset + best_channel_index] as f64 - none_pixel_list[pixel_offset + best_channel_index] as f64) / color_distance
+										}
+									};
+									for channel_index in 0..3 {
+										deviation = deviation.max((pixel_list[pixel_offset + channel_index] as f64 - none_pixel_list[pixel_offset + channel_index] as f64 * (1.0 - coverage)).abs());
+									}
+								}
+								_ => {
+									continue;
+								}
+							}
+							maximum_deviation = maximum_deviation.max(deviation);
+							if distance.abs() < 0.75 {
+								band_pixel_count += 1;
+							}
+						}
+					}
+					let shape_name = if shape_color.is_none() { "흐린 판" } else { "둥근 네모" };
+					assert!(corner_pixel_count > 50, "{} {} {} 귀퉁이 화소 수 {}", mode_name, shape_name, shape_index, corner_pixel_count);
+					assert_eq!(corner_different_count, 0, "{} {} {} 둥근 꼴 밖의 영역 귀퉁이는 판 없는 장면과 같다", mode_name, shape_name, shape_index);
+					if *blend_mode != Some(BlendMode::Normal) {
+						assert!(band_pixel_count > 50, "{} {} {} 띠 화소 수 {}", mode_name, shape_name, shape_index, band_pixel_count);
+						// 흐린 판의 source-out 띠는 GPU 의 실수 셈 차이로 덮임이 화소 0.01 ~ 0.02 거리만큼 갈린다. (맥 인텔 GPU 에서 255 단계 중 1.25, 애플 GPU 는 1 이하)
+						let deviation_limit = if *blend_mode == Some(BlendMode::SourceOut) { if shape_color.is_none() { 2.0 } else { 3.0 } } else { 1.0 };
+						assert!(maximum_deviation <= deviation_limit, "{} {} {} 덮임 비율로 바탕과 이은 값과의 어긋남 {}", mode_name, shape_name, shape_index, maximum_deviation);
+					}
+					if *is_inside_changed {
+						assert!(inside_different_count > 500, "{} {} {} 판 안은 그림이 깔려 바뀐다 ({})", mode_name, shape_name, shape_index, inside_different_count);
+					}
+				}
+			}
+		}
+
 		/// 기하 캐시 시험의 칸 하나. (둥근 칸, 배경, 글)
 		struct GeometryCachePanel {
 			transform: NodeTransform,
@@ -8423,6 +10572,212 @@ mod tests {
 			let text_pixel_count = cached_frame_list[0].0.chunks(4).filter(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200).count();
 			assert!(text_pixel_count > 100, "글이 그려지지 않았다: 흰 화소 {}", text_pixel_count);
 			assert!(failure_list.is_empty(), "기하 캐시가 틀렸다: {:?}", failure_list);
+		}
+
+		/// 거리장 글자 시험 칸의 크기.
+		const TEXT_TARGET_WIDTH: i32 = 640;
+		const TEXT_TARGET_HEIGHT: i32 = 480;
+
+		//==============================================================================
+		/// 검게 비운 칸에 그리고 화소 읽기. (위 줄부터 RGBA, GL 오류가 없어야 한다)
+		//==============================================================================
+		fn capture_text_scene(graphic: &mut Graphic, draw: &dyn Fn(&mut Graphic)) -> Vec<u8> {
+			graphic.flush_batch();
+			unsafe {
+				let gl = graphic.get_gl();
+				gl.clear_color(0.0, 0.0, 0.0, 1.0);
+				gl.clear(glow::COLOR_BUFFER_BIT);
+			}
+			graphic.push_state();
+			draw(graphic);
+			graphic.flush_batch();
+			graphic.pop_state();
+			let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+			let mut pixels = vec![0u8; row_bytes * TEXT_TARGET_HEIGHT as usize];
+			unsafe {
+				crate::core::glstatecache::pixel_store_i32(&graphic.gl, glow::PACK_ALIGNMENT, 1);
+				graphic.gl.read_pixels(0, 0, TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+				assert_eq!(graphic.gl.get_error(), glow::NO_ERROR);
+			}
+			pixels.chunks_exact(row_bytes).rev().flatten().copied().collect()
+		}
+
+		//==============================================================================
+		/// 가로로 훑어 바탕에서 글자 속까지 중간 화소가 둘 넘는 가장자리의 몫. ((가장자리 수, 몫))
+		//==============================================================================
+		fn measure_blurred_edge_ratio(pixels: &[u8]) -> (usize, f64) {
+			let mut edge_count = 0;
+			let mut blurred_count = 0;
+			for row in pixels.chunks_exact((TEXT_TARGET_WIDTH * 4) as usize) {
+				let mut middle_count: Option<usize> = None;
+				for pixel in row.chunks_exact(4) {
+					if pixel[0] < 20 {
+						middle_count = Some(0);
+					}
+					else if pixel[0] > 235 {
+						if let Some(count) = middle_count.filter(|count| *count <= 5) {
+							edge_count += 1;
+							blurred_count += usize::from(count >= 2);
+						}
+						middle_count = None;
+					}
+					else {
+						middle_count = middle_count.map(|count| count + 1);
+					}
+				}
+			}
+			(edge_count, blurred_count as f64 / edge_count.max(1) as f64)
+		}
+
+		//==============================================================================
+		/// 가장 밝은 화소의 색.
+		//==============================================================================
+		fn read_brightest_color(pixels: &[u8]) -> [i32; 3] {
+			pixels.chunks_exact(4).map(|pixel| [i32::from(pixel[0]), i32::from(pixel[1]), i32::from(pixel[2])]).max_by_key(|color| color.iter().sum::<i32>()).unwrap_or_default()
+		}
+
+		//==============================================================================
+		/// 거리장 글자: 어중간한 배율에서 가장자리가 구운 그림보다 또렷하고, 색, 틴트, 바깥선, 섞기, 묶지 않고 그리기가 맞고, 자리와 배율이 조금 바뀌어도 다시 굽지 않는다. (원본 textdistancefieldchrome 과 같은 장면과 상한)
+		/// - SCREEN_DUMP_DIRECTORY 를 주면 구운 그림과 거리장으로 그린 화소를 .rgba 로 남긴다.
+		//==============================================================================
+		#[test]
+		fn distance_field_text_is_sharper_and_colored_right() {
+			let Some(font_source) = crate::platform::find_fallback_font_file("저", 400, false, false) else {
+				eprintln!("graphic: 한글 글꼴을 찾지 못해 건너뜀");
+				return;
+			};
+			let Some(mut graphic) = create_sized_test_graphic(TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT) else {
+				return;
+			};
+			let text_string_texture_cache = graphic.get_text_string_texture_cache();
+			text_string_texture_cache.set_default_font(false, std::fs::read(&font_source.path).expect("font file")).expect("font");
+			text_string_texture_cache.set_system_font_fallback_enabled(true);
+
+			let draw_line_list = |text_render_mode: TextRenderMode| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(text_render_mode);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_fill_color(Color::white());
+					for (line_index, (font_size, text)) in [(18.4, "저장하기 Save 12"), (11.0, "손님이 바라는 것 28"), (14.0, "30,000 7/14 850")].iter().enumerate() {
+						graphic.push_state();
+						graphic.translate(20.37, 70.4 + line_index as f64 * 70.0);
+						graphic.scale(2.61, 2.61);
+						graphic.set_font_string(&format!("{font_size}px default"));
+						graphic.draw_fill_text(text, 0.0, 0.0);
+						graphic.pop_state();
+					}
+				}
+			};
+			let bitmap_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap));
+			let distance_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField));
+			if let Ok(dump_directory) = std::env::var("SCREEN_DUMP_DIRECTORY") {
+				std::fs::write(std::path::Path::new(&dump_directory).join("textbitmap.rgba"), &bitmap_pixels).unwrap();
+				std::fs::write(std::path::Path::new(&dump_directory).join("textdistancefield.rgba"), &distance_pixels).unwrap();
+			}
+			let (bitmap_edge_count, bitmap_ratio) = measure_blurred_edge_ratio(&bitmap_pixels);
+			let (distance_edge_count, distance_ratio) = measure_blurred_edge_ratio(&distance_pixels);
+			eprintln!("두 화소 넘게 번진 가장자리: 구운 그림 {:.1}%, 거리장 {:.1}%", bitmap_ratio * 100.0, distance_ratio * 100.0);
+			assert!(bitmap_edge_count > 300 && distance_edge_count > 300, "가장자리 수 {bitmap_edge_count}, {distance_edge_count}");
+			assert!(distance_ratio < 0.15 && distance_ratio < bitmap_ratio * 0.5, "번진 가장자리 {bitmap_ratio}, {distance_ratio}");
+			let sum_ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|pixel| f64::from(pixel[0])).sum::<f64>();
+			// 맥 CoreText 는 글자를 부드럽게 하며 획을 굵게 칠한다. 거리장은 글꼴 윤곽 그대로라 그만큼 적다. (이 글꼴에서 0.76)
+			let ink_ratio = sum_ink(&distance_pixels) / sum_ink(&bitmap_pixels);
+			assert!(ink_ratio > 0.7 && ink_ratio < 1.05, "잉크 양 비율 {ink_ratio}");
+
+			// 묶지 않고 그려도 같은 화소.
+			graphic.set_batching_enabled(false);
+			let unbatched_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField));
+			graphic.set_batching_enabled(true);
+			let unbatched_maximum = unbatched_pixels.iter().zip(distance_pixels.iter()).map(|(first, second)| first.abs_diff(*second)).max().unwrap_or(0);
+			assert!(unbatched_maximum <= 2, "묶지 않고 그린 것과의 차이 {unbatched_maximum}");
+
+			// 자리와 배율이 조금 바뀐 글자는 다시 굽지 않는다. (18 px 의 2.61 배와 2.2 배는 모두 48 텍셀)
+			let draw_moved = |scale: f64, offset: f64| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_font_string("18px default");
+					graphic.translate(20.0 + offset, 100.0 + offset);
+					graphic.scale(scale, scale);
+					graphic.draw_fill_text("움직이는 글자 123", 0.0, 0.0);
+				}
+			};
+			capture_text_scene(&mut graphic, &draw_moved(2.61, 0.0));
+			let baked_glyph_count = graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count;
+			capture_text_scene(&mut graphic, &draw_moved(2.2, 0.43));
+			assert_eq!(graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count, baked_glyph_count);
+
+			// 기울인 큰 글자의 속 색: 글자 색, 전역 알파, 틴트, 셰이더 섞기.
+			fn draw_colored(graphic: &mut Graphic) {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("bold 60px default");
+				graphic.translate(60.0, 160.0);
+				graphic.rotate(0.2);
+				graphic.set_fill_color(Color::create_from_bytes(255, 128, 64, 255));
+				graphic.draw_fill_text("글자 I", 0.0, 0.0);
+			}
+			let is_near = |actual: [i32; 3], expected: [i32; 3]| actual.iter().zip(expected.iter()).all(|(first, second)| (first - second).abs() <= 2);
+			let plain_color = read_brightest_color(&capture_text_scene(&mut graphic, &draw_colored));
+			assert!(is_near(plain_color, [255, 128, 64]), "글자 색 {plain_color:?}");
+			let alpha_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_global_alpha(0.5);
+				draw_colored(graphic);
+			}));
+			assert!(is_near(alpha_color, [128, 64, 32]), "전역 알파 {alpha_color:?}");
+			let tint_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_image_tint_color(Some(Color::create(0.0, 0.5, 1.0, 0.5)));
+				draw_colored(graphic);
+			}));
+			assert!(is_near(tint_color, [128, 96, 64]), "틴트 {tint_color:?}");
+			let blend_color = read_brightest_color(&capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_fill_color(Color::create_from_bytes(128, 128, 128, 255));
+				graphic.draw_rect(Rect::create(0.0, 0.0, f64::from(TEXT_TARGET_WIDTH), f64::from(TEXT_TARGET_HEIGHT)));
+				graphic.set_blend_mode(BlendMode::Lighten);
+				draw_colored(graphic);
+			}));
+			assert!(is_near(blend_color, [255, 128, 128]), "셰이더 섞기 {blend_color:?}");
+
+			// 바깥선은 획의 양옆 띠 둘.
+			let stroke_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("bold 120px default");
+				graphic.set_stroke_color(Color::create(1.0, 0.0, 0.0, 1.0));
+				graphic.draw_stroke_text("I", 100.0, 200.0, 8.0);
+			});
+			let stroke_row: Vec<bool> = (80..180).map(|column| stroke_pixels[((155 * TEXT_TARGET_WIDTH + column) * 4) as usize] > 128).collect();
+			let mut stroke_pattern = stroke_row.clone();
+			stroke_pattern.dedup();
+			assert_eq!(stroke_pattern, [false, true, false, true, false]);
+			let stroke_width = stroke_row.iter().filter(|is_stroke| **is_stroke).count();
+			assert!((14..=18).contains(&stroke_width), "바깥선 띠 둘의 너비 {stroke_width}");
+
+			// 이모지는 제 색으로.
+			let emoji_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("60px default");
+				graphic.set_fill_color(Color::white());
+				graphic.draw_fill_text("😀", 100.0, 160.0);
+			});
+			let yellow_count = emoji_pixels.chunks_exact(4).filter(|pixel| pixel[0] > 150 && pixel[2] < pixel[0] - 60).count();
+			assert!(yellow_count > 500, "이모지의 노란 화소 {yellow_count}");
+
+			// 안티앨리어싱을 끄면 구운 그림으로 돌아간다.
+			graphic.set_text_antialias_enabled(false);
+			let aliased_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_text_render_mode(TextRenderMode::DistanceField);
+				graphic.set_font_string("20px default");
+				graphic.set_fill_color(Color::white());
+				graphic.draw_fill_text("Dot 글자", 40.0, 100.0);
+			});
+			graphic.set_text_antialias_enabled(true);
+			assert!(aliased_pixels.chunks_exact(4).all(|pixel| pixel[0] == 0 || pixel[0] == 255));
+			assert!(sum_ink(&aliased_pixels) > 50.0 * 255.0);
+
+			// 방식은 상태에 들고, Inherit 는 바꾸지 않는다.
+			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::Bitmap);
+			graphic.set_text_render_mode(TextRenderMode::DistanceField);
+			graphic.set_text_render_mode(TextRenderMode::Inherit);
+			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
 		}
 
 		/// 묶음 CPU 배열은 사각형 512 개로 시작해 모자라면 한도(8192)까지 두 배씩 늘고, 늘려도 쌓인 정점은 그대로다. (원본 ensureBatchVertexCapacity 와 같은 내용)

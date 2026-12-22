@@ -1,7 +1,7 @@
 [package]
 name = "vanilla-engine"
-version = "0.4.2"
-description = "바닐라엔진(Vanilla Engine). vanilla.js 를 러스트로 옮긴 게임 엔진. 데스크탑과 웹(wasm)에서 돈다"
+version = "0.4.3"
+description = "vanilla-engine. vanilla.js 를 러스트로 옮긴 게임 엔진. 데스크탑과 웹(wasm)에서 돈다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다, 라이선스 파일이 없는 크레이트 꾸러미의 고지에 쓰인다)
 authors = ["vanillapunch"]
@@ -27,7 +27,7 @@ tls = ["ewebsock/tls", "dep:rustls"]
 [workspace]
 members = ["macros", "tools/apidoc", "tools/licenses"]
 # 저장소에 둔 남의 크레이트는 워크스페이스 시험과 문서에서 뺀다. (엔진이 경로로 의존한다)
-exclude = ["third_party/rustybuzz", "third_party/ttf-parser"]
+exclude = ["third_party/rustybuzz", "third_party/ttf-parser", "tools/projecttemplate"]
 
 # 툰 강조 찍기 시험. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다, 원본 tests/graphics3d/toonhighlightchrome.test.mjs 와 같은 장면)
 [[test]]
@@ -39,9 +39,19 @@ harness = false
 name = "tooncolorspace"
 harness = false
 
+# 툰 렌더러 비동기 텍스처 짓기 시험. (원본 tests/graphics3d/toontextureasyncchrome.test.mjs 와 같은 검사)
+[[test]]
+name = "toontextureasync"
+harness = false
+
 # 툰 모서리 어둠 찍기 시험. (원본 tests/graphics3d/toonambientocclusionchrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonambientocclusion"
+harness = false
+
+# 툰 캐릭터 캡슐 가림 찍기 시험. (원본 tests/graphics3d/tooncapsuleocclusionchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "tooncapsuleocclusion"
 harness = false
 
 [[test]]
@@ -61,6 +71,30 @@ harness = false
 # 툰 밝기 바닥과 마스크 텍스처 찍기 시험. (원본 tests/graphics3d/toonsurfacechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonsurface"
+harness = false
+
+# 툰 그늘 경계 옮김 텍스처, 밝기 천장, 빛 색 쓰기 몫 찍기 시험. (원본 tests/graphics3d/toonlightadjustchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonlightadjust"
+harness = false
+
+# 툰 해 방향 덮기와 꼭짓점 그늘 찍기 시험. (원본 tests/graphics3d/toonsunvertexchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonsunvertex"
+harness = false
+
+# 툰 여러 줄 램프와 반사 램프 찍기 시험. (원본 tests/graphics3d/toonramprowschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonramprows"
+harness = false
+
+# 툰 림 그늘, 역광, 매트캡 꼴 찍기 시험. (원본 tests/graphics3d/toonedgematcapchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonedgematcap"
+harness = false
+
+[[test]]
+name = "toonhatchingparallaxemission"
 harness = false
 
 # 툰 그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 이방성 하이라이트 찍기 시험. (원본 tests/graphics3d/toonstylizechrome.test.mjs 와 같은 장면)
@@ -133,6 +167,21 @@ harness = false
 name = "pointshadowrange"
 harness = false
 
+# 점광 그림자의 면 경계 찍기 시험. (원본 tests/graphics3d/pointshadowfaceedgechrome.test.mjs 와 같은 값, 같은 장면)
+[[test]]
+name = "pointshadowfaceedge"
+harness = false
+
+# 거리장 글자 찍기 시험. (그 운영체제의 시스템 글꼴, 원본 tests/core/textdistancefieldchrome.test.mjs 와 같은 글자와 배율)
+[[test]]
+name = "textdistancefield"
+harness = false
+
+# 카메라 상대 렌더링 찍기 시험. (원본 tests/graphics3d/camerarelativechrome.test.mjs 와 같은 장면, 같은 값)
+[[test]]
+name = "camerarelative"
+harness = false
+
 # 알파 시험 재질의 그림자 찍기 시험. (원본 tests/graphics3d/toonshadowalphatestchrome.test.mjs 와 같은 장면, 같은 화소 수)
 [[test]]
 name = "toonshadowalphatest"
@@ -148,9 +197,14 @@ harness = false
 name = "gputhroughput"
 harness = false
 
+# 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)
+[[test]]
+name = "skinnedvertexlayout"
+harness = false
+
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
-vanilla-engine-macros = { version = "0.4.2", path = "macros" }
+vanilla-engine-macros = { version = "0.4.3", path = "macros" }
 glow = "0.18"
 fontdue = "0.9"
 # 웹 글꼴(WOFF, WOFF2)을 TTF 로 푼다. (원본 기본 글꼴 DOSGothic 이 .woff)
@@ -177,7 +231,7 @@ icu_segmenter = "2"
 # JsonAsset 이 JSON 을 푼다. (원본 JSON.parse 자리) 객체 키는 적힌 차례를 지킨다. (UIDocument 가 원본 JSON.stringify 와 같은 차례로 쓴다)
 # float_roundtrip 은 소수를 원본 JSON.parse 처럼 가장 가까운 f64 로 읽는다. (끄면 마지막 자리가 하나 어긋날 수 있다, 예: 123456789012345680000)
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-# 초안 SaveGameManager::save 가 Serialize 를 받는다. (serde_json 이 이미 쓰는 크레이트, derive 는 켜지 않는다)
+# SaveGameManager::save 가 Serialize 를 받는다. (serde_json 이 이미 쓰는 크레이트, derive 는 켜지 않는다)
 serde = { version = "1", default-features = false, features = ["std"] }
 # FBX 압축 배열(zlib deflate)을 푼다. (원본 DecompressionStream 자리, 순수 러스트 miniz_oxide 기본 백엔드라 wasm32 에서도 돈다)
 flate2 = "1"
@@ -272,7 +326,7 @@ wayland-client = { version = "0.31", features = ["system"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "WebGl2RenderingContext", "CssStyleDeclaration", "HtmlElement", "KeyboardEvent", "console", "AudioContext", "BaseAudioContext", "OfflineAudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioScheduledSourceNode", "AudioNode", "AudioDestinationNode", "AudioParam", "AudioListener", "PannerNode", "PanningModelType", "DistanceModelType", "GainNode", "OscillatorNode", "OscillatorType", "Response", "Performance", "Navigator", "VisibilityState", "Storage", "HtmlInputElement", "HtmlTextAreaElement", "HtmlHeadElement", "Event", "CompositionEvent", "MouseEvent", "WheelEvent", "MediaQueryList", "TouchEvent", "TouchList", "Touch", "DomRect", "Node", "AddEventListenerOptions", "CanvasRenderingContext2d", "CanvasWindingRule", "CanvasGradient", "CanvasPattern", "Path2d", "TextMetrics", "ImageData", "Blob", "BlobPropertyBag", "Url", "HtmlImageElement", "HtmlAudioElement", "HtmlMediaElement", "MediaElementAudioSourceNode", "MediaError", "Headers", "ReadableStream"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "WebGl2RenderingContext", "CssStyleDeclaration", "HtmlElement", "KeyboardEvent", "console", "AudioContext", "BaseAudioContext", "OfflineAudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioScheduledSourceNode", "AudioNode", "AudioDestinationNode", "AudioParam", "AudioListener", "PannerNode", "PanningModelType", "DistanceModelType", "GainNode", "OscillatorNode", "OscillatorType", "Response", "Performance", "Navigator", "VisibilityState", "Storage", "HtmlInputElement", "HtmlTextAreaElement", "HtmlHeadElement", "Event", "CompositionEvent", "MouseEvent", "WheelEvent", "MediaQueryList", "TouchEvent", "TouchList", "Touch", "DomRect", "Node", "AddEventListenerOptions", "CanvasRenderingContext2d", "CanvasWindingRule", "CanvasGradient", "CanvasPattern", "Path2d", "TextMetrics", "ImageData", "Blob", "BlobPropertyBag", "Url", "HtmlImageElement", "HtmlAudioElement", "HtmlMediaElement", "MediaElementAudioSourceNode", "MediaError", "Headers", "ReadableStream", "ImageBitmap", "ImageBitmapOptions", "PremultiplyAlpha", "ColorSpaceConversion"] }
 
 # 출시 빌드. (한 덩어리로 묶어 최적화하고 디버그 기호를 뺀다. 이 저장소를 맨 위로 빌드할 때만 쓰인다)
 [profile.release]

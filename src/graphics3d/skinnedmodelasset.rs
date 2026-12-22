@@ -25,6 +25,7 @@
 // 포함 모듈 목록.
 //==============================================================================
 use crate::core::glcontext::GlContext;
+use crate::core::graphic::GlVertexArray;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::material::Material;
 use crate::graphics3d::skinnedmodel::{AnimationClip, Drawable, Skin, SkinnedModelNode};
@@ -112,6 +113,8 @@ pub struct SkinnedModelAsset {
 	skin_list: Vec<Skin>,
 	animation_list: Rc<RefCell<Vec<AnimationClip>>>,
 	buffer_byte_count: usize,
+	/// 표준이 아닌 꼭짓점 꼴의 버텍스 어레이. ((원형 드로어블의 버텍스 어레이, 꼴 열쇠, 그 꼴로 지은 버텍스 어레이), SkinnedModel::read_drawable_vertex_array 가 처음 쓸 때 짓는다)
+	layout_vertex_array_list: RefCell<Vec<(GlVertexArray, String, GlVertexArray)>>,
 }
 
 impl SkinnedModelAsset {
@@ -138,6 +141,7 @@ impl SkinnedModelAsset {
 			skin_list: content.skin_list,
 			animation_list: content.animation_list,
 			buffer_byte_count: content.buffer_byte_count,
+			layout_vertex_array_list: RefCell::new(Vec::new()),
 		}
 	}
 
@@ -350,6 +354,11 @@ impl SkinnedModelAsset {
 	/// GPU 자원 지우기. (원형 드로어블의 버텍스 어레이, 버퍼, 모프 텍스처와 머티리얼 원형의 텍스처)
 	//==============================================================================
 	fn destroy_resources(&self, gl: &GlContext) {
+		for (_source_vertex_array, _layout_key, vertex_array) in self.layout_vertex_array_list.borrow_mut().drain(..) {
+			unsafe {
+				crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
+			}
+		}
 		for drawable in self.drawable_list.borrow_mut().drain(..) {
 			unsafe {
 				crate::core::glstatecache::delete_vertex_array(gl, drawable.vertex_array);
@@ -482,6 +491,32 @@ impl SkinnedModelAsset {
 	//==============================================================================
 	pub fn get_animation_list(&self) -> &Rc<RefCell<Vec<AnimationClip>>> {
 		&self.animation_list
+	}
+
+	//==============================================================================
+	/// 꼭짓점 꼴의 버텍스 어레이 찾기. (원형 드로어블의 표준 꼴 버텍스 어레이와 꼴 열쇠로, 없으면 None, 원본 findLayoutVertexArray)
+	///
+	/// # 인자
+	/// - `source_vertex_array`: 원형 드로어블의 버텍스 어레이. (인스턴스 드로어블도 같은 것)
+	/// - `layout_key`: SkinnedModel::read_vertex_layout 이 낸 꼴의 key.
+	///
+	/// # 돌려줌
+	/// 지어 둔 버텍스 어레이.
+	//==============================================================================
+	pub(crate) fn find_layout_vertex_array(&self, source_vertex_array: GlVertexArray, layout_key: &str) -> Option<GlVertexArray> {
+		self.layout_vertex_array_list.borrow().iter().find(|(source, key, _vertex_array)| *source == source_vertex_array && key == layout_key).map(|(_source, _key, vertex_array)| *vertex_array)
+	}
+
+	//==============================================================================
+	/// 꼭짓점 꼴의 버텍스 어레이 맡기기. (마지막 인스턴스가 destroy 할 때 같이 지운다, 원본 addLayoutVertexArray)
+	///
+	/// # 인자
+	/// - `source_vertex_array`: 원형 드로어블의 버텍스 어레이.
+	/// - `layout_key`: 꼴의 key.
+	/// - `vertex_array`: 그 꼴로 지은 버텍스 어레이.
+	//==============================================================================
+	pub(crate) fn add_layout_vertex_array(&self, source_vertex_array: GlVertexArray, layout_key: String, vertex_array: GlVertexArray) {
+		self.layout_vertex_array_list.borrow_mut().push((source_vertex_array, layout_key, vertex_array));
 	}
 }
 

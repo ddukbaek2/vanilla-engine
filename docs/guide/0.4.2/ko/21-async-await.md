@@ -1,6 +1,6 @@
 # async/await
 
-원본 vanilla.js 는 브라우저가 Promise 를 돌리고, `async` 함수는 `await` 에서 멈췄다가 Promise 가 풀리면 이어 갑니다. `async load`, `await asset.load(경로)`, `await Wait.seconds(1)`, `fadeScreen(async () => ...)` 가 모두 이 위에 있습니다. 바닐라엔진은 엔진이 스레드 하나짜리 실행기를 품고, 같은 꼴의 코드를 러스트의 `async`/`await` 로 씁니다. 외부 런타임은 쓰지 않고 데스크탑과 웹이 같은 코드로 돌며, 퓨처는 `Send` 가 아니어도 됩니다. (`Rc` 를 들어도 됩니다)
+원본 vanilla.js 는 브라우저가 Promise 를 돌리고, `async` 함수는 `await` 에서 멈췄다가 Promise 가 풀리면 이어 갑니다. `async load`, `await asset.load(경로)`, `await Wait.seconds(1)`, `fadeScreen(async () => ...)` 가 모두 이 위에 있습니다. vanilla-engine 은 엔진이 스레드 하나짜리 실행기를 품고, 같은 꼴의 코드를 러스트의 `async`/`await` 로 씁니다. 외부 런타임은 쓰지 않고 데스크탑과 웹이 같은 코드로 돌며, 퓨처는 `Send` 가 아니어도 됩니다. (`Rc` 를 들어도 됩니다)
 
 이 장에서는 작업을 맡기는 법, 작업 안에서 씬과 엔진을 만지는 `with`, 기다릴 수 있는 것들, 씬 불러오기와 내리기를 작업에 맡기는 법, `Promise` 로 콜백을 기다리는 법, 화면 페이드, 작업이 도는 차례, 원본과 다른 점을 차례로 봅니다. 이 장은 러스트 판에만 있습니다.
 

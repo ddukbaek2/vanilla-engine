@@ -647,6 +647,10 @@ assert!(SpriteAtlas::find_frame("right").is_none());
 - Without await, call `load` in `load`, hand the JSON to the scene with `track_json_asset(&mut scene_base)`, and call `update(engine)` in `draw_on_load` or `tick` until `is_loaded()` is true. The page images are requested by `update` after the JSON arrives.
 - While loading again, the previously loaded pieces stay in use, like the original.
 
+## Supported formats and decoding
+
+- Images (png, jpg, webp, first frame of gif, bmp, ico, svg, avif), text, JSON, binary, fonts (ttf, otf, woff, woff2), and audio (Opus and Vorbis in webm and ogg, mp3, wav, flac, AAC in m4a and aac) are supported. On desktop the engine decodes them, and on the web the browser does, as in the original. Desktop images convert embedded color profiles (cICP, iCCP, gAMA and cHRM in PNG, ICC in JPEG, ICCP in WebP, ICC and nclx in AVIF) to sRGB like Chrome (PNG, WebP, AVIF, and JPEG match Chrome 158 bit for bit). JPEG is decoded by the engine's own decoder (the same integer arithmetic as Chrome's libjpeg-turbo, baseline, progressive, lossless, CMYK and YCCK, EXIF orientation), and animated AVIF uses the first frame, like Chrome. Desktop audio is decoded by the same decoders as Chrome decodeAudioData (symphonia for FLAC, MP3, PCM, and Vorbis, which Chrome uses), including trimming at both ends and conversion to 44100 Hz (a port of Chromium's SincResampler), so lengths and samples match Chrome. (The 27 files in `tests/assets/audio` are compared with Chrome 158 results. HE-AAC v1, v2 and 5.1 AAC are also decoded)
+
 ## Things to watch
 
 - The original `load` throws on failure. The Rust version has no exceptions: the load handle finishes as a failure (`is_failed()`, `get_error_message()`), and awaiting it gives `Err(reason)`. The scene counts failed assets as finished.

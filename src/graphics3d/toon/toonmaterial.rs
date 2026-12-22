@@ -1,6 +1,7 @@
 //==============================================================================
 //! 툰 머티리얼과 인스턴스 꼴. (vanilla.js graphics3d/toon/toonmaterial.js)
 //! - ToonMaterial: ToonRenderer 의 몸 셰이더에 끼울 셰이더 조각, 게임마다의 확장 자리.
+//!   번호, 이름, 조각과 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 든다. 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다.
 //!   엔진의 표준 기능(텍스처, 빛, 틴트, 섞기)으로 되지 않는 무늬나 연출만 조각으로 넣는다. 조각이 없는 칸은 엔진의 빈 함수가 들어간다.
 //!   - uniform_chunk: 조각 셰이더의 맨 위 칸에 들어간다. 유니폼, 상수, 함수, 정점 조각이 내보낸 in 을 적는다.
 //!   - surface_chunk: void applySurface(inout ToonSurface surface) 를 정의한다. 엔진이 꼭짓점 색, 텍스처, 데칼을 셈한 뒤, 틴트와 빛 전에 부른다.
@@ -64,30 +65,10 @@
 //! ```
 //! <!-- image: toon-material.webp -->
 //==============================================================================
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use crate::graphics3d::materialbase::{CullMode, MaterialBase};
 
-/// 인스턴스 꼴에 넣을 수 있는 사용자 어트리뷰트 수의 상한. (어트리뷰트 자리 13, 14, 15)
-pub const TOON_MAXIMUM_INSTANCE_ATTRIBUTES: usize = 3;
-
-/// 사용자 인스턴스 어트리뷰트의 첫 자리.
-pub const TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION: u32 = 13;
-
-/// 인스턴스 꼴에서 엔진이 모형 행렬로 읽는 이름. (수 16)
-pub const TOON_INSTANCE_MATRIX_NAME: &str = "instanceMatrix";
-
-/// 인스턴스 꼴에서 엔진이 곱하는 색으로 읽는 이름. (수 4)
-pub const TOON_INSTANCE_TINT_NAME: &str = "instanceTint";
-
-/// 인스턴스 꼴에서 화면 공간 바깥선이 인스턴스마다의 선 번호로 읽는 이름. (수 1, 1 ~ TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID)
-pub const TOON_INSTANCE_LINE_ID_NAME: &str = "instanceLineId";
-
-/// 선 번호 어트리뷰트의 자리. (사용자 어트리뷰트의 마지막 자리, 선의 판 셰이더가 이 자리에서 읽는다)
-pub const TOON_INSTANCE_LINE_ID_LOCATION: u32 = TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + TOON_MAXIMUM_INSTANCE_ATTRIBUTES as u32 - 1;
-
-/// 머티리얼과 인스턴스 꼴마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 기본)
-static NEXT_MATERIAL_ID: AtomicU32 = AtomicU32::new(1);
-static NEXT_INSTANCE_LAYOUT_ID: AtomicU32 = AtomicU32::new(1);
+pub use crate::graphics3d::renderer3d::{ToonInstanceAttribute, TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION, TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_LINE_ID_NAME, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME, TOON_MAXIMUM_INSTANCE_ATTRIBUTES};
+use crate::graphics3d::renderer3d::InstanceLayout3D;
 
 //==============================================================================
 /// 섞는 방식. (Alpha 는 곧은 알파 SRC_ALPHA, Premultiplied 는 미리 곱한 알파 ONE, Additive 는 더하기 ONE, ONE)
@@ -147,6 +128,117 @@ pub enum ToonShadeColorBlend {
 	Multiply,
 	/// 그늘 쪽 바탕색을 텍셀로 바꾼다.
 	Replace,
+}
+
+//==============================================================================
+/// 해 방향 덮기(그리기 꼴 sun_direction_override)의 방향을 읽는 공간. (Object 는 모형 행렬, View 는 카메라, World 는 월드 그대로, 원본 ToonSunDirectionSpace)
+/// - Object 는 모형이 돌면 빛도 같이 돌아 모형의 같은 쪽이 늘 밝고, View 는 카메라가 돌아도 화면의 같은 쪽이 밝다. (lilToon 의 オブジェクトの向きに追従, 길티기어 Xrd 의 캐릭터마다 빛 방향)
+///
+/// # 예제
+/// 모형을 돌려도 모형의 왼쪽 위가 밝게
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonSunDirectionSpace, Vector3};
+///
+/// fn draw_object_lit(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_rotation_y(1.2), ToonDrawOptions { sun_direction_override: Some([1.0, -1.0, -0.5]), sun_direction_space: ToonSunDirectionSpace::Object, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonSunDirectionSpace {
+	/// 모형 행렬의 3x3 을 곱한다. (원본 "object")
+	#[default]
+	Object,
+	/// 보기 회전의 역(전치)을 곱한다. (카메라 공간의 방향, 원본 "view")
+	View,
+	/// 월드 방향 그대로. (원본 "world")
+	World,
+}
+
+//==============================================================================
+/// 해 방향 덮기를 장면 해 방향과 합치는 방식. (Replace 는 덮은 방향으로 바꿈, Add 는 장면 해 방향에 더해 정규화, 원본 ToonSunDirectionBlend)
+/// - Replace 는 유니티 툰 셰이더의 내장 빛 방향(_Is_BLD), Add 는 lilToon 의 ライト方向のオーバーライド 꼴이다.
+///
+/// # 예제
+/// 장면 해에 위쪽 빛을 조금 더하기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonSunDirectionBlend, ToonSunDirectionSpace, Vector3};
+///
+/// fn draw_added_sun(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { sun_direction_override: Some([0.0, -0.5, 0.0]), sun_direction_space: ToonSunDirectionSpace::World, sun_direction_blend: ToonSunDirectionBlend::Add, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonSunDirectionBlend {
+	/// 덮은 방향으로 바꾼다. (원본 "replace")
+	#[default]
+	Replace,
+	/// 장면 해 방향(길이 1)에 덮은 방향(준 길이가 무게)을 더해 정규화한다. (원본 "add")
+	Add,
+}
+
+//==============================================================================
+/// 꼭짓점 무늬 칸(vertexDetail, vec4)의 채널. (그리기 꼴 vertex_shade_offset_channel, vertex_diffuse_channel 이 고른다, 원본 ToonVertexDetailChannel)
+///
+/// # 예제
+/// 무늬 칸 x 로 그늘 문턱을 옮기고 y 로 확산 세기를 줄이기
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonVertexDetailChannel, Vector3};
+///
+/// fn draw_vertex_shaded(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { detail: [0.7, 0.4, 0.0, 0.0], ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { vertex_shade_offset_channel: Some(ToonVertexDetailChannel::X), vertex_diffuse_channel: Some(ToonVertexDetailChannel::Y), ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToonVertexDetailChannel {
+	/// 무늬 칸 첫째. (GLB 의 ToonVertexColorUsage::Detail 이면 COLOR_0 의 R, 원본 "x")
+	X,
+	/// 둘째. (G, 원본 "y")
+	Y,
+	/// 셋째. (B, 원본 "z")
+	Z,
+	/// 넷째. (A, 원본 "w")
+	W,
+}
+
+impl ToonVertexDetailChannel {
+	//==============================================================================
+	/// 채널 번호. (X 0, Y 1, Z 2, W 3, 셰이더의 vertexShadeSettings 에 올리는 값, 원본 readVertexDetailChannelIndex)
+	//==============================================================================
+	pub(crate) fn get_index(self) -> usize {
+		match self {
+			ToonVertexDetailChannel::X => 0,
+			ToonVertexDetailChannel::Y => 1,
+			ToonVertexDetailChannel::Z => 2,
+			ToonVertexDetailChannel::W => 3,
+		}
+	}
 }
 
 //==============================================================================
@@ -229,10 +321,8 @@ pub struct ToonMaterialChunks {
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct ToonMaterial {
-	id: u32,
-	chunks: ToonMaterialChunks,
-	/// 유니폼 조각의 샘플러 수. (원본 #samplerCount, 조각이 바뀌지 않아 지을 때 센다)
-	sampler_count: usize,
+	/// 번호, 이름, 조각과 재질 상태, 샘플러 수. (원본은 MaterialBase 를 상속한다, 면 버리기 처음 값 Back, 안개 받음 처음 값 false)
+	material_base: MaterialBase,
 }
 
 impl ToonMaterial {
@@ -246,8 +336,31 @@ impl ToonMaterial {
 	/// 새 머티리얼. (번호는 머티리얼마다 다르다)
 	//==============================================================================
 	pub fn new(chunks: ToonMaterialChunks) -> ToonMaterial {
-		let sampler_count = read_sampler_count(&chunks.uniform_chunk);
-		ToonMaterial { id: NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed), chunks, sampler_count }
+		let material_base = MaterialBase::new(chunks);
+		material_base.initialize_defaults(CullMode::Back, false);
+		ToonMaterial { material_base }
+	}
+
+	//==============================================================================
+	/// 재질 바탕 반환. (그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개, 원본은 ToonMaterial 이 MaterialBase 를 상속해 바로 부른다)
+	/// - 재질 상태는 이 판에서 렌더러가 아직 읽지 않는다.
+	///
+	/// # 돌려줌
+	/// 이 머티리얼의 재질 바탕.
+	///
+	/// # 예제
+	/// 툰 재질의 처음 값 읽기
+	/// ```rust
+	/// use vanilla::{CullMode, ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// assert_eq!(material.get_material_base().get_cull_mode(), CullMode::Back);
+	/// assert!(!material.get_material_base().get_receives_fog());
+	/// assert_eq!(material.get_material_base().get_id(), material.get_id());
+	/// ```
+	//==============================================================================
+	pub fn get_material_base(&self) -> &MaterialBase {
+		&self.material_base
 	}
 
 	//==============================================================================
@@ -257,7 +370,7 @@ impl ToonMaterial {
 	/// 머티리얼 번호.
 	//==============================================================================
 	pub fn get_id(&self) -> u32 {
-		self.id
+		self.material_base.get_id()
 	}
 
 	//==============================================================================
@@ -267,7 +380,7 @@ impl ToonMaterial {
 	/// 이름. (주지 않았으면 빈 글)
 	//==============================================================================
 	pub fn get_name(&self) -> &str {
-		&self.chunks.name
+		self.material_base.get_name()
 	}
 
 	//==============================================================================
@@ -277,7 +390,7 @@ impl ToonMaterial {
 	/// 유니폼 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_uniform_chunk(&self) -> &str {
-		&self.chunks.uniform_chunk
+		self.material_base.get_uniform_chunk()
 	}
 
 	//==============================================================================
@@ -287,7 +400,7 @@ impl ToonMaterial {
 	/// 표면 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_surface_chunk(&self) -> &str {
-		&self.chunks.surface_chunk
+		self.material_base.get_surface_chunk()
 	}
 
 	//==============================================================================
@@ -297,7 +410,7 @@ impl ToonMaterial {
 	/// 빛 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_light_chunk(&self) -> &str {
-		&self.chunks.light_chunk
+		self.material_base.get_light_chunk()
 	}
 
 	//==============================================================================
@@ -307,11 +420,11 @@ impl ToonMaterial {
 	/// 정점 조각. (없으면 빈 글)
 	//==============================================================================
 	pub fn get_vertex_chunk(&self) -> &str {
-		&self.chunks.vertex_chunk
+		self.material_base.get_vertex_chunk()
 	}
 
 	//==============================================================================
-	/// 유니폼 조각이 선언한 샘플러 수. (원본 getSamplerCount, 몸 조각 셰이더의 샘플러 한도 TOON_MAXIMUM_SOLID_SAMPLERS 를 셀 때 렌더러가 쓴다)
+	/// 유니폼 조각이 선언한 샘플러 수. (원본 getSamplerCount, 몸 조각 셰이더의 샘플러 한도 TOON_MAXIMUM_SOLID_SAMPLERS 를 셀 때 렌더러가 쓴다, MaterialBase::get_sampler_count 와 같은 값)
 	/// - 주석을 빼고 uniform 선언 가운데 형식이 sampler 인 것(sampler2D, samplerCube, isampler2D 같은 것)을 센다. 배열은 원소 수다.
 	/// - 쓰지 않는 선언도 센다. (셰이더 컴파일러가 빼 줄지는 기기마다 달라 어느 기기에서나 같게 센다)
 	///
@@ -328,341 +441,23 @@ impl ToonMaterial {
 	/// ```
 	//==============================================================================
 	pub fn get_sampler_count(&self) -> usize {
-		self.sampler_count
+		self.material_base.get_sampler_count()
 	}
 }
 
 //==============================================================================
-/// GLSL 글의 sampler 유니폼 수 세기. (원본 readSamplerCount, ToonMaterial::get_sampler_count)
-/// - 원본 정규식과 같은 꼴을 읽는다: 블록 주석, 줄 주석을 빈칸으로 바꾼 뒤 `\buniform\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+([^;{]+);`.
-///   형식이 `^[iu]?sampler` 로 시작하는 것만 세고, 선언자를 쉼표로 나눠 `[숫자]` 가 있으면 그 수, 없으면 하나.
-//==============================================================================
-fn read_sampler_count(source: &str) -> usize {
-	let text = remove_line_comments(&remove_block_comments(source));
-	let bytes = text.as_bytes();
-	let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-	let is_space = |byte: u8| byte.is_ascii_whitespace() || byte == 0x0b;
-	// 낱말(\w+) 끝 자리.
-	let read_word_end = |start: usize| {
-		let mut end = start;
-		while end < bytes.len() && is_word(bytes[end]) {
-			end += 1;
-		}
-		end
-	};
-	// 빈칸(\s+) 끝 자리. (빈칸이 없으면 start 그대로)
-	let read_space_end = |start: usize| {
-		let mut end = start;
-		while end < bytes.len() && is_space(bytes[end]) {
-			end += 1;
-		}
-		end
-	};
-	let mut count = 0;
-	let mut position = 0;
-	while let Some(found) = text[position..].find("uniform") {
-		let start = position + found;
-		position = start + 1;
-		if start > 0 && is_word(bytes[start - 1]) {
-			continue;
-		}
-		let mut cursor = read_space_end(start + "uniform".len());
-		if cursor == start + "uniform".len() {
-			continue;
-		}
-		// 정밀도는 있어도 되고 없어도 된다. (정밀도 뒤에 빈칸이 없으면 정밀도를 형식으로 본다)
-		let precision_end = read_word_end(cursor);
-		if matches!(&text[cursor..precision_end], "lowp" | "mediump" | "highp") {
-			let after_precision = read_space_end(precision_end);
-			if after_precision > precision_end && read_word_end(after_precision) > after_precision {
-				cursor = after_precision;
-			}
-		}
-		let type_end = read_word_end(cursor);
-		if type_end == cursor {
-			continue;
-		}
-		let declarator_start = read_space_end(type_end);
-		if declarator_start == type_end {
-			continue;
-		}
-		let Some(declarator_length) = text[declarator_start..].find([';', '{']) else {
-			continue;
-		};
-		if declarator_length == 0 || bytes[declarator_start + declarator_length] == b'{' {
-			continue;
-		}
-		let type_name = &text[cursor..type_end];
-		position = declarator_start + declarator_length + 1;
-		if !(type_name.starts_with("sampler") || type_name.starts_with("isampler") || type_name.starts_with("usampler")) {
-			continue;
-		}
-		for declarator in text[declarator_start..declarator_start + declarator_length].split(',') {
-			count += read_array_size(declarator).unwrap_or(1);
-		}
-	}
-	count
-}
-
-//==============================================================================
-/// 선언자의 배열 크기. (원본 /\[\s*(\d+)\s*\]/, 처음 맞는 것, 없으면 None)
-//==============================================================================
-fn read_array_size(declarator: &str) -> Option<usize> {
-	let mut rest = declarator;
-	while let Some(open) = rest.find('[') {
-		let inside = &rest[open + 1..];
-		let trimmed = inside.trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}');
-		let digit_length = trimmed.bytes().take_while(|byte| byte.is_ascii_digit()).count();
-		if digit_length > 0 && trimmed[digit_length..].trim_start_matches(|character: char| character.is_ascii_whitespace() || character == '\u{b}').starts_with(']') {
-			return trimmed[..digit_length].parse().ok();
-		}
-		rest = inside;
-	}
-	None
-}
-
-//==============================================================================
-/// 블록 주석을 빈칸 하나로. (원본 /\/\*[\s\S]*?\*\//g, 닫지 않은 주석은 그대로)
-//==============================================================================
-fn remove_block_comments(source: &str) -> String {
-	let mut result = String::with_capacity(source.len());
-	let mut rest = source;
-	while let Some(open) = rest.find("/*") {
-		let Some(close) = rest[open + 2..].find("*/") else {
-			break;
-		};
-		result.push_str(&rest[..open]);
-		result.push(' ');
-		rest = &rest[open + 2 + close + 2..];
-	}
-	result.push_str(rest);
-	result
-}
-
-//==============================================================================
-/// 줄 주석을 빈칸 하나로. (원본 /\/\/[^\n]*/g, 줄바꿈은 남긴다)
-//==============================================================================
-fn remove_line_comments(source: &str) -> String {
-	let mut result = String::with_capacity(source.len());
-	let mut rest = source;
-	while let Some(open) = rest.find("//") {
-		result.push_str(&rest[..open]);
-		result.push(' ');
-		rest = &rest[open + 2..];
-		rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
-	}
-	result.push_str(rest);
-	result
-}
-
-//==============================================================================
-/// 인스턴스 어트리뷰트 하나. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
+/// 인스턴스 꼴. (옛 이름, Renderer3D 가 쓰는 InstanceLayout3D 와 같은 타입)
 ///
 /// # 예제
-/// 사용자 어트리뷰트의 자리 읽기
+/// 옛 이름으로 꼴 짓기
 /// ```rust
-/// use vanilla::ToonInstanceLayout;
+/// use vanilla::{InstanceLayout3D, ToonInstanceLayout};
 ///
-/// let layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceShape", 4)]).unwrap();
-/// let attributes = layout.get_attributes();
-/// assert_eq!(attributes[0].location, None);
-/// assert_eq!((attributes[1].offset, attributes[1].location), (16, Some(13)));
+/// let layout: InstanceLayout3D = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4)]).unwrap();
+/// assert_eq!(layout.get_float_count(), 20);
 /// ```
 //==============================================================================
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToonInstanceAttribute {
-	/// 이름. (셰이더의 in 이름, instanceMatrix 와 instanceTint 는 엔진이 읽는다)
-	pub name: String,
-	/// 수 개수. (instanceMatrix 16, instanceTint 4, 사용자 어트리뷰트 1 ~ 4)
-	pub size: usize,
-	/// 인스턴스 하나 안에서의 자리. (수 단위)
-	pub offset: usize,
-	/// 어트리뷰트 자리. (사용자 어트리뷰트와 instanceLineId 만 Some, 사용자 어트리뷰트는 TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION 부터 차례로)
-	pub location: Option<u32>,
-}
-
-//==============================================================================
-/// 인스턴스 꼴. (머리말 참고, 어트리뷰트 이름과 크기의 차례)
-///
-/// # 예제
-/// 행렬 없이 자리와 크기만 담는 꼴
-/// ```rust,no_run
-/// use vanilla::{ToonBufferUsage, ToonInstanceBuffer, ToonInstanceLayout, ToonMaterialChunks, ToonRenderer};
-///
-/// fn create_scatter(gl: &vanilla::GlContext, renderer: &mut ToonRenderer) -> Result<ToonInstanceBuffer, String> {
-/// 	let instance_layout = ToonInstanceLayout::new(&[("instanceOffset", 3), ("instanceScale", 1), ("instanceTint", 4)])?;
-/// 	let material = renderer.create_material(ToonMaterialChunks {
-/// 		name: String::from("scatter"),
-/// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition = vertex.localPosition * instanceScale + instanceOffset; }"),
-/// 		..ToonMaterialChunks::default()
-/// 	});
-/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout), false);
-/// 	let data = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.5, 1.0, 0.6, 0.6, 1.0];
-/// 	renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)
-/// }
-/// ```
-//==============================================================================
-#[derive(Clone, Debug)]
-pub struct ToonInstanceLayout {
-	id: u32,
-	attribute_list: Vec<ToonInstanceAttribute>,
-	float_count: usize,
-	has_matrix: bool,
-	has_tint: bool,
-	has_line_id: bool,
-}
-
-//==============================================================================
-/// 셰이더 이름으로 쓸 수 있는지. (글자나 _ 로 시작하고 글자, 숫자, _ 만)
-//==============================================================================
-fn is_shader_name(name: &str) -> bool {
-	let mut characters = name.chars();
-	match characters.next() {
-		Some(first) if first.is_ascii_alphabetic() || first == '_' => {
-			characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-		}
-		_ => {
-			false
-		}
-	}
-}
-
-impl ToonInstanceLayout {
-	//==============================================================================
-	/// 생성. ((이름, 크기) 목록, 이름이 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 너무 많으면 Err)
-	///
-	/// # 인자
-	/// - `attributes`: (이름, 크기) 의 배열.
-	///
-	/// # 돌려줌
-	/// 지은 꼴. 이름이 셰이더 이름이 아니거나 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 TOON_MAXIMUM_INSTANCE_ATTRIBUTES 개를 넘으면 Err(까닭 글).
-	//==============================================================================
-	pub fn new(attributes: &[(&str, usize)]) -> Result<ToonInstanceLayout, String> {
-		let mut attribute_list = Vec::new();
-		let mut float_count = 0;
-		let mut has_matrix = false;
-		let mut has_tint = false;
-		let mut name_set = HashSet::new();
-		let mut custom_count = 0usize;
-		let has_line_id = attributes.iter().any(|(name, _)| *name == TOON_INSTANCE_LINE_ID_NAME);
-		let maximum_custom_count = if has_line_id { TOON_MAXIMUM_INSTANCE_ATTRIBUTES - 1 } else { TOON_MAXIMUM_INSTANCE_ATTRIBUTES };
-		for (name, size) in attributes.iter().copied() {
-			if !is_shader_name(name) || !name_set.insert(name) {
-				return Err(format!("인스턴스 어트리뷰트 이름이 맞지 않는다: {}", name));
-			}
-			let mut location = None;
-			if name == TOON_INSTANCE_MATRIX_NAME {
-				if size != 16 {
-					return Err(String::from("instanceMatrix 의 크기는 16 이다."));
-				}
-				has_matrix = true;
-			}
-			else if name == TOON_INSTANCE_TINT_NAME {
-				if size != 4 {
-					return Err(String::from("instanceTint 의 크기는 4 이다."));
-				}
-				has_tint = true;
-			}
-			else if name == TOON_INSTANCE_LINE_ID_NAME {
-				if size != 1 {
-					return Err(String::from("instanceLineId 의 크기는 1 이다."));
-				}
-				location = Some(TOON_INSTANCE_LINE_ID_LOCATION);
-			}
-			else {
-				if !(1..=4).contains(&size) {
-					return Err(format!("인스턴스 어트리뷰트 {} 의 크기는 1 ~ 4 이다.", name));
-				}
-				if custom_count >= maximum_custom_count {
-					return Err(format!("사용자 인스턴스 어트리뷰트는 {} 개까지다. (instanceLineId 가 있으면 하나 적다)", maximum_custom_count));
-				}
-				location = Some(TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + custom_count as u32);
-				custom_count += 1;
-			}
-			attribute_list.push(ToonInstanceAttribute { name: String::from(name), size, offset: float_count, location });
-			float_count += size;
-		}
-		Ok(ToonInstanceLayout { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id })
-	}
-
-	//==============================================================================
-	/// 번호 반환. (꼴마다 다르다)
-	///
-	/// # 돌려줌
-	/// 꼴 번호.
-	//==============================================================================
-	pub fn get_id(&self) -> u32 {
-		self.id
-	}
-
-	//==============================================================================
-	/// 어트리뷰트 목록 반환.
-	///
-	/// # 돌려줌
-	/// 어트리뷰트 목록. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
-	//==============================================================================
-	pub fn get_attributes(&self) -> &[ToonInstanceAttribute] {
-		&self.attribute_list
-	}
-
-	//==============================================================================
-	/// 인스턴스 하나의 수 개수.
-	///
-	/// # 돌려줌
-	/// 인스턴스 하나의 수 개수.
-	//==============================================================================
-	pub fn get_float_count(&self) -> usize {
-		self.float_count
-	}
-
-	//==============================================================================
-	/// 모형 행렬이 있는지.
-	///
-	/// # 돌려줌
-	/// instanceMatrix 가 있으면 true.
-	//==============================================================================
-	pub fn has_matrix(&self) -> bool {
-		self.has_matrix
-	}
-
-	//==============================================================================
-	/// 틴트가 있는지.
-	///
-	/// # 돌려줌
-	/// instanceTint 가 있으면 true.
-	//==============================================================================
-	pub fn has_tint(&self) -> bool {
-		self.has_tint
-	}
-
-	//==============================================================================
-	/// 인스턴스마다의 선 번호가 있는지.
-	///
-	/// # 돌려줌
-	/// instanceLineId 가 있으면 true.
-	//==============================================================================
-	pub fn has_line_id(&self) -> bool {
-		self.has_line_id
-	}
-
-	//==============================================================================
-	/// 사용자 어트리뷰트의 셰이더 선언. (in float / vec2 / vec3 / vec4 이름;)
-	///
-	/// # 돌려줌
-	/// 사용자 어트리뷰트마다 한 줄인 in 선언. (없으면 빈 글)
-	//==============================================================================
-	pub fn read_declaration_source(&self) -> String {
-		let type_names = ["", "float", "vec2", "vec3", "vec4"];
-		let mut source = String::new();
-		for attribute in self.attribute_list.iter() {
-			if attribute.location.is_none() {
-				continue;
-			}
-			source.push_str(&format!("in {} {};\n", type_names[attribute.size], attribute.name));
-		}
-		source
-	}
-}
+pub type ToonInstanceLayout = InstanceLayout3D;
 
 #[cfg(test)]
 mod tests {

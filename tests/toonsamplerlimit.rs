@@ -3,7 +3,8 @@
 //! - 머티리얼 텍스처(유니폼 조각의 sampler)와 그 그리기가 켠 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS(16)를 넘는 그리기는
 //!   기기와 상관없이 짓지 않고 건너뛰며(그림자, 바깥선, 몸 모두) 엔진 오류 길(ShaderBuildFailed)로 무엇이 몇 개인지 한 번 알린다.
 //! - 넘지 않는 그리기는 그대로 그린다. 모든 갈래를 켠 몸이 한도를 넘는 머티리얼도 그리기가 켠 갈래가 적으면 그 갈래만 지은 몸으로 그린다.
-//! - 모서리 어둠 샘플러를 더해야 넘는 그리기는 모서리 어둠 없이 그리고 알린다. prepare_material 은 모든 갈래를 켠 몸이 넘으면 false 와 알림이다.
+//! - 모서리 어둠 샘플러를 더해야 넘는 그리기는 모서리 어둠 없이 그리고 알린다. prepare_material 은 모든 갈래를 켠 몸이 넘으면 false 와 콘솔 경고이고, 그리기는 되므로 오류 길로는 알리지 않는다.
+//! - 컨트롤 텍스처(control_texture, 머리카락 이동을 켠 그리기)도 내장 샘플러로 센다. 옛 꼴 hair_shift_texture 로 그린 넘는 그리기도 같은 셈으로 건너뛴다.
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 192 x 96 프레임버퍼(RGBA8, 깊이 24, MSAA 없음)에 그린다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test toonsamplerlimit
@@ -11,7 +12,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use vanilla::core::graphic::{GlFramebuffer, GlTexture};
-use vanilla::{create_sphere_geometry, read_toon_solid_sampler_count, Engine, EngineConfiguration, GlContext, GraphicError, GraphicErrorKind, GraphicErrorListener, Matrix4, MeshBuilder, ToonDrawOptions, ToonLightSet, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonProgramKind, ToonRenderer, ToonTextureOptions, Vector3, TOON_MAXIMUM_SOLID_SAMPLERS};
+use vanilla::{create_sphere_geometry, read_toon_solid_sampler_count, Engine, EngineConfiguration, GlContext, GraphicError, GraphicErrorKind, GraphicErrorListener, Matrix4, MeshBuilder, ToonDrawOptions, ToonLightSet, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonProgramKind, ToonRenderer, ToonTextureOptions, Vector3, TOON_MAXIMUM_SOLID_SAMPLERS};
 
 /// 찍는 너비. (원본 캔버스와 같다)
 const WIDTH: usize = 192;
@@ -143,7 +144,9 @@ fn main() {
 	}
 	let mut ramp_light_set = ToonLightSet::new();
 	ramp_light_set.set_ramp_texture(Some(renderer.create_texture(gl, 8, 1, &ramp_data, ToonTextureOptions::default()).expect("램프 텍스처")), true);
-	// 내장 샘플러를 모두 켜는 그리기 꼴. (램프 빛 묶음과 그림자까지 13 개)
+	// 점광 그림자 샘플러(localShadowTexture)는 점광이 있는 빛 묶음의 몸만 쓴다. (점광 고리 갈래)
+	ramp_light_set.set_point_lights(&[ToonPointLight { position: [0.0, 1.5, 2.0], color: [1.0, 0.9, 0.8], intensity: 0.4, range: 6.0, ..ToonPointLight::default() }]);
+	// 내장 샘플러를 모두 켜는 그리기 꼴. (램프 빛 묶음, 점광, 그림자까지 13 개)
 	let all_builtin_options = ToonDrawOptions {
 		light_set: Some(&ramp_light_set),
 		base_color_texture: Some(make_texture(gl, &renderer, 1, true)),
@@ -156,7 +159,8 @@ fn main() {
 		shade_color_texture: Some(make_texture(gl, &renderer, 8, true)),
 		face_shadow_texture: Some(make_texture(gl, &renderer, 9, false)),
 		hair_highlight_strength: 1.0,
-		hair_shift_texture: Some(make_texture(gl, &renderer, 10, false)),
+		control_texture: Some(make_texture(gl, &renderer, 10, false)),
+		hair_shift_scale: 1.0,
 		..ToonDrawOptions::default()
 	};
 	let scene = Scene {
@@ -175,6 +179,10 @@ fn main() {
 	let over_count = read_toon_solid_sampler_count(Some(&wide.material), false, &[]);
 	let over_frame_list = [draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, over_options)]), draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, over_options)])];
 	let over_error_list: Vec<GraphicError> = error_list.borrow().clone();
+	// 1-1. 옛 꼴 hair_shift_texture 로 같은 갈래를 켠 넘는 그리기. (같은 열쇠라 다시 알리지 않고 건너뛴다)
+	let legacy_over_options = ToonDrawOptions { control_texture: None, hair_shift_scale: 0.0, hair_shift_texture: Some(make_texture(gl, &renderer, 13, false)), ..over_options };
+	let legacy_over_frame = draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, legacy_over_options)]);
+	let legacy_over_error_count = error_list.borrow().len();
 	// 2. 넘지 않는 그리기: 같은 머티리얼에 내장 갈래를 적게. (모든 갈래를 켠 몸은 없어도 그린다)
 	let fit_options = ToonDrawOptions { material: Some(&wide.material), textures: &wide_textures, light_set: Some(&ramp_light_set), base_color_texture: Some(make_texture(gl, &renderer, 11, true)), normal_texture: Some(make_texture(gl, &renderer, 12, false)), ..ToonDrawOptions::default() };
 	let fit_frame = draw_frame(gl, &mut renderer, &scene, &[plain_draw, (right_matrix, fit_options)]);
@@ -194,8 +202,16 @@ fn main() {
 	};
 	renderer.set_ambient_occlusion_texture(Some(ambient_occlusion_texture), 0.5);
 	let narrow_ambient_occlusion_frame = draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let ambient_occlusion_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
+	// 4-1. 품질 덜기(ToonFeatureMask)로 매트캡을 덜면 16 이라 모서리 어둠을 그대로 건다. (덜어 낸 갈래는 프로그램 열쇠에서 빠진다)
+	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["matcap"]).expect("기능 이름"));
+	draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let reduced_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
+	let reduced_sampler_count = read_toon_solid_sampler_count(Some(&narrow.material), true, &["matcap"]);
+	renderer.set_feature_quality_mask(0);
 	renderer.set_ambient_occlusion_texture(None, 0.0);
 	let narrow_plain_frame = draw_frame(gl, &mut renderer, &scene, &[(right_matrix, narrow_options)]);
+	let plain_skipped_draw_count = renderer.get_frame_statistics().ambient_occlusion_skipped_draw_count;
 	let ambient_occlusion_error_list: Vec<GraphicError> = error_list.borrow()[error_count_after_narrow..].to_vec();
 	// 5. prepare_material 과 프로그램 반환.
 	let error_count_before_prepare = error_list.borrow().len();
@@ -222,14 +238,18 @@ fn main() {
 	check(&mut check_count, over_error_list.len() == 1, &format!("넘는 그리기 알림은 한 번 ({})", over_error_list.len()));
 	check(&mut check_count, over_error_list[0].kind == GraphicErrorKind::ShaderBuildFailed && over_error_list[0].name.contains("wideProbe"), "알림의 kind 와 머티리얼 이름");
 	let over_message = &over_error_list[0].error;
-	check(&mut check_count, over_message.contains("21 개") && over_message.contains("머티리얼 텍스처 8 개") && over_message.contains("내장 13 개") && over_message.contains("hairShiftTexture"), &format!("알림 글이 무엇이 몇 개인지 말함 ({})", over_message));
+	check(&mut check_count, over_message.contains("21 개") && over_message.contains("머티리얼 텍스처 8 개") && over_message.contains("내장 13 개") && over_message.contains("controlTexture"), &format!("알림 글이 무엇이 몇 개인지 말함 ({})", over_message));
+	let legacy_over_skipped = count_different_pixels(&legacy_over_frame, &reference);
+	check(&mut check_count, legacy_over_skipped == 0 && legacy_over_error_count == 1, &format!("옛 꼴 hair_shift_texture 로 넘는 그리기도 건너뛰고 다시 알리지 않음 (바뀐 화소 {}, 알림 {})", legacy_over_skipped, legacy_over_error_count));
 	check(&mut check_count, fit_drawn > 500 && plain_fit_drawn > 500, &format!("같은 머티리얼도 켠 갈래가 적으면 그림 ({}, {})", fit_drawn, plain_fit_drawn));
 	check(&mut check_count, error_count_after_fit == 1, "넘지 않는 그리기는 알리지 않음");
 	check(&mut check_count, narrow_drawn > 500 && error_count_after_narrow == 1, "한도에 꼭 맞는 16 개는 그대로 그림");
 	check(&mut check_count, ambient_occlusion_drawn > 500 && ambient_occlusion_difference == 0, &format!("모서리 어둠을 더하면 넘는 그리기는 모서리 어둠 없이 그림 (걸지 않은 것과 다른 화소 {})", ambient_occlusion_difference));
 	check(&mut check_count, ambient_occlusion_error_list.len() == 1 && ambient_occlusion_error_list[0].error.contains("모서리 어둠 없이") && ambient_occlusion_error_list[0].error.contains("ambientOcclusionTexture"), "모서리 어둠을 뺀 것을 한 번 알림");
+	check(&mut check_count, ambient_occlusion_skipped_draw_count == 1 && plain_skipped_draw_count == 0, &format!("프레임 통계의 모서리 어둠 건너뛴 그리기 수 ({}, {})", ambient_occlusion_skipped_draw_count, plain_skipped_draw_count));
+	check(&mut check_count, reduced_sampler_count == 16 && reduced_skipped_draw_count == 0, &format!("품질 덜기로 매트캡을 덜면 모서리 어둠을 건너뛰지 않음 ({}, {})", reduced_sampler_count, reduced_skipped_draw_count));
 	check(&mut check_count, !prepare_wide && prepare_narrow, &format!("prepare_material 은 모든 갈래를 켠 몸이 넘으면 false ({}, {})", prepare_wide, prepare_narrow));
-	check(&mut check_count, prepare_error_list.len() == 1 && prepare_error_list[0].name.contains("wideProbe"), "prepare_material 이 넘는 것을 알림");
+	check(&mut check_count, prepare_error_list.is_empty(), &format!("prepare_material 은 그리기가 되므로 오류 길로 알리지 않음 ({})", prepare_error_list.len()));
 	check(&mut check_count, !is_wide_solid_program && is_wide_outline_program, "모든 갈래를 켠 몸이 넘는 머티리얼은 몸 프로그램 없이 바깥선과 그림자 깊이만 지음");
 	check(&mut check_count, error == 0, &format!("GL 오류 없음 ({})", error));
 	renderer.delete_mesh(gl, mesh);

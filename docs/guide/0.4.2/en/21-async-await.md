@@ -1,6 +1,6 @@
 # async/await
 
-In the original vanilla.js, the browser runs Promises, and an `async` function pauses at `await` and continues when the Promise resolves. `async load`, `await asset.load(path)`, `await Wait.seconds(1)`, and `fadeScreen(async () => ...)` all sit on top of this. In Vanilla Engine the engine carries a single-threaded executor, and the same shape of code is written with Rust's `async`/`await`. No external runtime is used, desktop and web run the same code, and futures do not have to be `Send` (they may hold an `Rc`).
+In the original vanilla.js, the browser runs Promises, and an `async` function pauses at `await` and continues when the Promise resolves. `async load`, `await asset.load(path)`, `await Wait.seconds(1)`, and `fadeScreen(async () => ...)` all sit on top of this. In vanilla-engine the engine carries a single-threaded executor, and the same shape of code is written with Rust's `async`/`await`. No external runtime is used, desktop and web run the same code, and futures do not have to be `Send` (they may hold an `Rc`).
 
 This chapter covers how to spawn tasks, `with` for touching the scene and the engine inside a task, the things you can wait for, handing scene loading and unloading to tasks, waiting for callbacks with `Promise`, the screen fade, the order in which tasks run, and what differs from the original. This chapter exists only in the Rust edition.
 

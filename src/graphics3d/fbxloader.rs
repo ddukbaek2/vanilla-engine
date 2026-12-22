@@ -660,6 +660,8 @@ pub struct FbxGeometry {
 	pub normals: Vec<f64>,
 	/// 코너별 UV. (코너마다 2개, UV 레이어가 없으면 0)
 	pub texture_coordinates: Vec<f64>,
+	/// 코너별 2 번 UV. (라이트맵 UV, 두 번째 UV 레이어를 파일 차례로 고른다, 코너마다 2개, UV 레이어가 둘보다 적으면 None)
+	pub second_texture_coordinates: Option<Vec<f64>>,
 	/// 코너마다 원본 정점 인덱스. (스킨 가중치를 코너로 펼칠 때 쓴다)
 	pub original_vertex_indices: Vec<i32>,
 	/// 삼각형마다 머티리얼 인덱스. (노드 material_ids 안의 자리, 머티리얼 레이어가 없으면 0)
@@ -1777,7 +1779,7 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 단일 지오메트리 해석. (정점 / 폴리곤 배열이 없으면 None)
+	/// 단일 지오메트리 해석. (정점 / 폴리곤 배열이 없으면 None, second_texture_coordinates 는 UV 레이어가 둘 이상일 때 두 번째 것)
 	//==============================================================================
 	fn interpret_single_geometry(&self, geometry_node: &FbxNodeRecord) -> Option<FbxGeometry> {
 		let positions = geometry_node.find_child("Vertices")?.get_property(0)?;
@@ -1818,8 +1820,16 @@ impl FbxLoader {
 			}
 		}
 
-		let normal_reader = self.build_layer_reader(geometry_node, "LayerElementNormal", "Normals", 3);
-		let uv_reader = self.build_layer_reader(geometry_node, "LayerElementUV", "UV", 2);
+		let normal_reader = self.build_layer_reader(geometry_node, "LayerElementNormal", "Normals", 3, 0);
+		let uv_reader = self.build_layer_reader(geometry_node, "LayerElementUV", "UV", 2, 0);
+		// 2 번 UV. (라이트맵 UV, 두 번째 UV 레이어, 파일 차례로 고른다)
+		let has_second_uv = geometry_node.children.iter().filter(|child| child.name == "LayerElementUV").count() > 1;
+		let second_uv_reader = if has_second_uv {
+			Some(self.build_layer_reader(geometry_node, "LayerElementUV", "UV", 2, 1))
+		}
+		else {
+			None
+		};
 		let material_layer = self.build_material_layer(geometry_node);
 
 		let corner_count = corner_vertex_indices.len();
@@ -1827,6 +1837,7 @@ impl FbxLoader {
 		let mut output_positions = vec![0.0f64; corner_count * 3];
 		let mut output_normals = vec![0.0f64; corner_count * 3];
 		let mut output_texture_coordinates = vec![0.0f64; corner_count * 2];
+		let mut output_second_texture_coordinates = second_uv_reader.as_ref().map(|_| vec![0.0f64; corner_count * 2]);
 		let mut output_original_vertex_indices = vec![0i32; corner_count];
 		let mut material_index_per_triangle = vec![0i32; triangle_count];
 
@@ -1849,6 +1860,12 @@ impl FbxLoader {
 			uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
 			output_texture_coordinates[corner_index * 2] = texture_coordinate[0];
 			output_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
+
+			if let (Some(second_uv_reader), Some(output_second_texture_coordinates)) = (second_uv_reader.as_ref(), output_second_texture_coordinates.as_mut()) {
+				second_uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
+				output_second_texture_coordinates[corner_index * 2] = texture_coordinate[0];
+				output_second_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
+			}
 		}
 
 		for (triangle_index, material_index) in material_index_per_triangle.iter_mut().enumerate() {
@@ -1859,6 +1876,7 @@ impl FbxLoader {
 			positions: output_positions,
 			normals: output_normals,
 			texture_coordinates: output_texture_coordinates,
+			second_texture_coordinates: output_second_texture_coordinates,
 			original_vertex_indices: output_original_vertex_indices,
 			material_index_per_triangle,
 			corner_count,
@@ -1867,10 +1885,10 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 레이어 리더 구성. (노멀/UV, 매핑/참조 방식별 조회기)
+	/// 레이어 리더 구성. (노멀/UV, 매핑/참조 방식별 조회기, layer_order 는 같은 이름의 레이어가 여럿일 때 파일 차례로 몇 번째 것인지, UV 1 은 2 번 UV)
 	//==============================================================================
-	fn build_layer_reader<'a>(&self, geometry_node: &'a FbxNodeRecord, layer_element_name: &str, data_array_name: &str, component_count: usize) -> LayerReader<'a> {
-		let layer_node = match geometry_node.find_child(layer_element_name) {
+	fn build_layer_reader<'a>(&self, geometry_node: &'a FbxNodeRecord, layer_element_name: &str, data_array_name: &str, component_count: usize, layer_order: usize) -> LayerReader<'a> {
+		let layer_node = match geometry_node.children.iter().filter(|child| child.name == layer_element_name).nth(layer_order) {
 			Some(layer_node) => {
 				layer_node
 			}
@@ -2598,12 +2616,10 @@ mod tests {
 	use std::io::Write;
 
 	//==============================================================================
-	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
-	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	/// 예제 애셋 폴더. (이 저장소의 examples/assets/ancientmountain, 읽기만 한다. 없으면 그 시험은 건너뛴다)
 	//==============================================================================
 	fn example_asset_directory() -> std::path::PathBuf {
-		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
-		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("assets").join("ancientmountain")
 	}
 
 	//==============================================================================

@@ -18,7 +18,7 @@ use vanilla::{AssetLoadHandle, AssetLoader, BuildInfo, Color, Engine, EngineConf
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/timelineshowcase/assets";
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/timelineshowcase";
 const VIEW_WIDTH: f64 = 1280.0;
 const VIEW_HEIGHT: f64 = 720.0;
 const IMAGE_NAME_LIST: [&str; 7] = ["emblem.png", "slime.png", "star.png", "coin.png", "bat.png", "gem.png", "cover.png"];

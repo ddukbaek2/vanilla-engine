@@ -5,7 +5,7 @@
 // - 씬 MRT(색 + 뷰 노멀 / 종류) → 블룸 → 림 라이트 + 노출 + ACES + 비네트 합성 → FXAA 순서도 원본과 같다.
 // - 표정 여섯 단추(neutral, happy, relaxed, angry, sad, surprised)와 깜빡임, 동작 여덟 단추(Quaternius Universal Animation Library 클립을 T 포즈 대비 월드 회전 변화로 VRM 뼈에 옮김).
 // - 끌면 돌려 보고(궤도), 휠은 줌, 오른쪽 끌기는 초점 높이.
-// - 자산은 원본 저장소의 것을 엔진 애셋(BlobAsset)으로 읽는다. (../vanilla.js/examples/toonshading/assets, 데스크탑은 애셋 폴더, 웹은 페이지 기준 상대 주소)
+// - 자산은 이 저장소의 것을 엔진 애셋(BlobAsset)으로 읽는다. (examples/assets/toonshading, 데스크탑은 애셋 폴더, 웹은 페이지 기준 상대 주소)
 //   캐릭터: VRM1 Constraint Twist Sample (c) 2022 pixiv Inc. (VRM Public License 1.0), 동작: Quaternius Universal Animation Library 1, 2 (CC0)
 // - 실행: cargo run --release --example toonshading  (저장소 루트에서)
 //   화면 저장: VANILLA_CAPTURE_PATH=shots/toonshading_{frame}.png VANILLA_CAPTURE_FRAMES=240 VANILLA_CAPTURE_EXIT=1
@@ -23,8 +23,8 @@ use vanilla::{
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-// 원본 예제 자산 폴더. (vanilla.js 저장소를 이 저장소 옆에 받아 둔 것으로 본다. 읽기만 한다)
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/toonshading/assets";
+// 예제 자산 폴더. (이 저장소 안, 읽기만 한다)
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/toonshading";
 const MODEL_FILE_NAME: &str = "VRM1_Constraint_Twist_Sample.vrm";
 const CAMERA_FIELD_OF_VIEW: f64 = 0.5;
 const CAMERA_NEAR_DISTANCE: f64 = 0.05;
@@ -3728,8 +3728,8 @@ const TOON_FRAGMENTSHADER_SOURCE: &str = r####"#version 300 es
 
 const HAIR_MASK_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 	layout(location = 0) in vec3 vertexPosition;
-	layout(location = 3) in uvec4 vertexJoints;
-	layout(location = 4) in vec4 vertexWeights;
+	layout(location = 5) in vec4 vertexJoints;
+	layout(location = 6) in vec4 vertexWeights;
 	uniform mat4 modelMatrix;
 	uniform mat4 viewProjectionMatrix;
 	${JOINT_BLOCK_GLSL}
@@ -3738,10 +3738,10 @@ const HAIR_MASK_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 		vec3 morphedPosition = vertexPosition;
 		vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
 		applyMorphTargets(morphedPosition, morphedNormal);
-		mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-			+ vertexWeights.y * jointMatrices[vertexJoints.y]
-			+ vertexWeights.z * jointMatrices[vertexJoints.z]
-			+ vertexWeights.w * jointMatrices[vertexJoints.w];
+		mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+			+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+			+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+			+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 		gl_Position = viewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 	}
 	"####;
@@ -3757,9 +3757,9 @@ const HAIR_MASK_FRAGMENTSHADER_SOURCE: &str = r####"#version 300 es
 const OUTLINE_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 	layout(location = 0) in vec3 vertexPosition;
 	layout(location = 1) in vec3 vertexNormal;
-	layout(location = 2) in vec2 vertexTextureCoordinate;
-	layout(location = 3) in uvec4 vertexJoints;
-	layout(location = 4) in vec4 vertexWeights;
+	layout(location = 5) in vec4 vertexJoints;
+	layout(location = 6) in vec4 vertexWeights;
+	layout(location = 12) in vec4 vertexUv;
 	uniform mat4 modelMatrix;
 	uniform mat4 viewProjectionMatrix;
 	${JOINT_BLOCK_GLSL}
@@ -3777,14 +3777,14 @@ const OUTLINE_VERTEXSHADER_SOURCE: &str = r####"#version 300 es
 		vec3 morphedPosition = vertexPosition;
 		vec3 morphedNormal = safeNormal;
 		applyMorphTargets(morphedPosition, morphedNormal);
-		mat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x]
-			+ vertexWeights.y * jointMatrices[vertexJoints.y]
-			+ vertexWeights.z * jointMatrices[vertexJoints.z]
-			+ vertexWeights.w * jointMatrices[vertexJoints.w];
+		mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
+			+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
+			+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
+			+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
 		vec4 skinnedPosition = modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
 		worldNormal = normalize(mat3(modelMatrix) * mat3(skinMatrix) * normalize(morphedNormal));
-		fragmentTextureCoordinate = vertexTextureCoordinate;
-		float mask = useOutlineMask == 1 ? textureLod(outlineMaskTexture, vertexTextureCoordinate, 0.0).r : 1.0;
+		fragmentTextureCoordinate = vertexUv.xy;
+		float mask = useOutlineMask == 1 ? textureLod(outlineMaskTexture, vertexUv.xy, 0.0).r : 1.0;
 		vec4 clipPosition = viewProjectionMatrix * skinnedPosition;
 		vec3 clipNormal = mat3(viewProjectionMatrix) * worldNormal;
 		vec2 screenNormal = normalize(clipNormal.xy + vec2(0.000001, 0.0));

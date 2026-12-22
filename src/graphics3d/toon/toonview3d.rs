@@ -33,17 +33,17 @@ use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::{BlendMode, Graphic, FLOATS_PER_VERTEX};
 use crate::core::node::worldnode::NodeTransform;
+use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-use crate::graphics3d::toon::toonrenderer::{apply_engine_frame_time, ToonRenderer};
+use crate::graphics3d::renderer3d::apply_engine_frame_time;
+use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer};
 
 /// 렌더 스케일 최솟값.
 const MINIMUM_RENDER_SCALE: f64 = 0.05;
 /// 렌더 스케일 최댓값.
 const MAXIMUM_RENDER_SCALE: f64 = 4.0;
-/// 렌더 스케일 판의 멀티샘플 표본 수. (기본 프레임 버퍼가 멀티샘플일 때, 데스크탑 캔버스의 표본 수와 같다)
-const RENDER_SCALE_SAMPLE_COUNT: i32 = 4;
 
 //==============================================================================
 /// 그리기 함수. (렌더러, 카메라, 화면 사각형, GL, 출력)
@@ -175,8 +175,14 @@ pub struct ToonView3D {
 	screen_rect: Rect,
 	/// 3D 를 그리는 판의 배율. (1 이면 화면에 바로, 아니면 그 배율의 판에 그려 선형으로 늘여 얹는다)
 	render_scale: f64,
+	/// 렌더 스케일이 품질 항목 RenderScale 을 따르는지. (처음 따름, set_render_scale 을 부르면 끈다)
+	is_render_scale_quality_following: bool,
+	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 그리기에서 다시 건다)
+	applied_quality_change_serial: Option<u64>,
 	/// 배율 판. (처음 쓸 때 짓는다)
 	render_scale_target: Option<RenderTarget>,
+	/// 배율 판을 지을 때 바란 표본 수. (화면 표본 수, 바뀌면 판을 다시 짓는다)
+	render_scale_sample_count: i32,
 	/// 배율 판을 지은 GL 컨텍스트의 약한 손잡이. (detach 와 Drop 이 판을 지울 때 쓴다)
 	gl_context: Weak<glow::Context>,
 }
@@ -200,7 +206,10 @@ impl ToonView3D {
 			is_depth_cleared: true,
 			screen_rect: Rect::zero(),
 			render_scale: 1.0,
+			is_render_scale_quality_following: true,
+			applied_quality_change_serial: None,
 			render_scale_target: None,
+			render_scale_sample_count: 0,
 			gl_context: Weak::new(),
 		}
 	}
@@ -211,6 +220,9 @@ impl ToonView3D {
 	///   투명하게 비운 뒤 그리고, 2D 그리기 길로 source-over 로 얹는다. (2D 자르기를 따르고, 3D 가 덮지 않은 곳은 아래 2D 가 비친다)
 	/// - 판은 제 깊이를 쓰므로 set_depth_cleared(false) 로 앞의 3D 깊이를 이어 쓰던 것은 배율이 1 일 때만 된다.
 	/// - 그리기 함수는 넘겨받은 출력(ToonViewOutput)의 프레임 버퍼와 뷰포트로 내야 배율과 상관없이 맞는 자리에 낸다. (ToonPostProcess::end 같은 것)
+	/// - 부르면 품질 항목 RenderScale 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	/// - 품질 항목 RenderScale 은 카메라 그림 판 하나에 한 번만 걸린다. (유니티 URP 의 renderScale 이 카메라 색 판만 줄이고 그 판 위의 후처리는 다시 줄이지 않는 것과 같다)
+	///   이 뷰의 그리기 함수 안에서 쓰는 ToonPostProcess 는 이미 줄인 screen_rect 크기로 짓고 해상도 배율에 RenderScale 을 곱하지 않는다. (곱하면 0.8 x 0.8 = 0.64 로 두 번 준다)
 	///
 	/// # 인자
 	/// - `render_scale`: 배율. (0.05 ~ 4, 1 이면 화면에 바로, 유한한 수가 아니면 1)
@@ -230,6 +242,14 @@ impl ToonView3D {
 	/// ```
 	//==============================================================================
 	pub fn set_render_scale(&mut self, render_scale: f64) {
+		self.is_render_scale_quality_following = false;
+		self.apply_render_scale(render_scale);
+	}
+
+	//==============================================================================
+	/// 렌더 스케일 걸기. (따름을 건드리지 않는다, set_render_scale 과 품질 따름이 같이 쓴다)
+	//==============================================================================
+	fn apply_render_scale(&mut self, render_scale: f64) {
 		if !render_scale.is_finite() {
 			self.render_scale = 1.0;
 			return;
@@ -245,6 +265,72 @@ impl ToonView3D {
 	//==============================================================================
 	pub fn get_render_scale(&self) -> f64 {
 		self.render_scale
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 툰 뷰가 따르는 항목은 RenderScale 하나다. 다른 항목은 무시한다.
+	/// - true 면 다음 그리기에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::RenderScale)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// 렌더 스케일을 품질 단계에 다시 맡기기
+	/// ```rust
+	/// use vanilla::{NodeTree, QualityItem, ToonView3D};
+	///
+	/// let mut node_tree = NodeTree::new();
+	/// let root_id = node_tree.get_root_id();
+	/// let view_id = node_tree.create_child(root_id, "view");
+	/// let view = node_tree[view_id].add_component(ToonView3D::new());
+	/// view.set_render_scale(0.5);
+	/// view.set_quality_following(QualityItem::RenderScale, true);
+	/// assert!(view.is_quality_following(QualityItem::RenderScale));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item != QualityItem::RenderScale {
+			return;
+		}
+		self.is_render_scale_quality_following = is_following;
+		if is_following {
+			self.applied_quality_change_serial = None;
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (툰 뷰가 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: QualityItem) -> bool {
+		if item != QualityItem::RenderScale {
+			return false;
+		}
+		self.is_render_scale_quality_following
+	}
+
+	//==============================================================================
+	/// 품질 설정 따르기. (원본 followQualitySettings, 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
+	//==============================================================================
+	pub(crate) fn follow_quality_settings(&mut self) {
+		if !self.is_render_scale_quality_following {
+			return;
+		}
+		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
+			return;
+		};
+		if self.applied_quality_change_serial == Some(change_serial) {
+			return;
+		}
+		self.applied_quality_change_serial = Some(change_serial);
+		self.apply_render_scale(quality_values.render_scale);
 	}
 
 	//==============================================================================
@@ -458,6 +544,7 @@ impl Component for ToonView3D {
 		if content_size.x <= 0.0 || content_size.y <= 0.0 {
 			return;
 		}
+		self.follow_quality_settings();
 		let renderer = match self.read_renderer(graphic) {
 			Some(renderer) => {
 				renderer
@@ -517,12 +604,15 @@ impl ToonView3D {
 		let render_scale = self.render_scale;
 		let target_width = ((screen_rect.size.x * render_scale).round() as i32).max(1);
 		let target_height = ((screen_rect.size.y * render_scale).round() as i32).max(1);
-		let sample_count = if graphic.is_framebuffer_multisampled() { RENDER_SCALE_SAMPLE_COUNT } else { 0 };
+		// 화면이 멀티샘플이면 판도 같은 표본 수의 멀티샘플로 그린다. (Graphic::get_screen_sample_count, 품질 항목 screen_msaa_sample_count 를 실행 중 바꾸면 따라간다)
+		let screen_sample_count = graphic.get_screen_sample_count();
+		let sample_count = if screen_sample_count >= 2 { screen_sample_count } else { 0 };
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(graphic.get_tracked_gl()) {
 			self.gl_context = gl_context;
 		}
 		let camera = &self.camera;
 		let render_scale_target = &mut self.render_scale_target;
+		let render_scale_sample_count = &mut self.render_scale_sample_count;
 		let render_scale_value = &mut self.render_scale;
 		let draw_callback = match self.draw_callback.as_mut() {
 			Some(draw_callback) => {
@@ -533,7 +623,7 @@ impl ToonView3D {
 			}
 		};
 		let color_texture = graphic.run_external_pass(false, |gl| {
-			let target = read_render_scale_target(gl, render_scale_target, render_scale_value, target_width, target_height, sample_count)?;
+			let target = read_render_scale_target(gl, render_scale_target, render_scale_sample_count, render_scale_value, target_width, target_height, sample_count)?;
 			// 2D 자르기의 스텐실과 가위는 화면 것이라 판에는 걸지 않는다. (얹을 때 2D 길이 자른다)
 			let (is_stencil_test_enabled, is_scissor_test_enabled, clear_color, color_write_mask) = unsafe {
 				let mut clear_color = [0.0f32; 4];
@@ -630,14 +720,21 @@ fn read_output(gl: &GlContext, x: f64, y: f64, width: f64, height: f64) -> ToonV
 }
 
 //==============================================================================
-/// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
+/// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 표본 수가 바뀌었으면 다시 짓는다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
 //==============================================================================
-fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+	// 화면 표본 수가 바뀌었으면 판을 다시 짓는다. (품질 항목 screen_msaa_sample_count 를 실행 중 바꾼 때)
+	if render_scale_target.is_some() && *render_scale_sample_count != sample_count {
+		if let Some(mut target) = render_scale_target.take() {
+			target.destroy(gl);
+		}
+	}
 	if render_scale_target.is_none() {
 		let options = RenderTargetOptions { sample_count, depth_bits: 24, ..RenderTargetOptions::default() };
 		match RenderTarget::new(gl, width, height, true, Some(options)) {
 			Ok(target) => {
 				*render_scale_target = Some(target);
+				*render_scale_sample_count = sample_count;
 			}
 			Err(error) => {
 				eprintln!("[ToonView3D] 렌더 스케일 판을 짓지 못해 화면에 바로 그립니다. {}", error);

@@ -6,6 +6,7 @@
 //   기기 배율은 러스트 그림 폭 / 페이지 폭이다. (러스트 창의 배율과 같게)
 // - 원본도 엔진의 찍기 모드(?capture=<프레임>)로 러스트와 같은 프레임 번호의 캔버스를 받는다. 두 엔진 모두 찍기 모드에서는 시간이 프레임마다 1/60 초씩 가서
 //   같은 프레임에 같은 시간이다. (원본이 내려받기로 넘기는 PNG data URL 을 페이지 앞에 심은 함수가 가로챈다)
+//   엔진 없이 캔버스에 바로 그리는 툰 견주기 페이지(toonstyle, toonmaterial)는 찍기 모드가 없어, 페이지가 다 그렸다고 세우는 표시(readyFlag)를 기다려 그 캔버스를 받는다.
 // - 크롬 그림 <이름표>_<예제>_chrome.png, 차이 그림 <이름표>_<예제>_diff.png(차이를 4 배), 크롬 콘솔 <이름표>_<예제>_chrome.log 을 쓴다.
 // - 견준 값: RGB 의 평균 절대 차이(0 ~ 1), 가장 큰 차이(0 ~ 255), 차이가 2 / 255 넘는 화소와 16 / 255 넘는 화소의 몫. <이름표>_chrome.json 에 모은다.
 // - 크롬의 WebGL 은 GPU 가 없는 기계라 SwiftShader 로, 러스트는 메사 llvmpipe 로 그려 래스터라이저가 다르다. 끝 코드는 찍지 못했을 때만 1 이다. (차이는 값으로 본다)
@@ -26,8 +27,8 @@ const chromePathList = [
 ];
 // 견줄 짝. (러스트 예제 이름과 찍은 프레임, 원본 페이지와 쿼리, 논리 크기. 쿼리는 captureexamples.cjs 의 환경 변수와 같은 값)
 const PAIR_LIST = [
-	{ name: "toonstyle", frame: "30", page: "examples/toonstyle/index.html", query: "", width: 1280, height: 720 },
-	{ name: "toonmaterial", frame: "30", page: "examples/toonmaterial/index.html", query: "?frame=60", width: 1280, height: 720 },
+	{ name: "toonstyle", frame: "30", page: "examples/toonstyle/index.html", query: "", width: 1280, height: 720, readyFlag: "toonStyleReady" },
+	{ name: "toonmaterial", frame: "30", page: "examples/toonmaterial/index.html", query: "?frame=60", width: 1280, height: 720, readyFlag: "toonMaterialReady" },
 	{ name: "skeleton2d", frame: "170", page: "examples/skeleton2d/index.html", query: "?frame=135", width: 960, height: 540 },
 	{ name: "physics2d", frame: "60", page: "examples/physics2d/index.html", query: "?prestep=180", width: 1280, height: 720 },
 	{ name: "tilemapshowcase", frame: "60", page: "examples/tilemapshowcase/index.html", query: "?time=1.25", width: 1280, height: 720 },
@@ -181,7 +182,7 @@ async function main() {
 				};
 			});
 			await page.setViewport({ width: pair.width, height: pair.height, deviceScaleFactor });
-			const queryText = (pair.query ? pair.query + "&" : "?") + `capture=${pair.frame}`;
+			const queryText = pair.readyFlag ? pair.query : (pair.query ? pair.query + "&" : "?") + `capture=${pair.frame}`;
 			// 윈도우의 크롬은 막 띄운 브라우저의 첫 탐색을 요청이 서버에 닿기 전에 취소할 때가 있어(net::ERR_ABORTED, 다음 탐색부터는 된다) 세 번까지 다시 연다.
 			for (let attempt = 1; ; attempt++) {
 				try {
@@ -195,8 +196,16 @@ async function main() {
 					console.log(`${pair.name}: 다시 열기 ${attempt}/3 (${error.message.split("\n")[0]})`);
 				}
 			}
-			await page.waitForFunction(() => globalThis.vanillaCaptureList && globalThis.vanillaCaptureList.length > 0, { timeout: CAPTURE_TIMEOUT_MILLISECONDS, polling: 100 });
-			const captureDataUrl = await page.evaluate(() => globalThis.vanillaCaptureList[0]);
+			let captureDataUrl;
+			if (pair.readyFlag) {
+				// 엔진 없는 페이지: 다 그린 표시를 기다려 캔버스를 받는다. (두 페이지 모두 preserveDrawingBuffer 로 그린 판이 남아 있다)
+				await page.waitForFunction((readyFlag) => globalThis[readyFlag] === true, { timeout: CAPTURE_TIMEOUT_MILLISECONDS, polling: 100 }, pair.readyFlag);
+				captureDataUrl = await page.evaluate(() => document.getElementById("mainCanvas").toDataURL("image/png"));
+			}
+			else {
+				await page.waitForFunction(() => globalThis.vanillaCaptureList && globalThis.vanillaCaptureList.length > 0, { timeout: CAPTURE_TIMEOUT_MILLISECONDS, polling: 100 });
+				captureDataUrl = await page.evaluate(() => globalThis.vanillaCaptureList[0]);
+			}
 			result.webGLRenderer = await page.evaluate(() => {
 				const canvas = document.createElement("canvas");
 				const context = canvas.getContext("webgl2");

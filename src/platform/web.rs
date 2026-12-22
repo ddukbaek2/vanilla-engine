@@ -384,7 +384,8 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 ///
 /// # 인자
 /// - `_platform_window`: 캔버스. (보지 않는다)
-/// - `_width`, `_height`: 창 안쪽 크기. (보지 않는다)
+/// - `_width`: 창 안쪽 너비. (보지 않는다)
+/// - `_height`: 창 안쪽 높이. (보지 않는다)
 ///
 /// # 돌려줌
 /// 늘 false.
@@ -663,6 +664,7 @@ pub fn request_asset_bytes(asset_location: String, load_handle: AssetLoadHandle,
 				if let Some(mime_type) = browser_mime_type {
 					if let Some(image) = decode_browser_image(&bytes, &mime_type).await {
 						load_handle.set_decoded_image(image);
+						load_handle.mark_image_decoded_off_main_thread();
 					}
 				}
 				load_handle.set_content_type(content_type);
@@ -738,6 +740,7 @@ pub(crate) fn request_image_bytes_decode(bytes: Vec<u8>, load_handle: AssetLoadH
 		match decode_browser_image(&bytes, "").await {
 			Some(image) => {
 				load_handle.set_decoded_image(image);
+				load_handle.mark_image_decoded_off_main_thread();
 				load_handle.finish(Ok(bytes));
 			}
 			None => {
@@ -784,8 +787,9 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 
 //==============================================================================
 /// 주소에서 바이트와 응답의 content-type 받기. (is_no_cache 면 원본 TextAsset 처럼 fetch 에 cache: "no-cache" 를 붙인다, 머리가 없으면 content-type 은 None)
+/// - 웹에서 바이트를 통째로 받는 곳(애셋, BuildInfo 의 version.json)은 모두 이것을 쓴다. 성공 판정은 is_fetch_response_success 하나다.
 //==============================================================================
-async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>, Option<String>), String> {
+pub(crate) async fn fetch_bytes(asset_location: &str, is_no_cache: bool) -> Result<(Vec<u8>, Option<String>), String> {
 	let window = web_sys::window().ok_or_else(|| String::from("window 없음"))?;
 	let response_promise = if is_no_cache {
 		let request_init = js_sys::Object::new();
@@ -1588,7 +1592,8 @@ impl WebApplication {
 		// 원본 graphic.js 와 같은 컨텍스트 옵션.
 		let context_options = js_sys::Object::new();
 		let preserve_drawing_buffer = self.engine_runner.engine.get_engine_configuration().preserve_drawing_buffer;
-		let is_antialias = self.engine_runner.engine.get_engine_configuration().antialias;
+		// 화면 MSAA 길이 Engine 이면 캔버스를 antialias 없이 짓고 엔진 화면 판이 MSAA 를 맡는다. (원본 Engine 생성자와 같다, Canvas(기본) 길이면 품질 항목 screen_msaa_sample_count 가 2 이상일 때만 antialias)
+		let is_antialias = self.engine_runner.engine.get_engine_configuration().screen_msaa_path == crate::core::qualitysettings::ScreenMsaaPath::Canvas && self.engine_runner.engine.get_quality_settings().read_values().screen_msaa_sample_count >= 2;
 		for (option_name, option_value) in [("alpha", false), ("stencil", true), ("premultipliedAlpha", true), ("preserveDrawingBuffer", preserve_drawing_buffer), ("antialias", is_antialias)] {
 			js_sys::Reflect::set(&context_options, &JsValue::from_str(option_name), &JsValue::from_bool(option_value)).map_err(describe_js_error)?;
 		}
@@ -1623,6 +1628,7 @@ impl WebApplication {
 	//==============================================================================
 	/// 창 크기나 배율이 바뀌었으면 캔버스를 맞추고 뷰 영역을 다시 계산. (원본 engine.resize 와 view_manager.calculate_view_rect)
 	/// - auto_resize_on_window_resize 면 캔버스를 창 안쪽(visualViewport 가 있으면 그것)에 맞춘다. 끄면 페이지가 정한 캔버스 크기를 읽는다.
+	///   끄면 캔버스의 CSS 크기는 게임(페이지)이 정한다. CSS 크기가 없으면(보이는 크기가 화소 수를 따라가면) 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게)
 	/// - ignore_virtual_keyboard_resize 면 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었을 때 세로를 그대로 둔다.
 	/// - max_canvas_aspect_ratio 가 있으면 창이 그보다 길쭉할 때 캔버스를 줄여 가운데에 둔다.
 	/// - min_canvas_aspect_ratio 가 있으면 창이 그보다 세로로 길 때 캔버스의 세로를 줄여 가운데에 둔다.
@@ -1689,6 +1695,8 @@ impl WebApplication {
 			let canvas_rect = window_state.canvas.get_bounding_client_rect();
 			(canvas_rect.width().round(), canvas_rect.height().round(), None, None)
 		};
+		// 뷰 매니저가 따르는 품질 항목(렌더 배율 상한)을 건다. (원본 Engine.updateEngine 의 followQualitySettings, 바뀜 차례 번호가 달라졌을 때만)
+		self.engine_runner.engine.follow_view_manager_quality_settings();
 		// 렌더 배율 상한을 바꿨으면 프레임 머리에서 창 크기 바뀜과 같은 길로 맞춘다. (원본 Engine 의 isViewRectPending, 그리는 중에 바꾸면 그 프레임이 까맣다)
 		let is_resize_requested = self.engine_runner.engine.is_resize_requested.take() || self.engine_runner.engine.get_view_manager().is_view_rect_pending();
 		if !is_resize_requested && window_state.canvas_width == canvas_width && window_state.canvas_height == canvas_height && window_state.device_pixel_ratio == device_pixel_ratio {
@@ -1706,15 +1714,24 @@ impl WebApplication {
 			let _ = canvas_style.set_property("margin-left", &margin_left);
 			let _ = canvas_style.set_property("margin-top", &margin_top);
 		}
-		else if canvas_style.get_property_value("width").map(|value| value.is_empty()).unwrap_or(false) {
-			// 페이지가 CSS 크기를 안 준 캔버스는 화소 크기가 그대로 CSS 크기가 되어, 화소 수를 정할 때마다 배율만큼 커진다(프레임마다 자라 몇만 화소가 된다). 처음 읽은 CSS 크기로 고정한다.
-			let _ = canvas_style.set_property("width", &format!("{}px", canvas_width));
-			let _ = canvas_style.set_property("height", &format!("{}px", canvas_height));
-		}
 		let canvas_pixel_width = (canvas_width * device_pixel_ratio).round() as u32;
 		let canvas_pixel_height = (canvas_height * device_pixel_ratio).round() as u32;
 		window_state.canvas.set_width(canvas_pixel_width);
 		window_state.canvas.set_height(canvas_pixel_height);
+		// 끈 채 페이지가 캔버스의 CSS 크기를 주지 않았으면, 캔버스가 보이는 크기가 곧 화소 수라 화소 수를 맞출 때마다 화면 배율만큼 따라 커진다(프레임마다 자라 몇만 화소가 된다).
+		// 화소 수를 맞춘 뒤 보이는 크기가 화소 수와 같아지고 읽은 크기와 달라졌으면 그때만 읽은 크기를 CSS 크기로 넣어 고정한다.
+		// (CSS 크기가 있으면 인라인이든 스타일시트든 화소 수를 바꿔도 보이는 크기가 그대로라 아무것도 하지 않는다, 원본 ViewManager.calculateViewRect 와 같다)
+		if !is_auto_resize {
+			let shown_canvas_rect = window_state.canvas.get_bounding_client_rect();
+			let shown_canvas_width = shown_canvas_rect.width().round();
+			let shown_canvas_height = shown_canvas_rect.height().round();
+			let is_shown_as_pixel_size = shown_canvas_width == canvas_pixel_width as f64 && shown_canvas_height == canvas_pixel_height as f64;
+			let is_shown_size_changed = shown_canvas_width != canvas_width || shown_canvas_height != canvas_height;
+			if is_shown_as_pixel_size && is_shown_size_changed {
+				let _ = canvas_style.set_property("width", &format!("{}px", canvas_width));
+				let _ = canvas_style.set_property("height", &format!("{}px", canvas_height));
+			}
+		}
 		self.engine_runner.engine.get_view_manager_mut().calculate_view_rect(canvas_pixel_width, canvas_pixel_height, device_pixel_ratio as f64);
 		self.engine_runner.notify_scene_resize();
 	}

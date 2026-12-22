@@ -21,8 +21,8 @@ use vanilla::{
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-// 원본 예제 애셋 폴더. (vanilla.js 저장소를 이 저장소 옆에 받아 둔 것으로 본다. 읽기만 한다)
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+// 예제 애셋 폴더. (이 저장소 안, 읽기만 한다)
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/ancientmountain";
 
 // 섀도우 맵 해상도.
 const SHADOWMAP_RESOLUTION: i32 = 2048;
@@ -106,6 +106,7 @@ struct ModelViewerScene {
 	elapsed_time: f64,
 	female_mannequin_clip_index: usize,
 	mannequin_clip_name: String,
+	load_start_time: f64,
 	load_seconds: f64,
 }
 
@@ -124,6 +125,7 @@ impl ModelViewerScene {
 			elapsed_time: 0.0,
 			female_mannequin_clip_index: 0,
 			mannequin_clip_name: String::from("Idle"),
+			load_start_time: 0.0,
 			load_seconds: 0.0,
 		}
 	}
@@ -311,6 +313,8 @@ impl Scene for ModelViewerScene {
 	// 생성. (모델 받기 부탁, 데스크탑은 그 자리에서 읽힌다. 받기 손잡이를 맡겨 다 받은 뒤 initialize)
 	//==============================================================================
 	fn load(&mut self, engine: &Engine) {
+		// 받기 시간은 엔진 시계로 잰다. (찍기 모드는 애셋을 받는 동안 시계가 서서 실행마다 같은 값, 그 밖에는 실제 시각을 프레임 단위로. 원본과 같다)
+		self.load_start_time = engine.get_time_manager().get_realtime_since_startup();
 		let female_mannequin_load_handle = SkinnedModel::load_from_url(engine, "mannequin_female.glb");
 		let fox_load_handle = SkinnedModel::load_from_url(engine, "fox.glb");
 		let mannequin_load_handle = SkinnedModel::load_from_fbx_url(engine, "mannequin.fbx");
@@ -334,10 +338,9 @@ impl Scene for ModelViewerScene {
 				return;
 			}
 		};
-		let load_start_instant = web_time::Instant::now();
 		match self.create_resources(engine, graphic.get_gl()) {
 			Ok(resources) => {
-				self.load_seconds = (load_start_instant.elapsed().as_secs_f32()) as f64;
+				self.load_seconds = engine.get_time_manager().get_realtime_since_startup() - self.load_start_time;
 				println!("modelviewer: 모델 준비 {:.2}초", self.load_seconds);
 				for placed_model in resources.placed_model_list.iter() {
 					println!("modelviewer: {} 드로어블 {} 노드 {} 클립 {:?} 배율 {:.4}", placed_model.label, placed_model.skinned_model.get_drawable_list().len(), placed_model.skinned_model.get_node_list().len(), placed_model.skinned_model.get_animation_name_list(), placed_model.scale);

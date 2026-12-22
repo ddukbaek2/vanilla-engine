@@ -1,6 +1,6 @@
 //==============================================================================
-//! 툰 인스턴스 버퍼 길 시험. (원본 vanilla.js tests/graphics3d/tooninstancebufferchrome.test.mjs 와 같은 검사, 같은 장면 toonminerscene.mjs)
-//! - 숨긴 GL 컨텍스트(창을 띄우지 않는다)에서 광부 mid 꼴 장면을 240 x 160 프레임버퍼에 두 길로 그린다.
+//! 툰 인스턴스 버퍼 길 시험. (원본 vanilla.js tests/graphics3d/tooninstancebufferchrome.test.mjs 와 같은 검사, 같은 장면 tooninstancescene.mjs)
+//! - 숨긴 GL 컨텍스트(창을 띄우지 않는다)에서 인스턴스 버퍼 mid 꼴 장면을 240 x 160 프레임버퍼에 두 길로 그린다.
 //!   array 는 ToonDrawQueue::add_mesh_instanced, buffer 는 add_mesh_instance_buffer. 몸, 바깥선 껍데기, 해 그림자(OnChange), 선의 판(인스턴스마다 다른 선 번호, set_line_color 색)을 켠다.
 //! - 프레임마다 두 길의 화소가 바이트까지 같은지 본다. 바위 하나를 옮기고 틴트와 선 번호를 바꾼 뒤(buffer 는 update_instance_buffer_range 하나) 다음 프레임에 두 길 모두 바뀌고 같은지 본다.
 //! - 그림자 캐시: 구워진 뒤 그대로인 프레임은 그림자 깊이를 그리지 않고, 버퍼를 고친 프레임은 다시 굽는다. (버퍼의 generation)
@@ -8,7 +8,7 @@
 //! - 원본의 지운 버퍼로 그리기 시험은 러스트 소유권이 막으므로 없다. (delete_instance_buffer 는 버퍼를 가져간다)
 //==============================================================================
 use super::toondrawqueue::ToonDrawQueue;
-use super::toonrenderer::{ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonRenderer, DISABLE_FEATURE_VARIANTS, INSTANCE_UPLOAD_COUNT, UPLOAD_COUNTS};
+use super::toonrenderer::{ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonRenderer, DISABLE_FEATURE_VARIANTS, INSTANCE_UPLOAD_COUNT, KEEP_ALPHA_TEST_BRANCH, UPLOAD_COUNTS};
 use super::toonscreenoutline::{ToonOutlineWidthUnit, ToonScreenOutline};
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
@@ -164,7 +164,7 @@ fn read_upload_total() -> u32 {
 }
 
 //==============================================================================
-/// 광부 mid 꼴 장면을 한 길로 frame_count 프레임 그리기. (원본 createMinerScene 의 장면, edit_frame 에서 바위 하나를 고친다)
+/// 인스턴스 버퍼 mid 꼴 장면을 한 길로 frame_count 프레임 그리기. (원본 createInstanceScene 의 장면, edit_frame 에서 바위 하나를 고친다)
 /// - 돌려줌: 프레임마다의 결과.
 //==============================================================================
 fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usize, edit_frame: usize, chunk_count: usize) -> Vec<FrameResult> {
@@ -214,7 +214,7 @@ fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usiz
 	}
 	// 인스턴스 버퍼. (행렬 16, 틴트 4, 선 번호 1, draw_mesh_instanced 가 올리는 꼴과 같은 수)
 	let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).expect("꼴");
-	let instance_list: Vec<Vec<ToonInstance>> = rock_list.iter().map(|batch| batch.iter().map(|rock| ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity }).collect()).collect();
+	let instance_list: Vec<Vec<ToonInstance>> = rock_list.iter().map(|batch| batch.iter().map(|rock| ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity, world_offset: None }).collect()).collect();
 	let mut instance_list = instance_list;
 	let buffer_list: Vec<Option<ToonInstanceBuffer>> = rock_list.iter().map(|batch| {
 		if !is_buffer {
@@ -254,7 +254,7 @@ fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usiz
 			rock.model_matrix = Matrix4::create_translation(elements[12] as f64 + 0.45, 0.5, elements[14] as f64);
 			rock.tint_color = [1.0, 0.35, 0.3, 1.0];
 			rock.line_id = 30;
-			instance_list[batch][12] = ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity };
+			instance_list[batch][12] = ToonInstance { model_matrix: rock.model_matrix, tint_color: rock.tint_color, line_id: Some(rock.line_id), emissive_color: rock.emissive_color, emissive_intensity: rock.emissive_intensity, world_offset: None };
 			if let Some(instance_buffer) = buffer_list[batch].as_ref() {
 				renderer.update_instance_buffer_range(gl, instance_buffer, 12, &write_instance(rock)).expect("일부 고치기");
 			}
@@ -347,6 +347,8 @@ fn instance_buffer_path_matches_array_path() {
 fn instance_buffer_works_with_body_variants() {
 	let glow_context = create_context();
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let with_variants = run_scene(gl, &target, true, 2, 1, 1);
 	DISABLE_FEATURE_VARIANTS.with(|flag| flag.set(true));
@@ -386,7 +388,7 @@ fn instance_buffer_bounds_and_culling() {
 		matrix.multiply(&Matrix4::create_look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0)));
 		matrix
 	};
-	let planes = super::toonrenderer::extract_frustum_planes(&view_projection);
+	let planes = crate::graphics3d::renderer3d::extract_frustum_planes(&view_projection);
 	assert!(super::toonrenderer::is_sphere_in_frustum(&planes, &[0.0, 0.0, 0.0, 1.0]));
 	assert!(!super::toonrenderer::is_sphere_in_frustum(&planes, &[0.0, 0.0, 20.0, 1.0]));
 	// 고치기: 범위 안은 사본과 경계가 따라가고 generation 이 는다, 범위 밖은 Err 이고 그대로.
@@ -455,7 +457,7 @@ fn instance_layout_shader_sources_match_original() {
 }
 
 //==============================================================================
-/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
+/// 몸 조각 셰이더 글이 원본과 글자까지 같다. (기본 꼴, 선형 색 공간에 모서리 어둠을 켜고 그늘 색, 얼굴 그림자, 머리카락 갈래를 지운 꼴, 점광 갈래를 지운 꼴, 버리기 문과 점광 고리와 반사광을 지운 꼴, 원본 저장소를 node 로 불러 composeToonProgramSources 결과를 견준다)
 //==============================================================================
 #[test]
 fn solid_fragment_shader_sources_match_original() {
@@ -480,6 +482,9 @@ fn solid_fragment_shader_sources_match_original() {
 	assert_eq!(reduced_sources.solid_fragment_shader, read_field("solidfragmentreduced"), "갈래를 지운 몸 조각 셰이더 글");
 	let point_reduced_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["pointSpot", "pointDecay", "pointRange"], false);
 	assert_eq!(point_reduced_sources.solid_fragment_shader, read_field("solidfragmentpoint"), "점광 갈래를 지운 몸 조각 셰이더 글");
+	let lean_sources = crate::compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &["alphaTest", "pointLights", "specular"], false);
+	assert_eq!(lean_sources.solid_fragment_shader, read_field("solidfragmentlean"), "버리기 문과 점광 고리와 반사광을 지운 몸 조각 셰이더 글");
+	assert!(!lean_sources.solid_fragment_shader.contains("discard;") || lean_sources.solid_fragment_shader.contains("#define TOON_NO_ALPHA_TEST\n"), "버리기 문을 지운 꼴은 TOON_NO_ALPHA_TEST 를 정의한다");
 }
 
 //==============================================================================
@@ -508,7 +513,7 @@ fn morph_shader_sources_match_original() {
 	assert_eq!(sources.solid_vertex_shader, read_field("solidmorph"), "모프 몸 정점 셰이더 글");
 	assert_eq!(sources.outline_vertex_shader, read_field("outlinemorph"), "모프 껍데기 정점 셰이더 글");
 	assert_eq!(sources.depth_vertex_shader, read_field("depthmorph"), "모프 깊이 정점 셰이더 글");
-	assert_eq!(crate::graphics3d::toon::toonscreenoutline::LINE_MORPH_VERTEX_SHADER, read_field("linemorph"), "모프 선의 판 정점 셰이더 글");
+	assert_eq!(crate::graphics3d::screenoutline::LINE_MORPH_VERTEX_SHADER, read_field("linemorph"), "모프 선의 판 정점 셰이더 글");
 	assert_eq!(ToonScreenOutline::read_program_sources(ColorSpace::Gamma, false)[0].0, read_field("lineplain"), "모프를 끈 선의 판 정점 셰이더 글");
 }
 

@@ -6,6 +6,7 @@
 //! - 얼굴 그림자 맵: 해를 머리 둘레로 돌리면(앞 30 도에서 뒤 150 도까지) 판의 밝은 화소가 줄고 그늘 경계가 오른쪽으로 옮겨 간다. 옆(90 도)이면 반쯤 밝다.
 //!   해가 오른쪽(+60 도)일 때와 왼쪽(-60 도)일 때 화면이 좌우로 뒤집혀 맞는다.
 //! - 머리카락 하이라이트: 띠가 생긴다. hair_tangent_axis V 면 띠가 가로로, U 면 세로로 늘어난다. 둘째 겹만 켜도, 이동 텍스처를 줘도, 이동 값을 바꿔도 화면에 반영된다.
+//!   컨트롤 텍스처(control_texture)의 R 과 hair_shift_scale 1 은 hair_shift_texture 와 화소까지 같다. hair_shift_scale 을 주지 않으면(0) 이동이 없는 화면과 같고, 0.5 면 둘 다와 다르다.
 //! - GL 오류 없음.
 //!   SCREEN_DUMP_PATH 를 주면 새 꼴을 하나도 주지 않은 그림 둘(노멀 맵, 마스크, 매트캡, 상자 투영, 하이라이트, 림을 쓴 구 셋과 판)을 .rgba 로 남긴다. (원본 시험의 같은 이름 파일과 화면 견주기)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -288,7 +289,7 @@ fn main() {
 		let shift = if (index / 2) % 2 == 0 { 0 } else { 255 };
 		shift_data[index * 4..index * 4 + 4].copy_from_slice(&[shift, shift, shift, 255]);
 	}
-	let shift_texture = renderer.create_texture(gl, 16, 1, &shift_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false }).expect("이동 텍스처");
+	let shift_texture = renderer.create_texture(gl, 16, 1, &shift_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0 }).expect("이동 텍스처");
 	// 새 꼴을 주지 않은 그림의 재료. (노멀 맵, 마스크, 매트캡, 상자 투영)
 	let mut normal_data = vec![0u8; 4 * 4 * 4];
 	for index in 0..16 {
@@ -301,7 +302,7 @@ fn main() {
 		let red = if (index / 4) % 2 == 0 { 255 } else { 0 };
 		mask_data[index * 4..index * 4 + 4].copy_from_slice(&[red, 255, 255, 0]);
 	}
-	let mask_texture = renderer.create_texture(gl, 4, 4, &mask_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false }).expect("마스크");
+	let mask_texture = renderer.create_texture(gl, 4, 4, &mask_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0 }).expect("마스크");
 	let matcap_texture = renderer.create_texture(gl, 2, 2, &[60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255], ToonTextureOptions { is_mipmapped: false, is_repeated: false, ..ToonTextureOptions::default() }).expect("매트캡");
 	let checker_texture = renderer.create_texture(gl, 2, 2, &[240, 240, 240, 255, 40, 40, 40, 255, 40, 40, 40, 255, 240, 240, 240, 255], ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, ..ToonTextureOptions::default() }).expect("체커");
 	let sphere_view = Matrix4::create_look_at(Vector3::create(0.0, 0.8, 4.4), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
@@ -378,6 +379,21 @@ fn main() {
 		ToonDrawOptions { hair_highlight_strength: 1.0, uv_transform: [0.0, 0.0, 4.0, 1.0], ..ToonDrawOptions::default() },
 		ToonDrawOptions { hair_highlight_strength: 1.0, ..ToonDrawOptions::default() },
 	]);
+	let hair_control = read_sphere_frame(&mut renderer, &[
+		ToonDrawOptions { hair_highlight_strength: 1.0, hair_highlight_secondary_strength: 1.0, ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, control_texture: Some(shift_texture), hair_shift_scale: 1.0, uv_transform: [0.0, 0.0, 4.0, 1.0], ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, hair_highlight_shift: -0.3, ..ToonDrawOptions::default() },
+	]);
+	let hair_control_off = read_sphere_frame(&mut renderer, &[
+		ToonDrawOptions { hair_highlight_strength: 1.0, ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, control_texture: Some(shift_texture), uv_transform: [0.0, 0.0, 4.0, 1.0], ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, ..ToonDrawOptions::default() },
+	]);
+	let hair_control_half = read_sphere_frame(&mut renderer, &[
+		ToonDrawOptions { hair_highlight_strength: 1.0, hair_highlight_secondary_strength: 1.0, ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, control_texture: Some(shift_texture), hair_shift_scale: 0.5, uv_transform: [0.0, 0.0, 4.0, 1.0], ..ToonDrawOptions::default() },
+		ToonDrawOptions { hair_highlight_strength: 1.0, hair_highlight_shift: -0.3, ..ToonDrawOptions::default() },
+	]);
 	// 6. 얼굴 그림자 맵. (판을 정면에서, 해를 머리 둘레 수평으로 돌린다, 각은 앞에서 오른쪽으로)
 	let face_options = ToonDrawOptions { face_shadow_texture: Some(face_texture), face_forward: [0.0, 0.0, 1.0], face_right: [1.0, 0.0, 0.0], face_shadow_softness: 0.02, ..ToonDrawOptions::default() };
 	let read_face_frame = |renderer: &mut ToonRenderer, degree: f64| -> Vec<u8> {
@@ -438,6 +454,12 @@ fn main() {
 	check(&mut check_count, hair_layer_counts[0] > 50, &format!("둘째 겹을 더하면 화면이 바뀜 ({})", hair_layer_counts[0]));
 	check(&mut check_count, hair_shift_texture_counts[1] > 50, &format!("이동 텍스처가 띠를 바꿈 ({})", hair_shift_texture_counts[1]));
 	check(&mut check_count, (hair_shift_moved.mean_y - hair_shift_original.mean_y).abs() > 3.0, "hair_highlight_shift 가 띠를 옮김");
+	let hair_control_same = count_differences(&hair_layers, &hair_control);
+	let hair_control_off_counts = count_differences(&hair_shift_reference, &hair_control_off);
+	let hair_control_half_counts = [count_differences(&hair_layers, &hair_control_half)[1], count_differences(&hair_shift_reference, &hair_control_half)[1]];
+	check(&mut check_count, hair_control_same.iter().all(|count| *count == 0), &format!("control_texture R 과 hair_shift_scale 1 은 hair_shift_texture 와 화소까지 같음 ({:?})", hair_control_same));
+	check(&mut check_count, hair_control_off_counts.iter().all(|count| *count == 0), &format!("hair_shift_scale 을 주지 않은 control_texture 는 이동이 없는 화면과 같음 ({:?})", hair_control_off_counts));
+	check(&mut check_count, hair_control_half_counts[0] > 0 && hair_control_half_counts[1] > 0, &format!("hair_shift_scale 0.5 는 배 1 과도, 이동 없음과도 다름 ({:?})", hair_control_half_counts));
 	let face_summary: Vec<String> = face_light_list.iter().map(|light| format!("{:.1}% (경계 x {})", light.lit_count as f64 / light.panel_count as f64 * 100.0, light.edge)).collect();
 	println!("  얼굴 그림자 맵 해 30, 60, 90, 120, 150 도: 밝은 화소 {}", face_summary.join(", "));
 	for index in 0..face_light_list.len() {
@@ -455,7 +477,8 @@ fn main() {
 	let face_mirror = read_mirror_difference(&face_right, &face_left);
 	let face_side_mirror = read_mirror_difference(&face_side_right, &face_side_left);
 	println!("  좌우 거울: 해 +60 도 대 -60 도 다른 화소 {} (가장 큰 차 {}), +90 도 대 -90 도 {} (가장 큰 차 {})", face_mirror.0, face_mirror.1, face_side_mirror.0, face_side_mirror.1);
-	check(&mut check_count, face_mirror.0 == 0 && face_side_mirror.0 == 0, "해가 오른쪽일 때와 왼쪽일 때 화면이 좌우로 뒤집혀 맞음");
+	// 실수 셈의 차례가 좌우에서 달라 반올림이 GPU 에 따라 한 단계 갈린다.
+	check(&mut check_count, face_mirror.1 <= 1 && face_side_mirror.1 <= 1, "해가 오른쪽일 때와 왼쪽일 때 화면이 좌우로 뒤집혀 맞음");
 	if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
 		std::fs::write(format!("{}_legacy.rgba", dump_path), &legacy).unwrap();
 		std::fs::write(format!("{}_legacypanel.rgba", dump_path), &legacy_panel).unwrap();

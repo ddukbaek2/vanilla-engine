@@ -4,7 +4,7 @@
 //! - 화면 해시는 TOON_BATCH_HASH 가 있으면 줄마다 `해시 이름 값` 으로 찍는다. (고치기 전 코드와 견주기)
 //==============================================================================
 use super::toondrawqueue::{ToonDrawQueue, ToonDrawStage};
-use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, MATERIAL_BLOCK_FLOAT_COUNT, UPLOAD_COUNTS};
+use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, BUILT_FEATURE_VARIANTS, DISABLE_FEATURE_VARIANTS, FORCE_DEFERRED_PREWARM, KEEP_ALPHA_TEST_BRANCH, MASKED_FALLBACK_DRAWS, MATERIAL_BLOCK_FLOAT_COUNT, UPLOAD_COUNTS};
 use super::toonscreenoutline::ToonScreenOutline;
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
@@ -147,6 +147,8 @@ fn auto_instancing_batches_and_keeps_pixels() {
 	};
 	let _ = crate::core::glstatecache::attach(&glow_context);
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
@@ -252,6 +254,8 @@ fn line_batching_keeps_pixels_and_stops_uploads() {
 	};
 	let _ = crate::core::glstatecache::attach(&glow_context);
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
@@ -284,6 +288,8 @@ fn auto_instancing_matches_original_instance_counts() {
 	};
 	let _ = crate::core::glstatecache::attach(&glow_context);
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.5, 0.5, 0.5), "#e0d0c0");
@@ -496,6 +502,8 @@ fn body_feature_variant_keeps_pixels() {
 	};
 	let _ = crate::core::glstatecache::attach(&glow_context);
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
@@ -646,6 +654,65 @@ fn program_prewarm_removes_first_frame_builds_and_keeps_pixels() {
 }
 
 //==============================================================================
+/// LOD 교차 페이드 변형 미리 짓기 한 갈래. (원본 크롬 시험 toonprogramprewarmchrome 의 6 번 readFadeFrame)
+/// - 페이드 없는 그리기 줄을 동기로 미리 짓고 한 번 그린 뒤, 같은 그리기를 lod_fade 0.5 로 다시 담아 그린 프레임의 (지은 프로그램 수, 화면 해시) 를 돌려준다.
+//==============================================================================
+fn run_lod_fade_prewarm(gl: &GlContext, target: &Target, is_lod_fade_prewarmed: bool) -> (u32, u64) {
+	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
+	use crate::ToonMaterialChunks;
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(false);
+	let mesh = create_mesh(gl, &mut renderer, &create_sphere_geometry(0.4, 12, 8, std::f64::consts::PI), "#c8b090");
+	let material = renderer.create_material(ToonMaterialChunks { name: String::from("tint"), surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.baseColor *= 0.8; }"), ..Default::default() });
+	let mut rim_light_set = renderer.create_light_set();
+	rim_light_set.set_rim_light([0.6, 0.65, 0.8], 2.5, 0.0, 1.0);
+	let camera = create_camera();
+	let fill_queue = |lod_fade: f64| {
+		let mut queue = ToonDrawQueue::new();
+		queue.add_mesh(&mesh, &Matrix4::create_translation(-1.2, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, lod_fade, ..ToonDrawOptions::default() });
+		queue.add_mesh(&mesh, &Matrix4::create_translation(1.2, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, light_set: Some(&rim_light_set), lod_fade, ..ToonDrawOptions::default() });
+		queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 1.0), ToonDrawOptions { casts_shadow: false, material: Some(&material), lod_fade, ..ToonDrawOptions::default() });
+		queue
+	};
+	let queue = fill_queue(1.0);
+	let options = crate::ToonProgramPrewarmOptions { lod_fade: is_lod_fade_prewarmed, ..crate::ToonProgramPrewarmOptions::default() };
+	let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &options).expect("미리 짓기");
+	prewarm.wait(gl, &mut renderer);
+	target.clear();
+	queue.draw(gl, &mut renderer, &camera);
+	let faded_queue = fill_queue(0.5);
+	target.clear();
+	let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	faded_queue.draw(gl, &mut renderer, &camera);
+	let built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+	let hash = read_hash(&target.read_pixels());
+	drop(faded_queue);
+	drop(queue);
+	renderer.destroy(gl);
+	(built, hash)
+}
+
+//==============================================================================
+/// LOD 교차 페이드 변형은 미리 짓기 꼴의 lod_fade 를 줄 때만 짓는다. (주지 않으면 lod_fade 를 처음 준 프레임이 디더 칸을 짓고, 주면 짓지 않는다, 화면은 같다)
+//==============================================================================
+#[test]
+fn lod_fade_prewarm_builds_dither_variants_only_when_asked() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	let (unwarmed_built, unwarmed_hash) = run_lod_fade_prewarm(gl, &target, false);
+	let (warmed_built, warmed_hash) = run_lod_fade_prewarm(gl, &target, true);
+	eprintln!("LOD 교차 페이드 미리 짓기: 꼴 없이 페이드 프레임 짓기 {}, lod_fade 꼴로 {}", unwarmed_built, warmed_built);
+	assert!(unwarmed_built > 0, "lod_fade 를 주지 않으면 페이드 프레임이 디더 칸을 짓는다 ({})", unwarmed_built);
+	assert_eq!(warmed_built, 0, "lod_fade 를 주면 페이드 프레임이 짓지 않는다");
+	assert_eq!(unwarmed_hash, warmed_hash, "미리 지은 페이드 화면이 같다");
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
 /// 장면 중간에 빛 묶음 쪽 기능 비트가 바뀌는 장면 하나를 그리고 프레임마다 (지은 프로그램 수, 화면 해시) 를 돌려준다. (원본 크롬 시험 toonprogramprewarmchrome 의 5 번 runSteps)
 /// - 림, 림에 음영 림, 램프 텍스처가 차례로 켜진다. 빛 묶음을 바꾸므로 프레임마다 그리기 줄을 다시 담는다.
 /// - mode 0: 미리 짓기 없이 동기, 1: 지금 빛만 미리 짓고 동기, 2: light_feature_list 로 미리 짓고 동기, 3: light_set_list 로 미리 짓고 동기, 4: 미리 짓기 없이 맡기고 기본 몸으로(기본값, 맡기는 길 강제), 5: 4 와 같고 단계마다 지어질 때까지 한 번 더 그린다.
@@ -732,6 +799,8 @@ fn prewarm_options_and_async_program_build_keep_pixels() {
 	};
 	let _ = crate::core::glstatecache::attach(&glow_context);
 	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
 	let sync_list = run_light_steps(gl, &target, 0);
 	let narrow_list = run_light_steps(gl, &target, 1);
@@ -761,6 +830,85 @@ fn prewarm_options_and_async_program_build_keep_pixels() {
 	let error = renderer.prewarm_draw_queue_with_options(gl, &queue, &crate::ToonProgramPrewarmOptions { light_feature_list: &bad_list, ..crate::ToonProgramPrewarmOptions::default() }).err().expect("잘못된 이름은 Err");
 	assert!(error.contains("noSuchFeature"), "{}", error);
 	renderer.destroy(gl);
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 품질 덜기를 건 렌더러로 상자, 공, 바닥을 한 프레임 그리기. (원본 크롬 시험 toonqualitymaskfallbackchrome 의 drawScene, 렌더러를 새로 짓는다)
+/// - 돌려줌: (화소, 그 프레임에 다 지은 기능 갈래 몸 수, 덜어 낸 갈래를 끈 값으로 기본 몸이나 넓힌 변형을 그린 수)
+//==============================================================================
+fn draw_quality_mask_scene(gl: &GlContext, target: &Target, feature_name_list: Option<&[&str]>, is_async: bool) -> (Vec<u8>, u32, u32) {
+	use crate::ToonPointLight;
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(is_async);
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_async));
+	renderer.set_feature_quality_mask(feature_name_list.map(|name_list| ToonRenderer::read_feature_quality_mask(name_list).expect("덜기 이름")).unwrap_or(0));
+	renderer.set_rim_light([0.9, 0.8, 1.0], 3.0, 0.6, 0.0);
+	renderer.set_specular(0.6, 24.0, 0.0, [1.0, 1.0, 1.0]);
+	renderer.set_point_lights(&[
+		ToonPointLight { position: [-1.2, 1.4, 1.2], color: [1.0, 0.6, 0.3], intensity: 2.5, range: 5.0, decay: 2.0, ..ToonPointLight::default() },
+		ToonPointLight { position: [1.2, 2.4, 0.8], color: [0.4, 0.7, 1.0], intensity: 3.0, range: 6.0, decay: 2.0, direction: Some([-0.3, -1.0, -0.2]), inner_cone_angle: 0.3, outer_cone_angle: 0.6, ..ToonPointLight::default() },
+	]);
+	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#c0a080");
+	let sphere_mesh = create_mesh(gl, &mut renderer, &create_sphere_geometry(0.6, 20, 14, std::f64::consts::PI), "#8090c0");
+	let glow_pixels: [u8; 16] = [255, 80, 40, 255, 40, 255, 80, 255, 40, 80, 255, 255, 255, 255, 40, 255];
+	let matcap_pixels: [u8; 16] = [60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255];
+	let texture_options = crate::ToonTextureOptions { is_mipmapped: false, ..crate::ToonTextureOptions::default() };
+	let glow_texture = renderer.create_texture(gl, 2, 2, &glow_pixels, texture_options).expect("빛남 텍스처");
+	let matcap_texture = renderer.create_texture(gl, 2, 2, &matcap_pixels, texture_options).expect("매트캡 텍스처");
+	let mut floor_matrix = Matrix4::create_translation(0.0, -0.05, 0.0);
+	floor_matrix.multiply(&Matrix4::create_scale(6.0, 0.1, 5.0));
+	let box_matrix = Matrix4::create_translation(-0.9, 0.5, 0.0);
+	let sphere_matrix = Matrix4::create_translation(0.9, 0.6, 0.0);
+	let camera = create_camera();
+	let before = BUILT_FEATURE_VARIANTS.with(|count| count.get());
+	let fallback_before = MASKED_FALLBACK_DRAWS.with(|count| count.get());
+	let mut queue = ToonDrawQueue::new();
+	queue.add_mesh(&box_mesh, &box_matrix, ToonDrawOptions { casts_shadow: false, emissive_texture: Some(glow_texture), emissive_intensity: 0.8, ..ToonDrawOptions::default() });
+	queue.add_mesh(&sphere_mesh, &sphere_matrix, ToonDrawOptions { casts_shadow: false, matcap_texture: Some(matcap_texture), matcap_strength: 0.6, ..ToonDrawOptions::default() });
+	queue.add_mesh(&box_mesh, &floor_matrix, ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+	target.clear();
+	queue.draw(gl, &mut renderer, &camera);
+	let pixels = target.read_pixels();
+	let built = BUILT_FEATURE_VARIANTS.with(|count| count.get()) - before;
+	let fallback_draw_count = MASKED_FALLBACK_DRAWS.with(|count| count.get()) - fallback_before;
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+	renderer.delete_texture(gl, glow_texture);
+	renderer.delete_texture(gl, matcap_texture);
+	renderer.destroy(gl);
+	(pixels, built, fallback_draw_count)
+}
+
+//==============================================================================
+/// 품질 덜기를 건 렌더러가 덜어 낸 변형을 짓는 동안 대신 그리는 모든 갈래를 켠 기본 몸은 덜어 낸 갈래를 그리지 않는다. (원본 크롬 시험 toonqualitymaskfallbackchrome)
+/// - 맡기는 렌더러(FORCE_DEFERRED_PREWARM, 처음 보는 변형의 첫 그리기는 기본 몸)와 그 자리에서 덜어 낸 변형을 짓는 렌더러의 화면이 바이트까지 같다. (짓는 동안의 화면 = 다 지은 뒤의 화면)
+/// - 덜기를 걸지 않은 화면과는 다르다. (지운 갈래가 정말 화면에 나오는 장면인지 확인)
+//==============================================================================
+#[test]
+fn quality_mask_fallback_body_keeps_pixels() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
+	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
+	let target = create_target(gl);
+	let (unmasked_pixels, _, _) = draw_quality_mask_scene(gl, &target, None, false);
+	let first_case: &[&str] = &["rim", "specular", "pointSpot", "pointDecay", "emissiveTexture", "matcap"];
+	let second_case: &[&str] = &["pointLights", "rim"];
+	for feature_name_list in [first_case, second_case] {
+		let (fallback_pixels, _, fallback_draw_count) = draw_quality_mask_scene(gl, &target, Some(feature_name_list), true);
+		let (variant_pixels, variant_built, variant_fallback_draw_count) = draw_quality_mask_scene(gl, &target, Some(feature_name_list), false);
+		let different = fallback_pixels.iter().zip(variant_pixels.iter()).filter(|(first, second)| first != second).count();
+		let unmasked_different = unmasked_pixels.iter().zip(variant_pixels.iter()).filter(|(first, second)| first != second).count();
+		eprintln!("품질 덜기 {:?}: 다른 바이트 {}, 덜기 없는 화면과 다른 바이트 {}, 기본 몸으로 그린 수 {}/{}", feature_name_list, different, unmasked_different, fallback_draw_count, variant_fallback_draw_count);
+		assert!(fallback_draw_count > 0, "맡기는 렌더러는 처음 보는 변형을 모든 갈래를 켠 기본 몸으로 그린다");
+		assert_eq!(variant_fallback_draw_count, 0, "그 자리에서 짓는 렌더러는 기본 몸으로 그리지 않는다");
+		assert!(variant_built > 0, "그 자리에서 짓는 렌더러는 덜어 낸 변형으로 그린다");
+		assert!(unmasked_different > 100, "덜어 낸 갈래가 화면에 나오는 장면이다 ({})", unmasked_different);
+		assert_eq!(different, 0, "기본 몸으로 그린 화면이 덜어 낸 변형의 화면과 바이트까지 같다");
+	}
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
 
@@ -1001,6 +1149,10 @@ struct VariantSourceOutcome {
 	request_count: usize,
 	variant_count: usize,
 	alpha_tested_count: usize,
+	/// 버리기 문(TOON_NO_ALPHA_TEST), 점광 고리(TOON_NO_POINT_LIGHTS), 반사광(TOON_NO_SPECULAR)을 지운 몸 수.
+	no_alpha_test_count: usize,
+	no_point_lights_count: usize,
+	no_specular_count: usize,
 	source_length_list: Vec<usize>,
 	linked_count: usize,
 	missing_count: usize,
@@ -1053,12 +1205,15 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	let request_list = queue.read_program_requests(&renderer).request_list;
 	let color_space = renderer.get_color_space();
 	let mut expected_set: std::collections::HashSet<(String, String)> = ToonRenderer::read_program_sources().into_iter().collect();
-	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };
+	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, no_alpha_test_count: 0, no_point_lights_count: 0, no_specular_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };
 	for request in request_list.iter() {
 		let source_list = ToonRenderer::read_variant_program_sources(request.material, request.instance_layout, false, color_space, request.is_morphed, request.feature_mask, request.light_feature_mask, request.is_shadow_alpha_tested);
 		outcome.source_length_list.push(source_list.len());
 		outcome.variant_count += source_list[0].1.contains("#define TOON_NO_") as usize;
 		outcome.alpha_tested_count += request.is_shadow_alpha_tested as usize;
+		outcome.no_alpha_test_count += source_list[0].1.contains("#define TOON_NO_ALPHA_TEST\n") as usize;
+		outcome.no_point_lights_count += source_list[0].1.contains("#define TOON_NO_POINT_LIGHTS\n") as usize;
+		outcome.no_specular_count += source_list[0].1.contains("#define TOON_NO_SPECULAR\n") as usize;
 		for pair in source_list {
 			expected_set.insert(pair.clone());
 			if !linked_set.contains(&pair) {
@@ -1078,7 +1233,8 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 /// - 그리기 넷이 서로 다른 요청 넷이고 모두 기능을 지운 몸 변형이다. 알파 시험 그림자 요청은 하나이고 그 요청만 넷째 소스가 붙는다.
 /// - 요청마다 read_variant_program_sources 의 소스 짝이 모두 렌더러가 지은 짝에 있고, 렌더러가 지은 짝은 모두 기본(전부 켠 몸)과 요청마다의 결과 안에 있다.
 /// - 낱말을 주지 않으면 세 개(전부 켠 몸, 바깥선, 그림자 깊이)이고 기본과 같다. 알파 시험 그림자를 주면 넷째(알파 시험 그림자 깊이)가 붙는다.
-/// - 미리 짓고(호출 안에서 짓는 길과 맡기는 길 둘 다) 그림자와 화면을 그리면 프로그램을 짓지 않는다. (알파 시험 그림자 깊이도 미리 짓는다)
+/// - 미리 짓고(호출 안에서 짓는 길과 맡기는 길 둘 다) 그림자와 화면을 그리면 프로그램을 짓지 않는다. (알파 시험 그림자 깊이도 미리 짓는다, 몸마다 점광 고리를 켠 짝도 지어 미리 짓기는 그 수만큼 더 짓는다)
+/// - 버리기 문(alphaTest), 점광 고리(pointLights), 반사광(specular) 갈래: alpha_cutoff 를 주지 않은 몸, 점광이 없는 몸, 하이라이트가 0 인 몸은 그 갈래를 지운 변형이다.
 //==============================================================================
 #[test]
 fn program_source_variants_match_renderer_built_sources() {
@@ -1092,6 +1248,9 @@ fn program_source_variants_match_renderer_built_sources() {
 	assert_eq!(drawn.request_count, 4, "그리기 넷이 서로 다른 요청 넷");
 	assert_eq!(drawn.variant_count, 4, "네 요청 모두 기능을 지운 몸 변형");
 	assert_eq!(drawn.alpha_tested_count, 1, "알파 시험 그림자 요청은 하나");
+	assert_eq!(drawn.no_alpha_test_count, 3, "alpha_cutoff 를 주지 않은 셋의 몸은 버리기 문을 뺀 변형 (TOON_NO_ALPHA_TEST)");
+	assert_eq!(drawn.no_point_lights_count, 4, "점광이 없는 빛 묶음의 몸은 모두 점광 고리를 뺀 변형 (TOON_NO_POINT_LIGHTS)");
+	assert_eq!(drawn.no_specular_count, 4, "하이라이트 세기 0 인 빛 묶음의 몸은 모두 반사광을 뺀 변형 (TOON_NO_SPECULAR)");
 	assert_eq!(drawn.source_length_list, vec![3, 3, 3, 4], "알파 시험 그림자 요청만 넷째 소스가 붙는다");
 	assert_eq!(drawn.missing_count, 0, "read_variant_program_sources 의 소스 짝이 모두 렌더러가 지은 짝에 있다");
 	assert_eq!(drawn.unexpected_count, 0, "렌더러가 지은 짝이 모두 read_variant_program_sources 결과 안에 있다");
@@ -1105,8 +1264,226 @@ fn program_source_variants_match_renderer_built_sources() {
 	eprintln!("읽은 소스 변형: 지은 짝 {}, 요청 {}", drawn.linked_count, drawn.request_count);
 	for is_forced_deferred in [false, true] {
 		let warmed = run_variant_source_scenario(gl, &target, true, is_forced_deferred);
-		assert_eq!(warmed.prewarm_built as usize, drawn.linked_count, "미리 짓기가 지은 수가 그려서 지은 수와 같다 (맡기는 길 {})", is_forced_deferred);
+		// 미리 짓기는 몸마다 점광 고리를 켠 짝도 짓는다. (점광이 처음 나타나는 프레임이 끊기지 않게, 요청 넷마다 하나)
+		assert_eq!(warmed.prewarm_built as usize, drawn.linked_count + drawn.request_count, "미리 짓기가 지은 수가 그려서 지은 수에 점광 고리 짝 넷을 더한 것과 같다 (맡기는 길 {})", is_forced_deferred);
 		assert_eq!(warmed.draw_built, 0, "미리 짓기 뒤 그림자와 화면에서 짓기 없음 (맡기는 길 {})", is_forced_deferred);
 	}
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 품질 따름. (원본 tests/core/qualitysettingschrome.test.mjs 의 따름 검사와 같은 차례)
+/// 낮음 단계 값(툰 뷰 0.8, 바깥선 0.5, 파티클 0.5, 피부 그림자 4)을 따르고, 게임이 정하면 그 값을 지키고, 다시 따르면 단계 값으로 돌아간다.
+//==============================================================================
+#[test]
+fn quality_following_objects_follow_engine_quality_settings() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::{QualityItem, QualityLevel};
+	use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
+	use crate::graphics3d::toon::toonvfx::ToonVfx;
+	use crate::graphics3d::toon::toonview3d::ToonView3D;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let engine = Engine::new(EngineConfiguration::new());
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	let mut view = ToonView3D::new();
+	let mut outline = ToonScreenOutline::new(gl).expect("화면 바깥선");
+	let mut vfx = ToonVfx::new(gl, 64).expect("툰 파티클");
+	let mut skin_renderer = HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.8, 0.5, 0.5, 4));
+	view.set_render_scale(0.6);
+	outline.set_resolution_scale(0.75);
+	vfx.set_count_ratio(0.25);
+	skin_renderer.set_shadow_sample_count(20);
+	engine.get_quality_settings_mut().set_level(QualityLevel::Ultra);
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.6, 0.75, 0.25, 20));
+	assert!(!view.is_quality_following(QualityItem::RenderScale));
+	assert!(!outline.is_quality_following(QualityItem::OutlineResolutionScale));
+	assert!(!vfx.is_quality_following(QualityItem::ParticleCountRatio));
+	assert!(!skin_renderer.is_quality_following(QualityItem::SkinShadowSampleCount));
+	view.set_quality_following(QualityItem::RenderScale, true);
+	outline.set_quality_following(QualityItem::OutlineResolutionScale, true);
+	vfx.set_quality_following(QualityItem::ParticleCountRatio, true);
+	skin_renderer.set_quality_following(QualityItem::SkinShadowSampleCount, true);
+	view.follow_quality_settings();
+	outline.follow_quality_settings();
+	vfx.follow_quality_settings();
+	skin_renderer.follow_quality_settings();
+	assert_eq!((view.get_render_scale(), outline.get_resolution_scale(), vfx.get_count_ratio(), skin_renderer.get_shadow_sample_count()), (0.8, 0.5, 0.5, 4));
+	assert!(!outline.is_quality_following(QualityItem::RenderScale));
+}
+
+//==============================================================================
+/// 텍스처 품질. (원본 tests/core/qualitysettingschrome.test.mjs 의 텍스처 품질 검사와 같은 차례)
+/// 낮음 단계(이방성 끔 1, 해상도 한계 1)로 재질과 툰 텍스처가 올라가고, 바뀌면 툰 렌더러가 다음 begin_frame 에서 다시 걸며, 재질 create_texture 로 돌려준 텍스처는 다시 걸지 않는다.
+//==============================================================================
+#[test]
+fn texture_quality_follows_engine_quality_settings() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::{QualityLevel, QualityValue};
+	use crate::graphics3d::material::{ImageDescription, ImageSource, Material};
+	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
+	use glow::HasContext;
+	use std::rc::Rc;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let engine = Engine::new(EngineConfiguration::new());
+	let has_anisotropy = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
+	let read_texture_state = |texture| unsafe {
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		let base_level = glow_context.get_tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL);
+		let anisotropy = if has_anisotropy { glow_context.get_tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT) } else { -1.0 };
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		(base_level, anisotropy)
+	};
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	let image_source = ImageSource { width: 16, height: 16, pixels: vec![0; 16 * 16 * 4] };
+	let image_description = ImageDescription { source: Some(Rc::new(image_source)), anisotropy: 2.0, ..ImageDescription::default() };
+	let material_texture = Material::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
+	let low_anisotropy = if has_anisotropy { 1.0 } else { -1.0 };
+	assert_eq!(read_texture_state(material_texture), (1, low_anisotropy));
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let toon_texture = renderer.create_texture(gl, 16, 16, &[0; 16 * 16 * 4], ToonTextureOptions::default()).expect("툰 텍스처");
+	assert_eq!(read_texture_state(toon_texture), (1, low_anisotropy));
+	engine.get_quality_settings_mut().set_level(QualityLevel::Medium);
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(4));
+	assert_eq!(read_texture_state(toon_texture).0, 1);
+	renderer.begin_frame(gl, &Matrix4::create_identity());
+	renderer.end_frame(gl);
+	let forced_anisotropy = if has_anisotropy { 4.0 } else { -1.0 };
+	assert_eq!(read_texture_state(toon_texture), (0, forced_anisotropy));
+	assert_eq!(read_texture_state(material_texture).0, 1);
+	renderer.delete_texture(gl, toon_texture);
+	unsafe {
+		crate::core::glstatecache::delete_texture(gl, material_texture);
+	}
+	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 툰 텍스처마다 이방성. (원본 tests/graphics3d/toonpostprocessqualitychrome.test.mjs 의 이방성 검사와 같은 차례)
+/// 품질 TextureAnisotropy 가 0(텍스처마다)이면 ToonTextureOptions.anisotropy 를 걸고, 가까운 화소 거르기와 1 이하는 걸지 않으며, 품질이 2 ~ 16 이면 품질이 이긴다.
+//==============================================================================
+#[test]
+fn toon_texture_anisotropy_option() {
+	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::qualitysettings::QualityValue;
+	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
+	use glow::HasContext;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	if !gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic")) {
+		println!("(이방성 확장이 없어 건너뜀)");
+		return;
+	}
+	let engine = Engine::new(EngineConfiguration::new());
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(0));
+	let maximum_anisotropy = unsafe { glow_context.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) };
+	let read_anisotropy = |texture| unsafe {
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		let anisotropy = glow_context.get_tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		anisotropy
+	};
+	let renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let pixels = [0u8; 16 * 16 * 4];
+	let floor_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() }).expect("바닥 텍스처");
+	let plain_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 1, ..ToonTextureOptions::default() }).expect("보통 텍스처");
+	let nearest_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, is_filtered: false, ..ToonTextureOptions::default() }).expect("가까운 화소 텍스처");
+	assert_eq!((read_anisotropy(floor_texture), read_anisotropy(plain_texture), read_anisotropy(nearest_texture)), (8.0f32.min(maximum_anisotropy), 1.0, 1.0));
+	engine.get_quality_settings_mut().set_value(QualityValue::TextureAnisotropy(2));
+	let forced_texture = renderer.create_texture(gl, 16, 16, &pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() }).expect("품질이 이기는 텍스처");
+	assert_eq!(read_anisotropy(forced_texture), 2.0);
+	for texture in [floor_texture, plain_texture, nearest_texture, forced_texture] {
+		renderer.delete_texture(gl, texture);
+	}
+	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 버리기 문, 점광 고리 변형과 알파 시험 그리기 차례. (원본 크롬 시험 toonfeaturevariantchrome 의 차례와 점광이 나타나는 프레임 몫)
+/// - 같은 자리 같은 깊이의 두 상자: alpha_cutoff 를 준 빨간 상자를 먼저 담아도 순 불투명한 파란 상자 뒤에 그려 빨간 상자가 남는다. (LEQUAL, 유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음)
+/// - 점광 없는 장면을 미리 지은 뒤 점광을 켜고 그리면 프로그램을 짓지 않는다. (미리 짓기가 지은 넓은 점광 변형으로 그린다)
+//==============================================================================
+#[test]
+fn alpha_tested_draws_after_opaque_and_point_lights_appear_without_builds() {
+	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
+	use crate::ToonPointLight;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	let camera = create_camera();
+	let center = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+	// 차례: 빨간 상자(alpha_cutoff, 먼저 지은 모형이라 예전 열쇠로는 먼저 그린다)와 파란 상자.
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let red_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.2, 1.2, 1.2), "#ff2020");
+	let blue_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.2, 1.2, 1.2), "#2020ff");
+	let mut queue = ToonDrawQueue::new();
+	queue.add_mesh(&red_mesh, &Matrix4::create_identity(), ToonDrawOptions { casts_shadow: false, alpha_cutoff: 0.5, ..ToonDrawOptions::default() });
+	queue.add_mesh(&blue_mesh, &Matrix4::create_identity(), ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+	target.clear();
+	queue.draw(gl, &mut renderer, &camera);
+	let pixels = target.read_pixels();
+	let center_pixel = &pixels[center..center + 4];
+	eprintln!("알파 시험 차례: 가운데 화소 {:?}", center_pixel);
+	assert!(center_pixel[0] > center_pixel[2], "알파 시험 상자를 순 불투명한 상자 뒤에 그려 빨간 상자가 남는다 ({:?})", center_pixel);
+	renderer.destroy(gl);
+	// 점광이 나타나는 프레임. (점광 없이 미리 지은 렌더러와 점광을 켜고 처음부터 그린 렌더러)
+	let point_light_list = [
+		ToonPointLight { position: [-1.2, 1.4, 1.2], color: [1.0, 0.6, 0.3], intensity: 2.5, range: 5.0, ..ToonPointLight::default() },
+		ToonPointLight { position: [1.4, 1.6, 0.6], color: [0.4, 0.7, 1.0], intensity: 2.0, range: 4.0, ..ToonPointLight::default() },
+	];
+	let draw_point_scene = |is_prewarmed_before_lights: bool| -> (u32, u32, Vec<u8>) {
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c0a080");
+		let sphere_mesh = create_mesh(gl, &mut renderer, &create_sphere_geometry(0.6, 20, 14, std::f64::consts::PI), "#8090c0");
+		let mut queue = ToonDrawQueue::new();
+		queue.add_mesh(&box_mesh, &Matrix4::create_translation(-0.9, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+		queue.add_mesh(&sphere_mesh, &Matrix4::create_translation(0.9, 0.6, 0.0), ToonDrawOptions { casts_shadow: false, ..ToonDrawOptions::default() });
+		renderer.set_specular(0.5, 32.0, 0.0, [1.0, 1.0, 1.0]);
+		let mut prewarm_built = 0;
+		if is_prewarmed_before_lights {
+			let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+			let mut prewarm = renderer.prewarm_draw_queue(gl, &queue);
+			prewarm.wait(gl, &mut renderer);
+			prewarm_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+		}
+		renderer.set_point_lights(&point_light_list);
+		target.clear();
+		let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+		queue.draw(gl, &mut renderer, &camera);
+		let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+		let pixels = target.read_pixels();
+		renderer.destroy(gl);
+		(prewarm_built, draw_built, pixels)
+	};
+	let (prewarm_built, appear_built, appear_pixels) = draw_point_scene(true);
+	let (_, fresh_built, fresh_pixels) = draw_point_scene(false);
+	let different_count = appear_pixels.iter().zip(fresh_pixels.iter()).filter(|(first, second)| first != second).count();
+	eprintln!("점광이 나타나는 프레임: 미리 짓기가 지은 것 {}, 나타난 프레임 짓기 {}, 처음부터 그린 프레임 짓기 {}, 다른 바이트 {}", prewarm_built, appear_built, fresh_built, different_count);
+	assert!(fresh_built > 0, "점광을 켜고 처음 그리면 몸을 짓는다 ({})", fresh_built);
+	assert_eq!(appear_built, 0, "점광 없이 미리 지은 뒤 점광이 나타난 프레임에 짓기 0 번");
+	assert_eq!(different_count, 0, "점광이 나타난 프레임의 화면이 처음부터 그린 화면과 바이트까지 같다");
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }

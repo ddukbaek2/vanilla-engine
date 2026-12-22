@@ -73,6 +73,12 @@ use std::task::{Context, Poll};
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
+/// 스킨 모형 꼭짓점 어트리뷰트 이름. (엔진 표준 꼴의 vertexUv 와 옛 꼴의 vertexTextureCoordinate, 정점 셰이더가 이 이름으로 읽는다)
+const SKINNED_VERTEX_ATTRIBUTE_NAME_LIST: [&str; 6] = ["vertexPosition", "vertexNormal", "vertexUv", "vertexTextureCoordinate", "vertexJoints", "vertexWeights"];
+
+/// 정수 어트리뷰트 타입. (glGetActiveAttrib 의 type, INT 0x1404, UNSIGNED_INT 0x1405, INT_VEC2 ~ 4 0x8b53 ~ 0x8b55, UNSIGNED_INT_VEC2 ~ 4 0x8dc6 ~ 0x8dc8)
+const INTEGER_ATTRIBUTE_TYPE_LIST: [u32; 8] = [0x1404, 0x1405, 0x8b53, 0x8b54, 0x8b55, 0x8dc6, 0x8dc7, 0x8dc8];
+
 /// GLB 머리와 청크 타입.
 const GLB_MAGIC: u32 = 0x46546c67;
 const GLB_CHUNKTYPE_JSON: u32 = 0x4e4f534a;
@@ -529,6 +535,7 @@ impl AccessorArray {
 /// 	positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
 /// 	normals: vec![0.0; 9],
 /// 	texture_coordinates: vec![0.0; 6],
+/// 	second_texture_coordinates: None,
 /// 	joints: vec![0; 12],
 /// 	weights: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
 /// };
@@ -546,6 +553,8 @@ pub struct FbxCornerArrays {
 	pub normals: Vec<f64>,
 	/// 코너 UV. (코너마다 2개)
 	pub texture_coordinates: Vec<f64>,
+	/// 코너 2 번 UV. (라이트맵 UV, 코너마다 2개, 없으면 None)
+	pub second_texture_coordinates: Option<Vec<f64>>,
 	/// 코너마다 조인트 4개. (스킨 joint_node_indices 안의 자리)
 	pub joints: Vec<u16>,
 	/// 코너마다 조인트 가중치 4개.
@@ -590,6 +599,8 @@ pub struct MeshDescription {
 	pub normals: Option<Vec<f64>>,
 	/// 정점 UV. (2개씩, 없으면 None)
 	pub texture_coordinates: Option<Vec<f64>>,
+	/// 정점 2 번 UV. (glTF TEXCOORD_1, FBX 두 번째 UV 레이어, 라이트맵 UV, 2개씩, 없으면 None, UV 가 꼭짓점 수만큼 함께 있을 때만 vertexUv 의 zw 로 올린다)
+	pub second_texture_coordinates: Option<Vec<f64>>,
 	/// 정점마다 조인트 4개. (스킨 joint_node_indices 안의 자리)
 	pub joints: Vec<u16>,
 	/// 정점마다 조인트 가중치 4개. (0 ~ 1)
@@ -628,9 +639,9 @@ pub struct MeshDescription {
 //==============================================================================
 #[derive(Clone)]
 pub struct Drawable {
-	/// 버텍스 어레이. (정점 버퍼와 인덱스 버퍼를 묶은 것)
+	/// 버텍스 어레이. (정점 버퍼와 인덱스 버퍼를 엔진 표준 꼭짓점 꼴 ATTRIBUTE_LOCATIONS_3D 로 묶은 것, 다른 꼴의 프로그램은 SkinnedModel::read_drawable_vertex_array 로 묶는다)
 	pub vertex_array: GlVertexArray,
-	/// 정점 버퍼 목록. (셰이더가 쓰는 어트리뷰트만)
+	/// 정점 버퍼 목록. (위치, 노멀, UV 가 있으면 UV(2 번 UV 가 있으면 섞어 정점마다 넷), 관절, 가중치 차례)
 	pub vertex_buffer_list: Vec<GlBuffer>,
 	/// 인덱스로 그리는지. (false 면 drawArrays)
 	pub is_indexed: bool,
@@ -696,6 +707,174 @@ fn create_instance_skin(template_skin: &Skin) -> Skin {
 	let mut skin = template_skin.clone();
 	skin.joint_matrix_array = vec![0.0; template_skin.joint_matrix_array.len()];
 	skin
+}
+
+//==============================================================================
+/// 스킨 모형 꼭짓점 어트리뷰트 하나. (원본 readVertexLayout 의 attributeList 원소 { name, location, isInteger })
+///
+/// # 예제
+/// 옛 꼴 정점 셰이더의 관절 어트리뷰트 (3 자리의 uvec4)
+/// ```rust
+/// use vanilla::graphics3d::skinnedmodel::SkinnedVertexAttribute;
+///
+/// let joint_attribute = SkinnedVertexAttribute { name: String::from("vertexJoints"), location: 3, is_integer: true };
+/// assert!(joint_attribute.is_integer);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkinnedVertexAttribute {
+	/// 어트리뷰트 이름. (vertexPosition, vertexNormal, vertexUv, vertexTextureCoordinate, vertexJoints, vertexWeights 가운데 하나)
+	pub name: String,
+	/// 프로그램이 정한 어트리뷰트 자리.
+	pub location: u32,
+	/// 정수 어트리뷰트(uvec4 같은)인지. (관절을 정수로 읽는 옛 꼴)
+	pub is_integer: bool,
+}
+
+//==============================================================================
+/// 프로그램이 읽는 스킨 모형 꼭짓점 꼴. (원본 readVertexLayout 이 낸 { key, attributeList }, 엔진 표준 꼴이면 만들지 않는다)
+/// - key 는 꼴이 같은 프로그램끼리 같은 글이다. (이름=자리, 정수면 뒤에 i, 쉼표로 잇는다)
+///
+/// # 예제
+/// 옛 꼴(0 위치, 3 관절 uvec4, 4 가중치)의 꼴 열쇠
+/// ```rust
+/// use vanilla::graphics3d::skinnedmodel::{SkinnedVertexAttribute, SkinnedVertexLayout};
+///
+/// let vertex_layout = SkinnedVertexLayout {
+/// 	key: String::from("vertexPosition=0,vertexJoints=3i,vertexWeights=4"),
+/// 	attribute_list: vec![
+/// 		SkinnedVertexAttribute { name: String::from("vertexPosition"), location: 0, is_integer: false },
+/// 		SkinnedVertexAttribute { name: String::from("vertexJoints"), location: 3, is_integer: true },
+/// 		SkinnedVertexAttribute { name: String::from("vertexWeights"), location: 4, is_integer: false },
+/// 	],
+/// };
+/// assert_eq!(vertex_layout.attribute_list.iter().filter(|attribute| attribute.is_integer).count(), 1);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkinnedVertexLayout {
+	/// 꼴 열쇠. (같은 꼴의 버텍스 어레이를 자산에서 찾는 데 쓴다)
+	pub key: String,
+	/// 프로그램이 읽는 스킨 모형 어트리뷰트 목록. (SKINNED_VERTEX_ATTRIBUTE_NAME_LIST 차례)
+	pub attribute_list: Vec<SkinnedVertexAttribute>,
+}
+
+//==============================================================================
+/// 정점 버퍼 하나 짓고 올리기. (ARRAY_BUFFER 에 묶고 STATIC_DRAW 로 올린다)
+//==============================================================================
+fn upload_vertex_buffer(gl: &crate::GlContext, byte_slice: &[u8]) -> Result<GlBuffer, String> {
+	unsafe {
+		let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, byte_slice, glow::STATIC_DRAW);
+		Ok(vertex_buffer)
+	}
+}
+
+//==============================================================================
+/// 메시 서술의 UV 꼭짓점 수. (UV 가 없으면 0, UV 만 있으면 2, 2 번 UV 까지 꼭짓점마다 있으면 UV 와 섞어 4, 원본 readUvComponentCount)
+/// - 툰 메시 짓기(Renderer3D::create_mesh)와 같은 갈래다. 2 번 UV 는 UV 와 함께 꼭짓점 수만큼 있을 때만 싣는다.
+//==============================================================================
+fn read_uv_component_count(mesh_description: &MeshDescription) -> usize {
+	let Some(texture_coordinates) = mesh_description.texture_coordinates.as_ref() else {
+		return 0;
+	};
+	let vertex_count = mesh_description.positions.len() / 3;
+	let has_second_uv = mesh_description.second_texture_coordinates.as_ref().is_some_and(|second_texture_coordinates| second_texture_coordinates.len() >= vertex_count * 2 && texture_coordinates.len() >= vertex_count * 2);
+	if has_second_uv {
+		4
+	}
+	else {
+		2
+	}
+}
+
+//==============================================================================
+/// 엔진 표준 꼭짓점 꼴의 어트리뷰트 목록. (Renderer3D 의 ATTRIBUTE_LOCATIONS_3D 자리, 관절은 실수 vec4, 원본 readStandardVertexAttributeList)
+//==============================================================================
+fn read_standard_vertex_attribute_list() -> Vec<SkinnedVertexAttribute> {
+	SKINNED_VERTEX_ATTRIBUTE_NAME_LIST.iter().filter_map(|attribute_name| {
+		read_standard_attribute_location(attribute_name).map(|location| SkinnedVertexAttribute { name: String::from(*attribute_name), location, is_integer: false })
+	}).collect()
+}
+
+//==============================================================================
+/// 엔진 표준 꼭짓점 꼴에서 어트리뷰트 자리 찾기. (ATTRIBUTE_LOCATIONS_3D 에 없는 이름이면 None)
+//==============================================================================
+fn read_standard_attribute_location(attribute_name: &str) -> Option<u32> {
+	crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D.iter().find(|(name, _location)| *name == attribute_name).map(|(_name, location)| *location)
+}
+
+//==============================================================================
+/// 드로어블 꼭짓점 버퍼를 지금 묶인 버텍스 어레이의 어트리뷰트로 붙이기. (번호 버퍼도 붙인다, 원본 attachDrawableAttributes)
+/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치다. (upload_meshes_and_materials 가 지은 차례)
+/// - UV 는 2 번 UV 가 있으면 (UV, 2 번 UV) 넷을 섞은 버퍼다. vertexUv 는 넷 모두, 옛 이름 vertexTextureCoordinate 는 앞의 둘을 읽는다.
+/// - 관절은 u16 버퍼다. 실수 어트리뷰트(vec4)면 정규화 없이 실수로, 정수 어트리뷰트(uvec4)면 정수로 읽는다.
+//==============================================================================
+fn attach_drawable_attributes(gl: &crate::GlContext, vertex_buffer_list: &[GlBuffer], mesh_description: &MeshDescription, index_buffer: Option<GlBuffer>, attribute_list: &[SkinnedVertexAttribute]) {
+	let uv_component_count = read_uv_component_count(mesh_description);
+	let buffer_offset = if uv_component_count > 0 {
+		1
+	}
+	else {
+		0
+	};
+	let attach_float = |location: u32, vertex_buffer: Option<&GlBuffer>, component_count: i32, data_type: u32, stride: i32| {
+		let Some(vertex_buffer) = vertex_buffer else {
+			return;
+		};
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(*vertex_buffer));
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, component_count, data_type, false, stride, 0);
+		}
+	};
+	for attribute in attribute_list.iter() {
+		let location = attribute.location;
+		match attribute.name.as_str() {
+			"vertexPosition" => {
+				attach_float(location, vertex_buffer_list.first(), 3, glow::FLOAT, 0);
+			}
+			"vertexNormal" => {
+				attach_float(location, vertex_buffer_list.get(1), 3, glow::FLOAT, 0);
+			}
+			"vertexUv" | "vertexTextureCoordinate" => {
+				if uv_component_count > 0 {
+					let component_count = if attribute.name == "vertexUv" {
+						uv_component_count as i32
+					}
+					else {
+						2
+					};
+					attach_float(location, vertex_buffer_list.get(2), component_count, glow::FLOAT, uv_component_count as i32 * 4);
+				}
+			}
+			"vertexJoints" => {
+				if attribute.is_integer {
+					if let Some(vertex_buffer) = vertex_buffer_list.get(2 + buffer_offset) {
+						unsafe {
+							crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(*vertex_buffer));
+							gl.enable_vertex_attrib_array(location);
+							gl.vertex_attrib_pointer_i32(location, 4, glow::UNSIGNED_SHORT, 0, 0);
+						}
+					}
+				}
+				else {
+					attach_float(location, vertex_buffer_list.get(2 + buffer_offset), 4, glow::UNSIGNED_SHORT, 0);
+				}
+			}
+			"vertexWeights" => {
+				attach_float(location, vertex_buffer_list.get(3 + buffer_offset), 4, glow::FLOAT, 0);
+			}
+			_ => {
+			}
+		}
+	}
+	if let Some(index_buffer) = index_buffer {
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
+		}
+	}
 }
 
 //==============================================================================
@@ -1837,11 +2016,23 @@ impl SkinnedModel {
 						None
 					}
 				};
+				// 2 번 UV. (라이트맵 UV, TEXCOORD_0 이 있을 때만 읽는다, glTF 2.0 명세: TEXCOORD_n 번호는 0 부터 이어진다)
+				let mut second_texture_coordinates = match (texture_coordinates.is_some(), read_index(&attributes["TEXCOORD_1"])) {
+					(true, Some(accessor_index)) => {
+						Some(read_float_accessor_array(json, binary_buffer, accessor_index)?)
+					}
+					_ => {
+						None
+					}
+				};
 				// 재질 텍스처의 KHR_texture_transform 을 굽는다. (바탕 텍스처, 없으면 노멀 텍스처, 없으면 빛남 텍스처의 것)
 				if let (Some(texture_coordinates), Some(material_index)) = (texture_coordinates.as_mut(), read_index(&primitive_value["material"])) {
 					let primitive_material = &json["materials"][material_index];
 					let transformed_texture_info = [&primitive_material["pbrMetallicRoughness"]["baseColorTexture"], &primitive_material["normalTexture"], &primitive_material["emissiveTexture"]].into_iter().find(|texture_info| !texture_info.is_null()).unwrap_or(&Value::Null);
 					apply_texture_transform(texture_coordinates, transformed_texture_info, 0.0);
+					if let Some(second_texture_coordinates) = second_texture_coordinates.as_mut() {
+						apply_texture_transform(second_texture_coordinates, transformed_texture_info, 1.0);
+					}
 				}
 				let joints;
 				let mut weights;
@@ -1930,6 +2121,7 @@ impl SkinnedModel {
 					positions,
 					normals,
 					texture_coordinates,
+					second_texture_coordinates,
 					joints,
 					weights,
 					indices,
@@ -2189,6 +2381,7 @@ impl SkinnedModel {
 				positions: geometry.positions.clone(),
 				normals: geometry.normals.clone(),
 				texture_coordinates: geometry.texture_coordinates.clone(),
+				second_texture_coordinates: geometry.second_texture_coordinates.clone(),
 				joints: corner_joint_array,
 				weights: corner_weight_array,
 			});
@@ -2207,6 +2400,7 @@ impl SkinnedModel {
 					positions: corner_arrays.positions,
 					normals: Some(corner_arrays.normals),
 					texture_coordinates: Some(corner_arrays.texture_coordinates),
+					second_texture_coordinates: corner_arrays.second_texture_coordinates,
 					joints: corner_arrays.joints,
 					weights: corner_arrays.weights,
 					indices: None,
@@ -2386,6 +2580,25 @@ impl SkinnedModel {
 					&generated_normals
 				}
 			};
+			// 꼭짓점 버퍼. (셰이더와 상관없이 위치, 노멀, UV 가 있으면 UV, 관절, 가중치 차례로 늘 짓는다)
+			// - 버텍스 어레이는 엔진 표준 꼭짓점 꼴(ATTRIBUTE_LOCATIONS_3D, UV 는 12 의 xy, 2 번 UV 는 12 의 zw, 관절 5, 가중치 6)로 붙인다.
+			//   그래서 표준 꼴을 읽는 프로그램이면 어느 셰이더로도 같은 버텍스 어레이로 그린다. 다른 꼴의 프로그램은 read_drawable_vertex_array 가 따로 짓는다.
+			// - 셈은 f64 로 들고 GPU 에는 f32 로 올린다. (원본 Float32Array) 관절은 u16 그대로 올린다. (원본 Uint16Array)
+			let uv_component_count = read_uv_component_count(&mesh_description);
+			let to_float32_list = |data_array: &[f64]| -> Vec<f32> {
+				data_array.iter().map(|value| *value as f32).collect()
+			};
+			let uv_data: Option<Vec<f32>> = match (uv_component_count, mesh_description.texture_coordinates.as_ref(), mesh_description.second_texture_coordinates.as_ref()) {
+				(2, Some(texture_coordinates), _) => {
+					Some(to_float32_list(texture_coordinates))
+				}
+				(4, Some(texture_coordinates), Some(second_texture_coordinates)) => {
+					Some(crate::graphics3d::renderer3d::read_uv_data(&to_float32_list(texture_coordinates), Some(&to_float32_list(second_texture_coordinates)), mesh_description.positions.len() / 3))
+				}
+				_ => {
+					None
+				}
+			};
 			let vertex_array = unsafe {
 				crate::core::glstatecache::create_vertex_array(gl)?
 			};
@@ -2393,28 +2606,17 @@ impl SkinnedModel {
 			unsafe {
 				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
 			}
-			if let Some(vertex_buffer) = SkinnedModel::bind_float_attribute(gl, &shader_program, "vertexPosition", &mesh_description.positions, 3)? {
-				vertex_buffer_list.push(vertex_buffer);
-				buffer_byte_count += mesh_description.positions.len() * std::mem::size_of::<f32>();
+			let float32_array_list = [Some(to_float32_list(&mesh_description.positions)), Some(to_float32_list(normals)), uv_data];
+			for float32_array in float32_array_list.iter().flatten() {
+				vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(float32_array))?);
+				buffer_byte_count += std::mem::size_of_val(float32_array.as_slice());
 			}
-			if let Some(vertex_buffer) = SkinnedModel::bind_float_attribute(gl, &shader_program, "vertexNormal", normals, 3)? {
-				vertex_buffer_list.push(vertex_buffer);
-				buffer_byte_count += normals.len() * std::mem::size_of::<f32>();
-			}
-			if let Some(texture_coordinates) = &mesh_description.texture_coordinates {
-				if let Some(vertex_buffer) = SkinnedModel::bind_float_attribute(gl, &shader_program, "vertexTextureCoordinate", texture_coordinates, 2)? {
-					vertex_buffer_list.push(vertex_buffer);
-					buffer_byte_count += texture_coordinates.len() * std::mem::size_of::<f32>();
-				}
-			}
-			if let Some(vertex_buffer) = SkinnedModel::bind_integer_attribute(gl, &shader_program, "vertexJoints", &mesh_description.joints, 4)? {
-				vertex_buffer_list.push(vertex_buffer);
-				buffer_byte_count += std::mem::size_of_val(mesh_description.joints.as_slice());
-			}
-			if let Some(vertex_buffer) = SkinnedModel::bind_float_attribute(gl, &shader_program, "vertexWeights", &mesh_description.weights, 4)? {
-				vertex_buffer_list.push(vertex_buffer);
-				buffer_byte_count += mesh_description.weights.len() * std::mem::size_of::<f32>();
-			}
+			vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(&mesh_description.joints))?);
+			buffer_byte_count += std::mem::size_of_val(mesh_description.joints.as_slice());
+			let float32_weights = to_float32_list(&mesh_description.weights);
+			vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(&float32_weights))?);
+			buffer_byte_count += std::mem::size_of_val(float32_weights.as_slice());
+			attach_drawable_attributes(gl, &vertex_buffer_list, &mesh_description, None, &read_standard_vertex_attribute_list());
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -2651,6 +2853,7 @@ impl SkinnedModel {
 	/// 	positions: (0..corner_count * 3).map(|index| index as f64).collect(),
 	/// 	normals: vec![0.0; corner_count * 3],
 	/// 	texture_coordinates: vec![0.0; corner_count * 2],
+	/// 	second_texture_coordinates: None,
 	/// 	joints: vec![0; corner_count * 4],
 	/// 	weights: vec![0.0; corner_count * 4],
 	/// };
@@ -2698,6 +2901,7 @@ impl SkinnedModel {
 				positions: gather(&corner_arrays.positions, 3, material_index_per_triangle, local_material_index, sub_triangle_count),
 				normals: gather(&corner_arrays.normals, 3, material_index_per_triangle, local_material_index, sub_triangle_count),
 				texture_coordinates: gather(&corner_arrays.texture_coordinates, 2, material_index_per_triangle, local_material_index, sub_triangle_count),
+				second_texture_coordinates: corner_arrays.second_texture_coordinates.as_ref().map(|second_texture_coordinates| gather(second_texture_coordinates, 2, material_index_per_triangle, local_material_index, sub_triangle_count)),
 				joints: gather(&corner_arrays.joints, 4, material_index_per_triangle, local_material_index, sub_triangle_count),
 				weights: gather(&corner_arrays.weights, 4, material_index_per_triangle, local_material_index, sub_triangle_count),
 			})
@@ -3120,6 +3324,131 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// 프로그램이 읽는 꼭짓점 꼴. (엔진 표준 꼴이면 None, 아니면 이름마다 자리와 정수 어트리뷰트인지, 원본 SkinnedModel.readVertexLayout)
+	/// - 표준 꼴: 이 프로그램이 읽는 스킨 모형 어트리뷰트가 모두 ATTRIBUTE_LOCATIONS_3D 의 자리이고 관절이 실수(vec4)다. 드로어블의 버텍스 어레이로 그대로 그린다.
+	/// - 옛 꼴(0 위치, 1 노멀, 2 vertexTextureCoordinate, 3 관절 uvec4, 4 가중치)이나 자리를 정하지 않은 사용자 정점 셰이더는 표준이 아니다.
+	///   그런 프로그램은 read_drawable_vertex_array 가 이름으로 찾은 자리와 형식에 맞춘 버텍스 어레이를 따로 지어 같은 버퍼로 그린다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader_program`: 링크한 프로그램.
+	///
+	/// # 돌려줌
+	/// 표준 꼴이면 None, 아니면 꼴. (key 는 꼴이 같은 프로그램끼리 같은 글)
+	///
+	/// # 예제
+	/// 엔진 프로그램은 표준 꼴, 옛 꼴로 쓴 정점 셰이더는 그 자리와 형식
+	/// ```rust
+	/// use vanilla::{GlContext, JOINT_BLOCK_GLSL, ShaderProgram, SkinnedModel, SkinnedModelRenderer};
+	///
+	/// fn check_layouts(gl: &GlContext) -> Result<(), String> {
+	/// 	let renderer = SkinnedModelRenderer::new(gl, None, None)?;
+	/// 	assert!(SkinnedModel::read_vertex_layout(gl, &renderer.get_shader_program()).is_none());
+	/// 	let old_vertex_shader_source = format!("#version 300 es\nlayout(location = 0) in vec3 vertexPosition;\nlayout(location = 3) in uvec4 vertexJoints;\nlayout(location = 4) in vec4 vertexWeights;\nuniform mat4 viewProjectionMatrix;\n{}\nvoid main() {{\n\tmat4 skinMatrix = vertexWeights.x * jointMatrices[vertexJoints.x] + vertexWeights.y * jointMatrices[vertexJoints.y];\n\tgl_Position = viewProjectionMatrix * skinMatrix * vec4(vertexPosition, 1.0);\n}}", JOINT_BLOCK_GLSL);
+	/// 	let fragment_shader_source = "#version 300 es\nprecision highp float;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = vec4(1.0);\n}";
+	/// 	let old_program = ShaderProgram::new(gl, &old_vertex_shader_source, fragment_shader_source)?;
+	/// 	let vertex_layout = SkinnedModel::read_vertex_layout(gl, &old_program).ok_or("standard layout")?;
+	/// 	assert_eq!(vertex_layout.key, "vertexPosition=0,vertexJoints=3i,vertexWeights=4");
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_vertex_layout(gl: &crate::GlContext, shader_program: &ShaderProgram) -> Option<SkinnedVertexLayout> {
+		let program = shader_program.get_program();
+		let mut integer_name_list: Vec<String> = Vec::new();
+		unsafe {
+			let active_attribute_count = gl.get_active_attributes(program);
+			for attribute_index in 0..active_attribute_count {
+				if let Some(active_attribute) = gl.get_active_attribute(program, attribute_index) {
+					if INTEGER_ATTRIBUTE_TYPE_LIST.contains(&active_attribute.atype) {
+						integer_name_list.push(active_attribute.name);
+					}
+				}
+			}
+		}
+		let mut attribute_list = Vec::new();
+		let mut is_standard = true;
+		for attribute_name in SKINNED_VERTEX_ATTRIBUTE_NAME_LIST {
+			let Some(location) = shader_program.get_attribute_location(gl, attribute_name) else {
+				continue;
+			};
+			let is_integer = integer_name_list.iter().any(|integer_name| integer_name == attribute_name);
+			if read_standard_attribute_location(attribute_name) != Some(location) || is_integer {
+				is_standard = false;
+			}
+			attribute_list.push(SkinnedVertexAttribute { name: String::from(attribute_name), location, is_integer });
+		}
+		if is_standard {
+			return None;
+		}
+		let key = attribute_list.iter().map(|attribute| {
+			let integer_mark = if attribute.is_integer {
+				"i"
+			}
+			else {
+				""
+			};
+			format!("{}={}{}", attribute.name, attribute.location, integer_mark)
+		}).collect::<Vec<String>>().join(",");
+		Some(SkinnedVertexLayout { key, attribute_list })
+	}
+
+	//==============================================================================
+	/// 드로어블을 그릴 버텍스 어레이. (꼴이 None 이면 드로어블의 표준 꼴 버텍스 어레이, 아니면 그 꼴로 지은 것, 원본 readDrawableVertexArray)
+	/// - 다른 꼴의 버텍스 어레이는 같은 꼭짓점 버퍼와 번호 버퍼를 그 꼴의 자리에 붙여 처음 쓸 때 짓고 자산이 꼴마다 하나씩 갖는다. (인스턴스끼리 나눠 쓰고 자산을 지울 때 같이 지운다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `drawable`: 이 모델의 드로어블. (get_drawable_list 의 원소)
+	/// - `vertex_layout`: SkinnedModel::read_vertex_layout 이 낸 꼴.
+	///
+	/// # 돌려줌
+	/// 묶어 그릴 버텍스 어레이. 버텍스 어레이를 지을 수 없으면 Err.
+	///
+	/// # 예제
+	/// 자기 프로그램으로 드로어블 그리기 (옛 꼴의 정점 셰이더도 그 꼴의 버텍스 어레이로)
+	/// ```rust
+	/// use vanilla::{GlContext, ShaderProgram, SkinnedModel};
+	///
+	/// fn draw_mask(gl: &GlContext, skinned_model: &SkinnedModel, mask_program: &ShaderProgram) -> Result<(), String> {
+	/// 	let vertex_layout = SkinnedModel::read_vertex_layout(gl, mask_program);
+	/// 	mask_program.use_program(gl);
+	/// 	for drawable in skinned_model.get_drawable_list() {
+	/// 		let vertex_array = skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_ref())?;
+	/// 		unsafe {
+	/// 			gl.bind_vertex_array(Some(vertex_array));
+	/// 			gl.draw_elements(glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
+	/// 		}
+	/// 	}
+	/// 	unsafe {
+	/// 		gl.bind_vertex_array(None);
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_drawable_vertex_array(&self, gl: &crate::GlContext, drawable: &Drawable, vertex_layout: Option<&SkinnedVertexLayout>) -> Result<GlVertexArray, String> {
+		let (Some(vertex_layout), Some(skinned_model_asset)) = (vertex_layout, self.asset.as_ref()) else {
+			return Ok(drawable.vertex_array);
+		};
+		if let Some(vertex_array) = skinned_model_asset.find_layout_vertex_array(drawable.vertex_array, &vertex_layout.key) {
+			return Ok(vertex_array);
+		}
+		let vertex_array = unsafe {
+			crate::core::glstatecache::create_vertex_array(gl)?
+		};
+		unsafe {
+			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+		}
+		attach_drawable_attributes(gl, &drawable.vertex_buffer_list, &drawable.mesh_description, drawable.index_buffer, &vertex_layout.attribute_list);
+		unsafe {
+			crate::core::glstatecache::bind_vertex_array(gl, None);
+		}
+		skinned_model_asset.add_layout_vertex_array(drawable.vertex_array, vertex_layout.key.clone(), vertex_array);
+		Ok(vertex_array)
+	}
+
+	//==============================================================================
 	/// 애니메이션 재생. (크로스페이드, 같은 이름이 여럿이면 원본처럼 마지막 것, 원본 fadeDuration 기본값 0.25. 다 받은 애니메이션 FBX 의 클립을 먼저 더한다)
 	///
 	/// # 인자
@@ -3393,7 +3722,7 @@ impl SkinnedModel {
 	/// 드로어블 목록 반환.
 	///
 	/// # 돌려줌
-	/// 드로어블 목록. (업로드 전이나 셰이더 없이 만든 모델이면 비어 있다)
+	/// 드로어블 목록. (업로드 전이나 셰이더 없이 만든 모델이면 비어 있다, vertex_array 는 엔진 표준 꼭짓점 꼴 ATTRIBUTE_LOCATIONS_3D 이고 다른 꼴의 프로그램은 read_drawable_vertex_array 로 묶는다)
 	//==============================================================================
 	pub fn get_drawable_list(&self) -> &[Drawable] {
 		&self.drawable_list
@@ -3853,7 +4182,7 @@ fn unweld_attribute_array<T: Copy + Default>(values: &[T], corner_indices: &[usi
 
 //==============================================================================
 /// 노멀이 없는 glTF 프리미티브를 평평한 노멀로 풀기. (glTF 2.0 명세: 노멀이 없으면 삼각형마다 노멀 하나인 평평한 노멀이고, 탄젠트는 무시한다, 원본 createFlatNormalArrays)
-/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 조인트, 가중치, 모프 타깃의 델타)
+/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 2 번 텍스처 좌표, 조인트, 가중치, 모프 타깃의 델타)
 /// - 삼각형마다 (p1 - p0) x (p2 - p0) 을 길이 1 로 줄여 세 꼭짓점에 준다. (넓이가 0 인 삼각형은 0, 셈은 64 비트 실수로 하고 원본 Float32Array 와 같게 32 비트 실수로 반올림해 담는다)
 /// - 툰 GLB 읽기(glbmeshreader.rs 의 create_flat_normals)와 같은 차례, 같은 셈이다.
 ///
@@ -3890,6 +4219,7 @@ fn create_flat_normal_arrays(mesh_description: &mut MeshDescription) {
 		}
 	}
 	mesh_description.texture_coordinates = mesh_description.texture_coordinates.as_ref().map(|texture_coordinates| unweld_attribute_array(texture_coordinates, &corner_indices, 2));
+	mesh_description.second_texture_coordinates = mesh_description.second_texture_coordinates.as_ref().map(|second_texture_coordinates| unweld_attribute_array(second_texture_coordinates, &corner_indices, 2));
 	mesh_description.joints = unweld_attribute_array(&mesh_description.joints, &corner_indices, 4);
 	mesh_description.weights = unweld_attribute_array(&mesh_description.weights, &corner_indices, 4);
 	for morph_target in mesh_description.morph_targets.iter_mut() {
@@ -4066,12 +4396,10 @@ mod tests {
 	use serde_json::json;
 
 	//==============================================================================
-	/// 예제 애셋 폴더. (원본 vanilla.js 저장소의 ancientmountain 애셋, 읽기만 한다. 없으면 그 시험은 건너뛴다)
-	/// - 원본 뿌리는 VANILLA_JS_PATH, 없으면 이 저장소 옆의 ../vanilla.js. (작업 사본 자리에서도 같은 원본을 본다)
+	/// 예제 애셋 폴더. (이 저장소의 examples/assets/ancientmountain, 읽기만 한다. 없으면 그 시험은 건너뛴다)
 	//==============================================================================
 	fn example_asset_directory() -> std::path::PathBuf {
-		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
-		std::path::Path::new(&path).join("examples").join("ancientmountain").join("assets")
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("assets").join("ancientmountain")
 	}
 
 	//==============================================================================

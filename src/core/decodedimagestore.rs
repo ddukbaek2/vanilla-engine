@@ -31,6 +31,14 @@ pub(crate) fn read_owner(gl: &GlContext) -> usize {
 }
 
 //==============================================================================
+/// 그 GL 컨텍스트를 지은 주인 찾기. (Graphic 이 지은 컨텍스트면 약한 참조, 툰 렌더러의 create_texture_async 가 프레임을 건너 올릴 때 쓴다)
+//==============================================================================
+pub(crate) fn find_owner_context(gl: &GlContext) -> Option<Weak<glow::Context>> {
+	let owner = read_owner(gl);
+	OWNER_LIST.with(|owner_list| owner_list.borrow().iter().find(|owner_context| owner_context.strong_count() > 0 && owner_context.as_ptr() as usize == owner).cloned())
+}
+
+//==============================================================================
 /// 그림을 올릴 수 있는 주인 알리기. (Graphic::new 가 부른다)
 //==============================================================================
 pub(crate) fn register_owner(gl: &Rc<glow::Context>) {

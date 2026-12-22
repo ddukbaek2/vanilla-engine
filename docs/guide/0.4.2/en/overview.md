@@ -1,10 +1,10 @@
-# Vanilla Engine
+# vanilla-engine
 
 **A 2D/3D game engine where the same Rust game code runs in a desktop window and in a web browser**
 
 ## Introduction
 
-Vanilla Engine (vanilla-engine) is a Rust port of the web game engine [vanilla.js](https://github.com/ddukbaek2/vanilla.js). It keeps the original public API and scene structure, with names changed to Rust conventions. (The original `setFillColor` is `set_fill_color`, `Colors.white` is `Colors::WHITE`) The crate name is `vanilla-engine`, and in code it is used as `vanilla`.
+vanilla-engine is a Rust port of the web game engine [vanilla.js](https://github.com/ddukbaek2/vanilla.js). It keeps the original public API and scene structure, with names changed to Rust conventions. (The original `setFillColor` is `set_fill_color`, `Colors.white` is `Colors::WHITE`) The crate name is `vanilla-engine`, and in code it is used as `vanilla`.
 
 ![Toon 3D example (toonshowcase): outlined primitives, a walking model, instanced rocks, shadows and bloom](../images/toon-showcase.webp)
 
@@ -15,6 +15,19 @@ Vanilla Engine (vanilla-engine) is a Rust port of the web game engine [vanilla.j
 - The engine contains a single-threaded executor, so the original's async/await is written with the same flow. Desktop and web run the same code without an external runtime such as tokio
 - The runtime reflection the original does is generated at compile time by the procedural macro `#[vanilla::reflect]`. UI document saving and the developer tools inspector use it
 - The two engines keep no feature differences. What truly cannot match because of the language or platform, and the forms chosen to fit Rust, are collected in the "Architecture" chapter
+
+## Features in Detail
+
+- **One code base for desktop and web.** The same game code builds a desktop executable (Windows, macOS, Linux (X11, Wayland), OpenGL 3.3) and browser wasm (WebGL2). The engine's platform layer handles all the differences in windows, GL, input, asset loading, audio, clipboard, Korean input (IME), and system fonts.
+- **A scene graph that does not fight the borrow checker.** Nodes are referred to by generational handles (`NodeId`). You can create and delete nodes freely without `Rc<RefCell>`, and a handle to a deleted node becomes `None`, so no dangling references appear.
+- **Familiar nodes and components.** There is no new ECS to learn: you build a game by attaching components to nodes, as in Unity or Cocos. Names and flow match vanilla.js, so porting JavaScript games is easy.
+- **Fast 2D by default.** Automatic batching and off-screen culling are on from the start. In a scene with 32,000 moving enemies, draw calls drop from 32,008 to 73.
+- **UI widgets ready to use.** Buttons, sliders, scroll views, list views, dropdowns, dialogs, toasts, charts, progress rings, window stacking and confirm windows, button reactions and toast motion, enlarged press areas, constraint-based auto layout, and input fields and rich text that even handle Korean composition are included.
+- **The same authoring tools as vanilla.js.** Files saved by the UI Editor, Timeline Editor, Particle Editor, and Visual Editor (`.uiasset.json`, `.timeline.json`, `.vfx.json`, `.scene.json`, `.prefab.json`) are read in the same format as vanilla.js. The tools open in the browser with no install (<https://vanillapunch.com/tools/>, [authoring tools guide](https://vanillapunch.com/docs/vanilla-engine/guide/authoring-tools/)).
+- **Staging tools inside the engine.** Particles, 49 shader sprite effects, 59 screen effects, trails, heat haze, and a timeline, animator, and tweens with 31 easings. Blend modes draw all 26 Canvas2D composites.
+- **3D on the same screen.** Skinned glTF/GLB and FBX models (a pure Rust loader), PBR materials, a human skin renderer, shadows, bloom and multi-level bloom, multisample render targets, ambient occlusion, subsurface scattering. Toon 3D has shade-ramp cel shading (Step and Feather for the base and the 1st and 2nd shades, ramp textures, shadows in the shade color, hard toon highlights and rim, shade-side rim, matcap, angel ring, per-color light-color on/off, point lights and a spotlight shadow atlas) and outlines (shells that keep their width with distance and vanish when far, and screen-space outlines picked up at the immediate neighbor edge and widened with jump flooding), light sets (point lights, spotlights, rim, highlights), materials that take shader snippets, instance formats and persistent instance buffers, draw stage callbacks, HDR finishing (MSAA, multi-level bloom, color grading), and GPU effects (particles, fireballs, shock waves, marks, beams, lightning). You can place 2D UI directly over a 3D scene and draw 3D inside a node rectangle.
+- **Everything else a game needs.** Path finding, 2D collision, steering, platformer character physics, finite state machines (FSM), object pools, fixed steps, seeded random numbers (the same sequence as vanilla.js, bit for bit), localization and language packs, a dialogue system, a typewriter effect, local storage, input actions (keys, pad buttons, axis binding), gamepads and vibration, camera gestures, loading assets together with load progress, sprite atlases, a sound table and music, a sound effect bus, automatic quality adjustment, and WebSocket (including wss).
+- **async/await like the original.** The engine carries a single-threaded executor. A task runs from the place that hands it over up to the first await, like an original async function, and the rest continues every frame. `await this.atlas.load(path)` becomes the single line `scene_context.with(|scene, engine| scene.atlas.load(engine, path)).await`, and `wait::seconds(1.0).await`, tasks that keep running after the scene is unloaded, and even `await unloadScene` match vanilla.js. Desktop and web run the same code without an external runtime such as tokio, and handing a handle over without an await works as it is.
 
 ## Key Features
 
@@ -69,7 +82,9 @@ It has not yet been run on real mobile devices.
 ## Development Environment
 
 - Windows 11 Pro, macOS (Apple silicon)
+- CI: GitHub Actions on Windows Server 2025 and Ubuntu 26.04, run by hand only (see the CI section of [tools/TOOLS.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md))
 - Rust 1.100.0
+- The crates in use are listed in [External Dependencies](https://vanillapunch.com/docs/vanilla-engine/guide/dependencies/)
 
 ## Links
 
@@ -83,3 +98,19 @@ It has not yet been run on real mobile devices.
 ## License
 
 [MIT](https://github.com/ddukbaek2/vanilla-engine/blob/release/LICENSE) © vanillapunch
+
+- Third-party license notices are collected in one file, [THIRD_PARTY_LICENSES.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/THIRD_PARTY_LICENSES.md). It holds the name, version, license expression, chosen license, copyright lines, and full text of the crates the engine uses (direct and indirect, for the three desktop OSes and the wasm target, normal and build dependencies). Material that is not a crate (the HRTF data, ported calculations) is written by hand in the file's "Bundled material" section. Crates used under licenses with no notice duty (CC0-1.0, Unlicense, 0BSD, MIT-0) get only one line each at the end.
+- `cargo package` carries only the sources, the two license files, and the README. (The include in Cargo.toml; docs, examples, and test assets stay only in the repository)
+- The 3D models and animations the examples read are from the vanilla.js repository. Their sources and licenses are in the Example Assets section of that repository's THIRD_PARTY_LICENSES.md. (The mannequin and animations are Quaternius CC0, the fox is a Khronos sample CC0 and CC BY 4.0, the toonshading character is the VRM1 Constraint Twist Sample by pixiv Inc. under the VRM Public License 1.0, and the person in oldface is Epic Games' MetaHuman, demo only and not covered by the engine license. The assets are in examples/oldface_assets, https://www.metahuman.com/ , https://www.metahuman.com/en-US/license , and inquiries or removal requests go to contact@vanillapunch.com) The example assets of this repository (examples/assets) and the test assets (tests/assets, whose sound files carry FFmpeg and Apple encoder marks) were made for this repository, and the HRTF data is in THIRD_PARTY_LICENSES.md.
+- When you change a dependency, rebuild the file with `cargo run -p vanilla-engine-licenses`, and check that the file matches the current dependencies with `cargo run -p vanilla-engine-licenses -- --check`. (The tool is the licenses section of [tools/TOOLS.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md))
+- When you ship a game, build a notice file that gathers the game's dependencies too and ship it with the executable. The game's own license is up to the game, and this file holds only third-party notices. The sections for material the engine bundles are read from the engine crate and included as well.
+  ```bash
+  # Where you have the engine repository (when the game depends on the engine by path or git)
+  cargo run --manifest-path <engine repository>/Cargo.toml -p vanilla-engine-licenses -- --manifest-path <game>/Cargo.toml --out <game>/dist/THIRD_PARTY_LICENSES.txt
+  # Or install the tool once
+  cargo install --git https://github.com/ddukbaek2/vanilla-engine vanilla-engine-licenses
+  vanilla-engine-licenses --manifest-path Cargo.toml --out dist/THIRD_PARTY_LICENSES.txt
+  ```
+  If the extension of `--out` is `.md` it writes Markdown, otherwise a plain text file. If the game has switchable features, use `--all-features` to gather the dependencies of every feature.
+- The HRTF data `src/platform/audio/hrtf/resources/Composite.flac` bundled in desktop executables is the same file Chrome ships, and the responses come from IRCAM's LISTEN HRTF database. The source, IRCAM's copyright notice, and the terms of use are in the [README.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/src/platform/audio/hrtf/resources/README.md) of that folder. IRCAM asks to be told in writing if it is used in a commercial product. (This is a request, not a condition)
+- The calculations and tables ported from Chromium and Blink (BSD-3-Clause, with the BSD header for files from the WebKit era), Skia, ICU4C and CLDR, fdlibm, font-rs, Kiwi, tween.js, gl-matrix, Separable SSS, and the drafts' libtiled and Box2D are listed, with the engine file, the original file, and the notice text, in the "Bundled material" section of THIRD_PARTY_LICENSES.md. `src/platform/audio/hrtf/fdlibm.rs`, a port of fdlibm, keeps Sun Microsystems' notice in the source as well.

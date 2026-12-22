@@ -57,6 +57,7 @@ use crate::core::image::Image;
 use crate::core::inputmanager::InputManager;
 use crate::core::modaldialog::{ModalDialogHandle, ModalDialogKind};
 use crate::core::pointercursor::PointerCursor;
+use crate::core::qualitysettings::{QualityLevel, QualitySettings, QualityValue, ScreenMsaaPath};
 use crate::core::scene::{Scene, SceneId};
 use crate::core::task::{self, EngineContext, Promise, PromiseResolver, SceneContext, TaskExecutor, TaskHandle};
 use crate::core::timemanager::TimeManager;
@@ -71,10 +72,10 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 2);
+const ENGINE_VERSION: Version = Version::create(0, 4, 3);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
-pub(crate) const DEFAULT_ENGINE_TITLE: &str = "바닐라엔진";
+pub(crate) const DEFAULT_ENGINE_TITLE: &str = "vanilla-engine";
 
 /// 씬이 맡긴 애셋이 다 끝난 뒤에도 로딩 화면을 더 보이는 시간. (초, 원본 SceneManager.loadScene 의 setTimeout 300)
 const SCENE_LOAD_EXTRA_WAIT_SECONDS: f64 = 0.3;
@@ -125,8 +126,10 @@ pub struct EngineConfiguration {
 	pub view_scale_mode: ViewScaleMode,
 	/// 창 제목. (데스크탑 창 제목, 웹은 비어 있지 않고 기본값이 아니면 원본처럼 시작할 때 문서 제목(document.title)에 쓴다)
 	pub title: String,
-	/// 처음 창 크기. (논리 크기, 0 이면 기준 해상도)
+	/// 처음 창 크기. (논리 크기, 0 이면 기준 해상도. is_window_size_physical 을 켜면 물리 픽셀)
 	pub window_size: Vector2,
+	/// window_size 를 물리 픽셀로 읽을지. (데스크탑, 기본 false. 켜면 set_window_size, read_monitor_size 와 같은 물리 픽셀로 창을 처음부터 그 크기로 짓는다. 저장해 둔 해상도로 다시 열 때 쓴다. window_size 가 0 이라 기준 해상도를 쓸 때는 늘 논리 크기)
+	pub is_window_size_physical: bool,
 	/// 창 크기를 바꿀 수 있는지.
 	pub is_resizable: bool,
 	/// 화면 왼쪽 위에 FPS / 드로우 콜 출력.
@@ -167,6 +170,7 @@ pub struct EngineConfiguration {
 	pub asset_base_url: String,
 	/// 창 크기가 바뀌면 캔버스를 창에 맞춘다. (원본처럼 기본은 끔. 켜면 visualViewport 크기에 맞추고 캔버스 비 상한을 건다. 끄면 웹은 페이지가 정한 캔버스 크기를 읽는다)
 	/// 데스크탑 창은 캔버스가 창을 가득 채운 페이지와 같아, 끄면 창 크기 그대로이고 화면 키보드에 줄지 않으며 캔버스 비 상한도 걸지 않는다.
+	/// 웹에서 끄면 캔버스의 CSS 크기(style 의 width, height)는 게임(페이지)이 정한다. 페이지가 CSS 크기를 주지 않았으면(보이는 크기가 화소 수를 따라가면) 엔진이 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게, 원본과 같다)
 	pub auto_resize_on_window_resize: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 캔버스에 남긴다. (원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않아 지난 프레임 그림 위에 그린다.
 	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/desktop/preserveddrawingbuffer.rs)
@@ -174,15 +178,21 @@ pub struct EngineConfiguration {
 	/// 캔버스(기본 프레임 버퍼)의 멀티샘플 안티에일리어싱(MSAA)을 켤지. (원본 antialias, 기본 true, 생성 때 정한다)
 	/// - 끄면 도형과 3D 의 가장자리가 계단져 보이는 대신 고해상도 모바일에서 프레임마다 드는 리졸브 비용이 빠진다.
 	/// - 웹은 WebGL 컨텍스트 속성 antialias 로 켬과 끔만 고르고 표본 수는 브라우저가 정한다. 데스크탑은 켜면 표본 4, 끄면 멀티샘플 없는 GL 설정을 고른다.
-	/// - 후처리(ToonPostProcess)가 자기 MSAA 판에 그리므로 그걸 쓰는 게임은 캔버스 antialias 를 false 로 짓는다.
+	/// - 후처리(PostProcessStack)가 자기 MSAA 판에 그리므로 그걸 쓰는 게임은 캔버스 antialias 를 false 로 짓는다.
 	///   true 면 캔버스 자체가 MSAA 라 화면에 옮기는 패스와 UI 가 표본마다 섞여 값이 더 든다.
 	///   (맥미니 2560x1440 툰 후처리 장면 GPU 처리량 6.89 → 6.49 ms, 끈 판 6.81 → 5.22 ms, 원본 같은 장면에서 잰 값)
-	/// - 예: engine_configuration.antialias = false; (ToonPostProcess 를 쓰는 게임)
+	/// - 예: engine_configuration.antialias = false; (PostProcessStack 을 쓰는 게임)
+	/// - false 는 처음 품질 항목 screen_msaa_sample_count 를 0 으로 덮어쓴 것과 같다. (quality_values 가 준 값이 이긴다)
 	pub antialias: bool,
 	/// GPU 메모리 셈(개발용)을 처음부터 켤지. (원본 trackGpuMemory, 기본 false, 생성 때 정한다) 끄면 GL 짓기와 크기 정하기 호출이 깃발 하나만 보고 지나가 프레임에 드는 일이 없다.
 	/// - 켜면 엔진이 처음 짓는 자원까지 센다. 나중에 켜려면 Engine::enable_gpu_memory_tracking 이고 그 뒤에 지은 것부터 센다.
 	/// - 예: engine_configuration.track_gpu_memory = true; (프로파일링 때)
 	pub track_gpu_memory: bool,
+	/// 프레임 프로파일러(개발용)를 처음부터 켤지. (원본 useFrameProfiler, 기본 false) 끄면 프레임마다 깃발 하나만 보고 지나가 화면과 동작이 그대로다.
+	/// - 켜면 최근 120 프레임의 프레임 간격, CPU 시간(update, draw 갈래), GPU 시간과 이름 붙은 GPU 범위를 모아 화면 오른쪽 위에 보이고 Engine::read_frame_profile 로 읽는다.
+	/// - 데스크탑은 환경 변수 VANILLA_PROFILE, 웹은 주소의 ?profile 로도 켜진다. (값이 0 이면 켜지 않는다) 나중에 켜려면 Engine::set_frame_profiler_enabled(true).
+	/// - 예: engine_configuration.use_frame_profiler = true; (기기마다 병목 재기)
+	pub use_frame_profiler: bool,
 	/// 화면 키보드: 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었으면 크기를 그대로 둔다. (auto_resize_on_window_resize 일 때,
 	/// 데스크탑은 크롬 윈도우처럼 터치 키보드가 visualViewport 를 줄인다. 맥과 리눅스는 크롬처럼 줄지 않는다)
 	pub ignore_virtual_keyboard_resize: bool,
@@ -204,6 +214,22 @@ pub struct EngineConfiguration {
 	/// 3D 색 공간. (원본 colorSpace, 기본 Gamma, 생성 때 정한다. Linear 면 툰 렌더러, 후처리, 화면 바깥선, GLB 읽기가 선형 공간에서 빛을 셈한다, colorspace.rs 머리말)
 	/// - 2D(Graphic 의 2D 묶음, 글자, UI)는 어느 값이든 감마 공간에서 합성한다.
 	pub color_space: ColorSpace,
+	/// 처음 품질 단계. (원본 qualityLevel, None 이면 엔진 기본 QualityLevel::Medium 이 지금 엔진의 처음 값이다)
+	/// - 엔진이 이 단계로 품질 설정(Engine::get_quality_settings)을 짓는다. 실행 중에는 품질 설정의 set_level 로 바꾼다.
+	/// - 게임이 '처음 값은 최고' 를 원하면 처음 실행 때 set_level 로 고른다.
+	/// - 예: engine_configuration.quality_level = Some(QualityLevel::High);
+	pub quality_level: Option<QualityLevel>,
+	/// 처음 덮어쓸 품질 항목. (원본 qualityValues, 처음 빈 목록) 단계 값 위에 항목만 덮어쓴다.
+	/// - antialias 가 false 면 ScreenMsaaSampleCount(0) 을 덮어쓴 것과 같고, 여기에 ScreenMsaaSampleCount 를 주면 그 값이 이긴다.
+	/// - 예: engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
+	pub quality_values: Vec<QualityValue>,
+	/// 화면 MSAA 길. (원본 screenMsaaPath, ScreenMsaaPath::Canvas 가 기본, 생성 때 정한다)
+	/// - 기본이 Canvas 인 까닭: 안드로이드 크롬은 antialias 캔버스를 타일 안에서 싸게 풀지만 엔진 화면 판은 그 길을 못 써 더 비쌀 수 있어(짐작, 안 잼), 실기기로 재기 전에는 창과 캔버스의 속성과 동작을 지금과 같게 둔다. (두 엔진 같은 기본)
+	/// - Canvas 는 처음 screen_msaa_sample_count 로 창의 멀티샘플(데스크탑 GL 설정, 웹 캔버스 antialias)을 정하고, 실행 중 바꾸면 다음 실행부터 걸린다. (Graphic::is_screen_msaa_restart_pending)
+	/// - Engine 은 실행 중 바꾼 screen_msaa_sample_count 가 다음 프레임부터 걸린다. 바라는 표본 수가 창(캔버스)과 다르면 엔진이 화면 판(멀티샘플 렌더버퍼)에 그려 프레임 끝에 창으로 푼다.
+	///   웹은 원본처럼 캔버스를 antialias 없이 짓고, 데스크탑은 창을 처음 표본 수로 지어 같은 수일 때는 창에 바로 그린다. (맥 GL 은 같은 4 표본이어도 창과 렌더버퍼의 가장자리 화소가 달라 기본 화면을 지키려고)
+	/// - 실행 중 화면 MSAA 를 바꾸는 게임이 Engine 을 고른다. 예: engine_configuration.screen_msaa_path = ScreenMsaaPath::Engine; (설정 화면에서 MSAA 를 바로 바꾸는 게임)
+	pub screen_msaa_path: ScreenMsaaPath,
 }
 
 impl EngineConfiguration {
@@ -211,7 +237,7 @@ impl EngineConfiguration {
 	/// 생성.
 	///
 	/// # 돌려줌
-	/// 기본 설정. (기준 해상도 1280x720, StretchShort, 제목 바닐라엔진, 창 크기 0(기준 해상도), 크기 바꾸기 켬, 수직 동기 켬, 최대 FPS 0(제한 없음), 개발자 도구 켬, 캔버스 id mainCanvas, 안티에일리어싱 켬, 나머지는 끔이거나 빈 값)
+	/// 기본 설정. (기준 해상도 1280x720, StretchShort, 제목 vanilla-engine, 창 크기 0(기준 해상도), 크기 바꾸기 켬, 수직 동기 켬, 최대 FPS 0(제한 없음), 개발자 도구 켬, 캔버스 id mainCanvas, 안티에일리어싱 켬, 나머지는 끔이거나 빈 값)
 	//==============================================================================
 	pub fn new() -> EngineConfiguration {
 		EngineConfiguration {
@@ -219,6 +245,7 @@ impl EngineConfiguration {
 			view_scale_mode: ViewScaleMode::StretchShort,
 			title: String::from(DEFAULT_ENGINE_TITLE),
 			window_size: Vector2::zero(),
+			is_window_size_physical: false,
 			is_resizable: true,
 			use_statistics: false,
 			use_dev_tools: true,
@@ -239,6 +266,7 @@ impl EngineConfiguration {
 			preserve_drawing_buffer: false,
 			antialias: true,
 			track_gpu_memory: false,
+			use_frame_profiler: false,
 			ignore_virtual_keyboard_resize: false,
 			max_canvas_aspect_ratio: 0.0,
 			min_canvas_aspect_ratio: 0.0,
@@ -246,6 +274,9 @@ impl EngineConfiguration {
 			document_language: String::new(),
 			document_meta_list: Vec::new(),
 			color_space: ColorSpace::Gamma,
+			quality_level: None,
+			quality_values: Vec::new(),
+			screen_msaa_path: ScreenMsaaPath::Canvas,
 		}
 	}
 }
@@ -409,7 +440,7 @@ enum PendingFontOperation {
 /// use vanilla::{Engine, EngineConfiguration};
 ///
 /// let engine = Engine::new(EngineConfiguration::new());
-/// assert_eq!(engine.get_frame_number(), 1);
+/// assert_eq!(engine.get_frame_number(), 0);
 /// assert!(!engine.get_version_string().is_empty());
 /// engine.get_time_manager_mut().set_time_scale(0.5);
 /// assert_eq!(engine.get_time_manager().get_time_scale(), 0.5);
@@ -428,7 +459,7 @@ pub struct Engine {
 	pointer_cursor: RefCell<PointerCursor>,
 	audio_manager: RefCell<AudioManager>,
 	pub(crate) platform_window: RefCell<Option<PlatformWindow>>,
-	frame_number: Cell<u64>,
+	pub(crate) frame_number: Cell<u64>,
 	version: Version,
 	is_exit_requested: Cell<bool>,
 	/// 그래픽. (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넣는다. 그리기 함수와 with_graphic 에 내어 준 동안은 비어 있다)
@@ -468,10 +499,20 @@ pub struct Engine {
 	modal_dialog_list: RefCell<std::collections::VecDeque<crate::core::modaldialog::ModalDialog>>,
 	/// 개발자 도구에서 고를 노드. (크롬 문맥 메뉴의 검사 자리, 그 노드를 가진 씬의 DevTools 가 꺼낸다)
 	dev_tools_inspect_request: std::cell::Cell<Option<crate::core::node::nodetree::NodeId>>,
+	/// 전역 LOD 배율. (LodGroup 의 화면 높이 비율에 곱한다, 기본 1)
+	lod_bias: Cell<f64>,
+	/// 전역 LOD 배율이 품질 항목 LodBias 를 따르는지. (처음 따름, set_lod_bias 를 부르면 끈다)
+	is_lod_bias_quality_following: Cell<bool>,
+	/// LOD 배율을 마지막으로 따른 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
+	applied_lod_bias_quality_change_serial: Cell<Option<u64>>,
 	/// async 작업의 실행기. (EngineRunner 가 프레임마다 폴링한다)
 	pub(crate) task_executor: TaskExecutor,
 	/// 씬 내리기가 끝나면 풀 Promise. (unload_scene_async 는 그 씬, unload_all_scenes_async 는 그때의 모든 씬)
 	pending_unload_resolver_list: RefCell<Vec<(Option<SceneId>, PromiseResolver<()>)>>,
+	/// 품질 설정. (EngineConfiguration 의 quality_level, quality_values 로 짓는다, 원본 #qualitySettings)
+	quality_settings: RefCell<QualitySettings>,
+	/// 엔진이 그래픽에 마지막으로 건 품질 설정 바뀜 차례 번호. (원본 #appliedQualityChangeSerial)
+	applied_quality_change_serial: Cell<u64>,
 }
 
 impl Engine {
@@ -490,9 +531,17 @@ impl Engine {
 		let reference_resolution_size = engine_configuration.reference_resolution_size;
 		let view_scale_mode = engine_configuration.view_scale_mode;
 		let color_space = engine_configuration.color_space;
+		// 처음 품질 값. (antialias false 는 화면 MSAA 0 을 덮어쓴 것과 같고, quality_values 가 준 값이 이긴다)
+		let mut initial_quality_value_list = Vec::new();
+		if !engine_configuration.antialias {
+			initial_quality_value_list.push(QualityValue::ScreenMsaaSampleCount(0));
+		}
+		initial_quality_value_list.extend_from_slice(&engine_configuration.quality_values);
+		let quality_settings = QualitySettings::new(engine_configuration.quality_level.unwrap_or_default(), &initial_quality_value_list);
 		if engine_configuration.track_gpu_memory {
 			crate::core::gpumemorytracker::enable();
 		}
+		let is_frame_profiler_requested = engine_configuration.use_frame_profiler;
 		crate::platform::document::apply_engine_configuration(&engine_configuration.document_language, &engine_configuration.document_meta_list);
 		// 찍기 모드면 실행마다 같은 화면을 찍게 엔진 난수에 고정 씨앗을 준다. (씬을 만들기 전, 원본 requestFrameCapturesFromUrl 과 같다)
 		let is_capture_mode = CaptureRequest::create_from_environment().is_some();
@@ -509,7 +558,7 @@ impl Engine {
 			audio_manager: RefCell::new(AudioManager::new()),
 			platform_window: RefCell::new(None),
 			graphic: RefCell::new(None),
-			frame_number: Cell::new(1),
+			frame_number: Cell::new(0),
 			version: ENGINE_VERSION,
 			is_exit_requested: Cell::new(false),
 			gpu_throughput_measurement: RefCell::new(None),
@@ -535,8 +584,13 @@ impl Engine {
 			graphic_error_listener_list: RefCell::new(Vec::new()),
 			modal_dialog_list: RefCell::new(std::collections::VecDeque::new()),
 			dev_tools_inspect_request: std::cell::Cell::new(None),
+			lod_bias: Cell::new(1.0),
+			is_lod_bias_quality_following: Cell::new(true),
+			applied_lod_bias_quality_change_serial: Cell::new(None),
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
+			quality_settings: RefCell::new(quality_settings),
+			applied_quality_change_serial: Cell::new(0),
 		};
 		// 데스크탑: 원본 생성자처럼 지금 그래픽을 짓는다. (주 스레드면 이벤트 루프와 숨긴 창, GL 컨텍스트를 만들고 run 은 그 창을 보인다. 못 지으면 지금처럼 run 이 짓는다)
 		// 엔진은 지우지 않는다. 프로그램 끝까지 사는 자리에 두고 전역 엔진으로 적어, 만든 직후부터 Engine::get_engine 이 이 엔진을 준다.
@@ -544,6 +598,11 @@ impl Engine {
 		#[cfg(not(target_arch = "wasm32"))]
 		if let Some(graphic) = crate::platform::prepare_graphic(engine) {
 			engine.attach_graphic(graphic);
+		}
+		// 프레임 프로파일러. (앞 엔진이 켠 것은 잊고, 설정이나 VANILLA_PROFILE, 웹 ?profile 이 켠다. 값이 0 이면 켜지 않는다)
+		crate::core::frameprofiler::reset();
+		if is_frame_profiler_requested || is_frame_profiler_requested_by_environment() {
+			engine.set_frame_profiler_enabled(true);
 		}
 		engine
 	}
@@ -600,7 +659,7 @@ impl Engine {
 	/// let reader_id = node_tree.create_child(root_id, "reader");
 	/// node_tree[reader_id].add_component(FrameReader {
 	/// 	component_base: ComponentBase::new(),
-	/// 	frame_number: 0,
+	/// 	frame_number: u64::MAX,
 	/// });
 	/// node_tree.tick(engine, 0.016);
 	/// let frame_number = node_tree[reader_id].get_component::<FrameReader>().unwrap().frame_number;
@@ -1100,13 +1159,13 @@ impl Engine {
 	/// 파일이 있는 첫 후보 폴더의 경로. (어디에도 없으면 첫 후보 기준 경로, 후보가 없으면 상대 경로 그대로)
 	//==============================================================================
 	pub fn resolve_asset_path(&self, relative_path: &str) -> PathBuf {
-		for asset_directory_path in &self.engine_configuration.borrow_mut().asset_directory_paths {
+		for asset_directory_path in &self.engine_configuration.borrow().asset_directory_paths {
 			let candidate_path = asset_directory_path.join(relative_path);
 			if candidate_path.exists() {
 				return candidate_path;
 			}
 		}
-		match self.engine_configuration.borrow_mut().asset_directory_paths.first() {
+		match self.engine_configuration.borrow().asset_directory_paths.first() {
 			Some(first_asset_directory_path) => {
 				first_asset_directory_path.join(relative_path)
 			}
@@ -1246,11 +1305,11 @@ impl Engine {
 	/// 웹 애셋 주소. (asset_base_url + 상대 경로, data: 주소는 그대로)
 	//==============================================================================
 	#[cfg(target_arch = "wasm32")]
-	fn create_asset_url(&self, relative_path: &str) -> String {
+	pub(crate) fn create_asset_url(&self, relative_path: &str) -> String {
 		if crate::base::dataurl::is_data_url(relative_path) {
 			return relative_path.to_string();
 		}
-		format!("{}{}", self.engine_configuration.borrow_mut().asset_base_url, relative_path)
+		format!("{}{}", self.engine_configuration.borrow().asset_base_url, relative_path)
 	}
 
 	//==============================================================================
@@ -1496,7 +1555,7 @@ impl Engine {
 	//==============================================================================
 	/// 포인터 잠금 설정. (원본 setPointerLocked, 1 인칭 둘러보기처럼 커서를 숨기고 멈춘 채 마우스 이동량만 받을 때)
 	/// - 잠기면 커서는 숨고 움직이지 않으며 입력 매니저의 마우스 이동량(get_mouse_delta_x, get_mouse_delta_y)만 들어온다.
-	/// - 웹은 브라우저가 사용자 입력 처리기 안에서만 잠금을 받는다. 데스크탑은 창에 포커스가 있을 때만 잠근다. 둘 다 거절되면 다음 누름이나 키 입력 때 다시 건다.
+	/// - 웹은 브라우저가 사용자 입력 처리기 안에서만 잠금을 받는다. (숨긴 문서도 잠글 수 없다) 데스크탑은 보이는 창에 포커스가 있을 때만 잠근다. (찍기 모드의 숨긴 창은 잠그지 않고, 창이 보이면 그때 다시 건다) 둘 다 거절되면 다음 누름이나 키 입력 때 다시 건다.
 	/// - 사용자가 Esc 로 풀거나 창이 포커스를 잃으면 풀리고 바란 상태도 거짓이 된다. 포커스가 돌아와도 저절로 다시 잠그지 않고, 게임이 다시 부를 때만 잠근다.
 	/// - 잠금이 실제로 바뀌면 페이지 이벤트 PointerLocked, PointerUnlocked 로 알린다. (add_page_event_listener)
 	/// - 플랫폼이 붙기 전(창이 없을 때)에는 아무것도 하지 않는다.
@@ -1735,14 +1794,14 @@ impl Engine {
 	/// 그래픽 넘겨받기. (데스크탑 Engine::new 나 플랫폼이 GL 컨텍스트를 만든 뒤 한 번. 기본 폰트를 읽고 엔진에 넣는다)
 	//==============================================================================
 	pub(crate) fn attach_graphic(&self, mut graphic: Graphic) {
-		let is_rebake_text_on_font_load = self.engine_configuration.borrow_mut().rebake_text_on_font_load;
+		let is_rebake_text_on_font_load = self.engine_configuration.borrow().rebake_text_on_font_load;
 		graphic.get_text_string_texture_cache().set_rebake_text_on_font_load(is_rebake_text_on_font_load);
 		self.load_default_fonts(&mut graphic);
 
 		// 웹: 기본 폰트가 아직 없고 default_font_url 이 있으면 거기서 받는다. (받는 동안은 시스템 글꼴로 그린다)
 		#[cfg(target_arch = "wasm32")]
 		{
-			let default_font_url = self.engine_configuration.borrow_mut().default_font_url.clone();
+			let default_font_url = self.engine_configuration.borrow().default_font_url.clone();
 			let has_default_font = graphic.get_text_string_texture_cache().has_default_font();
 			if !has_default_font && !default_font_url.is_empty() {
 				let load_handle = AssetLoadHandle::create_pending(&default_font_url);
@@ -1750,7 +1809,52 @@ impl Engine {
 				*self.pending_default_font_handle.borrow_mut() = Some(load_handle);
 			}
 		}
+		self.quality_settings.borrow_mut().read_device_limits_from(graphic.get_gl());
+		// 화면 MSAA 길과 표본 수를 그래픽에 건다. (그 뒤로는 바뀔 때마다 프레임 첫머리에서 건다, 원본 Engine 생성자)
+		let screen_msaa_path = self.engine_configuration.borrow().screen_msaa_path;
+		graphic.set_screen_msaa_path(screen_msaa_path);
+		self.apply_screen_sample_count(&mut graphic);
 		*self.graphic.borrow_mut() = Some(graphic);
+	}
+
+	//==============================================================================
+	/// 품질 항목 screen_msaa_sample_count 를 그래픽에 걸기. (바뀜 차례 번호를 기억한다)
+	//==============================================================================
+	fn apply_screen_sample_count(&self, graphic: &mut Graphic) {
+		let quality_settings = self.quality_settings.borrow();
+		graphic.set_screen_sample_count(quality_settings.read_values().screen_msaa_sample_count);
+		self.applied_quality_change_serial.set(quality_settings.get_change_serial());
+	}
+
+	//==============================================================================
+	/// 뷰 매니저가 따르는 품질 항목 걸기. (원본 Engine.updateEngine 의 viewManager.followQualitySettings, 플랫폼이 프레임 머리의 뷰 영역 다시 셈 앞에 부른다)
+	//==============================================================================
+	pub(crate) fn follow_view_manager_quality_settings(&self) {
+		let quality_settings = self.get_quality_settings();
+		self.get_view_manager_mut().follow_quality_settings(&quality_settings);
+	}
+
+	//==============================================================================
+	/// 바뀐 화면 MSAA 표본 수를 그래픽에 걸기. (원본 Engine.updateEngine, 품질 설정 바뀜 차례 번호가 달라졌을 때만)
+	//==============================================================================
+	fn apply_quality_changes_to_graphic(&self) {
+		let change_serial = self.quality_settings.borrow().get_change_serial();
+		// 그래픽(UI 뒤 흐림)과 엔진(LOD 배율)이 따르는 품질 항목. (바뀜 차례 번호가 달라졌을 때만)
+		if let Some(mut graphic) = self.get_graphic_mut() {
+			graphic.follow_quality_settings(&self.quality_settings.borrow());
+		}
+		if self.applied_lod_bias_quality_change_serial.get() != Some(change_serial) {
+			self.applied_lod_bias_quality_change_serial.set(Some(change_serial));
+			if self.is_lod_bias_quality_following.get() {
+				self.lod_bias.set(self.quality_settings.borrow().read_values().lod_bias);
+			}
+		}
+		if change_serial == self.applied_quality_change_serial.get() {
+			return;
+		}
+		if let Some(mut graphic) = self.get_graphic_mut() {
+			self.apply_screen_sample_count(&mut graphic);
+		}
 	}
 
 	//==============================================================================
@@ -1873,6 +1977,86 @@ impl Engine {
 	//==============================================================================
 	pub fn read_gpu_memory_usage(&self) -> Option<crate::core::gpumemorytracker::GpuMemoryUsage> {
 		self.get_graphic().map(|graphic| graphic.read_gpu_memory_usage())
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러 켜고 끄기. (원본 Engine.setFrameProfilerEnabled, 개발용, Graphic::set_frame_profiler_enabled 와 같다)
+	/// - 다음 엔진 프레임 첫머리에 걸린다. 켜면 화면 오른쪽 위에 프레임 프로파일 창을 그리고, 웹은 window.vanillaFrameProfile 로도 읽게 한다.
+	/// - 끄면 GPU 질의를 지우고 모은 값을 버린다. 다시 켜면 처음부터 센다. 처음부터 켜려면 EngineConfiguration::use_frame_profiler 나 VANILLA_PROFILE(웹은 ?profile).
+	///
+	/// # 인자
+	/// - `enabled`: 켤지.
+	///
+	/// # 예제
+	/// 프레임 프로파일러를 켜고 끄기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_frame_profiler_enabled(true);
+	/// assert!(engine.is_frame_profiler_enabled());
+	/// engine.set_frame_profiler_enabled(false);
+	/// assert!(!engine.is_frame_profiler_enabled());
+	/// ```
+	//==============================================================================
+	pub fn set_frame_profiler_enabled(&self, enabled: bool) {
+		crate::core::frameprofiler::set_requested(enabled);
+		#[cfg(target_arch = "wasm32")]
+		if enabled {
+			crate::core::frameprofiler::define_frame_profile_window_value();
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일러가 켜져 있는지. (원본 Engine.isFrameProfilerEnabled)
+	///
+	/// # 돌려줌
+	/// 켜 달라고 했으면 true.
+	///
+	/// # 예제
+	/// 기본은 꺼져 있다
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// println!("{}", engine.is_frame_profiler_enabled());
+	/// ```
+	//==============================================================================
+	pub fn is_frame_profiler_enabled(&self) -> bool {
+		crate::core::frameprofiler::is_requested()
+	}
+
+	//==============================================================================
+	/// 프레임 프로파일 읽기. (원본 Engine.readFrameProfile, 개발용)
+	/// - 최근 FRAME_PROFILE_FRAME_COUNT(120) 프레임의 시간마다 FrameTimeStatistics(밀리초, 가운데값은 짝수 개면 가운데 둘의 평균, 90 % 값은 가장 가까운 순위)를 준다.
+	/// - frame_time 은 프레임 시작 사이 간격이라 화면 주사율 칸으로 뭉친다. 병목은 cpu_time(그 갈래 update_time, draw_time)과 gpu_time 으로 본다.
+	/// - gpu_time 은 루트 범위 frame 의 GPU 시간이고, gpu_scope_list 는 처음 연 차례의 범위들이다. (첫째가 frame)
+	///   GPU 값은 2 ~ 4 프레임 늦게 들어온다. 타이머 질의가 없는 기기는 is_gpu_timer_supported 가 false, gpu_time 이 None, gpu_scope_list 가 빈 목록이다.
+	/// - draw_call_count, triangle_count 는 지난 프레임의 2D 와 툰 렌더러 그리기를 더한 것이다.
+	/// - 헤드리스에서 잴 때는 프레임을 세지 말고 VANILLA_PROFILE=1 로 켠 뒤 찍기 모드(VANILLA_CAPTURE_PATH, VANILLA_CAPTURE_FRAMES=600, VANILLA_CAPTURE_EXIT=1)와 함께 써서
+	///   찍을 때 표준 오류에 남는 "Engine: 프레임 프로파일 ..." 줄을 읽는다. (웹은 ?profile 과 window.vanillaFrameProfile)
+	///
+	/// # 돌려줌
+	/// 프레임 프로파일. (꺼져 있거나 켠 뒤 엔진 프레임이 아직 돌지 않았으면 None)
+	///
+	/// # 예제
+	/// 프레임 프로파일러를 켜고 CPU 와 GPU 가운데값 읽기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let mut engine_configuration = EngineConfiguration::new();
+	/// engine_configuration.use_frame_profiler = true;
+	/// let engine = Engine::new(engine_configuration);
+	/// if let Some(frame_profile) = engine.read_frame_profile() {
+	/// 	match frame_profile.gpu_time {
+	/// 		Some(gpu_time) => println!("cpu {:.2} ms, gpu {:.2} ms", frame_profile.cpu_time.median, gpu_time.median),
+	/// 		None => println!("cpu {:.2} ms, gpu not supported", frame_profile.cpu_time.median),
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_frame_profile(&self) -> Option<crate::core::frameprofiler::FrameProfile> {
+		crate::core::frameprofiler::read_profile()
 	}
 
 	//==============================================================================
@@ -2158,6 +2342,78 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 품질 설정 반환. (원본 getQualitySettings, EngineConfiguration 의 quality_level, quality_values 로 지은 것)
+	/// - 바꾸려면 get_quality_settings_mut 이다. 바뀜 알림은 다음 프레임 첫머리에 엔진이 빌림을 놓고 부르므로 알림 안에서 다시 빌려도 된다.
+	///
+	/// # 돌려줌
+	/// 엔진의 품질 설정.
+	///
+	/// # 예제
+	/// 처음 단계와 덮어쓴 값 읽기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem, QualityLevel, QualityValue};
+	///
+	/// let mut engine_configuration = EngineConfiguration::new();
+	/// engine_configuration.quality_level = Some(QualityLevel::Low);
+	/// engine_configuration.quality_values = vec![QualityValue::RenderScale(0.75)];
+	/// let engine = Engine::new(engine_configuration);
+	/// let quality_settings = engine.get_quality_settings();
+	/// assert_eq!(quality_settings.get_level(), QualityLevel::Low);
+	/// assert_eq!(quality_settings.get_value(QualityItem::RenderScale), QualityValue::RenderScale(0.75));
+	/// ```
+	//==============================================================================
+	#[track_caller]
+	pub fn get_quality_settings(&self) -> Ref<'_, QualitySettings> {
+		crate::core::globalengine::borrow_engine_field(&self.quality_settings, "Engine::get_quality_settings", "품질 설정")
+	}
+
+	//==============================================================================
+	/// 품질 설정 반환. (변경용)
+	/// - 플레이어 설정 화면에서 단계를 고르거나 항목을 바꾼다. 바꾼 값은 다음 프레임부터 걸린다.
+	///   화면 MSAA(screen_msaa_sample_count)만 기본 Canvas 길에서 다음 실행부터 걸린다. (EngineConfiguration::screen_msaa_path 가 Engine 이면 다음 프레임부터)
+	///
+	/// # 돌려줌
+	/// 엔진의 품질 설정.
+	///
+	/// # 예제
+	/// 플레이어가 고른 단계와 화면 MSAA 걸기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityLevel, QualityValue};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let mut quality_settings = engine.get_quality_settings_mut();
+	/// quality_settings.set_level(QualityLevel::High);
+	/// quality_settings.set_value(QualityValue::ScreenMsaaSampleCount(2));
+	/// assert_eq!(quality_settings.read_values().screen_msaa_sample_count, 2);
+	/// ```
+	//==============================================================================
+	#[track_caller]
+	pub fn get_quality_settings_mut(&self) -> RefMut<'_, QualitySettings> {
+		crate::core::globalengine::borrow_engine_field_mut(&self.quality_settings, "Engine::get_quality_settings_mut", "품질 설정")
+	}
+
+	//==============================================================================
+	/// 품질 설정의 모아 둔 바뀜 알리기. (프레임 첫머리, 빌림을 놓고 리스너를 부른다, 알림 중에 뺀 리스너는 부르지 않는다)
+	//==============================================================================
+	fn dispatch_quality_changes(&self) {
+		let notification = self.quality_settings.borrow_mut().take_change_notification();
+		let notification = match notification {
+			Some(notification) => {
+				notification
+			}
+			None => {
+				return;
+			}
+		};
+		for (listener_id, listener) in notification.listener_entry_list.iter() {
+			if !self.quality_settings.borrow().is_listener_registered(*listener_id) {
+				continue;
+			}
+			notification.call_listener(listener);
+		}
+	}
+
+	//==============================================================================
 	/// 엔진 설정 반환.
 	///
 	/// # 돌려줌
@@ -2202,7 +2458,94 @@ impl Engine {
 	/// 초당 최대 프레임 수. (기본 0)
 	//==============================================================================
 	pub fn get_maximum_frame_per_second(&self) -> f64 {
-		self.engine_configuration.borrow_mut().maximum_frame_per_second
+		self.engine_configuration.borrow().maximum_frame_per_second
+	}
+
+	//==============================================================================
+	/// 전역 LOD 배율 설정. (원본 setLodBias, 유니티 QualitySettings.lodBias, 실행 중에 바꿀 수 있다)
+	/// - LodGroup 이 화면 높이 비율에 곱한다. 1 보다 크면 멀리까지 고운 단계를 쓰고, 작으면 가까이서도 거친 단계로 바꾼다.
+	/// - 0 보다 크고 유한한 수가 아니면 1 로 둔다.
+	/// - 부르면 품질 항목 LodBias 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `lod_bias`: LOD 배율. (기본 1)
+	///
+	/// # 예제
+	/// 낮은 품질에서 거친 단계로 일찍 바꾸기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_lod_bias(0.7);
+	/// assert_eq!(engine.get_lod_bias(), 0.7);
+	/// engine.set_lod_bias(-1.0);
+	/// assert_eq!(engine.get_lod_bias(), 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_lod_bias(&self, lod_bias: f64) {
+		self.is_lod_bias_quality_following.set(false);
+		if !lod_bias.is_finite() || lod_bias <= 0.0 {
+			self.lod_bias.set(1.0);
+			return;
+		}
+		self.lod_bias.set(lod_bias);
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
+	/// - 엔진이 따르는 항목은 LodBias 하나다. 다른 항목은 무시한다. (화면 MSAA 는 항상 품질 설정을 따른다)
+	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
+	///
+	/// # 인자
+	/// - `item`: 품질 항목. (QualityItem::LodBias)
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// LOD 배율을 게임이 정했다가 다시 품질 단계에 맡기기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, QualityItem};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_lod_bias(0.7);
+	/// assert!(!engine.is_quality_following(QualityItem::LodBias));
+	/// engine.set_quality_following(QualityItem::LodBias, true);
+	/// assert!(engine.is_quality_following(QualityItem::LodBias));
+	/// ```
+	//==============================================================================
+	pub fn set_quality_following(&self, item: crate::core::qualitysettings::QualityItem, is_following: bool) {
+		if item != crate::core::qualitysettings::QualityItem::LodBias {
+			return;
+		}
+		self.is_lod_bias_quality_following.set(is_following);
+		if is_following {
+			self.applied_lod_bias_quality_change_serial.set(None);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목을 따르는지 반환. (원본 isQualityFollowing)
+	///
+	/// # 인자
+	/// - `item`: 품질 항목.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (엔진이 따르지 않는 항목이면 false)
+	//==============================================================================
+	pub fn is_quality_following(&self, item: crate::core::qualitysettings::QualityItem) -> bool {
+		if item != crate::core::qualitysettings::QualityItem::LodBias {
+			return false;
+		}
+		self.is_lod_bias_quality_following.get()
+	}
+
+	//==============================================================================
+	/// 전역 LOD 배율 반환.
+	///
+	/// # 돌려줌
+	/// LOD 배율. (기본 1)
+	//==============================================================================
+	pub fn get_lod_bias(&self) -> f64 {
+		self.lod_bias.get()
 	}
 
 	//==============================================================================
@@ -2596,10 +2939,10 @@ impl Engine {
 	}
 
 	//==============================================================================
-	/// 지금 프레임의 번호. (원본처럼 첫 프레임이 1, 검증용 화면 저장의 프레임 번호도 이것)
+	/// 지금 프레임의 번호. (원본처럼 run 전에는 0 이고 첫 프레임이 1, 검증용 화면 저장의 프레임 번호도 이것)
 	///
 	/// # 돌려줌
-	/// 지금 프레임 번호. (프레임이 끝날 때마다 1 씩 는다)
+	/// 지금 프레임 번호. (run 을 부르면 1 이 되고 프레임을 마칠 때마다 1 씩 는다)
 	//==============================================================================
 	pub fn get_frame_number(&self) -> u64 {
 		self.frame_number.get()
@@ -2858,6 +3201,8 @@ impl EngineRunner {
 	//==============================================================================
 	pub(crate) fn new(engine: &'static Engine, scene: Box<dyn Scene>) -> EngineRunner {
 		engine.load_scene(scene);
+		// 엔진을 돌리기 시작하면 프레임 번호가 0 에서 1 이 된다. (원본 run 의 startEngine)
+		engine.frame_number.set(engine.frame_number.get() + 1);
 		EngineRunner {
 			engine,
 			scene_list: Vec::new(),
@@ -2973,6 +3318,10 @@ impl EngineRunner {
 		match save_result {
 			Ok(()) => {
 				eprintln!("Engine: 화면 저장 {} ({}x{})", output_path, width, height);
+				// 프레임 프로파일러가 켜져 있으면 찍을 때 한 줄을 남긴다. (헤드리스 재기, 원본 콘솔 줄과 같은 꼴)
+				if let Some(frame_profile) = crate::core::frameprofiler::read_profile() {
+					eprintln!("Engine: 프레임 프로파일 {}", crate::core::frameprofiler::read_frame_profile_text_list(&frame_profile).join(", "));
+				}
 			}
 			Err(error) => {
 				eprintln!("Engine: 화면 저장 실패 {}: {}", output_path, error);
@@ -3258,7 +3607,7 @@ impl EngineRunner {
 	/// - `is_tick_enabled`: false 면 씬을 갱신하지 않고 그리기만 한다. (질문 창이 떠 있거나 GPU 처리량을 재는 중)
 	/// - `loading_time`: 로딩 중인 씬을 진행할 때의 (씬 불러오기 시계 초, 그림 올리기 시간 한도 밀리초). None 이면 로딩 화면만 그린다.
 	//==============================================================================
-	fn tick_and_draw_scenes(&mut self, time_delta: f64, is_tick_enabled: bool, loading_time: Option<(f64, f64)>, is_context_lost: bool) {
+	fn tick_and_draw_scenes(&mut self, time_delta: f64, is_tick_enabled: bool, loading_time: Option<(f64, f64)>, is_context_lost: bool, is_frame_profiled: bool) {
 		// 그리기 통계. (지난 프레임 값을 넘겨 두고 이번 프레임을 새로 센다)
 		if !is_context_lost {
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
@@ -3280,6 +3629,9 @@ impl EngineRunner {
 			}
 			if !scene.get_scene_base().is_loaded() {
 				if !is_context_lost {
+					if is_frame_profiled {
+						crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+					}
 					self.engine.with_graphic(|engine, graphic| {
 						engine.view_manager.borrow_mut().apply_view_rect(graphic);
 						scene.draw_on_load(graphic);
@@ -3290,6 +3642,9 @@ impl EngineRunner {
 
 			// 갱신. (씬의 터치 훅은 원본 Scene.tickTouch 처럼 tick 안의 터치 다음, 질문 창이 떠 있거나 GPU 처리량을 재는 프레임은 건너뛴다)
 			if is_tick_enabled {
+				if is_frame_profiled {
+					crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Update);
+				}
 				scene.tick(time_delta);
 				dispatch_scene_touch(self.engine, scene.as_mut());
 			}
@@ -3297,6 +3652,9 @@ impl EngineRunner {
 			// 출력. (컨텍스트를 잃은 동안은 건너뛴다)
 			if is_context_lost {
 				continue;
+			}
+			if is_frame_profiled {
+				crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
 			}
 			self.engine.with_graphic(|engine, graphic| {
 				engine.view_manager.borrow_mut().apply_view_rect(graphic);
@@ -3313,10 +3671,23 @@ impl EngineRunner {
 		scene_list.append(&mut self.scene_list);
 		self.scene_list = scene_list;
 
-		// 개발 정보 출력.
-		if !is_context_lost && self.engine.get_engine_configuration().use_statistics {
+		// 개발 정보 출력. (프레임 프로파일러가 켜져 있으면 프로파일 창도 그리고, 정보창의 GPU 시간을 statistics 범위로 잰다)
+		let is_statistics_used = self.engine.get_engine_configuration().use_statistics;
+		if !is_context_lost && (is_statistics_used || is_frame_profiled) {
 			self.engine.with_graphic(|engine, graphic| {
-				draw_statistics(engine, graphic);
+				if is_frame_profiled {
+					crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+					graphic.flush_batch();
+					crate::core::frameprofiler::begin_gpu_scope(graphic.get_gl(), "statistics");
+				}
+				if is_statistics_used {
+					draw_statistics(engine, graphic);
+				}
+				if is_frame_profiled {
+					draw_frame_profile(engine, graphic);
+					graphic.flush_batch();
+					crate::core::frameprofiler::end_gpu_scope(graphic.get_gl());
+				}
 			});
 		}
 
@@ -3349,6 +3720,7 @@ impl EngineRunner {
 		};
 		match self.engine.get_graphic_mut() {
 			Some(mut graphic) => {
+				graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 				graphic.apply_settings(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 			}
 			None => {
@@ -3358,10 +3730,16 @@ impl EngineRunner {
 			}
 		}
 		let start_instant = Instant::now();
-		for _ in 0..chunk_frame_count {
-			self.tick_and_draw_scenes(time_delta, false, None, false);
+		for frame_index in 0..chunk_frame_count {
+			if frame_index > 0 {
+				if let Some(mut graphic) = self.engine.get_graphic_mut() {
+					graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
+				}
+			}
+			self.tick_and_draw_scenes(time_delta, false, None, false, false);
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
+				graphic.end_screen_frame();
 			}
 		}
 		if let Some(graphic) = self.engine.get_graphic() {
@@ -3401,23 +3779,45 @@ impl EngineRunner {
 			return;
 		}
 
+		// 프레임 프로파일러. (켜져 있을 때만 프레임을 시작한다, 꺼져 있으면 깃발만 본다, 원본 Graphic.beginFrameProfile)
+		let mut is_frame_profiled = false;
+		if crate::core::frameprofiler::is_active() || crate::core::frameprofiler::is_requested() {
+			if let Some(graphic) = self.engine.get_graphic() {
+				is_frame_profiled = crate::core::frameprofiler::begin_frame_profile(graphic.get_gl());
+			}
+		}
+
 		// 바이트가 온 글꼴 등록.
 		self.register_pending_fonts();
+
+		// 품질 설정의 바뀜 알림. (지난 프레임 뒤로 바꾼 것을 프레임 첫머리에 한 번 모아 부른다, 원본 Engine.updateEngine 과 같은 자리)
+		self.engine.dispatch_quality_changes();
+
+		// 바뀐 화면 MSAA 표본 수를 그래픽에 건다. (Engine 길이면 아래 화면 프레임 시작에서 화면 판을 다시 짓는다)
+		self.engine.apply_quality_changes_to_graphic();
 
 		// 컨텍스트를 잃은 동안은 그리지 않고 씬 갱신만 한다. (원본 Engine.updateEngine 의 isContextLost)
 		let is_context_lost = self.engine.get_graphic().map(|graphic| graphic.is_context_lost()).unwrap_or(false);
 
 		// 렌더러 처리.
 		let canvas_pixel_size = self.engine.get_view_manager().get_canvas_pixel_size();
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Draw);
+		}
 		match self.engine.get_graphic_mut() {
 			Some(mut graphic) => {
 				if !is_context_lost {
+					// 화면 판을 먼저 묶어 이 프레임의 그리기가 모두 화면 판에 간다. (Engine 길)
+					graphic.begin_screen_frame(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 					graphic.apply_settings(canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 				}
 			}
 			None => {
 				return;
 			}
+		}
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Update);
 		}
 
 		// 시간 처리.
@@ -3472,7 +3872,10 @@ impl EngineRunner {
 		}
 
 		// 씬 갱신과 그리기. (엔진 프레임과 GPU 처리량 재기가 같은 길로 그린다)
-		self.tick_and_draw_scenes(time_delta, !is_modal_dialog_open, Some((scene_load_seconds, image_upload_time_limit_milliseconds)), is_context_lost);
+		self.tick_and_draw_scenes(time_delta, !is_modal_dialog_open, Some((scene_load_seconds, image_upload_time_limit_milliseconds)), is_context_lost, is_frame_profiled);
+		if is_frame_profiled {
+			crate::core::frameprofiler::switch_cpu_section(crate::core::frameprofiler::FrameProfilerSection::Other);
+		}
 
 		// 마우스 커서. (켜져 있고 바뀌었을 때만 플랫폼에 넘긴다)
 		let is_coarse_pointer = platform::is_coarse_pointer();
@@ -3495,6 +3898,14 @@ impl EngineRunner {
 		if !is_context_lost {
 			if let Some(mut graphic) = self.engine.get_graphic_mut() {
 				graphic.end_frame();
+				// 화면 판을 창으로 푼다. (Engine 길, 화면 찍기 앞)
+				graphic.end_screen_frame();
+			}
+		}
+		// 프레임 프로파일 끝. (열린 GPU 범위를 닫고 CPU 시간을 넣는다, 화면 저장은 재지 않는다)
+		if is_frame_profiled {
+			if let Some(graphic) = self.engine.get_graphic() {
+				crate::core::frameprofiler::end_frame(graphic.get_gl());
 			}
 		}
 		self.capture_frame_if_requested();
@@ -3507,6 +3918,16 @@ impl EngineRunner {
 		// 씬 목록 바꾸기.
 		self.apply_pending_scenes();
 	}
+}
+
+//==============================================================================
+/// 전역 엔진의 품질 설정 바뀜 차례 번호와 지금 값 읽기. (품질 항목을 따르는 엔진 객체가 그리기 입구에서 쓴다)
+/// - 엔진이 없거나 품질 설정을 빌려 쓰는 중이면 None. (그 객체는 따르지 않고 지금 값을 쓴다)
+//==============================================================================
+pub(crate) fn read_global_quality_snapshot() -> Option<(u64, crate::core::qualitysettings::QualityValues)> {
+	let engine = crate::core::globalengine::get_global_engine().ok()?;
+	let quality_settings = engine.quality_settings.try_borrow().ok()?;
+	Some((quality_settings.get_change_serial(), quality_settings.read_values()))
 }
 
 //==============================================================================
@@ -3594,6 +4015,60 @@ fn draw_statistics(engine: &Engine, graphic: &mut Graphic) {
 		next_statistics_text_rect.size.y += 16.0;
 	}
 	engine.statistics_text_rect.set(next_statistics_text_rect);
+}
+
+//==============================================================================
+/// 프레임 프로파일 창 그리기. (원본 drawFrameProfile, 화면 오른쪽 위 1.4 배, 정보창과 같은 꼴, 시간은 가운데값 / 90 % 값 / 최대값 밀리초)
+//==============================================================================
+fn draw_frame_profile(engine: &Engine, graphic: &mut Graphic) {
+	let frame_profile = match crate::core::frameprofiler::read_profile() {
+		Some(frame_profile) => {
+			frame_profile
+		}
+		None => {
+			return;
+		}
+	};
+	let text_list = crate::core::frameprofiler::read_frame_profile_text_list(&frame_profile);
+
+	// 캔버스 픽셀 기본 변환에 1.4 배. (정보창과 같다)
+	graphic.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+	graphic.scale(1.4, 1.4);
+	graphic.set_font_string("16px DOSGothic");
+	graphic.set_text_align(TextAlign::Left);
+	graphic.set_text_baseline(TextBaseline::Top);
+
+	// 가장 긴 줄로 오른쪽에 붙인다.
+	let mut text_width: f64 = 0.0;
+	for text in text_list.iter() {
+		let text_metrics = graphic.measure_text(text);
+		text_width = text_width.max(text_metrics.width);
+	}
+	let canvas_pixel_size = engine.get_view_manager().get_canvas_pixel_size();
+	let text_x = canvas_pixel_size.x / 1.4 - 16.0 - text_width;
+	let text_y = 16.0;
+
+	// 배경과 글.
+	graphic.set_fill_color(Color::create(0.0, 0.0, 0.0, 0.6));
+	graphic.draw_round_rect(Rect::create(text_x - 10.0, text_y - 10.0, text_width + 20.0, text_list.len() as f64 * 16.0 + 20.0), 12.0);
+	graphic.set_fill_color(Color::white());
+	for (text_index, text) in text_list.iter().enumerate() {
+		graphic.draw_fill_text(text, text_x, text_y + text_index as f64 * 16.0);
+	}
+}
+
+//==============================================================================
+/// 환경이 프레임 프로파일러를 켜는지. (데스크탑 VANILLA_PROFILE, 웹 주소 쿼리 ?profile, 값이 "0" 이면 켜지 않는다, 원본 isFrameProfilerRequestedByUrl)
+//==============================================================================
+fn is_frame_profiler_requested_by_environment() -> bool {
+	match platform::read_page_query_value("profile") {
+		Some(value) => {
+			value != "0"
+		}
+		None => {
+			false
+		}
+	}
 }
 
 //==============================================================================
@@ -3790,6 +4265,28 @@ mod tests {
 	use super::*;
 	use crate::core::scene::SceneBase;
 	use std::cell::Cell;
+
+	//==============================================================================
+	/// LOD 배율은 처음 품질 항목을 따르고, set_lod_bias 를 부르면 따르지 않고, 다시 따르게 하면 단계 값을 건다.
+	//==============================================================================
+	#[test]
+	fn lod_bias_follows_quality_item() {
+		use crate::core::qualitysettings::QualityItem;
+		let engine = Engine::new(EngineConfiguration::new());
+		assert!(engine.is_quality_following(QualityItem::LodBias));
+		assert!(!engine.is_quality_following(QualityItem::RenderScale));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Low);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 0.4);
+		engine.set_lod_bias(1.5);
+		assert!(!engine.is_quality_following(QualityItem::LodBias));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Ultra);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 1.5);
+		engine.set_quality_following(QualityItem::LodBias, true);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_lod_bias(), 2.0);
+	}
 
 	//==============================================================================
 	/// 시험용 씬. (create, destroy, 페이지 복원 훅이 불린 수를 센다)
@@ -4247,12 +4744,25 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 프레임 번호: run 전에는 0, 엔진을 돌리기 시작하면 1 이다. (원본 run 의 startEngine)
+	/// (프레임을 마칠 때마다 1 씩 느는 것은 그래픽이 있어야 해서 tests/gputhroughput.rs 가 숨긴 창에서 본다)
+	//==============================================================================
+	#[test]
+	fn frame_number_is_zero_before_run_and_one_when_running() {
+		let engine = Engine::new(EngineConfiguration::new());
+		assert_eq!(engine.get_frame_number(), 0, "run 전에는 0");
+		let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+		let engine_runner = EngineRunner::new(engine, CountingScene::create_boxed(&counts[0], &counts[1], &counts[2]));
+		assert_eq!(engine_runner.engine.get_frame_number(), 1, "돌리기 시작하면 1");
+	}
+
+	//==============================================================================
 	/// 프레임 찍기 요청과 프레임 번호가 맞게 오가는지 시험한다.
 	//==============================================================================
 	#[test]
 	fn frame_capture_request_and_frame_numbers() {
 		let engine = Engine::new(EngineConfiguration::new());
-		assert_eq!(engine.get_frame_number(), 1);
+		assert_eq!(engine.get_frame_number(), 0);
 		engine.frame_number.set(5);
 		engine.request_frame_capture(2, Box::new(|_png_bytes: &[u8]| {}));
 		engine.request_frame_capture(9, Box::new(|_png_bytes: &[u8]| {}));
@@ -4506,10 +5016,12 @@ mod tests {
 		});
 		engine_runner.apply_pending_scenes();
 		assert_eq!(second_counts[0].get(), 1);
-		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), 0.0);
+		// 맡긴 것이 없는 씬은 apply_pending_scenes 가 엔진 시작 뒤 실제 초로 끝난 때를 찍는다. 그 때에 견준 시각을 넘긴다. (느린 기계에서도 같은 결과)
+		let created_time = engine_runner.scene_list[1].get_scene_base_mut().mark_tracked_assets_finished(0.0);
+		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), created_time);
 		engine_runner.poll_tasks();
 		assert!(record_list.borrow().is_empty());
-		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), 0.31);
+		initialize_scene_if_ready(&mut engine_runner.engine, engine_runner.scene_list[1].as_mut(), created_time + 0.31);
 		engine_runner.poll_tasks();
 		assert_eq!(*record_list.borrow(), vec![String::from("loaded")]);
 		engine_runner.apply_pending_scenes();
@@ -4577,5 +5089,60 @@ mod tests {
 		let png_bytes = encode_png(&[0, 255, 0, 255], 1, 1).expect("png");
 		let image = engine.load_image(&format!("data:image/png;base64,{}", encode_base64(&png_bytes))).expect("data image");
 		assert_eq!((image.get_width(), image.get_height()), (1, 1));
+	}
+
+	//==============================================================================
+	/// 설정을 읽는 함수는 설정을 빌려 둔 채 불러도 된다. (창을 지을 때 설정을 쥔 채 창 아이콘 경로를 풀어도 겹쳐 빌리지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn configuration_readers_work_while_configuration_is_borrowed() {
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.window_icon_path = "icon.png".to_string();
+		let engine = Engine::new(engine_configuration);
+		let borrowed_configuration = engine.get_engine_configuration();
+		let window_icon_path = engine.resolve_asset_path(&borrowed_configuration.window_icon_path);
+		assert!(window_icon_path.ends_with("icon.png"));
+		assert_eq!(engine.get_maximum_frame_per_second(), borrowed_configuration.maximum_frame_per_second);
+	}
+
+	//==============================================================================
+	/// 품질 설정: antialias false 는 화면 MSAA 0, quality_values 가 이기고, 단계 기본은 보통이다.
+	/// 바뀜 알림은 프레임 첫머리에 한 번 가고, 알림 안에서 품질 설정을 다시 빌려도 된다.
+	//==============================================================================
+	#[test]
+	fn quality_settings_follow_configuration_and_notify_at_frame_start() {
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.antialias = false;
+		let engine = Engine::new(engine_configuration);
+		assert_eq!(engine.get_quality_settings().get_level(), QualityLevel::Medium);
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 0);
+		let mut engine_configuration = EngineConfiguration::new();
+		engine_configuration.antialias = false;
+		engine_configuration.quality_values = vec![QualityValue::ScreenMsaaSampleCount(2)];
+		let engine = Engine::new(engine_configuration);
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 2);
+
+		let counts = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+		let mut engine_runner = EngineRunner::new(Engine::new(EngineConfiguration::new()), CountingScene::create_boxed(&counts[0], &counts[1], &counts[2]));
+		let engine = engine_runner.engine;
+		assert_eq!(engine.get_quality_settings().read_values().screen_msaa_sample_count, 4);
+		let received_list: Rc<RefCell<Vec<(QualityLevel, Vec<crate::core::qualitysettings::QualityItem>)>>> = Rc::new(RefCell::new(Vec::new()));
+		let listener_received_list = received_list.clone();
+		engine.get_quality_settings_mut().add_change_listener(Box::new(move |_values, changed_item_list| {
+			let level = Engine::get_engine().unwrap().get_quality_settings().get_level();
+			listener_received_list.borrow_mut().push((level, changed_item_list.to_vec()));
+		}));
+		engine_runner.update_engine();
+		assert!(received_list.borrow().is_empty());
+		engine.get_quality_settings_mut().set_level(QualityLevel::High);
+		engine.get_quality_settings_mut().set_value(QualityValue::Fxaa(true));
+		assert!(received_list.borrow().is_empty());
+		engine_runner.update_engine();
+		engine_runner.update_engine();
+		let received_list = received_list.borrow();
+		assert_eq!(received_list.len(), 1);
+		assert_eq!(received_list[0].0, QualityLevel::High);
+		assert!(received_list[0].1.contains(&crate::core::qualitysettings::QualityItem::Fxaa));
 	}
 }

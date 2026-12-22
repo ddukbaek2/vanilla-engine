@@ -118,39 +118,39 @@ cargo run --release --example modelviewer
 | `quickstart` | 이 장의 첫 씬과 같은 코드 |
 | `nodebasics` | 노드, `Paint`, `Text`, 직접 만든 컴포넌트 |
 | `uigallery`, `uigallery2` | UI 위젯 전부 |
-| `inputgallery` | 입력 필드, 한글 IME 조합, 선택 영역, 리치텍스트, 게임패드 진동 시험 |
-| `effectgallery` | 셰이더 스프라이트 49 종, 화면 효과, 트레일, 파티클 |
-| `particleeffects` | 파티클 이펙트 열여덟 |
-| `spriteeffects` | 스프라이트 셰이더, 화면 효과, 연출 |
-| `uisample` | UIDocument 로 uiasset 읽기 |
-| `uishowcase` | 대시보드 앱 한 벌(uiasset 여섯, 테마, 팝업, 반응형) |
+| `inputgallery` | 입력 필드, 한글 IME 조합, 선택 영역, 리치텍스트, 게임패드 진동 시험 (패드의 A, B, X, Y) |
+| `effectgallery` | 셰이더 스프라이트 49종, 화면 효과, 트레일, 파티클(렌더 모양 넷, 끌개, 흔들림, edge, 월드 공간) |
+| `particleeffects` | 파티클 이펙트 열여덟(불, 분수, 눈, 비, 색종이, 폭발, 불꽃놀이, 별가루, 불씨, 거품, 소용돌이, 마법 궤적, 유성우, 번개, 은하, 군집, 화산, 워프) |
+| `spriteeffects` | 스프라이트 셰이더, 화면 효과, 연출 스물다섯을 목록에서 골라 보기 |
+| `uisample` | UIDocument 로 uiasset(JSON) 읽어 화면 짓기 |
+| `uishowcase` | VANILLA CONSOLE 대시보드 앱(대시보드, 스토어, 설정, 컴포넌트 네 화면, 테마 바꾸기, 팝업, 토스트, 문맥 메뉴, 끌기 칩, 반응형 배치) |
 | `misctour` | 카메라, 길찾기, 대화 시스템, 화면 흔들림, 플로팅 텍스트 |
-| `cameratour` | Camera2D 회전 둘러보기: 천천히 도는 카메라, 끌어 팬, 커서 고정 휠 줌, 흔들림, 노드 배율 트윈, Indicator |
+| `cameratour` | Camera2D 회전 둘러보기: 천천히 도는 카메라, 끌어 팬, 커서 고정 휠 줌, 흔들림, 노드 배율 트윈, Indicator (원본 examples/cameratour) |
 | `timelineshowcase` | 타임라인 문서 재생 |
 | `modelviewer` | 스키닝 3D(glTF, FBX), 그림자, 블룸 |
 | `ancientmountain` | 3인칭 산 오르기: 절차 지형과 3중 텍스처, 마네킹 달리기, 점프, 등반, 뛰어내리기, 여우 여섯, 정상 깃발, 섀도우 맵, 블룸, 모션 블러, 옵션 패널 |
 | `neonhorizon` | 네온 그리드 지형 달리기: 별과 유성, 함대, 부스트 빛살, 먼지 파티클, 블룸, 색수차, 필름 그레인, 필믹 톤맵, 옵션 패널 |
-| `oldface` | 사람 피부 렌더러(피부, 눈, 머리카락), 그림자, AO, SSS, 블룸, 표정 모프와 주름 맵 |
-| `engineextras` | 테, 진행 고리, 부드러운 그늘, 마우스 커서, 카메라 손짓, 마우스 단추와 손가락 입력 |
+| `oldface` | 원본 OLD FACE 장면: 사람 피부 렌더러(피부, 눈, 머리카락), 그림자, AO, SSS, 블룸, ACES, FXAA, 표정 모프와 주름 맵 (숫자 키로 표정) |
+| `engineextras` | 테, 진행 고리, 부드러운 그늘, 마우스 커서, 카메라 손짓, 마우스 단추와 손가락 입력 (직접 눌러 본다) |
 | `devtoolsshowcase` | 개발자 도구(F2): 하이어라키, 인스펙터, 통계, 로컬 스토리지, 설정 |
-| `toonshowcase` | 툰 3D: 기본 도형과 바깥선, GLB 모형의 뼈대 움직임, 셀 셰이딩, 인스턴싱과 화면 밖 거르기, 그림자, HDR 블룸 |
-| `toonshading` | VRM 1.0 캐릭터 셀 셰이딩: 램프, 얼굴 구면 노멀, 앞머리 그림자와 비침, 림 라이트, 블룸, FXAA, 표정 단추, 동작 옮기기, 노드 제약, 궤도 카메라 |
-| `toonview` | 노드 사각형 안 툰(`ToonView3D`), `Camera3D` 로 3D 점 위에 얹은 2D |
-| `toonfx` | 툰 화면 공간 바깥선과 GPU 효과 |
-| `toonpost` | 툰 HDR 마무리 세 판 |
-| `toonmaterial` | 툰 머티리얼 셰이더 조각, 텍스처와 데칼, 점광, 평면 거울, 영구 인스턴스 버퍼 |
-| `toonstyle` | 툰 셰이딩과 바깥선 견주기 |
+| `toonshowcase` | 툰 3D: 기본 도형과 바깥선, GLB 모형의 뼈대 움직임, 셀 셰이딩, 바위 2 천 개 인스턴싱과 화면 밖 거르기, 그림자, HDR 블룸 |
+| `toonshading` | VRM 1.0 캐릭터 셀 셰이딩(MToon 꼴 램프, 얼굴 구면 노멀, 앞머리 그림자와 비침, 림 라이트, 블룸, FXAA), 표정 단추, Quaternius 동작을 VRM 뼈에 옮기기, 노드 제약, 궤도 카메라 (원본 examples/toonshading) |
+| `toonview` | 노드 사각형 안 툰(ToonView3D), Camera3D 로 3D 점 위에 얹은 2D, 비치는 것 정렬, 툰 색 보정 |
+| `toonfx` | 툰 화면 공간 바깥선과 GPU 효과(터짐, 연기 기둥, 흐르는 자국, 빔, 번개, 리본, 빛 점) |
+| `toonpost` | 툰 HDR 마무리 세 판(기본, 멀티샘플 4 와 다단 블룸, LDR 길의 밝기와 밝힌 자리), 새 자국 꼴과 발밑 그늘 |
+| `toonmaterial` | 툰 머티리얼 셰이더 조각, 바탕색 텍스처와 데칼, 점광과 정반사와 림, 반 램버트 띠, 더하기 홀로그램, 평면 거울, 영구 인스턴스 버퍼 |
+| `toonstyle` | 툰 셰이딩과 바깥선 견주기: 그늘 셋, 그림자, 점광과 스포트라이트, 단단한 하이라이트, 림, 매트캡, 화면 공간 바깥선(반 크기 선의 판 TOON_STYLE_SCALE, 모형마다의 꼴 TOON_STYLE_TOGGLES), 껍데기 바깥선(TOON_STYLE_SHELL) |
 | `audiotone` | 소리 재생, 효과음 풀, 비프 |
 | `gamepadlist` | 연결된 게임패드 목록 |
-| `uiscenelayout` | `UIScene` 과 `UINode` 오토레이아웃 |
-| `windowshowcase` | 창 쌓기와 확인 창, 화면 페이드, UI 가 받지 않은 누름만 놀이 입력으로 |
-| `loadingshowcase` | `AssetLoader` 로 함께 받기, 바꾼 로딩 화면, 빌드 판, `FixedStepper` |
-| `asyncawait` | 원본처럼 async/await: 불러오기 작업, `wait::seconds`, `wait::next_frame`, `fade_screen_async`, `Promise` |
-| `textnodeextras` | 글자 칸 맞춤, 배율이 움직이는 글, 반투명 고리와 호와 선분, 스프라이트 아틀라스, 그림자 글 |
-| `panelayout` | 화면 분할 패널(`Pane`) |
-| `blendmodes` | 블렌드 모드 26 가지 |
-| `textshaping` | 오른쪽에서 왼쪽 글, 가짜 기울임과 굵게, 한중일 낱말 줄바꿈, `DynamicFont` |
-| `scenedocument` | vanilla.js 비주얼 에디터 꼴의 씬 파일(`.scene.json`)을 읽어 노드 트리를 짓고 다시 내보내 견주기 |
+| `uiscenelayout` | UIScene 과 UINode 오토레이아웃(세이프 에어리어 가이드, 여백 가이드, 같은 너비 단추, 글의 자연 크기) |
+| `windowshowcase` | 창 쌓기와 긴 글 확인 창, 바깥 누르기와 모두 닫기, 화면 페이드, UI 가 받지 않은 누름만 놀이 입력으로 |
+| `loadingshowcase` | AssetLoader 로 함께 받기(없는 파일은 실패 목록), 바꾼 로딩 화면, 빌드 판, FixedStepper 로 움직이는 공 |
+| `asyncawait` | 원본처럼 async/await: 불러오기 작업이 아틀라스를 await 로 받는 동안 로딩 화면, 이야기 작업이 wait::seconds, wait::next_frame, fade_screen_async, Promise 로 차례로 돈다 |
+| `textnodeextras` | 글자 칸 맞춤, 배율이 움직이는 글, 반투명 고리와 호와 선분, 스프라이트 아틀라스, 구운 그림을 나눠 쓰는 그림자 글 |
+| `panelayout` | 화면 분할 패널(Pane): 도구 막대, 끌어서 크기를 바꾸는 패널, 오른쪽 패널의 엔진 화면 (웹은 DOM 요소, 데스크탑은 엔진 노드) |
+| `blendmodes` | 블렌드 모드 26 가지를 칸마다: 반투명 그림과 도형, 글자, 나인슬라이스, 자르기, 파티클, 바꿔 끼운 셰이더, 반투명 렌더 타겟 |
+| `textshaping` | 글자 모양 짓기: 오른쪽에서 왼쪽 글(아랍어 글자 잇기), 가짜 기울임과 굵게, 한중일 낱말 줄바꿈, 글자 묶음 표시 수, 그림자 글의 기울임과 밑줄, DynamicFont 글자 아틀라스 |
+| `scenedocument` | UI 문서: vanilla.js 비주얼 에디터 꼴의 씬 파일(.scene.json)을 읽어 노드 트리를 짓고, 다시 내보내 견준다 |
 
 - `modelviewer`, `ancientmountain`, `oldface`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase`, `scenedocument` 는 vanilla.js 의 예제 애셋을 씁니다. vanilla.js 저장소를 엔진 저장소 옆에 받아 둡니다. (`vanilla.js` 와 `vanilla-engine` 폴더가 나란히)
 - 예제는 애셋 경로를 저장소 루트 기준으로 적어 두었으므로 저장소 루트에서 실행합니다.

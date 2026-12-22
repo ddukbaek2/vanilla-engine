@@ -12,10 +12,15 @@
 //!   만들 때 켜 둔다.
 //! - GL 객체를 못 만들면 원본은 그대로 진행하지만, 러스트 판은 오류(Result)로 돌려준다.
 //! - GL 객체를 지을 때마다 프로그램 안에서 겹치지 않는 번호(get_resource_serial)를 받는다. GL 이름은 지운 뒤 다시 나올 수 있어, 붙인 것을 견주는 쪽이 이 번호를 함께 본다. (원본은 객체 참조로 견준다)
+//! - 푼 뒤 버리기: set_multisample_discarded_after_resolve(true) 면 resolve 가 블릿 뒤 푼 색(과 깊이 텍스처로 풀었으면 깊이)을 invalidate_framebuffer 로 버린다. (기본 꺼짐)
+//!   데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때만 버리고 없으면 그냥 둔다. (맥 GL 4.1 은 없다, 버리지 않아도 결과는 같다)
+//! - 원본과 다른 점: GL 객체와 크기를 RefCell 안에 둔다. 툰 후처리가 &self 로 그리는 중(begin)에 품질 단계를 따라 표본 수를 바꿔 같은 판을 다시 지어야 해서다. (rebuild_with_sample_count, crate 안)
+//!   공개 함수의 꼴과 돌려주는 값(모두 복사한 값)은 그대로이고, 빌림은 함수 안에서만 잡았다 놓는다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer, GlRenderbuffer};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 다음에 줄 GL 객체 지은 번호. (렌더 타겟이 GL 객체를 지을 때마다 하나씩, 0 은 짓지 않은 것)
@@ -98,6 +103,16 @@ impl Default for RenderTargetOptions {
 /// ```
 //==============================================================================
 pub struct RenderTarget {
+	/// GL 객체, 크기, 옵션. (&self 로 다시 지을 수 있게 RefCell 에 둔다, 머리말)
+	state: RefCell<RenderTargetState>,
+	/// 푼 뒤 멀티샘플 판을 버릴지. (set_multisample_discarded_after_resolve, 기본 false, 다시 지어도 남는다)
+	is_multisample_discarded_after_resolve: bool,
+}
+
+//==============================================================================
+/// 렌더 타겟의 GL 객체와 크기, 옵션. (RenderTarget 이 RefCell 에 담는다)
+//==============================================================================
+struct RenderTargetState {
 	framebuffer: Option<GlFramebuffer>,
 	color_texture_list: Vec<GlTexture>,
 	depth_renderbuffer: Option<GlRenderbuffer>,
@@ -139,6 +154,26 @@ fn clamp_sample_count_to_formats(_gl: &GlContext, sample_count: i32, internal_fo
 #[cfg(not(target_arch = "wasm32"))]
 fn clamp_sample_count_to_formats(_gl: &GlContext, sample_count: i32, _internal_format_list: &[u32]) -> i32 {
 	sample_count
+}
+
+//==============================================================================
+/// 판 버리기(glInvalidateFramebuffer)를 부를 수 있는지. (웹과 GL ES 3.0 은 늘, 데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때)
+/// - glow 는 싣지 못한 GL 함수를 부르면 멈추므로 데스크탑 GL 3.3, 4.1 에서는 부르지 않는다.
+//==============================================================================
+fn is_invalidate_framebuffer_supported(gl: &GlContext) -> bool {
+	#[cfg(target_arch = "wasm32")]
+	{
+		let _ = gl;
+		true
+	}
+	#[cfg(not(target_arch = "wasm32"))]
+	{
+		let version = gl.version();
+		if version.is_embedded {
+			return version.major >= 3;
+		}
+		(version.major, version.minor) >= (4, 3) || gl.supported_extensions().contains("GL_ARB_invalidate_subdata")
+	}
 }
 
 impl RenderTarget {
@@ -215,7 +250,7 @@ impl RenderTarget {
 		else {
 			1
 		};
-		let mut render_target = RenderTarget {
+		let mut state = RenderTargetState {
 			framebuffer: None,
 			color_texture_list: Vec::new(),
 			depth_renderbuffer: None,
@@ -239,8 +274,8 @@ impl RenderTarget {
 			multisample_depth_renderbuffer: None,
 			resource_serial: 0,
 		};
-		render_target.resize(gl, width, height)?;
-		Ok(render_target)
+		state.resize(gl, width, height)?;
+		Ok(RenderTarget { state: RefCell::new(state), is_multisample_discarded_after_resolve: false })
 	}
 
 	//==============================================================================
@@ -256,6 +291,347 @@ impl RenderTarget {
 	/// 다시 지었거나 같은 크기면 Ok. GL 객체를 못 만들면 Err(GL 의 오류 글, 그때까지 지은 것은 지우고 크기는 0 이다).
 	//==============================================================================
 	pub fn resize(&mut self, gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+		self.state.get_mut().resize(gl, width, height)
+	}
+
+	//==============================================================================
+	/// 멀티샘플을 텍스처로 풀기. (컬러 어태치먼트마다와 깊이 텍스처, 묶여 있던 프레임버퍼로 돌림, 원본 resolve())
+	/// - 푼 뒤에도 멀티샘플 색과 깊이는 그대로 남는다. (기본은 invalidate_framebuffer 로 버리지 않는다, 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙고 이득이 재어지지 않았다, 풀고 나서 이어 그리는 것도 된다)
+	/// - set_multisample_discarded_after_resolve(true) 면 푼 색과(깊이 텍스처로 풀었으면) 깊이를 버린다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn resolve(&self, gl: &GlContext) {
+		self.resolve_with_attachment_kept(gl, false);
+	}
+
+	//==============================================================================
+	/// 멀티샘플을 텍스처로 풀기. (옛 꼴과 맞추려고 남긴 짝, 원본 resolve(isAttachmentKept))
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `is_attachment_kept`: true 면 set_multisample_discarded_after_resolve 를 켰어도 이번에는 버리지 않는다. (푼 뒤 같은 판에 이어 그릴 때)
+	///
+	/// # 예제
+	/// 풀고 나서 같은 판에 이어 그리기
+	/// ```rust,no_run
+	/// use vanilla::{RenderTarget, RenderTargetOptions};
+	///
+	/// fn render_twice(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let options = RenderTargetOptions { sample_count: 4, ..RenderTargetOptions::default() };
+	/// 	let render_target = RenderTarget::new(gl, 128, 128, true, Some(options))?;
+	/// 	render_target.bind(gl);
+	/// 	render_target.resolve_with_attachment_kept(gl, true);
+	/// 	render_target.bind(gl);
+	/// 	render_target.resolve(gl);
+	/// 	println!("{}", render_target.get_sample_count());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn resolve_with_attachment_kept(&self, gl: &GlContext, is_attachment_kept: bool) {
+		let state = self.state.borrow();
+		let Some(multisample_framebuffer) = state.multisample_framebuffer else {
+			return;
+		};
+		let previous_framebuffer = read_framebuffer_binding(gl);
+		let width = state.width;
+		let height = state.height;
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(multisample_framebuffer));
+			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, state.framebuffer);
+			if state.color_attachment_count > 1 {
+				let mut draw_buffer_list = vec![glow::NONE; state.color_attachment_count];
+				for attachment_index in 0..state.color_attachment_count {
+					for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
+						*draw_buffer = if buffer_index == attachment_index {
+							glow::COLOR_ATTACHMENT0 + buffer_index as u32
+						}
+						else {
+							glow::NONE
+						};
+					}
+					gl.read_buffer(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
+					gl.draw_buffers(&draw_buffer_list);
+					gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+				}
+				for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
+					*draw_buffer = glow::COLOR_ATTACHMENT0 + buffer_index as u32;
+				}
+				gl.read_buffer(glow::COLOR_ATTACHMENT0);
+				gl.draw_buffers(&draw_buffer_list);
+			}
+			else {
+				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			}
+			if state.depth_texture.is_some() {
+				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+			}
+			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && is_invalidate_framebuffer_supported(gl) {
+				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
+				let mut attachment_list: Vec<u32> = (0..state.color_attachment_count).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
+				if state.depth_texture.is_some() {
+					attachment_list.push(glow::DEPTH_ATTACHMENT);
+				}
+				gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &attachment_list);
+			}
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
+		}
+	}
+
+	//==============================================================================
+	/// 렌더링 대상으로 바인드. (프레임버퍼 + 뷰포트, 멀티샘플이면 멀티샘플 프레임버퍼)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn bind(&self, gl: &GlContext) {
+		let framebuffer = self.get_framebuffer();
+		let state = self.state.borrow();
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
+			crate::core::glstatecache::viewport(gl, 0, 0, state.width, state.height);
+		}
+	}
+
+	//==============================================================================
+	/// 푼 뒤 멀티샘플 판을 버릴지 설정. (기본 false, true 면 resolve 가 블릿 뒤 invalidate_framebuffer 로 푼 것을 버린다, 원본 setMultisampleDiscardedAfterResolve)
+	/// - 판의 내용이 더는 필요 없다고 GL 에 알려(OpenGL ES 3.0 의 glInvalidateFramebuffer) 타일 GPU 가 멀티샘플 판을 메모리에 내려 쓰지 않아도 되게 한다. (Metal 의 MTLStoreActionDontCare, Vulkan 의 VK_ATTACHMENT_STORE_OP_DONT_CARE 와 같은 뜻)
+	/// - 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙은 일이 있어 기본은 꺼짐이다. 기기에서 켜고 끈 값을 재어 이득일 때만 켠다.
+	/// - 켜면 푼 뒤 같은 판에 이어 그리면 앞서 그린 것이 남는다고 기대할 수 없다. (다음 프레임처럼 처음부터 비우고 그리는 판에만 켠다)
+	/// - 데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때만 버린다. (없으면 켜도 버리지 않는다, 결과 화면은 같다)
+	///
+	/// # 인자
+	/// - `is_discarded`: 버리면 true.
+	///
+	/// # 예제
+	/// 멀티샘플 씬 판을 푼 뒤 버리기
+	/// ```rust,no_run
+	/// use vanilla::{RenderTarget, RenderTargetOptions};
+	///
+	/// fn create_discarded_target(gl: &vanilla::GlContext) -> Result<RenderTarget, String> {
+	/// 	let options = RenderTargetOptions { sample_count: 4, ..RenderTargetOptions::default() };
+	/// 	let mut render_target = RenderTarget::new(gl, 128, 128, true, Some(options))?;
+	/// 	render_target.set_multisample_discarded_after_resolve(true);
+	/// 	render_target.bind(gl);
+	/// 	render_target.resolve(gl);
+	/// 	assert!(render_target.is_multisample_discarded_after_resolve());
+	/// 	Ok(render_target)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_multisample_discarded_after_resolve(&mut self, is_discarded: bool) {
+		self.is_multisample_discarded_after_resolve = is_discarded;
+	}
+
+	//==============================================================================
+	/// 푼 뒤 멀티샘플 판을 버리는지 반환.
+	///
+	/// # 돌려줌
+	/// 버리면 true.
+	//==============================================================================
+	pub fn is_multisample_discarded_after_resolve(&self) -> bool {
+		self.is_multisample_discarded_after_resolve
+	}
+
+	//==============================================================================
+	/// 표본 수를 바꿔 같은 옵션으로 다시 짓기. (&self, 툰 후처리가 begin 에서 품질 단계를 따를 때 쓴다, 머리말)
+	/// - 새 판을 먼저 지은 뒤 바꿔 끼우고 앞의 GL 객체를 지운다. 못 지으면 앞의 판을 그대로 둔다.
+	/// - 이 함수가 돌 때 이 판의 빌림이 남아 있으면 안 된다. (공개 함수는 빌림을 함수 안에서만 잡으므로 엔진 안 차례로 지킨다)
+	//==============================================================================
+	pub(crate) fn rebuild_with_sample_count(&self, gl: &GlContext, width: i32, height: i32, sample_count: i32) -> Result<(), String> {
+		let (use_depth, options) = {
+			let state = self.state.borrow();
+			let options = RenderTargetOptions { color_attachment_count: state.color_attachment_count, use_float_color: state.use_float_color, use_depth_texture: state.use_depth_texture, sample_count: sample_count.max(0), depth_bits: state.depth_bits };
+			(state.use_depth, options)
+		};
+		let rebuilt_render_target = RenderTarget::new(gl, width, height, use_depth, Some(options))?;
+		let mut previous_state = self.state.replace(rebuilt_render_target.state.into_inner());
+		previous_state.destroy(gl);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 파괴. (GL 리소스 해제)
+	/// - 크기를 0 으로 되돌리므로 그 뒤 resize 로 다시 지을 수 있다.
+	///
+	/// # 인자
+	/// - `gl`: 만들 때 쓴 GL 컨텍스트.
+	//==============================================================================
+	pub fn destroy(&mut self, gl: &GlContext) {
+		self.state.get_mut().destroy(gl);
+	}
+
+
+	//==============================================================================
+	/// 프레임버퍼 반환. (그리는 프레임버퍼, 멀티샘플이면 멀티샘플 프레임버퍼)
+	///
+	/// # 돌려줌
+	/// 그리는 프레임버퍼. destroy 뒤나 짓지 않았으면 None.
+	//==============================================================================
+	pub fn get_framebuffer(&self) -> Option<GlFramebuffer> {
+		let state = self.state.borrow();
+		if state.multisample_framebuffer.is_some() {
+			state.multisample_framebuffer
+		}
+		else {
+			state.framebuffer
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처가 붙은 프레임버퍼 반환. (멀티샘플이 아니면 get_framebuffer 와 같음)
+	///
+	/// # 돌려줌
+	/// 컬러 텍스처가 붙은 프레임버퍼. destroy 뒤나 짓지 않았으면 None.
+	//==============================================================================
+	pub fn get_resolve_framebuffer(&self) -> Option<GlFramebuffer> {
+		self.state.borrow().framebuffer
+	}
+
+	//==============================================================================
+	/// 실제로 지은 표본 수 반환. (0 이면 멀티샘플 없음)
+	///
+	/// # 돌려줌
+	/// 멀티샘플 표본 수. (0 이면 멀티샘플 없음, 요청보다 작을 수 있다)
+	//==============================================================================
+	pub fn get_sample_count(&self) -> i32 {
+		self.state.borrow().sample_count
+	}
+
+	//==============================================================================
+	/// 깊이 렌더버퍼 비트 수 반환. (16 이나 24)
+	///
+	/// # 돌려줌
+	/// 깊이 렌더버퍼 비트 수. (16 이나 24)
+	//==============================================================================
+	pub fn get_depth_bits(&self) -> i32 {
+		self.state.borrow().depth_bits
+	}
+
+	//==============================================================================
+	/// 컬러 텍스처 반환. (어태치먼트 인덱스, 원본 기본값 0)
+	///
+	/// # 인자
+	/// - `attachment_index`: 컬러 어태치먼트 번호. (0 부터)
+	///
+	/// # 돌려줌
+	/// 그 어태치먼트의 컬러 텍스처. 번호가 어태치먼트 수 이상이거나 짓지 않았으면 None.
+	//==============================================================================
+	pub fn get_color_texture(&self, attachment_index: usize) -> Option<GlTexture> {
+		self.state.borrow().color_texture_list.get(attachment_index).copied()
+	}
+
+	//==============================================================================
+	/// 깊이 텍스처 반환. (use_depth_texture 옵션일 때만 존재)
+	///
+	/// # 돌려줌
+	/// 깊이 텍스처. use_depth 와 use_depth_texture 가 모두 true 가 아니면 None.
+	//==============================================================================
+	pub fn get_depth_texture(&self) -> Option<GlTexture> {
+		self.state.borrow().depth_texture
+	}
+
+	//==============================================================================
+	/// 깊이 렌더버퍼 반환. (멀티샘플 없이 깊이 텍스처를 쓰지 않을 때만 존재, 원본 getDepthRenderbuffer)
+	/// - 다른 프레임버퍼에 같은 깊이를 붙여 그 깊이로 가리며 그릴 때 쓴다. (PostProcessStack 의 후처리 뒤 그리기 자리 같은 것)
+	/// - 크기를 바꾸거나 지우면 새 렌더버퍼로 바뀌므로 쥐어 두지 않고 쓸 때마다 꺼낸다.
+	///
+	/// # 돌려줌
+	/// 깊이 렌더버퍼. use_depth 를 켜고 use_depth_texture 를 끄고 멀티샘플이 없을 때만 Some, 아니면 None.
+	///
+	/// # 예제
+	/// 렌더 타겟의 깊이를 다른 프레임버퍼에 붙이기
+	/// ```rust,no_run
+	/// use vanilla::{RenderTarget, RenderTargetOptions};
+	///
+	/// fn share_depth(gl: &vanilla::GlContext) -> Result<bool, String> {
+	/// 	let mut scene_target = RenderTarget::new(gl, 256, 256, true, Some(RenderTargetOptions { depth_bits: 24, ..RenderTargetOptions::default() }))?;
+	/// 	let mut overlay_target = RenderTarget::new(gl, 256, 256, false, None)?;
+	/// 	let is_complete = unsafe {
+	/// 		let framebuffer = gl.create_framebuffer()?;
+	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+	/// 		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, overlay_target.get_color_texture(0), 0);
+	/// 		gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, scene_target.get_depth_renderbuffer());
+	/// 		let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+	/// 		gl.delete_framebuffer(framebuffer);
+	/// 		status == glow::FRAMEBUFFER_COMPLETE
+	/// 	};
+	/// 	overlay_target.destroy(gl);
+	/// 	scene_target.destroy(gl);
+	/// 	Ok(is_complete)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_depth_renderbuffer(&self) -> Option<GlRenderbuffer> {
+		self.state.borrow().depth_renderbuffer
+	}
+
+	//==============================================================================
+	/// GL 객체를 지은 번호 반환. (지을 때마다 새 번호, 같은 GL 이름이 다시 나와도 다른 번호, 머리말)
+	//==============================================================================
+	pub(crate) fn get_resource_serial(&self) -> u64 {
+		self.state.borrow().resource_serial
+	}
+
+	//==============================================================================
+	/// 컬러 어태치먼트 개수 반환.
+	///
+	/// # 돌려줌
+	/// 컬러 어태치먼트 수. (1 이상)
+	//==============================================================================
+	pub fn get_color_attachment_count(&self) -> usize {
+		self.state.borrow().color_attachment_count
+	}
+
+	//==============================================================================
+	/// 실수 컬러 사용 여부 반환.
+	///
+	/// # 돌려줌
+	/// 컬러가 RGBA16F 면 true, RGBA8 이면 false.
+	//==============================================================================
+	pub fn get_use_float_color(&self) -> bool {
+		self.state.borrow().use_float_color
+	}
+
+	//==============================================================================
+	/// 깊이 텍스처 사용 여부 반환.
+	///
+	/// # 돌려줌
+	/// 옵션의 use_depth_texture.
+	//==============================================================================
+	pub fn get_use_depth_texture(&self) -> bool {
+		self.state.borrow().use_depth_texture
+	}
+
+	//==============================================================================
+	/// 가로 크기 반환.
+	///
+	/// # 돌려줌
+	/// 가로 크기. (픽셀, destroy 뒤에는 0)
+	//==============================================================================
+	pub fn get_width(&self) -> i32 {
+		self.state.borrow().width
+	}
+
+	//==============================================================================
+	/// 세로 크기 반환.
+	///
+	/// # 돌려줌
+	/// 세로 크기. (픽셀, destroy 뒤에는 0)
+	//==============================================================================
+	pub fn get_height(&self) -> i32 {
+		self.state.borrow().height
+	}
+}
+
+impl RenderTargetState {
+	//==============================================================================
+	/// 크기 변경. (RenderTarget::resize 의 몸통, 같은 크기면 무시, 다르면 리소스 재생성)
+	//==============================================================================
+	fn resize(&mut self, gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
 		if width == self.width && height == self.height {
 			return Ok(());
 		}
@@ -402,103 +778,9 @@ impl RenderTarget {
 	}
 
 	//==============================================================================
-	/// 멀티샘플을 텍스처로 풀기. (컬러 어태치먼트마다와 깊이 텍스처, 묶여 있던 프레임버퍼로 돌림, 원본 resolve())
-	/// - 푼 뒤에도 멀티샘플 색과 깊이는 그대로 남는다. (invalidate_framebuffer 로 버리지 않는다, 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙고 이득이 재어지지 않았다, 풀고 나서 이어 그리는 것도 된다)
-	///
-	/// # 인자
-	/// - `gl`: GL 컨텍스트.
+	/// 파괴. (RenderTarget::destroy 의 몸통, 크기를 0 으로 되돌린다)
 	//==============================================================================
-	pub fn resolve(&self, gl: &GlContext) {
-		self.resolve_with_attachment_kept(gl, false);
-	}
-
-	//==============================================================================
-	/// 멀티샘플을 텍스처로 풀기. (옛 꼴과 맞추려고 남긴 짝, 원본 resolve(isAttachmentKept))
-	///
-	/// # 인자
-	/// - `gl`: GL 컨텍스트.
-	/// - `is_attachment_kept`: 더는 쓰지 않는다. (어느 쪽이든 푼 뒤에 멀티샘플 색과 깊이를 버리지 않는다)
-	///
-	/// # 예제
-	/// 풀고 나서 같은 판에 이어 그리기
-	/// ```rust,no_run
-	/// use vanilla::{RenderTarget, RenderTargetOptions};
-	///
-	/// fn render_twice(gl: &vanilla::GlContext) -> Result<(), String> {
-	/// 	let options = RenderTargetOptions { sample_count: 4, ..RenderTargetOptions::default() };
-	/// 	let render_target = RenderTarget::new(gl, 128, 128, true, Some(options))?;
-	/// 	render_target.bind(gl);
-	/// 	render_target.resolve_with_attachment_kept(gl, true);
-	/// 	render_target.bind(gl);
-	/// 	render_target.resolve(gl);
-	/// 	println!("{}", render_target.get_sample_count());
-	/// 	Ok(())
-	/// }
-	/// ```
-	//==============================================================================
-	pub fn resolve_with_attachment_kept(&self, gl: &GlContext, is_attachment_kept: bool) {
-		let _ = is_attachment_kept;
-		let Some(multisample_framebuffer) = self.multisample_framebuffer else {
-			return;
-		};
-		let previous_framebuffer = read_framebuffer_binding(gl);
-		let width = self.width;
-		let height = self.height;
-		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(multisample_framebuffer));
-			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, self.framebuffer);
-			if self.color_attachment_count > 1 {
-				let mut draw_buffer_list = vec![glow::NONE; self.color_attachment_count];
-				for attachment_index in 0..self.color_attachment_count {
-					for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
-						*draw_buffer = if buffer_index == attachment_index {
-							glow::COLOR_ATTACHMENT0 + buffer_index as u32
-						}
-						else {
-							glow::NONE
-						};
-					}
-					gl.read_buffer(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
-					gl.draw_buffers(&draw_buffer_list);
-					gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-				}
-				for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
-					*draw_buffer = glow::COLOR_ATTACHMENT0 + buffer_index as u32;
-				}
-				gl.read_buffer(glow::COLOR_ATTACHMENT0);
-				gl.draw_buffers(&draw_buffer_list);
-			}
-			else {
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-			}
-			if self.depth_texture.is_some() {
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
-			}
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-		}
-	}
-
-	//==============================================================================
-	/// 렌더링 대상으로 바인드. (프레임버퍼 + 뷰포트, 멀티샘플이면 멀티샘플 프레임버퍼)
-	///
-	/// # 인자
-	/// - `gl`: GL 컨텍스트.
-	//==============================================================================
-	pub fn bind(&self, gl: &GlContext) {
-		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, self.get_framebuffer());
-			crate::core::glstatecache::viewport(gl, 0, 0, self.width, self.height);
-		}
-	}
-
-	//==============================================================================
-	/// 파괴. (GL 리소스 해제)
-	/// - 크기를 0 으로 되돌리므로 그 뒤 resize 로 다시 지을 수 있다.
-	///
-	/// # 인자
-	/// - `gl`: 만들 때 쓴 GL 컨텍스트.
-	//==============================================================================
-	pub fn destroy(&mut self, gl: &GlContext) {
+	fn destroy(&mut self, gl: &GlContext) {
 		unsafe {
 			if let Some(framebuffer) = self.framebuffer.take() {
 				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
@@ -534,167 +816,6 @@ impl RenderTarget {
 			}
 		}
 		self.sample_count = 0;
-	}
-
-	//==============================================================================
-	/// 프레임버퍼 반환. (그리는 프레임버퍼, 멀티샘플이면 멀티샘플 프레임버퍼)
-	///
-	/// # 돌려줌
-	/// 그리는 프레임버퍼. destroy 뒤나 짓지 않았으면 None.
-	//==============================================================================
-	pub fn get_framebuffer(&self) -> Option<GlFramebuffer> {
-		if self.multisample_framebuffer.is_some() {
-			self.multisample_framebuffer
-		}
-		else {
-			self.framebuffer
-		}
-	}
-
-	//==============================================================================
-	/// 텍스처가 붙은 프레임버퍼 반환. (멀티샘플이 아니면 get_framebuffer 와 같음)
-	///
-	/// # 돌려줌
-	/// 컬러 텍스처가 붙은 프레임버퍼. destroy 뒤나 짓지 않았으면 None.
-	//==============================================================================
-	pub fn get_resolve_framebuffer(&self) -> Option<GlFramebuffer> {
-		self.framebuffer
-	}
-
-	//==============================================================================
-	/// 실제로 지은 표본 수 반환. (0 이면 멀티샘플 없음)
-	///
-	/// # 돌려줌
-	/// 멀티샘플 표본 수. (0 이면 멀티샘플 없음, 요청보다 작을 수 있다)
-	//==============================================================================
-	pub fn get_sample_count(&self) -> i32 {
-		self.sample_count
-	}
-
-	//==============================================================================
-	/// 깊이 렌더버퍼 비트 수 반환. (16 이나 24)
-	///
-	/// # 돌려줌
-	/// 깊이 렌더버퍼 비트 수. (16 이나 24)
-	//==============================================================================
-	pub fn get_depth_bits(&self) -> i32 {
-		self.depth_bits
-	}
-
-	//==============================================================================
-	/// 컬러 텍스처 반환. (어태치먼트 인덱스, 원본 기본값 0)
-	///
-	/// # 인자
-	/// - `attachment_index`: 컬러 어태치먼트 번호. (0 부터)
-	///
-	/// # 돌려줌
-	/// 그 어태치먼트의 컬러 텍스처. 번호가 어태치먼트 수 이상이거나 짓지 않았으면 None.
-	//==============================================================================
-	pub fn get_color_texture(&self, attachment_index: usize) -> Option<GlTexture> {
-		self.color_texture_list.get(attachment_index).copied()
-	}
-
-	//==============================================================================
-	/// 깊이 텍스처 반환. (use_depth_texture 옵션일 때만 존재)
-	///
-	/// # 돌려줌
-	/// 깊이 텍스처. use_depth 와 use_depth_texture 가 모두 true 가 아니면 None.
-	//==============================================================================
-	pub fn get_depth_texture(&self) -> Option<GlTexture> {
-		self.depth_texture
-	}
-
-	//==============================================================================
-	/// 깊이 렌더버퍼 반환. (멀티샘플 없이 깊이 텍스처를 쓰지 않을 때만 존재, 원본 getDepthRenderbuffer)
-	/// - 다른 프레임버퍼에 같은 깊이를 붙여 그 깊이로 가리며 그릴 때 쓴다. (ToonPostProcess 의 후처리 뒤 그리기 자리 같은 것)
-	/// - 크기를 바꾸거나 지우면 새 렌더버퍼로 바뀌므로 쥐어 두지 않고 쓸 때마다 꺼낸다.
-	///
-	/// # 돌려줌
-	/// 깊이 렌더버퍼. use_depth 를 켜고 use_depth_texture 를 끄고 멀티샘플이 없을 때만 Some, 아니면 None.
-	///
-	/// # 예제
-	/// 렌더 타겟의 깊이를 다른 프레임버퍼에 붙이기
-	/// ```rust,no_run
-	/// use vanilla::{RenderTarget, RenderTargetOptions};
-	///
-	/// fn share_depth(gl: &vanilla::GlContext) -> Result<bool, String> {
-	/// 	let mut scene_target = RenderTarget::new(gl, 256, 256, true, Some(RenderTargetOptions { depth_bits: 24, ..RenderTargetOptions::default() }))?;
-	/// 	let mut overlay_target = RenderTarget::new(gl, 256, 256, false, None)?;
-	/// 	let is_complete = unsafe {
-	/// 		let framebuffer = gl.create_framebuffer()?;
-	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-	/// 		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, overlay_target.get_color_texture(0), 0);
-	/// 		gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, scene_target.get_depth_renderbuffer());
-	/// 		let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-	/// 		gl.delete_framebuffer(framebuffer);
-	/// 		status == glow::FRAMEBUFFER_COMPLETE
-	/// 	};
-	/// 	overlay_target.destroy(gl);
-	/// 	scene_target.destroy(gl);
-	/// 	Ok(is_complete)
-	/// }
-	/// ```
-	//==============================================================================
-	pub fn get_depth_renderbuffer(&self) -> Option<GlRenderbuffer> {
-		self.depth_renderbuffer
-	}
-
-	//==============================================================================
-	/// GL 객체를 지은 번호 반환. (지을 때마다 새 번호, 같은 GL 이름이 다시 나와도 다른 번호, 머리말)
-	//==============================================================================
-	pub(crate) fn get_resource_serial(&self) -> u64 {
-		self.resource_serial
-	}
-
-	//==============================================================================
-	/// 컬러 어태치먼트 개수 반환.
-	///
-	/// # 돌려줌
-	/// 컬러 어태치먼트 수. (1 이상)
-	//==============================================================================
-	pub fn get_color_attachment_count(&self) -> usize {
-		self.color_attachment_count
-	}
-
-	//==============================================================================
-	/// 실수 컬러 사용 여부 반환.
-	///
-	/// # 돌려줌
-	/// 컬러가 RGBA16F 면 true, RGBA8 이면 false.
-	//==============================================================================
-	pub fn get_use_float_color(&self) -> bool {
-		self.use_float_color
-	}
-
-	//==============================================================================
-	/// 깊이 텍스처 사용 여부 반환.
-	///
-	/// # 돌려줌
-	/// 옵션의 use_depth_texture.
-	//==============================================================================
-	pub fn get_use_depth_texture(&self) -> bool {
-		self.use_depth_texture
-	}
-
-	//==============================================================================
-	/// 가로 크기 반환.
-	///
-	/// # 돌려줌
-	/// 가로 크기. (픽셀, destroy 뒤에는 0)
-	//==============================================================================
-	pub fn get_width(&self) -> i32 {
-		self.width
-	}
-
-	//==============================================================================
-	/// 세로 크기 반환.
-	///
-	/// # 돌려줌
-	/// 세로 크기. (픽셀, destroy 뒤에는 0)
-	//==============================================================================
-	pub fn get_height(&self) -> i32 {
-		self.height
 	}
 }
 
@@ -739,7 +860,7 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 풀기 뒤에도 첨부를 버리지 않는다. (실기기에서 invalidateFramebuffer 이득이 0 이고 거꾸로 비쌌다, 원본 resolve 와 같게)
+	/// 버리기를 켜지 않으면 풀기 뒤에도 첨부를 버리지 않는다. (기본, 실기기에서 invalidateFramebuffer 이득이 0 이고 거꾸로 비쌌다, 원본 resolve 와 같게)
 	//==============================================================================
 	#[test]
 	fn resolve_does_not_invalidate_attachments() {
@@ -760,5 +881,64 @@ mod tests {
 		render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
 		multisample_render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
+	}
+
+	//==============================================================================
+	/// 버리기를 켜면 푼 색(과 깊이 텍스처로 풀었으면 깊이)만 READ_FRAMEBUFFER 에서 버리고, 남기라고 하면 버리지 않는다. (가짜 GL 은 2.1 에 GL_ARB_invalidate_subdata)
+	//==============================================================================
+	#[test]
+	fn resolve_discards_multisample_when_enabled() {
+		let gl = fake_gl::create_context();
+		let options = RenderTargetOptions {
+			sample_count: 4,
+			color_attachment_count: 2,
+			..Default::default()
+		};
+		let mut render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).expect("multisample render target");
+		assert_eq!(render_target.get_sample_count(), 4);
+		render_target.set_multisample_discarded_after_resolve(true);
+		assert!(render_target.is_multisample_discarded_after_resolve());
+		render_target.resolve(GlContext::from_context(&gl));
+		assert_eq!(fake_gl::take_invalidated_attachment_list(), vec![(glow::READ_FRAMEBUFFER, vec![glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT0 + 1])]);
+		render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
+		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
+
+		let depth_texture_options = RenderTargetOptions {
+			sample_count: 4,
+			use_depth_texture: true,
+			..Default::default()
+		};
+		let mut depth_texture_render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(depth_texture_options)).expect("depth texture render target");
+		depth_texture_render_target.set_multisample_discarded_after_resolve(true);
+		depth_texture_render_target.resolve(GlContext::from_context(&gl));
+		assert_eq!(fake_gl::take_invalidated_attachment_list(), vec![(glow::READ_FRAMEBUFFER, vec![glow::COLOR_ATTACHMENT0, glow::DEPTH_ATTACHMENT])]);
+	}
+
+	//==============================================================================
+	/// 표본 수를 바꿔 다시 지으면 같은 크기와 옵션으로 새 GL 객체를 짓고 앞의 것을 지우며, 버리기 설정은 남는다.
+	//==============================================================================
+	#[test]
+	fn rebuild_with_sample_count_keeps_size_and_options() {
+		let gl = fake_gl::create_context();
+		let options = RenderTargetOptions {
+			use_float_color: true,
+			depth_bits: 24,
+			..Default::default()
+		};
+		let mut render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).expect("render target");
+		render_target.set_multisample_discarded_after_resolve(true);
+		let first_serial = render_target.get_resource_serial();
+		assert_eq!(read_live_counts(), [1, 1, 1]);
+		render_target.rebuild_with_sample_count(GlContext::from_context(&gl), 64, 32, 4).expect("rebuild");
+		assert_eq!((render_target.get_width(), render_target.get_height(), render_target.get_sample_count(), render_target.get_depth_bits()), (64, 32, 4, 24));
+		assert!(render_target.get_use_float_color() && render_target.is_multisample_discarded_after_resolve());
+		assert_ne!(render_target.get_resource_serial(), first_serial);
+		// 해상도 판 (텍스처 하나, 프레임버퍼 하나) + 멀티샘플 (프레임버퍼 하나, 색과 깊이 렌더버퍼 둘)
+		assert_eq!(read_live_counts(), [1, 2, 2]);
+		render_target.rebuild_with_sample_count(GlContext::from_context(&gl), 64, 32, 0).expect("rebuild without multisample");
+		assert_eq!(render_target.get_sample_count(), 0);
+		assert_eq!(read_live_counts(), [1, 1, 1]);
+		render_target.destroy(GlContext::from_context(&gl));
+		assert_eq!(read_live_counts(), [0, 0, 0]);
 	}
 }

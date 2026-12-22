@@ -1,7 +1,7 @@
 //==============================================================================
 // 툰 3D 예제. (MeshBuilder 의 기본 도형, GLB 모형과 뼈대 움직임을 ToonRenderer 로 그린다)
 // - 바닥판 위에 상자, 둥근 상자, 구, 원뿔, 캡슐, 고리, 팔면체를 짓고 셀 셰이딩과 바깥선으로 그린다.
-// - vanilla.js 예제의 mannequin_female.glb(Quaternius CC0)를 read_glb_arrays 로 읽어 첫 움직임을 write_skin_pose 로 돌린다. (텍스처는 쓰지 않고 재질 색만)
+// - examples/assets/ancientmountain 의 mannequin_female.glb(Quaternius CC0)를 read_glb_arrays 로 읽어 첫 움직임을 write_skin_pose 로 돌린다. (텍스처는 쓰지 않고 재질 색만)
 // - 둘레에 작은 바위 2 천 개를 GPU 인스턴싱 한 번으로 그리고, 화면 밖 바위는 거른다. (그린 수와 거른 수를 표준 출력에)
 // - 엔진 ShadowMap 으로 그림자를 드리우고 받는다. HDR 실수 렌더 타겟에 그려 빛나는 공에 블룸을 걸고 톤매핑한다. (ToonPostProcess)
 //   그림자 패스는 HDR 타겟을 건 뒤에 한다. end_shadow_pass 가 앞의 프레임버퍼(HDR 타겟)와 뷰포트로 돌린다. (데스크탑과 웹 같음)
@@ -16,7 +16,7 @@ use vanilla::{
 	TOON_MAXIMUM_JOINTS,
 };
 
-const EXAMPLE_ASSET_DIRECTORY: &str = "../vanilla.js/examples/ancientmountain/assets";
+const EXAMPLE_ASSET_DIRECTORY: &str = "examples/assets/ancientmountain";
 
 //==============================================================================
 // 놓을 모형 하나.

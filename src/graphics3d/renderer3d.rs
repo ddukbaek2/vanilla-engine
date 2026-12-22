@@ -1,0 +1,3889 @@
+//==============================================================================
+//! 3D 렌더러 바탕. (vanilla.js graphics3d/renderer3d.js 의 Renderer3D, 재질 종류와 상관없이 모든 3D 렌더러가 같이 쓰는 프레임 체계)
+//! - 프레임 시작과 끝: 보기와 투영, 절두체, 이번 프레임의 카메라(눈의 자리, 보는 방향, 거울), 보기 돌림과 카메라 기울임을 정하고,
+//!   앞의 GL 상태를 적어 두었다가 끝에서 돌린다. (깊이를 비우는 것은 부르는 쪽이 정한다)
+//! - 화면 사각형: 뷰포트 안의 사각형에만 그린다. (투영을 사각형으로 옮기고 가위를 켠다, 노드 안에 그리는 3D 뷰)
+//! - 카메라 상대: 켜면 렌더 원점(눈의 자리)을 뺀 값으로 GPU 에 올린다. (언리얼 5 의 큰 세계 좌표, 유니티 HDRP 의 카메라 상대 렌더링과 같은 꼴)
+//! - 그림자 깊이 패스: ShadowMap 과 ShadowAtlas 의 칸마다 빛의 보기와 투영으로 같은 프레임 체계를 돈다.
+//! - 프레임 블록: 패스마다 값을 한 번 써서 유니폼 블록 고리의 칸에 올린다. (값이 같은 칸은 다시 쓴다) 바탕은 보기와 투영, 카메라, 보기 돌림, 카메라 기울임을 쓰고,
+//!   셰이딩 모형의 렌더러가 나머지 칸(그림자, 모서리 어둠, 바깥선 같은)을 더 쓴다.
+//! - 프레임 통계: 그린 수, 거른 수, 드로우콜을 프레임마다 센다.
+//! - 메시 짓기: 꼭짓점 꼴 하나(MeshBuilder::read_arrays), 바깥선 껍데기, 모프 타깃 텍스처, 모형마다 한 인스턴스 버퍼를 올리고 지운다.
+//! - 인스턴싱: 인스턴스 꼴(InstanceLayout3D)과 영구 인스턴스 버퍼를 짓고 고치고 지운다. 모형과 인스턴스 버퍼를 묶은 버텍스 어레이를 처음 그릴 때 짓는다.
+//! - 뼈대: 뼈 행렬을 유니폼 블록(JointBlock)으로 올린다. (셰이딩 모형의 렌더러가 그릴 때 부른다)
+//! - 텍스처 짓기: 색 공간(생성 때 정함)으로 형식을 가르고, 밉맵 텍스처의 품질(이방성, 해상도 한계)을 걸고 품질이 바뀌면 프레임 입구에서 다시 건다.
+//! - 원본과 다른 점: 원본은 ToonRenderer 가 Renderer3D 를 상속하고, 바탕이 부르는 beginFrame, forgetAllUniformValues, writeFrameBlockValues 를 덮어쓴다.
+//!   러스트는 ToonRenderer 가 Renderer3D 를 품고 Deref 로 바탕 함수를 그대로 내보인다. 툰 일을 더해야 하는 함수(begin_frame 들, end_frame, apply_frame_state,
+//!   그림자 패스의 시작과 끝)는 ToonRenderer 가 같은 이름으로 다시 두어 툰 일을 하고 바탕을 부른다. GL 컨텍스트는 쥐지 않고 함수마다 받는다. (다른 러스트 렌더러와 같다)
+//!   원본은 프레임 통계와 카메라를 객체로 주고, 러스트는 FrameStatistics3D 와 FrameCamera3D 로 준다. (ToonFrameStatistics, ToonFrameCamera 는 그 다른 이름) 재질과 그리기 길은 아직 셰이딩 모형의 렌더러가 쥔다.
+//!   메시, 인스턴스 버퍼, 텍스처의 타입은 ToonMesh, ToonInstanceBuffer, ToonTextureOptions 같은 이름 그대로 여기로 옮겼다. (toon::toonrenderer 에서도 같은 것을 내보인다)
+//==============================================================================
+use std::cell::RefCell;
+use crate::base::matrix4::Matrix4;
+use crate::base::rect::Rect;
+use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::graphics3d::camera3d::Camera3D;
+use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
+use crate::graphics3d::GlFramebuffer;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use crate::core::gluniform::GlUniformF64;
+use crate::core::shaderprogram::ShaderProgram;
+use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::materialbase::MaterialBase;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::core::colorspace::{read_engine_color_space, ColorSpace};
+use crate::graphics3d::jointblock::JointBlockBuffer;
+use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
+use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
+use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
+use crate::graphics3d::toon::toonmaterial::ToonBufferUsage;
+
+/// 프레임 블록의 바인딩 자리. (모든 3D 프로그램이 같은 블록 하나를 읽는다, 지금 블록 꼴은 툰 셰이더의 ToonFrame, std140)
+pub(crate) const FRAME_BLOCK_BINDING: u32 = 2;
+/// 프레임 블록의 float 수.
+pub(crate) const FRAME_BLOCK_FLOAT_COUNT: usize = 176;
+/// 프레임 블록 장(유니폼 버퍼 하나)마다 칸 수. (하나면 장을 통째 bind_buffer_base 로 묶어 멈춘 장면의 GL 호출이 값마다 버퍼를 짓던 꼴과 같다, 여럿이면 칸을 bind_buffer_range 로 고른다)
+const FRAME_RING_SLOT_COUNT: usize = 1;
+/// 장을 다시 쓰기 전에 아무 칸도 안 쓰고 지나야 할 begin_frame 수. (GPU 가 아직 읽는 장을 고치지 않는다, 그림자와 선의 판까지 화면 한 장에 begin_frame 이 둘셋이라 화면 세 장 남짓)
+const FRAME_RING_LATENCY: u64 = 8;
+/// UNIFORM_BUFFER_OFFSET_ALIGNMENT 의 쓸 수 있는 가장 큰 값. (칸 사이 걸음, 칸이 여럿일 때만 쓴다)
+const FRAME_RING_ALIGNMENT: usize = 256;
+
+/// 어트리뷰트 자리. (모든 3D 프로그램이 같은 자리를 쓴다, 인스턴스 꼴의 사용자 어트리뷰트는 13 부터, 옛 이름 TOON_ATTRIBUTE_LOCATIONS 는 같은 값)
+///
+/// # 예제
+/// 모형 행렬 첫 열과 UV 의 자리 읽기
+/// ```rust
+/// use vanilla::{ATTRIBUTE_LOCATIONS_3D, TOON_ATTRIBUTE_LOCATIONS};
+///
+/// let read_location = |name: &str| ATTRIBUTE_LOCATIONS_3D.iter().find(|(attribute_name, _)| *attribute_name == name).map(|(_, location)| *location);
+/// assert_eq!(read_location("instanceMatrix0"), Some(7));
+/// assert_eq!(read_location("vertexUv"), Some(12));
+/// assert_eq!(ATTRIBUTE_LOCATIONS_3D, TOON_ATTRIBUTE_LOCATIONS);
+/// ```
+pub const ATTRIBUTE_LOCATIONS_3D: [(&str, u32); 13] = [
+	("vertexPosition", 0),
+	("vertexNormal", 1),
+	("vertexColor", 2),
+	("vertexMaterial", 3),
+	("vertexDetail", 4),
+	("vertexJoints", 5),
+	("vertexWeights", 6),
+	("instanceMatrix0", 7),
+	("instanceMatrix1", 8),
+	("instanceMatrix2", 9),
+	("instanceMatrix3", 10),
+	("instanceTint", 11),
+	("vertexUv", 12),
+];
+/// 자주 쓰는 어트리뷰트 자리. (모형 행렬 첫 열, 곱하는 색, UV)
+pub(crate) const INSTANCE_MATRIX_LOCATION: u32 = 7;
+pub(crate) const INSTANCE_TINT_LOCATION: u32 = 11;
+pub(crate) const UV_LOCATION: u32 = 12;
+/// 인스턴스 꼴 없이 그릴 때의 인스턴스 버퍼 float 수. (모형 행렬 16 + 곱하는 색 4, 옛 이름 TOON_INSTANCE_FLOAT_COUNT 와 같은 값)
+const DEFAULT_INSTANCE_FLOAT_COUNT: usize = 20;
+/// 텍스처를 올릴 때 고르는 유닛. (그리기가 묶는 유닛을 건드리지 않게, 셰이딩 모형의 기본색 유닛과 같은 4)
+const TEXTURE_UPLOAD_UNIT: u32 = 4;
+/// 모프 타깃 텍스처 유닛. (정점 셰이더가 읽는 샘플러 하나, 조각 셰이더 유닛 0 ~ 21 뒤, WebGL2 가 보장하는 합친 유닛 32 안, 모프를 쓰는 그리기만 묶는다)
+pub(crate) const MORPH_TEXTURE_UNIT: u32 = 22;
+/// 모형마다 다른 번호를 주는 셈. (인스턴스 버퍼가 모형마다 지은 버텍스 어레이를 가린다)
+static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 인스턴스 꼴에 넣을 수 있는 사용자 어트리뷰트 수의 상한. (어트리뷰트 자리 13, 14, 15)
+pub const TOON_MAXIMUM_INSTANCE_ATTRIBUTES: usize = 3;
+
+/// 사용자 인스턴스 어트리뷰트의 첫 자리.
+pub const TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION: u32 = 13;
+
+/// 인스턴스 꼴에서 엔진이 모형 행렬로 읽는 이름. (수 16)
+pub const TOON_INSTANCE_MATRIX_NAME: &str = "instanceMatrix";
+
+/// 인스턴스 꼴에서 엔진이 곱하는 색으로 읽는 이름. (수 4)
+pub const TOON_INSTANCE_TINT_NAME: &str = "instanceTint";
+
+/// 인스턴스 꼴에서 화면 공간 바깥선이 인스턴스마다의 선 번호로 읽는 이름. (수 1, 1 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID)
+pub const TOON_INSTANCE_LINE_ID_NAME: &str = "instanceLineId";
+
+/// 선 번호 어트리뷰트의 자리. (사용자 어트리뷰트의 마지막 자리, 선의 판 셰이더가 이 자리에서 읽는다)
+pub const TOON_INSTANCE_LINE_ID_LOCATION: u32 = TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + TOON_MAXIMUM_INSTANCE_ATTRIBUTES as u32 - 1;
+
+/// 인스턴스 꼴마다 다른 번호를 주는 셈. (렌더러의 프로그램 캐시 열쇠, 0 은 기본, 머티리얼 번호는 MaterialBase 가 준다)
+static NEXT_INSTANCE_LAYOUT_ID: AtomicU32 = AtomicU32::new(1);
+
+//==============================================================================
+/// 그린 수와 거른 수. (한 프레임, begin_frame 이 비운다)
+///
+/// # 예제
+/// 한 프레임을 그린 뒤 드로우콜과 거른 수 찍기
+/// ```rust,no_run
+/// use vanilla::{FrameStatistics3D, ToonRenderer};
+///
+/// fn print_statistics(renderer: &ToonRenderer) {
+/// 	let statistics: FrameStatistics3D = renderer.get_frame_statistics();
+/// 	println!("draw calls {}, drawn {}, culled {}", statistics.draw_call_count, statistics.drawn_object_count, statistics.culled_object_count);
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStatistics3D {
+	/// 드로우콜 수.
+	pub draw_call_count: u32,
+	/// 그린 모형 수. (인스턴스는 하나씩 센다)
+	pub drawn_object_count: u32,
+	/// 화면 밖이라 거른 모형 수. (인스턴스는 하나씩 센다)
+	pub culled_object_count: u32,
+	/// 몸 그리기마다 물체별 빛 목록이 걸러 건너뛴 점광 수의 합. (원본 culledPointLightCount)
+	pub culled_point_light_count: u32,
+	/// 머티리얼 샘플러가 많아 모서리 어둠 없이 그린 몸 그리기 수. (원본 ambientOcclusionSkippedDrawCount)
+	pub ambient_occlusion_skipped_draw_count: u32,
+}
+
+//==============================================================================
+/// 보기와 투영에서 읽은 카메라. (position 은 원근이면 [x, y, z, 1], 직교면 [0, 0, 0, 0], forward 는 보는 방향, is_mirrored 는 보기 행렬이 거울에 비쳤는지)
+///
+/// # 예제
+/// 보기와 투영 행렬에서 눈의 자리와 보는 방향 읽기
+/// ```rust
+/// use vanilla::{read_frame_camera, Matrix4, Vector3};
+///
+/// let mut view_projection_matrix = Matrix4::create_perspective(0.8, 16.0 / 9.0, 0.1, 100.0);
+/// view_projection_matrix.multiply(&Matrix4::create_look_at(Vector3::create(0.0, 2.0, 5.0), Vector3::create(0.0, 2.0, 0.0), Vector3::create(0.0, 1.0, 0.0)));
+/// let frame_camera = read_frame_camera(&view_projection_matrix);
+/// assert_eq!(frame_camera.position[3], 1.0);
+/// assert!((frame_camera.position[2] - 5.0).abs() < 0.001);
+/// assert!(frame_camera.forward[2] < -0.999);
+/// assert!(!frame_camera.is_mirrored);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameCamera3D {
+	/// 눈의 자리. ([x, y, z, 1] 원근, [0, 0, 0, 0] 직교)
+	pub position: [f64; 4],
+	/// 보는 방향. ([x, y, z], 단위)
+	pub forward: [f64; 3],
+	/// 보기 행렬이 거울에 비쳤는지.
+	pub is_mirrored: bool,
+}
+
+//==============================================================================
+/// begin_frame 앞의 그리기 상태.
+//==============================================================================
+struct SavedState {
+	is_blend_enabled: bool,
+	is_depth_test_enabled: bool,
+	is_cull_face_enabled: bool,
+	depth_mask: bool,
+	blend_source_rgb: i32,
+	blend_destination_rgb: i32,
+	blend_source_alpha: i32,
+	blend_destination_alpha: i32,
+	program: Option<GlProgram>,
+	vertex_array: Option<GlVertexArray>,
+	viewport: [i32; 4],
+	framebuffer: Option<GlFramebuffer>,
+	/// 고른 텍스처 유닛.
+	active_texture: i32,
+	/// 유닛 0 에 묶인 텍스처. (엔진 2D 가 기억하는 유닛)
+	first_unit_texture: Option<GlTexture>,
+}
+
+//==============================================================================
+/// 유니폼 블록 값의 해시. (원본 readBlockHash, FNV-1a, float 의 비트로, 프레임 블록과 재질 블록이 같이 쓴다)
+//==============================================================================
+pub(crate) fn read_block_hash(bits: &[u32]) -> u32 {
+	let mut hash: u32 = 2166136261;
+	for bit in bits {
+		hash = (hash ^ bit).wrapping_mul(16777619);
+	}
+	hash
+}
+
+//==============================================================================
+/// 모형 행렬을 월드에서 옮긴 행렬. (옮김 x 모형 행렬, f64 로 셈한 뒤 f32 칸에 담는다, 원본 writeShiftedModelElements)
+/// - 아핀 행렬이면 이동 칸만 바뀐다. (아래 줄 w 를 곱해 더하므로 다른 칸은 0 을 더한 그대로)
+///
+/// # 인자
+/// - `model_matrix`: 모형 행렬.
+/// - `shift`: 월드 옮김. [x, y, z]
+///
+/// # 돌려줌
+/// 옮긴 행렬.
+//==============================================================================
+pub(crate) fn create_shifted_matrix(model_matrix: &Matrix4, shift: [f64; 3]) -> Matrix4 {
+	let mut shifted_matrix = *model_matrix;
+	let elements = &mut shifted_matrix.elements;
+	for column in 0..4 {
+		let offset = column * 4;
+		let w = elements[offset + 3] as f64;
+		elements[offset] = (elements[offset] as f64 + shift[0] * w) as f32;
+		elements[offset + 1] = (elements[offset + 1] as f64 + shift[1] * w) as f32;
+		elements[offset + 2] = (elements[offset + 2] as f64 + shift[2] * w) as f32;
+	}
+	shifted_matrix
+}
+
+//==============================================================================
+/// 보기 행렬의 카메라 상대 꼴 읽기. (눈을 원점에 둔 보기와 눈의 자리, 원 행렬 길, 원본 readRelativeView)
+/// - 눈은 보기 행렬의 이동과 돌림으로 셈한다. (Camera3D::set_matrices 와 같은 셈, f32 행렬이라 이동 칸의 걸음만큼 정밀하다)
+///   상대 보기는 받은 행렬의 이동 칸을 0 으로 둔 것이다.
+///
+/// # 인자
+/// - `view_matrix`: 보기 행렬. (월드 → 카메라 강체 변환)
+///
+/// # 돌려줌
+/// (눈을 원점에 둔 보기, 눈의 자리 [x, y, z])
+//==============================================================================
+pub(crate) fn read_relative_view(view_matrix: &Matrix4) -> (Matrix4, [f64; 3]) {
+	let view_elements = view_matrix.read_elements();
+	let translation_x = view_elements[12];
+	let translation_y = view_elements[13];
+	let translation_z = view_elements[14];
+	let eye_x = -(view_elements[0] * translation_x + view_elements[1] * translation_y + view_elements[2] * translation_z);
+	let eye_y = -(view_elements[4] * translation_x + view_elements[5] * translation_y + view_elements[6] * translation_z);
+	let eye_z = -(view_elements[8] * translation_x + view_elements[9] * translation_y + view_elements[10] * translation_z);
+	let mut relative_view_matrix = *view_matrix;
+	relative_view_matrix.elements[12] = 0.0;
+	relative_view_matrix.elements[13] = 0.0;
+	relative_view_matrix.elements[14] = 0.0;
+	(relative_view_matrix, [eye_x, eye_y, eye_z])
+}
+
+//==============================================================================
+/// 프레임 블록 장 하나. (원본 createFrameRing 의 pages 칸, 유니폼 버퍼 하나)
+//==============================================================================
+struct FramePage {
+	buffer: GlBuffer,
+	/// 칸마다 쓴 값의 비트. (칸마다 FRAME_BLOCK_FLOAT_COUNT)
+	bits: Vec<u32>,
+	hashes: Vec<u32>,
+	count: usize,
+	use_frame: u64,
+	write_frame: u64,
+}
+
+//==============================================================================
+/// 프레임 블록 고리. (원본 createFrameRing 의 결과와 #frameBlock, #frameBlockOffset, #frameBlockSerial)
+//==============================================================================
+struct FrameRing {
+	values: [f32; FRAME_BLOCK_FLOAT_COUNT],
+	stride: usize,
+	pages: Vec<FramePage>,
+	write_page: Option<usize>,
+	bound_buffer: Option<GlBuffer>,
+	bound_offset: i64,
+	/// 지금 frame_serial 의 프레임 블록이 든 장의 번호와 그 안의 칸 자리. (바이트)
+	block_page: Option<usize>,
+	block_offset: usize,
+	/// block_page 를 고른 frame_serial. (같으면 다시 고르지 않는다)
+	block_serial: u64,
+}
+
+impl FrameRing {
+	//==============================================================================
+	/// 새로 만든다.
+	//==============================================================================
+	fn new() -> FrameRing {
+		let stride = (FRAME_BLOCK_FLOAT_COUNT * 4).div_ceil(FRAME_RING_ALIGNMENT) * FRAME_RING_ALIGNMENT;
+		FrameRing { values: [0.0; FRAME_BLOCK_FLOAT_COUNT], stride, pages: Vec::new(), write_page: None, bound_buffer: None, bound_offset: -1, block_page: None, block_offset: 0, block_serial: 0 }
+	}
+}
+
+//==============================================================================
+/// f64, u32 배열을 바이트로 본다. (GL 버퍼 업로드용)
+//==============================================================================
+pub(crate) fn float_slice_to_bytes(values: &[f32]) -> &[u8] {
+	unsafe {
+		std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+	}
+}
+
+//==============================================================================
+/// 보기와 투영 행렬에서 절두체의 면 여섯. (ax + by + cz + d >= 0 이 안쪽, 정규화)
+///
+/// # 인자
+/// - `matrix`: 보기와 투영 행렬. (투영 x 보기)
+///
+/// # 돌려줌
+/// 면 여섯의 [a, b, c, d]. (왼쪽, 오른쪽, 아래, 위, 가까운 면, 먼 면)
+//==============================================================================
+pub fn extract_frustum_planes(matrix: &Matrix4) -> [[f64; 4]; 6] {
+	let elements = matrix.read_elements();
+	let row = |row_index: usize| [elements[row_index], elements[4 + row_index], elements[8 + row_index], elements[12 + row_index]];
+	let row0 = row(0);
+	let row1 = row(1);
+	let row2 = row(2);
+	let row3 = row(3);
+	let combine = |first: [f64; 4], second: [f64; 4], sign: f64| [first[0] + second[0] * sign, first[1] + second[1] * sign, first[2] + second[2] * sign, first[3] + second[3] * sign];
+	let mut planes = [combine(row3, row0, 1.0), combine(row3, row0, -1.0), combine(row3, row1, 1.0), combine(row3, row1, -1.0), combine(row3, row2, 1.0), combine(row3, row2, -1.0)];
+	for plane in planes.iter_mut() {
+		let length = (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
+		if length > 0.0 {
+			for value in plane.iter_mut() {
+				*value /= length;
+			}
+		}
+	}
+	planes
+}
+
+//==============================================================================
+/// 세 벡터를 행으로 둔 3x3 의 행렬식.
+//==============================================================================
+fn read_determinant(first: [f64; 3], second: [f64; 3], third: [f64; 3]) -> f64 {
+	first[0] * (second[1] * third[2] - second[2] * third[1]) - first[1] * (second[0] * third[2] - second[2] * third[0]) + first[2] * (second[0] * third[1] - second[1] * third[0])
+}
+
+//==============================================================================
+/// 모형 행렬 왼쪽 위 3x3 의 행렬식. (음수면 거울에 비친 행렬, 감기가 뒤집힌다)
+///
+/// # 인자
+/// - `matrix`: 모형 행렬.
+///
+/// # 돌려줌
+/// 왼쪽 위 3x3 의 행렬식. (음수면 거울에 비친 행렬)
+//==============================================================================
+pub fn read_matrix_determinant(matrix: &Matrix4) -> f64 {
+	let elements = matrix.read_elements();
+	read_determinant([(elements[0]), (elements[1]), (elements[2])], [(elements[4]), (elements[5]), (elements[6])], [(elements[8]), (elements[9]), (elements[10])])
+}
+
+//==============================================================================
+/// 보기와 투영 행렬에서 카메라 읽기. (원근이면 눈의 자리, 직교면 보는 방향, 행렬이 거울에 비친 것인지)
+/// - 원근: 클립 x, y, w 가 모두 0 이 되는 점이 눈이다. (행 0, 1, 3 의 연립 방정식)
+/// - 직교: 행 3 의 xyz 가 0 이라 눈이 무한히 멀다. 보는 방향은 행 0, 1 의 외적을 깊이가 느는 쪽으로 둔다.
+/// - 보통의 투영(가까운 면 < 먼 면)은 왼쪽 위 3x3 의 행렬식이 음수다. 양수면 보기 행렬이 거울에 비친 것이다.
+///
+/// # 인자
+/// - `matrix`: 보기와 투영 행렬.
+///
+/// # 돌려줌
+/// 읽은 카메라. (position [x, y, z, w(1 원근, 0 직교)], forward [x, y, z], is_mirrored)
+//==============================================================================
+pub fn read_frame_camera(matrix: &Matrix4) -> FrameCamera3D {
+	let elements = matrix.read_elements();
+	let row = |row_index: usize| [elements[row_index], elements[4 + row_index], elements[8 + row_index], elements[12 + row_index]];
+	let row0 = row(0);
+	let row1 = row(1);
+	let row2 = row(2);
+	let row3 = row(3);
+	let xyz = |value: [f64; 4]| [value[0], value[1], value[2]];
+	let is_mirrored = read_determinant(xyz(row0), xyz(row1), xyz(row2)) > 0.0;
+	let mut forward = [row0[1] * row1[2] - row0[2] * row1[1], row0[2] * row1[0] - row0[0] * row1[2], row0[0] * row1[1] - row0[1] * row1[0]];
+	let forward_length = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt();
+	if forward_length > 0.0 {
+		forward = [forward[0] / forward_length, forward[1] / forward_length, forward[2] / forward_length];
+	}
+	if forward[0] * row2[0] + forward[1] * row2[1] + forward[2] * row2[2] < 0.0 {
+		forward = [-forward[0], -forward[1], -forward[2]];
+	}
+	let determinant = read_determinant(xyz(row0), xyz(row1), xyz(row3));
+	if determinant.abs() < 1e-12 {
+		return FrameCamera3D { position: [0.0; 4], forward, is_mirrored };
+	}
+	let constant = [-row0[3], -row1[3], -row3[3]];
+	let position_x = read_determinant([(constant[0]), (row0[1]), (row0[2])], [(constant[1]), (row1[1]), (row1[2])], [(constant[2]), (row3[1]), (row3[2])]) / determinant;
+	let position_y = read_determinant([(row0[0]), (constant[0]), (row0[2])], [(row1[0]), (constant[1]), (row1[2])], [(row3[0]), (constant[2]), (row3[2])]) / determinant;
+	let position_z = read_determinant([(row0[0]), (row0[1]), (constant[0])], [(row1[0]), (row1[1]), (constant[1])], [(row3[0]), (row3[1]), (constant[2])]) / determinant;
+	FrameCamera3D { position: [position_x, position_y, position_z, 1.0], forward, is_mirrored }
+}
+
+//==============================================================================
+/// 보기와 투영 행렬에서 보기 돌림 3x3 읽기. (열 차례, 행이 오른쪽, 위, 뒤, 매트캡의 보기 공간 노멀을 셀 때)
+/// - 오른쪽은 행 0 의 xyz 에서 보는 방향 몫을 뺀 것이다. (대칭 원근과 직교, 화면 사각형으로 옮긴 투영 모두)
+///
+/// # 인자
+/// - `view_projection_matrix`: 보기와 투영 행렬.
+/// - `forward`: 보는 방향. (read_frame_camera 의 forward)
+///
+/// # 돌려줌
+/// mat3 의 수 9. (열 차례)
+//==============================================================================
+pub fn read_view_rotation(view_projection_matrix: &Matrix4, forward: [f64; 3]) -> [f64; 9] {
+	let elements = view_projection_matrix.read_elements();
+	let row_x = [elements[0], elements[4], elements[8]];
+	let along = row_x[0] * forward[0] + row_x[1] * forward[1] + row_x[2] * forward[2];
+	let mut right = [row_x[0] - forward[0] * along, row_x[1] - forward[1] * along, row_x[2] - forward[2] * along];
+	let right_length = crate::base::trigonometry::hypot_list(&right);
+	right = if right_length > 0.000001 { [right[0] / right_length, right[1] / right_length, right[2] / right_length] } else { [1.0, 0.0, 0.0] };
+	let up = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2], right[0] * forward[1] - right[1] * forward[0]];
+	[right[0], up[0], -forward[0], right[1], up[1], -forward[1], right[2], up[2], -forward[2]]
+}
+
+//==============================================================================
+/// 카메라 기울임을 되돌리는 각 읽기. (유니티 툰 셰이더의 천사 고리 Camera Rolling Stabilizer 와 같은 셈, 원본 readCameraRoll)
+/// - 카메라 오른쪽(보기 돌림의 행 0)과 수평 오른쪽 축이 이루는 각 roll, 오른쪽의 y 가 음수면 쪽 dir 이 -1, 돌려주는 각은 -(dir x roll) 이다.
+/// - 유니티는 왼손 좌표라 수평 오른쪽 축이 cross(뒤, 위) 이고, 엔진은 오른손 좌표라 같은 쪽이 cross(앞, 위) 다. 거울에 비친 프레임이면 축을 뒤집는다. (유니티 툰 셰이더의 mirrorFlag)
+/// - 바로 위나 아래를 보면 수평 축이 없어 0 이다.
+///
+/// # 인자
+/// - `view_rotation`: mat3 의 수 9. (read_view_rotation 의 결과, 열 차례)
+/// - `is_mirrored`: 보기 행렬이 거울에 비쳤는지. (read_frame_camera 의 is_mirrored)
+///
+/// # 돌려줌
+/// 천사 고리 UV 를 (0.5, 0.5) 둘레로 돌릴 각. (라디안)
+//==============================================================================
+pub fn read_camera_roll(view_rotation: &[f32; 9], is_mirrored: bool) -> f64 {
+	let right = [view_rotation[0], view_rotation[3], view_rotation[6]];
+	let forward = [-view_rotation[2], -view_rotation[5], -view_rotation[8]];
+	let axis_sign = if is_mirrored { -1.0 } else { 1.0 };
+	let right_axis = [-forward[2] * axis_sign, 0.0, forward[0] * axis_sign];
+	let axis_length = (right_axis[0] * right_axis[0] + right_axis[1] * right_axis[1] + right_axis[2] * right_axis[2]).sqrt();
+	let right_length = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt();
+	if axis_length < 0.000001 || right_length < 0.000001 {
+		return 0.0;
+	}
+	let cosine = (right_axis[0] * right[0] + right_axis[1] * right[1] + right_axis[2] * right[2]) / (axis_length * right_length);
+	let roll = cosine.clamp(-1.0, 1.0).acos();
+	let direction = if right[1] < 0.0 { -1.0 } else { 1.0 };
+	(-(direction * roll)) as f64
+}
+
+//==============================================================================
+/// 3D 렌더러 바탕. (머리말)
+///
+/// # 예제
+/// 오른쪽 위 사각형에만 그리는 프레임 열고 닫기
+/// ```rust,no_run
+/// use vanilla::{Matrix4, Renderer3D, Vector3};
+///
+/// fn open_frame(gl: &vanilla::GlContext) {
+/// 	let mut renderer = Renderer3D::new();
+/// 	renderer.set_screen_rect(200.0, 16.0, 104.0, 78.0);
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 104.0 / 78.0, 0.1, 20.0));
+/// 	let is_shadow_pass = renderer.is_shadow_pass();
+/// 	renderer.end_frame(gl);
+/// 	renderer.clear_screen_rect();
+/// 	assert!(!is_shadow_pass);
+/// 	assert_eq!(renderer.get_frame_statistics().draw_call_count, 0);
+/// 	renderer.destroy(gl);
+/// }
+/// ```
+//==============================================================================
+pub struct Renderer3D {
+	/// 이번 패스의 보기와 투영. (화면 사각형을 걸면 그 사각형으로 옮긴 것)
+	pub(crate) view_projection_matrix: Matrix4,
+	/// 절두체의 면 여섯.
+	pub(crate) frustum_planes: [[f64; 4]; 6],
+	/// 눈의 자리. ([x, y, z, 1] 원근, [0, 0, 0, 0] 직교)
+	pub(crate) camera_position: [f64; 4],
+	/// 보는 방향.
+	pub(crate) camera_forward: [f64; 3],
+	/// 보기 행렬이 거울에 비쳤는지.
+	pub(crate) is_frame_mirrored: bool,
+	/// 그림자 깊이 패스 중인지.
+	pub(crate) is_shadow_pass: bool,
+	/// 프레임 값이 바뀔 때마다 오르는 번호. (프레임 블록을 다시 쓸지 가른다)
+	pub(crate) frame_serial: u64,
+	/// begin_frame 마다 오르는 번호. (프레임 블록 장을 다시 쓸 수 있는지 가른다)
+	pub(crate) frame_number: u64,
+	/// 프레임 블록 고리. (장의 칸마다 한 패스의 값, GPU 가 읽는 장은 고치지 않는다)
+	frame_ring: RefCell<FrameRing>,
+	/// 앞의 그리기 상태. (끝이 돌린다)
+	saved_state: Option<SavedState>,
+	/// 한 프레임의 그린 수와 거른 수와 드로우콜.
+	pub(crate) frame_statistics: FrameStatistics3D,
+	/// 그릴 화면 사각형. (뷰포트 픽셀, 왼쪽 위 원점, None 이면 뷰포트 전체)
+	screen_rect: Option<Rect>,
+	/// begin_frame 이 가위를 켰는지.
+	is_scissor_applied: bool,
+	/// 이번 프레임의 보기 돌림 3x3. (열 차례, 매트캡의 보기 공간 노멀)
+	pub(crate) view_rotation: [f32; 9],
+	/// 이번 프레임의 카메라 기울임을 되돌리는 각. (라디안, 천사 고리)
+	pub(crate) camera_roll: f64,
+	/// 셰이더 시간 애니메이션이 읽는 프레임 시각. (초, 원본 #frameTime, set_frame_time, 프레임 블록의 frameTime)
+	frame_time: f64,
+	/// 카메라 상대 렌더링을 켰는지. (원본 #isCameraRelativeRendering, set_camera_relative_rendering)
+	pub(crate) is_camera_relative_rendering: bool,
+	/// 지금 패스가 렌더 원점을 뺀 값으로 그리는지. (원본 #isRelativePass)
+	pub(crate) is_relative_pass: bool,
+	/// 지금 패스의 렌더 원점. (f64, 카메라 상대가 아니면 원점)
+	pub(crate) render_origin: [f64; 3],
+	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 프로그램의 정의와 색 텍스처 형식을 가른다)
+	pub(crate) color_space: ColorSpace,
+	/// create_texture, create_texture_async 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다, 비동기 퓨처가 같이 쥔다)
+	pub(crate) texture_quality_tracker: Rc<TextureQualityTracker>,
+	/// 뼈 행렬 유니폼 블록의 버퍼. (뼈 행렬 96 개는 기본 블록 정점 유니폼 한도를 넘어 블록으로 올린다, 셰이딩 모형의 렌더러가 생성 때 짓는다)
+	pub(crate) joint_block_buffer: Option<JointBlockBuffer>,
+	/// 재질 블록 갈래. (원본 #materialBlocks, 값이 같은 재질 블록은 하나, 셰이딩 모형이 재질 값을 쓴다, read_material_block_index)
+	pub(crate) material_blocks: RefCell<BlockCache>,
+	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
+	pub(crate) point_light_cull: PointLightCullCache,
+}
+
+impl Default for Renderer3D {
+	//==============================================================================
+	/// 기본값. (Renderer3D::new 와 같다)
+	//==============================================================================
+	fn default() -> Renderer3D {
+		Renderer3D::new()
+	}
+}
+
+impl Renderer3D {
+	//==============================================================================
+	/// 생성. (원본 new Renderer3D(gl), 러스트는 GL 컨텍스트를 함수마다 받는다)
+	///
+	/// # 돌려줌
+	/// 새 렌더러 바탕.
+	//==============================================================================
+	pub fn new() -> Renderer3D {
+		Renderer3D {
+			view_projection_matrix: Matrix4::default(),
+			frustum_planes: [[0.0, 0.0, 0.0, 1.0]; 6],
+			camera_position: [0.0; 4],
+			camera_forward: [0.0, 0.0, -1.0],
+			is_frame_mirrored: false,
+			is_shadow_pass: false,
+			frame_serial: 1,
+			frame_number: 0,
+			frame_ring: RefCell::new(FrameRing::new()),
+			saved_state: None,
+			frame_statistics: FrameStatistics3D::default(),
+			screen_rect: None,
+			is_scissor_applied: false,
+			view_rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+			camera_roll: 0.0,
+			frame_time: 0.0,
+			is_camera_relative_rendering: false,
+			is_relative_pass: false,
+			render_origin: [0.0; 3],
+			color_space: read_engine_color_space(),
+			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
+			joint_block_buffer: None,
+			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
+			point_light_cull: PointLightCullCache::new(),
+		}
+	}
+
+	//==============================================================================
+	/// 렌더러 지우기. (프레임 블록 버퍼와 뼈 행렬 블록 버퍼와 재질 블록 버퍼, 모형과 인스턴스 버퍼와 텍스처는 따로)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn destroy(&self, gl: &crate::GlContext) {
+		let mut frame_ring = self.frame_ring.borrow_mut();
+		for page in frame_ring.pages.drain(..) {
+			unsafe {
+				crate::core::glstatecache::delete_buffer(gl, page.buffer);
+			}
+		}
+		frame_ring.write_page = None;
+		frame_ring.bound_buffer = None;
+		frame_ring.block_page = None;
+		if let Some(joint_block_buffer) = &self.joint_block_buffer {
+			joint_block_buffer.destroy(gl);
+		}
+		clear_block_cache(gl, &mut self.material_blocks.borrow_mut());
+	}
+
+	//==============================================================================
+	/// 그리기 전의 상태 적어 두기.
+	//==============================================================================
+	pub(crate) fn save_state(&mut self, gl: &crate::GlContext) {
+		unsafe {
+			let mut viewport = [0i32; 4];
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
+			self.saved_state = Some(SavedState {
+				is_blend_enabled: crate::core::glstatecache::is_enabled(gl, glow::BLEND),
+				is_depth_test_enabled: crate::core::glstatecache::is_enabled(gl, glow::DEPTH_TEST),
+				is_cull_face_enabled: crate::core::glstatecache::is_enabled(gl, glow::CULL_FACE),
+				depth_mask: crate::core::glstatecache::get_parameter_bool(gl, glow::DEPTH_WRITEMASK),
+				blend_source_rgb: crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_RGB),
+				blend_destination_rgb: crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_RGB),
+				blend_source_alpha: crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_ALPHA),
+				blend_destination_alpha: crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_ALPHA),
+				program: crate::graphics3d::read_program_binding(gl),
+				vertex_array: crate::graphics3d::read_vertex_array_binding(gl),
+				viewport,
+				framebuffer: crate::graphics3d::read_framebuffer_binding(gl),
+				active_texture: crate::core::glstatecache::get_parameter_i32(gl, glow::ACTIVE_TEXTURE),
+				first_unit_texture: Renderer3D::read_first_unit_texture(gl),
+			});
+		}
+	}
+
+	//==============================================================================
+	/// 유닛 0 에 묶인 텍스처 읽기. (지금 고른 유닛은 그대로 둔다, 이미 유닛 0 이면 고르지 않는다)
+	//==============================================================================
+	fn read_first_unit_texture(gl: &crate::GlContext) -> Option<GlTexture> {
+		unsafe {
+			let active_texture = crate::core::glstatecache::get_parameter_i32(gl, glow::ACTIVE_TEXTURE);
+			if active_texture == glow::TEXTURE0 as i32 {
+				return crate::graphics3d::read_texture_binding(gl);
+			}
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			let texture = crate::graphics3d::read_texture_binding(gl);
+			crate::core::glstatecache::active_texture(gl, active_texture as u32);
+			texture
+		}
+	}
+
+	//==============================================================================
+	/// 적어 둔 상태로 돌리기.
+	//==============================================================================
+	fn restore_state(&mut self, gl: &crate::GlContext, is_framebuffer_restored: bool) {
+		self.forget_all_uniform_values();
+		unsafe {
+			crate::core::glstatecache::cull_face(gl, glow::BACK);
+			crate::core::glstatecache::front_face(gl, glow::CCW);
+			crate::core::glstatecache::color_mask(gl, true, true, true, true);
+			let saved_state = match self.saved_state.take() {
+				Some(saved_state) => {
+					saved_state
+				}
+				None => {
+					return;
+				}
+			};
+			if is_framebuffer_restored {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, saved_state.framebuffer);
+				crate::core::glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
+			}
+			crate::core::glstatecache::bind_vertex_array(gl, saved_state.vertex_array);
+			crate::core::glstatecache::use_program(gl, saved_state.program);
+			crate::core::glstatecache::depth_mask(gl, saved_state.depth_mask);
+			crate::core::glstatecache::blend_func_separate(gl, saved_state.blend_source_rgb as u32, saved_state.blend_destination_rgb as u32, saved_state.blend_source_alpha as u32, saved_state.blend_destination_alpha as u32);
+			for (capability, is_enabled) in [(glow::BLEND, saved_state.is_blend_enabled), (glow::DEPTH_TEST, saved_state.is_depth_test_enabled), (glow::CULL_FACE, saved_state.is_cull_face_enabled)] {
+				if is_enabled {
+					crate::core::glstatecache::enable(gl, capability);
+				}
+				else {
+					crate::core::glstatecache::disable(gl, capability);
+				}
+			}
+			// 유닛 0 의 묶음과 고른 유닛. (상태 캐시가 이미 그렇다고 기억하면 건너뛴다)
+			if !crate::core::glstatecache::is_texture_bound(gl, glow::TEXTURE0, glow::TEXTURE_2D, saved_state.first_unit_texture) {
+				Renderer3D::apply_active_texture(gl, glow::TEXTURE0);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, saved_state.first_unit_texture);
+			}
+			Renderer3D::apply_active_texture(gl, saved_state.active_texture as u32);
+		}
+	}
+
+	//==============================================================================
+	/// 프레임의 그리기 상태 걸기. (섞기 끔, 깊이 시험 LEQUAL 과 쓰기, 뒷면 가리기, 앞면 CCW, ToonDrawQueue 가 단계 콜백 뒤에 다시 건다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn apply_frame_state(&self, gl: &crate::GlContext) {
+		// 단계 콜백, 화면 공간 바깥선처럼 렌더러 밖의 코드가 유니폼을 바꿨을 수 있다.
+		self.forget_all_uniform_values();
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::enable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
+			crate::core::glstatecache::depth_mask(gl, true);
+			crate::core::glstatecache::enable(gl, glow::CULL_FACE);
+			crate::core::glstatecache::cull_face(gl, glow::BACK);
+			crate::core::glstatecache::front_face(gl, glow::CCW);
+			crate::core::glstatecache::color_mask(gl, true, true, true, true);
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 시작. (보기와 투영과 절두체를 정하고, 앞의 상태를 적어 둔 뒤 깊이 시험과 면 가리기를 켠다, 깊이를 비우는 것은 부르는 쪽이 정한다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_projection_matrix`: 보기와 투영 행렬. (투영 x 보기)
+	//==============================================================================
+	pub fn begin_frame(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4) {
+		self.begin_frame_with_render_origin(gl, view_projection_matrix, None);
+	}
+
+	//==============================================================================
+	/// 렌더 원점을 주어 프레임 시작. (begin_frame 과 같고, 원점을 주면 그 원점을 뺀 값으로 그리는 패스다, 원본 beginFrame 의 둘째 인자)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_projection_matrix`: 보기와 투영 행렬. (투영 x 보기, render_origin 을 주면 월드 자리에서 그것을 뺀 점을 받는 행렬)
+	/// - `render_origin`: 렌더 원점. (f64, None 이면 월드 원점이고 카메라 상대가 아니다)
+	//==============================================================================
+	pub fn begin_frame_with_render_origin(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		self.apply_texture_quality(gl);
+		self.apply_render_origin(render_origin);
+		self.view_projection_matrix = *view_projection_matrix;
+		self.frustum_planes = extract_frustum_planes(view_projection_matrix);
+		let frame_camera = read_frame_camera(view_projection_matrix);
+		self.camera_position = frame_camera.position;
+		self.camera_forward = frame_camera.forward;
+		self.is_frame_mirrored = frame_camera.is_mirrored;
+		self.view_rotation = read_view_rotation(view_projection_matrix, frame_camera.forward).map(|value| value as f32);
+		self.camera_roll = read_camera_roll(&self.view_rotation, frame_camera.is_mirrored);
+		self.frame_statistics = FrameStatistics3D::default();
+		self.is_shadow_pass = false;
+		self.frame_serial += 1;
+		self.frame_number += 1;
+		self.save_state(gl);
+		self.apply_screen_rect(gl);
+		self.apply_frame_state(gl);
+	}
+
+	//==============================================================================
+	/// 프레임 끝. (적어 둔 상태로 돌린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn end_frame(&mut self, gl: &crate::GlContext) {
+		self.release_screen_rect(gl);
+		self.restore_state(gl, false);
+	}
+
+	//==============================================================================
+	/// 카메라로 프레임 시작. (Camera3D 의 보기와 투영으로 begin_frame)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `camera`: Camera3D. (보기와 투영을 읽는다)
+	//==============================================================================
+	pub fn begin_frame_with_camera(&mut self, gl: &crate::GlContext, camera: &Camera3D) {
+		let (view_projection_matrix, render_origin) = self.read_camera_view_projection(camera);
+		self.begin_frame_with_render_origin(gl, &view_projection_matrix, render_origin);
+	}
+
+	//==============================================================================
+	/// 카메라의 보기와 투영과 렌더 원점 읽기. (카메라 상대면 돌림만 남긴 보기와 눈의 자리, 아니면 보기와 투영과 None, begin_frame_with_camera 의 앞 몫)
+	//==============================================================================
+	pub(crate) fn read_camera_view_projection(&self, camera: &Camera3D) -> (Matrix4, Option<[f64; 3]>) {
+		if self.is_camera_relative_rendering {
+			let eye_position = camera.get_eye_position();
+			return (camera.get_relative_view_projection_matrix(), Some([eye_position.x, eye_position.y, eye_position.z]));
+		}
+		(camera.get_view_projection_matrix(), None)
+	}
+
+	//==============================================================================
+	/// 보기와 투영 행렬로 프레임 시작. (Camera3D 없이, 투영 x 보기로 begin_frame)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 보기 행렬.
+	/// - `projection_matrix`: 투영 행렬.
+	//==============================================================================
+	pub fn begin_frame_with_matrices(&mut self, gl: &crate::GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		let (view_projection_matrix, render_origin) = self.read_matrices_view_projection(view_matrix, projection_matrix);
+		self.begin_frame_with_render_origin(gl, &view_projection_matrix, render_origin);
+	}
+
+	//==============================================================================
+	/// 보기와 투영 행렬에서 프레임의 보기와 투영과 렌더 원점 읽기. (카메라 상대면 보기 행렬에서 뽑은 눈을 뺀 것과 눈, 아니면 투영 x 보기와 None, begin_frame_with_matrices 의 앞 몫)
+	//==============================================================================
+	pub(crate) fn read_matrices_view_projection(&self, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> (Matrix4, Option<[f64; 3]>) {
+		if self.is_camera_relative_rendering {
+			let (relative_view_matrix, render_origin) = read_relative_view(view_matrix);
+			let mut relative_view_projection_matrix = *projection_matrix;
+			relative_view_projection_matrix.multiply(&relative_view_matrix);
+			return (relative_view_projection_matrix, Some(render_origin));
+		}
+		let mut view_projection_matrix = *projection_matrix;
+		view_projection_matrix.multiply(view_matrix);
+		(view_projection_matrix, None)
+	}
+
+	//==============================================================================
+	/// 카메라 상대 렌더링 켜고 끄기. (다음 begin_frame_with_camera, begin_frame_with_matrices, 그림자 패스부터, 기본 끔, 머리말)
+	///
+	/// # 인자
+	/// - `is_enabled`: 켤지.
+	///
+	/// # 예제
+	/// 원점에서 백만 떨어진 곳의 모형을 카메라 상대로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{create_box_geometry, Camera3D, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+	///
+	/// fn draw_far_box(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#c08060", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 100.0);
+	/// 	camera.look_at(Vector3::create(1000000.0, 2.0, 1000004.0), Vector3::create(1000000.0, 0.0, 1000000.0), Vector3::up());
+	/// 	renderer.set_camera_relative_rendering(true);
+	/// 	renderer.begin_frame_with_camera(gl, &camera);
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(0.25, 0.5, 0.0), ToonDrawOptions { world_offset: Some([1000000.0, 0.0, 1000000.0]), ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	println!("{:?}", renderer.get_render_origin());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_camera_relative_rendering(&mut self, is_enabled: bool) {
+		self.is_camera_relative_rendering = is_enabled;
+	}
+
+	//==============================================================================
+	/// 카메라 상대 렌더링을 켰는지.
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_camera_relative_rendering(&self) -> bool {
+		self.is_camera_relative_rendering
+	}
+
+	//==============================================================================
+	/// 지금 패스의 렌더 원점 반환. (GPU 에 올리는 월드 자리에서 뺀 자리, 카메라 상대가 아닌 패스면 [0, 0, 0])
+	///
+	/// # 돌려줌
+	/// [x, y, z]. (f64)
+	//==============================================================================
+	pub fn get_render_origin(&self) -> [f64; 3] {
+		self.render_origin
+	}
+
+	//==============================================================================
+	/// 패스의 렌더 원점 정하기. (None 이면 월드 원점이고 카메라 상대가 아니다)
+	//==============================================================================
+	fn apply_render_origin(&mut self, render_origin: Option<[f64; 3]>) {
+		self.is_relative_pass = render_origin.is_some();
+		self.render_origin = render_origin.unwrap_or([0.0; 3]);
+	}
+
+	//==============================================================================
+	/// 그리기의 모형 행렬 읽기. (카메라 상대 패스면 렌더 원점을 빼고, world_offset 이 있으면 더한다, 원본 readShiftedModelElements)
+	/// - 둘 다 없으면 받은 행렬 그대로다. (예전과 같은 길) 빼기와 더하기는 f64 로 먼저 셈해 f32 행렬 칸에 한 번만 줄인다.
+	///
+	/// # 인자
+	/// - `model_matrix`: 모형 행렬.
+	/// - `world_offset`: 그리기의 월드 옮김.
+	///
+	/// # 돌려줌
+	/// 그릴 모형 행렬.
+	//==============================================================================
+	pub(crate) fn read_shifted_model_matrix(&self, model_matrix: &Matrix4, world_offset: Option<[f64; 3]>) -> Matrix4 {
+		if !self.is_relative_pass && world_offset.is_none() {
+			return *model_matrix;
+		}
+		let offset = world_offset.unwrap_or([0.0; 3]);
+		let render_origin = self.render_origin;
+		create_shifted_matrix(model_matrix, [offset[0] - render_origin[0], offset[1] - render_origin[1], offset[2] - render_origin[2]])
+	}
+
+	//==============================================================================
+	/// 이번 프레임의 카메라 반환. (보기와 투영에서 읽은 것)
+	///
+	/// # 돌려줌
+	/// 이번 프레임의 카메라. (position [x, y, z, w(1 원근, 0 직교)], forward, is_mirrored)
+	//==============================================================================
+	pub fn get_frame_camera(&self) -> FrameCamera3D {
+		FrameCamera3D { position: self.camera_position, forward: self.camera_forward, is_mirrored: self.is_frame_mirrored }
+	}
+
+	//==============================================================================
+	/// 그릴 화면 사각형 설정. (뷰포트 픽셀, 왼쪽 위 원점, 다음 begin_frame 부터)
+	///
+	/// # 인자
+	/// - `x`: 왼쪽 끝. (뷰포트 픽셀)
+	/// - `y`: 위쪽 끝. (뷰포트 픽셀, 위가 0)
+	/// - `width`: 너비. (픽셀)
+	/// - `height`: 높이. (픽셀)
+	//==============================================================================
+	pub fn set_screen_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
+		self.screen_rect = Some(Rect::create(x, y, width.max(0.0), height.max(0.0)));
+	}
+
+	//==============================================================================
+	/// 그릴 화면 사각형 풀기. (뷰포트 전체에 그림)
+	//==============================================================================
+	pub fn clear_screen_rect(&mut self) {
+		self.screen_rect = None;
+	}
+
+	//==============================================================================
+	/// 그릴 화면 사각형 반환. (없으면 None)
+	///
+	/// # 돌려줌
+	/// 그릴 화면 사각형. (없으면 None)
+	//==============================================================================
+	pub fn get_screen_rect(&self) -> Option<Rect> {
+		self.screen_rect
+	}
+
+	//==============================================================================
+	/// 화면 사각형 걸기. (begin_frame 이 상태를 적은 뒤, 클립 x, y 에 사각형의 비를 곱하고 자리를 더한 뒤 가위를 켠다)
+	//==============================================================================
+	fn apply_screen_rect(&mut self, gl: &crate::GlContext) {
+		let (screen_rect, viewport) = match (self.screen_rect, self.saved_state.as_ref()) {
+			(Some(screen_rect), Some(saved_state)) => {
+				(screen_rect, saved_state.viewport)
+			}
+			_ => {
+				return;
+			}
+		};
+		let viewport_width = viewport[2].max(1) as f64;
+		let viewport_height = viewport[3].max(1) as f64;
+		let scale_x = screen_rect.size.x / viewport_width;
+		let scale_y = screen_rect.size.y / viewport_height;
+		let offset_x = (screen_rect.position.x * 2.0 + screen_rect.size.x) / viewport_width - 1.0;
+		let offset_y = 1.0 - (screen_rect.position.y * 2.0 + screen_rect.size.y) / viewport_height;
+		let elements = &mut self.view_projection_matrix.elements;
+		for column_index in 0..4 {
+			let clip_w = elements[column_index * 4 + 3] as f64;
+			elements[column_index * 4] = (elements[column_index * 4] as f64 * scale_x + clip_w * offset_x) as f32;
+			elements[column_index * 4 + 1] = (elements[column_index * 4 + 1] as f64 * scale_y + clip_w * offset_y) as f32;
+		}
+		let scissor_left = screen_rect.position.x.floor() as i32;
+		let scissor_bottom = (viewport_height - screen_rect.position.y - screen_rect.size.y).floor() as i32;
+		let scissor_right = (screen_rect.position.x + screen_rect.size.x).ceil() as i32;
+		let scissor_top = (viewport_height - screen_rect.position.y).ceil() as i32;
+		unsafe {
+			crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
+			crate::core::glstatecache::scissor(gl, viewport[0] + scissor_left, viewport[1] + scissor_bottom, scissor_right - scissor_left, scissor_top - scissor_bottom);
+		}
+		self.is_scissor_applied = true;
+	}
+
+	//==============================================================================
+	/// 화면 사각형의 가위 풀기. (apply_screen_rect 가 켰을 때만)
+	//==============================================================================
+	fn release_screen_rect(&mut self, gl: &crate::GlContext) {
+		if !self.is_scissor_applied {
+			return;
+		}
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
+		}
+		self.is_scissor_applied = false;
+	}
+
+	//==============================================================================
+	/// 그림자 깊이 패스 시작. (ShadowMap 의 프레임버퍼에 빛의 보기와 투영으로, 앞의 프레임버퍼와 뷰포트는 end_shadow_pass 가 돌린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shadow_map`: ShadowMap. (깊이를 그릴 곳, update_light_matrix 로 빛 행렬을 정해 둔다)
+	//==============================================================================
+	pub fn begin_shadow_pass(&mut self, gl: &crate::GlContext, shadow_map: &ShadowMap) {
+		self.forget_all_uniform_values();
+		self.save_state(gl);
+		if self.is_camera_relative_rendering {
+			let focus_position = shadow_map.get_focus_position();
+			self.view_projection_matrix = shadow_map.get_relative_light_view_projection_matrix(focus_position);
+			self.apply_render_origin(Some(focus_position));
+		}
+		else {
+			self.view_projection_matrix = *shadow_map.get_light_view_projection_matrix();
+			self.apply_render_origin(None);
+		}
+		self.frustum_planes = extract_frustum_planes(&self.view_projection_matrix);
+		self.is_shadow_pass = true;
+		self.is_frame_mirrored = false;
+		self.frame_serial += 1;
+		shadow_map.begin_render(gl);
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
+			crate::core::glstatecache::enable(gl, glow::CULL_FACE);
+			crate::core::glstatecache::cull_face(gl, glow::BACK);
+		}
+	}
+
+	//==============================================================================
+	/// 그림자 아틀라스 깊이 패스 시작. (아틀라스를 묶어 비우고 앞의 상태를 적어 둔다, 칸마다 set_shadow_atlas_tile 뒤에 draw_mesh 가 깊이만 그린다, 끝은 end_shadow_pass)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shadow_atlas`: ShadowAtlas.
+	//==============================================================================
+	pub fn begin_shadow_atlas_pass(&mut self, gl: &crate::GlContext, shadow_atlas: &ShadowAtlas) {
+		self.forget_all_uniform_values();
+		self.save_state(gl);
+		self.is_shadow_pass = true;
+		self.is_frame_mirrored = false;
+		self.frame_serial += 1;
+		shadow_atlas.begin_render(gl);
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
+			crate::core::glstatecache::enable(gl, glow::CULL_FACE);
+			crate::core::glstatecache::cull_face(gl, glow::BACK);
+		}
+	}
+
+	//==============================================================================
+	/// 그림자 아틀라스의 칸 고르기. (그 칸의 보기와 투영과 절두체, 뷰포트를 건다, begin_shadow_atlas_pass 와 end_shadow_pass 사이)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shadow_atlas`: ShadowAtlas.
+	/// - `tile_index`: 칸 번호.
+	//==============================================================================
+	pub fn set_shadow_atlas_tile(&mut self, gl: &crate::GlContext, shadow_atlas: &ShadowAtlas, tile_index: usize) {
+		let tile = shadow_atlas.get_tile(tile_index);
+		if self.is_camera_relative_rendering {
+			self.view_projection_matrix = tile.relative_view_projection_matrix;
+			self.apply_render_origin(Some(tile.position));
+		}
+		else {
+			self.view_projection_matrix = tile.view_projection_matrix;
+			self.apply_render_origin(None);
+		}
+		self.frustum_planes = extract_frustum_planes(&self.view_projection_matrix);
+		self.frame_serial += 1;
+		shadow_atlas.begin_tile(gl, tile_index);
+	}
+
+	//==============================================================================
+	/// 그림자 깊이 패스 끝. (프레임버퍼와 뷰포트와 상태를 돌린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub fn end_shadow_pass(&mut self, gl: &crate::GlContext) {
+		self.is_shadow_pass = false;
+		self.frame_serial += 1;
+		self.restore_state(gl, true);
+	}
+
+	//==============================================================================
+	/// 프레임 블록 올리기. (원본 uploadFrameBlock, 패스마다 한 번 write_values 로 값을 써서 고르고 묶였으면 건너뛴다)
+	/// - 원본은 바탕이 덮어쓴 writeFrameBlockValues 를 부르고, 러스트는 셰이딩 모형의 렌더러가 쓰는 함수(바탕의 write_frame_block_values 를 먼저 부르는 것)를 받는다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `write_values`: 프레임 블록의 값을 쓰는 함수.
+	//==============================================================================
+	pub(crate) fn upload_frame_block_with(&self, gl: &crate::GlContext, write_values: impl FnOnce(&mut [f32; FRAME_BLOCK_FLOAT_COUNT])) {
+		// 패스(frame_serial)마다 값을 한 번 써서 같은 값의 칸을 찾거나 고리의 새 칸에 쓴다. (패스마다 다른 칸, GPU 가 읽는 장은 고치지 않는다, 카메라와 빛이 그대로면 올림이 없다, 버퍼를 값마다 짓지 않는다)
+		let mut frame_ring = self.frame_ring.borrow_mut();
+		if frame_ring.block_serial != self.frame_serial || frame_ring.block_page.is_none() {
+			frame_ring.block_serial = self.frame_serial;
+			let mut values = [0.0f32; FRAME_BLOCK_FLOAT_COUNT];
+			values.copy_from_slice(&frame_ring.values);
+			write_values(&mut values);
+			frame_ring.values = values;
+			self.select_frame_slot(gl, &mut frame_ring);
+		}
+		let page_index = frame_ring.block_page.unwrap_or(0);
+		let buffer = frame_ring.pages[page_index].buffer;
+		let offset = frame_ring.block_offset;
+		if frame_ring.bound_buffer != Some(buffer) || frame_ring.bound_offset != offset as i64 {
+			unsafe {
+				if FRAME_RING_SLOT_COUNT == 1 {
+					gl.bind_buffer_base(glow::UNIFORM_BUFFER, FRAME_BLOCK_BINDING, Some(buffer));
+				}
+				else {
+					gl.bind_buffer_range(glow::UNIFORM_BUFFER, FRAME_BLOCK_BINDING, Some(buffer), offset as i32, (FRAME_BLOCK_FLOAT_COUNT * 4) as i32);
+				}
+			}
+			frame_ring.bound_buffer = Some(buffer);
+			frame_ring.bound_offset = offset as i64;
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 블록 칸 고르기. (값이 같은 칸이 있으면 그것, 없으면 이 프레임의 장 다음 칸에 buffer_sub_data, block_page 와 block_offset 에 둔다)
+	//==============================================================================
+	fn select_frame_slot(&self, gl: &crate::GlContext, frame_ring: &mut FrameRing) {
+		let bits: Vec<u32> = frame_ring.values.iter().map(|value| value.to_bits()).collect();
+		let hash = read_block_hash(&bits);
+		let frame_number = self.frame_number;
+		for page_index in 0..frame_ring.pages.len() {
+			let page = &mut frame_ring.pages[page_index];
+			for slot in 0..page.count {
+				if page.hashes[slot] == hash && page.bits[slot * FRAME_BLOCK_FLOAT_COUNT..(slot + 1) * FRAME_BLOCK_FLOAT_COUNT] == bits[..] {
+					page.use_frame = frame_number;
+					let offset = slot * frame_ring.stride;
+					frame_ring.block_page = Some(page_index);
+					frame_ring.block_offset = offset;
+					return;
+				}
+			}
+		}
+		let mut page_index = frame_ring.write_page;
+		let is_write_page_usable = match page_index {
+			Some(index) => frame_ring.pages[index].write_frame == frame_number && frame_ring.pages[index].count < FRAME_RING_SLOT_COUNT,
+			None => false,
+		};
+		if !is_write_page_usable {
+			// 이 프레임에 쓸 장: FRAME_RING_LATENCY 프레임 동안 쓰지 않은 장 가운데 가장 오래된 것을 비워 쓴다. (없으면 새로)
+			let mut chosen: Option<usize> = None;
+			for (candidate_index, candidate) in frame_ring.pages.iter().enumerate() {
+				if frame_number - candidate.use_frame >= FRAME_RING_LATENCY && chosen.is_none_or(|chosen| candidate.use_frame < frame_ring.pages[chosen].use_frame) {
+					chosen = Some(candidate_index);
+				}
+			}
+			let index = match chosen {
+				Some(index) => {
+					index
+				}
+				None => {
+					let buffer = unsafe { crate::core::glstatecache::create_buffer(gl) };
+					let Ok(buffer) = buffer else {
+						// 버퍼를 지을 수 없으면 앞의 값 그대로 둔다. (그릴 수는 있다)
+						return;
+					};
+					unsafe {
+						crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+						gl.buffer_data_size(glow::UNIFORM_BUFFER, (frame_ring.stride * (FRAME_RING_SLOT_COUNT - 1) + FRAME_BLOCK_FLOAT_COUNT * 4) as i32, glow::STATIC_DRAW);
+						crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+					}
+					frame_ring.pages.push(FramePage { buffer, bits: vec![0; FRAME_RING_SLOT_COUNT * FRAME_BLOCK_FLOAT_COUNT], hashes: vec![0; FRAME_RING_SLOT_COUNT], count: 0, use_frame: frame_number, write_frame: frame_number });
+					frame_ring.pages.len() - 1
+				}
+			};
+			let page = &mut frame_ring.pages[index];
+			page.count = 0;
+			page.write_frame = frame_number;
+			frame_ring.write_page = Some(index);
+			page_index = Some(index);
+		}
+		let index = page_index.unwrap_or(0);
+		let stride = frame_ring.stride;
+		let page = &mut frame_ring.pages[index];
+		let slot = page.count;
+		page.bits[slot * FRAME_BLOCK_FLOAT_COUNT..(slot + 1) * FRAME_BLOCK_FLOAT_COUNT].copy_from_slice(&bits);
+		page.hashes[slot] = hash;
+		page.count = slot + 1;
+		page.use_frame = frame_number;
+		let buffer = page.buffer;
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, (slot * stride) as i32, float_slice_to_bytes(&frame_ring.values));
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+		}
+		frame_ring.block_page = Some(index);
+		frame_ring.block_offset = slot * stride;
+	}
+
+	//==============================================================================
+	/// 텍스처 유닛 고르기. (원본 applyActiveTexture, 상태 캐시가 이미 같은 유닛이라고 기억하면 건너뛴다)
+	//==============================================================================
+	pub(crate) fn apply_active_texture(gl: &crate::GlContext, texture_unit: u32) {
+		if !crate::core::glstatecache::is_active_texture(gl, texture_unit) {
+			unsafe {
+				crate::core::glstatecache::active_texture(gl, texture_unit);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이번 프레임의 그린 수와 거른 수.
+	///
+	/// # 돌려줌
+	/// 이번 프레임의 셈. (draw_call_count, drawn_object_count, culled_object_count, culled_point_light_count (몸 그리기마다 물체별 빛 목록이 걸러 건너뛴 점광 수의 합))
+	///
+	/// # 예제
+	/// 반지름이 닿지 않는 점광을 그리기마다 건너뛴 수 보기
+	/// ```rust,no_run
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonPointLight, ToonRenderer, Vector3};
+	///
+	/// fn count_skipped_lights(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.4, 16, 10, std::f64::consts::PI), &Matrix4::create_identity(), "#d0c8c0", ToonPartOptions::default());
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("empty mesh")?;
+	/// 	renderer.set_point_lights(&[
+	/// 		ToonPointLight { position: [-2.0, 0.5, 0.0], color: [1.0, 0.6, 0.3], intensity: 3.0, range: 1.0, ..ToonPointLight::default() },
+	/// 		ToonPointLight { position: [2.0, 0.5, 0.0], color: [0.3, 0.6, 1.0], intensity: 3.0, range: 1.0, ..ToonPointLight::default() },
+	/// 	]);
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 2.0, 5.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(-2.0, 0.0, 0.0), ToonDrawOptions::default());
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(2.0, 0.0, 0.0), ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	assert_eq!(renderer.get_frame_statistics().culled_point_light_count, 2, "each sphere should skip the far light");
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_frame_statistics(&self) -> FrameStatistics3D {
+		self.frame_statistics
+	}
+
+	//==============================================================================
+	/// 그림자 깊이 패스 중인지. (begin_shadow_pass, begin_shadow_atlas_pass 와 end_shadow_pass 사이)
+	///
+	/// # 돌려줌
+	/// 그림자 깊이 패스면 true.
+	//==============================================================================
+	pub fn is_shadow_pass(&self) -> bool {
+		self.is_shadow_pass
+	}
+
+	//==============================================================================
+	/// 프레임 값이 바뀌었다고 알리기. (다음 그리기가 프레임 블록을 다시 쓴다, 셰이딩 모형의 렌더러가 프레임 블록에 쓰는 값을 바꿀 때 부른다, 원본 markFrameChanged)
+	//==============================================================================
+	pub(crate) fn mark_frame_changed(&mut self) {
+		self.frame_serial += 1;
+	}
+
+	//==============================================================================
+	/// 프레임 시각 설정. (원본 setFrameTime, 셰이더의 시간 애니메이션이 읽는 초, 프레임 블록의 frameTime, 기본 0)
+	/// - 유니티 셰이더의 _Time, 언리얼 머티리얼의 Time 노드와 같은 뜻이다. ToonDrawQueue 의 그리기와 ToonView3D 는 엔진 시각(TimeManager::get_time)을 스스로 넘긴다.
+	/// - 렌더러를 바로 쓰면 그리기 전에 넘긴다. 바뀌면 다음 그리기부터 프레임 블록에 들어간다. 쓰는 기능이 없으면 화면은 그대로다.
+	/// - 프레임 블록은 셰이딩 모형이 같이 쓰는 바탕 칸이라 시각도 바탕(Renderer3D)에 둔다. (ToonRenderer 도 Deref 로 이 함수를 그대로 쓴다)
+	///
+	/// # 인자
+	/// - `seconds`: 프레임 시각. (초, 수가 아니면 0)
+	///
+	/// # 예제
+	/// 엔진 없이 렌더러를 쓸 때 프레임마다 시각 넘기기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn draw_frame(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, seconds: f64) {
+	/// 	renderer.set_frame_time(seconds);
+	/// 	assert_eq!(renderer.get_frame_time(), seconds);
+	/// 	let _ = gl;
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_frame_time(&mut self, seconds: f64) {
+		let frame_time = if seconds.is_finite() { seconds } else { 0.0 };
+		if frame_time != self.frame_time {
+			self.frame_time = frame_time;
+			self.mark_frame_changed();
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 시각 반환. (원본 getFrameTime, set_frame_time 의 값, 기본 0)
+	///
+	/// # 돌려줌
+	/// 프레임 시각. (초)
+	//==============================================================================
+	pub fn get_frame_time(&self) -> f64 {
+		self.frame_time
+	}
+
+	//==============================================================================
+	/// 기억한 GL 묶음 잊기. (원본 forgetAllUniformValues 의 바탕 몫, 프레임 블록과 재질 블록 묶음을 잊는다)
+	//==============================================================================
+	pub(crate) fn forget_all_uniform_values(&self) {
+		self.frame_ring.borrow_mut().bound_buffer = None;
+		self.material_blocks.borrow_mut().bound_serial = 0;
+	}
+
+	//==============================================================================
+	/// 재질 블록 고르기. (원본 readMaterialBlock, 셰이딩 모형이 write_values 로 재질 값을 쓰고, 값이 같은 블록은 하나다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `write_values`: 재질 블록의 값 MATERIAL_BLOCK_FLOAT_COUNT 개를 쓰는 함수. (툰은 write_material_block_values)
+	///
+	/// # 돌려줌
+	/// 재질 블록 갈래의 자리. (bind_material_block, read_material_block_serial 에 넘긴다)
+	//==============================================================================
+	pub(crate) fn read_material_block_index(&self, gl: &crate::GlContext, write_values: impl FnOnce(&mut [f32])) -> usize {
+		let mut block_cache = self.material_blocks.borrow_mut();
+		write_values(&mut block_cache.values);
+		read_uniform_block(gl, &mut block_cache)
+	}
+
+	//==============================================================================
+	/// 재질 블록의 번호. (지을 때마다 새로 주고 0 은 없음, 한도에서 내보낸 자리에 새 값이 와도 다른 번호, 그리기 줄이 정렬과 자동 인스턴싱의 열쇠로 쓴다)
+	//==============================================================================
+	pub(crate) fn read_material_block_serial(&self, block_index: usize) -> u64 {
+		self.material_blocks.borrow().blocks[block_index].serial
+	}
+
+	//==============================================================================
+	/// 재질 블록 묶기. (원본 bindMaterialBlock, 이미 묶였으면 건너뛴다)
+	//==============================================================================
+	pub(crate) fn bind_material_block(&self, gl: &crate::GlContext, block_index: usize) {
+		bind_block(gl, &mut self.material_blocks.borrow_mut(), block_index);
+	}
+
+	//==============================================================================
+	/// 장면 빛 올리기. (원본 uploadLightEnvironmentUniforms, 해, 반구 바탕빛, 채움 빛, 점광과 스포트라이트를 지금 프로그램의 유니폼으로, 점광 자리는 렌더 원점을 뺀 값)
+	/// - removed_point_parts 는 품질 덜기로 셰이더에서 뺀 점광 갈래를, 그 갈래를 지우지 않은 프로그램에서도 기여가 없게 올린다. (LIGHT_UPLOAD_NO_POINT_*)
+	///   그 값은 그 갈래를 지운 프로그램이 읽지 않는 값이라 지운 프로그램과 같은 화면이 된다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `program`: 올릴 프로그램. (use_program 한 것)
+	/// - `light_environment`: 장면 빛.
+	/// - `removed_point_parts`: 기여를 없앨 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
+	//==============================================================================
+	pub(crate) fn upload_light_environment_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, light_environment: &LightEnvironment, removed_point_parts: u32) {
+		let render_origin = self.render_origin;
+		let sun_direction = light_environment.get_sun_direction();
+		let sun_color = light_environment.get_sun_color();
+		let sky_color = light_environment.get_sky_color();
+		let ground_color = light_environment.get_ground_color();
+		let (fill_direction, fill_color) = light_environment.get_fill_light();
+		let point_light_count = light_environment.get_point_light_count();
+		let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+		let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+		let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+		let mut spot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+		let mut cone_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 2];
+		let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
+		let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
+		let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
+		for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
+			position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
+			color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
+			shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
+			if let Some(direction) = point_light.direction.filter(|_| !is_spot_removed) {
+				let (cone_scale, cone_offset) = read_spot_cone(point_light.inner_cone_angle, point_light.outer_cone_angle);
+				spot_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(direction[0]) as f32, (direction[1]) as f32, (direction[2]) as f32, 1.0]);
+				cone_values[light_index * 2..light_index * 2 + 2].copy_from_slice(&[cone_scale as f32, cone_offset as f32]);
+			}
+		}
+		let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
+		unsafe {
+			gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
+			gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
+			gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
+			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
+			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
+			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightShapes").as_ref(), &shape_values);
+			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightSpots").as_ref(), &spot_values);
+			gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
+		}
+	}
+
+	//==============================================================================
+	/// 물체별 빛 목록. (원본 readPointLightCulledMask, 이 그리기의 경계에 반지름이 닿지 않는 점광의 비트, 셰이더가 그 빛을 통째로 건너뛴다)
+	/// - 정석: 유니티 URP 포워드가 물체(렌더러)의 경계마다 닿는 추가 빛의 번호 목록(unity_LightData, unity_LightIndices)을 넘기고 셰이더가 그 빛만 도는 것,
+	///   언리얼 포워드 셰이딩이 빛을 미리 걸러 닿는 빛만 셈하는 것과 같다. 여기서는 점광 여덟을 비트 하나로 넘긴다.
+	/// - 화면은 그대로다. 반지름이 있는 빛(range > 0)만 거르고, 경계 구의 모든 자리가 반지름 밖일 때만 거른다(여유 POINT_LIGHT_CULL_SCALE, POINT_LIGHT_CULL_MARGIN).
+	///   그 빛은 셰이더의 반지름 밖 건너뛰기(거리 >= 반지름)에 모든 화소가 걸려 기여가 0 이던 빛이다.
+	/// - 경계는 화면 거르기(is_visible, is_sphere_in_frustum)와 같은 것을 쓴다. 경계를 모르면(그림 꼴에 행렬이 없는 인스턴스 버퍼, 정점 조각으로 자리를 옮기는 재질, is_culled 가 false) 거르지 않는다.
+	///
+	/// # 인자
+	/// - `light_environment`: 이 그리기의 장면 빛.
+	/// - `draw_bounds`: 경계의 갈래.
+	/// - `mesh`: create_mesh 의 결과.
+	/// - `model_matrix`: 모형 행렬.
+	/// - `instance_count`: 인스턴스 수.
+	/// - `instance_buffer`: create_instance_buffer 의 결과.
+	/// - `material`: 이 그리기의 재질 바탕. (정점 조각이 있으면 거르지 않는다, 없으면 None)
+	/// - `is_culled`: 화면 밖을 거르는 그리기인지. (false 면 거르지 않는다)
+	/// - `instance_data`: 인스턴스마다의 행렬을 담은 칸. (DrawBounds::InstanceData 와 DrawBounds::BatchData 에서 읽는다)
+	/// - `instance_stride`: instance_data 의 인스턴스 하나의 float 수. (앞 16 개가 행렬)
+	/// - `instance_buffer_shift`: 영구 인스턴스 버퍼 그리기의 월드 옮김. (경계 구에 더한다, None 이면 없음)
+	///
+	/// # 돌려줌
+	/// 거른 점광의 비트. (비트 i 가 켜지면 i 번 점광을 건너뛴다, 0 이면 모두 돈다)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn read_point_light_culled_mask(&mut self, light_environment: &LightEnvironment, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, material: Option<&MaterialBase>, is_culled: bool, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>) -> u32 {
+		if draw_bounds == DrawBounds::Unknown || !is_culled {
+			return 0;
+		}
+		let render_origin = self.render_origin;
+		let cache = &mut self.point_light_cull;
+		let cullable_bits = cache.read_cullable_bits(light_environment, render_origin);
+		if cullable_bits == 0 {
+			return 0;
+		}
+		if material.is_some_and(|material| !material.get_vertex_chunk().is_empty()) {
+			return 0;
+		}
+		match draw_bounds {
+			DrawBounds::InstanceBuffer => {
+				let Some(mut sphere) = instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) else {
+					return 0;
+				};
+				if let Some(shift) = instance_buffer_shift {
+					sphere[0] += shift[0];
+					sphere[1] += shift[1];
+					sphere[2] += shift[2];
+				}
+				cache.read_sphere_culled_mask(&sphere, cullable_bits)
+			}
+			DrawBounds::Model => {
+				cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements), cullable_bits)
+			}
+			_ => {
+				// 인스턴스마다 경계 구를 따로 견준다. (모든 인스턴스에서 반지름 밖인 빛만 남긴다, 합친 구 하나보다 덜 놓친다)
+				let mut culled_mask = cullable_bits;
+				for index in 0..instance_count.max(0) as usize {
+					if culled_mask == 0 {
+						break;
+					}
+					let offset = index * instance_stride;
+					culled_mask = cache.read_sphere_culled_mask(&read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[offset..offset + 16]), culled_mask);
+				}
+				culled_mask
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 블록의 값 쓰기. (바탕의 칸: 보기와 투영, 카메라 자리와 방향, 보기 돌림, 카메라 기울임, 프레임 시각, 원본 writeFrameBlockValues)
+	///
+	/// # 인자
+	/// - `values`: 쓸 곳.
+	//==============================================================================
+	pub(crate) fn write_frame_block_values(&self, values: &mut [f32; FRAME_BLOCK_FLOAT_COUNT]) {
+		values[0..16].copy_from_slice(&self.view_projection_matrix.elements);
+		let camera_position = self.camera_position;
+		let camera_forward = self.camera_forward;
+		values[32] = camera_position[0] as f32;
+		values[33] = camera_position[1] as f32;
+		values[34] = camera_position[2] as f32;
+		values[35] = camera_position[3] as f32;
+		values[36] = camera_forward[0] as f32;
+		values[37] = camera_forward[1] as f32;
+		values[38] = camera_forward[2] as f32;
+		let view_rotation = self.view_rotation;
+		for column in 0..3 {
+			values[40 + column * 4] = view_rotation[column * 3];
+			values[41 + column * 4] = view_rotation[column * 3 + 1];
+			values[42 + column * 4] = view_rotation[column * 3 + 2];
+		}
+		values[56] = self.camera_roll.cos() as f32;
+		values[57] = self.camera_roll.sin() as f32;
+		// 프레임 시각. (set_frame_time 의 초, 블록 끝의 std140 채움 자리라 블록 크기는 그대로)
+		values[169] = self.frame_time as f32;
+	}
+
+	//==============================================================================
+	/// 색 공간 반환. (원본 getColorSpace, 생성 때 정한 값, 바뀌지 않는다)
+	///
+	/// # 돌려줌
+	/// ColorSpace::Gamma 나 ColorSpace::Linear.
+	///
+	/// # 예제
+	/// 선형 색 공간 렌더러를 짓고 같은 값으로 후처리와 화면 바깥선 짓기
+	/// ```rust,no_run
+	/// use vanilla::{ColorSpace, PostProcessStack, PostProcessStackOptions, ToonRenderer, ToonRendererOptions, ScreenOutline, ScreenOutlineOptions};
+	///
+	/// fn create_linear_set(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear })?;
+	/// 	let post_process = PostProcessStack::new_with_options(gl, 320, 180, PostProcessStackOptions { color_space: renderer.get_color_space(), ..PostProcessStackOptions::default() })?;
+	/// 	let screen_outline = ScreenOutline::new_with_options(gl, ScreenOutlineOptions { color_space: renderer.get_color_space() })?;
+	/// 	assert_eq!(post_process.get_color_space(), ColorSpace::Linear);
+	/// 	assert_eq!(screen_outline.get_color_space(), ColorSpace::Linear);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_color_space(&self) -> ColorSpace {
+		self.color_space
+	}
+
+	//==============================================================================
+	/// 텍스처 품질 다시 걸기. (품질 설정의 바뀜 차례 번호가 달라졌을 때만, 프레임 입구에서 부른다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub(crate) fn apply_texture_quality(&self, gl: &crate::GlContext) {
+		self.texture_quality_tracker.apply_if_changed(gl);
+	}
+
+	//==============================================================================
+	/// 뼈 행렬 올리기. (뼈 행렬 유니폼 블록, 셰이딩 모형의 렌더러가 스킨 모형을 그릴 때 부른다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `joint_matrices`: 뼈 행렬. (뼈마다 수 16, SkinnedModel 이 셈한 것)
+	//==============================================================================
+	pub(crate) fn upload_joint_matrices(&self, gl: &crate::GlContext, joint_matrices: &[f32]) {
+		if let Some(joint_block_buffer) = &self.joint_block_buffer {
+			joint_block_buffer.upload(gl, joint_matrices);
+		}
+	}
+
+	//==============================================================================
+	/// 인스턴스 꼴 짓기. ((이름, 크기) 목록, toonmaterial.rs 의 ToonInstanceLayout)
+	///
+	/// # 인자
+	/// - `attributes`: (이름, 크기) 의 목록.
+	///
+	/// # 돌려줌
+	/// 지은 인스턴스 꼴. 이름이 셰이더 이름 꼴이 아니거나 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 너무 많으면 Err(오류 글).
+	//==============================================================================
+	pub fn create_instance_layout(&self, attributes: &[(&str, usize)]) -> Result<InstanceLayout3D, String> {
+		InstanceLayout3D::new(attributes)
+	}
+
+	//==============================================================================
+	/// 영구 인스턴스 버퍼 짓기. (꼴의 수 개수씩 담은 data, ToonBufferUsage::Static 이면 한 번 올리고 오래 그림)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 지을 GL 컨텍스트.
+	/// - `instance_layout`: 인스턴스 하나의 꼴.
+	/// - `data`: 꼴의 수 개수씩 인스턴스를 이어 담은 수.
+	/// - `usage`: ToonBufferUsage 의 값. (Static 이면 한 번 올리고 오래 그림)
+	///
+	/// # 돌려줌
+	/// 인스턴스 버퍼. 버퍼를 짓지 못하면 Err(GL 의 오류 글).
+	//==============================================================================
+	pub fn create_instance_buffer(&self, gl: &crate::GlContext, instance_layout: &InstanceLayout3D, data: &[f32], usage: ToonBufferUsage) -> Result<ToonInstanceBuffer, String> {
+		let gl_usage = match usage {
+			ToonBufferUsage::Static => {
+				glow::STATIC_DRAW
+			}
+			ToonBufferUsage::Dynamic => {
+				glow::DYNAMIC_DRAW
+			}
+		};
+		unsafe {
+			let buffer = crate::core::glstatecache::create_buffer(gl)?;
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
+			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), gl_usage);
+			Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, usage: gl_usage, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }) })
+		}
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼 고치기. (전체를 다시 올림)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 지은 GL 컨텍스트.
+	/// - `instance_buffer`: create_instance_buffer 의 결과.
+	/// - `data`: 새 수. (인스턴스 수가 바뀌어도 된다)
+	//==============================================================================
+	pub fn update_instance_buffer(&self, gl: &crate::GlContext, instance_buffer: &ToonInstanceBuffer, data: &[f32]) {
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer.buffer));
+			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), instance_buffer.usage);
+		}
+		instance_buffer.float_count.set(data.len());
+		*instance_buffer.data.borrow_mut() = if instance_buffer.layout.has_matrix() { Some(data.to_vec()) } else { None };
+		instance_buffer.bounds.set(read_instance_bounds(&instance_buffer.layout, data));
+		instance_buffer.generation.set(instance_buffer.generation.get() + 1);
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_instance_upload();
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼의 일부 고치기. (first_instance 번째부터 data 의 인스턴스 수만큼만 올림, bufferSubData)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 지은 GL 컨텍스트.
+	/// - `instance_buffer`: create_instance_buffer 의 결과.
+	/// - `first_instance`: 고칠 첫 인스턴스 번호. (0 부터)
+	/// - `data`: 꼴의 수 개수씩 고칠 인스턴스를 이어 담은 수. (버퍼에 든 인스턴스 수를 넘으면 Err, 늘리려면 update_instance_buffer)
+	///
+	/// # 돌려줌
+	/// 고쳤으면 Ok. 자리가 맞지 않으면 Err(까닭 글).
+	///
+	/// # 예제
+	/// 바위 하나만 옮기고 다시 올리지 않고 그리기
+	/// ```rust,no_run
+	/// use vanilla::{create_octahedron_geometry, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+	///
+	/// fn move_one_rock(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_octahedron_geometry(0.3), &Matrix4::create_identity(), "#909098", ToonPartOptions { has_outline: true, ..ToonPartOptions::default() });
+	/// 	let rock_mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4)])?;
+	/// 	let mut data: Vec<f32> = Vec::new();
+	/// 	for index in 0..3 {
+	/// 		data.extend_from_slice(Matrix4::create_translation(index as f64 - 1.0, 0.0, 0.0).get_elements());
+	/// 		data.extend_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+	/// 	}
+	/// 	let instance_buffer = renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Dynamic)?;
+	/// 	let mut moved: Vec<f32> = Vec::new();
+	/// 	moved.extend_from_slice(Matrix4::create_translation(0.0, 0.5, 0.0).get_elements());
+	/// 	moved.extend_from_slice(&[1.0, 0.6, 0.6, 1.0]);
+	/// 	renderer.update_instance_buffer_range(gl, &instance_buffer, 1, &moved)?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 2.0, 4.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 30.0));
+	/// 	renderer.draw_mesh_instance_buffer(gl, &rock_mesh, &instance_buffer, 3, ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	assert_eq!(instance_buffer.get_generation(), 1);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_instance_buffer_range(&self, gl: &crate::GlContext, instance_buffer: &ToonInstanceBuffer, first_instance: usize, data: &[f32]) -> Result<(), String> {
+		let layout_float_count = instance_buffer.layout.get_float_count();
+		let float_offset = first_instance * layout_float_count;
+		if data.len() % layout_float_count != 0 || float_offset + data.len() > instance_buffer.float_count.get() {
+			return Err(format!("인스턴스 버퍼의 고칠 자리가 맞지 않는다: {} 번부터 수 {} 개 (버퍼의 수 {} 개)", first_instance, data.len(), instance_buffer.float_count.get()));
+		}
+		if data.is_empty() {
+			return Ok(());
+		}
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer.buffer));
+			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (float_offset * 4) as i32, float_slice_to_bytes(data));
+		}
+		let mut copy = instance_buffer.data.borrow_mut();
+		if let Some(copy) = copy.as_mut() {
+			copy[float_offset..float_offset + data.len()].copy_from_slice(data);
+			instance_buffer.bounds.set(read_instance_bounds(&instance_buffer.layout, copy));
+		}
+		instance_buffer.generation.set(instance_buffer.generation.get() + 1);
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_instance_upload();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼 지우기. (그 버퍼로 지은 버텍스 어레이도, 모형보다 먼저 지운다)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 지은 GL 컨텍스트.
+	/// - `instance_buffer`: create_instance_buffer 의 결과.
+	//==============================================================================
+	pub fn delete_instance_buffer(&self, gl: &crate::GlContext, instance_buffer: ToonInstanceBuffer) {
+		unsafe {
+			for (_, body_vertex_array, outline_vertex_array) in instance_buffer.vertex_array_list.borrow().iter() {
+				crate::core::glstatecache::delete_vertex_array(gl, *body_vertex_array);
+				if let Some(outline_vertex_array) = outline_vertex_array {
+					crate::core::glstatecache::delete_vertex_array(gl, *outline_vertex_array);
+				}
+			}
+			crate::core::glstatecache::delete_buffer(gl, instance_buffer.buffer);
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처 짓기. (RGBA 바이트 너비 x 높이 x 4, 그림 풀기는 decode_glb_image 나 image 크레이트)
+	/// - 선형 색 공간(ColorSpace::Linear)이면 색 텍스처(바탕색, 빛남, 데칼, 매트캡, 천사 고리, 램프)를 sRGB 형식(SRGB8_ALPHA8)으로 올린다.
+	///   GPU 가 읽을 때 선형으로 풀어 거르기와 밉맵이 선형 공간에서 일어나고, 셰이더는 받은 값을 선형 색으로 그대로 쓴다. (유니티, 언리얼의 sRGB 텍스처와 같음)
+	///   노멀, 마스크, 번호 같은 자료 텍스처는 is_color_data: false 로 RGBA8 에 그대로 올린다. (머티리얼 조각이 읽는 자료)
+	/// - 감마 색 공간(기본)은 is_color_data 와 상관없이 RGBA 로 올리고 셰이더가 색 텍스처를 pow 2.2 로 선형으로 바꾼다. (지금까지와 같음)
+	/// - 밉맵 텍스처는 품질 항목 TextureAnisotropy(강제일 때, 가까운 화소 거르기는 빼고)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 따른다. 올릴 때 걸고, 바뀌면 다음 begin_frame 에서 다시 건다.
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트.
+	/// - `width`: 너비. (픽셀)
+	/// - `height`: 높이. (픽셀)
+	/// - `pixels`: RGBA 바이트. (너비 x 높이 x 4 개 이상)
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 지은 RGBA 텍스처. 너비나 높이가 0 이거나 바이트가 모자라거나 텍스처를 짓지 못하면 Err(오류 글).
+	//==============================================================================
+	pub fn create_texture(&self, gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions) -> Result<GlTexture, String> {
+		let texture = upload_texture(gl, width, height, pixels, options, self.color_space)?;
+		apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// 텍스처를 비동기로 짓기. (그림 파일의 바이트를 주 스레드 밖에서 풀고, 큰 그림은 여러 프레임에 나눠 올린다, 원본 createTextureAsync)
+	/// - 데스크탑은 그림 풀기 일꾼 스레드가 곧은 알파 RGBA 로 푼다. 웹은 createImageBitmap(premultiplyAlpha none, colorSpaceConversion none) 으로 브라우저가 푼다.
+	///   박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않고 EXIF 방향은 따른다. (원본과 같은 3D 텍스처 관례)
+	///   데스크탑은 PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 푼다. (AVIF 와 SVG 는 실패, 웹은 브라우저가 푸는 꼴 모두)
+	/// - 너비 x 높이 x 4 바이트가 한 프레임 몫(with_upload_bytes_per_frame, 기본 4 MiB)을 넘으면 줄 띠로 나눠 프레임마다 하나씩 올린다.
+	///   밉맵은 다 올린 뒤 한 번 짓는다. 나누지 않으면 create_texture 와 같은 길로 올린다. 나눠 올린 것도 화소가 같다.
+	/// - 애셋 경로나 주소는 create_texture_async_from_path 가 받는다. (원본은 createTextureAsync 한 함수가 둘 다 받는다)
+	/// - gl 이 엔진 Graphic 이 지은 컨텍스트가 아니면 프레임을 건너 닿을 수 없어 이 자리에서 풀고 올린다. (웹은 실패)
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트. (엔진 Graphic 의 것)
+	/// - `bytes`: 그림 파일의 바이트.
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 다 올린 RGBA 텍스처나 실패 까닭으로 끝나는 퓨처. (엔진 작업 안에서 await 한다)
+	///
+	/// # 예제
+	/// 엔진 작업 안에서 바탕색 텍스처를 뒤에서 풀어 짓기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+	///
+	/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+	/// 	let bytes = engine_context.with(|engine| engine.request_asset_bytes("examples/assets/atlas/icons.png")).await?;
+	/// 	let texture_future = engine_context.with_graphic(|_, graphic| renderer.create_texture_async(graphic.get_gl(), bytes.to_vec(), ToonTextureOptions { is_repeated: false, ..ToonTextureOptions::default() }));
+	/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_texture_async(&self, gl: &crate::GlContext, bytes: Vec<u8>, options: ToonTextureOptions) -> ToonTextureFuture {
+		let mut texture_future = self.create_texture_future(gl, options);
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(crate::core::image::Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| {
+					let texture = upload_texture(gl, width, height, &pixels, options, self.color_space)?;
+					apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
+					Ok(texture)
+				}));
+				return texture_future;
+			}
+			texture_future.decode = Some(ToonTextureDecode::Worker(crate::core::imagedecodepool::ImageDecodeJob::start_with(bytes, crate::core::image::Image::decode_texture_straight_pixels)));
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(Err(String::from("ToonRenderer: 엔진 Graphic 의 GL 컨텍스트가 아니라 비동기로 지을 수 없다")));
+				return texture_future;
+			}
+			match start_browser_bitmap_decode(&bytes) {
+				Ok(bitmap_future) => {
+					texture_future.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+				}
+				Err(error_message) => {
+					texture_future.result = Some(Err(error_message));
+				}
+			}
+		}
+		texture_future
+	}
+
+	//==============================================================================
+	/// 애셋 경로나 주소로 텍스처를 비동기로 짓기. (원본 createTextureAsync 에 주소를 준 것, 읽은 바이트는 create_texture_async 와 같은 길로 푼다)
+	/// - 데스크탑은 엔진의 애셋 경로 풀기(Engine::resolve_asset_path, 애셋 폴더 후보)로 파일을 찾아 그 자리에서 읽는다. (Engine::request_asset_bytes 와 같다, data: 주소도 된다)
+	///   풀기는 그림 풀기 일꾼 스레드가 한다. PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 풀고 AVIF 와 SVG 는 실패다.
+	/// - 웹은 엔진의 공용 받기로 asset_base_url + 경로를 받은 뒤 createImageBitmap 으로 푼다. (받는 동안과 푸는 동안 프레임은 계속 돈다)
+	/// - 파일이나 주소를 받지 못하면 그 까닭으로 끝난다. 나눠 올리기(with_upload_bytes_per_frame)와 GL 컨텍스트 규칙은 create_texture_async 와 같다.
+	///
+	/// # 인자
+	/// - `engine`: 애셋 경로를 풀고 받을 엔진.
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트. (엔진 Graphic 의 것)
+	/// - `asset_path`: 애셋 폴더 기준 상대 경로나 "data:" 주소. (웹은 asset_base_url 기준)
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 다 올린 RGBA 텍스처나 실패 까닭으로 끝나는 퓨처. (엔진 작업 안에서 await 한다)
+	///
+	/// # 예제
+	/// 엔진 작업 안에서 애셋 경로로 바탕색 텍스처 짓기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+	///
+	/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+	/// 	let texture_future = engine_context.with_graphic(|engine, graphic| renderer.create_texture_async_from_path(engine, graphic.get_gl(), "examples/assets/atlas/icons.png", ToonTextureOptions::default()));
+	/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_texture_async_from_path(&self, engine: &crate::core::engine::Engine, gl: &crate::GlContext, asset_path: &str, options: ToonTextureOptions) -> ToonTextureFuture {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let load_handle = engine.request_asset_bytes(asset_path);
+			match load_handle.get_bytes() {
+				Some(bytes) => {
+					self.create_texture_async(gl, bytes.as_ref().clone(), options)
+				}
+				None => {
+					let mut texture_future = self.create_texture_future(gl, options);
+					texture_future.result = Some(Err(load_handle.get_error_message().unwrap_or_else(|| format!("ToonRenderer: 텍스처 그림을 읽지 못했다 ({})", asset_path))));
+					texture_future
+				}
+			}
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			let mut texture_future = self.create_texture_future(gl, options);
+			if texture_future.gl_owner.is_none() {
+				texture_future.result = Some(Err(String::from("ToonRenderer: 엔진 Graphic 의 GL 컨텍스트가 아니라 비동기로 지을 수 없다")));
+				return texture_future;
+			}
+			let asset_url = engine.create_asset_url(asset_path);
+			texture_future.decode = Some(ToonTextureDecode::Fetch(Box::pin(async move {
+				crate::platform::web::fetch_bytes(&asset_url, false).await
+			})));
+			texture_future
+		}
+	}
+
+	//==============================================================================
+	/// 아직 아무것도 맡기지 않은 텍스처 퓨처 짓기. (create_texture_async 와 create_texture_async_from_path 가 같이 쓴다)
+	//==============================================================================
+	pub(crate) fn create_texture_future(&self, gl: &crate::GlContext, options: ToonTextureOptions) -> ToonTextureFuture {
+		ToonTextureFuture {
+			gl_owner: crate::core::decodedimagestore::find_owner_context(gl),
+			options,
+			color_space: self.color_space,
+			upload_bytes_per_frame: TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME,
+			decode: None,
+			upload: None,
+			result: None,
+			texture_quality_tracker: self.texture_quality_tracker.clone(),
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처 지우기.
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지은 GL 컨텍스트.
+	/// - `texture`: 지울 텍스처.
+	//==============================================================================
+	pub fn delete_texture(&self, gl: &crate::GlContext, texture: GlTexture) {
+		self.texture_quality_tracker.remove(texture);
+		unsafe {
+			crate::core::glstatecache::delete_texture(gl, texture);
+		}
+	}
+
+	//==============================================================================
+	/// 꼭짓점 버퍼 만들기.
+	//==============================================================================
+	pub(crate) unsafe fn create_array_buffer(gl: &crate::GlContext, data: &[f32], usage: u32) -> Option<GlBuffer> {
+		let buffer = crate::core::glstatecache::create_buffer(gl).ok()?;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), usage);
+		Some(buffer)
+	}
+
+	//==============================================================================
+	/// 번호 버퍼 만들기. (지금 묶인 버텍스 어레이에 붙는다)
+	//==============================================================================
+	pub(crate) unsafe fn create_index_buffer(gl: &crate::GlContext, data: &[u32]) -> Option<GlBuffer> {
+		let buffer = crate::core::glstatecache::create_buffer(gl).ok()?;
+		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(buffer));
+		gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_slice_to_bytes(data), glow::STATIC_DRAW);
+		Some(buffer)
+	}
+
+	//==============================================================================
+	/// 모형 올리기. (몸이 비면 None)
+	/// - GL 버퍼나 버텍스 어레이를 짓다 실패하면 그때까지 지은 것을 지우고 None 을 돌려준다.
+	///
+	/// # 인자
+	/// - `gl`: 모형을 올릴 GL 컨텍스트.
+	/// - `arrays`: MeshBuilder::read_arrays 나 read_glb_arrays 의 결과.
+	///
+	/// # 돌려줌
+	/// GPU 에 올린 모형. (몸의 꼭짓점 번호가 비거나 GL 버퍼를 짓지 못하면 None)
+	//==============================================================================
+	pub fn create_mesh(&self, gl: &crate::GlContext, arrays: &ToonMeshArrays) -> Option<ToonMesh> {
+		Renderer3D::create_mesh_objects(gl, arrays)
+	}
+
+	//==============================================================================
+	/// 모형의 노멀 다시 올리기. (몸 꼭짓점 버퍼의 노멀 칸만 고침, 실행 중에 구면 노멀을 다시 굽는 슬라이더 같은 것, 원본 updateMeshNormals)
+	/// - 몸 꼭짓점은 VERTEX_FLOAT_COUNT 씩 이어 담겨 노멀이 꼭짓점마다 4 ~ 6 번째 수(바이트 12 ~ 23)에 든다. (attach_body_attributes 의 꼴)
+	/// - 처음 부를 때 몸 꼭짓점 버퍼를 GPU 에서 한 번 읽어 사본을 둔다. (glGetBufferSubData, WebGL2 의 getBufferSubData, 한 번 기다림) 부르지 않는 모형은 사본이 없다.
+	/// - 사본의 노멀 칸에 normals 를 쓰고, 고친 꼭짓점이 든 자리만 bufferSubData 로 올린다. 자리, 색, 재질, 무늬 칸은 사본 값 그대로라 바뀌지 않는다.
+	/// - 몸의 그리기, 인스턴스 그리기, 묶음 그리기가 모두 이 버퍼를 같이 쓴다. 바깥선 껍데기, 경계 구, 그림자 맵(깊이)은 노멀을 쓰지 않아 그대로다.
+	/// - 원래 노멀로 되돌리려면 처음 노멀(MeshBuilder::read_arrays 의 vertex_data 에서 읽어 둔 것)을 다시 올린다.
+	///
+	/// # 인자
+	/// - `gl`: 모형을 올린 GL 컨텍스트.
+	/// - `mesh`: create_mesh 의 결과.
+	/// - `normals`: 꼭짓점마다 노멀 [x, y, z]. (first_vertex 부터 normals.len() / 3 개, blend_sphere_normals 의 결과)
+	/// - `first_vertex`: 고칠 첫 꼭짓점 번호. (0 부터)
+	///
+	/// # 돌려줌
+	/// 고쳤으면 Ok. normals 가 셋씩 나뉘지 않거나 몸 꼭짓점 수를 넘으면 Err(까닭 글). (원본은 던진다)
+	///
+	/// # 예제
+	/// 슬라이더로 머리의 구면 노멀 몫을 바꿀 때마다 다시 올리기
+	/// ```rust,no_run
+	/// use vanilla::{blend_sphere_normals, create_faceted_chunk_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3, VERTEX_FLOAT_COUNT};
+	///
+	/// fn bake_head_normals(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_faceted_chunk_geometry(0.4, &[1.0, 0.92, 1.08, 0.96], [1.0, 1.1, 1.0]), &Matrix4::create_translation(0.0, 1.2, 0.0), "#f8e0c8", ToonPartOptions::default());
+	/// 	let arrays = builder.read_arrays();
+	/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+	/// 	let mut positions = Vec::new();
+	/// 	let mut original_normals = Vec::new();
+	/// 	for vertex in arrays.vertex_data.chunks(VERTEX_FLOAT_COUNT) {
+	/// 		positions.extend(vertex[0..3].iter().map(|value| *value as f64));
+	/// 		original_normals.extend(vertex[3..6].iter().map(|value| *value as f64));
+	/// 	}
+	/// 	let on_slider_change = |renderer: &ToonRenderer, blend: f64| renderer.update_mesh_normals(gl, &mesh, &blend_sphere_normals(&positions, Some(&original_normals), [0.0, 1.2, -0.05], blend), 0);
+	/// 	on_slider_change(&renderer, 0.8)?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.4, 2.5), Vector3::create(0.0, 1.2, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 30.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	on_slider_change(&renderer, 0.0)?;
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_mesh_normals(&self, gl: &crate::GlContext, mesh: &ToonMesh, normals: &[f32], first_vertex: usize) -> Result<(), String> {
+		let mut vertex_data_copy = mesh.vertex_data_copy.borrow_mut();
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.vertex_buffer));
+			if vertex_data_copy.is_none() {
+				let byte_length = gl.get_buffer_parameter_i32(glow::ARRAY_BUFFER, glow::BUFFER_SIZE).max(0) as usize;
+				let mut bytes = vec![0u8; byte_length];
+				gl.get_buffer_sub_data(glow::ARRAY_BUFFER, 0, &mut bytes);
+				*vertex_data_copy = Some(bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect());
+			}
+		}
+		let vertex_data_copy = vertex_data_copy.as_mut().unwrap();
+		let mesh_vertex_count = vertex_data_copy.len() / VERTEX_FLOAT_COUNT;
+		let vertex_count = normals.len() / 3;
+		if normals.len() % 3 != 0 || first_vertex > mesh_vertex_count || vertex_count > mesh_vertex_count - first_vertex {
+			return Err(format!("모형의 노멀을 고칠 자리가 맞지 않는다: {} 번부터 노멀 수 {} 개 (몸 꼭짓점 {} 개)", first_vertex, normals.len(), mesh_vertex_count));
+		}
+		if vertex_count == 0 {
+			return Ok(());
+		}
+		for (vertex_index, normal) in normals.chunks(3).enumerate() {
+			let vertex_offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT;
+			vertex_data_copy[vertex_offset + 3..vertex_offset + 6].copy_from_slice(normal);
+		}
+		// 고친 꼭짓점이 든 자리만 올린다.
+		let float_start = first_vertex * VERTEX_FLOAT_COUNT;
+		let float_end = (first_vertex + vertex_count) * VERTEX_FLOAT_COUNT;
+		unsafe {
+			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (float_start * 4) as i32, float_slice_to_bytes(&vertex_data_copy[float_start..float_end]));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 모형의 GL 객체 짓기. (create_mesh 의 몸, 짓다 실패하면 그때까지 지은 버퍼와 버텍스 어레이를 지운다)
+	//==============================================================================
+	pub(crate) fn create_mesh_objects(gl: &crate::GlContext, arrays: &ToonMeshArrays) -> Option<ToonMesh> {
+		if arrays.index_data.is_empty() {
+			return None;
+		}
+		let mut created_buffer_list = Vec::new();
+		let mut created_vertex_array_list = Vec::new();
+		let mesh = unsafe {
+			Renderer3D::build_mesh_objects(gl, arrays, &mut created_buffer_list, &mut created_vertex_array_list)
+		};
+		if mesh.is_none() {
+			unsafe {
+				crate::core::glstatecache::bind_vertex_array(gl, None);
+				for vertex_array in created_vertex_array_list {
+					crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
+				}
+				for buffer in created_buffer_list {
+					crate::core::glstatecache::delete_buffer(gl, buffer);
+				}
+			}
+		}
+		mesh
+	}
+
+	//==============================================================================
+	/// 모형의 버퍼와 버텍스 어레이 짓기. (지은 것을 차례로 created_* 에 적는다, 하나라도 짓지 못하면 None)
+	//==============================================================================
+	pub(crate) unsafe fn build_mesh_objects(gl: &crate::GlContext, arrays: &ToonMeshArrays, created_buffer_list: &mut Vec<GlBuffer>, created_vertex_array_list: &mut Vec<GlVertexArray>) -> Option<ToonMesh> {
+		let is_skinned = !arrays.skin_data.is_empty();
+		let vertex_count = arrays.vertex_data.len() / VERTEX_FLOAT_COUNT;
+		let has_uv = vertex_count > 0 && arrays.uv_data.len() >= vertex_count * 2;
+		let has_second_uv = has_uv && arrays.uv1_data.len() >= vertex_count * 2;
+		let (bounding_center, mut bounding_radius) = read_bounding_sphere(&arrays.vertex_data, VERTEX_FLOAT_COUNT);
+		if is_skinned {
+			bounding_radius *= 1.5;
+		}
+		bounding_radius += read_morph_extent(&arrays.morph_targets);
+		let mut buffer_list = Vec::new();
+
+		// 인스턴스 버퍼. (보통 그리기에서도 인스턴스 어트리뷰트가 켜져 있으므로 한 인스턴스 분량을 늘 채워 둔다, 비면 드라이버가 버퍼 밖을 읽는다)
+		let mut default_instance = Matrix4::default().elements.to_vec();
+		default_instance.extend_from_slice(&[1.0; 4]);
+		let instance_buffer = Renderer3D::create_array_buffer(gl, &default_instance, glow::DYNAMIC_DRAW)?;
+		created_buffer_list.push(instance_buffer);
+
+		// 몸.
+		let vertex_buffer = Renderer3D::create_array_buffer(gl, &arrays.vertex_data, glow::STATIC_DRAW)?;
+		created_buffer_list.push(vertex_buffer);
+		buffer_list.push(vertex_buffer);
+		let skin_buffer = if is_skinned {
+			let skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.skin_data, glow::STATIC_DRAW)?;
+			created_buffer_list.push(skin_buffer);
+			buffer_list.push(skin_buffer);
+			Some(skin_buffer)
+		}
+		else {
+			None
+		};
+		let uv_buffer = if has_uv {
+			let uv_buffer = Renderer3D::create_array_buffer(gl, &read_uv_data(&arrays.uv_data, if has_second_uv { Some(&arrays.uv1_data) } else { None }, vertex_count), glow::STATIC_DRAW)?;
+			created_buffer_list.push(uv_buffer);
+			buffer_list.push(uv_buffer);
+			Some(uv_buffer)
+		}
+		else {
+			None
+		};
+		let body_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
+		created_vertex_array_list.push(body_vertex_array);
+		crate::core::glstatecache::bind_vertex_array(gl, Some(body_vertex_array));
+		let body_index_buffer = Renderer3D::create_index_buffer(gl, &arrays.index_data)?;
+		created_buffer_list.push(body_index_buffer);
+		buffer_list.push(body_index_buffer);
+		let mut mesh = ToonMesh {
+			mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
+			body_vertex_array,
+			body_index_count: arrays.index_data.len() as i32,
+			outline_vertex_array: None,
+			outline_index_count: 0,
+			instance_buffer,
+			buffer_list: Vec::new(),
+			is_skinned,
+			has_uv,
+			has_second_uv,
+			bounding_center,
+			bounding_radius,
+			vertex_buffer,
+			vertex_data_copy: RefCell::new(None),
+			skin_buffer,
+			uv_buffer,
+			body_index_buffer,
+			outline_buffer: None,
+			outline_skin_buffer: None,
+			outline_index_buffer: None,
+			morph: None,
+			outline_morph: None,
+			morph_target_names: Vec::new(),
+			morph_weights: Vec::new(),
+		};
+		Renderer3D::attach_body_attributes(gl, &mesh);
+		Renderer3D::attach_instance_attributes(gl, instance_buffer);
+
+		// 바깥선 껍데기. (바탕 자리 3 과 미는 쪽 3, 미는 쪽은 지은 굵기의 사본 자리 - 바탕 자리, 바탕이 없으면 0)
+		if !arrays.outline_index_data.is_empty() {
+			let outline_buffer = Renderer3D::create_array_buffer(gl, &read_outline_vertex_data(&arrays.outline_vertex_data, &arrays.outline_base_data), glow::STATIC_DRAW)?;
+			created_buffer_list.push(outline_buffer);
+			buffer_list.push(outline_buffer);
+			if is_skinned && !arrays.outline_skin_data.is_empty() {
+				let outline_skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_skin_data, glow::STATIC_DRAW)?;
+				created_buffer_list.push(outline_skin_buffer);
+				buffer_list.push(outline_skin_buffer);
+				mesh.outline_skin_buffer = Some(outline_skin_buffer);
+			}
+			let outline_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
+			created_vertex_array_list.push(outline_vertex_array);
+			crate::core::glstatecache::bind_vertex_array(gl, Some(outline_vertex_array));
+			let outline_index_buffer = Renderer3D::create_index_buffer(gl, &arrays.outline_index_data)?;
+			created_buffer_list.push(outline_index_buffer);
+			buffer_list.push(outline_index_buffer);
+			mesh.outline_buffer = Some(outline_buffer);
+			mesh.outline_index_buffer = Some(outline_index_buffer);
+			Renderer3D::attach_outline_attributes(gl, &mesh);
+			Renderer3D::attach_instance_attributes(gl, instance_buffer);
+			mesh.outline_vertex_array = Some(outline_vertex_array);
+			mesh.outline_index_count = arrays.outline_index_data.len() as i32;
+		}
+		crate::core::glstatecache::bind_vertex_array(gl, None);
+		mesh.buffer_list = buffer_list;
+
+		// 모프 타깃. (몸과 바깥선 껍데기마다 실수 텍스처 하나)
+		Renderer3D::attach_morph_targets(gl, &mut mesh, arrays);
+		Some(mesh)
+	}
+
+	//==============================================================================
+	/// 모형에 모프 타깃 붙이기. (create_mesh 가 부른다, 배열에 모프 타깃이 없으면 하지 않는다)
+	/// - 몸은 arrays.morph_targets 와 morph_vertex_range, 껍데기는 outline_morph_targets 와 outline_morph_vertex_range 를 올린다. (MeshBuilder::read_arrays 의 꼴)
+	/// - 타깃이 TOON_MAXIMUM_MORPH_TARGETS 보다 많으면 앞의 것만 올리고 한 번 알린다. (모형은 그대로 그린다)
+	//==============================================================================
+	pub(crate) fn attach_morph_targets(gl: &crate::GlContext, mesh: &mut ToonMesh, arrays: &ToonMeshArrays) {
+		let morph_targets = &arrays.morph_targets;
+		if morph_targets.is_empty() {
+			return;
+		}
+		if morph_targets.len() > MORPH_TARGET_MAXIMUM {
+			eprintln!("ToonRenderer: 모프 타깃 {} 개 가운데 앞의 {} 개만 올립니다.", morph_targets.len(), MORPH_TARGET_MAXIMUM);
+		}
+		let target_count = morph_targets.len().min(MORPH_TARGET_MAXIMUM);
+		mesh.morph_target_names = morph_targets[..target_count].iter().map(|morph_target| morph_target.name.clone()).collect();
+		let mut morph_weights = vec![0.0f32; target_count];
+		for (index, weight) in arrays.morph_weights.iter().take(target_count).enumerate() {
+			morph_weights[index] = *weight;
+		}
+		mesh.morph_weights = morph_weights;
+		mesh.morph = Renderer3D::create_morph_texture(gl, morph_targets, arrays.morph_vertex_range, target_count);
+		if mesh.outline_vertex_array.is_some() {
+			mesh.outline_morph = Renderer3D::create_morph_texture(gl, &arrays.outline_morph_targets, arrays.outline_morph_vertex_range, target_count);
+		}
+	}
+
+	//==============================================================================
+	/// 모프 타깃 텍스처 짓기. (SkinnedModel::build_morph_texel_data 의 꼴, RGBA32F, 가까운 텍셀, 범위 밖은 끝 텍셀)
+	/// - 텍스처 높이(꼭짓점 범위 / 2048 을 올림한 행 수 x 2 x 타깃 수)가 기기의 MAX_TEXTURE_SIZE(WebGL2 최솟값 4096)를 넘으면 올리지 않고 한 번 알린다. (그 모형은 모프 없이 그린다)
+	/// - 타깃이나 범위가 없거나 텍스처를 짓지 못하면 None.
+	//==============================================================================
+	pub(crate) fn create_morph_texture(gl: &crate::GlContext, morph_targets: &[MorphTarget], vertex_range: (usize, usize), target_count: usize) -> Option<ToonMorphTexture> {
+		if morph_targets.is_empty() || vertex_range.1 == 0 {
+			return None;
+		}
+		let vertex_count = vertex_range.1;
+		let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+		let planned_height = vertex_count.div_ceil(vertex_count.clamp(1, 2048)) * 2 * target_count;
+		if maximum_texture_size > 0 && planned_height > maximum_texture_size as usize {
+			eprintln!("ToonRenderer: 모프 텍스처 높이 {} 가 이 기기의 MAX_TEXTURE_SIZE {} 를 넘어 모프 타깃을 올리지 않습니다. (꼭짓점 범위 {} 개, 타깃 {} 개)", planned_height, maximum_texture_size, vertex_count, target_count);
+			return None;
+		}
+		let (texture_width, rows_per_target, texel_data) = SkinnedModel::build_morph_texel_data(&morph_targets[..target_count.min(morph_targets.len())], vertex_count);
+		let texture_height = rows_per_target * 2 * target_count;
+		unsafe {
+			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
+			// create_texture 와 같이 제 유닛에 묶어 올리고 풀어 유닛 0 을 고른 채 둔다. (그리기 밖에서 불러도 엔진 2D 의 묶음을 건드리지 않는다)
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + MORPH_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, texture_width as i32, texture_height as i32, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(float_slice_to_bytes(&texel_data))));
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			Some(ToonMorphTexture { texture, texture_width, rows_per_target, first_vertex: vertex_range.0, vertex_count, target_count })
+		}
+	}
+
+	//==============================================================================
+	/// 몸의 꼭짓점, 뼈대, UV 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
+	//==============================================================================
+	pub(crate) unsafe fn attach_body_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
+		let stride = (VERTEX_FLOAT_COUNT * 4) as i32;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.vertex_buffer));
+		for (location, size, offset) in [(0u32, 3i32, 0i32), (1, 3, 12), (2, 3, 24), (3, 2, 36), (4, 4, 44)] {
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset);
+		}
+		if let Some(skin_buffer) = mesh.skin_buffer {
+			Renderer3D::attach_skin_attributes(gl, skin_buffer);
+		}
+		if let Some(uv_buffer) = mesh.uv_buffer {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(uv_buffer));
+			gl.enable_vertex_attrib_array(UV_LOCATION);
+			gl.vertex_attrib_pointer_f32(UV_LOCATION, if mesh.has_second_uv { 4 } else { 2 }, glow::FLOAT, false, if mesh.has_second_uv { 16 } else { 8 }, 0);
+		}
+		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(mesh.body_index_buffer));
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기의 바탕 자리와 미는 쪽(노멀 자리), 뼈대 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
+	//==============================================================================
+	pub(crate) unsafe fn attach_outline_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, mesh.outline_buffer);
+		gl.enable_vertex_attrib_array(0);
+		gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+		gl.enable_vertex_attrib_array(1);
+		gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+		if let Some(outline_skin_buffer) = mesh.outline_skin_buffer {
+			Renderer3D::attach_skin_attributes(gl, outline_skin_buffer);
+		}
+		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, mesh.outline_index_buffer);
+	}
+
+	//==============================================================================
+	/// 뼈대 번호와 무게의 버퍼를 지금 묶인 버텍스 어레이에 어트리뷰트로 붙이기.
+	//==============================================================================
+	pub(crate) unsafe fn attach_skin_attributes(gl: &crate::GlContext, skin_buffer: GlBuffer) {
+		let stride = (SKIN_FLOAT_COUNT * 4) as i32;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(skin_buffer));
+		gl.enable_vertex_attrib_array(5);
+		gl.vertex_attrib_pointer_f32(5, 4, glow::FLOAT, false, stride, 0);
+		gl.enable_vertex_attrib_array(6);
+		gl.vertex_attrib_pointer_f32(6, 4, glow::FLOAT, false, stride, 16);
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼를 지금 묶인 버텍스 어레이의 인스턴스 어트리뷰트로. (행렬 네 줄, 틴트, 인스턴스마다 하나씩)
+	//==============================================================================
+	pub(crate) unsafe fn attach_instance_attributes(gl: &crate::GlContext, instance_buffer: GlBuffer) {
+		let stride = (DEFAULT_INSTANCE_FLOAT_COUNT * 4) as i32;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer));
+		for column_index in 0..5u32 {
+			let location = INSTANCE_MATRIX_LOCATION + column_index;
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, (column_index * 16) as i32);
+			gl.vertex_attrib_divisor(location, 1);
+		}
+	}
+
+	//==============================================================================
+	/// 인스턴스 꼴의 버퍼를 지금 묶인 버텍스 어레이의 인스턴스 어트리뷰트로.
+	//==============================================================================
+	pub(crate) unsafe fn attach_layout_attributes(gl: &crate::GlContext, instance_layout: &InstanceLayout3D, buffer: GlBuffer) {
+		let stride = (instance_layout.get_float_count() * 4) as i32;
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
+		let attach = |location: u32, size: i32, float_offset: usize| {
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, (float_offset * 4) as i32);
+			gl.vertex_attrib_divisor(location, 1);
+		};
+		for attribute in instance_layout.get_attributes() {
+			if attribute.name == TOON_INSTANCE_MATRIX_NAME {
+				for column_index in 0..4u32 {
+					attach(INSTANCE_MATRIX_LOCATION + column_index, 4, attribute.offset + column_index as usize * 4);
+				}
+			}
+			else if attribute.name == TOON_INSTANCE_TINT_NAME {
+				attach(INSTANCE_TINT_LOCATION, 4, attribute.offset);
+			}
+			else if let Some(location) = attribute.location {
+				attach(location, attribute.size as i32, attribute.offset);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 모형과 인스턴스 버퍼를 함께 묶은 버텍스 어레이. (처음 그릴 때 짓고 인스턴스 버퍼에 담아 둔다, (몸, 바깥선))
+	//==============================================================================
+	pub(crate) fn read_instance_vertex_arrays(&self, gl: &crate::GlContext, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer) -> Option<(GlVertexArray, Option<GlVertexArray>)> {
+		instance_buffer.read_vertex_arrays(gl, mesh)
+	}
+
+	//==============================================================================
+	/// 모프 타깃의 차례 찾기. (이름이 같은 첫 타깃, 유니티 Mesh.GetBlendShapeIndex 와 같은 뜻, 원본은 없으면 -1)
+	/// - 그리기 꼴의 morph_weights 는 타깃 차례의 수 배열이다. 이 차례 칸에 가중치를 넣는다. (주지 않으면 ToonMesh::get_morph_weights)
+	///
+	/// # 인자
+	/// - `mesh`: create_mesh 의 결과.
+	/// - `target_name`: 타깃 이름. (GLB 의 mesh.extras.targetNames, MeshBuilder::add_morph_targets 의 name)
+	///
+	/// # 돌려줌
+	/// 타깃 차례. (없으면 None)
+	///
+	/// # 예제
+	/// 코드로 지은 모프 타깃을 이름으로 찾아 반만 걸어 그리기
+	/// ```rust,no_run
+	/// use std::f64::consts::PI;
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, MorphTarget, ToonDrawOptions, ToonRenderer, Vector3};
+	///
+	/// fn draw_stretched(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	let sphere = create_sphere_geometry(0.5, 24, 16, PI);
+	/// 	let first_vertex = builder.get_vertex_count();
+	/// 	builder.add_triangles(&sphere.positions, &sphere.normals, &sphere.indices, &Matrix4::create_identity(), [0.95, 0.85, 0.75], 0.0, false, None, None);
+	/// 	let mut position_deltas = vec![0.0; sphere.positions.len()];
+	/// 	for point_index in (1..position_deltas.len()).step_by(3) {
+	/// 		position_deltas[point_index] = sphere.positions[point_index] * 0.5;
+	/// 	}
+	/// 	builder.add_morph_targets(first_vertex, &[MorphTarget { name: String::from("stretch"), position_deltas, normal_deltas: None }], &Matrix4::create_identity(), None)?;
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let mut morph_weights = vec![0.0f32; mesh.get_morph_target_names().len()];
+	/// 	morph_weights[renderer.get_morph_target_index(&mesh, "stretch").ok_or("no target")?] = 0.5;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.5, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { morph_weights: Some(&morph_weights), ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	assert!(renderer.get_morph_target_index(&mesh, "missing").is_none());
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_morph_target_index(&self, mesh: &ToonMesh, target_name: &str) -> Option<usize> {
+		mesh.morph_target_names.iter().position(|morph_target_name| morph_target_name == target_name)
+	}
+
+	//==============================================================================
+	/// 모형 지우기.
+	///
+	/// # 인자
+	/// - `gl`: 모형을 올린 GL 컨텍스트.
+	/// - `mesh`: create_mesh 의 결과.
+	//==============================================================================
+	pub fn delete_mesh(&self, gl: &crate::GlContext, mesh: ToonMesh) {
+		unsafe {
+			for morph in [mesh.morph, mesh.outline_morph].into_iter().flatten() {
+				crate::core::glstatecache::delete_texture(gl, morph.texture);
+			}
+			crate::core::glstatecache::delete_vertex_array(gl, mesh.body_vertex_array);
+			if let Some(outline_vertex_array) = mesh.outline_vertex_array {
+				crate::core::glstatecache::delete_vertex_array(gl, outline_vertex_array);
+			}
+			crate::core::glstatecache::delete_buffer(gl, mesh.instance_buffer);
+			for buffer in mesh.buffer_list {
+				crate::core::glstatecache::delete_buffer(gl, buffer);
+			}
+		}
+	}
+}
+
+
+//==============================================================================
+/// 인스턴스 어트리뷰트 하나. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
+///
+/// # 예제
+/// 사용자 어트리뷰트의 자리 읽기
+/// ```rust
+/// use vanilla::InstanceLayout3D;
+///
+/// let layout = InstanceLayout3D::new(&[("instanceMatrix", 16), ("instanceShape", 4)]).unwrap();
+/// let attributes = layout.get_attributes();
+/// assert_eq!(attributes[0].location, None);
+/// assert_eq!((attributes[1].offset, attributes[1].location), (16, Some(13)));
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToonInstanceAttribute {
+	/// 이름. (셰이더의 in 이름, instanceMatrix 와 instanceTint 는 엔진이 읽는다)
+	pub name: String,
+	/// 수 개수. (instanceMatrix 16, instanceTint 4, 사용자 어트리뷰트 1 ~ 4)
+	pub size: usize,
+	/// 인스턴스 하나 안에서의 자리. (수 단위)
+	pub offset: usize,
+	/// 어트리뷰트 자리. (사용자 어트리뷰트와 instanceLineId 만 Some, 사용자 어트리뷰트는 TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION 부터 차례로)
+	pub location: Option<u32>,
+}
+
+//==============================================================================
+/// 인스턴스 꼴. (어트리뷰트 이름과 크기의 차례, Renderer3D::create_instance_buffer 와 ToonRenderer::draw_mesh_instance_buffer 가 쓴다, 옛 이름 ToonInstanceLayout 은 같은 타입)
+///
+/// # 예제
+/// 행렬 없이 자리와 크기만 담는 꼴
+/// ```rust,no_run
+/// use vanilla::{InstanceLayout3D, ToonBufferUsage, ToonInstanceBuffer, ToonMaterialChunks, ToonRenderer};
+///
+/// fn create_scatter(gl: &vanilla::GlContext, renderer: &mut ToonRenderer) -> Result<ToonInstanceBuffer, String> {
+/// 	let instance_layout = InstanceLayout3D::new(&[("instanceOffset", 3), ("instanceScale", 1), ("instanceTint", 4)])?;
+/// 	let material = renderer.create_material(ToonMaterialChunks {
+/// 		name: String::from("scatter"),
+/// 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition = vertex.localPosition * instanceScale + instanceOffset; }"),
+/// 		..ToonMaterialChunks::default()
+/// 	});
+/// 	renderer.prepare_material(gl, Some(&material), Some(&instance_layout), false);
+/// 	let data = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.5, 1.0, 0.6, 0.6, 1.0];
+/// 	renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Debug)]
+pub struct InstanceLayout3D {
+	id: u32,
+	attribute_list: Vec<ToonInstanceAttribute>,
+	float_count: usize,
+	has_matrix: bool,
+	has_tint: bool,
+	has_line_id: bool,
+}
+
+//==============================================================================
+/// 셰이더 이름으로 쓸 수 있는지. (글자나 _ 로 시작하고 글자, 숫자, _ 만)
+//==============================================================================
+fn is_shader_name(name: &str) -> bool {
+	let mut characters = name.chars();
+	match characters.next() {
+		Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+			characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+		}
+		_ => {
+			false
+		}
+	}
+}
+
+impl InstanceLayout3D {
+	//==============================================================================
+	/// 생성. ((이름, 크기) 목록, 이름이 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 너무 많으면 Err)
+	///
+	/// # 인자
+	/// - `attributes`: (이름, 크기) 의 배열.
+	///
+	/// # 돌려줌
+	/// 지은 꼴. 이름이 셰이더 이름이 아니거나 겹치거나, 크기가 맞지 않거나, 사용자 어트리뷰트가 TOON_MAXIMUM_INSTANCE_ATTRIBUTES 개를 넘으면 Err(까닭 글).
+	//==============================================================================
+	pub fn new(attributes: &[(&str, usize)]) -> Result<InstanceLayout3D, String> {
+		let mut attribute_list = Vec::new();
+		let mut float_count = 0;
+		let mut has_matrix = false;
+		let mut has_tint = false;
+		let mut name_set = HashSet::new();
+		let mut custom_count = 0usize;
+		let has_line_id = attributes.iter().any(|(name, _)| *name == TOON_INSTANCE_LINE_ID_NAME);
+		let maximum_custom_count = if has_line_id { TOON_MAXIMUM_INSTANCE_ATTRIBUTES - 1 } else { TOON_MAXIMUM_INSTANCE_ATTRIBUTES };
+		for (name, size) in attributes.iter().copied() {
+			if !is_shader_name(name) || !name_set.insert(name) {
+				return Err(format!("인스턴스 어트리뷰트 이름이 맞지 않는다: {}", name));
+			}
+			let mut location = None;
+			if name == TOON_INSTANCE_MATRIX_NAME {
+				if size != 16 {
+					return Err(String::from("instanceMatrix 의 크기는 16 이다."));
+				}
+				has_matrix = true;
+			}
+			else if name == TOON_INSTANCE_TINT_NAME {
+				if size != 4 {
+					return Err(String::from("instanceTint 의 크기는 4 이다."));
+				}
+				has_tint = true;
+			}
+			else if name == TOON_INSTANCE_LINE_ID_NAME {
+				if size != 1 {
+					return Err(String::from("instanceLineId 의 크기는 1 이다."));
+				}
+				location = Some(TOON_INSTANCE_LINE_ID_LOCATION);
+			}
+			else {
+				if !(1..=4).contains(&size) {
+					return Err(format!("인스턴스 어트리뷰트 {} 의 크기는 1 ~ 4 이다.", name));
+				}
+				if custom_count >= maximum_custom_count {
+					return Err(format!("사용자 인스턴스 어트리뷰트는 {} 개까지다. (instanceLineId 가 있으면 하나 적다)", maximum_custom_count));
+				}
+				location = Some(TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION + custom_count as u32);
+				custom_count += 1;
+			}
+			attribute_list.push(ToonInstanceAttribute { name: String::from(name), size, offset: float_count, location });
+			float_count += size;
+		}
+		Ok(InstanceLayout3D { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id })
+	}
+
+	//==============================================================================
+	/// 번호 반환. (꼴마다 다르다)
+	///
+	/// # 돌려줌
+	/// 꼴 번호.
+	//==============================================================================
+	pub fn get_id(&self) -> u32 {
+		self.id
+	}
+
+	//==============================================================================
+	/// 어트리뷰트 목록 반환.
+	///
+	/// # 돌려줌
+	/// 어트리뷰트 목록. (offset 은 수 단위, location 은 사용자 어트리뷰트만 Some)
+	//==============================================================================
+	pub fn get_attributes(&self) -> &[ToonInstanceAttribute] {
+		&self.attribute_list
+	}
+
+	//==============================================================================
+	/// 인스턴스 하나의 수 개수.
+	///
+	/// # 돌려줌
+	/// 인스턴스 하나의 수 개수.
+	//==============================================================================
+	pub fn get_float_count(&self) -> usize {
+		self.float_count
+	}
+
+	//==============================================================================
+	/// 모형 행렬이 있는지.
+	///
+	/// # 돌려줌
+	/// instanceMatrix 가 있으면 true.
+	//==============================================================================
+	pub fn has_matrix(&self) -> bool {
+		self.has_matrix
+	}
+
+	//==============================================================================
+	/// 틴트가 있는지.
+	///
+	/// # 돌려줌
+	/// instanceTint 가 있으면 true.
+	//==============================================================================
+	pub fn has_tint(&self) -> bool {
+		self.has_tint
+	}
+
+	//==============================================================================
+	/// 인스턴스마다의 선 번호가 있는지.
+	///
+	/// # 돌려줌
+	/// instanceLineId 가 있으면 true.
+	//==============================================================================
+	pub fn has_line_id(&self) -> bool {
+		self.has_line_id
+	}
+
+	//==============================================================================
+	/// 사용자 어트리뷰트의 셰이더 선언. (in float / vec2 / vec3 / vec4 이름;)
+	///
+	/// # 돌려줌
+	/// 사용자 어트리뷰트마다 한 줄인 in 선언. (없으면 빈 글)
+	//==============================================================================
+	pub fn read_declaration_source(&self) -> String {
+		let type_names = ["", "float", "vec2", "vec3", "vec4"];
+		let mut source = String::new();
+		for attribute in self.attribute_list.iter() {
+			if attribute.location.is_none() {
+				continue;
+			}
+			source.push_str(&format!("in {} {};\n", type_names[attribute.size], attribute.name));
+		}
+		source
+	}
+}
+
+//==============================================================================
+/// GPU 에 올린 모형.
+///
+/// # 예제
+/// 부품 둘을 한 모형으로 올리고 다 쓰면 지우기
+/// ```rust,no_run
+/// use vanilla::{create_box_geometry, create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions, ToonRenderer};
+///
+/// fn upload_mesh(gl: &vanilla::GlContext, renderer: &ToonRenderer) {
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#d06060", ToonPartOptions::default());
+/// 	builder.add_part(&create_sphere_geometry(0.4, 16, 12, std::f64::consts::PI), &Matrix4::create_translation(0.0, 0.9, 0.0), "#f0c8a0", ToonPartOptions::default());
+/// 	if let Some(mesh) = renderer.create_mesh(gl, &builder.read_arrays()) {
+/// 		let (center, radius) = mesh.get_bounding_sphere();
+/// 		let (body_index_count, outline_index_count) = mesh.get_index_counts();
+/// 		println!("{:?} {} {} {} {}", center, radius, body_index_count, outline_index_count, mesh.has_outline());
+/// 		renderer.delete_mesh(gl, mesh);
+/// 	}
+/// }
+/// ```
+//==============================================================================
+pub struct ToonMesh {
+	pub(crate) mesh_id: u64,
+	pub(crate) body_vertex_array: GlVertexArray,
+	pub(crate) body_index_count: i32,
+	pub(crate) outline_vertex_array: Option<GlVertexArray>,
+	pub(crate) outline_index_count: i32,
+	pub(crate) instance_buffer: GlBuffer,
+	pub(crate) buffer_list: Vec<GlBuffer>,
+	pub(crate) is_skinned: bool,
+	pub(crate) has_uv: bool,
+	pub(crate) has_second_uv: bool,
+	pub(crate) bounding_center: [f64; 3],
+	pub(crate) bounding_radius: f64,
+	pub(crate) vertex_buffer: GlBuffer,
+	/// 몸 꼭짓점 버퍼의 사본. (update_mesh_normals 를 처음 부를 때만 GPU 에서 한 번 읽어 둔다, 그 전에는 None, delete_mesh 가 모형과 함께 버린다)
+	pub(crate) vertex_data_copy: RefCell<Option<Vec<f32>>>,
+	pub(crate) skin_buffer: Option<GlBuffer>,
+	pub(crate) uv_buffer: Option<GlBuffer>,
+	pub(crate) body_index_buffer: GlBuffer,
+	pub(crate) outline_buffer: Option<GlBuffer>,
+	pub(crate) outline_skin_buffer: Option<GlBuffer>,
+	pub(crate) outline_index_buffer: Option<GlBuffer>,
+	/// 몸의 모프 타깃 텍스처. (모프 타깃이 없으면 None)
+	pub(crate) morph: Option<ToonMorphTexture>,
+	/// 바깥선 껍데기의 모프 타깃 텍스처. (같은 꼴, 타깃 차례는 몸과 같다, 없으면 None)
+	pub(crate) outline_morph: Option<ToonMorphTexture>,
+	/// 모프 타깃 이름. (타깃 차례, get_morph_target_index 가 찾는다)
+	pub(crate) morph_target_names: Vec<String>,
+	/// 꼴에 morph_weights 를 주지 않은 그리기의 가중치. (타깃 차례, GLB 의 mesh.weights, 고치면 그 뒤 그리기에 걸린다)
+	pub(crate) morph_weights: Vec<f32>,
+}
+
+//==============================================================================
+/// 모형의 모프 타깃 텍스처. (원본 mesh.morph 와 mesh.outlineMorph 의 { texture, textureWidth, rowsPerTarget, firstVertex, vertexCount, targetCount })
+/// - SkinnedModel::build_morph_texel_data 의 꼴이다. (RGBA32F, 가까운 텍셀, 높이는 rows_per_target x 2 x target_count)
+/// - 델타가 든 꼭짓점 범위(first_vertex 부터 vertex_count 개)만 담는다. 셰이더(TOON_MORPH_GLSL)가 그 밖의 꼭짓점은 건너뛴다.
+///
+/// # 예제
+/// 모형의 모프 텍스처 크기 보기
+/// ```rust,no_run
+/// use vanilla::ToonMesh;
+///
+/// fn describe_morph(mesh: &ToonMesh) {
+/// 	if let Some(morph) = mesh.get_morph() {
+/// 		println!("{} targets, vertices {}..{}, {} x {}", morph.target_count, morph.first_vertex, morph.first_vertex + morph.vertex_count, morph.texture_width, morph.rows_per_target * 2 * morph.target_count);
+/// 	}
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub struct ToonMorphTexture {
+	/// 실수 텍스처.
+	pub texture: GlTexture,
+	/// 텍스처 너비. (꼭짓점 수를 1 ~ 2048 로 자른 값)
+	pub texture_width: usize,
+	/// 타깃 하나의 위치(또는 노멀) 블록의 행 수.
+	pub rows_per_target: usize,
+	/// 델타가 든 첫 꼭짓점.
+	pub first_vertex: usize,
+	/// 델타가 든 꼭짓점 수.
+	pub vertex_count: usize,
+	/// 올린 타깃 수. (TOON_MAXIMUM_MORPH_TARGETS 까지)
+	pub target_count: usize,
+}
+
+impl ToonMesh {
+	//==============================================================================
+	/// 뼈대로 움직이는 모형인지.
+	///
+	/// # 돌려줌
+	/// 뼈대(skin_data)가 있으면 true.
+	//==============================================================================
+	pub fn is_skinned(&self) -> bool {
+		self.is_skinned
+	}
+
+	//==============================================================================
+	/// 텍스처 좌표가 있는지.
+	///
+	/// # 돌려줌
+	/// 꼭짓점마다 UV 가 있으면 true.
+	//==============================================================================
+	pub fn has_uv(&self) -> bool {
+		self.has_uv
+	}
+
+	//==============================================================================
+	/// 경계 구. (모형 좌표의 가운데와 반지름, 뼈대 모형은 쉬는 자세의 1.5 배)
+	///
+	/// # 돌려줌
+	/// (모형 좌표의 가운데 [x, y, z], 반지름)
+	//==============================================================================
+	pub fn get_bounding_sphere(&self) -> ([f64; 3], f64) {
+		(self.bounding_center, self.bounding_radius)
+	}
+
+	//==============================================================================
+	/// 몸과 바깥선 껍데기의 꼭짓점 번호 수.
+	///
+	/// # 돌려줌
+	/// (몸의 꼭짓점 번호 수, 바깥선 껍데기의 꼭짓점 번호 수)
+	//==============================================================================
+	pub fn get_index_counts(&self) -> (usize, usize) {
+		(self.body_index_count as usize, self.outline_index_count as usize)
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기가 있는지.
+	///
+	/// # 돌려줌
+	/// 바깥선 껍데기가 있으면 true.
+	//==============================================================================
+	pub fn has_outline(&self) -> bool {
+		self.outline_vertex_array.is_some()
+	}
+
+	//==============================================================================
+	/// 모프 타깃 이름. (원본 mesh.morphTargetNames, 타깃 차례, 모프 타깃이 없으면 빈 것)
+	///
+	/// # 돌려줌
+	/// 타깃 차례의 이름. (TOON_MAXIMUM_MORPH_TARGETS 개까지)
+	//==============================================================================
+	pub fn get_morph_target_names(&self) -> &[String] {
+		&self.morph_target_names
+	}
+
+	//==============================================================================
+	/// 모형의 기본 모프 가중치. (원본 mesh.morphWeights, 꼴에 morph_weights 를 주지 않은 그리기가 쓴다, 처음은 GLB 의 mesh.weights)
+	///
+	/// # 돌려줌
+	/// 타깃 차례의 가중치.
+	//==============================================================================
+	pub fn get_morph_weights(&self) -> &[f32] {
+		&self.morph_weights
+	}
+
+	//==============================================================================
+	/// 모형의 기본 모프 가중치 고치기. (원본 mesh.morphWeights 칸 쓰기, 고치면 그 뒤 그리기에 걸린다)
+	///
+	/// # 돌려줌
+	/// 타깃 차례의 가중치. (고칠 수 있는 것)
+	///
+	/// # 예제
+	/// 이름으로 찾은 타깃의 기본 가중치를 1 로
+	/// ```rust,no_run
+	/// use vanilla::{ToonMesh, ToonRenderer};
+	///
+	/// fn smile(renderer: &ToonRenderer, mesh: &mut ToonMesh) {
+	/// 	if let Some(target_index) = renderer.get_morph_target_index(mesh, "happy") {
+	/// 		mesh.get_morph_weights_mut()[target_index] = 1.0;
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_morph_weights_mut(&mut self) -> &mut [f32] {
+		&mut self.morph_weights
+	}
+
+	//==============================================================================
+	/// 몸의 모프 타깃 텍스처. (원본 mesh.morph)
+	///
+	/// # 돌려줌
+	/// 모프 타깃 텍스처. (모프 타깃이 없거나 텍스처를 올리지 못했으면 None)
+	//==============================================================================
+	pub fn get_morph(&self) -> Option<&ToonMorphTexture> {
+		self.morph.as_ref()
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기의 모프 타깃 텍스처. (원본 mesh.outlineMorph)
+	///
+	/// # 돌려줌
+	/// 모프 타깃 텍스처. (껍데기나 껍데기 모프 타깃이 없으면 None)
+	//==============================================================================
+	pub fn get_outline_morph(&self) -> Option<&ToonMorphTexture> {
+		self.outline_morph.as_ref()
+	}
+
+	//==============================================================================
+	/// 몸의 버텍스 어레이와 번호 수. (화면 공간 바깥선이 같은 모형을 한 번 더 그릴 때)
+	//==============================================================================
+	pub(crate) fn get_body(&self) -> (GlVertexArray, i32) {
+		(self.body_vertex_array, self.body_index_count)
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼. (행렬 16, 틴트 4 씩)
+	//==============================================================================
+	pub(crate) fn get_instance_buffer(&self) -> GlBuffer {
+		self.instance_buffer
+	}
+
+	//==============================================================================
+	/// 모형 번호 반환. (지을 때마다 새 번호, 그림자 캐시가 드리우개의 모형을 견준다)
+	//==============================================================================
+	pub(crate) fn get_mesh_id(&self) -> u64 {
+		self.mesh_id
+	}
+}
+
+//==============================================================================
+/// 영구 인스턴스 버퍼. (create_instance_buffer 의 결과, 모형마다 함께 묶은 버텍스 어레이를 처음 그릴 때 지어 둔다)
+///
+/// # 예제
+/// 나무 아홉 그루의 행렬과 틴트를 한 번 올리기
+/// ```rust,no_run
+/// use vanilla::{Matrix4, ToonBufferUsage, ToonDrawOptions, ToonMesh, ToonRenderer};
+///
+/// fn draw_trees(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, mesh: &ToonMesh, view_projection_matrix: &Matrix4) -> Result<(), String> {
+/// 	let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4)])?;
+/// 	let mut data: Vec<f32> = Vec::new();
+/// 	for index in 0..9 {
+/// 		let model_matrix = Matrix4::create_translation((index % 3) as f64 - 1.0, 0.0, (index / 3) as f64 - 1.0);
+/// 		data.extend_from_slice(model_matrix.get_elements());
+/// 		data.extend_from_slice(&[1.0, 1.0 - index as f32 * 0.05, 1.0, 1.0]);
+/// 	}
+/// 	let instance_buffer = renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)?;
+/// 	renderer.begin_frame(gl, view_projection_matrix);
+/// 	renderer.draw_mesh_instance_buffer(gl, mesh, &instance_buffer, instance_buffer.get_instance_count(), ToonDrawOptions::default());
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_instance_buffer(gl, instance_buffer);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+pub struct ToonInstanceBuffer {
+	pub(crate) layout: InstanceLayout3D,
+	pub(crate) buffer: GlBuffer,
+	pub(crate) usage: u32,
+	pub(crate) float_count: Cell<usize>,
+	pub(crate) vertex_array_list: RefCell<Vec<(u64, GlVertexArray, Option<GlVertexArray>)>>,
+	pub(crate) id: u64,
+	pub(crate) generation: Cell<u64>,
+	pub(crate) bounds: Cell<Option<ToonInstanceBounds>>,
+	pub(crate) data: RefCell<Option<Vec<f32>>>,
+}
+
+// 인스턴스 버퍼마다 다른 번호를 주는 셈. (그림자 캐시가 버퍼를 알아본다, 지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)
+static NEXT_INSTANCE_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+//==============================================================================
+/// 인스턴스 버퍼 전체의 경계. (꼴에 행렬이 있을 때만, 자리들의 상자 가운데와 가장 먼 자리까지의 거리, 가장 큰 크기, 원본 bounds)
+/// - 어느 모형으로 그려도 쓰도록 모형의 경계 구는 그릴 때 더한다. (read_instance_buffer_sphere)
+///
+/// # 예제
+/// 경계 값 만들기
+/// ```rust
+/// use vanilla::ToonInstanceBounds;
+///
+/// let bounds = ToonInstanceBounds { center: [0.0, 1.0, 0.0], radius: 5.0, scale: 2.0 };
+/// assert_eq!(bounds.radius, 5.0);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+
+pub struct ToonInstanceBounds {
+	/// 자리들의 상자 가운데.
+	pub center: [f64; 3],
+	/// 가운데에서 가장 먼 자리까지의 거리.
+	pub radius: f64,
+	/// 인스턴스 행렬의 가장 큰 크기.
+	pub scale: f64,
+}
+
+//==============================================================================
+/// 인스턴스 버퍼 전체의 경계 셈. (원본 readInstanceBounds)
+///
+/// # 인자
+/// - `instance_layout`: 버퍼의 인스턴스 꼴.
+/// - `data`: 꼴의 수 개수씩 인스턴스를 이어 담은 수.
+///
+/// # 돌려줌
+/// 경계. 행렬이 없거나 인스턴스가 없으면 None.
+//==============================================================================
+fn read_instance_bounds(instance_layout: &InstanceLayout3D, data: &[f32]) -> Option<ToonInstanceBounds> {
+	if !instance_layout.has_matrix() {
+		return None;
+	}
+	let float_count = instance_layout.get_float_count();
+	let instance_count = data.len() / float_count.max(1);
+	if instance_count == 0 {
+		return None;
+	}
+	let matrix_offset = instance_layout.get_attributes().iter().find(|attribute| attribute.name == TOON_INSTANCE_MATRIX_NAME).map(|attribute| attribute.offset).unwrap_or(0);
+	let mut minimum = [f64::INFINITY; 3];
+	let mut maximum = [f64::NEG_INFINITY; 3];
+	let mut scale = 0.0f64;
+	for instance_index in 0..instance_count {
+		let offset = instance_index * float_count + matrix_offset;
+		for axis in 0..3 {
+			let value = data[offset + 12 + axis] as f64;
+			minimum[axis] = minimum[axis].min(value);
+			maximum[axis] = maximum[axis].max(value);
+		}
+		scale = scale.max(read_maximum_scale_of(&data[offset..offset + 16]));
+	}
+	let center = [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5, (minimum[2] + maximum[2]) * 0.5];
+	let mut radius = 0.0f64;
+	for instance_index in 0..instance_count {
+		let offset = instance_index * float_count + matrix_offset;
+		radius = radius.max(crate::base::trigonometry::hypot_list(&[data[offset + 12] as f64 - center[0], data[offset + 13] as f64 - center[1], data[offset + 14] as f64 - center[2]]));
+	}
+	Some(ToonInstanceBounds { center, radius, scale })
+}
+
+impl ToonInstanceBuffer {
+	//==============================================================================
+	/// 인스턴스 꼴 반환.
+	///
+	/// # 돌려줌
+	/// 버퍼의 인스턴스 꼴.
+	//==============================================================================
+	pub fn get_layout(&self) -> &InstanceLayout3D {
+		&self.layout
+	}
+
+	//==============================================================================
+	/// 담은 수 개수.
+	///
+	/// # 돌려줌
+	/// 담은 수 개수.
+	//==============================================================================
+	pub fn get_float_count(&self) -> usize {
+		self.float_count.get()
+	}
+
+	//==============================================================================
+	/// 담은 인스턴스 수. (수 개수를 꼴의 수 개수로 나눈 것)
+	///
+	/// # 돌려줌
+	/// 담은 인스턴스 수.
+	//==============================================================================
+	pub fn get_instance_count(&self) -> usize {
+		self.float_count.get() / self.layout.get_float_count().max(1)
+	}
+
+	//==============================================================================
+	/// 버퍼 번호. (버퍼마다 다르다, 그림자 캐시가 버퍼를 알아본다)
+	///
+	/// # 돌려줌
+	/// 버퍼 번호.
+	//==============================================================================
+	pub fn get_id(&self) -> u64 {
+		self.id
+	}
+
+	//==============================================================================
+	/// 고친 횟수. (update_instance_buffer 와 update_instance_buffer_range 마다 1 씩 는다, 그림자 캐시가 버퍼 바뀜을 안다)
+	///
+	/// # 돌려줌
+	/// 고친 횟수.
+	//==============================================================================
+	pub fn get_generation(&self) -> u64 {
+		self.generation.get()
+	}
+
+	//==============================================================================
+	/// 버퍼 전체의 경계. (꼴에 행렬이 있을 때만)
+	///
+	/// # 돌려줌
+	/// 경계. 행렬이 없거나 인스턴스가 없으면 None.
+	//==============================================================================
+	pub fn get_bounds(&self) -> Option<ToonInstanceBounds> {
+		self.bounds.get()
+	}
+
+	//==============================================================================
+	/// 경계를 다시 셀 사본. (꼴에 행렬이 있을 때만, 고치지 않는다)
+	///
+	/// # 돌려줌
+	/// 수 사본. 행렬이 없으면 None.
+	//==============================================================================
+	pub fn get_data(&self) -> Option<std::cell::Ref<'_, [f32]>> {
+		std::cell::Ref::filter_map(self.data.borrow(), |data| data.as_deref()).ok()
+	}
+
+	//==============================================================================
+	/// 모형과 함께 묶은 버텍스 어레이. (몸, 바깥선, 처음 부를 때 지어 담아 둔다, 그리는 길이 모두 이것을 같이 쓰고 다시 올리지 않는다)
+	//==============================================================================
+	pub(crate) fn read_vertex_arrays(&self, gl: &crate::GlContext, mesh: &ToonMesh) -> Option<(GlVertexArray, Option<GlVertexArray>)> {
+		if let Some((_, body_vertex_array, outline_vertex_array)) = self.vertex_array_list.borrow().iter().find(|entry| entry.0 == mesh.mesh_id) {
+			return Some((*body_vertex_array, *outline_vertex_array));
+		}
+		unsafe {
+			let body_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
+			crate::core::glstatecache::bind_vertex_array(gl, Some(body_vertex_array));
+			Renderer3D::attach_body_attributes(gl, mesh);
+			Renderer3D::attach_layout_attributes(gl, &self.layout, self.buffer);
+			let mut outline_vertex_array = None;
+			if mesh.outline_vertex_array.is_some() {
+				// 바깥선 쪽을 짓지 못하면 먼저 지은 몸 쪽을 지운다.
+				let vertex_array = match crate::core::glstatecache::create_vertex_array(gl) {
+					Ok(vertex_array) => {
+						vertex_array
+					}
+					Err(_) => {
+						crate::core::glstatecache::bind_vertex_array(gl, None);
+						crate::core::glstatecache::delete_vertex_array(gl, body_vertex_array);
+						return None;
+					}
+				};
+				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+				Renderer3D::attach_outline_attributes(gl, mesh);
+				Renderer3D::attach_layout_attributes(gl, &self.layout, self.buffer);
+				outline_vertex_array = Some(vertex_array);
+			}
+			crate::core::glstatecache::bind_vertex_array(gl, None);
+			self.vertex_array_list.borrow_mut().push((mesh.mesh_id, body_vertex_array, outline_vertex_array));
+			Some((body_vertex_array, outline_vertex_array))
+		}
+	}
+}
+
+//==============================================================================
+/// 텍스처를 지을 때의 꼴. (밉맵, 되풀이, 고르게 읽기, 이방성)
+/// - 이방성(anisotropy)은 이 텍스처의 이방성이다. (2 ~ 16, 기본 0 걸지 않음, 밉맵을 짓고 고르게 읽는 텍스처만, 바닥과 길처럼 비스듬히 보는 텍스처에 준다)
+///   기기 한도로 자르고, 품질 항목 TextureAnisotropy 가 0(텍스처마다)이면 이 값을, 1(끔)이나 2 ~ 16 이면 품질 값을 쓴다.
+///
+/// # 예제
+/// 2x2 매트캡을 밉맵 없이 가장자리 붙임으로 짓기
+/// ```rust,no_run
+/// use vanilla::core::graphic::GlTexture;
+/// use vanilla::{ToonRenderer, ToonTextureOptions};
+///
+/// fn create_matcap_texture(gl: &vanilla::GlContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+/// 	let pixels = [60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255];
+/// 	renderer.create_texture(gl, 2, 2, &pixels, ToonTextureOptions { is_mipmapped: false, is_repeated: false, ..ToonTextureOptions::default() })
+/// }
+/// ```
+///
+/// 바닥 텍스처에 이방성 8 주기
+/// ```rust,no_run
+/// use vanilla::core::graphic::GlTexture;
+/// use vanilla::{ToonRenderer, ToonTextureOptions};
+///
+/// fn create_floor_texture(gl: &vanilla::GlContext, renderer: &ToonRenderer, pixels: &[u8]) -> Result<GlTexture, String> {
+/// 	renderer.create_texture(gl, 256, 256, pixels, ToonTextureOptions { anisotropy: 8, ..ToonTextureOptions::default() })
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToonTextureOptions {
+	/// 밉맵을 지을지. (기본 true)
+	pub is_mipmapped: bool,
+	/// 되풀이할지. (기본 true, false 면 가장자리 붙임)
+	pub is_repeated: bool,
+	/// 고르게 읽을지. (기본 true, false 면 가까운 화소)
+	pub is_filtered: bool,
+	/// 색인지. (기본 true 면 색, false 면 노멀이나 마스크 같은 자료, 선형 색 공간에서만 가른다: 색은 SRGB8_ALPHA8, 자료는 RGBA8, 감마 색 공간은 늘 RGBA)
+	pub is_color_data: bool,
+	/// 이 텍스처의 이방성. (기본 0 걸지 않음, 2 ~ 16 이 흔하다, 1 이하는 걸지 않음, 기기 한도로 자른다, 원본 options.anisotropy)
+	pub anisotropy: i32,
+}
+
+impl Default for ToonTextureOptions {
+	//==============================================================================
+	/// 기본값. (원본의 기본 꼴과 같다)
+	//==============================================================================
+	fn default() -> Self {
+		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true, anisotropy: 0 }
+	}
+}
+
+//==============================================================================
+/// 모형과 인스턴스 버퍼를 함께 묶은 몸 버텍스 어레이 짓기. (원본 createMeshInstanceVertexArray, 20 float 걸음의 행렬과 틴트 칸, 선의 판 묶음 자리가 쓴다)
+//==============================================================================
+pub(crate) fn create_mesh_instance_vertex_array(gl: &crate::GlContext, mesh: &ToonMesh, buffer: GlBuffer) -> Option<GlVertexArray> {
+	unsafe {
+		let vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
+		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+		Renderer3D::attach_body_attributes(gl, mesh);
+		Renderer3D::attach_instance_attributes(gl, buffer);
+		crate::core::glstatecache::bind_vertex_array(gl, None);
+		Some(vertex_array)
+	}
+}
+
+//==============================================================================
+/// 모프 타깃이 꼭짓점을 옮길 수 있는 가장 긴 길이. (타깃마다 가장 긴 위치 델타의 합, 가중치를 1 까지로 보고 경계 구에 더한다, 타깃이 없으면 0)
+//==============================================================================
+fn read_morph_extent(morph_targets: &[MorphTarget]) -> f64 {
+	let mut extent = 0.0;
+	for morph_target in morph_targets {
+		let position_deltas = &morph_target.position_deltas;
+		let mut longest_square: f64 = 0.0;
+		let mut index = 0;
+		while index + 2 < position_deltas.len() {
+			longest_square = longest_square.max(position_deltas[index] * position_deltas[index] + position_deltas[index + 1] * position_deltas[index + 1] + position_deltas[index + 2] * position_deltas[index + 2]);
+			index += 3;
+		}
+		extent += longest_square.sqrt();
+	}
+	extent
+}
+
+//==============================================================================
+/// u32 배열을 바이트로 본다. (번호 버퍼 업로드용)
+//==============================================================================
+pub(crate) fn index_slice_to_bytes(values: &[u32]) -> &[u8] {
+	unsafe {
+		std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+	}
+}
+
+//==============================================================================
+/// UV 꼭짓점 배열 짓기. (2 번 UV 가 없으면 점마다 UV 2, 있으면 UV 와 2 번 UV 를 섞어 4, 셰이더의 vertexUv 는 vec4 라 2 개만 올리면 zw 는 (0, 1))
+///
+/// # 인자
+/// - `uv_data`: UV. (점마다 2)
+/// - `uv1_data`: 2 번 UV. (점마다 2, 없으면 None)
+/// - `vertex_count`: 점 수.
+///
+/// # 돌려줌
+/// 점마다 2 나 4.
+//==============================================================================
+pub fn read_uv_data(uv_data: &[f32], uv1_data: Option<&[f32]>, vertex_count: usize) -> Vec<f32> {
+	match uv1_data {
+		None => {
+			uv_data[..vertex_count * 2].to_vec()
+		}
+		Some(uv1_data) => {
+			let mut data = vec![0.0f32; vertex_count * 4];
+			for vertex_index in 0..vertex_count {
+				data[vertex_index * 4] = uv_data[vertex_index * 2];
+				data[vertex_index * 4 + 1] = uv_data[vertex_index * 2 + 1];
+				data[vertex_index * 4 + 2] = uv1_data[vertex_index * 2];
+				data[vertex_index * 4 + 3] = uv1_data[vertex_index * 2 + 1];
+			}
+			data
+		}
+	}
+}
+
+//==============================================================================
+/// 껍데기 꼭짓점 배열 짓기. (점마다 바탕 자리 3 과 미는 쪽 3, 미는 쪽은 사본 자리 - 바탕 자리)
+/// - 바탕 자리가 없거나 길이가 다르면(GLB 에 지어 둔 껍데기) 사본 자리를 바탕으로 두고 미는 쪽은 0 이다. (굵기 배를 걸지 않는다)
+///
+/// # 인자
+/// - `outline_vertex_data`: 지은 굵기로 민 사본 자리. (3 씩)
+/// - `outline_base_data`: 밀기 전 바탕 자리. (3 씩, 길이가 다르면 사본 자리를 바탕으로 둔다)
+///
+/// # 돌려줌
+/// 점마다 6 개.
+//==============================================================================
+pub fn read_outline_vertex_data(outline_vertex_data: &[f32], outline_base_data: &[f32]) -> Vec<f32> {
+	let point_count = outline_vertex_data.len() / 3;
+	let has_base = outline_base_data.len() == outline_vertex_data.len();
+	let mut data = vec![0.0f32; point_count * 6];
+	for point_index in 0..point_count {
+		for axis in 0..3 {
+			let outline_value = outline_vertex_data[point_index * 3 + axis];
+			let base_value = if has_base { outline_base_data[point_index * 3 + axis] } else { outline_value };
+			data[point_index * 6 + axis] = base_value;
+			data[point_index * 6 + 3 + axis] = outline_value - base_value;
+		}
+	}
+	data
+}
+
+//==============================================================================
+/// 행렬의 가장 큰 크기. (세 축 길이 가운데 큰 것, 원본 readMaximumScale 의 Math.hypot 과 같은 hypot_list)
+//==============================================================================
+pub(crate) fn read_maximum_scale(matrix: &Matrix4) -> f64 {
+	read_maximum_scale_of(&matrix.elements)
+}
+
+//==============================================================================
+/// 행렬 수 16 개의 가장 큰 크기. (원본 readMaximumScale)
+//==============================================================================
+pub(crate) fn read_maximum_scale_of(elements: &[f32]) -> f64 {
+	let elements: Vec<f64> = elements[..16].iter().map(|&element| element as f64).collect();
+	let scale_x = crate::base::trigonometry::hypot_list(&[elements[0], elements[1], elements[2]]);
+	let scale_y = crate::base::trigonometry::hypot_list(&[elements[4], elements[5], elements[6]]);
+	let scale_z = crate::base::trigonometry::hypot_list(&[elements[8], elements[9], elements[10]]);
+	scale_x.max(scale_y).max(scale_z)
+}
+
+//==============================================================================
+/// 모형을 인스턴스 버퍼로 그릴 때의 월드 경계 구. (버퍼의 경계에 모형의 경계 구를 가장 큰 크기로 더한 것, 걸러도 빠지는 화소가 없다, 원본 readInstanceBufferSphere)
+///
+/// # 인자
+/// - `mesh`: create_mesh 의 결과.
+/// - `instance_buffer`: create_instance_buffer 의 결과.
+///
+/// # 돌려줌
+/// [x, y, z, 반지름]. 꼴에 행렬이 없어 경계를 모르면 None.
+//==============================================================================
+pub fn read_instance_buffer_sphere(mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer) -> Option<[f64; 4]> {
+	let bounds = instance_buffer.bounds.get()?;
+	let (center, bounding_radius) = mesh.get_bounding_sphere();
+	let mesh_reach = crate::base::trigonometry::hypot_list(&center) + bounding_radius;
+	Some([bounds.center[0], bounds.center[1], bounds.center[2], bounds.radius + bounds.scale * mesh_reach])
+}
+
+/// 재질 블록의 바인딩 자리. (원본 MATERIAL_BLOCK_BINDING, 셰이딩 모형의 재질 값 블록, 툰은 ToonDrawMaterial)
+pub(crate) const MATERIAL_BLOCK_BINDING: u32 = 0;
+/// 재질 블록의 vec4 칸 수. (원본 MATERIAL_BLOCK_ROW_COUNT)
+/// - 블록을 늘릴 때는 셰이더 블록 끝(hairHighlightSettings 뒤)에 vec4 칸을 더하고 이 값을 그만큼 올린 뒤 셰이딩 모형의 재질 값 쓰기(툰은 write_material_block_values)에 그 칸을 쓴다.
+///   (std140 에서 vec4 는 채움이 없어 float 자리가 칸 x 4 그대로다, 빈 칸 47 과 75 는 다음 판을 위해 비워 둔다, 시험은 크기를 링크한 프로그램에서 읽는다)
+pub(crate) const MATERIAL_BLOCK_ROW_COUNT: usize = 19;
+/// 재질 블록의 float 수. (원본 MATERIAL_BLOCK_FLOAT_COUNT)
+pub(crate) const MATERIAL_BLOCK_FLOAT_COUNT: usize = MATERIAL_BLOCK_ROW_COUNT * 4;
+/// 블록 갈래마다 기억할 블록 수. (넘으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 buffer_sub_data 로 쓴다, 갈래를 통째 지우지 않는다)
+const MATERIAL_BLOCK_LIMIT: usize = 1024;
+/// 장면 빛 올리기에서 기여를 없앨 점광 갈래: 점광 고리. (원본 LIGHT_UPLOAD_NO_POINT_LIGHTS, 점광 수를 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_LIGHTS: u32 = 1;
+/// 스포트라이트. (원본 LIGHT_UPLOAD_NO_POINT_SPOT, 방향과 원뿔을 올리지 않는다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_SPOT: u32 = 2;
+/// 거리 줄어듦. (원본 LIGHT_UPLOAD_NO_POINT_DECAY, 줄어듦 지수를 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_DECAY: u32 = 4;
+/// 반지름. (원본 LIGHT_UPLOAD_NO_POINT_RANGE, 반지름을 0 으로 올린다)
+pub(crate) const LIGHT_UPLOAD_NO_POINT_RANGE: u32 = 8;
+
+//==============================================================================
+/// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)
+//==============================================================================
+pub(crate) struct UniformBlock {
+	pub(crate) buffer: GlBuffer,
+	pub(crate) bits: Vec<u32>,
+	pub(crate) hash: u32,
+	pub(crate) serial: u64,
+	pub(crate) is_used: bool,
+}
+
+//==============================================================================
+/// 블록 갈래. (원본 createBlockCache, 같은 꼴의 유니폼 블록을 값으로 하나씩 기억하는 칸)
+//==============================================================================
+pub(crate) struct BlockCache {
+	pub(crate) binding: u32,
+	/// 이번에 쓴 값. (read_uniform_block 이 해시로 찾는다)
+	pub(crate) values: Vec<f32>,
+	pub(crate) table: HashMap<u32, Vec<usize>>,
+	/// 지은 차례. (내보낼 것을 고르는 고리)
+	pub(crate) blocks: Vec<UniformBlock>,
+	pub(crate) hand: usize,
+	/// 묶었다고 아는 블록의 serial. (같으면 bind_buffer_base 를 건너뛴다)
+	pub(crate) bound_serial: u64,
+	pub(crate) next_serial: u64,
+}
+
+impl BlockCache {
+	//==============================================================================
+	/// 새로 만든다.
+	//==============================================================================
+	pub(crate) fn new(binding: u32, float_count: usize) -> BlockCache {
+		BlockCache { binding, values: vec![0.0; float_count], table: HashMap::new(), blocks: Vec::new(), hand: 0, bound_serial: 0, next_serial: 1 }
+	}
+}
+
+//==============================================================================
+/// 값이 같은 블록 찾기. (원본 readUniformBlock, 없으면 지어 올린다, MATERIAL_BLOCK_LIMIT 에 닿으면 오래 안 쓴 블록 하나를 내보내고 그 버퍼에 새 값을 쓴다)
+/// - 내보낼 블록은 시계 꼴(second chance)로 고른다. 지은 차례의 고리를 돌며 쓴 표시(bind_block)가 있으면 지우고 넘어가고, 없으면 그것을 내보낸다.
+///
+/// # 돌려줌
+/// block_cache.blocks 의 자리.
+//==============================================================================
+pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockCache) -> usize {
+	let value_count = block_cache.values.len();
+	let mut bits_storage = [0u32; MATERIAL_BLOCK_FLOAT_COUNT];
+	for (bit, value) in bits_storage[..value_count].iter_mut().zip(block_cache.values.iter()) {
+		*bit = value.to_bits();
+	}
+	let bits = &bits_storage[..value_count];
+	let hash = read_block_hash(bits);
+	if let Some(index_list) = block_cache.table.get(&hash) {
+		for &block_index in index_list {
+			if block_cache.blocks[block_index].bits == bits {
+				return block_index;
+			}
+		}
+	}
+	let serial = block_cache.next_serial;
+	block_cache.next_serial += 1;
+	let block_index;
+	if block_cache.blocks.len() >= MATERIAL_BLOCK_LIMIT {
+		let mut hand = block_cache.hand;
+		loop {
+			if block_cache.blocks[hand].is_used {
+				block_cache.blocks[hand].is_used = false;
+				hand = (hand + 1) % block_cache.blocks.len();
+				continue;
+			}
+			break;
+		}
+		let victim_hash = block_cache.blocks[hand].hash;
+		if let Some(index_list) = block_cache.table.get_mut(&victim_hash) {
+			index_list.retain(|&index| index != hand);
+			if index_list.is_empty() {
+				block_cache.table.remove(&victim_hash);
+			}
+		}
+		if block_cache.bound_serial == block_cache.blocks[hand].serial {
+			block_cache.bound_serial = 0;
+		}
+		let buffer = block_cache.blocks[hand].buffer;
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(1);
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, float_slice_to_bytes(&block_cache.values));
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+		}
+		block_cache.blocks[hand] = UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true };
+		block_cache.hand = (hand + 1) % block_cache.blocks.len();
+		block_index = hand;
+	}
+	else {
+		let buffer = match unsafe { crate::core::glstatecache::create_buffer(gl) } {
+			Ok(buffer) => {
+				buffer
+			}
+			Err(_) => {
+				// 버퍼를 지을 수 없으면 마지막 블록을 그대로 쓴다. (그릴 수는 있다)
+				return block_cache.blocks.len().saturating_sub(1);
+			}
+		};
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(1);
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
+			gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, float_slice_to_bytes(&block_cache.values), glow::STATIC_DRAW);
+			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
+		}
+		block_cache.blocks.push(UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true });
+		block_index = block_cache.blocks.len() - 1;
+	}
+	block_cache.table.entry(hash).or_default().push(block_index);
+	block_index
+}
+
+//==============================================================================
+/// 블록 묶기. (원본 bindBlock, 그 바인딩 자리에 이미 묶였으면 건너뛴다)
+//==============================================================================
+pub(crate) fn bind_block(gl: &crate::GlContext, block_cache: &mut BlockCache, block_index: usize) {
+	let block = &mut block_cache.blocks[block_index];
+	block.is_used = true; // 내보낼 블록 고르기의 쓴 표시. (read_uniform_block)
+	if block.serial != block_cache.bound_serial {
+		#[cfg(test)]
+		crate::graphics3d::toon::toonrenderer::count_upload(2);
+		unsafe {
+			gl.bind_buffer_base(glow::UNIFORM_BUFFER, block_cache.binding, Some(block.buffer));
+		}
+		block_cache.bound_serial = block.serial;
+	}
+}
+
+//==============================================================================
+/// 블록 갈래 비우기. (원본 clearBlockCache, 모든 블록 버퍼를 지운다)
+//==============================================================================
+pub(crate) fn clear_block_cache(gl: &crate::GlContext, block_cache: &mut BlockCache) {
+	for block in block_cache.blocks.drain(..) {
+		unsafe {
+			crate::core::glstatecache::delete_buffer(gl, block.buffer);
+		}
+	}
+	block_cache.table.clear();
+	block_cache.bound_serial = 0;
+}
+
+//==============================================================================
+/// 그리기가 물체별 빛 목록에 쓸 경계. (원본 DRAW_BOUNDS_*, 부르는 쪽이 정하고 그리기가 읽자마자 모름으로 되돌린다)
+/// - 원본은 인스턴스 그리기와 묶음 그리기가 같은 칸(#instanceData)에 행렬을 담는다. 툰 렌더러는 칸이 둘(instance_data, batch_data)이라 갈래도 둘이다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawBounds {
+	/// 모름. (모든 점광을 돈다, 원본 DRAW_BOUNDS_UNKNOWN)
+	Unknown,
+	/// 모형의 경계 구를 모형 행렬로 옮긴 것. (원본 DRAW_BOUNDS_MODEL)
+	Model,
+	/// 인스턴스 올리기 칸의 앞 instance_count 개 행렬마다 모형의 경계 구. (원본 DRAW_BOUNDS_INSTANCE_DATA)
+	InstanceData,
+	/// 묶음 칸의 앞 instance_count 개 행렬마다 모형의 경계 구. (원본 DRAW_BOUNDS_INSTANCE_DATA)
+	BatchData,
+	/// 영구 인스턴스 버퍼 전체의 경계 구. (read_instance_buffer_sphere, 꼴에 행렬이 없으면 모름, 원본 DRAW_BOUNDS_INSTANCE_BUFFER)
+	InstanceBuffer,
+}
+/// 물체별 빛 목록이 빛을 거를 때 반지름과 경계 구 반지름의 합에 곱할 여유. (float32 로 셈한 화소 자리의 오차를 덮는다, 원본 POINT_LIGHT_CULL_SCALE)
+const POINT_LIGHT_CULL_SCALE: f64 = 1.001;
+/// 더할 여유. (월드 단위, 원본 POINT_LIGHT_CULL_MARGIN)
+const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
+
+//==============================================================================
+/// 모형 좌표의 경계 구를 아핀 행렬로 옮기기. (원본 writeTransformedSphere, 가운데는 행렬로, 반지름은 가장 큰 크기를 곱한다, 화면 거르기와 같은 셈)
+///
+/// # 인자
+/// - `center`: 모형 좌표의 가운데.
+/// - `radius`: 모형 좌표의 반지름.
+/// - `elements`: 행렬의 수를 담은 배열. (열 우선 16 개, 맨 아래 줄은 읽지 않는다)
+///
+/// # 돌려줌
+/// [x, y, z, 반지름].
+//==============================================================================
+fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
+	let element = |index: usize| elements[index] as f64;
+	[
+		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
+		element(1) * center[0] + element(5) * center[1] + element(9) * center[2] + element(13),
+		element(2) * center[0] + element(6) * center[1] + element(10) * center[2] + element(14),
+		radius * read_maximum_scale_of(elements),
+	]
+}
+
+//==============================================================================
+/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
+//==============================================================================
+pub(crate) struct PointLightCullCache {
+	/// 점광 자리를 담은 장면 빛 번호와 판 번호.
+	light_environment_key: (u32, u64),
+	/// 반지름이 있어 거를 수 있는 점광의 비트.
+	cullable_bits: u32,
+	/// 점광마다 [x, y, z, 반지름]. (반지름이 있는 빛만 채운다, 자리는 origin 에서 잰 것)
+	values: [f64; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4],
+	/// 점광 자리를 잰 렌더 원점. (원본 #cullLightOrigin)
+	origin: [f64; 3],
+}
+
+impl PointLightCullCache {
+	//==============================================================================
+	/// 새로 만든다. (아무 장면 빛도 담지 않은 채로)
+	//==============================================================================
+	fn new() -> PointLightCullCache {
+		PointLightCullCache { light_environment_key: (0, u64::MAX), cullable_bits: 0, values: [0.0; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4], origin: [0.0; 3] }
+	}
+
+	//==============================================================================
+	/// 반지름이 있어 거를 수 있는 점광의 비트. (장면 빛이나 그 판이 바뀌었으면 점광 자리를 다시 담는다)
+	//==============================================================================
+	fn read_cullable_bits(&mut self, light_environment: &LightEnvironment, render_origin: [f64; 3]) -> u32 {
+		let light_environment_key = (light_environment.get_id(), light_environment.get_version());
+		if self.light_environment_key != light_environment_key || self.origin != render_origin {
+			self.origin = render_origin;
+			let mut bits = 0;
+			for (light_index, point_light) in light_environment.get_point_lights().iter().take(light_environment.get_point_light_count()).enumerate() {
+				if point_light.range > 0.0 {
+					bits |= 1 << light_index;
+					self.values[light_index * 4] = point_light.position[0] - render_origin[0];
+					self.values[light_index * 4 + 1] = point_light.position[1] - render_origin[1];
+					self.values[light_index * 4 + 2] = point_light.position[2] - render_origin[2];
+					self.values[light_index * 4 + 3] = point_light.range;
+				}
+			}
+			self.light_environment_key = light_environment_key;
+			self.cullable_bits = bits;
+		}
+		self.cullable_bits
+	}
+
+	//==============================================================================
+	/// 경계 구 하나에 반지름이 닿지 않는 점광의 비트. (원본 readSphereCulledMask, candidate_mask 가운데에서만 본다)
+	///
+	/// # 인자
+	/// - `sphere`: [x, y, z, 반지름].
+	/// - `candidate_mask`: 아직 걸러질 수 있는 비트.
+	///
+	/// # 돌려줌
+	/// candidate_mask 가운데 이 구에 닿지 않는 비트.
+	//==============================================================================
+	fn read_sphere_culled_mask(&self, sphere: &[f64; 4], candidate_mask: u32) -> u32 {
+		let mut culled_mask = 0;
+		for light_index in 0..LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
+			let bit = 1 << light_index;
+			if candidate_mask & bit == 0 || self.cullable_bits & bit == 0 {
+				continue;
+			}
+			let offset = light_index * 4;
+			let reach = (self.values[offset + 3] + sphere[3]) * POINT_LIGHT_CULL_SCALE + POINT_LIGHT_CULL_MARGIN;
+			let delta_x = self.values[offset] - sphere[0];
+			let delta_y = self.values[offset + 1] - sphere[1];
+			let delta_z = self.values[offset + 2] - sphere[2];
+			if delta_x * delta_x + delta_y * delta_y + delta_z * delta_z >= reach * reach {
+				culled_mask |= bit;
+			}
+		}
+		culled_mask
+	}
+}
+
+//==============================================================================
+/// 스포트라이트 원뿔의 각 감쇠 배와 덧셈. (glTF KHR_lights_punctual, 각 감쇠는 clamp(cos 각 x 배 + 덧셈, 0, 1) 의 제곱)
+//==============================================================================
+fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
+	let outer_cosine = outer_cone_angle.cos();
+	let cone_scale = 1.0 / (inner_cone_angle.min(outer_cone_angle).cos() - outer_cosine).max(0.001);
+	(cone_scale, -outer_cosine * cone_scale)
+}
+
+//==============================================================================
+/// 꼭짓점 배열의 경계 구. (자리 셋씩, 가운데는 상자의 가운데)
+//==============================================================================
+fn read_bounding_sphere(positions: &[f32], stride: usize) -> ([f64; 3], f64) {
+	let mut minimum = [f64::MAX; 3];
+	let mut maximum = [f64::MIN; 3];
+	for point in positions.chunks(stride) {
+		if point.len() < 3 {
+			continue;
+		}
+		for axis in 0..3 {
+			minimum[axis] = minimum[axis].min(point[axis] as f64);
+			maximum[axis] = maximum[axis].max(point[axis] as f64);
+		}
+	}
+	if minimum[0] > maximum[0] {
+		return ([0.0; 3], 0.0);
+	}
+	let center = [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5, (minimum[2] + maximum[2]) * 0.5];
+	// 원본처럼 double 로 빼고 Math.hypot 으로 잰다.
+	let mut radius: f64 = 0.0;
+	for point in positions.chunks(stride) {
+		if point.len() < 3 {
+			continue;
+		}
+		let delta = [point[0] as f64 - center[0], point[1] as f64 - center[1], point[2] as f64 - center[2]];
+		radius = radius.max(crate::base::trigonometry::hypot_list(&delta));
+	}
+	(center, radius)
+}
+
+//==============================================================================
+/// RGBA 텍스처 올리기. (create_texture 와 흰 텍스처가 함께 쓴다, 선형 색 공간의 색 텍스처는 SRGB8_ALPHA8)
+//==============================================================================
+pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
+	let byte_count = width as usize * height as usize * 4;
+	if width == 0 || height == 0 || pixels.len() < byte_count {
+		return Err(format!("텍스처 바이트가 모자란다: {} x {} 에 {} 바이트", width, height, pixels.len()));
+	}
+	unsafe {
+		let texture = crate::core::glstatecache::create_texture(gl)?;
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		// 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (감마 색 공간은 지금까지처럼 RGBA)
+		let internal_format = read_texture_internal_format(options, color_space);
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels[..byte_count])));
+		apply_texture_parameters(gl, options);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		Ok(texture)
+	}
+}
+
+//==============================================================================
+/// 다 올린 밉맵 텍스처에 품질(이방성, 해상도 한계)을 걸고 다시 걸기 목록에 넣기. (create_texture 와 ToonTextureFuture 가 같이 쓴다, 밉맵이 아니면 하지 않는다)
+/// - 원본은 올리는 자리에서 건다. 처음 값이면 아무것도 걸지 않아 GL 호출이 같다.
+//==============================================================================
+fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, width: u32, height: u32, options: ToonTextureOptions) {
+	if !options.is_mipmapped {
+		return;
+	}
+	let requested_anisotropy = crate::graphics3d::texturequality::read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
+	let level_count = read_texture_level_count(width, height);
+	let texture_quality = read_texture_quality();
+	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
+	let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
+	if anisotropy > 0.0 || base_level > 0 {
+		unsafe {
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
+	}
+	texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
+}
+
+//==============================================================================
+/// 묶인 텍스처에 밉맵과 거르기, 감싸기 걸기. (upload_texture 와 ToonTextureFuture 가 다 올린 뒤 부른다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
+/// - `options`: 밉맵, 되풀이, 고르게 읽기.
+//==============================================================================
+unsafe fn apply_texture_parameters(gl: &crate::GlContext, options: ToonTextureOptions) {
+	unsafe {
+		let wrap = if options.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
+		let magnify_filter = if options.is_filtered { glow::LINEAR } else { glow::NEAREST };
+		let mut minify_filter = magnify_filter;
+		if options.is_mipmapped {
+			gl.generate_mipmap(glow::TEXTURE_2D);
+			minify_filter = if options.is_filtered { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST_MIPMAP_NEAREST };
+		}
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
+	}
+}
+
+//==============================================================================
+/// 텍스처 내부 형식 고르기. (선형 색 공간의 색 텍스처는 SRGB8_ALPHA8, 선형의 자료는 RGBA8, 감마는 RGBA, upload_texture 와 같다)
+//==============================================================================
+fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorSpace) -> u32 {
+	if color_space == ColorSpace::Linear {
+		return if options.is_color_data { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
+	}
+	glow::RGBA
+}
+
+/// create_texture_async 가 한 프레임에 올리는 바이트의 기본값. (넘는 그림은 줄 띠로 나눠 프레임마다 올린다, 4 MiB 는 1024 x 1024 RGBA 한 장, 원본과 같다)
+const TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+
+//==============================================================================
+/// 풀린 텍스처 그림. (데스크탑은 곧은 알파 RGBA 픽셀, 웹은 브라우저가 푼 ImageBitmap)
+//==============================================================================
+enum ToonTextureSource {
+	#[cfg(not(target_arch = "wasm32"))]
+	Pixels(Vec<u8>),
+	#[cfg(target_arch = "wasm32")]
+	Bitmap(web_sys::ImageBitmap),
+}
+
+//==============================================================================
+/// 올리는 중인 텍스처. (줄 띠로 나눠 올릴 때 다음 줄을 기억한다)
+//==============================================================================
+struct ToonTextureUpload {
+	width: u32,
+	height: u32,
+	source: ToonTextureSource,
+	/// 지어 둔 텍스처. (나눠 올리는 첫 띠에서 짓는다)
+	texture: Option<GlTexture>,
+	/// 다음에 올릴 줄.
+	next_row: u32,
+}
+
+/// 웹에서 애셋 주소를 받는 퓨처. (엔진의 공용 받기 fetch_bytes, 바이트와 응답의 content-type)
+#[cfg(target_arch = "wasm32")]
+type ToonTextureFetchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<u8>, Option<String>), String>>>>;
+
+//==============================================================================
+/// 맡긴 그림 풀기. (데스크탑은 그림 풀기 일꾼 스레드, 웹은 주소 받기와 createImageBitmap 의 프로미스)
+//==============================================================================
+enum ToonTextureDecode {
+	#[cfg(not(target_arch = "wasm32"))]
+	Worker(crate::core::imagedecodepool::ImageDecodeJob),
+	#[cfg(target_arch = "wasm32")]
+	Fetch(ToonTextureFetchFuture),
+	#[cfg(target_arch = "wasm32")]
+	Browser(std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>),
+}
+
+//==============================================================================
+/// 비동기로 짓는 텍스처를 기다리는 퓨처. (ToonRenderer::create_texture_async 와 create_texture_async_from_path 가 돌려준다, 원본 createTextureAsync 의 프로미스)
+/// - 엔진 작업 안에서 await 한다. 그림 풀기가 끝날 때까지와 나눠 올리는 띠 사이에는 스스로 깨워 다음 프레임에 다시 본다.
+/// - GL 은 텍스처를 지을 때 받은 컨텍스트를 약한 참조로 들고 프레임마다 다시 잡는다. (그사이 그래픽이 사라지면 실패로 끝난다)
+/// - 다 끝나기 전에 놓으면 나눠 올리던 텍스처는 지운다.
+///
+/// # 예제
+/// 엔진 작업 안에서 그림 파일을 뒤에서 풀어 텍스처로 짓기
+/// ```rust,no_run
+/// use vanilla::core::graphic::GlTexture;
+/// use vanilla::{EngineContext, ToonRenderer, ToonTextureOptions};
+///
+/// async fn load_base_color(engine_context: &mut EngineContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+/// 	let bytes = engine_context.with(|engine| engine.request_asset_bytes("examples/assets/atlas/icons.png")).await?;
+/// 	let texture_future = engine_context.with_graphic(|_, graphic| renderer.create_texture_async(graphic.get_gl(), bytes.to_vec(), ToonTextureOptions::default()));
+/// 	texture_future.ok_or_else(|| String::from("no graphic"))?.await
+/// }
+/// ```
+//==============================================================================
+pub struct ToonTextureFuture {
+	/// 텍스처를 지을 GL 컨텍스트. (Graphic 이 지은 것의 약한 참조)
+	gl_owner: Option<std::rc::Weak<glow::Context>>,
+	options: ToonTextureOptions,
+	color_space: ColorSpace,
+	upload_bytes_per_frame: usize,
+	decode: Option<ToonTextureDecode>,
+	upload: Option<ToonTextureUpload>,
+	/// 이미 정해진 결과. (그 자리에서 끝난 것)
+	result: Option<Result<GlTexture, String>>,
+	/// 다 올린 밉맵 텍스처를 넣을 품질 다시 걸기 목록. (지은 툰 렌더러의 것)
+	texture_quality_tracker: std::rc::Rc<TextureQualityTracker>,
+}
+
+impl ToonTextureFuture {
+	//==============================================================================
+	/// 한 프레임에 올릴 바이트 정하기. (원본 createTextureAsync 의 uploadBytesPerFrame, 기다리기 전에 부른다)
+	///
+	/// # 인자
+	/// - `upload_bytes_per_frame`: 한 프레임에 올릴 바이트. (기본 4194304 곧 4 MiB, 0 이나 usize::MAX 면 나누지 않는다)
+	///
+	/// # 돌려줌
+	/// 바꾼 퓨처.
+	///
+	/// # 예제
+	/// 256 KiB 씩 나눠 올리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, ToonRenderer, ToonTextureFuture, ToonTextureOptions};
+	///
+	/// fn start_upload(gl: &GlContext, renderer: &ToonRenderer, bytes: Vec<u8>) -> ToonTextureFuture {
+	/// 	renderer.create_texture_async(gl, bytes, ToonTextureOptions::default()).with_upload_bytes_per_frame(256 * 1024)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn with_upload_bytes_per_frame(mut self, upload_bytes_per_frame: usize) -> ToonTextureFuture {
+		self.upload_bytes_per_frame = upload_bytes_per_frame;
+		self
+	}
+
+	//==============================================================================
+	/// 풀기가 끝났는지 보기. (끝났으면 올릴 그림, 실패면 까닭, 아직이면 Pending)
+	//==============================================================================
+	fn poll_decode(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<ToonTextureUpload, String>> {
+		let Some(decode) = self.decode.as_mut() else {
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 이미 끝난 퓨처를 다시 기다렸다")));
+		};
+		match decode {
+			#[cfg(not(target_arch = "wasm32"))]
+			ToonTextureDecode::Worker(image_decode_job) => {
+				if image_decode_job.has_worker() && !image_decode_job.is_finished() {
+					context.waker().wake_by_ref();
+					return std::task::Poll::Pending;
+				}
+				let (_, result) = image_decode_job.take_result();
+				self.decode = None;
+				std::task::Poll::Ready(result.map(|(width, height, pixels)| ToonTextureUpload { width, height, source: ToonTextureSource::Pixels(pixels), texture: None, next_row: 0 }))
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureDecode::Fetch(fetch_future) => {
+				let fetch_result = match std::future::Future::poll(fetch_future.as_mut(), context) {
+					std::task::Poll::Pending => {
+						return std::task::Poll::Pending;
+					}
+					std::task::Poll::Ready(fetch_result) => {
+						fetch_result
+					}
+				};
+				self.decode = None;
+				// 받은 바이트는 바이트 길과 같이 브라우저에 풀기를 맡긴다.
+				match fetch_result.and_then(|(bytes, _)| start_browser_bitmap_decode(&bytes)) {
+					Ok(bitmap_future) => {
+						self.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+						self.poll_decode(context)
+					}
+					Err(error_message) => {
+						std::task::Poll::Ready(Err(error_message))
+					}
+				}
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureDecode::Browser(bitmap_future) => {
+				let bitmap_result = match std::future::Future::poll(bitmap_future.as_mut(), context) {
+					std::task::Poll::Pending => {
+						return std::task::Poll::Pending;
+					}
+					std::task::Poll::Ready(bitmap_result) => {
+						bitmap_result
+					}
+				};
+				self.decode = None;
+				let bitmap = bitmap_result.ok().and_then(|value| wasm_bindgen::JsCast::dyn_into::<web_sys::ImageBitmap>(value).ok());
+				std::task::Poll::Ready(match bitmap {
+					Some(bitmap) => {
+						Ok(ToonTextureUpload { width: bitmap.width(), height: bitmap.height(), source: ToonTextureSource::Bitmap(bitmap), texture: None, next_row: 0 })
+					}
+					None => {
+						Err(String::from("ToonTextureFuture: 그림을 풀지 못했다"))
+					}
+				})
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵과 거르기를 건다)
+///
+/// # 돌려줌
+/// 다 올렸으면 true.
+//==============================================================================
+unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
+	unsafe {
+		let row_start = upload.next_row;
+		let row_count = band_row_count.min(upload.height - row_start);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+		match upload.texture {
+			Some(texture) => {
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			}
+			None => {
+				let texture = crate::core::glstatecache::create_texture(gl)?;
+				upload.texture = Some(texture);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, upload.width as i32, upload.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			}
+		}
+		match &upload.source {
+			#[cfg(not(target_arch = "wasm32"))]
+			ToonTextureSource::Pixels(pixels) => {
+				let row_bytes = upload.width as usize * 4;
+				let band_pixels = &pixels[row_start as usize * row_bytes..(row_start + row_count) as usize * row_bytes];
+				gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(band_pixels)));
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureSource::Bitmap(bitmap) => {
+				// 그림 안의 띠는 UNPACK_SKIP_ROWS 로 고른다. (WebGL2, 원본과 같다)
+				let skip_row_count = gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
+				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, row_start as i32);
+				gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
+				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
+			}
+		}
+		upload.next_row = row_start + row_count;
+		let is_finished = upload.next_row >= upload.height;
+		if is_finished {
+			apply_texture_parameters(gl, options);
+		}
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		Ok(is_finished)
+	}
+}
+
+//==============================================================================
+/// 한 번에 올리기. (나누지 않는 그림, 데스크탑은 create_texture 와 같은 upload_texture)
+//==============================================================================
+fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
+	match &upload.source {
+		#[cfg(not(target_arch = "wasm32"))]
+		ToonTextureSource::Pixels(pixels) => {
+			upload_texture(gl, upload.width, upload.height, pixels, options, color_space)
+		}
+		#[cfg(target_arch = "wasm32")]
+		ToonTextureSource::Bitmap(bitmap) => {
+			unsafe {
+				let texture = crate::core::glstatecache::create_texture(gl)?;
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				gl.tex_image_2d_with_image_bitmap(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
+				apply_texture_parameters(gl, options);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+				Ok(texture)
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap(Blob, premultiplyAlpha none, colorSpaceConversion none), 방향은 기본값 from-image)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn start_browser_bitmap_decode(bytes: &[u8]) -> Result<std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>, String> {
+	let byte_array = js_sys::Uint8Array::from(bytes);
+	let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&byte_array)).map_err(|_| String::from("ToonRenderer: Blob 을 짓지 못했다"))?;
+	let bitmap_options = web_sys::ImageBitmapOptions::new();
+	bitmap_options.set_premultiply_alpha(web_sys::PremultiplyAlpha::None);
+	bitmap_options.set_color_space_conversion(web_sys::ColorSpaceConversion::None);
+	let window = web_sys::window().ok_or_else(|| String::from("ToonRenderer: window 가 없다"))?;
+	let promise = window.create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &bitmap_options).map_err(|_| String::from("ToonRenderer: createImageBitmap 을 부르지 못했다"))?;
+	Ok(Box::pin(wasm_bindgen_futures::JsFuture::from(promise)))
+}
+
+impl std::future::Future for ToonTextureFuture {
+	type Output = Result<GlTexture, String>;
+
+	//==============================================================================
+	/// 풀기와 올리기 보기. (풀리면 그 프레임에 첫 띠를 올리고, 나머지 띠는 프레임마다 하나씩, 다 올리면 텍스처)
+	//==============================================================================
+	fn poll(self: std::pin::Pin<&mut ToonTextureFuture>, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<GlTexture, String>> {
+		let this = self.get_mut();
+		if let Some(result) = this.result.take() {
+			return std::task::Poll::Ready(result);
+		}
+		if this.upload.is_none() {
+			match this.poll_decode(context) {
+				std::task::Poll::Pending => {
+					return std::task::Poll::Pending;
+				}
+				std::task::Poll::Ready(Err(error_message)) => {
+					return std::task::Poll::Ready(Err(error_message));
+				}
+				std::task::Poll::Ready(Ok(upload)) => {
+					this.upload = Some(upload);
+				}
+			}
+		}
+		let Some(gl_owner) = this.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade()) else {
+			this.upload = None;
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 텍스처를 지을 GL 컨텍스트가 사라졌다")));
+		};
+		let gl = crate::core::glcontext::GlContext::from_context(&gl_owner);
+		let Some(upload) = this.upload.as_mut() else {
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 올릴 그림이 없다")));
+		};
+		let byte_count = upload.width as usize * upload.height as usize * 4;
+		if upload.width == 0 || upload.height == 0 {
+			this.upload = None;
+			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 그림 크기가 0 이다")));
+		}
+		let is_split = this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
+		if !is_split {
+			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
+			if let Ok(texture) = result {
+				apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+			}
+			this.close_upload();
+			return std::task::Poll::Ready(result);
+		}
+		let band_row_count = (this.upload_bytes_per_frame / (upload.width as usize * 4)).max(1).min(u32::MAX as usize) as u32;
+		match unsafe { upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) } {
+			Ok(true) => {
+				let texture = upload.texture.take();
+				if let Some(texture) = texture {
+					apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+				}
+				this.close_upload();
+				std::task::Poll::Ready(texture.ok_or_else(|| String::from("ToonTextureFuture: 텍스처가 없다")))
+			}
+			Ok(false) => {
+				context.waker().wake_by_ref();
+				std::task::Poll::Pending
+			}
+			Err(error_message) => {
+				this.delete_pending_texture();
+				std::task::Poll::Ready(Err(error_message))
+			}
+		}
+	}
+}
+
+impl ToonTextureFuture {
+	//==============================================================================
+	/// 올린 그림 놓기. (웹은 ImageBitmap 을 닫는다)
+	//==============================================================================
+	fn close_upload(&mut self) {
+		if let Some(upload) = self.upload.take() {
+			#[cfg(target_arch = "wasm32")]
+			{
+				let ToonTextureSource::Bitmap(bitmap) = &upload.source;
+				bitmap.close();
+			}
+			let _ = upload;
+		}
+	}
+
+	//==============================================================================
+	/// 나눠 올리던 텍스처 지우기. (다 올리기 전에 놓거나 실패했을 때)
+	//==============================================================================
+	fn delete_pending_texture(&mut self) {
+		let texture = self.upload.as_mut().and_then(|upload| upload.texture.take());
+		if let (Some(texture), Some(gl_owner)) = (texture, self.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade())) {
+			unsafe {
+				crate::core::glstatecache::delete_texture(crate::core::glcontext::GlContext::from_context(&gl_owner), texture);
+			}
+		}
+		self.close_upload();
+	}
+}
+
+impl Drop for ToonTextureFuture {
+	//==============================================================================
+	/// 놓기. (나눠 올리던 텍스처는 지운다)
+	//==============================================================================
+	fn drop(&mut self) {
+		self.delete_pending_texture();
+	}
+}
+
+//==============================================================================
+/// 엔진 시각을 렌더러의 프레임 시각으로 넘기기. (원본 applyEngineFrameTime, DrawQueue3D 와 ToonView3D 가 그리기 전에 부른다, 엔진이 없으면 렌더러 값 그대로)
+//==============================================================================
+pub(crate) fn apply_engine_frame_time(renderer: &mut Renderer3D) {
+	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
+		return;
+	};
+	let time = engine.get_time_manager().get_time();
+	renderer.set_frame_time(time);
+}

@@ -1,6 +1,6 @@
 //==============================================================================
 //! 툰 3D 모형 짓기. (vanilla.js graphics3d/toon/meshbuilder.js 의 MeshBuilder 와 기본 도형)
-//! - 툰 3D(점토 같은 한 색 재질과 바깥선)를 그릴 꼭짓점 배열을 짓는다. 외계행성 광부 키우기의 판 3D 에서 왔다. (three.js 의 기본 도형과 같은 꼴)
+//! - 툰 3D(점토 같은 한 색 재질과 바깥선)를 그릴 꼭짓점 배열을 짓는다. 한 게임의 판 3D 에서 왔다. (three.js 의 기본 도형과 같은 꼴)
 //! - 도형은 가운데가 원점인 자기 좌표로 짓는다. 부품을 더할 때 자리, 돌림, 크기를 곱해 한 덩어리에 담는다.
 //! - 꼭짓점 하나는 자리 3, 노멀 3, 색 3(sRGB), 재질 2(빛남의 세기, 빛을 받지 않음), 무늬 4(무늬 번호, 무늬 색) 이다.
 //!   무늬 번호와 색의 뜻은 그리는 셰이더가 정한다. (0 이면 무늬 없음)
@@ -144,14 +144,17 @@ pub struct ToonPartOptions {
 	pub sphere_normal_center: [f64; 3],
 	/// 구면 노멀 몫. (0 ~ 1, 기본 0, 0 보다 크면 그 부위의 꼭짓점 노멀만 구 노멀 쪽으로 섞는다, blend_sphere_normals)
 	pub sphere_normal_blend: f64,
+	/// 무늬 칸. ([x, y, z, w], 기본 [0, 0, 0, 0], 부위의 모든 꼭짓점 무늬 칸(vertexDetail) 값, 원본 addPart 의 detail)
+	/// - 툰 렌더러의 vertex_shade_offset_channel, vertex_diffuse_channel 이 읽는 채널이다. 꼭짓점마다 다른 값은 MeshBuilder::write_vertex_details 로 쓴다.
+	pub detail: [f64; 4],
 }
 
 impl Default for ToonPartOptions {
 	//==============================================================================
-	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기, 구면 노멀 없음)
+	/// 기본 꼴. (빛남 0, 빛을 받음, 바깥선 기본 굵기, 구면 노멀 없음, 무늬 칸 0)
 	//==============================================================================
 	fn default() -> ToonPartOptions {
-		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH, sphere_normal_center: [0.0; 3], sphere_normal_blend: 0.0 }
+		ToonPartOptions { glow: 0.0, is_unlit: false, has_outline: true, outline_width: DEFAULT_OUTLINE_WIDTH, sphere_normal_center: [0.0; 3], sphere_normal_blend: 0.0, detail: [0.0; 4] }
 	}
 }
 
@@ -829,7 +832,7 @@ pub fn create_faceted_chunk_geometry(radius: f64, vertex_scales: &[f64], axis_sc
 ///
 /// fn upload_smooth_face(gl: &vanilla::GlContext) -> Result<(), String> {
 /// 	let renderer = ToonRenderer::new(gl)?;
-/// 	let bytes = std::fs::read("../vanilla.js/examples/toonshading/assets/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
+/// 	let bytes = std::fs::read("examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm").map_err(|error| error.to_string())?;
 /// 	let mut arrays = read_glb_arrays(&bytes, None, None)?;
 /// 	let blend_table = HashMap::from([("Face_00_SKIN", 0.7), ("Hair_00_HAIR", 0.5)]);
 /// 	for material_range in arrays.material_ranges.clone() {
@@ -1262,6 +1265,86 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
+	/// 담은 몸 꼭짓점의 무늬 칸(vertexDetail) 쓰기. (원본 writeVertexDetails, first_vertex 부터 details 의 4 개씩, 꼭짓점마다 다른 값, 툰 렌더러의 꼭짓점 그늘 채널)
+	/// - get_vertex_count 로 부위의 첫 꼭짓점을 읽어 두고 부위를 담은 뒤 그 자리에 쓴다.
+	///
+	/// # 인자
+	/// - `first_vertex`: 쓸 첫 꼭짓점 번호. (get_vertex_count 로 읽은 값)
+	/// - `details`: 꼭짓점마다 [x, y, z, w] 넷씩 이은 값.
+	///
+	/// # Panics
+	/// details 의 길이가 4 의 배수가 아니거나 자리가 담은 꼭짓점 밖이면 패닉한다. (원본은 던진다)
+	///
+	/// # 예제
+	/// 구의 위쪽 꼭짓점만 무늬 칸 x 를 1 로 (꼭짓점 그늘 문턱을 빛 쪽으로)
+	/// ```rust
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let geometry = create_sphere_geometry(0.5, 16, 8, std::f64::consts::PI);
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_part(&geometry, &Matrix4::create_identity(), "#f0d8c8", ToonPartOptions { detail: [0.5, 1.0, 0.0, 0.0], ..ToonPartOptions::default() });
+	/// let mut details = Vec::new();
+	/// for position in geometry.positions.chunks(3) {
+	/// 	details.extend_from_slice(&[if position[1] > 0.0 { 1.0 } else { 0.5 }, 1.0, 0.0, 0.0]);
+	/// }
+	/// builder.write_vertex_details(first_vertex, &details);
+	/// assert_eq!(builder.read_arrays().vertex_data[11], 1.0);
+	/// ```
+	//==============================================================================
+	pub fn write_vertex_details(&mut self, first_vertex: usize, details: &[f64]) {
+		let vertex_count = details.len() / 4;
+		if !details.len().is_multiple_of(4) || first_vertex + vertex_count > self.get_vertex_count() {
+			panic!("vertex details are out of range: {}, {}", first_vertex, details.len());
+		}
+		for (vertex_index, detail) in details.chunks(4).enumerate() {
+			let offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT + 11;
+			self.vertices[offset..offset + 4].copy_from_slice(detail);
+		}
+	}
+
+	//==============================================================================
+	/// 담은 몸 꼭짓점의 색 쓰기. (원본 writeVertexColors, first_vertex 부터 colors 의 3 개씩, 꼭짓점마다 다른 몸 색, 구워 둔 꼭짓점 그늘이나 그라데이션)
+	/// - get_vertex_count 로 부위의 첫 꼭짓점을 읽어 두고 부위를 담은 뒤 그 자리에 쓴다.
+	/// - 값은 add_triangles 의 color 와 같은 뜻이다. (바탕 텍스처에 곱하는 몸 색, 0 ~ 1)
+	///
+	/// # 인자
+	/// - `first_vertex`: 쓸 첫 꼭짓점 번호. (get_vertex_count 로 읽은 값)
+	/// - `colors`: 꼭짓점마다 [r, g, b] 셋씩 이은 값.
+	///
+	/// # Panics
+	/// colors 의 길이가 3 의 배수가 아니거나 자리가 담은 꼭짓점 밖이면 패닉한다. (원본은 던진다)
+	///
+	/// # 예제
+	/// 구의 아래쪽 꼭짓점만 어둡게 (세로 그라데이션)
+	/// ```rust
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let geometry = create_sphere_geometry(0.5, 16, 8, std::f64::consts::PI);
+	/// let first_vertex = builder.get_vertex_count();
+	/// builder.add_part(&geometry, &Matrix4::create_identity(), "#ffffff", ToonPartOptions::default());
+	/// let mut colors = Vec::new();
+	/// for position in geometry.positions.chunks(3) {
+	/// 	let shade = 0.5 + position[1];
+	/// 	colors.extend_from_slice(&[shade, shade, shade]);
+	/// }
+	/// builder.write_vertex_colors(first_vertex, &colors);
+	/// assert_eq!(builder.read_arrays().vertex_data[6], (0.5 + geometry.positions[1]) as f32);
+	/// ```
+	//==============================================================================
+	pub fn write_vertex_colors(&mut self, first_vertex: usize, colors: &[f64]) {
+		let vertex_count = colors.len() / 3;
+		if !colors.len().is_multiple_of(3) || first_vertex + vertex_count > self.get_vertex_count() {
+			panic!("vertex colors are out of range: {}, {}", first_vertex, colors.len());
+		}
+		for (vertex_index, color) in colors.chunks(3).enumerate() {
+			let offset = (first_vertex + vertex_index) * VERTEX_FLOAT_COUNT + 6;
+			self.vertices[offset..offset + 3].copy_from_slice(color);
+		}
+	}
+
+	//==============================================================================
 	/// 지금까지 담은 바깥선 껍데기의 꼭짓점 수. (add_triangle_shell, add_outline_triangles 앞에 읽어 add_outline_morph_targets 의 first_outline_vertex 로 준다)
 	///
 	/// # 돌려줌
@@ -1342,7 +1425,7 @@ impl MeshBuilder {
 		for point_index in (0..world_positions.len()).step_by(3) {
 			self.vertices.extend_from_slice(&world_positions[point_index..point_index + 3]);
 			self.vertices.extend_from_slice(&world_normals[point_index..point_index + 3]);
-			self.vertices.extend_from_slice(&[color[0], color[1], color[2], options.glow, unlit, 0.0, 0.0, 0.0, 0.0]);
+			self.vertices.extend_from_slice(&[color[0], color[1], color[2], options.glow, unlit, options.detail[0], options.detail[1], options.detail[2], options.detail[3]]);
 		}
 		// 구면 노멀. (몫을 준 부위만, 담은 꼭짓점의 노멀 칸만 바꾼다, 감기와 바깥선은 원래 노멀 world_normals 로 짓는다)
 		if options.sphere_normal_blend > 0.0 {

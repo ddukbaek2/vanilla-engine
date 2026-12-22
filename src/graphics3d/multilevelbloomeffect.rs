@@ -1,9 +1,11 @@
 //==============================================================================
 //! 다단 블룸 이펙트. (원본 graphics3d/multilevelbloomeffect.js)
-//! - 밝은 몫을 반 크기로 뽑아 반씩 줄여 가며 흐리고, 거꾸로 두 배씩 키우며 위 단에 더한다. 첫 단(씬의 반 크기)이 결과다. (get_result_texture)
+//! - 밝은 몫을 반 크기로 뽑아 반씩 줄여 가며 흐리고, 거꾸로 두 배씩 키우며 위 단에 더한다. 첫 단(씬 x 배율, 기본 반 크기)이 결과다. (get_result_texture)
 //! - 뽑기: 원본 네 점의 평균에서 밝기(세 채널 가운데 가장 큰 값)가 문턱을 넘는 몫. 문턱 둘레 무릎 폭만큼은 부드럽게 들어온다. (set_threshold(문턱, 무릎))
 //! - 줄이기는 가운데 넷과 네 귀(대각 한 칸)를 섞는 이중 거르개, 키우기는 천막 꼴 아홉 점이다. 셰이더는 원본과 글자까지 같다.
 //! - 판은 use_float_color 면 RGBA16F 라 1 을 넘는 밝은 값이 그대로 흐려진다. (HDR 씬에 쓴다, RGBA8 이면 1 에서 잘린다)
+//! - 첫 단 크기: set_resolution_scale(배율) 이면 첫 단을 씬 x 배율로 짓는다. (0.25 ~ 1, 기본 0.5 반 크기, 유니티 URP Bloom 의 Downscale)
+//!   뽑기는 첫 단 화소 하나가 덮는 씬 화소 묶음의 네 귀 쪽을 쌍선형으로 읽어 묶음 전체를 고르게 줄인다. (기본 0.5 는 지금까지와 같은 읽기)
 //! - 사용: resize(gl, 씬 너비, 높이) → render(gl, 씬 텍스처) → get_result_texture() 를 합성 패스에서 세기를 곱해 더한다.
 //! - 부수 효과: 깊이 시험과 섞기를 끄고, TEXTURE0 을 활성으로, 프레임버퍼 바인드가 바뀐다. 섞기 함수는 앞의 것으로 돌린다.
 //==============================================================================
@@ -13,6 +15,10 @@ use crate::graphics3d::fullscreenpass::FullscreenPass;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::core::gluniform::GlUniformF64;
 
+// 첫 단 해상도 배율의 범위와 기본값. (유니티 URP Bloom 의 Downscale 은 반과 사분의 일)
+const RESOLUTION_SCALE_MINIMUM: f64 = 0.25;
+const RESOLUTION_SCALE_MAXIMUM: f64 = 1.0;
+const RESOLUTION_SCALE_DEFAULT: f64 = 0.5;
 // 판을 덮어쓰기 앞에 비울 값. (옛 내용을 읽어 들이지 않게 하는 비우기. invalidate_framebuffer 는 아이패드와 아이폰 사파리에서 프레임마다 수 ~ 수십 ms 가 붙어 쓰지 않는다, 원본 ZERO_CLEAR_FLOAT_VALUE)
 const ZERO_CLEAR_FLOAT_VALUE: [f32; 4] = [0.0; 4];
 /// 밝은 몫 뽑기. (반 크기로 줄이며 원본 네 점을 고르게, 밝기는 세 채널 가운데 가장 큰 값, 문턱 둘레는 부드러운 무릎)
@@ -100,7 +106,7 @@ pub struct MultiLevelBloomEffect {
 	extract_pass: FullscreenPass,
 	downsample_pass: FullscreenPass,
 	upsample_pass: FullscreenPass,
-	/// 단마다의 판. (첫 단이 씬의 반 크기)
+	/// 단마다의 판. (첫 단이 씬 x 배율, 기본 반 크기)
 	level_render_target_list: Vec<RenderTarget>,
 	level_count: usize,
 	use_float_color: bool,
@@ -110,6 +116,8 @@ pub struct MultiLevelBloomEffect {
 	knee: f64,
 	scene_width: i32,
 	scene_height: i32,
+	/// 첫 단의 씬에 대한 배율. (0.25 ~ 1, 기본 0.5)
+	resolution_scale: f64,
 }
 
 impl MultiLevelBloomEffect {
@@ -137,6 +145,7 @@ impl MultiLevelBloomEffect {
 			knee: 0.25,
 			scene_width: 2,
 			scene_height: 2,
+			resolution_scale: RESOLUTION_SCALE_DEFAULT,
 		};
 		multi_level_bloom_effect.create_levels(gl)?;
 		Ok(multi_level_bloom_effect)
@@ -148,11 +157,18 @@ impl MultiLevelBloomEffect {
 	fn create_levels(&mut self, gl: &GlContext) -> Result<(), String> {
 		self.destroy_levels(gl);
 		let options = RenderTargetOptions { use_float_color: self.use_float_color, ..RenderTargetOptions::default() };
+		let resolution_scale = self.resolution_scale;
 		let mut level_width = self.scene_width;
 		let mut level_height = self.scene_height;
-		for _level_index in 0..self.level_count {
-			level_width = (level_width / 2).max(1);
-			level_height = (level_height / 2).max(1);
+		for level_index in 0..self.level_count {
+			if level_index == 0 {
+				level_width = ((level_width as f64 * resolution_scale).floor() as i32).max(1);
+				level_height = ((level_height as f64 * resolution_scale).floor() as i32).max(1);
+			}
+			else {
+				level_width = (level_width / 2).max(1);
+				level_height = (level_height / 2).max(1);
+			}
 			let level_render_target = RenderTarget::new(gl, level_width, level_height, false, Some(options))?;
 			self.level_render_target_list.push(level_render_target);
 		}
@@ -174,8 +190,8 @@ impl MultiLevelBloomEffect {
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `scene_width`: 씬 가로 크기. (픽셀, 1 밑이면 1, 첫 단은 그 절반)
-	/// - `scene_height`: 씬 세로 크기. (픽셀, 1 밑이면 1, 첫 단은 그 절반)
+	/// - `scene_width`: 씬 가로 크기. (픽셀, 1 밑이면 1, 첫 단은 그 x 배율, 기본 절반)
+	/// - `scene_height`: 씬 세로 크기. (픽셀, 1 밑이면 1, 첫 단은 그 x 배율, 기본 절반)
 	///
 	/// # 돌려줌
 	/// 판을 맞췄으면 Ok. 다시 짓다 판을 못 만들면 Err(GL 의 오류 글).
@@ -208,6 +224,54 @@ impl MultiLevelBloomEffect {
 		}
 		self.level_count = safe_level_count;
 		self.create_levels(gl)
+	}
+
+	//==============================================================================
+	/// 첫 단 해상도 배율 설정. (첫 단 = 씬 x 배율, 0.25 ~ 1, 기본 0.5, 유니티 URP Bloom 의 Downscale 반과 사분의 일, 같으면 그대로)
+	/// - 사분의 일이면 단마다의 판 화소가 1/4 로 줄어 값이 준다. 같은 단 수면 가장 작은 단이 더 작아 번짐이 넓어진다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution_scale`: 씬에 대한 첫 단의 배율. (0.25 ~ 1, 수가 아니면 무시)
+	///
+	/// # 돌려줌
+	/// 판을 맞췄으면 Ok. 다시 짓다 판을 못 만들면 Err(GL 의 오류 글).
+	///
+	/// # 예제
+	/// 가벼운 기기에서 사분의 일 크기로 시작하기
+	/// ```rust,no_run
+	/// use vanilla::MultiLevelBloomEffect;
+	///
+	/// fn create_quarter_bloom(gl: &vanilla::GlContext) -> Result<MultiLevelBloomEffect, String> {
+	/// 	let mut multi_level_bloom_effect = MultiLevelBloomEffect::new(gl, 4, true)?;
+	/// 	multi_level_bloom_effect.resize(gl, 1280, 720)?;
+	/// 	multi_level_bloom_effect.set_resolution_scale(gl, 0.25)?;
+	/// 	let first_width = multi_level_bloom_effect.get_result_render_target().map(|render_target| render_target.get_width());
+	/// 	assert_eq!(first_width, Some(320));
+	/// 	Ok(multi_level_bloom_effect)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_resolution_scale(&mut self, gl: &GlContext, resolution_scale: f64) -> Result<(), String> {
+		if !resolution_scale.is_finite() {
+			return Ok(());
+		}
+		let safe_resolution_scale = resolution_scale.clamp(RESOLUTION_SCALE_MINIMUM, RESOLUTION_SCALE_MAXIMUM);
+		if safe_resolution_scale == self.resolution_scale {
+			return Ok(());
+		}
+		self.resolution_scale = safe_resolution_scale;
+		self.create_levels(gl)
+	}
+
+	//==============================================================================
+	/// 첫 단 해상도 배율 반환.
+	///
+	/// # 돌려줌
+	/// 씬에 대한 첫 단의 배율. (0.25 ~ 1)
+	//==============================================================================
+	pub fn get_resolution_scale(&self) -> f64 {
+		self.resolution_scale
 	}
 
 	//==============================================================================
@@ -271,7 +335,9 @@ impl MultiLevelBloomEffect {
 		extract_pass.use_program(gl);
 		unsafe {
 			gl.uniform_1_i32(extract_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
-			gl.uniform_2_f64(extract_pass.get_uniform_location(gl, "sourceTexel").as_ref(), 1.0 / self.scene_width as f64, 1.0 / self.scene_height as f64);
+			// 뽑기는 씬 화소 ±0.5 걸음의 네 점을 읽는다. 첫 단 화소 하나가 씬 화소 1 / 배율 묶음을 덮으므로 걸음을 0.5 / 배율 배로 벌린다. (기본 0.5 면 1 배라 그대로)
+			let extract_texel_scale = 0.5 / self.resolution_scale;
+			gl.uniform_2_f64(extract_pass.get_uniform_location(gl, "sourceTexel").as_ref(), (1.0 / self.scene_width as f64) * extract_texel_scale, (1.0 / self.scene_height as f64) * extract_texel_scale);
 			gl.uniform_1_f64(extract_pass.get_uniform_location(gl, "threshold").as_ref(), self.threshold);
 			gl.uniform_1_f64(extract_pass.get_uniform_location(gl, "knee").as_ref(), self.knee);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, scene_color_texture);
@@ -329,7 +395,7 @@ impl MultiLevelBloomEffect {
 	/// 결과 텍스처 반환. (render() 이후, 첫 단)
 	///
 	/// # 돌려줌
-	/// 첫 단(씬의 반 크기)의 컬러 텍스처. destroy 뒤면 None.
+	/// 첫 단(씬 x 배율, 기본 반 크기)의 컬러 텍스처. destroy 뒤면 None.
 	//==============================================================================
 	pub fn get_result_texture(&self) -> Option<GlTexture> {
 		self.level_render_target_list.first().and_then(|level_render_target| level_render_target.get_color_texture(0))
@@ -339,7 +405,7 @@ impl MultiLevelBloomEffect {
 	/// 결과 판 반환. (원본 getResultRenderTarget, render() 이후, 첫 단, 결과에 다른 빛을 더하기 섞기로 얹을 때 묶는다)
 	///
 	/// # 돌려줌
-	/// 첫 단(씬의 반 크기)의 렌더 타겟. 단이 없으면 None.
+	/// 첫 단(씬 x 배율, 기본 반 크기)의 렌더 타겟. 단이 없으면 None.
 	///
 	/// # 예제
 	/// 다단 블룸 결과의 판 읽기

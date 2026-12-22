@@ -109,8 +109,6 @@ const WHEEL_LINE_PIXEL_SIZE: f64 = 40.0;
 /// 두 프레임 사이에 벽시계가 단조 시계보다 이만큼 넘게 더 흐르면 시스템이 잠들었다 깬 것으로 본다. (초, 맥과 리눅스)
 #[cfg(not(target_os = "windows"))]
 const SYSTEM_SLEEP_GAP_SECONDS: f64 = 2.0;
-/// 기본 프레임버퍼의 멀티샘플 표본 수. (크롬 WebGL antialias 의 표본 수 기본값, 블링크 WebglPreferences.msaa_sample_count)
-const MULTISAMPLE_COUNT: u8 = 4;
 
 thread_local! {
 	/// 창 안에서 캔버스의 왼쪽 위. (논리 좌표, 캔버스 비 상한으로 가운데에 둘 때만 0 이 아니다)
@@ -145,8 +143,10 @@ enum PointerLockMode {
 /// 포인터 잠금 상태와 마우스 이동량 세기. (크로미엄과 같게: 이동량은 화면 좌표(논리 픽셀)를 정수로 자른 차이, blink mouse_event_manager.cc 의 UpdateMouseMovementXY)
 //==============================================================================
 struct PointerLockState {
-	/// 게임이 잠금을 바라는지. (창에 포커스가 없어 못 걸면 다음 누름이나 키 입력에서 다시 건다, 풀리면 false)
+	/// 게임이 잠금을 바라는지. (창이 숨었거나 포커스가 없어 못 걸면 창이 보일 때와 다음 누름이나 키 입력에서 다시 건다, 풀리면 false)
 	is_requested: bool,
+	/// 엔진이 창을 보였는지. (create_window 가 적는다, 찍기 모드의 숨긴 창은 false. 숨긴 창은 포커스를 쥐어도 잠그지 않는다)
+	is_window_shown: bool,
 	/// 지금 건 길.
 	mode: PointerLockMode,
 	/// 커서를 보이기로 한 값. (잠긴 동안 set_cursor_visible, set_cursor 가 바꾼 것을 적어 두고 풀 때 되돌린다)
@@ -167,11 +167,12 @@ struct PointerLockState {
 
 impl PointerLockState {
 	//==============================================================================
-	/// 생성. (잠기지 않고 커서는 보인다)
+	/// 생성. (잠기지 않고 커서는 보이며, 창은 아직 보이지 않았다)
 	//==============================================================================
 	fn new() -> PointerLockState {
 		PointerLockState {
 			is_requested: false,
+			is_window_shown: false,
 			mode: PointerLockMode::Unlocked,
 			is_cursor_visible: true,
 			last_cursor_value: None,
@@ -251,6 +252,22 @@ impl PointerLockState {
 }
 
 //==============================================================================
+/// 포인터 잠금을 걸어도 되는지. (브라우저처럼 보이는 창이 포커스를 쥐었을 때만, 숨긴 문서가 잠글 수 없는 것과 같다)
+/// - 숨긴 창(찍기 모드)은 포커스를 쥐어도 걸지 않는다. 보이지 않는 창이 진짜 마우스를 가두지 않게 한다.
+///
+/// # 인자
+/// - `is_window_shown`: 엔진이 창을 보였는지. (찍기 모드의 숨긴 창은 false)
+/// - `window_visibility`: 운영체제가 알려 준 창 보임. (winit Window::is_visible, 모르면 None 이고 그때는 엔진 값만 본다)
+/// - `has_focus`: 창에 포커스가 있는지.
+///
+/// # 돌려줌
+/// 걸어도 되면 true.
+//==============================================================================
+fn is_pointer_lock_allowed(is_window_shown: bool, window_visibility: Option<bool>, has_focus: bool) -> bool {
+	is_window_shown && window_visibility != Some(false) && has_focus
+}
+
+//==============================================================================
 /// 정수로 자른 두 위치의 차이. (크로미엄 blink 는 movementX 를 saturated_cast<int>(지금) - saturated_cast<int>(앞) 으로 셈한다)
 //==============================================================================
 fn compute_truncated_movement(previous_position: (f64, f64), position: (f64, f64)) -> (f64, f64) {
@@ -297,21 +314,23 @@ fn move_cursor_to_center(window: &Window) {
 }
 
 //==============================================================================
-/// 포인터 잠그기. (창에 포커스가 없으면 걸지 않는다. 맥과 웨이랜드는 상대 잠금, 윈도우와 X11 은 가두고 가운데로 되돌리는 잠금)
+/// 포인터 잠그기. (창이 보이지 않거나 포커스가 없으면 걸지 않는다. 맥과 웨이랜드는 상대 잠금, 윈도우와 X11 은 가두고 가운데로 되돌리는 잠금)
 ///
 /// # 돌려줌
 /// 잠겼으면 true.
 //==============================================================================
 fn lock_pointer(window: &PlatformWindow) -> bool {
-	let (is_locked, last_cursor_position) = POINTER_LOCK_STATE.with(|pointer_lock_state| {
+	let (is_locked, last_cursor_position, is_window_shown) = POINTER_LOCK_STATE.with(|pointer_lock_state| {
 		let pointer_lock_state = pointer_lock_state.borrow();
-		(pointer_lock_state.is_locked(), pointer_lock_state.last_cursor_position)
+		(pointer_lock_state.is_locked(), pointer_lock_state.last_cursor_position, pointer_lock_state.is_window_shown)
 	});
 	if is_locked {
 		return true;
 	}
-	// 브라우저처럼 포커스가 없는 창은 잠그지 않는다. (맥의 잠금은 화면 전체 커서를 묶는다)
-	if !window.has_focus() {
+	// 브라우저처럼 보이는 창이 포커스를 쥐었을 때만 잠근다. (맥의 잠금은 화면 전체 커서를 묶어서, 숨긴 창이 잠그면 보이지 않는 창이 진짜 마우스를 가둔다)
+	let window_visibility = window.is_visible();
+	let has_focus = window.has_focus();
+	if !is_pointer_lock_allowed(is_window_shown, window_visibility, has_focus) {
 		return false;
 	}
 	let window_size = read_window_logical_size(window);
@@ -402,7 +421,7 @@ fn unlock_pointer(window: &PlatformWindow) {
 }
 
 //==============================================================================
-/// 포인터 잠금 설정. (원본 Engine.setPointerLocked, 창에 포커스가 없으면 바란 상태만 적고 다음 누름이나 키 입력에서 다시 건다)
+/// 포인터 잠금 설정. (원본 Engine.setPointerLocked, 창이 숨었거나 포커스가 없으면 바란 상태만 적고 창이 보일 때와 다음 누름이나 키 입력에서 다시 건다)
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
@@ -571,19 +590,35 @@ enum WindowEventLoop<'a> {
 }
 
 //==============================================================================
+/// 처음 창 안쪽 크기 만들기. (설정의 window_size 가 있으면 그것을, 없으면 기준 해상도를 논리 크기로)
+///
+/// # 인자
+/// - `window_size`: 설정의 처음 창 크기. (0 이면 없음)
+/// - `is_window_size_physical`: window_size 를 물리 픽셀로 읽을지.
+/// - `reference_resolution_size`: 기준 해상도. (늘 논리 크기)
+///
+/// # 돌려줌
+/// winit 창 안쪽 크기. (물리 픽셀이면 반올림한 정수)
+//==============================================================================
+fn create_window_inner_size(window_size: Vector2, is_window_size_physical: bool, reference_resolution_size: Vector2) -> winit::dpi::Size {
+	if window_size.x > 0.0 && window_size.y > 0.0 {
+		if is_window_size_physical {
+			return winit::dpi::PhysicalSize::new(window_size.x.round() as u32, window_size.y.round() as u32).into();
+		}
+		return LogicalSize::new(window_size.x, window_size.y).into();
+	}
+	LogicalSize::new(reference_resolution_size.x, reference_resolution_size.y).into()
+}
+
+//==============================================================================
 /// 창과 GL 컨텍스트, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
 //==============================================================================
 fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, is_visible: bool) -> Result<(WindowState, Graphic), String> {
 	let engine_configuration = engine.get_engine_configuration();
-	let window_size = if engine_configuration.window_size.x > 0.0 && engine_configuration.window_size.y > 0.0 {
-		engine_configuration.window_size
-	}
-	else {
-		engine_configuration.reference_resolution_size
-	};
+	let window_inner_size = create_window_inner_size(engine_configuration.window_size, engine_configuration.is_window_size_physical, engine_configuration.reference_resolution_size);
 	let mut window_attributes = Window::default_attributes()
 		.with_title(engine_configuration.title.clone())
-		.with_inner_size(LogicalSize::new(window_size.x, window_size.y))
+		.with_inner_size(window_inner_size)
 		.with_resizable(engine_configuration.is_resizable)
 		.with_visible(is_visible)
 		.with_active(is_visible);
@@ -606,16 +641,19 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 		}
 	}
 
-	// 깊이 24 / 스텐실 8 비트에 멀티샘플 4 인 설정. (원본 WebGL 컨텍스트의 기본 depth: true 와 antialias: true, 깊이는 3D 가 쓴다)
-	// - 크롬은 antialias 캔버스를 min(4, GL_MAX_SAMPLES) 표본의 MSAA 로 칠한다. (블링크 DrawingBuffer::Initialize 의 sample_count_, WebglPreferences.msaa_sample_count 기본 4)
-	// - 멀티샘플을 묻지 않으면 맥 CGL 은 멀티샘플 없는 설정 하나만 주어 도형 가장자리가 계단이 된다. 그래서 먼저 4 를 묻고,
-	//   4 이상인 설정이 없으면 묻지 않고 다시 골라 4 에 가까운 것을 쓴다. (크롬도 기기 최대가 4 보다 작으면 그 수로 칠한다)
-	// - 엔진 설정 antialias 를 끄면(원본 컨텍스트 속성 antialias: false) 멀티샘플을 묻지 않고 표본이 가장 적은 설정을 고른다.
-	let is_antialias = engine_configuration.antialias;
+	// 깊이 24 / 스텐실 8 비트 설정. (원본 WebGL 컨텍스트의 기본 depth: true, 깊이는 3D 가 쓴다)
+	// - 창은 처음 품질 항목 screen_msaa_sample_count 표본으로 짓는다. (원본 antialias 캔버스, 크롬은 min(4, GL_MAX_SAMPLES) 표본으로 칠한다)
+	//   화면 MSAA 길이 Engine 이면 실행 중 바꾼 표본 수가 창과 다를 때만 엔진 화면 판이 맡고, 같으면 창에 바로 그린다. (Canvas(기본)면 창 그대로, 바꾼 값은 다음 실행부터)
+	//   (맥 GL 은 같은 4 표본이어도 창과 멀티샘플 렌더버퍼의 가장자리 화소가 달라, 원본처럼 창을 멀티샘플 없이 지으면 기본 화면이 바뀐다)
+	//   멀티샘플을 묻지 않으면 맥 CGL 은 멀티샘플 없는 설정 하나만 주어 도형 가장자리가 계단이 된다. 그래서 먼저 그 수를 묻고,
+	//   그만한 설정이 없으면 묻지 않고 다시 골라 그 수에 가까운 것을 쓴다. (크롬도 기기 최대가 4 보다 작으면 그 수로 칠한다)
+	// - 표본 수가 2 보다 작으면(엔진 설정 antialias 를 끈 것 포함) 멀티샘플을 묻지 않고 표본이 가장 적은 설정을 고른다.
+	let window_sample_count = read_window_sample_count(engine);
+	let is_antialias = window_sample_count >= 2;
 	let config_template_builder = ConfigTemplateBuilder::new().with_alpha_size(8).with_depth_size(24).with_stencil_size(8);
 	let build_display = |window_attributes: WindowAttributes, config_template_builder: ConfigTemplateBuilder| {
 		let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attributes));
-		let picker = |configs: Box<dyn Iterator<Item = Config> + '_>| pick_config(configs, is_antialias);
+		let picker = |configs: Box<dyn Iterator<Item = Config> + '_>| pick_config(configs, window_sample_count);
 		match window_event_loop {
 			WindowEventLoop::EventLoop(event_loop) => {
 				display_builder.build(event_loop, config_template_builder, picker)
@@ -626,7 +664,7 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 		}
 	};
 	let multisampled_built = if is_antialias {
-		build_display(window_attributes.clone(), config_template_builder.clone().with_multisampling(MULTISAMPLE_COUNT)).ok()
+		build_display(window_attributes.clone(), config_template_builder.clone().with_multisampling(window_sample_count)).ok()
 	}
 	else {
 		None
@@ -1338,7 +1376,8 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 false)
-/// - `width`, `height`: 창 안쪽 크기. (물리 픽셀)
+/// - `width`: 창 안쪽 너비. (물리 픽셀)
+/// - `height`: 창 안쪽 높이. (물리 픽셀)
 ///
 /// # 돌려줌
 /// 요청을 넘겼으면 true.
@@ -1494,7 +1533,15 @@ impl DesktopApplication {
 		}
 		*self.engine_runner.engine.platform_window.borrow_mut() = Some(window);
 		self.window_state = Some(window_state);
+		// 창이 보이는지 적고, 보이면 그때 바라던 포인터 잠금을 건다. (숨긴 창은 잠그지 않는다)
+		let is_window_shown = !self.is_window_hidden;
+		POINTER_LOCK_STATE.with(|pointer_lock_state| {
+			pointer_lock_state.borrow_mut().is_window_shown = is_window_shown;
+		});
 		self.resize();
+		if is_window_shown {
+			self.retry_pointer_lock();
+		}
 		Ok(())
 	}
 
@@ -1669,7 +1716,7 @@ impl DesktopApplication {
 	}
 
 	//==============================================================================
-	/// 거절된 포인터 잠금 다시 걸기. (게임이 바라는데 잠기지 않았으면 누름이나 키 입력 때 다시 걸고, 잠기면 엔진에 알린다)
+	/// 거절된 포인터 잠금 다시 걸기. (게임이 바라는데 잠기지 않았으면 창이 보일 때와 누름이나 키 입력 때 다시 걸고, 잠기면 엔진에 알린다)
 	//==============================================================================
 	fn retry_pointer_lock(&mut self) {
 		let is_retry_needed = POINTER_LOCK_STATE.with(|pointer_lock_state| {
@@ -1786,6 +1833,8 @@ impl DesktopApplication {
 			self.virtual_keyboard_inset = virtual_keyboard_inset;
 			self.engine_runner.engine.is_resize_requested.set(true);
 		}
+		// 뷰 매니저가 따르는 품질 항목(렌더 배율 상한)을 건다. (원본 Engine.updateEngine 의 followQualitySettings, 바뀜 차례 번호가 달라졌을 때만)
+		self.engine_runner.engine.follow_view_manager_quality_settings();
 		// 렌더 배율 상한을 바꿨으면 프레임 머리에서 창 크기 바뀜과 같은 길로 맞춘다. (원본 Engine 의 isViewRectPending, 그리는 중에 바꾸면 그 프레임이 까맣다)
 		if self.engine_runner.engine.get_view_manager().is_view_rect_pending() || self.engine_runner.engine.is_resize_requested.get() {
 			self.engine_runner.engine.is_resize_requested.set(false);
@@ -2352,9 +2401,21 @@ fn is_capture_window_hidden() -> bool {
 }
 
 //==============================================================================
-/// GL 설정 고르기. (스텐실 8 비트 이상, 멀티샘플은 4 에 가까운 것, 4 를 넘으면 작은 쪽. is_antialias 가 거짓이면 표본이 가장 적은 것)
+/// 창에 묻는 멀티샘플 표본 수. (품질 항목 screen_msaa_sample_count, 2 보다 작으면 0, 화면 MSAA 길과 상관없이 처음 값으로 짓는다)
 //==============================================================================
-fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, is_antialias: bool) -> Config {
+fn read_window_sample_count(engine: &Engine) -> u8 {
+	let sample_count = engine.get_quality_settings().read_values().screen_msaa_sample_count;
+	if sample_count < 2 {
+		return 0;
+	}
+	sample_count.min(u8::MAX as i32) as u8
+}
+
+//==============================================================================
+/// GL 설정 고르기. (스텐실 8 비트 이상, 멀티샘플은 바라는 수에 가까운 것, 그 수를 넘으면 작은 쪽. 바라는 수가 2 보다 작으면 표본이 가장 적은 것)
+//==============================================================================
+fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, window_sample_count: u8) -> Config {
+	let is_antialias = window_sample_count >= 2;
 	let config_list: Vec<Config> = configs.collect();
 	let mut best_config: Option<Config> = None;
 	for config in config_list.iter() {
@@ -2371,11 +2432,11 @@ fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, is_antialias: boo
 				if !is_antialias {
 					sample_count < current_sample_count
 				}
-				else if sample_count <= 4 {
-					current_sample_count > 4 || sample_count > current_sample_count
+				else if sample_count <= window_sample_count {
+					current_sample_count > window_sample_count || sample_count > current_sample_count
 				}
 				else {
-					current_sample_count > 4 && sample_count < current_sample_count
+					current_sample_count > window_sample_count && sample_count < current_sample_count
 				}
 			}
 		};
@@ -2407,6 +2468,21 @@ fn load_window_icon(icon_path: &std::path::Path) -> Result<Icon, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 포인터 잠금 걸기: 보이는 창이 포커스를 쥐었을 때만 건다. 숨긴 창은 포커스를 쥐어도, 운영체제가 숨었다고 알리면 엔진이 보였어도 걸지 않는다.
+	//==============================================================================
+	#[test]
+	fn pointer_lock_requires_shown_focused_window() {
+		assert!(!PointerLockState::new().is_window_shown);
+		assert!(is_pointer_lock_allowed(true, Some(true), true));
+		assert!(is_pointer_lock_allowed(true, None, true));
+		assert!(!is_pointer_lock_allowed(false, Some(true), true));
+		assert!(!is_pointer_lock_allowed(false, None, true));
+		assert!(!is_pointer_lock_allowed(true, Some(false), true));
+		assert!(!is_pointer_lock_allowed(true, Some(true), false));
+		assert!(!is_pointer_lock_allowed(false, Some(false), false));
+	}
 
 	//==============================================================================
 	/// 마우스 이동량: 잠기지 않았으면 크롬처럼 논리 좌표를 정수로 자른 차이, 첫 이동과 창을 벗어났다 돌아온 첫 이동은 없음.
@@ -2518,5 +2594,16 @@ mod tests {
 	fn query_name_becomes_variable_name() {
 		assert_eq!(convert_query_name_to_variable_name("safeArea"), "VANILLA_SAFE_AREA");
 		assert_eq!(convert_query_name_to_variable_name("quality"), "VANILLA_QUALITY");
+	}
+
+	//==============================================================================
+	/// 처음 창 크기: window_size 가 있으면 켠 단위대로(물리 픽셀은 반올림), 없으면 기준 해상도를 늘 논리 크기로.
+	//==============================================================================
+	#[test]
+	fn window_inner_size_follows_configured_unit() {
+		let reference_resolution_size = Vector2::create(1280.0, 720.0);
+		assert_eq!(create_window_inner_size(Vector2::create(1600.0, 900.0), false, reference_resolution_size), winit::dpi::Size::Logical(LogicalSize::new(1600.0, 900.0)));
+		assert_eq!(create_window_inner_size(Vector2::create(2560.4, 1439.6), true, reference_resolution_size), winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(2560, 1440)));
+		assert_eq!(create_window_inner_size(Vector2::zero(), true, reference_resolution_size), winit::dpi::Size::Logical(LogicalSize::new(1280.0, 720.0)));
 	}
 }

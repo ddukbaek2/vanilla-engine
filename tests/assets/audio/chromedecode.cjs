@@ -44,7 +44,19 @@ server.listen(0, "127.0.0.1", async () => {
 	const executablePath = chromePathList.find((chromePath) => fs.existsSync(chromePath));
 	const browser = await puppeteer.launch({ executablePath, headless: true });
 	const page = await browser.newPage();
-	await page.goto(`http://127.0.0.1:${port}/`);
+	// 윈도우의 크롬은 막 띄운 브라우저의 첫 탐색을 요청이 서버에 닿기 전에 취소할 때가 있어(net::ERR_ABORTED, 다음 탐색부터는 된다) 세 번까지 다시 연다. (.github/scripts/chromecompare.cjs 와 같다)
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await page.goto(`http://127.0.0.1:${port}/`);
+			break;
+		}
+		catch (error) {
+			if (attempt >= 3 || !String(error.message).includes("net::ERR_ABORTED")) {
+				throw error;
+			}
+			console.log(`다시 열기 ${attempt}/3 (${error.message.split("\n")[0]})`);
+		}
+	}
 	const fileList = fs.readdirSync(assetDirectory).filter((name) => audioExtensionList.includes(path.extname(name))).sort();
 	const result = { chrome: await browser.version(), files: {} };
 	for (const fileName of fileList) {

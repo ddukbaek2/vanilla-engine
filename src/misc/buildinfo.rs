@@ -428,41 +428,20 @@ mod platform_build_info {
 mod platform_build_info {
 	use crate::core::asset::AssetLoadHandle;
 	use crate::core::engine::Engine;
-	use wasm_bindgen::{JsCast, JsValue};
 
 	//==============================================================================
-	/// version.json 요청. (fetch 를 cache: "no-cache" 로 부른다. 받으면 손잡이를 끝낸다, 못 받으면 원본 try/catch 처럼 실패 대신 빈 바이트로 끝낸다)
+	/// version.json 요청. (공용 받기 platform::web::fetch_bytes 를 cache: "no-cache" 로 부른다. 받으면 손잡이를 끝낸다, 못 받으면 원본 try/catch 처럼 실패 대신 빈 바이트로 끝낸다)
+	/// - 성공 판정은 애셋 받기와 같다. (앱 스킴, file: 의 status 0 과 몸 있음도 성공, 원본 isResponseSuccess)
 	//==============================================================================
 	pub fn request_version_json(_engine: &Engine, version_json_path: &str) -> AssetLoadHandle {
 		let load_handle = AssetLoadHandle::create_pending(version_json_path);
 		let load_handle_for_fetch = load_handle.clone();
 		let version_json_path = version_json_path.to_string();
 		wasm_bindgen_futures::spawn_local(async move {
-			let bytes = fetch_without_cache(&version_json_path).await.unwrap_or_default();
+			let bytes = crate::platform::web::fetch_bytes(&version_json_path, true).await.map(|(bytes, _content_type)| bytes).unwrap_or_default();
 			load_handle_for_fetch.finish(Ok(bytes));
 		});
 		load_handle
-	}
-
-	//==============================================================================
-	/// 캐시 없이 받기. (web-sys 의 RequestInit 대신 fetch 함수와 init 객체를 직접 만든다)
-	//==============================================================================
-	async fn fetch_without_cache(path: &str) -> Result<Vec<u8>, String> {
-		let window = web_sys::window().ok_or_else(|| String::from("window 없음"))?;
-		let init_object = js_sys::Object::new();
-		js_sys::Reflect::set(&init_object, &JsValue::from_str("cache"), &JsValue::from_str("no-cache")).map_err(|_| String::from("fetch 설정 실패"))?;
-		let fetch_value = js_sys::Reflect::get(&window, &JsValue::from_str("fetch")).map_err(|_| String::from("fetch 없음"))?;
-		let fetch_function: js_sys::Function = fetch_value.dyn_into().map_err(|_| String::from("fetch 가 함수가 아님"))?;
-		let promise_value = fetch_function.call2(&window, &JsValue::from_str(path), &init_object).map_err(|_| format!("빌드 판 받기 실패 ({})", path))?;
-		let promise: js_sys::Promise = promise_value.dyn_into().map_err(|_| format!("빌드 판 응답이 아님 ({})", path))?;
-		let response_value = wasm_bindgen_futures::JsFuture::from(promise).await.map_err(|_| format!("빌드 판 받기 실패 ({})", path))?;
-		let response: web_sys::Response = response_value.dyn_into().map_err(|_| format!("빌드 판 응답이 아님 ({})", path))?;
-		if !response.ok() {
-			return Err(format!("빌드 판 받기 실패 ({}): HTTP {}", path, response.status()));
-		}
-		let array_buffer_promise = response.array_buffer().map_err(|_| format!("빌드 판 본문 읽기 실패 ({})", path))?;
-		let array_buffer = wasm_bindgen_futures::JsFuture::from(array_buffer_promise).await.map_err(|_| format!("빌드 판 본문 읽기 실패 ({})", path))?;
-		Ok(js_sys::Uint8Array::new(&array_buffer).to_vec())
 	}
 }
 

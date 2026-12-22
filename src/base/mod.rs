@@ -7,6 +7,7 @@ pub mod dataurl;
 pub mod format;
 pub mod fsm;
 pub mod identifier;
+pub mod lineargradient;
 pub mod math;
 pub mod matrix4;
 pub mod obb;

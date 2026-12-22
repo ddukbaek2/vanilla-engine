@@ -1,0 +1,399 @@
+//==============================================================================
+//! 3D 셰이더 프로그램 소스 해시 표 시험. (원본 vanilla.js tests/graphics3d/programsourcehashchrome.test.mjs 와 같은 이름, 같은 것을 떠낸다)
+//! - 엔진이 짓는 3D 셰이더 프로그램의 마지막 GLSL 글(정점, 조각, 데스크탑에서 머리를 #version 330 core 로 바꾸기 전)을 떠서
+//!   SHA-256 해시를 tests/assets/programsourcehash.json 과 견준다. 구조를 바꾸는 일이 셰이더 글을 한 글자도 바꾸지 않았는지 보는 시험이다.
+//! - 글을 일부러 바꾼 커밋은 표를 다시 뽑아 같이 커밋한다:
+//!   `VANILLA_WRITE_PROGRAM_SOURCE_HASH=1 cargo test --lib program_source_hash`
+//! - `VANILLA_COMPARE_PROGRAM_SOURCE_HASH=<원본 표 경로>` 를 주면 이름마다 두 엔진의 해시를 견주어 다른 이름을 찍는다. (실패로 치지 않는다)
+//! - `VANILLA_DUMP_PROGRAM_SOURCE=<폴더>` 를 주면 이름마다 정점과 조각 글을 <이름의 / 를 _ 로>.vert, .frag 로 쓴다. (표와 다를 때 글을 견줄 때, 원본 판 --dump 와 같은 꼴)
+//! - 떠내는 것:
+//!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
+//!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
+//!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
+//!     SkinnedModelRenderer, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
+//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
+//!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
+//! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
+//==============================================================================
+use crate::core::colorspace::ColorSpace;
+use crate::core::glcontext::GlContext;
+use crate::core::shaderprogram::BUILT_SOURCE_LOG;
+use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
+use crate::graphics3d::bloomeffect::BloomEffect;
+use crate::graphics3d::GlFramebuffer;
+use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
+use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
+use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
+use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
+use crate::graphics3d::toon::toonmaterial::{ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
+use crate::graphics3d::toon::toonpostprocess::{ToonCapsule, ToonCapsuleOcclusion, ToonColorLookup, ToonGlare, ToonPostProcess, ToonPostProcessOptions, ToonToneMapping};
+use crate::graphics3d::toon::toonrenderer::ToonRenderer;
+use crate::graphics3d::toon::toonscreenoutline::ToonScreenOutline;
+use crate::graphics3d::toon::toonvfx::ToonVfx;
+use crate::{Matrix4, Vector3};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 툰 프로그램 한 벌의 이름. (몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)
+const TOON_SET_NAMES: [&str; 4] = ["solid", "outline", "depth", "depthalphatest"];
+/// 그리기 낱말의 이름. (비트 i 가 i 번째)
+const DRAW_FEATURE_NAMES: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
+/// 빛 낱말의 이름. (비트 i 가 i 번째)
+const LIGHT_FEATURE_NAMES: [&str; 10] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular"];
+/// 그릴 판 크기. (원본 시험의 캔버스와 같다)
+const WIDTH: i32 = 64;
+const HEIGHT: i32 = 48;
+
+//==============================================================================
+/// SHA-256. (FIPS 180-4, 16 진 소문자, 원본 시험의 node crypto 와 같은 값)
+//==============================================================================
+fn read_sha256(text: &str) -> String {
+	const ROUND_CONSTANTS: [u32; 64] = [
+		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	];
+	let mut state: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+	let mut message = text.as_bytes().to_vec();
+	let bit_length = (message.len() as u64) * 8;
+	message.push(0x80);
+	while message.len() % 64 != 56 {
+		message.push(0);
+	}
+	message.extend_from_slice(&bit_length.to_be_bytes());
+	for block in message.chunks(64) {
+		let mut words = [0u32; 64];
+		for index in 0..16 {
+			words[index] = u32::from_be_bytes([block[index * 4], block[index * 4 + 1], block[index * 4 + 2], block[index * 4 + 3]]);
+		}
+		for index in 16..64 {
+			let small_sigma0 = words[index - 15].rotate_right(7) ^ words[index - 15].rotate_right(18) ^ (words[index - 15] >> 3);
+			let small_sigma1 = words[index - 2].rotate_right(17) ^ words[index - 2].rotate_right(19) ^ (words[index - 2] >> 10);
+			words[index] = words[index - 16].wrapping_add(small_sigma0).wrapping_add(words[index - 7]).wrapping_add(small_sigma1);
+		}
+		let mut working = state;
+		for index in 0..64 {
+			let big_sigma1 = working[4].rotate_right(6) ^ working[4].rotate_right(11) ^ working[4].rotate_right(25);
+			let choice = (working[4] & working[5]) ^ (!working[4] & working[6]);
+			let first = working[7].wrapping_add(big_sigma1).wrapping_add(choice).wrapping_add(ROUND_CONSTANTS[index]).wrapping_add(words[index]);
+			let big_sigma0 = working[0].rotate_right(2) ^ working[0].rotate_right(13) ^ working[0].rotate_right(22);
+			let majority = (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
+			let second = big_sigma0.wrapping_add(majority);
+			working[7] = working[6];
+			working[6] = working[5];
+			working[5] = working[4];
+			working[4] = working[3].wrapping_add(first);
+			working[3] = working[2];
+			working[2] = working[1];
+			working[1] = working[0];
+			working[0] = first.wrapping_add(second);
+		}
+		for index in 0..8 {
+			state[index] = state[index].wrapping_add(working[index]);
+		}
+	}
+	state.iter().map(|word| format!("{:08x}", word)).collect()
+}
+
+//==============================================================================
+/// 짝의 해시 글. (정점 해시와 조각 해시를 띄어 쓴다)
+//==============================================================================
+fn read_pair_hash(pair: &(String, String)) -> String {
+	format!("{} {}", read_sha256(&pair.0), read_sha256(&pair.1))
+}
+
+//==============================================================================
+/// 소스 짝 적기. (이름이 없으면 번호)
+//==============================================================================
+fn add_sources(table: &mut BTreeMap<String, (String, String)>, prefix: &str, source_list: &[(String, String)], name_list: Option<&[&str]>) {
+	for (index, pair) in source_list.iter().enumerate() {
+		let name = match name_list {
+			Some(name_list) => String::from(name_list[index]),
+			None => index.to_string(),
+		};
+		table.insert(format!("{}/{}", prefix, name), pair.clone());
+	}
+}
+
+//==============================================================================
+/// 단계 하나 돌리고 새로 지은 짝을 해시 차례로 적기.
+//==============================================================================
+fn run_step(table: &mut BTreeMap<String, (String, String)>, step_name: &str, callback: impl FnOnce()) {
+	BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+	callback();
+	let pair_table: BTreeMap<String, (String, String)> = BUILT_SOURCE_LOG.with(|log| log.borrow().iter().map(|pair| (read_pair_hash(pair), pair.clone())).collect());
+	assert!(!pair_table.is_empty(), "{} 단계가 프로그램을 지었다", step_name);
+	for (index, (_, pair)) in pair_table.into_iter().enumerate() {
+		table.insert(format!("{}/{}", step_name, index), pair);
+	}
+}
+
+//==============================================================================
+/// 후처리를 낼 판 짓기. (RGBA8 색 하나, 창 없는 컨텍스트에는 기본 프레임버퍼가 없다)
+//==============================================================================
+fn create_output_framebuffer(gl: &GlContext) -> GlFramebuffer {
+	use glow::HasContext;
+	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	unsafe {
+		let color_texture = crate::core::glstatecache::create_texture(gl).expect("색 텍스처");
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
+		GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).expect("프레임버퍼");
+		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+		raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
+		assert_eq!(raw.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+		framebuffer
+	}
+}
+
+//==============================================================================
+/// 후처리 한 프레임. (지우고 바로 판에 낸다)
+//==============================================================================
+fn draw_frame(gl: &GlContext, post_process: &ToonPostProcess, framebuffer: GlFramebuffer) {
+	post_process.begin(gl, [0.1, 0.1, 0.1]);
+	post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+}
+
+//==============================================================================
+/// 표 글 짓기. (이름 차례, 한 줄에 하나, 원본 판과 같은 꼴)
+//==============================================================================
+fn write_table_text(table: &BTreeMap<String, String>) -> String {
+	let line_list: Vec<String> = table.iter().map(|(name, hash)| format!("\t\t{}: {}", serde_json::to_string(name).unwrap(), serde_json::to_string(hash).unwrap())).collect();
+	format!("{{\n\t\"programs\": {{\n{}\n\t}}\n}}\n", line_list.join(",\n"))
+}
+
+//==============================================================================
+/// 표 읽기. (이름 → 해시)
+//==============================================================================
+fn read_table(path: &std::path::Path) -> BTreeMap<String, String> {
+	let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("표를 읽지 못함 {}: {}", path.display(), error));
+	let value: serde_json::Value = serde_json::from_str(&text).expect("표 JSON");
+	value["programs"].as_object().expect("programs").iter().map(|(name, hash)| (name.clone(), String::from(hash.as_str().unwrap_or("")))).collect()
+}
+
+//==============================================================================
+/// 두 표에서 값이 다른 이름. (한쪽에만 있는 것은 덧말을 단다)
+//==============================================================================
+fn read_different_names(first: &BTreeMap<String, String>, second: &BTreeMap<String, String>, first_missing: &str, second_missing: &str) -> Vec<String> {
+	let name_set: BTreeSet<&String> = first.keys().chain(second.keys()).collect();
+	let mut different_list = Vec::new();
+	for name in name_set {
+		match (first.get(name), second.get(name)) {
+			(Some(first_hash), Some(second_hash)) if first_hash == second_hash => {}
+			(None, _) => different_list.push(format!("{} ({})", name, first_missing)),
+			(_, None) => different_list.push(format!("{} ({})", name, second_missing)),
+			_ => different_list.push(name.clone()),
+		}
+	}
+	different_list
+}
+
+//==============================================================================
+/// 3D 셰이더 프로그램 글이 표와 같다.
+//==============================================================================
+#[test]
+fn program_source_hash_matches_table() {
+	let mut source_table: BTreeMap<String, (String, String)> = BTreeMap::new();
+	let table = &mut source_table;
+	// 툰 렌더러. (GL 없이 짓는 소스)
+	let gamma = ColorSpace::Gamma;
+	// 그리기 낱말 비트는 툰 셰이더가 준다. (프로그램 칸 비트 14, 30 을 건너뛰니 자리 i 가 비트 i 라고 셈하지 않는다)
+	let toon_shader = crate::graphics3d::shader::ShaderLibrary::find("vanilla/toon").unwrap();
+	let draw_feature_bit_list: Vec<u32> = DRAW_FEATURE_NAMES.iter().map(|name| toon_shader.read_material_keyword_bit(name)).collect();
+	let draw_feature_all: u32 = draw_feature_bit_list.iter().fold(0, |mask, bit| mask | bit);
+	let light_feature_all: u32 = (1 << LIGHT_FEATURE_NAMES.len()) - 1;
+	add_sources(table, "toon/default", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/linear", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, false, None, 0, false), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/ambientocclusion", &ToonRenderer::read_variant_program_sources(None, None, true, gamma, false, None, 0, false)[..1], Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/morph", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, true, None, 0, false), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/shadowalphatest", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all, true)[3..], Some(&["depthalphatest"]));
+	for (index, name) in DRAW_FEATURE_NAMES.iter().enumerate() {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all & !draw_feature_bit_list[index]), light_feature_all, false);
+		add_sources(table, &format!("toon/drawoff/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	for (index, name) in LIGHT_FEATURE_NAMES.iter().enumerate() {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all & !(1 << index), false);
+		add_sources(table, &format!("toon/lightoff/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	add_sources(table, "toon/alloff", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(0), 0, false)[..1], Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/lodfade", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | 16384), light_feature_all, true), Some(&TOON_SET_NAMES));
+	// 더하는 갈래는 켤 때만 몸 글에 들어간다. (draw_feature_all 밖, 하나씩 켠 몸)
+	for name in ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride"] {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
+		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	// 빛 쪽 더하는 갈래도 켤 때만 들어간다. (light_feature_all 밖, 하나씩 켠 몸, rampRowControl 은 기대는 rampRows 와 같이)
+	let ramp_rows_bit = toon_shader.read_scene_keyword_bit("rampRows");
+	for name in ["rampRows", "specularRamp"] {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
+		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	add_sources(table, "toon/drawon/rampRowControl", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit("rampRowControl")), light_feature_all | ramp_rows_bit, false)[..1], Some(&TOON_SET_NAMES));
+	// 매트캡 꼴, 매트캡 전용 노멀 맵, 해칭, 시차, 빛남 애니메이션(그리기 쪽)과 림 그늘, 역광(빛 쪽)도 하나씩 켠 몸. (두 매트캡 갈래는 draw_feature_all 의 matcap 과 같이)
+	for name in ["matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation"] {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
+		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	for name in ["rimShade", "backlight"] {
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
+		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
+	add_sources(table, "toon/lighton/rampRowsSpecularRamp", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, false, Some(draw_feature_all), light_feature_all | ramp_rows_bit | toon_shader.read_scene_keyword_bit("specularRamp"), false)[..1], Some(&TOON_SET_NAMES));
+	let instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceGlow", 2)]).expect("인스턴스 꼴");
+	add_sources(table, "toon/instance", &ToonRenderer::read_variant_program_sources(None, Some(&instance_layout), false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
+	let material = ToonMaterial::new(ToonMaterialChunks {
+		name: String::from("hashprobe"),
+		uniform_chunk: String::from("uniform float probeShift;\n"),
+		surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.baseColor *= 0.5 + probeShift; }"),
+		light_chunk: String::from("void applyLight(ToonSurface surface, inout ToonLighting lighting) { lighting.rim *= 2.0; }"),
+		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
+	});
+	add_sources(table, "toon/material", &ToonRenderer::read_variant_program_sources(Some(&material), None, false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
+	// 화면 바깥선과 효과. (GL 없이 짓는 소스)
+	add_sources(table, "screenoutline/gamma", &ToonScreenOutline::read_program_sources(gamma, false), None);
+	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
+	add_sources(table, "screenoutline/morph", &ToonScreenOutline::read_program_sources(gamma, true)[9..], Some(&["9"]));
+	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
+	// GL 로 짓는 것. (단계마다 새로 지은 짝)
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let framebuffer = create_output_framebuffer(gl);
+	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
+	run_step(table, "skinnedmodelrenderer", || {
+		SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+	});
+	run_step(table, "humanskinrenderer", || {
+		HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");
+	});
+	run_step(table, "bloomeffect", || {
+		BloomEffect::new(gl).expect("블룸");
+	});
+	run_step(table, "multilevelbloomeffect", || {
+		MultiLevelBloomEffect::new(gl, 5, true).expect("다단 블룸");
+	});
+	run_step(table, "ambientocclusioneffect", || {
+		AmbientOcclusionEffect::new(gl).expect("모서리 어둠 효과");
+	});
+	run_step(table, "subsurfacescatteringeffect", || {
+		SubsurfaceScatteringEffect::new(gl).expect("표면 아래 산란 효과");
+	});
+	let mut post_process: Option<ToonPostProcess> = None;
+	run_step(table, "toonpostprocess/gamma", || {
+		let created = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, gamma_options).expect("후처리");
+		draw_frame(gl, &created, framebuffer);
+		post_process = Some(created);
+	});
+	let mut post_process = post_process.expect("후처리");
+	run_step(table, "toonpostprocess/linear", || {
+		let created = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { color_space: ColorSpace::Linear, ..ToonPostProcessOptions::default() }).expect("선형 후처리");
+		draw_frame(gl, &created, framebuffer);
+	});
+	run_step(table, "toonpostprocess/tonemapping", || {
+		for tone_mapping in [ToonToneMapping::Neutral, ToonToneMapping::Hable, ToonToneMapping::Reinhard, ToonToneMapping::Linear] {
+			post_process.set_tone_mapping(tone_mapping, None);
+			draw_frame(gl, &post_process, framebuffer);
+		}
+		post_process.set_tone_mapping(ToonToneMapping::Aces, None);
+	});
+	run_step(table, "toonpostprocess/colorlookup", || {
+		let color_lookup = ToonColorLookup { size: 2, data: vec![1.0; 2 * 2 * 2 * 3], domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None };
+		let texture = post_process.create_color_lookup_texture(gl, &color_lookup).expect("색 표 텍스처");
+		post_process.set_color_lookup(Some(texture), 1.0, None).expect("색 표");
+		draw_frame(gl, &post_process, framebuffer);
+		post_process.set_color_lookup(None, 0.0, None).expect("색 표 끔");
+	});
+	run_step(table, "toonpostprocess/fxaa", || {
+		post_process.set_fxaa(true, 0.0);
+		draw_frame(gl, &post_process, framebuffer);
+		post_process.set_fxaa(false, 0.0);
+	});
+	run_step(table, "toonpostprocess/glare", || {
+		post_process.set_glare(ToonGlare { is_enabled: true, ..ToonGlare::default() });
+		draw_frame(gl, &post_process, framebuffer);
+		post_process.set_glare(ToonGlare::default());
+	});
+	run_step(table, "toonpostprocess/afterpostprocess", || {
+		post_process.add_after_post_process_pass(|_, _| {});
+		draw_frame(gl, &post_process, framebuffer);
+	});
+	run_step(table, "toonpostprocess/bloomlevels", || {
+		post_process.set_bloom_levels(gl, 5, 1.0, 0.25).expect("다단 블룸");
+		draw_frame(gl, &post_process, framebuffer);
+	});
+	run_step(table, "toonpostprocess/bloomresolution", || {
+		let mut scaled_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, gamma_options).expect("배율 후처리");
+		scaled_post_process.set_bloom_resolution_scale(gl, 0.25).expect("블룸 해상도 배율");
+		draw_frame(gl, &scaled_post_process, framebuffer);
+	});
+	run_step(table, "toonpostprocess/ambientocclusion", || {
+		let mut occlusion_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("모서리 어둠 후처리");
+		occlusion_post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		occlusion_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = occlusion_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		occlusion_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		occlusion_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	run_step(table, "toonpostprocess/capsuleocclusion", || {
+		let mut capsule_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("캡슐 가림 후처리");
+		capsule_post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+		capsule_post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [0.0, 0.2, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		capsule_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = capsule_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		capsule_post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
+		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		capsule_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
+	assert_eq!(gl_error, 0, "GL 오류 없음");
+	if let Ok(dump_path) = std::env::var("VANILLA_DUMP_PROGRAM_SOURCE") {
+		let dump_path = std::path::Path::new(&dump_path);
+		std::fs::create_dir_all(dump_path).expect("글 폴더");
+		for (name, (vertex_source, fragment_source)) in source_table.iter() {
+			let file_name = name.replace('/', "_");
+			std::fs::write(dump_path.join(format!("{}.vert", file_name)), vertex_source).expect("정점 글 쓰기");
+			std::fs::write(dump_path.join(format!("{}.frag", file_name)), fragment_source).expect("조각 글 쓰기");
+		}
+		eprintln!("글을 씀: {}", dump_path.display());
+	}
+	let table: BTreeMap<String, String> = source_table.iter().map(|(name, pair)| (name.clone(), read_pair_hash(pair))).collect();
+	let unique_count = table.values().collect::<BTreeSet<_>>().len();
+	eprintln!("프로그램 {} 개 (서로 다른 짝 {} 개)", table.len(), unique_count);
+	let table_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/programsourcehash.json");
+	if std::env::var("VANILLA_WRITE_PROGRAM_SOURCE_HASH").is_ok_and(|value| value == "1") {
+		std::fs::write(&table_path, write_table_text(&table)).expect("표 쓰기");
+		eprintln!("표를 다시 씀: tests/assets/programsourcehash.json");
+	}
+	else {
+		let saved_table = read_table(&table_path);
+		let different_list = read_different_names(&saved_table, &table, "표에 없음", "지금 짓지 않음");
+		assert!(different_list.is_empty(), "셰이더 글이 표와 다르다 ({} 개): {}", different_list.len(), different_list.join(", "));
+	}
+	if let Ok(compare_path) = std::env::var("VANILLA_COMPARE_PROGRAM_SOURCE_HASH") {
+		let other_table = read_table(std::path::Path::new(&compare_path));
+		let different_list = read_different_names(&other_table, &table, "원본에 없음", "러스트에 없음");
+		eprintln!("두 엔진 해시가 다른 이름 {} 개{}", different_list.len(), if different_list.is_empty() { String::new() } else { format!(":\n  {}", different_list.join("\n  ")) });
+	}
+}
+
+//==============================================================================
+/// SHA-256 이 알려진 값과 같다. (FIPS 180-4 의 "abc", 빈 글)
+//==============================================================================
+#[test]
+fn sha256_matches_known_values() {
+	assert_eq!(read_sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+	assert_eq!(read_sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
