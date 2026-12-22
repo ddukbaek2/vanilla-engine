@@ -9309,6 +9309,9 @@ mod nine_slice_image_rect_tests {
 	use super::read_nine_slice_rects;
 	use crate::{Rect, Vector2};
 
+	//==============================================================================
+	/// 조각을 주면 원본 자리만 조각의 왼쪽 위만큼 옮고 그릴 자리와 크기는 그대로인지. (빈 조각, 가로만, 세로만, 쪼개기 없음)
+	//==============================================================================
 	#[test]
 	fn nine_slice_follows_image_rect() {
 		let position = Vector2::create(10.4, 20.6);

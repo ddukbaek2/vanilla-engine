@@ -825,7 +825,10 @@ impl GlContext {
 	/// 화소 읽기. (원본 readPixels, 엔진 화면 판을 읽으면 그 영역을 먼저 풀어 읽는다)
 	///
 	/// # 인자
-	/// - `x`, `y`, `width`, `height`: 읽을 영역. (픽셀, 왼쪽 아래 원점)
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
 	/// - `format`: 화소 형식.
 	/// - `gltype`: 화소 자료형.
 	/// - `pixels`: 받을 자리.
@@ -841,7 +844,10 @@ impl GlContext {
 	/// - `target`: 텍스처 대상.
 	/// - `level`: 밉 단계.
 	/// - `internal_format`: 텍스처 형식.
-	/// - `x`, `y`, `width`, `height`: 읽을 영역. (픽셀, 왼쪽 아래 원점)
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
 	/// - `border`: 0.
 	//==============================================================================
 	pub unsafe fn copy_tex_image_2d(&self, target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) {
@@ -854,8 +860,12 @@ impl GlContext {
 	/// # 인자
 	/// - `target`: 텍스처 대상.
 	/// - `level`: 밉 단계.
-	/// - `x_offset`, `y_offset`: 텍스처 안의 자리.
-	/// - `x`, `y`, `width`, `height`: 읽을 영역. (픽셀, 왼쪽 아래 원점)
+	/// - `x_offset`: 텍스처 안의 가로 자리.
+	/// - `y_offset`: 텍스처 안의 세로 자리.
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn copy_tex_sub_image_2d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, x: i32, y: i32, width: i32, height: i32) {
 		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_2d(target, level, x_offset, y_offset, x, y, width, height)) }
@@ -867,8 +877,13 @@ impl GlContext {
 	/// # 인자
 	/// - `target`: 텍스처 대상.
 	/// - `level`: 밉 단계.
-	/// - `x_offset`, `y_offset`, `z_offset`: 텍스처 안의 자리.
-	/// - `x`, `y`, `width`, `height`: 읽을 영역. (픽셀, 왼쪽 아래 원점)
+	/// - `x_offset`: 텍스처 안의 가로 자리.
+	/// - `y_offset`: 텍스처 안의 세로 자리.
+	/// - `z_offset`: 텍스처 안의 층.
+	/// - `x`: 읽을 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 읽을 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 읽을 영역의 너비. (픽셀)
+	/// - `height`: 읽을 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn copy_tex_sub_image_3d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, z_offset: i32, x: i32, y: i32, width: i32, height: i32) {
 		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, x, y, width, height)) }
@@ -908,7 +923,10 @@ impl GlContext {
 	/// # 인자
 	/// - `target`: 프레임 버퍼 대상.
 	/// - `attachments`: 버릴 붙임.
-	/// - `x`, `y`, `width`, `height`: 영역. (픽셀, 왼쪽 아래 원점)
+	/// - `x`: 버릴 영역의 왼쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `y`: 버릴 영역의 아래쪽. (픽셀, 왼쪽 아래 원점)
+	/// - `width`: 버릴 영역의 너비. (픽셀)
+	/// - `height`: 버릴 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn invalidate_sub_framebuffer(&self, target: u32, attachments: &[u32], x: i32, y: i32, width: i32, height: i32) {
 		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(&self.context, target, *attachment)).collect();

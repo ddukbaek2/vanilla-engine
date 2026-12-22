@@ -61,6 +61,9 @@ pub enum ShaderPass {
 impl ShaderPass {
 	//==============================================================================
 	/// 원본의 값 글. (원본 ShaderPass 의 값, 프로그램 캐시 열쇠와 알림 글)
+	///
+	/// # 돌려줌
+	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "depthNormals", "meta")
 	//==============================================================================
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -138,6 +141,17 @@ const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
 /// 셰이더의 내장 샘플러 하나. (원본 Shader 설명의 samplerList 칸)
 /// - keyword 키워드가 켜져 있으면 프로그램이 쓰고, requires 가 있으면 그 키워드도 켜져야 쓴다. (재질 키워드나 장면 키워드 어느 쪽이든)
 /// - 여러 키워드가 쓰는 한 샘플러는 같은 이름의 칸을 키워드마다 둔다. 셀 때는 이름마다 한 번 센다. (셰이더에 한 번 선언되니)
+///
+/// # 예제
+/// 키워드 둘이 다 켜져야 쓰는 샘플러 세기
+/// ```rust
+/// use vanilla::{Shader, ShaderDescription, ShaderSampler};
+///
+/// let sampler_list = [ShaderSampler { name: "detailTexture", keyword: "detail", requires: Some("normalMap") }];
+/// let shader = Shader::new(ShaderDescription { name: "sample/detail", material_keyword_list: &["detail", "normalMap"], sampler_list: &sampler_list, ..ShaderDescription::default() });
+/// assert_eq!(shader.read_sampler_count(shader.read_material_keyword_mask(&["detail"]).unwrap(), 0), 0);
+/// assert_eq!(shader.read_sampler_count(shader.read_material_keyword_mask(&["detail", "normalMap"]).unwrap(), 0), 1);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderSampler<'a> {
@@ -151,6 +165,16 @@ pub struct ShaderSampler<'a> {
 
 //==============================================================================
 /// 셰이더가 지은 패스 하나의 소스. (원본 readProgramSources 가 돌려주는 { vertexShader, fragmentShader, attributeLocationTable })
+///
+/// # 예제
+/// 툰 그림자 깊이의 알파 시험 소스 받기
+/// ```rust
+/// use vanilla::{ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest};
+///
+/// let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+/// let sources: ShaderPassSources = toon_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() }).unwrap();
+/// assert!(sources.fragment_shader.contains("discard"));
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
 pub struct ShaderPassSources {
@@ -166,6 +190,18 @@ pub struct ShaderPassSources {
 /// 소스를 지을 요청. (원본 readProgramSources 의 요청)
 /// - material_keyword_mask, scene_keyword_mask 가 None 이면 모두 켠 기본 변형이다.
 /// - color_space 가 None 이면 엔진의 색 공간이다.
+///
+/// # 예제
+/// 바탕 텍스처와 그림자 받기만 켠 툰 몸의 소스 받기
+/// ```rust
+/// use vanilla::{ShaderLibrary, ShaderPass, ShaderProgramRequest};
+///
+/// let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+/// let material_keyword_mask = toon_shader.read_material_keyword_mask(&["baseTexture", "shadow"]).unwrap();
+/// let request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), material_keyword_mask: Some(material_keyword_mask), ..ShaderProgramRequest::default() };
+/// let sources = toon_shader.read_program_sources(&request).unwrap();
+/// assert!(sources.fragment_shader.contains("#define TOON_NO_MATCAP"));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Default)]
 pub struct ShaderProgramRequest<'a> {
@@ -200,6 +236,16 @@ pub type ShaderComposeFunction = fn(&ShaderProgramRequest) -> Option<ShaderPassS
 /// 셰이더 설명. (원본 Shader 의 생성 인자)
 /// - keyword_order 가 비면 재질 키워드 다음 장면 키워드 차례다.
 /// - indirect_mode_list 가 비면 Hemisphere 하나다.
+///
+/// # 예제
+/// 키워드와 패스만 적고 나머지는 기본으로 두기
+/// ```rust
+/// use vanilla::{IndirectMode, Shader, ShaderDescription, ShaderPass};
+///
+/// let shader = Shader::new(ShaderDescription { name: "sample/plain", pass_list: &[ShaderPass::Forward], material_keyword_list: &["tint"], scene_keyword_list: &["fog"], ..ShaderDescription::default() });
+/// assert_eq!(shader.read_disabled_keyword_list(0, 0), vec!["tint", "fog"]);
+/// assert_eq!(shader.get_indirect_mode_list(), &[IndirectMode::Hemisphere]);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Default)]
 pub struct ShaderDescription<'a> {
@@ -286,6 +332,12 @@ impl Shader {
 	/// 셰이더 짓기. (원본 new Shader(description))
 	/// - 재질 키워드가 남긴 비트를 뺀 31 비트에 담기지 않거나, 장면 키워드가 22 개를 넘거나, 비트 31 을 남기거나, 정의 차례나 샘플러에 모르는 키워드가 있으면 패닉한다. (원본은 던진다)
 	/// - 재질 키워드는 남긴 비트(reserved_material_keyword_mask)를 건너뛰고 낮은 비트부터 차례로 받는다.
+	///
+	/// # 인자
+	/// - `description`: 셰이더 설명. (이름, 패스, 키워드, 샘플러, 소스 짓기)
+	///
+	/// # 돌려줌
+	/// 지은 셰이더. (ShaderLibrary::register 로 등록하면 이름으로 찾을 수 있다)
 	//==============================================================================
 	pub fn new(description: ShaderDescription) -> Shader {
 		let name = String::from(description.name);
@@ -328,6 +380,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 번호. (셰이더마다 다르다, 프로그램 캐시 열쇠의 셰이더 자리)
+	///
+	/// # 돌려줌
+	/// 1 부터 오르는 번호.
 	//==============================================================================
 	pub fn get_id(&self) -> u32 {
 		self.id
@@ -335,6 +390,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 이름. ("vanilla/toon" 꼴)
+	///
+	/// # 돌려줌
+	/// 이름. (ShaderLibrary 의 이름)
 	//==============================================================================
 	pub fn get_name(&self) -> &str {
 		&self.name
@@ -342,6 +400,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 내는 패스.
+	///
+	/// # 돌려줌
+	/// 내는 패스. (설명의 차례)
 	//==============================================================================
 	pub fn get_pass_list(&self) -> &[ShaderPass] {
 		&self.pass_list
@@ -349,6 +410,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 그 패스를 내는지.
+	///
+	/// # 인자
+	/// - `pass`: 볼 패스.
+	///
+	/// # 돌려줌
+	/// 내면 true.
 	//==============================================================================
 	pub fn has_pass(&self, pass: ShaderPass) -> bool {
 		self.pass_list.contains(&pass)
@@ -356,6 +423,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 재질 키워드. (자리 i 의 비트는 read_material_keyword_bit, 남긴 비트가 없으면 비트 i)
+	///
+	/// # 돌려줌
+	/// 재질 키워드 이름. (설명의 차례)
 	//==============================================================================
 	pub fn get_material_keyword_list(&self) -> &[String] {
 		&self.material_keyword_list
@@ -363,6 +433,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 장면 키워드. (자리 i 가 비트 i)
+	///
+	/// # 돌려줌
+	/// 장면 키워드 이름. (자리 i 가 마스크 비트 i)
 	//==============================================================================
 	pub fn get_scene_keyword_list(&self) -> &[String] {
 		&self.scene_keyword_list
@@ -370,6 +443,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 재질 키워드 하나의 비트. (모르는 이름이면 0)
+	///
+	/// # 인자
+	/// - `name`: 키워드 이름.
+	///
+	/// # 돌려줌
+	/// 비트. (모르는 이름이면 0)
 	//==============================================================================
 	pub fn read_material_keyword_bit(&self, name: &str) -> u32 {
 		self.material_keyword_list.iter().position(|keyword| keyword == name).map(|index| self.material_keyword_bits[index]).unwrap_or(0)
@@ -377,6 +456,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 장면 키워드 하나의 비트. (모르는 이름이면 0)
+	///
+	/// # 인자
+	/// - `name`: 키워드 이름.
+	///
+	/// # 돌려줌
+	/// 비트. (모르는 이름이면 0)
 	//==============================================================================
 	pub fn read_scene_keyword_bit(&self, name: &str) -> u32 {
 		self.scene_keyword_list.iter().position(|keyword| keyword == name).map(|index| 1u32 << index).unwrap_or(0)
@@ -384,6 +469,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 재질 키워드 이름들의 마스크. (모르는 이름이면 오류, 원본은 던진다)
+	///
+	/// # 인자
+	/// - `name_list`: 켤 키워드 이름.
+	///
+	/// # 돌려줌
+	/// 마스크. (모르는 이름이 있으면 오류 글)
 	//==============================================================================
 	pub fn read_material_keyword_mask(&self, name_list: &[&str]) -> Result<u32, String> {
 		let mut mask = 0;
@@ -399,6 +490,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 장면 키워드 이름들의 마스크. (모르는 이름이면 오류, 원본은 던진다)
+	///
+	/// # 인자
+	/// - `name_list`: 켤 키워드 이름.
+	///
+	/// # 돌려줌
+	/// 마스크. (모르는 이름이 있으면 오류 글)
 	//==============================================================================
 	pub fn read_scene_keyword_mask(&self, name_list: &[&str]) -> Result<u32, String> {
 		let mut mask = 0;
@@ -414,6 +511,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 모든 재질 키워드를 켠 마스크.
+	///
+	/// # 돌려줌
+	/// 마스크. (키워드가 없으면 0)
 	//==============================================================================
 	pub fn get_full_material_keyword_mask(&self) -> u32 {
 		self.full_material_keyword_mask
@@ -421,6 +521,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 모든 장면 키워드를 켠 마스크.
+	///
+	/// # 돌려줌
+	/// 마스크. (키워드가 없으면 0)
 	//==============================================================================
 	pub fn get_full_scene_keyword_mask(&self) -> u32 {
 		self.full_scene_keyword_mask
@@ -428,6 +531,13 @@ impl Shader {
 
 	//==============================================================================
 	/// 두 마스크가 모든 키워드를 켰는지. (그렇면 기본 변형, 키워드 밖 비트는 보지 않는다)
+	///
+	/// # 인자
+	/// - `material_keyword_mask`: 재질 키워드 마스크.
+	/// - `scene_keyword_mask`: 장면 키워드 마스크.
+	///
+	/// # 돌려줌
+	/// 모두 켰으면 true.
 	//==============================================================================
 	pub fn is_full_keyword_mask(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> bool {
 		material_keyword_mask & self.full_material_keyword_mask == self.full_material_keyword_mask && scene_keyword_mask & self.full_scene_keyword_mask == self.full_scene_keyword_mask
@@ -435,6 +545,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 재질 낱말에서 키워드에 주지 않은 비트. (원본 getReservedMaterialKeywordMask, 생성 때 받은 reserved_material_keyword_mask)
+	///
+	/// # 돌려줌
+	/// 남긴 비트. (없으면 0)
 	//==============================================================================
 	pub fn get_reserved_material_keyword_mask(&self) -> u32 {
 		self.reserved_material_keyword_mask
@@ -443,6 +556,13 @@ impl Shader {
 	//==============================================================================
 	/// 두 낱말을 변형 하나의 열쇠로 엮기. (원본 Shader.readVariantKey, 재질 낱말 x 4194304 + 장면 낱말, 2^53 안의 정수)
 	/// - 재질 낱말은 비트 31 개, 장면 낱말은 비트 22 개 안이어야 되풀 수 있다. 렌더러의 변형 열쇠와 품질 항목 ToonFeatureMask 의 값이 이 꼴이다.
+	///
+	/// # 인자
+	/// - `material_keyword_mask`: 재질 낱말. (비트 31 개 안)
+	/// - `scene_keyword_mask`: 장면 낱말. (비트 22 개 안)
+	///
+	/// # 돌려줌
+	/// 열쇠.
 	///
 	/// # 예제
 	/// 툰 몸 변형의 두 낱말을 열쇠로 엮고 되풀기
@@ -464,6 +584,9 @@ impl Shader {
 	//==============================================================================
 	/// 변형 열쇠를 두 낱말로 되풀기. (원본 Shader.readVariantKeywordMasks, read_variant_key 의 거꾸로, 2^53 - 1 을 넘으면 두 낱말 0)
 	///
+	/// # 인자
+	/// - `variant_key`: read_variant_key 의 열쇠.
+	///
 	/// # 돌려줌
 	/// (재질 낱말, 장면 낱말).
 	//==============================================================================
@@ -476,6 +599,13 @@ impl Shader {
 
 	//==============================================================================
 	/// 두 마스크에서 꺼진 키워드. (keyword_order 차례, 소스 짓기가 정의로 넣는 차례)
+	///
+	/// # 인자
+	/// - `material_keyword_mask`: 재질 키워드 마스크.
+	/// - `scene_keyword_mask`: 장면 키워드 마스크.
+	///
+	/// # 돌려줌
+	/// 꺼진 키워드 이름.
 	//==============================================================================
 	pub fn read_disabled_keyword_list(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> Vec<&str> {
 		self.keyword_order.iter().filter(|keyword| {
@@ -494,6 +624,13 @@ impl Shader {
 
 	//==============================================================================
 	/// 두 마스크가 쓰는 내장 샘플러 이름. (설명의 차례, 알림 글, 같은 이름은 한 번)
+	///
+	/// # 인자
+	/// - `material_keyword_mask`: 재질 키워드 마스크.
+	/// - `scene_keyword_mask`: 장면 키워드 마스크.
+	///
+	/// # 돌려줌
+	/// 셰이더의 샘플러 이름.
 	//==============================================================================
 	pub fn read_sampler_name_list(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> Vec<&str> {
 		let mut name_list: Vec<&str> = Vec::new();
@@ -507,6 +644,13 @@ impl Shader {
 
 	//==============================================================================
 	/// 두 마스크가 쓰는 내장 샘플러 수. (재질 텍스처는 빼고, SHADER_MAXIMUM_SAMPLERS 와 견준다, 같은 이름은 한 번 센다)
+	///
+	/// # 인자
+	/// - `material_keyword_mask`: 재질 키워드 마스크.
+	/// - `scene_keyword_mask`: 장면 키워드 마스크.
+	///
+	/// # 돌려줌
+	/// 내장 샘플러 수.
 	//==============================================================================
 	pub fn read_sampler_count(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> usize {
 		// 그리기마다 부르니 목록을 짓지 않고 센다. (앞 칸에 같은 이름이 이미 쓰였으면 세지 않는다)
@@ -517,6 +661,9 @@ impl Shader {
 
 	//==============================================================================
 	/// 갖춘 간접광 길.
+	///
+	/// # 돌려줌
+	/// 갖춘 간접광 길. (설명의 차례)
 	//==============================================================================
 	pub fn get_indirect_mode_list(&self) -> &[IndirectMode] {
 		&self.indirect_mode_list
@@ -524,6 +671,12 @@ impl Shader {
 
 	//==============================================================================
 	/// 그릴 간접광 길. (갖춘 길이면 그대로, 아니면 Hemisphere)
+	///
+	/// # 인자
+	/// - `indirect_mode`: 렌더러가 고른 간접광 길.
+	///
+	/// # 돌려줌
+	/// 셰이더가 그릴 간접광 길.
 	//==============================================================================
 	pub fn read_indirect_mode(&self, indirect_mode: IndirectMode) -> IndirectMode {
 		if self.indirect_mode_list.contains(&indirect_mode) { indirect_mode } else { IndirectMode::Hemisphere }
@@ -532,6 +685,12 @@ impl Shader {
 	//==============================================================================
 	/// 패스 하나의 소스. (원본 readProgramSources, 셰이더가 그 패스를 내지 않으면 None, GL 없이 부를 수 있다)
 	/// - 간접광 길은 갖춘 길로 내려 소스 짓기에 넘긴다.
+	///
+	/// # 인자
+	/// - `request`: 소스 요청. (패스, 재질, 인스턴스 꼴, 키워드 마스크)
+	///
+	/// # 돌려줌
+	/// 정점 셰이더, 조각 셰이더, 어트리뷰트 자리. (패스를 내지 않으면 None)
 	//==============================================================================
 	pub fn read_program_sources(&self, request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
 		let pass = request.pass?;
@@ -599,6 +758,12 @@ impl ShaderLibrary {
 
 	//==============================================================================
 	/// 셰이더 넣기. (원본 register, 같은 이름은 바꾼다, 넣은 셰이더를 돌려준다)
+	///
+	/// # 인자
+	/// - `shader`: 등록할 셰이더.
+	///
+	/// # 돌려줌
+	/// 등록한 셰이더. (라이브러리와 나눠 쥔다)
 	//==============================================================================
 	pub fn register(shader: Shader) -> Rc<Shader> {
 		ShaderLibrary::ensure_builtin_shaders();
@@ -609,6 +774,12 @@ impl ShaderLibrary {
 
 	//==============================================================================
 	/// 이름으로 찾기. (원본 find, 없으면 None)
+	///
+	/// # 인자
+	/// - `name`: 셰이더 이름.
+	///
+	/// # 돌려줌
+	/// 셰이더. (없으면 None)
 	//==============================================================================
 	pub fn find(name: &str) -> Option<Rc<Shader>> {
 		ShaderLibrary::ensure_builtin_shaders();
@@ -617,6 +788,9 @@ impl ShaderLibrary {
 
 	//==============================================================================
 	/// 넣은 셰이더 이름. (원본 readNameList, 넣은 차례)
+	///
+	/// # 돌려줌
+	/// 등록한 차례의 이름.
 	//==============================================================================
 	pub fn read_name_list() -> Vec<String> {
 		ShaderLibrary::ensure_builtin_shaders();
@@ -647,12 +821,18 @@ mod keyword_word_tests {
 		Shader::new(ShaderDescription { name: "test/keywordword", pass_list: &[ShaderPass::Forward], material_keyword_list: &material_list, scene_keyword_list: &scene_list, reserved_material_keyword_mask: reserved_mask, ..ShaderDescription::default() })
 	}
 
+	//==============================================================================
+	/// 그 키워드 수와 남긴 비트로 셰이더를 지으면 패닉하는지.
+	//==============================================================================
 	fn is_panicked(material_count: usize, scene_count: usize, reserved_mask: u32) -> bool {
 		std::panic::catch_unwind(|| {
 			create_shader(material_count, scene_count, reserved_mask);
 		}).is_err()
 	}
 
+	//==============================================================================
+	/// 키워드 낱말의 한도와 남긴 비트. (재질 31 비트, 장면 22 비트, 비트 31 은 남길 수 없음)
+	//==============================================================================
 	#[test]
 	fn keyword_words() {
 		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열은 남긴 비트 14 를 건너뛴 15 ~ 24. 남긴 비트는 LOD 교차 페이드와 모프.

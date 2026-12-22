@@ -1391,6 +1391,9 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	/// 그리는 셰이더. (원본 getShader, 기본은 "vanilla/lit", HumanSkinRenderer 는 "vanilla/skin", 대체 소스로 지었으면 None)
 	///
+	/// # 돌려줌
+	/// 셰이더. (대체 소스로 지었으면 None)
+	///
 	/// # 예제
 	/// ```rust,no_run
 	/// use vanilla::{GlContext, SkinnedModelRenderer};

@@ -61,6 +61,18 @@ pub const SHADER_PREWARM_TIME_BUDGET: f64 = 4.0;
 /// 프로그램 캐시 열쇠. (원본 readProgramKey 의 글, 같은 요청은 같은 열쇠)
 /// - pass 가 None 이면 셰이더의 패스 묶음 하나다. (툰의 몸, 바깥선, 깊이 셋)
 /// - material_keyword_mask 가 None 이면 모두 켠 기본 변형이고, 그때 scene_keyword_mask 는 0 이다.
+///
+/// # 예제
+/// 모프 타깃을 넣은 몸은 다른 프로그램
+/// ```rust
+/// use vanilla::{ShaderLibrary, ShaderProgramCache, ShaderProgramKey, ShaderProgramRequest};
+///
+/// let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
+/// let key: ShaderProgramKey = ShaderProgramCache::read_program_key(&toon_shader, &ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
+/// assert_eq!(key.shader_id, toon_shader.get_id());
+/// assert!(key.is_morphed);
+/// assert_eq!(key.material_keyword_mask, None);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderProgramKey {
@@ -100,6 +112,18 @@ impl ShaderProgramKey {
 
 //==============================================================================
 /// 컴파일을 맡긴 채 아직 끝내지 않은 프로그램. (패스 묶음이면 여럿)
+///
+/// # 예제
+/// 프로그램 없이 이름만 맡겨 보고 꺼내기
+/// ```rust
+/// use vanilla::{ShaderLibrary, ShaderPendingBuild, ShaderProgramCache, ShaderProgramRequest};
+///
+/// let program_cache = ShaderProgramCache::new();
+/// let key = ShaderProgramCache::read_program_key(&ShaderLibrary::find("vanilla/toon").unwrap(), &ShaderProgramRequest::default());
+/// program_cache.set_pending_build(key, ShaderPendingBuild { program_list: Vec::new(), name: String::from("body") });
+/// assert_eq!(program_cache.take_pending_build(&key).map(|pending_build| pending_build.name), Some(String::from("body")));
+/// assert!(!program_cache.has_pending_build(&key));
+/// ```
 //==============================================================================
 pub struct ShaderPendingBuild {
 	/// 맡긴 프로그램.
@@ -129,6 +153,9 @@ pub struct ShaderProgramCache {
 }
 
 impl Default for ShaderProgramCache {
+	//==============================================================================
+	/// 기본 캐시. (new 와 같다)
+	//==============================================================================
 	fn default() -> ShaderProgramCache {
 		ShaderProgramCache::new()
 	}
@@ -137,6 +164,9 @@ impl Default for ShaderProgramCache {
 impl ShaderProgramCache {
 	//==============================================================================
 	/// 빈 캐시. (처음 보는 변형을 맡기는 길이 켜져 있다)
+	///
+	/// # 돌려줌
+	/// 빈 캐시.
 	//==============================================================================
 	pub fn new() -> ShaderProgramCache {
 		ShaderProgramCache { pending_build_table: RefCell::new(HashMap::new()), is_async_build: Cell::new(true), sampler_limit_report_set: RefCell::new(HashSet::new()) }
@@ -145,6 +175,13 @@ impl ShaderProgramCache {
 	//==============================================================================
 	/// 프로그램 열쇠. (원본 readProgramKey, 요청의 재질, 인스턴스 꼴, 패스, 마스크와 셰이더 번호)
 	/// - 마스크가 없으면(모두 켬) 장면 키워드 마스크는 열쇠에 넣지 않는다. 간접광 길은 셰이더가 갖춘 길로 내린 것을 넣는다.
+	///
+	/// # 인자
+	/// - `shader`: 프로그램을 짓는 셰이더.
+	/// - `request`: 소스 요청. (Shader::read_program_sources 에 줄 것과 같다)
+	///
+	/// # 돌려줌
+	/// 프로그램 열쇠. (같은 요청은 같은 열쇠)
 	///
 	/// # 예제
 	/// ```rust
@@ -177,6 +214,15 @@ impl ShaderProgramCache {
 	//==============================================================================
 	/// 패스 하나의 프로그램 짓기 시작. (원본 startProgram, is_deferred 면 컴파일만 맡기고 ShaderProgram::finish_build 로 끝낸다)
 	/// - 셰이더가 그 패스를 내지 않거나 짓지 못하면 오류.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader`: 소스를 짓는 셰이더.
+	/// - `request`: 소스 요청. (패스는 꼭 준다)
+	/// - `is_deferred`: 컴파일만 맡기고 끝내기는 뒤로 미룰지.
+	///
+	/// # 돌려줌
+	/// 프로그램. (맡겼으면 ShaderProgram::finish_build 로 끝낸다, 짓지 못하면 오류 글)
 	//==============================================================================
 	pub fn start_program(gl: &GlContext, shader: &Shader, request: &ShaderProgramRequest, is_deferred: bool) -> Result<ShaderProgram, String> {
 		let Some(sources) = shader.read_program_sources(request) else {
@@ -193,6 +239,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 처음 보는 변형을 맡기고 기본 변형으로 그릴지 정하기. (원본 setAsyncBuild, 기본 true)
+	///
+	/// # 인자
+	/// - `is_async`: 맡기고 기본 변형으로 그리려면 true, 그 자리에서 지으려면 false.
 	//==============================================================================
 	pub fn set_async_build(&self, is_async: bool) {
 		self.is_async_build.set(is_async);
@@ -200,6 +249,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 처음 보는 변형을 맡기고 기본 변형으로 그리는지. (원본 isAsyncBuild)
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
 	//==============================================================================
 	pub fn is_async_build(&self) -> bool {
 		self.is_async_build.get()
@@ -207,6 +259,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 지금 맡기는 길을 쓰는지. (원본 isAsyncBuildActive, set_async_build 가 켰고 찍기 모드가 아닐 때, 병렬 컴파일 확장은 따로 본다)
+	///
+	/// # 돌려줌
+	/// 지금 맡기는 길을 쓰면 true.
 	//==============================================================================
 	pub fn is_async_build_active(&self) -> bool {
 		let is_capture_time_step_fixed = crate::Engine::get_engine().map(|engine| engine.is_capture_time_step_fixed()).unwrap_or(false);
@@ -215,6 +270,12 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 병렬 컴파일 확장이 있는지. (원본 isParallelCompileSupported, KHR_parallel_shader_compile)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 있으면 true.
 	//==============================================================================
 	pub fn is_parallel_compile_supported(&self, gl: &GlContext) -> bool {
 		ShaderProgram::is_parallel_compile_supported(gl)
@@ -222,6 +283,12 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기가 있는지. (원본 hasPendingBuild)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
+	///
+	/// # 돌려줌
+	/// 맡긴 짓기가 있으면 true.
 	//==============================================================================
 	pub fn has_pending_build(&self, key: &ShaderProgramKey) -> bool {
 		self.pending_build_table.borrow().contains_key(key)
@@ -229,6 +296,12 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기. (원본 getPendingBuild, 꺼내지 않는다, 돌려준 것을 든 동안 다른 맡긴 짓기 함수를 부르면 패닉한다)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
+	///
+	/// # 돌려줌
+	/// 맡긴 짓기. (없으면 None)
 	//==============================================================================
 	pub fn get_pending_build(&self, key: &ShaderProgramKey) -> Option<Ref<'_, ShaderPendingBuild>> {
 		Ref::filter_map(self.pending_build_table.borrow(), |table| table.get(key)).ok()
@@ -236,6 +309,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기 수.
+	///
+	/// # 돌려줌
+	/// 맡긴 짓기 수. (열쇠마다 하나)
 	//==============================================================================
 	pub fn get_pending_build_count(&self) -> usize {
 		self.pending_build_table.borrow().len()
@@ -243,6 +319,10 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기 넣기. (원본 setPendingBuild)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
+	/// - `pending_build`: 맡긴 프로그램과 알림 글에 쓸 이름.
 	//==============================================================================
 	pub fn set_pending_build(&self, key: ShaderProgramKey, pending_build: ShaderPendingBuild) {
 		self.pending_build_table.borrow_mut().insert(key, pending_build);
@@ -250,6 +330,12 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기 꺼내기. (원본 takePendingBuild, 꺼내면 맡긴 칸에서 빠진다)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
+	///
+	/// # 돌려줌
+	/// 맡긴 짓기. (없으면 None)
 	//==============================================================================
 	pub fn take_pending_build(&self, key: &ShaderProgramKey) -> Option<ShaderPendingBuild> {
 		self.pending_build_table.borrow_mut().remove(key)
@@ -257,6 +343,10 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 재질의 맡긴 짓기 모두 지우기. (원본 deleteMaterialPendingBuilds, 재질을 지울 때)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `material_id`: 재질 번호.
 	//==============================================================================
 	pub fn delete_material_pending_builds(&self, gl: &GlContext, material_id: u32) {
 		let key_list: Vec<ShaderProgramKey> = self.pending_build_table.borrow().keys().filter(|key| key.material_id == material_id).copied().collect();
@@ -269,6 +359,10 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 프로그램 지우기. (원본 deletePrograms, 맡겨 두었다가 쓰지 않게 된 것)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `program_list`: 지울 프로그램.
 	//==============================================================================
 	pub fn delete_programs(gl: &GlContext, program_list: &[ShaderProgram]) {
 		for program in program_list {
@@ -278,6 +372,12 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 샘플러 한도를 넘어 알렸는지. (원본 isSamplerLimitReported)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
+	///
+	/// # 돌려줌
+	/// 이미 알렸으면 true.
 	//==============================================================================
 	pub fn is_sampler_limit_reported(&self, key: &ShaderProgramKey) -> bool {
 		self.sampler_limit_report_set.borrow().contains(key)
@@ -285,6 +385,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 샘플러 한도를 넘어 알린 것 기억하기. (원본 addSamplerLimitReport)
+	///
+	/// # 인자
+	/// - `key`: 프로그램 열쇠. (ShaderProgramCache::read_program_key)
 	//==============================================================================
 	pub fn add_sampler_limit_report(&self, key: ShaderProgramKey) {
 		self.sampler_limit_report_set.borrow_mut().insert(key);
@@ -292,6 +395,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 컴파일과 링크 명령을 GPU 로 보내기. (원본 flush, 그리지 않는 프레임에도 맡긴 짓기가 나아가게)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn flush(&self, gl: &GlContext) {
 		unsafe {
@@ -301,6 +407,9 @@ impl ShaderProgramCache {
 
 	//==============================================================================
 	/// 맡긴 짓기 모두 지우기. (원본 destroy, 렌더러를 치울 때)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
 		let pending_build_list: Vec<ShaderPendingBuild> = self.pending_build_table.borrow_mut().drain().map(|(_, pending_build)| pending_build).collect();
@@ -312,10 +421,30 @@ impl ShaderProgramCache {
 
 //==============================================================================
 /// 미리 짓기의 걸음을 하는 쪽. (렌더러, 원본은 ShaderProgramPrewarm 이 걸음 함수를 받는다)
+///
+/// # 예제
+/// 프레임마다 렌더러의 미리 짓기를 한 걸음씩 걷기
+/// ```rust
+/// use vanilla::{GlContext, ShaderProgramPrewarm, ShaderProgramPrewarmSource, ToonRenderer};
+///
+/// fn update_loading(gl: &GlContext, prewarm: &mut ShaderProgramPrewarm, renderer: &mut ToonRenderer) -> bool {
+/// 	// The toon renderer is the source that takes the steps.
+/// 	let source: &mut dyn ShaderProgramPrewarmSource = renderer;
+/// 	prewarm.step(gl, source)
+/// }
+/// ```
 //==============================================================================
 pub trait ShaderProgramPrewarmSource {
 	//==============================================================================
 	/// 미리 짓기 한 걸음. (컴파일이 끝난 것을 finish_budget 개까지 끝내 칸에 넣고 unit_list 에서 뺀다, 모두 끝났으면 true)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `unit_list`: 아직 끝나지 않은 칸. (끝낸 것은 여기서 뺀다)
+	/// - `finish_budget`: 이번에 끝낼 수 있는 수.
+	///
+	/// # 돌려줌
+	/// 모두 끝났으면 true.
 	//==============================================================================
 	fn advance_prewarm(&mut self, gl: &GlContext, unit_list: &mut Vec<ShaderProgramKey>, finish_budget: usize) -> bool;
 }
@@ -355,6 +484,12 @@ pub struct ShaderProgramPrewarm {
 impl ShaderProgramPrewarm {
 	//==============================================================================
 	/// 맡긴 칸으로 짓기. (비면 다 지은 것)
+	///
+	/// # 인자
+	/// - `unit_list`: 맡긴 칸의 프로그램 열쇠.
+	///
+	/// # 돌려줌
+	/// 미리 짓기의 진행.
 	//==============================================================================
 	pub fn new(unit_list: Vec<ShaderProgramKey>) -> ShaderProgramPrewarm {
 		let is_ready = unit_list.is_empty();
@@ -364,6 +499,9 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 맡긴 칸 수. (원본 getTotalCount, 만들 때의 수, 그 자리에서 이미 지은 것은 들지 않는다)
+	///
+	/// # 돌려줌
+	/// 맡긴 칸 수.
 	///
 	/// # 예제
 	/// ```rust
@@ -383,6 +521,9 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 끝낸 칸 수. (원본 getFinishedCount, 맡긴 칸에서 빠진 것, 다 지었으면 get_total_count 와 같다)
+	///
+	/// # 돌려줌
+	/// 끝낸 칸 수.
 	//==============================================================================
 	pub fn get_finished_count(&self) -> usize {
 		if self.is_ready {
@@ -393,6 +534,9 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 진행률. (원본 getProgress, 끝낸 칸 / 맡긴 칸, 0 ~ 1, 맡긴 칸이 없으면 다 지었을 때 1)
+	///
+	/// # 돌려줌
+	/// 진행률. (0 ~ 1)
 	//==============================================================================
 	pub fn get_progress(&self) -> f64 {
 		if self.total_count == 0 {
@@ -403,6 +547,13 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 한 걸음. (끝난 컴파일을 SHADER_PREWARM_FINISH_PER_STEP 개까지 끝낸다, 모두 지었으면 true)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `source`: 걸음을 하는 쪽. (맡긴 렌더러)
+	///
+	/// # 돌려줌
+	/// 모두 지었으면 true.
 	//==============================================================================
 	pub fn step(&mut self, gl: &GlContext, source: &mut dyn ShaderProgramPrewarmSource) -> bool {
 		if self.is_ready {
@@ -416,6 +567,9 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 다 지었는지. (원본 isReady)
+	///
+	/// # 돌려줌
+	/// 다 지었으면 true.
 	//==============================================================================
 	pub fn is_ready(&self) -> bool {
 		self.is_ready
@@ -423,6 +577,10 @@ impl ShaderProgramPrewarm {
 
 	//==============================================================================
 	/// 다 지을 때까지 기다리기. (원본 wait, 남은 것을 그 자리에서 모두 끝낸다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `source`: 걸음을 하는 쪽. (맡긴 렌더러)
 	//==============================================================================
 	pub fn wait(&mut self, gl: &GlContext, source: &mut dyn ShaderProgramPrewarmSource) {
 		if self.is_ready {
@@ -477,6 +635,9 @@ pub struct ShaderProgramPrewarmGroup {
 impl ShaderProgramPrewarmGroup {
 	//==============================================================================
 	/// 빈 묶음. (비었으면 다 지은 것)
+	///
+	/// # 돌려줌
+	/// 빈 묶음.
 	//==============================================================================
 	pub fn new() -> ShaderProgramPrewarmGroup {
 		ShaderProgramPrewarmGroup { prewarm_list: Vec::new() }
@@ -547,6 +708,9 @@ impl ShaderProgramPrewarmGroup {
 
 	//==============================================================================
 	/// 다 지었는지. (원본 isReady, 넣은 것이 모두 다 지었거나 넣은 것이 없으면 true)
+	///
+	/// # 돌려줌
+	/// 다 지었으면 true.
 	//==============================================================================
 	pub fn is_ready(&self) -> bool {
 		self.prewarm_list.iter().all(|prewarm| prewarm.is_ready())
@@ -567,6 +731,9 @@ impl ShaderProgramPrewarmGroup {
 
 	//==============================================================================
 	/// 넣은 것의 맡긴 칸 수 합. (원본 getTotalCount)
+	///
+	/// # 돌려줌
+	/// 맡긴 칸 수 합.
 	//==============================================================================
 	pub fn get_total_count(&self) -> usize {
 		self.prewarm_list.iter().map(|prewarm| prewarm.get_total_count()).sum()
@@ -574,6 +741,9 @@ impl ShaderProgramPrewarmGroup {
 
 	//==============================================================================
 	/// 넣은 것의 끝낸 칸 수 합. (원본 getFinishedCount)
+	///
+	/// # 돌려줌
+	/// 끝낸 칸 수 합.
 	//==============================================================================
 	pub fn get_finished_count(&self) -> usize {
 		self.prewarm_list.iter().map(|prewarm| prewarm.get_finished_count()).sum()
@@ -581,6 +751,9 @@ impl ShaderProgramPrewarmGroup {
 
 	//==============================================================================
 	/// 진행률. (원본 getProgress, 끝낸 칸 합 / 맡긴 칸 합, 0 ~ 1, 칸이 없으면 다 지었을 때 1, 로딩 막대에 쓴다)
+	///
+	/// # 돌려줌
+	/// 진행률. (0 ~ 1)
 	//==============================================================================
 	pub fn get_progress(&self) -> f64 {
 		let total_count = self.get_total_count();

@@ -2228,6 +2228,12 @@ pub fn compose_toon_program_sources(material: Option<&ToonMaterial>, instance_la
 /// LOD 교차 페이드 디더를 고르며 세 프로그램의 소스 짓기. (원본 composeToonProgramSources 의 마지막 인자 isLodFaded 를 준 것, 나머지 인자는 compose_toon_program_sources 와 같다)
 ///
 /// # 인자
+/// - `material`: 셰이더 조각을 끼울 머티리얼. (None 이면 빈 조각)
+/// - `instance_layout`: 사용자 어트리뷰트를 선언할 인스턴스 꼴. (None 이면 없음)
+/// - `is_ambient_occlusion`: 몸 조각 셰이더에 TOON_AMBIENT_OCCLUSION 을 정의해 모서리 어둠 텍스처를 바탕빛에 곱할지. (원본 기본 false)
+/// - `color_space`: 색 공간. (원본 기본은 엔진의 색 공간, Linear 면 소스마다 #define VANILLA_COLOR_SPACE_LINEAR 1 이 들어간다)
+/// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange, alphaTest, pointLights, specular 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
+/// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 /// - `is_lod_faded`: 조각 셰이더 넷(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)에 LOD 교차 페이드 디더를 넣을지. (false 면 compose_toon_program_sources 와 바이트까지 같다, 렌더러는 꼴의 lod_fade 가 1 보다 작은 그리기만 참으로 짓는다)
 ///
 /// # 돌려줌
@@ -3763,6 +3769,9 @@ impl ToonProgramPrewarm {
 
 	//==============================================================================
 	/// 맡긴 칸 수. (원본 getTotalCount, 병렬 컴파일 확장이 없어 그 자리에서 지은 것은 들지 않는다)
+	///
+	/// # 돌려줌
+	/// 맡긴 칸 수.
 	//==============================================================================
 	pub fn get_total_count(&self) -> usize {
 		self.prewarm.get_total_count()
@@ -3770,6 +3779,9 @@ impl ToonProgramPrewarm {
 
 	//==============================================================================
 	/// 끝낸 칸 수. (원본 getFinishedCount)
+	///
+	/// # 돌려줌
+	/// 끝낸 칸 수.
 	//==============================================================================
 	pub fn get_finished_count(&self) -> usize {
 		self.prewarm.get_finished_count()
@@ -3777,6 +3789,9 @@ impl ToonProgramPrewarm {
 
 	//==============================================================================
 	/// 진행률. (원본 getProgress, 0 ~ 1)
+	///
+	/// # 돌려줌
+	/// 진행률. (0 ~ 1)
 	//==============================================================================
 	pub fn get_progress(&self) -> f64 {
 		self.prewarm.get_progress()
@@ -3936,6 +3951,9 @@ pub struct ToonRenderer {
 impl std::ops::Deref for ToonRenderer {
 	type Target = Renderer3D;
 
+	//==============================================================================
+	/// 바탕 렌더러.
+	//==============================================================================
 	fn deref(&self) -> &Renderer3D {
 		&self.renderer
 	}
@@ -3945,6 +3963,9 @@ impl std::ops::Deref for ToonRenderer {
 /// 툰 렌더러를 고칠 수 있는 Renderer3D 로 보기. (set_screen_rect, set_camera_relative_rendering, set_shadow_atlas_tile 같은 바탕 함수)
 //==============================================================================
 impl std::ops::DerefMut for ToonRenderer {
+	//==============================================================================
+	/// 고칠 수 있는 바탕 렌더러.
+	//==============================================================================
 	fn deref_mut(&mut self) -> &mut Renderer3D {
 		&mut self.renderer
 	}
@@ -4841,6 +4862,9 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 툰 셰이더. (원본 getShader, ShaderLibrary 의 "vanilla/toon", 재질 키워드는 그리기 낱말, 장면 키워드는 빛 낱말)
 	///
+	/// # 돌려줌
+	/// 툰 셰이더.
+	///
 	/// # 예제
 	/// 렌더러의 셰이더로 그리기 낱말 이름을 비트로 바꾸기
 	/// ```rust,no_run
@@ -4860,6 +4884,9 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 프로그램 캐시. (원본 getProgramCache, 맡긴 짓기, 비동기 짓기, 샘플러 한도 알림)
+	///
+	/// # 돌려줌
+	/// 이 렌더러의 프로그램 캐시.
 	///
 	/// # 예제
 	/// ```rust,no_run

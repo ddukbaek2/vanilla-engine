@@ -880,6 +880,16 @@ impl QualityValue {
 //==============================================================================
 /// 품질 값 묶음. (항목마다 칸 하나, 원본 readValues() 가 돌려주는 얼린 객체의 짝, 칸은 snake_case)
 /// - Default 는 엔진 기본 단계(보통)의 값이다.
+///
+/// # 예제
+/// 엔진 기본 단계의 값 읽기
+/// ```rust
+/// use vanilla::{QualityLevel, QualitySettings, QualityValues};
+///
+/// let quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+/// let values: QualityValues = quality_settings.read_values();
+/// assert_eq!(values, QualityValues::default());
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityValues {
@@ -1407,6 +1417,22 @@ impl QualityValues {
 
 //==============================================================================
 /// 기기 한도. (QualitySettings::read_device_limits, 원본 readDeviceLimits 가 돌려주는 객체)
+///
+/// # 예제
+/// 기기가 받는 표본 수보다 많이 고르지 않게 하기
+/// ```rust
+/// use vanilla::{QualityDeviceLimits, QualitySettings, QualityValue};
+///
+/// fn limit_sample_count(quality_settings: &mut QualitySettings, wanted_sample_count: i32) {
+/// 	// No limit until the device has been read.
+/// 	let maximum_sample_count = quality_settings.read_device_limits().map(|limits: QualityDeviceLimits| limits.maximum_sample_count).unwrap_or(wanted_sample_count);
+/// 	quality_settings.set_value(QualityValue::ScreenMsaaSampleCount(wanted_sample_count.min(maximum_sample_count)));
+/// }
+///
+/// let mut quality_settings = QualitySettings::new(vanilla::QualityLevel::High, &[]);
+/// limit_sample_count(&mut quality_settings, 4);
+/// assert_eq!(quality_settings.read_values().screen_msaa_sample_count, 4);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityDeviceLimits {
@@ -1422,6 +1448,17 @@ pub struct QualityDeviceLimits {
 
 //==============================================================================
 /// 바뀜 알림 리스너 번호. (add_change_listener 가 돌려주고 remove_change_listener 에 넘긴다)
+///
+/// # 예제
+/// 화면을 닫을 때 떼도록 번호 쥐고 있기
+/// ```rust
+/// use vanilla::{QualityLevel, QualityListenerId, QualitySettings};
+///
+/// let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+/// let listener_id: QualityListenerId = quality_settings.add_change_listener(Box::new(|_values, _item_list| {}));
+/// assert!(quality_settings.remove_change_listener(listener_id));
+/// assert!(!quality_settings.remove_change_listener(listener_id));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QualityListenerId(u64);
