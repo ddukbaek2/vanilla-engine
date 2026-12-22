@@ -166,7 +166,10 @@ jobs:
         id: tests
         if: success() || failure()
         timeout-minutes: 90
-        run: cargo test --workspace --no-fail-fast 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_test.log"
+        run: |
+          # SCREEN_DUMP_DIRECTORY: 글자 시험이 구운 글자와 거리장 글자의 화소를 .rgba 로 남긴다. (그 기계 글꼴로 그린 것을 눈으로 견준다)
+          mkdir -p "$OUT/textdump"
+          SCREEN_DUMP_DIRECTORY="$OUT/textdump" cargo test --workspace --no-fail-fast 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_test.log"
 
       - name: 초안 두 엔진 견주기 (원본 물리 장면이 러스트 comparison.txt 와 비트까지 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
         if: always()

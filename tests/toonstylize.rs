@@ -477,7 +477,8 @@ fn main() {
 	let face_mirror = read_mirror_difference(&face_right, &face_left);
 	let face_side_mirror = read_mirror_difference(&face_side_right, &face_side_left);
 	println!("  좌우 거울: 해 +60 도 대 -60 도 다른 화소 {} (가장 큰 차 {}), +90 도 대 -90 도 {} (가장 큰 차 {})", face_mirror.0, face_mirror.1, face_side_mirror.0, face_side_mirror.1);
-	check(&mut check_count, face_mirror.0 == 0 && face_side_mirror.0 == 0, "해가 오른쪽일 때와 왼쪽일 때 화면이 좌우로 뒤집혀 맞음");
+	// 실수 셈의 차례가 좌우에서 달라 반올림이 GPU 에 따라 한 단계 갈린다.
+	check(&mut check_count, face_mirror.1 <= 1 && face_side_mirror.1 <= 1, "해가 오른쪽일 때와 왼쪽일 때 화면이 좌우로 뒤집혀 맞음");
 	if let Ok(dump_path) = std::env::var("SCREEN_DUMP_PATH") {
 		std::fs::write(format!("{}_legacy.rgba", dump_path), &legacy).unwrap();
 		std::fs::write(format!("{}_legacypanel.rgba", dump_path), &legacy_panel).unwrap();

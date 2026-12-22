@@ -2066,6 +2066,8 @@ pub struct Graphic {
 	backdrop_target_table: HashMap<OffscreenFormat, OffscreenTarget>,
 	/// 프레임버퍼마다 색 텍스처 형식. (None 은 기본 프레임버퍼, 프레임마다 잊는다)
 	framebuffer_format_table: HashMap<Option<GlFramebuffer>, OffscreenFormat>,
+	/// 창(캔버스)을 RGB8 칸으로 옮길 수 있는지. (처음 떠 올 때 한 번 옮겨 보고 컨텍스트가 사는 동안 기억한다, None 이면 아직)
+	is_canvas_blit_to_rgb8_allowed: Option<bool>,
 	/// 바꿔 끼운 셰이더로 먼저 그려 둘 덧그림 칸. (처음 쓸 때 만든다)
 	layer_target: Option<OffscreenTarget>,
 	/// 열린 투명도 층. (begin_opacity_layer 가 쌓는다)
@@ -2313,6 +2315,7 @@ impl Graphic {
 			particle_blend_shader_program: None,
 			backdrop_target_table: HashMap::new(),
 			framebuffer_format_table: HashMap::new(),
+			is_canvas_blit_to_rgb8_allowed: None,
 			layer_target: None,
 			opacity_layer_stack: Vec::new(),
 			opacity_layer_target_pool: Vec::new(),
@@ -3566,9 +3569,22 @@ impl Graphic {
 			}
 			None => {
 				let mut offscreen_format = self.read_framebuffer_format(framebuffer);
-				// 알파 없는 기본 프레임버퍼라도 RGB8 칸으로 옮기기를 막는 기기가 있어 처음 한 번 옮겨 보고 막히면 RGBA8 로 떠 온다. (원본과 같음)
-				if offscreen_format == OffscreenFormat::Rgb8 && !self.is_blit_to_format_allowed(framebuffer, offscreen_format)? {
-					offscreen_format = OffscreenFormat::Rgba8;
+				// 알파 없는 창(캔버스)이라도 RGB8 칸으로 옮기기를 막는 기기가 있어 처음 한 번 옮겨 보고 막히면 RGBA8 로 떠 온다. (원본과 같음)
+				// 형식 표는 프레임마다 잊지만 이 답은 창이 바뀌지 않으니 기억한다. (get_error 는 GPU 를 기다린다) 엔진 화면 판과 렌더 타겟은 형식이 같은 칸이라 늘 된다.
+				if offscreen_format == OffscreenFormat::Rgb8 && framebuffer.is_none() && crate::core::glstatecache::read_screen_framebuffer(&self.gl).is_none() {
+					let is_allowed = match self.is_canvas_blit_to_rgb8_allowed {
+						Some(is_allowed) => {
+							is_allowed
+						}
+						None => {
+							let is_allowed = self.is_blit_to_format_allowed(framebuffer, offscreen_format)?;
+							self.is_canvas_blit_to_rgb8_allowed = Some(is_allowed);
+							is_allowed
+						}
+					};
+					if !is_allowed {
+						offscreen_format = OffscreenFormat::Rgba8;
+					}
 				}
 				self.framebuffer_format_table.insert(framebuffer, offscreen_format);
 				offscreen_format
@@ -3588,7 +3604,7 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 프레임버퍼를 그 형식의 칸으로 blit_framebuffer 할 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 형식을 처음 고를 때 한 번)
+	/// 프레임버퍼를 그 형식의 칸으로 blit_framebuffer 할 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 컨텍스트마다 처음 한 번)
 	/// - 알파 없는 멀티샘플 기본 프레임버퍼(웹 alpha: false, antialias)를 RGB8 칸으로 푸는 옮기기를 맥 인텔 GPU 의 ANGLE Metal(크롬 159, UHD Graphics 630)이
 	///   INVALID_OPERATION 으로 막는다. (RGBA8 칸은 된다) 막히면 칸이 비어 뒤 흐림이 검은 판을 흐렸다.
 	//==============================================================================
@@ -8849,6 +8865,7 @@ impl Graphic {
 		self.particle_blend_shader_program = None;
 		self.backdrop_target_table.clear();
 		self.framebuffer_format_table.clear();
+		self.is_canvas_blit_to_rgb8_allowed = None;
 		self.backdrop_blur_renderer = BackdropBlurRenderer::new();
 		self.layer_target = None;
 		self.opacity_layer_stack.clear();
