@@ -11,7 +11,12 @@
 //! - 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)
 //!   is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)
 //! - 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.
-//! - 데스크탑만 desktop::read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽는다)
+//! - 데스크탑만 read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽고, 바깥 갈래는 늘 None 이다)
+//! - 갈래는 셋이고 cfg 로 고른다: 데스크탑(desktop.rs, 기본), 웹(web.rs, wasm32), 바깥(external.rs, rustflags 에 --cfg vanilla_external_platform 을 준 빌드).
+//!   바깥 갈래는 이 저장소 밖의 크레이트가 구현한 ExternalPlatform 하나에 묻는다. 창에만 있는 함수는 같은 이름으로 두되 아무것도 하지 않는다. (external/runner.rs)
+//!   운영체제로 가른 코드(target_os)가 데스크탑의 것이면 not(vanilla_external_platform) 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있어서다.
+//! - 데스크탑과 바깥이 같이 쓰는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 nativeframe.rs 에 있다.
+//! - 바깥 갈래의 글꼴, 글자, 게임패드 진동은 아직 데스크탑의 운영체제 모듈을 그대로 쓴다. (아래 path 로 이은 모듈들)
 //! - 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)
 //==============================================================================
 // 오디오 백엔드. (데스크탑 cpal 위의 엔진 믹서, 웹 WebAudio. 두 갈래를 안에서 고른다)
@@ -20,14 +25,50 @@ pub mod audio;
 pub mod service;
 // 문서. (html lang 과 head 의 meta, 웹은 브라우저 문서이고 데스크탑은 엔진이 든 값)
 pub mod document;
+// 바깥 플랫폼. (엔진 밖에서 끼우는 갈래의 이음매. 트레이트와 타입은 늘 있고, 몸은 cfg vanilla_external_platform 일 때만 들어간다)
+#[cfg(not(target_arch = "wasm32"))]
+pub mod external;
+// 네이티브 프레임. (데스크탑과 바깥 갈래가 같이 쓰는, 창을 모르는 프레임 코드)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod nativeframe;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(target_arch = "wasm32", vanilla_external_platform))]
+compile_error!("vanilla_external_platform 은 웹(wasm32) 빌드에 줄 수 없다");
+
+// 바깥 갈래. (데스크탑 갈래와 같은 이름)
+#[cfg(vanilla_external_platform)]
+pub use external::runner::{exit_application, get_window_mode, is_coarse_pointer, is_text_field_focused, open_url, read_canvas_client_position, read_client_native_size, read_clipboard_text, read_clipboard_text_with_callback, read_local_time, read_monitor_size, read_page_query_value, read_safe_area_insets, request_asset_bytes, run, save_capture_file, set_cursor, set_cursor_visible, set_pointer_locked, set_title, set_window_mode, set_window_size, write_clipboard_text, PlatformWindow};
+#[cfg(vanilla_external_platform)]
+pub(crate) use external::runner::{prepare_graphic, read_heap_size_limit, read_heap_usage, read_optional_clipboard_text_with_callback};
+// 바깥 갈래가 아직 데스크탑과 같이 쓰는 운영체제 모듈. (글꼴, 글자, 맥의 게임패드 진동)
+#[cfg(vanilla_external_platform)]
+#[path = "desktop/systemfont.rs"]
+pub mod systemfont;
+#[cfg(all(target_os = "macos", vanilla_external_platform))]
+#[path = "desktop/coretextglyph.rs"]
+pub mod coretextglyph;
+#[cfg(all(target_os = "windows", vanilla_external_platform))]
+#[path = "desktop/directwriteglyph.rs"]
+pub mod directwriteglyph;
+#[cfg(all(target_os = "macos", vanilla_external_platform))]
+#[path = "desktop/gamepadhaptics.rs"]
+pub mod gamepadhaptics;
+#[cfg(vanilla_external_platform)]
+pub use systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
+#[cfg(all(target_os = "macos", vanilla_external_platform))]
+pub use gamepadhaptics::{release_disconnected_gamepad_haptics, vibrate_gamepads};
+
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub mod desktop;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::prepare_graphic;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
+pub(crate) use desktop::{prepare_graphic, read_heap_size_limit, read_heap_usage, systemfont};
+#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+pub(crate) use desktop::coretextglyph;
+#[cfg(all(target_os = "windows", not(vanilla_external_platform)))]
+pub(crate) use desktop::directwriteglyph;
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
 
 #[cfg(target_arch = "wasm32")]
@@ -37,11 +78,11 @@ pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, 
 #[cfg(target_arch = "wasm32")]
 pub use web::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
 // 창 방식, 창 안쪽 크기, 모니터 크기. (Engine::set_window_mode, get_window_mode, set_window_size, read_monitor_size)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
 #[cfg(target_arch = "wasm32")]
 pub use web::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]
 pub use web::is_text_field_focused;
@@ -51,7 +92,7 @@ pub(crate) use web::is_gl_binding_present;
 pub(crate) use web::is_gl_indexed_binding_present;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_default_framebuffer_antialiased;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 pub use desktop::gamepadhaptics::{release_disconnected_gamepad_haptics, vibrate_gamepads};
 // 최대 FPS 제한의 프레임 세기. (웹이 쓴다, 원본 engine.js 의 프레임 세기)
 #[cfg(any(target_arch = "wasm32", test))]
@@ -62,18 +103,18 @@ pub(crate) mod responsecheck;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod eventqueue;
 // 응용 프로그램 종료. (원본 exitApplication, 웹은 Capacitor App.exitApp 이나 window.close, 데스크탑은 이벤트 루프가 끝난다)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::exit_application;
 #[cfg(target_arch = "wasm32")]
 pub use web::exit_application;
 // 바깥 주소 열기. (Engine::open_url, 웹은 window.open 새 탭, 데스크탑은 운영체제의 기본 프로그램)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::open_url;
 #[cfg(target_arch = "wasm32")]
 pub use web::open_url;
 
 // 현지 시각 읽기. (Engine::read_local_time, 웹은 Date, 맥과 리눅스는 localtime_r, 윈도우는 SystemTimeToTzSpecificLocalTime)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::read_local_time;
 #[cfg(target_arch = "wasm32")]
 pub use web::read_local_time;
@@ -139,12 +180,12 @@ pub(crate) fn is_openable_url(url: &str) -> bool {
 }
 
 // 시스템 클립보드 글을 읽어 콜백에 넘기기. (웹은 navigator.clipboard.readText 가 끝난 뒤, 데스크탑은 그 자리에서)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::read_clipboard_text_with_callback;
 #[cfg(target_arch = "wasm32")]
 pub use web::read_clipboard_text_with_callback;
 // 시스템 클립보드 글을 읽어 콜백에 넘기기. (못 읽거나 거부되면 None, Engine::read_clipboard_text_async)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub(crate) use desktop::read_optional_clipboard_text_with_callback;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::read_optional_clipboard_text_with_callback;
@@ -153,7 +194,7 @@ pub(crate) use web::read_optional_clipboard_text_with_callback;
 pub(crate) use web::request_clipboard_paste;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::read_renderbuffer_sample_counts;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
 
 //==============================================================================

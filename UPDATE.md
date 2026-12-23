@@ -6,6 +6,7 @@
 
 - 플랫폼 서비스: 출시처와 기기의 계정, 도전 과제, 클라우드 세이브를 PlatformService 트레이트 하나로 쓴다. Engine::set_platform_service, remove_platform_service, with_platform_service 로 끼우고, 기다리는 일은 Promise 로 받는다. 하지 않는 일은 PlatformServiceErrorKind::NotSupported 로 끝난다. 비공개 SDK 를 쓰는 기기의 구현은 따로 둔 크레이트가 같은 트레이트를 구현해 끼운다.
 - 엑스박스 PC: GdkPlatformService 와 GdkPlatformServiceOptions(윈도우). 로그인, 도전 과제, 세이브 저장소를 Microsoft GDK 로 한다. GDK 없이 빌드되고, 실행할 때 게임 옆의 DLL 을 연다. 없으면 Err 이고 게임은 그대로 돈다.
+- 바깥 플랫폼 갈래: 이 저장소에 구현을 둘 수 없는 기기를 따로 둔 크레이트가 잇는 이음매. 빌드의 rustflags 에 `--cfg vanilla_external_platform` 을 주면 데스크탑 갈래와 winit, glutin, arboard 가 빠지고, ExternalPlatform 트레이트를 구현해 install_external_platform 으로 끼운 플랫폼이 화면과 사건을 맡는다(루프는 엔진이 돈다). PlatformScreenRequest, PlatformScreenState, PlatformGraphicSource, PlatformEvent, PlatformTouchPhase, PlatformAudioRenderer, PlatformAssetSource, PlatformAssetFile, StandardAssetSource 를 더했다. 이 cfg 를 주지 않은 데스크탑과 웹은 전과 같다. 게임패드, 소리, 애셋 소스, 저장 폴더, 언어의 함수는 자리만 있고 아직 부르지 않는다.
 - FolderSaveStorage(데스크탑): 폴더에 두는 세이브 저장소. 플랫폼 서비스가 준 저장소도 SaveGameManager::set_storage 에 그대로 준다.
 - 도구 vanilla-engine-gdkpackage: 게임 폴더를 엑스박스 PC 꾸러미(MSIXVC2, 고르면 앞 꼴 MSIXVC)로 묶는다. (tools/TOOLS.md)
 - GL 객체 손잡이 타입 GlTexture, GlBuffer, GlVertexArray, GlProgram, GlShader, GlUniformLocation, GlFramebuffer, GlRenderbuffer 를 엔진 뿌리(vanilla::)에서 내보낸다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있다. (use vanilla::GlTexture)

@@ -174,7 +174,7 @@ pub struct EngineConfiguration {
 	/// 웹에서 끄면 캔버스의 CSS 크기(style 의 width, height)는 게임(페이지)이 정한다. 페이지가 CSS 크기를 주지 않았으면(보이는 크기가 화소 수를 따라가면) 엔진이 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게, 원본과 같다)
 	pub auto_resize_on_window_resize: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 캔버스에 남긴다. (원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않아 지난 프레임 그림 위에 그린다.
-	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/desktop/preserveddrawingbuffer.rs)
+	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/nativeframe/preserveddrawingbuffer.rs)
 	pub preserve_drawing_buffer: bool,
 	/// 캔버스(기본 프레임 버퍼)의 멀티샘플 안티에일리어싱(MSAA)을 켤지. (원본 antialias, 기본 true, 생성 때 정한다)
 	/// - 끄면 도형과 3D 의 가장자리가 계단져 보이는 대신 고해상도 모바일에서 프레임마다 드는 리졸브 비용이 빠진다.

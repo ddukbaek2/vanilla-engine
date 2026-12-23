@@ -2605,11 +2605,11 @@ fn read_performance_memory() -> Option<PerformanceMemory> {
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 fn read_performance_memory() -> Option<PerformanceMemory> {
-	let (used_heap_size, total_heap_size) = crate::platform::desktop::read_heap_usage()?;
+	let (used_heap_size, total_heap_size) = crate::platform::read_heap_usage()?;
 	Some(PerformanceMemory {
 		used_heap_size,
 		total_heap_size,
-		heap_size_limit: crate::platform::desktop::read_heap_size_limit(),
+		heap_size_limit: crate::platform::read_heap_size_limit(),
 	})
 }
 

@@ -960,6 +960,10 @@ impl Collector {
 					if has_test_configuration(&item_module.attrs) {
 						continue;
 					}
+					// path 로 이은 모듈은 그 파일이 제자리에서 이미 읽힌다. (바깥 갈래가 같이 쓰는 데스크탑 모듈)
+					if item_module.attrs.iter().any(|attribute| attribute.path().is_ident("path")) {
+						continue;
+					}
 					let child_name = item_module.ident.to_string();
 					let child_module_name = if module_name.is_empty() {
 						child_name.clone()

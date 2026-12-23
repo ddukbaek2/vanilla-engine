@@ -202,6 +202,11 @@ harness = false
 name = "skinnedvertexlayout"
 harness = false
 
+# 바깥 갈래 시험. (cfg vanilla_external_platform 을 주지 않으면 빈 main, 창 없이 도는 가짜 플랫폼)
+[[test]]
+name = "externalplatform"
+harness = false
+
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
 vanilla-engine-macros = { version = "0.4.3", path = "macros" }
@@ -250,14 +255,21 @@ web-time = "1"
 # 웹소켓. (데스크탑은 tungstenite 스레드, 웹은 브라우저 WebSocket. 원본 web/websocketclient.js 의 WebSocket 자리)
 ewebsock = "0.8"
 
-# 데스크탑: 창(winit)과 GL 3.3 코어 컨텍스트(glutin).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# 데스크탑: 창(winit)과 GL 3.3 코어 컨텍스트(glutin), 클립보드(arboard).
+# 바깥 갈래(rustflags 에 --cfg vanilla_external_platform 을 준 빌드, platform/external.rs)에서는 빠진다. 기능(feature)이 아니라 cfg 인 까닭: 어떤 기계로 짓는지는 빌드 전체에 한 번 걸리고,
+# 의존하는 크레이트 하나가 켜서 섞여 들어올 수 없다.
+[target.'cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))'.dependencies]
 winit = "0.30"
-# 게임패드. (데스크탑 OS 입력, 원본 GamepadManager 의 입력원. 웹은 원본처럼 navigator.getGamepads() 를 직접 읽는다)
-gilrs = "0.11"
 glutin = "0.32"
 glutin-winit = "0.5"
 raw-window-handle = "0.6"
+# 시스템 클립보드. (입력 필드의 복사, 잘라내기, 붙여넣기. winit 에 클립보드가 없다. 그림 기능은 끈다)
+arboard = { version = "3", default-features = false }
+
+# 네이티브: 데스크탑과 바깥 갈래가 같이 쓴다.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# 게임패드. (데스크탑 OS 입력, 원본 GamepadManager 의 입력원. 웹은 원본처럼 navigator.getGamepads() 를 직접 읽는다)
+gilrs = "0.11"
 # 소리 내기. (기본 출력 장치. 그 위의 WebAudio 노드 그래프 믹서는 엔진이 크롬과 같은 셈으로 짓는다(platform/audio/mixer.rs).
 # 소리 스레드 우선순위는 cpal 의 realtime(audio_thread_priority) 대신 엔진이 크롬처럼 운영체제 API 로 건다(platform/audio/threadpriority.rs))
 cpal = "0.18"
@@ -283,8 +295,6 @@ icu_provider = "2"
 icu_collections = "2"
 # 한중일 사전 찾기 전에 NFKC 로 바꾼다. (반각 가타카나 → 전각, ICU4C CjkBreakEngine 과 같다)
 unicode-normalization = "0.1"
-# 시스템 클립보드. (입력 필드의 복사, 잘라내기, 붙여넣기. winit 에 클립보드가 없다. 그림 기능은 끈다)
-arboard = { version = "3", default-features = false }
 # 시스템 언어 목록. (윈도우 GetUserPreferredUILanguages, 맥 CFLocaleCopyPreferredLanguages, 리눅스 LANGUAGE / LC_ALL / LC_MESSAGES / LANG. 원본 navigator.languages 자리)
 sys-locale = "0.3"
 # rustls 의 암호 공급자. (tungstenite 가 rustls 를 기본 기능 없이 쓰므로 ring 을 켜고, WebSocketClient 가 붙을 때 정한다. tls 기능일 때만)
@@ -316,6 +326,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 # 리눅스와 그 밖의 유닉스: 시스템 글꼴. (fontconfig 로 글꼴 이름과 대체 글꼴을 고른다. 원본 크롬 리눅스도 fontconfig 로 고른다. 라이브러리는 빌드할 때 잇지 않고 실행할 때 연다)
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]
 yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+
+# 리눅스와 그 밖의 유닉스의 데스크탑: 화면 서버. (바깥 갈래에서는 빠진다)
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(target_arch = "wasm32"), not(vanilla_external_platform)))'.dependencies]
 # 주된 손이 손가락인지 크로미엄처럼 화면 서버의 입력 장치로 읽는다. (X11 XInput 은 x11-dl 로 libX11, libXi 를 실행할 때 열고, 웨이랜드 wl_seat 은 wayland-client. 둘 다 glutin, winit 이 쓰는 같은 판)
 # 웨이랜드 창의 가려짐과 수직 동기는 winit 의 wl_display 에 손님으로 붙어 wl_surface.frame 콜백으로 본다. (libwayland 를 쓰는 system 백엔드, winit 도 켜는 기능)
 x11-dl = "2.21"
@@ -327,6 +340,10 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "WebGl2RenderingContext", "CssStyleDeclaration", "HtmlElement", "KeyboardEvent", "console", "AudioContext", "BaseAudioContext", "OfflineAudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioScheduledSourceNode", "AudioNode", "AudioDestinationNode", "AudioParam", "AudioListener", "PannerNode", "PanningModelType", "DistanceModelType", "GainNode", "OscillatorNode", "OscillatorType", "Response", "Performance", "Navigator", "VisibilityState", "Storage", "HtmlInputElement", "HtmlTextAreaElement", "HtmlHeadElement", "Event", "CompositionEvent", "MouseEvent", "WheelEvent", "MediaQueryList", "TouchEvent", "TouchList", "Touch", "DomRect", "Node", "AddEventListenerOptions", "CanvasRenderingContext2d", "CanvasWindingRule", "CanvasGradient", "CanvasPattern", "Path2d", "TextMetrics", "ImageData", "Blob", "BlobPropertyBag", "Url", "HtmlImageElement", "HtmlAudioElement", "HtmlMediaElement", "MediaElementAudioSourceNode", "MediaError", "Headers", "ReadableStream", "ImageBitmap", "ImageBitmapOptions", "PremultiplyAlpha", "ColorSpaceConversion"] }
+
+# 바깥 갈래를 고르는 cfg. (platform/external.rs, 기능이 아니라 rustflags 로 준다)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)'] }
 
 # 출시 빌드. (한 덩어리로 묶어 최적화하고 디버그 기호를 뺀다. 이 저장소를 맨 위로 빌드할 때만 쓰인다)
 [profile.release]

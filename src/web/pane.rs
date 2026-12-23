@@ -459,7 +459,7 @@ pub fn read_classic_scrollbar_metrics(is_thin: bool) -> Option<ClassicScrollbarM
 	}
 	#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
 	{
-		if crate::platform::desktop::systemfont::is_overlay_scrollbar_preferred() {
+		if crate::platform::systemfont::is_overlay_scrollbar_preferred() {
 			return None;
 		}
 		let thickness = if is_thin {

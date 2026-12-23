@@ -3,6 +3,7 @@
 //! - 창(winit)과 GL 3.3 코어 컨텍스트(glutin)를 만들고, 창의 다시 그리기 요청마다 엔진 프레임을 하나 돈다.
 //! - 창 이벤트를 입력 관리자 꼴로 바꿔 넣는다. (키는 W3C KeyboardEvent.code 와 같은 이름, 마우스 단추는 원본처럼 어느 것이든 터치, 왼쪽만으로 바꿀 수 있다)
 //! - 엔진 본체(EngineRunner)는 창을 모른다. 여기서 프레임을 부르고, 그린 뒤 화면을 넘긴다.
+//! - 창을 모르는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 바깥 갈래와 같이 쓴다. (platform/nativeframe.rs)
 //! - 글 입력(키 글자, 편집 키, IME 조합)과 클립보드는 desktop/textinput.rs 가 맡는다. 오른쪽 단추는 입력 필드 문맥 메뉴 요청이다.
 //! - 맥의 게임패드 진동은 desktop/gamepadhaptics.rs 가 맡는다. (GameController 와 CoreHaptics, 다른 OS 는 gilrs 가 떤다)
 //! - 마지막으로 쓴 장치를 키, 마우스, 손가락 이벤트마다 적는다. 막을 키(set_prevented_keys)와 오른쪽 클릭 메뉴 막기는 창에 막을 브라우저 기본 동작이 없어 쓰지 않는다.
@@ -16,7 +17,7 @@
 //!   맞추고 ignore_virtual_keyboard_resize 와 캔버스 비 상한을 건다. 끄면 창 크기 그대로다.
 //! - 화면 키보드: 윈도우는 크롬처럼 손가락으로 플랫폼 입력 필드에 포커스하면 터치 키보드(InputPane)를 띄우고 가린 영역을 visualViewport 에서 뺀다. (desktop/windowsinputpane.rs)
 //!   맥과 리눅스는 크롬처럼 뷰포트를 줄이지 않는다.
-//! - 드로잉 버퍼 남기기(preserve_drawing_buffer): 다 그린 프레임을 떠 두고 다음 프레임 첫머리에 되그린다. (desktop/preserveddrawingbuffer.rs)
+//! - 드로잉 버퍼 남기기(preserve_drawing_buffer): 다 그린 프레임을 떠 두고 다음 프레임 첫머리에 되그린다. (nativeframe/preserveddrawingbuffer.rs)
 //! - 페이지 프로세스 복원(on_page_process_restored, 원본 Chromium freeze 뒤 resume 과 bfcache): suspended 뒤 resumed, 그리고 시스템 잠자기에서 깬 것.
 //!   윈도우는 창을 서브클래싱해 WM_POWERBROADCAST 의 PBT_APMRESUMEAUTOMATIC 을 받는다. (desktop/windowsplatform.rs, 윈도우의 단조 시계는 잠든 동안에도 흘러 시계로는 못 가린다)
 //!   맥과 리눅스는 두 프레임 사이에 벽시계(SystemTime)가 단조 시계(Instant)보다 SYSTEM_SLEEP_GAP_SECONDS 넘게 더 흘렀으면 깬 것으로 본다.
@@ -27,7 +28,7 @@
 //! - 키 이름: winit 의 SuperLeft, SuperRight 는 W3C 의 MetaLeft, MetaRight, winit 의 Meta 는 W3C 의 Super 로 바꿔 넣는다.
 //! - 그림 커서(PointerCursor.register_image_cursor): 그림 파일을 읽어 winit 의 CustomCursor 로 만든다. 맥은 그림 크기가 그대로 포인트 크기라 1 배 그림을,
 //!   윈도우와 리눅스는 물리 픽셀이라 창 배율에 맞춰(2 배 그림이 있으면 그것을) 늘인 그림과 핫스팟을 쓴다. 만드는 동안과 못 만들면 함께 준 CSS 커서다.
-//! - 렌더 배율 상한(ViewManager.set_max_render_pixel_ratio): 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (desktop/renderscaler.rs)
+//! - 렌더 배율 상한(ViewManager.set_max_render_pixel_ratio): 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (nativeframe/renderscaler.rs)
 //!   입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.
 //! - 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.
 //!   하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)
@@ -55,6 +56,8 @@ use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::platform::external::PlatformTouchPhase;
+use crate::platform::nativeframe::{self, NativeFrame};
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext, Version as GlVersion};
 use glutin::display::{GetGlDisplay, GlDisplay};
@@ -63,10 +66,8 @@ use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::time::Duration;
-use web_time::Instant;
 #[cfg(not(target_os = "windows"))]
-use web_time::SystemTime;
+use web_time::{Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -80,8 +81,6 @@ use std::collections::HashMap;
 use winit::keyboard::PhysicalKey;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
-mod preserveddrawingbuffer;
-mod renderscaler;
 mod textinput;
 #[cfg(target_os = "windows")]
 mod windowsinputpane;
@@ -111,8 +110,6 @@ const WHEEL_LINE_PIXEL_SIZE: f64 = 40.0;
 const SYSTEM_SLEEP_GAP_SECONDS: f64 = 2.0;
 
 thread_local! {
-	/// 창 안에서 캔버스의 왼쪽 위. (논리 좌표, 캔버스 비 상한으로 가운데에 둘 때만 0 이 아니다)
-	static CANVAS_CLIENT_POSITION: std::cell::Cell<Vector2> = const { std::cell::Cell::new(Vector2::create(0.0, 0.0)) };
 	/// 만든 그림 커서. (열쇠는 그림 주소, 2 배 그림 주소, 핫스팟, 창 배율. 못 만든 것은 None 으로 두어 다시 읽지 않는다)
 	static CUSTOM_CURSOR_TABLE: RefCell<HashMap<String, Option<CustomCursor>>> = RefCell::new(HashMap::new());
 	/// 아직 만들지 않은 그림 커서. (set_cursor 가 넣고, 이벤트 루프가 프레임 뒤에 만들어 건다)
@@ -475,7 +472,7 @@ pub fn run(engine_runner: EngineRunner) -> Result<(), String> {
 		engine_runner,
 		window_state: None,
 		prepared_window_state,
-		next_frame_instant: Instant::now(),
+		native_frame: NativeFrame::new(),
 		fatal_error: None,
 		text_input_state: textinput::DesktopTextInputState::new(),
 		is_suspended: false,
@@ -484,18 +481,13 @@ pub fn run(engine_runner: EngineRunner) -> Result<(), String> {
 		is_frame_callback_occluded: false,
 		is_page_hidden: false,
 		is_window_hidden,
-		window_scale_factor: 1.0,
-		render_scaler: None,
-		preserved_drawing_buffer: None,
 		virtual_keyboard_inset: 0.0,
-		applied_client_size: None,
 		#[cfg(target_os = "windows")]
 		virtual_keyboard_controller: None,
 		#[cfg(target_os = "windows")]
 		touch_started_position: None,
 		#[cfg(not(target_os = "windows"))]
 		last_frame_clock: None,
-		canvas_physical_rect: [0, 0, 0, 0],
 	};
 	event_loop.run_app(&mut desktop_application).map_err(|error| format!("이벤트 루프 실행 실패: {}", error))?;
 	match desktop_application.fatal_error.take() {
@@ -648,7 +640,7 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 	//   멀티샘플을 묻지 않으면 맥 CGL 은 멀티샘플 없는 설정 하나만 주어 도형 가장자리가 계단이 된다. 그래서 먼저 그 수를 묻고,
 	//   그만한 설정이 없으면 묻지 않고 다시 골라 그 수에 가까운 것을 쓴다. (크롬도 기기 최대가 4 보다 작으면 그 수로 칠한다)
 	// - 표본 수가 2 보다 작으면(엔진 설정 antialias 를 끈 것 포함) 멀티샘플을 묻지 않고 표본이 가장 적은 설정을 고른다.
-	let window_sample_count = read_window_sample_count(engine);
+	let window_sample_count = nativeframe::read_screen_sample_count(engine);
 	let is_antialias = window_sample_count >= 2;
 	let config_template_builder = ConfigTemplateBuilder::new().with_alpha_size(8).with_depth_size(24).with_stencil_size(8);
 	let build_display = |window_attributes: WindowAttributes, config_template_builder: ConfigTemplateBuilder| {
@@ -729,17 +721,7 @@ fn create_graphic(gl_display: &glutin::display::Display, preserve_drawing_buffer
 	let gl = unsafe {
 		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
 	};
-	// 3.3 을 청해도 드라이버가 없는 윈도우는 GDI 의 GL 1.1 을 돌려준다. (WGL_ARB_create_context 가 없으면 glutin 이 판을 묻지 않은 컨텍스트를 만든다) 셰이더 함수가 없어 그리기 전에 알린다.
-	let gl_version = glow::HasContext::version(&gl);
-	if gl_version.is_embedded || (gl_version.major, gl_version.minor) < (3, 3) {
-		return Err(format!("OpenGL 3.3 코어가 없다: {}.{} {} (그래픽 드라이버를 깔거나, GPU 가 없는 기계는 메사 llvmpipe 같은 소프트웨어 GL 을 둔다)", gl_version.major, gl_version.minor, gl_version.vendor_info));
-	}
-	// 찍기 모드는 GL 렌더러를 남긴다. (CI 기계가 하드웨어 GL 인지 소프트웨어 GL 인지 기록에서 가른다)
-	if std::env::var("VANILLA_CAPTURE_PATH").is_ok() {
-		let (renderer, version_text) = unsafe { (glow::HasContext::get_parameter_string(&gl, glow::RENDERER), glow::HasContext::get_parameter_string(&gl, glow::VERSION)) };
-		eprintln!("Engine: 찍기 GL 렌더러 {}, 판 {}", renderer, version_text);
-	}
-	Graphic::new(gl, preserve_drawing_buffer, color_space)
+	nativeframe::create_graphic(gl, preserve_drawing_buffer, color_space)
 }
 
 //==============================================================================
@@ -906,21 +888,7 @@ pub fn is_text_field_focused() -> bool {
 /// 그 환경 변수의 값. 없거나 유니코드가 아니면 None.
 //==============================================================================
 pub fn read_page_query_value(name: &str) -> Option<String> {
-	std::env::var(convert_query_name_to_variable_name(name)).ok()
-}
-
-//==============================================================================
-/// 쿼리 이름을 환경 변수 이름으로. (첫 글자가 아닌 대문자 앞에 밑줄, 모두 대문자, 앞에 VANILLA_)
-//==============================================================================
-fn convert_query_name_to_variable_name(name: &str) -> String {
-	let mut variable_name = String::from("VANILLA_");
-	for (character_index, character) in name.chars().enumerate() {
-		if character.is_ascii_uppercase() && character_index > 0 {
-			variable_name.push('_');
-		}
-		variable_name.push(character.to_ascii_uppercase());
-	}
-	variable_name
+	nativeframe::read_query_variable(name)
 }
 
 //==============================================================================
@@ -930,7 +898,7 @@ fn convert_query_name_to_variable_name(name: &str) -> String {
 /// 창 안에서 캔버스의 왼쪽 위 자리. (논리 픽셀, 처음은 0, 0)
 //==============================================================================
 pub fn read_canvas_client_position() -> Vector2 {
-	CANVAS_CLIENT_POSITION.with(|canvas_client_position| canvas_client_position.get())
+	nativeframe::read_canvas_client_position()
 }
 
 //==============================================================================
@@ -1453,7 +1421,8 @@ struct DesktopApplication {
 	window_state: Option<WindowState>,
 	/// Engine::new 가 숨긴 채 지은 창. (run 의 처음 resumed 에서 보이고 window_state 로 옮긴다)
 	prepared_window_state: Option<WindowState>,
-	next_frame_instant: Instant,
+	/// 창을 모르는 프레임 코드의 상태. (배율, 캔버스 자리, 화면 늘이개와 남기개, 다음 프레임 때)
+	native_frame: NativeFrame,
 	fatal_error: Option<String>,
 	text_input_state: textinput::DesktopTextInputState,
 	/// 앱이 suspended 되었는지. (다시 resumed 되면 페이지 프로세스 복원으로 알린다)
@@ -1466,16 +1435,8 @@ struct DesktopApplication {
 	is_frame_callback_occluded: bool,
 	/// 엔진에 알린 페이지 가려짐. (가려짐, 최소화, 앱 멈춤, 웨이랜드 프레임 콜백 가려짐 가운데 하나)
 	is_page_hidden: bool,
-	/// 창의 배율. (입력 좌표를 논리 좌표로 바꿀 때, 렌더 배율 상한과 상관없다)
-	window_scale_factor: f64,
-	/// 줄인 렌더 영역을 창 크기로 늘이개. (처음 쓸 때 만든다)
-	render_scaler: Option<renderscaler::RenderScaler>,
-	/// 드로잉 버퍼 남기개. (preserve_drawing_buffer 일 때 처음 쓸 때 만든다)
-	preserved_drawing_buffer: Option<preserveddrawingbuffer::PreservedDrawingBuffer>,
 	/// 화면 키보드가 가린 창 아래. (논리 좌표, visualViewport 아래 인셋, 윈도우 터치 키보드만 0 이 아니다)
 	virtual_keyboard_inset: f64,
-	/// 마지막으로 맞춘 visualViewport 크기. (ignore_virtual_keyboard_resize 가 견준다, 원본 appliedClientNativeSize)
-	applied_client_size: Option<(f64, f64)>,
 	/// 윈도우 터치 키보드 제어. (창을 만들 때 만든다)
 	#[cfg(target_os = "windows")]
 	virtual_keyboard_controller: Option<windowsinputpane::VirtualKeyboardController>,
@@ -1487,8 +1448,6 @@ struct DesktopApplication {
 	/// 지난 프레임의 단조 시계와 벽시계. (맥과 리눅스의 잠자기 판정)
 	#[cfg(not(target_os = "windows"))]
 	last_frame_clock: Option<(Instant, SystemTime)>,
-	/// 창 안의 캔버스 자리. (물리 픽셀 [왼쪽, 위, 가로, 세로], 위 왼쪽 원점)
-	canvas_physical_rect: [i32; 4],
 }
 
 impl DesktopApplication {
@@ -1562,55 +1521,7 @@ impl DesktopApplication {
 		if let (Some(width), Some(height)) = (NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
 			window_state.surface.resize(&window_state.context, width, height);
 		}
-		let client_width = physical_size.width as f64 / scale_factor;
-		let client_height = physical_size.height as f64 / scale_factor;
-		// 폰트 문자열의 뷰포트 단위(vw, vh)는 원본 window.innerWidth / innerHeight 처럼 창의 논리 크기에 댄다. (화면 키보드는 visualViewport 만 줄인다)
-		crate::core::textstringtexturecache::set_font_viewport_size(client_width as f32, client_height as f32);
-		let engine_configuration = self.engine_runner.engine.get_engine_configuration();
-		let is_auto_resize = engine_configuration.auto_resize_on_window_resize;
-		let is_virtual_keyboard_ignored = engine_configuration.ignore_virtual_keyboard_resize;
-		let max_canvas_aspect_ratio = engine_configuration.max_canvas_aspect_ratio;
-		let min_canvas_aspect_ratio = engine_configuration.min_canvas_aspect_ratio;
-		drop(engine_configuration);
-		let is_text_field_focused = self.engine_runner.engine.get_input_manager().get_text_input().get_active_field_state().map(|field_state| field_state.use_dominput).unwrap_or(false);
-		let (canvas_left, canvas_top, canvas_width, canvas_height) = if is_auto_resize {
-			// 원본 engine.resize: visualViewport 크기에 맞춘다. (창 안쪽에서 화면 키보드가 가린 아래를 뺀 것)
-			let viewport_width = client_width;
-			let mut viewport_height = (client_height - self.virtual_keyboard_inset).max(0.0);
-			// 화면 키보드: 글자 입력칸이 포커스된 동안 가로가 같고 세로만 줄었으면 크기를 그대로 둔다. (설정으로 켠다)
-			if is_virtual_keyboard_ignored && is_text_field_focused {
-				if let Some((applied_client_width, applied_client_height)) = self.applied_client_size {
-					if (viewport_width - applied_client_width).abs() < 1.0 && viewport_height < applied_client_height {
-						viewport_height = applied_client_height;
-					}
-				}
-			}
-			self.applied_client_size = Some((viewport_width, viewport_height));
-			// 캔버스 비 상한이나 하한이 있으면 원본처럼 캔버스를 줄여 가운데에 둔다. (논리 좌표, 내림)
-			if max_canvas_aspect_ratio > 0.0 || min_canvas_aspect_ratio > 0.0 {
-				let (canvas_width, canvas_height) = crate::platform::fit_canvas_aspect_ratio(viewport_width, viewport_height, max_canvas_aspect_ratio, min_canvas_aspect_ratio);
-				(((viewport_width - canvas_width) * 0.5).floor(), ((viewport_height - canvas_height) * 0.5).floor(), canvas_width, canvas_height)
-			}
-			else {
-				(0.0, 0.0, viewport_width, viewport_height)
-			}
-		}
-		else {
-			// 끄면 원본은 페이지가 정한 캔버스 크기를 읽는다. 데스크탑 창은 캔버스가 창을 가득 채운 페이지(CSS 100%)와 같아 창 크기다.
-			// (그런 페이지의 캔버스는 화면 키보드에 줄지 않고, 캔버스 비 상한도 원본처럼 걸지 않는다)
-			(0.0, 0.0, client_width, client_height)
-		};
-		CANVAS_CLIENT_POSITION.with(|canvas_client_position| canvas_client_position.set(Vector2::create(canvas_left, canvas_top)));
-		self.canvas_physical_rect = [(canvas_left * scale_factor).round() as i32, (canvas_top * scale_factor).round() as i32, (canvas_width * scale_factor).round() as i32, (canvas_height * scale_factor).round() as i32];
-		// 렌더 배율 상한을 넘으면 그 배율로 줄인 크기로 그린다. (웹 캔버스 드로잉 버퍼와 같은 셈)
-		let mut view_manager = self.engine_runner.engine.get_view_manager_mut();
-		let render_pixel_ratio = view_manager.limit_render_pixel_ratio(scale_factor);
-		let render_width = ((canvas_width * render_pixel_ratio).round() as u32).max(1);
-		let render_height = ((canvas_height * render_pixel_ratio).round() as u32).max(1);
-		view_manager.calculate_view_rect(render_width, render_height, render_pixel_ratio);
-		drop(view_manager);
-		self.window_scale_factor = scale_factor;
-		self.engine_runner.notify_scene_resize();
+		self.native_frame.resize(&mut self.engine_runner, physical_size.width, physical_size.height, scale_factor, self.virtual_keyboard_inset);
 	}
 
 	//==============================================================================
@@ -1702,20 +1613,6 @@ impl DesktopApplication {
 	}
 
 	//==============================================================================
-	/// 창 안쪽 물리 좌표 → 입력 위치 갱신.
-	//==============================================================================
-	fn update_input_position(&mut self, physical_x: f64, physical_y: f64) {
-		let window_scale_factor = self.window_scale_factor;
-		let canvas_client_position = read_canvas_client_position();
-		let engine = &mut self.engine_runner.engine;
-		let canvas_native_input_position = Vector2::create(physical_x / window_scale_factor - canvas_client_position.x, physical_y / window_scale_factor - canvas_client_position.y);
-		let view_input_position = engine.get_view_manager().canvas_position_to_view_position(canvas_native_input_position);
-		let mut input_manager = engine.get_input_manager_mut();
-		input_manager.set_canvas_native_input_position(canvas_native_input_position);
-		input_manager.set_view_input_position(view_input_position);
-	}
-
-	//==============================================================================
 	/// 거절된 포인터 잠금 다시 걸기. (게임이 바라는데 잠기지 않았으면 창이 보일 때와 누름이나 키 입력 때 다시 걸고, 잠기면 엔진에 알린다)
 	//==============================================================================
 	fn retry_pointer_lock(&mut self) {
@@ -1760,61 +1657,26 @@ impl DesktopApplication {
 	/// 손가락. (손가락마다 닿음, 움직임, 뗌을 적고, 첫 손가락은 마우스 왼쪽 단추처럼 터치로 넘긴다)
 	//==============================================================================
 	fn handle_touch(&mut self, touch: winit::event::Touch) {
-		let window_scale_factor = self.window_scale_factor;
-		let canvas_client_position = read_canvas_client_position();
-		let canvas_native_position = Vector2::create(touch.location.x / window_scale_factor - canvas_client_position.x, touch.location.y / window_scale_factor - canvas_client_position.y);
-		let view_position = self.engine_runner.engine.get_view_manager().canvas_position_to_view_position(canvas_native_position);
-		let identifier = touch.id as i64;
-		let input_manager = self.engine_runner.engine.get_input_manager();
-		let touch_points = input_manager.get_touch_points();
-		let is_first_finger = touch_points.is_empty() || touch_points[0].identifier == identifier;
-		drop(input_manager);
 		#[cfg(target_os = "windows")]
 		if touch.phase == TouchPhase::Started {
+			let window_scale_factor = self.native_frame.get_screen_scale_factor();
 			self.touch_started_position = Some(Vector2::create(touch.location.x as f64 / window_scale_factor, touch.location.y as f64 / window_scale_factor));
 		}
-		if is_first_finger {
-			self.update_input_position(touch.location.x, touch.location.y);
-		}
-		let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
-		match touch.phase {
+		let touch_phase = match touch.phase {
 			TouchPhase::Started => {
-				input_manager.begin_touch_point(identifier, canvas_native_position, view_position);
+				PlatformTouchPhase::Started
 			}
 			TouchPhase::Moved => {
-				input_manager.move_touch_point(identifier, canvas_native_position, view_position);
+				PlatformTouchPhase::Moved
 			}
 			TouchPhase::Ended => {
-				input_manager.end_touch_point(identifier, canvas_native_position, view_position, false);
+				PlatformTouchPhase::Ended
 			}
 			TouchPhase::Cancelled => {
-				input_manager.end_touch_point(identifier, canvas_native_position, view_position, true);
+				PlatformTouchPhase::Cancelled
 			}
-		}
-		input_manager.set_touch_input(true);
-		input_manager.set_last_input_device(InputDevice::Touch);
-		if !is_first_finger {
-			return;
-		}
-		match touch.phase {
-			TouchPhase::Started => {
-				input_manager.set_touch_pressed(true);
-				input_manager.set_touch_moved(true);
-				input_manager.set_touch_down(true);
-			}
-			TouchPhase::Moved => {
-			}
-			TouchPhase::Ended => {
-				input_manager.set_touch_moved(false);
-				input_manager.set_touch_released(true);
-				input_manager.set_touch_down(false);
-			}
-			TouchPhase::Cancelled => {
-				input_manager.set_touch_moved(false);
-				input_manager.set_touch_cancelled(true);
-				input_manager.set_touch_down(false);
-			}
-		}
+		};
+		self.native_frame.handle_touch(self.engine_runner.engine, touch.id as i64, touch_phase, touch.location.x, touch.location.y);
 	}
 
 	//==============================================================================
@@ -1833,17 +1695,15 @@ impl DesktopApplication {
 			self.virtual_keyboard_inset = virtual_keyboard_inset;
 			self.engine_runner.engine.is_resize_requested.set(true);
 		}
-		// 뷰 매니저가 따르는 품질 항목(렌더 배율 상한)을 건다. (원본 Engine.updateEngine 의 followQualitySettings, 바뀜 차례 번호가 달라졌을 때만)
-		self.engine_runner.engine.follow_view_manager_quality_settings();
-		// 렌더 배율 상한을 바꿨으면 프레임 머리에서 창 크기 바뀜과 같은 길로 맞춘다. (원본 Engine 의 isViewRectPending, 그리는 중에 바꾸면 그 프레임이 까맣다)
-		if self.engine_runner.engine.get_view_manager().is_view_rect_pending() || self.engine_runner.engine.is_resize_requested.get() {
-			self.engine_runner.engine.is_resize_requested.set(false);
+		// 뷰 매니저가 따르는 품질 항목이나 렌더 배율 상한, 화면 키보드가 바뀌었으면 프레임 머리에서 다시 맞춘다.
+		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
-		self.restore_preserved_drawing_buffer();
-		self.engine_runner.update_engine();
-		self.save_preserved_drawing_buffer();
-		self.present_render_scaled();
+		self.native_frame.update_engine(&mut self.engine_runner);
+		if let Some(window_state) = &self.window_state {
+			let window_size = window_state.window.inner_size();
+			self.native_frame.present_render_scaled(&self.engine_runner, window_size.width, window_size.height);
+		}
 		#[cfg(target_os = "windows")]
 		self.update_virtual_keyboard();
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -1916,105 +1776,6 @@ impl DesktopApplication {
 		if let Some(custom_cursor) = custom_cursor {
 			window.set_cursor_visible(true);
 			window.set_cursor(custom_cursor);
-		}
-	}
-
-	//==============================================================================
-	/// 지난 프레임 그림 되살리기. (preserve_drawing_buffer 일 때 엔진 프레임 첫머리, desktop/preserveddrawingbuffer.rs)
-	//==============================================================================
-	fn restore_preserved_drawing_buffer(&mut self) {
-		let graphic = match self.engine_runner.get_graphic() {
-			Some(graphic) => {
-				graphic
-			}
-			None => {
-				return;
-			}
-		};
-		if !graphic.is_drawing_buffer_preserved() {
-			return;
-		}
-		let canvas_pixel_size = self.engine_runner.engine.get_view_manager().get_canvas_pixel_size();
-		let gl = graphic.get_tracked_gl();
-		if self.preserved_drawing_buffer.is_none() {
-			match preserveddrawingbuffer::PreservedDrawingBuffer::new(gl) {
-				Ok(preserved_drawing_buffer) => {
-					self.preserved_drawing_buffer = Some(preserved_drawing_buffer);
-				}
-				Err(error) => {
-					eprintln!("Engine: 드로잉 버퍼 남기개 생성 실패: {}", error);
-					return;
-				}
-			}
-		}
-		if let Some(preserved_drawing_buffer) = &self.preserved_drawing_buffer {
-			preserved_drawing_buffer.restore(gl, canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
-		}
-	}
-
-	//==============================================================================
-	/// 다 그린 프레임 떠 두기. (preserve_drawing_buffer 일 때 엔진 프레임 뒤, 늘이개가 늘이기 전)
-	//==============================================================================
-	fn save_preserved_drawing_buffer(&mut self) {
-		let canvas_pixel_size = self.engine_runner.engine.get_view_manager().get_canvas_pixel_size();
-		let graphic = match self.engine_runner.get_graphic() {
-			Some(graphic) => {
-				graphic
-			}
-			None => {
-				return;
-			}
-		};
-		if let Some(preserved_drawing_buffer) = &mut self.preserved_drawing_buffer {
-			preserved_drawing_buffer.save(graphic.get_tracked_gl(), canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
-		}
-	}
-
-	//==============================================================================
-	/// 줄인 렌더 크기로 그렸거나 캔버스를 가운데에 두었으면 창의 캔버스 자리로 늘여 그리기. (렌더 크기가 창 크기와 같으면 하지 않는다)
-	//==============================================================================
-	fn present_render_scaled(&mut self) {
-		let window_size = match &self.window_state {
-			Some(window_state) => {
-				window_state.window.inner_size()
-			}
-			None => {
-				return;
-			}
-		};
-		let canvas_pixel_size = self.engine_runner.engine.get_view_manager().get_canvas_pixel_size();
-		let render_width = canvas_pixel_size.x as i32;
-		let render_height = canvas_pixel_size.y as i32;
-		let window_width = window_size.width as i32;
-		let window_height = window_size.height as i32;
-		if render_width <= 0 || render_height <= 0 || (render_width == window_width && render_height == window_height) {
-			return;
-		}
-		// GL 은 왼쪽 아래 원점이라 위에서 잰 캔버스 자리를 뒤집는다.
-		let canvas_physical_rect = self.canvas_physical_rect;
-		let destination_rect = [canvas_physical_rect[0], window_height - canvas_physical_rect[1] - canvas_physical_rect[3], canvas_physical_rect[2], canvas_physical_rect[3]];
-		let graphic = match self.engine_runner.get_graphic() {
-			Some(graphic) => {
-				graphic
-			}
-			None => {
-				return;
-			}
-		};
-		let gl = graphic.get_tracked_gl();
-		if self.render_scaler.is_none() {
-			match renderscaler::RenderScaler::new(gl) {
-				Ok(render_scaler) => {
-					self.render_scaler = Some(render_scaler);
-				}
-				Err(error) => {
-					eprintln!("Engine: 렌더 배율 늘이개 생성 실패: {}", error);
-					return;
-				}
-			}
-		}
-		if let Some(render_scaler) = &self.render_scaler {
-			render_scaler.present(gl, render_width, render_height, destination_rect, window_width, window_height);
 		}
 	}
 }
@@ -2090,10 +1851,7 @@ impl ApplicationHandler for DesktopApplication {
 			WindowEvent::Focused(is_focused) => {
 				// 원본처럼 창이 포커스를 잃으면 누르던 것을 뗀 것으로 넘긴다.
 				if !is_focused {
-					let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
-					input_manager.clear();
-					input_manager.set_touch_released(true);
-					drop(input_manager);
+					self.native_frame.release_pressed_input(self.engine_runner.engine);
 					// 브라우저처럼 포인터 잠금도 푼다. (포커스가 돌아와도 저절로 다시 잠그지 않는다)
 					self.release_pointer_lock();
 				}
@@ -2116,16 +1874,7 @@ impl ApplicationHandler for DesktopApplication {
 			WindowEvent::KeyboardInput { event: key_event, .. } => {
 				if let PhysicalKey::Code(key_code) = key_event.physical_key {
 					let key = convert_key_code_to_code_name(key_code);
-					let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
-					match key_event.state {
-						ElementState::Pressed => {
-							input_manager.push_key(&key);
-							input_manager.set_last_input_device(InputDevice::Keyboard);
-						}
-						ElementState::Released => {
-							input_manager.pop_key(&key);
-						}
-					}
+					self.native_frame.handle_key(self.engine_runner.engine, &key, key_event.state == ElementState::Pressed);
 				}
 				self.text_input_state.handle_key_event(&key_event, self.engine_runner.engine.get_input_manager_mut().get_text_input_mut());
 			}
@@ -2154,7 +1903,7 @@ impl ApplicationHandler for DesktopApplication {
 				});
 				// 잠긴 동안 입력 위치는 잠근 때 자리에 둔다. (브라우저의 clientX/Y 와 같다)
 				if !is_pointer_locked {
-					self.update_input_position(position.x, position.y);
+					self.native_frame.update_input_position(self.engine_runner.engine, position.x, position.y);
 				}
 				let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
 				if let Some(movement) = movement {
@@ -2190,49 +1939,21 @@ impl ApplicationHandler for DesktopApplication {
 						return;
 					}
 				};
-				let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
-				input_manager.set_mouse_button_down(engine_mouse_button, state == ElementState::Pressed);
-				input_manager.set_touch_input(false);
-				input_manager.set_last_input_device(InputDevice::Mouse);
-				// 원본처럼 어느 단추든 터치다. (set_touch_from_left_button_only 면 왼쪽만)
-				if input_manager.is_touch_button(engine_mouse_button) {
-					match state {
-						ElementState::Pressed => {
-							input_manager.set_touch_pressed(true);
-							input_manager.set_touch_moved(true);
-							input_manager.set_touch_down(true);
-						}
-						ElementState::Released => {
-							if input_manager.is_touch_down() {
-								input_manager.set_touch_moved(false);
-								input_manager.set_touch_released(true);
-								input_manager.set_touch_down(false);
-							}
-						}
-					}
-				}
-				// 오른쪽 단추는 입력 필드 문맥 메뉴 요청이다.
-				if engine_mouse_button == EngineMouseButton::Right && state == ElementState::Pressed {
-					let view_input_position = input_manager.get_view_input_position();
-					input_manager.get_text_input_mut().set_context_menu_request_position(Some(view_input_position));
-				}
+				self.native_frame.handle_mouse_button(self.engine_runner.engine, engine_mouse_button, state == ElementState::Pressed);
 			}
 			WindowEvent::Touch(touch) => {
 				self.handle_touch(touch);
 			}
 			WindowEvent::MouseWheel { delta, .. } => {
-				let mut input_manager = self.engine_runner.engine.get_input_manager_mut();
-				let is_ctrl_pressed = input_manager.is_key_pressed("ControlLeft") || input_manager.is_key_pressed("ControlRight");
-				input_manager.set_wheel_with_ctrl(is_ctrl_pressed);
-				input_manager.set_last_input_device(InputDevice::Mouse);
-				match delta {
+				let (delta_x, delta_y) = match delta {
 					MouseScrollDelta::LineDelta(line_x, line_y) => {
-						input_manager.add_wheel_delta(-line_x as f64 * WHEEL_LINE_PIXEL_SIZE, -line_y as f64 * WHEEL_LINE_PIXEL_SIZE);
+						(-line_x as f64 * WHEEL_LINE_PIXEL_SIZE, -line_y as f64 * WHEEL_LINE_PIXEL_SIZE)
 					}
 					MouseScrollDelta::PixelDelta(pixel_delta) => {
-						input_manager.add_wheel_delta(-pixel_delta.x, -pixel_delta.y);
+						(-pixel_delta.x, -pixel_delta.y)
 					}
-				}
+				};
+				self.native_frame.handle_mouse_wheel(self.engine_runner.engine, delta_x, delta_y);
 			}
 			WindowEvent::RedrawRequested => {
 				self.update_frame();
@@ -2298,14 +2019,8 @@ impl ApplicationHandler for DesktopApplication {
 			maximum_frame_per_second = refresh_rate_millihertz as f64 / 1000.0;
 		}
 
-		// 차례가 된 프레임만 그린다. (한 프레임 넘게 밀렸으면 지금부터 다시 센다)
-		let frame_interval = Duration::from_secs_f64(1.0 / maximum_frame_per_second);
-		let now = Instant::now();
-		if now >= self.next_frame_instant {
-			self.next_frame_instant += frame_interval;
-			if self.next_frame_instant + frame_interval < now {
-				self.next_frame_instant = now + frame_interval;
-			}
+		// 차례가 된 프레임만 그린다.
+		if self.native_frame.take_frame_turn(maximum_frame_per_second) {
 			if self.is_window_hidden {
 				self.update_frame();
 				if self.engine_runner.engine.is_exit_requested() {
@@ -2317,7 +2032,7 @@ impl ApplicationHandler for DesktopApplication {
 				window_state.window.request_redraw();
 			}
 		}
-		event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_instant));
+		event_loop.set_control_flow(ControlFlow::WaitUntil(self.native_frame.get_next_frame_instant()));
 	}
 }
 
@@ -2399,17 +2114,6 @@ fn is_capture_window_hidden() -> bool {
 		return false;
 	}
 	std::env::var("VANILLA_CAPTURE_SHOW_WINDOW").map(|value| value != "1").unwrap_or(true)
-}
-
-//==============================================================================
-/// 창에 묻는 멀티샘플 표본 수. (품질 항목 screen_msaa_sample_count, 2 보다 작으면 0, 화면 MSAA 길과 상관없이 처음 값으로 짓는다)
-//==============================================================================
-fn read_window_sample_count(engine: &Engine) -> u8 {
-	let sample_count = engine.get_quality_settings().read_values().screen_msaa_sample_count;
-	if sample_count < 2 {
-		return 0;
-	}
-	sample_count.min(u8::MAX as i32) as u8
 }
 
 //==============================================================================
@@ -2586,15 +2290,6 @@ mod tests {
 		let (used_heap_size, total_heap_size) = read_heap_usage().expect("heap usage");
 		assert!(used_heap_size >= held_bytes.len() as f64);
 		assert!(used_heap_size <= total_heap_size);
-	}
-
-	//==============================================================================
-	/// 쿼리 이름은 VANILLA_ 뒤 대문자 뱀꼴 환경 변수로 읽는다.
-	//==============================================================================
-	#[test]
-	fn query_name_becomes_variable_name() {
-		assert_eq!(convert_query_name_to_variable_name("safeArea"), "VANILLA_SAFE_AREA");
-		assert_eq!(convert_query_name_to_variable_name("quality"), "VANILLA_QUALITY");
 	}
 
 	//==============================================================================

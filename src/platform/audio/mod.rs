@@ -23,7 +23,7 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 mod hrtf;
 #[cfg(not(target_arch = "wasm32"))]
-mod mixer;
+pub(crate) mod mixer;
 #[cfg(not(target_arch = "wasm32"))]
 mod oscillator;
 #[cfg(not(target_arch = "wasm32"))]

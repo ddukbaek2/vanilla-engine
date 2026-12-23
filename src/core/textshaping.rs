@@ -664,7 +664,7 @@ impl LoadedFont {
 		{
 			if self.is_core_text_raster && self.get_shaping_face().tables().sbix.is_some() {
 				if let Some(source_path) = self.source_path.as_ref() {
-					return crate::platform::desktop::coretextglyph::read_emoji_scale(source_path, self.face_index, pixel_size);
+					return crate::platform::coretextglyph::read_emoji_scale(source_path, self.face_index, pixel_size);
 				}
 			}
 		}
@@ -885,7 +885,7 @@ impl LoadedFont {
 		{
 			if self.is_core_text_raster {
 				if let Some(source_path) = self.source_path.as_ref() {
-					return match crate::platform::desktop::coretextglyph::read_glyph_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size)) {
+					return match crate::platform::coretextglyph::read_glyph_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size)) {
 						Some(glyph_rect) => {
 							let left_x = glyph_rect.origin.x.floor() as i32;
 							let bottom_y = glyph_rect.origin.y.floor() as i32;
@@ -967,7 +967,7 @@ impl LoadedFont {
 				return None;
 			}
 			let source_path = self.source_path.as_ref()?;
-			let glyph_rect = crate::platform::desktop::coretextglyph::read_glyph_skia_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size))?;
+			let glyph_rect = crate::platform::coretextglyph::read_glyph_skia_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size))?;
 			let bottom_y = glyph_rect.origin.y as f32;
 			let top_y = (glyph_rect.origin.y + glyph_rect.size.height) as f32;
 			let left_x = glyph_rect.origin.x as f32 + (bottom_y * skew).min(top_y * skew);
@@ -2207,7 +2207,7 @@ pub fn is_subpixel_positioned(face: &ResolvedFontFace, pixel_size: f32) -> bool 
 	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 	{
 		let shaping_face = face.font.get_shaping_face();
-		let (is_antialiased, hint_level, _) = crate::platform::desktop::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
+		let (is_antialiased, hint_level, _) = crate::platform::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
 		is_antialiased && hint_level != 3
 	}
 	#[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
@@ -2388,7 +2388,7 @@ fn rasterize_core_text_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_si
 	}
 	let source_path = face.font.source_path.as_ref()?;
 	let is_color_glyph = face.font.has_color_tables && colorglyph::has_color_glyph(face.font.get_shaping_face(), glyph_index);
-	let core_text_raster = match crate::platform::desktop::coretextglyph::rasterize_glyph(source_path, face.font.face_index, glyph_index, pixel_size, &face.font.read_core_text_variation_list(pixel_size)) {
+	let core_text_raster = match crate::platform::coretextglyph::rasterize_glyph(source_path, face.font.face_index, glyph_index, pixel_size, &face.font.read_core_text_variation_list(pixel_size)) {
 		Some(core_text_raster) => {
 			core_text_raster
 		}
@@ -2455,7 +2455,7 @@ fn rasterize_core_text_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_si
 #[cfg(target_os = "macos")]
 fn rasterize_core_text_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> Option<GlyphRaster> {
 	use crate::core::maskgamma;
-	use crate::platform::desktop::coretextglyph::{self, CoreTextFontSource, SmoothBehavior};
+	use crate::platform::coretextglyph::{self, CoreTextFontSource, SmoothBehavior};
 	let font_source = match face.font.source_path.as_ref() {
 		Some(source_path) => {
 			CoreTextFontSource::Path(source_path)
@@ -2828,7 +2828,7 @@ fn choose_direct_write_render(face: &rustybuzz::Face<'_>, pixel_size: f32, is_ax
 #[cfg(target_os = "windows")]
 fn rasterize_direct_write_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> Option<GlyphRaster> {
 	use crate::core::maskgamma;
-	use crate::platform::desktop::directwriteglyph;
+	use crate::platform::directwriteglyph;
 	let (contrast, gamma) = directwriteglyph::read_text_contrast_and_gamma();
 	let luminance = maskgamma::resolve_a8_luminance(luminance_color[0], luminance_color[1], luminance_color[2]);
 	let correcting_table = maskgamma::find_a8_correcting_table(luminance, contrast, gamma);
@@ -2966,7 +2966,7 @@ fn rasterize_hinted_outline_mask(face: &ResolvedFontFace, glyph_index: u16, pixe
 	use skrifa::MetadataProvider;
 	let font = &face.font;
 	let shaping_face = font.get_shaping_face();
-	let (_, mut hint_level, is_autohint_forced) = crate::platform::desktop::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
+	let (_, mut hint_level, is_autohint_forced) = crate::platform::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
 	// 기울임은 축에 맞지 않아 힌팅을 끈다. (onFilterRec 의 isAxisAligned) 꽉은 LCD 가 아니라 보통으로.
 	if face.is_synthetic_italic {
 		hint_level = 0;

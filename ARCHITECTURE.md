@@ -42,11 +42,15 @@ src/web/             WebSocketClient (ewebsock, 데스크탑과 웹), Pane (화�
 src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기, 애셋 바이트 읽기, 오디오 백엔드
   desktop.rs         winit 0.30 + glutin 0.32 (OpenGL 3.3 코어)
   document.rs        문서(html lang, head 의 meta): 웹은 브라우저 문서, 데스크탑은 엔진이 든 값 (Document, EngineConfiguration.document_language, document_meta_list)
-  desktop/           renderscaler(렌더 배율 상한), preserveddrawingbuffer(드로잉 버퍼 남기기), textinput(IME, 클립보드), systemfont(운영체제 글꼴과 대체 글꼴), emojipanel(운영체제 이모티콘 창),
+  desktop/           textinput(IME, 클립보드), systemfont(운영체제 글꼴과 대체 글꼴), emojipanel(운영체제 이모티콘 창),
                      coretextglyph(맥 CoreText 글리프), directwriteglyph(윈도우 DirectWrite 글리프), gamepadhaptics(맥 패드 진동), windowsplatform(윈도우 잠자기 깸, 손가락 판정),
                      windowsinputpane(윈도우 터치 키보드), linuxplatform(리눅스 손가락 판정), waylandframecallback(웨이랜드 가려짐과 수직 동기)
   web.rs             캔버스 + WebGL2 + request_animation_frame + fetch
   web/               systemfont(브라우저 Canvas2D 로 글자 굽기와 재기), textinput(숨긴 DOM input, 클립보드)
+  external.rs        바깥 갈래의 이음매: 엔진 밖의 크레이트가 구현하는 ExternalPlatform 트레이트와 그것이 주고받는 타입 (늘 컴파일된다)
+  external/runner.rs 바깥 갈래의 몸: install_external_platform, 엔진이 도는 루프, 데스크탑과 같은 이름의 함수 묶음 (cfg vanilla_external_platform 일 때만)
+  nativeframe.rs     데스크탑과 바깥이 같이 쓰는 창을 모르는 프레임 코드 (크기 맞추기, 최대 FPS 차례, 입력 넣기)
+  nativeframe/       renderscaler(렌더 배율 상한), preserveddrawingbuffer(드로잉 버퍼 남기기)
   framelimiter.rs    웹 최대 FPS 의 프레임 세기
   audio/             데스크탑 cpal 위의 엔진 믹서(mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio
     decode/          데스크탑 소리 해석 (크롬 decodeAudioData 와 같게: symphonia 0.6, Opus 는 opus-pure, 앞뒤 다듬기, SincResampler, 내리기)
@@ -55,6 +59,7 @@ third_party/         고쳐 쓰는 남의 크레이트 (워크스페이스 밖, 
   ttf-parser/        ttf-parser 0.25.1 에서 짝 커닝(PairPos 꼴 1)의 장치 표 기준을 HarfBuzz 처럼 바로잡은 판 (fontdue 는 crates.io 판을 쓴다)
 tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore], 시스템 글꼴과 대체 글꼴, 색 이모지, 클립보드, 같은 기계의 크롬 measureText 견주기)
                      glTF 양자화 읽기 glbquantization.rs, 툰 강조 찍기 시험 toonhighlight.rs (시험 틀 없이 main, 숨긴 창의 GL, 원본 크롬 시험과 같은 장면을 화소까지 견줌)
+                     바깥 갈래 시험 externalplatform.rs (창 없는 GL 과 대본으로 도는 가짜 플랫폼, 맥에서 cfg vanilla_external_platform 을 줄 때만 돌고 그 밖에는 빈 main)
                      해 그림자 치우침 찍기 시험 shadowbias.rs (시험 틀 없이 main, 숨긴 창의 GL, 원본 크롬 시험과 같은 장면과 같은 검사, 잰 값을 원본과 견줌)
   assets/            크롬 기대값 자료와 그것을 찍는 스크립트 (소리 해석, 믹서, 비프, PannerNode, 글 재기)
 .github/workflows/   CI platforms.yml: 윈도우, 리눅스(X11 과 웨이랜드), 인텔 맥에서 시험, 예제 찍기(메사 llvmpipe 소프트웨어 GL), 같은 기계의 크롬과 견주기, wasm32 빌드
@@ -68,7 +73,11 @@ tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore]
 1. **노드는 핸들로 가리킨다.** 원본은 부모가 children[] 으로 자식 객체를 들고 자식이 parent 로 거꾸로 가리킨다. 러스트 판은 씬의 NodeTree 가 노드를 slotmap 저장소 하나에 담고, 부모와 자식을 NodeId 로 잇는다. NodeId 는 칸 번호와 세대 번호라서 지운 노드의 핸들은 get_node 가 None 을 돌려준다. (원본은 늘 false 이던 isDestroyed 를 0.4.0 에서 뺐다) Rc<RefCell> 은 쓰지 않는다.
 2. **전역 엔진은 어디서나 꺼낸다.** 엔진은 처음 한 번 만들고 지우지 않는다. Engine::new 가 엔진을 프로그램 끝까지 사는 자리('static, Box::leak)에 두고 &'static Engine 을 준다. 원본 Engine.getEngine() 처럼 Engine::get_engine() 이 만든 직후부터 씬 함수, draw, 컴포넌트, 콜백, async 작업 안 어디서나 같은 엔진을 준다(core/globalengine.rs, 언리얼 GEngine, 고도 Engine 싱글톤 꼴). 엔진의 공개 함수는 모두 &self 이고 고치는 칸은 안쪽 가변성(Cell, RefCell)이라, 씬 함수의 engine 인자(&Engine)와 전역 엔진을 같이 써도 빌림 규칙이 깨지지 않는다(godot-rust 의 Gd 가 bind, bind_mut 으로 빌려 주는 꼴). 매니저와 그래픽은 get_x 가 Ref, get_x_mut 이 RefMut 을 주고, 같은 칸을 고치는 중에 또 빌리면 함수 이름과 칸 이름을 적은 패닉이다. 빌린 것은 한 문장 안에서 쓰고, 씬, 노드, 컴포넌트를 부르기 앞에서는 놓는다(drop). 다른 스레드는 Err(OtherThread)(Engine 은 Sync 가 아니라 &Engine 을 다른 스레드로 보낼 수 없다).
 3. **상속 대신 트레이트와 공통 상태 구조체.** Scene 트레이트 + SceneBase, Component 트레이트 + ComponentBase, Asset 트레이트 + AssetBase. 원본의 Node, ComponentNode, TransformNode, WorldNode 상속 넷은 WorldNode 하나로 합쳤다.
-4. **플랫폼 층을 뗐다.** 창, GL, 입력, 루프, 애셋 바이트, 오디오는 platform 아래에만 있다. 안드로이드, iOS 는 여기에 모듈을 더하면 된다.
+4. **플랫폼 층을 뗐다.** 창, GL, 입력, 루프, 애셋 바이트, 오디오는 platform 아래에만 있다. 안드로이드, iOS 는 여기에 모듈을 더하면 된다. 갈래는 cfg 로 고르고 셋이다: 데스크탑(기본), 웹(wasm32), 바깥.
+   **바깥 갈래**는 이 저장소에 구현을 둘 수 없는 기기의 자리다. 그 기기로 짓는 빌드의 rustflags 에 `--cfg vanilla_external_platform` 을 주면 데스크탑 갈래와 winit, glutin, arboard 가 빠지고, 따로 둔 크레이트가 구현한 `ExternalPlatform` 하나를 게임의 시작 파일이 `install_external_platform` 으로 끼운다. 데스크탑과 웹은 전과 같은 함수를 바로 불러 드는 비용이 없고 게임 코드도 바뀌지 않는다.
+   루프는 엔진이 돈다. 플랫폼은 사건을 내고(poll_events) 화면을 넘기기(present_screen)만 해서, 프레임 차례와 최대 FPS, 렌더 배율, 캔버스 비 제한, 멈춤의 차례가 기기마다 달라지지 않는다. 트레이트에는 OpenGL 이 드러나지 않고 화면을 만들 때 돌려주는 `PlatformGraphicSource` 의 값 하나에만 있다.
+   기능(feature)이 아니라 cfg 인 까닭은 어떤 기계로 짓는지가 빌드 전체에 한 번 걸려야 하기 때문이다(기능은 의존하는 크레이트 하나가 켜도 섞여 들어온다). `target_os` 로 가른 데스크탑 전용 코드에는 `not(vanilla_external_platform)` 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있다.
+   지금 바깥 갈래에서 플랫폼에 묻는 것은 화면, 사건, 멈춤, 끝내기, 현지 시각, 주소 열기다. 글꼴과 글자, 소리, 게임패드, 언어, 파일은 아직 데스크탑과 같은 운영체제 코드로 돈다.
 5. **성능 기능은 엔진 기본.** 묶어 그리기와 화면 밖 거르기를 기본으로 켠다. (원본도 같이 기본 켬으로 바꿨다)
 6. **ECS 로 가지 않는다.** 원본의 씬, 노드, 컴포넌트 꼴을 그대로 둬서 vanilla.js 게임을 옮기기 쉽게 한다.
 7. **2D 와 3D 는 GL 컨텍스트 하나를 같이 쓴다.** (원본 원칙 그대로) 원본 3D 씬은 자체 rAF 를 돌지만 러스트 판은 씬의 pre_draw 에서 그림자, 씬, 블룸 패스를 그리고 `graphic.restore_render_state()` 뒤에 2D 를 그린다. 2D 그리기 사이에 끼우는 3D 는 `Graphic.run_external_pass` 로 감싼다. (노드 사각형 안의 툰 3D 는 ToonView3D 가 이 길로 그린다, 원본과 같다) 데스크탑 GL 설정은 깊이 24, 스텐실 8 이다. (examples/modelviewer.rs)
@@ -88,7 +97,7 @@ EngineRunner (플랫폼이 들고 프레임마다 부른다)
 │   ├── AudioManager (소리 장치는 처음 쓸 때 연다)
 │   ├── Platform (플랫폼, 브라우저 정보)
 │   ├── TaskExecutor (async 작업, 씬 작업은 씬 핸들로 그 씬을 가리킨다)
-│   ├── platform_window (창 손잡이: 데스크탑 winit Window, 웹 캔버스)
+│   ├── platform_window (창 손잡이: 데스크탑 winit Window, 웹 캔버스, 바깥 갈래는 늘 None)
 │   ├── Graphic (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넘김. 원본 getGraphic 처럼 get_graphic, get_graphic_mut 로 어느 훅에서나 꺼낸다)
 │   │   ├── ShaderProgram (기본), 묶음, 파티클, 블렌드 섞기 셰이더, 바꿔 낄 프로그램 표
 │   │   ├── ImageTextureCache
@@ -139,8 +148,8 @@ EngineRunner (플랫폼이 들고 프레임마다 부른다)
 6. 통계 출력(옵션: FPS, DrawCall, Vertex, Culled) → 마우스 커서(PointerCursor) → 1회성 입력 플래그 지우기
 7. graphic.end_frame() (묶음 내보내기) → 검증용 화면 저장(request_frame_capture, 데스크탑 VANILLA_CAPTURE_*, 웹 ?capture=) → 프레임 번호 증가 (첫 프레임 1)
 8. 씬 목록 바꾸기 (apply_pending_scenes: 내릴 씬 finalize, unload 와 내리기 마무리, 불러온 씬 create. create 와 unload 에서 맡긴 작업은 그 자리에서 첫 await 까지 돈다)
-플랫폼: 데스크탑은 preserve_drawing_buffer 면 update_engine 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다(desktop/preserveddrawingbuffer.rs)
-플랫폼: 데스크탑은 렌더 배율 상한이나 캔버스 비 상한으로 줄여 그렸으면 창의 캔버스 자리로 늘이고(desktop/renderscaler.rs), 화면 넘기기 (데스크탑 swap_buffers, 웹은 콜백이 끝나면 브라우저가)
+플랫폼: 데스크탑과 바깥은 preserve_drawing_buffer 면 update_engine 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다(nativeframe/preserveddrawingbuffer.rs)
+플랫폼: 데스크탑과 바깥은 렌더 배율 상한이나 캔버스 비 상한으로 줄여 그렸으면 화면의 캔버스 자리로 늘이고(nativeframe/renderscaler.rs), 화면 넘기기 (데스크탑 swap_buffers, 바깥 present_screen, 웹은 콜백이 끝나면 브라우저가)
 플랫폼: 웨이랜드는 EGL 스왑 간격을 0 으로 두고, 넘기기 전에 지난 프레임 콜백을 1/20 초까지 기다린 뒤 새 콜백을 보낸다 (desktop/waylandframecallback.rs)
 ```
 

@@ -266,6 +266,10 @@ pub use crate::misc::buildinfo::{BuildInfo, BuildInfoLoadFuture, BuildInfoLoadHa
 pub use crate::platform::document::Document;
 pub use crate::platform::LocalTime;
 pub use crate::platform::service::{PlatformService, PlatformServiceError, PlatformServiceErrorKind, PlatformSignInMode, PlatformUser};
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::platform::external::{ExternalPlatform, PlatformAssetFile, PlatformAssetSource, PlatformAudioRenderer, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase, StandardAssetSource};
+#[cfg(vanilla_external_platform)]
+pub use crate::platform::external::install_external_platform;
 #[cfg(target_os = "windows")]
 pub use crate::platform::service::gdk::{GdkPlatformService, GdkPlatformServiceOptions};
 #[cfg(not(target_arch = "wasm32"))]

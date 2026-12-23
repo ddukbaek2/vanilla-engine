@@ -2397,7 +2397,7 @@ impl TextStringTextureCache {
 		{
 			let is_lookup_enabled = self.system_font_state.borrow().is_lookup_enabled;
 			if is_lookup_enabled {
-				if let Some(standard_family_name) = crate::platform::desktop::systemfont::resolve_generic_family_name(crate::platform::desktop::systemfont::GenericFamily::Standard) {
+				if let Some(standard_family_name) = crate::platform::systemfont::resolve_generic_family_name(crate::platform::systemfont::GenericFamily::Standard) {
 					let standard_family_key = standard_family_name.to_lowercase();
 					if !used_system_family_list.contains(&standard_family_key) && self.append_system_family_faces(&standard_family_key, font_description.font_weight, font_description.is_italic, face_list) {
 						used_system_family_list.push(standard_family_key);
@@ -2477,7 +2477,7 @@ impl TextStringTextureCache {
 			if !self.system_font_state.borrow().is_lookup_enabled {
 				return;
 			}
-			if let Some(last_resort_family_name) = crate::platform::desktop::systemfont::read_last_resort_family_name() {
+			if let Some(last_resort_family_name) = crate::platform::systemfont::read_last_resort_family_name() {
 				let family_key = last_resort_family_name.to_lowercase();
 				let first_face_index = face_list.len();
 				self.append_system_family_faces(&family_key, font_description.font_weight, font_description.is_italic, face_list);
@@ -4011,13 +4011,13 @@ fn find_system_font_family(family_key: &str) -> Option<SystemFontFamily> {
 fn find_system_fallback_font(grapheme: &str, weight: u16, is_italic: bool, is_color_wanted: bool, fallback_base_info: &FallbackBaseInfo) -> Option<FontFileSource> {
 	#[cfg(not(target_arch = "wasm32"))]
 	{
-		let fallback_base = crate::platform::desktop::systemfont::FallbackBase {
+		let fallback_base = crate::platform::systemfont::FallbackBase {
 			primary_family_name: fallback_base_info.primary_family_name.as_deref(),
 			primary_font_bytes: fallback_base_info.primary_font.as_ref().map(|font| (&font.get_font_bytes()[..], font.get_face_index())),
 			first_family_name: &fallback_base_info.first_family_name,
 			is_monospace: fallback_base_info.is_monospace,
 		};
-		crate::platform::desktop::systemfont::find_fallback_font_file_for_base(grapheme, weight, is_italic, is_color_wanted, &fallback_base)
+		crate::platform::systemfont::find_fallback_font_file_for_base(grapheme, weight, is_italic, is_color_wanted, &fallback_base)
 	}
 	#[cfg(target_arch = "wasm32")]
 	{
@@ -4364,8 +4364,8 @@ impl FontSizeContext {
 			if let Some(reference) = reference_cell.get() {
 				return reference;
 			}
-			let parent = crate::platform::desktop::systemfont::find_last_resort_font_file().and_then(|(source, family_name)| read_font_unit_metrics(&source, &family_name, PARENT_FONT_SIZE)).unwrap_or_else(|| FontUnitMetrics::create_fallback(PARENT_FONT_SIZE));
-			let root = crate::platform::desktop::systemfont::resolve_generic_family_name(crate::platform::desktop::systemfont::GenericFamily::Standard).and_then(|family_name| crate::platform::find_family_font_file(&family_name, 400, false).and_then(|source| read_font_unit_metrics(&source, &family_name, ROOT_FONT_SIZE))).unwrap_or_else(|| FontUnitMetrics::create_fallback(ROOT_FONT_SIZE));
+			let parent = crate::platform::systemfont::find_last_resort_font_file().and_then(|(source, family_name)| read_font_unit_metrics(&source, &family_name, PARENT_FONT_SIZE)).unwrap_or_else(|| FontUnitMetrics::create_fallback(PARENT_FONT_SIZE));
+			let root = crate::platform::systemfont::resolve_generic_family_name(crate::platform::systemfont::GenericFamily::Standard).and_then(|family_name| crate::platform::find_family_font_file(&family_name, 400, false).and_then(|source| read_font_unit_metrics(&source, &family_name, ROOT_FONT_SIZE))).unwrap_or_else(|| FontUnitMetrics::create_fallback(ROOT_FONT_SIZE));
 			reference_cell.set(Some((parent, root)));
 			(parent, root)
 		});
@@ -5742,7 +5742,7 @@ mod tests {
 		};
 		assert!((measure_width("16px BlinkMacSystemFont") - 115.867).abs() < 0.01);
 		// -apple-system 하나뿐이면 맞는 이름이 없어 화면 언어의 표준 글꼴이다. (한국어 Apple SD Gothic Neo, 영어 Times)
-		if let Some(standard_family_name) = crate::platform::desktop::systemfont::resolve_generic_family_name(crate::platform::desktop::systemfont::GenericFamily::Standard) {
+		if let Some(standard_family_name) = crate::platform::systemfont::resolve_generic_family_name(crate::platform::systemfont::GenericFamily::Standard) {
 			assert!((measure_width("16px -apple-system") - measure_width(&format!("16px '{}'", standard_family_name))).abs() < 0.001);
 		}
 		if crate::platform::find_family_font_file("Apple SD Gothic Neo", 400, false).is_some() {
@@ -5780,7 +5780,7 @@ mod tests {
 			assert!((font_description.font_size - chrome_size).abs() < 0.0005, "{} {} {}", font_string, font_description.font_size, chrome_size);
 			assert!(font_description.family_name != "sans-serif" || font_string.contains("sans-serif"), "{}", font_string);
 		}
-		if crate::platform::desktop::systemfont::read_browser_locale() == "ko" && crate::platform::find_family_font_file("Apple SD Gothic Neo", 400, false).is_some() {
+		if crate::platform::systemfont::read_browser_locale() == "ko" && crate::platform::find_family_font_file("Apple SD Gothic Neo", 400, false).is_some() {
 			let chrome_root_size_list: [(&str, f32); 12] = [("2rem serif", 32.0), ("2rex serif", 17.216), ("2rch serif", 20.16), ("2rcap serif", 22.4), ("2ric serif", 27.68), ("2rlh serif", 38.0), ("2rex monospace", 13.988), ("1rlh monospace", 15.4375), ("calc(1rem) serif", 16.0), ("calc(1rex) serif", 8.608), ("calc(1rlh) serif", 19.0), ("calc(1rem + 1%) serif", 16.1)];
 			for (font_string, chrome_size) in chrome_root_size_list {
 				let font_size = parse_font_string(font_string).font_size;
@@ -5796,7 +5796,7 @@ mod tests {
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn generic_families_match_chrome_korean_defaults_on_macos() {
-		if crate::platform::desktop::systemfont::read_browser_locale() != "ko" || crate::platform::find_family_font_file("AppleMyungjo", 400, false).is_none() {
+		if crate::platform::systemfont::read_browser_locale() != "ko" || crate::platform::find_family_font_file("AppleMyungjo", 400, false).is_none() {
 			return;
 		}
 		let mut text_string_texture_cache = TextStringTextureCache::new();
@@ -5836,7 +5836,7 @@ mod tests {
 	#[test]
 	fn quoted_generic_family_matches_chrome_on_macos() {
 		let georgia_path = std::path::Path::new("/System/Library/Fonts/Supplemental/Georgia.ttf");
-		if crate::platform::desktop::systemfont::read_browser_locale() != "ko" || !georgia_path.exists() || crate::platform::find_family_font_file("Apple SD Gothic Neo", 400, false).is_none() {
+		if crate::platform::systemfont::read_browser_locale() != "ko" || !georgia_path.exists() || crate::platform::find_family_font_file("Apple SD Gothic Neo", 400, false).is_none() {
 			return;
 		}
 		let mut text_string_texture_cache = TextStringTextureCache::new();

@@ -1,5 +1,5 @@
 //==============================================================================
-//! 렌더 배율 상한과 캔버스 비 상한의 데스크탑 출력. (ViewManager.set_max_render_pixel_ratio, EngineConfiguration.max_canvas_aspect_ratio)
+//! 렌더 배율 상한과 캔버스 비 상한의 네이티브 출력. (ViewManager.set_max_render_pixel_ratio, EngineConfiguration.max_canvas_aspect_ratio)
 //! - GL 기본 프레임버퍼는 창의 물리 픽셀 크기로 정해져 줄일 수 없다. 그래서 엔진은 기본 프레임버퍼의 왼쪽 아래에 줄인 렌더 크기로 그리고,
 //!   프레임 끝에 그 영역을 텍스처로 떠서 창 전체에 늘여 그린다. (웹은 캔버스 드로잉 버퍼를 줄이고 브라우저가 CSS 크기로 늘인다)
 //! - 기본 프레임버퍼에 그대로 그리므로 화면 효과와 3D 패스가 기본 프레임버퍼로 되돌아가도 그대로 맞다.

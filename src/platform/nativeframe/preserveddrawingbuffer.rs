@@ -1,5 +1,5 @@
 //==============================================================================
-//! 데스크탑의 드로잉 버퍼 남기기. (EngineConfiguration.preserve_drawing_buffer, 원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer)
+//! 네이티브의 드로잉 버퍼 남기기. (EngineConfiguration.preserve_drawing_buffer, 원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer)
 //! - 원본은 이 옵션을 켜면 브라우저가 프레임 뒤에 드로잉 버퍼를 비우지 않고, 엔진도 프레임 첫머리에 색을 비우지 않는다. (graphic.js applySettings 는 스텐실만 비운다)
 //!   그래서 화면을 다 덮지 않는 씬(배경색이 반투명한 GameScene, 배경을 칠하지 않는 Scene)은 지난 프레임 그림 위에 쌓아 그린다.
 //! - 창의 뒷 버퍼는 화면을 넘긴 뒤 내용이 정해져 있지 않다. (EGL 기본 EGL_BUFFER_DESTROYED, 겹 버퍼면 두 프레임 전 그림이 남기도 한다)
