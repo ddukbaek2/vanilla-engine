@@ -27,6 +27,8 @@
 - LitMaterial 과 UnlitMaterial: 메탈릭 러프니스 PBR 재질과 빛을 받지 않는 재질을 메시에 바로 쓴다. ToonRenderer 의 draw_mesh, draw_mesh_instanced, draw_mesh_instance_buffer 와 DrawQueue3D 의 그리기 꼴 mesh_material 에 주면 되고, 툰과 한 장면에서 같은 해, 반구, 채움 빛, 점광과 스포트라이트를 받고 서로 그림자를 드리운다. LitMaterial::new_with_options(LitMaterialOptions { base_color_factor, metallic_factor, roughness_factor, .. })처럼 값으로 짓는다. 셰이더 조각(uniform_chunk, surface_chunk, light_chunk, vertex_chunk), 섞는 방식, 면 버리기, 깊이, 알파 시험, 인스턴싱, 뼈대, 모프, LOD 페이드, 미리 짓기(prewarm_draw_queue, prepare_mesh_material)를 받는다. 쓰지 않는 텍스처와 빛은 셰이더에 들어가지 않는다. 자기 셰이딩 모형의 재질은 MeshMaterial 트레이트로 짓는다. (원본과 같음, 원본은 그리기 꼴 material 하나로 받는다)
 - 스킨 모형의 PBR 이 장면 빛을 받는다. SkinnedModelRenderer::get_light_environment_mut 의 LightEnvironment 로 해와 바탕빛의 색을 바꾸고 채움 빛, 점광, 스포트라이트와 그 그림자(set_shadow_atlas)를 더한다. 처음 값은 지금까지의 빛이라 화면은 전과 같다. (원본과 같음)
 - LightEnvironment 에 거리 안개를 둔다. set_fog(색, 시작, 끝), clear_fog, get_fog. 메시에 쓴 LitMaterial 과 UnlitMaterial 이 받는다(재질 바탕의 set_receives_fog(false) 로 뺀다). 툰은 받지 않는다. (원본과 같음)
+- 3D 뼈대 애니메이션의 상위 기능 초안(experimental::animation3d, API 가 바뀔 수 있다, 원본과 같음): 뼈대와 자세(Skeleton3D, Pose3D, PoseMask3D), 클립(AnimationClip3D, 사건, 더하기 클립), 블렌드 트리(BlendTree3D: 1 차원, 2 차원, 직접), 상태 기계와 층과 마스크와 뿌리 옮김(Animator3D, AnimatorLayer3D, AnimationState3D, AnimationTransition3D), 역운동학(TwoBoneIk3D, LookAtIk3D, ChainIk3D), 스프링 본(SpringBoneSystem3D, SpringBoneChain3D, SpringBoneCollider3D, VRM 1.0 의 VRMC_springBone 을 읽는다). 셈한 자세는 Pose3D::apply_to 로 SkinnedModel 에 건다. 같은 장면의 수가 원본(크롬)과 비트까지 같다.
+- SkinnedModel::apply_pose: 바깥에서 셈한 노드 자세를 걸고 행렬까지 계산한다. update 와 play_animation 의 재생은 전과 같다.
 
 ## 고친 것
 

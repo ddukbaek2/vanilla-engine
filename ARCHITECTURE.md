@@ -362,4 +362,5 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 | 질의 콜백은 돌려줌이 정해져 있다 (광선은 f64 몫, 겹침은 bool). 원본은 false 일 때만 멈추고 undefined 는 이어 간다 | 러스트 함수는 돌려줌을 빼먹을 수 없다. 같은 값을 돌려주면 같게 돈다 |
 | 정수 꼴: 타일 값 u32, 덩이 크기 i32, 세이브 판 u32 와 순번 u64, 거르기 비트 u32, 무리 번호 i32 (원본은 number) | 받는 값의 범위는 두 엔진이 같게 검사한다 (타일 값은 0 ~ 2^32 - 1 의 정수만, 세이브 판은 u32 안, 덩이 크기는 1 이상) |
 | 초안(물리, 공간 나누기)의 실수 고르기는 f64::max, min 이 아니라 원본 Math.max, min 과 같은 뜻의 js_max, js_min 이다 (experimental::jsmath) | f64::max, min 은 NaN 을 버리고 (-0, 0) 부호를 약속하지 않는다. 두 엔진이 NaN 과 ±0 에서도 비트까지 같은 결과를 내려고 |
+| 초안 3D 애니메이션의 동작(클립이나 블렌드 트리)은 AnimationMotion3D 열거이고 뼈대, 클립, 트리, 마스크는 Rc 로 나눠 든다. 층, 상태, 사슬은 가진 쪽에서 get_layer_mut, get_states_mut, get_chain_mut 로 빌려 고친다. 클립의 되풀이와 시작 어긋남과 사건, 트리의 자식은 Rc 로 싸기 전에 정한다 | 원본은 클립이나 트리 객체를 아무거나 받고, 넣은 뒤에도 같은 객체로 고친다. 동작은 같다 |
 | 원본의 문서상 비공개(@private)는 러스트에서 pub(crate) 나 비공개다 (skeleton2djsonreader, dragonbonesreader 모듈, collect_track_events 같은 것) | 공개 API 를 두 엔진이 같게 둔다 |

@@ -3546,7 +3546,61 @@ impl SkinnedModel {
 				}
 			}
 		}
+		self.update_matrices();
+	}
 
+	//==============================================================================
+	/// 바깥에서 셈한 자세 걸기. (update 대신 부른다, 클립 시간은 흐르지 않고 월드/조인트 행렬까지 계산한다)
+	///
+	/// # 인자
+	/// - `pose_values`: 노드마다 열 칸(이동 x y z, 회전 x y z w, 배율 x y z)을 노드 번호 차례로 이은 자세. (부모 기준, 모자란 노드는 기본 포즈, 조인트 회전 오프셋은 이 뒤에 곱한다)
+	///
+	/// # 예제
+	/// 첫 노드를 옆으로 1 옮긴 자세 걸기
+	/// ```rust
+	/// use vanilla::SkinnedModel;
+	///
+	/// fn shift_first_node(skinned_model: &mut SkinnedModel) {
+	/// 	let mut pose_values = Vec::new();
+	/// 	for node in skinned_model.get_node_list() {
+	/// 		let rotation = node.base_rotation;
+	/// 		pose_values.extend_from_slice(&node.base_translation);
+	/// 		pose_values.extend_from_slice(&[rotation.x, rotation.y, rotation.z, rotation.w]);
+	/// 		pose_values.extend_from_slice(&node.base_scale);
+	/// 	}
+	/// 	if let Some(first_value) = pose_values.first_mut() {
+	/// 		*first_value += 1.0;
+	/// 	}
+	/// 	skinned_model.apply_pose(&pose_values);
+	/// }
+	///
+	/// let mut skinned_model = SkinnedModel::create_without_shader_program();
+	/// shift_first_node(&mut skinned_model);
+	/// assert!(skinned_model.get_node_list().is_empty());
+	/// ```
+	//==============================================================================
+	pub fn apply_pose(&mut self, pose_values: &[f64]) {
+		for (node_index, node) in self.node_list.iter_mut().enumerate() {
+			match pose_values.get(node_index * 10..node_index * 10 + 10) {
+				Some(values) => {
+					node.current_translation = [values[0], values[1], values[2]];
+					node.current_rotation = Quaternion::create(values[3], values[4], values[5], values[6]);
+					node.current_scale = [values[7], values[8], values[9]];
+				}
+				None => {
+					node.current_translation = node.base_translation;
+					node.current_rotation = node.base_rotation;
+					node.current_scale = node.base_scale;
+				}
+			}
+		}
+		self.update_matrices();
+	}
+
+	//==============================================================================
+	/// 지금 노드 포즈로 행렬 갱신. (조인트 회전 오프셋 → 월드 행렬 → 조인트 행렬)
+	//==============================================================================
+	fn update_matrices(&mut self) {
 		// 3. 조인트 회전 오프셋. (절차 포즈 가공)
 		for (node_index, offset_rotation) in self.joint_rotation_offsets.iter() {
 			if let Some(node) = self.node_list.get_mut(*node_index) {
