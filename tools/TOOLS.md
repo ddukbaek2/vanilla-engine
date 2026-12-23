@@ -88,6 +88,15 @@ cargo run -p vanilla-engine-licenses -- --manifest-path <Cargo.toml> --out <파�
 - 실린 자료 절: 크레이트가 아닌 제3자 자료(소스에 옮겨 온 셈, 자료 파일)는 THIRD_PARTY_LICENSES.md 의 두 표시 줄(`<!-- vanilla-engine-licenses: bundled materials begin -->`, `end -->`) 사이에 손으로 쓴다. 다시 지을 때 그 사이는 그대로 남는다. (짓는 파일이 .md 면 그 파일에서, 아니면 워크스페이스 뿌리의 THIRD_PARTY_LICENSES.md 에서 읽는다) 의존 크레이트 폴더의 THIRD_PARTY_LICENSES.md 에 그 절이 있으면(게임이 쓰는 vanilla-engine 같은) "Materials bundled in <크레이트> <판>" 아래 싣는다.
 - 개인 경로(~/.cargo 같은)와 시각은 쓰지 않는다. 의존이 같으면 같은 파일이 나와 --check 로 견줄 수 있다.
 
+## checkexternalplatform.sh
+바깥 플랫폼 갈래(cfg vanilla_external_platform)의 컴파일과 의존 검사.
+```bash
+tools/checkexternalplatform.sh
+```
+- 바깥 cfg 로 윈도우 대상(x86_64-pc-windows-msvc)에 `cargo check --no-default-features` 가 오류 없이 끝나는지, 바깥 cfg 의 `cargo tree` 에 데스크탑 의존(winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows)이 맥, 윈도우, 리눅스 세 대상 모두에서 없는지 본다. cfg 를 주지 않은 맥에는 그 의존이 보여야 검사가 헛돌지 않은 것이므로 그것도 본다. 하나라도 어긋나면 0 이 아닌 값으로 끝난다.
+- 윈도우 대상이 안 깔려 있으면 rustup 으로 깐다. 쓰고 나서 교차 대상 폴더는 tools/engine/rust/cleantarget.sh 가 치운다.
+- 바깥 크레이트가 플랫폼을 붙이는 법은 docs/platform/external-platform.md.
+
 ## gdkpackage
 게임 폴더를 엑스박스 PC 꾸러미(MSIXVC2)로 묶는 도구. (워크스페이스 크레이트 vanilla-engine-gdkpackage)
 ```bash
