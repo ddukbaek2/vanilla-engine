@@ -89,9 +89,9 @@ cargo run -p vanilla-engine-licenses -- --manifest-path <Cargo.toml> --out <파�
 - 개인 경로(~/.cargo 같은)와 시각은 쓰지 않는다. 의존이 같으면 같은 파일이 나와 --check 로 견줄 수 있다.
 
 ## gdkpackage
-게임 폴더를 엑스박스 PC 꾸러미(MSIXVC)로 묶는 도구. (워크스페이스 크레이트 vanilla-engine-gdkpackage)
+게임 폴더를 엑스박스 PC 꾸러미(MSIXVC2)로 묶는 도구. (워크스페이스 크레이트 vanilla-engine-gdkpackage)
 ```bash
-cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc2] [--key <key.lekb>]
+cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc1 [--key <key.lekb>]]
 ```
 - 게임 폴더에 출시 빌드 실행 파일, 자산, 로고 PNG 를 먼저 둔다. 도구는 거기에 MicrosoftGame.config 를 쓰고 GDK 의 DLL 을 옮긴 뒤 makepkg 로 묶는다. 윈도우가 아니면 설정 파일까지만 하고 명령을 찍는다.
 - GDK 는 이 저장소에 없다. 마이크로소프트에서 받아 약관에 동의한 뒤, 설치한 폴더나 NuGet 꾸러미(Microsoft.GDK.Windows, Microsoft.GDK.Core)를 푼 폴더를 --gdk 로 준다.
@@ -105,5 +105,6 @@ cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> -
 }
 ```
 - 로고 크기: 스토어 100x100, 150x150, 44x44, 480x480, 시작 화면 1920x1080.
-- --key 없이 묶으면 시험용 열쇠라 개발 기계에서만 깐다. (`wdapp install <꾸러미>`) 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다.
+- 낼 폴더에 꾸러미(.msixvc)와 제출 검사 기록(Validator_*.xml)이 나온다. 개발 기계에는 `wdapp install <꾸러미>` 로 깐다.
+- --msixvc1 은 앞 꼴인 MSIXVC 다. 2027 년 10 월에 없어질 꼴이라고 makepkg 가 알린다. 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다. (MSIXVC2 는 스토어가 암호화를 맡아 열쇠가 없다)
 - 게임 코드는 GdkPlatformService 를 Engine::set_platform_service 에 끼운다. (src/platform/service/gdk.rs)

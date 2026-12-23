@@ -1,7 +1,7 @@
 [package]
 name = "vanilla-engine-gdkpackage"
 version = "0.4.3"
-description = "vanilla-engine 게임을 엑스박스 PC 꾸러미(MSIXVC)로 묶는 도구. MicrosoftGame.config 를 쓰고 GDK 의 DLL 을 옮긴 뒤 makepkg 를 부른다"
+description = "vanilla-engine 게임을 엑스박스 PC 꾸러미(MSIXVC2)로 묶는 도구. MicrosoftGame.config 를 쓰고 GDK 의 DLL 을 옮긴 뒤 makepkg 를 부른다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)
 authors = ["vanillapunch"]

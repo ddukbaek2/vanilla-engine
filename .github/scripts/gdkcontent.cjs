@@ -1,6 +1,7 @@
 //==============================================================================
 // 엑스박스 PC 꾸러미 확인에 쓰는 게임 폴더 짓기. (.github/workflows/gdk.yml)
 // - 쓰는 법: node gdkcontent.cjs <실행 파일> <게임 폴더> <gdk.json 을 쓸 자리>
+// - 엑스박스 서비스의 번호는 꼴만 맞춘 가짜다. (DLL 넷이 다 든 꾸러미를 검사기가 받는지 본다)
 // - 실행 파일을 game.exe 로 옮기고, 정해진 크기의 단색 로고 PNG 와 시험용 gdk.json 을 쓴다. 바깥 의존 없이 node 만 쓴다.
 //==============================================================================
 const fs = require("fs");
@@ -58,5 +59,8 @@ fs.writeFileSync(configurationPath, JSON.stringify({
 	square150x150Logo: "logo/150.png",
 	square44x44Logo: "logo/44.png",
 	square480x480Logo: "logo/480.png",
-	splashScreenImage: "logo/splash.png"
+	splashScreenImage: "logo/splash.png",
+	usesXboxServices: true,
+	titleId: "00000001",
+	msaAppId: "0000000000000001"
 }, null, "\t"));

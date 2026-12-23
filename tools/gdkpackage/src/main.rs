@@ -1,14 +1,15 @@
 //==============================================================================
-//! 엑스박스 PC 꾸러미 짓기. (마이크로소프트 스토어와 엑스박스 앱에 올리는 MSIXVC)
+//! 엑스박스 PC 꾸러미 짓기. (마이크로소프트 스토어와 엑스박스 앱에 올리는 MSIXVC2)
 //! - 하는 일: 게임의 gdk.json 을 읽어 게임 폴더에 MicrosoftGame.config 를 쓰고, GDK 폴더에서 게임이 쓰는 DLL 을 찾아 옮긴 뒤 makepkg 로 묶는다.
 //! - 게임 폴더에는 출시 빌드 실행 파일, 자산, 로고 그림이 이미 들어 있어야 한다. 이 도구는 게임을 빌드하지 않는다.
 //! - GDK 는 이 저장소에 없다. 마이크로소프트에서 받은 것(설치한 폴더나 NuGet 의 Microsoft.GDK.Windows, Microsoft.GDK.Core 를 푼 폴더)을 --gdk 로 가리킨다. 폴더 꼴은 판마다 달라 파일 이름으로 찾는다.
 //! - makepkg 는 윈도우에서만 돈다. 다른 운영체제에서는 설정 파일까지만 쓰고 명령을 찍는다.
 //! - 사용:
 //!   ```text
-//!   cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc2] [--key <key.lekb>]
+//!   cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc1 [--key <key.lekb>]]
 //!   ```
-//!   - --key: 스토어에 낼 때 쓰는 고정 열쇠. (makepkg genkey 로 짓는다, 없으면 시험용 열쇠라 스토어에 낼 수 없다)
+//!   - --msixvc1: 앞 꼴인 MSIXVC 로 묶는다. (2027 년 10 월에 없어질 꼴이라고 makepkg 가 알린다)
+//!   - --key: MSIXVC 를 스토어에 낼 때 쓰는 고정 열쇠. (makepkg genkey 로 짓는다. MSIXVC2 는 스토어가 암호화를 맡아 열쇠가 없다)
 //! - gdk.json 의 칸은 PackageConfiguration 의 설명과 같다.
 //==============================================================================
 use serde_json::Value;
@@ -74,7 +75,8 @@ struct PackageArguments {
 	content_path: PathBuf,
 	gdk_path_list: Vec<PathBuf>,
 	output_path: PathBuf,
-	is_msixvc2: bool,
+	/// 앞 꼴인 MSIXVC 로 묶는지. (아니면 MSIXVC2)
+	is_msixvc1: bool,
 	key_path: Option<PathBuf>,
 }
 
@@ -99,8 +101,8 @@ fn parse_arguments(argument_list: &[String]) -> Result<PackageArguments, String>
 			"--key" => {
 				arguments.key_path = Some(read_path()?);
 			}
-			"--msixvc2" => {
-				arguments.is_msixvc2 = true;
+			"--msixvc1" => {
+				arguments.is_msixvc1 = true;
 			}
 			_ if argument.starts_with("--") || !arguments.configuration_path.as_os_str().is_empty() => {
 				return Err(format!("모르는 인자: {}", argument));
@@ -111,7 +113,10 @@ fn parse_arguments(argument_list: &[String]) -> Result<PackageArguments, String>
 		}
 	}
 	if arguments.configuration_path.as_os_str().is_empty() || arguments.content_path.as_os_str().is_empty() || arguments.output_path.as_os_str().is_empty() || arguments.gdk_path_list.is_empty() {
-		return Err(String::from("쓰는 법: vanilla-engine-gdkpackage <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> --out <낼 폴더> [--msixvc2] [--key <key.lekb>]"));
+		return Err(String::from("쓰는 법: vanilla-engine-gdkpackage <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> --out <낼 폴더> [--msixvc1 [--key <key.lekb>]]"));
+	}
+	if arguments.key_path.is_some() && !arguments.is_msixvc1 {
+		return Err(String::from("--key 는 --msixvc1 과 같이 쓴다. (MSIXVC2 는 스토어가 암호화를 맡는다)"));
 	}
 	Ok(arguments)
 }
@@ -273,7 +278,7 @@ fn create_packager_calls(arguments: &PackageArguments) -> [Vec<String>; 2] {
 	let content_path = arguments.content_path.display().to_string();
 	let layout_argument_list = vec![String::from("genmap"), String::from("/f"), layout_path.clone(), String::from("/d"), content_path.clone()];
 	let mut pack_argument_list = vec![String::from("pack")];
-	if arguments.is_msixvc2 {
+	if !arguments.is_msixvc1 {
 		pack_argument_list.push(String::from("/msixvc2"));
 	}
 	pack_argument_list.extend([String::from("/f"), layout_path, String::from("/d"), content_path, String::from("/pc"), String::from("/pd"), arguments.output_path.display().to_string()]);
@@ -408,13 +413,18 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn pack_arguments_follow_options() {
-		let argument_list: Vec<String> = ["gdk.json", "--content", "game", "--gdk", "a", "--gdk", "b", "--out", "out", "--msixvc2", "--key", "key.lekb"].iter().map(|argument| argument.to_string()).collect();
+		let argument_list: Vec<String> = ["gdk.json", "--content", "game", "--gdk", "a", "--gdk", "b", "--out", "out"].iter().map(|argument| argument.to_string()).collect();
 		let arguments = parse_arguments(&argument_list).unwrap();
 		assert_eq!(arguments.gdk_path_list.len(), 2);
 		let layout_path = Path::new("out").join("layout.xml").display().to_string();
 		let [layout_argument_list, pack_argument_list] = create_packager_calls(&arguments);
 		assert_eq!(layout_argument_list, ["genmap", "/f", layout_path.as_str(), "/d", "game"]);
-		assert_eq!(pack_argument_list, ["pack", "/msixvc2", "/f", layout_path.as_str(), "/d", "game", "/pc", "/pd", "out", "/lk", "key.lekb"]);
+		assert_eq!(pack_argument_list, ["pack", "/msixvc2", "/f", layout_path.as_str(), "/d", "game", "/pc", "/pd", "out"]);
+		let key_argument_list: Vec<String> = argument_list.iter().cloned().chain([String::from("--key"), String::from("key.lekb")]).collect();
+		assert!(parse_arguments(&key_argument_list).unwrap_err().contains("--msixvc1"));
+		let old_argument_list: Vec<String> = key_argument_list.iter().cloned().chain([String::from("--msixvc1")]).collect();
+		let [_, pack_argument_list] = create_packager_calls(&parse_arguments(&old_argument_list).unwrap());
+		assert_eq!(pack_argument_list, ["pack", "/f", layout_path.as_str(), "/d", "game", "/pc", "/pd", "out", "/lk", "key.lekb"]);
 		assert!(parse_arguments(&argument_list[..3]).is_err());
 		assert!(parse_arguments(&[String::from("--other")]).is_err());
 	}

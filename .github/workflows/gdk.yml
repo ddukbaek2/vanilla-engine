@@ -60,10 +60,10 @@ jobs:
           ls -l "$RUNNER_TEMP/package"
           ls "$RUNNER_TEMP"/package/*.msixvc
 
-      - name: 꾸러미 짓기 (MSIXVC2)
+      - name: 꾸러미 짓기 (MSIXVC, 앞 꼴)
         if: ${{ !cancelled() }}
         run: |
-          cargo run -p vanilla-engine-gdkpackage -- "$RUNNER_TEMP/gdk.json" --content "$RUNNER_TEMP/content" --gdk "$RUNNER_TEMP/gdk" --out "$RUNNER_TEMP/package2" --msixvc2
+          cargo run -p vanilla-engine-gdkpackage -- "$RUNNER_TEMP/gdk.json" --content "$RUNNER_TEMP/content" --gdk "$RUNNER_TEMP/gdk" --out "$RUNNER_TEMP/package2" --msixvc1
           ls -l "$RUNNER_TEMP/package2"
           ls "$RUNNER_TEMP"/package2/*.msixvc
 
