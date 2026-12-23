@@ -1306,46 +1306,7 @@ impl Renderer3D {
 	/// - `removed_point_parts`: 기여를 없앨 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
 	//==============================================================================
 	pub(crate) fn upload_light_environment_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, light_environment: &LightEnvironment, removed_point_parts: u32) {
-		let render_origin = self.render_origin;
-		let sun_direction = light_environment.get_sun_direction();
-		let sun_color = light_environment.get_sun_color();
-		let sky_color = light_environment.get_sky_color();
-		let ground_color = light_environment.get_ground_color();
-		let (fill_direction, fill_color) = light_environment.get_fill_light();
-		let point_light_count = light_environment.get_point_light_count();
-		let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
-		let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
-		let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
-		let mut spot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
-		let mut cone_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 2];
-		let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
-		let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
-		let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
-		for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
-			position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
-			color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
-			shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
-			if let Some(direction) = point_light.direction.filter(|_| !is_spot_removed) {
-				let (cone_scale, cone_offset) = read_spot_cone(point_light.inner_cone_angle, point_light.outer_cone_angle);
-				spot_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(direction[0]) as f32, (direction[1]) as f32, (direction[2]) as f32, 1.0]);
-				cone_values[light_index * 2..light_index * 2 + 2].copy_from_slice(&[cone_scale as f32, cone_offset as f32]);
-			}
-		}
-		let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
-		unsafe {
-			gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
-			gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
-			gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
-			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
-			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
-			gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightShapes").as_ref(), &shape_values);
-			gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightSpots").as_ref(), &spot_values);
-			gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
-		}
+		upload_light_environment(gl, program, light_environment, self.render_origin, removed_point_parts);
 	}
 
 	//==============================================================================
@@ -3183,6 +3144,60 @@ pub(crate) const LIGHT_UPLOAD_NO_POINT_SPOT: u32 = 2;
 pub(crate) const LIGHT_UPLOAD_NO_POINT_DECAY: u32 = 4;
 /// 반지름. (원본 LIGHT_UPLOAD_NO_POINT_RANGE, 반지름을 0 으로 올린다)
 pub(crate) const LIGHT_UPLOAD_NO_POINT_RANGE: u32 = 8;
+
+//==============================================================================
+/// 장면 빛 올리기. (원본 uploadLightEnvironment, 해, 반구 바탕빛, 채움 빛, 점광과 스포트라이트를 지금 쓰는 프로그램의 유니폼으로, 점광 자리는 렌더 원점을 뺀 값)
+/// - Renderer3D 와 SkinnedModelRenderer 가 같이 쓴다. (같은 이름의 유니폼, 셰이더가 쓰지 않는 것은 자리가 없어 넘어간다)
+/// - removed_point_parts 는 품질 덜기로 셰이더에서 뺀 점광 갈래를, 그 갈래를 지우지 않은 프로그램에서도 기여가 없게 올린다. (LIGHT_UPLOAD_NO_POINT_*)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `program`: 올릴 프로그램. (use_program 한 것)
+/// - `light_environment`: 장면 빛.
+/// - `render_origin`: 렌더 원점. (카메라 상대가 아니면 0)
+/// - `removed_point_parts`: 뺄 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
+//==============================================================================
+pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderProgram, light_environment: &LightEnvironment, render_origin: [f64; 3], removed_point_parts: u32) {
+	let sun_direction = light_environment.get_sun_direction();
+	let sun_color = light_environment.get_sun_color();
+	let sky_color = light_environment.get_sky_color();
+	let ground_color = light_environment.get_ground_color();
+	let (fill_direction, fill_color) = light_environment.get_fill_light();
+	let point_light_count = light_environment.get_point_light_count();
+	let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+	let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+	let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
+	let mut spot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
+	let mut cone_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 2];
+	let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
+	let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
+	let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
+	for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
+		position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
+		color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
+		shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
+		if let Some(direction) = point_light.direction.filter(|_| !is_spot_removed) {
+			let (cone_scale, cone_offset) = read_spot_cone(point_light.inner_cone_angle, point_light.outer_cone_angle);
+			spot_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(direction[0]) as f32, (direction[1]) as f32, (direction[2]) as f32, 1.0]);
+			cone_values[light_index * 2..light_index * 2 + 2].copy_from_slice(&[cone_scale as f32, cone_offset as f32]);
+		}
+	}
+	let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
+	unsafe {
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
+		gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
+		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
+		gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
+		gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightShapes").as_ref(), &shape_values);
+		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightSpots").as_ref(), &spot_values);
+		gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
+	}
+}
 
 //==============================================================================
 /// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)

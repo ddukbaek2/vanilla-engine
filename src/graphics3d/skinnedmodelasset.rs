@@ -1,7 +1,7 @@
 //==============================================================================
 //! 스킨드 모델 자산. (원본 graphics3d/skinnedmodelasset.js)
 //! - 같은 파일에서 지은 모델 인스턴스들이 나눠 쓰는 풀린 자료와 GPU 자원이다. 메시 버퍼와 버텍스 어레이, 머티리얼 원형과 그 텍스처,
-//!   모프 텍스처, 노드와 스킨 원형, 애니메이션 클립을 한 벌만 든다. (유니티의 메시와 sharedMaterial, three.js 의 BufferGeometry 와 Material 을
+//!   모프 텍스처, 노드와 스킨 원형, 애니메이션 클립을 한 벌만 든다. (유니티의 메시와 sharedMaterial, three.js 의 BufferGeometry 와 LitMaterial 을
 //!   복제본들이 나눠 쓰는 것과 같다)
 //! - 인스턴스(SkinnedModel)는 이것을 참조 수로 나눠 쓴다. 인스턴스마다 따로 갖는 것은 포즈, 애니메이션 재생 상태, 모프 가중치,
 //!   갈라진 머티리얼(get_material), 와이어프레임 버퍼, add_morph_target 으로 갈라진 모프 텍스처다.
@@ -27,7 +27,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlVertexArray;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::material::Material;
+use crate::graphics3d::litmaterial::LitMaterial;
 use crate::graphics3d::skinnedmodel::{AnimationClip, Drawable, Skin, SkinnedModelNode};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
@@ -67,7 +67,7 @@ pub struct SkinnedModelAssetContent {
 	/// 원형 드로어블 목록. (인스턴스는 이것을 베껴 버퍼와 머티리얼 원형을 나눠 쓴다)
 	pub drawable_list: Vec<Drawable>,
 	/// 머티리얼 원형 목록. (기본 머티리얼이 마지막, 마지막 인스턴스가 destroy 할 때 지운다)
-	pub material_list: Vec<Rc<Material>>,
+	pub material_list: Vec<Rc<LitMaterial>>,
 	/// 노드 원형 목록. (올릴 때의 노드)
 	pub node_list: Vec<SkinnedModelNode>,
 	/// 루트 노드 번호 목록.
@@ -107,7 +107,7 @@ pub struct SkinnedModelAsset {
 	reference_count: Cell<usize>,
 	is_destroyed: Cell<bool>,
 	drawable_list: RefCell<Vec<Drawable>>,
-	material_list: RefCell<Vec<Rc<Material>>>,
+	material_list: RefCell<Vec<Rc<LitMaterial>>>,
 	node_list: Vec<SkinnedModelNode>,
 	root_node_indices: Vec<usize>,
 	skin_list: Vec<Skin>,
@@ -449,7 +449,7 @@ impl SkinnedModelAsset {
 	/// # 돌려줌
 	/// 머티리얼 원형 목록. (sharedMaterial, 값을 바꾸면 이 자산을 쓰는 모든 인스턴스가 바뀐다)
 	//==============================================================================
-	pub fn get_material_list(&self) -> Ref<'_, Vec<Rc<Material>>> {
+	pub fn get_material_list(&self) -> Ref<'_, Vec<Rc<LitMaterial>>> {
 		self.material_list.borrow()
 	}
 

@@ -197,6 +197,11 @@ harness = false
 name = "gputhroughput"
 harness = false
 
+# Lit 과 Unlit 재질 찍기 시험. (원본 tests/graphics3d/litmaterialchrome.test.mjs 와 같은 장면, 같은 기준)
+[[test]]
+name = "litmaterial"
+harness = false
+
 # 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)
 [[test]]
 name = "skinnedvertexlayout"

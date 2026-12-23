@@ -1333,7 +1333,7 @@ fn quality_following_objects_follow_engine_quality_settings() {
 fn texture_quality_follows_engine_quality_settings() {
 	use crate::core::engine::{Engine, EngineConfiguration};
 	use crate::core::qualitysettings::{QualityLevel, QualityValue};
-	use crate::graphics3d::material::{ImageDescription, ImageSource, Material};
+	use crate::graphics3d::litmaterial::{ImageDescription, ImageSource, LitMaterial};
 	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
 	use glow::HasContext;
 	use std::rc::Rc;
@@ -1354,7 +1354,7 @@ fn texture_quality_follows_engine_quality_settings() {
 	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
 	let image_source = ImageSource { width: 16, height: 16, pixels: vec![0; 16 * 16 * 4] };
 	let image_description = ImageDescription { source: Some(Rc::new(image_source)), anisotropy: 2.0, ..ImageDescription::default() };
-	let material_texture = Material::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
+	let material_texture = LitMaterial::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
 	let low_anisotropy = if has_anisotropy { 1.0 } else { -1.0 };
 	assert_eq!(read_texture_state(material_texture), (1, low_anisotropy));
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");

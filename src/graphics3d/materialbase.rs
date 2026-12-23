@@ -1,16 +1,23 @@
 //==============================================================================
 //! 재질 바탕. (vanilla.js graphics3d/materialbase.js)
-//! - MaterialBase: 모든 셰이딩 모형의 재질이 같이 드는 상태. PBR Material 과 ToonMaterial 이 하나씩 들고 get_material_base 로 내준다.
+//! - MaterialBase: 모든 셰이딩 모형의 재질이 같이 드는 상태. LitMaterial, UnlitMaterial, ToonMaterial 이 하나씩 들고 get_material_base 로 내준다.
 //!   (원본은 MaterialBase 를 상속한다. 러스트는 컴포넌트의 ComponentBase 와 get_component_base 처럼 담아서 내준다)
 //! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
 //!   유니티 Material(renderQueue, EnableKeyword), 언리얼 Blend Mode 와 Two Sided, 고도 BaseMaterial3D, three.js Material(side, depthTest, depthWrite, alphaTest) 의 공통 칸과 같은 자리다.
-//! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다. 그 밖의 값은 담아 두기만 하고 렌더러는 아직 읽지 않는다. 그리기는 지금처럼 렌더러와 그리기 꼴(그리기 옵션)이 정한다.
+//! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다.
+//!   셰이더를 든 재질(MeshMaterial 인 LitMaterial, UnlitMaterial)은 나머지 값(섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 키워드, 그림자 받음, 안개 받음)도 렌더러가 읽는다. 그리기 꼴이 준 blend_mode 와 alpha_cutoff 가 재질 값보다 먼저다.
+//!   ToonMaterial 의 나머지 값은 담아 두기만 한다. (툰 그리기는 렌더러와 그리기 꼴(그리기 옵션)이 정한다)
+//! - MeshMaterial: 셰이더를 든 재질의 트레이트. (원본은 MaterialBase 의 getShader 와 그 형제 함수를 덮어쓴다)
 //! - 셰이더 조각과 이름은 생성 때 받고 바뀌지 않는다. (ToonMaterial 이 몸 셰이더에 끼운다, 렌더러가 번호로 프로그램을 캐시한다)
 //! - 값을 바꾸는 함수는 &self 로 받고(Cell, RefCell), 값이 실제로 바뀔 때만 바뀜 차례 번호(get_version)를 하나 올린다.
 //==============================================================================
+use crate::core::graphic::GlTexture;
+use crate::graphics3d::shader::Shader;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// 그리기 차례 값의 범위. (-1 은 셰이딩 모형과 그리기 꼴이 정함, 유니티 Material.renderQueue 와 같은 범위)
@@ -41,7 +48,7 @@ pub enum CullMode {
 	Back,
 	/// 앞면을 버린다. (뒷면만 그린다)
 	Front,
-	/// 버리지 않고 양면을 그린다. (PBR 재질 Material 의 처음 값)
+	/// 버리지 않고 양면을 그린다. (서술로 지은 LitMaterial 의 처음 값)
 	Off,
 }
 
@@ -115,6 +122,102 @@ pub struct MaterialBase {
 	sampler_count: usize,
 }
 
+//==============================================================================
+/// 셰이더를 든 재질. (메시 꼴 그리기에서 자기 셰이더로 그리는 재질, 그리기 꼴의 mesh_material 에 준다)
+/// - LitMaterial("vanilla/litMesh"), UnlitMaterial("vanilla/unlit")이 이것이다. 원본은 MaterialBase 가 이 함수들을 들고 재질이 덮어쓴다. (getShader 가 null 이면 렌더러의 셰이더)
+/// - 게임 재질은 LitMaterial 을 담고 이 함수들을 그 재질로 넘기면 값과 셰이더를 그대로 물려받는다. 새 셰이딩 모형은 자기 Shader 와 재질 블록 칸, 텍스처를 준다.
+///
+/// # 예제
+/// LitMaterial 을 넓힌 게임 재질 (빛남이 시간에 따라 바뀐다)
+/// ```rust
+/// use std::rc::Rc;
+/// use vanilla::{LitMaterial, LitMaterialOptions, MaterialBase, MeshMaterial, Shader};
+///
+/// struct PulseMaterial {
+/// 	lit: LitMaterial,
+/// }
+///
+/// impl PulseMaterial {
+/// 	fn update(&self, seconds: f64) {
+/// 		self.lit.set_emissive_factor([seconds.sin().abs(), 0.0, 0.0]);
+/// 	}
+/// }
+///
+/// impl MeshMaterial for PulseMaterial {
+/// 	fn get_material_base(&self) -> &MaterialBase {
+/// 		self.lit.get_material_base()
+/// 	}
+/// 	fn get_shader(&self) -> Rc<Shader> {
+/// 		self.lit.get_shader()
+/// 	}
+/// 	fn write_mesh_material_block(&self, values: &mut [f32]) {
+/// 		self.lit.write_mesh_material_block(values);
+/// 	}
+/// }
+///
+/// let material = PulseMaterial { lit: LitMaterial::new_with_options(LitMaterialOptions::default()) };
+/// material.update(1.0);
+/// assert_eq!(material.get_shader().get_name(), "vanilla/litMesh");
+/// ```
+//==============================================================================
+pub trait MeshMaterial {
+	//==============================================================================
+	/// 재질 바탕 반환. (그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 안개, 번호와 바뀜 차례 번호)
+	///
+	/// # 돌려줌
+	/// 이 재질의 재질 바탕.
+	//==============================================================================
+	fn get_material_base(&self) -> &MaterialBase;
+
+	//==============================================================================
+	/// 재질이 든 셰이더 반환. (원본 getShader)
+	///
+	/// # 돌려줌
+	/// 이 재질을 그리는 셰이더.
+	//==============================================================================
+	fn get_shader(&self) -> Rc<Shader>;
+
+	//==============================================================================
+	/// 불투명도 반환. (그리기 꼴의 alpha 에 곱한다)
+	///
+	/// # 돌려줌
+	/// 불투명도. (0 ~ 1, 기본 1)
+	//==============================================================================
+	fn get_opacity(&self) -> f64 {
+		1.0
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기의 알파 시험 문턱. (그리기 꼴이 alpha_cutoff 를 주지 않았을 때)
+	///
+	/// # 돌려줌
+	/// 알파 시험 문턱. (0 이면 끔, 기본은 재질 바탕의 값)
+	//==============================================================================
+	fn read_mesh_alpha_cutoff(&self) -> f64 {
+		self.get_material_base().get_alpha_cutoff()
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기가 묶을 텍스처 목록. (셰이더의 내장 샘플러가 아닌 이름은 유니폼 조각이 선언한 것으로 보고 빈 유닛에 묶는다)
+	///
+	/// # 돌려줌
+	/// (유니폼 이름, 텍스처) 의 목록. (기본은 없음)
+	//==============================================================================
+	fn read_mesh_texture_list(&self) -> Vec<(Cow<'static, str>, Option<GlTexture>)> {
+		Vec::new()
+	}
+
+	//==============================================================================
+	/// 메시 꼴 재질 블록의 재질 칸 쓰기. (자리는 meshshaders.rs 의 MeshDrawMaterial, 그리기 꼴이 정하는 칸은 렌더러가 쓴다)
+	///
+	/// # 인자
+	/// - `values`: 재질 블록 값.
+	//==============================================================================
+	fn write_mesh_material_block(&self, values: &mut [f32]) {
+		let _ = values;
+	}
+}
+
 impl MaterialBase {
 	//==============================================================================
 	/// 생성.
@@ -167,7 +270,7 @@ impl MaterialBase {
 	//==============================================================================
 	/// 값이 바뀜. (바뀜 차례 번호를 하나 올린다)
 	//==============================================================================
-	fn mark_changed(&self) {
+	pub(crate) fn mark_changed(&self) {
 		self.version.set(self.version.get().wrapping_add(1));
 	}
 

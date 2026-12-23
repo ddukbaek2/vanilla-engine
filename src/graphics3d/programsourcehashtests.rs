@@ -9,20 +9,26 @@
 //! - 떠내는 것:
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
+//!     셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
-//!     SkinnedModelRenderer, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
+//!     SkinnedModelRenderer(기본과 추가 빛 변형), HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
 //!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::glcontext::GlContext;
+use crate::core::qualitysettings::ShadowFilter;
 use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 use crate::graphics3d::bloomeffect::BloomEffect;
 use crate::graphics3d::GlFramebuffer;
 use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
+use crate::graphics3d::lightenvironment::ToonPointLight;
+use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
+use crate::graphics3d::shader::{Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::shadowmap::ShadowAtlas;
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::toon::toonmaterial::{ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
@@ -249,6 +255,47 @@ fn program_source_hash_matches_table() {
 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
 	});
 	add_sources(table, "toon/material", &ToonRenderer::read_variant_program_sources(Some(&material), None, false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
+	// 셰이더를 든 재질의 메시 꼴. (Lit 은 빈 것, 모두 켠 것, 키워드 하나씩 켠 것과 칸마다, Unlit 은 빈 것과 모두 켠 것)
+	let lit_shader = ShaderLibrary::find("vanilla/litMesh").expect("메시 꼴 Lit 셰이더");
+	let unlit_shader = ShaderLibrary::find("vanilla/unlit").expect("Unlit 셰이더");
+	let mut add_mesh_source = |name: &str, shader: &Shader, material_name_list: Option<&[&str]>, scene_name_list: Option<&[&str]>, request: ShaderProgramRequest| {
+		let material_keyword_mask = material_name_list.map_or(u32::MAX, |name_list| shader.read_material_keyword_mask(name_list).expect("재질 키워드"));
+		let scene_keyword_mask = scene_name_list.map_or(u32::MAX, |name_list| shader.read_scene_keyword_mask(name_list).expect("장면 키워드"));
+		let resolved_request = ShaderProgramRequest { pass: request.pass.or(Some(ShaderPass::Forward)), color_space: request.color_space.or(Some(gamma)), material_keyword_mask: Some(material_keyword_mask), scene_keyword_mask: Some(scene_keyword_mask), ..request };
+		let sources = shader.read_program_sources(&resolved_request).expect("메시 꼴 소스");
+		table.insert(String::from(name), (sources.vertex_shader, sources.fragment_shader));
+	};
+	let empty: Option<&[&str]> = Some(&[]);
+	add_mesh_source("litmesh/none", &lit_shader, empty, empty, ShaderProgramRequest::default());
+	add_mesh_source("litmesh/all", &lit_shader, None, None, ShaderProgramRequest::default());
+	for name in lit_shader.get_material_keyword_list() {
+		add_mesh_source(&format!("litmesh/materialon/{}", name), &lit_shader, Some(&[name.as_str()]), empty, ShaderProgramRequest::default());
+	}
+	for name in lit_shader.get_scene_keyword_list() {
+		let scene_name_list = if name == "localShadow" { vec!["pointLights", name.as_str()] } else { vec![name.as_str()] };
+		add_mesh_source(&format!("litmesh/sceneon/{}", name), &lit_shader, empty, Some(&scene_name_list), ShaderProgramRequest::default());
+	}
+	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
+	add_mesh_source("litmesh/linear", &lit_shader, Some(&["baseTexture", "emissiveTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/ambientocclusion", &lit_shader, empty, empty, ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/morph", &lit_shader, empty, empty, ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/lodfade", &lit_shader, empty, empty, ShaderProgramRequest { is_lod_faded: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/instance", &lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/depth", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/depthalphatest", &lit_shader, Some(&["baseTexture", "opacityTexture"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/depthnormals", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
+	let lit_material = LitMaterial::new_with_options(LitMaterialOptions {
+		name: String::from("hashprobelit"),
+		uniform_chunk: String::from("uniform float probeShift;\n"),
+		surface_chunk: String::from("void applySurface(inout Surface surface) { surface.baseColor *= 0.5 + probeShift; }"),
+		light_chunk: String::from("void applyLight(Surface surface, inout Lighting lighting) { lighting.indirect *= 2.0; }"),
+		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
+		..LitMaterialOptions::default()
+	});
+	add_mesh_source("litmesh/material", &lit_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
+	add_mesh_source("unlit/none", &unlit_shader, empty, empty, ShaderProgramRequest::default());
+	add_mesh_source("unlit/all", &unlit_shader, None, None, ShaderProgramRequest::default());
+	add_mesh_source("unlit/linear", &unlit_shader, Some(&["baseTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	// 화면 바깥선과 효과. (GL 없이 짓는 소스)
 	add_sources(table, "screenoutline/gamma", &ToonScreenOutline::read_program_sources(gamma, false), None);
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
@@ -264,6 +311,18 @@ fn program_source_hash_matches_table() {
 	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
 	run_step(table, "skinnedmodelrenderer", || {
 		SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+	});
+	// 장면 빛에 채움 빛과 점광을 둔 스킨 모형 꼴의 변형. (그림자 거르기 셋, 점광 그림자는 아틀라스를 받을 때)
+	run_step(table, "skinnedmodelrenderer/lights", || {
+		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		renderer.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
+		renderer.get_light_environment_mut().set_point_lights(&[ToonPointLight { position: [0.0, 1.0, 0.0], range: 4.0, casts_shadow: true, ..ToonPointLight::default() }]);
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		renderer.prewarm(&[ShadowFilter::Hard, ShadowFilter::Pcss16]).wait(gl, &mut renderer);
+		let shadow_atlas = ShadowAtlas::new(gl, 256, 64).expect("그림자 아틀라스");
+		renderer.get_light_environment_mut().set_fill_light([0.0, -1.0, 0.0], [0.0; 3]);
+		renderer.get_light_environment_mut().set_shadow_atlas(Some(&shadow_atlas), 1.0);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
 	});
 	run_step(table, "humanskinrenderer", || {
 		HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");

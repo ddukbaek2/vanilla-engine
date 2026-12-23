@@ -41,17 +41,16 @@
 use crate::core::glcontext::GlContext;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
-use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view};
 use crate::graphics3d::shader::{Shader, ShaderPass};
-use crate::graphics3d::toon::toonmaterial::ToonMaterial;
-use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, is_transparent_draw, read_draw_alpha_cutoff, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -211,12 +210,12 @@ fn read_sort_ids(shader: &Shader, item: &DrawItem3D) -> (u64, u64, u64, u64, u64
 		let mut sort_id_table = sort_id_table.borrow_mut();
 		let (next_sort_id, shader_table, material_table, mesh_table, texture_table, block_table) = &mut *sort_id_table;
 		let shader_id = *shader_table.entry(shader.get_id()).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 });
-		let material_id = match item.options.material {
-			Some(material) => *material_table.entry(material.get_id()).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
+		let material_id = match read_draw_material_id(&item.options) {
+			Some(material_id) => *material_table.entry(material_id).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
 			None => 0,
 		};
 		let mesh_id = *mesh_table.entry(item.mesh as *const ToonMesh as usize).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 });
-		let texture_id = match item.options.base_color_texture {
+		let texture_id = match read_draw_base_color_texture(&item.options) {
 			Some(texture) => *texture_table.entry(texture).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
 			None => 0,
 		};
@@ -246,14 +245,14 @@ const MATERIAL_EXTRA_PASS_LIST: [ShaderPass; 1] = [ShaderPass::Outline];
 /// - 불투명한 것과 비치는 것을 가르는 것은 그대로 그리기 꼴이다. (값은 각 목록 안의 차례만 정한다, 불투명한 것은 값, 셰이더, 재질, 모형, 텍스처 차례, 비치는 것은 값 다음에 먼 것부터)
 //==============================================================================
 fn read_item_render_queue(item: &DrawItem3D) -> i32 {
-	let render_queue = item.options.material.map_or(-1, |material| material.get_material_base().get_render_queue());
+	let render_queue = read_draw_material_base(&item.options).map_or(-1, |material_base| material_base.get_render_queue());
 	if render_queue >= 0 {
 		return render_queue;
 	}
 	if item.is_transparent {
 		return RENDER_QUEUE_TRANSPARENT;
 	}
-	if item.options.alpha_cutoff > 0.0 {
+	if read_draw_alpha_cutoff(&item.options) > 0.0 {
 		RENDER_QUEUE_ALPHA_TEST
 	}
 	else {
@@ -262,27 +261,33 @@ fn read_item_render_queue(item: &DrawItem3D) -> i32 {
 }
 
 //==============================================================================
-/// 그리기 하나가 쓰는 셰이더 읽기. (원본 readItemShader, 렌더러가 그 재질을 그리는 Shader)
-/// - 지금은 렌더러가 셰이더를 정한다. (ToonRenderer 는 재질과 상관없이 "vanilla/toon") 재질이 셰이더를 들게 되면 재질의 셰이더가 된다.
+/// 그리기 하나가 쓰는 셰이더 읽기. (원본 readItemShader, 셰이더를 든 재질이면 재질의 것, 아니면 툰 셰이더 "vanilla/toon")
 //==============================================================================
-fn read_item_shader<'r>(renderer: &'r ToonRenderer, _material: Option<&ToonMaterial>) -> &'r Shader {
-	renderer.get_shader()
+fn read_item_shader(options: &ToonDrawOptions) -> Rc<Shader> {
+	match options.mesh_material {
+		Some(mesh_material) => {
+			mesh_material.get_shader()
+		}
+		None => {
+			read_toon_shader()
+		}
+	}
 }
 
 //==============================================================================
 /// 재질의 ShadowCaster 패스로 그림자를 드리우는지. (원본 resolveItems 의 castsShadow)
 /// - 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것. (불투명한지는 부르는 쪽이 본다)
 //==============================================================================
-fn is_shadow_caster(renderer: &ToonRenderer, item: &DrawItem3D) -> bool {
-	item.options.casts_shadow && item.options.material.is_none_or(|material| material.get_material_base().get_casts_shadow()) && read_item_shader(renderer, item.options.material).has_pass(ShaderPass::ShadowCaster)
+fn is_shadow_caster(item: &DrawItem3D) -> bool {
+	item.options.casts_shadow && read_draw_material_base(&item.options).is_none_or(|material_base| material_base.get_casts_shadow()) && read_item_shader(&item.options).has_pass(ShaderPass::ShadowCaster)
 }
 
 //==============================================================================
 /// 재질의 DepthNormals 패스로 선의 판(깊이와 노멀 판)에 그리는지. (원본 resolveItems 의 drawsDepthNormals)
 /// - 불투명하고 후처리 뒤 그리기가 아니며 셰이더가 DepthNormals 패스를 내는 것. (툰이 아닌 셰이더도 그 패스를 내면 그린다)
 //==============================================================================
-fn is_depth_normals_drawn(renderer: &ToonRenderer, item: &DrawItem3D) -> bool {
-	is_depth_normals_drawn_with_shader(read_item_shader(renderer, item.options.material), item)
+fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
+	is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item)
 }
 
 //==============================================================================
@@ -310,11 +315,11 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	let matrix_count = if item.instance_buffer.is_some() { 0 } else { item.instance_list.map_or(1, |instance_list| instance_list.len()) };
 	let joint_count = options.joint_matrices.map_or(0, |joint_matrices| joint_matrices.len());
 	let morph_weights = read_active_morph_weights(item.mesh, options.morph_weights);
-	let alpha_test_texture = if alpha_test_block != 0 { options.base_color_texture } else { None };
+	let alpha_test_texture = if alpha_test_block != 0 { read_draw_base_color_texture(options) } else { None };
 	let tint_count = if alpha_test_block != 0 && item.instance_list.is_some() { matrix_count } else { 0 };
 	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len());
 	let mesh_id = Some(item.mesh.get_mesh_id());
-	let material_id = options.material.map(|material| material.get_id());
+	let material_id = read_draw_material_id(options);
 	let mirrored_value = match options.is_mirrored {
 		None => {
 			-1
@@ -462,7 +467,7 @@ fn read_world_offset_key(world_offset: Option<[f64; 3]>) -> Option<[u64; 3]> {
 /// 그릴 꼴이 비치는지. (alpha 나 틴트의 알파가 1 보다 작거나 섞는 방식이 곧은 알파가 아님)
 //==============================================================================
 fn is_transparent_options(options: &ToonDrawOptions) -> bool {
-	options.alpha < 1.0 || options.tint_color[3] < 1.0 || options.blend_mode != ToonBlendMode::Alpha
+	is_transparent_draw(options)
 }
 
 impl<'a> DrawQueue3D<'a> {
@@ -710,6 +715,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
+		let mut mesh_request_list: Vec<MeshProgramRequest<'a>> = Vec::new();
 		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
@@ -720,9 +726,15 @@ impl<'a> DrawQueue3D<'a> {
 			// 모프 타깃 텍스처가 없으면 가중치와 상관없이 모프 없이 그린다. (read_active_morph_weights)
 			let has_morph_targets = item.mesh.get_morph().is_some();
 			// 알파 시험 그림자 깊이를 쓰는 드리우개. (그림자 그리기가 고르는 것과 같은 조건)
-			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(renderer, item) && options.alpha_cutoff > 0.0;
+			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item) && read_draw_alpha_cutoff(options) > 0.0;
 			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
 			let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
+			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
+			if let Some(mesh_material) = options.mesh_material {
+				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item);
+				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow));
+				continue;
+			}
 			for is_morphed in [false, true] {
 				if is_morphed && !has_morph_targets {
 					continue;
@@ -743,7 +755,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		ToonProgramRequests { is_ambient_occlusion, request_list, has_morph_line_source: self.has_morph_line_source() }
+		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, has_morph_line_source: self.has_morph_line_source() }
 	}
 
 	//==============================================================================
@@ -756,8 +768,7 @@ impl<'a> DrawQueue3D<'a> {
 			return false;
 		}
 		// 선의 판에 그려지는 것은 재질의 DepthNormals 패스를 내는 것이다. (렌더러 없이 부르는 미리 짓기 길이라 그리기 줄을 그리는 ToonRenderer 의 셰이더, 곧 read_item_shader 가 주는 툰 셰이더로 본다)
-		let toon_shader = crate::graphics3d::toon::toonrenderer::read_toon_shader();
-		self.item_list.iter().any(|item| is_depth_normals_drawn_with_shader(&toon_shader, item) && item.mesh.get_morph().is_some())
+		self.item_list.iter().any(|item| is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) && item.mesh.get_morph().is_some())
 	}
 
 	//==============================================================================
@@ -874,7 +885,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 구운 판을 짓지 못하면(GL 오류) 그 프레임은 전부를 판에 바로 그린다. (원본은 짓기가 늘 된다)
 	//==============================================================================
 	fn draw_shadow_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_cache: &RefCell<ShadowCache>, light_key: Vec<f32>, begin_pass: &dyn Fn(&mut ToonRenderer), draw_casters: &dyn Fn(&mut ToonRenderer, &[usize])) {
-		let caster_index_list: Vec<usize> = self.read_opaque_index_list(gl, renderer).iter().copied().filter(|&item_index| is_shadow_caster(renderer, &self.item_list[item_index])).collect();
+		let caster_index_list: Vec<usize> = self.read_opaque_index_list(gl, renderer).iter().copied().filter(|&item_index| is_shadow_caster(&self.item_list[item_index])).collect();
 		let draw_pass = |renderer: &mut ToonRenderer, render_target: ShadowRenderTarget, index_list: &[usize]| {
 			shadow_cache.borrow_mut().render_target = render_target;
 			begin_pass(renderer);
@@ -931,7 +942,7 @@ impl<'a> DrawQueue3D<'a> {
 			let mut is_static_caster_list = vec![false; self.item_list.len()];
 			let mut caster_position = 0;
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if item.is_transparent || item.options.is_drawn_after_post_process || !is_shadow_caster(renderer, item) {
+				if item.is_transparent || item.options.is_drawn_after_post_process || !is_shadow_caster(item) {
 					continue;
 				}
 				if caster_position >= record_list.len() {
@@ -939,8 +950,8 @@ impl<'a> DrawQueue3D<'a> {
 				}
 				let record = &mut record_list[caster_position];
 				caster_position += 1;
-				let is_vertex_animated = item.options.material.is_some_and(|material| !material.get_vertex_chunk().is_empty());
-				let alpha_test_block = if item.options.alpha_cutoff > 0.0 { renderer.read_material_block(gl, &item.options) } else { 0 };
+				let is_vertex_animated = read_draw_material_base(&item.options).is_some_and(|material_base| !material_base.get_vertex_chunk().is_empty());
+				let alpha_test_block = if read_draw_alpha_cutoff(&item.options) > 0.0 { renderer.read_material_block(gl, &item.options) } else { 0 };
 				if write_caster_record(record, item, alpha_test_block) || is_vertex_animated {
 					is_cache_stale = is_cache_stale || record.is_static;
 					record.is_static = false;
@@ -1336,7 +1347,7 @@ impl<'a> DrawQueue3D<'a> {
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
 			let mut line_batch = LineBatch::default();
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if !is_depth_normals_drawn(renderer, item) {
+				if !is_depth_normals_drawn(item) {
 					continue;
 				}
 				let line_id = item.options.line_id.unwrap_or(item_index as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
@@ -1465,7 +1476,7 @@ impl<'a> DrawQueue3D<'a> {
 					}
 				});
 			}
-			let mut key_list: Vec<(i32, (u64, u64, u64, u64, u64), usize)> = self.item_list.iter().enumerate().filter(|(_, item)| !item.is_transparent && !item.options.is_drawn_after_post_process).map(|(item_index, item)| (read_item_render_queue(item), read_sort_ids(read_item_shader(renderer, item.options.material), item), item_index)).collect();
+			let mut key_list: Vec<(i32, (u64, u64, u64, u64, u64), usize)> = self.item_list.iter().enumerate().filter(|(_, item)| !item.is_transparent && !item.options.is_drawn_after_post_process).map(|(item_index, item)| (read_item_render_queue(item), read_sort_ids(&read_item_shader(&item.options), item), item_index)).collect();
 			key_list.sort_unstable();
 			*self.opaque_index_list.borrow_mut() = Some(key_list.into_iter().map(|(_, _, item_index)| item_index).collect());
 		}
@@ -1506,7 +1517,7 @@ impl<'a> DrawQueue3D<'a> {
 				else {
 					renderer.draw_mesh_batch(gl, item.mesh, &batch_matrices[start..], item.options, DRAW_PART_BODY, slot_index);
 				}
-				if DrawQueue3D::has_extra_pass(renderer, item) {
+				if DrawQueue3D::has_extra_pass(item) {
 					extra_pass_batches.push((first_item_index, start, count, slot_index));
 				}
 				if count > 1 {
@@ -1520,7 +1531,7 @@ impl<'a> DrawQueue3D<'a> {
 		for pass in MATERIAL_EXTRA_PASS_LIST {
 			for &(first_item_index, start, count, slot_index) in extra_pass_batches.iter() {
 				let item = &self.item_list[first_item_index];
-				if DrawQueue3D::is_extra_pass_drawn(renderer, item, pass) {
+				if DrawQueue3D::is_extra_pass_drawn(item, pass) {
 					DrawQueue3D::draw_extra_pass(gl, renderer, pass, item, &batch_matrices[start..start + count], slot_index);
 				}
 			}
@@ -1593,16 +1604,16 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 재질 추가 패스가 하나라도 있는지. (원본 hasExtraPass, 불투명한 몸 묶음을 재질 추가 패스 자리에 담을지)
 	//==============================================================================
-	fn has_extra_pass(renderer: &ToonRenderer, item: &DrawItem3D) -> bool {
-		MATERIAL_EXTRA_PASS_LIST.iter().any(|&pass| DrawQueue3D::is_extra_pass_drawn(renderer, item, pass))
+	fn has_extra_pass(item: &DrawItem3D) -> bool {
+		MATERIAL_EXTRA_PASS_LIST.iter().any(|&pass| DrawQueue3D::is_extra_pass_drawn(item, pass))
 	}
 
 	//==============================================================================
 	/// 재질 추가 패스 하나를 그릴지. (원본 isExtraPassDrawn, 재질의 셰이더가 그 패스를 내고 그리기가 그 패스를 쓸 때)
 	/// - Outline: 툰 바깥선 껍데기. 꼴의 has_outline 이 true 이고 모형에 바깥선 껍데기가 있을 때.
 	//==============================================================================
-	fn is_extra_pass_drawn(renderer: &ToonRenderer, item: &DrawItem3D, pass: ShaderPass) -> bool {
-		if !read_item_shader(renderer, item.options.material).has_pass(pass) {
+	fn is_extra_pass_drawn(item: &DrawItem3D, pass: ShaderPass) -> bool {
+		if !read_item_shader(&item.options).has_pass(pass) {
 			return false;
 		}
 		match pass {
@@ -1712,6 +1723,7 @@ impl<'a> DrawQueue3D<'a> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 
 	//==============================================================================
 	/// 비치는 꼴 가리기. (기본 꼴은 불투명, alpha 나 틴트의 알파가 1 보다 작거나 섞는 방식이 곧은 알파가 아니면 비침)

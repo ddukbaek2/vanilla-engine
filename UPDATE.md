@@ -22,6 +22,9 @@
 - GPU 메모리 셈이 압축 텍스처를 블록 수로 센다.
 - 3D 강체 물리(초안, vanilla::experimental): PhysicsWorld3D 에 정적, 운동학, 동적 몸과 공, 캡슐, 상자, 볼록 다면체(ConvexHull3D::make_hull 이 점에서 껍질을 짓는다), 삼각형 메시, 높이판을 넣고 돌린다. 합친 몸, 마찰, 반발, 충돌 거르기, 센서, 축 잠금, 섬째 잠자기, 빠른 몸의 연속 충돌, 닿음과 세게 부딪힘과 센서 사건, 광선과 모양 쓸기와 겹침과 가장 가까운 점 질의가 든다. 이음매는 거리, 공, 경첩, 미닫이, 고정, 바퀴 여섯이고 모터, 용수철, 한도를 고른다. CharacterController3D 는 정한 이동으로 걷는 캡슐이라 벽을 따라 미끄러지고, 계단을 오르내리고, 비탈 한도를 지키고, 땅과 움직이는 발판에 붙는다. PhysicsDebugDraw3D 는 모양과 이음매와 접점을 선분 목록으로 준다. 외부 의존 없이 직접 짠 셈이고 원본과 결과가 비트까지 같다. (원본과 같음)
 - AABB3D, DynamicTree3D(초안, vanilla::experimental): 3D 상자와, 겹친 상자와 광선과 쓸어 가는 상자로 빠르게 찾는 동적 나무. 3D 물리의 넓은 단계이고 게임의 찾기에도 따로 쓴다. (원본과 같음)
+- LitMaterial 과 UnlitMaterial: 메탈릭 러프니스 PBR 재질과 빛을 받지 않는 재질을 메시에 바로 쓴다. ToonRenderer 의 draw_mesh, draw_mesh_instanced, draw_mesh_instance_buffer 와 DrawQueue3D 의 그리기 꼴 mesh_material 에 주면 되고, 툰과 한 장면에서 같은 해, 반구, 채움 빛, 점광과 스포트라이트를 받고 서로 그림자를 드리운다. LitMaterial::new_with_options(LitMaterialOptions { base_color_factor, metallic_factor, roughness_factor, .. })처럼 값으로 짓는다. 셰이더 조각(uniform_chunk, surface_chunk, light_chunk, vertex_chunk), 섞는 방식, 면 버리기, 깊이, 알파 시험, 인스턴싱, 뼈대, 모프, LOD 페이드, 미리 짓기(prewarm_draw_queue, prepare_mesh_material)를 받는다. 쓰지 않는 텍스처와 빛은 셰이더에 들어가지 않는다. 자기 셰이딩 모형의 재질은 MeshMaterial 트레이트로 짓는다. (원본과 같음, 원본은 그리기 꼴 material 하나로 받는다)
+- 스킨 모형의 PBR 이 장면 빛을 받는다. SkinnedModelRenderer::get_light_environment_mut 의 LightEnvironment 로 해와 바탕빛의 색을 바꾸고 채움 빛, 점광, 스포트라이트와 그 그림자(set_shadow_atlas)를 더한다. 처음 값은 지금까지의 빛이라 화면은 전과 같다. (원본과 같음)
+- LightEnvironment 에 거리 안개를 둔다. set_fog(색, 시작, 끝), clear_fog, get_fog. 메시에 쓴 LitMaterial 과 UnlitMaterial 이 받는다(재질 바탕의 set_receives_fog(false) 로 뺀다). 툰은 받지 않는다. (원본과 같음)
 
 ## 고친 것
 
@@ -35,6 +38,8 @@
 
 ## 옮기는 법
 
+- PBR 재질의 이름이 Material 에서 LitMaterial 로 바뀌었다. 0.4.4 에서 Material 은 LitMaterial 과 같은 타입이라 옛 코드가 그대로 돈다(Material::new(셰이더 프로그램), create_from_description, set_texture, create_instance, vanilla::graphics3d::material 모듈 길). 다음 판부터 Material 은 모든 재질의 바탕(지금의 MaterialBase) 이름이 되니, PBR 재질을 짓는 코드는 LitMaterial 로 바꿔 둔다. (원본과 같음)
+- ToonDrawOptions 에 칸 mesh_material 이 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default() 를 붙인다.
 - vanilla::experimental::savegame(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)은 0.4.3 한 판 동안 둔 다시 내보내기를 뺐다. vanilla::SaveGameManager 처럼 엔진 뿌리에서 바로 쓴다.
 
 # 0.4.3 (2026-12-23)

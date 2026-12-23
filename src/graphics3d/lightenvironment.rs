@@ -150,6 +150,30 @@ pub struct LightEnvironment {
 	shadow_atlas_strength: f64,
 	/// 받는 그림자를 바꿀 때마다 오르는 번호.
 	shadow_version: u64,
+	/// 거리 안개. (없으면 None)
+	fog: Option<LightFog>,
+}
+
+//==============================================================================
+/// 거리 안개. (LightEnvironment::set_fog)
+///
+/// # 예제
+/// ```rust
+/// use vanilla::{LightEnvironment, LightFog};
+///
+/// let mut light_environment = LightEnvironment::new();
+/// light_environment.set_fog([0.62, 0.72, 0.86], 25.0, 80.0);
+/// assert_eq!(light_environment.get_fog(), Some(LightFog { color: [0.62, 0.72, 0.86], start_distance: 25.0, end_distance: 80.0 }));
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightFog {
+	/// 안개 색. (선형)
+	pub color: [f64; 3],
+	/// 안개가 시작하는 거리.
+	pub start_distance: f64,
+	/// 안개에 다 묻히는 거리.
+	pub end_distance: f64,
 }
 
 //==============================================================================
@@ -217,6 +241,7 @@ impl Clone for LightEnvironment {
 			shadow_atlas: self.shadow_atlas.clone(),
 			shadow_atlas_strength: self.shadow_atlas_strength,
 			shadow_version: self.shadow_version,
+			fog: self.fog,
 		}
 	}
 }
@@ -247,6 +272,7 @@ impl LightEnvironment {
 			shadow_atlas: None,
 			shadow_atlas_strength: 1.0,
 			shadow_version: 0,
+			fog: None,
 		}
 	}
 
@@ -544,6 +570,50 @@ impl LightEnvironment {
 	//==============================================================================
 	pub fn get_point_light_count(&self) -> usize {
 		self.point_light_list.len().min(self.point_light_limit.get())
+	}
+
+	//==============================================================================
+	/// 거리 안개 설정. (카메라에서 start_distance 부터 end_distance 까지 부드럽게 안개 색으로, 원근 카메라에서만)
+	/// - 안개를 받는 LitMaterial, UnlitMaterial 이 받는다. ToonMaterial 과 재질 없는 툰 그리기는 받지 않는다. SkinnedModelRenderer 는 자기 안개(set_fog_color, set_fog_range)를 쓴다.
+	///
+	/// # 인자
+	/// - `color`: 안개 색. (선형)
+	/// - `start_distance`: 안개가 시작하는 거리.
+	/// - `end_distance`: 안개에 다 묻히는 거리.
+	///
+	/// # 예제
+	/// 먼 소품이 하늘색에 묻히게
+	/// ```rust
+	/// use vanilla::LightEnvironment;
+	///
+	/// let mut light_environment = LightEnvironment::new();
+	/// light_environment.set_fog([0.62, 0.72, 0.86], 25.0, 80.0);
+	/// assert_eq!(light_environment.get_fog().unwrap().end_distance, 80.0);
+	/// light_environment.clear_fog();
+	/// assert!(light_environment.get_fog().is_none());
+	/// ```
+	//==============================================================================
+	pub fn set_fog(&mut self, color: [f64; 3], start_distance: f64, end_distance: f64) {
+		self.fog = Some(LightFog { color, start_distance, end_distance });
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 거리 안개 끄기.
+	//==============================================================================
+	pub fn clear_fog(&mut self) {
+		self.fog = None;
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 거리 안개 반환.
+	///
+	/// # 돌려줌
+	/// 안개 색과 거리. (없으면 None)
+	//==============================================================================
+	pub fn get_fog(&self) -> Option<LightFog> {
+		self.fog
 	}
 
 	//==============================================================================

@@ -1,0 +1,479 @@
+//==============================================================================
+//! 메시 꼴 셰이딩 모형의 셰이더. (원본 graphics3d/meshshaders.js 와 같은 글, LitMaterial 의 "vanilla/litMesh", UnlitMaterial 의 "vanilla/unlit")
+//! - 정점 셰이더는 툰 몸과 같은 글이다. (꼭짓점 꼴, 인스턴싱, 뼈대, 모프, 재질 정점 조각, 해 그림자 자리) 그래서 같은 모형을 어느 재질로 그려도 자리와 깊이가 같다.
+//! - 조각 셰이더는 공통 머리(프레임 블록, 재질 블록 MeshDrawMaterial, 색 공간, 표면 읽기, 안개)에 모형의 셈을 잇는다. Lit 은 litshader.rs 의 PBR 셈과 추가 빛, 툰과 같은 그림자 받기를 쓴다.
+//! - 갈래는 켠 키워드의 정의만 넣는다. (쓰지 않는 텍스처와 빛은 프로그램에 없다, 유니티 shader_feature 와 multi_compile 꼴)
+//!   장면 키워드: shadow(해 그림자), softShadow 와 shadowCompare(거르기, 툰과 같은 뜻), pointLights, localShadow(점광 그림자, pointLights 와 같이), fillLight, fog.
+//! - 간접광은 Indirect 하나로 받는다. 지금은 반구(IndirectMode::Hemisphere)만 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
+//! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
+//!   surface_chunk 는 void applySurface(inout Surface surface)(틴트와 빛 전, baseColor 는 선형), light_chunk 는 void applyLight(Surface surface, inout Lighting lighting)(Lit 만, 빛을 모은 뒤 합치기 전)를 정의한다.
+//!   Surface { vec3 baseColor, float alpha, vec3 emission, vec3 normal, vec3 geometryNormal, vec3 localPosition, vec3 worldPosition, vec3 viewDirection, vec2 uv, vec2 uv1, float metallic, float roughness, float occlusion, vec3 specularTint }
+//!   Lighting { vec3 direct (해와 추가 빛, 바탕색까지 곱한 것), vec3 indirect (간접광), float shadow (해 그림자 0 ~ 1) }
+//==============================================================================
+use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
+use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
+use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
+use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
+use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
+use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
+use std::rc::Rc;
+
+//==============================================================================
+// 전역 상수 목록.
+//==============================================================================
+/// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
+const LIT_MATERIAL_KEYWORD_LIST: [&str; 9] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest"];
+const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
+const LIT_SCENE_KEYWORD_LIST: [&str; 7] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog"];
+const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
+/// 키워드 → 정의 이름.
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 16] = [
+	("baseTexture", "MESH_BASE_TEXTURE"),
+	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
+	("normalMap", "MESH_NORMAL_MAP"),
+	("occlusionTexture", "MESH_OCCLUSION_TEXTURE"),
+	("emissiveTexture", "MESH_EMISSIVE_TEXTURE"),
+	("glossinessTexture", "MESH_GLOSSINESS_TEXTURE"),
+	("specularTexture", "MESH_SPECULAR_TEXTURE"),
+	("opacityTexture", "MESH_OPACITY_TEXTURE"),
+	("alphaTest", "MESH_ALPHA_TEST"),
+	("shadow", "MESH_SHADOW"),
+	("softShadow", "MESH_SOFT_SHADOW"),
+	("shadowCompare", "MESH_SHADOW_COMPARE"),
+	("pointLights", "LIT_POINT_LIGHTS"),
+	("localShadow", "LIT_LOCAL_SHADOW"),
+	("fillLight", "LIT_FILL_LIGHT"),
+	("fog", "MESH_FOG"),
+];
+
+/// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
+const LIT_SAMPLER_LIST: [ShaderSampler; 10] = [
+	ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None },
+	ShaderSampler { name: "metallicRoughnessTexture", keyword: "metallicRoughnessTexture", requires: None },
+	ShaderSampler { name: "normalMapTexture", keyword: "normalMap", requires: None },
+	ShaderSampler { name: "occlusionTexture", keyword: "occlusionTexture", requires: None },
+	ShaderSampler { name: "emissiveTexture", keyword: "emissiveTexture", requires: None },
+	ShaderSampler { name: "glossinessTexture", keyword: "glossinessTexture", requires: None },
+	ShaderSampler { name: "specularTexture", keyword: "specularTexture", requires: None },
+	ShaderSampler { name: "opacityTexture", keyword: "opacityTexture", requires: None },
+	ShaderSampler { name: "shadowTexture", keyword: "shadow", requires: None },
+	ShaderSampler { name: "localShadowTexture", keyword: "localShadow", requires: Some("pointLights") },
+];
+const UNLIT_SAMPLER_LIST: [ShaderSampler; 1] = [ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None }];
+
+/// 재질 블록. (원본 MATERIAL_BLOCK_CHUNK, 바인딩 MATERIAL_BLOCK_BINDING, 툰 재질 블록과 같은 버퍼 꼴이라 그리기 꼴이 정하는 칸(틴트, 빛남, UV 옮김, 틴트 섞기, 알파, 색 배, 소프트 엣지, 알파 시험, 미리 곱한 출력)은 같은 자리다)
+/// - baseColorFactor.w 는 노멀 맵의 xy 배, emissiveFactor.w 는 두 채널 노멀 맵인지, surfaceFactors 는 금속, 거칠기, 바탕색 텍스처를 풀지, 빛남 텍스처를 풀지다.
+macro_rules! mesh_material_block_chunk {
+	() => {
+		"layout(std140) uniform MeshDrawMaterial {
+	vec4 tintColor;
+	vec4 emissiveColor;
+	vec4 uvTransform;
+	vec4 baseColorFactor;
+	vec4 emissiveFactor;
+	vec4 surfaceFactors;
+	vec3 reservedFactors;
+	float tintAmount;
+	vec3 reservedSettings;
+	float alpha;
+	vec4 reservedColor;
+	vec2 reservedScale;
+	float colorScale;
+	float softEdge;
+	float alphaCutoff;
+	float premultipliedOutput;
+	float reservedShadow;
+	float reservedOffset;
+};
+"
+	};
+}
+/// 재질 텍스처의 선언. (켠 키워드의 것만, 원본 MATERIAL_TEXTURE_CHUNK)
+macro_rules! mesh_material_texture_chunk {
+	() => {
+		"#ifdef MESH_BASE_TEXTURE
+uniform sampler2D baseColorTexture;
+#endif
+#ifdef MESH_METALLIC_ROUGHNESS_TEXTURE
+uniform sampler2D metallicRoughnessTexture;
+#endif
+#ifdef MESH_NORMAL_MAP
+uniform sampler2D normalMapTexture;
+#endif
+#ifdef MESH_OCCLUSION_TEXTURE
+uniform sampler2D occlusionTexture;
+#endif
+#ifdef MESH_EMISSIVE_TEXTURE
+uniform sampler2D emissiveTexture;
+#endif
+#ifdef MESH_GLOSSINESS_TEXTURE
+uniform sampler2D glossinessTexture;
+#endif
+#ifdef MESH_SPECULAR_TEXTURE
+uniform sampler2D specularTexture;
+#endif
+#ifdef MESH_OPACITY_TEXTURE
+uniform sampler2D opacityTexture;
+#endif
+"
+	};
+}
+
+const MATERIAL_BLOCK_CHUNK: &str = mesh_material_block_chunk!();
+const MATERIAL_TEXTURE_CHUNK: &str = mesh_material_texture_chunk!();
+
+/// 몸 조각 셰이더의 유니폼과 넘겨받는 값. (프레임 블록 뒤에 둔다)
+const FRAGMENT_INPUT_CHUNK: &str = "in vec3 worldPosition;
+in vec3 localPosition;
+in vec3 worldNormal;
+in vec3 surfaceColor;
+in vec2 surfaceUv;
+in vec2 surfaceUv1;
+in vec4 surfaceTint;
+in vec4 surfaceEmissive;
+in vec4 lightSpacePosition;
+#ifdef MESH_FOG
+uniform vec3 fogColor;
+uniform vec2 fogRange;
+#endif
+out vec4 fragmentColor;
+const float RECIPROCAL_PI = 0.3183098862;
+";
+
+/// 표면 읽기. (꼭짓점 색 x 인스턴스 틴트 x 재질 바탕색 x 텍스처, 모두 선형, 빛남은 재질과 그리기와 인스턴스 것을 더한다)
+/// - 색 텍스처는 선형 색 공간이면 GPU 가 풀어 준 값이고, 감마 색 공간이면 여기서 푼다. (재질이 이미 풀린 텍스처를 쥐었으면 그대로)
+/// - 뒷면(gl_FrontFacing 이 거짓)은 노멀을 뒤집는다. (면 버리기를 끈 재질의 뒷면도 제 빛을 받는다)
+const SURFACE_CHUNK: &str = "vec3 readColorTexel(vec3 color, float isEncoded) {
+#ifdef VANILLA_COLOR_SPACE_LINEAR
+	return color;
+#else
+	return isEncoded > 0.5 ? toLinear(color) : color;
+#endif
+}
+Surface readSurface() {
+	Surface surface;
+	vec2 uv = surfaceUv * uvTransform.zw + uvTransform.xy;
+	surface.baseColor = toLinear(surfaceColor) * toLinear(surfaceTint.rgb) * baseColorFactor.rgb;
+	surface.alpha = alpha * tintColor.a * surfaceTint.a;
+#ifdef MESH_BASE_TEXTURE
+	vec4 baseColorTexel = texture(baseColorTexture, uv);
+	surface.baseColor *= readColorTexel(baseColorTexel.rgb, surfaceFactors.z);
+	surface.alpha *= baseColorTexel.a;
+#endif
+#ifdef MESH_OPACITY_TEXTURE
+	surface.alpha *= texture(opacityTexture, uv).r;
+#endif
+	surface.emission = emissiveFactor.rgb;
+#ifdef MESH_EMISSIVE_TEXTURE
+	surface.emission *= readColorTexel(texture(emissiveTexture, uv).rgb, surfaceFactors.w);
+#endif
+	surface.emission += toLinear(emissiveColor.rgb) * emissiveColor.a + toLinear(surfaceEmissive.rgb) * surfaceEmissive.a;
+	surface.localPosition = localPosition;
+	surface.worldPosition = worldPosition;
+	surface.viewDirection = readViewDirection();
+	surface.uv = surfaceUv;
+	surface.uv1 = surfaceUv1;
+	surface.geometryNormal = normalize(gl_FrontFacing ? worldNormal : -worldNormal);
+	surface.normal = surface.geometryNormal;
+	surface.metallic = surfaceFactors.x;
+	surface.roughness = surfaceFactors.y;
+	surface.occlusion = 1.0;
+	surface.specularTint = vec3(1.0);
+#ifdef MESH_GLOSSINESS_TEXTURE
+	surface.roughness *= 1.0 - texture(glossinessTexture, uv).r;
+#endif
+#ifdef MESH_METALLIC_ROUGHNESS_TEXTURE
+	vec4 metallicRoughnessTexel = texture(metallicRoughnessTexture, uv);
+	surface.roughness *= metallicRoughnessTexel.g;
+	surface.metallic *= metallicRoughnessTexel.b;
+#endif
+	surface.roughness = clamp(surface.roughness, 0.045, 1.0);
+#ifdef MESH_OCCLUSION_TEXTURE
+	surface.occlusion = texture(occlusionTexture, uv).r;
+#endif
+#ifdef MESH_SPECULAR_TEXTURE
+	surface.specularTint = texture(specularTexture, uv).rgb;
+#endif
+#ifdef MESH_NORMAL_MAP
+	vec3 tangentNormal = texture(normalMapTexture, uv).xyz * 2.0 - 1.0;
+	// 두 채널(BC5) 노멀 맵이면 xy 에서 z 를 되살린다.
+	if (emissiveFactor.w > 0.5) {
+		tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+	}
+	surface.normal = applyTangentNormal(surface.geometryNormal, vec3(tangentNormal.xy * baseColorFactor.w, tangentNormal.z), worldPosition, uv);
+#endif
+	return surface;
+}
+";
+
+/// Lit 의 유니폼. (해, 바탕빛, 빛 꼴, 모서리 어둠과 해 그림자 샘플러)
+const LIT_UNIFORM_CHUNK: &str = concat!("uniform vec3 sunDirection;
+uniform vec3 sunColor;
+uniform vec3 skyColor;
+uniform vec3 groundColor;
+uniform float energyNormalized;
+#ifdef TOON_AMBIENT_OCCLUSION
+uniform sampler2D ambientOcclusionTexture;
+#endif
+#ifdef MESH_SHADOW
+#ifdef MESH_SHADOW_COMPARE
+uniform sampler2DShadow shadowTexture;
+#else
+#define TOON_NO_SHADOW_COMPARE
+uniform highp sampler2D shadowTexture;
+", shadow_pcss_glsl!(), "#endif
+#ifdef MESH_SOFT_SHADOW
+#define TOON_USES_SOFT_SHADOW true
+#else
+#define TOON_USES_SOFT_SHADOW false
+#endif
+#endif
+");
+
+/// Lit 의 빛. (장면 빛의 단위는 툰과 같다: 빛 꼴이 ÷π(energyNormalized)가 아니면 색에 π 를 곱해 확산이 바탕색 x 색 x N.L 이 되게 한다)
+/// - 해 그림자와 모서리 어둠은 툰 몸과 같은 글과 같은 뜻이다. 모서리 어둠은 간접광에, 그 직접 빛 몫은 직접 빛에 곱한다.
+const LIT_LIGHTING_CHUNK: &str = "Indirect readIndirect(Surface surface, float visibility) {
+	Indirect indirect;
+	indirect.diffuse = mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5);
+	indirect.specular = vec3(0.0);
+	indirect.visibility = visibility;
+	return indirect;
+}
+Lighting readLighting(Surface surface) {
+	Lighting lighting;
+	bool isEnergyNormalized = energyNormalized > 0.5;
+	float lightColorScale = isEnergyNormalized ? 1.0 : LIT_PI;
+	float ambientOcclusion = readAmbientOcclusion();
+	float directOcclusion = 1.0 - ambientOcclusionDirectLightingStrength * (1.0 - ambientOcclusion);
+	Light sun;
+	sun.direction = -normalize(sunDirection);
+	sun.color = sunColor * lightColorScale;
+	sun.shadow = 1.0;
+#ifdef MESH_SHADOW
+	sun.shadow = readShadow();
+#endif
+	lighting.shadow = sun.shadow;
+	lighting.direct = evaluateDirect(surface, sun);
+#if defined(LIT_FILL_LIGHT) || defined(LIT_POINT_LIGHTS)
+	lighting.direct += readAdditionalLighting(surface, lightColorScale);
+#endif
+	lighting.direct *= directOcclusion;
+	lighting.indirect = evaluateIndirect(surface, readIndirect(surface, ambientOcclusion)) * (isEnergyNormalized ? RECIPROCAL_PI : 1.0);
+	return lighting;
+}
+";
+
+/// 재질에 조각이 없을 때의 빈 함수.
+const DEFAULT_SURFACE_CHUNK: &str = "void applySurface(inout Surface surface) {
+}
+";
+
+const DEFAULT_LIGHT_CHUNK: &str = "void applyLight(Surface surface, inout Lighting lighting) {
+}
+";
+
+/// 몸의 main. (표면 → 표면 조각 → 알파 시험 → 틴트 → 모형의 색 → 안개 → 내보내기)
+const FRAGMENT_MAIN_HEAD_CHUNK: &str = "#ifdef MESH_FOG
+vec3 applyFog(vec3 color, vec3 position) {
+	if (cameraPosition.w < 0.5) {
+		return color;
+	}
+	return mix(color, fogColor, smoothstep(fogRange.x, fogRange.y, distance(cameraPosition.xyz, position)));
+}
+#endif
+void main() {
+	Surface surface = readSurface();
+	applySurface(surface);
+#ifdef MESH_ALPHA_TEST
+	if (surface.alpha < alphaCutoff) {
+		discard;
+	}
+#endif
+	vec3 tintLinear = toLinear(tintColor.rgb);
+	surface.baseColor = tintAmount < 0.0 ? surface.baseColor * tintLinear : mix(surface.baseColor, tintLinear, tintAmount);
+";
+
+const LIT_MAIN_CHUNK: &str = "	Lighting lighting = readLighting(surface);
+	applyLight(surface, lighting);
+	vec3 color = lighting.direct + lighting.indirect + surface.emission;
+";
+
+const UNLIT_MAIN_CHUNK: &str = "	vec3 color = surface.baseColor + surface.emission;
+";
+
+const FRAGMENT_MAIN_TAIL_CHUNK: &str = "#ifdef MESH_FOG
+	color = applyFog(color, surface.worldPosition);
+#endif
+	float opacity = surface.alpha;
+	if (softEdge > 0.0) {
+		opacity *= pow(abs(dot(surface.normal, surface.viewDirection)), softEdge);
+	}
+	vec3 outputColor = toOutput(color * colorScale);
+	if (premultipliedOutput > 0.5) {
+		outputColor *= opacity;
+	}
+	fragmentColor = vec4(outputColor, opacity);
+}
+";
+
+/// 알파 시험 그림자 깊이. (몸과 같은 불투명도를 alphaCutoff 로 버린다, 재질 표면 조각이 바꾼 알파는 들지 않는다)
+const DEPTH_ALPHA_TEST_VERTEX_BODY: &str = "out vec2 surfaceUv;
+out float surfaceTintAlpha;
+void main() {
+	ToonVertex vertex = readVertex();
+	applyVertex(vertex);
+	surfaceUv = vertex.uv;
+	surfaceTintAlpha = vertex.tint.a;
+	gl_Position = viewProjectionMatrix * vertex.modelMatrix * readSkinMatrix() * vec4(vertex.localPosition, 1.0);
+}
+";
+
+const DEPTH_ALPHA_TEST_FRAGMENT_CHUNK: &str = concat!("precision highp float;
+in vec2 surfaceUv;
+in float surfaceTintAlpha;
+", mesh_material_block_chunk!(), mesh_material_texture_chunk!(), "void main() {
+	vec2 uv = surfaceUv * uvTransform.zw + uvTransform.xy;
+	float opacity = alpha * tintColor.a * surfaceTintAlpha;
+#ifdef MESH_BASE_TEXTURE
+	opacity *= texture(baseColorTexture, uv).a;
+#endif
+#ifdef MESH_OPACITY_TEXTURE
+	opacity *= texture(opacityTexture, uv).r;
+#endif
+	if (opacity < alphaCutoff) {
+		discard;
+	}
+}
+");
+
+//==============================================================================
+/// 메시 꼴 셰이더의 패스 하나 소스 짓기. (원본 composeMeshShaderSources, Shader::read_program_sources 가 푼 요청)
+/// - 깊이와 노멀 판은 재질과 상관없는 선의 판 프로그램이라 툰 셰이더의 것을 그대로 준다.
+//==============================================================================
+fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, is_lit: bool) -> Option<ShaderPassSources> {
+	let pass = request.pass?;
+	if pass == ShaderPass::DepthNormals {
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed));
+	}
+	if pass != ShaderPass::Forward && pass != ShaderPass::ShadowCaster {
+		return None;
+	}
+	let color_space = request.color_space.unwrap_or_else(read_engine_color_space);
+	let pick = |chunk: Option<&str>, fallback: &'static str| -> String {
+		match chunk {
+			Some(chunk) if !chunk.is_empty() => {
+				String::from(chunk)
+			}
+			_ => {
+				String::from(fallback)
+			}
+		}
+	};
+	let material = request.material;
+	let vertex_chunk = pick(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
+	let instance_chunk = request.instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
+	let vertex_struct_chunk = if request.is_morphed { format!("{}{}", TOON_MORPH_GLSL, MORPH_VERTEX_STRUCT_CHUNK) } else { String::from(VERTEX_STRUCT_CHUNK) };
+	let vertex_head = format!("{}{}{}{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, vertex_struct_chunk, vertex_chunk);
+	let mut attribute_locations: Vec<(String, u32)> = ATTRIBUTE_LOCATIONS_3D.iter().map(|(name, location)| (String::from(*name), *location)).collect();
+	if let Some(instance_layout) = request.instance_layout {
+		for attribute in instance_layout.get_attributes() {
+			if let Some(location) = attribute.location {
+				attribute_locations.push((attribute.name.clone(), location));
+			}
+		}
+	}
+	let read_fragment = |fragment_shader: &str| -> String {
+		if request.is_lod_faded {
+			add_color_space_define(&insert_lod_fade_dither(fragment_shader), color_space)
+		}
+		else {
+			add_color_space_define(fragment_shader, color_space)
+		}
+	};
+	let disabled_keyword_list = shader.read_disabled_keyword_list(request.material_keyword_mask.unwrap_or(u32::MAX), request.scene_keyword_mask.unwrap_or(u32::MAX));
+	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| !disabled_keyword_list.contains(&name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
+	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
+	if pass == ShaderPass::ShadowCaster {
+		if !request.is_alpha_tested {
+			return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_VERTEX_BODY), color_space), fragment_shader: read_fragment(DEPTH_FRAGMENT_SHADER), attribute_locations });
+		}
+		let depth_define_list: Vec<&str> = define_list.iter().copied().filter(|define_name| *define_name == "MESH_BASE_TEXTURE" || *define_name == "MESH_OPACITY_TEXTURE").collect();
+		let fragment_shader = format!("#version 300 es\n{}{}", write_defines(&depth_define_list), DEPTH_ALPHA_TEST_FRAGMENT_CHUNK);
+		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_ALPHA_TEST_VERTEX_BODY), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations });
+	}
+	let uniform_chunk = material.map(|material| material.get_uniform_chunk()).unwrap_or("");
+	let surface_chunk = pick(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
+	let mut fragment_shader = String::from("#version 300 es\n");
+	if request.is_ambient_occlusion && is_lit {
+		fragment_shader.push_str("#define TOON_AMBIENT_OCCLUSION\n");
+	}
+	fragment_shader.push_str(&write_defines(&define_list));
+	fragment_shader.push_str("precision highp float;\nprecision highp sampler2DShadow;\n");
+	for chunk in [FRAME_BLOCK_CHUNK, FRAGMENT_INPUT_CHUNK, MATERIAL_BLOCK_CHUNK, MATERIAL_TEXTURE_CHUNK, COLOR_SPACE_CHUNK, VIEW_DIRECTION_CHUNK, surface_light_glsl!()] {
+		fragment_shader.push_str(chunk);
+	}
+	if is_lit {
+		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
+		for chunk in [tangent_normal_glsl!(), LIT_UNIFORM_CHUNK, "#ifdef MESH_SHADOW\n", SUN_SHADOW_CHUNK, "#endif\n", AMBIENT_OCCLUSION_CHUNK, lit_model_glsl!(), additional_lighting_glsl!(), LIT_LIGHTING_CHUNK, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+			fragment_shader.push_str(chunk);
+		}
+	}
+	else {
+		for chunk in [uniform_chunk, SURFACE_CHUNK, &surface_chunk, FRAGMENT_MAIN_HEAD_CHUNK, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+			fragment_shader.push_str(chunk);
+		}
+	}
+	Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, SOLID_VERTEX_BODY), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
+}
+
+//==============================================================================
+/// 메시 꼴 Lit 셰이더의 소스 짓기. (LIT_MESH_SHADER)
+//==============================================================================
+fn compose_lit_mesh_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_shader_sources(request, &read_lit_mesh_shader(), true)
+}
+
+//==============================================================================
+/// Unlit 셰이더의 소스 짓기. (UNLIT_SHADER)
+//==============================================================================
+fn compose_unlit_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_shader_sources(request, &read_unlit_shader(), false)
+}
+
+thread_local! {
+	/// 메시 꼴 Lit 셰이더. (원본 LIT_MESH_SHADER, ShaderLibrary 의 "vanilla/litMesh", LitMaterial 이 쓴다)
+	static LIT_MESH_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/litMesh",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster, ShaderPass::DepthNormals],
+		material_keyword_list: &LIT_MATERIAL_KEYWORD_LIST,
+		scene_keyword_list: &LIT_SCENE_KEYWORD_LIST,
+		sampler_list: &LIT_SAMPLER_LIST,
+		indirect_mode_list: &[IndirectMode::Hemisphere],
+		compose_sources: Some(compose_lit_mesh_shader_sources),
+		..ShaderDescription::default()
+	}));
+	/// Unlit 셰이더. (원본 UNLIT_SHADER, ShaderLibrary 의 "vanilla/unlit", UnlitMaterial 이 쓴다, 빛과 그림자를 받지 않는다)
+	static UNLIT_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/unlit",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster, ShaderPass::DepthNormals],
+		material_keyword_list: &UNLIT_MATERIAL_KEYWORD_LIST,
+		scene_keyword_list: &UNLIT_SCENE_KEYWORD_LIST,
+		sampler_list: &UNLIT_SAMPLER_LIST,
+		compose_sources: Some(compose_unlit_shader_sources),
+		..ShaderDescription::default()
+	}));
+}
+
+//==============================================================================
+/// 메시 꼴 Lit 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때와 LitMaterial 이 부른다)
+//==============================================================================
+pub(crate) fn read_lit_mesh_shader() -> Rc<Shader> {
+	LIT_MESH_SHADER.with(Rc::clone)
+}
+
+//==============================================================================
+/// Unlit 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때와 UnlitMaterial 이 부른다)
+//==============================================================================
+pub(crate) fn read_unlit_shader() -> Rc<Shader> {
+	UNLIT_SHADER.with(Rc::clone)
+}

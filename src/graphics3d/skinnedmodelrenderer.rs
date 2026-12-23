@@ -1,7 +1,10 @@
 //==============================================================================
 //! 스킨드 모델 렌더러. (원본 graphics3d/skinnedmodelrenderer.js)
-//! - 스키닝 PBR 셰이더 템플릿 + 환경 상태(섀도우 맵 / 태양 / 안개) 소유, 씬당 하나. SkinnedModel 은 데이터/포즈만 갖고,
-//!   렌더링은 이 객체가 모델 인스턴스를 받아 한다.
+//! - 스키닝 PBR 셰이더 템플릿 + 환경 상태(섀도우 맵 / 장면 빛 / 안개) 소유, 씬당 하나. SkinnedModel 은 데이터/포즈만 갖고,
+//!   렌더링은 이 객체가 모델 인스턴스를 받아 한다. 본 패스 GLSL 은 litshader.rs 의 "vanilla/lit" 이다.
+//! - 장면 빛은 get_light_environment_mut 의 LightEnvironment 다. 해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트(8 개까지), 그 그림자 아틀라스(set_shadow_atlas)를 여기서 정한다.
+//!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
+//!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 지금처럼 set_shadow_map 으로 준다.
 //! - 프래그먼트 셰이더 소스를 주입하면 같은 스키닝/모프 버텍스 경로 위에 다른 셰이딩 템플릿을 세울 수 있다.
 //!   (파생 렌더러는 셰이더를 쓴 뒤 고유 유니폼을 설정하고 draw() 를 부른다)
 //! - GLSL 은 원본과 같다. (쿡-토런스 GGX, 화면공간 미분 코탄젠트 노멀맵, 3x3 PCF 섀도우, 반구 앰비언트, 거리 안개)
@@ -22,15 +25,20 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
+use crate::graphics3d::shader::{Shader, ShaderPass, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
-use crate::graphics3d::material::TEXTURE_UNIT_SHADOWMAP;
+use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::litshader::{morph_glsl_source, read_lit_shader};
+// 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
+pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
+use crate::graphics3d::renderer3d::upload_light_environment;
+use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
-use crate::graphics3d::shadowmap::{create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, shadow_pcss_glsl, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS};
+use crate::graphics3d::shadowmap::{create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -39,259 +47,26 @@ use std::rc::Rc;
 //==============================================================================
 /// 모프 타깃 텍스처 유닛. (머티리얼 슬롯 0 / 2~8, 섀도우 맵 1, 추가 슬롯 9~ 와 겹치지 않는 값)
 pub const MORPH_TEXTURE_UNIT: u32 = 15;
+/// 점광과 스포트라이트 그림자 아틀라스의 텍스처 유닛. (머티리얼의 기본 슬롯과 추가 슬롯 9 ~ 14, 모프 15 와 겹치지 않는 값)
+const LOCAL_SHADOW_TEXTURE_UNIT: u32 = 16;
 
-/// 모프 타깃 GLSL 본문. (버텍스 셰이더 삽입, 실수 텍스처의 위치/노멀 델타를 가중 합산, 배열 크기는 MORPH_TARGET_MAXIMUM)
-/// - 텍셀 인덱스 = gl_VertexID, 타깃 블록 = [위치 행들][노멀 행들] 순서.
-/// - 샘플러는 highp 로 적는다. (정점 셰이더의 sampler2D 기본 정밀도는 lowp 라 읽은 델타가 lowp 로 잡혀 모바일 GPU 에서 뭉개질 수 있다, 툰 TOON_MORPH_GLSL 과 같다)
-macro_rules! morphGlslSource {
-	() => {
-		"
-uniform highp sampler2D morphTexture;
-uniform int morphTargetCount;
-uniform int morphRowsPerTarget;
-uniform int morphTextureWidth;
-uniform vec4 morphWeights[24];
+/// 장면 빛의 처음 값. (선형, 해의 색은 확산이 바탕색 x 색 x N.L 이 되는 꼴)
+const DEFAULT_SUN_COLOR: [f64; 3] = [1.15, 1.05, 0.9];
+const DEFAULT_SKY_COLOR: [f64; 3] = [0.52, 0.58, 0.66];
+const DEFAULT_GROUND_COLOR: [f64; 3] = [0.3, 0.33, 0.36];
+/// 장면 빛의 색에 곱할 π. (f32, 셰이더의 LIT_PI 와 같은 수)
+#[allow(clippy::approx_constant)]
+const LIGHT_COLOR_SCALE: f32 = 3.14159265;
+/// 엔진 PBR 의 장면 빛 유니폼을 읽는 프래그먼트가 갖는 선언. (litshader.rs)
+const LIT_LIGHT_DECLARATION: &str = "uniform vec3 sunRadiance;";
 
-vec3 fetchMorphDelta(int blockRow, int vertexIndex) {
-	int texelX = vertexIndex % morphTextureWidth;
-	int texelY = blockRow + vertexIndex / morphTextureWidth;
-	return texelFetch(morphTexture, ivec2(texelX, texelY), 0).xyz;
-}
-
-void applyMorphTargets(inout vec3 position, inout vec3 normal) {
-	for (int targetIndex = 0; targetIndex < morphTargetCount; ++targetIndex) {
-		float weight = morphWeights[targetIndex >> 2][targetIndex & 3];
-		if (abs(weight) < 0.0001) {
-			continue;
-		}
-		int blockRow = targetIndex * 2 * morphRowsPerTarget;
-		position += weight * fetchMorphDelta(blockRow, gl_VertexID);
-		normal += weight * fetchMorphDelta(blockRow + morphRowsPerTarget, gl_VertexID);
-	}
-}
-"
-	};
-}
-
-/// 모프 타깃 GLSL. (원본 MORPH_GLSL, 파생 렌더러가 대체 버텍스 셰이더에 넣어 쓴다)
-pub const MORPH_GLSL: &str = morphGlslSource!();
-
-/// 스키닝 버텍스 셰이더. (모프 타깃 → 조인트 4개 가중 혼합, 어트리뷰트 위치는 엔진 표준 꼭짓점 꼴 ATTRIBUTE_LOCATIONS_3D, UV 는 vertexUv 의 xy)
-pub const SKINNED_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
-layout(location = 0) in vec3 vertexPosition;
-layout(location = 1) in vec3 vertexNormal;
-layout(location = 5) in vec4 vertexJoints;
-layout(location = 6) in vec4 vertexWeights;
-layout(location = 12) in vec4 vertexUv;
-uniform mat4 modelMatrix;
-uniform mat4 viewProjectionMatrix;
-uniform mat4 lightViewProjectionMatrix;
-", joint_block_glsl_source!(), "
-out vec3 worldPosition;
-out vec3 worldNormal;
-out vec2 fragmentTextureCoordinate;
-out vec4 lightSpacePosition;
-", morphGlslSource!(), "
-void main() {
-	// 노멀 미보유 모델 가드. (비활성 어트리뷰트는 영벡터, 위쪽으로 대체)
-	vec3 safeNormal = dot(vertexNormal, vertexNormal) < 0.0001 ? vec3(0.0, 1.0, 0.0) : vertexNormal;
-	vec3 morphedPosition = vertexPosition;
-	vec3 morphedNormal = safeNormal;
-	applyMorphTargets(morphedPosition, morphedNormal);
-
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
-		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
-		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
-		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
-	vec4 skinnedPosition = modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
-	worldPosition = skinnedPosition.xyz;
-	worldNormal = normalize(mat3(modelMatrix) * mat3(skinMatrix) * normalize(morphedNormal));
-	fragmentTextureCoordinate = vertexUv.xy;
-	lightSpacePosition = lightViewProjectionMatrix * skinnedPosition;
-	gl_Position = viewProjectionMatrix * skinnedPosition;
-}
-");
-
-/// 스키닝 프래그먼트 셰이더. (metallic-roughness PBR + 태양/반구 라이팅 + 섀도우 맵 + 거리 안개)
-/// - 노멀 매핑은 화면 공간 미분 기반 코탄젠트 프레임 사용. (탄젠트 어트리뷰트 불필요)
-/// - FBX 스펙큘러/글로스 경로: use_glossiness=1 이면 러프니스 = 1 - 글로스, 스펙큘러 맵은 F0 변조.
-pub const SKINNED_FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
-precision highp float;
-in vec3 worldPosition;
-in vec3 worldNormal;
-in vec2 fragmentTextureCoordinate;
-in vec4 lightSpacePosition;
-uniform sampler2D baseColorTexture;
-uniform sampler2D normalTexture;
-uniform sampler2D metallicRoughnessTexture;
-uniform sampler2D glossinessTexture;
-uniform sampler2D occlusionTexture;
-uniform sampler2D emissiveTexture;
-uniform sampler2D specularTexture;
-uniform sampler2D opacityTexture;
-uniform vec3 baseColorFactor;
-uniform float metallicFactor;
-uniform float roughnessFactor;
-uniform vec3 emissiveFactor;
-uniform int useGlossiness;
-uniform int useAlphaCutout;
-uniform bool isNormalMapTwoChannel;
-#ifdef SHADOW_FILTER_PCSS
-uniform highp sampler2D shadowMapTexture;
-uniform vec4 shadowFilterSettings;
-#else
-uniform highp sampler2DShadow shadowMapTexture;
-#endif
-uniform float shadowStrength;
-uniform float shadowTexelSize;
-uniform vec3 sunDirection;
-uniform vec3 cameraPosition;
-uniform vec3 fogColor;
-uniform vec2 fogRange;
-out vec4 outputColor;
-#ifdef SHADOW_FILTER_PCSS
-", shadow_pcss_glsl!(), "#endif
-
-// 섀도우. (품질 항목 shadowFilter 를 따른다, 기본 3x3 PCF, SHADOW_FILTER_HARD 는 비교 한 번, SHADOW_FILTER_PCSS 는 PCSS)
-// - 깊이 치우침 0.0018 은 3x3 PCF 의 것이고, hard 는 거르기 반지름의 비(1 / 1.5)를 곱한 0.0012 다. (툰 렌더러의 거르기 반지름과 같은 셈)
-float sampleShadowFactor() {
-	vec3 projected = lightSpacePosition.xyz / lightSpacePosition.w;
-	projected = projected * 0.5 + 0.5;
-	if (projected.x < 0.0 || projected.x > 1.0 || projected.y < 0.0 || projected.y > 1.0 || projected.z > 1.0) {
-		return 1.0;
-	}
-#if defined(SHADOW_FILTER_PCSS)
-	return readPercentageCloserSoftShadow(shadowMapTexture, vec3(projected.xy, projected.z - 0.0018), shadowTexelSize, shadowFilterSettings, gl_FragCoord.xy);
-#elif defined(SHADOW_FILTER_HARD)
-	return texture(shadowMapTexture, vec3(projected.xy, projected.z - 0.0012));
-#else
-	float shadowSum = 0.0;
-	for (int offsetY = -1; offsetY <= 1; ++offsetY) {
-		for (int offsetX = -1; offsetX <= 1; ++offsetX) {
-			vec2 tapOffset = vec2(float(offsetX), float(offsetY)) * shadowTexelSize;
-			shadowSum += texture(shadowMapTexture, vec3(projected.xy + tapOffset, projected.z - 0.0018));
-		}
-	}
-	return shadowSum / 9.0;
-#endif
-}
-
-vec3 applyNormalMap(vec3 geometryNormal) {
-	vec3 tangentNormal = texture(normalTexture, fragmentTextureCoordinate).xyz * 2.0 - 1.0;
-	// 두 채널(BC5) 노멀 맵이면 xy 에서 z 를 되살린다.
-	if (isNormalMapTwoChannel) {
-		tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
-	}
-	vec3 positionDx = dFdx(worldPosition);
-	vec3 positionDy = dFdy(worldPosition);
-	vec2 textureDx = dFdx(fragmentTextureCoordinate);
-	vec2 textureDy = dFdy(fragmentTextureCoordinate);
-	vec3 perpendicularX = cross(positionDy, geometryNormal);
-	vec3 perpendicularY = cross(geometryNormal, positionDx);
-	vec3 tangent = perpendicularX * textureDx.x + perpendicularY * textureDy.x;
-	vec3 bitangent = perpendicularX * textureDx.y + perpendicularY * textureDy.y;
-	float maxLengthSquared = max(dot(tangent, tangent), dot(bitangent, bitangent));
-	if (maxLengthSquared < 1e-16) {
-		return geometryNormal;
-	}
-	float inverseLength = inversesqrt(maxLengthSquared);
-	mat3 tangentFrame = mat3(tangent * inverseLength, bitangent * inverseLength, geometryNormal);
-	return normalize(tangentFrame * tangentNormal);
-}
-
-void main() {
-	// 알파 컷아웃. (오파시티 맵 보유 재질, 머리카락/속눈썹의 투명 영역 제거)
-	if (useAlphaCutout == 1) {
-		float opacity = texture(opacityTexture, fragmentTextureCoordinate).r;
-		if (opacity < 0.5) {
-			discard;
-		}
-	}
-
-	vec3 albedo = texture(baseColorTexture, fragmentTextureCoordinate).rgb * baseColorFactor;
-	float metallic = metallicFactor;
-	float roughness = roughnessFactor;
-	if (useGlossiness == 1) {
-		float glossiness = texture(glossinessTexture, fragmentTextureCoordinate).r;
-		roughness = clamp(roughnessFactor * (1.0 - glossiness), 0.045, 1.0);
-	}
-	else {
-		vec4 metallicRoughnessSample = texture(metallicRoughnessTexture, fragmentTextureCoordinate);
-		roughness = clamp(roughnessFactor * metallicRoughnessSample.g, 0.045, 1.0);
-		metallic = metallicFactor * metallicRoughnessSample.b;
-	}
-	float occlusion = texture(occlusionTexture, fragmentTextureCoordinate).r;
-	vec3 emissive = texture(emissiveTexture, fragmentTextureCoordinate).rgb * emissiveFactor;
-	vec3 specularTint = texture(specularTexture, fragmentTextureCoordinate).rgb;
-
-	vec3 geometryNormal = normalize(worldNormal);
-	vec3 viewDirection = normalize(cameraPosition - worldPosition);
-	if (dot(geometryNormal, viewDirection) < 0.0) {
-		geometryNormal = -geometryNormal;
-	}
-	vec3 surfaceNormal = applyNormalMap(geometryNormal);
-
-	float shadowFactor = 1.0;
-	if (shadowStrength > 0.001) {
-		shadowFactor = mix(1.0, sampleShadowFactor(), shadowStrength);
-	}
-
-	// 쿡-토런스 GGX 직접광. (태양)
-	vec3 lightDirection = normalize(sunDirection);
-	vec3 halfVector = normalize(viewDirection + lightDirection);
-	float normalDotLight = max(dot(surfaceNormal, lightDirection), 0.0);
-	float normalDotView = max(dot(surfaceNormal, viewDirection), 0.0001);
-	float normalDotHalf = max(dot(surfaceNormal, halfVector), 0.0);
-	float viewDotHalf = max(dot(viewDirection, halfVector), 0.0);
-	float alpha = roughness * roughness;
-	float alphaSquared = alpha * alpha;
-	float distributionDenominator = normalDotHalf * normalDotHalf * (alphaSquared - 1.0) + 1.0;
-	float distribution = alphaSquared / (3.14159265 * distributionDenominator * distributionDenominator);
-	float geometryK = alpha * 0.5;
-	float geometryTerm = (normalDotLight / (normalDotLight * (1.0 - geometryK) + geometryK)) * (normalDotView / (normalDotView * (1.0 - geometryK) + geometryK));
-	vec3 fresnelBase = mix(vec3(0.04) * specularTint, albedo, metallic);
-	vec3 fresnel = fresnelBase + (vec3(1.0) - fresnelBase) * pow(1.0 - viewDotHalf, 5.0);
-	vec3 specular = fresnel * (distribution * geometryTerm / max(4.0 * normalDotView * normalDotLight, 0.0001));
-	vec3 diffuse = albedo * (1.0 - metallic) * (vec3(1.0) - fresnel) / 3.14159265;
-	vec3 sunColor = vec3(1.15, 1.05, 0.9) * 3.14159265;
-	vec3 directLight = (diffuse + specular) * sunColor * normalDotLight * shadowFactor;
-
-	// 반구 앰비언트 + 이미시브.
-	vec3 skyAmbient = mix(vec3(0.3, 0.33, 0.36), vec3(0.52, 0.58, 0.66), surfaceNormal.y * 0.5 + 0.5);
-	vec3 ambientLight = albedo * skyAmbient * (0.6 + 0.4 * shadowFactor) * occlusion;
-	vec3 color = directLight + ambientLight + emissive;
-	float viewDistance = distance(cameraPosition, worldPosition);
-	float fogBlend = smoothstep(fogRange.x, fogRange.y, viewDistance);
-	color = mix(color, fogColor, fogBlend);
-	outputColor = vec4(color, 1.0);
-}");
-
-/// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함, 엔진 표준 꼭짓점 꼴)
-const SKINNED_DEPTH_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
-layout(location = 0) in vec3 vertexPosition;
-layout(location = 5) in vec4 vertexJoints;
-layout(location = 6) in vec4 vertexWeights;
-uniform mat4 modelMatrix;
-uniform mat4 lightViewProjectionMatrix;
-", joint_block_glsl_source!(), "
-", morphGlslSource!(), "
-void main() {
-	vec3 morphedPosition = vertexPosition;
-	vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
-	applyMorphTargets(morphedPosition, morphedNormal);
-	mat4 skinMatrix = vertexWeights.x * jointMatrices[int(vertexJoints.x)]
-		+ vertexWeights.y * jointMatrices[int(vertexJoints.y)]
-		+ vertexWeights.z * jointMatrices[int(vertexJoints.z)]
-		+ vertexWeights.w * jointMatrices[int(vertexJoints.w)];
-	gl_Position = lightViewProjectionMatrix * modelMatrix * skinMatrix * vec4(morphedPosition, 1.0);
-}
-");
-
-/// 깊이 전용 프래그먼트 셰이더.
-const SKINNED_DEPTH_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
-precision highp float;
-void main() {
-}";
+/// 본 패스 변형 비트와 정의 이름. (그림자 거르기 둘 뒤에 추가 빛 셋, 이 차례로 원본에 넣는다)
+const VARIANT_SHADOW_FILTER_HARD: u32 = 1;
+const VARIANT_SHADOW_FILTER_PCSS: u32 = 2;
+const VARIANT_FILL_LIGHT: u32 = 4;
+const VARIANT_POINT_LIGHTS: u32 = 8;
+const VARIANT_LOCAL_SHADOW: u32 = 16;
+const VARIANT_DEFINE_LIST: [(u32, &str); 5] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW")];
 
 /// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력, 엔진 표준 꼭짓점 꼴)
 const SKINNED_WIREFRAME_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
@@ -301,7 +76,7 @@ layout(location = 6) in vec4 vertexWeights;
 uniform mat4 modelMatrix;
 uniform mat4 viewProjectionMatrix;
 ", joint_block_glsl_source!(), "
-", morphGlslSource!(), "
+", morph_glsl_source!(), "
 void main() {
 	vec3 morphedPosition = vertexPosition;
 	vec3 morphedNormal = vec3(0.0, 1.0, 0.0);
@@ -322,41 +97,6 @@ out vec4 outputColor;
 void main() {
 	outputColor = wireframeColor;
 }";
-
-//==============================================================================
-/// PBR 셰이더의 패스 하나 소스 짓기. (원본 composeLitShaderSources, LIT_SHADER 의 소스 짓기, 키워드 없음, 해 그림자 거르기 변형은 렌더러가 정의를 끼운다)
-//==============================================================================
-fn compose_lit_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
-	match request.pass? {
-		ShaderPass::Forward => {
-			Some(ShaderPassSources { vertex_shader: String::from(SKINNED_VERTEXSHADER_SOURCE.trim()), fragment_shader: String::from(SKINNED_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
-		}
-		ShaderPass::ShadowCaster => {
-			Some(ShaderPassSources { vertex_shader: String::from(SKINNED_DEPTH_VERTEXSHADER_SOURCE.trim()), fragment_shader: String::from(SKINNED_DEPTH_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
-		}
-		_ => {
-			None
-		}
-	}
-}
-
-thread_local! {
-	/// PBR 셰이더. (원본 LIT_SHADER, ShaderLibrary 의 "vanilla/lit", 스키닝과 모프를 받는 메탈릭 러프니스 몸과 그림자 깊이, 키워드 없음)
-	/// - SkinnedModelRenderer 가 이 셰이더의 소스로 그린다. 셈을 공통 조명 조각과 Lit 재질로 옮기는 것은 뒤 단계다.
-	static LIT_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
-		name: "vanilla/lit",
-		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster],
-		compose_sources: Some(compose_lit_shader_sources),
-		..ShaderDescription::default()
-	}));
-}
-
-//==============================================================================
-/// PBR 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때 부른다)
-//==============================================================================
-pub(crate) fn read_lit_shader() -> Rc<Shader> {
-	LIT_SHADER.with(Rc::clone)
-}
 
 //==============================================================================
 /// 스킨드 모델 렌더러.
@@ -407,7 +147,8 @@ pub struct SkinnedModelRenderer {
 	light_view_projection_elements: Option<[f32; 16]>,
 	shadow_strength: f64,
 	shadow_texel_size: f64,
-	sun_direction: [f64; 3],
+	/// 장면 빛. (해의 방향은 빛이 나아가는 쪽, set_sun_direction 은 부호를 뒤집어 넣는다)
+	light_environment: LightEnvironment,
 	fog_color: [f64; 3],
 	fog_range: [f64; 2],
 	/// 렌더 원점. ([x, y, z] f64, set_render_origin, 카메라 상대가 아니면 [0, 0, 0])
@@ -419,7 +160,11 @@ pub struct SkinnedModelRenderer {
 	/// 본 패스 버텍스 원본.
 	vertex_shader_source: String,
 	/// 그림자 거르기 변형 프로그램. (SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 정의, 처음 쓸 때 짓는다, 그리기가 &self 라 RefCell)
-	filter_shader_program_list: RefCell<Vec<(&'static str, Rc<ShaderProgram>)>>,
+	filter_shader_program_list: RefCell<Vec<(u32, Rc<ShaderProgram>)>>,
+	/// 본 패스 프래그먼트가 엔진 PBR 의 장면 빛 유니폼을 읽는지. (해의 색 sunRadiance 를 선언한 것, 정점 셰이더만 바꾼 렌더러와 SKINNED_FRAGMENTSHADER_SOURCE 를 넘긴 것도 읽는다)
+	is_lit_light_read: bool,
+	/// 본 패스 원본이 갖춘 변형 비트. (원본에 그 정의 이름이 있는 것)
+	supported_variant_mask: u32,
 	/// 해 그림자 거르기. (ShadowFilter, 그리기 입구의 품질 따름이 &self 로 바꿔 Cell)
 	shadow_filter: Cell<ShadowFilter>,
 	/// 거르기가 품질 항목 ShadowFilter 를 따르는지. (set_shadow_filter 를 부르면 끈다)
@@ -512,6 +257,10 @@ impl SkinnedModelRenderer {
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
+		let supported_variant_mask = VARIANT_DEFINE_LIST.iter().filter(|(_, define_name)| fragment_shader_source.contains(define_name)).fold(0, |mask, (variant_bit, _)| mask | variant_bit);
+		let is_lit_light_read = fragment_shader_source.contains(LIT_LIGHT_DECLARATION);
+		let mut light_environment = LightEnvironment::new();
+		light_environment.set_light([0.0, -1.0, 0.0], DEFAULT_SUN_COLOR, DEFAULT_SKY_COLOR, DEFAULT_GROUND_COLOR);
 		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source)?;
 		let depth_shader_program = ShaderProgram::new(gl, &shadow_caster_sources.vertex_shader, &shadow_caster_sources.fragment_shader)?;
 		let wireframe_shader_program = ShaderProgram::new(gl, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE.trim(), SKINNED_WIREFRAME_FRAGMENTSHADER_SOURCE.trim())?;
@@ -528,7 +277,7 @@ impl SkinnedModelRenderer {
 			light_view_projection_elements: None,
 			shadow_strength: 0.0,
 			shadow_texel_size: 1.0 / 2048.0,
-			sun_direction: [0.0, 1.0, 0.0],
+			light_environment,
 			fog_color: [0.8, 0.85, 0.92],
 			fog_range: [55.0, 250.0],
 			render_origin: [0.0; 3],
@@ -536,6 +285,8 @@ impl SkinnedModelRenderer {
 			fragment_shader_source,
 			vertex_shader_source,
 			filter_shader_program_list: RefCell::new(Vec::new()),
+			is_lit_light_read,
+			supported_variant_mask,
 			shadow_filter: Cell::new(ShadowFilter::Pcf3x3),
 			is_shadow_filter_quality_following: Cell::new(true),
 			is_shadow_enabled: Cell::new(true),
@@ -624,7 +375,6 @@ impl SkinnedModelRenderer {
 		shader_program.use_program(gl);
 		let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
 		let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
-		let sun_direction_location = shader_program.get_uniform_location(gl, "sunDirection");
 		let camera_position_location = shader_program.get_uniform_location(gl, "cameraPosition");
 		let fog_color_location = shader_program.get_uniform_location(gl, "fogColor");
 		let fog_range_location = shader_program.get_uniform_location(gl, "fogRange");
@@ -633,11 +383,12 @@ impl SkinnedModelRenderer {
 		unsafe {
 			gl.uniform_matrix_4_f32_slice(view_projection_location.as_ref(), false, view_projection_elements);
 			gl.uniform_matrix_4_f32_slice(model_matrix_location.as_ref(), false, model_matrix_elements);
-			gl.uniform_3_f64(sun_direction_location.as_ref(), self.sun_direction[0], self.sun_direction[1], self.sun_direction[2]);
 			gl.uniform_3_f64(camera_position_location.as_ref(), camera_x, camera_y, camera_z);
 			gl.uniform_3_f64(fog_color_location.as_ref(), self.fog_color[0], self.fog_color[1], self.fog_color[2]);
 			gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
 		}
+
+		self.apply_light_environment_uniforms(gl, shader_program);
 
 		// 섀도우 맵 수신. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드, 받기가 꺼지면 받지 않는 쪽)
 		match (self.shadow_map_texture.filter(|_| self.is_shadow_enabled.get()), &self.light_view_projection_elements) {
@@ -702,7 +453,7 @@ impl SkinnedModelRenderer {
 	/// PCSS 변형이라 샘플러 객체를 묶었으면 true.
 	//==============================================================================
 	pub(crate) fn apply_shadow_filter_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram) -> bool {
-		let is_pcss_program = self.filter_shader_program_list.borrow().iter().any(|(define_name, program)| *define_name == "SHADOW_FILTER_PCSS" && std::ptr::eq(&**program, shader_program));
+		let is_pcss_program = self.filter_shader_program_list.borrow().iter().any(|(variant_mask, program)| variant_mask & VARIANT_SHADOW_FILTER_PCSS != 0 && std::ptr::eq(&**program, shader_program));
 		if !is_pcss_program {
 			return false;
 		}
@@ -823,7 +574,7 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 이번 그리기에 쓸 본 패스 프로그램 반환. (해 그림자 거르기의 변형, 원본에 변형 이름이 없거나 Pcf3x3 이면 get_shader_program 과 같다, 원본 getActiveShaderProgram)
-	/// - 같은 원본에 정의만 넣은 프로그램이라 유니폼 이름이 같다. 머티리얼은 Material::apply_with_program(이 프로그램) 으로 넣는다.
+	/// - 같은 원본에 정의만 넣은 프로그램이라 유니폼 이름이 같다. 머티리얼은 LitMaterial::apply_with_program(이 프로그램) 으로 넣는다.
 	/// - 변형을 짓지 못하면 한 번 알리고 기본 프로그램으로 그린다. (다시 짓지 않는다)
 	///
 	/// # 인자
@@ -833,25 +584,128 @@ impl SkinnedModelRenderer {
 	/// 본 패스 프로그램.
 	//==============================================================================
 	pub fn get_active_shader_program(&self, gl: &GlContext) -> Rc<ShaderProgram> {
-		let Some(define_name) = self.read_shadow_filter_define_name() else {
+		let variant_mask = self.read_variant_mask(self.shadow_filter.get());
+		if variant_mask == 0 {
 			return self.shader_program.clone();
+		}
+		self.read_filter_shader_program(gl, variant_mask)
+	}
+
+	//==============================================================================
+	/// 이번 그리기의 본 패스 변형. (원본 readVariantName, 그림자 거르기와 추가 빛의 비트 합, 없으면 0)
+	/// - 추가 빛은 장면 빛에 채움 빛의 색이나 점광이 있을 때 넣는다. 점광 그림자는 장면 빛이 아틀라스를 받을 때(LightEnvironment::set_shadow_atlas) 넣는다.
+	//==============================================================================
+	fn read_variant_mask(&self, shadow_filter: ShadowFilter) -> u32 {
+		self.light_environment.follow_quality_settings();
+		let mut variant_mask = match shadow_filter {
+			ShadowFilter::Hard => {
+				VARIANT_SHADOW_FILTER_HARD
+			}
+			ShadowFilter::Pcss16 | ShadowFilter::Pcss32 => {
+				VARIANT_SHADOW_FILTER_PCSS
+			}
+			ShadowFilter::Pcf3x3 => {
+				0
+			}
 		};
-		self.read_filter_shader_program(gl, define_name)
+		if self.light_environment.get_fill_light().1 != [0.0; 3] {
+			variant_mask |= VARIANT_FILL_LIGHT;
+		}
+		if self.light_environment.get_point_light_count() > 0 {
+			variant_mask |= VARIANT_POINT_LIGHTS;
+			if self.light_environment.has_shadow_atlas() {
+				variant_mask |= VARIANT_LOCAL_SHADOW;
+			}
+		}
+		variant_mask & self.supported_variant_mask
+	}
+
+	//==============================================================================
+	/// 장면 빛의 유니폼 적용. (원본 applyLightEnvironmentUniforms, 해의 방향은 면에서 해 쪽으로 모든 셰이더에, 색과 바탕빛과 추가 빛은 엔진 PBR 의 빛 유니폼을 선언한 프래그먼트에만)
+	/// - 그 밖의 대체 소스와 셰이더에는 해의 방향만 넣는다. (게임이 같은 이름의 유니폼을 스스로 채울 수 있어 건드리지 않는다)
+	//==============================================================================
+	fn apply_light_environment_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram) {
+		let light_environment = &self.light_environment;
+		if self.is_lit_light_read {
+			upload_light_environment(gl, shader_program, light_environment, self.render_origin, 0);
+			// 해의 색은 π 를 곱해 넘긴다. (확산이 바탕색 x 해 색 x N.L 이 되는 꼴, f32 로 먼저 곱해 셰이더 상수로 접히던 값과 같다)
+			let sun_radiance = light_environment.get_sun_color().map(|value| value as f32 * LIGHT_COLOR_SCALE);
+			let sun_radiance_location = shader_program.get_uniform_location(gl, "sunRadiance");
+			unsafe {
+				gl.uniform_3_f32(sun_radiance_location.as_ref(), sun_radiance[0], sun_radiance[1], sun_radiance[2]);
+			}
+			if shader_program.get_uniform_location(gl, "localShadowTexture").is_some() {
+				self.apply_local_shadow_uniforms(gl, shader_program, light_environment);
+			}
+		}
+		let sun_direction = light_environment.get_sun_direction();
+		let sun_direction_location = shader_program.get_uniform_location(gl, "sunDirection");
+		unsafe {
+			gl.uniform_3_f64(sun_direction_location.as_ref(), -sun_direction[0], -sun_direction[1], -sun_direction[2]);
+		}
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자의 유니폼 적용. (원본 applyLocalShadowUniforms, 장면 빛이 받는 아틀라스의 칸 자리와 깊이 텍스처)
+	/// - 칸 자리의 뜻은 툰 렌더러의 프레임 블록과 같다. (localShadowAtlas 는 격자 수, 칸 크기, 텍셀 크기, 세기, 점광마다 pointLightShadowSlots 는 칸 번호 + 1)
+	//==============================================================================
+	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment) {
+		let Some(shadow_atlas) = light_environment.get_received_shadow_atlas() else {
+			return;
+		};
+		// 해상도나 칸 나눔이 바뀐 아틀라스는 지금 판으로 읽는다. (원본은 아틀라스에서 바로 읽는다)
+		let target = shadow_atlas.target.get();
+		let resolution = target.resolution.max(1) as f64;
+		let render_origin = self.render_origin;
+		let mut position_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS * 4];
+		let mut forward_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS * 4];
+		let mut up_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS * 4];
+		let mut tile_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS];
+		let mut slot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS];
+		for (slot, light) in shadow_atlas.light_list.iter().take(SHADOW_ATLAS_MAXIMUM_LIGHTS).enumerate() {
+			if light.light_index < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
+				slot_values[light.light_index] = (slot + 1) as f32;
+			}
+			let offset = slot * 4;
+			for axis in 0..3 {
+				position_values[offset + axis] = (light.position[axis] - render_origin[axis]) as f32;
+				forward_values[offset + axis] = light.forward[axis] as f32;
+				up_values[offset + axis] = light.up[axis] as f32;
+			}
+			position_values[offset + 3] = light.near as f32;
+			forward_values[offset + 3] = light.far as f32;
+			up_values[offset + 3] = light.tangent as f32;
+			tile_values[slot] = light.first_tile as f32;
+		}
+		unsafe {
+			gl.uniform_4_f64(shader_program.get_uniform_location(gl, "localShadowAtlas").as_ref(), target.grid_size as f64, target.tile_size as f64 / resolution, 1.0 / resolution, light_environment.get_shadow_atlas_strength().clamp(0.0, 1.0));
+			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowPositions[0]").as_ref(), &position_values);
+			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowForwards[0]").as_ref(), &forward_values);
+			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowUps[0]").as_ref(), &up_values);
+			gl.uniform_1_f32_slice(shader_program.get_uniform_location(gl, "localShadowTiles[0]").as_ref(), &tile_values);
+			gl.uniform_1_f32_slice(shader_program.get_uniform_location(gl, "pointLightShadowSlots[0]").as_ref(), &slot_values);
+			gl.uniform_1_i32(shader_program.get_uniform_location(gl, "localShadowTexture").as_ref(), LOCAL_SHADOW_TEXTURE_UNIT as i32);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LOCAL_SHADOW_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(target.depth_texture));
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
 	}
 
 	//==============================================================================
 	/// 거르기 변형 프로그램 꺼내기. (원본 readFilterShaderProgram, 처음 부를 때 짓는다, 짓지 못하면 한 번 알리고 기본 프로그램)
 	//==============================================================================
-	fn read_filter_shader_program(&self, gl: &GlContext, define_name: &'static str) -> Rc<ShaderProgram> {
-		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(name, _)| *name == define_name) {
+	fn read_filter_shader_program(&self, gl: &GlContext, variant_mask: u32) -> Rc<ShaderProgram> {
+		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(listed_mask, _)| *listed_mask == variant_mask) {
 			return program.clone();
 		}
+		let define_name_list: Vec<&str> = VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect();
+		let define_text: String = define_name_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect();
 		let fragment_shader_source = match self.fragment_shader_source.find('\n') {
 			Some(line_end) if self.fragment_shader_source.starts_with("#version") => {
-				format!("{}#define {}\n{}", &self.fragment_shader_source[..=line_end], define_name, &self.fragment_shader_source[line_end + 1..])
+				format!("{}{}{}", &self.fragment_shader_source[..=line_end], define_text, &self.fragment_shader_source[line_end + 1..])
 			}
 			_ => {
-				format!("#define {}\n{}", define_name, self.fragment_shader_source)
+				format!("{}{}", define_text, self.fragment_shader_source)
 			}
 		};
 		let program = match ShaderProgram::new(gl, &self.vertex_shader_source, &fragment_shader_source) {
@@ -859,41 +713,14 @@ impl SkinnedModelRenderer {
 				Rc::new(program)
 			}
 			Err(error) => {
-				eprintln!("[SkinnedModelRenderer] 그림자 거르기 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name, error);
+				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
 				self.shader_program.clone()
 			}
 		};
-		self.filter_shader_program_list.borrow_mut().push((define_name, program.clone()));
+		self.filter_shader_program_list.borrow_mut().push((variant_mask, program.clone()));
 		program
 	}
 
-	//==============================================================================
-	/// 지금 거르기의 변형 정의 이름. (원본에 그 이름이 없거나 Pcf3x3 이면 None)
-	//==============================================================================
-	fn read_shadow_filter_define_name(&self) -> Option<&'static str> {
-		self.read_filter_define_name(self.shadow_filter.get())
-	}
-
-	//==============================================================================
-	/// 거르기의 변형 정의 이름. (원본 readShadowFilterDefineName(shadowFilter), 원본에 그 이름이 없거나 Pcf3x3 이면 None)
-	//==============================================================================
-	fn read_filter_define_name(&self, shadow_filter: ShadowFilter) -> Option<&'static str> {
-		let define_name = match shadow_filter {
-			ShadowFilter::Hard => {
-				"SHADOW_FILTER_HARD"
-			}
-			ShadowFilter::Pcss16 | ShadowFilter::Pcss32 => {
-				"SHADOW_FILTER_PCSS"
-			}
-			ShadowFilter::Pcf3x3 => {
-				return None;
-			}
-		};
-		if !self.fragment_shader_source.contains(define_name) {
-			return None;
-		}
-		Some(define_name)
-	}
 
 	//==============================================================================
 	/// 그릴 때 쓸 본 패스 변형을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp 꼴)
@@ -926,17 +753,15 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn prewarm(&self, shadow_filter_list: &[ShadowFilter]) -> ShaderProgramPrewarm {
 		self.follow_quality_settings();
-		let mut define_name_list: Vec<&'static str> = Vec::new();
+		let mut variant_mask_list: Vec<u32> = Vec::new();
 		for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
-			let Some(define_name) = self.read_filter_define_name(shadow_filter) else {
-				continue;
-			};
-			let is_built = self.filter_shader_program_list.borrow().iter().any(|(name, _)| *name == define_name);
-			if !is_built && !define_name_list.contains(&define_name) {
-				define_name_list.push(define_name);
+			let variant_mask = self.read_variant_mask(shadow_filter);
+			let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
+			if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
+				variant_mask_list.push(variant_mask);
 			}
 		}
-		let unit_list = define_name_list.iter().map(|define_name| ShaderProgramKey::create_prewarm_unit(read_filter_prewarm_unit(define_name))).collect();
+		let unit_list = variant_mask_list.iter().map(|variant_mask| ShaderProgramKey::create_prewarm_unit(*variant_mask)).collect();
 		ShaderProgramPrewarm::new(unit_list)
 	}
 
@@ -1357,7 +1182,44 @@ impl SkinnedModelRenderer {
 	/// - `z`: 방향 Z.
 	//==============================================================================
 	pub fn set_sun_direction(&mut self, x: f64, y: f64, z: f64) {
-		self.sun_direction = [x, y, z];
+		self.light_environment.set_sun_direction([-x, -y, -z]);
+	}
+
+	//==============================================================================
+	/// 장면 빛 반환. (해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트와 그 그림자)
+	///
+	/// # 돌려줌
+	/// 장면 빛. (고치려면 get_light_environment_mut)
+	//==============================================================================
+	pub fn get_light_environment(&self) -> &LightEnvironment {
+		&self.light_environment
+	}
+
+	//==============================================================================
+	/// 장면 빛을 고칠 수 있게 빌리기. (원본 getLightEnvironment, 고치면 다음 그리기부터 든다)
+	/// - 기본 PBR 셰이더("vanilla/lit")가 읽는다. 처음 값은 해 [1.15, 1.05, 0.9], 하늘 [0.52, 0.58, 0.66], 땅 [0.3, 0.33, 0.36] 이다.
+	/// - 해의 방향은 빛이 나아가는 쪽이라 set_sun_direction(면에서 해 쪽)과 부호가 반대다.
+	/// - 점광 그림자는 ShadowAtlas 의 칸마다 게임이 draw_depth 로 드리우고 set_shadow_atlas 로 준다. 해 그림자는 set_shadow_map 이다. (장면 빛의 set_shadow_map 은 읽지 않는다)
+	///
+	/// # 돌려줌
+	/// 장면 빛.
+	///
+	/// # 예제
+	/// 노을빛 해와 점광 하나 아래 그리기
+	/// ```rust,no_run
+	/// use vanilla::{SkinnedModelRenderer, ToonPointLight};
+	///
+	/// fn set_sunset(renderer: &mut SkinnedModelRenderer) {
+	/// 	let light_environment = renderer.get_light_environment_mut();
+	/// 	light_environment.set_light([-0.8, -0.4, -0.3], [1.3, 0.8, 0.5], [0.4, 0.42, 0.55], [0.25, 0.22, 0.2]);
+	/// 	light_environment.set_point_lights(&[ToonPointLight { position: [0.0, 1.5, 1.0], color: [1.0, 0.7, 0.4], intensity: 2.0, range: 6.0, ..ToonPointLight::default() }]);
+	/// 	renderer.set_sun_direction(0.8, 0.4, 0.3);
+	/// 	assert_eq!(renderer.get_light_environment().get_sun_direction()[0], -0.8);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_light_environment_mut(&mut self) -> &mut LightEnvironment {
+		&mut self.light_environment
 	}
 
 	//==============================================================================
@@ -1473,18 +1335,6 @@ fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable, vertex_array: Gl
 }
 
 
-//==============================================================================
-/// 거르기 변형 정의 이름의 미리 짓기 칸 차례. (SHADOW_FILTER_HARD 0, SHADOW_FILTER_PCSS 1)
-//==============================================================================
-fn read_filter_prewarm_unit(define_name: &str) -> u32 {
-	if define_name == "SHADOW_FILTER_PCSS" {
-		1
-	}
-	else {
-		0
-	}
-}
-
 impl ShaderProgramPrewarmSource for SkinnedModelRenderer {
 	//==============================================================================
 	/// 미리 짓기 한 걸음. (원본 advancePrewarm, 거르기 변형을 finish_budget 개까지 그 자리에서 짓고 뺀다)
@@ -1494,8 +1344,7 @@ impl ShaderProgramPrewarmSource for SkinnedModelRenderer {
 		while budget > 0 && !unit_list.is_empty() {
 			let unit = unit_list.remove(0);
 			budget -= 1;
-			let define_name = if unit.material_id == 1 { "SHADOW_FILTER_PCSS" } else { "SHADOW_FILTER_HARD" };
-			self.read_filter_shader_program(gl, define_name);
+			self.read_filter_shader_program(gl, unit.material_id);
 		}
 		unit_list.is_empty()
 	}
@@ -1513,7 +1362,7 @@ mod tests {
 	fn morph_glsl_matches_maximum() {
 		let expected_declaration = format!("uniform vec4 morphWeights[{}];", MORPH_TARGET_MAXIMUM / 4);
 		assert!(MORPH_GLSL.contains(&expected_declaration));
-		for source in [SKINNED_VERTEXSHADER_SOURCE, SKINNED_DEPTH_VERTEXSHADER_SOURCE, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE] {
+		for source in [SKINNED_VERTEXSHADER_SOURCE, crate::graphics3d::litshader::SKINNED_DEPTH_VERTEXSHADER_SOURCE, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE] {
 			assert!(source.starts_with("#version 300 es"));
 			assert!(source.contains(MORPH_GLSL));
 			assert!(source.contains(crate::graphics3d::jointblock::JOINT_BLOCK_GLSL));

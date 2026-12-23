@@ -18,7 +18,7 @@
 //!     렌더러의 draw / draw_depth / draw_wireframe 가 upload_pending_morph_targets 로 대신한다. (그래서 그리기 함수가 &mut 모델을 받는다)
 //!     덕분에 씬의 tick 에서 update 를 부를 수 있다.
 //!   - 원본 노드 / 드로어블 / 스킨 / 클립 객체는 SkinnedModelNode / Drawable / Skin / AnimationClip 구조체다.
-//!     드로어블의 머티리얼은 `Rc<Material>` 이다. 클립은 인덱스로 가리키고, sample_animation 도 클립 인덱스를 받는다.
+//!     드로어블의 머티리얼은 `Rc<LitMaterial>` 이다. 클립은 인덱스로 가리키고, sample_animation 도 클립 인덱스를 받는다.
 //!     upload_wireframe_indices / upload_morph_targets 는 원본의 드로어블 객체 대신 드로어블 인덱스를 받는다. (모델을 &mut 로 빌린 채 드로어블을 넘길 수 없어서다)
 //!   - 드로어블의 mesh_description 은 모프 타깃을 morph_target_list 로 옮긴 뒤라 morph_targets 가 비어 있다. (큰 델타 배열을 두 벌 들지 않는다)
 //!   - 원본처럼 노드 matrix 와 CUBICSPLINE 보간, 프리미티브 mode 는 보지 않는다. FBX 는 원본처럼 스킨이 붙은 메시만 그린다.
@@ -59,7 +59,7 @@ use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
 use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
-use crate::graphics3d::material::{ImageDescription, Material, MaterialDescription};
+use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use serde_json::Value;
@@ -611,7 +611,7 @@ pub struct MeshDescription {
 	pub skin_index: usize,
 	/// 머티리얼 서술 인덱스. (None 이면 기본 머티리얼)
 	pub material_index: Option<usize>,
-	/// 머티리얼 이름. (glTF materials 의 name, FBX 는 Material 이름, 없으면 빈 문자열)
+	/// 머티리얼 이름. (glTF materials 의 name, FBX 는 LitMaterial 이름, 없으면 빈 문자열)
 	pub material_name: String,
 	/// 이 메시를 가진 노드 인덱스. (모프 가중치 채널의 대상, 없으면 None)
 	pub node_index: Option<usize>,
@@ -662,7 +662,7 @@ pub struct Drawable {
 	/// 정점 개수.
 	pub vertex_count: usize,
 	/// 머티리얼. (같은 모델의 다른 드로어블이나 다른 곳과 Rc 로 나눠 들 수 있다)
-	pub material: Rc<Material>,
+	pub material: Rc<LitMaterial>,
 	/// 머티리얼 이름. (MeshDescription 의 material_name)
 	pub material_name: String,
 	/// 쓰는 스킨 인덱스.
@@ -1075,7 +1075,7 @@ pub struct SkinnedModel {
 	/// 나눠 쓰는 자산. (올리기 전이나 destroy 뒤에는 None)
 	asset: Option<Rc<SkinnedModelAsset>>,
 	/// get_material 로 갈라진 이 인스턴스의 머티리얼. (destroy 가 지운다)
-	instance_material_list: Vec<Rc<Material>>,
+	instance_material_list: Vec<Rc<LitMaterial>>,
 }
 
 //==============================================================================
@@ -1936,7 +1936,7 @@ impl SkinnedModel {
 		let mut material_description_list = Vec::new();
 		if let Some(material_value_list) = json["materials"].as_array() {
 			for material_value in material_value_list.iter() {
-				let mut description = Material::create_default_description();
+				let mut description = LitMaterial::create_default_description();
 				let pbr_metallic_roughness = &material_value["pbrMetallicRoughness"];
 				if pbr_metallic_roughness.is_object() {
 					if let Some(base_color_factor) = read_float_array(&pbr_metallic_roughness["baseColorFactor"]) {
@@ -2288,7 +2288,7 @@ impl SkinnedModel {
 		// 중립 머티리얼 서술 구성. (FBX phong → 비금속 + 스펙큘러/글로스 근사 경로)
 		let mut material_description_list = Vec::with_capacity(scene_data.material_by_id.len());
 		for fbx_material in scene_data.material_by_id.values().iter() {
-			let mut description = Material::create_default_description();
+			let mut description = LitMaterial::create_default_description();
 			description.base_color_factor = [fbx_material.diffuse_color[0], fbx_material.diffuse_color[1], fbx_material.diffuse_color[2]];
 			description.base_color_image = create_fbx_image_description(fbx_material.diffuse_texture_id);
 			description.normal_image = create_fbx_image_description(fbx_material.normal_texture_id);
@@ -2537,7 +2537,7 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 중립 메시/머티리얼 서술 업로드. (공용, Material 생성 + 버텍스 어레이/드로어블 구성)
+	/// 중립 메시/머티리얼 서술 업로드. (공용, LitMaterial 생성 + 버텍스 어레이/드로어블 구성)
 	/// - 예전 자산은 먼저 놓는다. (destroy, 다시 불러도 새지 않는다)
 	/// - 올린 버퍼, 머티리얼, 모프 텍스처와 지금 노드, 스킨, 클립을 새 자산(SkinnedModelAsset, 참조 수 1)으로 묶고 이 모델이 그 첫 인스턴스가 된다.
 	///
@@ -2561,11 +2561,11 @@ impl SkinnedModel {
 		self.destroy(gl);
 		let mut material_list = Vec::with_capacity(material_description_list.len());
 		for material_description in material_description_list.iter() {
-			let material = Material::create_from_description(gl, shader_program.clone(), material_description)?;
+			let material = LitMaterial::create_from_description(gl, shader_program.clone(), material_description)?;
 			material_list.push(Rc::new(material));
 		}
-		let default_description = Material::create_default_description();
-		let default_material = Rc::new(Material::create_from_description(gl, shader_program.clone(), &default_description)?);
+		let default_description = LitMaterial::create_default_description();
+		let default_material = Rc::new(LitMaterial::create_from_description(gl, shader_program.clone(), &default_description)?);
 
 		let mut buffer_byte_count = 0;
 		let mut template_drawable_list = Vec::with_capacity(mesh_description_list.len());
@@ -3126,7 +3126,7 @@ impl SkinnedModel {
 	/// # 돌려줌
 	/// 바꿨으면 Ok. 드로어블이 없으면 Err.
 	//==============================================================================
-	pub fn set_material(&mut self, drawable_index: usize, material: Rc<Material>) -> Result<(), String> {
+	pub fn set_material(&mut self, drawable_index: usize, material: Rc<LitMaterial>) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		drawable.material = material;
 		Ok(())
@@ -3156,7 +3156,7 @@ impl SkinnedModel {
 	/// }
 	/// ```
 	//==============================================================================
-	pub fn get_material(&mut self, drawable_index: usize) -> Result<Rc<Material>, String> {
+	pub fn get_material(&mut self, drawable_index: usize) -> Result<Rc<LitMaterial>, String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		let is_instance_material = self.instance_material_list.iter().any(|instance_material| Rc::ptr_eq(instance_material, &drawable.material));
 		if !is_instance_material {
@@ -3176,7 +3176,7 @@ impl SkinnedModel {
 	/// # 돌려줌
 	/// 지금 드로어블에 낀 머티리얼. (get_material 로 갈라졌으면 그 사본, set_material 로 바꿨으면 그것) 드로어블이 없으면 Err.
 	//==============================================================================
-	pub fn get_shared_material(&self, drawable_index: usize) -> Result<Rc<Material>, String> {
+	pub fn get_shared_material(&self, drawable_index: usize) -> Result<Rc<LitMaterial>, String> {
 		let drawable = self.drawable_list.get(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		Ok(drawable.material.clone())
 	}
@@ -4793,7 +4793,7 @@ mod tests {
 		assert!(normals.iter().zip(fox_normals.iter()).all(|(smooth, flat)| (*smooth as f64 - *flat).abs() <= 1e-5), "번호 없는 메시의 부드러운 노멀은 평평한 노멀");
 		let base_color_image = material_description_list[0].base_color_image.as_ref().expect("fox texture");
 		assert_eq!(base_color_image.mime_type.as_deref(), Some("image/png"));
-		let (image_width, image_height, pixels) = crate::graphics3d::material::decode_image_bytes(&base_color_image.bytes).expect("fox png");
+		let (image_width, image_height, pixels) = crate::graphics3d::litmaterial::decode_image_bytes(&base_color_image.bytes).expect("fox png");
 		assert_eq!(pixels.len(), (image_width * image_height * 4) as usize);
 
 		// 걷기 클립 중간에서 조인트 행렬이 바인드 포즈와 달라야 한다.

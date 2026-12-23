@@ -10,6 +10,7 @@
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
 //!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고(맥 밖에서는 드라이버가 안 쓰는 샘플러를 빼기도 해 셈이 모자라지 않는지 보고)
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
+//!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, compose_toon_program_sources_with_enabled_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -429,6 +430,36 @@ fn main() {
 	let _subsurface_scattering = with_label("피부 밑 산란 효과", || SubsurfaceScatteringEffect::new(gl).expect("피부 밑 산란 효과"));
 	let _bloom = with_label("블룸 효과", || BloomEffect::new(gl).expect("블룸 효과"));
 	let _multi_level_bloom = with_label("여러 단 블룸 효과", || MultiLevelBloomEffect::new(gl, 5, true).expect("여러 단 블룸 효과"));
+	// 셰이더를 든 재질의 메시 꼴과 빛을 더한 스킨 모형.
+	let mesh_program_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	let mesh_instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).expect("인스턴스 꼴");
+	let mut mesh_program_list = Vec::new();
+	for shader_name in ["vanilla/litMesh", "vanilla/unlit"] {
+		let shader = ShaderLibrary::find(shader_name).expect("메시 꼴 셰이더");
+		for disabled_keyword in ["", "softShadow", "shadowCompare"] {
+			let scene_keyword_list: Vec<&str> = shader.get_scene_keyword_list().iter().map(|keyword| keyword.as_str()).filter(|keyword| *keyword != disabled_keyword).collect();
+			let scene_keyword_mask = Some(shader.read_scene_keyword_mask(&scene_keyword_list).expect("장면 키워드"));
+			let base_request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), scene_keyword_mask, ..ShaderProgramRequest::default() };
+			for (request_name, request) in [
+				("기본", base_request),
+				("모프", ShaderProgramRequest { is_morphed: true, ..base_request }),
+				("인스턴스 꼴", ShaderProgramRequest { instance_layout: Some(&mesh_instance_layout), ..base_request }),
+				("모서리 어둠", ShaderProgramRequest { is_morphed: true, is_lod_faded: true, is_ambient_occlusion: true, ..base_request }),
+			] {
+				let sources = shader.read_program_sources(&request).expect("메시 꼴 소스");
+				mesh_program_list.push(with_label(&format!("{} {} 끔 '{}'", shader_name, request_name, disabled_keyword), || ShaderProgram::create_with_attribute_locations(gl, &sources.vertex_shader, &sources.fragment_shader, &sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect::<Vec<(&str, u32)>>()).expect("메시 꼴 프로그램 링크")));
+			}
+		}
+	}
+	let (mesh_program_count, worst_mesh_samplers) = COUNT_LIST.with(|count_list| (count_list.borrow().len() - mesh_program_start, count_list.borrow()[mesh_program_start..].iter().map(|count| count.fragment_samplers).max().unwrap_or(0)));
+	let mut lit_skinned_renderer = with_label("빛을 더한 스키닝 렌더러", || SkinnedModelRenderer::new(gl, None, None).expect("스키닝 렌더러"));
+	let lit_shadow_atlas = ShadowAtlas::new(gl, 256, 64).expect("그림자 아틀라스");
+	lit_skinned_renderer.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
+	lit_skinned_renderer.get_light_environment_mut().set_point_lights(&[ToonPointLight { position: [0.0, 1.0, 0.0], range: 4.0, casts_shadow: true, ..ToonPointLight::default() }]);
+	lit_skinned_renderer.get_light_environment_mut().set_shadow_atlas(Some(&lit_shadow_atlas), 1.0);
+	let lit_skinned_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	with_label("빛을 더한 스키닝 렌더러 변형", || lit_skinned_renderer.prewarm(&[ShadowFilter::Hard, ShadowFilter::Pcss16]).wait(gl, &mut lit_skinned_renderer));
+	let lit_skinned_program_count = COUNT_LIST.with(|count_list| count_list.borrow().len()) - lit_skinned_start;
 	// 툰 후처리 합성 갈래. (곡선마다 색 표를 건 것과 뺀 것, 합성은 처음 쓸 때 지어 한 프레임씩 그린다)
 	let mut post_process = with_label("툰 후처리", || ToonPostProcess::new(gl, 16, 16).expect("툰 후처리"));
 	let color_lookup = vanilla::ToonColorLookup { size: 2, data: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None };
@@ -498,6 +529,9 @@ fn main() {
 	check(&mut check_count, sampler_mismatch_list.is_empty(), format!("머티리얼 텍스처가 없으면 모든 조합이 한도 안 ({})", sampler_mismatch_list.join("; ")));
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
+	check(&mut check_count, mesh_program_count == 24, format!("셰이더를 든 재질의 메시 꼴 프로그램 24 개 ({})", mesh_program_count));
+	check(&mut check_count, worst_mesh_samplers == 11, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 11 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, {})", worst_mesh_samplers));
+	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	let mut worst_vertex_samplers = 0;
 	let mut morph_program_count = 0;
 	for count in &count_list {

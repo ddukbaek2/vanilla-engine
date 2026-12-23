@@ -26,8 +26,11 @@ pub mod fbxloader;
 pub mod jointblock;
 pub mod drawqueue3d;
 pub mod lightenvironment;
+pub(crate) mod litshader;
+pub mod litmaterial;
 pub mod material;
 pub mod materialbase;
+pub(crate) mod meshshaders;
 pub mod postprocessstack;
 pub mod renderer3d;
 pub mod rendertarget;
@@ -41,6 +44,7 @@ pub mod skinnedmodelrenderer;
 pub mod subsurfacescatteringeffect;
 pub(crate) mod texturequality;
 pub mod toon;
+pub mod unlitmaterial;
 
 // 풀스크린 패스는 core 의 것을 쓴다. (원본 fullscreenpass.js, ScreenEffect 와 같이 쓰는 부품)
 pub use crate::core::fullscreenpass;

@@ -14,7 +14,7 @@
 //!     원본이 다시 정의한 draw / draw_depth / set_shadow_map / set_shadow_strength 는 이 타입의 함수가 먼저 불린다.
 //!     SkinnedModel::load_from_bytes(gl, bytes, &human_skin_renderer) 처럼 기반 렌더러 자리에 그대로 넘길 수 있다. (Deref 강제 변환)
 //!   - 그리기 함수는 기반 렌더러처럼 gl 과 &mut SkinnedModel 을 받고, 바뀐 모프 타깃 업로드를 먼저 한다.
-//!   - 머티리얼 셰이딩 모드 표는 원본 `Map<Material, number>` 처럼 머티리얼 인스턴스(Rc 포인터)를 열쇠로 든다.
+//!   - 머티리얼 셰이딩 모드 표는 원본 `Map<LitMaterial, number>` 처럼 머티리얼 인스턴스(Rc 포인터)를 열쇠로 든다.
 //!   - set_ambient_colors / set_hair_parameters 는 원본 배열 대신 고정 길이 배열을 받는다. set_shadow_sample_count 는 정수를 받아
 //!     원본의 Math.floor 없이 1 ~ 24 로 자른다.
 //!   - set_shadow_map 은 기반 렌더러처럼 행렬 16개를 복사해 둔다. 생성은 셰이더 컴파일 실패를 오류(Result)로 돌려준다.
@@ -22,7 +22,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::material::{Material, TEXTURE_UNIT_BASECOLOR, TEXTURE_UNIT_SHADOWMAP};
+use crate::graphics3d::litmaterial::{LitMaterial, TEXTURE_UNIT_BASECOLOR, TEXTURE_UNIT_SHADOWMAP};
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
@@ -771,7 +771,7 @@ fn compose_skin_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 			Some(ShaderPassSources { vertex_shader: String::from(create_cutout_depth_vertex_shader_source().trim()), fragment_shader: String::from(CUTOUT_DEPTH_FRAGMENTSHADER_SOURCE.trim()), attribute_locations: Vec::new() })
 		}
 		ShaderPass::ShadowCaster => {
-			crate::graphics3d::skinnedmodelrenderer::read_lit_shader().read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() })
+			crate::graphics3d::litshader::read_lit_shader().read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() })
 		}
 		_ => {
 			None
@@ -856,7 +856,7 @@ pub(crate) fn read_skin_shader() -> Rc<Shader> {
 pub struct HumanSkinRenderer {
 	skinned_model_renderer: SkinnedModelRenderer,
 	cutout_depth_shader_program: ShaderProgram,
-	material_shading_modes: Vec<(Rc<Material>, i32)>,
+	material_shading_modes: Vec<(Rc<LitMaterial>, i32)>,
 	shadow_map_texture: Option<GlTexture>,
 	light_view_projection_elements: Option<[f32; 16]>,
 	shadow_strength: f64,
@@ -1562,7 +1562,7 @@ impl HumanSkinRenderer {
 	/// - `material`: 드로어블이 든 머티리얼. (Rc 포인터로 인스턴스를 가린다)
 	/// - `shading_mode`: 셰이딩 모드. (SKIN_SHADING_SKIN, SKIN_SHADING_EYE 같은 상수)
 	//==============================================================================
-	pub fn set_material_shading(&mut self, material: &Rc<Material>, shading_mode: i32) {
+	pub fn set_material_shading(&mut self, material: &Rc<LitMaterial>, shading_mode: i32) {
 		for entry in self.material_shading_modes.iter_mut() {
 			if Rc::ptr_eq(&entry.0, material) {
 				entry.1 = shading_mode;
@@ -1581,7 +1581,7 @@ impl HumanSkinRenderer {
 	/// # 돌려줌
 	/// 등록한 셰이딩 모드. 등록하지 않은 머티리얼이면 SKIN_SHADING_SKIN.
 	//==============================================================================
-	pub fn get_material_shading_mode(&self, material: &Material) -> i32 {
+	pub fn get_material_shading_mode(&self, material: &LitMaterial) -> i32 {
 		for (registered_material, shading_mode) in self.material_shading_modes.iter() {
 			if std::ptr::eq(Rc::as_ptr(registered_material), material) {
 				return *shading_mode;
@@ -1960,7 +1960,7 @@ mod tests {
 	fn texture_units_avoid_reserved_slots() {
 		let unit_list = [SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_MICRO, SKIN_TEXTURE_UNIT_MASKATLAS, SKIN_TEXTURE_UNIT_LAYERNORMAL, SKIN_TEXTURE_UNIT_LAYERCOLOR, SKIN_TEXTURE_UNIT_AUXILIARY];
 		assert_eq!(unit_list, [9, 10, 11, 12, 13, 14]);
-		assert!(unit_list.iter().all(|unit| *unit != crate::graphics3d::skinnedmodelrenderer::MORPH_TEXTURE_UNIT && *unit > crate::graphics3d::material::TEXTURE_UNIT_OPACITY));
+		assert!(unit_list.iter().all(|unit| *unit != crate::graphics3d::skinnedmodelrenderer::MORPH_TEXTURE_UNIT && *unit > crate::graphics3d::litmaterial::TEXTURE_UNIT_OPACITY));
 	}
 
 	//==============================================================================
