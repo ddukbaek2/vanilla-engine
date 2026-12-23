@@ -1059,7 +1059,23 @@ impl LoadedFont {
 	/// 글리프가 있으면 true.
 	//==============================================================================
 	pub fn has_character(&self, character: char) -> bool {
-		self.raster_font.lookup_glyph_index(character) != 0
+		self.raster_font.lookup_glyph_index(character) != 0 || self.has_symbol_character(character)
+	}
+
+	//==============================================================================
+	/// 윈도우 기호 글꼴(Wingdings, Webdings)의 글자인지. (기호 cmap 은 U+F000 ~ U+F0FF 에 그림을 두고, 하프버즈가 U+0000 ~ U+00FF 를 그 자리로 읽는다)
+	//==============================================================================
+	fn has_symbol_character(&self, character: char) -> bool {
+		if character > '\u{FF}' {
+			return false;
+		}
+		let Some(cmap_table) = self.get_shaping_face().tables().cmap
+		else {
+			return false;
+		};
+		cmap_table.subtables.into_iter().any(|subtable| {
+			subtable.platform_id == rustybuzz::ttf_parser::PlatformId::Windows && subtable.encoding_id == 0 && subtable.glyph_index(0xF000 + character as u32).is_some_and(|glyph_id| glyph_id.0 != 0)
+		})
 	}
 
 	//==============================================================================

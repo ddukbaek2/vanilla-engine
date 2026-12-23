@@ -54,6 +54,10 @@
 - glTF 애니메이션의 보간 종류 STEP 과 CUBICSPLINE 을 모두 LINEAR 로 재생하던 것을 고쳤다(원본과 같음). STEP 은 다음 키까지 앞 키의 값을 지키고, CUBICSPLINE 은 키마다의 접선으로 잇고 회전은 셈한 뒤 정규화한다(glTF 2.0 명세 부록 C). 이동, 회전, 크기, 모프 가중치에 모두 걸린다. CUBICSPLINE 은 출력이 키마다 셋이라 값 자체를 잘못 읽고 있었다. AnimationChannel 에 interpolation(AnimationInterpolation: Linear, Step, CubicSpline)을 더했고, 툰의 GLB 읽기(write_skin_pose, read_animation_swing, ToonAnimationChannel 의 is_cubic_spline)와 초안 AnimationClip3D 도 같게 걸린다. LINEAR 클립의 결과는 비트까지 전과 같다.
 - 모프 가중치 채널이 든 GLB 의 뼈대를 write_skin_pose 로 읽을 때 타깃 수가 셋보다 적으면 멈추던(패닉) 것을 고쳤다.
 - 이어진 전각 부호("）。", "」「", "、（" 같은)를 크롬처럼 반 칸 줄인다(데스크탑). 원본은 브라우저가 줄이는데(CSS text-spacing-trim) 러스트는 줄이지 않아 부호 뒤가 글자 크기의 반만큼 넓었고, 같은 글의 너비와 줄바꿈이 웹과 달랐다. 글꼴에 halt 나 chws 기능이 있을 때만 줄이고, 점과 쌍점과 따옴표는 글리프가 놓인 자리로 갈래를 정해 글꼴마다의 차이(번체 글꼴의 가운데 점, 일본어 글꼴의 좁은 따옴표)도 크롬과 같다. 부호가 이어지지 않는 글의 배치는 전과 같다.
+- 맥에서 글꼴 굵기를 크롬처럼 글꼴 파일의 OS/2 표에서 읽는다. CoreText 의 굵기 특성은 어림이라 Hiragino Sans 의 보통 굵기가 W4 가 아니라 W3 로 한 단계 얇게 나오는 것처럼, 맥에 든 글꼴 가운데 서른 남짓에서 굵기 단계가 크롬과 달랐다. 보통 굵기(400)에서 바뀌는 것은 Hiragino Sans(W3 -> W4)와 STHeiti 다.
+- 맥에서 다른 언어의 글꼴 이름("나눔고딕", "ヒラギノ角ゴシック"), 띄어쓰기가 다른 이름("NanumGothic"), PostScript 이름("AvenirNext-Heavy")으로도 글꼴을 찾는다. 영어 가족 이름과 글자가 같을 때만 찾아, 깔린 글꼴이 대체 글꼴로 그려졌다.
+- 글꼴에 없는 글자의 대체 얼굴을 굵기와 기울기마다 따로 고른다. 100 ~ 500 이 답 하나를 나눠 써서, 먼저 얇게 그린 글자는 뒤에 보통 굵기로 그려도 얇았다. 이름으로 찾은 글꼴도 앞서 읽은 다른 굵기의 얼굴이 섞이지 않는다. (Helvetica Neue 의 기울인 200, 500)
+- Wingdings, Webdings 같은 윈도우 기호 글꼴에 영문을 쓰면 크롬처럼 그 글꼴의 그림이 나온다. (대체 글꼴의 영문이 나왔다)
 
 ## 옮기는 법
 

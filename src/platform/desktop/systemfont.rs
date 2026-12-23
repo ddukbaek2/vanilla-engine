@@ -178,6 +178,38 @@ pub fn list_family_font_faces(family_name: &str) -> Vec<FamilyFontFace> {
 }
 
 //==============================================================================
+/// 이름이 집은 얼굴 하나. (폰트 문자열의 이름이 가족이 아니라 PostScript 이름일 때, "AvenirNext-Heavy" 같은)
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamedFontFace {
+	/// 얼굴이 든 가족의 이름.
+	pub(crate) family_name: String,
+	/// 글꼴 파일과 얼굴.
+	pub(crate) source: FontFileSource,
+	/// 굵은 얼굴이면 true.
+	pub(crate) is_bold: bool,
+	/// 기울인 얼굴이면 true.
+	pub(crate) is_italic: bool,
+}
+
+//==============================================================================
+/// PostScript 이름의 얼굴 찾기. (맥만, 가족 이름으로 찾지 못한 뒤에 묻는다. 크롬 맥 MatchFontFamily 의 둘째 단계)
+/// - 청한 굵게와 기울임을 이 얼굴이 가지면 이 얼굴로, 아니면 그 가족에서 고른다. (부르는 쪽이 가른다)
+/// - 윈도우와 리눅스 크롬은 font-family 에서 PostScript 이름을 찾지 않아 None.
+//==============================================================================
+pub(crate) fn find_named_font_face(font_name: &str) -> Option<NamedFontFace> {
+	#[cfg(target_os = "macos")]
+	{
+		platform_font::find_named_font_face(font_name.trim().trim_matches('"'))
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		let _ = font_name;
+		None
+	}
+}
+
+//==============================================================================
 /// 글을 그릴 대체 글꼴 파일 찾기. (운영체제가 고른다, is_color_wanted 면 색 이모지 글꼴을 먼저)
 ///
 /// # 인자
@@ -512,9 +544,13 @@ pub(crate) fn read_system_font_keyword(keyword: &str) -> Option<(String, f32)> {
 //==============================================================================
 #[cfg(target_os = "macos")]
 mod platform_font {
+	use crate::core::textshaping::{calculate_weight_score, BOLD_WEIGHT_THRESHOLD};
 	use crate::core::textstringtexturecache::{FamilyFontFace, FontFileSource};
+	use std::cell::RefCell;
+	use std::collections::HashMap;
+	use std::rc::Rc;
 	use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL};
-	use objc2_core_text::{kCTFontFamilyNameAttribute, kCTFontNameAttribute, kCTFontSymbolicTrait, kCTFontTableOS2, kCTFontTraitsAttribute, kCTFontURLAttribute, kCTFontWeightTrait, kCTFontWidthTrait, CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontTableOptions, CTFontUIFontType};
+	use objc2_core_text::{kCTFontFamilyNameAttribute, kCTFontNameAttribute, kCTFontSymbolicTrait, kCTFontTableFvar, kCTFontTableOS2, kCTFontTraitsAttribute, kCTFontURLAttribute, kCTFontWeightTrait, kCTFontWidthTrait, CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontTableOptions, CTFontUIFontType};
 
 	/// 글꼴을 지을 때의 크기. (파일만 읽으므로 아무 크기나 된다)
 	const LOOKUP_FONT_SIZE: f64 = 16.0;
@@ -533,22 +569,6 @@ mod platform_font {
 	];
 	/// 마지막 대체 글꼴 차례. (font_cache_mac.mm 의 GetLastResortFallbackFont)
 	pub const LAST_RESORT_FAMILY_LIST: [&str; 2] = ["Times", "Lucida Grande"];
-
-	//==============================================================================
-	/// CSS 굵기 → CoreText 굵기 특성. (AppKit NSFontWeight 값, 사이는 곧게 잇는다)
-	//==============================================================================
-	fn convert_weight_trait(weight: u16) -> f64 {
-		const WEIGHT_TABLE: [(f64, f64); 9] = [(100.0, -0.8), (200.0, -0.6), (300.0, -0.4), (400.0, 0.0), (500.0, 0.23), (600.0, 0.3), (700.0, 0.4), (800.0, 0.56), (900.0, 0.62)];
-		let weight = (weight as f64).clamp(100.0, 900.0);
-		for table_index in 1..WEIGHT_TABLE.len() {
-			let (upper_weight, upper_trait) = WEIGHT_TABLE[table_index];
-			if weight <= upper_weight {
-				let (lower_weight, lower_trait) = WEIGHT_TABLE[table_index - 1];
-				return lower_trait + (upper_trait - lower_trait) * (weight - lower_weight) / (upper_weight - lower_weight);
-			}
-		}
-		WEIGHT_TABLE[WEIGHT_TABLE.len() - 1].1
-	}
 
 	//==============================================================================
 	/// 글꼴의 파일과 PostScript 이름.
@@ -584,33 +604,58 @@ mod platform_font {
 	}
 
 	//==============================================================================
+	/// 이름, 굵기, 기울기로 얼굴 고르기. (크롬 font_matcher_mac.mm 의 MatchFontFamily, 그 이름의 글꼴이 없으면 None)
+	/// - 가족의 얼굴에서 기울기를 먼저, 그다음 CSS 굵기 규칙으로 고른다. 가족이 없으면 PostScript 이름으로 찾는다.
+	//==============================================================================
+	fn find_family_face(family_name: &str, weight: u16, is_italic: bool) -> Option<FontFileSource> {
+		let select_face = |face_list: &[FamilyFontFace]| face_list.iter().min_by_key(|face| (face.is_italic != is_italic, calculate_weight_score(face.weight, face.weight, weight))).map(|face| face.source.clone());
+		if let Some(source) = select_face(&read_family_faces(family_name)) {
+			return Some(source);
+		}
+		let named_font_face = find_named_font_face(family_name)?;
+		if (weight < BOLD_WEIGHT_THRESHOLD || named_font_face.is_bold) && (!is_italic || named_font_face.is_italic) {
+			return Some(named_font_face.source);
+		}
+		select_face(&read_family_faces(&named_font_face.family_name))
+	}
+
+	//==============================================================================
 	/// 이름, 굵기, 기울기로 글꼴 짓기. (그 이름의 글꼴이 없으면 None)
-	/// - 너비는 보통(0)을 청한다. (크롬 MatchFontFamily 도 font-stretch normal 로 고른다. 주지 않으면 Papyrus 가 Condensed 로 나온다)
 	//==============================================================================
 	fn create_family_font(family_name: &str, weight: u16, is_italic: bool) -> Option<CFRetained<CTFont>> {
-		let family_text = CFString::from_str(family_name);
-		let weight_number = CFNumber::new_f64(convert_weight_trait(weight));
-		let symbolic_number = CFNumber::new_i64(if is_italic {
-			CTFontSymbolicTraits::ItalicTrait.0 as i64
+		let post_script_name = find_family_face(family_name, weight, is_italic)?.post_script_name?;
+		Some(unsafe { CTFont::with_name(&CFString::from_str(&post_script_name), LOOKUP_FONT_SIZE, std::ptr::null()) })
+	}
+
+	//==============================================================================
+	/// PostScript 이름의 얼굴 찾기. (대소문자를 가리지 않는다. 글꼴 목록에 나오지 않는 감춘 얼굴은 크롬처럼 찾지 않는다)
+	//==============================================================================
+	pub fn find_named_font_face(font_name: &str) -> Option<super::NamedFontFace> {
+		thread_local! {
+			/// 쓸 수 있는 PostScript 이름. (소문자)
+			static AVAILABLE_NAME_SET: std::cell::OnceCell<std::collections::HashSet<String>> = const { std::cell::OnceCell::new() };
 		}
-		else {
-			0
+		let is_available = AVAILABLE_NAME_SET.with(|name_set_cell| {
+			name_set_cell.get_or_init(|| {
+				let name_array = unsafe { objc2_core_text::CTFontManagerCopyAvailablePostScriptNames() };
+				let name_array: &CFArray<CFString> = unsafe { name_array.cast_unchecked() };
+				name_array.iter().map(|name| name.to_string().to_lowercase()).collect()
+			}).contains(&font_name.to_lowercase())
 		});
-		let width_number = CFNumber::new_f64(0.0);
-		let trait_key_list: [&CFString; 3] = unsafe { [kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSymbolicTrait] };
-		let trait_value_list: [&CFType; 3] = [&weight_number, &width_number, &symbolic_number];
-		let trait_dictionary = CFDictionary::<CFString, CFType>::from_slices(&trait_key_list, &trait_value_list);
-		let attribute_key_list: [&CFString; 2] = unsafe { [kCTFontFamilyNameAttribute, kCTFontTraitsAttribute] };
-		let attribute_value_list: [&CFType; 2] = [&family_text, &trait_dictionary];
-		let attribute_dictionary = CFDictionary::<CFString, CFType>::from_slices(&attribute_key_list, &attribute_value_list);
-		let font_descriptor = unsafe { CTFontDescriptor::with_attributes(attribute_dictionary.as_ref()) };
-		let font = unsafe { CTFont::with_font_descriptor(&font_descriptor, LOOKUP_FONT_SIZE, std::ptr::null()) };
-		// 찾지 못하면 CoreText 는 다른 글꼴을 준다. CSS 처럼 이름이 맞을 때만 쓴다.
-		let found_family_name = unsafe { font.family_name() }.to_string();
-		if !found_family_name.eq_ignore_ascii_case(family_name) {
+		if !is_available {
 			return None;
 		}
-		Some(font)
+		let font = unsafe { CTFont::with_name(&CFString::from_str(font_name), LOOKUP_FONT_SIZE, std::ptr::null()) };
+		if !unsafe { font.post_script_name() }.to_string().eq_ignore_ascii_case(font_name) {
+			return None;
+		}
+		let symbolic_traits = unsafe { font.symbolic_traits() };
+		Some(super::NamedFontFace {
+			family_name: unsafe { font.family_name() }.to_string(),
+			source: read_font_file(&font)?,
+			is_bold: symbolic_traits.contains(CTFontSymbolicTraits::BoldTrait),
+			is_italic: symbolic_traits.contains(CTFontSymbolicTraits::ItalicTrait),
+		})
 	}
 
 	//==============================================================================
@@ -623,26 +668,58 @@ mod platform_font {
 				create_system_ui_font(weight, is_italic)?
 			}
 			_ => {
-				create_family_font(family_name, weight, is_italic)?
+				return find_family_face(family_name, weight, is_italic);
 			}
 		};
 		read_font_file(&font)
 	}
 
 	//==============================================================================
-	/// CoreText 굵기 특성 → CSS 굵기. (convert_weight_trait 표에서 가장 가까운 것)
+	/// CoreText 굵기 특성 → CSS 굵기. (크롬 font_matcher_mac.mm 의 ToCssFontWeight, 구간 밖은 400)
 	//==============================================================================
 	fn convert_trait_weight(weight_trait: f64) -> u16 {
-		const WEIGHT_TABLE: [(u16, f64); 9] = [(100, -0.8), (200, -0.6), (300, -0.4), (400, 0.0), (500, 0.23), (600, 0.3), (700, 0.4), (800, 0.56), (900, 0.62)];
-		WEIGHT_TABLE.iter().min_by(|first, second| (first.1 - weight_trait).abs().total_cmp(&(second.1 - weight_trait).abs())).map(|entry| entry.0).unwrap_or(400)
+		const UPPER_TRAIT_TABLE: [(f64, u16); 9] = [(-0.70, 100), (-0.45, 200), (-0.10, 300), (0.10, 400), (0.27, 500), (0.35, 600), (0.50, 700), (0.60, 800), (1.0, 900)];
+		if weight_trait < -1.0 {
+			return 400;
+		}
+		UPPER_TRAIT_TABLE.iter().find(|entry| weight_trait <= entry.0).map(|entry| entry.1).unwrap_or(400)
 	}
 
 	//==============================================================================
 	/// 글꼴 이름의 모든 얼굴. (CTFontDescriptorCreateMatchingFontDescriptors 로 가족의 얼굴을 모아 파일, 굵기 특성, 기울임을 읽는다)
 	/// - 너비가 보통에 가장 가까운 얼굴만 둔다. (크롬도 font-stretch normal 로 고른다, Helvetica Neue 의 Condensed 얼굴이 굵기 후보에 끼지 않게)
+	/// - 굵기는 글꼴 파일의 OS/2 표에서 읽는다. CoreText 의 굵기 특성은 어림이라 Hiragino Sans 의 W3 과 W4 가 밀리고 PingFang SC 의 Thin 과 Light 가 겹친다. (크롬 158 의 MacFontWeightFromOS2)
+	///   가변 글꼴은 이름 붙은 얼굴들이 OS/2 표 하나를 같이 써서 굵기 특성으로 본다.
 	/// - system-ui 와 BlinkMacSystemFont 는 시스템 UI 글꼴이라 나열하지 않는다. (청한 굵기를 wght 축 값으로 짓는다)
 	//==============================================================================
 	pub fn list_family_font_faces(family_name: &str) -> Vec<FamilyFontFace> {
+		read_family_faces(family_name).to_vec()
+	}
+
+	//==============================================================================
+	/// 글꼴 이름의 모든 얼굴 기억. (이름마다 한 번만 훑는다, 대체 글꼴은 글자마다 첫 글꼴을 다시 고른다. 없는 이름은 기억하지 않는다)
+	//==============================================================================
+	fn read_family_faces(family_name: &str) -> Rc<[FamilyFontFace]> {
+		thread_local! {
+			static FAMILY_FACE_TABLE: RefCell<HashMap<String, Rc<[FamilyFontFace]>>> = RefCell::new(HashMap::new());
+		}
+		let family_key = family_name.to_lowercase();
+		if let Some(face_list) = FAMILY_FACE_TABLE.with(|table_cell| table_cell.borrow().get(&family_key).cloned()) {
+			return face_list;
+		}
+		let face_list: Rc<[FamilyFontFace]> = Rc::from(collect_family_faces(family_name));
+		if !face_list.is_empty() {
+			FAMILY_FACE_TABLE.with(|table_cell| table_cell.borrow_mut().insert(family_key, face_list.clone()));
+		}
+		face_list
+	}
+
+	//==============================================================================
+	/// 글꼴 이름의 모든 얼굴 모으기.
+	/// - CoreText 는 글꼴의 name 표에 든 어느 언어의 이름이든("나눔고딕", "NanumGothic", "ヒラギノ角ゴシック") 받아 영어 이름의 가족을 준다. 없는 이름이면 빈 목록이다.
+	/// - 같은 이름에 감춘 가족(점으로 시작하는 이름)이 섞여 오면 뺀다.
+	//==============================================================================
+	fn collect_family_faces(family_name: &str) -> Vec<FamilyFontFace> {
 		if matches!(family_name.to_lowercase().as_str(), "system-ui" | "blinkmacsystemfont") {
 			return Vec::new();
 		}
@@ -660,7 +737,7 @@ mod platform_font {
 			}
 		};
 		let descriptor_array: &CFArray<CTFontDescriptor> = unsafe { descriptor_array.cast_unchecked() };
-		let mut face_list: Vec<(FamilyFontFace, f64, u16)> = Vec::new();
+		let mut face_list: Vec<(FamilyFontFace, f64)> = Vec::new();
 		for descriptor in descriptor_array.iter() {
 			let found_family_name = match unsafe { descriptor.attribute(kCTFontFamilyNameAttribute) }.and_then(|value| value.downcast::<CFString>().ok()) {
 				Some(found_family_name) => {
@@ -670,7 +747,7 @@ mod platform_font {
 					continue;
 				}
 			};
-			if !found_family_name.eq_ignore_ascii_case(family_name) {
+			if found_family_name.starts_with('.') && !family_name.starts_with('.') {
 				continue;
 			}
 			let path = match unsafe { descriptor.attribute(kCTFontURLAttribute) }.and_then(|value| value.downcast::<CFURL>().ok()).and_then(|url| url.to_file_path()) {
@@ -699,44 +776,38 @@ mod platform_font {
 						face_index: None,
 						post_script_name,
 					},
-					weight: convert_trait_weight(weight_trait),
+					weight: read_os2_weight(&descriptor).unwrap_or_else(|| convert_trait_weight(weight_trait)),
 					is_italic: symbolic_traits & CTFontSymbolicTraits::ItalicTrait.0 != 0,
 				},
 				width_trait.abs(),
-				read_os2_weight(&descriptor),
 			));
 		}
 		let minimum_width = face_list.iter().map(|face| face.1).fold(f64::MAX, f64::min);
-		let mut face_list: Vec<(FamilyFontFace, f64, u16)> = face_list.into_iter().filter(|face| face.1 <= minimum_width + 0.001).collect();
-		// CoreText 의 굵기 특성은 거칠어 Apple SD Gothic Neo 의 ExtraBold 와 Heavy 가 같은 0.56 이다. 같은 굵기에 얼굴이 여럿이면 OS/2 굵기 차례로 위 굵기에 하나씩 올려 붙인다.
-		// (크롬은 굵기 800 에 ExtraBold, 900 에 Heavy 를 고른다)
-		face_list.sort_by_key(|face| (face.0.is_italic, face.0.weight, face.2));
-		for face_index in 1..face_list.len() {
-			let (previous, current) = (face_list[face_index - 1].0.clone(), face_list[face_index].0.clone());
-			if current.is_italic == previous.is_italic && current.weight <= previous.weight && current.source != previous.source {
-				face_list[face_index].0.weight = (previous.weight + 100).min(900);
-			}
-		}
-		face_list.into_iter().map(|face| face.0).collect()
+		face_list.into_iter().filter(|face| face.1 <= minimum_width + 0.001).map(|face| face.0).collect()
 	}
 
 	//==============================================================================
-	/// 글꼴 서술자의 OS/2 굵기 분류. (usWeightClass, 못 읽으면 0)
+	/// 글꼴 서술자의 OS/2 굵기 분류. (usWeightClass, 크롬 Os2WeightFromCTFont)
+	/// - 1 ~ 9 는 옛 트루타입 글꼴의 값이라 100 을 곱한다. 가변 글꼴(fvar 표가 있음)이거나 표가 없거나 값이 어긋나면 None.
 	//==============================================================================
-	fn read_os2_weight(descriptor: &CTFontDescriptor) -> u16 {
+	fn read_os2_weight(descriptor: &CTFontDescriptor) -> Option<u16> {
 		let font = unsafe { CTFont::with_font_descriptor(descriptor, LOOKUP_FONT_SIZE, std::ptr::null()) };
-		match unsafe { font.table(kCTFontTableOS2, CTFontTableOptions::NoOptions) } {
-			Some(table_data) => {
-				let bytes = table_data.to_vec();
-				if bytes.len() >= 6 {
-					u16::from_be_bytes([bytes[4], bytes[5]])
-				}
-				else {
-					0
-				}
+		if unsafe { font.table(kCTFontTableFvar, CTFontTableOptions::NoOptions) }.is_some() {
+			return None;
+		}
+		let bytes = unsafe { font.table(kCTFontTableOS2, CTFontTableOptions::NoOptions) }?.to_vec();
+		if bytes.len() < 6 {
+			return None;
+		}
+		match u16::from_be_bytes([bytes[4], bytes[5]]) {
+			weight @ 10..=1000 => {
+				Some(weight)
 			}
-			None => {
-				0
+			weight @ 1..=9 => {
+				Some(weight * 100)
+			}
+			_ => {
+				None
 			}
 		}
 	}

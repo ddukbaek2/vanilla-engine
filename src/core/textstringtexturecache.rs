@@ -530,6 +530,8 @@ struct SystemFontCandidate {
 	weight: u16,
 	is_italic: bool,
 	source: FontFileSource,
+	/// 읽은 얼굴의 자리. (SystemFontFamily 의 face_list, 아직 읽지 않았거나 읽지 못하면 None)
+	face_position: Option<usize>,
 	is_loaded: bool,
 }
 
@@ -539,6 +541,8 @@ struct SystemFontCandidate {
 #[derive(Default)]
 struct SystemFontFamily {
 	candidate_list: Vec<SystemFontCandidate>,
+	/// 이름이 얼굴 하나를 집었으면(PostScript 이름) 그 후보의 자리와 굵은지, 기울었는지. (청한 굵게와 기울임을 그 얼굴이 가지면 그것만 쓴다)
+	named_candidate: Option<(usize, bool, bool)>,
 	face_list: Vec<RegisteredFontFace>,
 }
 
@@ -556,11 +560,11 @@ struct SystemFontState {
 	chain_name_list: Vec<String>,
 	/// 이름(소문자) → 찾은 글꼴. (None 은 운영체제에 없는 이름)
 	family_table: HashMap<String, Option<SystemFontFamily>>,
-	/// 이미 물어본 대체 글꼴. (바탕 열쇠, 글자, 굵게, 기울임, 색)
-	fallback_query_set: std::collections::HashSet<(String, char, bool, bool, bool)>,
+	/// 이미 물어본 대체 글꼴. (바탕 열쇠, 글자, 색)
+	fallback_query_set: std::collections::HashSet<(String, char, bool)>,
 	/// 운영체제가 고른 대체 글꼴 얼굴. (source_key 가 같은 것끼리 한 이름으로 고른다)
 	fallback_face_list: Vec<RegisteredFontFace>,
-	/// 대체 글꼴 얼굴마다 물은 바탕의 열쇠. (fallback_face_list 와 같은 차례, 크롬은 첫 글꼴과 폰트 문자열마다 대체를 따로 고른다)
+	/// 대체 글꼴 얼굴마다 물은 바탕의 열쇠. (fallback_face_list 와 같은 차례, 크롬은 첫 글꼴과 폰트 문자열마다 대체를 따로 고른다. 굵기와 기울기도 든다)
 	fallback_base_key_list: Vec<String>,
 	/// 운영체제가 준 파일과 얼굴을 읽은 자리. (바탕 열쇠, 준 파일과 얼굴, 굵기, 기울임, fallback_face_list 의 차례. 같은 답이면 다시 읽지 않고 글자 범위만 더한다)
 	fallback_source_memo_list: Vec<(String, FontFileSource, u16, bool, usize)>,
@@ -1246,6 +1250,7 @@ impl TextStringTextureCache {
 					weight,
 					is_italic,
 					source,
+					face_position: None,
 					is_loaded: false,
 				});
 			}
@@ -1301,20 +1306,26 @@ impl TextStringTextureCache {
 			}
 		};
 		// 청한 기울기를 먼저, 그다음 굵기로 가장 맞는 후보를 아직 읽지 않았으면 읽는다.
-		let best_candidate_index = (0..system_font_family.candidate_list.len()).min_by_key(|candidate_index| {
+		let named_candidate_index = system_font_family.named_candidate.and_then(|(candidate_index, is_bold, is_italic)| {
+			((desired_weight < textshaping::BOLD_WEIGHT_THRESHOLD || is_bold) && (!is_italic_desired || is_italic)).then_some(candidate_index)
+		});
+		let best_candidate_index = named_candidate_index.or_else(|| (0..system_font_family.candidate_list.len()).min_by_key(|candidate_index| {
 			let candidate = &system_font_family.candidate_list[*candidate_index];
 			(candidate.is_italic != is_italic_desired, textshaping::calculate_weight_score(candidate.weight, candidate.weight, desired_weight))
-		});
+		}));
 		if let Some(candidate_index) = best_candidate_index {
 			if !system_font_family.candidate_list[candidate_index].is_loaded {
 				system_font_family.candidate_list[candidate_index].is_loaded = true;
 				let candidate = &system_font_family.candidate_list[candidate_index];
 				match load_system_font_face(&mut state.shared_bytes_table, &candidate.source, candidate.weight, candidate.is_italic) {
-					Ok(registered_font_face) => {
-						let is_duplicate = system_font_family.face_list.iter().any(|face| Rc::ptr_eq(face.font.get_font_bytes(), registered_font_face.font.get_font_bytes()) && face.font.get_face_index() == registered_font_face.font.get_face_index() && face.descriptors == registered_font_face.descriptors);
-						if !is_duplicate {
+					Ok(mut registered_font_face) => {
+						// 운영체제가 기울인 얼굴이라 한 것은 글꼴 파일에 기울임 표시가 없어도(Helvetica Neue 의 ThinItalic) 기울인 얼굴이다. (가짜 기울임을 겹쳐 입히지 않는다)
+						registered_font_face.descriptors.is_italic |= candidate.is_italic;
+						let loaded_position = system_font_family.face_list.iter().position(|face| Rc::ptr_eq(face.font.get_font_bytes(), registered_font_face.font.get_font_bytes()) && face.font.get_face_index() == registered_font_face.font.get_face_index() && face.descriptors == registered_font_face.descriptors);
+						if loaded_position.is_none() {
 							system_font_family.face_list.push(registered_font_face);
 						}
+						system_font_family.candidate_list[candidate_index].face_position = Some(loaded_position.unwrap_or(system_font_family.face_list.len() - 1));
 					}
 					Err(error) => {
 						eprintln!("TextStringTextureCache: {} ({})", error, candidate.source.path.display());
@@ -1341,7 +1352,21 @@ impl TextStringTextureCache {
 		if system_font_family.face_list.is_empty() {
 			return false;
 		}
-		let face_reference_list: Vec<&RegisteredFontFace> = system_font_family.face_list.iter().collect();
+		// 고른 후보의 얼굴만 쓴다. (앞서 다른 굵기로 읽은 얼굴이 끼면 그린 차례에 따라 얼굴이 달라진다. 시스템 UI 글꼴은 위에서 굵기마다 지은 인스턴스에서 고른다)
+		let chosen_position = if matches!(family_key, "system-ui" | "blinkmacsystemfont") {
+			None
+		}
+		else {
+			best_candidate_index.and_then(|candidate_index| system_font_family.candidate_list[candidate_index].face_position)
+		};
+		let face_reference_list: Vec<&RegisteredFontFace> = match chosen_position {
+			Some(face_position) => {
+				vec![&system_font_family.face_list[face_position]]
+			}
+			None => {
+				system_font_family.face_list.iter().collect()
+			}
+		};
 		textshaping::select_font_faces(&face_reference_list, desired_weight, is_italic_desired, output_list);
 		true
 	}
@@ -1375,7 +1400,8 @@ impl TextStringTextureCache {
 			}
 		};
 		// 대체가 무엇에 따라 달라지는지가 운영체제마다 다르다. (맥은 첫 글꼴, 윈도우는 폰트 문자열의 첫 이름과 monospace, 리눅스는 글자만. 같은 답을 다시 묻지 않는다)
-		let key = if cfg!(all(target_os = "macos", not(vanilla_external_platform))) {
+		// 굵기와 기울기는 어디서나 물음에 든다. (먼저 그린 굵기의 답을 다른 굵기가 쓰면 그린 차례에 따라 얼굴이 달라진다)
+		let base_key = if cfg!(all(target_os = "macos", not(vanilla_external_platform))) {
 			primary_identity
 		}
 		else if cfg!(all(target_os = "windows", not(vanilla_external_platform))) {
@@ -1385,7 +1411,7 @@ impl TextStringTextureCache {
 			String::new()
 		};
 		FallbackBaseInfo {
-			key,
+			key: format!("{}\u{1f}{}\u{1f}{}", base_key, font_description.font_weight, font_description.is_italic),
 			primary_family_name,
 			primary_font,
 			first_family_name,
@@ -1395,13 +1421,12 @@ impl TextStringTextureCache {
 
 	//==============================================================================
 	/// 글의 글자가 운영체제 대체 글꼴로 그려지게 하기. (어느 얼굴에도 없는 글자를 운영체제에 묻는다, 같은 물음은 한 번)
-	/// - 굵게를 청했는데 그 글자를 가진 대체 얼굴이 모두 600 아래면 굵은 대체 얼굴을 따로 묻는다. (크롬도 굵기를 주고 대체 글꼴을 고른다)
+	/// - 굵기와 기울기마다 따로 묻는다. (바탕 열쇠에 든다, 크롬도 굵기를 주고 대체 글꼴을 고른다)
 	//==============================================================================
 	fn ensure_system_fallback_coverage(&self, text: &str, font_description: &FontDescription, resolved_face_list: &[ResolvedFontFace]) {
 		if !self.system_font_state.borrow().is_fallback_enabled {
 			return;
 		}
-		let is_bold_desired = font_description.font_weight >= textshaping::BOLD_WEIGHT_THRESHOLD;
 		let fallback_base_info = self.read_fallback_base_info(font_description, resolved_face_list);
 		for grapheme in text.graphemes(true) {
 			let is_emoji_grapheme = textshaping::is_emoji_presentation(grapheme);
@@ -1440,14 +1465,14 @@ impl TextStringTextureCache {
 			if is_resolved_covered {
 				continue;
 			}
-			let query_key = (fallback_base_info.key.clone(), character, is_bold_desired, font_description.is_italic, is_emoji_grapheme);
+			let query_key = (fallback_base_info.key.clone(), character, is_emoji_grapheme);
 			{
 				let system_font_state = self.system_font_state.borrow();
 				if system_font_state.fallback_query_set.contains(&query_key) {
 					continue;
 				}
-				let covering_face_list: Vec<&RegisteredFontFace> = system_font_state.fallback_face_list.iter().zip(system_font_state.fallback_base_key_list.iter()).filter(|(face, base_key)| **base_key == fallback_base_info.key && face.descriptors.contains_character(character) && is_covered_by_face(face)).map(|(face, _)| face).collect();
-				if !covering_face_list.is_empty() && (!is_bold_desired || covering_face_list.iter().any(|face| face.descriptors.maximum_weight >= textshaping::BOLD_WEIGHT_THRESHOLD)) {
+				let is_covered = system_font_state.fallback_face_list.iter().zip(system_font_state.fallback_base_key_list.iter()).any(|(face, base_key)| **base_key == fallback_base_info.key && face.descriptors.contains_character(character) && is_covered_by_face(face));
+				if is_covered {
 					continue;
 				}
 			}
@@ -4014,6 +4039,23 @@ fn find_system_font_family(family_key: &str) -> Option<SystemFontFamily> {
 		let mut system_font_family = SystemFontFamily::default();
 		// 가족의 모든 굵기 얼굴을 후보로 둔다. (얼굴은 CSS 굵기 규칙으로 고른다, 크롬 FontCache 의 글꼴 고르기) 얼굴을 나열하지 못하는 이름(시스템 UI 글꼴)은 보통, 굵게 둘만 묻는다.
 		let mut face_list = crate::platform::list_family_font_faces(family_key);
+		// 가족에 없는 이름이면 얼굴 하나를 집는 이름(맥의 PostScript 이름)인지 본다. 그 얼굴이 청한 굵게나 기울임을 갖지 않을 때 고를 가족의 얼굴도 함께 든다.
+		let named_font_face = if face_list.is_empty() {
+			crate::platform::systemfont::find_named_font_face(family_key)
+		}
+		else {
+			None
+		};
+		if let Some(named_font_face) = &named_font_face {
+			face_list = crate::platform::list_family_font_faces(&named_font_face.family_name);
+			if !face_list.iter().any(|face| face.source == named_font_face.source) {
+				face_list.push(FamilyFontFace {
+					source: named_font_face.source.clone(),
+					weight: if named_font_face.is_bold { 700 } else { 400 },
+					is_italic: named_font_face.is_italic,
+				});
+			}
+		}
 		if face_list.is_empty() {
 			for (weight, is_italic) in [(400, false), (700, false), (400, true), (700, true)] {
 				if let Some(source) = crate::platform::find_family_font_file(family_key, weight, is_italic) {
@@ -4031,11 +4073,15 @@ fn find_system_font_family(family_key: &str) -> Option<SystemFontFamily> {
 				weight: face.weight,
 				is_italic: face.is_italic,
 				source: face.source,
+				face_position: None,
 				is_loaded: false,
 			});
 		}
 		if system_font_family.candidate_list.is_empty() {
 			return None;
+		}
+		if let Some(named_font_face) = named_font_face {
+			system_font_family.named_candidate = system_font_family.candidate_list.iter().position(|candidate| candidate.source == named_font_face.source).map(|candidate_index| (candidate_index, named_font_face.is_bold, named_font_face.is_italic));
 		}
 		Some(system_font_family)
 	}
@@ -4158,7 +4204,9 @@ fn load_system_font_face(shared_bytes_table: &mut HashMap<std::path::PathBuf, st
 	let font = LoadedFont::create_from_shared_bytes(font_bytes, face_index, &variation_list)?.with_source_path(source.path.clone()).with_optical_sizing_auto(cfg!(all(target_os = "macos", not(vanilla_external_platform))));
 	if variation_list.is_empty() && textshaping::read_weight_axis_range(font.get_font_bytes(), face_index).is_none() {
 		let shaping_face = font.get_shaping_face();
-		font_face_descriptors.set_weight(shaping_face.weight().to_number());
+		// 1 ~ 9 는 옛 트루타입 글꼴의 값이라 100 을 곱한다. (크롬 Os2WeightFromCTFont)
+		let weight_number = shaping_face.weight().to_number();
+		font_face_descriptors.set_weight(if (1..=9).contains(&weight_number) { weight_number * 100 } else { weight_number });
 	}
 	font_face_descriptors.is_italic = font.get_shaping_face().is_italic();
 	Ok(RegisteredFontFace {
@@ -5721,12 +5769,15 @@ mod tests {
 	//==============================================================================
 	/// 시스템 글꼴 가족의 굵기 얼굴 고르기: 굵기마다 고른 얼굴 이름이 크롬 158 과 같다. (맥만, 글꼴이 있을 때)
 	/// - 크롬 값은 헤드리스 크롬 CDP 의 CSS.getPlatformFontsForNode 가 같은 글꼴 문자열에서 낸 PostScript 이름이다. 굵기 100 ~ 900, 바른 꼴과 기울임.
-	/// - 200, 300, 500 같은 굵기도 가족의 이름 붙은 굵기(UltraLight, Light, Medium)를 CSS 굵기 규칙으로 고르고, 400 과 700 은 전과 같다.
+	/// - 200, 300, 500 같은 굵기도 가족의 이름 붙은 굵기(UltraLight, Light, Medium)를 CSS 굵기 규칙으로 고른다. 굵기는 글꼴 파일의 OS/2 표라 Hiragino Sans 의 400 은 W4 다.
 	//==============================================================================
 	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 	#[test]
 	fn system_font_family_weight_faces_match_chrome_on_macos() {
-		let chrome_table: [(&str, bool, [&str; 9]); 6] = [
+		let chrome_table: [(&str, bool, [&str; 9]); 9] = [
+			("Hiragino Sans", false, ["HiraginoSans-W0", "HiraginoSans-W1", "HiraginoSans-W3", "HiraginoSans-W4", "HiraginoSans-W5", "HiraginoSans-W6", "HiraginoSans-W7", "HiraginoSans-W8", "HiraginoSans-W9"]),
+			("Hiragino Mincho ProN", false, ["HiraMinProN-W3", "HiraMinProN-W3", "HiraMinProN-W3", "HiraMinProN-W3", "HiraMinProN-W3", "HiraMinProN-W6", "HiraMinProN-W6", "HiraMinProN-W6", "HiraMinProN-W6"]),
+			("Avenir", false, ["Avenir-Light", "Avenir-Light", "Avenir-Light", "Avenir-Book", "Avenir-Medium", "Avenir-Black", "Avenir-Black", "Avenir-Black", "Avenir-Heavy"]),
 			("Helvetica Neue", false, ["HelveticaNeue-UltraLight", "HelveticaNeue-Thin", "HelveticaNeue-Light", "HelveticaNeue", "HelveticaNeue-Medium", "HelveticaNeue-Bold", "HelveticaNeue-Bold", "HelveticaNeue-Bold", "HelveticaNeue-Bold"]),
 			("Helvetica Neue", true, ["HelveticaNeue-UltraLightItalic", "HelveticaNeue-ThinItalic", "HelveticaNeue-LightItalic", "HelveticaNeue-Italic", "HelveticaNeue-MediumItalic", "HelveticaNeue-BoldItalic", "HelveticaNeue-BoldItalic", "HelveticaNeue-BoldItalic", "HelveticaNeue-BoldItalic"]),
 			("Apple SD Gothic Neo", false, ["AppleSDGothicNeo-Thin", "AppleSDGothicNeo-UltraLight", "AppleSDGothicNeo-Light", "AppleSDGothicNeo-Regular", "AppleSDGothicNeo-Medium", "AppleSDGothicNeo-SemiBold", "AppleSDGothicNeo-Bold", "AppleSDGothicNeo-ExtraBold", "AppleSDGothicNeo-Heavy"]),
@@ -5750,6 +5801,97 @@ mod tests {
 					parsed_face.names().into_iter().find(|name| name.name_id == rustybuzz::ttf_parser::name_id::POST_SCRIPT_NAME).map(|name| name.to_string().unwrap_or_else(|| name.name.iter().map(|byte| *byte as char).collect()))
 				}).unwrap_or_default();
 				assert_eq!(&post_script_name, expected_name, "{} 굵기 {} 기울임 {}", family_name, weight, is_italic);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 글자를 그리는 얼굴의 PostScript 이름. (시험용, 글꼴 문자열로 고른 얼굴 가운데 그 글자를 가진 첫 얼굴)
+	//==============================================================================
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+	fn read_drawn_face_name(text_string_texture_cache: &TextStringTextureCache, font_string: &str, character: char) -> String {
+		let face_list = text_string_texture_cache.resolve_covering_face_list(&character.to_string(), &parse_font_string(font_string));
+		let face = face_list.iter().find(|face| face.descriptors.contains_character(character) && face.font.has_character(character)).expect("글자를 가진 얼굴");
+		let parsed_face = rustybuzz::ttf_parser::Face::parse(face.font.get_font_bytes(), face.font.get_face_index()).expect("글꼴");
+		let name = parsed_face.names().into_iter().find(|name| name.name_id == rustybuzz::ttf_parser::name_id::POST_SCRIPT_NAME).map(|name| name.to_string().unwrap_or_else(|| name.name.iter().map(|byte| *byte as char).collect()));
+		name.unwrap_or_default()
+	}
+
+	//==============================================================================
+	/// 글꼴 이름 찾기: 다른 언어의 이름, 띄어쓰기가 다른 이름, PostScript 이름이 크롬 159 와 같은 얼굴을 고른다. (맥만, 글꼴이 있을 때)
+	/// - PostScript 이름은 그 얼굴이 청한 굵게와 기울임을 가지면 그 얼굴이고, 아니면 그 가족에서 고른다.
+	//==============================================================================
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+	#[test]
+	fn localized_and_post_script_family_names_match_chrome_on_macos() {
+		let chrome_table = [
+			("Hiragino Sans", "400 16px \"ヒラギノ角ゴシック\"", "HiraginoSans-W4"),
+			("Hiragino Sans", "700 16px \"ヒラギノ角ゴシック\"", "HiraginoSans-W7"),
+			("Hiragino Sans", "400 16px \"HiraginoSans-W6\"", "HiraginoSans-W6"),
+			("Hiragino Sans", "400 16px \"HiraginoSans-W3\"", "HiraginoSans-W3"),
+			("Hiragino Sans", "700 16px \"HiraginoSans-W3\"", "HiraginoSans-W7"),
+			("Nanum Gothic", "400 16px 나눔고딕", "NanumGothic"),
+			("Nanum Gothic", "400 16px NanumGothic", "NanumGothic"),
+			("Nanum Gothic", "700 16px \"나눔고딕\"", "NanumGothicExtraBold"),
+			("Nanum Gothic", "400 16px NanumGothicBold", "NanumGothicBold"),
+			("Avenir Next", "400 16px avenirnext-heavy", "AvenirNext-Heavy"),
+			("Avenir Next", "italic 400 16px AvenirNext-Heavy", "AvenirNext-Italic"),
+			("Helvetica Neue", "400 16px HelveticaNeue-Light", "HelveticaNeue-Light"),
+			("Helvetica Neue", "900 16px HelveticaNeue-Light", "HelveticaNeue-Bold"),
+			("Helvetica Neue", "400 16px HelveticaNeue-LightItalic", "HelveticaNeue-LightItalic"),
+		];
+		let mut text_string_texture_cache = TextStringTextureCache::new();
+		text_string_texture_cache.set_system_font_chain(vec![String::from("Helvetica Neue")]);
+		for (family_name, font_string, expected_name) in chrome_table {
+			if crate::platform::list_family_font_faces(family_name).is_empty() {
+				continue;
+			}
+			assert_eq!(read_drawn_face_name(&text_string_texture_cache, font_string, 'A'), expected_name, "{}", font_string);
+		}
+		assert!(crate::platform::find_family_font_file("NoSuchFamily-Bold", 400, false).is_none());
+	}
+
+	//==============================================================================
+	/// 얼굴은 그린 차례를 타지 않는다: 먼저 얇게, 굵게 그린 뒤에도 굵기마다 크롬 159 와 같은 얼굴이다. (맥만, 글꼴이 있을 때)
+	/// - 대체 글꼴(태국어 Thonburi)은 굵기마다 따로 묻고, 이름으로 찾은 글꼴은 고른 후보의 얼굴만 쓴다. (Helvetica Neue 의 ThinItalic 은 글꼴 파일에 기울임 표시가 없다)
+	//==============================================================================
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+	#[test]
+	fn drawn_faces_do_not_depend_on_drawing_order_on_macos() {
+		let chrome_table = [
+			("Thonburi", 'ภ', "", [(100, "Thonburi-Light"), (900, "Thonburi-Bold"), (400, "Thonburi"), (500, "Thonburi-Bold"), (300, "Thonburi-Light")]),
+			("Helvetica Neue", 'A', "italic ", [(100, "HelveticaNeue-UltraLightItalic"), (400, "HelveticaNeue-Italic"), (200, "HelveticaNeue-ThinItalic"), (500, "HelveticaNeue-MediumItalic"), (300, "HelveticaNeue-LightItalic")]),
+		];
+		let mut text_string_texture_cache = TextStringTextureCache::new();
+		text_string_texture_cache.set_system_font_chain(vec![String::from("Helvetica Neue")]);
+		text_string_texture_cache.set_system_font_fallback_enabled(true);
+		for (family_name, character, style_prefix, expected_list) in chrome_table {
+			if crate::platform::list_family_font_faces(family_name).is_empty() {
+				continue;
+			}
+			for (weight, expected_name) in expected_list {
+				let font_string = format!("{}{} 16px \"Helvetica Neue\"", style_prefix, weight);
+				assert_eq!(read_drawn_face_name(&text_string_texture_cache, &font_string, character), expected_name, "{} {}", font_string, character);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 윈도우 기호 글꼴: 영문 글자가 그림으로 그려지고 너비가 크롬 159 의 measureText 와 같다. (맥에 든 Wingdings, Webdings)
+	//==============================================================================
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+	#[test]
+	fn symbol_fonts_match_chrome_on_macos() {
+		let mut text_string_texture_cache = TextStringTextureCache::new();
+		text_string_texture_cache.set_system_font_chain(vec![String::from("Helvetica Neue")]);
+		for (family_name, first_width, second_width) in [("Wingdings", 65.75, 193.703125), ("Webdings", 96.0, 176.0), ("Wingdings 2", 90.53125, 168.484375), ("Wingdings 3", 88.4375, 151.890625)] {
+			if crate::platform::list_family_font_faces(family_name).is_empty() {
+				continue;
+			}
+			let font_string = format!("32px \"{}\"", family_name);
+			for (text, chrome_width) in [("ABC", first_width), ("xyz 12", second_width)] {
+				let width = text_string_texture_cache.measure_text(&font_string, text).width;
+				assert!((width - chrome_width).abs() < 0.01, "{} {} {} {}", family_name, text, width, chrome_width);
 			}
 		}
 	}
