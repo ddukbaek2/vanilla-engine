@@ -23,6 +23,7 @@ use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 use crate::graphics3d::bloomeffect::BloomEffect;
 use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
+use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions};
 use crate::graphics3d::hdrimage::HdrImage;
@@ -246,6 +247,11 @@ fn program_source_hash_matches_table() {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
 		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
+	for (name, name_list) in [("lightmapDiffuse", &["lightmapDiffuse"][..]), ("lightmapDirection", &["lightmapDiffuse", "lightmapDirection"][..])] {
+		let light_feature_mask = name_list.iter().fold(light_feature_all, |mask, name| mask | toon_shader.read_scene_keyword_bit(name));
+		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_mask, false);
+		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
+	}
 	for name in ["rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"] {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
 		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
@@ -284,6 +290,9 @@ fn program_source_hash_matches_table() {
 		else if name.starts_with("reflectionProbeB") {
 			vec!["reflectionProbe", name.as_str()]
 		}
+		else if name.starts_with("lightmap") && name != "lightmap" {
+			vec!["lightmap", name.as_str()]
+		}
 		else {
 			vec![name.as_str()]
 		};
@@ -301,6 +310,9 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/probe/lightprobe", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/probe/lightprobereflection", &lit_shader, empty, Some(&PROBE_KEYWORD_LIST), ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/probe/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", PROBE_KEYWORD_LIST[0], PROBE_KEYWORD_LIST[1], PROBE_KEYWORD_LIST[2]]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/lightmap/all", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", PROBE_KEYWORD_LIST[0], PROBE_KEYWORD_LIST[1], PROBE_KEYWORD_LIST[2], "lightmap", "lightmapDirection", "lightmapBicubic"]), ShaderProgramRequest { indirect_mode: IndirectMode::DirectionalLightmap, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/lightmap/environmentreflection", &lit_shader, empty, Some(&["environmentReflection", "lightmap"]), ShaderProgramRequest { indirect_mode: IndirectMode::Lightmap, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/lightmap/reflectionprobe", &lit_shader, empty, Some(&["reflectionProbe", "reflectionProbeBlending", "lightmap"]), ShaderProgramRequest { indirect_mode: IndirectMode::Lightmap, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonics", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonicsreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthnormals", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
@@ -388,6 +400,18 @@ fn program_source_hash_matches_table() {
 		renderer.get_light_environment_mut().set_reflection_probes(None);
 		renderer.get_light_environment_mut().set_reflection_enabled(false);
 		renderer.get_light_environment_mut().set_light_probes(Some(&LightProbeGroup::new(LightProbeGroupOptions { maximum: [1.0; 3], ..LightProbeGroupOptions::default() })));
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+	});
+	// 라이트맵을 받는 스킨 모형 꼴의 변형. (색만, 방향과 쌍삼차까지)
+	run_step(table, "skinnedmodelrenderer/lightmap", || {
+		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let lightmap_list = [Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], None).expect("라이트맵"), Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], Some(&[128, 128, 128, 255])).expect("방향 라이트맵")];
+		renderer.get_light_environment_mut().set_lightmaps(&lightmap_list);
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		renderer.set_lightmap(Some(0), [1.0, 1.0, 0.0, 0.0]);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+		renderer.get_light_environment_mut().set_lightmap_bicubic(true);
+		renderer.set_lightmap(Some(1), [1.0, 1.0, 0.0, 0.0]);
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
 	});
 	run_step(table, "humanskinrenderer", || {

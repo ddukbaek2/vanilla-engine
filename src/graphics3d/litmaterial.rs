@@ -33,6 +33,7 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
 use crate::graphics3d::meshshaders::read_lit_mesh_shader;
 use crate::graphics3d::shader::Shader;
@@ -1460,6 +1461,13 @@ impl LitMaterial {
 }
 
 impl MeshMaterial for LitMaterial {
+	//==============================================================================
+	/// 굽는 도구가 쓸 재질 값 읽기. (이 재질의 인자 값, 텍스처는 파일 이름으로 따로 준다)
+	//==============================================================================
+	fn read_light_bake_material(&self) -> LightBakeMaterial {
+		LightBakeMaterial { base_color: self.base_color_factor.get(), emissive: self.emissive_factor.get(), metallic: self.metallic_factor.get(), roughness: self.roughness_factor.get(), model: LightBakeModel::Lit }
+	}
+
 	//==============================================================================
 	/// 재질 바탕 반환.
 	//==============================================================================

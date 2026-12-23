@@ -31,6 +31,14 @@ pub(crate) const REFLECTION_PROBE_VALUES_NAME: &str = "reflectionProbes[0]";
 /// 물체 자리의 라이트 프로브 값 이름. (vec4 아홉, 그리기마다)
 pub(crate) const LIGHT_PROBE_VALUES_NAME: &str = "lightProbeIrradiance[0]";
 
+/// 라이트맵과 방향 라이트맵의 유닛과 샘플러와 값의 이름. (아틀라스 안 자리는 그리기마다, 설정은 x RGBM 의 범위(0 이면 실수 텍스처), y 반사가 없을 때 라이트맵을 비추는 세기)
+pub(crate) const LIGHTMAP_TEXTURE_UNIT: u32 = 27;
+pub(crate) const LIGHTMAP_DIRECTION_TEXTURE_UNIT: u32 = 28;
+pub(crate) const LIGHTMAP_SAMPLER_NAME: &str = "lightmapTexture";
+pub(crate) const LIGHTMAP_DIRECTION_SAMPLER_NAME: &str = "lightmapDirectionTexture";
+pub(crate) const LIGHTMAP_SCALE_OFFSET_NAME: &str = "lightmapScaleOffset";
+pub(crate) const LIGHTMAP_SETTINGS_NAME: &str = "lightmapSettings";
+
 /// 블록 버퍼를 쥐는 장면 빛 수의 상한. (넘으면 가장 오래된 것을 지운다)
 const BLOCK_BUFFER_MAXIMUM: usize = 16;
 
@@ -123,6 +131,80 @@ float readReflectionProbeWeight(int offset, vec3 position) {
 }
 ";
 
+/// 라이트맵 읽기의 머리. (원본 LIGHTMAP_HEAD_GLSL, 두 번째 UV 를 아틀라스 안 자리로 옮겨 읽는다, 값은 확산 바탕빛이라 바탕색만 곱하면 된다)
+/// - 텍셀은 반 정밀도 실수이거나 RGBM(색 = rgb x 알파 x 범위)이다. 거르기는 두 꼴 모두 GPU 의 쌍선형이다.
+macro_rules! lightmap_head_glsl {
+	() => {
+		"uniform highp sampler2D lightmapTexture;
+uniform vec4 lightmapScaleOffset;
+uniform vec2 lightmapSettings;
+vec3 readLightmapTexel(vec2 uv) {
+	vec4 texel = texture(lightmapTexture, uv);
+	return lightmapSettings.x > 0.0 ? texel.rgb * (texel.a * lightmapSettings.x) : texel.rgb;
+}
+"
+	};
+}
+pub(crate) use lightmap_head_glsl;
+
+/// 쌍삼차 읽기. (원본 LIGHTMAP_BICUBIC_GLSL, 삼차 B 스플라인의 열여섯 텍셀을 쌍선형 네 번으로, GPU Gems 2 의 20 장 "Fast Third-Order Texture Filtering" 의 셈)
+const LIGHTMAP_BICUBIC_GLSL: &str = "vec3 readLightmapColor(vec2 uv) {
+	vec2 lightmapSize = vec2(textureSize(lightmapTexture, 0));
+	vec2 texelPosition = uv * lightmapSize - 0.5;
+	vec2 cell = floor(texelPosition);
+	vec2 blend = texelPosition - cell;
+	vec2 inverseBlend = 1.0 - blend;
+	vec2 firstWeight = inverseBlend * inverseBlend * inverseBlend / 6.0;
+	vec2 secondWeight = (4.0 - 6.0 * blend * blend + 3.0 * blend * blend * blend) / 6.0;
+	vec2 lastWeight = blend * blend * blend / 6.0;
+	vec2 lowerWeight = firstWeight + secondWeight;
+	vec2 upperWeight = 1.0 - lowerWeight;
+	vec2 lowerUv = (cell - 0.5 + secondWeight / lowerWeight) / lightmapSize;
+	vec2 upperUv = (cell + 1.5 + lastWeight / upperWeight) / lightmapSize;
+	vec3 lowerRow = readLightmapTexel(lowerUv) * lowerWeight.x + readLightmapTexel(vec2(upperUv.x, lowerUv.y)) * upperWeight.x;
+	vec3 upperRow = readLightmapTexel(vec2(lowerUv.x, upperUv.y)) * lowerWeight.x + readLightmapTexel(upperUv) * upperWeight.x;
+	return lowerRow * lowerWeight.y + upperRow * upperWeight.y;
+}
+";
+
+/// 쌍선형 읽기. (원본 LIGHTMAP_BILINEAR_GLSL)
+macro_rules! lightmap_bilinear_glsl {
+	() => {
+		"vec3 readLightmapColor(vec2 uv) {
+	return readLightmapTexel(uv);
+}
+"
+	};
+}
+pub(crate) use lightmap_bilinear_glsl;
+
+/// 방향 라이트맵. (원본 LIGHTMAP_DIRECTION_GLSL, 텍셀은 빛이 오는 쪽의 평균 벡터다, 방향이 주된 쪽이고 길이가 그쪽에 몰린 몫이다)
+/// - 바탕빛을 방향의 일차식(1 + 2 x 노멀 . 벡터)으로 보고, 모형 노멀에서 구운 값을 노멀 맵을 건 노멀의 값으로 옮긴다. 노멀 맵이 없으면 1 배라 구운 값 그대로다.
+/// - 여덟 비트의 128 이 정확히 0 이다. (255 로 나눈 값을 127 칸으로 되돌린다)
+macro_rules! lightmap_direction_glsl {
+	() => {
+		"uniform highp sampler2D lightmapDirectionTexture;
+vec3 readLightmapIrradiance(vec2 secondUv, vec3 normal, vec3 geometryNormal) {
+	vec2 uv = secondUv * lightmapScaleOffset.xy + lightmapScaleOffset.zw;
+	vec3 direction = (texture(lightmapDirectionTexture, uv).xyz * 255.0 - 128.0) / 127.0;
+	return readLightmapColor(uv) * (max(1.0 + 2.0 * dot(normal, direction), 0.0) / max(1.0 + 2.0 * dot(geometryNormal, direction), 0.5));
+}
+"
+	};
+}
+pub(crate) use lightmap_direction_glsl;
+
+/// 방향을 읽지 않는 라이트맵. (원본 LIGHTMAP_PLAIN_GLSL)
+macro_rules! lightmap_plain_glsl {
+	() => {
+		"vec3 readLightmapIrradiance(vec2 secondUv, vec3 normal, vec3 geometryNormal) {
+	return readLightmapColor(secondUv * lightmapScaleOffset.xy + lightmapScaleOffset.zw);
+}
+"
+	};
+}
+pub(crate) use lightmap_plain_glsl;
+
 /// 환경 BRDF 와 간접광 합치기. (Lit 모형)
 /// - 근사식은 사람 피부 셰이더의 environmentBrdf 와 같은 맞춤(GGX, Smith k = alpha / 2, Schlick, 거칠기 41 x N.V 41 칸의 최소 제곱)이고, 고리와 배열 없이 풀어 적었다. x 는 F0 에 곱할 크기, y 는 치우침이다.
 /// - 확산은 금속이 아닌 몫 가운데 반사(여러 번 튕김까지)로 나가지 않은 것이다.
@@ -156,6 +238,15 @@ Indirect composeEnvironmentIndirect(Surface surface, vec3 irradiance, vec3 radia
 ";
 
 //==============================================================================
+/// 라이트맵 읽기 조각 짓기. (원본 readLightmapGlsl, readLightmapIrradiance(두 번째 UV, 노멀, 모형 노멀)를 정의한다)
+//==============================================================================
+pub(crate) fn read_lightmap_glsl(is_directional: bool, is_bicubic: bool) -> String {
+	let color_chunk = if is_bicubic { LIGHTMAP_BICUBIC_GLSL } else { lightmap_bilinear_glsl!() };
+	let direction_chunk = if is_directional { lightmap_direction_glsl!() } else { lightmap_plain_glsl!() };
+	format!("{}{}{}", lightmap_head_glsl!(), color_chunk, direction_chunk)
+}
+
+//==============================================================================
 /// Lit 의 환경 간접광 조각 짓기. (원본 readEnvironmentIndirectGlsl, 환경광 길과 반사를 고른 만큼만 넣는다, surface_light_glsl 뒤에 둔다)
 /// - readEnvironmentIndirect(surface, hemisphere, 확산 가림, 반사 가림)를 정의한다. hemisphere 는 하늘과 땅 반구의 바탕빛이고, 환경광 길이 반구일 때만 읽는다.
 /// - 반사를 끄면 반사 방향의 확산 빛으로 대신한다. (품질 낮음, 유니티가 반사를 끄면 바탕빛 색 하나로 대신하는 자리)
@@ -181,7 +272,7 @@ pub(crate) fn read_environment_indirect_glsl(is_harmonics: bool, is_reflection: 
 }
 
 //==============================================================================
-/// 그리기가 받는 프로브. (원본 probeFeatures)
+/// 그리기가 받는 프로브와 라이트맵. (원본 probeFeatures)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProbeFeatures {
@@ -191,6 +282,12 @@ pub(crate) struct ProbeFeatures {
 	pub(crate) is_reflection_probe: bool,
 	/// 반사 프로브 둘과 환경을 화소마다 섞는지.
 	pub(crate) is_blending: bool,
+	/// 확산 바탕빛을 라이트맵에서 받는지.
+	pub(crate) is_lightmap: bool,
+	/// 방향 라이트맵도 읽는지.
+	pub(crate) is_lightmap_directional: bool,
+	/// 라이트맵을 쌍삼차로 읽는지.
+	pub(crate) is_lightmap_bicubic: bool,
 }
 
 impl ProbeFeatures {
@@ -199,16 +296,18 @@ impl ProbeFeatures {
 	//==============================================================================
 	pub(crate) fn is_environment_block_used(&self, is_harmonics: bool, is_reflection: bool) -> bool {
 		let is_environment_radiance = !self.is_reflection_probe || self.is_blending;
-		(is_harmonics && !self.is_light_probe) || (is_environment_radiance && (is_reflection || !self.is_light_probe))
+		let is_baked = self.is_light_probe || self.is_lightmap; // 바탕빛을 환경이 아닌 데서 받는다.
+		(is_harmonics && !is_baked) || (is_environment_radiance && (is_reflection || !is_baked))
 	}
 }
 
 //==============================================================================
 /// 프로브를 받는 Lit 의 간접광 조각 짓기. (원본 readEnvironmentIndirectGlsl 의 프로브 갈래)
+/// - 라이트맵이면 확산 바탕빛을 라이트맵에서 받는다. 환경 반사가 없으면 그 자리의 라이트맵을 비춘다. (닫힌 방의 물체가 바깥 하늘을 비추지 않는다)
 /// - 라이트 프로브면 확산 바탕빛을 물체 자리의 프로브에서 받는다. 반사 프로브를 섞으면 두 프로브가 남긴 몫만 환경에서 받고, 섞지 않으면 프로브 하나만 비춘다.
 //==============================================================================
 fn read_probe_indirect_glsl(is_harmonics: bool, is_reflection: bool, probe_features: ProbeFeatures) -> String {
-	let ProbeFeatures { is_light_probe, is_reflection_probe, is_blending } = probe_features;
+	let ProbeFeatures { is_light_probe, is_reflection_probe, is_blending, is_lightmap, .. } = probe_features;
 	let is_environment_reflection = is_reflection && (!is_reflection_probe || is_blending);
 	let mut glsl = String::new();
 	if probe_features.is_environment_block_used(is_harmonics, is_reflection) {
@@ -217,13 +316,19 @@ fn read_probe_indirect_glsl(is_harmonics: bool, is_reflection: bool, probe_featu
 			glsl.push_str(ENVIRONMENT_REFLECTION_GLSL);
 		}
 	}
+	if is_lightmap {
+		glsl.push_str(&read_lightmap_glsl(probe_features.is_lightmap_directional, probe_features.is_lightmap_bicubic));
+	}
 	if is_light_probe {
 		glsl.push_str(light_probe_irradiance_glsl!());
 	}
 	if is_reflection_probe {
 		glsl.push_str(REFLECTION_PROBE_GLSL);
 	}
-	let irradiance = if is_light_probe {
+	let irradiance = if is_lightmap {
+		"readLightmapIrradiance(surface.uv1, surface.normal, surface.geometryNormal)"
+	}
+	else if is_light_probe {
 		"readLightProbeIrradiance(surface.normal)"
 	}
 	else if is_harmonics {
@@ -234,6 +339,9 @@ fn read_probe_indirect_glsl(is_harmonics: bool, is_reflection: bool, probe_featu
 	};
 	let environment_radiance = if is_environment_reflection {
 		"readEnvironmentReflection(reflection, surface.roughness)"
+	}
+	else if is_lightmap {
+		"readLightmapIrradiance(surface.uv1, surface.normal, surface.geometryNormal) * lightmapSettings.y"
 	}
 	else if is_light_probe {
 		"readLightProbeIrradiance(reflection) * lightProbeIrradiance[0].w"
@@ -272,6 +380,18 @@ fn read_probe_indirect_glsl(is_harmonics: bool, is_reflection: bool, probe_featu
 ");
 	}
 	glsl.push_str(ENVIRONMENT_INDIRECT_GLSL);
+	if is_lightmap && !is_reflection_probe && !is_environment_reflection {
+		// 라이트맵 하나로 바탕빛과 반사를 모두 받는다. (한 번만 읽는다)
+		glsl.push_str(&format!(
+			"Indirect readEnvironmentIndirect(Surface surface, vec3 hemisphere, float diffuseVisibility, float specularVisibility) {{
+	vec3 irradiance = {};
+	return composeEnvironmentIndirect(surface, irradiance, irradiance * lightmapSettings.y, diffuseVisibility, specularVisibility);
+}}
+",
+			irradiance
+		));
+		return glsl;
+	}
 	glsl.push_str(&format!(
 		"Indirect readEnvironmentIndirect(Surface surface, vec3 hemisphere, float diffuseVisibility, float specularVisibility) {{
 	vec3 reflection = reflect(-surface.viewDirection, surface.normal);

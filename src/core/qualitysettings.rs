@@ -62,7 +62,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 41;
+const QUALITY_ITEM_COUNT: usize = 44;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -202,6 +202,12 @@ pub enum QualityItem {
 	ReflectionProbeBlending,
 	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
 	ReflectionProbeBoxProjection,
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	LightmapHdr,
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	LightmapDirectional,
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	LightmapBicubic,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -272,6 +278,9 @@ impl QualityItem {
 		QualityItem::EnvironmentReflectionResolution,
 		QualityItem::ReflectionProbeBlending,
 		QualityItem::ReflectionProbeBoxProjection,
+		QualityItem::LightmapHdr,
+		QualityItem::LightmapDirectional,
+		QualityItem::LightmapBicubic,
 		QualityItem::AmbientOcclusion,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
@@ -356,6 +365,15 @@ impl QualityItem {
 			}
 			QualityItem::ReflectionProbeBoxProjection => {
 				"reflectionProbeBoxProjection"
+			}
+			QualityItem::LightmapHdr => {
+				"lightmapHdr"
+			}
+			QualityItem::LightmapDirectional => {
+				"lightmapDirectional"
+			}
+			QualityItem::LightmapBicubic => {
+				"lightmapBicubic"
 			}
 			QualityItem::AmbientOcclusion => {
 				"ambientOcclusion"
@@ -493,6 +511,15 @@ impl QualityItem {
 			}
 			"reflectionProbeBoxProjection" => {
 				Some(QualityItem::ReflectionProbeBoxProjection)
+			}
+			"lightmapHdr" => {
+				Some(QualityItem::LightmapHdr)
+			}
+			"lightmapDirectional" => {
+				Some(QualityItem::LightmapDirectional)
+			}
+			"lightmapBicubic" => {
+				Some(QualityItem::LightmapBicubic)
 			}
 			"ambientOcclusion" => {
 				Some(QualityItem::AmbientOcclusion)
@@ -743,6 +770,12 @@ pub enum QualityValue {
 	ReflectionProbeBlending(bool),
 	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
 	ReflectionProbeBoxProjection(bool),
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	LightmapHdr(bool),
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	LightmapDirectional(bool),
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	LightmapBicubic(bool),
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion(bool),
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -860,6 +893,15 @@ impl QualityValue {
 			}
 			QualityValue::ReflectionProbeBoxProjection(_) => {
 				QualityItem::ReflectionProbeBoxProjection
+			}
+			QualityValue::LightmapHdr(_) => {
+				QualityItem::LightmapHdr
+			}
+			QualityValue::LightmapDirectional(_) => {
+				QualityItem::LightmapDirectional
+			}
+			QualityValue::LightmapBicubic(_) => {
+				QualityItem::LightmapBicubic
 			}
 			QualityValue::AmbientOcclusion(_) => {
 				QualityItem::AmbientOcclusion
@@ -987,6 +1029,12 @@ pub struct QualityValues {
 	pub reflection_probe_blending: bool,
 	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
 	pub reflection_probe_box_projection: bool,
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	pub lightmap_hdr: bool,
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	pub lightmap_directional: bool,
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	pub lightmap_bicubic: bool,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	pub ambient_occlusion: bool,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -1087,6 +1135,9 @@ impl QualityValues {
 				environment_reflection_resolution: 64,
 				reflection_probe_blending: false,
 				reflection_probe_box_projection: false,
+				lightmap_hdr: false,
+				lightmap_directional: false,
+				lightmap_bicubic: false,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1132,6 +1183,9 @@ impl QualityValues {
 				environment_reflection_resolution: 128,
 				reflection_probe_blending: true,
 				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: false,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1177,6 +1231,9 @@ impl QualityValues {
 				environment_reflection_resolution: 256,
 				reflection_probe_blending: true,
 				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: true,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
@@ -1222,6 +1279,9 @@ impl QualityValues {
 				environment_reflection_resolution: 256,
 				reflection_probe_blending: true,
 				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: true,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
@@ -1312,6 +1372,15 @@ impl QualityValues {
 			}
 			QualityItem::ReflectionProbeBoxProjection => {
 				QualityValue::ReflectionProbeBoxProjection(self.reflection_probe_box_projection)
+			}
+			QualityItem::LightmapHdr => {
+				QualityValue::LightmapHdr(self.lightmap_hdr)
+			}
+			QualityItem::LightmapDirectional => {
+				QualityValue::LightmapDirectional(self.lightmap_directional)
+			}
+			QualityItem::LightmapBicubic => {
+				QualityValue::LightmapBicubic(self.lightmap_bicubic)
 			}
 			QualityItem::AmbientOcclusion => {
 				QualityValue::AmbientOcclusion(self.ambient_occlusion)
@@ -1446,6 +1515,15 @@ impl QualityValues {
 			}
 			QualityValue::ReflectionProbeBoxProjection(value) => {
 				self.reflection_probe_box_projection = value;
+			}
+			QualityValue::LightmapHdr(value) => {
+				self.lightmap_hdr = value;
+			}
+			QualityValue::LightmapDirectional(value) => {
+				self.lightmap_directional = value;
+			}
+			QualityValue::LightmapBicubic(value) => {
+				self.lightmap_bicubic = value;
 			}
 			QualityValue::AmbientOcclusion(value) => {
 				self.ambient_occlusion = value;
@@ -2346,6 +2424,15 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::ReflectionProbeBoxProjection(value) => {
 			Some(QualityValue::ReflectionProbeBoxProjection(value))
 		}
+		QualityValue::LightmapHdr(value) => {
+			Some(QualityValue::LightmapHdr(value))
+		}
+		QualityValue::LightmapDirectional(value) => {
+			Some(QualityValue::LightmapDirectional(value))
+		}
+		QualityValue::LightmapBicubic(value) => {
+			Some(QualityValue::LightmapBicubic(value))
+		}
 		QualityValue::EnvironmentReflectionResolution(value) => {
 			Some(QualityValue::EnvironmentReflectionResolution(value.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM)))
 		}
@@ -2566,6 +2653,15 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::ReflectionProbeBoxProjection => {
 			Some(QualityValue::ReflectionProbeBoxProjection(json_value.as_bool()?))
 		}
+		QualityItem::LightmapHdr => {
+			Some(QualityValue::LightmapHdr(json_value.as_bool()?))
+		}
+		QualityItem::LightmapDirectional => {
+			Some(QualityValue::LightmapDirectional(json_value.as_bool()?))
+		}
+		QualityItem::LightmapBicubic => {
+			Some(QualityValue::LightmapBicubic(json_value.as_bool()?))
+		}
 		QualityItem::EnvironmentReflectionResolution => {
 			let number = read_json_finite_number(json_value)?.floor();
 			Some(QualityValue::EnvironmentReflectionResolution(number.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM as f64, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM as f64) as i32))
@@ -2741,7 +2837,7 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::PointLightLimit(value) => {
 			serde_json::Value::from(value)
 		}
-		QualityValue::EnvironmentReflection(value) | QualityValue::ReflectionProbeBlending(value) | QualityValue::ReflectionProbeBoxProjection(value) => {
+		QualityValue::EnvironmentReflection(value) | QualityValue::ReflectionProbeBlending(value) | QualityValue::ReflectionProbeBoxProjection(value) | QualityValue::LightmapHdr(value) | QualityValue::LightmapDirectional(value) | QualityValue::LightmapBicubic(value) => {
 			serde_json::Value::from(value)
 		}
 		QualityValue::EnvironmentReflectionResolution(value) => {
@@ -2840,11 +2936,27 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 라이트맵 항목 셋의 단계 값과 JSON. (원본 시험과 같은 값)
+	//==============================================================================
+	#[test]
+	fn lightmap_items() {
+		for (level, expected) in [(QualityLevel::Low, [false, false, false]), (QualityLevel::Medium, [true, true, false]), (QualityLevel::High, [true, true, true]), (QualityLevel::Ultra, [true, true, true])] {
+			let quality_values = QualityValues::from_level(level);
+			assert_eq!([quality_values.lightmap_hdr, quality_values.lightmap_directional, quality_values.lightmap_bicubic], expected, "{:?}", level);
+		}
+		let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		quality_settings.set_value(QualityValue::LightmapBicubic(true));
+		let mut other_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		assert!(other_settings.apply_json(&quality_settings.to_json()).is_ok());
+		assert!(other_settings.read_values().lightmap_bicubic && other_settings.is_custom());
+	}
+
+	//==============================================================================
 	/// LOD 배율과 UI 뒤 흐림 항목의 단계 값, 이름, 범위 자르기. (원본 시험과 같은 값)
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 41);
+		assert_eq!(QualityItem::ALL.len(), 44);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

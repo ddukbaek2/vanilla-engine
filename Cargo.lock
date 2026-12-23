@@ -3347,6 +3347,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanilla-engine-lightbaker"
+version = "0.4.3"
+dependencies = [
+ "png",
+ "serde_json",
+ "vanilla-engine",
+]
+
+[[package]]
 name = "vanilla-engine-macros"
 version = "0.4.3"
 dependencies = [

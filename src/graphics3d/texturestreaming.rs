@@ -600,6 +600,10 @@ impl TextureStreaming {
 	//==============================================================================
 	pub(crate) fn create_compressed_texture(&self, gl: &GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions, color_space: ColorSpace) -> Result<Option<GlTexture>, String> {
 		compressed_texture.check_surface_alpha()?;
+		// 누르지 않은 실수 꼴은 단계를 압축 부르기로 나눠 올리지 못한다. (한 번에 올린다)
+		if compressed_texture.is_uncompressed() {
+			return Ok(None);
+		}
 		let width = compressed_texture.get_width();
 		let height = compressed_texture.get_height();
 		if compressed_texture.get_level_count() < 2 || width.max(height) <= TAIL_SIZE {

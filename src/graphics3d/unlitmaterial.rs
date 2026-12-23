@@ -7,6 +7,7 @@
 //! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 그림자 드리움, 안개)는 담은 MaterialBase 가 든다. 면 버리기 처음 값은 Back, 안개 받음은 true 다.
 //==============================================================================
 use crate::core::graphic::GlTexture;
+use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
 use crate::graphics3d::meshshaders::read_unlit_shader;
 use crate::graphics3d::shader::Shader;
@@ -209,6 +210,13 @@ impl UnlitMaterial {
 }
 
 impl MeshMaterial for UnlitMaterial {
+	//==============================================================================
+	/// 굽는 도구가 쓸 재질 값 읽기. (이 재질의 인자 값, 텍스처는 파일 이름으로 따로 준다)
+	//==============================================================================
+	fn read_light_bake_material(&self) -> LightBakeMaterial {
+		LightBakeMaterial { base_color: [0.0; 3], emissive: self.emissive_factor.get(), model: LightBakeModel::Unlit, ..LightBakeMaterial::default() }
+	}
+
 	//==============================================================================
 	/// 재질 바탕 반환.
 	//==============================================================================

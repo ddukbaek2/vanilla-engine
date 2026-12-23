@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -3283,6 +3283,20 @@ pub(crate) const LIGHT_UPLOAD_NO_POINT_SPOT: u32 = 2;
 pub(crate) const LIGHT_UPLOAD_NO_POINT_DECAY: u32 = 4;
 /// 반지름. (원본 LIGHT_UPLOAD_NO_POINT_RANGE, 반지름을 0 으로 올린다)
 pub(crate) const LIGHT_UPLOAD_NO_POINT_RANGE: u32 = 8;
+
+//==============================================================================
+/// 직접까지 구운 해와 채움 빛의 색을 0 으로 올리기. (원본 clearBakedLightUniforms, 구운 것을 받는 그리기가 같은 빛을 실시간으로 또 더하지 않게, upload_light_environment 뒤에 부른다)
+/// - 점광은 그리기마다의 빛 목록(pointLightCulledMask)에서 뺀다. baked_light_mask 가 0 이면 아무것도 하지 않는다.
+//==============================================================================
+pub(crate) fn clear_baked_light_uniforms(gl: &crate::GlContext, program: &ShaderProgram, baked_light_mask: u32) {
+	for (bit, name) in [(BAKED_SUN_BIT, "sunColor"), (BAKED_FILL_BIT, "fillColor")] {
+		if baked_light_mask & bit != 0 {
+			unsafe {
+				gl.uniform_3_f64(program.get_uniform_location(gl, name).as_ref(), 0.0, 0.0, 0.0);
+			}
+		}
+	}
+}
 
 //==============================================================================
 /// 장면 빛 올리기. (원본 uploadLightEnvironment, 해, 반구 바탕빛, 채움 빛, 점광과 스포트라이트를 지금 쓰는 프로그램의 유니폼으로, 점광 자리는 렌더 원점을 뺀 값)

@@ -9,7 +9,7 @@
 //!   얇은 벽은 두께가 있는 상자이고 프로브가 그 속이나 뒷면 쪽에 있을 때 걸러진다. 벽을 사이에 둔 두 방은 간격을 벽 두께에 맞추거나 방마다 다른 장면 빛에 무리를 나눠 건다.
 //! - 찍기(update): 반사 프로브와 같은 여섯 방향 찍기를 작은 판(한 변 32)으로 한다. 걸음 하나는 면 하나다. 찍는 동안에는 이 무리를 받지 않으므로 빛은 한 번 튕긴 것까지 담긴다. (장면의 바탕빛은 받는다)
 //! - 자료: to_json_text 와 create_from_json_text 로 쓰고 읽는다. 원본과 굽는 도구가 같은 꼴을 쓴다.
-//!   { kind: "lightProbeGroup", version: 1, minimum: [x, y, z], spacing: [x, y, z], counts: [x, y, z], coefficients: 프로브마다 27 수(SphericalHarmonics::get_coefficients 차례), blocked: 막히거나 빈 프로브의 번호 }
+//!   { kind: "lightProbeGroup", version: 1, minimum: [x, y, z], spacing: [x, y, z], counts: [x, y, z], coefficients: 프로브마다 27 수(SphericalHarmonics::get_coefficients 차례), blocked: 막히거나 빈 프로브의 번호, hasBakedLights: 직접까지 구운 빛이 들었으면 true(없으면 칸이 없다) }
 //!   번호는 x 가 가장 빨리 도는 차례다. (x + 가로 수 x (y + 세로 수 x z))
 //! - 무리는 손잡이다. clone 은 같은 것을 나눠 든다.
 //==============================================================================
@@ -111,6 +111,8 @@ struct LightProbeGroupState {
 	capture_target: RefCell<Option<Rc<ProbeCaptureTarget>>>,
 	/// 콜백이 그리는 중인지. (그동안 이 무리를 받지 않는다)
 	is_capturing: Cell<bool>,
+	/// 직접까지 구운 빛(LightBakeMode::Baked)이 계수에 들었는지. (굽는 도구가 낸 자료)
+	has_baked_lights: Cell<bool>,
 	/// 짓지 못한 것을 한 번만 알리는 표시.
 	is_failure_reported: Cell<bool>,
 	/// 계수에서 확산 벡터로 가는 배.
@@ -189,6 +191,7 @@ impl LightProbeGroup {
 			captured_harmonics: RefCell::new(None),
 			capture_target: RefCell::new(None),
 			is_capturing: Cell::new(false),
+			has_baked_lights: Cell::new(false),
 			is_failure_reported: Cell::new(false),
 			irradiance_scale_list: read_irradiance_vector_scale_list(),
 		};
@@ -480,9 +483,21 @@ impl LightProbeGroup {
 	}
 
 	//==============================================================================
+	/// 직접까지 구운 빛이 계수에 들었는지 반환. (굽는 도구가 낸 자료면 true, 그러면 이 무리를 받는 그리기는 LightBakeMode::Baked 인 빛을 실시간으로 더하지 않는다)
+	/// - 실행 중에 찍은 프로브는 둘레의 면이 되비춘 빛만 담아 false 다. (빛 자체는 화면에 그려지지 않는다)
+	///
+	/// # 돌려줌
+	/// 들었으면 true.
+	//==============================================================================
+	pub fn has_baked_lights(&self) -> bool {
+		self.state.has_baked_lights.get()
+	}
+
+	//==============================================================================
 	/// 모두 다시 찍어 달라고 하기. (다음 update 부터, 다시 찍는 동안에는 앞의 값을 받고 찍은 것부터 바뀐다)
 	//==============================================================================
 	pub fn request_capture(&self) {
+		self.state.has_baked_lights.set(false);
 		self.state.capture_index.set(0);
 		self.state.capture_step.set(0);
 		*self.state.captured_harmonics.borrow_mut() = None;
@@ -627,7 +642,7 @@ impl LightProbeGroup {
 		let blocked_list: Vec<String> = state.state_list.borrow().iter().enumerate().filter(|(_, probe_state)| **probe_state != LightProbeState::Valid).map(|(index, _)| index.to_string()).collect();
 		let write_vector = |values: [f64; 3]| format!("[{},{},{}]", number_to_string(values[0]), number_to_string(values[1]), number_to_string(values[2]));
 		format!(
-			"{{\"kind\":\"{}\",\"version\":{},\"minimum\":{},\"spacing\":{},\"counts\":[{},{},{}],\"coefficients\":[{}],\"blocked\":[{}]}}",
+			"{{\"kind\":\"{}\",\"version\":{},\"minimum\":{},\"spacing\":{},\"counts\":[{},{},{}],\"coefficients\":[{}],\"blocked\":[{}]{}}}",
 			LIGHT_PROBE_GROUP_KIND,
 			LIGHT_PROBE_GROUP_VERSION,
 			write_vector(state.minimum),
@@ -636,7 +651,8 @@ impl LightProbeGroup {
 			state.counts[1],
 			state.counts[2],
 			coefficient_list.join(","),
-			blocked_list.join(",")
+			blocked_list.join(","),
+			if state.has_baked_lights.get() { ",\"hasBakedLights\":true" } else { "" }
 		)
 	}
 
@@ -685,6 +701,7 @@ impl LightProbeGroup {
 		}
 		*group.state.coefficient_list.borrow_mut() = coefficient_list;
 		group.state.capture_index.set(group.get_probe_count());
+		group.state.has_baked_lights.set(data.get("hasBakedLights").and_then(|value| value.as_bool()) == Some(true));
 		Ok(group)
 	}
 
