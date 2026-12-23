@@ -109,6 +109,7 @@ pub struct Sprite {
 	sprite_draw_mode: SpriteDrawMode,
 	sprite_blend_mode: SpriteBlendMode,
 	nine_slice: Rect,
+	nine_slice_scale: f64,
 	image_path: String,
 }
 
@@ -132,6 +133,7 @@ impl Sprite {
 			sprite_draw_mode: SpriteDrawMode::Simple,
 			sprite_blend_mode: BlendMode::Normal,
 			nine_slice: Rect::zero(),
+			nine_slice_scale: 1.0,
 			image_path: String::new(),
 		}
 	}
@@ -233,6 +235,46 @@ impl Sprite {
 	//==============================================================================
 	pub fn get_nine_slice(&self) -> Rect {
 		self.nine_slice
+	}
+
+	//==============================================================================
+	/// 나인슬라이스 테두리 배율 설정. (고해상도로 만든 판 그림의 테두리를 화면에서 줄이거나 늘린다)
+	/// - 테두리의 그릴 두께는 그림에서의 두께에 배율을 곱한 값이다. (유니티 Image 의 pixelsPerUnitMultiplier 와는 역수)
+	/// - 내용 크기가 배율을 곱한 두께의 합보다 작으면 그리지 않는다.
+	///
+	/// # 인자
+	/// - `nine_slice_scale`: 테두리 배율. (Sliced 일 때만 쓴다, 1 이면 그림의 픽셀 그대로, 0.5 면 반 두께, 0 이하는 0 이고 테두리 없이 가운데만 늘려 그린다, 유한한 수가 아니면 무시한다, 처음 1)
+	///
+	/// # 예제
+	/// 두 배 크기로 만든 판 그림의 테두리를 반으로 줄여 그리기
+	/// ```rust
+	/// use vanilla::{Image, Rect, Sprite, SpriteDrawMode};
+	///
+	/// let panel_image = Image::create_from_pixels(96, 96, vec![255u8; 96 * 96 * 4]);
+	/// let mut sprite = Sprite::create_with_image(panel_image);
+	/// sprite.set_sprite_draw_mode(SpriteDrawMode::Sliced);
+	/// sprite.set_nine_slice(Rect::create(32.0, 32.0, 32.0, 32.0));
+	/// sprite.set_nine_slice_scale(0.5);
+	/// assert_eq!(sprite.get_nine_slice_scale(), 0.5);
+	/// sprite.set_nine_slice_scale(-1.0);
+	/// assert_eq!(sprite.get_nine_slice_scale(), 0.0);
+	/// ```
+	//==============================================================================
+	pub fn set_nine_slice_scale(&mut self, nine_slice_scale: f64) {
+		if !nine_slice_scale.is_finite() {
+			return;
+		}
+		self.nine_slice_scale = nine_slice_scale.max(0.0);
+	}
+
+	//==============================================================================
+	/// 나인슬라이스 테두리 배율 반환.
+	///
+	/// # 돌려줌
+	/// 테두리 배율. (처음 1)
+	//==============================================================================
+	pub fn get_nine_slice_scale(&self) -> f64 {
+		self.nine_slice_scale
 	}
 
 	//==============================================================================
@@ -475,6 +517,7 @@ impl Sprite {
 		geometry_key.add(self.sprite_blend_mode.get_name());
 		geometry_key.add(self.image_rect);
 		geometry_key.add(self.nine_slice);
+		geometry_key.add(self.nine_slice_scale);
 		geometry_key.add(transform.get_content_size());
 		self.paint.write_linear_gradient_geometry_key(geometry_key);
 	}
@@ -550,7 +593,7 @@ impl Component for Sprite {
 	}
 
 	//==============================================================================
-	/// 그리기 입력 적기. (그림과 그 크기, 색, 둥근 크기, 뒤집기, 출력 방식, 블렌드, 그림 영역, 나인슬라이스, 내용 크기, 원본 Sprite.writeGeometryKey)
+	/// 그리기 입력 적기. (그림과 그 크기, 색, 둥근 크기, 뒤집기, 출력 방식, 블렌드, 그림 영역, 나인슬라이스와 그 배율, 내용 크기, 원본 Sprite.writeGeometryKey)
 	//==============================================================================
 	#[reflect(skip)]
 	fn write_geometry_key(&self, transform: &NodeTransform, geometry_key: &mut GeometryKey) -> bool {
@@ -582,13 +625,14 @@ impl Component for Sprite {
 		let sprite_blend_mode = self.get_sprite_blend_mode();
 		let sprite_draw_mode = self.get_sprite_draw_mode();
 
-		// 슬라이스드 모드에서 컨텐츠 크기가 나인슬라이스 경계 합보다 작으면 출력 안 함.
+		// 슬라이스드 모드에서 컨텐츠 크기가 배율을 곱한 나인슬라이스 경계 합보다 작으면 출력 안 함.
 		if sprite_draw_mode == SpriteDrawMode::Sliced {
 			let nine_slice = self.get_nine_slice();
-			let left = nine_slice.position.x;
-			let top = nine_slice.position.y;
-			let right = nine_slice.size.x;
-			let bottom = nine_slice.size.y;
+			let nine_slice_scale = self.get_nine_slice_scale();
+			let left = nine_slice.position.x * nine_slice_scale;
+			let top = nine_slice.position.y * nine_slice_scale;
+			let right = nine_slice.size.x * nine_slice_scale;
+			let bottom = nine_slice.size.y * nine_slice_scale;
 			if content_size.x < left + right || content_size.y < top + bottom {
 				return;
 			}
@@ -619,7 +663,7 @@ impl Component for Sprite {
 			SpriteDrawMode::Sliced => {
 				// 그림 영역 조각이 있으면 그 조각 안에서 아홉 조각. (아틀라스 프레임, 비었으면 그림 전체)
 				let nine_slice = self.get_nine_slice();
-				graphic.draw_image_with_image_rect_and_nine_slice(&image, position, content_size, self.get_image_rect(), nine_slice);
+				graphic.draw_image_with_image_rect_and_nine_slice_scale(&image, position, content_size, self.get_image_rect(), nine_slice, self.get_nine_slice_scale());
 			}
 			SpriteDrawMode::Tiled => {
 				let mut image_rect = self.get_image_rect();

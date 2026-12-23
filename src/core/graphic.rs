@@ -7157,7 +7157,36 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_image_with_image_rect_and_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) {
-		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice);
+		self.draw_image_with_image_rect_and_nine_slice_scale(image, position, size, image_rect, nine_slice, 1.0);
+	}
+
+	//==============================================================================
+	/// 테두리 배율을 주어 그림 조각 안에서 이미지 나인패치 출력. (고해상도로 만든 판 그림의 테두리를 화면에서 줄이거나 늘린다, 원본 drawImageWithImageRectAndNineSliceScale)
+	/// - 테두리의 그릴 두께는 그림에서의 두께에 배율을 곱한 값이다. 배율 1 은 draw_image_with_image_rect_and_nine_slice 와 같다.
+	///   (CSS 의 border-image-width 를 border-image-slice 의 몇 배로 둔 것과 같고, 유니티 Image 의 pixelsPerUnitMultiplier 와는 역수다)
+	/// - 이웃한 조각은 어떤 배율에서도 같은 경계를 나눠 가져 틈도 겹침도 없다.
+	///
+	/// # 인자
+	/// - `image`: 그릴 이미지.
+	/// - `position`: 왼쪽 위. (픽셀, 내림한다)
+	/// - `size`: 그릴 크기. (픽셀, 올림하고, 배율을 곱한 양쪽 두께의 합보다 작으면 그 합)
+	/// - `image_rect`: 그림 안의 조각. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체)
+	/// - `nine_slice`: 네 테두리 두께. (조각의 픽셀, 두께가 모두 0 이면 그냥 늘려 그린다)
+	/// - `nine_slice_scale`: 테두리 배율. (1 이면 그림의 픽셀 그대로, 0.5 면 반 두께, 0 이하면 테두리 없이 가운데만 늘려 그린다, 유한한 수가 아니면 1)
+	///
+	/// # 예제
+	/// 512x512 아틀라스의 (256, 0, 128, 64) 조각을 테두리 16 픽셀을 8 픽셀로 줄여 400x64 로 늘리기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Rect, Vector2};
+	///
+	/// fn draw_panel(graphic: &mut Graphic, atlas_image: &Rc<Image>) {
+	/// 	graphic.draw_image_with_image_rect_and_nine_slice_scale(atlas_image, Vector2::create(20.0, 20.0), Vector2::create(400.0, 64.0), Rect::create(256.0, 0.0, 128.0, 64.0), Rect::create(16.0, 16.0, 16.0, 16.0), 0.5);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_image_with_image_rect_and_nine_slice_scale(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect, nine_slice_scale: f64) {
+		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice, nine_slice_scale);
 		for rect in rect_list {
 			self.draw_image_with_source_and_destination(image, rect[0], rect[1], rect[2], rect[3], rect[4], rect[5], rect[6], rect[7]);
 		}
@@ -9523,11 +9552,31 @@ fn float_slice_to_bytes(values: &[f32]) -> &[u8] {
 }
 
 //==============================================================================
-/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice 의 나누기 셈, GL 없이 시험한다)
+/// 나인 슬라이스 테두리의 그릴 두께. (그림의 두께에 배율을 곱한 값, 원본 scaleNineSliceThickness)
+/// - 곱한 값을 32 비트 소수로 줄인다. 정수인 판 자리에 더하고 빼도 셈 오차가 없어, 이웃한 조각의 경계가 어떤 배율에서도 정확히 같은 수가 된다.
+/// - 배율이 1 이면 받은 두께 그대로다.
+///
+/// # 인자
+/// - `thickness`: 그림에서의 테두리 두께. (픽셀)
+/// - `nine_slice_scale`: 테두리 배율.
+///
+/// # 돌려줌
+/// 그릴 두께.
+//==============================================================================
+fn scale_nine_slice_thickness(thickness: f64, nine_slice_scale: f64) -> f64 {
+	if nine_slice_scale == 1.0 {
+		return thickness;
+	}
+	(thickness * nine_slice_scale) as f32 as f64
+}
+
+//==============================================================================
+/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice_scale 의 나누기 셈, GL 없이 시험한다)
 /// - 사각형마다 [원본 왼쪽, 원본 위, 원본 너비, 원본 높이, 그릴 왼쪽, 그릴 위, 그릴 너비, 그릴 높이] 이다.
 /// - image_rect 가 비었으면 image_width x image_height 그림 전체를 나눈다.
+/// - nine_slice_scale 은 그릴 두께에만 걸린다. (0 이하는 0, 유한하지 않으면 1)
 //==============================================================================
-fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) -> Vec<[f64; 8]> {
+fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect, nine_slice_scale: f64) -> Vec<[f64; 8]> {
 	let mut rect_list = Vec::with_capacity(9);
 	let is_whole_image = image_rect.is_zero();
 	let source_x = if is_whole_image { 0.0 } else { image_rect.position.x };
@@ -9541,9 +9590,16 @@ fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2,
 	let right = nine_slice.size.x;
 	let bottom = nine_slice.size.y;
 
+	// 테두리의 그릴 두께.
+	let border_scale = if nine_slice_scale.is_finite() { nine_slice_scale.max(0.0) } else { 1.0 };
+	let drawn_left = scale_nine_slice_thickness(left, border_scale);
+	let drawn_top = scale_nine_slice_thickness(top, border_scale);
+	let drawn_right = scale_nine_slice_thickness(right, border_scale);
+	let drawn_bottom = scale_nine_slice_thickness(bottom, border_scale);
+
 	// 최소 사이즈 제한 적용.
-	let destination_width = size.x.ceil().max(left + right);
-	let destination_height = size.y.ceil().max(top + bottom);
+	let destination_width = size.x.ceil().max(drawn_left + drawn_right);
+	let destination_height = size.y.ceil().max(drawn_top + drawn_bottom);
 
 	let has_horizontal = left > 0.0 || right > 0.0;
 	let has_vertical = top > 0.0 || bottom > 0.0;
@@ -9559,8 +9615,8 @@ fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2,
 	};
 	let source_x_list = read_edges(source_x, source_width, left, right, has_horizontal);
 	let source_y_list = read_edges(source_y, source_height, top, bottom, has_vertical);
-	let destination_x_list = read_edges(destination_x, destination_width, left, right, has_horizontal);
-	let destination_y_list = read_edges(destination_y, destination_height, top, bottom, has_vertical);
+	let destination_x_list = read_edges(destination_x, destination_width, drawn_left, drawn_right, has_horizontal);
+	let destination_y_list = read_edges(destination_y, destination_height, drawn_top, drawn_bottom, has_vertical);
 	for (source_row, destination_row) in source_y_list.windows(2).zip(destination_y_list.windows(2)) {
 		for (source_column, destination_column) in source_x_list.windows(2).zip(destination_x_list.windows(2)) {
 			let rect = [
@@ -9596,19 +9652,19 @@ mod nine_slice_image_rect_tests {
 		let slice_list = [Rect::create(16.0, 16.0, 16.0, 16.0), Rect::create(16.0, 0.0, 8.0, 0.0), Rect::create(0.0, 12.0, 0.0, 20.0), Rect::zero()];
 		for nine_slice in slice_list {
 			// 조각 안의 결과는 128x64 그림 하나를 나눈 것을 조각 자리만큼 옮긴 것과 같다.
-			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice);
-			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice).into_iter().map(|mut rect| {
+			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice, 1.0);
+			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0).into_iter().map(|mut rect| {
 				rect[0] += frame_rect.position.x;
 				rect[1] += frame_rect.position.y;
 				rect
 			}).collect();
 			assert_eq!(frame_rects, expected_rects);
 			// 조각이 비었으면 그림 전체.
-			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice);
+			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice, 1.0);
 			assert_eq!(whole_rects.last().map(|rect| rect[0] + rect[2]), Some(512.0));
 		}
 		// 가로세로 쪼개기의 첫 조각과 끝 조각 자리. (원본 시험과 같은 수)
-		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0));
+		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0), 1.0);
 		assert_eq!(corner_rects.len(), 9);
 		assert_eq!(corner_rects[0], [256.0, 0.0, 16.0, 16.0, 10.0, 20.0, 16.0, 16.0]);
 		assert_eq!(corner_rects[8], [368.0, 48.0, 16.0, 16.0, 394.0, 68.0, 16.0, 16.0]);
@@ -9622,13 +9678,66 @@ mod nine_slice_image_rect_tests {
 		let position = Vector2::create(10.4, 20.6);
 		let size = Vector2::create(400.0, 64.0);
 		for (nine_slice, piece_count) in [(Rect::create(16.0, 16.0, 16.0, 16.0), 9), (Rect::create(16.0, 0.0, 8.0, 0.0), 3), (Rect::create(0.0, 12.0, 0.0, 20.0), 3), (Rect::create(0.0, 0.0, 20.0, 20.0), 4), (Rect::zero(), 1)] {
-			let rect_list = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice);
+			let rect_list = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0);
 			assert_eq!(rect_list.len(), piece_count);
 			assert_eq!(rect_list.iter().map(|rect| rect[6] * rect[7]).sum::<f64>(), 400.0 * 64.0);
 			assert_eq!(rect_list.iter().map(|rect| rect[2] * rect[3]).sum::<f64>(), 128.0 * 64.0);
 		}
 		// 판이 경계 두께의 합과 같으면 가운데 조각은 넓이가 없어 빠진다.
-		assert_eq!(read_nine_slice_rects(128.0, 64.0, position, Vector2::create(32.0, 32.0), Rect::zero(), Rect::create(16.0, 16.0, 16.0, 16.0)).len(), 4);
+		assert_eq!(read_nine_slice_rects(128.0, 64.0, position, Vector2::create(32.0, 32.0), Rect::zero(), Rect::create(16.0, 16.0, 16.0, 16.0), 1.0).len(), 4);
+	}
+
+	//==============================================================================
+	/// 테두리 배율이 그릴 두께에만 걸리고, 어떤 배율에서도 이웃한 조각의 경계가 정확히 같은 수인지. (배율 1 과 유한하지 않은 배율은 배율 없는 것과 같고, 0 이하는 가운데만 늘린다)
+	//==============================================================================
+	#[test]
+	fn nine_slice_scale_keeps_shared_edges() {
+		let position = Vector2::create(10.4, 20.6);
+		let size = Vector2::create(400.0, 64.0);
+		let corner_slice = Rect::create(16.0, 12.0, 8.0, 20.0);
+		let half_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, 0.5);
+		assert_eq!(half_rects.len(), 9);
+		assert_eq!(half_rects[0], [0.0, 0.0, 16.0, 12.0, 10.0, 20.0, 8.0, 6.0]);
+		assert_eq!(half_rects[8], [120.0, 44.0, 8.0, 20.0, 406.0, 74.0, 4.0, 10.0]);
+		let double_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, 2.0);
+		assert_eq!(double_rects[0], [0.0, 0.0, 16.0, 12.0, 10.0, 20.0, 32.0, 24.0]);
+		// 배율 2 는 위아래 두께의 합(64)이 판의 높이와 같아 가운데 줄이 빠진다.
+		assert_eq!(double_rects.len(), 6);
+		// 판이 배율을 곱한 두께의 합보다 작으면 그 합으로 늘린다.
+		let minimum_rects: Vec<[f64; 4]> = read_nine_slice_rects(128.0, 64.0, position, Vector2::create(10.0, 10.0), Rect::zero(), corner_slice, 0.5).iter().map(|rect| [rect[4], rect[5], rect[6], rect[7]]).collect();
+		assert_eq!(minimum_rects, vec![[10.0, 20.0, 8.0, 6.0], [18.0, 20.0, 4.0, 6.0], [10.0, 26.0, 8.0, 10.0], [18.0, 26.0, 4.0, 10.0]]);
+		// 유한하지 않은 배율은 1 로 본다. 정수가 아닌 두께도 배율 1 이면 받은 두께 그대로다.
+		for nine_slice in [corner_slice, Rect::create(16.3, 12.7, 8.1, 20.9), Rect::zero()] {
+			let plain_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0);
+			assert_eq!(plain_rects[0][6], if nine_slice.position.x > 0.0 { 10.0 + nine_slice.position.x - 10.0 } else { 400.0 });
+			for nine_slice_scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+				assert_eq!(read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, nine_slice_scale), plain_rects);
+			}
+		}
+		// 0 이하는 테두리가 없어지고 가운데 조각이 판 전체를 채운다.
+		for nine_slice_scale in [0.0, -0.5] {
+			assert_eq!(read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, nine_slice_scale), vec![[16.0, 12.0, 104.0, 32.0, 10.0, 20.0, 400.0, 64.0]]);
+		}
+		// 어떤 배율에서도 한 조각의 끝이 다음 조각의 처음과 정확히 같은 수이고, 판을 빈틈없이 채운다.
+		for step in 1..=400 {
+			let nine_slice_scale = step as f64 * 0.00731;
+			let step_position = Vector2::create(-1234.5 + step as f64 * 7.3, step as f64 * 3.1);
+			let rect_list = read_nine_slice_rects(128.0, 64.0, step_position, Vector2::create(401.2, 97.7), Rect::zero(), Rect::create(16.3, 12.0, 8.0, 20.7), nine_slice_scale);
+			assert_eq!(rect_list.len(), 9, "배율 {}", nine_slice_scale);
+			for row_index in 0..3 {
+				for column_index in 0..3 {
+					let rect = rect_list[row_index * 3 + column_index];
+					if column_index < 2 {
+						assert_eq!(rect[4] + rect[6], rect_list[row_index * 3 + column_index + 1][4], "배율 {} 의 가로 경계", nine_slice_scale);
+					}
+					if row_index < 2 {
+						assert_eq!(rect[5] + rect[7], rect_list[(row_index + 1) * 3 + column_index][5], "배율 {} 의 세로 경계", nine_slice_scale);
+					}
+				}
+			}
+			assert_eq!(rect_list[2][4] + rect_list[2][6] - rect_list[0][4], 402.0);
+			assert_eq!(rect_list[6][5] + rect_list[6][7] - rect_list[0][5], 98.0);
+		}
 	}
 }
 
@@ -10435,6 +10544,43 @@ mod tests {
 						assert!((127..=129).contains(&value), "나인 슬라이스 {:?} 배율 {} 의 ({}, {}) 이 한 번 섞인 값이 아님: {}", nine_slice, scale, column, row, value);
 					}
 				}
+			}
+			// 테두리 배율을 준 나인 슬라이스. (화면 배율과 테두리 배율이 모두 어중간해도 이음매가 없다)
+			for (scale, nine_slice_scale) in [(1.0, 0.5), (1.0, 0.37), (1.37, 0.61), (0.83, 1.73), (1.0, 0.0)] {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.scale(scale, scale);
+					graphic.draw_image_with_image_rect_and_nine_slice_scale(&source_image, Vector2::create(20.0, 20.0), Vector2::create(200.0, 120.0), Rect::zero(), Rect::create(20.0, 17.0, 13.0, 20.0), nine_slice_scale);
+				});
+				let first_row = (20.0_f64 * scale).ceil() as i32 + 1;
+				let last_row = (140.0_f64 * scale).floor() as i32 - 1;
+				let first_column = (20.0_f64 * scale).ceil() as i32 + 1;
+				let last_column = (220.0_f64 * scale).floor() as i32 - 1;
+				for row in first_row..last_row {
+					for column in first_column..last_column {
+						let value = value_list[(row * SEAM_WIDTH + column) as usize];
+						assert!((127..=129).contains(&value), "테두리 배율 {} 화면 배율 {} 의 ({}, {}) 이 한 번 섞인 값이 아님: {}", nine_slice_scale, scale, column, row, value);
+					}
+				}
+			}
+			// Sprite 의 테두리 배율. (두께 20 의 테두리 안에 너비 10 의 흰 줄이 있는 그림, 화면의 흰 줄 너비가 10 에 배율을 곱한 값이다)
+			let border_pixels: Vec<u8> = (0..60 * 60).flat_map(|pixel_index| if pixel_index % 60 < 10 { [255u8, 255, 255, 255] } else { [0u8, 0, 0, 255] }).collect();
+			let border_image = Image::create_from_pixels(60, 60, border_pixels);
+			// 배율 없음 10, 0.5 는 5, 2 는 20 픽셀. 너비 30 의 판은 배율 1 이면 두께의 합 40 보다 작아 그리지 않고 0.5 면 그린다.
+			for (content_width, nine_slice_scale, expected_width) in [(200.0, None, 10.0), (200.0, Some(0.5), 5.0), (200.0, Some(2.0), 20.0), (30.0, Some(1.0), 0.0), (30.0, Some(0.5), 5.0)] {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(content_width, 120.0));
+					let mut sprite = crate::core::component::sprite::Sprite::create_with_image(border_image.clone());
+					sprite.set_sprite_draw_mode(crate::core::component::sprite::SpriteDrawMode::Sliced);
+					sprite.set_nine_slice(Rect::create(20.0, 20.0, 20.0, 20.0));
+					if let Some(nine_slice_scale) = nine_slice_scale {
+						sprite.set_nine_slice_scale(nine_slice_scale);
+					}
+					graphic.translate(20.0, 20.0);
+					sprite.draw(&transform, graphic);
+				});
+				let border_width: f64 = value_list[(80 * SEAM_WIDTH) as usize..(81 * SEAM_WIDTH) as usize].iter().map(|value| *value as f64 / 255.0).sum();
+				assert!((border_width - expected_width).abs() <= 0.25, "내용 너비 {} 배율 {:?} 의 Sprite 테두리 너비 {} / {}", content_width, nine_slice_scale, border_width, expected_width);
 			}
 			type StrokeDraw = fn(&mut Graphic);
 			let stroke_case_list: [(&str, StrokeDraw); 7] = [
