@@ -131,6 +131,40 @@ pub enum ToonShadeColorBlend {
 }
 
 //==============================================================================
+/// 바깥선 껍데기에 바탕색을 섞는 방식. (그리기 꼴 outline_base_color_mode, 몫은 outline_base_color_blend, 바탕색은 껍데기의 꼭짓점 색 x 바탕 텍스처 x 틴트, 원본 ToonOutlineBaseColorMode)
+/// - Multiply 는 바깥선 색에 mix(1, 바탕색, 몫) 을 곱한다. (유니티 툰 셰이더의 Blend Base Color to Outline, 바탕색이 어두운 자리는 선도 어둡다)
+/// - Replace 는 바깥선 색을 바탕색 x outline_base_color_scale 쪽으로 몫만큼 섞는다. (바탕색을 어둡게 한 색 선, 배 0.42 같은 값)
+/// - https://docs.unity3d.com/Packages/com.unity.toonshader@0.16/manual/Outline.html "Outline color can be set directly or blended with the character's base colors."
+///
+/// # 예제
+/// 바탕색을 0.42 배로 어둡게 한 색 선
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDrawOptions, ToonOutlineBaseColorMode, ToonPartOptions, ToonRenderer, Vector3};
+///
+/// fn draw_colored_outline(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#e08060", ToonPartOptions { outline_width: 0.03, ..ToonPartOptions::default() });
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { outline_base_color_blend: 1.0, outline_base_color_mode: ToonOutlineBaseColorMode::Replace, outline_base_color_scale: 0.42, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonOutlineBaseColorMode {
+	/// 바깥선 색에 mix(1, 바탕색, 몫) 을 곱한다. (기본)
+	#[default]
+	Multiply,
+	/// 바깥선 색을 바탕색 x 배 쪽으로 몫만큼 섞는다.
+	Replace,
+}
+
+//==============================================================================
 /// 해 방향 덮기(그리기 꼴 sun_direction_override)의 방향을 읽는 공간. (Object 는 모형 행렬, View 는 카메라, World 는 월드 그대로, 원본 ToonSunDirectionSpace)
 /// - Object 는 모형이 돌면 빛도 같이 돌아 모형의 같은 쪽이 늘 밝고, View 는 카메라가 돌아도 화면의 같은 쪽이 밝다. (lilToon 의 オブジェクトの向きに追従, 길티기어 Xrd 의 캐릭터마다 빛 방향)
 ///

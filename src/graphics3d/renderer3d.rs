@@ -2173,6 +2173,9 @@ impl Renderer3D {
 			body_index_buffer,
 			outline_buffer: None,
 			outline_skin_buffer: None,
+			outline_color_buffer: None,
+			outline_depth_buffer: None,
+			outline_uv_buffer: None,
 			outline_index_buffer: None,
 			morph: None,
 			outline_morph: None,
@@ -2192,6 +2195,29 @@ impl Renderer3D {
 				created_buffer_list.push(outline_skin_buffer);
 				buffer_list.push(outline_skin_buffer);
 				mesh.outline_skin_buffer = Some(outline_skin_buffer);
+			}
+			// 바깥선 껍데기의 꼭짓점 색, 깊이 밀기, 텍스처 좌표. (껍데기 꼭짓점 수만큼 있는 것만 올린다, 없으면 그 어트리뷰트는 기본값 0, 원본과 같다)
+			let outline_vertex_count = arrays.outline_vertex_data.len() / 3;
+			let read_outline_data = |data: &[f32], size: usize| -> bool {
+				outline_vertex_count > 0 && data.len() >= outline_vertex_count * size
+			};
+			if read_outline_data(&arrays.outline_color_data, 3) {
+				let outline_color_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_color_data, glow::STATIC_DRAW)?;
+				created_buffer_list.push(outline_color_buffer);
+				buffer_list.push(outline_color_buffer);
+				mesh.outline_color_buffer = Some(outline_color_buffer);
+			}
+			if read_outline_data(&arrays.outline_depth_data, 1) {
+				let outline_depth_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_depth_data, glow::STATIC_DRAW)?;
+				created_buffer_list.push(outline_depth_buffer);
+				buffer_list.push(outline_depth_buffer);
+				mesh.outline_depth_buffer = Some(outline_depth_buffer);
+			}
+			if read_outline_data(&arrays.outline_uv_data, 2) {
+				let outline_uv_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_uv_data, glow::STATIC_DRAW)?;
+				created_buffer_list.push(outline_uv_buffer);
+				buffer_list.push(outline_uv_buffer);
+				mesh.outline_uv_buffer = Some(outline_uv_buffer);
 			}
 			let outline_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
 			created_vertex_array_list.push(outline_vertex_array);
@@ -2297,6 +2323,7 @@ impl Renderer3D {
 
 	//==============================================================================
 	/// 바깥선 껍데기의 바탕 자리와 미는 쪽(노멀 자리), 뼈대 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
+	/// - 껍데기의 꼭짓점 색(vertexColor), 깊이 밀기(vertexMaterial 의 x), 텍스처 좌표(vertexUv 의 x, y)는 그 버퍼가 있는 모형만 붙인다. (없으면 어트리뷰트 기본값 0, 원본 attachOutlineAttributes)
 	//==============================================================================
 	pub(crate) unsafe fn attach_outline_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
 		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, mesh.outline_buffer);
@@ -2306,6 +2333,14 @@ impl Renderer3D {
 		gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
 		if let Some(outline_skin_buffer) = mesh.outline_skin_buffer {
 			Renderer3D::attach_skin_attributes(gl, outline_skin_buffer);
+		}
+		for (buffer, location, size) in [(mesh.outline_color_buffer, 2, 3), (mesh.outline_depth_buffer, 3, 1), (mesh.outline_uv_buffer, UV_LOCATION, 2)] {
+			let Some(buffer) = buffer else {
+				continue;
+			};
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, size * 4, 0);
 		}
 		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, mesh.outline_index_buffer);
 	}
@@ -2690,6 +2725,12 @@ pub struct ToonMesh {
 	pub(crate) body_index_buffer: GlBuffer,
 	pub(crate) outline_buffer: Option<GlBuffer>,
 	pub(crate) outline_skin_buffer: Option<GlBuffer>,
+	/// 바깥선 껍데기의 꼭짓점 색. (꼭짓점마다 sRGB 3, vertexColor 자리, 배열에 outline_color_data 가 있을 때만)
+	pub(crate) outline_color_buffer: Option<GlBuffer>,
+	/// 바깥선 껍데기의 꼭짓점 깊이 밀기. (꼭짓점마다 월드 길이 1, vertexMaterial 자리의 x, 배열에 outline_depth_data 가 있을 때만)
+	pub(crate) outline_depth_buffer: Option<GlBuffer>,
+	/// 바깥선 껍데기의 텍스처 좌표. (꼭짓점마다 2, vertexUv 자리의 x, y, 배열에 outline_uv_data 가 있을 때만)
+	pub(crate) outline_uv_buffer: Option<GlBuffer>,
 	pub(crate) outline_index_buffer: Option<GlBuffer>,
 	/// 몸의 모프 타깃 텍스처. (모프 타깃이 없으면 None)
 	pub(crate) morph: Option<ToonMorphTexture>,

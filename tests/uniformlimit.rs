@@ -5,6 +5,7 @@
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
 //!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 하나씩만 켠 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
+//!   바깥선 갈래(굵기 텍스처, 색 텍스처, 바탕색 섞기, 꼭짓점 깊이 밀기)는 하나씩 켠 것과 모두 켠 것을 인스턴스 꼴, 모프 타깃과 짓는다.
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   툰 후처리는 곡선마다 색 표를 건 것과 뺀 합성, 글레어, 모서리 어둠 셋, 캡슐 가림 둘(GTAO 와 곱한 키우기, 캡슐만)을 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -403,6 +404,21 @@ fn main() {
 			for disabled_features in &sampler_feature_set_list {
 				build_sources(source_material, None, is_ambient_occlusion, disabled_features, false);
 			}
+		}
+	}
+	// 바깥선 갈래: 하나씩 켠 것과, 모두 켠 것의 인스턴스 꼴과 모프 타깃 조합. (굵기 텍스처는 바깥선 정점 셰이더의 샘플러, 색 텍스처와 바탕색은 조각 셰이더의 샘플러)
+	let outline_feature_name_list = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "outlineVertexDepth"];
+	let build_outline_sources = |source_layout: Option<&ToonInstanceLayout>, is_morphed: bool, outline_features: &[&str]| {
+		let sources = compose_toon_program_sources_with_outline_features(None, source_layout, false, ColorSpace::Gamma, &[], is_morphed, false, &[], outline_features);
+		let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+		with_label(&format!("툰 바깥선 갈래 {:?} 꼴 {} 모프 {}", outline_features, source_layout.is_some(), is_morphed), || ShaderProgram::create_with_attribute_locations(gl, &sources.outline_vertex_shader, &sources.outline_fragment_shader, &attributes).expect("툰 바깥선 프로그램 링크"));
+	};
+	for name in outline_feature_name_list.iter() {
+		build_outline_sources(None, false, &[name]);
+	}
+	for source_layout in [None, Some(&layout)] {
+		for is_morphed in [false, true] {
+			build_outline_sources(source_layout, is_morphed, &outline_feature_name_list);
 		}
 	}
 	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)

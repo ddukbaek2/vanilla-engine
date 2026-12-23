@@ -63,6 +63,11 @@ harness = false
 name = "toonnormalmap"
 harness = false
 
+# 툰 바깥선 갈래 찍기 시험. (원본 tests/graphics3d/toonoutlinefeatureschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonoutlinefeatures"
+harness = false
+
 # 툰 후처리 FXAA 와 대비 적응 샤픈 찍기 시험. (원본 tests/graphics3d/toonfxaachrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonfxaa"

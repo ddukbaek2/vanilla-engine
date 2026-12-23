@@ -47,6 +47,7 @@
 - LightBakeScene 과 LightmapBake: 앞의 것은 is_lightmap_static 을 켠 물체와 장면 빛을 모아 굽는 도구에 줄 자료를 쓰고, 뒤의 것은 구운 폴더를 읽어 라이트맵 목록, 물체마다의 자리(read_draw_options), 펼친 UV 를 입힌 모형 배열(read_mesh_arrays), 구운 라이트 프로브를 준다. 게임이 넓힌 재질은 MeshMaterial::read_light_bake_material 을 덮어써 굽기에 쓸 색과 빛남을 준다.
 - 품질 항목 셋: LightmapHdr(낮음은 끔, 구운 결과를 읽을 때 실수 파일 대신 RGBM 그림을 읽어 메모리가 반), LightmapDirectional(낮음은 끔), LightmapBicubic(높음부터 켬, LitMaterial 과 SkinnedModelRenderer 의 라이트맵을 쌍삼차로 읽는다). 셰이더의 샘플러가 한도 16 을 넘으면 환경 반사, 방향 라이트맵, 반사 프로브 차례로 던다. 라이트맵의 색은 구운 직접 빛까지 담아 덜지 않는다.
 - KTX2 읽기가 누르지 않은 반 정밀도 실수(CompressedTextureFormat::Rgba16Float)도 받는다. LightProbeGroup 의 자료에 굽는 도구가 hasBakedLights 를 적으면 has_baked_lights() 가 참이다.
+- 툰 바깥선 갈래 넷. ToonDrawOptions 의 outline_vertex_depth_scale(기본 1)은 껍데기 점마다의 깊이 밀기에 곱해 outline_offset_z 에 더한다. 안쪽 선을 몸 뒤로 묻고 바깥 윤곽만 남기는 꼭짓점 깊이 밀기다. 깊이 밀기는 MeshBuilder::add_part_with_outline_depth_offsets, add_triangle_shell_with_vertex_data 의 ToonOutlineVertexData { colors, uvs, depth_offsets }, ToonOutlineOptions 의 outline_depth_from_vertex_color(ToonVertexColorChannel 의 R, G, B, 기본 None)와 outline_depth_scale(기본 1)로 담는다. outline_width_texture 는 R 을 굵기 배에 곱하고(0 이면 선이 없다), outline_color_texture 는 rgb 를 선 색에 곱한다. outline_base_color_blend(0 ~ 1, 기본 0)는 몸의 바탕색(껍데기 꼭짓점 색 x 바탕색 텍스처 x 틴트)을 선 색에 섞는다. outline_base_color_mode 가 ToonOutlineBaseColorMode::Multiply(기본)면 선 색 x mix(1, 바탕, 몫)이고, Replace 면 mix(선 색, 바탕 x outline_base_color_scale, 몫)이다(outline_base_color_scale 기본 1). MeshBuilder 와 GLB 읽기는 껍데기 점마다 부품 색과 UV 를 담는다(ToonMeshArrays 의 outline_color_data, outline_uv_data, outline_depth_data). 켠 갈래만 바깥선 셰이더에 들어가므로 끈 그리기의 프로그램과 화면은 전과 같다. 미리 지을 소스는 compose_toon_program_sources_with_outline_features 나 ToonRenderer::read_outline_program_sources 로 얻는다.
 
 ## 고친 것
 
@@ -72,6 +73,9 @@
 - ToonDrawOptions 에 칸 mesh_material 이 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default() 를 붙인다.
 - vanilla::experimental::savegame(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)은 0.4.3 한 판 동안 둔 다시 내보내기를 뺐다. vanilla::SaveGameManager 처럼 엔진 뿌리에서 바로 쓴다.
 - AnimationChannel 에 칸 interpolation, ToonAnimationChannel 에 칸 is_cubic_spline 이 늘었다. 이 구조체를 직접 짓는 코드는 interpolation: AnimationInterpolation::Linear, is_cubic_spline: false 를 더하면 전과 같다.
+- ToonDrawOptions 에 칸 여섯이 늘었다: outline_vertex_depth_scale(1.0), outline_width_texture(None), outline_color_texture(None), outline_base_color_blend(0.0), outline_base_color_mode(ToonOutlineBaseColorMode::Multiply), outline_base_color_scale(1.0). 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default() 를 붙인다.
+- ToonMeshArrays 에 칸 outline_color_data, outline_uv_data, outline_depth_data(빈 Vec 이면 없음)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonMeshArrays::default() 를 붙인다. MeshBuilder 로 지은 모형은 껍데기 점마다 색(점마다 12 바이트)을 GPU 에 더 올린다.
+- ToonOutlineOptions 에 칸 outline_depth_from_vertex_color(None), outline_depth_scale(1.0)이 늘었다. Default 는 그대로 있고(outline_depth_scale 이 1 이라 손으로 쓴 Default), 칸을 모두 적어 짓던 코드는 ..ToonOutlineOptions::default() 를 붙인다.
 
 # 0.4.3 (2026-12-23)
 

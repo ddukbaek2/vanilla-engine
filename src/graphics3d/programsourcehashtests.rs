@@ -9,6 +9,7 @@
 //! - 떠내는 것:
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
+//!     ToonRenderer::read_outline_program_sources(바깥선 갈래 하나씩 켬, 모두 켬, 선형, 모프와 LOD 교차 페이드, 셰이더 조각 재질),
 //!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
@@ -267,6 +268,17 @@ fn program_source_hash_matches_table() {
 		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.x += vertex.localPosition.y * 0.2; }"),
 	});
 	add_sources(table, "toon/material", &ToonRenderer::read_variant_program_sources(Some(&material), None, false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
+	// 바깥선 갈래. (하나씩 켬, 모두 켬, 선형 색 공간에서 모두 켬, 모프와 LOD 교차 페이드 칸에서 모두 켬, 셰이더 조각 재질에서 모두 켬, 바깥선 낱말 비트는 1, 2, 4, 16)
+	let outline_feature_name_list = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "outlineVertexDepth"];
+	let outline_feature_bit_list = [1u32, 2, 4, 16];
+	for (name, bit) in outline_feature_name_list.iter().zip(outline_feature_bit_list.iter()) {
+		add_sources(table, &format!("toon/outlineon/{}", name), &[ToonRenderer::read_outline_program_sources(None, None, gamma, false, false, *bit)], Some(&["outline"]));
+	}
+	let outline_feature_all = outline_feature_bit_list.iter().fold(0, |mask, bit| mask | bit);
+	add_sources(table, "toon/outlineon/all", &[ToonRenderer::read_outline_program_sources(None, None, gamma, false, false, outline_feature_all)], Some(&["outline"]));
+	add_sources(table, "toon/outlineon/alllinear", &[ToonRenderer::read_outline_program_sources(None, None, ColorSpace::Linear, false, false, outline_feature_all)], Some(&["outline"]));
+	add_sources(table, "toon/outlineon/allmorphlodfade", &[ToonRenderer::read_outline_program_sources(None, None, gamma, true, true, outline_feature_all)], Some(&["outline"]));
+	add_sources(table, "toon/outlineon/allmaterial", &[ToonRenderer::read_outline_program_sources(Some(&material), None, gamma, false, false, outline_feature_all)], Some(&["outline"]));
 	// 셰이더를 든 재질의 메시 꼴. (Lit 은 빈 것, 모두 켠 것, 키워드 하나씩 켠 것과 칸마다, Unlit 은 빈 것과 모두 켠 것)
 	let lit_shader = ShaderLibrary::find("vanilla/litMesh").expect("메시 꼴 Lit 셰이더");
 	let unlit_shader = ShaderLibrary::find("vanilla/unlit").expect("Unlit 셰이더");

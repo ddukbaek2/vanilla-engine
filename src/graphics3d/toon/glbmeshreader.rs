@@ -10,6 +10,8 @@
 //!   - 재질 extras 의 outline 은 바깥선 껍데기(뒷면만 그림), basic 은 빛을 받지 않는 부품이다.
 //!     바깥선 설정을 주면 그 껍데기는 담지 않고, ".outline" 짝이 있는 노드의 몸으로 점마다 같은 굵기의 껍데기를 새로 짓는다.
 //!     바깥선 설정의 outline_width_from_vertex_color 가 참이면 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선, 셰이더 비용 0)
+//!     새로 짓는 껍데기는 점마다 그 프리미티브의 재질 색(몸과 같은 sRGB)과 TEXCOORD_0 을 담는다. (툰 렌더러의 outline_base_color_blend, outline_width_texture, outline_color_texture)
+//!     바깥선 설정의 outline_depth_from_vertex_color (ToonVertexColorChannel) 를 주면 점마다 COLOR_0 의 그 채널 x outline_depth_scale (기본 1) 을 깊이 밀기로 담는다. (툰 렌더러의 outline_vertex_depth_scale)
 //!   - 뼈대(skin)가 있으면 본 노드와 그 거꾸로 묶는 행렬, 움직임(animations)과 그 extras 를 함께 읽는다. 자세는 write_skin_pose 가 셈한다.
 //!   - 모프 타깃(primitive.targets 의 POSITION, NORMAL 델타, 희소 접근자 포함)과 이름(mesh.extras.targetNames), 기본 가중치(node.weights, 없으면 mesh.weights)를 읽어 몸과 바깥선 껍데기에 담는다. (MeshBuilder::add_morph_targets, add_outline_morph_targets)
 //!     이름이 같은 타깃은 여러 메시에 걸쳐 한 타깃으로 모인다. 이름이 없으면 target 차례(target0 같은)다. 그릴 때 ToonDrawOptions 의 morph_weights 로 건다.
@@ -31,7 +33,7 @@ use crate::base::quaternion::Quaternion;
 use crate::base::trigonometry::hypot_list;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::skinnedmodel::MorphTarget;
-use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays};
+use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays, ToonOutlineVertexData};
 
 /// GLB 의 머리와 덩어리 종류.
 const GLB_MAGIC: u32 = 0x46546c67;
@@ -63,6 +65,8 @@ const UNSUPPORTED_EXTENSION_MESSAGES: [(&str, &str); 2] = [
 ///   inner_parts 와 그 위에 얹힌 inner_over_parts 의 몸이 든 자리는 inner_body_ranges 로 돌려준다. (유리 같은 부위를 둘레의 가는 선과 함께 한 번 더 그릴 때)
 /// - outline_width_from_vertex_color (기본 false) 가 참이면 새로 짓는 껍데기(안쪽 껍데기도)의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱한다. (알파 0 은 선 없음, 1 은 width 그대로, COLOR_0 이 없거나 RGB 뿐이면 그대로)
 ///   lilToon 의 RGBA -> Normal & Width 의 A, 길티기어 Xrd 와 붕괴3rd 의 꼭짓점 색 바깥선 굵기와 같은 뜻이다. 짓기 때 곱하니 셰이더 비용이 없다. GLB 에 미리 그린 껍데기(재질 extras.outline)는 이미 부풀린 것이라 그대로 둔다.
+/// - outline_depth_from_vertex_color (기본 None) 를 주면 새로 짓는 껍데기의 점마다 COLOR_0 의 그 채널 x outline_depth_scale (기본 1) 을 깊이 밀기(월드 길이, outline_depth_data)로 담는다. (COLOR_0 이 없는 프리미티브는 0, 툰 렌더러의 outline_vertex_depth_scale 이 곱해 밀어 안쪽 선을 몸 뒤로 묻는다)
+/// - 새로 짓는 껍데기는 점마다 재질 색과 TEXCOORD_0 을 outline_color_data, outline_uv_data 로 담는다. (툰 렌더러의 outline_base_color_blend, outline_width_texture, outline_color_texture)
 ///
 /// # 예제
 /// 부품 하나만 가늘게, 짝이 없는 부품에도 바깥선 껍데기 짓기
@@ -81,7 +85,7 @@ const UNSUPPORTED_EXTENSION_MESSAGES: [(&str, &str); 2] = [
 /// }
 /// ```
 //==============================================================================
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ToonOutlineOptions {
 	/// 껍데기 굵기. (모형 좌표, 0 이면 껍데기를 하나도 짓지 않는다)
 	pub width: f64,
@@ -97,6 +101,118 @@ pub struct ToonOutlineOptions {
 	pub inner_width: f64,
 	/// 새로 짓는 껍데기의 굵기에 꼭짓점마다 COLOR_0 의 알파를 곱할지. (기본 false, 원본 outlineWidthFromVertexColor, COLOR_0 이 없거나 RGB 뿐이면 그대로)
 	pub outline_width_from_vertex_color: bool,
+	/// 새로 짓는 껍데기의 점마다 깊이 밀기로 읽을 COLOR_0 채널. (기본 None 이면 담지 않음, 원본 outlineDepthFromVertexColor)
+	pub outline_depth_from_vertex_color: Option<ToonVertexColorChannel>,
+	/// 그 채널에 곱할 배. (월드 길이, 기본 1, 원본 outlineDepthScale, 유한한 수가 아니면 1)
+	pub outline_depth_scale: f64,
+}
+
+impl Default for ToonOutlineOptions {
+	//==============================================================================
+	/// 기본 설정. (굵기 0, 부품 목록 없음, 꼭짓점 색 굵기와 깊이 밀기 없음, 깊이 밀기 배 1)
+	//==============================================================================
+	fn default() -> ToonOutlineOptions {
+		ToonOutlineOptions {
+			width: 0.0,
+			part_widths: HashMap::new(),
+			added_parts: Vec::new(),
+			inner_parts: Vec::new(),
+			inner_over_parts: Vec::new(),
+			inner_width: 0.0,
+			outline_width_from_vertex_color: false,
+			outline_depth_from_vertex_color: None,
+			outline_depth_scale: 1.0,
+		}
+	}
+}
+
+//==============================================================================
+/// GLB 꼭짓점 색(COLOR_0)의 채널 하나. (ToonOutlineOptions 의 outline_depth_from_vertex_color, 원본 ToonVertexColorChannel)
+/// - 새로 짓는 바깥선 껍데기의 점마다 깊이 밀기를 COLOR_0 의 그 채널 x outline_depth_scale 로 담는다. (CEDEC 2024 의 꼭짓점 깊이 밀기, 툰 렌더러의 outline_vertex_depth_scale)
+///   <https://game.watch.impress.co.jp/docs/kikaku/1617901.html> "アウトライン用の頂点を奥にずらすことで、一番外側の輪郭だけが残って見える"
+///
+/// # 예제
+/// 꼭짓점 색 R 을 바깥선 깊이 밀기로 읽기
+/// ```rust,no_run
+/// use vanilla::{read_glb_arrays, Matrix4, ToonDrawOptions, ToonOutlineOptions, ToonRenderer, ToonVertexColorChannel, Vector3};
+///
+/// fn draw_depth_outline(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let outline_options = ToonOutlineOptions { width: 0.6, added_parts: vec![String::from("fox")], outline_depth_from_vertex_color: Some(ToonVertexColorChannel::R), outline_depth_scale: 2.0, ..ToonOutlineOptions::default() };
+/// 	let arrays = read_glb_arrays(bytes, Some(&outline_options), Some(renderer.get_color_space()))?;
+/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 60.0, 160.0), Vector3::create(0.0, 30.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 1.0, 1000.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { outline_vertex_depth_scale: 1.0, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToonVertexColorChannel {
+	/// 빨강. (원본 "r")
+	R,
+	/// 초록. (원본 "g")
+	G,
+	/// 파랑. (원본 "b")
+	B,
+}
+
+impl ToonVertexColorChannel {
+	//==============================================================================
+	/// COLOR_0 의 성분 자리. (R 0, G 1, B 2, 원본 VERTEX_COLOR_CHANNEL_INDEX_TABLE)
+	//==============================================================================
+	fn read_index(self) -> usize {
+		match self {
+			ToonVertexColorChannel::R => {
+				0
+			}
+			ToonVertexColorChannel::G => {
+				1
+			}
+			ToonVertexColorChannel::B => {
+				2
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 새로 짓는 껍데기 점의 값 읽기 꼴. (원본 addRebuiltOutline 의 shellReadOptions { colorSpace, depthChannel, depthScale })
+//==============================================================================
+#[derive(Clone, Copy)]
+struct ShellReadOptions {
+	/// 껍데기 점의 재질 색 곡선. (몸과 같은 색 공간)
+	color_space: ColorSpace,
+	/// 깊이 밀기로 읽을 COLOR_0 채널. (None 이면 담지 않는다)
+	depth_channel: Option<ToonVertexColorChannel>,
+	/// 깊이 밀기 배.
+	depth_scale: f64,
+}
+
+impl ShellReadOptions {
+	//==============================================================================
+	/// 바깥선 설정과 색 공간으로 짓기. (깊이 밀기 배가 유한한 수가 아니면 1)
+	//==============================================================================
+	fn from_outline_options(outline_options: &ToonOutlineOptions, color_space: ColorSpace) -> ShellReadOptions {
+		ShellReadOptions { color_space, depth_channel: outline_options.outline_depth_from_vertex_color, depth_scale: if outline_options.outline_depth_scale.is_finite() { outline_options.outline_depth_scale } else { 1.0 } }
+	}
+}
+
+//==============================================================================
+/// 재질의 선형 baseColorFactor 를 꼭짓점 sRGB 색으로. (감마 색 공간은 pow 1 / 2.2, 선형 색 공간은 sRGB 표준 곡선, 원본 readVertexBaseColor, add_primitive 의 몸 색과 같은 셈)
+//==============================================================================
+fn read_vertex_base_color(base_color: [f64; 4], color_space: ColorSpace) -> [f64; 3] {
+	let encode = |value: f64| -> f64 {
+		if color_space == ColorSpace::Linear {
+			let linear = value.clamp(0.0, 1.0);
+			return if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+		}
+		value.max(0.0).powf(1.0 / 2.2)
+	};
+	[encode(base_color[0]), encode(base_color[1]), encode(base_color[2])]
 }
 
 //==============================================================================
@@ -1373,11 +1489,18 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 /// 노드의 몸으로 바깥선 껍데기 짓기. (색마다 나뉜 프리미티브를 이어 붙여 한 번에 넘긴다, 바깥선 재질은 빼고 노멀이 없는 것은 평평한 노멀로)
 /// - outline_width 는 모형 좌표의 굵기다. 정수 위치 뼈대 메시는 read_skin_bind_scale 로 나눠 메시 좌표로 바꾼다.
 /// - is_width_from_vertex_color 면 꼭짓점마다 COLOR_0 의 알파를 굵기 배로 넘긴다. (VEC3 이거나 COLOR_0 이 없는 프리미티브의 꼭짓점은 1, 정수 색은 glTF 명세대로 정규화로 읽음)
+/// - 점마다 그 프리미티브의 재질 색(sRGB, 몸과 같은 곡선)과 TEXCOORD_0(KHR_texture_transform 을 구운 것)을 넘긴다. (UV 가 없는 프리미티브의 점은 0)
+/// - shell_read_options 의 depth_channel 을 주면 점마다 COLOR_0 의 그 채널 x depth_scale 을 깊이 밀기로 넘긴다. (COLOR_0 이 없는 프리미티브의 점은 0)
 //==============================================================================
-fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64, is_width_from_vertex_color: bool) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64, is_width_from_vertex_color: bool, shell_read_options: ShellReadOptions) -> Result<(), String> {
 	let mut positions = Vec::new();
 	let mut normals = Vec::new();
 	let mut indices = Vec::new();
+	let mut colors = Vec::new();
+	let mut uvs = Vec::new();
+	let mut depth_offsets: Option<Vec<f64>> = shell_read_options.depth_channel.map(|_| Vec::new());
+	let mut has_uv = false;
 	let mut width_scales = Vec::new();
 	let is_skinned = !node["skin"].is_null();
 	let mut joints = Vec::new();
@@ -1415,18 +1538,60 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		let primitive_weights = if is_skinned { Some(read_weight_accessor(chunks, attributes["WEIGHTS_0"].as_u64().unwrap_or(0) as usize)?) } else { None };
 		let mut primitive_width_scales = if is_width_from_vertex_color { Some(read_vertex_color_alphas(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), primitive_positions.len() / 3)?) } else { None };
 		let primitive_morph_targets = read_morph_targets(chunks, node, primitive, if primitive_normals.is_none() { Some(primitive_indices.as_slice()) } else { None })?;
+		// 껍데기 점의 텍스처 좌표와 깊이 밀기. (몸과 같은 TEXCOORD_0, 깊이 밀기는 COLOR_0 의 한 채널 x 배)
+		let base_color_texture = &material["pbrMetallicRoughness"]["baseColorTexture"];
+		let transformed_texture_info = if base_color_texture.is_null() { &material["emissiveTexture"] } else { base_color_texture };
+		let source_uvs = match attributes["TEXCOORD_0"].as_u64() {
+			Some(uv_accessor) => {
+				Some(read_float_accessor(chunks, uv_accessor as usize, false)?)
+			}
+			None => {
+				None
+			}
+		};
+		let primitive_uvs = apply_texture_transform(source_uvs, transformed_texture_info, 0.0);
+		let mut primitive_depth_offsets = None;
+		if let Some(depth_channel) = shell_read_options.depth_channel {
+			let vertex_count = primitive_positions.len() / 3;
+			let mut values = vec![0.0; vertex_count];
+			if let Some(color_accessor) = attributes["COLOR_0"].as_u64() {
+				let color_values = read_vertex_color_values(chunks, Some(color_accessor as usize), vertex_count)?;
+				for (vertex_index, value) in values.iter_mut().enumerate() {
+					*value = color_values[vertex_index * 4 + depth_channel.read_index()] * shell_read_options.depth_scale;
+				}
+			}
+			primitive_depth_offsets = Some(values);
+		}
 		// 노멀이 없으면 몸과 같이 평평한 노멀로 짓는다. (껍데기는 같은 자리 점을 함께 밀어 이어진다)
 		if primitive_normals.is_none() {
 			primitive_width_scales = primitive_width_scales.map(|alphas| unweld_attribute(&alphas, &primitive_indices, 1));
+			primitive_depth_offsets = primitive_depth_offsets.map(|values| unweld_attribute(&values, &primitive_indices, 1));
 		}
-		let (primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, _, _) = match primitive_normals {
+		let (primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, primitive_uvs, _) = match primitive_normals {
 			Some(primitive_normals) => {
-				(primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, None, None)
+				(primitive_positions, primitive_normals, primitive_indices, primitive_joints, primitive_weights, primitive_uvs, None)
 			}
 			None => {
-				create_flat_normals(&primitive_positions, &primitive_indices, primitive_joints, primitive_weights, None, None)
+				create_flat_normals(&primitive_positions, &primitive_indices, primitive_joints, primitive_weights, primitive_uvs, None)
 			}
 		};
+		let primitive_color = read_vertex_base_color(read_float_array(&material["pbrMetallicRoughness"]["baseColorFactor"], [1.0; 4]), shell_read_options.color_space);
+		let primitive_vertex_count = primitive_positions.len() / 3;
+		has_uv = has_uv || primitive_uvs.is_some();
+		for vertex_index in 0..primitive_vertex_count {
+			colors.extend_from_slice(&primitive_color);
+			match &primitive_uvs {
+				Some(primitive_uvs) => {
+					uvs.extend_from_slice(&[primitive_uvs.get(vertex_index * 2).copied().unwrap_or(0.0), primitive_uvs.get(vertex_index * 2 + 1).copied().unwrap_or(0.0)]);
+				}
+				None => {
+					uvs.extend_from_slice(&[0.0, 0.0]);
+				}
+			}
+		}
+		if let (Some(depth_offsets), Some(primitive_depth_offsets)) = (depth_offsets.as_mut(), primitive_depth_offsets.as_ref()) {
+			depth_offsets.extend_from_slice(primitive_depth_offsets);
+		}
 		positions.extend_from_slice(&primitive_positions);
 		normals.extend_from_slice(&primitive_normals);
 		// 모프 타깃도 같은 차례로 잇는다. (타깃이 모자란 프리미티브는 0)
@@ -1461,13 +1626,14 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	let part_matrix = if is_skinned { &identity_matrix } else { matrix };
 	let width_scales = if is_width_from_vertex_color { Some(width_scales.as_slice()) } else { None };
 	let first_outline_vertex = builder.get_outline_vertex_count();
+	let vertex_data = ToonOutlineVertexData { colors: Some(&colors), uvs: if has_uv { Some(&uvs) } else { None }, depth_offsets: depth_offsets.as_deref() };
 	if is_skinned {
 		// 정수 위치 뼈대 메시는 메시 좌표가 양자화 칸이라, 굵기를 쉬는 자세의 모형 좌표로 맞춘다. (실수 위치는 메시 좌표 그대로)
 		let shell_width = if has_integer_positions { outline_width / read_skin_bind_scale(chunks, &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize])? } else { outline_width };
-		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales);
+		builder.add_triangle_shell_with_vertex_data(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales, Some(&vertex_data));
 	}
 	else {
-		builder.add_triangle_shell_with_width_scales(&positions, &normals, &indices, part_matrix, outline_width, None, None, width_scales);
+		builder.add_triangle_shell_with_vertex_data(&positions, &normals, &indices, part_matrix, outline_width, None, None, width_scales, Some(&vertex_data));
 	}
 	if !morph_target_lists.is_empty() {
 		builder.add_outline_morph_targets(first_outline_vertex, &morph_target_lists, part_matrix)?;
@@ -1723,6 +1889,7 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 	let node_names = read_node_names(&chunks);
 	let empty_options = ToonOutlineOptions::default();
 	let options = outline_options.unwrap_or(&empty_options);
+	let shell_read_options = ShellReadOptions::from_outline_options(options, vertex_color_space);
 	let mut inner_nodes: Vec<(Value, Matrix4)> = Vec::new();
 	let mut inner_body_ranges: Vec<(usize, usize)> = Vec::new();
 	visit_mesh_nodes(&chunks, &mut |node: &Value, matrix: &Matrix4, part_node: &Value| {
@@ -1734,7 +1901,7 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 			return Ok(());
 		}
 		if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, options) {
-			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color)?;
+			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color, shell_read_options)?;
 		}
 		let node_name = read_node_name(part_node);
 		if options.inner_parts.contains(&node_name) {
@@ -1751,7 +1918,7 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 	if options.inner_width > 0.0 {
 		for (inner_node, inner_matrix) in inner_nodes.iter() {
 			let inner_start = builder.get_outline_index_count();
-			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width, options.outline_width_from_vertex_color)?;
+			add_rebuilt_outline(&mut builder, &chunks, inner_node, inner_matrix, options.inner_width, options.outline_width_from_vertex_color, shell_read_options)?;
 			let inner_count = builder.get_outline_index_count() - inner_start;
 			if inner_count > 0 {
 				inner_outline_ranges.push((inner_start, inner_count));
@@ -1772,7 +1939,7 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 ///
 /// # 인자
 /// - `bytes`: GLB 파일 전체.
-/// - `outline_options`: read_glb_arrays 와 같음. (outline_width_from_vertex_color 도 같다)
+/// - `outline_options`: read_glb_arrays 와 같음. (outline_width_from_vertex_color, outline_depth_from_vertex_color, outline_depth_scale 도 같다)
 /// - `color_space`: read_glb_arrays 와 같음. (None 이면 엔진의 색 공간)
 ///
 /// # 돌려줌
@@ -1832,7 +1999,7 @@ pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&
 		}
 		if let Some(outline_options) = outline_options {
 			if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, outline_options) {
-				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color)?;
+				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color, ShellReadOptions::from_outline_options(outline_options, vertex_color_space))?;
 			}
 		}
 		Ok(())
