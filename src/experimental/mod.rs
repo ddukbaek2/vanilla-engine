@@ -9,6 +9,7 @@ pub mod spatialaudio;
 pub mod skeleton2d;
 pub mod physics2d;
 pub mod physics3d;
+pub mod navigation3d;
 pub mod spatial;
 pub mod animation3d;
 pub(crate) mod jsmath;
