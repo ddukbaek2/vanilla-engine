@@ -1980,6 +1980,12 @@ impl Scene for ShowcaseScene {
 		bind_components(node_tree, &shared);
 		bind_navigation(node_tree, &shared);
 		bind_popup(node_tree, &shared);
+		// 엔진 판 글자는 실행할 때 엔진이 내보내는 판 이름으로 채운다. (판이 올라도 자산을 고치지 않는다)
+		let version_string = Engine::get_engine().unwrap().get_version_string();
+		let navigation_id = shared.borrow().navigation_id;
+		let settings_id = shared.borrow().screen_ids[2];
+		set_label_text(node_tree, navigation_id, "RailVersion", &format!("vanilla.js, {}", version_string));
+		set_label_text(node_tree, settings_id, "AboutVersionValue", &version_string);
 		apply_font_to_tree(node_tree, root_id);
 		build_theme_role_cache(node_tree, &shared, root_id);
 		let saved_theme_index = LocalStorage::get_item(THEME_STORAGE_KEY).and_then(|stored_key| THEME_KEYS.iter().position(|theme_key| *theme_key == stored_key)).unwrap_or(0);
