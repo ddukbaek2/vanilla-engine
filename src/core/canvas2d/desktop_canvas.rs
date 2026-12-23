@@ -1674,6 +1674,7 @@ impl Canvas2D {
 			}
 		}
 		let image = Image::create_from_premultiplied_pixels(self.width, self.height, self.read_premultiplied_pixels());
+		image.mark_canvas_image();
 		*self.cached_image.borrow_mut() = Some((self.revision, image.clone()));
 		image
 	}

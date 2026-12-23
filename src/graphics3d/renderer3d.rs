@@ -38,6 +38,7 @@ use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use crate::graphics3d::jointblock::JointBlockBuffer;
 use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
+use crate::graphics3d::texturestreaming::{read_sphere_screen_height, TextureStreaming};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonmaterial::ToonBufferUsage;
 
@@ -506,6 +507,8 @@ pub struct Renderer3D {
 	pub(crate) color_space: ColorSpace,
 	/// create_texture, create_texture_async 로 지은 밉맵 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, delete_texture 가 뺀다, 비동기 퓨처가 같이 쥔다)
 	pub(crate) texture_quality_tracker: Rc<TextureQualityTracker>,
+	/// 텍스처 스트리밍. (create_texture 의 옵션 is_streamed 로 지은 텍스처, 비동기로 짓는 퓨처가 함께 쥔다)
+	pub(crate) texture_streaming: Rc<TextureStreaming>,
 	/// 뼈 행렬 유니폼 블록의 버퍼. (뼈 행렬 96 개는 기본 블록 정점 유니폼 한도를 넘어 블록으로 올린다, 셰이딩 모형의 렌더러가 생성 때 짓는다)
 	pub(crate) joint_block_buffer: Option<JointBlockBuffer>,
 	/// 재질 블록 갈래. (원본 #materialBlocks, 값이 같은 재질 블록은 하나, 셰이딩 모형이 재질 값을 쓴다, read_material_block_index)
@@ -553,6 +556,7 @@ impl Renderer3D {
 			render_origin: [0.0; 3],
 			color_space: read_engine_color_space(),
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
+			texture_streaming: Rc::new(TextureStreaming::new()),
 			joint_block_buffer: None,
 			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
 			point_light_cull: PointLightCullCache::new(),
@@ -579,6 +583,7 @@ impl Renderer3D {
 			joint_block_buffer.destroy(gl);
 		}
 		clear_block_cache(gl, &mut self.material_blocks.borrow_mut());
+		self.texture_streaming.destroy(gl);
 	}
 
 	//==============================================================================
@@ -707,6 +712,7 @@ impl Renderer3D {
 	//==============================================================================
 	pub fn begin_frame_with_render_origin(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		self.apply_texture_quality(gl);
+		self.texture_streaming.update(gl);
 		self.apply_render_origin(render_origin);
 		self.view_projection_matrix = *view_projection_matrix;
 		self.frustum_planes = extract_frustum_planes(view_projection_matrix);
@@ -722,6 +728,10 @@ impl Renderer3D {
 		self.frame_number += 1;
 		self.save_state(gl);
 		self.apply_screen_rect(gl);
+		if self.texture_streaming.get_texture_count() > 0 {
+			let viewport_height = self.saved_state.as_ref().map_or(0, |saved_state| saved_state.viewport[3]);
+			self.texture_streaming.set_frame_view(&self.view_projection_matrix.elements, viewport_height as f64);
+		}
 		self.apply_frame_state(gl);
 	}
 
@@ -1442,6 +1452,70 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 텍스처 스트리밍 반환. (create_texture 의 옵션 is_streamed 로 지은 텍스처의 예산, 우선 순위, 지금 단계, 원본 getTextureStreaming)
+	///
+	/// # 돌려줌
+	/// 이 렌더러의 텍스처 스트리밍.
+	///
+	/// # 예제
+	/// 예산과 프레임마다 올릴 바이트 정하기
+	/// ```rust,no_run
+	/// use vanilla::ToonRenderer;
+	///
+	/// fn limit_texture_memory(renderer: &ToonRenderer) {
+	/// 	let texture_streaming = renderer.get_texture_streaming();
+	/// 	texture_streaming.set_memory_budget(128 * 1024 * 1024);
+	/// 	texture_streaming.set_upload_bytes_per_frame(2 * 1024 * 1024);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_texture_streaming(&self) -> &TextureStreaming {
+		&self.texture_streaming
+	}
+
+	//==============================================================================
+	/// 텍스처 스트리밍에 지금 그리는 것의 화면 높이 알리기. (셰이딩 모형의 렌더러가 그리기마다 부른다, 원본 TextureStreaming.setDraw)
+	/// - 인스턴스는 가장 크게 보이는 것, 영구 인스턴스 버퍼는 묶음에서 카메라에 가장 가까운 자리의 하나, 경계를 모르면 화면 전체로 센다. 그림자 패스는 세지 않는다.
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn set_streamed_draw(&self, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_shift: Option<[f64; 3]>, uv_transform: [f64; 4]) {
+		if self.is_shadow_pass {
+			self.texture_streaming.set_draw(1.0, None);
+			return;
+		}
+		let center = mesh.bounding_center;
+		let radius = mesh.bounding_radius;
+		let read_height = |elements: &[f64; 16], viewport_height: f64| -> f64 {
+			let read_model_height = |model_elements: &[f32]| {
+				let sphere = read_transformed_sphere(center, radius, model_elements);
+				read_sphere_screen_height(elements, viewport_height, sphere, sphere[3])
+			};
+			match draw_bounds {
+				DrawBounds::Model => {
+					read_model_height(&model_matrix.elements)
+				}
+				DrawBounds::InstanceData | DrawBounds::BatchData => {
+					instance_data.chunks(instance_stride).take(instance_count.max(0) as usize).fold(0.0f64, |maximum, model_elements| maximum.max(read_model_height(model_elements)))
+				}
+				DrawBounds::InstanceBuffer => {
+					let Some(bounds) = instance_buffer.and_then(|instance_buffer| instance_buffer.bounds.get())
+					else {
+						return viewport_height;
+					};
+					let shift = instance_shift.unwrap_or([0.0; 3]);
+					let reach = (center[0] * center[0] + center[1] * center[1] + center[2] * center[2]).sqrt() + radius;
+					let sphere = [bounds.center[0] + shift[0], bounds.center[1] + shift[1], bounds.center[2] + shift[2], bounds.radius + bounds.scale * reach];
+					read_sphere_screen_height(elements, viewport_height, sphere, radius * bounds.scale)
+				}
+				DrawBounds::Unknown => {
+					viewport_height
+				}
+			}
+		};
+		self.texture_streaming.set_draw(uv_transform[2].abs().min(uv_transform[3].abs()), Some(&read_height));
+	}
+
+	//==============================================================================
 	/// 뼈 행렬 올리기. (뼈 행렬 유니폼 블록, 셰이딩 모형의 렌더러가 스킨 모형을 그릴 때 부른다)
 	///
 	/// # 인자
@@ -1609,6 +1683,7 @@ impl Renderer3D {
 	///   노멀, 마스크, 번호 같은 자료 텍스처는 is_color_data: false 로 RGBA8 에 그대로 올린다. (머티리얼 조각이 읽는 자료)
 	/// - 감마 색 공간(기본)은 is_color_data 와 상관없이 RGBA 로 올리고 셰이더가 색 텍스처를 pow 2.2 로 선형으로 바꾼다. (지금까지와 같음)
 	/// - 밉맵 텍스처는 품질 항목 TextureAnisotropy(강제일 때, 가까운 화소 거르기는 빼고)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 따른다. 올릴 때 걸고, 바뀌면 다음 begin_frame 에서 다시 건다.
+	/// - 스트리밍: 옵션 is_streamed(기본 false)를 켜면 작은 밉 단계만 올려 바로 돌려주고, 크게 보이는 만큼 큰 단계를 프레임마다 나눠 올린다. (밉맵 텍스처만, 긴 쪽 64 이하면 보통 텍스처, TextureStreaming)
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 지을 GL 컨텍스트.
@@ -1621,6 +1696,11 @@ impl Renderer3D {
 	/// 지은 RGBA 텍스처. 너비나 높이가 0 이거나 바이트가 모자라거나 텍스처를 짓지 못하면 Err(오류 글).
 	//==============================================================================
 	pub fn create_texture(&self, gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8], options: ToonTextureOptions) -> Result<GlTexture, String> {
+		if options.is_streamed && options.is_mipmapped {
+			if let Some(texture) = self.texture_streaming.create_texture(gl, width, height, pixels, options, self.color_space)? {
+				return Ok(texture);
+			}
+		}
 		let texture = upload_texture(gl, width, height, pixels, options, self.color_space)?;
 		apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
 		Ok(texture)
@@ -1656,6 +1736,11 @@ impl Renderer3D {
 	/// ```
 	//==============================================================================
 	pub fn create_compressed_texture(&self, gl: &crate::GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions) -> Result<GlTexture, String> {
+		if options.is_streamed && options.is_mipmapped {
+			if let Some(texture) = self.texture_streaming.create_compressed_texture(gl, compressed_texture, options, self.color_space)? {
+				return Ok(texture);
+			}
+		}
 		let texture = upload_compressed_texture(gl, compressed_texture, options, self.color_space)?;
 		apply_compressed_texture_quality(gl, &self.texture_quality_tracker, texture, compressed_texture, options);
 		Ok(texture)
@@ -1669,6 +1754,7 @@ impl Renderer3D {
 	/// - 너비 x 높이 x 4 바이트가 한 프레임 몫(with_upload_bytes_per_frame, 기본 4 MiB)을 넘으면 줄 띠로 나눠 프레임마다 하나씩 올린다.
 	///   밉맵은 다 올린 뒤 한 번 짓는다. 나누지 않으면 create_texture 와 같은 길로 올린다. 나눠 올린 것도 화소가 같다.
 	/// - KTX2 바이트(GPU 압축 텍스처)면 create_compressed_texture 로 올린다. (풀지 않고 옮기기만 해 나누지 않는다)
+	/// - 옵션 is_streamed 면 나눠 올리지 않고 create_texture 처럼 짓는다. (작은 단계만 올려 바로 끝나고, 큰 단계는 그린 뒤에 나눠 올라간다)
 	/// - 애셋 경로나 주소는 create_texture_async_from_path 가 받는다. (원본은 createTextureAsync 한 함수가 둘 다 받는다)
 	/// - gl 이 엔진 Graphic 이 지은 컨텍스트가 아니면 프레임을 건너 닿을 수 없어 이 자리에서 풀고 올린다. (웹은 실패)
 	///
@@ -1713,9 +1799,7 @@ impl Renderer3D {
 		{
 			if texture_future.gl_owner.is_none() {
 				texture_future.result = Some(crate::core::image::Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| {
-					let texture = upload_texture(gl, width, height, &pixels, options, self.color_space)?;
-					apply_uploaded_texture_quality(gl, &self.texture_quality_tracker, texture, width, height, options);
-					Ok(texture)
+					self.create_texture(gl, width, height, &pixels, options)
 				}));
 				return texture_future;
 			}
@@ -1810,6 +1894,7 @@ impl Renderer3D {
 			upload: None,
 			result: None,
 			texture_quality_tracker: self.texture_quality_tracker.clone(),
+			texture_streaming: self.texture_streaming.clone(),
 		}
 	}
 
@@ -1821,6 +1906,9 @@ impl Renderer3D {
 	/// - `texture`: 지울 텍스처.
 	//==============================================================================
 	pub fn delete_texture(&self, gl: &crate::GlContext, texture: GlTexture) {
+		if self.texture_streaming.delete_texture(gl, texture) {
+			return;
+		}
 		self.texture_quality_tracker.remove(texture);
 		unsafe {
 			crate::core::glstatecache::delete_texture(gl, texture);
@@ -2984,6 +3072,8 @@ pub struct ToonTextureOptions {
 	pub is_color_data: bool,
 	/// 이 텍스처의 이방성. (기본 0 걸지 않음, 2 ~ 16 이 흔하다, 1 이하는 걸지 않음, 기기 한도로 자른다, 원본 options.anisotropy)
 	pub anisotropy: i32,
+	/// 밉 단계를 화면 크기만큼만 나눠 올릴지. (기본 false, 밉맵 텍스처만, TextureStreaming, 원본 options.isStreamed)
+	pub is_streamed: bool,
 }
 
 impl Default for ToonTextureOptions {
@@ -2991,7 +3081,7 @@ impl Default for ToonTextureOptions {
 	/// 기본값. (원본의 기본 꼴과 같다)
 	//==============================================================================
 	fn default() -> Self {
-		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true, anisotropy: 0 }
+		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true, anisotropy: 0, is_streamed: false }
 	}
 }
 
@@ -3724,6 +3814,8 @@ pub struct ToonTextureFuture {
 	result: Option<Result<GlTexture, String>>,
 	/// 다 올린 밉맵 텍스처를 넣을 품질 다시 걸기 목록. (지은 툰 렌더러의 것)
 	texture_quality_tracker: std::rc::Rc<TextureQualityTracker>,
+	/// 옵션 is_streamed 를 켠 텍스처를 지을 스트리밍. (지은 툰 렌더러의 것)
+	texture_streaming: std::rc::Rc<TextureStreaming>,
 }
 
 impl ToonTextureFuture {
@@ -3904,6 +3996,32 @@ fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, optio
 }
 
 //==============================================================================
+/// 풀린 그림을 스트리밍 텍스처로 짓기. (작아서 나눌 것이 없으면 None, 웹의 ImageBitmap 은 잠깐 올려 GPU 에서 되읽는다)
+//==============================================================================
+fn create_streamed_texture(gl: &crate::GlContext, texture_streaming: &TextureStreaming, upload: &ToonTextureUpload, options: ToonTextureOptions, color_space: ColorSpace) -> Result<Option<GlTexture>, String> {
+	match &upload.source {
+		ToonTextureSource::Compressed(compressed_texture) => {
+			texture_streaming.create_compressed_texture(gl, compressed_texture, options, color_space)
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		ToonTextureSource::Pixels(pixels) => {
+			texture_streaming.create_texture(gl, upload.width, upload.height, pixels, options, color_space)
+		}
+		#[cfg(target_arch = "wasm32")]
+		ToonTextureSource::Bitmap(_) => {
+			let plain_options = ToonTextureOptions { is_mipmapped: false, is_color_data: false, is_streamed: false, ..options };
+			let texture = upload_texture_whole(gl, upload, plain_options, ColorSpace::Gamma)?;
+			let pixels = crate::core::imagetexturecache::read_texture_pixels(gl, texture, upload.width, upload.height);
+			unsafe {
+				crate::core::glstatecache::delete_texture(gl, texture);
+			}
+			let pixels = pixels.ok_or_else(|| String::from("ToonTextureFuture: 그림의 픽셀을 되읽지 못했다"))?;
+			texture_streaming.create_texture(gl, upload.width, upload.height, &pixels, options, color_space)
+		}
+	}
+}
+
+//==============================================================================
 /// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap(Blob, premultiplyAlpha none, colorSpaceConversion none), 방향은 기본값 from-image)
 //==============================================================================
 #[cfg(target_arch = "wasm32")]
@@ -3955,7 +4073,16 @@ impl std::future::Future for ToonTextureFuture {
 			this.upload = None;
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 그림 크기가 0 이다")));
 		}
-		let is_split = !matches!(upload.source, ToonTextureSource::Compressed(_)) && this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
+		if this.options.is_streamed && this.options.is_mipmapped {
+			match create_streamed_texture(gl, &this.texture_streaming, upload, this.options, this.color_space) {
+				Ok(None) => {}
+				result => {
+					this.close_upload();
+					return std::task::Poll::Ready(result.and_then(|texture| texture.ok_or_else(|| String::from("ToonTextureFuture: 텍스처가 없다"))));
+				}
+			}
+		}
+		let is_split = !this.options.is_streamed && !matches!(upload.source, ToonTextureSource::Compressed(_)) && this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
 		if !is_split {
 			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
 			if let Ok(texture) = result {

@@ -82,6 +82,8 @@ pub struct Image {
 	is_compressed_image: bool,
 	/// 올릴 압축 텍스처. (압축 그림만, 올린 뒤 놓았으면 None)
 	compressed_texture: RefCell<Option<Rc<CompressedTexture>>>,
+	/// 캔버스가 준 그림인지. (Canvas2D::to_image, 내용이 자주 바뀌어 실행 중 아틀라스가 모으지 않는다)
+	is_canvas_image: Cell<bool>,
 }
 
 impl Image {
@@ -260,6 +262,7 @@ impl Image {
 			render_target_serial: Cell::new(0),
 			is_compressed_image: false,
 			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
 		})
 	}
 
@@ -293,6 +296,7 @@ impl Image {
 			render_target_serial: Cell::new(0),
 			is_compressed_image: false,
 			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
 		})
 	}
 
@@ -312,6 +316,7 @@ impl Image {
 			render_target_serial: Cell::new(0),
 			is_compressed_image: false,
 			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
 		})
 	}
 
@@ -331,6 +336,7 @@ impl Image {
 			render_target_serial: Cell::new(0),
 			is_compressed_image: true,
 			compressed_texture: RefCell::new(Some(compressed_texture)),
+			is_canvas_image: Cell::new(false),
 		})
 	}
 
@@ -482,6 +488,20 @@ impl Image {
 	//==============================================================================
 	pub fn is_pixels_retained(&self) -> bool {
 		self.is_pixels_retained.get()
+	}
+
+	//==============================================================================
+	/// 캔버스가 준 그림으로 적기. (Canvas2D::to_image)
+	//==============================================================================
+	pub(crate) fn mark_canvas_image(&self) {
+		self.is_canvas_image.set(true);
+	}
+
+	//==============================================================================
+	/// 캔버스가 준 그림인지.
+	//==============================================================================
+	pub(crate) fn is_canvas_image(&self) -> bool {
+		self.is_canvas_image.get()
 	}
 
 	//==============================================================================

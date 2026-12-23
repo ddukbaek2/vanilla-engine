@@ -165,6 +165,7 @@ pub use crate::graphics3d::litmaterial::{ImageDescription, ImageDescriptionLoadF
 pub use crate::graphics3d::material::Material;
 pub use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};
 pub use crate::graphics3d::materialbase::{CullMode, IndirectSource, MaterialBase, MeshMaterial};
+pub use crate::graphics3d::texturestreaming::TextureStreaming;
 pub use crate::graphics3d::shader::{IndirectMode, Shader, ShaderComposeFunction, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS};
 pub use crate::graphics3d::lightenvironment::{LightEnvironment, LightFog, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
 pub use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmGroup, ShaderProgramPrewarmSource, SHADER_PREWARM_FINISH_PER_STEP, SHADER_PREWARM_TIME_BUDGET};

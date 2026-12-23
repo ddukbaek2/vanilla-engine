@@ -210,10 +210,40 @@ pub(crate) fn read_compressed_level_byte_count(internal_format: u32, width: u32,
 }
 
 //==============================================================================
+/// 올릴 GL 형식과 블록의 꼴. (CompressedTexture::read_upload_format, 보통 그림은 화소 하나가 블록 하나)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextureUploadFormat {
+	/// GL 내부 형식.
+	pub(crate) internal_format: u32,
+	/// 블록 너비. (화소)
+	pub(crate) block_width: u32,
+	/// 블록 높이. (화소)
+	pub(crate) block_height: u32,
+	/// 블록 하나의 바이트.
+	pub(crate) block_byte_count: u64,
+	/// 맨 위 단계의 너비와 높이가 이 배수여야 한다. (BC 는 4)
+	pub(crate) size_step: u32,
+	/// 두 채널(BC5)인지.
+	pub(crate) is_two_channel: bool,
+	/// 압축 꼴인지.
+	pub(crate) is_compressed: bool,
+}
+
+//==============================================================================
 /// 두 채널(BC5)로 올린 텍스처인지. (노멀 맵이면 셰이더가 xy 에서 z 를 되살린다)
 //==============================================================================
 pub(crate) fn is_two_channel_texture(texture: Option<GlTexture>) -> bool {
 	texture.is_some_and(|texture| TWO_CHANNEL_TEXTURE_SET.with(|texture_set| texture_set.borrow().contains(&texture)))
+}
+
+//==============================================================================
+/// 두 채널(BC5) 텍스처로 적기. (단계를 나눠 올리는 텍스처 스트리밍이 쓴다)
+//==============================================================================
+pub(crate) fn mark_two_channel_texture(texture: GlTexture) {
+	TWO_CHANNEL_TEXTURE_SET.with(|texture_set| {
+		texture_set.borrow_mut().insert(texture);
+	});
 }
 
 //==============================================================================
@@ -328,8 +358,8 @@ pub struct CompressedTexture {
 	format: CompressedTextureFormat,
 	width: u32,
 	height: u32,
-	/// 단계마다의 블록 바이트. (0 이 가장 크다)
-	level_bytes_list: Vec<Vec<u8>>,
+	/// 단계마다의 블록 바이트. (0 이 가장 크다, 텍스처 스트리밍이 나눠 쥔다)
+	level_bytes_list: Rc<Vec<Vec<u8>>>,
 	is_color_data: bool,
 	is_bottom_up: bool,
 	is_alpha_premultiplied: Cell<bool>,
@@ -466,7 +496,7 @@ impl CompressedTexture {
 			format: format_info.format,
 			width,
 			height,
-			level_bytes_list,
+			level_bytes_list: Rc::new(level_bytes_list),
 			is_color_data: vulkan_format == format_info.vulkan_color_format,
 			is_bottom_up: orientation == "ru",
 			is_alpha_premultiplied: Cell::new(is_alpha_premultiplied),
@@ -683,6 +713,32 @@ impl CompressedTexture {
 	/// 올렸으면 Ok. 기기가 받지 않는 꼴이거나 기기의 텍스처 한도보다 크면 까닭을 담은 Err.
 	//==============================================================================
 	pub fn upload_to_bound_texture(&self, gl: &GlContext, is_color_data: bool) -> Result<(), String> {
+		let upload_format = self.read_upload_format(gl, is_color_data)?;
+		unsafe {
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, self.level_bytes_list.len() as i32 - 1);
+			for (level, level_bytes) in self.level_bytes_list.iter().enumerate() {
+				gl.compressed_tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, (self.width >> level).max(1) as i32, (self.height >> level).max(1) as i32, 0, level_bytes.len() as i32, level_bytes);
+			}
+			if upload_format.is_two_channel {
+				if let Some(texture) = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) {
+					mark_two_channel_texture(texture);
+				}
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 단계마다의 블록 바이트를 나눠 쥐기. (텍스처 스트리밍이 다시 올릴 바이트)
+	//==============================================================================
+	pub(crate) fn share_level_bytes_list(&self) -> Rc<Vec<Vec<u8>>> {
+		self.level_bytes_list.clone()
+	}
+
+	//==============================================================================
+	/// 올릴 GL 형식과 블록의 꼴 읽기. (기기가 받지 않거나, 색으로 읽을 수 없거나, 기기 한도보다 크면 까닭을 담은 Err, 원본 readUploadFormat)
+	//==============================================================================
+	pub(crate) fn read_upload_format(&self, gl: &GlContext, is_color_data: bool) -> Result<TextureUploadFormat, String> {
 		let format_info = self.format.read_info();
 		if !CompressedTexture::is_format_supported(gl, self.format) {
 			return Err(format!("CompressedTexture: 이 기기가 받지 않는 꼴이다 ({}, CompressedTexture::select_format 으로 받는 꼴을 고른다)", format_info.name));
@@ -691,23 +747,11 @@ impl CompressedTexture {
 		if internal_format == 0 {
 			return Err(format!("CompressedTexture: {} 은 색으로 읽을 수 없다 (sRGB 형식이 없다, is_color_data 를 false 로 준다)", format_info.name));
 		}
-		unsafe {
-			let maximum_texture_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
-			if self.width > maximum_texture_size || self.height > maximum_texture_size {
-				return Err(format!("CompressedTexture: 기기의 텍스처 한도보다 크다 ({} x {}, 한도 {})", self.width, self.height, maximum_texture_size));
-			}
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, self.level_bytes_list.len() as i32 - 1);
-			for (level, level_bytes) in self.level_bytes_list.iter().enumerate() {
-				gl.compressed_tex_image_2d(glow::TEXTURE_2D, level as i32, internal_format as i32, (self.width >> level).max(1) as i32, (self.height >> level).max(1) as i32, 0, level_bytes.len() as i32, level_bytes);
-			}
-			if format_info.channel_count == 2 {
-				if let Some(texture) = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) {
-					TWO_CHANNEL_TEXTURE_SET.with(|texture_set| {
-						texture_set.borrow_mut().insert(texture);
-					});
-				}
-			}
+		let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(0) as u32;
+		if self.width > maximum_texture_size || self.height > maximum_texture_size {
+			return Err(format!("CompressedTexture: 기기의 텍스처 한도보다 크다 ({} x {}, 한도 {})", self.width, self.height, maximum_texture_size));
 		}
-		Ok(())
+		let is_block_sized = matches!(format_info.family, FormatFamily::S3tc | FormatFamily::Rgtc | FormatFamily::Bptc);
+		Ok(TextureUploadFormat { internal_format, block_width: format_info.block_width, block_height: format_info.block_height, block_byte_count: format_info.block_byte_count, size_step: if is_block_sized { 4 } else { 1 }, is_two_channel: format_info.channel_count == 2, is_compressed: true })
 	}
 }

@@ -34,7 +34,11 @@ pub(crate) mod decodedimagestore;
 // GPU 압축 텍스처. (KTX2 를 읽어 BC, ASTC, ETC2 를 풀지 않고 올린다)
 pub mod compressedtexture;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod compressedtexturetests;
+pub(crate) mod compressedtexturetests;
+// 실행 중 아틀라스. (작은 그림들을 텍스처 몇 장에 모은다, Graphic::set_dynamic_atlas_enabled)
+pub(crate) mod dynamicatlas;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dynamicatlastests;
 pub mod image;
 pub mod imagetexturecache;
 pub mod inputmanager;

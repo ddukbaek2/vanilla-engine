@@ -43,6 +43,9 @@ pub mod skinnedmodelasset;
 pub mod skinnedmodelrenderer;
 pub mod subsurfacescatteringeffect;
 pub(crate) mod texturequality;
+pub mod texturestreaming;
+#[cfg(all(test, target_os = "macos"))]
+mod texturestreamingtests;
 pub mod toon;
 pub mod unlitmaterial;
 

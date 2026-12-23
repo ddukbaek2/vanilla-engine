@@ -27,6 +27,7 @@ use crate::base::math;
 use crate::base::rect::Rect;
 use crate::base::transformmatrix::TransformMatrix;
 use crate::base::vector2::Vector2;
+use crate::core::dynamicatlas::{read_atlas_minimum_scale, read_atlas_padding, DynamicAtlas, DynamicAtlasEntry};
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
 use crate::core::polylinestroke::PolylineStroke;
@@ -1832,6 +1833,8 @@ struct GeometryCommand {
 	text_softness: f64,
 	sub_append_list: Vec<GeometrySubAppend>,
 	sub_append_count: usize,
+	/// 그림 명령이 읽는 실행 중 아틀라스의 자리. (다시 그릴 때 쓴 것으로 적는다)
+	atlas_entry: Option<Rc<DynamicAtlasEntry>>,
 }
 
 //==============================================================================
@@ -1933,11 +1936,13 @@ impl GeometryCache {
 				text_softness: 0.0,
 				sub_append_list: Vec::new(),
 				sub_append_count: 0,
+				atlas_entry: None,
 			});
 		}
 		let geometry_command = &mut self.command_list[command_index];
 		geometry_command.command_type = command_type;
 		geometry_command.entry = None;
+		geometry_command.atlas_entry = None;
 		geometry_command.sub_append_count = 0;
 		self.command_count = command_index + 1;
 		command_index
@@ -2073,6 +2078,13 @@ pub struct Graphic {
 	image_smoothing_quality: ImageSmoothingQuality,
 	is_image_mipmap_enabled: bool,
 	image_mipmap_bias: f64,
+	is_dynamic_atlas_enabled: bool,
+	dynamic_atlas_page_size: u32,
+	dynamic_atlas_maximum_image_size: u32,
+	/// 실행 중 아틀라스. (켜고 처음 모을 때 짓는다)
+	dynamic_atlas: Option<DynamicAtlas>,
+	/// 지금 그리는 그림의 아틀라스 자리. (기하 캐시가 다시 그릴 때 쓴 것으로 적으려고 함께 적는다)
+	dynamic_atlas_draw_entry: Option<Rc<DynamicAtlasEntry>>,
 	shader_program: ShaderProgram,
 	/// 드로우에 잠시 바꿔 끼우는 프로그램. (ShaderSprite 등)
 	shader_program_override: Option<Rc<ShaderProgram>>,
@@ -2339,6 +2351,11 @@ impl Graphic {
 			image_smoothing_quality: ImageSmoothingQuality::High,
 			is_image_mipmap_enabled: false,
 			image_mipmap_bias: 0.0,
+			is_dynamic_atlas_enabled: false,
+			dynamic_atlas_page_size: 2048,
+			dynamic_atlas_maximum_image_size: 256,
+			dynamic_atlas: None,
+			dynamic_atlas_draw_entry: None,
 			shader_program,
 			shader_program_override: None,
 			shader_program_cache_table: HashMap::new(),
@@ -2649,6 +2666,9 @@ impl Graphic {
 		crate::core::shaderprogram::delete_settled_programs(GlContext::from_context(&self.gl));
 		if self.frame_number.is_multiple_of(IMAGE_TEXTURE_SWEEP_INTERVAL) {
 			self.image_texture_cache.sweep(GlContext::from_context(&self.gl));
+			if self.dynamic_atlas.as_mut().is_some_and(|dynamic_atlas| dynamic_atlas.sweep(GlContext::from_context(&self.gl))) {
+				self.geometry_cache_generation += 1;
+			}
 		}
 		self.release_color_mask();
 	}
@@ -2881,6 +2901,162 @@ impl Graphic {
 	//==============================================================================
 	pub fn is_image_mipmap_enabled(&self) -> bool {
 		self.is_image_mipmap_enabled
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 켜고 끄기. (기본 false, 코코스의 Dynamic Atlas, 유니티 UI Toolkit 의 동적 아틀라스와 같은 자리, 원본 setDynamicAtlasEnabled)
+	/// - 켜면 따로따로 읽은 작은 그림들을 텍스처 몇 장에 모아, 그림이 바뀔 때마다 끊기던 그리기 묶음을 잇는다. 화면은 끈 것과 같다. (늘려 그릴 때 보간의 끝자리만 다를 수 있다)
+	/// - 그림 그리기(draw_image 와 그 형제들, Sprite, UIImageView, 나인 슬라이스)가 처음 그릴 때 저절로 모은다. 파티클과 타일맵처럼 텍스처를 직접 받는 곳은 그대로다.
+	/// - 모으지 않는 것: 스무딩을 끈 그리기, 이미지 밉맵을 켠 그리기, 캔버스가 준 그림, 렌더 타깃 그림, 압축 그림, 한도(set_dynamic_atlas_maximum_image_size)보다 큰 그림,
+	///   그림 밖까지 나간 조각, 아주 작게 줄인 그리기, 바꿔 끼운 셰이더. 이것들은 지금처럼 제 텍스처로 그린다.
+	/// - 자리가 모자라면 사라진 그림과 한동안 그리지 않은 그림을 놓고, 그래도 모자라면 새 장을 짓는다. (많아야 4 장, 그 뒤로는 모으지 않는다)
+	/// - 모은 그림은 CPU 픽셀을 놓지 않는다. 끄면 모은 텍스처를 모두 지운다.
+	///
+	/// # 인자
+	/// - `is_dynamic_atlas_enabled`: 켤지.
+	///
+	/// # 예제
+	/// 작은 그림을 모아 그리고 그리기 호출 수 보기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Vector2};
+	///
+	/// fn draw_icons(graphic: &mut Graphic, icon_list: &[Rc<Image>]) {
+	/// 	graphic.set_dynamic_atlas_enabled(true);
+	/// 	for (index, icon) in icon_list.iter().enumerate() {
+	/// 		graphic.draw_image(icon, Vector2::create(index as f64 * 40.0, 20.0), Vector2::create(32.0, 32.0));
+	/// 	}
+	/// 	println!("{} {}", graphic.get_dynamic_atlas_image_count(), graphic.get_last_frame_draw_call_count());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_dynamic_atlas_enabled(&mut self, is_dynamic_atlas_enabled: bool) {
+		if self.is_dynamic_atlas_enabled == is_dynamic_atlas_enabled {
+			return;
+		}
+		self.is_dynamic_atlas_enabled = is_dynamic_atlas_enabled;
+		self.destroy_dynamic_atlas();
+		self.geometry_cache_generation += 1;
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스를 켰는지.
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_dynamic_atlas_enabled(&self) -> bool {
+		self.is_dynamic_atlas_enabled
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 한 장의 크기 설정. (기본 2048, RGBA8 한 장이 16 MiB)
+	/// - 64 보다 작으면 64 로, 기기 한도보다 크면 한도로 자른다. 이미 모은 것이 있으면 지우고 새 크기로 다시 모은다.
+	///
+	/// # 인자
+	/// - `page_size`: 한 변의 화소 수.
+	//==============================================================================
+	pub fn set_dynamic_atlas_page_size(&mut self, page_size: u32) {
+		self.dynamic_atlas_page_size = page_size.max(64);
+		self.destroy_dynamic_atlas();
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 한 장의 크기 반환.
+	///
+	/// # 돌려줌
+	/// 한 변의 화소 수. (설정한 값, 기기 한도로 자르기 전)
+	//==============================================================================
+	pub fn get_dynamic_atlas_page_size(&self) -> u32 {
+		self.dynamic_atlas_page_size
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모을 그림의 가장 큰 크기 설정. (기본 256, 너비와 높이가 모두 이 안이어야 모은다)
+	///
+	/// # 인자
+	/// - `maximum_image_size`: 긴 쪽의 화소 수. (이미 모은 그림은 그대로 둔다)
+	//==============================================================================
+	pub fn set_dynamic_atlas_maximum_image_size(&mut self, maximum_image_size: u32) {
+		self.dynamic_atlas_maximum_image_size = maximum_image_size;
+		self.geometry_cache_generation += 1;
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모을 그림의 가장 큰 크기 반환.
+	///
+	/// # 돌려줌
+	/// 긴 쪽의 화소 수.
+	//==============================================================================
+	pub fn get_dynamic_atlas_maximum_image_size(&self) -> u32 {
+		self.dynamic_atlas_maximum_image_size
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스의 장 수 반환.
+	///
+	/// # 돌려줌
+	/// 장 수. (꺼졌거나 아직 모은 것이 없으면 0)
+	//==============================================================================
+	pub fn get_dynamic_atlas_page_count(&self) -> usize {
+		self.dynamic_atlas.as_ref().map_or(0, |dynamic_atlas| dynamic_atlas.get_page_count())
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모은 그림 수 반환.
+	///
+	/// # 돌려줌
+	/// 그림 수. (꺼졌거나 아직 모은 것이 없으면 0)
+	//==============================================================================
+	pub fn get_dynamic_atlas_image_count(&self) -> usize {
+		self.dynamic_atlas.as_ref().map_or(0, |dynamic_atlas| dynamic_atlas.get_image_count())
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 지우기. (쌓인 묶음을 먼저 그린다, 켜져 있으면 다음에 그릴 때 다시 모은다)
+	//==============================================================================
+	fn destroy_dynamic_atlas(&mut self) {
+		let Some(mut dynamic_atlas) = self.dynamic_atlas.take()
+		else {
+			return;
+		};
+		self.flush_batch();
+		self.geometry_cache_generation += 1;
+		dynamic_atlas.destroy(GlContext::from_context(&self.gl));
+	}
+
+	//==============================================================================
+	/// 지금 상태로 그리는 그림을 실행 중 아틀라스에서 그려도 되는지. (스무딩을 켜고 밉맵을 끄고 묶어 그리는 보통 그리기만)
+	//==============================================================================
+	fn is_dynamic_atlas_drawable(&self, image: &Image) -> bool {
+		self.is_dynamic_atlas_enabled && self.is_image_smoothing_enabled && !self.is_image_mipmap_enabled && self.is_batching_enabled && self.shader_program_override.is_none() && DynamicAtlas::is_atlas_image(image, self.dynamic_atlas_maximum_image_size)
+	}
+
+	//==============================================================================
+	/// 그림의 아틀라스 자리 반환. (없으면 모은다, 자리가 없거나 픽셀을 얻지 못하면 None)
+	//==============================================================================
+	fn read_dynamic_atlas_entry(&mut self, image: &Rc<Image>) -> Option<Rc<DynamicAtlasEntry>> {
+		let frame_number = self.draw_frame_number;
+		if self.dynamic_atlas.is_none() {
+			self.dynamic_atlas = Some(DynamicAtlas::new(GlContext::from_context(&self.gl), self.dynamic_atlas_page_size));
+		}
+		let dynamic_atlas = self.dynamic_atlas.as_ref()?;
+		if let Some(atlas_entry) = dynamic_atlas.find_entry(image, frame_number) {
+			return Some(atlas_entry);
+		}
+		if !dynamic_atlas.is_insertable(image, frame_number) || !self.restore_image_pixels(image) {
+			return None;
+		}
+		let mut dynamic_atlas = self.dynamic_atlas.take()?;
+		let (slot, is_released) = dynamic_atlas.allocate_slot(GlContext::from_context(&self.gl), image, frame_number);
+		if is_released {
+			// 놓은 자리를 읽는 정점이 쌓여 있을 수 있어 먼저 그리고, 옛 자리를 적은 기하 캐시를 잊는다.
+			self.flush_batch();
+			self.geometry_cache_generation += 1;
+		}
+		let atlas_entry = slot.map(|slot| dynamic_atlas.upload(GlContext::from_context(&self.gl), slot, image, frame_number));
+		self.dynamic_atlas = Some(dynamic_atlas);
+		atlas_entry
 	}
 
 	//==============================================================================
@@ -4501,6 +4677,7 @@ impl Graphic {
 				geometry_command.is_linear_position_valid = false;
 				geometry_command.color = Some(color);
 				geometry_command.tint_color = image_tint_color;
+				geometry_command.atlas_entry = self.dynamic_atlas_draw_entry.clone();
 				Graphic::check_geometry_translatable(geometry_cache, matrix, global_alpha);
 				command_index
 			}
@@ -4596,6 +4773,15 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 그림 명령이 읽는 아틀라스 자리를 쓴 것으로 적기. (기하 캐시로만 그리는 그림의 자리를 놓지 않게)
+	//==============================================================================
+	fn touch_atlas_entry(&self, geometry_command: &GeometryCommand) {
+		if let Some(atlas_entry) = &geometry_command.atlas_entry {
+			atlas_entry.last_used_frame.set(self.draw_frame_number);
+		}
+	}
+
+	//==============================================================================
 	/// 기하 캐시의 디바이스 정점을 묶음에 그대로 옮기기. (변환과 투명도가 적은 때와 같을 때, 원본 replayGeometryCache)
 	///
 	/// # 돌려줌
@@ -4607,6 +4793,7 @@ impl Graphic {
 		}
 		let command_count = geometry_cache.command_count;
 		for geometry_command in &mut geometry_cache.command_list[..command_count] {
+			self.touch_atlas_entry(geometry_command);
 			let sub_append_count = geometry_command.sub_append_count;
 			for sub_append in &mut geometry_command.sub_append_list[..sub_append_count] {
 				let vertex_count = sub_append.vertex_count;
@@ -4676,6 +4863,9 @@ impl Graphic {
 							break;
 						}
 					};
+					if let Some(atlas_entry) = &geometry_command.atlas_entry {
+						atlas_entry.last_used_frame.set(self.draw_frame_number);
+					}
 					geometry_command.sub_append_count = 0;
 					if geometry_command.command_type == GeometryCommandType::Sprite {
 						let local_float_count = geometry_command.vertex_count * FLOATS_PER_VERTEX;
@@ -4715,6 +4905,7 @@ impl Graphic {
 		else {
 			let begin_matrix = geometry_cache.matrix;
 			for geometry_command in &mut geometry_cache.command_list[..command_count] {
+				self.touch_atlas_entry(geometry_command);
 				self.image_tint_color = geometry_command.tint_color;
 				match geometry_command.command_type {
 					GeometryCommandType::Sprite => {
@@ -5753,6 +5944,9 @@ impl Graphic {
 		}
 		// 텍스처를 묶기 전에 쌓아 둔 묶음을 먼저 그린다.
 		self.flush_batch();
+		if self.is_dynamic_atlas_drawable(image) && self.read_dynamic_atlas_entry(image).is_some() {
+			return true;
+		}
 		self.get_image_texture(image).is_some()
 	}
 
@@ -7093,6 +7287,9 @@ impl Graphic {
 	/// - `destination_height`: 그릴 높이. (픽셀)
 	//==============================================================================
 	pub fn draw_image_with_source_and_destination(&mut self, image: &Rc<Image>, source_x: f64, source_y: f64, source_width: f64, source_height: f64, destination_x: f64, destination_y: f64, destination_width: f64, destination_height: f64) {
+		if self.is_dynamic_atlas_enabled && self.draw_dynamic_atlas_image(image, [source_x, source_y, source_width, source_height], [destination_x, destination_y, destination_width, destination_height]) {
+			return;
+		}
 		let texture = match self.get_image_texture(image) {
 			Some(texture) => {
 				texture
@@ -7116,6 +7313,44 @@ impl Graphic {
 		let vertex_count_offset = self.write_quad(0, destination_x, destination_y, destination_x + destination_width, destination_y + destination_height, left_u, top_v, right_u, bottom_v);
 		let white_color = self.get_white_color();
 		self.draw_vertices(vertex_count_offset / FLOATS_PER_VERTEX, texture, white_color);
+	}
+
+	//==============================================================================
+	/// 그림을 실행 중 아틀라스에서 그리기. (모을 수 없는 그림이나 그리기면 아무것도 하지 않고 false, 원본 drawDynamicAtlasImage)
+	/// - 조각이 그림 안에 있어야 한다. (밖은 가장자리 붙임으로 늘어나는데 아틀라스의 둘레는 몇 화소뿐이다)
+	/// - 많이 줄여 그리면 멀티샘플 화면의 가장자리 화소가 둘레 밖을 읽으므로 제 텍스처로 그린다. (read_atlas_minimum_scale)
+	//==============================================================================
+	fn draw_dynamic_atlas_image(&mut self, image: &Rc<Image>, source_rect: [f64; 4], destination_rect: [f64; 4]) -> bool {
+		if !self.is_dynamic_atlas_drawable(image) {
+			return false;
+		}
+		let [source_x, source_y, source_width, source_height] = source_rect;
+		let [destination_x, destination_y, destination_width, destination_height] = destination_rect;
+		let is_inside = source_x >= 0.0 && source_y >= 0.0 && source_width > 0.0 && source_height > 0.0 && source_x + source_width <= image.get_width() as f64 && source_y + source_height <= image.get_height() as f64;
+		if !is_inside {
+			return false;
+		}
+		let matrix = self.transform_matrix;
+		let horizontal_scale = (matrix.a * matrix.a + matrix.b * matrix.b).sqrt() * destination_width.abs() / source_width;
+		let vertical_scale = (matrix.c * matrix.c + matrix.d * matrix.d).sqrt() * destination_height.abs() / source_height;
+		let minimum_scale = read_atlas_minimum_scale(read_atlas_padding(image.get_width(), image.get_height()));
+		if !(horizontal_scale >= minimum_scale && vertical_scale >= minimum_scale) {
+			return false;
+		}
+		let Some(atlas_entry) = self.read_dynamic_atlas_entry(image)
+		else {
+			return false;
+		};
+		let page_size = self.dynamic_atlas.as_ref().map_or(1, |dynamic_atlas| dynamic_atlas.get_page_size()) as f64;
+		let left = atlas_entry.x as f64 + source_x;
+		let top = atlas_entry.y as f64 + source_y;
+		let vertex_count_offset = self.write_quad(0, destination_x, destination_y, destination_x + destination_width, destination_y + destination_height, left / page_size, top / page_size, (left + source_width) / page_size, (top + source_height) / page_size);
+		let white_color = self.get_white_color();
+		let texture = atlas_entry.texture;
+		self.dynamic_atlas_draw_entry = Some(atlas_entry);
+		self.draw_vertices(vertex_count_offset / FLOATS_PER_VERTEX, texture, white_color);
+		self.dynamic_atlas_draw_entry = None;
+		true
 	}
 
 	//==============================================================================
@@ -9119,6 +9354,7 @@ impl Graphic {
 		self.applied_viewport_width = 0;
 		self.applied_viewport_height = 0;
 		self.image_texture_cache = ImageTextureCache::new();
+		self.dynamic_atlas = None;
 		self.text_string_texture_cache = TextStringTextureCache::new();
 		self.clear_batch_textures();
 		self.apply_image_mipmap_bias(&self.shader_program);

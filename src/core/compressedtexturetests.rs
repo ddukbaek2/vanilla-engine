@@ -36,7 +36,7 @@ const FORMAT_TABLE: [(CompressedTextureFormat, &str, [u32; 6]); 17] = [
 
 /// 파일의 고르는 값. (fields 로 머리의 32 비트 칸을 바꾼다, 틀린 파일을 지을 때)
 #[derive(Default, Clone)]
-struct FileOptions<'a> {
+pub(crate) struct FileOptions<'a> {
 	is_color_data: bool,
 	is_alpha_premultiplied: bool,
 	is_zlib: bool,
@@ -80,7 +80,7 @@ fn store_zlib(bytes: &[u8]) -> Vec<u8> {
 //==============================================================================
 /// KTX2 파일 하나. (단계는 작은 것부터 16 바이트에 맞춰 둔다)
 //==============================================================================
-fn build_ktx2(format: CompressedTextureFormat, width: u32, height: u32, level_bytes_list: &[Vec<u8>], options: &FileOptions) -> Vec<u8> {
+pub(crate) fn build_ktx2(format: CompressedTextureFormat, width: u32, height: u32, level_bytes_list: &[Vec<u8>], options: &FileOptions) -> Vec<u8> {
 	let format_values = read_format_values(format);
 	let mut key_value_bytes: Vec<u8> = Vec::new();
 	for (key, value) in options.key_values {
@@ -147,7 +147,7 @@ fn build_bc1_block(left_color: [u8; 4], right_color: [u8; 4]) -> Vec<u8> {
 //==============================================================================
 /// 단색 블록. (BC1 은 565, ETC2 는 4 비트 x 17 + 2 로 반올림된 값이 나온다)
 //==============================================================================
-fn build_solid_block(format: CompressedTextureFormat, color: [u8; 4]) -> Vec<u8> {
+pub(crate) fn build_solid_block(format: CompressedTextureFormat, color: [u8; 4]) -> Vec<u8> {
 	match format {
 		CompressedTextureFormat::Bc1Rgb | CompressedTextureFormat::Bc1Rgba => build_bc1_block(color, color),
 		CompressedTextureFormat::Bc3 => [vec![color[3], 0, 0, 0, 0, 0, 0, 0], build_bc1_block(color, color)].concat(),
@@ -175,7 +175,7 @@ fn build_solid_block(format: CompressedTextureFormat, color: [u8; 4]) -> Vec<u8>
 //==============================================================================
 /// 단계마다 단색인 단계 목록. (색 목록의 수만큼 반씩 줄인다)
 //==============================================================================
-fn build_solid_levels(format: CompressedTextureFormat, width: u32, height: u32, color_list: &[[u8; 4]]) -> Vec<Vec<u8>> {
+pub(crate) fn build_solid_levels(format: CompressedTextureFormat, width: u32, height: u32, color_list: &[[u8; 4]]) -> Vec<Vec<u8>> {
 	let format_values = read_format_values(format);
 	color_list.iter().enumerate().map(|(level, &color)| {
 		let block_count = (width >> level).max(1).div_ceil(format_values[3]) * (height >> level).max(1).div_ceil(format_values[4]);

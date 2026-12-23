@@ -7029,7 +7029,7 @@ impl ToonRenderer {
 	/// 텍스처 유닛에 묶기. (없으면 흰 텍스처)
 	//==============================================================================
 	fn bind_texture_unit(&self, gl: &crate::GlContext, unit: u32, texture: Option<GlTexture>) {
-		ToonRenderer::bind_texture_2d(gl, unit, texture.unwrap_or(self.white_texture));
+		ToonRenderer::bind_texture_2d(gl, unit, texture.map_or(self.white_texture, |texture| self.renderer.texture_streaming.resolve_texture(texture)));
 	}
 
 	//==============================================================================
@@ -7348,6 +7348,11 @@ impl ToonRenderer {
 		}
 		let draw_bounds = self.draw_bounds;
 		self.draw_bounds = DrawBounds::Unknown;
+		if self.renderer.texture_streaming.get_texture_count() > 0 {
+			let batch_data = self.batch_data.borrow();
+			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
+			self.renderer.set_streamed_draw(draw_bounds, mesh, model_matrix, instance_count, instance_buffer, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift, options.uv_transform);
+		}
 		let instance_layout = instance_buffer.map(|instance_buffer| &instance_buffer.layout);
 		// 모프 가중치를 쓰는 그리기는 세 정점 셰이더에 모프를 넣은 칸으로 그린다. (아니면 모프를 넣기 전과 같은 칸)
 		let morph_weights = read_active_morph_weights(mesh, options.morph_weights);
