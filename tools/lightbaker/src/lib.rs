@@ -10,6 +10,7 @@ pub mod glb;
 pub mod output;
 pub mod sampling;
 pub mod scene;
+pub mod stitch;
 pub mod surface;
 pub mod unwrap;
 pub mod vector;

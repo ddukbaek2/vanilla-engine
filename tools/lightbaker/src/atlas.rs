@@ -12,7 +12,7 @@ use crate::vector::Vector;
 // 전역 상수 목록.
 //==============================================================================
 /// 텍셀 한 변의 표본 칸 수.
-const SUBTEXEL_COUNT: usize = 4;
+pub const SUBTEXEL_COUNT: usize = 4;
 /// 아틀라스 한 변의 하한.
 const MINIMUM_ATLAS_SIZE: u32 = 16;
 

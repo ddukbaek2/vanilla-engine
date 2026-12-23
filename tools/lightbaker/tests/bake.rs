@@ -8,7 +8,9 @@
 //! - 6. 스레드 수를 바꿔도 결과가 바이트까지 같다.
 //! - 7. 라이트 프로브: 고른 하늘은 그 값, 직접까지 구운 빛은 뾰족한 빛의 L2 값, 벽 속은 막힘.
 //! - 8. glTF 파일: 펼친 UV 를 넣어 다시 쓴 파일이 같은 모형이고 TEXCOORD_1 을 가진다.
+//! - 9. 이음매 맞추기: 방 안 공의 UV 조각이 만나는 모서리에서 두 쪽의 밝기 차이가 줄고, 이음매가 없는 장면은 켜고 끈 결과가 비트까지 같고, 벽 밑을 지나는 이음매로 빛이 새지 않는다. (손으로 푼 답은 src/stitch.rs 의 시험)
 //==============================================================================
+use lightbaker::stitch::{find_seams, read_bilinear_texels, read_seam_points};
 use lightbaker::{bake_scene, write_result, BakeResult, BakeScene};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -311,14 +313,26 @@ fn create_room_data() -> Value {
 }
 
 //==============================================================================
+/// 방에 공 넣기.
+//==============================================================================
+fn add_ball(data: &mut Value, is_stitched: bool) {
+	let geometry = vanilla::create_sphere_geometry(0.6, 32, 20, std::f64::consts::PI);
+	data["meshes"].as_array_mut().expect("모형 목록").push(json!({ "name": "ball", "positions": geometry.positions, "normals": geometry.normals, "indices": geometry.indices }));
+	data["objects"].as_array_mut().expect("물체 목록").push(json!({ "name": "ball", "mesh": "ball", "matrix": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.1, 1.2, 0.9, 1.0], "material": 1, "stitchesLightmapSeams": is_stitched }));
+}
+
+//==============================================================================
 /// 6. 스레드 수.
 //==============================================================================
 #[test]
 fn thread_count_does_not_change_the_bytes() {
+	// 공은 조각이 매끈하게 이어진 모서리에서 만나 이음매 맞추기도 돈다.
+	let mut data = create_room_data();
+	add_ball(&mut data, true);
 	let folder = std::env::temp_dir().join(format!("lightbaker-threads-{}", std::process::id()));
 	let mut file_list_by_thread: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
 	for thread_count in [1, 3, 8] {
-		let (scene, result) = bake(&create_room_data(), thread_count);
+		let (scene, result) = bake(&data, thread_count);
 		let output_folder = folder.join(thread_count.to_string());
 		let name_list = write_result(&scene, &result, Path::new("."), &output_folder).expect("결과 쓰기");
 		file_list_by_thread.push(name_list.into_iter().map(|name| (name.clone(), std::fs::read(output_folder.join(&name)).expect("결과 읽기"))).collect());
@@ -329,7 +343,7 @@ fn thread_count_does_not_change_the_bytes() {
 	let bake_json: Value = serde_json::from_slice(&file_list_by_thread[0][4].1).expect("lightmap.json");
 	assert_eq!(bake_json["kind"], "lightmapBake");
 	assert_eq!(bake_json["objects"][1]["name"], "block");
-	assert_eq!(bake_json["meshes"].as_array().map(|meshes| meshes.len()), Some(2));
+	assert_eq!(bake_json["meshes"].as_array().map(|meshes| meshes.len()), Some(3));
 }
 
 //==============================================================================
@@ -422,4 +436,75 @@ fn unwrapped_glb_is_written_back() {
 	let arrays = vanilla::read_glb_arrays(&output_bytes, None, None).expect("엔진의 읽기");
 	assert_eq!(arrays.uv1_data.len(), arrays.vertex_data.len() / vanilla::VERTEX_FLOAT_COUNT * 2);
 	std::fs::remove_dir_all(&folder).expect("시험 폴더 지우기");
+}
+
+//==============================================================================
+/// 물체의 이음매마다 두 쪽을 쌍선형으로 읽은 것의 차이. (밝기의 상대 차이의 평균과 가장 큰 것, 방향 벡터의 차이의 평균, 밝기는 초록 채널)
+//==============================================================================
+fn read_seam_gap(scene: &BakeScene, result: &BakeResult, object_name: &str) -> (f64, f64, f64) {
+	let object_index = scene.object_list.iter().position(|object| object.name == object_name).expect("물체");
+	let object = &scene.object_list[object_index];
+	let placement = result.placement_list[object_index].expect("라이트맵 자리");
+	let atlas = &result.atlas_list[placement.atlas_index];
+	let point_list = read_seam_points(&find_seams(&scene.mesh_list[object.mesh_index], &object.matrix, &placement));
+	assert!(point_list.len() > 100);
+	let read_sides = |value_list: &[[f32; 3]], texels: [[f64; 2]; 2], axis: usize| texels.map(|texel| read_bilinear_texels(atlas.size, texel).iter().map(|(index, share)| value_list[*index][axis] as f64 * share).sum::<f64>());
+	let gap_list: Vec<f64> = point_list.iter().map(|point| {
+		let [first, second] = read_sides(&atlas.color_list, point.texels, 1);
+		(first - second).abs() / ((first + second) * 0.5)
+	}).collect();
+	let direction_sum: f64 = point_list.iter().map(|point| (0..3).map(|axis| {
+		let [first, second] = read_sides(&atlas.direction_list, point.texels, axis);
+		(first - second).powi(2)
+	}).sum::<f64>().sqrt()).sum();
+	(gap_list.iter().sum::<f64>() / gap_list.len() as f64, gap_list.iter().copied().fold(0.0, f64::max), direction_sum / point_list.len() as f64)
+}
+
+//==============================================================================
+/// 9. 이음매 맞추기.
+//==============================================================================
+#[test]
+fn seams_are_stitched_without_touching_anything_else() {
+	// 방 안의 공.
+	let bake_ball = |is_stitched: bool| {
+		let mut data = create_room_data();
+		add_ball(&mut data, is_stitched);
+		bake(&data, 4)
+	};
+	let ((plain_scene, plain), (scene, result)) = (bake_ball(false), bake_ball(true));
+	let (before, after) = (read_seam_gap(&plain_scene, &plain, "ball"), read_seam_gap(&scene, &result, "ball"));
+	println!("공의 이음매에서 두 쪽의 차이: 평균 {:.2} % → {:.2} %, 가장 큰 것 {:.2} % → {:.2} %, 방향 {:.4} → {:.4}", before.0 * 100.0, after.0 * 100.0, before.1 * 100.0, after.1 * 100.0, before.2, after.2);
+	assert!(before.0 > 0.04 && after.0 < before.0 * 0.15 && after.1 < before.1 * 0.4 && after.2 < before.2 * 0.2, "{:?} {:?}", before, after);
+	// 다른 물체가 구운 텍셀은 비트까지 그대로다. 프로브와 자리도 같다.
+	for name in ["room", "block"] {
+		assert_eq!(read_texels(&plain_scene, &plain, name), read_texels(&scene, &result, name), "{}", name);
+	}
+	assert_ne!(plain.atlas_list, result.atlas_list);
+
+	// 이음매가 없는 장면은 켜고 끈 결과가 같다. (상자의 모서리는 꺾여 있다) 칸이 없으면 켠 것이다.
+	let mut data = create_room_data();
+	let (scene, result) = bake(&data, 4);
+	assert!(scene.object_list.iter().all(|object| object.stitches_lightmap_seams));
+	for object in data["objects"].as_array_mut().expect("물체 목록") {
+		object["stitchesLightmapSeams"] = json!(false);
+	}
+	let (plain_scene, plain) = bake(&data, 4);
+	assert!(plain_scene.object_list.iter().all(|object| !object.stitches_lightmap_seams));
+	assert_eq!(plain.atlas_list, result.atlas_list);
+
+	// 벽 밑을 지나는 이음매. (두 방의 바닥이 물체 하나이고 벽 한가운데 밑에서 UV 가 갈린다, 벽은 텍셀 하나 남짓)
+	let positions = [-2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, -2.0, -2.0, 0.0, -2.0, 0.0, 0.0, 2.0, 2.0, 0.0, 2.0, 2.0, 0.0, -2.0, 0.0, 0.0, -2.0];
+	let normals = [[0.0, 1.0, 0.0]; 8].concat();
+	let floor = json!({ "name": "floor", "positions": positions, "normals": normals, "uv1": [0.0, 1.0, 0.4, 1.0, 0.4, 0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0, 1.0, 0.0, 0.6, 0.0], "indices": [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7] });
+	let meshes = vec![floor, create_box_mesh("room", [-2.0, -0.2, -2.0], [2.0, 2.0, 2.0], true), create_box_mesh("wall", [-0.06, 0.0, -2.0], [0.06, 2.0, 2.0], false)];
+	let objects: Vec<Value> = ["floor", "room", "wall"].iter().map(|name| json!({ "name": name, "mesh": name, "matrix": IDENTITY, "material": 0, "receivesLightmap": *name == "floor" })).collect();
+	let data = create_scene(json!({ "texelsPerUnit": 10, "sampleCount": 64 }), json!({}), json!([{ "kind": "point", "position": [-1.0, 1.5, 0.0], "color": [4.0, 4.0, 4.0], "decay": 2.0, "bakeMode": "baked" }]), meshes, json!([WHITE_LAMBERT(0.8)]), json!(objects));
+	let (scene, result) = bake(&data, 4);
+	let placement = result.placement_list[0].expect("라이트맵 자리");
+	assert_eq!(find_seams(&scene.mesh_list[0], &IDENTITY, &placement).len(), 1);
+	let texel_list = read_texels(&scene, &result, "floor");
+	let right = texel_list.iter().filter(|(position, ..)| position[0] > 0.06).map(|(_, _, color, _)| color[0]).fold(0.0, f32::max);
+	let left = texel_list.iter().filter(|(position, ..)| position[0] < -0.06).map(|(_, _, color, _)| color[0]).fold(f32::INFINITY, f32::min);
+	println!("벽 밑을 지나는 이음매: 밝은 방의 가장 어두운 텍셀 {:.4}, 어두운 방의 가장 밝은 텍셀 {:.6}", left, right);
+	assert!(left > 0.3 && right == 0.0, "{} {}", left, right);
 }

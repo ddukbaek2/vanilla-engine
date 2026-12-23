@@ -353,6 +353,13 @@ fn main() {
 	// 6. 구울 장면 자료. (원본이 쓴 scene.json 과 뜻이 같다)
 	let scene_text = create_room_scene(&room).to_json_text();
 	check_same_value(&serde_json::from_str(&scene_text).expect("러스트의 자료"), &serde_json::from_str(&read_text("scene.json")).expect("원본의 자료"), "scene");
+	// 이음매 맞추기는 처음이 켬이고 물체마다 끈다.
+	let mut seam_scene = LightBakeScene::new();
+	for stitches_lightmap_seams in [true, false] {
+		seam_scene.add_object("object", "mesh", &Matrix4::create_identity(), &ToonDrawOptions { is_lightmap_static: true, ..ToonDrawOptions::default() }, LightBakeObjectOptions { stitches_lightmap_seams, ..LightBakeObjectOptions::default() });
+	}
+	let seam_data: Value = serde_json::from_str(&seam_scene.to_json_text()).expect("이음매 칸의 자료");
+	assert!(LightBakeObjectOptions::default().stitches_lightmap_seams && seam_data["objects"][0]["stitchesLightmapSeams"] == true && seam_data["objects"][1]["stitchesLightmapSeams"] == false, "시험 실패: 이음매 맞추기 칸");
 	// 러스트가 쓴 자료를 도구에 넣어도 바이트까지 같은 결과가 나온다. (VANILLA_LIGHTBAKER 에 지어 둔 도구가 있을 때)
 	if let Some(baker_path) = std::env::var_os("VANILLA_LIGHTBAKER") {
 		let bake_folder = std::env::temp_dir().join(format!("lightmapbake_{}", std::process::id()));

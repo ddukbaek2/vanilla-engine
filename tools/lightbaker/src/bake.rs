@@ -1,5 +1,5 @@
 //==============================================================================
-//! 굽기. (텍셀마다의 표본, 잡음 거르기, 가장자리 번짐, 라이트 프로브)
+//! 굽기. (텍셀마다의 표본, 잡음 거르기, 가장자리 번짐, 이음매 맞추기, 라이트 프로브)
 //! - 텍셀의 값은 받는 빛 ÷ π 다. 직접까지 굽는 빛의 직접 빛과, 하늘과 튕긴 빛의 간접광을 따로 셈해 더한다.
 //!   간접광은 노멀 둘레의 코사인 표본이라 광선이 가져온 빛의 평균이 곧 답이다.
 //! - 벽 속: 텍셀 안의 표본 자리마다 처음 맞은 것의 반 넘게가 뒷면이면 그 자리를 버린다. 벽에 반쯤 걸친 텍셀은 바깥쪽 자리만으로 셈한다. 모든 자리를 버린 텍셀은 가장자리 번짐이 채운다.
@@ -8,11 +8,13 @@
 //!   5 x 5 를 간격 1, 2, 4 로 세 번 돌린다. (다멘츠 외 2010 의 À-Trous 거르기, 밝기의 문턱은 텍셀마다의 분산으로: 시드 외 2017 의 SVGF) 노멀, 면에서 떨어진 거리, 텍셀 사이 거리로 가장자리를 지키고,
 //!   두 자리 사이가 막혔으면 섞지 않는다. (벽 하나를 사이에 둔 바닥이 서로 번지지 않는다)
 //! - 가장자리 번짐: 면이 걸치지 않은 텍셀을 이웃 여덟의 평균으로 여백만큼 채운다. (쌍선형과 쌍삼차가 조각 바깥을 읽어도 검은 것이 섞이지 않는다)
+//! - 이음매 맞추기: 번진 뒤에 모서리의 읽기에 드는 텍셀을 푼다. (stitch.rs) 여백에서 푼 텍셀은 그 값을 지킨 채 나머지 여백을 다시 번진다. (쌍삼차가 읽는 바깥 텍셀까지 앞뒤가 맞는다) 맞출 이음매가 없으면 아무것도 하지 않는다.
 //! - 스레드: 텍셀 묶음을 나눠 가져가고 결과는 번호 차례로 모은다. 텍셀마다 (씨앗, 물체, 텍셀 자리)로 난수를 시작해 스레드 수와 상관없이 같다.
 //==============================================================================
-use crate::atlas::{place_objects, Placement, TexelCoverage, TexelPoint};
+use crate::atlas::{place_objects, Placement, TexelCoverage, TexelPoint, SUBTEXEL_COUNT};
 use crate::sampling::{mix_seed, read_stratified_pair, sample_cosine, sample_sphere, Random};
 use crate::scene::{BakeScene, ProbeGrid};
+use crate::stitch::{find_seams, read_seam_points, remove_buried_points, stitch_texels, SeamPoint, StitchResult};
 use crate::surface::Surface;
 use crate::vector::Vector;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,6 +116,8 @@ struct TexelSample {
 	indirect: [f32; 7],
 	/// 간접광 밝기의 평균의 분산.
 	variance: f32,
+	/// 면이 덮은 몫. (텍셀 안 표본 칸 가운데 벽 속이 아닌 것)
+	covered_share: f32,
 }
 
 //==============================================================================
@@ -204,7 +208,7 @@ fn bake_texel(scene: &BakeScene, surface: &Surface, point_list: &[TexelPoint], o
 		}
 	}
 	let point = point_list.iter().zip(&is_kept).find(|(_, is_kept)| **is_kept).map(|(point, _)| *point)?;
-	Some(TexelSample { point, object_index, direct, direct_moment, indirect: total.indirect.map(|value| (value / count) as f32), variance })
+	Some(TexelSample { point, object_index, direct, direct_moment, indirect: total.indirect.map(|value| (value / count) as f32), variance, covered_share: kept_count as f32 / (SUBTEXEL_COUNT * SUBTEXEL_COUNT) as f32 })
 }
 
 //==============================================================================
@@ -271,52 +275,13 @@ fn filter_step(surface: &Surface, sample_list: &[Option<TexelSample>], size: u32
 }
 
 //==============================================================================
-/// 한 장 굽기.
+/// 가장자리 번짐. (구운 텍셀에서 여백만큼, is_kept_list 가 참인 여백 텍셀은 번지는 차례는 그대로 두고 지금 값을 지킨다)
 //==============================================================================
-fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, texel_size_list: &[f32], thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakedAtlas {
-	let size = coverage.size;
-	let texel_count = (size * size) as usize;
-	let mut sample_list = run_parallel(texel_count, thread_count, |texel| {
-		if !coverage.is_covered(texel) {
-			return None;
-		}
-		let point_list = coverage.read_points(surface, texel);
-		if point_list.is_empty() {
-			return None;
-		}
-		bake_texel(scene, surface, &point_list, coverage.object_list[texel], [texel as u32 % size, texel as u32 / size])
-	});
-	let covered_list: Vec<bool> = sample_list.iter().map(|sample| sample.is_some()).collect();
-	if scene.settings.is_denoised {
-		report("잡음 거르기");
-		// 텍셀 하나의 월드 크기는 물체마다 다르다. (가장 큰 것으로 거리 문턱을 잡는다)
-		let texel_size = texel_size_list.iter().copied().fold(0.0, f32::max);
-		for step in FILTER_STEP_LIST {
-			sample_list = filter_step(surface, &sample_list, size, step, texel_size, thread_count);
-		}
-	}
-
-	// 색과 방향.
-	let mut color_list = vec![[0.0f32; 3]; texel_count];
-	let mut direction_list = vec![[0.0f32; 3]; if scene.settings.is_directional { texel_count } else { 0 }];
-	let mut filled_list = covered_list.clone();
-	for (texel, sample) in sample_list.iter().enumerate() {
-		let Some(sample) = sample else {
-			continue;
-		};
-		color_list[texel] = (sample.direct + Vector::new(sample.indirect[0], sample.indirect[1], sample.indirect[2])).to_array();
-		if scene.settings.is_directional {
-			let weight = sample.direct_moment[3] + sample.indirect[6];
-			if weight > 0.0 {
-				direction_list[texel] = std::array::from_fn(|axis| (sample.direct_moment[axis] + sample.indirect[3 + axis]) / weight);
-			}
-		}
-	}
-
-	// 가장자리 번짐.
-	for _ in 0..scene.settings.padding.max(2) {
+fn spread_edges(size: u32, padding: u32, covered_list: &[bool], is_kept_list: Option<&[bool]>, color_list: &mut [[f32; 3]], direction_list: &mut [[f32; 3]]) {
+	let mut filled_list = covered_list.to_vec();
+	for _ in 0..padding.max(2) {
 		let mut next_list: Vec<(usize, [f32; 3], [f32; 3])> = Vec::new();
-		for texel in 0..texel_count {
+		for texel in 0..filled_list.len() {
 			if filled_list[texel] {
 				continue;
 			}
@@ -346,12 +311,83 @@ fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, te
 			}
 		}
 		for (texel, color, direction) in next_list {
+			filled_list[texel] = true;
+			if is_kept_list.is_some_and(|is_kept_list| is_kept_list[texel]) {
+				continue;
+			}
 			color_list[texel] = color;
-			if scene.settings.is_directional {
+			if !direction_list.is_empty() {
 				direction_list[texel] = direction;
 			}
-			filled_list[texel] = true;
 		}
+	}
+}
+
+//==============================================================================
+/// 한 장 굽기. (seam_list 는 물체마다 이음매를 따라 찍은 점, 맞추지 않는 물체는 없다)
+//==============================================================================
+fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, texel_size_list: &[f32], seam_list: &[(u32, Vec<SeamPoint>)], thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakedAtlas {
+	let size = coverage.size;
+	let texel_count = (size * size) as usize;
+	let mut sample_list = run_parallel(texel_count, thread_count, |texel| {
+		if !coverage.is_covered(texel) {
+			return None;
+		}
+		let point_list = coverage.read_points(surface, texel);
+		if point_list.is_empty() {
+			return None;
+		}
+		bake_texel(scene, surface, &point_list, coverage.object_list[texel], [texel as u32 % size, texel as u32 / size])
+	});
+	let covered_list: Vec<bool> = sample_list.iter().map(|sample| sample.is_some()).collect();
+	if scene.settings.is_denoised {
+		report("잡음 거르기");
+		// 텍셀 하나의 월드 크기는 물체마다 다르다. (가장 큰 것으로 거리 문턱을 잡는다)
+		let texel_size = texel_size_list.iter().copied().fold(0.0, f32::max);
+		for step in FILTER_STEP_LIST {
+			sample_list = filter_step(surface, &sample_list, size, step, texel_size, thread_count);
+		}
+	}
+
+	// 색과 방향.
+	let mut color_list = vec![[0.0f32; 3]; texel_count];
+	let mut direction_list = vec![[0.0f32; 3]; if scene.settings.is_directional { texel_count } else { 0 }];
+	for (texel, sample) in sample_list.iter().enumerate() {
+		let Some(sample) = sample else {
+			continue;
+		};
+		color_list[texel] = (sample.direct + Vector::new(sample.indirect[0], sample.indirect[1], sample.indirect[2])).to_array();
+		if scene.settings.is_directional {
+			let weight = sample.direct_moment[3] + sample.indirect[6];
+			if weight > 0.0 {
+				direction_list[texel] = std::array::from_fn(|axis| (sample.direct_moment[axis] + sample.indirect[3 + axis]) / weight);
+			}
+		}
+	}
+
+	// 가장자리 번짐과 이음매 맞추기.
+	spread_edges(size, scene.settings.padding, &covered_list, None, &mut color_list, &mut direction_list);
+	if !seam_list.is_empty() {
+		// 물체마다 움직이는 텍셀이 서로 겹치지 않아 모두 맞추기 앞의 값으로 푼다.
+		let covered_share_list: Vec<f32> = sample_list.iter().map(|sample| sample.as_ref().map_or(0.0, |sample| sample.covered_share)).collect();
+		let mut is_stitched_list = vec![false; texel_count];
+		let (mut squared_difference, mut length, mut point_count) = ([0.0f64; 2], 0.0f64, 0);
+		let result_list: Vec<StitchResult> = seam_list.iter().map(|(object_index, point_list)| stitch_texels(size, point_list, *object_index, &coverage.object_list, &covered_share_list, &color_list, &direction_list)).collect();
+		for (result, (_, point_list)) in result_list.iter().zip(seam_list) {
+			for (texel, color, direction) in &result.texel_list {
+				color_list[*texel] = *color;
+				if scene.settings.is_directional {
+					direction_list[*texel] = *direction;
+				}
+				is_stitched_list[*texel] = true;
+			}
+			squared_difference = [squared_difference[0] + result.squared_difference[0], squared_difference[1] + result.squared_difference[1]];
+			length += result.length;
+			point_count += point_list.len();
+		}
+		spread_edges(size, scene.settings.padding, &covered_list, Some(&is_stitched_list), &mut color_list, &mut direction_list);
+		let read_root = |value: f64| (value / (length * 3.0).max(1e-9)).sqrt();
+		report(&format!("이음매 맞추기 (물체 {} 개, 점 {} 개, 두 쪽의 차이 {:.5} → {:.5})", seam_list.len(), point_count, read_root(squared_difference[0]), read_root(squared_difference[1])));
 	}
 	BakedAtlas { size, color_list, direction_list, covered_list }
 }
@@ -450,7 +486,12 @@ pub fn bake_scene(scene: &mut BakeScene, thread_count: usize, report: &(dyn Fn(&
 			}
 			if flat_area > 0.0 { Some((world_area / flat_area).sqrt() as f32) } else { None }
 		}).collect();
-		atlas_list.push(bake_atlas(scene, &surface, &coverage, &texel_size_list, thread_count, report));
+		let seam_list: Vec<(u32, Vec<SeamPoint>)> = scene.object_list.iter().zip(&placement_list).enumerate().filter_map(|(object_index, (object, placement))| {
+			let placement = placement.as_ref().filter(|placement| placement.atlas_index == atlas_index && object.stitches_lightmap_seams)?;
+			let point_list = remove_buried_points(&surface, read_seam_points(&find_seams(&scene.mesh_list[object.mesh_index], &object.matrix, placement)), thread_count);
+			if point_list.is_empty() { None } else { Some((object_index as u32, point_list)) }
+		}).collect();
+		atlas_list.push(bake_atlas(scene, &surface, &coverage, &texel_size_list, &seam_list, thread_count, report));
 	}
 	let probes = scene.probe_grid.map(|grid| {
 		report(&format!("라이트 프로브 {} 개", grid.counts[0] * grid.counts[1] * grid.counts[2]));

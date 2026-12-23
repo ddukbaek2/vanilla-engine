@@ -3,6 +3,7 @@
 //! - 물체는 그리기 꼴의 is_lightmap_static 을 켠 것만 든다. (유니티의 Contribute GI) 들지 않은 물체는 빛을 막지도 튕기지도 않는다.
 //! - 모형은 MeshBuilder::read_arrays 의 배열이나 glTF 파일(.glb)이다. 두 번째 UV 가 없으면 도구가 펼친다.
 //! - 재질은 MeshMaterial::read_light_bake_material 의 값이다. (LitMaterial 은 바탕색, 금속, 거칠기, 빛남) 툰은 바탕색을 그대로 튕긴다. 텍스처는 GPU 에서 되읽지 않으니 파일 이름으로 준다. (LightBakeObjectOptions)
+//! - 매끈하게 이어진 면을 라이트맵 UV 조각 둘이 나눠 가진 모서리는 도구가 밝기를 맞춘다. 물체마다 LightBakeObjectOptions 의 stitches_lightmap_seams 로 끈다. (유니티의 Stitch Seams)
 //! - 빛은 LightEnvironment 에서 읽는다. LightBakeMode::Realtime 인 빛은 굽지 않는다. 환경맵은 구면 조화 함수로 옮기고, 또렷한 하늘을 구우려면 .hdr 파일 이름을 준다. (set_environment_file)
 //! - 빛의 단위는 장면 빛과 같다. 빛 꼴이 ÷π(is_energy_normalized)면 set_energy_normalized 를 켠다.
 //! - 자료의 파일 이름은 자료 파일이 든 폴더에서의 자리다.
@@ -90,6 +91,8 @@ pub struct LightBakeObjectOptions {
 	pub lightmap_scale: f64,
 	/// 라이트맵 자리를 받을지. (거짓이면 막고 튕기기만 한다, 처음 참)
 	pub receives_lightmap: bool,
+	/// 매끈하게 이어진 면을 UV 조각 둘이 나눠 가진 모서리의 밝기를 맞출지. (유니티의 Stitch Seams, 처음 참)
+	pub stitches_lightmap_seams: bool,
 	/// 뒷면도 면인지. (None 이면 재질의 면 버리기를 끈 것)
 	pub is_double_sided: Option<bool>,
 	/// 바탕색 그림 파일. (없으면 None)
@@ -103,7 +106,7 @@ impl Default for LightBakeObjectOptions {
 	/// 처음 값.
 	//==============================================================================
 	fn default() -> LightBakeObjectOptions {
-		LightBakeObjectOptions { lightmap_scale: 1.0, receives_lightmap: true, is_double_sided: None, base_color_texture_file: None, emissive_texture_file: None }
+		LightBakeObjectOptions { lightmap_scale: 1.0, receives_lightmap: true, stitches_lightmap_seams: true, is_double_sided: None, base_color_texture_file: None, emissive_texture_file: None }
 	}
 }
 
@@ -298,6 +301,7 @@ impl LightBakeScene {
 		}
 		object["lightmapScale"] = json!(options.lightmap_scale);
 		object["receivesLightmap"] = json!(options.receives_lightmap);
+		object["stitchesLightmapSeams"] = json!(options.stitches_lightmap_seams);
 		self.object_list.push(object);
 		true
 	}

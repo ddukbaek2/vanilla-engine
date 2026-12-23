@@ -6,7 +6,7 @@
 //!   - lights: { kind "directional", direction, color, bakeMode "mixed" | "baked", angularRadius } 나 { kind "point", position, color, range, decay, rangeExponent, wrap, direction?, innerConeAngle?, outerConeAngle?, radius, bakeMode }
 //!   - meshes: { name, positions, normals, colors?, uvs?, uv1?, indices } 나 { name, file .glb }
 //!   - materials: { baseColor, emissive, metallic, roughness, model "lit" | "lambert" | "unlit", isDoubleSided, baseColorTexture?, emissiveTexture? } (색은 선형)
-//!   - objects: { name, mesh, matrix 16 수, material?, lightmapScale 1, receivesLightmap true }
+//!   - objects: { name, mesh, matrix 16 수, material?, lightmapScale 1, receivesLightmap true, stitchesLightmapSeams true }
 //!   - lightProbes: { minimum, maximum, spacing, blockedThreshold }
 //! - 색 그림은 sRGB 로 보고 선형으로 푼다. 파일 이름은 자료 파일이 든 폴더에서의 자리다.
 //==============================================================================
@@ -101,6 +101,8 @@ pub struct SceneObject {
 	pub material_index: Option<usize>,
 	pub lightmap_scale: f32,
 	pub receives_lightmap: bool,
+	/// 매끈하게 이어진 면의 이음매를 맞출지. (stitch.rs)
+	pub stitches_lightmap_seams: bool,
 }
 
 //==============================================================================
@@ -243,7 +245,7 @@ impl BakeScene {
 			if material_index.is_some_and(|index| index >= material_list.len()) {
 				return Err(format!("물체 {} 의 재질이 목록에 없다.", name));
 			}
-			object_list.push(SceneObject { name, mesh_index, matrix, material_index, lightmap_scale: value["lightmapScale"].as_f64().unwrap_or(1.0) as f32, receives_lightmap: value["receivesLightmap"].as_bool() != Some(false) });
+			object_list.push(SceneObject { name, mesh_index, matrix, material_index, lightmap_scale: value["lightmapScale"].as_f64().unwrap_or(1.0) as f32, receives_lightmap: value["receivesLightmap"].as_bool() != Some(false), stitches_lightmap_seams: value["stitchesLightmapSeams"].as_bool() != Some(false) });
 		}
 
 		let environment = BakeScene::read_environment(&data["environment"], unit_scale, read_file)?;
