@@ -6,7 +6,7 @@
 //! - create_from_euler(x, y, z) 는 라디안이고 qX x qY x qZ 와 같다. 행렬로는 Rx x Ry x Rz 라서 점에는 Z, Y, X 순서로 걸린다.
 //!   (three.js 의 'XYZ' 순서와 같은 식이다)
 //! - 원본은 x, y, z, w 를 감춘 필드와 프로퍼티로 두지만, 러스트 판은 공개 필드를 둔 Copy 값이다. 원본 clone 은 복사로 갈음한다.
-//! - 수는 원본 자바스크립트 수처럼 f64 다.
+//! - 수는 원본 자바스크립트 수처럼 f64 다. 삼각 함수는 플랫폼의 것을 쓴다. 결과가 원본과 마지막 비트에서 다를 수 있다. (뼈대 애니메이션이 프레임마다 수천 번 불러서, 비트까지 같은 base::trigonometry 보다 서른 배쯤 빠른 쪽을 고름)
 //! - 원본에 없는 행렬에서 쿼터니언으로 바꾸기, 오일러로 되돌리기는 만들지 않았다. (행렬로는 Matrix4::create_rotation_from_quaternion)
 //==============================================================================
 use crate::base::math;
@@ -356,5 +356,49 @@ mod tests {
 		let mut quaternion = Quaternion::default();
 		quaternion.set(1.0, 2.0, 3.0, 4.0);
 		assert_eq!(quaternion, Quaternion::create(1.0, 2.0, 3.0, 4.0));
+	}
+
+	//==============================================================================
+	/// 원본과 같은 값. (곱하기는 비트까지, 삼각 함수나 루트가 드는 것은 1e-15 안, 크롬에서 뽑은 tests/assets/quaternion/quaternion.txt, 뽑는 도구는 옆의 quaternionprobe.mjs)
+	/// - 오일러 각에서 짓기, 구면 보간(먼 회전, 반대 부호, 가까운 회전의 선형 갈래, 같은 회전, 0 ~ 1 밖의 시간), 곱하기, 정규화.
+	//==============================================================================
+	#[test]
+	fn quaternion_matches_original_values() {
+		let read_values = |text: &str| -> Vec<f64> {
+			text.split_whitespace().map(|bits| f64::from_bits(u64::from_str_radix(bits, 16).expect("16 진수 비트"))).collect()
+		};
+		let mut line_count = 0;
+		let mut different_list = Vec::new();
+		for (line_index, line) in include_str!("../../tests/assets/quaternion/quaternion.txt").lines().enumerate() {
+			let column_list: Vec<&str> = line.split('|').collect();
+			let name = column_list[0].trim();
+			let inputs = read_values(column_list[1]);
+			let expected = read_values(column_list[2]);
+			let read_quaternion = |offset: usize| Quaternion::create(inputs[offset], inputs[offset + 1], inputs[offset + 2], inputs[offset + 3]);
+			let actual = match name {
+				"euler" => {
+					Quaternion::create_from_euler(inputs[0], inputs[1], inputs[2])
+				}
+				"slerp" => {
+					Quaternion::slerp(read_quaternion(0), read_quaternion(4), inputs[8])
+				}
+				"multiply" => {
+					read_quaternion(0).multiply(read_quaternion(4))
+				}
+				"normalize" => {
+					read_quaternion(0).normalize()
+				}
+				_ => {
+					panic!("모르는 이름: {}", name)
+				}
+			};
+			let is_same = [actual.x, actual.y, actual.z, actual.w].iter().zip(expected.iter()).all(|(actual_value, expected_value)| if name == "multiply" { actual_value.to_bits() == expected_value.to_bits() } else { (actual_value - expected_value).abs() <= 1.0e-15 * expected_value.abs().max(1.0) });
+			if !is_same {
+				different_list.push(format!("{} 줄 {}: {:?}, 원본 {:?}", line_index + 1, name, actual, expected));
+			}
+			line_count += 1;
+		}
+		assert_eq!(line_count, 830);
+		assert!(different_list.is_empty(), "원본과 다른 줄 {} / {}\n{}", different_list.len(), line_count, different_list[..different_list.len().min(5)].join("\n"));
 	}
 }
