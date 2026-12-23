@@ -532,6 +532,8 @@ pub struct ToonLightResponse {
 	is_environment_diffuse: bool,
 	/// 바탕빛을 라이트 프로브로 받을지.
 	is_light_probe_diffuse: bool,
+	/// 바탕빛을 라이트맵으로 받을지.
+	is_lightmap_diffuse: bool,
 	light_color_usage: ToonLightColorUsageAmount,
 	/// 빛마다 받은 몫을 1 로 막는지.
 	is_light_intensity_limited: bool,
@@ -571,6 +573,7 @@ impl Clone for ToonLightResponse {
 			backlight: self.backlight,
 			is_environment_diffuse: self.is_environment_diffuse,
 			is_light_probe_diffuse: self.is_light_probe_diffuse,
+			is_lightmap_diffuse: self.is_lightmap_diffuse,
 			light_color_usage: self.light_color_usage,
 			is_light_intensity_limited: self.is_light_intensity_limited,
 			specular: self.specular,
@@ -600,6 +603,7 @@ impl ToonLightResponse {
 			backlight: ToonBacklight::default(),
 			is_environment_diffuse: false,
 			is_light_probe_diffuse: false,
+			is_lightmap_diffuse: false,
 			light_color_usage: ToonLightColorUsageAmount::default(),
 			is_light_intensity_limited: true,
 			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
@@ -819,6 +823,39 @@ impl ToonLightResponse {
 	//==============================================================================
 	pub fn is_light_probe_diffuse(&self) -> bool {
 		self.is_light_probe_diffuse
+	}
+
+	//==============================================================================
+	/// 바탕빛을 라이트맵으로 받을지 설정. (켜면 라이트맵 자리를 가진 그리기가 하늘과 땅 반구나 환경맵이나 프로브 대신 라이트맵을 바탕빛 자리에 더한다)
+	/// - 그리기 꼴의 lightmap_index 가 없거나 장면 빛에 그 라이트맵이 없으면(LightEnvironment::set_lightmaps) 다른 고름 그대로다. 쌍삼차 읽기는 LitMaterial 만 한다.
+	/// - 띠 그늘은 직접 빛에서 난다. 그래서 툰 장면의 해는 굽지 않거나 간접만 굽는다. (LightBakeMode::Mixed) 직접까지 구운 해는 이 그리기에서 빠져 띠도 사라진다.
+	///
+	/// # 인자
+	/// - `is_enabled`: 라이트맵으로 받을지.
+	///
+	/// # 예제
+	/// 툰 배경이 구운 간접광 받기
+	/// ```
+	/// use vanilla::ToonLightSet;
+	///
+	/// let mut light_set = ToonLightSet::new();
+	/// light_set.get_light_response_mut().set_lightmap_diffuse(true);
+	/// assert!(light_set.get_light_response().is_lightmap_diffuse());
+	/// ```
+	//==============================================================================
+	pub fn set_lightmap_diffuse(&mut self, is_enabled: bool) {
+		self.is_lightmap_diffuse = is_enabled;
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 바탕빛을 라이트맵으로 받는지 반환.
+	///
+	/// # 돌려줌
+	/// 받으면 true. (처음 false)
+	//==============================================================================
+	pub fn is_lightmap_diffuse(&self) -> bool {
+		self.is_lightmap_diffuse
 	}
 
 	//==============================================================================

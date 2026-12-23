@@ -25,7 +25,7 @@ tls = ["ewebsock/tls", "dep:rustls"]
 
 # 워크스페이스. (엔진과 절차 매크로 크레이트 macros/, API 문서 자료 뽑기 tools/apidoc, 제3자 라이선스 모음 짓기 tools/licenses. 게임은 엔진 하나만 의존하고 매크로는 엔진이 다시 내보낸 vanilla::reflect 로 쓴다)
 [workspace]
-members = ["macros", "tools/apidoc", "tools/licenses", "tools/gdkpackage"]
+members = ["macros", "tools/apidoc", "tools/licenses", "tools/gdkpackage", "tools/lightbaker"]
 # 저장소에 둔 남의 크레이트는 워크스페이스 시험과 문서에서 뺀다. (엔진이 경로로 의존한다)
 exclude = ["third_party/rustybuzz", "third_party/ttf-parser", "tools/projecttemplate"]
 
@@ -214,6 +214,15 @@ harness = false
 
 [[test]]
 name = "lightprobe"
+harness = false
+
+# 라이트맵 받기와 구운 결과 읽기의 시험. (원본 tests/graphics3d/lightmapchrome.test.mjs, lightmapbakechrome.test.mjs 와 같은 장면, 같은 기준)
+[[test]]
+name = "lightmap"
+harness = false
+
+[[test]]
+name = "lightmapbake"
 harness = false
 
 # 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)

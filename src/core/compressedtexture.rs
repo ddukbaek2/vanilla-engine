@@ -99,6 +99,8 @@ pub enum CompressedTextureFormat {
 	Astc8x6,
 	/// ASTC LDR 8x8. (2)
 	Astc8x8,
+	/// 누르지 않은 반 정밀도 실수 넷. (64, 굽는 도구가 내는 HDR 라이트맵을 같은 파일 꼴로 읽으려고 든다, 확장 없이 모든 기기가 받고 색으로 읽지 않는다)
+	Rgba16Float,
 }
 
 /// 꼴의 갈래. (기기가 받는지 묻는 확장이 같은 것끼리)
@@ -109,6 +111,8 @@ enum FormatFamily {
 	Bptc,
 	Etc,
 	Astc,
+	/// 확장이 필요 없는 꼴. (누르지 않은 실수)
+	Uncompressed,
 }
 
 /// 알파가 드는 꼴.
@@ -148,7 +152,7 @@ const fn create_format_info(format: CompressedTextureFormat, name: &'static str,
 }
 
 /// 꼴의 표. (VkFormat 은 Vulkan 1.0 의 값, GL 내부 형식은 WebGL 확장과 GL 확장의 값, 차례는 CompressedTextureFormat 의 선언과 같다)
-static FORMAT_INFO_TABLE: [FormatInfo; 17] = [
+static FORMAT_INFO_TABLE: [FormatInfo; 18] = [
 	create_format_info(CompressedTextureFormat::Bc1Rgb, "bc1Rgb", FormatFamily::S3tc, 131, 132, 0x83F0, 0x8C4C, 4, 4, 8, 3, AlphaKind::None),
 	create_format_info(CompressedTextureFormat::Bc1Rgba, "bc1Rgba", FormatFamily::S3tc, 133, 134, 0x83F1, 0x8C4D, 4, 4, 8, 4, AlphaKind::PunchThrough),
 	create_format_info(CompressedTextureFormat::Bc3, "bc3", FormatFamily::S3tc, 137, 138, 0x83F3, 0x8C4F, 4, 4, 16, 4, AlphaKind::Full),
@@ -166,6 +170,7 @@ static FORMAT_INFO_TABLE: [FormatInfo; 17] = [
 	create_format_info(CompressedTextureFormat::Astc8x5, "astc8x5", FormatFamily::Astc, 167, 168, 0x93B5, 0x93D5, 8, 5, 16, 4, AlphaKind::Full),
 	create_format_info(CompressedTextureFormat::Astc8x6, "astc8x6", FormatFamily::Astc, 169, 170, 0x93B6, 0x93D6, 8, 6, 16, 4, AlphaKind::Full),
 	create_format_info(CompressedTextureFormat::Astc8x8, "astc8x8", FormatFamily::Astc, 171, 172, 0x93B7, 0x93D7, 8, 8, 16, 4, AlphaKind::Full),
+	create_format_info(CompressedTextureFormat::Rgba16Float, "rgba16Float", FormatFamily::Uncompressed, 97, 0, 0x881A, 0, 1, 1, 8, 4, AlphaKind::Full),
 ];
 
 impl CompressedTextureFormat {
@@ -206,7 +211,7 @@ fn compute_level_byte_count(format_info: &FormatInfo, width: u32, height: u32) -
 /// GL 내부 형식으로 압축 텍스처 단계 하나의 바이트 수 셈하기. (GPU 메모리 셈이 쓴다, 이 표에 있는 압축 꼴이 아니면 None)
 //==============================================================================
 pub(crate) fn read_compressed_level_byte_count(internal_format: u32, width: u32, height: u32) -> Option<u64> {
-	FORMAT_INFO_TABLE.iter().find(|format_info| format_info.internal_format == internal_format || (format_info.color_internal_format != 0 && format_info.color_internal_format == internal_format)).map(|format_info| compute_level_byte_count(format_info, width, height))
+	FORMAT_INFO_TABLE.iter().filter(|format_info| format_info.family != FormatFamily::Uncompressed).find(|format_info| format_info.internal_format == internal_format || (format_info.color_internal_format != 0 && format_info.color_internal_format == internal_format)).map(|format_info| compute_level_byte_count(format_info, width, height))
 }
 
 //==============================================================================
@@ -453,7 +458,7 @@ impl CompressedTexture {
 		if width == 0 || height == 0 {
 			return Err(format!("CompressedTexture: 크기가 틀렸다 ({} x {})", width, height));
 		}
-		if format_info.family != FormatFamily::Etc && format_info.family != FormatFamily::Astc && (width % 4 != 0 || height % 4 != 0) {
+		if matches!(format_info.family, FormatFamily::S3tc | FormatFamily::Rgtc | FormatFamily::Bptc) && (width % 4 != 0 || height % 4 != 0) {
 			return Err(format!("CompressedTexture: BC 는 너비와 높이가 4 의 배수여야 한다 ({} x {})", width, height));
 		}
 		let maximum_level_count = width.max(height).ilog2() + 1;
@@ -533,6 +538,7 @@ impl CompressedTexture {
 				FormatFamily::Bptc => has_extension("EXT_texture_compression_bptc"),
 				FormatFamily::Etc => has_extension("WEBGL_compressed_texture_etc"),
 				FormatFamily::Astc => gl.compressed_texture_astc_supports_ldr_profile(),
+				FormatFamily::Uncompressed => true,
 			}
 		}
 		#[cfg(not(target_arch = "wasm32"))]
@@ -546,6 +552,7 @@ impl CompressedTexture {
 				FormatFamily::Bptc => is_desktop_version(4, 2) || has_extension("GL_ARB_texture_compression_bptc") || has_extension("GL_EXT_texture_compression_bptc"),
 				FormatFamily::Etc => version.is_embedded && version.major >= 3,
 				FormatFamily::Astc => has_extension("GL_KHR_texture_compression_astc_ldr"),
+				FormatFamily::Uncompressed => true,
 			}
 		}
 	}
@@ -592,6 +599,16 @@ impl CompressedTexture {
 	//==============================================================================
 	pub fn get_height(&self) -> u32 {
 		self.height
+	}
+
+	//==============================================================================
+	/// 누르지 않은 꼴인지. (Rgba16Float, 압축 텍스처 부르기가 아니라 보통 텍스처로 올린다)
+	///
+	/// # 돌려줌
+	/// 누르지 않은 꼴이면 true.
+	//==============================================================================
+	pub fn is_uncompressed(&self) -> bool {
+		self.format.read_info().family == FormatFamily::Uncompressed
 	}
 
 	//==============================================================================
@@ -717,7 +734,12 @@ impl CompressedTexture {
 		unsafe {
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, self.level_bytes_list.len() as i32 - 1);
 			for (level, level_bytes) in self.level_bytes_list.iter().enumerate() {
-				gl.compressed_tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, (self.width >> level).max(1) as i32, (self.height >> level).max(1) as i32, 0, level_bytes.len() as i32, level_bytes);
+				let (level_width, level_height) = ((self.width >> level).max(1) as i32, (self.height >> level).max(1) as i32);
+				if self.is_uncompressed() {
+					gl.tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, level_width, level_height, 0, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(level_bytes)));
+					continue;
+				}
+				gl.compressed_tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, level_width, level_height, 0, level_bytes.len() as i32, level_bytes);
 			}
 			if upload_format.is_two_channel {
 				if let Some(texture) = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) {

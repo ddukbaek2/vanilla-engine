@@ -4,8 +4,9 @@
 //! - 조각 셰이더는 공통 머리(프레임 블록, 재질 블록 MeshDrawMaterial, 색 공간, 표면 읽기, 안개)에 모형의 셈을 잇는다. Lit 은 litshader.rs 의 PBR 셈과 추가 빛, 툰과 같은 그림자 받기를 쓴다.
 //! - 갈래는 켠 키워드의 정의만 넣는다. (쓰지 않는 텍스처와 빛은 프로그램에 없다, 유니티 shader_feature 와 multi_compile 꼴)
 //!   장면 키워드: shadow(해 그림자), softShadow 와 shadowCompare(거르기, 툰과 같은 뜻), pointLights, localShadow(점광 그림자, pointLights 와 같이), fillLight, fog, environmentReflection(환경 반사),
-//!   reflectionProbe(반사 프로브), reflectionProbeBlending(둘 섞기와 구역 끝에서 옅어지기), reflectionProbeBoxProjection(상자 투영, 둘 다 reflectionProbe 와 같이).
-//! - 간접광은 Indirect 하나로 받는다. Lit 은 반구(IndirectMode::Hemisphere), 환경의 구면 조화 함수(SphericalHarmonics), 물체 자리의 라이트 프로브(LightProbe)를 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
+//!   reflectionProbe(반사 프로브), reflectionProbeBlending(둘 섞기와 구역 끝에서 옅어지기), reflectionProbeBoxProjection(상자 투영, 둘 다 reflectionProbe 와 같이),
+//!   lightmap(라이트맵), lightmapDirection(방향 라이트맵), lightmapBicubic(쌍삼차 읽기, 둘 다 lightmap 과 같이).
+//! - 간접광은 Indirect 하나로 받는다. Lit 은 반구(IndirectMode::Hemisphere), 환경의 구면 조화 함수(SphericalHarmonics), 물체 자리의 라이트 프로브(LightProbe), 두 번째 UV 의 라이트맵(Lightmap, DirectionalLightmap)을 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
 //!   환경 바탕빛과 반사는 그 길을 고르거나 키워드를 켠 요청에서만 readIndirect 를 바꿔 넣는다. (environmentlight.rs, 켜지 않은 몸의 글은 그대로다, 모두 켬을 뜻하는 장면 낱말 None 과 u32::MAX 는 반사와 프로브를 켜지 않는다)
 //! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
 //!   surface_chunk 는 void applySurface(inout Surface surface)(틴트와 빛 전, baseColor 는 선형), light_chunk 는 void applyLight(Surface surface, inout Lighting lighting)(Lit 만, 빛을 모은 뒤 합치기 전)를 정의한다.
@@ -13,7 +14,7 @@
 //!   Lighting { vec3 direct (해와 추가 빛, 바탕색까지 곱한 것), vec3 indirect (간접광), float shadow (해 그림자 0 ~ 1) }
 //==============================================================================
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
-use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, REFLECTION_PROBE_SAMPLER_NAME};
+use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_SAMPLER_NAME, REFLECTION_PROBE_SAMPLER_NAME};
 use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
 use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
@@ -30,15 +31,19 @@ pub(crate) const ENVIRONMENT_REFLECTION_KEYWORD: &str = "environmentReflection";
 pub(crate) const REFLECTION_PROBE_KEYWORD: &str = "reflectionProbe";
 pub(crate) const REFLECTION_PROBE_BLENDING_KEYWORD: &str = "reflectionProbeBlending";
 pub(crate) const REFLECTION_PROBE_BOX_PROJECTION_KEYWORD: &str = "reflectionProbeBoxProjection";
+/// 라이트맵의 장면 키워드 셋.
+pub(crate) const LIGHTMAP_KEYWORD: &str = "lightmap";
+pub(crate) const LIGHTMAP_DIRECTION_KEYWORD: &str = "lightmapDirection";
+pub(crate) const LIGHTMAP_BICUBIC_KEYWORD: &str = "lightmapBicubic";
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
-const LIT_EXPLICIT_KEYWORD_LIST: [&str; 4] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD];
+const LIT_EXPLICIT_KEYWORD_LIST: [&str; 7] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
 const LIT_MATERIAL_KEYWORD_LIST: [&str; 9] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest"];
 const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
-const LIT_SCENE_KEYWORD_LIST: [&str; 11] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD];
+const LIT_SCENE_KEYWORD_LIST: [&str; 14] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 20] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 23] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -59,10 +64,13 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 20] = [
 	(REFLECTION_PROBE_KEYWORD, "MESH_REFLECTION_PROBE"),
 	(REFLECTION_PROBE_BLENDING_KEYWORD, "MESH_REFLECTION_PROBE_BLENDING"),
 	(REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, "REFLECTION_PROBE_BOX_PROJECTION"),
+	(LIGHTMAP_KEYWORD, "MESH_LIGHTMAP"),
+	(LIGHTMAP_DIRECTION_KEYWORD, "MESH_LIGHTMAP_DIRECTION"),
+	(LIGHTMAP_BICUBIC_KEYWORD, "MESH_LIGHTMAP_BICUBIC"),
 ];
 
 /// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
-const LIT_SAMPLER_LIST: [ShaderSampler; 12] = [
+const LIT_SAMPLER_LIST: [ShaderSampler; 14] = [
 	ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None },
 	ShaderSampler { name: "metallicRoughnessTexture", keyword: "metallicRoughnessTexture", requires: None },
 	ShaderSampler { name: "normalMapTexture", keyword: "normalMap", requires: None },
@@ -75,6 +83,8 @@ const LIT_SAMPLER_LIST: [ShaderSampler; 12] = [
 	ShaderSampler { name: "localShadowTexture", keyword: "localShadow", requires: Some("pointLights") },
 	ShaderSampler { name: ENVIRONMENT_REFLECTION_SAMPLER_NAME, keyword: ENVIRONMENT_REFLECTION_KEYWORD, requires: None },
 	ShaderSampler { name: REFLECTION_PROBE_SAMPLER_NAME, keyword: REFLECTION_PROBE_KEYWORD, requires: None },
+	ShaderSampler { name: LIGHTMAP_SAMPLER_NAME, keyword: LIGHTMAP_KEYWORD, requires: None },
+	ShaderSampler { name: LIGHTMAP_DIRECTION_SAMPLER_NAME, keyword: LIGHTMAP_DIRECTION_KEYWORD, requires: Some(LIGHTMAP_KEYWORD) },
 ];
 const UNLIT_SAMPLER_LIST: [ShaderSampler; 1] = [ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None }];
 
@@ -431,9 +441,10 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	// 환경 반사와 프로브는 장면 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
 	let is_scene_keyword_enabled = |name: &str| is_lit && request.scene_keyword_mask.is_some_and(|scene_keyword_mask| scene_keyword_mask != u32::MAX && scene_keyword_mask & shader.read_scene_keyword_bit(name) != 0);
 	let is_reflection = is_scene_keyword_enabled(ENVIRONMENT_REFLECTION_KEYWORD);
-	let is_harmonics = is_lit && request.indirect_mode == IndirectMode::SphericalHarmonics;
-	let probe_features = ProbeFeatures { is_light_probe: is_lit && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD) };
-	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe);
+	let is_lightmap = is_scene_keyword_enabled(LIGHTMAP_KEYWORD);
+	let is_harmonics = is_lit && !is_lightmap && request.indirect_mode == IndirectMode::SphericalHarmonics;
+	let probe_features = ProbeFeatures { is_light_probe: is_lit && !is_lightmap && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD), is_lightmap, is_lightmap_directional: is_scene_keyword_enabled(LIGHTMAP_DIRECTION_KEYWORD), is_lightmap_bicubic: is_scene_keyword_enabled(LIGHTMAP_BICUBIC_KEYWORD) };
+	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe || probe_features.is_lightmap);
 	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name));
 	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| is_keyword_defined(name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
 	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
@@ -493,7 +504,7 @@ thread_local! {
 		material_keyword_list: &LIT_MATERIAL_KEYWORD_LIST,
 		scene_keyword_list: &LIT_SCENE_KEYWORD_LIST,
 		sampler_list: &LIT_SAMPLER_LIST,
-		indirect_mode_list: &[IndirectMode::Hemisphere, IndirectMode::SphericalHarmonics, IndirectMode::LightProbe],
+		indirect_mode_list: &[IndirectMode::Hemisphere, IndirectMode::SphericalHarmonics, IndirectMode::LightProbe, IndirectMode::Lightmap, IndirectMode::DirectionalLightmap],
 		compose_sources: Some(compose_lit_mesh_shader_sources),
 		..ShaderDescription::default()
 	}));

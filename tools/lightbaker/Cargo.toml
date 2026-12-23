@@ -1,0 +1,26 @@
+[package]
+name = "vanilla-engine-lightbaker"
+version = "0.4.3"
+description = "vanilla-engine 과 vanilla.js 가 같이 쓰는 라이트맵과 라이트 프로브 굽는 도구. 구울 장면 자료(LightBakeScene 의 JSON)를 읽어 CPU 경로 추적으로 굽고, 두 엔진의 LightmapBake 가 읽는 폴더를 쓴다"
+edition = "2021"
+# 저작권자. (LICENSE 의 Copyright 줄과 같다)
+authors = ["vanillapunch"]
+license = "MIT"
+publish = false
+include = ["/src/**/*", "/LICENSE"]
+
+[[bin]]
+name = "lightbaker"
+path = "src/main.rs"
+
+[lib]
+name = "lightbaker"
+path = "src/lib.rs"
+
+[dependencies]
+# 그림 풀기(GLB 의 그림, .hdr)와 구면 조화 함수의 셈. (엔진과 같은 셈을 쓴다, 엔진 라이브러리는 이 도구를 모른다)
+vanilla-engine = { path = "../.." }
+# 장면 자료와 glTF 의 JSON. (엔진과 같은 판)
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# RGBM 과 방향 그림 쓰기. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+png = "0.18"

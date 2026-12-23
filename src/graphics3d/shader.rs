@@ -88,7 +88,7 @@ impl ShaderPass {
 
 //==============================================================================
 /// 간접광 길. (원본 IndirectMode, 장면 키워드 자리, 유니티의 바탕빛, 라이트 프로브, 라이트맵 키워드)
-/// - 이 판은 Hemisphere 만 있다. 셰이더가 갖추지 않은 길을 고르면 Hemisphere 로 내린다. (Shader::read_indirect_mode)
+/// - 툰은 Hemisphere 만, 메시 꼴 Lit 은 모두 갖췄다. (툰의 다른 바탕빛은 ToonLightResponse 에서 고른다) 셰이더가 갖추지 않은 길을 고르면 Hemisphere 로 내린다. (Shader::read_indirect_mode)
 ///
 /// # 예제
 /// 갖추지 않은 길은 반구로 내림
@@ -854,18 +854,20 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("parallax"), 8388608);
 		assert_eq!(toon_shader.read_material_keyword_bit("emissionAnimation"), 16777216);
 		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216);
-		// 툰 빛 갈래 18 개는 비트 0 ~ 17. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse");
+		// 툰 빛 갈래 20 개는 비트 0 ~ 19. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
 		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
 		assert_eq!(toon_shader.read_scene_keyword_bit("backlight"), 32768);
 		assert_eq!(toon_shader.read_scene_keyword_bit("environmentDiffuse"), 65536);
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightProbeDiffuse"), 131072);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 262143);
+		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDiffuse"), 262144);
+		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDirection"), 524288);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 1048575);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
-		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 15);
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 17);
 		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);

@@ -531,7 +531,7 @@ fn main() {
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
 	check(&mut check_count, mesh_program_count == 30, format!("셰이더를 든 재질의 메시 꼴 프로그램 30 개 ({})", mesh_program_count));
-	check(&mut check_count, worst_mesh_samplers == 13, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 13 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, {})", worst_mesh_samplers));
+	check(&mut check_count, worst_mesh_samplers == 15, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 15 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	let mut worst_vertex_samplers = 0;
 	let mut morph_program_count = 0;

@@ -743,7 +743,7 @@ impl<'a> DrawQueue3D<'a> {
 				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
 				let light_feature_mask = match feature_mask {
 					Some(feature_mask) => {
-						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set), renderer.is_shadow_enabled())
+						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set, light_set.get_light_environment().read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none())), renderer.is_shadow_enabled())
 					}
 					None => {
 						0

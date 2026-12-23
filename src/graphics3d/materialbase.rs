@@ -12,6 +12,7 @@
 //! - 값을 바꾸는 함수는 &self 로 받고(Cell, RefCell), 값이 실제로 바뀔 때만 바뀜 차례 번호(get_version)를 하나 올린다.
 //==============================================================================
 use crate::core::graphic::GlTexture;
+use crate::graphics3d::lightbakescene::LightBakeMaterial;
 use crate::graphics3d::shader::Shader;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
 use std::borrow::Cow;
@@ -54,7 +55,7 @@ pub enum CullMode {
 
 //==============================================================================
 /// 간접광(바탕빛)을 받는 길. (Auto 는 렌더러가 정함, Hemisphere 는 하늘과 땅 반구, Environment 는 환경맵, Probe 는 라이트 프로브, Lightmap 은 구운 라이트맵)
-/// Auto 는 장면 빛에 라이트 프로브가 있으면 그것을, 없으면 환경맵을, 그것도 없으면 반구를 받는다. Environment 는 라이트 프로브를 건너뛴다. (격자가 닿지 않는 먼 배경, 유니티 Light Probes Off)
+/// Auto 는 그리기가 라이트맵 자리(꼴의 lightmap_index)를 가졌으면 라이트맵을, 아니면 장면 빛의 라이트 프로브를, 없으면 환경맵을, 그것도 없으면 반구를 받는다. Lightmap 도 같고, Probe 는 라이트맵을 건너뛴다. Environment 는 라이트 프로브를 건너뛴다. (격자가 닿지 않는 먼 배경, 유니티 Light Probes Off)
 /// - 유니티 MeshRenderer 의 Receive Global Illumination(Light Probes, Lightmaps) 자리다. 반구 밖의 길은 렌더러가 그 길을 갖춘 판부터 읽는다.
 ///
 /// # 예제
@@ -218,6 +219,17 @@ pub trait MeshMaterial {
 	//==============================================================================
 	fn write_mesh_material_block(&self, values: &mut [f32]) {
 		let _ = values;
+	}
+
+	//==============================================================================
+	/// 굽는 도구가 쓸 재질 값 읽기. (원본 readLightBakeMaterial, LightBakeScene 이 부른다, 처음은 바탕색 흰색을 그대로 튕기는 면이다)
+	/// - 게임이 넓힌 재질은 이 함수를 덮어써 조각이 바꾸는 색과 빛남을 굽기에도 전한다. (유니티 셰이더의 Meta 패스 자리)
+	///
+	/// # 돌려줌
+	/// 굽는 값.
+	//==============================================================================
+	fn read_light_bake_material(&self) -> LightBakeMaterial {
+		LightBakeMaterial::default()
 	}
 }
 

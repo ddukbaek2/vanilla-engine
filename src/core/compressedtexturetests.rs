@@ -34,6 +34,9 @@ const FORMAT_TABLE: [(CompressedTextureFormat, &str, [u32; 6]); 17] = [
 	(CompressedTextureFormat::Astc8x8, "astc8x8", [171, 172, 162, 8, 8, 16]),
 ];
 
+/// 누르지 않은 꼴. (굽는 도구가 내는 HDR 라이트맵, 같은 칸)
+const UNCOMPRESSED_FORMAT_VALUES: [u32; 6] = [97, 0, 1, 1, 1, 8];
+
 /// 파일의 고르는 값. (fields 로 머리의 32 비트 칸을 바꾼다, 틀린 파일을 지을 때)
 #[derive(Default, Clone)]
 pub(crate) struct FileOptions<'a> {
@@ -49,7 +52,7 @@ pub(crate) struct FileOptions<'a> {
 /// 꼴의 표 값.
 //==============================================================================
 fn read_format_values(format: CompressedTextureFormat) -> [u32; 6] {
-	FORMAT_TABLE.iter().find(|entry| entry.0 == format).unwrap().2
+	FORMAT_TABLE.iter().find(|entry| entry.0 == format).map_or(UNCOMPRESSED_FORMAT_VALUES, |entry| entry.2)
 }
 
 //==============================================================================
@@ -215,6 +218,12 @@ fn compressed_texture_reads_ktx2() {
 		let expected_byte_count: u32 = (0..3).map(|level| (width >> level).div_ceil(format_values[3]) * (height >> level).div_ceil(format_values[4]) * format_values[5]).sum();
 		assert_eq!((format_texture.get_format(), format_texture.get_byte_count(), format_texture.is_color_data()), (format, expected_byte_count as usize, false), "{}", name);
 	}
+
+	// 누르지 않은 반 정밀도 실수. (BC 의 4 배수 규칙이 없고, 블록이 화소 하나다)
+	let half_bytes: Vec<u8> = (0..24u16).flat_map(|index| (0x3C00 + index).to_le_bytes()).collect();
+	let float_texture = CompressedTexture::create_from_bytes(&build_ktx2(CompressedTextureFormat::Rgba16Float, 3, 2, std::slice::from_ref(&half_bytes), &FileOptions::default())).unwrap();
+	assert!(float_texture.is_uncompressed() && !texture.is_uncompressed() && float_texture.get_width() == 3 && float_texture.get_byte_count() == 48 && !float_texture.is_color_data(), "반 정밀도 실수 꼴");
+	assert_eq!((float_texture.get_format(), float_texture.get_level_bytes(0)), (CompressedTextureFormat::Rgba16Float, Some(half_bytes.as_slice())));
 
 	// zlib.
 	let mut zlib_bytes = build_ktx2(format, 16, 8, &level_bytes_list, &FileOptions { is_zlib: true, ..FileOptions::default() });
