@@ -17,6 +17,8 @@ use std::process::{Command, ExitCode};
 
 /// 게임 폴더에 쓰는 설정 파일의 이름. (GDK 가 정한 이름)
 const CONFIGURATION_FILE_NAME: &str = "MicrosoftGame.config";
+/// 낼 폴더에 쓰는 배치 파일의 이름. (어느 파일을 어느 덩이에 넣는지, makepkg genmap 이 짓는다)
+const LAYOUT_FILE_NAME: &str = "layout.xml";
 /// 게이밍 런타임의 DLL.
 const RUNTIME_LIBRARY_NAMES: [&[&str]; 1] = [&["xgameruntime.thunks.dll"]];
 /// 엑스박스 서비스의 DLL. (줄마다 새 이름부터, 앞 판 GDK 의 이름)
@@ -263,18 +265,22 @@ fn find_gdk_file<'a>(file_path_list: &'a [PathBuf], file_name_list: &[&str]) -> 
 }
 
 //==============================================================================
-/// makepkg 에 줄 인자.
+/// makepkg 를 부를 인자. (차례대로 두 번: 배치 파일 짓기, 묶기)
+/// - 배치 파일 없이 묶는 길도 문서에 있지만, 2026 년 10 월 GDK 의 makepkg 는 MSIXVC 에서 /f 를 꼭 달라고 한다.
 //==============================================================================
-fn create_pack_arguments(arguments: &PackageArguments) -> Vec<String> {
+fn create_packager_calls(arguments: &PackageArguments) -> [Vec<String>; 2] {
+	let layout_path = arguments.output_path.join(LAYOUT_FILE_NAME).display().to_string();
+	let content_path = arguments.content_path.display().to_string();
+	let layout_argument_list = vec![String::from("genmap"), String::from("/f"), layout_path.clone(), String::from("/d"), content_path.clone()];
 	let mut pack_argument_list = vec![String::from("pack")];
 	if arguments.is_msixvc2 {
 		pack_argument_list.push(String::from("/msixvc2"));
 	}
-	pack_argument_list.extend([String::from("/d"), arguments.content_path.display().to_string(), String::from("/pc"), String::from("/pd"), arguments.output_path.display().to_string()]);
+	pack_argument_list.extend([String::from("/f"), layout_path, String::from("/d"), content_path, String::from("/pc"), String::from("/pd"), arguments.output_path.display().to_string()]);
 	if let Some(key_path) = &arguments.key_path {
 		pack_argument_list.extend([String::from("/lk"), key_path.display().to_string()]);
 	}
-	pack_argument_list
+	[layout_argument_list, pack_argument_list]
 }
 
 //==============================================================================
@@ -315,16 +321,21 @@ fn run(argument_list: &[String]) -> Result<(), String> {
 	println!("씀: {}", configuration_path.display());
 
 	// 묶기.
-	let pack_argument_list = create_pack_arguments(&arguments);
+	let packager_calls = create_packager_calls(&arguments);
 	if !cfg!(target_os = "windows") {
-		println!("makepkg 는 윈도우에서만 돈다. 윈도우에서 돌릴 명령: makepkg {}", pack_argument_list.join(" "));
+		println!("makepkg 는 윈도우에서만 돈다. 윈도우에서 차례로 돌릴 명령:");
+		for argument_list in &packager_calls {
+			println!("makepkg {}", argument_list.join(" "));
+		}
 		return Ok(());
 	}
 	let packager_path = find_gdk_file(&gdk_file_list, &["makepkg.exe"]).ok_or_else(|| String::from("GDK 폴더에서 makepkg.exe 를 못 찾았다"))?;
 	std::fs::create_dir_all(&arguments.output_path).map_err(|error| format!("{}: {}", arguments.output_path.display(), error))?;
-	let status = Command::new(packager_path).args(&pack_argument_list).status().map_err(|error| format!("{}: {}", packager_path.display(), error))?;
-	if !status.success() {
-		return Err(format!("makepkg 가 실패했다 ({})", status));
+	for argument_list in &packager_calls {
+		let status = Command::new(packager_path).args(argument_list).status().map_err(|error| format!("{}: {}", packager_path.display(), error))?;
+		if !status.success() {
+			return Err(format!("makepkg {} 가 실패했다 ({})", argument_list[0], status));
+		}
 	}
 	println!("묶음: {}", arguments.output_path.display());
 	Ok(())
@@ -400,7 +411,10 @@ mod tests {
 		let argument_list: Vec<String> = ["gdk.json", "--content", "game", "--gdk", "a", "--gdk", "b", "--out", "out", "--msixvc2", "--key", "key.lekb"].iter().map(|argument| argument.to_string()).collect();
 		let arguments = parse_arguments(&argument_list).unwrap();
 		assert_eq!(arguments.gdk_path_list.len(), 2);
-		assert_eq!(create_pack_arguments(&arguments), ["pack", "/msixvc2", "/d", "game", "/pc", "/pd", "out", "/lk", "key.lekb"]);
+		let layout_path = Path::new("out").join("layout.xml").display().to_string();
+		let [layout_argument_list, pack_argument_list] = create_packager_calls(&arguments);
+		assert_eq!(layout_argument_list, ["genmap", "/f", layout_path.as_str(), "/d", "game"]);
+		assert_eq!(pack_argument_list, ["pack", "/msixvc2", "/f", layout_path.as_str(), "/d", "game", "/pc", "/pd", "out", "/lk", "key.lekb"]);
 		assert!(parse_arguments(&argument_list[..3]).is_err());
 		assert!(parse_arguments(&[String::from("--other")]).is_err());
 	}
