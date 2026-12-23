@@ -531,12 +531,12 @@ struct AnimatorFlow {
 /// ```rust
 /// use std::rc::Rc;
 /// use vanilla::experimental::animation3d::{AnimationClip3D, AnimationState3D, AnimationTransition3D, Animator3D, AnimatorLayer3D, PoseMask3D, Skeleton3D, SkeletonJoint3D};
-/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationPath};
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath};
 /// use vanilla::{AnimationConditionMode, Quaternion, Vector3};
 ///
 /// let create_joint = |name: &str, parent_index: Option<usize>| SkeletonJoint3D { name: name.to_string(), parent_index, translation: Vector3::create(0.0, 1.0, 0.0), rotation: Quaternion::identity(), scale: Vector3::one() };
 /// let skeleton = Rc::new(Skeleton3D::new(vec![create_joint("hips", None), create_joint("spine", Some(0)), create_joint("leg", Some(0))], Vec::new()));
-/// let channel = AnimationChannel { node_index: 1, path: AnimationPath::Translation, times: vec![0.0, 0.5], values: vec![0.0, 1.0, 0.0, 0.0, 1.0, 1.0], cursor: 0 };
+/// let channel = AnimationChannel { node_index: 1, path: AnimationPath::Translation, times: vec![0.0, 0.5], values: vec![0.0, 1.0, 0.0, 0.0, 1.0, 1.0], interpolation: AnimationInterpolation::Linear, cursor: 0 };
 /// let mut throw_clip = AnimationClip3D::new(skeleton.clone(), "throw", 0.5, vec![channel]);
 /// throw_clip.set_loop(false);
 ///
@@ -1213,12 +1213,12 @@ impl AnimatorLayer3D {
 /// ```rust
 /// use std::rc::Rc;
 /// use vanilla::experimental::animation3d::{AnimationClip3D, AnimationState3D, Animator3D, Skeleton3D, SkeletonJoint3D};
-/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationPath};
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath};
 /// use vanilla::{Quaternion, Vector3};
 ///
 /// let root = SkeletonJoint3D { name: String::from("root"), parent_index: None, translation: Vector3::zero(), rotation: Quaternion::identity(), scale: Vector3::one() };
 /// let skeleton = Rc::new(Skeleton3D::new(vec![root], Vec::new()));
-/// let channel = AnimationChannel { node_index: 0, path: AnimationPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.5], cursor: 0 };
+/// let channel = AnimationChannel { node_index: 0, path: AnimationPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.5], interpolation: AnimationInterpolation::Linear, cursor: 0 };
 /// let walk_clip = AnimationClip3D::new(skeleton.clone(), "walk", 1.0, vec![channel]);
 /// let mut animator = Animator3D::new(skeleton);
 /// animator.get_layer_mut(0).expect("base").add_state(AnimationState3D::new("walk", Some(walk_clip.into())));

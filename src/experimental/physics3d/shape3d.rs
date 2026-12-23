@@ -163,6 +163,8 @@ pub struct ShapeDefinition3D {
 	pub friction: f64,
 	/// 반발 계수. (기본 0, 두 모양의 값은 큰 쪽을 쓴다)
 	pub restitution: f64,
+	/// 구름 저항. (보통 0 ~ 1, 기본 0 이면 구르는 공과 캡슐이 평지에서 멈추지 않는다. 두 모양의 값은 큰 쪽을 쓰고, 버티는 돌림힘의 한도는 이 값 x 두 모양의 반지름 가운데 큰 것 x 누르는 힘이다. 반지름은 공과 캡슐만 있다)
+	pub rolling_resistance: f64,
 	/// 충돌 거르기.
 	pub filter: CollisionFilter3D,
 	/// 센서인지. (부딪히지 않고 겹침 사건만 낸다, 기본 false)
@@ -188,7 +190,7 @@ impl Default for ShapeDefinition3D {
 
 impl ShapeDefinition3D {
 	//==============================================================================
-	/// 생성. (밀도 1, 마찰 0.6, 반발 0)
+	/// 생성. (밀도 1, 마찰 0.6, 반발 0, 구름 저항 0)
 	///
 	/// # 돌려줌
 	/// 새 정의.
@@ -198,6 +200,7 @@ impl ShapeDefinition3D {
 			density: 1.0,
 			friction: 0.6,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
 			filter: CollisionFilter3D::new(),
 			is_sensor: false,
 			enable_sensor_events: true,
@@ -250,6 +253,7 @@ pub struct Shape3D {
 	pub(crate) density: f64,
 	pub(crate) friction: f64,
 	pub(crate) restitution: f64,
+	pub(crate) rolling_resistance: f64,
 	pub(crate) category_bits: u32,
 	pub(crate) mask_bits: u32,
 	pub(crate) group_index: i32,
@@ -286,6 +290,7 @@ impl Shape3D {
 			density: 1.0,
 			friction: 0.6,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
 			category_bits: 1,
 			mask_bits: u32::MAX,
 			group_index: 0,
@@ -399,6 +404,48 @@ impl Shape3D {
 	//==============================================================================
 	pub fn get_restitution(&self) -> f64 {
 		self.restitution
+	}
+
+	//==============================================================================
+	/// 구름 저항 설정. (다음 걸음부터)
+	///
+	/// # 인자
+	/// - `rolling_resistance`: 구름 저항. (0 이상, 보통 0 ~ 1, 공과 캡슐이 닿은 짝에만 걸린다)
+	///
+	/// # 예제
+	/// 평지에서 멈추는 공
+	/// ```rust
+	/// use vanilla::{Quaternion, Vector3};
+	/// use vanilla::experimental::physics3d::{BodyDefinition3D, BodyType3D, Box3D, PhysicsWorld3D, ShapeDefinition3D, Sphere3D, WorldDefinition3D};
+	///
+	/// let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	/// let ground_id = world.create_body(&BodyDefinition3D::new());
+	/// world.create_shape(ground_id, &ShapeDefinition3D::new(), Box3D::make_offset_box(20.0, 0.5, 20.0, Vector3::create(0.0, -0.5, 0.0), Quaternion::identity()));
+	/// let mut body_definition = BodyDefinition3D::new();
+	/// body_definition.body_type = BodyType3D::Dynamic;
+	/// body_definition.position = Vector3::create(0.0, 0.5, 0.0);
+	/// body_definition.linear_velocity = Vector3::create(2.0, 0.0, 0.0);
+	/// let ball_id = world.create_body(&body_definition);
+	/// let shape_id = world.create_shape(ball_id, &ShapeDefinition3D::new(), Sphere3D::create(Vector3::zero(), 0.5)).expect("shape");
+	/// world.get_shape_mut(shape_id).expect("shape").set_rolling_resistance(0.1);
+	/// for _ in 0..300 {
+	/// 	world.step(1.0 / 60.0, 4);
+	/// }
+	/// assert!(world.get_body(ball_id).expect("body").get_linear_velocity().length() < 0.001);
+	/// ```
+	//==============================================================================
+	pub fn set_rolling_resistance(&mut self, rolling_resistance: f64) {
+		self.rolling_resistance = js_max(0.0, rolling_resistance);
+	}
+
+	//==============================================================================
+	/// 구름 저항 반환.
+	///
+	/// # 돌려줌
+	/// 구름 저항.
+	//==============================================================================
+	pub fn get_rolling_resistance(&self) -> f64 {
+		self.rolling_resistance
 	}
 
 	//==============================================================================

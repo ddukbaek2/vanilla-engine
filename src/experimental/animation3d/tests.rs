@@ -8,7 +8,7 @@ use super::*;
 use crate::animation::animator::AnimationConditionMode;
 use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
-use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationPath, SkinnedModel};
+use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath, SkinnedModel};
 use std::f64::consts::PI;
 use std::rc::Rc;
 
@@ -62,7 +62,7 @@ fn create_body_skeleton() -> Rc<Skeleton3D> {
 /// 채널 하나.
 //==============================================================================
 fn create_channel(node_index: usize, path: AnimationPath, times: &[f64], values: &[f64]) -> AnimationChannel {
-	AnimationChannel { node_index, path, times: times.to_vec(), values: values.to_vec(), cursor: 0 }
+	AnimationChannel { node_index, path, times: times.to_vec(), values: values.to_vec(), interpolation: AnimationInterpolation::Linear, cursor: 0 }
 }
 
 //==============================================================================
@@ -1536,7 +1536,106 @@ fn run_comparison_scene() -> String {
 			}
 		}
 	}
+	dump_interpolations(&mut dump_text);
 	dump_text
+}
+
+//==============================================================================
+/// 세 보간의 값을 줄로 적기. (모델의 재생, 정규화 시간으로 푼 클립, 첫 키와의 차이를 담은 더하기 클립)
+//==============================================================================
+fn dump_interpolations(dump_text: &mut String) {
+	let (mut skinned_model, skeleton) = load_interpolation_model();
+	let mut pose = Pose3D::new(skeleton.clone());
+	let write_values = |values: &[f64]| values.iter().map(|value| to_bits(*value)).collect::<Vec<String>>().join(" ");
+	for animation_name in ["Linear", "Step", "Cubic"] {
+		let mut clip = AnimationClip3D::create_from_model(skeleton.clone(), &skinned_model, animation_name).expect("clip");
+		clip.set_loop(false);
+		let additive_clip = clip.get_additive_clip();
+		skinned_model.play_animation(animation_name, 0.0);
+		for step_index in 0..=32 {
+			skinned_model.update(if step_index == 0 { 0.0 } else { 0.0625 });
+			let node = &skinned_model.get_node_list()[1];
+			let rotation = node.current_rotation;
+			let mut node_values = node.current_translation.to_vec();
+			node_values.extend_from_slice(&[rotation.x, rotation.y, rotation.z, rotation.w]);
+			node_values.extend_from_slice(&node.current_scale);
+			if animation_name != "Linear" {
+				// 모델의 LINEAR 회전은 Quaternion::slerp 라 끝자리를 견주지 않는다. (그 함수는 운영체제의 삼각 함수를 쓴다)
+				dump_text.push_str(&format!("model {} {} {}\n", animation_name, step_index, write_values(&node_values)));
+			}
+			clip.sample(step_index as f64 / 32.0, &mut pose);
+			dump_text.push_str(&format!("clip {} {} {} {}\n", animation_name, step_index, write_values(&pose.get_values()[10..20]), write_values(pose.get_morph_weights())));
+			additive_clip.sample(step_index as f64 / 32.0, &mut pose);
+			dump_text.push_str(&format!("additive {} {} {} {}\n", animation_name, step_index, write_values(&pose.get_values()[10..20]), write_values(pose.get_morph_weights())));
+		}
+	}
+}
+
+//==============================================================================
+/// 세 보간을 담은 GLB 의 모델과 뼈대. (GL 없이, 뼈대에는 Face 의 모프 자리 둘)
+//==============================================================================
+fn load_interpolation_model() -> (SkinnedModel, Rc<Skeleton3D>) {
+	let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&crate::graphics3d::cubicspline::testscene::create_interpolation_glb()).expect("glb");
+	let mut skinned_model = SkinnedModel::create_without_shader_program();
+	skinned_model.interpret_content(&json, &binary_buffer).expect("content");
+	let joint_list = skinned_model.get_node_list().iter().enumerate().map(|(node_index, node)| SkeletonJoint3D {
+		name: node.name.clone(),
+		parent_index: if node_index == 0 { None } else { Some(0) },
+		translation: Vector3::create(node.base_translation[0], node.base_translation[1], node.base_translation[2]),
+		rotation: node.base_rotation,
+		scale: Vector3::create(node.base_scale[0], node.base_scale[1], node.base_scale[2]),
+	}).collect();
+	let skeleton = Rc::new(Skeleton3D::new(joint_list, vec![SkeletonMorph3D { joint_index: 2, weights: vec![0.25, 0.5] }]));
+	(skinned_model, skeleton)
+}
+
+//==============================================================================
+/// 클립의 세 보간과, 더하기 클립을 기준 자세에 다시 얹으면 원래 자세. (원본 tests/graphics3d/animationinterpolation.test.mjs)
+//==============================================================================
+#[test]
+fn clip_interpolation_modes() {
+	use crate::graphics3d::cubicspline::testscene::{assert_values_near, calculate_expected, create_interpolation_curves, SAMPLE_TIME_LIST};
+	let (skinned_model, skeleton) = load_interpolation_model();
+	let mut pose = Pose3D::new(skeleton.clone());
+	let mut expected_pose = Pose3D::new(skeleton.clone());
+	let mut additive_pose = Pose3D::new(skeleton.clone());
+	for (animation_name, interpolation) in [("Linear", "LINEAR"), ("Step", "STEP"), ("Cubic", "CUBICSPLINE")] {
+		let clip = AnimationClip3D::create_from_model(skeleton.clone(), &skinned_model, animation_name).expect("clip");
+		if interpolation != "LINEAR" {
+			for time in SAMPLE_TIME_LIST {
+				clip.sample(time / 2.0, &mut pose);
+				for curve in create_interpolation_curves() {
+					let actual_list = match curve.path {
+						"translation" => {
+							pose.get_values()[10..13].to_vec()
+						}
+						"rotation" => {
+							pose.get_values()[13..17].to_vec()
+						}
+						"scale" => {
+							pose.get_values()[17..20].to_vec()
+						}
+						_ => {
+							pose.get_morph_weights().to_vec()
+						}
+					};
+					assert_values_near(&actual_list, &calculate_expected(&curve, interpolation, time), 1e-6, &format!("클립 {} {} {}", interpolation, curve.path, time));
+				}
+			}
+		}
+		let additive_clip = clip.create_additive(&clip, 0.5);
+		for time in SAMPLE_TIME_LIST {
+			clip.sample(time / 2.0, &mut expected_pose);
+			additive_clip.sample(time / 2.0, &mut additive_pose);
+			clip.sample(0.25, &mut pose);
+			pose.add_additive(&additive_pose, 1.0, None);
+			assert_values_near(pose.get_morph_weights(), expected_pose.get_morph_weights(), 1e-6, "더하기 가중치");
+			assert_values_near(&pose.get_values()[10..13], &expected_pose.get_values()[10..13], 1e-6, "더하기 이동");
+			assert_values_near(&pose.get_values()[17..20], &expected_pose.get_values()[17..20], 1e-6, "더하기 크기");
+			let dot: f64 = (13..17).map(|index| pose.get_values()[index] * expected_pose.get_values()[index]).sum();
+			assert_values_near(&[dot.abs()], &[1.0], 1e-6, "더하기 돌림");
+		}
+	}
 }
 
 //==============================================================================

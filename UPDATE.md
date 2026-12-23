@@ -35,6 +35,7 @@
 - 배경 하늘: LightEnvironment::set_sky_visible(true) 면 환경맵을 배경으로 그린다. 흐림은 set_sky_blur(0 ~ 1). DrawQueue3D 는 불투명한 것 다음, 비치는 것 앞에 저절로 그리고, 바로 그릴 때는 ToonRenderer::draw_sky 를 부른다.
 - 절차 하늘 ProceduralSky: 그림 파일 없이 해 방향과 색 몇으로 짓는 하늘이다. 장면 빛의 해를 따라 해 원반이 놓이고, 해가 낮아지면 노을로 물든다. EnvironmentMap::create_from_sky 로 배경, 바탕빛, 반사에 같이 쓴다. 지은 뒤에는 EnvironmentMap::get_sky_mut 으로 고친다.
 - 품질 항목 둘: EnvironmentReflection(낮음은 끔)은 환경 반사를 읽을지, EnvironmentReflectionResolution(64, 128, 256, 256)은 반사 큐브 한 변이다. 끄면 반사 방향의 바탕빛으로 대신한다. QualityItem 과 QualityValue 를 빠짐없이 가르는 코드는 갈래 둘을 더한다.
+- 구름 저항(초안, vanilla::experimental, 2D 와 3D 물리, 원본과 같음): ShapeDefinition3D, ShapeDefinition2D, ChainDefinition2D 의 rolling_resistance(기본 0)와 Shape3D, Shape2D 의 set_rolling_resistance, get_rolling_resistance. 기본에서는 전과 비트까지 같아 평지에서 구르는 공과 캡슐이 멈추지 않고, 값을 주면 저항 x 반지름 x 누르는 힘만큼의 돌림힘으로 버텨 느려지다 멈춰 잠든다(균질한 공은 1 초에 저항 x 중력 / 1.4 씩). 두 모양의 값은 큰 쪽을 쓰고, 비탈에서는 기울기(tan)보다 큰 값이면 공이 선다. 3D 는 공과 캡슐, 2D 는 원과 캡슐과 모서리가 둥근 다각형에 걸린다.
 
 ## 고친 것
 
@@ -45,12 +46,16 @@
 - 예제 uishowcase 의 엔진 판 글자(왼쪽 레일의 'vanilla.js, 0.4.0', 설정 화면 정보의 '0.4.0')가 자산에 박혀 판이 올라도 0.4.0 으로 남던 것을, 실행할 때 엔진의 판 이름(get_version_string)으로 채우게 고쳤다.
 - 웹에서 전체 화면으로 바뀌는 도중에 set_window_mode 로 창을 부르면(빠르게 두 번 누른 것 같은) 무시되고 전체 화면으로 남던 것을 고쳤다. 바뀐 뒤에 마지막으로 부른 창 방식으로 맞춘다.
 - RenderTarget 을 짓거나 크기를 바꾸면 그리던 프레임버퍼 대신 화면이 묶여, 투명도 층(set_opacity_layer, Graphic::begin_opacity_layer) 안에서 크기를 바꾼 프레임에 층이 화면으로 새던 것을 고쳤다. 들어올 때 묶여 있던 프레임버퍼로 돌린다. 렌더 스케일을 쓰는 ToonView3D 가 투명도 층 안에서 처음 그려지는 프레임도 이것으로 맞다. (원본과 같음)
+- glTF 애니메이션의 보간 종류 STEP 과 CUBICSPLINE 을 모두 LINEAR 로 재생하던 것을 고쳤다(원본과 같음). STEP 은 다음 키까지 앞 키의 값을 지키고, CUBICSPLINE 은 키마다의 접선으로 잇고 회전은 셈한 뒤 정규화한다(glTF 2.0 명세 부록 C). 이동, 회전, 크기, 모프 가중치에 모두 걸린다. CUBICSPLINE 은 출력이 키마다 셋이라 값 자체를 잘못 읽고 있었다. AnimationChannel 에 interpolation(AnimationInterpolation: Linear, Step, CubicSpline)을 더했고, 툰의 GLB 읽기(write_skin_pose, read_animation_swing, ToonAnimationChannel 의 is_cubic_spline)와 초안 AnimationClip3D 도 같게 걸린다. LINEAR 클립의 결과는 비트까지 전과 같다.
+- 모프 가중치 채널이 든 GLB 의 뼈대를 write_skin_pose 로 읽을 때 타깃 수가 셋보다 적으면 멈추던(패닉) 것을 고쳤다.
+- 이어진 전각 부호("）。", "」「", "、（" 같은)를 크롬처럼 반 칸 줄인다(데스크탑). 원본은 브라우저가 줄이는데(CSS text-spacing-trim) 러스트는 줄이지 않아 부호 뒤가 글자 크기의 반만큼 넓었고, 같은 글의 너비와 줄바꿈이 웹과 달랐다. 글꼴에 halt 나 chws 기능이 있을 때만 줄이고, 점과 쌍점과 따옴표는 글리프가 놓인 자리로 갈래를 정해 글꼴마다의 차이(번체 글꼴의 가운데 점, 일본어 글꼴의 좁은 따옴표)도 크롬과 같다. 부호가 이어지지 않는 글의 배치는 전과 같다.
 
 ## 옮기는 법
 
 - PBR 재질의 이름이 Material 에서 LitMaterial 로 바뀌었다. 0.4.4 에서 Material 은 LitMaterial 과 같은 타입이라 옛 코드가 그대로 돈다(Material::new(셰이더 프로그램), create_from_description, set_texture, create_instance, vanilla::graphics3d::material 모듈 길). 다음 판부터 Material 은 모든 재질의 바탕(지금의 MaterialBase) 이름이 되니, PBR 재질을 짓는 코드는 LitMaterial 로 바꿔 둔다. (원본과 같음)
 - ToonDrawOptions 에 칸 mesh_material 이 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default() 를 붙인다.
 - vanilla::experimental::savegame(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)은 0.4.3 한 판 동안 둔 다시 내보내기를 뺐다. vanilla::SaveGameManager 처럼 엔진 뿌리에서 바로 쓴다.
+- AnimationChannel 에 칸 interpolation, ToonAnimationChannel 에 칸 is_cubic_spline 이 늘었다. 이 구조체를 직접 짓는 코드는 interpolation: AnimationInterpolation::Linear, is_cubic_spline: false 를 더하면 전과 같다.
 
 # 0.4.3 (2026-12-23)
 

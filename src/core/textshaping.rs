@@ -35,6 +35,7 @@
 //!   맥 시스템 UI 글꼴(SFNS, opsz 17 ~ 96, 처음 28)이 16px 에서 opsz 17 과 trak -40 단위로 크롬과 같아진다. (색 이모지는 CoreText 의 전진폭 그대로 둔다)
 //! - 낱말마다 모양 짓기: 크롬 캔버스(platform/fonts/plain_text_node.cc 의 SegmentWord)는 글을 낱말로 나눠 따로 모양 짓는다. 빈칸을 낀 커닝과 합자가 없다.
 //!   빈칸(U+0020), 탭, ZWSP 는 하나씩, 한중일 글자와 이모지는 글자마다 따로다. (find_chrome_word_end) 캔버스의 탭, 줄바꿈, 폼 피드, 캐리지 리턴은 빈칸으로 바꾼다.
+//! - 이어진 전각 부호("）。", "」「" 같은)는 크롬처럼 글꼴의 halt, chws 기능으로 반 칸 줄인다. (hankerning.rs, CSS text-spacing-trim 의 normal)
 //! - 맥: 글리프를 원본 크롬 맥처럼 CoreText 로 그린다. (platform/desktop/coretextglyph.rs) 색이 아닌 글리프는 크롬 Canvas2D 와 같은 설정의 A8 마스크(글꼴 부드럽게,
 //!   CoreGraphics 감마 풀기, 글자 색 밝기의 감마 전보정, 1/4 픽셀 서브픽셀 자리)이고, 파일에서 읽은 색 이모지 글꼴(sbix)은 CoreText 색 그림이다. (rasterize_glyph_at)
 //!   색 이모지의 전진폭은 CoreText 가 작은 크기에서 키워 그리는 비를 곱하고 정수 픽셀로 반올림한다. (16px 에서 20, 13px 에서 16, 크롬 measureText 와 같다)
@@ -59,6 +60,7 @@
 //==============================================================================
 // 옮긴 원문: 크로미엄 third_party/blink/renderer/platform/text/character_property_data.h 의 표, 스키아 src/core/SkTextFormatParams.h 의 가짜 굵게 표, src/ports/SkScalerContext_win_dw.cpp 의 DirectWrite 렌더링 고르기, src/ports/SkTypeface_fontations.cpp 와 src/ports/fontations/src/hinting.rs 의 힌팅 고르기에서 옮김, BSD-3-Clause, THIRD_PARTY_LICENSES.md
 use crate::core::colorglyph;
+use crate::core::hankerning;
 use std::rc::Rc;
 use unicode_bidi::{BidiInfo, Level};
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
@@ -405,6 +407,8 @@ pub struct LoadedFont {
 	is_optical_sizing_auto: bool,
 	/// trak 표의 가로 자간. (크기 목록과 자간 값(track) → 크기마다의 값(글꼴 단위), 표가 없으면 None)
 	horizontal_track_table: Option<(Vec<f32>, Vec<(f32, Vec<i16>)>)>,
+	/// 전각 부호의 갈래 기억. (이어진 전각 부호 줄이기, 크기마다)
+	punctuation_cache: hankerning::PunctuationFontDataCache,
 }
 
 impl LoadedFont {
@@ -469,6 +473,7 @@ impl LoadedFont {
 			optical_size_range,
 			is_optical_sizing_auto: true,
 			horizontal_track_table,
+			punctuation_cache: hankerning::PunctuationFontDataCache::default(),
 		})
 	}
 
@@ -620,6 +625,26 @@ impl LoadedFont {
 			shaping_face.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"), optical_size);
 		}
 		shaping_face
+	}
+
+	//==============================================================================
+	/// 전각 부호의 갈래 기억 반환.
+	//==============================================================================
+	pub(crate) fn get_punctuation_cache(&self) -> &hankerning::PunctuationFontDataCache {
+		&self.punctuation_cache
+	}
+
+	//==============================================================================
+	/// 글자 크기로 모양 짓기. (글리프 묶음과 자리 배율, 자리에 배율을 곱하면 픽셀)
+	/// - 크롬 HarfBuzzFace::GetScaledFont 처럼 자리 배율을 글자 크기의 16.16 고정 소수로 건다. (SkiaScalarToHarfBuzzPosition)
+	///   글꼴 단위 값은 HarfBuzz 의 em_scale 로, 가변 글꼴의 GPOS 델타는 em_scalef 로 이 배율에서 반올림된다.
+	//==============================================================================
+	pub(crate) fn shape_at_size(&self, unicode_buffer: rustybuzz::UnicodeBuffer, feature_list: &[rustybuzz::Feature], pixel_size: f32) -> (rustybuzz::GlyphBuffer, f32) {
+		let mut sized_shaping_face = self.create_sized_shaping_face(pixel_size);
+		let harfbuzz_scale = (pixel_size * HARFBUZZ_POSITION_ONE) as i32;
+		sized_shaping_face.set_scale(harfbuzz_scale, harfbuzz_scale);
+		let glyph_buffer = rustybuzz::shape(&sized_shaping_face, feature_list, unicode_buffer);
+		(glyph_buffer, self.read_advance_scale(pixel_size) / HARFBUZZ_POSITION_ONE)
 	}
 
 	//==============================================================================
@@ -1906,6 +1931,7 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 		}
 	}).collect();
 	let is_latin1 = shaping_text.chars().all(|character| (character as u32) <= 0xFF);
+	let is_punctuated = !is_latin1 && hankerning::may_apply(&shaping_text);
 	let bidi_info = BidiInfo::new(text, Some(paragraph_level));
 	let mut pen_x: f32 = 0.0;
 	for paragraph in &bidi_info.paragraphs {
@@ -1923,6 +1949,25 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 					break;
 				}
 				word_start = word_end;
+			}
+			// 이어진 전각 부호가 든 낱말에서 반으로 줄일 글자(바이트 자리와 수)와 낱말의 문자. (낱말의 시작과 끝, 문자)
+			let mut trimmed_list: Vec<(usize, usize)> = Vec::new();
+			let mut word_script_list: Vec<(usize, usize, rustybuzz::Script)> = Vec::new();
+			if is_punctuated {
+				for (word_index, word_start) in word_start_list.iter().copied().enumerate() {
+					let word_end = word_start_list.get(word_index + 1).copied().unwrap_or(run.end);
+					let word = &shaping_text[word_start..word_end];
+					if !hankerning::may_apply(word) {
+						continue;
+					}
+					if let Some(word_script) = hankerning::resolve_word_script(word) {
+						word_script_list.push((word_start, word_end, word_script));
+					}
+					let character_face_list: Vec<usize> = word.char_indices().map(|(byte_index, _)| find_face_at(word_start + byte_index)).collect();
+					if character_face_list.len() > 1 {
+						trimmed_list.extend(hankerning::find_trimmed_characters(face_list, word, &character_face_list, pixel_size).into_iter().map(|(byte_index, byte_count)| (word_start + byte_index, byte_count)));
+					}
+				}
 			}
 			// 얼굴이 같은 글자 묶음끼리, 낱말마다 조각으로 나눈다. (논리 차례)
 			let mut piece_list: Vec<(usize, usize, usize)> = Vec::new();
@@ -1992,14 +2037,20 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 				if is_latin1 {
 					unicode_buffer.set_script(rustybuzz::script::LATIN);
 				}
+				if let Some((_, _, word_script)) = word_script_list.iter().find(|(word_start, word_end, _)| (*word_start..*word_end).contains(&piece_start)) {
+					unicode_buffer.set_script(*word_script);
+				}
 				unicode_buffer.guess_segment_properties();
-				// 크롬 HarfBuzzFace::GetScaledFont 처럼 자리 배율을 글자 크기의 16.16 고정 소수로 건다. (SkiaScalarToHarfBuzzPosition)
-				// 글꼴 단위 값은 HarfBuzz 의 em_scale 로, 가변 글꼴의 GPOS 델타는 em_scalef 로 이 배율에서 반올림된다.
-				let mut sized_shaping_face = face.font.create_sized_shaping_face(pixel_size);
+				// 이어진 전각의 자리(chws)는 늘 켜고, 줄일 글자에는 반각 자리(halt)를 건다. (한중일 부호가 없는 글에는 아무것도 걸지 않는다)
+				let mut feature_list: Vec<rustybuzz::Feature> = Vec::new();
+				if is_punctuated {
+					feature_list.push(rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"chws"), 1, ..));
+					feature_list.extend(trimmed_list.iter().filter(|(byte_index, _)| (piece_start..piece_end).contains(byte_index)).map(|(byte_index, byte_count)| {
+						rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"halt"), 1, byte_index - piece_start..byte_index - piece_start + byte_count)
+					}));
+				}
 				let harfbuzz_scale = (pixel_size * HARFBUZZ_POSITION_ONE) as i32;
-				sized_shaping_face.set_scale(harfbuzz_scale, harfbuzz_scale);
-				let glyph_buffer = rustybuzz::shape(&sized_shaping_face, &[], unicode_buffer);
-				let scale = face.font.read_advance_scale(pixel_size) / HARFBUZZ_POSITION_ONE;
+				let (glyph_buffer, scale) = face.font.shape_at_size(unicode_buffer, &feature_list, pixel_size);
 				let is_integer_advance = face.font.is_integer_advance();
 				let is_bitmap_only_font = face.font.is_bitmap_only_font();
 				// trak 자간. (글자 묶음의 첫 글리프에 더한다, HarfBuzz 의 foreach_grapheme 자리를 묶음 번호(cluster)가 바뀌는 글리프로 본다. HarfBuzz 처럼 em_scalef_x 로 배율에서 반올림한다)

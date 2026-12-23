@@ -8,7 +8,8 @@ use super::pose3d::Pose3D;
 use super::posemath3d::{multiply_conjugate_quaternion, normalize_quaternion, read_quaternion, slerp_quaternion, write_values};
 use super::skeleton3d::{Skeleton3D, POSE3D_JOINT_VALUE_COUNT};
 use crate::experimental::jsmath::{js_max, js_min};
-use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationPath, SkinnedModel};
+use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
+use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath, SkinnedModel};
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -30,8 +31,10 @@ struct AnimationTrack {
 	component_count: usize,
 	/// 모프 자리 번호. (모프가 아니면 0)
 	slot_index: usize,
-	/// 키 값.
+	/// 키 값. (CubicSpline 이면 키마다 들어오는 접선, 값, 나가는 접선)
 	values: Vec<f64>,
+	/// 키 사이의 보간.
+	interpolation: AnimationInterpolation,
 }
 
 //==============================================================================
@@ -108,7 +111,7 @@ impl AnimationClipEvent3D {
 //==============================================================================
 /// 3D 애니메이션 클립.
 /// - 시각은 정규화 시간(1 이 한 바퀴)으로 준다. 되풀이하면(기본) 소수부만 쓰고, 아니면 0 ~ 1 로 자른다.
-/// - 키 사이는 SkinnedModel 의 재생과 같다. (이동과 크기는 선형, 회전은 구면 선형) 트랙이 없는 관절은 뼈대의 처음 자세다.
+/// - 키 사이는 SkinnedModel 의 재생과 같다. (Linear 는 이동과 크기가 선형이고 회전이 구면 선형, Step 은 앞 키의 값, CubicSpline 은 접선을 쓰는 에르미트이고 회전은 셈한 뒤 정규화) 트랙이 없는 관절은 뼈대의 처음 자세다.
 /// - 발을 맞추는 시작 어긋남(set_cycle_offset): 왼발로 시작하는 클립과 오른발로 시작하는 클립을 섞을 때 한쪽을 반 바퀴 민다.
 ///
 /// # 예제
@@ -116,12 +119,12 @@ impl AnimationClipEvent3D {
 /// ```rust
 /// use std::rc::Rc;
 /// use vanilla::experimental::animation3d::{AnimationClip3D, Pose3D, Skeleton3D, SkeletonJoint3D};
-/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationPath};
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath};
 /// use vanilla::{Quaternion, Vector3};
 ///
 /// let root = SkeletonJoint3D { name: String::from("root"), parent_index: None, translation: Vector3::zero(), rotation: Quaternion::identity(), scale: Vector3::one() };
 /// let skeleton = Rc::new(Skeleton3D::new(vec![root], Vec::new()));
-/// let channel = AnimationChannel { node_index: 0, path: AnimationPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 2.0, 0.0, 0.0], cursor: 0 };
+/// let channel = AnimationChannel { node_index: 0, path: AnimationPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 2.0, 0.0, 0.0], interpolation: AnimationInterpolation::Linear, cursor: 0 };
 /// let mut slide_clip = AnimationClip3D::new(skeleton.clone(), "slide", 1.0, vec![channel]);
 /// let mut pose = Pose3D::new(skeleton);
 /// slide_clip.sample(1.25, &mut pose);
@@ -191,7 +194,13 @@ impl AnimationClip3D {
 					}
 				}
 			};
-			if component_count == 0 || channel.values.len() < channel.times.len() * component_count {
+			let group_count = if channel.interpolation == AnimationInterpolation::CubicSpline {
+				CUBIC_SPLINE_GROUP_COUNT
+			}
+			else {
+				1
+			};
+			if component_count == 0 || channel.values.len() < channel.times.len() * component_count * group_count {
 				continue;
 			}
 			let time_table_index = match time_table_list.iter().position(|time_table| *time_table == channel.times) {
@@ -203,7 +212,7 @@ impl AnimationClip3D {
 					time_table_list.len() - 1
 				}
 			};
-			let track = AnimationTrack { joint_index: channel.node_index, path: channel.path, time_table_index, component_count, slot_index, values: channel.values };
+			let track = AnimationTrack { joint_index: channel.node_index, path: channel.path, time_table_index, component_count, slot_index, values: channel.values, interpolation: channel.interpolation };
 			match unsorted_track_list.iter_mut().find(|other| other.joint_index == track.joint_index && other.path == track.path) {
 				Some(same_track) => {
 					*same_track = track;
@@ -427,11 +436,11 @@ impl AnimationClip3D {
 			}
 			if track.path == AnimationPath::Weights {
 				let morph_offset = self.skeleton.get_morph_slots()[track.slot_index].offset;
-				write_track(track, key_position, pose.get_morph_weights_mut(), morph_offset);
+				write_track(track, &self.time_table_list[time_table_index], time, key_position, pose.get_morph_weights_mut(), morph_offset);
 				pose.set_morph_driven(track.slot_index, true);
 			}
 			else {
-				write_track(track, key_position, pose.get_values_mut(), track.joint_index * POSE3D_JOINT_VALUE_COUNT + get_joint_offset(track.path));
+				write_track(track, &self.time_table_list[time_table_index], time, key_position, pose.get_values_mut(), track.joint_index * POSE3D_JOINT_VALUE_COUNT + get_joint_offset(track.path));
 			}
 		}
 	}
@@ -454,7 +463,8 @@ impl AnimationClip3D {
 		for lookup_offset in 0..TRACK_LOOKUP_COUNT {
 			if let Some(track_index) = self.track_lookup[joint_index * TRACK_LOOKUP_COUNT + lookup_offset] {
 				let track = &self.track_list[track_index];
-				write_track(track, find_key_position(&self.time_table_list[track.time_table_index], time), &mut values, get_joint_offset(track.path));
+				let times = &self.time_table_list[track.time_table_index];
+				write_track(track, times, time, find_key_position(times, time), &mut values, get_joint_offset(track.path));
 			}
 		}
 		values
@@ -488,10 +498,19 @@ impl AnimationClip3D {
 				let joint_offset = get_joint_offset(track.path);
 				joint_values[joint_offset..joint_offset + track.component_count].to_vec()
 			};
-			for key_values in values.chunks_exact_mut(track.component_count) {
+			let is_cubic_spline = track.interpolation == AnimationInterpolation::CubicSpline;
+			for (group_index, key_values) in values.chunks_exact_mut(track.component_count).enumerate() {
+				// CubicSpline 의 접선은 값의 기울기다. (기준을 빼는 이동과 가중치는 그대로, 곱으로 바뀌는 돌림과 크기는 값과 같이 바뀐다)
+				let is_tangent = is_cubic_spline && group_index % CUBIC_SPLINE_GROUP_COUNT != 1;
 				if track.path == AnimationPath::Rotation {
-					let rotation = normalize_quaternion(multiply_conjugate_quaternion(read_quaternion(&reference_values, 0), read_quaternion(key_values, 0)));
+					let mut rotation = multiply_conjugate_quaternion(read_quaternion(&reference_values, 0), read_quaternion(key_values, 0));
+					if !is_cubic_spline {
+						rotation = normalize_quaternion(rotation);
+					}
 					write_values(key_values, 0, &rotation);
+					continue;
+				}
+				if is_tangent && track.path != AnimationPath::Scale {
 					continue;
 				}
 				for (key_value, reference_value) in key_values.iter_mut().zip(reference_values.iter()) {
@@ -502,11 +521,11 @@ impl AnimationClip3D {
 						*key_value /= *reference_value;
 					}
 					else {
-						*key_value = 1.0;
+						*key_value = if is_tangent { 0.0 } else { 1.0 };
 					}
 				}
 			}
-			channel_list.push(AnimationChannel { node_index: track.joint_index, path: track.path, times: self.time_table_list[track.time_table_index].clone(), values, cursor: 0 });
+			channel_list.push(AnimationChannel { node_index: track.joint_index, path: track.path, times: self.time_table_list[track.time_table_index].clone(), values, interpolation: track.interpolation, cursor: 0 });
 		}
 		let mut additive_clip = AnimationClip3D::new(self.skeleton.clone(), &self.name, self.duration, channel_list);
 		additive_clip.is_additive = true;
@@ -525,7 +544,8 @@ impl AnimationClip3D {
 		let mut morph_weights = self.skeleton.get_bind_morph_weights()[morph_slot.offset..morph_slot.offset + morph_slot.count].to_vec();
 		for track in self.track_list.iter() {
 			if track.path == AnimationPath::Weights && track.slot_index == slot_index {
-				write_track(track, find_key_position(&self.time_table_list[track.time_table_index], time), &mut morph_weights, 0);
+				let times = &self.time_table_list[track.time_table_index];
+				write_track(track, times, time, find_key_position(times, time), &mut morph_weights, 0);
 			}
 		}
 		morph_weights
@@ -611,7 +631,30 @@ fn find_key_position(times: &[f64], time: f64) -> KeyPosition {
 //==============================================================================
 /// 트랙 하나를 두 키 사이에서 풀어 적기.
 //==============================================================================
-fn write_track(track: &AnimationTrack, key_position: KeyPosition, out: &mut [f64], out_offset: usize) {
+fn write_track(track: &AnimationTrack, times: &[f64], time: f64, key_position: KeyPosition, out: &mut [f64], out_offset: usize) {
+	let mut key_position = key_position;
+	match track.interpolation {
+		AnimationInterpolation::Linear => {}
+		AnimationInterpolation::Step => {
+			// 다음 키의 시각부터는 다음 키, 그 앞은 앞 키의 값 그대로.
+			if time >= times[key_position.next_key_index] {
+				key_position.key_index = key_position.next_key_index;
+			}
+			key_position.next_key_index = key_position.key_index;
+			key_position.ratio = 0.0;
+		}
+		AnimationInterpolation::CubicSpline => {
+			let span_duration = times[key_position.next_key_index] - times[key_position.key_index];
+			for component_index in 0..track.component_count {
+				out[out_offset + component_index] = sample_cubic_spline(&track.values, key_position.key_index, key_position.next_key_index, track.component_count, component_index, span_duration, key_position.ratio);
+			}
+			if track.path == AnimationPath::Rotation {
+				let rotation = normalize_quaternion(read_quaternion(out, out_offset));
+				write_values(out, out_offset, &rotation);
+			}
+			return;
+		}
+	}
 	let key_offset = key_position.key_index * track.component_count;
 	let next_key_offset = key_position.next_key_index * track.component_count;
 	if track.path == AnimationPath::Rotation {

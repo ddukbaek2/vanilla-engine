@@ -29,6 +29,7 @@ use serde_json::Value;
 use crate::base::matrix4::Matrix4;
 use crate::base::quaternion::Quaternion;
 use crate::base::trigonometry::hypot_list;
+use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays};
 
@@ -217,7 +218,7 @@ pub enum ToonChannelPath {
 /// use vanilla::{write_skin_pose, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonSkeleton, ToonSkeletonNode};
 ///
 /// let node = ToonSkeletonNode { name: String::from("body"), parent_index: None, translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
-/// let hop = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 0.5], values: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0], is_step: true };
+/// let hop = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 0.5], values: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0], is_step: true, is_cubic_spline: false };
 /// let animation = ToonAnimation { duration: 1.0, channels: vec![hop], extras: serde_json::Value::Null };
 /// let skeleton = ToonSkeleton { joints: vec![0], inverse_bind_matrices: Vec::new(), nodes: vec![node], animations: HashMap::from([(String::from("Hop"), animation)]) };
 /// let mut joint_matrices = [0.0; 16];
@@ -239,6 +240,8 @@ pub struct ToonAnimationChannel {
 	pub values: Vec<f64>,
 	/// interpolation 이 STEP 인지. (사이를 섞지 않고 앞 키)
 	pub is_step: bool,
+	/// interpolation 이 CUBICSPLINE 인지. (values 가 열쇠마다 들어오는 접선, 값, 나가는 접선이라 세 배)
+	pub is_cubic_spline: bool,
 }
 
 //==============================================================================
@@ -251,7 +254,7 @@ pub struct ToonAnimationChannel {
 /// use vanilla::{write_skin_pose, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonSkeleton, ToonSkeletonNode};
 ///
 /// let node = ToonSkeletonNode { name: String::from("body"), parent_index: None, translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
-/// let rise = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 2.0], values: vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0], is_step: false };
+/// let rise = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 2.0], values: vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0], is_step: false, is_cubic_spline: false };
 /// let animation = ToonAnimation { duration: 2.0, channels: vec![rise], extras: serde_json::json!({ "loop": "once" }) };
 /// let skeleton = ToonSkeleton { joints: vec![0], inverse_bind_matrices: Vec::new(), nodes: vec![node], animations: HashMap::from([(String::from("Rise"), animation)]) };
 /// let mut joint_matrices = [0.0; 16];
@@ -280,7 +283,7 @@ pub struct ToonAnimation {
 ///
 /// let root = ToonSkeletonNode { name: String::from("root"), parent_index: None, translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
 /// let arm = ToonSkeletonNode { name: String::from("arm"), parent_index: Some(0), translation: [1.0, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
-/// let lift = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 0.0, 2.0, 0.0], is_step: false };
+/// let lift = ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 0.0, 2.0, 0.0], is_step: false, is_cubic_spline: false };
 /// let animation = ToonAnimation { duration: 1.0, channels: vec![lift], extras: serde_json::Value::Null };
 /// let skeleton = ToonSkeleton { joints: vec![0, 1], inverse_bind_matrices: Vec::new(), nodes: vec![root, arm], animations: HashMap::from([(String::from("Lift"), animation)]) };
 /// let mut joint_matrices = vec![0.0f32; skeleton.joints.len() * 16];
@@ -397,7 +400,7 @@ pub struct ToonNodeInfo {
 /// use vanilla::{write_skin_pose, ToonPoseBlend};
 ///
 /// # let node = ToonSkeletonNode { name: String::from("body"), parent_index: None, translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
-/// # let create_hold = |height: f64| ToonAnimation { duration: 1.0, channels: vec![ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0], values: vec![0.0, height, 0.0], is_step: false }], extras: serde_json::Value::Null };
+/// # let create_hold = |height: f64| ToonAnimation { duration: 1.0, channels: vec![ToonAnimationChannel { node_index: 0, path: ToonChannelPath::Translation, times: vec![0.0], values: vec![0.0, height, 0.0], is_step: false, is_cubic_spline: false }], extras: serde_json::Value::Null };
 /// # let skeleton = ToonSkeleton { joints: vec![0], inverse_bind_matrices: Vec::new(), nodes: vec![node], animations: HashMap::from([(String::from("Survey"), create_hold(0.0)), (String::from("Run"), create_hold(2.0))]) };
 /// let blend_duration = 0.2;
 /// let time_since_change = 0.05;
@@ -1611,6 +1614,7 @@ fn read_skeleton(chunks: &GlbChunks) -> Result<Option<ToonSkeleton>, String> {
 				times,
 				values,
 				is_step: sampler["interpolation"].as_str() == Some("STEP"),
+				is_cubic_spline: sampler["interpolation"].as_str() == Some("CUBICSPLINE"),
 			});
 		}
 		let extras = if animation["extras"].is_object() { animation["extras"].clone() } else { Value::Object(serde_json::Map::new()) };
@@ -1910,21 +1914,24 @@ pub fn read_glb_node_infos(bytes: &[u8]) -> Result<HashMap<String, ToonNodeInfo>
 }
 
 //==============================================================================
-/// 움직임의 한 갈래를 그 시각에서 읽기. (LINEAR 는 사이를 섞고 돌림은 사원수를 가까운 쪽으로 섞어 원본처럼 Math.hypot 길이로 정규화, STEP 은 앞 키)
+/// 움직임의 한 갈래를 그 시각에서 읽기. (LINEAR 는 사이를 섞고 돌림은 사원수를 가까운 쪽으로 섞어 원본처럼 Math.hypot 길이로 정규화, STEP 은 앞 키, CUBICSPLINE 은 접선을 쓰는 에르미트)
 //==============================================================================
 fn sample_channel(channel: &ToonAnimationChannel, time: f64) -> Vec<f64> {
 	let times = &channel.times;
 	let component_count = if channel.path == ToonChannelPath::Rotation { 4 } else { 3 };
 	let values = &channel.values;
-	if times.is_empty() || values.len() < component_count {
+	// CUBICSPLINE 은 열쇠마다 들어오는 접선, 값, 나가는 접선이다. (값은 둘째 묶음)
+	let key_stride = if channel.is_cubic_spline { component_count * CUBIC_SPLINE_GROUP_COUNT } else { component_count };
+	let value_offset = if channel.is_cubic_spline { component_count } else { 0 };
+	if times.is_empty() || values.len() < key_stride {
 		return Vec::new();
 	}
 	if time <= times[0] || times.len() == 1 {
-		return values[0..component_count].to_vec();
+		return values[value_offset..value_offset + component_count].to_vec();
 	}
 	let last_index = times.len() - 1;
 	if time >= times[last_index] {
-		return values[last_index * component_count..last_index * component_count + component_count].to_vec();
+		return values[last_index * key_stride + value_offset..last_index * key_stride + value_offset + component_count].to_vec();
 	}
 	let mut key_index = 0;
 	while key_index < last_index - 1 && times[key_index + 1] <= time {
@@ -1936,6 +1943,16 @@ fn sample_channel(channel: &ToonAnimationChannel, time: f64) -> Vec<f64> {
 		return values[start_offset..end_offset].to_vec();
 	}
 	let ratio = (time - times[key_index]) / (times[key_index + 1] - times[key_index]);
+	if channel.is_cubic_spline {
+		let mut result: Vec<f64> = (0..component_count).map(|component_index| sample_cubic_spline(values, key_index, key_index + 1, component_count, component_index, times[key_index + 1] - times[key_index], ratio)).collect();
+		let length = if component_count == 4 { hypot_list(&result) } else { 0.0 };
+		if length > 0.0 {
+			for value in result.iter_mut() {
+				*value /= length;
+			}
+		}
+		return result;
+	}
 	let mut sign = 1.0;
 	if component_count == 4 {
 		let dot: f64 = (0..4).map(|component_index| values[start_offset + component_index] * values[end_offset + component_index]).sum();
@@ -1991,7 +2008,8 @@ fn read_animation_locals(skeleton: &ToonSkeleton, animation_name: &str, time: f6
 	}
 	for channel in animation.channels.iter() {
 		let local = match locals.get_mut(channel.node_index) {
-			Some(local) if local.matrix.is_none() => {
+			// 모프 가중치 같은 그 밖의 갈래는 열쇠마다의 값 수가 달라 읽지 않는다.
+			Some(local) if local.matrix.is_none() && channel.path != ToonChannelPath::Other => {
 				local
 			}
 			_ => {
@@ -2059,8 +2077,8 @@ pub fn read_animation_swing(skeleton: &ToonSkeleton, animation_name: &str, node_
 		if channel.node_index != node_index || channel.path != ToonChannelPath::Rotation {
 			continue;
 		}
-		for rotation in channel.values.chunks(4) {
-			if rotation.len() < 4 {
+		for (group_index, rotation) in channel.values.chunks(4).enumerate() {
+			if rotation.len() < 4 || (channel.is_cubic_spline && group_index % CUBIC_SPLINE_GROUP_COUNT != 1) {
 				continue;
 			}
 			let dot: f64 = (0..4).map(|component_index| rotation[component_index] * node.rotation[component_index]).sum();
@@ -2304,6 +2322,37 @@ mod pose_adjust_tests {
 	}
 
 	//==============================================================================
+	/// STEP 과 CUBICSPLINE 갈래의 뼈 행렬, 벗어난 각은 접선을 돌림으로 보지 않는다. (원본 tests/graphics3d/animationinterpolation.test.mjs)
+	//==============================================================================
+	#[test]
+	fn cubic_spline_channels() {
+		use crate::graphics3d::cubicspline::testscene::{assert_values_near, calculate_expected, create_interpolation_curves, create_interpolation_glb, SAMPLE_TIME_LIST};
+		let skeleton = read_glb_arrays(&create_interpolation_glb(), None, None).expect("glb").skeleton.expect("skeleton");
+		let [translation_curve, rotation_curve, scale_curve, _] = create_interpolation_curves();
+		for (animation_name, interpolation) in [("Step", "STEP"), ("Cubic", "CUBICSPLINE")] {
+			for time in SAMPLE_TIME_LIST {
+				let joint_matrices: Vec<f64> = write_pose(&skeleton, animation_name, time, None).iter().map(|value| *value as f64).collect();
+				let translation = calculate_expected(&translation_curve, interpolation, time);
+				let rotation = calculate_expected(&rotation_curve, interpolation, time);
+				let scale = calculate_expected(&scale_curve, interpolation, time);
+				let (x, y, z, w) = (rotation[0], rotation[1], rotation[2], rotation[3]);
+				let expected_matrix = [
+					(1.0 - 2.0 * (y * y + z * z)) * scale[0], 2.0 * (x * y + w * z) * scale[0], 2.0 * (x * z - w * y) * scale[0], 0.0,
+					2.0 * (x * y - w * z) * scale[1], (1.0 - 2.0 * (x * x + z * z)) * scale[1], 2.0 * (y * z + w * x) * scale[1], 0.0,
+					2.0 * (x * z + w * y) * scale[2], 2.0 * (y * z - w * x) * scale[2], (1.0 - 2.0 * (x * x + y * y)) * scale[2], 0.0,
+					translation[0], translation[1], translation[2], 1.0,
+				];
+				assert_values_near(&joint_matrices[16..32], &expected_matrix, 1.0e-5, &format!("{} {}", interpolation, time));
+			}
+		}
+		// 타깃이 둘뿐인 모프 가중치 갈래가 있어도 읽는다. (자세에 쓰지 않는 갈래)
+		assert!(write_pose(&skeleton, "Linear", 1.5, None).iter().all(|value| value.is_finite()));
+		let linear_swing = read_animation_swing(&skeleton, "Linear", 1);
+		assert!(linear_swing > 0.0);
+		assert_values_near(&[read_animation_swing(&skeleton, "Cubic", 1)], &[linear_swing], 1.0e-9, "벗어난 각");
+	}
+
+	//==============================================================================
 	/// 비트까지 같은지. (원본 Object.is 와 같게 비트로 본다)
 	//==============================================================================
 	fn is_same_bits(left: &[f32], right: &[f32]) -> bool {
@@ -2335,7 +2384,7 @@ mod pose_adjust_tests {
 		let root = ToonSkeletonNode { name: String::from("root"), parent_index: None, translation: [0.0, 1.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: None };
 		let arm = ToonSkeletonNode { name: String::from("arm"), parent_index: Some(0), translation: [1.0, 0.0, 0.0], rotation: [0.0, 0.0, 0.2, 0.98], scale: [1.0; 3], matrix: None };
 		let fixed = ToonSkeletonNode { name: String::from("fixed"), parent_index: Some(1), translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], matrix: Some([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0]) };
-		let wave = ToonAnimationChannel { node_index: 1, path: ToonChannelPath::Rotation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.7071, 0.7071], is_step: false };
+		let wave = ToonAnimationChannel { node_index: 1, path: ToonChannelPath::Rotation, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.7071, 0.7071], is_step: false, is_cubic_spline: false };
 		let animation = ToonAnimation { duration: 1.0, channels: vec![wave], extras: Value::Null };
 		ToonSkeleton { joints: vec![0, 1, 2], inverse_bind_matrices: Vec::new(), nodes: vec![root, arm, fixed], animations: HashMap::from([(String::from("Wave"), animation)]) }
 	}

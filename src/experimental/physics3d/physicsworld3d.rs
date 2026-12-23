@@ -870,6 +870,7 @@ impl PhysicsWorld3D {
 		data.density = js_max(0.0, shape_definition.density);
 		data.friction = js_max(0.0, shape_definition.friction);
 		data.restitution = js_max(0.0, shape_definition.restitution);
+		data.rolling_resistance = js_max(0.0, shape_definition.rolling_resistance);
 		data.category_bits = shape_definition.filter.category_bits;
 		data.mask_bits = shape_definition.filter.mask_bits;
 		data.group_index = shape_definition.filter.group_index;
@@ -1992,6 +1993,7 @@ impl PhysicsWorld3D {
 			let shape_b = self.shape_list[contact.shape_index_b].as_ref().expect("모양");
 			let friction = (shape_a.friction * shape_b.friction).sqrt();
 			let restitution = js_max(shape_a.restitution, shape_b.restitution);
+			let rolling_resistance = calculate_rolling_resistance(shape_a, shape_b);
 			let softness = if body_a.inverse_mass == 0.0 || body_b.inverse_mass == 0.0 {
 				&self.context.static_softness
 			}
@@ -2007,7 +2009,7 @@ impl PhysicsWorld3D {
 				self.constraint_bodies[constraint * 2] = offset_a;
 				self.constraint_bodies[constraint * 2 + 1] = offset_b;
 				self.constraint_point_counts[constraint] = manifold.point_count;
-				prepare_manifold(&mut self.constraints, constraint * MANIFOLD_STRIDE, manifold, friction, restitution, softness, body_a, body_b, &self.solver_bodies, offset_a, offset_b);
+				prepare_manifold(&mut self.constraints, constraint * MANIFOLD_STRIDE, manifold, friction, restitution, rolling_resistance, softness, body_a, body_b, &self.solver_bodies, offset_a, offset_b);
 			}
 		}
 	}
@@ -2864,6 +2866,18 @@ fn place_swept_body(data: &mut Body3D, sweep: &BodySweep3D, fraction: f64) {
 }
 
 //==============================================================================
+/// 두 모양의 구름 저항 길이. (두 계수 가운데 큰 것 x 두 반지름 가운데 큰 것. 반지름은 공과 캡슐만 있고, 이 길이에 누르는 힘을 곱한 것이 버티는 돌림힘의 한도다)
+//==============================================================================
+fn calculate_rolling_resistance(shape_a: &Shape3D, shape_b: &Shape3D) -> f64 {
+	let rolling_resistance = js_max(shape_a.rolling_resistance, shape_b.rolling_resistance);
+	if !(rolling_resistance > 0.0) {
+		return 0.0;
+	}
+	let read_radius = |shape: &Shape3D| if matches!(shape.shape_type, ShapeType3D::Sphere | ShapeType3D::Capsule) { shape.world_shape.radius } else { 0.0 };
+	rolling_resistance * js_max(read_radius(shape_a), read_radius(shape_b))
+}
+
+//==============================================================================
 /// 닿음에 매니폴드 하나 더하고 고른 접점을 적기.
 //==============================================================================
 fn append_manifold(contact: &mut Contact3D, body_b: &Body3D, normal_x: f64, normal_y: f64, normal_z: f64, points: &[f64], base: usize, selected: &[usize], count: usize) {
@@ -2880,6 +2894,7 @@ fn append_manifold(contact: &mut Contact3D, body_b: &Body3D, normal_x: f64, norm
 	manifold.friction_y = 0.0;
 	manifold.friction_z = 0.0;
 	manifold.twist_impulse = 0.0;
+	manifold.rolling_impulse = [0.0; 3];
 	for index in 0..count {
 		let source = base + selected[index] * CONTACT_POINT_STRIDE;
 		manifold.points[index * 3] = points[source];
@@ -2959,6 +2974,7 @@ fn match_manifold(manifold: &mut Manifold3D, old_manifolds: &[Manifold3D], old_m
 	manifold.friction_y = old.friction_y;
 	manifold.friction_z = old.friction_z;
 	manifold.twist_impulse = old.twist_impulse;
+	manifold.rolling_impulse = old.rolling_impulse;
 	let mut used_bits = 0u32;
 	let mut unmatched_bits = 0u32;
 	for index in 0..manifold.point_count {

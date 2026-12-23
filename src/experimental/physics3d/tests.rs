@@ -421,7 +421,73 @@ fn run_comparison_scene() -> String {
 	line_list.push(format!("lines {} {} {} {}", debug_line_list.len(), to_bits(sum_x), to_bits(sum_y), to_bits(sum_z)));
 	let tree = world.get_broad_phase_tree();
 	line_list.push(format!("tree {} {} {}", tree.get_proxy_count(), tree.get_height(), to_bits(tree.get_area_ratio())));
+	run_rolling_scene(&mut line_list);
 	line_list.join("\n") + "\n"
+}
+
+//==============================================================================
+/// 구름 저항 장면. (저항이 다른 공과 캡슐이 평지와 비탈과 물결치는 메시를 구르고, 하나는 회전축을 잠근다)
+//==============================================================================
+fn run_rolling_scene(line_list: &mut Vec<String>) {
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let ground_id = world.create_body(&BodyDefinition3D::new());
+	world.create_shape(ground_id, &ShapeDefinition3D::new(), Box3D::make_offset_box(12.0, 0.5, 12.0, vector(0.0, -0.5, 0.0), Quaternion::identity()));
+	let mut ramp_definition = BodyDefinition3D::new();
+	ramp_definition.position = vector(16.0, 1.0, 0.0);
+	ramp_definition.rotation = PhysicsMath3D::compute_rotation(vector(0.0, 0.0, 1.0), 0.2);
+	let ramp_id = world.create_body(&ramp_definition);
+	let mut ramp_shape_definition = ShapeDefinition3D::new();
+	ramp_shape_definition.rolling_resistance = 0.05;
+	world.create_shape(ramp_id, &ramp_shape_definition, Box3D::make_box(5.0, 0.5, 12.0));
+	let mut positions = Vec::new();
+	let mut indices = Vec::new();
+	for row in 0..=12u32 {
+		for column in 0..=12u32 {
+			positions.extend_from_slice(&[column as f64 - 24.0, 0.25 * ((row * 5 + column * 3) % 4) as f64 / 4.0, row as f64 * 2.0 - 12.0]);
+			if row < 12 && column < 12 {
+				let first = row * 13 + column;
+				indices.extend_from_slice(&[first, first + 13, first + 14, first, first + 14, first + 1]);
+			}
+		}
+	}
+	world.create_shape(ground_id, &ShapeDefinition3D::new(), TriangleMesh3D::create(&positions, &indices, false).expect("메시"));
+	let mut body_id_list = Vec::new();
+	for index in 0..24usize {
+		let mut shape_definition = ShapeDefinition3D::new();
+		shape_definition.rolling_resistance = [0.0, 0.02, 0.08, 0.3][index % 4];
+		let radius = 0.25 + 0.05 * (index % 3) as f64;
+		let geometry: ShapeGeometry3D = if index % 5 == 2 {
+			Capsule3D::create(vector(0.0, 0.0, -0.3), vector(0.0, 0.1, 0.3), radius).into()
+		}
+		else {
+			Sphere3D::create(Vector3::zero(), radius).into()
+		};
+		let mut body_definition = BodyDefinition3D::new();
+		body_definition.body_type = BodyType3D::Dynamic;
+		body_definition.position = vector([-18.0, -2.0, 15.0][index % 3] + 0.3 * (index % 7) as f64, [1.0, radius, 2.4][index % 3], index as f64 - 11.5);
+		body_definition.linear_velocity = vector(1.5 - 0.2 * (index % 6) as f64, 0.0, 0.3 * (index % 4) as f64);
+		body_definition.angular_velocity = vector(0.5 * (index % 3) as f64, 2.0 - 0.4 * (index % 5) as f64, -3.0);
+		if index % 8 == 5 {
+			body_definition.motion_locks = MotionLock3D::ROTATION_X | MotionLock3D::ROTATION_Y;
+		}
+		let body_id = world.create_body(&body_definition);
+		world.create_shape(body_id, &shape_definition, geometry);
+		body_id_list.push(body_id);
+	}
+	for step_index in 0..300 {
+		world.step(1.0 / 60.0, 4);
+		if step_index == 150 {
+			let shape_id = world[body_id_list[1]].get_shape_ids()[0];
+			world.get_shape_mut(shape_id).expect("모양").set_rolling_resistance(0.5);
+		}
+		if step_index % 100 != 99 {
+			continue;
+		}
+		for &body_id in &body_id_list {
+			let body = &world[body_id];
+			line_list.push(format!("roll {} {} {} {} {} {}", step_index, body_id.get_index(), vector_bits(body.get_position()), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity()), if body.is_awake() { 1 } else { 0 }));
+		}
+	}
 }
 
 //==============================================================================
@@ -976,6 +1042,72 @@ fn physics3d_mesh_roll() {
 		}
 	}
 	assert!(is_out_list.iter().filter(|&&is_out| is_out).count() <= 3);
+}
+
+//==============================================================================
+/// 구름 저항: 구르는 공은 저항 x 중력 / 1.4 로 느려져 멈추고, 기본(0)은 멈추지 않는다.
+//==============================================================================
+#[test]
+fn physics3d_rolling() {
+	let speed = 2.0;
+	let radius = 0.5;
+	let resistance = 0.05;
+	let resist = |rolling_resistance: f64| {
+		let mut shape_definition = ShapeDefinition3D::new();
+		shape_definition.rolling_resistance = rolling_resistance;
+		Some(shape_definition)
+	};
+	let roll_ball = |ball_resistance: f64, ground_resistance: f64, step_count: usize| {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		create_body(&mut world, BodyType3D::Static, vector(0.0, -0.5, 0.0), Box3D::make_box(50.0, 0.5, 50.0), &Options { shape: resist(ground_resistance), ..Options::default() });
+		let options = Options { linear_velocity: vector(speed, 0.0, 0.0), angular_velocity: vector(0.0, 0.0, -speed / radius), shape: resist(ball_resistance), ..Options::default() };
+		let ball = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, radius, 0.0), Sphere3D::create(Vector3::zero(), radius), &options).0;
+		run_steps(&mut world, step_count);
+		(world[ball].get_position(), world[ball].get_linear_velocity(), world[ball].get_angular_velocity(), world[ball].is_awake())
+	};
+	let (_, free_velocity, _, is_free_awake) = roll_ball(0.0, 0.0, 600);
+	assert!(free_velocity.x > 1.98 && is_free_awake, "저항이 없으면 계속 구름 {}", free_velocity.x);
+	let deceleration = resistance * 10.0 / 1.4;
+	let (_, slow_velocity, slow_angular_velocity, _) = roll_ball(resistance, 0.0, 180);
+	check_near(&[slow_velocity.x], &[speed - deceleration * 3.0], 0.02, "느려진 속력");
+	check_near(&[slow_angular_velocity.z], &[-slow_velocity.x / radius], 0.01, "미끄러지지 않고 구름");
+	for (position, velocity, _, is_awake) in [roll_ball(resistance, 0.0, 600), roll_ball(0.0, resistance, 600)] {
+		check_near(&[position.x], &[speed * speed / (2.0 * deceleration)], 0.05, "멈춘 자리");
+		assert!(velocity.length() == 0.0 && !is_awake, "멈춰 잠듦");
+	}
+
+	// 비탈: 저항이 비탈의 기울기(tan)보다 크면 공이 서고, 작으면 굴러 내려간다.
+	let slope_angle: f64 = 0.15;
+	for (slope_resistance, is_still) in [(0.2, true), (0.1, false)] {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		create_body(&mut world, BodyType3D::Static, Vector3::zero(), Box3D::make_box(20.0, 0.5, 20.0), &Options { rotation: Some(Quaternion::create_from_euler(0.0, 0.0, slope_angle)), ..Options::default() });
+		let ball = create_body(&mut world, BodyType3D::Dynamic, vector(-slope_angle.sin(), slope_angle.cos(), 0.0), Sphere3D::create(Vector3::zero(), radius), &Options { shape: resist(slope_resistance), ..Options::default() }).0;
+		run_steps(&mut world, 180);
+		let position_x = world[ball].get_position().x;
+		assert!(if is_still { (position_x + slope_angle.sin()).abs() < 0.01 } else { position_x < -0.5 }, "비탈 {} {}", slope_resistance, position_x);
+	}
+
+	// 캡슐, 제자리 돌기, 회전축을 잠근 공도 멈춘다. 상자에는 걸리지 않는다.
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_ground(&mut world);
+	let (capsule, capsule_shape) = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 0.3, 0.0), Capsule3D::create(vector(0.0, 0.0, -0.5), vector(0.0, 0.0, 0.5), 0.3), &Options { linear_velocity: vector(1.5, 0.0, 0.0), angular_velocity: vector(0.0, 0.0, -5.0), shape: resist(0.1), ..Options::default() });
+	let spinner = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 0.5, 5.0), Sphere3D::create(Vector3::zero(), 0.5), &Options { angular_velocity: vector(0.0, 6.0, 0.0), shape: resist(0.1), ..Options::default() }).0;
+	let planar = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 0.5, -5.0), Sphere3D::create(Vector3::zero(), 0.5), &Options { linear_velocity: vector(1.5, 0.0, 0.0), angular_velocity: vector(0.0, 0.0, -3.0), motion_locks: MotionLock3D::ROTATION_X | MotionLock3D::ROTATION_Y, shape: resist(0.1), ..Options::default() }).0;
+	run_steps(&mut world, 420);
+	for (name, body_id) in [("캡슐", capsule), ("제자리 돌기", spinner), ("축 잠금", planar)] {
+		assert!(world[body_id].get_linear_velocity().length() == 0.0 && world[body_id].get_angular_velocity().length() == 0.0, "{} 멈춤", name);
+	}
+	let slide_box = |rolling_resistance: f64| {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		create_ground(&mut world);
+		let body_id = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 0.5, 0.0), Box3D::make_box(0.5, 0.5, 0.5), &Options { linear_velocity: vector(3.0, 0.0, 0.0), shape: resist(rolling_resistance), ..Options::default() }).0;
+		run_steps(&mut world, 60);
+		vector_bits(world[body_id].get_position())
+	};
+	assert_eq!(slide_box(0.0), slide_box(0.1), "상자는 그대로");
+	let shape = world.get_shape_mut(capsule_shape).expect("모양");
+	shape.set_rolling_resistance(-1.0);
+	assert_eq!(shape.get_rolling_resistance(), 0.0, "음수는 0");
 }
 
 //==============================================================================

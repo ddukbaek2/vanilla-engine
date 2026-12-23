@@ -37,6 +37,8 @@ const MANIFOLD_TANGENT_MASS: usize = 20;
 const MANIFOLD_TWIST_MASS: usize = 23;
 const MANIFOLD_TANGENT_IMPULSE: usize = 24;
 const MANIFOLD_TWIST_IMPULSE: usize = 26;
+const MANIFOLD_ROLLING_RESISTANCE: usize = 27;
+const MANIFOLD_ROLLING_IMPULSE: usize = 28;
 const MANIFOLD_POINTS: usize = 32;
 /// 접점의 칸. (팔 A 3, 팔 B 3, 팔 x 법선 A 3, B 3, 그것에 역관성을 곱한 A 3, B 3)
 const POINT_STRIDE: usize = 24;
@@ -74,6 +76,8 @@ pub(crate) struct Manifold3D {
 	pub(crate) friction_y: f64,
 	pub(crate) friction_z: f64,
 	pub(crate) twist_impulse: f64,
+	/// 구름 저항의 각 충격. (월드)
+	pub(crate) rolling_impulse: [f64; 3],
 	/// 지난 걸음에 다가오던 속력.
 	pub(crate) approach_speed: f64,
 	/// 지난 걸음의 가장 큰 법선 충격.
@@ -441,9 +445,9 @@ fn rotate_solver_body(bodies: &mut [f64], offset: usize, vector_x: f64, vector_y
 }
 
 //==============================================================================
-/// 매니폴드 풀이 준비. (접점의 팔, 유효 질량, 마찰 바탕, 웜 스타트 충격)
+/// 매니폴드 풀이 준비. (접점의 팔, 유효 질량, 마찰 바탕, 웜 스타트 충격. rolling_resistance 는 구름 저항의 길이(계수 x 반지름)이고 0 이면 없음)
 //==============================================================================
-pub(crate) fn prepare_manifold(constraints: &mut [f64], base: usize, manifold: &Manifold3D, friction: f64, restitution: f64, softness: &Softness, body_a: &Body3D, body_b: &Body3D, bodies: &[f64], offset_a: usize, offset_b: usize) {
+pub(crate) fn prepare_manifold(constraints: &mut [f64], base: usize, manifold: &Manifold3D, friction: f64, restitution: f64, rolling_resistance: f64, softness: &Softness, body_a: &Body3D, body_b: &Body3D, bodies: &[f64], offset_a: usize, offset_b: usize) {
 	let normal_x = manifold.normal_x;
 	let normal_y = manifold.normal_y;
 	let normal_z = manifold.normal_z;
@@ -615,6 +619,15 @@ pub(crate) fn prepare_manifold(constraints: &mut [f64], base: usize, manifold: &
 	else {
 		0.0
 	};
+	constraints[base + MANIFOLD_ROLLING_RESISTANCE] = rolling_resistance;
+	for (axis_index, rolling_impulse) in manifold.rolling_impulse.iter().enumerate() {
+		constraints[base + MANIFOLD_ROLLING_IMPULSE + axis_index] = if rolling_resistance > 0.0 {
+			*rolling_impulse
+		}
+		else {
+			0.0
+		};
+	}
 }
 
 //==============================================================================
@@ -710,6 +723,92 @@ pub(crate) fn warm_start_manifold(constraints: &[f64], base: usize, point_count:
 		cross_by + (anchor_bz * friction_x - anchor_bx * friction_z) + twist_impulse * normal_y,
 		cross_bz + (anchor_bx * friction_y - anchor_by * friction_x) + twist_impulse * normal_z
 	);
+	if constraints[base + MANIFOLD_ROLLING_RESISTANCE] > 0.0 {
+		apply_solver_angular_impulse(bodies, offset_a, offset_b, constraints[base + MANIFOLD_ROLLING_IMPULSE], constraints[base + MANIFOLD_ROLLING_IMPULSE + 1], constraints[base + MANIFOLD_ROLLING_IMPULSE + 2]);
+	}
+}
+
+//==============================================================================
+/// 두 몸에 각 충격만 주기. (A 에는 거꾸로)
+//==============================================================================
+fn apply_solver_angular_impulse(bodies: &mut [f64], offset_a: usize, offset_b: usize, angular_x: f64, angular_y: f64, angular_z: f64) {
+	let inertia_a = offset_a + BODY_INVERSE_INERTIA;
+	let inertia_b = offset_b + BODY_INVERSE_INERTIA;
+	bodies[offset_a + 3] -= bodies[inertia_a] * angular_x + bodies[inertia_a + 3] * angular_y + bodies[inertia_a + 4] * angular_z;
+	bodies[offset_a + 4] -= bodies[inertia_a + 3] * angular_x + bodies[inertia_a + 1] * angular_y + bodies[inertia_a + 5] * angular_z;
+	bodies[offset_a + 5] -= bodies[inertia_a + 4] * angular_x + bodies[inertia_a + 5] * angular_y + bodies[inertia_a + 2] * angular_z;
+	bodies[offset_b + 3] += bodies[inertia_b] * angular_x + bodies[inertia_b + 3] * angular_y + bodies[inertia_b + 4] * angular_z;
+	bodies[offset_b + 4] += bodies[inertia_b + 3] * angular_x + bodies[inertia_b + 1] * angular_y + bodies[inertia_b + 5] * angular_z;
+	bodies[offset_b + 5] += bodies[inertia_b + 4] * angular_x + bodies[inertia_b + 5] * angular_y + bodies[inertia_b + 2] * angular_z;
+}
+
+//==============================================================================
+/// 구름 저항 풀기. (두 몸의 각속도 차이를 없애되 각 충격의 크기를 저항 x 누르는 충격으로 자른다)
+/// - 밀어내기를 푼 뒤에 푼다. (먼저 풀면 겹침을 밀어내는 몫까지 누르는 충격으로 세어 저항이 속력에 따라 커진다)
+/// - 각속도 차이를 없애는 각 충격은 두 역관성의 합을 거꾸로 푼 것이다. 회전축을 잠가 거꾸로 풀 수 없으면 도는 방향의 유효 관성으로 푼다.
+//==============================================================================
+fn solve_rolling_resistance(constraints: &mut [f64], base: usize, point_count: usize, bodies: &mut [f64], offset_a: usize, offset_b: usize) {
+	let mut total_impulse = 0.0;
+	for index in 0..point_count {
+		total_impulse += constraints[base + MANIFOLD_POINTS + index * POINT_STRIDE + POINT_IMPULSE];
+	}
+	let inertia_a = offset_a + BODY_INVERSE_INERTIA;
+	let inertia_b = offset_b + BODY_INVERSE_INERTIA;
+	let inverse_xx = bodies[inertia_a] + bodies[inertia_b];
+	let inverse_yy = bodies[inertia_a + 1] + bodies[inertia_b + 1];
+	let inverse_zz = bodies[inertia_a + 2] + bodies[inertia_b + 2];
+	let inverse_xy = bodies[inertia_a + 3] + bodies[inertia_b + 3];
+	let inverse_xz = bodies[inertia_a + 4] + bodies[inertia_b + 4];
+	let inverse_yz = bodies[inertia_a + 5] + bodies[inertia_b + 5];
+	let velocity_x = bodies[offset_b + 3] - bodies[offset_a + 3];
+	let velocity_y = bodies[offset_b + 4] - bodies[offset_a + 4];
+	let velocity_z = bodies[offset_b + 5] - bodies[offset_a + 5];
+	let cofactor_xx = inverse_yy * inverse_zz - inverse_yz * inverse_yz;
+	let cofactor_xy = inverse_xz * inverse_yz - inverse_xy * inverse_zz;
+	let cofactor_xz = inverse_xy * inverse_yz - inverse_xz * inverse_yy;
+	let determinant = inverse_xx * cofactor_xx + inverse_xy * cofactor_xy + inverse_xz * cofactor_xz;
+	let (stop_x, stop_y, stop_z) = if determinant > 0.0 {
+		let cofactor_yy = inverse_xx * inverse_zz - inverse_xz * inverse_xz;
+		let cofactor_yz = inverse_xy * inverse_xz - inverse_xx * inverse_yz;
+		let cofactor_zz = inverse_xx * inverse_yy - inverse_xy * inverse_xy;
+		let inverse_determinant = 1.0 / determinant;
+		(
+			inverse_determinant * (cofactor_xx * velocity_x + cofactor_xy * velocity_y + cofactor_xz * velocity_z),
+			inverse_determinant * (cofactor_xy * velocity_x + cofactor_yy * velocity_y + cofactor_yz * velocity_z),
+			inverse_determinant * (cofactor_xz * velocity_x + cofactor_yz * velocity_y + cofactor_zz * velocity_z),
+		)
+	}
+	else {
+		let change_x = inverse_xx * velocity_x + inverse_xy * velocity_y + inverse_xz * velocity_z;
+		let change_y = inverse_xy * velocity_x + inverse_yy * velocity_y + inverse_yz * velocity_z;
+		let change_z = inverse_xz * velocity_x + inverse_yz * velocity_y + inverse_zz * velocity_z;
+		let denominator = velocity_x * change_x + velocity_y * change_y + velocity_z * change_z;
+		let scale = if denominator > 0.0 {
+			(velocity_x * velocity_x + velocity_y * velocity_y + velocity_z * velocity_z) / denominator
+		}
+		else {
+			0.0
+		};
+		(scale * velocity_x, scale * velocity_y, scale * velocity_z)
+	};
+	let old_x = constraints[base + MANIFOLD_ROLLING_IMPULSE];
+	let old_y = constraints[base + MANIFOLD_ROLLING_IMPULSE + 1];
+	let old_z = constraints[base + MANIFOLD_ROLLING_IMPULSE + 2];
+	let mut new_x = old_x - stop_x;
+	let mut new_y = old_y - stop_y;
+	let mut new_z = old_z - stop_z;
+	let maximum_impulse = constraints[base + MANIFOLD_ROLLING_RESISTANCE] * total_impulse;
+	let length_squared = new_x * new_x + new_y * new_y + new_z * new_z;
+	if length_squared > maximum_impulse * maximum_impulse {
+		let ratio = maximum_impulse / length_squared.sqrt();
+		new_x *= ratio;
+		new_y *= ratio;
+		new_z *= ratio;
+	}
+	constraints[base + MANIFOLD_ROLLING_IMPULSE] = new_x;
+	constraints[base + MANIFOLD_ROLLING_IMPULSE + 1] = new_y;
+	constraints[base + MANIFOLD_ROLLING_IMPULSE + 2] = new_z;
+	apply_solver_angular_impulse(bodies, offset_a, offset_b, new_x - old_x, new_y - old_y, new_z - old_z);
 }
 
 //==============================================================================
@@ -903,6 +1002,9 @@ pub(crate) fn solve_manifold(constraints: &mut [f64], base: usize, point_count: 
 	bodies[offset_b + 3] = angular_bx;
 	bodies[offset_b + 4] = angular_by;
 	bodies[offset_b + 5] = angular_bz;
+	if constraints[base + MANIFOLD_ROLLING_RESISTANCE] > 0.0 {
+		solve_rolling_resistance(constraints, base, point_count, bodies, offset_a, offset_b);
+	}
 }
 
 //==============================================================================
@@ -959,6 +1061,7 @@ pub(crate) fn store_manifold_impulses(constraints: &[f64], base: usize, manifold
 	manifold.friction_y = tangent_impulse1 * constraints[base + MANIFOLD_TANGENT1 + 1] + tangent_impulse2 * constraints[base + MANIFOLD_TANGENT2 + 1];
 	manifold.friction_z = tangent_impulse1 * constraints[base + MANIFOLD_TANGENT1 + 2] + tangent_impulse2 * constraints[base + MANIFOLD_TANGENT2 + 2];
 	manifold.twist_impulse = constraints[base + MANIFOLD_TWIST_IMPULSE];
+	manifold.rolling_impulse.copy_from_slice(&constraints[base + MANIFOLD_ROLLING_IMPULSE..base + MANIFOLD_ROLLING_IMPULSE + 3]);
 	manifold.approach_speed = 0.0;
 	manifold.hit_impulse = 0.0;
 	for index in 0..manifold.point_count {

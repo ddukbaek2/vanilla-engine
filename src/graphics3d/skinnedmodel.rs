@@ -58,6 +58,7 @@ use crate::core::engine::Engine;
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
+use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
@@ -155,6 +156,63 @@ impl AnimationPath {
 			}
 			_ => {
 				None
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 애니메이션 키 사이의 보간. (원본 문자열 "LINEAR" / "STEP" / "CUBICSPLINE", glTF 2.0 의 샘플러 interpolation)
+///
+/// # 예제
+/// 다음 키까지 값을 지키는 채널
+/// ```rust
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation};
+/// use vanilla::AnimationPath;
+///
+/// let channel = AnimationChannel {
+/// 	node_index: 0,
+/// 	path: AnimationPath::Translation,
+/// 	times: vec![0.0, 0.5],
+/// 	values: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+/// 	interpolation: AnimationInterpolation::Step,
+/// 	cursor: 0,
+/// };
+/// assert_eq!(channel.interpolation, AnimationInterpolation::from_name("STEP"));
+/// assert_eq!(AnimationInterpolation::default(), AnimationInterpolation::Linear);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationInterpolation {
+	/// 선형. (회전은 구면 선형, 기본)
+	#[default]
+	Linear,
+	/// 다음 키의 시각까지 앞 키의 값.
+	Step,
+	/// 접선을 쓰는 에르미트. (values 가 키마다 들어오는 접선, 값, 나가는 접선이라 세 배, 회전은 셈한 뒤 정규화)
+	CubicSpline,
+}
+
+impl AnimationInterpolation {
+	//==============================================================================
+	/// glTF 보간 문자열로부터. (모르는 문자열이면 명세의 기본값 Linear)
+	///
+	/// # 인자
+	/// - `interpolation_name`: glTF 샘플러 interpolation. ("LINEAR", "STEP", "CUBICSPLINE", 대소문자까지 같아야 한다)
+	///
+	/// # 돌려줌
+	/// 맞는 보간.
+	//==============================================================================
+	pub fn from_name(interpolation_name: &str) -> AnimationInterpolation {
+		match interpolation_name {
+			"STEP" => {
+				AnimationInterpolation::Step
+			}
+			"CUBICSPLINE" => {
+				AnimationInterpolation::CubicSpline
+			}
+			_ => {
+				AnimationInterpolation::Linear
 			}
 		}
 	}
@@ -945,7 +1003,7 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 /// 클립에서 회전 채널만 세기
 /// ```rust
 /// use vanilla::{AnimationClip, AnimationPath};
-/// use vanilla::graphics3d::skinnedmodel::AnimationChannel;
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation};
 ///
 /// let animation_clip = AnimationClip {
 /// 	name: String::from("Rise"),
@@ -955,6 +1013,7 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 /// 		path: AnimationPath::Translation,
 /// 		times: vec![0.0, 2.0],
 /// 		values: vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0],
+/// 		interpolation: AnimationInterpolation::Linear,
 /// 		cursor: 0,
 /// 	}],
 /// };
@@ -971,8 +1030,10 @@ pub struct AnimationChannel {
 	pub path: AnimationPath,
 	/// 키 시간 목록. (초, 오름차순)
 	pub times: Vec<f64>,
-	/// 키마다 값. (이동과 크기는 3개, 회전은 쿼터니언 4개, 모프 가중치는 타깃 수만큼)
+	/// 키마다 값. (이동과 크기는 3개, 회전은 쿼터니언 4개, 모프 가중치는 타깃 수만큼. CubicSpline 이면 키마다 들어오는 접선, 값, 나가는 접선)
 	pub values: Vec<f64>,
+	/// 키 사이의 보간.
+	pub interpolation: AnimationInterpolation,
 	/// 키프레임 커서. (지난 샘플링의 키 자리, 시간이 뒤로 가면 0 부터 다시 찾는다)
 	pub cursor: usize,
 }
@@ -2160,7 +2221,8 @@ impl SkinnedModel {
 					let node_index = read_index(&channel_value["target"]["node"]);
 					let path = channel_value["target"]["path"].as_str().and_then(AnimationPath::from_name);
 					if let (Some(node_index), Some(path)) = (node_index, path) {
-						channels.push(AnimationChannel { node_index, path, times, values, cursor: 0 });
+						let interpolation = AnimationInterpolation::from_name(sampler_value["interpolation"].as_str().unwrap_or("LINEAR"));
+						channels.push(AnimationChannel { node_index, path, times, values, interpolation, cursor: 0 });
 					}
 				}
 				animation_list.push(AnimationClip {
@@ -3483,6 +3545,7 @@ impl SkinnedModel {
 
 	//==============================================================================
 	/// 애니메이션 샘플링. (클립 인덱스, 현재 노드 포즈에 가중 블렌딩)
+	/// - 키 사이는 채널의 interpolation 대로다. Linear 는 선형(회전은 구면 선형), Step 은 앞 키의 값, CubicSpline 은 접선을 쓰는 에르미트(회전은 셈한 뒤 정규화)다.
 	///
 	/// # 인자
 	/// - `animation_index`: 클립 인덱스. (밖이면 무시)
@@ -3864,16 +3927,31 @@ fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [Skinned
 		while channel.cursor + 2 < key_count && times[channel.cursor + 1] < looped_time {
 			channel.cursor += 1;
 		}
-		let frame_index = channel.cursor;
-		let next_index = (frame_index + 1).min(key_count - 1);
+		let mut frame_index = channel.cursor;
+		let mut next_index = (frame_index + 1).min(key_count - 1);
 		let span_duration = times[next_index] - times[frame_index];
-		let factor = if span_duration > 0.0 {
+		let mut factor = if span_duration > 0.0 {
 			((looped_time - (times[frame_index])) / span_duration).clamp(0.0, 1.0)
 		}
 		else {
 			0.0
 		};
 		let values = &channel.values;
+		match channel.interpolation {
+			AnimationInterpolation::Linear => {}
+			AnimationInterpolation::Step => {
+				// 다음 키의 시각부터는 다음 키, 그 앞은 앞 키의 값 그대로.
+				if looped_time >= times[next_index] {
+					frame_index = next_index;
+				}
+				next_index = frame_index;
+				factor = 0.0;
+			}
+			AnimationInterpolation::CubicSpline => {
+				apply_cubic_spline_channel(channel, node, drawable_list, [frame_index, next_index], span_duration, factor, blend_weight);
+				continue;
+			}
+		}
 
 		match channel.path {
 			AnimationPath::Rotation => {
@@ -3930,6 +4008,58 @@ fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [Skinned
 						let current_weight = drawable.morph_weights[target_index] as f64;
 						drawable.morph_weights[target_index] = (current_weight + (sampled_value - current_weight) * blend_weight) as f32;
 					}
+				}
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// CUBICSPLINE 채널 하나를 지금 포즈에 섞기. (키 값이 모자란 채널은 건너뛴다)
+//==============================================================================
+fn apply_cubic_spline_channel(channel: &AnimationChannel, node: &mut SkinnedModelNode, drawable_list: &mut [Drawable], key_pair: [usize; 2], span_duration: f64, factor: f64, blend_weight: f64) {
+	let [frame_index, next_index] = key_pair;
+	let values = &channel.values;
+	let key_limit = (next_index + 1) * CUBIC_SPLINE_GROUP_COUNT;
+	let sample_component = |component_count: usize, component_index: usize| sample_cubic_spline(values, frame_index, next_index, component_count, component_index, span_duration, factor);
+	match channel.path {
+		AnimationPath::Rotation => {
+			if key_limit * 4 > values.len() {
+				return;
+			}
+			let sampled_rotation = Quaternion::create(sample_component(4, 0), sample_component(4, 1), sample_component(4, 2), sample_component(4, 3)).normalize();
+			node.current_rotation = if blend_weight >= 1.0 {
+				sampled_rotation
+			}
+			else {
+				Quaternion::slerp(node.current_rotation, sampled_rotation, blend_weight)
+			};
+		}
+		AnimationPath::Translation | AnimationPath::Scale => {
+			if key_limit * 3 > values.len() {
+				return;
+			}
+			let target_array = if channel.path == AnimationPath::Translation {
+				&mut node.current_translation
+			}
+			else {
+				&mut node.current_scale
+			};
+			for (component_index, target_value) in target_array.iter_mut().enumerate() {
+				let sampled_value = sample_component(3, component_index);
+				*target_value += (sampled_value - *target_value) * blend_weight;
+			}
+		}
+		AnimationPath::Weights => {
+			for drawable in drawable_list.iter_mut() {
+				let target_count = drawable.morph_weights.len();
+				if drawable.node_index != Some(channel.node_index) || key_limit * target_count > values.len() {
+					continue;
+				}
+				for target_index in 0..target_count {
+					let sampled_value = sample_component(target_count, target_index);
+					let current_weight = drawable.morph_weights[target_index] as f64;
+					drawable.morph_weights[target_index] = (current_weight + (sampled_value - current_weight) * blend_weight) as f32;
 				}
 			}
 		}
@@ -3996,10 +4126,10 @@ fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &Fbx
 				quaternion_values[key_index * 4 + 2] = rotation_quaternion.z;
 				quaternion_values[key_index * 4 + 3] = rotation_quaternion.w;
 			}
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 		else {
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 	}
 	channels
@@ -4490,6 +4620,62 @@ mod tests {
 			self.buffer_view_list.push(buffer_view);
 			self.buffer_view_list.len() - 1
 		}
+	}
+
+	//==============================================================================
+	/// glTF 의 보간 종류: STEP 은 앞 키의 값, CUBICSPLINE 은 명세의 에르미트. (원본 tests/graphics3d/animationinterpolation.test.mjs, 모프 가중치는 가짜 GL 로 올린 드로어블에서 읽는다)
+	//==============================================================================
+	#[test]
+	fn animation_interpolation_modes() {
+		use crate::graphics3d::cubicspline::testscene::{assert_values_near, calculate_expected, create_interpolation_curves, create_interpolation_glb, SAMPLE_TIME_LIST};
+		use crate::core::imagetexturecache::fake_gl;
+		let gl = fake_gl::create_context();
+		let shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
+		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &create_interpolation_glb(), shader_program).expect("model");
+		for (animation_index, interpolation) in [(1, "STEP"), (2, "CUBICSPLINE")] {
+			for time in SAMPLE_TIME_LIST {
+				skinned_model.sample_animation(animation_index, time, 1.0);
+				for curve in create_interpolation_curves() {
+					let node = &skinned_model.get_node_list()[curve.node_index];
+					let rotation = node.current_rotation;
+					let actual_list: Vec<f64> = match curve.path {
+						"translation" => {
+							node.current_translation.to_vec()
+						}
+						"rotation" => {
+							vec![rotation.x, rotation.y, rotation.z, rotation.w]
+						}
+						"scale" => {
+							node.current_scale.to_vec()
+						}
+						_ => {
+							skinned_model.get_drawable_list()[0].morph_weights.iter().map(|weight| *weight as f64).collect()
+						}
+					};
+					assert_values_near(&actual_list, &calculate_expected(&curve, interpolation, time), 1.0e-6, &format!("{} {} {}", interpolation, curve.path, time));
+				}
+			}
+		}
+
+		// 키 자리에서의 기울기는 접선이다.
+		let step = 1.0e-4;
+		let mut read_translation = |time: f64| {
+			skinned_model.sample_animation(2, time, 1.0);
+			skinned_model.get_node_list()[1].current_translation
+		};
+		let key_translation = read_translation(0.75);
+		let after_translation = read_translation(0.75 + step);
+		let before_translation = read_translation(0.75 - step);
+		assert_values_near(&[0, 1, 2].map(|index| (after_translation[index] - key_translation[index]) / step), &[3.0, -2.0, 0.0], 5.0e-3, "나가는 접선");
+		assert_values_near(&[0, 1, 2].map(|index| (key_translation[index] - before_translation[index]) / step), &[-1.0, 4.0, 0.5], 5.0e-3, "들어오는 접선");
+
+		// 적히지 않은 보간은 LINEAR 다.
+		let (mut json, binary_buffer) = SkinnedModel::read_glb_chunks(&create_interpolation_glb()).expect("glb");
+		json["animations"][0]["samplers"][0].as_object_mut().expect("sampler").remove("interpolation");
+		let mut default_model = SkinnedModel::create_without_shader_program();
+		default_model.interpret_content(&json, &binary_buffer).expect("content");
+		default_model.sample_animation(0, 0.5, 1.0);
+		assert_values_near(&default_model.get_node_list()[1].current_translation, &[0.5, 1.5, -0.5], 1.0e-6, "LINEAR 의 가운데");
 	}
 
 	//==============================================================================

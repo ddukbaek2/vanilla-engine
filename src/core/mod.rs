@@ -63,6 +63,7 @@ pub mod viewmanager;
 pub mod inputactions;
 pub mod sharedbakecache;
 pub mod textshaping;
+pub(crate) mod hankerning;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod avifimage;
 #[cfg(not(target_arch = "wasm32"))]

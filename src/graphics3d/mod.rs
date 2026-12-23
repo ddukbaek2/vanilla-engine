@@ -23,6 +23,7 @@
 pub mod ambientocclusioneffect;
 pub mod bloomeffect;
 pub(crate) mod cubemapfilter;
+pub(crate) mod cubicspline;
 pub(crate) mod environmentlight;
 pub mod environmentmap;
 pub mod fbxloader;
