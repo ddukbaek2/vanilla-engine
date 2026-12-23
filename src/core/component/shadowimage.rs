@@ -284,7 +284,7 @@ impl ShadowImage {
 	/// - 받은 그림은 다시 구울 때 픽셀을 읽으므로 GPU 에 올린 뒤에도 CPU 픽셀을 남기게 한다. (Image::set_pixels_retained(true))
 	///
 	/// # 인자
-	/// - `image`: 그릴 그림. (None 이면 그리지 않는다)
+	/// - `image`: 그릴 그림. (None 이면 그리지 않는다. 렌더 타깃 그림은 내용이 계속 바뀌어 받지 않는다, RenderTarget::read_image 로 구운 그림을 준다)
 	/// - `image_rect`: 그림 안의 조각. (픽셀, 그림 왼쪽 위 기준, None 이면 그림 전체)
 	///
 	/// # 예제
@@ -303,6 +303,10 @@ impl ShadowImage {
 	/// ```
 	//==============================================================================
 	pub fn set_image(&mut self, image: Option<Rc<Image>>, image_rect: Option<Rect>) {
+		if image.as_ref().is_some_and(|image| image.is_render_target_image()) {
+			eprintln!("ShadowImage::set_image: 렌더 타깃 그림은 한 번 굽는 이 컴포넌트가 받지 않아 무시한다. (RenderTarget::read_image 로 구운 그림을 준다)");
+			return;
+		}
 		self.component_base.mark_drawn_rect_dirty();
 		if let Some(image) = &image {
 			image.set_pixels_retained(true);

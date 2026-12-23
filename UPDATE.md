@@ -11,6 +11,9 @@
 - GL 객체 손잡이 타입 GlTexture, GlBuffer, GlVertexArray, GlProgram, GlShader, GlUniformLocation, GlFramebuffer, GlRenderbuffer 를 엔진 뿌리(vanilla::)에서 내보낸다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있다. (use vanilla::GlTexture)
 - 거리장 글자(TextRenderMode::DistanceField)의 획 굵기와 가장자리 부드러움을 조절한다. Graphic, Text, RichText, UILabel 에 set_text_weight, get_text_weight, set_text_softness, get_text_softness 를 더했다. 값은 글자 크기에 대한 비율이라 크기와 화면 배율이 달라도 같은 느낌이다(굵기 0.05 면 획이 글자 크기의 5% 만큼 굵어지고 음수면 가늘어진다, 부드러움 0.05 면 가장자리가 그만큼 더 번진다). Graphic 의 처음 값은 0 이라 화면은 전과 같고, 컴포넌트의 값은 Option<f64> 이며 처음 값 None 은 Graphic 값을 따른다. 바깥선은 글자와 같이 밖으로 나가 보이는 폭이 그대로다. 정점에 싣는 값이라 글자마다 달라도 한 묶음으로 나가고, 값을 움직여도 다시 굽지 않는다. 거리장이 담는 거리를 넘는 값은 한계에서 멈추고(굵기를 먼저 걸고 남은 거리만 부드럽게), 구운 글자(Bitmap)에는 걸리지 않는다. TextEntry 에 font_distance_range 를 더했다. (원본과 같음)
 - 나인 슬라이스 테두리 배율(원본과 같음): Sprite::set_nine_slice_scale, get_nine_slice_scale, UIImageView::set_nine_slice_scale, Graphic::draw_image_with_image_rect_and_nine_slice_scale. 고해상도로 만든 판 그림의 테두리를 화면에서 줄이거나 늘려 그린다. 그릴 두께는 그림의 두께에 배율을 곱한 값이고 기본 1 은 지금까지와 화소까지 같다. 어떤 배율에서도 이웃한 조각이 같은 경계를 나눠 갖는다. 0 이하는 테두리 없이 가운데만 늘리고, 유한하지 않은 값은 컴포넌트가 무시하고 그리기 함수는 1 로 본다. 그릴 크기가 배율을 곱한 두께의 합보다 작으면 전처럼 그리기 함수는 그 합으로 늘리고 Sprite 는 그리지 않는다. UIDocument 는 1 이 아닐 때 nineSliceScale 칸으로 적고 읽는다.
+- 렌더 타깃을 2D 의 그림으로 쓴다. RenderTarget::get_color_image 가 색 텍스처를 복사하지 않는 살아 있는 그림(Image, is_render_target_image 가 true)을 주고, Sprite, UIImageView, ImageScroller, 파티클과 Graphic::draw_image 형제들이 보통 그림처럼 받는다. 틴트, 전역 알파, 자르기, 섞기, 조각, 나인 슬라이스, 묶어 그리기가 같게 걸린다. RenderTarget::render 가 2D 그리기 사이에서 타깃에 한 번 그리고 푼다(매 프레임 부르지 않으면 마지막 그림이 남는다). 크기를 바꾸면 그림 크기도 따라가고, 지우면 그리지 않는다. 밉맵은 쓰지 않는다. (원본과 같음)
+- 3D 를 한 번 그려 2D 그림으로 굽는다. RenderTarget::read_image 가 지금 픽셀을 Image 로 굽고, read_pixels 가 바이트를 주며, RenderTarget::bake_image(graphic, 너비, 높이, 옵션, 콜백)가 타깃을 짓고 그리고 굽고 지우는 것까지 한 번에 한다. 알파보다 밝은 색(더하기 섞기의 빛)은 알파를 올려 남긴다. 픽셀을 읽는 동안 GPU 를 기다리므로 씬을 불러올 때 쓴다. (원본과 같음)
+- ToonView3D::set_alpha_and_tint_following(기본 false): 켜면 3D 뷰가 노드와 부모의 투명도, 이미지 틴트를 따라 UI 와 함께 사라지고 물든다. 알파가 1 이고 틴트가 없는 동안은 전처럼 화면에 바로 그린다. (원본과 같음)
 
 ## 고친 것
 
@@ -20,6 +23,7 @@
 - 열린 선(draw_line)의 첫 점이나 끝 점이 이웃 점과 겹치면 그 끝이 굵기의 반만큼 튀어나오던 것을 고쳤다. 둥근 UIProgressRing 의 채운 몫이 시작과 끝에서 조금 길게 그려지던 것이 이 탓이고, 이제 위 가운데에서 바로 시작해 채운 몫에서 끝난다. (원본과 같음)
 - 예제 uishowcase 의 엔진 판 글자(왼쪽 레일의 'vanilla.js, 0.4.0', 설정 화면 정보의 '0.4.0')가 자산에 박혀 판이 올라도 0.4.0 으로 남던 것을, 실행할 때 엔진의 판 이름(get_version_string)으로 채우게 고쳤다.
 - 웹에서 전체 화면으로 바뀌는 도중에 set_window_mode 로 창을 부르면(빠르게 두 번 누른 것 같은) 무시되고 전체 화면으로 남던 것을 고쳤다. 바뀐 뒤에 마지막으로 부른 창 방식으로 맞춘다.
+- RenderTarget 을 짓거나 크기를 바꾸면 그리던 프레임버퍼 대신 화면이 묶여, 투명도 층(set_opacity_layer, Graphic::begin_opacity_layer) 안에서 크기를 바꾼 프레임에 층이 화면으로 새던 것을 고쳤다. 들어올 때 묶여 있던 프레임버퍼로 돌린다. 렌더 스케일을 쓰는 ToonView3D 가 투명도 층 안에서 처음 그려지는 프레임도 이것으로 맞다. (원본과 같음)
 
 ## 옮기는 법
 

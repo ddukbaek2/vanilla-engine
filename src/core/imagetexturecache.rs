@@ -5,6 +5,7 @@
 //! - 올린 뒤에는 이미지의 CPU 픽셀을 놓는다. (Image.set_pixels_retained 로 남기게 한 그림은 둔다)
 //! - 놓은 픽셀이 다시 필요하면(Canvas2D 의 drawImage, createPattern) 그림이 기억한 텍스처를 GPU 에서 되읽는다. (restore_image_pixels_from_texture)
 //!   크롬이 GPU 에 있는 그림을 CPU 캔버스에 그릴 때 텍스처를 되읽는 것과 같은 길이다. 되읽을 GL 컨텍스트는 Graphic 이 만들 때 건다.
+//! - 렌더 타깃 그림(Image::is_render_target_image)은 올리지 않고 타깃의 지금 텍스처를 그대로 준다. (아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다, 밉맵은 쓰지 않고, 텍스처는 타깃의 것이라 지우지 않는다)
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
@@ -116,6 +117,16 @@ struct ImageTextureEntry {
 	is_mipmap: bool,
 }
 
+/// 렌더 타깃 그림의 거르기 기억. (텍스처는 타깃의 것이다)
+struct RenderTargetImageEntry {
+	image: Weak<Image>,
+	/// 거르기를 건 텍스처의 지은 번호. (타깃을 다시 지으면 새로 적는다)
+	serial: u64,
+	/// 쓸 수 있는 텍스처인지. (컨텍스트를 잃기 전에 지은 타깃이면 false)
+	is_usable: bool,
+	is_smoothing: bool,
+}
+
 //==============================================================================
 /// 이미지 텍스처 캐시. (이미지마다 GPU 텍스처 하나, Graphic 이 하나 들고 처음 그릴 때 올린다)
 /// - 이미지를 `Weak` 로 들어, 이미지가 사라지면 sweep 이 텍스처를 지운다. (Graphic 은 600 프레임마다 부른다)
@@ -149,6 +160,7 @@ struct ImageTextureEntry {
 //==============================================================================
 pub struct ImageTextureCache {
 	entry_table: HashMap<u64, ImageTextureEntry>,
+	render_target_entry_table: HashMap<u64, RenderTargetImageEntry>,
 }
 
 impl ImageTextureCache {
@@ -161,6 +173,7 @@ impl ImageTextureCache {
 	pub fn new() -> ImageTextureCache {
 		ImageTextureCache {
 			entry_table: HashMap::new(),
+			render_target_entry_table: HashMap::new(),
 		}
 	}
 
@@ -168,6 +181,13 @@ impl ImageTextureCache {
 	/// 이미 올라가 있고 필터 설정도 같은 텍스처 찾기. (GL 을 건드리지 않는다, 없으면 None)
 	//==============================================================================
 	pub(crate) fn find_texture(&self, image: &Image, is_smoothing: bool, is_mipmap: bool) -> Option<crate::core::graphic::GlTexture> {
+		if image.is_render_target_image() {
+			let entry = self.render_target_entry_table.get(&image.get_instance_id())?;
+			if entry.serial != image.get_render_target_serial() || !entry.is_usable || entry.is_smoothing != is_smoothing {
+				return None;
+			}
+			return image.get_render_target_texture();
+		}
 		let entry = self.entry_table.get(&image.get_instance_id())?;
 		if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
 			return None;
@@ -186,6 +206,7 @@ impl ImageTextureCache {
 	/// 이미지의 텍스처 반환. (없으면 올리고 CPU 픽셀을 놓는다, 필터 설정이 바뀌었으면 다시 건다)
 	/// - 다른 캐시가 올리며 픽셀을 놓은 그림은 그 텍스처에서 되읽어 올린다.
 	/// - 픽셀 길이가 너비x높이x4 가 아니면(되읽지도 못하면) 올리지 않고 None.
+	/// - 렌더 타깃 그림이면 올리지 않고 타깃의 지금 텍스처. (밉맵은 쓰지 않는다)
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 만들 GL 컨텍스트.
@@ -194,9 +215,12 @@ impl ImageTextureCache {
 	/// - `is_mipmap`: true 면 줄일 때 밉맵 필터를 쓴다. (밉맵은 올릴 때 늘 만든다)
 	///
 	/// # 돌려줌
-	/// 이미지의 텍스처. GL 텍스처를 만들지 못하면 None.
+	/// 이미지의 텍스처. GL 텍스처를 만들지 못하거나, 지운 렌더 타깃의 그림이면 None.
 	//==============================================================================
 	pub fn get_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool, is_mipmap: bool) -> Option<crate::core::graphic::GlTexture> {
+		if image.is_render_target_image() {
+			return self.get_render_target_texture(gl, image, is_smoothing);
+		}
 		let instance_id = image.get_instance_id();
 		if let Some(entry) = self.entry_table.get_mut(&instance_id) {
 			if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
@@ -251,12 +275,46 @@ impl ImageTextureCache {
 	}
 
 	//==============================================================================
-	/// 원본 이미지가 사라진 텍스처 지우기.
+	/// 렌더 타깃 그림의 텍스처 반환. (올리지 않고 타깃의 지금 텍스처를 준다, 스무딩이 바뀌었으면 거르기만 다시 건다)
+	/// - 지운 타깃, 컨텍스트를 잃기 전에 지은 타깃이면 None.
+	//==============================================================================
+	fn get_render_target_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool) -> Option<crate::core::graphic::GlTexture> {
+		use glow::HasContext;
+		let texture = image.get_render_target_texture()?;
+		let serial = image.get_render_target_serial();
+		let entry = self.render_target_entry_table.entry(image.get_instance_id()).or_insert_with(|| RenderTargetImageEntry {
+			image: Rc::downgrade(image),
+			serial: 0,
+			is_usable: false,
+			is_smoothing: true,
+		});
+		if entry.serial != serial {
+			// 렌더 타깃의 텍스처는 LINEAR 로 짓는다. 쓸 수 있는 텍스처인지는 처음 한 번만 묻는다.
+			entry.serial = serial;
+			entry.is_usable = unsafe { gl.get_glow_context_unchecked().is_texture(texture) };
+			entry.is_smoothing = true;
+		}
+		if !entry.is_usable {
+			return None;
+		}
+		if entry.is_smoothing != is_smoothing {
+			unsafe {
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				apply_filter(gl, is_smoothing, false);
+			}
+			entry.is_smoothing = is_smoothing;
+		}
+		Some(texture)
+	}
+
+	//==============================================================================
+	/// 원본 이미지가 사라진 텍스처 지우기. (렌더 타깃 그림은 기억만 지운다, 텍스처는 타깃이 지운다)
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 만든 GL 컨텍스트.
 	//==============================================================================
 	pub fn sweep(&mut self, gl: &GlContext) {
+		self.render_target_entry_table.retain(|_, entry| entry.image.strong_count() > 0);
 		self.entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if !is_alive {

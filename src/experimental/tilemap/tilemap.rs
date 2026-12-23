@@ -1879,7 +1879,13 @@ impl Tilemap {
 		if draw_state.float_offset + FLOATS_PER_QUAD > draw_state.float_capacity {
 			Tilemap::flush_vertices(graphic, draw_state);
 		}
-		let quad_values = placement.write_quad(image.get_width() as f64, image.get_height() as f64);
+		let mut quad_values = placement.write_quad(image.get_width() as f64, image.get_height() as f64);
+		// 렌더 타깃의 텍스처는 아래 줄이 0 행이다.
+		if image.is_render_target_image() {
+			for vertex in quad_values.chunks_exact_mut(FLOATS_PER_VERTEX) {
+				vertex[3] = 1.0 - vertex[3];
+			}
+		}
 		let float_offset = draw_state.float_offset;
 		graphic.get_vertex_data()[float_offset..float_offset + FLOATS_PER_QUAD].copy_from_slice(&quad_values.map(|value| value as f32));
 		draw_state.float_offset = float_offset + FLOATS_PER_QUAD;

@@ -281,7 +281,7 @@ impl Sprite {
 	/// 이미지 설정.
 	///
 	/// # 인자
-	/// - `image`: 그릴 그림. (None 이면 색 사각형을 칠한다, 영역은 그대로 둔다)
+	/// - `image`: 그릴 그림. (None 이면 색 사각형을 칠한다, 영역은 그대로 둔다. RenderTarget::get_color_image 의 그림이면 렌더 타깃을 그대로 보인다)
 	//==============================================================================
 	pub fn set_image(&mut self, image: Option<Rc<Image>>) {
 		self.image = image;

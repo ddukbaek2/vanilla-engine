@@ -1747,13 +1747,18 @@ impl GeometryKeyValue for Rect {
 	}
 }
 
+// 렌더 타깃 그림은 같은 객체라도 타깃을 다시 지으면 텍스처가 바뀌므로 지은 번호를 함께 적는다.
 impl<T: Any> GeometryKeyValue for &Rc<T> {
 	//==============================================================================
 	/// 이 값을 도형 캐시 열쇠에 더한다.
 	//==============================================================================
 	fn add_to_geometry_key(self, geometry_key: &mut GeometryKey) {
 		let object: Rc<dyn Any> = self.clone();
+		let render_target_serial = object.downcast_ref::<Image>().filter(|image| image.is_render_target_image()).map(|image| image.get_render_target_serial());
 		geometry_key.add_object(object);
+		if let Some(render_target_serial) = render_target_serial {
+			geometry_key.add_number_bits(f64::from_bits(render_target_serial));
+		}
 	}
 }
 
@@ -5808,7 +5813,7 @@ impl Graphic {
 	/// - `image`: 텍스처를 받을 이미지. (처음이면 올리고 CPU 픽셀을 놓는다)
 	///
 	/// # 돌려줌
-	/// 지금 스무딩과 밉맵 설정을 건 텍스처. GL 텍스처를 만들지 못하면 None.
+	/// 지금 스무딩과 밉맵 설정을 건 텍스처. GL 텍스처를 만들지 못하면 None. (렌더 타깃 그림이면 타깃의 지금 텍스처이고 아래 줄이 0 행이다, Image::is_render_target_image 로 가려 V 를 뒤집는다)
 	//==============================================================================
 	pub fn get_image_texture(&mut self, image: &Rc<Image>) -> Option<GlTexture> {
 		let is_image_smoothing_enabled = self.is_image_smoothing_enabled();
@@ -7100,9 +7105,14 @@ impl Graphic {
 		let image_width = image.get_width() as f64;
 		let image_height = image.get_height() as f64;
 		let left_u = source_x / image_width;
-		let top_v = source_y / image_height;
 		let right_u = (source_x + source_width) / image_width;
-		let bottom_v = (source_y + source_height) / image_height;
+		let (top_v, bottom_v) = if image.is_render_target_image() {
+			// 렌더 타깃의 텍스처는 아래 줄이 0 행이다.
+			((image_height - source_y) / image_height, (image_height - source_y - source_height) / image_height)
+		}
+		else {
+			(source_y / image_height, (source_y + source_height) / image_height)
+		};
 		let vertex_count_offset = self.write_quad(0, destination_x, destination_y, destination_x + destination_width, destination_y + destination_height, left_u, top_v, right_u, bottom_v);
 		let white_color = self.get_white_color();
 		self.draw_vertices(vertex_count_offset / FLOATS_PER_VERTEX, texture, white_color);

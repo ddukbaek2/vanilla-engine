@@ -59,3 +59,5 @@ pub(crate) use crate::core::graphic::{read_framebuffer_binding, read_program_bin
 pub mod multilevelbloomeffect;
 #[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
+#[cfg(all(test, target_os = "macos"))]
+mod rendertargetimagetests;
