@@ -29,6 +29,7 @@ use crate::base::transformmatrix::TransformMatrix;
 use crate::base::vector2::Vector2;
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
+use crate::core::polylinestroke::PolylineStroke;
 use crate::core::backdropblurrenderer::{BackdropBlurRenderer, BackdropBlurSource, BACKDROP_BLUR_IDENTITY_SIGMA};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::textshaping::ShapingDirection;
@@ -711,8 +712,6 @@ const CORNER_SEGMENT_TOLERANCE: f64 = 0.15;
 const ROUND_RECT_POSITION_COUNT: usize = 4 * (CORNER_SEGMENT_COUNT + 1);
 const ROUND_RECT_MAXIMUM_POSITION_COUNT: usize = 4 * (CORNER_MAXIMUM_SEGMENT_COUNT + 1);
 
-/// 폴리라인의 꺾인 곳에서 두 선분이 꼭짓점을 나눠 갖는 각도 한도. (꺾임 앞뒤 방향의 내적, 0 이면 90 도까지. 셈의 오차만큼 넘겨 잡는다, 원본 POLYLINE_MITER_MINIMUM_COSINE)
-const POLYLINE_MITER_MINIMUM_COSINE: f64 = -1e-6;
 /// 폴리라인에서 이 거리(제곱)보다 가까운 이웃 점은 한 점으로 본다. (라운드 사각형의 이웃 모서리가 맞닿을 때의 셈 오차, 원본 POLYLINE_MINIMUM_SQUARED_DISTANCE)
 const POLYLINE_MINIMUM_SQUARED_DISTANCE: f64 = 1e-12;
 
@@ -2089,6 +2088,8 @@ pub struct Graphic {
 	vertex_array: GlVertexArray,
 	vertex_buffer: GlBuffer,
 	vertex_data: Vec<f32>,
+	/// draw_polyline 이 선마다 고쳐 쓰는 정점 짓기. (원본 POLYLINE_STROKE)
+	polyline_stroke: PolylineStroke,
 	white_texture: GlTexture,
 	particle_shader_program: Option<ShaderProgram>,
 	particle_vertex_array: Option<GlVertexArray>,
@@ -2347,6 +2348,7 @@ impl Graphic {
 			vertex_array,
 			vertex_buffer,
 			vertex_data,
+			polyline_stroke: PolylineStroke::new(),
 			white_texture,
 			particle_shader_program: None,
 			particle_vertex_array: None,
@@ -5874,8 +5876,8 @@ impl Graphic {
 
 	//==============================================================================
 	/// 폴리라인 출력. (세그먼트별 두께 확장 쿼드)
-	/// - 꺾인 곳은 이웃한 두 쿼드가 꼭짓점을 나눠 가져 틈도 겹침도 없다. (비치는 색의 이음매가 짙어지지 않는다, read_polyline_miter)
-	///   90 도 넘게 꺾이거나 굵기에 견줘 선분이 짧은 곳만 반두께 연장으로 이음새를 메운다. (그 자리는 겹친다)
+	/// - 꺾인 곳은 Canvas2D 의 lineJoin miter 처럼 잇고(miterLimit 10 을 넘으면 깎아 잇는다), 이웃한 두 쿼드가 꼭짓점을 나눠 가져 틈도 겹침도 없다. (비치는 색의 이음매가 짙어지지 않는다, PolylineStroke)
+	///   굵기에 견줘 선분이 짧은 채 거의 되돌아가는 곳과, 이웃하지 않은 선분이 가로지르는 곳은 겹친다.
 	/// - 정점 버퍼가 차면 쌓인 것을 그리고 비운 뒤 이어 적는다. (점이 많아도 선분을 버리지 않는다)
 	///
 	/// # 인자
@@ -5888,15 +5890,12 @@ impl Graphic {
 			return;
 		}
 
-		let positions = compact_polyline_positions(positions, is_closed);
-		let positions: &[Vector2] = &positions;
-		let half_size = size / 2.0;
-		let segment_count = read_polyline_segment_count(positions.len(), is_closed);
+		let segment_count = self.polyline_stroke.build(&compact_polyline_positions(positions, is_closed), size / 2.0, is_closed);
 		let stroke_color = self.get_stroke_color();
 		let white_texture = self.get_white_texture();
 		let mut segment_index = 0;
 		while segment_index < segment_count {
-			let (vertex_count, next_segment_index) = write_polyline_vertices(&mut self.vertex_data, positions, half_size, is_closed, segment_index);
+			let (vertex_count, next_segment_index) = self.polyline_stroke.write_vertices(&mut self.vertex_data, segment_index);
 			self.draw_vertices(vertex_count, white_texture, stroke_color);
 			segment_index = next_segment_index;
 		}
@@ -9357,157 +9356,6 @@ fn compact_polyline_positions(positions: &[Vector2], is_closed: bool) -> std::bo
 }
 
 //==============================================================================
-/// 폴리라인의 꺾인 곳에서 두 선분이 나눠 갖는 꼭짓점의 벌어짐. (Canvas2D lineJoin miter 와 같은 자리, 원본 writePolylineMiter)
-/// - 이웃한 두 쿼드가 같은 꼭짓점을 써서 틈도 겹침도 없다. (비치는 색의 이음매가 짙어지지 않는다)
-/// - 90 도 넘게 꺾이거나 선분이 짧아 안쪽 꼭짓점이 선분의 반을 넘으면 None 이다. (그때는 두 선분을 반두께만큼 늘여 메운다)
-///
-/// # 인자
-/// - `previous_position`: 앞 점.
-/// - `position`: 꺾인 점.
-/// - `next_position`: 뒤 점.
-/// - `half_size`: 선 굵기의 반.
-///
-/// # 돌려줌
-/// 꺾인 점에서 한쪽 꼭짓점까지의 (x, y). (반대쪽은 부호를 뒤집은 것)
-//==============================================================================
-fn read_polyline_miter(previous_position: Vector2, position: Vector2, next_position: Vector2, half_size: f64) -> Option<(f64, f64)> {
-	let previous_x = position.x - previous_position.x;
-	let previous_y = position.y - previous_position.y;
-	let next_x = next_position.x - position.x;
-	let next_y = next_position.y - position.y;
-	let previous_length = (previous_x * previous_x + previous_y * previous_y).sqrt();
-	let next_length = (next_x * next_x + next_y * next_y).sqrt();
-	if previous_length <= 0.0 || next_length <= 0.0 {
-		return None;
-	}
-	let previous_direction_x = previous_x / previous_length;
-	let previous_direction_y = previous_y / previous_length;
-	let next_direction_x = next_x / next_length;
-	let next_direction_y = next_y / next_length;
-	let cosine = previous_direction_x * next_direction_x + previous_direction_y * next_direction_y;
-	if cosine < POLYLINE_MITER_MINIMUM_COSINE {
-		return None;
-	}
-	let sine = previous_direction_x * next_direction_y - previous_direction_y * next_direction_x;
-	let inner_length = half_size * sine.abs() / (1.0 + cosine);
-	if inner_length > previous_length.min(next_length) * 0.5 * (1.0 + 1e-6) {
-		return None;
-	}
-	let scale = half_size / (1.0 + cosine);
-	Some((-(previous_direction_y + next_direction_y) * scale, (previous_direction_x + next_direction_x) * scale))
-}
-
-//==============================================================================
-/// 폴리라인의 선분 수. (닫힌 선은 마지막 점과 첫 점을 잇는 선분 하나가 더 있다)
-/// - 두 점의 닫힌 선은 같은 자리를 오가므로 양 끝을 늘인 선분 하나다.
-///
-/// # 인자
-/// - `position_count`: 점 수.
-/// - `is_closed`: 닫힌 선인지.
-///
-/// # 돌려줌
-/// 선분 수. (점이 2 개보다 적으면 0)
-//==============================================================================
-fn read_polyline_segment_count(position_count: usize, is_closed: bool) -> usize {
-	if position_count < 2 {
-		return 0;
-	}
-	if is_closed && position_count > 2 {
-		position_count
-	}
-	else {
-		position_count - 1
-	}
-}
-
-//==============================================================================
-/// 폴리라인의 선분을 정점 버퍼에 들어가는 만큼 적는다. (세그먼트별 두께 확장 쿼드, draw_polyline 이 버퍼가 찰 때마다 그리고 이어 부른다)
-/// - 꺾인 곳은 이웃한 두 쿼드가 꼭짓점을 나눠 갖고(read_polyline_miter), 나눠 가질 수 없는 곳만 반두께 연장으로 이음새를 메운다. 길이가 0 인 선분은 건너뛴다.
-///
-/// # 인자
-/// - `vertex_data`: 적을 정점 버퍼. (정점마다 x, y, u, v, 처음부터 적는다)
-/// - `positions`: 선이 지날 점 목록.
-/// - `half_size`: 선 굵기의 반.
-/// - `is_closed`: 참이면 마지막 점과 첫 점을 잇는다.
-/// - `first_segment_index`: 이번에 처음 적을 선분 번호.
-///
-/// # 돌려줌
-/// (적은 정점 수, 다음에 이어 적을 선분 번호). 다음 선분 번호가 선분 수와 같으면 다 적은 것이다.
-//==============================================================================
-fn write_polyline_vertices(vertex_data: &mut [f32], positions: &[Vector2], half_size: f64, is_closed: bool, first_segment_index: usize) -> (usize, usize) {
-	let segment_count = read_polyline_segment_count(positions.len(), is_closed);
-	let mut offset = 0;
-	let mut vertex_count = 0;
-	let mut segment_index = first_segment_index;
-	while segment_index < segment_count {
-		let start_position = positions[segment_index];
-		let end_position = positions[(segment_index + 1) % positions.len()];
-		let delta_x = end_position.x - start_position.x;
-		let delta_y = end_position.y - start_position.y;
-		let length = (delta_x * delta_x + delta_y * delta_y).sqrt();
-		if length <= 0.0 {
-			segment_index += 1;
-			continue;
-		}
-
-		// 쿼드(삼각형 2개)가 들어갈 자리가 없으면 여기까지.
-		if (vertex_count + 6) * FLOATS_PER_VERTEX > vertex_data.len() {
-			break;
-		}
-
-		let direction_x = delta_x / length;
-		let direction_y = delta_y / length;
-
-		// 양 끝에서 선 가운데로부터 벌어지는 거리와 선 방향으로 늘이는 길이. (꺾인 곳은 이웃 선분과 같은 꼭짓점을 쓰고, 많이 꺾이면 반두께만큼 늘여 메운다)
-		let normal = (-direction_y * half_size, direction_x * half_size);
-		let position_count = positions.len();
-		let mut start_offset = normal;
-		let mut end_offset = normal;
-		let mut start_extension = 0.0;
-		let mut end_extension = 0.0;
-		if is_closed || segment_index > 0 {
-			match read_polyline_miter(positions[(segment_index + position_count - 1) % position_count], start_position, end_position, half_size) {
-				Some(miter) => {
-					start_offset = miter;
-				}
-				None => {
-					start_extension = half_size;
-				}
-			}
-		}
-		if is_closed || segment_index < segment_count - 1 {
-			match read_polyline_miter(start_position, end_position, positions[(segment_index + 2) % position_count], half_size) {
-				Some(miter) => {
-					end_offset = miter;
-				}
-				None => {
-					end_extension = half_size;
-				}
-			}
-		}
-		let extended_start_x = start_position.x - direction_x * start_extension;
-		let extended_start_y = start_position.y - direction_y * start_extension;
-		let extended_end_x = end_position.x + direction_x * end_extension;
-		let extended_end_y = end_position.y + direction_y * end_extension;
-
-		// 쿼드(삼각형 2개) 기록.
-		let segment_values: [f32; 24] = [
-			(extended_start_x + start_offset.0) as f32, (extended_start_y + start_offset.1) as f32, 0.5, 0.5,
-			(extended_end_x + end_offset.0) as f32, (extended_end_y + end_offset.1) as f32, 0.5, 0.5,
-			(extended_start_x - start_offset.0) as f32, (extended_start_y - start_offset.1) as f32, 0.5, 0.5,
-			(extended_start_x - start_offset.0) as f32, (extended_start_y - start_offset.1) as f32, 0.5, 0.5,
-			(extended_end_x + end_offset.0) as f32, (extended_end_y + end_offset.1) as f32, 0.5, 0.5,
-			(extended_end_x - end_offset.0) as f32, (extended_end_y - end_offset.1) as f32, 0.5, 0.5,
-		];
-		vertex_data[offset..offset + 24].copy_from_slice(&segment_values);
-		offset += 24;
-		vertex_count += 6;
-		segment_index += 1;
-	}
-	(vertex_count, segment_index)
-}
-
-//==============================================================================
 /// 정점들이 덮는 영역을 떠 올 영역으로. (원본 measureBackdropRect)
 /// - 변환으로 옮긴 경계 상자를 픽셀 경계로 넓히고 화면으로 자른 GL 픽셀(왼쪽 아래 원점) 영역이다. 화면에 걸치지 않으면 None.
 //==============================================================================
@@ -10050,14 +9898,15 @@ mod tests {
 		for position_index in 0..10 {
 			positions.push(Vector2::create(position_index as f64 * 10.0, 0.0));
 		}
-		let segment_count = read_polyline_segment_count(positions.len(), false);
+		let mut polyline_stroke = PolylineStroke::new();
+		let segment_count = polyline_stroke.build(&compact_polyline_positions(&positions, false), 1.0, false);
 		assert_eq!(segment_count, 9);
 		let mut vertex_data = vec![0.0f32; 24 * FLOATS_PER_VERTEX];
 		let mut written_vertex_count_list = Vec::new();
 		let mut last_end_x = 0.0;
 		let mut segment_index = 0;
 		while segment_index < segment_count {
-			let (vertex_count, next_segment_index) = write_polyline_vertices(&mut vertex_data, &positions, 1.0, false, segment_index);
+			let (vertex_count, next_segment_index) = polyline_stroke.write_vertices(&mut vertex_data, segment_index);
 			assert!(next_segment_index > segment_index);
 			written_vertex_count_list.push(vertex_count);
 			// 이번에 적은 마지막 쿼드의 끝 x. (쿼드의 다섯째 정점이 끝 쪽 + 노멀)
@@ -10069,11 +9918,11 @@ mod tests {
 		// 마지막 선분은 마지막 점(90, 0)에서 끝난다. (열린 선의 끝은 늘이지 않는다)
 		assert_eq!(last_end_x, 90.0);
 
-		// 닫힌 선은 마지막 점과 첫 점을 잇는 선분이 하나 더 있고, 길이 0 인 선분은 건너뛴다.
+		// 닫힌 선은 마지막 점과 첫 점을 잇는 선분이 하나 더 있고, 겹친 점은 하나로 줄인다.
 		let closed_positions = [Vector2::create(0.0, 0.0), Vector2::create(0.0, 0.0), Vector2::create(10.0, 0.0), Vector2::create(10.0, 10.0)];
-		let closed_segment_count = read_polyline_segment_count(closed_positions.len(), true);
-		assert_eq!(closed_segment_count, 4);
-		let (closed_vertex_count, closed_next_segment_index) = write_polyline_vertices(&mut vertex_data, &closed_positions, 1.0, true, 0);
+		let closed_segment_count = polyline_stroke.build(&compact_polyline_positions(&closed_positions, true), 1.0, true);
+		assert_eq!(closed_segment_count, 3);
+		let (closed_vertex_count, closed_next_segment_index) = polyline_stroke.write_vertices(&mut vertex_data, 0);
 		assert_eq!(closed_vertex_count, 3 * 6);
 		assert_eq!(closed_next_segment_index, closed_segment_count);
 	}
@@ -10600,6 +10449,36 @@ mod tests {
 				assert!(value_list.iter().filter(|value| **value > 0).count() > 100, "{} 이 그려짐", name);
 				assert!(value_list.iter().all(|value| *value <= 129), "{} 에 두 번 섞인 화소가 있음", name);
 			}
+			// 많이 꺾이거나 선분이 짧은 비치는 선. (칠한 넓이는 원본 시험이 크롬 Canvas2D 로 같은 선을 그려 잰 값, 한 번 섞인 값 128 이 화소 하나)
+			let to_positions = |point_list: &[(f64, f64)]| -> Vec<Vector2> { point_list.iter().map(|point| Vector2::create(point.0, point.1)).collect() };
+			let star_positions: Vec<Vector2> = (0..10).map(|index| {
+				let radian = index as f64 / 5.0 * math::PI;
+				let radius = if index % 2 == 0 { 130.0 } else { 50.0 };
+				Vector2::create(200.0 + radian.cos() * radius, 160.0 + radian.sin() * radius)
+			}).collect();
+			let chart_positions: Vec<Vector2> = (0..24).map(|index| Vector2::create(20.0 + index as f64 * 15.0, 40.0 + (index * 37 % 41 * 6) as f64)).collect();
+			let small_circle_positions: Vec<Vector2> = (0..24).map(|index| {
+				let radian = index as f64 / 12.0 * math::PI;
+				Vector2::create(200.0 + radian.cos() * 10.0, 160.0 + radian.sin() * 10.0)
+			}).collect();
+			let sharp_case_list: Vec<(&str, Vec<Vector2>, f64, bool, f64)> = vec![
+				("뾰족한 꺾은선", to_positions(&[(40.0, 280.0), (120.0, 60.0), (160.0, 280.0), (240.0, 60.0), (262.0, 280.0), (300.0, 60.0), (308.0, 280.0)]), 10.0, false, 13560.26),
+				("깎아 이은 선", to_positions(&[(40.0, 40.0), (340.0, 60.0), (40.0, 80.0)]), 10.0, false, 5650.66),
+				("별", star_positions, 12.0, true, 11312.78),
+				("차트", chart_positions, 3.0, false, 3669.51),
+				("긴 선 사이의 짧은 선", to_positions(&[(40.0, 40.0), (140.0, 40.0), (146.0, 44.0), (148.0, 52.0), (148.0, 200.0), (154.0, 206.0), (300.0, 240.0)]), 20.0, false, 8432.80),
+				("굵기가 변보다 큰 사각형", to_positions(&[(100.0, 100.0), (160.0, 100.0), (160.0, 116.0), (100.0, 116.0)]), 28.0, true, 3872.0),
+				("굵기가 반지름보다 큰 원", small_circle_positions, 30.0, true, 1960.52),
+			];
+			for (name, positions, size, is_closed, reference_area) in sharp_case_list {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.set_stroke_color("rgba(255, 255, 255, 0.5)");
+					graphic.draw_polyline(&positions, size, is_closed);
+				});
+				assert!(value_list.iter().all(|value| *value <= 129), "{} 에 두 번 섞인 화소가 있음", name);
+				let area = value_list.iter().map(|value| *value as f64 / 128.0).sum::<f64>();
+				assert!((area - reference_area).abs() / reference_area < 0.015, "{} 의 넓이가 Canvas2D 와 같음: {} / {}", name, area, reference_area);
+			}
 			// 큰 둥근 모서리의 채운 넓이. (모서리마다 8 조각이면 이상적인 원보다 0.64% 작다)
 			let circle_value_list = capture(&|graphic: &mut Graphic| {
 				graphic.set_fill_color("#ffffff");
@@ -10609,6 +10488,21 @@ mod tests {
 			let ideal_area = math::PI * 150.0 * 150.0;
 			assert!((circle_area - ideal_area).abs() / ideal_area < 0.0015, "큰 둥근 판의 넓이 {} / {}", circle_area, ideal_area);
 			assert_eq!(read_corner_segment_count(30.0), CORNER_SEGMENT_COUNT, "작은 모서리의 분할 수는 그대로");
+			// 선 차트의 그리는 사각형. (범위를 정하면 봉우리의 뾰족한 끝까지, 스스로 잡으면 선 두께의 5 배까지)
+			let mut chart_transform = NodeTransform::default();
+			chart_transform.set_content_size(Vector2::create(160.0, 60.0));
+			for (is_range_fixed, expected_values) in [(true, [-5.0, -123.224, 170.0, 188.224]), (false, [-21.0, -21.0, 202.0, 102.0])] {
+				let mut line_chart = crate::ui::uichart::UILineChart::new();
+				line_chart.set_max_sample_count(5);
+				line_chart.set_line_width(4.0);
+				if is_range_fixed {
+					line_chart.set_value_range(Some(0.0), Some(1.0));
+				}
+				line_chart.set_value_list(&[0.1, 3.0, 0.2, 0.3, 0.4]);
+				let chart_rect = line_chart.calculate_drawn_rect(&chart_transform, &mut graphic).unwrap();
+				let chart_values = [chart_rect.position.x, chart_rect.position.y, chart_rect.size.x, chart_rect.size.y];
+				assert!(chart_values.iter().zip(expected_values.iter()).all(|(value, expected): (&f64, &f64)| (value - expected).abs() < 0.001), "선 차트의 그리는 사각형 {:?} / {:?}", chart_values, expected_values);
+			}
 		}
 
 		/// UI 뒤 흐림 시험 바탕색. (원본 backdropblurchrome 과 같은 값)

@@ -35,6 +35,8 @@ pub mod image;
 pub mod imagetexturecache;
 pub mod inputmanager;
 pub mod pointercursor;
+// 폴리라인 선의 정점 짓기. (Graphic::draw_polyline 이 쓴다)
+pub(crate) mod polylinestroke;
 pub mod qualitysettings;
 pub(crate) mod screenframebuffer;
 pub mod reflection;
