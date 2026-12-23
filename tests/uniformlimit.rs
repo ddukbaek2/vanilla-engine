@@ -5,7 +5,8 @@
 //! - 엔진이 짓는 프로그램마다 기본 블록 유니폼을 vec4 칸으로 센다. (mat4 4 칸, 배열은 원소마다 한 칸 이상, 유니폼 블록은 따로 센다)
 //!   조각 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_TEXTURE_IMAGE_UNITS 16 안인지 본다. (텍스처 유닛 번호가 아니라 한 프로그램이 쓰는 수)
 //!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 하나씩만 켠 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
-//!   바깥선 갈래(굵기 텍스처, 색 텍스처, 바탕색 섞기, 꼭짓점 깊이 밀기)는 하나씩 켠 것과 모두 켠 것을 인스턴스 꼴, 모프 타깃과 짓는다.
+//!   바깥선 갈래(굵기 텍스처, 색 텍스처, 바탕색 섞기, 디졸브, 꼭짓점 깊이 밀기)는 하나씩 켠 것과 모두 켠 것을 인스턴스 꼴, 모프 타깃과 짓는다.
+//!   디졸브 그림자 깊이와 알파 시험 디졸브 그림자 깊이는 인스턴스 꼴, 모프 타깃과, 디졸브 선의 판은 모프 타깃과 짓는다.
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   툰 후처리는 곡선마다 색 표를 건 것과 뺀 합성, 글레어, 모서리 어둠 셋, 캡슐 가림 둘(GTAO 와 곱한 키우기, 캡슐만)을 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -336,7 +337,7 @@ fn main() {
 
 	// 툰 몸 기능 비트: 전부 켠 것(두 낱말 모두), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 켜면 세 정점 셰이더에 TOON_MORPH_GLSL)의 조합.
 	// 몸 기능 갈래 이름. (그리기 낱말 다음 빛 낱말, 엔진의 TOON_DRAW_FEATURE_LIST 와 TOON_LIGHT_FEATURE_LIST 차례, 원본과 같다)
-	let draw_feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation"];
+	let draw_feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve"];
 	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"];
 	let feature_name_list: Vec<&str> = draw_feature_name_list.iter().chain(light_feature_name_list.iter()).copied().collect();
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
@@ -358,7 +359,7 @@ fn main() {
 	let mut sampler_skipped_count = 0;
 	let mut sampler_mismatch_list: Vec<String> = Vec::new();
 	// 더하는 갈래(켤 때만 몸 글에 들어가는 것)는 지울 갈래에 없으면 켠다. (다른 갈래와 같은 뜻: 목록에 없는 갈래는 켠 것, rampRows 와 rampRowControl, 두 매트캡 갈래는 기대는 갈래가 지워지면 엔진이 넣지 않는다, 원본 addedFeatureNameList)
-	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"];
+	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"];
 	let mut build_sources = |source_material: Option<&ToonMaterial>, source_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, disabled_features: &[&str], is_morphed: bool| {
 		let enabled_features: Vec<&str> = added_feature_name_list.iter().copied().filter(|name| !disabled_features.contains(name)).collect();
 		let sources = compose_toon_program_sources_with_enabled_features(source_material, source_layout, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed, false, &enabled_features);
@@ -407,7 +408,7 @@ fn main() {
 		}
 	}
 	// 바깥선 갈래: 하나씩 켠 것과, 모두 켠 것의 인스턴스 꼴과 모프 타깃 조합. (굵기 텍스처는 바깥선 정점 셰이더의 샘플러, 색 텍스처와 바탕색은 조각 셰이더의 샘플러)
-	let outline_feature_name_list = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "outlineVertexDepth"];
+	let outline_feature_name_list = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "dissolve", "outlineVertexDepth"];
 	let build_outline_sources = |source_layout: Option<&ToonInstanceLayout>, is_morphed: bool, outline_features: &[&str]| {
 		let sources = compose_toon_program_sources_with_outline_features(None, source_layout, false, ColorSpace::Gamma, &[], is_morphed, false, &[], outline_features);
 		let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
@@ -420,6 +421,22 @@ fn main() {
 		for is_morphed in [false, true] {
 			build_outline_sources(source_layout, is_morphed, &outline_feature_name_list);
 		}
+	}
+	// 디졸브 그림자 깊이: 알파 시험이 아닌 것과 알파 시험의 인스턴스 꼴과 모프 타깃 조합. (컨트롤 텍스처가 조각 셰이더의 샘플러)
+	for source_layout in [None, Some(&layout)] {
+		for is_morphed in [false, true] {
+			let sources = compose_toon_program_sources_with_depth_features(None, source_layout, false, ColorSpace::Gamma, &[], is_morphed, false, &[], &[], &["dissolve"]);
+			let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+			with_label(&format!("툰 디졸브 그림자 깊이 꼴 {} 모프 {}", source_layout.is_some(), is_morphed), || {
+				ShaderProgram::create_with_attribute_locations(gl, &sources.depth_vertex_shader, &sources.depth_fragment_shader, &attributes).expect("툰 디졸브 그림자 깊이 프로그램 링크");
+				ShaderProgram::create_with_attribute_locations(gl, &sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader, &attributes).expect("툰 알파 시험 디졸브 그림자 깊이 프로그램 링크")
+			});
+		}
+	}
+	// 디졸브 선의 판: 기본과 모프 타깃.
+	for is_morphed in [false, true] {
+		let (vertex_source, fragment_source) = ToonScreenOutline::read_dissolve_program_sources(is_morphed);
+		with_label(&format!("디졸브 선의 판 모프 {}", is_morphed), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &vanilla::TOON_ATTRIBUTE_LOCATIONS).expect("디졸브 선의 판 프로그램 링크"));
 	}
 	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)
 	let toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));

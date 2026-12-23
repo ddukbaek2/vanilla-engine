@@ -442,6 +442,8 @@ pub(crate) struct ShadowCasterRecord {
 	pub(crate) alpha_test_block: u64,
 	/// 알파 시험 드리우개의 바탕 텍스처. (알파 시험이 아니면 None)
 	pub(crate) alpha_test_texture: Option<crate::core::graphic::GlTexture>,
+	/// 디졸브 드리우개의 마스크 텍스처. (원본 record.dissolveTexture, 디졸브가 아니거나 마스크를 주지 않았으면 None)
+	pub(crate) dissolve_texture: Option<crate::core::graphic::GlTexture>,
 	pub(crate) values: Vec<f32>,
 	/// 그대로였던 프레임 수.
 	pub(crate) stable_frame_count: u32,

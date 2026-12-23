@@ -8,7 +8,7 @@
 //! - `VANILLA_DUMP_PROGRAM_SOURCE=<폴더>` 를 주면 이름마다 정점과 조각 글을 <이름의 / 를 _ 로>.vert, .frag 로 쓴다. (표와 다를 때 글을 견줄 때, 원본 판 --dump 와 같은 꼴)
 //! - 떠내는 것:
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
-//!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
+//!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 디졸브(몸, 바깥선, 그림자 깊이 둘 모두, 선형과 모프와 LOD 교차 페이드, 셰이더 조각 재질), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프)와 read_dissolve_program_sources(기본, 모프), ToonVfx::read_program_sources().
 //!     ToonRenderer::read_outline_program_sources(바깥선 갈래 하나씩 켬, 모두 켬, 선형, 모프와 LOD 교차 페이드, 셰이더 조각 재질),
 //!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
@@ -279,6 +279,12 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "toon/outlineon/alllinear", &[ToonRenderer::read_outline_program_sources(None, None, ColorSpace::Linear, false, false, outline_feature_all)], Some(&["outline"]));
 	add_sources(table, "toon/outlineon/allmorphlodfade", &[ToonRenderer::read_outline_program_sources(None, None, gamma, true, true, outline_feature_all)], Some(&["outline"]));
 	add_sources(table, "toon/outlineon/allmaterial", &[ToonRenderer::read_outline_program_sources(Some(&material), None, gamma, false, false, outline_feature_all)], Some(&["outline"]));
+	// 디졸브. (그리기 낱말 하나가 몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이를 모두 바꾼다, 바깥선은 다른 갈래와 모두 켠 것까지, 바깥선 낱말 비트 8)
+	let dissolve_bit = toon_shader.read_material_keyword_bit("dissolve");
+	add_sources(table, "toon/dissolve", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | dissolve_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/dissolvelinear", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, true, Some(draw_feature_all | 16384 | dissolve_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/dissolvematerial", &ToonRenderer::read_variant_program_sources(Some(&material), None, false, gamma, false, Some(draw_feature_all | dissolve_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/outlineon/alldissolve", &[ToonRenderer::read_outline_program_sources(None, None, gamma, false, false, outline_feature_all | 8)], Some(&["outline"]));
 	// 셰이더를 든 재질의 메시 꼴. (Lit 은 빈 것, 모두 켠 것, 키워드 하나씩 켠 것과 칸마다, Unlit 은 빈 것과 모두 켠 것)
 	let lit_shader = ShaderLibrary::find("vanilla/litMesh").expect("메시 꼴 Lit 셰이더");
 	let unlit_shader = ShaderLibrary::find("vanilla/unlit").expect("Unlit 셰이더");
@@ -344,6 +350,7 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "screenoutline/gamma", &ToonScreenOutline::read_program_sources(gamma, false), None);
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
 	add_sources(table, "screenoutline/morph", &ToonScreenOutline::read_program_sources(gamma, true)[9..], Some(&["9"]));
+	add_sources(table, "screenoutline/dissolve", &[ToonScreenOutline::read_dissolve_program_sources(false), ToonScreenOutline::read_dissolve_program_sources(true)], Some(&["line", "morph"]));
 	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
 	// 배경 하늘. (원본 꼴마다, 선형 색 공간은 절차 하늘만)
 	for (path, name) in [(SkyPath::Equirectangular, "equirectangular"), (SkyPath::Cube, "cube"), (SkyPath::Filtered, "filtered"), (SkyPath::Sky, "sky")] {

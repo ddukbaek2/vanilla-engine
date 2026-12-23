@@ -93,7 +93,7 @@ fn draw_frame(gl: &GlContext, renderer: &mut ToonRenderer, scene: &Scene, shadow
 	queue.add_mesh(&scene.box_mesh, &Matrix4::create_translation(0.0, 0.5, 0.0), ToonDrawOptions::default());
 	queue.draw_shadows(gl, renderer, shadow_map);
 	queue.draw_local_shadows(gl, renderer, shadow_atlas);
-	let shadow_bits = queue.read_program_requests(renderer).request_list.iter().filter(|request| request.feature_mask.is_some()).map(|request| request.light_feature_mask & (SOFT_SHADOW_BIT | SHADOW_COMPARE_BIT)).fold(0, |bits, request_bits| bits | request_bits);
+	let shadow_bits = queue.read_program_requests(renderer, false).request_list.iter().filter(|request| request.feature_mask.is_some()).map(|request| request.light_feature_mask & (SOFT_SHADOW_BIT | SHADOW_COMPARE_BIT)).fold(0, |bits, request_bits| bits | request_bits);
 	renderer.set_shadow(Some(shadow_map), 0.7);
 	renderer.set_local_shadows(Some(shadow_atlas), 1.0);
 	unsafe {

@@ -1202,7 +1202,7 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	queue.draw(gl, &mut renderer, &camera);
 	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
 	let linked_set: std::collections::HashSet<(String, String)> = BUILT_SOURCE_LOG.with(|log| log.borrow().iter().cloned().collect());
-	let request_list = queue.read_program_requests(&renderer).request_list;
+	let request_list = queue.read_program_requests(&renderer, false).request_list;
 	let color_space = renderer.get_color_space();
 	let mut expected_set: std::collections::HashSet<(String, String)> = ToonRenderer::read_program_sources().into_iter().collect();
 	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, no_alpha_test_count: 0, no_point_lights_count: 0, no_specular_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };

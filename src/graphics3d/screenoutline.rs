@@ -65,6 +65,8 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space, C
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
 use crate::graphics3d::renderer3d::{create_shifted_matrix, read_matrix_determinant};
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
+use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
 use crate::graphics3d::shader::ShaderPassSources;
@@ -84,6 +86,11 @@ const COMPOSITE_LINE_TEXTURE_UNIT: u32 = 6;
 const COMPOSITE_DEPTH_TEXTURE_UNIT: u32 = 7;
 /// 모프 타깃 텍스처 유닛. (선의 판 정점 셰이더, ToonRenderer 의 모프 유닛과 같은 22)
 const LINE_MORPH_TEXTURE_UNIT: u32 = 22;
+/// 디졸브 마스크로 읽는 컨트롤 텍스처 유닛. (디졸브 선의 판만 쓴다, 툰 렌더러의 컨트롤 텍스처와 같은 유닛)
+const LINE_CONTROL_TEXTURE_UNIT: u32 = 21;
+/// 선의 판 변형 번호의 모프 비트와 디졸브 비트. (ensure_line_variant)
+const LINE_VARIANT_MORPH: usize = 1;
+const LINE_VARIANT_DISSOLVE: usize = 2;
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -157,14 +164,34 @@ pub struct LineDrawOptions<'a> {
 	pub has_crease_line: bool,
 	/// 모형 행렬 앞에 거는 f64 월드 옮김. ([x, y, z], None 이면 없음, ToonDrawOptions 의 world_offset 과 같은 것, 원본 worldOffset)
 	pub world_offset: Option<[f64; 3]>,
+	/// 디졸브가 녹는 차례를 읽는 곳. (ToonDrawOptions 의 dissolve_mode 와 같은 것을 주면 몸이 녹은 자리에 선이 남지 않는다, 기본 None 이면 끔, 원본 dissolveMode)
+	pub dissolve_mode: ToonDissolveMode,
+	/// 디졸브 진행. (0 ~ 1, 기본 0, 원본 dissolveAmount)
+	pub dissolve_amount: f64,
+	/// 녹는 경계의 부드러움. (기본 0.01, 원본 dissolveFeather)
+	pub dissolve_feather: f64,
+	/// 디졸브 원점. (기본 [0, 0, 0], 원본 dissolveOrigin)
+	pub dissolve_origin: [f64; 3],
+	/// 디졸브 방향. (기본 [0, 1, 0], 원본 dissolveDirection)
+	pub dissolve_direction: [f64; 3],
+	/// 디졸브 잡음의 세기. (기본 0, 원본 dissolveNoiseStrength)
+	pub dissolve_noise_strength: f64,
+	/// 디졸브 잡음 자리의 배. (기본 8, 원본 dissolveNoiseScale)
+	pub dissolve_noise_scale: f64,
+	/// 컨트롤 텍스처. (dissolve_mode 가 Mask 일 때 A 를 읽는다, None 이면 흰색, 원본 controlTexture)
+	pub control_texture: Option<GlTexture>,
+	/// 마스크의 텍스처 좌표 옮김. ([u 옮김, v 옮김, u 배, v 배], 기본 [0, 0, 1, 1], 원본 uvTransform)
+	pub uv_transform: [f64; 4],
+	/// 마스크의 상자 투영 배. (0 이면 끔, 원본 boxProjectionScale)
+	pub box_projection_scale: f64,
 }
 
 impl Default for LineDrawOptions<'_> {
 	//==============================================================================
-	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬)
+	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬, 디졸브 끔)
 	//==============================================================================
 	fn default() -> Self {
-		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None }
+		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0 }
 	}
 }
 
@@ -249,6 +276,19 @@ pub struct LineTarget {
 }
 
 //==============================================================================
+/// 모프나 디졸브를 넣은 선의 판 프로그램 칸. (원본 #lineVariants 의 칸)
+//==============================================================================
+struct LineVariant {
+	program: ShaderProgram,
+	/// 올린 instanced, instanceLineIds, skinned, lineFlags. (같으면 건너뜀, begin_line_ids 가 잊는다)
+	uniform_values: [f32; 4],
+	/// 이번 프레임 보기와 투영을 아직 안 올렸는지.
+	is_frame_dirty: bool,
+	/// 올린 instanceOrigin. (새 프로그램의 유니폼은 0 이다)
+	instance_origin: [f64; 3],
+}
+
+//==============================================================================
 /// 선의 판 자동 인스턴싱 묶음 자리. (원본 #batchSlots 의 칸)
 //==============================================================================
 struct LineBatchSlot {
@@ -313,15 +353,13 @@ struct SavedState {
 //==============================================================================
 pub struct ScreenOutline {
 	line_program: ShaderProgram,
-	/// 모프 타깃을 거는 선의 판 프로그램. (처음 모프 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 모프 없이 그린다)
-	line_morph_program: Option<Result<ShaderProgram, String>>,
-	/// 미리 짓기가 컴파일을 맡겨 둔 모프 선의 판 프로그램. (ToonRenderer::prewarm_draw_queue, 처음 모프 그리기나 prepare_morph_program 이 끝내 쓴다)
-	pending_line_morph_program: Option<ShaderProgram>,
-	/// 모프 선의 판에 올린 instanced, instanceLineIds, skinned, lineFlags. (같으면 건너뜀, begin_line_ids 가 잊는다)
-	line_morph_uniform_values: [f32; 4],
-	/// 모프 선의 판에 이번 프레임 보기와 투영을 아직 안 올렸는지.
-	is_line_morph_frame_dirty: bool,
-	/// 이번 프레임의 보기와 투영. (모프 선의 판에 올린다)
+	/// 모프나 디졸브를 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_MORPH 와 LINE_VARIANT_DISSOLVE 의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
+	line_variants: [Option<Result<LineVariant, String>>; 4],
+	/// 미리 짓기가 컴파일을 맡겨 둔 선의 판 프로그램. (원본 #pendingLinePrograms, 같은 자리, ToonRenderer::prewarm_draw_queue, 처음 그런 그리기나 prepare_morph_program, prepare_dissolve_program 이 끝내 쓴다)
+	pending_line_programs: [Option<ShaderProgram>; 4],
+	/// 디졸브 마스크를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
+	white_texture: Option<GlTexture>,
+	/// 이번 프레임의 보기와 투영. (모프, 디졸브 선의 판에 올린다)
 	line_view_projection_matrix: Matrix4,
 	seed_program: ShaderProgram,
 	seed_gather_program: ShaderProgram,
@@ -358,8 +396,6 @@ pub struct ScreenOutline {
 	render_origin: Option<[f64; 3]>,
 	/// 선의 판 프로그램에 올린 instanceOrigin. (원본 #lineInstanceOrigin, GL 처음 값 0)
 	line_instance_origin: [f64; 3],
-	/// 모프 선의 판 프로그램에 올린 instanceOrigin. (원본 #lineMorphInstanceOrigin)
-	line_morph_instance_origin: [f64; 3],
 	saved_state: Option<SavedState>,
 	is_drawing_line_ids: bool,
 	instance_data: Vec<f32>,
@@ -546,6 +582,29 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 디졸브 선의 판 셰이더 소스. (디졸브를 켠 그리기를 선의 판에 그리는 프로그램, ShaderWarmer 로 미리 링크할 때, read_program_sources 의 첫째나 모프 선의 판의 디졸브 짝, 원본 readDissolveProgramSources)
+	///
+	/// # 인자
+	/// - `is_morphed`: 모프 타깃을 거는 선의 판인지. (원본 기본 false)
+	///
+	/// # 돌려줌
+	/// (정점 셰이더, 조각 셰이더). (어트리뷰트 자리는 번호 셰이더와 같다, 원본은 하나를 담은 배열)
+	///
+	/// # 예제
+	/// ```rust
+	/// use vanilla::ScreenOutline;
+	///
+	/// let (vertex_source, fragment_source) = ScreenOutline::read_dissolve_program_sources(false);
+	/// assert!(vertex_source.contains("dissolvePosition") && fragment_source.contains("discard"));
+	/// assert!(ScreenOutline::read_dissolve_program_sources(true).0.contains("applyMorphTargets"));
+	/// ```
+	//==============================================================================
+	pub fn read_dissolve_program_sources(is_morphed: bool) -> (String, String) {
+		let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, true));
+		(String::from(vertex_shader), String::from(fragment_shader))
+	}
+
+	//==============================================================================
 	/// 생성. (아홉 프로그램과 빈 버텍스 어레이를 짓는다, 선의 판은 첫 begin_line_ids 에서, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -582,10 +641,9 @@ impl ScreenOutline {
 		let empty_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl)? };
 		Ok(ScreenOutline {
 			line_program,
-			line_morph_program: None,
-			pending_line_morph_program: None,
-			line_morph_uniform_values: [f32::NAN; 4],
-			is_line_morph_frame_dirty: true,
+			line_variants: [None, None, None, None],
+			pending_line_programs: [None, None, None, None],
+			white_texture: None,
 			line_view_projection_matrix: Matrix4::create_identity(),
 			seed_program,
 			seed_gather_program,
@@ -613,7 +671,6 @@ impl ScreenOutline {
 			frame: None,
 			render_origin: None,
 			line_instance_origin: [0.0; 3],
-			line_morph_instance_origin: [0.0; 3],
 			saved_state: None,
 			is_drawing_line_ids: false,
 			instance_data: Vec::new(),
@@ -1103,8 +1160,10 @@ impl ScreenOutline {
 			gl.uniform_matrix_4_f32_slice(self.line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 		}
 		self.line_uniform_values.set([f32::NAN; 4]);
-		self.line_morph_uniform_values = [f32::NAN; 4];
-		self.is_line_morph_frame_dirty = true;
+		for line_variant in self.line_variants.iter_mut().flatten().flatten() {
+			line_variant.uniform_values = [f32::NAN; 4];
+			line_variant.is_frame_dirty = true;
+		}
 		self.line_view_projection_matrix = view_projection_matrix;
 		true
 	}
@@ -1382,26 +1441,32 @@ impl ScreenOutline {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>) {
-		// 모프 가중치를 쓰는 그리기는 모프 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (툰 몸과 같은 가림, read_active_morph_weights)
+		// 모프 가중치나 디졸브를 쓰는 그리기는 그 갈래를 넣은 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (툰 몸과 같은 가림, read_active_morph_weights, ToonDissolve::read_amount)
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
-		let is_morphed = morph.is_some() && self.ensure_line_morph_program(gl);
-		let line_program = match (is_morphed, self.line_morph_program.as_ref()) {
-			(true, Some(Ok(line_morph_program))) => {
-				line_morph_program
-			}
-			_ => {
-				&self.line_program
-			}
-		};
-		if let (true, Some((morph, morph_weights))) = (is_morphed, morph) {
-			line_program.use_program(gl);
-			if self.is_line_morph_frame_dirty {
+		let dissolve = ToonDissolve::from_line_options(&options);
+		let is_dissolved = dissolve.read_amount() > 0.0;
+		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) + (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 });
+		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
+		if is_dissolved && is_variant && dissolve.read_mask_texture().is_none() {
+			self.ensure_white_texture(gl);
+		}
+		let white_texture = self.white_texture;
+		let view_projection_matrix = self.line_view_projection_matrix;
+		let mut line_variant = if is_variant { self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok()) } else { None };
+		if let Some(line_variant) = line_variant.as_mut() {
+			line_variant.program.use_program(gl);
+			if line_variant.is_frame_dirty {
 				unsafe {
-					gl.uniform_matrix_4_f32_slice(line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &self.line_view_projection_matrix.elements);
+					gl.uniform_matrix_4_f32_slice(line_variant.program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 				}
-				self.is_line_morph_frame_dirty = false;
+				line_variant.is_frame_dirty = false;
 			}
-			ScreenOutline::upload_line_morph_uniforms(gl, line_program, morph, morph_weights);
+			if let Some((morph, morph_weights)) = morph {
+				ScreenOutline::upload_line_morph_uniforms(gl, &line_variant.program, morph, morph_weights);
+			}
+			if is_dissolved {
+				ScreenOutline::upload_line_dissolve_uniforms(gl, &line_variant.program, &dissolve, white_texture);
+			}
 		}
 		let is_skinned = mesh.is_skinned() && options.joint_matrices.is_some();
 		let (_, body_index_count) = mesh.get_body();
@@ -1409,10 +1474,18 @@ impl ScreenOutline {
 		let remaining_count = body_index_count as usize - index_start;
 		let index_count = options.index_count.unwrap_or(remaining_count).min(remaining_count);
 		let line_flags = if options.has_crease_line { 1.0 } else { 0.0 } + if options.has_screen_outline { 2.0 } else { 0.0 };
+		let is_base_program = line_variant.is_none();
+		let (line_program, line_uniform_values, written_origin) = match line_variant {
+			Some(line_variant) => {
+				(&line_variant.program, &mut line_variant.uniform_values, &mut line_variant.instance_origin)
+			}
+			None => {
+				(&self.line_program, self.line_uniform_values.get_mut(), &mut self.line_instance_origin)
+			}
+		};
 		unsafe {
 			gl.uniform_matrix_4_f32_slice(line_program.get_uniform_location(gl, "modelMatrix").as_ref(), false, &model_matrix.elements);
 			// 그리기마다 거의 같은 넷은 바뀔 때만 올린다. (begin_line_ids 가 잊는다)
-			let mut line_uniform_values = if is_morphed { self.line_morph_uniform_values } else { self.line_uniform_values.get() };
 			let instanced_value = if instance_count > 0 { 1.0 } else { 0.0 };
 			let line_id_source_value = line_id_source as f32;
 			let skinned_value = if is_skinned { 1.0 } else { 0.0 };
@@ -1432,7 +1505,6 @@ impl ScreenOutline {
 			// 인스턴스 행렬의 옮김. (올린 값과 다를 때만, 쓰지 않으면 GL 부름이 예전과 같다)
 			if instance_count > 0 {
 				let origin = instance_origin.unwrap_or([0.0; 3]);
-				let written_origin = if is_morphed { &mut self.line_morph_instance_origin } else { &mut self.line_instance_origin };
 				if *written_origin != origin {
 					*written_origin = origin;
 					gl.uniform_3_f64(line_program.get_uniform_location(gl, "instanceOrigin").as_ref(), origin[0], origin[1], origin[2]);
@@ -1442,17 +1514,11 @@ impl ScreenOutline {
 				line_uniform_values[3] = line_flags as f32;
 				gl.uniform_1_f64(line_program.get_uniform_location(gl, "lineFlags").as_ref(), line_flags);
 			}
-			if is_morphed {
-				self.line_morph_uniform_values = line_uniform_values;
-			}
-			else {
-				self.line_uniform_values.set(line_uniform_values);
-			}
 			if let (true, Some(joint_matrices)) = (is_skinned, options.joint_matrices) {
 				self.joint_block_buffer.upload(gl, joint_matrices);
 			}
 			if index_count == 0 {
-				if is_morphed {
+				if !is_base_program {
 					self.line_program.use_program(gl);
 				}
 				return;
@@ -1473,48 +1539,59 @@ impl ScreenOutline {
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CCW);
 			}
-			if is_morphed {
+			if !is_base_program {
 				self.line_program.use_program(gl);
 			}
 		}
 	}
 
 	//==============================================================================
-	/// 모프 선의 판 프로그램 짓기. (원본 readLineMorphProgram, 없으면 짓는다, 샘플러는 모프 유닛)
-	/// - 짓지 못하면 한 번 알리고 그 뒤로는 모프 없이 그린다. (원본은 던진다)
+	/// 모프나 디졸브를 넣은 선의 판 프로그램 짓기. (원본 readLineVariant, 없으면 짓는다, 샘플러는 모프 유닛과 컨트롤 텍스처 유닛)
+	/// - 짓지 못하면 한 번 알리고 그 뒤로는 그 갈래 없이 그린다. (원본은 던진다)
 	///
 	/// # 돌려줌
 	/// 지어 둔 프로그램이 있으면 true.
 	//==============================================================================
-	fn ensure_line_morph_program(&mut self, gl: &GlContext) -> bool {
-		if self.line_morph_program.is_none() {
+	fn ensure_line_variant(&mut self, gl: &GlContext, variant_index: usize) -> bool {
+		if self.line_variants[variant_index].is_none() {
 			// 미리 짓기가 컴파일을 맡겨 둔 것이 있으면 그것을 끝내 쓴다. (아직 안 끝났으면 여기서 기다린다, 동작은 그 자리에서 짓는 것과 같다)
-			let built = match self.pending_line_morph_program.take() {
+			let built = match self.pending_line_programs[variant_index].take() {
 				Some(pending_program) => {
 					pending_program.finish_build(gl).map(|_| pending_program)
 				}
 				None => {
-					ShaderProgram::create_with_attribute_locations(gl, LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations())
+					let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
+					ShaderProgram::create_with_attribute_locations(gl, vertex_shader, fragment_shader, &read_line_attribute_locations())
 				}
 			};
-			match built.as_ref() {
-				Ok(line_morph_program) => {
+			self.line_variants[variant_index] = Some(match built {
+				Ok(program) => {
 					unsafe {
 						let previous_program = crate::graphics3d::read_program_binding(gl);
-						line_morph_program.use_program(gl);
-						gl.uniform_1_i32(line_morph_program.get_uniform_location(gl, "morphTexture").as_ref(), LINE_MORPH_TEXTURE_UNIT as i32);
+						program.use_program(gl);
+						for (name, unit) in [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT)] {
+							if let Some(location) = program.get_uniform_location(gl, name) {
+								gl.uniform_1_i32(Some(&location), unit as i32);
+							}
+						}
 						crate::core::glstatecache::use_program(gl, previous_program);
 					}
+					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
 				}
 				Err(error) => {
-					eprintln!("[ScreenOutline] 모프 선의 판 셰이더를 짓지 못해 모프 없이 그린다. {}", error);
+					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
+					Err(error)
 				}
-			}
-			self.line_morph_program = Some(built);
-			self.line_morph_instance_origin = [0.0; 3]; // 새 프로그램의 유니폼은 0 이다.
-			self.is_line_morph_frame_dirty = true;
+			});
 		}
-		matches!(self.line_morph_program, Some(Ok(_)))
+		matches!(self.line_variants[variant_index], Some(Ok(_)))
+	}
+
+	//==============================================================================
+	/// 모프나 디졸브를 넣은 선의 판 프로그램 미리 짓기. (원본 prepareLineProgram, 짓지 못하면 false)
+	//==============================================================================
+	pub(crate) fn prepare_line_program(&mut self, gl: &GlContext, is_morphed: bool, is_dissolved: bool) -> bool {
+		self.ensure_line_variant(gl, read_line_variant_index(is_morphed, is_dissolved))
 	}
 
 	//==============================================================================
@@ -1541,28 +1618,83 @@ impl ScreenOutline {
 	/// ```
 	//==============================================================================
 	pub fn prepare_morph_program(&mut self, gl: &GlContext) -> bool {
-		self.ensure_line_morph_program(gl)
+		self.prepare_line_program(gl, true, false)
 	}
 
 	//==============================================================================
-	/// 모프 선의 판 프로그램의 컴파일 맡기기. (원본 startLineMorphProgramBuild, ToonRenderer::prewarm_draw_queue 의 맡기는 길이 부른다, 이미 지었거나 맡겼으면 하지 않는다)
+	/// 디졸브 선의 판 프로그램 미리 짓기. (처음 디졸브 그리기의 멈춤을 피할 때, 원본 prepareDissolveProgram)
+	/// - 그리기 줄의 미리 짓기(ToonRenderer::prewarm_draw_queue)는 선의 판에 dissolve_mode 를 준 것이 담겼으면 이것을 맡아 짓는다. 그리기 줄 없이 그리는 게임이 부른다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `is_morphed`: 모프 타깃을 거는 디졸브 선의 판인지. (원본 기본 false, 모프 가중치를 쓸 모형은 true 로도 한 번 부른다)
+	///
+	/// # 돌려줌
+	/// 짓지 못하면 false. (한 번 알리고 그 뒤로는 디졸브 없이 그린다)
+	///
+	/// # 예제
+	/// 녹아 사라질 모형을 불러온 뒤 디졸브 선의 판을 미리 짓기
+	/// ```rust,no_run
+	/// use vanilla::ScreenOutline;
+	///
+	/// fn prepare(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut screen_outline = ScreenOutline::new(gl)?;
+	/// 	assert!(screen_outline.prepare_dissolve_program(gl, false), "dissolve line program is not ready");
+	/// 	screen_outline.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn prepare_dissolve_program(&mut self, gl: &GlContext, is_morphed: bool) -> bool {
+		self.prepare_line_program(gl, is_morphed, true)
+	}
+
+	//==============================================================================
+	/// 모프나 디졸브를 넣은 선의 판 프로그램의 컴파일 맡기기. (원본 startLineProgramBuild, ToonRenderer::prewarm_draw_queue 의 맡기는 길이 부른다, 이미 지었거나 맡겼으면 하지 않는다)
 	///
 	/// # 돌려줌
 	/// 새로 맡겼으면 true.
 	//==============================================================================
-	pub(crate) fn start_line_morph_program_build(&mut self, gl: &GlContext) -> bool {
-		if self.line_morph_program.is_some() || self.pending_line_morph_program.is_some() {
+	pub(crate) fn start_line_program_build(&mut self, gl: &GlContext, is_morphed: bool, is_dissolved: bool) -> bool {
+		let variant_index = read_line_variant_index(is_morphed, is_dissolved);
+		if self.line_variants[variant_index].is_some() || self.pending_line_programs[variant_index].is_some() {
 			return false;
 		}
-		match ShaderProgram::create_deferred(gl, LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations()) {
+		let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
+		match ShaderProgram::create_deferred(gl, vertex_shader, fragment_shader, &read_line_attribute_locations()) {
 			Ok(pending_program) => {
-				self.pending_line_morph_program = Some(pending_program);
+				self.pending_line_programs[variant_index] = Some(pending_program);
 				true
 			}
 			Err(_) => {
 				// 컨텍스트를 잃은 탓 같은 실패는 그릴 때 다시 짓고 알린다.
 				false
 			}
+		}
+	}
+
+	//==============================================================================
+	/// 디졸브 유니폼 올리기와 마스크 텍스처 묶기. (원본 uploadLineDissolveUniforms, 그 프로그램을 쓴 뒤, ToonRenderer 의 디졸브 유니폼과 같은 값, 마스크를 주지 않은 그리기는 흰 텍스처)
+	//==============================================================================
+	fn upload_line_dissolve_uniforms(gl: &GlContext, line_program: &ShaderProgram, dissolve: &ToonDissolve, white_texture: Option<GlTexture>) {
+		let values = dissolve.read_uniform_values(false);
+		unsafe {
+			for (index, name) in DISSOLVE_UNIFORM_NAMES.iter().enumerate() {
+				let offset = index * 4;
+				gl.uniform_4_f64(line_program.get_uniform_location(gl, name).as_ref(), values[offset], values[offset + 1], values[offset + 2], values[offset + 3]);
+			}
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LINE_CONTROL_TEXTURE_UNIT);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, dissolve.read_mask_texture().or(white_texture));
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
+	}
+
+	//==============================================================================
+	/// 1 x 1 흰 텍스처가 있게 하기. (원본 createWhiteTexture, 디졸브 선의 판의 마스크를 주지 않은 그리기, 짓지 못하면 None 이라 다음에 다시 짓는다)
+	//==============================================================================
+	fn ensure_white_texture(&mut self, gl: &GlContext) {
+		if self.white_texture.is_none() {
+			self.white_texture = crate::graphics3d::renderer3d::upload_texture(gl, 1, 1, &[255, 255, 255, 255], crate::graphics3d::renderer3d::ToonTextureOptions { is_mipmapped: false, ..crate::graphics3d::renderer3d::ToonTextureOptions::default() }, ColorSpace::Gamma).ok();
 		}
 	}
 
@@ -2332,11 +2464,16 @@ impl ScreenOutline {
 			crate::core::glstatecache::delete_vertex_array(gl, self.empty_vertex_array);
 		}
 		self.line_program.destroy(gl);
-		if let Some(Ok(line_morph_program)) = self.line_morph_program.take() {
-			line_morph_program.destroy(gl);
+		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).flatten() {
+			line_variant.program.destroy(gl);
 		}
-		if let Some(pending_line_morph_program) = self.pending_line_morph_program.take() {
-			pending_line_morph_program.destroy(gl);
+		for pending_program in self.pending_line_programs.iter_mut().filter_map(|pending_program| pending_program.take()) {
+			pending_program.destroy(gl);
+		}
+		if let Some(white_texture) = self.white_texture.take() {
+			unsafe {
+				crate::core::glstatecache::delete_texture(gl, white_texture);
+			}
 		}
 		self.seed_program.destroy(gl);
 		self.seed_gather_program.destroy(gl);
@@ -2427,13 +2564,32 @@ fn read_line_attribute_locations() -> Vec<(&'static str, u32)> {
 }
 
 //==============================================================================
+/// 선의 판 변형 번호. (LINE_VARIANT_MORPH 와 LINE_VARIANT_DISSOLVE 의 합, 0 은 기본 선의 판)
+//==============================================================================
+fn read_line_variant_index(is_morphed: bool, is_dissolved: bool) -> usize {
+	(if is_morphed { LINE_VARIANT_MORPH } else { 0 }) + (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 })
+}
+
+//==============================================================================
+/// 선의 판 변형의 (정점, 조각) 소스. (원본 composeLineVertexShader 와 composeLineFragmentShader)
+//==============================================================================
+fn read_line_variant_sources(variant_index: usize) -> (&'static str, &'static str) {
+	match (variant_index & LINE_VARIANT_MORPH != 0, variant_index & LINE_VARIANT_DISSOLVE != 0) {
+		(false, false) => (LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER),
+		(true, false) => (LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER),
+		(false, true) => (LINE_DISSOLVE_VERTEX_SHADER, LINE_DISSOLVE_FRAGMENT_SHADER),
+		(true, true) => (LINE_MORPH_DISSOLVE_VERTEX_SHADER, LINE_DISSOLVE_FRAGMENT_SHADER),
+	}
+}
+
+//==============================================================================
 /// DepthNormals 패스의 소스 읽기. (원본 readDepthNormalsProgramSources, 선의 판에 노멀, 선 번호, 깊이를 그리는 프로그램, 셰이더가 ShaderPass::DepthNormals 로 낸다)
 /// - 재질의 셰이더가 이 패스를 내면 그리기 줄이 그 그리기를 선의 판에 그린다. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 URP 의 DepthNormals 패스)
-/// - 지금 엔진 셰이더 가운데 vanilla/toon 이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프면 모프 선의 판 프로그램)과 글이 바이트까지 같다.
+/// - 지금 엔진 셰이더 가운데 vanilla/toon 이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프면 모프, 디졸브면 디졸브 선의 판 프로그램)과 글이 바이트까지 같다.
 //==============================================================================
-pub(crate) fn read_depth_normals_program_sources(is_morphed: bool) -> ShaderPassSources {
-	let vertex_shader = if is_morphed { LINE_MORPH_VERTEX_SHADER } else { LINE_VERTEX_SHADER };
-	ShaderPassSources { vertex_shader: String::from(vertex_shader), fragment_shader: String::from(LINE_FRAGMENT_SHADER), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
+pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool) -> ShaderPassSources {
+	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved));
+	ShaderPassSources { vertex_shader: String::from(vertex_shader), fragment_shader: String::from(fragment_shader), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
 }
 
 // @shaders-begin
@@ -2441,7 +2597,7 @@ pub(crate) fn read_depth_normals_program_sources(is_morphed: bool) -> ShaderPass
 /// - instanceLineIds: 0 이면 공통 번호, 1 이면 틴트 칸의 x (draw_mesh_instanced 가 담은 것), 2 면 인스턴스 버퍼의 instanceLineId (draw_mesh_instance_buffer).
 /// - 모프 판은 모프 타깃(TOON_MORPH_GLSL)을 뼈대보다 먼저 건다. (툰 몸과 같은 자리, 같은 노멀, 모서리 어둠이 읽는 판도 이것) 모프가 없는 판은 모프를 넣기 전과 글이 바이트까지 같다.
 macro_rules! line_vertex_shader_source {
-	($morph_chunk:expr, $morph_lines:expr, $normal_name:expr, $position_name:expr) => {
+	($dissolve_head:expr, $dissolve_lines:expr, $morph_chunk:expr, $morph_lines:expr, $normal_name:expr, $position_name:expr) => {
 		concat!("#version 300 es
 in vec3 vertexPosition;
 in vec3 vertexNormal;
@@ -2453,7 +2609,7 @@ in vec4 instanceMatrix2;
 in vec4 instanceMatrix3;
 in vec4 instanceTint;
 in float instanceLineId;
-", joint_block_glsl_source!(), "
+", $dissolve_head, joint_block_glsl_source!(), "
 uniform float skinned;
 uniform float instanced;
 uniform float instanceLineIds;
@@ -2470,7 +2626,7 @@ flat out float surfaceLineId;
 	return jointMatrices[int(vertexJoints.x)] * vertexWeights.x + jointMatrices[int(vertexJoints.y)] * vertexWeights.y + jointMatrices[int(vertexJoints.z)] * vertexWeights.z + jointMatrices[int(vertexJoints.w)] * vertexWeights.w;
 }
 void main() {
-", $morph_lines, "	mat4 skinMatrix = readSkinMatrix();
+", $dissolve_lines, $morph_lines, "	mat4 skinMatrix = readSkinMatrix();
 	mat4 objectMatrix = instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz + instanceOrigin, 1.0)) : modelMatrix;
 	worldNormal = transpose(inverse(mat3(objectMatrix) * mat3(skinMatrix))) * ", $normal_name, ";
 	surfaceLineId = instanced < 0.5 || instanceLineIds < 0.5 ? lineId : (instanceLineIds < 1.5 ? instanceTint.x : instanceLineId);
@@ -2479,11 +2635,18 @@ void main() {
 ")
 	};
 }
-const LINE_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", "vertexNormal", "vertexPosition");
+const LINE_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", "", "", "vertexNormal", "vertexPosition");
+/// 디졸브가 읽는 모형의 처음 자리와 텍스처 좌표를 넘기는 선의 판 정점 셰이더. (처음 디졸브 그리기 때 짓는다, toondissolve.rs)
+const LINE_DISSOLVE_VERTEX_SHADER: &str = line_vertex_shader_source!(concat!("in vec4 vertexUv;\n", dissolve_vertex_head_glsl_source!()), dissolve_vertex_body_glsl_source!(), "", "", "vertexNormal", "vertexPosition");
+/// 모프 타깃을 걸고 디졸브를 넣은 선의 판 정점 셰이더.
+const LINE_MORPH_DISSOLVE_VERTEX_SHADER: &str = line_vertex_shader_source!(concat!("in vec4 vertexUv;\n", dissolve_vertex_head_glsl_source!()), dissolve_vertex_body_glsl_source!(), toon_morph_glsl_source!(), "\tvec3 morphedPosition = vertexPosition;\n\tvec3 morphedNormal = vertexNormal;\n\tapplyMorphTargets(morphedPosition, morphedNormal);\n", "morphedNormal", "morphedPosition");
 /// 모프 타깃을 거는 선의 판 정점 셰이더. (처음 모프 그리기 때 짓는다)
-pub(crate) const LINE_MORPH_VERTEX_SHADER: &str = line_vertex_shader_source!(toon_morph_glsl_source!(), "\tvec3 morphedPosition = vertexPosition;\n\tvec3 morphedNormal = vertexNormal;\n\tapplyMorphTargets(morphedPosition, morphedNormal);\n", "morphedNormal", "morphedPosition");
+pub(crate) const LINE_MORPH_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", toon_morph_glsl_source!(), "\tvec3 morphedPosition = vertexPosition;\n\tvec3 morphedNormal = vertexNormal;\n\tapplyMorphTargets(morphedPosition, morphedNormal);\n", "morphedNormal", "morphedPosition");
 
-const LINE_FRAGMENT_SHADER: &str = "#version 300 es
+/// 선의 판의 조각 셰이더. (원본 composeLineFragmentShader 의 두 판, 디졸브 판은 툰 몸이 녹은 자리를 버린다)
+macro_rules! line_fragment_shader_source {
+	($dissolve_chunk:expr, $dissolve_lines:expr) => {
+		concat!("#version 300 es
 precision highp float;
 in vec3 worldNormal;
 flat in float surfaceLineId;
@@ -2492,15 +2655,19 @@ out vec4 fragmentLine;
 vec2 wrapOctahedron(vec2 value) {
 	return (1.0 - abs(value.yx)) * vec2(value.x >= 0.0 ? 1.0 : -1.0, value.y >= 0.0 ? 1.0 : -1.0);
 }
-void main() {
-	vec3 normal = normalize(worldNormal);
+", $dissolve_chunk, "void main() {
+", $dissolve_lines, "	vec3 normal = normalize(worldNormal);
 	normal /= abs(normal.x) + abs(normal.y) + abs(normal.z);
 	vec2 folded = normal.y >= 0.0 ? normal.xz : wrapOctahedron(normal.xz);
 	float lowPart = mod(surfaceLineId, 256.0);
 	float highPart = mod(floor(surfaceLineId / 256.0), 64.0);
 	fragmentLine = vec4(folded * 0.5 + 0.5, lowPart / 255.0, (highPart + lineFlags * 64.0) / 255.0);
 }
-";
+")
+	};
+}
+const LINE_FRAGMENT_SHADER: &str = line_fragment_shader_source!("", "");
+const LINE_DISSOLVE_FRAGMENT_SHADER: &str = line_fragment_shader_source!(concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!()), "\tapplyDissolve(readDissolveValue());\n");
 
 const SCREEN_TRIANGLE_VERTEX_SHADER: &str = "#version 300 es
 const vec2 TRIANGLE_POINTS[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));

@@ -46,7 +46,7 @@
 //!   첫째 겹은 hair_highlight_color [r, g, b] sRGB (기본 흰색), hair_highlight_exponent (기본 80), hair_highlight_shift (기본 0.1, 접선을 노멀 쪽으로 옮겨 띠를 결을 따라 옮김)이다.
 //!   둘째 겹은 hair_highlight_secondary_color (기본 [1, 0.9, 0.8]), hair_highlight_secondary_exponent (기본 20), hair_highlight_secondary_shift (기본 -0.1)이다. hair_highlight_feather (기본 0.1) 는 띠 경계의 부드러움이다.
 //!   hair_shift_texture 는 R 을 텍셀마다 두 겹의 이동에 더하는 잡음이다. (0 ~ 1 을 -0.5 ~ 0.5 로, is_color_data false) 해의 받는 몫과 해 빛색을 곱해 하이라이트에 더하니 specular_scale 과 마스크 텍스처의 R 이 같이 곱해진다.
-//!   control_texture 는 채널마다 다른 값을 묶은 컨트롤 텍스처다. (색 자료가 아니니 is_color_data false, UV 는 노멀 맵과 같다) R 은 머리카락 하이라이트 이동 잡음, G 는 램프 줄 고르기(ramp_row_from_control), B 는 시차 높이(is_parallax_height_from_control)이고, A 는 다음 기능의 자리다.
+//!   control_texture 는 채널마다 다른 값을 묶은 컨트롤 텍스처다. (색 자료가 아니니 is_color_data false, UV 는 노멀 맵과 같다) R 은 머리카락 하이라이트 이동 잡음, G 는 램프 줄 고르기(ramp_row_from_control), B 는 시차 높이(is_parallax_height_from_control), A 는 디졸브 마스크(dissolve_mode Mask)다.
 //!   hair_shift_scale (기본 0 이면 끔) 은 R 잡음의 배다. (0 ~ 1 을 (R - 0.5) x 배로, 1 이면 hair_shift_texture 와 같은 화소) hair_shift_texture 는 control_texture 의 R 과 hair_shift_scale 1 과 같다.
 //!   control_texture 를 주면 hair_shift_texture 는 쓰지 않는다. (한 유닛을 같이 쓴다, 유니티 HDRP Mask Map 처럼 채널을 한 장에 묶는 꼴)
 //!   그늘 색 텍스처, 얼굴 그림자 맵, 머리카락 하이라이트를 주지 않은 그리기는 기능 비트로 샘플러와 셈이 프로그램에서 빠져 화면과 비용이 그대로다.
@@ -90,6 +90,15 @@
 //!   outline_base_color_mode (ToonOutlineBaseColorMode, 기본 Multiply) 가 Multiply 면 선 색 x mix(1, 바탕, 몫), Replace 면 mix(선 색, 바탕 x outline_base_color_scale (0 이상, 기본 1), 몫) 이다. 색 텍스처는 그 뒤 곱한다.
 //!   선형 색 공간은 선형 값, 감마 색 공간은 sRGB 값으로 셈하고 해 빛색 곱은 그대로다. 껍데기 점의 색과 UV 는 MeshBuilder 와 GLB 읽기가 몸에서 베낀다. (outline_color_data, outline_uv_data)
 //!   셋 가운데 하나라도 켠 그리기만 그 바깥선 갈래(outlineWidthTexture, outlineColorTexture, outlineBaseColor)를 넣은 바깥선 프로그램으로 그린다. (끈 그리기는 지금 바깥선 그대로, ToonRenderer::read_outline_program_sources)
+//!   dissolve_mode (ToonDissolveMode, 기본 None 이면 끔) 와 dissolve_amount (0 ~ 1, 기본 0) 는 디졸브다. 모형이 녹아 사라지거나 나타난다. (진행 0 은 그대로, 1 은 모두 녹는다, lilToon 의 Dissolve)
+//!   디졸브 값 v 가 진행보다 작은 곳부터 녹는다. Mask 는 control_texture 의 A (다른 채널과 같은 UV, 시차는 빼고, 주지 않으면 흰색이라 진행 1 에서만 녹는다), Uv 는 UV, Position 은 모형 자리를 dissolve_origin (기본 [0, 0, 0], Uv 는 x, y 만) 에서
+//!   dissolve_direction (기본 [0, 1, 0], Uv 는 x, y 만, 길이가 v 0 에서 1 까지의 거리, 길이 0 이면 기본값) 쪽으로 잰 몫 dot(자리 - 원점, 방향) / dot(방향, 방향) 이다. UV 는 정점의 UV 그대로다. (uv_transform 은 Mask 만 건다)
+//!   모형 자리와 UV 는 모프, 머티리얼 정점 조각, 뼈대를 걸기 전의 처음 값이다. (움직이는 캐릭터에서도 무늬가 표면에 붙어 있고 몸, 바깥선, 그림자, 선의 판의 녹은 경계가 맞는다)
+//!   dissolve_noise_strength (0 이상, 기본 0) 는 v 에 더하는 값 잡음의 세기((잡음 - 0.5) x 세기), dissolve_noise_scale (기본 8) 은 잡음 자리(Mask 와 Uv 는 UV, Position 은 모형 자리)의 배다.
+//!   dissolve_feather (0 이상, 기본 0.01) 는 녹는 경계의 부드러움이다. 남김은 smoothstep(진행 - 부드러움, 진행 + 부드러움, v) 이고, 불투명한 그리기는 0.5 에서 끊고 비치는 그리기는 불투명도에 곱한다.
+//!   dissolve_edge_width (0 이상, 기본 0.05) 안은 바탕색을 dissolve_color ([r, g, b] sRGB, 기본 흰색, 틴트가 물들이지 않는다) 쪽으로 섞고 빛남에 그 색 x dissolve_emission (선형 배, 0 이상, 기본 1) 을 더한다. (진행에서 가장 세고 진행 + 경계 폭에서 0)
+//!   껍데기 바깥선, 해와 점광과 스포트라이트의 그림자, 화면 공간 바깥선과 모서리 어둠이 읽는 선의 판도 같은 자리에서 녹는다. 알파 시험과 LOD 교차 페이드와 같이 켜면 저마다 버린다. (알파 시험은 디졸브를 곱하기 앞의 불투명도로)
+//!   그림자를 바뀔 때만 다시 그리는 방식(ShadowUpdateMode::OnChange)은 녹는 자리를 정하는 값(모드, 진행, 부드러움, 원점, 방향, 잡음, 마스크)이 바뀌면 다시 그린다. 디졸브를 켠 그리기만 갈래 dissolve 를 넣은 프로그램으로 그리고 끈 그리기는 그대로다. (툰 그리기만, mesh_material 을 준 그리기는 보지 않는다)
 //!   angel_ring_texture 는 천사 고리 텍스처다. u 는 보기 공간 노멀의 x, v 는 2 번 UV 의 y 와 보기 노멀의 y 를 angel_ring_offset_v (기본 0.3) 로 섞은 것이다. (유니티 툰 셰이더의 Angel Ring)
 //!   angel_ring_color [r, g, b] (선형 배, 기본 흰색), angel_ring_offset_u (0 ~ 0.5, 기본 0), is_angel_ring_alpha (기본 false 면 더하고 true 면 텍스처 알파로 덮는다)
 //!   천사 고리 UV 는 카메라 기울임만큼 되돌려 돌린다. (read_camera_roll, 유니티 툰 셰이더의 Camera Rolling Stabilizer, 카메라를 기울여도 고리는 머리에 붙어 있다)
@@ -191,7 +200,8 @@ pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
 use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonShade, ToonSpecularRamp, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
 use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
-use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonHairTangentAxis, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
+use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
+use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
 
 /// 한 모형이 쓰는 뼈대 수의 상한. (셰이더의 유니폼 배열 크기)
 pub const TOON_MAXIMUM_JOINTS: usize = crate::graphics3d::jointblock::JOINT_BLOCK_MAXIMUM;
@@ -270,7 +280,7 @@ const OUTLINE_BLOCK_FLOAT_COUNT: usize = 24; // 기본 바깥선이 읽는 앞 1
 ///   normalSettings.w (47) 는 그늘 경계 옮김 세기(shade_grade_strength), hairHighlightSettings.w (75) 는 밝기 천장(maximum_brightness)이다. (0 이면 끔, 더하는 갈래만 읽는다)
 ///   블록 선언은 모든 몸 프로그램의 글이라 칸을 더하면 끈 그리기의 프로그램 글도 바뀐다. 더하는 갈래는 비어 있던 이 두 칸을 써 블록 선언과 크기가 그대로다.
 ///   빈 칸이 다 차서 vertexShade 와 sunOverride 는 블록이 아니라 켠 몸에만 선언하는 기본 블록 유니폼(vertexShadeSettings vec4, sunDirectionOverride vec3)을 그리기마다 올린다. (끈 몸의 글이 그대로다)
-const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 24] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75], &[], &[], &[], &[], &[], &[], &[], &[]];
+const TOON_MATERIAL_BLOCK_FEATURE_INDICES: [&[usize]; 25] = [&[24], &[25], &[26], &[28], &[20], &[42], &[44], &[46], &[48], &[50], &[59], &[63, 67], &[74], &[], &[47], &[75], &[], &[], &[], &[], &[], &[], &[], &[], &[]];
 /// 묶음 자리마다 버텍스 어레이를 지어 둘 모형 수. (넘으면 그 자리의 것을 모두 지우고 다시)
 const BATCH_SLOT_MESH_LIMIT: usize = 8;
 /// draw_with_count 가 그릴 것. (바깥선 껍데기, 몸, 둘 다)
@@ -677,13 +687,14 @@ macro_rules! solid_feature_chunk {
 ///   matcapTransform 은 매트캡 흐림, UV 배와 돌림, 기울임 고정, 마스크 반전(matcap_blur, matcap_uv_scale, matcap_uv_rotation, is_matcap_roll_stabilized, is_matcap_mask_inverted),
 ///   matcapNormalTexture 는 매트캡 전용 노멀 맵(matcap_normal_texture)이다. 두 갈래는 매트캡 갈래(matcap)가 켜진 몸에만 글이 들어간다. (그리기 낱말)
 ///   hatching 은 해칭 무늬(hatching_texture), parallax 는 시차(parallax_scale), emissionAnimation 은 빛남 애니메이션(emission_scroll, emission_rotation_speed, emission_color_shift_speed, emission_view_shift_amount)이다. (그리기 낱말, 기대는 갈래 없음)
+///   dissolve 는 디졸브(dissolve_mode 와 0 보다 큰 dissolve_amount)다. 바깥선 껍데기, 그림자 깊이, 선의 판도 같은 갈래를 켠다. (그리기 낱말, toondissolve.rs)
 const TOON_FEATURE_DEFINE_LIST: [&str; 26] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "rampTexture", "shadeStops", "rim", "shadeRim", "shadow", "intensityLimit", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "pointSpot", "pointDecay", "pointRange", "alphaTest", "pointLights", "specular", "softShadow", "shadowCompare"];
 /// 기능 갈래 이름이 정의하는 이름. (원본 TOON_FEATURE_DEFINE_TABLE)
 const TOON_FEATURE_DEFINE_TABLE: [(&str, &str); 26] = [("baseTexture", "TOON_NO_BASE_TEXTURE"), ("emissiveTexture", "TOON_NO_EMISSIVE_TEXTURE"), ("decalTexture", "TOON_NO_DECAL_TEXTURE"), ("matcap", "TOON_NO_MATCAP"), ("angelRing", "TOON_NO_ANGEL_RING"), ("rampTexture", "TOON_NO_RAMP_TEXTURE"), ("shadeStops", "TOON_NO_SHADE_STOPS"), ("rim", "TOON_NO_RIM"), ("shadeRim", "TOON_NO_SHADE_RIM"), ("shadow", "TOON_NO_SHADOW"), ("intensityLimit", "TOON_NO_INTENSITY_LIMIT"), ("normalMap", "TOON_NO_NORMAL_MAP"), ("boxProjection", "TOON_NO_BOX_PROJECTION"), ("maskTexture", "TOON_NO_MASK_TEXTURE"), ("shadeColorTexture", "TOON_NO_SHADE_COLOR_TEXTURE"), ("faceShadowTexture", "TOON_NO_FACE_SHADOW_TEXTURE"), ("hairHighlight", "TOON_NO_HAIR_HIGHLIGHT"), ("hairShiftTexture", "TOON_NO_HAIR_SHIFT_TEXTURE"), ("pointSpot", "TOON_NO_POINT_SPOT"), ("pointDecay", "TOON_NO_POINT_DECAY"), ("pointRange", "TOON_NO_POINT_RANGE"), ("alphaTest", "TOON_NO_ALPHA_TEST"), ("pointLights", "TOON_NO_POINT_LIGHTS"), ("specular", "TOON_NO_SPECULAR"), ("softShadow", "TOON_NO_SOFT_SHADOW"), ("shadowCompare", "TOON_NO_SHADOW_COMPARE")];
 /// 그리기 꼴이 켜는 갈래 이름. (원본 TOON_DRAW_FEATURE_LIST, 자리 i 의 비트는 TOON_DRAW_FEATURE_BIT_LIST)
-const TOON_DRAW_FEATURE_LIST: [&str; 24] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation"];
+const TOON_DRAW_FEATURE_LIST: [&str; 25] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve"];
 /// 더하는 갈래. (원본 TOON_ADDED_FEATURE_LIST, 켤 때만 몸 글에 들어간다, 그리기 갈래는 TOON_DRAW_FEATURE_LIST 의 끝, 빛 갈래는 TOON_LIGHT_FEATURE_LIST 의 끝)
-const TOON_ADDED_FEATURE_LIST: [&str; 18] = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "lightmapDiffuse", "lightmapDirection"];
+const TOON_ADDED_FEATURE_LIST: [&str; 19] = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "lightmapDiffuse", "lightmapDirection"];
 /// 빛 묶음이 켜는 갈래 이름. (원본 TOON_LIGHT_FEATURE_LIST, 자리 i 가 빛 낱말의 비트 i, prewarm_draw_queue_with_options 의 light_feature_list 이름)
 const TOON_LIGHT_FEATURE_LIST: [&str; 20] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "lightmapDiffuse", "lightmapDirection"];
 const TOON_DRAW_FEATURE_BASE_TEXTURE: u32 = 1;
@@ -720,8 +731,10 @@ const TOON_DRAW_FEATURE_HATCHING: u32 = 4194304;
 const TOON_DRAW_FEATURE_PARALLAX: u32 = 8388608;
 /// 비트 24.
 const TOON_DRAW_FEATURE_EMISSION_ANIMATION: u32 = 16777216;
+/// 비트 25. (몸만이 아니라 바깥선 껍데기, 그림자 깊이, 선의 판도 같은 갈래를 넣는다)
+const TOON_DRAW_FEATURE_DISSOLVE: u32 = 33554432;
 /// 더하는 갈래 비트. (원본 TOON_DRAW_FEATURE_ADDED, 기본 몸에 없는 갈래)
-const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS | TOON_DRAW_FEATURE_VERTEX_SHADE | TOON_DRAW_FEATURE_SUN_OVERRIDE | TOON_DRAW_FEATURE_RAMP_ROW_CONTROL | TOON_DRAW_FEATURE_MATCAP_TRANSFORM | TOON_DRAW_FEATURE_MATCAP_NORMAL_TEXTURE | TOON_DRAW_FEATURE_HATCHING | TOON_DRAW_FEATURE_PARALLAX | TOON_DRAW_FEATURE_EMISSION_ANIMATION;
+const TOON_DRAW_FEATURE_ADDED: u32 = TOON_DRAW_FEATURE_SHADE_GRADE | TOON_DRAW_FEATURE_MAXIMUM_BRIGHTNESS | TOON_DRAW_FEATURE_VERTEX_SHADE | TOON_DRAW_FEATURE_SUN_OVERRIDE | TOON_DRAW_FEATURE_RAMP_ROW_CONTROL | TOON_DRAW_FEATURE_MATCAP_TRANSFORM | TOON_DRAW_FEATURE_MATCAP_NORMAL_TEXTURE | TOON_DRAW_FEATURE_HATCHING | TOON_DRAW_FEATURE_PARALLAX | TOON_DRAW_FEATURE_EMISSION_ANIMATION | TOON_DRAW_FEATURE_DISSOLVE;
 /// 그리기 갈래 자리마다의 그리기 낱말 비트. (원본 TOON_DRAW_FEATURE_BIT_LIST, 프로그램 칸 비트 TOON_PROGRAM_SLOT_BITS 를 건너뛴 차례, 툰 셰이더의 read_material_keyword_bit 와 같다)
 const TOON_DRAW_FEATURE_BIT_LIST: [u32; TOON_DRAW_FEATURE_LIST.len()] = read_toon_draw_feature_bit_list();
 /// 기본 몸이 지닌 그리기 낱말의 모든 갈래. (원본 TOON_DRAW_FEATURE_ALL, 프로그램 칸 비트와 더하는 갈래는 빼고, 지금 16383)
@@ -737,14 +750,19 @@ const TOON_DRAW_FEATURE_LOD_FADE: u32 = 16384;
 const TOON_PROGRAM_SLOT_BITS: u32 = TOON_DRAW_FEATURE_MORPH | TOON_DRAW_FEATURE_LOD_FADE;
 /// 바깥선 갈래. (원본 TOON_OUTLINE_FEATURE_LIST, 켠 것만 바깥선 껍데기의 정점, 조각 셰이더에 넣는다, 끈 그리기는 글이 그대로인 기본 바깥선 프로그램, 비트는 바깥선 낱말 TOON_OUTLINE_FEATURE_BIT_LIST)
 /// - 바깥선 프로그램은 Shader 요청의 재질 낱말 자리(material_keyword_mask)에 이 낱말을 받는다. (몸의 그리기 낱말과 따로, compose_toon_shader_sources)
-/// - 8 은 디졸브 자리다. (뒤 판, 몸과 같이 넣는다)
-const TOON_OUTLINE_FEATURE_LIST: [&str; 4] = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "outlineVertexDepth"];
+const TOON_OUTLINE_FEATURE_LIST: [&str; 5] = ["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "dissolve", "outlineVertexDepth"];
 const TOON_OUTLINE_FEATURE_WIDTH_TEXTURE: u32 = 1; // 굵기 텍스처. (정점 셰이더가 R 을 굵기 배에 곱한다)
 const TOON_OUTLINE_FEATURE_COLOR_TEXTURE: u32 = 2; // 색 텍스처. (조각 셰이더가 rgb 를 선 색에 곱한다)
 const TOON_OUTLINE_FEATURE_BASE_COLOR: u32 = 4; // 바탕색 섞기. (몸의 바탕색을 선 색에 곱하거나 섞는다)
+const TOON_OUTLINE_FEATURE_DISSOLVE: u32 = 8; // 디졸브. (몸이 녹은 자리의 선을 버리거나 비치게, 몸의 디졸브 갈래와 같이 켠다)
 const TOON_OUTLINE_FEATURE_VERTEX_DEPTH: u32 = 16; // 꼭짓점 깊이 밀기. (껍데기 점마다의 깊이 밀기 x outline_vertex_depth_scale 을 outlineOffsetZ 에 더한다)
 /// 바깥선 갈래마다 낱말 비트. (TOON_OUTLINE_FEATURE_LIST 차례, 원본 TOON_OUTLINE_FEATURE_BIT_TABLE)
-const TOON_OUTLINE_FEATURE_BIT_LIST: [u32; 4] = [TOON_OUTLINE_FEATURE_WIDTH_TEXTURE, TOON_OUTLINE_FEATURE_COLOR_TEXTURE, TOON_OUTLINE_FEATURE_BASE_COLOR, TOON_OUTLINE_FEATURE_VERTEX_DEPTH];
+const TOON_OUTLINE_FEATURE_BIT_LIST: [u32; 5] = [TOON_OUTLINE_FEATURE_WIDTH_TEXTURE, TOON_OUTLINE_FEATURE_COLOR_TEXTURE, TOON_OUTLINE_FEATURE_BASE_COLOR, TOON_OUTLINE_FEATURE_DISSOLVE, TOON_OUTLINE_FEATURE_VERTEX_DEPTH];
+/// 그림자 깊이 갈래. (원본 TOON_DEPTH_FEATURE_LIST, 켠 것만 그림자 깊이와 알파 시험 그림자 깊이의 정점, 조각 셰이더에 넣는다, 끈 그리기는 글이 그대로인 기본 깊이 프로그램)
+/// - 그림자 깊이와 선의 판(DepthNormals) 패스는 그리기 낱말의 그 비트만 읽는다. (compose_toon_shader_sources)
+const TOON_DEPTH_FEATURE_LIST: [&str; 1] = ["dissolve"];
+const DEPTH_VARIANT_ALPHA_TEST: u32 = 1; // 그림자 깊이 칸 번호의 알파 시험 비트. (ensure_depth_variant)
+const DEPTH_VARIANT_DISSOLVE: u32 = 2; // 그림자 깊이 칸 번호의 디졸브 비트.
 const TOON_LIGHT_FEATURE_RAMP_TEXTURE: u32 = 1;
 const TOON_LIGHT_FEATURE_SHADE_STOPS: u32 = 2;
 const TOON_LIGHT_FEATURE_RIM: u32 = 4;
@@ -773,8 +791,8 @@ const TOON_LIGHT_FEATURE_POINT_BITS: u32 = TOON_LIGHT_FEATURE_POINT_SPOT | TOON_
 const TOON_LIGHT_FEATURE_SHADOW_BITS: u32 = TOON_LIGHT_FEATURE_SOFT_SHADOW | TOON_LIGHT_FEATURE_SHADOW_COMPARE;
 /// 기본 몸이 지닌 빛 낱말의 모든 갈래. (원본 TOON_LIGHT_FEATURE_ALL, 더하는 갈래는 빼고, 지금 4095)
 const TOON_LIGHT_FEATURE_ALL: u32 = ((1 << TOON_LIGHT_FEATURE_LIST.len()) - 1) & !TOON_LIGHT_FEATURE_ADDED;
-/// 품질 항목 ToonFeatureMask 가 덜지 않는 그리기 갈래. (alphaTest 는 버리기 문이라 빼면 구멍이 메워져 화면 뜻이 바뀐다, 원본 TOON_QUALITY_KEPT_DRAW_FEATURES)
-const TOON_QUALITY_KEPT_DRAW_FEATURES: u32 = TOON_DRAW_FEATURE_ALPHA_TEST;
+/// 품질 항목 ToonFeatureMask 가 덜지 않는 그리기 갈래. (alphaTest 와 dissolve 는 버리기 문이라 빼면 구멍이 메워져 화면 뜻이 바뀐다, 원본 TOON_QUALITY_KEPT_DRAW_FEATURES)
+const TOON_QUALITY_KEPT_DRAW_FEATURES: u32 = TOON_DRAW_FEATURE_ALPHA_TEST | TOON_DRAW_FEATURE_DISSOLVE;
 /// 품질 항목 ToonFeatureMask 가 덜지 않는 빛 갈래. (해 그림자 거르기 두 비트는 품질 항목 ShadowFilter 와 묶은 그림자 샘플러가 정한다, 원본 TOON_QUALITY_KEPT_LIGHT_FEATURES)
 const TOON_QUALITY_KEPT_LIGHT_FEATURES: u32 = TOON_LIGHT_FEATURE_SHADOW_BITS;
 /// 품질 덜기 값에서 그리기 낱말을 가르는 배수. (값 = 그리기 낱말 비트 x 이 값 + 빛 낱말 비트, 몸 변형 열쇠와 같은 꼴, Shader::read_variant_key, 원본 TOON_LIGHT_FEATURE_KEY_SCALE)
@@ -816,7 +834,7 @@ const fn read_toon_draw_feature_all() -> u32 {
 
 //==============================================================================
 /// 품질 항목 ToonFeatureMask 를 덜 그리기 낱말과 빛 낱말로 풀기. (원본 readQualityFeatureMasks, 값 = 그리기 낱말 비트 x 4194304 + 빛 낱말 비트)
-/// - 모르는 비트와 덜지 않는 갈래(alphaTest, 해 그림자 거르기 두 비트)는 버린다.
+/// - 모르는 비트와 덜지 않는 갈래(alphaTest, dissolve, 해 그림자 거르기 두 비트)는 버린다.
 /// - 기대는 갈래도 같이 던다. 램프 텍스처(rampTexture)를 덜면 그 줄(rampRows)을, 램프 줄을 덜면 컨트롤 텍스처 G 줄 고르기(rampRowControl)를, 하이라이트(specular)를 덜면 반사 램프(specularRamp)를,
 ///   매트캡(matcap)을 덜면 매트캡 꼴(matcapTransform)과 매트캡 전용 노멀 맵(matcapNormalTexture)을 던다.
 ///
@@ -965,15 +983,15 @@ fn read_point_lights_twin_mask(light_feature_mask: u32) -> u32 {
 /// - quality_light_feature_mask 는 품질 덜기가 덜어 낸 빛 갈래다. (짝에서도 끈다)
 //==============================================================================
 fn append_point_lights_twins(program_requests: &mut ToonProgramRequests, quality_light_feature_mask: u32) {
-	let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested, request.is_lod_faded);
-	let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
+	let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.read_depth_variant(), request.outline_feature_mask, request.is_lod_faded);
+	let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, u32, u32, bool)> = program_requests.request_list.iter().map(request_key).collect();
 	let expanded_count = program_requests.request_list.len();
 	for index in 0..expanded_count {
 		let request = &program_requests.request_list[index];
 		let Some(feature_mask) = request.feature_mask else {
 			continue;
 		};
-		let twin = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: Some(feature_mask), light_feature_mask: read_point_lights_twin_mask(request.light_feature_mask) & !quality_light_feature_mask, is_morphed: request.is_morphed, is_lod_faded: request.is_lod_faded, is_shadow_alpha_tested: request.is_shadow_alpha_tested };
+		let twin = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: Some(feature_mask), light_feature_mask: read_point_lights_twin_mask(request.light_feature_mask) & !quality_light_feature_mask, is_morphed: request.is_morphed, is_lod_faded: request.is_lod_faded, is_shadow_alpha_tested: request.is_shadow_alpha_tested, is_shadow_dissolved: request.is_shadow_dissolved, outline_feature_mask: request.outline_feature_mask };
 		if key_set.insert(request_key(&twin)) {
 			program_requests.request_list.push(twin);
 		}
@@ -983,7 +1001,7 @@ fn append_point_lights_twins(program_requests: &mut ToonProgramRequests, quality
 /// 몸 조각 셰이더의 내장 샘플러. (원본 TOON_BUILTIN_SAMPLER_LIST, keyword 갈래가 켜져 있으면 프로그램이 쓴다, requires 가 있으면 그 갈래도 켜져야 쓴다, 차례는 알림 글의 차례)
 /// - 셰이더가 샘플러를 읽는 자리의 갈래 조건과 같아야 한다. (유니폼 한도 시험이 갈래 조합마다 이 셈과 링크한 프로그램의 활성 샘플러 수를 견준다)
 /// - 같은 샘플러를 여러 갈래가 쓰면 같은 이름의 칸을 갈래마다 둔다. (셰이더가 이름마다 한 번 센다)
-const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 19] = [
+const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 20] = [
 	ShaderSampler { name: "rampTexture", keyword: "rampTexture", requires: None },
 	ShaderSampler { name: "shadowTexture", keyword: "shadow", requires: None },
 	ShaderSampler { name: "localShadowTexture", keyword: "shadow", requires: Some("pointLights") },
@@ -1007,6 +1025,8 @@ const TOON_BUILTIN_SAMPLER_LIST: [ShaderSampler<'static>; 19] = [
 	ShaderSampler { name: LIGHTMAP_SAMPLER_NAME, keyword: "lightmapDiffuse", requires: None },
 	ShaderSampler { name: LIGHTMAP_DIRECTION_SAMPLER_NAME, keyword: "lightmapDirection", requires: Some("lightmapDiffuse") },
 	ShaderSampler { name: "controlTexture", keyword: "parallax", requires: None },
+	// 컨트롤 텍스처 A 로 디졸브 마스크. (같은 유닛, 모드는 유니폼이라 마스크가 아니어도 선언된다)
+	ShaderSampler { name: "controlTexture", keyword: "dissolve", requires: None },
 ];
 
 thread_local! {
@@ -1984,8 +2004,11 @@ void main() {
 ///   바탕 = 껍데기 점의 꼭짓점 색 x 인스턴스 틴트 x 바탕색 텍스처, 그리기 틴트는 몸처럼 곱하거나(tint_amount 없음) 섞는다.
 ///   곱하기는 선 색 x mix(1, 바탕, 몫), 바꾸기는 mix(선 색, 바탕 x 배, 몫)이다. 색 텍스처는 그 뒤 rgb 를 곱한다. 해 빛색 곱은 그대로다.
 ///   유니티 툰 셰이더 (위 주소) "Outline color can be set directly or blended with the character's base colors.", lilToon (위 주소) "テクスチャから色を取得することで色トレスのような表現もできます"
+/// - dissolve 디졸브: 몸과 같은 디졸브 값(toondissolve.rs)으로 녹은 자리의 선을 버리고, 비치는 그리기는 선의 불투명도에 남김을 곱한다.
 const TOON_OUTLINE_BLOCK_FIELDS_GLSL: &str = "\tfloat premultipliedOutput;\n\t// 바깥선 갈래 칸. (x 꼭짓점 깊이 밀기 배, y 바탕색 섞기 몫, z 섞기 꼴 0 곱하기 1 바꾸기, w 바탕색 배)\n\tvec4 outlineSettings;\n\t// 텍스처 좌표 옮김. (몸의 uvTransform)\n\tvec4 outlineUvTransform;\n\t// 그리기 틴트. (rgb sRGB, w tintAmount, 0 보다 작으면 곱하기)\n\tvec4 outlineBaseTint;\n};\n";
-const TOON_OUTLINE_VERTEX_GLSL_TABLE: [(&str, &str, &str); 8] = [
+/// 디졸브의 정점 셰이더 글. (원본 TOON_DISSOLVE_VERTEX_GLSL, 네 정점 셰이더(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)의 main 첫 줄이 닻이다)
+const TOON_DISSOLVE_VERTEX_GLSL: (&str, &str, &str) = ("dissolve", "void main() {\n\tToonVertex vertex = readVertex();\n", concat!(dissolve_vertex_head_glsl_source!(), "void main() {\n\tToonVertex vertex = readVertex();\n", dissolve_vertex_body_glsl_source!()));
+const TOON_OUTLINE_VERTEX_GLSL_TABLE: [(&str, &str, &str); 9] = [
 	("outlineBlock", "\tfloat premultipliedOutput;\n};\n", TOON_OUTLINE_BLOCK_FIELDS_GLSL),
 	("outlineWidthTexture", "out float outlineTint;\n", "out float outlineTint;\n// 바깥선 굵기 텍스처. (R 을 굵기 배에 곱한다)\nuniform sampler2D outlineWidthTexture;\n"),
 	("outlineSurfaceUv", "out float outlineTint;\n", "out float outlineTint;\n// 껍데기 점의 텍스처 좌표. (outlineUvTransform 을 건 것)\nout vec2 outlineUv;\n"),
@@ -1994,10 +2017,11 @@ const TOON_OUTLINE_VERTEX_GLSL_TABLE: [(&str, &str, &str); 8] = [
 	("outlineSurfaceUv", "\toutlineTint = vertex.tint.a;\n", "\toutlineTint = vertex.tint.a;\n\toutlineUv = vertex.uv * outlineUvTransform.zw + outlineUvTransform.xy;\n"),
 	("outlineBaseColor", "\toutlineTint = vertex.tint.a;\n", "\toutlineTint = vertex.tint.a;\n\toutlineSurfaceColor = vertex.color;\n\toutlineSurfaceTint = vertex.tint.rgb;\n"),
 	("outlineVertexDepth", "\tgl_Position = viewProjectionMatrix * vec4(position + awayFromCamera * outlineOffsetZ, 1.0);\n", "\tgl_Position = viewProjectionMatrix * vec4(position + awayFromCamera * (outlineOffsetZ + vertex.material.x * outlineSettings.x), 1.0);\n"),
+	TOON_DISSOLVE_VERTEX_GLSL,
 ];
 
 /// 바깥선 갈래의 바깥선 조각 셰이더 글. (TOON_OUTLINE_VERTEX_GLSL_TABLE 의 설명)
-const TOON_OUTLINE_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 9] = [
+const TOON_OUTLINE_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 11] = [
 	("outlineBlock", "\tfloat premultipliedOutput;\n};\n", TOON_OUTLINE_BLOCK_FIELDS_GLSL),
 	("outlineSurfaceUv", "in float outlineTint;\n", "in float outlineTint;\nin vec2 outlineUv;\n"),
 	("outlineBaseColor", "in float outlineTint;\n", "in float outlineTint;\nin vec3 outlineSurfaceColor;\nin vec3 outlineSurfaceTint;\n"),
@@ -2007,7 +2031,14 @@ const TOON_OUTLINE_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 9] = [
 	("outlineBaseColor", "\treturn lineColor;\n", "\tvec3 baseTexel = texture(baseColorTexture, outlineUv).rgb;\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\tvec3 baseColor = toLinear(outlineSurfaceColor) * toLinear(outlineSurfaceTint) * baseTexel;\n\tvec3 baseTint = toLinear(outlineBaseTint.rgb);\n#else\n\tvec3 baseColor = outlineSurfaceColor * outlineSurfaceTint * baseTexel;\n\tvec3 baseTint = outlineBaseTint.rgb;\n#endif\n\tbaseColor = outlineBaseTint.w < 0.0 ? baseColor * baseTint : mix(baseColor, baseTint, outlineBaseTint.w);\n\tlineColor = outlineSettings.z > 0.5 ? mix(lineColor, baseColor * outlineSettings.w, outlineSettings.y) : lineColor * mix(vec3(1.0), baseColor, outlineSettings.y);\n\treturn lineColor;\n"),
 	("outlineColorTexture", "\treturn lineColor;\n", "\tlineColor *= texture(outlineColorTexture, outlineUv).rgb;\n\treturn lineColor;\n"),
 	("outlineLineColor", "#ifdef VANILLA_COLOR_SPACE_LINEAR\n\tvec3 color = (hdrOutput > 0.5 ? toLinear(outlineColor.rgb) : outlineColor.rgb) * outlineLightColor;\n#else\n\tvec3 color = (hdrOutput > 0.5 ? pow(outlineColor.rgb, vec3(2.2)) : outlineColor.rgb) * outlineLightColor;\n#endif\n", "\tvec3 lineColor = readOutlineLineColor();\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\tvec3 color = (hdrOutput > 0.5 ? lineColor : toSrgb(lineColor)) * outlineLightColor;\n#else\n\tvec3 color = (hdrOutput > 0.5 ? pow(lineColor, vec3(2.2)) : lineColor) * outlineLightColor;\n#endif\n"),
+	("dissolve", "void main() {\n", concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!(), "void main() {\n\t// 디졸브: 몸이 녹은 자리의 선을 버린다. (비치는 그리기는 남김을 선의 불투명도에 곱한다)\n\tfloat dissolveOpacity = applyDissolve(readDissolveValue());\n")),
+	("dissolve", "\tfloat outputAlpha = outlineColor.a * alpha * outlineTint;\n", "\tfloat outputAlpha = outlineColor.a * alpha * outlineTint * dissolveOpacity;\n"),
 ];
+
+/// 그림자 깊이 갈래의 셰이더 글. (원본 TOON_DEPTH_VERTEX_GLSL_TABLE 과 TOON_DEPTH_FRAGMENT_GLSL_TABLE, 켠 갈래만 그림자 깊이와 알파 시험 그림자 깊이의 정점, 조각 셰이더에 넣는다, 끈 깊이는 글이 그대로다)
+/// - dissolve 디졸브: 몸과 같은 디졸브 값(toondissolve.rs)으로 녹은 자리를 버려 그림자도 같이 녹는다. (알파 시험과 같이 켜면 둘 가운데 하나라도 걸린 화소를 버린다)
+const TOON_DEPTH_VERTEX_GLSL_TABLE: [(&str, &str, &str); 1] = [TOON_DISSOLVE_VERTEX_GLSL];
+const TOON_DEPTH_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 1] = [("dissolve", "void main() {\n", concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!(), "void main() {\n\tapplyDissolve(readDissolveValue());\n"))];
 
 /// 그림자 깊이를 그리는 셰이더.
 pub(crate) const DEPTH_VERTEX_BODY: &str = "void main() {
@@ -2137,7 +2168,10 @@ pub(crate) fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 ///   빛남 색에 mix(1, 시간 색, 0.5 + 0.5 sin(t x 속도)) 와 mix(1, 시점 색, (1 - clamp(N.V, 0, 1)) x 몫) 을 곱한다. (N 은 노멀 맵 앞의 모형 노멀, 바탕색 UV 는 그대로)
 ///   왕복과 시점 색 바꿈은 문서에 식이 없어 칸 이름과 뜻으로 지은 셈이다. 값은 그리기 유니폼 emissionAnimation, emissionColorShift, emissionViewShift 다.
 ///   유니티 툰 셰이더 Emission (<https://docs.unity3d.com/Packages/com.unity.toonshader@0.16/manual/Emission.html>) "When enabled, the UV and color of the Emission Map animate.", "Emissive color shifts consistent with view angle."
-const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 30] = [
+/// - dissolve 디졸브: 디졸브 값이 진행보다 작은 자리를 버리고(비치는 그리기는 불투명도에 남김을 곱함), 경계 폭 안의 바탕색을 디졸브 색 쪽으로 섞고 빛남에 디졸브 색 x 경계 빛남을 더한다. (셈은 toondissolve.rs)
+///   알파 시험은 디졸브를 곱하기 앞의 불투명도로 본다. (둘은 서로 닿지 않는다) 바탕색 섞기는 틴트 뒤라 경계 색은 틴트가 물들이지 않는다. 값은 그리기 유니폼 여섯(DISSOLVE_UNIFORM_NAMES)이다.
+///   lilToon Dissolve (<https://lilxyzw.github.io/lilToon/ja_JP/advanced/dissolve.html>) "出現・退場アニメーションや変身エフェクト、部分的に溶ける表現"
+const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 31] = [
 	("shadeGrade", "\t\tvec3 mask = texture(surfaceMaskTexture, uv).rgb;\n", "\t\tvec4 maskTexel = texture(surfaceMaskTexture, uv);\n\t\tvec3 mask = maskTexel.rgb;\n\t\t// 그늘 경계 옮김: A 를 -1 ~ 1 로 펴 shadeGradeStrength(normalSettings.w) 를 곱해 빛을 받는 몫에 더한다. (0.5 는 그대로)\n\t\tsurface.shadeOffset += (maskTexel.a * 2.0 - 1.0) * normalSettings.w;\n"),
 	("maximumBrightness", "\t\tcolor = max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y) + ", "\t\t// 밝기 천장: 확산 몫을 바탕색 x maximumBrightness(hairHighlightSettings.w) 위로 올리지 않는다. (lilToon 의 明るさの上限)\n\t\tcolor = min(max(albedo * lighting.irradiance * diffuseScale, albedo * surfaceSettings.y), albedo * hairHighlightSettings.w) + "),
 	("vertexShade", "vec3 shadeColorTexel;\nfloat faceLitAmount;\n", "// 꼭짓점 그늘 값. (x 문턱 채널, y 문턱 배, z 확산 채널, w 확산 세기, 채널 -1 은 없음, 0 ~ 3 은 무늬 칸 x ~ w)\nuniform vec4 vertexShadeSettings;\n// 무늬 칸의 한 채널. (채널 0 ~ 3)\nfloat readVertexShadeChannel(float channel) {\n\treturn dot(surfaceDetail, vec4(equal(vec4(channel), vec4(0.0, 1.0, 2.0, 3.0))));\n}\nvec3 shadeColorTexel;\nfloat faceLitAmount;\n"),
@@ -2160,6 +2194,7 @@ const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 30] = [
 	("emissionAnimation", "\tvec3 emission = toLinear(emissiveColor.rgb) * emissiveColor.a;\n", "\tvec3 emission = toLinear(emissiveColor.rgb) * emissiveColor.a;\n\t// 빛남 애니메이션: 빛남 텍스처 UV 를 가운데 둘레로 돌리고 흐르게 한다. (왕복이면 시간을 0 에서 1 로 갔다 0 으로 접는다)\n\tfloat emissionTime = emissionAnimation.w > 0.5 ? 1.0 - abs(fract(frameTime * 0.5) * 2.0 - 1.0) : frameTime;\n\tfloat emissionAngle = emissionTime * emissionAnimation.z;\n\tvec2 emissionOffset = uv - 0.5;\n\tvec2 emissionUv = vec2(emissionOffset.x * cos(emissionAngle) - emissionOffset.y * sin(emissionAngle), emissionOffset.x * sin(emissionAngle) + emissionOffset.y * cos(emissionAngle)) + 0.5 + emissionTime * emissionAnimation.xy;\n\t// 시간 색과 시점 색을 빛남 색에 곱한다. (시점 색은 가장자리일수록, 노멀 맵 앞의 모형 노멀로 센다)\n\temission *= mix(vec3(1.0), toLinear(emissionColorShift.rgb), 0.5 + 0.5 * sin(frameTime * emissionColorShift.a));\n\temission *= mix(vec3(1.0), toLinear(emissionViewShift.rgb), (1.0 - clamp(dot(normalize(worldNormal), readViewDirection()), 0.0, 1.0)) * emissionViewShift.a);\n"),
 	("emissionAnimation", "\t\temission *= texture(emissiveTexture, uv).rgb;\n", "\t\temission *= texture(emissiveTexture, emissionUv).rgb;\n"),
 	("emissionAnimation", "\t\temission *= toLinear(texture(emissiveTexture, uv).rgb);\n", "\t\temission *= toLinear(texture(emissiveTexture, emissionUv).rgb);\n"),
+	("dissolve", "\tvec3 emission = surface.emission + albedo * surface.glow * glowScale;\n", "\t// 디졸브: 녹은 자리를 버리고(비치는 그리기는 불투명도에 남김을 곱함), 경계 폭 안의 바탕색을 디졸브 색 쪽으로 섞고 빛남을 더한다.\n\tfloat dissolveValue = readDissolveValue();\n\tsurface.alpha *= applyDissolve(dissolveValue);\n\tfloat dissolveEdge = readDissolveEdge(dissolveValue);\n\tvec3 dissolveEdgeColor = toLinear(dissolveColor.rgb);\n\talbedo = mix(albedo, dissolveEdgeColor, dissolveEdge);\n\tvec3 emission = surface.emission + albedo * surface.glow * glowScale + dissolveEdgeColor * (dissolveColor.a * dissolveEdge);\n"),
 	("rimShade", "\tlighting.irradiance = irradiance;\n", "\t// 림 그늘: 가장자리(프레넬)를 림 그늘 색으로 곱해 확산(바탕빛, 채움 빛, 점광 포함)을 그늘처럼 어둡게 한다. (노멀은 모형 노멀과 표면 노멀을 노멀 맵 세기로 섞고, 림 마스크가 곱해진다)\n\tvec3 rimShadeNormal = normalize(mix(normalize(worldNormal), normal, rimShadeShape.w));\n\tfloat rimShadeTerm = pow(1.0 - clamp(dot(rimShadeNormal, viewDirection), 0.0, 1.0), rimShadeShape.z);\n\tfloat rimShadeFeather = max(rimShadeShape.y, max(fwidth(rimShadeTerm), 0.0001));\n\tirradiance *= mix(vec3(1.0), rimShadeColor.rgb, smoothstep(rimShadeShape.x - rimShadeFeather, rimShadeShape.x + rimShadeFeather, rimShadeTerm) * rimShadeColor.a * surface.rimMask);\n\tlighting.irradiance = irradiance;\n"),
 	("backlight", "\tlighting.shadow = shadow;\n", "\t// 역광: 해가 뒤에 있을 때 가장자리에 드는 빛을 림에 더한다. (림의 빛 색 쓰기와 림 마스크를 같이 쓴다)\n\t// 범위 값은 해 반대쪽 반 램버트와 프레넬을 시선 방향의 영향도로 섞은 것, 지향성은 해에서 오는 빛이 카메라 쪽으로 향하는 몫을 곱하는 몫이다.\n\tfloat backlightBehind = clamp(dot(-toSun, viewDirection), 0.0, 1.0);\n\tfloat backlightTerm = mix(dot(normal, -toSun) * 0.5 + 0.5, 1.0 - clamp(dot(normal, viewDirection), 0.0, 1.0), backlightShape.w);\n\tfloat backlightFeather = max(backlightShape.y, max(fwidth(backlightTerm), 0.0001));\n\tfloat backlightAmount = smoothstep(backlightShape.x - backlightFeather, backlightShape.x + backlightFeather, backlightTerm) * mix(1.0, backlightBehind, backlightShape.z) * mix(1.0, shadow, backlightOptions.x);\n\tif (!gl_FrontFacing && backlightOptions.y > 0.5) {\n\t\tbacklightAmount = 0.0;\n\t}\n\tlighting.rim += backlightColor * mix(vec3(1.0), sunLightColor, lightColorUsage.w) * backlightAmount;\n\tlighting.shadow = shadow;\n"),
 	("lightProbeDiffuse", "\tvec3 irradiance = sunLight + mix(groundColor, skyColor, normal.y * 0.5 + 0.5) * ambientOcclusion;\n", "\t// 라이트 프로브 바탕빛: 하늘과 땅 반구 대신 물체 자리의 프로브를 받는다. (프로브의 빛은 방사 휘도라 뒤의 ÷π 를 미리 되돌린다)\n\tvec3 irradiance = sunLight + readLightProbeIrradiance(normal) * (energyNormalized > 0.5 ? 3.14159265 : 1.0) * ambientOcclusion;\n"),
@@ -2179,7 +2214,8 @@ const TOON_ADDED_FEATURE_GLSL_TABLE: [(&str, &str, &str); 30] = [
 ///   붕괴3rd (위 주소) 23 쪽 "Specular ramp"
 ///   언리얼 툰 프로필 specular_ramp, specular_ramp_offset_texture (<https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/ToonProfileStruct>) "Defines the specular ramp."
 /// - hatching, parallax, emissionAnimation 은 그 유니폼(과 해칭 무늬 읽기 함수)을 선언한다. (셈은 본문 표의 머리말)
-const TOON_ADDED_FEATURE_HEAD_GLSL_TABLE: [(&str, &str, &str); 17] = [
+/// - dissolve 는 디졸브 유니폼과 함수(dissolve_fragment_glsl_source)를 넣는다. (바깥선, 그림자 깊이, 선의 판과 같은 글)
+const TOON_ADDED_FEATURE_HEAD_GLSL_TABLE: [(&str, &str, &str); 18] = [
 	("rampRows", "uniform float rampTextureEnabled;\nuniform sampler2D rampTexture;\n", "uniform float rampTextureEnabled;\nuniform sampler2D rampTexture;\n// 여러 줄 램프. (x 확산 줄 수, y 전체 줄 수, 줄 r 은 v = (r + 0.5) / 전체 줄 수, 반사 줄은 확산 줄 수만큼 아래)\n#define TOON_RAMP_ROWS\nuniform vec2 rampTextureRows;\n// 그리기가 고른 확산 줄. (0 부터, 셰이더가 확산 줄 수 - 1 로 막는다)\nuniform float rampRow;\n// 이 화소가 읽는 확산 줄과 그 v. (readSurface 가 정한다)\nfloat rampTextureRow = 0.0;\nfloat rampTextureV = 0.5;\n"),
 	("rampRows", "vec3 readShadeRamp(float coordinate) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb);\n", "vec3 readShadeRamp(float coordinate) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb);\n"),
 	("rampRows", "vec3 readShadeRampWithWidth(float coordinate, float edgeWidth) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), 0.5), 0.0).rgb);\n", "vec3 readShadeRampWithWidth(float coordinate, float edgeWidth) {\n\tif (TOON_USES_RAMP_TEXTURE) {\n#ifdef VANILLA_COLOR_SPACE_LINEAR\n\t\treturn textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb;\n#else\n\t\treturn toLinear(textureLod(rampTexture, vec2(clamp(coordinate, 0.0, 1.0), rampTextureV), 0.0).rgb);\n"),
@@ -2191,6 +2227,7 @@ const TOON_ADDED_FEATURE_HEAD_GLSL_TABLE: [(&str, &str, &str); 17] = [
 	("hatching", "uniform sampler2D controlTexture;\n", "uniform sampler2D controlTexture;\n// 해칭 무늬 텍스처와 분포 곡선. (levels 는 R, G, B, A 의 받는 몫 자리, settings 는 x UV 배, y 세기)\nuniform sampler2D hatchingTexture;\nuniform vec4 hatchingLevels;\nuniform vec2 hatchingSettings;\n// 이 화소의 해칭 무늬 텍셀. (readSurface 가 정한다)\nvec4 hatchingTexel = vec4(1.0);\n// 해칭 무늬 값. (받는 몫 1 이상은 흰색 1, 분포 곡선의 네 자리에서 R, G, B, A, 사이는 선형으로 섞고 A 자리 아래는 A)\nfloat readHatchingPattern(float coordinate) {\n\tif (coordinate >= 1.0) {\n\t\treturn 1.0;\n\t}\n\tif (coordinate >= hatchingLevels.x) {\n\t\treturn mix(hatchingTexel.r, 1.0, clamp((coordinate - hatchingLevels.x) / max(1.0 - hatchingLevels.x, 0.00001), 0.0, 1.0));\n\t}\n\tif (coordinate >= hatchingLevels.y) {\n\t\treturn mix(hatchingTexel.g, hatchingTexel.r, clamp((coordinate - hatchingLevels.y) / max(hatchingLevels.x - hatchingLevels.y, 0.00001), 0.0, 1.0));\n\t}\n\tif (coordinate >= hatchingLevels.z) {\n\t\treturn mix(hatchingTexel.b, hatchingTexel.g, clamp((coordinate - hatchingLevels.z) / max(hatchingLevels.y - hatchingLevels.z, 0.00001), 0.0, 1.0));\n\t}\n\tif (coordinate >= hatchingLevels.w) {\n\t\treturn mix(hatchingTexel.a, hatchingTexel.b, clamp((coordinate - hatchingLevels.w) / max(hatchingLevels.z - hatchingLevels.w, 0.00001), 0.0, 1.0));\n\t}\n\treturn hatchingTexel.a;\n}\n"),
 	("parallax", "uniform sampler2D controlTexture;\n", "uniform sampler2D controlTexture;\n// 시차. (x 배, y 기준 높이, z 높이를 컨트롤 텍스처 B 에서 읽으면 1)\nuniform vec3 parallaxSettings;\n"),
 	("emissionAnimation", "uniform sampler2D emissiveTexture;\n", "uniform sampler2D emissiveTexture;\n// 빛남 애니메이션. (x, y 초당 UV 흐름, z 초당 돌림 라디안, w 왕복이면 1)\nuniform vec4 emissionAnimation;\n// 시간 색 바꿈. (rgb sRGB 색, a 초당 라디안, 끄면 흰색)\nuniform vec4 emissionColorShift;\n// 시점 색 바꿈. (rgb sRGB 색, a 몫)\nuniform vec4 emissionViewShift;\n"),
+	("dissolve", "uniform sampler2D controlTexture;\n", concat!("uniform sampler2D controlTexture;\n", dissolve_fragment_glsl_source!())),
 	("rimShade", "uniform vec4 shadeRimLight;\n", "uniform vec4 shadeRimLight;\n// 림 그늘. (rgb 선형 색, a 세기)\nuniform vec4 rimShadeColor;\n// 림 그늘 꼴. (x 범위, y 흐림, z 프레넬 거듭제곱, w 노멀 맵 세기)\nuniform vec4 rimShadeShape;\n"),
 	("backlight", "uniform vec4 shadeRimLight;\n", "uniform vec4 shadeRimLight;\n// 역광 색. (선형)\nuniform vec3 backlightColor;\n// 역광 꼴. (x 범위, y 흐림, z 지향성, w 시선 방향의 영향도)\nuniform vec4 backlightShape;\n// 역광 고르기. (x 그림자 받기, y 뒷면에서 끔, 켜면 1)\nuniform vec2 backlightOptions;\n"),
 	("lightProbeDiffuse", "uniform vec3 skyColor;\nuniform vec3 groundColor;\n", concat!("uniform vec3 skyColor;\nuniform vec3 groundColor;\n", light_probe_irradiance_glsl!())),
@@ -2326,7 +2363,7 @@ pub struct ToonProgramSources {
 /// disabled_features 에 모르는 이름이 있으면 패닉한다. (원본은 던진다)
 //==============================================================================
 pub fn compose_toon_program_sources(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool) -> ToonProgramSources {
-	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, false, &[], &[])
+	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, false, &[], &[], &[])
 }
 
 //==============================================================================
@@ -2359,7 +2396,7 @@ pub fn compose_toon_program_sources(material: Option<&ToonMaterial>, instance_la
 /// disabled_features 에 모르는 이름이 있으면 패닉한다. (원본은 던진다)
 //==============================================================================
 pub fn compose_toon_program_sources_with_lod_fade(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool) -> ToonProgramSources {
-	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, &[], &[])
+	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, &[], &[], &[])
 }
 
 //==============================================================================
@@ -2373,7 +2410,7 @@ pub fn compose_toon_program_sources_with_lod_fade(material: Option<&ToonMaterial
 /// - `disabled_features`: 몸 조각 셰이더에서 컴파일 때 지울 기능 갈래. (baseTexture, emissiveTexture, decalTexture, matcap, angelRing, rampTexture, shadeStops, rim, shadeRim, shadow, intensityLimit, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, pointSpot, pointDecay, pointRange, alphaTest, pointLights, specular 가운데, 원본 기본은 없음, 지운 갈래를 그리기 때 켜면 그 갈래는 그려지지 않는다. 렌더러는 그리기가 쓰지 않는 갈래를 스스로 알아 넘긴다)
 /// - `is_morphed`: 세 정점 셰이더에 모프 타깃(TOON_MORPH_GLSL)을 넣을지. (원본 기본 false 면 소스가 모프를 넣기 전과 바이트까지 같다, 렌더러는 모프 가중치를 쓰는 그리기만 참으로 짓는다)
 /// - `is_lod_faded`: 조각 셰이더 넷(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)에 LOD 교차 페이드 디더를 넣을지. (false 면 compose_toon_program_sources 와 바이트까지 같다, 렌더러는 꼴의 lod_fade 가 1 보다 작은 그리기만 참으로 짓는다)
-/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, rampRows, specularRamp, rimShade, backlight 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 그 갈래의 꼴을 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다, rampRows 는 rampTexture 를 지우지 않을 때만, rampRowControl 은 rampRows 가 들어갈 때만, matcapTransform 과 matcapNormalTexture 는 matcap 을 지우지 않을 때만 넣는다)
+/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, dissolve, rampRows, specularRamp, rimShade, backlight 가운데, 비었으면 compose_toon_program_sources_with_lod_fade 와 바이트까지 같다, 렌더러는 그 갈래의 꼴을 켠 그리기만 넣는다, disabled_features 에도 있으면 넣지 않는다, rampRows 는 rampTexture 를 지우지 않을 때만, rampRowControl 은 rampRows 가 들어갈 때만, matcapTransform 과 matcapNormalTexture 는 matcap 을 지우지 않을 때만 넣는다)
 ///
 /// # 돌려줌
 /// 세 프로그램의 소스와 어트리뷰트 자리. (ToonProgramSources)
@@ -2394,7 +2431,7 @@ pub fn compose_toon_program_sources_with_lod_fade(material: Option<&ToonMaterial
 /// disabled_features 나 enabled_features 에 모르는 이름이 있으면 패닉한다. (원본은 던진다)
 //==============================================================================
 pub fn compose_toon_program_sources_with_enabled_features(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool, enabled_features: &[&str]) -> ToonProgramSources {
-	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, enabled_features, &[])
+	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, enabled_features, &[], &[])
 }
 
 //==============================================================================
@@ -2402,7 +2439,7 @@ pub fn compose_toon_program_sources_with_enabled_features(material: Option<&Toon
 ///
 /// # 인자
 /// - `material`, `instance_layout`, `is_ambient_occlusion`, `color_space`, `disabled_features`, `is_morphed`, `is_lod_faded`, `enabled_features`: compose_toon_program_sources_with_enabled_features 와 같다.
-/// - `outline_features`: 바깥선 셰이더에 넣을 바깥선 갈래. (outlineWidthTexture, outlineColorTexture, outlineBaseColor, outlineVertexDepth 가운데, 비었으면 compose_toon_program_sources_with_enabled_features 와 바이트까지 같다, 렌더러는 그 꼴을 켠 그리기만 넣는다, 몸과 그림자 깊이 소스는 바뀌지 않는다)
+/// - `outline_features`: 바깥선 셰이더에 넣을 바깥선 갈래. (outlineWidthTexture, outlineColorTexture, outlineBaseColor, dissolve, outlineVertexDepth 가운데, 비었으면 compose_toon_program_sources_with_enabled_features 와 바이트까지 같다, 렌더러는 그 꼴을 켠 그리기만 넣는다, 몸과 그림자 깊이 소스는 바뀌지 않는다)
 ///   outlineWidthTexture 는 ToonDrawOptions 의 outline_width_texture, outlineColorTexture 는 outline_color_texture, outlineBaseColor 는 0 보다 큰 outline_base_color_blend, outlineVertexDepth 는 0 이 아닌 outline_vertex_depth_scale 과 껍데기 깊이 밀기가 있는 모형의 그리기다.
 ///
 /// # 돌려줌
@@ -2425,14 +2462,55 @@ pub fn compose_toon_program_sources_with_enabled_features(material: Option<&Toon
 //==============================================================================
 #[allow(clippy::too_many_arguments)]
 pub fn compose_toon_program_sources_with_outline_features(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool, enabled_features: &[&str], outline_features: &[&str]) -> ToonProgramSources {
-	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, enabled_features, outline_features)
+	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, enabled_features, outline_features, &[])
+}
+
+//==============================================================================
+/// 머티리얼과 인스턴스 꼴로 세 프로그램의 소스 짓기에 그림자 깊이 갈래 넣기. (원본 composeToonProgramSources 의 depthFeatures 인자, 그 밖은 compose_toon_program_sources_with_outline_features 와 같다)
+///
+/// # 인자
+/// - `material`: 머티리얼. (None 이면 기본 툰)
+/// - `instance_layout`: 인스턴스 꼴. (None 이면 인스턴스 없음)
+/// - `is_ambient_occlusion`: 모서리 어둠 꼴의 몸 조각 셰이더로 지을지.
+/// - `color_space`: 셰이더의 색 공간.
+/// - `disabled_features`: 몸 조각 셰이더에서 지울 갈래. (compose_toon_program_sources 와 같은 이름)
+/// - `is_morphed`: 정점 셰이더에 모프 타깃을 넣을지.
+/// - `is_lod_faded`: 조각 셰이더에 LOD 교차 페이드 디더 버리기를 넣을지.
+/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (compose_toon_program_sources_with_enabled_features 와 같은 이름)
+/// - `outline_features`: 바깥선 셰이더에 넣을 바깥선 갈래. (compose_toon_program_sources_with_outline_features 와 같은 이름)
+/// - `depth_features`: 그림자 깊이 셰이더 둘에 넣을 갈래. (dissolve, 비었으면 compose_toon_program_sources_with_outline_features 와 바이트까지 같다, 렌더러는 디졸브를 켠 그리기만 넣는다)
+///
+/// # 돌려줌
+/// 세 프로그램의 소스와 어트리뷰트 자리. (ToonProgramSources)
+///
+/// # 예제
+/// ```rust
+/// use vanilla::{compose_toon_program_sources, compose_toon_program_sources_with_depth_features, ColorSpace};
+///
+/// let plain = compose_toon_program_sources(None, None, false, ColorSpace::Gamma, &[], false);
+/// let dissolved = compose_toon_program_sources_with_depth_features(None, None, false, ColorSpace::Gamma, &[], false, false, &[], &[], &["dissolve"]);
+/// assert!(!plain.depth_fragment_shader.contains("discard") && dissolved.depth_fragment_shader.contains("discard"));
+/// assert_eq!(plain.solid_fragment_shader, dissolved.solid_fragment_shader);
+/// ```
+///
+/// # Panics
+/// disabled_features, enabled_features, outline_features, depth_features 에 모르는 이름이 있으면 패닉한다. (원본은 던진다)
+//==============================================================================
+#[allow(clippy::too_many_arguments)]
+pub fn compose_toon_program_sources_with_depth_features(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool, enabled_features: &[&str], outline_features: &[&str], depth_features: &[&str]) -> ToonProgramSources {
+	compose_toon_base_program_sources(material.map(|material| material.get_material_base()), instance_layout, is_ambient_occlusion, color_space, disabled_features, is_morphed, is_lod_faded, enabled_features, outline_features, depth_features)
 }
 
 //==============================================================================
 /// 툰 프로그램 소스 짓기의 몸. (재질 바탕의 셰이더 조각으로, compose_toon_program_sources 와 툰 셰이더가 같이 쓴다)
 //==============================================================================
 #[allow(clippy::too_many_arguments)]
-fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool, enabled_features: &[&str], outline_features: &[&str]) -> ToonProgramSources {
+fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, color_space: ColorSpace, disabled_features: &[&str], is_morphed: bool, is_lod_faded: bool, enabled_features: &[&str], outline_features: &[&str], depth_features: &[&str]) -> ToonProgramSources {
+	for feature in depth_features {
+		if !TOON_DEPTH_FEATURE_LIST.contains(feature) {
+			panic!("unknown toon shader depth feature: {}", feature);
+		}
+	}
 	for feature in outline_features {
 		if !TOON_OUTLINE_FEATURE_LIST.contains(feature) {
 			panic!("unknown toon shader outline feature: {}", feature);
@@ -2496,15 +2574,20 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 	// 바깥선 갈래는 켠 것만 바깥선 두 셰이더에 넣는다. (목록 차례로, 없으면 그대로)
 	let active_outline_features: Vec<&str> = TOON_OUTLINE_FEATURE_LIST.iter().copied().filter(|feature| outline_features.contains(feature)).collect();
 	let (outline_vertex_body, outline_fragment_shader) = insert_outline_features(OUTLINE_VERTEX_BODY, OUTLINE_FRAGMENT_SHADER, &active_outline_features);
+	// 디졸브는 몸 정점 셰이더에도 모형의 처음 자리를 넘기는 글을 넣는다. (없으면 그대로)
+	let solid_vertex_body = insert_added_features(SOLID_VERTEX_BODY, &added_features, &[TOON_DISSOLVE_VERTEX_GLSL]);
+	// 그림자 깊이 갈래는 켠 것만 그림자 깊이와 알파 시험 그림자 깊이에 넣는다. (없으면 그대로)
+	let read_depth_vertex_body = |vertex_body: &str| insert_added_features(vertex_body, depth_features, &TOON_DEPTH_VERTEX_GLSL_TABLE);
+	let read_depth_fragment = |fragment_shader: &str| insert_added_features(fragment_shader, depth_features, &TOON_DEPTH_FRAGMENT_GLSL_TABLE);
 	ToonProgramSources {
-		solid_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, SOLID_VERTEX_BODY), color_space),
+		solid_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, solid_vertex_body), color_space),
 		solid_fragment_shader: add_color_space_define(&read_fragment(format!("{}{}{}{}{}", solid_fragment_head, uniform_chunk, surface_chunk, light_chunk, solid_fragment_body)), color_space),
 		outline_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, outline_vertex_body), color_space),
 		outline_fragment_shader: add_color_space_define(&read_fragment(outline_fragment_shader), color_space),
-		depth_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_VERTEX_BODY), color_space),
-		depth_fragment_shader: add_color_space_define(&read_fragment(String::from(DEPTH_FRAGMENT_SHADER)), color_space),
-		depth_alpha_test_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_ALPHA_TEST_VERTEX_BODY), color_space),
-		depth_alpha_test_fragment_shader: add_color_space_define(&read_fragment(String::from(DEPTH_ALPHA_TEST_FRAGMENT_SHADER)), color_space),
+		depth_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_depth_vertex_body(DEPTH_VERTEX_BODY)), color_space),
+		depth_fragment_shader: add_color_space_define(&read_fragment(read_depth_fragment(DEPTH_FRAGMENT_SHADER)), color_space),
+		depth_alpha_test_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_depth_vertex_body(DEPTH_ALPHA_TEST_VERTEX_BODY)), color_space),
+		depth_alpha_test_fragment_shader: add_color_space_define(&read_fragment(read_depth_fragment(DEPTH_ALPHA_TEST_FRAGMENT_SHADER)), color_space),
 		attribute_locations,
 	}
 }
@@ -2512,14 +2595,16 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 //==============================================================================
 /// 툰 셰이더의 패스 하나 소스 짓기. (원본 composeToonShaderSources, TOON_SHADER 의 소스 짓기, Shader::read_program_sources 가 푼 요청)
 /// - 몸 패스는 두 마스크가 모든 갈래를 켰으면 기본 몸이고, 아니면 꺼진 갈래를 지운 몸이다. 바깥선과 그림자 깊이는 갈래를 지우지 않는다.
-/// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation)는 재질 낱말에, 빛 쪽 더하는 갈래(rampRows, specularRamp, rimShade, backlight)는 장면 낱말에 그 비트가 있을 때만 몸에 넣는다.
+/// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, dissolve)는 재질 낱말에, 빛 쪽 더하는 갈래(rampRows, specularRamp, rimShade, backlight)는 장면 낱말에 그 비트가 있을 때만 몸에 넣는다.
 /// - 바깥선 패스는 재질 낱말 자리를 바깥선 낱말(TOON_OUTLINE_FEATURE_BIT_LIST)로 읽는다. 그 비트의 바깥선 갈래만 넣고, 없으면(None) 기본 바깥선이다.
 ///   재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다. 장면 낱말이 없으면 빛 쪽 갈래를 넣지 않는다.
+/// - 그림자 깊이와 깊이와 노멀 판 패스는 재질 낱말의 디졸브 비트만 본다. (없으면 기본 깊이)
 //==============================================================================
 fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
-	// 깊이와 노멀 판은 재질과 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판)
+	let is_dissolved = request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask & TOON_DRAW_FEATURE_DISSOLVE != 0);
+	// 깊이와 노멀 판은 재질과 다른 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판, 디졸브면 디졸브 선의 판)
 	if request.pass == Some(ShaderPass::DepthNormals) {
-		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed));
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, is_dissolved));
 	}
 	let disabled_features: Vec<&str> = match (request.pass, request.material_keyword_mask) {
 		(Some(ShaderPass::Forward), Some(material_keyword_mask)) => {
@@ -2558,7 +2643,8 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 			Vec::new()
 		}
 	};
-	let sources = compose_toon_base_program_sources(request.material, request.instance_layout, request.is_ambient_occlusion, color_space, &disabled_features, request.is_morphed, request.is_lod_faded, &enabled_features, &outline_features);
+	let depth_features: &[&str] = if request.pass == Some(ShaderPass::ShadowCaster) && is_dissolved { &TOON_DEPTH_FEATURE_LIST } else { &[] };
+	let sources = compose_toon_base_program_sources(request.material, request.instance_layout, request.is_ambient_occlusion, color_space, &disabled_features, request.is_morphed, request.is_lod_faded, &enabled_features, &outline_features, depth_features);
 	let (vertex_shader, fragment_shader) = match request.pass? {
 		ShaderPass::Forward => {
 			(sources.solid_vertex_shader, sources.solid_fragment_shader)
@@ -2850,6 +2936,28 @@ pub struct ToonDrawOptions<'a> {
 	pub emission_view_shift: [f64; 3],
 	/// 빛남 시점 색 몫. (원본 emissionViewShiftAmount, 0 ~ 1 로 자름, 기본 0 이면 끔, 유한하지 않으면 0)
 	pub emission_view_shift_amount: f64,
+	/// 디졸브가 녹는 차례를 읽는 곳. (원본 dissolveMode, 기본 None 이면 끔, Mask 는 control_texture 의 A, Uv 는 텍스처 좌표, Position 은 모형의 처음 자리)
+	/// - 값이 dissolve_amount 보다 작은 곳부터 녹는다. 몸, 껍데기 바깥선, 해와 점광과 스포트라이트의 그림자, 화면 공간 바깥선과 모서리 어둠이 읽는 선의 판이 같은 자리에서 녹는다.
+	/// - 디졸브를 켠 그리기만 기능 비트 dissolve 를 넣은 프로그램으로 그린다. (진행 0 은 끈 것과 같다, mesh_material 을 준 그리기는 보지 않는다, lilToon 의 Dissolve)
+	pub dissolve_mode: ToonDissolveMode,
+	/// 디졸브 진행. (원본 dissolveAmount, 0 ~ 1 로 자름, 기본 0, 1 은 모두 녹는다)
+	pub dissolve_amount: f64,
+	/// 디졸브 경계 폭. (원본 dissolveEdgeWidth, 0 이상, 기본 0.05, 진행에서 진행 + 폭까지 바탕색을 dissolve_color 쪽으로 섞고 빛남을 더한다)
+	pub dissolve_edge_width: f64,
+	/// 녹는 경계의 부드러움. (원본 dissolveFeather, 0 이상, 기본 0.01, 남김은 smoothstep(진행 - 부드러움, 진행 + 부드러움, 값), 불투명한 그리기는 0.5 에서 끊고 비치는 그리기는 불투명도에 곱한다)
+	pub dissolve_feather: f64,
+	/// 디졸브 경계 색. (원본 dissolveColor, sRGB, 기본 흰색, 틴트가 물들이지 않는다)
+	pub dissolve_color: [f64; 3],
+	/// 디졸브 경계 빛남. (원본 dissolveEmission, 선형 배, 0 이상, 기본 1)
+	pub dissolve_emission: f64,
+	/// 디졸브 원점. (원본 dissolveOrigin, Uv 는 x, y 만, 기본 [0, 0, 0])
+	pub dissolve_origin: [f64; 3],
+	/// 디졸브 방향. (원본 dissolveDirection, 길이가 값 0 에서 1 까지의 거리, Uv 는 x, y 만, 기본 [0, 1, 0], 길이 0 이면 기본값)
+	pub dissolve_direction: [f64; 3],
+	/// 디졸브 값에 더하는 값 잡음의 세기. (원본 dissolveNoiseStrength, 0 이상, 기본 0, (잡음 - 0.5) x 세기)
+	pub dissolve_noise_strength: f64,
+	/// 디졸브 잡음 자리의 배. (원본 dissolveNoiseScale, 기본 8, Mask 와 Uv 는 텍스처 좌표, Position 은 모형 자리에 곱한다)
+	pub dissolve_noise_scale: f64,
 	/// 껍데기 바깥선 색. (sRGB 와 알파, None 이면 렌더러의 set_outline_color)
 	pub outline_color: Option<[f64; 4]>,
 	/// 껍데기 바깥선 굵기 배. (지은 굵기에 곱한다)
@@ -3005,6 +3113,16 @@ impl Default for ToonDrawOptions<'_> {
 			emission_color_shift_speed: 0.0,
 			emission_view_shift: [1.0; 3],
 			emission_view_shift_amount: 0.0,
+			dissolve_mode: ToonDissolveMode::None,
+			dissolve_amount: 0.0,
+			dissolve_edge_width: 0.05,
+			dissolve_feather: 0.01,
+			dissolve_color: [1.0; 3],
+			dissolve_emission: 1.0,
+			dissolve_origin: [0.0; 3],
+			dissolve_direction: [0.0, 1.0, 0.0],
+			dissolve_noise_strength: 0.0,
+			dissolve_noise_scale: 8.0,
 			outline_color: None,
 			outline_width_scale: 1.0,
 			outline_offset_z: 0.0,
@@ -3343,10 +3461,40 @@ fn read_outline_base_color_scale(options: &ToonDrawOptions) -> f64 {
 }
 
 //==============================================================================
-/// 그리기 꼴이 켠 바깥선 갈래의 낱말. (원본 DRAW_STATE_OUTLINE_FEATURE_BITS, 굵기 텍스처, 색 텍스처, 바탕색 섞기, 꼭짓점 깊이 밀기는 모형을 보고 그리기가 더한다)
+/// 그리기 꼴이 켠 바깥선 갈래의 낱말. (원본 DRAW_STATE_OUTLINE_FEATURE_BITS, 굵기 텍스처, 색 텍스처, 바탕색 섞기, 디졸브, 꼭짓점 깊이 밀기는 모형을 보고 그리기가 더한다)
 //==============================================================================
 fn read_outline_feature_bits(options: &ToonDrawOptions) -> u32 {
-	(if options.outline_width_texture.is_some() { TOON_OUTLINE_FEATURE_WIDTH_TEXTURE } else { 0 }) | (if options.outline_color_texture.is_some() { TOON_OUTLINE_FEATURE_COLOR_TEXTURE } else { 0 }) | (if read_outline_base_color_blend(options) > 0.0 { TOON_OUTLINE_FEATURE_BASE_COLOR } else { 0 })
+	(if options.outline_width_texture.is_some() { TOON_OUTLINE_FEATURE_WIDTH_TEXTURE } else { 0 }) | (if options.outline_color_texture.is_some() { TOON_OUTLINE_FEATURE_COLOR_TEXTURE } else { 0 }) | (if read_outline_base_color_blend(options) > 0.0 { TOON_OUTLINE_FEATURE_BASE_COLOR } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { TOON_OUTLINE_FEATURE_DISSOLVE } else { 0 })
+}
+
+//==============================================================================
+/// 그리기가 쓰는 바깥선 갈래 비트. (원본 readOutlineFeatureMask, 바깥선 낱말, 꼭짓점 깊이 밀기는 껍데기 깊이 밀기 버퍼가 있는 모형만, 0 이면 기본 바깥선)
+//==============================================================================
+pub(crate) fn read_outline_feature_mask(options: &ToonDrawOptions, mesh: &ToonMesh) -> u32 {
+	read_outline_feature_bits(options) | (if read_outline_vertex_depth_scale(options) != 0.0 && mesh.outline_depth_buffer.is_some() { TOON_OUTLINE_FEATURE_VERTEX_DEPTH } else { 0 })
+}
+
+//==============================================================================
+/// 그리기 꼴의 디졸브 진행. (원본 readDissolveAmount, 0 이면 끈 그리기)
+//==============================================================================
+pub(crate) fn read_dissolve_amount(options: &ToonDrawOptions) -> f64 {
+	if options.dissolve_mode == ToonDissolveMode::None { 0.0 } else { ToonDissolve::from_draw_options(options).read_amount() }
+}
+
+//==============================================================================
+/// 두 낱말의 디졸브 비트를 켜거나 끄기. (원본 applyDissolveFeatureBits, 미리 짓기가 디졸브를 넣은 변형과 뺀 변형을 둘 다 짓는다)
+///
+/// # 돌려줌
+/// (그리기 낱말, 바깥선 낱말). 몸을 그리지 않으면 그리기 낱말은 None 그대로, 바깥선 껍데기를 그리지 않으면 바깥선 낱말은 0.
+//==============================================================================
+pub(crate) fn apply_dissolve_feature_bits(feature_mask: Option<u32>, outline_feature_mask: u32, is_dissolved: bool, has_outline: bool) -> (Option<u32>, u32) {
+	let feature_mask = feature_mask.map(|feature_mask| if is_dissolved { feature_mask | TOON_DRAW_FEATURE_DISSOLVE } else { feature_mask & !TOON_DRAW_FEATURE_DISSOLVE });
+	let outline_feature_mask = match (has_outline, is_dissolved) {
+		(false, _) => 0,
+		(true, true) => outline_feature_mask | TOON_OUTLINE_FEATURE_DISSOLVE,
+		(true, false) => outline_feature_mask & !TOON_OUTLINE_FEATURE_DISSOLVE,
+	};
+	(feature_mask, outline_feature_mask)
 }
 
 //==============================================================================
@@ -3458,6 +3606,7 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& read_emission_color_shift_speed(options) == read_emission_color_shift_speed(other)
 		&& read_emission_view_shift(options) == read_emission_view_shift(other)
 		&& read_emission_view_shift_amount(options) == read_emission_view_shift_amount(other)
+		&& ((options.dissolve_mode == ToonDissolveMode::None && other.dissolve_mode == ToonDissolveMode::None) || ToonDissolve::from_draw_options(options).is_same(&ToonDissolve::from_draw_options(other)))
 		&& options.outline_color == other.outline_color
 		&& options.outline_width_scale == other.outline_width_scale
 		&& options.outline_offset_z == other.outline_offset_z
@@ -3633,7 +3782,7 @@ fn is_ramp_row_controlled(options: &ToonDrawOptions) -> bool {
 /// 컨트롤 텍스처 유닛에 묶을 텍스처. (원본 DRAW_STATE_CONTROL_TEXTURE, 머리카락 하이라이트 이동이나 램프 줄 고르기, 시차 높이를 쓰는 그리기만, 아니면 None)
 //==============================================================================
 fn read_bound_control_texture(options: &ToonDrawOptions) -> Option<GlTexture> {
-	if is_hair_shifted(options) || is_ramp_row_controlled(options) || is_parallax_height_from_control(options) { read_control_texture(options) } else { None }
+	if is_hair_shifted(options) || is_ramp_row_controlled(options) || is_parallax_height_from_control(options) || (options.dissolve_mode == ToonDissolveMode::Mask && options.control_texture.is_some()) { read_control_texture(options) } else { None }
 }
 
 //==============================================================================
@@ -4023,8 +4172,10 @@ enum PendingKey {
 	Set((u32, u32, u32)),
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트) 의 모서리 어둠 몸 프로그램.
 	AmbientOcclusion((u32, u32, u32)),
-	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트) 의 알파 시험 그림자 깊이 프로그램. (원본 열쇠 "번호/번호/depthAlphaTest")
-	DepthAlphaTest((u32, u32, u32)),
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트), 그림자 깊이 칸 번호(DEPTH_VARIANT_ALPHA_TEST 와 DEPTH_VARIANT_DISSOLVE 의 합) 의 그림자 깊이 갈래 프로그램.
+	DepthVariant((u32, u32, u32), u32),
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트), 바깥선 낱말 의 바깥선 갈래 프로그램.
+	OutlineVariant((u32, u32, u32), u32),
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) 의 기능 갈래 몸 프로그램.
 	Variant((u32, u32, bool, u32, u32)),
 	/// 셰이더를 든 재질의 프로그램. (LitMaterial, UnlitMaterial, 프로그램 캐시 열쇠 그대로)
@@ -4033,14 +4184,14 @@ enum PendingKey {
 
 impl PendingKey {
 	//==============================================================================
-	/// 프로그램 캐시 열쇠. (칸의 열쇠는 패스 묶음, 모서리 어둠 칸도 패스 묶음에 모서리 어둠, 기능 갈래 몸은 몸 패스와 두 낱말, 알파 시험은 그림자 깊이 패스)
+	/// 프로그램 캐시 열쇠. (칸의 열쇠는 패스 묶음, 모서리 어둠 칸도 패스 묶음에 모서리 어둠, 기능 갈래 몸은 몸 패스와 두 낱말, 알파 시험과 디졸브는 그림자 깊이 패스, 바깥선 갈래는 바깥선 패스와 바깥선 낱말)
 	//==============================================================================
 	fn to_program_key(self, shader_id: u32) -> ShaderProgramKey {
 		if let PendingKey::Mesh(program_key) = self {
 			return program_key;
 		}
 		let (material_id, instance_layout_id, program_slot) = match self {
-			PendingKey::Set(key) | PendingKey::AmbientOcclusion(key) | PendingKey::DepthAlphaTest(key) => key,
+			PendingKey::Set(key) | PendingKey::AmbientOcclusion(key) | PendingKey::DepthVariant(key, _) | PendingKey::OutlineVariant(key, _) => key,
 			PendingKey::Variant(key) => (key.0, key.1, key.3 & TOON_PROGRAM_SLOT_BITS),
 			PendingKey::Mesh(program_key) => (program_key.material_id, program_key.instance_layout_id, 0),
 		};
@@ -4050,9 +4201,14 @@ impl PendingKey {
 			PendingKey::AmbientOcclusion(_) => {
 				program_key.is_ambient_occlusion = true;
 			}
-			PendingKey::DepthAlphaTest(_) => {
+			PendingKey::DepthVariant(_, depth_variant) => {
 				program_key.pass = Some(ShaderPass::ShadowCaster);
-				program_key.is_alpha_tested = true;
+				program_key.is_alpha_tested = depth_variant & DEPTH_VARIANT_ALPHA_TEST != 0;
+				program_key.material_keyword_mask = if depth_variant & DEPTH_VARIANT_DISSOLVE != 0 { Some(TOON_DRAW_FEATURE_DISSOLVE) } else { None };
+			}
+			PendingKey::OutlineVariant(_, outline_feature_mask) => {
+				program_key.pass = Some(ShaderPass::Outline);
+				program_key.material_keyword_mask = Some(outline_feature_mask);
 			}
 			PendingKey::Variant(key) => {
 				program_key.pass = Some(ShaderPass::Forward);
@@ -4073,8 +4229,11 @@ impl PendingKey {
 		}
 		let set_key = (program_key.material_id, program_key.instance_layout_id, read_program_slot(program_key.is_morphed, program_key.is_lod_faded));
 		match (program_key.pass, program_key.material_keyword_mask) {
-			(Some(ShaderPass::ShadowCaster), _) => {
-				PendingKey::DepthAlphaTest(set_key)
+			(Some(ShaderPass::ShadowCaster), material_keyword_mask) => {
+				PendingKey::DepthVariant(set_key, (if program_key.is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if material_keyword_mask.is_some() { DEPTH_VARIANT_DISSOLVE } else { 0 }))
+			}
+			(Some(ShaderPass::Outline), Some(outline_feature_mask)) => {
+				PendingKey::OutlineVariant(set_key, outline_feature_mask)
 			}
 			(Some(_), Some(material_keyword_mask)) => {
 				PendingKey::Variant((program_key.material_id, program_key.instance_layout_id, program_key.is_ambient_occlusion, material_keyword_mask, program_key.scene_keyword_mask))
@@ -4106,6 +4265,19 @@ pub(crate) struct ToonProgramRequest<'a> {
 	pub(crate) is_lod_faded: bool,
 	/// alpha_cutoff 를 준 그림자 드리우개라 알파 시험 그림자 깊이를 쓰는지. (원본 isShadowAlphaTested, 그림자 그리기가 고르는 것과 같은 조건)
 	pub(crate) is_shadow_alpha_tested: bool,
+	/// 디졸브 그림자 깊이를 쓰는 드리우개인지. (원본 isShadowDissolved)
+	pub(crate) is_shadow_dissolved: bool,
+	/// 바깥선 낱말. (0 이면 기본 바깥선이나 바깥선 없음, 원본 outlineFeatureMask)
+	pub(crate) outline_feature_mask: u32,
+}
+
+impl ToonProgramRequest<'_> {
+	//==============================================================================
+	/// 그림자 깊이 칸 번호. (원본 readRequestDepthVariant, DEPTH_VARIANT_ALPHA_TEST 와 DEPTH_VARIANT_DISSOLVE 의 합, 0 이면 기본 깊이)
+	//==============================================================================
+	fn read_depth_variant(&self) -> u32 {
+		(if self.is_shadow_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if self.is_shadow_dissolved { DEPTH_VARIANT_DISSOLVE } else { 0 })
+	}
 }
 
 //==============================================================================
@@ -4117,8 +4289,8 @@ pub(crate) struct ToonProgramRequests<'a> {
 	pub(crate) request_list: Vec<ToonProgramRequest<'a>>,
 	/// 셰이더를 든 재질이 쓸 프로그램. (툰 몸 갈래와 상관없다)
 	pub(crate) mesh_request_list: Vec<MeshProgramRequest<'a>>,
-	/// 선의 판에 그려질 불투명한 모형에 모프 타깃이 있고 선의 판 주인이 있는지. (원본 morphLineSource, 그 주인의 모프 선의 판 프로그램을 미리 짓는다)
-	pub(crate) has_morph_line_source: bool,
+	/// 선의 판 주인이 지을 모프, 디졸브 선의 판 (is_morphed, is_dissolved) 의 목록. (원본 lineProgramList)
+	pub(crate) line_program_list: Vec<(bool, bool)>,
 }
 
 //==============================================================================
@@ -4144,6 +4316,8 @@ pub struct ToonProgramPrewarmOptions<'a, 'q> {
 	pub shadow_filter_list: &'a [ShadowFilter],
 	/// LOD 교차 페이드 디더로 그릴 변형도 지을지. (기본 false, LodGroup 의 교차 페이드로 장면 중간에 lod_fade 를 줄 그리기가 있을 때, 담은 것마다 디더 칸의 몸, 바깥선, 그림자 깊이를 더 짓는다, 원본 lodFade)
 	pub lod_fade: bool,
+	/// 디졸브로 그릴 변형도 지을지. (기본 false, 장면 중간에 dissolve_mode 를 줄 그리기가 있을 때, 담은 것마다 디졸브를 넣은 몸, 바깥선, 그림자 깊이와 선의 판을 더 짓는다, dissolve_mode 를 이미 준 그리기는 진행이 0 이어도 주지 않아도 짓는다, 원본 dissolve)
+	pub dissolve: bool,
 }
 
 //==============================================================================
@@ -4376,8 +4550,8 @@ pub struct ToonRenderer {
 	ambient_occlusion_program_table: HashMap<(u32, u32, u32), Option<ToonAmbientOcclusionSet>>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) → 쓰는 기능 갈래만 남긴 몸 프로그램. (원본 programSet.variants, 짓지 못했으면 None 이고 기본 몸 칸으로 그린다)
 	solid_variant_table: HashMap<(u32, u32, bool, u32, u32), Option<ToonProgramEntry>>,
-	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트) → 알파 시험 그림자 깊이 칸. (원본 programSet.depthAlphaTest, 처음 쓸 때 짓고, 짓지 못했으면 None 이라 알파 시험 없는 그림자 깊이 칸으로 그린다, 모서리 어둠 칸과 상관없이 기본 칸의 것)
-	depth_alpha_test_table: HashMap<(u32, u32, u32), Option<ToonProgramEntry>>,
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트, 그림자 깊이 칸 번호) → 알파 시험이나 디졸브 그림자 깊이 칸. (원본 programSet.depthVariants, 처음 쓸 때 짓고, 짓지 못했으면 None 이라 갈래 없는 그림자 깊이 칸으로 그린다, 모서리 어둠 칸과 상관없이 기본 칸의 것)
+	depth_variant_table: HashMap<(u32, u32, u32, u32), Option<ToonProgramEntry>>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트, 바깥선 낱말) → 켠 바깥선 갈래만 넣은 바깥선 칸. (원본 programSet.outlineVariants, 처음 쓸 때 짓고, 짓지 못했으면 None 이라 기본 바깥선 칸으로 그린다, 모서리 어둠 칸과 상관없이 기본 칸의 것)
 	outline_variant_table: HashMap<(u32, u32, u32, u32), Option<ToonProgramEntry>>,
 	/// 툰 셰이더(vanilla/toon) 프로그램의 맡긴 짓기, 비동기 짓기, 샘플러 한도 알림. (원본 #programCache, 맡긴 짓기는 칸의 열쇠 → 프로그램, 그릴 때 꺼내 끝내 쓴다)
@@ -4593,6 +4767,7 @@ impl ToonRenderer {
 	///   비트 i 는 baseTexture, emissiveTexture, decalTexture, matcap, angelRing, shadow, normalMap, boxProjection, maskTexture, shadeColorTexture, faceShadowTexture, hairHighlight, hairShiftTexture, alphaTest 차례이고, 1073741824 는 모프 타깃이다. (모프 비트가 있으면 is_morphed 와 같다, alphaTest 는 alpha_cutoff 를 준 그리기)
 	///   16384 는 LOD 교차 페이드 디더다. (있으면 몸, 바깥선, 그림자 깊이 소스 모두 디더를 넣은 칸의 것, 꼴의 lod_fade 가 1 보다 작은 그리기)
 	///   32768 은 shadeGrade, 65536 은 maximumBrightness, 131072 는 vertexShade, 262144 는 sunOverride, 524288 은 rampRowControl, 1048576 은 matcapTransform, 2097152 는 matcapNormalTexture, 4194304 는 hatching, 8388608 은 parallax, 16777216 은 emissionAnimation 이다.
+	///   33554432 는 dissolve 다. (디졸브를 켠 그리기, 몸만이 아니라 바깥선과 그림자 깊이 소스에도 디졸브가 들어간다)
 	///   (켤 때만 몸 소스에 셈을 더하는 갈래, 꼴의 shade_grade_strength 와 mask_texture, maximum_brightness, vertex_shade_offset_channel 이나 vertex_diffuse_channel, sun_direction_override, ramp_row_from_control 과 control_texture,
 	///   matcap_texture 와 기본값이 아닌 matcap_blur, matcap_uv_scale, matcap_uv_rotation, is_matcap_roll_stabilized, is_matcap_mask_inverted, matcap_texture 와 matcap_normal_texture 를 준 그리기, hatching_texture, 0 이 아닌 parallax_scale, 빛남 흐름, 돌림, 시간 색, 시점 색을 준 그리기, 두 매트캡 갈래는 matcap 과 같이 켤 때만 들어간다)
 	/// - `light_feature_mask`: 몸의 빛 낱말. (feature_mask 가 Some 일 때만 본다, 비트 i 는 rampTexture, shadeStops, rim, shadeRim, intensityLimit, pointSpot, pointDecay, pointRange, pointLights, specular, softShadow, shadowCompare, rampRows, specularRamp, rimShade, backlight 차례, pointLights 는 셰이더에 넘기는 점광이 있을 때, specular 는 하이라이트 세기가 0 보다 클 때, 4096 rampRows, 8192 specularRamp, 16384 rimShade, 32768 backlight 는 켤 때만 몸 소스에 셈을 더하는 갈래, rimShade 는 림 그늘 세기가 0 보다 크거나, backlight 는 역광 색이 있는 빛 묶음)
@@ -4607,8 +4782,9 @@ impl ToonRenderer {
 		let is_lod_faded_program = feature_mask.is_some_and(|feature_mask| feature_mask & TOON_DRAW_FEATURE_LOD_FADE != 0);
 		let toon_shader = read_toon_shader();
 		let request = ShaderProgramRequest { material: material.map(|material| material.get_material_base()), instance_layout, material_keyword_mask: feature_mask, scene_keyword_mask: feature_mask.map(|_| light_feature_mask), is_morphed: is_morphed_program, is_lod_faded: is_lod_faded_program, is_ambient_occlusion, color_space: Some(color_space), ..ShaderProgramRequest::default() };
-		// 바깥선 패스의 재질 낱말 자리는 바깥선 낱말이라 몸의 낱말을 넘기지 않는다. (기본 바깥선, 바깥선 갈래 소스는 read_outline_program_sources)
-		let mut request_list = vec![ShaderProgramRequest { pass: Some(ShaderPass::Forward), ..request }, ShaderProgramRequest { pass: Some(ShaderPass::Outline), material_keyword_mask: None, scene_keyword_mask: None, ..request }, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..request }];
+		// 바깥선 패스의 재질 낱말 자리는 바깥선 낱말이라 몸의 낱말을 넘기지 않는다. (기본 바깥선이나 디졸브 바깥선, 다른 바깥선 갈래 소스는 read_outline_program_sources)
+		let outline_feature_mask = feature_mask.filter(|feature_mask| feature_mask & TOON_DRAW_FEATURE_DISSOLVE != 0).map(|_| TOON_OUTLINE_FEATURE_DISSOLVE);
+		let mut request_list = vec![ShaderProgramRequest { pass: Some(ShaderPass::Forward), ..request }, ShaderProgramRequest { pass: Some(ShaderPass::Outline), material_keyword_mask: outline_feature_mask, scene_keyword_mask: None, ..request }, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..request }];
 		if is_shadow_alpha_tested {
 			request_list.push(ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..request });
 		}
@@ -4624,7 +4800,7 @@ impl ToonRenderer {
 	/// - `color_space`: 색 공간. (렌더러가 짓는 것과 같은 값을 준다)
 	/// - `is_morphed`: 모프 타깃을 넣은 프로그램인지.
 	/// - `is_lod_faded`: LOD 교차 페이드 디더를 넣은 프로그램인지.
-	/// - `outline_feature_mask`: 바깥선 낱말. (1 outline_width_texture, 2 outline_color_texture, 4 0 보다 큰 outline_base_color_blend, 16 0 이 아닌 outline_vertex_depth_scale 과 껍데기 깊이 밀기가 있는 모형, 0 이면 기본 바깥선)
+	/// - `outline_feature_mask`: 바깥선 낱말. (1 outline_width_texture, 2 outline_color_texture, 4 0 보다 큰 outline_base_color_blend, 8 디졸브, 16 0 이 아닌 outline_vertex_depth_scale 과 껍데기 깊이 밀기가 있는 모형, 0 이면 기본 바깥선)
 	///
 	/// # 돌려줌
 	/// (정점, 조각) 바깥선 소스.
@@ -4727,7 +4903,7 @@ impl ToonRenderer {
 			solid_variant_table: HashMap::new(),
 			mesh_program_table: HashMap::new(),
 			mesh_shader_table: RefCell::new(HashMap::new()),
-			depth_alpha_test_table: HashMap::new(),
+			depth_variant_table: HashMap::new(),
 			outline_variant_table: HashMap::new(),
 			program_cache: ShaderProgramCache::new(),
 			shader: read_toon_shader(),
@@ -4876,22 +5052,27 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 알파 시험 그림자 깊이 프로그램 하나의 컴파일 시작. (원본 startDepthAlphaTest, is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
+	/// 그림자 깊이 갈래 프로그램 하나의 컴파일 시작. (원본 startDepthVariant, 디졸브는 재질 낱말의 디졸브 비트로 넘긴다, is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
 	//==============================================================================
-	fn start_depth_alpha_test_program(gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, program_slot: u32, is_deferred: bool) -> Result<ShaderProgram, String> {
-		let request = ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), material: material.map(|material| material.get_material_base()), instance_layout, is_morphed: program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, is_alpha_tested: true, color_space: Some(color_space), ..ShaderProgramRequest::default() };
+	fn start_depth_variant_program(gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, program_slot: u32, depth_variant: u32, is_deferred: bool) -> Result<ShaderProgram, String> {
+		let material_keyword_mask = if depth_variant & DEPTH_VARIANT_DISSOLVE != 0 { Some(TOON_DRAW_FEATURE_DISSOLVE) } else { None };
+		let request = ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), material: material.map(|material| material.get_material_base()), instance_layout, material_keyword_mask, is_morphed: program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, is_alpha_tested: depth_variant & DEPTH_VARIANT_ALPHA_TEST != 0, color_space: Some(color_space), ..ShaderProgramRequest::default() };
 		ShaderProgramCache::start_program(gl, &read_toon_shader(), &request, is_deferred)
 	}
 
 	//==============================================================================
-	/// 맡긴 알파 시험 그림자 깊이 프로그램 끝내기. (바탕 텍스처 유닛과 재질 블록, 프레임 블록을 정한다, 실패하면 지우고 Err)
+	/// 맡긴 그림자 깊이 갈래 프로그램 끝내기. (바탕 텍스처와 컨트롤 텍스처 유닛, 재질 블록, 프레임 블록을 정한다, 실패하면 지우고 Err)
 	//==============================================================================
-	fn finish_depth_alpha_test_entry(gl: &crate::GlContext, depth_program: ShaderProgram) -> Result<ToonProgramEntry, String> {
+	fn finish_depth_variant_entry(gl: &crate::GlContext, depth_program: ShaderProgram) -> Result<ToonProgramEntry, String> {
 		depth_program.finish_build(gl)?;
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			depth_program.use_program(gl);
-			gl.uniform_1_i32(depth_program.get_uniform_location(gl, "baseColorTexture").as_ref(), BASE_COLOR_TEXTURE_UNIT as i32);
+			for (name, unit) in [("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT)] {
+				if let Some(location) = depth_program.get_uniform_location(gl, name) {
+					gl.uniform_1_i32(Some(&location), unit as i32);
+				}
+			}
 			ToonRenderer::bind_uniform_block(gl, &depth_program, MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
 			ToonRenderer::bind_frame_block(gl, &depth_program);
 			crate::core::glstatecache::use_program(gl, previous_program);
@@ -4900,37 +5081,37 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 알파 시험 그림자 깊이 프로그램이 있게 하기. (원본 readDepthAlphaTestEntry, alpha_cutoff 를 준 그리기의 그림자 깊이, 처음 쓸 때 짓는다, 짓지 못하면 알리고 None 을 기억해 알파 시험 없는 그림자 깊이 칸으로 그린다)
-	/// - 유니티 URP ShadowCaster 의 _ALPHATEST_ON 변형 꼴이다. 알파 시험 없는 그리기는 지금 그림자 깊이 칸 그대로 쓴다. (비용과 화면 그대로)
-	/// - 모서리 어둠 칸과 상관없이 기본 칸의 것이다. 짓기를 맡긴 것이 끝나지 않았으면 여기서 끝낸다. (알파 시험 없는 그림자로 대신 그리면 그림자 모양이 다르다)
+	/// 그림자 깊이 갈래 프로그램이 있게 하기. (원본 readDepthVariantEntry, alpha_cutoff 나 디졸브를 준 그리기의 그림자 깊이, 처음 쓸 때 짓는다, 짓지 못하면 알리고 None 을 기억해 갈래 없는 그림자 깊이 칸으로 그린다)
+	/// - 유니티 URP ShadowCaster 의 _ALPHATEST_ON 변형 꼴이다. 갈래를 켜지 않은 그리기는 지금 그림자 깊이 칸 그대로 쓴다. (비용과 화면 그대로)
+	/// - 모서리 어둠 칸과 상관없이 기본 칸의 것이다. 짓기를 맡긴 것이 끝나지 않았으면 여기서 끝낸다. (갈래 없는 그림자로 대신 그리면 그림자 모양이 다르다)
 	//==============================================================================
-	fn ensure_depth_alpha_test(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, program_slot: u32) {
+	fn ensure_depth_variant(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, program_slot: u32, depth_variant: u32) {
 		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), program_slot);
-		if self.depth_alpha_test_table.contains_key(&key) {
+		if depth_variant == 0 || self.depth_variant_table.contains_key(&(key.0, key.1, key.2, depth_variant)) {
 			return;
 		}
-		let started = match self.take_pending_solid(PendingKey::DepthAlphaTest(key)) {
+		let started = match self.take_pending_solid(PendingKey::DepthVariant(key, depth_variant)) {
 			Some(program) => {
 				Ok(program)
 			}
 			None => {
-				ToonRenderer::start_depth_alpha_test_program(gl, material, instance_layout, self.renderer.color_space, program_slot, false)
+				ToonRenderer::start_depth_variant_program(gl, material, instance_layout, self.renderer.color_space, program_slot, depth_variant, false)
 			}
 		};
 		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
-		self.finish_depth_alpha_test(gl, key, &name, started);
+		self.finish_depth_variant(gl, key, depth_variant, &name, started);
 	}
 
 	//==============================================================================
-	/// 알파 시험 그림자 깊이 프로그램 끝내 칸에 넣기. (ensure_depth_alpha_test 와 미리 짓기 한 걸음이 부른다)
+	/// 그림자 깊이 갈래 프로그램 끝내 칸에 넣기. (ensure_depth_variant 와 미리 짓기 한 걸음이 부른다)
 	//==============================================================================
-	fn finish_depth_alpha_test(&mut self, gl: &crate::GlContext, key: (u32, u32, u32), name: &str, started: Result<ShaderProgram, String>) {
-		let entry = match started.and_then(|program| ToonRenderer::finish_depth_alpha_test_entry(gl, program)) {
+	fn finish_depth_variant(&mut self, gl: &crate::GlContext, key: (u32, u32, u32), depth_variant: u32, name: &str, started: Result<ShaderProgram, String>) {
+		let entry = match started.and_then(|program| ToonRenderer::finish_depth_variant_entry(gl, program)) {
 			Ok(entry) => {
 				Some(entry)
 			}
 			Err(error) => {
-				eprintln!("[ToonRenderer] 머티리얼 {} 의 알파 시험 그림자 깊이 셰이더를 짓지 못해 알파 시험 없이 그림자를 그린다. {}", name, error);
+				eprintln!("[ToonRenderer] 머티리얼 {} 의 그림자 깊이 갈래 {} (1 알파 시험, 2 디졸브) 셰이더를 짓지 못해 갈래 없이 그림자를 그린다. {}", name, depth_variant, error);
 				// 셰이더 탓이면 게임에 한 번 알리고 기억한다. 컨텍스트를 잃은 탓이면 기억하지 않고 되살린 뒤 다시 짓는다.
 				if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
 					return;
@@ -4938,27 +5119,50 @@ impl ToonRenderer {
 				None
 			}
 		};
-		self.depth_alpha_test_table.insert(key, entry);
+		self.depth_variant_table.insert((key.0, key.1, key.2, depth_variant), entry);
+	}
+
+	//==============================================================================
+	/// 바깥선 갈래 프로그램 하나의 컴파일 시작. (원본 startOutlineVariant, is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
+	//==============================================================================
+	fn start_outline_variant_program(gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, program_slot: u32, outline_feature_mask: u32, is_deferred: bool) -> Result<ShaderProgram, String> {
+		let request = ShaderProgramRequest { pass: Some(ShaderPass::Outline), material: material.map(|material| material.get_material_base()), instance_layout, material_keyword_mask: Some(outline_feature_mask), scene_keyword_mask: Some(0), is_morphed: program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, color_space: Some(color_space), ..ShaderProgramRequest::default() };
+		ShaderProgramCache::start_program(gl, &read_toon_shader(), &request, is_deferred)
 	}
 
 	//==============================================================================
 	/// 바깥선 갈래 프로그램이 있게 하기. (원본 readOutlineVariantEntry, 켠 바깥선 갈래만 넣은 바깥선, 처음 쓸 때 짓는다, 짓지 못하면 알리고 None 을 기억해 기본 바깥선 칸으로 그린다)
 	/// - 유니티 셰이더 변형처럼 켠 갈래만 넣은 프로그램이다. 갈래를 쓰지 않는 그리기는 지금 바깥선 칸 그대로 쓴다. (비용과 화면 그대로)
 	/// - 모서리 어둠 칸은 기본 칸의 것을 같이 쓴다. (바깥선, 그림자 깊이처럼)
+	/// - 미리 짓기가 맡겨 둔 것이 있으면 그것을 끝내 쓴다. (갈래 없는 바깥선으로 대신 그리면 선이 다르다)
 	//==============================================================================
 	fn ensure_outline_variant(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, program_slot: u32, outline_feature_mask: u32) {
-		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), program_slot, outline_feature_mask);
-		if outline_feature_mask == 0 || self.outline_variant_table.contains_key(&key) {
+		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), program_slot);
+		if outline_feature_mask == 0 || self.outline_variant_table.contains_key(&(key.0, key.1, key.2, outline_feature_mask)) {
 			return;
 		}
-		let request = ShaderProgramRequest { pass: Some(ShaderPass::Outline), material: material.map(|material| material.get_material_base()), instance_layout, material_keyword_mask: Some(outline_feature_mask), scene_keyword_mask: Some(0), is_morphed: program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, color_space: Some(self.renderer.color_space), ..ShaderProgramRequest::default() };
-		let started = ShaderProgramCache::start_program(gl, &read_toon_shader(), &request, false);
+		let started = match self.take_pending_solid(PendingKey::OutlineVariant(key, outline_feature_mask)) {
+			Some(program) => {
+				Ok(program)
+			}
+			None => {
+				ToonRenderer::start_outline_variant_program(gl, material, instance_layout, self.renderer.color_space, program_slot, outline_feature_mask, false)
+			}
+		};
+		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
+		self.finish_outline_variant(gl, key, outline_feature_mask, &name, started);
+	}
+
+	//==============================================================================
+	/// 바깥선 갈래 프로그램 끝내 칸에 넣기. (ensure_outline_variant 와 미리 짓기 한 걸음이 부른다)
+	//==============================================================================
+	fn finish_outline_variant(&mut self, gl: &crate::GlContext, key: (u32, u32, u32), outline_feature_mask: u32, name: &str, started: Result<ShaderProgram, String>) {
 		let finished = started.and_then(|program| {
 			program.finish_build(gl)?;
 			unsafe {
 				let previous_program = crate::graphics3d::read_program_binding(gl);
 				program.use_program(gl);
-				for (name, unit) in [("outlineWidthTexture", OUTLINE_WIDTH_TEXTURE_UNIT), ("outlineColorTexture", OUTLINE_COLOR_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT)] {
+				for (name, unit) in [("outlineWidthTexture", OUTLINE_WIDTH_TEXTURE_UNIT), ("outlineColorTexture", OUTLINE_COLOR_TEXTURE_UNIT), ("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT)] {
 					if let Some(location) = program.get_uniform_location(gl, name) {
 						gl.uniform_1_i32(Some(&location), unit as i32);
 					}
@@ -4974,7 +5178,6 @@ impl ToonRenderer {
 				Some(entry)
 			}
 			Err(error) => {
-				let name = ToonRenderer::read_program_name(material, (key.0, key.1));
 				eprintln!("[ToonRenderer] 머티리얼 {} 의 바깥선 갈래 {} 셰이더를 짓지 못해 기본 바깥선으로 그린다. {}", name, outline_feature_mask, error);
 				// 셰이더 탓이면 게임에 한 번 알리고 기억한다. 컨텍스트를 잃은 탓이면 기억하지 않고 되살린 뒤 다시 짓는다.
 				if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
@@ -4983,7 +5186,19 @@ impl ToonRenderer {
 				None
 			}
 		};
-		self.outline_variant_table.insert(key, entry);
+		self.outline_variant_table.insert((key.0, key.1, key.2, outline_feature_mask), entry);
+	}
+
+	//==============================================================================
+	/// 디졸브 유니폼 올리고 컨트롤 텍스처 묶기. (원본 uploadDissolveUniforms, 디졸브 갈래를 넣은 몸, 바깥선, 그림자 깊이 프로그램이 같은 값을 읽는다, 같은 값이면 건너뛴다)
+	//==============================================================================
+	fn upload_dissolve_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, options: &ToonDrawOptions) {
+		let values = ToonDissolve::from_draw_options(options).read_uniform_values(is_transparent_draw(options));
+		for (index, name) in DISSOLVE_UNIFORM_NAMES.iter().enumerate() {
+			let offset = index * 4;
+			self.write_uniform_floats(gl, program, name, 4, [values[offset], values[offset + 1], values[offset + 2], values[offset + 3]]);
+		}
+		self.bind_texture_unit(gl, CONTROL_TEXTURE_UNIT, read_bound_control_texture(options));
 	}
 
 	//==============================================================================
@@ -5097,7 +5312,8 @@ impl ToonRenderer {
 			| (if read_matcap_normal_texture(options).is_some() { TOON_DRAW_FEATURE_MATCAP_NORMAL_TEXTURE } else { 0 })
 			| (if read_hatching_texture(options).is_some() { TOON_DRAW_FEATURE_HATCHING } else { 0 })
 			| (if read_parallax_scale(options) != 0.0 { TOON_DRAW_FEATURE_PARALLAX } else { 0 })
-			| (if is_emission_animated(options) { TOON_DRAW_FEATURE_EMISSION_ANIMATION } else { 0 });
+			| (if is_emission_animated(options) { TOON_DRAW_FEATURE_EMISSION_ANIMATION } else { 0 })
+			| (if read_dissolve_amount(options) > 0.0 { TOON_DRAW_FEATURE_DISSOLVE } else { 0 });
 		// 품질 항목 ToonFeatureMask 가 덜어 낸 갈래는 끈다. (그 갈래를 지운 몸 변형으로 그린다)
 		(feature_mask & !self.quality_draw_feature_mask) | morph_mask
 	}
@@ -5541,6 +5757,8 @@ impl ToonRenderer {
 	/// - 그리기 줄이 쓰는 인스턴스 꼴이 생기면 그 꼴의 변형도 같은 열쇠로 짓는다. (ToonProgramRequest 의 instance_layout)
 	/// - 모프 타깃이 있는 모형은 지금 가중치와 상관없이 모프를 넣은 것과 뺀 것을 둘 다 짓는다. (몸, 깊이 먼저 그리기, 바깥선 껍데기, 그림자 깊이, 몸 없이 껍데기나 그림자만, 선의 판에 그려지면 그 선의 판 주인의 모프 선의 판까지)
 	///   모프 선의 판은 선의 판 주인(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)이 든다. 맡기는 길에서는 컴파일을 맡겨 두고 처음 모프 그리기가 끝내 쓴다. (원본은 미리 짓기 걸음이 끝낸다, 러스트 미리 짓기는 선의 판 주인을 빌려 두지 않는다)
+	/// - 바깥선 껍데기는 담은 것이 켠 바깥선 갈래(굵기 텍스처, 색 텍스처, 바탕색 섞기, 디졸브, 꼭짓점 깊이 밀기)를 넣은 것을 짓는다. 장면 중간에 켤 갈래는 그 꼴을 준 그리기 줄을 prewarm_draw_queue_with_options 의 queue_list 로 준다.
+	/// - dissolve_mode 를 준 것은 지금 진행과 상관없이 디졸브를 넣은 것과 뺀 것을 둘 다 짓는다. (몸, 바깥선 껍데기, 그림자 깊이, 선의 판)
 	/// - 몸마다 점광 고리 비트를 뒤집은 짝도 짓는다. (점광이 처음 나타나거나 모두 사라지는 프레임에 몸을 짓느라 끊기지 않게, 켜는 쪽은 점광 세 갈래를 모두 켠 넓은 변형이라 어떤 점광이 나타나도 그것으로 그린다)
 	///
 	/// # 인자
@@ -5570,13 +5788,11 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue) -> ToonProgramPrewarm {
-		let mut request_list = queue.read_program_requests(self);
+		let mut request_list = queue.read_program_requests(self, false);
 		append_point_lights_twins(&mut request_list, self.quality_light_feature_mask);
-		let has_morph_line_source = request_list.has_morph_line_source;
+		let line_program_list = request_list.line_program_list.clone();
 		self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
-			if has_morph_line_source {
-				queue.prepare_line_morph_program(gl, is_deferred);
-			}
+			queue.prepare_line_programs(gl, &line_program_list, is_deferred);
 		})
 	}
 
@@ -5619,15 +5835,11 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn prewarm_draw_queue_with_options<'x, 'a: 'x, 'q: 'x>(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue<'a>, options: &ToonProgramPrewarmOptions<'_, 'q>) -> Result<ToonProgramPrewarm, String> {
 		let request_list = self.expand_prewarm_requests(queue, options)?;
-		let has_morph_line_source = request_list.has_morph_line_source;
+		let line_program_list = request_list.line_program_list.clone();
 		Ok(self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
-			if has_morph_line_source {
-				queue.prepare_line_morph_program(gl, is_deferred);
-			}
+			queue.prepare_line_programs(gl, &line_program_list, is_deferred);
 			for other_queue in options.queue_list.iter() {
-				if other_queue.has_morph_line_source() {
-					other_queue.prepare_line_morph_program(gl, is_deferred);
-				}
+				other_queue.prepare_line_programs(gl, &other_queue.read_line_program_list(options.dissolve), is_deferred);
 			}
 		}))
 	}
@@ -5648,11 +5860,11 @@ impl ToonRenderer {
 			added_mask_list.push(light_mask);
 		}
 		let light_mask_list: Vec<u32> = options.light_set_list.iter().map(|light_set| self.read_light_feature_mask(light_set, None) & !TOON_LIGHT_FEATURE_SHADOW_BITS).collect(); // 빛 낱말을 이 값으로 바꿔 맞춰 볼 것. (light_set_list, 그림자 두 비트는 요청의 것을 쓴다)
-		let mut program_requests = queue.read_program_requests(self);
-		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.is_shadow_alpha_tested, request.is_lod_faded);
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool)> = program_requests.request_list.iter().map(request_key).collect();
+		let mut program_requests = queue.read_program_requests(self, options.dissolve);
+		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.read_depth_variant(), request.outline_feature_mask, request.is_lod_faded);
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, u32, u32, bool)> = program_requests.request_list.iter().map(request_key).collect();
 		for other_queue in options.queue_list.iter() {
-			let other_requests = other_queue.read_program_requests(self);
+			let other_requests = other_queue.read_program_requests(self, options.dissolve);
 			program_requests.is_ambient_occlusion = program_requests.is_ambient_occlusion || other_requests.is_ambient_occlusion;
 			program_requests.mesh_request_list.extend(other_requests.mesh_request_list);
 			for request in other_requests.request_list {
@@ -5663,12 +5875,12 @@ impl ToonRenderer {
 		}
 		let base_count = program_requests.request_list.len();
 		for index in 0..base_count {
-			let (material, instance_layout, base_mask, base_light_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested) = {
+			let (material, instance_layout, base_mask, base_light_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask) = {
 				let request = &program_requests.request_list[index];
 				let Some(base_mask) = request.feature_mask else {
 					continue;
 				};
-				(request.material, request.instance_layout, base_mask, request.light_feature_mask, request.is_morphed, request.is_lod_faded, request.is_shadow_alpha_tested)
+				(request.material, request.instance_layout, base_mask, request.light_feature_mask, request.is_morphed, request.is_lod_faded, request.is_shadow_alpha_tested, request.is_shadow_dissolved, request.outline_feature_mask)
 			};
 			let mut light_feature_mask_list: Vec<u32> = Vec::new();
 			for light_mask in light_mask_list.iter() {
@@ -5687,7 +5899,7 @@ impl ToonRenderer {
 				}
 			}
 			for light_feature_mask in light_feature_mask_list {
-				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask: light_feature_mask & !self.quality_light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested };
+				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask: light_feature_mask & !self.quality_light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask };
 				if key_set.insert(request_key(&expanded)) {
 					program_requests.request_list.push(expanded);
 				}
@@ -5702,7 +5914,7 @@ impl ToonRenderer {
 				if request.is_lod_faded {
 					continue;
 				}
-				let faded = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: request.feature_mask.map(|feature_mask| feature_mask | TOON_DRAW_FEATURE_LOD_FADE), light_feature_mask: request.light_feature_mask, is_morphed: request.is_morphed, is_lod_faded: true, is_shadow_alpha_tested: request.is_shadow_alpha_tested };
+				let faded = ToonProgramRequest { material: request.material, instance_layout: request.instance_layout, feature_mask: request.feature_mask.map(|feature_mask| feature_mask | TOON_DRAW_FEATURE_LOD_FADE), light_feature_mask: request.light_feature_mask, is_morphed: request.is_morphed, is_lod_faded: true, is_shadow_alpha_tested: request.is_shadow_alpha_tested, is_shadow_dissolved: request.is_shadow_dissolved, outline_feature_mask: request.outline_feature_mask };
 				if key_set.insert(request_key(&faded)) {
 					program_requests.request_list.push(faded);
 				}
@@ -5728,9 +5940,8 @@ impl ToonRenderer {
 				if !self.ensure_program_set(gl, request.material, request.instance_layout, program_slot) {
 					continue;
 				}
-				if request.is_shadow_alpha_tested {
-					self.ensure_depth_alpha_test(gl, request.material, request.instance_layout, program_slot);
-				}
+				self.ensure_depth_variant(gl, request.material, request.instance_layout, program_slot, request.read_depth_variant());
+				self.ensure_outline_variant(gl, request.material, request.instance_layout, program_slot, request.outline_feature_mask);
 				if is_ambient_occlusion {
 					self.ensure_ambient_occlusion_program(gl, request.material, request.instance_layout, program_slot);
 				}
@@ -5768,7 +5979,7 @@ impl ToonRenderer {
 				}
 			}
 		}
-		// 화면 공간 바깥선(또는 모서리 어둠의 미리 그리기)의 모프 선의 판. (선의 판 주인마다 하나, 컴파일만 맡긴다)
+		// 화면 공간 바깥선(또는 모서리 어둠의 미리 그리기)의 모프, 디졸브 선의 판. (선의 판 주인과 꼴마다 하나, 컴파일만 맡긴다)
 		prepare_line_morph(true);
 		for request in request_list.request_list.iter() {
 			let Some(feature_mask) = request.feature_mask else {
@@ -5801,18 +6012,30 @@ impl ToonRenderer {
 				unit_list.push(PendingKey::Variant(variant_key));
 			}
 		}
-		// 알파 시험 그림자 깊이. (alpha_cutoff 를 준 그림자 드리우개가 있는 머티리얼과 인스턴스 꼴마다 하나, 기본 칸의 것)
+		// 알파 시험이나 디졸브 그림자 깊이와 바깥선 갈래. (그 꼴의 그리기가 있는 머티리얼과 인스턴스 꼴마다 하나, 기본 칸의 것)
 		for request in request_list.request_list.iter() {
-			if !request.is_shadow_alpha_tested {
+			let depth_variant = request.read_depth_variant();
+			let outline_feature_mask = request.outline_feature_mask;
+			if depth_variant == 0 && outline_feature_mask == 0 {
 				continue;
 			}
 			let key = (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), read_program_slot(request.is_morphed, request.is_lod_faded));
-			if matches!(self.program_set_table.get(&key), Some(None)) || self.depth_alpha_test_table.contains_key(&key) || self.program_cache.has_pending_build(&self.read_pending_program_key(PendingKey::DepthAlphaTest(key))) {
+			if matches!(self.program_set_table.get(&key), Some(None)) {
 				continue;
 			}
-			if let Ok(program) = ToonRenderer::start_depth_alpha_test_program(gl, request.material, request.instance_layout, self.renderer.color_space, key.2, true) {
-				self.program_cache.set_pending_build(self.read_pending_program_key(PendingKey::DepthAlphaTest(key)), ShaderPendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, (key.0, key.1)) });
-				unit_list.push(PendingKey::DepthAlphaTest(key));
+			let depth_key = PendingKey::DepthVariant(key, depth_variant);
+			if depth_variant != 0 && !self.depth_variant_table.contains_key(&(key.0, key.1, key.2, depth_variant)) && !self.program_cache.has_pending_build(&self.read_pending_program_key(depth_key)) {
+				if let Ok(program) = ToonRenderer::start_depth_variant_program(gl, request.material, request.instance_layout, self.renderer.color_space, key.2, depth_variant, true) {
+					self.program_cache.set_pending_build(self.read_pending_program_key(depth_key), ShaderPendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, (key.0, key.1)) });
+					unit_list.push(depth_key);
+				}
+			}
+			let outline_key = PendingKey::OutlineVariant(key, outline_feature_mask);
+			if outline_feature_mask != 0 && !self.outline_variant_table.contains_key(&(key.0, key.1, key.2, outline_feature_mask)) && !self.program_cache.has_pending_build(&self.read_pending_program_key(outline_key)) {
+				if let Ok(program) = ToonRenderer::start_outline_variant_program(gl, request.material, request.instance_layout, self.renderer.color_space, key.2, outline_feature_mask, true) {
+					self.program_cache.set_pending_build(self.read_pending_program_key(outline_key), ShaderPendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(request.material, (key.0, key.1)) });
+					unit_list.push(outline_key);
+				}
 			}
 		}
 		if !unit_list.is_empty() {
@@ -5916,8 +6139,8 @@ impl ToonRenderer {
 						}
 					}
 				}
-				PendingKey::DepthAlphaTest(key) => {
-					// 알파 시험 그림자 깊이. (기본 칸이 지어진 뒤 끝내 그 칸에 넣는다, 기본 칸을 짓지 못했으면 버린다)
+				PendingKey::DepthVariant(key, _) | PendingKey::OutlineVariant(key, _) => {
+					// 알파 시험이나 디졸브 그림자 깊이, 바깥선 갈래. (기본 칸이 지어진 뒤 끝내 그 칸에 넣는다, 기본 칸을 짓지 못했으면 버린다)
 					if !self.program_cache.has_pending_build(&self.read_pending_program_key(unit)) {
 						true // 그릴 때 이미 끝냈거나 머티리얼을 지웠다.
 					}
@@ -5938,7 +6161,15 @@ impl ToonRenderer {
 							let taken_build = self.program_cache.take_pending_build(&self.read_pending_program_key(unit));
 							if let Some(pending_build) = taken_build {
 								if let Some(program) = pending_build.program_list.into_iter().next() {
-									self.finish_depth_alpha_test(gl, key, &pending_build.name, Ok(program));
+									match unit {
+										PendingKey::OutlineVariant(_, outline_feature_mask) => {
+											self.finish_outline_variant(gl, key, outline_feature_mask, &pending_build.name, Ok(program));
+										}
+										PendingKey::DepthVariant(_, depth_variant) => {
+											self.finish_depth_variant(gl, key, depth_variant, &pending_build.name, Ok(program));
+										}
+										_ => {}
+									}
 								}
 							}
 							finish_budget -= 1;
@@ -6004,9 +6235,9 @@ impl ToonRenderer {
 		let material_id = material.get_id();
 		// 미리 짓기가 맡겨 둔 것도 지운다.
 		self.program_cache.delete_material_pending_builds(gl, material_id);
-		let alpha_test_key_list: Vec<(u32, u32, u32)> = self.depth_alpha_test_table.keys().filter(|key| key.0 == material_id).copied().collect();
-		for alpha_test_key in alpha_test_key_list {
-			if let Some(Some(entry)) = self.depth_alpha_test_table.remove(&alpha_test_key) {
+		let depth_variant_key_list: Vec<(u32, u32, u32, u32)> = self.depth_variant_table.keys().filter(|key| key.0 == material_id).copied().collect();
+		for depth_variant_key in depth_variant_key_list {
+			if let Some(Some(entry)) = self.depth_variant_table.remove(&depth_variant_key) {
 				entry.program.destroy(gl);
 				self.uniform_slot_table.get_mut().remove(&entry.program.get_program());
 			}
@@ -6925,7 +7156,7 @@ impl ToonRenderer {
 		for program_set in self.program_set_table.values().flatten() {
 			ToonRenderer::delete_program_set(gl, program_set);
 		}
-		for entry in self.ambient_occlusion_program_table.values().flatten().filter_map(|ambient_occlusion_set| ambient_occlusion_set.solid.as_ref()).chain(self.solid_variant_table.values().flatten()).chain(self.depth_alpha_test_table.values().flatten()).chain(self.outline_variant_table.values().flatten()) {
+		for entry in self.ambient_occlusion_program_table.values().flatten().filter_map(|ambient_occlusion_set| ambient_occlusion_set.solid.as_ref()).chain(self.solid_variant_table.values().flatten()).chain(self.depth_variant_table.values().flatten()).chain(self.outline_variant_table.values().flatten()) {
 			entry.program.destroy(gl);
 		}
 		for entry in self.mesh_program_table.values().flatten() {
@@ -7174,6 +7405,32 @@ impl ToonRenderer {
 	/// 	for texture in [hatching_texture, iris_texture, glow_texture] {
 	/// 		renderer.delete_texture(gl, texture);
 	/// 	}
+	/// 	renderer.delete_mesh(gl, mesh);
+	/// 	Ok(())
+	/// }
+	/// ```
+	///
+	/// 디졸브 셋 (왼쪽은 모형 자리로 아래부터, 가운데는 UV 와 잡음, 오른쪽은 컨트롤 텍스처 A, 원본 drawMesh 의 같은 예제)
+	/// ```rust,no_run
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDissolveMode, ToonDrawOptions, ToonPartOptions, ToonRenderer, ToonTextureOptions, Vector3};
+	///
+	/// fn draw_dissolve(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_sphere_geometry(0.5, 32, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#80a0d0", ToonPartOptions { outline_width: 0.02, ..ToonPartOptions::default() });
+	/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let mut mask_pixels = vec![0u8; 16 * 16 * 4];
+	/// 	for index in 0..16 * 16 {
+	/// 		mask_pixels[index * 4 + 3] = (index % 16) as u8 * 17;
+	/// 	}
+	/// 	let control_texture = renderer.create_texture(gl, 16, 16, &mask_pixels, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_color_data: false, ..ToonTextureOptions::default() })?;
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.5, 4.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(-1.1, 0.0, 0.0), ToonDrawOptions { dissolve_mode: ToonDissolveMode::Position, dissolve_amount: 0.4, dissolve_origin: [0.0, -0.5, 0.0], dissolve_color: [1.0, 0.6, 0.2], dissolve_emission: 2.0, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { dissolve_mode: ToonDissolveMode::Uv, dissolve_amount: 0.5, dissolve_noise_strength: 0.6, dissolve_noise_scale: 12.0, ..ToonDrawOptions::default() });
+	/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_translation(1.1, 0.0, 0.0), ToonDrawOptions { dissolve_mode: ToonDissolveMode::Mask, dissolve_amount: 0.5, control_texture: Some(control_texture), dissolve_edge_width: 0.1, ..ToonDrawOptions::default() });
+	/// 	renderer.end_frame(gl);
+	/// 	renderer.delete_texture(gl, control_texture);
 	/// 	renderer.delete_mesh(gl, mesh);
 	/// 	Ok(())
 	/// }
@@ -8139,11 +8396,12 @@ impl ToonRenderer {
 		if self.ambient_occlusion_input.is_some() && !self.renderer.is_shadow_pass {
 			self.ensure_ambient_occlusion_program(gl, options.material, instance_layout, program_slot);
 		}
-		// 그림자 패스의 알파 시험 그리기는 알파 시험 그림자 깊이 프로그램으로. (처음 쓸 때 짓는다)
+		// 디졸브를 켠 그리기인지. (몸, 바깥선, 그림자 깊이가 모두 디졸브 갈래를 넣은 프로그램으로)
+		let is_dissolved = read_dissolve_amount(&options) > 0.0;
+		// 그림자 패스의 알파 시험이나 디졸브 그리기는 그 갈래를 넣은 그림자 깊이 프로그램으로. (처음 쓸 때 짓는다)
 		let is_alpha_tested_shadow = self.renderer.is_shadow_pass && options.alpha_cutoff > 0.0;
-		if is_alpha_tested_shadow {
-			self.ensure_depth_alpha_test(gl, options.material, instance_layout, program_slot);
-		}
+		let depth_variant = if self.renderer.is_shadow_pass { (if is_alpha_tested_shadow { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if is_dissolved { DEPTH_VARIANT_DISSOLVE } else { 0 }) } else { 0 };
+		self.ensure_depth_variant(gl, options.material, instance_layout, program_slot, depth_variant);
 		// 몸은 쓰는 기능 갈래만 남긴 프로그램으로. (비트는 그리기 꼴와 빛 묶음이 정한다)
 		// 몸 조각 셰이더 샘플러 한도: 머티리얼 텍스처와 이 그리기가 켠 내장 샘플러를 더해 넘으면 그림자, 바깥선, 몸 모두 건너뛰고 한 번 알린다. (원본 readBodyProgramSet)
 		let mut feature_mask = TOON_DRAW_FEATURE_ALL;
@@ -8204,7 +8462,7 @@ impl ToonRenderer {
 			}
 		};
 		// 바깥선 갈래를 켠 그리기는 그 갈래만 넣은 바깥선 프로그램으로. (꼭짓점 깊이 밀기는 껍데기 깊이 밀기 버퍼가 있는 모형만, 처음 쓸 때 짓는다)
-		let outline_feature_mask = if parts & DRAW_PART_OUTLINE != 0 && options.has_outline && !self.is_backface_capture && outline_vertex_array.is_some() { read_outline_feature_bits(&options) | (if read_outline_vertex_depth_scale(&options) != 0.0 && mesh.outline_depth_buffer.is_some() { TOON_OUTLINE_FEATURE_VERTEX_DEPTH } else { 0 }) } else { 0 };
+		let outline_feature_mask = if parts & DRAW_PART_OUTLINE != 0 && options.has_outline && !self.is_backface_capture && outline_vertex_array.is_some() { read_outline_feature_mask(&options, mesh) } else { 0 };
 		if outline_feature_mask != 0 {
 			self.ensure_outline_variant(gl, options.material, instance_layout, program_slot, outline_feature_mask);
 		}
@@ -8244,11 +8502,12 @@ impl ToonRenderer {
 		};
 		ToonRenderer::apply_front_face(gl, if is_mirrored { glow::CW } else { glow::CCW });
 
-		// 그림자 패스. (몸의 깊이만, alpha_cutoff 를 준 그리기는 바탕 텍스처 알파와 틴트 알파로 버리는 알파 시험 그림자 깊이로)
+		// 그림자 패스. (몸의 깊이만, alpha_cutoff 를 준 그리기는 바탕 텍스처 알파와 틴트 알파로 버리는 알파 시험 그림자 깊이로, 디졸브를 켠 그리기는 녹은 자리를 버리는 깊이로)
 		if self.renderer.is_shadow_pass {
-			let depth_entry = match self.depth_alpha_test_table.get(&key) {
-				Some(Some(alpha_test_entry)) if is_alpha_tested_shadow => {
-					alpha_test_entry
+			let depth_variant_entry = self.depth_variant_table.get(&(key.0, key.1, key.2, depth_variant));
+			let depth_entry = match depth_variant_entry {
+				Some(Some(variant_entry)) if depth_variant != 0 => {
+					variant_entry
 				}
 				_ => {
 					&program_set.depth
@@ -8263,7 +8522,10 @@ impl ToonRenderer {
 			if is_lod_faded {
 				self.write_uniform_floats(gl, &depth_entry.program, "lodFade", 1, [lod_fade, 0.0, 0.0, 0.0]);
 			}
-			if is_alpha_tested_shadow && matches!(self.depth_alpha_test_table.get(&key), Some(Some(_))) {
+			if is_dissolved && matches!(depth_variant_entry, Some(Some(_))) {
+				self.upload_dissolve_uniforms(gl, &depth_entry.program, &options);
+			}
+			if is_alpha_tested_shadow && matches!(depth_variant_entry, Some(Some(_))) {
 				// 재질 블록과 바탕 텍스처. (몸과 같은 블록, 같은 유닛)
 				let block_index = self.renderer.read_material_block_index(gl, |values| write_material_block_values(values, &options));
 				self.renderer.bind_material_block(gl, block_index);
@@ -8326,6 +8588,9 @@ impl ToonRenderer {
 			if is_lod_faded {
 				self.write_uniform_floats(gl, outline_program, "lodFade", 1, [lod_fade, 0.0, 0.0, 0.0]);
 			}
+			if is_dissolved {
+				self.upload_dissolve_uniforms(gl, outline_program, &options);
+			}
 			// 선 값은 블록 하나로. (몸의 재질 블록과 같은 꼴)
 			let outline_color = options.outline_color.unwrap_or(self.outline_color);
 			let outline_light_set = options.light_set.unwrap_or(&self.light_set);
@@ -8333,7 +8598,7 @@ impl ToonRenderer {
 			{
 				let mut outline_blocks = self.outline_blocks.borrow_mut();
 				// 바깥선 갈래 칸. (텍스처 좌표 옮김과 틴트는 텍스처나 바탕색 갈래를 쓰는 그리기만 그 값, 아니면 기본값이라 블록이 갈리지 않는다)
-				let is_outline_surface_read = read_outline_feature_bits(&options) != 0;
+				let is_outline_surface_read = read_outline_feature_bits(&options) & !TOON_OUTLINE_FEATURE_DISSOLVE != 0;
 				let outline_uv_transform = if is_outline_surface_read { options.uv_transform } else { [0.0, 0.0, 1.0, 1.0] };
 				let outline_tint_color = if is_outline_surface_read { options.tint_color } else { [1.0; 4] };
 				let outline_tint_amount = if is_outline_surface_read { options.tint_amount.map(|tint_amount| tint_amount.clamp(0.0, 1.0)).unwrap_or(-1.0) } else { -1.0 };
@@ -8526,6 +8791,9 @@ impl ToonRenderer {
 			self.write_uniform_floats(gl, solid_program, "emissionAnimation", 4, [emission_scroll[0], emission_scroll[1], read_emission_rotation_speed(&options), if options.is_emission_ping_pong { 1.0 } else { 0.0 }]);
 			self.write_uniform_floats(gl, solid_program, "emissionColorShift", 4, [emission_color_shift[0], emission_color_shift[1], emission_color_shift[2], emission_color_shift_speed]);
 			self.write_uniform_floats(gl, solid_program, "emissionViewShift", 4, [emission_view_shift[0], emission_view_shift[1], emission_view_shift[2], read_emission_view_shift_amount(&options)]);
+		}
+		if is_dissolved {
+			self.upload_dissolve_uniforms(gl, solid_program, &options);
 		}
 		// 재질 값은 블록 하나로. (값이 같은 블록은 하나, 그리기마다 bind_buffer_base 하나)
 		{
@@ -9195,7 +9463,7 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 덜어 낼 기능 설정. (원본 setFeatureQualityMask, 품질 항목 ToonFeatureMask 와 같은 값, 언리얼 r.MaterialQualityLevel 처럼 셰이더 갈래를 덜어 낸 변형으로 그린다)
 	/// - 값 = 그리기 낱말 비트 x 4194304 + 빛 낱말 비트. (get_shader() 의 read_material_keyword_mask 와 read_scene_keyword_mask 로 짓는다, read_feature_quality_mask)
-	/// - 덜어 낸 갈래는 그 그리기가 켜도 셰이더에서 빠진다. alphaTest 와 해 그림자 거르기 두 비트(softShadow, shadowCompare)는 덜지 않는다.
+	/// - 덜어 낸 갈래는 그 그리기가 켜도 셰이더에서 빠진다. alphaTest 와 dissolve(녹은 자리를 버리는 문), 해 그림자 거르기 두 비트(softShadow, shadowCompare)는 덜지 않는다.
 	/// - 기대는 갈래도 같이 덜어 get_feature_quality_mask 값에 든다. (매트캡을 덜면 matcapTransform 1048576 과 matcapNormalTexture 2097152, 램프 텍스처를 덜면 rampRows 와 rampRowControl 같은)
 	/// - 덜어 낸 변형을 짓는 동안(병렬 컴파일, set_async_program_build) 대신 그리는 모든 갈래를 켠 기본 몸과 점광을 넓힌 변형도 덜어 낸 갈래의 값을 꺼 올려 그 갈래가 보이지 않는다. (짓는 동안의 화면 = 다 지은 뒤의 화면)
 	/// - 부르면 품질 항목 ToonFeatureMask 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
@@ -9863,7 +10131,7 @@ mod tests {
 		let composed = compose_toon_program_sources_with_outline_features(None, None, false, ColorSpace::Gamma, &[], false, false, &[], &["outlineVertexDepth", "outlineWidthTexture"]);
 		assert_eq!(requested.vertex_shader, composed.outline_vertex_shader);
 		assert_eq!(ToonRenderer::read_outline_program_sources(None, None, ColorSpace::Gamma, false, false, 0).0, default_sources.outline_vertex_shader);
-		assert_eq!(TOON_OUTLINE_FEATURE_BIT_LIST, [1, 2, 4, 16]);
+		assert_eq!(TOON_OUTLINE_FEATURE_BIT_LIST, [1, 2, 4, 8, 16]);
 		let result = std::panic::catch_unwind(|| compose_toon_program_sources_with_outline_features(None, None, false, ColorSpace::Gamma, &[], false, false, &[], &["outlineDissolve"]));
 		assert!(result.is_err());
 		let path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));

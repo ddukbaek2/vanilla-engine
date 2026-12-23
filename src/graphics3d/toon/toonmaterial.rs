@@ -165,6 +165,43 @@ pub enum ToonOutlineBaseColorMode {
 }
 
 //==============================================================================
+/// 디졸브가 녹는 차례를 읽는 곳. (그리기 꼴 dissolve_mode, 진행은 dissolve_amount, 값이 진행보다 작은 곳부터 녹는다, 원본 ToonDissolveMode)
+/// - Mask 는 컨트롤 텍스처(control_texture)의 A, Uv 는 텍스처 좌표를 dissolve_origin 에서 dissolve_direction 쪽으로 잰 몫, Position 은 모형의 처음 자리(모프와 뼈대를 걸기 전)로 잰 몫이다.
+/// - lilToon Dissolve (<https://lilxyzw.github.io/lilToon/ja_JP/advanced/dissolve.html>) "出現・退場アニメーションや変身エフェクト、部分的に溶ける表現"
+///
+/// # 예제
+/// 아래부터 위로 반쯤 녹은 모형
+/// ```rust,no_run
+/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonDissolveMode, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+///
+/// fn draw_dissolving(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_sphere_geometry(0.5, 24, 16, std::f64::consts::PI), &Matrix4::create_identity(), "#e08060", ToonPartOptions::default());
+/// 	let mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { dissolve_mode: ToonDissolveMode::Position, dissolve_amount: 0.5, dissolve_origin: [0.0, -0.5, 0.0], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.2, ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	renderer.delete_mesh(gl, mesh);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonDissolveMode {
+	/// 끔. (기본)
+	#[default]
+	None,
+	/// 컨트롤 텍스처의 A.
+	Mask,
+	/// 텍스처 좌표.
+	Uv,
+	/// 모형의 처음 자리.
+	Position,
+}
+
+//==============================================================================
 /// 해 방향 덮기(그리기 꼴 sun_direction_override)의 방향을 읽는 공간. (Object 는 모형 행렬, View 는 카메라, World 는 월드 그대로, 원본 ToonSunDirectionSpace)
 /// - Object 는 모형이 돌면 빛도 같이 돌아 모형의 같은 쪽이 늘 밝고, View 는 카메라가 돌아도 화면의 같은 쪽이 밝다. (lilToon 의 オブジェクトの向きに追従, 길티기어 Xrd 의 캐릭터마다 빛 방향)
 ///

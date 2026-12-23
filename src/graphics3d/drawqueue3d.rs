@@ -51,7 +51,8 @@ use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord,
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
-use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, is_transparent_draw, read_draw_alpha_cutoff, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -242,7 +243,7 @@ const MATERIAL_EXTRA_PASS_LIST: [ShaderPass; 1] = [ShaderPass::Outline];
 
 //==============================================================================
 /// 그리기 하나의 그리기 차례 값 읽기. (원본 readItemRenderQueue, 재질이 정한 값, 없으면 그리기 꼴의 갈래로)
-/// - 재질의 set_render_queue 로 정한 값(0 ~ 5000)이 먼저다. 정하지 않았으면(-1) 비치는 것 3000, 알파 시험 2450, 불투명한 것 2000 이다.
+/// - 재질의 set_render_queue 로 정한 값(0 ~ 5000)이 먼저다. 정하지 않았으면(-1) 비치는 것 3000, 알파 시험이나 디졸브 2450, 불투명한 것 2000 이다.
 /// - 불투명한 것과 비치는 것을 가르는 것은 그대로 그리기 꼴이다. (값은 각 목록 안의 차례만 정한다, 불투명한 것은 값, 셰이더, 재질, 모형, 텍스처 차례, 비치는 것은 값 다음에 먼 것부터)
 //==============================================================================
 fn read_item_render_queue(item: &DrawItem3D) -> i32 {
@@ -253,7 +254,8 @@ fn read_item_render_queue(item: &DrawItem3D) -> i32 {
 	if item.is_transparent {
 		return RENDER_QUEUE_TRANSPARENT;
 	}
-	if read_draw_alpha_cutoff(&item.options) > 0.0 {
+	// 몸에 버리기 문이 있는 것. (꼴의 alpha_cutoff 가 0 보다 크거나 디졸브를 켠 것)
+	if read_draw_alpha_cutoff(&item.options) > 0.0 || read_dissolve_amount(&item.options) > 0.0 {
 		RENDER_QUEUE_ALPHA_TEST
 	}
 	else {
@@ -305,7 +307,7 @@ const SHADOW_STATIC_FRAME_COUNT: u32 = 30;
 
 //==============================================================================
 /// 드리우개 기록 쓰기. (원본 writeCasterRecord, 그림자 깊이에 닿는 값을 기록과 견주고 새 값으로 바꾼다, 다르면 true)
-/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 모프 가중치, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기, LOD 교차 페이드 값. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
+/// - 모형, 재질, 모형 행렬이나 인스턴스 행렬, 관절 행렬, 모프 가중치, 번호 버퍼의 범위, 화면 밖 거르기, 뒤집기, LOD 교차 페이드 값, 디졸브의 녹는 자리를 정하는 값. (틴트, 색, 바깥선 같은 것은 깊이에 닿지 않는다)
 /// - 원본은 모형과 재질을 참조로 견준다. 러스트 판은 모형 번호와 재질 번호로 견준다. (지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)
 /// - 인스턴스 버퍼로 담은 것(add_mesh_instance_buffer)은 행렬 대신 그릴 수 하나를 값으로 두고, 버퍼 번호와 고친 횟수(generation)를 기록과 견준다. (원본 writeCasterRecord)
 /// - 알파 시험 드리우개(alpha_cutoff > 0)는 재질 블록(불투명도, alpha_cutoff, UV)과 바탕 텍스처, 인스턴스 틴트 알파도 그림자 모양이라 견준다. (alpha_test_block 이 0 이면 보지 않는다)
@@ -318,7 +320,11 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	let morph_weights = read_active_morph_weights(item.mesh, options.morph_weights);
 	let alpha_test_texture = if alpha_test_block != 0 { read_draw_base_color_texture(options) } else { None };
 	let tint_count = if alpha_test_block != 0 && item.instance_list.is_some() { matrix_count } else { 0 };
-	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len());
+	// 디졸브를 켠 드리우개는 녹은 자리가 그림자 모양이다. (모드, 진행, 부드러움, 원점, 방향, 잡음, 마스크의 텍스처 좌표 옮김, 마스크 텍스처)
+	let dissolve = ToonDissolve::from_draw_options(options);
+	let is_dissolved = dissolve.read_amount() > 0.0;
+	let dissolve_texture = if is_dissolved { dissolve.read_mask_texture() } else { None };
+	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len()) + if is_dissolved { DISSOLVE_SHAPE_FLOAT_COUNT } else { 0 };
 	let mesh_id = Some(item.mesh.get_mesh_id());
 	let material_id = read_draw_material_id(options);
 	let mirrored_value = match options.is_mirrored {
@@ -333,10 +339,11 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 		}
 	};
 	let header = [matrix_count as i64, options.index_start as i64, options.index_count as i64, options.is_culled as i64, mirrored_value, options.joint_matrices.map_or(-1, |joint_matrices| joint_matrices.len() as i64)];
-	let mut is_changed = record.mesh_id != mesh_id || record.material_id != material_id || record.header != header || record.instance_buffer != instance_buffer || record.alpha_test_block != alpha_test_block || record.alpha_test_texture != alpha_test_texture;
+	let mut is_changed = record.mesh_id != mesh_id || record.material_id != material_id || record.header != header || record.instance_buffer != instance_buffer || record.alpha_test_block != alpha_test_block || record.alpha_test_texture != alpha_test_texture || record.dissolve_texture != dissolve_texture;
 	record.instance_buffer = instance_buffer;
 	record.alpha_test_block = alpha_test_block;
 	record.alpha_test_texture = alpha_test_texture;
+	record.dissolve_texture = dissolve_texture;
 	record.mesh_id = mesh_id;
 	record.material_id = material_id;
 	record.header = header;
@@ -388,6 +395,11 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	}
 	// LOD 교차 페이드 값. (디더가 그림자 깊이의 모양을 바꾼다)
 	write(read_lod_fade(options.lod_fade) as f32);
+	if is_dissolved {
+		for shape_value in dissolve.read_shape_values() {
+			write(shape_value as f32);
+		}
+	}
 	write_caster_world_offsets(record, item) || is_changed
 }
 
@@ -712,12 +724,13 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 같은 변형은 한 번만 담는다. (머티리얼, 인스턴스 꼴, 몸 기능 비트, 모프, LOD 교차 페이드가 같은 것)
 	/// - 모프 타깃이 있는 모형은 지금 가중치와 상관없이 모프를 넣은 변형과 뺀 변형을 둘 다 담는다. (가중치가 장면 중간에 0 에서 바뀌거나 0 으로 돌아가도 프로그램을 짓지 않게, read_active_morph_weights)
 	///   몸을 그리지 않는 것(바깥선 껍데기나 그림자만)도 모프를 넣은 프로그램 칸(몸, 바깥선, 그림자 깊이)을 짓게 is_morphed 로 가른다.
-	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이 있으면 has_morph_line_source 가 참이다. (모프 선의 판 프로그램을 미리 짓는다)
+	/// - dissolve_mode 를 준 것은 지금 진행과 상관없이 디졸브를 넣은 변형과 뺀 변형을 둘 다 담는다. (진행이 0 에서 오르거나 0 으로 돌아가는 프레임에 프로그램을 짓지 않게) is_dissolve_paired 면 주지 않은 것도 그렇게 담는다. (ToonProgramPrewarmOptions 의 dissolve)
+	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있으면 line_program_list 에 담는다. (모프, 디졸브 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
-	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer) -> ToonProgramRequests<'a> {
+	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
 		let mut mesh_request_list: Vec<MeshProgramRequest<'a>> = Vec::new();
-		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool)> = std::collections::HashSet::new();
+		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool, u32, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
 			let light_set = options.light_set.unwrap_or_else(|| renderer.get_light_set());
@@ -736,11 +749,17 @@ impl<'a> DrawQueue3D<'a> {
 				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow));
 				continue;
 			}
-			for is_morphed in [false, true] {
-				if is_morphed && !has_morph_targets {
+			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
+			let is_dissolve_given = is_dissolve_paired || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
+			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item);
+			let has_outline = options.has_outline && item.mesh.has_outline();
+			for (is_dissolved, is_morphed) in [(false, false), (false, true), (true, false), (true, true)] {
+				if (is_morphed && !has_morph_targets) || (is_dissolved && !is_dissolve_given) {
 					continue;
 				}
-				let feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
+				let is_shadow_dissolved = is_dissolved && is_opaque_caster;
+				let body_feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
+				let (feature_mask, outline_feature_mask) = apply_dissolve_feature_bits(body_feature_mask, read_outline_feature_mask(options, item.mesh), is_dissolved, has_outline);
 				let light_feature_mask = match feature_mask {
 					Some(feature_mask) => {
 						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set, light_set.get_light_environment().read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none())), renderer.is_shadow_enabled())
@@ -749,41 +768,64 @@ impl<'a> DrawQueue3D<'a> {
 						0
 					}
 				};
-				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested, is_lod_faded)) {
+				if !key_set.insert((material_id, instance_layout_id, feature_mask, light_feature_mask, is_morphed, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask, is_lod_faded)) {
 					continue;
 				}
-				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested });
+				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask });
 			}
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, has_morph_line_source: self.has_morph_line_source() }
+		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, line_program_list: self.read_line_program_list(is_dissolve_paired) }
 	}
 
 	//==============================================================================
-	/// 선의 판에 모프 선의 판이 쓰일지. (선의 판에 그려질 불투명한 모형에 모프 타깃이 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 morphLineSource 가 null 이 아님)
+	/// 선의 판에 쓰일 모프, 디졸브 선의 판의 목록. (선의 판에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
 	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠을 켠 후처리의 미리 그리기다. (원본 readLineSource)
+	///
+	/// # 돌려줌
+	/// (is_morphed, is_dissolved) 의 목록. (같은 것은 한 번, 없으면 빈 목록)
 	//==============================================================================
-	pub(crate) fn has_morph_line_source(&self) -> bool {
+	pub(crate) fn read_line_program_list(&self, is_dissolve_paired: bool) -> Vec<(bool, bool)> {
+		let mut line_program_list: Vec<(bool, bool)> = Vec::new();
 		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
 		if !has_line_source {
-			return false;
+			return line_program_list;
 		}
-		// 선의 판에 그려지는 것은 재질의 DepthNormals 패스를 내는 것이다. (렌더러 없이 부르는 미리 짓기 길이라 그리기 줄을 그리는 ToonRenderer 의 셰이더, 곧 read_item_shader 가 주는 툰 셰이더로 본다)
-		self.item_list.iter().any(|item| is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) && item.mesh.get_morph().is_some())
+		for item in self.item_list.iter() {
+			// 선의 판에 그려지는 것은 재질의 DepthNormals 패스를 내는 것이다. (렌더러 없이 부르는 미리 짓기 길이라 그리기 줄을 그리는 ToonRenderer 의 셰이더, 곧 read_item_shader 가 주는 툰 셰이더로 본다)
+			if !is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) {
+				continue;
+			}
+			let is_dissolve_given = item.options.mesh_material.is_none() && (is_dissolve_paired || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0);
+			for is_dissolved in [false, true] {
+				for is_morphed in [false, true] {
+					let is_drawn = (is_morphed || is_dissolved) && (!is_morphed || item.mesh.get_morph().is_some()) && (!is_dissolved || is_dissolve_given);
+					if is_drawn && !line_program_list.contains(&(is_morphed, is_dissolved)) {
+						line_program_list.push((is_morphed, is_dissolved));
+					}
+				}
+			}
+		}
+		line_program_list
 	}
 
 	//==============================================================================
-	/// 선의 판 주인의 모프 선의 판 프로그램 미리 짓기. (렌더러의 prewarm_draw_queue 가 부른다, 원본 prepareMorphProgram 과 startLineMorphProgramBuild)
-	/// - is_deferred 면 컴파일만 맡기고 처음 모프 그리기가 끝내 쓴다. 아니면 이 호출 안에서 짓는다. 이미 지었거나 맡겼으면 하지 않는다.
-	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 모프 모형이 있을 때만 부른다. (모프 없는 장면은 예전 그대로)
+	/// 선의 판 주인의 모프, 디졸브 선의 판 프로그램 미리 짓기. (렌더러의 prewarm_draw_queue 가 부른다, 원본 prepareLineProgram 과 startLineProgramBuild, 목록은 read_line_program_list)
+	/// - is_deferred 면 컴파일만 맡기고 처음 그런 그리기가 끝내 쓴다. 아니면 이 호출 안에서 짓는다. 이미 지었거나 맡겼으면 하지 않는다.
+	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 목록이 비었으면 읽지 않는다. (모프와 디졸브가 없는 장면은 예전 그대로)
 	//==============================================================================
-	pub(crate) fn prepare_line_morph_program(&self, gl: &GlContext, is_deferred: bool) {
+	pub(crate) fn prepare_line_programs(&self, gl: &GlContext, line_program_list: &[(bool, bool)], is_deferred: bool) {
+		if line_program_list.is_empty() {
+			return;
+		}
 		let prepare = |screen_outline: &mut ScreenOutline| {
-			if is_deferred {
-				screen_outline.start_line_morph_program_build(gl);
-			}
-			else {
-				screen_outline.prepare_morph_program(gl);
+			for (is_morphed, is_dissolved) in line_program_list.iter() {
+				if is_deferred {
+					screen_outline.start_line_program_build(gl, *is_morphed, *is_dissolved);
+				}
+				else {
+					screen_outline.prepare_line_program(gl, *is_morphed, *is_dissolved);
+				}
 			}
 		};
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
@@ -1389,6 +1431,7 @@ impl<'a> DrawQueue3D<'a> {
 					has_screen_outline: item.options.has_screen_outline,
 					has_crease_line: item.options.has_crease_line,
 					world_offset: item.options.world_offset,
+					..DrawQueue3D::read_line_dissolve_options(renderer, &item.options)
 				};
 				if let Some(instance_buffer) = item.instance_buffer {
 					self.flush_line_groups(gl, screen_outline, &mut line_batch);
@@ -1401,8 +1444,8 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(&item.model_matrix) < 0.0);
-				// 뼈대와 모프 가중치를 준 것은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치로 모두 그린다)
-				if item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() {
+				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
+				if item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
 					self.flush_line_groups(gl, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
 					continue;
@@ -1430,6 +1473,30 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
+	/// 그리기 꼴의 디졸브를 선의 판 꼴로. (끈 그리기는 기본값, 마스크가 스트리밍 텍스처면 몸과 같은 단계의 텍스처, 원본은 선의 판이 그리기 꼴을 그대로 읽는다)
+	//==============================================================================
+	fn read_line_dissolve_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions) -> LineDrawOptions<'o> {
+		let amount = read_dissolve_amount(options);
+		if amount <= 0.0 {
+			return LineDrawOptions::default();
+		}
+		let texture_streaming = renderer.get_texture_streaming();
+		LineDrawOptions {
+			dissolve_mode: options.dissolve_mode,
+			dissolve_amount: amount,
+			dissolve_feather: options.dissolve_feather,
+			dissolve_origin: options.dissolve_origin,
+			dissolve_direction: options.dissolve_direction,
+			dissolve_noise_strength: options.dissolve_noise_strength,
+			dissolve_noise_scale: options.dissolve_noise_scale,
+			control_texture: options.control_texture.map(|texture| texture_streaming.get_current_texture(texture)),
+			uv_transform: options.uv_transform,
+			box_projection_scale: options.box_projection_scale,
+			..LineDrawOptions::default()
+		}
+	}
+
+	//==============================================================================
 	/// 선의 판 묶음 그리기. (원본 flushLineGroups, 모은 묶음마다 행렬과 번호를 이어 담아 인스턴스 그리기 한 번, 묶음과 모은 것을 비운다)
 	//==============================================================================
 	fn flush_line_groups(&self, gl: &GlContext, screen_outline: &mut ScreenOutline, line_batch: &mut LineBatch) {
@@ -1453,6 +1520,7 @@ impl<'a> DrawQueue3D<'a> {
 				has_screen_outline: item.options.has_screen_outline,
 				has_crease_line: item.options.has_crease_line,
 				world_offset: item.options.world_offset,
+				..LineDrawOptions::default()
 			};
 			screen_outline.draw_mesh_batch(gl, item.mesh, &ordered_matrices, &ordered_ids, line_options, line_batch.slot_count, group.is_mirrored);
 			line_batch.slot_count += 1;
@@ -1486,7 +1554,7 @@ impl<'a> DrawQueue3D<'a> {
 
 	//==============================================================================
 	/// 정렬한 불투명한 것의 차례 읽기. (원본 readOpaqueItemList, 그리기 차례 값, 셰이더, 재질, 모형, 바탕색 텍스처의 차례, 같으면 담은 차례, 담은 것이 그대로면 앞서 만든 것을 쓴다)
-	/// - 그리기 차례 값은 재질이 정한 값, 정하지 않았으면 불투명한 것 2000, 알파 시험(alpha_cutoff 를 준 것) 2450 이다. (read_item_render_queue)
+	/// - 그리기 차례 값은 재질이 정한 값, 정하지 않았으면 불투명한 것 2000, 알파 시험(alpha_cutoff 를 준 것)과 디졸브를 켠 것 2450 이다. (read_item_render_queue)
 	///   그래서 알파 시험은 순 불투명한 것을 다 그린 뒤에 같은 열쇠 차례로 그린다. (유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음인 꼴, 버리기 문이 있는 몸이 앞을 가려 이른 깊이 시험을 놓치지 않게)
 	/// - 그림자 깊이 판은 차례와 결과가 무관하다. 색 판은 깊이가 꼭 같은 면만 차례가 드러난다.
 	//==============================================================================
