@@ -202,6 +202,11 @@ harness = false
 name = "litmaterial"
 harness = false
 
+# 환경광, 환경 반사, 배경 하늘의 시험. (원본 tests/graphics3d/environmentlight.test.mjs, environmentlightchrome.test.mjs 와 같은 장면, 같은 기준)
+[[test]]
+name = "environmentlight"
+harness = false
+
 # 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)
 [[test]]
 name = "skinnedvertexlayout"

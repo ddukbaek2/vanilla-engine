@@ -48,6 +48,10 @@ const SHADOW_RESOLUTION_MAXIMUM: i32 = 16384;
 /// 툰 점광 수의 상한. (툰 렌더러 TOON_MAXIMUM_POINT_LIGHTS 와 같다)
 const POINT_LIGHT_LIMIT_MAXIMUM: i32 = 8;
 
+/// 환경 반사 큐브 한 변의 범위.
+const ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM: i32 = 16;
+const ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM: i32 = 1024;
+
 /// 사람 피부 그림자 표본 수의 상한. (HumanSkinRenderer 의 표본 표 길이와 같다)
 const SKIN_SHADOW_SAMPLE_COUNT_MAXIMUM: i32 = 24;
 
@@ -58,7 +62,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 37;
+const QUALITY_ITEM_COUNT: usize = 39;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -190,6 +194,10 @@ pub enum QualityItem {
 	CharacterShadowResolution,
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	PointLightLimit,
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	EnvironmentReflection,
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	EnvironmentReflectionResolution,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -256,6 +264,8 @@ impl QualityItem {
 		QualityItem::LocalShadowTileResolution,
 		QualityItem::CharacterShadowResolution,
 		QualityItem::PointLightLimit,
+		QualityItem::EnvironmentReflection,
+		QualityItem::EnvironmentReflectionResolution,
 		QualityItem::AmbientOcclusion,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
@@ -328,6 +338,12 @@ impl QualityItem {
 			}
 			QualityItem::PointLightLimit => {
 				"pointLightLimit"
+			}
+			QualityItem::EnvironmentReflection => {
+				"environmentReflection"
+			}
+			QualityItem::EnvironmentReflectionResolution => {
+				"environmentReflectionResolution"
 			}
 			QualityItem::AmbientOcclusion => {
 				"ambientOcclusion"
@@ -453,6 +469,12 @@ impl QualityItem {
 			}
 			"pointLightLimit" => {
 				Some(QualityItem::PointLightLimit)
+			}
+			"environmentReflection" => {
+				Some(QualityItem::EnvironmentReflection)
+			}
+			"environmentReflectionResolution" => {
+				Some(QualityItem::EnvironmentReflectionResolution)
 			}
 			"ambientOcclusion" => {
 				Some(QualityItem::AmbientOcclusion)
@@ -695,6 +717,10 @@ pub enum QualityValue {
 	CharacterShadowResolution(i32),
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	PointLightLimit(i32),
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	EnvironmentReflection(bool),
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	EnvironmentReflectionResolution(i32),
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion(bool),
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -800,6 +826,12 @@ impl QualityValue {
 			}
 			QualityValue::PointLightLimit(_) => {
 				QualityItem::PointLightLimit
+			}
+			QualityValue::EnvironmentReflection(_) => {
+				QualityItem::EnvironmentReflection
+			}
+			QualityValue::EnvironmentReflectionResolution(_) => {
+				QualityItem::EnvironmentReflectionResolution
 			}
 			QualityValue::AmbientOcclusion(_) => {
 				QualityItem::AmbientOcclusion
@@ -919,6 +951,10 @@ pub struct QualityValues {
 	pub character_shadow_resolution: i32,
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	pub point_light_limit: i32,
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	pub environment_reflection: bool,
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	pub environment_reflection_resolution: i32,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	pub ambient_occlusion: bool,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -1015,6 +1051,8 @@ impl QualityValues {
 				local_shadow_tile_resolution: 512,
 				character_shadow_resolution: 0,
 				point_light_limit: 4,
+				environment_reflection: false,
+				environment_reflection_resolution: 64,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1056,6 +1094,8 @@ impl QualityValues {
 				local_shadow_tile_resolution: 1024,
 				character_shadow_resolution: 0,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 128,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1097,6 +1137,8 @@ impl QualityValues {
 				local_shadow_tile_resolution: 1024,
 				character_shadow_resolution: 1024,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 256,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
@@ -1138,6 +1180,8 @@ impl QualityValues {
 				local_shadow_tile_resolution: 2048,
 				character_shadow_resolution: 2048,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 256,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
@@ -1216,6 +1260,12 @@ impl QualityValues {
 			}
 			QualityItem::PointLightLimit => {
 				QualityValue::PointLightLimit(self.point_light_limit)
+			}
+			QualityItem::EnvironmentReflection => {
+				QualityValue::EnvironmentReflection(self.environment_reflection)
+			}
+			QualityItem::EnvironmentReflectionResolution => {
+				QualityValue::EnvironmentReflectionResolution(self.environment_reflection_resolution)
 			}
 			QualityItem::AmbientOcclusion => {
 				QualityValue::AmbientOcclusion(self.ambient_occlusion)
@@ -1338,6 +1388,12 @@ impl QualityValues {
 			}
 			QualityValue::PointLightLimit(value) => {
 				self.point_light_limit = value;
+			}
+			QualityValue::EnvironmentReflection(value) => {
+				self.environment_reflection = value;
+			}
+			QualityValue::EnvironmentReflectionResolution(value) => {
+				self.environment_reflection_resolution = value;
 			}
 			QualityValue::AmbientOcclusion(value) => {
 				self.ambient_occlusion = value;
@@ -2229,6 +2285,12 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::PointLightLimit(value) => {
 			Some(QualityValue::PointLightLimit(value.clamp(0, POINT_LIGHT_LIMIT_MAXIMUM)))
 		}
+		QualityValue::EnvironmentReflection(value) => {
+			Some(QualityValue::EnvironmentReflection(value))
+		}
+		QualityValue::EnvironmentReflectionResolution(value) => {
+			Some(QualityValue::EnvironmentReflectionResolution(value.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM)))
+		}
 		QualityValue::AmbientOcclusion(value) => {
 			Some(QualityValue::AmbientOcclusion(value))
 		}
@@ -2437,6 +2499,13 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 			let number = read_json_finite_number(json_value)?.floor();
 			Some(QualityValue::PointLightLimit(number.clamp(0 as f64, POINT_LIGHT_LIMIT_MAXIMUM as f64) as i32))
 		}
+		QualityItem::EnvironmentReflection => {
+			Some(QualityValue::EnvironmentReflection(json_value.as_bool()?))
+		}
+		QualityItem::EnvironmentReflectionResolution => {
+			let number = read_json_finite_number(json_value)?.floor();
+			Some(QualityValue::EnvironmentReflectionResolution(number.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM as f64, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM as f64) as i32))
+		}
 		QualityItem::AmbientOcclusion => {
 			Some(QualityValue::AmbientOcclusion(json_value.as_bool()?))
 		}
@@ -2608,6 +2677,12 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::PointLightLimit(value) => {
 			serde_json::Value::from(value)
 		}
+		QualityValue::EnvironmentReflection(value) => {
+			serde_json::Value::from(value)
+		}
+		QualityValue::EnvironmentReflectionResolution(value) => {
+			serde_json::Value::from(value)
+		}
 		QualityValue::AmbientOcclusion(value) => {
 			serde_json::Value::from(value)
 		}
@@ -2705,7 +2780,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 37);
+		assert_eq!(QualityItem::ALL.len(), 39);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

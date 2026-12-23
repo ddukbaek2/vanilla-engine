@@ -1,7 +1,7 @@
 //==============================================================================
 //! 3D 그리기 줄. (vanilla.js graphics3d/drawqueue3d.js 의 DrawQueue3D, 재질을 아는 줄, 옛 이름 ToonDrawQueue 는 같은 타입)
 //! - 한 프레임에 그릴 모형을 담아 두었다가 ToonRenderer 로 차례를 맞춰 그린다.
-//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
+//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 배경 하늘 → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
 //!   불투명한 것은 그리기 차례 값(재질의 get_render_queue, 정하지 않았으면 불투명 2000, alpha_cutoff 를 준 알파 시험 2450), 셰이더, 재질, 모형, 바탕색 텍스처 차례로 그린다.
 //!   그래서 알파 시험은 순 불투명한 것을 다 그린 뒤에 같은 열쇠 차례로 그린다. (유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음인 꼴)
 //!   → 비치는 것(그리기 차례 값, 카메라에서 먼 것부터, 깊이는 쓰지 않음) → AfterTransparent.
@@ -58,8 +58,8 @@ use crate::graphics3d::GlFramebuffer;
 
 //==============================================================================
 /// 그리기 줄의 단계. (add_pass 의 콜백을 부를 자리, 옛 이름 ToonDrawStage 는 같은 타입)
-/// - BeforeOpaque: 불투명한 몸 앞. (평면 거울에 비친 모습, 하늘)
-/// - AfterOpaque: 불투명한 몸 뒤, 재질 추가 패스(툰 바깥선 껍데기) 앞.
+/// - BeforeOpaque: 불투명한 몸 앞. (평면 거울에 비친 모습)
+/// - AfterOpaque: 불투명한 몸 뒤, 배경 하늘(LightEnvironment::set_sky_visible)과 재질 추가 패스(툰 바깥선 껍데기) 앞.
 /// - AfterOutline: 재질 추가 패스(툰 바깥선 껍데기)와 화면 공간 바깥선 뒤, 비치는 것 앞.
 /// - AfterTransparent: 비치는 것 뒤. (효과)
 /// - AfterPostProcess: 후처리(톤매핑, 블룸, 색 보정) 뒤, FXAA 앞. (set_post_process 로 맡긴 PostProcessStack 의 end 에서, end_post_process 가 부른다, 화면 색, 씬 깊이)
@@ -1526,6 +1526,8 @@ impl<'a> DrawQueue3D<'a> {
 			}
 		}
 		self.run_passes(gl, renderer, DrawStage3D::AfterOpaque);
+		// 배경 하늘. (빈 화소만 칠한다, 화면 공간 바깥선이 하늘 위에 그어지게 그 앞에)
+		renderer.draw_sky(gl);
 
 		// 2. 불투명한 것의 재질 추가 패스(툰 바깥선 껍데기)와 화면 공간 바깥선. (재질 추가 패스는 패스마다 몸과 같은 묶음)
 		for pass in MATERIAL_EXTRA_PASS_LIST {

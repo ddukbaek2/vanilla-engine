@@ -528,6 +528,8 @@ pub struct ToonLightResponse {
 	rim_shade: ToonRimShade,
 	/// 역광.
 	backlight: ToonBacklight,
+	/// 바탕빛을 장면 빛의 환경맵으로 받을지. (기본 false, 하늘과 땅 반구)
+	is_environment_diffuse: bool,
 	light_color_usage: ToonLightColorUsageAmount,
 	/// 빛마다 받은 몫을 1 로 막는지.
 	is_light_intensity_limited: bool,
@@ -565,6 +567,7 @@ impl Clone for ToonLightResponse {
 			shade_rim_light: self.shade_rim_light,
 			rim_shade: self.rim_shade,
 			backlight: self.backlight,
+			is_environment_diffuse: self.is_environment_diffuse,
 			light_color_usage: self.light_color_usage,
 			is_light_intensity_limited: self.is_light_intensity_limited,
 			specular: self.specular,
@@ -592,6 +595,7 @@ impl ToonLightResponse {
 			shade_rim_light: ToonShadeRimLight { color: [0.0; 3], power: 0.0 },
 			rim_shade: ToonRimShade::default(),
 			backlight: ToonBacklight::default(),
+			is_environment_diffuse: false,
 			light_color_usage: ToonLightColorUsageAmount::default(),
 			is_light_intensity_limited: true,
 			specular: ToonSpecular { strength: 0.0, exponent: 48.0, feather: 0.0, color: [1.0; 3] },
@@ -743,6 +747,40 @@ impl ToonLightResponse {
 	//==============================================================================
 	pub fn get_backlight(&self) -> ToonBacklight {
 		self.backlight
+	}
+
+	//==============================================================================
+	/// 바탕빛을 환경맵으로 받을지 설정. (원본 setEnvironmentDiffuse, 켜면 하늘과 땅 반구 대신 장면 빛의 환경맵(구면 조화 함수)을 바탕빛 자리에 더한다)
+	/// - 장면 빛에 환경맵이 없으면(LightEnvironment::set_environment_map) 반구 그대로다. 그늘 램프, 림, 하이라이트는 바뀌지 않는다. 환경 반사는 받지 않는다. (매트캡 자리)
+	///
+	/// # 인자
+	/// - `is_enabled`: 환경맵으로 받을지.
+	///
+	/// # 예제
+	/// 툰 캐릭터도 PBR 소품과 같은 하늘의 바탕빛 받기
+	/// ```rust,no_run
+	/// use vanilla::{EnvironmentMap, ToonRenderer};
+	///
+	/// fn receive_environment(renderer: &mut ToonRenderer, environment_map: &EnvironmentMap) {
+	/// 	renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(Some(environment_map));
+	/// 	renderer.get_light_set_mut().get_light_response_mut().set_environment_diffuse(true);
+	/// 	assert!(renderer.get_light_set().get_light_response().is_environment_diffuse());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_environment_diffuse(&mut self, is_enabled: bool) {
+		self.is_environment_diffuse = is_enabled;
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 바탕빛을 환경맵으로 받는지 반환.
+	///
+	/// # 돌려줌
+	/// 받으면 true. (처음 false)
+	//==============================================================================
+	pub fn is_environment_diffuse(&self) -> bool {
+		self.is_environment_diffuse
 	}
 
 	//==============================================================================

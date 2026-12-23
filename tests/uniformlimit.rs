@@ -336,7 +336,7 @@ fn main() {
 	// 툰 몸 기능 비트: 전부 켠 것(두 낱말 모두), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 켜면 세 정점 셰이더에 TOON_MORPH_GLSL)의 조합.
 	// 몸 기능 갈래 이름. (그리기 낱말 다음 빛 낱말, 엔진의 TOON_DRAW_FEATURE_LIST 와 TOON_LIGHT_FEATURE_LIST 차례, 원본과 같다)
 	let draw_feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation"];
-	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight"];
+	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse"];
 	let feature_name_list: Vec<&str> = draw_feature_name_list.iter().chain(light_feature_name_list.iter()).copied().collect();
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
 	for name in feature_name_list.iter() {
@@ -357,7 +357,7 @@ fn main() {
 	let mut sampler_skipped_count = 0;
 	let mut sampler_mismatch_list: Vec<String> = Vec::new();
 	// 더하는 갈래(켤 때만 몸 글에 들어가는 것)는 지울 갈래에 없으면 켠다. (다른 갈래와 같은 뜻: 목록에 없는 갈래는 켠 것, rampRows 와 rampRowControl, 두 매트캡 갈래는 기대는 갈래가 지워지면 엔진이 넣지 않는다, 원본 addedFeatureNameList)
-	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "rampRows", "specularRamp", "rimShade", "backlight"];
+	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse"];
 	let mut build_sources = |source_material: Option<&ToonMaterial>, source_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, disabled_features: &[&str], is_morphed: bool| {
 		let enabled_features: Vec<&str> = added_feature_name_list.iter().copied().filter(|name| !disabled_features.contains(name)).collect();
 		let sources = compose_toon_program_sources_with_enabled_features(source_material, source_layout, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed, false, &enabled_features);
@@ -530,7 +530,7 @@ fn main() {
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
 	check(&mut check_count, mesh_program_count == 24, format!("셰이더를 든 재질의 메시 꼴 프로그램 24 개 ({})", mesh_program_count));
-	check(&mut check_count, worst_mesh_samplers == 11, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 11 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, {})", worst_mesh_samplers));
+	check(&mut check_count, worst_mesh_samplers == 12, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 12 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	let mut worst_vertex_samplers = 0;
 	let mut morph_program_count = 0;

@@ -3,14 +3,16 @@
 //! - 정점 셰이더는 툰 몸과 같은 글이다. (꼭짓점 꼴, 인스턴싱, 뼈대, 모프, 재질 정점 조각, 해 그림자 자리) 그래서 같은 모형을 어느 재질로 그려도 자리와 깊이가 같다.
 //! - 조각 셰이더는 공통 머리(프레임 블록, 재질 블록 MeshDrawMaterial, 색 공간, 표면 읽기, 안개)에 모형의 셈을 잇는다. Lit 은 litshader.rs 의 PBR 셈과 추가 빛, 툰과 같은 그림자 받기를 쓴다.
 //! - 갈래는 켠 키워드의 정의만 넣는다. (쓰지 않는 텍스처와 빛은 프로그램에 없다, 유니티 shader_feature 와 multi_compile 꼴)
-//!   장면 키워드: shadow(해 그림자), softShadow 와 shadowCompare(거르기, 툰과 같은 뜻), pointLights, localShadow(점광 그림자, pointLights 와 같이), fillLight, fog.
-//! - 간접광은 Indirect 하나로 받는다. 지금은 반구(IndirectMode::Hemisphere)만 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
+//!   장면 키워드: shadow(해 그림자), softShadow 와 shadowCompare(거르기, 툰과 같은 뜻), pointLights, localShadow(점광 그림자, pointLights 와 같이), fillLight, fog, environmentReflection(환경 반사).
+//! - 간접광은 Indirect 하나로 받는다. Lit 은 반구(IndirectMode::Hemisphere)와 환경의 구면 조화 함수(SphericalHarmonics)를 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
+//!   환경 바탕빛과 반사는 그 길을 고르거나 키워드를 켠 요청에서만 readIndirect 를 바꿔 넣는다. (environmentlight.rs, 켜지 않은 몸의 글은 그대로다, 모두 켬을 뜻하는 장면 낱말 None 과 u32::MAX 는 반사를 켜지 않는다)
 //! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
 //!   surface_chunk 는 void applySurface(inout Surface surface)(틴트와 빛 전, baseColor 는 선형), light_chunk 는 void applyLight(Surface surface, inout Lighting lighting)(Lit 만, 빛을 모은 뒤 합치기 전)를 정의한다.
 //!   Surface { vec3 baseColor, float alpha, vec3 emission, vec3 normal, vec3 geometryNormal, vec3 localPosition, vec3 worldPosition, vec3 viewDirection, vec2 uv, vec2 uv1, float metallic, float roughness, float occlusion, vec3 specularTint }
 //!   Lighting { vec3 direct (해와 추가 빛, 바탕색까지 곱한 것), vec3 indirect (간접광), float shadow (해 그림자 0 ~ 1) }
 //==============================================================================
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
+use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ENVIRONMENT_REFLECTION_SAMPLER_NAME};
 use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
 use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
@@ -21,13 +23,15 @@ use std::rc::Rc;
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
+/// 환경 반사의 장면 키워드.
+pub(crate) const ENVIRONMENT_REFLECTION_KEYWORD: &str = "environmentReflection";
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
 const LIT_MATERIAL_KEYWORD_LIST: [&str; 9] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest"];
 const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
-const LIT_SCENE_KEYWORD_LIST: [&str; 7] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog"];
+const LIT_SCENE_KEYWORD_LIST: [&str; 8] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 16] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 17] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -44,10 +48,11 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 16] = [
 	("localShadow", "LIT_LOCAL_SHADOW"),
 	("fillLight", "LIT_FILL_LIGHT"),
 	("fog", "MESH_FOG"),
+	(ENVIRONMENT_REFLECTION_KEYWORD, "MESH_ENVIRONMENT_REFLECTION"),
 ];
 
 /// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
-const LIT_SAMPLER_LIST: [ShaderSampler; 10] = [
+const LIT_SAMPLER_LIST: [ShaderSampler; 11] = [
 	ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None },
 	ShaderSampler { name: "metallicRoughnessTexture", keyword: "metallicRoughnessTexture", requires: None },
 	ShaderSampler { name: "normalMapTexture", keyword: "normalMap", requires: None },
@@ -58,6 +63,7 @@ const LIT_SAMPLER_LIST: [ShaderSampler; 10] = [
 	ShaderSampler { name: "opacityTexture", keyword: "opacityTexture", requires: None },
 	ShaderSampler { name: "shadowTexture", keyword: "shadow", requires: None },
 	ShaderSampler { name: "localShadowTexture", keyword: "localShadow", requires: Some("pointLights") },
+	ShaderSampler { name: ENVIRONMENT_REFLECTION_SAMPLER_NAME, keyword: ENVIRONMENT_REFLECTION_KEYWORD, requires: None },
 ];
 const UNLIT_SAMPLER_LIST: [ShaderSampler; 1] = [ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None }];
 
@@ -263,6 +269,26 @@ Lighting readLighting(Surface surface) {
 }
 ";
 
+/// 환경 바탕빛이나 반사를 켠 몸의 readIndirect. (반구의 바탕빛은 해와 같은 단위라 빛 꼴이 ÷π 면 여기서 나누고, 환경의 빛은 방사 휘도라 나누지 않는다)
+const LIT_INDIRECT_SCALE_ANCHOR: &str = " * (isEnergyNormalized ? RECIPROCAL_PI : 1.0);\n	return lighting;";
+const LIT_ENVIRONMENT_INDIRECT_CHUNK: &str = "Indirect readIndirect(Surface surface, float visibility) {
+	vec3 hemisphere = mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5) * (energyNormalized > 0.5 ? RECIPROCAL_PI : 1.0);
+	return readEnvironmentIndirect(surface, hemisphere, visibility, visibility);
+}
+";
+
+//==============================================================================
+/// Lit 의 빛 조각 고르기. (원본 readLitLightingChunk, 환경 바탕빛과 반사를 모두 켜지 않았으면 LIT_LIGHTING_CHUNK 그대로)
+//==============================================================================
+fn read_lit_lighting_chunk(is_harmonics: bool, is_reflection: bool) -> String {
+	if !is_harmonics && !is_reflection {
+		return String::from(LIT_LIGHTING_CHUNK);
+	}
+	let indirect_length = LIT_LIGHTING_CHUNK.find("Lighting readLighting(").unwrap_or(0);
+	let lighting_chunk = format!("{}{}{}", read_environment_indirect_glsl(is_harmonics, is_reflection), LIT_ENVIRONMENT_INDIRECT_CHUNK, &LIT_LIGHTING_CHUNK[indirect_length..]);
+	replace_shader_anchor(&lighting_chunk, LIT_INDIRECT_SCALE_ANCHOR, ";\n	return lighting;")
+}
+
 /// 재질에 조각이 없을 때의 빈 함수.
 const DEFAULT_SURFACE_CHUNK: &str = "void applySurface(inout Surface surface) {
 }
@@ -391,7 +417,10 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		}
 	};
 	let disabled_keyword_list = shader.read_disabled_keyword_list(request.material_keyword_mask.unwrap_or(u32::MAX), request.scene_keyword_mask.unwrap_or(u32::MAX));
-	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| !disabled_keyword_list.contains(&name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
+	// 환경 반사는 장면 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
+	let is_reflection = is_lit && request.scene_keyword_mask.is_some_and(|scene_keyword_mask| scene_keyword_mask != u32::MAX && scene_keyword_mask & shader.read_scene_keyword_bit(ENVIRONMENT_REFLECTION_KEYWORD) != 0);
+	let is_harmonics = is_lit && request.indirect_mode == IndirectMode::SphericalHarmonics;
+	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| !disabled_keyword_list.contains(&name.as_str()) && (is_reflection || name.as_str() != ENVIRONMENT_REFLECTION_KEYWORD)).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
 	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
 	if pass == ShaderPass::ShadowCaster {
 		if !request.is_alpha_tested {
@@ -414,7 +443,8 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	}
 	if is_lit {
 		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
-		for chunk in [tangent_normal_glsl!(), LIT_UNIFORM_CHUNK, "#ifdef MESH_SHADOW\n", SUN_SHADOW_CHUNK, "#endif\n", AMBIENT_OCCLUSION_CHUNK, lit_model_glsl!(), additional_lighting_glsl!(), LIT_LIGHTING_CHUNK, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+		let lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection);
+		for chunk in [tangent_normal_glsl!(), LIT_UNIFORM_CHUNK, "#ifdef MESH_SHADOW\n", SUN_SHADOW_CHUNK, "#endif\n", AMBIENT_OCCLUSION_CHUNK, lit_model_glsl!(), additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
 	}
@@ -448,7 +478,7 @@ thread_local! {
 		material_keyword_list: &LIT_MATERIAL_KEYWORD_LIST,
 		scene_keyword_list: &LIT_SCENE_KEYWORD_LIST,
 		sampler_list: &LIT_SAMPLER_LIST,
-		indirect_mode_list: &[IndirectMode::Hemisphere],
+		indirect_mode_list: &[IndirectMode::Hemisphere, IndirectMode::SphericalHarmonics],
 		compose_sources: Some(compose_lit_mesh_shader_sources),
 		..ShaderDescription::default()
 	}));

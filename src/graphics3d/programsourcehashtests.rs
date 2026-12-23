@@ -9,9 +9,9 @@
 //! - 떠내는 것:
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프), ToonVfx::read_program_sources().
-//!     셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
+//!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
-//!     SkinnedModelRenderer(기본과 추가 빛 변형), HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
+//!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
 //!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -22,12 +22,16 @@ use crate::core::qualitysettings::ShadowFilter;
 use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 use crate::graphics3d::bloomeffect::BloomEffect;
+use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
+use crate::graphics3d::hdrimage::HdrImage;
+use crate::graphics3d::proceduralsky::ProceduralSky;
+use crate::graphics3d::skyrenderer::{SkyPath, SkyRenderer};
 use crate::graphics3d::GlFramebuffer;
 use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
 use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
-use crate::graphics3d::shader::{Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::shader::{IndirectMode, Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
 use crate::graphics3d::shadowmap::ShadowAtlas;
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
@@ -240,7 +244,7 @@ fn program_source_hash_matches_table() {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
 		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
-	for name in ["rimShade", "backlight"] {
+	for name in ["rimShade", "backlight", "environmentDiffuse"] {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
 		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
@@ -283,6 +287,8 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/instance", &lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depth", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthalphatest", &lit_shader, Some(&["baseTexture", "opacityTexture"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/environment/harmonics", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/environment/harmonicsreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthnormals", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions {
 		name: String::from("hashprobelit"),
@@ -301,6 +307,11 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
 	add_sources(table, "screenoutline/morph", &ToonScreenOutline::read_program_sources(gamma, true)[9..], Some(&["9"]));
 	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
+	// 배경 하늘. (원본 꼴마다, 선형 색 공간은 절차 하늘만)
+	for (path, name) in [(SkyPath::Equirectangular, "equirectangular"), (SkyPath::Cube, "cube"), (SkyPath::Filtered, "filtered"), (SkyPath::Sky, "sky")] {
+		add_sources(table, "skyrenderer/gamma", &[SkyRenderer::read_program_sources(path, gamma)], Some(&[name]));
+	}
+	add_sources(table, "skyrenderer/linear", &[SkyRenderer::read_program_sources(SkyPath::Sky, ColorSpace::Linear)], Some(&["sky"]));
 	// GL 로 짓는 것. (단계마다 새로 지은 짝)
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
@@ -322,6 +333,27 @@ fn program_source_hash_matches_table() {
 		let shadow_atlas = ShadowAtlas::new(gl, 256, 64).expect("그림자 아틀라스");
 		renderer.get_light_environment_mut().set_fill_light([0.0, -1.0, 0.0], [0.0; 3]);
 		renderer.get_light_environment_mut().set_shadow_atlas(Some(&shadow_atlas), 1.0);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+	});
+	// 환경맵 짓기(정거 원통, 큐브 옮기기, 절차 하늘, GGX 거르기)와 환경을 받는 스킨 모형 꼴의 변형. (바탕빛과 반사, 바탕빛만, 반사만)
+	let mut environment_map_list = Vec::new();
+	run_step(table, "environmentmap", || {
+		let environment_options = EnvironmentMapOptions { resolution: 16, ..EnvironmentMapOptions::default() };
+		environment_map_list.push(EnvironmentMap::create_from_hdr_image(gl, &HdrImage::new(2, 1, vec![1.0; 8]).expect("HDR 그림"), environment_options).expect("환경맵"));
+		environment_map_list.push(EnvironmentMap::create_from_sky(gl, ProceduralSky::new(), environment_options).expect("하늘 환경맵"));
+		for environment_map in environment_map_list.iter() {
+			environment_map.build(gl);
+		}
+	});
+	run_step(table, "skinnedmodelrenderer/environment", || {
+		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+		renderer.get_light_environment_mut().set_reflection_enabled(false);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+		renderer.get_light_environment_mut().set_reflection_enabled(true);
+		renderer.get_light_environment_mut().set_indirect_mode(IndirectMode::Hemisphere);
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
 	});
 	run_step(table, "humanskinrenderer", || {

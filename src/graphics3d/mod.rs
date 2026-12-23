@@ -22,7 +22,11 @@
 //==============================================================================
 pub mod ambientocclusioneffect;
 pub mod bloomeffect;
+pub(crate) mod cubemapfilter;
+pub(crate) mod environmentlight;
+pub mod environmentmap;
 pub mod fbxloader;
+pub mod hdrimage;
 pub mod jointblock;
 pub mod drawqueue3d;
 pub mod lightenvironment;
@@ -32,6 +36,7 @@ pub mod material;
 pub mod materialbase;
 pub(crate) mod meshshaders;
 pub mod postprocessstack;
+pub mod proceduralsky;
 pub mod renderer3d;
 pub mod rendertarget;
 pub mod screenoutline;
@@ -39,6 +44,8 @@ pub mod shader;
 pub mod shaderprogramcache;
 pub mod shadowmap;
 pub mod skinnedmodel;
+pub(crate) mod skyrenderer;
+pub mod sphericalharmonics;
 pub mod skinnedmodelasset;
 pub mod skinnedmodelrenderer;
 pub mod subsurfacescatteringeffect;

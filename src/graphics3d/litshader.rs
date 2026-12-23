@@ -15,6 +15,7 @@
 //! assert!(vertex_shader.contains("void applyMorphTargets(inout vec3 position, inout vec3 normal)"));
 //! ```
 //==============================================================================
+use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
@@ -445,6 +446,31 @@ void main() {
 	color = mix(color, fogColor, fogBlend);
 	outputColor = vec4(color, 1.0);
 }");
+
+/// 환경 바탕빛이나 반사를 켠 스킨 모형 꼴의 간접광. (원본 SKINNED_ENVIRONMENT_INDIRECT_GLSL, 바탕빛은 해 그림자 안에서 0.6 배 그대로, 반사는 줄이지 않는다)
+const SKINNED_INDIRECT_ANCHOR: &str = "	Indirect indirect;
+	indirect.diffuse = mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5);
+	indirect.specular = vec3(0.0);
+	indirect.visibility = 0.6 + 0.4 * shadowFactor;
+";
+const SKINNED_ENVIRONMENT_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5), 0.6 + 0.4 * shadowFactor, 1.0);
+";
+const SKINNED_FUNCTION_ANCHOR: &str = "// 섀도우. (품질 항목 shadowFilter 를 따른다,";
+
+//==============================================================================
+/// 스킨 모형 꼴의 프래그먼트가 환경을 받을 수 있는지. (원본 isSkinnedEnvironmentSupported, 엔진 PBR 의 간접광 자리를 그대로 가진 소스, 게임이 바꾼 소스는 받지 않는다)
+//==============================================================================
+pub(crate) fn is_skinned_environment_supported(fragment_shader_source: &str) -> bool {
+	fragment_shader_source.contains(SKINNED_INDIRECT_ANCHOR) && fragment_shader_source.contains(SKINNED_FUNCTION_ANCHOR)
+}
+
+//==============================================================================
+/// 스킨 모형 꼴의 프래그먼트에 환경 바탕빛과 반사 넣기. (원본 insertSkinnedEnvironment, is_skinned_environment_supported 가 참인 소스)
+//==============================================================================
+pub(crate) fn insert_skinned_environment(fragment_shader_source: &str, is_harmonics: bool, is_reflection: bool) -> String {
+	let source = replace_shader_anchor(fragment_shader_source, SKINNED_INDIRECT_ANCHOR, SKINNED_ENVIRONMENT_INDIRECT_GLSL);
+	replace_shader_anchor(&source, SKINNED_FUNCTION_ANCHOR, &format!("{}{}", read_environment_indirect_glsl(is_harmonics, is_reflection), SKINNED_FUNCTION_ANCHOR))
+}
 
 /// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함, 엔진 표준 꼭짓점 꼴)
 pub(crate) const SKINNED_DEPTH_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es

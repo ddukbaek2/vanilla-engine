@@ -14,6 +14,10 @@ use std::collections::HashMap;
 pub const JOINT_BLOCK_NAME: &str = "JointBlock";
 /// 뼈 행렬 유니폼 블록의 바인딩 자리. (원본 JOINT_BLOCK_BINDING)
 pub const JOINT_BLOCK_BINDING: u32 = 3;
+/// 환경광 유니폼 블록의 이름. (원본 ENVIRONMENT_BLOCK_NAME, 환경맵을 받는 셰이더의 확산 바탕빛과 반사 설정, graphics3d/environmentlight.rs)
+pub(crate) const ENVIRONMENT_BLOCK_NAME: &str = "EnvironmentLight";
+/// 환경광 유니폼 블록의 바인딩 자리. (원본 ENVIRONMENT_BLOCK_BINDING)
+pub(crate) const ENVIRONMENT_BLOCK_BINDING: u32 = 4;
 
 //==============================================================================
 /// 셰이더 프로그램. (버텍스, 프래그먼트 셰이더를 링크한 GL 프로그램과 유니폼, 어트리뷰트 위치 캐시)
@@ -560,8 +564,10 @@ pub(crate) fn report_shader_build_failure(gl: &GlContext, name: &str, error: &st
 //==============================================================================
 unsafe fn bind_known_blocks(gl: &GlContext, program: crate::core::graphic::GlProgram) {
 	unsafe {
-		if let Some(block_index) = gl.get_uniform_block_index(program, JOINT_BLOCK_NAME) {
-			gl.uniform_block_binding(program, block_index, JOINT_BLOCK_BINDING);
+		for (block_name, block_binding) in [(JOINT_BLOCK_NAME, JOINT_BLOCK_BINDING), (ENVIRONMENT_BLOCK_NAME, ENVIRONMENT_BLOCK_BINDING)] {
+			if let Some(block_index) = gl.get_uniform_block_index(program, block_name) {
+				gl.uniform_block_binding(program, block_index, block_binding);
+			}
 		}
 	}
 }

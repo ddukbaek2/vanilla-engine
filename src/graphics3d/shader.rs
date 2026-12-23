@@ -854,13 +854,14 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("parallax"), 8388608);
 		assert_eq!(toon_shader.read_material_keyword_bit("emissionAnimation"), 16777216);
 		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216);
-		// 툰 빛 갈래 16 개는 비트 0 ~ 15. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight");
+		// 툰 빛 갈래 17 개는 비트 0 ~ 16. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
 		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
 		assert_eq!(toon_shader.read_scene_keyword_bit("backlight"), 32768);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 65535);
+		assert_eq!(toon_shader.read_scene_keyword_bit("environmentDiffuse"), 65536);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 131071);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
 		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 15);

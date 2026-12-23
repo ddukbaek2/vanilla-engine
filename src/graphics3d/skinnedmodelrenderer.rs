@@ -5,6 +5,7 @@
 //! - 장면 빛은 get_light_environment_mut 의 LightEnvironment 다. 해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트(8 개까지), 그 그림자 아틀라스(set_shadow_atlas)를 여기서 정한다.
 //!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
 //!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 지금처럼 set_shadow_map 으로 준다.
+//!   환경맵(LightEnvironment::set_environment_map)을 주면 바탕빛과 반사를 받는다. 짓기는 draw 가 시작할 때 한다. (나눠 짓는 걸음은 draw 마다 나간다) 배경 하늘은 그리지 않는다. (ToonRenderer::draw_sky)
 //! - 프래그먼트 셰이더 소스를 주입하면 같은 스키닝/모프 버텍스 경로 위에 다른 셰이딩 템플릿을 세울 수 있다.
 //!   (파생 렌더러는 셰이더를 쓴 뒤 고유 유니폼을 설정하고 draw() 를 부른다)
 //! - GLSL 은 원본과 같다. (쿡-토런스 GGX, 화면공간 미분 코탄젠트 노멀맵, 3x3 PCF 섀도우, 반구 앰비언트, 거리 안개)
@@ -25,10 +26,11 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::shader::{Shader, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT};
+use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
-use crate::graphics3d::litshader::{morph_glsl_source, read_lit_shader};
+use crate::graphics3d::litshader::{insert_skinned_environment, is_skinned_environment_supported, morph_glsl_source, read_lit_shader};
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
 pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
 use crate::graphics3d::renderer3d::upload_light_environment;
@@ -60,13 +62,15 @@ const LIGHT_COLOR_SCALE: f32 = 3.14159265;
 /// 엔진 PBR 의 장면 빛 유니폼을 읽는 프래그먼트가 갖는 선언. (litshader.rs)
 const LIT_LIGHT_DECLARATION: &str = "uniform vec3 sunRadiance;";
 
-/// 본 패스 변형 비트와 정의 이름. (그림자 거르기 둘 뒤에 추가 빛 셋, 이 차례로 원본에 넣는다)
+/// 본 패스 변형 비트와 정의 이름. (그림자 거르기 둘 뒤에 추가 빛 셋, 환경 둘, 이 차례로 원본에 넣는다, 환경 둘은 정의와 함께 간접광의 글을 바꾼다)
 const VARIANT_SHADOW_FILTER_HARD: u32 = 1;
 const VARIANT_SHADOW_FILTER_PCSS: u32 = 2;
 const VARIANT_FILL_LIGHT: u32 = 4;
 const VARIANT_POINT_LIGHTS: u32 = 8;
 const VARIANT_LOCAL_SHADOW: u32 = 16;
-const VARIANT_DEFINE_LIST: [(u32, &str); 5] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW")];
+const VARIANT_ENVIRONMENT_DIFFUSE: u32 = 32;
+const VARIANT_ENVIRONMENT_REFLECTION: u32 = 64;
+const VARIANT_DEFINE_LIST: [(u32, &str); 7] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION")];
 
 /// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력, 엔진 표준 꼭짓점 꼴)
 const SKINNED_WIREFRAME_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
@@ -165,6 +169,8 @@ pub struct SkinnedModelRenderer {
 	is_lit_light_read: bool,
 	/// 본 패스 원본이 갖춘 변형 비트. (원본에 그 정의 이름이 있는 것)
 	supported_variant_mask: u32,
+	/// 환경광 블록과 반사 큐브맵의 묶음.
+	environment_block_buffer: EnvironmentBlockBuffer,
 	/// 해 그림자 거르기. (ShadowFilter, 그리기 입구의 품질 따름이 &self 로 바꿔 Cell)
 	shadow_filter: Cell<ShadowFilter>,
 	/// 거르기가 품질 항목 ShadowFilter 를 따르는지. (set_shadow_filter 를 부르면 끈다)
@@ -257,7 +263,8 @@ impl SkinnedModelRenderer {
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
-		let supported_variant_mask = VARIANT_DEFINE_LIST.iter().filter(|(_, define_name)| fragment_shader_source.contains(define_name)).fold(0, |mask, (variant_bit, _)| mask | variant_bit);
+		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION } else { 0 };
+		let supported_variant_mask = environment_variant_mask | VARIANT_DEFINE_LIST.iter().filter(|(_, define_name)| fragment_shader_source.contains(define_name)).fold(0, |mask, (variant_bit, _)| mask | variant_bit);
 		let is_lit_light_read = fragment_shader_source.contains(LIT_LIGHT_DECLARATION);
 		let mut light_environment = LightEnvironment::new();
 		light_environment.set_light([0.0, -1.0, 0.0], DEFAULT_SUN_COLOR, DEFAULT_SKY_COLOR, DEFAULT_GROUND_COLOR);
@@ -287,6 +294,7 @@ impl SkinnedModelRenderer {
 			filter_shader_program_list: RefCell::new(Vec::new()),
 			is_lit_light_read,
 			supported_variant_mask,
+			environment_block_buffer: EnvironmentBlockBuffer::default(),
 			shadow_filter: Cell::new(ShadowFilter::Pcf3x3),
 			is_shadow_filter_quality_following: Cell::new(true),
 			is_shadow_enabled: Cell::new(true),
@@ -370,6 +378,9 @@ impl SkinnedModelRenderer {
 		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
 		skinned_model.upload_pending_morph_targets(gl);
 		self.follow_quality_settings();
+		if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 {
+			self.light_environment.prepare_environment(gl);
+		}
 		let active_shader_program = self.get_active_shader_program(gl);
 		let shader_program = &*active_shader_program;
 		shader_program.use_program(gl);
@@ -617,6 +628,12 @@ impl SkinnedModelRenderer {
 				variant_mask |= VARIANT_LOCAL_SHADOW;
 			}
 		}
+		if self.light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics {
+			variant_mask |= VARIANT_ENVIRONMENT_DIFFUSE;
+		}
+		if self.light_environment.is_reflection_active() {
+			variant_mask |= VARIANT_ENVIRONMENT_REFLECTION;
+		}
 		variant_mask & self.supported_variant_mask
 	}
 
@@ -636,6 +653,14 @@ impl SkinnedModelRenderer {
 			}
 			if shader_program.get_uniform_location(gl, "localShadowTexture").is_some() {
 				self.apply_local_shadow_uniforms(gl, shader_program, light_environment);
+			}
+			let is_reflection = light_environment.is_reflection_active();
+			if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 && (is_reflection || light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics) {
+				self.environment_block_buffer.forget_binding();
+				self.environment_block_buffer.bind(gl, light_environment, is_reflection);
+				unsafe {
+					gl.uniform_1_i32(shader_program.get_uniform_location(gl, ENVIRONMENT_REFLECTION_SAMPLER_NAME).as_ref(), ENVIRONMENT_REFLECTION_TEXTURE_UNIT as i32);
+				}
 			}
 		}
 		let sun_direction = light_environment.get_sun_direction();
@@ -700,12 +725,15 @@ impl SkinnedModelRenderer {
 		}
 		let define_name_list: Vec<&str> = VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect();
 		let define_text: String = define_name_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect();
-		let fragment_shader_source = match self.fragment_shader_source.find('\n') {
-			Some(line_end) if self.fragment_shader_source.starts_with("#version") => {
-				format!("{}{}{}", &self.fragment_shader_source[..=line_end], define_text, &self.fragment_shader_source[line_end + 1..])
+		let is_harmonics = variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0;
+		let is_reflection = variant_mask & VARIANT_ENVIRONMENT_REFLECTION != 0;
+		let base_source = if is_harmonics || is_reflection { insert_skinned_environment(&self.fragment_shader_source, is_harmonics, is_reflection) } else { self.fragment_shader_source.clone() };
+		let fragment_shader_source = match base_source.find('\n') {
+			Some(line_end) if base_source.starts_with("#version") => {
+				format!("{}{}{}", &base_source[..=line_end], define_text, &base_source[line_end + 1..])
 			}
 			_ => {
-				format!("{}{}", define_text, self.fragment_shader_source)
+				format!("{}{}", define_text, base_source)
 			}
 		};
 		let program = match ShaderProgram::new(gl, &self.vertex_shader_source, &fragment_shader_source) {
