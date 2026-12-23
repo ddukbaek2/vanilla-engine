@@ -32,6 +32,8 @@
 //!   드리우는 것은 불투명하고 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것이다.
 //!   점광과 스포트라이트 그림자는 draw_local_shadows(gl, renderer, shadow_atlas) 가 아틀라스의 칸마다 같은 것을 그린다. (렌더러에 set_local_shadows 로 건다)
 //!   그림자 판의 set_update_mode(ShadowUpdateMode) 를 따른다. 기본 OnChange 는 빛과 드리우개가 그대로면 다시 그리지 않고, 오래 그대로인 것은 구워 두고 움직이는 것만 덧그린다. (화면은 매 프레임 그린 것과 같다)
+//!   판이 캐릭터 칸을 켰으면(ShadowMap::set_character_shadow_enabled) 꼴의 casts_character_shadow 를 켠 것을 캐릭터 칸에도 그린다. 칸마다 드리우개와 구운 판을 따로 견주어, 캐릭터만 움직이면 장면 칸은 다시 그리지 않는다.
+//!   casts_shadow 와 casts_character_shadow 는 서로 상관없다. 캐릭터를 casts_shadow: false, casts_character_shadow: true 로 담으면 캐릭터 칸에만 드리운다. (receives_character_shadow 를 켠 그리기만 받는다)
 //! - 사용: 매 프레임 clear() → add_mesh / add_mesh_instanced / add_mesh_instance_buffer / add_pass → (draw_shadows) → draw(gl, renderer, camera) 나 draw_with_matrices(gl, renderer, 보기 행렬, 투영 행렬) → (후처리를 맡겼으면 end_post_process)
 //!   draw 는 renderer.begin_frame_with_camera 와 end_frame 을 스스로 부른다. draw_with_matrices 는 begin_frame_with_matrices 를 부른다. (직교 원 행렬 카메라)
 //!   화면 사각형(ToonRenderer::set_screen_rect)은 그 전에 건다. clear 는 담은 모형과 단계 콜백을 모두 비운다. (화면 공간 바깥선은 그대로 둔다)
@@ -282,7 +284,21 @@ fn read_item_shader(options: &ToonDrawOptions) -> Rc<Shader> {
 /// - 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것. (불투명한지는 부르는 쪽이 본다)
 //==============================================================================
 fn is_shadow_caster(item: &DrawItem3D) -> bool {
-	item.options.casts_shadow && read_draw_material_base(&item.options).is_none_or(|material_base| material_base.get_casts_shadow()) && read_item_shader(&item.options).has_pass(ShaderPass::ShadowCaster)
+	item.options.casts_shadow && is_shadow_pass_available(item)
+}
+
+//==============================================================================
+/// 해 그림자 판의 캐릭터 칸에 드리우는지. (원본 resolveItems 의 castsCharacterShadow, 꼴의 casts_character_shadow 가 true 인 것)
+//==============================================================================
+fn is_character_shadow_caster(item: &DrawItem3D) -> bool {
+	item.options.casts_character_shadow && is_shadow_pass_available(item)
+}
+
+//==============================================================================
+/// 재질과 셰이더가 그림자 깊이를 그릴 수 있는지. (재질의 get_casts_shadow 가 true 이고 셰이더가 ShadowCaster 패스를 내는 것)
+//==============================================================================
+fn is_shadow_pass_available(item: &DrawItem3D) -> bool {
+	read_draw_material_base(&item.options).is_none_or(|material_base| material_base.get_casts_shadow()) && read_item_shader(&item.options).has_pass(ShaderPass::ShadowCaster)
 }
 
 //==============================================================================
@@ -617,7 +633,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 인자
 	/// - `mesh`: ToonRenderer::create_mesh 의 결과.
 	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
-	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, is_drawn_after_post_process 도 이 줄이 본다)
+	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, is_drawn_after_post_process 도 이 줄이 본다)
 	//==============================================================================
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
@@ -740,25 +756,25 @@ impl<'a> DrawQueue3D<'a> {
 			// 모프 타깃 텍스처가 없으면 가중치와 상관없이 모프 없이 그린다. (read_active_morph_weights)
 			let has_morph_targets = item.mesh.get_morph().is_some();
 			// 알파 시험 그림자 깊이를 쓰는 드리우개. (그림자 그리기가 고르는 것과 같은 조건)
-			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item) && read_draw_alpha_cutoff(options) > 0.0;
+			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item)) && read_draw_alpha_cutoff(options) > 0.0;
 			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
 			let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
 			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
 			if let Some(mesh_material) = options.mesh_material {
-				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item);
+				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow));
 				continue;
 			}
 			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
 			let is_dissolve_given = is_dissolve_paired || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
-			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && is_shadow_caster(item);
+			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 			let has_outline = options.has_outline && item.mesh.has_outline();
 			for (is_dissolved, is_morphed) in [(false, false), (false, true), (true, false), (true, true)] {
 				if (is_morphed && !has_morph_targets) || (is_dissolved && !is_dissolve_given) {
 					continue;
 				}
 				let is_shadow_dissolved = is_dissolved && is_opaque_caster;
-				let body_feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed)) } else { None };
+				let body_feature_mask = if options.is_body_drawn { Some(renderer.read_feature_mask(options, is_morphed, renderer.is_shadow_enabled())) } else { None };
 				let (feature_mask, outline_feature_mask) = apply_dissolve_feature_bits(body_feature_mask, read_outline_feature_mask(options, item.mesh), is_dissolved, has_outline);
 				let light_feature_mask = match feature_mask {
 					Some(feature_mask) => {
@@ -844,6 +860,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 그림자 깊이 그리기. (재질의 ShadowCaster 패스로 드리우는 불투명한 것만, 앞의 프레임버퍼와 뷰포트는 되돌린다)
 	/// - shadow_map.set_update_mode 의 갱신 방식을 따른다. (기본 OnChange 는 빛과 드리우개가 그대로면 그리지 않는다)
+	/// - 판에 캐릭터 칸이 있으면 casts_character_shadow 를 켠 것을 그 칸에도 그린다. (칸마다 바뀐 것을 따로 견준다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -866,11 +883,23 @@ impl<'a> DrawQueue3D<'a> {
 		let is_camera_relative = renderer.is_camera_relative_rendering();
 		light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
 		push_split_values(&mut light_key, if is_camera_relative { shadow_map.get_light_basis().translation } else { [0.0; 3] });
-		self.draw_shadow_casters(gl, renderer, shadow_map.get_shadow_cache(), light_key, &|renderer: &mut ToonRenderer| {
+		self.draw_shadow_casters(gl, renderer, shadow_map.get_shadow_cache(), light_key, &is_shadow_caster, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_pass(gl, shadow_map);
 		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
 			self.draw_caster_list(gl, renderer, caster_index_list);
 		});
+		if shadow_map.get_character_resolution() > 0 {
+			let mut light_key = Vec::with_capacity(24);
+			light_key.extend_from_slice(&shadow_map.get_character_light_view_projection_matrix().elements);
+			light_key.push(shadow_map.get_character_resolution() as f32);
+			light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
+			push_split_values(&mut light_key, if is_camera_relative { shadow_map.get_character_light_basis().translation } else { [0.0; 3] });
+			self.draw_shadow_casters(gl, renderer, shadow_map.get_character_shadow_cache(), light_key, &is_character_shadow_caster, &|renderer: &mut ToonRenderer| {
+				renderer.begin_character_shadow_pass(gl, shadow_map);
+			}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
+				self.draw_caster_list(gl, renderer, caster_index_list);
+			});
+		}
 		crate::core::frameprofiler::end_gpu_scope(gl);
 	}
 
@@ -904,7 +933,7 @@ impl<'a> DrawQueue3D<'a> {
 			light_key.push(tile.size as f32);
 			push_split_values(&mut light_key, if is_camera_relative { tile.position } else { [0.0; 3] }); // f64 빛 자리. (카메라 상대 렌더링의 칸 원점)
 		}
-		self.draw_shadow_casters(gl, renderer, shadow_atlas.get_shadow_cache(), light_key, &|renderer: &mut ToonRenderer| {
+		self.draw_shadow_casters(gl, renderer, shadow_atlas.get_shadow_cache(), light_key, &is_shadow_caster, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_atlas_pass(gl, shadow_atlas);
 		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
 			for tile_index in 0..tile_count {
@@ -924,11 +953,13 @@ impl<'a> DrawQueue3D<'a> {
 	///   구운 것이 바뀌거나 빠지거나 새로 구울 것이 생기거나 request_update 를 부르면 다시 굽는다. 움직이는 것이 없고 판이 구운 판과 같으면 아무것도 그리지 않는다.
 	///   빛 행렬이나 칸이 바뀐 프레임은 전부를 판에 바로 그리고, 빛이 멈춘 다음 프레임에 굽는다.
 	///   깊이는 LEQUAL 로 가장 가까운 것이 남으므로 굽고 덧그린 판은 전부를 한 번에 그린 판과 같다.
+	/// - is_caster 는 이 칸에 드리우는 것을 고른다. (장면 칸과 점광 아틀라스는 casts_shadow, 캐릭터 칸은 casts_character_shadow)
 	/// - 캐시는 RefCell 이라 그리기(begin_pass 가 begin_render 로 캐시를 빌린다) 전에 빌림을 놓는다.
 	/// - 구운 판을 짓지 못하면(GL 오류) 그 프레임은 전부를 판에 바로 그린다. (원본은 짓기가 늘 된다)
 	//==============================================================================
-	fn draw_shadow_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_cache: &RefCell<ShadowCache>, light_key: Vec<f32>, begin_pass: &dyn Fn(&mut ToonRenderer), draw_casters: &dyn Fn(&mut ToonRenderer, &[usize])) {
-		let caster_index_list: Vec<usize> = self.read_opaque_index_list(gl, renderer).iter().copied().filter(|&item_index| is_shadow_caster(&self.item_list[item_index])).collect();
+	#[allow(clippy::too_many_arguments)]
+	fn draw_shadow_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_cache: &RefCell<ShadowCache>, light_key: Vec<f32>, is_caster: &dyn Fn(&DrawItem3D) -> bool, begin_pass: &dyn Fn(&mut ToonRenderer), draw_casters: &dyn Fn(&mut ToonRenderer, &[usize])) {
+		let caster_index_list: Vec<usize> = self.read_opaque_index_list(gl, renderer).iter().copied().filter(|&item_index| is_caster(&self.item_list[item_index])).collect();
 		let draw_pass = |renderer: &mut ToonRenderer, render_target: ShadowRenderTarget, index_list: &[usize]| {
 			shadow_cache.borrow_mut().render_target = render_target;
 			begin_pass(renderer);
@@ -985,7 +1016,7 @@ impl<'a> DrawQueue3D<'a> {
 			let mut is_static_caster_list = vec![false; self.item_list.len()];
 			let mut caster_position = 0;
 			for (item_index, item) in self.item_list.iter().enumerate() {
-				if item.is_transparent || item.options.is_drawn_after_post_process || !is_shadow_caster(item) {
+				if item.is_transparent || item.options.is_drawn_after_post_process || !is_caster(item) {
 					continue;
 				}
 				if caster_position >= record_list.len() {

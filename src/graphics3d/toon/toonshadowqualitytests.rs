@@ -4,16 +4,19 @@
 //!   해상도를 주거나 set_resolution 을 부르면 따르지 않으며 set_quality_following 으로 다시 따른다.
 //! - ToonRenderer: ShadowFilter 가 몸 프로그램 열쇠의 빛 낱말을 바꾸고(Hard 는 softShadow 끔, PCSS 는 shadowCompare 끔, Pcf3x3 은 둘 다 켬),
 //!   ShadowEnabled, LocalShadowEnabled 가 꺼지면 ToonDrawQueue 가 드리우개 패스를 건너뛰고, PointLightLimit 이 빛 묶음 한도가 된다. 설정 함수를 부르면 그 항목만 따르지 않는다.
+//! - 캐릭터 그림자 칸은 CharacterShadowResolution(낮음과 보통은 0 이라 칸이 없음)을, 그림자 꿰뚫음은 ShadowPenetration 을 따르고, 설정 함수를 부르면 따르지 않는다.
+//! - 캐릭터 칸을 켜기 전에 미리 지으면(ToonProgramPrewarmOptions 의 character_shadow, receives_character_shadow 를 준 그리기) 칸을 켠 첫 프레임이 프로그램을 짓지 않는다. (원본 tooncharactershadowchrome.test.mjs 의 미리 짓기 대목 짝)
 //! - 보통 단계(Pcf3x3)의 화면은 엔진이 없는 렌더러와 바이트까지 같고, PCSS 몸을 그린 뒤 그림자 유닛의 샘플러 객체가 풀려 있고 GL 오류가 없다.
 //! - SkinnedModelRenderer, HumanSkinRenderer: 거르기마다 다른 본 패스 프로그램(정의 SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS)을 쓰고,
 //!   변형 이름이 없는 대체 원본은 어느 거르기든 처음 프로그램 그대로이며, ShadowEnabled 를 따른다.
 //==============================================================================
 use super::toondrawqueue::ToonDrawQueue;
-use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer};
+use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonProgramPrewarmOptions, ToonRenderer, FORCE_DEFERRED_PREWARM};
 use super::toonlightset::ToonPointLight;
 use crate::base::matrix4::Matrix4;
 use crate::core::engine::{Engine, EngineConfiguration};
 use crate::core::glcontext::GlContext;
+use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
 use crate::core::qualitysettings::{QualityItem, QualityLevel, QualityValue, ShadowFilter};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::humanskinrenderer::HumanSkinRenderer;
@@ -250,6 +253,104 @@ fn toon_shadow_follows_quality_settings() {
 	free_shadow_atlas.destroy(gl);
 	renderer.destroy(gl);
 	free_renderer.destroy(gl);
+}
+
+//==============================================================================
+/// 캐릭터 그림자 칸과 그림자 꿰뚫음이 단계마다 품질 항목을 따르고, 설정 함수를 부르면 따르지 않는다.
+//==============================================================================
+#[test]
+fn character_shadow_follows_quality_settings() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let maximum_texture_size = unsafe { glow::HasContext::get_parameter_i32(gl.get_glow_context_unchecked(), glow::MAX_TEXTURE_SIZE) };
+	// 엔진이 없으면 켰을 때 1024.
+	let mut free_shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
+	assert_eq!(free_shadow_map.get_character_resolution(), 0, "캐릭터 칸은 처음 꺼짐");
+	free_shadow_map.set_character_shadow_enabled(gl, true);
+	assert_eq!(free_shadow_map.get_character_resolution(), 1024, "엔진이 없으면 1024");
+	free_shadow_map.destroy(gl);
+	let engine = Engine::new(EngineConfiguration::new());
+	engine.get_quality_settings_mut().set_level(QualityLevel::Medium);
+	let mut shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
+	shadow_map.set_character_shadow_enabled(gl, true);
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	assert!(shadow_map.is_quality_following(QualityItem::CharacterShadowResolution) && renderer.is_quality_following(QualityItem::ShadowPenetration), "처음에 품질 항목을 따름");
+	let read_state = |renderer: &mut ToonRenderer, shadow_map: &ShadowMap| {
+		renderer.follow_quality_settings();
+		shadow_map.follow_quality_settings(gl);
+		(shadow_map.get_resolution(), shadow_map.get_character_resolution(), renderer.is_shadow_extinction_enabled())
+	};
+	let mut state_list = Vec::new();
+	for level in [QualityLevel::Low, QualityLevel::Medium, QualityLevel::High, QualityLevel::Ultra] {
+		engine.get_quality_settings_mut().set_level(level);
+		state_list.push(read_state(&mut renderer, &shadow_map));
+	}
+	assert_eq!(state_list, [(256, 0, false), (256, 0, true), (256, 1024, true), (256, 2048, true)], "단계마다의 장면 칸, 캐릭터 칸, 꿰뚫음");
+	shadow_map.set_character_resolution(gl, 512);
+	renderer.set_shadow_extinction_enabled(true);
+	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
+	assert_eq!(read_state(&mut renderer, &shadow_map), (256, 512, true), "설정 함수로 정한 값은 단계를 따르지 않음");
+	assert!(!shadow_map.is_quality_following(QualityItem::CharacterShadowResolution) && !renderer.is_quality_following(QualityItem::ShadowPenetration), "설정 함수는 따름을 끔");
+	shadow_map.set_quality_following(QualityItem::CharacterShadowResolution, true);
+	renderer.set_quality_following(QualityItem::ShadowPenetration, true);
+	assert_eq!(read_state(&mut renderer, &shadow_map), (256, 0, false), "다시 따르면 낮음의 값");
+	shadow_map.set_character_resolution(gl, 8);
+	assert_eq!(shadow_map.get_character_resolution(), 0, "16 보다 작은 칸은 두지 않음");
+	shadow_map.set_character_resolution(gl, 100000);
+	assert!(shadow_map.get_character_resolution() > 0 && shadow_map.get_character_resolution() + shadow_map.get_resolution() <= maximum_texture_size, "두 칸의 합은 기기 텍스처 한도 안");
+	shadow_map.set_character_shadow_enabled(gl, false);
+	assert_eq!(shadow_map.get_character_resolution(), 0, "끄면 칸이 없음");
+	shadow_map.destroy(gl);
+	renderer.destroy(gl);
+	assert_eq!(unsafe { glow::HasContext::get_error(gl.get_glow_context_unchecked()) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 그림자 판을 걸기 전에 미리 지으면 캐릭터 칸을 켠 첫 프레임이 프로그램을 짓지 않는다. (호출 안에서 짓는 길과 맡기는 길)
+//==============================================================================
+#[test]
+fn prewarm_builds_character_shadow_variants() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let mut shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
+	shadow_map.set_character_shadow_enabled(gl, true);
+	shadow_map.set_character_resolution(gl, 256);
+	shadow_map.update_light_matrix(Vector3::zero(), Vector3::create(-0.4, -1.0, -0.3), 5.0, 0.5, 30.0);
+	shadow_map.update_character_light_matrix(Vector3::zero(), Vector3::create(-0.4, -1.0, -0.3), 1.0, 0.5, 30.0);
+	for (is_prewarmed, is_forced_deferred) in [(false, false), (true, false), (true, true)] {
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		renderer.set_async_program_build(false);
+		let scene = create_scene(gl, &mut renderer);
+		renderer.set_point_lights(&[]);
+		let mut queue = ToonDrawQueue::new();
+		queue.add_mesh(&scene.ground_mesh, &Matrix4::create_translation(0.0, -0.1, 0.0), ToonDrawOptions { receives_character_shadow: true, shadow_extinction: 3.0, ..ToonDrawOptions::default() });
+		queue.add_mesh(&scene.box_mesh, &Matrix4::create_translation(0.0, 0.5, 0.0), ToonDrawOptions { casts_shadow: false, casts_character_shadow: true, ..ToonDrawOptions::default() });
+		if is_prewarmed {
+			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
+			let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &ToonProgramPrewarmOptions { character_shadow: true, ..ToonProgramPrewarmOptions::default() }).expect("미리 짓기");
+			prewarm.wait(gl, &mut renderer);
+			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+		}
+		let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+		renderer.set_shadow(Some(&shadow_map), 0.8);
+		queue.draw_shadows(gl, &mut renderer, &shadow_map);
+		unsafe {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(scene.framebuffer));
+			crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
+		}
+		queue.draw(gl, &mut renderer, &scene.camera);
+		let built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+		assert_eq!(built == 0, is_prewarmed, "미리 짓기 {} (맡기는 길 {}) 뒤 캐릭터 칸을 켠 첫 프레임의 짓기 {}", is_prewarmed, is_forced_deferred, built);
+		renderer.destroy(gl);
+	}
+	shadow_map.destroy(gl);
+	assert_eq!(unsafe { glow::HasContext::get_error(gl.get_glow_context_unchecked()) }, 0, "GL 오류");
 }
 
 //==============================================================================

@@ -5,7 +5,8 @@
 //! - 갈래는 켠 키워드의 정의만 넣는다. (쓰지 않는 텍스처와 빛은 프로그램에 없다, 유니티 shader_feature 와 multi_compile 꼴)
 //!   장면 키워드: shadow(해 그림자), softShadow 와 shadowCompare(거르기, 툰과 같은 뜻), pointLights, localShadow(점광 그림자, pointLights 와 같이), fillLight, fog, environmentReflection(환경 반사),
 //!   reflectionProbe(반사 프로브), reflectionProbeBlending(둘 섞기와 구역 끝에서 옅어지기), reflectionProbeBoxProjection(상자 투영, 둘 다 reflectionProbe 와 같이),
-//!   lightmap(라이트맵), lightmapDirection(방향 라이트맵), lightmapBicubic(쌍삼차 읽기, 둘 다 lightmap 과 같이).
+//!   lightmap(라이트맵), lightmapDirection(방향 라이트맵), lightmapBicubic(쌍삼차 읽기, 둘 다 lightmap 과 같이),
+//!   characterShadow(캐릭터 칸이 있는 해 그림자 판 받기, shadow 와 같이, 툰 몸과 같은 글 shadowregion.rs).
 //! - 간접광은 Indirect 하나로 받는다. Lit 은 반구(IndirectMode::Hemisphere), 환경의 구면 조화 함수(SphericalHarmonics), 물체 자리의 라이트 프로브(LightProbe), 두 번째 UV 의 라이트맵(Lightmap, DirectionalLightmap)을 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
 //!   환경 바탕빛과 반사는 그 길을 고르거나 키워드를 켠 요청에서만 readIndirect 를 바꿔 넣는다. (environmentlight.rs, 켜지 않은 몸의 글은 그대로다, 모두 켬을 뜻하는 장면 낱말 None 과 u32::MAX 는 반사와 프로브를 켜지 않는다)
 //! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
@@ -19,6 +20,7 @@ use crate::graphics3d::litshader::{additional_light_glsl, additional_light_unifo
 use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
+use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
 use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
 use std::rc::Rc;
 
@@ -35,15 +37,17 @@ pub(crate) const REFLECTION_PROBE_BOX_PROJECTION_KEYWORD: &str = "reflectionProb
 pub(crate) const LIGHTMAP_KEYWORD: &str = "lightmap";
 pub(crate) const LIGHTMAP_DIRECTION_KEYWORD: &str = "lightmapDirection";
 pub(crate) const LIGHTMAP_BICUBIC_KEYWORD: &str = "lightmapBicubic";
+/// 캐릭터 칸이 있는 해 그림자 판을 받는 장면 키워드. (shadow 와 같이, 툰 몸과 같은 글 shadowregion.rs)
+pub(crate) const CHARACTER_SHADOW_KEYWORD: &str = "characterShadow";
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
-const LIT_EXPLICIT_KEYWORD_LIST: [&str; 7] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD];
+const LIT_EXPLICIT_KEYWORD_LIST: [&str; 8] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
 const LIT_MATERIAL_KEYWORD_LIST: [&str; 9] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest"];
 const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
-const LIT_SCENE_KEYWORD_LIST: [&str; 14] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD];
+const LIT_SCENE_KEYWORD_LIST: [&str; 15] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 23] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 24] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -67,6 +71,7 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 23] = [
 	(LIGHTMAP_KEYWORD, "MESH_LIGHTMAP"),
 	(LIGHTMAP_DIRECTION_KEYWORD, "MESH_LIGHTMAP_DIRECTION"),
 	(LIGHTMAP_BICUBIC_KEYWORD, "MESH_LIGHTMAP_BICUBIC"),
+	(CHARACTER_SHADOW_KEYWORD, "TOON_CHARACTER_SHADOW"),
 ];
 
 /// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
@@ -442,6 +447,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let is_scene_keyword_enabled = |name: &str| is_lit && request.scene_keyword_mask.is_some_and(|scene_keyword_mask| scene_keyword_mask != u32::MAX && scene_keyword_mask & shader.read_scene_keyword_bit(name) != 0);
 	let is_reflection = is_scene_keyword_enabled(ENVIRONMENT_REFLECTION_KEYWORD);
 	let is_lightmap = is_scene_keyword_enabled(LIGHTMAP_KEYWORD);
+	let is_character_shadow = is_scene_keyword_enabled(CHARACTER_SHADOW_KEYWORD);
 	let is_harmonics = is_lit && !is_lightmap && request.indirect_mode == IndirectMode::SphericalHarmonics;
 	let probe_features = ProbeFeatures { is_light_probe: is_lit && !is_lightmap && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD), is_lightmap, is_lightmap_directional: is_scene_keyword_enabled(LIGHTMAP_DIRECTION_KEYWORD), is_lightmap_bicubic: is_scene_keyword_enabled(LIGHTMAP_BICUBIC_KEYWORD) };
 	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe || probe_features.is_lightmap);
@@ -470,7 +476,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	if is_lit {
 		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
-		for chunk in [tangent_normal_glsl!(), LIT_UNIFORM_CHUNK, "#ifdef MESH_SHADOW\n", SUN_SHADOW_CHUNK, "#endif\n", AMBIENT_OCCLUSION_CHUNK, lit_model_glsl!(), additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+		for chunk in [tangent_normal_glsl!(), LIT_UNIFORM_CHUNK, "#ifdef MESH_SHADOW\n", if is_character_shadow { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, lit_model_glsl!(), additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
 	}
@@ -479,7 +485,8 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 			fragment_shader.push_str(chunk);
 		}
 	}
-	Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, SOLID_VERTEX_BODY), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
+	let vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(SOLID_VERTEX_BODY, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL) } else { String::from(SOLID_VERTEX_BODY) };
+	Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, vertex_body), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
 }
 
 //==============================================================================

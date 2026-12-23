@@ -40,6 +40,13 @@ pub const DEFAULT_SHADOW_ATLAS_RESOLUTION: i32 = 2048;
 /// 그림자 아틀라스 칸마다 바라는 한 변의 기본값. (원본 ShadowAtlas 의 기본값 인자, 유니티 URP 의 추가 빛 그림자 해상도 단계 High 기본 1024, 빛의 기본 단계가 High)
 pub const DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION: i32 = 1024;
 
+/// 캐릭터 그림자 칸의 처음 해상도와 가장 작은 해상도. (품질 항목 CharacterShadowResolution 을 따르는데 엔진이 없을 때, 높음 단계와 같다, 이보다 작아지면 칸을 두지 않는다)
+const DEFAULT_CHARACTER_SHADOW_RESOLUTION: i32 = 1024;
+const CHARACTER_SHADOW_RESOLUTION_MINIMUM: i32 = 16;
+
+/// 캐릭터 칸을 맞추는 도우미(fit_character_light_matrix)가 덮는 너비에 곱해 앞뒤로 덮는 깊이의 배수. (깊이가 24 비트라 넓혀도 정밀도가 남고, 캐릭터 아래 땅까지 받는다)
+const CHARACTER_SHADOW_DEPTH_SCALE: f64 = 8.0;
+
 /// 그림자 아틀라스가 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기)
 pub const SHADOW_ATLAS_MAXIMUM_LIGHTS: usize = 4;
 
@@ -376,6 +383,21 @@ pub(crate) struct ShadowTarget {
 	pub(crate) grid_size: i32,
 	/// 아틀라스 칸 한 변. (픽셀, 해 그림자 맵은 해상도)
 	pub(crate) tile_size: i32,
+	/// 장면 칸 오른쪽에 붙인 캐릭터 칸 한 변. (픽셀, 0 이면 칸 없음, 아틀라스는 0)
+	pub(crate) character_resolution: i32,
+}
+
+impl ShadowTarget {
+	//==============================================================================
+	/// 두 칸의 텍스처 안 자리. (원본 readShadowRegions, 장면 칸과 캐릭터 칸의 [옮김 x, 옮김 y, 배 x, 배 y], 텍스처 0 ~ 1)
+	//==============================================================================
+	pub(crate) fn read_shadow_regions(&self) -> [[f64; 4]; 2] {
+		let resolution = self.resolution as f64;
+		let character_resolution = self.character_resolution as f64;
+		let width = resolution + character_resolution;
+		let height = resolution.max(character_resolution);
+		[[0.0, 0.0, resolution / width, resolution / height], [resolution / width, 0.0, character_resolution / width, character_resolution / height]]
+	}
 }
 
 //==============================================================================
@@ -461,6 +483,10 @@ pub(crate) struct ShadowCasterRecord {
 //==============================================================================
 pub(crate) struct ShadowCache {
 	pub(crate) resolution: i32,
+	/// 판 안에서 이 칸의 왼쪽 자리. (픽셀, 캐릭터 칸은 장면 칸 한 변)
+	pub(crate) origin_x: i32,
+	/// 판이 칸으로 나뉘었는지. (참이면 이 칸만 비우고 옮기고 그려 옆 칸을 건드리지 않는다, 구운 판은 칸 크기로 따로 짓는다)
+	pub(crate) is_region: bool,
 	pub(crate) update_mode: ShadowUpdateMode,
 	pub(crate) update_interval: u32,
 	pub(crate) is_update_requested: bool,
@@ -482,7 +508,7 @@ impl ShadowCache {
 	/// 생성. (원본 createShadowCache, 기본 OnChange, 처음 그리기는 전부)
 	//==============================================================================
 	fn new(resolution: i32) -> ShadowCache {
-		ShadowCache { resolution, update_mode: ShadowUpdateMode::OnChange, update_interval: 1, is_update_requested: true, frame_count: 0, render_target: ShadowRenderTarget::Live, cache_target: None, light_key: None, caster_record_list: Vec::new(), has_cache: false, is_depth_current: false }
+		ShadowCache { resolution, origin_x: 0, is_region: false, update_mode: ShadowUpdateMode::OnChange, update_interval: 1, is_update_requested: true, frame_count: 0, render_target: ShadowRenderTarget::Live, cache_target: None, light_key: None, caster_record_list: Vec::new(), has_cache: false, is_depth_current: false }
 	}
 
 	//==============================================================================
@@ -516,13 +542,13 @@ impl ShadowCache {
 /// 깊이 판 짓기. (하드웨어 비교 샘플링 sampler2DShadow 의 DEPTH_COMPONENT24 텍스처와 컬러 없는 프레임버퍼, 앞의 텍스처와 프레임버퍼 묶음은 돌린다)
 /// - 깊이 텍스처를 묶은 채로 두면, 그 유닛을 읽는 프로그램이 이 프레임버퍼에 그릴 때 되먹임 고리로 INVALID_OPERATION 이 난다.
 //==============================================================================
-fn create_depth_target(gl: &crate::GlContext, resolution: i32) -> Result<(GlFramebuffer, GlTexture), String> {
+fn create_depth_target(gl: &crate::GlContext, width: i32, height: i32) -> Result<(GlFramebuffer, GlTexture), String> {
 	unsafe {
 		let previous_texture = crate::graphics3d::read_texture_binding(gl);
 		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 		let depth_texture = crate::core::glstatecache::create_texture(gl)?;
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(depth_texture));
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, resolution, resolution, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, width, height, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
@@ -544,15 +570,17 @@ fn create_depth_target(gl: &crate::GlContext, resolution: i32) -> Result<(GlFram
 /// 그림자 깊이 판 묶기. (원본 bindShadowTarget, 캐시의 render_target 대로 판이나 구운 판을 묶고 비우거나, 구운 판을 판에 옮긴다, 뷰포트는 판 전체, 해 그림자 판과 점광 판이 같이 쓴다)
 /// - 가위 시험을 끈다. (2D 자르기 안의 바깥 패스에서 불려도 판 전체를 비우고 옮기고 그린다)
 /// - 깊이 시험과 깊이 쓰기를 켠다.
+/// - 칸을 나눈 판(is_region)은 그 칸만 가위로 잘라 비우고 가위 상자를 앞의 값으로 돌린다.
 /// - 구운 판을 짓지 못하면(GL 오류) 판에 그리고 has_cache 를 끈다. (ToonDrawQueue 가 보고 전부를 판에 그린다)
 //==============================================================================
 fn bind_shadow_target(gl: &crate::GlContext, shadow_cache: &mut ShadowCache, framebuffer: GlFramebuffer) {
 	let render_target = shadow_cache.render_target;
 	let resolution = shadow_cache.resolution;
+	let origin_x = shadow_cache.origin_x;
 	shadow_cache.render_target = ShadowRenderTarget::Live;
 	shadow_cache.is_depth_current = false;
 	if render_target == ShadowRenderTarget::Cache && shadow_cache.cache_target.is_none() {
-		shadow_cache.cache_target = create_depth_target(gl, resolution).ok();
+		shadow_cache.cache_target = create_depth_target(gl, resolution, resolution).ok();
 		if shadow_cache.cache_target.is_none() {
 			shadow_cache.has_cache = false;
 		}
@@ -564,22 +592,34 @@ fn bind_shadow_target(gl: &crate::GlContext, shadow_cache: &mut ShadowCache, fra
 		if let (ShadowRenderTarget::Copy, Some(cache_framebuffer)) = (render_target, cache_framebuffer) {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(cache_framebuffer));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-			gl.blit_framebuffer(0, 0, resolution, resolution, 0, 0, resolution, resolution, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+			gl.blit_framebuffer(0, 0, resolution, resolution, origin_x, 0, origin_x + resolution, resolution, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
 		}
-		let target_framebuffer = match (render_target, cache_framebuffer) {
+		let (target_framebuffer, is_cache_drawn) = match (render_target, cache_framebuffer) {
 			(ShadowRenderTarget::Cache, Some(cache_framebuffer)) => {
-				cache_framebuffer
+				(cache_framebuffer, true)
 			}
 			_ => {
-				framebuffer
+				(framebuffer, false)
 			}
 		};
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target_framebuffer));
-		crate::core::glstatecache::viewport(gl, 0, 0, resolution, resolution);
+		crate::core::glstatecache::viewport(gl, if is_cache_drawn { 0 } else { origin_x }, 0, resolution, resolution);
 		crate::core::glstatecache::enable(gl, glow::DEPTH_TEST);
 		crate::core::glstatecache::depth_mask(gl, true);
 		if render_target != ShadowRenderTarget::Copy || cache_framebuffer.is_none() {
-			gl.clear(glow::DEPTH_BUFFER_BIT);
+			if shadow_cache.is_region && !is_cache_drawn {
+				// 칸 하나만 비운다. (옆 칸의 깊이는 그대로)
+				let mut scissor_box = [0i32; 4];
+				crate::core::glstatecache::get_parameter_i32_slice(gl, glow::SCISSOR_BOX, &mut scissor_box);
+				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
+				crate::core::glstatecache::scissor(gl, origin_x, 0, resolution, resolution);
+				gl.clear(glow::DEPTH_BUFFER_BIT);
+				crate::core::glstatecache::scissor(gl, scissor_box[0], scissor_box[1], scissor_box[2], scissor_box[3]);
+				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
+			}
+			else {
+				gl.clear(glow::DEPTH_BUFFER_BIT);
+			}
 		}
 	}
 }
@@ -700,8 +740,88 @@ fn normalize_direction(direction: [f64; 3]) -> [f64; 3] {
 }
 
 //==============================================================================
+/// 해 그림자 칸의 광원 행렬과 바탕 짓기. (원본 createDirectionalLightMatrix, 초점을 가운데에 둔 직교 투영과 텍셀 맞춤, 장면 칸과 캐릭터 칸이 같은 셈)
+/// - eye_distance 는 광원 눈이 초점에서 빛 반대쪽으로 떨어진 거리, resolution 은 칸 한 변의 텍셀 수다.
+//==============================================================================
+fn create_directional_light_matrix(focus_position: Vector3, light_direction: Vector3, eye_distance: f64, extent: f64, near_distance: f64, far_distance: f64, resolution: i32) -> (Matrix4, LightBasis) {
+	let normalized_direction = light_direction.normalize();
+	let up_direction = read_light_up_direction(normalized_direction);
+	let eye_offset = normalized_direction.multiply_scalar(-eye_distance);
+	let eye_position = focus_position.add(eye_offset);
+	let mut view_matrix = Matrix4::create_look_at(eye_position, focus_position, up_direction);
+
+	// 텍셀 스냅. (광원 공간 이동 성분을 텍셀 크기로 양자화, 떨림 방지)
+	let world_units_per_texel = (extent * 2.0) / resolution as f64;
+	let view_elements = &mut view_matrix.elements;
+	view_elements[12] = (round_half_up(view_elements[12] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
+	view_elements[13] = (round_half_up(view_elements[13] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
+
+	let orthographic_matrix = Matrix4::create_orthographic(-extent, extent, -extent, extent, near_distance, far_distance);
+	let mut light_view_projection_matrix = orthographic_matrix;
+	light_view_projection_matrix.multiply(&view_matrix);
+	(light_view_projection_matrix, create_light_basis(&orthographic_matrix, &view_matrix, Some((eye_position, world_units_per_texel)), [focus_position.x, focus_position.y, focus_position.z]))
+}
+
+//==============================================================================
+/// 캐릭터 그림자 칸이 덮을 구. (ShadowMap::fit_character_light_matrix 의 목록 하나, 캐릭터 하나의 가운데와 반지름)
+///
+/// # 예제
+/// ```rust
+/// use vanilla::CharacterShadowBounds;
+///
+/// let bounds = CharacterShadowBounds { center: [0.0, 0.9, 0.0], radius: 1.0 };
+/// assert_eq!(bounds.radius, 1.0);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterShadowBounds {
+	/// 가운데. ([x, y, z], 월드)
+	pub center: [f64; 3],
+	/// 반지름. (월드 단위)
+	pub radius: f64,
+}
+
+//==============================================================================
+/// 구 여럿을 덮는 구 하나. (원본 readEnclosingSphere, 모두를 덮는 상자의 가운데에서 가장 먼 구의 끝까지, 구가 둘 이상이면 반지름을 두 배마다 여덟 걸음으로 올려 캐릭터가 움직여도 텍셀 크기가 떨리지 않게)
+//==============================================================================
+fn read_enclosing_sphere(bounds_list: &[CharacterShadowBounds]) -> CharacterShadowBounds {
+	let mut minimum = [f64::INFINITY; 3];
+	let mut maximum = [f64::NEG_INFINITY; 3];
+	for bounds in bounds_list {
+		for axis in 0..3 {
+			minimum[axis] = minimum[axis].min(bounds.center[axis] - bounds.radius);
+			maximum[axis] = maximum[axis].max(bounds.center[axis] + bounds.radius);
+		}
+	}
+	let center = [(minimum[0] + maximum[0]) * 0.5, (minimum[1] + maximum[1]) * 0.5, (minimum[2] + maximum[2]) * 0.5];
+	let mut radius = 0.0f64;
+	for bounds in bounds_list {
+		let offset_x = bounds.center[0] - center[0];
+		let offset_y = bounds.center[1] - center[1];
+		let offset_z = bounds.center[2] - center[2];
+		radius = radius.max((offset_x * offset_x + offset_y * offset_y + offset_z * offset_z).sqrt() + bounds.radius);
+	}
+	radius = radius.max(0.001);
+	if bounds_list.len() > 1 {
+		let mut octave = 0.001;
+		while octave * 2.0 <= radius {
+			octave *= 2.0;
+		}
+		let step = octave / 8.0;
+		radius = (radius / step).ceil() * step;
+	}
+	CharacterShadowBounds { center, radius }
+}
+
+//==============================================================================
 /// 섀도우 맵.
 /// - 깊이 텍스처는 정사각형 DEPTH_COMPONENT24 이고 비교 모드(LEQUAL)라 셰이더에서 sampler2DShadow 로 읽는다.
+/// - 캐릭터 그림자 칸(set_character_shadow_enabled, 처음 꺼짐): 캐릭터만 담는 촘촘한 칸을 장면 칸 오른쪽에 붙인다. 장면 전체를 덮는 칸은 텍셀 하나가 커서 캐릭터의 그림자가 계단지는데, 캐릭터 둘레만 덮는 칸은 같은 해상도로 훨씬 촘촘하다.
+///   언리얼 프리미티브의 cast_inset_shadow (<https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/PrimitiveComponent>, 물체마다의 그림자로 해상도를 올린다) 와 같은 자리의 기능이다. 깊이 텍스처 하나에 같이 두어 받는 셰이더의 샘플러가 늘지 않는다.
+///   칸마다 빛 행렬(update_light_matrix, update_character_light_matrix 나 fit_character_light_matrix)과 드리우개, 구운 판이 따로라 한 칸이 바뀌어도 다른 칸은 다시 그리지 않는다. (갱신 방식은 같이 쓴다)
+///   드리우기는 그리기 꼴 casts_character_shadow, 받기는 receives_character_shadow 다. (DrawQueue3D::draw_shadows 가 두 칸을 그린다, 줄 없이는 ToonRenderer::begin_character_shadow_pass)
+///   칸 크기는 품질 항목 CharacterShadowResolution 을 따른다. (낮음과 보통은 0 이라 칸이 없다, set_character_resolution 으로 정하면 그 값)
+///   칸을 켠 판은 ToonRenderer 로 그리는 툰과 LitMaterial 이 받는다. 깊이 텍스처를 직접 넘겨받는 SkinnedModelRenderer 는 텍스처 전체를 한 칸으로 읽으므로 칸을 켜지 않은 판을 넘긴다.
 ///
 /// # 예제
 /// 한 프레임의 그림자 깊이 패스를 그리고 본 패스 렌더러에 섀도우 맵 넘기기
@@ -745,6 +865,20 @@ pub struct ShadowMap {
 	is_resolution_quality_following: Cell<bool>,
 	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
 	applied_quality_change_serial: Cell<Option<u64>>,
+	/// 캐릭터 칸을 쓸지. (처음 거짓)
+	is_character_shadow_enabled: Cell<bool>,
+	/// 바라는 캐릭터 칸 한 변. (0 이면 칸 없음)
+	character_requested_resolution: Cell<i32>,
+	/// 캐릭터 칸이 품질 항목 CharacterShadowResolution 을 따르는지. (처음 참, set_character_resolution 을 부르면 끈다)
+	is_character_resolution_quality_following: Cell<bool>,
+	/// 캐릭터 칸에 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
+	applied_character_quality_change_serial: Cell<Option<u64>>,
+	/// 캐릭터 칸의 갱신 방식과 구운 판.
+	character_shadow_cache: RefCell<ShadowCache>,
+	/// 캐릭터 칸의 빛 행렬.
+	character_light_view_projection_matrix: Matrix4,
+	/// f64 로 든 캐릭터 칸 빛 행렬의 바탕.
+	character_light_basis: LightBasis,
 }
 
 impl ShadowMap {
@@ -760,9 +894,10 @@ impl ShadowMap {
 	/// 새 섀도우 맵. 텍스처나 프레임버퍼를 못 만들면 Err(GL 의 오류 글).
 	//==============================================================================
 	pub fn new(gl: &crate::GlContext, resolution: i32) -> Result<ShadowMap, String> {
-		let (framebuffer, depth_texture) = create_depth_target(gl, resolution)?;
+		let (framebuffer, depth_texture) = create_depth_target(gl, resolution, resolution)?;
 		let identity_matrix = Matrix4::create_identity();
-		Ok(ShadowMap { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution })), light_view_projection_matrix: identity_matrix, light_basis: create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]), depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)), light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, is_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
+		let light_basis = create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]);
+		Ok(ShadowMap { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), light_view_projection_matrix: identity_matrix, light_basis, depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)), light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, is_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None), is_character_shadow_enabled: Cell::new(false), character_requested_resolution: Cell::new(DEFAULT_CHARACTER_SHADOW_RESOLUTION), is_character_resolution_quality_following: Cell::new(true), applied_character_quality_change_serial: Cell::new(None), character_shadow_cache: RefCell::new(ShadowCache::new(0)), character_light_view_projection_matrix: identity_matrix, character_light_basis: light_basis })
 	}
 
 	//==============================================================================
@@ -830,9 +965,6 @@ impl ShadowMap {
 	/// ```
 	//==============================================================================
 	pub fn update_light_matrix(&mut self, focus_position: Vector3, light_direction: Vector3, extent: f64, near_distance: f64, far_distance: f64) {
-		let normalized_direction = light_direction.normalize();
-		let up_direction = read_light_up_direction(normalized_direction);
-
 		// 초점 끊어 옮기기. (focus_step > 0 일 때만, 초점을 월드 칸의 배수로 옮겨 칸 안에서는 행렬을 그대로 둔다. 어긋남은 축마다 칸의 절반이라 빛 공간으로는 칸의 0.87 배 안, 덮는 너비와 깊이에 칸만큼 여유)
 		// 광원 눈의 거리는 넓히기 전의 가깝고 먼 거리로 셈한다. (원본과 같은 차례, 눈은 끊은 초점에서 늘 받은 거리만큼, 깊이 판은 넓힌 만큼 앞뒤로)
 		let eye_distance = (near_distance + far_distance) * 0.5;
@@ -851,21 +983,118 @@ impl ShadowMap {
 			far_distance += focus_step;
 			near_distance = (near_distance - focus_step).max(near_distance * 0.1);
 		}
-		let eye_offset = normalized_direction.multiply_scalar(-eye_distance);
-		let eye_position = focus_position.add(eye_offset);
-		let mut view_matrix = Matrix4::create_look_at(eye_position, focus_position, up_direction);
+		(self.light_view_projection_matrix, self.light_basis) = create_directional_light_matrix(focus_position, light_direction, eye_distance, extent, near_distance, far_distance, self.target.get().resolution);
+	}
 
-		// 텍셀 스냅. (광원 공간 이동 성분을 텍셀 크기로 양자화, 떨림 방지)
-		let world_units_per_texel = (extent * 2.0) / self.target.get().resolution as f64;
-		let view_elements = &mut view_matrix.elements;
-		view_elements[12] = (round_half_up(view_elements[12] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
-		view_elements[13] = (round_half_up(view_elements[13] as f64 / world_units_per_texel) * world_units_per_texel) as f32;
+	//==============================================================================
+	/// 캐릭터 칸의 광원 행렬 갱신. (update_light_matrix 와 같은 셈을 캐릭터 칸의 텍셀 크기로, 초점 끊어 옮기기 set_focus_step 은 걸지 않는다)
+	/// - 빛 방향은 장면 칸과 달라도 된다. (얼굴에 그림자가 예쁘게 지게 카메라를 따라 돌린 빛으로 드리우는 연출)
+	/// - 캐릭터 둘레에 저절로 맞추려면 fit_character_light_matrix 를 쓴다.
+	///
+	/// # 인자
+	/// - `focus_position`: 덮을 가운데. (월드, 캐릭터의 가운데)
+	/// - `light_direction`: 빛이 나아가는 방향. (월드)
+	/// - `extent`: 초점에서 가로와 세로로 덮는 절반 범위. (작을수록 텍셀이 촘촘하다)
+	/// - `near_distance`: 광원 직교 투영의 가까운 거리. (월드 단위)
+	/// - `far_distance`: 광원 직교 투영의 먼 거리. (월드 단위, 광원 눈은 초점에서 빛 반대쪽으로 (near_distance + far_distance) / 2 만큼 떨어진다)
+	///
+	/// # 예제
+	/// 장면은 40 미터, 캐릭터는 1.2 미터 둘레를 덮기
+	/// ```rust,no_run
+	/// use vanilla::{ShadowMap, Vector3};
+	///
+	/// fn aim_sun(gl: &vanilla::GlContext) -> Result<ShadowMap, String> {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 2048)?;
+	/// 	shadow_map.set_character_shadow_enabled(gl, true);
+	/// 	shadow_map.set_character_resolution(gl, 1024);
+	/// 	let sun_direction = Vector3::create(-0.4, -1.0, -0.3);
+	/// 	shadow_map.update_light_matrix(Vector3::zero(), sun_direction, 40.0, 0.5, 200.0);
+	/// 	shadow_map.update_character_light_matrix(Vector3::create(2.0, 0.9, 1.0), sun_direction, 1.2, 0.1, 20.0);
+	/// 	println!("{:?}", shadow_map.get_character_focus_position());
+	/// 	Ok(shadow_map)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_character_light_matrix(&mut self, focus_position: Vector3, light_direction: Vector3, extent: f64, near_distance: f64, far_distance: f64) {
+		let character_resolution = self.target.get().character_resolution;
+		let resolution = if character_resolution > 0 { character_resolution } else { DEFAULT_CHARACTER_SHADOW_RESOLUTION };
+		(self.character_light_view_projection_matrix, self.character_light_basis) = create_directional_light_matrix(focus_position, light_direction, (near_distance + far_distance) * 0.5, extent, near_distance, far_distance, resolution);
+	}
 
-		let orthographic_matrix = Matrix4::create_orthographic(-extent, extent, -extent, extent, near_distance, far_distance);
-		let mut light_view_projection_matrix = orthographic_matrix;
-		light_view_projection_matrix.multiply(&view_matrix);
-		self.light_view_projection_matrix = light_view_projection_matrix;
-		self.light_basis = create_light_basis(&orthographic_matrix, &view_matrix, Some((eye_position, world_units_per_texel)), [focus_position.x, focus_position.y, focus_position.z]);
+	//==============================================================================
+	/// 캐릭터 칸을 캐릭터 둘레에 맞추기. (주어진 구들을 모두 덮는 둘레와 앞뒤 깊이로 update_character_light_matrix 를 부른다, 프레임마다 캐릭터 자리로 부른다)
+	/// - 구 하나는 캐릭터 하나의 가운데와 반지름이다. (키 1.8 이면 허리 자리와 1 쯤) 칸에 드리울 것(casts_character_shadow)을 모두 덮게 준다. 밖으로 나간 몫은 그림자가 잘린다.
+	/// - 여럿을 주면 모두를 덮는다. 멀리 떨어질수록 텍셀이 커지니 주인공처럼 크게 보이는 것만 준다.
+	/// - 깊이는 덮는 너비의 8 배씩 앞뒤로 둔다. 그보다 멀리 떨어진 받는 면(아주 높이 뛴 캐릭터 아래의 땅)은 이 칸의 그림자를 받지 않는다.
+	/// - 렌더러는 set_shadow 를 부른 때의 행렬로 받는다. 칸을 옮긴 프레임은 ToonRenderer::set_shadow 를 다시 부른다. (update_light_matrix 와 같다)
+	///
+	/// # 인자
+	/// - `bounds_list`: 덮을 구 목록. (비었으면 아무것도 하지 않는다)
+	/// - `light_direction`: 빛이 나아가는 방향. (월드)
+	/// - `margin`: 반지름에 더할 여유의 비율. (0 이상, 원본 기본값 인자는 0.1)
+	///
+	/// # 예제
+	/// 주인공과 상대를 같이 덮기
+	/// ```rust,no_run
+	/// use vanilla::{CharacterShadowBounds, ShadowMap, Vector3};
+	///
+	/// fn follow_characters(shadow_map: &mut ShadowMap) {
+	/// 	let hero = CharacterShadowBounds { center: [0.0, 0.9, 0.0], radius: 1.0 };
+	/// 	let rival = CharacterShadowBounds { center: [1.5, 0.9, 0.4], radius: 1.0 };
+	/// 	shadow_map.fit_character_light_matrix(&[hero, rival], Vector3::create(-0.4, -1.0, -0.3), 0.1);
+	/// 	let clip_point = shadow_map.get_character_light_view_projection_matrix().transform_point(0.0, 0.9, 0.0);
+	/// 	assert!(clip_point.x.abs() < 1.0 && clip_point.y.abs() < 1.0);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn fit_character_light_matrix(&mut self, bounds_list: &[CharacterShadowBounds], light_direction: Vector3, margin: f64) {
+		if bounds_list.is_empty() {
+			return;
+		}
+		let sphere = read_enclosing_sphere(bounds_list);
+		let extent = sphere.radius * (1.0 + margin.max(0.0));
+		let near_distance = extent * 0.1;
+		self.update_character_light_matrix(Vector3::create(sphere.center[0], sphere.center[1], sphere.center[2]), light_direction, extent, near_distance, near_distance + extent * 2.0 * CHARACTER_SHADOW_DEPTH_SCALE);
+	}
+
+	//==============================================================================
+	/// 캐릭터 칸의 광원 뷰 투영 행렬 반환.
+	///
+	/// # 돌려줌
+	/// 캐릭터 칸의 광원 뷰 투영 행렬. (update_character_light_matrix 전에는 단위 행렬, 칸 안을 -1 ~ 1 로 잰다)
+	//==============================================================================
+	pub fn get_character_light_view_projection_matrix(&self) -> &Matrix4 {
+		&self.character_light_view_projection_matrix
+	}
+
+	//==============================================================================
+	/// 캐릭터 칸의 카메라 상대 광원 뷰 투영 행렬 반환. (get_relative_light_view_projection_matrix 와 같은 꼴)
+	///
+	/// # 인자
+	/// - `render_origin`: 원점으로 삼을 월드 자리. ([x, y, z], f64)
+	///
+	/// # 돌려줌
+	/// 카메라 상대 행렬. (새 행렬)
+	//==============================================================================
+	pub fn get_relative_character_light_view_projection_matrix(&self, render_origin: [f64; 3]) -> Matrix4 {
+		create_relative_light_view_projection_matrix(&self.character_light_basis, render_origin)
+	}
+
+	//==============================================================================
+	/// 캐릭터 칸의 초점 자리 반환. (마지막 update_character_light_matrix 의 초점, f64)
+	///
+	/// # 돌려줌
+	/// [x, y, z].
+	//==============================================================================
+	pub fn get_character_focus_position(&self) -> [f64; 3] {
+		self.character_light_basis.focus_position
+	}
+
+	//==============================================================================
+	/// f64 로 든 캐릭터 칸 광원 행렬의 바탕 반환. (ToonRenderer::set_shadow 가 그때의 것을 쥔다)
+	//==============================================================================
+	pub(crate) fn get_character_light_basis(&self) -> &LightBasis {
+		&self.character_light_basis
 	}
 
 	//==============================================================================
@@ -929,6 +1158,126 @@ impl ShadowMap {
 	}
 
 	//==============================================================================
+	/// 캐릭터 칸의 깊이 패스 시작. (begin_render 와 같은 일을 캐릭터 칸에만, 장면 칸의 깊이는 그대로, 칸이 없으면 아무것도 하지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 시작했으면 true. (캐릭터 칸이 없으면 false)
+	//==============================================================================
+	pub fn begin_character_render(&self, gl: &crate::GlContext) -> bool {
+		self.follow_quality_settings(gl);
+		if self.target.get().character_resolution <= 0 {
+			return false;
+		}
+		bind_shadow_target(gl, &mut self.character_shadow_cache.borrow_mut(), self.target.get().framebuffer);
+		true
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸 켜고 끄기. (처음 꺼짐, 켜면 판을 다시 지어 장면 칸 오른쪽에 캐릭터 칸을 붙인다)
+	/// - 칸 한 변은 품질 항목 CharacterShadowResolution 을 따른다. (낮음과 보통은 0 이라 켜도 칸이 없다, 높음 1024, 최고 2048, 엔진이 없으면 1024)
+	///   단계와 상관없이 쓰려면 set_character_resolution 으로 정한다. 칸이 없는 동안 receives_character_shadow 는 장면 칸만 받는다.
+	/// - 켜고 끄면 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 새 텍스처로 바꿔 든다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `is_enabled`: 켤지.
+	///
+	/// # 예제
+	/// 캐릭터만 촘촘한 칸에 드리우고 받기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, CharacterShadowBounds, DrawQueue3D, GlContext, Matrix4, ShadowMap, ToonDrawOptions, ToonMesh, ToonRenderer, Vector3};
+	///
+	/// fn draw_scene(gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D, ground: &ToonMesh, character: &ToonMesh) -> Result<(), String> {
+	/// 	let sun_direction = Vector3::create(-0.4, -1.0, -0.3);
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024)?;
+	/// 	shadow_map.set_character_shadow_enabled(gl, true);
+	/// 	shadow_map.set_character_resolution(gl, 1024);
+	/// 	shadow_map.update_light_matrix(Vector3::zero(), sun_direction, 14.0, 0.5, 60.0);
+	/// 	shadow_map.fit_character_light_matrix(&[CharacterShadowBounds { center: [0.0, 0.8, 0.0], radius: 0.5 }], sun_direction, 0.1);
+	/// 	renderer.set_shadow(Some(&shadow_map), 0.8);
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.add_mesh(ground, &Matrix4::create_identity(), ToonDrawOptions { receives_character_shadow: true, ..ToonDrawOptions::default() });
+	/// 	queue.add_mesh(character, &Matrix4::create_identity(), ToonDrawOptions { casts_shadow: false, casts_character_shadow: true, receives_character_shadow: true, ..ToonDrawOptions::default() });
+	/// 	queue.draw_shadows(gl, renderer, &shadow_map);
+	/// 	queue.draw(gl, renderer, camera);
+	/// 	println!("{} {}", shadow_map.is_character_shadow_enabled(), shadow_map.get_character_resolution());
+	/// 	shadow_map.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_character_shadow_enabled(&mut self, gl: &crate::GlContext, is_enabled: bool) {
+		self.is_character_shadow_enabled.set(is_enabled);
+		self.applied_character_quality_change_serial.set(None);
+		self.follow_quality_settings(gl);
+		self.apply_resolution(gl, self.target.get().resolution);
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸을 켰는지 반환. (칸 크기가 0 이면 켜도 칸이 없다, get_character_resolution)
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_character_shadow_enabled(&self) -> bool {
+		self.is_character_shadow_enabled.get()
+	}
+
+	//==============================================================================
+	/// 캐릭터 칸 해상도 정하기. (부르면 품질 항목 CharacterShadowResolution 을 따르지 않고 이 값을 쓴다, 다시 따르게 하려면 set_quality_following)
+	/// - 16 보다 작으면 칸을 두지 않는다. 장면 칸과 나란히 두므로 두 칸의 합이 기기의 텍스처 한도를 넘으면 한도까지 줄인다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `resolution`: 캐릭터 칸 한 변의 크기. (픽셀, 0 이면 칸 없음)
+	///
+	/// # 예제
+	/// 품질 단계와 상관없이 캐릭터 칸 512
+	/// ```rust,no_run
+	/// use vanilla::ShadowMap;
+	///
+	/// fn create_shadow_map(gl: &vanilla::GlContext) -> Result<ShadowMap, String> {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024)?;
+	/// 	shadow_map.set_character_shadow_enabled(gl, true);
+	/// 	shadow_map.set_character_resolution(gl, 512);
+	/// 	println!("{} {}", shadow_map.get_resolution(), shadow_map.get_character_resolution());
+	/// 	Ok(shadow_map)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_character_resolution(&mut self, gl: &crate::GlContext, resolution: i32) {
+		self.is_character_resolution_quality_following.set(false);
+		self.character_requested_resolution.set(resolution.max(0));
+		self.apply_resolution(gl, self.target.get().resolution);
+	}
+
+	//==============================================================================
+	/// 지금 판에 있는 캐릭터 칸의 해상도 반환.
+	///
+	/// # 돌려줌
+	/// 캐릭터 칸 한 변의 크기. (픽셀, 칸이 없으면 0)
+	//==============================================================================
+	pub fn get_character_resolution(&self) -> i32 {
+		self.target.get().character_resolution
+	}
+
+	//==============================================================================
+	/// 켜기와 바라는 크기, 기기 한도로 정한 캐릭터 칸 한 변. (원본 readCharacterRegionResolution, 0 이면 칸 없음)
+	//==============================================================================
+	fn read_character_region_resolution(&self, gl: &crate::GlContext, resolution: i32) -> i32 {
+		let requested_resolution = self.character_requested_resolution.get();
+		if !self.is_character_shadow_enabled.get() || requested_resolution < CHARACTER_SHADOW_RESOLUTION_MINIMUM {
+			return 0;
+		}
+		let maximum_texture_size = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_TEXTURE_SIZE) };
+		let limited_resolution = requested_resolution.min(maximum_texture_size - resolution);
+		if limited_resolution >= CHARACTER_SHADOW_RESOLUTION_MINIMUM { limited_resolution } else { 0 }
+	}
+
+	//==============================================================================
 	/// 해상도 바꾸기. (깊이 판과 구운 판을 지운 뒤 새 크기로 다시 짓고, 다음 그리기에서 전부 다시 그린다, 갱신 방식은 그대로, 원본 setResolution)
 	/// - 부르면 품질 항목 ShadowResolution 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	/// - 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 set_shadow 로 받은 맵의 새 텍스처로 바꿔 든다. 텍스처를 직접 넘긴 곳(SkinnedModelRenderer::set_shadow_map)은 다시 넘긴다.
@@ -961,10 +1310,12 @@ impl ShadowMap {
 	fn apply_resolution(&self, gl: &crate::GlContext, resolution: i32) {
 		let next_resolution = resolution.max(1);
 		let target = self.target.get();
-		if next_resolution == target.resolution {
+		let next_character_resolution = self.read_character_region_resolution(gl, next_resolution);
+		if next_resolution == target.resolution && next_character_resolution == target.character_resolution {
 			return;
 		}
-		let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution) {
+		// 칸을 나눈 판은 장면 칸 오른쪽에 캐릭터 칸을 붙인다. (칸이 하나면 전과 같은 정사각형)
+		let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution + next_character_resolution, next_resolution.max(next_character_resolution)) {
 			Ok(depth_target) => {
 				depth_target
 			}
@@ -977,20 +1328,24 @@ impl ShadowMap {
 			crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
 			crate::core::glstatecache::delete_texture(gl, target.depth_texture);
 		}
-		let mut shadow_cache = self.shadow_cache.borrow_mut();
-		shadow_cache.delete(gl);
-		shadow_cache.resolution = next_resolution;
-		shadow_cache.is_update_requested = true;
-		self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: 1, tile_size: next_resolution });
+		for (shadow_cache, region_resolution, origin_x) in [(&self.shadow_cache, next_resolution, 0), (&self.character_shadow_cache, next_character_resolution, next_resolution)] {
+			let mut shadow_cache = shadow_cache.borrow_mut();
+			shadow_cache.delete(gl);
+			shadow_cache.resolution = region_resolution;
+			shadow_cache.origin_x = origin_x;
+			shadow_cache.is_region = next_character_resolution > 0;
+			shadow_cache.is_update_requested = true;
+		}
+		self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: 1, tile_size: next_resolution, character_resolution: next_character_resolution });
 	}
 
 	//==============================================================================
 	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 빛의 'Use settings from Render Pipeline Asset' 꼴)
-	/// - 해 그림자 맵이 따르는 항목은 ShadowResolution 하나다. 다른 항목은 무시한다.
+	/// - 해 그림자 맵이 따르는 항목은 ShadowResolution 과 CharacterShadowResolution(캐릭터 칸) 둘이다. 다른 항목은 무시한다.
 	/// - true 면 다음 begin_render 에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
 	///
 	/// # 인자
-	/// - `item`: 품질 항목. (QualityItem::ShadowResolution)
+	/// - `item`: 품질 항목. (QualityItem::ShadowResolution, CharacterShadowResolution)
 	/// - `is_following`: 따를지.
 	///
 	/// # 예제
@@ -1007,6 +1362,11 @@ impl ShadowMap {
 	/// ```
 	//==============================================================================
 	pub fn set_quality_following(&mut self, item: QualityItem, is_following: bool) {
+		if item == QualityItem::CharacterShadowResolution {
+			self.is_character_resolution_quality_following.set(is_following);
+			self.applied_character_quality_change_serial.set(None);
+			return;
+		}
 		if item != QualityItem::ShadowResolution {
 			return;
 		}
@@ -1026,24 +1386,33 @@ impl ShadowMap {
 	/// 따르면 true. (해 그림자 맵이 따르지 않는 항목이면 false)
 	//==============================================================================
 	pub fn is_quality_following(&self, item: QualityItem) -> bool {
-		item == QualityItem::ShadowResolution && self.is_resolution_quality_following.get()
+		(item == QualityItem::ShadowResolution && self.is_resolution_quality_following.get()) || (item == QualityItem::CharacterShadowResolution && self.is_character_resolution_quality_following.get())
 	}
 
 	//==============================================================================
 	/// 품질 설정 따르기. (원본 followQualitySettings, 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, ToonDrawQueue::draw_shadows 와 begin_render 가 부른다)
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&self, gl: &crate::GlContext) {
-		if !self.is_resolution_quality_following.get() {
+		let is_character_following = self.is_character_shadow_enabled.get() && self.is_character_resolution_quality_following.get();
+		if !self.is_resolution_quality_following.get() && !is_character_following {
 			return;
 		}
 		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
 			return;
 		};
-		if self.applied_quality_change_serial.get() == Some(change_serial) {
+		let is_resolution_due = self.is_resolution_quality_following.get() && self.applied_quality_change_serial.get() != Some(change_serial);
+		let is_character_due = is_character_following && self.applied_character_quality_change_serial.get() != Some(change_serial);
+		if !is_resolution_due && !is_character_due {
 			return;
 		}
-		self.applied_quality_change_serial.set(Some(change_serial));
-		self.apply_resolution(gl, read_limited_shadow_resolution(gl, quality_values.shadow_resolution));
+		if is_character_due {
+			self.applied_character_quality_change_serial.set(Some(change_serial));
+			self.character_requested_resolution.set(quality_values.character_shadow_resolution.max(0));
+		}
+		if is_resolution_due {
+			self.applied_quality_change_serial.set(Some(change_serial));
+		}
+		self.apply_resolution(gl, if is_resolution_due { read_limited_shadow_resolution(gl, quality_values.shadow_resolution) } else { self.target.get().resolution });
 	}
 
 	//==============================================================================
@@ -1109,6 +1478,7 @@ impl ShadowMap {
 	//==============================================================================
 	pub fn set_update_mode(&mut self, update_mode: ShadowUpdateMode, update_interval: u32) {
 		self.shadow_cache.get_mut().set_update_mode(update_mode, update_interval);
+		self.character_shadow_cache.get_mut().set_update_mode(update_mode, update_interval);
 	}
 
 	//==============================================================================
@@ -1136,6 +1506,7 @@ impl ShadowMap {
 	//==============================================================================
 	pub fn request_update(&mut self) {
 		self.shadow_cache.get_mut().is_update_requested = true;
+		self.character_shadow_cache.get_mut().is_update_requested = true;
 	}
 
 	//==============================================================================
@@ -1143,6 +1514,13 @@ impl ShadowMap {
 	//==============================================================================
 	pub(crate) fn get_shadow_cache(&self) -> &RefCell<ShadowCache> {
 		&self.shadow_cache
+	}
+
+	//==============================================================================
+	/// 캐릭터 칸의 그림자 깊이 캐시 반환. (DrawQueue3D 가 쓴다, 장면 칸과 따로라 한 칸이 바뀌어도 다른 칸을 다시 그리지 않는다)
+	//==============================================================================
+	pub(crate) fn get_character_shadow_cache(&self) -> &RefCell<ShadowCache> {
+		&self.character_shadow_cache
 	}
 
 	//==============================================================================
@@ -1285,6 +1663,7 @@ impl ShadowMap {
 			crate::core::glstatecache::delete_texture(gl, self.target.get().depth_texture);
 		}
 		self.shadow_cache.borrow_mut().delete(gl);
+		self.character_shadow_cache.borrow_mut().delete(gl);
 	}
 }
 
@@ -1458,8 +1837,8 @@ impl ShadowAtlas {
 	/// 새 그림자 아틀라스. 텍스처나 프레임버퍼를 못 만들면 Err(GL 의 오류 글).
 	//==============================================================================
 	pub fn new(gl: &crate::GlContext, resolution: i32, tile_resolution: i32) -> Result<ShadowAtlas, String> {
-		let (framebuffer, depth_texture) = create_depth_target(gl, resolution)?;
-		Ok(ShadowAtlas { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution })), tile_resolution: Cell::new(tile_resolution.min(resolution).max(1)), light_list: Vec::new(), tile_list: RefCell::new(Vec::new()), shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), is_tile_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
+		let (framebuffer, depth_texture) = create_depth_target(gl, resolution, resolution)?;
+		Ok(ShadowAtlas { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), tile_resolution: Cell::new(tile_resolution.min(resolution).max(1)), light_list: Vec::new(), tile_list: RefCell::new(Vec::new()), shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), is_tile_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
 	}
 
 	//==============================================================================
@@ -1620,7 +1999,7 @@ impl ShadowAtlas {
 			return;
 		}
 		if next_resolution != target.resolution {
-			let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution) {
+			let (framebuffer, depth_texture) = match create_depth_target(gl, next_resolution, next_resolution) {
 				Ok(depth_target) => {
 					depth_target
 				}
@@ -1636,7 +2015,7 @@ impl ShadowAtlas {
 			let mut shadow_cache = self.shadow_cache.borrow_mut();
 			shadow_cache.delete(gl);
 			shadow_cache.resolution = next_resolution;
-			self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: target.grid_size, tile_size: target.tile_size });
+			self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: target.grid_size, tile_size: target.tile_size, character_resolution: 0 });
 		}
 		self.tile_resolution.set(next_tile_resolution);
 		self.shadow_cache.borrow_mut().is_update_requested = true;

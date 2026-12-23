@@ -314,6 +314,9 @@ pub(crate) struct ReceivedShadowMap {
 	pub(crate) depth_bias: f64,
 	pub(crate) normal_bias: f64,
 	pub(crate) light_angular_radius: f64,
+	/// 캐릭터 칸의 빛 행렬과 그 바탕. (칸이 있는지는 target 의 character_resolution)
+	pub(crate) character_light_view_projection_matrix: Matrix4,
+	pub(crate) character_light_basis: LightBasis,
 }
 
 //==============================================================================
@@ -1401,7 +1404,7 @@ impl LightEnvironment {
 	/// ```
 	//==============================================================================
 	pub fn set_shadow_map(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
-		self.shadow_map = shadow_map.map(|shadow_map| ReceivedShadowMap { target: shadow_map.get_shared_target(), depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(), light_basis: *shadow_map.get_light_basis(), resolution: shadow_map.get_resolution(), depth_bias: shadow_map.get_depth_bias(), normal_bias: shadow_map.get_normal_bias(), light_angular_radius: shadow_map.get_light_angular_radius() });
+		self.shadow_map = shadow_map.map(|shadow_map| ReceivedShadowMap { target: shadow_map.get_shared_target(), depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(), light_basis: *shadow_map.get_light_basis(), resolution: shadow_map.get_resolution(), depth_bias: shadow_map.get_depth_bias(), normal_bias: shadow_map.get_normal_bias(), light_angular_radius: shadow_map.get_light_angular_radius(), character_light_view_projection_matrix: *shadow_map.get_character_light_view_projection_matrix(), character_light_basis: *shadow_map.get_character_light_basis() });
 		self.shadow_strength = strength;
 		self.shadow_version += 1;
 	}

@@ -973,22 +973,67 @@ impl Renderer3D {
 	/// - `shadow_map`: ShadowMap. (깊이를 그릴 곳, update_light_matrix 로 빛 행렬을 정해 둔다)
 	//==============================================================================
 	pub fn begin_shadow_pass(&mut self, gl: &crate::GlContext, shadow_map: &ShadowMap) {
+		self.begin_sun_shadow_pass(gl, shadow_map, false);
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸의 깊이 패스 시작. (begin_shadow_pass 와 같은 일을 캐릭터 칸에만, 장면 칸의 깊이는 그대로, 끝은 end_shadow_pass)
+	/// - 이 패스에서 draw_mesh 로 그린 것만 캐릭터 칸에 드리운다. 그리기 줄은 DrawQueue3D::draw_shadows 가 casts_character_shadow 를 켠 것으로 이 패스를 부른다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shadow_map`: ShadowMap. (set_character_shadow_enabled 로 칸을 켜고 update_character_light_matrix 나 fit_character_light_matrix 로 빛 행렬을 정해 둔다)
+	///
+	/// # 돌려줌
+	/// 시작했으면 true. (캐릭터 칸이 없으면 아무것도 하지 않고 false, 그때는 end_shadow_pass 를 부르지 않는다)
+	///
+	/// # 예제
+	/// 줄 없이 캐릭터 칸에 드리우기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Matrix4, ShadowMap, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn cast_character(gl: &GlContext, renderer: &mut ToonRenderer, shadow_map: &ShadowMap, character: &ToonMesh) {
+	/// 	if renderer.begin_character_shadow_pass(gl, shadow_map) {
+	/// 		renderer.draw_mesh(gl, character, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		renderer.end_shadow_pass(gl);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn begin_character_shadow_pass(&mut self, gl: &crate::GlContext, shadow_map: &ShadowMap) -> bool {
+		shadow_map.follow_quality_settings(gl);
+		if shadow_map.get_character_resolution() <= 0 {
+			return false;
+		}
+		self.begin_sun_shadow_pass(gl, shadow_map, true);
+		true
+	}
+
+	//==============================================================================
+	/// 해 그림자 판의 칸 하나의 깊이 패스 시작. (원본 beginSunShadowPass, begin_shadow_pass 와 begin_character_shadow_pass 가 같이 쓴다)
+	//==============================================================================
+	fn begin_sun_shadow_pass(&mut self, gl: &crate::GlContext, shadow_map: &ShadowMap, is_character: bool) {
 		self.forget_all_uniform_values();
 		self.save_state(gl);
 		if self.is_camera_relative_rendering {
-			let focus_position = shadow_map.get_focus_position();
-			self.view_projection_matrix = shadow_map.get_relative_light_view_projection_matrix(focus_position);
+			let focus_position = if is_character { shadow_map.get_character_focus_position() } else { shadow_map.get_focus_position() };
+			self.view_projection_matrix = if is_character { shadow_map.get_relative_character_light_view_projection_matrix(focus_position) } else { shadow_map.get_relative_light_view_projection_matrix(focus_position) };
 			self.apply_render_origin(Some(focus_position));
 		}
 		else {
-			self.view_projection_matrix = *shadow_map.get_light_view_projection_matrix();
+			self.view_projection_matrix = if is_character { *shadow_map.get_character_light_view_projection_matrix() } else { *shadow_map.get_light_view_projection_matrix() };
 			self.apply_render_origin(None);
 		}
 		self.frustum_planes = extract_frustum_planes(&self.view_projection_matrix);
 		self.is_shadow_pass = true;
 		self.is_frame_mirrored = false;
 		self.frame_serial += 1;
-		shadow_map.begin_render(gl);
+		if is_character {
+			shadow_map.begin_character_render(gl);
+		}
+		else {
+			shadow_map.begin_render(gl);
+		}
 		unsafe {
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
