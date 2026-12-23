@@ -46,6 +46,8 @@ pub mod pointercursor;
 // 폴리라인 선의 정점 짓기. (Graphic::draw_polyline 이 쓴다)
 pub(crate) mod polylinestroke;
 pub mod qualitysettings;
+// 멀티샘플 표본 수 고르기. (RenderTarget, 화면 판, 품질 설정이 쓴다)
+pub(crate) mod samplecount;
 pub(crate) mod screenframebuffer;
 pub mod reflection;
 pub mod node;

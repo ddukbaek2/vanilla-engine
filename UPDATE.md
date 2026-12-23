@@ -67,6 +67,8 @@
 - Wingdings, Webdings 같은 윈도우 기호 글꼴에 영문을 쓰면 크롬처럼 그 글꼴의 그림이 나온다. (대체 글꼴의 영문이 나왔다)
 - 점광 그림자 안에서 큐브 두 면이 만나는 모서리 줄을 따라 GPU 에 따라 밝은 점이 새던 것을 고쳤다. 두 축의 길이가 같은 자리에서 면 좌표를 나눈 값이 1 을 아주 조금 넘으면 칸 밖으로 보고 그림자 없음을 돌려주었다. 칸 밖 판정은 스포트라이트에만 건다.(원본과 같음)
 - base::trigonometry 의 sin, cos, acos 가 다섯 배쯤 빨라졌다. 짧은 급수로 먼저 셈하고 반올림이 갈릴 수 있을 때만 끝까지 셈한다. 결과는 비트까지 전과 같다(크롬과 같은 비트). 3D 애니메이션 초안의 자세 섞기가 이것을 쓴다.
+- Quaternion::slerp 와 create_from_euler 의 결과가 크롬 위의 원본과 마지막 비트에서 다르던 것을 고쳤다. 플랫폼의 삼각 함수 대신 base::trigonometry 의 sin, cos, acos 를 쓴다. 회전 보간이 원본과 비트까지 같고 플랫폼마다 갈리지 않는다. base::trigonometry 의 sin, cos, acos 는 짧은 급수로 먼저 셈하고 반올림이 갈릴 수 있을 때만 끝까지 셈해 비트는 그대로 두고 빨라졌다. (Quaternion::slerp 한 번에 드는 삼각 함수 셈이 약 5 분의 1)
+- 받는 수에 없는 멀티샘플 표본 수를 청했을 때의 고르기를 고쳤다. RenderTarget 은 청한 수 밑의 가장 큰 받는 수를 골라, 4 만 받는 기기에서 2 를 청하면 멀티샘플 없이 지어졌다. 이제 청한 수보다 크거나 같은 받는 수 가운데 가장 작은 것, 없으면 가장 큰 것으로 짓는다(GL 의 glRenderbufferStorageMultisample 이 정하는 규칙과 같다). 화면 판, 후처리의 씬 판, QualitySettings::read_effective_value 도 같은 고르기를 쓴다. 데스크탑도 포맷마다 받는 수를 물어(glGetInternalformativ) 고르고, 물을 수 없는 GL 이면 지은 뒤 실제 수를 읽어 get_sample_count 로 준다. (원본과 같음)
 
 ## 옮기는 법
 

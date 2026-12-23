@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture, GlVertexArray};
-use crate::core::qualitysettings::{read_limited_sample_count, ScreenMsaaResolvePath};
+use crate::core::qualitysettings::ScreenMsaaResolvePath;
+use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::core::shaderprogram::ShaderProgram;
 
 //==============================================================================
@@ -148,6 +149,8 @@ pub(crate) struct ScreenFramebuffer {
 	canvas_sample_count: i32,
 	/// 멀티샘플 색 렌더버퍼. (표본 수가 2 이상일 때)
 	color_renderbuffer: Option<glow::Renderbuffer>,
+	/// 판의 색과 깊이 스텐실 포맷이 모두 받는 표본 수. (빈 목록이면 아직 못 읽었다, 색은 RGB8 로 묻는다, RGBA8 판도 같은 수를 받는다)
+	supported_sample_count_list: RefCell<Vec<i32>>,
 	/// 멀티샘플이 아닌 판의 색 텍스처. (멀티샘플 창에서 표본 수를 2 보다 작게 바랄 때)
 	color_texture: Option<GlTexture>,
 	/// 깊이 스텐실 렌더버퍼. (판과 같은 표본 수)
@@ -191,6 +194,7 @@ impl ScreenFramebuffer {
 			requested_sample_count,
 			framebuffer: None,
 			canvas_sample_count,
+			supported_sample_count_list: RefCell::new(Vec::new()),
 			color_renderbuffer: None,
 			color_texture: None,
 			depth_stencil_renderbuffer: None,
@@ -225,11 +229,17 @@ impl ScreenFramebuffer {
 	}
 
 	//==============================================================================
-	/// 기기 한도로 줄인 바라는 표본 수. (0, 2, 4, 8 가운데 기기 MAX_SAMPLES 아래인 가장 큰 것)
+	/// 바라는 표본 수를 기기가 받는 수로 맞춘 값. (2 보다 작으면 0, 받는 수 가운데 바라는 수보다 크거나 같은 가장 작은 것, 없으면 가장 큰 것)
 	//==============================================================================
 	pub(crate) fn read_limited_sample_count(&self, gl: &GlContext) -> i32 {
-		let maximum_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_SAMPLES) };
-		read_limited_sample_count(self.requested_sample_count, maximum_sample_count)
+		if self.requested_sample_count < 2 {
+			return 0;
+		}
+		let mut supported_sample_count_list = self.supported_sample_count_list.borrow_mut();
+		if supported_sample_count_list.is_empty() {
+			*supported_sample_count_list = read_supported_sample_count_list(gl, &[glow::RGB8, glow::DEPTH24_STENCIL8]);
+		}
+		choose_sample_count(self.requested_sample_count, &supported_sample_count_list)
 	}
 
 	//==============================================================================

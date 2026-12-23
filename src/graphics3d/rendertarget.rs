@@ -4,8 +4,9 @@
 //! - 옵션으로 다중 컬러 어태치먼트(MRT) / 반정밀 실수 컬러(HDR) / 깊이 텍스처 / 멀티샘플 / 깊이 비트를 켤 수 있다.
 //!   원본 옵션 객체 { colorAttachmentCount, useFloatColor, useDepthTexture, sampleCount, depthBits } 는 RenderTargetOptions 로 옮겼다.
 //! - sample_count 가 2 이상이면 멀티샘플(MSAA) 렌더버퍼에 그리고 resolve() 가 컬러 텍스처(와 깊이 텍스처)로 푼다.
-//!   기기가 받는 수(MAX_SAMPLES, 웹은 포맷마다 받는 표본 수도)를 넘으면 그 밑의 가장 큰 수로 줄이고, 못 받거나 프레임버퍼가 완성되지 않으면 멀티샘플 없이 짓는다. (get_sample_count)
-//!   데스크탑 GL 3.3 에는 포맷마다 받는 표본 수를 묻는 함수(glGetInternalformativ, GL 4.2)가 없어 MAX_SAMPLES 만 본다. (3.3 은 실수, 정수가 아닌 색 포맷이면 MAX_SAMPLES 까지 받는다)
+//!   색과 깊이 포맷이 모두 받는 수 가운데 청한 수보다 크거나 같은 가장 작은 수로 짓고, 그런 수가 없으면 가장 큰 받는 수로 짓는다. (GL 이 정하는 규칙과 같다, 4 만 받는 기기에서 2 를 청하면 4)
+//!   받는 수가 없거나 프레임버퍼가 완성되지 않으면 멀티샘플 없이 짓는다. (get_sample_count)
+//!   데스크탑 GL 에 포맷마다 받는 표본 수를 묻는 함수(glGetInternalformativ, GL 4.2 나 GL_ARB_internalformat_query)가 없으면 MAX_SAMPLES 까지의 2 의 거듭제곱을 받는 것으로 보고, 지은 뒤 실제 수를 읽는다. (3.3 은 정수가 아닌 색 포맷이면 MAX_SAMPLES 까지 받는다)
 //!   멀티샘플이면 get_framebuffer 는 그리는 멀티샘플 프레임버퍼, get_resolve_framebuffer 는 텍스처가 붙은 프레임버퍼다. 텍스처를 읽기 전에 resolve() 를 부른다.
 //! - depth_bits 는 깊이 렌더버퍼의 비트 수(16 이나 24)다. 깊이 텍스처는 늘 24 비트다. 멀티샘플이면서 깊이 텍스처를 쓰면 멀티샘플 깊이도 24 비트로 지어 그대로 푼다.
 //! - 원본은 RGBA16F 를 그리려고 EXT_color_buffer_float 를 켠다. 데스크탑 GL 3.3 은 기본으로 되고, 웹은 glow 가 컨텍스트를
@@ -24,6 +25,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlTexture, Graphic};
 use crate::core::image::Image;
+use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer, GlRenderbuffer};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -207,27 +209,6 @@ impl Drop for RenderGuard<'_> {
 }
 
 //==============================================================================
-/// 포맷마다 받는 표본 수로 줄이기. (웹, 포맷마다 받는 표본 수 가운데 sample_count 밑의 가장 큰 수, 플랫폼 층이 SAMPLES 목록을 읽는다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-fn clamp_sample_count_to_formats(_gl: &GlContext, sample_count: i32, internal_format_list: &[u32]) -> i32 {
-	let mut clamped_sample_count = sample_count;
-	for internal_format in internal_format_list {
-		let supported_sample_count_list = crate::platform::read_renderbuffer_sample_counts(*internal_format);
-		clamped_sample_count = supported_sample_count_list.iter().copied().filter(|supported_sample_count| *supported_sample_count <= clamped_sample_count).max().unwrap_or(0);
-	}
-	clamped_sample_count
-}
-
-//==============================================================================
-/// 포맷마다 받는 표본 수로 줄이기. (데스크탑 GL 3.3 은 물을 함수가 없어 그대로, 머리말)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn clamp_sample_count_to_formats(_gl: &GlContext, sample_count: i32, _internal_format_list: &[u32]) -> i32 {
-	sample_count
-}
-
-//==============================================================================
 /// 판 버리기(glInvalidateFramebuffer)를 부를 수 있는지. (웹과 GL ES 3.0 은 늘, 데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때)
 /// - glow 는 싣지 못한 GL 함수를 부르면 멈추므로 데스크탑 GL 3.3, 4.1 에서는 부르지 않는다.
 //==============================================================================
@@ -249,15 +230,15 @@ fn is_invalidate_framebuffer_supported(gl: &GlContext) -> bool {
 
 impl RenderTarget {
 	//==============================================================================
-	/// 기기가 받는 표본 수. (요청 수를 MAX_SAMPLES 와 포맷마다 받는 표본 수 밑의 가장 큰 수로, 2 밑이면 0)
+	/// 기기가 받는 표본 수. (포맷이 모두 받는 수 가운데 요청 수보다 크거나 같은 가장 작은 수, 없으면 가장 큰 수, 요청이 2 밑이면 0)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
 	/// - `requested_sample_count`: 바라는 표본 수. (2 밑이면 멀티샘플 없음)
-	/// - `internal_format_list`: 같이 쓸 렌더버퍼 포맷 목록. (glow::RGBA8, glow::DEPTH_COMPONENT24 같은 것, 데스크탑 GL 3.3 은 보지 않는다)
+	/// - `internal_format_list`: 같이 쓸 렌더버퍼 포맷 목록. (glow::RGBA8, glow::DEPTH_COMPONENT24 같은 것, 모든 포맷이 받는 수에서 고른다)
 	///
 	/// # 돌려줌
-	/// 지을 수 있는 표본 수. (2 이상) 요청이 2 밑이거나 받는 수가 2 밑이면 0.
+	/// 지을 표본 수. (요청이 2 밑이거나 받는 수가 없으면 0)
 	///
 	/// # 예제
 	/// 4x MSAA 를 받는지 미리 보기
@@ -273,14 +254,8 @@ impl RenderTarget {
 		if requested_sample_count < 2 {
 			return 0;
 		}
-		let maximum_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_SAMPLES) };
-		let sample_count = clamp_sample_count_to_formats(gl, requested_sample_count.min(maximum_sample_count), internal_format_list);
-		if sample_count >= 2 {
-			sample_count
-		}
-		else {
-			0
-		}
+		let supported_sample_count_list = read_supported_sample_count_list(gl, internal_format_list);
+		choose_sample_count(requested_sample_count, &supported_sample_count_list)
 	}
 
 	//==============================================================================
@@ -1042,6 +1017,13 @@ impl RenderTargetState {
 					self.multisample_depth_renderbuffer = Some(multisample_depth_renderbuffer);
 				}
 				gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+				// 받는 수를 물을 수 없는 데스크탑 GL 은 청한 수보다 크게 지을 수 있어 실제 수를 읽는다. (웹은 고른 수 그대로 짓는다)
+				#[cfg(not(target_arch = "wasm32"))]
+				{
+					gl.bind_renderbuffer(glow::RENDERBUFFER, self.multisample_color_renderbuffer_list.first().copied());
+					sample_count = sample_count.max(gl.get_renderbuffer_parameter_i32(glow::RENDERBUFFER, glow::RENDERBUFFER_SAMPLES));
+					gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+				}
 				if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
 					self.destroy_multisample(gl);
 					sample_count = 0;

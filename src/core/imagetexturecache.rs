@@ -884,6 +884,15 @@ pub(crate) mod fake_gl {
 	}
 
 	//==============================================================================
+	/// glGetRenderbufferParameteriv 자리. (늘 0)
+	//==============================================================================
+	extern "system" fn get_renderbuffer_parameter(_target: u32, _parameter: u32, value: *mut i32) {
+		unsafe {
+			*value = 0;
+		}
+	}
+
+	//==============================================================================
 	/// glGetUniformBlockIndex 자리. (유니폼 블록이 없다고 답한다, GL_INVALID_INDEX)
 	//==============================================================================
 	extern "system" fn get_uniform_block_index(_program: u32, _name: *const i8) -> u32 {
@@ -932,6 +941,7 @@ pub(crate) mod fake_gl {
 			b"glBindTexture" | b"glBindFramebuffer" | b"glBindRenderbuffer" | b"glAttachShader" | b"glDetachShader" | b"glBindBuffer" | b"glVertexAttribDivisor" => set_name_pair as *const c_void,
 			b"glCompileShader" | b"glLinkProgram" | b"glGenerateMipmap" | b"glBindVertexArray" | b"glEnableVertexAttribArray" => set_name as *const c_void,
 			b"glGetIntegerv" => get_integer as *const c_void,
+			b"glGetRenderbufferParameteriv" => get_renderbuffer_parameter as *const c_void,
 			b"glGetUniformBlockIndex" => get_uniform_block_index as *const c_void,
 			b"glReadPixels" => read_pixels as *const c_void,
 			b"glInvalidateFramebuffer" => invalidate_framebuffer as *const c_void,

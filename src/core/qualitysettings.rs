@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
+use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -1728,6 +1729,10 @@ pub struct QualitySettings {
 	next_listener_id: u64,
 	/// 읽어 둔 기기 한도. (컨텍스트 없이 지었으면 None)
 	device_limits: Option<QualityDeviceLimits>,
+	/// 화면 판의 포맷이 받는 표본 수. (기기 한도와 같이 읽는다)
+	screen_sample_count_list: Vec<i32>,
+	/// 후처리 씬 판의 포맷이 받는 표본 수. (기기 한도와 같이 읽는다)
+	post_process_sample_count_list: Vec<i32>,
 }
 
 impl QualitySettings {
@@ -1764,6 +1769,8 @@ impl QualitySettings {
 			listener_entry_list: Vec::new(),
 			next_listener_id: 1,
 			device_limits: None,
+			screen_sample_count_list: Vec::new(),
+			post_process_sample_count_list: Vec::new(),
 		};
 		for value in value_list {
 			quality_settings.set_value(*value);
@@ -1786,7 +1793,7 @@ impl QualitySettings {
 	//==============================================================================
 	pub fn new_with_gl(level: QualityLevel, value_list: &[QualityValue], gl: &GlContext) -> QualitySettings {
 		let mut quality_settings = QualitySettings::new(level, value_list);
-		quality_settings.device_limits = read_device_limits_from_gl(gl);
+		quality_settings.read_device_limits_from(gl);
 		quality_settings
 	}
 
@@ -1795,6 +1802,11 @@ impl QualitySettings {
 	//==============================================================================
 	pub(crate) fn read_device_limits_from(&mut self, gl: &GlContext) {
 		self.device_limits = read_device_limits_from_gl(gl);
+		if let Some(device_limits) = self.device_limits {
+			let post_process_color_format = if device_limits.is_float_color_supported { glow::RGBA16F } else { glow::RGBA8 };
+			self.screen_sample_count_list = read_supported_sample_count_list(gl, &[glow::RGB8, glow::DEPTH24_STENCIL8]);
+			self.post_process_sample_count_list = read_supported_sample_count_list(gl, &[post_process_color_format, glow::DEPTH_COMPONENT24]);
+		}
 	}
 
 	//==============================================================================
@@ -2025,7 +2037,7 @@ impl QualitySettings {
 
 	//==============================================================================
 	/// 기기 한도로 줄인 실제 값 반환. (기기 한도를 모르면 지금 값 그대로)
-	/// - MSAA 표본 수: MAX_SAMPLES 아래의 0, 2, 4, 8 가운데 가장 큰 것.
+	/// - MSAA 표본 수: 그 판의 포맷이 받는 수 가운데 값보다 크거나 같은 가장 작은 것, 없으면 가장 큰 것. (4 만 받는 기기에서 2 는 4)
 	/// - 이방성: 2 이상이면 기기 상한 아래로. (상한이 2 보다 작으면 1)
 	/// - 그림자 맵 한 변: MAX_TEXTURE_SIZE 아래로.
 	/// - hdr, bloom_high_precision: 실수 판을 못 쓰는 기기면 거짓.
@@ -2048,10 +2060,10 @@ impl QualitySettings {
 		};
 		match value {
 			QualityValue::ScreenMsaaSampleCount(sample_count) => {
-				QualityValue::ScreenMsaaSampleCount(read_limited_sample_count(sample_count, device_limits.maximum_sample_count))
+				QualityValue::ScreenMsaaSampleCount(choose_sample_count(sample_count, &self.screen_sample_count_list))
 			}
 			QualityValue::PostProcessMsaaSampleCount(sample_count) => {
-				QualityValue::PostProcessMsaaSampleCount(read_limited_sample_count(sample_count, device_limits.maximum_sample_count))
+				QualityValue::PostProcessMsaaSampleCount(choose_sample_count(sample_count, &self.post_process_sample_count_list))
 			}
 			QualityValue::TextureAnisotropy(anisotropy) => {
 				if anisotropy < 2 {
@@ -2545,20 +2557,6 @@ fn read_sample_count_step(value: f64) -> i32 {
 		}
 	}
 	SAMPLE_COUNT_STEP_LIST[SAMPLE_COUNT_STEP_LIST.len() - 1]
-}
-
-//==============================================================================
-/// 기기 한도 안의 MSAA 표본 수. (표본 수를 기기 MAX_SAMPLES 아래로 줄여 0, 2, 4, 8 가운데 그 값 이하인 가장 큰 것)
-//==============================================================================
-pub(crate) fn read_limited_sample_count(sample_count: i32, maximum_sample_count: i32) -> i32 {
-	let limited_sample_count = sample_count.min(maximum_sample_count);
-	let mut effective_sample_count = 0;
-	for step in SAMPLE_COUNT_STEP_LIST {
-		if step <= limited_sample_count {
-			effective_sample_count = step;
-		}
-	}
-	effective_sample_count
 }
 
 //==============================================================================
@@ -3078,8 +3076,14 @@ mod tests {
 	fn effective_values_follow_device_limits() {
 		let mut quality_settings = QualitySettings::new(QualityLevel::Ultra, &[QualityValue::TextureAnisotropy(16)]);
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(8));
+		quality_settings.screen_sample_count_list = vec![4, 2];
+		quality_settings.post_process_sample_count_list = vec![4];
 		quality_settings.device_limits = Some(QualityDeviceLimits { maximum_sample_count: 4, maximum_anisotropy: 1.0, maximum_texture_size: 2048, is_float_color_supported: false });
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(4));
+		quality_settings.set_value(QualityValue::ScreenMsaaSampleCount(2));
+		quality_settings.set_value(QualityValue::PostProcessMsaaSampleCount(2));
+		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(2));
+		assert_eq!(quality_settings.read_effective_value(QualityItem::PostProcessMsaaSampleCount), QualityValue::PostProcessMsaaSampleCount(4));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::TextureAnisotropy), QualityValue::TextureAnisotropy(1));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ShadowResolution), QualityValue::ShadowResolution(2048));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::Hdr), QualityValue::Hdr(false));
