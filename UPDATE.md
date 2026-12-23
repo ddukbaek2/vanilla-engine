@@ -20,6 +20,10 @@
 
 - GL 객체 손잡이 타입 GlTexture, GlBuffer, GlVertexArray, GlProgram, GlShader, GlUniformLocation, GlFramebuffer, GlRenderbuffer 를 엔진 뿌리(vanilla::)에서 내보낸다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있다. (use vanilla::GlTexture)
 
+## 옮기는 법
+
+- vanilla::experimental::savegame(SaveGameManager, SaveGameError, SaveGameLoadResult, SaveSlotInfo, SaveSlotOptions, calculate_crc32, SaveStorage, LocalSaveStorage, MemorySaveStorage, SaveCloudProvider)은 0.4.3 한 판 동안 둔 다시 내보내기를 뺐다. vanilla::SaveGameManager 처럼 엔진 뿌리에서 바로 쓴다.
+
 # 0.4.3 (2026-12-23)
 
 ## 새 기능과 바뀐 것
