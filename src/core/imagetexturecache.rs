@@ -6,6 +6,7 @@
 //! - 놓은 픽셀이 다시 필요하면(Canvas2D 의 drawImage, createPattern) 그림이 기억한 텍스처를 GPU 에서 되읽는다. (restore_image_pixels_from_texture)
 //!   크롬이 GPU 에 있는 그림을 CPU 캔버스에 그릴 때 텍스처를 되읽는 것과 같은 길이다. 되읽을 GL 컨텍스트는 Graphic 이 만들 때 건다.
 //! - 렌더 타깃 그림(Image::is_render_target_image)은 올리지 않고 타깃의 지금 텍스처를 그대로 준다. (아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다, 밉맵은 쓰지 않고, 텍스처는 타깃의 것이라 지우지 않는다)
+//! - 압축 그림(Image::is_compressed_image)은 압축 꼴 그대로 파일에 든 밉맵 단계까지 올린다. (밉맵을 짓지 않는다) 기기가 받지 않으면 한 번 알리고 None 이다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
@@ -127,6 +128,16 @@ struct RenderTargetImageEntry {
 	is_smoothing: bool,
 }
 
+/// 압축 그림의 텍스처. (올리지 못했으면 texture 가 None, 프레임마다 다시 올리지 않게 기억한다)
+struct CompressedImageEntry {
+	image: Weak<Image>,
+	texture: Option<GlTexture>,
+	/// 파일에 밉맵이 들었는지.
+	has_mipmap: bool,
+	is_smoothing: bool,
+	is_mipmap: bool,
+}
+
 //==============================================================================
 /// 이미지 텍스처 캐시. (이미지마다 GPU 텍스처 하나, Graphic 이 하나 들고 처음 그릴 때 올린다)
 /// - 이미지를 `Weak` 로 들어, 이미지가 사라지면 sweep 이 텍스처를 지운다. (Graphic 은 600 프레임마다 부른다)
@@ -161,6 +172,7 @@ struct RenderTargetImageEntry {
 pub struct ImageTextureCache {
 	entry_table: HashMap<u64, ImageTextureEntry>,
 	render_target_entry_table: HashMap<u64, RenderTargetImageEntry>,
+	compressed_entry_table: HashMap<u64, CompressedImageEntry>,
 }
 
 impl ImageTextureCache {
@@ -174,6 +186,7 @@ impl ImageTextureCache {
 		ImageTextureCache {
 			entry_table: HashMap::new(),
 			render_target_entry_table: HashMap::new(),
+			compressed_entry_table: HashMap::new(),
 		}
 	}
 
@@ -187,6 +200,13 @@ impl ImageTextureCache {
 				return None;
 			}
 			return image.get_render_target_texture();
+		}
+		if image.is_compressed_image() {
+			let entry = self.compressed_entry_table.get(&image.get_instance_id())?;
+			if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
+				return None;
+			}
+			return entry.texture;
 		}
 		let entry = self.entry_table.get(&image.get_instance_id())?;
 		if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
@@ -207,6 +227,7 @@ impl ImageTextureCache {
 	/// - 다른 캐시가 올리며 픽셀을 놓은 그림은 그 텍스처에서 되읽어 올린다.
 	/// - 픽셀 길이가 너비x높이x4 가 아니면(되읽지도 못하면) 올리지 않고 None.
 	/// - 렌더 타깃 그림이면 올리지 않고 타깃의 지금 텍스처. (밉맵은 쓰지 않는다)
+	/// - 압축 그림이면 압축 꼴 그대로 올린다. (밉맵은 파일에 든 것만 쓴다)
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 만들 GL 컨텍스트.
@@ -215,11 +236,14 @@ impl ImageTextureCache {
 	/// - `is_mipmap`: true 면 줄일 때 밉맵 필터를 쓴다. (밉맵은 올릴 때 늘 만든다)
 	///
 	/// # 돌려줌
-	/// 이미지의 텍스처. GL 텍스처를 만들지 못하거나, 지운 렌더 타깃의 그림이면 None.
+	/// 이미지의 텍스처. GL 텍스처를 만들지 못하거나, 지운 렌더 타깃의 그림이거나, 기기가 받지 않는 압축 그림이면 None.
 	//==============================================================================
 	pub fn get_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool, is_mipmap: bool) -> Option<crate::core::graphic::GlTexture> {
 		if image.is_render_target_image() {
 			return self.get_render_target_texture(gl, image, is_smoothing);
+		}
+		if image.is_compressed_image() {
+			return self.get_compressed_texture(gl, image, is_smoothing, is_mipmap);
 		}
 		let instance_id = image.get_instance_id();
 		if let Some(entry) = self.entry_table.get_mut(&instance_id) {
@@ -275,6 +299,43 @@ impl ImageTextureCache {
 	}
 
 	//==============================================================================
+	/// 압축 그림의 텍스처 반환. (처음이면 압축 꼴 그대로 모든 단계를 올린다, 색은 값 그대로 읽게 sRGB 형식을 쓰지 않는다)
+	/// - 밉맵 거르기는 스무딩이 켜졌고 파일에 단계가 둘 이상일 때만 쓴다. (원본과 같다)
+	/// - 기기가 받지 않는 꼴이면 까닭을 한 번 알리고 None.
+	//==============================================================================
+	fn get_compressed_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool, is_mipmap: bool) -> Option<crate::core::graphic::GlTexture> {
+		let instance_id = image.get_instance_id();
+		if let std::collections::hash_map::Entry::Vacant(vacant_entry) = self.compressed_entry_table.entry(instance_id) {
+			// 다른 저장소가 올리며 놓았으면 올릴 것이 없다.
+			let compressed_texture = image.get_compressed_texture()?;
+			let texture = match unsafe { upload_compressed_texture(gl, &compressed_texture) } {
+				Ok(texture) => {
+					Some(texture)
+				}
+				Err(error_message) => {
+					eprintln!("{}", error_message);
+					None
+				}
+			};
+			image.release_compressed_texture();
+			// 거르기는 아래에서 건다.
+			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, has_mipmap: compressed_texture.get_level_count() > 1, is_smoothing: !is_smoothing, is_mipmap });
+		}
+		let entry = self.compressed_entry_table.get_mut(&instance_id)?;
+		if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
+			if let Some(texture) = entry.texture {
+				unsafe {
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+					apply_filter(gl, is_smoothing, is_smoothing && is_mipmap && entry.has_mipmap);
+				}
+			}
+			entry.is_smoothing = is_smoothing;
+			entry.is_mipmap = is_mipmap;
+		}
+		entry.texture
+	}
+
+	//==============================================================================
 	/// 렌더 타깃 그림의 텍스처 반환. (올리지 않고 타깃의 지금 텍스처를 준다, 스무딩이 바뀌었으면 거르기만 다시 건다)
 	/// - 지운 타깃, 컨텍스트를 잃기 전에 지은 타깃이면 None.
 	//==============================================================================
@@ -315,6 +376,15 @@ impl ImageTextureCache {
 	//==============================================================================
 	pub fn sweep(&mut self, gl: &GlContext) {
 		self.render_target_entry_table.retain(|_, entry| entry.image.strong_count() > 0);
+		self.compressed_entry_table.retain(|_, entry| {
+			let is_alive = entry.image.strong_count() > 0;
+			if let (false, Some(texture)) = (is_alive, entry.texture) {
+				unsafe {
+					crate::core::glstatecache::delete_texture(gl, texture);
+				}
+			}
+			is_alive
+		});
 		self.entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if !is_alive {
@@ -333,7 +403,7 @@ impl ImageTextureCache {
 	/// 캐시에 든 텍스처 수. (이미지가 사라졌어도 sweep 전이면 센다)
 	//==============================================================================
 	pub fn get_texture_count(&self) -> usize {
-		self.entry_table.len()
+		self.entry_table.len() + self.compressed_entry_table.values().filter(|entry| entry.texture.is_some()).count()
 	}
 }
 
@@ -351,6 +421,23 @@ impl Default for ImageTextureCache {
 //==============================================================================
 fn has_complete_pixels(image: &Image) -> bool {
 	image.get_pixels().len() == image.get_width() as usize * image.get_height() as usize * 4
+}
+
+//==============================================================================
+/// 압축 텍스처를 새 GL 텍스처에 올리기. (2D, 가장자리 붙임, 못 올리면 텍스처를 지우고 까닭)
+//==============================================================================
+unsafe fn upload_compressed_texture(gl: &GlContext, compressed_texture: &crate::core::compressedtexture::CompressedTexture) -> Result<GlTexture, String> {
+	unsafe {
+		let texture = crate::core::glstatecache::create_texture(gl)?;
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		if let Err(error_message) = compressed_texture.upload_to_bound_texture(gl, false) {
+			crate::core::glstatecache::delete_texture(gl, texture);
+			return Err(error_message);
+		}
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+		Ok(texture)
+	}
 }
 
 //==============================================================================

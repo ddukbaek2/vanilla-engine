@@ -22,8 +22,13 @@
 //!   픽셀은 미리 곱한 알파, 화면 색(sRGB 값 그대로)으로 읽는다. 실수 색(RGBA16F) 타깃은 값 그대로 그려 0 ~ 1 밖이 잘린다. (HDR 은 ToonPostProcess 로 마무리한 RGBA8 타깃을 쓴다)
 //!   거르기는 이미지 스무딩 설정을 따르고 밉맵은 쓰지 않는다. (크게 줄여 그릴 것은 그 크기로 그리거나 RenderTarget::read_image 로 구워 쓴다)
 //!   CPU 픽셀이 필요한 ShadowImage 와 Canvas2D 는 받지 않는다. (read_image 로 구운 그림을 준다)
+//! - 압축 그림(원본 CompressedImage, CompressedTexture::get_image 가 준다)은 GPU 압축 꼴(BC, ASTC, ETC2)을 풀지 않고 올리는 그림이다.
+//!   Sprite, UIImageView, ImageScroller, Frame, 파티클과 Graphic 의 그림 그리기가 보통 그림처럼 받고 틴트, 전역 알파, 자르기, 섞기, 조각, 나인 슬라이스가 같게 걸린다.
+//!   색은 화면 색(sRGB 값 그대로), 알파는 미리 곱한 것으로 읽는다. 밉맵 설정은 파일에 단계가 둘 이상일 때만 걸린다. (GPU 가 압축 꼴의 밉맵을 짓지 못한다)
+//!   기기가 받지 않는 꼴이면 처음 그릴 때 한 번 알리고 그리지 않는다. CPU 픽셀이 필요한 ShadowImage 와 Canvas2D 는 받지 않는다.
 //==============================================================================
 use crate::base::identifier;
+use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::GlTexture;
 use std::cell::{Cell, Ref, RefCell};
 use std::path::Path;
@@ -73,6 +78,10 @@ pub struct Image {
 	render_target_texture: Cell<Option<GlTexture>>,
 	/// 렌더 타깃이 텍스처를 지은 번호. (GL 이름은 지운 뒤 다시 나올 수 있어 이것으로 견준다)
 	render_target_serial: Cell<u64>,
+	/// 압축 그림인지. (CompressedTexture::get_image 가 지은 것)
+	is_compressed_image: bool,
+	/// 올릴 압축 텍스처. (압축 그림만, 올린 뒤 놓았으면 None)
+	compressed_texture: RefCell<Option<Rc<CompressedTexture>>>,
 }
 
 impl Image {
@@ -249,6 +258,8 @@ impl Image {
 			is_render_target_image: false,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
 		})
 	}
 
@@ -280,6 +291,8 @@ impl Image {
 			is_render_target_image: false,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
 		})
 	}
 
@@ -297,7 +310,64 @@ impl Image {
 			is_render_target_image: true,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
 		})
+	}
+
+	//==============================================================================
+	/// 압축 그림 생성. (CompressedTexture::get_image 가 짓는다, 크기는 0 단계)
+	//==============================================================================
+	pub(crate) fn create_compressed_image(compressed_texture: Rc<CompressedTexture>) -> Rc<Image> {
+		Rc::new(Image {
+			instance_id: identifier::create_instance_id(),
+			width: Cell::new(compressed_texture.get_width()),
+			height: Cell::new(compressed_texture.get_height()),
+			pixels: RefCell::new(Vec::new()),
+			is_pixels_retained: Cell::new(false),
+			uploaded_texture: Cell::new(None),
+			is_render_target_image: false,
+			render_target_texture: Cell::new(None),
+			render_target_serial: Cell::new(0),
+			is_compressed_image: true,
+			compressed_texture: RefCell::new(Some(compressed_texture)),
+		})
+	}
+
+	//==============================================================================
+	/// 압축 그림인지. (CompressedTexture::get_image 가 준 그림, 원본의 image instanceof CompressedImage)
+	/// - 압축 그림은 CPU 픽셀이 없다. (has_pixels 가 false) 텍스처는 보통 그림처럼 위 줄이 0 행이다.
+	///
+	/// # 돌려줌
+	/// GPU 압축 꼴 그대로 올리는 그림이면 true.
+	///
+	/// # 예제
+	/// 보통 그림은 압축 그림이 아니다
+	/// ```rust
+	/// use vanilla::Image;
+	///
+	/// let image = Image::create_from_pixels(1, 1, vec![255, 0, 0, 255]);
+	/// assert!(!image.is_compressed_image());
+	/// ```
+	//==============================================================================
+	pub fn is_compressed_image(&self) -> bool {
+		self.is_compressed_image
+	}
+
+	//==============================================================================
+	/// 올릴 압축 텍스처. (압축 그림이 아니거나 올린 뒤 놓았으면 None)
+	//==============================================================================
+	pub(crate) fn get_compressed_texture(&self) -> Option<Rc<CompressedTexture>> {
+		self.compressed_texture.borrow().clone()
+	}
+
+	//==============================================================================
+	/// 올린 압축 텍스처 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 부른다, 픽셀을 남기게 했으면 그대로 둔다)
+	//==============================================================================
+	pub(crate) fn release_compressed_texture(&self) {
+		if !self.is_pixels_retained.get() {
+			*self.compressed_texture.borrow_mut() = None;
+		}
 	}
 
 	//==============================================================================

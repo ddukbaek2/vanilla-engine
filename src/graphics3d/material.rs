@@ -18,9 +18,11 @@
 //!     mime_type 은 원본처럼 응답의 content-type 이다. (웹 fetch 응답 머리, 머리가 없으면 None) 데스크탑에는 응답이 없어 내용으로 고른 형이다.
 //!     (Image::sniff_image_mime_type, WHATWG MIME 스니핑의 그림 표와 AVIF, 모르면 None) 바이트를 받는 create_image_description(bytes) 는 원본과 같다.
 //!   - 원본 이미지 서술의 source(캔버스/비트맵)는 RGBA 픽셀(ImageSource)로 받는다.
+//! - 바이트가 KTX2(GPU 압축 텍스처)면 원본처럼 풀지 않고 압축 꼴 그대로 올린다. (CompressedTexture, 노멀 맵은 BC5 도 된다)
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::asset::AssetLoadHandle;
+use crate::core::compressedtexture::{is_two_channel_texture, CompressedTexture};
 use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
@@ -489,6 +491,8 @@ impl Material {
 	/// - anisotropy: 이방성 필터 단계. (확장 미지원 시 무시)
 	/// - 품질 항목 TextureAnisotropy(텍스처마다, 끔, 강제)와 TextureMipmapLimit(TEXTURE_BASE_LEVEL)를 올릴 때의 값으로 건다. 돌려준 텍스처는 부른 쪽 것이라 뒤에 품질이 바뀌어도 다시 걸지 않는다.
 	///   (기본 슬롯 텍스처는 머티리얼이 들고 있어 apply 에서 다시 건다)
+	/// - 바이트가 KTX2(GPU 압축 텍스처)면 풀지 않고 압축 꼴 그대로 올린다. (밉맵은 파일에 든 단계만, is_color_data 면 sRGB 압축 형식, 곧은 알파만)
+	///   압축 꼴은 뒤집을 수 없어, flip_y 는 아래 줄부터 든 파일(KTXorientation ru)에만 켤 수 있다. 노멀 맵은 BC5(빨강과 초록)도 된다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -548,6 +552,10 @@ impl Material {
 			}
 		};
 
+		if !has_source && CompressedTexture::is_compressed_texture_bytes(&image_description.bytes) {
+			return Material::create_compressed_texture_with_byte_count(gl, image_description);
+		}
+
 		// 픽셀 준비. (원본 createImageBitmap, flip_y 면 위아래를 뒤집는다)
 		let (width, height, mut pixels) = match &image_description.source {
 			Some(image_source) => {
@@ -588,10 +596,41 @@ impl Material {
 	}
 
 	//==============================================================================
+	/// KTX2 바이트의 텍스처 생성. (압축 꼴 그대로, GPU 바이트 수는 압축된 크기)
+	//==============================================================================
+	fn create_compressed_texture_with_byte_count(gl: &GlContext, image_description: &ImageDescription) -> Result<TextureCreation, String> {
+		let compressed_texture = CompressedTexture::create_from_bytes(&image_description.bytes)?;
+		compressed_texture.check_surface_alpha()?;
+		if image_description.flip_y && !compressed_texture.is_bottom_up() {
+			return Err(String::from("Material: 압축 텍스처는 뒤집을 수 없다 (flip_y 를 쓰려면 ktx create --convert-texcoord-origin bottom-left 로 아래 줄부터 든 파일을 만든다)"));
+		}
+		let level_count = compressed_texture.get_level_count() as u32;
+		let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
+		let texture_quality = read_texture_quality();
+		unsafe {
+			let texture = crate::core::glstatecache::create_texture(gl)?;
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			if let Err(error_message) = compressed_texture.upload_to_bound_texture(gl, image_description.is_color_data) {
+				crate::core::glstatecache::delete_texture(gl, texture);
+				return Err(error_message);
+			}
+			let minify_filter = if level_count > 1 { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+			if level_count > 1 {
+				apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
+			}
+			Ok(TextureCreation { texture, byte_count: compressed_texture.get_byte_count(), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
+		}
+	}
+
+	//==============================================================================
 	/// 바이트로 이미지 서술 생성. (원본 loadImageDescription 의 fetch 뒤 부분, 웹은 BlobAsset 바이트를 넘긴다)
 	///
 	/// # 인자
-	/// - `bytes`: 이미지 파일 내용. (png, jpeg, webp, gif, bmp, ico)
+	/// - `bytes`: 이미지 파일 내용. (png, jpeg, webp, gif, bmp, ico, KTX2)
 	/// - `mime_type`: 형. (응답의 content-type 같은 것, 해석에는 쓰지 않는다, 모르면 None)
 	/// - `options`: 뒤집기, 색 데이터, 이방성 옵션. (None 이면 모두 끄고 0)
 	///
@@ -752,6 +791,7 @@ impl Material {
 		let emissive_factor_location = shader_program.get_uniform_location(gl, "emissiveFactor");
 		let use_glossiness_location = shader_program.get_uniform_location(gl, "useGlossiness");
 		let use_alpha_cutout_location = shader_program.get_uniform_location(gl, "useAlphaCutout");
+		let is_normal_map_two_channel_location = shader_program.get_uniform_location(gl, "isNormalMapTwoChannel");
 		let subsurface_factor_location = shader_program.get_uniform_location(gl, "subsurfaceFactor");
 		let base_color_factor = self.base_color_factor.get();
 		let emissive_factor = self.emissive_factor;
@@ -762,6 +802,7 @@ impl Material {
 			gl.uniform_3_f64(emissive_factor_location.as_ref(), emissive_factor[0], emissive_factor[1], emissive_factor[2]);
 			gl.uniform_1_i32(use_glossiness_location.as_ref(), i32::from(self.use_glossiness));
 			gl.uniform_1_i32(use_alpha_cutout_location.as_ref(), i32::from(self.use_alpha_cutout.get()));
+			gl.uniform_1_i32(is_normal_map_two_channel_location.as_ref(), i32::from(is_two_channel_texture(self.normal_texture)));
 			gl.uniform_1_f64(subsurface_factor_location.as_ref(), self.subsurface_factor.get());
 		}
 

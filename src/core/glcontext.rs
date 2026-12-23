@@ -1064,6 +1064,26 @@ impl GlContext {
 	}
 
 	//==============================================================================
+	/// 압축된 2D 텍스처 올리기. (glow 의 같은 이름, GPU 메모리 셈이 켜져 있으면 묶인 텍스처의 그 단계 바이트를 블록 수로 적는다)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `internal_format`: glow 의 같은 인자.
+	/// - `width`: glow 의 같은 인자.
+	/// - `height`: glow 의 같은 인자.
+	/// - `border`: glow 의 같은 인자.
+	/// - `image_size`: glow 의 같은 인자.
+	/// - `pixels`: glow 의 같은 인자.
+	//==============================================================================
+	pub unsafe fn compressed_tex_image_2d(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, image_size: i32, pixels: &[u8]) {
+		unsafe { self.context.compressed_tex_image_2d(target, level, internal_format, width, height, border, image_size, pixels) }
+		if gpumemorytracker::is_enabled() {
+			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, 0);
+		}
+	}
+
+	//==============================================================================
 	/// 3D 텍스처 올리기. (glow 의 같은 이름, GPU 메모리 셈이 켜져 있으면 묶인 텍스처의 그 단계 바이트를 적는다)
 	///
 	/// # 인자

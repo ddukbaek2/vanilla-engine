@@ -960,6 +960,7 @@ pub(crate) unsafe fn create_texture(gl: &impl GlowContextSource) -> Result<GlTex
 	note_call(|| String::from("create_texture()"));
 	let texture = unsafe { gl.create_texture() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture), crate::core::gpumemorytracker::GpuMemoryKind::Texture);
+	crate::core::compressedtexture::forget_two_channel_texture(texture);
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_texture_set.borrow_mut().remove(&texture);

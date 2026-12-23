@@ -138,6 +138,7 @@ pub use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlShader, GlT
 pub use crate::graphics3d::GlRenderbuffer;
 pub use crate::core::gpumemorytracker::{GpuMemoryKind, GpuMemoryKindUsage, GpuMemoryOwnerUsage, GpuMemoryUsage};
 pub use crate::core::frameprofiler::{FrameProfile, FrameTimeStatistics, GpuScopeProfile, FRAME_PROFILE_FRAME_COUNT, FRAME_PROFILE_ROOT_SCOPE_NAME};
+pub use crate::core::compressedtexture::{CompressedTexture, CompressedTextureFormat};
 pub use crate::core::image::Image;
 pub use crate::core::canvas2d::{Canvas2D, CanvasFillRule, CanvasGradient, CanvasGradientKind, CanvasImageSource, CanvasLineCap, CanvasLineJoin, CanvasMatrix, CanvasPattern, CanvasPatternRepetition, CanvasRadius, CanvasStyle, CanvasTextAlign, CanvasTextBaseline, ImageData, Path2D};
 pub use crate::core::inputmanager::{InputManager, KeyCode, MouseButton, TouchPoint};

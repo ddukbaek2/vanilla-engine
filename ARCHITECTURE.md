@@ -19,7 +19,7 @@ src/core/            엔진 본체 (Engine, 매니저, Scene, 노드 트리, Gra
                      browseruitext(브라우저가 그리는 글의 크로미엄 번역 82 로케일)
                      입력: InputManager, InputActions, GamepadManager, PointerCursor, textinput(글 입력 줄)
                      소리: AudioManager, AudioPlayer, AudioBus, SoundSystem, SoundEffectPool
-                     그리기: Graphic, ShaderProgram, ShaderWarmer, FullscreenPass, ImageTextureCache, TextStringTextureCache, sharedbakecache
+                     그리기: Graphic, ShaderProgram, ShaderWarmer, FullscreenPass, ImageTextureCache, CompressedTexture(KTX2 를 읽은 GPU 압축 텍스처), TextStringTextureCache, sharedbakecache
                      글자와 그림: textshaping(양방향 정렬, 모양 짓기, 글꼴 얼굴), colorglyph(색 이모지), image(그림 풀기), avifimage(데스크탑 AVIF)
 src/core/node/       NodeTree(노드 저장소), WorldNode
 src/core/component/  Paint, Sprite, Text, RichText, Mask, Outline, SoftShade, ShadowText, ShadowImage

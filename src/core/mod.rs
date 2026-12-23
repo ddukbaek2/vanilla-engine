@@ -31,6 +31,10 @@ pub mod frameprofiler;
 pub(crate) mod gluniform;
 // 읽었지만 아직 올리지 않은 그림. (원본 DecodedImageStore, 로딩 화면 동안 Graphic::prepare_loaded_images 가 올린다)
 pub(crate) mod decodedimagestore;
+// GPU 압축 텍스처. (KTX2 를 읽어 BC, ASTC, ETC2 를 풀지 않고 올린다)
+pub mod compressedtexture;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod compressedtexturetests;
 pub mod image;
 pub mod imagetexturecache;
 pub mod inputmanager;

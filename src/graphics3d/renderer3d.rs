@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
+use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
@@ -1665,12 +1666,48 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 압축 텍스처 짓기. (KTX2 를 읽은 CompressedTexture 를 GPU 압축 꼴 그대로 올린다, GPU 메모리가 RGBA8 의 4 분의 1 에서 16 분의 1 이다, 원본 createCompressedTexture)
+	/// - 색 공간, 되풀이, 이방성, 품질 항목은 create_texture 와 같다. 선형 색 공간의 색 텍스처는 sRGB 압축 형식으로 올린다. (BC4 와 BC5 는 sRGB 형식이 없어 is_color_data: false 로 준다)
+	/// - 밉맵은 파일에 든 단계만 쓴다. (GPU 가 압축 꼴의 밉맵을 짓지 못한다) 한 단계뿐이면 is_mipmapped 여도 밉맵 없이 읽는다.
+	/// - 올리는 줄 차례는 파일 그대로다. (첫 줄이 V 0, create_texture 와 같다)
+	/// - 노멀 맵은 BC5(빨강과 초록)도 된다. 셰이더가 xy 에서 z 를 되살린다. (normal_texture, matcap_normal_texture 자리)
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트.
+	/// - `compressed_texture`: 읽은 압축 텍스처. (CompressedTexture::create_from_bytes, 곧은 알파)
+	/// - `options`: 밉맵, 되풀이, 고르게 읽기, 색인지. (ToonTextureOptions)
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. 기기가 받지 않는 꼴이나 미리 곱한 알파면 까닭을 담은 Err. (delete_texture 로 지운다)
+	///
+	/// # 예제
+	/// 기기가 받는 꼴의 파일로 바탕색 텍스처 짓기
+	/// ```rust,no_run
+	/// use vanilla::{CompressedTexture, CompressedTextureFormat, GlContext, GlTexture, ToonRenderer, ToonTextureOptions};
+	///
+	/// fn create_rock_texture(gl: &GlContext, renderer: &ToonRenderer) -> Result<GlTexture, String> {
+	/// 	let format_list = [CompressedTextureFormat::Bc7, CompressedTextureFormat::Astc6x6, CompressedTextureFormat::Bc1Rgb];
+	/// 	let format = CompressedTexture::select_format(gl, &format_list).ok_or("no format")?;
+	/// 	let bytes = std::fs::read(format!("assets/rock.{}.ktx2", format.get_name())).map_err(|error| error.to_string())?;
+	/// 	let compressed_texture = CompressedTexture::create_from_bytes(&bytes)?;
+	/// 	renderer.create_compressed_texture(gl, &compressed_texture, ToonTextureOptions { anisotropy: 4, ..ToonTextureOptions::default() })
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_compressed_texture(&self, gl: &crate::GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions) -> Result<GlTexture, String> {
+		let texture = upload_compressed_texture(gl, compressed_texture, options, self.color_space)?;
+		apply_compressed_texture_quality(gl, &self.texture_quality_tracker, texture, compressed_texture, options);
+		Ok(texture)
+	}
+
+	//==============================================================================
 	/// 텍스처를 비동기로 짓기. (그림 파일의 바이트를 주 스레드 밖에서 풀고, 큰 그림은 여러 프레임에 나눠 올린다, 원본 createTextureAsync)
 	/// - 데스크탑은 그림 풀기 일꾼 스레드가 곧은 알파 RGBA 로 푼다. 웹은 createImageBitmap(premultiplyAlpha none, colorSpaceConversion none) 으로 브라우저가 푼다.
 	///   박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않고 EXIF 방향은 따른다. (원본과 같은 3D 텍스처 관례)
 	///   데스크탑은 PNG, JPEG, WebP, GIF 의 첫 장, BMP, ICO 를 푼다. (AVIF 와 SVG 는 실패, 웹은 브라우저가 푸는 꼴 모두)
 	/// - 너비 x 높이 x 4 바이트가 한 프레임 몫(with_upload_bytes_per_frame, 기본 4 MiB)을 넘으면 줄 띠로 나눠 프레임마다 하나씩 올린다.
 	///   밉맵은 다 올린 뒤 한 번 짓는다. 나누지 않으면 create_texture 와 같은 길로 올린다. 나눠 올린 것도 화소가 같다.
+	/// - KTX2 바이트(GPU 압축 텍스처)면 create_compressed_texture 로 올린다. (풀지 않고 옮기기만 해 나누지 않는다)
 	/// - 애셋 경로나 주소는 create_texture_async_from_path 가 받는다. (원본은 createTextureAsync 한 함수가 둘 다 받는다)
 	/// - gl 이 엔진 Graphic 이 지은 컨텍스트가 아니면 프레임을 건너 닿을 수 없어 이 자리에서 풀고 올린다. (웹은 실패)
 	///
@@ -1697,6 +1734,20 @@ impl Renderer3D {
 	//==============================================================================
 	pub fn create_texture_async(&self, gl: &crate::GlContext, bytes: Vec<u8>, options: ToonTextureOptions) -> ToonTextureFuture {
 		let mut texture_future = self.create_texture_future(gl, options);
+		if CompressedTexture::is_compressed_texture_bytes(&bytes) {
+			match CompressedTexture::create_from_bytes(&bytes) {
+				Ok(compressed_texture) if texture_future.gl_owner.is_none() => {
+					texture_future.result = Some(self.create_compressed_texture(gl, &compressed_texture, options));
+				}
+				Ok(compressed_texture) => {
+					texture_future.upload = Some(create_compressed_upload(compressed_texture));
+				}
+				Err(error_message) => {
+					texture_future.result = Some(Err(error_message));
+				}
+			}
+			return texture_future;
+		}
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			if texture_future.gl_owner.is_none() {
@@ -3460,6 +3511,44 @@ pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pix
 }
 
 //==============================================================================
+/// 압축 텍스처 올리기. (create_compressed_texture 와 ToonTextureFuture 가 같이 쓴다, 밉맵은 파일에 든 단계만)
+//==============================================================================
+fn upload_compressed_texture(gl: &crate::GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
+	compressed_texture.check_surface_alpha()?;
+	let is_mipmapped = options.is_mipmapped && compressed_texture.get_level_count() > 1;
+	unsafe {
+		let texture = crate::core::glstatecache::create_texture(gl)?;
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		let result = compressed_texture.upload_to_bound_texture(gl, color_space == ColorSpace::Linear && options.is_color_data);
+		if result.is_ok() {
+			apply_texture_filter(gl, options, is_mipmapped);
+		}
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		match result {
+			Ok(()) => {
+				Ok(texture)
+			}
+			Err(error_message) => {
+				crate::core::glstatecache::delete_texture(gl, texture);
+				Err(error_message)
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 올린 압축 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (단계 수는 파일의 것, 한 단계뿐이면 하지 않는다)
+//==============================================================================
+fn apply_compressed_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, compressed_texture: &CompressedTexture, options: ToonTextureOptions) {
+	let level_count = compressed_texture.get_level_count() as u32;
+	if options.is_mipmapped && level_count > 1 {
+		apply_level_texture_quality(gl, texture_quality_tracker, texture, level_count, options);
+	}
+}
+
+//==============================================================================
 /// 다 올린 밉맵 텍스처에 품질(이방성, 해상도 한계)을 걸고 다시 걸기 목록에 넣기. (create_texture 와 ToonTextureFuture 가 같이 쓴다, 밉맵이 아니면 하지 않는다)
 /// - 원본은 올리는 자리에서 건다. 처음 값이면 아무것도 걸지 않아 GL 호출이 같다.
 //==============================================================================
@@ -3467,8 +3556,14 @@ fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker
 	if !options.is_mipmapped {
 		return;
 	}
+	apply_level_texture_quality(gl, texture_quality_tracker, texture, read_texture_level_count(width, height), options);
+}
+
+//==============================================================================
+/// 밉 단계 수를 아는 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (보통 텍스처와 압축 텍스처가 같이 쓴다)
+//==============================================================================
+fn apply_level_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, level_count: u32, options: ToonTextureOptions) {
 	let requested_anisotropy = crate::graphics3d::texturequality::read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
-	let level_count = read_texture_level_count(width, height);
 	let texture_quality = read_texture_quality();
 	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
 	let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
@@ -3493,11 +3588,27 @@ fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker
 //==============================================================================
 unsafe fn apply_texture_parameters(gl: &crate::GlContext, options: ToonTextureOptions) {
 	unsafe {
+		if options.is_mipmapped {
+			gl.generate_mipmap(glow::TEXTURE_2D);
+		}
+		apply_texture_filter(gl, options, options.is_mipmapped);
+	}
+}
+
+//==============================================================================
+/// 묶인 텍스처에 거르기와 감싸기 걸기. (밉맵은 이미 있다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
+/// - `options`: 되풀이, 고르게 읽기.
+/// - `is_mipmapped`: 밉맵으로 줄여 읽을지.
+//==============================================================================
+unsafe fn apply_texture_filter(gl: &crate::GlContext, options: ToonTextureOptions, is_mipmapped: bool) {
+	unsafe {
 		let wrap = if options.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
 		let magnify_filter = if options.is_filtered { glow::LINEAR } else { glow::NEAREST };
 		let mut minify_filter = magnify_filter;
-		if options.is_mipmapped {
-			gl.generate_mipmap(glow::TEXTURE_2D);
+		if is_mipmapped {
 			minify_filter = if options.is_filtered { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST_MIPMAP_NEAREST };
 		}
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
@@ -3521,9 +3632,10 @@ fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorS
 const TOON_TEXTURE_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
 //==============================================================================
-/// 풀린 텍스처 그림. (데스크탑은 곧은 알파 RGBA 픽셀, 웹은 브라우저가 푼 ImageBitmap)
+/// 풀린 텍스처 그림. (데스크탑은 곧은 알파 RGBA 픽셀, 웹은 브라우저가 푼 ImageBitmap, 풀지 않는 압축 텍스처)
 //==============================================================================
 enum ToonTextureSource {
+	Compressed(std::rc::Rc<CompressedTexture>),
 	#[cfg(not(target_arch = "wasm32"))]
 	Pixels(Vec<u8>),
 	#[cfg(target_arch = "wasm32")]
@@ -3541,6 +3653,13 @@ struct ToonTextureUpload {
 	texture: Option<GlTexture>,
 	/// 다음에 올릴 줄.
 	next_row: u32,
+}
+
+//==============================================================================
+/// 올릴 압축 텍스처 짓기. (풀 것이 없어 바로 올릴 차례다)
+//==============================================================================
+fn create_compressed_upload(compressed_texture: std::rc::Rc<CompressedTexture>) -> ToonTextureUpload {
+	ToonTextureUpload { width: compressed_texture.get_width(), height: compressed_texture.get_height(), source: ToonTextureSource::Compressed(compressed_texture), texture: None, next_row: 0 }
 }
 
 /// 웹에서 애셋 주소를 받는 퓨처. (엔진의 공용 받기 fetch_bytes, 바이트와 응답의 content-type)
@@ -3646,6 +3765,12 @@ impl ToonTextureFuture {
 					}
 				};
 				self.decode = None;
+				// 압축 텍스처는 풀 것이 없다.
+				if let Ok((bytes, _)) = &fetch_result {
+					if CompressedTexture::is_compressed_texture_bytes(bytes) {
+						return std::task::Poll::Ready(CompressedTexture::create_from_bytes(bytes).map(create_compressed_upload));
+					}
+				}
 				// 받은 바이트는 바이트 길과 같이 브라우저에 풀기를 맡긴다.
 				match fetch_result.and_then(|(bytes, _)| start_browser_bitmap_decode(&bytes)) {
 					Ok(bitmap_future) => {
@@ -3705,6 +3830,10 @@ unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpl
 			}
 		}
 		match &upload.source {
+			// 압축 텍스처는 나누지 않는다. (poll 이 upload_texture_whole 로 보낸다)
+			ToonTextureSource::Compressed(_) => {
+				return Err(String::from("ToonTextureFuture: 압축 텍스처는 띠로 나눠 올리지 않는다"));
+			}
 			#[cfg(not(target_arch = "wasm32"))]
 			ToonTextureSource::Pixels(pixels) => {
 				let row_bytes = upload.width as usize * 4;
@@ -3736,6 +3865,9 @@ unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpl
 //==============================================================================
 fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
 	match &upload.source {
+		ToonTextureSource::Compressed(compressed_texture) => {
+			upload_compressed_texture(gl, compressed_texture, options, color_space)
+		}
 		#[cfg(not(target_arch = "wasm32"))]
 		ToonTextureSource::Pixels(pixels) => {
 			upload_texture(gl, upload.width, upload.height, pixels, options, color_space)
@@ -3808,11 +3940,18 @@ impl std::future::Future for ToonTextureFuture {
 			this.upload = None;
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 그림 크기가 0 이다")));
 		}
-		let is_split = this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
+		let is_split = !matches!(upload.source, ToonTextureSource::Compressed(_)) && this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
 		if !is_split {
 			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
 			if let Ok(texture) = result {
-				apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+				match &upload.source {
+					ToonTextureSource::Compressed(compressed_texture) => {
+						apply_compressed_texture_quality(gl, &this.texture_quality_tracker, texture, compressed_texture, this.options);
+					}
+					_ => {
+						apply_uploaded_texture_quality(gl, &this.texture_quality_tracker, texture, upload.width, upload.height, this.options);
+					}
+				}
 			}
 			this.close_upload();
 			return std::task::Poll::Ready(result);
@@ -3847,8 +3986,9 @@ impl ToonTextureFuture {
 		if let Some(upload) = self.upload.take() {
 			#[cfg(target_arch = "wasm32")]
 			{
-				let ToonTextureSource::Bitmap(bitmap) = &upload.source;
-				bitmap.close();
+				if let ToonTextureSource::Bitmap(bitmap) = &upload.source {
+					bitmap.close();
+				}
 			}
 			let _ = upload;
 		}
