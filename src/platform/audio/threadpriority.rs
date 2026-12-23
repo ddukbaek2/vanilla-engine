@@ -1,5 +1,5 @@
 //==============================================================================
-//! 소리 스레드 우선순위. (desktop.rs 의 출력 콜백이 그 스레드의 첫 부름에서 한 번 부른다)
+//! 소리 스레드 우선순위. (cpaloutput.rs 의 출력 콜백이 그 스레드의 첫 부름에서 한 번 부른다)
 //! - 원본 크롬은 소리를 그리는 스레드를 ThreadType::kRealtimeAudio 로 둔다. 엔진은 cpal 콜백 스레드가 크롬의 그 스레드(장치 스레드와 WebAudio 그리기)를 맡아 같은 일을 운영체제 API 로 직접 한다.
 //! - 윈도우: 크롬 media/audio/win/audio_low_latency_output_win.cc 의 wasapi_render_thread 는 kRealtimeAudio(base/threading/platform_thread_win.cc, SetThreadPriority THREAD_PRIORITY_TIME_CRITICAL)로 짓고
 //!   WASAPIAudioOutputStream::Run 에서 MMCSS AvSetMmThreadCharacteristics(L"Pro Audio") 와 AvSetMmThreadPriority(AVRT_PRIORITY_CRITICAL) 를 건다. 스레드가 끝날 때 AvRevertMmThreadCharacteristics 로 되돌린다.

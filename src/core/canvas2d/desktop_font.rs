@@ -428,7 +428,7 @@ fn serialize_family_name(family_name: &FamilyName) -> String {
 			return keyword.clone();
 		}
 		FamilyName::Named(name) => {
-			if cfg!(target_os = "macos") && name == "BlinkMacSystemFont" {
+			if cfg!(all(target_os = "macos", not(vanilla_external_platform))) && name == "BlinkMacSystemFont" {
 				"system-ui"
 			}
 			else {

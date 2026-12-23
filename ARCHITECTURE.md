@@ -43,16 +43,19 @@ src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, �
   desktop.rs         winit 0.30 + glutin 0.32 (OpenGL 3.3 코어)
   document.rs        문서(html lang, head 의 meta): 웹은 브라우저 문서, 데스크탑은 엔진이 든 값 (Document, EngineConfiguration.document_language, document_meta_list)
   desktop/           textinput(IME, 클립보드), systemfont(운영체제 글꼴과 대체 글꼴), emojipanel(운영체제 이모티콘 창),
-                     coretextglyph(맥 CoreText 글리프), directwriteglyph(윈도우 DirectWrite 글리프), gamepadhaptics(맥 패드 진동), windowsplatform(윈도우 잠자기 깸, 손가락 판정),
+                     coretextglyph(맥 CoreText 글리프), directwriteglyph(윈도우 DirectWrite 글리프), gamepadreader(gilrs 게임패드 읽개), gamepadhaptics(맥 패드 진동), windowsplatform(윈도우 잠자기 깸, 손가락 판정),
                      windowsinputpane(윈도우 터치 키보드), linuxplatform(리눅스 손가락 판정), waylandframecallback(웨이랜드 가려짐과 수직 동기)
   web.rs             캔버스 + WebGL2 + request_animation_frame + fetch
-  web/               systemfont(브라우저 Canvas2D 로 글자 굽기와 재기), textinput(숨긴 DOM input, 클립보드)
+  web/               systemfont(브라우저 Canvas2D 로 글자 굽기와 재기), textinput(숨긴 DOM input, 클립보드), gamepadreader(navigator.getGamepads())
   external.rs        바깥 갈래의 이음매: 엔진 밖의 크레이트가 구현하는 ExternalPlatform 트레이트와 그것이 주고받는 타입 (늘 컴파일된다)
   external/runner.rs 바깥 갈래의 몸: install_external_platform, 엔진이 도는 루프, 데스크탑과 같은 이름의 함수 묶음 (cfg vanilla_external_platform 일 때만)
+  assetfile.rs       경로로 애셋 파일을 보거나 읽는 길 (데스크탑과 웹은 표준 라이브러리, 바깥은 external/assetfile.rs)
+  external/          assetfile(끼운 플랫폼의 애셋 소스), gamepadreader(끼운 플랫폼의 게임패드), audiooutput(믹서의 손잡이를 플랫폼의 소리 스레드에 넘기기),
+                     systemfont(시스템 글꼴이 없다고 답하는 자리와 글자 렌더 설정)
   nativeframe.rs     데스크탑과 바깥이 같이 쓰는 창을 모르는 프레임 코드 (크기 맞추기, 최대 FPS 차례, 입력 넣기)
   nativeframe/       renderscaler(렌더 배율 상한), preserveddrawingbuffer(드로잉 버퍼 남기기)
   framelimiter.rs    웹 최대 FPS 의 프레임 세기
-  audio/             데스크탑 cpal 위의 엔진 믹서(mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio
+  audio/             네이티브(데스크탑과 바깥)는 엔진 믹서(desktop.rs, mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio. 믹서를 부르는 출력은 데스크탑이 cpal(cpaloutput.rs), 바깥이 external/audiooutput.rs
     decode/          데스크탑 소리 해석 (크롬 decodeAudioData 와 같게: symphonia 0.6, Opus 는 opus-pure, 앞뒤 다듬기, SincResampler, 내리기)
 third_party/         고쳐 쓰는 남의 크레이트 (워크스페이스 밖, 엔진이 경로로 의존한다)
   rustybuzz/         rustybuzz 0.20.1 에 크롬 HarfBuzz 처럼 자리 배율(Face::set_scale, 16.16)과 축 값 정규화를 더한 판
@@ -74,10 +77,10 @@ tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore]
 2. **전역 엔진은 어디서나 꺼낸다.** 엔진은 처음 한 번 만들고 지우지 않는다. Engine::new 가 엔진을 프로그램 끝까지 사는 자리('static, Box::leak)에 두고 &'static Engine 을 준다. 원본 Engine.getEngine() 처럼 Engine::get_engine() 이 만든 직후부터 씬 함수, draw, 컴포넌트, 콜백, async 작업 안 어디서나 같은 엔진을 준다(core/globalengine.rs, 언리얼 GEngine, 고도 Engine 싱글톤 꼴). 엔진의 공개 함수는 모두 &self 이고 고치는 칸은 안쪽 가변성(Cell, RefCell)이라, 씬 함수의 engine 인자(&Engine)와 전역 엔진을 같이 써도 빌림 규칙이 깨지지 않는다(godot-rust 의 Gd 가 bind, bind_mut 으로 빌려 주는 꼴). 매니저와 그래픽은 get_x 가 Ref, get_x_mut 이 RefMut 을 주고, 같은 칸을 고치는 중에 또 빌리면 함수 이름과 칸 이름을 적은 패닉이다. 빌린 것은 한 문장 안에서 쓰고, 씬, 노드, 컴포넌트를 부르기 앞에서는 놓는다(drop). 다른 스레드는 Err(OtherThread)(Engine 은 Sync 가 아니라 &Engine 을 다른 스레드로 보낼 수 없다).
 3. **상속 대신 트레이트와 공통 상태 구조체.** Scene 트레이트 + SceneBase, Component 트레이트 + ComponentBase, Asset 트레이트 + AssetBase. 원본의 Node, ComponentNode, TransformNode, WorldNode 상속 넷은 WorldNode 하나로 합쳤다.
 4. **플랫폼 층을 뗐다.** 창, GL, 입력, 루프, 애셋 바이트, 오디오는 platform 아래에만 있다. 안드로이드, iOS 는 여기에 모듈을 더하면 된다. 갈래는 cfg 로 고르고 셋이다: 데스크탑(기본), 웹(wasm32), 바깥.
-   **바깥 갈래**는 이 저장소에 구현을 둘 수 없는 기기의 자리다. 그 기기로 짓는 빌드의 rustflags 에 `--cfg vanilla_external_platform` 을 주면 데스크탑 갈래와 winit, glutin, arboard 가 빠지고, 따로 둔 크레이트가 구현한 `ExternalPlatform` 하나를 게임의 시작 파일이 `install_external_platform` 으로 끼운다. 데스크탑과 웹은 전과 같은 함수를 바로 불러 드는 비용이 없고 게임 코드도 바뀌지 않는다.
+   **바깥 갈래**는 이 저장소에 구현을 둘 수 없는 기기의 자리다. 그 기기로 짓는 빌드의 rustflags 에 `--cfg vanilla_external_platform` 을 주면 데스크탑 갈래와 winit, glutin, arboard, gilrs, cpal, sys-locale, 운영체제 글꼴 의존이 빠지고, 따로 둔 크레이트가 구현한 `ExternalPlatform` 하나를 게임의 시작 파일이 `install_external_platform` 으로 끼운다. 데스크탑과 웹은 전과 같은 함수를 바로 불러 드는 비용이 없고 게임 코드도 바뀌지 않는다.
    루프는 엔진이 돈다. 플랫폼은 사건을 내고(poll_events) 화면을 넘기기(present_screen)만 해서, 프레임 차례와 최대 FPS, 렌더 배율, 캔버스 비 제한, 멈춤의 차례가 기기마다 달라지지 않는다. 트레이트에는 OpenGL 이 드러나지 않고 화면을 만들 때 돌려주는 `PlatformGraphicSource` 의 값 하나에만 있다.
    기능(feature)이 아니라 cfg 인 까닭은 어떤 기계로 짓는지가 빌드 전체에 한 번 걸려야 하기 때문이다(기능은 의존하는 크레이트 하나가 켜도 섞여 들어온다). `target_os` 로 가른 데스크탑 전용 코드에는 `not(vanilla_external_platform)` 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있다.
-   지금 바깥 갈래에서 플랫폼에 묻는 것은 화면, 사건, 멈춤, 끝내기, 현지 시각, 주소 열기다. 글꼴과 글자, 소리, 게임패드, 언어, 파일은 아직 데스크탑과 같은 운영체제 코드로 돈다.
+   지금 바깥 갈래에서 플랫폼에 묻는 것은 화면, 사건, 멈춤, 끝내기, 게임패드, 소리 출력, 시스템 언어, 애셋 파일(PlatformAssetSource), LocalStorage 의 폴더, 현지 시각, 주소 열기다. 소리는 엔진 믹서가 섞고 플랫폼은 받은 손잡이로 표본을 채우기만 한다. 멈춤은 프레임 사이에서만 한다: Hidden 알리기(게임은 여기서 저장을 끝낸다), 믹서 멈춤, complete_suspend(돌아올 때까지 GL 을 부르지 않는다), Visible 과 씬의 두 복원 함수, 화면 상태 다시 읽기. 계정이 바뀐 것은 플랫폼이 아니라 PlatformService::take_user_changed 가 알리고 엔진이 PageEvent::UserChanged 로 넘긴다. 시스템 글꼴은 없다. 글자는 어떤 기기에서나 리눅스와 같은 길(skrifa 윤곽, 해석적 AA)로 그리고, 올리지 않은 이름은 엔진 기본 글꼴이다.
 5. **성능 기능은 엔진 기본.** 묶어 그리기와 화면 밖 거르기를 기본으로 켠다. (원본도 같이 기본 켬으로 바꿨다)
 6. **ECS 로 가지 않는다.** 원본의 씬, 노드, 컴포넌트 꼴을 그대로 둬서 vanilla.js 게임을 옮기기 쉽게 한다.
 7. **2D 와 3D 는 GL 컨텍스트 하나를 같이 쓴다.** (원본 원칙 그대로) 원본 3D 씬은 자체 rAF 를 돌지만 러스트 판은 씬의 pre_draw 에서 그림자, 씬, 블룸 패스를 그리고 `graphic.restore_render_state()` 뒤에 2D 를 그린다. 2D 그리기 사이에 끼우는 3D 는 `Graphic.run_external_pass` 로 감싼다. (노드 사각형 안의 툰 3D 는 ToonView3D 가 이 길로 그린다, 원본과 같다) 데스크탑 GL 설정은 깊이 24, 스텐실 8 이다. (examples/modelviewer.rs)
@@ -90,7 +93,7 @@ EngineRunner (플랫폼이 들고 프레임마다 부른다)
 │   ├── EngineConfiguration
 │   ├── TimeManager, ViewManager
 │   ├── InputManager
-│   │   ├── GamepadManager (데스크탑 gilrs, 웹 navigator.getGamepads(), 첫 tick 에 연다)
+│   │   ├── GamepadManager (데스크탑 gilrs, 웹 navigator.getGamepads(), 바깥은 끼운 플랫폼, 첫 tick 에 연다)
 │   │   ├── InputActions (입력 동작, tick 에서 갱신)
 │   │   └── TextInput (글 입력 줄, 입력 필드가 꺼내 쓴다)
 │   ├── PointerCursor (켜져 있으면 프레임 끝에 커서를 플랫폼에 넘긴다)

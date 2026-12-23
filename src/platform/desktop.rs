@@ -91,6 +91,7 @@ mod linuxplatform;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 mod waylandframecallback;
 pub use textinput::{read_clipboard_text, read_clipboard_text_with_callback, read_optional_clipboard_text_with_callback, write_clipboard_text};
+pub(crate) mod gamepadreader;
 #[cfg(target_os = "macos")]
 pub mod gamepadhaptics;
 pub mod systemfont;
@@ -2168,6 +2169,15 @@ fn load_window_icon(icon_path: &std::path::Path) -> Result<Icon, String> {
 	let icon_width = icon_image.width();
 	let icon_height = icon_image.height();
 	Icon::from_rgba(icon_image.into_raw(), icon_width, icon_height).map_err(|error| format!("창 아이콘 생성 실패: {}", error))
+}
+
+
+//==============================================================================
+/// 사용자가 선호하는 언어 목록. (앞선 것부터, sys-locale)
+/// - 윈도우 GetUserPreferredUILanguages, 맥 CFLocaleCopyPreferredLanguages, 리눅스 LANGUAGE(콜론으로 여럿) → LC_ALL → LC_MESSAGES → LANG.
+//==============================================================================
+pub(crate) fn read_language_tag_list() -> Vec<String> {
+	sys_locale::get_locales().collect()
 }
 
 #[cfg(test)]

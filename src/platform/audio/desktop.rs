@@ -1,6 +1,7 @@
 //==============================================================================
-//! 데스크탑 오디오 백엔드. (윈도우, 맥, 리눅스, cpal 출력 위의 엔진 믹서)
-//! - AudioContext 자리: cpal 로 기본 출력 장치를 열고 그 표본율로 도는 믹서(mixer.rs). 장치가 없으면 한 번 알리고 다시 열지 않는다.
+//! 네이티브 오디오 백엔드. (데스크탑과 바깥 갈래, 소리 출력 위의 엔진 믹서)
+//! - AudioContext 자리: 소리 출력을 열고 그 표본율로 도는 믹서(mixer.rs). 출력이 없으면 한 번 알리고 다시 열지 않는다.
+//!   출력은 데스크탑이 cpal(cpaloutput.rs), 바깥 갈래가 끼운 플랫폼(platform/external/audiooutput.rs)이다. 둘 다 StreamManager 라는 같은 이름이다.
 //!   브라우저 자동재생 정책이 없어서 user gesture 는 처음부터 있는 것으로 둔다. sample_rate(), current_time() 은 웹 AudioContext 와 같은 이름이다.
 //! - 노드 그래프는 원본 WebAudio 와 같고 셈도 크롬과 같다. (mixer.rs 머리 주석)
 //!   AudioPlayer 하나 = 소스 + GainNode (+ 0 이 아닌 좌우를 처음 걸면 StereoPannerNode), 내보낼 곳(AudioOutputNode)을 주면 그 버스로, 없으면 출력으로.
@@ -8,7 +9,6 @@
 //!   원본 WebAudio 처럼 이어진 플레이어가 있는 동안 버스가 살아 있다. 손잡이가 모두 없어지면 노드를 뺀다.
 //! - 컨텍스트 멈춤(SoundSystem 이 음소거 동안 부른다): 믹서가 그리기를 멈춰 소리와 시계가 그 자리에서 선다. (원본 AudioContext.suspend) resume 이 다시 돌린다.
 //! - 컨텍스트 시계(get_audio_context_time)는 그린 시간이다. (원본 currentTime, 128 프레임 퀀텀마다 128 / 표본율 초씩 오른다)
-//! - 스트림은 관리 스레드가 든다. 장치가 빠지면(맥이 아니면 기본 장치가 바뀌어도) 같은 믹서로 기본 장치를 다시 연다. (원본 크롬도 기본 장치를 따라간다)
 //! - AudioBuffer 자리: 푼 소리를 Arc 로 든다. 복제는 값싸다. 해석은 decode 가 원본의 크롬 decodeAudioData 와 같게 한다.
 //!   (webm, ogg 의 Opus 와 Vorbis, mp3, wav, flac, m4a 와 aac 의 AAC. 앞뒤 다듬기, 44100Hz, WebAudio 스피커 규칙으로 내린 1 채널이나 2 채널)
 //! - AudioStream 자리: 스트리밍으로 읽은 소리. (원본 AudioLoadType.streaming, 압축된 자리(파일 경로나 바이트)와 다듬기 계획만 든다)
@@ -20,20 +20,24 @@
 //!   파형의 대역 제한 표(PeriodicWave)는 원본 컨텍스트처럼 표본율마다 한 번 지어 둔다.
 //==============================================================================
 use super::audioparam::ParamAutomation;
+#[cfg(not(vanilla_external_platform))]
+use super::cpaloutput::StreamManager;
 use super::decode::stream::StreamMedia;
-use super::mixer::{AudioBufferData, MixerCommand, MixerRenderer, MixerShared};
+use super::mixer::{AudioBufferData, MixerCommand, MixerShared};
 use super::streaming::{create_stream_start, spawn_stream_feeder, AudioStreamData};
 use super::oscillator::{OscillatorType, PeriodicWave};
 use super::pannermath::PannerSettings;
 use super::{GainAutomation, ListenerParam, PannerParam};
 use crate::core::audiomanager::AudioManagerState;
+use crate::platform::assetfile;
 use crate::misc::beepplayer::{BeepEnvelope, BeepWaveform, BEEP_FLOOR_VOLUME};
+#[cfg(vanilla_external_platform)]
+use crate::platform::external::audiooutput::StreamManager;
 use crate::resource::audioasset::{AudioAsset, AudioLoadType, AUTOMATIC_STREAMING_BYTE_THRESHOLD};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -273,7 +277,7 @@ pub fn create_audio_platform_state() -> AudioPlatformState {
 }
 
 //==============================================================================
-/// 오디오 컨텍스트 생성. (cpal 기본 출력 장치를 그 기본 설정으로 열고 믹서를 소리 스레드에 넘긴다)
+/// 오디오 컨텍스트 생성. (소리 출력을 열고 믹서를 소리 스레드에 넘긴다)
 //==============================================================================
 pub fn create_audio_context(audio_platform_state: &mut AudioPlatformState) -> Option<AudioContext> {
 	if audio_platform_state.is_audio_context_failed {
@@ -301,217 +305,6 @@ pub fn create_audio_context(audio_platform_state: &mut AudioPlatformState) -> Op
 			None
 		}
 	}
-}
-
-/// 장치를 살피는 간격. (빠지거나 바뀐 장치로 스트림을 다시 연다)
-const STREAM_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-
-//==============================================================================
-/// 출력 스트림 관리자. (스트림을 든 스레드, 장치가 빠지면(그리고 맥이 아니면 기본 장치가 바뀌면) 같은 믹서로 스트림을 다시 연다)
-/// - 원본 크롬도 기본 장치를 따라간다. 컨텍스트를 버리면 스레드가 스트림을 닫고 끝난다.
-//==============================================================================
-struct StreamManager {
-	should_stop: Arc<AtomicBool>,
-}
-
-impl StreamManager {
-	//==============================================================================
-	/// 시작. (스레드에서 첫 스트림을 열고 그 결과를 기다린다)
-	//==============================================================================
-	fn start(command_receiver: std::sync::mpsc::Receiver<MixerCommand>, shared: Arc<MixerShared>) -> Result<StreamManager, String> {
-		let should_stop = Arc::new(AtomicBool::new(false));
-		let thread_should_stop = should_stop.clone();
-		let (result_sender, result_receiver) = channel::<Result<(), String>>();
-		std::thread::Builder::new().name(String::from("vanilla-audio-stream")).spawn(move || {
-			let renderer = Arc::new(std::sync::Mutex::new(MixerRenderer::new(command_receiver, shared, 0.0)));
-			let needs_restart = Arc::new(AtomicBool::new(false));
-			let mut running_stream = match open_output_stream(&renderer, &needs_restart) {
-				Ok(running_stream) => {
-					let _ = result_sender.send(Ok(()));
-					running_stream
-				}
-				Err(error) => {
-					let _ = result_sender.send(Err(error));
-					return;
-				}
-			};
-			loop {
-				std::thread::sleep(STREAM_CHECK_INTERVAL);
-				if thread_should_stop.load(Ordering::Acquire) {
-					break;
-				}
-				let should_reopen = needs_restart.swap(false, Ordering::AcqRel) || has_default_device_changed(&running_stream);
-				if should_reopen {
-					drop(running_stream);
-					match open_output_stream(&renderer, &needs_restart) {
-						Ok(reopened_stream) => {
-							running_stream = reopened_stream;
-						}
-						Err(error) => {
-							eprintln!("AudioManager: 소리 장치를 다시 열지 못했습니다. ({})", error);
-							// 다음 간격에 다시 해 본다.
-							needs_restart.store(true, Ordering::Release);
-							running_stream = RunningStream::empty();
-						}
-					}
-				}
-			}
-		}).map_err(|error| format!("{}", error))?;
-		result_receiver.recv().map_err(|error| format!("{}", error))??;
-		Ok(StreamManager {
-			should_stop,
-		})
-	}
-}
-
-impl Drop for StreamManager {
-	//==============================================================================
-	/// 스레드에 멈추라고 알린다. (다음 살피는 간격에 스트림을 닫고 끝난다)
-	//==============================================================================
-	fn drop(&mut self) {
-		self.should_stop.store(true, Ordering::Release);
-	}
-}
-
-//==============================================================================
-/// 열린 스트림. (장치 이름표와 표본율, 스트림을 버리면 닫힌다)
-//==============================================================================
-struct RunningStream {
-	_stream: Option<cpal::Stream>,
-	#[cfg_attr(target_os = "macos", allow(dead_code))]
-	device_id: String,
-	#[cfg_attr(target_os = "macos", allow(dead_code))]
-	sample_rate: u32,
-}
-
-impl RunningStream {
-	//==============================================================================
-	/// 스트림 없는 자리. (다시 열지 못한 동안 든다)
-	//==============================================================================
-	fn empty() -> RunningStream {
-		RunningStream {
-			_stream: None,
-			device_id: String::new(),
-			sample_rate: 0,
-		}
-	}
-}
-
-//==============================================================================
-/// 기본 출력 장치가 바뀌었는지. (이름표나 표본율, 맥은 재생 중에 장치를 물으면 소리가 튀어 묻지 않고 빠짐 오류로만 다시 연다)
-//==============================================================================
-#[cfg(not(target_os = "macos"))]
-fn has_default_device_changed(running_stream: &RunningStream) -> bool {
-	let Some(device) = cpal::default_host().default_output_device() else {
-		return false;
-	};
-	let Ok(supported_config) = device.default_output_config() else {
-		return false;
-	};
-	read_device_id(&device) != running_stream.device_id || supported_config.sample_rate() != running_stream.sample_rate
-}
-
-//==============================================================================
-/// 기본 출력 장치가 바뀌었는지. (맥은 묻지 않고 늘 false, 빠짐 오류로만 다시 연다)
-//==============================================================================
-#[cfg(target_os = "macos")]
-fn has_default_device_changed(_running_stream: &RunningStream) -> bool {
-	false
-}
-
-//==============================================================================
-/// 장치 이름표 문자열. (읽지 못하면 빈 문자열)
-//==============================================================================
-fn read_device_id(device: &cpal::Device) -> String {
-	device.id().map(|device_id| format!("{}", device_id)).unwrap_or_default()
-}
-
-//==============================================================================
-/// 기본 출력 장치를 열어 스트림 짓기. (장치의 표본 꼴마다 실수 믹서 출력을 그 꼴로 바꿔 낸다, 표본율이 바뀌었으면 믹서에 알린다)
-//==============================================================================
-fn open_output_stream(renderer: &Arc<std::sync::Mutex<MixerRenderer>>, needs_restart: &Arc<AtomicBool>) -> Result<RunningStream, String> {
-	let host = cpal::default_host();
-	let device = host.default_output_device().ok_or_else(|| String::from("기본 출력 장치가 없습니다"))?;
-	let supported_config = device.default_output_config().map_err(|error| format!("{}", error))?;
-	let sample_format = supported_config.sample_format();
-	let stream_config = supported_config.config();
-	let sample_rate = stream_config.sample_rate;
-	if let Ok(mut renderer) = renderer.lock() {
-		renderer.set_sample_rate(sample_rate as f64);
-	}
-	let stream = match sample_format {
-		cpal::SampleFormat::F32 => build_output_stream::<f32>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::F64 => build_output_stream::<f64>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::I16 => build_output_stream::<i16>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::I32 => build_output_stream::<i32>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::U16 => build_output_stream::<u16>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::U8 => build_output_stream::<u8>(&device, stream_config, renderer, needs_restart),
-		cpal::SampleFormat::I8 => build_output_stream::<i8>(&device, stream_config, renderer, needs_restart),
-		other => {
-			return Err(format!("표본 꼴 {} 은 받지 않습니다", other));
-		}
-	}?;
-	stream.play().map_err(|error| format!("{}", error))?;
-	Ok(RunningStream {
-		_stream: Some(stream),
-		device_id: read_device_id(&device),
-		sample_rate,
-	})
-}
-
-//==============================================================================
-/// 꼴 하나로 스트림 짓기. (믹서가 실수로 채운 것을 장치 꼴로 바꾼다. 장치가 빠지면 다시 열라고 알리고, 그 밖의 오류는 한 번만 알린다)
-/// - 믹서는 스트림을 다시 열 때만 잠깐 잠긴다. 소리 스레드는 기다리지 않고 그 동안 0 을 낸다.
-/// - 콜백 스레드의 첫 부름에서 크롬의 소리 스레드와 같은 우선순위로 올린다. (threadpriority.rs)
-//==============================================================================
-fn build_output_stream<T>(device: &cpal::Device, stream_config: cpal::StreamConfig, renderer: &Arc<std::sync::Mutex<MixerRenderer>>, needs_restart: &Arc<AtomicBool>) -> Result<cpal::Stream, String>
-where
-	T: cpal::SizedSample + cpal::FromSample<f32>,
-{
-	let channel_count = stream_config.channels as usize;
-	let mut float_output: Vec<f32> = Vec::new();
-	let is_error_reported = Arc::new(AtomicBool::new(false));
-	let callback_renderer = renderer.clone();
-	let error_needs_restart = needs_restart.clone();
-	let sample_rate = stream_config.sample_rate;
-	let mut is_thread_promoted = false;
-	device.build_output_stream::<T, _, _>(
-		stream_config,
-		move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
-			if !is_thread_promoted {
-				is_thread_promoted = true;
-				super::threadpriority::promote_current_thread(output.len() / channel_count.max(1), sample_rate);
-			}
-			if float_output.len() < output.len() {
-				float_output.resize(output.len(), 0.0);
-			}
-			let float_slice = &mut float_output[..output.len()];
-			match callback_renderer.try_lock() {
-				Ok(mut renderer) => {
-					renderer.render_interleaved(float_slice, channel_count);
-				}
-				Err(_) => {
-					float_slice.fill(0.0);
-				}
-			}
-			for (sample, value) in output.iter_mut().zip(float_slice.iter()) {
-				*sample = T::from_sample(*value);
-			}
-		},
-		move |error| {
-			match error.kind() {
-				cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
-					error_needs_restart.store(true, Ordering::Release);
-				}
-				_ => {
-					if !is_error_reported.swap(true, Ordering::Relaxed) {
-						eprintln!("AudioManager: 소리 장치 오류. ({})", error);
-					}
-				}
-			}
-		},
-		None,
-	).map_err(|error| format!("{}", error))
 }
 
 //==============================================================================
@@ -929,7 +722,7 @@ pub fn load_audio_file(audio_asset: &Rc<AudioAsset>, asset_path: &Path, load_typ
 			true
 		}
 		AudioLoadType::Automatic => {
-			std::fs::metadata(asset_path).map(|metadata| metadata.len() > AUTOMATIC_STREAMING_BYTE_THRESHOLD).unwrap_or(false)
+			assetfile::read_file_length(asset_path).map(|byte_length| byte_length > AUTOMATIC_STREAMING_BYTE_THRESHOLD).unwrap_or(false)
 		}
 		AudioLoadType::DecompressOnLoad => {
 			false
@@ -938,7 +731,7 @@ pub fn load_audio_file(audio_asset: &Rc<AudioAsset>, asset_path: &Path, load_typ
 	if is_streamed {
 		return match AudioStreamData::open(StreamMedia::File(asset_path.to_path_buf())) {
 			Ok(audio_stream_data) => {
-				crate::base::platform::record_loaded_file(&asset_path.to_string_lossy(), std::fs::metadata(asset_path).map(|metadata| metadata.len()).unwrap_or(0));
+				crate::base::platform::record_loaded_file(&asset_path.to_string_lossy(), assetfile::read_file_length(asset_path).unwrap_or(0));
 				audio_asset.set_audio_stream(AudioStream { data: Arc::new(audio_stream_data) });
 				Ok(())
 			}
@@ -949,7 +742,7 @@ pub fn load_audio_file(audio_asset: &Rc<AudioAsset>, asset_path: &Path, load_typ
 			}
 		};
 	}
-	let decode_result = std::fs::read(asset_path).map_err(|error| format!("{}", error)).and_then(|bytes| {
+	let decode_result = assetfile::read_file(asset_path).map_err(|error| format!("{}", error)).and_then(|bytes| {
 		crate::base::platform::record_loaded_file(&asset_path.to_string_lossy(), bytes.len() as u64);
 		create_audio_buffer(&bytes)
 	});
@@ -1097,6 +890,7 @@ fn to_oscillator_type(beep_waveform: BeepWaveform) -> OscillatorType {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::platform::audio::mixer::MixerRenderer;
 	use std::sync::mpsc::channel;
 
 	//==============================================================================
@@ -1186,6 +980,88 @@ mod tests {
 			}
 			println!("{}: 가장 큰 차이 {:e}", name, maximum_difference);
 		}
+	}
+
+	//==============================================================================
+	/// 바깥 갈래: 끼운 플랫폼의 손잡이로 받은 표본이, 같은 비프를 믹서로 바로 그린 표본과 비트까지 같다. 매니저를 버리면 소리를 끝낸다.
+	//==============================================================================
+	#[cfg(vanilla_external_platform)]
+	#[test]
+	fn external_platform_receives_mixer_samples() {
+		use crate::{install_external_platform, AudioManager, BeepPlayer, ExternalPlatform, PlatformAudioRenderer, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState};
+
+		#[derive(Default)]
+		struct SoundState {
+			audio_renderer: Option<PlatformAudioRenderer>,
+			stop_count: u32,
+		}
+
+		struct SoundPlatform(Rc<RefCell<SoundState>>);
+
+		impl ExternalPlatform for SoundPlatform {
+			fn get_name(&self) -> &str {
+				"sound"
+			}
+
+			fn create_screen(&mut self, _screen_request: &PlatformScreenRequest) -> Result<PlatformGraphicSource, String> {
+				Err(String::from("no screen"))
+			}
+
+			fn read_screen_state(&self) -> PlatformScreenState {
+				PlatformScreenState::default()
+			}
+
+			fn poll_events(&mut self, _event_list: &mut Vec<PlatformEvent>) {
+			}
+
+			fn present_screen(&mut self) -> Result<(), String> {
+				Ok(())
+			}
+
+			fn start_audio(&mut self, audio_renderer: PlatformAudioRenderer) -> Result<(), String> {
+				audio_renderer.set_sample_rate(44100.0);
+				self.0.borrow_mut().audio_renderer = Some(audio_renderer);
+				Ok(())
+			}
+
+			fn stop_audio(&mut self) {
+				self.0.borrow_mut().stop_count += 1;
+			}
+		}
+
+		const CONTEXT_RATE: f64 = 44100.0;
+		const FIRST_FRAME_COUNT: usize = 1000;
+		const SECOND_FRAME_COUNT: usize = 6000;
+		let sound_state = Rc::new(RefCell::new(SoundState::default()));
+		install_external_platform(Box::new(SoundPlatform(sound_state.clone())));
+		let audio_manager = AudioManager::new();
+		audio_manager.resume_context();
+		assert_eq!(audio_manager.get_audio_context().as_deref().map(|audio_context| audio_context.sample_rate()), Some(CONTEXT_RATE as f32));
+		let second_audio_manager = AudioManager::new();
+		second_audio_manager.resume_context();
+		assert!(second_audio_manager.get_audio_context().is_none(), "소리는 한 번에 하나만 낸다");
+		let audio_renderer = sound_state.borrow().audio_renderer.clone().unwrap();
+		let mut output = vec![9.0f32; (FIRST_FRAME_COUNT + SECOND_FRAME_COUNT) * 2];
+		audio_renderer.render_interleaved(&mut output[..FIRST_FRAME_COUNT * 2], 2);
+		let call_time = audio_manager.get_audio_context().as_deref().unwrap().current_time();
+		BeepPlayer::new(&audio_manager, 0.5).play_tone(660.0, 0.05, BeepWaveform::Square, 0.01, 1.0);
+		audio_renderer.render_interleaved(&mut output[FIRST_FRAME_COUNT * 2..], 2);
+
+		let (command_sender, command_receiver) = channel();
+		let mut renderer = MixerRenderer::new(command_receiver, Arc::new(MixerShared::new(CONTEXT_RATE)), CONTEXT_RATE);
+		let mut expected_output = vec![9.0f32; output.len()];
+		renderer.render_interleaved(&mut expected_output[..FIRST_FRAME_COUNT * 2], 2);
+		let beep_envelope = BeepEnvelope::create(660.0, 0.05, BeepWaveform::Square, 0.01, 0.5, 1.0);
+		let periodic_wave = get_periodic_wave(&mut Vec::new(), OscillatorType::Square, CONTEXT_RATE as f32);
+		command_sender.send(create_beep_command(&beep_envelope, periodic_wave, call_time).unwrap()).unwrap();
+		renderer.render_interleaved(&mut expected_output[FIRST_FRAME_COUNT * 2..], 2);
+		assert_eq!(output.iter().map(|sample| sample.to_bits()).collect::<Vec<u32>>(), expected_output.iter().map(|sample| sample.to_bits()).collect::<Vec<u32>>());
+		assert!(output[..FIRST_FRAME_COUNT * 2].iter().all(|sample| *sample == 0.0));
+		assert!(output.iter().any(|sample| sample.abs() > 0.1));
+
+		assert_eq!(sound_state.borrow().stop_count, 0);
+		drop(audio_manager);
+		assert_eq!(sound_state.borrow().stop_count, 1);
 	}
 
 	//==============================================================================

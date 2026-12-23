@@ -95,7 +95,7 @@ impl Image {
 	/// 읽어 푼 그림. 파일을 읽지 못하거나 풀지 못하면 그 까닭을 담은 Err.
 	//==============================================================================
 	pub fn load(path: &Path) -> Result<Rc<Image>, String> {
-		let bytes = std::fs::read(path).map_err(|error| format!("이미지 읽기 실패 ({}): {}", path.display(), error))?;
+		let bytes = crate::platform::assetfile::read_file(path).map_err(|error| format!("이미지 읽기 실패 ({}): {}", path.display(), error))?;
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			crate::base::platform::record_loaded_file(&path.to_string_lossy(), bytes.len() as u64);

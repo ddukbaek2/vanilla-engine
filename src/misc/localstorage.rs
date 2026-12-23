@@ -3,6 +3,7 @@
 //! - 원본 misc/localstorage.js 를 옮긴 것이다. 문자열 키에 문자열 값을 영구 저장하는 정적 함수 묶음이다.
 //! - 저장하는 곳:
 //!   웹(wasm32): 원본처럼 window.localStorage. (출처(origin)마다 따로, 키를 그대로 쓴다)
+//!   바깥 갈래: 끼운 플랫폼이 정한 폴더(ExternalPlatform::get_storage_directory)의 localstorage.json. 정하지 않았으면 메모리에 대신 둔다. (is_memory_fallback)
 //!   데스크탑: 앱 폴더의 localstorage.json 하나. (키 → 문자열 값의 JSON 객체, 쓸 때마다 바로 저장한다)
 //!     윈도우   %APPDATA%\{앱 이름}\localstorage.json
 //!     맥       $HOME/Library/Application Support/{앱 이름}/localstorage.json
@@ -569,10 +570,10 @@ impl LocalStorage {
 	}
 
 	//==============================================================================
-	/// 저장 파일 경로. (데스크탑만, 웹은 None)
+	/// 저장 파일 경로. (데스크탑과, 플랫폼이 폴더를 정한 바깥 갈래만. 웹은 None)
 	///
 	/// # 돌려줌
-	/// 저장 파일 경로. (데스크탑은 늘 Some, 웹은 None)
+	/// 저장 파일 경로. (데스크탑은 늘 Some, 웹과 둘 폴더가 없는 바깥 갈래는 None)
 	//==============================================================================
 	pub fn get_storage_file_path() -> Option<PathBuf> {
 		storage_backend::get_storage_file_path()
@@ -1178,6 +1179,7 @@ mod storage_backend {
 	/// 데스크탑 저장소 상태. (entries 는 처음 쓸 때 파일에서 읽는다)
 	//==============================================================================
 	struct DesktopStorageState {
+		#[cfg_attr(vanilla_external_platform, allow(dead_code))]
 		application_name: Option<String>,
 		storage_directory_path: Option<PathBuf>,
 		entries: Option<DesktopEntries>,
@@ -1196,6 +1198,7 @@ mod storage_backend {
 	//==============================================================================
 	/// 폴더 이름에 못 쓰는 글자를 '_' 로 바꾼다. (비면 "vanilla")
 	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
 	fn sanitize_folder_name(name: &str) -> String {
 		let sanitized_name: String = name
 			.trim()
@@ -1219,6 +1222,7 @@ mod storage_backend {
 	//==============================================================================
 	/// 기본 앱 이름. (실행 파일 이름, 못 읽으면 "vanilla")
 	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
 	fn get_default_application_name() -> String {
 		let executable_path = match std::env::current_exe() {
 			Ok(executable_path) => {
@@ -1241,6 +1245,7 @@ mod storage_backend {
 	//==============================================================================
 	/// 환경 변수 경로. (비었거나 상대 경로면 None)
 	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
 	fn read_directory_variable(variable_name: &str) -> Option<PathBuf> {
 		let variable_value = std::env::var_os(variable_name)?;
 		let directory_path = PathBuf::from(variable_value);
@@ -1253,6 +1258,7 @@ mod storage_backend {
 	//==============================================================================
 	/// 운영체제별 앱 데이터 폴더. (앱 이름을 붙이기 전)
 	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
 	fn get_application_data_directory() -> PathBuf {
 		#[cfg(target_os = "windows")]
 		let data_directory_path = read_directory_variable("APPDATA").or_else(|| read_directory_variable("USERPROFILE").map(|user_profile_path| user_profile_path.join("AppData").join("Roaming")));
@@ -1271,12 +1277,28 @@ mod storage_backend {
 	}
 
 	//==============================================================================
-	/// 저장 파일 경로 계산.
+	/// 저장 파일 경로 계산. (바깥 갈래에서 플랫폼이 폴더를 정하지 않았으면 None 이고 메모리에만 둔다)
 	//==============================================================================
-	fn resolve_storage_file_path(state: &DesktopStorageState) -> PathBuf {
+	fn resolve_storage_file_path(state: &DesktopStorageState) -> Option<PathBuf> {
 		if let Some(storage_directory_path) = &state.storage_directory_path {
-			return storage_directory_path.join(STORAGE_FILE_NAME);
+			return Some(storage_directory_path.join(STORAGE_FILE_NAME));
 		}
+		resolve_default_storage_file_path(state)
+	}
+
+	//==============================================================================
+	/// 폴더를 정하지 않았을 때의 저장 파일 경로. (바깥 갈래: 끼운 플랫폼이 정한 폴더)
+	//==============================================================================
+	#[cfg(vanilla_external_platform)]
+	fn resolve_default_storage_file_path(_state: &DesktopStorageState) -> Option<PathBuf> {
+		crate::platform::read_storage_directory().map(|storage_directory_path| storage_directory_path.join(STORAGE_FILE_NAME))
+	}
+
+	//==============================================================================
+	/// 폴더를 정하지 않았을 때의 저장 파일 경로. (데스크탑: 운영체제의 앱 데이터 폴더 아래 앱 이름의 폴더)
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	fn resolve_default_storage_file_path(state: &DesktopStorageState) -> Option<PathBuf> {
 		let application_name = match &state.application_name {
 			Some(application_name) => {
 				application_name.clone()
@@ -1287,7 +1309,7 @@ mod storage_backend {
 		};
 		let folder_name = sanitize_folder_name(&application_name);
 		let application_data_directory = get_application_data_directory();
-		application_data_directory.join(folder_name).join(STORAGE_FILE_NAME)
+		Some(application_data_directory.join(folder_name).join(STORAGE_FILE_NAME))
 	}
 
 	//==============================================================================
@@ -1396,7 +1418,7 @@ mod storage_backend {
 			let mut state = state_cell.borrow_mut();
 			if state.entries.is_none() {
 				let storage_file_path = resolve_storage_file_path(&state);
-				state.entries = Some(read_entries_from_file(&storage_file_path));
+				state.entries = Some(storage_file_path.as_deref().map(read_entries_from_file).unwrap_or_default());
 			}
 			let entries = state.entries.get_or_insert_with(DesktopEntries::default);
 			reader(entries)
@@ -1404,12 +1426,19 @@ mod storage_backend {
 	}
 
 	//==============================================================================
-	/// 저장 내용을 바꾸고, 바뀌었으면 파일에 쓴다. (writer 가 바뀌었는지를 돌려준다. 파일에 못 썼으면 false)
+	/// 저장 내용을 바꾸고, 바뀌었으면 파일에 쓴다. (writer 가 바뀌었는지를 돌려준다. 파일에 못 썼거나 둘 폴더가 없으면 false)
 	//==============================================================================
 	fn modify_entries(writer: impl FnOnce(&mut DesktopEntries) -> bool) -> bool {
 		DESKTOP_STORAGE_STATE.with(|state_cell| {
 			let mut state = state_cell.borrow_mut();
-			let storage_file_path = resolve_storage_file_path(&state);
+			let storage_file_path = match resolve_storage_file_path(&state) {
+				Some(storage_file_path) => {
+					storage_file_path
+				}
+				None => {
+					return false;
+				}
+			};
 			if state.entries.is_none() {
 				state.entries = Some(read_entries_from_file(&storage_file_path));
 			}
@@ -1450,7 +1479,7 @@ mod storage_backend {
 	pub fn get_storage_file_path() -> Option<PathBuf> {
 		DESKTOP_STORAGE_STATE.with(|state_cell| {
 			let state = state_cell.borrow();
-			Some(resolve_storage_file_path(&state))
+			resolve_storage_file_path(&state)
 		})
 	}
 

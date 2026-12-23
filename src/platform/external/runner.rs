@@ -2,7 +2,7 @@
 //! 바깥 갈래의 몸. (cfg vanilla_external_platform 일 때 데스크탑 갈래 대신 들어간다)
 //! - 데스크탑, 웹과 같은 이름의 함수를 낸다. 몸은 끼워 둔 ExternalPlatform 하나에 묻는 것이 전부이고, 창에만 있는 일(커서, 제목, 창 크기, 클립보드)은 아무것도 하지 않는다.
 //! - 루프: 최대 FPS 차례 기다리기 → 사건 받기 → 게임에 알리기 → 엔진 프레임 → 화면 넘기기. 크기 맞추기와 입력 넣기, 화면 늘이기는 데스크탑과 같은 코드다. (platform/nativeframe.rs)
-//! - 끝: 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
+//! - 끝: 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
 //!
 //! # 예제
 //! 끼운 플랫폼에 화면을 묻기 (어느 갈래에서나 같은 이름이다)
@@ -20,7 +20,7 @@ use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
 use crate::core::inputmanager::InputDevice;
 use crate::core::pointercursor::CursorValue;
-use crate::platform::external::{ExternalPlatform, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase};
+use crate::platform::external::{assetfile, audiooutput, ExternalPlatform, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase};
 use crate::platform::nativeframe::{self, NativeFrame};
 use crate::platform::LocalTime;
 use std::cell::RefCell;
@@ -61,6 +61,7 @@ thread_local! {
 /// ```
 //==============================================================================
 pub fn install_external_platform(external_platform: Box<dyn ExternalPlatform>) {
+	assetfile::set_asset_source(external_platform.get_asset_source());
 	EXTERNAL_PLATFORM.with(|platform_slot| {
 		*platform_slot.borrow_mut() = Some(external_platform);
 	});
@@ -69,7 +70,7 @@ pub fn install_external_platform(external_platform: Box<dyn ExternalPlatform>) {
 //==============================================================================
 /// 끼워 둔 플랫폼에 묻기. (끼운 것이 없거나 플랫폼의 함수 안에서 다시 물으면 None)
 //==============================================================================
-fn with_external_platform<R>(platform_function: impl FnOnce(&mut dyn ExternalPlatform) -> R) -> Option<R> {
+pub(super) fn with_external_platform<R>(platform_function: impl FnOnce(&mut dyn ExternalPlatform) -> R) -> Option<R> {
 	EXTERNAL_PLATFORM.with(|platform_slot| {
 		let mut external_platform = platform_slot.try_borrow_mut().ok()?;
 		external_platform.as_mut().map(|external_platform| platform_function(external_platform.as_mut()))
@@ -150,6 +151,7 @@ pub fn run(engine_runner: EngineRunner) -> Result<(), String> {
 	let engine = engine_runner.engine;
 	let result = run_frames(engine_runner);
 	engine.remove_platform_service();
+	audiooutput::stop_audio();
 	with_external_platform(|external_platform| external_platform.shutdown());
 	result
 }
@@ -254,10 +256,12 @@ impl ExternalApplication {
 	}
 
 	//==============================================================================
-	/// 멈췄다 이어 하기. (Hidden 을 알리고 플랫폼의 complete_suspend 가 돌아온 뒤 Visible 과 두 복원 함수를 알리고 화면 상태를 다시 읽는다. 멈춘 동안 그리지 않는다)
+	/// 멈췄다 이어 하기. (Hidden 을 알리고 소리를 멈춘 뒤 플랫폼의 complete_suspend 를 부른다. 돌아오면 Visible 과 두 복원 함수를 알리고 화면 상태를 다시 읽는다. 멈춘 동안 그리지 않는다)
+	/// - 소리는 두 복원 함수의 엔진 복구가 되살린다. (EngineRunner 의 recover_engine_state)
 	//==============================================================================
 	fn suspend(&mut self) {
 		self.update_page_visibility(true);
+		crate::platform::audio::suspend_audio_context(&self.engine_runner.engine.get_audio_manager().get_shared_state());
 		with_external_platform(|external_platform| external_platform.complete_suspend());
 		self.update_page_visibility(false);
 		self.engine_runner.notify_page_process_restored();
@@ -445,7 +449,7 @@ pub fn read_monitor_size(_platform_window: Option<&PlatformWindow>) -> Option<(u
 }
 
 //==============================================================================
-/// 애셋 바이트 읽기. (파일을 그 자리에서 읽고 끝낸다, 읽은 파일은 리소스 사용량에 적는다)
+/// 애셋 바이트 읽기. (끼운 플랫폼의 애셋 소스에서 그 자리에서 읽고 끝낸다, 읽은 파일은 리소스 사용량에 적는다)
 ///
 /// # 인자
 /// - `asset_location`: 읽을 파일 경로. (엔진이 애셋 경로로 만든 것)
@@ -453,7 +457,7 @@ pub fn read_monitor_size(_platform_window: Option<&PlatformWindow>) -> Option<(u
 /// - `_is_no_cache`: 캐시를 거르지 않고 읽을지. (늘 거르지 않아 보지 않아도 같다)
 //==============================================================================
 pub fn request_asset_bytes(asset_location: String, load_handle: AssetLoadHandle, _is_no_cache: bool) {
-	let result = std::fs::read(&asset_location).map_err(|error| format!("애셋 읽기 실패 ({}): {}", asset_location, error));
+	let result = assetfile::read_file(std::path::Path::new(&asset_location)).map_err(|error| format!("애셋 읽기 실패 ({}): {}", asset_location, error));
 	if let Ok(bytes) = &result {
 		crate::base::platform::record_loaded_file(&asset_location, bytes.len() as u64);
 	}
@@ -605,4 +609,18 @@ pub fn read_local_time(minute_offset: f64) -> LocalTime {
 	let now_milliseconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|duration| duration.as_millis() as i64).unwrap_or(0);
 	let epoch_seconds = (now_milliseconds + (minute_offset * 60000.0).round() as i64).div_euclid(1000);
 	with_external_platform(|external_platform| external_platform.read_local_time(epoch_seconds)).flatten().unwrap_or_else(|| crate::platform::civil_from_epoch_seconds(epoch_seconds))
+}
+
+//==============================================================================
+/// 사용자가 선호하는 언어 목록. (끼운 플랫폼이 준 것, 앞선 것부터. 끼운 플랫폼이 없으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_language_tag_list() -> Vec<String> {
+	with_external_platform(|external_platform| external_platform.read_language_tag_list()).unwrap_or_default()
+}
+
+//==============================================================================
+/// LocalStorage 의 파일을 둘 폴더. (플랫폼이 정하지 않았거나 끼운 플랫폼이 없으면 None)
+//==============================================================================
+pub(crate) fn read_storage_directory() -> Option<std::path::PathBuf> {
+	with_external_platform(|external_platform| external_platform.get_storage_directory()).flatten()
 }

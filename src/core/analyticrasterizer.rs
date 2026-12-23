@@ -9,7 +9,7 @@
 //==============================================================================
 
 // 지금은 리눅스 글리프 마스크만 쓴다. (가짜 굵게의 경로 칠하기가 세 운영체제에 붙으면 뺀다)
-#![cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+#![cfg_attr(not(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 
 use rustybuzz::ttf_parser::OutlineBuilder;
 

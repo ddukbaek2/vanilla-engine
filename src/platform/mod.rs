@@ -10,21 +10,26 @@
 //!   save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)
 //! - 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)
 //!   is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)
-//! - 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.
+//! - 경로로 애셋 파일을 보거나 읽는 것은 모두 assetfile 을 지난다. (데스크탑과 웹은 표준 라이브러리의 파일, 바깥은 끼운 플랫폼의 애셋 소스)
+//! - 게임패드 읽개(gamepadreader)는 갈래마다 하나이고 core::gamepadmanager 가 쓴다. (데스크탑 gilrs, 웹 navigator.getGamepads(), 바깥은 끼운 플랫폼)
+//! - 데스크탑의 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.
 //! - 데스크탑만 read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽고, 바깥 갈래는 늘 None 이다)
 //! - 갈래는 셋이고 cfg 로 고른다: 데스크탑(desktop.rs, 기본), 웹(web.rs, wasm32), 바깥(external.rs, rustflags 에 --cfg vanilla_external_platform 을 준 빌드).
 //!   바깥 갈래는 이 저장소 밖의 크레이트가 구현한 ExternalPlatform 하나에 묻는다. 창에만 있는 함수는 같은 이름으로 두되 아무것도 하지 않는다. (external/runner.rs)
 //!   운영체제로 가른 코드(target_os)가 데스크탑의 것이면 not(vanilla_external_platform) 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있어서다.
 //! - 데스크탑과 바깥이 같이 쓰는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 nativeframe.rs 에 있다.
-//! - 바깥 갈래의 글꼴, 글자, 게임패드 진동은 아직 데스크탑의 운영체제 모듈을 그대로 쓴다. (아래 path 로 이은 모듈들)
+//! - 바깥 갈래에는 시스템 글꼴이 없다. 글자는 리눅스와 같은 길(skrifa 윤곽)로 그리고, 올리지 않은 이름은 엔진 기본 글꼴로 그린다. (external/systemfont.rs)
 //! - 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)
 //==============================================================================
-// 오디오 백엔드. (데스크탑 cpal 위의 엔진 믹서, 웹 WebAudio. 두 갈래를 안에서 고른다)
+// 오디오 백엔드. (네이티브는 데스크탑 cpal 이나 바깥 플랫폼의 출력 위의 엔진 믹서, 웹은 WebAudio. 안에서 고른다)
 pub mod audio;
 // 플랫폼 서비스. (출시처와 기기의 계정, 도전 과제, 클라우드 세이브. 비공개 SDK 의 구현은 따로 둔 크레이트에 있다)
 pub mod service;
 // 문서. (html lang 과 head 의 meta, 웹은 브라우저 문서이고 데스크탑은 엔진이 든 값)
 pub mod document;
+// 애셋 파일. (경로로 애셋을 보거나 읽는 길, 데스크탑과 웹은 표준 라이브러리, 바깥 갈래는 끼운 플랫폼의 애셋 소스)
+#[cfg(not(vanilla_external_platform))]
+pub(crate) mod assetfile;
 // 바깥 플랫폼. (엔진 밖에서 끼우는 갈래의 이음매. 트레이트와 타입은 늘 있고, 몸은 cfg vanilla_external_platform 일 때만 들어간다)
 #[cfg(not(target_arch = "wasm32"))]
 pub mod external;
@@ -39,31 +44,18 @@ compile_error!("vanilla_external_platform 은 웹(wasm32) 빌드에 줄 수 없�
 #[cfg(vanilla_external_platform)]
 pub use external::runner::{exit_application, get_window_mode, is_coarse_pointer, is_text_field_focused, open_url, read_canvas_client_position, read_client_native_size, read_clipboard_text, read_clipboard_text_with_callback, read_local_time, read_monitor_size, read_page_query_value, read_safe_area_insets, request_asset_bytes, run, save_capture_file, set_cursor, set_cursor_visible, set_pointer_locked, set_title, set_window_mode, set_window_size, write_clipboard_text, PlatformWindow};
 #[cfg(vanilla_external_platform)]
-pub(crate) use external::runner::{prepare_graphic, read_heap_size_limit, read_heap_usage, read_optional_clipboard_text_with_callback};
-// 바깥 갈래가 아직 데스크탑과 같이 쓰는 운영체제 모듈. (글꼴, 글자, 맥의 게임패드 진동)
+pub(crate) use external::runner::{prepare_graphic, read_heap_size_limit, read_heap_usage, read_language_tag_list, read_optional_clipboard_text_with_callback, read_storage_directory};
 #[cfg(vanilla_external_platform)]
-#[path = "desktop/systemfont.rs"]
-pub mod systemfont;
-#[cfg(all(target_os = "macos", vanilla_external_platform))]
-#[path = "desktop/coretextglyph.rs"]
-pub mod coretextglyph;
-#[cfg(all(target_os = "windows", vanilla_external_platform))]
-#[path = "desktop/directwriteglyph.rs"]
-pub mod directwriteglyph;
-#[cfg(all(target_os = "macos", vanilla_external_platform))]
-#[path = "desktop/gamepadhaptics.rs"]
-pub mod gamepadhaptics;
+pub(crate) use external::{assetfile, gamepadreader, systemfont};
 #[cfg(vanilla_external_platform)]
-pub use systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
-#[cfg(all(target_os = "macos", vanilla_external_platform))]
-pub use gamepadhaptics::{release_disconnected_gamepad_haptics, vibrate_gamepads};
+pub use external::systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
 
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub mod desktop;
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
-pub(crate) use desktop::{prepare_graphic, read_heap_size_limit, read_heap_usage, systemfont};
+pub(crate) use desktop::{gamepadreader, prepare_graphic, read_heap_size_limit, read_heap_usage, read_language_tag_list, systemfont};
 #[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 pub(crate) use desktop::coretextglyph;
 #[cfg(all(target_os = "windows", not(vanilla_external_platform)))]
@@ -86,6 +78,8 @@ pub use web::{get_window_mode, read_monitor_size, set_window_mode, set_window_si
 pub use desktop::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]
 pub use web::is_text_field_focused;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::gamepadreader;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::is_gl_binding_present;
 #[cfg(target_arch = "wasm32")]

@@ -314,6 +314,8 @@ pub enum PageEvent {
 	FullscreenEntered,
 	/// 전체 화면에서 나옴. (set_window_mode(WindowMode::Windowed), 사용자가 Esc 나 운영체제 단추로 나감)
 	FullscreenExited,
+	/// 플랫폼 서비스에 로그인한 사용자가 게임 밖에서 바뀜. (로그아웃, 다른 사용자로 바뀜, PlatformService::take_user_changed. 지금 사용자는 PlatformService::get_signed_in_user)
+	UserChanged,
 }
 
 /// 페이지 이벤트 리스너. (엔진은 약한 참조로 들어, 리스너를 버리면 더 부르지 않는다)
@@ -1165,7 +1167,7 @@ impl Engine {
 	pub fn resolve_asset_path(&self, relative_path: &str) -> PathBuf {
 		for asset_directory_path in &self.engine_configuration.borrow().asset_directory_paths {
 			let candidate_path = asset_directory_path.join(relative_path);
-			if candidate_path.exists() {
+			if crate::platform::assetfile::has_file(&candidate_path) {
 				return candidate_path;
 			}
 		}
@@ -1516,6 +1518,20 @@ impl Engine {
 		let platform_service = self.platform_service.borrow_mut().take();
 		if let Some(mut platform_service) = platform_service {
 			platform_service.shutdown();
+		}
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 갱신. (프레임마다 한 번. 로그인한 사용자가 게임 밖에서 바뀌었으면 PageEvent::UserChanged 를 알린다)
+	//==============================================================================
+	pub(crate) fn update_platform_service(&self) {
+		let is_user_changed = self.with_platform_service(|platform_service| {
+			platform_service.update();
+			platform_service.take_user_changed()
+		});
+		// 리스너가 서비스를 빌릴 수 있게 놓은 뒤에 알린다.
+		if is_user_changed == Some(true) {
+			self.dispatch_page_event(PageEvent::UserChanged);
 		}
 	}
 
@@ -1969,7 +1985,7 @@ impl Engine {
 				];
 				for (weight, font_paths) in path_font_list {
 					for (path_index, font_path) in font_paths.iter().enumerate() {
-						if !font_path.exists() {
+						if !crate::platform::assetfile::has_file(font_path) {
 							continue;
 						}
 						let source = FontFileSource {
@@ -1986,7 +2002,7 @@ impl Engine {
 			}
 			else {
 				for font_path in engine_configuration.fallback_font_paths.iter() {
-					if font_path.exists() {
+					if crate::platform::assetfile::has_file(font_path) {
 						text_string_texture_cache.add_fallback_font_candidate(font_path.clone());
 					}
 				}
@@ -3937,7 +3953,7 @@ impl EngineRunner {
 		}
 
 		// 플랫폼 서비스. (끝난 일의 Promise 를 풀어, 기다리던 작업이 바로 아래 폴링에서 이어 간다)
-		self.engine.with_platform_service(|platform_service| platform_service.update());
+		self.engine.update_platform_service();
 
 		// 깨어난 작업 폴링. (await 다음 줄이 이번 프레임의 시간과 입력을 보고, 바꾼 것이 이번 프레임에 그려진다. 그래픽은 엔진에 있어 with_graphic 이 받는다)
 		if !is_modal_dialog_open {

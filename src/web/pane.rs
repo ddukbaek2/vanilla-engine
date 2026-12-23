@@ -457,7 +457,7 @@ pub fn read_classic_scrollbar_metrics(is_thin: bool) -> Option<ClassicScrollbarM
 			thumb_length_inset: 0.0,
 		})
 	}
-	#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+	#[cfg(all(not(target_arch = "wasm32"), target_os = "macos", not(vanilla_external_platform)))]
 	{
 		if crate::platform::systemfont::is_overlay_scrollbar_preferred() {
 			return None;
@@ -482,7 +482,7 @@ pub fn read_classic_scrollbar_metrics(is_thin: bool) -> Option<ClassicScrollbarM
 			thumb_length_inset: 3.0,
 		})
 	}
-	#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+	#[cfg(all(not(target_arch = "wasm32"), any(not(target_os = "macos"), vanilla_external_platform)))]
 	{
 		let proportion = if is_thin {
 			2.0 / 3.0

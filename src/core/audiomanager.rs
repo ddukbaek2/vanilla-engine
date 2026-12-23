@@ -2,7 +2,7 @@
 //! 오디오 매니저.
 //! - 원본 core/audiomanager.js. 공유 AudioContext 를 들고 AudioPlayer 생성을 맡는다.
 //! - AudioContext 자리는 백엔드가 채운다. (platform/audio)
-//!   데스크탑: cpal 출력 위의 엔진 믹서(platform/audio/mixer.rs, 크롬 WebAudio 와 같은 셈). 처음 쓸 때 소리 장치를 연다. 멈추면(SoundSystem 음소거) 소리와 시계가 원본처럼 그 자리에서 선다.
+//!   데스크탑과 바깥 갈래: 소리 출력(cpal, 바깥은 끼운 플랫폼) 위의 엔진 믹서(platform/audio/mixer.rs, 크롬 WebAudio 와 같은 셈). 처음 쓸 때 소리 장치를 연다. 멈추면(SoundSystem 음소거) 소리와 시계가 원본처럼 그 자리에서 선다.
 //!   웹: 원본과 같은 WebAudio AudioContext. 원본처럼 user gesture 뒤에 만들고, iOS 에서는 복원 뒤 시계를 확인한다.
 //! - 원본처럼 AudioContext 는 늦게 만든다. resume_context() 는 user gesture 전에는 아무것도 하지 않고,
 //!   create_audio_player() 는 user gesture 전이라도 (마지못해) 만든다.

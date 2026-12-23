@@ -9,13 +9,15 @@
 //!   load_audio_file, load_audio_bytes(읽기 방식 AudioLoadType 을 받는다), get_audio_buffer_duration, play_beep_tone,
 //!   AudioStream(스트리밍으로 읽은 소리, get_duration, get_stream_url), AudioPlayerBackend::start_stream_playback, get_stream_time
 //!   suspend_audio_context(컨텍스트 멈춤), get_audio_context_time(컨텍스트 시계), AudioPlayerBackend::set_pan(좌우)
-//! - 데스크탑: cpal 출력 위의 엔진 믹서. (desktop.rs, mixer.rs. 노드 그래프와 셈이 크롬 WebAudio 와 같다) 소리 파일 해석은 크롬 decodeAudioData 와 같게 decode/ 가 한다. (symphonia 0.6, Opus 는 opus-pure)
+//! - 네이티브(데스크탑과 바깥 갈래): 소리 출력 위의 엔진 믹서. 출력은 데스크탑이 cpal(cpaloutput.rs), 바깥 갈래가 끼운 플랫폼의 start_audio(platform/external/audiooutput.rs)다. (desktop.rs, mixer.rs. 노드 그래프와 셈이 크롬 WebAudio 와 같다) 소리 파일 해석은 크롬 decodeAudioData 와 같게 decode/ 가 한다. (symphonia 0.6, Opus 는 opus-pure)
 //!   PannerNode(초안, panner.rs)의 HRTF 는 크롬의 HRTFPanner 와 IRCAM 자료(Composite.flac)를 옮긴 hrtf/ 가 셈한다. (FFT 는 크롬과 같은 rustfft)
 //! - 웹: 원본과 같은 WebAudio 를 web-sys 로 직접 부른다. (web.rs)
 //! - 게임 코드가 이름을 부를 수 있게 AudioContext, AudioBuffer 두 타입만 밖으로 낸다. 나머지는 엔진 안에서만 쓴다.
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 mod audioparam;
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
+mod cpaloutput;
 #[cfg(not(target_arch = "wasm32"))]
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,7 +32,7 @@ mod oscillator;
 mod panner;
 #[cfg(not(target_arch = "wasm32"))]
 mod streaming;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 mod threadpriority;
 /// PannerNode 셈. (초안, 데스크탑 믹서와 experimental::spatialaudio 가 같이 쓴다)
 pub(crate) mod pannermath;

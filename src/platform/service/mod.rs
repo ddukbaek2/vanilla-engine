@@ -245,6 +245,35 @@ pub trait PlatformService {
 	}
 
 	//==============================================================================
+	/// 로그인한 사용자가 게임 밖에서 바뀌었는지 꺼내기. (엔진이 프레임마다 update 뒤에 부르고, 참이면 PageEvent::UserChanged 를 알린다)
+	/// - 기기에서 로그아웃하거나 다른 사용자로 바뀐 것만 참이다. 게임이 부른 sign_in 으로 로그인한 것은 그 Promise 가 알리므로 들지 않는다.
+	/// - 꺼내면 지운다. (바뀔 때마다 한 번만 참)
+	///
+	/// # 돌려줌
+	/// 지난 부름 뒤에 바뀌었으면 true. 구현하지 않으면 false.
+	///
+	/// # 예제
+	/// 로그아웃하면 처음 화면으로 돌아가기
+	/// ```rust
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, EngineConfiguration, PageEvent, PageEventListener};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+	/// 	let is_signed_out = engine.with_platform_service(|service| service.get_signed_in_user().is_none()).unwrap_or(true);
+	/// 	if page_event == PageEvent::UserChanged && is_signed_out {
+	/// 		println!("back to title");
+	/// 	}
+	/// }));
+	/// engine.add_page_event_listener(&page_event_listener);
+	/// ```
+	//==============================================================================
+	fn take_user_changed(&mut self) -> bool {
+		false
+	}
+
+	//==============================================================================
 	/// 도전 과제의 진행도 정하기. (이미 그만큼 채운 도전 과제면 성공으로 끝난다)
 	///
 	/// # 인자
@@ -281,7 +310,7 @@ fn reject_not_supported<T>(operation: &str) -> Promise<Result<T, PlatformService
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::core::engine::{Engine, EngineConfiguration};
+	use crate::core::engine::{Engine, EngineConfiguration, PageEvent, PageEventListener};
 	use std::cell::RefCell;
 	use std::rc::Rc;
 
@@ -291,6 +320,7 @@ mod tests {
 	struct RecordingPlatformService {
 		name: &'static str,
 		is_available: bool,
+		is_user_changed: bool,
 		call_list: Rc<RefCell<Vec<String>>>,
 	}
 
@@ -325,6 +355,13 @@ mod tests {
 		}
 
 		//==============================================================================
+		/// 사용자가 바뀌었는지 꺼내기.
+		//==============================================================================
+		fn take_user_changed(&mut self) -> bool {
+			std::mem::take(&mut self.is_user_changed)
+		}
+
+		//==============================================================================
 		/// 끝.
 		//==============================================================================
 		fn shutdown(&mut self) {
@@ -343,6 +380,7 @@ mod tests {
 			Box::new(RecordingPlatformService {
 				name,
 				is_available,
+				is_user_changed: false,
 				call_list: call_list.clone(),
 			})
 		};
@@ -355,5 +393,24 @@ mod tests {
 		engine.remove_platform_service();
 		engine.remove_platform_service();
 		assert_eq!(*call_list.borrow(), ["first initialize", "first shutdown", "second initialize", "third initialize", "third shutdown"]);
+	}
+	//==============================================================================
+	/// 사용자가 바뀌면 다음 프레임에 한 번만 알리고, 리스너가 서비스를 빌릴 수 있다. (원본 크롬 시험 platformservicechrome 과 같은 검사)
+	//==============================================================================
+	#[test]
+	fn user_change_reaches_page_event_listener() {
+		let engine = Engine::new(EngineConfiguration::new());
+		let call_list = Rc::new(RefCell::new(Vec::new()));
+		engine.set_platform_service(Box::new(RecordingPlatformService { name: "service", is_available: true, is_user_changed: true, call_list })).unwrap();
+		let received_list: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+		let received_list_for_listener = received_list.clone();
+		let page_event_listener: PageEventListener = Rc::new(RefCell::new(move |page_event: PageEvent| {
+			let service_name = engine.with_platform_service(|service| service.get_name().to_string()).unwrap();
+			received_list_for_listener.borrow_mut().push(format!("{:?} {}", page_event, service_name));
+		}));
+		engine.add_page_event_listener(&page_event_listener);
+		engine.update_platform_service();
+		engine.update_platform_service();
+		assert_eq!(*received_list.borrow(), ["UserChanged service"]);
 	}
 }

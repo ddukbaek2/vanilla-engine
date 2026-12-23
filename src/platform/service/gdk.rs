@@ -105,6 +105,8 @@ pub struct GdkPlatformService {
 	is_runtime_initialized: bool,
 	is_service_initialized: bool,
 	signed_in_user: Option<SignedInUser>,
+	/// 기기에서 로그아웃한 사용자를 놓았는지. (take_user_changed 가 꺼낸다)
+	is_user_changed: bool,
 	pending_operation_list: Vec<PendingOperation>,
 }
 
@@ -127,6 +129,7 @@ impl GdkPlatformService {
 			is_runtime_initialized: false,
 			is_service_initialized: false,
 			signed_in_user: None,
+			is_user_changed: false,
 			pending_operation_list: Vec::new(),
 		}
 	}
@@ -494,6 +497,7 @@ impl PlatformService for GdkPlatformService {
 		// 그 사용자의 손잡이를 쓰는 일이 다 끝난 뒤에 놓는다.
 		if is_signed_out && self.pending_operation_list.is_empty() {
 			self.release_user();
+			self.is_user_changed = true;
 		}
 	}
 
@@ -537,6 +541,13 @@ impl PlatformService for GdkPlatformService {
 	//==============================================================================
 	fn get_signed_in_user(&self) -> Option<PlatformUser> {
 		self.signed_in_user.as_ref().map(|signed_in_user| signed_in_user.platform_user.clone())
+	}
+
+	//==============================================================================
+	/// 로그인한 사용자가 게임 밖에서 바뀌었는지 꺼내기. (기기에서 로그아웃해 사용자를 놓았으면 한 번 참)
+	//==============================================================================
+	fn take_user_changed(&mut self) -> bool {
+		std::mem::take(&mut self.is_user_changed)
 	}
 
 	//==============================================================================
@@ -1037,14 +1048,19 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 로그아웃하면 사용자를 놓는다.
+	/// 로그아웃하면 사용자를 놓고 바뀌었다고 한 번 알린다. (게임이 부른 로그인은 바뀐 것으로 치지 않는다)
 	//==============================================================================
 	#[test]
 	fn signed_out_user_is_released() {
 		let mut service = create_signed_in_service();
+		service.update();
+		assert!(!service.take_user_changed());
 		with_fake(|fake| fake.user_state = USER_STATE_SIGNED_OUT);
 		service.update();
 		assert_eq!(service.get_signed_in_user(), None);
+		assert!(service.take_user_changed());
+		service.update();
+		assert!(!service.take_user_changed());
 		assert_eq!(with_fake(|fake| fake.open_handle_count), 1);
 	}
 

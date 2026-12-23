@@ -43,6 +43,8 @@ pub enum PlatformType {
 	IOs,
 	/// 리눅스. (스팀덱이 아닌 것)
 	Linux,
+	/// 게임기. (바깥 플랫폼 갈래로 지은 것, platform/external.rs)
+	Console,
 	/// 위 어느 것도 아닌 것.
 	Unknown,
 }
@@ -52,7 +54,7 @@ impl PlatformType {
 	/// 원본과 같은 이름 글. ("Windows", "macOS" ...)
 	///
 	/// # 돌려줌
-	/// 이름 글. ("Windows", "macOS", "Android", "SteamDeck", "iPadOS", "iOS", "Linux", "Unknown")
+	/// 이름 글. ("Windows", "macOS", "Android", "SteamDeck", "iPadOS", "iOS", "Linux", "Console", "Unknown")
 	//==============================================================================
 	pub fn get_name(&self) -> &'static str {
 		match self {
@@ -76,6 +78,9 @@ impl PlatformType {
 			}
 			PlatformType::Linux => {
 				"Linux"
+			}
+			PlatformType::Console => {
+				"Console"
 			}
 			PlatformType::Unknown => {
 				"Unknown"
@@ -554,11 +559,14 @@ fn read_max_touch_points() -> i32 {
 }
 
 //==============================================================================
-/// 빌드 대상 OS 로 플랫폼 고르기. (데스크탑, 나중의 모바일 빌드)
+/// 빌드 대상 OS 로 플랫폼 고르기. (데스크탑, 나중의 모바일 빌드. 바깥 갈래는 어떤 운영체제의 표적으로 지어도 게임기다)
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_native_platform_type() -> PlatformType {
-	if cfg!(target_os = "windows") {
+	if cfg!(vanilla_external_platform) {
+		PlatformType::Console
+	}
+	else if cfg!(target_os = "windows") {
 		PlatformType::Windows
 	}
 	else if cfg!(target_os = "macos") {
