@@ -931,6 +931,48 @@ impl RichText {
 	}
 
 	//==============================================================================
+	/// 거리장 글자의 획 굵기 설정. (품은 Text 에 넘긴다, 원본 setTextWeight)
+	///
+	/// # 인자
+	/// - `text_weight`: 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 처음은 None, 그리는 때의 Graphic 값을 따른다)
+	//==============================================================================
+	pub fn set_text_weight(&mut self, text_weight: Option<f64>) {
+		self.text.set_text_weight(text_weight);
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 획 굵기 반환.
+	///
+	/// # 돌려줌
+	/// 획 굵기에 더하는 폭. (글자 크기에 대한 비율, Graphic 값을 따르면 None)
+	//==============================================================================
+	#[reflect(skip)]
+	pub fn get_text_weight(&self) -> Option<f64> {
+		self.text.get_text_weight()
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 설정. (품은 Text 에 넘긴다, 원본 setTextSoftness)
+	///
+	/// # 인자
+	/// - `text_softness`: 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 처음은 None, 그리는 때의 Graphic 값을 따른다)
+	//==============================================================================
+	pub fn set_text_softness(&mut self, text_softness: Option<f64>) {
+		self.text.set_text_softness(text_softness);
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 반환.
+	///
+	/// # 돌려줌
+	/// 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, Graphic 값을 따르면 None)
+	//==============================================================================
+	#[reflect(skip)]
+	pub fn get_text_softness(&self) -> Option<f64> {
+		self.text.get_text_softness()
+	}
+
+	//==============================================================================
 	/// 보일 글자 수 설정. (품은 Text 에 넘긴다, -1 이면 전체. 마크업이 있는 글은 원본처럼 자르지 않는다)
 	///
 	/// # 인자
@@ -1132,9 +1174,15 @@ impl Component for RichText {
 			return;
 		}
 		let previous_text_render_mode = graphic.get_text_render_mode();
+		let previous_text_weight = graphic.get_text_weight();
+		let previous_text_softness = graphic.get_text_softness();
 		graphic.set_text_render_mode(self.text.get_text_render_mode());
+		graphic.set_text_weight(self.text.get_text_weight().unwrap_or(previous_text_weight));
+		graphic.set_text_softness(self.text.get_text_softness().unwrap_or(previous_text_softness));
 		self.draw_segments(graphic, transform.get_content_size());
 		graphic.set_text_render_mode(previous_text_render_mode);
+		graphic.set_text_weight(previous_text_weight);
+		graphic.set_text_softness(previous_text_softness);
 	}
 }
 

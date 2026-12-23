@@ -9,6 +9,7 @@
 - FolderSaveStorage(데스크탑): 폴더에 두는 세이브 저장소. 플랫폼 서비스가 준 저장소도 SaveGameManager::set_storage 에 그대로 준다.
 - 도구 vanilla-engine-gdkpackage: 게임 폴더를 엑스박스 PC 꾸러미(MSIXVC)로 묶는다. (tools/TOOLS.md)
 - GL 객체 손잡이 타입 GlTexture, GlBuffer, GlVertexArray, GlProgram, GlShader, GlUniformLocation, GlFramebuffer, GlRenderbuffer 를 엔진 뿌리(vanilla::)에서 내보낸다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있다. (use vanilla::GlTexture)
+- 거리장 글자(TextRenderMode::DistanceField)의 획 굵기와 가장자리 부드러움을 조절한다. Graphic, Text, RichText, UILabel 에 set_text_weight, get_text_weight, set_text_softness, get_text_softness 를 더했다. 값은 글자 크기에 대한 비율이라 크기와 화면 배율이 달라도 같은 느낌이다(굵기 0.05 면 획이 글자 크기의 5% 만큼 굵어지고 음수면 가늘어진다, 부드러움 0.05 면 가장자리가 그만큼 더 번진다). Graphic 의 처음 값은 0 이라 화면은 전과 같고, 컴포넌트의 값은 Option<f64> 이며 처음 값 None 은 Graphic 값을 따른다. 바깥선은 글자와 같이 밖으로 나가 보이는 폭이 그대로다. 정점에 싣는 값이라 글자마다 달라도 한 묶음으로 나가고, 값을 움직여도 다시 굽지 않는다. 거리장이 담는 거리를 넘는 값은 한계에서 멈추고(굵기를 먼저 걸고 남은 거리만 부드럽게), 구운 글자(Bitmap)에는 걸리지 않는다. TextEntry 에 font_distance_range 를 더했다. (원본과 같음)
 
 ## 고친 것
 

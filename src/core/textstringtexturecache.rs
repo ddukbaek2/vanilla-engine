@@ -299,6 +299,8 @@ pub struct TextEntry {
 	pub glyph_rects: Rc<[[f64; 8]]>,
 	/// 거리장 글자면 글리프마다 거리장이 담는 거리를 텍스처 좌표로 적은 (가로, 세로). (제 색을 가진 글리프는 0, 0. 거리장이 아닌 엔트리는 None)
 	pub glyph_distance_ranges: Option<Rc<[[f64; 2]]>>,
+	/// 거리장 글자면 글자 크기만큼의 거리를 거리장 값으로 적은 것. (글자 크기에 대한 비율로 적은 굵기와 부드러움을 거리장 값으로 바꿀 때 곱한다, 거리장이 아니면 0)
+	pub font_distance_range: f64,
 	/// 글 캐시의 엔트리 열쇠. (touch_entry 가 찾는다)
 	pub(crate) entry_hash: u64,
 	/// 전진폭.
@@ -1897,7 +1899,19 @@ impl TextStringTextureCache {
 	/// ```
 	//==============================================================================
 	pub fn calculate_distance_field_scale(&mut self, font_string: &str, maximum_scale: f64) -> f64 {
-		let font_pixel_size = match self.font_pixel_size_table.get(font_string) {
+		let font_pixel_size = self.read_font_pixel_size(font_string);
+		let device_font_size = font_pixel_size * maximum_scale;
+		if device_font_size.is_nan() || device_font_size <= 0.0 {
+			return 0.0;
+		}
+		select_distance_field_font_size(device_font_size) * f64::from(DISTANCE_FIELD_SAMPLE_SCALE) / font_pixel_size
+	}
+
+	//==============================================================================
+	/// 폰트 문자열의 글자 크기 읽기. (한 번 읽은 폰트 문자열은 기억한다, 원본 readFontPixelSize)
+	//==============================================================================
+	fn read_font_pixel_size(&mut self, font_string: &str) -> f64 {
+		match self.font_pixel_size_table.get(font_string) {
 			Some(font_pixel_size) => {
 				*font_pixel_size
 			}
@@ -1909,17 +1923,13 @@ impl TextStringTextureCache {
 				self.font_pixel_size_table.insert(font_string.to_string(), font_pixel_size);
 				font_pixel_size
 			}
-		};
-		let device_font_size = font_pixel_size * maximum_scale;
-		if device_font_size.is_nan() || device_font_size <= 0.0 {
-			return 0.0;
 		}
-		select_distance_field_font_size(device_font_size) * f64::from(DISTANCE_FIELD_SAMPLE_SCALE) / font_pixel_size
 	}
 
 	//==============================================================================
 	/// 문자열의 글 배치 엔트리 반환. (get_entry 에 거리장으로 구울지를 더한 것, 원본 getEntry 의 isDistanceField)
 	/// - 거리장이면 엔트리의 glyph_distance_ranges 에 글리프마다 거리장이 담는 거리가 든다. 그리는 쪽 셰이더가 그 값으로 가장자리를 세운다. (Graphic::draw_text_entry)
+	///   font_distance_range 는 굵기와 부드러움(Graphic::set_text_weight, set_text_softness)을 거리장 값으로 바꿀 때 쓴다.
 	///
 	/// # 인자
 	/// - `gl`: 텍스처를 만들 GL 컨텍스트.
@@ -1963,6 +1973,9 @@ impl TextStringTextureCache {
 		else {
 			self.build_entry(gl, text_draw_kind, text, font_string, line_width, bake_scale, direction)?
 		};
+		if is_distance_field {
+			entry.font_distance_range = self.read_font_pixel_size(font_string) * bake_scale / f64::from(DISTANCE_FIELD_SAMPLE_SCALE * DISTANCE_FIELD_SPREAD * 2);
+		}
 		if self.entry_count >= MAXIMUM_ENTRY_COUNT {
 			self.evict_oldest_entry();
 		}
@@ -2738,6 +2751,7 @@ impl TextStringTextureCache {
 		Some((
 			TextEntry {
 				entry_hash: 0,
+				font_distance_range: 0.0,
 				glyph_textures: Rc::from(glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_list),
 				glyph_distance_ranges: None,
@@ -2921,6 +2935,7 @@ impl TextStringTextureCache {
 		Some((
 			TextEntry {
 				entry_hash: 0,
+				font_distance_range: 0.0,
 				glyph_textures: Rc::from(glyph_rect_builder.glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_builder.glyph_rect_list),
 				glyph_distance_ranges: Some(Rc::from(glyph_rect_builder.glyph_distance_range_list)),
@@ -2987,6 +3002,7 @@ impl TextStringTextureCache {
 		Some((
 			TextEntry {
 				entry_hash: 0,
+				font_distance_range: 0.0,
 				glyph_textures: Rc::from(glyph_rect_builder.glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_builder.glyph_rect_list),
 				glyph_distance_ranges: Some(Rc::from(glyph_rect_builder.glyph_distance_range_list)),
@@ -3058,6 +3074,7 @@ impl TextStringTextureCache {
 		Some((
 			TextEntry {
 				entry_hash: 0,
+				font_distance_range: 0.0,
 				glyph_textures: Rc::from(glyph_texture_list),
 				glyph_rects: Rc::from(glyph_rect_list),
 				glyph_distance_ranges: None,
@@ -5518,6 +5535,7 @@ mod tests {
 		assert_ne!(first_hash, create_entry_hash(TextDrawKind::Fill, true, ShapingDirection::LeftToRight, "가나다", "16px default", 0.0, 1.5, true));
 		let texture_entry = TextEntry {
 			entry_hash: 0,
+			font_distance_range: 0.0,
 			glyph_textures: Rc::from(vec![glow::NativeTexture(std::num::NonZeroU32::new(1).expect("one"))]),
 			glyph_rects: Rc::from(vec![[0.0; 8]]),
 			glyph_distance_ranges: None,

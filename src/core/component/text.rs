@@ -599,6 +599,10 @@ pub struct Text {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Inherit 면 그리는 때의 Graphic 방식을 따른다)
 	text_render_mode: TextRenderMode,
+	/// 거리장 글자의 획 굵기에 더하는 폭. (글자 크기에 대한 비율, None 이면 그리는 때의 Graphic 값을 따른다)
+	text_weight: Option<f64>,
+	/// 거리장 글자의 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, None 이면 그리는 때의 Graphic 값을 따른다)
+	text_softness: Option<f64>,
 	word_wrap_width: f64,
 	wrap_mode: TextWrapMode,
 	line_spacing: f64,
@@ -642,6 +646,8 @@ impl Text {
 		geometry_key.add(self.text_baseline as u32);
 		geometry_key.add(self.text_direction as u32);
 		geometry_key.add(self.text_render_mode as u32);
+		geometry_key.add(self.text_weight);
+		geometry_key.add(self.text_softness);
 		geometry_key.add(self.word_wrap_width);
 		geometry_key.add(self.wrap_mode as u32);
 		geometry_key.add(self.line_spacing);
@@ -678,6 +684,8 @@ impl Text {
 			text_baseline: TextBaseline::Middle,
 			text_direction: TextDirection::Inherit,
 			text_render_mode: TextRenderMode::Inherit,
+			text_weight: None,
+			text_softness: None,
 			word_wrap_width: 0.0,
 			wrap_mode: TextWrapMode::Word,
 			line_spacing: 1.25,
@@ -2010,6 +2018,74 @@ impl Text {
 	}
 
 	//==============================================================================
+	/// 거리장 글자의 획 굵기 설정. (Graphic::set_text_weight 를 이 글자에만 걸기, 단위와 한계는 거기 적은 것과 같다, 원본 setTextWeight)
+	/// - Graphic 의 값에 더하지 않고 그 값을 대신한다. 거리장으로 그리는 글자에만 걸리고, 밑줄과 취소선의 굵기는 그대로다.
+	///
+	/// # 인자
+	/// - `text_weight`: 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 처음은 None, 그리는 때의 Graphic 값을 따른다)
+	///
+	/// # 예제
+	/// 이 글자만 조금 굵게
+	/// ```rust
+	/// use vanilla::{Text, TextRenderMode};
+	///
+	/// let mut text = Text::new();
+	/// text.set_text("A little heavier");
+	/// text.set_text_render_mode(TextRenderMode::DistanceField);
+	/// assert_eq!(text.get_text_weight(), None);
+	/// text.set_text_weight(Some(0.03));
+	/// assert_eq!(text.get_text_weight(), Some(0.03));
+	/// ```
+	//==============================================================================
+	pub fn set_text_weight(&mut self, text_weight: Option<f64>) {
+		self.text_weight = text_weight;
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 획 굵기 반환.
+	///
+	/// # 돌려줌
+	/// 획 굵기에 더하는 폭. (글자 크기에 대한 비율, Graphic 값을 따르면 None)
+	//==============================================================================
+	pub fn get_text_weight(&self) -> Option<f64> {
+		self.text_weight
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 설정. (Graphic::set_text_softness 를 이 글자에만 걸기, 단위와 한계는 거기 적은 것과 같다, 원본 setTextSoftness)
+	/// - Graphic 의 값에 더하지 않고 그 값을 대신한다. 거리장으로 그리는 글자에만 걸린다.
+	///
+	/// # 인자
+	/// - `text_softness`: 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 음수는 0 과 같다, 처음은 None, 그리는 때의 Graphic 값을 따른다)
+	///
+	/// # 예제
+	/// 가장자리가 부드러운 글자
+	/// ```rust
+	/// use vanilla::{Text, TextRenderMode};
+	///
+	/// let mut text = Text::new();
+	/// text.set_text("Soft edges");
+	/// text.set_text_render_mode(TextRenderMode::DistanceField);
+	/// assert_eq!(text.get_text_softness(), None);
+	/// text.set_text_softness(Some(0.06));
+	/// assert_eq!(text.get_text_softness(), Some(0.06));
+	/// ```
+	//==============================================================================
+	pub fn set_text_softness(&mut self, text_softness: Option<f64>) {
+		self.text_softness = text_softness;
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 반환.
+	///
+	/// # 돌려줌
+	/// 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, Graphic 값을 따르면 None)
+	//==============================================================================
+	pub fn get_text_softness(&self) -> Option<f64> {
+		self.text_softness
+	}
+
+	//==============================================================================
 	/// 세로 기준선 설정.
 	///
 	/// # 인자
@@ -2129,9 +2205,15 @@ impl Component for Text {
 			return;
 		}
 		let previous_text_render_mode = graphic.get_text_render_mode();
+		let previous_text_weight = graphic.get_text_weight();
+		let previous_text_softness = graphic.get_text_softness();
 		graphic.set_text_render_mode(self.text_render_mode);
+		graphic.set_text_weight(self.text_weight.unwrap_or(previous_text_weight));
+		graphic.set_text_softness(self.text_softness.unwrap_or(previous_text_softness));
 		self.draw_text(transform.get_content_size(), graphic);
 		graphic.set_text_render_mode(previous_text_render_mode);
+		graphic.set_text_weight(previous_text_weight);
+		graphic.set_text_softness(previous_text_softness);
 	}
 }
 

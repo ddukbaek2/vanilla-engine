@@ -59,21 +59,26 @@ pub type GlFramebuffer = <glow::Context as glow::HasContext>::Framebuffer;
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드)
+/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드. 가장자리를 더 부드럽게 하는 폭은 여기서 뺀다)
 const DISTANCE_FIELD_TINT_ALPHA: f64 = -2.0;
 
 /// 거리장 글자의 덮인 정도 함수. (기본, 묶음, 셰이더 섞기 프래그먼트 셰이더가 같이 쓴다, 원본과 같은 글)
-/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceRange 는 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것이다.
-/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 윤곽 둘레 화소 하나 폭으로 가장자리를 세운다.
+/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceParameter 는 틴트 자리에 실은 네 값이다. (write_distance_field_text_quads)
+///   빨강과 초록은 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것, 파랑은 가장자리를 바깥으로 옮기는 거리, 알파는 -2 에서 부드러운 폭을 뺀 것. (둘 다 거리장 값)
+/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 옮긴 윤곽 둘레 화소 하나와 부드러운 폭으로 가장자리를 세운다.
+/// - 가장자리 폭의 바깥 끝이 거리장이 담는 거리를 넘으면 칸이 네모로 드러난다. 그래서 옮기는 거리를 먼저 그 안으로 자르고, 부드러운 폭은 남은 거리까지만 쓴다.
 /// - 셰이더 글에 concat! 으로 끼우려고 글자 그대로 내는 매크로로 둔다.
 macro_rules! distance_field_function_source {
 	() => {
-"float calculateDistanceFieldCoverage(float distanceValue, vec2 distanceRange, vec2 horizontalDelta, vec2 verticalDelta) {
-	vec2 horizontalStep = horizontalDelta / distanceRange;
-	vec2 verticalStep = verticalDelta / distanceRange;
-	float pixelStep = sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x));
-	float screenRange = 1.0 / clamp(pixelStep, 0.0001, 1.0);
-	return clamp((distanceValue - 0.5) * screenRange + 0.5, 0.0, 1.0);
+"float calculateDistanceFieldCoverage(float distanceValue, vec4 distanceParameter, vec2 horizontalDelta, vec2 verticalDelta) {
+	vec2 horizontalStep = horizontalDelta / distanceParameter.rg;
+	vec2 verticalStep = verticalDelta / distanceParameter.rg;
+	float pixelStep = clamp(sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x)), 0.0001, 1.0);
+	float offsetLimit = 0.5 - pixelStep * 0.5;
+	float edgeOffset = clamp(distanceParameter.b, -offsetLimit, offsetLimit);
+	float softness = max(-2.0 - distanceParameter.a, 0.0);
+	float screenRange = 1.0 / min(pixelStep + softness, 1.0 - abs(edgeOffset) * 2.0);
+	return clamp((distanceValue - 0.5 + edgeOffset) * screenRange + 0.5, 0.0, 1.0);
 }
 "
 	};
@@ -96,7 +101,7 @@ void main() {
 /// 프래그먼트 셰이더. (프리멀티플라이드 알파 출력)
 /// - 단색 도형은 1x1 흰색 텍스처를 바인드해 같은 경로로 처리한다.
 /// - tintColor 는 이미지 실루엣(알파) 안쪽에만 색을 덮는 틴트. (alpha 0 이면 비활성)
-/// - tintColor 의 알파가 -2 면 거리장 글자다. (distance_field_function_source, 빨강과 초록 칸은 거리장이 담는 거리, 틴트는 mainColor 에 미리 곱해 둔다)
+/// - tintColor 의 알파가 -2 이하면 거리장 글자다. (네 칸의 뜻은 distance_field_function_source, 틴트는 mainColor 에 미리 곱해 둔다)
 const FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 in vec2 fragmentTextureCoordinate;
@@ -113,7 +118,7 @@ void main() {
 	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
 	if (tintColor.a < -1.5) {
-		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor, horizontalDelta, verticalDelta));
 		tintedColor = textureColor.rgb;
 	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
@@ -403,7 +408,7 @@ void main() {
 /// - 텍스처는 칸 수만큼의 샘플러 배열에 묶고 칸 번호로 고른다. (GLSL ES 3.00 은 샘플러 배열을 상수로만 짚을 수 있어 칸마다 갈래를 둔다, PixiJS 와 같은 꼴)
 /// - 자르기는 화소 가운데(gl_FragCoord)를 디바이스 픽셀로 옮겨 사각형 [왼쪽, 오른쪽) x [위, 아래) 밖이면 버린다. (스텐실에 사각형을 그려 자른 것과 화소까지 같다)
 /// - 틴트 알파가 -1 인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
-/// - 틴트 알파가 -2 인 정점은 거리장 글자다. 틴트 빨강과 초록 칸에 거리장이 담는 거리를 싣는다. (distance_field_function_source)
+/// - 틴트 알파가 -2 이하인 정점은 거리장 글자다. 틴트 네 칸에 거리장이 담는 거리와 굵기, 부드러움을 싣는다. (distance_field_function_source)
 //==============================================================================
 fn create_batch_fragment_shader_source(texture_slot_count: usize) -> String {
 	let mut texture_sample_source = String::new();
@@ -442,7 +447,7 @@ void main() {{
 	}}
 	vec4 textureColor = vec4(0.0);
 {}	if (fragmentTintColor.a < -1.5) {{
-		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor.rg, horizontalDelta, verticalDelta);
+		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor, horizontalDelta, verticalDelta);
 		return;
 	}}
 	if (fragmentParticleAlpha >= 0.0) {{
@@ -633,7 +638,7 @@ void main() {
 	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
 	if (tintColor.a < -1.5) {
-		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor, horizontalDelta, verticalDelta));
 		tintedColor = textureColor.rgb;
 	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
@@ -1393,6 +1398,8 @@ struct GraphicState {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	text_weight: f64,
+	text_softness: f64,
 }
 
 //==============================================================================
@@ -1817,6 +1824,8 @@ struct GeometryCommand {
 	text_direction: TextDirection,
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
+	text_weight: f64,
+	text_softness: f64,
 	sub_append_list: Vec<GeometrySubAppend>,
 	sub_append_count: usize,
 }
@@ -1838,6 +1847,8 @@ pub(crate) struct GeometryCache {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	text_weight: f64,
+	text_softness: f64,
 	is_text_bake_scale_moving: bool,
 	tint_color: Option<Color>,
 	command_list: Vec<GeometryCommand>,
@@ -1850,6 +1861,8 @@ pub(crate) struct GeometryCache {
 	end_text_baseline: TextBaseline,
 	end_text_direction: TextDirection,
 	end_text_render_mode: TextRenderMode,
+	end_text_weight: f64,
+	end_text_softness: f64,
 }
 
 impl GeometryCache {
@@ -1869,6 +1882,8 @@ impl GeometryCache {
 			blend_mode: BlendMode::Normal,
 			text_direction: TextDirection::Ltr,
 			text_render_mode: TextRenderMode::Bitmap,
+			text_weight: 0.0,
+			text_softness: 0.0,
 			is_text_bake_scale_moving: false,
 			tint_color: None,
 			command_list: Vec::new(),
@@ -1881,6 +1896,8 @@ impl GeometryCache {
 			end_text_baseline: TextBaseline::Alphabetic,
 			end_text_direction: TextDirection::Ltr,
 			end_text_render_mode: TextRenderMode::Bitmap,
+			end_text_weight: 0.0,
+			end_text_softness: 0.0,
 		}
 	}
 
@@ -1908,6 +1925,8 @@ impl GeometryCache {
 				text_direction: TextDirection::Ltr,
 				text_align: TextAlign::Left,
 				text_baseline: TextBaseline::Alphabetic,
+				text_weight: 0.0,
+				text_softness: 0.0,
 				sub_append_list: Vec::new(),
 				sub_append_count: 0,
 			});
@@ -2132,6 +2151,10 @@ pub struct Graphic {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	/// 거리장 글자의 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 0 이면 글꼴 그대로)
+	text_weight: f64,
+	/// 거리장 글자의 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 0 이면 화소 하나 폭)
+	text_softness: f64,
 	clip_stack: Vec<ClipEntry>,
 	projection_matrix_array: [f32; 9],
 	model_matrix_array: [f32; 9],
@@ -2367,6 +2390,8 @@ impl Graphic {
 			text_baseline: TextBaseline::Alphabetic,
 			text_direction: TextDirection::Inherit,
 			text_render_mode: TextRenderMode::Bitmap,
+			text_weight: 0.0,
+			text_softness: 0.0,
 			clip_stack: Vec::new(),
 			projection_matrix_array: [0.0; 9],
 			model_matrix_array: [0.0; 9],
@@ -2936,6 +2961,8 @@ impl Graphic {
 			state_snapshot.text_baseline = self.text_baseline;
 			state_snapshot.text_direction = self.text_direction;
 			state_snapshot.text_render_mode = self.text_render_mode;
+			state_snapshot.text_weight = self.text_weight;
+			state_snapshot.text_softness = self.text_softness;
 		}
 		else {
 			self.state_stack.push(GraphicState {
@@ -2950,6 +2977,8 @@ impl Graphic {
 				text_baseline: self.text_baseline,
 				text_direction: self.text_direction,
 				text_render_mode: self.text_render_mode,
+				text_weight: self.text_weight,
+				text_softness: self.text_softness,
 			});
 		}
 		self.state_stack_depth += 1;
@@ -2975,6 +3004,8 @@ impl Graphic {
 		self.text_baseline = state_snapshot.text_baseline;
 		self.text_direction = state_snapshot.text_direction;
 		self.text_render_mode = state_snapshot.text_render_mode;
+		self.text_weight = state_snapshot.text_weight;
+		self.text_softness = state_snapshot.text_softness;
 		let blend_mode = state_snapshot.blend_mode;
 		if self.blend_mode != blend_mode {
 			self.set_blend_mode(blend_mode);
@@ -4292,6 +4323,7 @@ impl Graphic {
 		let matrix = self.transform_matrix;
 		let mut is_state_same = is_input_same && geometry_cache.is_valid && geometry_cache.generation == self.geometry_cache_generation;
 		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.text_render_mode == self.text_render_mode && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
+		is_state_same = is_state_same && geometry_cache.text_weight == self.text_weight && geometry_cache.text_softness == self.text_softness;
 		is_state_same = is_state_same && geometry_cache.matrix.a == matrix.a && geometry_cache.matrix.b == matrix.b && geometry_cache.matrix.c == matrix.c && geometry_cache.matrix.d == matrix.d;
 		if is_state_same {
 			is_state_same = match (geometry_cache.tint_color, self.image_tint_color) {
@@ -4350,6 +4382,8 @@ impl Graphic {
 		geometry_cache.blend_mode = self.blend_mode;
 		geometry_cache.text_direction = self.text_direction;
 		geometry_cache.text_render_mode = self.text_render_mode;
+		geometry_cache.text_weight = self.text_weight;
+		geometry_cache.text_softness = self.text_softness;
 		geometry_cache.is_text_bake_scale_moving = self.is_text_bake_scale_moving;
 		geometry_cache.tint_color = self.image_tint_color;
 		self.geometry_rebuild_count += 1;
@@ -4383,6 +4417,8 @@ impl Graphic {
 		geometry_cache.end_text_baseline = self.text_baseline;
 		geometry_cache.end_text_direction = self.text_direction;
 		geometry_cache.end_text_render_mode = self.text_render_mode;
+		geometry_cache.end_text_weight = self.text_weight;
+		geometry_cache.end_text_softness = self.text_softness;
 		geometry_cache.is_valid = true;
 		geometry_cache
 	}
@@ -4402,6 +4438,8 @@ impl Graphic {
 		self.text_baseline = geometry_cache.end_text_baseline;
 		self.text_direction = geometry_cache.end_text_direction;
 		self.text_render_mode = geometry_cache.end_text_render_mode;
+		self.text_weight = geometry_cache.end_text_weight;
+		self.text_softness = geometry_cache.end_text_softness;
 	}
 
 	//==============================================================================
@@ -4622,7 +4660,7 @@ impl Graphic {
 		if is_capturing {
 			self.geometry_active_cache = Some(geometry_cache);
 			for command_index in 0..command_count {
-				let (command_type, vertex_count, texture, color, tint_color, entry, position_x, position_y, text_direction, text_align, text_baseline) = {
+				let (command_type, vertex_count, texture, color, tint_color, entry, position_x, position_y, text_direction, text_align, text_baseline, text_weight, text_softness) = {
 					let geometry_command = match self.geometry_active_cache.as_mut() {
 						Some(geometry_cache) => {
 							&mut geometry_cache.command_list[command_index]
@@ -4636,7 +4674,7 @@ impl Graphic {
 						let local_float_count = geometry_command.vertex_count * FLOATS_PER_VERTEX;
 						self.vertex_data[..local_float_count].copy_from_slice(&geometry_command.local_vertex_data[..local_float_count]);
 					}
-					(geometry_command.command_type, geometry_command.vertex_count, geometry_command.texture, geometry_command.color, geometry_command.tint_color, geometry_command.entry.clone(), geometry_command.position_x, geometry_command.position_y, geometry_command.text_direction, geometry_command.text_align, geometry_command.text_baseline)
+					(geometry_command.command_type, geometry_command.vertex_count, geometry_command.texture, geometry_command.color, geometry_command.tint_color, geometry_command.entry.clone(), geometry_command.position_x, geometry_command.position_y, geometry_command.text_direction, geometry_command.text_align, geometry_command.text_baseline, geometry_command.text_weight, geometry_command.text_softness)
 				};
 				self.geometry_capture_target = Some(command_index);
 				self.image_tint_color = tint_color;
@@ -4649,6 +4687,8 @@ impl Graphic {
 					GeometryCommandType::Text => {
 						self.text_align = text_align;
 						self.text_baseline = text_baseline;
+						self.text_weight = text_weight;
+						self.text_softness = text_softness;
 						if let Some(entry) = entry {
 							self.write_text_entry_quads(&entry, position_x, position_y, color, text_direction);
 						}
@@ -4676,6 +4716,8 @@ impl Graphic {
 					GeometryCommandType::Text => {
 						self.text_align = geometry_command.text_align;
 						self.text_baseline = geometry_command.text_baseline;
+						self.text_weight = geometry_command.text_weight;
+						self.text_softness = geometry_command.text_softness;
 						if let Some(entry) = &geometry_command.entry {
 							self.write_text_entry_quads(entry, geometry_command.position_x, geometry_command.position_y, geometry_command.color, geometry_command.text_direction);
 						}
@@ -7495,6 +7537,102 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 거리장 글자의 획 굵기 설정. (처음은 0, 이 뒤에 그리는 글부터 걸린다, 유니티 TextMeshPro 의 Face Dilate 자리, 원본 setTextWeight)
+	/// - 값은 획 굵기에 더하는 폭을 글자 크기에 대한 비율로 적은 것이다. 0.05 면 글자 크기의 5% 만큼 굵어지고(양옆이 반씩), 음수면 가늘어진다.
+	///   비율이라 글자 크기와 화면 배율이 달라도 같은 느낌이다. 보통 굵기와 굵은 글꼴의 차이가 0.05 쯤이다.
+	/// - 거리장으로 그리는 글자에만 걸린다. TextRenderMode::Bitmap 의 글자와 이모지처럼 제 색을 가진 글자는 그대로다.
+	/// - 글자 사이와 줄바꿈은 바뀌지 않고 획만 바뀐다. 다시 굽지 않으므로 값을 프레임마다 움직여도 된다.
+	/// - 바깥선(draw_stroke_text)도 양옆으로 반씩 굵어진다. 글자 아래에 바깥선을 깐 글자는 바깥선이 글자와 함께 밖으로 나가 보이는 바깥선 폭이 그대로다.
+	///   음수로 바깥선 굵기의 반보다 많이 줄이면 글자와 바깥선 사이가 벌어진다.
+	/// - 거리장이 담는 거리를 넘는 굵기는 한계에서 멈춘다. 굵기(부호 뺀 값)와 부드러움(set_text_softness)을 더한 값의 한계는 화면에 그려지는 글자 크기가
+	///   16 픽셀이면 0.31, 32 픽셀이면 0.16, 64 픽셀이면 0.078, 128 픽셀이면 0.039 다. 0.036 까지는 어느 크기에서나 그대로 걸린다. (24 픽셀은 0.2, 48 픽셀은 0.1, 96 픽셀은 0.05)
+	/// - push_state, pop_state 에 든다. 값을 따로 정하지 않은(None) 글자 컴포넌트가 이 값을 따른다.
+	///
+	/// # 인자
+	/// - `text_weight`: 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 유한한 수가 아니면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 거리장 글자를 조금 굵게 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.push_state();
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	graphic.set_text_weight(0.03);
+	/// 	assert_eq!(graphic.get_text_weight(), 0.03);
+	/// 	graphic.set_font_string("32px default");
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("A little heavier", 40.0, 80.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_weight(&mut self, text_weight: f64) {
+		if text_weight.is_finite() {
+			self.text_weight = text_weight;
+		}
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 획 굵기 반환. (원본 getTextWeight)
+	///
+	/// # 돌려줌
+	/// 획 굵기에 더하는 폭. (글자 크기에 대한 비율)
+	//==============================================================================
+	pub fn get_text_weight(&self) -> f64 {
+		self.text_weight
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 설정. (처음은 0, 이 뒤에 그리는 글부터 걸린다, 유니티 TextMeshPro 의 Softness 자리, 원본 setTextSoftness)
+	/// - 값은 가장자리가 비쳤다가 차오르는 폭에 더하는 폭을 글자 크기에 대한 비율로 적은 것이다. 0 이면 화면 화소 하나 폭으로 또렷하고,
+	///   0.05 면 글자 크기의 5% 만큼 더 넓게 번진다. 가장자리의 가운데(반쯤 비치는 자리)는 움직이지 않아 획 굵기는 그대로다.
+	/// - 폭이 획 굵기를 넘으면 획의 한가운데도 다 차지 않아 옅어진다.
+	/// - 거리장으로 그리는 글자에만 걸리고 바깥선(draw_stroke_text)에도 걸린다. 다시 굽지 않으므로 값을 프레임마다 움직여도 된다.
+	/// - 거리장이 담는 거리를 넘는 폭은 한계에서 멈춘다. 굵기를 먼저 걸고 남은 거리까지만 부드러워진다. (한계는 set_text_weight 에 적은 값)
+	/// - push_state, pop_state 에 든다. 값을 따로 정하지 않은(None) 글자 컴포넌트가 이 값을 따른다.
+	///
+	/// # 인자
+	/// - `text_softness`: 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 음수는 0 으로, 유한한 수가 아니면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 부드러운 그림자를 깔고 또렷한 글자를 얹기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.push_state();
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	graphic.set_font_string("bold 40px default");
+	/// 	graphic.set_text_softness(0.08);
+	/// 	graphic.set_fill_color(Color::create_from_bytes(48, 96, 192, 255));
+	/// 	graphic.draw_fill_text("Soft shadow", 63.0, 183.0);
+	/// 	graphic.set_text_softness(0.0);
+	/// 	assert_eq!(graphic.get_text_softness(), 0.0);
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("Soft shadow", 60.0, 180.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_softness(&mut self, text_softness: f64) {
+		if text_softness.is_finite() {
+			self.text_softness = text_softness.max(0.0);
+		}
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 반환. (원본 getTextSoftness)
+	///
+	/// # 돌려줌
+	/// 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율)
+	//==============================================================================
+	pub fn get_text_softness(&self) -> f64 {
+		self.text_softness
+	}
+
+	//==============================================================================
 	/// 텍스트 베이크 스케일 계산. (현재 변환 행렬 기반, 양자화 단위는 set_text_bake_scale_step)
 	///
 	/// # 돌려줌
@@ -7535,6 +7673,8 @@ impl Graphic {
 			let image_tint_color = self.image_tint_color;
 			let text_align = self.text_align;
 			let text_baseline = self.text_baseline;
+			let text_weight = self.text_weight;
+			let text_softness = self.text_softness;
 			if let Some(geometry_cache) = self.geometry_active_cache.as_mut() {
 				let command_index = geometry_cache.acquire_command(GeometryCommandType::Text);
 				let geometry_command = &mut geometry_cache.command_list[command_index];
@@ -7545,6 +7685,8 @@ impl Graphic {
 				geometry_command.text_direction = text_direction;
 				geometry_command.text_align = text_align;
 				geometry_command.text_baseline = text_baseline;
+				geometry_command.text_weight = text_weight;
+				geometry_command.text_softness = text_softness;
 				geometry_command.tint_color = image_tint_color;
 				Graphic::check_geometry_translatable(geometry_cache, matrix, global_alpha);
 				self.geometry_capture_target = Some(command_index);
@@ -7635,7 +7777,8 @@ impl Graphic {
 
 	//==============================================================================
 	/// 거리장 글 엔트리의 글리프 쿼드를 그리기. (write_text_entry_quads 가 자리를 셈한 뒤 부른다, 원본 writeDistanceFieldTextQuads)
-	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리를 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리와 굵기, 부드러움을 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 굵기와 부드러움은 정점에 싣는 값이라 글자마다 달라도 한 묶음으로 나가고, 바뀌어도 다시 굽지 않는다. 굵기는 획의 양옆이 반씩 나눠 가진다.
 	/// - 제 색을 가진 글리프(담는 거리가 0)는 그림과 같은 길로 그린다.
 	//==============================================================================
 	fn write_distance_field_text_quads(&mut self, entry: &TextEntry, glyph_distance_ranges: &[[f64; 2]], quad_x: f64, quad_y: f64, draw_color: Color) {
@@ -7646,6 +7789,8 @@ impl Graphic {
 			distance_field_color.green *= 1.0 + (image_tint_color.green - 1.0) * image_tint_color.alpha;
 			distance_field_color.blue *= 1.0 + (image_tint_color.blue - 1.0) * image_tint_color.alpha;
 		}
+		let edge_offset = self.text_weight * 0.5 * entry.font_distance_range;
+		let tint_alpha = DISTANCE_FIELD_TINT_ALPHA - self.text_softness * entry.font_distance_range;
 		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
 		let mut glyph_index = 0;
 		while glyph_index < entry.glyph_textures.len() {
@@ -7659,7 +7804,7 @@ impl Graphic {
 				glyph_index += 1;
 			}
 			if range_x > 0.0 {
-				self.image_tint_color = Some(Color::create(range_x, range_y, 0.0, DISTANCE_FIELD_TINT_ALPHA));
+				self.image_tint_color = Some(Color::create(range_x, range_y, edge_offset, tint_alpha));
 				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, distance_field_color);
 			}
 			else {
@@ -11003,6 +11148,237 @@ mod tests {
 			graphic.set_text_render_mode(TextRenderMode::DistanceField);
 			graphic.set_text_render_mode(TextRenderMode::Inherit);
 			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
+		}
+
+		/// 훑은 줄의 획. (덮인 정도의 합인 폭, 중간 화소 수, 이어진 덩어리 수)
+		#[derive(Clone, Copy, Debug)]
+		struct StemMeasurement {
+			width: f64,
+			middle_count: usize,
+			run_count: usize,
+		}
+
+		//==============================================================================
+		/// 그림의 한 줄에서 획 재기.
+		//==============================================================================
+		fn measure_stem(pixels: &[u8], row: i32) -> StemMeasurement {
+			let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+			let mut stem_measurement = StemMeasurement { width: 0.0, middle_count: 0, run_count: 0 };
+			let mut is_previous_ink = false;
+			for pixel in pixels[row as usize * row_bytes..(row as usize + 1) * row_bytes].chunks_exact(4) {
+				stem_measurement.width += f64::from(pixel[0]) / 255.0;
+				stem_measurement.middle_count += usize::from(pixel[0] > 2 && pixel[0] < 253);
+				stem_measurement.run_count += usize::from(pixel[0] > 0 && !is_previous_ink);
+				is_previous_ink = pixel[0] > 0;
+			}
+			stem_measurement
+		}
+
+		//==============================================================================
+		/// 화소마다 가장 큰 차이.
+		//==============================================================================
+		fn read_maximum_difference(first: &[u8], second: &[u8]) -> u8 {
+			first.iter().zip(second.iter()).map(|(first, second)| first.abs_diff(*second)).max().unwrap_or(0)
+		}
+
+		//==============================================================================
+		/// 거리장 글자의 굵기와 부드러움: 굵기는 글자 크기에 대한 비율만큼 획 폭을 바꾸고, 부드러움은 폭은 두고 가장자리만 넓힌다. (원본 textweightchrome 과 같은 장면과 같은 기준)
+		/// - 폭이 바뀌는 양은 글꼴에 달리지 않아 두 엔진이 같은 값이어야 한다.
+		/// - 한계를 넘는 값, 바깥선, 여러 줄 글의 잉크 양, 다시 굽지 않기, 한 묶음, 묶지 않고 그리기, 셰이더 섞기, 구운 글자, 상태, 컴포넌트와 기하 캐시를 본다.
+		//==============================================================================
+		#[test]
+		fn distance_field_text_weight_and_softness_change_edges() {
+			let Some(font_source) = crate::platform::find_fallback_font_file("저", 400, false, false) else {
+				eprintln!("graphic: 한글 글꼴을 찾지 못해 건너뜀");
+				return;
+			};
+			let Some(mut graphic) = create_sized_test_graphic(TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT) else {
+				return;
+			};
+			let text_string_texture_cache = graphic.get_text_string_texture_cache();
+			text_string_texture_cache.set_default_font(false, std::fs::read(&font_source.path).expect("font file")).expect("font");
+			text_string_texture_cache.set_system_font_fallback_enabled(true);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.0, 0.0));
+			let is_near = |actual: f64, expected: f64, tolerance: f64| (actual - expected).abs() <= tolerance;
+
+			// 굵은 I 의 획을 훑은 줄. (글자 크기 x 배율이 120 픽셀이면 155 번째 줄이 획의 가운데 높이다)
+			let draw_stem = |text_weight: f64, text_softness: f64, font_size: f64, scale: f64| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_text_weight(text_weight);
+					graphic.set_text_softness(text_softness);
+					graphic.set_fill_color(Color::white());
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_font_string(&format!("bold {font_size}px default"));
+					graphic.translate(100.0, 200.0);
+					graphic.scale(scale, scale);
+					graphic.draw_fill_text("I", 0.0, 0.0);
+				}
+			};
+			let mut measure = |text_weight: f64, text_softness: f64, font_size: f64, scale: f64, row: i32| {
+				let pixels = capture_text_scene(&mut graphic, &draw_stem(text_weight, text_softness, font_size, scale));
+				(measure_stem(&pixels, row), pixels)
+			};
+			let (plain_stem, _) = measure(0.0, 0.0, 120.0, 1.0, 155);
+			assert!(plain_stem.width > 10.0 && plain_stem.run_count == 1, "획 {plain_stem:?}");
+
+			// 굵기 0.025 는 120 픽셀 글자의 획을 3 픽셀 굵게 하고, 가장자리 폭은 그대로다. 같은 비율은 글자 크기를 따르고, 배율로 키운 글자도 같다.
+			let (heavy_stem, _) = measure(0.025, 0.0, 120.0, 1.0, 155);
+			let (thin_stem, _) = measure(-0.025, 0.0, 120.0, 1.0, 155);
+			assert!(is_near(heavy_stem.width - plain_stem.width, 3.0, 0.15), "굵기 0.025 {plain_stem:?} {heavy_stem:?}");
+			assert!(is_near(thin_stem.width - plain_stem.width, -3.0, 0.15), "굵기 -0.025 {plain_stem:?} {thin_stem:?}");
+			assert!(plain_stem.middle_count <= 4 && heavy_stem.middle_count <= 4 && thin_stem.middle_count <= 4, "중간 화소 {plain_stem:?} {heavy_stem:?} {thin_stem:?}");
+			let half_delta = measure(0.025, 0.0, 60.0, 1.0, 178).0.width - measure(0.0, 0.0, 60.0, 1.0, 178).0.width;
+			assert!(is_near(half_delta, 1.5, 0.15), "60 픽셀 글자의 획 폭 변화 {half_delta}");
+			let scaled_delta = measure(0.025, 0.0, 30.0, 4.0, 155).0.width - measure(0.0, 0.0, 30.0, 4.0, 155).0.width;
+			assert!(is_near(scaled_delta, 3.0, 0.15), "네 배로 키운 30 픽셀 글자의 획 폭 변화 {scaled_delta}");
+
+			// 부드러움 0.03 은 획 폭은 두고 양쪽 가장자리를 3.6 픽셀씩 넓힌다.
+			let (soft_stem, _) = measure(0.0, 0.03, 120.0, 1.0, 155);
+			assert!(is_near(soft_stem.width, plain_stem.width, 0.15) && (7..=11).contains(&soft_stem.middle_count), "부드러움 0.03 {plain_stem:?} {soft_stem:?}");
+
+			// 한계를 넘는 값은 멈춘다. (120 픽셀 글자의 한계 0.0385 는 4.63 픽셀, 굵기를 먼저 걸고 남은 거리만 부드럽게)
+			let (limit_stem, limit_stem_pixels) = measure(5.0, 0.0, 120.0, 1.0, 155);
+			let (limit_thin_stem, _) = measure(-5.0, 0.0, 120.0, 1.0, 155);
+			let (limit_soft_stem, _) = measure(0.0, 5.0, 120.0, 1.0, 155);
+			let (_, limit_both_pixels) = measure(5.0, 5.0, 120.0, 1.0, 155);
+			assert!(is_near(limit_stem.width - plain_stem.width, 4.63, 0.3) && limit_stem.run_count == 1 && limit_stem.middle_count <= 4, "한계를 넘는 굵기 {plain_stem:?} {limit_stem:?}");
+			assert!(is_near(limit_thin_stem.width - plain_stem.width, -4.63, 0.3) && limit_thin_stem.run_count == 1, "한계를 넘는 음수 굵기 {plain_stem:?} {limit_thin_stem:?}");
+			assert!(is_near(limit_soft_stem.width, plain_stem.width, 0.3) && limit_soft_stem.run_count == 1 && limit_soft_stem.middle_count <= 14, "한계를 넘는 부드러움 {plain_stem:?} {limit_soft_stem:?}");
+			assert!(read_maximum_difference(&limit_stem_pixels, &limit_both_pixels) <= 2, "굵기가 한계면 부드러움은 걸리지 않는다");
+
+			// 바깥선 8 픽셀을 깔고 글자를 얹은 획: 바깥 끝은 굵기만큼 나가고, 보이는 바깥선 폭은 그대로다. ((바깥선까지의 폭, 글자의 폭))
+			let mut measure_outline = |text_weight: f64| {
+				let pixels = capture_text_scene(&mut graphic, &move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_text_weight(text_weight);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_font_string("bold 120px default");
+					graphic.set_stroke_color(Color::create(1.0, 0.0, 0.0, 1.0));
+					graphic.draw_stroke_text("I", 100.0, 200.0, 8.0);
+					graphic.set_fill_color(Color::white());
+					graphic.draw_fill_text("I", 100.0, 200.0);
+				});
+				let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+				pixels[155 * row_bytes..156 * row_bytes].chunks_exact(4).fold((0.0, 0.0), |(total_width, face_width), pixel| (total_width + f64::from(pixel[0]) / 255.0, face_width + f64::from(pixel[1]) / 255.0))
+			};
+			let (plain_total_width, plain_face_width) = measure_outline(0.0);
+			let outline_width = plain_total_width - plain_face_width;
+			assert!(is_near(outline_width, 8.0, 1.0), "보이는 바깥선 폭 둘 {outline_width}");
+			for (text_weight, expected) in [(0.025, 3.0), (-0.025, -3.0)] {
+				let (total_width, face_width) = measure_outline(text_weight);
+				assert!(is_near(total_width - plain_total_width, expected, 0.2), "굵기 {text_weight} 의 바깥선 바깥 끝 {plain_total_width} {total_width}");
+				assert!(is_near(total_width - face_width, outline_width, 0.2), "굵기 {text_weight} 의 보이는 바깥선 폭 {outline_width} {}", total_width - face_width);
+			}
+
+			// 여러 줄 글의 잉크 양은 굵기를 따르고, 부드러움은 크게 바꾸지 않는다. (distance_field_text_is_sharper_and_colored_right 와 같은 세 줄)
+			let draw_line_list = |text_render_mode: TextRenderMode, value_list: [[f64; 2]; 3]| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(text_render_mode);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_fill_color(Color::white());
+					for (line_index, (font_size, text)) in [(18.4, "저장하기 Save 12"), (11.0, "손님이 바라는 것 28"), (14.0, "30,000 7/14 850")].iter().enumerate() {
+						graphic.set_text_weight(value_list[line_index][0]);
+						graphic.set_text_softness(value_list[line_index][1]);
+						graphic.push_state();
+						graphic.translate(20.37, 70.4 + line_index as f64 * 70.0);
+						graphic.scale(2.61, 2.61);
+						graphic.set_font_string(&format!("{font_size}px default"));
+						graphic.draw_fill_text(text, 0.0, 0.0);
+						graphic.pop_state();
+					}
+				}
+			};
+			let sum_ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|pixel| f64::from(pixel[0]) / 255.0).sum::<f64>();
+			let plain_ink = sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[0.0, 0.0]; 3])));
+			let baked_glyph_count = graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count;
+			let ink_ratio_list: Vec<f64> = [-0.03, -0.015, 0.015, 0.03].iter().map(|text_weight| sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[*text_weight, 0.0]; 3]))) / plain_ink).collect();
+			let soft_ink_ratio = sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[0.0, 0.03]; 3]))) / plain_ink;
+			eprintln!("굵기에 따른 잉크 양 비율(-0.03, -0.015, 0.015, 0.03): {ink_ratio_list:.3?}, 부드러움 0.03: {soft_ink_ratio:.3}");
+			assert!(ink_ratio_list[0] < ink_ratio_list[1] - 0.05 && ink_ratio_list[1] < 0.95 && ink_ratio_list[2] > 1.05 && ink_ratio_list[3] > ink_ratio_list[2] + 0.05, "굵기에 따른 잉크 양 비율 {ink_ratio_list:?}");
+			assert!(soft_ink_ratio > 0.95 && soft_ink_ratio < 1.05, "부드러움의 잉크 양 비율 {soft_ink_ratio}");
+
+			// 글자마다 값이 달라도 한 묶음이고, 묶지 않고 그려도, 셰이더로 섞어도 같은 화소다. 어느 것도 다시 굽지 않는다.
+			let mixed_value_list = [[0.03, 0.0], [-0.01, 0.04], [0.0, 0.02]];
+			let draw_call_count = graphic.draw_call_count;
+			let mixed_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, mixed_value_list));
+			assert!(graphic.draw_call_count - draw_call_count <= 2, "값이 다른 세 줄 드로 콜 {}", graphic.draw_call_count - draw_call_count);
+			graphic.set_batching_enabled(false);
+			let unbatched_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, mixed_value_list));
+			graphic.set_batching_enabled(true);
+			assert!(read_maximum_difference(&mixed_pixels, &unbatched_pixels) <= 2, "묶지 않고 그린 것과의 차이");
+			let blend_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_blend_mode(BlendMode::Lighten);
+				draw_line_list(TextRenderMode::DistanceField, mixed_value_list)(graphic);
+			});
+			assert!(read_maximum_difference(&mixed_pixels, &blend_pixels) <= 2, "셰이더로 섞은 것과의 차이");
+			assert_eq!(graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count, baked_glyph_count);
+
+			// 구운 글자는 그대로다.
+			let bitmap_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap, [[0.0, 0.0]; 3]));
+			assert!(bitmap_pixels == capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap, mixed_value_list)), "구운 글자는 그대로");
+
+			// 상태에 들고, 유한하지 않은 값은 바꾸지 않고, 부드러움의 음수는 0 이다.
+			graphic.set_text_weight(0.01);
+			graphic.set_text_softness(0.02);
+			graphic.push_state();
+			graphic.set_text_weight(0.03);
+			graphic.set_text_softness(-1.0);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.03, 0.0));
+			graphic.pop_state();
+			graphic.set_text_weight(f64::NAN);
+			graphic.set_text_softness(f64::INFINITY);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.01, 0.02));
+			graphic.set_text_weight(0.0);
+			graphic.set_text_softness(0.0);
+
+			// 컴포넌트: None 이면 Graphic 값을 따르고, 정하면 그 값이 대신한다. 값을 바꾸거나 자리를 옮겨도 기하 캐시가 옛 값을 쓰지 않는다.
+			let mut transform = NodeTransform::default();
+			transform.set_content_size(Vector2::create(200.0, 160.0));
+			let mut capture_component = |component: &mut dyn Component, graphic_weight: f64, offset: f64| {
+				let component = std::cell::RefCell::new(component);
+				let pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+					graphic.set_text_weight(graphic_weight);
+					graphic.translate(100.0 + offset, 75.0);
+					graphic.draw_component(&mut **component.borrow_mut(), &transform);
+					assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (graphic_weight, 0.0));
+				});
+				measure_stem(&pixels, 155)
+			};
+			macro_rules! check_component {
+				($component:expr, $name:literal, $text:literal) => {
+					let mut component = $component;
+					assert_eq!((component.get_text_weight(), component.get_text_softness()), (None, None));
+					component.set_text($text);
+					component.set_font_size(120.0);
+					component.set_bold(true);
+					component.set_text_color(Color::white());
+					component.set_text_render_mode(TextRenderMode::DistanceField);
+					let plain_stem = capture_component(&mut component, 0.0, 0.0);
+					assert!(plain_stem.width > 10.0, "{} 의 획 {plain_stem:?}", $name);
+					let inherited_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(inherited_stem.width - plain_stem.width, 3.0, 0.15), "{} 이 따른 Graphic 굵기 {plain_stem:?} {inherited_stem:?}", $name);
+					component.set_text_weight(Some(-0.025));
+					let own_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(own_stem.width - plain_stem.width, -3.0, 0.15), "{} 의 제 굵기 {plain_stem:?} {own_stem:?}", $name);
+					// 옮긴 첫 프레임과 멈춘 프레임. (기하 캐시가 정점을 떠 두지 않는 길과 떠 두는 길)
+					for _ in 0..3 {
+						let moved_stem = capture_component(&mut component, 0.025, 17.0);
+						assert!(is_near(moved_stem.width - plain_stem.width, -3.0, 0.15), "{} 을 옮긴 뒤의 굵기 {plain_stem:?} {moved_stem:?}", $name);
+					}
+					component.set_text_weight(Some(0.0));
+					component.set_text_softness(Some(0.03));
+					assert_eq!((component.get_text_weight(), component.get_text_softness()), (Some(0.0), Some(0.03)));
+					let soft_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(soft_stem.width, plain_stem.width, 0.15) && (7..=11).contains(&soft_stem.middle_count), "{} 의 부드러움 {plain_stem:?} {soft_stem:?}", $name);
+				};
+			}
+			check_component!(crate::core::component::text::Text::new(), "Text", "I");
+			check_component!(crate::core::component::richtext::RichText::new(), "RichText", "<b>I</b>");
+			check_component!(crate::ui::uilabel::UILabel::new(), "UILabel", "I");
 		}
 
 		/// 묶음 CPU 배열은 사각형 512 개로 시작해 모자라면 한도(8192)까지 두 배씩 늘고, 늘려도 쌓인 정점은 그대로다. (원본 ensureBatchVertexCapacity 와 같은 내용)
