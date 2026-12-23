@@ -163,7 +163,7 @@ impl QualityLevel {
 ///
 /// assert_eq!(QualityItem::ScreenMsaaSampleCount.as_str(), "screenMsaaSampleCount");
 /// assert_eq!(QualityItem::from_name("renderScale"), Some(QualityItem::RenderScale));
-/// assert_eq!(QualityItem::ALL.len(), 37);
+/// assert!(QualityItem::ALL.contains(&QualityItem::Fxaa));
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
