@@ -43,9 +43,10 @@ jobs:
 
       - name: 플랫폼 서비스를 진짜 DLL 로
         run: |
-          cargo test --lib --no-run
+          # DLL 은 시험 실행 파일 옆에 둔다. (실행 파일이 놓이는 폴더는 cargo 판마다 달라 cargo 가 알려 준 경로에서 읽는다)
+          executable=$(cargo test --lib --no-run --message-format=json | node -e 'const lines = require("fs").readFileSync(0, "utf8").split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)); console.log(lines.filter((line) => line.executable).pop().executable);')
           libraries="$RUNNER_TEMP/gdk/windows/native/261000/windows/bin/x64"
-          cp "$libraries/xgameruntime.thunks.dll" "$libraries/Microsoft.Xbox.Services.C.Thunks.dll" "$libraries/libHttpClient.dll" "$libraries/XCurl.dll" target/debug/deps/
+          cp "$libraries/xgameruntime.thunks.dll" "$libraries/Microsoft.Xbox.Services.C.Thunks.dll" "$libraries/libHttpClient.dll" "$libraries/XCurl.dll" "$(dirname "$(cygpath -u "$executable")")/"
           cargo test --lib -- --include-ignored --nocapture platform::service
 
       - name: 게임 폴더 짓기

@@ -33,7 +33,7 @@ use crate::core::graphic::Graphic;
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::core::pointercursor::CursorValue;
 use crate::base::vector2::Vector2;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -313,9 +313,10 @@ fn request_pointer_lock(canvas: &web_sys::HtmlCanvasElement) {
 }
 
 thread_local! {
-	// 전체 화면 요청과 나가기의 거절을 조용히 받는 콜백. (원본처럼 거절은 넘긴다)
-	static FULLSCREEN_REJECT_CALLBACK: Closure<dyn FnMut(JsValue)> = Closure::new(|_error: JsValue| {
-	});
+	/// 전체 화면 요청이나 나가기가 아직 끝나지 않았는지. (원본 #isWindowModeChanging)
+	static IS_WINDOW_MODE_CHANGING: Cell<bool> = const { Cell::new(false) };
+	/// 바뀌는 동안 마지막으로 부른 창 방식. (없으면 None, 끝나면 그것으로 맞춘다, 원본 #requestedWindowMode)
+	static REQUESTED_WINDOW_MODE: Cell<Option<WindowMode>> = const { Cell::new(None) };
 }
 
 //==============================================================================
@@ -342,17 +343,21 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 	};
 	let document = web_sys::window().and_then(|window| window.document())?;
 	let is_fullscreen = is_canvas_fullscreen(canvas);
+	if IS_WINDOW_MODE_CHANGING.get() {
+		REQUESTED_WINDOW_MODE.set(Some(window_mode));
+		return get_window_mode(Some(canvas));
+	}
 	match window_mode {
 		WindowMode::Fullscreen => {
 			if !is_fullscreen {
 				if let Some(document_element) = document.document_element() {
-					call_fullscreen_function(document_element.as_ref(), "requestFullscreen");
+					call_fullscreen_function(canvas, document_element.as_ref(), "requestFullscreen");
 				}
 			}
 		}
 		WindowMode::Windowed => {
 			if read_fullscreen_element(&document).is_some() {
-				call_fullscreen_function(document.as_ref(), "exitFullscreen");
+				call_fullscreen_function(canvas, document.as_ref(), "exitFullscreen");
 			}
 		}
 	}
@@ -444,9 +449,10 @@ fn is_canvas_fullscreen(canvas: &web_sys::HtmlCanvasElement) -> bool {
 }
 
 //==============================================================================
-/// requestFullscreen, exitFullscreen 부르기. (없는 브라우저는 넘기고, 돌려준 약속의 거절은 조용히 받는다)
+/// requestFullscreen, exitFullscreen 부르기. (없는 브라우저는 넘긴다)
+/// - 돌려준 약속이 받아들여지든 거절되든 끝나면, 그동안 마지막으로 부른 창 방식으로 맞춘다. (원본 #waitWindowModeChange)
 //==============================================================================
-fn call_fullscreen_function(target: &JsValue, function_name: &str) {
+fn call_fullscreen_function(platform_window: &PlatformWindow, target: &JsValue, function_name: &str) {
 	let fullscreen_function = match js_sys::Reflect::get(target, &JsValue::from_str(function_name)).ok().and_then(|value| value.dyn_into::<js_sys::Function>().ok()) {
 		Some(fullscreen_function) => {
 			fullscreen_function
@@ -464,8 +470,14 @@ fn call_fullscreen_function(target: &JsValue, function_name: &str) {
 		}
 	};
 	if let Ok(promise) = call_result.dyn_into::<js_sys::Promise>() {
-		FULLSCREEN_REJECT_CALLBACK.with(|reject_callback| {
-			let _ = promise.catch(reject_callback);
+		IS_WINDOW_MODE_CHANGING.set(true);
+		let platform_window = platform_window.clone();
+		wasm_bindgen_futures::spawn_local(async move {
+			let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+			IS_WINDOW_MODE_CHANGING.set(false);
+			if let Some(requested_window_mode) = REQUESTED_WINDOW_MODE.take() {
+				set_window_mode(Some(&platform_window), requested_window_mode);
+			}
 		});
 	}
 }
