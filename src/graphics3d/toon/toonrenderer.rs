@@ -7342,16 +7342,18 @@ impl ToonRenderer {
 	/// 그리기 본체. (instance_count 가 0 이면 보통, 아니면 인스턴스로, instance_buffer 가 있으면 그 꼴로)
 	//==============================================================================
 	fn draw_with_count(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, options: ToonDrawOptions, instance_buffer: Option<&ToonInstanceBuffer>, parts: u32, batch_vertex_arrays: Option<(GlVertexArray, Option<GlVertexArray>)>) {
-		if let Some(mesh_material) = options.mesh_material {
-			self.draw_mesh_material_with_count(gl, mesh, model_matrix, instance_count, options, mesh_material, instance_buffer, parts, batch_vertex_arrays);
-			return;
-		}
 		let draw_bounds = self.draw_bounds;
 		self.draw_bounds = DrawBounds::Unknown;
 		if self.renderer.texture_streaming.get_texture_count() > 0 {
 			let batch_data = self.batch_data.borrow();
 			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
 			self.renderer.set_streamed_draw(draw_bounds, mesh, model_matrix, instance_count, instance_buffer, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift, options.uv_transform);
+		}
+		if let Some(mesh_material) = options.mesh_material {
+			// 재질의 그리기 본체도 물체의 자리로 닿는 점광을 고른다.
+			self.draw_bounds = draw_bounds;
+			self.draw_mesh_material_with_count(gl, mesh, model_matrix, instance_count, options, mesh_material, instance_buffer, parts, batch_vertex_arrays);
+			return;
 		}
 		let instance_layout = instance_buffer.map(|instance_buffer| &instance_buffer.layout);
 		// 모프 가중치를 쓰는 그리기는 세 정점 셰이더에 모프를 넣은 칸으로 그린다. (아니면 모프를 넣기 전과 같은 칸)
