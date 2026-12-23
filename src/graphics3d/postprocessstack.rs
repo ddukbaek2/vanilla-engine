@@ -37,6 +37,8 @@
 //!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
 //! - 후처리 앞 그리기: add_before_post_process_pass(콜백) 로 이번 프레임 end 에서 블룸과 톤매핑에 들어가기 앞, 씬 판(멀티샘플이면 멀티샘플 판, 씬 깊이)에 그린다. (유니티 URP 의 BeforeRenderingPostProcessing)
 //!   그린 것은 블룸, 톤매핑, 색 보정을 같이 받는다. 장면을 다 그린 뒤 그리기를 맡긴 다른 객체(그리기 줄 같은 것)가 end 를 부르는 길에서 쓴다.
+//! - 알파 출력: set_alpha_output(true, 바탕 알파) 면 장면이 덮은 몫(알파)을 끝까지 날라 바탕이 비치게 낸다. (기본 꺼짐, 끄면 알파 1 로 마무리한다, 유니티 URP 의 Alpha Processing, 언리얼의 Alpha Output)
+//!   3D 아이콘 굽기(RenderTarget::bake_image)와 바탕이 비치는 3D 뷰에 후처리를 쓸 때 켠다. 켠 것만 다른 합성, FXAA, 옮기기 프로그램을 쓴다.
 //! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, BloomHighPrecision,
 //!   BloomResolutionScale, BloomMaximumIterationCount, GlareStreakCount, GlarePassCount 를 begin 에서 따르고, Hdr 은 생성 때 읽는다. (바뀜 차례 번호가 달라졌을 때만 건다)
 //!   그 항목의 설정 함수(set_sample_count, set_fxaa, set_ambient_occlusion, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count, set_glare 의 줄 수와 패스 수)를 부르거나
@@ -451,6 +453,51 @@ void main() {
 }
 ";
 
+/// 합성 셰이더에서 알파를 나르는 꼴을 지을 때 바꾸는 자리. (원본 COMPOSITE_MAIN_HEAD, COMPOSITE_LIGHT_SUM, COMPOSITE_MAIN_TAIL, main 의 앞 세 줄, 빛의 합, 마지막 줄)
+const COMPOSITE_MAIN_HEAD: &str = "void main() {
+	vec3 scene = texture(sceneTexture, fragmentTextureCoordinate).rgb;
+	vec3 bloom = texture(bloomTexture, fragmentTextureCoordinate).rgb;
+";
+const COMPOSITE_LIGHT_SUM: &str = "scene + bloom * bloomStrength";
+const COMPOSITE_MAIN_TAIL: &str = "	fragmentColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+}
+";
+/// 알파를 나르는 합성의 main. (원본 COMPOSITE_ALPHA_MAIN, 글자까지 같다. 씬 판은 미리 곱한 선형 색과 덮은 몫(알파)이다, 톤매핑부터 가장자리 어둡게까지가 shadeDisplay)
+/// - 덮은 몫이 1 인 화소는 불투명 합성과 같은 셈이라 같은 색이다.
+/// - 그 밖은 덮은 몫과 빈 몫을 따로 화면 색으로 바꿔 몫대로 더한다. 덮은 쪽 색은 알파로 나눠 곧은 색으로 돌린 뒤 셈하고 다시 곱하므로 가장자리에 검은 테도 흰 테도 없다.
+/// - 더해진 빛(블룸, 글레어, 알파보다 밝은 몫인 더하기 섞기의 빛)은 두 몫에 같이 더한다. 빈 곳에서는 빛이 화면 색을 밝힌 만큼만 남기고 알파는 올리지 않아, 얹을 때 바탕에 더해지는 빛이 된다.
+///   (유니티 URP 의 UberPost 도 알파 0 인 곳에 블룸 색을 남기고 알파는 씬의 것을 그대로 낸다)
+/// - 빛이 없는 빈 곳은 색 보정(대비, 안개빛)을 켜도 0 이다.
+const COMPOSITE_ALPHA_MAIN: &str = "void main() {
+	vec4 scene = texture(sceneTexture, fragmentTextureCoordinate);
+	vec3 bloom = texture(bloomTexture, fragmentTextureCoordinate).rgb;
+	float alpha = clamp(scene.a, 0.0, 1.0);
+	vec3 color;
+	if (alpha >= 1.0) {
+		color = shadeDisplay(scene.rgb + bloom * bloomStrength);
+	}
+	else {
+		vec3 addedLight = max(scene.rgb - alpha, vec3(0.0)) + bloom * bloomStrength;
+		color = max(shadeDisplay(addedLight) - shadeDisplay(vec3(0.0)), vec3(0.0)) * (1.0 - alpha);
+		if (alpha > 0.0) {
+			color += shadeDisplay(min(scene.rgb / alpha, vec3(1.0)) + addedLight) * alpha;
+		}
+	}
+	fragmentColor = vec4(color, alpha);
+}
+";
+/// 알파를 나르는 합성의 정의. (합성 프로그램 표에서 불투명 합성과 가르는 이름, 셰이더 글은 read_composite_alpha_fragment_shader, 원본 ALPHA_OUTPUT_DEFINE)
+const ALPHA_OUTPUT_DEFINE: &str = "TOON_ALPHA_OUTPUT";
+
+//==============================================================================
+/// 알파를 나르는 합성 셰이더 글. (원본 COMPOSITE_ALPHA_FRAGMENT_SHADER, set_alpha_output)
+/// - 합성 셰이더의 main 을 shadeDisplay 함수로 바꾸고 알파를 나르는 main 을 잇는다. (원본과 같은 바꾸기, 글자까지 같다)
+//==============================================================================
+fn read_composite_alpha_fragment_shader() -> String {
+	let shade_tail = format!("\treturn clamp(color, 0.0, 1.0);\n}}\n{}", COMPOSITE_ALPHA_MAIN);
+	COMPOSITE_FRAGMENT_SHADER.replacen(COMPOSITE_MAIN_HEAD, "vec3 shadeDisplay(vec3 light) {\n", 1).replace(COMPOSITE_LIGHT_SUM, "light").replacen(COMPOSITE_MAIN_TAIL, &shade_tail, 1)
+}
+
 /// FXAA 와 대비 적응 샤픈 셰이더. (원본 FXAA_FRAGMENT_SHADER, 예제 toonshading 의 FXAA_FRAGMENTSHADER_SOURCE 를 그대로 옮김, 톤매핑과 색 곡선을 마친 화면 색에 건다, 글자까지 원본과 같다)
 /// - FXAA 는 휘도 대비로 끝 방향을 찾아 그 방향으로 두 번 섞는다. (NVIDIA FXAA 의 가벼운 꼴, 방향 줄임 1/8, 최소 1/128, 최대 8 텍셀)
 /// - sharpenStrength 가 0 보다 크면 FXAA 뒤에 이웃 넷의 대비에 맞춰 날을 세운다. (AMD FidelityFX CAS 와 같은 뜻의 대비 적응 샤픈)
@@ -511,6 +558,76 @@ void main() {
 }
 ";
 
+/// 알파를 나르는 FXAA 셰이더. (원본 FXAA_ALPHA_FRAGMENT_SHADER, set_alpha_output, 위의 FXAA 와 같은 셈을 미리 곱한 색과 알파 네 칸에 건다, 글자까지 원본과 같다)
+/// - 색만 섞으면 가장자리의 색과 알파가 어긋나 테가 생기므로 알파도 같은 자리에서 같은 몫으로 섞는다. 둘레가 모두 불투명한 화소는 불투명 FXAA 와 같은 색이다.
+/// - 빈 몫의 밝기는 둘레의 덮은 색이 어두우면 흰 쪽(1), 밝으면 검은 쪽(0)으로 본다. (검은 바깥선도 흰 물체도 빈 바탕과의 계단을 찾게)
+/// - 샤픈은 자기와 이웃 넷이 모두 불투명한 화소에만 건다. (비치는 화소의 색만 날을 세우면 알파와 어긋난다)
+const FXAA_ALPHA_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sourceTexture;
+uniform vec2 texelSize;
+uniform float sharpenStrength;
+out vec4 fragmentColor;
+
+float luminance(vec3 color) {
+	return dot(color, vec3(0.299, 0.587, 0.114));
+}
+
+float luminanceOver(vec4 color, float emptyLuminance) {
+	return luminance(color.rgb) + (1.0 - color.a) * emptyLuminance;
+}
+
+vec3 sharpen(vec4 color, vec2 coordinate) {
+	vec4 north = texture(sourceTexture, coordinate + vec2(0.0, -1.0) * texelSize);
+	vec4 south = texture(sourceTexture, coordinate + vec2(0.0, 1.0) * texelSize);
+	vec4 west = texture(sourceTexture, coordinate + vec2(-1.0, 0.0) * texelSize);
+	vec4 east = texture(sourceTexture, coordinate + vec2(1.0, 0.0) * texelSize);
+	if (min(color.a, min(min(north.a, south.a), min(west.a, east.a))) < 1.0) {
+		return color.rgb;
+	}
+	vec3 minimumColor = min(color.rgb, min(min(north.rgb, south.rgb), min(west.rgb, east.rgb)));
+	vec3 maximumColor = max(color.rgb, max(max(north.rgb, south.rgb), max(west.rgb, east.rgb)));
+	vec3 contrast = min(minimumColor, 1.0 - maximumColor) / max(maximumColor, vec3(0.001));
+	vec3 weight = sqrt(clamp(contrast, 0.0, 1.0)) * sharpenStrength;
+	vec3 sharpened = (color.rgb + (north.rgb + south.rgb + west.rgb + east.rgb) * weight) / (1.0 + 4.0 * weight);
+	return mix(color.rgb, color.rgb * 2.0 - sharpened, weight);
+}
+
+void main() {
+	vec4 colorNorthWest = texture(sourceTexture, fragmentTextureCoordinate + vec2(-1.0, -1.0) * texelSize);
+	vec4 colorNorthEast = texture(sourceTexture, fragmentTextureCoordinate + vec2(1.0, -1.0) * texelSize);
+	vec4 colorSouthWest = texture(sourceTexture, fragmentTextureCoordinate + vec2(-1.0, 1.0) * texelSize);
+	vec4 colorSouthEast = texture(sourceTexture, fragmentTextureCoordinate + vec2(1.0, 1.0) * texelSize);
+	vec4 colorCenter = texture(sourceTexture, fragmentTextureCoordinate);
+	vec4 colorSum = colorNorthWest + colorNorthEast + colorSouthWest + colorSouthEast + colorCenter;
+	float emptyLuminance = luminance(colorSum.rgb) < 0.5 * colorSum.a ? 1.0 : 0.0;
+	float lumaNorthWest = luminanceOver(colorNorthWest, emptyLuminance);
+	float lumaNorthEast = luminanceOver(colorNorthEast, emptyLuminance);
+	float lumaSouthWest = luminanceOver(colorSouthWest, emptyLuminance);
+	float lumaSouthEast = luminanceOver(colorSouthEast, emptyLuminance);
+	float lumaCenter = luminanceOver(colorCenter, emptyLuminance);
+	float lumaMinimum = min(lumaCenter, min(min(lumaNorthWest, lumaNorthEast), min(lumaSouthWest, lumaSouthEast)));
+	float lumaMaximum = max(lumaCenter, max(max(lumaNorthWest, lumaNorthEast), max(lumaSouthWest, lumaSouthEast)));
+
+	vec2 direction;
+	direction.x = -((lumaNorthWest + lumaNorthEast) - (lumaSouthWest + lumaSouthEast));
+	direction.y = ((lumaNorthWest + lumaSouthWest) - (lumaNorthEast + lumaSouthEast));
+	float directionReduce = max((lumaNorthWest + lumaNorthEast + lumaSouthWest + lumaSouthEast) * (0.25 * 0.125), 1.0 / 128.0);
+	float reciprocalDirectionMinimum = 1.0 / (min(abs(direction.x), abs(direction.y)) + directionReduce);
+	direction = min(vec2(8.0), max(vec2(-8.0), direction * reciprocalDirectionMinimum)) * texelSize;
+
+	vec4 colorA = 0.5 * (texture(sourceTexture, fragmentTextureCoordinate + direction * (1.0 / 3.0 - 0.5)) + texture(sourceTexture, fragmentTextureCoordinate + direction * (2.0 / 3.0 - 0.5)));
+	vec4 colorB = colorA * 0.5 + 0.25 * (texture(sourceTexture, fragmentTextureCoordinate + direction * -0.5) + texture(sourceTexture, fragmentTextureCoordinate + direction * 0.5));
+	float lumaB = luminanceOver(colorB, emptyLuminance);
+	vec4 color = (lumaB < lumaMinimum || lumaB > lumaMaximum) ? colorA : colorB;
+	if (sharpenStrength > 0.0) {
+		color.rgb = sharpen(color, fragmentTextureCoordinate);
+	}
+	fragmentColor = color;
+}
+";
+
 /// 후처리 뒤 그리기 자리의 마지막 옮기기 셰이더. (원본 AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER, FXAA 를 끈 때 끝 화면 판을 출력 뷰포트로 선형 거르기로 옮긴다, 알파는 합성처럼 1)
 const AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER: &str = "#version 300 es
 precision highp float;
@@ -519,6 +636,17 @@ uniform sampler2D sourceTexture;
 out vec4 fragmentColor;
 void main() {
 	fragmentColor = vec4(texture(sourceTexture, fragmentTextureCoordinate).rgb, 1.0);
+}
+";
+
+/// 알파를 나르는 마지막 옮기기 셰이더. (원본 AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER, set_alpha_output, 끝 화면 판의 미리 곱한 색과 알파를 그대로)
+const AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+in vec2 fragmentTextureCoordinate;
+uniform sampler2D sourceTexture;
+out vec4 fragmentColor;
+void main() {
+	fragmentColor = texture(sourceTexture, fragmentTextureCoordinate);
 }
 ";
 
@@ -1299,6 +1427,14 @@ pub struct PostProcessStack {
 	after_post_process_depth_renderbuffer: Cell<Option<(GlRenderbuffer, [i32; 2], u32)>>,
 	/// FXAA 를 끈 때 끝 화면 판을 출력에 옮기는 패스. (원본 #afterPostProcessCopyPass, 처음 쓸 때 짓는다)
 	after_post_process_copy_pass: RefCell<Option<FullscreenPass>>,
+	/// 장면의 알파를 끝까지 나르는지. (원본 #isAlphaOutputEnabled, 기본 false, 알파 1 로 마무리)
+	is_alpha_output_enabled: bool,
+	/// 알파를 나를 때 begin 이 비우는 바탕의 알파. (0 ~ 1, 원본 #backgroundAlpha)
+	background_alpha: f64,
+	/// 알파를 나르는 FXAA 패스. (원본 #fxaaAlphaPass, 처음 쓸 때 짓는다)
+	fxaa_alpha_pass: RefCell<Option<FullscreenPass>>,
+	/// 알파를 나르는 옮기기 패스. (원본 #afterPostProcessCopyAlphaPass, 처음 쓸 때 짓는다)
+	after_post_process_copy_alpha_pass: RefCell<Option<FullscreenPass>>,
 	/// 기본(Aces, 색 표 없음) 밖의 합성 프로그램. (원본 #compositePassTable, 정의 묶음 이름 → 패스, 처음 쓸 때 짓는다)
 	composite_pass_table: RefCell<HashMap<String, FullscreenPass>>,
 	/// 톤매핑 곡선. (원본 #toneMapping)
@@ -1553,6 +1689,10 @@ impl PostProcessStack {
 			after_post_process_attachment: Cell::new(None),
 			after_post_process_depth_renderbuffer: Cell::new(None),
 			after_post_process_copy_pass: RefCell::new(None),
+			is_alpha_output_enabled: false,
+			background_alpha: 0.0,
+			fxaa_alpha_pass: RefCell::new(None),
+			after_post_process_copy_alpha_pass: RefCell::new(None),
 			composite_pass_table: RefCell::new(HashMap::new()),
 			tone_mapping: ToneMapping::Aces,
 			white_point: 0.0,
@@ -1745,7 +1885,7 @@ impl PostProcessStack {
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `clear_color`: [r, g, b] 바탕 색. (HDR 길은 선형 색, LDR 길은 화면 색)
+	/// - `clear_color`: [r, g, b] 바탕 색. (HDR 길은 선형 색, LDR 길은 화면 색, set_alpha_output 을 켰으면 바탕 알파를 곱해 비운다)
 	//==============================================================================
 	pub fn begin(&self, gl: &GlContext, clear_color: [f64; 3]) {
 		self.follow_quality_settings(gl);
@@ -1753,7 +1893,13 @@ impl PostProcessStack {
 		unsafe {
 			crate::core::glstatecache::viewport(gl, 0, 0, self.scene_render_target.get_width(), self.scene_render_target.get_height());
 			crate::core::glstatecache::depth_mask(gl, true);
-			crate::core::glstatecache::clear_color(gl, (clear_color[0]) as f32, (clear_color[1]) as f32, (clear_color[2]) as f32, 1.0);
+			if self.is_alpha_output_enabled {
+				let background_alpha = self.background_alpha;
+				crate::core::glstatecache::clear_color(gl, (clear_color[0] * background_alpha) as f32, (clear_color[1] * background_alpha) as f32, (clear_color[2] * background_alpha) as f32, background_alpha as f32);
+			}
+			else {
+				crate::core::glstatecache::clear_color(gl, (clear_color[0]) as f32, (clear_color[1]) as f32, (clear_color[2]) as f32, 1.0);
+			}
 			gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 		}
 	}
@@ -1905,7 +2051,12 @@ impl PostProcessStack {
 			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
-		composite_pass.draw(gl);
+		if is_after_post_process_drawn || is_fxaa_enabled {
+			composite_pass.draw(gl);
+		}
+		else {
+			self.draw_output_pass(gl, composite_pass);
+		}
 		unsafe {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE2);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
@@ -1921,7 +2072,7 @@ impl PostProcessStack {
 		}
 		else if is_fxaa_enabled {
 			let finish_render_target = self.finish_render_target.borrow();
-			let fxaa_pass = self.fxaa_pass.borrow();
+			let fxaa_pass = self.get_fxaa_pass_slot().borrow();
 			if let (Some(finish_render_target), Some(fxaa_pass)) = (finish_render_target.as_ref(), fxaa_pass.as_ref()) {
 				unsafe {
 					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, output_framebuffer);
@@ -1934,7 +2085,7 @@ impl PostProcessStack {
 					gl.uniform_2_f64(fxaa_pass.get_uniform_location(gl, "texelSize").as_ref(), 1.0 / finish_render_target.get_width() as f64, 1.0 / finish_render_target.get_height() as f64);
 					gl.uniform_1_f64(fxaa_pass.get_uniform_location(gl, "sharpenStrength").as_ref(), self.sharpen_strength);
 				}
-				fxaa_pass.draw(gl);
+				self.draw_output_pass(gl, fxaa_pass);
 				unsafe {
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 				}
@@ -1974,16 +2125,111 @@ impl PostProcessStack {
 		self.ensure_fxaa_pass(gl)
 	}
 
-	/// FXAA 패스가 있게 하기. (원본 readFxaaPass, 처음 부를 때 짓는다, 끝 화면 판을 읽는 마지막 패스) 짓지 못하면 false.
+	//==============================================================================
+	/// 출력에 쓰는 마지막 패스 그리기. (묶인 프로그램과 텍스처로, 알파를 나르면 미리 곱한 알파로 얹는다, 원본 drawOutputPass)
+	/// - 알파를 나르지 않으면 섞기 없이 덮어쓴다.
+	/// - 알파를 나르면 ONE, ONE_MINUS_SRC_ALPHA 로 섞고 섞기 함수를 앞의 것으로 돌린 뒤 섞기를 끈다. 비운 판에는 그대로 써지고, 이미 그린 것이 있는 화면에는 바탕이 비친다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `pass`: 그릴 패스.
+	//==============================================================================
+	fn draw_output_pass(&self, gl: &GlContext, pass: &FullscreenPass) {
+		if !self.is_alpha_output_enabled {
+			pass.draw(gl);
+			return;
+		}
+		unsafe {
+			let blend_source_rgb = crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_RGB) as u32;
+			let blend_destination_rgb = crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_RGB) as u32;
+			let blend_source_alpha = crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_SRC_ALPHA) as u32;
+			let blend_destination_alpha = crate::core::glstatecache::get_parameter_i32(gl, glow::BLEND_DST_ALPHA) as u32;
+			crate::core::glstatecache::enable(gl, glow::BLEND);
+			crate::core::glstatecache::blend_func(gl, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+			pass.draw(gl);
+			crate::core::glstatecache::disable(gl, glow::BLEND);
+			crate::core::glstatecache::blend_func_separate(gl, blend_source_rgb, blend_destination_rgb, blend_source_alpha, blend_destination_alpha);
+		}
+	}
+
+	/// 이번 프레임이 쓸 FXAA 패스의 자리. (알파를 나르면 그 꼴)
+	fn get_fxaa_pass_slot(&self) -> &RefCell<Option<FullscreenPass>> {
+		if self.is_alpha_output_enabled { &self.fxaa_alpha_pass } else { &self.fxaa_pass }
+	}
+
+	/// FXAA 패스가 있게 하기. (원본 readFxaaPass, 처음 부를 때 짓는다, 끝 화면 판을 읽는 마지막 패스, 알파를 나르면 그 꼴) 짓지 못하면 false.
 	fn ensure_fxaa_pass(&self, gl: &GlContext) -> bool {
-		let mut fxaa_pass = self.fxaa_pass.borrow_mut();
+		let mut fxaa_pass = self.get_fxaa_pass_slot().borrow_mut();
 		if fxaa_pass.is_none() {
-			let Ok(pass) = FullscreenPass::new(gl, FXAA_FRAGMENT_SHADER) else {
+			let Ok(pass) = FullscreenPass::new(gl, if self.is_alpha_output_enabled { FXAA_ALPHA_FRAGMENT_SHADER } else { FXAA_FRAGMENT_SHADER }) else {
 				return false;
 			};
 			*fxaa_pass = Some(pass);
 		}
 		true
+	}
+
+	//==============================================================================
+	/// 알파 출력 설정. (장면이 덮은 몫을 끝까지 날라 바탕이 비치게 낸다, 처음은 꺼짐, 원본 setAlphaOutput)
+	/// - 끄면(기본) 알파 1 로 출력을 덮어쓴다. 유니티 URP 의 Alpha Processing(UniversalRenderPipelineAsset.allowPostProcessAlphaOutput), 언리얼의 Alpha Output 과 같은 자리다.
+	/// - 켜면 begin 이 바탕을 바탕 색 x 바탕 알파와 바탕 알파로 비우고, end 가 미리 곱한 알파의 색을 낸다. 출력에는 ONE, ONE_MINUS_SRC_ALPHA 로 얹는다.
+	///   투명하게 비운 판(RenderTarget::render, bake_image, 렌더 스케일을 쓰는 ToonView3D)에는 그대로 써지고, 화면에 바로 내면 앞에 그린 2D 가 비친다.
+	/// - 물체가 다 덮은 화소는 끈 때와 같은 색이다. 가장자리는 덮은 색을 알파로 나눠 톤매핑과 색 보정을 하고 다시 곱해 검은 테가 없다.
+	/// - 블룸과 글레어, 더하기로 섞은 빛은 빈 곳에도 색을 남기지만 알파는 올리지 않는다. 얹으면 바탕에 더해지는 빛이 된다. (유니티 URP 와 같다)
+	///   보통 2D 그림으로 구우면(RenderTarget::read_image) 알파보다 밝은 색을 담지 못해 그 화소의 알파가 색만큼 오른다.
+	/// - 색 보정, 가장자리 어둡게, 색 표는 덮은 색과 빛에만 걸린다. 빛이 없는 빈 곳은 알파도 색도 0 이다.
+	/// - 켜면 합성이 화소마다 색 셈을 세 번까지 하고(가장자리와 빈 곳), 합성과 FXAA 와 옮기기는 이 꼴의 프로그램을 처음 쓸 때 짓는다. (prewarm 이 이 상태를 본다)
+	///
+	/// # 인자
+	/// - `is_alpha_output_enabled`: 장면의 알파를 나르면 true.
+	/// - `background_alpha`: 바탕의 알파. (0 ~ 1 로 자름, 0 은 다 비침, 1 은 begin 의 바탕 색 그대로, 원본 기본값 0)
+	///
+	/// # 예제
+	/// 블룸과 톤매핑을 건 3D 아이콘을 바탕이 비치게 굽기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Camera3D, Graphic, Image, Matrix4, PostProcessStack, PostProcessStackOptions, RenderTarget, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn bake_icon(graphic: &mut Graphic, renderer: &mut ToonRenderer, camera: &Camera3D, mesh: &ToonMesh) -> Result<Rc<Image>, String> {
+	/// 	let mut post_process = PostProcessStack::new_with_options(graphic.get_gl(), 128, 128, PostProcessStackOptions { sample_count: 4, ..PostProcessStackOptions::default() })?;
+	/// 	post_process.set_alpha_output(true, 0.0);
+	/// 	renderer.set_hdr_output(post_process.get_use_float_color());
+	/// 	let icon_image = RenderTarget::bake_image(graphic, 128, 128, None, |gl| {
+	/// 		let output_framebuffer = unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) };
+	/// 		post_process.begin(gl, [0.0, 0.0, 0.0]);
+	/// 		renderer.begin_frame_with_camera(gl, camera);
+	/// 		renderer.draw_mesh(gl, mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		renderer.end_frame(gl);
+	/// 		post_process.end(gl, output_framebuffer, [0, 0, 128, 128]);
+	/// 	})?;
+	/// 	post_process.destroy(graphic.get_gl());
+	/// 	Ok(icon_image)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_alpha_output(&mut self, is_alpha_output_enabled: bool, background_alpha: f64) {
+		self.is_alpha_output_enabled = is_alpha_output_enabled;
+		self.background_alpha = background_alpha.clamp(0.0, 1.0);
+	}
+
+	//==============================================================================
+	/// 알파 출력을 켰는지. (원본 isAlphaOutputEnabled)
+	///
+	/// # 돌려줌
+	/// 장면의 알파를 나르면 true. (기본 false)
+	//==============================================================================
+	pub fn is_alpha_output_enabled(&self) -> bool {
+		self.is_alpha_output_enabled
+	}
+
+	//==============================================================================
+	/// 알파 출력의 바탕 알파. (원본 getBackgroundAlpha)
+	///
+	/// # 돌려줌
+	/// 바탕의 알파. (0 ~ 1, 기본 0, 알파 출력을 켰을 때만 쓴다)
+	//==============================================================================
+	pub fn get_background_alpha(&self) -> f64 {
+		self.background_alpha
 	}
 
 	//==============================================================================
@@ -2202,7 +2448,7 @@ impl PostProcessStack {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
 		if self.is_fxaa_enabled.get() {
-			if let Some(fxaa_pass) = self.fxaa_pass.borrow().as_ref() {
+			if let Some(fxaa_pass) = self.get_fxaa_pass_slot().borrow().as_ref() {
 				fxaa_pass.use_program(gl);
 				unsafe {
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, finish_texture);
@@ -2210,19 +2456,19 @@ impl PostProcessStack {
 					gl.uniform_2_f64(fxaa_pass.get_uniform_location(gl, "texelSize").as_ref(), 1.0 / width as f64, 1.0 / height as f64);
 					gl.uniform_1_f64(fxaa_pass.get_uniform_location(gl, "sharpenStrength").as_ref(), self.sharpen_strength);
 				}
-				fxaa_pass.draw(gl);
+				self.draw_output_pass(gl, fxaa_pass);
 			}
 		}
 		else {
 			self.ensure_after_post_process_copy_pass(gl);
-			let copy_pass = self.after_post_process_copy_pass.borrow();
+			let copy_pass = self.get_after_post_process_copy_pass_slot().borrow();
 			if let Some(copy_pass) = copy_pass.as_ref() {
 				copy_pass.use_program(gl);
 				unsafe {
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, finish_texture);
 					gl.uniform_1_i32(copy_pass.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
 				}
-				copy_pass.draw(gl);
+				self.draw_output_pass(gl, copy_pass);
 			}
 		}
 		unsafe {
@@ -2230,11 +2476,16 @@ impl PostProcessStack {
 		}
 	}
 
+	/// 이번 프레임이 쓸 옮기기 패스의 자리. (알파를 나르면 그 꼴)
+	fn get_after_post_process_copy_pass_slot(&self) -> &RefCell<Option<FullscreenPass>> {
+		if self.is_alpha_output_enabled { &self.after_post_process_copy_alpha_pass } else { &self.after_post_process_copy_pass }
+	}
+
 	/// 후처리 뒤 그리기의 옮기기 패스가 있게 하기. (FXAA 를 끈 때 끝 화면 판을 출력에 옮긴다, 처음 쓸 때 짓는다) 짓지 못하면 알린다.
 	fn ensure_after_post_process_copy_pass(&self, gl: &GlContext) {
-		let mut copy_pass = self.after_post_process_copy_pass.borrow_mut();
+		let mut copy_pass = self.get_after_post_process_copy_pass_slot().borrow_mut();
 		if copy_pass.is_none() {
-			match FullscreenPass::new(gl, AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER) {
+			match FullscreenPass::new(gl, if self.is_alpha_output_enabled { AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER } else { AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER }) {
 				Ok(pass) => {
 					*copy_pass = Some(pass);
 				}
@@ -2963,7 +3214,7 @@ impl PostProcessStack {
 		self.color_lookup_texture.is_some() && self.color_lookup_strength > 0.0
 	}
 
-	/// 이번 합성 프로그램의 이름과 정의. (톤매핑 곡선과 색 표에 맞는 것, 정의가 없으면 빈 이름 = 생성 때 지은 기본 프로그램, LDR 길은 곡선을 가르지 않는다)
+	/// 이번 합성 프로그램의 이름과 정의. (톤매핑 곡선과 색 표와 알파 출력에 맞는 것, 정의가 없으면 빈 이름 = 생성 때 지은 기본 프로그램, LDR 길은 곡선을 가르지 않는다)
 	fn read_composite_define_list(&self) -> Vec<&'static str> {
 		let mut define_list = Vec::new();
 		if self.use_float_color {
@@ -2974,6 +3225,9 @@ impl PostProcessStack {
 		if self.is_color_lookup_applied() {
 			define_list.push("TOON_COLOR_LOOKUP");
 		}
+		if self.is_alpha_output_enabled {
+			define_list.push(ALPHA_OUTPUT_DEFINE);
+		}
 		define_list
 	}
 
@@ -2982,7 +3236,8 @@ impl PostProcessStack {
 		if self.composite_pass_table.borrow().contains_key(pass_key) {
 			return true;
 		}
-		match FullscreenPass::new(gl, &add_color_space_define(&add_composite_defines(COMPOSITE_FRAGMENT_SHADER, define_list), self.color_space)) {
+		let composite_source = if define_list.contains(&ALPHA_OUTPUT_DEFINE) { read_composite_alpha_fragment_shader() } else { COMPOSITE_FRAGMENT_SHADER.to_string() };
+		match FullscreenPass::new(gl, &add_color_space_define(&add_composite_defines(&composite_source, define_list), self.color_space)) {
 			Ok(composite_pass) => {
 				self.composite_pass_table.borrow_mut().insert(pass_key.to_string(), composite_pass);
 				true
@@ -3466,10 +3721,10 @@ impl PostProcessStack {
 		if !composite_pass_key.is_empty() && !self.composite_pass_table.borrow().contains_key(&composite_pass_key) {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_COMPOSITE));
 		}
-		if self.fxaa_pass.borrow().is_none() && (is_fxaa_enabled || is_after_post_process_drawn) {
+		if self.get_fxaa_pass_slot().borrow().is_none() && (is_fxaa_enabled || is_after_post_process_drawn) {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_FXAA));
 		}
-		if self.after_post_process_copy_pass.borrow().is_none() && is_after_post_process_drawn && !is_fxaa_enabled {
+		if self.get_after_post_process_copy_pass_slot().borrow().is_none() && is_after_post_process_drawn && !is_fxaa_enabled {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AFTER_POST_PROCESS_COPY));
 		}
 		if self.glare_passes.borrow().is_none() && self.is_glare_drawn() {
@@ -3529,6 +3784,9 @@ impl PostProcessStack {
 		if let Some(fxaa_pass) = self.fxaa_pass.get_mut().take() {
 			fxaa_pass.destroy(gl);
 		}
+		if let Some(fxaa_alpha_pass) = self.fxaa_alpha_pass.get_mut().take() {
+			fxaa_alpha_pass.destroy(gl);
+		}
 		if let Some(mut finish_render_target) = self.finish_render_target.get_mut().take() {
 			finish_render_target.destroy(gl);
 		}
@@ -3555,6 +3813,9 @@ impl PostProcessStack {
 		}
 		if let Some(copy_pass) = self.after_post_process_copy_pass.get_mut().take() {
 			copy_pass.destroy(gl);
+		}
+		if let Some(copy_alpha_pass) = self.after_post_process_copy_alpha_pass.get_mut().take() {
+			copy_alpha_pass.destroy(gl);
 		}
 		self.after_post_process_pass_list.get_mut().clear();
 	}
@@ -4341,6 +4602,27 @@ mod tests {
 			return;
 		};
 		assert_eq!(COMPOSITE_FRAGMENT_SHADER, composite, "합성 셰이더가 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 알파를 나르는 합성, FXAA, 옮기기 셰이더는 원본과 글자까지 같고, 합성은 바꾸는 자리가 하나씩 있다. (원본 setAlphaOutput)
+	//==============================================================================
+	#[test]
+	fn alpha_output_shaders_match_original() {
+		assert_eq!(COMPOSITE_FRAGMENT_SHADER.matches(COMPOSITE_MAIN_HEAD).count(), 1);
+		assert_eq!(COMPOSITE_FRAGMENT_SHADER.matches(COMPOSITE_LIGHT_SUM).count(), 4);
+		assert_eq!(COMPOSITE_FRAGMENT_SHADER.matches(COMPOSITE_MAIN_TAIL).count(), 1);
+		let composite = read_composite_alpha_fragment_shader();
+		assert!(composite.contains("vec3 shadeDisplay(vec3 light) {") && composite.ends_with(COMPOSITE_ALPHA_MAIN));
+		assert_eq!((composite.matches("void main() {").count(), composite.matches(COMPOSITE_LIGHT_SUM).count()), (1, 0));
+		let Some(main) = read_original_template("COMPOSITE_ALPHA_MAIN", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(COMPOSITE_ALPHA_MAIN, main, "알파 합성의 main 이 원본과 다름");
+		for (name, shader) in [("COMPOSITE_MAIN_HEAD", COMPOSITE_MAIN_HEAD), ("COMPOSITE_MAIN_TAIL", COMPOSITE_MAIN_TAIL), ("FXAA_ALPHA_FRAGMENT_SHADER", FXAA_ALPHA_FRAGMENT_SHADER), ("AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER", AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER)] {
+			assert_eq!(shader, read_original_template(name, "`").expect("원본"), "{} 가 원본과 다름", name);
+		}
 	}
 
 	//==============================================================================

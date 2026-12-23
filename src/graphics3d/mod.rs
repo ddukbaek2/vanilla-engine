@@ -80,4 +80,6 @@ pub mod multilevelbloomeffect;
 #[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
 #[cfg(all(test, target_os = "macos"))]
+mod postprocessalphatests;
+#[cfg(all(test, target_os = "macos"))]
 mod rendertargetimagetests;
