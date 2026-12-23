@@ -16,6 +16,10 @@
 - 둥근 사각형의 모서리가 반지름이 커도 8 조각이라 각져 보이던 것을 고쳤다. 화면에서의 반지름을 따라 호와의 차이가 0.15 화소를 넘지 않게 64 조각까지 나눈다. 화면에서 반지름 31 화소쯤까지는 8 조각 그대로라 전과 같은 점이다. 공개 함수 build_round_rect_positions 의 점 수(36)는 그대로다. (원본과 같음)
 - 열린 선(draw_line)의 첫 점이나 끝 점이 이웃 점과 겹치면 그 끝이 굵기의 반만큼 튀어나오던 것을 고쳤다. 둥근 UIProgressRing 의 채운 몫이 시작과 끝에서 조금 길게 그려지던 것이 이 탓이고, 이제 위 가운데에서 바로 시작해 채운 몫에서 끝난다. (원본과 같음)
 
+## 새 기능과 바뀐 것
+
+- GL 객체 손잡이 타입 GlTexture, GlBuffer, GlVertexArray, GlProgram, GlShader, GlUniformLocation, GlFramebuffer, GlRenderbuffer 를 엔진 뿌리(vanilla::)에서 내보낸다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있다. (use vanilla::GlTexture)
+
 # 0.4.3 (2026-12-23)
 
 ## 새 기능과 바뀐 것

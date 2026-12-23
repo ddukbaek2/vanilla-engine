@@ -121,6 +121,21 @@ pub use crate::core::fullscreenpass::FullscreenPass;
 pub use crate::core::gamepadmanager::{Gamepad, GamepadAnalogStickCode, GamepadButton, GamepadButtonCode, GamepadInputCallback, GamepadInputType, GamepadManager, GamepadTriggerCode};
 pub use crate::core::graphic::{BlendMode, GeometryKey, GeometryKeyValue, Graphic, TextAlign, TextBaseline};
 pub use crate::core::glcontext::GlContext;
+/// GL 객체 손잡이 타입 모음이다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있게 엔진 뿌리에서 내보낸다.
+///
+/// # 예제
+/// ```
+/// use vanilla::GlTexture;
+///
+/// struct TextureHolder {
+/// 	texture: Option<GlTexture>,
+/// }
+///
+/// let holder = TextureHolder { texture: None };
+/// assert!(holder.texture.is_none());
+/// ```
+pub use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlShader, GlTexture, GlUniformLocation, GlVertexArray};
+pub use crate::graphics3d::GlRenderbuffer;
 pub use crate::core::gpumemorytracker::{GpuMemoryKind, GpuMemoryKindUsage, GpuMemoryOwnerUsage, GpuMemoryUsage};
 pub use crate::core::frameprofiler::{FrameProfile, FrameTimeStatistics, GpuScopeProfile, FRAME_PROFILE_FRAME_COUNT, FRAME_PROFILE_ROOT_SCOPE_NAME};
 pub use crate::core::image::Image;
