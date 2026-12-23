@@ -138,7 +138,7 @@ impl<'a> Target<'a> {
 		}
 		let mut queue = DrawQueue3D::new();
 		for (mesh, matrix, options) in object_list {
-			queue.add_mesh(mesh, matrix.clone(), *options);
+			queue.add_mesh(mesh, matrix, *options);
 		}
 		queue.draw_with_matrices(gl, renderer, &self.view_matrix, &self.projection_matrix);
 		let mut bytes = vec![0u8; self.width * self.height * 16];

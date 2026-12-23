@@ -166,10 +166,10 @@ fn create_texel(gl: &GlContext, renderer: &mut ToonRenderer, pixel: [u8; 4]) -> 
 //==============================================================================
 /// 네모 하나의 .glb. (TEXCOORD_0 은 모두 0, TEXCOORD_1 이 네모의 UV)
 //==============================================================================
-fn create_quad_glb(positions: &[f32], normals: &[f32], uvs: &[f32], indices: &[u32]) -> Vec<u8> {
-	let mut binary: Vec<u8> = positions.iter().chain(normals).flat_map(|value| value.to_le_bytes()).collect();
+fn create_quad_glb(positions: &[f64], normals: &[f64], uvs: &[f64], indices: &[u32]) -> Vec<u8> {
+	let mut binary: Vec<u8> = positions.iter().chain(normals).flat_map(|value| (*value as f32).to_le_bytes()).collect();
 	binary.extend([0; 32]);
-	binary.extend(uvs.iter().flat_map(|value| value.to_le_bytes()));
+	binary.extend(uvs.iter().flat_map(|value| (*value as f32).to_le_bytes()));
 	binary.extend(indices.iter().flat_map(|index| (*index as u16).to_le_bytes()));
 	let json_text = String::from(r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"indices":4}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"},{"bufferView":3,"componentType":5126,"count":4,"type":"VEC2"},{"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":48},{"buffer":0,"byteOffset":96,"byteLength":32},{"buffer":0,"byteOffset":128,"byteLength":32},{"buffer":0,"byteOffset":160,"byteLength":12}],"buffers":[{"byteLength":172}]}"#);
 	let mut json_bytes = json_text.into_bytes();
@@ -187,6 +187,13 @@ fn create_quad_glb(positions: &[f32], normals: &[f32], uvs: &[f32], indices: &[u
 	bytes
 }
 
+//==============================================================================
+/// 라이트맵 자리를 준 Lit 의 그리기 꼴.
+//==============================================================================
+fn lit(material: &LitMaterial, index: usize) -> ToonDrawOptions<'_> {
+	ToonDrawOptions { mesh_material: Some(material), lightmap_index: Some(index), ..ToonDrawOptions::default() }
+}
+
 fn main() {
 	let engine = Engine::new(EngineConfiguration::new());
 	let graphic = engine.get_graphic().expect("GL 컨텍스트를 짓지 못함 (화면 서버)");
@@ -196,12 +203,12 @@ fn main() {
 	renderer.set_hdr_output(true);
 	let set_black = |renderer: &mut ToonRenderer| renderer.set_light([0.0, 0.0, -1.0], [0.0; 3], [0.0; 3], [0.0; 3]);
 	set_black(&mut renderer);
-	let positions = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0];
-	let normals = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
-	let uvs = [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+	let positions = [-1.0f64, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0];
+	let normals = [0.0f64, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+	let uvs = [0.0f64, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
 	let indices = [0u32, 1, 2, 0, 2, 3];
 	let mut builder = MeshBuilder::new();
-	builder.add_triangles(&positions, &normals, &indices, &Matrix4::create_identity(), [1.0; 3], 0.0, false, None, None, Some(&uvs), Some(&uvs));
+	builder.add_triangles_with_uvs(&positions, &normals, &indices, &Matrix4::create_identity(), [1.0; 3], 0.0, false, None, None, Some(&uvs), Some(&uvs));
 	let quad_mesh = renderer.create_mesh(gl, &builder.read_arrays()).expect("네모");
 	let white_material = LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 0.0, roughness_factor: 1.0, ..LitMaterialOptions::default() });
 	macro_rules! environment {
@@ -214,7 +221,6 @@ fn main() {
 			renderer.get_light_set_mut().get_light_response_mut()
 		};
 	}
-	let lit = |material, index| ToonDrawOptions { mesh_material: Some(material), lightmap_index: Some(index), ..ToonDrawOptions::default() };
 	let toon = |index| ToonDrawOptions { lightmap_index: Some(index), ..ToonDrawOptions::default() };
 	const WHOLE: [f64; 4] = [1.0, 1.0, 0.0, 0.0];
 
@@ -347,8 +353,8 @@ fn main() {
 	};
 	{
 		let mut queue = DrawQueue3D::new();
-		queue.add_mesh(&quad_mesh, create_half_matrix(-0.5), ToonDrawOptions { lightmap_scale_offset: [0.0, 0.0, 0.125, 0.125], ..lit(&white_material, 0) });
-		queue.add_mesh(&quad_mesh, create_half_matrix(0.5), ToonDrawOptions { lightmap_scale_offset: [0.0, 0.0, 0.875, 0.875], ..lit(&white_material, 0) });
+		queue.add_mesh(&quad_mesh, &create_half_matrix(-0.5), ToonDrawOptions { lightmap_scale_offset: [0.0, 0.0, 0.125, 0.125], ..lit(&white_material, 0) });
+		queue.add_mesh(&quad_mesh, &create_half_matrix(0.5), ToonDrawOptions { lightmap_scale_offset: [0.0, 0.0, 0.875, 0.875], ..lit(&white_material, 0) });
 		target.bind();
 		queue.draw_with_matrices(gl, &mut renderer, &target.view_matrix, &target.projection_matrix);
 	}
@@ -363,7 +369,7 @@ fn main() {
 	// 5. 샘플러 한도.
 	let white_texture = create_texel(gl, &mut renderer, [255; 4]);
 	let flat_texture = create_texel(gl, &mut renderer, [128, 128, 255, 255]);
-	let environment_map = EnvironmentMap::create_from_hdr_image(gl, HdrImage::new(32, 16, vec![1.0; 32 * 16 * 4]).expect("환경 그림"), EnvironmentMapOptions { resolution: Some(16), ..EnvironmentMapOptions::default() });
+	let environment_map = EnvironmentMap::create_from_hdr_image(gl, &HdrImage::new(32, 16, vec![1.0; 32 * 16 * 4]).expect("환경 그림"), EnvironmentMapOptions { resolution: 16, ..EnvironmentMapOptions::default() }).expect("환경");
 	let reflection_probes = ReflectionProbeGroup::new(gl, 16).expect("반사 프로브");
 	let probe = reflection_probes.add_probe(ReflectionProbeOptions { minimum: [-3.0; 3], maximum: [3.0; 3], blend_distance: 0.0, is_box_projected: false, ..ReflectionProbeOptions::default() });
 	reflection_probes.set_probe_faces(gl, &probe, &vec![vec![1.0; 4]; 6], 1).expect("프로브 채우기");
@@ -396,7 +402,7 @@ fn main() {
 			..LitMaterialOptions::default()
 		});
 		let texture_names: Vec<String> = (0..extra_count).map(|index| format!("extraTextures[{}]", index)).collect();
-		let textures: Vec<(&str, Option<glow::Texture>)> = texture_names.iter().map(|name| (name.as_str(), Some(white_texture))).collect();
+		let textures: Vec<(&str, glow::Texture)> = texture_names.iter().map(|name| (name.as_str(), white_texture)).collect();
 		let name_list: RefCell<Vec<String>> = RefCell::new(Vec::new());
 		let on_before_draw = |program: &vanilla::ShaderProgram, gl: &GlContext, _: vanilla::ToonProgramKind| {
 			*name_list.borrow_mut() = ["environmentReflectionTexture", "lightmapDirectionTexture", "lightmapTexture", "reflectionProbeTexture"].iter().filter(|name| program.get_uniform_location(gl, name).is_some()).map(|name| String::from(*name)).collect();
@@ -413,7 +419,7 @@ fn main() {
 	let mut skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
 	let mut quad_model = SkinnedModel::load_from_bytes(gl, &model_bytes, &skinned_renderer).expect("네모 모형");
 	quad_model.update(0.0);
-	quad_model.set_material(0, std::rc::Rc::new(LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 0.0, roughness_factor: 1.0, ..LitMaterialOptions::default() })));
+	quad_model.set_material(0, std::rc::Rc::new(LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 0.0, roughness_factor: 1.0, ..LitMaterialOptions::default() }))).expect("재질");
 	skinned_renderer.set_fog_range(3000.0, 8000.0);
 	{
 		let light_environment = skinned_renderer.get_light_environment_mut();
