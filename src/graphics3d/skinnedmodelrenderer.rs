@@ -6,6 +6,7 @@
 //!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
 //!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 지금처럼 set_shadow_map 으로 준다.
 //!   환경맵(LightEnvironment::set_environment_map)을 주면 바탕빛과 반사를 받는다. 짓기는 draw 가 시작할 때 한다. (나눠 짓는 걸음은 draw 마다 나간다) 배경 하늘은 그리지 않는다. (ToonRenderer::draw_sky)
+//!   라이트 프로브(LightEnvironment::set_light_probes)를 주면 바탕빛을 모델 자리의 프로브에서 받고, 반사 프로브(set_reflection_probes)를 주면 모델이 든 구역의 프로브를 비춘다. 고르는 자리는 지금 자세의 뼈들을 두르는 구이고, set_probe_anchor 로 정할 수도 있다.
 //! - 프래그먼트 셰이더 소스를 주입하면 같은 스키닝/모프 버텍스 경로 위에 다른 셰이딩 템플릿을 세울 수 있다.
 //!   (파생 렌더러는 셰이더를 쓴 뒤 고유 유니폼을 설정하고 draw() 를 부른다)
 //! - GLSL 은 원본과 같다. (쿡-토런스 GGX, 화면공간 미분 코탄젠트 노멀맵, 3x3 PCF 섀도우, 반구 앰비언트, 거리 안개)
@@ -26,7 +27,8 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT};
+use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
+use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::lightenvironment::{LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
@@ -62,7 +64,7 @@ const LIGHT_COLOR_SCALE: f32 = 3.14159265;
 /// 엔진 PBR 의 장면 빛 유니폼을 읽는 프래그먼트가 갖는 선언. (litshader.rs)
 const LIT_LIGHT_DECLARATION: &str = "uniform vec3 sunRadiance;";
 
-/// 본 패스 변형 비트와 정의 이름. (그림자 거르기 둘 뒤에 추가 빛 셋, 환경 둘, 이 차례로 원본에 넣는다, 환경 둘은 정의와 함께 간접광의 글을 바꾼다)
+/// 본 패스 변형 비트와 정의 이름. (그림자 거르기 둘 뒤에 추가 빛 셋, 환경 둘, 라이트 프로브, 반사 프로브 셋, 이 차례로 원본에 넣는다, 환경과 프로브는 정의와 함께 간접광의 글을 바꾼다)
 const VARIANT_SHADOW_FILTER_HARD: u32 = 1;
 const VARIANT_SHADOW_FILTER_PCSS: u32 = 2;
 const VARIANT_FILL_LIGHT: u32 = 4;
@@ -70,7 +72,11 @@ const VARIANT_POINT_LIGHTS: u32 = 8;
 const VARIANT_LOCAL_SHADOW: u32 = 16;
 const VARIANT_ENVIRONMENT_DIFFUSE: u32 = 32;
 const VARIANT_ENVIRONMENT_REFLECTION: u32 = 64;
-const VARIANT_DEFINE_LIST: [(u32, &str); 7] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION")];
+const VARIANT_REFLECTION_PROBE: u32 = 128;
+const VARIANT_REFLECTION_PROBE_BLENDING: u32 = 256;
+const VARIANT_REFLECTION_PROBE_BOX_PROJECTION: u32 = 512;
+const VARIANT_LIGHT_PROBE: u32 = 1024;
+const VARIANT_DEFINE_LIST: [(u32, &str); 11] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION")];
 
 /// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력, 엔진 표준 꼭짓점 꼴)
 const SKINNED_WIREFRAME_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
@@ -171,6 +177,12 @@ pub struct SkinnedModelRenderer {
 	supported_variant_mask: u32,
 	/// 환경광 블록과 반사 큐브맵의 묶음.
 	environment_block_buffer: EnvironmentBlockBuffer,
+	/// 프로브를 고를 월드 자리. (없으면 뼈들을 두르는 구)
+	probe_anchor: Option<[f64; 3]>,
+	/// 지금 그리기가 비추는 반사 프로브. (draw 안에서만, None 이면 비추지 않는다)
+	draw_probe_selection: RefCell<Option<ReflectionProbeSelection>>,
+	/// 지금 그리기의 모델 경계 구. (draw 안에서만, 라이트 프로브를 받으면 Some)
+	draw_light_probe_sphere: Cell<Option<[f64; 4]>>,
 	/// 해 그림자 거르기. (ShadowFilter, 그리기 입구의 품질 따름이 &self 로 바꿔 Cell)
 	shadow_filter: Cell<ShadowFilter>,
 	/// 거르기가 품질 항목 ShadowFilter 를 따르는지. (set_shadow_filter 를 부르면 끈다)
@@ -263,7 +275,7 @@ impl SkinnedModelRenderer {
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
-		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION } else { 0 };
+		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION | VARIANT_LIGHT_PROBE | VARIANT_REFLECTION_PROBE | VARIANT_REFLECTION_PROBE_BLENDING | VARIANT_REFLECTION_PROBE_BOX_PROJECTION } else { 0 };
 		let supported_variant_mask = environment_variant_mask | VARIANT_DEFINE_LIST.iter().filter(|(_, define_name)| fragment_shader_source.contains(define_name)).fold(0, |mask, (variant_bit, _)| mask | variant_bit);
 		let is_lit_light_read = fragment_shader_source.contains(LIT_LIGHT_DECLARATION);
 		let mut light_environment = LightEnvironment::new();
@@ -295,6 +307,9 @@ impl SkinnedModelRenderer {
 			is_lit_light_read,
 			supported_variant_mask,
 			environment_block_buffer: EnvironmentBlockBuffer::default(),
+			probe_anchor: None,
+			draw_probe_selection: RefCell::new(None),
+			draw_light_probe_sphere: Cell::new(None),
 			shadow_filter: Cell::new(ShadowFilter::Pcf3x3),
 			is_shadow_filter_quality_following: Cell::new(true),
 			is_shadow_enabled: Cell::new(true),
@@ -381,6 +396,7 @@ impl SkinnedModelRenderer {
 		if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 {
 			self.light_environment.prepare_environment(gl);
 		}
+		self.select_draw_probes(skinned_model, model_matrix_elements);
 		let active_shader_program = self.get_active_shader_program(gl);
 		let shader_program = &*active_shader_program;
 		shader_program.use_program(gl);
@@ -400,6 +416,8 @@ impl SkinnedModelRenderer {
 		}
 
 		self.apply_light_environment_uniforms(gl, shader_program);
+		*self.draw_probe_selection.borrow_mut() = None;
+		self.draw_light_probe_sphere.set(None);
 
 		// 섀도우 맵 수신. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드, 받기가 꺼지면 받지 않는 쪽)
 		match (self.shadow_map_texture.filter(|_| self.is_shadow_enabled.get()), &self.light_view_projection_elements) {
@@ -628,11 +646,24 @@ impl SkinnedModelRenderer {
 				variant_mask |= VARIANT_LOCAL_SHADOW;
 			}
 		}
-		if self.light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics {
+		if self.draw_light_probe_sphere.get().is_some() {
+			variant_mask |= VARIANT_LIGHT_PROBE;
+		}
+		else if self.light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics {
 			variant_mask |= VARIANT_ENVIRONMENT_DIFFUSE;
 		}
-		if self.light_environment.is_reflection_active() {
+		let is_reflection_probe = self.draw_probe_selection.borrow().is_some();
+		if self.light_environment.is_reflection_active() && (!is_reflection_probe || self.light_environment.is_reflection_probe_blending()) {
 			variant_mask |= VARIANT_ENVIRONMENT_REFLECTION;
+		}
+		if is_reflection_probe {
+			variant_mask |= VARIANT_REFLECTION_PROBE;
+			if self.light_environment.is_reflection_probe_blending() {
+				variant_mask |= VARIANT_REFLECTION_PROBE_BLENDING;
+			}
+			if self.light_environment.is_reflection_probe_box_projection() {
+				variant_mask |= VARIANT_REFLECTION_PROBE_BOX_PROJECTION;
+			}
 		}
 		variant_mask & self.supported_variant_mask
 	}
@@ -654,10 +685,30 @@ impl SkinnedModelRenderer {
 			if shader_program.get_uniform_location(gl, "localShadowTexture").is_some() {
 				self.apply_local_shadow_uniforms(gl, shader_program, light_environment);
 			}
-			let is_reflection = light_environment.is_reflection_active();
-			if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 && (is_reflection || light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics) {
+			let draw_probe_selection = self.draw_probe_selection.borrow();
+			let probe_features = ProbeFeatures { is_light_probe: self.draw_light_probe_sphere.get().is_some(), is_reflection_probe: draw_probe_selection.is_some(), is_blending: draw_probe_selection.is_some() && light_environment.is_reflection_probe_blending() };
+			let is_reflection = light_environment.is_reflection_active() && (!probe_features.is_reflection_probe || probe_features.is_blending);
+			let is_harmonics = !probe_features.is_light_probe && light_environment.read_active_indirect_mode() == IndirectMode::SphericalHarmonics;
+			if let (Some(sphere), Some(light_probes)) = (self.draw_light_probe_sphere.get(), light_environment.get_light_probes()) {
+				let mut values = light_probes.read_irradiance_vectors([sphere[0], sphere[1], sphere[2]], &light_environment.read_base_irradiance_vectors(1.0));
+				values[3] = light_environment.get_reflection_intensity() as f32;
+				unsafe {
+					gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, LIGHT_PROBE_VALUES_NAME).as_ref(), &values);
+				}
+			}
+			if let (Some(selection), Some(reflection_probes)) = (draw_probe_selection.as_ref(), light_environment.get_reflection_probes()) {
+				unsafe {
+					gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, REFLECTION_PROBE_VALUES_NAME).as_ref(), &reflection_probes.read_selection_values(selection, self.render_origin, light_environment.get_reflection_intensity()));
+					gl.uniform_1_i32(shader_program.get_uniform_location(gl, REFLECTION_PROBE_SAMPLER_NAME).as_ref(), REFLECTION_PROBE_TEXTURE_UNIT as i32);
+					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + REFLECTION_PROBE_TEXTURE_UNIT);
+					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, reflection_probes.get_texture());
+					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+				}
+			}
+			let is_environment_block_used = if probe_features.is_reflection_probe || probe_features.is_light_probe { probe_features.is_environment_block_used(is_harmonics, is_reflection) } else { is_reflection || is_harmonics };
+			if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 && is_environment_block_used {
 				self.environment_block_buffer.forget_binding();
-				self.environment_block_buffer.bind(gl, light_environment, is_reflection);
+				self.environment_block_buffer.bind(gl, light_environment, is_reflection, 1.0);
 				unsafe {
 					gl.uniform_1_i32(shader_program.get_uniform_location(gl, ENVIRONMENT_REFLECTION_SAMPLER_NAME).as_ref(), ENVIRONMENT_REFLECTION_TEXTURE_UNIT as i32);
 				}
@@ -727,7 +778,8 @@ impl SkinnedModelRenderer {
 		let define_text: String = define_name_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect();
 		let is_harmonics = variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0;
 		let is_reflection = variant_mask & VARIANT_ENVIRONMENT_REFLECTION != 0;
-		let base_source = if is_harmonics || is_reflection { insert_skinned_environment(&self.fragment_shader_source, is_harmonics, is_reflection) } else { self.fragment_shader_source.clone() };
+		let probe_features = if variant_mask & (VARIANT_REFLECTION_PROBE | VARIANT_LIGHT_PROBE) != 0 { Some(ProbeFeatures { is_light_probe: variant_mask & VARIANT_LIGHT_PROBE != 0, is_reflection_probe: variant_mask & VARIANT_REFLECTION_PROBE != 0, is_blending: variant_mask & VARIANT_REFLECTION_PROBE_BLENDING != 0 }) } else { None };
+		let base_source = if is_harmonics || is_reflection || probe_features.is_some() { insert_skinned_environment(&self.fragment_shader_source, is_harmonics, is_reflection, probe_features) } else { self.fragment_shader_source.clone() };
 		let fragment_shader_source = match base_source.find('\n') {
 			Some(line_end) if base_source.starts_with("#version") => {
 				format!("{}{}{}", &base_source[..=line_end], define_text, &base_source[line_end + 1..])
@@ -782,15 +834,94 @@ impl SkinnedModelRenderer {
 	pub fn prewarm(&self, shadow_filter_list: &[ShadowFilter]) -> ShaderProgramPrewarm {
 		self.follow_quality_settings();
 		let mut variant_mask_list: Vec<u32> = Vec::new();
-		for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
-			let variant_mask = self.read_variant_mask(shadow_filter);
-			let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
-			if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
-				variant_mask_list.push(variant_mask);
+		// 프로브를 건 장면이면 프로브를 받는 변형도. (찍기 전이면 찍은 뒤의 것으로 본다)
+		self.draw_light_probe_sphere.set(self.light_environment.get_light_probes().map(|_| [0.0; 4]));
+		let is_probe_planned = self.light_environment.is_reflection_enabled() && self.light_environment.get_reflection_probes().is_some();
+		for draw_probe_selection in if is_probe_planned { vec![None, Some(ReflectionProbeSelection::default())] } else { vec![None] } {
+			*self.draw_probe_selection.borrow_mut() = draw_probe_selection;
+			for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
+				let variant_mask = self.read_variant_mask(shadow_filter);
+				let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
+				if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
+					variant_mask_list.push(variant_mask);
+				}
 			}
 		}
+		*self.draw_probe_selection.borrow_mut() = None;
+		self.draw_light_probe_sphere.set(None);
 		let unit_list = variant_mask_list.iter().map(|variant_mask| ShaderProgramKey::create_prewarm_unit(*variant_mask)).collect();
 		ShaderProgramPrewarm::new(unit_list)
+	}
+
+	//==============================================================================
+	/// 프로브를 고를 월드 자리 정하기. (다음 draw 부터, 여러 모델로 나뉜 캐릭터가 같은 프로브를 받게, 유니티 Anchor Override)
+	///
+	/// # 인자
+	/// - `probe_anchor`: [x, y, z] 월드. (None 이면 모델의 뼈들을 두르는 구, 처음 값)
+	//==============================================================================
+	pub fn set_probe_anchor(&mut self, probe_anchor: Option<[f64; 3]>) {
+		self.probe_anchor = probe_anchor;
+	}
+
+	//==============================================================================
+	/// 이번 그리기가 받을 프로브 고르기. (원본 selectDrawProbes, 장면 빛에 찍은 프로브가 없으면 비운다)
+	/// - 자리는 지금 자세의 뼈 자리들을 두르는 구다. (모델은 경계를 들고 있지 않다)
+	//==============================================================================
+	fn select_draw_probes(&self, skinned_model: &SkinnedModel, model_elements: &[f32; 16]) {
+		*self.draw_probe_selection.borrow_mut() = None;
+		self.draw_light_probe_sphere.set(None);
+		if self.supported_variant_mask & VARIANT_REFLECTION_PROBE == 0 {
+			return;
+		}
+		let light_environment = &self.light_environment;
+		light_environment.follow_quality_settings();
+		let reflection_probes = light_environment.read_active_reflection_probes();
+		let has_light_probes = light_environment.read_active_light_probes().is_some();
+		if reflection_probes.is_none() && !has_light_probes {
+			return;
+		}
+		let sphere = self.read_model_sphere(skinned_model, model_elements);
+		if has_light_probes {
+			self.draw_light_probe_sphere.set(Some(sphere));
+		}
+		if let Some(reflection_probes) = reflection_probes {
+			let is_blending = light_environment.is_reflection_probe_blending();
+			let selection = reflection_probes.select_probes(&sphere, is_blending);
+			if selection.first.is_some() || (is_blending && !light_environment.has_environment_harmonics()) {
+				*self.draw_probe_selection.borrow_mut() = Some(selection);
+			}
+		}
+	}
+
+
+	//==============================================================================
+	/// 모델의 월드 경계 구. (지금 자세의 뼈 자리들을 두르는 구, 뼈가 없으면 모델 행렬의 자리, set_probe_anchor 를 정했으면 가운데가 그 자리)
+	//==============================================================================
+	fn read_model_sphere(&self, skinned_model: &SkinnedModel, model_elements: &[f32; 16]) -> [f64; 4] {
+		let mut minimum = [f64::INFINITY; 3];
+		let mut maximum = [f64::NEG_INFINITY; 3];
+		let node_list = skinned_model.get_node_list();
+		for skin in skinned_model.get_skin_list() {
+			for node in skin.joint_node_indices.iter().filter_map(|node_index| node_list.get(*node_index)) {
+				let elements = node.world_matrix.read_elements();
+				for axis in 0..3 {
+					let value = model_elements[axis] as f64 * elements[12] + model_elements[4 + axis] as f64 * elements[13] + model_elements[8 + axis] as f64 * elements[14] + model_elements[12 + axis] as f64;
+					minimum[axis] = minimum[axis].min(value);
+					maximum[axis] = maximum[axis].max(value);
+				}
+			}
+		}
+		let has_joint = minimum[0] <= maximum[0];
+		let mut sphere = [0.0; 4];
+		for axis in 0..3 {
+			let center = self.render_origin[axis] + if has_joint { (minimum[axis] + maximum[axis]) * 0.5 } else { model_elements[12 + axis] as f64 };
+			sphere[axis] = self.probe_anchor.map_or(center, |probe_anchor| probe_anchor[axis]);
+		}
+		if has_joint {
+			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);
+			sphere[3] = (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt() * 0.5;
+		}
+		sphere
 	}
 
 	//==============================================================================

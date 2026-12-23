@@ -280,6 +280,35 @@ fn read_equirectangular_row(row: usize, width: usize, height: usize) -> (f64, f6
 }
 
 //==============================================================================
+/// 계수에서 셰이더가 읽는 확산 벡터로 가는 배. (원본 IRRADIANCE_VECTOR_SCALE_LIST, read_irradiance_vectors 와 라이트 프로브가 같은 값을 쓴다)
+//==============================================================================
+pub(crate) fn read_irradiance_vector_scale_list() -> [f64; SPHERICAL_HARMONICS_COEFFICIENT_COUNT] {
+	let basis_scale_list = read_basis_scale_list();
+	std::array::from_fn(|index| basis_scale_list[index] * COSINE_SCALE_LIST[index])
+}
+
+//==============================================================================
+/// 확산 벡터 아홉을 세로축 둘레로 돌리기. (원본 rotateIrradianceVectors, 환경의 돌림을 월드 방향의 벡터로 옮긴다, 셰이더 readEnvironmentDirection 으로 돌려 읽는 것과 같은 값)
+//==============================================================================
+pub(crate) fn rotate_irradiance_vectors(values: &mut [f64; SPHERICAL_HARMONICS_COEFFICIENT_COUNT * 4], rotation: f64) {
+	let (sine, cosine) = rotation.sin_cos();
+	for channel in 0..3 {
+		// 환경 공간의 x' = x cos - z sin, z' = x sin + z cos 를 기저마다 풀어 같은 기저로 다시 모은다.
+		let [_, _, z, x, xy, yz, zz, xz, xxyy]: [f64; SPHERICAL_HARMONICS_COEFFICIENT_COUNT] = std::array::from_fn(|index| values[index * 4 + channel]);
+		let square_x = 3.0 * zz * sine * sine + xz * cosine * sine + xxyy * cosine * cosine; // x^2 의 몫.
+		let square_z = 3.0 * zz * cosine * cosine - xz * cosine * sine + xxyy * sine * sine; // z^2 의 몫.
+		values[8 + channel] = z * cosine - x * sine;
+		values[12 + channel] = z * sine + x * cosine;
+		values[16 + channel] = xy * cosine + yz * sine;
+		values[20 + channel] = yz * cosine - xy * sine;
+		values[28 + channel] = 6.0 * zz * sine * cosine + xz * (cosine * cosine - sine * sine) - 2.0 * xxyy * cosine * sine;
+		// x^2 = 1/3 - A/6 + D/2, y^2 = 1/3 - A/6 - D/2, z^2 = 1/3 + A/3 (A = 3z^2 - 1, D = x^2 - y^2). 상수의 몫은 서로 지워진다.
+		values[24 + channel] = (2.0 * square_z - square_x + xxyy) / 6.0;
+		values[32 + channel] = (square_x + xxyy) / 2.0;
+	}
+}
+
+//==============================================================================
 /// 큐브맵 면 안의 자리가 가리키는 단위 방향. (원본 readCubeFaceDirection, OpenGL 큐브맵의 면과 s, t, 셰이더 readFaceDirection 과 같은 셈, 세로 -1 이 첫 줄)
 //==============================================================================
 pub(crate) fn read_cube_face_direction(face: usize, horizontal: f64, vertical: f64) -> [f64; 3] {

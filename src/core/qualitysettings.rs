@@ -62,7 +62,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 39;
+const QUALITY_ITEM_COUNT: usize = 41;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -198,6 +198,10 @@ pub enum QualityItem {
 	EnvironmentReflection,
 	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
 	EnvironmentReflectionResolution,
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	ReflectionProbeBlending,
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	ReflectionProbeBoxProjection,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -266,6 +270,8 @@ impl QualityItem {
 		QualityItem::PointLightLimit,
 		QualityItem::EnvironmentReflection,
 		QualityItem::EnvironmentReflectionResolution,
+		QualityItem::ReflectionProbeBlending,
+		QualityItem::ReflectionProbeBoxProjection,
 		QualityItem::AmbientOcclusion,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
@@ -344,6 +350,12 @@ impl QualityItem {
 			}
 			QualityItem::EnvironmentReflectionResolution => {
 				"environmentReflectionResolution"
+			}
+			QualityItem::ReflectionProbeBlending => {
+				"reflectionProbeBlending"
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				"reflectionProbeBoxProjection"
 			}
 			QualityItem::AmbientOcclusion => {
 				"ambientOcclusion"
@@ -475,6 +487,12 @@ impl QualityItem {
 			}
 			"environmentReflectionResolution" => {
 				Some(QualityItem::EnvironmentReflectionResolution)
+			}
+			"reflectionProbeBlending" => {
+				Some(QualityItem::ReflectionProbeBlending)
+			}
+			"reflectionProbeBoxProjection" => {
+				Some(QualityItem::ReflectionProbeBoxProjection)
 			}
 			"ambientOcclusion" => {
 				Some(QualityItem::AmbientOcclusion)
@@ -721,6 +739,10 @@ pub enum QualityValue {
 	EnvironmentReflection(bool),
 	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
 	EnvironmentReflectionResolution(i32),
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	ReflectionProbeBlending(bool),
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	ReflectionProbeBoxProjection(bool),
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion(bool),
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -832,6 +854,12 @@ impl QualityValue {
 			}
 			QualityValue::EnvironmentReflectionResolution(_) => {
 				QualityItem::EnvironmentReflectionResolution
+			}
+			QualityValue::ReflectionProbeBlending(_) => {
+				QualityItem::ReflectionProbeBlending
+			}
+			QualityValue::ReflectionProbeBoxProjection(_) => {
+				QualityItem::ReflectionProbeBoxProjection
 			}
 			QualityValue::AmbientOcclusion(_) => {
 				QualityItem::AmbientOcclusion
@@ -955,6 +983,10 @@ pub struct QualityValues {
 	pub environment_reflection: bool,
 	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
 	pub environment_reflection_resolution: i32,
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	pub reflection_probe_blending: bool,
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	pub reflection_probe_box_projection: bool,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	pub ambient_occlusion: bool,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
@@ -1053,6 +1085,8 @@ impl QualityValues {
 				point_light_limit: 4,
 				environment_reflection: false,
 				environment_reflection_resolution: 64,
+				reflection_probe_blending: false,
+				reflection_probe_box_projection: false,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1096,6 +1130,8 @@ impl QualityValues {
 				point_light_limit: 8,
 				environment_reflection: true,
 				environment_reflection_resolution: 128,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
@@ -1139,6 +1175,8 @@ impl QualityValues {
 				point_light_limit: 8,
 				environment_reflection: true,
 				environment_reflection_resolution: 256,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
@@ -1182,6 +1220,8 @@ impl QualityValues {
 				point_light_limit: 8,
 				environment_reflection: true,
 				environment_reflection_resolution: 256,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
@@ -1266,6 +1306,12 @@ impl QualityValues {
 			}
 			QualityItem::EnvironmentReflectionResolution => {
 				QualityValue::EnvironmentReflectionResolution(self.environment_reflection_resolution)
+			}
+			QualityItem::ReflectionProbeBlending => {
+				QualityValue::ReflectionProbeBlending(self.reflection_probe_blending)
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				QualityValue::ReflectionProbeBoxProjection(self.reflection_probe_box_projection)
 			}
 			QualityItem::AmbientOcclusion => {
 				QualityValue::AmbientOcclusion(self.ambient_occlusion)
@@ -1394,6 +1440,12 @@ impl QualityValues {
 			}
 			QualityValue::EnvironmentReflectionResolution(value) => {
 				self.environment_reflection_resolution = value;
+			}
+			QualityValue::ReflectionProbeBlending(value) => {
+				self.reflection_probe_blending = value;
+			}
+			QualityValue::ReflectionProbeBoxProjection(value) => {
+				self.reflection_probe_box_projection = value;
 			}
 			QualityValue::AmbientOcclusion(value) => {
 				self.ambient_occlusion = value;
@@ -2288,6 +2340,12 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::EnvironmentReflection(value) => {
 			Some(QualityValue::EnvironmentReflection(value))
 		}
+		QualityValue::ReflectionProbeBlending(value) => {
+			Some(QualityValue::ReflectionProbeBlending(value))
+		}
+		QualityValue::ReflectionProbeBoxProjection(value) => {
+			Some(QualityValue::ReflectionProbeBoxProjection(value))
+		}
 		QualityValue::EnvironmentReflectionResolution(value) => {
 			Some(QualityValue::EnvironmentReflectionResolution(value.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM)))
 		}
@@ -2502,6 +2560,12 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::EnvironmentReflection => {
 			Some(QualityValue::EnvironmentReflection(json_value.as_bool()?))
 		}
+		QualityItem::ReflectionProbeBlending => {
+			Some(QualityValue::ReflectionProbeBlending(json_value.as_bool()?))
+		}
+		QualityItem::ReflectionProbeBoxProjection => {
+			Some(QualityValue::ReflectionProbeBoxProjection(json_value.as_bool()?))
+		}
 		QualityItem::EnvironmentReflectionResolution => {
 			let number = read_json_finite_number(json_value)?.floor();
 			Some(QualityValue::EnvironmentReflectionResolution(number.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM as f64, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM as f64) as i32))
@@ -2677,7 +2741,7 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::PointLightLimit(value) => {
 			serde_json::Value::from(value)
 		}
-		QualityValue::EnvironmentReflection(value) => {
+		QualityValue::EnvironmentReflection(value) | QualityValue::ReflectionProbeBlending(value) | QualityValue::ReflectionProbeBoxProjection(value) => {
 			serde_json::Value::from(value)
 		}
 		QualityValue::EnvironmentReflectionResolution(value) => {
@@ -2780,7 +2844,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 39);
+		assert_eq!(QualityItem::ALL.len(), 41);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

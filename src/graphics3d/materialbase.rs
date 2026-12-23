@@ -53,7 +53,8 @@ pub enum CullMode {
 }
 
 //==============================================================================
-/// 간접광(바탕빛)을 받는 길. (Auto 는 렌더러가 정함, Hemisphere 는 하늘과 땅 반구, Probe 는 라이트 프로브, Lightmap 은 구운 라이트맵)
+/// 간접광(바탕빛)을 받는 길. (Auto 는 렌더러가 정함, Hemisphere 는 하늘과 땅 반구, Environment 는 환경맵, Probe 는 라이트 프로브, Lightmap 은 구운 라이트맵)
+/// Auto 는 장면 빛에 라이트 프로브가 있으면 그것을, 없으면 환경맵을, 그것도 없으면 반구를 받는다. Environment 는 라이트 프로브를 건너뛴다. (격자가 닿지 않는 먼 배경, 유니티 Light Probes Off)
 /// - 유니티 MeshRenderer 의 Receive Global Illumination(Light Probes, Lightmaps) 자리다. 반구 밖의 길은 렌더러가 그 길을 갖춘 판부터 읽는다.
 ///
 /// # 예제
@@ -73,6 +74,8 @@ pub enum IndirectSource {
 	Auto,
 	/// 하늘과 땅 반구 바탕빛.
 	Hemisphere,
+	/// 장면 빛의 환경맵. (라이트 프로브는 받지 않는다, 환경맵이 없으면 반구)
+	Environment,
 	/// 라이트 프로브.
 	Probe,
 	/// 구운 라이트맵.

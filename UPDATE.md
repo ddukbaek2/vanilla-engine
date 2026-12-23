@@ -36,6 +36,11 @@
 - 절차 하늘 ProceduralSky: 그림 파일 없이 해 방향과 색 몇으로 짓는 하늘이다. 장면 빛의 해를 따라 해 원반이 놓이고, 해가 낮아지면 노을로 물든다. EnvironmentMap::create_from_sky 로 배경, 바탕빛, 반사에 같이 쓴다. 지은 뒤에는 EnvironmentMap::get_sky_mut 으로 고친다.
 - 품질 항목 둘: EnvironmentReflection(낮음은 끔)은 환경 반사를 읽을지, EnvironmentReflectionResolution(64, 128, 256, 256)은 반사 큐브 한 변이다. 끄면 반사 방향의 바탕빛으로 대신한다. QualityItem 과 QualityValue 를 빠짐없이 가르는 코드는 갈래 둘을 더한다.
 - 구름 저항(초안, vanilla::experimental, 2D 와 3D 물리, 원본과 같음): ShapeDefinition3D, ShapeDefinition2D, ChainDefinition2D 의 rolling_resistance(기본 0)와 Shape3D, Shape2D 의 set_rolling_resistance, get_rolling_resistance. 기본에서는 전과 비트까지 같아 평지에서 구르는 공과 캡슐이 멈추지 않고, 값을 주면 저항 x 반지름 x 누르는 힘만큼의 돌림힘으로 버텨 느려지다 멈춰 잠든다(균질한 공은 1 초에 저항 x 중력 / 1.4 씩). 두 모양의 값은 큰 쪽을 쓰고, 비탈에서는 기울기(tan)보다 큰 값이면 공이 선다. 3D 는 공과 캡슐, 2D 는 원과 캡슐과 모서리가 둥근 다각형에 걸린다.
+- 반사 프로브: 장면의 한 자리에서 찍은 둘레를 상자 구역 안의 물체가 비춘다. ReflectionProbeGroup::add_probe 로 자리와 구역을 정해 LightEnvironment::set_reflection_probes 에 걸고, 프레임 밖에서 update(gl, 렌더러, 그리기 콜백, 걸음 수)를 부르면 여섯 면을 찍고 거칠기마다 거른다. 화소마다 두 프로브를 구역 끝에서 섞고 남는 몫은 환경이다. 상자 투영으로 비친 벽이 제자리에 온다. 찍는 때는 한 번, 부를 때, 이어서 가운데서 고른다. LitMaterial 과 SkinnedModelRenderer 가 비춘다.
+- DrawQueue3D::draw_probe_view: 그리기 줄에 담은 것을 프로브가 찍는 보기로 그린다. 그리기 꼴의 probe_anchor 와 SkinnedModelRenderer::set_probe_anchor 는 프로브를 고를 자리를 정한다.
+- 품질 항목 둘: ReflectionProbeBlending, ReflectionProbeBoxProjection(둘 다 낮음은 끔). 섞기를 끄면 물체 가운데가 든 프로브 하나만 비춘다. QualityItem 과 QualityValue 를 빠짐없이 가르는 코드는 갈래 둘을 더한다.
+- 라이트 프로브: 격자에 자리마다의 바탕빛을 담아 움직이는 물체가 제 자리의 빛을 받는다. LightProbeGroup 에 격자 상자와 간격을 주고 update 로 찍어(여섯 방향을 구면 조화 함수로 투영) LightEnvironment::set_light_probes 에 건다. LitMaterial 과 SkinnedModelRenderer 는 저절로 받고(재질의 IndirectSource 를 Environment 나 Hemisphere 로 두면 받지 않는다) 툰은 ToonLightResponse::set_light_probe_diffuse 로 고른다. 벽 속의 프로브는 찍을 때 걸러 섞지 않고, 격자 밖은 가장 가까운 끝이나 set_fade_distance 로 장면의 바탕빛이다. to_json_text 와 create_from_json_text 로 저장하고 읽으며 두 엔진이 같은 꼴을 쓴다.
+- 프로브 확인용 모형: ReflectionProbeGroup::create_debug_arrays(자리의 공과 구역의 선)와 LightProbeGroup::create_debug_arrays(받는 바탕빛으로 칠한 공)를 create_mesh 에 준다.
 
 ## 고친 것
 

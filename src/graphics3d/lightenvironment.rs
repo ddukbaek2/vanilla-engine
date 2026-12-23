@@ -26,7 +26,11 @@
 //! - 배경 하늘(set_sky_visible): 환경을 배경으로 그린다. 불투명한 것 다음, 비치는 것 앞에 가장 먼 깊이로 그린다. (DrawQueue3D 가 저절로, 바로 그릴 때는 ToonRenderer::draw_sky)
 //!   흐림(set_sky_blur)은 0 이면 원본 그대로 또렷하고 1 이면 가장 거친 반사만큼 흐리다.
 //! - 환경의 값을 고치면 빛 판 번호가 아니라 환경 판 번호(get_environment_version)가 오른다.
-//! - 앞으로 라이트 프로브 무리, 라이트맵 목록, 반사 프로브가 이 장면 빛에 붙는다.
+//! - 반사 프로브(set_reflection_probes): 상자 구역 안의 물체가 비추는 그 자리의 둘레다. (ReflectionProbeGroup) 구역 밖과 두 프로브가 남긴 몫은 환경이고, 환경맵이 없으면 하늘과 땅 반구다.
+//!   반사를 끄면(품질 낮음의 EnvironmentReflection) 프로브도 비추지 않는다. 화소마다 섞기와 상자 투영은 품질 항목 ReflectionProbeBlending, ReflectionProbeBoxProjection 을 따른다. (set_reflection_probe_blending, set_reflection_probe_box_projection 을 부르면 따르지 않는다)
+//! - 라이트 프로브(set_light_probes): 격자에 담은 자리마다의 바탕빛이다. (LightProbeGroup) 있으면 LitMaterial 의 바탕빛이 환경이나 반구 대신 물체 자리의 프로브가 된다. 재질의 IndirectSource 가 Hemisphere 나 Environment 면 받지 않는다.
+//!   툰은 빛 반응에서 고른 것(ToonLightResponse::set_light_probe_diffuse)만 받는다.
+//! - 앞으로 라이트맵 목록이 이 장면 빛에 붙는다.
 //!
 //! # 예제
 //! 해와 반구 바탕빛, 채움 빛, 스포트라이트 하나를 건 장면 빛
@@ -49,6 +53,9 @@ use crate::core::graphic::GlTexture;
 
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::environmentmap::EnvironmentMap;
+use crate::graphics3d::lightprobegroup::LightProbeGroup;
+use crate::graphics3d::reflectionprobe::ReflectionProbeGroup;
+use crate::graphics3d::sphericalharmonics::{read_irradiance_vector_scale_list, rotate_irradiance_vectors};
 use crate::graphics3d::shader::IndirectMode;
 use crate::graphics3d::shadowmap::{read_point_light_shadow_near, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowMap, ShadowTarget};
 
@@ -177,6 +184,20 @@ pub struct LightEnvironment {
 	is_reflection_enabled: Cell<bool>,
 	/// 환경 반사가 품질 항목 EnvironmentReflection 을 따르는지. (처음 따름, set_reflection_enabled 를 부르면 끈다)
 	is_reflection_quality_following: Cell<bool>,
+	/// 받을 반사 프로브 무리. (없으면 None)
+	reflection_probes: Option<ReflectionProbeGroup>,
+	/// 반사 프로브를 화소마다 섞을지. (품질을 따르면 그리기 입구에서 &self 로 바뀌어 Cell)
+	is_reflection_probe_blending: Cell<bool>,
+	/// 섞기가 품질 항목을 따르는지.
+	is_reflection_probe_blending_quality_following: Cell<bool>,
+	/// 반사 프로브의 상자 투영을 받을지.
+	is_reflection_probe_box_projection: Cell<bool>,
+	/// 상자 투영이 품질 항목을 따르는지.
+	is_reflection_probe_box_projection_quality_following: Cell<bool>,
+	/// 받을 라이트 프로브 무리. (없으면 None)
+	light_probes: Option<LightProbeGroup>,
+	/// 장면의 바탕빛을 확산 벡터로 옮긴 것과 그것을 셈한 때의 판 번호(환경, 환경맵, 빛)와 배. (라이트 프로브가 없는 자리의 빛)
+	base_irradiance: Cell<Option<([u64; 3], f64, [f64; 36])>>,
 	/// 환경을 배경으로 그릴지.
 	is_sky_visible: bool,
 	/// 배경 하늘의 흐림. (0 ~ 1)
@@ -280,6 +301,13 @@ impl Clone for LightEnvironment {
 			reflection_intensity: self.reflection_intensity,
 			is_reflection_enabled: self.is_reflection_enabled.clone(),
 			is_reflection_quality_following: self.is_reflection_quality_following.clone(),
+			reflection_probes: self.reflection_probes.clone(),
+			is_reflection_probe_blending: self.is_reflection_probe_blending.clone(),
+			is_reflection_probe_blending_quality_following: self.is_reflection_probe_blending_quality_following.clone(),
+			is_reflection_probe_box_projection: self.is_reflection_probe_box_projection.clone(),
+			is_reflection_probe_box_projection_quality_following: self.is_reflection_probe_box_projection_quality_following.clone(),
+			light_probes: self.light_probes.clone(),
+			base_irradiance: Cell::new(None),
 			is_sky_visible: self.is_sky_visible,
 			sky_blur: self.sky_blur,
 			environment_version: self.environment_version,
@@ -321,6 +349,13 @@ impl LightEnvironment {
 			reflection_intensity: 1.0,
 			is_reflection_enabled: Cell::new(true),
 			is_reflection_quality_following: Cell::new(true),
+			reflection_probes: None,
+			is_reflection_probe_blending: Cell::new(true),
+			is_reflection_probe_blending_quality_following: Cell::new(true),
+			is_reflection_probe_box_projection: Cell::new(true),
+			is_reflection_probe_box_projection_quality_following: Cell::new(true),
+			light_probes: None,
+			base_irradiance: Cell::new(None),
 			is_sky_visible: false,
 			sky_blur: 0.0,
 			environment_version: 0,
@@ -552,7 +587,7 @@ impl LightEnvironment {
 
 	//==============================================================================
 	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 URP 의 Per Object Limit 를 렌더 파이프라인 애셋에서 받는 꼴)
-	/// - 장면 빛이 따르는 항목은 PointLightLimit 하나다. 다른 항목은 무시한다.
+	/// - 장면 빛이 따르는 항목은 PointLightLimit, EnvironmentReflection, ReflectionProbeBlending, ReflectionProbeBoxProjection 이다. 다른 항목은 무시한다.
 	/// - true 면 다음 그리기에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
 	///
 	/// # 인자
@@ -577,6 +612,12 @@ impl LightEnvironment {
 			}
 			QualityItem::EnvironmentReflection => {
 				self.is_reflection_quality_following.set(is_following);
+			}
+			QualityItem::ReflectionProbeBlending => {
+				self.is_reflection_probe_blending_quality_following.set(is_following);
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				self.is_reflection_probe_box_projection_quality_following.set(is_following);
 			}
 			_ => {
 				return;
@@ -604,6 +645,12 @@ impl LightEnvironment {
 			QualityItem::EnvironmentReflection => {
 				self.is_reflection_quality_following.get()
 			}
+			QualityItem::ReflectionProbeBlending => {
+				self.is_reflection_probe_blending_quality_following.get()
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				self.is_reflection_probe_box_projection_quality_following.get()
+			}
 			_ => {
 				false
 			}
@@ -615,7 +662,7 @@ impl LightEnvironment {
 	/// - 그리기 옵션으로 받은 빛 묶음은 &ToonLightSet 이라 한도와 판은 Cell 이다. (원본은 객체 안 값을 바로 고친다)
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&self) {
-		if !self.is_point_light_limit_quality_following.get() && !self.is_reflection_quality_following.get() {
+		if !self.is_point_light_limit_quality_following.get() && !self.is_reflection_quality_following.get() && !self.is_reflection_probe_blending_quality_following.get() && !self.is_reflection_probe_box_projection_quality_following.get() {
 			return;
 		}
 		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
@@ -630,6 +677,12 @@ impl LightEnvironment {
 		}
 		if self.is_reflection_quality_following.get() {
 			self.is_reflection_enabled.set(quality_values.environment_reflection);
+		}
+		if self.is_reflection_probe_blending_quality_following.get() {
+			self.is_reflection_probe_blending.set(quality_values.reflection_probe_blending);
+		}
+		if self.is_reflection_probe_box_projection_quality_following.get() {
+			self.is_reflection_probe_box_projection.set(quality_values.reflection_probe_box_projection);
 		}
 	}
 
@@ -842,6 +895,175 @@ impl LightEnvironment {
 	//==============================================================================
 	pub(crate) fn is_reflection_active(&self) -> bool {
 		self.is_reflection_enabled.get() && self.environment_map.as_ref().is_some_and(|environment_map| environment_map.get_reflection_texture().is_some())
+	}
+
+	//==============================================================================
+	/// 받을 반사 프로브 무리 설정. (무리는 부르는 쪽이 짓고 찍고 지운다, 손잡이를 나눠 든다)
+	///
+	/// # 인자
+	/// - `reflection_probes`: 받을 무리. (None 이면 환경만 비춘다)
+	///
+	/// # 예제
+	/// 반사 프로브를 걸고 화소마다 섞기 끄기
+	/// ```rust,no_run
+	/// use vanilla::{LightEnvironment, ReflectionProbeGroup};
+	///
+	/// fn receive_probes(light_environment: &mut LightEnvironment, probe_group: &ReflectionProbeGroup) {
+	/// 	light_environment.set_reflection_probes(Some(probe_group));
+	/// 	light_environment.set_reflection_probe_blending(false);
+	/// 	assert!(!light_environment.is_reflection_probe_blending());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_reflection_probes(&mut self, reflection_probes: Option<&ReflectionProbeGroup>) {
+		self.reflection_probes = reflection_probes.cloned();
+		self.environment_version += 1;
+	}
+
+	//==============================================================================
+	/// 받을 반사 프로브 무리 반환.
+	///
+	/// # 돌려줌
+	/// 무리. (없으면 None)
+	//==============================================================================
+	pub fn get_reflection_probes(&self) -> Option<&ReflectionProbeGroup> {
+		self.reflection_probes.as_ref()
+	}
+
+	//==============================================================================
+	/// 지금 그리기가 비출 반사 프로브 무리. (원본 readActiveReflectionProbes, 반사가 켜졌고 찍은 프로브가 있으면, 그 무리를 찍는 동안에는 None)
+	//==============================================================================
+	pub(crate) fn read_active_reflection_probes(&self) -> Option<&ReflectionProbeGroup> {
+		self.reflection_probes.as_ref().filter(|reflection_probes| self.is_reflection_enabled.get() && reflection_probes.is_receivable())
+	}
+
+	//==============================================================================
+	/// 반사 프로브를 화소마다 섞을지 설정. (부르면 품질 항목 ReflectionProbeBlending 을 따르지 않는다)
+	///
+	/// # 인자
+	/// - `is_blending`: 섞을지. (false 면 물체 가운데가 든 프로브 하나만 온전히 비춘다)
+	//==============================================================================
+	pub fn set_reflection_probe_blending(&mut self, is_blending: bool) {
+		self.is_reflection_probe_blending_quality_following.set(false);
+		self.is_reflection_probe_blending.set(is_blending);
+	}
+
+	//==============================================================================
+	/// 반사 프로브를 화소마다 섞는지 반환.
+	///
+	/// # 돌려줌
+	/// 섞으면 true. (품질을 따르면 마지막으로 건 값)
+	//==============================================================================
+	pub fn is_reflection_probe_blending(&self) -> bool {
+		self.is_reflection_probe_blending.get()
+	}
+
+	//==============================================================================
+	/// 반사 프로브의 상자 투영을 받을지 설정. (부르면 품질 항목 ReflectionProbeBoxProjection 을 따르지 않는다)
+	///
+	/// # 인자
+	/// - `is_enabled`: 받을지. (true 여도 투영을 끈 프로브는 투영하지 않는다)
+	//==============================================================================
+	pub fn set_reflection_probe_box_projection(&mut self, is_enabled: bool) {
+		self.is_reflection_probe_box_projection_quality_following.set(false);
+		self.is_reflection_probe_box_projection.set(is_enabled);
+	}
+
+	//==============================================================================
+	/// 반사 프로브의 상자 투영을 받는지 반환.
+	///
+	/// # 돌려줌
+	/// 받으면 true. (품질을 따르면 마지막으로 건 값)
+	//==============================================================================
+	pub fn is_reflection_probe_box_projection(&self) -> bool {
+		self.is_reflection_probe_box_projection.get()
+	}
+
+	//==============================================================================
+	/// 받을 라이트 프로브 무리 설정. (무리는 부르는 쪽이 짓고 찍고 지운다, 손잡이를 나눠 든다)
+	///
+	/// # 인자
+	/// - `light_probes`: 받을 무리. (None 이면 환경이나 반구를 받는다)
+	///
+	/// # 예제
+	/// 방의 라이트 프로브 걸기
+	/// ```
+	/// use vanilla::{LightEnvironment, LightProbeGroup, LightProbeGroupOptions};
+	///
+	/// let mut light_environment = LightEnvironment::new();
+	/// let light_probes = LightProbeGroup::new(LightProbeGroupOptions { minimum: [-2.0, 0.0, -2.0], maximum: [2.0; 3], ..LightProbeGroupOptions::default() });
+	/// light_environment.set_light_probes(Some(&light_probes));
+	/// assert!(light_environment.get_light_probes().is_some());
+	/// ```
+	//==============================================================================
+	pub fn set_light_probes(&mut self, light_probes: Option<&LightProbeGroup>) {
+		self.light_probes = light_probes.cloned();
+		self.environment_version += 1;
+	}
+
+	//==============================================================================
+	/// 받을 라이트 프로브 무리 반환.
+	///
+	/// # 돌려줌
+	/// 무리. (없으면 None)
+	//==============================================================================
+	pub fn get_light_probes(&self) -> Option<&LightProbeGroup> {
+		self.light_probes.as_ref()
+	}
+
+	//==============================================================================
+	/// 지금 그리기가 받을 라이트 프로브 무리. (원본 readActiveLightProbes, 값이 든 프로브가 있으면, 그 무리를 찍는 동안에는 None)
+	//==============================================================================
+	pub(crate) fn read_active_light_probes(&self) -> Option<&LightProbeGroup> {
+		self.light_probes.as_ref().filter(|light_probes| light_probes.is_receivable())
+	}
+
+	//==============================================================================
+	/// 장면의 바탕빛을 월드 방향의 확산 벡터 아홉으로 읽기. (원본 readBaseIrradianceVectors, 라이트 프로브의 격자 밖과 막힌 자리가 받는 빛, 환경맵의 바탕빛에 돌림과 노출을 건 것이나 hemisphere_scale 을 곱한 반구)
+	//==============================================================================
+	pub(crate) fn read_base_irradiance_vectors(&self, hemisphere_scale: f64) -> [f64; 36] {
+		let harmonics = self.environment_map.as_ref().filter(|_| self.read_active_indirect_mode() == IndirectMode::SphericalHarmonics).and_then(|environment_map| environment_map.get_spherical_harmonics().map(|harmonics| (environment_map.get_version(), harmonics)));
+		let version_key = [self.environment_version, harmonics.as_ref().map_or(u64::MAX, |(version, _)| *version), self.version.get()];
+		if let Some((_, _, vectors)) = self.base_irradiance.get().filter(|(cached_key, cached_scale, _)| *cached_key == version_key && *cached_scale == hemisphere_scale) {
+			return vectors;
+		}
+		let vectors = match harmonics {
+			Some((_, harmonics)) => {
+				let scale_list = read_irradiance_vector_scale_list();
+				let mut vectors = [0.0; 36];
+				for (index, coefficient) in harmonics.get_coefficients().iter().enumerate() {
+					for channel in 0..3 {
+						vectors[index * 4 + channel] = coefficient[channel] * scale_list[index] * self.environment_exposure;
+					}
+				}
+				rotate_irradiance_vectors(&mut vectors, self.environment_rotation);
+				vectors
+			}
+			None => {
+				self.read_ambient_irradiance_vectors(hemisphere_scale)
+			}
+		};
+		self.base_irradiance.set(Some((version_key, hemisphere_scale, vectors)));
+		vectors
+	}
+
+	//==============================================================================
+	/// 환경맵의 확산 바탕빛이 있는지. (없으면 바탕빛은 하늘과 땅 반구다)
+	//==============================================================================
+	pub(crate) fn has_environment_harmonics(&self) -> bool {
+		self.environment_map.as_ref().is_some_and(|environment_map| environment_map.get_spherical_harmonics().is_some())
+	}
+
+	//==============================================================================
+	/// 환경맵이 없을 때의 바탕빛을 확산 벡터 아홉으로 읽기. (원본 writeAmbientIrradianceVectors, vec4 아홉에 scale 을 곱한 것, 하늘과 땅 반구는 노멀의 y 에 곧은 식이라 앞의 두 벡터로 꼭 맞는다)
+	//==============================================================================
+	pub(crate) fn read_ambient_irradiance_vectors(&self, scale: f64) -> [f64; 36] {
+		let mut values = [0.0; 36];
+		for channel in 0..3 {
+			values[channel] = (self.sky_color[channel] + self.ground_color[channel]) * 0.5 * scale;
+			values[4 + channel] = (self.sky_color[channel] - self.ground_color[channel]) * 0.5 * scale;
+		}
+		values
 	}
 
 	//==============================================================================

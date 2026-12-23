@@ -15,7 +15,7 @@
 //! assert!(vertex_shader.contains("void applyMorphTargets(inout vec3 position, inout vec3 normal)"));
 //! ```
 //==============================================================================
-use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor};
+use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures};
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::shader::{Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
@@ -467,9 +467,9 @@ pub(crate) fn is_skinned_environment_supported(fragment_shader_source: &str) -> 
 //==============================================================================
 /// 스킨 모형 꼴의 프래그먼트에 환경 바탕빛과 반사 넣기. (원본 insertSkinnedEnvironment, is_skinned_environment_supported 가 참인 소스)
 //==============================================================================
-pub(crate) fn insert_skinned_environment(fragment_shader_source: &str, is_harmonics: bool, is_reflection: bool) -> String {
+pub(crate) fn insert_skinned_environment(fragment_shader_source: &str, is_harmonics: bool, is_reflection: bool, probe_features: Option<ProbeFeatures>) -> String {
 	let source = replace_shader_anchor(fragment_shader_source, SKINNED_INDIRECT_ANCHOR, SKINNED_ENVIRONMENT_INDIRECT_GLSL);
-	replace_shader_anchor(&source, SKINNED_FUNCTION_ANCHOR, &format!("{}{}", read_environment_indirect_glsl(is_harmonics, is_reflection), SKINNED_FUNCTION_ANCHOR))
+	replace_shader_anchor(&source, SKINNED_FUNCTION_ANCHOR, &format!("{}{}", read_environment_indirect_glsl(is_harmonics, is_reflection, probe_features), SKINNED_FUNCTION_ANCHOR))
 }
 
 /// 깊이 전용 스키닝 버텍스 셰이더. (섀도우 맵 캐스팅, 모프 타깃 포함, 엔진 표준 꼭짓점 꼴)

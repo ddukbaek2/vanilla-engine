@@ -1388,6 +1388,55 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 이 그리기의 월드 경계 구 읽기. (원본 writeDrawSphere, 물체마다 닿는 프로브를 고를 때, 물체별 빛 목록과 같은 경계이고 렌더 원점을 되돌려 더한 월드 자리다)
+	/// - 인스턴스를 여럿 담은 그리기는 모두를 두르는 구다. 자동 인스턴싱(BatchData)은 같은 프로브를 고르는 것끼리 묶이므로 첫 인스턴스만 본다.
+	/// - 꼴의 probe_anchor 를 주면 가운데가 그 자리다. (여러 모형으로 나뉜 캐릭터가 한 자리의 프로브를 같이 받게, 유니티 Anchor Override)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn read_draw_sphere(&self, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>, probe_anchor: Option<[f64; 3]>) -> [f64; 4] {
+		let buffer_sphere = if draw_bounds == DrawBounds::InstanceBuffer { instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) } else { None };
+		let is_instance_data = matches!(draw_bounds, DrawBounds::InstanceData | DrawBounds::BatchData);
+		let read_instance_sphere = |index: usize| read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[index * instance_stride..index * instance_stride + 16]);
+		let mut sphere = match buffer_sphere {
+			Some(mut sphere) => {
+				let shift = instance_buffer_shift.unwrap_or([0.0; 3]);
+				for axis in 0..3 {
+					sphere[axis] += shift[axis];
+				}
+				sphere
+			}
+			None if is_instance_data => {
+				read_instance_sphere(0)
+			}
+			None => {
+				read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements)
+			}
+		};
+		if draw_bounds == DrawBounds::InstanceData && instance_count > 1 {
+			let mut minimum = [sphere[0], sphere[1], sphere[2]];
+			let mut maximum = minimum;
+			let mut radius = sphere[3];
+			for index in 1..instance_count as usize {
+				let instance_sphere = read_instance_sphere(index);
+				for axis in 0..3 {
+					minimum[axis] = minimum[axis].min(instance_sphere[axis]);
+					maximum[axis] = maximum[axis].max(instance_sphere[axis]);
+				}
+				radius = radius.max(instance_sphere[3]);
+			}
+			for axis in 0..3 {
+				sphere[axis] = (minimum[axis] + maximum[axis]) * 0.5;
+			}
+			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);
+			sphere[3] = radius + (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt() * 0.5;
+		}
+		for axis in 0..3 {
+			sphere[axis] = probe_anchor.map_or(sphere[axis] + self.render_origin[axis], |probe_anchor| probe_anchor[axis]);
+		}
+		sphere
+	}
+
+	//==============================================================================
 	/// 프레임 블록의 값 쓰기. (바탕의 칸: 보기와 투영, 카메라 자리와 방향, 보기 돌림, 카메라 기울임, 프레임 시각, 원본 writeFrameBlockValues)
 	///
 	/// # 인자

@@ -23,6 +23,8 @@ use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 use crate::graphics3d::bloomeffect::BloomEffect;
 use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
+use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
+use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions};
 use crate::graphics3d::hdrimage::HdrImage;
 use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::skyrenderer::{SkyPath, SkyRenderer};
@@ -244,7 +246,7 @@ fn program_source_hash_matches_table() {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | toon_shader.read_material_keyword_bit(name)), light_feature_all, false);
 		add_sources(table, &format!("toon/drawon/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
-	for name in ["rimShade", "backlight", "environmentDiffuse"] {
+	for name in ["rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"] {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
 		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
@@ -276,7 +278,15 @@ fn program_source_hash_matches_table() {
 		add_mesh_source(&format!("litmesh/materialon/{}", name), &lit_shader, Some(&[name.as_str()]), empty, ShaderProgramRequest::default());
 	}
 	for name in lit_shader.get_scene_keyword_list() {
-		let scene_name_list = if name == "localShadow" { vec!["pointLights", name.as_str()] } else { vec![name.as_str()] };
+		let scene_name_list = if name == "localShadow" {
+			vec!["pointLights", name.as_str()]
+		}
+		else if name.starts_with("reflectionProbeB") {
+			vec!["reflectionProbe", name.as_str()]
+		}
+		else {
+			vec![name.as_str()]
+		};
 		add_mesh_source(&format!("litmesh/sceneon/{}", name), &lit_shader, empty, Some(&scene_name_list), ShaderProgramRequest::default());
 	}
 	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
@@ -287,6 +297,10 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/instance", &lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depth", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthalphatest", &lit_shader, Some(&["baseTexture", "opacityTexture"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	const PROBE_KEYWORD_LIST: [&str; 3] = ["reflectionProbe", "reflectionProbeBlending", "reflectionProbeBoxProjection"];
+	add_mesh_source("litmesh/probe/lightprobe", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/probe/lightprobereflection", &lit_shader, empty, Some(&PROBE_KEYWORD_LIST), ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/probe/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", PROBE_KEYWORD_LIST[0], PROBE_KEYWORD_LIST[1], PROBE_KEYWORD_LIST[2]]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonics", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonicsreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthnormals", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
@@ -354,6 +368,26 @@ fn program_source_hash_matches_table() {
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
 		renderer.get_light_environment_mut().set_reflection_enabled(true);
 		renderer.get_light_environment_mut().set_indirect_mode(IndirectMode::Hemisphere);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+	});
+	// 반사 프로브 거르기(팔면체 판)와 프로브를 비추는 스킨 모형 꼴의 변형. (환경과 섞기, 섞지 않는 하나, 라이트 프로브)
+	let reflection_probe_group = ReflectionProbeGroup::new(gl, 16).expect("반사 프로브 무리");
+	run_step(table, "reflectionprobegroup", || {
+		let probe = reflection_probe_group.add_probe(ReflectionProbeOptions { minimum: [-1.0; 3], maximum: [1.0; 3], ..ReflectionProbeOptions::default() });
+		reflection_probe_group.set_probe_faces(gl, &probe, &vec![vec![0.0; 4]; 6], 1).expect("프로브 채우기");
+	});
+	run_step(table, "skinnedmodelrenderer/probe", || {
+		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
+		renderer.get_light_environment_mut().set_reflection_probes(Some(&reflection_probe_group));
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+		renderer.get_light_environment_mut().set_reflection_probe_blending(false);
+		renderer.get_light_environment_mut().set_reflection_probe_box_projection(false);
+		renderer.prewarm(&[]).wait(gl, &mut renderer);
+		renderer.get_light_environment_mut().set_reflection_probes(None);
+		renderer.get_light_environment_mut().set_reflection_enabled(false);
+		renderer.get_light_environment_mut().set_light_probes(Some(&LightProbeGroup::new(LightProbeGroupOptions { maximum: [1.0; 3], ..LightProbeGroupOptions::default() })));
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
 	});
 	run_step(table, "humanskinrenderer", || {

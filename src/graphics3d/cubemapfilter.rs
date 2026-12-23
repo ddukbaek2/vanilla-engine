@@ -1,6 +1,7 @@
 //==============================================================================
 //! 큐브맵 그리기와 거르기. (원본 graphics3d/cubemapfilter.js, 정거 원통 그림이나 큐브나 절차 하늘을 큐브의 면에 그리고, 거칠기마다 GGX 로 거른 밉을 짓는다)
-//! - 환경맵(EnvironmentMap)이 쓴다. 한 자리에서 찍은 큐브(반사 프로브)도 같은 거르기를 쓸 수 있게 환경맵과 나눠 두었다.
+//! - 환경맵(EnvironmentMap)과 한 자리에서 찍은 큐브(ReflectionProbeGroup)가 같이 쓴다.
+//! - 반사 프로브는 여럿을 2D 배열 텍스처 하나의 층에 모은다. 층마다 거른 큐브를 팔면체 판으로 편다. (draw_octahedral, 샘플러 하나로 프로브 둘을 섞는다, 유니티 URP 의 반사 프로브 아틀라스도 팔면체 판이다)
 //! - 거르기는 분할 합의 앞쪽(보는 쪽과 노멀과 반사 방향이 같다고 보고 GGX 로만 모은 빛)이다. 표본마다 확률 밀도에 맞는 밉을 읽어(걸러진 중요도 표본) 표본 128 개로 고르게 낸다.
 //!   칼리스 2013 "Real Shading in Unreal Engine 4", 크르지바네크와 콜베르트 2008 "Real-time Shading with Filtered Importance Sampling"
 //! - 그리는 함수는 begin_pass 와 end_pass 사이에서만 부른다. 앞의 GL 상태(프레임버퍼, 뷰포트, 프로그램, 정점 배열, 유닛 0 의 묶음, 깊이 시험, 섞기, 면 버리기, 가위, 색 쓰기)를 end_pass 가 돌려놓는다.
@@ -105,7 +106,9 @@ const SKY_FRAGMENTSHADER_SOURCE: &str = concat!(face_direction_glsl!(), procedur
 ");
 
 /// GGX 거르기. (표본 방향과 밉은 CPU 가 한 번 셈해 넘긴다, filterSamples 의 xyz 는 노멀이 +z 인 틀의 빛 방향, w 는 읽을 밉)
-const FILTER_FRAGMENTSHADER_SOURCE: &str = concat!(face_direction_glsl!(), "uniform samplerCube sourceTexture;
+macro_rules! filter_body_glsl {
+	() => {
+		"uniform samplerCube sourceTexture;
 uniform vec4 filterSamples[128];
 uniform int filterSampleCount;
 void main() {
@@ -123,7 +126,43 @@ void main() {
 	}
 	fragmentColor = vec4(colorSum / weightSum, 1.0);
 }
+"
+	};
+}
+const FILTER_FRAGMENTSHADER_SOURCE: &str = concat!(face_direction_glsl!(), filter_body_glsl!());
+
+/// 팔면체 판의 자리 → 방향. (원본 OCTAHEDRAL_DIRECTION_GLSL, 둘레의 한 텍셀은 판을 넘어 접힌 자리의 방향이라 쌍선형이 이음매 없이 이어진다, 위(+y)가 판의 가운데다)
+macro_rules! octahedral_direction_glsl {
+	() => {
+		"#version 300 es
+precision highp float;
+precision highp samplerCube;
+in vec2 facePosition;
+uniform float octahedralSize;
+out vec4 fragmentColor;
+vec3 readFaceDirection() {
+	vec2 position = facePosition * octahedralSize / (octahedralSize - 2.0);
+	if (abs(position.x) > 1.0) {
+		position = vec2(sign(position.x) * 2.0 - position.x, -position.y);
+	}
+	if (abs(position.y) > 1.0) {
+		position = vec2(-position.x, sign(position.y) * 2.0 - position.y);
+	}
+	vec3 direction = vec3(position.x, 1.0 - abs(position.x) - abs(position.y), position.y);
+	if (direction.y < 0.0) {
+		direction.xz = (1.0 - abs(direction.zx)) * vec2(direction.x >= 0.0 ? 1.0 : -1.0, direction.z >= 0.0 ? 1.0 : -1.0);
+	}
+	return normalize(direction);
+}
+"
+	};
+}
+const OCTAHEDRAL_COPY_FRAGMENTSHADER_SOURCE: &str = concat!(octahedral_direction_glsl!(), "uniform samplerCube sourceTexture;
+void main() {
+	fragmentColor = vec4(textureLod(sourceTexture, readFaceDirection(), 0.0).rgb, 1.0);
+}
 ");
+const OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE: &str = concat!(octahedral_direction_glsl!(), filter_body_glsl!());
 
 /// 그리는 프로그램. (원본은 이름으로 가른다)
 #[derive(Clone, Copy)]
@@ -132,9 +171,11 @@ enum FilterProgram {
 	Cube,
 	Sky,
 	Filter,
+	OctahedralCopy,
+	OctahedralFilter,
 }
 
-const FILTER_PROGRAM_COUNT: usize = 4;
+const FILTER_PROGRAM_COUNT: usize = 6;
 
 //==============================================================================
 /// 그릴 곳. (큐브의 밉 하나의 면 하나, size 는 밉 0 의 한 변)
@@ -145,6 +186,17 @@ pub(crate) struct CubeFaceTarget {
 	pub(crate) size: i32,
 	pub(crate) level: i32,
 	pub(crate) face: u32,
+}
+
+//==============================================================================
+/// 그릴 곳. (팔면체 배열 텍스처의 밉 하나의 층 하나, size 는 밉 0 의 한 변)
+//==============================================================================
+#[derive(Clone, Copy)]
+pub(crate) struct OctahedralTarget {
+	pub(crate) texture: GlTexture,
+	pub(crate) size: i32,
+	pub(crate) level: i32,
+	pub(crate) layer: i32,
 }
 
 //==============================================================================
@@ -321,6 +373,22 @@ impl CubeMapFilter {
 	/// 큐브의 면 하나 그리기. (프로그램을 처음 부를 때 짓고, 유니폼을 정한 뒤 삼각형 하나)
 	//==============================================================================
 	fn draw_face(&self, gl: &GlContext, filter_program: FilterProgram, target: &CubeFaceTarget, write_uniforms: impl FnOnce(&ShaderProgram)) -> Result<(), String> {
+		self.use_filter_program(gl, filter_program, |program| {
+			write_uniforms(program);
+			let size = (target.size >> target.level).max(1);
+			unsafe {
+				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X + target.face, Some(target.texture), target.level);
+				glstatecache::viewport(gl, 0, 0, size, size);
+				gl.uniform_1_i32(program.get_uniform_location(gl, "face").as_ref(), target.face as i32);
+				glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
+			}
+		})
+	}
+
+	//==============================================================================
+	/// 프로그램 꺼내 쓰기. (처음 부를 때 짓는다, 쓴 뒤 draw 로 유니폼과 그리기를 한다)
+	//==============================================================================
+	fn use_filter_program(&self, gl: &GlContext, filter_program: FilterProgram, draw: impl FnOnce(&ShaderProgram)) -> Result<(), String> {
 		let mut program_list = self.program_list.borrow_mut();
 		let slot = &mut program_list[filter_program as usize];
 		if slot.is_none() {
@@ -337,6 +405,12 @@ impl CubeMapFilter {
 				FilterProgram::Filter => {
 					FILTER_FRAGMENTSHADER_SOURCE
 				}
+				FilterProgram::OctahedralCopy => {
+					OCTAHEDRAL_COPY_FRAGMENTSHADER_SOURCE
+				}
+				FilterProgram::OctahedralFilter => {
+					OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE
+				}
 			};
 			*slot = Some(ShaderProgram::new(gl, FACE_VERTEXSHADER_SOURCE, fragment_shader_source)?);
 		}
@@ -344,15 +418,51 @@ impl CubeMapFilter {
 			return Err(String::from("CubeMapFilter: 프로그램이 없다."));
 		};
 		program.use_program(gl);
-		write_uniforms(program);
-		let size = (target.size >> target.level).max(1);
-		unsafe {
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X + target.face, Some(target.texture), target.level);
-			glstatecache::viewport(gl, 0, 0, size, size);
-			gl.uniform_1_i32(program.get_uniform_location(gl, "face").as_ref(), target.face as i32);
-			glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
-		}
+		draw(program);
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 빈 팔면체 배열 텍스처 짓기. (원본 createOctahedralTexture, 층마다 거른 큐브 하나, 밉 하나 안은 쌍선형이고 밉 사이는 셰이더가 섞는다, 둘레의 한 텍셀 몫이 밉마다 다르다)
+	//==============================================================================
+	pub(crate) fn create_octahedral_texture(gl: &GlContext, size: i32, level_count: i32, layer_count: i32, is_float: bool) -> Result<GlTexture, String> {
+		unsafe {
+			let texture = glstatecache::create_texture(gl)?;
+			glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, Some(texture));
+			let (internal_format, component_type) = if is_float { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::SRGB8_ALPHA8, glow::UNSIGNED_BYTE) };
+			for level in 0..level_count {
+				gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, level, internal_format as i32, size >> level, size >> level, layer_count, 0, glow::RGBA, component_type, glow::PixelUnpackData::Slice(None));
+			}
+			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAX_LEVEL, level_count - 1);
+			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_NEAREST as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, None);
+			Ok(texture)
+		}
+	}
+
+	//==============================================================================
+	/// 거른 큐브를 팔면체 층에 그리기. (원본 drawOctahedral, 밉 하나에 한 번, filter_samples 가 None 이면 거르지 않고 옮긴다)
+	//==============================================================================
+	pub(crate) fn draw_octahedral(&self, gl: &GlContext, source_texture: GlTexture, filter_samples: Option<&[f32]>, target: &OctahedralTarget) -> Result<(), String> {
+		let filter_program = if filter_samples.is_some() { FilterProgram::OctahedralFilter } else { FilterProgram::OctahedralCopy };
+		self.use_filter_program(gl, filter_program, |program| {
+			let size = (target.size >> target.level).max(1);
+			unsafe {
+				glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, Some(source_texture));
+				gl.uniform_1_i32(program.get_uniform_location(gl, "sourceTexture").as_ref(), 0);
+				gl.uniform_1_f32(program.get_uniform_location(gl, "octahedralSize").as_ref(), size as f32);
+				if let Some(filter_samples) = filter_samples {
+					gl.uniform_4_f32_slice(program.get_uniform_location(gl, "filterSamples").as_ref(), filter_samples);
+					gl.uniform_1_i32(program.get_uniform_location(gl, "filterSampleCount").as_ref(), (filter_samples.len() / 4) as i32);
+				}
+				gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(target.texture), target.level, target.layer);
+				glstatecache::viewport(gl, 0, 0, size, size);
+				glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
+			}
+		})
 	}
 
 	//==============================================================================

@@ -50,6 +50,7 @@ use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view};
 use crate::graphics3d::shader::{Shader, ShaderPass};
+use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::toon::toonrenderer::{is_same_batch_state, is_transparent_draw, read_draw_alpha_cutoff, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -1093,6 +1094,33 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
+	/// 프로브가 찍는 보기로 담은 것 그리기. (원본 drawProbeView, ReflectionProbeGroup::update 와 LightProbeGroup::update 의 콜백 안에서 부른다)
+	/// - 렌더러가 이미 연 프레임에 그린다. (begin_frame 과 end_frame 을 부르지 않는다) 화면 공간 바깥선, 모서리 어둠, 후처리와 후처리 뒤 그리기는 화면의 것이라 하지 않는다.
+	/// - 단계 콜백(add_pass)은 부른다. 막힌 프로브를 가리는 뒷면 패스에서는 콜백과 비치는 것과 하늘을 건너뛴다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: 콜백이 받은 ToonRenderer.
+	/// - `view`: 콜백이 받은 보기.
+	///
+	/// # 예제
+	/// 배경만 담은 줄로 반사 프로브 찍기
+	/// ```rust,no_run
+	/// use vanilla::{DrawQueue3D, GlContext, ReflectionProbeGroup, ToonRenderer};
+	///
+	/// fn capture(gl: &GlContext, renderer: &mut ToonRenderer, probe_group: &ReflectionProbeGroup, static_queue: &DrawQueue3D) -> bool {
+	/// 	probe_group.update(gl, renderer, |renderer, view| static_queue.draw_probe_view(gl, renderer, view), usize::MAX)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_probe_view(&self, gl: &GlContext, renderer: &mut ToonRenderer, view: &ProbeCaptureView) {
+		apply_engine_frame_time(renderer);
+		let elements = view.view_matrix.read_elements();
+		let eye_position = view.position;
+		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * (position[0] - eye_position[0]) + elements[6] * (position[1] - eye_position[1]) + elements[10] * (position[2] - eye_position[2])));
+	}
+
+	//==============================================================================
 	/// 맡긴 후처리를 마치며 후처리 뒤 그리기. (맡긴 PostProcessStack 의 end 를 부르고, 그 후처리 뒤 자리에서 보낸 것을 그린다)
 	/// - draw 가 보낸 것(꼴의 is_drawn_after_post_process)이나 단계 AfterPostProcess 콜백이 있으면 후처리에 자리를 넣는다. 이 함수가 end 를 부르며 그 자리에서
 	///   단계 콜백 → 불투명한 것 → 비치는 것 차례로 렌더러를 화면 색 출력(set_hdr_output(false))으로 두고 draw 때의 보기 투영 행렬로 그린 뒤 되돌린다.
@@ -1439,6 +1467,9 @@ impl<'a> DrawQueue3D<'a> {
 	/// 한 단계의 콜백 부르기. (부른 뒤 프레임의 그리기 상태를 다시 건다)
 	//==============================================================================
 	fn run_passes(&self, gl: &GlContext, renderer: &mut ToonRenderer, stage: DrawStage3D) {
+		if renderer.is_backface_capture() {
+			return;
+		}
 		let mut is_run = false;
 		for (pass_stage, callback) in self.pass_list.borrow_mut().iter_mut() {
 			if *pass_stage != stage {
@@ -1539,7 +1570,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 		}
 		*self.batch_matrix_list.borrow_mut() = batch_matrices;
-		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
+		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut().filter(|_| !renderer.is_capture_frame()) {
 			screen_outline.draw_outline(gl);
 			renderer.apply_frame_state(gl);
 		}
@@ -1660,9 +1691,17 @@ impl<'a> DrawQueue3D<'a> {
 		if item.material_block.get() == 0 {
 			return position;
 		}
+		let mut probe_key: Option<Option<(u64, u64)>> = None; // 비추는 반사 프로브의 열쇠. (묶을 것이 처음 나올 때 읽는다, 프로브를 받지 않는 그리기는 견주지 않는다)
 		while position < index_list.len() {
 			let other = &self.item_list[index_list[position]];
 			if !DrawQueue3D::is_batchable_item(item, other) {
+				break;
+			}
+			if renderer.is_light_probe_draw(&item.options) {
+				break;
+			}
+			let probe_key = *probe_key.get_or_insert_with(|| renderer.read_probe_batch_key(item.mesh, &item.model_matrix, &item.options));
+			if probe_key.is_some() && renderer.read_probe_batch_key(other.mesh, &other.model_matrix, &other.options) != probe_key {
 				break;
 			}
 			position += 1;
