@@ -62,6 +62,7 @@ use crate::core::scene::{Scene, SceneId};
 use crate::core::task::{self, EngineContext, Promise, PromiseResolver, SceneContext, TaskExecutor, TaskHandle};
 use crate::core::timemanager::TimeManager;
 use crate::core::viewmanager::{ViewManager, ViewScaleMode};
+use crate::platform::service::{PlatformService, PlatformServiceError};
 use crate::platform::{self, PlatformWindow};
 use crate::resource::audioasset::AudioAsset;
 use crate::resource::fontasset::FontLoadHandle;
@@ -462,6 +463,8 @@ pub struct Engine {
 	pub(crate) frame_number: Cell<u64>,
 	version: Version,
 	is_exit_requested: Cell<bool>,
+	/// 플랫폼 서비스. (끼우지 않았으면 None, set_platform_service)
+	platform_service: RefCell<Option<Box<dyn PlatformService>>>,
 	/// 그래픽. (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넣는다. 그리기 함수와 with_graphic 에 내어 준 동안은 비어 있다)
 	graphic: RefCell<Option<Graphic>>,
 	/// 재고 있는 GPU 처리량. (없으면 None, measure_gpu_throughput)
@@ -561,6 +564,7 @@ impl Engine {
 			frame_number: Cell::new(0),
 			version: ENGINE_VERSION,
 			is_exit_requested: Cell::new(false),
+			platform_service: RefCell::new(None),
 			gpu_throughput_measurement: RefCell::new(None),
 			has_loop_started: Cell::new(false),
 			is_capture_time_step_fixed: Cell::new(is_capture_mode),
@@ -1465,6 +1469,80 @@ impl Engine {
 	pub fn exit_application(&self) {
 		self.is_exit_requested.set(true);
 		platform::exit_application();
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 끼우기. (출시처와 기기의 계정, 도전 과제, 클라우드 세이브)
+	/// - 앞에 끼운 것이 있으면 먼저 끝낸다. 시작에 실패하면 끼우지 않고, 게임은 플랫폼 서비스 없이 그대로 돈다.
+	/// - 끼운 것은 프레임마다 갱신되고, 데스크탑은 창이 닫힐 때 엔진이 끝낸다.
+	///
+	/// # 인자
+	/// - `platform_service`: 끼울 플랫폼 서비스.
+	///
+	/// # 돌려줌
+	/// 시작했으면 Ok(()). 못 했으면 Err(까닭).
+	///
+	/// # 예제
+	/// 직접 지은 플랫폼 서비스 끼우기
+	/// ```rust,no_run
+	/// use vanilla::{Engine, PlatformService};
+	///
+	/// struct StorePlatformService;
+	///
+	/// impl PlatformService for StorePlatformService {
+	/// 	fn get_name(&self) -> &str {
+	/// 		"store"
+	/// 	}
+	/// }
+	///
+	/// fn attach(engine: &Engine) {
+	/// 	if let Err(error) = engine.set_platform_service(Box::new(StorePlatformService)) {
+	/// 		println!("{}", error);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_platform_service(&self, mut platform_service: Box<dyn PlatformService>) -> Result<(), PlatformServiceError> {
+		self.remove_platform_service();
+		platform_service.initialize()?;
+		*self.platform_service.borrow_mut() = Some(platform_service);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 빼기. (끝내고 버린다, 끼운 것이 없으면 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn remove_platform_service(&self) {
+		let platform_service = self.platform_service.borrow_mut().take();
+		if let Some(mut platform_service) = platform_service {
+			platform_service.shutdown();
+		}
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 쓰기. (함수 안에서는 플랫폼 서비스를 다시 꺼내지 않는다)
+	///
+	/// # 인자
+	/// - `service_function`: 끼운 플랫폼 서비스를 받을 함수.
+	///
+	/// # 돌려줌
+	/// 함수가 돌려준 값. (끼운 것이 없으면 None)
+	///
+	/// # 예제
+	/// 도전 과제 풀기
+	/// ```rust,no_run
+	/// use vanilla::Engine;
+	///
+	/// fn unlock(engine: &Engine) {
+	/// 	engine.with_platform_service(|service| {
+	/// 		service.set_achievement_progress("1", 100);
+	/// 	});
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn with_platform_service<R>(&self, service_function: impl FnOnce(&mut dyn PlatformService) -> R) -> Option<R> {
+		let mut platform_service = self.platform_service.borrow_mut();
+		platform_service.as_mut().map(|platform_service| service_function(platform_service.as_mut()))
 	}
 
 	//==============================================================================
@@ -3857,6 +3935,9 @@ impl EngineRunner {
 				crate::core::modaldialog::tick_modal_dialog(engine, &|text: &str| crate::core::modaldialog::measure_field_text_width(measure_graphic, text), time_delta);
 			});
 		}
+
+		// 플랫폼 서비스. (끝난 일의 Promise 를 풀어, 기다리던 작업이 바로 아래 폴링에서 이어 간다)
+		self.engine.with_platform_service(|platform_service| platform_service.update());
 
 		// 깨어난 작업 폴링. (await 다음 줄이 이번 프레임의 시간과 입력을 보고, 바꾼 것이 이번 프레임에 그려진다. 그래픽은 엔진에 있어 with_graphic 이 받는다)
 		if !is_modal_dialog_open {

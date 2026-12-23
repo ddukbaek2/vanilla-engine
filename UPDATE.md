@@ -2,6 +2,13 @@
 
 # 0.4.4 (다음 판)
 
+## 새 기능
+
+- 플랫폼 서비스: 출시처와 기기의 계정, 도전 과제, 클라우드 세이브를 PlatformService 트레이트 하나로 쓴다. Engine::set_platform_service, remove_platform_service, with_platform_service 로 끼우고, 기다리는 일은 Promise 로 받는다. 하지 않는 일은 PlatformServiceErrorKind::NotSupported 로 끝난다. 비공개 SDK 를 쓰는 기기의 구현은 따로 둔 크레이트가 같은 트레이트를 구현해 끼운다.
+- 엑스박스 PC: GdkPlatformService 와 GdkPlatformServiceOptions(윈도우). 로그인, 도전 과제, 세이브 저장소를 Microsoft GDK 로 한다. GDK 없이 빌드되고, 실행할 때 게임 옆의 DLL 을 연다. 없으면 Err 이고 게임은 그대로 돈다.
+- FolderSaveStorage(데스크탑): 폴더에 두는 세이브 저장소. 플랫폼 서비스가 준 저장소도 SaveGameManager::set_storage 에 그대로 준다.
+- 도구 vanilla-engine-gdkpackage: 게임 폴더를 엑스박스 PC 꾸러미(MSIXVC)로 묶는다. (tools/TOOLS.md)
+
 ## 고친 것
 
 - 나인 슬라이스(Graphic::draw_image_with_nine_slice, draw_image_with_image_rect_and_nine_slice, Sprite 의 Sliced, UIImageView)가 이웃한 조각을 1 화소씩 겹쳐 그려, 비치는 그림의 이음매가 두 번 칠해지던 것을 고쳤다. 이웃한 조각이 같은 경계를 나눠 갖는다. 화면 배율이 어중간해도 틈이 없고, 넓이 없는 조각은 그리지 않는다. (원본과 같음)

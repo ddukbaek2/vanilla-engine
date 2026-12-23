@@ -87,3 +87,23 @@ cargo run -p vanilla-engine-licenses -- --manifest-path <Cargo.toml> --out <파�
 - 표기 의무가 없는 라이선스(CC0-1.0, Unlicense, 0BSD, MIT-0)로 쓰는 크레이트는 끝 절에 한 줄씩만 둔다.
 - 실린 자료 절: 크레이트가 아닌 제3자 자료(소스에 옮겨 온 셈, 자료 파일)는 THIRD_PARTY_LICENSES.md 의 두 표시 줄(`<!-- vanilla-engine-licenses: bundled materials begin -->`, `end -->`) 사이에 손으로 쓴다. 다시 지을 때 그 사이는 그대로 남는다. (짓는 파일이 .md 면 그 파일에서, 아니면 워크스페이스 뿌리의 THIRD_PARTY_LICENSES.md 에서 읽는다) 의존 크레이트 폴더의 THIRD_PARTY_LICENSES.md 에 그 절이 있으면(게임이 쓰는 vanilla-engine 같은) "Materials bundled in <크레이트> <판>" 아래 싣는다.
 - 개인 경로(~/.cargo 같은)와 시각은 쓰지 않는다. 의존이 같으면 같은 파일이 나와 --check 로 견줄 수 있다.
+
+## gdkpackage
+게임 폴더를 엑스박스 PC 꾸러미(MSIXVC)로 묶는 도구. (워크스페이스 크레이트 vanilla-engine-gdkpackage)
+```bash
+cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc2] [--key <key.lekb>]
+```
+- 게임 폴더에 출시 빌드 실행 파일, 자산, 로고 PNG 를 먼저 둔다. 도구는 거기에 MicrosoftGame.config 를 쓰고 GDK 의 DLL 을 옮긴 뒤 makepkg 로 묶는다. 윈도우가 아니면 설정 파일까지만 하고 명령을 찍는다.
+- GDK 는 이 저장소에 없다. 마이크로소프트에서 받아 약관에 동의한 뒤, 설치한 폴더나 NuGet 꾸러미(Microsoft.GDK.Windows, Microsoft.GDK.Core)를 푼 폴더를 --gdk 로 준다.
+- gdk.json (파트너 센터의 제품 설정에서 옮겨 적는다. 로고 경로는 게임 폴더 기준, 번호 셋은 엑스박스 서비스를 쓸 때)
+```json
+{
+	"identityName": "Company.Game", "publisher": "CN=...", "version": "1.0.0.0", "executable": "game.exe",
+	"displayName": "Game", "publisherDisplayName": "Company", "description": "Game", "backgroundColor": "#000000",
+	"storeLogo": "logo/store.png", "square150x150Logo": "logo/150.png", "square44x44Logo": "logo/44.png", "square480x480Logo": "logo/480.png", "splashScreenImage": "logo/splash.png",
+	"usesXboxServices": true, "titleId": "0123ABCD", "msaAppId": "0000000000000000", "storeId": "9NXXXXXXXXXX"
+}
+```
+- 로고 크기: 스토어 100x100, 150x150, 44x44, 480x480, 시작 화면 1920x1080.
+- --key 없이 묶으면 시험용 열쇠라 개발 기계에서만 깐다. (`wdapp install <꾸러미>`) 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다.
+- 게임 코드는 GdkPlatformService 를 Engine::set_platform_service 에 끼운다. (src/platform/service/gdk.rs)

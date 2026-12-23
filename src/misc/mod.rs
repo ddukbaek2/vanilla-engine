@@ -22,6 +22,8 @@ pub mod pathfinder;
 pub mod persistedstore;
 pub mod savegamemanager;
 pub mod savestorage;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod foldersavestorage;
 pub mod platformerbody;
 pub mod pointergesture;
 pub mod shaker;

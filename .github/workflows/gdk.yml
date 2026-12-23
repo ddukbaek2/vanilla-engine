@@ -1,0 +1,60 @@
+# 엑스박스 PC 확인. (진짜 Microsoft GDK 로 플랫폼 서비스와 꾸러미 도구를 돌려 본다)
+# - 손으로만 돌린다(workflow_dispatch). 로컬에서 가짜 함수 표 시험과 윈도우 대상 컴파일 검사가 통과한 뒤 마지막 확인으로 한 번 돌린다.
+# - GDK 는 마이크로소프트가 NuGet 에 올린 꾸러미를 그때 받아 이 기계에서만 쓴다. 저장소, 캐시, 아티팩트에 GDK 파일을 두지 않는다.
+# - 이 기계에는 게이밍 서비스와 로그인한 계정이 없다. 그래서 보는 것은 DLL 을 열고 함수를 다 찾는지, 시작을 불렀을 때 무너지지 않고 결과가 오는지, 진짜 makepkg 가 꾸러미를 묶는지까지다.
+#   로그인, 도전 과제, 세이브 폴더가 실제로 되는지는 게이밍 서비스와 시험 계정이 있는 윈도우에서 본다.
+name: 엑스박스 PC 확인
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  GDK_VERSION: 2610.0.9661
+
+jobs:
+  gdk:
+    name: GDK
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 엔진 받기
+        uses: actions/checkout@v7
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: GDK 받기
+        run: |
+          mkdir -p "$RUNNER_TEMP/gdk"
+          for name in windows core; do
+            curl -sSfL -o "$RUNNER_TEMP/$name.zip" "https://api.nuget.org/v3-flatcontainer/microsoft.gdk.$name/$GDK_VERSION/microsoft.gdk.$name.$GDK_VERSION.nupkg"
+            unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP/gdk/$name"
+          done
+
+      - name: 플랫폼 서비스를 진짜 DLL 로
+        run: |
+          cargo test --lib --no-run
+          libraries="$RUNNER_TEMP/gdk/windows/native/261000/windows/bin/x64"
+          cp "$libraries/xgameruntime.thunks.dll" "$libraries/Microsoft.Xbox.Services.C.Thunks.dll" "$libraries/libHttpClient.dll" "$libraries/XCurl.dll" target/debug/deps/
+          cargo test --lib -- --include-ignored --nocapture platform::service
+
+      - name: 게임 폴더 짓기
+        run: |
+          cargo build --example quickstart
+          node .github/scripts/gdkcontent.cjs target/debug/examples/quickstart.exe "$RUNNER_TEMP/content" "$RUNNER_TEMP/gdk.json"
+
+      - name: 꾸러미 짓기
+        run: |
+          cargo run -p vanilla-engine-gdkpackage -- "$RUNNER_TEMP/gdk.json" --content "$RUNNER_TEMP/content" --gdk "$RUNNER_TEMP/gdk" --out "$RUNNER_TEMP/package"
+          ls -l "$RUNNER_TEMP/package"
+          ls "$RUNNER_TEMP"/package/*.msixvc
