@@ -290,8 +290,24 @@ fn main() {
 	check_pixel(&mut check_count, pair_depth_probes[1], line_bytes, "깊이 밀기에도 바탕 위의 바깥 선은 남음");
 	check(&mut check_count, !pair_arrays.outline_depth_data.is_empty() && pair_arrays.outline_depth_data.len() == glb_arrays.outline_depth_data.len() && depth_data_difference == 0, &format!("GLB 의 꼭짓점 색 깊이 밀기 배열이 MeshBuilder 의 것과 같음 ({}, {}, 다른 값 {})", pair_arrays.outline_depth_data.len(), glb_arrays.outline_depth_data.len(), depth_data_difference));
 	check(&mut check_count, count_differences(&pair_depth, &glb_depth) == 0, &format!("GLB 로 지은 모형과 MeshBuilder 로 지은 모형의 화소가 같음 ({} 화소 다름)", count_differences(&pair_depth, &glb_depth)));
-	// 원본과 같은 탐침 값. (원본 시험이 헤드리스 크롬에서 낸 값)
-	check(&mut check_count, width_probes == vec![[229, 229, 229], [26, 102, 38], [13, 51, 19]] && base_probes == vec![[26, 51, 77], [38, 77, 115], [54, 54, 54]] && base_tint_probes == vec![[26, 26, 38], [26, 26, 0], [90, 115, 141]] && linear_base_probes[0] == [20, 47, 74] && pair_depth_probes == [[186, 186, 186], [51, 102, 153]], "탐침 화소가 원본과 같음");
+	// 원본과 같은 탐침 값. (원본 시험이 헤드리스 크롬에서 낸 값, 반올림이 갈리는 색은 GPU 마다 1 이 다르다)
+	let original_probe_list: [(&str, [i32; 3], [i32; 3]); 12] = [
+		("굵기 텍스처 0", width_probes[0], [229, 229, 229]),
+		("색 텍스처 1", width_probes[1], [26, 102, 38]),
+		("색 텍스처 2", width_probes[2], [13, 51, 19]),
+		("바탕색 0", base_probes[0], [26, 51, 77]),
+		("바탕색 1", base_probes[1], [38, 77, 115]),
+		("바탕색 2", base_probes[2], [54, 54, 54]),
+		("틴트 0", base_tint_probes[0], [26, 26, 38]),
+		("틴트 1", base_tint_probes[1], [26, 26, 0]),
+		("틴트 2", base_tint_probes[2], [90, 115, 141]),
+		("선형 곱하기", linear_base_probes[0], [20, 47, 74]),
+		("깊이 밀기 안쪽", pair_depth_probes[0], [186, 186, 186]),
+		("깊이 밀기 바깥", pair_depth_probes[1], [51, 102, 153]),
+	];
+	for (name, actual, expected) in original_probe_list {
+		check_pixel(&mut check_count, actual, expected, &format!("탐침 화소가 원본과 같음: {}", name));
+	}
 	for texture in [width_full_texture, width_zero_texture, color_texture_texel, base_texture] {
 		renderer.delete_texture(gl, texture);
 	}
