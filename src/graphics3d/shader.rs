@@ -862,8 +862,8 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("characterShadow"), 67108864);
 		assert_eq!(toon_shader.read_material_keyword_bit("shadowExtinction"), 134217728);
 		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 + 67108864 + 134217728);
-		// 툰 빛 갈래 20 개는 비트 0 ~ 19. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection");
+		// 툰 빛 갈래 21 개는 비트 0 ~ 20. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19, ambientOcclusionColor 20)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection,ambientOcclusionColor");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
 		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
@@ -872,7 +872,8 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightProbeDiffuse"), 131072);
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDiffuse"), 262144);
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDirection"), 524288);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 1048575);
+		assert_eq!(toon_shader.read_scene_keyword_bit("ambientOcclusionColor"), 1048576);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 2097151);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
 		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 17);

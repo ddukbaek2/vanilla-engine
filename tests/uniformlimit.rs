@@ -362,7 +362,7 @@ fn main() {
 	let mut sampler_skipped_count = 0;
 	let mut sampler_mismatch_list: Vec<String> = Vec::new();
 	// 더하는 갈래(켤 때만 몸 글에 들어가는 것)는 지울 갈래에 없으면 켠다. (다른 갈래와 같은 뜻: 목록에 없는 갈래는 켠 것, rampRows 와 rampRowControl, 두 매트캡 갈래, 캐릭터 그림자 칸과 그림자 꿰뚫음은 기대는 갈래가 지워지면 엔진이 넣지 않는다, 원본 addedFeatureNameList)
-	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "characterShadow", "shadowExtinction", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"];
+	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "characterShadow", "shadowExtinction", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "ambientOcclusionColor"];
 	let mut build_sources = |source_material: Option<&ToonMaterial>, source_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, disabled_features: &[&str], is_morphed: bool| {
 		let enabled_features: Vec<&str> = added_feature_name_list.iter().copied().filter(|name| !disabled_features.contains(name)).collect();
 		let sources = compose_toon_program_sources_with_enabled_features(source_material, source_layout, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed, false, &enabled_features);

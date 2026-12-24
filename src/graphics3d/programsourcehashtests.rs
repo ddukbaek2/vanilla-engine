@@ -258,6 +258,11 @@ fn program_source_hash_matches_table() {
 		let source_list = ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit(name), false);
 		add_sources(table, &format!("toon/lighton/{}", name), &source_list[..1], Some(&TOON_SET_NAMES));
 	}
+	// 모서리 어둠의 색. (모서리 어둠 몸에만 들어간다, 기본, 환경 바탕빛과 선형 색 공간, 라이트맵과 같이)
+	let occlusion_color_bit = toon_shader.read_scene_keyword_bit("ambientOcclusionColor");
+	for (name, color_space, added_mask) in [("toon/ambientocclusioncolor", gamma, 0), ("toon/ambientocclusioncolor/environment", ColorSpace::Linear, toon_shader.read_scene_keyword_bit("environmentDiffuse")), ("toon/ambientocclusioncolor/lightmap", gamma, toon_shader.read_scene_keyword_bit("lightmapDiffuse"))] {
+		add_sources(table, name, &ToonRenderer::read_variant_program_sources(None, None, true, color_space, false, Some(draw_feature_all), light_feature_all | occlusion_color_bit | added_mask, false)[..1], Some(&TOON_SET_NAMES));
+	}
 	add_sources(table, "toon/lighton/rampRowsSpecularRamp", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, false, Some(draw_feature_all), light_feature_all | ramp_rows_bit | toon_shader.read_scene_keyword_bit("specularRamp"), false)[..1], Some(&TOON_SET_NAMES));
 	let instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1), ("instanceGlow", 2)]).expect("인스턴스 꼴");
 	add_sources(table, "toon/instance", &ToonRenderer::read_variant_program_sources(None, Some(&instance_layout), false, gamma, false, None, 0, false), Some(&TOON_SET_NAMES));
@@ -347,6 +352,8 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/linear", &lit_shader, Some(&["baseTexture", "emissiveTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusion", &lit_shader, empty, empty, ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/ambientocclusioncolor", &lit_shader, empty, Some(&["ambientOcclusionColor"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/ambientocclusioncolor/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", "ambientOcclusionColor"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/morph", &lit_shader, empty, empty, ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/lodfade", &lit_shader, empty, empty, ShaderProgramRequest { is_lod_faded: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/instance", &lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });

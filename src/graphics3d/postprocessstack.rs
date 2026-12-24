@@ -32,6 +32,7 @@
 //!   반 해상도 GTAO(Jimenez 2016) → 가로 흐림 → 세로 흐림과 온 해상도로 키우기, 세 패스다. 흐림은 깊이와 노멀로 가장자리를 지킨다.
 //!   노멀과 깊이는 화면 바깥선(ScreenOutline)의 선의 판을 다시 쓴다. 바깥선이 없는 장면은 선은 긋지 않고 선의 판만 그리는 get_ambient_occlusion_prepass() 를 쓴다.
 //!   ToonDrawQueue::set_post_process(이것) 이면 줄이 선의 판 뒤, 몸 앞에 draw_ambient_occlusion 을 부르고 렌더러에 결과를 건다. 몸 셰이더는 바탕빛(하늘과 땅 빛)에 곱하고, 직접 빛 몫만큼 해, 채움빛, 점광의 확산과 반사광에도 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, 몫 0 이면 바탕빛에만)
+//!   set_ambient_occlusion_color(선형 색)는 다 가린 곳의 색(기본 검정), set_ambient_occlusion_multi_bounce(true)는 바탕색으로 물드는 다중 반사다. 처음 값이면 몸 프로그램이 그대로다.
 //! - 캐릭터 캡슐 가림: set_capsule_occlusion(Some(&CapsuleOcclusion { capsules, strength, maximum_distance })) 로 월드 캡슐(8 개까지, 게임이 뼈 자리로 프레임마다)을 건다. (기본 없음, 언리얼 Capsule Shadows 의 캡슐 간접 가림 갈래)
 //!   모서리 어둠의 키우기 패스가 화소의 자리와 노멀로 캡슐 가림을 곱해 같은 판에 쓴다. 모서리 어둠을 끄고 캡슐만 걸면 같은 판에 캡슐 가림만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로다.
 //! - 깊이 림: set_depth_rim(&DepthRimSettings { is_enabled, width, threshold, color, strength, light_direction_amount, light_direction }) 로 윤곽 안쪽에 화면에서 일정한 폭의 밝은 테를 깊이 차로 그린다. (기본 꺼짐)
@@ -73,6 +74,7 @@ use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFrameb
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::toon::toonrenderer::read_ambient_occlusion_color_value;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::core::qualitysettings::{QualityItem, QualityValues};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
@@ -1565,6 +1567,10 @@ pub struct PostProcessStack {
 	capsule_occlusion_pass: Option<FullscreenPass>,
 	/// 품질 단계가 건 모서리 어둠 켬. (원본 #qualityAmbientOcclusion, 품질 항목 AmbientOcclusion 을 따르는 동안 캡슐 가림도 이 값을 따른다, 아직 걸지 않았으면 None)
 	quality_ambient_occlusion: Cell<Option<bool>>,
+	/// 모서리 어둠의 색. (원본 #ambientOcclusionColor, 선형, 기본 검정)
+	ambient_occlusion_color: [f64; 3],
+	/// 모서리 어둠이 바탕색으로 물드는지. (원본 #isAmbientOcclusionMultiBounce)
+	is_ambient_occlusion_multi_bounce: bool,
 	/// 깊이 림 설정. (원본 #depthRim)
 	depth_rim: DepthRimSettings,
 	/// 깊이 림 패스. (원본 #depthRimPass, 처음 그릴 때 짓는다)
@@ -1855,6 +1861,8 @@ impl PostProcessStack {
 			capsule_occlusion_upsample_pass: None,
 			capsule_occlusion_pass: None,
 			quality_ambient_occlusion: Cell::new(None),
+			ambient_occlusion_color: [0.0; 3],
+			is_ambient_occlusion_multi_bounce: false,
 			depth_rim: DepthRimSettings::default(),
 			depth_rim_pass: None,
 			depth_rim_strength_table: None,
@@ -4260,6 +4268,77 @@ impl PostProcessStack {
 	//==============================================================================
 	pub fn is_capsule_occlusion_applied(&self) -> bool {
 		!self.capsule_occlusion.capsules.is_empty() && (!self.is_quality_following(QualityItem::AmbientOcclusion) || self.quality_ambient_occlusion.get() != Some(false))
+	}
+
+	//==============================================================================
+	/// 모서리 어둠의 색 설정. (원본 setAmbientOcclusionColor, 다 가린 곳의 색, 기본 검정, 애니메이션 채색처럼 가린 곳을 그늘 색으로 물들인다)
+	/// - 몸이 바탕빛에 곱하는 값이 보임 A 대신 mix(색, 1, A) 가 된다. 검정이면 A 그대로다. 직접 빛 몫이 있으면 직접 빛에는 1 - 몫 x (1 - 그 값) 을 곱한다.
+	/// - 모서리 어둠과 캡슐 가림이 같은 판을 쓰므로 둘 다에 걸린다. 그리기 줄(DrawQueue3D::set_post_process)이 렌더러에 걸고 푼다. 그리기 줄 없이 그리면 ToonRenderer::set_ambient_occlusion_color 로 건다.
+	/// - 다중 반사(set_ambient_occlusion_multi_bounce)를 켜면 그것이 먼저다. 검정에 다중 반사 끔이면 프로그램과 화면이 그대로다.
+	///
+	/// # 인자
+	/// - `color`: [r, g, b] 선형 색. (채널마다 0 ~ 1 로 자른다)
+	///
+	/// # 예제
+	/// 발밑의 어둠을 보랏빛으로
+	/// ```rust,no_run
+	/// use vanilla::PostProcessStack;
+	///
+	/// fn tint_occlusion(post_process: &mut PostProcessStack) {
+	/// 	post_process.set_ambient_occlusion(true, 0.8, 0.5, 0.5, 0.0);
+	/// 	post_process.set_ambient_occlusion_color([0.2, 0.12, 0.3]);
+	/// 	assert_eq!(post_process.get_ambient_occlusion_color(), [0.2, 0.12, 0.3]);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_ambient_occlusion_color(&mut self, color: [f64; 3]) {
+		self.ambient_occlusion_color = read_ambient_occlusion_color_value(color);
+	}
+
+	//==============================================================================
+	/// 모서리 어둠의 색 반환. (원본 getAmbientOcclusionColor)
+	///
+	/// # 돌려줌
+	/// [r, g, b] 선형 색.
+	//==============================================================================
+	pub fn get_ambient_occlusion_color(&self) -> [f64; 3] {
+		self.ambient_occlusion_color
+	}
+
+	//==============================================================================
+	/// 모서리 어둠의 다중 반사 설정. (원본 setAmbientOcclusionMultiBounce, 기본 꺼짐, 가린 곳에서 다시 튀는 빛을 바탕색으로 셈한다)
+	/// - 몸이 바탕빛에 곱하는 값이 max(A, G(A, ρ)) 가 된다. G(A, ρ) = a A³ - b A² + c A, a = 2.0404 ρ - 0.3324, b = 4.7951 ρ - 0.6417, c = 2.7552 ρ + 0.6903 이고 ρ 는 화소의 바탕색이다.
+	///   (모서리 어둠과 같은 논문, Jimenez 외 2016 식 33, <https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf>)
+	///   밝은 바탕색은 덜 어두워지고 색이 진한 바탕은 가린 곳이 제 색으로 물든다. 어두운 바탕색은 거의 그대로다.
+	/// - 켜면 set_ambient_occlusion_color 의 색은 쓰지 않는다.
+	///
+	/// # 인자
+	/// - `is_enabled`: 켤지.
+	///
+	/// # 예제
+	/// 밝은 벽이 만나는 모서리를 덜 탁하게
+	/// ```rust,no_run
+	/// use vanilla::PostProcessStack;
+	///
+	/// fn brighten_corners(post_process: &mut PostProcessStack) {
+	/// 	post_process.set_ambient_occlusion(true, 0.8, 0.5, 0.5, 0.0);
+	/// 	post_process.set_ambient_occlusion_multi_bounce(true);
+	/// 	assert!(post_process.is_ambient_occlusion_multi_bounce());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_ambient_occlusion_multi_bounce(&mut self, is_enabled: bool) {
+		self.is_ambient_occlusion_multi_bounce = is_enabled;
+	}
+
+	//==============================================================================
+	/// 모서리 어둠의 다중 반사를 켰는지 반환. (원본 isAmbientOcclusionMultiBounce)
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_ambient_occlusion_multi_bounce(&self) -> bool {
+		self.is_ambient_occlusion_multi_bounce
 	}
 
 	//==============================================================================

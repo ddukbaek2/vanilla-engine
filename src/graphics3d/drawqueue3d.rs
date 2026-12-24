@@ -59,7 +59,7 @@ use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::materialbase::read_render_queue_value;
 use crate::graphics3d::stencilstate::CompareFunction;
-use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -668,6 +668,7 @@ impl<'a> DrawQueue3D<'a> {
 		match texture {
 			Some(texture) => {
 				renderer.set_ambient_occlusion_texture(Some(texture), post_process.get_ambient_occlusion_direct_lighting_strength());
+				renderer.set_ambient_occlusion_color(post_process.get_ambient_occlusion_color(), post_process.is_ambient_occlusion_multi_bounce());
 				true
 			}
 			None => {
@@ -880,6 +881,8 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있으면 line_program_list 에 담는다. (모프, 디졸브 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
+		// 후처리의 모서리 어둠과, 거기에 색이나 다중 반사를 건 것.
+		let (is_ambient_occlusion, is_ambient_occlusion_colored) = self.post_process.borrow().as_ref().filter(|post_process| post_process.is_ambient_occlusion_enabled()).map_or((false, false), |post_process| (true, is_ambient_occlusion_color_used(post_process.get_ambient_occlusion_color(), post_process.is_ambient_occlusion_multi_bounce())));
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
 		let mut mesh_request_list: Vec<MeshProgramRequest<'a>> = Vec::new();
 		let mut fake_shadow_request_list: Vec<FakeShadowProgramRequest<'a>> = Vec::new();
@@ -920,7 +923,7 @@ impl<'a> DrawQueue3D<'a> {
 				let (feature_mask, outline_feature_mask) = apply_dissolve_feature_bits(body_feature_mask, read_outline_feature_mask(options, item.mesh), is_dissolved, has_outline);
 				let light_feature_mask = match feature_mask {
 					Some(feature_mask) => {
-						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set, light_set.get_light_environment().read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none())), renderer.is_shadow_enabled())
+						renderer.read_shadow_feature_mask(feature_mask, renderer.read_light_feature_mask(light_set, light_set.get_light_environment().read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none()), is_ambient_occlusion_colored || renderer.is_ambient_occlusion_colored()), renderer.is_shadow_enabled())
 					}
 					None => {
 						0
@@ -932,8 +935,7 @@ impl<'a> DrawQueue3D<'a> {
 				request_list.push(ToonProgramRequest { material: options.material, instance_layout, feature_mask, light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask });
 			}
 		}
-		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, line_program_list: self.read_line_program_list(is_dissolve_paired), fake_shadow_request_list }
+		ToonProgramRequests { is_ambient_occlusion, is_ambient_occlusion_colored, request_list, mesh_request_list, line_program_list: self.read_line_program_list(is_dissolve_paired), fake_shadow_request_list }
 	}
 
 	//==============================================================================
