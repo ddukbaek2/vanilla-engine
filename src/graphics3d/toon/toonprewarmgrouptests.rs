@@ -75,6 +75,7 @@ fn create_scene(gl: &GlContext) -> Scene {
 	let color_lookup_texture = post_process.create_color_lookup_texture(gl, &color_lookup).expect("색 표 텍스처");
 	post_process.set_color_lookup(Some(color_lookup_texture), 0.5, None).expect("색 표 걸기");
 	post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+	post_process.set_depth_rim(&crate::DepthRimSettings { is_enabled: true, ..crate::DepthRimSettings::default() });
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(post_process.get_use_float_color());
 	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["normalMap", "specular", "rim"]).expect("기능 이름"));

@@ -562,6 +562,12 @@ fn main() {
 		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
 		prewarm.wait(gl, &mut post_process);
 	});
+	// 깊이 림. (판의 노멀과 깊이, 선 번호마다의 세기 표)
+	post_process.set_depth_rim(&vanilla::DepthRimSettings { is_enabled: true, ..vanilla::DepthRimSettings::default() });
+	with_label("툰 후처리 깊이 림", || {
+		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+		prewarm.wait(gl, &mut post_process);
+	});
 	let error = unsafe { count_gl.get_error() };
 
 	let count_list = COUNT_LIST.with(|count_list| std::mem::take(&mut *count_list.borrow_mut()));

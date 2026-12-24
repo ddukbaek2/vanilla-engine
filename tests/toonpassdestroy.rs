@@ -6,7 +6,7 @@
 //!   JointBlock 을 쓰는 다른 렌더러의 그리기가 INVALID_OPERATION 이다. (화면 바깥선, 모서리 어둠의 미리 그리기를 지운 뒤)
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 패스마다 한 프레임 그리고 지운 뒤, 툰 렌더러로 한 프레임 더 그려 GL 오류가 없는지 본다.
 //!   패스: 합성(FXAA 없음), FXAA, 후처리 뒤 그리기의 옮기기, FXAA 와 후처리 뒤 그리기, 블룸(BloomEffect), 다단 블룸(MultiLevelBloomEffect),
-//!   모서리 어둠(GTAO 세 패스와 미리 그리기), 화면 바깥선(ToonScreenOutline), 셰이더 프로그램 하나(ShaderProgram::destroy).
+//!   모서리 어둠(GTAO 세 패스와 미리 그리기), 깊이 림(패스와 세기 표와 미리 그리기), 화면 바깥선(ToonScreenOutline), 셰이더 프로그램 하나(ShaderProgram::destroy).
 //! - 갈래 둘을 돈다. 원본은 컨텍스트 둘(툰 렌더러가 생성 때 상태 캐시를 거는 것, 렌더러보다 먼저 캐시를 건 것)에서 한다.
 //!   러스트는 Graphic 이 늘 캐시를 먼저 걸어 같은 컨텍스트에서, 갈래마다 상태 캐시를 잊고(reset_gl_state_cache, 모르는 값은 GL 에 묻는다) 시작하는 것과 기억을 이어 가는 것으로 한다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -157,6 +157,23 @@ fn run_cases(graphic: &Graphic, is_cache_reset: bool) -> Vec<CaseResult> {
 		}
 		post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
 		scene.draw_post_process_frame(gl, &post_process, false);
+		post_process.destroy(gl);
+	});
+	run_case("depthRim", &mut scene, &mut |gl, scene| {
+		let mut post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..ToonPostProcessOptions::default() }).expect("후처리");
+		post_process.set_depth_rim(&vanilla::DepthRimSettings { is_enabled: true, ..vanilla::DepthRimSettings::default() });
+		post_process.set_depth_rim_line_strength(1, 0.5);
+		let view_matrix = scene.camera.get_view_matrix();
+		let projection_matrix = scene.camera.get_projection_matrix();
+		{
+			let prepass = post_process.get_ambient_occlusion_prepass(gl).expect("깊이 림 미리 그리기");
+			prepass.begin_line_ids(gl, &view_matrix, &projection_matrix);
+			prepass.draw_mesh(gl, &scene.mesh, &Matrix4::create_rotation_y(0.37), 1, ToonLineDrawOptions::default());
+			prepass.end_line_ids(gl);
+		}
+		post_process.begin(gl, [0.1, 0.1, 0.1]);
+		assert!(post_process.draw_depth_rim_with_prepass(gl, &view_matrix, &projection_matrix, None));
+		post_process.end(gl, None, [0, 0, WIDTH, HEIGHT]);
 		post_process.destroy(gl);
 	});
 	run_case("bloomEffect", &mut scene, &mut |gl, scene| {

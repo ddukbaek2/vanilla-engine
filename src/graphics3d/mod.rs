@@ -81,6 +81,8 @@ pub mod lodgroup;
 pub(crate) use crate::core::graphic::{read_framebuffer_binding, read_program_binding, read_texture_binding, read_vertex_array_binding};
 pub mod multilevelbloomeffect;
 #[cfg(all(test, target_os = "macos"))]
+mod depthrimtests;
+#[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
 #[cfg(all(test, target_os = "macos"))]
 mod postprocessalphatests;

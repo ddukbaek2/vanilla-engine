@@ -34,6 +34,8 @@
 //!   ToonDrawQueue::set_post_process(이것) 이면 줄이 선의 판 뒤, 몸 앞에 draw_ambient_occlusion 을 부르고 렌더러에 결과를 건다. 몸 셰이더는 바탕빛(하늘과 땅 빛)에 곱하고, 직접 빛 몫만큼 해, 채움빛, 점광의 확산과 반사광에도 곱한다. (칸을 고른 뒤라 칸 경계는 그대로, 몫 0 이면 바탕빛에만)
 //! - 캐릭터 캡슐 가림: set_capsule_occlusion(Some(&CapsuleOcclusion { capsules, strength, maximum_distance })) 로 월드 캡슐(8 개까지, 게임이 뼈 자리로 프레임마다)을 건다. (기본 없음, 언리얼 Capsule Shadows 의 캡슐 간접 가림 갈래)
 //!   모서리 어둠의 키우기 패스가 화소의 자리와 노멀로 캡슐 가림을 곱해 같은 판에 쓴다. 모서리 어둠을 끄고 캡슐만 걸면 같은 판에 캡슐 가림만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로다.
+//! - 깊이 림: set_depth_rim(&DepthRimSettings { is_enabled, width, threshold, color, strength, light_direction_amount, light_direction }) 로 윤곽 안쪽에 화면에서 일정한 폭의 밝은 테를 깊이 차로 그린다. (기본 꺼짐)
+//!   노멀과 깊이는 모서리 어둠처럼 선의 판을 읽는다. ToonDrawQueue::set_post_process(이것) 이면 줄이 불투명한 것 뒤, 바깥선과 비치는 것 앞에 draw_depth_rim 을 부른다. 합성 프로그램은 그대로다.
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
 //! - 후처리 뒤 그리기: add_after_post_process_pass(콜백) 로 이번 프레임 end 에서 합성(톤매핑, 블룸, 색 보정)을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing)
 //!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
@@ -41,7 +43,7 @@
 //!   그린 것은 블룸, 톤매핑, 색 보정을 같이 받는다. 장면을 다 그린 뒤 그리기를 맡긴 다른 객체(그리기 줄 같은 것)가 end 를 부르는 길에서 쓴다.
 //! - 알파 출력: set_alpha_output(true, 바탕 알파) 면 장면이 덮은 몫(알파)을 끝까지 날라 바탕이 비치게 낸다. (기본 꺼짐, 끄면 알파 1 로 마무리한다, 유니티 URP 의 Alpha Processing, 언리얼의 Alpha Output)
 //!   3D 아이콘 굽기(RenderTarget::bake_image)와 바탕이 비치는 3D 뷰에 후처리를 쓸 때 켠다. 켠 것만 다른 합성, FXAA, 옮기기 프로그램을 쓴다.
-//! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, BloomHighPrecision,
+//! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, DepthRim, BloomHighPrecision,
 //!   BloomResolutionScale, BloomMaximumIterationCount, GlareStreakCount, GlarePassCount 를 begin 에서 따르고, Hdr 은 생성 때 읽는다. (바뀜 차례 번호가 달라졌을 때만 건다)
 //!   그 항목의 설정 함수(set_sample_count, set_fxaa, set_ambient_occlusion, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count, set_glare 의 줄 수와 패스 수)를 부르거나
 //!   생성 옵션으로 sample_count 를 0 아닌 값으로, use_float_color 를 false 로 주면 그 항목은 따르지 않는다. 다시 따르게 하려면 set_quality_following.
@@ -70,7 +72,7 @@ use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer, GlRenderbuffer};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
-use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions};
+use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::core::qualitysettings::{QualityItem, QualityValues};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
@@ -694,7 +696,7 @@ const GLARE_MAXIMUM_STREAK_COUNT: i32 = 8;
 const GLARE_MINIMUM_PASS_COUNT: i32 = 1;
 const GLARE_MAXIMUM_PASS_COUNT: i32 = 4;
 /// 품질 단계를 따르는 항목. (처음은 모두 따른다, 설정 함수를 부르거나 생성 옵션으로 주면 그 항목은 따르지 않는다. 비트 i 가 칸 i, Hdr 은 생성 때만 읽는다, 원본 QUALITY_FOLLOWING_ITEM_LIST)
-const QUALITY_FOLLOWING_ITEM_LIST: [QualityItem; 10] = [QualityItem::PostProcessMsaaSampleCount, QualityItem::Fxaa, QualityItem::AmbientOcclusion, QualityItem::AmbientOcclusionResolutionScale, QualityItem::BloomHighPrecision, QualityItem::BloomResolutionScale, QualityItem::BloomMaximumIterationCount, QualityItem::Hdr, QualityItem::GlareStreakCount, QualityItem::GlarePassCount];
+const QUALITY_FOLLOWING_ITEM_LIST: [QualityItem; 11] = [QualityItem::PostProcessMsaaSampleCount, QualityItem::Fxaa, QualityItem::AmbientOcclusion, QualityItem::AmbientOcclusionResolutionScale, QualityItem::DepthRim, QualityItem::BloomHighPrecision, QualityItem::BloomResolutionScale, QualityItem::BloomMaximumIterationCount, QualityItem::Hdr, QualityItem::GlareStreakCount, QualityItem::GlarePassCount];
 /// 블룸 시작 해상도 배율의 범위와 기본값. (BloomEffect, MultiLevelBloomEffect 의 set_resolution_scale 과 같은 범위, 기본은 반 해상도)
 const BLOOM_RESOLUTION_SCALE_MINIMUM: f64 = 0.25;
 const BLOOM_RESOLUTION_SCALE_MAXIMUM: f64 = 1.0;
@@ -850,6 +852,143 @@ struct GlareTarget {
 	width: i32,
 	height: i32,
 	use_float_color: bool,
+}
+
+/// 깊이 림 문턱의 아래 끝. (월드 길이, 0 이면 smoothstep 의 두 끝이 같아진다, 원본 DEPTH_RIM_MINIMUM_THRESHOLD)
+const DEPTH_RIM_MINIMUM_THRESHOLD: f64 = 0.0001;
+/// 선 번호마다의 세기 표의 너비. (선 번호 0 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID 를 128 x 128 칸에 하나씩, 화면 바깥선의 번호 색 표와 같은 자리, 원본 LINE_STRENGTH_TABLE_WIDTH)
+const LINE_STRENGTH_TABLE_WIDTH: i32 = 128;
+/// 깊이 림 셰이더. (원본 DEPTH_RIM_FRAGMENT_SHADER, 몸을 다 그린 씬 판에 더하기 섞기로 그리는 전체 화면 패스, set_depth_rim 머리말의 셈)
+/// - 화소에서 보기 노멀이 화면에서 기운 쪽으로 폭만큼 간 자리의 깊이가 문턱보다 더 멀면 테다. 빈 곳(깊이 1)은 끝없이 먼 것으로 본다.
+///   옮김은 n.xy / max(|n.xy|, FACING_LIMIT) x 폭이다. n.xy 를 그대로 곱하면 둥근 물체가 화면에서 작을수록 테가 얇아지고, 늘 길이 1 로 맞추면 정면을 보는 평평한 면에 쪽이 없는 테가 선다.
+/// - 떨어진 정도는 보기 깊이의 차와, 가려진 쪽 화소의 접평면에서 잰 거리 가운데 작은 쪽이다. 접평면 거리는 비스듬히 보는 바닥이나 둥근 면처럼 이어진 면을 걸러 낸다.
+///   (화면 바깥선이 가려진 실루엣을 잡는 셈과 같다, 노멀 8 비트 팔면체의 각 오차 x 두 자리 사이 거리를 두 배 빼 먼 바닥에 잔 테가 서지 않는다)
+/// - 깊이는 문턱만큼 앞으로 당겨 쓰고 깊이 시험(LEQUAL)을 켠다. 선의 판에 없는 것이 앞에 있으면 테가 그려지지 않는다.
+const DEPTH_RIM_FRAGMENT_SHADER: &str = "#version 300 es
+precision highp float;
+precision highp int;
+in vec2 fragmentTextureCoordinate;
+uniform highp sampler2D lineTexture;
+uniform highp sampler2D depthTexture;
+uniform highp sampler2D lineStrengthTexture;
+uniform float lineStrengthEnabled;
+uniform mat4 inverseProjectionMatrix;
+uniform mat3 viewRotation;
+uniform vec4 projectionDepthRow;
+uniform vec4 projectionRow;
+uniform vec2 rimOffset;
+uniform float rimThreshold;
+uniform vec4 rimColor;
+uniform vec2 rimLightDirection;
+out vec4 fragmentColor;
+const float NORMAL_ERROR = 0.033;
+const float FACING_LIMIT = 0.5;
+vec3 readViewPosition(ivec2 pixel, float depth, vec2 size) {
+	vec2 point = (vec2(pixel) + 0.5) / size;
+	vec4 position = inverseProjectionMatrix * vec4(point * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+	return position.xyz / position.w;
+}
+vec3 readViewNormal(vec2 encoded) {
+	vec2 folded = encoded * 2.0 - 1.0;
+	vec3 normal = vec3(folded.x, 1.0 - abs(folded.x) - abs(folded.y), folded.y);
+	float fold = max(-normal.y, 0.0);
+	normal.x += normal.x >= 0.0 ? -fold : fold;
+	normal.z += normal.z >= 0.0 ? -fold : fold;
+	return normalize(viewRotation * normal);
+}
+void main() {
+	ivec2 lastPixel = textureSize(lineTexture, 0) - 1;
+	vec2 size = vec2(lastPixel + 1);
+	ivec2 pixel = clamp(ivec2(fragmentTextureCoordinate * size), ivec2(0), lastPixel);
+	float depth = texelFetch(depthTexture, pixel, 0).r;
+	if (depth >= 1.0) {
+		discard;
+	}
+	vec4 line = texelFetch(lineTexture, pixel, 0);
+	float strength = 1.0;
+	if (lineStrengthEnabled > 0.5) {
+		int id = int(line.b * 255.0 + 0.5) + (int(line.a * 255.0 + 0.5) & 63) * 256;
+		strength = texelFetch(lineStrengthTexture, ivec2(id % 128, id / 128), 0).r;
+	}
+	vec3 normal = readViewNormal(line.rg);
+	vec3 position = readViewPosition(pixel, depth, size);
+	vec2 side = normal.xy / max(length(normal.xy), FACING_LIMIT);
+	ivec2 sidePixel = clamp(ivec2(floor(vec2(pixel) + 0.5 + side * rimOffset)), ivec2(0), lastPixel);
+	float sideDepth = texelFetch(depthTexture, sidePixel, 0).r;
+	float separation = 1.0e9;
+	if (sideDepth < 1.0) {
+		vec3 offset = position - readViewPosition(sidePixel, sideDepth, size);
+		vec3 sideNormal = readViewNormal(texelFetch(lineTexture, sidePixel, 0).rg);
+		separation = min(offset.z, abs(dot(offset, sideNormal)) - NORMAL_ERROR * length(offset));
+	}
+	float rim = smoothstep(rimThreshold, rimThreshold * 1.5, separation);
+	float light = mix(1.0, smoothstep(0.0, 0.3, dot(normal.xy, rimLightDirection)), rimColor.w);
+	float amount = rim * light * strength;
+	if (amount <= 0.0) {
+		discard;
+	}
+	vec4 nearPosition = vec4(position.xy, position.z + rimThreshold, 1.0);
+	float nearW = dot(projectionRow, nearPosition);
+	gl_FragDepth = nearW > 0.0 ? clamp(dot(projectionDepthRow, nearPosition) / nearW * 0.5 + 0.5, 0.0, 1.0) : 0.0;
+	fragmentColor = vec4(rimColor.rgb * amount, 0.0);
+}
+";
+
+//==============================================================================
+/// 깊이 림 설정. (원본 setDepthRim, getDepthRim 의 { isEnabled, width, threshold, color, strength, lightDirectionAmount, lightDirection })
+/// - 수가 아닌 칸(NaN 이나 무한)은 기본값이다. 폭과 세기는 0 이상, 문턱은 0.0001 이상, 빛 쪽 몫은 0 ~ 1 로 자른다.
+///
+/// # 예제
+/// 기본값 읽기
+/// ```rust
+/// use vanilla::DepthRimSettings;
+///
+/// let depth_rim = DepthRimSettings::default();
+/// assert!(!depth_rim.is_enabled);
+/// assert_eq!((depth_rim.width, depth_rim.threshold, depth_rim.color, depth_rim.strength), (2.0, 0.1, [1.0; 3], 1.0));
+/// assert_eq!((depth_rim.light_direction_amount, depth_rim.light_direction), (0.0, None));
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthRimSettings {
+	/// 켰는지. (기본 false)
+	pub is_enabled: bool,
+	/// 테의 폭. (출력 픽셀, 기본 2, 0 이면 그리지 않음)
+	pub width: f64,
+	/// 테로 볼 깊이 차. (월드 길이, 기본 0.1)
+	pub threshold: f64,
+	/// 더할 색. ([r, g, b], HDR 길은 선형 색, LDR 길은 화면 색, 기본 [1, 1, 1])
+	pub color: [f64; 3],
+	/// 색에 곱할 세기. (0 이상, 기본 1, 0 이면 그리지 않음)
+	pub strength: f64,
+	/// 빛 쪽에만 테를 남기는 몫. (0 ~ 1, 기본 0 이면 둘레 모두, 1 이면 빛 쪽만)
+	pub light_direction_amount: f64,
+	/// 빛이 비추는 방향. ([x, y, z] 월드, LightEnvironment::set_sun_direction 과 같은 뜻, 기본 None 이면 그리는 렌더러의 해)
+	pub light_direction: Option<[f64; 3]>,
+}
+
+impl Default for DepthRimSettings {
+	//==============================================================================
+	/// 기본 설정. (꺼짐, 폭 2, 문턱 0.1, 흰색, 세기 1, 둘레 모두, 렌더러의 해)
+	//==============================================================================
+	fn default() -> DepthRimSettings {
+		DepthRimSettings { is_enabled: false, width: 2.0, threshold: 0.1, color: [1.0; 3], strength: 1.0, light_direction_amount: 0.0, light_direction: None }
+	}
+}
+
+/// 깊이 림 설정 다듬기. (원본 readDepthRimSettings, 수가 아닌 칸은 기본값, 폭과 세기는 0 이상, 빛 쪽 몫은 0 ~ 1)
+fn read_depth_rim_settings(depth_rim: &DepthRimSettings) -> DepthRimSettings {
+	let default_settings = DepthRimSettings::default();
+	let read_number = |value: f64, default_value: f64| if value.is_finite() { value } else { default_value };
+	DepthRimSettings {
+		is_enabled: depth_rim.is_enabled,
+		width: read_number(depth_rim.width, default_settings.width).max(0.0),
+		threshold: read_number(depth_rim.threshold, default_settings.threshold).max(DEPTH_RIM_MINIMUM_THRESHOLD),
+		color: depth_rim.color,
+		strength: read_number(depth_rim.strength, default_settings.strength).max(0.0),
+		light_direction_amount: read_number(depth_rim.light_direction_amount, default_settings.light_direction_amount).clamp(0.0, 1.0),
+		light_direction: depth_rim.light_direction,
+	}
 }
 
 //==============================================================================
@@ -1303,7 +1442,7 @@ impl Default for PostProcessStackOptions {
 pub struct PostProcessStackPrewarmOptions {
 	/// 후처리 뒤 그리기(add_after_post_process_pass, ToonDrawQueue 의 is_drawn_after_post_process)를 쓸 장면인지. (지금 넣어 둔 것이 있으면 참으로 본다)
 	pub is_after_post_process_drawn: bool,
-	/// 모서리 어둠을 바깥선 없이(get_ambient_occlusion_prepass) 셀 장면인지. (ToonDrawQueue 가 set_screen_outline 없이 모서리 어둠을 켜면 쓴다)
+	/// 모서리 어둠이나 깊이 림을 바깥선 없이(get_ambient_occlusion_prepass) 셀 장면인지. (ToonDrawQueue 가 set_screen_outline 없이 그 둘을 켜면 쓴다)
 	pub is_ambient_occlusion_prepass_drawn: bool,
 }
 
@@ -1321,6 +1460,8 @@ const PREWARM_UNIT_AMBIENT_OCCLUSION: u32 = 5;
 const PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS: u32 = 6;
 /// 캡슐 가림 패스. (원본 capsuleOcclusion, GTAO 를 켰으면 캡슐을 곱한 키우기, 껐으면 캡슐만 쓰는 패스)
 const PREWARM_UNIT_CAPSULE_OCCLUSION: u32 = 7;
+/// 깊이 림 패스. (원본 depthRim)
+const PREWARM_UNIT_DEPTH_RIM: u32 = 8;
 
 //==============================================================================
 /// 밝힌 자리. (가운데, 안쪽과 바깥 반지름, 보기와 투영의 역행렬)
@@ -1424,6 +1565,26 @@ pub struct PostProcessStack {
 	capsule_occlusion_pass: Option<FullscreenPass>,
 	/// 품질 단계가 건 모서리 어둠 켬. (원본 #qualityAmbientOcclusion, 품질 항목 AmbientOcclusion 을 따르는 동안 캡슐 가림도 이 값을 따른다, 아직 걸지 않았으면 None)
 	quality_ambient_occlusion: Cell<Option<bool>>,
+	/// 깊이 림 설정. (원본 #depthRim)
+	depth_rim: DepthRimSettings,
+	/// 깊이 림 패스. (원본 #depthRimPass, 처음 그릴 때 짓는다)
+	depth_rim_pass: Option<FullscreenPass>,
+	/// 선 번호마다의 깊이 림 세기. (원본 #depthRimStrengthTable, 0 ~ 255, 처음 줄 때 짓는다)
+	depth_rim_strength_table: Option<Vec<u8>>,
+	/// 세기가 1 이 아닌 번호 수. (원본 #depthRimStrengthCount, 0 이면 표를 읽지 않는다)
+	depth_rim_strength_count: usize,
+	/// 표가 바뀌어 올릴지 견줘 볼 때. (원본 #isDepthRimStrengthDirty)
+	is_depth_rim_strength_dirty: bool,
+	/// 텍스처에 올린 표. (원본 #uploadedDepthRimStrengthWords)
+	uploaded_depth_rim_strength_table: Option<Vec<u8>>,
+	/// 표의 텍스처. (원본 #depthRimStrengthTexture, R8, 128 x 128)
+	depth_rim_strength_texture: Option<GlTexture>,
+	/// 품질 단계가 깊이 림을 그리게 하는지. (원본 #qualityDepthRim, 아직 걸지 않았으면 None)
+	quality_depth_rim: Cell<Option<bool>>,
+	/// 이번 프레임에 깊이 림을 그렸는지. (원본 #isDepthRimDrawn, begin 이 끈다)
+	is_depth_rim_drawn: Cell<bool>,
+	/// 깊이 림의 판이 없는 것을 알렸는지. (원본 #isDepthRimTargetReported)
+	is_depth_rim_target_reported: Cell<bool>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 톤매핑 뒤 화면 색의 곡선, Gamma 는 pow 1 / 2.2, Linear 는 sRGB 표준 곡선)
 	color_space: ColorSpace,
 	/// 이번 프레임의 후처리 뒤 그리기. (원본 #afterPostProcessPassList, end 가 넣은 차례로 부르고 비운다)
@@ -1694,6 +1855,16 @@ impl PostProcessStack {
 			capsule_occlusion_upsample_pass: None,
 			capsule_occlusion_pass: None,
 			quality_ambient_occlusion: Cell::new(None),
+			depth_rim: DepthRimSettings::default(),
+			depth_rim_pass: None,
+			depth_rim_strength_table: None,
+			depth_rim_strength_count: 0,
+			is_depth_rim_strength_dirty: false,
+			uploaded_depth_rim_strength_table: None,
+			depth_rim_strength_texture: None,
+			quality_depth_rim: Cell::new(None),
+			is_depth_rim_drawn: Cell::new(false),
+			is_depth_rim_target_reported: Cell::new(false),
 			color_space: options.color_space,
 			after_post_process_pass_list: RefCell::new(Vec::new()),
 			after_post_process_framebuffer: Cell::new(None),
@@ -1900,6 +2071,7 @@ impl PostProcessStack {
 	//==============================================================================
 	pub fn begin(&self, gl: &GlContext, clear_color: [f64; 3]) {
 		self.follow_quality_settings(gl);
+		self.is_depth_rim_drawn.set(false);
 		self.scene_render_target.bind(gl);
 		unsafe {
 			crate::core::glstatecache::viewport(gl, 0, 0, self.scene_render_target.get_width(), self.scene_render_target.get_height());
@@ -1977,6 +2149,9 @@ impl PostProcessStack {
 	pub(crate) fn end_with_draw_queue_pass(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, viewport: [i32; 4], draw_queue_pass: Option<&mut dyn FnMut(&GlContext, ToonViewOutput)>) {
 		if !self.before_post_process_pass_list.borrow().is_empty() {
 			self.draw_before_post_process(gl);
+		}
+		if !self.is_depth_rim_drawn.get() && self.is_depth_rim_enabled() {
+			self.warn_missing_depth_rim_target();
 		}
 		crate::core::frameprofiler::begin_gpu_scope(gl, "postProcess");
 		self.scene_render_target.resolve(gl);
@@ -3717,6 +3892,9 @@ impl PostProcessStack {
 			}
 			self.ambient_occlusion.set(ambient_occlusion);
 		}
+		if self.is_quality_following(QualityItem::DepthRim) {
+			self.quality_depth_rim.set(Some(quality_values.depth_rim));
+		}
 		if self.is_quality_following(QualityItem::BloomHighPrecision) {
 			self.bloom_effect.borrow_mut().set_use_float_color(gl, quality_values.bloom_high_precision && self.use_float_color)?;
 		}
@@ -3735,7 +3913,7 @@ impl PostProcessStack {
 	/// - 처음 쓸 때 짓던 것을 앞당긴다. 품질 단계를 따르는 항목은 지금 품질 값을 먼저 건다. (begin 과 같다) 이미 지은 것과 생성 때 짓는 것(기본 합성, 블룸, 다단 블룸)은 칸에 넣지 않는다.
 	///   칸: 톤매핑 곡선과 색 표에 맞는 합성, FXAA(켰거나 후처리 뒤 그리기가 있을 때), 후처리 뒤 그리기의 옮기기(FXAA 를 끄고 후처리 뒤 그리기가 있을 때),
 	///   글레어 셋(블룸과 함께 켰을 때), 모서리 어둠 셋(켰을 때), 캡슐 가림 패스(캡슐 가림이 걸렸을 때, GTAO 를 켰으면 캡슐을 곱한 키우기, 껐으면 캡슐만 쓰는 패스),
-	///   모서리 어둠의 미리 그리기(GTAO 나 캡슐 가림이 걸리고 options 로 줬을 때).
+	///   깊이 림(켰을 때), 모서리 어둠과 깊이 림의 미리 그리기(GTAO 나 캡슐 가림이나 깊이 림이 걸리고 options 로 줬을 때).
 	///   (원본은 기본 블룸의 넓게 읽는 밝은 곳 뽑기도 칸으로 짓는다. 러스트 BloomEffect 는 해상도 배율을 걸 때 그것을 지어 둔다)
 	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. (전체 화면 패스는 작아 병렬 컴파일에 맡기지 않는다) 걷는 쪽은 이 후처리다.
 	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
@@ -3791,7 +3969,10 @@ impl PostProcessStack {
 		if is_capsule_occlusion_applied && (if is_ambient_occlusion_enabled { self.capsule_occlusion_upsample_pass.is_none() } else { self.capsule_occlusion_pass.is_none() }) {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_CAPSULE_OCCLUSION));
 		}
-		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied) && options.is_ambient_occlusion_prepass_drawn {
+		if self.depth_rim_pass.is_none() && self.is_depth_rim_enabled() {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_DEPTH_RIM));
+		}
+		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied || self.is_depth_rim_enabled()) && options.is_ambient_occlusion_prepass_drawn {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS));
 		}
 		ShaderProgramPrewarm::new(unit_list)
@@ -3853,6 +4034,14 @@ impl PostProcessStack {
 		}
 		for capsule_occlusion_pass in [self.capsule_occlusion_upsample_pass.take(), self.capsule_occlusion_pass.take()].into_iter().flatten() {
 			capsule_occlusion_pass.destroy(gl);
+		}
+		if let Some(depth_rim_pass) = self.depth_rim_pass.take() {
+			depth_rim_pass.destroy(gl);
+		}
+		if let Some(depth_rim_strength_texture) = self.depth_rim_strength_texture.take() {
+			unsafe {
+				crate::core::glstatecache::delete_texture(gl, depth_rim_strength_texture);
+			}
 		}
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
@@ -4074,13 +4263,386 @@ impl PostProcessStack {
 	}
 
 	//==============================================================================
+	/// 깊이 림 설정. (원본 setDepthRim, 캐릭터 윤곽 안쪽에 화면에서 일정한 폭의 밝은 테, 기본 꺼짐)
+	/// - 화소에서 보기 노멀이 화면에서 기운 쪽으로 폭(픽셀)만큼 간 자리의 깊이가 문턱보다 더 멀면 그 화소가 테다. 물체의 크기나 카메라와의 거리가 달라도 폭이 같다. 정면을 보는 평평한 면에는 테가 없다.
+	///   몸 셰이더의 림(ToonLightResponse::set_rim_light)은 노멀과 시선의 각으로 정해 면이 평평할수록 넓어지고, 이것은 깊이로 정해 폭이 고르다.
+	/// - 셈: 옮긴 자리 = 화소 + n.xy / max(|n.xy|, 0.5) x 폭, 떨어진 정도 = min(깊이(옮긴 자리) - 깊이(화소), 옮긴 자리의 접평면에서 화소까지의 거리), 림 = smoothstep(문턱, 문턱 x 1.5, 떨어진 정도),
+	///   빛 몫 = mix(1, smoothstep(0, 0.3, dot(보기 노멀 xy, 화면에 내린 빛 쪽)), light_direction_amount), 씬 += 색 x 세기 x 림 x 빛 몫 x 그리기의 depth_rim_strength.
+	///   접평면 거리는 이어진 면을 거른다. 깊이 차만 보면 비스듬히 보는 먼 바닥이 통째로 테가 되고, 둥근 면을 가까이서 보면 테가 넓어진다.
+	/// - 노멀과 깊이는 재질의 DepthNormals 패스가 그리는 선의 판(ScreenOutline 의 판)이다. 화면 바깥선이나 모서리 어둠과 같이 쓰면 그 판을 다시 쓰고, 없으면 그리기 줄이 get_ambient_occlusion_prepass 로 그 판만 그린다.
+	///   그 판이 없으면(그리기 줄에 맡기지도 draw_depth_rim 을 부르지도 않으면) 그리지 않고 한 번 알린다. 그 판에 없는 것(비치는 것, SkinnedModel 처럼 콜백이 그린 것)에는 테가 생기지 않고, 테를 셀 때 빈 곳으로 본다.
+	/// - 그리는 자리: 불투명한 몸과 하늘 뒤, 바깥선과 비치는 것 앞에 씬 판에 더하기 섞기로 그린다. 바깥선 위에는 테가 서지 않고, 앞에 있는 비치는 것과 판에 없는 불투명한 것에 가린다. 톤매핑 앞이라 밝은 테는 블룸을 받는다.
+	/// - 폭은 출력 픽셀이다. 해상도 배율(set_resolution_scale)을 낮춰도 화면에서 같은 폭이고, 선의 판에서 한 화소 밑으로는 내리지 않는다.
+	/// - 그리기마다의 세기는 그리기 줄에 담을 때 꼴 depth_rim_strength(0 ~ 1, 기본 1)로 준다. 배경은 0 으로 둔다. 그리기 줄 없이 그리면 set_depth_rim_line_strength 로 선 번호에 준다.
+	/// - 알파 출력(set_alpha_output)을 켰으면 덮은 몫만큼만 더하고 알파는 바꾸지 않는다.
+	/// - 엔진이 있으면 품질 항목 DepthRim 이 거짓인 단계(Low)에서는 켜도 그리지 않는다. 단계와 상관없이 그리려면 set_quality_following(QualityItem::DepthRim, false).
+	/// - 비용: 전체 화면 패스 하나, 화소마다 판 읽기 넷까지. 바깥선도 모서리 어둠도 없는 장면이면 DepthNormals 패스가 더 든다. 끄면 화면과 비용이 그대로다.
+	///
+	/// # 인자
+	/// - `depth_rim`: 깊이 림. (DepthRimSettings::default() 면 끔)
+	///
+	/// # 예제
+	/// 캐릭터의 해 쪽 윤곽에만 테 두르기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DepthRimSettings, DrawQueue3D, Matrix4, PostProcessStack, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_character(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, floor_mesh: &ToonMesh, character_mesh: &ToonMesh, camera: &Camera3D) {
+	/// 	post_process.set_depth_rim(&DepthRimSettings { is_enabled: true, width: 3.0, color: [1.0, 0.9, 0.7], strength: 0.8, light_direction_amount: 1.0, ..DepthRimSettings::default() });
+	/// 	assert!(post_process.is_depth_rim_enabled());
+	/// 	post_process.begin(gl, [0.05, 0.05, 0.08]);
+	/// 	{
+	/// 		let mut queue = DrawQueue3D::new();
+	/// 		queue.set_post_process(Some(&mut *post_process));
+	/// 		queue.add_mesh(floor_mesh, &Matrix4::create_identity(), ToonDrawOptions { depth_rim_strength: 0.0, ..ToonDrawOptions::default() });
+	/// 		queue.add_mesh(character_mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		queue.draw(gl, renderer, camera);
+	/// 	}
+	/// 	post_process.end(gl, None, [0, 0, 640, 360]);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_depth_rim(&mut self, depth_rim: &DepthRimSettings) {
+		self.depth_rim = read_depth_rim_settings(depth_rim);
+	}
+
+	//==============================================================================
+	/// 깊이 림 설정 반환. (원본 getDepthRim)
+	///
+	/// # 돌려줌
+	/// 다듬은 설정.
+	//==============================================================================
+	pub fn get_depth_rim(&self) -> DepthRimSettings {
+		self.depth_rim
+	}
+
+	//==============================================================================
+	/// 깊이 림을 그릴지. (원본 isDepthRimEnabled, 켰고 폭과 세기가 0 보다 크며, 품질 항목 DepthRim 을 따르는 동안은 그 단계가 거짓이 아닐 때)
+	/// - 그리기 줄은 이것으로 선의 판을 그릴지와 draw_depth_rim 을 부를지를 고른다.
+	///
+	/// # 돌려줌
+	/// 그리면 true.
+	//==============================================================================
+	pub fn is_depth_rim_enabled(&self) -> bool {
+		let depth_rim = &self.depth_rim;
+		depth_rim.is_enabled && depth_rim.width > 0.0 && depth_rim.strength > 0.0 && (!self.is_quality_following(QualityItem::DepthRim) || self.quality_depth_rim.get() != Some(false))
+	}
+
+	//==============================================================================
+	/// 선 번호 하나의 깊이 림 세기 설정. (원본 setDepthRimLineStrength, 0 ~ 1, 8 비트로 담는다, 처음은 모든 번호가 1)
+	/// - 그리기 줄은 그리기 꼴의 depth_rim_strength 를 그 그리기의 선 번호(line_id, 없으면 담은 차례)에 걸고 그린 뒤 되돌린다. 같은 번호를 나눠 쓰는 그리기는 세기도 나눠 쓴다. (나중에 담은 것)
+	/// - 그리기 줄 없이 선의 판을 그리는 게임과, 인스턴스 버퍼의 instanceLineId 칸으로 번호를 주는 그리기는 이것으로 번호에 바로 준다.
+	/// - 표는 선 번호 전부를 덮는 128 x 128 찾기 텍스처다. (화면 바깥선의 set_line_color 와 같은 꼴, 모두 1 이면 읽지 않는다)
+	///
+	/// # 인자
+	/// - `line_id`: 1 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID. (범위 밖이면 하지 않는다)
+	/// - `strength`: 세기 0 ~ 1.
+	///
+	/// # 예제
+	/// 그리기 줄 없이 바닥의 테 끄기
+	/// ```rust,no_run
+	/// use vanilla::{DepthRimSettings, Matrix4, PostProcessStack, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_without_queue(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, floor_mesh: &ToonMesh, box_mesh: &ToonMesh, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> Result<(), String> {
+	/// 	let identity = Matrix4::create_identity();
+	/// 	post_process.set_depth_rim(&DepthRimSettings { is_enabled: true, ..DepthRimSettings::default() });
+	/// 	post_process.set_depth_rim_line_strength(1, 0.0);
+	/// 	assert_eq!((post_process.get_depth_rim_line_strength(1), post_process.get_depth_rim_line_strength(2)), (0.0, 1.0));
+	/// 	post_process.begin(gl, [0.0, 0.0, 0.0]);
+	/// 	let prepass = post_process.get_ambient_occlusion_prepass(gl)?;
+	/// 	if prepass.begin_line_ids(gl, view_matrix, projection_matrix) {
+	/// 		prepass.draw_mesh(gl, floor_mesh, &identity, 1, Default::default());
+	/// 		prepass.draw_mesh(gl, box_mesh, &identity, 2, Default::default());
+	/// 		prepass.end_line_ids(gl);
+	/// 	}
+	/// 	renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
+	/// 	renderer.draw_mesh(gl, floor_mesh, &identity, ToonDrawOptions::default());
+	/// 	renderer.draw_mesh(gl, box_mesh, &identity, ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	let sun_direction = renderer.get_light_set().get_light_environment().get_sun_direction();
+	/// 	assert!(post_process.draw_depth_rim_with_prepass(gl, view_matrix, projection_matrix, Some(sun_direction)));
+	/// 	post_process.end(gl, None, [0, 0, 640, 360]);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_depth_rim_line_strength(&mut self, line_id: u32, strength: f64) {
+		if !(1..=SCREEN_OUTLINE_MAXIMUM_LINE_ID).contains(&line_id) {
+			return;
+		}
+		let table = self.depth_rim_strength_table.get_or_insert_with(|| vec![255; (LINE_STRENGTH_TABLE_WIDTH * LINE_STRENGTH_TABLE_WIDTH) as usize]);
+		let value = (strength.clamp(0.0, 1.0) * 255.0).round() as u8;
+		let previous_value = table[line_id as usize];
+		if previous_value == value {
+			return;
+		}
+		if previous_value == 255 {
+			self.depth_rim_strength_count += 1;
+		}
+		else if value == 255 {
+			self.depth_rim_strength_count -= 1;
+		}
+		table[line_id as usize] = value;
+		self.is_depth_rim_strength_dirty = true;
+	}
+
+	//==============================================================================
+	/// 선 번호 하나의 깊이 림 세기 반환. (원본 getDepthRimLineStrength)
+	///
+	/// # 인자
+	/// - `line_id`: 선 번호.
+	///
+	/// # 돌려줌
+	/// 세기 0 ~ 1. (8 비트로 담은 값, 준 적 없거나 범위 밖이면 1)
+	//==============================================================================
+	pub fn get_depth_rim_line_strength(&self, line_id: u32) -> f64 {
+		match self.depth_rim_strength_table.as_ref() {
+			Some(table) if (1..=SCREEN_OUTLINE_MAXIMUM_LINE_ID).contains(&line_id) => {
+				table[line_id as usize] as f64 / 255.0
+			}
+			_ => {
+				1.0
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 선 번호마다의 깊이 림 세기 비우기. (원본 clearDepthRimLineStrengths, 모든 번호가 1 로 돌아간다)
+	//==============================================================================
+	pub fn clear_depth_rim_line_strengths(&mut self) {
+		if self.depth_rim_strength_count == 0 {
+			return;
+		}
+		if let Some(table) = self.depth_rim_strength_table.as_mut() {
+			table.fill(255);
+		}
+		self.depth_rim_strength_count = 0;
+		self.is_depth_rim_strength_dirty = true;
+	}
+
+	//==============================================================================
+	/// 미리 그리기의 선의 판으로 깊이 림 그리기. (draw_depth_rim 에 get_ambient_occlusion_prepass 의 선의 판을 준 것과 같다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬.
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬.
+	/// - `sun_direction`: 해가 비추는 방향. (draw_depth_rim 과 같다)
+	///
+	/// # 돌려줌
+	/// 그렸으면 true.
+	//==============================================================================
+	pub fn draw_depth_rim_with_prepass(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, sun_direction: Option<[f64; 3]>) -> bool {
+		let prepass = self.ambient_occlusion_prepass.take();
+		let is_drawn = self.draw_depth_rim(gl, prepass.as_ref().and_then(|prepass| prepass.get_line_target()), view_matrix, projection_matrix, sun_direction);
+		self.ambient_occlusion_prepass = prepass;
+		is_drawn
+	}
+
+	//==============================================================================
+	/// 깊이 림 그리기. (원본 drawDepthRim, 지금 묶인 씬 판과 뷰포트에 더하기 섞기로, 꺼졌으면 아무것도 하지 않는다, set_depth_rim 머리말)
+	/// - begin 뒤 불투명한 몸을 다 그리고, 바깥선(ScreenOutline::draw_outline)과 비치는 것 앞에 부른다. 그리기 줄에 맡겼으면(DrawQueue3D::set_post_process) 줄이 부른다.
+	/// - 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 2 의 2D 텍스처 묶음은 푼다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `line_target`: ScreenOutline::get_line_target() 의 결과. (None 이면 그리지 않고 한 번 알린다)
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬.
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬. (원근이나 직교)
+	/// - `sun_direction`: 해가 비추는 방향. ([x, y, z], 설정의 light_direction 이 없을 때 쓴다, None 이면 둘 다 없을 때 빛 쪽을 가리지 않는다)
+	///
+	/// # 돌려줌
+	/// 그렸으면 true.
+	///
+	/// # 예제
+	/// 화면 바깥선의 선의 판으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Matrix4, PostProcessStack, ScreenOutline};
+	///
+	/// fn draw_rim(gl: &vanilla::GlContext, post_process: &mut PostProcessStack, outline: &mut ScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+	/// 	let is_drawn = post_process.draw_depth_rim(gl, outline.get_line_target(), view_matrix, projection_matrix, Some([-0.4, -1.0, -0.3]));
+	/// 	assert_eq!(is_drawn, post_process.is_depth_rim_enabled());
+	/// 	outline.draw_outline(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_depth_rim(&mut self, gl: &GlContext, line_target: Option<&LineTarget>, view_matrix: &Matrix4, projection_matrix: &Matrix4, sun_direction: Option<[f64; 3]>) -> bool {
+		if !self.is_depth_rim_enabled() {
+			return false;
+		}
+		let Some(line_target) = line_target else {
+			self.warn_missing_depth_rim_target();
+			return false;
+		};
+		self.is_depth_rim_drawn.set(true);
+		if !self.ensure_depth_rim_pass(gl) {
+			return false;
+		}
+		let depth_rim = self.depth_rim;
+		unsafe {
+			let mut viewport = [0i32; 4];
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
+			let previous_program = crate::graphics3d::read_program_binding(gl);
+			let previous_vertex_array = crate::graphics3d::read_vertex_array_binding(gl);
+			let previous_active_texture = crate::core::glstatecache::get_parameter_i32(gl, glow::ACTIVE_TEXTURE) as u32;
+			let previous_depth_mask = crate::core::glstatecache::get_parameter_bool(gl, glow::DEPTH_WRITEMASK);
+			let previous_depth_function = crate::core::glstatecache::get_parameter_i32(gl, glow::DEPTH_FUNC) as u32;
+			let previous_blend_function = [glow::BLEND_SRC_RGB, glow::BLEND_DST_RGB, glow::BLEND_SRC_ALPHA, glow::BLEND_DST_ALPHA].map(|name| crate::core::glstatecache::get_parameter_i32(gl, name) as u32);
+			let capability_list = [glow::DEPTH_TEST, glow::BLEND, glow::CULL_FACE].map(|capability| (capability, crate::core::glstatecache::is_enabled(gl, capability)));
+			let line_strength_texture = if self.depth_rim_strength_count > 0 { self.upload_depth_rim_strength_table(gl) } else { None };
+			let Some(pass) = self.depth_rim_pass.as_ref() else {
+				return false;
+			};
+			pass.use_program(gl);
+			for (unit, (name, texture)) in [("lineTexture", Some(line_target.line_texture)), ("depthTexture", Some(line_target.depth_texture)), ("lineStrengthTexture", line_strength_texture)].into_iter().enumerate() {
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit as u32);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, texture);
+				gl.uniform_1_i32(pass.get_uniform_location(gl, name).as_ref(), unit as i32);
+			}
+			let view_elements = view_matrix.get_elements();
+			let projection_elements = projection_matrix.get_elements();
+			let inverse_projection_matrix = Matrix4::create_inverse(projection_matrix);
+			gl.uniform_1_f32(pass.get_uniform_location(gl, "lineStrengthEnabled").as_ref(), if line_strength_texture.is_some() { 1.0 } else { 0.0 });
+			gl.uniform_matrix_4_f32_slice(pass.get_uniform_location(gl, "inverseProjectionMatrix").as_ref(), false, &inverse_projection_matrix.elements);
+			gl.uniform_matrix_3_f32_slice(pass.get_uniform_location(gl, "viewRotation").as_ref(), false, &[view_elements[0], view_elements[1], view_elements[2], view_elements[4], view_elements[5], view_elements[6], view_elements[8], view_elements[9], view_elements[10]]);
+			gl.uniform_4_f32(pass.get_uniform_location(gl, "projectionDepthRow").as_ref(), projection_elements[2], projection_elements[6], projection_elements[10], projection_elements[14]);
+			gl.uniform_4_f32(pass.get_uniform_location(gl, "projectionRow").as_ref(), projection_elements[3], projection_elements[7], projection_elements[11], projection_elements[15]);
+			// 폭은 출력 픽셀이라 해상도 배율과 선의 판의 몫을 곱해 선의 판 화소로 바꾼다. (한 화소 밑으로는 내리지 않는다)
+			let scene_width = depth_rim.width * self.resolution_scale;
+			gl.uniform_2_f64(pass.get_uniform_location(gl, "rimOffset").as_ref(), (scene_width * line_target.width as f64 / viewport[2].max(1) as f64).max(1.0), (scene_width * line_target.height as f64 / viewport[3].max(1) as f64).max(1.0));
+			gl.uniform_1_f64(pass.get_uniform_location(gl, "rimThreshold").as_ref(), depth_rim.threshold);
+			// 빛 쪽(비추는 방향의 반대)을 보기 회전으로 돌려 화면에 내린다. (빛이 시선과 나란하면 화면에서 쪽이 없어 0)
+			let light_direction = depth_rim.light_direction.or(sun_direction);
+			let mut screen_direction = [0.0f64; 2];
+			if let Some(light_direction) = light_direction {
+				let element = |index: usize| view_elements[index] as f64;
+				let view_x = -(element(0) * light_direction[0] + element(4) * light_direction[1] + element(8) * light_direction[2]);
+				let view_y = -(element(1) * light_direction[0] + element(5) * light_direction[1] + element(9) * light_direction[2]);
+				let screen_length = (view_x * view_x + view_y * view_y).sqrt();
+				if screen_length > 0.000001 {
+					screen_direction = [view_x / screen_length, view_y / screen_length];
+				}
+			}
+			gl.uniform_2_f64(pass.get_uniform_location(gl, "rimLightDirection").as_ref(), screen_direction[0], screen_direction[1]);
+			gl.uniform_4_f64(pass.get_uniform_location(gl, "rimColor").as_ref(), depth_rim.color[0] * depth_rim.strength, depth_rim.color[1] * depth_rim.strength, depth_rim.color[2] * depth_rim.strength, if light_direction.is_some() { depth_rim.light_direction_amount } else { 0.0 });
+			crate::core::glstatecache::enable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
+			crate::core::glstatecache::depth_mask(gl, false);
+			crate::core::glstatecache::disable(gl, glow::CULL_FACE);
+			crate::core::glstatecache::enable(gl, glow::BLEND);
+			// 알파를 나르면 덮은 몫을 곱해 더한다. (빈 곳과 멀티샘플 가장자리의 빈 표본에는 더하지 않는다) 알파는 늘 그대로다.
+			crate::core::glstatecache::blend_func_separate(gl, if self.is_alpha_output_enabled { glow::DST_ALPHA } else { glow::ONE }, glow::ONE, glow::ZERO, glow::ONE);
+			pass.draw(gl);
+			for unit in [2u32, 1, 0] {
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+			}
+			crate::core::glstatecache::blend_func_separate(gl, previous_blend_function[0], previous_blend_function[1], previous_blend_function[2], previous_blend_function[3]);
+			crate::core::glstatecache::depth_mask(gl, previous_depth_mask);
+			crate::core::glstatecache::depth_func(gl, previous_depth_function);
+			for (capability, is_enabled) in capability_list {
+				if is_enabled {
+					crate::core::glstatecache::enable(gl, capability);
+				}
+				else {
+					crate::core::glstatecache::disable(gl, capability);
+				}
+			}
+			crate::core::glstatecache::use_program(gl, previous_program);
+			crate::core::glstatecache::bind_vertex_array(gl, previous_vertex_array);
+			crate::core::glstatecache::active_texture(gl, previous_active_texture);
+		}
+		true
+	}
+
+	//==============================================================================
+	/// 깊이 림 패스가 있게 하기. (원본 readDepthRimPass, 처음 그릴 때 짓는다) 짓지 못하면 알리고 false.
+	//==============================================================================
+	fn ensure_depth_rim_pass(&mut self, gl: &GlContext) -> bool {
+		if self.depth_rim_pass.is_none() {
+			match FullscreenPass::new(gl, DEPTH_RIM_FRAGMENT_SHADER) {
+				Ok(pass) => {
+					self.depth_rim_pass = Some(pass);
+				}
+				Err(error) => {
+					eprintln!("[PostProcessStack] 깊이 림 셰이더를 짓지 못했다. {}", error);
+					return false;
+				}
+			}
+		}
+		true
+	}
+
+	//==============================================================================
+	/// 선 번호마다의 깊이 림 세기를 텍스처에 올리기. (원본 uploadDepthRimStrengthTable, 처음이면 짓고, 올린 것과 다를 때만 통째로 16 KB 를 올린다)
+	///
+	/// # 돌려줌
+	/// 표의 텍스처. (짓지 못했으면 None, 그때는 표를 읽지 않는다)
+	//==============================================================================
+	fn upload_depth_rim_strength_table(&mut self, gl: &GlContext) -> Option<GlTexture> {
+		let table = self.depth_rim_strength_table.as_ref()?;
+		let texture = match self.depth_rim_strength_texture {
+			Some(texture) => {
+				texture
+			}
+			None => {
+				let texture = unsafe { crate::core::glstatecache::create_texture(gl) }.ok()?;
+				self.depth_rim_strength_texture = Some(texture);
+				self.uploaded_depth_rim_strength_table = None;
+				self.is_depth_rim_strength_dirty = true;
+				texture
+			}
+		};
+		if !self.is_depth_rim_strength_dirty {
+			return Some(texture);
+		}
+		self.is_depth_rim_strength_dirty = false;
+		// 그리기 줄이 프레임마다 걸고 되돌려도 값이 같으면 올리지 않는다.
+		if self.uploaded_depth_rim_strength_table.as_ref() == Some(table) {
+			return Some(texture);
+		}
+		self.uploaded_depth_rim_strength_table = Some(table.clone());
+		unsafe {
+			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
+			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE2);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, LINE_STRENGTH_TABLE_WIDTH, LINE_STRENGTH_TABLE_WIDTH, 0, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(table)));
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
+		}
+		Some(texture)
+	}
+
+	//==============================================================================
+	/// 깊이 림을 켰는데 선의 판이 없는 것 알리기. (원본 warnMissingDepthRimTarget, 한 번)
+	//==============================================================================
+	fn warn_missing_depth_rim_target(&self) {
+		if self.is_depth_rim_target_reported.replace(true) {
+			return;
+		}
+		eprintln!("[PostProcessStack] 깊이 림을 켰지만 노멀과 깊이의 판(선의 판)이 없어 그리지 않는다. (DrawQueue3D::set_post_process 로 그리기 줄에 맡기거나, 선의 판을 그린 뒤 draw_depth_rim 을 부른다)");
+	}
+
+	//==============================================================================
+	/// 깊이 림의 판이 없는 것을 알렸는지. (시험이 본다)
+	//==============================================================================
+	#[cfg(test)]
+	pub(crate) fn is_depth_rim_target_reported(&self) -> bool {
+		self.is_depth_rim_target_reported.get()
+	}
+
+	//==============================================================================
 	/// 바깥선이 없는 장면의 미리 그리기 반환. (원본 getAmbientOcclusionPrepass, 선 굵기 0 의 화면 바깥선, 처음 부를 때 짓는다)
+	/// - 모서리 어둠과 깊이 림이 같이 읽는다.
 	///
 	/// # 인자
 	/// - `gl`: 툰 렌더러와 같은 컨텍스트.
 	///
 	/// # 돌려줌
-	/// 선의 판만 그리는 화면 바깥선. (begin_line_ids, draw_mesh, end_line_ids 로 그리고 get_line_target 을 draw_ambient_occlusion 에 준다) 짓지 못하면 Err(오류 글).
+	/// 선의 판만 그리는 화면 바깥선. (begin_line_ids, draw_mesh, end_line_ids 로 그리고 get_line_target 을 draw_ambient_occlusion 이나 draw_depth_rim 에 준다) 짓지 못하면 Err(오류 글).
 	//==============================================================================
 	pub fn get_ambient_occlusion_prepass(&mut self, gl: &GlContext) -> Result<&mut ScreenOutline, String> {
 		if self.ambient_occlusion_prepass.is_none() {
@@ -4557,6 +5119,9 @@ impl ShaderProgramPrewarmSource for PostProcessStack {
 				PREWARM_UNIT_CAPSULE_OCCLUSION => {
 					self.ensure_capsule_occlusion_pass(gl, self.ambient_occlusion.get().is_enabled);
 				}
+				PREWARM_UNIT_DEPTH_RIM => {
+					self.ensure_depth_rim_pass(gl);
+				}
 				PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS => {
 					if let Err(error) = self.get_ambient_occlusion_prepass(gl) {
 						eprintln!("[PostProcessStack] 모서리 어둠의 미리 그리기를 짓지 못했다. {}", error);
@@ -4629,6 +5194,20 @@ mod tests {
 		for (name, line) in [("AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE", AMBIENT_OCCLUSION_UPSAMPLE_OUTPUT_LINE), ("AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE", AMBIENT_OCCLUSION_CAPSULE_UPSAMPLE_OUTPUT_LINE)] {
 			assert!(source.contains(&format!("const {} = \"{}\";", name, line)), "{} 가 원본과 다름", name);
 		}
+	}
+
+	//==============================================================================
+	/// 깊이 림 셰이더는 원본 DEPTH_RIM_FRAGMENT_SHADER 와 글자까지 같다. (원본의 표 너비 자리는 128)
+	//==============================================================================
+	#[test]
+	fn depth_rim_shader_matches_original() {
+		assert!(DEPTH_RIM_FRAGMENT_SHADER.contains("ivec2(id % 128, id / 128)"));
+		assert_eq!((SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1) as i32, LINE_STRENGTH_TABLE_WIDTH * LINE_STRENGTH_TABLE_WIDTH);
+		let Some(shader) = read_original_template("DEPTH_RIM_FRAGMENT_SHADER", "`") else {
+			println!("(원본 저장소가 없어 셰이더 글자 견주기는 건너뜀)");
+			return;
+		};
+		assert_eq!(DEPTH_RIM_FRAGMENT_SHADER, shader.replace("${LINE_STRENGTH_TABLE_WIDTH}", "128"), "깊이 림 셰이더가 원본과 다름");
 	}
 
 	//==============================================================================

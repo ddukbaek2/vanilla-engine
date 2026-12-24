@@ -114,7 +114,7 @@
 //!   angel_ring_color [r, g, b] (선형 배, 기본 흰색), angel_ring_offset_u (0 ~ 0.5, 기본 0), is_angel_ring_alpha (기본 false 면 더하고 true 면 텍스처 알파로 덮는다)
 //!   천사 고리 UV 는 카메라 기울임만큼 되돌려 돌린다. (read_camera_roll, 유니티 툰 셰이더의 Camera Rolling Stabilizer, 카메라를 기울여도 고리는 머리에 붙어 있다)
 //!   morph_weights 는 모프 타깃 가중치다. (타깃 차례의 수 배열, 주지 않으면 모형의 기본 가중치, 아래 모프 타깃)
-//!   line_id, has_screen_outline, has_crease_line 은 ToonDrawQueue 가 화면 공간 바깥선에 넘기는 값이다. (렌더러는 읽지 않는다)
+//!   line_id, has_screen_outline, has_crease_line 은 ToonDrawQueue 가 화면 공간 바깥선에, depth_rim_strength 는 후처리의 깊이 림(PostProcessStack::set_depth_rim)에 넘기는 값이다. (렌더러는 읽지 않는다)
 //!   world_offset [x, y, z] 는 모형 행렬 앞에 거는 f64 월드 옮김이다. (월드 = 옮김 x 모형 행렬, 큰 좌표의 자리를 f32 행렬 밖에 든다, draw_mesh_instanced 는 인스턴스마다 ToonInstance::world_offset 도 받는다)
 //!   행렬에는 그 옮김에서 가까운 자리만 두고 큰 자리는 world_offset 에 준다. (언리얼 5 큰 월드 좌표의 타일 자리와 상대 행렬 꼴) 영구 인스턴스 버퍼는 버퍼의 자리 전체에 건다.
 //! - 카메라 상대 렌더링: set_camera_relative_rendering(true) 면 GPU 에 올리는 보기, 모형 행렬, 빛 자리, 그림자 행렬을 렌더 원점(get_render_origin)을 뺀 값으로 올린다. (유니티 HDRP 의 카메라 상대 렌더링)
@@ -3122,6 +3122,8 @@ pub struct ToonDrawOptions<'a> {
 	pub has_screen_outline: bool,
 	/// 화면 공간 꺾임 선을 낼지.
 	pub has_crease_line: bool,
+	/// 후처리 깊이 림의 세기. (0 ~ 1, 기본 1, ToonDrawQueue 가 선 번호에 건다, PostProcessStack::set_depth_rim)
+	pub depth_rim_strength: f64,
 	/// 모형 행렬 앞에 거는 f64 월드 옮김. ([x, y, z], None 이면 없음, 월드 = 옮김 x 모형 행렬, 큰 좌표의 자리를 f32 행렬 밖에 든다, 원본 worldOffset)
 	pub world_offset: Option<[f64; 3]>,
 	/// 장면 빛의 라이트맵 목록(LightEnvironment::set_lightmaps)의 자리. (None 이면 받지 않는다, 인스턴스 그리기는 물체마다 자리가 달라 받지 않고, 받는 그리기는 자동 인스턴싱으로 묶지 않는다, 유니티 lightmapIndex, 원본 lightmapIndex)
@@ -3280,6 +3282,7 @@ impl Default for ToonDrawOptions<'_> {
 			line_id: None,
 			has_screen_outline: true,
 			has_crease_line: true,
+			depth_rim_strength: 1.0,
 			world_offset: None,
 			lightmap_index: None,
 			lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],

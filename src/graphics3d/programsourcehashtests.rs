@@ -14,7 +14,7 @@
 //!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
-//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임.
+//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임, 깊이 림을 켠 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
@@ -45,7 +45,7 @@ use crate::graphics3d::toon::toonpostprocess::{ToonCapsule, ToonCapsuleOcclusion
 use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::toon::toonscreenoutline::ToonScreenOutline;
 use crate::graphics3d::toon::toonvfx::ToonVfx;
-use crate::{Matrix4, Vector3};
+use crate::{DepthRimSettings, Matrix4, Vector3};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 툰 프로그램 한 벌의 이름. (몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)
@@ -583,6 +583,19 @@ fn program_source_hash_matches_table() {
 		capsule_post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
 		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
 		capsule_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	run_step(table, "toonpostprocess/depthrim", || {
+		let mut rim_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("깊이 림 후처리");
+		rim_post_process.set_depth_rim(&DepthRimSettings { is_enabled: true, ..DepthRimSettings::default() });
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		rim_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = rim_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		rim_post_process.draw_depth_rim_with_prepass(gl, &view_matrix, &projection_matrix, None);
+		rim_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
 	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
 	assert_eq!(gl_error, 0, "GL 오류 없음");

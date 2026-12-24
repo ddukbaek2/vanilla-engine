@@ -63,7 +63,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 44;
+const QUALITY_ITEM_COUNT: usize = 45;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -215,6 +215,8 @@ pub enum QualityItem {
 	AmbientOcclusionResolutionScale,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	CapsuleAmbientOcclusion,
+	/// 툰 후처리 깊이 림을 켠 장면에 그릴지. (참, 거짓. 거짓이면 켜도 그리지 않는다. 깊이 림을 켜는 것은 게임 몫)
+	DepthRim,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision,
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일, 유니티 URP Bloom 의 Downscale)
@@ -285,6 +287,7 @@ impl QualityItem {
 		QualityItem::AmbientOcclusion,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
+		QualityItem::DepthRim,
 		QualityItem::BloomHighPrecision,
 		QualityItem::BloomResolutionScale,
 		QualityItem::BloomMaximumIterationCount,
@@ -384,6 +387,9 @@ impl QualityItem {
 			}
 			QualityItem::CapsuleAmbientOcclusion => {
 				"capsuleAmbientOcclusion"
+			}
+			QualityItem::DepthRim => {
+				"depthRim"
 			}
 			QualityItem::BloomHighPrecision => {
 				"bloomHighPrecision"
@@ -530,6 +536,9 @@ impl QualityItem {
 			}
 			"capsuleAmbientOcclusion" => {
 				Some(QualityItem::CapsuleAmbientOcclusion)
+			}
+			"depthRim" => {
+				Some(QualityItem::DepthRim)
 			}
 			"bloomHighPrecision" => {
 				Some(QualityItem::BloomHighPrecision)
@@ -783,6 +792,8 @@ pub enum QualityValue {
 	AmbientOcclusionResolutionScale(f64),
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	CapsuleAmbientOcclusion(bool),
+	/// 깊이 림을 그릴지.
+	DepthRim(bool),
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision(bool),
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1)
@@ -913,6 +924,9 @@ impl QualityValue {
 			QualityValue::CapsuleAmbientOcclusion(_) => {
 				QualityItem::CapsuleAmbientOcclusion
 			}
+			QualityValue::DepthRim(_) => {
+				QualityItem::DepthRim
+			}
 			QualityValue::BloomHighPrecision(_) => {
 				QualityItem::BloomHighPrecision
 			}
@@ -1042,6 +1056,8 @@ pub struct QualityValues {
 	pub ambient_occlusion_resolution_scale: f64,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	pub capsule_ambient_occlusion: bool,
+	/// 깊이 림을 켠 장면에 그릴지. (거짓이면 켜도 그리지 않는다)
+	pub depth_rim: bool,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	pub bloom_high_precision: bool,
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일)
@@ -1142,6 +1158,7 @@ impl QualityValues {
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
+				depth_rim: false,
 				bloom_high_precision: false,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1190,6 +1207,7 @@ impl QualityValues {
 				ambient_occlusion: false,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
+				depth_rim: true,
 				bloom_high_precision: false,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1238,6 +1256,7 @@ impl QualityValues {
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
+				depth_rim: true,
 				bloom_high_precision: true,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1286,6 +1305,7 @@ impl QualityValues {
 				ambient_occlusion: true,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
+				depth_rim: true,
 				bloom_high_precision: true,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1391,6 +1411,9 @@ impl QualityValues {
 			}
 			QualityItem::CapsuleAmbientOcclusion => {
 				QualityValue::CapsuleAmbientOcclusion(self.capsule_ambient_occlusion)
+			}
+			QualityItem::DepthRim => {
+				QualityValue::DepthRim(self.depth_rim)
 			}
 			QualityItem::BloomHighPrecision => {
 				QualityValue::BloomHighPrecision(self.bloom_high_precision)
@@ -1534,6 +1557,9 @@ impl QualityValues {
 			}
 			QualityValue::CapsuleAmbientOcclusion(value) => {
 				self.capsule_ambient_occlusion = value;
+			}
+			QualityValue::DepthRim(value) => {
+				self.depth_rim = value;
 			}
 			QualityValue::BloomHighPrecision(value) => {
 				self.bloom_high_precision = value;
@@ -2460,6 +2486,9 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::CapsuleAmbientOcclusion(value) => {
 			Some(QualityValue::CapsuleAmbientOcclusion(value))
 		}
+		QualityValue::DepthRim(value) => {
+			Some(QualityValue::DepthRim(value))
+		}
 		QualityValue::BloomHighPrecision(value) => {
 			Some(QualityValue::BloomHighPrecision(value))
 		}
@@ -2673,6 +2702,9 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::CapsuleAmbientOcclusion => {
 			Some(QualityValue::CapsuleAmbientOcclusion(json_value.as_bool()?))
 		}
+		QualityItem::DepthRim => {
+			Some(QualityValue::DepthRim(json_value.as_bool()?))
+		}
 		QualityItem::BloomHighPrecision => {
 			Some(QualityValue::BloomHighPrecision(json_value.as_bool()?))
 		}
@@ -2850,6 +2882,9 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::CapsuleAmbientOcclusion(value) => {
 			serde_json::Value::from(value)
 		}
+		QualityValue::DepthRim(value) => {
+			serde_json::Value::from(value)
+		}
 		QualityValue::BloomHighPrecision(value) => {
 			serde_json::Value::from(value)
 		}
@@ -2954,7 +2989,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 44);
+		assert_eq!(QualityItem::ALL.len(), 45);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

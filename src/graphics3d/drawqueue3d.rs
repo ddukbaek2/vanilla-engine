@@ -18,6 +18,7 @@
 //!   선의 판에는 셰이더가 DepthNormals 패스(ShaderPass::DepthNormals)를 내는 불투명한 것만 그린다. (비치는 것과 후처리 뒤 그리기는 빼고, 지금은 툰 셰이더가 그 패스를 낸다) 화면 사각형(ToonRenderer::set_screen_rect)이 있으면 그 사각형을 선의 판의 그리는 영역으로 쓴다.
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
 //! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
+//! - 깊이 림: 후처리에서 set_depth_rim 을 켜면 불투명한 몸과 하늘 뒤, 바깥선 앞에 그린다. 그리기마다의 세기는 꼴 depth_rim_strength(0 ~ 1, 기본 1)다. (선 번호에 거는 값이라 같은 line_id 를 나눠 쓰는 그리기는 세기도 나눠 쓴다)
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
 //! - 후처리 뒤 그리기: 꼴에 is_drawn_after_post_process: true 를 준 모형은 장면(그림자, 선의 판, 모서리 어둠, 몸, 바깥선, 비치는 것)에서 빠지고,
 //!   set_post_process 로 맡긴 PostProcessStack 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
@@ -241,6 +242,10 @@ pub struct DrawQueue3D<'a> {
 	after_post_process_matrices: Cell<(Matrix4, Matrix4)>,
 	/// 그 프레임의 렌더 원점. (원본 #afterPostProcessRenderOrigin, 카메라 상대가 아니면 None)
 	after_post_process_render_origin: Cell<Option<[f64; 3]>>,
+	/// 깊이 림을 그릴 프레임의 선의 판 보기 행렬과 투영 행렬. (원본 #depthRimViewMatrix, #depthRimProjectionMatrix, prepare_depth_rim 이 넣고, 그린 뒤 None)
+	depth_rim_matrices: Cell<Option<(Matrix4, Matrix4)>>,
+	/// 이번 프레임에 세기를 건 선 번호와 걸기 전 세기. (원본 #depthRimLineStrengths, 그린 뒤 되돌린다)
+	depth_rim_line_strengths: RefCell<Vec<(u32, f64)>>,
 }
 
 thread_local! {
@@ -357,6 +362,13 @@ fn is_shadow_pass_available(item: &DrawItem3D) -> bool {
 //==============================================================================
 fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
 	is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item)
+}
+
+//==============================================================================
+/// 후처리의 미리 그리기로 선의 판을 그리는지. (모서리 어둠이나 깊이 림을 켰을 때, 화면 공간 바깥선이 없는 줄이 본다, 원본 readLineSource)
+//==============================================================================
+fn is_prepass_drawn(post_process: &PostProcessStack) -> bool {
+	post_process.is_ambient_occlusion_enabled() || post_process.is_depth_rim_enabled()
 }
 
 //==============================================================================
@@ -557,7 +569,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()) }
 	}
 
 	//==============================================================================
@@ -603,7 +615,7 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 툰 후처리 맡기기. (원본 setPostProcess, 모서리 어둠을 켰으면 draw 가 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다, None 이면 맡기지 않음)
+	/// 툰 후처리 맡기기. (원본 setPostProcess, 모서리 어둠을 켰으면 draw 가 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다, 깊이 림을 켰으면 불투명한 것 뒤, 바깥선 앞에 그린다, None 이면 맡기지 않음)
 	/// - 화면 공간 바깥선이 있으면 그 선의 판을, 없으면 후처리의 미리 그리기(get_ambient_occlusion_prepass)로 노멀과 깊이만 그린다.
 	/// - 후처리 뒤 그리기(꼴의 is_drawn_after_post_process, 단계 AfterPostProcess)도 이 후처리의 end 에 맡긴다. 그때는 후처리를 end_post_process 로 마친다. (예제는 end_post_process)
 	///
@@ -757,7 +769,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 인자
 	/// - `mesh`: ToonRenderer::create_mesh 의 결과.
 	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
-	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, is_drawn_after_post_process 도 이 줄이 본다)
+	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, depth_rim_strength, is_drawn_after_post_process 도 이 줄이 본다)
 	//==============================================================================
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
@@ -926,14 +938,14 @@ impl<'a> DrawQueue3D<'a> {
 
 	//==============================================================================
 	/// 선의 판에 쓰일 모프, 디졸브 선의 판의 목록. (선의 판에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
-	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠을 켠 후처리의 미리 그리기다. (원본 readLineSource)
+	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠이나 깊이 림을 켠 후처리의 미리 그리기다. (원본 readLineSource)
 	///
 	/// # 돌려줌
 	/// (is_morphed, is_dissolved) 의 목록. (같은 것은 한 번, 없으면 빈 목록)
 	//==============================================================================
 	pub(crate) fn read_line_program_list(&self, is_dissolve_paired: bool) -> Vec<(bool, bool)> {
 		let mut line_program_list: Vec<(bool, bool)> = Vec::new();
-		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
+		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| is_prepass_drawn(post_process));
 		if !has_line_source {
 			return line_program_list;
 		}
@@ -979,7 +991,7 @@ impl<'a> DrawQueue3D<'a> {
 			return;
 		}
 		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
-			if post_process.is_ambient_occlusion_enabled() {
+			if is_prepass_drawn(post_process) {
 				if let Ok(prepass) = post_process.get_ambient_occlusion_prepass(gl) {
 					prepare(prepass);
 				}
@@ -1329,6 +1341,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub fn draw_probe_view(&self, gl: &GlContext, renderer: &mut ToonRenderer, view: &ProbeCaptureView) {
 		apply_engine_frame_time(renderer);
+		self.release_depth_rim();
 		let elements = view.view_matrix.read_elements();
 		let eye_position = view.position;
 		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * (position[0] - eye_position[0]) + elements[6] * (position[1] - eye_position[1]) + elements[10] * (position[2] - eye_position[2])));
@@ -1537,22 +1550,132 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
+	/// 선의 판을 그리는 영역으로 뷰포트 맞추기. (원본 applyLineViewport, 화면 사각형이 있으면 그 사각형, 없으면 그대로)
+	///
+	/// # 돌려줌
+	/// 부르기 전의 뷰포트. (부르는 쪽이 되돌린다)
+	//==============================================================================
+	fn apply_line_viewport(gl: &GlContext, renderer: &ToonRenderer) -> [i32; 4] {
+		let mut viewport = [0i32; 4];
+		unsafe {
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
+			if let Some(screen_rect) = renderer.get_screen_rect() {
+				let left = screen_rect.position.x.floor() as i32;
+				let bottom = (viewport[3] as f64 - screen_rect.position.y - screen_rect.size.y).floor() as i32;
+				crate::core::glstatecache::viewport(gl, viewport[0] + left, viewport[1] + bottom, (screen_rect.size.x.round() as i32).max(1), (screen_rect.size.y.round() as i32).max(1));
+			}
+		}
+		viewport
+	}
+
+	//==============================================================================
+	/// 깊이 림 그리기 준비. (원본 prepareDepthRim 과 applyDepthRimStrength, 선의 판의 보기와 투영을 적고 그리기마다의 세기를 선 번호에 건다, 꺼졌으면 적지 않는다)
+	/// - 세기는 꼴의 depth_rim_strength 다. 1 이면 걸지 않고, 건 것은 앞의 세기를 적어 그린 뒤 되돌린다.
+	/// - 인스턴스마다 번호가 있으면 그 번호마다 건다. 인스턴스 버퍼의 instanceLineId 칸은 GPU 에 있어 읽지 못한다. (PostProcessStack::set_depth_rim_line_strength 로 준다)
+	/// - LOD 교차 페이드로 혼자 나타나거나 사라지는 것은 보이는 몫을 곱한다. (선의 판은 디더를 하지 않는다) 두 단계가 서로 바뀌는 것(부호만 다른 짝이 있는 것)은 둘을 합쳐 다 덮으니 그대로다.
+	/// - 원본은 선의 판을 그리는 고리에서 걸고, 러스트는 그 고리가 후처리의 미리 그리기를 빌리고 있어 그 앞에서 따로 돈다.
+	//==============================================================================
+	fn prepare_depth_rim(&self, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		self.release_depth_rim();
+		let mut post_process_slot = self.post_process.borrow_mut();
+		let Some(post_process) = post_process_slot.as_mut().filter(|post_process| post_process.is_depth_rim_enabled()) else {
+			return;
+		};
+		self.depth_rim_matrices.set(Some((*view_matrix, *projection_matrix)));
+		let lod_fade_list: Vec<f64> = self.item_list.iter().map(|item| read_lod_fade(item.options.lod_fade)).filter(|lod_fade| *lod_fade < 1.0).collect();
+		let mut line_strengths = self.depth_rim_line_strengths.borrow_mut();
+		for (item_index, item) in self.item_list.iter().enumerate() {
+			if !is_depth_normals_drawn(item) {
+				continue;
+			}
+			let mut strength = item.options.depth_rim_strength;
+			let lod_fade = read_lod_fade(item.options.lod_fade);
+			if lod_fade < 1.0 && !lod_fade_list.contains(&-lod_fade) {
+				strength *= if lod_fade >= 0.0 { lod_fade } else { 1.0 + lod_fade };
+			}
+			if strength == 1.0 {
+				continue;
+			}
+			let line_id = item.options.line_id.unwrap_or(item_index as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
+			let mut apply_line_strength = |line_id: u32| {
+				line_strengths.push((line_id, post_process.get_depth_rim_line_strength(line_id)));
+				post_process.set_depth_rim_line_strength(line_id, strength);
+			};
+			let Some(instance_list) = item.instance_list else {
+				apply_line_strength(line_id);
+				continue;
+			};
+			let mut is_line_id_used = false;
+			for instance in instance_list.iter() {
+				if let Some(instance_line_id) = instance.line_id {
+					apply_line_strength(instance_line_id);
+				}
+				else if !is_line_id_used {
+					is_line_id_used = true;
+					apply_line_strength(line_id);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 깊이 림 그리기. (원본 drawDepthRim, 불투명한 것과 하늘 뒤, 바깥선 앞, draw_line_ids 가 준비한 프레임만, 프로브가 찍는 보기에서는 하지 않는다)
+	//==============================================================================
+	fn draw_depth_rim(&self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let Some((view_matrix, projection_matrix)) = self.depth_rim_matrices.get() else {
+			return;
+		};
+		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
+		let sun_direction = Some(renderer.get_light_set().get_light_environment().get_sun_direction());
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			match self.screen_outline.borrow().as_ref() {
+				Some(screen_outline) => {
+					post_process.draw_depth_rim(gl, screen_outline.get_line_target(), &view_matrix, &projection_matrix, sun_direction);
+				}
+				None => {
+					post_process.draw_depth_rim_with_prepass(gl, &view_matrix, &projection_matrix, sun_direction);
+				}
+			}
+		}
+		unsafe {
+			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
+		}
+		self.release_depth_rim();
+		renderer.apply_frame_state(gl);
+	}
+
+	//==============================================================================
+	/// 깊이 림 준비 풀기. (원본 releaseDepthRim, 선 번호에 건 세기를 되돌리고 적어 둔 행렬을 비운다)
+	//==============================================================================
+	fn release_depth_rim(&self) {
+		let mut line_strengths = self.depth_rim_line_strengths.borrow_mut();
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			for (line_id, strength) in line_strengths.iter().rev() {
+				post_process.set_depth_rim_line_strength(*line_id, *strength);
+			}
+		}
+		line_strengths.clear();
+		self.depth_rim_matrices.set(None);
+	}
+
+	//==============================================================================
 	/// 화면 공간 바깥선의 선의 판 그리기. (재질의 DepthNormals 패스, 맡긴 것이 없으면 아무것도 하지 않음, 그 패스를 내는 불투명한 것만, 화면 사각형이 있으면 그 사각형을 그리는 영역으로)
 	//==============================================================================
 	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
-		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠을 켰으면 후처리의 미리 그리기, 둘 다 아니면 그리지 않는다)
+		self.prepare_depth_rim(view_matrix, projection_matrix);
+		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠이나 깊이 림을 켰으면 후처리의 미리 그리기, 둘 다 아니면 그리지 않는다)
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
 			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix, render_origin);
 			return;
 		}
 		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
-			if post_process.is_ambient_occlusion_enabled() {
+			if is_prepass_drawn(post_process) {
 				match post_process.get_ambient_occlusion_prepass(gl) {
 					Ok(prepass) => {
 						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix, render_origin);
 					}
 					Err(error) => {
-						eprintln!("[DrawQueue3D] 모서리 어둠의 미리 그리기를 짓지 못했다. {}", error);
+						eprintln!("[DrawQueue3D] 선의 판의 미리 그리기를 짓지 못했다. {}", error);
 					}
 				}
 			}
@@ -1563,15 +1686,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 선의 판 주인에 DepthNormals 패스를 내는 불투명한 것 그리기. (draw_line_ids 가 부른다)
 	//==============================================================================
 	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
-		let mut viewport = [0i32; 4];
-		unsafe {
-			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
-			if let Some(screen_rect) = renderer.get_screen_rect() {
-				let left = screen_rect.position.x.floor() as i32;
-				let bottom = (viewport[3] as f64 - screen_rect.position.y - screen_rect.size.y).floor() as i32;
-				crate::core::glstatecache::viewport(gl, viewport[0] + left, viewport[1] + bottom, (screen_rect.size.x.round() as i32).max(1), (screen_rect.size.y.round() as i32).max(1));
-			}
-		}
+		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
 		if screen_outline.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, render_origin) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
@@ -1788,6 +1903,8 @@ impl<'a> DrawQueue3D<'a> {
 		self.run_passes(gl, renderer, DrawStage3D::AfterOpaque);
 		// 배경 하늘. (빈 화소만 칠한다, 화면 공간 바깥선이 하늘 위에 그어지게 그 앞에)
 		renderer.draw_sky(gl);
+		// 깊이 림. (바깥선과 비치는 것이 위에 덮이게 그 앞에)
+		self.draw_depth_rim(gl, renderer);
 
 		// 2. 불투명한 것의 재질 추가 패스(툰 바깥선 껍데기)와 화면 공간 바깥선. (재질 추가 패스는 패스마다 몸과 같은 묶음)
 		for pass in MATERIAL_EXTRA_PASS_LIST {
