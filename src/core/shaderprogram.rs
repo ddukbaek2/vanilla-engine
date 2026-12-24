@@ -4,7 +4,7 @@
 //!   (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
 //! - 유니폼 / 어트리뷰트 위치는 처음 물을 때 읽어 담아 둔다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, GlContextIdentity};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -66,6 +66,8 @@ pub struct ShaderProgram {
 	pending_shader_list: RefCell<Option<(crate::core::graphic::GlShader, crate::core::graphic::GlShader)>>,
 	/// 맡긴 짓기가 끝났다고 한 번 확인했는지. (끝남은 되돌지 않으니 다시 묻지 않는다, 원본 isBuildCompleted)
 	is_build_completed: std::cell::Cell<bool>,
+	/// 지은 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	context_identity: Option<GlContextIdentity>,
 }
 
 // 시험이 지은 프로그램 수를 셀 때. (그리기 프레임이 프로그램을 짓는지 보는 시험)
@@ -159,6 +161,7 @@ impl ShaderProgram {
 				attribute_location_table: RefCell::new(HashMap::new()),
 				pending_shader_list: RefCell::new(None),
 				is_build_completed: std::cell::Cell::new(false),
+				context_identity: gl.read_identity(),
 			})
 		}
 	}
@@ -253,8 +256,16 @@ impl ShaderProgram {
 				attribute_location_table: RefCell::new(HashMap::new()),
 				pending_shader_list: RefCell::new(Some((vertex_shader, fragment_shader))),
 				is_build_completed: std::cell::Cell::new(false),
+				context_identity: gl.read_identity(),
 			})
 		}
+	}
+
+	//==============================================================================
+	/// 지은 컨텍스트를 가르는 값. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	//==============================================================================
+	pub(crate) fn get_context_identity(&self) -> Option<GlContextIdentity> {
+		self.context_identity
 	}
 
 	//==============================================================================

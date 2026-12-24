@@ -48,12 +48,15 @@ pub(crate) type ScreenReadResolver = Rc<dyn Fn(&glow::Context, i32, i32, i32, i3
 thread_local! {
 	/// 컨텍스트마다 하나인 상태 캐시. (원본 stateCacheTable, 컨텍스트가 사라지면 다음에 걸 때 치운다)
 	static STATE_CACHE_LIST: RefCell<Vec<(Weak<glow::Context>, Rc<GlStateCache>)>> = const { RefCell::new(Vec::new()) };
+	/// 다음에 거는 상태 캐시의 번호. (1 부터)
+	static NEXT_STATE_CACHE_SERIAL: Cell<u64> = const { Cell::new(1) };
 }
 
 //==============================================================================
 /// GL 상태 캐시. (원본 WebGLStateCache, 칸마다 None 이면 모른다)
 //==============================================================================
 pub(crate) struct GlStateCache {
+	serial: u64, // 건 차례의 번호. (컨텍스트마다 다르다, GlContext::read_identity 가 읽는다)
 	draw_framebuffer: Cell<Option<Option<GlFramebuffer>>>,
 	read_framebuffer: Cell<Option<Option<GlFramebuffer>>>,
 	viewport: Cell<Option<[i32; 4]>>,
@@ -97,6 +100,7 @@ impl GlStateCache {
 	//==============================================================================
 	fn new() -> GlStateCache {
 		GlStateCache {
+			serial: NEXT_STATE_CACHE_SERIAL.with(|next_state_cache_serial| next_state_cache_serial.replace(next_state_cache_serial.get() + 1)),
 			draw_framebuffer: Cell::new(None),
 			read_framebuffer: Cell::new(None),
 			viewport: Cell::new(None),
@@ -260,6 +264,13 @@ pub(crate) fn find(gl: &impl GlowContextSource) -> Option<Rc<GlStateCache>> {
 	STATE_CACHE_LIST.with(|state_cache_list| {
 		state_cache_list.borrow().iter().find(|(context, _)| std::ptr::eq(context.as_ptr(), gl) && context.strong_count() > 0).map(|(_, state_cache)| state_cache.clone())
 	})
+}
+
+//==============================================================================
+/// 컨텍스트에 건 상태 캐시의 번호. (걸지 않았으면 None)
+//==============================================================================
+pub(crate) fn read_serial(gl: &glow::Context) -> Option<u64> {
+	with_state_cache(gl, |state_cache| state_cache.map(|state_cache| state_cache.serial))
 }
 
 //==============================================================================

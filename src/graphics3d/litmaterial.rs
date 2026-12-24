@@ -41,7 +41,7 @@ use crate::graphics3d::shader::Shader;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -364,8 +364,8 @@ pub struct MaterialDescription {
 pub struct LitMaterial {
 	/// 재질 상태. (원본은 MaterialBase 를 상속한다)
 	material_base: MaterialBase,
-	/// 참조 셰이더 프로그램. (값으로 지은 머티리얼은 None)
-	shader_program: Option<Rc<ShaderProgram>>,
+	/// 참조 셰이더 프로그램. (값으로 지었거나 렌더러 없이 지었으면 비어 있다)
+	shader_program: OnceCell<Rc<ShaderProgram>>,
 	base_color_factor: Cell<[f64; 3]>,
 	metallic_factor: Cell<f64>,
 	roughness_factor: Cell<f64>,
@@ -514,9 +514,16 @@ impl LitMaterial {
 	/// 팩터가 흰색, 메탈릭 1, 러프니스 1 이고 기본 슬롯 텍스처가 모두 None 인 머티리얼. (서브서피스 팩터 1, 알파 컷아웃 꺼짐)
 	//==============================================================================
 	pub fn new(shader_program: Rc<ShaderProgram>) -> LitMaterial {
+		LitMaterial::create_with_reference(Some(shader_program))
+	}
+
+	//==============================================================================
+	/// 생성. (new 와 같고 참조 셰이더 프로그램이 없어도 된다)
+	//==============================================================================
+	fn create_with_reference(shader_program: Option<Rc<ShaderProgram>>) -> LitMaterial {
 		let material_base = MaterialBase::new(ToonMaterialChunks::default());
 		material_base.initialize_defaults(CullMode::Off, true);
-		LitMaterial::create(material_base, Some(shader_program))
+		LitMaterial::create(material_base, shader_program)
 	}
 
 	//==============================================================================
@@ -570,7 +577,7 @@ impl LitMaterial {
 	fn create(material_base: MaterialBase, shader_program: Option<Rc<ShaderProgram>>) -> LitMaterial {
 		LitMaterial {
 			material_base,
-			shader_program,
+			shader_program: shader_program.map(OnceCell::from).unwrap_or_default(),
 			base_color_factor: Cell::new([1.0, 1.0, 1.0]),
 			metallic_factor: Cell::new(1.0),
 			roughness_factor: Cell::new(1.0),
@@ -647,7 +654,45 @@ impl LitMaterial {
 	/// 이미지를 못 풀거나 텍스처를 못 만들면 Err(오류 글).
 	//==============================================================================
 	pub fn create_from_description(gl: &GlContext, shader_program: Rc<ShaderProgram>, description: &MaterialDescription) -> Result<LitMaterial, String> {
-		let mut material = LitMaterial::new(shader_program);
+		LitMaterial::create_from_description_with_reference(gl, Some(shader_program), description)
+	}
+
+	//==============================================================================
+	/// 중립 머티리얼 서술로부터 렌더러 없이 생성. (원본 createFromDescription 에 셰이더 프로그램 자리로 null 을 준 것)
+	/// - create_from_description 과 값, 텍스처가 같고 참조 셰이더 프로그램만 없다. 메시 꼴 그리기와 SkinnedModelRenderer 는 참조 셰이더를 읽지 않아 그대로 그린다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트. (Graphic::get_gl 로 꺼낸다)
+	/// - `description`: 팩터와 이미지를 담은 서술. (빈 이미지 슬롯은 1x1 대체색 텍스처)
+	///
+	/// # 돌려줌
+	/// 기본 슬롯 8 개에 모두 텍스처를 지은 머티리얼. (apply 와 get_shader_program 은 패닉한다, apply_with_program 을 쓴다)
+	/// 이미지를 못 풀거나 텍스처를 못 만들면 Err(오류 글).
+	///
+	/// # 예제
+	/// 서술로 재질을 지어 공통 길로 그릴 모형에 입히기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{LitMaterial, SkinnedModel};
+	///
+	/// fn paint_model(gl: &vanilla::GlContext, skinned_model: &mut SkinnedModel) -> Result<(), String> {
+	/// 	let mut description = LitMaterial::create_default_description();
+	/// 	description.base_color_factor = [1.0, 0.8, 0.6];
+	/// 	description.roughness_factor = 0.7;
+	/// 	let material = LitMaterial::create_from_description_without_renderer(gl, &description)?;
+	/// 	skinned_model.set_material(0, Rc::new(material))
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_from_description_without_renderer(gl: &GlContext, description: &MaterialDescription) -> Result<LitMaterial, String> {
+		LitMaterial::create_from_description_with_reference(gl, None, description)
+	}
+
+	//==============================================================================
+	/// 중립 머티리얼 서술로부터 생성 본문. (참조 셰이더 프로그램은 없어도 된다)
+	//==============================================================================
+	pub(crate) fn create_from_description_with_reference(gl: &GlContext, shader_program: Option<Rc<ShaderProgram>>, description: &MaterialDescription) -> Result<LitMaterial, String> {
+		let mut material = LitMaterial::create_with_reference(shader_program);
 		material.base_color_factor.set(description.base_color_factor);
 		material.metallic_factor.set(description.metallic_factor);
 		material.roughness_factor.set(description.roughness_factor);
@@ -1107,10 +1152,17 @@ impl LitMaterial {
 	/// 참조 셰이더 프로그램. (렌더러와 나눠 든 것)
 	///
 	/// # Panics
-	/// new_with_options 로 지은 머티리얼이면 패닉한다. (참조 셰이더가 없다, 원본은 null)
+	/// new_with_options 나 create_from_description_without_renderer 로 지은 머티리얼, 렌더러 없이 읽은 모델(SkinnedModel::get_shader_program 이 None)의 머티리얼이면 패닉한다. (참조 셰이더가 없다, 원본은 null)
 	//==============================================================================
 	pub fn get_shader_program(&self) -> &Rc<ShaderProgram> {
-		self.shader_program.as_ref().expect("LitMaterial: 값으로 지은 머티리얼에는 참조 셰이더 프로그램이 없다 (apply_with_program 이나 메시 꼴 그리기로 쓴다)")
+		self.shader_program.get().expect("LitMaterial: 값으로 지었거나 렌더러 없이 지은 머티리얼에는 참조 셰이더 프로그램이 없다 (apply_with_program 이나 메시 꼴 그리기로 쓴다)")
+	}
+
+	//==============================================================================
+	/// 참조 셰이더 프로그램 붙이기. (없을 때만, 렌더러 없이 읽은 자산을 렌더러가 찾아 쓸 때 SkinnedModelAsset 이 부른다, 원본 adoptShaderProgram)
+	//==============================================================================
+	pub(crate) fn adopt_shader_program(&self, shader_program: &Rc<ShaderProgram>) {
+		let _ = self.shader_program.set(shader_program.clone());
 	}
 
 	//==============================================================================
@@ -1379,7 +1431,7 @@ impl LitMaterial {
 	/// 같은 셰이더와 텍스처를 쓰고 값은 따로 바꿀 수 있는 사본. (텍스처 바이트 수는 0)
 	//==============================================================================
 	pub fn create_instance(&self) -> LitMaterial {
-		let mut material = LitMaterial::create(self.material_base.create_copy(), self.shader_program.clone());
+		let mut material = LitMaterial::create(self.material_base.create_copy(), self.shader_program.get().cloned());
 		material.base_color_factor.set(self.base_color_factor.get());
 		material.metallic_factor.set(self.metallic_factor.get());
 		material.roughness_factor.set(self.roughness_factor.get());

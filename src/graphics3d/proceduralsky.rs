@@ -153,9 +153,11 @@ impl ProceduralSky {
 
 	//==============================================================================
 	/// 해가 비추는 방향 설정. (빛이 나아가는 쪽, 부르면 장면 빛의 해를 따르지 않는다)
+	/// - 이름이 같은 SkinnedModelRenderer::set_sun_direction(x, y, z)은 반대로 면에서 해 쪽을 받는다.
+	///   바꾸는 법: sky.set_sun_direction([-x, -y, -z]) 와 skinned_model_renderer.set_sun_direction(x, y, z) 가 같은 해다.
 	///
 	/// # 인자
-	/// - `sun_direction`: 방향. (길이는 1 로 맞춘다)
+	/// - `sun_direction`: 방향. (길이는 1 로 맞춘다, Vector3 면 `into()` 로 넘긴다)
 	//==============================================================================
 	pub fn set_sun_direction(&mut self, sun_direction: [f64; 3]) {
 		self.is_sun_following = false;

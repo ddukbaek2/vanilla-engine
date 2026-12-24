@@ -9,6 +9,9 @@
 //!   (원본과 같은 수, get_asset 으로 Rc 를 더 쥐어도 자원 수명은 인스턴스 수를 따른다)
 //! - 캐시는 셰이더 프로그램과 자산 키(normalize_key 로 정규화한 주소나 자산 이름)로 찾는다. 받기 손잡이의 create_model,
 //!   load_from_url_async 같은 받기가 이것을 쓴다. 캐시는 스레드마다 하나다. (GL 컨텍스트가 스레드에 묶여서다)
+//! - 렌더러 없이 읽은 자산(create_model_without_renderer 같은 것)은 셰이더 프로그램이 없다. 올린 버퍼와 텍스처는 렌더러를 주고 읽은 것과 같으므로 두 길은 자산을 나눠 쓴다.
+//!   렌더러 없이 찾으면(find_without_renderer) 어느 렌더러로 올렸든 같은 컨텍스트에서 키가 같은 자산을 준다.
+//!   렌더러를 주고 찾았는데(find) 렌더러 없이 읽은 자산만 있으면 그 자산이 그 렌더러의 셰이더 프로그램을 받아 그 렌더러의 것이 된다. (다시 올리지 않는다)
 //!
 //! # 예제
 //! 키 정규화와 빈 캐시
@@ -24,13 +27,13 @@
 //==============================================================================
 // 포함 모듈 목록.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, GlContextIdentity};
 use crate::core::graphic::{GlBuffer, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::litmaterial::LitMaterial;
 use crate::graphics3d::skinnedmodel::{AnimationClip, Drawable, Skin, SkinnedModelNode};
 use crate::graphics3d::skinnedmodelmesh::JointBounds;
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -38,15 +41,28 @@ use std::rc::Rc;
 // 전역 변수 목록.
 //==============================================================================
 thread_local! {
-	/// 자산 캐시. ((자산 키, 셰이더 프로그램 주소) → 자산, 버텍스 어레이의 어트리뷰트 자리가 셰이더마다 달라 셰이더별로 따로 든다)
-	static ASSET_CACHE_TABLE: RefCell<HashMap<(String, usize), Rc<SkinnedModelAsset>>> = RefCell::new(HashMap::new());
+	/// 자산 캐시. ((자산 키, 캐시 자리) → 자산)
+	static ASSET_CACHE_TABLE: RefCell<HashMap<(String, AssetCacheOwner), Rc<SkinnedModelAsset>>> = RefCell::new(HashMap::new());
+	/// 캐시에 넣은 차례를 주는 셈. (같은 키의 자산이 여럿일 때 먼저 넣은 것을 고른다)
+	static NEXT_REGISTER_SERIAL: Cell<u64> = const { Cell::new(1) };
+}
+
+//==============================================================================
+/// 자산의 캐시 자리. (셰이더 프로그램마다 하나, 렌더러 없이 읽은 자산은 컨텍스트마다 하나)
+//==============================================================================
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AssetCacheOwner {
+	/// 셰이더 프로그램의 주소.
+	ShaderProgram(usize),
+	/// 올린 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	Context(Option<GlContextIdentity>),
 }
 
 //==============================================================================
 /// 셰이더 프로그램의 캐시 자리. (자산이 Rc 를 쥐고 있어 자산이 캐시에 있는 동안 주소가 바뀌지 않는다)
 //==============================================================================
-fn shader_program_address(shader_program: &Rc<ShaderProgram>) -> usize {
-	Rc::as_ptr(shader_program) as *const () as usize
+fn read_shader_program_owner(shader_program: &Rc<ShaderProgram>) -> AssetCacheOwner {
+	AssetCacheOwner::ShaderProgram(Rc::as_ptr(shader_program) as *const () as usize)
 }
 
 //==============================================================================
@@ -103,7 +119,12 @@ pub struct SkinnedModelAssetContent {
 /// ```
 //==============================================================================
 pub struct SkinnedModelAsset {
-	shader_program: Rc<ShaderProgram>,
+	/// 머티리얼이 참조하는 셰이더 프로그램. (렌더러 없이 읽었으면 비어 있다가, 렌더러가 찾아 쓰면 그 렌더러의 것)
+	shader_program: OnceCell<Rc<ShaderProgram>>,
+	/// 올린 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	context_identity: Option<GlContextIdentity>,
+	/// 캐시에 넣은 차례.
+	register_serial: Cell<u64>,
 	key: RefCell<Option<String>>,
 	reference_count: Cell<usize>,
 	is_destroyed: Cell<bool>,
@@ -134,8 +155,25 @@ impl SkinnedModelAsset {
 	/// 참조 수 1, 캐시 밖의 자산.
 	//==============================================================================
 	pub fn new(shader_program: Rc<ShaderProgram>, content: SkinnedModelAssetContent) -> SkinnedModelAsset {
+		let context_identity = shader_program.get_context_identity();
+		SkinnedModelAsset::create(OnceCell::from(shader_program), context_identity, content)
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 생성. (셰이더 프로그램 없음, 참조 수 1, 원본 생성자의 shaderProgram 이 null)
+	//==============================================================================
+	pub(crate) fn create_without_shader_program(gl: &GlContext, content: SkinnedModelAssetContent) -> SkinnedModelAsset {
+		SkinnedModelAsset::create(OnceCell::new(), gl.read_identity(), content)
+	}
+
+	//==============================================================================
+	/// 생성 본문.
+	//==============================================================================
+	fn create(shader_program: OnceCell<Rc<ShaderProgram>>, context_identity: Option<GlContextIdentity>, content: SkinnedModelAssetContent) -> SkinnedModelAsset {
 		SkinnedModelAsset {
 			shader_program,
+			context_identity,
+			register_serial: Cell::new(0),
 			key: RefCell::new(None),
 			reference_count: Cell::new(1),
 			is_destroyed: Cell::new(false),
@@ -210,6 +248,7 @@ impl SkinnedModelAsset {
 
 	//==============================================================================
 	/// 캐시에서 찾기. (셰이더 프로그램과 키가 같고 살아 있는 자산)
+	/// - 없고 같은 컨텍스트에 렌더러 없이 읽은 자산이 있으면 그 자산과 머티리얼 원형에 이 셰이더 프로그램을 붙여 준다. (다시 올리지 않는다)
 	///
 	/// # 인자
 	/// - `asset_key`: 자산 키. (normalize_key 로 정규화한다)
@@ -219,8 +258,76 @@ impl SkinnedModelAsset {
 	/// 찾은 자산. (없으면 None)
 	//==============================================================================
 	pub fn find(asset_key: &str, shader_program: &Rc<ShaderProgram>) -> Option<Rc<SkinnedModelAsset>> {
-		let cache_key = (SkinnedModelAsset::normalize_key(asset_key), shader_program_address(shader_program));
-		ASSET_CACHE_TABLE.with(|asset_cache_table| asset_cache_table.borrow().get(&cache_key).cloned())
+		let normalized_key = SkinnedModelAsset::normalize_key(asset_key);
+		let cache_key = (normalized_key.clone(), read_shader_program_owner(shader_program));
+		let cached_asset = ASSET_CACHE_TABLE.with(|asset_cache_table| asset_cache_table.borrow().get(&cache_key).cloned());
+		cached_asset.or_else(|| SkinnedModelAsset::adopt_plain_asset(&normalized_key, shader_program))
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 캐시에서 찾기. (어느 렌더러로 올렸든 같은 컨텍스트에서 키가 같은 살아 있는 자산, 원본 find 에 셰이더 프로그램을 주지 않은 것)
+	/// - 렌더러 없이 읽은 것이 먼저이고, 그 다음은 먼저 넣은 것이다. 컨텍스트를 잃기 전에 올린 것은 빼고 찾는다.
+	///
+	/// # 인자
+	/// - `gl`: 그릴 GL 컨텍스트. (graphic.get_gl())
+	/// - `asset_key`: 자산 키. (normalize_key 로 정규화한다)
+	///
+	/// # 돌려줌
+	/// 찾은 자산. (없으면 None)
+	///
+	/// # 예제
+	/// 번들에서 꺼낸 바이트로 지은 모델을 렌더러 없이 이름으로 나눠 쓰기
+	/// ```rust,no_run
+	/// use vanilla::{SkinnedModel, SkinnedModelAsset};
+	///
+	/// fn load_named_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	if let Some(found_asset) = SkinnedModelAsset::find_without_renderer(gl, "fox") {
+	/// 		return SkinnedModel::create_from_asset(&found_asset);
+	/// 	}
+	/// 	let skinned_model = SkinnedModel::load_from_bytes_without_renderer(gl, bytes)?;
+	/// 	SkinnedModelAsset::register("fox", skinned_model.get_asset().ok_or("no asset")?)?;
+	/// 	Ok(skinned_model)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn find_without_renderer(gl: &GlContext, asset_key: &str) -> Option<Rc<SkinnedModelAsset>> {
+		let context_identity = gl.read_identity()?;
+		let normalized_key = SkinnedModelAsset::normalize_key(asset_key);
+		ASSET_CACHE_TABLE.with(|asset_cache_table| {
+			let asset_cache_table = asset_cache_table.borrow();
+			let matched_assets = asset_cache_table.iter().filter(|((key, _), asset)| *key == normalized_key && asset.context_identity == Some(context_identity)).map(|(_, asset)| asset);
+			matched_assets.min_by_key(|asset| (asset.shader_program.get().is_some(), asset.register_serial.get())).cloned()
+		})
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 읽은 자산에 셰이더 프로그램 붙이기. (같은 컨텍스트에 있으면 머티리얼 원형까지 그 프로그램을 참조하게 하고 그 프로그램의 자산으로 옮긴다, 원본 #adoptPlainAsset)
+	//==============================================================================
+	fn adopt_plain_asset(normalized_key: &str, shader_program: &Rc<ShaderProgram>) -> Option<Rc<SkinnedModelAsset>> {
+		let context_identity = shader_program.get_context_identity()?;
+		let cache_key = (String::from(normalized_key), AssetCacheOwner::Context(Some(context_identity)));
+		let asset = ASSET_CACHE_TABLE.with(|asset_cache_table| asset_cache_table.borrow().get(&cache_key).cloned())?;
+		asset.remove_from_cache();
+		let _ = asset.shader_program.set(shader_program.clone());
+		for material in asset.material_list.borrow().iter() {
+			material.adopt_shader_program(shader_program);
+		}
+		SkinnedModelAsset::register(normalized_key, &asset).ok()?;
+		Some(asset)
+	}
+
+	//==============================================================================
+	/// 캐시의 자리. (셰이더 프로그램, 렌더러 없이 읽었으면 올린 컨텍스트)
+	//==============================================================================
+	fn read_cache_owner(&self) -> AssetCacheOwner {
+		match self.shader_program.get() {
+			Some(shader_program) => {
+				read_shader_program_owner(shader_program)
+			}
+			None => {
+				AssetCacheOwner::Context(self.context_identity)
+			}
+		}
 	}
 
 	//==============================================================================
@@ -253,7 +360,7 @@ impl SkinnedModelAsset {
 			return Err(String::from("SkinnedModelAsset: destroyed asset cannot be registered."));
 		}
 		let normalized_key = SkinnedModelAsset::normalize_key(asset_key);
-		let cache_key = (normalized_key.clone(), shader_program_address(&asset.shader_program));
+		let cache_key = (normalized_key.clone(), asset.read_cache_owner());
 		let previous_key = asset.key.borrow().clone();
 		if previous_key.as_deref().is_some_and(|previous_key| previous_key != normalized_key) {
 			asset.remove_from_cache();
@@ -265,6 +372,7 @@ impl SkinnedModelAsset {
 			}
 		}
 		*asset.key.borrow_mut() = Some(normalized_key);
+		asset.register_serial.set(NEXT_REGISTER_SERIAL.with(|next_register_serial| next_register_serial.replace(next_register_serial.get() + 1)));
 		Ok(())
 	}
 
@@ -341,7 +449,7 @@ impl SkinnedModelAsset {
 	fn remove_from_cache(&self) {
 		let key = self.key.borrow_mut().take();
 		if let Some(key) = key {
-			let cache_key = (key, shader_program_address(&self.shader_program));
+			let cache_key = (key, self.read_cache_owner());
 			// 캐시가 든 Rc 는 빌림이 끝난 뒤 놓는다. (마지막 Rc 면 이 자산이 지워져 빌림이 겹치지 않게)
 			let removed_asset = ASSET_CACHE_TABLE.with(|asset_cache_table| {
 				let mut asset_cache_table = asset_cache_table.borrow_mut();
@@ -461,10 +569,20 @@ impl SkinnedModelAsset {
 	/// 셰이더 프로그램 반환.
 	///
 	/// # 돌려줌
-	/// 버텍스 어레이와 머티리얼이 쓰는 셰이더 프로그램.
+	/// 머티리얼이 참조하는 셰이더 프로그램.
+	///
+	/// # Panics
+	/// 렌더러 없이 읽었고 아직 렌더러가 찾아 쓰지 않은 자산이면 패닉한다. (셰이더 프로그램이 없다, 원본은 null)
 	//==============================================================================
 	pub fn get_shader_program(&self) -> &Rc<ShaderProgram> {
-		&self.shader_program
+		self.shader_program.get().expect("SkinnedModelAsset: 렌더러 없이 읽은 자산에는 셰이더 프로그램이 없다")
+	}
+
+	//==============================================================================
+	/// 셰이더 프로그램 찾기. (렌더러 없이 읽었으면 None)
+	//==============================================================================
+	pub(crate) fn find_shader_program(&self) -> Option<&Rc<ShaderProgram>> {
+		self.shader_program.get()
 	}
 
 	//==============================================================================

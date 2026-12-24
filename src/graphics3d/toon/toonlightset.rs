@@ -222,14 +222,14 @@ impl ToonLightSet {
 	/// 해가 비추는 방향 설정. (빛이 나아가는 쪽, 면에서 해 쪽 방향이면 부호를 뒤집어 준다)
 	///
 	/// # 인자
-	/// - `sun_direction`: [x, y, z]
+	/// - `sun_direction`: [x, y, z] (SkinnedModelRenderer::set_sun_direction(x, y, z)은 반대로 면에서 해 쪽이라 부호를 뒤집는다)
 	//==============================================================================
 	pub fn set_sun_direction(&mut self, sun_direction: [f64; 3]) {
 		self.light_environment.set_sun_direction(sun_direction);
 	}
 
 	//==============================================================================
-	/// 해가 비추는 방향 반환. (ShadowMap::update_light_matrix 에 그대로 넘긴다)
+	/// 해가 비추는 방향 반환. (ShadowMap::update_light_matrix 에 `into()` 로 넘긴다)
 	///
 	/// # 돌려줌
 	/// [x, y, z]

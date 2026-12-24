@@ -12,6 +12,9 @@
 //!     바이트를 부탁하고 받기 손잡이(SkinnedModelLoadHandle)를 돌려준다. 다 받으면 손잡이의 create_model(gl, 렌더러)이 모델을 짓는다. (await 없는 꼴)
 //!     원본 await SkinnedModel.loadFromUrl(gl, url, renderer) 자리는 엔진 작업 안에서 load_from_url_async(엔진, 경로, 렌더러).await 다. (fbx 는 load_from_fbx_url_async)
 //!     다 받으면 작업을 폴링하는 엔진의 GL 로 모델을 짓는다. (렌더러는 부를 때 셰이더 프로그램만 나눠 들어 빌리지 않는다)
+//!   - 원본은 읽기 함수의 렌더러 인자를 비우면 렌더러 없이 읽는다. 러스트 판은 이름 끝에 _without_renderer 를 붙인 함수다.
+//!     (load_from_bytes_without_renderer, load_from_fbx_bytes_without_renderer, load_from_url_async_without_renderer, load_from_fbx_url_async_without_renderer, 받기 손잡이의 create_model_without_renderer)
+//!     공통 길(ToonRenderer::draw_skinned_model, DrawQueue3D::add_skinned_model)로 그리는 화면은 이것으로 읽는다. 뒤에 SkinnedModelRenderer 나 HumanSkinRenderer 로 그려도 화면은 렌더러를 주고 읽은 것과 같다.
 //!     add_animations_from_fbx_url 은 받기를 부탁하고 await 할 수 있는 AnimationLoadHandle 을 돌려준다. 원본처럼 await 가 끝날 때는 클립이 이미 더해져 있다.
 //!     (클립 목록을 손잡이와 나눠 들어, 다 받으면 await 하는 퓨처나 다음 update, play_animation 가운데 먼저 닿는 쪽이 더한다. 원본처럼 받은 차례로 더한다)
 //!   - GL 을 쓰는 함수는 gl 을 받는다. update(delta_time) 는 GL 을 쓰지 않는다. 원본 update 6단계(바뀐 모프 타깃 업로드)는
@@ -1400,19 +1403,32 @@ fn register_loaded_model(asset_key: &str, model_result: Result<SkinnedModel, Str
 }
 
 //==============================================================================
+/// 나눠 쓸 자산 찾기. (셰이더 프로그램의 것, 렌더러 없이 읽으면 컨텍스트의 것)
+//==============================================================================
+fn find_cached_asset(gl: &crate::GlContext, asset_key: &str, shader_program: Option<&Rc<ShaderProgram>>) -> Option<Rc<SkinnedModelAsset>> {
+	match shader_program {
+		Some(shader_program) => {
+			SkinnedModelAsset::find(asset_key, shader_program)
+		}
+		None => {
+			SkinnedModelAsset::find_without_renderer(gl, asset_key)
+		}
+	}
+}
+
+//==============================================================================
 /// 모델 받기 손잡이. (SkinnedModel::load_from_url, load_from_fbx_url 이 돌려준다. 원본 loadFromUrl, loadFromFbxUrl 의 Promise 자리)
 /// - 씬은 get_load_handle 을 SceneBase::track_load_handle 로 맡겨 다 받을 때까지 initialize 를 미룰 수 있다.
-/// - 모델은 GL 이 있는 자리에서 create_model(gl, 렌더러)로 짓는다.
+/// - 모델은 GL 이 있는 자리에서 create_model(gl, 렌더러)나 create_model_without_renderer(gl)로 짓는다.
 ///
 /// # 예제
-/// 씬이 받기를 맡기고 GL 이 있는 draw 에서 렌더러와 모델을 짓는다
+/// 씬이 받기를 맡기고 GL 이 있는 draw 에서 모델을 짓는다
 /// ```rust,no_run
-/// use vanilla::{Engine, Graphic, Scene, SceneBase, SkinnedModel, SkinnedModelLoadHandle, SkinnedModelRenderer};
+/// use vanilla::{Engine, Graphic, Scene, SceneBase, SkinnedModel, SkinnedModelLoadHandle};
 ///
 /// struct CharacterScene {
 /// 	scene_base: SceneBase,
 /// 	model_load_handle: Option<SkinnedModelLoadHandle>,
-/// 	skinned_model_renderer: Option<SkinnedModelRenderer>,
 /// 	skinned_model: Option<SkinnedModel>,
 /// }
 ///
@@ -1440,17 +1456,7 @@ fn register_loaded_model(asset_key: &str, model_result: Result<SkinnedModel, Str
 ///
 /// 	fn draw(&mut self, graphic: &mut Graphic) {
 /// 		let gl = graphic.get_gl();
-/// 		if self.skinned_model_renderer.is_none() {
-/// 			self.skinned_model_renderer = SkinnedModelRenderer::new(gl, None, None).ok();
-/// 		}
-/// 		let model_result = match (&self.skinned_model_renderer, &self.model_load_handle) {
-/// 			(Some(skinned_model_renderer), Some(model_load_handle)) => {
-/// 				model_load_handle.create_model(gl, skinned_model_renderer)
-/// 			}
-/// 			_ => {
-/// 				None
-/// 			}
-/// 		};
+/// 		let model_result = self.model_load_handle.as_ref().and_then(|model_load_handle| model_load_handle.create_model_without_renderer(gl));
 /// 		if let Some(model_result) = model_result {
 /// 			self.model_load_handle = None;
 /// 			match model_result {
@@ -1507,18 +1513,48 @@ impl SkinnedModelLoadHandle {
 	/// 받는 중이면 None. 끝났으면 지은 모델, 받기에 실패하면 Err("SkinnedModel load failed: 경로", FBX 는 "FbxLoader load failed: 경로"), 해석이나 업로드에 실패하면 그 Err.
 	//==============================================================================
 	pub fn create_model(&self, gl: &crate::GlContext, skinned_model_renderer: &SkinnedModelRenderer) -> Option<Result<SkinnedModel, String>> {
-		self.create_model_with_shader_program(gl, skinned_model_renderer.get_shader_program())
+		self.create_model_with_shader_program(gl, Some(skinned_model_renderer.get_shader_program()))
 	}
 
 	//==============================================================================
-	/// 받은 바이트로 모델 짓기 본문. (create_model 과 같고 렌더러 대신 셰이더 프로그램을 받는다)
+	/// 받은 바이트로 렌더러 없이 모델 짓기. (create_model 과 같고 렌더러를 받지 않는다, 원본 loadFromUrl 의 렌더러를 비운 것)
+	/// - 어느 길로 그려도 화면은 렌더러를 주고 지은 것과 같다. 렌더러를 주고 지은 자산과도 나눠 쓴다. (SkinnedModelAsset::find_without_renderer)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트. (graphic.get_gl())
+	///
+	/// # 돌려줌
+	/// 받는 중이면 None. 끝났으면 지은 모델, 받기나 해석이나 업로드에 실패하면 create_model 과 같은 Err.
+	///
+	/// # 예제
+	/// 다 받으면 지어 툰 렌더러로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Matrix4, SkinnedModel, SkinnedModelLoadHandle, ToonDrawOptions, ToonRenderer};
+	///
+	/// fn draw_when_loaded(gl: &GlContext, renderer: &mut ToonRenderer, load_handle: &SkinnedModelLoadHandle, skinned_model: &mut Option<SkinnedModel>) -> Result<(), String> {
+	/// 	if skinned_model.is_none() {
+	/// 		*skinned_model = load_handle.create_model_without_renderer(gl).transpose()?;
+	/// 	}
+	/// 	if let Some(skinned_model) = skinned_model {
+	/// 		renderer.draw_skinned_model(gl, skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
-	fn create_model_with_shader_program(&self, gl: &crate::GlContext, shader_program: Rc<ShaderProgram>) -> Option<Result<SkinnedModel, String>> {
+	pub fn create_model_without_renderer(&self, gl: &crate::GlContext) -> Option<Result<SkinnedModel, String>> {
+		self.create_model_with_shader_program(gl, None)
+	}
+
+	//==============================================================================
+	/// 받은 바이트로 모델 짓기 본문. (create_model 과 같고 렌더러 대신 셰이더 프로그램을 받는다, 렌더러 없이 지으면 None)
+	//==============================================================================
+	fn create_model_with_shader_program(&self, gl: &crate::GlContext, shader_program: Option<Rc<ShaderProgram>>) -> Option<Result<SkinnedModel, String>> {
 		if !self.load_handle.is_finished() {
 			return None;
 		}
 		let asset_key = SkinnedModelAsset::normalize_key(self.load_handle.get_asset_path());
-		if let Some(cached_asset) = SkinnedModelAsset::find(&asset_key, &shader_program) {
+		if let Some(cached_asset) = find_cached_asset(gl, &asset_key, shader_program.as_ref()) {
 			return Some(SkinnedModel::create_from_asset(&cached_asset));
 		}
 		let bytes = match self.load_handle.get_bytes() {
@@ -1551,12 +1587,20 @@ impl SkinnedModelLoadHandle {
 	//==============================================================================
 	/// 다 받으면 모델을 짓는 퓨처. (load_from_url_async, load_from_fbx_url_async 가 돌려준다. GL 은 작업을 폴링하는 엔진의 것을 쓴다)
 	//==============================================================================
-	fn create_model_when_loaded(self, shader_program: Rc<ShaderProgram>) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+	fn create_model_when_loaded(self, shader_program: Option<Rc<ShaderProgram>>) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
 		async move {
 			let asset_key = SkinnedModelAsset::normalize_key(self.load_handle.get_asset_path());
 			let bytes_result = (&self.load_handle).await;
 			// 함께 받던 다른 쪽이 먼저 지었으면 나눠 쓴다.
-			if let Some(cached_asset) = SkinnedModelAsset::find(&asset_key, &shader_program) {
+			let cached_asset = match &shader_program {
+				Some(shader_program) => {
+					SkinnedModelAsset::find(&asset_key, shader_program)
+				}
+				None => {
+					task::with_polling_graphic(|graphic| SkinnedModelAsset::find_without_renderer(graphic.get_tracked_gl(), &asset_key)).flatten()
+				}
+			};
+			if let Some(cached_asset) = cached_asset {
 				return SkinnedModel::create_from_asset(&cached_asset);
 			}
 			let bytes = match bytes_result {
@@ -1616,10 +1660,12 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 셰이더 없이 생성. (해석과 포즈 계산만 하는 모델, upload_meshes_and_materials 는 오류)
+	/// 셰이더 없이 생성. (원본 createWithoutShaderProgram)
+	/// - GL 없이 해석(interpret_content, interpret_fbx_content)과 포즈 계산(update)을 한다.
+	/// - gl 을 받는 parse_binary, parse_fbx_content, upload_meshes_and_materials 로 렌더러 없이 올린다. 읽은 서술을 고쳐 올릴 때 쓴다.
 	///
 	/// # 돌려줌
-	/// 셰이더 없는 빈 모델. (interpret_content, interpret_fbx_content, update 는 되고 upload_meshes_and_materials 는 Err)
+	/// 셰이더 없는 빈 모델.
 	//==============================================================================
 	pub fn create_without_shader_program() -> SkinnedModel {
 		SkinnedModel {
@@ -1673,7 +1719,38 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_bytes(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: &SkinnedModelRenderer) -> Result<SkinnedModel, String> {
-		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, skinned_model_renderer.get_shader_program())
+		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, Some(skinned_model_renderer.get_shader_program()))
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 바이트로부터 로드. (GLB, load_from_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromBytes 의 렌더러를 비운 것)
+	/// - 공통 길(ToonRenderer::draw_skinned_model, DrawQueue3D::add_skinned_model)로 그리는 모형은 이것으로 읽는다. 뒤에 SkinnedModelRenderer 로 그려도 화면은 렌더러를 주고 읽은 것과 같다.
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 렌더러 없이 읽어 그리기 줄에 넣기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, GlContext, Matrix4, SkinnedModel, ToonDrawOptions, ToonRenderer};
+	///
+	/// fn draw_fox(gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D, glb_bytes: &[u8]) -> Result<(), String> {
+	/// 	let mut skinned_model = SkinnedModel::load_from_bytes_without_renderer(gl, glb_bytes)?;
+	/// 	skinned_model.play_animation("Walk", 0.0);
+	/// 	skinned_model.update(0.4);
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.add_skinned_model(&skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+	/// 	queue.draw(gl, renderer, camera);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_bytes_without_renderer(gl: &crate::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
+		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, None)
 	}
 
 	//==============================================================================
@@ -1701,14 +1778,50 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_fbx_bytes(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: &SkinnedModelRenderer) -> Result<SkinnedModel, String> {
-		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, skinned_model_renderer.get_shader_program())
+		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, Some(skinned_model_renderer.get_shader_program()))
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 바이트로부터 로드. (바이너리 FBX, load_from_fbx_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromFbxBytes 의 렌더러를 비운 것)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: 바이너리 FBX 파일 바이트 전체.
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. (스킨이 붙은 메시만 드로어블이 된다) 파싱, 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 캐릭터 FBX 를 렌더러 없이 읽고 애니메이션 FBX 를 붙이기
+	/// ```rust,no_run
+	/// use vanilla::SkinnedModel;
+	///
+	/// fn create_character(gl: &vanilla::GlContext, character_bytes: &[u8], walk_bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	let mut skinned_model = SkinnedModel::load_from_fbx_bytes_without_renderer(gl, character_bytes)?;
+	/// 	skinned_model.add_animations_from_fbx_bytes(walk_bytes, "Walk", true)?;
+	/// 	skinned_model.play_animation("Walk", 0.0);
+	/// 	Ok(skinned_model)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_fbx_bytes_without_renderer(gl: &crate::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
+		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, None)
+	}
+
+	//==============================================================================
+	/// 생성. (new 와 같고 렌더러 없이 읽으면 셰이더 프로그램이 None)
+	//==============================================================================
+	fn create_with_shader_program(shader_program: Option<Rc<ShaderProgram>>) -> SkinnedModel {
+		let mut skinned_model = SkinnedModel::create_without_shader_program();
+		skinned_model.shader_program = shader_program;
+		skinned_model
 	}
 
 	//==============================================================================
 	/// 바이트로부터 로드. (GLB, 렌더러 대신 그 셰이더 프로그램을 받는다)
 	//==============================================================================
-	fn load_from_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Rc<ShaderProgram>) -> Result<SkinnedModel, String> {
-		let mut skinned_model = SkinnedModel::new(shader_program);
+	fn load_from_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Option<Rc<ShaderProgram>>) -> Result<SkinnedModel, String> {
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
 		skinned_model.parse_binary(gl, bytes)?;
 		Ok(skinned_model)
 	}
@@ -1716,9 +1829,9 @@ impl SkinnedModel {
 	//==============================================================================
 	/// 바이트로부터 로드. (바이너리 FBX, 렌더러 대신 그 셰이더 프로그램을 받는다)
 	//==============================================================================
-	fn load_from_fbx_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Rc<ShaderProgram>) -> Result<SkinnedModel, String> {
+	fn load_from_fbx_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Option<Rc<ShaderProgram>>) -> Result<SkinnedModel, String> {
 		let scene_data = FbxLoader::new().parse(bytes)?;
-		let mut skinned_model = SkinnedModel::new(shader_program);
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
 		skinned_model.parse_fbx_content(gl, &scene_data)?;
 		Ok(skinned_model)
 	}
@@ -1792,15 +1905,58 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_url_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		SkinnedModel::load_cached_async(engine, url, skinned_model_renderer, SkinnedModelFileFormat::Glb)
+		SkinnedModel::load_cached_async(engine, url, Some(skinned_model_renderer.get_shader_program()), SkinnedModelFileFormat::Glb)
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (GLB, load_from_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromUrl(gl, url))
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: GLB 애셋 경로.
+	///
+	/// # 돌려줌
+	/// 엔진 작업 안에서 await 하는 퓨처. 실패는 load_from_url_async 와 같은 Err.
+	///
+	/// # 예제
+	/// 엔진 작업에서 렌더러 없이 모델을 받아 나눠 든 자리에 넣기
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, SkinnedModel};
+	///
+	/// fn start_model_load(engine: &Engine, model_slot: Rc<RefCell<Option<SkinnedModel>>>) {
+	/// 	let model_future = SkinnedModel::load_from_url_async_without_renderer(engine, "fox.glb");
+	/// 	engine.spawn_task(move |_engine_context| async move {
+	/// 		match model_future.await {
+	/// 			Ok(skinned_model) => {
+	/// 				*model_slot.borrow_mut() = Some(skinned_model);
+	/// 			}
+	/// 			Err(error_message) => {
+	/// 				eprintln!("{}", error_message);
+	/// 			}
+	/// 		}
+	/// 	});
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_url_async_without_renderer(engine: &Engine, url: &str) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		SkinnedModel::load_cached_async(engine, url, None, SkinnedModelFileFormat::Glb)
 	}
 
 	//==============================================================================
 	/// 자산 캐시를 거쳐 받기. (캐시에 있으면 받지 않고 인스턴스, 받는 중이면 그 받기를 나눠 들고, 없으면 받아 지어 캐시에 넣는다)
+	/// - 렌더러 없이 받을 때 그래픽을 빌릴 수 없으면(붙이기 전이거나 내어 준 동안) 여기서 찾지 않고 다 받은 뒤에 찾는다. (바이트는 읽어도 다시 올리지는 않는다)
 	//==============================================================================
-	fn load_cached_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer, file_format: SkinnedModelFileFormat) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		let shader_program = skinned_model_renderer.get_shader_program();
-		let cached_asset = SkinnedModelAsset::find(url, &shader_program);
+	fn load_cached_async(engine: &Engine, url: &str, shader_program: Option<Rc<ShaderProgram>>, file_format: SkinnedModelFileFormat) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		let cached_asset = match &shader_program {
+			Some(shader_program) => {
+				SkinnedModelAsset::find(url, shader_program)
+			}
+			None => {
+				engine.read_available_graphic(|graphic| SkinnedModelAsset::find_without_renderer(graphic.get_tracked_gl(), url)).flatten()
+			}
+		};
 		let load_handle = match cached_asset {
 			Some(_) => {
 				None
@@ -1839,7 +1995,21 @@ impl SkinnedModel {
 	/// 엔진 작업 안에서 await 하는 퓨처. 받기에 실패하면 Err("FbxLoader load failed: 경로"), 그래픽이 붙은 엔진의 작업 밖에서 폴링하면 Err, 파싱, 해석, 업로드에 실패하면 그 Err.
 	//==============================================================================
 	pub fn load_from_fbx_url_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		SkinnedModel::load_cached_async(engine, url, skinned_model_renderer, SkinnedModelFileFormat::Fbx)
+		SkinnedModel::load_cached_async(engine, url, Some(skinned_model_renderer.get_shader_program()), SkinnedModelFileFormat::Fbx)
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (바이너리 FBX, load_from_fbx_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromFbxUrl(gl, url))
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: 바이너리 FBX 애셋 경로.
+	///
+	/// # 돌려줌
+	/// 엔진 작업 안에서 await 하는 퓨처. 실패는 load_from_fbx_url_async 와 같은 Err.
+	//==============================================================================
+	pub fn load_from_fbx_url_async_without_renderer(engine: &Engine, url: &str) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		SkinnedModel::load_cached_async(engine, url, None, SkinnedModelFileFormat::Fbx)
 	}
 
 	//==============================================================================
@@ -2645,28 +2815,21 @@ impl SkinnedModel {
 	/// - `material_description_list`: 머티리얼 서술 목록. (material_index 가 가리키는 자리)
 	///
 	/// # 돌려줌
-	/// 다 되면 Ok. 셰이더 없이 만든 모델이거나, 머티리얼이나 GL 객체를 지을 수 없으면 Err.
+	/// 다 되면 Ok. 머티리얼이나 GL 객체를 지을 수 없으면 Err.
 	//==============================================================================
 	pub fn upload_meshes_and_materials(&mut self, gl: &crate::GlContext, mesh_description_list: Vec<MeshDescription>, material_description_list: Vec<MaterialDescription>) -> Result<(), String> {
-		let shader_program = match &self.shader_program {
-			Some(shader_program) => {
-				shader_program.clone()
-			}
-			None => {
-				return Err(String::from("SkinnedModel: no shader program to upload with."));
-			}
-		};
+		let shader_program = self.shader_program.clone();
 		self.destroy(gl);
 		let mut material_list = Vec::with_capacity(material_description_list.len());
 		for material_description in material_description_list.iter() {
-			let material = LitMaterial::create_from_description(gl, shader_program.clone(), material_description)?;
+			let material = LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), material_description)?;
 			// 모형 파일의 바탕색과 빛남 그림은 sRGB 다. 값 그대로 올린 것(is_color_data 를 켜지 않은 것)은 공통 길의 셰이더가 푼다. (전용 길은 값 그대로 읽는다)
 			let is_encoded = |image_description: &Option<ImageDescription>| image_description.as_ref().is_some_and(|image_description| !image_description.is_color_data);
 			material.mark_encoded_color_textures(is_encoded(&material_description.base_color_image), is_encoded(&material_description.emissive_image));
 			material_list.push(Rc::new(material));
 		}
 		let default_description = MaterialDescription { is_double_sided: self.is_default_material_double_sided, ..LitMaterial::create_default_description() };
-		let default_material = Rc::new(LitMaterial::create_from_description(gl, shader_program.clone(), &default_description)?);
+		let default_material = Rc::new(LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), &default_description)?);
 
 		// 공통 길의 셰이더가 읽지만 스킨 모형의 꼭짓점에 없는 어트리뷰트의 값. (드로어블이 모두 같이 쓰는 작은 버퍼 하나)
 		let constant_attribute_buffer = create_constant_attribute_buffer(gl)?;
@@ -2808,7 +2971,7 @@ impl SkinnedModel {
 		// 자산으로 묶고 첫 인스턴스로 붙는다.
 		let mut asset_material_list = material_list;
 		asset_material_list.push(default_material);
-		let skinned_model_asset = Rc::new(SkinnedModelAsset::new(shader_program, SkinnedModelAssetContent {
+		let asset_content = SkinnedModelAssetContent {
 			drawable_list: template_drawable_list,
 			material_list: asset_material_list,
 			node_list: self.node_list.clone(),
@@ -2816,7 +2979,15 @@ impl SkinnedModel {
 			skin_list: self.skin_list.iter().map(create_instance_skin).collect(),
 			animation_list: self.animation_list.clone(),
 			buffer_byte_count,
-		}));
+		};
+		let skinned_model_asset = Rc::new(match shader_program {
+			Some(shader_program) => {
+				SkinnedModelAsset::new(shader_program, asset_content)
+			}
+			None => {
+				SkinnedModelAsset::create_without_shader_program(gl, asset_content)
+			}
+		});
 		skinned_model_asset.set_drawable_mesh_content(constant_attribute_buffer, bind_bounds_list);
 		self.attach_asset(skinned_model_asset);
 		Ok(())
@@ -2874,7 +3045,7 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn create_from_asset(skinned_model_asset: &Rc<SkinnedModelAsset>) -> Result<SkinnedModel, String> {
 		skinned_model_asset.retain()?;
-		let mut skinned_model = SkinnedModel::new(skinned_model_asset.get_shader_program().clone());
+		let mut skinned_model = SkinnedModel::create_with_shader_program(skinned_model_asset.find_shader_program().cloned());
 		skinned_model.attach_asset(skinned_model_asset.clone());
 		Ok(skinned_model)
 	}
@@ -3897,10 +4068,10 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 셰이더 프로그램 반환. (셰이더 없이 만든 모델이면 None)
+	/// 셰이더 프로그램 반환. (렌더러 없이 읽었거나 셰이더 없이 만든 모델이면 None)
 	///
 	/// # 돌려줌
-	/// 업로드에 쓰는 셰이더 프로그램. 셰이더 없이 만든 모델이면 None.
+	/// 머티리얼이 참조하는 셰이더 프로그램. 렌더러 없이 읽었거나 셰이더 없이 만든 모델이면 None. (렌더러가 먼저 올린 자산을 나눠 쓰면 그 렌더러의 것)
 	//==============================================================================
 	pub fn get_shader_program(&self) -> Option<&Rc<ShaderProgram>> {
 		self.shader_program.as_ref()
@@ -4836,7 +5007,7 @@ mod tests {
 		use crate::core::imagetexturecache::fake_gl;
 		let gl = fake_gl::create_context();
 		let shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
-		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &create_interpolation_glb(), shader_program).expect("model");
+		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &create_interpolation_glb(), Some(shader_program)).expect("model");
 		for (animation_index, interpolation) in [(1, "STEP"), (2, "CUBICSPLINE")] {
 			for time in SAMPLE_TIME_LIST {
 				skinned_model.sample_animation(animation_index, time, 1.0);
@@ -5293,6 +5464,88 @@ mod tests {
 		assert_eq!(create_fbx_clip_name("Jump", "Take", 0, 1), "Jump");
 	}
 	//==============================================================================
+	/// 렌더러 없이 읽은 자산과 렌더러의 자산 나눠 쓰기. (원본 tests/graphics3d/skinnedmodelasset.test.mjs 의 8, 9, 10 과 같은 검사)
+	/// - 올린 것은 렌더러를 주고 읽은 것과 같고, 렌더러가 찾아 쓰면 그 렌더러의 자산이 된다. 컨텍스트를 잃으면 앞에 올린 자산을 나눠 쓰지 않는다.
+	//==============================================================================
+	#[test]
+	fn plain_assets_are_shared_with_renderers_until_the_context_is_lost() {
+		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
+		let context = fake_gl::create_context();
+		let other_context = fake_gl::create_context();
+		let _state_cache = crate::core::glstatecache::attach(&context);
+		let _other_state_cache = crate::core::glstatecache::attach(&other_context);
+		let gl = crate::GlContext::from_context(&context);
+		let other_gl = crate::GlContext::from_context(&other_context);
+		let create_program = || Rc::new(ShaderProgram::new(gl, "", "").expect("shader program"));
+		let (first_program, second_program) = (create_program(), create_program());
+		SkinnedModelAsset::clear_cache();
+		let glb_bytes = build_test_glb();
+		let create_handle = |path: &str| SkinnedModelLoadHandle {
+			load_handle: AssetLoadHandle::create_loaded(path, glb_bytes.clone()),
+			file_format: SkinnedModelFileFormat::Glb,
+		};
+		let read_live_counts = || (fake_gl::get_live_count(FakeGlObject::VertexArray), fake_gl::get_live_count(FakeGlObject::Buffer), fake_gl::get_live_count(FakeGlObject::Texture));
+		let is_same_asset = |first: &SkinnedModel, second: &SkinnedModel| Rc::ptr_eq(first.get_asset().expect("asset"), second.get_asset().expect("asset"));
+
+		// 렌더러를 주고 읽은 것과 같은 것을 올린다.
+		let mut given_model = SkinnedModel::load_from_bytes_with_shader_program(gl, &glb_bytes, Some(first_program.clone())).expect("given model");
+		let (given_counts, given_byte_count) = (read_live_counts(), given_model.get_asset().expect("asset").get_gpu_byte_count());
+		given_model.destroy(gl);
+		let mut plain_model = SkinnedModel::load_from_bytes_without_renderer(gl, &glb_bytes).expect("plain model");
+		assert_eq!((read_live_counts(), plain_model.get_asset().expect("asset").get_gpu_byte_count()), (given_counts, given_byte_count));
+		assert!(plain_model.get_shader_program().is_none() && plain_model.get_asset().expect("asset").find_shader_program().is_none());
+
+		// 이름으로 찾기. (렌더러로 찾으면 그 렌더러의 자산이 되고, 다른 렌더러의 자산은 전처럼 따로다)
+		let plain_asset = plain_model.get_asset().expect("asset").clone();
+		SkinnedModelAsset::register("Plain", &plain_asset).expect("register");
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "./Plain").is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		assert!(SkinnedModelAsset::find_without_renderer(other_gl, "Plain").is_none(), "다른 컨텍스트");
+		assert!(SkinnedModelAsset::find("Plain", &first_program).is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		assert!(Rc::ptr_eq(plain_asset.get_shader_program(), &first_program));
+		assert!(plain_asset.get_material_list().iter().all(|material| Rc::ptr_eq(material.get_shader_program(), &first_program)));
+		assert_eq!((plain_asset.get_key().as_deref(), SkinnedModelAsset::get_cached_count()), (Some("Plain"), 1));
+		assert!(SkinnedModelAsset::find("Plain", &second_program).is_none());
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "Plain").is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		plain_model.destroy(gl);
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 받기 손잡이. (렌더러 없이, 렌더러로, 다시 렌더러 없이 지어도 올리기 한 번, 다른 렌더러는 따로 올리고 렌더러 없이는 먼저 넣은 것)
+		let mut first_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("first model");
+		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(gl, Some(first_program.clone())).expect("finished").expect("second model");
+		let mut third_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("third model");
+		assert!(is_same_asset(&first_model, &second_model) && is_same_asset(&first_model, &third_model));
+		assert_eq!(read_live_counts(), given_counts);
+		assert!(second_model.get_shader_program().is_some_and(|shader_program| Rc::ptr_eq(shader_program, &first_program)));
+		let mut fourth_model = create_handle("models/triangle.glb").create_model_with_shader_program(gl, Some(second_program.clone())).expect("finished").expect("fourth model");
+		assert!(!is_same_asset(&first_model, &fourth_model));
+		let mut fifth_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("fifth model");
+		assert!(is_same_asset(&first_model, &fifth_model));
+		for model in [&mut first_model, &mut second_model, &mut third_model, &mut fourth_model, &mut fifth_model] {
+			model.destroy(gl);
+		}
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 컨텍스트를 잃으면 앞에 올린 자산을 나눠 쓰지 않는다.
+		let mut before_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("before model");
+		crate::GlContext::set_context_lost(true);
+		crate::GlContext::set_context_lost(false);
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "models/triangle.glb").is_none());
+		assert!(SkinnedModelAsset::find("models/triangle.glb", &create_program()).is_none());
+		let mut after_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("after model");
+		assert!(!is_same_asset(&before_model, &after_model));
+		before_model.destroy(gl);
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "models/triangle.glb").is_some_and(|asset| Rc::ptr_eq(&asset, after_model.get_asset().expect("asset"))));
+		after_model.destroy(gl);
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 셰이더 없이 지은 모델에 서술을 올린다.
+		let mut own_model = SkinnedModel::create_without_shader_program();
+		own_model.parse_binary(gl, &glb_bytes).expect("upload");
+		assert_eq!(read_live_counts(), given_counts);
+		own_model.destroy(gl);
+	}
+
+	//==============================================================================
 	/// 자산 캐시. (원본 tests/graphics3d/skinnedmodelasset.test.mjs 와 같은 값, 가짜 GL 로 GL 객체 수를 센다)
 	/// - 같은 자산 두 번 읽기에 올리기 한 번, 인스턴스 포즈 따로, 머티리얼 갈라짐, 모프 타깃 갈라짐, 해제 차례, 캐시 비우기, 이름으로 넣고 찾기.
 	//==============================================================================
@@ -5345,9 +5598,9 @@ mod tests {
 		let live_count = |object: FakeGlObject| fake_gl::get_live_count(object);
 
 		// 1. 같은 자산을 다르게 적어 세 번 지으면 올리기 한 번.
-		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("first model");
-		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("second model");
-		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("third model");
+		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("first model");
+		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("second model");
+		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("third model");
 		let asset = first_model.get_asset().expect("asset").clone();
 		assert!(Rc::ptr_eq(&asset, second_model.get_asset().expect("asset")) && Rc::ptr_eq(&asset, third_model.get_asset().expect("asset")));
 		assert_eq!(asset.get_key().as_deref(), Some("models/triangle.glb"));
@@ -5408,12 +5661,12 @@ mod tests {
 		assert!(SkinnedModel::create_from_asset(&asset).is_err());
 
 		// 5. 다 지운 뒤 다시 지으면 새 자산. 캐시를 비우면 다음 받기는 새 자산, 쓰던 인스턴스는 그대로.
-		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("reloaded model");
+		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("reloaded model");
 		assert!(!Rc::ptr_eq(reloaded_model.get_asset().expect("asset"), &asset));
 		SkinnedModelAsset::clear_cache();
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 0);
 		assert_eq!(reloaded_model.get_asset().expect("asset").get_key(), None);
-		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("fresh model");
+		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("fresh model");
 		assert!(!Rc::ptr_eq(fresh_model.get_asset().expect("asset"), reloaded_model.get_asset().expect("asset")));
 		assert!(!reloaded_model.get_asset().expect("asset").is_destroyed());
 		reloaded_model.destroy(crate::GlContext::from_context(&gl));
@@ -5421,15 +5674,19 @@ mod tests {
 		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (0, 0, 0));
 
 		// 6. 이름으로 넣고 찾기. (바이트로 지은 모델)
-		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &glb_bytes, shader_program.clone()).expect("bytes model");
+		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &glb_bytes, Some(shader_program.clone())).expect("bytes model");
 		assert_eq!(bytes_model.get_asset().expect("asset").get_key(), None);
 		SkinnedModelAsset::register("Triangle", bytes_model.get_asset().expect("asset")).expect("register");
 		let found_asset = SkinnedModelAsset::find("./Triangle", &shader_program).expect("found asset");
 		assert!(Rc::ptr_eq(&found_asset, bytes_model.get_asset().expect("asset")));
 		let other_shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
 		assert!(SkinnedModelAsset::find("Triangle", &other_shader_program).is_none());
+		// 다른 이름으로 다시 넣으면 새 이름으로만 찾는다.
+		SkinnedModelAsset::register("Renamed", bytes_model.get_asset().expect("asset")).expect("register");
+		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_some() && SkinnedModelAsset::find("Triangle", &shader_program).is_none());
+		assert_eq!(SkinnedModelAsset::get_cached_count(), 1);
 		bytes_model.destroy(crate::GlContext::from_context(&gl));
-		assert!(SkinnedModelAsset::find("Triangle", &shader_program).is_none());
+		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_none());
 
 		// 7. 키 정규화.
 		assert_eq!(SkinnedModelAsset::normalize_key("./a/b/../c.glb"), "a/c.glb");

@@ -285,6 +285,11 @@ harness = false
 name = "lightmapbake"
 harness = false
 
+# 렌더러 없이 읽은 스킨 모형과 벡터와 배열 바꾸기의 찍기 시험. (원본 tests/graphics3d/skinnedmodelwithoutrendererchrome.test.mjs 와 같은 장면, 같은 검사)
+[[test]]
+name = "skinnedmodelwithoutrenderer"
+harness = false
+
 # 스킨 모형 꼭짓점 꼴 찍기 시험. (원본 tests/graphics3d/skinnedvertexlayoutchrome.test.mjs 와 같은 장면, 같은 검사)
 [[test]]
 name = "skinnedvertexlayout"

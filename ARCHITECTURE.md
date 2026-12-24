@@ -189,6 +189,7 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 
 | | 공통 길 | 전용 길 |
 |---|---|---|
+| 읽기 | `SkinnedModel::load_from_bytes_without_renderer(gl, bytes)` 처럼 렌더러 없이 (`load_from_fbx_bytes_without_renderer`, `load_from_url_async_without_renderer`, `load_from_fbx_url_async_without_renderer`, 받기 손잡이의 `create_model_without_renderer`, 원본은 렌더러 인자를 비운다) | 렌더러를 주어도 되고(`load_from_bytes`) 없어도 된다. 주면 그 셰이더 프로그램이 머티리얼의 참조 셰이더가 된다 |
 | 부르는 것 | `DrawQueue3D::add_skinned_model`(줄에 담기), `ToonRenderer::draw_skinned_model`(바로 그리기) | `SkinnedModelRenderer::draw`, `draw_depth`, `HumanSkinRenderer` |
 | 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
 | 빛과 화면 | 장면의 다른 모형과 같은 LightEnvironment, 그림자, 선의 판, 모서리 어둠, 후처리, 색 공간, 스텐실, 카메라 상대 | 렌더러가 따로 쥔 장면 빛, 그림자, 안개. 선형 값을 그대로 낸다 |

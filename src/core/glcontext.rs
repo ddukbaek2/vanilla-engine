@@ -21,6 +21,17 @@ mod generated;
 thread_local! {
 	/// WebGL 컨텍스트를 잃은 동안 참. (웹 플랫폼이 webglcontextlost 에서 세우고 되살려 자원을 다시 지은 뒤 내린다. 데스크탑은 늘 거짓)
 	static IS_CONTEXT_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	/// WebGL 컨텍스트를 잃은 수. (데스크탑은 늘 0)
+	static CONTEXT_LOSS_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+//==============================================================================
+/// GPU 자원을 나눠 쓸 수 있는 컨텍스트를 가르는 값. (같으면 같은 컨텍스트이고 그 사이에 잃지 않았다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct GlContextIdentity {
+	state_cache_serial: u64,
+	loss_count: u32,
 }
 
 //==============================================================================
@@ -87,8 +98,17 @@ impl GlContext {
 	pub(crate) fn set_context_lost(is_context_lost: bool) {
 		IS_CONTEXT_LOST.with(|cell| cell.set(is_context_lost));
 		if is_context_lost {
+			CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.set(context_loss_count.get() + 1));
 			gpumemorytracker::forget_all();
 		}
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 가르는 값 읽기. (상태 캐시를 건 컨텍스트마다 다르고, 컨텍스트를 잃으면 바뀐다, 상태 캐시를 걸지 않았으면 None)
+	//==============================================================================
+	pub(crate) fn read_identity(&self) -> Option<GlContextIdentity> {
+		let state_cache_serial = glstatecache::read_serial(&self.context)?;
+		Some(GlContextIdentity { state_cache_serial, loss_count: CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()) })
 	}
 
 	//==============================================================================

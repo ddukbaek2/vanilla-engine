@@ -1055,8 +1055,8 @@ impl ShadowMap {
 	/// - 깊이를 그리기(DrawQueue3D::draw_shadows, ToonRenderer::begin_shadow_pass, begin_render) 전에 부른다.
 	///
 	/// # 인자
-	/// - `focus_position`: 그림자를 덮을 가운데. (월드)
-	/// - `light_direction`: 빛이 나아가는 방향. (월드, 길이는 상관없다, 안에서 정규화)
+	/// - `focus_position`: 그림자를 덮을 가운데. (월드, [x, y, z] 배열이면 `into()` 로 넘긴다)
+	/// - `light_direction`: 빛이 나아가는 방향. (월드, 길이는 상관없다, 안에서 정규화, LightEnvironment::get_sun_direction 의 배열은 `into()` 로 넘긴다)
 	/// - `extent`: 초점에서 가로와 세로로 덮는 절반 범위. (월드 단위, 직교 상자는 -extent ~ extent)
 	/// - `near_distance`: 광원 직교 투영의 가까운 거리. (월드 단위)
 	/// - `far_distance`: 광원 직교 투영의 먼 거리. (월드 단위)
@@ -1102,8 +1102,8 @@ impl ShadowMap {
 	/// - 캐릭터 둘레에 저절로 맞추려면 fit_character_light_matrix 를 쓴다.
 	///
 	/// # 인자
-	/// - `focus_position`: 덮을 가운데. (월드, 캐릭터의 가운데)
-	/// - `light_direction`: 빛이 나아가는 방향. (월드)
+	/// - `focus_position`: 덮을 가운데. (월드, 캐릭터의 가운데, [x, y, z] 배열이면 `into()` 로 넘긴다)
+	/// - `light_direction`: 빛이 나아가는 방향. (월드, [x, y, z] 배열이면 `into()` 로 넘긴다)
 	/// - `extent`: 초점에서 가로와 세로로 덮는 절반 범위. (작을수록 텍셀이 촘촘하다)
 	/// - `near_distance`: 광원 직교 투영의 가까운 거리. (월드 단위)
 	/// - `far_distance`: 광원 직교 투영의 먼 거리. (월드 단위, 광원 눈은 초점에서 빛 반대쪽으로 (near_distance + far_distance) / 2 만큼 떨어진다)
@@ -1141,7 +1141,7 @@ impl ShadowMap {
 	///
 	/// # 인자
 	/// - `bounds_list`: 덮을 구 목록. (비었으면 아무것도 하지 않는다)
-	/// - `light_direction`: 빛이 나아가는 방향. (월드)
+	/// - `light_direction`: 빛이 나아가는 방향. (월드, [x, y, z] 배열이면 `into()` 로 넘긴다)
 	/// - `margin`: 반지름에 더할 여유의 비율. (0 이상, 원본 기본값 인자는 0.1)
 	///
 	/// # 예제

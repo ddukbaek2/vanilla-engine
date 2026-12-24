@@ -1707,7 +1707,9 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
-	/// 태양 방향 설정.
+	/// 태양 방향 설정. (면에서 해 쪽)
+	/// - 이름이 같은 LightEnvironment, ToonRenderer, ToonLightSet, ProceduralSky 의 set_sun_direction([x, y, z])은 반대로 빛이 나아가는 쪽을 받는다.
+	///   바꾸는 법: skinned_model_renderer.set_sun_direction(-x, -y, -z) 와 light_environment.set_sun_direction([x, y, z]) 가 같은 해다.
 	///
 	/// # 인자
 	/// - `x`: 태양 쪽을 가리키는 방향 X. (셰이더가 정규화한다, 기본 (0, 1, 0))
