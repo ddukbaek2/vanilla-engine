@@ -10024,11 +10024,12 @@ impl ToonRenderer {
 			if outline_feature_mask & TOON_OUTLINE_FEATURE_COLOR_TEXTURE != 0 {
 				self.bind_texture_unit(gl, OUTLINE_COLOR_TEXTURE_UNIT, options.outline_color_texture);
 			}
-			if outline_feature_mask & TOON_OUTLINE_FEATURE_BASE_COLOR != 0 {
+			let is_base_color_blended = outline_feature_mask & TOON_OUTLINE_FEATURE_BASE_COLOR != 0;
+			if is_base_color_blended {
 				self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
 			}
 			// 껍데기 꼭짓점 색이 없는 모형의 바탕색 섞기는 흰색으로 읽게. (그 어트리뷰트가 꺼진 버텍스 어레이에만 걸리는 기본값, 그린 뒤 처음 값 검정으로 돌린다)
-			let is_outline_color_defaulted = outline_feature_mask & TOON_OUTLINE_FEATURE_BASE_COLOR != 0 && mesh.outline_color_buffer.is_none();
+			let is_outline_color_defaulted = is_base_color_blended && mesh.outline_color_buffer.get().is_none() && mesh.outline_color_source.borrow().is_none();
 			if is_outline_color_defaulted {
 				unsafe {
 					gl.vertex_attrib_4_f32(OUTLINE_VERTEX_COLOR_LOCATION, 1.0, 1.0, 1.0, 1.0);
@@ -10040,6 +10041,9 @@ impl ToonRenderer {
 			}
 			ToonRenderer::apply_cull_face(gl, glow::FRONT);
 			ToonRenderer::apply_vertex_array(gl, outline_vertex_array);
+			if is_base_color_blended {
+				Renderer3D::apply_outline_color(gl, mesh, outline_vertex_array);
+			}
 			let applied_render_state = self.apply_options_render_state(gl, &options);
 			draw_elements(gl, outline_index_start, outline_index_count, glow::UNSIGNED_INT);
 			Renderer3D::release_draw_render_state(gl, applied_render_state);

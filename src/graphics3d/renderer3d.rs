@@ -18,6 +18,7 @@
 //!   원본은 프레임 통계와 카메라를 객체로 주고, 러스트는 FrameStatistics3D 와 FrameCamera3D 로 준다. (ToonFrameStatistics, ToonFrameCamera 는 그 다른 이름) 재질과 그리기 길은 아직 셰이딩 모형의 렌더러가 쥔다.
 //!   메시, 인스턴스 버퍼, 텍스처의 타입은 ToonMesh, ToonInstanceBuffer, ToonTextureOptions 같은 이름 그대로 여기로 옮겼다. (toon::toonrenderer 에서도 같은 것을 내보인다)
 //==============================================================================
+use std::borrow::Cow;
 use std::cell::RefCell;
 use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
@@ -83,12 +84,15 @@ pub const ATTRIBUTE_LOCATIONS_3D: [(&str, u32); 13] = [
 	("instanceTint", 11),
 	("vertexUv", 12),
 ];
-/// 자주 쓰는 어트리뷰트 자리. (모형 행렬 첫 열, 곱하는 색, UV)
+/// 자주 쓰는 어트리뷰트 자리. (꼭짓점 색, 모형 행렬 첫 열, 곱하는 색, UV)
+const VERTEX_COLOR_LOCATION: u32 = 2;
 pub(crate) const INSTANCE_MATRIX_LOCATION: u32 = 7;
 pub(crate) const INSTANCE_TINT_LOCATION: u32 = 11;
 pub(crate) const UV_LOCATION: u32 = 12;
 /// 인스턴스 꼴 없이 그릴 때의 인스턴스 버퍼 float 수. (모형 행렬 16 + 곱하는 색 4, 옛 이름 TOON_INSTANCE_FLOAT_COUNT 와 같은 값)
 const DEFAULT_INSTANCE_FLOAT_COUNT: usize = 20;
+/// 모형 하나가 껍데기 꼭짓점 색을 붙였다고 기억할 버텍스 어레이 수. (넘으면 비우고 다시 붙인다)
+const OUTLINE_COLOR_VERTEX_ARRAY_LIMIT: usize = 64;
 /// 텍스처를 올릴 때 고르는 유닛. (그리기가 묶는 유닛을 건드리지 않게, 셰이딩 모형의 기본색 유닛과 같은 4)
 const TEXTURE_UPLOAD_UNIT: u32 = 4;
 /// 모프 타깃 텍스처 유닛. (정점 셰이더가 읽는 샘플러 하나, 조각 셰이더 유닛 0 ~ 21 뒤, WebGL2 가 보장하는 합친 유닛 32 안, 모프를 쓰는 그리기만 묶는다)
@@ -2337,7 +2341,9 @@ impl Renderer3D {
 			body_index_buffer,
 			outline_buffer: None,
 			outline_skin_buffer: None,
-			outline_color_buffer: None,
+			outline_color_buffer: Cell::new(None),
+			outline_color_source: RefCell::new(None),
+			outline_color_vertex_array_list: RefCell::new(Vec::new()),
 			outline_depth_buffer: None,
 			outline_uv_buffer: None,
 			outline_index_buffer: None,
@@ -2366,15 +2372,13 @@ impl Renderer3D {
 				mesh.outline_skin_buffer = Some(outline_skin_buffer);
 			}
 			// 바깥선 껍데기의 꼭짓점 색, 깊이 밀기, 텍스처 좌표. (껍데기 꼭짓점 수만큼 있는 것만 올린다, 없으면 그 어트리뷰트는 기본값 0, 원본과 같다)
+			// 꼭짓점 색은 바탕색을 섞는 바깥선만 읽는다. 여기서는 올리지 않고 줄여 들고 있다가 그 바깥선을 처음 그릴 때 올린다. (apply_outline_color)
 			let outline_vertex_count = arrays.outline_vertex_data.len() / 3;
 			let read_outline_data = |data: &[f32], size: usize| -> bool {
 				outline_vertex_count > 0 && data.len() >= outline_vertex_count * size
 			};
 			if read_outline_data(&arrays.outline_color_data, 3) {
-				let outline_color_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_color_data, glow::STATIC_DRAW)?;
-				created_buffer_list.push(outline_color_buffer);
-				buffer_list.push(outline_color_buffer);
-				mesh.outline_color_buffer = Some(outline_color_buffer);
+				mesh.outline_color_source = RefCell::new(Some(pack_outline_colors(&arrays.outline_color_data[..outline_vertex_count * 3])));
 			}
 			if read_outline_data(&arrays.outline_depth_data, 1) {
 				let outline_depth_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_depth_data, glow::STATIC_DRAW)?;
@@ -2492,7 +2496,7 @@ impl Renderer3D {
 
 	//==============================================================================
 	/// 바깥선 껍데기의 바탕 자리와 미는 쪽(노멀 자리), 뼈대 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
-	/// - 껍데기의 꼭짓점 색(vertexColor), 깊이 밀기(vertexMaterial 의 x), 텍스처 좌표(vertexUv 의 x, y)는 그 버퍼가 있는 모형만 붙인다. (없으면 어트리뷰트 기본값 0, 원본 attachOutlineAttributes)
+	/// - 껍데기의 꼭짓점 색(vertexColor), 깊이 밀기(vertexMaterial 의 x), 텍스처 좌표(vertexUv 의 x, y)는 그 버퍼가 있는 모형만 붙인다. (없으면 어트리뷰트 기본값 0, 꼭짓점 색 버퍼는 apply_outline_color 가 올린 뒤에만 있다, 원본 attachOutlineAttributes)
 	//==============================================================================
 	pub(crate) unsafe fn attach_outline_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
 		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, mesh.outline_buffer);
@@ -2503,7 +2507,7 @@ impl Renderer3D {
 		if let Some(outline_skin_buffer) = mesh.outline_skin_buffer {
 			Renderer3D::attach_skin_attributes(gl, outline_skin_buffer);
 		}
-		for (buffer, location, size) in [(mesh.outline_color_buffer, 2, 3), (mesh.outline_depth_buffer, 3, 1), (mesh.outline_uv_buffer, UV_LOCATION, 2)] {
+		for (buffer, location, size) in [(mesh.outline_color_buffer.get(), VERTEX_COLOR_LOCATION, 3), (mesh.outline_depth_buffer, 3, 1), (mesh.outline_uv_buffer, UV_LOCATION, 2)] {
 			let Some(buffer) = buffer else {
 				continue;
 			};
@@ -2512,6 +2516,40 @@ impl Renderer3D {
 			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, size * 4, 0);
 		}
 		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, mesh.outline_index_buffer);
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기의 꼭짓점 색을 지금 묶인 버텍스 어레이에서 읽게 하기. (바탕색을 섞는 바깥선을 그리기 바로 앞에 부른다, 원본 applyOutlineColor)
+	/// - 처음 부를 때 create_mesh 가 들고 있던 색을 GPU 에 올린다. 부르지 않는 모형은 색 버퍼가 없다. (버퍼를 짓지 못하면 들고 있던 색을 그대로 두고 다음 그리기에 다시 해 본다)
+	/// - 버퍼를 올리기 전에 지은 버텍스 어레이에는 색 어트리뷰트가 없어서 버텍스 어레이마다 한 번 붙인다.
+	/// - 꼭짓점 색이 없는 모형은 아무것도 하지 않는다. (부르는 쪽이 흰색 기본값을 건다)
+	//==============================================================================
+	pub(crate) fn apply_outline_color(gl: &crate::GlContext, mesh: &ToonMesh, vertex_array: GlVertexArray) {
+		if mesh.outline_color_buffer.get().is_none() {
+			let mut outline_color_source = mesh.outline_color_source.borrow_mut();
+			let created_buffer = outline_color_source.as_ref().and_then(|outline_color_source| unsafe { Renderer3D::create_array_buffer(gl, &unpack_outline_colors(outline_color_source), glow::STATIC_DRAW) });
+			if created_buffer.is_some() {
+				mesh.outline_color_buffer.set(created_buffer);
+				*outline_color_source = None;
+			}
+		}
+		let Some(outline_color_buffer) = mesh.outline_color_buffer.get() else {
+			return;
+		};
+		let mut vertex_array_list = mesh.outline_color_vertex_array_list.borrow_mut();
+		if vertex_array_list.contains(&vertex_array) {
+			return;
+		}
+		unsafe {
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(outline_color_buffer));
+			gl.enable_vertex_attrib_array(VERTEX_COLOR_LOCATION);
+			gl.vertex_attrib_pointer_f32(VERTEX_COLOR_LOCATION, 3, glow::FLOAT, false, 12, 0);
+		}
+		// 지운 버텍스 어레이가 쌓이지 않게 한도에서 비운다. (다시 붙여도 같은 버퍼라 그림은 그대로다)
+		if vertex_array_list.len() >= OUTLINE_COLOR_VERTEX_ARRAY_LIMIT {
+			vertex_array_list.clear();
+		}
+		vertex_array_list.push(vertex_array);
 	}
 
 	//==============================================================================
@@ -2635,6 +2673,9 @@ impl Renderer3D {
 				crate::core::glstatecache::delete_vertex_array(gl, outline_vertex_array);
 			}
 			crate::core::glstatecache::delete_buffer(gl, mesh.instance_buffer);
+			if let Some(outline_color_buffer) = mesh.outline_color_buffer.get() {
+				crate::core::glstatecache::delete_buffer(gl, outline_color_buffer);
+			}
 			for buffer in mesh.buffer_list {
 				crate::core::glstatecache::delete_buffer(gl, buffer);
 			}
@@ -2894,8 +2935,12 @@ pub struct ToonMesh {
 	pub(crate) body_index_buffer: GlBuffer,
 	pub(crate) outline_buffer: Option<GlBuffer>,
 	pub(crate) outline_skin_buffer: Option<GlBuffer>,
-	/// 바깥선 껍데기의 꼭짓점 색. (꼭짓점마다 sRGB 3, vertexColor 자리, 배열에 outline_color_data 가 있을 때만)
-	pub(crate) outline_color_buffer: Option<GlBuffer>,
+	/// 바깥선 껍데기의 꼭짓점 색. (꼭짓점마다 sRGB 3, vertexColor 자리, 바탕색을 섞는 바깥선을 처음 그릴 때 apply_outline_color 가 올린다)
+	pub(crate) outline_color_buffer: Cell<Option<GlBuffer>>,
+	/// 아직 올리지 않은 껍데기 꼭짓점 색. (배열에 outline_color_data 가 있을 때만, 올리면 None)
+	pub(crate) outline_color_source: RefCell<Option<OutlineColorSource>>,
+	/// 껍데기 꼭짓점 색을 붙인 버텍스 어레이. (apply_outline_color 가 담는다)
+	pub(crate) outline_color_vertex_array_list: RefCell<Vec<GlVertexArray>>,
 	/// 바깥선 껍데기의 꼭짓점 깊이 밀기. (꼭짓점마다 월드 길이 1, vertexMaterial 자리의 x, 배열에 outline_depth_data 가 있을 때만)
 	pub(crate) outline_depth_buffer: Option<GlBuffer>,
 	/// 바깥선 껍데기의 텍스처 좌표. (꼭짓점마다 2, vertexUv 자리의 x, y, 배열에 outline_uv_data 가 있을 때만)
@@ -3418,6 +3463,65 @@ pub(crate) fn index_slice_to_bytes(values: &[u32]) -> &[u8] {
 	unsafe {
 		std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
 	}
+}
+
+//==============================================================================
+/// 아직 올리지 않은 바깥선 껍데기의 꼭짓점 색. (pack_outline_colors 가 짓는다)
+//==============================================================================
+pub(crate) struct OutlineColorSource {
+	/// 껍데기 점 수.
+	vertex_count: usize,
+	/// 묶음마다 sRGB 색 셋. (vertex_count_list 가 None 이면 점마다 셋)
+	colors: Vec<f32>,
+	/// 묶음마다 점 수. (점마다 색을 그대로 담았으면 None)
+	vertex_count_list: Option<Vec<u32>>,
+}
+
+//==============================================================================
+/// 바깥선 껍데기의 꼭짓점 색을 올리기 전까지 들고 있을 꼴로 줄이기. (안쪽용, 원본 packOutlineColors)
+/// - 부품 색은 껍데기 하나의 모든 점에 같아서, 같은 색이 이어진 묶음마다 색 하나와 점 수로 담는다. (묶음마다 16 바이트)
+/// - 점마다 색이 달라 묶음이 더 크면 색을 그대로 베낀다. (점마다 12 바이트, vertex_count_list 는 None)
+/// - `outline_color_data`: 껍데기 점마다 sRGB 색 셋.
+//==============================================================================
+fn pack_outline_colors(outline_color_data: &[f32]) -> OutlineColorSource {
+	let vertex_count = outline_color_data.len() / 3;
+	let run_count = if vertex_count == 0 {
+		0
+	}
+	else {
+		1 + outline_color_data.chunks_exact(3).zip(outline_color_data[3..].chunks_exact(3)).filter(|(color, next_color)| color != next_color).count()
+	};
+	if run_count * 4 >= vertex_count * 3 {
+		return OutlineColorSource { vertex_count, colors: outline_color_data.to_vec(), vertex_count_list: None };
+	}
+	let mut colors: Vec<f32> = Vec::with_capacity(run_count * 3);
+	let mut vertex_count_list: Vec<u32> = Vec::with_capacity(run_count);
+	for color in outline_color_data.chunks_exact(3) {
+		if vertex_count_list.is_empty() || colors[colors.len() - 3..] != *color {
+			colors.extend_from_slice(color);
+			vertex_count_list.push(0);
+		}
+		if let Some(run_vertex_count) = vertex_count_list.last_mut() {
+			*run_vertex_count += 1;
+		}
+	}
+	OutlineColorSource { vertex_count, colors, vertex_count_list: Some(vertex_count_list) }
+}
+
+//==============================================================================
+/// 줄여 둔 껍데기 꼭짓점 색을 점마다 셋으로 풀기. (안쪽용, pack_outline_colors 에 준 값과 같다, 원본 unpackOutlineColors)
+//==============================================================================
+fn unpack_outline_colors(outline_color_source: &OutlineColorSource) -> Cow<'_, [f32]> {
+	let Some(vertex_count_list) = &outline_color_source.vertex_count_list else {
+		return Cow::Borrowed(&outline_color_source.colors);
+	};
+	let mut outline_color_data: Vec<f32> = Vec::with_capacity(outline_color_source.vertex_count * 3);
+	for (color, run_vertex_count) in outline_color_source.colors.chunks_exact(3).zip(vertex_count_list.iter()) {
+		for _ in 0..*run_vertex_count {
+			outline_color_data.extend_from_slice(color);
+		}
+	}
+	Cow::Owned(outline_color_data)
 }
 
 //==============================================================================

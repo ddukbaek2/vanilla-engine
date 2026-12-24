@@ -13,7 +13,7 @@ use crate::core::graphic::GlBuffer;
 use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
 use crate::graphics3d::skinnedmodel::{Drawable, MeshDescription, MorphTarget, SkinnedModel};
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -256,7 +256,9 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffe
 		body_index_buffer: drawable.index_buffer.unwrap_or(constant_attribute_buffer),
 		outline_buffer: None,
 		outline_skin_buffer: None,
-		outline_color_buffer: None,
+		outline_color_buffer: Cell::new(None),
+		outline_color_source: RefCell::new(None),
+		outline_color_vertex_array_list: RefCell::new(Vec::new()),
 		outline_depth_buffer: None,
 		outline_uv_buffer: None,
 		outline_index_buffer: None,

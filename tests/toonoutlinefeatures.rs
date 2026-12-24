@@ -8,12 +8,14 @@
 //!   선형 색 공간 렌더러의 Multiply 는 선형 값으로 곱하고 sRGB 로 돌린 값이다.
 //! - 꼭짓점 깊이 밀기: 큰 구 앞의 작은 구 껍데기만 0.5 밀면 큰 구 몸 위의 안쪽 선은 사라지고(탐침이 바깥선 없는 그리기의 몸 화소) 바탕 위의 바깥 선은 남는다.
 //!   MeshBuilder 의 depth_offsets 로 지은 모형과 GLB(tests/assets/outlinedepthprobe.glb, 작은 구의 COLOR_0 R 1)를 outline_depth_from_vertex_color R, outline_depth_scale 0.5 로 읽은 모형은 깊이 밀기 배열과 화소가 같다.
+//! - 껍데기 꼭짓점 색의 GPU 버퍼(점마다 12 바이트)는 바탕색을 섞는 바깥선을 처음 그릴 때만 올라간다. 섞지 않고 그린 동안에는 없고, 한 번 올린 뒤에는 늘지 않고, 모형을 지우면 함께 지워진다.
+//!   색을 올리기 전에 인스턴스 버퍼로 그린 적이 있는 모형도 같은 색으로 그리고, 색이 다른 두 부품을 한 모형으로 지은 것과 따로 지은 것의 화소가 같다(채널마다 1 까지). 점마다 색이 다른 껍데기는 줄여 들고 있던 것과 그대로 들고 있던 것의 화소가 같다.
 //! - GL 오류가 없다. 탐침 화소는 원본 시험과 같은 값이다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test toonoutlinefeatures
 //==============================================================================
 use vanilla::core::graphic::GlFramebuffer;
-use vanilla::{create_sphere_geometry, read_glb_arrays, ColorSpace, Engine, EngineConfiguration, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonMesh, ToonOutlineBaseColorMode, ToonOutlineOptions, ToonOutlineVertexData, ToonPartOptions, ToonRenderer, ToonRendererOptions, ToonTextureOptions, ToonVertexColorChannel, Vector3};
+use vanilla::{create_sphere_geometry, read_glb_arrays, ColorSpace, Engine, EngineConfiguration, GlContext, GpuMemoryKind, InstanceLayout3D, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, ToonInstanceBuffer, ToonMesh, ToonMeshArrays, ToonOutlineBaseColorMode, ToonOutlineOptions, ToonOutlineVertexData, ToonPartOptions, ToonRenderer, ToonRendererOptions, ToonTextureOptions, ToonVertexColorChannel, Vector3};
 
 /// 찍는 너비. (원본 캔버스와 같다)
 const WIDTH: usize = 480;
@@ -43,6 +45,13 @@ fn check(check_count: &mut u32, condition: bool, message: &str) {
 //==============================================================================
 fn count_differences(first: &[u8], second: &[u8]) -> usize {
 	first.chunks(4).zip(second.chunks(4)).filter(|(left, right)| left[0..3] != right[0..3]).count()
+}
+
+//==============================================================================
+/// 채널 하나라도 1 보다 크게 다른 화소 수. (삼각형 차례가 달라 보간의 끝자리가 갈리는 두 모형을 견줄 때)
+//==============================================================================
+fn count_far_differences(first: &[u8], second: &[u8]) -> usize {
+	first.chunks(4).zip(second.chunks(4)).filter(|(left, right)| (0..3).any(|channel| left[channel].abs_diff(right[channel]) > 1)).count()
 }
 
 //==============================================================================
@@ -96,11 +105,12 @@ fn check_pixel(check_count: &mut u32, actual: [i32; 3], expected: [i32; 3], mess
 	check(check_count, is_close, &format!("{} ({:?} 기대 {:?})", message, actual, expected));
 }
 
-/// 그리기 하나. (모형, x 옮김, 꼴)
+/// 그리기 하나. (모형, x 옮김, 꼴, 인스턴스 버퍼로 그리면 그 버퍼)
 struct Draw<'a> {
 	mesh: &'a ToonMesh,
 	x: f64,
 	options: ToonDrawOptions<'a>,
+	instance_buffer: Option<&'a ToonInstanceBuffer>,
 }
 
 //==============================================================================
@@ -115,7 +125,13 @@ fn read_frame(gl: &GlContext, framebuffer: GlFramebuffer, renderer: &mut ToonRen
 	}
 	renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
 	for draw in draw_list {
-		renderer.draw_mesh(gl, draw.mesh, &Matrix4::create_translation(draw.x, 0.0, 0.0), ToonDrawOptions { rim_scale: 0.0, ..draw.options });
+		let options = ToonDrawOptions { rim_scale: 0.0, ..draw.options };
+		if let Some(instance_buffer) = draw.instance_buffer {
+			renderer.draw_mesh_instance_buffer(gl, draw.mesh, instance_buffer, 1, options);
+		}
+		else {
+			renderer.draw_mesh(gl, draw.mesh, &Matrix4::create_translation(draw.x, 0.0, 0.0), options);
+		}
 	}
 	renderer.end_frame(gl);
 	let mut pixels = vec![0u8; WIDTH * HEIGHT * 4];
@@ -130,7 +146,7 @@ fn read_frame(gl: &GlContext, framebuffer: GlFramebuffer, renderer: &mut ToonRen
 /// 회색 구 세 칸. (칸 x -1.6, 0, 1.6)
 //==============================================================================
 fn read_sphere_frame(gl: &GlContext, framebuffer: GlFramebuffer, renderer: &mut ToonRenderer, mesh: &ToonMesh, view_matrix: &Matrix4, projection_matrix: &Matrix4, options_list: [ToonDrawOptions; 3]) -> Vec<u8> {
-	let draw_list: Vec<Draw> = options_list.iter().enumerate().map(|(index, options)| Draw { mesh, x: -1.6 + 1.6 * index as f64, options: *options }).collect();
+	let draw_list: Vec<Draw> = options_list.iter().enumerate().map(|(index, options)| Draw { mesh, x: -1.6 + 1.6 * index as f64, options: *options, instance_buffer: None }).collect();
 	read_frame(gl, framebuffer, renderer, view_matrix, projection_matrix, &draw_list)
 }
 
@@ -151,6 +167,32 @@ fn create_pair_arrays(has_depth: bool) -> vanilla::ToonMeshArrays {
 		let vertex_data = ToonOutlineVertexData { colors: Some(&part_color), uvs: None, depth_offsets: if has_depth { Some(&depth_offsets) } else { None } };
 		builder.add_triangle_shell_with_vertex_data(&positions, &normals, &geometry.indices, &Matrix4::create_identity(), 0.06, None, None, None, Some(&vertex_data));
 	}
+	builder.read_arrays()
+}
+
+//==============================================================================
+/// 구 부품들. (x 자리와 색마다 반지름 0.5 구 하나, 바깥선 굵기 0.08)
+//==============================================================================
+fn create_part_arrays(part_list: &[(f64, &str)]) -> ToonMeshArrays {
+	let mut builder = MeshBuilder::new();
+	for (x, color) in part_list {
+		builder.add_part(&create_sphere_geometry(0.5, 32, 16, std::f64::consts::PI), &Matrix4::create_translation(*x, 0.0, 0.0), color, ToonPartOptions { outline_width: 0.08, ..ToonPartOptions::default() });
+	}
+	builder.read_arrays()
+}
+
+//==============================================================================
+/// 점마다 색이 다른 껍데기의 구. (has_far_part 면 화면 밖의 큰 단색 껍데기를 앞에 더한다, 색을 줄여 들고 있는 꼴이 된다)
+//==============================================================================
+fn create_vertex_color_arrays(has_far_part: bool) -> ToonMeshArrays {
+	let mut builder = MeshBuilder::new();
+	if has_far_part {
+		builder.add_part(&create_sphere_geometry(0.5, 64, 32, std::f64::consts::PI), &Matrix4::create_translation(0.0, 0.0, 100.0), "#204060", ToonPartOptions { outline_width: 0.08, ..ToonPartOptions::default() });
+	}
+	let geometry = create_sphere_geometry(0.5, 32, 16, std::f64::consts::PI);
+	let colors: Vec<f64> = geometry.positions.iter().map(|value| value + 0.5).collect();
+	builder.add_triangles(&geometry.positions, &geometry.normals, &geometry.indices, &Matrix4::create_identity(), [0.5; 3], 0.0, false, None, None);
+	builder.add_triangle_shell_with_vertex_data(&geometry.positions, &geometry.normals, &geometry.indices, &Matrix4::create_identity(), 0.08, None, None, None, Some(&ToonOutlineVertexData { colors: Some(&colors), uvs: None, depth_offsets: None }));
 	builder.read_arrays()
 }
 
@@ -234,11 +276,42 @@ fn main() {
 	let linear_plain = read_sphere_frame(gl, framebuffer, &mut linear_renderer, &linear_sphere_mesh, &view_matrix, &projection_matrix, [plain_options; 3]);
 	let linear_base = read_sphere_frame(gl, framebuffer, &mut linear_renderer, &linear_sphere_mesh, &view_matrix, &projection_matrix, [ToonDrawOptions { outline_base_color_blend: 1.0, ..plain_options }, plain_options, plain_options]);
 	// 꼭짓점 깊이 밀기.
-	let pair_plain = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_plain_mesh, x: 0.0, options: plain_options }]);
-	let pair_depth_off = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: ToonDrawOptions { outline_vertex_depth_scale: 0.0, ..plain_options } }]);
-	let pair_depth = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: plain_options }]);
-	let pair_body = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: ToonDrawOptions { has_outline: false, ..plain_options } }]);
-	let glb_depth = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &glb_mesh, x: 0.0, options: plain_options }]);
+	let pair_plain = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_plain_mesh, x: 0.0, options: plain_options, instance_buffer: None }]);
+	let pair_depth_off = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: ToonDrawOptions { outline_vertex_depth_scale: 0.0, ..plain_options }, instance_buffer: None }]);
+	let pair_depth = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: plain_options, instance_buffer: None }]);
+	let pair_body = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &pair_mesh, x: 0.0, options: ToonDrawOptions { has_outline: false, ..plain_options }, instance_buffer: None }]);
+	let glb_depth = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &glb_mesh, x: 0.0, options: plain_options, instance_buffer: None }]);
+	// 껍데기 꼭짓점 색 올리기. (왼쪽 칸 회색 구와 오른쪽 칸 주황 구를 한 모형으로, 인스턴스 버퍼로 먼저 섞지 않고 그린 뒤 섞는다)
+	graphic.enable_gpu_memory_tracking();
+	let read_buffer_bytes = || graphic.read_gpu_memory_usage().kind_table.get(&GpuMemoryKind::Buffer).map_or(0, |usage| usage.bytes as i64);
+	let left_mesh = renderer.create_mesh(gl, &create_part_arrays(&[(-1.6, "#808080")])).expect("회색 부품 모형");
+	let right_mesh = renderer.create_mesh(gl, &create_part_arrays(&[(1.6, "#ff8000")])).expect("주황 부품 모형");
+	let blend_options = ToonDrawOptions { outline_base_color_blend: 1.0, ..plain_options };
+	let start_bytes = read_buffer_bytes();
+	let color_arrays = create_part_arrays(&[(-1.6, "#808080"), (1.6, "#ff8000")]);
+	let color_mesh = renderer.create_mesh(gl, &color_arrays).expect("두 색 모형");
+	let instance_layout = InstanceLayout3D::new(&[("instanceMatrix", 16), ("instanceTint", 4)]).expect("인스턴스 꼴");
+	let instance_data = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+	let instance_buffer = renderer.create_instance_buffer(gl, &instance_layout, &instance_data, ToonBufferUsage::Static).expect("인스턴스 버퍼");
+	let color_plain = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &color_mesh, x: 0.0, options: plain_options, instance_buffer: None }]);
+	let color_plain_instance = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &color_mesh, x: 0.0, options: plain_options, instance_buffer: Some(&instance_buffer) }]);
+	let plain_bytes = read_buffer_bytes();
+	let color_instance = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &color_mesh, x: 0.0, options: blend_options, instance_buffer: Some(&instance_buffer) }]);
+	let instance_blend_bytes = read_buffer_bytes();
+	let color_frame = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &color_mesh, x: 0.0, options: blend_options, instance_buffer: None }]);
+	let blend_bytes = read_buffer_bytes();
+	renderer.delete_instance_buffer(gl, instance_buffer);
+	renderer.delete_mesh(gl, color_mesh);
+	let deleted_bytes = read_buffer_bytes();
+	let color_parts = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &left_mesh, x: 0.0, options: blend_options, instance_buffer: None }, Draw { mesh: &right_mesh, x: 0.0, options: blend_options, instance_buffer: None }]);
+	// 점마다 색이 다른 껍데기. (그대로 들고 있던 것과 줄여 들고 있던 것)
+	let vertex_color_mesh = renderer.create_mesh(gl, &create_vertex_color_arrays(false)).expect("점마다 다른 색 모형");
+	let vertex_color_packed_mesh = renderer.create_mesh(gl, &create_vertex_color_arrays(true)).expect("점마다 다른 색을 줄인 모형");
+	let vertex_color = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &vertex_color_mesh, x: 0.0, options: blend_options, instance_buffer: None }]);
+	let vertex_color_packed = read_frame(gl, framebuffer, &mut renderer, &view_matrix, &projection_matrix, &[Draw { mesh: &vertex_color_packed_mesh, x: 0.0, options: blend_options, instance_buffer: None }]);
+	let color_vertex_count = (color_arrays.outline_vertex_data.len() / 3) as i64;
+	let color_probes = read_probes(&color_frame);
+	println!("  colorByteList {:?}, colorVertexCount {}, colorProbes {:?}", [plain_bytes, instance_blend_bytes, blend_bytes, deleted_bytes].map(|bytes| bytes - start_bytes), color_vertex_count, color_probes);
 	let error = unsafe { gl.get_error() };
 
 	let plain_probes = read_probes(&plain);
@@ -290,6 +363,20 @@ fn main() {
 	check_pixel(&mut check_count, pair_depth_probes[1], line_bytes, "깊이 밀기에도 바탕 위의 바깥 선은 남음");
 	check(&mut check_count, !pair_arrays.outline_depth_data.is_empty() && pair_arrays.outline_depth_data.len() == glb_arrays.outline_depth_data.len() && depth_data_difference == 0, &format!("GLB 의 꼭짓점 색 깊이 밀기 배열이 MeshBuilder 의 것과 같음 ({}, {}, 다른 값 {})", pair_arrays.outline_depth_data.len(), glb_arrays.outline_depth_data.len(), depth_data_difference));
 	check(&mut check_count, count_differences(&pair_depth, &glb_depth) == 0, &format!("GLB 로 지은 모형과 MeshBuilder 로 지은 모형의 화소가 같음 ({} 화소 다름)", count_differences(&pair_depth, &glb_depth)));
+	check(&mut check_count, instance_blend_bytes - plain_bytes == color_vertex_count * 12, &format!("바탕색을 처음 섞을 때 껍데기 점마다 12 바이트를 올림 ({} 바이트, 점 {} 개)", instance_blend_bytes - plain_bytes, color_vertex_count));
+	check(&mut check_count, blend_bytes == instance_blend_bytes, &format!("껍데기 꼭짓점 색은 한 번만 올림 ({}, {})", instance_blend_bytes, blend_bytes));
+	check(&mut check_count, deleted_bytes == start_bytes, &format!("모형과 인스턴스 버퍼를 지우면 껍데기 꼭짓점 색 버퍼도 지워짐 ({} 바이트 남음)", deleted_bytes - start_bytes));
+	check_pixel(&mut check_count, color_probes[0], LINE_COLOR.map(|value| to_byte(value * gray)), "두 색 모형의 회색 부품");
+	check_pixel(&mut check_count, color_probes[2], [0, 1, 2].map(|index| to_byte(LINE_COLOR[index] * base_texel[index])), "두 색 모형의 주황 부품");
+	for (first, second, message) in [
+		(&color_plain, &color_plain_instance, "인스턴스 버퍼로 그린 것과 화소가 같음"),
+		(&color_frame, &color_instance, "색을 올리기 전에 지은 버텍스 어레이로도 같은 색"),
+		(&vertex_color, &vertex_color_packed, "점마다 다른 색을 줄여 들고 있던 것과 그대로 들고 있던 것의 화소가 같음"),
+	] {
+		check(&mut check_count, count_differences(first, second) == 0, &format!("{} ({} 화소 다름)", message, count_differences(first, second)));
+	}
+	check(&mut check_count, count_far_differences(&color_frame, &color_parts) == 0, &format!("두 색 부품을 따로 지은 것과 화소가 같음 ({} 화소 다름)", count_far_differences(&color_frame, &color_parts)));
+	check_pixel(&mut check_count, read_pixel(&vertex_color, PROBE_X_LIST[1], 140), [26, 101, 61], "점마다 다른 색 껍데기의 탐침");
 	// 원본과 같은 탐침 값. (원본 시험이 헤드리스 크롬에서 낸 값, 반올림이 갈리는 색은 GPU 마다 1 이 다르다)
 	let original_probe_list: [(&str, [i32; 3], [i32; 3]); 12] = [
 		("굵기 텍스처 0", width_probes[0], [229, 229, 229]),
@@ -311,7 +398,7 @@ fn main() {
 	for texture in [width_full_texture, width_zero_texture, color_texture_texel, base_texture] {
 		renderer.delete_texture(gl, texture);
 	}
-	for mesh in [sphere_mesh, pair_mesh, pair_plain_mesh, glb_mesh] {
+	for mesh in [sphere_mesh, pair_mesh, pair_plain_mesh, glb_mesh, left_mesh, right_mesh, vertex_color_mesh, vertex_color_packed_mesh] {
 		renderer.delete_mesh(gl, mesh);
 	}
 	linear_renderer.delete_mesh(gl, linear_sphere_mesh);
