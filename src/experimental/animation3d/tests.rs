@@ -1,7 +1,8 @@
 //==============================================================================
 //! 3D 뼈대 애니메이션 초안 시험. (cargo test animation3d)
 //! - 원본 tests/experimental/animation3d.test.mjs 와 같은 장면, 같은 기준을 본다.
-//! - comparison_matches_vanilla_js: 원본 vanilla.js 의 tools/animation3dcompare.mjs 와 같은 장면을 돌려, 원본이 쓴 덤프(comparison.txt)와 비트까지 견준다.
+//! - comparison_matches_vanilla_js: 원본 vanilla.js 의 tools/animation3dcompare.mjs 와 같은 장면을 돌려, 원본이 쓴 덤프(comparison.txt)와 견준다.
+//!   회전 섞기(slerp_quaternion)가 든 줄은 수마다 1e-6 안(원본 도구의 --check 와 같다), 들지 않는 줄은 비트까지다.
 //!   (덤프를 다시 쓰려면 원본 저장소에서 node tools/animation3dcompare.mjs --write <이 폴더>/comparison.txt)
 //==============================================================================
 use super::*;
@@ -11,6 +12,9 @@ use crate::base::vector3::Vector3;
 use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath, SkinnedModel};
 use std::f64::consts::PI;
 use std::rc::Rc;
+
+// 원본 덤프와 견줄 때 수마다의 허용 오차. (원본 tools/animation3dcompare.mjs 의 --check 와 같다)
+const COMPARISON_TOLERANCE: f64 = 1e-6;
 
 //==============================================================================
 /// 허용 오차 안에서 같은 값인지.
@@ -1639,7 +1643,37 @@ fn clip_interpolation_modes() {
 }
 
 //==============================================================================
-/// 원본 vanilla.js 와 같은 장면에 비트까지 같은 결과.
+/// 덤프의 한 줄이 원본과 같은지. (수마다 차이의 가장 큰 값을 돌려주고, 낱말이 다르면 멈춘다)
+/// - 회전 섞기를 거치지 않는 줄은 비트까지 본다. (사건, 상태, 모델의 재생, STEP 과 CUBICSPLINE 클립)
+//==============================================================================
+#[track_caller]
+fn measure_line_difference(expected_line: &str, actual_line: &str, line_number: usize) -> f64 {
+	if expected_line == actual_line {
+		return 0.0;
+	}
+	let is_blended = ["joint ", "root ", "clip Linear ", "additive Linear "].iter().any(|prefix| expected_line.starts_with(prefix));
+	assert!(is_blended, "{} 줄이 원본과 다르다\n원본: {}\n지금: {}", line_number, expected_line, actual_line);
+	let expected_word_list: Vec<&str> = expected_line.split(' ').collect();
+	let actual_word_list: Vec<&str> = actual_line.split(' ').collect();
+	assert_eq!(expected_word_list.len(), actual_word_list.len(), "{} 줄의 낱말 수", line_number);
+	let read_value = |word: &str| if word.len() == 16 { u64::from_str_radix(word, 16).ok().map(f64::from_bits) } else { None };
+	let mut largest_difference = 0.0f64;
+	for (expected_word, actual_word) in expected_word_list.into_iter().zip(actual_word_list) {
+		if expected_word == actual_word {
+			continue;
+		}
+		let (Some(expected_value), Some(actual_value)) = (read_value(expected_word), read_value(actual_word)) else {
+			panic!("{} 줄의 낱말이 원본과 다르다: {} (기대 {})", line_number, actual_word, expected_word);
+		};
+		let difference = (actual_value - expected_value).abs();
+		assert!(difference <= COMPARISON_TOLERANCE, "{} 줄이 원본과 다르다: {} (기대 {})", line_number, actual_value, expected_value);
+		largest_difference = largest_difference.max(difference);
+	}
+	largest_difference
+}
+
+//==============================================================================
+/// 원본 vanilla.js 와 같은 장면에 같은 결과. (회전 섞기가 든 줄은 COMPARISON_TOLERANCE 안, 나머지는 비트까지)
 //==============================================================================
 #[test]
 fn comparison_matches_vanilla_js() {
@@ -1647,9 +1681,10 @@ fn comparison_matches_vanilla_js() {
 	let actual_text = run_comparison_scene();
 	let expected_line_list: Vec<&str> = expected_text.lines().collect();
 	let actual_line_list: Vec<&str> = actual_text.lines().collect();
-	for index in 0..expected_line_list.len().max(actual_line_list.len()) {
-		let expected_line = expected_line_list.get(index).copied().unwrap_or("");
-		let actual_line = actual_line_list.get(index).copied().unwrap_or("");
-		assert_eq!(expected_line, actual_line, "{} 줄이 원본과 다르다", index + 1);
+	assert_eq!(expected_line_list.len(), actual_line_list.len(), "덤프의 줄 수");
+	let mut largest_difference = 0.0f64;
+	for (index, (expected_line, actual_line)) in expected_line_list.into_iter().zip(actual_line_list).enumerate() {
+		largest_difference = largest_difference.max(measure_line_difference(expected_line, actual_line, index + 1));
 	}
+	println!("원본과 가장 큰 차이 {:e}", largest_difference);
 }

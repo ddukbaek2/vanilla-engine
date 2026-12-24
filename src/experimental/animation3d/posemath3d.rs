@@ -1,10 +1,8 @@
 //==============================================================================
 //! 자세 셈의 바탕 함수. (안쪽용, 원본 src/experimental/animation3d/posemath3d.js)
 //! - 쿼터니언은 [x, y, z, w], 벡터는 [x, y, z] 다. 원본은 배열과 첫 칸을 받아 제자리에 적고, 여기서는 값으로 주고받는다.
-//! - 원본과 셈의 차례가 같다. (두 엔진이 같은 비트를 내게, 삼각 함수는 base::trigonometry)
+//! - 원본과 셈의 차례가 같다. 구면 선형 섞기의 삼각 함수는 Quaternion::slerp 처럼 운영체제의 것이라 결과가 원본과 마지막 비트에서 다를 수 있다. (클립을 풀 때 관절마다 부른다)
 //==============================================================================
-use crate::base::trigonometry;
-
 // slerp 대신 선형으로 섞는 문턱. (Quaternion::slerp 와 같다)
 const SLERP_LINEAR_THRESHOLD: f64 = 0.9995;
 
@@ -100,10 +98,10 @@ pub(crate) fn slerp_quaternion(from: [f64; 4], to: [f64; 4], ratio: f64) -> [f64
 	let mut from_weight = 1.0 - ratio;
 	let mut to_weight = ratio;
 	if dot_product < SLERP_LINEAR_THRESHOLD {
-		let angle = trigonometry::acos(dot_product);
-		let sine_angle = trigonometry::sin(angle);
-		from_weight = trigonometry::sin((1.0 - ratio) * angle) / sine_angle;
-		to_weight = trigonometry::sin(ratio * angle) / sine_angle;
+		let angle = dot_product.acos();
+		let sine_angle = angle.sin();
+		from_weight = ((1.0 - ratio) * angle).sin() / sine_angle;
+		to_weight = (ratio * angle).sin() / sine_angle;
 	}
 	normalize_quaternion([from[0] * from_weight + to[0] * to_weight, from[1] * from_weight + to[1] * to_weight, from[2] * from_weight + to[2] * to_weight, from[3] * from_weight + to[3] * to_weight])
 }
