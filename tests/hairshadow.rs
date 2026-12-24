@@ -71,6 +71,23 @@ fn measure(pixels: &[u8], base_pixels: &[u8]) -> Area {
 }
 
 //==============================================================================
+/// 두 길의 화면을 견준 화소 수와 채널의 가장 큰 차이. (채널마다 2 까지는 같은 것으로 센다)
+/// - 화면 공간 길은 머리카락 깊이를 겹선형으로 읽는다. 한 칸 걸러 비는 디더에서는 GPU 의 자리 반올림만큼 옆 칸이 섞여 색이 1 쯤 갈린다. (리눅스 메사 llvmpipe)
+//==============================================================================
+fn measure_path_difference(pixels: &[u8], other_pixels: &[u8]) -> (i32, i32) {
+	let mut count = 0;
+	let mut largest = 0;
+	for (pixel, other_pixel) in pixels.chunks(4).zip(other_pixels.chunks(4)) {
+		let difference = (0..3).map(|channel| (i32::from(pixel[channel]) - i32::from(other_pixel[channel])).abs()).max().unwrap_or(0);
+		largest = largest.max(difference);
+		if difference > 2 {
+			count += 1;
+		}
+	}
+	(count, largest)
+}
+
+//==============================================================================
 /// 화면 화소. (왼쪽 아래 원점, 화소 자리로)
 //==============================================================================
 fn read_at(pixels: &[u8], x: usize, y: usize) -> [i32; 3] {
@@ -144,6 +161,7 @@ struct PathMeasure {
 	area_list: [Area; 2],
 	/// 두 길끼리 다른 화소 수.
 	difference: i32,
+	path_difference: (i32, i32),
 	pixels_list: [Vec<u8>; 2],
 }
 
@@ -206,7 +224,7 @@ impl Stage<'_> {
 	fn measure_paths(&self, renderer: &mut ToonRenderer, item_list: &[Item], frame: &Frame) -> PathMeasure {
 		let base_pixels = self.draw_items(renderer, &unmark(item_list), frame, None);
 		let pixels_list = PATH_LIST.map(|path| self.draw_items(renderer, item_list, &Frame { settings: HairShadowSettings { path: Some(path), ..frame.settings }, ..*frame }, None));
-		PathMeasure { area_list: [measure(&pixels_list[0], &base_pixels), measure(&pixels_list[1], &base_pixels)], difference: measure(&pixels_list[0], &pixels_list[1]).count, pixels_list }
+		PathMeasure { area_list: [measure(&pixels_list[0], &base_pixels), measure(&pixels_list[1], &base_pixels)], difference: measure(&pixels_list[0], &pixels_list[1]).count, path_difference: measure_path_difference(&pixels_list[0], &pixels_list[1]), pixels_list }
 	}
 }
 
@@ -235,7 +253,7 @@ fn main() {
 	let check_paths = |measured: &PathMeasure, rect: [i32; 4], share: f64, message: &str| {
 		check_area(&measured.area_list[0], rect, share, false, &format!("{}, 화면 공간", message));
 		check_area(&measured.area_list[1], rect, share, false, &format!("{}, 메시", message));
-		check(measured.difference <= 2 * ((rect[1] - rect[0]) + (rect[3] - rect[2])), &format!("{}, 두 길이 다른 화소 수 {}", message, measured.difference));
+		check(measured.path_difference.0 <= 2 * ((rect[1] - rect[0]) + (rect[3] - rect[2])), &format!("{}, 두 길이 다른 화소 수 {}, 채널의 가장 큰 차이 {}", message, measured.path_difference.0, measured.path_difference.1));
 	};
 	let check_nothing = |measured: &PathMeasure, message: &str| check(measured.area_list.iter().all(|area| area.count == 0), &format!("{} ({:?})", message, measured.area_list));
 
