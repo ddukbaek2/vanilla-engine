@@ -51,7 +51,7 @@ use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
-use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, LightBasis, ShadowMap, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
+use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, ReceivedLight, ShadowMap, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
 use crate::graphics3d::stencilstate::StencilState;
@@ -556,7 +556,7 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 이번 그리기가 받을 해 그림자. (원본 readShadowInput, set_shadow 나 set_shadow_map 으로 받은 것, 받지 않으면 None)
-	/// - set_shadow 의 행렬은 부른 때의 것이다. 깊이 텍스처와 해상도는 판이 다시 지은 것을 따른다. 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 행렬로 짓는다.
+	/// - set_shadow 로 받은 판의 값(빛 행렬, 치우침, 해상도, 칸)은 판과 나눠 들어 지금 것을 읽는다. 행렬은 깊이를 마지막으로 그린 때의 것이다. 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 행렬로 짓는다.
 	/// - 캐릭터 칸을 받을 수 없는 셰이더에는 장면 칸의 자리로 옮긴 행렬을 준다. (read_region_light_elements)
 	//==============================================================================
 	pub(crate) fn read_shadow_input(&self) -> Option<SkinnedShadowInput> {
@@ -578,10 +578,11 @@ impl SkinnedModelRenderer {
 			});
 		};
 		let target = received_shadow.target.get();
-		let read_light_elements = |light_view_projection_matrix: &Matrix4, light_basis: &LightBasis| {
-			if self.is_relative_pass { create_relative_light_view_projection_matrix(light_basis, self.render_origin).elements } else { light_view_projection_matrix.elements }
+		let received = received_shadow.received.borrow();
+		let read_light_elements = |light: &ReceivedLight| {
+			if self.is_relative_pass { create_relative_light_view_projection_matrix(&light.light_basis, self.render_origin).elements } else { light.light_view_projection_matrix.elements }
 		};
-		let source_elements = read_light_elements(&received_shadow.light_view_projection_matrix, &received_shadow.light_basis);
+		let source_elements = read_light_elements(&received.light);
 		let regions = target.read_shadow_regions();
 		let mut shadow_input = SkinnedShadowInput {
 			depth_texture: target.depth_texture,
@@ -589,7 +590,7 @@ impl SkinnedModelRenderer {
 			source_elements,
 			texel_size: 1.0 / target.resolution as f64,
 			resolution: target.resolution,
-			light_angular_radius: received_shadow.light_angular_radius,
+			light_angular_radius: received.light_angular_radius,
 			depth_range: read_shadow_depth_range(&source_elements),
 			regions,
 			character_input: None,
@@ -603,12 +604,11 @@ impl SkinnedModelRenderer {
 			return Some(shadow_input);
 		}
 		let shadow_filter = self.shadow_filter.get();
-		let character_matrix = &received_shadow.character_light_view_projection_matrix;
-		let character_elements = read_light_elements(character_matrix, &received_shadow.character_light_basis);
+		let character_elements = read_light_elements(&received.character_light);
 		shadow_input.character_input = Some(SkinnedCharacterShadowInput {
 			light_elements: character_elements,
-			bias: read_shadow_bias(character_matrix, target.character_resolution, received_shadow.depth_bias, received_shadow.normal_bias, read_shadow_filter_radius(shadow_filter)),
-			filter_settings: read_shadow_filter_settings(&Matrix4 { elements: character_elements }, target.character_resolution, shadow_filter, received_shadow.light_angular_radius),
+			bias: read_shadow_bias(&received.character_light.light_view_projection_matrix, target.character_resolution, received.depth_bias, received.normal_bias, read_shadow_filter_radius(shadow_filter)),
+			filter_settings: read_shadow_filter_settings(&Matrix4 { elements: character_elements }, target.character_resolution, shadow_filter, received.light_angular_radius),
 			texel_size: 1.0 / target.character_resolution as f64,
 			depth_range: read_shadow_depth_range(&character_elements),
 		});
@@ -917,13 +917,14 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	/// 점광과 스포트라이트 그림자의 유니폼 적용. (원본 applyLocalShadowUniforms, 장면 빛이 받는 아틀라스의 칸 자리와 깊이 텍스처)
 	/// - 칸 자리의 뜻은 툰 렌더러의 프레임 블록과 같다. (localShadowAtlas 는 격자 수, 칸 크기, 텍셀 크기, 세기, 점광마다 pointLightShadowSlots 는 칸 번호 + 1)
+	/// - 빛의 자리와 칸 나눔은 깊이를 마지막으로 그린 때의 것이다. (ReceivedAtlasValues)
 	//==============================================================================
 	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment) {
 		let Some(shadow_atlas) = light_environment.get_received_shadow_atlas() else {
 			return;
 		};
-		// 해상도나 칸 나눔이 바뀐 아틀라스는 지금 판으로 읽는다. (원본은 아틀라스에서 바로 읽는다)
 		let target = shadow_atlas.target.get();
+		let received = shadow_atlas.received.borrow();
 		let resolution = target.resolution.max(1) as f64;
 		let render_origin = self.render_origin;
 		let mut position_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS * 4];
@@ -931,7 +932,7 @@ impl SkinnedModelRenderer {
 		let mut up_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS * 4];
 		let mut tile_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS];
 		let mut slot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS];
-		for (slot, light) in shadow_atlas.light_list.iter().take(SHADOW_ATLAS_MAXIMUM_LIGHTS).enumerate() {
+		for (slot, light) in received.light_list.iter().take(SHADOW_ATLAS_MAXIMUM_LIGHTS).enumerate() {
 			if light.light_index < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
 				slot_values[light.light_index] = (slot + 1) as f32;
 			}
@@ -947,7 +948,7 @@ impl SkinnedModelRenderer {
 			tile_values[slot] = light.first_tile as f32;
 		}
 		unsafe {
-			gl.uniform_4_f64(shader_program.get_uniform_location(gl, "localShadowAtlas").as_ref(), target.grid_size as f64, target.tile_size as f64 / resolution, 1.0 / resolution, light_environment.get_shadow_atlas_strength().clamp(0.0, 1.0));
+			gl.uniform_4_f64(shader_program.get_uniform_location(gl, "localShadowAtlas").as_ref(), received.grid_size as f64, received.tile_size as f64 / resolution, 1.0 / resolution, light_environment.get_shadow_atlas_strength().clamp(0.0, 1.0));
 			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowPositions[0]").as_ref(), &position_values);
 			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowForwards[0]").as_ref(), &forward_values);
 			gl.uniform_4_f32_slice(shader_program.get_uniform_location(gl, "localShadowUps[0]").as_ref(), &up_values);
@@ -1588,7 +1589,8 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 받을 그림자 설정. (ShadowMap 객체로, ToonRenderer::set_shadow 와 같은 꼴, set_shadow_map 과 set_shadow_strength 를 대신한다, 원본 setShadow)
-	/// - 행렬, 해상도, 치우침, 빛 각반지름, 칸 자리를 판에서 읽는다. 행렬은 부른 때의 것이라 판의 빛 행렬을 옮긴 프레임은 다시 부른다. 해상도가 바뀌어 깊이 텍스처가 새것이 되면 다음 그리기가 스스로 바꿔 든다.
+	/// - 행렬, 해상도, 치우침, 빛 각반지름, 칸 자리를 판에서 읽는다. 한 번만 걸면 된다. 판의 빛 행렬(ShadowMap::update_light_matrix)이나 다른 값을 바꾸면 다음 그리기가 스스로 따라간다.
+	///   빛 행렬은 깊이를 마지막으로 그린 때(ShadowMap::begin_render)의 것으로 읽는다. 빛을 옮기고 깊이를 다시 그리지 않은 프레임에도 그림자가 어긋나지 않는다.
 	/// - 캐릭터 칸을 켠 판(ShadowMap::set_character_shadow_enabled)은 이 함수로 준다. 장면 칸은 칸을 켜지 않은 판과 같은 자리에 그림자가 진다. 캐릭터 칸은 set_receives_character_shadow(true) 뒤의 그리기가 받는다.
 	/// - set_render_origin 으로 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 행렬을 스스로 짓는다.
 	///

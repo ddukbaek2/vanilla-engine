@@ -48,12 +48,9 @@
 //! assert_eq!(light_environment.get_point_light_count(), 1);
 //! ```
 //==============================================================================
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-
-use crate::base::matrix4::Matrix4;
-use crate::core::graphic::GlTexture;
 
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::environmentmap::EnvironmentMap;
@@ -62,7 +59,7 @@ use crate::graphics3d::lightprobegroup::LightProbeGroup;
 use crate::graphics3d::reflectionprobe::ReflectionProbeGroup;
 use crate::graphics3d::sphericalharmonics::{read_irradiance_vector_scale_list, rotate_irradiance_vectors};
 use crate::graphics3d::shader::IndirectMode;
-use crate::graphics3d::shadowmap::{read_point_light_shadow_near, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowMap, ShadowTarget};
+use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ReceivedAtlasValues, ReceivedShadowValues, ShadowAtlas, ShadowAtlasLightSource, ShadowMap, ShadowTarget};
 
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 모든 셰이딩 모형이 같다)
 pub const LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS: usize = 8;
@@ -216,11 +213,11 @@ pub struct LightEnvironment {
 	is_point_light_limit_quality_following: Cell<bool>,
 	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
 	applied_quality_change_serial: Cell<Option<u64>>,
-	/// 받을 해 그림자 판. (받을 때 읽은 값, 없으면 None)
+	/// 받을 해 그림자 판. (판과 나눠 드는 값, 없으면 None)
 	shadow_map: Option<ReceivedShadowMap>,
 	/// 해 그림자 세기.
 	shadow_strength: f64,
-	/// 받을 점광과 스포트라이트 그림자 아틀라스. (받을 때 읽은 값, 없으면 None)
+	/// 받을 점광과 스포트라이트 그림자 아틀라스. (아틀라스와 나눠 드는 값, 없으면 None)
 	shadow_atlas: Option<ReceivedShadowAtlas>,
 	/// 아틀라스 그림자 세기.
 	shadow_atlas_strength: f64,
@@ -301,56 +298,34 @@ pub struct LightFog {
 }
 
 //==============================================================================
-/// 장면 빛이 받은 해 그림자 판. (원본은 ShadowMap 객체를 쥔다, set_shadow_map 때 판에서 읽은 값)
+/// 받은 해 그림자 판. (원본은 ShadowMap 객체를 쥔다, 러스트는 판과 나눠 드는 두 값을 쥐어 판이 바뀐 것을 그대로 읽는다)
 //==============================================================================
 #[derive(Clone, Debug)]
 pub(crate) struct ReceivedShadowMap {
-	/// 판과 나눠 드는 판 자리. (해상도를 바꿔 다시 지은 것을 렌더러가 알아본다)
+	/// 판 자리. (깊이 텍스처, 해상도, 캐릭터 칸 한 변)
 	pub(crate) target: Rc<Cell<ShadowTarget>>,
-	pub(crate) depth_texture: GlTexture,
-	pub(crate) light_view_projection_matrix: Matrix4,
-	pub(crate) light_basis: LightBasis,
-	pub(crate) resolution: i32,
-	pub(crate) depth_bias: f64,
-	pub(crate) normal_bias: f64,
-	pub(crate) light_angular_radius: f64,
-	/// 캐릭터 칸의 빛 행렬과 그 바탕. (칸이 있는지는 target 의 character_resolution)
-	pub(crate) character_light_view_projection_matrix: Matrix4,
-	pub(crate) character_light_basis: LightBasis,
+	/// 받는 값. (두 칸의 빛 행렬과 바탕, 치우침, 빛 각반지름, 바뀔 때마다 오르는 번호)
+	pub(crate) received: Rc<RefCell<ReceivedShadowValues>>,
 }
 
 impl ReceivedShadowMap {
 	//==============================================================================
-	/// 판의 지금 값 읽기. (장면 빛과 스킨 모형 렌더러의 set_shadow 가 같이 쓴다)
+	/// 판과 나눠 드는 값 쥐기. (장면 빛과 스킨 모형 렌더러의 set_shadow 가 같이 쓴다)
 	//==============================================================================
 	pub(crate) fn new(shadow_map: &ShadowMap) -> ReceivedShadowMap {
-		ReceivedShadowMap {
-			target: shadow_map.get_shared_target(),
-			depth_texture: shadow_map.get_depth_texture(),
-			light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(),
-			light_basis: *shadow_map.get_light_basis(),
-			resolution: shadow_map.get_resolution(),
-			depth_bias: shadow_map.get_depth_bias(),
-			normal_bias: shadow_map.get_normal_bias(),
-			light_angular_radius: shadow_map.get_light_angular_radius(),
-			character_light_view_projection_matrix: *shadow_map.get_character_light_view_projection_matrix(),
-			character_light_basis: *shadow_map.get_character_light_basis(),
-		}
+		ReceivedShadowMap { target: shadow_map.get_shared_target(), received: shadow_map.get_shared_received() }
 	}
 }
 
 //==============================================================================
-/// 장면 빛이 받은 점광과 스포트라이트 그림자 아틀라스. (원본은 ShadowAtlas 객체를 쥔다, set_shadow_atlas 때 아틀라스에서 읽은 값)
+/// 받은 점광과 스포트라이트 그림자 아틀라스. (원본은 ShadowAtlas 객체를 쥔다, 러스트는 아틀라스와 나눠 드는 두 값을 쥔다)
 //==============================================================================
 #[derive(Clone, Debug)]
 pub(crate) struct ReceivedShadowAtlas {
-	/// 아틀라스와 나눠 드는 판 자리. (해상도나 칸 나눔이 바뀐 것을 렌더러가 알아본다)
+	/// 판 자리. (깊이 텍스처, 해상도)
 	pub(crate) target: Rc<Cell<ShadowTarget>>,
-	pub(crate) depth_texture: GlTexture,
-	pub(crate) light_list: Vec<ShadowAtlasLight>,
-	pub(crate) grid_size: i32,
-	pub(crate) tile_size: i32,
-	pub(crate) resolution: i32,
+	/// 받는 값. (빛과 칸 나눔, 바뀔 때마다 오르는 번호)
+	pub(crate) received: Rc<RefCell<ReceivedAtlasValues>>,
 }
 
 impl Default for LightEnvironment {
@@ -1398,7 +1373,7 @@ impl LightEnvironment {
 
 	//==============================================================================
 	/// 받을 해 그림자 판 설정. (ShadowMap 이나 None, 세기 0 ~ 1, 그림자 판 번호가 오른다)
-	/// - 판의 판 자리와 지금 빛 행렬, 치우침을 읽어 쥔다. (빛 행렬을 다시 정했으면 다시 건다, 원본은 판 객체를 쥔다)
+	/// - 한 번만 걸면 된다. 판의 빛 행렬이나 치우침, 해상도, 캐릭터 칸을 바꾸면 이 장면 빛을 읽는 렌더러가 다음 프레임을 시작할 때 따라간다.
 	///
 	/// # 인자
 	/// - `shadow_map`: 받을 ShadowMap. (None 이면 해 그림자를 받지 않는다)
@@ -1430,7 +1405,7 @@ impl LightEnvironment {
 	}
 
 	//==============================================================================
-	/// 받은 해 그림자 판 반환. (원본 getShadowMap, 받을 때 읽은 값, 없으면 None)
+	/// 받은 해 그림자 판 반환. (원본 getShadowMap, 판과 나눠 드는 값, 없으면 None)
 	//==============================================================================
 	pub(crate) fn get_received_shadow_map(&self) -> Option<&ReceivedShadowMap> {
 		self.shadow_map.as_ref()
@@ -1459,6 +1434,7 @@ impl LightEnvironment {
 	//==============================================================================
 	/// 받을 점광과 스포트라이트 그림자 아틀라스 설정. (ShadowAtlas 나 None, 세기 0 ~ 1, 그림자 판 번호가 오른다)
 	/// - 아틀라스는 이 장면 빛의 점광 목록으로 지은 것이어야 한다. (ShadowAtlas::update_lights(read_shadow_light_sources()))
+	/// - 한 번만 걸면 된다. update_lights 로 빛을 옮기거나 칸 나눔과 해상도를 바꾸면 이 장면 빛을 읽는 렌더러가 따라간다. (빛의 자리는 깊이를 마지막으로 그린 때의 것)
 	///
 	/// # 인자
 	/// - `shadow_atlas`: 받을 ShadowAtlas. (None 이면 점광 그림자를 받지 않는다)
@@ -1485,13 +1461,13 @@ impl LightEnvironment {
 	/// ```
 	//==============================================================================
 	pub fn set_shadow_atlas(&mut self, shadow_atlas: Option<&ShadowAtlas>, strength: f64) {
-		self.shadow_atlas = shadow_atlas.map(|shadow_atlas| ReceivedShadowAtlas { target: shadow_atlas.get_shared_target(), depth_texture: shadow_atlas.get_depth_texture(), light_list: shadow_atlas.get_lights().to_vec(), grid_size: shadow_atlas.get_grid_size(), tile_size: shadow_atlas.get_tile_size(), resolution: shadow_atlas.get_resolution() });
+		self.shadow_atlas = shadow_atlas.map(|shadow_atlas| ReceivedShadowAtlas { target: shadow_atlas.get_shared_target(), received: shadow_atlas.get_shared_received() });
 		self.shadow_atlas_strength = strength;
 		self.shadow_version += 1;
 	}
 
 	//==============================================================================
-	/// 받은 점광 그림자 아틀라스 반환. (원본 getShadowAtlas, 받을 때 읽은 값, 없으면 None)
+	/// 받은 점광 그림자 아틀라스 반환. (원본 getShadowAtlas, 아틀라스와 나눠 드는 값, 없으면 None)
 	//==============================================================================
 	pub(crate) fn get_received_shadow_atlas(&self) -> Option<&ReceivedShadowAtlas> {
 		self.shadow_atlas.as_ref()

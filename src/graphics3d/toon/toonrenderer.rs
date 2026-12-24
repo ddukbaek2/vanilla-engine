@@ -207,7 +207,7 @@ use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCac
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, local_shadow_glsl, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
-use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT};
+use crate::graphics3d::lightenvironment::{LightEnvironment, ReceivedShadowAtlas, ReceivedShadowMap, ToonPointLight, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT};
 use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_bytes, upload_light_environment, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
@@ -3588,9 +3588,12 @@ impl Default for ToonInstance {
 //==============================================================================
 #[derive(Clone, Debug)]
 struct ToonShadowInput {
-	/// 받은 맵의 판. (맵과 나눠 들어 해상도를 바꿔 다시 지은 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
-	target: Rc<Cell<ShadowTarget>>,
+	/// 받은 판. (판과 나눠 드는 값, 바뀐 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
+	shadow_map: ReceivedShadowMap,
+	/// 읽은 때의 받는 값 번호. (ReceivedShadowValues::version, 다르면 다시 읽는다)
+	received_version: u64,
 	depth_texture: GlTexture,
+	/// 깊이를 마지막으로 그린 때의 빛 행렬.
 	light_view_projection_matrix: Matrix4,
 	/// f64 로 든 광원 행렬의 바탕. (카메라 상대 렌더링의 그림자 행렬)
 	light_basis: LightBasis,
@@ -3607,9 +3610,42 @@ struct ToonShadowInput {
 	filter_settings: [f64; 4],
 	/// 캐릭터 칸. (칸이 있는 판만, 장면 칸과 같은 꼴로 그 칸의 행렬과 텍셀 크기를 쥔다, 원본 characterInput)
 	character_input: Option<ToonCharacterShadowInput>,
-	/// 캐릭터 칸의 행렬과 그 바탕. (판이 칸을 새로 지었을 때 다시 셈한다)
+	/// 캐릭터 칸의 행렬과 그 바탕. (깊이를 마지막으로 그린 때의 것)
 	character_light_view_projection_matrix: Matrix4,
 	character_light_basis: LightBasis,
+}
+
+impl ToonShadowInput {
+	//==============================================================================
+	/// 받은 판의 값 읽기. (원본 writeShadowInputValues, 받을 때와 판의 값이 바뀐 begin_frame)
+	//==============================================================================
+	fn new(shadow_map: &ReceivedShadowMap, strength: f64, shadow_filter: ShadowFilter) -> ToonShadowInput {
+		let target = shadow_map.target.get();
+		let received = shadow_map.received.borrow();
+		let light_view_projection_matrix = received.light.light_view_projection_matrix;
+		let character_light_view_projection_matrix = received.character_light.light_view_projection_matrix;
+		let resolution = target.resolution;
+		let depth_bias = received.depth_bias;
+		let normal_bias = received.normal_bias;
+		let light_angular_radius = received.light_angular_radius;
+		ToonShadowInput {
+			shadow_map: shadow_map.clone(),
+			received_version: received.version,
+			depth_texture: target.depth_texture,
+			light_view_projection_matrix,
+			light_basis: received.light.light_basis,
+			resolution,
+			strength,
+			depth_bias,
+			normal_bias,
+			light_angular_radius,
+			bias: read_shadow_bias(&light_view_projection_matrix, resolution, depth_bias, normal_bias, read_shadow_filter_radius(shadow_filter)),
+			filter_settings: read_shadow_filter_settings(&light_view_projection_matrix, resolution, shadow_filter, light_angular_radius),
+			character_input: read_character_shadow_input(&target, &character_light_view_projection_matrix, depth_bias, normal_bias, shadow_filter, light_angular_radius),
+			character_light_view_projection_matrix,
+			character_light_basis: received.character_light.light_basis,
+		}
+	}
 }
 
 //==============================================================================
@@ -3640,14 +3676,34 @@ pub type ToonFrameCamera = FrameCamera3D;
 /// 받을 점광과 스포트라이트 그림자. (ShadowAtlas 에서 읽은 값)
 //==============================================================================
 struct ToonLocalShadowInput {
-	/// 받은 아틀라스의 판. (아틀라스와 나눠 들어 해상도나 칸 나눔이 바뀐 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
-	target: Rc<Cell<ShadowTarget>>,
+	/// 받은 아틀라스. (아틀라스와 나눠 드는 값, 바뀐 것을 begin_frame 이 알아본다, 원본은 받은 객체를 든다)
+	shadow_atlas: ReceivedShadowAtlas,
+	/// 읽은 때의 받는 값 번호. (ReceivedAtlasValues::version, 다르면 다시 읽는다)
+	received_version: u64,
 	depth_texture: GlTexture,
+	/// 깊이를 마지막으로 그린 때의 빛.
 	light_list: Vec<ShadowAtlasLight>,
 	grid_size: f64,
 	tile_size: f64,
 	texel_size: f64,
 	strength: f64,
+}
+
+impl ToonLocalShadowInput {
+	//==============================================================================
+	/// 받은 아틀라스의 값 쓰기. (원본 writeLocalShadowInputValues, 받을 때와 아틀라스의 값이 바뀐 begin_frame, 빛 목록 칸은 다시 쓴다)
+	//==============================================================================
+	fn write_values(&mut self) {
+		let target = self.shadow_atlas.target.get();
+		let received = self.shadow_atlas.received.borrow();
+		let resolution = target.resolution.max(1) as f64;
+		self.received_version = received.version;
+		self.depth_texture = target.depth_texture;
+		self.light_list.clone_from(&received.light_list);
+		self.grid_size = received.grid_size as f64;
+		self.tile_size = received.tile_size as f64 / resolution;
+		self.texel_size = 1.0 / resolution;
+	}
 }
 
 // 시험이 세는 올림. (묶음 자리 올림, 블록 버퍼 올림(짓기와 내보낸 자리 다시 쓰기), 블록 bind_buffer_base, 선의 판 묶음 자리 올림, 선의 판 드로 콜)
@@ -6567,6 +6623,7 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue) -> ToonProgramPrewarm {
+		self.refresh_shadow_inputs(); // 건 뒤에 캐릭터 칸을 켠 판도 그 칸을 받는 변형으로 짓는다.
 		let mut request_list = queue.read_program_requests(gl, self, false);
 		append_point_lights_twins(&mut request_list, self.quality_light_feature_mask);
 		let line_program_list = request_list.line_program_list.clone();
@@ -6613,6 +6670,7 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue_with_options<'x, 'a: 'x, 'q: 'x>(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue<'a>, options: &ToonProgramPrewarmOptions<'_, 'q>) -> Result<ToonProgramPrewarm, String> {
+		self.refresh_shadow_inputs();
 		let request_list = self.expand_prewarm_requests(gl, queue, options)?;
 		let line_program_list = request_list.line_program_list.clone();
 		Ok(self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
@@ -10516,6 +10574,7 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 받을 점광과 스포트라이트 그림자 설정. (ShadowAtlas 나 None, 세기 0 ~ 1, 아틀라스는 기본 빛 묶음의 점광 목록으로 지은 것)
 	/// - 기본 빛 묶음의 장면 빛에 건다. (LightEnvironment::set_shadow_atlas 와 같다, 장면 빛에 바로 걸어도 다음 begin_frame 이 읽는다)
+	/// - 한 번만 걸면 된다. ShadowAtlas::update_lights 로 빛을 옮기거나 칸 나눔과 해상도를 바꾸면 begin_frame 이 따라간다. (빛의 자리는 깊이를 마지막으로 그린 때의 것)
 	///
 	/// # 인자
 	/// - `shadow_atlas`: ShadowAtlas 나 None.
@@ -10536,8 +10595,9 @@ impl ToonRenderer {
 		let light_environment = self.light_set.get_light_environment();
 		let strength = light_environment.get_shadow_atlas_strength();
 		self.local_shadow_input = light_environment.get_received_shadow_atlas().map(|shadow_atlas| {
-			let resolution = shadow_atlas.resolution.max(1) as f64;
-			ToonLocalShadowInput { target: shadow_atlas.target.clone(), depth_texture: shadow_atlas.depth_texture, light_list: shadow_atlas.light_list.clone(), grid_size: shadow_atlas.grid_size as f64, tile_size: shadow_atlas.tile_size as f64 / resolution, texel_size: 1.0 / resolution, strength: strength.clamp(0.0, 1.0) }
+			let mut local_shadow_input = ToonLocalShadowInput { shadow_atlas: shadow_atlas.clone(), received_version: 0, depth_texture: shadow_atlas.target.get().depth_texture, light_list: Vec::new(), grid_size: 1.0, tile_size: 1.0, texel_size: 1.0, strength: strength.clamp(0.0, 1.0) };
+			local_shadow_input.write_values();
+			local_shadow_input
 		});
 	}
 
@@ -10631,10 +10691,34 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 받을 그림자 설정. (ShadowMap 이나 None, 세기 0 ~ 1, 원본 기본 세기는 0.6)
 	/// - 기본 빛 묶음의 장면 빛에 건다. (LightEnvironment::set_shadow_map 과 같다, 장면 빛에 바로 걸어도 다음 begin_frame 이 읽는다)
+	/// - 한 번만 걸면 된다. ShadowMap 의 빛 행렬(update_light_matrix, update_character_light_matrix, fit_character_light_matrix), 치우침, 빛 각반지름, 해상도, 캐릭터 칸을 바꾸면 begin_frame 이 따라간다.
+	///   빛 행렬은 깊이를 마지막으로 그린 때의 것으로 읽는다. 빛을 옮기고 깊이를 다시 그리지 않은 프레임에도 그림자가 어긋나지 않는다.
 	///
 	/// # 인자
 	/// - `shadow_map`: 받을 ShadowMap. (None 이면 그림자를 받지 않는다)
 	/// - `strength`: 그림자 세기 0 ~ 1.
+	///
+	/// # 예제
+	/// 한 번만 걸고 프레임마다 해를 돌리기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, GlContext, Matrix4, ShadowMap, ToonDrawOptions, ToonMesh, ToonRenderer, Vector3};
+	///
+	/// fn draw_turning_sun(gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D, mesh: &ToonMesh) -> Result<(), String> {
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024)?;
+	/// 	renderer.set_shadow(Some(&shadow_map), 0.8);
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	for frame_index in 0..3 {
+	/// 		let angle = frame_index as f64 * 0.3;
+	/// 		shadow_map.update_light_matrix(Vector3::zero(), Vector3::create(angle.sin(), -1.0, -angle.cos()), 5.0, 0.5, 30.0);
+	/// 		queue.clear();
+	/// 		queue.add_mesh(mesh, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 		queue.draw_shadows(gl, renderer, &shadow_map);
+	/// 		queue.draw(gl, renderer, camera);
+	/// 	}
+	/// 	shadow_map.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
 	pub fn set_shadow(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
 		let light_environment = self.light_set.get_light_environment_mut();
@@ -10651,26 +10735,18 @@ impl ToonRenderer {
 		let shadow_filter = self.shadow_filter;
 		let light_environment = self.light_set.get_light_environment();
 		let strength = light_environment.get_shadow_strength();
-		self.shadow_input = light_environment.get_received_shadow_map().map(|shadow_map| {
-			let light_view_projection_matrix = shadow_map.light_view_projection_matrix;
-			let resolution = shadow_map.resolution;
-			let depth_bias = shadow_map.depth_bias;
-			let normal_bias = shadow_map.normal_bias;
-			let light_angular_radius = shadow_map.light_angular_radius;
-			let character_input = read_character_shadow_input(&shadow_map.target.get(), &shadow_map.character_light_view_projection_matrix, depth_bias, normal_bias, shadow_filter, light_angular_radius);
-			ToonShadowInput { target: shadow_map.target.clone(), depth_texture: shadow_map.depth_texture, light_view_projection_matrix, light_basis: shadow_map.light_basis, resolution, strength, depth_bias, normal_bias, light_angular_radius, bias: read_shadow_bias(&light_view_projection_matrix, resolution, depth_bias, normal_bias, read_shadow_filter_radius(shadow_filter)), filter_settings: read_shadow_filter_settings(&light_view_projection_matrix, resolution, shadow_filter, light_angular_radius), character_input, character_light_view_projection_matrix: shadow_map.character_light_view_projection_matrix, character_light_basis: shadow_map.character_light_basis }
-		});
+		self.shadow_input = light_environment.get_received_shadow_map().map(|shadow_map| ToonShadowInput::new(shadow_map, strength, shadow_filter));
 	}
 
 	//==============================================================================
-	/// 받은 해 그림자의 치우침과 거르기 값을 지금 거르기와 판으로 다시 셈하기. (거르기를 바꿀 때와 판을 다시 지었을 때)
+	/// 받은 해 그림자의 치우침과 거르기 값을 지금 거르기로 다시 셈하기. (거르기를 바꿀 때)
 	//==============================================================================
 	fn refresh_shadow_input_values(&mut self) {
 		let shadow_filter = self.shadow_filter;
 		if let Some(shadow_input) = self.shadow_input.as_mut() {
 			shadow_input.bias = read_shadow_bias(&shadow_input.light_view_projection_matrix, shadow_input.resolution, shadow_input.depth_bias, shadow_input.normal_bias, read_shadow_filter_radius(shadow_filter));
 			shadow_input.filter_settings = read_shadow_filter_settings(&shadow_input.light_view_projection_matrix, shadow_input.resolution, shadow_filter, shadow_input.light_angular_radius);
-			shadow_input.character_input = read_character_shadow_input(&shadow_input.target.get(), &shadow_input.character_light_view_projection_matrix, shadow_input.depth_bias, shadow_input.normal_bias, shadow_filter, shadow_input.light_angular_radius);
+			shadow_input.character_input = read_character_shadow_input(&shadow_input.shadow_map.target.get(), &shadow_input.character_light_view_projection_matrix, shadow_input.depth_bias, shadow_input.normal_bias, shadow_filter, shadow_input.light_angular_radius);
 		}
 	}
 
@@ -11064,8 +11140,8 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 받은 그림자 판이 해상도를 바꿨으면 새 텍스처로 다시 받기. (원본 refreshShadowInputs, begin_frame 이 부른다, 기본 빛 묶음의 장면 빛이 받는 그림자를 바꿨으면 그것을 먼저 받는다, ShadowMap::set_resolution, ShadowAtlas::set_resolution 이나 품질 따름으로 판을 다시 지었을 때, 아틀라스는 칸 나눔이 바뀌었을 때도)
-	/// - 러스트는 받은 객체를 들 수 없어 맵과 나눠 든 판(Rc<Cell<ShadowTarget>>)을 견준다. 빛 행렬과 아틀라스 빛 목록은 set_shadow, set_local_shadows 때의 것 그대로다.
+	/// 받은 그림자 판의 값이 바뀌었으면 따라가기. (원본 refreshShadowInputs, begin_frame 이 부른다, 기본 빛 묶음의 장면 빛이 받는 그림자를 바꿨으면 그것을 먼저 받는다)
+	/// - 판과 아틀라스의 받는 값 번호(version)를 견준다. 바뀐 것이 없으면 아무것도 하지 않는다.
 	//==============================================================================
 	fn refresh_shadow_inputs(&mut self) {
 		let shadow_version = self.light_set.get_light_environment().get_shadow_version();
@@ -11074,29 +11150,18 @@ impl ToonRenderer {
 			self.apply_shadow_input();
 			self.apply_local_shadow_input();
 		}
-		let mut is_shadow_changed = false;
+		let shadow_filter = self.shadow_filter;
 		if let Some(shadow_input) = self.shadow_input.as_mut() {
-			let target = shadow_input.target.get();
-			let character_resolution = shadow_input.character_input.map_or(0, |character_input| character_input.resolution);
-			if target.depth_texture != shadow_input.depth_texture || target.resolution != shadow_input.resolution || target.character_resolution != character_resolution {
-				shadow_input.depth_texture = target.depth_texture;
-				shadow_input.resolution = target.resolution;
-				is_shadow_changed = true;
+			let received_version = shadow_input.shadow_map.received.borrow().version;
+			if received_version != shadow_input.received_version {
+				*shadow_input = ToonShadowInput::new(&shadow_input.shadow_map, shadow_input.strength, shadow_filter);
+				self.renderer.mark_frame_changed();
 			}
 		}
-		if is_shadow_changed {
-			self.refresh_shadow_input_values();
-			self.renderer.mark_frame_changed();
-		}
 		if let Some(local_shadow_input) = self.local_shadow_input.as_mut() {
-			let target = local_shadow_input.target.get();
-			let resolution = target.resolution.max(1) as f64;
-			let tile_size = target.tile_size as f64 / resolution;
-			if target.depth_texture != local_shadow_input.depth_texture || target.grid_size as f64 != local_shadow_input.grid_size || tile_size != local_shadow_input.tile_size {
-				local_shadow_input.depth_texture = target.depth_texture;
-				local_shadow_input.grid_size = target.grid_size as f64;
-				local_shadow_input.tile_size = tile_size;
-				local_shadow_input.texel_size = 1.0 / resolution;
+			let received_version = local_shadow_input.shadow_atlas.received.borrow().version;
+			if received_version != local_shadow_input.received_version {
+				local_shadow_input.write_values();
 				self.renderer.mark_frame_changed();
 			}
 		}

@@ -705,6 +705,68 @@ pub(crate) struct LightBasis {
 }
 
 //==============================================================================
+/// 해 그림자 칸 하나를 받는 쪽이 읽을 빛. (원본 #receivedLight, 깊이를 마지막으로 그린 때의 행렬과 바탕, 판을 지은 뒤 그린 적이 없으면 지금 것)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReceivedLight {
+	pub(crate) light_view_projection_matrix: Matrix4,
+	pub(crate) light_basis: LightBasis,
+	/// 판을 지은 뒤 이 칸에 깊이를 그린 적이 있는지.
+	is_drawn: bool,
+}
+
+impl ReceivedLight {
+	//==============================================================================
+	/// 행렬과 바탕 쓰기. (원본 writeReceivedLight, 받는 렌더러가 읽는 값이 하나라도 바뀌었으면 true)
+	//==============================================================================
+	fn write(&mut self, light_view_projection_matrix: &Matrix4, light_basis: &LightBasis) -> bool {
+		let is_same = self.light_view_projection_matrix.elements == light_view_projection_matrix.elements
+			&& self.light_basis.translation == light_basis.translation
+			&& self.light_basis.rotation == light_basis.rotation
+			&& self.light_basis.projection_matrix.elements == light_basis.projection_matrix.elements;
+		self.light_view_projection_matrix = *light_view_projection_matrix;
+		self.light_basis = *light_basis;
+		!is_same
+	}
+}
+
+//==============================================================================
+/// 해 그림자 판을 받는 쪽이 읽는 값. (Rc<RefCell> 로 판을 받은 장면 빛과 렌더러가 나눠 든다, 원본은 받은 ShadowMap 객체에서 읽는다)
+/// - version 이 앞서 읽은 것과 다르면 다시 읽는다. 깊이 텍스처와 칸 자리는 ShadowTarget 에 있고, 그것이 바뀌어도 version 이 오른다.
+//==============================================================================
+#[derive(Clone, Debug)]
+pub(crate) struct ReceivedShadowValues {
+	/// 값이 바뀔 때마다 오르는 번호.
+	pub(crate) version: u64,
+	/// 장면 칸의 빛.
+	pub(crate) light: ReceivedLight,
+	/// 캐릭터 칸의 빛. (칸이 있는지는 ShadowTarget 의 character_resolution)
+	pub(crate) character_light: ReceivedLight,
+	/// 깊이 치우침. (그림자 텍셀 단위)
+	pub(crate) depth_bias: f64,
+	/// 노멀 치우침. (그림자 텍셀 단위)
+	pub(crate) normal_bias: f64,
+	/// PCSS 빛 각반지름. (라디안)
+	pub(crate) light_angular_radius: f64,
+}
+
+//==============================================================================
+/// 그림자 아틀라스를 받는 쪽이 읽는 값. (Rc<RefCell> 로 아틀라스를 받은 장면 빛과 렌더러가 나눠 든다, 원본 #receivedLayout)
+/// - 빛과 칸 나눔은 깊이를 마지막으로 그린 때의 것이고, 판을 지은 뒤 그린 적이 없으면 지금 것이다.
+//==============================================================================
+#[derive(Clone, Debug)]
+pub(crate) struct ReceivedAtlasValues {
+	/// 값이 바뀔 때마다 오르는 번호. (깊이 텍스처가 바뀌어도 오른다)
+	pub(crate) version: u64,
+	pub(crate) light_list: Vec<ShadowAtlasLight>,
+	pub(crate) grid_size: i32,
+	/// 칸 한 변. (픽셀)
+	pub(crate) tile_size: i32,
+	/// 판을 지은 뒤 깊이를 그린 적이 있는지.
+	is_drawn: bool,
+}
+
+//==============================================================================
 /// 광원 행렬의 바탕 짓기. (투영, 보기의 돌림, f64 이동, 초점)
 /// - 보기의 돌림은 f32 보기 행렬의 칸 그대로다. 이동은 눈의 f64 자리와 그 돌림으로 다시 셈하고 x, y 를 텍셀 크기로 맞춘다. (update_light_matrix 의 텍셀 스냅과 같은 셈)
 /// - eye 가 None 이면 보기 행렬의 f32 이동을 그대로 쓴다. (update_light_matrix 전)
@@ -763,6 +825,13 @@ pub(crate) fn create_relative_light_view_projection_matrix(light_basis: &LightBa
 	let mut view_projection_matrix = light_basis.projection_matrix;
 	view_projection_matrix.multiply(&view_matrix);
 	view_projection_matrix
+}
+
+//==============================================================================
+/// 아틀라스의 두 빛이 같은 깊이를 그리는지. (원본 isSameAtlasLightView, 자리, 보는 쪽, 위쪽, 반각, 가깝고 먼 거리, 빛 목록에서의 차례와 칸 번호는 보지 않는다)
+//==============================================================================
+fn is_same_atlas_light_view(first: &ShadowAtlasLight, second: &ShadowAtlasLight) -> bool {
+	first.tangent == second.tangent && first.near == second.near && first.far == second.far && first.position == second.position && first.forward == second.forward && first.up == second.up
 }
 
 //==============================================================================
@@ -859,6 +928,9 @@ fn read_enclosing_sphere(bounds_list: &[CharacterShadowBounds]) -> CharacterShad
 ///   드리우기는 그리기 꼴 casts_character_shadow, 받기는 receives_character_shadow 다. (DrawQueue3D::draw_shadows 가 두 칸을 그린다, 줄 없이는 ToonRenderer::begin_character_shadow_pass)
 ///   칸 크기는 품질 항목 CharacterShadowResolution 을 따른다. (낮음과 보통은 0 이라 칸이 없다, set_character_resolution 으로 정하면 그 값)
 ///   칸을 켠 판은 ToonRenderer 로 그리는 툰과 LitMaterial, SkinnedModelRenderer 와 HumanSkinRenderer 가 set_shadow(이 객체)로 받는다. 깊이 텍스처를 직접 넘기는 SkinnedModelRenderer::set_shadow_map 은 텍스처 전체를 한 칸으로 읽으므로 칸을 켜지 않은 판에만 쓴다.
+/// - 받는 쪽 따라가기: set_shadow 는 한 번만 걸면 된다. 판의 값(빛 행렬, 치우침, 빛 각반지름, 해상도, 캐릭터 칸)을 바꾸면 받는 렌더러가 다음 프레임을 시작할 때 따라간다.
+///   빛 행렬은 깊이를 마지막으로 그린 때(begin_render, begin_character_render)의 것으로 읽는다. 빛을 옮기고 깊이를 다시 그리지 않은 프레임(ShadowUpdateMode::Interval 의 사이 프레임 같은)에도 깊이 판과 읽는 자리가 어긋나지 않는다.
+///   판을 지은 뒤(해상도를 바꾼 뒤도) 깊이를 그린 적이 없으면 지금 빛 행렬로 읽는다.
 ///
 /// # 예제
 /// 한 프레임의 그림자 깊이 패스를 그리고 본 패스 렌더러에 섀도우 맵 넘기기
@@ -888,16 +960,12 @@ pub struct ShadowMap {
 	light_view_projection_matrix: Matrix4,
 	/// f64 로 든 광원 행렬의 바탕. (원본 #lightBasis, 카메라 상대 렌더링)
 	light_basis: LightBasis,
-	/// 깊이 치우침. (그림자 텍셀 단위)
-	depth_bias: f64,
-	/// 노멀 치우침. (그림자 텍셀 단위)
-	normal_bias: f64,
+	/// 받는 쪽이 읽는 값. (두 칸의 빛, 치우침, 빛 각반지름, 받은 장면 빛과 렌더러와 나눠 든다)
+	received: Rc<RefCell<ReceivedShadowValues>>,
 	/// 초점을 끊어 옮기는 월드 칸. (원본 focusStep, 0 이면 끊지 않고 텍셀 맞춤만)
 	focus_step: f64,
 	/// 갱신 방식과 구운 판. (원본 createShadowCache)
 	shadow_cache: RefCell<ShadowCache>,
-	/// PCSS 빛 각반지름. (라디안)
-	light_angular_radius: f64,
 	/// 해상도가 품질 항목 ShadowResolution 을 따르는지. (new_from_quality 로 지으면 따름, set_resolution 을 부르면 끈다)
 	is_resolution_quality_following: Cell<bool>,
 	/// 마지막으로 건 품질 설정의 바뀜 차례 번호. (None 이면 다음에 건다)
@@ -934,7 +1002,9 @@ impl ShadowMap {
 		let (framebuffer, depth_texture) = create_depth_target(gl, resolution, resolution)?;
 		let identity_matrix = Matrix4::create_identity();
 		let light_basis = create_light_basis(&identity_matrix, &identity_matrix, None, [0.0; 3]);
-		Ok(ShadowMap { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), light_view_projection_matrix: identity_matrix, light_basis, depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)), light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, is_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None), is_character_shadow_enabled: Cell::new(false), character_requested_resolution: Cell::new(DEFAULT_CHARACTER_SHADOW_RESOLUTION), is_character_resolution_quality_following: Cell::new(true), applied_character_quality_change_serial: Cell::new(None), character_shadow_cache: RefCell::new(ShadowCache::new(0)), character_light_view_projection_matrix: identity_matrix, character_light_basis: light_basis })
+		let received_light = ReceivedLight { light_view_projection_matrix: identity_matrix, light_basis, is_drawn: false };
+		let received = ReceivedShadowValues { version: 0, light: received_light, character_light: received_light, depth_bias: DEFAULT_SHADOW_DEPTH_BIAS, normal_bias: DEFAULT_SHADOW_NORMAL_BIAS, light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS };
+		Ok(ShadowMap { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), light_view_projection_matrix: identity_matrix, light_basis, received: Rc::new(RefCell::new(received)), focus_step: 0.0, shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None), is_character_shadow_enabled: Cell::new(false), character_requested_resolution: Cell::new(DEFAULT_CHARACTER_SHADOW_RESOLUTION), is_character_resolution_quality_following: Cell::new(true), applied_character_quality_change_serial: Cell::new(None), character_shadow_cache: RefCell::new(ShadowCache::new(0)), character_light_view_projection_matrix: identity_matrix, character_light_basis: light_basis })
 	}
 
 	//==============================================================================
@@ -981,6 +1051,8 @@ impl ShadowMap {
 	/// - light_direction 은 빛이 나아가는 방향, extent 는 초점 기준 절반 커버 범위다.
 	/// - 광원 눈은 초점에서 빛 반대쪽으로 (near_distance + far_distance) / 2 만큼 떨어지고, 위쪽은 Vector3::up() 이다.
 	///   빛 방향의 y 성분 절댓값이 0.99 를 넘으면(거의 바로 위나 아래로) 위쪽을 z 축(0, 0, 1)으로 바꾼다.
+	/// - 이 판을 받는 렌더러(ToonRenderer::set_shadow, SkinnedModelRenderer::set_shadow, LightEnvironment::set_shadow_map)는 다시 걸지 않아도 된다. 이 행렬로 깊이를 그린 다음 프레임부터 스스로 따라간다.
+	/// - 깊이를 그리기(DrawQueue3D::draw_shadows, ToonRenderer::begin_shadow_pass, begin_render) 전에 부른다.
 	///
 	/// # 인자
 	/// - `focus_position`: 그림자를 덮을 가운데. (월드)
@@ -1021,6 +1093,7 @@ impl ShadowMap {
 			near_distance = (near_distance - focus_step).max(near_distance * 0.1);
 		}
 		(self.light_view_projection_matrix, self.light_basis) = create_directional_light_matrix(focus_position, light_direction, eye_distance, extent, near_distance, far_distance, self.target.get().resolution);
+		self.follow_received_lights();
 	}
 
 	//==============================================================================
@@ -1056,6 +1129,7 @@ impl ShadowMap {
 		let character_resolution = self.target.get().character_resolution;
 		let resolution = if character_resolution > 0 { character_resolution } else { DEFAULT_CHARACTER_SHADOW_RESOLUTION };
 		(self.character_light_view_projection_matrix, self.character_light_basis) = create_directional_light_matrix(focus_position, light_direction, (near_distance + far_distance) * 0.5, extent, near_distance, far_distance, resolution);
+		self.follow_received_lights();
 	}
 
 	//==============================================================================
@@ -1063,7 +1137,7 @@ impl ShadowMap {
 	/// - 구 하나는 캐릭터 하나의 가운데와 반지름이다. (키 1.8 이면 허리 자리와 1 쯤) 칸에 드리울 것(casts_character_shadow)을 모두 덮게 준다. 밖으로 나간 몫은 그림자가 잘린다.
 	/// - 여럿을 주면 모두를 덮는다. 멀리 떨어질수록 텍셀이 커지니 주인공처럼 크게 보이는 것만 준다.
 	/// - 깊이는 덮는 너비의 8 배씩 앞뒤로 둔다. 그보다 멀리 떨어진 받는 면(아주 높이 뛴 캐릭터 아래의 땅)은 이 칸의 그림자를 받지 않는다.
-	/// - 렌더러는 set_shadow 를 부른 때의 행렬로 받는다. 칸을 옮긴 프레임은 ToonRenderer::set_shadow 를 다시 부른다. (update_light_matrix 와 같다)
+	/// - 이 판을 받는 렌더러는 다시 걸지 않아도 된다. 옮긴 칸에 깊이를 그린 다음 프레임부터 스스로 따라간다. (update_light_matrix 와 같다)
 	///
 	/// # 인자
 	/// - `bounds_list`: 덮을 구 목록. (비었으면 아무것도 하지 않는다)
@@ -1128,7 +1202,7 @@ impl ShadowMap {
 	}
 
 	//==============================================================================
-	/// f64 로 든 캐릭터 칸 광원 행렬의 바탕 반환. (ToonRenderer::set_shadow 가 그때의 것을 쥔다)
+	/// f64 로 든 캐릭터 칸 광원 행렬의 바탕 반환. (DrawQueue3D 가 빛 열쇠를 지을 때 읽는다)
 	//==============================================================================
 	pub(crate) fn get_character_light_basis(&self) -> &LightBasis {
 		&self.character_light_basis
@@ -1176,15 +1250,37 @@ impl ShadowMap {
 	}
 
 	//==============================================================================
-	/// f64 로 든 광원 행렬의 바탕 반환. (ToonRenderer::set_shadow 가 그때의 것을 쥔다)
+	/// f64 로 든 광원 행렬의 바탕 반환. (DrawQueue3D 가 빛 열쇠를 지을 때 읽는다)
 	//==============================================================================
 	pub(crate) fn get_light_basis(&self) -> &LightBasis {
 		&self.light_basis
 	}
 
 	//==============================================================================
+	/// 받은 장면 빛과 렌더러가 나눠 드는 받는 값. (원본 getReceivedLight, getReceivedCharacterLight, getReceivedVersion)
+	//==============================================================================
+	pub(crate) fn get_shared_received(&self) -> Rc<RefCell<ReceivedShadowValues>> {
+		self.received.clone()
+	}
+
+	//==============================================================================
+	/// 깊이를 그린 적이 없는 칸의 받는 빛을 지금 빛으로 맞추기. (원본 followReceivedLights, 빛 행렬을 정한 때와 판을 다시 지은 때, 그린 적이 있는 칸은 다음 깊이 패스까지 그대로 둔다)
+	/// - 캐릭터 칸이 없는 동안의 캐릭터 빛은 아무도 읽지 않으므로 번호를 올리지 않는다.
+	//==============================================================================
+	fn follow_received_lights(&self) {
+		let mut received = self.received.borrow_mut();
+		if !received.light.is_drawn && received.light.write(&self.light_view_projection_matrix, &self.light_basis) {
+			received.version += 1;
+		}
+		if !received.character_light.is_drawn && received.character_light.write(&self.character_light_view_projection_matrix, &self.character_light_basis) && self.target.get().character_resolution > 0 {
+			received.version += 1;
+		}
+	}
+
+	//==============================================================================
 	/// 깊이 패스 시작. (프레임버퍼 바인드 + 뷰포트 + 깊이 클리어, ToonDrawQueue 가 캐시를 쓸 때는 구운 판에 그리거나 구운 판을 옮겨 그 위에 덧그린다)
 	/// - 가위 시험을 끄고 깊이 시험과 깊이 쓰기를 켠다. 끝나면 부르는 쪽이 다음 패스의 프레임버퍼와 뷰포트를 다시 잡는다.
+	/// - 이 판을 받는 렌더러는 이때의 빛 행렬로 깊이를 읽는다. update_light_matrix 를 먼저 부르고 이 함수를 부른다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1192,6 +1288,11 @@ impl ShadowMap {
 	pub fn begin_render(&self, gl: &crate::GlContext) {
 		self.follow_quality_settings(gl);
 		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.target.get().framebuffer);
+		let mut received = self.received.borrow_mut();
+		received.light.is_drawn = true;
+		if received.light.write(&self.light_view_projection_matrix, &self.light_basis) {
+			received.version += 1;
+		}
 	}
 
 	//==============================================================================
@@ -1209,6 +1310,11 @@ impl ShadowMap {
 			return false;
 		}
 		bind_shadow_target(gl, &mut self.character_shadow_cache.borrow_mut(), self.target.get().framebuffer);
+		let mut received = self.received.borrow_mut();
+		received.character_light.is_drawn = true;
+		if received.character_light.write(&self.character_light_view_projection_matrix, &self.character_light_basis) {
+			received.version += 1;
+		}
 		true
 	}
 
@@ -1216,7 +1322,7 @@ impl ShadowMap {
 	/// 캐릭터 그림자 칸 켜고 끄기. (처음 꺼짐, 켜면 판을 다시 지어 장면 칸 오른쪽에 캐릭터 칸을 붙인다)
 	/// - 칸 한 변은 품질 항목 CharacterShadowResolution 을 따른다. (낮음과 보통은 0 이라 켜도 칸이 없다, 높음 1024, 최고 2048, 엔진이 없으면 1024)
 	///   단계와 상관없이 쓰려면 set_character_resolution 으로 정한다. 칸이 없는 동안 receives_character_shadow 는 장면 칸만 받는다.
-	/// - 켜고 끄면 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 새 텍스처로 바꿔 든다.
+	/// - 켜고 끄면 깊이 텍스처가 새것이 된다. 이 판을 받는 렌더러는 다음 프레임을 시작할 때 새 텍스처와 칸 자리로 바꿔 든다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1317,7 +1423,7 @@ impl ShadowMap {
 	//==============================================================================
 	/// 해상도 바꾸기. (깊이 판과 구운 판을 지운 뒤 새 크기로 다시 짓고, 다음 그리기에서 전부 다시 그린다, 갱신 방식은 그대로, 원본 setResolution)
 	/// - 부르면 품질 항목 ShadowResolution 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
-	/// - 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 set_shadow 로 받은 맵의 새 텍스처로 바꿔 든다. 텍스처를 직접 넘긴 곳(SkinnedModelRenderer::set_shadow_map)은 다시 넘긴다.
+	/// - 깊이 텍스처가 새것이 된다. set_shadow 로 이 판을 받은 렌더러는 다음 프레임을 시작할 때 새 텍스처로 바꿔 든다. 텍스처를 직접 넘긴 곳(SkinnedModelRenderer::set_shadow_map)은 다시 넘긴다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1374,6 +1480,14 @@ impl ShadowMap {
 			shadow_cache.is_update_requested = true;
 		}
 		self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: 1, tile_size: next_resolution, character_resolution: next_character_resolution });
+		// 새 텍스처에는 그린 깊이가 없다. 받는 쪽은 다음 깊이 패스까지 지금 빛으로 읽는다.
+		{
+			let mut received = self.received.borrow_mut();
+			received.light.is_drawn = false;
+			received.character_light.is_drawn = false;
+			received.version += 1;
+		}
+		self.follow_received_lights();
 	}
 
 	//==============================================================================
@@ -1471,7 +1585,12 @@ impl ShadowMap {
 	/// ```
 	//==============================================================================
 	pub fn set_light_angular_radius(&mut self, light_angular_radius: f64) {
-		self.light_angular_radius = if light_angular_radius.is_finite() { light_angular_radius.clamp(0.0, 0.5) } else { DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS };
+		let next_light_angular_radius = if light_angular_radius.is_finite() { light_angular_radius.clamp(0.0, 0.5) } else { DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS };
+		let mut received = self.received.borrow_mut();
+		if next_light_angular_radius != received.light_angular_radius {
+			received.light_angular_radius = next_light_angular_radius;
+			received.version += 1;
+		}
 	}
 
 	//==============================================================================
@@ -1481,7 +1600,7 @@ impl ShadowMap {
 	/// 각반지름. (라디안)
 	//==============================================================================
 	pub fn get_light_angular_radius(&self) -> f64 {
-		self.light_angular_radius
+		self.received.borrow().light_angular_radius
 	}
 
 	//==============================================================================
@@ -1626,8 +1745,14 @@ impl ShadowMap {
 	/// ```
 	//==============================================================================
 	pub fn set_bias(&mut self, depth_bias: f64, normal_bias: f64) {
-		self.depth_bias = depth_bias.max(0.0);
-		self.normal_bias = normal_bias.max(0.0);
+		let next_depth_bias = depth_bias.max(0.0);
+		let next_normal_bias = normal_bias.max(0.0);
+		let mut received = self.received.borrow_mut();
+		if next_depth_bias != received.depth_bias || next_normal_bias != received.normal_bias {
+			received.depth_bias = next_depth_bias;
+			received.normal_bias = next_normal_bias;
+			received.version += 1;
+		}
 	}
 
 	//==============================================================================
@@ -1637,7 +1762,7 @@ impl ShadowMap {
 	/// 깊이 치우침. (그림자 텍셀 단위, 기본 1)
 	//==============================================================================
 	pub fn get_depth_bias(&self) -> f64 {
-		self.depth_bias
+		self.received.borrow().depth_bias
 	}
 
 	//==============================================================================
@@ -1647,7 +1772,7 @@ impl ShadowMap {
 	/// 노멀 치우침. (그림자 텍셀 단위, 기본 1)
 	//==============================================================================
 	pub fn get_normal_bias(&self) -> f64 {
-		self.normal_bias
+		self.received.borrow().normal_bias
 	}
 
 	//==============================================================================
@@ -1825,6 +1950,9 @@ pub struct ShadowAtlasLightSource {
 /// - update_lights(빛 목록) 이 casts_shadow 가 true 인 빛을 SHADOW_ATLAS_MAXIMUM_LIGHTS 까지 골라 칸을 나누고 칸마다 보기와 투영을 셈한다.
 /// - 칸은 한 변 grid_size 의 격자다. (grid_size = 올림(칸 수의 제곱근), 칸 한 변 = 내림(해상도 / grid_size))
 /// - 그리기: begin_render 로 판을 비우고, 칸마다 begin_tile 로 뷰포트를 건 뒤 그 칸의 보기와 투영으로 깊이를 그린다. (ToonRenderer::begin_shadow_atlas_pass, set_shadow_atlas_tile)
+/// - 받는 쪽 따라가기: 아틀라스도 ShadowMap 처럼 한 번만 걸면 된다. update_lights 로 빛을 옮기면 받는 렌더러가 그 칸에 깊이를 그린 다음 프레임부터 따라간다.
+///   빛의 자리와 칸 나눔은 깊이를 마지막으로 그린 때의 것으로 읽고, 빛 목록에서의 차례(light_index)는 지금 목록을 따른다.
+///   빛의 수나 종류가 바뀌어 칸 나눔이 달라지면 갱신 방식과 상관없이 다음 그리기에서 다시 그린다. 그때까지는 자리가 그대로인 빛의 그림자만 읽는다.
 ///
 /// # 예제
 /// 빛 목록으로 칸을 나누고 칸마다 깊이 그리기
@@ -1849,6 +1977,8 @@ pub struct ShadowAtlas {
 	light_list: Vec<ShadowAtlasLight>,
 	/// 칸 목록. (begin_render 의 품질 따름이 &self 로 다시 나누므로 RefCell)
 	tile_list: RefCell<Vec<ShadowAtlasTile>>,
+	/// 받는 쪽이 읽는 값. (빛과 칸 나눔, 받은 장면 빛과 렌더러와 나눠 든다)
+	received: Rc<RefCell<ReceivedAtlasValues>>,
 	/// 갱신 방식과 구운 판. (원본 createShadowCache)
 	shadow_cache: RefCell<ShadowCache>,
 	/// 한 변이 품질 항목 LocalShadowResolution 을 따르는지. (new_from_quality 로 지으면 따름, set_resolution 을 부르면 끈다)
@@ -1875,7 +2005,7 @@ impl ShadowAtlas {
 	//==============================================================================
 	pub fn new(gl: &crate::GlContext, resolution: i32, tile_resolution: i32) -> Result<ShadowAtlas, String> {
 		let (framebuffer, depth_texture) = create_depth_target(gl, resolution, resolution)?;
-		Ok(ShadowAtlas { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), tile_resolution: Cell::new(tile_resolution.min(resolution).max(1)), light_list: Vec::new(), tile_list: RefCell::new(Vec::new()), shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), is_tile_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
+		Ok(ShadowAtlas { target: Rc::new(Cell::new(ShadowTarget { framebuffer, depth_texture, resolution, grid_size: 1, tile_size: resolution, character_resolution: 0 })), tile_resolution: Cell::new(tile_resolution.min(resolution).max(1)), light_list: Vec::new(), tile_list: RefCell::new(Vec::new()), received: Rc::new(RefCell::new(ReceivedAtlasValues { version: 0, light_list: Vec::new(), grid_size: 1, tile_size: resolution, is_drawn: false })), shadow_cache: RefCell::new(ShadowCache::new(resolution)), is_resolution_quality_following: Cell::new(false), is_tile_resolution_quality_following: Cell::new(false), applied_quality_change_serial: Cell::new(None) })
 	}
 
 	//==============================================================================
@@ -1922,6 +2052,8 @@ impl ShadowAtlas {
 	/// 빛 목록으로 칸 나누기. (casts_shadow 가 true 인 것을 SHADOW_ATLAS_MAXIMUM_LIGHTS 까지, 스포트라이트 한 칸, 점광 여섯 칸)
 	/// - 가까운 거리의 하한은 0.001 과 range x 0.01 가운데 작은 쪽, 주지 않으면 0.05 와 range x 0.05 가운데 작은 쪽, 먼 거리는 range 와 가까운 거리 + range x 0.01 가운데 큰 쪽이다. (range 가 0 이하면 30, read_point_light_shadow_near, read_point_light_shadow_far)
 	/// - 스포트라이트의 원근 반각은 바깥 원뿔 반각(0.01 이상)에 0.05 라디안을 더하고 1.45 라디안에서 자른다.
+	/// - 이 아틀라스를 받는 렌더러(ToonRenderer::set_local_shadows, LightEnvironment::set_shadow_atlas)는 다시 걸지 않아도 된다. 이 칸에 깊이를 그린 다음 프레임부터 스스로 따라간다.
+	/// - 깊이를 그리기(DrawQueue3D::draw_local_shadows, ToonRenderer::begin_shadow_atlas_pass, begin_render) 전에 부른다.
 	///
 	/// # 인자
 	/// - `light_source_list`: 빛 목록. (차례가 ShadowAtlasLight::light_index 가 된다, ToonLightSet::read_shadow_light_sources 로 짓는다)
@@ -1980,11 +2112,66 @@ impl ShadowAtlas {
 				tile_list.push(tile);
 			}
 		}
+		drop(tile_list);
+		self.follow_received_layout();
+	}
+
+	//==============================================================================
+	/// 칸을 다시 나눈 뒤 받는 빛 맞추기. (원본 followReceivedLayout, 깊이를 그린 적이 없으면 지금 칸 나눔 그대로, 있으면 그린 때의 자리를 두고 빛 목록에서의 차례만 지금 것으로)
+	/// - 칸 나눔이 같으면 같은 차례의 칸이 같은 빛이다. 다르면 자리와 꼴이 그대로인 빛만 남기고 다음 그리기에서 다시 그리게 한다. (옛 깊이를 다른 빛의 그림자로 읽지 않게)
+	//==============================================================================
+	fn follow_received_layout(&self) {
+		if !self.received.borrow().is_drawn {
+			self.write_received_layout();
+			return;
+		}
+		let target = self.target.get();
+		let light_list = &self.light_list;
+		let mut received = self.received.borrow_mut();
+		let is_same_layout = received.grid_size == target.grid_size && received.tile_size == target.tile_size && received.light_list.len() == light_list.len() && received.light_list.iter().zip(light_list).all(|(drawn_light, light)| drawn_light.first_tile == light.first_tile && (drawn_light.tangent > 0.0) == (light.tangent > 0.0));
+		let mut is_changed = false;
+		if is_same_layout {
+			for (drawn_light, light) in received.light_list.iter_mut().zip(light_list) {
+				is_changed = is_changed || drawn_light.light_index != light.light_index;
+				drawn_light.light_index = light.light_index;
+			}
+		}
+		else {
+			self.shadow_cache.borrow_mut().is_update_requested = true;
+			received.light_list.retain_mut(|drawn_light| {
+				let Some(light) = light_list.iter().find(|light| is_same_atlas_light_view(drawn_light, light)) else {
+					is_changed = true;
+					return false;
+				};
+				is_changed = is_changed || drawn_light.light_index != light.light_index;
+				drawn_light.light_index = light.light_index;
+				true
+			});
+		}
+		if is_changed {
+			received.version += 1;
+		}
+	}
+
+	//==============================================================================
+	/// 받는 쪽이 읽는 빛과 칸 나눔을 지금 것으로 쓰기. (바뀐 것이 있을 때만 번호를 올린다)
+	//==============================================================================
+	fn write_received_layout(&self) {
+		let target = self.target.get();
+		let mut received = self.received.borrow_mut();
+		if received.grid_size == target.grid_size && received.tile_size == target.tile_size && received.light_list == self.light_list {
+			return;
+		}
+		received.light_list.clone_from(&self.light_list);
+		received.grid_size = target.grid_size;
+		received.tile_size = target.tile_size;
+		received.version += 1;
 	}
 
 	//==============================================================================
 	/// 깊이 패스 시작. (프레임버퍼를 묶고 판 전체를 비운다, 칸마다 begin_tile, ToonDrawQueue 가 캐시를 쓸 때는 구운 판에 그리거나 구운 판을 옮겨 그 위에 덧그린다)
 	/// - 뷰포트를 판 전체로, 가위 시험을 끄고, 깊이 시험과 깊이 쓰기를 켠다.
+	/// - 이 아틀라스를 받는 렌더러는 이때의 빛 자리와 칸 나눔으로 깊이를 읽는다. update_lights 를 먼저 부르고 이 함수를 부른다.
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -1992,12 +2179,21 @@ impl ShadowAtlas {
 	pub fn begin_render(&self, gl: &crate::GlContext) {
 		self.follow_quality_settings(gl);
 		bind_shadow_target(gl, &mut self.shadow_cache.borrow_mut(), self.target.get().framebuffer);
+		self.write_received_layout();
+		self.received.borrow_mut().is_drawn = true;
+	}
+
+	//==============================================================================
+	/// 받은 장면 빛과 렌더러가 나눠 드는 받는 값. (원본 getReceivedLayout, getReceivedVersion)
+	//==============================================================================
+	pub(crate) fn get_shared_received(&self) -> Rc<RefCell<ReceivedAtlasValues>> {
+		self.received.clone()
 	}
 
 	//==============================================================================
 	/// 한 변과 칸 한 변 바꾸기. (깊이 판과 구운 판을 지운 뒤 새 크기로 다시 짓고 지금 빛 목록으로 칸을 다시 나눈다, 다음 그리기에서 전부 다시 그린다, 원본 setResolution)
 	/// - 부르면 품질 항목 LocalShadowResolution, LocalShadowTileResolution 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
-	/// - 깊이 텍스처가 새것이 된다. ToonRenderer 는 다음 begin_frame 에서 set_local_shadows 로 받은 아틀라스의 새 텍스처와 칸으로 바꿔 든다.
+	/// - 깊이 텍스처가 새것이 된다. 이 아틀라스를 받는 렌더러는 다음 프레임을 시작할 때 새 텍스처와 칸으로 바꿔 든다.
 	/// - 원본의 tileResolution 기본값 인자(지금 값)는 러스트에 기본값 인자가 없어 늘 준다. (get_tile_resolution 으로 지금 값을 줄 수 있다)
 	///
 	/// # 인자
@@ -2053,6 +2249,10 @@ impl ShadowAtlas {
 			shadow_cache.delete(gl);
 			shadow_cache.resolution = next_resolution;
 			self.target.set(ShadowTarget { framebuffer, depth_texture, resolution: next_resolution, grid_size: target.grid_size, tile_size: target.tile_size, character_resolution: 0 });
+			// 새 텍스처에는 그린 깊이가 없다. 받는 쪽은 다음 깊이 패스까지 지금 칸 나눔으로 읽는다.
+			let mut received = self.received.borrow_mut();
+			received.is_drawn = false;
+			received.version += 1;
 		}
 		self.tile_resolution.set(next_tile_resolution);
 		self.shadow_cache.borrow_mut().is_update_requested = true;

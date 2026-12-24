@@ -217,6 +217,11 @@ harness = false
 name = "shadowcache"
 harness = false
 
+# 한 번 건 그림자 판을 받는 렌더러가 따라가는지 보는 찍기 시험. (원본 tests/graphics3d/shadowfollowchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "shadowfollow"
+harness = false
+
 # 점광 그림자 가까운 면과 먼 면 찍기 시험. (원본 tests/graphics3d/pointshadowrangechrome.test.mjs 와 같은 값, 같은 장면)
 [[test]]
 name = "pointshadowrange"

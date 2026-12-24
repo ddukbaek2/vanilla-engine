@@ -93,6 +93,8 @@
 - 받는 수에 없는 멀티샘플 표본 수를 청했을 때의 고르기를 고쳤다. RenderTarget 은 청한 수 밑의 가장 큰 받는 수를 골라, 4 만 받는 기기에서 2 를 청하면 멀티샘플 없이 지어졌다. 이제 청한 수보다 크거나 같은 받는 수 가운데 가장 작은 것, 없으면 가장 큰 것으로 짓는다(GL 의 glRenderbufferStorageMultisample 이 정하는 규칙과 같다). 화면 판, 후처리의 씬 판, QualitySettings::read_effective_value 도 같은 고르기를 쓴다. 데스크탑도 포맷마다 받는 수를 물어(glGetInternalformativ) 고르고, 물을 수 없는 GL 이면 지은 뒤 실제 수를 읽어 get_sample_count 로 준다. (원본과 같음)
 - 깊이와 노멀의 판(화면 공간 바깥선, 모서리 어둠, 깊이 림, 화면 공간 반사가 읽는 판)이 몸과 같은 화소에 그려진다. 양면 재질(면 버리기가 Off 나 Front 인 LitMaterial, UnlitMaterial)의 뒷면이 이 판에 빠져 선과 어둠과 테와 반사를 받지 못하던 것, 알파 문턱(그리기 꼴의 alpha_cutoff, 재질의 set_alpha_cutoff, 오파시티 맵)으로 뚫린 구멍이 이 판에서는 메워져 네모난 선과 어둠이 남던 것을 고쳤다. 뒷면의 노멀은 보이는 쪽으로 뒤집는다. 알파는 몸의 그림자처럼 불투명도, 틴트, 바탕 텍스처, 오파시티 맵, 인스턴스 틴트의 알파로 본다. 그런 그리기에 이 효과들을 켠 장면은 화면이 바뀐다. 쓰지 않는 그리기의 프로그램과 화면은 전과 같다. 미리 짓기(ToonRenderer::prewarm_draw_queue)가 이 판의 프로그램도 짓는다. 그리기 줄 없이 그리는 게임은 LineDrawOptions 에 몸과 같은 값(mesh_material, alpha_cutoff, alpha, tint_color, base_color_texture)을 주고, ScreenOutline::prepare_surface_program(gl, 양면인지, 알파 시험인지, 모프, 디졸브)과 read_surface_program_sources(같은 인자)로 미리 짓는다. (원본과 같음)
 - 화면 공간 바깥선이나 모서리 어둠을 켠 줄이 스킨 모형의 뼈 행렬을 몸과 따로 한 번 더 올리던 것을 고쳤다. 몸과 그림자가 쓰는 모형마다의 버퍼를 같이 써서, 자세가 바뀐 프레임에 모형마다 한 번만 올린다. 관절 65 개 모형 50 개를 선의 판까지 그리는 CPU 시간이 3.5 ms 에서 0.7 ms 로 줄었다. (M2 Pro, 원본과 같음, 원본은 크롬이 올림을 모아 처리해 시간이 거의 같다)
+- 그림자 판(ShadowMap)과 아틀라스(ShadowAtlas)를 한 번만 걸고 빛을 움직이면 그림자가 조용히 어긋나던 것을 고쳤다. 받는 쪽이 건 순간의 빛 행렬을 베껴 두어, 드리우기는 새 행렬로 그리고 받기는 옛 행렬로 읽었다. 이제 빛 행렬, 깊이와 노멀 치우침, 빛 각반지름, 해상도, 캐릭터 칸, 점광과 스포트라이트의 자리와 칸 나눔을 바꾸면 받는 렌더러가 다음 프레임을 시작할 때 따라간다. ToonRenderer 의 set_shadow 와 set_local_shadows, LightEnvironment 의 set_shadow_map 과 set_shadow_atlas, SkinnedModelRenderer 와 HumanSkinRenderer 의 set_shadow 가 모두 같다. 프레임마다 다시 걸던 코드는 그대로 돌고 화면도 같다. 날 텍스처와 행렬을 넘기는 SkinnedModelRenderer::set_shadow_map 은 전처럼 준 값 그대로다. (원본과 같음)
+- 빛을 옮기고 그림자 깊이를 다시 그리지 않은 프레임(ShadowUpdateMode::Interval 의 사이 프레임, 드리우기를 건너뛴 프레임, 그린 뒤에 드리우는 차례)에 받는 쪽이 새 빛 행렬로 옛 깊이를 읽어 그림자가 어긋나던 것을 고쳤다. 받는 쪽은 깊이를 마지막으로 그린 때의 행렬로 읽는다. 카메라 상대 렌더링과 점광, 스포트라이트도 같다. 점광 목록에서 차례만 밀리면 맞는 빛에 바로 붙고, 드리우는 빛의 수나 종류가 바뀌면 Interval 이어도 다음 그리기에서 다시 그린다. (원본과 같음)
 
 ## 옮기는 법
 
@@ -110,6 +112,7 @@
 - MaterialDescription 에 칸 opacity(1.0), alpha_mode(None), alpha_cutoff(0.5), is_double_sided(true)가 늘었다. 칸을 모두 적어 짓던 코드는 ..LitMaterial::create_default_description() 을 붙인다. MeshDescription 에 칸 vertex_colors(None), FbxMaterial 에 칸 opacity(1.0)가 늘었다. 이 구조체를 직접 짓는 코드는 그 값을 더하면 전과 같다.
 - RenderTargetOptions 와 PostProcessStackOptions 에 칸 use_stencil(false)이 늘었다. 칸을 모두 적어 짓던 코드는 ..RenderTargetOptions::default(), ..PostProcessStackOptions::default() 를 붙인다.
 - QualityValues 에 칸 environment_reflection, environment_reflection_resolution, reflection_probe_blending, reflection_probe_box_projection, lightmap_hdr, lightmap_directional, lightmap_bicubic, depth_rim 이 늘었고, QualityItem 과 QualityValue 에 그 갈래가 늘었다. 칸을 모두 적어 짓던 코드는 ..QualityValues::default() 를 붙이고, 모든 갈래를 적은 match 는 나머지 갈래(_)를 더한다.
+- 그림자 깊이를 렌더러의 그리기 줄이나 그림자 패스 없이 직접 그리는 코드는 ShadowMap::update_light_matrix 와 ShadowAtlas::update_lights 를 begin_render 앞에서 부른다. 받는 렌더러가 begin_render 를 부른 때의 빛으로 그 깊이를 읽는다. 문서와 예제의 차례가 원래 이렇고, 그 차례면 바꿀 것이 없다. (원본과 같음)
 
 # 0.4.3 (2026-12-23)
 
