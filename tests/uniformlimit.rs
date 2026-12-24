@@ -568,6 +568,13 @@ fn main() {
 		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
 		prewarm.wait(gl, &mut post_process);
 	});
+	// 화면 공간 반사. (광선 걷기와 섞기, 판의 노멀과 깊이, 반사 표, 씬과 흐린 씬, 품질 단계와 상관없이)
+	post_process.set_quality_following(vanilla::QualityItem::ScreenSpaceReflection, false);
+	post_process.set_screen_reflection(&vanilla::ScreenReflectionSettings { is_enabled: true, ..vanilla::ScreenReflectionSettings::default() });
+	with_label("툰 후처리 화면 공간 반사", || {
+		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+		prewarm.wait(gl, &mut post_process);
+	});
 	let error = unsafe { count_gl.get_error() };
 
 	let count_list = COUNT_LIST.with(|count_list| std::mem::take(&mut *count_list.borrow_mut()));

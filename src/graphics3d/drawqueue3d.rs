@@ -19,6 +19,7 @@
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
 //! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 깊이 림: 후처리에서 set_depth_rim 을 켜면 불투명한 몸과 하늘 뒤, 바깥선 앞에 그린다. 그리기마다의 세기는 꼴 depth_rim_strength(0 ~ 1, 기본 1)다. (선 번호에 거는 값이라 같은 line_id 를 나눠 쓰는 그리기는 세기도 나눠 쓴다)
+//! - 화면 공간 반사: 후처리에서 set_screen_reflection 을 켜면 불투명한 몸과 하늘 뒤, 깊이 림 앞에 그린다. 그리기마다의 세기는 꼴 screen_reflection(0 ~ 1)이고, 주지 않으면(None) LitMaterial 은 금속과 거칠기로 정하고 그 밖은 0 이다. 반사하는 것이 없으면 아무것도 하지 않는다. (선 번호에 거는 것은 깊이 림과 같다)
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
 //! - 후처리 뒤 그리기: 꼴에 is_drawn_after_post_process: true 를 준 모형은 장면(그림자, 선의 판, 모서리 어둠, 몸, 바깥선, 비치는 것)에서 빠지고,
 //!   set_post_process 로 맡긴 PostProcessStack 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
@@ -55,6 +56,8 @@ use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view, Renderer3D};
+use crate::graphics3d::meshshaders::REFLECTION_SHARE_KEYWORD;
+use crate::graphics3d::screenreflection::{read_draw_reflector, ScreenReflector};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::materialbase::read_render_queue_value;
@@ -146,6 +149,8 @@ struct DrawItem3D<'a> {
 	material_block: Cell<u64>,
 	/// 감기. (원본 mirrorSign, 0 이나 1)
 	mirror_sign: Cell<u8>,
+	/// 이번 프레임의 화면 공간 반사 꼴. (원본 reflector 와 isReflectionShare, read_reflectors 가 적는다, 반사하지 않으면 None)
+	reflector: Cell<Option<ScreenReflector>>,
 }
 
 //==============================================================================
@@ -246,6 +251,12 @@ pub struct DrawQueue3D<'a> {
 	depth_rim_matrices: Cell<Option<(Matrix4, Matrix4)>>,
 	/// 이번 프레임에 세기를 건 선 번호와 걸기 전 세기. (원본 #depthRimLineStrengths, 그린 뒤 되돌린다)
 	depth_rim_line_strengths: RefCell<Vec<(u32, f64)>>,
+	/// 화면 공간 반사를 그릴 프레임의 선의 판 보기 행렬과 투영 행렬. (원본 #screenReflectionViewMatrix, #screenReflectionProjectionMatrix, prepare_screen_reflection 이 넣고, 그린 뒤 None)
+	screen_reflection_matrices: Cell<Option<(Matrix4, Matrix4)>>,
+	/// 담은 것 가운데 반사하는 것이 있는지. (원본 #isReflectorFound, read_reflectors 가 본다)
+	is_reflector_found: Cell<bool>,
+	/// 담은 것 가운데 환경 반사의 몫을 알파에 적는 것이 있는지. (원본 #isReflectionShareFound)
+	is_reflection_share_found: Cell<bool>,
 }
 
 thread_local! {
@@ -365,10 +376,10 @@ fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
 }
 
 //==============================================================================
-/// 후처리의 미리 그리기로 선의 판을 그리는지. (모서리 어둠이나 깊이 림을 켰을 때, 화면 공간 바깥선이 없는 줄이 본다, 원본 readLineSource)
+/// 화면 공간 반사가 바꿀 몫을 알파에 적는 그리기인지. (원본 isReflectionShare)
 //==============================================================================
-fn is_prepass_drawn(post_process: &PostProcessStack) -> bool {
-	post_process.is_ambient_occlusion_enabled() || post_process.is_depth_rim_enabled()
+fn is_reflection_share(item: &DrawItem3D) -> bool {
+	item.reflector.get().is_some_and(|reflector| reflector.is_exchanged)
 }
 
 //==============================================================================
@@ -569,7 +580,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflection_share_found: Cell::new(false) }
 	}
 
 	//==============================================================================
@@ -615,7 +626,7 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 툰 후처리 맡기기. (원본 setPostProcess, 모서리 어둠을 켰으면 draw 가 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다, 깊이 림을 켰으면 불투명한 것 뒤, 바깥선 앞에 그린다, None 이면 맡기지 않음)
+	/// 툰 후처리 맡기기. (원본 setPostProcess, 모서리 어둠을 켰으면 draw 가 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다, 깊이 림과 화면 공간 반사를 켰으면 불투명한 것 뒤, 바깥선 앞에 그린다, None 이면 맡기지 않음)
 	/// - 화면 공간 바깥선이 있으면 그 선의 판을, 없으면 후처리의 미리 그리기(get_ambient_occlusion_prepass)로 노멀과 깊이만 그린다.
 	/// - 후처리 뒤 그리기(꼴의 is_drawn_after_post_process, 단계 AfterPostProcess)도 이 후처리의 end 에 맡긴다. 그때는 후처리를 end_post_process 로 마친다. (예제는 end_post_process)
 	///
@@ -770,7 +781,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 인자
 	/// - `mesh`: ToonRenderer::create_mesh 의 결과.
 	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
-	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, depth_rim_strength, is_drawn_after_post_process 도 이 줄이 본다)
+	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, depth_rim_strength, screen_reflection, is_drawn_after_post_process 도 이 줄이 본다)
 	//==============================================================================
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
@@ -778,7 +789,7 @@ impl<'a> DrawQueue3D<'a> {
 		let world_offset = options.world_offset.unwrap_or([0.0; 3]);
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 	}
 
 	//==============================================================================
@@ -805,7 +816,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 	}
 
 	//==============================================================================
@@ -869,7 +880,7 @@ impl<'a> DrawQueue3D<'a> {
 		};
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 	}
 
 	//==============================================================================
@@ -881,6 +892,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있으면 line_program_list 에 담는다. (모프, 디졸브 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
+		self.read_reflectors();
 		// 후처리의 모서리 어둠과, 거기에 색이나 다중 반사를 건 것.
 		let (is_ambient_occlusion, is_ambient_occlusion_colored) = self.post_process.borrow().as_ref().filter(|post_process| post_process.is_ambient_occlusion_enabled()).map_or((false, false), |post_process| (true, is_ambient_occlusion_color_used(post_process.get_ambient_occlusion_color(), post_process.is_ambient_occlusion_multi_bounce())));
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
@@ -907,7 +919,7 @@ impl<'a> DrawQueue3D<'a> {
 			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
 			if let Some(mesh_material) = options.mesh_material {
 				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
-				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow));
+				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow, is_reflection_share(item)));
 				continue;
 			}
 			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
@@ -940,14 +952,14 @@ impl<'a> DrawQueue3D<'a> {
 
 	//==============================================================================
 	/// 선의 판에 쓰일 모프, 디졸브 선의 판의 목록. (선의 판에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
-	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠이나 깊이 림을 켠 후처리의 미리 그리기다. (원본 readLineSource)
+	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켠 후처리의 미리 그리기다. (원본 readLineSource)
 	///
 	/// # 돌려줌
 	/// (is_morphed, is_dissolved) 의 목록. (같은 것은 한 번, 없으면 빈 목록)
 	//==============================================================================
 	pub(crate) fn read_line_program_list(&self, is_dissolve_paired: bool) -> Vec<(bool, bool)> {
 		let mut line_program_list: Vec<(bool, bool)> = Vec::new();
-		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| is_prepass_drawn(post_process));
+		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| self.is_prepass_drawn(post_process));
 		if !has_line_source {
 			return line_program_list;
 		}
@@ -993,7 +1005,7 @@ impl<'a> DrawQueue3D<'a> {
 			return;
 		}
 		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
-			if is_prepass_drawn(post_process) {
+			if self.is_prepass_drawn(post_process) {
 				if let Ok(prepass) = post_process.get_ambient_occlusion_prepass(gl) {
 					prepare(prepass);
 				}
@@ -1344,6 +1356,7 @@ impl<'a> DrawQueue3D<'a> {
 	pub fn draw_probe_view(&self, gl: &GlContext, renderer: &mut ToonRenderer, view: &ProbeCaptureView) {
 		apply_engine_frame_time(renderer);
 		self.release_depth_rim();
+		self.release_screen_reflection();
 		let elements = view.view_matrix.read_elements();
 		let eye_position = view.position;
 		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * (position[0] - eye_position[0]) + elements[6] * (position[1] - eye_position[1]) + elements[10] * (position[2] - eye_position[2])));
@@ -1590,33 +1603,152 @@ impl<'a> DrawQueue3D<'a> {
 			if !is_depth_normals_drawn(item) {
 				continue;
 			}
-			let mut strength = item.options.depth_rim_strength;
-			let lod_fade = read_lod_fade(item.options.lod_fade);
-			if lod_fade < 1.0 && !lod_fade_list.contains(&-lod_fade) {
-				strength *= if lod_fade >= 0.0 { lod_fade } else { 1.0 + lod_fade };
-			}
+			let strength = item.options.depth_rim_strength * DrawQueue3D::read_lod_fade_share(item, &lod_fade_list);
 			if strength == 1.0 {
 				continue;
 			}
-			let line_id = item.options.line_id.unwrap_or(item_index as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
-			let mut apply_line_strength = |line_id: u32| {
+			DrawQueue3D::visit_line_ids(item, item_index, |line_id| {
 				line_strengths.push((line_id, post_process.get_depth_rim_line_strength(line_id)));
 				post_process.set_depth_rim_line_strength(line_id, strength);
-			};
-			let Some(instance_list) = item.instance_list else {
-				apply_line_strength(line_id);
+			});
+		}
+	}
+
+	//==============================================================================
+	/// LOD 교차 페이드로 보이는 몫 읽기. (원본 readLodFadeShare, 선의 판은 디더를 하지 않는다, lod_fade_list 는 담은 것 가운데 1 보다 작은 값들)
+	/// - 혼자 나타나거나 사라지는 것은 보이는 몫이다. 두 단계가 서로 바뀌는 것(부호만 다른 짝이 있는 것)은 둘을 합쳐 다 덮으니 1 이다.
+	//==============================================================================
+	fn read_lod_fade_share(item: &DrawItem3D, lod_fade_list: &[f64]) -> f64 {
+		let lod_fade = read_lod_fade(item.options.lod_fade);
+		if lod_fade < 1.0 && !lod_fade_list.contains(&-lod_fade) {
+			return if lod_fade >= 0.0 { lod_fade } else { 1.0 + lod_fade };
+		}
+		1.0
+	}
+
+	//==============================================================================
+	/// 그리기 하나가 쓰는 선 번호마다 부르기. (원본 visitLineIds, 인스턴스마다 번호가 있으면 그 번호마다, 없는 것은 그리기의 번호로 한 번)
+	//==============================================================================
+	fn visit_line_ids(item: &DrawItem3D, item_index: usize, mut callback: impl FnMut(u32)) {
+		let line_id = item.options.line_id.unwrap_or(item_index as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1);
+		let Some(instance_list) = item.instance_list else {
+			callback(line_id);
+			return;
+		};
+		let mut is_line_id_used = false;
+		for instance in instance_list.iter() {
+			if let Some(instance_line_id) = instance.line_id {
+				callback(instance_line_id);
+			}
+			else if !is_line_id_used {
+				is_line_id_used = true;
+				callback(line_id);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 후처리의 미리 그리기로 선의 판을 그리는지. (모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켰을 때, 화면 공간 바깥선이 없는 줄이 본다, 원본 readLineSource)
+	//==============================================================================
+	fn is_prepass_drawn(&self, post_process: &PostProcessStack) -> bool {
+		post_process.is_ambient_occlusion_enabled() || post_process.is_depth_rim_enabled() || self.is_screen_reflection_drawn(post_process)
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사를 그릴 줄인지. (원본 isScreenReflectionDrawn, 후처리가 켰고, 담은 것이나 후처리의 선 번호 표에 반사하는 것이 있을 때)
+	/// - 담은 것은 draw_line_ids 가 프레임마다 한 번 본다. (read_reflectors, 켰을 때만)
+	//==============================================================================
+	fn is_screen_reflection_drawn(&self, post_process: &PostProcessStack) -> bool {
+		self.screen_reflection_matrices.get().is_some() || (post_process.is_screen_reflection_enabled() && (self.is_reflector_found.get() || post_process.get_screen_reflection_line_count() > 0))
+	}
+
+	//==============================================================================
+	/// 담은 것마다 반사 꼴 읽기. (원본 readReflectors, 꼴의 screen_reflection 이나 재질의 금속과 거칠기, 꺼졌으면 앞의 것을 지우기만 한다)
+	/// - 재질로 정한 Lit 은 몸이 환경 반사의 몫을 알파에 적고 섞기가 그것을 바꾼다. (바꾸기 길) 알파가 덮은 몫인 알파 출력과, 그 키워드가 없는 셰이더는 덮기 길이다.
+	//==============================================================================
+	fn read_reflectors(&self) {
+		let post_process_slot = self.post_process.borrow();
+		let post_process = post_process_slot.as_ref().filter(|post_process| post_process.is_screen_reflection_enabled());
+		if post_process.is_none() && !self.is_reflector_found.get() {
+			return;
+		}
+		let maximum_roughness = post_process.map_or(0.0, |post_process| post_process.get_screen_reflection().maximum_roughness);
+		let is_alpha_free = post_process.is_some_and(|post_process| !post_process.is_alpha_output_enabled());
+		let mut is_reflector_found = false;
+		let mut is_reflection_share_found = false;
+		for item in self.item_list.iter() {
+			let mut reflector = if post_process.is_some() && is_depth_normals_drawn(item) { read_draw_reflector(&item.options, maximum_roughness) } else { None };
+			if let Some(reflector) = reflector.as_mut().filter(|reflector| reflector.fade > 0.0 && is_alpha_free && read_item_shader(&item.options).read_scene_keyword_bit(REFLECTION_SHARE_KEYWORD) != 0) {
+				reflector.is_exchanged = true;
+				reflector.coverage = reflector.fade;
+				is_reflection_share_found = true;
+			}
+			is_reflector_found = is_reflector_found || reflector.is_some();
+			item.reflector.set(reflector);
+		}
+		self.is_reflector_found.set(is_reflector_found);
+		self.is_reflection_share_found.set(is_reflection_share_found);
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사 그리기 준비. (원본 prepareScreenReflection 과 applyScreenReflection, 선의 판의 보기와 투영을 적고 그리기마다의 반사 꼴을 선 번호에 건다, 그리지 않을 줄이면 적지 않는다)
+	/// - 값을 주지 않고 재질도 반사하지 않는 그리기는 걸지 않는다. (게임이 set_screen_reflection_line_strength 로 준 번호가 남는다) 0 을 준 그리기는 지운다.
+	/// - LOD 교차 페이드로 혼자 나타나거나 사라지는 것은 보이는 몫을 곱한다.
+	/// - 원본은 선의 판을 그리는 고리에서 걸고, 러스트는 그 고리가 후처리의 미리 그리기를 빌리고 있어 그 앞에서 따로 돈다. (깊이 림과 같다)
+	//==============================================================================
+	fn prepare_screen_reflection(&self, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+		self.release_screen_reflection();
+		self.read_reflectors();
+		let mut post_process_slot = self.post_process.borrow_mut();
+		let Some(post_process) = post_process_slot.as_mut().filter(|post_process| self.is_screen_reflection_drawn(post_process)) else {
+			return;
+		};
+		self.screen_reflection_matrices.set(Some((*view_matrix, *projection_matrix)));
+		let lod_fade_list: Vec<f64> = self.item_list.iter().map(|item| read_lod_fade(item.options.lod_fade)).filter(|lod_fade| *lod_fade < 1.0).collect();
+		for (item_index, item) in self.item_list.iter().enumerate() {
+			if !is_depth_normals_drawn(item) || (item.reflector.get().is_none() && item.options.screen_reflection.is_none()) {
 				continue;
-			};
-			let mut is_line_id_used = false;
-			for instance in instance_list.iter() {
-				if let Some(instance_line_id) = instance.line_id {
-					apply_line_strength(instance_line_id);
+			}
+			let share = DrawQueue3D::read_lod_fade_share(item, &lod_fade_list);
+			let reflector = item.reflector.get().map(|reflector| ScreenReflector { reflectance: reflector.reflectance.map(|value| value * share), coverage: reflector.coverage * share, grazing: reflector.grazing * share, ..reflector });
+			DrawQueue3D::visit_line_ids(item, item_index, |line_id| post_process.hold_screen_reflection_line(line_id, reflector));
+		}
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사 그리기. (원본 drawScreenReflection, 불투명한 것과 하늘 뒤, 깊이 림과 바깥선 앞, draw_line_ids 가 준비한 프레임만, 프로브가 찍는 보기에서는 하지 않는다)
+	//==============================================================================
+	fn draw_screen_reflection(&self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let Some((view_matrix, projection_matrix)) = self.screen_reflection_matrices.get() else {
+			return;
+		};
+		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			match self.screen_outline.borrow().as_ref() {
+				Some(screen_outline) => {
+					post_process.draw_screen_reflection(gl, screen_outline.get_line_target(), &view_matrix, &projection_matrix);
 				}
-				else if !is_line_id_used {
-					is_line_id_used = true;
-					apply_line_strength(line_id);
+				None => {
+					post_process.draw_screen_reflection_with_prepass(gl, &view_matrix, &projection_matrix);
 				}
 			}
+		}
+		unsafe {
+			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
+		}
+		self.release_screen_reflection();
+		renderer.apply_frame_state(gl);
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사 준비 풀기. (원본 releaseScreenReflection, 선 번호에 건 값을 되돌리고 적어 둔 행렬을 비운다)
+	//==============================================================================
+	fn release_screen_reflection(&self) {
+		if self.screen_reflection_matrices.take().is_none() {
+			return;
+		}
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			post_process.release_screen_reflection_lines();
 		}
 	}
 
@@ -1665,13 +1797,14 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		self.prepare_depth_rim(view_matrix, projection_matrix);
-		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠이나 깊이 림을 켰으면 후처리의 미리 그리기, 둘 다 아니면 그리지 않는다)
+		self.prepare_screen_reflection(view_matrix, projection_matrix);
+		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켰으면 후처리의 미리 그리기, 모두 아니면 그리지 않는다)
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
 			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix, render_origin);
 			return;
 		}
 		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
-			if is_prepass_drawn(post_process) {
+			if self.is_prepass_drawn(post_process) {
 				match post_process.get_ambient_occlusion_prepass(gl) {
 					Ok(prepass) => {
 						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix, render_origin);
@@ -1873,12 +2006,17 @@ impl<'a> DrawQueue3D<'a> {
 		let mut extra_pass_batches: Vec<(usize, usize, usize, usize)> = Vec::new();
 		{
 			let opaque_index_list = self.read_opaque_index_list(gl, renderer);
+			// 화면 공간 반사를 그릴 프레임이면 재질로 반사하는 Lit 의 몸이 환경 반사의 몫을 알파에 적는다. (프로브가 찍는 보기에서는 적지 않는다)
+			let is_reflection_share_frame = self.is_reflection_share_found.get() && self.screen_reflection_matrices.get().is_some();
 			let mut position = 0;
 			let mut slot_index = 0;
 			while position < opaque_index_list.len() {
 				let first_item_index = opaque_index_list[position];
 				let item = &self.item_list[first_item_index];
 				position += 1;
+				if is_reflection_share_frame {
+					renderer.set_reflection_share_written(is_reflection_share(item));
+				}
 				if item.is_instanced() || (item.options.is_culled && !renderer.is_draw_visible(item.mesh, &item.model_matrix, &item.options)) {
 					DrawQueue3D::draw_item(gl, renderer, item, item.options);
 					continue;
@@ -1901,10 +2039,15 @@ impl<'a> DrawQueue3D<'a> {
 					slot_index += 1;
 				}
 			}
+			if is_reflection_share_frame {
+				renderer.set_reflection_share_written(false);
+			}
 		}
 		self.run_passes(gl, renderer, DrawStage3D::AfterOpaque);
 		// 배경 하늘. (빈 화소만 칠한다, 화면 공간 바깥선이 하늘 위에 그어지게 그 앞에)
 		renderer.draw_sky(gl);
+		// 화면 공간 반사. (깊이 림이 반사에 덮이지 않고, 바깥선과 비치는 것이 위에 덮이게 그 앞에)
+		self.draw_screen_reflection(gl, renderer);
 		// 깊이 림. (바깥선과 비치는 것이 위에 덮이게 그 앞에)
 		self.draw_depth_rim(gl, renderer);
 
@@ -2038,7 +2181,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 자동 인스턴싱으로 묶을 수 있는지. (원본 isBatchableItem, 같은 모형, 같은 재질 블록, 같은 감기, 선 번호와 묶음 말고 푼 칸이 모두 같은 보통 모형 하나씩)
 	//==============================================================================
 	fn is_batchable_item(item: &DrawItem3D, other: &DrawItem3D) -> bool {
-		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get() == item.material_block.get() && other.mirror_sign.get() == item.mirror_sign.get() && is_same_batch_state(&item.options, &other.options) && item.options.world_offset == other.options.world_offset
+		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get() == item.material_block.get() && other.mirror_sign.get() == item.mirror_sign.get() && is_reflection_share(other) == is_reflection_share(item) && is_same_batch_state(&item.options, &other.options) && item.options.world_offset == other.options.world_offset
 	}
 
 	//==============================================================================

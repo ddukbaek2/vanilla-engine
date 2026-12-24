@@ -114,7 +114,7 @@
 //!   angel_ring_color [r, g, b] (선형 배, 기본 흰색), angel_ring_offset_u (0 ~ 0.5, 기본 0), is_angel_ring_alpha (기본 false 면 더하고 true 면 텍스처 알파로 덮는다)
 //!   천사 고리 UV 는 카메라 기울임만큼 되돌려 돌린다. (read_camera_roll, 유니티 툰 셰이더의 Camera Rolling Stabilizer, 카메라를 기울여도 고리는 머리에 붙어 있다)
 //!   morph_weights 는 모프 타깃 가중치다. (타깃 차례의 수 배열, 주지 않으면 모형의 기본 가중치, 아래 모프 타깃)
-//!   line_id, has_screen_outline, has_crease_line 은 ToonDrawQueue 가 화면 공간 바깥선에, depth_rim_strength 는 후처리의 깊이 림(PostProcessStack::set_depth_rim)에 넘기는 값이다. (렌더러는 읽지 않는다)
+//!   line_id, has_screen_outline, has_crease_line 은 ToonDrawQueue 가 화면 공간 바깥선에, depth_rim_strength 는 후처리의 깊이 림(PostProcessStack::set_depth_rim)에, screen_reflection 은 화면 공간 반사(PostProcessStack::set_screen_reflection)에 넘기는 값이다. (렌더러는 읽지 않는다)
 //!   world_offset [x, y, z] 는 모형 행렬 앞에 거는 f64 월드 옮김이다. (월드 = 옮김 x 모형 행렬, 큰 좌표의 자리를 f32 행렬 밖에 든다, draw_mesh_instanced 는 인스턴스마다 ToonInstance::world_offset 도 받는다)
 //!   행렬에는 그 옮김에서 가까운 자리만 두고 큰 자리는 world_offset 에 준다. (언리얼 5 큰 월드 좌표의 타일 자리와 상대 행렬 꼴) 영구 인스턴스 버퍼는 버퍼의 자리 전체에 건다.
 //! - 카메라 상대 렌더링: set_camera_relative_rendering(true) 면 GPU 에 올리는 보기, 모형 행렬, 빛 자리, 그림자 행렬을 렌더 원점(get_render_origin)을 뺀 값으로 올린다. (유니티 HDRP 의 카메라 상대 렌더링)
@@ -194,7 +194,7 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, Gl
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::environmentlight::{environment_irradiance_glsl, light_probe_irradiance_glsl, lightmap_bilinear_glsl, lightmap_direction_glsl, lightmap_head_glsl, lightmap_plain_glsl, EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, IndirectSource, MaterialBase, MeshMaterial};
-use crate::graphics3d::meshshaders::{ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::meshshaders::{ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -3166,6 +3166,8 @@ pub struct ToonDrawOptions<'a> {
 	pub has_crease_line: bool,
 	/// 후처리 깊이 림의 세기. (0 ~ 1, 기본 1, ToonDrawQueue 가 선 번호에 건다, PostProcessStack::set_depth_rim)
 	pub depth_rim_strength: f64,
+	/// 화면 공간 반사를 섞는 몫. (0 ~ 1, 기본 None 이면 LitMaterial 은 금속과 거칠기로 정하고 그 밖은 0, ToonDrawQueue 가 선 번호에 건다, PostProcessStack::set_screen_reflection)
+	pub screen_reflection: Option<f64>,
 	/// 모형 행렬 앞에 거는 f64 월드 옮김. ([x, y, z], None 이면 없음, 월드 = 옮김 x 모형 행렬, 큰 좌표의 자리를 f32 행렬 밖에 든다, 원본 worldOffset)
 	pub world_offset: Option<[f64; 3]>,
 	/// 장면 빛의 라이트맵 목록(LightEnvironment::set_lightmaps)의 자리. (None 이면 받지 않는다, 인스턴스 그리기는 물체마다 자리가 달라 받지 않고, 받는 그리기는 자동 인스턴싱으로 묶지 않는다, 유니티 lightmapIndex, 원본 lightmapIndex)
@@ -3325,6 +3327,7 @@ impl Default for ToonDrawOptions<'_> {
 			has_screen_outline: true,
 			has_crease_line: true,
 			depth_rim_strength: 1.0,
+			screen_reflection: None,
 			world_offset: None,
 			lightmap_index: None,
 			lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
@@ -4362,6 +4365,7 @@ struct MeshShaderTable {
 	lightmap: u32,
 	lightmap_direction: u32,
 	ambient_occlusion_color: u32,
+	reflection_share: u32,
 	lightmap_bicubic: u32,
 	character_shadow: u32,
 	shadow_extinction: u32,
@@ -4399,6 +4403,7 @@ impl MeshShaderTable {
 			lightmap: shader.read_scene_keyword_bit(LIGHTMAP_KEYWORD),
 			lightmap_direction: shader.read_scene_keyword_bit(LIGHTMAP_DIRECTION_KEYWORD),
 			ambient_occlusion_color: shader.read_scene_keyword_bit(AMBIENT_OCCLUSION_COLOR_KEYWORD),
+			reflection_share: shader.read_scene_keyword_bit(REFLECTION_SHARE_KEYWORD),
 			lightmap_bicubic: shader.read_scene_keyword_bit(LIGHTMAP_BICUBIC_KEYWORD),
 			character_shadow: shader.read_scene_keyword_bit(CHARACTER_SHADOW_KEYWORD),
 			shadow_extinction: shader.read_scene_keyword_bit(SHADOW_EXTINCTION_KEYWORD),
@@ -4892,6 +4897,8 @@ pub struct ToonRenderer {
 	ambient_occlusion_input: Option<ToonAmbientOcclusionInput>,
 	/// 모서리 어둠의 색. (원본 #ambientOcclusionColor, 선형, 기본 검정, 텍스처를 풀면 처음 값)
 	ambient_occlusion_color: [f64; 3],
+	/// 셰이더를 든 재질의 몸이 화면 공간 반사가 바꿀 몫을 알파에 적는지. (원본 #isReflectionShareWritten, 그리기 줄이 반사하는 불투명한 그리기마다 켜고 끈다)
+	is_reflection_share_written: bool,
 	/// 모서리 어둠이 바탕색으로 물드는지. (원본 #isAmbientOcclusionMultiBounce, 다중 반사)
 	is_ambient_occlusion_multi_bounce: bool,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트) → 모서리 어둠 몸 칸. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
@@ -5276,6 +5283,7 @@ impl ToonRenderer {
 			shadow_depth_sampler: Cell::new(None),
 			ambient_occlusion_input: None,
 			ambient_occlusion_color: [0.0; 3],
+			is_reflection_share_written: false,
 			is_ambient_occlusion_multi_bounce: false,
 			ambient_occlusion_program_table: HashMap::new(),
 			solid_variant_table: HashMap::new(),
@@ -7379,6 +7387,9 @@ impl ToonRenderer {
 				(scene_keyword_mask, probe_selection) = ToonRenderer::add_reflection_probe_keywords(&table, light_environment, reflection_probes, &probe_sphere, scene_keyword_mask);
 			}
 			scene_keyword_mask = ToonRenderer::limit_mesh_reflection(&shader, &table, material_base, material_keyword_mask, scene_keyword_mask);
+			if self.is_reflection_share_written {
+				scene_keyword_mask |= table.reflection_share;
+			}
 			if indirect_mode == IndirectMode::DirectionalLightmap && scene_keyword_mask & table.lightmap_direction == 0 {
 				indirect_mode = IndirectMode::Lightmap;
 			}
@@ -7560,10 +7571,20 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 셰이더를 든 재질의 몸이 화면 공간 반사가 바꿀 몫을 적을지 설정. (원본 setReflectionShareWritten, 그리기 줄이 부른다, 불투명한 그리기에만 켠다)
+	/// - 켜면 이 화소의 밝기 가운데 간접 반사의 몫을 1 에서 뺀 값을 색 대신 알파에 적는다. 화면 공간 반사가 그 몫을 비친 색으로 바꾸고 알파를 1 로 돌린다.
+	/// - 그 키워드(reflectionShare)를 갖춘 셰이더만 적는다. 처음은 꺼짐이고, 끄면 프로그램과 화면이 그대로다.
+	//==============================================================================
+	pub(crate) fn set_reflection_share_written(&mut self, is_written: bool) {
+		self.is_reflection_share_written = is_written;
+	}
+
+	//==============================================================================
 	/// 셰이더를 든 재질의 미리 지을 요청 짓기. (원본 readMeshPrewarmRequests, 그리기 줄이 담은 것 하나, 몸과 그림자 깊이, 모프 타깃이 있으면 모프를 넣은 것도)
+	/// - is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을 짓는다. (원본은 담은 것의 isReflectionShare)
 	/// - 몸은 지금 받는 그림자대로와, 아직 그림자를 받지 않았으면 해 그림자를 받는 것까지 짓는다. (불러오는 화면에서 그림자 판을 걸기 전에 불러도 첫 그리기가 끊기지 않게)
 	//==============================================================================
-	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, has_morph_targets: bool, casts_shadow: bool) -> Vec<MeshProgramRequest<'a>> {
+	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, has_morph_targets: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
@@ -7573,6 +7594,7 @@ impl ToonRenderer {
 		let base_keyword_mask = table.read_material_keyword_mask(material_base);
 		let material_keyword_mask = base_keyword_mask | if is_alpha_tested { table.alpha_test } else { 0 };
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, light_environment, options.receives_shadow, read_shadow_extinction(options) > 0.0, light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none()));
+		let scene_keyword_mask = scene_keyword_mask | if is_reflection_share { table.reflection_share } else { 0 };
 		let mut scene_keyword_mask_list = vec![scene_keyword_mask];
 		if self.is_shadow_enabled && options.receives_shadow && material_base.get_receives_shadow() && scene_keyword_mask & table.shadow == 0 && table.shadow != 0 {
 			scene_keyword_mask_list.push(scene_keyword_mask | self.read_mesh_shadow_keyword_mask(&table) | if options.receives_character_shadow { table.character_shadow } else { 0 } | if read_shadow_extinction(options) > 0.0 && self.is_shadow_extinction_enabled { table.shadow_extinction } else { 0 });

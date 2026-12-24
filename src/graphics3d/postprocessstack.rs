@@ -37,6 +37,8 @@
 //!   모서리 어둠의 키우기 패스가 화소의 자리와 노멀로 캡슐 가림을 곱해 같은 판에 쓴다. 모서리 어둠을 끄고 캡슐만 걸면 같은 판에 캡슐 가림만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로다.
 //! - 깊이 림: set_depth_rim(&DepthRimSettings { is_enabled, width, threshold, color, strength, light_direction_amount, light_direction }) 로 윤곽 안쪽에 화면에서 일정한 폭의 밝은 테를 깊이 차로 그린다. (기본 꺼짐)
 //!   노멀과 깊이는 모서리 어둠처럼 선의 판을 읽는다. ToonDrawQueue::set_post_process(이것) 이면 줄이 불투명한 것 뒤, 바깥선과 비치는 것 앞에 draw_depth_rim 을 부른다. 합성 프로그램은 그대로다.
+//! - 화면 공간 반사: set_screen_reflection(&ScreenReflectionSettings { is_enabled, resolution_scale, maximum_steps, thickness, maximum_distance, quantize_steps, edge_fade, maximum_roughness }) 로 화면에 보이는 불투명한 것을 바닥이나 금속에 비춘다. (기본 꺼짐)
+//!   그리기 꼴 screen_reflection 이나 LitMaterial 의 금속과 거칠기가 섞는 몫을 정한다. DrawQueue3D::set_post_process(이것) 이면 줄이 불투명한 것과 하늘 뒤, 깊이 림과 바깥선과 비치는 것 앞에 draw_screen_reflection 을 부른다. 합성 프로그램은 그대로다.
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
 //! - 후처리 뒤 그리기: add_after_post_process_pass(콜백) 로 이번 프레임 end 에서 합성(톤매핑, 블룸, 색 보정)을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing)
 //!   씬 깊이를 붙여 장면에 가리게도, 깊이 시험을 꺼 늘 위에 보이게도 그린다. ToonDrawQueue 는 꼴의 is_drawn_after_post_process 와 단계 ToonDrawStage::AfterPostProcess 로 이 자리에 보낸다.
@@ -44,13 +46,13 @@
 //!   그린 것은 블룸, 톤매핑, 색 보정을 같이 받는다. 장면을 다 그린 뒤 그리기를 맡긴 다른 객체(그리기 줄 같은 것)가 end 를 부르는 길에서 쓴다.
 //! - 알파 출력: set_alpha_output(true, 바탕 알파) 면 장면이 덮은 몫(알파)을 끝까지 날라 바탕이 비치게 낸다. (기본 꺼짐, 끄면 알파 1 로 마무리한다, 유니티 URP 의 Alpha Processing, 언리얼의 Alpha Output)
 //!   3D 아이콘 굽기(RenderTarget::bake_image)와 바탕이 비치는 3D 뷰에 후처리를 쓸 때 켠다. 켠 것만 다른 합성, FXAA, 옮기기 프로그램을 쓴다.
-//! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, DepthRim, BloomHighPrecision,
+//! - 품질 단계: 엔진이 있으면 품질 항목 PostProcessMsaaSampleCount, Fxaa, AmbientOcclusion, AmbientOcclusionResolutionScale, DepthRim, ScreenSpaceReflection, ScreenSpaceReflectionResolutionScale, ScreenSpaceReflectionStepCount, BloomHighPrecision,
 //!   BloomResolutionScale, BloomMaximumIterationCount, GlareStreakCount, GlarePassCount 를 begin 에서 따르고, Hdr 은 생성 때 읽는다. (바뀜 차례 번호가 달라졌을 때만 건다)
 //!   그 항목의 설정 함수(set_sample_count, set_fxaa, set_ambient_occlusion, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count, set_glare 의 줄 수와 패스 수)를 부르거나
 //!   생성 옵션으로 sample_count 를 0 아닌 값으로, use_float_color 를 false 로 주면 그 항목은 따르지 않는다. 다시 따르게 하려면 set_quality_following.
 //!   해상도 배율(set_resolution_scale)은 품질 항목 RenderScale 을 곱하지 않는다. (RenderScale 은 ToonView3D 가 건다) 엔진이 없으면 따르지 않고 지금 값(보통 단계와 같음)을 쓴다.
 //!   begin 이 &self 라 따름이 바꾸는 값(표본 수, FXAA, 모서리 어둠, 글레어, 두 블룸)은 Cell 과 RefCell 에 두고, 씬 판은 RenderTarget 이 안에서 다시 짓는다. (공개 함수 꼴은 그대로)
-//!   set_glare 는 줄 수와 패스 수 칸이 늘 있으므로 지금 값(get_glare)과 다를 때만 그 항목을 따르지 않는다. (원본은 그 칸을 주고 값이 다를 때, 따르게 두려면 `..post_process.get_glare()` 로 채운다)
+//!   set_glare 와 set_screen_reflection 은 줄 수와 패스 수, 해상도 배율과 걸음 수 칸이 늘 있으므로 지금 값(get_glare)과 다를 때만 그 항목을 따르지 않는다. (원본은 그 칸을 주고 값이 다를 때, 따르게 두려면 `..post_process.get_glare()`, `..post_process.get_screen_reflection()` 로 채운다)
 //! - 블룸 값 줄이기: set_bloom_resolution_scale(gl, 배율) 로 블룸 시작 해상도를(기본 반, 사분의 일까지), set_bloom_maximum_iteration_count(gl, 상한) 로 흐림 반복 수(기본 블룸의 흐림 쌍, 다단 블룸의 단 수)를 줄인다. (유니티 URP Bloom 의 Downscale, Max Iterations)
 //! - 원본과 다른 점: GL 객체를 다시 짓는 설정(set_sample_count, set_resolution_scale, set_bloom_levels, set_bloom_float_color, set_bloom_resolution_scale, set_bloom_maximum_iteration_count)은 gl 을 받고 Result 를 돌려준다.
 //!   FXAA 의 판과 패스는 end 가 &self 로 처음 지으므로 RefCell 에 둔다. (원본은 객체 안 값을 바로 고친다) 짓지 못하면 그 프레임은 FXAA 없이 출력에 바로 낸다. (원본은 예외)
@@ -74,6 +76,7 @@ use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFrameb
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
 use crate::graphics3d::toon::toonrenderer::read_ambient_occlusion_color_value;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::core::qualitysettings::{QualityItem, QualityValues};
@@ -698,7 +701,7 @@ const GLARE_MAXIMUM_STREAK_COUNT: i32 = 8;
 const GLARE_MINIMUM_PASS_COUNT: i32 = 1;
 const GLARE_MAXIMUM_PASS_COUNT: i32 = 4;
 /// 품질 단계를 따르는 항목. (처음은 모두 따른다, 설정 함수를 부르거나 생성 옵션으로 주면 그 항목은 따르지 않는다. 비트 i 가 칸 i, Hdr 은 생성 때만 읽는다, 원본 QUALITY_FOLLOWING_ITEM_LIST)
-const QUALITY_FOLLOWING_ITEM_LIST: [QualityItem; 11] = [QualityItem::PostProcessMsaaSampleCount, QualityItem::Fxaa, QualityItem::AmbientOcclusion, QualityItem::AmbientOcclusionResolutionScale, QualityItem::DepthRim, QualityItem::BloomHighPrecision, QualityItem::BloomResolutionScale, QualityItem::BloomMaximumIterationCount, QualityItem::Hdr, QualityItem::GlareStreakCount, QualityItem::GlarePassCount];
+const QUALITY_FOLLOWING_ITEM_LIST: [QualityItem; 14] = [QualityItem::PostProcessMsaaSampleCount, QualityItem::Fxaa, QualityItem::AmbientOcclusion, QualityItem::AmbientOcclusionResolutionScale, QualityItem::DepthRim, QualityItem::ScreenSpaceReflection, QualityItem::ScreenSpaceReflectionResolutionScale, QualityItem::ScreenSpaceReflectionStepCount, QualityItem::BloomHighPrecision, QualityItem::BloomResolutionScale, QualityItem::BloomMaximumIterationCount, QualityItem::Hdr, QualityItem::GlareStreakCount, QualityItem::GlarePassCount];
 /// 블룸 시작 해상도 배율의 범위와 기본값. (BloomEffect, MultiLevelBloomEffect 의 set_resolution_scale 과 같은 범위, 기본은 반 해상도)
 const BLOOM_RESOLUTION_SCALE_MINIMUM: f64 = 0.25;
 const BLOOM_RESOLUTION_SCALE_MAXIMUM: f64 = 1.0;
@@ -1444,7 +1447,7 @@ impl Default for PostProcessStackOptions {
 pub struct PostProcessStackPrewarmOptions {
 	/// 후처리 뒤 그리기(add_after_post_process_pass, ToonDrawQueue 의 is_drawn_after_post_process)를 쓸 장면인지. (지금 넣어 둔 것이 있으면 참으로 본다)
 	pub is_after_post_process_drawn: bool,
-	/// 모서리 어둠이나 깊이 림을 바깥선 없이(get_ambient_occlusion_prepass) 셀 장면인지. (ToonDrawQueue 가 set_screen_outline 없이 그 둘을 켜면 쓴다)
+	/// 모서리 어둠이나 깊이 림이나 화면 공간 반사를 바깥선 없이(get_ambient_occlusion_prepass) 셀 장면인지. (ToonDrawQueue 가 set_screen_outline 없이 그것을 켜면 쓴다)
 	pub is_ambient_occlusion_prepass_drawn: bool,
 }
 
@@ -1464,6 +1467,8 @@ const PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS: u32 = 6;
 const PREWARM_UNIT_CAPSULE_OCCLUSION: u32 = 7;
 /// 깊이 림 패스. (원본 depthRim)
 const PREWARM_UNIT_DEPTH_RIM: u32 = 8;
+/// 화면 공간 반사의 두 패스. (원본 screenReflection)
+const PREWARM_UNIT_SCREEN_REFLECTION: u32 = 9;
 
 //==============================================================================
 /// 밝힌 자리. (가운데, 안쪽과 바깥 반지름, 보기와 투영의 역행렬)
@@ -1591,6 +1596,16 @@ pub struct PostProcessStack {
 	is_depth_rim_drawn: Cell<bool>,
 	/// 깊이 림의 판이 없는 것을 알렸는지. (원본 #isDepthRimTargetReported)
 	is_depth_rim_target_reported: Cell<bool>,
+	/// 화면 공간 반사 설정. (원본 #screenReflection)
+	screen_reflection: Cell<ScreenReflectionSettings>,
+	/// 화면 공간 반사의 패스와 판과 선 번호마다의 반사 표. (원본 #screenReflectionEffect, 처음 쓸 때 짓는다)
+	screen_reflection_effect: Option<ScreenReflectionEffect>,
+	/// 품질 단계가 화면 공간 반사를 그리게 하는지. (원본 #qualityScreenReflection, 아직 걸지 않았으면 None)
+	quality_screen_reflection: Cell<Option<bool>>,
+	/// 이번 프레임에 화면 공간 반사를 그렸는지. (원본 #isScreenReflectionDrawn, begin 이 끈다)
+	is_screen_reflection_drawn: Cell<bool>,
+	/// 화면 공간 반사의 판이 없는 것을 알렸는지. (원본 #isScreenReflectionTargetReported)
+	is_screen_reflection_target_reported: Cell<bool>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 톤매핑 뒤 화면 색의 곡선, Gamma 는 pow 1 / 2.2, Linear 는 sRGB 표준 곡선)
 	color_space: ColorSpace,
 	/// 이번 프레임의 후처리 뒤 그리기. (원본 #afterPostProcessPassList, end 가 넣은 차례로 부르고 비운다)
@@ -1873,6 +1888,11 @@ impl PostProcessStack {
 			quality_depth_rim: Cell::new(None),
 			is_depth_rim_drawn: Cell::new(false),
 			is_depth_rim_target_reported: Cell::new(false),
+			screen_reflection: Cell::new(ScreenReflectionSettings::default()),
+			screen_reflection_effect: None,
+			quality_screen_reflection: Cell::new(None),
+			is_screen_reflection_drawn: Cell::new(false),
+			is_screen_reflection_target_reported: Cell::new(false),
 			color_space: options.color_space,
 			after_post_process_pass_list: RefCell::new(Vec::new()),
 			after_post_process_framebuffer: Cell::new(None),
@@ -2080,6 +2100,7 @@ impl PostProcessStack {
 	pub fn begin(&self, gl: &GlContext, clear_color: [f64; 3]) {
 		self.follow_quality_settings(gl);
 		self.is_depth_rim_drawn.set(false);
+		self.is_screen_reflection_drawn.set(false);
 		self.scene_render_target.bind(gl);
 		unsafe {
 			crate::core::glstatecache::viewport(gl, 0, 0, self.scene_render_target.get_width(), self.scene_render_target.get_height());
@@ -2160,6 +2181,9 @@ impl PostProcessStack {
 		}
 		if !self.is_depth_rim_drawn.get() && self.is_depth_rim_enabled() {
 			self.warn_missing_depth_rim_target();
+		}
+		if !self.is_screen_reflection_drawn.get() && self.is_screen_reflection_enabled() && self.get_screen_reflection_line_count() > 0 {
+			self.warn_missing_screen_reflection_target();
 		}
 		crate::core::frameprofiler::begin_gpu_scope(gl, "postProcess");
 		self.scene_render_target.resolve(gl);
@@ -3903,6 +3927,17 @@ impl PostProcessStack {
 		if self.is_quality_following(QualityItem::DepthRim) {
 			self.quality_depth_rim.set(Some(quality_values.depth_rim));
 		}
+		if self.is_quality_following(QualityItem::ScreenSpaceReflection) {
+			self.quality_screen_reflection.set(Some(quality_values.screen_space_reflection));
+		}
+		let mut screen_reflection = self.screen_reflection.get();
+		if self.is_quality_following(QualityItem::ScreenSpaceReflectionResolutionScale) {
+			screen_reflection.resolution_scale = quality_values.screen_space_reflection_resolution_scale;
+		}
+		if self.is_quality_following(QualityItem::ScreenSpaceReflectionStepCount) {
+			screen_reflection.maximum_steps = quality_values.screen_space_reflection_step_count;
+		}
+		self.screen_reflection.set(screen_reflection);
 		if self.is_quality_following(QualityItem::BloomHighPrecision) {
 			self.bloom_effect.borrow_mut().set_use_float_color(gl, quality_values.bloom_high_precision && self.use_float_color)?;
 		}
@@ -3921,7 +3956,7 @@ impl PostProcessStack {
 	/// - 처음 쓸 때 짓던 것을 앞당긴다. 품질 단계를 따르는 항목은 지금 품질 값을 먼저 건다. (begin 과 같다) 이미 지은 것과 생성 때 짓는 것(기본 합성, 블룸, 다단 블룸)은 칸에 넣지 않는다.
 	///   칸: 톤매핑 곡선과 색 표에 맞는 합성, FXAA(켰거나 후처리 뒤 그리기가 있을 때), 후처리 뒤 그리기의 옮기기(FXAA 를 끄고 후처리 뒤 그리기가 있을 때),
 	///   글레어 셋(블룸과 함께 켰을 때), 모서리 어둠 셋(켰을 때), 캡슐 가림 패스(캡슐 가림이 걸렸을 때, GTAO 를 켰으면 캡슐을 곱한 키우기, 껐으면 캡슐만 쓰는 패스),
-	///   깊이 림(켰을 때), 모서리 어둠과 깊이 림의 미리 그리기(GTAO 나 캡슐 가림이나 깊이 림이 걸리고 options 로 줬을 때).
+	///   깊이 림(켰을 때), 화면 공간 반사 둘(켰을 때), 모서리 어둠과 깊이 림과 화면 공간 반사의 미리 그리기(GTAO 나 캡슐 가림이나 깊이 림이나 화면 공간 반사가 걸리고 options 로 줬을 때).
 	///   (원본은 기본 블룸의 넓게 읽는 밝은 곳 뽑기도 칸으로 짓는다. 러스트 BloomEffect 는 해상도 배율을 걸 때 그것을 지어 둔다)
 	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. (전체 화면 패스는 작아 병렬 컴파일에 맡기지 않는다) 걷는 쪽은 이 후처리다.
 	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
@@ -3980,7 +4015,10 @@ impl PostProcessStack {
 		if self.depth_rim_pass.is_none() && self.is_depth_rim_enabled() {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_DEPTH_RIM));
 		}
-		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied || self.is_depth_rim_enabled()) && options.is_ambient_occlusion_prepass_drawn {
+		if self.is_screen_reflection_enabled() && !self.screen_reflection_effect.as_ref().is_some_and(|effect| effect.is_built()) {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_SCREEN_REFLECTION));
+		}
+		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied || self.is_depth_rim_enabled() || self.is_screen_reflection_enabled()) && options.is_ambient_occlusion_prepass_drawn {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS));
 		}
 		ShaderProgramPrewarm::new(unit_list)
@@ -4050,6 +4088,9 @@ impl PostProcessStack {
 			unsafe {
 				crate::core::glstatecache::delete_texture(gl, depth_rim_strength_texture);
 			}
+		}
+		if let Some(mut effect) = self.screen_reflection_effect.take() {
+			effect.destroy(gl);
 		}
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
@@ -4714,14 +4755,275 @@ impl PostProcessStack {
 	}
 
 	//==============================================================================
+	/// 화면 공간 반사 설정. (원본 setScreenReflection, 화면에 보이는 것을 바닥이나 물이나 금속에 비춘다, 기본 꺼짐)
+	/// - 화소마다 보기 광선을 노멀로 튕겨 화면을 걷고, 광선이 넘어 들어간 면의 화면 색을 가져와 반사하는 면에 섞는다. 화면에 보이는 불투명한 것만 비친다. 화면 밖, 가려진 뒤쪽, 하늘은 비치지 않고 그 자리는 몸이 그린 그대로다. (환경 반사나 반사 프로브가 있으면 그것이 남는다)
+	/// - 셈은 McGuire, Mara 2014 "Efficient GPU Screen-Space Ray Tracing"(JCGT 3(4), https://jcgt.org/published/0003/04/04/) 의 화면 선분 걷기다. 광선을 화면의 네 변과 가까운 면에서 자르고, 남은 길이를 maximum_steps 걸음 안에 끝까지 걷는다. (길면 보폭이 는다) 면을 넘은 걸음은 반씩 나눠 한 화소까지 좁힌다.
+	///   면을 넘은 깊이가 thickness 보다 크면 그 뒤로 지나간 것으로 보고 계속 간다. 맞은 자리가 화면 끝에서 edge_fade 안이면 옅어지고, 거리가 maximum_distance 의 반을 넘으면 옅어져 끝에서 사라진다.
+	/// - 무엇이 반사하는지는 그리기마다다. 그리기 꼴 screen_reflection(0 ~ 1)은 섞는 몫이고, 준 값 그대로 보는 각과 상관없이 섞는다. 주지 않으면(None) 툰과 빛을 받지 않는 재질은 0 이고,
+	///   LitMaterial 은 금속과 거칠기로 정한다. 정면 반사율은 비금속 0.04, 금속은 바탕색이고 비스듬히 볼수록 오른다. 거칠기가 maximum_roughness 의 반부터 옅어져 그 값에서 사라진다. (유니티, 언리얼도 거칠기로 정한다)
+	///   LitMaterial 은 거칠기만큼 비친 그림도 흐리다. 닿은 곳은 또렷하고 멀수록 흐리다. 그리기마다의 표에 담는 값이라 재질의 팩터만 읽는다. 텍스처와 꼭짓점 색은 읽지 못하니, 거칠기 텍스처를 쓰는 재질은 screen_reflection 으로 준다.
+	/// - 세기를 준 그리기는 덮는다. 씬 = 씬 x (1 - 세기 x 맞은 몫) + 비친 색 x 세기 x 맞은 몫. (유니티 URP 화면 공간 반사의 afterOpaque 와 같은 자리와 섞기)
+	///   재질로 정한 LitMaterial 은 바꾼다. 씬 = 씬 - 환경 반사 x 맞은 몫 + 비친 색 x 반사율 x 맞은 몫. 몸이 이미 더한 환경 반사와 반사 프로브가 비친 자리에서 빠지고 확산 빛은 남아, 두 번 비치지 않는다.
+	///   그리기 줄이 그리는 동안 그 몸은 이 화소의 밝기 가운데 환경 반사의 몫을 씬 판의 알파에 적고, 섞기가 그 몫을 지운 뒤 알파를 1 로 돌린다. 몫은 밝기 하나라 하늘빛의 색이 아주 진하면 확산 빛의 색이 조금 옮겨 간다.
+	///   알파가 덮은 몫인 알파 출력(set_alpha_output)에서는 LitMaterial 도 덮는다. 금속은 다 바뀌고, 비금속은 환경 반사가 반사율만큼만 지워져 비친 것과 하늘이 옅게 겹친다. (정면에서 0.96 이 남고 비스듬할수록 사라진다)
+	///   두 길 모두 비친 색이 제 안개를 들고 온 만큼 그 자리의 안개를 지우니 안개가 두 번 걸리지 않는다.
+	/// - quantize_steps 를 주면 비친 색의 밝기를 그 계단 수로 끊는다. (밝기 x 계단 수를 반올림해 나눈다, 툰 장면의 칸 진 반사)
+	/// - 그리는 자리: 불투명한 몸과 하늘 뒤, 깊이 림과 바깥선과 비치는 것 앞이다. 그래서 반사에는 바깥선과 비치는 것이 비치지 않고, 반사하는 면 앞의 비치는 것은 반사 위에 덮인다. 톤매핑 앞이라 밝은 반사는 블룸을 받는다.
+	/// - 노멀과 깊이는 재질의 DepthNormals 패스가 그리는 선의 판(ScreenOutline 의 판)이다. 화면 바깥선, 모서리 어둠, 깊이 림과 같이 쓰면 그 판을 다시 쓰고, 없으면 그리기 줄이 get_ambient_occlusion_prepass 로 그 판만 그린다.
+	///   그 판에 없는 것(비치는 것, SkinnedModel 처럼 콜백이 그린 것)은 광선이 지나가니 비치지 않는다. 노멀 맵은 그 판에 들지 않아 반사는 모형의 노멀을 따른다.
+	/// - 알파 출력(set_alpha_output)을 켰으면 덮은 몫만큼만 섞고 알파는 바꾸지 않는다. 빈 곳에는 반사가 생기지 않는다.
+	/// - LDR 길(use_float_color 가 거짓)은 화면 색끼리 섞는다.
+	/// - 엔진이 있으면 품질 항목 ScreenSpaceReflection 이 거짓인 단계(Low, Medium)에서는 켜도 그리지 않는다. 단계와 상관없이 그리려면 set_quality_following(QualityItem::ScreenSpaceReflection, false).
+	///   판 해상도 배율과 걸음 수도 품질 항목 ScreenSpaceReflectionResolutionScale, ScreenSpaceReflectionStepCount 를 따른다. 준 값이 지금 값(get_screen_reflection)과 다르면 그 항목은 따르지 않고 준 값을 쓴다.
+	/// - 비용: 씬 판 풀기 한 번(멀티샘플일 때), 줄인 판의 반사하는 칸마다 걸음 수까지 깊이 읽기, 온 해상도 섞기 패스 하나(재질로 반사하는 것이 있으면 둘 더). 거친 LitMaterial 이 있으면 씬을 반으로 줄인 밉이 더 든다.
+	///   반사하는 그리기가 없으면 아무것도 하지 않는다. 끄면 화면과 비용이 그대로다.
+	///
+	/// # 인자
+	/// - `screen_reflection`: 화면 공간 반사. (ScreenReflectionSettings::default() 면 끔)
+	///
+	/// # 예제
+	/// 바닥에 상자 비추기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, Matrix4, PostProcessStack, ScreenReflectionSettings, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_mirror_floor(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, floor_mesh: &ToonMesh, box_mesh: &ToonMesh, camera: &Camera3D) {
+	/// 	post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: true, maximum_distance: 6.0, ..post_process.get_screen_reflection() });
+	/// 	assert!(post_process.is_screen_reflection_enabled());
+	/// 	post_process.begin(gl, [0.05, 0.05, 0.08]);
+	/// 	{
+	/// 		let mut queue = DrawQueue3D::new();
+	/// 		queue.set_post_process(Some(&mut *post_process));
+	/// 		queue.add_mesh(floor_mesh, &Matrix4::create_identity(), ToonDrawOptions { screen_reflection: Some(0.5), ..ToonDrawOptions::default() });
+	/// 		queue.add_mesh(box_mesh, &Matrix4::create_translation(0.0, 0.5, 0.0), ToonDrawOptions::default());
+	/// 		queue.draw(gl, renderer, camera);
+	/// 	}
+	/// 	post_process.end(gl, None, [0, 0, 640, 360]);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_screen_reflection(&mut self, screen_reflection: &ScreenReflectionSettings) {
+		let previous_settings = self.screen_reflection.get();
+		let next_settings = read_screen_reflection_settings(screen_reflection);
+		if next_settings.resolution_scale != previous_settings.resolution_scale {
+			self.clear_quality_following(QualityItem::ScreenSpaceReflectionResolutionScale);
+		}
+		if next_settings.maximum_steps != previous_settings.maximum_steps {
+			self.clear_quality_following(QualityItem::ScreenSpaceReflectionStepCount);
+		}
+		self.screen_reflection.set(next_settings);
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사 설정 반환. (원본 getScreenReflection)
+	///
+	/// # 돌려줌
+	/// 다듬은 설정. (품질 단계를 따르는 칸은 지금 걸린 값)
+	//==============================================================================
+	pub fn get_screen_reflection(&self) -> ScreenReflectionSettings {
+		self.screen_reflection.get()
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사를 그릴지. (원본 isScreenReflectionEnabled, 켰고 광선의 길이가 0 보다 크며, 품질 항목 ScreenSpaceReflection 을 따르는 동안은 그 단계가 거짓이 아닐 때)
+	/// - 그리기 줄은 이것과 반사하는 그리기가 있는지로 선의 판을 그릴지와 draw_screen_reflection 을 부를지를 고른다.
+	///
+	/// # 돌려줌
+	/// 그리면 true.
+	//==============================================================================
+	pub fn is_screen_reflection_enabled(&self) -> bool {
+		let screen_reflection = self.screen_reflection.get();
+		screen_reflection.is_enabled && screen_reflection.maximum_distance > 0.0 && (!self.is_quality_following(QualityItem::ScreenSpaceReflection) || self.quality_screen_reflection.get() != Some(false))
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사의 패스와 표 꺼내기. (원본 readScreenReflectionEffect, 처음 부를 때 짓는다, 셰이더는 그릴 때나 prewarm 이 짓는다)
+	//==============================================================================
+	fn read_screen_reflection_effect(&mut self) -> &mut ScreenReflectionEffect {
+		self.screen_reflection_effect.get_or_insert_with(ScreenReflectionEffect::new)
+	}
+
+	//==============================================================================
+	/// 반사하는 선 번호 수. (그리기 줄이 본다, 0 이면 그리지 않는다)
+	//==============================================================================
+	pub(crate) fn get_screen_reflection_line_count(&self) -> usize {
+		self.screen_reflection_effect.as_ref().map_or(0, |effect| effect.get_line_count())
+	}
+
+	//==============================================================================
+	/// 그리기 줄이 이번 프레임에만 선 번호에 반사 꼴 걸기. (release_screen_reflection_lines 가 되돌린다)
+	//==============================================================================
+	pub(crate) fn hold_screen_reflection_line(&mut self, line_id: u32, reflector: Option<ScreenReflector>) {
+		self.read_screen_reflection_effect().hold_line_reflector(line_id, reflector);
+	}
+
+	//==============================================================================
+	/// 그리기 줄이 건 것 되돌리기.
+	//==============================================================================
+	pub(crate) fn release_screen_reflection_lines(&mut self) {
+		if let Some(effect) = self.screen_reflection_effect.as_mut() {
+			effect.release_held_lines();
+		}
+	}
+
+	//==============================================================================
+	/// 선 번호 하나의 반사 세기 설정. (원본 setScreenReflectionLineStrength, 0 ~ 1, 8 비트로 담는다, 처음은 모든 번호가 0)
+	/// - 그리기 줄은 그리기 꼴의 screen_reflection 이나 재질의 값을 그 그리기의 선 번호(line_id, 없으면 담은 차례)에 걸고 그린 뒤 되돌린다. 같은 번호를 나눠 쓰는 그리기는 값도 나눠 쓴다. (나중에 담은 것)
+	/// - 그리기 줄 없이 선의 판을 그리는 게임과, 인스턴스 버퍼의 instanceLineId 칸으로 번호를 주는 그리기는 이것으로 번호에 바로 준다.
+	///
+	/// # 인자
+	/// - `line_id`: 1 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID. (범위 밖이면 하지 않는다)
+	/// - `strength`: 세기 0 ~ 1. (보는 각과 상관없이 섞는 몫, 0 이면 반사하지 않는다)
+	/// - `roughness`: 비친 그림을 흐리는 거칠기 0 ~ 1. (0 이면 또렷하다)
+	///
+	/// # 예제
+	/// 그리기 줄 없이 바닥에 비추기
+	/// ```rust,no_run
+	/// use vanilla::{Matrix4, PostProcessStack, ScreenReflectionSettings, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_without_queue(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, floor_mesh: &ToonMesh, box_mesh: &ToonMesh, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> Result<(), String> {
+	/// 	let identity = Matrix4::create_identity();
+	/// 	post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: true, ..ScreenReflectionSettings::default() });
+	/// 	post_process.set_screen_reflection_line_strength(1, 1.0, 0.0);
+	/// 	assert_eq!((post_process.get_screen_reflection_line_strength(1), post_process.get_screen_reflection_line_strength(2)), (1.0, 0.0));
+	/// 	post_process.begin(gl, [0.0, 0.0, 0.0]);
+	/// 	let prepass = post_process.get_ambient_occlusion_prepass(gl)?;
+	/// 	if prepass.begin_line_ids(gl, view_matrix, projection_matrix) {
+	/// 		prepass.draw_mesh(gl, floor_mesh, &identity, 1, Default::default());
+	/// 		prepass.draw_mesh(gl, box_mesh, &identity, 2, Default::default());
+	/// 		prepass.end_line_ids(gl);
+	/// 	}
+	/// 	renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
+	/// 	renderer.draw_mesh(gl, floor_mesh, &identity, ToonDrawOptions::default());
+	/// 	renderer.draw_mesh(gl, box_mesh, &identity, ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	assert!(post_process.draw_screen_reflection_with_prepass(gl, view_matrix, projection_matrix));
+	/// 	post_process.end(gl, None, [0, 0, 640, 360]);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_screen_reflection_line_strength(&mut self, line_id: u32, strength: f64, roughness: f64) {
+		self.read_screen_reflection_effect().set_line_reflector(line_id, if strength > 0.0 { Some(create_strength_reflector(strength.min(1.0), roughness)) } else { None });
+	}
+
+	//==============================================================================
+	/// 선 번호 하나의 반사 세기 반환. (원본 getScreenReflectionLineStrength)
+	///
+	/// # 인자
+	/// - `line_id`: 선 번호.
+	///
+	/// # 돌려줌
+	/// 세기 0 ~ 1. (8 비트로 담은 값, 준 적 없거나 범위 밖이면 0)
+	//==============================================================================
+	pub fn get_screen_reflection_line_strength(&self, line_id: u32) -> f64 {
+		self.screen_reflection_effect.as_ref().map_or(0.0, |effect| effect.get_line_strength(line_id))
+	}
+
+	//==============================================================================
+	/// 선 번호마다의 반사 세기 비우기. (원본 clearScreenReflectionLineStrengths, 모든 번호가 0 으로 돌아간다)
+	//==============================================================================
+	pub fn clear_screen_reflection_line_strengths(&mut self) {
+		if let Some(effect) = self.screen_reflection_effect.as_mut() {
+			effect.clear_lines();
+		}
+	}
+
+	//==============================================================================
+	/// 미리 그리기의 선의 판으로 화면 공간 반사 그리기. (draw_screen_reflection 에 get_ambient_occlusion_prepass 의 선의 판을 준 것과 같다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬.
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬.
+	///
+	/// # 돌려줌
+	/// 그렸으면 true.
+	//==============================================================================
+	pub fn draw_screen_reflection_with_prepass(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> bool {
+		let prepass = self.ambient_occlusion_prepass.take();
+		let is_drawn = self.draw_screen_reflection(gl, prepass.as_ref().and_then(|prepass| prepass.get_line_target()), view_matrix, projection_matrix);
+		self.ambient_occlusion_prepass = prepass;
+		is_drawn
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사 그리기. (원본 drawScreenReflection, 지금 묶인 씬 판과 뷰포트에 섞는다, 꺼졌거나 반사하는 번호가 없으면 아무것도 하지 않는다, set_screen_reflection 머리말)
+	/// - begin 뒤 불투명한 몸과 하늘을 다 그리고, 깊이 림과 바깥선과 비치는 것 앞에 부른다. 그리기 줄에 맡겼으면(DrawQueue3D::set_post_process) 줄이 부른다.
+	/// - 지금까지 그린 씬을 읽어야 해서 멀티샘플 씬 판이면 여기서 한 번 푼다. 이어 그려도 된다.
+	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 4 의 2D 텍스처 묶음은 푼다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `line_target`: ScreenOutline::get_line_target() 의 결과. (None 이면 그리지 않고 한 번 알린다)
+	/// - `view_matrix`: 선의 판을 그린 보기 행렬.
+	/// - `projection_matrix`: 선의 판을 그린 투영 행렬. (원근이나 직교)
+	///
+	/// # 돌려줌
+	/// 그렸으면 true.
+	///
+	/// # 예제
+	/// 화면 바깥선의 선의 판으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Matrix4, PostProcessStack, ScreenOutline};
+	///
+	/// fn draw_reflection(gl: &vanilla::GlContext, post_process: &mut PostProcessStack, outline: &mut ScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+	/// 	post_process.set_screen_reflection_line_strength(1, 0.6, 0.2);
+	/// 	let is_drawn = post_process.draw_screen_reflection(gl, outline.get_line_target(), view_matrix, projection_matrix);
+	/// 	assert_eq!(is_drawn, post_process.is_screen_reflection_enabled());
+	/// 	outline.draw_outline(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_screen_reflection(&mut self, gl: &GlContext, line_target: Option<&LineTarget>, view_matrix: &Matrix4, projection_matrix: &Matrix4) -> bool {
+		if !self.is_screen_reflection_enabled() {
+			return false;
+		}
+		let is_reflector_found = self.get_screen_reflection_line_count() > 0;
+		let Some(line_target) = line_target else {
+			if is_reflector_found {
+				self.warn_missing_screen_reflection_target();
+			}
+			return false;
+		};
+		self.is_screen_reflection_drawn.set(true);
+		if !is_reflector_found {
+			return false;
+		}
+		let Some(mut effect) = self.screen_reflection_effect.take() else {
+			return false;
+		};
+		let is_drawn = effect.draw(gl, line_target, view_matrix, projection_matrix, &self.scene_render_target, &self.screen_reflection.get(), self.is_alpha_output_enabled);
+		self.screen_reflection_effect = Some(effect);
+		is_drawn
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사를 켰는데 선의 판이 없는 것 알리기. (원본 warnMissingScreenReflectionTarget, 한 번)
+	//==============================================================================
+	fn warn_missing_screen_reflection_target(&self) {
+		if self.is_screen_reflection_target_reported.replace(true) {
+			return;
+		}
+		eprintln!("[PostProcessStack] 화면 공간 반사를 켰지만 노멀과 깊이의 판(선의 판)이 없어 그리지 않는다. (DrawQueue3D::set_post_process 로 그리기 줄에 맡기거나, 선의 판을 그린 뒤 draw_screen_reflection 을 부른다)");
+	}
+
+	//==============================================================================
+	/// 화면 공간 반사의 판이 없는 것을 알렸는지. (시험이 본다)
+	//==============================================================================
+	#[cfg(test)]
+	pub(crate) fn is_screen_reflection_target_reported(&self) -> bool {
+		self.is_screen_reflection_target_reported.get()
+	}
+
+	//==============================================================================
 	/// 바깥선이 없는 장면의 미리 그리기 반환. (원본 getAmbientOcclusionPrepass, 선 굵기 0 의 화면 바깥선, 처음 부를 때 짓는다)
-	/// - 모서리 어둠과 깊이 림이 같이 읽는다.
+	/// - 모서리 어둠과 깊이 림과 화면 공간 반사가 같이 읽는다.
 	///
 	/// # 인자
 	/// - `gl`: 툰 렌더러와 같은 컨텍스트.
 	///
 	/// # 돌려줌
-	/// 선의 판만 그리는 화면 바깥선. (begin_line_ids, draw_mesh, end_line_ids 로 그리고 get_line_target 을 draw_ambient_occlusion 이나 draw_depth_rim 에 준다) 짓지 못하면 Err(오류 글).
+	/// 선의 판만 그리는 화면 바깥선. (begin_line_ids, draw_mesh, end_line_ids 로 그리고 get_line_target 을 draw_ambient_occlusion, draw_depth_rim, draw_screen_reflection 에 준다) 짓지 못하면 Err(오류 글).
 	//==============================================================================
 	pub fn get_ambient_occlusion_prepass(&mut self, gl: &GlContext) -> Result<&mut ScreenOutline, String> {
 		if self.ambient_occlusion_prepass.is_none() {
@@ -5200,6 +5502,9 @@ impl ShaderProgramPrewarmSource for PostProcessStack {
 				}
 				PREWARM_UNIT_DEPTH_RIM => {
 					self.ensure_depth_rim_pass(gl);
+				}
+				PREWARM_UNIT_SCREEN_REFLECTION => {
+					self.read_screen_reflection_effect().ensure_passes(gl);
 				}
 				PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS => {
 					if let Err(error) = self.get_ambient_occlusion_prepass(gl) {

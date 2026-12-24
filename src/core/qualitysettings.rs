@@ -237,7 +237,7 @@ pub enum QualityItem {
 	ToonFeatureMask,
 	/// 사람 피부 그림자 표본 수. (정수, 1 ~ 24)
 	SkinShadowSampleCount,
-	/// 툰 후처리 화면 공간 반사. (참, 거짓)
+	/// 후처리 화면 공간 반사를 켠 장면에 그릴지. (참, 거짓. 거짓이면 켜도 그리지 않는다. 화면 공간 반사를 켜는 것은 게임 몫)
 	ScreenSpaceReflection,
 	/// 화면 공간 반사 판 해상도 배율. (수, 0.25 ~ 1)
 	ScreenSpaceReflectionResolutionScale,

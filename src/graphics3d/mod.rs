@@ -46,6 +46,7 @@ pub mod reflectionprobe;
 pub mod renderer3d;
 pub mod rendertarget;
 pub mod screenoutline;
+pub(crate) mod screenreflection;
 pub mod shader;
 pub mod shaderprogramcache;
 pub mod shadowmap;
@@ -90,5 +91,7 @@ mod programsourcehashtests;
 mod postprocessalphatests;
 #[cfg(all(test, target_os = "macos"))]
 mod rendertargetimagetests;
+#[cfg(all(test, target_os = "macos"))]
+mod screenreflectiontests;
 #[cfg(all(test, target_os = "macos"))]
 mod stencilstatetests;

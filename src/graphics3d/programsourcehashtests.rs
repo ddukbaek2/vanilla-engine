@@ -11,10 +11,10 @@
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 디졸브(몸, 바깥선, 그림자 깊이 둘 모두, 선형과 모프와 LOD 교차 페이드, 셰이더 조각 재질), 캐릭터 그림자 칸과 그림자 꿰뚫음(하나씩, 같이, 거르기 셋), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프)와 read_dissolve_program_sources(기본, 모프), ToonVfx::read_program_sources().
 //!     ToonRenderer::read_outline_program_sources(바깥선 갈래 하나씩 켬, 모두 켬, 선형, 모프와 LOD 교차 페이드, 셰이더 조각 재질),
 //!     ToonRenderer::read_fake_shadow_program_sources(기본, 선형, 알파 시험, 디졸브, 둘 다 켠 모프와 LOD 교차 페이드, 인스턴스 꼴, 셰이더 조각 재질),
-//!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
+//!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, 화면 공간 반사가 바꿀 몫, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
-//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임, 깊이 림을 켠 프레임.
+//!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임, 깊이 림을 켠 프레임, 화면 공간 반사를 켠 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
@@ -45,7 +45,7 @@ use crate::graphics3d::toon::toonpostprocess::{ToonCapsule, ToonCapsuleOcclusion
 use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::toon::toonscreenoutline::ToonScreenOutline;
 use crate::graphics3d::toon::toonvfx::ToonVfx;
-use crate::{DepthRimSettings, Matrix4, Vector3};
+use crate::{DepthRimSettings, Matrix4, ScreenReflectionSettings, Vector3};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 툰 프로그램 한 벌의 이름. (몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)
@@ -368,6 +368,9 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/lightmap/reflectionprobe", &lit_shader, empty, Some(&["reflectionProbe", "reflectionProbeBlending", "lightmap"]), ShaderProgramRequest { indirect_mode: IndirectMode::Lightmap, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonics", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/environment/harmonicsreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/reflectionshare/fog", &lit_shader, empty, Some(&["fog", "reflectionShare"]), ShaderProgramRequest::default());
+	add_mesh_source("litmesh/reflectionshare/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["fog", "environmentReflection", "reflectionShare"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/reflectionshare/lightmap", &lit_shader, empty, Some(&["lightmap", "reflectionShare"]), ShaderProgramRequest { indirect_mode: IndirectMode::Lightmap, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthnormals", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions {
 		name: String::from("hashprobelit"),
@@ -603,6 +606,20 @@ fn program_source_hash_matches_table() {
 		}
 		rim_post_process.draw_depth_rim_with_prepass(gl, &view_matrix, &projection_matrix, None);
 		rim_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	run_step(table, "toonpostprocess/screenreflection", || {
+		let mut reflection_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("화면 공간 반사 후처리");
+		reflection_post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: true, ..ScreenReflectionSettings::default() });
+		reflection_post_process.set_screen_reflection_line_strength(1, 1.0, 0.0);
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		reflection_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = reflection_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		reflection_post_process.draw_screen_reflection_with_prepass(gl, &view_matrix, &projection_matrix);
+		reflection_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
 	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
