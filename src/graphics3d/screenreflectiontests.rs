@@ -4,6 +4,7 @@
 //! - 손셈: 카메라가 높이 1 에서 수평을 보고(화각의 반의 탄젠트 0.5) 바닥이 y = 0 이면, 점 (x, y, z) 의 거울상은 (x, -y, z) 를 그대로 투영한 자리에 비친다. 앞면이 거리 4 인 너비 1, 높이 1 의 상자는 화면 x 48 ~ 80, 아래 32 줄에 비친다.
 //! - 끔: 기본 설정, 켰다 끔, 길이 0, 반사하는 그리기 없음, 세기 0 이 바이트까지 같다.
 //! - 자리와 세기: 상자의 색이 그 자리에만 비치고, 세기 0, 0.5, 1 이 손셈과 같다. 화면 끝에서는 smoothstep 만큼 옅어지고, 광선 길이의 반부터 옅어진다. 계단 수를 주면 밝기가 그 단 수로 끊긴다.
+//! - 닿은 선과 윤곽: 상자가 바닥에 닿는 선에 다른 색 줄이 남지 않고(멀티샘플 4 와 0), 줄인 판에서 걸어도 비친 윤곽이 온 해상도의 화소를 따른다.
 //! - 두께: 앞에 뜬 판의 뒤로 지나가는 광선은 두께 밖이면 맞지 않고, 두께를 크게 주면 맞는다.
 //! - LitMaterial: 금속과 거칠기로 정한 반사율과 덮는 몫이 식과 같다. 비친 자리에서는 환경 반사가 빠지고 확산 빛이 남아 두 번 비치지 않는다. 거칠면 흐리고, maximum_roughness 에서 사라진다.
 //! - 함께 켠 것: 비치는 그리기, 후처리 뒤 그리기, 판에 없는 앞의 것, 화면 바깥선, 안개, 라이트맵, 알파 출력, 스텐실이 있는 판, 멀티샘플, 해상도 배율, 화면 사각형, 카메라 상대 렌더링, 직교 투영, 인스턴스, LOD 교차 페이드.
@@ -335,6 +336,65 @@ fn box_reflects_at_computed_place() {
 	post_process.set_screen_reflection(&ScreenReflectionSettings { maximum_steps: 8, ..MIRROR });
 	let few_pixels = draw_mirror(gl, &mut scene, &mut post_process, read_mirror_options(1.0));
 	assert!(is_near(read_pixel(&few_pixels, 64, 12), BOX, 1.0) && is_near(read_pixel(&few_pixels, 40, 12), FLOOR, 1.0), "걸음 8 에서도 상자가 비침");
+	assert_no_gl_error(gl);
+}
+
+//==============================================================================
+/// 상자가 바닥에 닿는 선에 다른 색 줄이 남지 않고, 비친 윤곽이 화소를 따른다. (비스듬히 돌린 상자, 닿는 선과 비친 모서리가 화소 사이를 지난다)
+//==============================================================================
+#[test]
+fn contact_lines_and_outlines_follow_pixels() {
+	let glow_context = create_context();
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let mut scene = MirrorScene::new(gl);
+	let white = create_mesh(gl, &scene.renderer, &create_box_geometry(1.0, 1.0, 1.0), "#ffffff", false);
+	let mut turned_matrix = Matrix4::create_translation(0.0, 0.5, -0.5);
+	turned_matrix.multiply(&Matrix4::create_rotation_y(0.35));
+	let environment_map = create_solid_environment(gl, [200, 200, 200, 255]);
+	let draw_turned = |scene: &mut MirrorScene, sample_count: i32, resolution_scale: f64, floor_options: &ToonDrawOptions| {
+		let mut post_process = create_post_process(gl, PostProcessStackOptions { sample_count, ..read_ldr_options() });
+		post_process.set_screen_reflection(&ScreenReflectionSettings { resolution_scale, ..MIRROR });
+		let MirrorScene { renderer, cube, floor, camera, output } = scene;
+		let floor = if floor_options.mesh_material.is_some() { &white } else { &*floor };
+		draw_frame(gl, renderer, output, &mut post_process, None, camera, [0.0; 3], |queue| {
+			queue.add_mesh(floor, &read_floor_matrix(), floor_options.clone());
+			queue.add_mesh(cube, &turned_matrix, ToonDrawOptions::default());
+		});
+		post_process.destroy(gl);
+		scene.read_output_pixels(gl)
+	};
+	// 위아래 두 화소 떨어진 색의 사이를 벗어난 만큼의 가장 큰 값. (상자의 두 모퉁이 사이 아랫변 둘레, 두 면이 섞인 화소는 사이에 있다)
+	let read_line_excess = |pixels: &[u8]| {
+		let mut largest = 0i32;
+		for y in 26..40 {
+			for x in 50..80 {
+				let (color, above, below) = (read_pixel(pixels, x, y), read_pixel(pixels, x, y + 2), read_pixel(pixels, x, y - 2));
+				for channel in 0..3 {
+					largest = largest.max(color[channel] as i32 - above[channel].max(below[channel]) as i32).max(above[channel].min(below[channel]) as i32 - color[channel] as i32);
+				}
+			}
+		}
+		largest
+	};
+	scene.renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(Some(&environment_map));
+	scene.renderer.set_light([0.0, 0.0, -1.0], [0.0; 3], [0.0; 3], [0.0; 3]);
+	let steel = LitMaterial::new_with_options(LitMaterialOptions { base_color_factor: [0.8; 3], metallic_factor: 1.0, roughness_factor: 0.0, ..LitMaterialOptions::default() });
+	let gloss = LitMaterial::new_with_options(LitMaterialOptions { base_color_factor: [0.2; 3], metallic_factor: 0.0, roughness_factor: 0.0, ..LitMaterialOptions::default() });
+	for (name, floor_options) in [("세기 0.5", read_mirror_options(0.5)), ("세기 1", read_mirror_options(1.0)), ("금속", ToonDrawOptions { mesh_material: Some(&steel), ..ToonDrawOptions::default() }), ("비금속", ToonDrawOptions { mesh_material: Some(&gloss), ..ToonDrawOptions::default() })] {
+		for resolution_scale in [1.0, 0.5] {
+			let excess_list = [4, 0].map(|sample_count| read_line_excess(&draw_turned(&mut scene, sample_count, resolution_scale, &floor_options)));
+			println!("닿은 선이 둘레 색을 벗어난 값 ({}, 배율 {}, 멀티샘플 4 와 0): {:?}", name, resolution_scale, excess_list);
+			assert!(excess_list.iter().all(|excess| *excess <= 8), "닿은 선에 다른 색 줄이 없음 ({}, 배율 {}, {:?})", name, resolution_scale, excess_list);
+		}
+	}
+	scene.renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(None);
+	// 비친 윤곽. (줄인 판에서 걸어도 온 해상도로 걸은 것과 화소마다 같은 자리)
+	let full_pixels = draw_turned(&mut scene, 0, 1.0, &read_mirror_options(1.0));
+	for resolution_scale in [0.5, 0.25] {
+		let count = read_different_count(&full_pixels, &draw_turned(&mut scene, 0, resolution_scale, &read_mirror_options(1.0)), 24);
+		println!("온 해상도와 다른 화소 (배율 {}): {}", resolution_scale, count);
+		assert!(count <= 24, "비친 윤곽이 칸이 아니라 화소를 따름 (배율 {}, 온 해상도와 다른 화소 {})", resolution_scale, count);
+	}
 	assert_no_gl_error(gl);
 }
 

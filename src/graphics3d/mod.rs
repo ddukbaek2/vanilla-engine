@@ -27,6 +27,7 @@ pub(crate) mod cubicspline;
 pub(crate) mod environmentlight;
 pub mod environmentmap;
 pub mod fbxloader;
+pub mod hairshadow;
 pub mod hdrimage;
 pub mod jointblock;
 pub mod drawqueue3d;

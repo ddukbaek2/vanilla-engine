@@ -1,7 +1,7 @@
 //==============================================================================
 //! 3D 그리기 줄. (vanilla.js graphics3d/drawqueue3d.js 의 DrawQueue3D, 재질을 아는 줄, 옛 이름 ToonDrawQueue 는 같은 타입)
 //! - 한 프레임에 그릴 모형을 담아 두었다가 ToonRenderer 로 차례를 맞춰 그린다.
-//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 배경 하늘 → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
+//! - 차례: (그림자: 재질의 ShadowCaster 패스) → (앞머리 그림자의 머리카락 깊이 판) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → 앞머리 그림자 → AfterOpaque → 배경 하늘 → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
 //!   스텐실(꼴의 stencil_state)에 기대는 그리기는 그리는 차례가 화면을 바꾸니 render_queue 로 차례를 정한다. 스텐실과 깊이 비교 값이 다른 것은 자동 인스턴싱으로 묶지 않는다.
 //!   불투명한 것은 그리기 차례 값(꼴의 render_queue, 재질의 get_render_queue, 정하지 않았으면 불투명 2000, alpha_cutoff 를 준 알파 시험 2450), 셰이더, 재질, 모형, 바탕색 텍스처 차례로 그린다.
 //!   그래서 알파 시험은 순 불투명한 것을 다 그린 뒤에 같은 열쇠 차례로 그린다. (유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음인 꼴)
@@ -20,6 +20,7 @@
 //! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 깊이 림: 후처리에서 set_depth_rim 을 켜면 불투명한 몸과 하늘 뒤, 바깥선 앞에 그린다. 그리기마다의 세기는 꼴 depth_rim_strength(0 ~ 1, 기본 1)다. (선 번호에 거는 값이라 같은 line_id 를 나눠 쓰는 그리기는 세기도 나눠 쓴다)
 //! - 화면 공간 반사: 후처리에서 set_screen_reflection 을 켜면 불투명한 몸과 하늘 뒤, 깊이 림 앞에 그린다. 그리기마다의 세기는 꼴 screen_reflection(0 ~ 1)이고, 주지 않으면(None) LitMaterial 은 금속과 거칠기로 정하고 그 밖은 0 이다. 반사하는 것이 없으면 아무것도 하지 않는다. (선 번호에 거는 것은 깊이 림과 같다)
+//! - 앞머리 그림자: 머리카락에 꼴 is_hair_shadow_caster: true, 얼굴에 receives_hair_shadow: true 를 주면 머리카락이 얼굴에 드리우는 또렷한 그림자를 그린다. 품질 단계에 따라 화면 공간 길이나 메시 길로 그리고, 거리와 색과 길은 set_hair_shadow 로 바꾼다.
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
 //! - 후처리 뒤 그리기: 꼴에 is_drawn_after_post_process: true 를 준 모형은 장면(그림자, 선의 판, 모서리 어둠, 몸, 바깥선, 비치는 것)에서 빠지고,
 //!   set_post_process 로 맡긴 PostProcessStack 의 end 에서 톤매핑, 블룸, 색 보정을 마친 화면 위, FXAA 앞에 그린다. (유니티 URP 의 AfterRenderingPostProcessing 에 Render Objects 로 거르는 꼴)
@@ -53,7 +54,9 @@ use std::rc::Rc;
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::GlTexture;
+use crate::core::qualitysettings::FrontHairShadowPath;
 use crate::graphics3d::camera3d::Camera3D;
+use crate::graphics3d::hairshadow::{read_hair_shadow_settings, read_hair_shadow_shift, HairShadowSettings, HAIR_SHADOW_STENCIL_BIT};
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, is_mirrored_mesh, read_relative_view, Renderer3D};
 use crate::graphics3d::meshshaders::REFLECTION_SHARE_KEYWORD;
@@ -64,7 +67,7 @@ use crate::graphics3d::materialbase::read_render_queue_value;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
-use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{read_line_cull_mode, read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -218,6 +221,19 @@ struct TransparentEntry3D {
 }
 
 //==============================================================================
+/// 이번 프레임에 그릴 앞머리 그림자. (원본 #hairShadowFrame, prepare_hair_shadow 가 짓는다, 값의 뜻은 HairShadowDraw)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct HairShadowFrame {
+	path: FrontHairShadowPath,
+	color: [f64; 3],
+	rect: [f64; 4],
+	offset: [f64; 2],
+	softness: f64,
+	clip_shift: [f64; 2],
+}
+
+//==============================================================================
 /// 3D 그리기 줄. (머리말 참고, 옛 이름 ToonDrawQueue 는 같은 타입)
 ///
 /// # 예제
@@ -277,6 +293,15 @@ pub struct DrawQueue3D<'a> {
 	is_reflector_found: Cell<bool>,
 	/// 담은 것 가운데 환경 반사의 몫을 알파에 적는 것이 있는지. (원본 #isReflectionShareFound)
 	is_reflection_share_found: Cell<bool>,
+	/// 앞머리 그림자 설정. (원본 #hairShadow, 다듬은 값)
+	hair_shadow: HairShadowSettings,
+	/// 담은 것 가운데 앞머리 그림자를 드리우는 것과 받는 것이 있는지. (원본 #isHairShadowFound, 담을 때 본다)
+	is_hair_caster_found: bool,
+	is_hair_receiver_found: bool,
+	/// 이번 프레임에 그릴 앞머리 그림자. (원본 #hairShadowFrame, prepare_hair_shadow 가 넣고, 그린 뒤 None)
+	hair_shadow_frame: Cell<Option<HairShadowFrame>>,
+	/// 머리카락 깊이 판에 그릴 것의 자리. (원본 #hairCasterList, 다시 쓴다)
+	hair_caster_index_list: RefCell<Vec<usize>>,
 }
 
 thread_local! {
@@ -384,6 +409,20 @@ fn is_shadow_caster(item: &DrawItem3D) -> bool {
 //==============================================================================
 fn is_character_shadow_caster(item: &DrawItem3D) -> bool {
 	item.options.casts_character_shadow && is_shadow_pass_available(item)
+}
+
+//==============================================================================
+/// 앞머리 그림자를 드리우는 것인지. (원본 resolveItems 의 castsHairShadow, 꼴의 is_hair_shadow_caster 를 켠 불투명한 것, 후처리 뒤 그리기는 아님)
+//==============================================================================
+fn is_hair_shadow_caster(item: &DrawItem3D) -> bool {
+	item.options.is_hair_shadow_caster && !item.is_transparent && !item.options.is_drawn_after_post_process
+}
+
+//==============================================================================
+/// 앞머리 그림자를 받는 것인지. (원본 resolveItems 의 receivesHairShadow, 꼴의 receives_hair_shadow 를 켠 불투명한 것, 몸이 화면에 그려지는 것)
+//==============================================================================
+fn is_hair_shadow_receiver(item: &DrawItem3D) -> bool {
+	item.options.receives_hair_shadow && !item.is_transparent && !item.options.is_drawn_after_post_process && item.options.is_body_drawn && !read_draw_depth_compare(&item.options).is_hidden_depth_compare()
 }
 
 //==============================================================================
@@ -607,7 +646,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflection_share_found: Cell::new(false) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflection_share_found: Cell::new(false), hair_shadow: HairShadowSettings::default(), is_hair_caster_found: false, is_hair_receiver_found: false, hair_shadow_frame: Cell::new(None), hair_caster_index_list: RefCell::new(Vec::new()) }
 	}
 
 	//==============================================================================
@@ -620,6 +659,8 @@ impl<'a> DrawQueue3D<'a> {
 		self.outer_caster_list.borrow_mut().clear();
 		self.after_post_process_item_count = 0;
 		self.has_after_post_process_pass = false;
+		self.is_hair_caster_found = false;
+		self.is_hair_receiver_found = false;
 	}
 
 	//==============================================================================
@@ -672,6 +713,196 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub fn has_post_process(&self) -> bool {
 		self.post_process.borrow().is_some()
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자 설정. (원본 setHairShadow, 머리카락이 얼굴에 드리우는 또렷한 그림자, 그리기 꼴로 표시한 것에만 그린다)
+	/// - 머리카락에 is_hair_shadow_caster: true, 얼굴에 receives_hair_shadow: true 를 주면 처음 값으로 그린다. 이 함수는 값을 바꿀 때만 부른다. 드리우는 것과 받는 것이 한 줄에 다 있어야 그린다.
+	/// - 머리카락 실루엣을 화면에서 해가 나아가는 쪽으로 offset 픽셀 밀어, 그 자리에서 머리카락이 얼굴보다 앞이면 얼굴에 color 를 곱한다. 카메라와의 거리와 상관없이 화면에서 같은 거리라, 얼굴이 작게 보이는 먼 장면은 offset 을 줄인다.
+	///   해가 시선과 나란하면 화면에서 쪽이 없어 그림자가 머리카락에 가려진다. 해는 그리는 렌더러의 해고, light_direction 을 주면 그것이다.
+	/// - 길은 둘이고, path 를 주지 않으면 품질 항목 FrontHairShadowPath 를 따른다. (낮음과 보통은 Mesh, 높음부터 ScreenSpace, 엔진이 없으면 Mesh)
+	///   ScreenSpace: 머리카락만 화면 보기로 깊이 판에 그리고, 얼굴을 한 번 더 덮어 그리며 그 판을 다섯 번 견준다. 가장자리가 softness 픽셀 부드럽다. 비용은 머리카락의 깊이와 얼굴을 한 번씩 더 그리는 것과 깊이 판 하나다.
+	///   Mesh: 얼굴의 보이는 화소를 스텐실에 적고, 머리카락 모형을 화면에서 밀어 그 화소에만 곱한다. 가장자리가 또렷하고(softness 와 resolution_scale 을 쓰지 않는다) 깊이 판이 없다. 얼굴과 머리카락을 한 번씩 더 그린다.
+	///   자리와 색은 두 길이 같다. 가짜 그림자(is_fake_shadow)는 월드 거리로 밀고 스텐실을 게임이 정하는 것이고, 이것은 화면 거리로 밀고 그리기 줄이 다 한다.
+	/// - Mesh 길은 판의 스텐실 맨 위 비트(128)를 쓰고 그린 뒤 0 으로 비운다. 게임의 스텐실은 아래 일곱 비트를 쓴다. 판에 스텐실이 없거나 2D 스텐실 자르기 안이면 ScreenSpace 로 그린다.
+	/// - 불투명한 몸을 다 그린 뒤, 단계 AfterOpaque 와 하늘과 화면 공간 반사와 바깥선 앞에 그린다. 비치는 것과 후처리 뒤 그리기는 드리우지도 받지도 않는다. 받는 것이 드리우기도 하면 제 몸에도 진다.
+	/// - 스킨 모형은 add_skinned_model 의 드로어블마다의 꼴로 표시한다. 뼈대, 모프, 디졸브, alpha_cutoff, lod_fade 는 몸과 같이 걸리고, 받는 그리기의 스텐실 견주기도 따른다. (견주고 바꾸는 스텐실은 견주지 않는다)
+	/// - 프로브가 찍는 보기에는 그리지 않는다. 표시한 것이 없으면 화면과 비용이 그대로다.
+	///
+	/// # 인자
+	/// - `settings`: 앞머리 그림자. (처음 값으로 돌리려면 `HairShadowSettings::default()`)
+	///
+	/// # 예제
+	/// 앞머리가 얼굴에 드리우는 그림자
+	/// ```rust,no_run
+	/// use vanilla::{DrawQueue3D, FrontHairShadowPath, GlContext, HairShadowSettings, Matrix4, ToonDrawOptions, ToonMesh, ToonRenderer, Vector3};
+	///
+	/// fn draw_character(gl: &GlContext, renderer: &mut ToonRenderer, face_mesh: &ToonMesh, hair_mesh: &ToonMesh) {
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.set_hair_shadow(&HairShadowSettings { offset: 12.0, color: [0.85, 0.65, 0.65], path: Some(FrontHairShadowPath::ScreenSpace), ..HairShadowSettings::default() });
+	/// 	queue.add_mesh(face_mesh, &Matrix4::create_identity(), ToonDrawOptions { receives_hair_shadow: true, ..ToonDrawOptions::default() });
+	/// 	queue.add_mesh(hair_mesh, &Matrix4::create_translation(0.0, 0.6, 1.1), ToonDrawOptions { is_hair_shadow_caster: true, ..ToonDrawOptions::default() });
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.0, 5.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	queue.draw_with_matrices(gl, renderer, &view_matrix, &Matrix4::create_perspective(0.8, 2.0, 0.1, 20.0));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_hair_shadow(&mut self, settings: &HairShadowSettings) {
+		self.hair_shadow = read_hair_shadow_settings(settings);
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자 설정 반환. (원본 getHairShadow)
+	///
+	/// # 돌려줌
+	/// 다듬은 값의 사본.
+	///
+	/// # 예제
+	/// 처음 값과 다듬은 값 읽기
+	/// ```rust
+	/// use vanilla::{DrawQueue3D, HairShadowSettings};
+	///
+	/// let mut queue = DrawQueue3D::new();
+	/// assert_eq!(queue.get_hair_shadow().offset, 8.0);
+	/// queue.set_hair_shadow(&HairShadowSettings { strength: 3.0, ..HairShadowSettings::default() });
+	/// assert_eq!(queue.get_hair_shadow().strength, 1.0);
+	/// ```
+	//==============================================================================
+	pub fn get_hair_shadow(&self) -> HairShadowSettings {
+		self.hair_shadow
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자를 드리우는 것과 받는 것이 있는지 적기. (원본 resolveItems 의 isHairShadowFound, 담을 때마다 마지막에 담은 것을 본다)
+	//==============================================================================
+	fn note_hair_shadow_item(&mut self) {
+		if let Some(item) = self.item_list.last() {
+			self.is_hair_caster_found |= is_hair_shadow_caster(item);
+			self.is_hair_receiver_found |= is_hair_shadow_receiver(item);
+		}
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자를 그릴 줄인지. (원본 isHairShadowDrawn, 드리우는 것과 받는 것이 다 있고 세기가 0 보다 클 때)
+	//==============================================================================
+	fn is_hair_shadow_drawn(&self) -> bool {
+		self.is_hair_caster_found && self.is_hair_receiver_found && self.hair_shadow.strength > 0.0
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자의 길 고르기. (원본 readHairShadowPath, 게임이 정한 길, 아니면 품질 항목, 엔진이 없으면 메시, 메시 길을 쓸 수 없는 판이면 화면 공간)
+	//==============================================================================
+	fn read_hair_shadow_path(&self, is_stencil_usable: bool) -> FrontHairShadowPath {
+		let path = self.hair_shadow.path.unwrap_or_else(|| crate::core::engine::read_global_quality_snapshot().map_or(FrontHairShadowPath::Mesh, |(_, quality_values)| quality_values.front_hair_shadow_path));
+		if path == FrontHairShadowPath::Mesh && !is_stencil_usable { FrontHairShadowPath::ScreenSpace } else { path }
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자 그리기 준비. (원본 prepareHairShadow, 길과 미는 거리를 정하고, 화면 공간 길이면 머리카락 깊이 판을 그린다, 렌더러의 프레임을 열기 앞에)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: ToonRenderer.
+	/// - `view_matrix`: 이어질 프레임의 보기 행렬.
+	/// - `projection_matrix`: 투영 행렬.
+	/// - `render_origin`: 카메라 상대 렌더링의 렌더 원점. (보기 행렬이 이 점을 뺀 것일 때)
+	//==============================================================================
+	fn prepare_hair_shadow(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		self.hair_shadow_frame.set(None);
+		if !self.is_hair_shadow_drawn() {
+			return;
+		}
+		let hair_shadow = &self.hair_shadow;
+		let is_stencil_usable = unsafe { crate::core::glstatecache::has_stencil_attachment(gl, crate::graphics3d::read_framebuffer_binding(gl)) && !crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST) };
+		let path = self.read_hair_shadow_path(is_stencil_usable);
+		// 거리는 출력 픽셀이라 후처리의 해상도 배율을 곱한다. (깊이 림의 폭과 같다)
+		let pixel_scale = self.post_process.borrow().as_ref().map_or(1.0, |post_process| post_process.get_resolution_scale());
+		let light_direction = hair_shadow.light_direction.unwrap_or_else(|| renderer.get_light_set().get_sun_direction());
+		let offset = read_hair_shadow_shift(&view_matrix.read_elements(), light_direction, hair_shadow.offset * pixel_scale);
+		let mut viewport = [0i32; 4];
+		unsafe {
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
+		}
+		let [viewport_x, viewport_y, viewport_width, viewport_height] = viewport.map(f64::from);
+		let (rect_x, rect_y, rect_width, rect_height) = match renderer.get_screen_rect() {
+			Some(screen_rect) => {
+				(viewport_x + screen_rect.position.x, viewport_y + viewport_height - screen_rect.position.y - screen_rect.size.y, screen_rect.size.x, screen_rect.size.y)
+			}
+			None => {
+				(viewport_x, viewport_y, viewport_width, viewport_height)
+			}
+		};
+		let (rect_width, rect_height) = (rect_width.max(1.0), rect_height.max(1.0));
+		if path == FrontHairShadowPath::ScreenSpace {
+			let mut caster_index_list = self.hair_caster_index_list.take();
+			caster_index_list.clear();
+			caster_index_list.extend(self.read_opaque_index_list(gl, renderer).iter().copied().filter(|item_index| is_hair_shadow_caster(&self.item_list[*item_index])));
+			let mut view_projection_matrix = *projection_matrix;
+			view_projection_matrix.multiply(view_matrix);
+			let is_scissor_enabled = unsafe { crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST) };
+			let size = [rect_width, rect_height].map(|length| ((length * hair_shadow.resolution_scale).ceil() as i32).max(1));
+			let begun = renderer.begin_hair_depth_pass(gl, size, &view_projection_matrix, render_origin);
+			if begun.is_ok() {
+				self.draw_caster_list(gl, renderer, &caster_index_list);
+				renderer.end_shadow_pass(gl);
+			}
+			if is_scissor_enabled {
+				unsafe {
+					crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
+				}
+			}
+			self.hair_caster_index_list.replace(caster_index_list);
+			if let Err(error) = begun {
+				eprintln!("[DrawQueue3D] 앞머리 그림자의 머리카락 깊이 판을 짓지 못해 이 프레임은 그리지 않는다. {}", error);
+				return;
+			}
+		}
+		self.hair_shadow_frame.set(Some(HairShadowFrame {
+			path,
+			color: hair_shadow.color.map(|component| 1.0 + (component - 1.0) * hair_shadow.strength),
+			rect: [rect_x, rect_y, 1.0 / rect_width, 1.0 / rect_height],
+			offset,
+			softness: hair_shadow.softness * pixel_scale,
+			clip_shift: [2.0 * offset[0] / viewport_width.max(1.0), 2.0 * offset[1] / viewport_height.max(1.0)],
+		}));
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자의 한 걸음 그리기. (원본 drawHairShadow 의 drawParts, 표시한 것만 하나씩)
+	//==============================================================================
+	fn draw_hair_shadow_parts(&self, gl: &GlContext, renderer: &mut ToonRenderer, frame: &HairShadowFrame, kind: HairShadowDrawKind, is_drawn: fn(&DrawItem3D) -> bool) {
+		let opaque_index_list = self.read_opaque_index_list(gl, renderer);
+		renderer.begin_hair_shadow_draws(gl, HairShadowDraw { kind, color: frame.color, rect: frame.rect, offset: frame.offset, softness: frame.softness, clip_shift: frame.clip_shift });
+		for item in opaque_index_list.iter().map(|item_index| &self.item_list[*item_index]).filter(|item| is_drawn(item)) {
+			DrawQueue3D::draw_item(gl, renderer, item, item.options);
+		}
+		renderer.end_hair_shadow_draws(gl);
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자 그리기. (원본 drawHairShadow, 불투명한 몸 뒤, prepare_hair_shadow 가 준비한 프레임만)
+	/// - 화면 공간 길은 받는 것을 한 번 더 그려 덮는다. 메시 길은 받는 것의 보이는 화소에 스텐실의 맨 위 비트를 적고, 드리우는 것을 화면에서 밀어 그 화소에만 곱한 뒤, 남은 비트를 비운다.
+	//==============================================================================
+	fn draw_hair_shadow(&self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let Some(frame) = self.hair_shadow_frame.take() else {
+			return;
+		};
+		if frame.path == FrontHairShadowPath::ScreenSpace {
+			self.draw_hair_shadow_parts(gl, renderer, &frame, HairShadowDrawKind::Cover, is_hair_shadow_receiver);
+		}
+		else {
+			self.draw_hair_shadow_parts(gl, renderer, &frame, HairShadowDrawKind::Mark, is_hair_shadow_receiver);
+			self.draw_hair_shadow_parts(gl, renderer, &frame, HairShadowDrawKind::Cast, is_hair_shadow_caster);
+			unsafe {
+				let clear_value = crate::core::glstatecache::get_parameter_i32(gl, glow::STENCIL_CLEAR_VALUE);
+				crate::core::glstatecache::stencil_mask(gl, u32::from(HAIR_SHADOW_STENCIL_BIT));
+				gl.clear_stencil(0);
+				gl.clear(glow::STENCIL_BUFFER_BIT);
+				gl.clear_stencil(clear_value);
+				crate::core::glstatecache::stencil_mask(gl, 255);
+			}
+		}
+		renderer.apply_frame_state(gl);
 	}
 
 	//==============================================================================
@@ -808,7 +1039,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// # 인자
 	/// - `mesh`: ToonRenderer::create_mesh 의 결과.
 	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
-	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, depth_rim_strength, screen_reflection, is_drawn_after_post_process 도 이 줄이 본다)
+	/// - `options`: ToonRenderer::draw_mesh 의 꼴. (casts_shadow, casts_character_shadow, group, is_depth_prepassed, line_id, has_screen_outline, has_crease_line, depth_rim_strength, screen_reflection, is_hair_shadow_caster, receives_hair_shadow, is_drawn_after_post_process 도 이 줄이 본다)
 	//==============================================================================
 	pub fn add_mesh(&mut self, mesh: &'a ToonMesh, model_matrix: &Matrix4, options: ToonDrawOptions<'a>) {
 		let (center, _) = mesh.get_bounding_sphere();
@@ -817,6 +1048,7 @@ impl<'a> DrawQueue3D<'a> {
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.note_hair_shadow_item();
 	}
 
 	//==============================================================================
@@ -889,6 +1121,7 @@ impl<'a> DrawQueue3D<'a> {
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.note_hair_shadow_item();
 	}
 
 	//==============================================================================
@@ -953,6 +1186,7 @@ impl<'a> DrawQueue3D<'a> {
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.note_hair_shadow_item();
 	}
 
 	//==============================================================================
@@ -963,10 +1197,18 @@ impl<'a> DrawQueue3D<'a> {
 	/// - dissolve_mode 를 준 것은 지금 진행과 상관없이 디졸브를 넣은 변형과 뺀 변형을 둘 다 담는다. (진행이 0 에서 오르거나 0 으로 돌아가는 프레임에 프로그램을 짓지 않게) is_dissolve_paired 면 주지 않은 것도 그렇게 담는다. (ToonProgramPrewarmOptions 의 dissolve)
 	/// - 선의 판(화면 공간 바깥선이나 모서리 어둠의 미리 그리기)에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있으면 line_program_list 에 담는다. (모프, 디졸브 선의 판 프로그램을 미리 짓는다)
 	//==============================================================================
-	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
+	pub(crate) fn read_program_requests(&self, gl: &GlContext, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
 		self.read_reflectors();
 		// 후처리의 모서리 어둠과, 거기에 색이나 다중 반사를 건 것.
 		let (is_ambient_occlusion, is_ambient_occlusion_colored) = self.post_process.borrow().as_ref().filter(|post_process| post_process.is_ambient_occlusion_enabled()).map_or((false, false), |post_process| (true, is_ambient_occlusion_color_used(post_process.get_ambient_occlusion_color(), post_process.is_ambient_occlusion_multi_bounce())));
+		// 앞머리 그림자의 길. (맡긴 후처리가 있으면 그 판에 스텐실이 있는지로 가른다, 그리지 않으면 None)
+		let hair_shadow_path = if self.is_hair_shadow_drawn() {
+			let is_stencil_usable = self.post_process.borrow().as_ref().map(|post_process| post_process.get_use_stencil());
+			Some(self.read_hair_shadow_path(is_stencil_usable.unwrap_or_else(|| unsafe { crate::core::glstatecache::has_stencil_attachment(gl, crate::graphics3d::read_framebuffer_binding(gl)) })))
+		}
+		else {
+			None
+		};
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
 		let mut mesh_request_list: Vec<MeshProgramRequest<'a>> = Vec::new();
 		let mut fake_shadow_request_list: Vec<FakeShadowProgramRequest<'a>> = Vec::new();
@@ -981,26 +1223,35 @@ impl<'a> DrawQueue3D<'a> {
 			let has_morph_targets = item.mesh.get_morph().is_some();
 			// 가짜 그림자는 제 프로그램만 쓴다.
 			if options.is_fake_shadow {
-				FakeShadowProgramRequest::collect(options, instance_layout, has_morph_targets, is_dissolve_paired, &mut fake_shadow_request_list);
+				FakeShadowProgramRequest::collect(options, item.mesh, instance_layout, is_dissolve_paired, 0, &mut fake_shadow_request_list);
 				continue;
 			}
+			let is_hair_shadow_cast = is_hair_shadow_caster(item);
+			let is_hair_shadow_received = is_hair_shadow_receiver(item);
+			if hair_shadow_path == Some(FrontHairShadowPath::Mesh) && (is_hair_shadow_cast || is_hair_shadow_received) {
+				FakeShadowProgramRequest::collect(options, item.mesh, instance_layout, is_dissolve_paired, 0, &mut fake_shadow_request_list);
+			}
+			else if hair_shadow_path == Some(FrontHairShadowPath::ScreenSpace) && is_hair_shadow_received {
+				FakeShadowProgramRequest::collect(options, item.mesh, instance_layout, is_dissolve_paired, FAKE_SHADOW_VARIANT_HAIR, &mut fake_shadow_request_list);
+			}
+			// 그림자 깊이를 그리는 불투명한 것. (그림자 판과 머리카락 깊이 판)
+			let is_hair_depth_drawn = is_hair_shadow_cast && hair_shadow_path == Some(FrontHairShadowPath::ScreenSpace);
+			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item) || is_hair_depth_drawn);
 			// 알파 시험 그림자 깊이를 쓰는 드리우개. (그림자 그리기가 고르는 것과 같은 조건)
-			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item)) && read_draw_alpha_cutoff(options) > 0.0;
+			let is_shadow_alpha_tested = is_opaque_caster && read_draw_alpha_cutoff(options) > 0.0;
 			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
 			let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
 			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(options.mesh_material)) || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
 			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
 			if let Some(mesh_material) = options.mesh_material {
-				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 				for is_dissolved in [false, true] {
 					if !is_dissolved || is_dissolve_given {
-						mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, is_dissolved, has_morph_targets, item.mesh.has_vertex_color, casts_shadow, is_reflection_share(item)));
+						mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, is_dissolved, has_morph_targets, item.mesh.has_vertex_color, is_opaque_caster, is_reflection_share(item)));
 					}
 				}
 				continue;
 			}
-			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 			let has_outline = options.has_outline && item.mesh.has_outline();
 			for (is_dissolved, is_morphed) in [(false, false), (false, true), (true, false), (true, true)] {
 				if (is_morphed && !has_morph_targets) || (is_dissolved && !is_dissolve_given) {
@@ -1348,6 +1599,7 @@ impl<'a> DrawQueue3D<'a> {
 			let render_origin = [eye_position.x, eye_position.y, eye_position.z];
 			let relative_view_matrix = camera.get_relative_view_matrix();
 			let projection_matrix = camera.get_projection_matrix();
+			self.prepare_hair_shadow(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
 			self.draw_line_ids(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
 			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, &projection_matrix, Some(render_origin));
 			renderer.begin_frame_with_camera(gl, camera);
@@ -1357,6 +1609,7 @@ impl<'a> DrawQueue3D<'a> {
 			is_ambient_occlusion_applied
 		}
 		else {
+			self.prepare_hair_shadow(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
 			self.draw_line_ids(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
 			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &camera.get_view_matrix(), &camera.get_projection_matrix(), None);
 			renderer.begin_frame_with_camera(gl, camera);
@@ -1385,6 +1638,7 @@ impl<'a> DrawQueue3D<'a> {
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
 			let (relative_view_matrix, render_origin) = read_relative_view(view_matrix);
+			self.prepare_hair_shadow(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
 			self.draw_line_ids(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
 			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, &relative_view_matrix, projection_matrix, Some(render_origin));
 			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
@@ -1394,6 +1648,7 @@ impl<'a> DrawQueue3D<'a> {
 			is_ambient_occlusion_applied
 		}
 		else {
+			self.prepare_hair_shadow(gl, renderer, view_matrix, projection_matrix, None);
 			self.draw_line_ids(gl, renderer, view_matrix, projection_matrix, None);
 			let is_ambient_occlusion_applied = self.draw_ambient_occlusion(gl, renderer, view_matrix, projection_matrix, None);
 			renderer.begin_frame_with_matrices(gl, view_matrix, projection_matrix);
@@ -1433,6 +1688,7 @@ impl<'a> DrawQueue3D<'a> {
 		apply_engine_frame_time(renderer);
 		self.release_depth_rim();
 		self.release_screen_reflection();
+		self.hair_shadow_frame.set(None);
 		let elements = view.view_matrix.read_elements();
 		let eye_position = view.position;
 		self.draw_stages(gl, renderer, &|position: [f64; 3]| -(elements[2] * (position[0] - eye_position[0]) + elements[6] * (position[1] - eye_position[1]) + elements[10] * (position[2] - eye_position[2])));
@@ -2132,6 +2388,8 @@ impl<'a> DrawQueue3D<'a> {
 				renderer.set_reflection_share_written(false);
 			}
 		}
+		// 앞머리 그림자. (보이는 얼굴 화소에만 곱한다, 하늘과 바깥선과 비치는 것 앞에)
+		self.draw_hair_shadow(gl, renderer);
 		self.run_passes(gl, renderer, DrawStage3D::AfterOpaque);
 		// 배경 하늘. (빈 화소만 칠한다, 화면 공간 바깥선이 하늘 위에 그어지게 그 앞에)
 		renderer.draw_sky(gl);

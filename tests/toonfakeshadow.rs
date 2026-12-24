@@ -318,10 +318,17 @@ fn main() {
 	let instance_list = [ToonInstance { model_matrix: place(-0.75, 0.5, 0.5, 0.5, 1.0), ..ToonInstance::default() }, ToonInstance { model_matrix: place(0.75, 0.5, 0.5, 0.5, 1.0), ..ToonInstance::default() }];
 	let instanced = measure(&stage.draw_scene(renderer, &hair_matrix, &mut |renderer| renderer.draw_mesh_instanced(gl, plate, &instance_list, shadow_options)), &plain);
 	check(instanced.count.abs_diff(1920) <= 200 && (instanced.left - 80).abs() <= 1 && (instanced.right - 239).abs() <= 1, &format!("인스턴스 둘의 그림자 {:?}", instanced));
-	// 셰이더를 든 재질. (정점 조각과 cull_mode 와 디졸브만 본다, 알파 시험은 걸리지 않는다)
+	// LitMaterial 의 알파 시험. (재질의 바탕색 텍스처로 왼쪽 반을 버린다) 디졸브 0.15 와 같이 켜면 아래 0.15 도 녹는다.
+	let cut_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("cutLit"), base_color_texture: Some(cut_texture), ..LitMaterialOptions::default() });
+	cut_material.get_material_base().set_alpha_cutoff(0.5);
+	let lit_alpha_test = measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, ToonDrawOptions { mesh_material: Some(&cut_material), ..shadow_options }), &plain);
+	check_area(&lit_alpha_test, 160, 240, 96, 120, "LitMaterial 의 알파 시험으로 왼쪽 반을 버린 그림자");
+	let lit_alpha_dissolve = measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, ToonDrawOptions { mesh_material: Some(&cut_material), ..dissolve(0.15) }), &plain);
+	check_area(&lit_alpha_dissolve, 160, 240, 108, 120, "LitMaterial 의 알파 시험과 디졸브를 함께 켠 그림자");
+	// 셰이더를 든 재질. (정점 조각과 cull_mode 와 알파 시험은 재질의 것이고 디졸브는 그리기 꼴의 것이다, 꼴의 툰 텍스처는 걸리지 않는다)
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("swayLit"), vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.y -= 0.25; }"), ..LitMaterialOptions::default() });
 	let lit_options = ToonDrawOptions { mesh_material: Some(&lit_material), alpha_cutoff: 0.5, base_color_texture: Some(cut_texture), ..read_shadow_options() };
-	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, lit_options), &lifted_pixels).count == 0, "셰이더를 든 재질은 정점 조각이 걸리고 알파 시험은 걸리지 않음");
+	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, lit_options), &lifted_pixels).count == 0, "셰이더를 든 재질은 정점 조각이 걸리고 꼴의 툰 텍스처는 알파 시험에 걸리지 않음");
 	let plain_lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("plainLit"), ..LitMaterialOptions::default() });
 	let toon_dissolve_pixels = stage.draw_shadow_of(renderer, plate, &hair_matrix, dissolve(0.15));
 	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, ToonDrawOptions { mesh_material: Some(&plain_lit_material), ..dissolve(0.15) }), &toon_dissolve_pixels).count == 0, "셰이더를 든 재질의 디졸브는 툰과 같은 자리가 녹음");

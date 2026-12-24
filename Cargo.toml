@@ -78,6 +78,11 @@ harness = false
 name = "toonfakeshadow"
 harness = false
 
+# 앞머리 그림자 찍기 시험. (원본 tests/graphics3d/hairshadowchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "hairshadow"
+harness = false
+
 # 툰 디졸브 찍기 시험. (원본 tests/graphics3d/toondissolvechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toondissolve"

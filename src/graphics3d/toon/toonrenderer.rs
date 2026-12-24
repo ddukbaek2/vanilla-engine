@@ -185,6 +185,7 @@ use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::core::gluniform::GlUniformF64;
 
 use crate::graphics3d::camera3d::Camera3D;
+use crate::graphics3d::hairshadow::{HairShadowTarget, HAIR_SHADOW_STENCIL_BIT};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
 use crate::graphics3d::skinnedmodel::MORPH_TARGET_MAXIMUM;
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
@@ -197,7 +198,7 @@ use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, Indirec
 use crate::graphics3d::drawqueue3d::read_options_render_queue;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
-use crate::graphics3d::meshshaders::{DISSOLVE_KEYWORD, OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_unlit_shader, DISSOLVE_KEYWORD, OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -263,6 +264,9 @@ const HATCHING_TEXTURE_UNIT: u32 = 24;
 /// 바깥선 굵기 텍스처(정점 셰이더)와 바깥선 색 텍스처(조각 셰이더) 유닛. (원본과 같은 자리, 준 그리기만 묶는다. 안 쓰는 그리기는 그 바깥선 갈래를 넣지 않은 바깥선이라 샘플러가 없다, 25, 26 은 환경 반사와 반사 프로브)
 const OUTLINE_WIDTH_TEXTURE_UNIT: u32 = 27;
 const OUTLINE_COLOR_TEXTURE_UNIT: u32 = 28;
+/// 머리카락 깊이 판 유닛과 샘플러 이름. (화면 공간 앞머리 그림자 프로그램만 읽는다, 바깥선 굵기와 라이트맵은 제 그리기 앞에 다시 묶는다)
+const HAIR_DEPTH_TEXTURE_UNIT: u32 = 27;
+const HAIR_DEPTH_SAMPLER_NAME: &str = "hairDepthTexture";
 /// 꼭짓점 색 어트리뷰트 자리. (원본 TOON_ATTRIBUTE_LOCATIONS.vertexColor, 껍데기 꼭짓점 색이 없는 모형의 바탕색 섞기에 흰 기본값을 건다)
 const OUTLINE_VERTEX_COLOR_LOCATION: u32 = 2;
 /// 셰이더를 든 재질(LitMaterial, UnlitMaterial)의 텍스처 유닛. (셰이더의 샘플러 목록 차례로 준다, 바탕색은 알파 시험 그림자 깊이와 같은 유닛, 툰 그리기는 자기 텍스처를 다시 묶어 겹쳐도 된다)
@@ -304,6 +308,11 @@ const DRAW_PART_FAKE_SHADOW: u32 = 4;
 const FAKE_SHADOW_COLOR: [f64; 3] = [0.8, 0.7, 0.75];
 const FAKE_SHADOW_OFFSET: f64 = 0.02;
 const FAKE_SHADOW_DIRECTION: [f64; 3] = [0.0; 3];
+/// 메시 길의 앞머리 그림자를 그릴 때의 스텐실. (원본 HAIR_SHADOW_CAST_STENCIL, 적힌 화소에만 곱하고 그 비트를 지워 겹쳐도 한 번만)
+const HAIR_SHADOW_CAST_STENCIL: StencilState = StencilState { reference: HAIR_SHADOW_STENCIL_BIT, compare: CompareFunction::Equal, pass_operation: StencilOperation::Zero, fail_operation: StencilOperation::Keep, depth_fail_operation: StencilOperation::Keep, read_mask: HAIR_SHADOW_STENCIL_BIT, write_mask: HAIR_SHADOW_STENCIL_BIT };
+/// 받는 것을 다시 그릴 때 깊이를 당기는 값. (기울기 배와 깊이 판의 칸 수, 몸과 셰이더가 달라 생기는 끝자리 차이만 넘는다)
+const HAIR_SHADOW_POLYGON_OFFSET_FACTOR: f32 = -0.1;
+const HAIR_SHADOW_POLYGON_OFFSET_UNITS: f32 = -8.0;
 const FRAME_BLOCK_NAME: &str = "ToonFrame"; // 프레임 블록. (FRAME_BLOCK_CHUNK)
 
 //==============================================================================
@@ -333,8 +342,41 @@ pub enum ToonProgramKind {
 	Outline,
 	/// 그림자 깊이.
 	Depth,
-	/// 가짜 그림자. (ToonDrawOptions 의 is_fake_shadow, draw_mesh_fake_shadow)
+	/// 가짜 그림자. (ToonDrawOptions 의 is_fake_shadow, draw_mesh_fake_shadow, 메시 길의 앞머리 그림자도)
 	FakeShadow,
+	/// 화면 공간 앞머리 그림자. (DrawQueue3D::set_hair_shadow)
+	HairShadow,
+}
+
+//==============================================================================
+/// 앞머리 그림자를 그리는 걸음. (원본 HAIR_SHADOW_DRAW_COVER, MARK, CAST, begin_hair_shadow_draws)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HairShadowDrawKind {
+	/// 화면 공간 길: 받는 것을 덮어 그린다. (머리카락 깊이 판을 읽는다)
+	Cover,
+	/// 메시 길: 받는 것의 보이는 화소에 스텐실의 맨 위 비트를 적는다. (색은 쓰지 않는다)
+	Mark,
+	/// 메시 길: 머리카락을 밀어 적힌 화소에만 색을 곱하고 그 비트를 지운다. (겹쳐도 한 번만)
+	Cast,
+}
+
+//==============================================================================
+/// 앞머리 그림자의 한 걸음. (원본 beginHairShadowDraws 의 인자)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HairShadowDraw {
+	pub(crate) kind: HairShadowDrawKind,
+	/// 곱할 색. ([r, g, b] sRGB, 세기를 섞은 것)
+	pub(crate) color: [f64; 3],
+	/// 그리는 영역. ([왼쪽, 아래, 1 / 너비, 1 / 높이] 픽셀)
+	pub(crate) rect: [f64; 4],
+	/// 미는 거리. ([오른쪽, 위쪽] 픽셀)
+	pub(crate) offset: [f64; 2],
+	/// 탭이 퍼지는 거리. (픽셀)
+	pub(crate) softness: f64,
+	/// 메시 길에서 클립 자리를 옮길 몫. ([오른쪽, 위쪽], 뷰포트가 2)
+	pub(crate) clip_shift: [f64; 2],
 }
 
 /// 프레임 블록. (프로그램마다 올리던 프레임 값을 std140 블록 하나로, 패스마다 한 번 올리고 바인딩 2 에 묶는다, 차례와 자리는 write_frame_block_values)
@@ -789,6 +831,7 @@ const TOON_OUTLINE_FEATURE_BIT_LIST: [u32; 5] = [TOON_OUTLINE_FEATURE_WIDTH_TEXT
 const TOON_DEPTH_FEATURE_LIST: [&str; 1] = ["dissolve"];
 const DEPTH_VARIANT_ALPHA_TEST: u32 = 1; // 그림자 깊이 칸 번호의 알파 시험 비트. (ensure_depth_variant)
 const DEPTH_VARIANT_DISSOLVE: u32 = 2; // 그림자 깊이 칸 번호의 디졸브 비트.
+pub(crate) const FAKE_SHADOW_VARIANT_HAIR: u32 = 4; // 가짜 그림자 칸 번호의 화면 공간 앞머리 그림자 비트. (그림자 깊이 칸에는 없다, read_fake_shadow_pass)
 const TOON_LIGHT_FEATURE_RAMP_TEXTURE: u32 = 1;
 const TOON_LIGHT_FEATURE_SHADE_STOPS: u32 = 2;
 const TOON_LIGHT_FEATURE_RIM: u32 = 4;
@@ -1064,7 +1107,7 @@ thread_local! {
 	/// - shadow_caster 패스의 알파 시험(is_alpha_tested)은 alpha_cutoff 를 준 그리기의 그림자 깊이다. (유니티 URP ShadowCaster 의 _ALPHATEST_ON)
 	static TOON_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
 		name: "vanilla/toon",
-		pass_list: &[ShaderPass::Forward, ShaderPass::Outline, ShaderPass::ShadowCaster, ShaderPass::FakeShadow, ShaderPass::DepthNormals],
+		pass_list: &[ShaderPass::Forward, ShaderPass::Outline, ShaderPass::ShadowCaster, ShaderPass::FakeShadow, ShaderPass::HairShadow, ShaderPass::DepthNormals],
 		material_keyword_list: &TOON_DRAW_FEATURE_LIST,
 		scene_keyword_list: &TOON_LIGHT_FEATURE_LIST,
 		keyword_order: &TOON_FEATURE_DEFINE_LIST,
@@ -2103,7 +2146,7 @@ const TOON_OUTLINE_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 11] = [
 const TOON_DEPTH_VERTEX_GLSL_TABLE: [(&str, &str, &str); 1] = [TOON_DISSOLVE_VERTEX_GLSL];
 const TOON_DEPTH_FRAGMENT_GLSL_TABLE: [(&str, &str, &str); 1] = [("dissolve", "void main() {\n", concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!(), "void main() {\n\tapplyDissolve(readDissolveValue());\n"))];
 
-/// 가짜 그림자의 셰이더 글. (원본 FAKE_SHADOW_ 상수들, 그림자 깊이와 알파 시험 그림자 깊이의 정점, 조각 셰이더에 넣어 짓는다, 그림자 깊이의 글은 그대로다, compose_toon_fake_shadow_sources)
+/// 가짜 그림자의 셰이더 글. (원본 FAKE_SHADOW_ 상수들, 그림자 깊이와 알파 시험 그림자 깊이의 정점, 조각 셰이더에 넣어 짓는다, 그림자 깊이의 글은 그대로다, compose_depth_overlay_sources)
 /// - 정점은 월드 자리를 fakeShadowShift 만큼 옮기고, 조각은 버리지 않은 화소에 fakeShadowColor 를 낸다. (섞기가 바탕색에 곱한다)
 ///   모프, 뼈대, 머티리얼 정점 조각, 디졸브, 알파 시험, LOD 교차 페이드 디더는 그림자 깊이와 같은 글이라 같은 자리에서 움직이고 버린다.
 /// - lilToon FakeShadow (<https://lilxyzw.github.io/lilToon/ja_JP/advanced/fakeshadow.html>) "メッシュをライトの反対方向にずらして表示することで擬似的な影を生成"
@@ -2125,6 +2168,41 @@ const FAKE_SHADOW_FRAGMENT_END_GLSL: &str = "	// 바탕색에 곱할 색. (선�
 #else
 	fragmentColor = vec4(hdrOutput > 0.5 ? pow(fakeShadowColor, vec3(2.2)) : fakeShadowColor, 1.0);
 #endif
+}
+";
+
+/// 화면 공간 앞머리 그림자의 셰이더 글. (원본 HAIR_SHADOW_ 상수들, 받는 모형을 한 번 더 그린다, 가짜 그림자처럼 그림자 깊이와 알파 시험 그림자 깊이의 글에 넣어 짓는다, compose_depth_overlay_sources)
+/// - 정점은 몸과 같은 차례로 곱한다. (몸이 쓴 깊이와 LEQUAL 로 견준다, 셰이더가 달라 끝자리가 다를 수 있어 그릴 때 깊이를 조금 당긴다)
+/// - 조각은 이 화소에서 그림자가 밀리는 쪽의 반대로 간 자리의 머리카락 깊이를 다섯 번 견준다. 머리카락이 이 면보다 앞이면 그늘이다. 하드웨어 비교 거르기로 읽어 한 화소 안에서도 부드럽다.
+///   다섯 탭은 가운데와, 퍼짐 거리에서 (1, 0.5) 를 90 도씩 돌린 넷이다. 가로로도 세로로도 다섯 자리에 고르게 놓여 가장자리가 다섯 단으로 옅어진다.
+const HAIR_SHADOW_POSITION_GLSL: &str = "\t// 몸과 같은 차례로 곱한 자리.\n\tvec4 hairShadowPosition = vertex.modelMatrix * readSkinMatrix() * vec4(vertex.localPosition, 1.0);\n\tgl_Position = viewProjectionMatrix * hairShadowPosition;\n";
+const HAIR_SHADOW_FRAGMENT_HEAD_GLSL: &str = concat!("precision highp float;\nprecision highp sampler2DShadow;\n", frame_block_chunk!(), "uniform vec3 hairShadowColor;
+uniform vec4 hairShadowRect;
+uniform vec3 hairShadowOffset;
+uniform sampler2DShadow hairDepthTexture;
+out vec4 fragmentColor;
+#ifdef VANILLA_COLOR_SPACE_LINEAR
+vec3 toLinear(vec3 color) {
+	vec3 value = max(color, vec3(0.0));
+	return mix(value / 12.92, pow((value + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), value));
+}
+#endif
+");
+const HAIR_SHADOW_FRAGMENT_END_GLSL: &str = "	// 그림자가 밀리기 앞의 자리에서 머리카락이 이 면보다 앞인 몫.
+	vec2 hairPixel = gl_FragCoord.xy - hairShadowRect.xy - hairShadowOffset.xy;
+	vec2 tap = vec2(1.0, 0.5) * hairShadowOffset.z;
+	float lit = textureLod(hairDepthTexture, vec3(hairPixel * hairShadowRect.zw, gl_FragCoord.z), 0.0);
+	for (int index = 0; index < 4; ++index) {
+		lit += textureLod(hairDepthTexture, vec3((hairPixel + tap) * hairShadowRect.zw, gl_FragCoord.z), 0.0);
+		tap = vec2(-tap.y, tap.x);
+	}
+	// 바탕색에 곱할 색. (선형 색을 담는 판이면 선형으로)
+#ifdef VANILLA_COLOR_SPACE_LINEAR
+	vec3 shadowColor = hdrOutput > 0.5 ? toLinear(hairShadowColor) : hairShadowColor;
+#else
+	vec3 shadowColor = hdrOutput > 0.5 ? pow(hairShadowColor, vec3(2.2)) : hairShadowColor;
+#endif
+	fragmentColor = vec4(mix(shadowColor, vec3(1.0), lit * 0.2), 1.0);
 }
 ";
 
@@ -2704,24 +2782,78 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 }
 
 //==============================================================================
-/// 가짜 그림자의 소스 짓기. (원본 composeToonFakeShadowSources, 그림자 깊이의 두 셰이더에 밀기와 색을 넣는다)
+/// 가짜 그림자와 화면 공간 앞머리 그림자의 소스 짓기. (원본 composeDepthOverlaySources, 그림자 깊이의 두 셰이더에 자리와 색을 넣는다)
 /// - LOD 교차 페이드 디더는 조각 셰이더의 main 앞에 이미 들어 있어 그대로 두고 색만 맨 끝에 넣는다.
+/// - 툰 셰이더의 그림자 깊이와 메시 꼴 셰이더(meshshaders.rs)의 그림자 깊이가 같은 닻을 지녀 둘 다 받는다.
 ///
 /// # 인자
 /// - `depth_vertex_shader`, `depth_fragment_shader`: 그림자 깊이나 알파 시험 그림자 깊이의 두 셰이더.
+/// - `pass`: ShaderPass::FakeShadow 나 HairShadow.
 ///
 /// # 돌려줌
 /// (정점, 조각) 글.
 //==============================================================================
-fn compose_toon_fake_shadow_sources(depth_vertex_shader: &str, depth_fragment_shader: &str) -> (String, String) {
+fn compose_depth_overlay_sources(depth_vertex_shader: &str, depth_fragment_shader: &str, pass: ShaderPass) -> (String, String) {
 	let main_index = depth_vertex_shader.rfind("void main() {\n").expect("그림자 깊이 정점 셰이더의 main");
 	let (vertex_head, vertex_main) = depth_vertex_shader.split_at(main_index);
 	assert!(vertex_main.contains(FAKE_SHADOW_POSITION_ANCHOR) && depth_fragment_shader.contains(FAKE_SHADOW_FRAGMENT_ANCHOR), "그림자 깊이 셰이더에 가짜 그림자의 닻이 없다");
 	let fragment_body = depth_fragment_shader.strip_suffix("}\n").expect("그림자 깊이 조각 셰이더의 끝");
+	let (shift_uniform, position, fragment_head, fragment_end) = if pass == ShaderPass::HairShadow {
+		("", HAIR_SHADOW_POSITION_GLSL, HAIR_SHADOW_FRAGMENT_HEAD_GLSL, HAIR_SHADOW_FRAGMENT_END_GLSL)
+	}
+	else {
+		("uniform vec3 fakeShadowShift;\n", FAKE_SHADOW_POSITION_GLSL, FAKE_SHADOW_FRAGMENT_HEAD_GLSL, FAKE_SHADOW_FRAGMENT_END_GLSL)
+	};
 	(
-		format!("{}uniform vec3 fakeShadowShift;\n{}", vertex_head, vertex_main.replacen(FAKE_SHADOW_POSITION_ANCHOR, FAKE_SHADOW_POSITION_GLSL, 1)),
-		format!("{}{}", fragment_body.replacen(FAKE_SHADOW_FRAGMENT_ANCHOR, FAKE_SHADOW_FRAGMENT_HEAD_GLSL, 1), FAKE_SHADOW_FRAGMENT_END_GLSL),
+		format!("{}{}{}", vertex_head, shift_uniform, vertex_main.replacen(FAKE_SHADOW_POSITION_ANCHOR, position, 1)),
+		format!("{}{}", fragment_body.replacen(FAKE_SHADOW_FRAGMENT_ANCHOR, fragment_head, 1), fragment_end),
 	)
+}
+
+//==============================================================================
+/// 메시 꼴 셰이더의 가짜 그림자와 앞머리 그림자 소스 짓기. (원본 readMeshOverlayShader 의 composeSources, 그 셰이더의 그림자 깊이에 넣어 짓는다)
+//==============================================================================
+fn compose_mesh_overlay_sources(shader: &Shader, request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	let sources = shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..*request })?;
+	let (vertex_shader, fragment_shader) = compose_depth_overlay_sources(&sources.vertex_shader, &sources.fragment_shader, request.pass?);
+	Some(ShaderPassSources { vertex_shader, fragment_shader, attribute_locations: sources.attribute_locations })
+}
+
+//==============================================================================
+/// LitMaterial 의 가짜 그림자와 앞머리 그림자 소스 짓기. (LIT_OVERLAY_SHADER 의 소스 짓기)
+//==============================================================================
+fn compose_lit_overlay_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_overlay_sources(&read_lit_mesh_shader(), request)
+}
+
+//==============================================================================
+/// UnlitMaterial 의 가짜 그림자와 앞머리 그림자 소스 짓기. (UNLIT_OVERLAY_SHADER 의 소스 짓기)
+//==============================================================================
+fn compose_unlit_overlay_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_overlay_sources(&read_unlit_shader(), request)
+}
+
+thread_local! {
+	/// 메시 꼴 셰이더의 알파 시험 그림자 깊이로 가짜 그림자와 앞머리 그림자를 짓는 셰이더. (원본 meshOverlayShaderTable, ShaderLibrary 에 등록하지 않는다)
+	static LIT_OVERLAY_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription { name: "vanilla/litMesh/shadowOverlay", pass_list: &[ShaderPass::FakeShadow, ShaderPass::HairShadow], compose_sources: Some(compose_lit_overlay_sources), ..ShaderDescription::default() }));
+	static UNLIT_OVERLAY_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription { name: "vanilla/unlit/shadowOverlay", pass_list: &[ShaderPass::FakeShadow, ShaderPass::HairShadow], compose_sources: Some(compose_unlit_overlay_sources), ..ShaderDescription::default() }));
+}
+
+//==============================================================================
+/// 메시 꼴 셰이더의 가짜 그림자와 앞머리 그림자 셰이더. (원본 readMeshOverlayShader)
+/// - 알파 시험은 재질의 바탕색과 오파시티 텍스처를 읽어야 해서 그 셰이더의 그림자 깊이에 넣어 짓는다. (알파 시험이 없으면 툰 셰이더의 것을 같이 쓴다)
+///
+/// # 돌려줌
+/// 두 패스만 내는 셰이더. (엔진의 메시 꼴 셰이더가 아니면 None, 게임이 지은 셰이더의 그림자 깊이 글은 모른다)
+//==============================================================================
+pub(crate) fn read_mesh_overlay_shader(shader: &Shader) -> Option<Rc<Shader>> {
+	if shader.get_id() == read_lit_mesh_shader().get_id() {
+		return Some(LIT_OVERLAY_SHADER.with(Rc::clone));
+	}
+	if shader.get_id() == read_unlit_shader().get_id() {
+		return Some(UNLIT_OVERLAY_SHADER.with(Rc::clone));
+	}
+	None
 }
 
 //==============================================================================
@@ -2730,7 +2862,7 @@ fn compose_toon_fake_shadow_sources(depth_vertex_shader: &str, depth_fragment_sh
 /// - 더하는 갈래(shadeGrade, maximumBrightness, vertexShade, sunOverride, rampRowControl, matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, dissolve, characterShadow, shadowExtinction)는 재질 낱말에, 빛 쪽 더하는 갈래(rampRows, specularRamp, rimShade, backlight, environmentDiffuse, lightProbeDiffuse, lightmapDiffuse, lightmapDirection, ambientOcclusionColor)는 장면 낱말에 그 비트가 있을 때만 몸에 넣는다.
 /// - 바깥선 패스는 재질 낱말 자리를 바깥선 낱말(TOON_OUTLINE_FEATURE_BIT_LIST)로 읽는다. 그 비트의 바깥선 갈래만 넣고, 없으면(None) 기본 바깥선이다.
 ///   재질 낱말이 없으면(모든 키워드) 기본 몸이라 넣지 않는다. 장면 낱말이 없으면 빛 쪽 갈래를 넣지 않는다.
-/// - 그림자 깊이와 깊이와 노멀 판과 가짜 그림자 패스는 재질 낱말의 디졸브 비트만 본다. (없으면 기본 깊이)
+/// - 그림자 깊이와 깊이와 노멀 판과 가짜 그림자와 앞머리 그림자 패스는 재질 낱말의 디졸브 비트만 본다. (없으면 기본 깊이)
 //==============================================================================
 fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
 	let is_dissolved = request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask & TOON_DRAW_FEATURE_DISSOLVE != 0);
@@ -2775,7 +2907,7 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 			Vec::new()
 		}
 	};
-	let depth_features: &[&str] = if matches!(request.pass, Some(ShaderPass::ShadowCaster | ShaderPass::FakeShadow)) && is_dissolved { &TOON_DEPTH_FEATURE_LIST } else { &[] };
+	let depth_features: &[&str] = if matches!(request.pass, Some(ShaderPass::ShadowCaster | ShaderPass::FakeShadow | ShaderPass::HairShadow)) && is_dissolved { &TOON_DEPTH_FEATURE_LIST } else { &[] };
 	let sources = compose_toon_base_program_sources(request.material, request.instance_layout, request.is_ambient_occlusion, color_space, &disabled_features, request.is_morphed, request.is_lod_faded, &enabled_features, &outline_features, depth_features);
 	let (vertex_shader, fragment_shader) = match request.pass? {
 		ShaderPass::Forward => {
@@ -2790,11 +2922,13 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 		ShaderPass::ShadowCaster => {
 			(sources.depth_vertex_shader, sources.depth_fragment_shader)
 		}
-		ShaderPass::FakeShadow if request.is_alpha_tested => {
-			compose_toon_fake_shadow_sources(&sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader)
-		}
-		ShaderPass::FakeShadow => {
-			compose_toon_fake_shadow_sources(&sources.depth_vertex_shader, &sources.depth_fragment_shader)
+		pass @ (ShaderPass::FakeShadow | ShaderPass::HairShadow) => {
+			if request.is_alpha_tested {
+				compose_depth_overlay_sources(&sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader, pass)
+			}
+			else {
+				compose_depth_overlay_sources(&sources.depth_vertex_shader, &sources.depth_fragment_shader, pass)
+			}
 		}
 		_ => {
 			return None;
@@ -2914,7 +3048,7 @@ pub struct ToonDrawOptions<'a> {
 	///   compare 가 Equal 이고 pass_operation 이 Keep 이면 엔진이 IncrementWrap 으로 바꿔 걸어, 머리카락이 여러 겹이거나 여러 모형의 그림자가 겹쳐도 한 번만 어두워진다. (그린 자리의 스텐실이 1 커진다, Keep 밖의 연산을 주면 그대로 쓴다)
 	/// - depth_compare 의 기본은 Always 다. (민 머리카락이 얼굴 속에 묻혀도 나오게, 앞에 다른 것이 있으면 그것이 스텐실을 바꾸게 한다) depth_write 의 기본은 쓰지 않음이다.
 	/// - 그리기 줄은 비치는 것으로 다뤄 불투명한 것과 바깥선 뒤에 그리고, render_queue 의 기본은 2500 이라 비치는 것 가운데 먼저다. 그림자를 드리우지 않고 선의 판과 프로브에 들지 않는다.
-	/// - 모프, 뼈대, 머티리얼 정점 조각, 디졸브, alpha_cutoff (바탕 텍스처 알파), lod_fade 는 몸과 같이 걸린다. mesh_material 을 주면 정점 조각과 cull_mode 만 쓰고 알파 시험은 하지 않는다.
+	/// - 모프, 뼈대, 머티리얼 정점 조각, 디졸브, alpha_cutoff (바탕 텍스처 알파), lod_fade 는 몸과 같이 걸린다. mesh_material 을 주면 정점 조각과 cull_mode 와 알파 시험은 재질의 것이다.
 	pub is_fake_shadow: bool,
 	/// 가짜 그림자가 바탕색에 곱하는 색. ([r, g, b] sRGB, 기본 [0.8, 0.7, 0.75], 원본 fakeShadowColor)
 	pub fake_shadow_color: [f64; 3],
@@ -2922,6 +3056,10 @@ pub struct ToonDrawOptions<'a> {
 	pub fake_shadow_offset: f64,
 	/// 가짜 그림자를 밀 때 해가 나아가는 쪽(길이 1)에 더할 방향. (월드 [x, y, z], 기본 [0, 0, 0], 원본 fakeShadowDirection)
 	pub fake_shadow_direction: [f64; 3],
+	/// 앞머리 그림자를 드리우는 것인지. (기본 false, 머리카락에 준다, 그리기 줄이 읽어 품질 단계에 맞는 길로 그린다, DrawQueue3D::set_hair_shadow, 렌더러를 바로 부르면 보지 않는다, 원본 isHairShadowCaster)
+	pub is_hair_shadow_caster: bool,
+	/// 앞머리 그림자를 받는 것인지. (기본 false, 얼굴에 준다, is_hair_shadow_caster 와 같이 그리기 줄이 읽는다, 원본 receivesHairShadow)
+	pub receives_hair_shadow: bool,
 	/// 가장자리를 엷게 하는 지수. (pow(|dot(N, V)|, soft_edge) 를 불투명도에 곱한다, 0 이면 끔, 프레넬 꼴)
 	pub soft_edge: f64,
 	/// 감기를 뒤집어 그릴지. (None 이면 모형 행렬의 행렬식이 음수일 때 스스로 뒤집는다, 보기 행렬이 거울에 비쳤으면 그것도 더해 뒤집는다)
@@ -3220,6 +3358,8 @@ impl Default for ToonDrawOptions<'_> {
 			fake_shadow_color: FAKE_SHADOW_COLOR,
 			fake_shadow_offset: FAKE_SHADOW_OFFSET,
 			fake_shadow_direction: FAKE_SHADOW_DIRECTION,
+			is_hair_shadow_caster: false,
+			receives_hair_shadow: false,
 			soft_edge: 0.0,
 			is_mirrored: None,
 			index_start: 0,
@@ -3372,6 +3512,8 @@ impl std::fmt::Debug for ToonDrawOptions<'_> {
 			.field("fake_shadow_color", &self.fake_shadow_color)
 			.field("fake_shadow_offset", &self.fake_shadow_offset)
 			.field("fake_shadow_direction", &self.fake_shadow_direction)
+			.field("is_hair_shadow_caster", &self.is_hair_shadow_caster)
+			.field("receives_hair_shadow", &self.receives_hair_shadow)
 			.field("soft_edge", &self.soft_edge)
 			.field("is_mirrored", &self.is_mirrored)
 			.field("index_start", &self.index_start)
@@ -3655,10 +3797,19 @@ pub(crate) fn is_transparent_draw(options: &ToonDrawOptions) -> bool {
 }
 
 //==============================================================================
-/// 가짜 그림자 프로그램의 갈래. (원본 readFakeShadowVariant, 알파 시험과 디졸브, 그림자 깊이 칸 번호와 같은 비트, 셰이더를 든 재질은 재질 블록이 달라 알파 시험을 하지 않는다)
+/// 가짜 그림자 프로그램의 갈래. (원본 readFakeShadowVariant, 알파 시험과 디졸브, 그림자 깊이 칸 번호와 같은 비트)
+/// - 셰이더를 든 재질의 알파 시험은 엔진의 메시 꼴 셰이더(LitMaterial, UnlitMaterial)만 한다. (게임이 지은 셰이더의 그림자 깊이 글은 모른다)
 //==============================================================================
 fn read_fake_shadow_variant(options: &ToonDrawOptions) -> u32 {
-	(if options.alpha_cutoff > 0.0 && options.mesh_material.is_none() { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 })
+	let is_alpha_tested = read_draw_alpha_cutoff(options) > 0.0 && options.mesh_material.is_none_or(|mesh_material| read_mesh_overlay_shader(&mesh_material.get_shader()).is_some());
+	(if is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 })
+}
+
+//==============================================================================
+/// 갈래가 고르는 패스. (화면 공간 앞머리 그림자 비트가 있으면 HairShadow, 아니면 FakeShadow)
+//==============================================================================
+fn read_fake_shadow_pass(shadow_variant: u32) -> ShaderPass {
+	if shadow_variant & FAKE_SHADOW_VARIANT_HAIR != 0 { ShaderPass::HairShadow } else { ShaderPass::FakeShadow }
 }
 
 //==============================================================================
@@ -3670,6 +3821,25 @@ fn read_fake_shadow_stencil_state(options: &ToonDrawOptions) -> Option<StencilSt
 		stencil_state.pass_operation = StencilOperation::IncrementWrap;
 	}
 	StencilState::read_active(Some(stencil_state))
+}
+
+//==============================================================================
+/// 앞머리 그림자를 받는 그리기의 스텐실. (원본 readHairShadowReceiverStencil, 그리기의 스텐실 견주기만 하고 바꾸지 않는다, 메시 길이면 통과한 자리에 맨 위 비트를 적는다)
+/// - 깊이 비교로 보이는 화소만 고르니, 그리기가 스텐실로 가린 자리는 뒤의 것에 덮일 수 있다. 그래서 그리기의 견주기를 다시 한다.
+///   견주고 바꾸는 그리기(통과 연산이 Keep 이 아닌 것)는 제가 바꾼 값을 다시 견주게 되니 견주지 않는다.
+///
+/// # 인자
+/// - `options`: 그리기 꼴.
+/// - `is_marked`: 메시 길인지. (맨 위 비트를 적는다, 견줄 때는 그 비트를 보지 않는다)
+//==============================================================================
+fn read_hair_shadow_receiver_stencil(options: &ToonDrawOptions, is_marked: bool) -> Option<StencilState> {
+	let tested_state = read_draw_stencil_state(options).filter(|stencil_state| stencil_state.compare != CompareFunction::Always && stencil_state.pass_operation == StencilOperation::Keep);
+	if !is_marked {
+		return tested_state.map(|stencil_state| StencilState { write_mask: 0, ..stencil_state });
+	}
+	let low_bits = HAIR_SHADOW_STENCIL_BIT - 1;
+	let (reference, compare, read_mask) = tested_state.map_or((0, CompareFunction::Always, 0), |stencil_state| (stencil_state.reference & low_bits, stencil_state.compare, stencil_state.read_mask & low_bits));
+	Some(StencilState { reference: reference | HAIR_SHADOW_STENCIL_BIT, compare, pass_operation: StencilOperation::Replace, read_mask, write_mask: HAIR_SHADOW_STENCIL_BIT, ..StencilState::default() })
 }
 
 //==============================================================================
@@ -3786,7 +3956,7 @@ pub(crate) fn apply_dissolve_feature_bits(feature_mask: Option<u32>, outline_fea
 
 //==============================================================================
 /// 자동 인스턴싱으로 묶을 수 있는 꼴인지. (원본 isSameBatchState, 그리기 줄이 같은 모형, 같은 재질 블록의 이어진 것을 draw_mesh_batch 한 번으로 그린다)
-/// - 선 번호, 묶음, 깊이 먼저, 그림자 드리우기, 거르기 말고 모든 칸이 같아야 한다. (거르기는 그리기 줄이 하나씩 먼저 한다)
+/// - 선 번호, 묶음, 깊이 먼저, 그림자와 앞머리 그림자 드리우기와 받기, 거르기 말고 모든 칸이 같아야 한다. (거르기는 그리기 줄이 하나씩 먼저 한다)
 /// - 뼈대 행렬, 모프 가중치, 그리기 앞 함수가 있거나 비치는 것(가짜 그림자도), 모형 공간 해 방향 덮기는 묶지 않는다. (그리기마다 다를 수 있다)
 ///   모프 가중치를 주지 않은 그리기는 같은 모형의 기본 가중치로 그리니 묶는다. (인스턴스가 모두 같은 표정)
 //==============================================================================
@@ -4449,7 +4619,7 @@ impl MeshShaderTable {
 	}
 
 	//==============================================================================
-	/// 그림자 깊이의 재질 낱말. (알파 시험이면 알파를 읽는 텍스처와 모형의 꼭짓점 색, 디졸브면 그 비트, 원본 readMeshDepthEntry)
+	/// 그림자 깊이와 가짜 그림자와 앞머리 그림자의 재질 낱말. (알파 시험이면 알파를 읽는 텍스처와 모형의 꼭짓점 색, 디졸브면 그 비트, 원본 readMeshDepthKeywordMask)
 	//==============================================================================
 	fn read_depth_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, is_alpha_tested: bool, is_dissolved: bool, has_vertex_color: bool) -> u32 {
 		let dissolve_mask = if is_dissolved { self.dissolve } else { 0 };
@@ -4517,7 +4687,7 @@ enum PendingKey {
 	OutlineVariant((u32, u32, u32), u32),
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 모서리 어둠인지, 그리기 낱말, 빛 낱말) 의 기능 갈래 몸 프로그램.
 	Variant((u32, u32, bool, u32, u32)),
-	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트), 가짜 그림자 갈래(read_fake_shadow_variant) 의 가짜 그림자 프로그램. (정점 조각이 없는 재질은 머티리얼 번호 0)
+	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트), 가짜 그림자 갈래(read_fake_shadow_variant 와 FAKE_SHADOW_VARIANT_HAIR) 의 가짜 그림자나 앞머리 그림자 프로그램. (정점 조각이 없는 재질은 머티리얼 번호 0)
 	FakeShadow((u32, u32, u32), u32),
 	/// 셰이더를 든 재질의 프로그램. (LitMaterial, UnlitMaterial, 프로그램 캐시 열쇠 그대로)
 	Mesh(ShaderProgramKey),
@@ -4543,7 +4713,7 @@ impl PendingKey {
 				program_key.is_ambient_occlusion = true;
 			}
 			PendingKey::DepthVariant(_, depth_variant) | PendingKey::FakeShadow(_, depth_variant) => {
-				program_key.pass = Some(if matches!(self, PendingKey::FakeShadow(..)) { ShaderPass::FakeShadow } else { ShaderPass::ShadowCaster });
+				program_key.pass = Some(if matches!(self, PendingKey::FakeShadow(..)) { read_fake_shadow_pass(depth_variant) } else { ShaderPass::ShadowCaster });
 				program_key.is_alpha_tested = depth_variant & DEPTH_VARIANT_ALPHA_TEST != 0;
 				program_key.material_keyword_mask = if depth_variant & DEPTH_VARIANT_DISSOLVE != 0 { Some(TOON_DRAW_FEATURE_DISSOLVE) } else { None };
 			}
@@ -4573,8 +4743,8 @@ impl PendingKey {
 			(Some(ShaderPass::ShadowCaster), material_keyword_mask) => {
 				PendingKey::DepthVariant(set_key, (if program_key.is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if material_keyword_mask.is_some() { DEPTH_VARIANT_DISSOLVE } else { 0 }))
 			}
-			(Some(ShaderPass::FakeShadow), material_keyword_mask) => {
-				PendingKey::FakeShadow(set_key, (if program_key.is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if material_keyword_mask.is_some() { DEPTH_VARIANT_DISSOLVE } else { 0 }))
+			(Some(pass @ (ShaderPass::FakeShadow | ShaderPass::HairShadow)), material_keyword_mask) => {
+				PendingKey::FakeShadow(set_key, (if pass == ShaderPass::HairShadow { FAKE_SHADOW_VARIANT_HAIR } else { 0 }) | (if program_key.is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if material_keyword_mask.is_some() { DEPTH_VARIANT_DISSOLVE } else { 0 }))
 			}
 			(Some(ShaderPass::Outline), Some(outline_feature_mask)) => {
 				PendingKey::OutlineVariant(set_key, outline_feature_mask)
@@ -4625,36 +4795,58 @@ impl ToonProgramRequest<'_> {
 }
 
 //==============================================================================
-/// 그리기 줄이 쓸 가짜 그림자 프로그램 하나. (원본 fakeShadowRequestList 의 { material, instanceLayout, isMorphed, isLodFaded, shadowVariant })
+/// 그리기 줄이 쓸 가짜 그림자나 앞머리 그림자 프로그램 하나. (원본 fakeShadowRequestList 의 { material, instanceLayout, isMorphed, isLodFaded, shadowVariant, pass })
 //==============================================================================
 #[derive(Clone, Copy)]
 pub(crate) struct FakeShadowProgramRequest<'a> {
 	/// 재질. (정점 조각만 쓴다)
 	pub(crate) material_base: Option<&'a MaterialBase>,
+	/// 셰이더를 든 재질. (알파 시험을 할 때만, 그 셰이더의 그림자 깊이에서 짓고 바탕색과 오파시티 텍스처를 읽는다)
+	pub(crate) mesh_material: Option<&'a dyn MeshMaterial>,
+	/// 모형 파일의 꼭짓점 색을 가진 모형인지. (셰이더를 든 재질의 알파 시험이 그 알파도 읽는다)
+	pub(crate) has_vertex_color: bool,
 	pub(crate) instance_layout: Option<&'a ToonInstanceLayout>,
 	/// 칸 비트. (모프와 LOD 교차 페이드)
 	pub(crate) program_slot: u32,
-	/// 갈래. (read_fake_shadow_variant)
+	/// 갈래. (read_fake_shadow_variant 와 FAKE_SHADOW_VARIANT_HAIR)
 	pub(crate) shadow_variant: u32,
 }
 
 impl<'a> FakeShadowProgramRequest<'a> {
 	//==============================================================================
-	/// 담은 것 하나의 가짜 그림자 프로그램들 담기. (모프 타깃이 있으면 넣은 것과 뺀 것, 디졸브도 켤 수 있으면 둘 다, 원본 readProgramRequests 의 isFakeShadow 갈래)
+	/// 그리기 꼴에서 짓기.
 	//==============================================================================
-	pub(crate) fn collect(options: &ToonDrawOptions<'a>, instance_layout: Option<&'a ToonInstanceLayout>, has_morph_targets: bool, is_dissolve_paired: bool, request_list: &mut Vec<FakeShadowProgramRequest<'a>>) {
-		let shadow_variant = read_fake_shadow_variant(options) & !DEPTH_VARIANT_DISSOLVE;
+	fn new(options: &ToonDrawOptions<'a>, mesh: &ToonMesh, instance_layout: Option<&'a ToonInstanceLayout>, program_slot: u32, shadow_variant: u32) -> FakeShadowProgramRequest<'a> {
+		FakeShadowProgramRequest { material_base: read_draw_material_base(options), mesh_material: options.mesh_material.filter(|_| shadow_variant & DEPTH_VARIANT_ALPHA_TEST != 0), has_vertex_color: mesh.has_vertex_color, instance_layout, program_slot, shadow_variant }
+	}
+
+	//==============================================================================
+	/// 담은 것 하나의 가짜 그림자나 앞머리 그림자 프로그램들 담기. (모프 타깃이 있으면 넣은 것과 뺀 것, 디졸브도 켤 수 있으면 둘 다, 원본 readProgramRequests 의 addFakeShadowRequests, hair_variant 는 0 이나 FAKE_SHADOW_VARIANT_HAIR)
+	//==============================================================================
+	pub(crate) fn collect(options: &ToonDrawOptions<'a>, mesh: &ToonMesh, instance_layout: Option<&'a ToonInstanceLayout>, is_dissolve_paired: bool, hair_variant: u32, request_list: &mut Vec<FakeShadowProgramRequest<'a>>) {
+		let shadow_variant = read_fake_shadow_variant(options) & !DEPTH_VARIANT_DISSOLVE | hair_variant;
 		let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(options.mesh_material)) || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
 		let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
 		for is_morphed in [false, true] {
 			for dissolve_variant in [0, DEPTH_VARIANT_DISSOLVE] {
-				if (is_morphed && !has_morph_targets) || (dissolve_variant != 0 && !is_dissolve_given) {
+				if (is_morphed && mesh.get_morph().is_none()) || (dissolve_variant != 0 && !is_dissolve_given) {
 					continue;
 				}
-				request_list.push(FakeShadowProgramRequest { material_base: read_draw_material_base(options), instance_layout, program_slot: read_program_slot(is_morphed, is_lod_faded), shadow_variant: shadow_variant | dissolve_variant });
+				request_list.push(FakeShadowProgramRequest::new(options, mesh, instance_layout, read_program_slot(is_morphed, is_lod_faded), shadow_variant | dissolve_variant));
 			}
 		}
 	}
+}
+
+//==============================================================================
+/// 가짜 그림자 그리기가 쓰는 프로그램의 자리. (ToonRenderer::ensure_fake_shadow 의 결과)
+//==============================================================================
+#[derive(Clone, Copy)]
+enum FakeShadowProgramKey {
+	/// 툰 셰이더에서 지은 것. (fake_shadow_table 의 열쇠)
+	Toon((u32, u32, u32, u32)),
+	/// 셰이더를 든 재질의 알파 시험. (mesh_program_table 의 열쇠)
+	Mesh(ShaderProgramKey),
 }
 
 //==============================================================================
@@ -4670,7 +4862,7 @@ pub(crate) struct ToonProgramRequests<'a> {
 	pub(crate) mesh_request_list: Vec<MeshProgramRequest<'a>>,
 	/// 선의 판 주인이 지을 모프, 디졸브 선의 판 (is_morphed, is_dissolved) 의 목록. (원본 lineProgramList)
 	pub(crate) line_program_list: Vec<usize>,
-	/// 가짜 그림자 프로그램. (같은 것이 여럿일 수 있다, 짓기를 맡길 때 거른다)
+	/// 가짜 그림자와 앞머리 그림자 프로그램. (같은 것이 여럿일 수 있다, 짓기를 맡길 때 거른다)
 	pub(crate) fake_shadow_request_list: Vec<FakeShadowProgramRequest<'a>>,
 }
 
@@ -4953,6 +5145,10 @@ pub struct ToonRenderer {
 	outline_variant_table: HashMap<(u32, u32, u32, u32), Option<ToonProgramEntry>>,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트, 갈래) → 가짜 그림자 칸. (원본 #fakeShadowPrograms, 처음 쓸 때 짓고, 짓지 못했으면 None 이라 그리지 않는다, 정점 조각이 없는 재질은 머티리얼 번호 0)
 	fake_shadow_table: HashMap<(u32, u32, u32, u32), Option<ToonProgramEntry>>,
+	/// 앞머리 그림자를 그리는 걸음. (원본 #hairShadowDraw, begin_hair_shadow_draws 의 인자, 아니면 None)
+	hair_shadow_draw: Option<HairShadowDraw>,
+	/// 머리카락 깊이 판. (원본 #hairShadowTarget, 화면 공간 앞머리 그림자를 처음 그릴 때 짓는다)
+	hair_shadow_target: RefCell<HairShadowTarget>,
 	/// 툰 셰이더(vanilla/toon) 프로그램의 맡긴 짓기, 비동기 짓기, 샘플러 한도 알림. (원본 #programCache, 맡긴 짓기는 칸의 열쇠 → 프로그램, 그릴 때 꺼내 끝내 쓴다)
 	/// 셰이더를 든 재질의 프로그램. (열쇠 → 프로그램 칸, 짓지 못했으면 None)
 	mesh_program_table: HashMap<ShaderProgramKey, Option<MeshProgramEntry>>,
@@ -5246,6 +5442,37 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 화면 공간 앞머리 그림자 프로그램의 소스 반환. (원본 readHairShadowProgramSources, 렌더러가 앞머리 그림자를 받는 그리기에 짓는 것과 같은 소스, ShaderWarmer 로 미리 링크해 둘 것)
+	///
+	/// # 인자
+	/// - `material`: 머티리얼. (None 이면 빈 조각, 정점 조각만 쓴다)
+	/// - `instance_layout`: 인스턴스 꼴. (None 이면 없음)
+	/// - `color_space`: 색 공간. (렌더러가 짓는 것과 같은 값을 준다)
+	/// - `is_morphed`: 모프 타깃을 쓰는 그리기인지.
+	/// - `is_lod_faded`: LOD 교차 페이드 디더로 그리는 그리기인지.
+	/// - `is_alpha_tested`: alpha_cutoff 를 준 그리기인지.
+	/// - `is_dissolved`: 디졸브를 켠 그리기인지.
+	///
+	/// # 돌려줌
+	/// (정점, 조각) 앞머리 그림자 소스.
+	///
+	/// # 예제
+	/// 앞머리 그림자 소스 읽기
+	/// ```rust
+	/// use vanilla::{ColorSpace, ToonRenderer};
+	///
+	/// let (vertex_source, fragment_source) = ToonRenderer::read_hair_shadow_program_sources(None, None, ColorSpace::Gamma, false, false, false, false);
+	/// assert!(vertex_source.contains("hairShadowPosition"));
+	/// assert!(fragment_source.contains("hairDepthTexture"));
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn read_hair_shadow_program_sources(material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, color_space: ColorSpace, is_morphed: bool, is_lod_faded: bool, is_alpha_tested: bool, is_dissolved: bool) -> (String, String) {
+		let request = ShaderProgramRequest { pass: Some(ShaderPass::HairShadow), material: material.map(|material| material.get_material_base()), instance_layout, material_keyword_mask: if is_dissolved { Some(TOON_DRAW_FEATURE_DISSOLVE) } else { None }, is_morphed, is_lod_faded, is_alpha_tested, color_space: Some(color_space), ..ShaderProgramRequest::default() };
+		read_toon_shader().read_program_sources(&request).map(|sources| (sources.vertex_shader, sources.fragment_shader)).unwrap_or_default()
+	}
+
+	//==============================================================================
 	/// 생성. (기본 세 프로그램을 짓는다, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -5336,6 +5563,8 @@ impl ToonRenderer {
 			depth_variant_table: HashMap::new(),
 			outline_variant_table: HashMap::new(),
 			fake_shadow_table: HashMap::new(),
+			hair_shadow_draw: None,
+			hair_shadow_target: RefCell::new(HairShadowTarget::default()),
 			program_cache: ShaderProgramCache::new(),
 			shader: read_toon_shader(),
 			feature_light_cache: Cell::new((0, u64::MAX, 0)),
@@ -5492,14 +5721,14 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 맡긴 그림자 깊이 갈래 프로그램 끝내기. (바탕 텍스처와 컨트롤 텍스처 유닛, 재질 블록, 프레임 블록을 정한다, 실패하면 지우고 Err)
+	/// 맡긴 그림자 깊이 갈래나 가짜 그림자나 앞머리 그림자 프로그램 끝내기. (바탕 텍스처와 컨트롤 텍스처와 머리카락 깊이 판 유닛, 재질 블록, 프레임 블록을 정한다, 실패하면 지우고 Err)
 	//==============================================================================
 	fn finish_depth_variant_entry(gl: &crate::GlContext, depth_program: ShaderProgram) -> Result<ToonProgramEntry, String> {
 		depth_program.finish_build(gl)?;
 		unsafe {
 			let previous_program = crate::graphics3d::read_program_binding(gl);
 			depth_program.use_program(gl);
-			for (name, unit) in [("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT)] {
+			for (name, unit) in [("baseColorTexture", BASE_COLOR_TEXTURE_UNIT), ("controlTexture", CONTROL_TEXTURE_UNIT), (HAIR_DEPTH_SAMPLER_NAME, HAIR_DEPTH_TEXTURE_UNIT)] {
 				if let Some(location) = depth_program.get_uniform_location(gl, name) {
 					gl.uniform_1_i32(Some(&location), unit as i32);
 				}
@@ -5562,26 +5791,29 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 가짜 그림자 프로그램 하나의 컴파일 시작. (is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
+	/// 가짜 그림자나 앞머리 그림자 프로그램 하나의 컴파일 시작. (is_deferred 면 결과를 확인하지 않고 맡기기만 한다)
 	//==============================================================================
 	fn start_fake_shadow_program(gl: &crate::GlContext, request: &FakeShadowProgramRequest, color_space: ColorSpace, is_deferred: bool) -> Result<ShaderProgram, String> {
 		let material = request.material_base.filter(|material_base| !material_base.get_vertex_chunk().is_empty());
 		let material_keyword_mask = if request.shadow_variant & DEPTH_VARIANT_DISSOLVE != 0 { Some(TOON_DRAW_FEATURE_DISSOLVE) } else { None };
-		let program_request = ShaderProgramRequest { pass: Some(ShaderPass::FakeShadow), material, instance_layout: request.instance_layout, material_keyword_mask, is_morphed: request.program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: request.program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, is_alpha_tested: request.shadow_variant & DEPTH_VARIANT_ALPHA_TEST != 0, color_space: Some(color_space), ..ShaderProgramRequest::default() };
+		let program_request = ShaderProgramRequest { pass: Some(read_fake_shadow_pass(request.shadow_variant)), material, instance_layout: request.instance_layout, material_keyword_mask, is_morphed: request.program_slot & TOON_DRAW_FEATURE_MORPH != 0, is_lod_faded: request.program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, is_alpha_tested: request.shadow_variant & DEPTH_VARIANT_ALPHA_TEST != 0, color_space: Some(color_space), ..ShaderProgramRequest::default() };
 		ShaderProgramCache::start_program(gl, &read_toon_shader(), &program_request, is_deferred)
 	}
 
 	//==============================================================================
-	/// 가짜 그림자 프로그램이 있게 하기. (원본 readFakeShadowEntry, 처음 쓸 때 짓는다, 미리 짓기가 맡긴 것이 있으면 그것을 끝내 쓴다, 짓지 못하면 알리고 None 을 기억한다)
+	/// 가짜 그림자나 앞머리 그림자 프로그램이 있게 하기. (원본 readFakeShadowEntry, 처음 쓸 때 짓는다, 미리 짓기가 맡긴 것이 있으면 그것을 끝내 쓴다, 짓지 못하면 알리고 None 을 기억한다)
 	///
 	/// # 돌려줌
 	/// 칸의 열쇠.
 	//==============================================================================
-	fn ensure_fake_shadow(&mut self, gl: &crate::GlContext, request: &FakeShadowProgramRequest) -> (u32, u32, u32, u32) {
+	fn ensure_fake_shadow(&mut self, gl: &crate::GlContext, request: &FakeShadowProgramRequest) -> FakeShadowProgramKey {
+		if let Some((overlay_shader, material_base, program_request)) = self.create_mesh_overlay_request(request) {
+			return FakeShadowProgramKey::Mesh(self.ensure_mesh_program(gl, &overlay_shader, material_base, &program_request));
+		}
 		let key = ToonRenderer::read_fake_shadow_key(request);
 		let table_key = (key.0, key.1, key.2, request.shadow_variant);
 		if self.fake_shadow_table.contains_key(&table_key) {
-			return table_key;
+			return FakeShadowProgramKey::Toon(table_key);
 		}
 		let started = match self.take_pending_solid(PendingKey::FakeShadow(key, request.shadow_variant)) {
 			Some(program) => {
@@ -5593,7 +5825,40 @@ impl ToonRenderer {
 		};
 		let name = ToonRenderer::read_fake_shadow_name(request, key);
 		self.finish_fake_shadow(gl, table_key, &name, started);
-		table_key
+		FakeShadowProgramKey::Toon(table_key)
+	}
+
+	//==============================================================================
+	/// 셰이더를 든 재질의 알파 시험 가짜 그림자나 앞머리 그림자의 프로그램 요청. (원본 createFakeShadowRequest 의 재질 셰이더 갈래, 그 셰이더의 그림자 깊이에서 짓는다, 알파 시험이 아니면 None 이고 툰 셰이더의 것을 쓴다)
+	///
+	/// # 돌려줌
+	/// (지을 셰이더, 재질, 요청).
+	//==============================================================================
+	fn create_mesh_overlay_request<'r>(&self, request: &FakeShadowProgramRequest<'r>) -> Option<(Rc<Shader>, &'r MaterialBase, ShaderProgramRequest<'r>)> {
+		let mesh_material = request.mesh_material?;
+		let shader = mesh_material.get_shader();
+		let overlay_shader = read_mesh_overlay_shader(&shader)?;
+		let table = self.read_mesh_shader_table(&shader);
+		// 프로그램을 끝낼 때 재질 텍스처의 유닛을 재질 셰이더의 표로 정한다. (insert_mesh_program 이 셰이더 번호로 찾는다)
+		self.mesh_shader_table.borrow_mut().entry(overlay_shader.get_id()).or_insert_with(|| table.clone());
+		let material_base = mesh_material.get_material_base();
+		let material_keyword_mask = table.read_depth_keyword_mask(mesh_material, self.get_color_space(), true, request.shadow_variant & DEPTH_VARIANT_DISSOLVE != 0, request.has_vertex_color);
+		let program_request = self.create_mesh_program_request(material_base, request.instance_layout, read_fake_shadow_pass(request.shadow_variant), request.program_slot & TOON_DRAW_FEATURE_MORPH != 0, request.program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0, true, false, material_keyword_mask, 0, IndirectMode::Hemisphere);
+		Some((overlay_shader, material_base, program_request))
+	}
+
+	//==============================================================================
+	/// 가짜 그림자 그리기의 프로그램. (ensure_fake_shadow 의 자리에서, 짓지 못했으면 None)
+	//==============================================================================
+	fn read_fake_shadow_program(&self, key: FakeShadowProgramKey) -> Option<&ShaderProgram> {
+		match key {
+			FakeShadowProgramKey::Toon(table_key) => {
+				self.fake_shadow_table.get(&table_key)?.as_ref().map(|entry| &entry.program)
+			}
+			FakeShadowProgramKey::Mesh(program_key) => {
+				self.mesh_program_table.get(&program_key)?.as_ref().map(|entry| &entry.program)
+			}
+		}
 	}
 
 	//==============================================================================
@@ -5612,7 +5877,8 @@ impl ToonRenderer {
 				Some(entry)
 			}
 			Err(error) => {
-				eprintln!("[ToonRenderer] 머티리얼 {} 의 가짜 그림자 셰이더를 짓지 못해 그리기를 건너뛴다. {}", name, error);
+				let shadow_name = if table_key.3 & FAKE_SHADOW_VARIANT_HAIR != 0 { "앞머리 그림자" } else { "가짜 그림자" };
+				eprintln!("[ToonRenderer] 머티리얼 {} 의 {} 셰이더를 짓지 못해 그리기를 건너뛴다. {}", name, shadow_name, error);
 				// 셰이더 탓이면 게임에 한 번 알리고 기억한다. 컨텍스트를 잃은 탓이면 기억하지 않고 되살린 뒤 다시 짓는다.
 				if !crate::core::shaderprogram::report_shader_build_failure(gl, &format!("ToonRenderer.{}", name), &error) {
 					return;
@@ -6301,7 +6567,7 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue) -> ToonProgramPrewarm {
-		let mut request_list = queue.read_program_requests(self, false);
+		let mut request_list = queue.read_program_requests(gl, self, false);
 		append_point_lights_twins(&mut request_list, self.quality_light_feature_mask);
 		let line_program_list = request_list.line_program_list.clone();
 		self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
@@ -6347,7 +6613,7 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn prewarm_draw_queue_with_options<'x, 'a: 'x, 'q: 'x>(&mut self, gl: &crate::GlContext, queue: &ToonDrawQueue<'a>, options: &ToonProgramPrewarmOptions<'_, 'q>) -> Result<ToonProgramPrewarm, String> {
-		let request_list = self.expand_prewarm_requests(queue, options)?;
+		let request_list = self.expand_prewarm_requests(gl, queue, options)?;
 		let line_program_list = request_list.line_program_list.clone();
 		Ok(self.prewarm_request_list(gl, request_list, &|is_deferred: bool| {
 			queue.prepare_line_programs(gl, &line_program_list, is_deferred);
@@ -6360,7 +6626,7 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 미리 지을 변형 목록 만들기. (원본 expandPrewarmRequests, 그리기 줄들이 읽은 것에 빛 낱말 조합을 곱한다, 같은 열쇠는 한 번만)
 	//==============================================================================
-	fn expand_prewarm_requests<'x, 'a: 'x, 'q: 'x>(&self, queue: &ToonDrawQueue<'a>, options: &ToonProgramPrewarmOptions<'_, 'q>) -> Result<ToonProgramRequests<'x>, String> {
+	fn expand_prewarm_requests<'x, 'a: 'x, 'q: 'x>(&self, gl: &crate::GlContext, queue: &ToonDrawQueue<'a>, options: &ToonProgramPrewarmOptions<'_, 'q>) -> Result<ToonProgramRequests<'x>, String> {
 		let mut added_mask_list: Vec<u32> = Vec::new(); // 요청이 이미 가진 빛 낱말에 더해 맞춰 볼 것. (light_feature_list)
 		for name_list in options.light_feature_list.iter() {
 			let mut light_mask = 0;
@@ -6373,11 +6639,11 @@ impl ToonRenderer {
 			added_mask_list.push(light_mask);
 		}
 		let light_mask_list: Vec<u32> = options.light_set_list.iter().map(|light_set| self.read_light_feature_mask(light_set, None, false) & !TOON_LIGHT_FEATURE_SHADOW_BITS).collect(); // 빛 낱말을 이 값으로 바꿔 맞춰 볼 것. (light_set_list, 그림자 두 비트와 모서리 어둠의 색은 빛 묶음이 정하지 않아 요청의 것을 쓴다)
-		let mut program_requests = queue.read_program_requests(self, options.dissolve);
+		let mut program_requests = queue.read_program_requests(gl, self, options.dissolve);
 		let request_key = |request: &ToonProgramRequest| (request.material.map(|material| material.get_id()).unwrap_or(0), request.instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), request.feature_mask, request.light_feature_mask, request.is_morphed, request.read_depth_variant(), request.outline_feature_mask, request.is_lod_faded);
 		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, u32, u32, bool)> = program_requests.request_list.iter().map(request_key).collect();
 		for other_queue in options.queue_list.iter() {
-			let other_requests = other_queue.read_program_requests(self, options.dissolve);
+			let other_requests = other_queue.read_program_requests(gl, self, options.dissolve);
 			program_requests.is_ambient_occlusion = program_requests.is_ambient_occlusion || other_requests.is_ambient_occlusion;
 			program_requests.is_ambient_occlusion_colored = program_requests.is_ambient_occlusion_colored || other_requests.is_ambient_occlusion_colored;
 			program_requests.mesh_request_list.extend(other_requests.mesh_request_list);
@@ -6573,8 +6839,19 @@ impl ToonRenderer {
 				}
 			}
 		}
-		// 가짜 그림자. (정점 조각, 인스턴스 꼴, 모프, 디더, 갈래마다 하나)
+		// 가짜 그림자와 앞머리 그림자. (정점 조각, 인스턴스 꼴, 모프, 디더, 갈래마다 하나, 셰이더를 든 재질의 알파 시험은 그 재질의 프로그램 표에)
 		for request in request_list.fake_shadow_request_list.iter() {
+			if let Some((overlay_shader, material_base, program_request)) = self.create_mesh_overlay_request(request) {
+				let key = ShaderProgramCache::read_program_key(&overlay_shader, &program_request);
+				if self.mesh_program_table.contains_key(&key) || self.program_cache.has_pending_build(&key) {
+					continue;
+				}
+				if let Ok(program) = ShaderProgramCache::start_program(gl, &overlay_shader, &program_request, true) {
+					self.program_cache.set_pending_build(key, ShaderPendingBuild { program_list: vec![program], name: ToonRenderer::read_mesh_material_name(material_base) });
+					unit_list.push(PendingKey::Mesh(key));
+				}
+				continue;
+			}
 			let key = ToonRenderer::read_fake_shadow_key(request);
 			let fake_shadow_key = PendingKey::FakeShadow(key, request.shadow_variant);
 			if self.fake_shadow_table.contains_key(&(key.0, key.1, key.2, request.shadow_variant)) || self.program_cache.has_pending_build(&self.read_pending_program_key(fake_shadow_key)) {
@@ -7240,6 +7517,9 @@ impl ToonRenderer {
 							gl.uniform_1_i32(Some(&sampler_location), *unit as i32);
 						}
 					}
+					if let Some(sampler_location) = program.get_uniform_location(gl, HAIR_DEPTH_SAMPLER_NAME) {
+						gl.uniform_1_i32(Some(&sampler_location), HAIR_DEPTH_TEXTURE_UNIT as i32);
+					}
 					ToonRenderer::bind_frame_block(gl, &program);
 					ToonRenderer::bind_uniform_block(gl, &program, MESH_MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
 					crate::core::glstatecache::use_program(gl, previous_program);
@@ -7782,6 +8062,7 @@ impl ToonRenderer {
 		for entry in self.mesh_program_table.values().flatten() {
 			entry.program.destroy(gl);
 		}
+		self.hair_shadow_target.borrow_mut().destroy(gl);
 		self.program_cache.destroy(gl);
 		self.uniform_slot_table.borrow_mut().clear();
 		clear_block_cache(gl, &mut self.outline_blocks.borrow_mut()); // 재질 블록은 Renderer3D 가 지운다.
@@ -8522,6 +8803,26 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 머리카락 깊이 판을 맞추고 그 깊이 패스 시작. (원본 readHairShadowTarget 과 beginViewDepthPass, 툰 유니폼 기억을 잊고 Renderer3D::begin_view_depth_pass, 끝은 end_shadow_pass)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `size`: [너비, 높이] 판의 크기. (픽셀)
+	/// - `view_projection_matrix`: 투영 x 보기.
+	/// - `render_origin`: 카메라 상대 렌더링의 렌더 원점. (아니면 None)
+	///
+	/// # 돌려줌
+	/// 판을 짓지 못하면 시작하지 않고 Err(오류 글).
+	//==============================================================================
+	pub(crate) fn begin_hair_depth_pass(&mut self, gl: &crate::GlContext, size: [i32; 2], view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> Result<(), String> {
+		self.forget_all_uniform_values();
+		let mut hair_shadow_target = self.hair_shadow_target.borrow_mut();
+		hair_shadow_target.resize(gl, size[0], size[1])?;
+		self.renderer.begin_view_depth_pass(gl, &hair_shadow_target, view_projection_matrix, render_origin);
+		Ok(())
+	}
+
+	//==============================================================================
 	/// 그림자 깊이 패스 끝. (툰 유니폼 기억을 잊고 Renderer3D::end_shadow_pass, 프레임버퍼와 뷰포트와 상태를 돌린다)
 	///
 	/// # 인자
@@ -9212,7 +9513,81 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 앞머리 그림자의 한 걸음 시작. (원본 beginHairShadowDraws, 프레임 안에서, 끝은 end_hair_shadow_draws, 그 사이 draw_mesh 형제들은 몸과 바깥선 대신 그 걸음을 그린다)
+	//==============================================================================
+	pub(crate) fn begin_hair_shadow_draws(&mut self, gl: &crate::GlContext, hair_shadow_draw: HairShadowDraw) {
+		self.hair_shadow_draw = Some(hair_shadow_draw);
+		if hair_shadow_draw.kind == HairShadowDrawKind::Cast {
+			self.renderer.apply_clip_shift(hair_shadow_draw.clip_shift);
+			return;
+		}
+		unsafe {
+			crate::core::glstatecache::enable(gl, glow::POLYGON_OFFSET_FILL);
+			gl.polygon_offset(HAIR_SHADOW_POLYGON_OFFSET_FACTOR, HAIR_SHADOW_POLYGON_OFFSET_UNITS);
+			if hair_shadow_draw.kind == HairShadowDrawKind::Mark {
+				crate::core::glstatecache::color_mask(gl, false, false, false, false);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자의 한 걸음 끝. (원본 endHairShadowDraws)
+	//==============================================================================
+	pub(crate) fn end_hair_shadow_draws(&mut self, gl: &crate::GlContext) {
+		let Some(hair_shadow_draw) = self.hair_shadow_draw.take() else {
+			return;
+		};
+		if hair_shadow_draw.kind == HairShadowDrawKind::Cast {
+			self.renderer.release_clip_shift();
+			return;
+		}
+		unsafe {
+			gl.polygon_offset(0.0, 0.0);
+			crate::core::glstatecache::disable(gl, glow::POLYGON_OFFSET_FILL);
+			if hair_shadow_draw.kind == HairShadowDrawKind::Mark {
+				crate::core::glstatecache::color_mask(gl, true, true, true, true);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 앞머리 그림자의 유니폼 올리기. (원본 uploadHairShadowUniforms, 화면 공간 길은 깊이 판과 자리와 색, 메시 길은 밀지 않은 가짜 그림자의 색)
+	//==============================================================================
+	fn upload_hair_shadow_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, hair_shadow_draw: &HairShadowDraw) {
+		let color = hair_shadow_draw.color;
+		if hair_shadow_draw.kind != HairShadowDrawKind::Cover {
+			self.write_uniform_floats(gl, program, "fakeShadowShift", 3, [0.0; 4]);
+			self.write_uniform_floats(gl, program, "fakeShadowColor", 3, [color[0], color[1], color[2], 0.0]);
+			return;
+		}
+		self.bind_texture_unit(gl, HAIR_DEPTH_TEXTURE_UNIT, self.hair_shadow_target.borrow().get_depth_texture());
+		self.write_uniform_floats(gl, program, "hairShadowColor", 3, [color[0], color[1], color[2], 0.0]);
+		self.write_uniform_floats(gl, program, "hairShadowRect", 4, hair_shadow_draw.rect);
+		self.write_uniform_floats(gl, program, "hairShadowOffset", 3, [hair_shadow_draw.offset[0], hair_shadow_draw.offset[1], hair_shadow_draw.softness, 0.0]);
+	}
+
+	//==============================================================================
+	/// 가짜 그림자의 유니폼 올리기. (원본 uploadFakeShadowUniforms, 해가 나아가는 쪽으로 밀 월드 옮김과 색)
+	//==============================================================================
+	fn upload_fake_shadow_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, model_matrix: &Matrix4, options: &ToonDrawOptions) {
+		let sun_direction = options.light_set.unwrap_or(&self.light_set).get_sun_direction();
+		let world_sun_direction = match read_sun_direction_override(options) {
+			Some(direction) => {
+				read_sun_override_direction(direction, options.sun_direction_space, options.sun_direction_blend, model_matrix.get_elements(), &self.renderer.view_rotation, sun_direction)
+			}
+			None => {
+				sun_direction
+			}
+		};
+		let shift = read_fake_shadow_shift(options, world_sun_direction);
+		let color = if options.fake_shadow_color.iter().all(|value| value.is_finite()) { options.fake_shadow_color } else { FAKE_SHADOW_COLOR };
+		self.write_uniform_floats(gl, program, "fakeShadowShift", 3, [shift[0], shift[1], shift[2], 0.0]);
+		self.write_uniform_floats(gl, program, "fakeShadowColor", 3, [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 0.0]);
+	}
+
+	//==============================================================================
 	/// 가짜 그림자의 그리기 본체. (원본 drawFakeShadow, 셈은 ToonDrawOptions 의 is_fake_shadow, 그림자 판과 스텐실이 없는 프로브 판에는 그리지 않는다)
+	/// - 앞머리 그림자의 걸음도 여기서 그린다. 메시 길은 가짜 그림자 프로그램을 밀지 않고 쓰고(화면에서 미는 것은 프레임의 보기 투영이 한다), 화면 공간 길은 제 프로그램으로 덮는다.
 	//==============================================================================
 	fn draw_fake_shadow_with_count(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, options: ToonDrawOptions, instance_buffer: Option<&ToonInstanceBuffer>) {
 		if self.renderer.is_shadow_pass || self.capture_state.is_some() {
@@ -9221,10 +9596,12 @@ impl ToonRenderer {
 		let morph_weights = read_active_morph_weights(mesh, options.morph_weights);
 		let lod_fade = read_lod_fade(options.lod_fade);
 		let is_lod_faded = lod_fade < 1.0;
-		let shadow_variant = read_fake_shadow_variant(&options);
-		let request = FakeShadowProgramRequest { material_base: read_draw_material_base(&options), instance_layout: instance_buffer.map(|instance_buffer| &instance_buffer.layout), program_slot: read_program_slot(morph_weights.is_some(), is_lod_faded), shadow_variant };
-		let table_key = self.ensure_fake_shadow(gl, &request);
-		if !matches!(self.fake_shadow_table.get(&table_key), Some(Some(_))) {
+		let hair_shadow_draw = self.hair_shadow_draw;
+		let is_covering = hair_shadow_draw.is_some_and(|hair_shadow_draw| hair_shadow_draw.kind == HairShadowDrawKind::Cover);
+		let shadow_variant = read_fake_shadow_variant(&options) | if is_covering { FAKE_SHADOW_VARIANT_HAIR } else { 0 };
+		let request = FakeShadowProgramRequest::new(&options, mesh, instance_buffer.map(|instance_buffer| &instance_buffer.layout), read_program_slot(morph_weights.is_some(), is_lod_faded), shadow_variant);
+		let program_key = self.ensure_fake_shadow(gl, &request);
+		if self.read_fake_shadow_program(program_key).is_none() {
 			return;
 		}
 		let (vertex_array, instanced_mode) = match instance_buffer {
@@ -9250,10 +9627,9 @@ impl ToonRenderer {
 		let index_count = if options.index_count > 0 { options.index_count.min(body_index_count - index_start) } else { body_index_count - index_start };
 		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		ToonRenderer::apply_front_face(gl, if is_mirrored_draw != self.renderer.is_frame_mirrored { glow::CW } else { glow::CCW });
-		let Some(Some(entry)) = self.fake_shadow_table.get(&table_key) else {
+		let Some(program) = self.read_fake_shadow_program(program_key) else {
 			return;
 		};
-		let program = &entry.program;
 		program.use_program(gl);
 		self.upload_frame_block(gl);
 		self.upload_draw_uniforms(gl, program, model_matrix, mesh.is_skinned && options.joint_matrices.is_some(), instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
@@ -9264,30 +9640,32 @@ impl ToonRenderer {
 			self.write_uniform_floats(gl, program, "lodFade", 1, [lod_fade, 0.0, 0.0, 0.0]);
 		}
 		if shadow_variant & DEPTH_VARIANT_ALPHA_TEST != 0 {
-			let block_index = self.renderer.read_material_block_index(gl, |values| write_material_block_values(values, &options));
+			let block_index = self.renderer.read_material_block_index(gl, |values| write_draw_material_block_values(values, &options));
 			self.renderer.bind_material_block(gl, block_index);
-			self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
+			match options.mesh_material {
+				Some(mesh_material) => {
+					self.bind_mesh_textures(gl, program, &self.read_mesh_shader_table(&mesh_material.get_shader()), mesh_material, &[]);
+				}
+				None => {
+					self.bind_texture_unit(gl, BASE_COLOR_TEXTURE_UNIT, options.base_color_texture);
+				}
+			}
 		}
 		if shadow_variant & DEPTH_VARIANT_DISSOLVE != 0 {
 			self.upload_dissolve_uniforms(gl, program, &options);
 		}
-		let sun_direction = options.light_set.unwrap_or(&self.light_set).get_sun_direction();
-		let world_sun_direction = match read_sun_direction_override(&options) {
-			Some(direction) => {
-				read_sun_override_direction(direction, options.sun_direction_space, options.sun_direction_blend, model_matrix.get_elements(), &self.renderer.view_rotation, sun_direction)
+		match hair_shadow_draw.as_ref() {
+			Some(hair_shadow_draw) => {
+				self.upload_hair_shadow_uniforms(gl, program, hair_shadow_draw);
 			}
 			None => {
-				sun_direction
+				self.upload_fake_shadow_uniforms(gl, program, model_matrix, &options);
 			}
-		};
-		let shift = read_fake_shadow_shift(&options, world_sun_direction);
-		let color = if options.fake_shadow_color.iter().all(|value| value.is_finite()) { options.fake_shadow_color } else { FAKE_SHADOW_COLOR };
-		self.write_uniform_floats(gl, program, "fakeShadowShift", 3, [shift[0], shift[1], shift[2], 0.0]);
-		self.write_uniform_floats(gl, program, "fakeShadowColor", 3, [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 0.0]);
+		}
 		if let Some(on_before_draw) = options.on_before_draw {
 			// 확장 콜백에는 몸 그리기처럼 유닛 0 을 고른 채 넘긴다.
 			Renderer3D::apply_active_texture(gl, glow::TEXTURE0);
-			on_before_draw(program, gl, ToonProgramKind::FakeShadow);
+			on_before_draw(program, gl, if is_covering { ToonProgramKind::HairShadow } else { ToonProgramKind::FakeShadow });
 			self.forget_uniform_values(program);
 		}
 		// 바탕색에 곱한다. (알파는 그대로)
@@ -9305,7 +9683,18 @@ impl ToonRenderer {
 			}
 		}
 		ToonRenderer::apply_vertex_array(gl, vertex_array);
-		let applied_render_state = self.renderer.apply_draw_render_state(gl, read_fake_shadow_stencil_state(&options), options.depth_compare.unwrap_or(CompareFunction::Always), Some(options.depth_write == Some(true)));
+		let (stencil_state, depth_compare, is_depth_written) = match hair_shadow_draw.map(|hair_shadow_draw| hair_shadow_draw.kind) {
+			None => {
+				(read_fake_shadow_stencil_state(&options), options.depth_compare.unwrap_or(CompareFunction::Always), options.depth_write == Some(true))
+			}
+			Some(HairShadowDrawKind::Cast) => {
+				(Some(HAIR_SHADOW_CAST_STENCIL), CompareFunction::LessEqual, false)
+			}
+			Some(_) => {
+				(read_hair_shadow_receiver_stencil(&options, !is_covering), CompareFunction::LessEqual, false)
+			}
+		};
+		let applied_render_state = self.renderer.apply_draw_render_state(gl, stencil_state, depth_compare, Some(is_depth_written));
 		if index_count > 0 {
 			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
 			crate::core::frameprofiler::count_draw(index_count, instance_count);
@@ -9334,8 +9723,8 @@ impl ToonRenderer {
 			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
 			self.renderer.set_streamed_draw(draw_bounds, mesh, model_matrix, instance_count, instance_buffer, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift, options.uv_transform);
 		}
-		// 가짜 그림자는 제 프로그램 하나로 그린다. (몸 프로그램을 짓지 않는다)
-		if options.is_fake_shadow || parts & DRAW_PART_FAKE_SHADOW != 0 {
+		// 가짜 그림자는 제 프로그램 하나로 그린다. (몸 프로그램을 짓지 않는다) 앞머리 그림자를 그리는 걸음도 같은 길이다.
+		if self.hair_shadow_draw.is_some() || options.is_fake_shadow || parts & DRAW_PART_FAKE_SHADOW != 0 {
 			if parts & (DRAW_PART_FAKE_SHADOW | DRAW_PART_BODY) != 0 {
 				self.draw_fake_shadow_with_count(gl, mesh, model_matrix, instance_count, ToonDrawOptions { is_fake_shadow: true, ..options }, instance_buffer);
 			}
@@ -10772,16 +11161,17 @@ impl ToonRenderer {
 	/// # 인자
 	/// - `material`: 머티리얼. (None 이면 빈 조각)
 	/// - `instance_layout`: 인스턴스 꼴. (None 이면 없음)
-	/// - `kind`: 프로그램 종류. (몸, 바깥선, 그림자 깊이, 가짜 그림자)
+	/// - `kind`: 프로그램 종류. (몸, 바깥선, 그림자 깊이, 가짜 그림자, 화면 공간 앞머리 그림자)
 	///
 	/// # 돌려줌
 	/// 그 프로그램. (아직 짓지 않았거나 짓지 못했으면 None, 몸은 머티리얼 텍스처와 모든 갈래의 내장 샘플러를 더해 TOON_MAXIMUM_SOLID_SAMPLERS 를 넘어 모든 갈래를 켠 몸을 짓지 않았어도 None)
 	//==============================================================================
 	pub fn get_program(&self, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, kind: ToonProgramKind) -> Option<&ShaderProgram> {
 		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), 0);
-		if kind == ToonProgramKind::FakeShadow {
-			let fake_shadow_key = ToonRenderer::read_fake_shadow_key(&FakeShadowProgramRequest { material_base: material.map(|material| material.get_material_base()), instance_layout, program_slot: 0, shadow_variant: 0 });
-			return self.fake_shadow_table.get(&(fake_shadow_key.0, fake_shadow_key.1, fake_shadow_key.2, 0))?.as_ref().map(|entry| &entry.program);
+		if matches!(kind, ToonProgramKind::FakeShadow | ToonProgramKind::HairShadow) {
+			let shadow_variant = if kind == ToonProgramKind::HairShadow { FAKE_SHADOW_VARIANT_HAIR } else { 0 };
+			let fake_shadow_key = ToonRenderer::read_fake_shadow_key(&FakeShadowProgramRequest { material_base: material.map(|material| material.get_material_base()), mesh_material: None, has_vertex_color: false, instance_layout, program_slot: 0, shadow_variant });
+			return self.fake_shadow_table.get(&(fake_shadow_key.0, fake_shadow_key.1, fake_shadow_key.2, shadow_variant))?.as_ref().map(|entry| &entry.program);
 		}
 		let program_set = self.program_set_table.get(&key)?.as_ref()?;
 		Some(match kind {
@@ -10794,7 +11184,7 @@ impl ToonRenderer {
 			ToonProgramKind::Depth => {
 				&program_set.depth.program
 			}
-			ToonProgramKind::FakeShadow => {
+			ToonProgramKind::FakeShadow | ToonProgramKind::HairShadow => {
 				return None;
 			}
 		})

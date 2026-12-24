@@ -1202,7 +1202,7 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	queue.draw(gl, &mut renderer, &camera);
 	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
 	let linked_set: std::collections::HashSet<(String, String)> = BUILT_SOURCE_LOG.with(|log| log.borrow().iter().cloned().collect());
-	let request_list = queue.read_program_requests(&renderer, false).request_list;
+	let request_list = queue.read_program_requests(gl, &renderer, false).request_list;
 	let color_space = renderer.get_color_space();
 	let mut expected_set: std::collections::HashSet<(String, String)> = ToonRenderer::read_program_sources().into_iter().collect();
 	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, no_alpha_test_count: 0, no_point_lights_count: 0, no_specular_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };
@@ -1226,6 +1226,76 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	renderer.destroy(gl);
 	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
 	outcome
+}
+
+//==============================================================================
+/// 앞머리 그림자를 표시한 줄 하나를 새 렌더러로 처음 그리는 프레임에 지은 프로그램 수. (원본 크롬 시험 hairshadowchrome 의 countLinks, 얼굴과 알파 시험 머리카락 셋(툰, LitMaterial, 디졸브를 함께 켠 LitMaterial))
+/// - 메시 길은 스텐실이 있는 판이라야 해서 판에 스텐실을 붙여 두고 부른다. (attach_stencil)
+//==============================================================================
+fn count_hair_shadow_builds(gl: &GlContext, target: &Target, path: crate::FrontHairShadowPath, is_prewarmed: bool, is_forced_deferred: bool) -> u32 {
+	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(false);
+	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#c0a080");
+	let texture = renderer.create_texture(gl, 2, 1, &[255, 255, 255, 0, 255, 255, 255, 255], crate::ToonTextureOptions { is_mipmapped: false, ..Default::default() }).expect("텍스처");
+	let cut_material = crate::LitMaterial::new_with_options(crate::LitMaterialOptions { base_color_texture: Some(texture), ..Default::default() });
+	cut_material.get_material_base().set_alpha_cutoff(0.5);
+	let mut queue = ToonDrawQueue::new();
+	queue.set_hair_shadow(&crate::HairShadowSettings { path: Some(path), ..Default::default() });
+	let hair_options = ToonDrawOptions { has_outline: false, casts_shadow: false, is_hair_shadow_caster: true, ..ToonDrawOptions::default() };
+	queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { has_outline: false, casts_shadow: false, receives_hair_shadow: true, ..ToonDrawOptions::default() });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.5), ToonDrawOptions { alpha_cutoff: 0.5, base_color_texture: Some(texture), ..hair_options });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.6), ToonDrawOptions { mesh_material: Some(&cut_material), ..hair_options });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.7), ToonDrawOptions { mesh_material: Some(&cut_material), dissolve_mode: crate::ToonDissolveMode::Uv, dissolve_amount: 0.15, ..hair_options });
+	target.clear();
+	if is_prewarmed {
+		renderer.prewarm_draw_queue(gl, &queue).wait(gl, &mut renderer);
+	}
+	let before_draw = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	queue.draw(gl, &mut renderer, &create_camera());
+	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
+	renderer.destroy(gl);
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+	draw_built
+}
+
+//==============================================================================
+/// 앞머리 그림자의 미리 짓기. (두 길 모두, 미리 지으면 처음 그리는 프레임에 새로 짓는 프로그램이 없다, 호출 안에서 짓는 길과 맡기는 길 둘 다)
+//==============================================================================
+#[test]
+fn hair_shadow_programs_are_prewarmed() {
+	use crate::FrontHairShadowPath;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	attach_stencil(&target);
+	for path in [FrontHairShadowPath::ScreenSpace, FrontHairShadowPath::Mesh] {
+		let cold = count_hair_shadow_builds(gl, &target, path, false, false);
+		let warm = count_hair_shadow_builds(gl, &target, path, true, false);
+		let deferred = count_hair_shadow_builds(gl, &target, path, true, true);
+		eprintln!("앞머리 그림자 {:?}: 처음 그리는 프레임에 지은 프로그램 {} (미리 지으면 {}, 맡겨 지으면 {})", path, cold, warm, deferred);
+		assert!(cold > 0 && warm == 0 && deferred == 0, "미리 지으면 처음 그리는 프레임에 짓지 않음 ({:?}: {}, {}, {})", path, cold, warm, deferred);
+	}
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 시험 판의 깊이 버퍼를 깊이 스텐실 버퍼로 바꾼다.
+//==============================================================================
+fn attach_stencil(target: &Target) {
+	use glow::HasContext;
+	unsafe {
+		let buffer = GlContext::from_context(&target.raw).create_renderbuffer().unwrap();
+		target.raw.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+		GlContext::from_context(&target.raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, SIZE, SIZE);
+		crate::core::glstatecache::bind_framebuffer(target.gl, glow::FRAMEBUFFER, Some(target.framebuffer));
+		target.raw.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(buffer));
+		assert_eq!(target.raw.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+	}
 }
 
 //==============================================================================

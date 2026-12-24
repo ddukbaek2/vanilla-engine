@@ -579,7 +579,7 @@ impl ShadowCache {
 /// 깊이 판 짓기. (하드웨어 비교 샘플링 sampler2DShadow 의 DEPTH_COMPONENT24 텍스처와 컬러 없는 프레임버퍼, 앞의 텍스처와 프레임버퍼 묶음은 돌린다)
 /// - 깊이 텍스처를 묶은 채로 두면, 그 유닛을 읽는 프로그램이 이 프레임버퍼에 그릴 때 되먹임 고리로 INVALID_OPERATION 이 난다.
 //==============================================================================
-fn create_depth_target(gl: &crate::GlContext, width: i32, height: i32) -> Result<(GlFramebuffer, GlTexture), String> {
+pub(crate) fn create_depth_target(gl: &crate::GlContext, width: i32, height: i32) -> Result<(GlFramebuffer, GlTexture), String> {
 	unsafe {
 		let previous_texture = crate::graphics3d::read_texture_binding(gl);
 		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);

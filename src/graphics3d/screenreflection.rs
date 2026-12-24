@@ -40,8 +40,9 @@ const BLUR_MAXIMUM_LEVEL_COUNT: i32 = 7;
 const DIELECTRIC_REFLECTANCE: f64 = 0.04;
 /// 판을 덮어쓰기 앞에 비울 값.
 const ZERO_CLEAR_FLOAT_VALUE: [f32; 4] = [0.0; 4];
+const ZERO_CLEAR_INTEGER_VALUE: [u32; 4] = [0; 4];
 
-/// 두 패스의 공용 머리. (원본 SCREEN_REFLECTION_COMMON_CHUNK, 선의 판의 노멀과 선 번호, 깊이, 반사 표를 읽는다)
+/// 패스들의 공용 머리. (원본 SCREEN_REFLECTION_COMMON_CHUNK, 선의 판의 노멀과 선 번호, 깊이, 반사 표를 읽는다)
 /// - 노멀은 8 비트 팔면체라 축에 나란한 면의 0 이 0.004 로 읽힌다. 양자화 한 칸보다 작은 성분은 0 으로 본다. (평평한 바닥과 벽의 반사가 기울지 않는다)
 /// - projectionDepth 는 투영 행렬에서 깊이와 w 를 내는 네 수다. (clip.z = x * z + y, clip.w = z * z + w, 원근과 직교를 함께 받는다)
 /// - pixelScale 은 w 가 1 인 곳에서 선의 판 화소 하나의 월드 길이다.
@@ -59,7 +60,6 @@ uniform vec4 projectionDepth;
 uniform vec2 sourceSize;
 uniform vec2 sourceScale;
 uniform float pixelScale;
-out vec4 fragmentColor;
 struct Reflector {
 	vec3 reflectance;
 	float roughness;
@@ -75,6 +75,9 @@ Reflector readReflector(int id) {
 	vec4 first = texelFetch(reflectorTexture, texel, 0);
 	vec4 second = texelFetch(reflectorTexture, texel + ivec2(1, 0), 0);
 	return Reflector(first.rgb, first.a, second.r, second.g, second.b > 0.5);
+}
+bool isReflecting(Reflector reflector) {
+	return max(reflector.coverage, reflector.grazing) > 0.0;
 }
 vec3 readViewPosition(ivec2 pixel, float depth) {
 	vec2 point = (vec2(pixel) + 0.5) / sourceSize;
@@ -103,27 +106,31 @@ ivec2 readSourcePixel(ivec2 cell) {
 	};
 }
 
-/// 광선 걷기 패스. (원본 SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER, 줄인 판의 칸마다 광선 하나, 미리 곱한 색과 맞은 몫을 낸다)
+/// 광선의 공용 셈. (원본 SCREEN_REFLECTION_RAY_CHUNK, 광선 걷기와 되찾기가 같이 쓴다)
 /// - 광선은 클립 공간의 여섯 면 가운데 가까운 면과 화면의 네 변에서 먼저 자른다. 클립 공간의 선분은 곧아서 나누기 없이 자르고, 0 ~ 1 로 나눈 값을 화면 끝과 견주지 않아 GPU 의 나눗셈 오차가 끼지 않는다.
-/// - 걸음은 화소의 정수배다. (긴 축의 자리가 늘 화소 가운데라 바닥에서 떠난 광선이 자기 바닥에 다시 맞지 않는다) 광선이 걸음 수보다 길면 보폭을 늘려 끝까지 가고, 면을 넘은 걸음 안을 반씩 나눠 한 화소까지 좁힌다.
-///   넘은 자리는 두 화소의 깊이 차로 한 화소 안까지 나눈다. 두 화소가 이어진 면이 아니면(윤곽) 넘은 쪽 화소의 가운데를 읽는다. (뒤의 색이 섞이지 않는다)
+/// - 넘은 자리는 두 화소의 깊이 차로 한 화소 안까지 나눈다. 두 화소가 이어진 면이 아니면(윤곽) 넘은 쪽 화소의 가운데를 읽는다. (뒤의 색이 섞이지 않는다)
 /// - 면을 넘은 깊이가 두께보다 크면 그 뒤로 지나간 것이라 맞지 않은 것으로 보고 계속 간다. 한 화소 안에서 광선과 그 면이 움직이는 깊이만큼은 봐주고, 그것을 넘으면 두께 끝까지 옅어진다. (둥근 물체의 가려진 밑에 닿는 광선이 톱니를 내지 않는다) 면의 뒤쪽에 맞은 것도 화면에 없는 면이라 버린다.
 /// - 거칠기는 비친 그림을 흐린다. 맞은 거리 x 거칠기 제곱을 반지름으로 보고 그 넓이의 밉을 읽는다. (닿은 곳은 또렷하고 멀수록 흐리다, 반사 로브의 폭으로 본 어림이다)
-const SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER: &str = concat!(screen_reflection_common_chunk!(), "
+/// - 맞은 자리의 색은 이웃 화소와 이어 읽고, 멀티샘플을 푼 씬의 윤곽 화소에는 두 면의 색이 섞여 있다. 그래서 광선이 맞은 면의 첫 화소면(앞 화소의 선 번호가 다르면) 한 화소 안쪽의 색을 읽는다. (물체가 바닥에 닿는 선에서 바닥의 색이 도로 비치지 않는다)
+macro_rules! screen_reflection_ray_chunk {
+	() => {
+		"
 uniform highp sampler2D sceneTexture;
 uniform highp sampler2D blurTexture;
 uniform vec4 sceneRect;
 uniform mat4 projectionMatrix;
-uniform int maximumSteps;
 uniform float thickness;
 uniform float maximumDistance;
 uniform float edgeScale;
 uniform float blurScale;
 struct Ray {
+	vec3 position;
+	vec3 direction;
 	vec2 startPixel;
 	vec2 pixelDelta;
 	vec2 inverseW;
 	vec2 depthOverW;
+	float range;
 	float pixelCount;
 };
 float clipRange(float range, float start, float delta) {
@@ -149,23 +156,12 @@ float readGap(Ray ray, float offset) {
 	float rayDepth = readRayDepth(ray, offset);
 	return depth < 1.0 ? readSceneDepth(depth) - rayDepth - readPixelLength(rayDepth) * 0.05 : -1.0e9;
 }
-void main() {
-	fragmentColor = vec4(0.0);
-	ivec2 pixel = readSourcePixel(ivec2(gl_FragCoord.xy));
-	float depth = texelFetch(depthTexture, pixel, 0).r;
-	if (depth >= 1.0) {
-		return;
-	}
-	vec4 line = texelFetch(lineTexture, pixel, 0);
-	Reflector reflector = readReflector(readLineId(line));
-	if (max(reflector.coverage, reflector.grazing) <= 0.0) {
-		return;
-	}
+bool createRay(ivec2 pixel, float depth, vec4 line, out Ray ray) {
 	vec3 position = readViewPosition(pixel, depth);
 	vec3 normal = readViewNormal(line.rg);
 	vec3 direction = reflect(readViewDirection(position), normal);
 	if (dot(direction, normal) <= 0.0) {
-		return;
+		return false;
 	}
 	vec4 startClip = projectionMatrix * vec4(position, 1.0);
 	vec4 rangeClip = projectionMatrix * vec4(direction * maximumDistance, 0.0);
@@ -176,18 +172,103 @@ void main() {
 	range = clipRange(range, startClip.w - startClip.y, rangeClip.w - rangeClip.y);
 	vec4 endClip = startClip + rangeClip * range;
 	if (endClip.w <= 0.0) {
-		return;
+		return false;
 	}
-	Ray ray;
+	ray.position = position;
+	ray.direction = direction;
+	ray.range = range;
 	ray.startPixel = vec2(pixel) + 0.5;
 	ray.inverseW = 1.0 / vec2(startClip.w, endClip.w);
 	ray.pixelDelta = (endClip.xy * ray.inverseW.y * 0.5 + 0.5) * sourceSize - ray.startPixel;
 	ray.depthOverW = vec2(position.z, position.z + direction.z * maximumDistance * range) * ray.inverseW;
 	ray.pixelCount = max(abs(ray.pixelDelta.x), abs(ray.pixelDelta.y));
-	float lastOffset = floor(ray.pixelCount);
-	if (lastOffset < 1.0) {
+	return floor(ray.pixelCount) >= 1.0;
+}
+bool readHit(Ray ray, float lower, float upper, float upperGap, out float hitOffset, out float confidence) {
+	vec3 upperPosition = ray.position + ray.direction * (maximumDistance * ray.range * readRayRatio(ray, upper));
+	vec3 upperNormal = readViewNormal(texelFetch(lineTexture, readRayPixel(ray, upper), 0).rg);
+	float facing = max(abs(dot(upperNormal, readViewDirection(upperPosition))), 0.2);
+	float planeStep = readPixelLength(upperPosition.z) * sqrt(max(1.0 - facing * facing, 0.0)) / facing;
+	float rayStep = abs(upperPosition.z - readRayDepth(ray, lower));
+	float lowerGap = min(readGap(ray, lower), 0.0);
+	float gapStep = upperGap - lowerGap;
+	bool isContinuous = gapStep <= 2.0 * (rayStep + planeStep);
+	float excess = isContinuous ? 0.0 : upperGap - rayStep;
+	hitOffset = isContinuous ? lower + (upper - lower) * clamp(-lowerGap / gapStep, 0.0, 1.0) : upper;
+	confidence = excess > 0.0 ? 1.0 - smoothstep(0.0, 1.0, excess / thickness) : 1.0;
+	return excess < max(thickness, 0.00001) && dot(upperNormal, ray.direction) < 0.05;
+}
+int readRayLineId(Ray ray, float offset) {
+	return readLineId(texelFetch(lineTexture, readRayPixel(ray, offset), 0));
+}
+vec4 readHitColor(Ray ray, float roughness, float hitOffset, float hitConfidence) {
+	float hitDistance = maximumDistance * ray.range * readRayRatio(ray, hitOffset);
+	vec2 hitCoordinate = (ray.startPixel + ray.pixelDelta * (hitOffset / ray.pixelCount)) / sourceSize;
+	float confidence = hitConfidence;
+	confidence *= 1.0 - smoothstep(0.5, 1.0, hitDistance / maximumDistance);
+	if (edgeScale > 0.0) {
+		vec2 edge = smoothstep(vec2(0.0), vec2(1.0), min(hitCoordinate, 1.0 - hitCoordinate) * edgeScale);
+		confidence *= edge.x * edge.y;
+	}
+	float upper = ceil(hitOffset);
+	int upperId = readRayLineId(ray, upper);
+	float colorOffset = hitOffset;
+	if (readRayLineId(ray, upper - 1.0) != upperId) {
+		colorOffset = readRayLineId(ray, upper + 1.0) == upperId ? upper + 1.0 : upper;
+	}
+	else if (readRayLineId(ray, upper - 2.0) != upperId) {
+		colorOffset = upper;
+	}
+	hitCoordinate = (ray.startPixel + ray.pixelDelta * (min(colorOffset, ray.pixelCount) / ray.pixelCount)) / sourceSize;
+	vec2 sampleCoordinate = clamp(hitCoordinate, 0.5 / sourceSize, 1.0 - 0.5 / sourceSize);
+	vec3 color = textureLod(sceneTexture, sceneRect.xy + sampleCoordinate * sceneRect.zw, 0.0).rgb;
+	if (blurScale > 0.0) {
+		float footprint = 2.0 * hitDistance * roughness * roughness * blurScale / readPixelLength(readRayDepth(ray, hitOffset));
+		float level = log2(max(footprint, 1.0));
+		if (level > 0.0) {
+			color = mix(color, textureLod(blurTexture, sampleCoordinate, max(level - 1.0, 0.0)).rgb, min(level, 1.0));
+		}
+	}
+	return vec4(color * confidence, confidence);
+}
+"
+	};
+}
+
+/// 광선 걷기 패스. (원본 SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER, 판의 칸마다 광선 하나, 온 해상도면 미리 곱한 색과 맞은 몫을, 줄인 판이면 맞은 화소의 자리만 낸다)
+/// - 걸음은 화소의 정수배다. (긴 축의 자리가 늘 화소 가운데라 바닥에서 떠난 광선이 자기 바닥에 다시 맞지 않는다) 광선이 걸음 수보다 길면 보폭을 늘려 끝까지 가고, 면을 넘은 걸음 안을 반씩 나눠 한 화소까지 좁힌다.
+/// - 줄인 판의 것은 REFLECTION_HIT_PIXEL 을 정의한 같은 글이다. (원본 SCREEN_REFLECTION_HIT_FRAGMENT_SHADER, read_hit_fragment_shader)
+const SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER: &str = concat!(screen_reflection_common_chunk!(), screen_reflection_ray_chunk!(), "
+uniform int maximumSteps;
+#ifdef REFLECTION_HIT_PIXEL
+out uvec4 fragmentHit;
+#else
+out vec4 fragmentColor;
+#endif
+void main() {
+#ifdef REFLECTION_HIT_PIXEL
+	fragmentHit = uvec4(0u);
+#else
+	fragmentColor = vec4(0.0);
+#endif
+	ivec2 pixel = readSourcePixel(ivec2(gl_FragCoord.xy));
+	float depth = texelFetch(depthTexture, pixel, 0).r;
+	if (depth >= 1.0) {
 		return;
 	}
+	vec4 line = texelFetch(lineTexture, pixel, 0);
+	Reflector reflector = readReflector(readLineId(line));
+	if (!isReflecting(reflector)) {
+#ifdef REFLECTION_HIT_PIXEL
+		fragmentHit = uvec4(0u, 1u, 0u, 0u);
+#endif
+		return;
+	}
+	Ray ray;
+	if (!createRay(pixel, depth, line, ray)) {
+		return;
+	}
+	float lastOffset = floor(ray.pixelCount);
 	float stride = max(1.0, ceil(ray.pixelCount / float(maximumSteps)));
 	float offset = 0.0;
 	float hitOffset = -1.0;
@@ -211,18 +292,11 @@ void main() {
 					lower = middle;
 				}
 			}
-			vec3 upperPosition = position + direction * (maximumDistance * range * readRayRatio(ray, upper));
-			vec3 upperNormal = readViewNormal(texelFetch(lineTexture, readRayPixel(ray, upper), 0).rg);
-			float facing = max(abs(dot(upperNormal, readViewDirection(upperPosition))), 0.2);
-			float planeStep = readPixelLength(upperPosition.z) * sqrt(max(1.0 - facing * facing, 0.0)) / facing;
-			float rayStep = abs(upperPosition.z - readRayDepth(ray, lower));
-			float lowerGap = min(readGap(ray, lower), 0.0);
-			float gapStep = upperGap - lowerGap;
-			bool isContinuous = gapStep <= 2.0 * (rayStep + planeStep);
-			float excess = isContinuous ? 0.0 : upperGap - rayStep;
-			if (excess < max(thickness, 0.00001) && dot(upperNormal, direction) < 0.05) {
-				confidence = excess > 0.0 ? 1.0 - smoothstep(0.0, 1.0, excess / thickness) : 1.0;
-				hitOffset = isContinuous ? lower + (upper - lower) * clamp(-lowerGap / gapStep, 0.0, 1.0) : upper;
+			float foundOffset;
+			float foundConfidence;
+			if (readHit(ray, lower, upper, upperGap, foundOffset, foundConfidence)) {
+				hitOffset = foundOffset;
+				confidence = foundConfidence;
 				break;
 			}
 		}
@@ -232,23 +306,124 @@ void main() {
 	if (hitOffset < 0.0) {
 		return;
 	}
-	float hitDistance = maximumDistance * range * readRayRatio(ray, hitOffset);
-	vec2 hitCoordinate = (ray.startPixel + ray.pixelDelta * (hitOffset / ray.pixelCount)) / sourceSize;
-	confidence *= 1.0 - smoothstep(0.5, 1.0, hitDistance / maximumDistance);
-	if (edgeScale > 0.0) {
-		vec2 edge = smoothstep(vec2(0.0), vec2(1.0), min(hitCoordinate, 1.0 - hitCoordinate) * edgeScale);
-		confidence *= edge.x * edge.y;
+#ifdef REFLECTION_HIT_PIXEL
+	fragmentHit = uvec4(uvec2(readRayPixel(ray, ceil(hitOffset))) + 1u, 0u, 0u);
+#else
+	fragmentColor = readHitColor(ray, reflector.roughness, hitOffset, confidence);
+#endif
+}
+");
+
+/// 되찾기 패스. (원본 SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER, 줄인 판이 찾은 맞은 화소로 온 해상도의 화소마다 제 광선이 맞은 자리를 다시 찾아 색을 읽는다)
+/// - 광선은 줄인 판에서 걷고 색은 온 해상도에서 읽는 꼴이다. 유니티 HDRP 의 화면 공간 반사도 맞은 자리의 판(_SsrHitPointTexture)을 따로 두고 다음 패스가 색을 읽는다.
+///   (https://github.com/Unity-Technologies/Graphics/blob/master/Packages/com.unity.render-pipelines.high-definition/Runtime/Lighting/ScreenSpaceLighting/ScreenSpaceReflections.compute)
+///   반 해상도로 걷고 온 해상도 화소가 둘레 칸의 맞은 자리를 다시 쓰는 것은 EA SEED 2018 "DD18 - SEED - Raytracing in Hybrid Real-Time Rendering" 의 "For every full-res pixel, use 16 half-res ray hits" 와 같은 생각이다.
+///   (https://media.contentapi.ea.com/content/dam/ea/seed/presentations/dd18-seed-raytracing-in-hybrid-real-time-rendering.pdf)
+/// - 둘레 네 칸이 맞은 화소의 면(깊이와 노멀)을 평면으로 보고 이 화소의 광선과 만나는 자리를 셈한 뒤, 그 앞뒤 몇 화소의 깊이로 광선이 정말 면을 넘는지 본다. 넘지 않으면 그 칸의 것은 버린다.
+///   그래서 비친 윤곽이 칸이 아니라 화소마다 갈린다. 네 칸이 서로 먼 자리에 맞았으면 (비친 물체의 윤곽) 저마다 보고 가까운 것을 쓴다.
+/// - 맞은 칸이 하나도 없는데 둘레에 반사하지 않는 칸이 있으면 닿은 물체 바로 옆의 화소다. (그 물체에 맞을 광선의 칸이 물체 위에 놓였다) 그 화소는 제 광선의 처음 몇 화소를 본다.
+const SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER: &str = concat!(screen_reflection_common_chunk!(), screen_reflection_ray_chunk!(), "
+uniform highp usampler2D hitTexture;
+uniform vec2 cellCount;
+out vec4 fragmentColor;
+float readPlaneOffset(Ray ray, ivec2 hitPixel) {
+	vec3 hitPosition = readViewPosition(hitPixel, texelFetch(depthTexture, hitPixel, 0).r);
+	vec3 hitNormal = readViewNormal(texelFetch(lineTexture, hitPixel, 0).rg);
+	vec3 between = hitPosition - ray.position;
+	float facing = dot(hitNormal, ray.direction);
+	float hitDistance = facing < -0.05 ? dot(hitNormal, between) / facing : dot(between, ray.direction);
+	float ratio = clamp(hitDistance / (maximumDistance * ray.range), 0.0, 1.0);
+	return ratio * ray.inverseW.x / mix(ray.inverseW.y, ray.inverseW.x, ratio) * ray.pixelCount;
+}
+bool findHit(Ray ray, float planeOffset, out float hitOffset, out float confidence) {
+	float lastOffset = floor(ray.pixelCount);
+	float lower = clamp(floor(planeOffset) - 1.0, 0.0, lastOffset - 1.0);
+	float upper = min(lower + 3.0, lastOffset);
+	float upperGap = readGap(ray, upper);
+	float reach = 2.0;
+	for (int index = 0; index < 3 && upperGap <= 0.0 && upper < lastOffset; ++index) {
+		lower = upper;
+		upper = min(upper + reach, lastOffset);
+		upperGap = readGap(ray, upper);
+		reach *= 2.0;
 	}
-	vec2 sampleCoordinate = clamp(hitCoordinate, 0.5 / sourceSize, 1.0 - 0.5 / sourceSize);
-	vec3 color = textureLod(sceneTexture, sceneRect.xy + sampleCoordinate * sceneRect.zw, 0.0).rgb;
-	if (blurScale > 0.0) {
-		float footprint = 2.0 * hitDistance * reflector.roughness * reflector.roughness * blurScale / readPixelLength(readRayDepth(ray, hitOffset));
-		float level = log2(max(footprint, 1.0));
-		if (level > 0.0) {
-			color = mix(color, textureLod(blurTexture, sampleCoordinate, max(level - 1.0, 0.0)).rgb, min(level, 1.0));
+	if (upperGap <= 0.0) {
+		return false;
+	}
+	for (int index = 0; index < 3 && lower > 0.0; ++index) {
+		float lowerGap = readGap(ray, lower);
+		if (lowerGap <= 0.0) {
+			break;
+		}
+		upper = lower;
+		upperGap = lowerGap;
+		lower = max(lower - reach, 0.0);
+		reach *= 2.0;
+	}
+	for (int splitIndex = 0; splitIndex < 5 && upper - lower > 1.0; ++splitIndex) {
+		float middle = floor((lower + upper) * 0.5);
+		float middleGap = readGap(ray, middle);
+		if (middleGap > 0.0) {
+			upper = middle;
+			upperGap = middleGap;
+		}
+		else {
+			lower = middle;
 		}
 	}
-	fragmentColor = vec4(color * confidence, confidence);
+	return readHit(ray, lower, upper, upperGap, hitOffset, confidence);
+}
+void main() {
+	fragmentColor = vec4(0.0);
+	ivec2 pixel = ivec2(gl_FragCoord.xy);
+	ivec2 baseCell = ivec2(floor(vec2(pixel) / sourceScale));
+	ivec2 hitPixels[4];
+	int hitCount = 0;
+	bool isBorder = false;
+	for (int index = 0; index < 4; ++index) {
+		uvec2 hit = texelFetch(hitTexture, clamp(baseCell + ivec2(index & 1, index >> 1), ivec2(0), ivec2(cellCount) - 1), 0).rg;
+		if (hit.x > 0u) {
+			hitPixels[hitCount] = ivec2(hit) - 1;
+			hitCount += 1;
+		}
+		else if (hit.y > 0u) {
+			isBorder = true;
+		}
+	}
+	if (hitCount == 0 && !isBorder) {
+		return;
+	}
+	float depth = texelFetch(depthTexture, pixel, 0).r;
+	vec4 line = texelFetch(lineTexture, pixel, 0);
+	Reflector reflector = readReflector(readLineId(line));
+	Ray ray;
+	if (depth >= 1.0 || !isReflecting(reflector) || !createRay(pixel, depth, line, ray)) {
+		return;
+	}
+	float hitOffset = -1.0;
+	float confidence = 0.0;
+	ivec2 foundPixel = ivec2(-1000);
+	if (hitCount == 0 && !findHit(ray, 0.0, hitOffset, confidence)) {
+		return;
+	}
+	for (int index = 0; index < hitCount; ++index) {
+		ivec2 between = abs(hitPixels[index] - foundPixel);
+		if (max(between.x, between.y) <= 8) {
+			continue;
+		}
+		float foundOffset;
+		float foundConfidence;
+		if (findHit(ray, readPlaneOffset(ray, hitPixels[index]), foundOffset, foundConfidence)) {
+			foundPixel = hitPixels[index];
+			if (hitOffset < 0.0 || foundOffset < hitOffset) {
+				hitOffset = foundOffset;
+				confidence = foundConfidence;
+			}
+		}
+	}
+	if (hitOffset >= 0.0) {
+		fragmentColor = readHitColor(ray, reflector.roughness, hitOffset, confidence);
+	}
 }
 ");
 
@@ -256,66 +431,194 @@ void main() {
 /// - 0 은 덮기다. (색 = 비친 색 x 반사율, 알파 = 덮는 몫, 섞기 ONE, ONE_MINUS_SRC_ALPHA)
 /// - 1 과 2 는 바꾸기다. 1 은 알파만 칠해 몸이 적은 남길 몫 a 를 맞은 몫 c 로 (1 - c) + a x c 로 바꾸고(섞기 ONE, ONE_MINUS_SRC_ALPHA), 2 는 씬에 그 알파를 곱하며 비친 색을 더하고 알파를 1 로 돌린다. (섞기 ONE, DST_ALPHA)
 ///   맞지 않은 화소도 그려 알파를 돌린다. 표본마다 섞이니 멀티샘플 가장자리도 맞는다.
-/// - 세기와 프레넬은 화소마다 선의 판에서 다시 읽는다. 줄인 판의 값은 같은 선 번호이고 노멀이 같은 칸 넷만 섞어, 반사가 물체 밖으로 번지지 않는다.
+/// - 세기와 프레넬은 화소마다 선의 판에서 다시 읽는다.
 /// - 깊이는 한 화소 안에서 그 면이 움직이는 만큼 앞으로 당겨 쓰고 깊이 시험(LEQUAL)을 켠다. 선의 판에 없는 것이 앞에 있으면 그 위에 덮이지 않는다.
+/// - 멀티샘플 윤곽: 선의 판은 화소마다 값이 하나라, 가운데를 반사하지 않는 것이 덮은 화소의 나머지 표본(바닥 같은 반사하는 면)에는 반사가 걸리지 않고 원래 하늘 반사가 남는다. (물체가 바닥에 닿는 선에 밝은 한 화소 줄로 보인다)
+///   그런 화소는 0 에서 이웃한 반사하는 화소의 것을 그 면이 덮은 몫만큼 섞는다. 몫은 푼 씬의 이 화소 색(과 알파)이 두 면의 색 사이 어디인지로 잰다. (가운데를 덮은 면이 적어도 사분의 일은 덮은 것으로 본다) 이웃이 여럿이면 두 면의 색이 가장 다른 쪽을 고른다. (윤곽을 가로지르는 쪽이다) 표본을 하나씩 고르는 길은 WebGL2 에 없어 화소의 평균이 맞게 모든 표본에 같이 섞는다.
+///   반대로 가운데가 반사하는 면인 화소의 나머지 표본에 닿은 물체가 있으면(깊이가 이어져 깊이 시험이 가르지 못한다) 바꾸기의 더하는 색을 그 면이 덮은 몫으로 줄인다. (0 ~ 1 로 자르는 판이면 닿은 물체의 표본이 잘리는 만큼 덜 줄인다)
 const SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER: &str = concat!(screen_reflection_common_chunk!(), "
 in vec2 fragmentTextureCoordinate;
 uniform highp sampler2D reflectionTexture;
-uniform vec2 reflectionSize;
+uniform highp sampler2D sceneTexture;
+uniform vec4 sceneRect;
 uniform float quantizeSteps;
 uniform int blendStep;
-void main() {
-	ivec2 pixel = clamp(ivec2(fragmentTextureCoordinate * sourceSize), ivec2(0), ivec2(sourceSize) - 1);
-	float depth = texelFetch(depthTexture, pixel, 0).r;
-	if (depth >= 1.0) {
-		discard;
-	}
-	vec4 line = texelFetch(lineTexture, pixel, 0);
-	int id = readLineId(line);
-	Reflector reflector = readReflector(id);
-	if (max(reflector.coverage, reflector.grazing) <= 0.0 || reflector.isExchanged != (blendStep > 0)) {
-		discard;
-	}
-	vec3 normal = readViewNormal(line.rg);
-	vec2 point = vec2(pixel) / sourceScale;
-	ivec2 baseCell = ivec2(floor(point));
-	vec2 fraction = point - vec2(baseCell);
-	vec4 reflectionSum = vec4(0.0);
-	float weightSum = 0.0;
-	for (int index = 0; index < 4; ++index) {
-		ivec2 corner = ivec2(index & 1, index >> 1);
-		ivec2 cell = clamp(baseCell + corner, ivec2(0), ivec2(reflectionSize) - 1);
-		vec4 cellLine = texelFetch(lineTexture, readSourcePixel(cell), 0);
-		if (readLineId(cellLine) != id) {
-			continue;
-		}
-		float weight = (corner.x == 1 ? fraction.x : 1.0 - fraction.x) * (corner.y == 1 ? fraction.y : 1.0 - fraction.y) + 0.0001;
-		weight *= pow(max(dot(readViewNormal(cellLine.rg), normal), 0.0), 32.0);
-		reflectionSum += texelFetch(reflectionTexture, cell, 0) * weight;
-		weightSum += weight;
-	}
-	if (reflectionSum.a <= 0.0 && blendStep == 0) {
-		discard;
-	}
-	vec3 color = reflectionSum.rgb / max(reflectionSum.a, 0.00001);
-	float confidence = weightSum > 0.0 ? reflectionSum.a / weightSum : 0.0;
+uniform bool isMultisampled;
+uniform bool isAlphaOutput;
+uniform bool isColorClamped;
+out vec4 fragmentColor;
+struct Reflection {
+	vec3 color;
+	float alpha;
+	float nearDepth;
+};
+float readNearDepth(vec3 position, float facing) {
+	float slopeFacing = max(facing, 0.05);
+	float nearDepth = position.z + readPixelLength(position.z) * (1.0 + sqrt(max(1.0 - slopeFacing * slopeFacing, 0.0)) / slopeFacing);
+	float nearW = projectionDepth.z * nearDepth + projectionDepth.w;
+	return nearW > 0.0 ? clamp((projectionDepth.x * nearDepth + projectionDepth.y) / nearW * 0.5 + 0.5, 0.0, 1.0) : 0.0;
+}
+Reflection readReflection(ivec2 pixel, float depth, vec4 line, Reflector reflector) {
+	vec4 traced = texelFetch(reflectionTexture, pixel, 0);
+	vec3 color = traced.rgb / max(traced.a, 0.00001);
+	float confidence = traced.a;
 	if (quantizeSteps > 0.0) {
 		float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
 		color *= floor(luminance * quantizeSteps + 0.5) / quantizeSteps / max(luminance, 0.00001);
 	}
 	vec3 position = readViewPosition(pixel, depth);
-	float facing = clamp(-dot(readViewDirection(position), normal), 0.0, 1.0);
+	float facing = clamp(-dot(readViewDirection(position), readViewNormal(line.rg)), 0.0, 1.0);
 	float fresnel = pow(1.0 - facing, 5.0);
 	vec3 reflectance = mix(reflector.reflectance, vec3(reflector.grazing), fresnel);
-	float coverage = blendStep > 0 ? reflector.coverage : mix(reflector.coverage, max(reflector.grazing, reflector.coverage), fresnel);
-	float slopeFacing = max(facing, 0.05);
-	float nearDepth = position.z + readPixelLength(position.z) * (1.0 + sqrt(max(1.0 - slopeFacing * slopeFacing, 0.0)) / slopeFacing);
-	float nearW = projectionDepth.z * nearDepth + projectionDepth.w;
-	gl_FragDepth = nearW > 0.0 ? clamp((projectionDepth.x * nearDepth + projectionDepth.y) / nearW * 0.5 + 0.5, 0.0, 1.0) : 0.0;
-	float alpha = coverage * confidence;
-	fragmentColor = vec4(color * reflectance * confidence, blendStep == 0 ? alpha : (blendStep == 1 ? 1.0 - alpha : 1.0));
+	float coverage = reflector.isExchanged ? reflector.coverage : mix(reflector.coverage, max(reflector.grazing, reflector.coverage), fresnel);
+	return Reflection(color * reflectance * confidence, coverage * confidence, readNearDepth(position, facing));
+}
+vec4 readScene(ivec2 side) {
+	return textureLod(sceneTexture, sceneRect.xy + clamp(fragmentTextureCoordinate + vec2(side) / sourceSize, 0.5 / sourceSize, 1.0 - 0.5 / sourceSize) * sceneRect.zw, 0.0);
+}
+int readPixelLineId(ivec2 pixel) {
+	return readLineId(texelFetch(lineTexture, clamp(pixel, ivec2(0), ivec2(sourceSize) - 1), 0));
+}
+vec4 readColorWeight(vec4 color, vec4 other) {
+	vec3 largest = max(max(color.rgb, other.rgb), vec3(0.0001));
+	return vec4(vec3(1.0 / max(max(largest.r, largest.g), largest.b)), 2.0);
+}
+float readSurfaceShare(vec4 mixedColor, vec4 surfaceColor, vec4 otherColor) {
+	vec4 weight = readColorWeight(surfaceColor, otherColor);
+	vec4 difference = (surfaceColor - otherColor) * weight;
+	float lengthSquared = dot(difference, difference);
+	return lengthSquared > 0.0001 ? clamp(dot((mixedColor - otherColor) * weight, difference) / lengthSquared, 0.0, 1.0) : 0.0;
+}
+float readContrast(vec4 surfaceColor, vec4 otherColor) {
+	vec4 difference = (surfaceColor - otherColor) * readColorWeight(surfaceColor, otherColor);
+	return dot(difference, difference);
+}
+vec4 readOtherColor(ivec2 pixel, ivec2 side, int id, vec4 surfaceColor) {
+	vec4 otherColor = readScene(side);
+	float largest = -1.0;
+	for (int index = -1; index <= 1; ++index) {
+		ivec2 step = side * 2 + side.yx * index * 2;
+		if (readPixelLineId(pixel + step) == id) {
+			vec4 color = readScene(step);
+			float contrast = readContrast(surfaceColor, color);
+			if (contrast > largest) {
+				largest = contrast;
+				otherColor = color;
+			}
+		}
+	}
+	return otherColor;
+}
+vec4 shareReflection(Reflection reflection, float lostShare, vec4 mixedColor, vec4 surfaceColor, float share) {
+	vec3 lost = surfaceColor.rgb * (reflection.alpha * lostShare * share);
+	vec3 lostRatio = lost / max(mixedColor.rgb, vec3(0.00001));
+	float alpha = clamp(max(max(lostRatio.r, lostRatio.g), lostRatio.b), 0.0, 1.0);
+	return vec4(max(reflection.color * share + mixedColor.rgb * alpha - lost, vec3(0.0)), alpha);
+}
+ivec2 readSide(int index) {
+	return index < 2 ? ivec2(0, index * 2 - 1) : ivec2(index * 2 - 5, 0);
+}
+void drawEdge(ivec2 pixel, float depth, vec4 line, int id) {
+	vec4 mixedColor = readScene(ivec2(0));
+	vec4 surfaceColor = vec4(0.0);
+	vec4 otherColor = vec4(0.0);
+	ivec2 surfacePixel = pixel;
+	float largest = 0.0;
+	for (int index = 0; index < 4; ++index) {
+		ivec2 side = readSide(index);
+		int sideId = readPixelLineId(pixel + side);
+		if (sideId == id || !isReflecting(readReflector(sideId)) || readPixelLineId(pixel - side) != id) {
+			continue;
+		}
+		vec4 sideColor = readScene(readPixelLineId(pixel + side * 2) == sideId ? side * 2 : side);
+		vec4 oppositeColor = readScene(-side);
+		float contrast = readContrast(sideColor, oppositeColor);
+		if (contrast > largest) {
+			largest = contrast;
+			surfaceColor = sideColor;
+			otherColor = oppositeColor;
+			surfacePixel = clamp(pixel + side, ivec2(0), ivec2(sourceSize) - 1);
+		}
+	}
+	if (largest <= 0.0 || texelFetch(reflectionTexture, surfacePixel, 0).a <= 0.0) {
+		discard;
+	}
+	vec4 surfaceLine = texelFetch(lineTexture, surfacePixel, 0);
+	Reflector surfaceReflector = readReflector(readLineId(surfaceLine));
+	Reflection reflection = readReflection(surfacePixel, texelFetch(depthTexture, surfacePixel, 0).r, surfaceLine, surfaceReflector);
+	gl_FragDepth = reflection.nearDepth;
+	if (depth < 1.0) {
+		vec3 position = readViewPosition(pixel, depth);
+		gl_FragDepth = min(reflection.nearDepth, readNearDepth(position, clamp(-dot(readViewDirection(position), readViewNormal(line.rg)), 0.0, 1.0)));
+	}
+	else if (isAlphaOutput) {
+		fragmentColor = vec4(reflection.color, reflection.alpha);
+		return;
+	}
+	float share = min(readSurfaceShare(mixedColor, surfaceColor, otherColor), 0.75);
+	fragmentColor = shareReflection(reflection, surfaceReflector.isExchanged ? 1.0 - surfaceColor.a : 1.0, mixedColor, surfaceColor, share);
+}
+vec4 drawSurface(ivec2 pixel, int id, Reflection reflection) {
+	for (int index = 0; index < 4 && isMultisampled && blendStep != 1 && reflection.alpha > 0.0; ++index) {
+		ivec2 side = readSide(index);
+		ivec2 otherPixel = clamp(pixel + side, ivec2(0), ivec2(sourceSize) - 1);
+		int otherId = readPixelLineId(otherPixel);
+		if (otherId == id || otherId == 0 || texelFetch(depthTexture, otherPixel, 0).r < reflection.nearDepth || readPixelLineId(pixel - side) != id) {
+			continue;
+		}
+		vec4 mixedColor = readScene(ivec2(0));
+		vec4 surfaceColor = readScene(-side);
+		vec4 otherColor = readOtherColor(pixel, side, otherId, surfaceColor);
+		float share = max(readSurfaceShare(mixedColor, surfaceColor, otherColor), 0.25);
+		if (blendStep == 0) {
+			return shareReflection(reflection, 1.0, mixedColor, surfaceColor, share);
+		}
+		vec3 color = reflection.color * share;
+		if (isColorClamped) {
+			color = max(color, reflection.color - (1.0 - otherColor.rgb) * (1.0 - share) / share);
+		}
+		return vec4(color, reflection.alpha);
+	}
+	return vec4(reflection.color, reflection.alpha);
+}
+void main() {
+	ivec2 pixel = clamp(ivec2(fragmentTextureCoordinate * sourceSize), ivec2(0), ivec2(sourceSize) - 1);
+	bool isEdgePossible = false;
+	if (blendStep == 0 && texelFetch(reflectionTexture, pixel, 0).a <= 0.0) {
+		for (int index = 0; index < 4 && isMultisampled; ++index) {
+			isEdgePossible = isEdgePossible || texelFetch(reflectionTexture, clamp(pixel + readSide(index), ivec2(0), ivec2(sourceSize) - 1), 0).a > 0.0;
+		}
+		if (!isEdgePossible) {
+			discard;
+		}
+	}
+	float depth = texelFetch(depthTexture, pixel, 0).r;
+	vec4 line = texelFetch(lineTexture, pixel, 0);
+	int id = readLineId(line);
+	Reflector reflector = readReflector(id);
+	if (!isReflecting(reflector)) {
+		if (!isEdgePossible) {
+			discard;
+		}
+		drawEdge(pixel, depth, line, id);
+		return;
+	}
+	if (isEdgePossible || reflector.isExchanged != (blendStep > 0)) {
+		discard;
+	}
+	Reflection reflection = readReflection(pixel, depth, line, reflector);
+	gl_FragDepth = reflection.nearDepth;
+	vec4 drawn = drawSurface(pixel, id, reflection);
+	fragmentColor = vec4(drawn.rgb, blendStep == 0 ? drawn.a : (blendStep == 1 ? 1.0 - drawn.a : 1.0));
 }
 ");
+
+//==============================================================================
+/// 줄인 판의 광선 걷기 셰이더. (원본 SCREEN_REFLECTION_HIT_FRAGMENT_SHADER, 색 대신 맞은 화소의 자리를 낸다)
+//==============================================================================
+fn read_hit_fragment_shader() -> String {
+	SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER.replacen("#version 300 es\n", "#version 300 es\n#define REFLECTION_HIT_PIXEL\n", 1)
+}
 
 //==============================================================================
 /// 화면 공간 반사 설정. (원본 setScreenReflection, getScreenReflection 의 { isEnabled, resolutionScale, maximumSteps, thickness, maximumDistance, quantizeSteps, edgeFade, maximumRoughness })
@@ -336,7 +639,7 @@ void main() {
 pub struct ScreenReflectionSettings {
 	/// 켰는지. (기본 false)
 	pub is_enabled: bool,
-	/// 광선을 걷는 판의 해상도 배율. (0.25 ~ 1, 선의 판에 대한 몫, 기본 0.5)
+	/// 광선을 걷는 판의 해상도 배율. (0.25 ~ 1, 선의 판에 대한 몫, 기본 0.5, 줄여도 비친 윤곽과 색은 온 해상도의 화소마다 다시 찾는다)
 	pub resolution_scale: f64,
 	/// 광선마다의 걸음 수. (1 ~ 256, 기본 48, 적으면 얇은 것을 건너뛴다)
 	pub maximum_steps: i32,
@@ -439,13 +742,21 @@ struct ReflectionTarget {
 }
 
 //==============================================================================
-/// 화면 공간 반사 효과. (원본 ScreenReflectionEffect, 패스 둘, 선 번호마다의 반사 표, 판, PostProcessStack 이 하나를 쥔다)
+/// 화면 공간 반사 효과. (원본 ScreenReflectionEffect, 패스, 선 번호마다의 반사 표, 판, PostProcessStack 이 하나를 쥔다)
 //==============================================================================
 pub(crate) struct ScreenReflectionEffect {
-	/// 광선 걷기 패스와 섞기 패스. (원본 #passes, 처음 그릴 때 짓는다)
-	passes: Option<(FullscreenPass, FullscreenPass)>,
-	/// 광선 걷기 판. (원본 #target)
+	/// 온 해상도의 광선 걷기 패스. (원본 #passes 의 tracePass, 처음 그릴 때 쓰는 것만 짓는다)
+	trace_pass: Option<FullscreenPass>,
+	/// 줄인 판에서 맞은 화소를 찾는 패스. (원본 #passes 의 hitPass)
+	hit_pass: Option<FullscreenPass>,
+	/// 온 해상도에서 되찾는 패스. (원본 #passes 의 resolvePass)
+	resolve_pass: Option<FullscreenPass>,
+	/// 섞기 패스. (원본 #passes 의 blendPass)
+	blend_pass: Option<FullscreenPass>,
+	/// 비친 색의 판. (원본 #target, 선의 판과 같은 크기)
 	target: Option<ReflectionTarget>,
+	/// 줄인 판이 찾은 맞은 화소의 판. (원본 #hitTarget, RG16UI, 배율이 1 보다 작을 때만 짓는다)
+	hit_target: Option<ReflectionTarget>,
 	/// 흐린 씬 판. (원본 #blurTarget, 거친 것이 있을 때만 짓는다)
 	blur_target: Option<ReflectionTarget>,
 	/// 선 번호마다 여덟 바이트. (원본 #table, 반사율 r, g, b, 거칠기, 덮거나 지울 몫, 비스듬한 끝의 반사율, 바꾸기 길이면 255, 0)
@@ -471,7 +782,7 @@ impl ScreenReflectionEffect {
 	/// 생성. (GL 객체는 처음 그릴 때 짓는다)
 	//==============================================================================
 	pub(crate) fn new() -> ScreenReflectionEffect {
-		ScreenReflectionEffect { passes: None, target: None, blur_target: None, table: vec![0; REFLECTOR_TABLE_ROW_BYTE_COUNT * REFLECTOR_TABLE_HEIGHT], uploaded_table: None, table_texture: None, dirty_rows: None, line_count: 0, rough_line_count: 0, exchanged_line_count: 0, held_values: Vec::new() }
+		ScreenReflectionEffect { trace_pass: None, hit_pass: None, resolve_pass: None, blend_pass: None, target: None, hit_target: None, blur_target: None, table: vec![0; REFLECTOR_TABLE_ROW_BYTE_COUNT * REFLECTOR_TABLE_HEIGHT], uploaded_table: None, table_texture: None, dirty_rows: None, line_count: 0, rough_line_count: 0, exchanged_line_count: 0, held_values: Vec::new() }
 	}
 
 	//==============================================================================
@@ -578,49 +889,71 @@ impl ScreenReflectionEffect {
 	}
 
 	//==============================================================================
-	/// 패스 둘을 지었는지. (원본 isBuilt, 미리 짓기가 본다)
+	/// 쓸 패스를 다 지었는지. (원본 isBuilt, 미리 짓기가 본다)
+	///
+	/// # 인자
+	/// - `is_reduced`: 광선을 줄인 판에서 걷는지. (배율이 1 보다 작음)
 	//==============================================================================
-	pub(crate) fn is_built(&self) -> bool {
-		self.passes.is_some()
+	pub(crate) fn is_built(&self, is_reduced: bool) -> bool {
+		self.blend_pass.is_some() && if is_reduced { self.hit_pass.is_some() && self.resolve_pass.is_some() } else { self.trace_pass.is_some() }
 	}
 
 	//==============================================================================
-	/// 패스 둘이 있게 하기. (원본 readPasses, 처음 부를 때 짓는다) 짓지 못하면 알리고 false.
+	/// 쓸 패스가 있게 하기. (원본 readPasses, 처음 부를 때 짓는다, 줄인 판에서 걸으면 맞은 화소를 찾는 것과 되찾기, 아니면 색까지 내는 광선 걷기 하나, 섞기는 늘) 짓지 못하면 알리고 false.
+	///
+	/// # 인자
+	/// - `gl`: 후처리와 같은 컨텍스트.
+	/// - `is_reduced`: 광선을 줄인 판에서 걷는지.
 	//==============================================================================
-	pub(crate) fn ensure_passes(&mut self, gl: &GlContext) -> bool {
-		if self.passes.is_some() {
-			return true;
-		}
-		let trace_pass = match FullscreenPass::new(gl, SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER) {
-			Ok(trace_pass) => {
-				trace_pass
+	pub(crate) fn ensure_passes(&mut self, gl: &GlContext, is_reduced: bool) -> bool {
+		let build = |slot: &mut Option<FullscreenPass>, name: &str, fragment_shader: &str| {
+			if slot.is_none() {
+				match FullscreenPass::new(gl, fragment_shader) {
+					Ok(pass) => {
+						*slot = Some(pass);
+					}
+					Err(error) => {
+						eprintln!("[PostProcessStack] 화면 공간 반사의 {} 셰이더를 짓지 못했다. {}", name, error);
+					}
+				}
 			}
-			Err(error) => {
-				eprintln!("[PostProcessStack] 화면 공간 반사의 광선 걷기 셰이더를 짓지 못했다. {}", error);
-				return false;
-			}
+			slot.is_some()
 		};
-		match FullscreenPass::new(gl, SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER) {
-			Ok(blend_pass) => {
-				self.passes = Some((trace_pass, blend_pass));
-				true
-			}
-			Err(error) => {
-				eprintln!("[PostProcessStack] 화면 공간 반사의 섞기 셰이더를 짓지 못했다. {}", error);
-				trace_pass.destroy(gl);
-				false
-			}
+		let is_ray_built = if is_reduced {
+			build(&mut self.hit_pass, "맞은 화소 찾기", &read_hit_fragment_shader()) && build(&mut self.resolve_pass, "되찾기", SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER)
 		}
+		else {
+			build(&mut self.trace_pass, "광선 걷기", SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER)
+		};
+		is_ray_built && build(&mut self.blend_pass, "섞기", SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER)
 	}
 
 	//==============================================================================
-	/// 판 하나 짓기. (원본 createTarget, 색 텍스처와 프레임버퍼, 묶음은 부르는 쪽이 되돌린다, 짓지 못했으면 None)
+	/// 판 하나 짓기. (원본 createTarget, 텍스처와 프레임버퍼, 묶음은 부르는 쪽이 되돌린다, 짓지 못했으면 None)
+	///
+	/// # 인자
+	/// - `gl`: 후처리와 같은 컨텍스트.
+	/// - `width`, `height`: 크기.
+	/// - `use_float_color`: RGBA16F 인지. (아니면 RGBA8)
+	/// - `level_count`: 밉 단 수. (1 이면 가장 가까운 텍셀로만 읽는다)
+	/// - `is_hit_pixel`: 맞은 화소의 자리를 담는 RG16UI 판인지. (use_float_color 는 보지 않는다)
 	//==============================================================================
-	fn create_target(gl: &GlContext, width: i32, height: i32, use_float_color: bool, level_count: i32) -> Option<ReflectionTarget> {
+	fn create_target(gl: &GlContext, width: i32, height: i32, use_float_color: bool, level_count: i32, is_hit_pixel: bool) -> Option<ReflectionTarget> {
 		unsafe {
 			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, if use_float_color { glow::RGBA16F } else { glow::RGBA8 } as i32, width, height, 0, glow::RGBA, if use_float_color { glow::HALF_FLOAT } else { glow::UNSIGNED_BYTE }, glow::PixelUnpackData::Slice(None));
+			let (internal_format, format, component_type) = match (is_hit_pixel, use_float_color) {
+				(true, _) => {
+					(glow::RG16UI, glow::RG_INTEGER, glow::UNSIGNED_SHORT)
+				}
+				(false, true) => {
+					(glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)
+				}
+				(false, false) => {
+					(glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE)
+				}
+			};
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, format, component_type, glow::PixelUnpackData::Slice(None));
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level_count - 1);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, if level_count > 1 { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST } as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, if level_count > 1 { glow::LINEAR } else { glow::NEAREST } as i32);
@@ -656,12 +989,12 @@ impl ScreenReflectionEffect {
 	//==============================================================================
 	/// 있던 판을 그대로 쓰거나 다시 짓기. (원본 isTargetReusable 과 createTarget, 크기와 색 꼴이 같으면 그대로)
 	//==============================================================================
-	fn update_target(gl: &GlContext, slot: &mut Option<ReflectionTarget>, width: i32, height: i32, use_float_color: bool, level_count: i32) {
+	fn update_target(gl: &GlContext, slot: &mut Option<ReflectionTarget>, width: i32, height: i32, use_float_color: bool, level_count: i32, is_hit_pixel: bool) {
 		if slot.as_ref().is_some_and(|target| target.width == width && target.height == height && target.use_float_color == use_float_color) {
 			return;
 		}
 		ScreenReflectionEffect::delete_target(gl, slot.take());
-		*slot = ScreenReflectionEffect::create_target(gl, width, height, use_float_color, level_count);
+		*slot = ScreenReflectionEffect::create_target(gl, width, height, use_float_color, level_count, is_hit_pixel);
 	}
 
 	//==============================================================================
@@ -718,14 +1051,19 @@ impl ScreenReflectionEffect {
 
 	//==============================================================================
 	/// 그리기. (원본 draw, 씬 판을 풀고, 거친 것이 있으면 흐린 씬 판을 짓고, 광선을 걷고, 지금 묶인 씬 판에 섞는다)
-	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 4 의 2D 텍스처 묶음은 푼다.
+	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 5 의 2D 텍스처 묶음은 푼다.
 	///
 	/// # 돌려줌
 	/// 그렸으면 true.
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn draw(&mut self, gl: &GlContext, line_target: &LineTarget, view_matrix: &Matrix4, projection_matrix: &Matrix4, scene_render_target: &RenderTarget, settings: &ScreenReflectionSettings, is_alpha_output_enabled: bool) -> bool {
-		if !self.ensure_passes(gl) {
+		let width = line_target.width;
+		let height = line_target.height;
+		let cell_width = ((width as f64 * settings.resolution_scale).ceil() as i32).max(1);
+		let cell_height = ((height as f64 * settings.resolution_scale).ceil() as i32).max(1);
+		let is_reduced = cell_width != width || cell_height != height;
+		if !self.ensure_passes(gl, is_reduced) {
 			return false;
 		}
 		let use_float_color = scene_render_target.get_use_float_color();
@@ -753,25 +1091,28 @@ impl ScreenReflectionEffect {
 			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 
-			// 1. 판. (선의 판 x 해상도 배율, 짓지 못하면 그리지 않는다)
-			let width = line_target.width;
-			let height = line_target.height;
-			let cell_width = ((width as f64 * settings.resolution_scale).ceil() as i32).max(1);
-			let cell_height = ((height as f64 * settings.resolution_scale).ceil() as i32).max(1);
-			ScreenReflectionEffect::update_target(gl, &mut self.target, cell_width, cell_height, use_float_color, 1);
+			// 1. 판. (비친 색은 선의 판 크기, 맞은 화소는 선의 판 x 해상도 배율, 짓지 못하면 그리지 않는다)
+			ScreenReflectionEffect::update_target(gl, &mut self.target, width, height, use_float_color, 1, false);
+			if is_reduced {
+				ScreenReflectionEffect::update_target(gl, &mut self.hit_target, cell_width, cell_height, false, 1, true);
+			}
 			// 2. 지금까지 그린 씬. (멀티샘플이면 푼다, 이어 그리니 멀티샘플 판을 버리지 않는다)
-			if self.target.is_some() {
+			let is_target_ready = self.target.is_some() && (!is_reduced || self.hit_target.is_some());
+			if is_target_ready {
 				scene_render_target.resolve_with_attachment_kept(gl, true);
 			}
-			let blur_texture = if self.target.is_some() && self.rough_line_count > 0 { self.draw_blur(gl, scene_render_target, viewport, use_float_color) } else { None };
-			let table_texture = if self.target.is_some() { self.upload_table(gl) } else { None };
-			let is_drawn = match (self.target.as_ref(), self.passes.as_ref(), table_texture) {
-				(Some(target), Some((trace_pass, blend_pass)), Some(table_texture)) => {
-					// 3. 광선 걷기.
+			let is_multisampled = scene_render_target.get_sample_count() > 1;
+			let blur_texture = if is_target_ready && self.rough_line_count > 0 { self.draw_blur(gl, scene_render_target, viewport, use_float_color) } else { None };
+			let table_texture = if is_target_ready { self.upload_table(gl) } else { None };
+			let is_drawn = match (self.target.as_ref().filter(|_| is_target_ready), self.blend_pass.as_ref(), table_texture) {
+				(Some(target), Some(blend_pass), Some(table_texture)) => {
+					// 3. 광선 걷기. (줄인 판이면 맞은 화소만 찾고, 온 해상도의 되찾기가 색을 읽는다)
 					let view_elements = view_matrix.get_elements();
 					let projection_elements = projection_matrix.get_elements();
 					let inverse_projection_matrix = Matrix4::create_inverse(projection_matrix);
 					let scene_texture = scene_render_target.get_color_texture(0);
+					let scene_width = scene_render_target.get_width() as f64;
+					let scene_height = scene_render_target.get_height() as f64;
 					let bind_common = |pass: &FullscreenPass, texture_list: &[(&str, Option<GlTexture>)]| {
 						pass.use_program(gl);
 						for (unit, (name, texture)) in [("lineTexture", Some(line_target.line_texture)), ("depthTexture", Some(line_target.depth_texture)), ("reflectorTexture", Some(table_texture))].iter().chain(texture_list.iter()).enumerate() {
@@ -785,37 +1126,57 @@ impl ScreenReflectionEffect {
 						gl.uniform_2_f64(pass.get_uniform_location(gl, "sourceSize").as_ref(), width as f64, height as f64);
 						gl.uniform_2_f64(pass.get_uniform_location(gl, "sourceScale").as_ref(), width as f64 / cell_width as f64, height as f64 / cell_height as f64);
 						gl.uniform_1_f64(pass.get_uniform_location(gl, "pixelScale").as_ref(), 2.0 / ((projection_elements[0] as f64).abs().max(0.000001) * width as f64));
+						gl.uniform_4_f64(pass.get_uniform_location(gl, "sceneRect").as_ref(), viewport[0] as f64 / scene_width, viewport[1] as f64 / scene_height, viewport[2] as f64 / scene_width, viewport[3] as f64 / scene_height);
 					};
+					let bind_ray = |pass: &FullscreenPass, hit_texture: Option<GlTexture>| {
+						let texture_list = [("sceneTexture", scene_texture), ("blurTexture", blur_texture.or(scene_texture)), ("hitTexture", hit_texture)];
+						bind_common(pass, if hit_texture.is_some() { &texture_list } else { &texture_list[..2] });
+						gl.uniform_matrix_4_f32_slice(pass.get_uniform_location(gl, "projectionMatrix").as_ref(), false, projection_elements);
+						gl.uniform_1_i32(pass.get_uniform_location(gl, "maximumSteps").as_ref(), settings.maximum_steps);
+						gl.uniform_1_f64(pass.get_uniform_location(gl, "thickness").as_ref(), settings.thickness.min(1000000.0));
+						gl.uniform_1_f64(pass.get_uniform_location(gl, "maximumDistance").as_ref(), settings.maximum_distance.min(1000000.0));
+						gl.uniform_1_f64(pass.get_uniform_location(gl, "edgeScale").as_ref(), if settings.edge_fade > 0.0 { 1.0 / settings.edge_fade } else { 0.0 });
+						gl.uniform_1_f64(pass.get_uniform_location(gl, "blurScale").as_ref(), if blur_texture.is_some() { viewport[2] as f64 / width as f64 } else { 0.0 });
+					};
+					let hit_target = self.hit_target.as_ref().filter(|_| is_reduced);
+					if let (Some(hit_target), Some(hit_pass)) = (hit_target, self.hit_pass.as_ref()) {
+						crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(hit_target.framebuffer));
+						gl.clear_buffer_u32_slice(glow::COLOR, 0, &ZERO_CLEAR_INTEGER_VALUE);
+						crate::core::glstatecache::viewport(gl, 0, 0, cell_width, cell_height);
+						bind_ray(hit_pass, None);
+						hit_pass.draw(gl);
+					}
 					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.framebuffer));
 					gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
-					crate::core::glstatecache::viewport(gl, 0, 0, cell_width, cell_height);
-					bind_common(trace_pass, &[("sceneTexture", scene_texture), ("blurTexture", blur_texture.or(scene_texture))]);
-					let scene_width = scene_render_target.get_width() as f64;
-					let scene_height = scene_render_target.get_height() as f64;
-					gl.uniform_4_f64(trace_pass.get_uniform_location(gl, "sceneRect").as_ref(), viewport[0] as f64 / scene_width, viewport[1] as f64 / scene_height, viewport[2] as f64 / scene_width, viewport[3] as f64 / scene_height);
-					gl.uniform_matrix_4_f32_slice(trace_pass.get_uniform_location(gl, "projectionMatrix").as_ref(), false, projection_elements);
-					gl.uniform_1_i32(trace_pass.get_uniform_location(gl, "maximumSteps").as_ref(), settings.maximum_steps);
-					gl.uniform_1_f64(trace_pass.get_uniform_location(gl, "thickness").as_ref(), settings.thickness.min(1000000.0));
-					gl.uniform_1_f64(trace_pass.get_uniform_location(gl, "maximumDistance").as_ref(), settings.maximum_distance.min(1000000.0));
-					gl.uniform_1_f64(trace_pass.get_uniform_location(gl, "edgeScale").as_ref(), if settings.edge_fade > 0.0 { 1.0 / settings.edge_fade } else { 0.0 });
-					gl.uniform_1_f64(trace_pass.get_uniform_location(gl, "blurScale").as_ref(), if blur_texture.is_some() { viewport[2] as f64 / width as f64 } else { 0.0 });
-					trace_pass.draw(gl);
+					crate::core::glstatecache::viewport(gl, 0, 0, width, height);
+					if let (Some(hit_target), Some(resolve_pass)) = (hit_target, self.resolve_pass.as_ref()) {
+						bind_ray(resolve_pass, Some(hit_target.texture));
+						gl.uniform_2_f64(resolve_pass.get_uniform_location(gl, "cellCount").as_ref(), cell_width as f64, cell_height as f64);
+						resolve_pass.draw(gl);
+					}
+					else if let Some(trace_pass) = self.trace_pass.as_ref() {
+						bind_ray(trace_pass, None);
+						trace_pass.draw(gl);
+					}
 
-					// 4. 씬 판에 섞기. (덮는 번호가 있으면 덮기, 바꾸는 번호가 있으면 바꾸기 두 걸음)
+					// 4. 씬 판에 섞기. (덮는 번호나 멀티샘플 윤곽이 있으면 덮기, 바꾸는 번호가 있으면 바꾸기 두 걸음)
 					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 					crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE4);
+					crate::core::glstatecache::active_texture(gl, glow::TEXTURE5);
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-					bind_common(blend_pass, &[("reflectionTexture", Some(target.texture))]);
-					gl.uniform_2_f64(blend_pass.get_uniform_location(gl, "reflectionSize").as_ref(), cell_width as f64, cell_height as f64);
+					// 씬은 멀티샘플 윤곽에서만 읽는다. (멀티샘플이 아니면 그 텍스처가 지금 그리는 판이라 묶지 않는다)
+					bind_common(blend_pass, &[("reflectionTexture", Some(target.texture)), ("sceneTexture", if is_multisampled { scene_texture } else { Some(line_target.line_texture) })]);
 					gl.uniform_1_f64(blend_pass.get_uniform_location(gl, "quantizeSteps").as_ref(), settings.quantize_steps as f64);
+					gl.uniform_1_i32(blend_pass.get_uniform_location(gl, "isMultisampled").as_ref(), is_multisampled as i32);
+					gl.uniform_1_i32(blend_pass.get_uniform_location(gl, "isAlphaOutput").as_ref(), is_alpha_output_enabled as i32);
+					gl.uniform_1_i32(blend_pass.get_uniform_location(gl, "isColorClamped").as_ref(), !use_float_color as i32);
 					set_capability(glow::SCISSOR_TEST, capability_list[3].1);
 					crate::core::glstatecache::enable(gl, glow::DEPTH_TEST);
 					crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
 					crate::core::glstatecache::depth_mask(gl, false);
 					crate::core::glstatecache::enable(gl, glow::BLEND);
 					let blend_step_location = blend_pass.get_uniform_location(gl, "blendStep");
-					if self.line_count > self.exchanged_line_count {
+					if self.line_count > self.exchanged_line_count || is_multisampled {
 						// 알파를 나르면 덮은 몫을 곱한다. (빈 곳과 멀티샘플 가장자리의 빈 표본에는 더하지 않는다) 알파는 그대로다.
 						gl.uniform_1_i32(blend_step_location.as_ref(), 0);
 						crate::core::glstatecache::blend_func_separate(gl, if is_alpha_output_enabled { glow::DST_ALPHA } else { glow::ONE }, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
@@ -837,7 +1198,7 @@ impl ScreenReflectionEffect {
 			};
 
 			// 5. 되돌리기.
-			for unit in (0..5u32).rev() {
+			for unit in (0..6u32).rev() {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			}
@@ -863,7 +1224,7 @@ impl ScreenReflectionEffect {
 		let width = (viewport[2] / 2).max(1);
 		let height = (viewport[3] / 2).max(1);
 		let level_count = (width.max(height).ilog2() as i32 + 1).clamp(2, BLUR_MAXIMUM_LEVEL_COUNT);
-		ScreenReflectionEffect::update_target(gl, &mut self.blur_target, width, height, use_float_color, level_count);
+		ScreenReflectionEffect::update_target(gl, &mut self.blur_target, width, height, use_float_color, level_count, false);
 		let blur_target = self.blur_target.as_ref()?;
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_resolve_framebuffer());
@@ -879,11 +1240,11 @@ impl ScreenReflectionEffect {
 	/// 지우기. (원본 destroy)
 	//==============================================================================
 	pub(crate) fn destroy(&mut self, gl: &GlContext) {
-		if let Some((trace_pass, blend_pass)) = self.passes.take() {
-			trace_pass.destroy(gl);
-			blend_pass.destroy(gl);
+		for pass in [self.trace_pass.take(), self.hit_pass.take(), self.resolve_pass.take(), self.blend_pass.take()].into_iter().flatten() {
+			pass.destroy(gl);
 		}
 		ScreenReflectionEffect::delete_target(gl, self.target.take());
+		ScreenReflectionEffect::delete_target(gl, self.hit_target.take());
 		ScreenReflectionEffect::delete_target(gl, self.blur_target.take());
 		if let Some(table_texture) = self.table_texture.take() {
 			unsafe {
@@ -916,8 +1277,12 @@ mod tests {
 			source[text_start..text_end].replace("${REFLECTOR_TABLE_LINE_WIDTH}", "128")
 		};
 		let common_chunk = read_template("SCREEN_REFLECTION_COMMON_CHUNK", "`");
+		let ray_chunk = common_chunk.clone() + &read_template("SCREEN_REFLECTION_RAY_CHUNK", "`");
 		assert_eq!(screen_reflection_common_chunk!(), common_chunk, "공용 머리가 원본과 다름");
-		assert_eq!(SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER, common_chunk.clone() + &read_template("SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER", "CHUNK + `"), "광선 걷기 셰이더가 원본과 다름");
+		assert_eq!(SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER, ray_chunk.clone() + &read_template("SCREEN_REFLECTION_TRACE_BODY_CHUNK", "`"), "광선 걷기 셰이더가 원본과 다름");
+		assert_eq!(SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER, ray_chunk + &read_template("SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER", "CHUNK + `"), "되찾기 셰이더가 원본과 다름");
+		assert!(source.contains("const SCREEN_REFLECTION_HIT_FRAGMENT_SHADER = SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER.replace(\"#version 300 es\\n\", \"#version 300 es\\n#define REFLECTION_HIT_PIXEL\\n\");"), "줄인 판의 셰이더를 짓는 법이 원본과 다름");
+		assert!(read_hit_fragment_shader().starts_with("#version 300 es\n#define REFLECTION_HIT_PIXEL\nprecision"));
 		assert_eq!(SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER, common_chunk + &read_template("SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER", "CHUNK + `"), "섞기 셰이더가 원본과 다름");
 	}
 

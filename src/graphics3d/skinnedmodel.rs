@@ -3568,7 +3568,12 @@ impl SkinnedModel {
 	/// 		let vertex_array = skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_ref())?;
 	/// 		unsafe {
 	/// 			gl.bind_vertex_array(Some(vertex_array));
-	/// 			gl.draw_elements(glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
+	/// 			if drawable.is_indexed {
+	/// 				gl.draw_elements(glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
+	/// 			}
+	/// 			else {
+	/// 				gl.draw_arrays(glow::TRIANGLES, 0, drawable.vertex_count as i32);
+	/// 			}
 	/// 		}
 	/// 	}
 	/// 	unsafe {

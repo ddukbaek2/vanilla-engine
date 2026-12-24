@@ -24,6 +24,7 @@ use crate::base::rect::Rect;
 use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::graphics3d::camera3d::Camera3D;
+use crate::graphics3d::hairshadow::HairShadowTarget;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::GlFramebuffer;
 use std::cell::Cell;
@@ -477,6 +478,8 @@ pub fn read_camera_roll(view_rotation: &[f32; 9], is_mirrored: bool) -> f64 {
 pub struct Renderer3D {
 	/// 이번 패스의 보기와 투영. (화면 사각형을 걸면 그 사각형으로 옮긴 것)
 	pub(crate) view_projection_matrix: Matrix4,
+	/// apply_clip_shift 가 옮기기 전의 보기와 투영. (원본 #unshiftedViewProjectionElements, release_clip_shift 가 되돌린다)
+	unshifted_view_projection_matrix: Matrix4,
 	/// 절두체의 면 여섯.
 	pub(crate) frustum_planes: [[f64; 4]; 6],
 	/// 눈의 자리. ([x, y, z, 1] 원근, [0, 0, 0, 0] 직교)
@@ -552,6 +555,7 @@ impl Renderer3D {
 	pub fn new() -> Renderer3D {
 		Renderer3D {
 			view_projection_matrix: Matrix4::default(),
+			unshifted_view_projection_matrix: Matrix4::default(),
 			frustum_planes: [[0.0, 0.0, 0.0, 1.0]; 6],
 			camera_position: [0.0; 4],
 			camera_forward: [0.0, 0.0, -1.0],
@@ -1137,6 +1141,55 @@ impl Renderer3D {
 		self.frustum_planes = extract_frustum_planes(&self.view_projection_matrix);
 		self.frame_serial += 1;
 		shadow_atlas.begin_tile(gl, tile_index);
+	}
+
+	//==============================================================================
+	/// 화면 보기의 깊이 패스 시작. (원본 beginViewDepthPass, 그리기 줄이 앞머리 그림자의 깊이 판을 그릴 때, draw_mesh 가 그림자 판처럼 깊이만 그린다, 끝은 end_shadow_pass)
+	/// - 보기와 렌더 원점은 이어질 begin_frame 과 같은 것을 준다. 거울에 비친 보기면 감기를 뒤집는 것도 같다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `depth_target`: 깊이를 그릴 판. (크기를 맞춘 것)
+	/// - `view_projection_matrix`: 투영 x 보기.
+	/// - `render_origin`: 카메라 상대 렌더링의 렌더 원점. (아니면 None)
+	//==============================================================================
+	pub(crate) fn begin_view_depth_pass(&mut self, gl: &crate::GlContext, depth_target: &HairShadowTarget, view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		self.forget_all_uniform_values();
+		self.save_state(gl);
+		self.apply_render_origin(render_origin);
+		self.view_projection_matrix = *view_projection_matrix;
+		self.frustum_planes = extract_frustum_planes(view_projection_matrix);
+		self.is_shadow_pass = true;
+		self.is_frame_mirrored = read_frame_camera(view_projection_matrix).is_mirrored;
+		self.frame_serial += 1;
+		depth_target.begin_render(gl);
+		Renderer3D::apply_shadow_pass_state(gl);
+	}
+
+	//==============================================================================
+	/// 프레임 안에서 그리는 자리를 화면에서 옮기기. (원본 applyClipShift, 다음 그리기부터 release_clip_shift 까지, 깊이는 그대로)
+	///
+	/// # 인자
+	/// - `shift`: [오른쪽, 위쪽] 으로 옮길 몫. (뷰포트 너비와 높이가 2)
+	//==============================================================================
+	pub(crate) fn apply_clip_shift(&mut self, shift: [f64; 2]) {
+		self.unshifted_view_projection_matrix = self.view_projection_matrix;
+		let mut elements = self.view_projection_matrix.read_elements();
+		for column in elements.chunks_exact_mut(4) {
+			let clip_w = column[3];
+			column[0] += clip_w * shift[0];
+			column[1] += clip_w * shift[1];
+		}
+		self.view_projection_matrix = Matrix4 { elements: elements.map(|value| value as f32) };
+		self.mark_frame_changed();
+	}
+
+	//==============================================================================
+	/// 옮긴 자리 돌리기. (원본 releaseClipShift)
+	//==============================================================================
+	pub(crate) fn release_clip_shift(&mut self) {
+		self.view_projection_matrix = self.unshifted_view_projection_matrix;
+		self.mark_frame_changed();
 	}
 
 	//==============================================================================

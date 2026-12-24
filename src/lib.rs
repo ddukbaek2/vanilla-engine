@@ -177,6 +177,7 @@ pub use crate::graphics3d::proceduralsky::{ProceduralSky, ProceduralSkySun};
 pub use crate::graphics3d::sphericalharmonics::{SphericalHarmonics, SPHERICAL_HARMONICS_COEFFICIENT_COUNT};
 pub use crate::graphics3d::lightbakescene::{LightBakeLightOptions, LightBakeMaterial, LightBakeModel, LightBakeObjectOptions, LightBakeProbeOptions, LightBakeScene, LightBakeSettings};
 pub use crate::graphics3d::lightenvironment::{LightBakeMode, LightEnvironment, LightFog, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+pub use crate::graphics3d::hairshadow::HairShadowSettings;
 pub use crate::graphics3d::lightmap::{Lightmap, LightmapBake};
 pub use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmGroup, ShaderProgramPrewarmSource, SHADER_PREWARM_FINISH_PER_STEP, SHADER_PREWARM_TIME_BUDGET};
 pub use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};

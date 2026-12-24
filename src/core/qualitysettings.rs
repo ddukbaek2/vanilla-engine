@@ -672,14 +672,14 @@ impl ShadowFilter {
 }
 
 //==============================================================================
-/// 앞머리 그림자 길. (QualityItem::FrontHairShadowPath 의 값, 원본 FrontHairShadowPath)
+/// 앞머리 그림자 길. (QualityItem::FrontHairShadowPath 의 값, 원본 FrontHairShadowPath, DrawQueue3D::set_hair_shadow 의 path 로 바로 정할 수도 있다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FrontHairShadowPath {
-	/// 가짜 그림자 메시.
+	/// 가짜 그림자 메시. (머리카락 모형을 화면에서 밀어 얼굴에 그린다, 가장자리가 또렷하고 깊이 판이 없다)
 	#[default]
 	Mesh,
-	/// 화면 공간.
+	/// 화면 공간. (머리카락의 깊이 판을 얼굴이 읽는다, 가장자리가 부드럽다)
 	ScreenSpace,
 }
 
