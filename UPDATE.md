@@ -97,6 +97,7 @@
 - 0.4.3 에서 담아 두기만 하던 재질의 set_depth_write(false)와 set_render_queue 를 스킨 모형 렌더러(SkinnedModelRenderer, HumanSkinRenderer)가 따른다. 스킨 모형의 재질에 이 값을 적어 둔 게임은 값을 확인한다. 적지 않았으면 전과 같다. (원본과 같음)
 - ToonProgramKind 와 ShaderPass 에 갈래 FakeShadow 가 늘었다. 모든 갈래를 적은 match 는 그 갈래를 더한다. (on_before_draw 는 가짜 그림자를 그릴 때만 이 종류로 불린다)
 - RenderTargetOptions 와 PostProcessStackOptions 에 칸 use_stencil(false)이 늘었다. 칸을 모두 적어 짓던 코드는 ..RenderTargetOptions::default(), ..PostProcessStackOptions::default() 를 붙인다.
+- QualityValues 에 칸 environment_reflection, environment_reflection_resolution, reflection_probe_blending, reflection_probe_box_projection, lightmap_hdr, lightmap_directional, lightmap_bicubic, depth_rim 이 늘었고, QualityItem 과 QualityValue 에 그 갈래가 늘었다. 칸을 모두 적어 짓던 코드는 ..QualityValues::default() 를 붙이고, 모든 갈래를 적은 match 는 나머지 갈래(_)를 더한다.
 
 # 0.4.3 (2026-12-23)
 
