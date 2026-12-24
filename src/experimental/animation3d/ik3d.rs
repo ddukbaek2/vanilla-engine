@@ -460,7 +460,7 @@ impl LookAtIk3D {
 			}
 
 			// 한도와 무게만큼만 간 방향.
-			let angle = trigonometry::acos(js_min(js_max(dot(original_forward, target_direction), -1.0), 1.0));
+			let angle = js_min(js_max(dot(original_forward, target_direction), -1.0), 1.0).acos();
 			let angle_ratio = if angle > self.maximum_angle {
 				self.maximum_angle / angle
 			}
@@ -490,8 +490,8 @@ impl LookAtIk3D {
 fn calculate_look_rotation(from: [f64; 3], to: [f64; 3], ratio: f64) -> [f64; 4] {
 	let from_horizontal = (from[0] * from[0] + from[2] * from[2]).sqrt();
 	let to_horizontal = (to[0] * to[0] + to[2] * to[2]).sqrt();
-	let mut from_yaw = trigonometry::atan2(from[0], from[2]);
-	let mut to_yaw = trigonometry::atan2(to[0], to[2]);
+	let mut from_yaw = from[0].atan2(from[2]);
+	let mut to_yaw = to[0].atan2(to[2]);
 
 	// 똑바로 위나 아래를 보면 좌우가 없으니 다른 쪽의 것을 쓴다.
 	if from_horizontal < PARALLEL_TOLERANCE {
@@ -509,15 +509,15 @@ fn calculate_look_rotation(from: [f64; 3], to: [f64; 3], ratio: f64) -> [f64; 4]
 	}
 
 	// 좌우를 되돌리고, 위아래로 돌리고, 새 좌우로 돌린다.
-	let half_pitch = (trigonometry::atan2(from[1], from_horizontal) - trigonometry::atan2(to[1], to_horizontal)) * ratio * 0.5;
+	let half_pitch = (from[1].atan2(from_horizontal) - to[1].atan2(to_horizontal)) * ratio * 0.5;
 	let half_from_yaw = -from_yaw * 0.5;
 	let half_to_yaw = (from_yaw + turn_yaw * ratio) * 0.5;
-	let yaw_sine = trigonometry::sin(half_from_yaw);
-	let yaw_cosine = trigonometry::cos(half_from_yaw);
-	let pitch_sine = trigonometry::sin(half_pitch);
-	let pitch_cosine = trigonometry::cos(half_pitch);
+	let yaw_sine = half_from_yaw.sin();
+	let yaw_cosine = half_from_yaw.cos();
+	let pitch_sine = half_pitch.sin();
+	let pitch_cosine = half_pitch.cos();
 	let pitch_rotation = [pitch_sine * yaw_cosine, pitch_cosine * yaw_sine, pitch_sine * yaw_sine, pitch_cosine * yaw_cosine];
-	multiply_quaternion([0.0, trigonometry::sin(half_to_yaw), 0.0, trigonometry::cos(half_to_yaw)], pitch_rotation)
+	multiply_quaternion([0.0, half_to_yaw.sin(), 0.0, half_to_yaw.cos()], pitch_rotation)
 }
 
 //==============================================================================

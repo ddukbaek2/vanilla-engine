@@ -2,7 +2,7 @@
 //! 3D 뼈대 애니메이션 초안 시험. (cargo test animation3d)
 //! - 원본 tests/experimental/animation3d.test.mjs 와 같은 장면, 같은 기준을 본다.
 //! - comparison_matches_vanilla_js: 원본 vanilla.js 의 tools/animation3dcompare.mjs 와 같은 장면을 돌려, 원본이 쓴 덤프(comparison.txt)와 견준다.
-//!   회전 섞기(slerp_quaternion)가 든 줄은 수마다 1e-6 안(원본 도구의 --check 와 같다), 들지 않는 줄은 비트까지다.
+//!   회전 섞기(slerp_quaternion)와 보기 IK 가 든 줄은 수마다 1e-6 안(원본 도구의 --check 와 같다), 들지 않는 줄은 비트까지다.
 //!   (덤프를 다시 쓰려면 원본 저장소에서 node tools/animation3dcompare.mjs --write <이 폴더>/comparison.txt)
 //==============================================================================
 use super::*;

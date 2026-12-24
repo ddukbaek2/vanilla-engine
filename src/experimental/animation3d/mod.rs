@@ -4,7 +4,7 @@
 //! - 뼈대(Skeleton3D)와 자세(Pose3D, PoseMask3D), 클립(AnimationClip3D), 블렌드 트리(BlendTree3D), 층과 상태 기계와 뿌리 옮김(Animator3D),
 //!   IK(TwoBoneIk3D, LookAtIk3D, ChainIk3D), 스프링 본(SpringBoneSystem3D).
 //! - 한 프레임의 차례: animator.update → 게임이 뿌리 옮김을 물체에 더함 → IK 의 solve → spring_bone_system.update → pose.apply_to(skinned_model) → 그리기.
-//! - 셈은 두 엔진 모두 f64 이고 차례가 같다. 클립을 풀 때 관절마다 부르는 회전 섞기는 운영체제의 삼각 함수를 쓰고(원본과 마지막 비트가 다를 수 있다), IK 와 뿌리 옮김은 base::trigonometry 다.
+//! - 셈은 두 엔진 모두 f64 이고 차례가 같다. 클립을 풀 때 관절마다 부르는 회전 섞기와 보기 IK 는 운영체제의 삼각 함수를 쓰고(원본과 마지막 비트가 다를 수 있다), 사슬 IK 의 각 한도와 뿌리 옮김은 base::trigonometry 다.
 //!   (시험 comparison_matches_vanilla_js 가 원본이 쓴 덤프와 견준다)
 //!
 //! # 예제
