@@ -379,7 +379,7 @@ pub(crate) const DEFAULT_SHADOW_FILTER_SETTINGS: [f64; 4] = [SHADOW_FILTER_MODE_
 
 //==============================================================================
 /// 날 깊이 읽기 샘플러 객체 짓기. (비교를 끄고 가장 가까운 텍셀, PCSS 가 비교 깊이 텍스처를 sampler2D 로 읽을 때 그 유닛에 묶는다, 원본 createShadowDepthSampler)
-/// - 깊이 형식(DEPTH_COMPONENT24)은 비교를 끄면 선형 거르기를 받지 않아 NEAREST 다. (OpenGL ES 3.0 3.8.13, 거르기를 받지 않는 형식에 LINEAR 면 불완전 텍스처)
+/// - 깊이 형식(DEPTH_COMPONENT24, DEPTH_COMPONENT16)은 비교를 끄면 선형 거르기를 받지 않아 NEAREST 다. (OpenGL ES 3.0 3.8.13, 거르기를 받지 않는 형식에 LINEAR 면 불완전 텍스처)
 /// - 샘플러 객체는 텍스처의 비교 설정을 덮어쓴다. 쓴 뒤 bind_sampler(유닛, None) 로 풀어 다른 프로그램의 비교 읽기를 지킨다.
 //==============================================================================
 pub(crate) fn create_shadow_depth_sampler(gl: &crate::GlContext) -> Result<glow::Sampler, String> {
@@ -576,16 +576,26 @@ impl ShadowCache {
 }
 
 //==============================================================================
-/// 깊이 판 짓기. (하드웨어 비교 샘플링 sampler2DShadow 의 DEPTH_COMPONENT24 텍스처와 컬러 없는 프레임버퍼, 앞의 텍스처와 프레임버퍼 묶음은 돌린다)
-/// - 깊이 텍스처를 묶은 채로 두면, 그 유닛을 읽는 프로그램이 이 프레임버퍼에 그릴 때 되먹임 고리로 INVALID_OPERATION 이 난다.
+/// 빛에서 본 깊이 판 짓기. (비교 거르기가 되는 깊이 비트 수로, 원본 createDepthTarget 의 depthBits 기본값)
+/// - 깊이는 24 비트다. 24 비트를 비교 거르기(2x2 PCF)로 거르지 못하는 기기(애플 모바일 GPU 의 웹)에서는 16 비트로 짓는다. 거르지 않으면 그림자 가장자리가 텍셀 계단으로 각진다. (read_filterable_depth_bits)
+///   해 그림자는 직교 깊이라 40 m 범위의 한 칸이 0.6 mm 이고, 점광과 스포트라이트는 치우침 0.0005 가 한 칸의 33 배라 16 비트로 넉넉하다.
 //==============================================================================
 pub(crate) fn create_depth_target(gl: &crate::GlContext, width: i32, height: i32) -> Result<(GlFramebuffer, GlTexture), String> {
+	create_depth_target_with_bits(gl, width, height, crate::core::browsergraphiclimit::read_filterable_depth_bits(gl))
+}
+
+//==============================================================================
+/// 깊이 비트 수를 골라 깊이 판 짓기. (하드웨어 비교 샘플링 sampler2DShadow 의 깊이 텍스처와 컬러 없는 프레임버퍼, 앞의 텍스처와 프레임버퍼 묶음은 돌린다)
+/// - 깊이 텍스처를 묶은 채로 두면, 그 유닛을 읽는 프로그램이 이 프레임버퍼에 그릴 때 되먹임 고리로 INVALID_OPERATION 이 난다.
+//==============================================================================
+pub(crate) fn create_depth_target_with_bits(gl: &crate::GlContext, width: i32, height: i32, depth_bits: i32) -> Result<(GlFramebuffer, GlTexture), String> {
+	let depth_format = if depth_bits == 16 { glow::DEPTH_COMPONENT16 } else { glow::DEPTH_COMPONENT24 };
 	unsafe {
 		let previous_texture = crate::graphics3d::read_texture_binding(gl);
 		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 		let depth_texture = crate::core::glstatecache::create_texture(gl)?;
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(depth_texture));
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, width, height, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, depth_format as i32, width, height, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
@@ -921,7 +931,7 @@ fn read_enclosing_sphere(bounds_list: &[CharacterShadowBounds]) -> CharacterShad
 
 //==============================================================================
 /// 섀도우 맵.
-/// - 깊이 텍스처는 정사각형 DEPTH_COMPONENT24 이고 비교 모드(LEQUAL)라 셰이더에서 sampler2DShadow 로 읽는다.
+/// - 깊이 텍스처는 정사각형 DEPTH_COMPONENT24(24 비트를 비교 거르기로 거르지 못하는 기기의 웹은 DEPTH_COMPONENT16)이고 비교 모드(LEQUAL)라 셰이더에서 sampler2DShadow 로 읽는다.
 /// - 캐릭터 그림자 칸(set_character_shadow_enabled, 처음 꺼짐): 캐릭터만 담는 촘촘한 칸을 장면 칸 오른쪽에 붙인다. 장면 전체를 덮는 칸은 텍셀 하나가 커서 캐릭터의 그림자가 계단지는데, 캐릭터 둘레만 덮는 칸은 같은 해상도로 훨씬 촘촘하다.
 ///   언리얼 프리미티브의 cast_inset_shadow (<https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/PrimitiveComponent>, 물체마다의 그림자로 해상도를 올린다) 와 같은 자리의 기능이다. 깊이 텍스처 하나에 같이 두어 받는 셰이더의 샘플러가 늘지 않는다.
 ///   칸마다 빛 행렬(update_light_matrix, update_character_light_matrix 나 fit_character_light_matrix)과 드리우개, 구운 판이 따로라 한 칸이 바뀌어도 다른 칸은 다시 그리지 않는다. (갱신 방식은 같이 쓴다)
@@ -1693,7 +1703,7 @@ impl ShadowMap {
 	/// 깊이 텍스처 반환.
 	///
 	/// # 돌려줌
-	/// 비교 샘플링(sampler2DShadow)용 깊이 텍스처. (DEPTH_COMPONENT24)
+	/// 비교 샘플링(sampler2DShadow)용 깊이 텍스처. (DEPTH_COMPONENT24, 24 비트를 비교 거르기로 거르지 못하는 기기의 웹은 DEPTH_COMPONENT16)
 	//==============================================================================
 	pub fn get_depth_texture(&self) -> GlTexture {
 		self.target.get().depth_texture

@@ -5,7 +5,7 @@
 //==============================================================================
 use crate::core::graphic::GlTexture;
 use crate::core::qualitysettings::FrontHairShadowPath;
-use crate::graphics3d::shadowmap::create_depth_target;
+use crate::graphics3d::shadowmap::create_depth_target_with_bits;
 use crate::graphics3d::GlFramebuffer;
 
 /// 앞머리 그림자 색의 기본값. (sRGB, 가짜 그림자의 fake_shadow_color 와 같다)
@@ -123,7 +123,7 @@ impl HairShadowTarget {
 			return Ok(());
 		}
 		self.destroy(gl);
-		self.depth_target = Some(create_depth_target(gl, width, height)?);
+		self.depth_target = Some(create_depth_target_with_bits(gl, width, height, 24)?);
 		self.width = width;
 		self.height = height;
 		Ok(())

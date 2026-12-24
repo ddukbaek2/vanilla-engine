@@ -2028,9 +2028,9 @@ impl Renderer3D {
 				texture_future.result = Some(Err(String::from("ToonRenderer: 엔진 Graphic 의 GL 컨텍스트가 아니라 비동기로 지을 수 없다")));
 				return texture_future;
 			}
-			match start_browser_bitmap_decode(&bytes) {
-				Ok(bitmap_future) => {
-					texture_future.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+			match start_browser_decode(&bytes) {
+				Ok(decode) => {
+					texture_future.decode = Some(decode);
 				}
 				Err(error_message) => {
 					texture_future.result = Some(Err(error_message));
@@ -4157,6 +4157,9 @@ enum ToonTextureSource {
 	Pixels(Vec<u8>),
 	#[cfg(target_arch = "wasm32")]
 	Bitmap(web_sys::ImageBitmap),
+	/// 사파리에서 알파가 있는 그림. (ImageBitmap 은 알파가 작은 텍셀의 색이 뭉개진다, 그림 요소는 띠마다 통째로 다시 풀리므로 나눠 올리지 않는다)
+	#[cfg(target_arch = "wasm32")]
+	Element(web_sys::HtmlImageElement),
 }
 
 //==============================================================================
@@ -4193,6 +4196,9 @@ enum ToonTextureDecode {
 	Fetch(ToonTextureFetchFuture),
 	#[cfg(target_arch = "wasm32")]
 	Browser(std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>),
+	/// 그림 요소로 풀기. (요소, 그 주소, decode 의 프로미스)
+	#[cfg(target_arch = "wasm32")]
+	Element(web_sys::HtmlImageElement, String, std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>),
 }
 
 //==============================================================================
@@ -4291,15 +4297,37 @@ impl ToonTextureFuture {
 					}
 				}
 				// 받은 바이트는 바이트 길과 같이 브라우저에 풀기를 맡긴다.
-				match fetch_result.and_then(|(bytes, _)| start_browser_bitmap_decode(&bytes)) {
-					Ok(bitmap_future) => {
-						self.decode = Some(ToonTextureDecode::Browser(bitmap_future));
+				match fetch_result.and_then(|(bytes, _)| start_browser_decode(&bytes)) {
+					Ok(decode) => {
+						self.decode = Some(decode);
 						self.poll_decode(context)
 					}
 					Err(error_message) => {
 						std::task::Poll::Ready(Err(error_message))
 					}
 				}
+			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureDecode::Element(image_element, address, decode_future) => {
+				let decode_result = match std::future::Future::poll(decode_future.as_mut(), context) {
+					std::task::Poll::Pending => {
+						return std::task::Poll::Pending;
+					}
+					std::task::Poll::Ready(decode_result) => {
+						decode_result
+					}
+				};
+				let _ = web_sys::Url::revoke_object_url(address);
+				let image_element = image_element.clone();
+				self.decode = None;
+				std::task::Poll::Ready(match decode_result {
+					Ok(_) => {
+						Ok(ToonTextureUpload { width: image_element.natural_width(), height: image_element.natural_height(), source: ToonTextureSource::Element(image_element), texture: None, next_row: 0 })
+					}
+					Err(_) => {
+						Err(String::from("ToonTextureFuture: 그림을 풀지 못했다"))
+					}
+				})
 			}
 			#[cfg(target_arch = "wasm32")]
 			ToonTextureDecode::Browser(bitmap_future) => {
@@ -4353,6 +4381,10 @@ unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpl
 			ToonTextureSource::Compressed(_) => {
 				return Err(String::from("ToonTextureFuture: 압축 텍스처는 띠로 나눠 올리지 않는다"));
 			}
+			#[cfg(target_arch = "wasm32")]
+			ToonTextureSource::Element(_) => {
+				return Err(String::from("ToonTextureFuture: 그림 요소는 띠로 나눠 올리지 않는다"));
+			}
 			#[cfg(not(target_arch = "wasm32"))]
 			ToonTextureSource::Pixels(pixels) => {
 				let row_bytes = upload.width as usize * 4;
@@ -4404,6 +4436,22 @@ fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, optio
 				Ok(texture)
 			}
 		}
+		#[cfg(target_arch = "wasm32")]
+		ToonTextureSource::Element(image_element) => {
+			unsafe {
+				let texture = crate::core::glstatecache::create_texture(gl)?;
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				// 박힌 색 프로필은 바꾸지 않는다. (ImageBitmap 의 colorSpaceConversion none 과 같게, 알파 곱하기와 뒤집기는 엔진이 켜지 않는 처음 값이 거짓이다)
+				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, 0);
+				gl.tex_image_2d_with_html_image(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, image_element);
+				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, BROWSER_DEFAULT_WEBGL);
+				apply_texture_parameters(gl, options);
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+				Ok(texture)
+			}
+		}
 	}
 }
 
@@ -4420,7 +4468,7 @@ fn create_streamed_texture(gl: &crate::GlContext, texture_streaming: &TextureStr
 			texture_streaming.create_texture(gl, upload.width, upload.height, pixels, options, color_space)
 		}
 		#[cfg(target_arch = "wasm32")]
-		ToonTextureSource::Bitmap(_) => {
+		ToonTextureSource::Bitmap(_) | ToonTextureSource::Element(_) => {
 			let plain_options = ToonTextureOptions { is_mipmapped: false, is_color_data: false, is_streamed: false, ..options };
 			let texture = upload_texture_whole(gl, upload, plain_options, ColorSpace::Gamma)?;
 			let pixels = crate::core::imagetexturecache::read_texture_pixels(gl, texture, upload.width, upload.height);
@@ -4433,8 +4481,31 @@ fn create_streamed_texture(gl: &crate::GlContext, texture_streaming: &TextureStr
 	}
 }
 
+/// WebGL 의 올리기 설정. (박힌 색 프로필 바꾸기와 그 처음 값, glow 에 없는 상수)
+#[cfg(target_arch = "wasm32")]
+const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
+#[cfg(target_arch = "wasm32")]
+const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
+
 //==============================================================================
-/// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap(Blob, premultiplyAlpha none, colorSpaceConversion none), 방향은 기본값 from-image)
+/// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap, 곧은 알파 색이 뭉개지는 사파리에서 알파가 있는 그림만 그림 요소, 원본 decodeStraightImage)
+//==============================================================================
+#[cfg(target_arch = "wasm32")]
+fn start_browser_decode(bytes: &[u8]) -> Result<ToonTextureDecode, String> {
+	if !crate::core::browsergraphiclimit::is_straight_bitmap_unreliable(bytes) {
+		return start_browser_bitmap_decode(bytes).map(ToonTextureDecode::Browser);
+	}
+	let byte_array = js_sys::Uint8Array::from(bytes);
+	let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&byte_array)).map_err(|_| String::from("ToonRenderer: Blob 을 짓지 못했다"))?;
+	let address = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| String::from("ToonRenderer: 그림 주소를 짓지 못했다"))?;
+	let image_element = web_sys::HtmlImageElement::new().map_err(|_| String::from("ToonRenderer: 그림 요소를 짓지 못했다"))?;
+	image_element.set_src(&address);
+	let decode_future = Box::pin(wasm_bindgen_futures::JsFuture::from(image_element.decode()));
+	Ok(ToonTextureDecode::Element(image_element, address, decode_future))
+}
+
+//==============================================================================
+/// createImageBitmap 부르기. (Blob, premultiplyAlpha none, colorSpaceConversion none, 방향은 기본값 from-image)
 //==============================================================================
 #[cfg(target_arch = "wasm32")]
 fn start_browser_bitmap_decode(bytes: &[u8]) -> Result<std::pin::Pin<Box<wasm_bindgen_futures::JsFuture>>, String> {
@@ -4494,7 +4565,11 @@ impl std::future::Future for ToonTextureFuture {
 				}
 			}
 		}
-		let is_split = !this.options.is_streamed && !matches!(upload.source, ToonTextureSource::Compressed(_)) && this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
+		#[cfg(target_arch = "wasm32")]
+		let is_whole_only = matches!(upload.source, ToonTextureSource::Compressed(_) | ToonTextureSource::Element(_));
+		#[cfg(not(target_arch = "wasm32"))]
+		let is_whole_only = matches!(upload.source, ToonTextureSource::Compressed(_));
+		let is_split = !this.options.is_streamed && !is_whole_only && this.upload_bytes_per_frame > 0 && this.upload_bytes_per_frame != usize::MAX && byte_count > this.upload_bytes_per_frame;
 		if !is_split {
 			let result = upload_texture_whole(gl, upload, this.options, this.color_space);
 			if let Ok(texture) = result {
