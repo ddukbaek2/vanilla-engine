@@ -318,10 +318,13 @@ fn main() {
 	let instance_list = [ToonInstance { model_matrix: place(-0.75, 0.5, 0.5, 0.5, 1.0), ..ToonInstance::default() }, ToonInstance { model_matrix: place(0.75, 0.5, 0.5, 0.5, 1.0), ..ToonInstance::default() }];
 	let instanced = measure(&stage.draw_scene(renderer, &hair_matrix, &mut |renderer| renderer.draw_mesh_instanced(gl, plate, &instance_list, shadow_options)), &plain);
 	check(instanced.count.abs_diff(1920) <= 200 && (instanced.left - 80).abs() <= 1 && (instanced.right - 239).abs() <= 1, &format!("인스턴스 둘의 그림자 {:?}", instanced));
-	// 셰이더를 든 재질. (정점 조각과 cull_mode 만 본다, 디졸브와 알파 시험은 몸처럼 걸리지 않는다)
+	// 셰이더를 든 재질. (정점 조각과 cull_mode 와 디졸브만 본다, 알파 시험은 걸리지 않는다)
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("swayLit"), vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.y -= 0.25; }"), ..LitMaterialOptions::default() });
-	let lit_options = ToonDrawOptions { mesh_material: Some(&lit_material), alpha_cutoff: 0.5, base_color_texture: Some(cut_texture), ..dissolve(0.8) };
-	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, lit_options), &lifted_pixels).count == 0, "셰이더를 든 재질은 정점 조각만 걸림");
+	let lit_options = ToonDrawOptions { mesh_material: Some(&lit_material), alpha_cutoff: 0.5, base_color_texture: Some(cut_texture), ..read_shadow_options() };
+	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, lit_options), &lifted_pixels).count == 0, "셰이더를 든 재질은 정점 조각이 걸리고 알파 시험은 걸리지 않음");
+	let plain_lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("plainLit"), ..LitMaterialOptions::default() });
+	let toon_dissolve_pixels = stage.draw_shadow_of(renderer, plate, &hair_matrix, dissolve(0.15));
+	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, ToonDrawOptions { mesh_material: Some(&plain_lit_material), ..dissolve(0.15) }), &toon_dissolve_pixels).count == 0, "셰이더를 든 재질의 디졸브는 툰과 같은 자리가 녹음");
 	lit_material.get_material_base().set_cull_mode(CullMode::Front);
 	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, lit_options), &plain).count == 0, "셰이더를 든 재질의 앞면 버리기가 걸림");
 	check(measure(&stage.draw_shadow_of(renderer, plate, &hair_matrix, ToonDrawOptions { is_mirrored: Some(true), ..lit_options }), &lifted_pixels).count == 0, "앞면 버리기와 감기 뒤집기가 같이 걸림");

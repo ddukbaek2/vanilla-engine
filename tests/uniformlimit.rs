@@ -491,7 +491,7 @@ fn main() {
 			let scene_keyword_list: Vec<&str> = shader.get_scene_keyword_list().iter().map(|keyword| keyword.as_str()).filter(|keyword| *keyword != disabled_keyword).collect();
 			let scene_keyword_mask = Some(shader.read_scene_keyword_mask(&scene_keyword_list).expect("장면 키워드"));
 			let base_request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), scene_keyword_mask, ..ShaderProgramRequest::default() };
-			let material_keyword_mask = Some(shader.read_material_keyword_mask(&shader.get_material_keyword_list().iter().map(|keyword| keyword.as_str()).collect::<Vec<&str>>()).expect("재질 키워드")); // 낱말에 적어야 켜지는 것까지 모두. (꼭짓점 색, 알파 무시, 선형으로 옮길 텍스처)
+			let material_keyword_mask = Some(shader.read_material_keyword_mask(&shader.get_material_keyword_list().iter().map(|keyword| keyword.as_str()).collect::<Vec<&str>>()).expect("재질 키워드")); // 낱말에 적어야 켜지는 것까지 모두. (꼭짓점 색, 알파 무시, 선형으로 옮길 텍스처, 디졸브)
 			for (request_name, request) in [
 				("기본", base_request),
 				("모프", ShaderProgramRequest { is_morphed: true, ..base_request }),
@@ -618,7 +618,7 @@ fn main() {
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
 	check(&mut check_count, mesh_program_count == 36, format!("셰이더를 든 재질의 메시 꼴 프로그램 36 개 ({})", mesh_program_count));
-	check(&mut check_count, worst_mesh_samplers == 15, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 15 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
+	check(&mut check_count, worst_mesh_samplers == 16, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 16 개 (텍스처 8, 디졸브 마스크, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	check(&mut check_count, region_skinned_program_count == 6, format!("캐릭터 칸과 그림자 꿰뚫음을 받는 스킨 모형과 사람 피부 변형 6 개 ({})", region_skinned_program_count));
 	let mut worst_vertex_samplers = 0;

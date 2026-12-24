@@ -3,6 +3,7 @@
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 320 x 240 판에 그린다. 모형은 tests/assets/skinnedqueue.glb(원본 tests/graphics3d/buildskinnedqueueglb.mjs 가 지은 것)이고 자세는 평행 이동과 돌림 둘이다.
 //! - 갈래마다 두 번 그린다. 한 번은 스킨 모형을 줄에 담아서, 한 번은 같은 자세를 CPU 에서 구운 보통 모형(create_mesh)을 같은 재질과 같은 꼴로 담아서. 두 화면이 같아야 한다. (채널 차이 1 까지)
 //!   그래서 보통 모형이 받는 것을 스킨 모형도 받는다. 갈래를 끈 화면과 다른 화소 수로 그 갈래가 정말 걸렸는지도 본다.
+//! - 기능끼리 같이: 거울 바닥 위에서 화면 공간 반사, 깊이 림, 모서리 어둠, 화면 공간 바깥선, 캐릭터 그림자, 디졸브를 함께 켜도 저마다 걸리고, 모두 녹으면 몸, 비친 모습, 선, 어둠, 그림자가 하나도 남지 않는다.
 //! - 색 공간: 파일의 sRGB 188 회색이 바탕빛 1 에서 감마와 선형 색 공간 모두 188 로 나온다.
 //! - 선 번호, 프로브 자리, 바로 그리기, 그림자 패스, 거르기, 인스턴스 막기, 옛 렌더러의 화면, 지우기는 원본과 같다.
 //! - VANILLA_BENCH_SKINNED_MODEL=<모형 수> 를 주면 시험 대신 그 수의 마네킹을 옛 길과 새 길로 그리는 CPU 시간을 찍는다. (원본 tests/graphics3d/skinnedmodelqueuebench.mjs, --release 로 잰다)
@@ -13,7 +14,7 @@ use std::cell::RefCell;
 use vanilla::core::graphic::GlFramebuffer;
 use vanilla::{
 	create_box_geometry, Camera3D, CharacterShadowBounds, ColorSpace, CompareFunction, CullMode, DepthRimSettings, DrawQueue3D, DrawableKey3D, DrawableOptions3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, GlContext, HdrImage, IndirectMode, LightProbeGroup, LightProbeGroupOptions, Lightmap,
-	LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, PostProcessStack, PostProcessStackOptions, Quaternion, ReflectionProbeGroup, ReflectionProbeOptions, ScreenOutline, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, SkinnedModelRenderer, SphericalHarmonics, StencilOperation, StencilState, ToonBlendMode,
+	LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, PostProcessStack, PostProcessStackOptions, Quaternion, ReflectionProbeGroup, ReflectionProbeOptions, QualityItem, ScreenOutline, ScreenReflectionSettings, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, SkinnedModelRenderer, SphericalHarmonics, StencilOperation, StencilState, ToonBlendMode,
 	ToonDissolveMode, ToonDrawOptions, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonMeshArrays, ToonPartOptions, ToonPointLight, ToonRenderer, ToonRendererOptions, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3,
 };
 
@@ -128,6 +129,8 @@ struct Scene<'s> {
 	camera: Option<&'s Camera3D>,
 	model: Option<&'s SkinnedModel>,
 	baked_mesh_list: Option<&'s [ToonMesh]>,
+	/// 모형을 담지 않을지.
+	is_model_hidden: bool,
 }
 
 /// 그리는 자리.
@@ -176,10 +179,10 @@ impl Target<'_> {
 		let mut post_process = scene.post_process.map(|post_process| post_process.borrow_mut());
 		let mut queue = DrawQueue3D::new();
 		queue.add_mesh(&stage.floor_mesh, &Matrix4::create_identity(), ToonDrawOptions { line_id: Some(1), ..scene.floor_options });
-		if is_skinned {
+		if is_skinned && !scene.is_model_hidden {
 			queue.add_skinned_model(model, &self.model_matrix, scene.options, &scene.drawable_options_list);
 		}
-		else {
+		else if !scene.is_model_hidden {
 			let (center, _) = model.get_bounding_sphere();
 			let anchor = self.model_matrix.transform_point(center[0], center[1], center[2]);
 			for (drawable_index, drawable) in model.get_drawable_list().iter().enumerate() {
@@ -423,8 +426,7 @@ fn main() {
 	let dissolve = |options| ToonDrawOptions { dissolve_mode: ToonDissolveMode::Uv, dissolve_amount: 0.5, dissolve_origin: [0.0; 3], dissolve_direction: [1.0, 0.0, 0.0], ..options };
 	let toon_pixels = target.draw_scene(&mut stage, &model, &with_options(toon_options), true);
 	add_case(&mut stage, "디졸브 (툰)", &with_options(dissolve(toon_options)), &toon_pixels);
-	let lit_dissolve_pixels = target.draw_scene(&mut stage, &model, &with_options(dissolve(plain)), true);
-	check(&mut check_count, lit_dissolve_pixels == plain_pixels, "메시 꼴 재질은 디졸브를 읽지 않음");
+	add_case(&mut stage, "디졸브", &with_options(dissolve(plain)), &plain_pixels);
 	add_case(&mut stage, "가짜 그림자", &with_options(ToonDrawOptions { is_fake_shadow: true, fake_shadow_offset: 0.25, fake_shadow_color: [0.5, 0.25, 0.25], ..toon_options }), &empty_pixels);
 	let write_stencil = StencilState { reference: 5, pass_operation: StencilOperation::Replace, ..StencilState::default() };
 	let stencil_scene = Scene { floor_options: ToonDrawOptions { render_queue: 2100, stencil_state: Some(StencilState { reference: 5, compare: CompareFunction::Equal, ..StencilState::default() }), ..plain }, options: ToonDrawOptions { render_queue: 1900, stencil_state: Some(write_stencil), ..plain }, ..Scene::default() };
@@ -483,6 +485,55 @@ fn main() {
 	post_process.borrow_mut().set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
 	post_process.borrow_mut().set_depth_rim(&DepthRimSettings { is_enabled: true, width: 4.0, ..DepthRimSettings::default() });
 	add_case(&mut stage, "깊이 림", &post_scene, &hdr_pixels);
+
+	// 기능끼리 같이. (거울 바닥에 비치는 스킨 모형에 화면 공간 반사, 깊이 림, 모서리 어둠, 화면 공간 바깥선, 캐릭터 그림자, 디졸브를 함께, 재질은 드로어블마다 파일의 Lit, Unlit, 툰)
+	{
+		let mirror_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("mirror"), base_color_factor: [0.05, 0.05, 0.1], roughness_factor: 0.0, ..LitMaterialOptions::default() });
+		let green_outline = RefCell::new(ScreenOutline::new(gl).expect("바깥선"));
+		green_outline.borrow_mut().set_color([0.0, 1.0, 0.0, 1.0]);
+		post_process.borrow_mut().set_quality_following(QualityItem::ScreenSpaceReflection, false); // 엔진의 처음 품질 단계가 화면 공간 반사를 끈다.
+		let enable_effects = |stage: &mut Stage, disabled_name: &str| {
+			let mut post_process = post_process.borrow_mut();
+			post_process.set_ambient_occlusion(disabled_name != "모서리 어둠", 1.0, 0.5, 0.5, 0.0);
+			post_process.set_depth_rim(&DepthRimSettings { is_enabled: disabled_name != "깊이 림", width: 4.0, ..DepthRimSettings::default() });
+			post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: disabled_name != "화면 공간 반사", resolution_scale: 1.0, maximum_steps: 64, ..ScreenReflectionSettings::default() });
+			stage.renderer.set_shadow(if disabled_name != "캐릭터 그림자" { Some(&character_map) } else { None }, 1.0);
+		};
+		let create_scene = |dissolve_amount: f64, disabled_name: &str| {
+			let options = ToonDrawOptions { casts_shadow: false, casts_character_shadow: true, receives_character_shadow: true, dissolve_mode: ToonDissolveMode::Uv, dissolve_amount: if disabled_name == "디졸브" { 0.0 } else { dissolve_amount }, dissolve_noise_strength: 0.5, dissolve_noise_scale: 6.0, dissolve_color: [1.0, 0.25, 0.0], ..plain };
+			Scene {
+				post_process: Some(&post_process),
+				shadow_map: Some(&character_map),
+				screen_outline: if disabled_name != "화면 공간 바깥선" { Some(&green_outline) } else { None },
+				floor_options: ToonDrawOptions { mesh_material: Some(&mirror_material), screen_reflection: Some(1.0), receives_character_shadow: true, ..plain },
+				options,
+				drawable_options_list: vec![DrawableOptions3D { drawable: "Badge".into(), options: ToonDrawOptions { material: Some(&toon_material), has_outline: false, ..options } }, DrawableOptions3D { drawable: "BackPlate".into(), options: ToonDrawOptions { mesh_material: Some(&unlit_material), ..options } }],
+				..Scene::default()
+			}
+		};
+		enable_effects(&mut stage, "");
+		add_case(&mut stage, "기능끼리 같이", &create_scene(0.0, ""), &hdr_pixels);
+		let combined_pixels = add_case(&mut stage, "기능끼리 같이, 디졸브 0.5", &create_scene(0.5, ""), &hdr_pixels);
+		let mut draw_combined = |dissolve_amount: f64, disabled_name: &str| {
+			enable_effects(&mut stage, disabled_name);
+			target.draw_scene(&mut stage, &model, &create_scene(dissolve_amount, disabled_name), true)
+		};
+		// 기능마다 끈 화면과 다른 화소. (함께 켜도 저마다 걸린다)
+		let effect_list = ["화면 공간 반사", "깊이 림", "모서리 어둠", "화면 공간 바깥선", "디졸브", "캐릭터 그림자"].map(|name| (name, count_different(&combined_pixels, &draw_combined(0.5, name), 2)));
+		// 거울에 비친 화소. (화면 공간 반사를 끈 화면과 다른 화소, 녹은 만큼 준다) 모두 녹으면 모형을 담지 않은 화면과 같다. (몸, 비친 모습, 선, 어둠, 림, 그림자가 남지 않는다)
+		let mirrored_list = [0.0, 0.5, 1.0].map(|amount| count_different(&draw_combined(amount, ""), &draw_combined(amount, "화면 공간 반사"), 2));
+		let gone_pixels = draw_combined(1.0, "");
+		let gone_count = count_different(&gone_pixels, &target.draw_scene(&mut stage, &model, &Scene { is_model_hidden: true, ..create_scene(0.0, "") }, true), 0);
+		println!("기능끼리 같이: 끈 화면과 다른 화소 {}, 거울에 비친 화소 (디졸브 0, 0.5, 1) {}/{}/{}, 모두 녹은 화면과 모형 없는 화면의 다른 화소 {}", effect_list.map(|(name, count)| format!("{} {}", name, count)).join(", "), mirrored_list[0], mirrored_list[1], mirrored_list[2], gone_count);
+		for (name, count) in effect_list {
+			check(&mut check_count, count > 50, &format!("기능끼리 같이: {} 이 걸림 ({})", name, count));
+		}
+		check(&mut check_count, mirrored_list[0] > 1000 && mirrored_list[1] > 100 && mirrored_list[1] < mirrored_list[0] && mirrored_list[2] == 0, &format!("스킨 모형이 거울 바닥에 비치고 녹은 만큼 줄어듦: {:?}", mirrored_list));
+		check(&mut check_count, gone_count == 0, &format!("모두 녹으면 몸, 비친 모습, 선의 판, 그림자가 남지 않음: {}", gone_count));
+		post_process.borrow_mut().set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
+		post_process.borrow_mut().set_screen_reflection(&ScreenReflectionSettings::default());
+		stage.renderer.set_shadow(None, 0.0);
+	}
 	post_process.borrow_mut().set_depth_rim(&DepthRimSettings::default());
 	stage.renderer.set_hdr_output(false);
 

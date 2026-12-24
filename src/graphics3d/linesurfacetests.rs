@@ -11,7 +11,7 @@ use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
 use crate::graphics3d::jointblock::JOINT_UPLOAD_COUNT;
 use crate::graphics3d::toon::toonrenderer::{FORCE_DEFERRED_PREWARM, UPLOAD_COUNTS};
-use crate::{CullMode, DrawQueue3D, LitMaterial, LitMaterialOptions, MeshBuilder, MeshMaterial, MorphTarget, ScreenOutline, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDrawOptions, ToonMesh, ToonProgramPrewarmOptions, ToonRenderer, ToonTextureOptions, Vector3};
+use crate::{CullMode, DrawQueue3D, LitMaterial, LitMaterialOptions, MeshBuilder, MeshMaterial, MorphTarget, ScreenOutline, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDissolveMode, ToonDrawOptions, ToonMesh, ToonProgramPrewarmOptions, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
 use glow::HasContext;
 
 const SIZE: i32 = 128;
@@ -160,6 +160,52 @@ fn prewarm_builds_surface_line_programs() {
 		queue.draw_with_matrices(gl, &mut renderer, &view_matrix, &projection_matrix);
 		let built_count = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
 		assert_eq!(built_count == 0, is_prewarmed, "첫 프레임의 짓기 {} (미리 짓기 {}, 맡기는 길 {})", built_count, is_prewarmed, is_forced_deferred);
+	}
+	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 메시 꼴 재질의 디졸브를 미리 지으면 켠 프레임이 프로그램을 짓지 않는다. (dissolve_mode 를 진행 0 으로 준 것과 옵션 dissolve, 원본 tests/graphics3d/meshdissolvechrome.test.mjs 의 5)
+//==============================================================================
+#[test]
+fn prewarm_builds_mesh_dissolve_programs() {
+	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl = GlContext::from_context(&glow_context);
+	bind_target(gl);
+	let (view_matrix, projection_matrix) = read_camera();
+	let shadow_map = ShadowMap::new(gl, 64).expect("그림자 판");
+	let lit_material = create_lit(CullMode::Back, None, 0.0);
+	let unlit_material = UnlitMaterial::new(UnlitMaterialOptions::default());
+	let dissolve = |amount: f64| ToonDrawOptions { dissolve_mode: ToonDissolveMode::Uv, dissolve_amount: amount, dissolve_direction: [1.0, 0.0, 0.0], ..ToonDrawOptions::default() };
+	for (is_mode_given, is_dissolve_asked, is_forced_deferred, is_ready) in [(false, false, false, false), (true, false, false, true), (false, true, false, true), (true, false, true, true), (false, true, true, true)] {
+		let mut renderer = ToonRenderer::new(gl).expect("렌더러");
+		let mut outline = ScreenOutline::new(gl).expect("바깥선");
+		let plate = create_plate(gl, &renderer, false, true);
+		let material_list: [&dyn MeshMaterial; 2] = [&lit_material, &unlit_material];
+		{
+			let mut queue = DrawQueue3D::new();
+			queue.set_screen_outline(Some(&mut outline));
+			for mesh_material in material_list {
+				queue.add_mesh(&plate, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(mesh_material), ..if is_mode_given { dissolve(0.0) } else { ToonDrawOptions::default() } });
+			}
+			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
+			let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &ToonProgramPrewarmOptions { dissolve: is_dissolve_asked, ..ToonProgramPrewarmOptions::default() }).expect("미리 짓기");
+			prewarm.wait(gl, &mut renderer);
+			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+		}
+		let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+		for amount in [0.0, 0.5] {
+			let mut queue = DrawQueue3D::new();
+			queue.set_screen_outline(Some(&mut outline));
+			for mesh_material in material_list {
+				queue.add_mesh(&plate, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(mesh_material), ..dissolve(amount) });
+			}
+			queue.draw_shadows(gl, &mut renderer, &shadow_map);
+			queue.draw_with_matrices(gl, &mut renderer, &view_matrix, &projection_matrix);
+		}
+		let built_count = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
+		assert_eq!(built_count == 0, is_ready, "그린 프레임의 짓기 {} (모드 {}, 옵션 {}, 맡기는 길 {})", built_count, is_mode_given, is_dissolve_asked, is_forced_deferred);
 	}
 	assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
 }

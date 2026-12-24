@@ -109,7 +109,7 @@
 //!   dissolve_feather (0 이상, 기본 0.01) 는 녹는 경계의 부드러움이다. 남김은 smoothstep(진행 - 부드러움, 진행 + 부드러움, v) 이고, 불투명한 그리기는 0.5 에서 끊고 비치는 그리기는 불투명도에 곱한다.
 //!   dissolve_edge_width (0 이상, 기본 0.05) 안은 바탕색을 dissolve_color ([r, g, b] sRGB, 기본 흰색, 틴트가 물들이지 않는다) 쪽으로 섞고 빛남에 그 색 x dissolve_emission (선형 배, 0 이상, 기본 1) 을 더한다. (진행에서 가장 세고 진행 + 경계 폭에서 0)
 //!   껍데기 바깥선, 해와 점광과 스포트라이트의 그림자, 화면 공간 바깥선과 모서리 어둠이 읽는 선의 판도 같은 자리에서 녹는다. 알파 시험과 LOD 교차 페이드와 같이 켜면 저마다 버린다. (알파 시험은 디졸브를 곱하기 앞의 불투명도로)
-//!   그림자를 바뀔 때만 다시 그리는 방식(ShadowUpdateMode::OnChange)은 녹는 자리를 정하는 값(모드, 진행, 부드러움, 원점, 방향, 잡음, 마스크)이 바뀌면 다시 그린다. 디졸브를 켠 그리기만 갈래 dissolve 를 넣은 프로그램으로 그리고 끈 그리기는 그대로다. (툰 그리기만, mesh_material 을 준 그리기는 보지 않는다)
+//!   그림자를 바뀔 때만 다시 그리는 방식(ShadowUpdateMode::OnChange)은 녹는 자리를 정하는 값(모드, 진행, 부드러움, 원점, 방향, 잡음, 마스크)이 바뀌면 다시 그린다. 디졸브를 켠 그리기만 갈래 dissolve 를 넣은 프로그램으로 그리고 끈 그리기는 그대로다. (툰과 LitMaterial, UnlitMaterial 이 모두 같은 값으로 녹는다)
 //!   angel_ring_texture 는 천사 고리 텍스처다. u 는 보기 공간 노멀의 x, v 는 2 번 UV 의 y 와 보기 노멀의 y 를 angel_ring_offset_v (기본 0.3) 로 섞은 것이다. (유니티 툰 셰이더의 Angel Ring)
 //!   angel_ring_color [r, g, b] (선형 배, 기본 흰색), angel_ring_offset_u (0 ~ 0.5, 기본 0), is_angel_ring_alpha (기본 false 면 더하고 true 면 텍스처 알파로 덮는다)
 //!   천사 고리 UV 는 카메라 기울임만큼 되돌려 돌린다. (read_camera_roll, 유니티 툰 셰이더의 Camera Rolling Stabilizer, 카메라를 기울여도 고리는 머리에 붙어 있다)
@@ -197,7 +197,7 @@ use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, Indirec
 use crate::graphics3d::drawqueue3d::read_options_render_queue;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
-use crate::graphics3d::meshshaders::{OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::meshshaders::{DISSOLVE_KEYWORD, OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -219,7 +219,7 @@ pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
 use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonShade, ToonSpecularRamp, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
 use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
-use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
+use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, is_dissolvable_material, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
 
 /// 한 모형이 쓰는 뼈대 수의 상한. (셰이더의 유니폼 배열 크기)
@@ -2070,7 +2070,7 @@ void main() {
 /// - dissolve 디졸브: 몸과 같은 디졸브 값(toondissolve.rs)으로 녹은 자리의 선을 버리고, 비치는 그리기는 선의 불투명도에 남김을 곱한다.
 const TOON_OUTLINE_BLOCK_FIELDS_GLSL: &str = "\tfloat premultipliedOutput;\n\t// 바깥선 갈래 칸. (x 꼭짓점 깊이 밀기 배, y 바탕색 섞기 몫, z 섞기 꼴 0 곱하기 1 바꾸기, w 바탕색 배)\n\tvec4 outlineSettings;\n\t// 텍스처 좌표 옮김. (몸의 uvTransform)\n\tvec4 outlineUvTransform;\n\t// 그리기 틴트. (rgb sRGB, w tintAmount, 0 보다 작으면 곱하기)\n\tvec4 outlineBaseTint;\n};\n";
 /// 디졸브의 정점 셰이더 글. (원본 TOON_DISSOLVE_VERTEX_GLSL, 네 정점 셰이더(몸, 바깥선, 그림자 깊이, 알파 시험 그림자 깊이)의 main 첫 줄이 닻이다)
-const TOON_DISSOLVE_VERTEX_GLSL: (&str, &str, &str) = ("dissolve", "void main() {\n\tToonVertex vertex = readVertex();\n", concat!(dissolve_vertex_head_glsl_source!(), "void main() {\n\tToonVertex vertex = readVertex();\n", dissolve_vertex_body_glsl_source!()));
+pub(crate) const TOON_DISSOLVE_VERTEX_GLSL: (&str, &str, &str) = ("dissolve", "void main() {\n\tToonVertex vertex = readVertex();\n", concat!(dissolve_vertex_head_glsl_source!(), "void main() {\n\tToonVertex vertex = readVertex();\n", dissolve_vertex_body_glsl_source!()));
 const TOON_OUTLINE_VERTEX_GLSL_TABLE: [(&str, &str, &str); 9] = [
 	("outlineBlock", "\tfloat premultipliedOutput;\n};\n", TOON_OUTLINE_BLOCK_FIELDS_GLSL),
 	("outlineWidthTexture", "out float outlineTint;\n", "out float outlineTint;\n// 바깥선 굵기 텍스처. (R 을 굵기 배에 곱한다)\nuniform sampler2D outlineWidthTexture;\n"),
@@ -2914,7 +2914,7 @@ pub struct ToonDrawOptions<'a> {
 	///   compare 가 Equal 이고 pass_operation 이 Keep 이면 엔진이 IncrementWrap 으로 바꿔 걸어, 머리카락이 여러 겹이거나 여러 모형의 그림자가 겹쳐도 한 번만 어두워진다. (그린 자리의 스텐실이 1 커진다, Keep 밖의 연산을 주면 그대로 쓴다)
 	/// - depth_compare 의 기본은 Always 다. (민 머리카락이 얼굴 속에 묻혀도 나오게, 앞에 다른 것이 있으면 그것이 스텐실을 바꾸게 한다) depth_write 의 기본은 쓰지 않음이다.
 	/// - 그리기 줄은 비치는 것으로 다뤄 불투명한 것과 바깥선 뒤에 그리고, render_queue 의 기본은 2500 이라 비치는 것 가운데 먼저다. 그림자를 드리우지 않고 선의 판과 프로브에 들지 않는다.
-	/// - 모프, 뼈대, 머티리얼 정점 조각, 디졸브, alpha_cutoff (바탕 텍스처 알파), lod_fade 는 몸과 같이 걸린다. mesh_material 을 주면 정점 조각과 cull_mode 만 쓰고 알파 시험과 디졸브는 하지 않는다.
+	/// - 모프, 뼈대, 머티리얼 정점 조각, 디졸브, alpha_cutoff (바탕 텍스처 알파), lod_fade 는 몸과 같이 걸린다. mesh_material 을 주면 정점 조각과 cull_mode 만 쓰고 알파 시험은 하지 않는다.
 	pub is_fake_shadow: bool,
 	/// 가짜 그림자가 바탕색에 곱하는 색. ([r, g, b] sRGB, 기본 [0.8, 0.7, 0.75], 원본 fakeShadowColor)
 	pub fake_shadow_color: [f64; 3],
@@ -3655,13 +3655,10 @@ pub(crate) fn is_transparent_draw(options: &ToonDrawOptions) -> bool {
 }
 
 //==============================================================================
-/// 가짜 그림자 프로그램의 갈래. (원본 readFakeShadowVariant, 알파 시험과 디졸브, 그림자 깊이 칸 번호와 같은 비트, 셰이더를 든 재질은 재질 블록이 다르고 디졸브를 읽지 않아 0 이다)
+/// 가짜 그림자 프로그램의 갈래. (원본 readFakeShadowVariant, 알파 시험과 디졸브, 그림자 깊이 칸 번호와 같은 비트, 셰이더를 든 재질은 재질 블록이 달라 알파 시험을 하지 않는다)
 //==============================================================================
 fn read_fake_shadow_variant(options: &ToonDrawOptions) -> u32 {
-	if options.mesh_material.is_some() {
-		return 0;
-	}
-	(if options.alpha_cutoff > 0.0 { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 })
+	(if options.alpha_cutoff > 0.0 && options.mesh_material.is_none() { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 })
 }
 
 //==============================================================================
@@ -4357,6 +4354,7 @@ struct MeshShaderTable {
 	encoded_color_texture: u32,
 	vertex_color: u32,
 	opaque_alpha: u32,
+	dissolve: u32,
 	base_texture: u32,
 	shadow: u32,
 	soft_shadow: u32,
@@ -4385,6 +4383,9 @@ impl MeshShaderTable {
 	//==============================================================================
 	fn new(shader: &Shader) -> MeshShaderTable {
 		let mut sampler_unit_list = vec![(String::from("shadowTexture"), SHADOW_TEXTURE_UNIT), (String::from("localShadowTexture"), LOCAL_SHADOW_TEXTURE_UNIT), (String::from(TOON_AMBIENT_OCCLUSION_SAMPLER_NAME), AMBIENT_OCCLUSION_TEXTURE_UNIT), (String::from(ENVIRONMENT_REFLECTION_SAMPLER_NAME), ENVIRONMENT_REFLECTION_TEXTURE_UNIT), (String::from(REFLECTION_PROBE_SAMPLER_NAME), REFLECTION_PROBE_TEXTURE_UNIT), (String::from(LIGHTMAP_SAMPLER_NAME), LIGHTMAP_TEXTURE_UNIT), (String::from(LIGHTMAP_DIRECTION_SAMPLER_NAME), LIGHTMAP_DIRECTION_TEXTURE_UNIT)];
+		if shader.read_material_keyword_bit(DISSOLVE_KEYWORD) != 0 {
+			sampler_unit_list.push((String::from("controlTexture"), CONTROL_TEXTURE_UNIT)); // 디졸브 마스크. (툰과 같은 유닛)
+		}
 		let mut unit_index = 0;
 		for name in shader.read_sampler_name_list(u32::MAX, u32::MAX) {
 			if unit_index < MESH_TEXTURE_UNIT_LIST.len() && !sampler_unit_list.iter().any(|(listed_name, _)| listed_name == name) {
@@ -4399,6 +4400,7 @@ impl MeshShaderTable {
 			encoded_color_texture: shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD),
 			vertex_color: shader.read_material_keyword_bit(VERTEX_COLOR_KEYWORD),
 			opaque_alpha: shader.read_material_keyword_bit(OPAQUE_ALPHA_KEYWORD),
+			dissolve: shader.read_material_keyword_bit(DISSOLVE_KEYWORD),
 			base_texture: shader.read_material_keyword_bit("baseTexture"),
 			shadow: shader.read_scene_keyword_bit("shadow"),
 			soft_shadow: shader.read_scene_keyword_bit("softShadow"),
@@ -4428,16 +4430,16 @@ impl MeshShaderTable {
 	//==============================================================================
 	fn read_material_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace) -> u32 {
 		let material_base = mesh_material.get_material_base();
-		let keyword_mask = self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !(self.alpha_test | self.encoded_color_texture | self.vertex_color | self.opaque_alpha);
+		let keyword_mask = self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !(self.alpha_test | self.encoded_color_texture | self.vertex_color | self.opaque_alpha | self.dissolve);
 		keyword_mask | if color_space == ColorSpace::Linear && mesh_material.has_mesh_encoded_color_texture() { self.encoded_color_texture } else { 0 }
 	}
 
 	//==============================================================================
-	/// 셰이더를 든 재질의 그리기 하나의 재질 낱말. (재질이 켠 키워드에 알파 시험, 모형의 꼭짓점 색, 알파 읽지 않기를 더한다, 미리 짓기도 이것으로 짓는다, 원본 readMeshDrawKeywordMask)
+	/// 셰이더를 든 재질의 그리기 하나의 재질 낱말. (재질이 켠 키워드에 알파 시험, 디졸브, 모형의 꼭짓점 색, 알파 읽지 않기를 더한다, 미리 짓기도 이것으로 짓는다, 원본 readMeshDrawKeywordMask)
 	/// - 알파 읽지 않기는 모형 파일이 불투명으로 정한 재질의 불투명한 몸에만 건다. 그리기 꼴이나 재질이 알파 문턱이나 섞는 방식을 정하면 그 알파를 읽는다.
 	//==============================================================================
-	fn read_draw_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, is_alpha_tested: bool, blend_mode: ToonBlendMode, has_vertex_color: bool) -> u32 {
-		let keyword_mask = self.read_material_keyword_mask(mesh_material, color_space) | if has_vertex_color { self.vertex_color } else { 0 };
+	fn read_draw_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, is_alpha_tested: bool, is_dissolved: bool, blend_mode: ToonBlendMode, has_vertex_color: bool) -> u32 {
+		let keyword_mask = self.read_material_keyword_mask(mesh_material, color_space) | if has_vertex_color { self.vertex_color } else { 0 } | if is_dissolved { self.dissolve } else { 0 };
 		if is_alpha_tested {
 			return keyword_mask | self.alpha_test;
 		}
@@ -4447,10 +4449,11 @@ impl MeshShaderTable {
 	}
 
 	//==============================================================================
-	/// 알파 시험 그림자 깊이의 재질 낱말. (알파를 읽는 텍스처와 모형의 꼭짓점 색, 원본 readMeshDepthEntry)
+	/// 그림자 깊이의 재질 낱말. (알파 시험이면 알파를 읽는 텍스처와 모형의 꼭짓점 색, 디졸브면 그 비트, 원본 readMeshDepthEntry)
 	//==============================================================================
-	fn read_depth_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, has_vertex_color: bool) -> u32 {
-		(self.read_material_keyword_mask(mesh_material, color_space) & self.alpha_keyword_mask) | if has_vertex_color { self.vertex_color } else { 0 }
+	fn read_depth_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, is_alpha_tested: bool, is_dissolved: bool, has_vertex_color: bool) -> u32 {
+		let dissolve_mask = if is_dissolved { self.dissolve } else { 0 };
+		if is_alpha_tested { (self.read_material_keyword_mask(mesh_material, color_space) & self.alpha_keyword_mask) | if has_vertex_color { self.vertex_color } else { 0 } | dissolve_mask } else { dissolve_mask }
 	}
 }
 
@@ -4641,7 +4644,7 @@ impl<'a> FakeShadowProgramRequest<'a> {
 	//==============================================================================
 	pub(crate) fn collect(options: &ToonDrawOptions<'a>, instance_layout: Option<&'a ToonInstanceLayout>, has_morph_targets: bool, is_dissolve_paired: bool, request_list: &mut Vec<FakeShadowProgramRequest<'a>>) {
 		let shadow_variant = read_fake_shadow_variant(options) & !DEPTH_VARIANT_DISSOLVE;
-		let is_dissolve_given = options.mesh_material.is_none() && (is_dissolve_paired || ToonDissolve::from_draw_options(options).read_mode_index() != 0);
+		let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(options.mesh_material)) || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
 		let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
 		for is_morphed in [false, true] {
 			for dissolve_variant in [0, DEPTH_VARIANT_DISSOLVE] {
@@ -6896,7 +6899,7 @@ impl ToonRenderer {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
-		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), mesh_material.read_mesh_alpha_cutoff() > 0.0, ToonBlendMode::Alpha, false);
+		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), mesh_material.read_mesh_alpha_cutoff() > 0.0, false, ToonBlendMode::Alpha, false);
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, self.light_set.get_light_environment(), true, mesh_material.read_mesh_shadow_extinction() > 0.0, None);
 		let Some(is_ambient_occlusion) = self.read_mesh_ambient_occlusion(gl, &shader, material_base, material_keyword_mask, scene_keyword_mask, self.ambient_occlusion_input.is_some()) else {
 			return false;
@@ -7387,6 +7390,7 @@ impl ToonRenderer {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let is_alpha_tested = read_draw_alpha_cutoff(&options) > 0.0;
+		let is_dissolved = read_dissolve_amount(&options) > 0.0;
 		options.light_set.unwrap_or(&self.light_set).get_light_environment().follow_quality_settings();
 		// 프로그램 고르기. (그림자 깊이는 조각과 인스턴스 꼴과 모프가 없으면 툰 기본 깊이와 같은 글이라 그것을 쓴다)
 		let is_shadow_pass = self.renderer.is_shadow_pass;
@@ -7396,18 +7400,18 @@ impl ToonRenderer {
 		let mut probe_sphere = [0.0; 4];
 		let mut baked_light_mask = 0;
 		let program_key = if is_shadow_pass {
-			let is_default_depth = !is_alpha_tested && instance_layout.is_none() && !is_morphed && !is_lod_faded && material_base.get_vertex_chunk().is_empty() && shader.get_name().starts_with("vanilla/");
+			let is_default_depth = !is_alpha_tested && !is_dissolved && instance_layout.is_none() && !is_morphed && !is_lod_faded && material_base.get_vertex_chunk().is_empty() && shader.get_name().starts_with("vanilla/");
 			if is_default_depth {
 				None
 			}
 			else {
-				let material_keyword_mask = if is_alpha_tested { table.read_depth_keyword_mask(mesh_material, self.get_color_space(), mesh.has_vertex_color) } else { 0 };
+				let material_keyword_mask = table.read_depth_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, is_dissolved, mesh.has_vertex_color);
 				let request = self.create_mesh_program_request(material_base, instance_layout, ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, false, material_keyword_mask, 0, IndirectMode::Hemisphere);
 				Some(self.ensure_mesh_program(gl, &shader, material_base, &request))
 			}
 		}
 		else {
-			let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, options.blend_mode, mesh.has_vertex_color);
+			let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, is_dissolved, options.blend_mode, mesh.has_vertex_color);
 			let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 			scene_keyword_mask = self.read_mesh_scene_keyword_mask(&table, material_base, light_environment, options.receives_shadow, read_shadow_extinction(&options) > 0.0);
 			let lightmap_mode = light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_count == 0).map(|lightmap| ToonRenderer::read_lightmap_mode(light_environment, lightmap));
@@ -7513,6 +7517,9 @@ impl ToonRenderer {
 				self.renderer.bind_material_block(gl, block_index);
 				self.bind_mesh_textures(gl, program, &table, mesh_material, if is_shadow_pass { &[] } else { options.textures });
 			}
+			if is_dissolved {
+				self.upload_dissolve_uniforms(gl, program, &options);
+			}
 			if let Some(shadow_input) = self.read_active_shadow_input().filter(|_| scene_keyword_mask & table.shadow != 0) {
 				ToonRenderer::bind_texture_2d(gl, SHADOW_TEXTURE_UNIT, shadow_input.depth_texture);
 			}
@@ -7617,17 +7624,18 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 셰이더를 든 재질의 미리 지을 요청 짓기. (원본 readMeshPrewarmRequests, 그리기 줄이 담은 것 하나, 몸과 그림자 깊이, 모프 타깃이 있으면 모프를 넣은 것도)
+	/// - is_dissolved 면 디졸브를 넣은 것을 짓는다. (dissolve_mode 를 준 것이면 줄이 넣은 것과 뺀 것을 둘 다 부른다)
 	/// - has_vertex_color 면 모형 파일의 꼭짓점 색을 받는 것, is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을 짓는다. (원본은 담은 것의 mesh.hasVertexColor, isReflectionShare)
 	/// - 몸은 지금 받는 그림자대로와, 아직 그림자를 받지 않았으면 해 그림자를 받는 것까지 짓는다. (불러오는 화면에서 그림자 판을 걸기 전에 불러도 첫 그리기가 끊기지 않게)
 	//==============================================================================
-	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, has_morph_targets: bool, has_vertex_color: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
+	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, is_dissolved: bool, has_morph_targets: bool, has_vertex_color: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
 		let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 		let is_alpha_tested = read_draw_alpha_cutoff(options) > 0.0;
 		let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
-		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, options.blend_mode, has_vertex_color);
+		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, is_dissolved, options.blend_mode, has_vertex_color);
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, light_environment, options.receives_shadow, read_shadow_extinction(options) > 0.0, light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none()));
 		let scene_keyword_mask = scene_keyword_mask | if is_reflection_share { table.reflection_share } else { 0 };
 		let mut scene_keyword_mask_list = vec![scene_keyword_mask];
@@ -7655,9 +7663,9 @@ impl ToonRenderer {
 					}
 				}
 			}
-			let is_default_depth = !is_alpha_tested && instance_layout.is_none() && !is_morphed && !is_lod_faded && material_base.get_vertex_chunk().is_empty() && shader.get_name().starts_with("vanilla/");
+			let is_default_depth = !is_alpha_tested && !is_dissolved && instance_layout.is_none() && !is_morphed && !is_lod_faded && material_base.get_vertex_chunk().is_empty() && shader.get_name().starts_with("vanilla/");
 			if casts_shadow && !is_default_depth {
-				request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass: ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, material_keyword_mask: if is_alpha_tested { table.read_depth_keyword_mask(mesh_material, self.get_color_space(), has_vertex_color) } else { 0 }, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere });
+				request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass: ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, material_keyword_mask: table.read_depth_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, is_dissolved, has_vertex_color), scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere });
 			}
 		}
 		request_list

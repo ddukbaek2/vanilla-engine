@@ -93,6 +93,11 @@ harness = false
 name = "linesurface"
 harness = false
 
+# 메시 꼴 재질의 디졸브 찍기 시험. (원본 tests/graphics3d/meshdissolvechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "meshdissolve"
+harness = false
+
 # 스킨 모형이 읽는 glTF 재질 칸 찍기 시험. (원본 tests/graphics3d/skinnedmodelmaterialchrome.test.mjs 와 같은 장면)
 [[test]]
 name = "skinnedmodelmaterial"

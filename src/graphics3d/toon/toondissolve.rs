@@ -10,6 +10,8 @@
 //! - lilToon Dissolve (<https://lilxyzw.github.io/lilToon/ja_JP/advanced/dissolve.html>) "出現・退場アニメーションや変身エフェクト、部分的に溶ける表現"
 //==============================================================================
 use crate::core::graphic::GlTexture;
+use crate::graphics3d::materialbase::MeshMaterial;
+use crate::graphics3d::meshshaders::DISSOLVE_KEYWORD;
 use crate::graphics3d::screenoutline::LineDrawOptions;
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
@@ -131,7 +133,7 @@ pub(crate) use dissolve_fragment_glsl_source;
 //==============================================================================
 #[derive(Clone, Copy)]
 pub(crate) struct ToonDissolve {
-	/// 모드. (셰이더를 든 재질의 그리기는 툰이 아니라 None)
+	/// 모드. (디졸브를 갖추지 않은 셰이더의 재질이면 None)
 	mode: ToonDissolveMode,
 	amount: f64,
 	edge_width: f64,
@@ -161,19 +163,33 @@ fn read_finite_list(values: [f64; 3], count: usize, default_values: [f64; 3]) ->
 	if values.iter().take(count).all(|value| value.is_finite()) { values } else { default_values }
 }
 
+//==============================================================================
+/// 디졸브를 받는 재질인지. (툰 재질과 재질 없는 그리기(None)는 늘, 셰이더를 든 재질은 그 셰이더가 재질 키워드 dissolve 를 갖췄을 때, LitMaterial 과 UnlitMaterial 이 갖췄다, 원본 isDissolvableMaterial)
+//==============================================================================
+pub(crate) fn is_dissolvable_material(mesh_material: Option<&dyn MeshMaterial>) -> bool {
+	mesh_material.is_none_or(|mesh_material| mesh_material.get_shader().read_material_keyword_bit(DISSOLVE_KEYWORD) != 0)
+}
+
+//==============================================================================
+/// 그리기 꼴의 모드. (디졸브를 갖추지 않은 셰이더의 재질이면 None)
+//==============================================================================
+fn read_dissolve_mode(mode: ToonDissolveMode, mesh_material: Option<&dyn MeshMaterial>) -> ToonDissolveMode {
+	if mode != ToonDissolveMode::None && is_dissolvable_material(mesh_material) { mode } else { ToonDissolveMode::None }
+}
+
 impl ToonDissolve {
 	//==============================================================================
-	/// 그리기 꼴에서 풀기. (셰이더를 든 재질(LitMaterial, UnlitMaterial)의 그리기는 끈 것)
+	/// 그리기 꼴에서 풀기. (디졸브를 갖추지 않은 셰이더의 재질이면 끈 것)
 	//==============================================================================
 	pub(crate) fn from_draw_options(options: &ToonDrawOptions) -> ToonDissolve {
-		ToonDissolve { mode: if options.mesh_material.is_some() { ToonDissolveMode::None } else { options.dissolve_mode }, amount: options.dissolve_amount, edge_width: options.dissolve_edge_width, feather: options.dissolve_feather, color: options.dissolve_color, emission: options.dissolve_emission, origin: options.dissolve_origin, direction: options.dissolve_direction, noise_strength: options.dissolve_noise_strength, noise_scale: options.dissolve_noise_scale, control_texture: options.control_texture, uv_transform: options.uv_transform, box_projection_scale: options.box_projection_scale }
+		ToonDissolve { mode: read_dissolve_mode(options.dissolve_mode, options.mesh_material), amount: options.dissolve_amount, edge_width: options.dissolve_edge_width, feather: options.dissolve_feather, color: options.dissolve_color, emission: options.dissolve_emission, origin: options.dissolve_origin, direction: options.dissolve_direction, noise_strength: options.dissolve_noise_strength, noise_scale: options.dissolve_noise_scale, control_texture: options.control_texture, uv_transform: options.uv_transform, box_projection_scale: options.box_projection_scale }
 	}
 
 	//==============================================================================
 	/// 선의 판 그리기 꼴에서 풀기. (경계 색과 빛남은 선의 판이 쓰지 않는다)
 	//==============================================================================
 	pub(crate) fn from_line_options(options: &LineDrawOptions) -> ToonDissolve {
-		ToonDissolve { mode: options.dissolve_mode, amount: options.dissolve_amount, edge_width: 0.0, feather: options.dissolve_feather, color: [1.0; 3], emission: 0.0, origin: options.dissolve_origin, direction: options.dissolve_direction, noise_strength: options.dissolve_noise_strength, noise_scale: options.dissolve_noise_scale, control_texture: options.control_texture, uv_transform: options.uv_transform, box_projection_scale: options.box_projection_scale }
+		ToonDissolve { mode: read_dissolve_mode(options.dissolve_mode, options.mesh_material), amount: options.dissolve_amount, edge_width: 0.0, feather: options.dissolve_feather, color: [1.0; 3], emission: 0.0, origin: options.dissolve_origin, direction: options.dissolve_direction, noise_strength: options.dissolve_noise_strength, noise_scale: options.dissolve_noise_scale, control_texture: options.control_texture, uv_transform: options.uv_transform, box_projection_scale: options.box_projection_scale }
 	}
 
 	//==============================================================================
@@ -268,6 +284,9 @@ mod tests {
 		assert_eq!(masked[16..22], [0.5, 0.0, 2.0, 2.0, 0.25, 0.0]);
 		let off = ToonDissolve::from_draw_options(&ToonDrawOptions { dissolve_amount: 0.5, ..ToonDrawOptions::default() });
 		assert_eq!(off.read_amount(), 0.0);
+		// LitMaterial 의 셰이더는 디졸브를 갖췄다.
+		let lit_material = crate::LitMaterial::new_with_options(crate::LitMaterialOptions::default());
+		assert_eq!(ToonDissolve::from_draw_options(&ToonDrawOptions { mesh_material: Some(&lit_material), ..base }).read_uniform_values(false), values);
 	}
 
 	//==============================================================================

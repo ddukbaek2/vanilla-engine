@@ -23,7 +23,8 @@ use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
-use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, AMBIENT_OCCLUSION_COLOR_GLSL, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
+use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source};
+use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, AMBIENT_OCCLUSION_COLOR_GLSL, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_DISSOLVE_VERTEX_GLSL, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
 use std::rc::Rc;
 
 //==============================================================================
@@ -53,17 +54,19 @@ pub(crate) const ENCODED_COLOR_TEXTURE_KEYWORD: &str = "encodedColorTexture";
 pub(crate) const VERTEX_COLOR_KEYWORD: &str = "vertexColor";
 /// 바탕색 텍스처와 꼭짓점 색의 알파를 읽지 않는 재질 키워드. (모형 파일이 불투명으로 정한 재질, Lit 만)
 pub(crate) const OPAQUE_ALPHA_KEYWORD: &str = "opaqueAlpha";
+/// 디졸브를 받는 재질 키워드. (그리기 꼴이 디졸브를 켠 그리기만 렌더러가 켠다, 툰 몸과 같은 조각 toondissolve.rs)
+pub(crate) const DISSOLVE_KEYWORD: &str = "dissolve";
 /// 재질 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
-const EXPLICIT_MATERIAL_KEYWORD_LIST: [&str; 3] = [ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD];
+const EXPLICIT_MATERIAL_KEYWORD_LIST: [&str; 4] = [ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD, DISSOLVE_KEYWORD];
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
 const LIT_EXPLICIT_KEYWORD_LIST: [&str; 11] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
-const LIT_MATERIAL_KEYWORD_LIST: [&str; 12] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD];
-const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 3] = ["baseTexture", "alphaTest", VERTEX_COLOR_KEYWORD];
+const LIT_MATERIAL_KEYWORD_LIST: [&str; 13] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD, DISSOLVE_KEYWORD];
+const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 4] = ["baseTexture", "alphaTest", VERTEX_COLOR_KEYWORD, DISSOLVE_KEYWORD];
 const LIT_SCENE_KEYWORD_LIST: [&str; 18] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 30] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 31] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -76,6 +79,7 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 30] = [
 	(ENCODED_COLOR_TEXTURE_KEYWORD, "MESH_ENCODED_COLOR_TEXTURE"),
 	(VERTEX_COLOR_KEYWORD, "MESH_VERTEX_COLOR"),
 	(OPAQUE_ALPHA_KEYWORD, "MESH_OPAQUE_ALPHA"),
+	(DISSOLVE_KEYWORD, "MESH_DISSOLVE"),
 	("shadow", "MESH_SHADOW"),
 	("softShadow", "MESH_SOFT_SHADOW"),
 	("shadowCompare", "MESH_SHADOW_COMPARE"),
@@ -97,7 +101,7 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 30] = [
 ];
 
 /// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
-const LIT_SAMPLER_LIST: [ShaderSampler; 14] = [
+const LIT_SAMPLER_LIST: [ShaderSampler; 15] = [
 	ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None },
 	ShaderSampler { name: "metallicRoughnessTexture", keyword: "metallicRoughnessTexture", requires: None },
 	ShaderSampler { name: "normalMapTexture", keyword: "normalMap", requires: None },
@@ -112,8 +116,11 @@ const LIT_SAMPLER_LIST: [ShaderSampler; 14] = [
 	ShaderSampler { name: REFLECTION_PROBE_SAMPLER_NAME, keyword: REFLECTION_PROBE_KEYWORD, requires: None },
 	ShaderSampler { name: LIGHTMAP_SAMPLER_NAME, keyword: LIGHTMAP_KEYWORD, requires: None },
 	ShaderSampler { name: LIGHTMAP_DIRECTION_SAMPLER_NAME, keyword: LIGHTMAP_DIRECTION_KEYWORD, requires: Some(LIGHTMAP_KEYWORD) },
+	DISSOLVE_SAMPLER,
 ];
-const UNLIT_SAMPLER_LIST: [ShaderSampler; 1] = [ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None }];
+const UNLIT_SAMPLER_LIST: [ShaderSampler; 2] = [ShaderSampler { name: "baseColorTexture", keyword: "baseTexture", requires: None }, DISSOLVE_SAMPLER];
+/// 디졸브 마스크. (컨트롤 텍스처 A, 모드는 유니폼이라 마스크가 아니어도 선언된다)
+const DISSOLVE_SAMPLER: ShaderSampler = ShaderSampler { name: "controlTexture", keyword: DISSOLVE_KEYWORD, requires: None };
 
 /// 재질 블록. (원본 MATERIAL_BLOCK_CHUNK, 바인딩 MATERIAL_BLOCK_BINDING, 툰 재질 블록과 같은 버퍼 꼴이라 그리기 꼴이 정하는 칸(틴트, 빛남, UV 옮김, 틴트 섞기, 알파, 색 배, 소프트 엣지, 알파 시험, 미리 곱한 출력)은 같은 자리다)
 /// - baseColorFactor.w 는 노멀 맵의 xy 배, emissiveFactor.w 는 두 채널 노멀 맵인지, surfaceFactors 는 금속, 거칠기, 바탕색 텍스처를 풀지, 빛남 텍스처를 풀지다.
@@ -284,6 +291,20 @@ const VERTEX_COLOR_SURFACE_GLSL: &str = "surface.baseColor = surfaceColor * ";
 
 /// 바탕색 텍스처의 알파를 읽지 않는 글. (재질 키워드 opaqueAlpha, 모형 파일이 불투명으로 정한 재질)
 const OPAQUE_ALPHA_ANCHOR: &str = "	surface.alpha *= baseColorTexel.a;\n";
+
+/// 디졸브를 받는 글. (재질 키워드 dissolve, 툰 몸과 같은 조각 toondissolve.rs, 그리기 꼴이 디졸브를 켠 그리기만 렌더러가 켠다)
+/// - 차례는 툰 몸과 같다. 알파 시험은 디졸브를 곱하기 앞의 불투명도로 보고, 경계 색은 틴트 뒤에 바탕색에 섞고 빛남에 더한다.
+const DISSOLVE_SURFACE_ANCHOR: &str = "	surface.baseColor = tintAmount < 0.0 ? surface.baseColor * tintLinear : mix(surface.baseColor, tintLinear, tintAmount);\n";
+const DISSOLVE_SURFACE_GLSL: &str = "	float dissolveValue = readDissolveValue();
+	surface.alpha *= applyDissolve(dissolveValue);
+	float dissolveEdge = readDissolveEdge(dissolveValue);
+	vec3 dissolveEdgeColor = toLinear(dissolveColor.rgb);
+	surface.baseColor = mix(surface.baseColor, dissolveEdgeColor, dissolveEdge);
+	surface.emission += dissolveEdgeColor * (dissolveColor.a * dissolveEdge);
+";
+const DISSOLVE_HEAD_GLSL: &str = concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!());
+const DISSOLVE_DEPTH_ANCHOR: &str = "void main() {\n";
+const DISSOLVE_DEPTH_GLSL: &str = concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!(), "void main() {\n	applyDissolve(readDissolveValue());\n");
 
 /// Lit 의 유니폼. (해, 바탕빛, 빛 꼴, 모서리 어둠과 해 그림자 샘플러)
 const LIT_UNIFORM_CHUNK: &str = concat!("uniform vec3 sunDirection;
@@ -508,11 +529,12 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let material = request.material;
 	let vertex_chunk = pick(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
 	let instance_chunk = request.instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
-	// 값 그대로 올린 색 텍스처의 풀기, 꼭짓점 색, 알파 읽지 않기는 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
+	// 값 그대로 올린 색 텍스처의 풀기, 꼭짓점 색, 알파 읽지 않기, 디졸브는 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
 	let is_material_keyword_enabled = |name: &str| request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask != u32::MAX && material_keyword_mask & shader.read_material_keyword_bit(name) != 0);
 	let is_encoded_color_texture = is_material_keyword_enabled(ENCODED_COLOR_TEXTURE_KEYWORD);
 	let is_vertex_color = is_material_keyword_enabled(VERTEX_COLOR_KEYWORD);
 	let is_opaque_alpha = is_material_keyword_enabled(OPAQUE_ALPHA_KEYWORD);
+	let is_dissolved = is_material_keyword_enabled(DISSOLVE_KEYWORD);
 	let vertex_head_chunk = if is_vertex_color { replace_shader_anchor(VERTEX_HEAD_CHUNK, VERTEX_COLOR_HEAD_ANCHOR, VERTEX_COLOR_HEAD_GLSL) } else { String::from(VERTEX_HEAD_CHUNK) };
 	let mut vertex_struct_chunk = String::from(if request.is_morphed { MORPH_VERTEX_STRUCT_CHUNK } else { VERTEX_STRUCT_CHUNK });
 	if is_vertex_color {
@@ -553,13 +575,16 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name)) && (!EXPLICIT_MATERIAL_KEYWORD_LIST.contains(&name) || is_material_keyword_enabled(name));
 	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| is_keyword_defined(name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
 	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
+	// 디졸브: 정점 셰이더는 모형의 처음 자리와 텍스처 좌표를 넘기고, 그림자 깊이는 녹은 자리를 버린다. (툰과 같은 글)
+	let read_vertex_body = |body: &str| -> String { if is_dissolved { replace_shader_anchor(body, TOON_DISSOLVE_VERTEX_GLSL.1, TOON_DISSOLVE_VERTEX_GLSL.2) } else { String::from(body) } };
+	let read_depth_fragment = |body: &str| -> String { if is_dissolved { read_fragment(&replace_shader_anchor(body, DISSOLVE_DEPTH_ANCHOR, DISSOLVE_DEPTH_GLSL)) } else { read_fragment(body) } };
 	if pass == ShaderPass::ShadowCaster {
 		if !request.is_alpha_tested {
-			return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_VERTEX_BODY), color_space), fragment_shader: read_fragment(DEPTH_FRAGMENT_SHADER), attribute_locations });
+			return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_VERTEX_BODY)), color_space), fragment_shader: read_depth_fragment(DEPTH_FRAGMENT_SHADER), attribute_locations });
 		}
 		let depth_define_list: Vec<&str> = define_list.iter().copied().filter(|define_name| *define_name == "MESH_BASE_TEXTURE" || *define_name == "MESH_OPACITY_TEXTURE").collect();
 		let fragment_shader = format!("#version 300 es\n{}{}", write_defines(&depth_define_list), DEPTH_ALPHA_TEST_FRAGMENT_CHUNK);
-		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, DEPTH_ALPHA_TEST_VERTEX_BODY), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations });
+		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_ALPHA_TEST_VERTEX_BODY)), color_space), fragment_shader: read_depth_fragment(&fragment_shader), attribute_locations });
 	}
 	let uniform_chunk = material.map(|material| material.get_uniform_chunk()).unwrap_or("");
 	let surface_chunk = pick(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
@@ -578,6 +603,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 			surface_read_chunk = replace_shader_anchor(&surface_read_chunk, anchor, replacement);
 		}
 	}
+	let main_head_chunk = if is_dissolved { format!("{}{}", DISSOLVE_HEAD_GLSL, replace_shader_anchor(FRAGMENT_MAIN_HEAD_CHUNK, DISSOLVE_SURFACE_ANCHOR, &format!("{}{}", DISSOLVE_SURFACE_ANCHOR, DISSOLVE_SURFACE_GLSL))) } else { String::from(FRAGMENT_MAIN_HEAD_CHUNK) };
 	if is_lit {
 		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let plain_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
@@ -585,16 +611,17 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		let lit_uniform_chunk = if is_shadow_extinction { replace_shader_anchor(LIT_UNIFORM_CHUNK, "uniform sampler2DShadow shadowTexture;\n", "uniform highp sampler2D shadowTexture;\n") } else { String::from(LIT_UNIFORM_CHUNK) };
 		let lit_model_chunk = if is_reflection_share { replace_shader_anchor(lit_model_glsl!(), LIT_REFLECTED_LIGHT_ANCHOR, LIT_REFLECTED_LIGHT_GLSL) } else { String::from(lit_model_glsl!()) };
 		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_harmonics && !is_reflection && probe_features.is_none()) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
-		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, &tail_chunk] {
+		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, &main_head_chunk, LIT_MAIN_CHUNK, &tail_chunk] {
 			fragment_shader.push_str(chunk);
 		}
 	}
 	else {
-		for chunk in [uniform_chunk, &surface_read_chunk, &surface_chunk, FRAGMENT_MAIN_HEAD_CHUNK, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+		for chunk in [uniform_chunk, &surface_read_chunk, &surface_chunk, &main_head_chunk, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
 	}
 	let solid_vertex_body = if is_vertex_color { format!("{}{}", COLOR_SPACE_CHUNK, replace_shader_anchor(SOLID_VERTEX_BODY, VERTEX_COLOR_OUTPUT_ANCHOR, VERTEX_COLOR_OUTPUT_GLSL)) } else { String::from(SOLID_VERTEX_BODY) };
+	let solid_vertex_body = read_vertex_body(&solid_vertex_body);
 	let vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(&solid_vertex_body, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL) } else { solid_vertex_body };
 	Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, vertex_body), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
 }

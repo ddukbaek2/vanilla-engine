@@ -65,7 +65,7 @@ use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
-use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
+use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{read_line_cull_mode, read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -988,14 +988,18 @@ impl<'a> DrawQueue3D<'a> {
 			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item)) && read_draw_alpha_cutoff(options) > 0.0;
 			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
 			let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
+			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
+			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(options.mesh_material)) || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
 			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
 			if let Some(mesh_material) = options.mesh_material {
 				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
-				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, item.mesh.has_vertex_color, casts_shadow, is_reflection_share(item)));
+				for is_dissolved in [false, true] {
+					if !is_dissolved || is_dissolve_given {
+						mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, is_dissolved, has_morph_targets, item.mesh.has_vertex_color, casts_shadow, is_reflection_share(item)));
+					}
+				}
 				continue;
 			}
-			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
-			let is_dissolve_given = is_dissolve_paired || ToonDissolve::from_draw_options(options).read_mode_index() != 0;
 			let is_opaque_caster = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 			let has_outline = options.has_outline && item.mesh.has_outline();
 			for (is_dissolved, is_morphed) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1040,7 +1044,7 @@ impl<'a> DrawQueue3D<'a> {
 			if !is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) {
 				continue;
 			}
-			let is_dissolve_given = item.options.mesh_material.is_none() && (is_dissolve_paired || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0);
+			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
 			let surface_variant = read_line_surface_variant(item.options.mesh_material, item.options.alpha_cutoff);
 			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
 			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
