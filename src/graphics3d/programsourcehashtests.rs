@@ -390,6 +390,9 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
 	add_sources(table, "screenoutline/morph", &ToonScreenOutline::read_program_sources(gamma, true)[9..], Some(&["9"]));
 	add_sources(table, "screenoutline/dissolve", &[ToonScreenOutline::read_dissolve_program_sources(false), ToonScreenOutline::read_dissolve_program_sources(true)], Some(&["line", "morph"]));
+	for (name, is_double_sided, is_alpha_tested, is_morphed, is_dissolved) in [("doublesided", true, false, false, false), ("alphatest", false, true, false, false), ("alphatestmorph", false, true, true, false), ("alphatestdissolve", false, true, false, true), ("all", true, true, true, true)] {
+		add_sources(table, "screenoutline/surface", &[ToonScreenOutline::read_surface_program_sources(is_double_sided, is_alpha_tested, is_morphed, is_dissolved)], Some(&[name]));
+	}
 	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
 	// 배경 하늘. (원본 꼴마다, 선형 색 공간은 절차 하늘만)
 	for (path, name) in [(SkyPath::Equirectangular, "equirectangular"), (SkyPath::Cube, "cube"), (SkyPath::Filtered, "filtered"), (SkyPath::Sky, "sky")] {

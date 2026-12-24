@@ -88,6 +88,11 @@ harness = false
 name = "tooncharactershadow"
 harness = false
 
+# 선의 판의 양면과 알파 문턱 찍기 시험. (원본 tests/graphics3d/linesurfacechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "linesurface"
+harness = false
+
 # 공통 그리기 길로 그리는 스킨 모형 찍기 시험. (원본 tests/graphics3d/skinnedmodelqueuechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "skinnedmodelqueue"

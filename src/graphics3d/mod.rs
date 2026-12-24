@@ -87,6 +87,8 @@ mod ambientocclusioncolortests;
 #[cfg(all(test, target_os = "macos"))]
 mod depthrimtests;
 #[cfg(all(test, target_os = "macos"))]
+mod linesurfacetests;
+#[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
 #[cfg(all(test, target_os = "macos"))]
 mod postprocessalphatests;

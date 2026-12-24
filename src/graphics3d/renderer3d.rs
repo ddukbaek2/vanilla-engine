@@ -513,8 +513,8 @@ pub struct Renderer3D {
 	pub(crate) texture_streaming: Rc<TextureStreaming>,
 	/// 뼈 행렬 유니폼 블록의 버퍼. (뼈 행렬 96 개는 기본 블록 정점 유니폼 한도를 넘어 블록으로 올린다, 셰이딩 모형의 렌더러가 생성 때 짓는다)
 	pub(crate) joint_block_buffer: Option<JointBlockBuffer>,
-	/// 스킨 모형의 뼈 행렬 블록 버퍼 모음. (모형마다 하나, upload_drawable_joint_matrices)
-	pub(crate) joint_block_buffer_pool: JointBlockBufferPool,
+	/// 스킨 모형의 뼈 행렬 블록 버퍼 모음. (모형마다 하나, upload_drawable_joint_matrices, 그리기 줄이 선의 판을 그리는 동안 ScreenOutline 도 같이 쓴다)
+	pub(crate) joint_block_buffer_pool: Rc<JointBlockBufferPool>,
 	/// 재질 블록 갈래. (원본 #materialBlocks, 값이 같은 재질 블록은 하나, 셰이딩 모형이 재질 값을 쓴다, read_material_block_index)
 	pub(crate) material_blocks: RefCell<BlockCache>,
 	/// 그리기 줄의 깊이 먼저 그리기 중인지. (원본 #isDepthPrepass, 스텐실은 견주기만 하고 깊이 쓰기는 그리기 줄이 정한다)
@@ -566,7 +566,7 @@ impl Renderer3D {
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 			texture_streaming: Rc::new(TextureStreaming::new()),
 			joint_block_buffer: None,
-			joint_block_buffer_pool: JointBlockBufferPool::default(),
+			joint_block_buffer_pool: Rc::new(JointBlockBufferPool::default()),
 			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
 			is_depth_prepass: false,
 			draw_render_state: DrawRenderState::new("Renderer3D"),

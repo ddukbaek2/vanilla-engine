@@ -451,6 +451,11 @@ fn main() {
 		let (vertex_source, fragment_source) = ToonScreenOutline::read_dissolve_program_sources(is_morphed);
 		with_label(&format!("디졸브 선의 판 모프 {}", is_morphed), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &vanilla::TOON_ATTRIBUTE_LOCATIONS).expect("디졸브 선의 판 프로그램 링크"));
 	}
+	// 양면과 알파 시험 선의 판: 모프 타깃과 디졸브의 조합까지.
+	for variant_index in 4..16u32 {
+		let (vertex_source, fragment_source) = ToonScreenOutline::read_surface_program_sources(variant_index & 4 != 0, variant_index & 8 != 0, variant_index & 1 != 0, variant_index & 2 != 0);
+		with_label(&format!("양면과 알파 시험 선의 판 {}", variant_index), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &vanilla::TOON_ATTRIBUTE_LOCATIONS).expect("양면과 알파 시험 선의 판 프로그램 링크"));
+	}
 	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)
 	let toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));
 	let toon_count = COUNT_LIST.with(|count_list| count_list.borrow().len());

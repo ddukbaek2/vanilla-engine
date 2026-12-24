@@ -45,6 +45,12 @@ pub(crate) use joint_block_glsl_source;
 /// 뼈 행렬 블록 선언. (원본 JOINT_BLOCK_GLSL)
 pub const JOINT_BLOCK_GLSL: &str = joint_block_glsl_source!();
 
+// 시험이 세는 뼈 행렬 올리기 수. (같은 값이라 묶기만 한 것은 세지 않는다)
+#[cfg(test)]
+thread_local! {
+	pub(crate) static JOINT_UPLOAD_COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
 thread_local! {
 	/// 컨텍스트마다 살아 있는 뼈 행렬 블록 버퍼. (원본 liveBufferTable, (컨텍스트 자리, 버퍼) 를 지은 차례로, 지운 것은 뺀다, 바인딩 자리를 비우지 않게 지울 때 남은 것을 다시 묶는다)
 	static LIVE_BUFFER_LIST: RefCell<Vec<(usize, GlBuffer)>> = const { RefCell::new(Vec::new()) };
@@ -114,6 +120,8 @@ impl JointBlockBuffer {
 			}
 			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, bytes_of(source));
 		}
+		#[cfg(test)]
+		JOINT_UPLOAD_COUNT.with(|upload_count| upload_count.set(upload_count.get() + 1));
 		last_values[..count].copy_from_slice(source);
 		self.last_count.set(count);
 	}

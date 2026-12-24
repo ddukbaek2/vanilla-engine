@@ -134,6 +134,19 @@ pub struct MaterialBase {
 }
 
 //==============================================================================
+/// 셰이더를 든 재질을 이름과 번호로 찍기. (재질 참조를 담은 꼴의 Debug)
+//==============================================================================
+impl std::fmt::Debug for dyn MeshMaterial + '_ {
+	//==============================================================================
+	/// 이름과 번호를 쓴다.
+	//==============================================================================
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let material_base = self.get_material_base();
+		write!(formatter, "MeshMaterial({:?}, {})", material_base.get_name(), material_base.get_id())
+	}
+}
+
+//==============================================================================
 /// 셰이더를 든 재질. (메시 꼴 그리기에서 자기 셰이더로 그리는 재질, 그리기 꼴의 mesh_material 에 준다)
 /// - LitMaterial("vanilla/litMesh"), UnlitMaterial("vanilla/unlit")이 이것이다. 원본은 MaterialBase 가 이 함수들을 들고 재질이 덮어쓴다. (getShader 가 null 이면 렌더러의 셰이더)
 /// - 게임 재질은 LitMaterial 을 담고 이 함수들을 그 재질로 넘기면 값과 셰이더를 그대로 물려받는다. 새 셰이딩 모형은 자기 Shader 와 재질 블록 칸, 텍스처를 준다.

@@ -55,7 +55,9 @@
 //! <!-- image: toon-style.webp -->
 //==============================================================================
 use crate::core::glcontext::GlContext;
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::rc::Rc;
 use crate::core::gluniform::GlUniformF64;
 
 use crate::base::matrix4::Matrix4;
@@ -67,7 +69,8 @@ use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, 
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
-use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
+use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, JointBlockBufferPool, JOINT_BLOCK_GLSL, MORPH_WEIGHT_VECTOR_COUNT};
+use crate::graphics3d::materialbase::{CullMode, MeshMaterial};
 use crate::graphics3d::GlFramebuffer;
 use crate::graphics3d::shader::ShaderPassSources;
 use crate::core::qualitysettings::QualityItem;
@@ -88,9 +91,21 @@ const COMPOSITE_DEPTH_TEXTURE_UNIT: u32 = 7;
 const LINE_MORPH_TEXTURE_UNIT: u32 = 22;
 /// 디졸브 마스크로 읽는 컨트롤 텍스처 유닛. (디졸브 선의 판만 쓴다, 툰 렌더러의 컨트롤 텍스처와 같은 유닛)
 const LINE_CONTROL_TEXTURE_UNIT: u32 = 21;
-/// 선의 판 변형 번호의 모프 비트와 디졸브 비트. (ensure_line_variant)
-const LINE_VARIANT_MORPH: usize = 1;
-const LINE_VARIANT_DISSOLVE: usize = 2;
+/// 알파 시험이 읽는 텍스처의 유닛. (알파 시험 선의 판만 쓴다, 툰 렌더러의 바탕 텍스처와 얼굴 그림자 맵과 같은 유닛)
+const LINE_BASE_COLOR_TEXTURE_UNIT: u32 = 4;
+const LINE_OPACITY_TEXTURE_UNIT: u32 = 20;
+/// 선의 판 변형 번호의 모프 비트. (ensure_line_variant)
+pub(crate) const LINE_VARIANT_MORPH: usize = 1;
+/// 선의 판 변형 번호의 디졸브 비트.
+pub(crate) const LINE_VARIANT_DISSOLVE: usize = 2;
+/// 선의 판 변형 번호의 양면 비트. (뒷면을 그리는 재질, 노멀을 보이는 쪽으로 뒤집는다)
+pub(crate) const LINE_VARIANT_DOUBLE_SIDED: usize = 4;
+/// 선의 판 변형 번호의 알파 시험 비트. (몸이 버리는 화소를 선의 판에서도 버린다)
+pub(crate) const LINE_VARIANT_ALPHA_TEST: usize = 8;
+/// 변형 번호의 수. (네 비트의 합)
+const LINE_VARIANT_COUNT: usize = 16;
+/// 갈래를 넣은 선의 판 프로그램이 읽는 텍스처의 유닛. (샘플러 이름, 유닛)
+const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 4] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT)];
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -180,18 +195,28 @@ pub struct LineDrawOptions<'a> {
 	pub dissolve_noise_scale: f64,
 	/// 컨트롤 텍스처. (dissolve_mode 가 Mask 일 때 A 를 읽는다, None 이면 흰색, 원본 controlTexture)
 	pub control_texture: Option<GlTexture>,
-	/// 마스크의 텍스처 좌표 옮김. ([u 옮김, v 옮김, u 배, v 배], 기본 [0, 0, 1, 1], 원본 uvTransform)
+	/// 마스크와 바탕 텍스처의 텍스처 좌표 옮김. ([u 옮김, v 옮김, u 배, v 배], 기본 [0, 0, 1, 1], 원본 uvTransform)
 	pub uv_transform: [f64; 4],
-	/// 마스크의 상자 투영 배. (0 이면 끔, 원본 boxProjectionScale)
+	/// 마스크와 툰 바탕 텍스처의 상자 투영 배. (0 이면 끔, 원본 boxProjectionScale)
 	pub box_projection_scale: f64,
+	/// 셰이더를 든 재질. (ToonDrawOptions 의 mesh_material 과 같은 것을 주면 양면 재질의 뒷면을 그리고 재질의 알파 문턱으로 구멍을 뚫는다, None 이면 툰, 원본 material)
+	pub mesh_material: Option<&'a dyn MeshMaterial>,
+	/// 불투명도가 그보다 작은 화소를 버린다. (ToonDrawOptions 의 alpha_cutoff 와 같은 것, 0 이면 셰이더를 든 재질의 문턱, 원본 alphaCutoff)
+	pub alpha_cutoff: f64,
+	/// 알파 시험이 보는 불투명도. (기본 1, 원본 alpha)
+	pub alpha: f64,
+	/// 알파 시험이 알파를 읽는 틴트 색. ([r, g, b, a], 기본 흰색, 원본 tintColor)
+	pub tint_color: [f64; 4],
+	/// 알파 시험이 읽는 바탕색 텍스처. (None 이면 셰이더를 든 재질의 것, 툰이면 흰색, 원본 baseColorTexture)
+	pub base_color_texture: Option<GlTexture>,
 }
 
 impl Default for LineDrawOptions<'_> {
 	//==============================================================================
-	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬, 디졸브 끔)
+	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬, 디졸브 끔, 앞면만, 알파 시험 끔)
 	//==============================================================================
 	fn default() -> Self {
-		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0 }
+		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0, mesh_material: None, alpha_cutoff: 0.0, alpha: 1.0, tint_color: [1.0; 4], base_color_texture: None }
 	}
 }
 
@@ -276,7 +301,7 @@ pub struct LineTarget {
 }
 
 //==============================================================================
-/// 모프나 디졸브를 넣은 선의 판 프로그램 칸. (원본 #lineVariants 의 칸)
+/// 갈래를 넣은 선의 판 프로그램 칸. (원본 #lineVariants 의 칸)
 //==============================================================================
 struct LineVariant {
 	program: ShaderProgram,
@@ -353,11 +378,11 @@ struct SavedState {
 //==============================================================================
 pub struct ScreenOutline {
 	line_program: ShaderProgram,
-	/// 모프나 디졸브를 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_MORPH 와 LINE_VARIANT_DISSOLVE 의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
-	line_variants: [Option<Result<LineVariant, String>>; 4],
+	/// 모프, 디졸브, 양면, 알파 시험을 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_ 비트의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
+	line_variants: [Option<Result<LineVariant, String>>; LINE_VARIANT_COUNT],
 	/// 미리 짓기가 컴파일을 맡겨 둔 선의 판 프로그램. (원본 #pendingLinePrograms, 같은 자리, ToonRenderer::prewarm_draw_queue, 처음 그런 그리기나 prepare_morph_program, prepare_dissolve_program 이 끝내 쓴다)
-	pending_line_programs: [Option<ShaderProgram>; 4],
-	/// 디졸브 마스크를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
+	pending_line_programs: [Option<ShaderProgram>; LINE_VARIANT_COUNT],
+	/// 디졸브 마스크나 알파 시험의 텍스처를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
 	white_texture: Option<GlTexture>,
 	/// 이번 프레임의 보기와 투영. (모프, 디졸브 선의 판에 올린다)
 	line_view_projection_matrix: Matrix4,
@@ -409,8 +434,10 @@ pub struct ScreenOutline {
 	line_color_table: Vec<u8>,
 	line_color_count: u32,
 	line_color_texture: Option<GlTexture>,
-	/// 뼈 행렬 유니폼 블록의 버퍼. (JointBlock)
+	/// 뼈 행렬 유니폼 블록의 버퍼. (JointBlock, 렌더러의 버퍼를 빌리지 않는 그리기)
 	joint_block_buffer: JointBlockBuffer,
+	/// 스킨 모형의 뼈 행렬 버퍼를 빌릴 렌더러의 모음과 그 프레임 번호. (원본 #jointBlockRenderer, 그리기 줄이 선의 판을 그리는 동안만, set_joint_block_source)
+	joint_block_source: Option<(Rc<JointBlockBufferPool>, u64)>,
 	is_line_color_table_dirty: bool,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, HDR 출력에서 선 색을 선형으로 바꾸는 곡선)
 	color_space: ColorSpace,
@@ -600,8 +627,35 @@ impl ScreenOutline {
 	/// ```
 	//==============================================================================
 	pub fn read_dissolve_program_sources(is_morphed: bool) -> (String, String) {
-		let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, true));
-		(String::from(vertex_shader), String::from(fragment_shader))
+		let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, true, false, false));
+		(vertex_shader.into_owned(), fragment_shader.into_owned())
+	}
+
+	//==============================================================================
+	/// 양면이나 알파 시험을 넣은 선의 판 셰이더 소스 반환. (원본 readSurfaceProgramSources, 뒷면을 그리는 재질이나 알파 문턱을 준 그리기를 선의 판에 그리는 프로그램, ShaderWarmer 로 미리 링크할 때)
+	///
+	/// # 인자
+	/// - `is_double_sided`: 뒷면을 그리는 재질(면 버리기가 Back 이 아닌 LitMaterial, UnlitMaterial)인지.
+	/// - `is_alpha_tested`: 알파 문턱(alpha_cutoff)을 준 그리기인지.
+	/// - `is_morphed`: 모프 타깃도 거는지. (원본 기본 false)
+	/// - `is_dissolved`: 디졸브도 넣는지. (원본 기본 false)
+	///
+	/// # 돌려줌
+	/// (정점 셰이더, 조각 셰이더) 소스.
+	///
+	/// # 예제
+	/// 양면 나뭇잎을 쓰는 장면의 선의 판을 미리 링크할 목록에 넣기
+	/// ```rust
+	/// use vanilla::ScreenOutline;
+	///
+	/// let (vertex_source, fragment_source) = ScreenOutline::read_surface_program_sources(true, true, false, false);
+	/// assert!(vertex_source.contains("alphaTestUv"));
+	/// assert!(fragment_source.contains("gl_FrontFacing") && fragment_source.contains("discard"));
+	/// ```
+	//==============================================================================
+	pub fn read_surface_program_sources(is_double_sided: bool, is_alpha_tested: bool, is_morphed: bool, is_dissolved: bool) -> (String, String) {
+		let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, is_double_sided, is_alpha_tested));
+		(vertex_shader.into_owned(), fragment_shader.into_owned())
 	}
 
 	//==============================================================================
@@ -641,8 +695,8 @@ impl ScreenOutline {
 		let empty_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl)? };
 		Ok(ScreenOutline {
 			line_program,
-			line_variants: [None, None, None, None],
-			pending_line_programs: [None, None, None, None],
+			line_variants: std::array::from_fn(|_| None),
+			pending_line_programs: std::array::from_fn(|_| None),
 			white_texture: None,
 			line_view_projection_matrix: Matrix4::create_identity(),
 			seed_program,
@@ -683,6 +737,7 @@ impl ScreenOutline {
 			line_color_count: 0,
 			line_color_texture: None,
 			joint_block_buffer,
+			joint_block_source: None,
 			is_line_color_table_dirty: false,
 			color_space: options.color_space,
 		})
@@ -1321,7 +1376,7 @@ impl ScreenOutline {
 			self.add_drawn_distance(mesh, &model_matrix);
 			let instance_line_id = instance.line_id.unwrap_or(line_id);
 			instance_data.extend_from_slice(&model_matrix.elements);
-			instance_data.extend_from_slice(&[(instance_line_id as f64) as f32, 0.0, 0.0, 1.0]);
+			instance_data.extend_from_slice(&[(instance_line_id as f64) as f32, 0.0, 0.0, instance.tint_color[3] as f32]); // 끝 칸은 알파 시험이 읽는 틴트 알파.
 			instance_count += 1;
 		}
 		if instance_count > 0 {
@@ -1441,13 +1496,15 @@ impl ScreenOutline {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>) {
-		// 모프 가중치나 디졸브를 쓰는 그리기는 그 갈래를 넣은 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (툰 몸과 같은 가림, read_active_morph_weights, ToonDissolve::read_amount)
+		// 모프 가중치, 디졸브, 양면, 알파 시험을 쓰는 그리기는 그 갈래를 넣은 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (몸과 같은 가림, read_active_morph_weights, ToonDissolve::read_amount, read_line_surface_variant)
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
 		let is_dissolved = dissolve.read_amount() > 0.0;
-		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) + (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 });
+		let surface_variant = read_line_surface_variant(options.mesh_material, options.alpha_cutoff);
+		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
+		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
 		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
-		if is_dissolved && is_variant && dissolve.read_mask_texture().is_none() {
+		if is_variant && (is_alpha_tested || is_dissolved && dissolve.read_mask_texture().is_none()) {
 			self.ensure_white_texture(gl);
 		}
 		let white_texture = self.white_texture;
@@ -1466,6 +1523,9 @@ impl ScreenOutline {
 			}
 			if is_dissolved {
 				ScreenOutline::upload_line_dissolve_uniforms(gl, &line_variant.program, &dissolve, white_texture);
+			}
+			if is_alpha_tested {
+				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, &options, white_texture);
 			}
 		}
 		let is_skinned = mesh.is_skinned() && options.joint_matrices.is_some();
@@ -1515,7 +1575,11 @@ impl ScreenOutline {
 				gl.uniform_1_f64(line_program.get_uniform_location(gl, "lineFlags").as_ref(), line_flags);
 			}
 			if let (true, Some(joint_matrices)) = (is_skinned, options.joint_matrices) {
-				self.joint_block_buffer.upload(gl, joint_matrices);
+				// 스킨 모형의 드로어블은 몸과 그림자가 쓰는 렌더러의 모형마다 버퍼를 같이 쓴다. (그 프레임에 이미 올렸으면 묶기만 한다)
+				let is_shared = mesh.is_skinned_drawable && self.joint_block_source.as_ref().is_some_and(|(pool, frame_number)| pool.upload(gl, joint_matrices, *frame_number));
+				if !is_shared {
+					self.joint_block_buffer.upload(gl, joint_matrices);
+				}
 			}
 			if index_count == 0 {
 				if !is_base_program {
@@ -1526,10 +1590,22 @@ impl ScreenOutline {
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CW);
 			}
+			// 몸이 뒷면을 그리는 재질은 선의 판에도 뒷면을 그린다. (면 버리기 Off 는 양면, Front 는 뒷면만)
+			let cull_mode = read_line_cull_mode(options.mesh_material);
+			match cull_mode {
+				CullMode::Off => crate::core::glstatecache::disable(gl, glow::CULL_FACE),
+				CullMode::Front => crate::core::glstatecache::cull_face(gl, glow::FRONT),
+				CullMode::Back => {}
+			}
 			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(4);
 			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
+			match cull_mode {
+				CullMode::Off => crate::core::glstatecache::enable(gl, glow::CULL_FACE),
+				CullMode::Front => crate::core::glstatecache::cull_face(gl, glow::BACK),
+				CullMode::Back => {}
+			}
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CCW);
 			}
@@ -1540,7 +1616,7 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
-	/// 모프나 디졸브를 넣은 선의 판 프로그램 짓기. (원본 readLineVariant, 없으면 짓는다, 샘플러는 모프 유닛과 컨트롤 텍스처 유닛)
+	/// 갈래를 넣은 선의 판 프로그램 짓기. (원본 readLineVariant, 없으면 짓는다, 샘플러는 모프, 컨트롤, 바탕, 오파시티 텍스처 유닛)
 	/// - 짓지 못하면 한 번 알리고 그 뒤로는 그 갈래 없이 그린다. (원본은 던진다)
 	///
 	/// # 돌려줌
@@ -1555,7 +1631,7 @@ impl ScreenOutline {
 				}
 				None => {
 					let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-					ShaderProgram::create_with_attribute_locations(gl, vertex_shader, fragment_shader, &read_line_attribute_locations())
+					ShaderProgram::create_with_attribute_locations(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations())
 				}
 			};
 			self.line_variants[variant_index] = Some(match built {
@@ -1563,7 +1639,7 @@ impl ScreenOutline {
 					unsafe {
 						let previous_program = crate::graphics3d::read_program_binding(gl);
 						program.use_program(gl);
-						for (name, unit) in [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT)] {
+						for (name, unit) in LINE_SAMPLER_UNIT_LIST {
 							if let Some(location) = program.get_uniform_location(gl, name) {
 								gl.uniform_1_i32(Some(&location), unit as i32);
 							}
@@ -1573,7 +1649,7 @@ impl ScreenOutline {
 					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
 				}
 				Err(error) => {
-					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
+					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
 					Err(error)
 				}
 			});
@@ -1582,10 +1658,19 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
-	/// 모프나 디졸브를 넣은 선의 판 프로그램 미리 짓기. (원본 prepareLineProgram, 짓지 못하면 false)
+	/// 갈래를 넣은 선의 판 프로그램 미리 짓기. (원본 prepareLineProgram, 변형 번호는 LINE_VARIANT_ 비트의 합, 짓지 못하면 false)
 	//==============================================================================
-	pub(crate) fn prepare_line_program(&mut self, gl: &GlContext, is_morphed: bool, is_dissolved: bool) -> bool {
-		self.ensure_line_variant(gl, read_line_variant_index(is_morphed, is_dissolved))
+	pub(crate) fn prepare_line_program(&mut self, gl: &GlContext, variant_index: usize) -> bool {
+		self.ensure_line_variant(gl, variant_index)
+	}
+
+	//==============================================================================
+	/// 스킨 모형의 뼈 행렬 버퍼를 빌릴 렌더러의 모음 정하기. (원본 setJointBlockRenderer, 그리기 줄이 선의 판을 그리기 앞에 주고 끝나면 None 으로 뺀다)
+	/// - 스킨 모형(SkinnedModel)의 드로어블은 몸, 그림자, 깊이 먼저 그리기가 쓰는 렌더러의 모형마다 버퍼를 같이 쓴다. 그래서 선의 판을 켜도 뼈 행렬은 자세가 바뀐 프레임에 한 번만 올린다.
+	/// - 주지 않으면(줄 없이 이 객체만으로 그릴 때) 이 객체의 버퍼 하나에 올린다.
+	//==============================================================================
+	pub(crate) fn set_joint_block_source(&mut self, joint_block_source: Option<(Rc<JointBlockBufferPool>, u64)>) {
+		self.joint_block_source = joint_block_source;
 	}
 
 	//==============================================================================
@@ -1612,7 +1697,7 @@ impl ScreenOutline {
 	/// ```
 	//==============================================================================
 	pub fn prepare_morph_program(&mut self, gl: &GlContext) -> bool {
-		self.prepare_line_program(gl, true, false)
+		self.prepare_line_program(gl, LINE_VARIANT_MORPH)
 	}
 
 	//==============================================================================
@@ -1640,22 +1725,53 @@ impl ScreenOutline {
 	/// ```
 	//==============================================================================
 	pub fn prepare_dissolve_program(&mut self, gl: &GlContext, is_morphed: bool) -> bool {
-		self.prepare_line_program(gl, is_morphed, true)
+		self.prepare_line_program(gl, read_line_variant_index(is_morphed, true, false, false))
 	}
 
 	//==============================================================================
-	/// 모프나 디졸브를 넣은 선의 판 프로그램의 컴파일 맡기기. (원본 startLineProgramBuild, ToonRenderer::prewarm_draw_queue 의 맡기는 길이 부른다, 이미 지었거나 맡겼으면 하지 않는다)
+	/// 양면이나 알파 시험을 넣은 선의 판 프로그램 미리 짓기. (처음 그런 그리기의 멈춤을 피할 때, 원본 prepareSurfaceProgram)
+	/// - 그리기 줄의 미리 짓기(ToonRenderer::prewarm_draw_queue)는 선의 판에 그런 것이 담겼으면 이것을 맡아 짓는다. 그리기 줄 없이 그리는 게임이 부른다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `is_double_sided`: 뒷면을 그리는 재질인지.
+	/// - `is_alpha_tested`: 알파 문턱을 준 그리기인지.
+	/// - `is_morphed`: 모프 타깃도 거는지. (원본 기본 false)
+	/// - `is_dissolved`: 디졸브도 넣는지. (원본 기본 false)
+	///
+	/// # 돌려줌
+	/// 짓지 못하면 false. (넷 다 거짓이면 늘 지어져 있는 기본 선의 판이라 true)
+	///
+	/// # 예제
+	/// 양면 나뭇잎을 불러온 뒤 선의 판을 미리 짓기
+	/// ```rust,no_run
+	/// use vanilla::ScreenOutline;
+	///
+	/// fn prepare(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut screen_outline = ScreenOutline::new(gl)?;
+	/// 	assert!(screen_outline.prepare_surface_program(gl, true, true, false, false), "surface line program is not ready");
+	/// 	screen_outline.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn prepare_surface_program(&mut self, gl: &GlContext, is_double_sided: bool, is_alpha_tested: bool, is_morphed: bool, is_dissolved: bool) -> bool {
+		let variant_index = read_line_variant_index(is_morphed, is_dissolved, is_double_sided, is_alpha_tested);
+		variant_index == 0 || self.prepare_line_program(gl, variant_index)
+	}
+
+	//==============================================================================
+	/// 갈래를 넣은 선의 판 프로그램의 컴파일 맡기기. (원본 startLineProgramBuild, ToonRenderer::prewarm_draw_queue 의 맡기는 길이 부른다, 이미 지었거나 맡겼으면 하지 않는다)
 	///
 	/// # 돌려줌
 	/// 새로 맡겼으면 true.
 	//==============================================================================
-	pub(crate) fn start_line_program_build(&mut self, gl: &GlContext, is_morphed: bool, is_dissolved: bool) -> bool {
-		let variant_index = read_line_variant_index(is_morphed, is_dissolved);
+	pub(crate) fn start_line_program_build(&mut self, gl: &GlContext, variant_index: usize) -> bool {
 		if self.line_variants[variant_index].is_some() || self.pending_line_programs[variant_index].is_some() {
 			return false;
 		}
 		let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-		match ShaderProgram::create_deferred(gl, vertex_shader, fragment_shader, &read_line_attribute_locations()) {
+		match ShaderProgram::create_deferred(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations()) {
 			Ok(pending_program) => {
 				self.pending_line_programs[variant_index] = Some(pending_program);
 				true
@@ -1677,14 +1793,54 @@ impl ScreenOutline {
 				let offset = index * 4;
 				gl.uniform_4_f64(line_program.get_uniform_location(gl, name).as_ref(), values[offset], values[offset + 1], values[offset + 2], values[offset + 3]);
 			}
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LINE_CONTROL_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, dissolve.read_mask_texture().or(white_texture));
+		}
+		ScreenOutline::bind_line_texture(gl, LINE_CONTROL_TEXTURE_UNIT, dissolve.read_mask_texture().or(white_texture));
+	}
+
+	//==============================================================================
+	/// 선의 판이 읽을 텍스처 묶기. (원본 bindLineTexture, 흰 텍스처와 스트리밍 단계는 부르는 쪽이 고른다)
+	//==============================================================================
+	fn bind_line_texture(gl: &GlContext, unit: u32, texture: Option<GlTexture>) {
+		unsafe {
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, texture);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
 	}
 
 	//==============================================================================
-	/// 1 x 1 흰 텍스처가 있게 하기. (원본 createWhiteTexture, 디졸브 선의 판의 마스크를 주지 않은 그리기, 짓지 못하면 None 이라 다음에 다시 짓는다)
+	/// 알파 시험 유니폼 올리기와 텍스처 묶기. (원본 uploadLineAlphaTestUniforms, 그 프로그램을 쓴 뒤, 값은 몸의 재질 블록과 같다)
+	/// - 툰은 그리기 꼴의 바탕 텍스처와 상자 투영, 셰이더를 든 재질은 재질의 불투명도, 바탕 텍스처, 오파시티 맵이다. 머티리얼 표면 조각이 바꾼 알파는 들지 않는다. (알파 시험 그림자 깊이와 같다)
+	//==============================================================================
+	fn upload_line_alpha_test_uniforms(gl: &GlContext, line_program: &ShaderProgram, options: &LineDrawOptions, white_texture: Option<GlTexture>) {
+		let mut opacity = options.alpha * options.tint_color[3];
+		let mut box_projection_scale = 0.0;
+		let mut base_color_texture = options.base_color_texture;
+		let mut opacity_texture = None;
+		if let Some(mesh_material) = options.mesh_material {
+			opacity *= mesh_material.get_opacity();
+			for (uniform_name, texture) in mesh_material.read_mesh_texture_list() {
+				match uniform_name.as_ref() {
+					"baseColorTexture" => base_color_texture = base_color_texture.or(texture),
+					"opacityTexture" => opacity_texture = texture,
+					_ => {}
+				}
+			}
+		}
+		else if base_color_texture.is_some() {
+			box_projection_scale = options.box_projection_scale.max(0.0);
+		}
+		let uv_transform = options.uv_transform;
+		unsafe {
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "alphaTestSettings").as_ref(), read_line_alpha_cutoff(options.mesh_material, options.alpha_cutoff), opacity, box_projection_scale, 0.0);
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "alphaTestUvTransform").as_ref(), uv_transform[0], uv_transform[1], uv_transform[2], uv_transform[3]);
+		}
+		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, base_color_texture.or(white_texture));
+		ScreenOutline::bind_line_texture(gl, LINE_OPACITY_TEXTURE_UNIT, opacity_texture.or(white_texture));
+	}
+
+	//==============================================================================
+	/// 1 x 1 흰 텍스처가 있게 하기. (원본 createWhiteTexture, 디졸브 선의 판의 마스크나 알파 시험 선의 판의 텍스처를 주지 않은 그리기, 짓지 못하면 None 이라 다음에 다시 짓는다)
 	//==============================================================================
 	fn ensure_white_texture(&mut self, gl: &GlContext) {
 		if self.white_texture.is_none() {
@@ -2558,35 +2714,110 @@ fn read_line_attribute_locations() -> Vec<(&'static str, u32)> {
 }
 
 //==============================================================================
-/// 선의 판 변형 번호. (LINE_VARIANT_MORPH 와 LINE_VARIANT_DISSOLVE 의 합, 0 은 기본 선의 판)
+/// 선의 판 변형 번호. (LINE_VARIANT_ 비트의 합, 0 은 기본 선의 판)
 //==============================================================================
-fn read_line_variant_index(is_morphed: bool, is_dissolved: bool) -> usize {
-	(if is_morphed { LINE_VARIANT_MORPH } else { 0 }) + (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 })
+fn read_line_variant_index(is_morphed: bool, is_dissolved: bool, is_double_sided: bool, is_alpha_tested: bool) -> usize {
+	[(is_morphed, LINE_VARIANT_MORPH), (is_dissolved, LINE_VARIANT_DISSOLVE), (is_double_sided, LINE_VARIANT_DOUBLE_SIDED), (is_alpha_tested, LINE_VARIANT_ALPHA_TEST)].iter().filter(|(is_enabled, _)| *is_enabled).map(|(_, variant_bit)| variant_bit).sum()
+}
+
+//==============================================================================
+/// 선의 판이 따를 면 버리기. (셰이더를 든 재질의 것, 툰 몸은 재질의 면 버리기를 읽지 않고 늘 앞면만 그려 Back)
+//==============================================================================
+pub(crate) fn read_line_cull_mode(mesh_material: Option<&dyn MeshMaterial>) -> CullMode {
+	mesh_material.map_or(CullMode::Back, |mesh_material| mesh_material.get_material_base().get_cull_mode())
+}
+
+//==============================================================================
+/// 선의 판의 알파 시험 문턱. (그리기 꼴이 준 것이 먼저, 셰이더를 든 재질이면 재질의 문턱, 0 이면 끔, 몸의 read_draw_alpha_cutoff 와 같은 차례)
+//==============================================================================
+fn read_line_alpha_cutoff(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64) -> f64 {
+	if alpha_cutoff > 0.0 { alpha_cutoff } else { mesh_material.map_or(0.0, |mesh_material| mesh_material.read_mesh_alpha_cutoff()) }
+}
+
+//==============================================================================
+/// 그리기 꼴이 고르는 선의 판의 양면과 알파 시험 비트. (원본 readLineSurfaceVariant, 몸이 뒷면을 그리거나 화소를 버리는 것과 같은 조건, 그리기 줄의 묶기와 미리 짓기도 읽는다)
+/// - 양면은 셰이더를 든 재질(LitMaterial, UnlitMaterial)의 면 버리기가 Back 이 아닐 때다.
+/// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다.
+//==============================================================================
+pub(crate) fn read_line_surface_variant(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64) -> usize {
+	read_line_variant_index(false, false, read_line_cull_mode(mesh_material) != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0)
 }
 
 //==============================================================================
 /// 선의 판 변형의 (정점, 조각) 소스. (원본 composeLineVertexShader 와 composeLineFragmentShader)
+/// - 모프와 디졸브는 지어 둔 글이고, 양면과 알파 시험은 그 글에 갈래의 글을 끼운다. (켜지 않으면 글이 바이트까지 그대로다)
 //==============================================================================
-fn read_line_variant_sources(variant_index: usize) -> (&'static str, &'static str) {
-	match (variant_index & LINE_VARIANT_MORPH != 0, variant_index & LINE_VARIANT_DISSOLVE != 0) {
+fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
+	let is_morphed = variant_index & LINE_VARIANT_MORPH != 0;
+	let is_dissolved = variant_index & LINE_VARIANT_DISSOLVE != 0;
+	let is_alpha_tested = variant_index & LINE_VARIANT_ALPHA_TEST != 0;
+	let (vertex_shader, fragment_shader) = match (is_morphed, is_dissolved) {
 		(false, false) => (LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER),
 		(true, false) => (LINE_MORPH_VERTEX_SHADER, LINE_FRAGMENT_SHADER),
 		(false, true) => (LINE_DISSOLVE_VERTEX_SHADER, LINE_DISSOLVE_FRAGMENT_SHADER),
 		(true, true) => (LINE_MORPH_DISSOLVE_VERTEX_SHADER, LINE_DISSOLVE_FRAGMENT_SHADER),
+	};
+	let mut vertex_shader = Cow::Borrowed(vertex_shader);
+	let mut fragment_shader = Cow::Borrowed(fragment_shader);
+	if is_alpha_tested {
+		let uv_line = if is_dissolved { "" } else { "in vec4 vertexUv;\n" };
+		let position_name = if is_morphed { "morphedPosition" } else { "vertexPosition" };
+		let head_text = format!("{}{}{}", uv_line, ALPHA_TEST_VERTEX_HEAD_GLSL, JOINT_BLOCK_GLSL);
+		let main_text = format!("\talphaTestUv = vertexUv.xy;\n\talphaTestPosition = {};\n\talphaTestTint = (instanced < 0.5 ? 1.0 : instanceTint.a) * mix(1.0, vertexColor.a, alphaTestSettings.w);\n\tmat4 skinMatrix = readSkinMatrix();\n", position_name);
+		vertex_shader = Cow::Owned(vertex_shader.replacen(JOINT_BLOCK_GLSL, &head_text, 1).replacen("\tmat4 skinMatrix = readSkinMatrix();\n", &main_text, 1));
+		let dissolve_head = if is_dissolved { concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!()) } else { "" };
+		let dissolve_lines = if is_dissolved { "\tapplyDissolve(readDissolveValue());\n" } else { "" };
+		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", ALPHA_TEST_FRAGMENT_GLSL, dissolve_head, dissolve_lines);
+		fragment_shader = Cow::Owned(LINE_FRAGMENT_SHADER.replacen("void main() {\n", &fragment_text, 1));
 	}
+	if variant_index & LINE_VARIANT_DOUBLE_SIDED != 0 {
+		fragment_shader = Cow::Owned(fragment_shader.replacen("normalize(worldNormal)", "normalize(gl_FrontFacing ? worldNormal : -worldNormal)", 1));
+	}
+	(vertex_shader, fragment_shader)
 }
 
 //==============================================================================
 /// DepthNormals 패스의 소스 읽기. (원본 readDepthNormalsProgramSources, 선의 판에 노멀, 선 번호, 깊이를 그리는 프로그램, 셰이더가 ShaderPass::DepthNormals 로 낸다)
 /// - 재질의 셰이더가 이 패스를 내면 그리기 줄이 그 그리기를 선의 판에 그린다. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 URP 의 DepthNormals 패스)
-/// - 지금 엔진 셰이더 가운데 vanilla/toon 이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프면 모프, 디졸브면 디졸브 선의 판 프로그램)과 글이 바이트까지 같다.
+/// - 엔진 셰이더 셋(vanilla/toon, vanilla/litMesh, vanilla/unlit)이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프, 디졸브, 알파 시험을 켠 것도)과 글이 바이트까지 같다.
 //==============================================================================
-pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool) -> ShaderPassSources {
-	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved));
-	ShaderPassSources { vertex_shader: String::from(vertex_shader), fragment_shader: String::from(fragment_shader), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
+pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool, is_alpha_tested: bool) -> ShaderPassSources {
+	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, false, is_alpha_tested));
+	ShaderPassSources { vertex_shader: vertex_shader.into_owned(), fragment_shader: fragment_shader.into_owned(), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
 }
 
 // @shaders-begin
+/// 알파 시험 선의 판의 정점 셰이더 선언. (원본 ALPHA_TEST_VERTEX_HEAD_GLSL, main 앞에 두고, 값은 read_line_variant_sources 가 main 안에 끼운다)
+const ALPHA_TEST_VERTEX_HEAD_GLSL: &str = "in vec4 vertexColor;
+// 알파 시험. (x 문턱, y 불투명도와 틴트 알파를 곱한 것, z 바탕 텍스처의 상자 투영 배, 0 이면 끔, w 꼭짓점 색의 알파를 곱할지)
+uniform vec4 alphaTestSettings;
+out vec2 alphaTestUv;
+out vec3 alphaTestPosition;
+out float alphaTestTint;
+";
+/// 알파 시험 선의 판의 조각 셰이더 글. (원본 ALPHA_TEST_FRAGMENT_GLSL, 툰과 메시 셰이더의 알파 시험 그림자 깊이와 같은 불투명도: 불투명도 x 틴트 알파 x 바탕 텍스처 알파 x 오파시티 맵, 주지 않은 텍스처는 흰 텍스처)
+/// - 텍스처는 버리기 앞에서 읽는다. (버린 뒤의 미분은 정해지지 않는다)
+const ALPHA_TEST_FRAGMENT_GLSL: &str = "in vec2 alphaTestUv;
+in vec3 alphaTestPosition;
+in float alphaTestTint;
+uniform sampler2D baseColorTexture;
+uniform sampler2D opacityTexture;
+// 알파 시험. (x 문턱, y 불투명도와 틴트 알파를 곱한 것, z 바탕 텍스처의 상자 투영 배, 0 이면 끔, w 꼭짓점 색의 알파를 곱할지)
+uniform vec4 alphaTestSettings;
+// 바탕 텍스처의 텍스처 좌표 옮김. (몸의 uvTransform)
+uniform vec4 alphaTestUvTransform;
+float readAlphaTestOpacity() {
+	vec2 uv = alphaTestUv * alphaTestUvTransform.zw + alphaTestUvTransform.xy;
+	if (alphaTestSettings.z > 0.0) {
+		vec3 localFace = abs(cross(dFdx(alphaTestPosition), dFdy(alphaTestPosition)));
+		localFace += vec3(0.002, 0.001, 0.0) * (localFace.x + localFace.y + localFace.z);
+		vec2 boxUv = localFace.x >= localFace.y && localFace.x >= localFace.z ? alphaTestPosition.zy : (localFace.y >= localFace.z ? alphaTestPosition.xz : alphaTestPosition.xy);
+		uv = boxUv * alphaTestSettings.z * alphaTestUvTransform.zw + alphaTestUvTransform.xy;
+	}
+	return alphaTestSettings.y * alphaTestTint * texture(baseColorTexture, uv).a * texture(opacityTexture, uv).r;
+}
+";
+
 /// 선의 판에 노멀과 선 번호를 그리는 정점 셰이더. (원본 composeLineVertexShader 의 두 판, 툰 렌더러의 몸 버텍스 어레이를 그대로 쓴다)
 /// - instanceLineIds: 0 이면 공통 번호, 1 이면 틴트 칸의 x (draw_mesh_instanced 가 담은 것), 2 면 인스턴스 버퍼의 instanceLineId (draw_mesh_instance_buffer).
 /// - 모프 판은 모프 타깃(TOON_MORPH_GLSL)을 뼈대보다 먼저 건다. (툰 몸과 같은 자리, 같은 노멀, 모서리 어둠이 읽는 판도 이것) 모프가 없는 판은 모프를 넣기 전과 글이 바이트까지 같다.

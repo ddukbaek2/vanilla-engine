@@ -226,7 +226,7 @@ pub struct ShaderProgramRequest<'a> {
 	pub is_lod_faded: bool,
 	/// 모서리 어둠 몸인지.
 	pub is_ambient_occlusion: bool,
-	/// 알파 시험 그림자 깊이인지. (shadow_caster 패스)
+	/// 알파 시험을 하는지. (shadow_caster 와 depth_normals 패스)
 	pub is_alpha_tested: bool,
 	/// 색 공간. (None 이면 엔진의 색 공간)
 	pub color_space: Option<ColorSpace>,

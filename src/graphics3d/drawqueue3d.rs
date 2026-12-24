@@ -15,7 +15,7 @@
 //!   여러 부품이 겹친 홀로그램이 두 겹으로 밝지 않고 한 덩어리로 비친다. 덩어리끼리는 먼 것부터라 서로 비친다.
 //! - 화면 공간 바깥선: set_screen_outline(ScreenOutline) 을 주면 draw 가 몸 앞에 불투명한 것을 선의 판에 그리고, 바깥선 껍데기 뒤에 섞는다.
 //!   번호는 꼴의 line_id (None 이면 담은 차례 + 1, 인스턴스는 ToonInstance 의 line_id, 인스턴스 버퍼는 꼴의 instanceLineId 칸이 먼저), 모형마다 has_screen_outline, has_crease_line 으로 끄고 켠다.
-//!   선의 판에는 셰이더가 DepthNormals 패스(ShaderPass::DepthNormals)를 내는 불투명한 것만 그린다. (비치는 것과 후처리 뒤 그리기는 빼고, 지금은 툰 셰이더가 그 패스를 낸다) 화면 사각형(ToonRenderer::set_screen_rect)이 있으면 그 사각형을 선의 판의 그리는 영역으로 쓴다.
+//!   선의 판에는 셰이더가 DepthNormals 패스(ShaderPass::DepthNormals)를 내는 불투명한 것만 그린다. (비치는 것과 후처리 뒤 그리기는 뺀다) 양면 재질의 뒷면과 알파 문턱으로 뚫린 구멍은 몸과 같다. 화면 사각형(ToonRenderer::set_screen_rect)이 있으면 그 사각형을 선의 판의 그리는 영역으로 쓴다.
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
 //! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 깊이 림: 후처리에서 set_depth_rim 을 켜면 불투명한 몸과 하늘 뒤, 바깥선 앞에 그린다. 그리기마다의 세기는 꼴 depth_rim_strength(0 ~ 1, 기본 1)다. (선 번호에 거는 값이라 같은 line_id 를 나눠 쓰는 그리기는 세기도 나눠 쓴다)
@@ -66,7 +66,7 @@ use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOpt
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
-use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenoutline::{read_line_cull_mode, read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::graphics3d::GlFramebuffer;
@@ -165,6 +165,24 @@ impl DrawItem3D<'_> {
 	}
 }
 
+/// 선의 판 묶음의 열쇠. (모형의 자리, 선 꼴, 뒤집음, 번호 범위, 월드 옮김, 면 버리기, 알파 시험)
+type LineGroupKey = (usize, u8, bool, usize, usize, Option<[u64; 3]>, u8, Option<LineAlphaTestKey>);
+/// 알파 시험의 열쇠. (재질 번호, 바탕 텍스처, 문턱과 불투명도와 틴트 알파와 텍스처 좌표 옮김과 상자 투영 배의 비트, 원본은 재질 블록이 같은지로 가른다)
+type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
+
+//==============================================================================
+/// 선의 판 묶음의 알파 시험 열쇠 읽기. (알파 시험을 하지 않으면 None 이라 묶기가 갈리지 않는다)
+//==============================================================================
+fn read_line_alpha_test_key(options: &ToonDrawOptions) -> Option<LineAlphaTestKey> {
+	if read_line_surface_variant(options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST == 0 {
+		return None;
+	}
+	let material_id = options.mesh_material.map_or(0, |mesh_material| mesh_material.get_material_base().get_id());
+	let uv_transform = options.uv_transform;
+	let values = [options.alpha_cutoff, options.alpha, options.tint_color[3], uv_transform[0], uv_transform[1], uv_transform[2], uv_transform[3], options.box_projection_scale];
+	Some((material_id, read_draw_base_color_texture(options), values.map(f64::to_bits)))
+}
+
 //==============================================================================
 /// 선의 판 묶음 하나. (같은 모형과 선 꼴, 첫 담은 것의 자리와 행렬 목록에서의 자리들)
 //==============================================================================
@@ -183,7 +201,7 @@ struct LineBatch {
 	matrix_list: Vec<Matrix4>,
 	id_list: Vec<u32>,
 	group_list: Vec<LineGroup>,
-	group_table: HashMap<(usize, u8, bool, usize, usize, Option<[u64; 3]>), usize>,
+	group_table: HashMap<LineGroupKey, usize>,
 	/// 이 프레임 선의 판에서 지금까지 쓴 묶음 자리 수. (프레임마다 같은 차례로 자리를 준다)
 	slot_count: usize,
 }
@@ -1005,14 +1023,14 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 선의 판에 쓰일 모프, 디졸브 선의 판의 목록. (선의 판에 그려질 불투명한 모형에 모프 타깃이나 디졸브가 있고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
+	/// 선의 판에 쓰일 갈래를 넣은 선의 판의 목록. (선의 판에 그려질 불투명한 것이 모프 타깃, 디졸브, 양면 재질, 알파 시험을 쓰고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
 	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켠 후처리의 미리 그리기다. (원본 readLineSource)
 	///
 	/// # 돌려줌
-	/// (is_morphed, is_dissolved) 의 목록. (같은 것은 한 번, 없으면 빈 목록)
+	/// 변형 번호(LINE_VARIANT_ 비트의 합)의 목록. (같은 것은 한 번, 없으면 빈 목록)
 	//==============================================================================
-	pub(crate) fn read_line_program_list(&self, is_dissolve_paired: bool) -> Vec<(bool, bool)> {
-		let mut line_program_list: Vec<(bool, bool)> = Vec::new();
+	pub(crate) fn read_line_program_list(&self, is_dissolve_paired: bool) -> Vec<usize> {
+		let mut line_program_list: Vec<usize> = Vec::new();
 		let has_line_source = self.screen_outline.borrow().is_some() || self.post_process.borrow().as_ref().is_some_and(|post_process| self.is_prepass_drawn(post_process));
 		if !has_line_source {
 			return line_program_list;
@@ -1023,12 +1041,12 @@ impl<'a> DrawQueue3D<'a> {
 				continue;
 			}
 			let is_dissolve_given = item.options.mesh_material.is_none() && (is_dissolve_paired || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0);
-			for is_dissolved in [false, true] {
-				for is_morphed in [false, true] {
-					let is_drawn = (is_morphed || is_dissolved) && (!is_morphed || item.mesh.get_morph().is_some()) && (!is_dissolved || is_dissolve_given);
-					if is_drawn && !line_program_list.contains(&(is_morphed, is_dissolved)) {
-						line_program_list.push((is_morphed, is_dissolved));
-					}
+			let surface_variant = read_line_surface_variant(item.options.mesh_material, item.options.alpha_cutoff);
+			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
+			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
+			for variant_index in [surface_variant, surface_variant | morph_variant, surface_variant | dissolve_variant, surface_variant | morph_variant | dissolve_variant] {
+				if variant_index != 0 && !line_program_list.contains(&variant_index) {
+					line_program_list.push(variant_index);
 				}
 			}
 		}
@@ -1036,21 +1054,21 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
-	/// 선의 판 주인의 모프, 디졸브 선의 판 프로그램 미리 짓기. (렌더러의 prewarm_draw_queue 가 부른다, 원본 prepareLineProgram 과 startLineProgramBuild, 목록은 read_line_program_list)
+	/// 선의 판 주인의 갈래를 넣은 선의 판 프로그램 미리 짓기. (렌더러의 prewarm_draw_queue 가 부른다, 원본 prepareLineProgram 과 startLineProgramBuild, 목록은 read_line_program_list)
 	/// - is_deferred 면 컴파일만 맡기고 처음 그런 그리기가 끝내 쓴다. 아니면 이 호출 안에서 짓는다. 이미 지었거나 맡겼으면 하지 않는다.
-	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 목록이 비었으면 읽지 않는다. (모프와 디졸브가 없는 장면은 예전 그대로)
+	/// - 모서리 어둠의 미리 그리기는 처음 읽을 때 지어지니 목록이 비었으면 읽지 않는다. (갈래를 쓰는 것이 없는 장면은 예전 그대로)
 	//==============================================================================
-	pub(crate) fn prepare_line_programs(&self, gl: &GlContext, line_program_list: &[(bool, bool)], is_deferred: bool) {
+	pub(crate) fn prepare_line_programs(&self, gl: &GlContext, line_program_list: &[usize], is_deferred: bool) {
 		if line_program_list.is_empty() {
 			return;
 		}
 		let prepare = |screen_outline: &mut ScreenOutline| {
-			for (is_morphed, is_dissolved) in line_program_list.iter() {
+			for variant_index in line_program_list.iter() {
 				if is_deferred {
-					screen_outline.start_line_program_build(gl, *is_morphed, *is_dissolved);
+					screen_outline.start_line_program_build(gl, *variant_index);
 				}
 				else {
-					screen_outline.prepare_line_program(gl, *is_morphed, *is_dissolved);
+					screen_outline.prepare_line_program(gl, *variant_index);
 				}
 			}
 		};
@@ -1876,6 +1894,8 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	fn draw_line_ids_into(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ScreenOutline, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
 		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
+		// 스킨 모형의 뼈 행렬은 렌더러의 모형마다 버퍼를 같이 쓴다. (몸과 그림자가 이미 올렸으면 묶기만 한다)
+		screen_outline.set_joint_block_source(Some((Rc::clone(&renderer.joint_block_buffer_pool), renderer.frame_number)));
 		if screen_outline.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, render_origin) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
@@ -1896,22 +1916,22 @@ impl<'a> DrawQueue3D<'a> {
 					has_screen_outline: item.options.has_screen_outline,
 					has_crease_line: item.options.has_crease_line,
 					world_offset: item.options.world_offset,
-					..DrawQueue3D::read_line_dissolve_options(renderer, &item.options)
+					..DrawQueue3D::read_line_surface_options(renderer, &item.options)
 				};
 				if let Some(instance_buffer) = item.instance_buffer {
-					self.flush_line_groups(gl, screen_outline, &mut line_batch);
+					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh_instance_buffer(gl, item.mesh, instance_buffer, item.instance_count, line_id, line_options);
 					continue;
 				}
 				if let Some(instance_list) = item.instance_list {
-					self.flush_line_groups(gl, screen_outline, &mut line_batch);
+					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh_instanced(gl, item.mesh, instance_list, line_id, line_options);
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(&item.model_matrix) < 0.0);
 				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
 				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
-					self.flush_line_groups(gl, screen_outline, &mut line_batch);
+					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
 					continue;
 				}
@@ -1919,7 +1939,7 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset));
+				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_line_cull_mode(item.options.mesh_material) as u8, read_line_alpha_test_key(&item.options));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -1929,23 +1949,34 @@ impl<'a> DrawQueue3D<'a> {
 				line_batch.id_list.push(line_id);
 			}
 			// 묶음마다 이어 담아 그린다.
-			self.flush_line_groups(gl, screen_outline, &mut line_batch);
+			self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
 			screen_outline.end_line_ids(gl);
 		}
+		screen_outline.set_joint_block_source(None);
 		unsafe {
 			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
 		}
 	}
 
 	//==============================================================================
-	/// 그리기 꼴의 디졸브를 선의 판 꼴로. (끈 그리기는 기본값, 마스크가 스트리밍 텍스처면 몸과 같은 단계의 텍스처, 원본은 선의 판이 그리기 꼴을 그대로 읽는다)
+	/// 그리기 꼴의 디졸브, 재질, 알파 시험을 선의 판 꼴로. (끈 것은 기본값, 텍스처가 스트리밍 텍스처면 몸과 같은 단계의 텍스처, 원본은 선의 판이 그리기 꼴을 그대로 읽는다)
 	//==============================================================================
-	fn read_line_dissolve_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions) -> LineDrawOptions<'o> {
+	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>) -> LineDrawOptions<'o> {
 		let amount = read_dissolve_amount(options);
-		if amount <= 0.0 {
-			return LineDrawOptions::default();
-		}
+		let is_alpha_tested = read_line_surface_variant(options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST != 0;
 		let texture_streaming = renderer.get_texture_streaming();
+		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, ..LineDrawOptions::default() };
+		if is_alpha_tested {
+			line_options.alpha_cutoff = options.alpha_cutoff;
+			line_options.alpha = options.alpha;
+			line_options.tint_color = options.tint_color;
+			line_options.base_color_texture = read_draw_base_color_texture(options).map(|texture| texture_streaming.get_current_texture(texture));
+			line_options.uv_transform = options.uv_transform;
+			line_options.box_projection_scale = options.box_projection_scale;
+		}
+		if amount <= 0.0 {
+			return line_options;
+		}
 		LineDrawOptions {
 			dissolve_mode: options.dissolve_mode,
 			dissolve_amount: amount,
@@ -1957,14 +1988,14 @@ impl<'a> DrawQueue3D<'a> {
 			control_texture: options.control_texture.map(|texture| texture_streaming.get_current_texture(texture)),
 			uv_transform: options.uv_transform,
 			box_projection_scale: options.box_projection_scale,
-			..LineDrawOptions::default()
+			..line_options
 		}
 	}
 
 	//==============================================================================
 	/// 선의 판 묶음 그리기. (원본 flushLineGroups, 모은 묶음마다 행렬과 번호를 이어 담아 인스턴스 그리기 한 번, 묶음과 모은 것을 비운다)
 	//==============================================================================
-	fn flush_line_groups(&self, gl: &GlContext, screen_outline: &mut ScreenOutline, line_batch: &mut LineBatch) {
+	fn flush_line_groups(&self, gl: &GlContext, renderer: &ToonRenderer, screen_outline: &mut ScreenOutline, line_batch: &mut LineBatch) {
 		let mut ordered_matrices: Vec<Matrix4> = Vec::new();
 		let mut ordered_ids: Vec<u32> = Vec::new();
 		for group in line_batch.group_list.iter() {
@@ -1985,7 +2016,7 @@ impl<'a> DrawQueue3D<'a> {
 				has_screen_outline: item.options.has_screen_outline,
 				has_crease_line: item.options.has_crease_line,
 				world_offset: item.options.world_offset,
-				..LineDrawOptions::default()
+				..DrawQueue3D::read_line_surface_options(renderer, &item.options)
 			};
 			screen_outline.draw_mesh_batch(gl, item.mesh, &ordered_matrices, &ordered_ids, line_options, line_batch.slot_count, group.is_mirrored);
 			line_batch.slot_count += 1;

@@ -464,7 +464,7 @@ in float surfaceTintAlpha;
 fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, is_lit: bool) -> Option<ShaderPassSources> {
 	let pass = request.pass?;
 	if pass == ShaderPass::DepthNormals {
-		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, false));
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, false, request.is_alpha_tested));
 	}
 	if pass != ShaderPass::Forward && pass != ShaderPass::ShadowCaster {
 		return None;

@@ -2736,7 +2736,7 @@ fn compose_toon_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 	let is_dissolved = request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask & TOON_DRAW_FEATURE_DISSOLVE != 0);
 	// 깊이와 노멀 판은 재질과 다른 키워드에 상관없는 선의 판 프로그램이다. (ScreenOutline 이 짓는 것, 모프면 모프 선의 판, 디졸브면 디졸브 선의 판)
 	if request.pass == Some(ShaderPass::DepthNormals) {
-		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, is_dissolved));
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, is_dissolved, request.is_alpha_tested));
 	}
 	let disabled_features: Vec<&str> = match (request.pass, request.material_keyword_mask) {
 		(Some(ShaderPass::Forward), Some(material_keyword_mask)) => {
@@ -4639,7 +4639,7 @@ pub(crate) struct ToonProgramRequests<'a> {
 	/// 셰이더를 든 재질이 쓸 프로그램. (툰 몸 갈래와 상관없다)
 	pub(crate) mesh_request_list: Vec<MeshProgramRequest<'a>>,
 	/// 선의 판 주인이 지을 모프, 디졸브 선의 판 (is_morphed, is_dissolved) 의 목록. (원본 lineProgramList)
-	pub(crate) line_program_list: Vec<(bool, bool)>,
+	pub(crate) line_program_list: Vec<usize>,
 	/// 가짜 그림자 프로그램. (같은 것이 여럿일 수 있다, 짓기를 맡길 때 거른다)
 	pub(crate) fake_shadow_request_list: Vec<FakeShadowProgramRequest<'a>>,
 }
