@@ -7,6 +7,7 @@
 //! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다.
 //!   셰이더를 든 재질(MeshMaterial 인 LitMaterial, UnlitMaterial)은 나머지 값(섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 키워드, 그림자 받음, 안개 받음)도 렌더러가 읽는다. 그리기 꼴이 준 blend_mode 와 alpha_cutoff 가 재질 값보다 먼저다.
 //!   스텐실(set_stencil_state)과 깊이 비교(set_depth_compare)는 ToonMaterial 도 렌더러가 읽는다. 그리기 꼴의 stencil_state, depth_compare, render_queue, depth_write 가 재질 값보다 먼저다.
+//!   스킨 모형 렌더러(SkinnedModelRenderer, HumanSkinRenderer)는 그리기 차례(모델 안의 차례), 스텐실, 깊이 비교, 깊이 쓰기 끔을 읽는다.
 //!   ToonMaterial 의 나머지 값은 담아 두기만 한다. (툰 그리기는 렌더러와 그리기 꼴(그리기 옵션)이 정한다)
 //! - MeshMaterial: 셰이더를 든 재질의 트레이트. (원본은 MaterialBase 의 getShader 와 그 형제 함수를 덮어쓴다)
 //! - 셰이더 조각과 이름은 생성 때 받고 바뀌지 않는다. (ToonMaterial 이 몸 셰이더에 끼운다, 렌더러가 번호로 프로그램을 캐시한다)
@@ -205,6 +206,16 @@ pub trait MeshMaterial {
 	//==============================================================================
 	fn read_mesh_alpha_cutoff(&self) -> f64 {
 		self.get_material_base().get_alpha_cutoff()
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기의 그림자 꿰뚫음 계수. (그리기 꼴의 shadow_extinction 이 0 일 때, LitMaterial 이 자기 값을 준다)
+	///
+	/// # 돌려줌
+	/// 계수. (1 / 월드 거리, 기본은 0 이고 끔)
+	//==============================================================================
+	fn read_mesh_shadow_extinction(&self) -> f64 {
+		0.0
 	}
 
 	//==============================================================================

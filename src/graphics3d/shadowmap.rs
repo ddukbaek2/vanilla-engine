@@ -61,6 +61,12 @@ const DEFAULT_SHADOW_NORMAL_BIAS: f64 = 1.0;
 const SHADOW_FILTER_HARD_RADIUS: f64 = 1.0;
 const SHADOW_FILTER_SOFT_RADIUS: f64 = 1.5;
 
+/// 해 그림자의 기울기 비례 치우침의 텍셀 배수와 기울기 상한. (read_shadow_bias)
+/// - 기울기 비례 치우침은 텍셀 하나 안에서 면의 깊이가 바뀌는 몫(텍셀 크기 x tan(빛과 노멀 사이 각))에 2.5 를 곱한다. (URP 가 HDRP 기본값과 같다고 적은 slope scale 2.5)
+/// - 기울기는 10(약 84 도)에서 자른다. (빛과 거의 나란한 면에서 치우침이 끝없이 커지지 않게, 언리얼의 MaxSlopeDepthBias 와 같은 자리)
+const SHADOW_SLOPE_BIAS: f64 = 2.5;
+const SHADOW_MAXIMUM_SLOPE: f64 = 10.0;
+
 /// PCSS 빛의 처음 각반지름. (라디안, 0.4.1 설계 C D1 의 기본값, ShadowMap::set_light_angular_radius)
 /// - 해는 평행광이라 빛의 크기를 각도로 받는다. 반그림자 폭 = (받는 깊이 - 가린 깊이) x tan(각반지름). (유니티 HDRP 방향광의 Angular Diameter 와 같은 뜻, 그 값의 반)
 pub const DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS: f64 = 0.02;
@@ -335,6 +341,37 @@ pub fn read_shadow_filter_settings(light_view_projection_matrix: &Matrix4, resol
 			DEFAULT_SHADOW_FILTER_SETTINGS
 		}
 	}
+}
+
+//==============================================================================
+/// 해 그림자 치우침 셈하기. (ShadowMap 의 텍셀 단위 치우침을 셰이더가 쓰는 깊이와 월드 거리로, 원본 readShadowBias)
+/// - 텍셀 하나의 월드 크기는 2 / (빛 행렬 첫 줄의 길이 x 해상도), 월드 1 의 깊이(0 ~ 1)는 셋째 줄의 길이 / 2. (직교 빛 행렬, 보기 부분은 강체)
+///   유니티 URP 가 방향광의 텍셀 크기를 2 / 투영 m00 / 해상도로 셈하는 것과 같다.
+///
+/// # 인자
+/// - `light_view_projection_matrix`: 빛 보기 투영 행렬.
+/// - `resolution`: 그림자 판 한 변의 텍셀 수.
+/// - `depth_bias`: 깊이 치우침. (텍셀 단위)
+/// - `normal_bias`: 노멀 치우침. (텍셀 단위)
+/// - `filter_radius`: 거르기 반지름. (텍셀, 3x3 PCF 는 1.5, read_shadow_filter_radius, 원본은 기본값 인자 SHADOW_FILTER_SOFT_RADIUS)
+///
+/// # 돌려줌
+/// [깊이 치우침 (0 ~ 1 깊이), 노멀 치우침 (월드 거리), 기울기 1 의 치우침 (0 ~ 1 깊이), 기울기 상한]
+//==============================================================================
+pub(crate) fn read_shadow_bias(light_view_projection_matrix: &Matrix4, resolution: i32, depth_bias: f64, normal_bias: f64, filter_radius: f64) -> [f64; 4] {
+	let elements = light_view_projection_matrix.read_elements();
+	let width_scale = crate::base::trigonometry::hypot_list(&[elements[0], elements[4], elements[8]]);
+	let depth_scale = crate::base::trigonometry::hypot_list(&[elements[2], elements[6], elements[10]]) * 0.5;
+	let texel_world_size = 2.0 / (width_scale.max(1e-6) * resolution.max(1) as f64);
+	[depth_bias * filter_radius * texel_world_size * depth_scale, normal_bias * filter_radius * texel_world_size, SHADOW_SLOPE_BIAS * texel_world_size * depth_scale, SHADOW_MAXIMUM_SLOPE]
+}
+
+//==============================================================================
+/// 그림자 칸의 깊이 1 이 담는 월드 거리. (원본 readShadowDepthRange, 직교 빛 행렬 셋째 줄의 길이에서, 그림자 꿰뚫음이 깊이 차이를 두께로 바꾼다)
+//==============================================================================
+pub(crate) fn read_shadow_depth_range(elements: &[f32; 16]) -> f64 {
+	let elements = elements.map(|element| element as f64);
+	1.0 / (crate::base::trigonometry::hypot_list(&[elements[2], elements[6], elements[10]]) * 0.5).max(1e-6)
 }
 
 /// 3x3 PCF 의 거르기 셰이더 값. (받을 그림자가 없을 때 툰 렌더러가 프레임 블록에 쓰는 값, read_shadow_filter_settings 의 Pcf3x3)
@@ -821,7 +858,7 @@ fn read_enclosing_sphere(bounds_list: &[CharacterShadowBounds]) -> CharacterShad
 ///   칸마다 빛 행렬(update_light_matrix, update_character_light_matrix 나 fit_character_light_matrix)과 드리우개, 구운 판이 따로라 한 칸이 바뀌어도 다른 칸은 다시 그리지 않는다. (갱신 방식은 같이 쓴다)
 ///   드리우기는 그리기 꼴 casts_character_shadow, 받기는 receives_character_shadow 다. (DrawQueue3D::draw_shadows 가 두 칸을 그린다, 줄 없이는 ToonRenderer::begin_character_shadow_pass)
 ///   칸 크기는 품질 항목 CharacterShadowResolution 을 따른다. (낮음과 보통은 0 이라 칸이 없다, set_character_resolution 으로 정하면 그 값)
-///   칸을 켠 판은 ToonRenderer 로 그리는 툰과 LitMaterial 이 받는다. 깊이 텍스처를 직접 넘겨받는 SkinnedModelRenderer 는 텍스처 전체를 한 칸으로 읽으므로 칸을 켜지 않은 판을 넘긴다.
+///   칸을 켠 판은 ToonRenderer 로 그리는 툰과 LitMaterial, SkinnedModelRenderer 와 HumanSkinRenderer 가 set_shadow(이 객체)로 받는다. 깊이 텍스처를 직접 넘기는 SkinnedModelRenderer::set_shadow_map 은 텍스처 전체를 한 칸으로 읽으므로 칸을 켜지 않은 판에만 쓴다.
 ///
 /// # 예제
 /// 한 프레임의 그림자 깊이 패스를 그리고 본 패스 렌더러에 섀도우 맵 넘기기

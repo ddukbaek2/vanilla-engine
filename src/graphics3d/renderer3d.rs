@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use crate::graphics3d::jointblock::JointBlockBuffer;
 use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
+use crate::graphics3d::drawrenderstate::{AppliedDrawRenderState, DrawRenderState};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use crate::graphics3d::texturestreaming::{read_sphere_screen_height, TextureStreaming};
@@ -168,17 +169,6 @@ pub struct FrameCamera3D {
 	pub forward: [f64; 3],
 	/// 보기 행렬이 거울에 비쳤는지.
 	pub is_mirrored: bool,
-}
-
-//==============================================================================
-/// 그리기 하나에 건 렌더 상태. (원본 applyDrawRenderState 가 돌려주는 비트, release_draw_render_state 에 그대로 넘긴다)
-//==============================================================================
-#[derive(Clone, Copy, Default)]
-pub(crate) struct AppliedDrawRenderState {
-	is_stencil: bool,
-	is_depth_compare: bool,
-	/// 바꾸기 앞의 깊이 쓰기. (바꾸지 않았으면 None)
-	previous_depth_write: Option<bool>,
 }
 
 //==============================================================================
@@ -527,10 +517,8 @@ pub struct Renderer3D {
 	pub(crate) material_blocks: RefCell<BlockCache>,
 	/// 그리기 줄의 깊이 먼저 그리기 중인지. (원본 #isDepthPrepass, 스텐실은 견주기만 하고 깊이 쓰기는 그리기 줄이 정한다)
 	pub(crate) is_depth_prepass: bool,
-	/// 스텐실이 없는 판에 그린 것을 알렸는지. (원본 #isStencilMissingReported)
-	is_stencil_missing_reported: Cell<bool>,
-	/// 2D 스텐실 자르기 안에서 그린 것을 알렸는지. (원본 #isStencilClipReported)
-	is_stencil_clip_reported: Cell<bool>,
+	/// 그리기마다의 스텐실, 깊이 비교, 깊이 쓰기.
+	draw_render_state: DrawRenderState,
 	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
 	pub(crate) point_light_cull: PointLightCullCache,
 }
@@ -578,8 +566,7 @@ impl Renderer3D {
 			joint_block_buffer: None,
 			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
 			is_depth_prepass: false,
-			is_stencil_missing_reported: Cell::new(false),
-			is_stencil_clip_reported: Cell::new(false),
+			draw_render_state: DrawRenderState::new("Renderer3D"),
 			point_light_cull: PointLightCullCache::new(),
 		}
 	}
@@ -724,83 +711,14 @@ impl Renderer3D {
 	/// - `depth_write`: 깊이 쓰기. (None 이면 지금 그대로)
 	//==============================================================================
 	pub(crate) fn apply_draw_render_state(&self, gl: &crate::GlContext, stencil_state: Option<StencilState>, depth_compare: CompareFunction, depth_write: Option<bool>) -> AppliedDrawRenderState {
-		let mut applied_state = AppliedDrawRenderState::default();
-		unsafe {
-			if let Some(stencil_state) = stencil_state.filter(|_| self.is_stencil_drawable(gl)) {
-				let write_mask = if self.is_depth_prepass { 0 } else { stencil_state.write_mask as u32 };
-				let (compare, reference, read_mask) = (stencil_state.compare.to_gl(), stencil_state.reference as i32, stencil_state.read_mask as u32);
-				let (fail_operation, depth_fail_operation, pass_operation) = (stencil_state.fail_operation.to_gl(), stencil_state.depth_fail_operation.to_gl(), stencil_state.pass_operation.to_gl());
-				if !crate::core::glstatecache::is_capability_set(gl, glow::STENCIL_TEST, true) {
-					crate::core::glstatecache::enable(gl, glow::STENCIL_TEST);
-				}
-				if !crate::core::glstatecache::is_stencil_function(gl, compare, reference, read_mask) {
-					crate::core::glstatecache::stencil_func(gl, compare, reference, read_mask);
-				}
-				if !crate::core::glstatecache::is_stencil_operation(gl, fail_operation, depth_fail_operation, pass_operation) {
-					crate::core::glstatecache::stencil_op(gl, fail_operation, depth_fail_operation, pass_operation);
-				}
-				if !crate::core::glstatecache::is_stencil_mask(gl, write_mask) {
-					crate::core::glstatecache::stencil_mask(gl, write_mask);
-				}
-				if write_mask != 0 && stencil_state.is_writing() {
-					crate::core::glstatecache::mark_stencil_written(gl, crate::graphics3d::read_framebuffer_binding(gl));
-				}
-				applied_state.is_stencil = true;
-			}
-			if depth_compare != CompareFunction::LessEqual {
-				crate::core::glstatecache::depth_func(gl, depth_compare.to_gl());
-				applied_state.is_depth_compare = true;
-			}
-			if let Some(depth_write) = depth_write.filter(|_| !self.is_depth_prepass) {
-				let is_depth_written = crate::core::glstatecache::get_parameter_bool(gl, glow::DEPTH_WRITEMASK);
-				if depth_write != is_depth_written {
-					crate::core::glstatecache::depth_mask(gl, depth_write);
-					applied_state.previous_depth_write = Some(is_depth_written);
-				}
-			}
-		}
-		applied_state
+		self.draw_render_state.apply(gl, stencil_state, depth_compare, depth_write, self.is_depth_prepass)
 	}
 
 	//==============================================================================
 	/// 그리기 하나의 렌더 상태 풀기. (원본 releaseDrawRenderState, 프레임의 그리기 상태로, 스텐실은 끄고 쓰기 마스크를 모두 켠다, 비우기가 마스크를 따른다)
 	//==============================================================================
 	pub(crate) fn release_draw_render_state(gl: &crate::GlContext, applied_state: AppliedDrawRenderState) {
-		unsafe {
-			if applied_state.is_stencil {
-				crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
-				if !crate::core::glstatecache::is_stencil_mask(gl, 0xFF) {
-					crate::core::glstatecache::stencil_mask(gl, 0xFF);
-				}
-			}
-			if applied_state.is_depth_compare {
-				crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
-			}
-			if let Some(previous_depth_write) = applied_state.previous_depth_write {
-				crate::core::glstatecache::depth_mask(gl, previous_depth_write);
-			}
-		}
-	}
-
-	//==============================================================================
-	/// 지금 그리는 판에 스텐실을 쓸 수 있는지. (원본 isStencilDrawable, 쓸 수 없으면 렌더러마다 까닭 하나에 한 번 알린다)
-	//==============================================================================
-	fn is_stencil_drawable(&self, gl: &crate::GlContext) -> bool {
-		let has_stencil = unsafe { crate::core::glstatecache::has_stencil_attachment(gl, crate::graphics3d::read_framebuffer_binding(gl)) };
-		if !has_stencil {
-			if !self.is_stencil_missing_reported.replace(true) {
-				eprintln!("Renderer3D: 스텐실이 없는 판에 스텐실을 준 그리기를 했습니다. 스텐실 없이 그립니다. (RenderTarget, PostProcessStack 은 생성 옵션 use_stencil, ToonView3D 는 set_stencil_enabled(true))");
-			}
-			return false;
-		}
-		// 렌더러는 그리기마다 스텐실을 풀므로, 켜져 있으면 바깥(2D 스텐실 자르기)이 켠 것이다.
-		if unsafe { crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST) } {
-			if !self.is_stencil_clip_reported.replace(true) {
-				eprintln!("Renderer3D: 2D 스텐실 자르기 안에서 스텐실을 준 그리기를 했습니다. 판의 스텐실은 자르기 것이라 스텐실 없이 그립니다. (use_stencil 을 켠 RenderTarget 이나 PostProcessStack 에 그려 얹습니다)");
-			}
-			return false;
-		}
-		true
+		DrawRenderState::release(gl, applied_state);
 	}
 
 	//==============================================================================
@@ -808,7 +726,7 @@ impl Renderer3D {
 	//==============================================================================
 	#[cfg(all(test, target_os = "macos"))]
 	pub(crate) fn get_stencil_warning_counts(&self) -> (usize, usize) {
-		(self.is_stencil_missing_reported.get() as usize, self.is_stencil_clip_reported.get() as usize)
+		self.draw_render_state.get_stencil_warning_counts()
 	}
 
 	//==============================================================================
@@ -1154,12 +1072,7 @@ impl Renderer3D {
 		else {
 			shadow_map.begin_render(gl);
 		}
-		unsafe {
-			crate::core::glstatecache::disable(gl, glow::BLEND);
-			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);
-			crate::core::glstatecache::enable(gl, glow::CULL_FACE);
-			crate::core::glstatecache::cull_face(gl, glow::BACK);
-		}
+		Renderer3D::apply_shadow_pass_state(gl);
 	}
 
 	//==============================================================================
@@ -1176,6 +1089,13 @@ impl Renderer3D {
 		self.is_frame_mirrored = false;
 		self.frame_serial += 1;
 		shadow_atlas.begin_render(gl);
+		Renderer3D::apply_shadow_pass_state(gl);
+	}
+
+	//==============================================================================
+	/// 그림자 깊이 패스의 그리기 상태 걸기. (원본 applyShadowPassState, 섞기 끔, 깊이 비교 LEQUAL, 뒷면 가리기, 깊이 시험과 쓰기는 판을 묶을 때 켠다)
+	//==============================================================================
+	pub(crate) fn apply_shadow_pass_state(gl: &crate::GlContext) {
 		unsafe {
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 			crate::core::glstatecache::depth_func(gl, glow::LEQUAL);

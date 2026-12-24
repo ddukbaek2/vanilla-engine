@@ -319,6 +319,26 @@ pub(crate) struct ReceivedShadowMap {
 	pub(crate) character_light_basis: LightBasis,
 }
 
+impl ReceivedShadowMap {
+	//==============================================================================
+	/// 판의 지금 값 읽기. (장면 빛과 스킨 모형 렌더러의 set_shadow 가 같이 쓴다)
+	//==============================================================================
+	pub(crate) fn new(shadow_map: &ShadowMap) -> ReceivedShadowMap {
+		ReceivedShadowMap {
+			target: shadow_map.get_shared_target(),
+			depth_texture: shadow_map.get_depth_texture(),
+			light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(),
+			light_basis: *shadow_map.get_light_basis(),
+			resolution: shadow_map.get_resolution(),
+			depth_bias: shadow_map.get_depth_bias(),
+			normal_bias: shadow_map.get_normal_bias(),
+			light_angular_radius: shadow_map.get_light_angular_radius(),
+			character_light_view_projection_matrix: *shadow_map.get_character_light_view_projection_matrix(),
+			character_light_basis: *shadow_map.get_character_light_basis(),
+		}
+	}
+}
+
 //==============================================================================
 /// 장면 빛이 받은 점광과 스포트라이트 그림자 아틀라스. (원본은 ShadowAtlas 객체를 쥔다, set_shadow_atlas 때 아틀라스에서 읽은 값)
 //==============================================================================
@@ -1404,7 +1424,7 @@ impl LightEnvironment {
 	/// ```
 	//==============================================================================
 	pub fn set_shadow_map(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
-		self.shadow_map = shadow_map.map(|shadow_map| ReceivedShadowMap { target: shadow_map.get_shared_target(), depth_texture: shadow_map.get_depth_texture(), light_view_projection_matrix: *shadow_map.get_light_view_projection_matrix(), light_basis: *shadow_map.get_light_basis(), resolution: shadow_map.get_resolution(), depth_bias: shadow_map.get_depth_bias(), normal_bias: shadow_map.get_normal_bias(), light_angular_radius: shadow_map.get_light_angular_radius(), character_light_view_projection_matrix: *shadow_map.get_character_light_view_projection_matrix(), character_light_basis: *shadow_map.get_character_light_basis() });
+		self.shadow_map = shadow_map.map(ReceivedShadowMap::new);
 		self.shadow_strength = strength;
 		self.shadow_version += 1;
 	}

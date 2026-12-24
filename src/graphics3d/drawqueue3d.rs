@@ -33,6 +33,7 @@
 //! - 그림자: draw_shadows(gl, renderer, shadow_map) 가 재질의 ShadowCaster 패스로 그림자 깊이를 그린다. draw 보다 먼저 부른다.
 //!   드리우는 것은 불투명하고 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것이다.
 //!   점광과 스포트라이트 그림자는 draw_local_shadows(gl, renderer, shadow_atlas) 가 아틀라스의 칸마다 같은 것을 그린다. (렌더러에 set_local_shadows 로 건다)
+//!   이 줄에 담지 않는 모형(SkinnedModelRenderer, HumanSkinRenderer 로 그리는 SkinnedModel)은 add_shadow_caster 의 콜백에서 draw_depth 로 같은 판에 드리운다. 본 그리기는 add_pass 의 콜백에서 그 렌더러의 draw 를 부른다.
 //!   그림자 판의 set_update_mode(ShadowUpdateMode) 를 따른다. 기본 OnChange 는 빛과 드리우개가 그대로면 다시 그리지 않고, 오래 그대로인 것은 구워 두고 움직이는 것만 덧그린다. (화면은 매 프레임 그린 것과 같다)
 //!   판이 캐릭터 칸을 켰으면(ShadowMap::set_character_shadow_enabled) 꼴의 casts_character_shadow 를 켠 것을 캐릭터 칸에도 그린다. 칸마다 드리우개와 구운 판을 따로 견주어, 캐릭터만 움직이면 장면 칸은 다시 그리지 않는다.
 //!   casts_shadow 와 casts_character_shadow 는 서로 상관없다. 캐릭터를 casts_shadow: false, casts_character_shadow: true 로 담으면 캐릭터 칸에만 드리운다. (receives_character_shadow 를 켠 그리기만 받는다)
@@ -52,7 +53,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
-use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view};
+use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view, Renderer3D};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::materialbase::read_render_queue_value;
@@ -91,6 +92,41 @@ pub enum DrawStage3D {
 /// 단계 콜백. (gl, 렌더러, 옛 이름 ToonPassCallback 은 같은 타입)
 //==============================================================================
 pub type DrawPassCallback3D<'a> = Box<dyn FnMut(&GlContext, &mut ToonRenderer) + 'a>;
+
+//==============================================================================
+/// 줄 밖 드리우개를 드리울 판. (DrawQueue3D::add_shadow_caster 의 꼴, 그리기 꼴의 casts_shadow, casts_character_shadow 와 같은 뜻과 처음 값)
+///
+/// # 예제
+/// 캐릭터 그림자 칸에만 드리우기
+/// ```rust
+/// use vanilla::ShadowCasterOptions;
+///
+/// let options = ShadowCasterOptions { casts_shadow: false, casts_character_shadow: true };
+/// assert!(ShadowCasterOptions::default().casts_shadow && !ShadowCasterOptions::default().casts_character_shadow);
+/// assert_ne!(options, ShadowCasterOptions::default());
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowCasterOptions {
+	/// 해의 장면 칸과 점광 아틀라스에 드리울지. (기본 true)
+	pub casts_shadow: bool,
+	/// 캐릭터 그림자 칸에 드리울지. (기본 false)
+	pub casts_character_shadow: bool,
+}
+
+impl Default for ShadowCasterOptions {
+	//==============================================================================
+	/// 기본값. (장면 칸과 점광 아틀라스에만)
+	//==============================================================================
+	fn default() -> Self {
+		ShadowCasterOptions { casts_shadow: true, casts_character_shadow: false }
+	}
+}
+
+//==============================================================================
+/// 줄 밖 드리우개의 콜백. (gl, 렌더러, 그 칸의 빛 보기와 투영 행렬 칸)
+//==============================================================================
+pub type ShadowCasterCallback3D<'a> = Box<dyn FnMut(&GlContext, &mut ToonRenderer, &[f32; 16]) + 'a>;
 
 //==============================================================================
 /// 담은 것 하나.
@@ -188,6 +224,8 @@ struct TransparentEntry3D {
 pub struct DrawQueue3D<'a> {
 	item_list: Vec<DrawItem3D<'a>>,
 	pass_list: RefCell<Vec<(DrawStage3D, DrawPassCallback3D<'a>)>>,
+	/// 줄 밖 드리우개. (add_shadow_caster)
+	outer_caster_list: RefCell<Vec<(ShadowCasterOptions, ShadowCasterCallback3D<'a>)>>,
 	screen_outline: RefCell<Option<&'a mut ScreenOutline>>,
 	/// 툰 후처리. (모서리 어둠을 몸 앞에 셈한다, 없으면 None)
 	post_process: RefCell<Option<&'a mut PostProcessStack>>,
@@ -519,7 +557,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None) }
 	}
 
 	//==============================================================================
@@ -529,6 +567,7 @@ impl<'a> DrawQueue3D<'a> {
 		self.item_list.clear();
 		*self.opaque_index_list.get_mut() = None;
 		self.pass_list.borrow_mut().clear();
+		self.outer_caster_list.borrow_mut().clear();
 		self.after_post_process_item_count = 0;
 		self.has_after_post_process_pass = false;
 	}
@@ -637,6 +676,79 @@ impl<'a> DrawQueue3D<'a> {
 		if stage == DrawStage3D::AfterPostProcess {
 			self.has_after_post_process_pass = true;
 		}
+	}
+
+	//==============================================================================
+	/// 줄 밖 드리우개 담기. (이 줄에 담지 않는 모형을 draw_shadows, draw_local_shadows 의 판에 같이 드리운다, SkinnedModelRenderer::draw_depth 처럼 자기 셰이더로 깊이를 그리는 것)
+	/// - 줄의 드리우개를 그린 뒤 그 판에 이어 그린다. 판마다(해의 장면 칸, 캐릭터 칸, 점광 아틀라스의 칸마다) 콜백을 한 번 부른다.
+	/// - 바뀔 때만 그리는 판(ShadowUpdateMode::OnChange)에서도 프레임마다 부른다. (줄은 콜백이 무엇을 그리는지 모르니 늘 움직이는 것으로 본다, 구워 둔 드리우개는 다시 그리지 않고 그 위에 덧그린다)
+	/// - 콜백은 깊이 시험과 쓰기가 켜지고 섞기와 면 가리기가 꺼진 상태로 받는다. 부른 뒤 렌더러가 그림자 패스의 상태를 다시 건다.
+	///
+	/// # 인자
+	/// - `options`: 드리울 판.
+	/// - `callback`: (gl, renderer, 빛 보기와 투영 행렬 칸) 을 받는다. (행렬은 카메라 상대 렌더링이면 renderer.get_render_origin() 을 뺀 점을 받는 것)
+	///
+	/// # 예제
+	/// 툰 땅과 스킨 PBR 캐릭터가 같은 그림자 판에 드리우기
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use vanilla::{Camera3D, DrawQueue3D, DrawStage3D, GlContext, Matrix4, ShadowCasterOptions, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_scene(gl: &GlContext, renderer: &mut ToonRenderer, ground: &ToonMesh, shadow_map: &ShadowMap, skinned_model_renderer: &mut SkinnedModelRenderer, skinned_model: &mut SkinnedModel, camera: &Camera3D) {
+	/// 	renderer.set_shadow(Some(shadow_map), 0.8);
+	/// 	skinned_model_renderer.set_shadow(Some(shadow_map), 0.8);
+	/// 	skinned_model_renderer.set_receives_character_shadow(true);
+	/// 	let skinned_model_renderer = &*skinned_model_renderer;
+	/// 	let skinned_model = RefCell::new(skinned_model);
+	/// 	let model_matrix = Matrix4::create_identity();
+	/// 	let view_projection_matrix = camera.get_view_projection_matrix();
+	/// 	let eye_position = camera.get_eye_position();
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.add_mesh(ground, &Matrix4::create_identity(), ToonDrawOptions { receives_character_shadow: true, ..ToonDrawOptions::default() });
+	/// 	queue.add_shadow_caster(ShadowCasterOptions { casts_shadow: false, casts_character_shadow: true }, |gl, _renderer, light_view_projection_elements| {
+	/// 		skinned_model_renderer.draw_depth(gl, &mut skinned_model.borrow_mut(), light_view_projection_elements, &model_matrix.elements);
+	/// 	});
+	/// 	queue.add_pass(DrawStage3D::AfterOpaque, |gl, _renderer| {
+	/// 		skinned_model_renderer.draw(gl, &mut skinned_model.borrow_mut(), &view_projection_matrix.elements, &model_matrix.elements, eye_position.x, eye_position.y, eye_position.z);
+	/// 	});
+	/// 	queue.draw_shadows(gl, renderer, shadow_map);
+	/// 	queue.draw(gl, renderer, camera);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_shadow_caster(&mut self, options: ShadowCasterOptions, callback: impl FnMut(&GlContext, &mut ToonRenderer, &[f32; 16]) + 'a) {
+		self.outer_caster_list.borrow_mut().push((options, Box::new(callback)));
+	}
+
+	//==============================================================================
+	/// 줄 밖 드리우개 가운데 이 판에 드리우는 것이 있는지.
+	//==============================================================================
+	fn has_outer_casters(&self, is_character: bool) -> bool {
+		self.outer_caster_list.borrow().iter().any(|(options, _)| if is_character { options.casts_character_shadow } else { options.casts_shadow })
+	}
+
+	//==============================================================================
+	/// 줄 밖 드리우개 그리기. (원본 drawOuterCasters, 지금 묶은 판의 칸에, 움직이지 않는 것만 굽는 판에는 부르지 않는다)
+	//==============================================================================
+	fn draw_outer_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, is_character: bool) {
+		if !self.has_outer_casters(is_character) {
+			return;
+		}
+		let light_view_projection_elements = renderer.view_projection_matrix.elements;
+		unsafe {
+			crate::core::glstatecache::disable(gl, glow::CULL_FACE);
+		}
+		for (options, callback) in self.outer_caster_list.borrow_mut().iter_mut() {
+			if if is_character { options.casts_character_shadow } else { options.casts_shadow } {
+				callback(gl, renderer, &light_view_projection_elements);
+			}
+		}
+		unsafe {
+			crate::core::glstatecache::enable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::depth_mask(gl, true);
+		}
+		Renderer3D::apply_shadow_pass_state(gl);
+		renderer.forget_all_uniform_values();
 	}
 
 	//==============================================================================
@@ -901,10 +1013,13 @@ impl<'a> DrawQueue3D<'a> {
 		let is_camera_relative = renderer.is_camera_relative_rendering();
 		light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
 		push_split_values(&mut light_key, if is_camera_relative { shadow_map.get_light_basis().translation } else { [0.0; 3] });
-		self.draw_shadow_casters(gl, renderer, shadow_map.get_shadow_cache(), light_key, &is_shadow_caster, &|renderer: &mut ToonRenderer| {
+		self.draw_shadow_casters(gl, renderer, shadow_map.get_shadow_cache(), light_key, false, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_pass(gl, shadow_map);
-		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
+		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize], is_outer_drawn: bool| {
 			self.draw_caster_list(gl, renderer, caster_index_list);
+			if is_outer_drawn {
+				self.draw_outer_casters(gl, renderer, false);
+			}
 		});
 		if shadow_map.get_character_resolution() > 0 {
 			let mut light_key = Vec::with_capacity(24);
@@ -912,10 +1027,13 @@ impl<'a> DrawQueue3D<'a> {
 			light_key.push(shadow_map.get_character_resolution() as f32);
 			light_key.push(if is_camera_relative { 1.0 } else { 0.0 });
 			push_split_values(&mut light_key, if is_camera_relative { shadow_map.get_character_light_basis().translation } else { [0.0; 3] });
-			self.draw_shadow_casters(gl, renderer, shadow_map.get_character_shadow_cache(), light_key, &is_character_shadow_caster, &|renderer: &mut ToonRenderer| {
+			self.draw_shadow_casters(gl, renderer, shadow_map.get_character_shadow_cache(), light_key, true, &|renderer: &mut ToonRenderer| {
 				renderer.begin_character_shadow_pass(gl, shadow_map);
-			}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
+			}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize], is_outer_drawn: bool| {
 				self.draw_caster_list(gl, renderer, caster_index_list);
+				if is_outer_drawn {
+					self.draw_outer_casters(gl, renderer, true);
+				}
 			});
 		}
 		crate::core::frameprofiler::end_gpu_scope(gl);
@@ -951,12 +1069,15 @@ impl<'a> DrawQueue3D<'a> {
 			light_key.push(tile.size as f32);
 			push_split_values(&mut light_key, if is_camera_relative { tile.position } else { [0.0; 3] }); // f64 빛 자리. (카메라 상대 렌더링의 칸 원점)
 		}
-		self.draw_shadow_casters(gl, renderer, shadow_atlas.get_shadow_cache(), light_key, &is_shadow_caster, &|renderer: &mut ToonRenderer| {
+		self.draw_shadow_casters(gl, renderer, shadow_atlas.get_shadow_cache(), light_key, false, &|renderer: &mut ToonRenderer| {
 			renderer.begin_shadow_atlas_pass(gl, shadow_atlas);
-		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize]| {
+		}, &|renderer: &mut ToonRenderer, caster_index_list: &[usize], is_outer_drawn: bool| {
 			for tile_index in 0..tile_count {
 				renderer.set_shadow_atlas_tile(gl, shadow_atlas, tile_index);
 				self.draw_caster_list(gl, renderer, caster_index_list);
+				if is_outer_drawn {
+					self.draw_outer_casters(gl, renderer, false);
+				}
 			}
 		});
 		crate::core::frameprofiler::end_gpu_scope(gl);
@@ -971,17 +1092,19 @@ impl<'a> DrawQueue3D<'a> {
 	///   구운 것이 바뀌거나 빠지거나 새로 구울 것이 생기거나 request_update 를 부르면 다시 굽는다. 움직이는 것이 없고 판이 구운 판과 같으면 아무것도 그리지 않는다.
 	///   빛 행렬이나 칸이 바뀐 프레임은 전부를 판에 바로 그리고, 빛이 멈춘 다음 프레임에 굽는다.
 	///   깊이는 LEQUAL 로 가장 가까운 것이 남으므로 굽고 덧그린 판은 전부를 한 번에 그린 판과 같다.
-	/// - is_caster 는 이 칸에 드리우는 것을 고른다. (장면 칸과 점광 아틀라스는 casts_shadow, 캐릭터 칸은 casts_character_shadow)
+	/// - is_character 는 이 칸에 드리우는 것을 고른다. (장면 칸과 점광 아틀라스는 casts_shadow, 캐릭터 칸은 casts_character_shadow, 줄 밖 드리우개도 같다)
+	/// - draw_casters 의 마지막 인자는 줄 밖 드리우개까지 그리는지다. (구운 판에는 그리지 않는다)
 	/// - 캐시는 RefCell 이라 그리기(begin_pass 가 begin_render 로 캐시를 빌린다) 전에 빌림을 놓는다.
 	/// - 구운 판을 짓지 못하면(GL 오류) 그 프레임은 전부를 판에 바로 그린다. (원본은 짓기가 늘 된다)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn draw_shadow_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_cache: &RefCell<ShadowCache>, light_key: Vec<f32>, is_caster: &dyn Fn(&DrawItem3D) -> bool, begin_pass: &dyn Fn(&mut ToonRenderer), draw_casters: &dyn Fn(&mut ToonRenderer, &[usize])) {
+	fn draw_shadow_casters(&self, gl: &GlContext, renderer: &mut ToonRenderer, shadow_cache: &RefCell<ShadowCache>, light_key: Vec<f32>, is_character: bool, begin_pass: &dyn Fn(&mut ToonRenderer), draw_casters: &dyn Fn(&mut ToonRenderer, &[usize], bool)) {
+		let is_caster: fn(&DrawItem3D) -> bool = if is_character { is_character_shadow_caster } else { is_shadow_caster };
 		let caster_index_list: Vec<usize> = self.read_opaque_index_list(gl, renderer).iter().copied().filter(|&item_index| is_caster(&self.item_list[item_index])).collect();
 		let draw_pass = |renderer: &mut ToonRenderer, render_target: ShadowRenderTarget, index_list: &[usize]| {
 			shadow_cache.borrow_mut().render_target = render_target;
 			begin_pass(renderer);
-			draw_casters(renderer, index_list);
+			draw_casters(renderer, index_list, !matches!(render_target, ShadowRenderTarget::Cache));
 			renderer.end_shadow_pass(gl);
 		};
 		let update_mode = shadow_cache.borrow().update_mode;
@@ -1096,7 +1219,7 @@ impl<'a> DrawQueue3D<'a> {
 		else {
 			ShadowRenderTarget::Live
 		};
-		if !dynamic_index_list.is_empty() {
+		if !dynamic_index_list.is_empty() || self.has_outer_casters(is_character) {
 			draw_pass(renderer, render_target, &dynamic_index_list);
 			return;
 		}

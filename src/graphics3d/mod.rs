@@ -49,6 +49,7 @@ pub mod screenoutline;
 pub mod shader;
 pub mod shaderprogramcache;
 pub mod shadowmap;
+mod drawrenderstate;
 mod shadowregion;
 pub mod skinnedmodel;
 pub(crate) mod skyrenderer;

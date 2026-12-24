@@ -13,7 +13,7 @@
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
 //!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고(맥 밖에서는 드라이버가 안 쓰는 샘플러를 빼기도 해 셈이 모자라지 않는지 보고)
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
-//!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다.
+//!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다. 스킨 모형과 사람 피부의 캐릭터 그림자 칸과 그림자 꿰뚫음을 같이 켠 변형도 거르기 셋으로 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -21,12 +21,14 @@
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 돌린다. GL 컨텍스트를 짓지 못하면 실패한다.
 //! - 실행: cargo test --test uniformlimit
 //==============================================================================
+mod plateglb;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -505,6 +507,27 @@ fn main() {
 	let lit_skinned_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
 	with_label("빛을 더한 스키닝 렌더러 변형", || lit_skinned_renderer.prewarm(&[ShadowFilter::Hard, ShadowFilter::Pcss16]).wait(gl, &mut lit_skinned_renderer));
 	let lit_skinned_program_count = COUNT_LIST.with(|count_list| count_list.borrow().len()) - lit_skinned_start;
+	// 캐릭터 칸이 있는 해 그림자 판과 그림자 꿰뚫음을 같이 받는 변형. (꿰뚫음을 켠 재질의 판 하나를 거르기 셋으로 그린다, 스킨 모형은 채움 빛과 점광과 점광 그림자까지, 사람 피부는 그대로)
+	let mut region_shadow_map = with_label("캐릭터 칸이 있는 그림자 맵", || ShadowMap::new(gl, 64).expect("그림자 맵"));
+	region_shadow_map.set_character_shadow_enabled(gl, true);
+	region_shadow_map.set_character_resolution(gl, 64);
+	let mut region_skin_renderer = with_label("캐릭터 칸을 받는 피부 렌더러", || HumanSkinRenderer::new(gl).expect("피부 렌더러"));
+	let mut region_model = SkinnedModel::load_from_bytes(gl, &plateglb::build_plate_glb(&[[-1.0, -1.0, 1.0, 1.0, 0.0]]), &lit_skinned_renderer).expect("네모 모형");
+	region_model.set_material(0, std::rc::Rc::new(LitMaterial::new_with_options(LitMaterialOptions { shadow_extinction: 1.0, ..LitMaterialOptions::default() }))).expect("재질 걸기");
+	region_model.update(0.0);
+	let identity_elements = Matrix4::create_identity().elements;
+	let region_skinned_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	with_label("캐릭터 칸과 그림자 꿰뚫음을 받는 스키닝 렌더러 변형", || {
+		for shadow_filter in [ShadowFilter::Hard, ShadowFilter::Pcf3x3, ShadowFilter::Pcss16] {
+			lit_skinned_renderer.set_shadow(Some(&region_shadow_map), 0.6);
+			lit_skinned_renderer.set_shadow_filter(shadow_filter);
+			lit_skinned_renderer.draw(gl, &mut region_model, &identity_elements, &identity_elements, 0.0, 0.0, 1.0);
+			region_skin_renderer.set_shadow(Some(&region_shadow_map), 0.6);
+			region_skin_renderer.set_shadow_filter(shadow_filter);
+			region_skin_renderer.draw(gl, &mut region_model, &identity_elements, &identity_elements, 0.0, 0.0, 1.0);
+		}
+	});
+	let region_skinned_program_count = COUNT_LIST.with(|count_list| count_list.borrow().len()) - region_skinned_start;
 	// 툰 후처리 합성 갈래. (곡선마다 색 표를 건 것과 뺀 것, 합성은 처음 쓸 때 지어 한 프레임씩 그린다)
 	let mut post_process = with_label("툰 후처리", || ToonPostProcess::new(gl, 16, 16).expect("툰 후처리"));
 	let color_lookup = vanilla::ToonColorLookup { size: 2, data: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None };
@@ -577,6 +600,7 @@ fn main() {
 	check(&mut check_count, mesh_program_count == 30, format!("셰이더를 든 재질의 메시 꼴 프로그램 30 개 ({})", mesh_program_count));
 	check(&mut check_count, worst_mesh_samplers == 15, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 15 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
+	check(&mut check_count, region_skinned_program_count == 6, format!("캐릭터 칸과 그림자 꿰뚫음을 받는 스킨 모형과 사람 피부 변형 6 개 ({})", region_skinned_program_count));
 	let mut worst_vertex_samplers = 0;
 	let mut morph_program_count = 0;
 	for count in &count_list {

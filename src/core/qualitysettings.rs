@@ -249,7 +249,7 @@ pub enum QualityItem {
 	ViewNormalTarget,
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	FrontHairShadowPath,
-	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias,
@@ -817,7 +817,7 @@ pub enum QualityValue {
 	ViewNormalTarget(bool),
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	FrontHairShadowPath(FrontHairShadowPath),
-	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration(bool),
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias(f64),
@@ -1076,7 +1076,7 @@ pub struct QualityValues {
 	pub view_normal_target: bool,
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	pub front_hair_shadow_path: FrontHairShadowPath,
-	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	pub shadow_penetration: bool,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	pub lod_bias: f64,

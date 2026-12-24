@@ -8,7 +8,7 @@
 //! - 텍스처를 주면 그 재질 키워드(baseTexture, normalMap, metallicRoughnessTexture, occlusionTexture, emissiveTexture, glossinessTexture, specularTexture, opacityTexture)를 스스로 켠다. 메시 꼴 셰이더는 켠 것만 읽는다.
 //! - FBX 의 스펙큘러/글로스 맵은 glossiness 경로로 러프니스를 근사한다.
 //! - 장면 빛에 환경맵이 있으면(LightEnvironment::set_environment_map) 바탕빛과 반사를 환경에서 받는다. 금속은 환경맵이 있어야 둘레를 비추고, 없으면 바탕색에 하늘과 땅 반구만 곱한 색이다.
-//! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 들고 메시 꼴 그리기가 모두 읽는다. 스킨 모형 렌더러는 읽지 않는다. (양면, 불투명으로 그린다)
+//! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 들고 메시 꼴 그리기가 모두 읽는다. 스킨 모형 렌더러는 그리기 차례, 스텐실, 깊이 비교, 깊이 쓰기 끔만 읽는다. (양면, 불투명으로 그린다)
 //!   면 버리기 처음 값은 값으로 지으면 Back, 서술과 옛 생성으로 지으면 Off 다.
 //! - 텍스처 유닛 배치는 원본과 같다: 0 = base_color, 1 = 섀도우 맵 전용(사용 금지), 2 ~ 8 = normal / metallicRoughness /
 //!   glossiness / occlusion / emissive / specular / opacity, 추가 슬롯은 9 이상.
@@ -383,6 +383,8 @@ pub struct LitMaterial {
 	opacity: Cell<f64>,
 	/// 노멀 맵의 xy 배. (메시 꼴)
 	normal_scale: Cell<f64>,
+	/// 그림자 꿰뚫음 계수. (1 / 월드 거리, 0 이면 끔)
+	shadow_extinction: Cell<f64>,
 	/// 바탕색 텍스처가 선형으로 읽히는지. (서술로 지은 것, 메시 꼴이 감마 색 공간에서 풀지 가른다)
 	is_base_color_texture_linear: Cell<bool>,
 	/// 빛남 텍스처가 선형으로 읽히는지.
@@ -421,6 +423,8 @@ pub struct LitMaterialOptions {
 	pub emissive_factor: [f64; 3],
 	/// 노멀 맵의 xy 배. (기본 1)
 	pub normal_scale: f64,
+	/// 그림자 꿰뚫음 계수. (1 / 월드 거리, 기본 0 이면 끔, LitMaterial::set_shadow_extinction)
+	pub shadow_extinction: f64,
 	/// 바탕색 텍스처. (렌더러의 create_texture 에 is_color_data 를 켜고 지은 것)
 	pub base_color_texture: Option<GlTexture>,
 	/// 노멀 맵.
@@ -456,6 +460,7 @@ impl Default for LitMaterialOptions {
 			roughness_factor: 1.0,
 			emissive_factor: [0.0; 3],
 			normal_scale: 1.0,
+			shadow_extinction: 0.0,
 			base_color_texture: None,
 			normal_texture: None,
 			metallic_roughness_texture: None,
@@ -533,6 +538,7 @@ impl LitMaterial {
 		material.set_roughness_factor(options.roughness_factor);
 		material.set_emissive_factor(options.emissive_factor);
 		material.set_normal_scale(options.normal_scale);
+		material.set_shadow_extinction(options.shadow_extinction);
 		material.set_base_color_texture(options.base_color_texture);
 		material.set_normal_texture(options.normal_texture);
 		material.set_metallic_roughness_texture(options.metallic_roughness_texture);
@@ -569,6 +575,7 @@ impl LitMaterial {
 			fallback_textures: Cell::new(None),
 			opacity: Cell::new(1.0),
 			normal_scale: Cell::new(1.0),
+			shadow_extinction: Cell::new(0.0),
 			is_base_color_texture_linear: Cell::new(false),
 			is_emissive_texture_linear: Cell::new(false),
 			texture_byte_count: 0,
@@ -1168,6 +1175,44 @@ impl LitMaterial {
 	}
 
 	//==============================================================================
+	/// 그림자 꿰뚫음 설정. (해 그림자가 가린 것의 두께에 따라 옅어진다, 받는 몫은 exp(-계수 x 두께), 귀나 손가락처럼 얇은 곳의 그림자가 부드럽게 비친다)
+	/// - 메시 꼴과 스킨 모형 렌더러(SkinnedModelRenderer, HumanSkinRenderer)가 모두 읽는다. 메시 꼴은 그리기 꼴의 shadow_extinction 이 0 보다 크면 그 값이 먼저다. 툰의 그리기 꼴 shadow_extinction 과 같은 셈이다.
+	/// - 해 그림자의 거르기 셋과 캐릭터 칸에 걸리고, 점광과 스포트라이트 그림자에는 걸지 않는다. 품질 항목 ShadowPenetration 이 거짓이면 값을 줘도 보통 그림자다.
+	/// - 언리얼은 툰 프로필(shadow_extinction_coefficient), 유니티 HDRP 는 확산 프로필(Transmission)처럼 재질이 드는 값이라 재질에 둔다.
+	///
+	/// # 인자
+	/// - `shadow_extinction`: 꿰뚫음 계수. (1 / 월드 거리, 0 이면 끔, 처음 0, 음수와 유한하지 않은 값은 0)
+	///
+	/// # 예제
+	/// 얇은 곳이 비치는 피부 재질
+	/// ```rust
+	/// use vanilla::{LitMaterial, LitMaterialOptions};
+	///
+	/// let material = LitMaterial::new_with_options(LitMaterialOptions { base_color_factor: [0.9, 0.65, 0.55], ..LitMaterialOptions::default() });
+	/// material.set_shadow_extinction(40.0);
+	/// assert_eq!(material.get_shadow_extinction(), 40.0);
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_extinction(&self, shadow_extinction: f64) {
+		let safe_shadow_extinction = if shadow_extinction.is_finite() { shadow_extinction.max(0.0) } else { 0.0 };
+		if safe_shadow_extinction == self.shadow_extinction.get() {
+			return;
+		}
+		self.shadow_extinction.set(safe_shadow_extinction);
+		self.material_base.mark_changed();
+	}
+
+	//==============================================================================
+	/// 그림자 꿰뚫음 반환.
+	///
+	/// # 돌려줌
+	/// 꿰뚫음 계수. (1 / 월드 거리, 0 이면 끔)
+	//==============================================================================
+	pub fn get_shadow_extinction(&self) -> f64 {
+		self.shadow_extinction.get()
+	}
+
+	//==============================================================================
 	/// 바탕색 텍스처 설정. (None 이면 뺀다, 넣은 텍스처는 넣은 쪽 것이라 destroy 가 지우지 않는다)
 	/// - 메시 꼴은 렌더러의 create_texture 에 is_color_data 를 켜고 지은 텍스처를 받는다. (색 공간이 감마면 셰이더가, 선형이면 GPU 가 선형으로 푼다)
 	/// - 스킨 모형 렌더러는 읽은 값을 그대로 선형으로 본다. (create_from_description 이 지은 텍스처처럼 SRGB8_ALPHA8 로 올린 것을 준다)
@@ -1283,6 +1328,7 @@ impl LitMaterial {
 		material.is_fallback_textured = self.is_fallback_textured;
 		material.opacity.set(self.opacity.get());
 		material.normal_scale.set(self.normal_scale.get());
+		material.shadow_extinction.set(self.shadow_extinction.get());
 		material.is_base_color_texture_linear.set(self.is_base_color_texture_linear.get());
 		material.is_emissive_texture_linear.set(self.is_emissive_texture_linear.get());
 		material.texture_quality_tracker = self.texture_quality_tracker.clone();
@@ -1495,6 +1541,13 @@ impl MeshMaterial for LitMaterial {
 	fn read_mesh_alpha_cutoff(&self) -> f64 {
 		let alpha_cutoff = self.material_base.get_alpha_cutoff();
 		if alpha_cutoff == 0.0 && self.use_alpha_cutout.get() { ALPHA_CUTOUT_CUTOFF } else { alpha_cutoff }
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기의 그림자 꿰뚫음 계수.
+	//==============================================================================
+	fn read_mesh_shadow_extinction(&self) -> f64 {
+		self.shadow_extinction.get()
 	}
 
 	//==============================================================================

@@ -37,7 +37,7 @@ use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
-use crate::graphics3d::shadowmap::ShadowAtlas;
+use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::toon::toonmaterial::{ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
@@ -334,7 +334,7 @@ fn program_source_hash_matches_table() {
 		else if name.starts_with("lightmap") && name != "lightmap" {
 			vec!["lightmap", name.as_str()]
 		}
-		else if name == "characterShadow" {
+		else if name == "characterShadow" || name == "shadowExtinction" {
 			vec!["shadow", "softShadow", "shadowCompare", name.as_str()]
 		}
 		else {
@@ -342,6 +342,8 @@ fn program_source_hash_matches_table() {
 		};
 		add_mesh_source(&format!("litmesh/sceneon/{}", name), &lit_shader, empty, Some(&scene_name_list), ShaderProgramRequest::default());
 	}
+	add_mesh_source("litmesh/shadowregion/characterextinctionhard", &lit_shader, Some(&[]), Some(&["shadow", "shadowCompare", "characterShadow", "shadowExtinction"]), ShaderProgramRequest::default());
+	add_mesh_source("litmesh/shadowregion/characterextinctionpcss", &lit_shader, Some(&[]), Some(&["shadow", "softShadow", "characterShadow", "shadowExtinction"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/linear", &lit_shader, Some(&["baseTexture", "emissiveTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusion", &lit_shader, empty, empty, ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
@@ -458,6 +460,27 @@ fn program_source_hash_matches_table() {
 		renderer.get_light_environment_mut().set_lightmap_bicubic(true);
 		renderer.set_lightmap(Some(1), [1.0, 1.0, 0.0, 0.0]);
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
+	});
+	// 캐릭터 칸이 있는 해 그림자 판과 그림자 꿰뚫음의 변형. (거르기 셋마다 캐릭터 칸, 꿰뚫음, 둘 다, 스킨 모형 꼴과 사람 피부)
+	let build_region_variants = |renderer: &mut SkinnedModelRenderer| {
+		let mut shadow_map = ShadowMap::new(gl, 64).expect("그림자 맵");
+		shadow_map.set_character_shadow_enabled(gl, true);
+		shadow_map.set_character_resolution(gl, 64);
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		for shadow_filter in [ShadowFilter::Pcf3x3, ShadowFilter::Hard, ShadowFilter::Pcss16] {
+			renderer.set_shadow_filter(shadow_filter);
+			renderer.set_shadow(None, 0.6);
+			renderer.read_draw_shader_program(gl, true);
+			renderer.set_shadow(Some(&shadow_map), 0.6);
+			renderer.read_draw_shader_program(gl, false);
+			renderer.read_draw_shader_program(gl, true);
+		}
+	};
+	run_step(table, "skinnedmodelrenderer/shadowregion", || {
+		build_region_variants(&mut SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러"));
+	});
+	run_step(table, "humanskinrenderer/shadowregion", || {
+		build_region_variants(&mut HumanSkinRenderer::new(gl).expect("사람 피부 렌더러"));
 	});
 	run_step(table, "humanskinrenderer", || {
 		HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");

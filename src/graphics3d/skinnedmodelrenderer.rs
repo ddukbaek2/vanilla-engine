@@ -4,7 +4,13 @@
 //!   렌더링은 이 객체가 모델 인스턴스를 받아 한다. 본 패스 GLSL 은 litshader.rs 의 "vanilla/lit" 이다.
 //! - 장면 빛은 get_light_environment_mut 의 LightEnvironment 다. 해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트(8 개까지), 그 그림자 아틀라스(set_shadow_atlas)를 여기서 정한다.
 //!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
-//!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 지금처럼 set_shadow_map 으로 준다.
+//!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 set_shadow(ShadowMap 객체)나 set_shadow_map(깊이 텍스처와 행렬)으로 준다.
+//! - 캐릭터 그림자 칸: set_shadow 로 준 판에 캐릭터 칸이 있으면(ShadowMap::set_character_shadow_enabled) 장면 칸을 칸 자리로 읽고, set_receives_character_shadow(true) 뒤의 그리기는 캐릭터 칸까지 받아 두 칸 가운데 더 어두운 쪽을 쓴다. (처음은 받지 않음, 메시 꼴 Lit 과 같은 셈)
+//!   set_shadow_map 은 텍스처 전체를 칸 하나로 읽는다. 캐릭터 칸을 켠 판은 set_shadow 로 준다. 대체 소스(엔진의 그림자 받기 글이 없는 것)는 set_shadow 여도 장면 칸만 받는다.
+//!   캐릭터 칸에 드리우기는 ShadowMap::begin_character_render 나 ToonRenderer::begin_character_shadow_pass 뒤에 draw_depth(모델, 캐릭터 칸의 행렬)를, 그리기 줄에서는 DrawQueue3D::add_shadow_caster 를 쓴다.
+//! - 재질의 렌더 상태: 드로어블마다 재질(MaterialBase)의 스텐실(set_stencil_state), 깊이 비교(set_depth_compare), 깊이 쓰기 끔(set_depth_write(false))을 걸고 그린 뒤 앞의 상태로 돌린다. 처음 값인 재질은 부르는 쪽이 건 깊이 상태 그대로다.
+//!   그리기 차례 값(set_render_queue)은 모델 하나의 드로어블끼리의 차례다. (정하지 않은 것은 2000, 알파 컷아웃 2450) 모델 사이의 차례는 draw 를 부르는 차례다. 스텐실이 없는 판이면 한 번 알리고 스텐실 없이 그린다.
+//!   그림자 꿰뚫음(LitMaterial::set_shadow_extinction)도 드로어블마다 재질에서 읽는다.
 //!   환경맵(LightEnvironment::set_environment_map)을 주면 바탕빛과 반사를 받는다. 짓기는 draw 가 시작할 때 한다. (나눠 짓는 걸음은 draw 마다 나간다) 배경 하늘은 그리지 않는다. (ToonRenderer::draw_sky)
 //!   라이트 프로브(LightEnvironment::set_light_probes)를 주면 바탕빛을 모델 자리의 프로브에서 받고, 반사 프로브(set_reflection_probes)를 주면 모델이 든 구역의 프로브를 비춘다. 고르는 자리는 지금 자세의 뼈들을 두르는 구이고, set_probe_anchor 로 정할 수도 있다.
 //!   라이트맵(LightEnvironment::set_lightmaps)은 set_lightmap 으로 자리를 준 뒤의 draw 가 두 번째 UV(TEXCOORD_1)로 받는다. (멈춰 있는 배경 모델, 모델 하나가 라이트맵 자리 하나다)
@@ -32,7 +38,7 @@ use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures,
 use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, MORPH_WEIGHT_VECTOR_COUNT};
-use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::lightenvironment::{LightEnvironment, ReceivedShadowMap, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
 use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::litshader::{insert_skinned_environment, insert_skinned_lightmap_uv, is_skinned_environment_supported, is_skinned_lightmap_supported, morph_glsl_source, read_lit_shader};
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
@@ -44,7 +50,10 @@ use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
-use crate::graphics3d::shadowmap::{create_shadow_depth_sampler, read_shadow_filter_radius, read_shadow_filter_settings, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
+use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, LightBasis, ShadowMap, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
+use crate::graphics3d::drawrenderstate::DrawRenderState;
+use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
+use crate::graphics3d::stencilstate::StencilState;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -81,7 +90,16 @@ const VARIANT_LIGHT_PROBE: u32 = 1024;
 const VARIANT_LIGHTMAP: u32 = 2048;
 const VARIANT_LIGHTMAP_DIRECTION: u32 = 4096;
 const VARIANT_LIGHTMAP_BICUBIC: u32 = 8192;
-const VARIANT_DEFINE_LIST: [(u32, &str); 14] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION")];
+/// 캐릭터 칸이 있는 해 그림자 판을 받는 변형. (정의와 함께 받기 함수의 글을 바꾼다, shadowregion.rs)
+const VARIANT_CHARACTER_SHADOW: u32 = 16384;
+/// 그림자 꿰뚫음을 넣은 변형. (재질마다)
+const VARIANT_SHADOW_EXTINCTION: u32 = 32768;
+const VARIANT_DEFINE_LIST: [(u32, &str); 16] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION"), (VARIANT_CHARACTER_SHADOW, "TOON_CHARACTER_SHADOW"), (VARIANT_SHADOW_EXTINCTION, "TOON_SHADOW_EXTINCTION")];
+
+/// 재질이 그리기 차례 값을 정하지 않았을 때의 값. (DrawQueue3D 와 같은 값, 유니티 렌더 큐 Geometry, AlphaTest, Transparent)
+pub(crate) const SKINNED_RENDER_QUEUE_OPAQUE: i32 = 2000;
+pub(crate) const SKINNED_RENDER_QUEUE_ALPHA_TEST: i32 = 2450;
+pub(crate) const SKINNED_RENDER_QUEUE_TRANSPARENT: i32 = 3000;
 
 /// 와이어프레임 버텍스 셰이더. (모프 + 스키닝을 그대로 따르는 선 출력, 엔진 표준 꼭짓점 꼴)
 const SKINNED_WIREFRAME_VERTEXSHADER_SOURCE: &str = concat!("#version 300 es
@@ -157,6 +175,18 @@ pub struct SkinnedModelRenderer {
 	/// 뼈 행렬 유니폼 블록의 버퍼. (JointBlock)
 	joint_block_buffer: JointBlockBuffer,
 	shadow_map_texture: Option<GlTexture>,
+	/// set_shadow 로 받은 판. (판과 그때의 행렬, 없으면 None)
+	received_shadow: Option<ReceivedShadowMap>,
+	/// 캐릭터 칸까지 받을지.
+	receives_character_shadow: bool,
+	/// 재질의 스텐실과 깊이 상태 걸기.
+	draw_render_state: DrawRenderState,
+	/// 그림자 꿰뚫음을 거는지. (품질 항목 ShadowPenetration, 꺼지면 재질의 값을 무시한다)
+	is_shadow_extinction_enabled: Cell<bool>,
+	/// 그림자 꿰뚫음이 품질 항목 ShadowPenetration 을 따르는지. (set_shadow_extinction_enabled 를 부르면 끈다)
+	is_shadow_extinction_quality_following: Cell<bool>,
+	/// 본 패스 조각 소스가 갖춘 그림자 받기 글. (find_skinned_shadow_region, 게임이 바꾼 소스면 None)
+	shadow_region: Option<SkinnedShadowRegion>,
 	/// 그림자를 받지 않을 때 섀도우 유닛에 묶는 1x1 비교 깊이 텍스처.
 	empty_shadow_texture: GlTexture,
 	light_view_projection_elements: Option<[f32; 16]>,
@@ -287,6 +317,8 @@ impl SkinnedModelRenderer {
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
 		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION | VARIANT_LIGHT_PROBE | VARIANT_REFLECTION_PROBE | VARIANT_REFLECTION_PROBE_BLENDING | VARIANT_REFLECTION_PROBE_BOX_PROJECTION } else { 0 };
 		let environment_variant_mask = environment_variant_mask | if is_skinned_lightmap_supported(&vertex_shader_source, &fragment_shader_source) { VARIANT_LIGHTMAP | VARIANT_LIGHTMAP_DIRECTION | VARIANT_LIGHTMAP_BICUBIC } else { 0 };
+		let shadow_region = find_skinned_shadow_region(&fragment_shader_source);
+		let environment_variant_mask = environment_variant_mask | if shadow_region.is_some() { VARIANT_SHADOW_EXTINCTION } else { 0 } | if shadow_region.is_some() && is_skinned_character_shadow_supported(&vertex_shader_source) { VARIANT_CHARACTER_SHADOW } else { 0 };
 		let supported_variant_mask = environment_variant_mask | VARIANT_DEFINE_LIST.iter().filter(|(_, define_name)| fragment_shader_source.contains(define_name)).fold(0, |mask, (variant_bit, _)| mask | variant_bit);
 		let is_lit_light_read = fragment_shader_source.contains(LIT_LIGHT_DECLARATION);
 		let mut light_environment = LightEnvironment::new();
@@ -303,6 +335,12 @@ impl SkinnedModelRenderer {
 			wireframe_shader_program,
 			joint_block_buffer,
 			shadow_map_texture: None,
+			received_shadow: None,
+			receives_character_shadow: false,
+			draw_render_state: DrawRenderState::new("SkinnedModelRenderer"),
+			is_shadow_extinction_enabled: Cell::new(true),
+			is_shadow_extinction_quality_following: Cell::new(true),
+			shadow_region,
 			empty_shadow_texture,
 			light_view_projection_elements: None,
 			shadow_strength: 0.0,
@@ -411,71 +449,90 @@ impl SkinnedModelRenderer {
 			self.light_environment.prepare_environment(gl);
 		}
 		self.select_draw_probes(skinned_model, model_matrix_elements);
-		let active_shader_program = self.get_active_shader_program(gl);
-		let shader_program = &*active_shader_program;
-		shader_program.use_program(gl);
-		let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
-		let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
-		let camera_position_location = shader_program.get_uniform_location(gl, "cameraPosition");
-		let fog_color_location = shader_program.get_uniform_location(gl, "fogColor");
-		let fog_range_location = shader_program.get_uniform_location(gl, "fogRange");
-		let shadow_strength_location = shader_program.get_uniform_location(gl, "shadowStrength");
-		let shadow_map_texture_location = shader_program.get_uniform_location(gl, "shadowMapTexture");
-		unsafe {
-			gl.uniform_matrix_4_f32_slice(view_projection_location.as_ref(), false, view_projection_elements);
-			gl.uniform_matrix_4_f32_slice(model_matrix_location.as_ref(), false, model_matrix_elements);
-			gl.uniform_3_f64(camera_position_location.as_ref(), camera_x, camera_y, camera_z);
-			gl.uniform_3_f64(fog_color_location.as_ref(), self.fog_color[0], self.fog_color[1], self.fog_color[2]);
-			gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
-		}
-
-		self.apply_light_environment_uniforms(gl, shader_program);
+		self.draw_drawables(gl, skinned_model, &|_drawable| true, &read_default_render_queue, &|shader_program: &ShaderProgram| {
+			let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
+			let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
+			let camera_position_location = shader_program.get_uniform_location(gl, "cameraPosition");
+			let fog_color_location = shader_program.get_uniform_location(gl, "fogColor");
+			let fog_range_location = shader_program.get_uniform_location(gl, "fogRange");
+			unsafe {
+				gl.uniform_matrix_4_f32_slice(view_projection_location.as_ref(), false, view_projection_elements);
+				gl.uniform_matrix_4_f32_slice(model_matrix_location.as_ref(), false, model_matrix_elements);
+				gl.uniform_3_f64(camera_position_location.as_ref(), camera_x, camera_y, camera_z);
+				gl.uniform_3_f64(fog_color_location.as_ref(), self.fog_color[0], self.fog_color[1], self.fog_color[2]);
+				gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
+			}
+			self.apply_light_environment_uniforms(gl, shader_program);
+		}, None);
 		*self.draw_probe_selection.borrow_mut() = None;
 		self.draw_light_probe_sphere.set(None);
 		self.is_lightmap_drawn.set(false);
+	}
 
-		// 섀도우 맵 수신. (섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드, 받기가 꺼지면 받지 않는 쪽)
-		match (self.shadow_map_texture.filter(|_| self.is_shadow_enabled.get()), &self.light_view_projection_elements) {
-			(Some(shadow_map_texture), Some(light_view_projection_elements)) => {
-				let light_view_projection_location = shader_program.get_uniform_location(gl, "lightViewProjectionMatrix");
-				let shadow_texel_size_location = shader_program.get_uniform_location(gl, "shadowTexelSize");
-				unsafe {
-					gl.uniform_matrix_4_f32_slice(light_view_projection_location.as_ref(), false, light_view_projection_elements);
-					gl.uniform_1_i32(shadow_map_texture_location.as_ref(), TEXTURE_UNIT_SHADOWMAP as i32);
-					gl.uniform_1_f64(shadow_texel_size_location.as_ref(), self.shadow_texel_size);
-					gl.uniform_1_f64(shadow_strength_location.as_ref(), self.shadow_strength);
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UNIT_SHADOWMAP);
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(shadow_map_texture));
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-				}
-			}
-			_ => {
-				unsafe {
-					gl.uniform_1_i32(shadow_map_texture_location.as_ref(), TEXTURE_UNIT_SHADOWMAP as i32);
-					gl.uniform_1_f64(shadow_strength_location.as_ref(), 0.0);
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UNIT_SHADOWMAP);
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.empty_shadow_texture));
-					crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-				}
-			}
-		}
-		let is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, shader_program);
-		let vertex_layout = self.read_vertex_layout(gl, shader_program);
-
+	//==============================================================================
+	/// 드로어블 그리기. (원본 drawDrawables, 그리기 차례 값의 차례로, 해 그림자 받기, 재질의 유니폼과 렌더 상태, 사람 피부 렌더러의 패스도 같이 쓴다)
+	/// - 그림자 꿰뚫음을 켠 재질은 변형이 달라 그 자리에서 프로그램을 바꾼다. (바꿀 때마다 apply_frame_uniforms 를 다시 부른다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델.
+	/// - `is_drawn`: 이 패스에서 그릴 드로어블인지.
+	/// - `read_default_render_queue`: 재질이 정하지 않았을 때의 그리기 차례 값.
+	/// - `apply_frame_uniforms`: 드로어블과 상관없는 유니폼을 넣는다. (프로그램을 쓰게 한 뒤, 해 그림자는 이 함수 뒤에 넣는다)
+	/// - `apply_drawable_uniforms`: 드로어블의 유니폼을 넣는다. (재질 앞, 없으면 None)
+	//==============================================================================
+	#[allow(clippy::type_complexity)]
+	pub(crate) fn draw_drawables(&self, gl: &GlContext, skinned_model: &SkinnedModel, is_drawn: &dyn Fn(&Drawable) -> bool, read_default_render_queue: &dyn Fn(&Drawable) -> i32, apply_frame_uniforms: &dyn Fn(&ShaderProgram), apply_drawable_uniforms: Option<&dyn Fn(&ShaderProgram, &Drawable)>) {
 		let skin_list = skinned_model.get_skin_list();
-		for drawable in skinned_model.get_drawable_list().iter() {
-			let skin = match skin_list.get(drawable.skin_index) {
-				Some(skin) => {
-					skin
+		let drawable_list = skinned_model.get_drawable_list();
+		let shadow_input = self.read_shadow_input();
+		let mut current: Option<(Rc<ShaderProgram>, Option<Rc<SkinnedVertexLayout>>, bool)> = None;
+		let mut is_shadow_depth_read = false;
+		let mut saved_stencil_state = None;
+		for drawable_index in sort_drawable_list(drawable_list, read_default_render_queue) {
+			let drawable = &drawable_list[drawable_index];
+			let Some(skin) = skin_list.get(drawable.skin_index).filter(|_| is_drawn(drawable)) else {
+				continue;
+			};
+			let material = &drawable.material;
+			let shadow_extinction = if self.is_shadow_extinction_enabled.get() && self.shadow_region.is_some() && shadow_input.is_some() { material.get_shadow_extinction() } else { 0.0 };
+			let is_shadow_extinction = shadow_extinction > 0.0;
+			if !matches!(&current, Some((_, _, is_extinction_program)) if *is_extinction_program == is_shadow_extinction) {
+				if is_shadow_depth_read {
+					self.bind_shadow_depth_sampler(gl, false);
 				}
-				None => {
-					continue;
-				}
+				let shader_program = self.read_draw_shader_program(gl, is_shadow_extinction);
+				shader_program.use_program(gl);
+				apply_frame_uniforms(&shader_program);
+				self.apply_shadow_map_uniforms(gl, &shader_program, shadow_input.as_ref());
+				is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, &shader_program, shadow_input.as_ref());
+				let vertex_layout = self.read_vertex_layout(gl, &shader_program);
+				current = Some((shader_program, vertex_layout, is_shadow_extinction));
+			}
+			let Some((shader_program, vertex_layout, _)) = current.as_ref() else {
+				continue;
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, shader_program, drawable);
-			drawable.material.apply_with_program(gl, shader_program);
+			if let Some(apply_drawable_uniforms) = apply_drawable_uniforms {
+				apply_drawable_uniforms(shader_program, drawable);
+			}
+			material.apply_with_program(gl, shader_program);
+			if let Some(shadow_input) = shadow_input.as_ref().filter(|_| is_shadow_extinction) {
+				let character_depth_range = shadow_input.character_input.as_ref().map_or(0.0, |character_input| character_input.depth_range);
+				unsafe {
+					gl.uniform_2_f64(shader_program.get_uniform_location(gl, "shadowExtinctionScale").as_ref(), shadow_extinction * shadow_input.depth_range, shadow_extinction * character_depth_range);
+				}
+			}
+			// 재질의 스텐실, 깊이 비교, 깊이 쓰기. (깊이 쓰기는 재질이 끈 것만 건다, 처음 값 켬은 부르는 쪽이 정한 대로다, 블렌드 패스처럼 깊이 쓰기를 끄고 부르는 길이 있다)
+			let material_base = material.get_material_base();
+			let stencil_state = StencilState::read_active(material_base.get_stencil_state());
+			if stencil_state.is_some() && saved_stencil_state.is_none() {
+				saved_stencil_state = Some(DrawRenderState::save_stencil(gl));
+			}
+			let applied_render_state = self.draw_render_state.apply(gl, stencil_state, material_base.get_depth_compare(), if material_base.get_depth_write() { None } else { Some(false) }, false);
 			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
+			DrawRenderState::release(gl, applied_render_state);
 		}
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
@@ -483,36 +540,129 @@ impl SkinnedModelRenderer {
 		if is_shadow_depth_read {
 			self.bind_shadow_depth_sampler(gl, false);
 		}
+		if let Some(saved_stencil_state) = saved_stencil_state {
+			DrawRenderState::restore_stencil(gl, &saved_stencil_state);
+		}
 	}
 
 	//==============================================================================
-	/// 그림자 거르기 유니폼 적용. (PCSS 변형이면 거르기 값을 넣고 그림자 유닛에 비교를 끈 샘플러 객체를 묶는다, 그린 뒤 bind_shadow_depth_sampler(false) 로 푼다, 원본 applyShadowFilterUniforms)
-	/// - 파생 렌더러가 본 패스에서 같이 쓴다. (HumanSkinRenderer::draw_pass)
+	/// 알린 스텐실 경고 수. (스텐실이 없는 판, 2D 스텐실 자르기 안, 시험이 본다)
+	//==============================================================================
+	#[cfg(all(test, target_os = "macos"))]
+	pub(crate) fn get_stencil_warning_counts(&self) -> (usize, usize) {
+		self.draw_render_state.get_stencil_warning_counts()
+	}
+
+	//==============================================================================
+	/// 이번 그리기가 받을 해 그림자. (원본 readShadowInput, set_shadow 나 set_shadow_map 으로 받은 것, 받지 않으면 None)
+	/// - set_shadow 의 행렬은 부른 때의 것이다. 깊이 텍스처와 해상도는 판이 다시 지은 것을 따른다. 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 행렬로 짓는다.
+	/// - 캐릭터 칸을 받을 수 없는 셰이더에는 장면 칸의 자리로 옮긴 행렬을 준다. (read_region_light_elements)
+	//==============================================================================
+	pub(crate) fn read_shadow_input(&self) -> Option<SkinnedShadowInput> {
+		if !self.is_shadow_enabled.get() {
+			return None;
+		}
+		let Some(received_shadow) = self.received_shadow.as_ref() else {
+			let elements = self.light_view_projection_elements?;
+			return self.shadow_map_texture.map(|depth_texture| SkinnedShadowInput {
+				depth_texture,
+				light_elements: elements,
+				source_elements: elements,
+				texel_size: self.shadow_texel_size,
+				resolution: (1.0 / self.shadow_texel_size.max(1e-6)).round() as i32,
+				light_angular_radius: self.light_angular_radius,
+				depth_range: read_shadow_depth_range(&elements),
+				regions: [[0.0, 0.0, 1.0, 1.0]; 2],
+				character_input: None,
+			});
+		};
+		let target = received_shadow.target.get();
+		let read_light_elements = |light_view_projection_matrix: &Matrix4, light_basis: &LightBasis| {
+			if self.is_relative_pass { create_relative_light_view_projection_matrix(light_basis, self.render_origin).elements } else { light_view_projection_matrix.elements }
+		};
+		let source_elements = read_light_elements(&received_shadow.light_view_projection_matrix, &received_shadow.light_basis);
+		let regions = target.read_shadow_regions();
+		let mut shadow_input = SkinnedShadowInput {
+			depth_texture: target.depth_texture,
+			light_elements: source_elements,
+			source_elements,
+			texel_size: 1.0 / target.resolution as f64,
+			resolution: target.resolution,
+			light_angular_radius: received_shadow.light_angular_radius,
+			depth_range: read_shadow_depth_range(&source_elements),
+			regions,
+			character_input: None,
+		};
+		if target.character_resolution <= 0 {
+			return Some(shadow_input);
+		}
+		if self.supported_variant_mask & VARIANT_CHARACTER_SHADOW == 0 {
+			shadow_input.light_elements = read_region_light_elements(&source_elements, regions[0]);
+			shadow_input.texel_size = regions[0][2] / target.resolution as f64;
+			return Some(shadow_input);
+		}
+		let shadow_filter = self.shadow_filter.get();
+		let character_matrix = &received_shadow.character_light_view_projection_matrix;
+		let character_elements = read_light_elements(character_matrix, &received_shadow.character_light_basis);
+		shadow_input.character_input = Some(SkinnedCharacterShadowInput {
+			light_elements: character_elements,
+			bias: read_shadow_bias(character_matrix, target.character_resolution, received_shadow.depth_bias, received_shadow.normal_bias, read_shadow_filter_radius(shadow_filter)),
+			filter_settings: read_shadow_filter_settings(&Matrix4 { elements: character_elements }, target.character_resolution, shadow_filter, received_shadow.light_angular_radius),
+			texel_size: 1.0 / target.character_resolution as f64,
+			depth_range: read_shadow_depth_range(&character_elements),
+		});
+		Some(shadow_input)
+	}
+
+	//==============================================================================
+	/// 해 그림자 받기의 유니폼 적용. (원본 applyShadowMapUniforms, 섀도우 샘플러 타입 불일치로 드로우가 무효화되지 않도록 강도와 무관하게 항상 바인드)
+	//==============================================================================
+	pub(crate) fn apply_shadow_map_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, shadow_input: Option<&SkinnedShadowInput>) {
+		unsafe {
+			if let Some(shadow_input) = shadow_input {
+				gl.uniform_matrix_4_f32_slice(shader_program.get_uniform_location(gl, "lightViewProjectionMatrix").as_ref(), false, &shadow_input.light_elements);
+				gl.uniform_1_f64(shader_program.get_uniform_location(gl, "shadowTexelSize").as_ref(), shadow_input.texel_size);
+			}
+			gl.uniform_1_i32(shader_program.get_uniform_location(gl, "shadowMapTexture").as_ref(), TEXTURE_UNIT_SHADOWMAP as i32);
+			gl.uniform_1_f64(shader_program.get_uniform_location(gl, "shadowStrength").as_ref(), if shadow_input.is_some() { self.shadow_strength } else { 0.0 });
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UNIT_SHADOWMAP);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(shadow_input.map_or(self.empty_shadow_texture, |shadow_input| shadow_input.depth_texture)));
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			if let Some((shadow_input, character_input)) = shadow_input.and_then(|shadow_input| shadow_input.character_input.as_ref().map(|character_input| (shadow_input, character_input))) {
+				let write_values = |name: &str, values: [f64; 4]| {
+					gl.uniform_4_f64(shader_program.get_uniform_location(gl, name).as_ref(), values[0], values[1], values[2], values[3]);
+				};
+				gl.uniform_matrix_4_f32_slice(shader_program.get_uniform_location(gl, "characterLightViewProjectionMatrix").as_ref(), false, &character_input.light_elements);
+				write_values("characterShadowBias", character_input.bias);
+				write_values("sceneShadowRegion", shadow_input.regions[0]);
+				write_values("characterShadowRegion", shadow_input.regions[1]);
+				gl.uniform_2_f64(shader_program.get_uniform_location(gl, "characterShadowSettings").as_ref(), if self.receives_character_shadow { 1.0 } else { 0.0 }, character_input.texel_size);
+				write_values("characterShadowFilterSettings", character_input.filter_settings);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그림자 거르기 유니폼 적용. (날 깊이를 읽는 변형(PCSS, 그림자 꿰뚫음)이면 거르기 값을 넣고 그림자 유닛에 비교를 끈 샘플러 객체를 묶는다, 그린 뒤 bind_shadow_depth_sampler(false) 로 푼다, 원본 applyShadowFilterUniforms)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `shader_program`: 지금 쓰는 본 패스 프로그램. (get_active_shader_program, use 한 것)
+	/// - `shader_program`: 지금 쓰는 본 패스 프로그램. (use 한 것)
+	/// - `shadow_input`: 받는 해 그림자. (read_shadow_input)
 	///
 	/// # 돌려줌
-	/// PCSS 변형이라 샘플러 객체를 묶었으면 true.
+	/// 샘플러 객체를 묶었으면 true.
 	//==============================================================================
-	pub(crate) fn apply_shadow_filter_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram) -> bool {
-		let is_pcss_program = self.filter_shader_program_list.borrow().iter().any(|(variant_mask, program)| variant_mask & VARIANT_SHADOW_FILTER_PCSS != 0 && std::ptr::eq(&**program, shader_program));
-		if !is_pcss_program {
+	pub(crate) fn apply_shadow_filter_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, shadow_input: Option<&SkinnedShadowInput>) -> bool {
+		let is_shadow_depth_read = self.filter_shader_program_list.borrow().iter().any(|(variant_mask, program)| variant_mask & (VARIANT_SHADOW_FILTER_PCSS | VARIANT_SHADOW_EXTINCTION) != 0 && std::ptr::eq(&**program, shader_program));
+		if !is_shadow_depth_read {
 			return false;
 		}
-		let resolution = 1.0 / self.shadow_texel_size.max(1e-6);
-		let settings = match &self.light_view_projection_elements {
-			Some(light_view_projection_elements) => {
-				read_shadow_filter_settings(&Matrix4 { elements: *light_view_projection_elements }, resolution.round() as i32, self.shadow_filter.get(), self.light_angular_radius)
+		if let Some(shadow_filter_settings_location) = shader_program.get_uniform_location(gl, "shadowFilterSettings") {
+			let settings = shadow_input.map_or(DEFAULT_SHADOW_FILTER_SETTINGS, |shadow_input| read_shadow_filter_settings(&Matrix4 { elements: shadow_input.source_elements }, shadow_input.resolution, self.shadow_filter.get(), shadow_input.light_angular_radius));
+			unsafe {
+				gl.uniform_4_f64(Some(&shadow_filter_settings_location), settings[0], settings[1], settings[2], settings[3]);
 			}
-			None => {
-				DEFAULT_SHADOW_FILTER_SETTINGS
-			}
-		};
-		let shadow_filter_settings_location = shader_program.get_uniform_location(gl, "shadowFilterSettings");
-		unsafe {
-			gl.uniform_4_f64(shadow_filter_settings_location.as_ref(), settings[0], settings[1], settings[2], settings[3]);
 		}
 		self.bind_shadow_depth_sampler(gl, true);
 		true
@@ -628,7 +778,14 @@ impl SkinnedModelRenderer {
 	/// 본 패스 프로그램.
 	//==============================================================================
 	pub fn get_active_shader_program(&self, gl: &GlContext) -> Rc<ShaderProgram> {
-		let variant_mask = self.read_variant_mask(self.shadow_filter.get());
+		self.read_draw_shader_program(gl, false)
+	}
+
+	//==============================================================================
+	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를 넣은 변형)
+	//==============================================================================
+	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool) -> Rc<ShaderProgram> {
+		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 };
 		if variant_mask == 0 {
 			return self.shader_program.clone();
 		}
@@ -686,6 +843,10 @@ impl SkinnedModelRenderer {
 			if self.light_environment.is_reflection_probe_box_projection() {
 				variant_mask |= VARIANT_REFLECTION_PROBE_BOX_PROJECTION;
 			}
+		}
+		// 캐릭터 칸이 있는 판은 받지 않는 그리기도 칸 자리로 읽는다. (툰과 같다)
+		if self.is_shadow_enabled.get() && self.received_shadow.as_ref().is_some_and(|received_shadow| received_shadow.target.get().character_resolution > 0) {
+			variant_mask |= VARIANT_CHARACTER_SHADOW;
 		}
 		variant_mask & self.supported_variant_mask
 	}
@@ -811,6 +972,14 @@ impl SkinnedModelRenderer {
 		let is_reflection = variant_mask & VARIANT_ENVIRONMENT_REFLECTION != 0;
 		let probe_features = if variant_mask & (VARIANT_REFLECTION_PROBE | VARIANT_LIGHT_PROBE | VARIANT_LIGHTMAP) != 0 { Some(ProbeFeatures { is_light_probe: variant_mask & VARIANT_LIGHT_PROBE != 0, is_reflection_probe: variant_mask & VARIANT_REFLECTION_PROBE != 0, is_blending: variant_mask & VARIANT_REFLECTION_PROBE_BLENDING != 0, is_lightmap: variant_mask & VARIANT_LIGHTMAP != 0, is_lightmap_directional: variant_mask & VARIANT_LIGHTMAP_DIRECTION != 0, is_lightmap_bicubic: variant_mask & VARIANT_LIGHTMAP_BICUBIC != 0 }) } else { None };
 		let base_source = if is_harmonics || is_reflection || probe_features.is_some() { insert_skinned_environment(&self.fragment_shader_source, is_harmonics, is_reflection, probe_features) } else { self.fragment_shader_source.clone() };
+		let base_source = match self.shadow_region.as_ref().filter(|_| variant_mask & (VARIANT_CHARACTER_SHADOW | VARIANT_SHADOW_EXTINCTION) != 0) {
+			Some(shadow_region) => {
+				insert_skinned_shadow_region(&base_source, shadow_region, variant_mask & VARIANT_SHADOW_EXTINCTION != 0)
+			}
+			None => {
+				base_source
+			}
+		};
 		let fragment_shader_source = match base_source.find('\n') {
 			Some(line_end) if base_source.starts_with("#version") => {
 				format!("{}{}{}", &base_source[..=line_end], define_text, &base_source[line_end + 1..])
@@ -820,6 +989,7 @@ impl SkinnedModelRenderer {
 			}
 		};
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
+		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
 		let program = match ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source) {
 			Ok(program) => {
 				Rc::new(program)
@@ -1019,7 +1189,7 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 품질 항목을 따를지 설정. (유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴, 원본 setQualityFollowing)
-	/// - 스키닝 모델 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter 둘이다. 다른 항목은 무시한다.
+	/// - 스키닝 모델 렌더러가 따르는 항목은 ShadowEnabled, ShadowFilter, ShadowPenetration(그림자 꿰뚫음) 셋이다. 다른 항목은 무시한다.
 	/// - true 면 다음 그리기 입구에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다. 엔진이 없으면 따르지 않고 지금 값을 쓴다.
 	///
 	/// # 인자
@@ -1044,6 +1214,9 @@ impl SkinnedModelRenderer {
 			}
 			QualityItem::ShadowEnabled => {
 				self.is_shadow_enabled_quality_following.set(is_following);
+			}
+			QualityItem::ShadowPenetration => {
+				self.is_shadow_extinction_quality_following.set(is_following);
 			}
 			_ => {
 				return;
@@ -1071,6 +1244,9 @@ impl SkinnedModelRenderer {
 			QualityItem::ShadowEnabled => {
 				self.is_shadow_enabled_quality_following.get()
 			}
+			QualityItem::ShadowPenetration => {
+				self.is_shadow_extinction_quality_following.get()
+			}
 			_ => {
 				false
 			}
@@ -1081,7 +1257,7 @@ impl SkinnedModelRenderer {
 	/// 품질 설정 따르기. (그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다, 원본 followQualitySettings)
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&self) {
-		if !self.is_shadow_filter_quality_following.get() && !self.is_shadow_enabled_quality_following.get() {
+		if !self.is_shadow_filter_quality_following.get() && !self.is_shadow_enabled_quality_following.get() && !self.is_shadow_extinction_quality_following.get() {
 			return;
 		}
 		let Some((change_serial, quality_values)) = crate::core::engine::read_global_quality_snapshot() else {
@@ -1096,6 +1272,9 @@ impl SkinnedModelRenderer {
 		}
 		if self.is_shadow_enabled_quality_following.get() {
 			self.is_shadow_enabled.set(quality_values.shadow_enabled);
+		}
+		if self.is_shadow_extinction_quality_following.get() {
+			self.is_shadow_extinction_enabled.set(quality_values.shadow_penetration);
 		}
 	}
 
@@ -1366,7 +1545,7 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
-	/// 섀도우 맵 설정. (본 패스에서 그림자 수신, 행렬은 복사해 둔다)
+	/// 섀도우 맵 설정. (본 패스에서 그림자 수신, 행렬은 복사해 둔다, 텍스처 전체를 칸 하나로 읽는다, 캐릭터 칸을 켠 ShadowMap 은 set_shadow 로 준다)
 	///
 	/// # 인자
 	/// - `shadow_map_texture`: 섀도우 맵 깊이 텍스처. (None 이면 그림자를 받지 않는다)
@@ -1399,10 +1578,119 @@ impl SkinnedModelRenderer {
 	/// ```
 	//==============================================================================
 	pub fn set_shadow_map_with_light_angular_radius(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64, light_angular_radius: f64) {
+		self.received_shadow = None;
 		self.shadow_map_texture = shadow_map_texture;
 		self.light_view_projection_elements = light_view_projection_elements.copied();
 		self.shadow_texel_size = texel_size;
 		self.light_angular_radius = light_angular_radius;
+	}
+
+	//==============================================================================
+	/// 받을 그림자 설정. (ShadowMap 객체로, ToonRenderer::set_shadow 와 같은 꼴, set_shadow_map 과 set_shadow_strength 를 대신한다, 원본 setShadow)
+	/// - 행렬, 해상도, 치우침, 빛 각반지름, 칸 자리를 판에서 읽는다. 행렬은 부른 때의 것이라 판의 빛 행렬을 옮긴 프레임은 다시 부른다. 해상도가 바뀌어 깊이 텍스처가 새것이 되면 다음 그리기가 스스로 바꿔 든다.
+	/// - 캐릭터 칸을 켠 판(ShadowMap::set_character_shadow_enabled)은 이 함수로 준다. 장면 칸은 칸을 켜지 않은 판과 같은 자리에 그림자가 진다. 캐릭터 칸은 set_receives_character_shadow(true) 뒤의 그리기가 받는다.
+	/// - set_render_origin 으로 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 행렬을 스스로 짓는다.
+	///
+	/// # 인자
+	/// - `shadow_map`: 받을 판. (None 이면 그림자를 받지 않는다)
+	/// - `strength`: 그림자 세기 0 ~ 1. (원본 기본 0.6, set_shadow_strength 로 바꿀 수 있다)
+	///
+	/// # 예제
+	/// 캐릭터 칸에 드리우고 두 칸을 모두 받기
+	/// ```rust,no_run
+	/// use vanilla::{CharacterShadowBounds, GlContext, Matrix4, ShadowMap, SkinnedModel, SkinnedModelRenderer, Vector3};
+	///
+	/// fn draw_with_character_shadow(gl: &GlContext, renderer: &mut SkinnedModelRenderer, skinned_model: &mut SkinnedModel, shadow_map: &mut ShadowMap, view_projection_matrix: &Matrix4) {
+	/// 	let model_matrix = Matrix4::create_identity();
+	/// 	let sun_direction = Vector3::create(-0.4, -1.0, -0.3);
+	/// 	shadow_map.set_character_shadow_enabled(gl, true);
+	/// 	shadow_map.update_light_matrix(Vector3::create(0.0, 0.0, 0.0), sun_direction, 30.0, 0.1, 100.0);
+	/// 	shadow_map.fit_character_light_matrix(&[CharacterShadowBounds { center: [0.0, 0.9, 0.0], radius: 1.0 }], sun_direction, 0.1);
+	/// 	shadow_map.begin_render(gl);
+	/// 	renderer.draw_depth(gl, skinned_model, &shadow_map.get_light_view_projection_matrix().elements, &model_matrix.elements);
+	/// 	if shadow_map.begin_character_render(gl) {
+	/// 		renderer.draw_depth(gl, skinned_model, &shadow_map.get_character_light_view_projection_matrix().elements, &model_matrix.elements);
+	/// 	}
+	/// 	unsafe {
+	/// 		gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+	/// 		gl.viewport(0, 0, 1280, 720);
+	/// 	}
+	/// 	renderer.set_shadow(Some(shadow_map), 0.8);
+	/// 	renderer.set_receives_character_shadow(true);
+	/// 	renderer.draw(gl, skinned_model, &view_projection_matrix.elements, &model_matrix.elements, 0.0, 1.0, 4.0);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow(&mut self, shadow_map: Option<&ShadowMap>, strength: f64) {
+		let shadow_texel_size = self.shadow_texel_size;
+		self.set_shadow_map(None, None, shadow_texel_size);
+		self.received_shadow = shadow_map.map(ReceivedShadowMap::new);
+		self.set_shadow_strength(strength);
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸까지 받을지 정하기. (다음 그리기부터, 처음 받지 않음, 모델마다 부른다, 툰 그리기 꼴의 receives_character_shadow 와 같은 뜻, 원본 setReceivesCharacterShadow)
+	/// - set_shadow 로 준 판에 캐릭터 칸이 있을 때만 닿는다. 장면 칸과 캐릭터 칸 가운데 더 어두운 쪽을 써서 겹친 곳이 두 번 어두워지지 않는다.
+	///
+	/// # 인자
+	/// - `receives_character_shadow`: 받을지.
+	///
+	/// # 예제
+	/// 캐릭터만 캐릭터 칸을 받게 하기
+	/// ```rust,no_run
+	/// use vanilla::SkinnedModelRenderer;
+	///
+	/// fn receive_character_region(renderer: &mut SkinnedModelRenderer) {
+	/// 	renderer.set_receives_character_shadow(true);
+	/// 	assert!(renderer.get_receives_character_shadow());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_receives_character_shadow(&mut self, receives_character_shadow: bool) {
+		self.receives_character_shadow = receives_character_shadow;
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸까지 받는지 반환.
+	///
+	/// # 돌려줌
+	/// 받으면 true. (처음 false)
+	//==============================================================================
+	pub fn get_receives_character_shadow(&self) -> bool {
+		self.receives_character_shadow
+	}
+
+	//==============================================================================
+	/// 그림자 꿰뚫음 켜고 끄기. (끄면 재질의 값(LitMaterial::set_shadow_extinction)을 무시하고 보통 그림자로 그린다, ToonRenderer::set_shadow_extinction_enabled 와 같은 뜻, 원본 setShadowExtinctionEnabled)
+	/// - 부르면 품질 항목 ShadowPenetration 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
+	///
+	/// # 인자
+	/// - `is_enabled`: 걸지. (처음 참)
+	///
+	/// # 예제
+	/// 품질 단계와 상관없이 그림자 꿰뚫음 끄기
+	/// ```rust,no_run
+	/// use vanilla::SkinnedModelRenderer;
+	///
+	/// fn disable_shadow_extinction(renderer: &mut SkinnedModelRenderer) {
+	/// 	renderer.set_shadow_extinction_enabled(false);
+	/// 	assert!(!renderer.is_shadow_extinction_enabled());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_shadow_extinction_enabled(&mut self, is_enabled: bool) {
+		self.is_shadow_extinction_quality_following.set(false);
+		self.is_shadow_extinction_enabled.set(is_enabled);
+	}
+
+	//==============================================================================
+	/// 그림자 꿰뚫음을 거는지 반환.
+	///
+	/// # 돌려줌
+	/// 걸면 true.
+	//==============================================================================
+	pub fn is_shadow_extinction_enabled(&self) -> bool {
+		self.is_shadow_extinction_enabled.get()
 	}
 
 	//==============================================================================
@@ -1559,6 +1847,57 @@ impl SkinnedModelRenderer {
 		self.vertex_layout_list.borrow_mut().push((program, vertex_layout.clone()));
 		vertex_layout
 	}
+}
+
+//==============================================================================
+/// 그리기 하나가 받는 해 그림자. (원본 readShadowInput 이 돌려주는 객체)
+//==============================================================================
+pub(crate) struct SkinnedShadowInput {
+	depth_texture: GlTexture,
+	/// 셰이더에 올릴 빛 행렬. (캐릭터 칸을 받을 수 없는 셰이더면 장면 칸의 자리로 옮긴 것)
+	light_elements: [f32; 16],
+	/// 옮기지 않은 빛 행렬.
+	source_elements: [f32; 16],
+	texel_size: f64,
+	resolution: i32,
+	light_angular_radius: f64,
+	depth_range: f64,
+	/// 장면 칸과 캐릭터 칸의 자리. (character_input 이 있을 때만 쓴다)
+	regions: [[f64; 4]; 2],
+	character_input: Option<SkinnedCharacterShadowInput>,
+}
+
+//==============================================================================
+/// 받는 해 그림자의 캐릭터 칸. (원본 characterInput)
+//==============================================================================
+struct SkinnedCharacterShadowInput {
+	light_elements: [f32; 16],
+	bias: [f64; 4],
+	filter_settings: [f64; 4],
+	texel_size: f64,
+	depth_range: f64,
+}
+
+//==============================================================================
+/// 드로어블을 그리기 차례 값으로 늘어놓은 번호. (원본 sortDrawableList, 작은 값부터, 같은 값은 모델의 차례, 차례 값을 정한 재질이 없으면 모델의 차례 그대로)
+//==============================================================================
+fn sort_drawable_list(drawable_list: &[Drawable], read_default_render_queue: &dyn Fn(&Drawable) -> i32) -> Vec<usize> {
+	let mut index_list: Vec<usize> = (0..drawable_list.len()).collect();
+	if drawable_list.iter().any(|drawable| drawable.material.get_material_base().get_render_queue() >= 0) {
+		index_list.sort_by_key(|drawable_index| {
+			let drawable = &drawable_list[*drawable_index];
+			let render_queue = drawable.material.get_material_base().get_render_queue();
+			if render_queue >= 0 { render_queue } else { read_default_render_queue(drawable) }
+		});
+	}
+	index_list
+}
+
+//==============================================================================
+/// 재질이 정하지 않았을 때의 그리기 차례 값. (알파 컷아웃은 불투명한 것 뒤)
+//==============================================================================
+fn read_default_render_queue(drawable: &Drawable) -> i32 {
+	if drawable.material.get_use_alpha_cutout() { SKINNED_RENDER_QUEUE_ALPHA_TEST } else { SKINNED_RENDER_QUEUE_OPAQUE }
 }
 
 //==============================================================================

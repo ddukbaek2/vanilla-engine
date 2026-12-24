@@ -2,6 +2,7 @@
 //! 3D 스텐실과 2D 스텐실 자르기를 같이 쓰는 시험. (원본 tests/graphics3d/stencilstatechrome.test.mjs 의 1 과 16 과 같은 장면, 같은 기준, 창 없는 GL 컨텍스트)
 //! - 처음 값인 그리기는 스텐실 함수를 하나도 부르지 않는다. (상태 캐시가 스텐실 함수를 모르는 채로 남는다)
 //! - 스텐실이 없는 판과 2D 스텐실 자르기 안의 그리기는 저마다 알린다.
+//! - 스킨 모형 렌더러도 처음 값인 재질이면 스텐실 함수를 부르지 않고, 스텐실이 없는 판이면 한 번 알리고, 그린 뒤 부르는 쪽의 깊이와 스텐실 상태로 돌린다.
 //! - 3D 뒤의 2D 스텐실 자르기는 3D 가 쓴 값에 걸리지 않고, 다음 3D 도 앞 3D 의 스텐실을 보지 않는다.
 //! - 2D 스텐실 자르기 안의 3D 는 자르기만 받고 자르기를 깨지 않는다. 판(RenderTarget, PostProcessStack)에 그리면 제 스텐실을 쓴다. ToonView3D 는 켜면 스스로 판에 그린다.
 //! - 화면은 스텐실이 붙은 프레임버퍼와 엔진 화면 판(멀티샘플 4) 둘이다.
@@ -18,7 +19,11 @@ use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
 use crate::graphics3d::toon::toonview3d::ToonView3D;
 use crate::{Color, ColorSpace, GlContext, MeshBuilder, Pivot, ToonDrawOptions, ToonMesh, ToonRenderer, ToonRendererOptions, Vector3};
+use crate::{LitMaterial, LitMaterialOptions, SkinnedModel, SkinnedModelRenderer};
 use std::rc::Rc;
+
+#[path = "../../tests/plateglb/mod.rs"]
+mod plateglb;
 
 const WIDTH: i32 = 320;
 const HEIGHT: i32 = 240;
@@ -165,6 +170,51 @@ fn default_draw_does_not_touch_stencil() {
 	scene.draw(gl, &[(1.0, 1.0, RED, replace_stencil(1))]);
 	assert!(glstatecache::is_stencil_known(gl) && glstatecache::is_stencil_mask(gl, 0xFF) && glstatecache::is_capability_set(gl, glow::STENCIL_TEST, false));
 	unsafe {
+		assert_eq!(gl.get_error(), glow::NO_ERROR);
+	}
+}
+
+//==============================================================================
+/// 스킨 모형 렌더러가 처음 값인 재질이면 스텐실 함수를 부르지 않고, 스텐실이 없는 판이면 한 번 알리고, 그린 뒤 부르는 쪽의 상태로 돌리는지.
+//==============================================================================
+#[test]
+fn skinned_model_draw_follows_material_render_state() {
+	let Some(gl) = glstatecache::tests::create_surfaceless_context() else {
+		return;
+	};
+	let state_cache = glstatecache::attach(&gl);
+	state_cache.reset();
+	let gl = GlContext::from_context(&gl);
+	let renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+	let mut model = SkinnedModel::load_from_bytes(gl, &plateglb::build_plate_glb(&[[-1.0, -1.0, 1.0, 1.0, 0.0]]), &renderer).expect("네모 모형");
+	let material = Rc::new(LitMaterial::new_with_options(LitMaterialOptions::default()));
+	model.set_material(0, material.clone()).expect("재질 걸기");
+	model.update(0.0);
+	let identity_elements = Matrix4::create_identity().elements;
+	let target = RenderTarget::new(gl, WIDTH, HEIGHT, true, None).expect("렌더 타겟");
+	target.bind(gl);
+	renderer.draw(gl, &mut model, &identity_elements, &identity_elements, 0.0, 0.0, 1.0);
+	assert!(!glstatecache::is_stencil_known(gl) && !glstatecache::is_capability_set(gl, glow::STENCIL_TEST, true) && !glstatecache::is_capability_set(gl, glow::STENCIL_TEST, false), "처음 값인 재질은 스텐실을 건드리지 않는다");
+	assert_eq!(renderer.get_stencil_warning_counts(), (0, 0));
+	material.get_material_base().set_stencil_state(replace_stencil(1));
+	material.get_material_base().set_depth_compare(CompareFunction::Greater);
+	material.get_material_base().set_depth_write(false);
+	for _ in 0..2 {
+		renderer.draw(gl, &mut model, &identity_elements, &identity_elements, 0.0, 0.0, 1.0);
+	}
+	assert_eq!(renderer.get_stencil_warning_counts(), (1, 0), "스텐실이 없는 판은 알린다");
+	let stencil_target = RenderTarget::new(gl, WIDTH, HEIGHT, true, Some(RenderTargetOptions { use_stencil: true, ..RenderTargetOptions::default() })).expect("렌더 타겟");
+	stencil_target.bind(gl);
+	unsafe {
+		gl.depth_func(glow::LESS);
+		gl.stencil_func(glow::GREATER, 9, 0x3F);
+		gl.stencil_op(glow::INCR, glow::DECR, glow::INVERT);
+		gl.stencil_mask(0x0F);
+	}
+	renderer.draw(gl, &mut model, &identity_elements, &identity_elements, 0.0, 0.0, 1.0);
+	assert!(glstatecache::is_stencil_function(gl, glow::GREATER, 9, 0x3F) && glstatecache::is_stencil_operation(gl, glow::INCR, glow::DECR, glow::INVERT) && glstatecache::is_stencil_mask(gl, 0x0F), "그린 뒤 부르는 쪽의 스텐실로 돌린다");
+	unsafe {
+		assert!(gl.get_parameter_i32(glow::DEPTH_FUNC) as u32 == glow::LESS && gl.get_parameter_bool(glow::DEPTH_WRITEMASK) && !gl.is_enabled(glow::STENCIL_TEST), "그린 뒤 부르는 쪽의 깊이 상태로 돌린다");
 		assert_eq!(gl.get_error(), glow::NO_ERROR);
 	}
 }
