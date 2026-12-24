@@ -2,6 +2,7 @@
 //! 메시 꼴 재질(LitMaterial, UnlitMaterial)의 디졸브 찍기 시험. (원본 tests/graphics3d/meshdissolvechrome.test.mjs 와 같은 장면, 같은 검사)
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 2 x 2 판을 128 x 128 프레임버퍼에 그린다. (직교, 월드 1 이 32 화소, 판은 64 x 64 화소)
 //! - 몸, 해 그림자, 선의 판이 덮은 화소가 같은 디졸브 꼴의 툰 그리기와 같다. (마스크, 상자 투영 마스크, 텍스처 좌표, 모형 자리, 값 잡음, 알파 시험과 같이)
+//! - 점광과 스포트라이트의 그림자 아틀라스에 드리운 그늘도 툰과 같은 화소이고, 진행 0, 0.25, 0.5 의 끊긴 자리가 손셈과 맞고, 진행 1 은 그늘이 없다.
 //! - 경계 색과 빛남은 손셈과 같다. 비치는 그리기는 불투명도에 남김을 곱한다. 틴트는 경계 색을 물들이지 않는다.
 //! - 진행 0 은 디졸브를 끈 화면과 바이트까지 같고, 진행 1 은 아무것도 남지 않는다.
 //! - 그리기 줄은 같은 디졸브끼리 묶고 다른 것은 나눈다. 묶어 그린 화면, 인스턴스 버퍼로 그린 화면, 바로 그린 화면이 같다.
@@ -13,8 +14,8 @@
 use std::rc::Rc;
 use vanilla::core::graphic::{GlFramebuffer, GlTexture};
 use vanilla::{
-	create_box_geometry, DrawQueue3D, Engine, EngineConfiguration, GlContext, LitMaterial, LitMaterialOptions, MaterialBase, Matrix4, MeshBuilder, MeshMaterial, OutlineWidthUnit, ScreenOutline, Shader, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShadowFilter, ShadowMap,
-	ToonBufferUsage, ToonDissolveMode, ToonDrawOptions, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3,
+	create_box_geometry, DrawQueue3D, Engine, EngineConfiguration, GlContext, LitMaterial, LitMaterialOptions, MaterialBase, Matrix4, MeshBuilder, MeshMaterial, OutlineWidthUnit, ScreenOutline, Shader, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShadowAtlas, ShadowFilter, ShadowMap,
+	ToonBufferUsage, ToonDissolveMode, ToonDrawOptions, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3,
 };
 
 const SIZE: usize = 128;
@@ -376,6 +377,66 @@ fn main() {
 		let count_list = [count_set(&masks.body), count_set(&masks.shadow), count_set(&masks.line)];
 		println!("갖추지 않은 셰이더: 덮은 화소 {}/{}/{}", count_list[0], count_list[1], count_list[2]);
 		check(&mut check_count, count_list == [PLATE * PLATE; 3], &format!("갖추지 않은 셰이더의 재질은 녹지 않음 ({:?})", count_list));
+	}
+
+	// 6. 점광과 스포트라이트의 그림자. (바닥 위 1 에 뜬 2 x 2 판을 높이 3 의 빛이 비춘다, 위에서 내려다본다, 그늘은 1.5 배라 96 x 96 화소이고 가로 16 부터 111 까지)
+	{
+		let mut caster_builder = MeshBuilder::new();
+		caster_builder.add_triangles_with_uvs(&[-1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, -1.0], &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], &[0, 1, 2, 0, 2, 3], &Matrix4::create_identity(), [1.0; 3], 0.0, false, None, None, Some(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]), None);
+		let caster = stage.renderer.create_mesh(gl, &caster_builder.read_arrays()).expect("판");
+		let mut ground_builder = MeshBuilder::new();
+		ground_builder.add_part(&create_box_geometry(8.0, 0.2, 8.0), &Matrix4::create_translation(0.0, -0.1, 0.0), "#ffffff", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+		let ground = stage.renderer.create_mesh(gl, &ground_builder.read_arrays()).expect("바닥");
+		let top_view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 6.0, 0.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 0.0, -1.0));
+		let caster_matrix = Matrix4::create_translation(0.0, 1.0, 0.0);
+		let mut shadow_atlas = ShadowAtlas::new(gl, 2048, 512).expect("그림자 아틀라스");
+		stage.renderer.set_light([0.0, -1.0, 0.0], [0.0; 3], [0.0; 3], [0.0; 3]);
+		// 바닥의 밝기. (빛만 켜서 그림자 말고는 어둡게 하는 것이 없다)
+		let draw_ground = |stage: &mut Stage, shadow_atlas: &ShadowAtlas, options: Option<ToonDrawOptions>| -> Vec<u8> {
+			let mut caster_queue = DrawQueue3D::new();
+			if let Some(options) = options {
+				caster_queue.add_mesh(&caster, &caster_matrix, options);
+			}
+			caster_queue.draw_local_shadows(gl, &mut stage.renderer, shadow_atlas);
+			drop(caster_queue);
+			stage.clear();
+			let mut ground_queue = DrawQueue3D::new();
+			ground_queue.add_mesh(&ground, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(&stage.wall_material), ..plain });
+			ground_queue.draw_with_matrices(gl, &mut stage.renderer, &top_view_matrix, &stage.projection_matrix);
+			drop(ground_queue);
+			stage.read(stage.framebuffer).chunks(4).map(|pixel| pixel[0]).collect()
+		};
+		let point_light = ToonPointLight { position: [0.0, 3.0, 0.0], color: [1.0; 3], intensity: 1.0, range: 8.0, decay: 0.0, casts_shadow: true, ..ToonPointLight::default() };
+		let spot_light = ToonPointLight { direction: Some([0.0, -1.0, 0.0]), inner_cone_angle: 1.0, outer_cone_angle: 1.1, ..point_light };
+		for (light_name, light) in [("점광", point_light), ("스포트라이트", spot_light)] {
+			stage.renderer.set_point_lights(&[light]);
+			shadow_atlas.update_lights(&stage.renderer.get_light_set().read_shadow_light_sources());
+			stage.renderer.set_local_shadows(Some(&shadow_atlas), 1.0);
+			let lit_ground = draw_ground(&mut stage, &shadow_atlas, None);
+			check(&mut check_count, lit_ground.iter().all(|value| *value > 0), &format!("{}: 판이 없으면 바닥이 모두 빛을 받음", light_name));
+			// 그늘은 받은 빛이 판이 없을 때의 반보다 적은 화소다. (가장자리는 3x3 PCF 로 풀리고 그 가운데가 판의 끝이다)
+			let mut draw_shade = |options: ToonDrawOptions| -> Vec<bool> { draw_ground(&mut stage, &shadow_atlas, Some(options)).iter().zip(lit_ground.iter()).map(|(value, lit)| (*value as f64) < *lit as f64 * 0.5f64.powf(1.0 / 2.2)).collect() };
+			for (amount, expected_left) in [(0.0, 16i32), (0.25, 40), (0.5, 64), (1.0, -1)] {
+				let options = ToonDrawOptions { dissolve_amount: amount, ..uv_dissolve };
+				let mask_list = [ToonDrawOptions { material: Some(&toon_material), has_outline: false, ..options }, ToonDrawOptions { mesh_material: Some(&lit_material), ..options }, ToonDrawOptions { mesh_material: Some(&unlit_material), ..options }].map(&mut draw_shade);
+				let count_list = [count_set(&mask_list[0]), count_set(&mask_list[1]), count_set(&mask_list[2])];
+				let column_list: Vec<(i32, i32)> = mask_list.iter().map(|mask| mask.iter().enumerate().filter(|(_, is_shadowed)| **is_shadowed).fold((SIZE as i32, -1), |columns, (index, _)| (columns.0.min((index % SIZE) as i32), columns.1.max((index % SIZE) as i32)))).collect();
+				let difference_list = [count_mask(&mask_list[1], &mask_list[0]), count_mask(&mask_list[2], &mask_list[0])];
+				let column_text = if column_list[1].1 >= 0 { format!("{}~{}", column_list[1].0, column_list[1].1) } else { String::from("없음") };
+				println!("{} 진행 {}: 그늘 화소 (툰, Lit, Unlit) {}/{}/{}, 가로 {}, 툰과 다른 화소 {}/{}", light_name, amount, count_list[0], count_list[1], count_list[2], column_text, difference_list[0], difference_list[1]);
+				check(&mut check_count, difference_list == [0; 2], &format!("{} 진행 {}: 그늘이 툰과 같은 화소 ({:?}, {:?})", light_name, amount, count_list, difference_list));
+				if amount == 1.0 {
+					check(&mut check_count, count_list == [0; 3], &format!("{} 진행 1: 그늘이 없음 ({:?})", light_name, count_list));
+					continue;
+				}
+				// 바닥은 받는 자리를 노멀 쪽으로 한 텍셀쯤 띄워 읽어(local_shadow_glsl) 그늘이 변마다 한 화소까지 안쪽일 수 있다. 화소 수는 그 둘레만큼 봐준다.
+				let expected_count = (112 - expected_left) * 96;
+				check(&mut check_count, column_list.iter().all(|columns| (columns.0 - expected_left).abs() <= 1 && (columns.1 - 111).abs() <= 1), &format!("{} 진행 {}: 끊긴 자리가 손셈과 맞음 ({:?}, 바란 왼쪽 끝 {})", light_name, amount, column_list, expected_left));
+				check(&mut check_count, count_list.iter().all(|count| (*count as i32 - expected_count).abs() <= (112 - expected_left + 96) * 2), &format!("{} 진행 {}: 그늘 화소 수가 손셈과 맞음 ({:?}, 바란 것 {})", light_name, amount, count_list, expected_count));
+			}
+		}
+		stage.renderer.set_local_shadows(None, 0.0);
+		stage.renderer.set_point_lights(&[]);
 	}
 	let gl_error = unsafe { gl.get_error() };
 	check(&mut check_count, gl_error == glow::NO_ERROR, &format!("GL 오류 없음 ({})", gl_error));
