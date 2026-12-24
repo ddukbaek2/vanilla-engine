@@ -519,6 +519,77 @@ impl GlContext {
 	}
 
 	//==============================================================================
+	/// 스텐실 견주기. (원본 stencilFunc, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `func`: 견주기. (NEVER ~ ALWAYS)
+	/// - `reference`: 기준값.
+	/// - `mask`: 읽기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_func(&self, func: u32, reference: i32, mask: u32) {
+		unsafe { glstatecache::stencil_func(&self.context, func, reference, mask) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 견주기. (원본 stencilFuncSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `func`: 견주기. (NEVER ~ ALWAYS)
+	/// - `reference`: 기준값.
+	/// - `mask`: 읽기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_func_separate(&self, face: u32, func: u32, reference: i32, mask: u32) {
+		unsafe { glstatecache::stencil_func_separate(&self.context, face, func, reference, mask) }
+	}
+
+	//==============================================================================
+	/// 스텐실 쓰기 마스크. (원본 stencilMask, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `mask`: 쓰기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_mask(&self, mask: u32) {
+		unsafe { glstatecache::stencil_mask(&self.context, mask) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 쓰기 마스크. (원본 stencilMaskSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `mask`: 쓰기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_mask_separate(&self, face: u32, mask: u32) {
+		unsafe { glstatecache::stencil_mask_separate(&self.context, face, mask) }
+	}
+
+	//==============================================================================
+	/// 스텐실 연산. (원본 stencilOp, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `stencil_fail`: 스텐실에서 떨어졌을 때의 연산.
+	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
+	/// - `pass`: 통과했을 때의 연산.
+	//==============================================================================
+	pub unsafe fn stencil_op(&self, stencil_fail: u32, depth_fail: u32, pass: u32) {
+		unsafe { glstatecache::stencil_op(&self.context, stencil_fail, depth_fail, pass) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 연산. (원본 stencilOpSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `stencil_fail`: 스텐실에서 떨어졌을 때의 연산.
+	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
+	/// - `pass`: 통과했을 때의 연산.
+	//==============================================================================
+	pub unsafe fn stencil_op_separate(&self, face: u32, stencil_fail: u32, depth_fail: u32, pass: u32) {
+		unsafe { glstatecache::stencil_op_separate(&self.context, face, stencil_fail, depth_fail, pass) }
+	}
+
+	//==============================================================================
 	/// 앞면 감김 방향. (원본 frontFace)
 	///
 	/// # 인자

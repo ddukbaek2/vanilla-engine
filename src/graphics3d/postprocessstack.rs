@@ -6,9 +6,11 @@
 //! - 사용: ToonRenderer::set_hdr_output(true) 뒤
 //!   begin(gl, 바탕 선형 색) → ToonRenderer 로 그리기 → end(gl, 낼 프레임버퍼, 뷰포트)
 //!   end 는 (멀티샘플이면 풀고) 블룸을 셈하고 톤매핑한 색을 낼 프레임버퍼(None 이면 화면)에 그린다. 2D 와 섞으려면 그 뒤 Graphic::restore_render_state.
-//! - 생성 옵션: new_with_options(gl, 너비, 높이, PostProcessStackOptions { sample_count, use_float_color, depth_bits, use_depth_texture, color_space }) (원본 생성자의 options, new 는 기본 옵션으로 지금과 같은 RGBA16F, 깊이 16, 멀티샘플 없음)
+//! - 생성 옵션: new_with_options(gl, 너비, 높이, PostProcessStackOptions { sample_count, use_float_color, depth_bits, use_depth_texture, use_stencil, color_space }) (원본 생성자의 options, new 는 기본 옵션으로 지금과 같은 RGBA16F, 깊이 16, 멀티샘플 없음)
 //!   sample_count 가 2 이상이면 씬을 멀티샘플(MSAA) 렌더버퍼에 그리고 end 앞에서 텍스처로 푼다. 기기가 받는 수로 줄인다. (get_sample_count, set_sample_count)
 //!   depth_bits 24 는 깊이 24 비트. (먼 면이 먼 장면) use_depth_texture 는 씬 깊이를 텍스처로 남긴다. (set_lit_area 가 쓴다)
+//!   use_stencil 은 씬 판에 스텐실 8 비트를 붙인다. (그리기 꼴이나 재질의 StencilState 를 이 판에 그릴 때, 깊이는 24 비트가 된다) begin 이 스텐실도 0 으로 비우고, 후처리 뒤 그리기도 장면의 스텐실을 읽고 쓴다.
+//!   2D 스텐실 자르기 안에서 begin 해도 씬 판에는 자르기가 걸리지 않고, end 가 출력에 낼 때 다시 걸린다.
 //! - 색 공간: 씬 렌더 타겟에는 선형 색을 쓴다. (ToonRenderer::set_hdr_output(true), ScreenOutline::set_hdr_output(true), ToonVfx 색도 선형으로 본다)
 //!   감마를 건 색 g 를 실수 판에 쓰고 합성에서 g^2.2 로 되돌리던 게임은 그 값을 미리 선형으로 바꿔 넘긴다. 색은 c^2.2, 감마 쪽에서 곱하던 밝기 배 k 는 선형 k^2.2 다.
 //!   (예: 1.37 은 선형 2, 1.6 은 2.81, 2.08 은 5, 밝기 1.6 에 배 1.6 이면 (1.6 x 1.6)^2.2 = 7.9) 블룸 문턱과 무릎은 선형 밝기다.
@@ -1239,6 +1241,7 @@ impl Drop for AfterPostProcessRestoreGuard<'_> {
 			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::disable(gl, glow::BLEND);
+			self.post_process.restore_outer_stencil(gl);
 			if self.is_scissor_test_enabled {
 				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
 			}
@@ -1269,16 +1272,18 @@ pub struct PostProcessStackOptions {
 	pub depth_bits: i32,
 	/// 씬 깊이를 텍스처로 남길지. (set_lit_area)
 	pub use_depth_texture: bool,
+	/// 씬 판에 스텐실 8 비트를 붙일지. (켜면 깊이가 24 비트가 된다, 기본 false)
+	pub use_stencil: bool,
 	/// 색 공간. (원본 colorSpace, 기본은 엔진의 색 공간, ToonRenderer 와 같은 값)
 	pub color_space: ColorSpace,
 }
 
 impl Default for PostProcessStackOptions {
 	//==============================================================================
-	/// 기본 옵션. (멀티샘플 없음, 실수 판, 깊이 16, 깊이 텍스처 없음, 엔진의 색 공간)
+	/// 기본 옵션. (멀티샘플 없음, 실수 판, 깊이 16, 깊이 텍스처와 스텐실 없음, 엔진의 색 공간)
 	//==============================================================================
 	fn default() -> PostProcessStackOptions {
-		PostProcessStackOptions { sample_count: 0, use_float_color: true, depth_bits: 16, use_depth_texture: false, color_space: read_engine_color_space() }
+		PostProcessStackOptions { sample_count: 0, use_float_color: true, depth_bits: 16, use_depth_texture: false, use_stencil: false, color_space: read_engine_color_space() }
 	}
 }
 
@@ -1370,6 +1375,10 @@ pub struct PostProcessStack {
 	use_float_color: bool,
 	/// 요청한 멀티샘플 표본 수. (실제 수는 씬 판의 get_sample_count)
 	requested_sample_count: Cell<i32>,
+	/// 씬 판에 스텐실을 붙이는지.
+	use_stencil: bool,
+	/// begin 에 들어올 때 켜져 있던 스텐실 시험의 상태. (원본 #outerStencilState, 2D 스텐실 자르기, 씬 판에 그리는 동안 끄고 출력에 낼 때 다시 건다, 꺼져 있었으면 None)
+	outer_stencil_state: Cell<Option<crate::core::glstatecache::GlStencilState>>,
 	/// resize 로 받은 출력 크기.
 	output_width: i32,
 	output_height: i32,
@@ -1640,7 +1649,7 @@ impl PostProcessStack {
 		else {
 			16
 		};
-		let scene_options = RenderTargetOptions { color_attachment_count: 1, use_float_color, use_depth_texture: options.use_depth_texture, sample_count: requested_sample_count, depth_bits };
+		let scene_options = RenderTargetOptions { color_attachment_count: 1, use_float_color, use_depth_texture: options.use_depth_texture, sample_count: requested_sample_count, depth_bits, use_stencil: options.use_stencil };
 		let scene_render_target = RenderTarget::new(gl, width.max(1), height.max(1), true, Some(scene_options))?;
 		let mut bloom_effect = BloomEffect::new(gl)?;
 		bloom_effect.resize(gl, width.max(1), height.max(1))?;
@@ -1654,6 +1663,8 @@ impl PostProcessStack {
 			composite_pass,
 			use_float_color,
 			requested_sample_count: Cell::new(requested_sample_count),
+			use_stencil: options.use_stencil,
+			outer_stencil_state: Cell::new(None),
 			output_width: width.max(1),
 			output_height: height.max(1),
 			resolution_scale: 1.0,
@@ -1901,7 +1912,50 @@ impl PostProcessStack {
 				crate::core::glstatecache::clear_color(gl, (clear_color[0]) as f32, (clear_color[1]) as f32, (clear_color[2]) as f32, 1.0);
 			}
 			gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+			if self.use_stencil {
+				let outer_stencil_state = if crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST) { Some(crate::core::glstatecache::read_stencil_state(gl)) } else { None };
+				self.scene_render_target.clear_stencil(gl);
+				// 씬 판의 스텐실은 장면의 것이다. (2D 스텐실 자르기의 시험이 씬 판에 걸리지 않게 끄고 end 가 다시 켠다)
+				self.outer_stencil_state.set(outer_stencil_state);
+				if outer_stencil_state.is_some() {
+					crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
+				}
+			}
 		}
+	}
+
+	//==============================================================================
+	/// 바깥 스텐실 시험 다시 걸기. (원본 restoreOuterStencil, begin 이 끈 2D 스텐실 자르기, 켜져 있지 않았으면 아무것도 하지 않는다)
+	//==============================================================================
+	fn restore_outer_stencil(&self, gl: &GlContext) {
+		if let Some(outer_stencil_state) = self.outer_stencil_state.get() {
+			unsafe {
+				crate::core::glstatecache::enable(gl, glow::STENCIL_TEST);
+				crate::core::glstatecache::apply_stencil_state(gl, &outer_stencil_state);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 씬 판에 스텐실이 있는지 반환.
+	///
+	/// # 돌려줌
+	/// 생성 옵션 use_stencil 을 켰으면 true.
+	///
+	/// # 예제
+	/// 스텐실을 쓰는 장면의 후처리
+	/// ```rust,no_run
+	/// use vanilla::{PostProcessStack, PostProcessStackOptions};
+	///
+	/// fn create_stencil_stack(gl: &vanilla::GlContext) -> Result<PostProcessStack, String> {
+	/// 	let post_process = PostProcessStack::new_with_options(gl, 320, 180, PostProcessStackOptions { use_stencil: true, ..PostProcessStackOptions::default() })?;
+	/// 	assert!(post_process.get_use_stencil());
+	/// 	Ok(post_process)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_use_stencil(&self) -> bool {
+		self.use_stencil
 	}
 
 	//==============================================================================
@@ -1926,6 +1980,7 @@ impl PostProcessStack {
 		}
 		crate::core::frameprofiler::begin_gpu_scope(gl, "postProcess");
 		self.scene_render_target.resolve(gl);
+		self.restore_outer_stencil(gl);
 		let scene_texture = self.scene_render_target.get_color_texture(0);
 		let mut bloom_texture = scene_texture;
 		if self.is_bloom_enabled {
@@ -2414,6 +2469,10 @@ impl PostProcessStack {
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
 			crate::core::glstatecache::viewport(gl, 0, 0, width, height);
+			// 씬의 스텐실이 붙은 판이라 2D 스텐실 자르기의 시험을 잠깐 끈다. (begin 과 같다)
+			if self.outer_stencil_state.get().is_some() {
+				crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
+			}
 		}
 		let output = ToonViewOutput { output_framebuffer: framebuffer, output_viewport: [0, 0, width, height] };
 		{
@@ -2531,12 +2590,7 @@ impl PostProcessStack {
 				}
 			}
 			None => {
-				let internal_format = if scene_render_target.get_depth_bits() == 24 {
-					glow::DEPTH_COMPONENT24
-				}
-				else {
-					glow::DEPTH_COMPONENT16
-				};
+				let internal_format = scene_render_target.get_depth_internal_format();
 				match self.read_after_post_process_depth_renderbuffer(gl, width, height, internal_format) {
 					Some(depth_renderbuffer) => {
 						resolved_depth_renderbuffer = Some(depth_renderbuffer);
@@ -2549,6 +2603,7 @@ impl PostProcessStack {
 			}
 		};
 		let attachment = AfterPostProcessAttachment { color_texture, depth, finish_resource_serial: finish_render_target.get_resource_serial(), scene_resource_serial: scene_render_target.get_resource_serial() };
+		let depth_attachment_point = if self.use_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT };
 		let mut framebuffer = self.after_post_process_framebuffer.get();
 		if framebuffer.is_none() || self.after_post_process_attachment.get() != Some(attachment) {
 			unsafe {
@@ -2561,10 +2616,10 @@ impl PostProcessStack {
 						gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, color_texture, 0);
 						match depth {
 							AfterPostProcessDepth::Texture(depth_texture) => {
-								gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth_texture), 0);
+								gl.framebuffer_texture_2d(glow::FRAMEBUFFER, depth_attachment_point, glow::TEXTURE_2D, Some(depth_texture), 0);
 							}
 							AfterPostProcessDepth::Renderbuffer(depth_renderbuffer) | AfterPostProcessDepth::Resolved(depth_renderbuffer, _, _) => {
-								gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth_renderbuffer));
+								gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, depth_attachment_point, glow::RENDERBUFFER, Some(depth_renderbuffer));
 							}
 							AfterPostProcessDepth::None => {
 							}
@@ -2583,7 +2638,7 @@ impl PostProcessStack {
 			if let (Some(_), Some(framebuffer)) = (resolved_depth_renderbuffer, framebuffer) {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_framebuffer());
 				crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT | if self.use_stencil { glow::STENCIL_BUFFER_BIT } else { 0 }, glow::NEAREST);
 			}
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
 		}
@@ -2597,7 +2652,7 @@ impl PostProcessStack {
 	/// - `gl`: GL 컨텍스트.
 	/// - `width`: 너비. (픽셀)
 	/// - `height`: 높이. (픽셀)
-	/// - `internal_format`: 깊이 포맷. (씬 판의 멀티샘플 깊이와 같은 DEPTH_COMPONENT16 이나 DEPTH_COMPONENT24)
+	/// - `internal_format`: 깊이 포맷. (씬 판의 멀티샘플 깊이와 같은 DEPTH_COMPONENT16, DEPTH_COMPONENT24, DEPTH24_STENCIL8)
 	///
 	/// # 돌려줌
 	/// 깊이 렌더버퍼. 짓지 못하면 None.

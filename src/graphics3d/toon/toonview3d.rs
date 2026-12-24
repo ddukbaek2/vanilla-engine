@@ -140,6 +140,8 @@ pub struct ToonView3D {
 	draw_callback: Option<ToonViewDrawCallback>,
 	fallback_draw_callback: Option<ToonViewFallbackDrawCallback>,
 	is_depth_cleared: bool,
+	/// 스텐실을 쓰는 장면인지. (원본 #isStencilEnabled, 기본 false)
+	is_stencil_enabled: bool,
 	/// 이번 그리기의 화면 사각형. (드로잉 버퍼 픽셀)
 	screen_rect: Rect,
 	/// 3D 를 그리는 판의 배율. (1 이면 화면에 바로, 아니면 그 배율의 판에 그려 선형으로 늘여 얹는다)
@@ -175,6 +177,7 @@ impl ToonView3D {
 			draw_callback: None,
 			fallback_draw_callback: None,
 			is_depth_cleared: true,
+			is_stencil_enabled: false,
 			screen_rect: Rect::zero(),
 			render_scale: 1.0,
 			is_render_scale_quality_following: true,
@@ -379,6 +382,43 @@ impl ToonView3D {
 	}
 
 	//==============================================================================
+	/// 스텐실을 쓰는 장면인지 설정. (기본 false, 그리기 함수가 StencilState 를 준 그리기를 하면 켠다)
+	/// - 켜면 판에 그려 얹는 때(렌더 스케일이 1 이 아니거나 전역 알파와 틴트를 걸 때)의 판에 스텐실을 붙인다. 화면은 늘 스텐실이 있어 화면에 바로 그릴 때는 달라지는 것이 없다.
+	/// - 2D 자르기(스크롤 뷰, 마스크) 안이면 화면의 스텐실이 자르기 것이라, 켠 뷰는 렌더 스케일이 1 이어도 판에 그려 얹는다.
+	///
+	/// # 인자
+	/// - `is_stencil_enabled`: 스텐실을 쓰면 true.
+	///
+	/// # 예제
+	/// 스텐실을 쓰는 3D 뷰
+	/// ```rust
+	/// use vanilla::ToonView3D;
+	///
+	/// let mut view = ToonView3D::new();
+	/// view.set_stencil_enabled(true);
+	/// assert!(view.is_stencil_enabled());
+	/// ```
+	//==============================================================================
+	pub fn set_stencil_enabled(&mut self, is_stencil_enabled: bool) {
+		if is_stencil_enabled == self.is_stencil_enabled {
+			return;
+		}
+		self.is_stencil_enabled = is_stencil_enabled;
+		// 판의 깊이 꼴이 바뀌니 다음 그리기에서 다시 짓는다.
+		self.render_scale_sample_count = -1;
+	}
+
+	//==============================================================================
+	/// 스텐실을 쓰는 장면인지 반환.
+	///
+	/// # 돌려줌
+	/// 스텐실을 쓰면 true.
+	//==============================================================================
+	pub fn is_stencil_enabled(&self) -> bool {
+		self.is_stencil_enabled
+	}
+
+	//==============================================================================
 	/// 그리기 전에 깊이를 비우는지 반환.
 	///
 	/// # 돌려줌
@@ -580,7 +620,8 @@ impl Component for ToonView3D {
 		}
 		self.camera.set_aspect_ratio(screen_rect.size.x / screen_rect.size.y);
 		apply_engine_frame_time(&mut renderer.borrow_mut()); // 셰이더 시간 애니메이션의 프레임 시각. (그리기 함수가 렌더러를 바로 써도 엔진 시각)
-		let mut is_drawn_to_target = self.render_scale != 1.0;
+		// 2D 자르기 안의 화면 스텐실은 자르기 것이라, 스텐실을 쓰는 장면은 제 스텐실이 있는 판에 그려 얹는다.
+		let mut is_drawn_to_target = self.render_scale != 1.0 || (self.is_stencil_enabled && graphic.is_clipped());
 		if self.is_alpha_and_tint_following {
 			let global_alpha = graphic.get_global_alpha();
 			if global_alpha <= 0.0 {
@@ -646,7 +687,7 @@ impl ToonView3D {
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(graphic.get_tracked_gl()) {
 			self.gl_context = gl_context;
 		}
-		let Some(target) = read_render_scale_target(graphic.get_tracked_gl(), &mut self.render_scale_target, &mut self.render_scale_sample_count, &mut self.render_scale, target_width, target_height, sample_count) else {
+		let Some(target) = read_render_scale_target(graphic.get_tracked_gl(), &mut self.render_scale_target, &mut self.render_scale_sample_count, &mut self.render_scale, target_width, target_height, sample_count, self.is_stencil_enabled) else {
 			return false;
 		};
 		let camera = &self.camera;
@@ -722,7 +763,7 @@ fn read_output(gl: &GlContext, x: f64, y: f64, width: f64, height: f64) -> ToonV
 //==============================================================================
 /// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 표본 수가 바뀌었으면 다시 짓는다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
 //==============================================================================
-fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32, use_stencil: bool) -> Option<&'a RenderTarget> {
 	// 화면 표본 수가 바뀌었으면 판을 다시 짓는다. (품질 항목 screen_msaa_sample_count 를 실행 중 바꾼 때)
 	if render_scale_target.is_some() && *render_scale_sample_count != sample_count {
 		if let Some(mut target) = render_scale_target.take() {
@@ -730,7 +771,7 @@ fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Opt
 		}
 	}
 	if render_scale_target.is_none() {
-		let options = RenderTargetOptions { sample_count, depth_bits: 24, ..RenderTargetOptions::default() };
+		let options = RenderTargetOptions { sample_count, depth_bits: 24, use_stencil, ..RenderTargetOptions::default() };
 		match RenderTarget::new(gl, width, height, true, Some(options)) {
 			Ok(target) => {
 				*render_scale_target = Some(target);

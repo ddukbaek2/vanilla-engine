@@ -2,13 +2,16 @@
 //! 렌더 타겟. (원본 graphics3d/rendertarget.js)
 //! - 오프스크린 프레임버퍼 + 컬러 텍스처 [+ 깊이 렌더버퍼 / 깊이 텍스처]. 포스트 프로세싱 체인의 기본 단위다.
 //! - 옵션으로 다중 컬러 어태치먼트(MRT) / 반정밀 실수 컬러(HDR) / 깊이 텍스처 / 멀티샘플 / 깊이 비트를 켤 수 있다.
-//!   원본 옵션 객체 { colorAttachmentCount, useFloatColor, useDepthTexture, sampleCount, depthBits } 는 RenderTargetOptions 로 옮겼다.
+//!   원본 옵션 객체 { colorAttachmentCount, useFloatColor, useDepthTexture, sampleCount, depthBits, useStencil } 는 RenderTargetOptions 로 옮겼다.
 //! - sample_count 가 2 이상이면 멀티샘플(MSAA) 렌더버퍼에 그리고 resolve() 가 컬러 텍스처(와 깊이 텍스처)로 푼다.
 //!   색과 깊이 포맷이 모두 받는 수 가운데 청한 수보다 크거나 같은 가장 작은 수로 짓고, 그런 수가 없으면 가장 큰 받는 수로 짓는다. (GL 이 정하는 규칙과 같다, 4 만 받는 기기에서 2 를 청하면 4)
 //!   받는 수가 없거나 프레임버퍼가 완성되지 않으면 멀티샘플 없이 짓는다. (get_sample_count)
 //!   데스크탑 GL 에 포맷마다 받는 표본 수를 묻는 함수(glGetInternalformativ, GL 4.2 나 GL_ARB_internalformat_query)가 없으면 MAX_SAMPLES 까지의 2 의 거듭제곱을 받는 것으로 보고, 지은 뒤 실제 수를 읽는다. (3.3 은 정수가 아닌 색 포맷이면 MAX_SAMPLES 까지 받는다)
 //!   멀티샘플이면 get_framebuffer 는 그리는 멀티샘플 프레임버퍼, get_resolve_framebuffer 는 텍스처가 붙은 프레임버퍼다. 텍스처를 읽기 전에 resolve() 를 부른다.
 //! - depth_bits 는 깊이 렌더버퍼의 비트 수(16 이나 24)다. 깊이 텍스처는 늘 24 비트다. 멀티샘플이면서 깊이 텍스처를 쓰면 멀티샘플 깊이도 24 비트로 지어 그대로 푼다.
+//! - use_stencil 은 스텐실 8 비트다. (그리기 꼴이나 재질의 StencilState 를 이 판에 그릴 때 켠다) 켜면 깊이와 스텐실을 한 포맷(DEPTH24_STENCIL8)으로 지어 depth_bits 와 상관없이 깊이가 24 비트가 되고, 깊이를 붙이지 않은 판(use_depth false)에는 붙지 않는다.
+//!   깊이 텍스처를 같이 켜도 셰이더는 깊이만 읽는다. resolve 는 깊이 텍스처로 풀 때 스텐실도 같이 푼다. render 는 스텐실도 0 으로 비운다. 직접 bind 해 그리면 STENCIL_BUFFER_BIT 도 같이 비운다.
+//!   2D 스텐실 자르기 안에서 직접 bind 하면 자르기의 스텐실 시험이 이 판에 걸리니, 그런 자리에서는 render 로 그린다.
 //! - 원본은 RGBA16F 를 그리려고 EXT_color_buffer_float 를 켠다. 데스크탑 GL 3.3 은 기본으로 되고, 웹은 glow 가 컨텍스트를
 //!   만들 때 켜 둔다.
 //! - GL 객체를 못 만들면 원본은 그대로 진행하지만, 러스트 판은 오류(Result)로 돌려준다.
@@ -64,6 +67,8 @@ pub struct RenderTargetOptions {
 	pub sample_count: i32,
 	/// 깊이 렌더버퍼 비트 수. (24 면 24, 그 밖은 16)
 	pub depth_bits: i32,
+	/// 깊이와 함께 스텐실 8 비트를 붙일지. (켜면 깊이가 24 비트가 된다, use_depth 가 true 일 때만 쓴다, 기본 false)
+	pub use_stencil: bool,
 }
 
 impl Default for RenderTargetOptions {
@@ -77,6 +82,7 @@ impl Default for RenderTargetOptions {
 			use_depth_texture: false,
 			sample_count: 0,
 			depth_bits: 16,
+			use_stencil: false,
 		}
 	}
 }
@@ -136,6 +142,8 @@ struct RenderTargetState {
 	/// 실제로 지은 표본 수. (0 이면 멀티샘플 없음)
 	sample_count: i32,
 	depth_bits: i32,
+	/// 깊이와 함께 스텐실 8 비트를 붙이는지. (DEPTH24_STENCIL8)
+	use_stencil: bool,
 	multisample_framebuffer: Option<GlFramebuffer>,
 	multisample_color_renderbuffer_list: Vec<GlRenderbuffer>,
 	multisample_depth_renderbuffer: Option<GlRenderbuffer>,
@@ -181,6 +189,7 @@ impl<'a> RenderGuard<'a> {
 			if let Some(clear_color) = clear_color {
 				crate::core::glstatecache::clear_color(gl, clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
 				gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+				render_target.clear_stencil(gl);
 				crate::core::glstatecache::clear_color(gl, previous_clear_color[0], previous_clear_color[1], previous_clear_color[2], previous_clear_color[3]);
 			}
 			guard
@@ -309,12 +318,13 @@ impl RenderTarget {
 			use_depth_texture: resolved_options.use_depth_texture,
 			requested_sample_count: resolved_options.sample_count.max(0),
 			sample_count: 0,
-			depth_bits: if resolved_options.depth_bits == 24 {
+			depth_bits: if resolved_options.depth_bits == 24 || (use_depth && resolved_options.use_stencil) {
 				24
 			}
 			else {
 				16
 			},
+			use_stencil: use_depth && resolved_options.use_stencil,
 			multisample_framebuffer: None,
 			multisample_color_renderbuffer_list: Vec::new(),
 			multisample_depth_renderbuffer: None,
@@ -414,13 +424,13 @@ impl RenderTarget {
 				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
 			}
 			if state.depth_texture.is_some() {
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT | if state.use_stencil { glow::STENCIL_BUFFER_BIT } else { 0 }, glow::NEAREST);
 			}
 			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && is_invalidate_framebuffer_supported(gl) {
 				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
 				let mut attachment_list: Vec<u32> = (0..state.color_attachment_count).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
 				if state.depth_texture.is_some() {
-					attachment_list.push(glow::DEPTH_ATTACHMENT);
+					attachment_list.push(if state.use_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT });
 				}
 				gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &attachment_list);
 			}
@@ -491,7 +501,7 @@ impl RenderTarget {
 	pub(crate) fn rebuild_with_sample_count(&self, gl: &GlContext, width: i32, height: i32, sample_count: i32) -> Result<(), String> {
 		let (use_depth, options) = {
 			let state = self.state.borrow();
-			let options = RenderTargetOptions { color_attachment_count: state.color_attachment_count, use_float_color: state.use_float_color, use_depth_texture: state.use_depth_texture, sample_count: sample_count.max(0), depth_bits: state.depth_bits };
+			let options = RenderTargetOptions { color_attachment_count: state.color_attachment_count, use_float_color: state.use_float_color, use_depth_texture: state.use_depth_texture, sample_count: sample_count.max(0), depth_bits: state.depth_bits, use_stencil: state.use_stencil };
 			(state.use_depth, options)
 		};
 		let rebuilt_render_target = RenderTarget::new(gl, width, height, use_depth, Some(options))?;
@@ -795,6 +805,50 @@ impl RenderTarget {
 	}
 
 	//==============================================================================
+	/// 스텐실이 붙었는지 반환.
+	///
+	/// # 돌려줌
+	/// 생성 옵션 use_stencil 로 스텐실 8 비트를 붙였으면 true. (깊이를 붙이지 않은 판은 늘 false)
+	///
+	/// # 예제
+	/// 스텐실을 붙인 렌더 타겟
+	/// ```rust,no_run
+	/// use vanilla::{RenderTarget, RenderTargetOptions};
+	///
+	/// fn create_stencil_target(gl: &vanilla::GlContext) -> Result<RenderTarget, String> {
+	/// 	let options = RenderTargetOptions { use_stencil: true, sample_count: 4, ..RenderTargetOptions::default() };
+	/// 	let render_target = RenderTarget::new(gl, 64, 64, true, Some(options))?;
+	/// 	assert!(render_target.get_use_stencil());
+	/// 	assert_eq!(render_target.get_depth_bits(), 24);
+	/// 	Ok(render_target)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_use_stencil(&self) -> bool {
+		self.state.borrow().use_stencil
+	}
+
+	//==============================================================================
+	/// 깊이 어태치먼트의 내부 포맷. (원본 getDepthInternalFormat, use_stencil 이면 DEPTH24_STENCIL8, 아니면 depth_bits 의 깊이 포맷)
+	//==============================================================================
+	pub(crate) fn get_depth_internal_format(&self) -> u32 {
+		self.state.borrow().read_depth_internal_format()
+	}
+
+	//==============================================================================
+	/// 묶인 판의 스텐실을 0 으로 비우기. (원본 clearStencil, 쓰기 마스크를 모두 켠다, 스텐실이 없으면 아무것도 하지 않는다)
+	//==============================================================================
+	pub(crate) fn clear_stencil(&self, gl: &GlContext) {
+		if !self.get_use_stencil() {
+			return;
+		}
+		unsafe {
+			crate::core::glstatecache::stencil_mask(gl, 0xFF);
+			gl.clear_buffer_i32_slice(glow::STENCIL, 0, &[0]);
+		}
+	}
+
+	//==============================================================================
 	/// 컬러 텍스처 반환. (어태치먼트 인덱스, 원본 기본값 0)
 	///
 	/// # 인자
@@ -952,6 +1006,21 @@ impl RenderTargetState {
 	}
 
 	//==============================================================================
+	/// 깊이 어태치먼트의 내부 포맷. (use_stencil 이면 DEPTH24_STENCIL8, 아니면 depth_bits 의 깊이 포맷)
+	//==============================================================================
+	fn read_depth_internal_format(&self) -> u32 {
+		if self.use_stencil {
+			glow::DEPTH24_STENCIL8
+		}
+		else if self.depth_bits == 24 {
+			glow::DEPTH_COMPONENT24
+		}
+		else {
+			glow::DEPTH_COMPONENT16
+		}
+	}
+
+	//==============================================================================
 	/// 리소스 짓기. (resize 의 몸통, 짓는 대로 필드에 담아 중간에 실패해도 destroy 로 지울 수 있다)
 	///
 	/// # 인자
@@ -970,15 +1039,11 @@ impl RenderTargetState {
 		else {
 			glow::RGBA8
 		};
-		let depth_renderbuffer_format = if self.depth_bits == 24 {
-			glow::DEPTH_COMPONENT24
-		}
-		else {
-			glow::DEPTH_COMPONENT16
-		};
+		let depth_renderbuffer_format = self.read_depth_internal_format();
+		let depth_attachment_point = if self.use_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT };
 
 		// 멀티샘플 프레임버퍼. (컬러 렌더버퍼 개수만큼과 깊이 렌더버퍼, 완성되지 않으면 지우고 멀티샘플 없이)
-		let multisample_depth_format = if self.use_depth_texture {
+		let multisample_depth_format = if self.use_depth_texture && !self.use_stencil {
 			glow::DEPTH_COMPONENT24
 		}
 		else {
@@ -1013,7 +1078,7 @@ impl RenderTargetState {
 					let multisample_depth_renderbuffer = gl.create_renderbuffer()?;
 					gl.bind_renderbuffer(glow::RENDERBUFFER, Some(multisample_depth_renderbuffer));
 					gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, sample_count, multisample_depth_format, width, height);
-					gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(multisample_depth_renderbuffer));
+					gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, depth_attachment_point, glow::RENDERBUFFER, Some(multisample_depth_renderbuffer));
 					self.multisample_depth_renderbuffer = Some(multisample_depth_renderbuffer);
 				}
 				gl.bind_renderbuffer(glow::RENDERBUFFER, None);
@@ -1068,19 +1133,20 @@ impl RenderTargetState {
 					let created_depth_texture = crate::core::glstatecache::create_texture(gl)?;
 					self.depth_texture = Some(created_depth_texture);
 					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(created_depth_texture));
-					gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, width, height, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
+					let (depth_texture_format, depth_pixel_format, depth_pixel_type) = if self.use_stencil { (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8) } else { (glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT) };
+					gl.tex_image_2d(glow::TEXTURE_2D, 0, depth_texture_format as i32, width, height, 0, depth_pixel_format, depth_pixel_type, glow::PixelUnpackData::Slice(None));
 					gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
 					gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
 					gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
 					gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-					gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(created_depth_texture), 0);
+					gl.framebuffer_texture_2d(glow::FRAMEBUFFER, depth_attachment_point, glow::TEXTURE_2D, Some(created_depth_texture), 0);
 				}
 				else {
 					let created_depth_renderbuffer = gl.create_renderbuffer()?;
 					self.depth_renderbuffer = Some(created_depth_renderbuffer);
 					gl.bind_renderbuffer(glow::RENDERBUFFER, Some(created_depth_renderbuffer));
 					gl.renderbuffer_storage(glow::RENDERBUFFER, depth_renderbuffer_format, width, height);
-					gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(created_depth_renderbuffer));
+					gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, depth_attachment_point, glow::RENDERBUFFER, Some(created_depth_renderbuffer));
 				}
 			}
 		}

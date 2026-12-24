@@ -10,6 +10,7 @@
 //!   - GL 없이 소스를 주는 함수: ToonRenderer::read_variant_program_sources(기본, 선형 색 공간, 모서리 어둠, 모프, 알파 시험 그림자, 그리기 낱말 하나씩 끔,
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 디졸브(몸, 바깥선, 그림자 깊이 둘 모두, 선형과 모프와 LOD 교차 페이드, 셰이더 조각 재질), 캐릭터 그림자 칸과 그림자 꿰뚫음(하나씩, 같이, 거르기 셋), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프)와 read_dissolve_program_sources(기본, 모프), ToonVfx::read_program_sources().
 //!     ToonRenderer::read_outline_program_sources(바깥선 갈래 하나씩 켬, 모두 켬, 선형, 모프와 LOD 교차 페이드, 셰이더 조각 재질),
+//!     ToonRenderer::read_fake_shadow_program_sources(기본, 선형, 알파 시험, 디졸브, 둘 다 켠 모프와 LOD 교차 페이드, 인스턴스 꼴, 셰이더 조각 재질),
 //!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
@@ -299,6 +300,14 @@ fn program_source_hash_matches_table() {
 	] {
 		add_sources(table, &format!("toon/drawon/{}", name), &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | draw_mask), light_feature_all | light_mask, false)[..1], Some(&TOON_SET_NAMES));
 	}
+	// 가짜 그림자. (그림자 깊이의 글에 밀기와 색을 넣은 것)
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, false, false)], Some(&["default"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, ColorSpace::Linear, false, false, false, false)], Some(&["linear"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, true, false)], Some(&["alphatest"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, false, true)], Some(&["dissolve"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, ColorSpace::Linear, true, true, true, true)], Some(&["all"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, Some(&instance_layout), gamma, false, false, false, false)], Some(&["instance"]));
+	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(Some(&material), None, gamma, false, false, false, false)], Some(&["material"]));
 	// 셰이더를 든 재질의 메시 꼴. (Lit 은 빈 것, 모두 켠 것, 키워드 하나씩 켠 것과 칸마다, Unlit 은 빈 것과 모두 켠 것)
 	let lit_shader = ShaderLibrary::find("vanilla/litMesh").expect("메시 꼴 Lit 셰이더");
 	let unlit_shader = ShaderLibrary::find("vanilla/unlit").expect("Unlit 셰이더");

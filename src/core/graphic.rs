@@ -2656,6 +2656,7 @@ impl Graphic {
 				self.gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 			}
 		}
+		crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl)));
 	}
 
 	//==============================================================================
@@ -2791,12 +2792,46 @@ impl Graphic {
 			crate::core::glstatecache::depth_mask(&self.gl, true);
 			self.gl.clear(glow::DEPTH_BUFFER_BIT);
 		}
+		self.clear_written_stencil();
+	}
+
+	//==============================================================================
+	/// 3D 가 쓴 스텐실 비우기. (원본 clearWrittenStencil, 스텐실 자르기가 걸리지 않은 때 자르기를 적기 앞과 깊이를 비울 때, 3D 가 쓴 값이 없으면 아무것도 하지 않는다)
+	/// - 3D 렌더러는 스텐실에 쓴 판을 상태 캐시에 적어 둔다. (glstatecache::mark_stencil_written) 자르기는 0 에서 하나씩 더해 적으므로 남은 값이 있으면 어긋난다.
+	/// - 스텐실 자르기 안에서는 3D 가 스텐실을 쓰지 않으니 비울 것이 없다. (Renderer3D::is_stencil_drawable)
+	//==============================================================================
+	fn clear_written_stencil(&mut self) {
+		if self.stencil_clip_depth != 0 || !crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl))) {
+			return;
+		}
+		unsafe {
+			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(&self.gl, glow::SCISSOR_TEST);
+			if is_scissor_test_enabled {
+				crate::core::glstatecache::disable(&self.gl, glow::SCISSOR_TEST);
+			}
+			crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
+			self.gl.clear_buffer_i32_slice(glow::STENCIL, 0, &[0]);
+			if is_scissor_test_enabled {
+				crate::core::glstatecache::enable(&self.gl, glow::SCISSOR_TEST);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 자르기가 걸려 있는지 반환. (begin_clip_rect 와 end_clip_rect 사이)
+	///
+	/// # 돌려줌
+	/// 걸린 자르기가 하나라도 있으면 true.
+	//==============================================================================
+	pub fn is_clipped(&self) -> bool {
+		!self.clip_stack.is_empty()
 	}
 
 	//==============================================================================
 	/// 2D 그리기 사이에 GL 패스 끼우기. (원본 runExternalPass)
 	/// - 앞의 2D 묶음을 내보내고, is_depth_cleared 면 깊이를 비운 뒤 pass 를 부르고, 끝나면 restore_render_state 를 부른다.
 	/// - pass 는 GL 컨텍스트를 받아 프로그램, 버텍스 어레이, 뷰포트, 섞기, 깊이, 면 가리기를 바꿔도 된다. (스텐실 자르기는 그대로 걸려 있고, 끝나면 스텐실 자르기 상태를 되돌린다)
+	/// - 3D 렌더러의 스텐실(StencilState)은 렌더러가 그리기마다 풀고, 쓴 값은 다음 2D 스텐실 자르기나 다음 3D 의 깊이 비우기가 비운다. 스텐실 자르기가 걸려 있으면 렌더러가 스텐실을 쓰지 않는다.
 	/// - 받은 컨텍스트(GlContext)의 상태 함수는 GL 상태 캐시를 거치므로, pass 안에서 상태를 바꾼 뒤 엔진 그리기를 이어 불러도 엔진이 바뀐 상태를 안다.
 	/// - 이 함수 밖에서 같은 컨텍스트로 GL 을 써도 다음 2D 그리기가 프로그램, 버텍스 어레이, 정점 버퍼, 텍스처 유닛, 섞기, 깊이, 면 가리기, 가위, 뷰포트를 상태 캐시에 견주어 다시 건다.
 	///   남는 약속은 둘이다. 2D 는 지금 묶인 프레임 버퍼에 그리므로 게임 프레임 버퍼를 묶었으면 들어올 때 것으로 돌려 두고, 스텐실 상태는 바꾸지 않는다.
@@ -8292,6 +8327,7 @@ impl Graphic {
 
 		// 클리핑 전에 쌓인 것을 먼저 그린다. (스텐실 상태가 바뀌기 전)
 		self.flush_batch();
+		self.clear_written_stencil();
 		let previous_stencil_clip_depth = self.stencil_clip_depth;
 		self.stencil_clip_depth += 1;
 		unsafe {
@@ -8301,8 +8337,8 @@ impl Graphic {
 
 			// 스텐실에 클립 영역 기록. (색상 출력 없이 INCR)
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::INCR);
 		}
 		self.batch_suspend_depth += 1;
 		if round_size > 0.0 {
@@ -8314,8 +8350,8 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
-			self.gl.stencil_func(glow::EQUAL, self.stencil_clip_depth, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, self.stencil_clip_depth, 0xFF);
 		}
 	}
 
@@ -8363,7 +8399,7 @@ impl Graphic {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, Some(target.framebuffer));
 				crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-				self.gl.stencil_mask(0xFF);
+				crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
 				crate::core::glstatecache::depth_mask(&self.gl, true);
 				self.gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 0.0]);
 				// 깊이는 1 로, 스텐실은 지금 자르기 깊이로 비운다. (지난 층의 깊이가 남으면 층 안의 깊이를 비우지 않는 3D 패스가 가려진다, 원본 clearBufferfi)
@@ -8510,8 +8546,8 @@ impl Graphic {
 		self.transform_matrix = clip_entry.transform_matrix;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::DECR);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::DECR);
 		}
 		self.batch_suspend_depth += 1;
 		if clip_entry.round_size > 0.0 {
@@ -8523,14 +8559,14 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 
 			self.stencil_clip_depth -= 1;
 			if self.stencil_clip_depth == 0 {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 			}
 			else {
-				self.gl.stencil_func(glow::EQUAL, self.stencil_clip_depth, 0xFF);
+				crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, self.stencil_clip_depth, 0xFF);
 			}
 		}
 		self.apply_shader_clip_from_stack();
@@ -8623,6 +8659,9 @@ impl Graphic {
 			return 0;
 		}
 		self.flush_batch();
+		if is_writing {
+			self.clear_written_stencil();
+		}
 		let is_shader_clip_active = self.is_shader_clip_active;
 		self.is_shader_clip_active = false;
 		self.push_state();
@@ -8631,14 +8670,14 @@ impl Graphic {
 				crate::core::glstatecache::enable(&self.gl, glow::STENCIL_TEST);
 			}
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
 			let stencil_operation = if is_writing {
 				glow::INCR
 			}
 			else {
 				glow::DECR
 			};
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, stencil_operation);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, stencil_operation);
 		}
 		self.batch_suspend_depth += 1;
 		for (rect, transform_matrix) in shader_clip_list {
@@ -8648,7 +8687,7 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 			let stencil_depth = if is_writing {
 				self.clip_stack.len() as i32
 			}
@@ -8659,7 +8698,7 @@ impl Graphic {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 			}
 			else {
-				self.gl.stencil_func(glow::EQUAL, stencil_depth, 0xFF);
+				crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, stencil_depth, 0xFF);
 			}
 		}
 		self.pop_state();
@@ -8826,15 +8865,15 @@ impl Graphic {
 	//==============================================================================
 	fn restore_stencil_clip_state(&mut self) {
 		unsafe {
-			self.gl.stencil_mask(0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 			let stencil_depth = self.stencil_clip_depth;
 			if stencil_depth == 0 {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 				return;
 			}
 			crate::core::glstatecache::enable(&self.gl, glow::STENCIL_TEST);
-			self.gl.stencil_func(glow::EQUAL, stencil_depth, 0xFF);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, stencil_depth, 0xFF);
 		}
 	}
 

@@ -165,6 +165,7 @@ pub use crate::graphics3d::litmaterial::{ImageDescription, ImageDescriptionLoadF
 pub use crate::graphics3d::material::Material;
 pub use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};
 pub use crate::graphics3d::materialbase::{CullMode, IndirectSource, MaterialBase, MeshMaterial};
+pub use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
 pub use crate::graphics3d::texturestreaming::TextureStreaming;
 pub use crate::graphics3d::shader::{IndirectMode, Shader, ShaderComposeFunction, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS};
 pub use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions, EnvironmentSource};

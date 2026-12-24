@@ -2,8 +2,10 @@
 //! 3D 그리기 줄. (vanilla.js graphics3d/drawqueue3d.js 의 DrawQueue3D, 재질을 아는 줄, 옛 이름 ToonDrawQueue 는 같은 타입)
 //! - 한 프레임에 그릴 모형을 담아 두었다가 ToonRenderer 로 차례를 맞춰 그린다.
 //! - 차례: (그림자: 재질의 ShadowCaster 패스) → (화면 공간 바깥선의 선의 판: 재질의 DepthNormals 패스) → 단계 BeforeOpaque → 불투명한 몸 → AfterOpaque → 배경 하늘 → 재질 추가 패스(툰 바깥선 껍데기) → 화면 공간 바깥선 → AfterOutline
-//!   불투명한 것은 그리기 차례 값(재질의 get_render_queue, 정하지 않았으면 불투명 2000, alpha_cutoff 를 준 알파 시험 2450), 셰이더, 재질, 모형, 바탕색 텍스처 차례로 그린다.
+//!   스텐실(꼴의 stencil_state)에 기대는 그리기는 그리는 차례가 화면을 바꾸니 render_queue 로 차례를 정한다. 스텐실과 깊이 비교 값이 다른 것은 자동 인스턴싱으로 묶지 않는다.
+//!   불투명한 것은 그리기 차례 값(꼴의 render_queue, 재질의 get_render_queue, 정하지 않았으면 불투명 2000, alpha_cutoff 를 준 알파 시험 2450), 셰이더, 재질, 모형, 바탕색 텍스처 차례로 그린다.
 //!   그래서 알파 시험은 순 불투명한 것을 다 그린 뒤에 같은 열쇠 차례로 그린다. (유니티 렌더 큐 AlphaTest 2450 이 Geometry 2000 다음인 꼴)
+//!   가짜 그림자(is_fake_shadow)는 비치는 것으로 다루고 그리기 차례 값이 2500 이라 비치는 것 가운데 먼저 그린다. 그림자를 드리우지 않고 선의 판에 들지 않는다.
 //!   → 비치는 것(그리기 차례 값, 카메라에서 먼 것부터, 깊이는 쓰지 않음) → AfterTransparent.
 //!   몸을 다 그린 뒤 재질 추가 패스를 패스마다 몰아 그려 프로그램을 덜 바꾸고, 비치는 것은 뒤의 것이 비쳐 보이게 맨 끝에 먼 것부터 섞는다.
 //! - 재질 추가 패스: 재질의 셰이더가 내는 추가 패스(ShaderPass::Outline)를 불투명한 몸과 같은 묶음으로 그린다. 툰 바깥선 껍데기가 첫 쓰임이다. (꼴의 has_outline, 모형에 바깥선 껍데기가 있을 때)
@@ -53,7 +55,9 @@ use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord,
 use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
-use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::materialbase::read_render_queue_value;
+use crate::graphics3d::stencilstate::CompareFunction;
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{LineDrawOptions, ScreenOutline, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -236,6 +240,8 @@ fn read_sort_ids(shader: &Shader, item: &DrawItem3D) -> (u64, u64, u64, u64, u64
 //==============================================================================
 const RENDER_QUEUE_OPAQUE: i32 = 2000;
 const RENDER_QUEUE_ALPHA_TEST: i32 = 2450;
+/// 가짜 그림자. (원본 RENDER_QUEUE_FAKE_SHADOW, 불투명한 것 뒤, 비치는 것 앞, 유니티 렌더 큐 GeometryLast)
+const RENDER_QUEUE_FAKE_SHADOW: i32 = 2500;
 const RENDER_QUEUE_TRANSPARENT: i32 = 3000;
 
 //==============================================================================
@@ -244,12 +250,17 @@ const RENDER_QUEUE_TRANSPARENT: i32 = 3000;
 const MATERIAL_EXTRA_PASS_LIST: [ShaderPass; 1] = [ShaderPass::Outline];
 
 //==============================================================================
-/// 그리기 하나의 그리기 차례 값 읽기. (원본 readItemRenderQueue, 재질이 정한 값, 없으면 그리기 꼴의 갈래로)
-/// - 재질의 set_render_queue 로 정한 값(0 ~ 5000)이 먼저다. 정하지 않았으면(-1) 비치는 것 3000, 알파 시험이나 디졸브 2450, 불투명한 것 2000 이다.
+/// 그리기 하나의 그리기 차례 값 읽기. (원본 readItemRenderQueue, 그리기 꼴이 정한 값, 없으면 재질이 정한 값, 그것도 없으면 그리기 꼴의 갈래로)
+/// - 그리기 꼴의 render_queue 와 재질의 set_render_queue 로 정한 값(0 ~ 5000)이 먼저다. 둘 다 정하지 않았으면(-1) 비치는 것 3000, 알파 시험이나 디졸브 2450, 불투명한 것 2000 이다.
+/// - 가짜 그림자(is_fake_shadow)는 그리기 꼴이 정한 값, 없으면 2500 이다. (재질의 값은 그 재질로 그리는 몸의 것이라 보지 않는다)
 /// - 불투명한 것과 비치는 것을 가르는 것은 그대로 그리기 꼴이다. (값은 각 목록 안의 차례만 정한다, 불투명한 것은 값, 셰이더, 재질, 모형, 텍스처 차례, 비치는 것은 값 다음에 먼 것부터)
 //==============================================================================
 fn read_item_render_queue(item: &DrawItem3D) -> i32 {
-	let render_queue = read_draw_material_base(&item.options).map_or(-1, |material_base| material_base.get_render_queue());
+	if item.options.is_fake_shadow {
+		let render_queue = read_render_queue_value(item.options.render_queue);
+		return if render_queue >= 0 { render_queue } else { RENDER_QUEUE_FAKE_SHADOW };
+	}
+	let render_queue = read_draw_render_queue(&item.options);
 	if render_queue >= 0 {
 		return render_queue;
 	}
@@ -281,7 +292,7 @@ fn read_item_shader(options: &ToonDrawOptions) -> Rc<Shader> {
 
 //==============================================================================
 /// 재질의 ShadowCaster 패스로 그림자를 드리우는지. (원본 resolveItems 의 castsShadow)
-/// - 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것. (불투명한지는 부르는 쪽이 본다)
+/// - 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것. (불투명한지는 부르는 쪽이 본다) 가짜 그림자는 드리우지 않는다.
 //==============================================================================
 fn is_shadow_caster(item: &DrawItem3D) -> bool {
 	item.options.casts_shadow && is_shadow_pass_available(item)
@@ -295,15 +306,16 @@ fn is_character_shadow_caster(item: &DrawItem3D) -> bool {
 }
 
 //==============================================================================
-/// 재질과 셰이더가 그림자 깊이를 그릴 수 있는지. (재질의 get_casts_shadow 가 true 이고 셰이더가 ShadowCaster 패스를 내는 것)
+/// 재질과 셰이더가 그림자 깊이를 그릴 수 있는지. (재질의 get_casts_shadow 가 true 이고 셰이더가 ShadowCaster 패스를 내는 것, 가짜 그림자는 아님)
 //==============================================================================
 fn is_shadow_pass_available(item: &DrawItem3D) -> bool {
-	read_draw_material_base(&item.options).is_none_or(|material_base| material_base.get_casts_shadow()) && read_item_shader(&item.options).has_pass(ShaderPass::ShadowCaster)
+	!item.options.is_fake_shadow && read_draw_material_base(&item.options).is_none_or(|material_base| material_base.get_casts_shadow()) && read_item_shader(&item.options).has_pass(ShaderPass::ShadowCaster)
 }
 
 //==============================================================================
 /// 재질의 DepthNormals 패스로 선의 판(깊이와 노멀 판)에 그리는지. (원본 resolveItems 의 drawsDepthNormals)
 /// - 불투명하고 후처리 뒤 그리기가 아니며 셰이더가 DepthNormals 패스를 내는 것. (툰이 아닌 셰이더도 그 패스를 내면 그린다)
+/// - 가려진 자리만 그리는 깊이 비교를 준 것은 뺀다. (선의 판은 LEQUAL 이라 화면에 없는 자리에 선이 생긴다)
 //==============================================================================
 fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
 	is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item)
@@ -313,7 +325,7 @@ fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
 /// 그 셰이더로 선의 판에 그리는지. (is_depth_normals_drawn 의 셈, 렌더러 없이 셰이더를 받는 길)
 //==============================================================================
 fn is_depth_normals_drawn_with_shader(shader: &Shader, item: &DrawItem3D) -> bool {
-	!item.is_transparent && !item.options.is_drawn_after_post_process && shader.has_pass(ShaderPass::DepthNormals)
+	!item.is_transparent && !item.options.is_drawn_after_post_process && shader.has_pass(ShaderPass::DepthNormals) && !read_draw_depth_compare(&item.options).is_hidden_depth_compare()
 }
 
 //==============================================================================
@@ -746,6 +758,7 @@ impl<'a> DrawQueue3D<'a> {
 	pub(crate) fn read_program_requests(&self, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
 		let mut request_list: Vec<ToonProgramRequest<'a>> = Vec::new();
 		let mut mesh_request_list: Vec<MeshProgramRequest<'a>> = Vec::new();
+		let mut fake_shadow_request_list: Vec<FakeShadowProgramRequest<'a>> = Vec::new();
 		let mut key_set: std::collections::HashSet<(u32, u32, Option<u32>, u32, bool, bool, bool, u32, bool)> = std::collections::HashSet::new();
 		for item in self.item_list.iter() {
 			let options = &item.options;
@@ -755,6 +768,11 @@ impl<'a> DrawQueue3D<'a> {
 			let instance_layout_id = instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0);
 			// 모프 타깃 텍스처가 없으면 가중치와 상관없이 모프 없이 그린다. (read_active_morph_weights)
 			let has_morph_targets = item.mesh.get_morph().is_some();
+			// 가짜 그림자는 제 프로그램만 쓴다.
+			if options.is_fake_shadow {
+				FakeShadowProgramRequest::collect(options, instance_layout, has_morph_targets, is_dissolve_paired, &mut fake_shadow_request_list);
+				continue;
+			}
 			// 알파 시험 그림자 깊이를 쓰는 드리우개. (그림자 그리기가 고르는 것과 같은 조건)
 			let is_shadow_alpha_tested = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item)) && read_draw_alpha_cutoff(options) > 0.0;
 			// LOD 교차 페이드 디더 칸을 쓰는 그리기. (꼴의 lod_fade 가 1 보다 작다)
@@ -791,7 +809,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 		}
 		let is_ambient_occlusion = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled());
-		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, line_program_list: self.read_line_program_list(is_dissolve_paired) }
+		ToonProgramRequests { is_ambient_occlusion, request_list, mesh_request_list, line_program_list: self.read_line_program_list(is_dissolve_paired), fake_shadow_request_list }
 	}
 
 	//==============================================================================
@@ -1383,18 +1401,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		for entry in entry_list.iter() {
 			if entry.is_depth_prepassed {
-				unsafe {
-					crate::core::glstatecache::color_mask(gl, false, false, false, false);
-					crate::core::glstatecache::depth_mask(gl, true);
-				}
-				for item_index in entry.item_index_list.iter() {
-					let item = &self.item_list[*item_index];
-					DrawQueue3D::draw_item(gl, renderer, item, item.options);
-				}
-				unsafe {
-					crate::core::glstatecache::color_mask(gl, true, true, true, true);
-					crate::core::glstatecache::depth_mask(gl, false);
-				}
+				self.draw_depth_prepass(gl, renderer, entry);
 			}
 			for item_index in entry.item_index_list.iter() {
 				let item = &self.item_list[*item_index];
@@ -1708,18 +1715,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 			for entry in entry_list.iter() {
 				if entry.is_depth_prepassed {
-					unsafe {
-						crate::core::glstatecache::color_mask(gl, false, false, false, false);
-						crate::core::glstatecache::depth_mask(gl, true);
-					}
-					for item_index in entry.item_index_list.iter() {
-						let item = &self.item_list[*item_index];
-						DrawQueue3D::draw_item(gl, renderer, item, item.options);
-					}
-					unsafe {
-						crate::core::glstatecache::color_mask(gl, true, true, true, true);
-						crate::core::glstatecache::depth_mask(gl, false);
-					}
+					self.draw_depth_prepass(gl, renderer, entry);
 				}
 				for item_index in entry.item_index_list.iter() {
 					let item = &self.item_list[*item_index];
@@ -1731,6 +1727,29 @@ impl<'a> DrawQueue3D<'a> {
 			}
 		}
 		self.run_passes(gl, renderer, DrawStage3D::AfterTransparent);
+	}
+
+	//==============================================================================
+	/// 비치는 것 덩어리의 깊이만 먼저 그리기. (원본 drawDepthPrepass, 색 쓰기를 끄고 깊이를 쓴 뒤 비치는 것의 상태(색 켬, 깊이 쓰기 끔)로 돌린다)
+	/// - 스텐실은 견주기만 한다. (색을 칠할 때 한 번만 바뀌게) 깊이 비교가 LessEqual 이 아닌 것은 먼저 그린 제 깊이가 제 색을 막으니 건너뛰고, 가짜 그림자도 건너뛴다.
+	//==============================================================================
+	fn draw_depth_prepass(&self, gl: &GlContext, renderer: &mut ToonRenderer, entry: &TransparentEntry3D) {
+		unsafe {
+			crate::core::glstatecache::color_mask(gl, false, false, false, false);
+			crate::core::glstatecache::depth_mask(gl, true);
+		}
+		renderer.is_depth_prepass = true;
+		for item_index in entry.item_index_list.iter() {
+			let item = &self.item_list[*item_index];
+			if read_draw_depth_compare(&item.options) == CompareFunction::LessEqual && !item.options.is_fake_shadow {
+				DrawQueue3D::draw_item(gl, renderer, item, item.options);
+			}
+		}
+		renderer.is_depth_prepass = false;
+		unsafe {
+			crate::core::glstatecache::color_mask(gl, true, true, true, true);
+			crate::core::glstatecache::depth_mask(gl, false);
+		}
 	}
 
 	//==============================================================================

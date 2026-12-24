@@ -53,6 +53,7 @@ mod shadowregion;
 pub mod skinnedmodel;
 pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;
+pub mod stencilstate;
 pub mod skinnedmodelasset;
 pub mod skinnedmodelrenderer;
 pub mod subsurfacescatteringeffect;
@@ -84,3 +85,5 @@ mod programsourcehashtests;
 mod postprocessalphatests;
 #[cfg(all(test, target_os = "macos"))]
 mod rendertargetimagetests;
+#[cfg(all(test, target_os = "macos"))]
+mod stencilstatetests;

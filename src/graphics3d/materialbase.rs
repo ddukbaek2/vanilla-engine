@@ -2,10 +2,11 @@
 //! 재질 바탕. (vanilla.js graphics3d/materialbase.js)
 //! - MaterialBase: 모든 셰이딩 모형의 재질이 같이 드는 상태. LitMaterial, UnlitMaterial, ToonMaterial 이 하나씩 들고 get_material_base 로 내준다.
 //!   (원본은 MaterialBase 를 상속한다. 러스트는 컴포넌트의 ComponentBase 와 get_component_base 처럼 담아서 내준다)
-//! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
+//! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 비교와 쓰기, 스텐실, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
 //!   유니티 Material(renderQueue, EnableKeyword), 언리얼 Blend Mode 와 Two Sided, 고도 BaseMaterial3D, three.js Material(side, depthTest, depthWrite, alphaTest) 의 공통 칸과 같은 자리다.
 //! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다.
 //!   셰이더를 든 재질(MeshMaterial 인 LitMaterial, UnlitMaterial)은 나머지 값(섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 키워드, 그림자 받음, 안개 받음)도 렌더러가 읽는다. 그리기 꼴이 준 blend_mode 와 alpha_cutoff 가 재질 값보다 먼저다.
+//!   스텐실(set_stencil_state)과 깊이 비교(set_depth_compare)는 ToonMaterial 도 렌더러가 읽는다. 그리기 꼴의 stencil_state, depth_compare, render_queue, depth_write 가 재질 값보다 먼저다.
 //!   ToonMaterial 의 나머지 값은 담아 두기만 한다. (툰 그리기는 렌더러와 그리기 꼴(그리기 옵션)이 정한다)
 //! - MeshMaterial: 셰이더를 든 재질의 트레이트. (원본은 MaterialBase 의 getShader 와 그 형제 함수를 덮어쓴다)
 //! - 셰이더 조각과 이름은 생성 때 받고 바뀌지 않는다. (ToonMaterial 이 몸 셰이더에 끼운다, 렌더러가 번호로 프로그램을 캐시한다)
@@ -14,6 +15,7 @@
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::lightbakescene::LightBakeMaterial;
 use crate::graphics3d::shader::Shader;
+use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -115,6 +117,10 @@ pub struct MaterialBase {
 	cull_mode: Cell<CullMode>,
 	depth_test: Cell<bool>,
 	depth_write: Cell<bool>,
+	/// 깊이 비교.
+	depth_compare: Cell<CompareFunction>,
+	/// 스텐실 상태. (None 이면 스텐실을 쓰지 않음)
+	stencil_state: Cell<Option<StencilState>>,
 	/// 알파 시험 문턱. (0 이면 끔)
 	alpha_cutoff: Cell<f64>,
 	keyword_set: RefCell<BTreeSet<String>>,
@@ -241,7 +247,7 @@ impl MaterialBase {
 	/// - `chunks`: 이름과 셰이더 조각. (빈 글인 칸은 엔진의 빈 함수, 툰 밖의 재질은 ToonMaterialChunks::default())
 	///
 	/// # 돌려줌
-	/// 새 재질 바탕. (번호는 재질마다 다르다, 그리기 차례 -1, 섞지 않음, 면 버리기 Back, 깊이 시험과 쓰기 켬, 알파 시험 꺼짐, 키워드 없음, 그림자 드리움과 받음 켬, 간접광 Auto, 안개 받음 켬)
+	/// 새 재질 바탕. (번호는 재질마다 다르다, 그리기 차례 -1, 섞지 않음, 면 버리기 Back, 깊이 시험과 쓰기 켬, 깊이 비교 LessEqual, 스텐실 없음, 알파 시험 꺼짐, 키워드 없음, 그림자 드리움과 받음 켬, 간접광 Auto, 안개 받음 켬)
 	//==============================================================================
 	pub fn new(chunks: ToonMaterialChunks) -> MaterialBase {
 		let sampler_count = read_sampler_count(&chunks.uniform_chunk);
@@ -254,6 +260,8 @@ impl MaterialBase {
 			cull_mode: Cell::new(CullMode::Back),
 			depth_test: Cell::new(true),
 			depth_write: Cell::new(true),
+			depth_compare: Cell::new(CompareFunction::LessEqual),
+			stencil_state: Cell::new(None),
 			alpha_cutoff: Cell::new(0.0),
 			keyword_set: RefCell::new(BTreeSet::new()),
 			casts_shadow: Cell::new(true),
@@ -411,7 +419,7 @@ impl MaterialBase {
 	/// ```
 	//==============================================================================
 	pub fn set_render_queue(&self, render_queue: i32) {
-		let safe_render_queue = render_queue.clamp(RENDER_QUEUE_FROM_SHADER, RENDER_QUEUE_MAXIMUM);
+		let safe_render_queue = read_render_queue_value(render_queue);
 		if safe_render_queue == self.render_queue.get() {
 			return;
 		}
@@ -523,6 +531,85 @@ impl MaterialBase {
 	//==============================================================================
 	pub fn get_depth_write(&self) -> bool {
 		self.depth_write.get()
+	}
+
+	//==============================================================================
+	/// 깊이 비교 설정. (처음 LessEqual)
+	/// - 그리는 화소의 깊이를 판의 깊이와 견준다. Greater 는 가려진 자리만, Always 는 늘 그린다. (유니티 ZTest)
+	/// - 깊이 시험을 끄면(set_depth_test(false)) 보지 않는다. 그림자 깊이 판과 선의 판에는 걸지 않는다.
+	/// - ToonMaterial 도 렌더러가 읽는다. 그리기 꼴의 depth_compare 가 먼저다.
+	///
+	/// # 인자
+	/// - `depth_compare`: 깊이 비교.
+	///
+	/// # 예제
+	/// 가려진 자리에만 비치는 실루엣 재질
+	/// ```rust
+	/// use vanilla::{CompareFunction, ToonBlendMode, ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("silhouette"), ..ToonMaterialChunks::default() });
+	/// let material_base = material.get_material_base();
+	/// material_base.set_blend_mode(Some(ToonBlendMode::Alpha));
+	/// material_base.set_depth_compare(CompareFunction::Greater);
+	/// let version = material_base.get_version();
+	/// material_base.set_depth_compare(CompareFunction::Greater);
+	/// assert_eq!(material_base.get_depth_compare(), CompareFunction::Greater);
+	/// assert_eq!(material_base.get_version(), version);
+	/// ```
+	//==============================================================================
+	pub fn set_depth_compare(&self, depth_compare: CompareFunction) {
+		if depth_compare == self.depth_compare.get() {
+			return;
+		}
+		self.depth_compare.set(depth_compare);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 깊이 비교 반환.
+	///
+	/// # 돌려줌
+	/// 깊이 비교. (처음 LessEqual)
+	//==============================================================================
+	pub fn get_depth_compare(&self) -> CompareFunction {
+		self.depth_compare.get()
+	}
+
+	//==============================================================================
+	/// 스텐실 상태 설정. (처음 None, None 이면 스텐실을 견주지도 바꾸지도 않는다)
+	/// - 몸과 바깥선 껍데기에 같이 걸린다. 그리기 꼴의 stencil_state 가 먼저다. 판에 스텐실이 있어야 한다. (StencilState 머리말)
+	/// - ToonMaterial 도 렌더러가 읽는다. 유니티 재질의 _StencilRef, _StencilComp 칸과 같은 자리다.
+	///
+	/// # 인자
+	/// - `stencil_state`: 스텐실 상태.
+	///
+	/// # 예제
+	/// 그린 자리에 스텐실 7 을 남기는 재질
+	/// ```rust
+	/// use vanilla::{StencilOperation, StencilState, ToonMaterial, ToonMaterialChunks};
+	///
+	/// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("portal"), ..ToonMaterialChunks::default() });
+	/// material.get_material_base().set_stencil_state(Some(StencilState { reference: 7, pass_operation: StencilOperation::Replace, ..StencilState::default() }));
+	/// assert_eq!(material.get_material_base().get_stencil_state().map(|stencil_state| stencil_state.reference), Some(7));
+	/// material.get_material_base().set_stencil_state(None);
+	/// ```
+	//==============================================================================
+	pub fn set_stencil_state(&self, stencil_state: Option<StencilState>) {
+		if stencil_state == self.stencil_state.get() {
+			return;
+		}
+		self.stencil_state.set(stencil_state);
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 스텐실 상태 반환.
+	///
+	/// # 돌려줌
+	/// 스텐실 상태. (처음 None)
+	//==============================================================================
+	pub fn get_stencil_state(&self) -> Option<StencilState> {
+		self.stencil_state.get()
 	}
 
 	//==============================================================================
@@ -710,6 +797,13 @@ impl MaterialBase {
 	pub fn get_receives_fog(&self) -> bool {
 		self.receives_fog.get()
 	}
+}
+
+//==============================================================================
+/// 그리기 차례 값 맞추기. (원본 readRenderQueueValue, -1 ~ 5000 안으로, 재질의 set_render_queue 와 그리기 꼴의 render_queue 가 같이 쓴다)
+//==============================================================================
+pub(crate) fn read_render_queue_value(render_queue: i32) -> i32 {
+	render_queue.clamp(RENDER_QUEUE_FROM_SHADER, RENDER_QUEUE_MAXIMUM)
 }
 
 //==============================================================================

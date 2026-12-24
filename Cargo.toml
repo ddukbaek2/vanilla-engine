@@ -68,6 +68,16 @@ harness = false
 name = "toonoutlinefeatures"
 harness = false
 
+# 스텐실, 깊이 비교, 깊이 쓰기, 그리기 차례 값 찍기 시험. (원본 tests/graphics3d/stencilstatechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "stencilstate"
+harness = false
+
+# 툰 가짜 그림자 찍기 시험. (원본 tests/graphics3d/toonfakeshadowchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "toonfakeshadow"
+harness = false
+
 # 툰 디졸브 찍기 시험. (원본 tests/graphics3d/toondissolvechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toondissolve"

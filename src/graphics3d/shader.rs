@@ -52,6 +52,8 @@ pub enum ShaderPass {
 	Outline,
 	/// 그림자 판에 드리우는 깊이. (유니티 ShadowCaster, 알파 시험은 요청의 is_alpha_tested)
 	ShadowCaster,
+	/// 가짜 그림자. (모형을 해가 나아가는 쪽으로 밀어 한 색으로 곱한다, 머리카락이 얼굴에 드리우는 그림자, lilToon 의 FakeShadow 셰이더)
+	FakeShadow,
 	/// 깊이와 노멀 판. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 DepthNormals)
 	DepthNormals,
 	/// 라이트맵 굽기 패스. (재질의 알베도와 빛남을 라이트맵 UV 공간에 그린다, 유니티 Meta)
@@ -63,7 +65,7 @@ impl ShaderPass {
 	/// 원본의 값 글. (원본 ShaderPass 의 값, 프로그램 캐시 열쇠와 알림 글)
 	///
 	/// # 돌려줌
-	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "depthNormals", "meta")
+	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "fakeShadow", "depthNormals", "meta")
 	//==============================================================================
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -75,6 +77,9 @@ impl ShaderPass {
 			}
 			ShaderPass::ShadowCaster => {
 				"shadowCaster"
+			}
+			ShaderPass::FakeShadow => {
+				"fakeShadow"
 			}
 			ShaderPass::DepthNormals => {
 				"depthNormals"

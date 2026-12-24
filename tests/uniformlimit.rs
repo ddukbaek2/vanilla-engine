@@ -7,6 +7,7 @@
 //!   툰 몸 기능 비트(그리기 낱말과 빛 낱말)를 전부 켠 것과 하나씩 뺀 것, 하나씩만 켠 것, 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 세 정점 셰이더와 모프 선의 판), 바깥선, 그림자 깊이, 선의 판, 툰 효과,
 //!   바깥선 갈래(굵기 텍스처, 색 텍스처, 바탕색 섞기, 디졸브, 꼭짓점 깊이 밀기)는 하나씩 켠 것과 모두 켠 것을 인스턴스 꼴, 모프 타깃과 짓는다.
 //!   디졸브 그림자 깊이와 알파 시험 디졸브 그림자 깊이는 인스턴스 꼴, 모프 타깃과, 디졸브 선의 판은 모프 타깃과 짓는다.
+//!   가짜 그림자는 알파 시험과 디졸브의 조합을 인스턴스 꼴, 모프 타깃과 LOD 교차 페이드와 짓는다.
 //!   그림자 맵과 아틀라스, 스키닝 렌더러, 피부 렌더러, 효과를 원본과 같은 차례로 모두 짓는다.
 //!   툰 후처리는 곡선마다 색 표를 건 것과 뺀 합성, 글레어, 모서리 어둠 셋, 캡슐 가림 둘(GTAO 와 곱한 키우기, 캡슐만)을 짓는다.
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
@@ -431,6 +432,16 @@ fn main() {
 				ShaderProgram::create_with_attribute_locations(gl, &sources.depth_vertex_shader, &sources.depth_fragment_shader, &attributes).expect("툰 디졸브 그림자 깊이 프로그램 링크");
 				ShaderProgram::create_with_attribute_locations(gl, &sources.depth_alpha_test_vertex_shader, &sources.depth_alpha_test_fragment_shader, &attributes).expect("툰 알파 시험 디졸브 그림자 깊이 프로그램 링크")
 			});
+		}
+	}
+	// 가짜 그림자: 알파 시험과 디졸브의 조합에 인스턴스 꼴과 모프 타깃. (알파 시험은 바탕 텍스처, 디졸브는 컨트롤 텍스처가 조각 셰이더의 샘플러)
+	for source_layout in [None, Some(&layout)] {
+		for is_morphed in [false, true] {
+			for (is_alpha_tested, is_dissolved) in [(false, false), (true, false), (false, true), (true, true)] {
+				let (vertex_source, fragment_source) = ToonRenderer::read_fake_shadow_program_sources(Some(&material), source_layout, ColorSpace::Gamma, is_morphed, is_morphed, is_alpha_tested, is_dissolved);
+				let attributes: Vec<(&str, u32)> = vanilla::TOON_ATTRIBUTE_LOCATIONS.iter().copied().chain(source_layout.iter().flat_map(|source_layout| source_layout.get_attributes()).filter_map(|attribute| attribute.location.map(|location| (attribute.name.as_str(), location)))).collect();
+				with_label(&format!("툰 가짜 그림자 꼴 {} 모프 {} 알파 시험 {} 디졸브 {}", source_layout.is_some(), is_morphed, is_alpha_tested, is_dissolved), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &attributes).expect("툰 가짜 그림자 프로그램 링크"));
+			}
 		}
 	}
 	// 디졸브 선의 판: 기본과 모프 타깃.
