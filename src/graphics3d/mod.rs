@@ -57,6 +57,7 @@ pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;
 pub mod stencilstate;
 pub mod skinnedmodelasset;
+pub mod skinnedmodelmesh;
 pub mod skinnedmodelrenderer;
 pub mod subsurfacescatteringeffect;
 pub(crate) mod texturequality;

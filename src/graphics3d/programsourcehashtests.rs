@@ -351,6 +351,7 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/shadowregion/characterextinctionpcss", &lit_shader, Some(&[]), Some(&["shadow", "softShadow", "characterShadow", "shadowExtinction"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/linear", &lit_shader, Some(&["baseTexture", "emissiveTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/linearencoded", &lit_shader, Some(&["baseTexture", "emissiveTexture", "encodedColorTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusion", &lit_shader, empty, empty, ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusioncolor", &lit_shader, empty, Some(&["ambientOcclusionColor"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusioncolor/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", "ambientOcclusionColor"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, is_ambient_occlusion: true, ..ShaderProgramRequest::default() });

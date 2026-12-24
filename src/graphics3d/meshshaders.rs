@@ -47,15 +47,17 @@ pub(crate) const AMBIENT_OCCLUSION_COLOR_KEYWORD: &str = "ambientOcclusionColor"
 pub(crate) const REFLECTION_SHARE_KEYWORD: &str = "reflectionShare";
 /// 그림자 꿰뚫음을 거는 장면 키워드. (shadow 와 같이, 툰 몸과 같은 글 shadowregion.rs)
 pub(crate) const SHADOW_EXTINCTION_KEYWORD: &str = "shadowExtinction";
+/// 선형 색 공간에서 값 그대로 올린 sRGB 색 텍스처를 푸는 재질 키워드. (재질 낱말에 그 비트를 적었을 때만 켠다)
+pub(crate) const ENCODED_COLOR_TEXTURE_KEYWORD: &str = "encodedColorTexture";
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
 const LIT_EXPLICIT_KEYWORD_LIST: [&str; 11] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
-const LIT_MATERIAL_KEYWORD_LIST: [&str; 9] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest"];
+const LIT_MATERIAL_KEYWORD_LIST: [&str; 10] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD];
 const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
 const LIT_SCENE_KEYWORD_LIST: [&str; 18] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 27] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 28] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -65,6 +67,7 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 27] = [
 	("specularTexture", "MESH_SPECULAR_TEXTURE"),
 	("opacityTexture", "MESH_OPACITY_TEXTURE"),
 	("alphaTest", "MESH_ALPHA_TEST"),
+	(ENCODED_COLOR_TEXTURE_KEYWORD, "MESH_ENCODED_COLOR_TEXTURE"),
 	("shadow", "MESH_SHADOW"),
 	("softShadow", "MESH_SOFT_SHADOW"),
 	("shadowCompare", "MESH_SHADOW_COMPARE"),
@@ -181,6 +184,14 @@ uniform vec2 fogRange;
 #endif
 out vec4 fragmentColor;
 const float RECIPROCAL_PI = 0.3183098862;
+";
+
+/// 선형 색 공간에서 값 그대로 올린 sRGB 색 텍스처를 푸는 글. (재질 키워드 encodedColorTexture, 재질의 텍스처 풀기 값이 2 인 것만, 1 은 GPU 가 푼 것이라 그대로)
+const ENCODED_COLOR_TEXEL_ANCHOR: &str = "#ifdef VANILLA_COLOR_SPACE_LINEAR
+	return color;
+";
+const ENCODED_COLOR_TEXEL_GLSL: &str = "#ifdef VANILLA_COLOR_SPACE_LINEAR
+	return isEncoded > 1.5 ? toLinear(color) : color;
 ";
 
 /// 표면 읽기. (꼭짓점 색 x 인스턴스 틴트 x 재질 바탕색 x 텍스처, 모두 선형, 빛남은 재질과 그리기와 인스턴스 것을 더한다)
@@ -502,7 +513,9 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let is_harmonics = is_lit && !is_lightmap && request.indirect_mode == IndirectMode::SphericalHarmonics;
 	let probe_features = ProbeFeatures { is_light_probe: is_lit && !is_lightmap && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD), is_lightmap, is_lightmap_directional: is_scene_keyword_enabled(LIGHTMAP_DIRECTION_KEYWORD), is_lightmap_bicubic: is_scene_keyword_enabled(LIGHTMAP_BICUBIC_KEYWORD) };
 	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe || probe_features.is_lightmap);
-	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name));
+	// 값 그대로 올린 색 텍스처의 풀기도 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
+	let is_encoded_color_texture = is_lit && request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask != u32::MAX && material_keyword_mask & shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD) != 0);
+	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name)) && (name != ENCODED_COLOR_TEXTURE_KEYWORD || is_encoded_color_texture);
 	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| is_keyword_defined(name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
 	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
 	if pass == ShaderPass::ShadowCaster {
@@ -529,9 +542,10 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		let plain_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
 		let lighting_chunk = if is_occlusion_color { insert_lit_occlusion_color(&plain_lighting_chunk) } else { plain_lighting_chunk };
 		let lit_uniform_chunk = if is_shadow_extinction { replace_shader_anchor(LIT_UNIFORM_CHUNK, "uniform sampler2DShadow shadowTexture;\n", "uniform highp sampler2D shadowTexture;\n") } else { String::from(LIT_UNIFORM_CHUNK) };
+		let lit_surface_chunk = if is_encoded_color_texture { replace_shader_anchor(SURFACE_CHUNK, ENCODED_COLOR_TEXEL_ANCHOR, ENCODED_COLOR_TEXEL_GLSL) } else { String::from(SURFACE_CHUNK) };
 		let lit_model_chunk = if is_reflection_share { replace_shader_anchor(lit_model_glsl!(), LIT_REFLECTED_LIGHT_ANCHOR, LIT_REFLECTED_LIGHT_GLSL) } else { String::from(lit_model_glsl!()) };
 		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_harmonics && !is_reflection && probe_features.is_none()) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
-		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, SURFACE_CHUNK, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, &tail_chunk] {
+		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &lit_surface_chunk, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, &tail_chunk] {
 			fragment_shader.push_str(chunk);
 		}
 	}

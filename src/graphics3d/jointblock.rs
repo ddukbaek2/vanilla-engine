@@ -21,6 +21,7 @@ use crate::core::graphic::GlBuffer;
 use crate::core::glcontext::GlContext;
 use crate::core::shaderprogram::JOINT_BLOCK_BINDING;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 //==============================================================================
 // 전역 상수 목록.
@@ -168,6 +169,89 @@ impl JointBlockBuffer {
 	}
 }
 
+/// 버퍼 모음의 자리를 다른 모형에게 넘기기까지 쓰이지 않은 프레임 수. (begin_frame 의 수, 한 프레임을 여러 번 나눠 그려도 넘지 않을 만큼)
+const JOINT_BLOCK_IDLE_FRAME_COUNT: u64 = 16;
+
+/// 버퍼 모음의 자리 하나.
+struct JointBlockSlot {
+	/// 이 자리를 쓰는 뼈 행렬 배열의 주소. (자리를 고르는 데만 쓰고 값은 버퍼가 견준다)
+	key: usize,
+	/// 마지막으로 쓴 프레임 번호.
+	frame_number: u64,
+	/// 뼈 행렬 블록 버퍼.
+	buffer: JointBlockBuffer,
+}
+
+//==============================================================================
+/// 스킨 모형마다 하나씩 나눠 쓰는 뼈 행렬 블록 버퍼 모음. (원본 JointBlockBufferPool, 렌더러가 하나 갖는다)
+/// - 그리기 줄은 재질 차례로 그려 모형 여럿의 드로어블이 섞인다. 버퍼가 하나면 그리기마다 뼈 행렬을 다시 올리지만, 모형마다 버퍼가 있으면 몸, 그림자, 깊이 먼저 그리기를 다 합쳐 자세가 바뀐 프레임에 한 번만 올린다.
+/// - 한동안 쓰이지 않은 자리는 새 모형이 이어 쓴다. 그래서 GPU 메모리는 함께 그린 스킨 모형 수 x 6144 바이트다.
+//==============================================================================
+#[derive(Default)]
+pub(crate) struct JointBlockBufferPool {
+	/// 자리 목록.
+	slot_list: RefCell<Vec<JointBlockSlot>>,
+	/// 뼈 행렬 배열의 주소마다의 자리 번호.
+	slot_table: RefCell<HashMap<usize, usize>>,
+}
+
+impl JointBlockBufferPool {
+	//==============================================================================
+	/// 뼈 행렬 올리고 바인딩 자리에 묶기. (원본 upload, 그 배열의 자리에 앞서 올린 값과 같으면 묶기만 한다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `values`: 모형의 뼈 행렬 배열. (모형이 사는 동안 같은 배열)
+	/// - `frame_number`: 지금 프레임 번호.
+	///
+	/// # 돌려줌
+	/// 묶었으면 true. (새 버퍼를 짓지 못하면 false, 부르는 쪽이 렌더러의 버퍼로 올린다)
+	//==============================================================================
+	pub(crate) fn upload(&self, gl: &GlContext, values: &[f32], frame_number: u64) -> bool {
+		let key = values.as_ptr() as usize;
+		let mut slot_list = self.slot_list.borrow_mut();
+		let mut slot_table = self.slot_table.borrow_mut();
+		let slot_index = match slot_table.get(&key) {
+			Some(slot_index) => *slot_index,
+			None => {
+				let slot_index = match slot_list.iter().position(|slot| slot.frame_number + JOINT_BLOCK_IDLE_FRAME_COUNT < frame_number) {
+					Some(slot_index) => {
+						slot_table.remove(&slot_list[slot_index].key);
+						slot_list[slot_index].key = key;
+						slot_index
+					}
+					None => {
+						let Ok(buffer) = JointBlockBuffer::new(gl) else {
+							return false;
+						};
+						slot_list.push(JointBlockSlot { key, frame_number, buffer });
+						slot_list.len() - 1
+					}
+				};
+				slot_table.insert(key, slot_index);
+				slot_index
+			}
+		};
+		let slot = &mut slot_list[slot_index];
+		slot.frame_number = frame_number;
+		slot.buffer.upload(gl, values);
+		true
+	}
+
+	//==============================================================================
+	/// 지우기. (원본 destroy)
+	///
+	/// # 인자
+	/// - `gl`: 버퍼를 만든 GL 컨텍스트.
+	//==============================================================================
+	pub(crate) fn destroy(&self, gl: &GlContext) {
+		for slot in self.slot_list.borrow_mut().drain(..) {
+			slot.buffer.destroy(gl);
+		}
+		self.slot_table.borrow_mut().clear();
+	}
+}
+
 //==============================================================================
 // 컨텍스트를 가르는 열쇠. (GlContext 의 자리, 원본 liveBufferTable 의 WeakMap 열쇠 자리)
 //==============================================================================
@@ -241,5 +325,33 @@ mod tests {
 		assert_eq!(read_bound_buffer_name(gl), 0, "남은 버퍼가 없으면 빈 자리");
 		assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
 		assert!(LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow().is_empty()));
+	}
+	//==============================================================================
+	/// 버퍼 모음의 자리: 배열마다 하나, 열여섯 프레임을 넘게 쉰 자리는 새 배열이 이어 쓴다. (원본 skinnedmodelqueuechrome 의 모음 갈래와 같은 차례)
+	//==============================================================================
+	#[test]
+	fn pool_gives_each_array_its_slot_and_reuses_idle_slots() {
+		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+			eprintln!("jointblock: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+			return;
+		};
+		let gl = GlContext::from_context(&glow_context);
+		let pool = JointBlockBufferPool::default();
+		let joint_array_list: Vec<Vec<f32>> = (1..=4).map(|value| vec![value as f32; 32]).collect();
+		let mut name_list = Vec::new();
+		for (index, frame_number) in [(0usize, 1u64), (1, 1), (0, 17), (2, 17), (3, 18), (1, 18)] {
+			assert!(pool.upload(gl, &joint_array_list[index], frame_number));
+			let mut bytes = [0u8; 128];
+			unsafe {
+				gl.get_buffer_sub_data(glow::UNIFORM_BUFFER, 0, &mut bytes);
+			}
+			assert!(bytes.chunks(4).all(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == (index + 1) as f32));
+			name_list.push(read_bound_buffer_name(gl));
+		}
+		let slot_list: Vec<usize> = name_list.iter().map(|name| name_list.iter().position(|other| other == name).unwrap()).collect();
+		assert_eq!(slot_list, [0, 1, 0, 3, 1, 5]);
+		pool.destroy(gl);
+		assert_eq!(read_bound_buffer_name(gl), 0);
+		assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
 	}
 }

@@ -88,6 +88,11 @@ harness = false
 name = "tooncharactershadow"
 harness = false
 
+# 공통 그리기 길로 그리는 스킨 모형 찍기 시험. (원본 tests/graphics3d/skinnedmodelqueuechrome.test.mjs 와 같은 장면)
+[[test]]
+name = "skinnedmodelqueue"
+harness = false
+
 # 스킨 모형 렌더러의 캐릭터 그림자 칸, 그림자 꿰뚫음, 재질의 렌더 상태 찍기 시험. (원본 tests/graphics3d/skinnedshadowstatechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "skinnedshadowstate"

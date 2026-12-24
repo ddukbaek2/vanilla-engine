@@ -389,6 +389,10 @@ pub struct LitMaterial {
 	is_base_color_texture_linear: Cell<bool>,
 	/// 빛남 텍스처가 선형으로 읽히는지.
 	is_emissive_texture_linear: Cell<bool>,
+	/// 바탕색 텍스처가 sRGB 값을 그대로 담은 것인지. (GPU 가 풀지 않아 메시 꼴이 어느 색 공간에서나 푼다, mark_encoded_color_textures)
+	is_base_color_texture_encoded: Cell<bool>,
+	/// 빛남 텍스처가 sRGB 값을 그대로 담은 것인지.
+	is_emissive_texture_encoded: Cell<bool>,
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처의 GPU 바이트 수. (밉맵 포함)
 	texture_byte_count: usize,
 	/// 기본 슬롯 그림 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, create_instance 사본과 같이 쓴다)
@@ -578,6 +582,8 @@ impl LitMaterial {
 			shadow_extinction: Cell::new(0.0),
 			is_base_color_texture_linear: Cell::new(false),
 			is_emissive_texture_linear: Cell::new(false),
+			is_base_color_texture_encoded: Cell::new(false),
+			is_emissive_texture_encoded: Cell::new(false),
 			texture_byte_count: 0,
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 		}
@@ -657,6 +663,16 @@ impl LitMaterial {
 		}
 		self.is_base_color_texture_linear.set(true);
 		self.is_emissive_texture_linear.set(true);
+	}
+
+	//==============================================================================
+	/// 색 텍스처가 sRGB 값을 그대로 담은 것이라고 표시하기. (원본 markEncodedColorTextures, SkinnedModel 이 모형 파일의 그림으로 지은 재질에 부른다)
+	/// - 스킨 모형 렌더러는 값 그대로 읽으니 화면이 그대로다. 메시 꼴 셰이더는 감마 색 공간에서는 원래 있는 풀기로, 선형 색 공간에서는 encodedColorTexture 갈래로 푼다.
+	//==============================================================================
+	pub(crate) fn mark_encoded_color_textures(&self, is_base_color_encoded: bool, is_emissive_encoded: bool) {
+		self.is_base_color_texture_encoded.set(is_base_color_encoded);
+		self.is_emissive_texture_encoded.set(is_emissive_encoded);
+		self.material_base.mark_changed();
 	}
 
 	//==============================================================================
@@ -1238,6 +1254,7 @@ impl LitMaterial {
 	pub fn set_base_color_texture(&self, base_color_texture: Option<GlTexture>) {
 		self.base_color_texture.set(base_color_texture);
 		self.is_base_color_texture_linear.set(false);
+		self.is_base_color_texture_encoded.set(false);
 		self.apply_texture_keyword("baseTexture", base_color_texture);
 	}
 
@@ -1283,6 +1300,7 @@ impl LitMaterial {
 	pub fn set_emissive_texture(&self, emissive_texture: Option<GlTexture>) {
 		self.emissive_texture.set(emissive_texture);
 		self.is_emissive_texture_linear.set(false);
+		self.is_emissive_texture_encoded.set(false);
 		self.apply_texture_keyword("emissiveTexture", emissive_texture);
 	}
 
@@ -1331,6 +1349,8 @@ impl LitMaterial {
 		material.shadow_extinction.set(self.shadow_extinction.get());
 		material.is_base_color_texture_linear.set(self.is_base_color_texture_linear.get());
 		material.is_emissive_texture_linear.set(self.is_emissive_texture_linear.get());
+		material.is_base_color_texture_encoded.set(self.is_base_color_texture_encoded.get());
+		material.is_emissive_texture_encoded.set(self.is_emissive_texture_encoded.get());
 		material.texture_quality_tracker = self.texture_quality_tracker.clone();
 		material
 	}
@@ -1551,6 +1571,20 @@ impl MeshMaterial for LitMaterial {
 	}
 
 	//==============================================================================
+	/// 메시 꼴이 선형 색 공간에서도 풀어야 할 색 텍스처가 있는지.
+	//==============================================================================
+	fn has_mesh_encoded_color_texture(&self) -> bool {
+		self.is_base_color_texture_encoded.get() || self.is_emissive_texture_encoded.get()
+	}
+
+	//==============================================================================
+	/// 기본 슬롯 텍스처의 품질 다시 걸기. (이방성과 밉 한계, 품질 설정이 바뀌었을 때만, 메시 꼴 그리기 앞에 렌더러가 부른다)
+	//==============================================================================
+	fn apply_mesh_texture_quality(&self, gl: &GlContext) {
+		self.texture_quality_tracker.apply_if_changed(gl);
+	}
+
+	//==============================================================================
 	/// 메시 꼴 그리기가 묶을 텍스처 목록. (유니폼 이름과 텍스처, 키워드를 켠 슬롯과 set_texture 로 넣은 추가 텍스처)
 	//==============================================================================
 	fn read_mesh_texture_list(&self) -> Vec<(Cow<'static, str>, Option<GlTexture>)> {
@@ -1583,8 +1617,9 @@ impl MeshMaterial for LitMaterial {
 		values[19] = if is_two_channel_texture(self.normal_texture.get()) { 1.0 } else { 0.0 };
 		values[20] = self.metallic_factor.get() as f32;
 		values[21] = self.roughness_factor.get() as f32;
-		values[22] = if self.is_base_color_texture_linear.get() { 0.0 } else { 1.0 };
-		values[23] = if self.is_emissive_texture_linear.get() { 0.0 } else { 1.0 };
+		// 텍스처 풀기. (0 선형으로 읽힘, 1 감마 색 공간에서만 셰이더가 품, 2 어느 색 공간에서나 셰이더가 품)
+		values[22] = if self.is_base_color_texture_encoded.get() { 2.0 } else if self.is_base_color_texture_linear.get() { 0.0 } else { 1.0 };
+		values[23] = if self.is_emissive_texture_encoded.get() { 2.0 } else if self.is_emissive_texture_linear.get() { 0.0 } else { 1.0 };
 	}
 }
 

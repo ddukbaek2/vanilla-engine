@@ -35,7 +35,7 @@ use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
-use crate::graphics3d::jointblock::JointBlockBuffer;
+use crate::graphics3d::jointblock::{JointBlockBuffer, JointBlockBufferPool};
 use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
 use crate::graphics3d::drawrenderstate::{AppliedDrawRenderState, DrawRenderState};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
@@ -93,7 +93,7 @@ const TEXTURE_UPLOAD_UNIT: u32 = 4;
 /// 모프 타깃 텍스처 유닛. (정점 셰이더가 읽는 샘플러 하나, 조각 셰이더 유닛 0 ~ 21 뒤, WebGL2 가 보장하는 합친 유닛 32 안, 모프를 쓰는 그리기만 묶는다)
 pub(crate) const MORPH_TEXTURE_UNIT: u32 = 22;
 /// 모형마다 다른 번호를 주는 셈. (인스턴스 버퍼가 모형마다 지은 버텍스 어레이를 가린다)
-static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 인스턴스 꼴에 넣을 수 있는 사용자 어트리뷰트 수의 상한. (어트리뷰트 자리 13, 14, 15)
 pub const TOON_MAXIMUM_INSTANCE_ATTRIBUTES: usize = 3;
@@ -513,6 +513,8 @@ pub struct Renderer3D {
 	pub(crate) texture_streaming: Rc<TextureStreaming>,
 	/// 뼈 행렬 유니폼 블록의 버퍼. (뼈 행렬 96 개는 기본 블록 정점 유니폼 한도를 넘어 블록으로 올린다, 셰이딩 모형의 렌더러가 생성 때 짓는다)
 	pub(crate) joint_block_buffer: Option<JointBlockBuffer>,
+	/// 스킨 모형의 뼈 행렬 블록 버퍼 모음. (모형마다 하나, upload_drawable_joint_matrices)
+	pub(crate) joint_block_buffer_pool: JointBlockBufferPool,
 	/// 재질 블록 갈래. (원본 #materialBlocks, 값이 같은 재질 블록은 하나, 셰이딩 모형이 재질 값을 쓴다, read_material_block_index)
 	pub(crate) material_blocks: RefCell<BlockCache>,
 	/// 그리기 줄의 깊이 먼저 그리기 중인지. (원본 #isDepthPrepass, 스텐실은 견주기만 하고 깊이 쓰기는 그리기 줄이 정한다)
@@ -564,6 +566,7 @@ impl Renderer3D {
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
 			texture_streaming: Rc::new(TextureStreaming::new()),
 			joint_block_buffer: None,
+			joint_block_buffer_pool: JointBlockBufferPool::default(),
 			material_blocks: RefCell::new(BlockCache::new(MATERIAL_BLOCK_BINDING, MATERIAL_BLOCK_FLOAT_COUNT)),
 			is_depth_prepass: false,
 			draw_render_state: DrawRenderState::new("Renderer3D"),
@@ -590,6 +593,7 @@ impl Renderer3D {
 		if let Some(joint_block_buffer) = &self.joint_block_buffer {
 			joint_block_buffer.destroy(gl);
 		}
+		self.joint_block_buffer_pool.destroy(gl);
 		clear_block_cache(gl, &mut self.material_blocks.borrow_mut());
 		self.texture_streaming.destroy(gl);
 	}
@@ -1494,7 +1498,8 @@ impl Renderer3D {
 				read_instance_sphere(0)
 			}
 			None => {
-				read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &model_matrix.elements)
+				let (center, radius) = mesh.probe_bounds.unwrap_or((mesh.bounding_center, mesh.bounding_radius));
+				read_transformed_sphere(center, radius, &model_matrix.elements)
 			}
 		};
 		if draw_bounds == DrawBounds::InstanceData && instance_count > 1 {
@@ -1659,6 +1664,19 @@ impl Renderer3D {
 	pub(crate) fn upload_joint_matrices(&self, gl: &crate::GlContext, joint_matrices: &[f32]) {
 		if let Some(joint_block_buffer) = &self.joint_block_buffer {
 			joint_block_buffer.upload(gl, joint_matrices);
+		}
+	}
+
+	//==============================================================================
+	/// 스킨 모형의 뼈 행렬 올리기. (원본 uploadDrawableJointMatrices, 모형마다의 버퍼라 드로어블과 패스가 여럿이어도 자세가 바뀐 프레임에 한 번만 올린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `joint_matrices`: SkinnedModel 이 쥔 뼈 행렬 배열.
+	//==============================================================================
+	pub(crate) fn upload_drawable_joint_matrices(&self, gl: &crate::GlContext, joint_matrices: &[f32]) {
+		if !self.joint_block_buffer_pool.upload(gl, joint_matrices, self.frame_number) {
+			self.upload_joint_matrices(gl, joint_matrices);
 		}
 	}
 
@@ -2266,6 +2284,9 @@ impl Renderer3D {
 			outline_morph: None,
 			morph_target_names: Vec::new(),
 			morph_weights: Vec::new(),
+			body_index_component_type: glow::UNSIGNED_INT,
+			probe_bounds: None,
+			is_skinned_drawable: false,
 		};
 		Renderer3D::attach_body_attributes(gl, &mesh);
 		Renderer3D::attach_instance_attributes(gl, instance_buffer);
@@ -2825,6 +2846,12 @@ pub struct ToonMesh {
 	pub(crate) morph_target_names: Vec<String>,
 	/// 꼴에 morph_weights 를 주지 않은 그리기의 가중치. (타깃 차례, GLB 의 mesh.weights, 고치면 그 뒤 그리기에 걸린다)
 	pub(crate) morph_weights: Vec<f32>,
+	/// 몸 번호 버퍼의 형식. (UNSIGNED_INT, 스킨 모형의 드로어블은 UNSIGNED_SHORT 일 수 있고, 0 이면 번호 없이 꼭짓점 차례로 그린다)
+	pub(crate) body_index_component_type: u32,
+	/// 프로브를 고를 경계. (모형 좌표의 가운데와 반지름, 스킨 모형의 드로어블은 모형 전체의 것, None 이면 이 모형의 경계 구)
+	pub(crate) probe_bounds: Option<([f64; 3], f64)>,
+	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다, 원본의 vertexBuffer 가 null)
+	pub(crate) is_skinned_drawable: bool,
 }
 
 //==============================================================================
@@ -3257,6 +3284,31 @@ impl Default for ToonTextureOptions {
 	//==============================================================================
 	fn default() -> Self {
 		ToonTextureOptions { is_mipmapped: true, is_repeated: true, is_filtered: true, is_color_data: true, anisotropy: 0, is_streamed: false }
+	}
+}
+
+//==============================================================================
+/// 묶인 버텍스 어레이의 삼각형 범위 그리기. (번호의 형식대로, 형식이 0 이면 번호 없이 꼭짓점 차례로, 렌더러의 그리기와 선의 판이 같이 쓴다, 원본 drawTriangleRange)
+/// - instance_count 가 0 이면 보통 그리기다.
+//==============================================================================
+pub(crate) fn draw_triangle_range(gl: &crate::GlContext, component_type: u32, start: usize, count: usize, instance_count: i32) {
+	unsafe {
+		if component_type == 0 {
+			if instance_count > 0 {
+				crate::core::glstatecache::draw_arrays_instanced(gl, glow::TRIANGLES, start as i32, count as i32, instance_count);
+			}
+			else {
+				crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, start as i32, count as i32);
+			}
+			return;
+		}
+		let byte_offset = (start * if component_type == glow::UNSIGNED_SHORT { 2 } else { 4 }) as i32;
+		if instance_count > 0 {
+			crate::core::glstatecache::draw_elements_instanced(gl, glow::TRIANGLES, count as i32, component_type, byte_offset, instance_count);
+		}
+		else {
+			crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, count as i32, component_type, byte_offset);
+		}
 	}
 }
 

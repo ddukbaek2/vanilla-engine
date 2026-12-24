@@ -2,6 +2,7 @@
 //! 스킨드 모델 렌더러. (원본 graphics3d/skinnedmodelrenderer.js)
 //! - 스키닝 PBR 셰이더 템플릿 + 환경 상태(섀도우 맵 / 장면 빛 / 안개) 소유, 씬당 하나. SkinnedModel 은 데이터/포즈만 갖고,
 //!   렌더링은 이 객체가 모델 인스턴스를 받아 한다. 본 패스 GLSL 은 litshader.rs 의 "vanilla/lit" 이다.
+//! - 새 게임은 스킨 모형을 공통 길(DrawQueue3D::add_skinned_model, ToonRenderer::draw_skinned_model)로 그린다. 이 렌더러는 전용 셰이더로 그리는 길이다. (ARCHITECTURE.md 6 절)
 //! - 장면 빛은 get_light_environment_mut 의 LightEnvironment 다. 해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트(8 개까지), 그 그림자 아틀라스(set_shadow_atlas)를 여기서 정한다.
 //!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
 //!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 set_shadow(ShadowMap 객체)나 set_shadow_map(깊이 텍스처와 행렬)으로 준다.

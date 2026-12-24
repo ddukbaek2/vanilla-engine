@@ -35,7 +35,7 @@
 //! - 그림자: draw_shadows(gl, renderer, shadow_map) 가 재질의 ShadowCaster 패스로 그림자 깊이를 그린다. draw 보다 먼저 부른다.
 //!   드리우는 것은 불투명하고 꼴의 casts_shadow 가 true 이고 재질의 get_casts_shadow 가 true 이며 셰이더가 ShadowCaster 패스를 내는 것이다.
 //!   점광과 스포트라이트 그림자는 draw_local_shadows(gl, renderer, shadow_atlas) 가 아틀라스의 칸마다 같은 것을 그린다. (렌더러에 set_local_shadows 로 건다)
-//!   이 줄에 담지 않는 모형(SkinnedModelRenderer, HumanSkinRenderer 로 그리는 SkinnedModel)은 add_shadow_caster 의 콜백에서 draw_depth 로 같은 판에 드리운다. 본 그리기는 add_pass 의 콜백에서 그 렌더러의 draw 를 부른다.
+//!   스킨 모형은 add_skinned_model 로 담는다. 이 줄에 담지 않는 모형(SkinnedModelRenderer, HumanSkinRenderer 로 그리는 SkinnedModel)은 add_shadow_caster 의 콜백에서 draw_depth 로 같은 판에 드리운다. 본 그리기는 add_pass 의 콜백에서 그 렌더러의 draw 를 부른다.
 //!   그림자 판의 set_update_mode(ShadowUpdateMode) 를 따른다. 기본 OnChange 는 빛과 드리우개가 그대로면 다시 그리지 않고, 오래 그대로인 것은 구워 두고 움직이는 것만 덧그린다. (화면은 매 프레임 그린 것과 같다)
 //!   판이 캐릭터 칸을 켰으면(ShadowMap::set_character_shadow_enabled) 꼴의 casts_character_shadow 를 켠 것을 캐릭터 칸에도 그린다. 칸마다 드리우개와 구운 판을 따로 견주어, 캐릭터만 움직이면 장면 칸은 다시 그리지 않는다.
 //!   casts_shadow 와 casts_character_shadow 는 서로 상관없다. 캐릭터를 casts_shadow: false, casts_character_shadow: true 로 담으면 캐릭터 칸에만 드리운다. (receives_character_shadow 를 켠 그리기만 받는다)
@@ -61,6 +61,8 @@ use crate::graphics3d::screenreflection::{read_draw_reflector, ScreenReflector};
 use crate::graphics3d::shader::{Shader, ShaderPass};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::materialbase::read_render_queue_value;
+use crate::graphics3d::skinnedmodel::SkinnedModel;
+use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
@@ -310,19 +312,26 @@ const MATERIAL_EXTRA_PASS_LIST: [ShaderPass; 1] = [ShaderPass::Outline];
 /// - 불투명한 것과 비치는 것을 가르는 것은 그대로 그리기 꼴이다. (값은 각 목록 안의 차례만 정한다, 불투명한 것은 값, 셰이더, 재질, 모형, 텍스처 차례, 비치는 것은 값 다음에 먼 것부터)
 //==============================================================================
 fn read_item_render_queue(item: &DrawItem3D) -> i32 {
-	if item.options.is_fake_shadow {
-		let render_queue = read_render_queue_value(item.options.render_queue);
+	read_options_render_queue(&item.options, item.is_transparent)
+}
+
+//==============================================================================
+/// 그리기 꼴의 그리기 차례 값 읽기. (read_item_render_queue 의 셈, ToonRenderer::draw_skinned_model 이 드로어블의 차례를 맞출 때도 쓴다)
+//==============================================================================
+pub(crate) fn read_options_render_queue(options: &ToonDrawOptions, is_transparent: bool) -> i32 {
+	if options.is_fake_shadow {
+		let render_queue = read_render_queue_value(options.render_queue);
 		return if render_queue >= 0 { render_queue } else { RENDER_QUEUE_FAKE_SHADOW };
 	}
-	let render_queue = read_draw_render_queue(&item.options);
+	let render_queue = read_draw_render_queue(options);
 	if render_queue >= 0 {
 		return render_queue;
 	}
-	if item.is_transparent {
+	if is_transparent {
 		return RENDER_QUEUE_TRANSPARENT;
 	}
 	// 몸에 버리기 문이 있는 것. (꼴의 alpha_cutoff 가 0 보다 크거나 디졸브를 켠 것)
-	if read_draw_alpha_cutoff(&item.options) > 0.0 || read_dissolve_amount(&item.options) > 0.0 {
+	if read_draw_alpha_cutoff(options) > 0.0 || read_dissolve_amount(options) > 0.0 {
 		RENDER_QUEUE_ALPHA_TEST
 	}
 	else {
@@ -790,6 +799,51 @@ impl<'a> DrawQueue3D<'a> {
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
 		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+	}
+
+	//==============================================================================
+	/// 스킨 모형 하나 담기. (원본 addSkinnedModel, 드로어블마다 재질 하나, 뼈대와 모프는 모형의 지금 자세, 유니티 SkinnedMeshRenderer 처럼 다른 모형과 같은 빛, 그림자, 선, 후처리를 받는다)
+	/// - 드로어블마다 담은 것 하나다. (add_mesh 를 드로어블마다 부른 것과 같다) 그래서 드로어블마다 정렬하고 거르고, 재질이 비치는 드로어블은 비치는 것으로 그린다.
+	/// - 재질: 꼴의 mesh_material(LitMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
+	///   툰으로 그리려면 ToonMaterial 을 준다. (조각이 없는 것도 된다) 툰의 텍스처는 꼴의 base_color_texture 같은 칸에 렌더러의 create_texture 로 지은 것을 준다.
+	/// - 꼴(options)은 모형 전체에 건다. 드로어블마다 다르게 할 것은 drawable_options_list 에 DrawableOptions3D 로 준다. 그 드로어블은 모형 전체의 꼴 대신 그 꼴로 그리니, 모형 전체의 값을 이으려면 `..options` 로 적는다.
+	///   이름은 재질 이름(material_name)이나 메시 노드의 이름이고 같은 이름이 여럿이면 모두에 걸린다. 한 드로어블에 여럿이 맞으면 목록의 뒤 것이다.
+	/// - 선 번호(line_id)를 주지 않으면 드로어블이 모두 첫 드로어블의 담은 차례 번호를 같이 쓴다. (모형 하나가 물체 하나라 드로어블 사이에 번호로 생기는 선이 없다, 드로어블마다의 꼴로 line_id 를 주면 갈린다)
+	/// - 화면 밖 거르기와 점광 고르기는 드로어블마다 지금 자세의 경계 구로, 프로브는 모형 전체의 경계 구 가운데(꼴의 probe_anchor 를 주면 그 자리)로 한다.
+	/// - 담는 것은 모형과 관절 행렬을 빌린 것이다. SkinnedModel::update 나 apply_pose 로 자세를 셈한 뒤 담는다. add_morph_target 으로 더한 모프는 SkinnedModel::upload_pending_morph_targets 를 부른 뒤부터 걸린다. (원본은 update 가 올린다)
+	///
+	/// # 인자
+	/// - `skinned_model`: 담을 모형.
+	/// - `model_matrix`: 모형 행렬. (담을 때 베껴 둔다)
+	/// - `options`: 모형 전체에 거는 add_mesh 의 꼴. (joint_matrices 와 morph_weights 는 모형의 것이라 읽지 않는다)
+	/// - `drawable_options_list`: 드로어블마다의 꼴. (없으면 빈 목록)
+	///
+	/// # 예제
+	/// 스킨 모형을 툰 땅과 같은 빛과 그림자와 바깥선으로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, DrawableKey3D, DrawableOptions3D, Matrix4, ScreenOutline, ShadowMap, SkinnedModel, ToonDrawOptions, ToonMaterial, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_scene(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, shadow_map: &ShadowMap, screen_outline: &mut ScreenOutline, camera: &Camera3D, ground: &ToonMesh, first: &SkinnedModel, second: &SkinnedModel, toon_material: &ToonMaterial) {
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.set_screen_outline(Some(screen_outline));
+	/// 	queue.add_mesh(ground, &Matrix4::create_identity(), ToonDrawOptions::default());
+	/// 	queue.add_skinned_model(first, &Matrix4::create_translation(-50.0, 0.0, 0.0), ToonDrawOptions::default(), &[]);
+	/// 	let options = ToonDrawOptions { tint_color: [1.0, 0.8, 0.7, 1.0], ..ToonDrawOptions::default() };
+	/// 	let toon_drawable = DrawableOptions3D { drawable: DrawableKey3D::Index(0), options: ToonDrawOptions { material: Some(toon_material), ..options } };
+	/// 	queue.add_skinned_model(second, &Matrix4::create_translation(50.0, 0.0, 0.0), options, &[toon_drawable]);
+	/// 	queue.draw_shadows(gl, renderer, shadow_map);
+	/// 	queue.draw(gl, renderer, camera);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_skinned_model(&mut self, skinned_model: &'a SkinnedModel, model_matrix: &Matrix4, options: ToonDrawOptions<'a>, drawable_options_list: &[DrawableOptions3D<'a>]) {
+		let shared_line_id = (self.item_list.len() as u32) % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1;
+		for drawable_index in 0..skinned_model.get_drawable_list().len() {
+			if let (Ok(mesh), Some(mut draw_options)) = (skinned_model.get_drawable_mesh(drawable_index), read_skinned_draw_options(skinned_model, drawable_index, &options, drawable_options_list)) {
+				draw_options.line_id = draw_options.line_id.or(Some(shared_line_id));
+				self.add_mesh(mesh, model_matrix, draw_options);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -1855,8 +1909,8 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(&item.model_matrix) < 0.0);
-				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
-				if item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
+				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
+				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
 					self.flush_line_groups(gl, screen_outline, &mut line_batch);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
 					continue;
@@ -2191,7 +2245,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 묶지 않은 첫 자리.
 	//==============================================================================
 	fn collect_batch(&self, gl: &GlContext, renderer: &mut ToonRenderer, index_list: &[usize], mut position: usize, item: &DrawItem3D, batch_matrices: &mut Vec<Matrix4>) -> usize {
-		if item.material_block.get() == 0 {
+		if item.material_block.get() == 0 || item.mesh.is_skinned_drawable {
 			return position;
 		}
 		let mut probe_key: Option<Option<(u64, u64)>> = None; // 비추는 반사 프로브의 열쇠. (묶을 것이 처음 나올 때 읽는다, 프로브를 받지 않는 그리기는 견주지 않는다)

@@ -25,10 +25,11 @@
 // 포함 모듈 목록.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use crate::core::graphic::GlVertexArray;
+use crate::core::graphic::{GlBuffer, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::litmaterial::LitMaterial;
 use crate::graphics3d::skinnedmodel::{AnimationClip, Drawable, Skin, SkinnedModelNode};
+use crate::graphics3d::skinnedmodelmesh::JointBounds;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -115,6 +116,10 @@ pub struct SkinnedModelAsset {
 	buffer_byte_count: usize,
 	/// 표준이 아닌 꼭짓점 꼴의 버텍스 어레이. ((원형 드로어블의 버텍스 어레이, 꼴 열쇠, 그 꼴로 지은 버텍스 어레이), SkinnedModel::read_drawable_vertex_array 가 처음 쓸 때 짓는다)
 	layout_vertex_array_list: RefCell<Vec<(GlVertexArray, String, GlVertexArray)>>,
+	/// 공통 그리기 길의 값 하나짜리 어트리뷰트 버퍼. (드로어블의 버텍스 어레이가 모두 같이 쓴다, 없으면 None)
+	constant_attribute_buffer: Cell<Option<GlBuffer>>,
+	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (인스턴스가 모두 같이 쓴다)
+	bind_bounds_list: RefCell<Rc<Vec<(JointBounds, f64)>>>,
 }
 
 impl SkinnedModelAsset {
@@ -142,6 +147,8 @@ impl SkinnedModelAsset {
 			animation_list: content.animation_list,
 			buffer_byte_count: content.buffer_byte_count,
 			layout_vertex_array_list: RefCell::new(Vec::new()),
+			constant_attribute_buffer: Cell::new(None),
+			bind_bounds_list: RefCell::new(Rc::new(Vec::new())),
 		}
 	}
 
@@ -373,10 +380,37 @@ impl SkinnedModelAsset {
 				}
 			}
 		}
+		if let Some(constant_attribute_buffer) = self.constant_attribute_buffer.take() {
+			unsafe {
+				crate::core::glstatecache::delete_buffer(gl, constant_attribute_buffer);
+			}
+		}
 		for material in self.material_list.borrow_mut().drain(..) {
 			material.destroy(gl);
 		}
 		self.is_destroyed.set(true);
+	}
+
+	//==============================================================================
+	/// 공통 그리기 길의 자료 넣기. (SkinnedModel::upload_meshes_and_materials 가 자산을 지은 바로 뒤에 부른다, 원본은 생성자의 content 와 드로어블이 든다)
+	//==============================================================================
+	pub(crate) fn set_drawable_mesh_content(&self, constant_attribute_buffer: GlBuffer, bind_bounds_list: Vec<(JointBounds, f64)>) {
+		self.constant_attribute_buffer.set(Some(constant_attribute_buffer));
+		*self.bind_bounds_list.borrow_mut() = Rc::new(bind_bounds_list);
+	}
+
+	//==============================================================================
+	/// 값 하나짜리 어트리뷰트 버퍼 반환. (SkinnedModel 이 드로어블의 공통 길 모형을 지을 때 쓴다, 없거나 지워졌으면 None)
+	//==============================================================================
+	pub(crate) fn get_constant_attribute_buffer(&self) -> Option<GlBuffer> {
+		self.constant_attribute_buffer.get()
+	}
+
+	//==============================================================================
+	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이 반환.
+	//==============================================================================
+	pub(crate) fn get_bind_bounds_list(&self) -> Rc<Vec<(JointBounds, f64)>> {
+		self.bind_bounds_list.borrow().clone()
 	}
 
 	//==============================================================================

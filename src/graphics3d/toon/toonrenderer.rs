@@ -194,7 +194,10 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, Gl
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::environmentlight::{environment_irradiance_glsl, light_probe_irradiance_glsl, lightmap_bilinear_glsl, lightmap_direction_glsl, lightmap_head_glsl, lightmap_plain_glsl, EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, IndirectSource, MaterialBase, MeshMaterial};
-use crate::graphics3d::meshshaders::{ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::drawqueue3d::read_options_render_queue;
+use crate::graphics3d::skinnedmodel::SkinnedModel;
+use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
+use crate::graphics3d::meshshaders::{ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -209,7 +212,7 @@ use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_b
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
 use crate::graphics3d::drawrenderstate::AppliedDrawRenderState;
-use crate::graphics3d::renderer3d::{index_slice_to_bytes, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
+use crate::graphics3d::renderer3d::{draw_triangle_range, index_slice_to_bytes, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
 pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
 pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
@@ -4351,6 +4354,7 @@ struct MeshShaderTable {
 	/// 알파 시험 그림자 깊이가 읽는 텍스처의 키워드. (바탕색과 오파시티)
 	alpha_keyword_mask: u32,
 	alpha_test: u32,
+	encoded_color_texture: u32,
 	shadow: u32,
 	soft_shadow: u32,
 	shadow_compare: u32,
@@ -4389,6 +4393,7 @@ impl MeshShaderTable {
 			material_keyword_list: shader.get_material_keyword_list().iter().map(|name| (name.clone(), shader.read_material_keyword_bit(name))).collect(),
 			alpha_keyword_mask: shader.read_material_keyword_bit("baseTexture") | shader.read_material_keyword_bit("opacityTexture"),
 			alpha_test: shader.read_material_keyword_bit("alphaTest"),
+			encoded_color_texture: shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD),
 			shadow: shader.read_scene_keyword_bit("shadow"),
 			soft_shadow: shader.read_scene_keyword_bit("softShadow"),
 			shadow_compare: shader.read_scene_keyword_bit("shadowCompare"),
@@ -4413,9 +4418,12 @@ impl MeshShaderTable {
 
 	//==============================================================================
 	/// 재질이 켠 키워드의 재질 낱말. (알파 시험은 문턱이 정하니 뺀다)
+	/// - 값 그대로 올린 sRGB 색 텍스처는 선형 색 공간에서만 따로 푼다. (감마 색 공간의 셰이더는 원래 푼다)
 	//==============================================================================
-	fn read_material_keyword_mask(&self, material_base: &MaterialBase) -> u32 {
-		self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !self.alpha_test
+	fn read_material_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace) -> u32 {
+		let material_base = mesh_material.get_material_base();
+		let keyword_mask = self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !(self.alpha_test | self.encoded_color_texture);
+		keyword_mask | if color_space == ColorSpace::Linear && mesh_material.has_mesh_encoded_color_texture() { self.encoded_color_texture } else { 0 }
 	}
 }
 
@@ -4843,6 +4851,10 @@ pub struct ToonRenderer {
 	/// 자동 인스턴싱 행렬을 담는 칸. (다시 쓴다)
 	batch_data: RefCell<Vec<f32>>,
 	instance_data: Vec<f32>,
+	/// 스킨 모형의 드로어블을 인스턴스로 그리려 한 것을 알렸는지.
+	is_instancing_reported: bool,
+	/// draw_skinned_model 이 드로어블을 차례 맞추는 칸. (그리기 차례 값과 드로어블 자리, 다시 쓴다)
+	skinned_draw_list: Vec<(i32, usize)>,
 	/// 프로그램마다 유니폼 이름별 마지막에 올린 값. (원본 uniformSlotTable, 같은 값이면 GL 에 다시 올리지 않는다)
 	uniform_slot_table: RefCell<HashMap<GlProgram, HashMap<String, ToonUniformSlot>>>,
 	/// 유니폼 기억의 판 번호. (원본 uniformSerial, 올리면 모든 프로그램의 기억을 잊는다)
@@ -5256,6 +5268,8 @@ impl ToonRenderer {
 			shadow_batch_slots: RefCell::new(Vec::new()),
 			batch_data: RefCell::new(Vec::new()),
 			instance_data: Vec::new(),
+			is_instancing_reported: false,
+			skinned_draw_list: Vec::new(),
 			uniform_slot_table: RefCell::new(HashMap::new()),
 			uniform_serial: Cell::new(1),
 			outline_distance_scale: [0.0, 0.5, 4.0],
@@ -6856,7 +6870,7 @@ impl ToonRenderer {
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
 		let alpha_test_mask = if mesh_material.read_mesh_alpha_cutoff() > 0.0 { table.alpha_test } else { 0 };
-		let material_keyword_mask = table.read_material_keyword_mask(material_base) | alpha_test_mask;
+		let material_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space()) | alpha_test_mask;
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, self.light_set.get_light_environment(), true, mesh_material.read_mesh_shadow_extinction() > 0.0, None);
 		let Some(is_ambient_occlusion) = self.read_mesh_ambient_occlusion(gl, &shader, material_base, material_keyword_mask, scene_keyword_mask, self.ambient_occlusion_input.is_some()) else {
 			return false;
@@ -7361,13 +7375,13 @@ impl ToonRenderer {
 				None
 			}
 			else {
-				let material_keyword_mask = if is_alpha_tested { table.read_material_keyword_mask(material_base) & table.alpha_keyword_mask } else { 0 };
+				let material_keyword_mask = if is_alpha_tested { table.read_material_keyword_mask(mesh_material, self.get_color_space()) & table.alpha_keyword_mask } else { 0 };
 				let request = self.create_mesh_program_request(material_base, instance_layout, ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, false, material_keyword_mask, 0, IndirectMode::Hemisphere);
 				Some(self.ensure_mesh_program(gl, &shader, material_base, &request))
 			}
 		}
 		else {
-			let material_keyword_mask = table.read_material_keyword_mask(material_base) | if is_alpha_tested { table.alpha_test } else { 0 };
+			let material_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space()) | if is_alpha_tested { table.alpha_test } else { 0 };
 			let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 			scene_keyword_mask = self.read_mesh_scene_keyword_mask(&table, material_base, light_environment, options.receives_shadow, read_shadow_extinction(&options) > 0.0);
 			let lightmap_mode = light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_count == 0).map(|lightmap| ToonRenderer::read_lightmap_mode(light_environment, lightmap));
@@ -7449,6 +7463,9 @@ impl ToonRenderer {
 					self.get_depth_program()
 				}
 			};
+			if !is_shadow_pass {
+				mesh_material.apply_mesh_texture_quality(gl);
+			}
 			program.use_program(gl);
 			self.upload_frame_block(gl);
 			if let Some(entry) = entry.filter(|_| !is_shadow_pass) {
@@ -7457,7 +7474,7 @@ impl ToonRenderer {
 					self.write_uniform_1i(gl, program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
 				}
 			}
-			self.upload_draw_uniforms(gl, program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
+			self.upload_draw_uniforms(gl, program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, program, mesh.morph.as_ref(), morph_weights);
 			}
@@ -7540,14 +7557,7 @@ impl ToonRenderer {
 			}
 			let applied_render_state = if is_shadow_pass { AppliedDrawRenderState::default() } else { self.apply_options_render_state(gl, &options) };
 			if index_count > 0 {
-				unsafe {
-					if is_instanced {
-						crate::core::glstatecache::draw_elements_instanced(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, (index_start * 4) as i32, instance_count);
-					}
-					else {
-						crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, (index_start * 4) as i32);
-					}
-				}
+				draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
 				crate::core::frameprofiler::count_draw(index_count, instance_count);
 			}
 			Renderer3D::release_draw_render_state(gl, applied_render_state);
@@ -7591,7 +7601,7 @@ impl ToonRenderer {
 		let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 		let is_alpha_tested = read_draw_alpha_cutoff(options) > 0.0;
 		let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
-		let base_keyword_mask = table.read_material_keyword_mask(material_base);
+		let base_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space());
 		let material_keyword_mask = base_keyword_mask | if is_alpha_tested { table.alpha_test } else { 0 };
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, light_environment, options.receives_shadow, read_shadow_extinction(options) > 0.0, light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none()));
 		let scene_keyword_mask = scene_keyword_mask | if is_reflection_share { table.reflection_share } else { 0 };
@@ -8131,6 +8141,80 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 인스턴스 여럿으로 그릴 수 있는 모형인지. (스킨 모형의 드로어블(SkinnedModel::get_drawable_mesh)은 못 한다, 처음 한 번 알린다)
+	//==============================================================================
+	fn is_instancing_mesh(&mut self, mesh: &ToonMesh) -> bool {
+		if !mesh.is_skinned_drawable {
+			return true;
+		}
+		if !self.is_instancing_reported {
+			self.is_instancing_reported = true;
+			eprintln!("ToonRenderer: 스킨 모형의 드로어블은 인스턴스 여럿으로 그릴 수 없어 건너뜁니다. (하나씩 draw_mesh, draw_skinned_model 로 그립니다)");
+		}
+		false
+	}
+
+	//==============================================================================
+	/// 스킨 모형 하나 그리기. (원본 drawSkinnedModel, 드로어블마다 재질 하나, 뼈대와 모프는 모형의 지금 자세, 그림자 패스면 깊이만, 유니티 SkinnedMeshRenderer 처럼)
+	/// - 재질: 꼴의 mesh_material(LitMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
+	///   툰으로 그리려면 ToonMaterial 을 준다. (조각이 없는 것도 된다) 툰의 텍스처는 꼴의 base_color_texture 같은 칸에 이 렌더러의 create_texture 로 지은 것을 준다.
+	/// - 꼴(options)은 모형 전체에 건다. 드로어블마다 다르게 할 것은 drawable_options_list 에 DrawableOptions3D 로 준다. 그 드로어블은 모형 전체의 꼴 대신 그 꼴로 그리니, 모형 전체의 값을 이으려면 `..options` 로 적는다.
+	///   이름은 재질 이름(material_name)이나 메시 노드의 이름이고 같은 이름이 여럿이면 모두에 걸린다. 한 드로어블에 여럿이 맞으면 목록의 뒤 것이다.
+	/// - 드로어블의 차례는 그리기 차례 값(꼴의 render_queue, 재질의 get_render_queue, 정하지 않았으면 불투명 2000, 알파 시험 2450, 비치는 것 3000)이고 같으면 모형의 차례다.
+	///   비치는 드로어블의 깊이 쓰기는 부르는 쪽이 정한다. 그림자 패스에서는 비치는 드로어블과 그림자를 드리우지 않는 재질(get_casts_shadow)을 건너뛴다.
+	///   다른 모형과 함께 차례를 맞추고 화면 공간 바깥선과 후처리까지 받으려면 DrawQueue3D::add_skinned_model 로 담는다.
+	/// - 화면 밖 거르기와 점광 고르기는 드로어블마다 지금 자세의 경계 구로, 프로브는 모형 전체의 경계 구 가운데(꼴의 probe_anchor 를 주면 그 자리)로 한다. 그리기 전에 SkinnedModel::update 나 apply_pose 로 자세를 셈한다.
+	///   add_morph_target 으로 더한 모프는 SkinnedModel::upload_pending_morph_targets 를 부른 뒤부터 걸린다. (원본은 update 가 올린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모형.
+	/// - `model_matrix`: 모형 행렬.
+	/// - `options`: 모형 전체에 거는 draw_mesh 의 꼴. (joint_matrices 와 morph_weights 는 모형의 것이라 읽지 않는다)
+	/// - `drawable_options_list`: 드로어블마다의 꼴. (없으면 빈 목록)
+	///
+	/// # 예제
+	/// 모형 파일의 재질 그대로, 붉은 틴트로, 한 드로어블만 빛을 받지 않는 재질로
+	/// ```rust,no_run
+	/// use vanilla::{DrawableKey3D, DrawableOptions3D, Matrix4, SkinnedModel, ToonDrawOptions, ToonRenderer, UnlitMaterial, Vector3};
+	///
+	/// fn draw_foxes(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, fox: &SkinnedModel, glow_material: &UnlitMaterial) {
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(150.0, 100.0, 250.0), Vector3::create(0.0, 40.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.9, 2.0, 1.0, 1000.0));
+	/// 	renderer.draw_skinned_model(gl, fox, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+	/// 	let red_options = ToonDrawOptions { tint_color: [1.0, 0.5, 0.5, 1.0], ..ToonDrawOptions::default() };
+	/// 	renderer.draw_skinned_model(gl, fox, &Matrix4::create_translation(80.0, 0.0, 0.0), red_options, &[]);
+	/// 	let glow_options = DrawableOptions3D { drawable: DrawableKey3D::Index(0), options: ToonDrawOptions { mesh_material: Some(glow_material), ..red_options } };
+	/// 	renderer.draw_skinned_model(gl, fox, &Matrix4::create_translation(-80.0, 0.0, 0.0), red_options, &[glow_options]);
+	/// 	renderer.end_frame(gl);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_skinned_model(&mut self, gl: &crate::GlContext, skinned_model: &SkinnedModel, model_matrix: &Matrix4, options: ToonDrawOptions, drawable_options_list: &[DrawableOptions3D]) {
+		let mut draw_list = std::mem::take(&mut self.skinned_draw_list);
+		draw_list.clear();
+		for drawable_index in 0..skinned_model.get_drawable_list().len() {
+			let Some(draw_options) = read_skinned_draw_options(skinned_model, drawable_index, &options, drawable_options_list) else {
+				continue;
+			};
+			let is_transparent = is_transparent_draw(&draw_options);
+			let casts_shadow = read_draw_material_base(&draw_options).is_none_or(|material_base| material_base.get_casts_shadow());
+			if self.renderer.is_shadow_pass && (is_transparent || !casts_shadow) {
+				continue;
+			}
+			draw_list.push((read_options_render_queue(&draw_options, is_transparent), drawable_index));
+		}
+		// 그리기 차례 값이 작은 것부터, 같으면 모형의 차례로. (드로어블 자리가 오름차순이라 짝으로 견준다)
+		draw_list.sort_unstable();
+		for (_, drawable_index) in draw_list.iter() {
+			if let (Ok(mesh), Some(draw_options)) = (skinned_model.get_drawable_mesh(*drawable_index), read_skinned_draw_options(skinned_model, *drawable_index, &options, drawable_options_list)) {
+				self.draw_mesh(gl, mesh, model_matrix, draw_options);
+			}
+		}
+		self.skinned_draw_list = draw_list;
+	}
+
+	//==============================================================================
 	/// 같은 모형 여럿을 한 번에 그리기. (GPU 인스턴싱, 화면 밖 인스턴스는 걸러 남은 것만 올린다)
 	/// - 뼈대 모형은 모든 인스턴스가 같은 자세다. (options 의 joint_matrices)
 	/// - 감기는 첫 인스턴스의 행렬로 가린다. (is_mirrored 를 주면 그것)
@@ -8163,6 +8247,9 @@ impl ToonRenderer {
 	/// ```
 	//==============================================================================
 	pub fn draw_mesh_instanced(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, instance_list: &[ToonInstance], options: ToonDrawOptions) {
+		if !self.is_instancing_mesh(mesh) {
+			return;
+		}
 		let mut instance_data = std::mem::take(&mut self.instance_data);
 		instance_data.clear();
 		let mut instance_count = 0;
@@ -8215,7 +8302,7 @@ impl ToonRenderer {
 	//==============================================================================
 	pub fn draw_mesh_instance_buffer(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer, instance_count: usize, options: ToonDrawOptions) {
 		let count = instance_count.min(instance_buffer.get_instance_count());
-		if count == 0 {
+		if count == 0 || !self.is_instancing_mesh(mesh) {
 			return;
 		}
 		// 버퍼 전체의 월드 옮김. (카메라 상대 패스의 렌더 원점 빼기와 world_offset, 꼴에 행렬이 있으면 instanceOrigin 으로, 없으면 모형 행렬로)
@@ -8601,10 +8688,10 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
-	/// 그리기마다의 공용 유니폼 올리기. (모형 행렬, 뼈대, 인스턴싱 0 아님, 1 인스턴스 행렬과 틴트, 2 인스턴스 틴트만)
+	/// 그리기마다의 공용 유니폼 올리기. (모형 행렬, 뼈대, 인스턴싱 0 아님, 1 인스턴스 행렬과 틴트, 2 인스턴스 틴트만, 스킨 모형의 드로어블이면 모형마다의 뼈 행렬 버퍼)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn upload_draw_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, model_matrix: &Matrix4, is_skinned: bool, instanced_mode: f64, joint_matrices: Option<&[f32]>, instance_origin: Option<[f64; 3]>) {
+	fn upload_draw_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, model_matrix: &Matrix4, is_skinned: bool, instanced_mode: f64, joint_matrices: Option<&[f32]>, instance_origin: Option<[f64; 3]>, is_skinned_drawable: bool) {
 		self.write_uniform_matrix4(gl, program, "modelMatrix", &model_matrix.elements);
 		self.write_uniform_floats(gl, program, "instanced", 1, [instanced_mode, 0.0, 0.0, 0.0]);
 		// 인스턴스 행렬 길의 옮김. (0 아닌 값을 쓴 적이 없으면 건드리지 않아 예전과 같은 GL 부름)
@@ -8619,7 +8706,12 @@ impl ToonRenderer {
 		}
 		self.write_uniform_floats(gl, program, "skinned", 1, [if is_skinned { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
 		if let (true, Some(joint_matrices)) = (is_skinned, joint_matrices) {
-			self.renderer.upload_joint_matrices(gl, joint_matrices);
+			if is_skinned_drawable {
+				self.renderer.upload_drawable_joint_matrices(gl, joint_matrices);
+			}
+			else {
+				self.renderer.upload_joint_matrices(gl, joint_matrices);
+			}
 		}
 	}
 
@@ -9131,7 +9223,7 @@ impl ToonRenderer {
 		let program = &entry.program;
 		program.use_program(gl);
 		self.upload_frame_block(gl);
-		self.upload_draw_uniforms(gl, program, model_matrix, mesh.is_skinned && options.joint_matrices.is_some(), instanced_mode, options.joint_matrices, instance_origin);
+		self.upload_draw_uniforms(gl, program, model_matrix, mesh.is_skinned && options.joint_matrices.is_some(), instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 		if let Some(morph_weights) = morph_weights {
 			self.upload_morph_uniforms(gl, program, mesh.morph.as_ref(), morph_weights);
 		}
@@ -9182,14 +9274,7 @@ impl ToonRenderer {
 		ToonRenderer::apply_vertex_array(gl, vertex_array);
 		let applied_render_state = self.renderer.apply_draw_render_state(gl, read_fake_shadow_stencil_state(&options), options.depth_compare.unwrap_or(CompareFunction::Always), Some(options.depth_write == Some(true)));
 		if index_count > 0 {
-			unsafe {
-				if instance_count > 0 {
-					crate::core::glstatecache::draw_elements_instanced(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, (index_start * 4) as i32, instance_count);
-				}
-				else {
-					crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, (index_start * 4) as i32);
-				}
-			}
+			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
 			crate::core::frameprofiler::count_draw(index_count, instance_count);
 		}
 		Renderer3D::release_draw_render_state(gl, applied_render_state);
@@ -9331,18 +9416,11 @@ impl ToonRenderer {
 		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
 		let is_mirrored = is_mirrored_draw != self.renderer.is_frame_mirrored;
 		let mut draw_call_count = 0u32;
-		let mut draw_elements = |gl: &crate::GlContext, start: usize, count: usize| {
+		let mut draw_elements = |gl: &crate::GlContext, start: usize, count: usize, component_type: u32| {
 			if count == 0 {
 				return;
 			}
-			unsafe {
-				if is_instanced {
-					crate::core::glstatecache::draw_elements_instanced(gl, glow::TRIANGLES, count as i32, glow::UNSIGNED_INT, (start * 4) as i32, instance_count);
-				}
-				else {
-					crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, count as i32, glow::UNSIGNED_INT, (start * 4) as i32);
-				}
-			}
+			draw_triangle_range(gl, component_type, start, count, instance_count);
 			draw_call_count += 1;
 			// 프레임 프로파일러의 그리기 수. (삼각형은 인스턴스 수를 곱한다, 꺼져 있으면 깃발 하나만 본다)
 			crate::core::frameprofiler::count_draw(count, instance_count);
@@ -9362,7 +9440,7 @@ impl ToonRenderer {
 			};
 			depth_entry.program.use_program(gl);
 			self.upload_frame_block(gl);
-			self.upload_draw_uniforms(gl, &depth_entry.program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
+			self.upload_draw_uniforms(gl, &depth_entry.program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, &depth_entry.program, mesh.morph.as_ref(), morph_weights);
 			}
@@ -9383,7 +9461,7 @@ impl ToonRenderer {
 				self.forget_uniform_values(&depth_entry.program);
 			}
 			ToonRenderer::apply_vertex_array(gl, body_vertex_array);
-			draw_elements(gl, index_start, index_count);
+			draw_elements(gl, index_start, index_count, mesh.body_index_component_type);
 			ToonRenderer::apply_front_face(gl, glow::CCW);
 			self.renderer.frame_statistics.draw_call_count += draw_call_count;
 			return;
@@ -9428,7 +9506,7 @@ impl ToonRenderer {
 			let outline_program = &outline_entry.program;
 			outline_program.use_program(gl);
 			self.upload_frame_block(gl);
-			self.upload_draw_uniforms(gl, outline_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
+			self.upload_draw_uniforms(gl, outline_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, outline_program, mesh.outline_morph.as_ref(), morph_weights);
 			}
@@ -9483,7 +9561,7 @@ impl ToonRenderer {
 			ToonRenderer::apply_cull_face(gl, glow::FRONT);
 			ToonRenderer::apply_vertex_array(gl, outline_vertex_array);
 			let applied_render_state = self.apply_options_render_state(gl, &options);
-			draw_elements(gl, outline_index_start, outline_index_count);
+			draw_elements(gl, outline_index_start, outline_index_count, glow::UNSIGNED_INT);
 			Renderer3D::release_draw_render_state(gl, applied_render_state);
 			if is_outline_color_defaulted {
 				unsafe {
@@ -9593,7 +9671,7 @@ impl ToonRenderer {
 		}
 		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
 		let ramp_texture = light_set.get_light_response().get_ramp_texture();
-		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin);
+		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 		if let Some(morph_weights) = morph_weights {
 			self.upload_morph_uniforms(gl, solid_program, mesh.morph.as_ref(), morph_weights);
 		}
@@ -9698,7 +9776,7 @@ impl ToonRenderer {
 			self.bind_shadow_depth_sampler(gl, true);
 		}
 		let applied_render_state = self.apply_options_render_state(gl, &options);
-		draw_elements(gl, index_start, index_count);
+		draw_elements(gl, index_start, index_count, mesh.body_index_component_type);
 		Renderer3D::release_draw_render_state(gl, applied_render_state);
 		if is_shadow_depth_read {
 			self.bind_shadow_depth_sampler(gl, false);

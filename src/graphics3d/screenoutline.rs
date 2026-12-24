@@ -63,7 +63,7 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::renderer3d::{create_shifted_matrix, read_matrix_determinant};
+use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, read_matrix_determinant};
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
@@ -1527,15 +1527,9 @@ impl ScreenOutline {
 				crate::core::glstatecache::front_face(gl, glow::CW);
 			}
 			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-			let byte_offset = (index_start * 4) as i32;
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(4);
-			if instance_count > 0 {
-				crate::core::glstatecache::draw_elements_instanced(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, byte_offset, instance_count);
-			}
-			else {
-				crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, index_count as i32, glow::UNSIGNED_INT, byte_offset);
-			}
+			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CCW);
 			}

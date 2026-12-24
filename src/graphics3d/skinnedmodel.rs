@@ -62,6 +62,8 @@ use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COU
 use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
+use crate::graphics3d::renderer3d::ToonMesh;
+use crate::graphics3d::skinnedmodelmesh::{attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -1137,6 +1139,16 @@ pub struct SkinnedModel {
 	asset: Option<Rc<SkinnedModelAsset>>,
 	/// get_material 로 갈라진 이 인스턴스의 머티리얼. (destroy 가 지운다)
 	instance_material_list: Vec<Rc<LitMaterial>>,
+	/// 드로어블의 공통 길 모형. (drawable_list 와 같은 자리, 원본 drawable.mesh)
+	drawable_mesh_list: Vec<ToonMesh>,
+	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (자산의 것, add_morph_target 으로 갈라지면 morph_reach_list 가 따로 든다)
+	bind_bounds_list: Rc<Vec<(JointBounds, f64)>>,
+	/// 드로어블마다 모프가 옮길 수 있는 길이.
+	morph_reach_list: Vec<f64>,
+	/// 지금 자세의 모형 전체 경계 구. (모형 좌표의 가운데와 반지름)
+	model_bounds: ([f64; 3], f64),
+	/// 자세 경계를 셈할 때 다시 쓰는 칸.
+	pose_sphere_scratch: Vec<([f64; 3], f64)>,
 }
 
 //==============================================================================
@@ -1624,6 +1636,11 @@ impl SkinnedModel {
 			pending_animation_load_list: Vec::new(),
 			asset: None,
 			instance_material_list: Vec::new(),
+			drawable_mesh_list: Vec::new(),
+			bind_bounds_list: Rc::new(Vec::new()),
+			morph_reach_list: Vec::new(),
+			model_bounds: ([0.0; 3], 0.0),
+			pose_sphere_scratch: Vec::new(),
 		}
 	}
 
@@ -2624,12 +2641,18 @@ impl SkinnedModel {
 		let mut material_list = Vec::with_capacity(material_description_list.len());
 		for material_description in material_description_list.iter() {
 			let material = LitMaterial::create_from_description(gl, shader_program.clone(), material_description)?;
+			// 모형 파일의 바탕색과 빛남 그림은 sRGB 다. 값 그대로 올린 것(is_color_data 를 켜지 않은 것)은 공통 길의 셰이더가 푼다. (전용 길은 값 그대로 읽는다)
+			let is_encoded = |image_description: &Option<ImageDescription>| image_description.as_ref().is_some_and(|image_description| !image_description.is_color_data);
+			material.mark_encoded_color_textures(is_encoded(&material_description.base_color_image), is_encoded(&material_description.emissive_image));
 			material_list.push(Rc::new(material));
 		}
 		let default_description = LitMaterial::create_default_description();
 		let default_material = Rc::new(LitMaterial::create_from_description(gl, shader_program.clone(), &default_description)?);
 
-		let mut buffer_byte_count = 0;
+		// 공통 길의 셰이더가 읽지만 스킨 모형의 꼭짓점에 없는 어트리뷰트의 값. (드로어블이 모두 같이 쓰는 작은 버퍼 하나)
+		let constant_attribute_buffer = create_constant_attribute_buffer(gl)?;
+		let bind_bounds_list: Vec<(JointBounds, f64)> = mesh_description_list.iter().map(|mesh_description| (read_joint_bounds(mesh_description), read_morph_reach(&mesh_description.morph_targets, mesh_description.positions.len() / 3))).collect();
+		let mut buffer_byte_count = CONSTANT_ATTRIBUTE_BYTE_COUNT;
 		let mut template_drawable_list = Vec::with_capacity(mesh_description_list.len());
 		for mut mesh_description in mesh_description_list.into_iter() {
 			let generated_normals;
@@ -2679,6 +2702,7 @@ impl SkinnedModel {
 			vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(&float32_weights))?);
 			buffer_byte_count += std::mem::size_of_val(float32_weights.as_slice());
 			attach_drawable_attributes(gl, &vertex_buffer_list, &mesh_description, None, &read_standard_vertex_attribute_list());
+			attach_constant_attributes(gl, constant_attribute_buffer);
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -2760,6 +2784,7 @@ impl SkinnedModel {
 			animation_list: self.animation_list.clone(),
 			buffer_byte_count,
 		}));
+		skinned_model_asset.set_drawable_mesh_content(constant_attribute_buffer, bind_bounds_list);
 		self.attach_asset(skinned_model_asset);
 		Ok(())
 	}
@@ -2781,7 +2806,28 @@ impl SkinnedModel {
 			Some(0)
 		};
 		self.previous_animation_index = None;
+		self.bind_bounds_list = skinned_model_asset.get_bind_bounds_list();
+		self.morph_reach_list = self.bind_bounds_list.iter().map(|(_, morph_reach)| *morph_reach).collect();
+		self.model_bounds = ([0.0; 3], 0.0);
+		self.drawable_mesh_list = match skinned_model_asset.get_constant_attribute_buffer() {
+			Some(constant_attribute_buffer) => {
+				self.drawable_list.iter().map(|drawable| create_drawable_mesh(drawable, constant_attribute_buffer, read_uv_component_count(&drawable.mesh_description))).collect()
+			}
+			None => {
+				Vec::new()
+			}
+		};
+		self.sync_drawable_meshes();
 		self.asset = Some(skinned_model_asset);
+	}
+
+	//==============================================================================
+	/// 드로어블의 공통 길 모형을 모프 상태에 맞추기. (모프 텍스처를 올렸거나 타깃이나 가중치를 바꾼 뒤)
+	//==============================================================================
+	fn sync_drawable_meshes(&mut self) {
+		for (mesh, drawable) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()) {
+			sync_drawable_mesh(mesh, drawable);
+		}
 	}
 
 	//==============================================================================
@@ -3038,7 +3084,9 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn upload_morph_targets(&mut self, gl: &crate::GlContext, drawable_index: usize) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
-		upload_drawable_morph_targets(gl, drawable)
+		let result = upload_drawable_morph_targets(gl, drawable);
+		self.sync_drawable_meshes();
+		result
 	}
 
 	//==============================================================================
@@ -3138,6 +3186,9 @@ impl SkinnedModel {
 		Rc::make_mut(&mut drawable.morph_target_list).push(MorphTarget { name: target_name.to_string(), position_deltas, normal_deltas });
 		drawable.morph_weights.resize(drawable.morph_target_list.len(), 0.0);
 		drawable.is_morph_dirty = true;
+		if let Some(morph_reach) = self.morph_reach_list.get_mut(drawable_index) {
+			*morph_reach = read_morph_reach(&drawable.morph_target_list, drawable.vertex_count);
+		}
 		Ok(())
 	}
 
@@ -3149,12 +3200,17 @@ impl SkinnedModel {
 	/// - `weight`: 가중치. (0 = 없음, 1 = 델타 그대로, 자르지 않는다)
 	//==============================================================================
 	pub fn set_morph_weight(&mut self, target_name: &str, weight: f64) {
+		let mut is_changed = false;
 		for drawable in self.drawable_list.iter_mut() {
 			for target_index in 0..drawable.morph_target_list.len() {
 				if drawable.morph_target_list[target_index].name == target_name {
 					drawable.morph_weights[target_index] = weight as f32;
+					is_changed = true;
 				}
 			}
+		}
+		if is_changed {
+			self.sync_drawable_meshes();
 		}
 	}
 
@@ -3661,7 +3717,7 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 지금 노드 포즈로 행렬 갱신. (조인트 회전 오프셋 → 월드 행렬 → 조인트 행렬)
+	/// 지금 노드 포즈로 행렬 갱신. (조인트 회전 오프셋 → 월드 행렬 → 조인트 행렬 → 경계 구)
 	//==============================================================================
 	fn update_matrices(&mut self) {
 		// 3. 조인트 회전 오프셋. (절차 포즈 가공)
@@ -3721,6 +3777,22 @@ impl SkinnedModel {
 				};
 				joint_matrix.write_to_slice(&mut skin.joint_matrix_array, joint_index * 16);
 			}
+		}
+
+		// 6. 지금 자세의 경계 구. (드로어블마다, 모형 전체)
+		if self.drawable_mesh_list.is_empty() {
+			return;
+		}
+		self.sync_drawable_meshes();
+		for (drawable_index, (mesh, drawable)) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()).enumerate() {
+			if let (Some((joint_bounds, _)), Some(skin)) = (self.bind_bounds_list.get(drawable_index), self.skin_list.get(drawable.skin_index)) {
+				let morph_reach = self.morph_reach_list.get(drawable_index).copied().unwrap_or(0.0);
+				(mesh.bounding_center, mesh.bounding_radius) = read_pose_bounds(joint_bounds, &skin.joint_matrix_array, morph_reach, &drawable.morph_weights, &mut self.pose_sphere_scratch);
+			}
+		}
+		self.model_bounds = read_model_bounds(&self.drawable_mesh_list);
+		for mesh in self.drawable_mesh_list.iter_mut() {
+			mesh.probe_bounds = Some(self.model_bounds);
 		}
 	}
 
@@ -3836,6 +3908,60 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// 드로어블의 공통 길 모형 반환. (원본 getDrawableMesh, ToonRenderer::draw_mesh, DrawQueue3D::add_mesh, LodGroup::set_bounds_from_mesh 에 넘기는 모형, 유니티 SkinnedMeshRenderer.sharedMesh 자리)
+	/// - 꼭짓점과 번호 버퍼는 이 모델의 것을 그대로 쓴다. 관절 행렬은 그리기 꼴의 joint_matrices 로 넘긴다. (get_skin_list()[드로어블의 skin_index].joint_matrix_array)
+	///   모프 가중치는 set_morph_weight 로 정한 것이 바로 걸리고, 경계 구는 update 나 apply_pose 가 지금 자세로 바꾼다.
+	/// - 이 모델의 것이라 ToonRenderer::delete_mesh 로 지우지 않는다. 인스턴스 여럿으로 묶어 그리지(draw_mesh_instanced, add_mesh_instance_buffer) 못한다.
+	/// - 모형 전체를 그릴 때는 add_skinned_model 이나 draw_skinned_model 이 이것을 드로어블마다 부른다.
+	///
+	/// # 인자
+	/// - `drawable_index`: 드로어블 자리.
+	///
+	/// # 돌려줌
+	/// 공통 길의 모형. (ToonRenderer::create_mesh 의 결과와 같은 타입) 드로어블이 없으면 Err.
+	///
+	/// # 예제
+	/// 드로어블 하나만 자기 재질로 줄에 담기
+	/// ```rust,no_run
+	/// use vanilla::{DrawQueue3D, Matrix4, SkinnedModel, ToonDrawOptions, UnlitMaterial};
+	///
+	/// fn queue_first_drawable<'a>(queue: &mut DrawQueue3D<'a>, skinned_model: &'a SkinnedModel, material: &'a UnlitMaterial) -> Result<(), String> {
+	/// 	let drawable = &skinned_model.get_drawable_list()[0];
+	/// 	let joint_matrices = &skinned_model.get_skin_list()[drawable.skin_index].joint_matrix_array;
+	/// 	queue.add_mesh(skinned_model.get_drawable_mesh(0)?, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(material), joint_matrices: Some(joint_matrices), ..ToonDrawOptions::default() });
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_drawable_mesh(&self, drawable_index: usize) -> Result<&ToonMesh, String> {
+		self.drawable_mesh_list.get(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))
+	}
+
+	//==============================================================================
+	/// 지금 자세의 모형 전체 경계 구 반환. (원본 getBoundingSphere, 모형 좌표, update 나 apply_pose 가 바꾼다)
+	/// - 관절마다 그 관절을 따르는 꼭짓점의 구를 관절 행렬로 옮겨 두른 것이라 스킨 꼭짓점이 모두 안에 든다. 모프는 가중치 1 까지 옮길 수 있는 길이만큼 넓힌다.
+	/// - LodGroup::set_reference_point 와 set_size, ShadowMap::fit_character_light_matrix 에 넘길 때는 모형 행렬로 옮긴다.
+	///
+	/// # 돌려줌
+	/// (가운데, 반지름). (올리기 전이나 자세를 셈하기 전이면 모두 0)
+	///
+	/// # 예제
+	/// 자세가 바뀐 모형을 캐릭터 그림자 칸에 맞추기
+	/// ```rust,no_run
+	/// use vanilla::{CharacterShadowBounds, ShadowMap, SkinnedModel, Vector3};
+	///
+	/// fn fit_character(shadow_map: &mut ShadowMap, skinned_model: &mut SkinnedModel) {
+	/// 	skinned_model.update(1.0 / 60.0);
+	/// 	let (center, radius) = skinned_model.get_bounding_sphere();
+	/// 	shadow_map.fit_character_light_matrix(&[CharacterShadowBounds { center, radius }], Vector3::create(-0.4, -1.0, -0.3), 0.1);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_bounding_sphere(&self) -> ([f64; 3], f64) {
+		self.model_bounds
+	}
+
+	//==============================================================================
 	/// 드로어블 목록 반환.
 	///
 	/// # 돌려줌
@@ -3874,6 +4000,7 @@ impl SkinnedModel {
 	/// - `gl`: 드로어블을 지은 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&mut self, gl: &crate::GlContext) {
+		self.drawable_mesh_list.clear();
 		for drawable in self.drawable_list.drain(..) {
 			unsafe {
 				if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer {
@@ -5128,11 +5255,11 @@ mod tests {
 		assert_eq!(asset.get_reference_count(), 3);
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 1);
 		assert_eq!(live_count(FakeGlObject::VertexArray), 1);
-		// 삼각형에 노멀이 없어 glTF 2.0 명세대로 평평한 노멀로 풀고 번호 없이 그린다. (버퍼 넷: 위치, 노멀, 조인트, 가중치, 인덱스 버퍼 없음)
-		assert_eq!(live_count(FakeGlObject::Buffer), 4);
+		// 삼각형에 노멀이 없어 glTF 2.0 명세대로 평평한 노멀로 풀고 번호 없이 그린다. (버퍼 다섯: 위치, 노멀, 조인트, 가중치, 공통 길의 값 하나짜리, 인덱스 버퍼 없음)
+		assert_eq!(live_count(FakeGlObject::Buffer), 5);
 		assert_eq!(live_count(FakeGlObject::Texture), 17);
-		// 위치 36 + 노멀 36 + 조인트 24 + 가중치 48 + 모프 텍스처 3 x 2 x 16 + 머티리얼 텍스처 16 x 4 (번호 없이 그려 인덱스 버퍼 없음)
-		assert_eq!(asset.get_gpu_byte_count(), 36 + 36 + 24 + 48 + 3 * 2 * 16 + 16 * 4);
+		// 위치 36 + 노멀 36 + 조인트 24 + 가중치 48 + 공통 길의 값 하나짜리 (3 + 2 + 4 + 16 + 4) x 4 + 모프 텍스처 3 x 2 x 16 + 머티리얼 텍스처 16 x 4 (번호 없이 그려 인덱스 버퍼 없음)
+		assert_eq!(asset.get_gpu_byte_count(), 36 + 36 + 24 + 48 + 29 * 4 + 3 * 2 * 16 + 16 * 4);
 
 		// 인스턴스는 포즈와 재생 상태가 따로다. (첫 클립을 돌리고 한 쪽만 움직인다)
 		first_model.update(0.5);
@@ -5166,12 +5293,12 @@ mod tests {
 		assert_eq!(live_count(FakeGlObject::Texture), 17);
 		assert_eq!(asset.get_reference_count(), 2);
 		first_model.destroy(crate::GlContext::from_context(&gl));
-		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (1, 4, 17));
+		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (1, 5, 17));
 		assert_eq!(asset.get_reference_count(), 1);
 		assert!(!asset.is_destroyed());
 		let mut fourth_model = second_model.create_instance().expect("fourth model");
 		assert_eq!(asset.get_reference_count(), 2);
-		assert_eq!(live_count(FakeGlObject::Buffer), 4);
+		assert_eq!(live_count(FakeGlObject::Buffer), 5);
 		fourth_model.destroy(crate::GlContext::from_context(&gl));
 		second_model.destroy(crate::GlContext::from_context(&gl));
 		assert!(asset.is_destroyed());
