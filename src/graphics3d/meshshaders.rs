@@ -49,15 +49,21 @@ pub(crate) const REFLECTION_SHARE_KEYWORD: &str = "reflectionShare";
 pub(crate) const SHADOW_EXTINCTION_KEYWORD: &str = "shadowExtinction";
 /// 선형 색 공간에서 값 그대로 올린 sRGB 색 텍스처를 푸는 재질 키워드. (재질 낱말에 그 비트를 적었을 때만 켠다)
 pub(crate) const ENCODED_COLOR_TEXTURE_KEYWORD: &str = "encodedColorTexture";
+/// 모형 파일의 꼭짓점 색(glTF COLOR_0)을 바탕색에 곱하는 재질 키워드. (그 색을 가진 모형만 렌더러가 켠다)
+pub(crate) const VERTEX_COLOR_KEYWORD: &str = "vertexColor";
+/// 바탕색 텍스처와 꼭짓점 색의 알파를 읽지 않는 재질 키워드. (모형 파일이 불투명으로 정한 재질, Lit 만)
+pub(crate) const OPAQUE_ALPHA_KEYWORD: &str = "opaqueAlpha";
+/// 재질 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
+const EXPLICIT_MATERIAL_KEYWORD_LIST: [&str; 3] = [ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD];
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
 const LIT_EXPLICIT_KEYWORD_LIST: [&str; 11] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
-const LIT_MATERIAL_KEYWORD_LIST: [&str; 10] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD];
-const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 2] = ["baseTexture", "alphaTest"];
+const LIT_MATERIAL_KEYWORD_LIST: [&str; 12] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD];
+const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 3] = ["baseTexture", "alphaTest", VERTEX_COLOR_KEYWORD];
 const LIT_SCENE_KEYWORD_LIST: [&str; 18] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 28] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 30] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -68,6 +74,8 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 28] = [
 	("opacityTexture", "MESH_OPACITY_TEXTURE"),
 	("alphaTest", "MESH_ALPHA_TEST"),
 	(ENCODED_COLOR_TEXTURE_KEYWORD, "MESH_ENCODED_COLOR_TEXTURE"),
+	(VERTEX_COLOR_KEYWORD, "MESH_VERTEX_COLOR"),
+	(OPAQUE_ALPHA_KEYWORD, "MESH_OPAQUE_ALPHA"),
 	("shadow", "MESH_SHADOW"),
 	("softShadow", "MESH_SOFT_SHADOW"),
 	("shadowCompare", "MESH_SHADOW_COMPARE"),
@@ -259,6 +267,23 @@ Surface readSurface() {
 	return surface;
 }
 ";
+
+/// 모형 파일의 꼭짓점 색(glTF COLOR_0)을 받는 글. (재질 키워드 vertexColor, 그 색을 가진 모형만 렌더러가 켠다)
+/// - 꼭짓점 색 칸은 sRGB 로 담은 값이라 정점 셰이더가 선형으로 풀어 넘긴다. 그래서 꼭짓점 사이가 선형으로 이어진다. (명세의 꼭짓점 색은 바탕색에 곱하는 선형 값)
+/// - 넷째 칸은 알파다. 인스턴스 틴트의 알파에 곱해 불투명도에 든다. opaqueAlpha 를 같이 켜면 곱하지 않는다.
+const VERTEX_COLOR_HEAD_ANCHOR: &str = "in vec3 vertexColor;\n";
+const VERTEX_COLOR_HEAD_GLSL: &str = "in vec4 vertexColor;\n";
+const VERTEX_COLOR_READ_ANCHOR: &str = "	vertex.color = vertexColor;\n";
+const VERTEX_COLOR_READ_GLSL: &str = "	vertex.color = vertexColor.rgb;\n";
+const VERTEX_COLOR_ALPHA_ANCHOR: &str = "	vertex.tint = readInstanceTint();\n";
+const VERTEX_COLOR_ALPHA_GLSL: &str = "	vertex.tint = readInstanceTint();\n	vertex.tint.a *= vertexColor.a;\n";
+const VERTEX_COLOR_OUTPUT_ANCHOR: &str = "	surfaceColor = vertex.color;\n";
+const VERTEX_COLOR_OUTPUT_GLSL: &str = "	surfaceColor = toLinear(vertex.color);\n";
+const VERTEX_COLOR_SURFACE_ANCHOR: &str = "surface.baseColor = toLinear(surfaceColor) * ";
+const VERTEX_COLOR_SURFACE_GLSL: &str = "surface.baseColor = surfaceColor * ";
+
+/// 바탕색 텍스처의 알파를 읽지 않는 글. (재질 키워드 opaqueAlpha, 모형 파일이 불투명으로 정한 재질)
+const OPAQUE_ALPHA_ANCHOR: &str = "	surface.alpha *= baseColorTexel.a;\n";
 
 /// Lit 의 유니폼. (해, 바탕빛, 빛 꼴, 모서리 어둠과 해 그림자 샘플러)
 const LIT_UNIFORM_CHUNK: &str = concat!("uniform vec3 sunDirection;
@@ -483,8 +508,20 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let material = request.material;
 	let vertex_chunk = pick(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
 	let instance_chunk = request.instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
-	let vertex_struct_chunk = if request.is_morphed { format!("{}{}", TOON_MORPH_GLSL, MORPH_VERTEX_STRUCT_CHUNK) } else { String::from(VERTEX_STRUCT_CHUNK) };
-	let vertex_head = format!("{}{}{}{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, vertex_struct_chunk, vertex_chunk);
+	// 값 그대로 올린 색 텍스처의 풀기, 꼭짓점 색, 알파 읽지 않기는 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
+	let is_material_keyword_enabled = |name: &str| request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask != u32::MAX && material_keyword_mask & shader.read_material_keyword_bit(name) != 0);
+	let is_encoded_color_texture = is_material_keyword_enabled(ENCODED_COLOR_TEXTURE_KEYWORD);
+	let is_vertex_color = is_material_keyword_enabled(VERTEX_COLOR_KEYWORD);
+	let is_opaque_alpha = is_material_keyword_enabled(OPAQUE_ALPHA_KEYWORD);
+	let vertex_head_chunk = if is_vertex_color { replace_shader_anchor(VERTEX_HEAD_CHUNK, VERTEX_COLOR_HEAD_ANCHOR, VERTEX_COLOR_HEAD_GLSL) } else { String::from(VERTEX_HEAD_CHUNK) };
+	let mut vertex_struct_chunk = String::from(if request.is_morphed { MORPH_VERTEX_STRUCT_CHUNK } else { VERTEX_STRUCT_CHUNK });
+	if is_vertex_color {
+		vertex_struct_chunk = replace_shader_anchor(&vertex_struct_chunk, VERTEX_COLOR_READ_ANCHOR, VERTEX_COLOR_READ_GLSL);
+		if !is_opaque_alpha {
+			vertex_struct_chunk = replace_shader_anchor(&vertex_struct_chunk, VERTEX_COLOR_ALPHA_ANCHOR, VERTEX_COLOR_ALPHA_GLSL);
+		}
+	}
+	let vertex_head = format!("{}{}{}{}{}{}{}", vertex_head_chunk, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, if request.is_morphed { TOON_MORPH_GLSL } else { "" }, vertex_struct_chunk, vertex_chunk);
 	let mut attribute_locations: Vec<(String, u32)> = ATTRIBUTE_LOCATIONS_3D.iter().map(|(name, location)| (String::from(*name), *location)).collect();
 	if let Some(instance_layout) = request.instance_layout {
 		for attribute in instance_layout.get_attributes() {
@@ -513,9 +550,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let is_harmonics = is_lit && !is_lightmap && request.indirect_mode == IndirectMode::SphericalHarmonics;
 	let probe_features = ProbeFeatures { is_light_probe: is_lit && !is_lightmap && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD), is_lightmap, is_lightmap_directional: is_scene_keyword_enabled(LIGHTMAP_DIRECTION_KEYWORD), is_lightmap_bicubic: is_scene_keyword_enabled(LIGHTMAP_BICUBIC_KEYWORD) };
 	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe || probe_features.is_lightmap);
-	// 값 그대로 올린 색 텍스처의 풀기도 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
-	let is_encoded_color_texture = is_lit && request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask != u32::MAX && material_keyword_mask & shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD) != 0);
-	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name)) && (name != ENCODED_COLOR_TEXTURE_KEYWORD || is_encoded_color_texture);
+	let is_keyword_defined = |name: &str| !disabled_keyword_list.contains(&name) && (!LIT_EXPLICIT_KEYWORD_LIST.contains(&name) || is_scene_keyword_enabled(name)) && (!EXPLICIT_MATERIAL_KEYWORD_LIST.contains(&name) || is_material_keyword_enabled(name));
 	let define_list: Vec<&str> = shader.get_material_keyword_list().iter().chain(shader.get_scene_keyword_list().iter()).filter(|name| is_keyword_defined(name.as_str())).filter_map(|name| KEYWORD_DEFINE_TABLE.iter().find(|(keyword, _)| keyword == name).map(|(_, define_name)| *define_name)).collect();
 	let write_defines = |define_list: &[&str]| -> String { define_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect() };
 	if pass == ShaderPass::ShadowCaster {
@@ -537,24 +572,30 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	for chunk in [FRAME_BLOCK_CHUNK, FRAGMENT_INPUT_CHUNK, MATERIAL_BLOCK_CHUNK, MATERIAL_TEXTURE_CHUNK, COLOR_SPACE_CHUNK, VIEW_DIRECTION_CHUNK, surface_light_glsl!()] {
 		fragment_shader.push_str(chunk);
 	}
+	let mut surface_read_chunk = String::from(SURFACE_CHUNK);
+	for (is_enabled, anchor, replacement) in [(is_encoded_color_texture, ENCODED_COLOR_TEXEL_ANCHOR, ENCODED_COLOR_TEXEL_GLSL), (is_vertex_color, VERTEX_COLOR_SURFACE_ANCHOR, VERTEX_COLOR_SURFACE_GLSL), (is_opaque_alpha, OPAQUE_ALPHA_ANCHOR, "")] {
+		if is_enabled {
+			surface_read_chunk = replace_shader_anchor(&surface_read_chunk, anchor, replacement);
+		}
+	}
 	if is_lit {
 		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let plain_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
 		let lighting_chunk = if is_occlusion_color { insert_lit_occlusion_color(&plain_lighting_chunk) } else { plain_lighting_chunk };
 		let lit_uniform_chunk = if is_shadow_extinction { replace_shader_anchor(LIT_UNIFORM_CHUNK, "uniform sampler2DShadow shadowTexture;\n", "uniform highp sampler2D shadowTexture;\n") } else { String::from(LIT_UNIFORM_CHUNK) };
-		let lit_surface_chunk = if is_encoded_color_texture { replace_shader_anchor(SURFACE_CHUNK, ENCODED_COLOR_TEXEL_ANCHOR, ENCODED_COLOR_TEXEL_GLSL) } else { String::from(SURFACE_CHUNK) };
 		let lit_model_chunk = if is_reflection_share { replace_shader_anchor(lit_model_glsl!(), LIT_REFLECTED_LIGHT_ANCHOR, LIT_REFLECTED_LIGHT_GLSL) } else { String::from(lit_model_glsl!()) };
 		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_harmonics && !is_reflection && probe_features.is_none()) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
-		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &lit_surface_chunk, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, &tail_chunk] {
+		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, FRAGMENT_MAIN_HEAD_CHUNK, LIT_MAIN_CHUNK, &tail_chunk] {
 			fragment_shader.push_str(chunk);
 		}
 	}
 	else {
-		for chunk in [uniform_chunk, SURFACE_CHUNK, &surface_chunk, FRAGMENT_MAIN_HEAD_CHUNK, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+		for chunk in [uniform_chunk, &surface_read_chunk, &surface_chunk, FRAGMENT_MAIN_HEAD_CHUNK, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
 	}
-	let vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(SOLID_VERTEX_BODY, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL) } else { String::from(SOLID_VERTEX_BODY) };
+	let solid_vertex_body = if is_vertex_color { format!("{}{}", COLOR_SPACE_CHUNK, replace_shader_anchor(SOLID_VERTEX_BODY, VERTEX_COLOR_OUTPUT_ANCHOR, VERTEX_COLOR_OUTPUT_GLSL)) } else { String::from(SOLID_VERTEX_BODY) };
+	let vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(&solid_vertex_body, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL) } else { solid_vertex_body };
 	Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, vertex_body), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
 }
 

@@ -55,7 +55,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowCache, ShadowCasterRecord, ShadowMap, ShadowRenderTarget, ShadowUpdateMode};
-use crate::graphics3d::renderer3d::{apply_engine_frame_time, read_matrix_determinant, read_relative_view, Renderer3D};
+use crate::graphics3d::renderer3d::{apply_engine_frame_time, is_mirrored_mesh, read_relative_view, Renderer3D};
 use crate::graphics3d::meshshaders::REFLECTION_SHARE_KEYWORD;
 use crate::graphics3d::screenreflection::{read_draw_reflector, ScreenReflector};
 use crate::graphics3d::shader::{Shader, ShaderPass};
@@ -991,7 +991,7 @@ impl<'a> DrawQueue3D<'a> {
 			// 셰이더를 든 재질(LitMaterial, UnlitMaterial)은 렌더러가 담은 것에서 요청을 짓는다. (툰 몸 갈래와 상관없다)
 			if let Some(mesh_material) = options.mesh_material {
 				let casts_shadow = !item.is_transparent && !options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
-				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, casts_shadow, is_reflection_share(item)));
+				mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, has_morph_targets, item.mesh.has_vertex_color, casts_shadow, is_reflection_share(item)));
 				continue;
 			}
 			// 디졸브를 넣은 것과 뺀 것. (dissolve_mode 를 준 것이나 짝을 지으라고 한 때만 둘, 아니면 뺀 것 하나)
@@ -1928,7 +1928,7 @@ impl<'a> DrawQueue3D<'a> {
 					screen_outline.draw_mesh_instanced(gl, item.mesh, instance_list, line_id, line_options);
 					continue;
 				}
-				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(&item.model_matrix) < 0.0);
+				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(item.mesh, &item.model_matrix));
 				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
 				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
@@ -2067,7 +2067,7 @@ impl<'a> DrawQueue3D<'a> {
 						is_mirrored as u8
 					}
 					None => {
-						(read_matrix_determinant(&item.model_matrix) < 0.0) as u8
+						is_mirrored_mesh(item.mesh, &item.model_matrix) as u8
 					}
 				});
 			}

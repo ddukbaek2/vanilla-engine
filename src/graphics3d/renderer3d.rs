@@ -354,6 +354,14 @@ pub fn read_matrix_determinant(matrix: &Matrix4) -> f64 {
 }
 
 //==============================================================================
+/// 모형을 감기를 뒤집어 그릴지. (모형 행렬이나 스킨 모형의 지금 자세 가운데 하나만 거울이면 true, 그리기 꼴이 is_mirrored 를 주지 않았을 때, 원본 isMirroredMesh)
+/// - glTF 2.0: 노드의 전역 변환의 행렬식이 음수면 감기가 뒤집힌다. 스킨 모형은 노드의 변환이 관절 행렬에 들어 있어 모형이 따로 알린다. (is_pose_mirrored)
+//==============================================================================
+pub(crate) fn is_mirrored_mesh(mesh: &ToonMesh, model_matrix: &Matrix4) -> bool {
+	(read_matrix_determinant(model_matrix) < 0.0) != mesh.is_pose_mirrored
+}
+
+//==============================================================================
 /// 보기와 투영 행렬에서 카메라 읽기. (원근이면 눈의 자리, 직교면 보는 방향, 행렬이 거울에 비친 것인지)
 /// - 원근: 클립 x, y, w 가 모두 0 이 되는 점이 눈이다. (행 0, 1, 3 의 연립 방정식)
 /// - 직교: 행 3 의 xyz 가 0 이라 눈이 무한히 멀다. 보는 방향은 행 0, 1 의 외적을 깊이가 느는 쪽으로 둔다.
@@ -2287,6 +2295,8 @@ impl Renderer3D {
 			body_index_component_type: glow::UNSIGNED_INT,
 			probe_bounds: None,
 			is_skinned_drawable: false,
+			has_vertex_color: false,
+			is_pose_mirrored: false,
 		};
 		Renderer3D::attach_body_attributes(gl, &mesh);
 		Renderer3D::attach_instance_attributes(gl, instance_buffer);
@@ -2852,6 +2862,10 @@ pub struct ToonMesh {
 	pub(crate) probe_bounds: Option<([f64; 3], f64)>,
 	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다, 원본의 vertexBuffer 가 null)
 	pub(crate) is_skinned_drawable: bool,
+	/// 모형 파일의 꼭짓점 색을 가졌는지. (Lit 과 Unlit 이 재질 키워드 vertexColor 로 받는다)
+	pub(crate) has_vertex_color: bool,
+	/// 스킨 모형의 지금 자세의 관절 행렬이 거울인지. (is_mirrored_mesh)
+	pub(crate) is_pose_mirrored: bool,
 }
 
 //==============================================================================

@@ -1,11 +1,14 @@
 //==============================================================================
 //! 스킨 모형의 드로어블을 공통 그리기 길(Renderer3D, DrawQueue3D)의 모형으로 보이기. (vanilla.js graphics3d/skinnedmodelmesh.js)
 //! - 드로어블마다 Renderer3D::create_mesh 의 결과와 같은 타입의 모형 하나를 짓는다. 꼭짓점과 번호 버퍼는 자산이 올린 것을 그대로 쓰고 다시 올리지 않는다.
-//!   스킨 모형의 꼭짓점에 없는 칸(색, 재질, 무늬, 인스턴스 행렬과 틴트)은 값 하나짜리 버퍼를 인스턴스 어트리뷰트로 붙여 채운다.
+//!   스킨 모형의 꼭짓점에 없는 칸(재질, 무늬, 인스턴스 행렬과 틴트, 파일에 없으면 색)은 값 하나짜리 버퍼를 인스턴스 어트리뷰트로 붙여 채운다.
+//! - 파일의 꼭짓점 색(glTF COLOR_0)은 바탕색에 곱하는 선형 값이다. 엔진의 꼭짓점 색 칸은 sRGB 라 엔진의 색 공간 곡선으로 바꿔 꼭짓점마다 4 바이트로 올린다. (encode_vertex_colors)
+//!   툰, Lit, Unlit 이 모두 바탕색에 곱하고, 알파는 Lit 과 Unlit 만 읽는다. (재질 키워드 vertexColor)
 //! - 경계 구는 지금 자세의 것이다. 관절마다 그 관절을 따르는 꼭짓점의 바인드 자세 구를 한 번 셈해 두고(read_joint_bounds), 자세가 바뀔 때마다 관절 행렬로 옮긴 구들을 두른다(write_pose_bounds).
 //!   스킨 꼭짓점은 관절마다 옮긴 자리의 가중 평균이라 옮긴 구들을 두른 구 안에 늘 든다.
 //! - 그리기 꼴은 모형 전체의 꼴이나 드로어블마다의 꼴에 재질과 관절 행렬을 채운 것이다. (read_skinned_draw_options)
 //==============================================================================
+use crate::core::colorspace::ColorSpace;
 use crate::core::graphic::GlBuffer;
 use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
 use crate::graphics3d::skinnedmodel::{Drawable, MeshDescription, MorphTarget, SkinnedModel};
@@ -124,6 +127,47 @@ pub(crate) fn attach_constant_attributes(gl: &crate::GlContext, buffer: GlBuffer
 }
 
 //==============================================================================
+/// 선형 꼭짓점 색을 엔진의 꼭짓점 색 칸 값으로 바꾸기. (꼭짓점마다 선형 [r, g, b, a], rgb 는 sRGB, a 는 그대로, 0 ~ 255 로 반올림, 툰 GLB 읽기가 바탕색을 꼭짓점 색으로 담는 곡선과 같다, 원본 encodeVertexColors)
+/// - 감마 색 공간이면 pow 1 / 2.2, 선형 색 공간이면 sRGB 표준 곡선이다. (셰이더가 푸는 곡선의 역)
+//==============================================================================
+pub(crate) fn encode_vertex_colors(vertex_colors: &[f64], color_space: ColorSpace) -> Vec<u8> {
+	vertex_colors.iter().enumerate().map(|(index, value)| {
+		let mut value = value.clamp(0.0, 1.0);
+		if index % 4 != 3 {
+			value = match color_space {
+				ColorSpace::Linear => {
+					if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+				}
+				_ => {
+					value.powf(1.0 / 2.2)
+				}
+			};
+		}
+		(value * 255.0 + 0.5).floor() as u8
+	}).collect()
+}
+
+//==============================================================================
+/// 꼭짓점 색 버퍼를 지금 묶인 버텍스 어레이에 붙이기. (값 하나짜리 버퍼의 흰색 대신, 꼭짓점마다 하나씩 읽는다, buffer 는 encode_vertex_colors 의 바이트를 올린 것)
+//==============================================================================
+pub(crate) fn attach_vertex_colors(gl: &crate::GlContext, buffer: GlBuffer) {
+	let (location, _) = CONSTANT_ATTRIBUTE_LIST[0];
+	unsafe {
+		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
+		gl.enable_vertex_attrib_array(location);
+		gl.vertex_attrib_pointer_f32(location, 4, glow::UNSIGNED_BYTE, true, 0, 0);
+		gl.vertex_attrib_divisor(location, 0);
+	}
+}
+
+//==============================================================================
+/// 메시 서술의 꼭짓점 색. (꼭짓점마다 다 있을 때만, 없거나 모자라면 None)
+//==============================================================================
+pub(crate) fn read_vertex_colors(mesh_description: &MeshDescription) -> Option<&[f64]> {
+	mesh_description.vertex_colors.as_deref().filter(|vertex_colors| !vertex_colors.is_empty() && vertex_colors.len() == mesh_description.positions.len() / 3 * 4)
+}
+
+//==============================================================================
 /// 관절마다의 바인드 자세 경계 구 셈하기. (그 관절의 가중치가 0 보다 큰 꼭짓점을 두른 구, 가운데는 상자의 가운데, 올릴 때 한 번)
 /// - 가중치의 합이 1 이 아닌 꼭짓점은 그만큼 원점 쪽이나 바깥으로 벗어난다. 가장 크게 벗어난 몫을 weight_error 로 돌려주어 자세 경계가 그만큼 넓힌다.
 /// - 자리와 가중치는 GPU 에 올리는 f32 로 맞춘 값이다. (원본 Float32Array)
@@ -223,6 +267,8 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffe
 		body_index_component_type: if drawable.is_indexed { drawable.index_component_type } else { 0 },
 		probe_bounds: None,
 		is_skinned_drawable: true,
+		has_vertex_color: read_vertex_colors(&drawable.mesh_description).is_some(),
+		is_pose_mirrored: false,
 	}
 }
 
@@ -282,6 +328,17 @@ pub(crate) fn read_pose_bounds(joint_bounds: &JointBounds, joint_matrix_array: &
 		bounding_radius += joint_bounds.weight_error * (read_distance(&center, &[0.0; 3]) + bounding_radius);
 	}
 	(center, bounding_radius)
+}
+
+//==============================================================================
+/// 지금 자세의 첫 관절 행렬이 거울(행렬식이 음수)인지. (음수 크기의 노드로 뒤집은 부품은 감기를 뒤집어 그려야 앞면이 보이고 노멀이 바깥을 본다, is_mirrored_mesh, 원본은 writePoseBounds 가 같이 적는다)
+//==============================================================================
+pub(crate) fn is_pose_mirrored(joint_bounds: &JointBounds, joint_matrix_array: &[f32]) -> bool {
+	let Some(elements) = joint_bounds.sphere_list.iter().find_map(|(joint_index, _, _)| joint_matrix_array.get(joint_index * 16..joint_index * 16 + 16)) else {
+		return false;
+	};
+	let element = |index: usize| elements[index] as f64;
+	element(0) * (element(5) * element(10) - element(6) * element(9)) - element(4) * (element(1) * element(10) - element(2) * element(9)) + element(8) * (element(1) * element(6) - element(2) * element(5)) < 0.0
 }
 
 //==============================================================================
@@ -394,6 +451,16 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 꼭짓점 색의 바이트. (rgb 는 엔진 색 공간의 곡선, 알파는 그대로, 범위 밖은 자른다, 원본과 같은 값)
+	//==============================================================================
+	#[test]
+	fn vertex_colors_follow_color_space() {
+		let vertex_colors = [0.0, 0.5, 1.0, 0.5, -1.0, 2.0, 0.002, 0.25];
+		assert_eq!(encode_vertex_colors(&vertex_colors, ColorSpace::Gamma), [0, 186, 255, 128, 0, 255, 15, 64]);
+		assert_eq!(encode_vertex_colors(&vertex_colors, ColorSpace::Linear), [0, 188, 255, 128, 0, 255, 7, 64]);
+	}
+
+	//==============================================================================
 	/// 기울고 배율이 다른 관절, 가중치 합이 1 이 아닌 꼭짓점, 모프 타깃에서도 안에 든다. (원본과 같은 값)
 	//==============================================================================
 	#[test]
@@ -405,6 +472,7 @@ mod tests {
 			normals: None,
 			texture_coordinates: None,
 			second_texture_coordinates: None,
+			vertex_colors: None,
 			joints: vec![0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0],
 			weights: vec![1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.75, 0.5, 0.0, 0.0, 0.25, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
 			indices: None,

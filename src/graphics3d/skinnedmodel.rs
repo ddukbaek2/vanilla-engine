@@ -63,7 +63,7 @@ use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSc
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 use crate::graphics3d::renderer3d::ToonMesh;
-use crate::graphics3d::skinnedmodelmesh::{attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
+use crate::graphics3d::skinnedmodelmesh::{attach_vertex_colors, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -661,6 +661,8 @@ pub struct MeshDescription {
 	pub texture_coordinates: Option<Vec<f64>>,
 	/// 정점 2 번 UV. (glTF TEXCOORD_1, FBX 두 번째 UV 레이어, 라이트맵 UV, 2개씩, 없으면 None, UV 가 꼭짓점 수만큼 함께 있을 때만 vertexUv 의 zw 로 올린다)
 	pub second_texture_coordinates: Option<Vec<f64>>,
+	/// 정점 색. (glTF COLOR_0, 선형 [r, g, b, a] 4개씩 0 ~ 1, 바탕색에 곱한다, 공통 길만 읽는다, 없으면 None)
+	pub vertex_colors: Option<Vec<f64>>,
 	/// 정점마다 조인트 4개. (스킨 joint_node_indices 안의 자리)
 	pub joints: Vec<u16>,
 	/// 정점마다 조인트 가중치 4개. (0 ~ 1)
@@ -867,7 +869,7 @@ fn read_standard_attribute_location(attribute_name: &str) -> Option<u32> {
 
 //==============================================================================
 /// 드로어블 꼭짓점 버퍼를 지금 묶인 버텍스 어레이의 어트리뷰트로 붙이기. (번호 버퍼도 붙인다, 원본 attachDrawableAttributes)
-/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치다. (upload_meshes_and_materials 가 지은 차례)
+/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 꼭짓점 색이 있으면 색이다. (upload_meshes_and_materials 가 지은 차례, 색은 공통 길만 읽어 attach_vertex_colors 가 붙인다)
 /// - UV 는 2 번 UV 가 있으면 (UV, 2 번 UV) 넷을 섞은 버퍼다. vertexUv 는 넷 모두, 옛 이름 vertexTextureCoordinate 는 앞의 둘을 읽는다.
 /// - 관절은 u16 버퍼다. 실수 어트리뷰트(vec4)면 정규화 없이 실수로, 정수 어트리뷰트(uvec4)면 정수로 읽는다.
 //==============================================================================
@@ -1149,6 +1151,8 @@ pub struct SkinnedModel {
 	model_bounds: ([f64; 3], f64),
 	/// 자세 경계를 셈할 때 다시 쓰는 칸.
 	pose_sphere_scratch: Vec<([f64; 3], f64)>,
+	/// 재질을 주지 않은 메시의 기본 재질이 양면인지. (glTF 를 읽으면 명세의 처음 값대로 거짓)
+	is_default_material_double_sided: bool,
 }
 
 //==============================================================================
@@ -1641,6 +1645,7 @@ impl SkinnedModel {
 			morph_reach_list: Vec::new(),
 			model_bounds: ([0.0; 3], 0.0),
 			pose_sphere_scratch: Vec::new(),
+			is_default_material_double_sided: true,
 		}
 	}
 
@@ -2010,6 +2015,8 @@ impl SkinnedModel {
 		}
 		self.skin_list = skin_list;
 
+		self.is_default_material_double_sided = false; // 재질을 주지 않은 프리미티브의 기본 재질도 명세의 처음 값이다. (한 면)
+
 		// 중립 머티리얼 서술 구성. (glTF metallic-roughness → 그대로 매핑)
 		let mut material_description_list = Vec::new();
 		if let Some(material_value_list) = json["materials"].as_array() {
@@ -2020,6 +2027,7 @@ impl SkinnedModel {
 					if let Some(base_color_factor) = read_float_array(&pbr_metallic_roughness["baseColorFactor"]) {
 						if base_color_factor.len() >= 3 {
 							description.base_color_factor = [base_color_factor[0], base_color_factor[1], base_color_factor[2]];
+							description.opacity = base_color_factor.get(3).copied().unwrap_or(1.0);
 						}
 					}
 					description.metallic_factor = pbr_metallic_roughness["metallicFactor"].as_f64().map(|value| value).unwrap_or(1.0);
@@ -2027,6 +2035,10 @@ impl SkinnedModel {
 					description.base_color_image = create_gltf_image_description(json, binary_buffer, &pbr_metallic_roughness["baseColorTexture"]);
 					description.metallic_roughness_image = create_gltf_image_description(json, binary_buffer, &pbr_metallic_roughness["metallicRoughnessTexture"]);
 				}
+				// 면과 알파. (처음 값은 명세대로 한 면, OPAQUE, 문턱 0.5, 공통 길만 따른다)
+				description.is_double_sided = material_value["doubleSided"].as_bool() == Some(true);
+				description.alpha_mode = Some(String::from(material_value["alphaMode"].as_str().unwrap_or("OPAQUE")));
+				description.alpha_cutoff = material_value["alphaCutoff"].as_f64().unwrap_or(0.5);
 				description.normal_image = create_gltf_image_description(json, binary_buffer, &material_value["normalTexture"]);
 				description.occlusion_image = create_gltf_image_description(json, binary_buffer, &material_value["occlusionTexture"]);
 				description.emissive_image = create_gltf_image_description(json, binary_buffer, &material_value["emissiveTexture"]);
@@ -2112,6 +2124,7 @@ impl SkinnedModel {
 						apply_texture_transform(second_texture_coordinates, transformed_texture_info, 1.0);
 					}
 				}
+				let vertex_colors = read_vertex_color_array(json, binary_buffer, read_index(&attributes["COLOR_0"]))?;
 				let joints;
 				let mut weights;
 				if is_static_mesh {
@@ -2200,6 +2213,7 @@ impl SkinnedModel {
 					normals,
 					texture_coordinates,
 					second_texture_coordinates,
+					vertex_colors,
 					joints,
 					weights,
 					indices,
@@ -2364,11 +2378,15 @@ impl SkinnedModel {
 			})
 		};
 
+		self.is_default_material_double_sided = true;
+
 		// 중립 머티리얼 서술 구성. (FBX phong → 비금속 + 스펙큘러/글로스 근사 경로)
+		// - 불투명도가 1 보다 작은 재질은 공통 길에서 비치는 것이다. 면은 양면 그대로다. (FBX 의 면 버리기 Culling 은 재질이 아니라 모형 노드의 칸이라 읽지 않는다)
 		let mut material_description_list = Vec::with_capacity(scene_data.material_by_id.len());
 		for fbx_material in scene_data.material_by_id.values().iter() {
 			let mut description = LitMaterial::create_default_description();
 			description.base_color_factor = [fbx_material.diffuse_color[0], fbx_material.diffuse_color[1], fbx_material.diffuse_color[2]];
+			description.opacity = fbx_material.opacity;
 			description.base_color_image = create_fbx_image_description(fbx_material.diffuse_texture_id);
 			description.normal_image = create_fbx_image_description(fbx_material.normal_texture_id);
 			description.specular_image = create_fbx_image_description(fbx_material.specular_texture_id);
@@ -2480,6 +2498,7 @@ impl SkinnedModel {
 					normals: Some(corner_arrays.normals),
 					texture_coordinates: Some(corner_arrays.texture_coordinates),
 					second_texture_coordinates: corner_arrays.second_texture_coordinates,
+					vertex_colors: None,
 					joints: corner_arrays.joints,
 					weights: corner_arrays.weights,
 					indices: None,
@@ -2646,7 +2665,7 @@ impl SkinnedModel {
 			material.mark_encoded_color_textures(is_encoded(&material_description.base_color_image), is_encoded(&material_description.emissive_image));
 			material_list.push(Rc::new(material));
 		}
-		let default_description = LitMaterial::create_default_description();
+		let default_description = MaterialDescription { is_double_sided: self.is_default_material_double_sided, ..LitMaterial::create_default_description() };
 		let default_material = Rc::new(LitMaterial::create_from_description(gl, shader_program.clone(), &default_description)?);
 
 		// 공통 길의 셰이더가 읽지만 스킨 모형의 꼭짓점에 없는 어트리뷰트의 값. (드로어블이 모두 같이 쓰는 작은 버퍼 하나)
@@ -2665,7 +2684,7 @@ impl SkinnedModel {
 					&generated_normals
 				}
 			};
-			// 꼭짓점 버퍼. (셰이더와 상관없이 위치, 노멀, UV 가 있으면 UV, 관절, 가중치 차례로 늘 짓는다)
+			// 꼭짓점 버퍼. (셰이더와 상관없이 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 파일의 꼭짓점 색이 있으면 색 차례로 늘 짓는다)
 			// - 버텍스 어레이는 엔진 표준 꼭짓점 꼴(ATTRIBUTE_LOCATIONS_3D, UV 는 12 의 xy, 2 번 UV 는 12 의 zw, 관절 5, 가중치 6)로 붙인다.
 			//   그래서 표준 꼴을 읽는 프로그램이면 어느 셰이더로도 같은 버텍스 어레이로 그린다. 다른 꼴의 프로그램은 read_drawable_vertex_array 가 따로 짓는다.
 			// - 셈은 f64 로 들고 GPU 에는 f32 로 올린다. (원본 Float32Array) 관절은 u16 그대로 올린다. (원본 Uint16Array)
@@ -2701,8 +2720,22 @@ impl SkinnedModel {
 			let float32_weights = to_float32_list(&mesh_description.weights);
 			vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(&float32_weights))?);
 			buffer_byte_count += std::mem::size_of_val(float32_weights.as_slice());
+			let color_buffer = match read_vertex_colors(&mesh_description) {
+				Some(vertex_colors) => {
+					let color_data = encode_vertex_colors(vertex_colors, crate::core::colorspace::read_engine_color_space());
+					buffer_byte_count += color_data.len();
+					Some(upload_vertex_buffer(gl, &color_data)?)
+				}
+				None => {
+					None
+				}
+			};
+			vertex_buffer_list.extend(color_buffer);
 			attach_drawable_attributes(gl, &vertex_buffer_list, &mesh_description, None, &read_standard_vertex_attribute_list());
 			attach_constant_attributes(gl, constant_attribute_buffer);
+			if let Some(color_buffer) = color_buffer {
+				attach_vertex_colors(gl, color_buffer);
+			}
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -3788,6 +3821,7 @@ impl SkinnedModel {
 			if let (Some((joint_bounds, _)), Some(skin)) = (self.bind_bounds_list.get(drawable_index), self.skin_list.get(drawable.skin_index)) {
 				let morph_reach = self.morph_reach_list.get(drawable_index).copied().unwrap_or(0.0);
 				(mesh.bounding_center, mesh.bounding_radius) = read_pose_bounds(joint_bounds, &skin.joint_matrix_array, morph_reach, &drawable.morph_weights, &mut self.pose_sphere_scratch);
+				mesh.is_pose_mirrored = is_pose_mirrored(joint_bounds, &skin.joint_matrix_array);
 			}
 		}
 		self.model_bounds = read_model_bounds(&self.drawable_mesh_list);
@@ -4440,6 +4474,44 @@ pub fn read_float_accessor_array(json: &Value, binary_buffer: &[u8], accessor_in
 }
 
 //==============================================================================
+/// 꼭짓점 색 COLOR_0 의 선형 RGBA. (꼭짓점마다 넷, VEC3 이면 A 가 1, 정수 색은 늘 정규화로 읽고, 모든 칸을 0 ~ 1 로 자른다, 접근자가 없으면 None, 원본 readVertexColorArray)
+/// - glTF 2.0 의 뜻이다. (<https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#meshes-overview> "All components of each COLOR_0 accessor element MUST be clamped to \[0.0, 1.0\] range.")
+//==============================================================================
+fn read_vertex_color_array(json: &Value, binary_buffer: &[u8], accessor_index: Option<usize>) -> Result<Option<Vec<f64>>, String> {
+	let Some(accessor_index) = accessor_index else {
+		return Ok(None);
+	};
+	let source_array = read_accessor_array(json, binary_buffer, accessor_index)?;
+	let divisor = match source_array.get_component_type() {
+		COMPONENT_TYPE_BYTE => {
+			127.0
+		}
+		COMPONENT_TYPE_UNSIGNED_BYTE => {
+			255.0
+		}
+		COMPONENT_TYPE_SHORT => {
+			32767.0
+		}
+		COMPONENT_TYPE_UNSIGNED_SHORT => {
+			65535.0
+		}
+		_ => {
+			1.0
+		}
+	};
+	let source_values = source_array.to_float_list();
+	let vertex_count = json["accessors"][accessor_index]["count"].as_u64().unwrap_or(0) as usize;
+	let component_count = if vertex_count > 0 { source_values.len() / vertex_count } else { 0 };
+	let mut vertex_colors = vec![1.0; vertex_count * 4];
+	for (vertex_index, vertex_color) in vertex_colors.chunks_exact_mut(4).enumerate() {
+		for component_index in 0..component_count.min(4) {
+			vertex_color[component_index] = ((source_values[vertex_index * component_count + component_index] / divisor).clamp(0.0, 1.0) as f32) as f64;
+		}
+	}
+	Ok(Some(vertex_colors))
+}
+
+//==============================================================================
 /// 텍스처 정보의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없거나 다른 좌표 묶음의 것이면 그대로 둔다)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
 ///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
@@ -4493,7 +4565,7 @@ fn unweld_attribute_array<T: Copy + Default>(values: &[T], corner_indices: &[usi
 
 //==============================================================================
 /// 노멀이 없는 glTF 프리미티브를 평평한 노멀로 풀기. (glTF 2.0 명세: 노멀이 없으면 삼각형마다 노멀 하나인 평평한 노멀이고, 탄젠트는 무시한다, 원본 createFlatNormalArrays)
-/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 2 번 텍스처 좌표, 조인트, 가중치, 모프 타깃의 델타)
+/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 2 번 텍스처 좌표, 색, 조인트, 가중치, 모프 타깃의 델타)
 /// - 삼각형마다 (p1 - p0) x (p2 - p0) 을 길이 1 로 줄여 세 꼭짓점에 준다. (넓이가 0 인 삼각형은 0, 셈은 64 비트 실수로 하고 원본 Float32Array 와 같게 32 비트 실수로 반올림해 담는다)
 /// - 툰 GLB 읽기(glbmeshreader.rs 의 create_flat_normals)와 같은 차례, 같은 셈이다.
 ///
@@ -4531,6 +4603,7 @@ fn create_flat_normal_arrays(mesh_description: &mut MeshDescription) {
 	}
 	mesh_description.texture_coordinates = mesh_description.texture_coordinates.as_ref().map(|texture_coordinates| unweld_attribute_array(texture_coordinates, &corner_indices, 2));
 	mesh_description.second_texture_coordinates = mesh_description.second_texture_coordinates.as_ref().map(|second_texture_coordinates| unweld_attribute_array(second_texture_coordinates, &corner_indices, 2));
+	mesh_description.vertex_colors = mesh_description.vertex_colors.as_ref().map(|vertex_colors| unweld_attribute_array(vertex_colors, &corner_indices, 4));
 	mesh_description.joints = unweld_attribute_array(&mesh_description.joints, &corner_indices, 4);
 	mesh_description.weights = unweld_attribute_array(&mesh_description.weights, &corner_indices, 4);
 	for morph_target in mesh_description.morph_targets.iter_mut() {
@@ -5119,6 +5192,27 @@ mod tests {
 		// +X 를 X 90도 → +X, 다시 Z 90도 → +Y.
 		let rotated_x = rotation_matrix.transform_direction(1.0, 0.0, 0.0);
 		assert_near(rotated_x.y, 1.0);
+	}
+
+	//==============================================================================
+	/// glTF 재질의 면과 알파 칸, 꼭짓점 색. (tests/assets/skinnedmaterial.glb, 처음 값은 명세대로 한 면, OPAQUE, 문턱 0.5, 색은 선형 RGBA 로 0 ~ 1, 원본과 같은 값)
+	//==============================================================================
+	#[test]
+	fn material_surface_and_vertex_colors_from_glb() {
+		let glb_bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/skinnedmaterial.glb")).expect("모형 파일");
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).expect("chunks");
+		let (mesh_description_list, material_description_list) = SkinnedModel::create_without_shader_program().interpret_content(&json, &binary_buffer).expect("interpret");
+		let find_material = |name: &str| &material_description_list[json["materials"].as_array().unwrap().iter().position(|material| material["name"] == name).unwrap()];
+		for (name, opacity, alpha_mode, alpha_cutoff, is_double_sided) in [("Opaque", 0.25, "OPAQUE", 0.5, false), ("Mask", 1.0, "MASK", 0.5, false), ("MaskFactor", 0.5, "MASK", 0.3, false), ("MaskAll", 1.0, "MASK", 1.5, false), ("Blend", 0.5, "BLEND", 0.5, false), ("DoubleBack", 1.0, "OPAQUE", 0.5, true)] {
+			let description = find_material(name);
+			assert_eq!((description.opacity, description.alpha_mode.as_deref(), description.alpha_cutoff, description.is_double_sided), (opacity, Some(alpha_mode), alpha_cutoff, is_double_sided), "{}", name);
+		}
+		let read_colors = |mesh_index: usize| mesh_description_list[mesh_index].vertex_colors.as_deref();
+		assert_eq!(read_colors(0), None);
+		assert_eq!(read_colors(9).unwrap()[..8], [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
+		assert_eq!(read_colors(10).unwrap()[..8], [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+		assert_eq!(read_colors(11).unwrap()[..4], [1.0, (32768.0f64 / 65535.0) as f32 as f64, 0.0, 1.0]);
+		assert_eq!(read_colors(14).unwrap().len(), mesh_description_list[14].positions.len() / 3 * 4);
 	}
 
 	//==============================================================================

@@ -285,6 +285,7 @@ fn main() {
 	};
 	let material_list: Vec<_> = model.get_drawable_list().iter().map(|drawable| drawable.material.clone()).collect();
 	let (cloth_material, metal_material, gray_material) = (material_list[0].clone(), material_list[1].clone(), material_list[2].clone());
+	material_list.iter().for_each(|material| material.get_material_base().set_cull_mode(CullMode::Off)); // 파일에 doubleSided 가 없어 한 면이다. 뒤를 보는 판까지 보게 양면으로 둔다. (파일의 재질 칸은 skinnedmodelmaterial 이 본다)
 	let plain = ToonDrawOptions::default();
 	let with_options = |options| Scene { options, ..Scene::default() };
 

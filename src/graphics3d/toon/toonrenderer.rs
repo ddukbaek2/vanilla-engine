@@ -197,7 +197,7 @@ use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, Indirec
 use crate::graphics3d::drawqueue3d::read_options_render_queue;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
-use crate::graphics3d::meshshaders::{ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::meshshaders::{OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -212,7 +212,7 @@ use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_b
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
 use crate::graphics3d::drawrenderstate::AppliedDrawRenderState;
-use crate::graphics3d::renderer3d::{draw_triangle_range, index_slice_to_bytes, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
+use crate::graphics3d::renderer3d::{draw_triangle_range, index_slice_to_bytes, is_mirrored_mesh, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
 pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
 pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
@@ -3712,7 +3712,7 @@ fn write_draw_material_block_values(values: &mut [f32], options: &ToonDrawOption
 	write_material_block_values(values, options);
 	if let Some(mesh_material) = options.mesh_material {
 		// 그리기 꼴의 공통 칸(틴트, 빛남, UV 옮김, 색 배, 소프트 엣지)은 그대로 두고 나머지를 재질이 쓴다.
-		values[31] = (options.alpha * mesh_material.get_opacity()) as f32;
+		values[31] = (options.alpha * mesh_material.read_mesh_opacity()) as f32;
 		values[40] = read_draw_alpha_cutoff(options) as f32;
 		values[41] = if read_draw_blend_mode(options) != ToonBlendMode::Alpha { 1.0 } else { 0.0 };
 		mesh_material.write_mesh_material_block(values);
@@ -4355,6 +4355,9 @@ struct MeshShaderTable {
 	alpha_keyword_mask: u32,
 	alpha_test: u32,
 	encoded_color_texture: u32,
+	vertex_color: u32,
+	opaque_alpha: u32,
+	base_texture: u32,
 	shadow: u32,
 	soft_shadow: u32,
 	shadow_compare: u32,
@@ -4394,6 +4397,9 @@ impl MeshShaderTable {
 			alpha_keyword_mask: shader.read_material_keyword_bit("baseTexture") | shader.read_material_keyword_bit("opacityTexture"),
 			alpha_test: shader.read_material_keyword_bit("alphaTest"),
 			encoded_color_texture: shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD),
+			vertex_color: shader.read_material_keyword_bit(VERTEX_COLOR_KEYWORD),
+			opaque_alpha: shader.read_material_keyword_bit(OPAQUE_ALPHA_KEYWORD),
+			base_texture: shader.read_material_keyword_bit("baseTexture"),
 			shadow: shader.read_scene_keyword_bit("shadow"),
 			soft_shadow: shader.read_scene_keyword_bit("softShadow"),
 			shadow_compare: shader.read_scene_keyword_bit("shadowCompare"),
@@ -4422,8 +4428,29 @@ impl MeshShaderTable {
 	//==============================================================================
 	fn read_material_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace) -> u32 {
 		let material_base = mesh_material.get_material_base();
-		let keyword_mask = self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !(self.alpha_test | self.encoded_color_texture);
+		let keyword_mask = self.material_keyword_list.iter().filter(|(name, _)| material_base.is_keyword_enabled(name)).fold(0, |mask, (_, bit)| mask | bit) & !(self.alpha_test | self.encoded_color_texture | self.vertex_color | self.opaque_alpha);
 		keyword_mask | if color_space == ColorSpace::Linear && mesh_material.has_mesh_encoded_color_texture() { self.encoded_color_texture } else { 0 }
+	}
+
+	//==============================================================================
+	/// 셰이더를 든 재질의 그리기 하나의 재질 낱말. (재질이 켠 키워드에 알파 시험, 모형의 꼭짓점 색, 알파 읽지 않기를 더한다, 미리 짓기도 이것으로 짓는다, 원본 readMeshDrawKeywordMask)
+	/// - 알파 읽지 않기는 모형 파일이 불투명으로 정한 재질의 불투명한 몸에만 건다. 그리기 꼴이나 재질이 알파 문턱이나 섞는 방식을 정하면 그 알파를 읽는다.
+	//==============================================================================
+	fn read_draw_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, is_alpha_tested: bool, blend_mode: ToonBlendMode, has_vertex_color: bool) -> u32 {
+		let keyword_mask = self.read_material_keyword_mask(mesh_material, color_space) | if has_vertex_color { self.vertex_color } else { 0 };
+		if is_alpha_tested {
+			return keyword_mask | self.alpha_test;
+		}
+		let is_blended = mesh_material.get_material_base().get_blend_mode().is_some() || blend_mode != ToonBlendMode::Alpha;
+		let has_alpha = keyword_mask & (self.base_texture | self.vertex_color) != 0;
+		if has_alpha && !is_blended && mesh_material.is_mesh_alpha_ignored() { keyword_mask | self.opaque_alpha } else { keyword_mask }
+	}
+
+	//==============================================================================
+	/// 알파 시험 그림자 깊이의 재질 낱말. (알파를 읽는 텍스처와 모형의 꼭짓점 색, 원본 readMeshDepthEntry)
+	//==============================================================================
+	fn read_depth_keyword_mask(&self, mesh_material: &dyn MeshMaterial, color_space: ColorSpace, has_vertex_color: bool) -> u32 {
+		(self.read_material_keyword_mask(mesh_material, color_space) & self.alpha_keyword_mask) | if has_vertex_color { self.vertex_color } else { 0 }
 	}
 }
 
@@ -6869,8 +6896,7 @@ impl ToonRenderer {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
-		let alpha_test_mask = if mesh_material.read_mesh_alpha_cutoff() > 0.0 { table.alpha_test } else { 0 };
-		let material_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space()) | alpha_test_mask;
+		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), mesh_material.read_mesh_alpha_cutoff() > 0.0, ToonBlendMode::Alpha, false);
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, self.light_set.get_light_environment(), true, mesh_material.read_mesh_shadow_extinction() > 0.0, None);
 		let Some(is_ambient_occlusion) = self.read_mesh_ambient_occlusion(gl, &shader, material_base, material_keyword_mask, scene_keyword_mask, self.ambient_occlusion_input.is_some()) else {
 			return false;
@@ -7375,13 +7401,13 @@ impl ToonRenderer {
 				None
 			}
 			else {
-				let material_keyword_mask = if is_alpha_tested { table.read_material_keyword_mask(mesh_material, self.get_color_space()) & table.alpha_keyword_mask } else { 0 };
+				let material_keyword_mask = if is_alpha_tested { table.read_depth_keyword_mask(mesh_material, self.get_color_space(), mesh.has_vertex_color) } else { 0 };
 				let request = self.create_mesh_program_request(material_base, instance_layout, ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, false, material_keyword_mask, 0, IndirectMode::Hemisphere);
 				Some(self.ensure_mesh_program(gl, &shader, material_base, &request))
 			}
 		}
 		else {
-			let material_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space()) | if is_alpha_tested { table.alpha_test } else { 0 };
+			let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, options.blend_mode, mesh.has_vertex_color);
 			let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 			scene_keyword_mask = self.read_mesh_scene_keyword_mask(&table, material_base, light_environment, options.receives_shadow, read_shadow_extinction(&options) > 0.0);
 			let lightmap_mode = light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_count == 0).map(|lightmap| ToonRenderer::read_lightmap_mode(light_environment, lightmap));
@@ -7450,7 +7476,7 @@ impl ToonRenderer {
 			0
 		};
 		self.renderer.frame_statistics.culled_point_light_count += point_light_culled_mask.count_ones();
-		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
+		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		let is_mirrored = is_mirrored_draw != self.renderer.is_frame_mirrored;
 		ToonRenderer::apply_front_face(gl, if is_mirrored { glow::CW } else { glow::CCW });
 		{
@@ -7591,18 +7617,17 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 셰이더를 든 재질의 미리 지을 요청 짓기. (원본 readMeshPrewarmRequests, 그리기 줄이 담은 것 하나, 몸과 그림자 깊이, 모프 타깃이 있으면 모프를 넣은 것도)
-	/// - is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을 짓는다. (원본은 담은 것의 isReflectionShare)
+	/// - has_vertex_color 면 모형 파일의 꼭짓점 색을 받는 것, is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을 짓는다. (원본은 담은 것의 mesh.hasVertexColor, isReflectionShare)
 	/// - 몸은 지금 받는 그림자대로와, 아직 그림자를 받지 않았으면 해 그림자를 받는 것까지 짓는다. (불러오는 화면에서 그림자 판을 걸기 전에 불러도 첫 그리기가 끊기지 않게)
 	//==============================================================================
-	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, has_morph_targets: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
+	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, has_morph_targets: bool, has_vertex_color: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
 		let light_environment = options.light_set.unwrap_or(&self.light_set).get_light_environment();
 		let is_alpha_tested = read_draw_alpha_cutoff(options) > 0.0;
 		let is_lod_faded = read_lod_fade(options.lod_fade) < 1.0;
-		let base_keyword_mask = table.read_material_keyword_mask(mesh_material, self.get_color_space());
-		let material_keyword_mask = base_keyword_mask | if is_alpha_tested { table.alpha_test } else { 0 };
+		let material_keyword_mask = table.read_draw_keyword_mask(mesh_material, self.get_color_space(), is_alpha_tested, options.blend_mode, has_vertex_color);
 		let (scene_keyword_mask, indirect_mode) = self.read_mesh_planned_scene(&shader, &table, material_base, material_keyword_mask, light_environment, options.receives_shadow, read_shadow_extinction(options) > 0.0, light_environment.read_lightmap(options.lightmap_index).filter(|_| instance_layout.is_none()));
 		let scene_keyword_mask = scene_keyword_mask | if is_reflection_share { table.reflection_share } else { 0 };
 		let mut scene_keyword_mask_list = vec![scene_keyword_mask];
@@ -7632,7 +7657,7 @@ impl ToonRenderer {
 			}
 			let is_default_depth = !is_alpha_tested && instance_layout.is_none() && !is_morphed && !is_lod_faded && material_base.get_vertex_chunk().is_empty() && shader.get_name().starts_with("vanilla/");
 			if casts_shadow && !is_default_depth {
-				request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass: ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, material_keyword_mask: if is_alpha_tested { base_keyword_mask & table.alpha_keyword_mask } else { 0 }, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere });
+				request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass: ShaderPass::ShadowCaster, is_morphed, is_lod_faded, is_alpha_tested, material_keyword_mask: if is_alpha_tested { table.read_depth_keyword_mask(mesh_material, self.get_color_space(), has_vertex_color) } else { 0 }, scene_keyword_mask: 0, indirect_mode: IndirectMode::Hemisphere });
 			}
 		}
 		request_list
@@ -9215,7 +9240,7 @@ impl ToonRenderer {
 		let body_index_count = mesh.body_index_count as usize;
 		let index_start = options.index_start.min(body_index_count);
 		let index_count = if options.index_count > 0 { options.index_count.min(body_index_count - index_start) } else { body_index_count - index_start };
-		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
+		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		ToonRenderer::apply_front_face(gl, if is_mirrored_draw != self.renderer.is_frame_mirrored { glow::CW } else { glow::CCW });
 		let Some(Some(entry)) = self.fake_shadow_table.get(&table_key) else {
 			return;
@@ -9413,7 +9438,7 @@ impl ToonRenderer {
 		let index_count = if options.index_count > 0 { options.index_count.min(body_index_count - index_start) } else { body_index_count - index_start };
 		let outline_index_start = options.outline_index_start.min(outline_index_count_total);
 		let outline_index_count = if options.outline_index_count > 0 { options.outline_index_count.min(outline_index_count_total - outline_index_start) } else { outline_index_count_total - outline_index_start };
-		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
+		let is_mirrored_draw = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		let is_mirrored = is_mirrored_draw != self.renderer.is_frame_mirrored;
 		let mut draw_call_count = 0u32;
 		let mut draw_elements = |gl: &crate::GlContext, start: usize, count: usize, component_type: u32| {

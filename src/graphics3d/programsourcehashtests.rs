@@ -352,6 +352,7 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/pcss", &lit_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
 	add_mesh_source("litmesh/linear", &lit_shader, Some(&["baseTexture", "emissiveTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/linearencoded", &lit_shader, Some(&["baseTexture", "emissiveTexture", "encodedColorTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/vertexcolor", &lit_shader, Some(&["baseTexture", "vertexColor", "opaqueAlpha"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusion", &lit_shader, empty, empty, ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusioncolor", &lit_shader, empty, Some(&["ambientOcclusionColor"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/ambientocclusioncolor/environmentreflection", &lit_shader, Some(&["baseTexture"]), Some(&["environmentReflection", "ambientOcclusionColor"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
@@ -360,6 +361,7 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("litmesh/instance", &lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depth", &lit_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/depthalphatest", &lit_shader, Some(&["baseTexture", "opacityTexture"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("litmesh/depthalphatest/vertexcolor", &lit_shader, Some(&["baseTexture", "vertexColor"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
 	const PROBE_KEYWORD_LIST: [&str; 3] = ["reflectionProbe", "reflectionProbeBlending", "reflectionProbeBoxProjection"];
 	add_mesh_source("litmesh/probe/lightprobe", &lit_shader, empty, empty, ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
 	add_mesh_source("litmesh/probe/lightprobereflection", &lit_shader, empty, Some(&PROBE_KEYWORD_LIST), ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
@@ -385,6 +387,7 @@ fn program_source_hash_matches_table() {
 	add_mesh_source("unlit/none", &unlit_shader, empty, empty, ShaderProgramRequest::default());
 	add_mesh_source("unlit/all", &unlit_shader, None, None, ShaderProgramRequest::default());
 	add_mesh_source("unlit/linear", &unlit_shader, Some(&["baseTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
+	add_mesh_source("unlit/vertexcolor", &unlit_shader, Some(&["baseTexture", "vertexColor"]), empty, ShaderProgramRequest::default());
 	// 화면 바깥선과 효과. (GL 없이 짓는 소스)
 	add_sources(table, "screenoutline/gamma", &ToonScreenOutline::read_program_sources(gamma, false), None);
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);

@@ -65,7 +65,7 @@ use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, read_matrix_determinant};
+use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, is_mirrored_mesh};
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
@@ -1242,7 +1242,7 @@ impl ScreenOutline {
 			return;
 		}
 		self.add_drawn_distance(mesh, model_matrix);
-		let is_mirrored = options.is_mirrored.unwrap_or_else(|| read_matrix_determinant(model_matrix) < 0.0);
+		let is_mirrored = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		let (body_vertex_array, _) = mesh.get_body();
 		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None);
 	}
@@ -1525,7 +1525,7 @@ impl ScreenOutline {
 				ScreenOutline::upload_line_dissolve_uniforms(gl, &line_variant.program, &dissolve, white_texture);
 			}
 			if is_alpha_tested {
-				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, &options, white_texture);
+				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, mesh, &options, white_texture);
 			}
 		}
 		let is_skinned = mesh.is_skinned() && options.joint_matrices.is_some();
@@ -1812,13 +1812,13 @@ impl ScreenOutline {
 	/// 알파 시험 유니폼 올리기와 텍스처 묶기. (원본 uploadLineAlphaTestUniforms, 그 프로그램을 쓴 뒤, 값은 몸의 재질 블록과 같다)
 	/// - 툰은 그리기 꼴의 바탕 텍스처와 상자 투영, 셰이더를 든 재질은 재질의 불투명도, 바탕 텍스처, 오파시티 맵이다. 머티리얼 표면 조각이 바꾼 알파는 들지 않는다. (알파 시험 그림자 깊이와 같다)
 	//==============================================================================
-	fn upload_line_alpha_test_uniforms(gl: &GlContext, line_program: &ShaderProgram, options: &LineDrawOptions, white_texture: Option<GlTexture>) {
+	fn upload_line_alpha_test_uniforms(gl: &GlContext, line_program: &ShaderProgram, mesh: &ToonMesh, options: &LineDrawOptions, white_texture: Option<GlTexture>) {
 		let mut opacity = options.alpha * options.tint_color[3];
 		let mut box_projection_scale = 0.0;
 		let mut base_color_texture = options.base_color_texture;
 		let mut opacity_texture = None;
 		if let Some(mesh_material) = options.mesh_material {
-			opacity *= mesh_material.get_opacity();
+			opacity *= mesh_material.read_mesh_opacity();
 			for (uniform_name, texture) in mesh_material.read_mesh_texture_list() {
 				match uniform_name.as_ref() {
 					"baseColorTexture" => base_color_texture = base_color_texture.or(texture),
@@ -1832,7 +1832,7 @@ impl ScreenOutline {
 		}
 		let uv_transform = options.uv_transform;
 		unsafe {
-			gl.uniform_4_f64(line_program.get_uniform_location(gl, "alphaTestSettings").as_ref(), read_line_alpha_cutoff(options.mesh_material, options.alpha_cutoff), opacity, box_projection_scale, 0.0);
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "alphaTestSettings").as_ref(), read_line_alpha_cutoff(options.mesh_material, options.alpha_cutoff), opacity, box_projection_scale, if options.mesh_material.is_some() && mesh.has_vertex_color { 1.0 } else { 0.0 });
 			gl.uniform_4_f64(line_program.get_uniform_location(gl, "alphaTestUvTransform").as_ref(), uv_transform[0], uv_transform[1], uv_transform[2], uv_transform[3]);
 		}
 		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, base_color_texture.or(white_texture));

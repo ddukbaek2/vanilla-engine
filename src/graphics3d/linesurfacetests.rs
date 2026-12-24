@@ -122,7 +122,7 @@ fn line_batches_split_by_surface() {
 }
 
 //==============================================================================
-/// 양면과 문턱을 쓰는 줄을 미리 지으면 첫 프레임이 프로그램을 짓지 않는다. (모프를 같이 쓰는 것도)
+/// 양면과 문턱을 쓰는 줄을 미리 지으면 첫 프레임이 프로그램을 짓지 않는다. (모프를 같이 쓰는 것, 모형 파일의 알파 꼴과 꼭짓점 색을 쓰는 스킨 모형과 그 그림자도)
 //==============================================================================
 #[test]
 fn prewarm_builds_surface_line_programs() {
@@ -131,6 +131,10 @@ fn prewarm_builds_surface_line_programs() {
 	let gl = GlContext::from_context(&glow_context);
 	bind_target(gl);
 	let (view_matrix, projection_matrix) = read_camera();
+	let skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+	let glb_bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/skinnedmaterial.glb")).expect("모형 파일");
+	let model = SkinnedModel::load_from_bytes(gl, &glb_bytes, &skinned_renderer).expect("모형");
+	let shadow_map = ShadowMap::new(gl, 64).expect("그림자 판");
 	for (is_prewarmed, is_forced_deferred) in [(false, false), (true, false), (true, true)] {
 		let mut renderer = ToonRenderer::new(gl).expect("렌더러");
 		let mut outline = ScreenOutline::new(gl).expect("바깥선");
@@ -144,6 +148,7 @@ fn prewarm_builds_surface_line_programs() {
 		queue.add_mesh(&back_mesh, &Matrix4::create_identity(), with_material(&off_material));
 		queue.add_mesh(&back_mesh, &Matrix4::create_identity(), with_material(&cut_material));
 		queue.add_mesh(&morph_mesh, &Matrix4::create_identity(), ToonDrawOptions { alpha_cutoff: 0.5, base_color_texture: Some(cut_texture), morph_weights: Some(&[1.0]), has_outline: false, ..ToonDrawOptions::default() });
+		queue.add_skinned_model(&model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
 		if is_prewarmed {
 			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
 			let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &ToonProgramPrewarmOptions::default()).expect("미리 짓기");
@@ -151,6 +156,7 @@ fn prewarm_builds_surface_line_programs() {
 			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
 		}
 		let before = BUILT_PROGRAM_COUNT.with(|count| count.get());
+		queue.draw_shadows(gl, &mut renderer, &shadow_map);
 		queue.draw_with_matrices(gl, &mut renderer, &view_matrix, &projection_matrix);
 		let built_count = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
 		assert_eq!(built_count == 0, is_prewarmed, "첫 프레임의 짓기 {} (미리 짓기 {}, 맡기는 길 {})", built_count, is_prewarmed, is_forced_deferred);

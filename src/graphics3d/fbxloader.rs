@@ -879,6 +879,8 @@ pub struct FbxMaterial {
 	pub specular_color: [f64; 3],
 	/// 광택 지수. (Shininess 나 ShininessExponent, 없으면 20)
 	pub shininess: f64,
+	/// 불투명도. (0 ~ 1, Opacity, 없으면 1 - TransparencyFactor x TransparentColor 의 평균, 둘 다 없으면 1)
+	pub opacity: f64,
 	/// 난반사 텍스처 id. (OP 커넥션 DiffuseColor, 없으면 None)
 	pub diffuse_texture_id: Option<i64>,
 	/// 노멀 맵 텍스처 id. (OP 커넥션 NormalMap 이나 Bump, 없으면 None)
@@ -2132,16 +2134,33 @@ impl FbxLoader {
 				diffuse_color: [1.0, 1.0, 1.0],
 				specular_color: [0.5, 0.5, 0.5],
 				shininess: 20.0,
+				opacity: 1.0,
 				diffuse_texture_id: None,
 				normal_texture_id: None,
 				specular_texture_id: None,
 				gloss_texture_id: None,
 				opacity_texture_id: None,
 			};
+			let mut opacity_value = None;
+			let mut transparent_color = [0.0; 3];
+			let mut transparency_factor = 0.0;
 			if let Some(properties70_node) = object_node.find_child("Properties70") {
 				for property_record in properties70_node.children.iter() {
 					let property_key = property_record.get_string_property(0);
-					if property_key == "DiffuseColor" || property_key == "Diffuse" {
+					if property_key == "Opacity" || property_key == "TransparencyFactor" {
+						if let Some(value) = property_record.get_property(4).and_then(|property| property.as_number()) {
+							if property_key == "Opacity" {
+								opacity_value = Some(value);
+							}
+							else {
+								transparency_factor = value;
+							}
+						}
+					}
+					else if property_key == "TransparentColor" {
+						transparent_color = read_property_vector(property_record).unwrap_or(transparent_color);
+					}
+					else if property_key == "DiffuseColor" || property_key == "Diffuse" {
 						if let Some(color) = read_property_vector(property_record) {
 							material.diffuse_color = color;
 						}
@@ -2158,6 +2177,9 @@ impl FbxLoader {
 					}
 				}
 			}
+			// 불투명도. (파일이 셈해 둔 Opacity 가 먼저, 없으면 1 - 비침 배 x 비침 색의 평균, 둘 다 있어야 비친다)
+			let transparency = transparency_factor * (transparent_color[0] + transparent_color[1] + transparent_color[2]) / 3.0;
+			material.opacity = opacity_value.unwrap_or(1.0 - transparency).clamp(0.0, 1.0);
 			material_by_id.insert(material_id, material);
 		}
 
@@ -3016,8 +3038,44 @@ mod tests {
 		let mut skinned_model = SkinnedModel::create_without_shader_program();
 		let (mesh_description_list, material_description_list) = skinned_model.interpret_fbx_content(&scene_data).expect("interpret");
 		assert_eq!(material_description_list.len(), 2);
+		assert!(material_description_list.iter().all(|description| description.opacity == 1.0 && description.alpha_mode.is_none() && description.is_double_sided));
 		let summary: Vec<(String, usize)> = mesh_description_list.iter().map(|mesh_description| (mesh_description.material_name.clone(), mesh_description.positions.len() / 9)).collect();
 		assert_eq!(summary, vec![(String::from("M_Main"), 5732), (String::from("M_Joints"), 8012)]);
+	}
+
+	//==============================================================================
+	/// 재질의 불투명도. (Opacity 가 먼저, 없으면 1 - 비침 배 x 비침 색의 평균, 비침 색이 검으면 비침 배만으로는 비치지 않는다, 원본과 같은 값)
+	//==============================================================================
+	#[test]
+	fn material_opacity_reads_opacity_then_transparency() {
+		let create_material = |id: i64, property_list: &[(&str, &[f64])]| FbxNodeRecord {
+			name: String::from("Material"),
+			properties: vec![FbxPropertyValue::Int64(id), FbxPropertyValue::String(format!("M{}", id))],
+			children: vec![FbxNodeRecord {
+				name: String::from("Properties70"),
+				properties: Vec::new(),
+				children: property_list.iter().map(|(key, values)| FbxNodeRecord {
+					name: String::from("P"),
+					properties: [*key, "", "", "A"].iter().map(|text| FbxPropertyValue::String(String::from(*text))).chain(values.iter().map(|value| FbxPropertyValue::Float64(*value))).collect(),
+					children: Vec::new(),
+				}).collect(),
+			}],
+		};
+		let objects_node = FbxNodeRecord {
+			name: String::from("Objects"),
+			properties: Vec::new(),
+			children: vec![
+				create_material(1, &[]),
+				create_material(2, &[("Opacity", &[0.25]), ("TransparencyFactor", &[1.0]), ("TransparentColor", &[1.0, 1.0, 1.0])]),
+				create_material(3, &[("TransparencyFactor", &[0.5]), ("TransparentColor", &[1.0, 1.0, 0.5])]),
+				create_material(4, &[("TransparencyFactor", &[1.0])]),
+				create_material(5, &[("Opacity", &[-1.0])]),
+			],
+		};
+		let material_by_id = FbxLoader::new().interpret_materials(&objects_node, &[], &FbxObjectMap::new());
+		for (id, expected_opacity) in [(1, 1.0), (2, 0.25), (3, 1.0 - 0.5 * 2.5 / 3.0), (4, 1.0), (5, 0.0)] {
+			assert!((material_by_id.get(id).expect("재질").opacity - expected_opacity).abs() < 1e-12, "재질 {}", id);
+		}
 	}
 
 	//==============================================================================

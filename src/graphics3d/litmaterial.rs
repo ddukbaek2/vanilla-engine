@@ -9,7 +9,8 @@
 //! - FBX 의 스펙큘러/글로스 맵은 glossiness 경로로 러프니스를 근사한다.
 //! - 장면 빛에 환경맵이 있으면(LightEnvironment::set_environment_map) 바탕빛과 반사를 환경에서 받는다. 금속은 환경맵이 있어야 둘레를 비추고, 없으면 바탕색에 하늘과 땅 반구만 곱한 색이다.
 //! - 재질 상태(그리기 차례, 섞기, 면 버리기, 깊이, 알파 시험 문턱, 키워드, 그림자, 간접광, 안개)는 담은 MaterialBase(get_material_base)가 들고 메시 꼴 그리기가 모두 읽는다. 스킨 모형 렌더러는 그리기 차례, 스텐실, 깊이 비교, 깊이 쓰기 끔만 읽는다. (양면, 불투명으로 그린다)
-//!   면 버리기 처음 값은 값으로 지으면 Back, 서술과 옛 생성으로 지으면 Off 다.
+//!   면 버리기 처음 값은 값으로 지으면 Back, 옛 생성으로 지으면 Off 다. 서술로 지으면 서술의 is_double_sided 대로다. (create_default_description 의 처음 값은 참이라 Off)
+//! - 모형 파일의 재질(SkinnedModel)은 glTF 2.0 의 doubleSided, alphaMode, alphaCutoff, 바탕색의 알파대로 짓는다. (create_from_description) 메시 꼴이 따르고 스킨 모형 렌더러는 전처럼 양면, 불투명으로 그린다.
 //! - 텍스처 유닛 배치는 원본과 같다: 0 = base_color, 1 = 섀도우 맵 전용(사용 금지), 2 ~ 8 = normal / metallicRoughness /
 //!   glossiness / occlusion / emissive / specular / opacity, 추가 슬롯은 9 이상.
 //! - 원본과 다른 것:
@@ -37,7 +38,7 @@ use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
 use crate::graphics3d::meshshaders::read_lit_mesh_shader;
 use crate::graphics3d::shader::Shader;
-use crate::graphics3d::toon::toonmaterial::ToonMaterialChunks;
+use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -327,6 +328,14 @@ pub struct MaterialDescription {
 	pub specular_image: Option<ImageDescription>,
 	/// 오파시티 맵 이미지. (있으면 알파 컷아웃을 켠다, None 이면 1x1 흰색)
 	pub opacity_image: Option<ImageDescription>,
+	/// 바탕색의 알파. (0 ~ 1, 기본 1, 이 칸과 아래 세 칸은 메시 꼴 그리기만 읽는다)
+	pub opacity: f64,
+	/// 알파를 다루는 법. (glTF 2.0 의 글자: "OPAQUE" 알파를 읽지 않음, "MASK" alpha_cutoff 보다 작은 곳을 버림, "BLEND" 비침, 기본 None 이면 opacity 가 1 보다 작을 때 비침)
+	pub alpha_mode: Option<String>,
+	/// MASK 의 문턱. (기본 0.5)
+	pub alpha_cutoff: f64,
+	/// 양면인지. (기본 true, 거짓이면 뒷면을 그리지 않는다)
+	pub is_double_sided: bool,
 }
 
 //==============================================================================
@@ -381,6 +390,10 @@ pub struct LitMaterial {
 	fallback_textures: Cell<Option<(GlTexture, GlTexture)>>,
 	/// 불투명도. (메시 꼴)
 	opacity: Cell<f64>,
+	/// 메시 꼴이 바탕색 텍스처와 꼭짓점 색의 알파를 읽지 않는지. (서술의 alpha_mode 가 OPAQUE)
+	is_alpha_ignored: Cell<bool>,
+	/// 메시 꼴의 불투명도에 더 곱하는 값. (서술의 alpha_mode 가 MASK 일 때의 바탕색 알파, 비치는 것으로 만들지 않고 문턱하고만 견준다)
+	mask_opacity: Cell<f64>,
 	/// 노멀 맵의 xy 배. (메시 꼴)
 	normal_scale: Cell<f64>,
 	/// 그림자 꿰뚫음 계수. (1 / 월드 거리, 0 이면 끔)
@@ -578,6 +591,8 @@ impl LitMaterial {
 			is_fallback_textured: false,
 			fallback_textures: Cell::new(None),
 			opacity: Cell::new(1.0),
+			is_alpha_ignored: Cell::new(false),
+			mask_opacity: Cell::new(1.0),
 			normal_scale: Cell::new(1.0),
 			shadow_extinction: Cell::new(0.0),
 			is_base_color_texture_linear: Cell::new(false),
@@ -595,6 +610,7 @@ impl LitMaterial {
 	///
 	/// # 돌려줌
 	/// 베이스 흰색, 메탈릭 0, 러프니스 1, 이미시브 검정이고 이미지가 없는 서술.
+	/// 면과 알파 칸은 opacity 1, alpha_mode None, alpha_cutoff 0.5, is_double_sided true 다. (glTF 2.0 의 뜻이고 메시 꼴 그리기만 읽는다)
 	//==============================================================================
 	pub fn create_default_description() -> MaterialDescription {
 		MaterialDescription {
@@ -610,6 +626,10 @@ impl LitMaterial {
 			emissive_image: None,
 			specular_image: None,
 			opacity_image: None,
+			opacity: 1.0,
+			alpha_mode: None,
+			alpha_cutoff: 0.5,
+			is_double_sided: true,
 		}
 	}
 
@@ -639,7 +659,40 @@ impl LitMaterial {
 			return Err(error);
 		}
 		material.enable_image_keywords(description);
+		material.apply_surface_description(description);
 		Ok(material)
+	}
+
+	//==============================================================================
+	/// 서술의 면과 알파 칸 걸기. (원본 #applySurfaceDescription, is_double_sided, alpha_mode, alpha_cutoff, opacity, glTF 2.0 의 뜻)
+	/// - <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#alpha-coverage> , #double-sided , #reference-material
+	/// - OPAQUE 는 알파를 읽지 않는다. MASK 는 알파(바탕색의 알파 x 텍스처의 알파 x 꼭짓점 색의 알파)가 문턱 이상이면 불투명, 아니면 버린다. 문턱 0 은 모두 남으니 OPAQUE 와 같고 1 을 넘으면 모두 버린다. BLEND 는 비치는 것이다.
+	/// - alpha_mode 가 None 이면 엔진의 규칙이다. (불투명도가 1 보다 작으면 비치는 것)
+	/// - 모두 메시 꼴만 읽는 값이다. 스킨 모형 렌더러는 깊이 쓰기 끔과 그리기 차례도 읽으므로 그 둘은 걸지 않는다. (옛 화면 그대로)
+	//==============================================================================
+	fn apply_surface_description(&self, description: &MaterialDescription) {
+		self.material_base.set_cull_mode(if description.is_double_sided { CullMode::Off } else { CullMode::Back });
+		match description.alpha_mode.as_deref() {
+			Some("OPAQUE") => {
+				self.is_alpha_ignored.set(true);
+			}
+			Some("MASK") => {
+				if description.alpha_cutoff <= 0.0 {
+					self.is_alpha_ignored.set(true);
+				}
+				else {
+					self.material_base.set_alpha_cutoff(description.alpha_cutoff);
+					self.mask_opacity.set(if description.alpha_cutoff > 1.0 { 0.0 } else { description.opacity });
+				}
+			}
+			Some("BLEND") => {
+				self.set_opacity(description.opacity);
+				self.material_base.set_blend_mode(Some(ToonBlendMode::Alpha));
+			}
+			_ => {
+				self.set_opacity(description.opacity);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -1345,6 +1398,8 @@ impl LitMaterial {
 		material.subsurface_factor.set(self.subsurface_factor.get());
 		material.is_fallback_textured = self.is_fallback_textured;
 		material.opacity.set(self.opacity.get());
+		material.is_alpha_ignored.set(self.is_alpha_ignored.get());
+		material.mask_opacity.set(self.mask_opacity.get());
 		material.normal_scale.set(self.normal_scale.get());
 		material.shadow_extinction.set(self.shadow_extinction.get());
 		material.is_base_color_texture_linear.set(self.is_base_color_texture_linear.get());
@@ -1561,6 +1616,21 @@ impl MeshMaterial for LitMaterial {
 	fn read_mesh_alpha_cutoff(&self) -> f64 {
 		let alpha_cutoff = self.material_base.get_alpha_cutoff();
 		if alpha_cutoff == 0.0 && self.use_alpha_cutout.get() { ALPHA_CUTOUT_CUTOFF } else { alpha_cutoff }
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기의 재질 블록에 곱할 불투명도. (서술의 alpha_mode 가 MASK 면 바탕색의 알파까지)
+	//==============================================================================
+	fn read_mesh_opacity(&self) -> f64 {
+		self.opacity.get() * self.mask_opacity.get()
+	}
+
+	//==============================================================================
+	/// 메시 꼴 그리기가 바탕색 텍스처와 꼭짓점 색의 알파를 읽지 않는지. (서술의 alpha_mode 가 OPAQUE)
+	/// - 게임이 섞는 방식이나 알파 문턱을 정하면 그 알파를 읽는다. (렌더러의 read_draw_keyword_mask)
+	//==============================================================================
+	fn is_mesh_alpha_ignored(&self) -> bool {
+		self.is_alpha_ignored.get()
 	}
 
 	//==============================================================================

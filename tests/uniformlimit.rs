@@ -491,12 +491,14 @@ fn main() {
 			let scene_keyword_list: Vec<&str> = shader.get_scene_keyword_list().iter().map(|keyword| keyword.as_str()).filter(|keyword| *keyword != disabled_keyword).collect();
 			let scene_keyword_mask = Some(shader.read_scene_keyword_mask(&scene_keyword_list).expect("장면 키워드"));
 			let base_request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), scene_keyword_mask, ..ShaderProgramRequest::default() };
+			let material_keyword_mask = Some(shader.read_material_keyword_mask(&shader.get_material_keyword_list().iter().map(|keyword| keyword.as_str()).collect::<Vec<&str>>()).expect("재질 키워드")); // 낱말에 적어야 켜지는 것까지 모두. (꼭짓점 색, 알파 무시, 선형으로 옮길 텍스처)
 			for (request_name, request) in [
 				("기본", base_request),
 				("모프", ShaderProgramRequest { is_morphed: true, ..base_request }),
 				("인스턴스 꼴", ShaderProgramRequest { instance_layout: Some(&mesh_instance_layout), ..base_request }),
 				("모서리 어둠", ShaderProgramRequest { is_morphed: true, is_lod_faded: true, is_ambient_occlusion: true, ..base_request }),
 				("라이트 프로브", ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..base_request }),
+				("재질 낱말 모두", ShaderProgramRequest { material_keyword_mask, is_morphed: true, is_lod_faded: true, is_ambient_occlusion: true, color_space: Some(ColorSpace::Linear), ..base_request }),
 			] {
 				let sources = shader.read_program_sources(&request).expect("메시 꼴 소스");
 				mesh_program_list.push(with_label(&format!("{} {} 끔 '{}'", shader_name, request_name, disabled_keyword), || ShaderProgram::create_with_attribute_locations(gl, &sources.vertex_shader, &sources.fragment_shader, &sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect::<Vec<(&str, u32)>>()).expect("메시 꼴 프로그램 링크")));
@@ -615,7 +617,7 @@ fn main() {
 	check(&mut check_count, sampler_mismatch_list.is_empty(), format!("머티리얼 텍스처가 없으면 모든 조합이 한도 안 ({})", sampler_mismatch_list.join("; ")));
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
-	check(&mut check_count, mesh_program_count == 30, format!("셰이더를 든 재질의 메시 꼴 프로그램 30 개 ({})", mesh_program_count));
+	check(&mut check_count, mesh_program_count == 36, format!("셰이더를 든 재질의 메시 꼴 프로그램 36 개 ({})", mesh_program_count));
 	check(&mut check_count, worst_mesh_samplers == 15, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 15 개 (텍스처 8, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	check(&mut check_count, region_skinned_program_count == 6, format!("캐릭터 칸과 그림자 꿰뚫음을 받는 스킨 모형과 사람 피부 변형 6 개 ({})", region_skinned_program_count));
