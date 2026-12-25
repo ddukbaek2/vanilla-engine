@@ -150,7 +150,9 @@ pub trait GraphicsDevice {
 	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 찾은 유니폼의 번호를 자리에 담는다. (느슨한 유니폼을 모은 블록 안의 시작 자리와 타입, 샘플러면 텍스처 유닛을 적어 둘 칸)
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
 
-	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다)
+	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
+	/// - OpenGL 은 그 프로그램을 쓰게 하고 쓴 뒤 그대로 둔다.
+	/// - Metal 과 DirectX 12 의 백엔드는 프로그램마다의 그림자 블록에 적고, 바뀐 블록을 다음 그리기 앞에 유니폼 고리에 올린다. 앞서 맡긴 그리기는 쓰기 전의 값을 읽는다.
 	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
 
 	/// 프로그램 지우기. (짓는 중이어도, 쓰는 중이어도 된다. 이름은 바로 죽고, 짓던 것과 앞서 맡긴 그리기가 읽는 것은 백엔드가 뒤에 놓는다)

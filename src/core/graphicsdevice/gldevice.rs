@@ -16,7 +16,8 @@
 //! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
 //! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
 //!   바로 짓기는 컴파일과 링크마다 결과를 물어 기다린다. 맡기기는 링크까지 묻지 않고 걸고, 셰이더 손잡이를 프로그램의 표에 든 채 finish_program 에서 결과를 묻는다. 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (GL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
-//! - 유니폼, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 유니폼은 GlContext 의 uniform_* 가 GL 함수를 바로 부른다. (그리기마다 여러 번 도는 길이다) write_uniform 은 장치를 거쳐 쓰는 길이고, 프로그램을 쓰게 한 뒤 그대로 둔다. 이미 쓰는 중이면 write_used_uniform 이다.
+//! - 패스와 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -2023,6 +2024,35 @@ impl GlDevice {
 	}
 
 	//==============================================================================
+	/// 쓰는 중인 프로그램의 유니폼 하나 쓰기. (프로그램을 다시 고르지 않는다)
+	///
+	/// # 인자
+	/// - `location`: 유니폼의 자리. (쓰는 중인 프로그램의 것)
+	/// - `value`: 값.
+	//==============================================================================
+	pub(crate) fn write_used_uniform(&self, location: &GlUniformLocation, value: UniformValue) {
+		let context = &self.context;
+		let location = Some(location);
+		unsafe {
+			match value {
+				UniformValue::Float(1, values) => context.uniform_1_f32_slice(location, values),
+				UniformValue::Float(2, values) => context.uniform_2_f32_slice(location, values),
+				UniformValue::Float(3, values) => context.uniform_3_f32_slice(location, values),
+				UniformValue::Float(4, values) => context.uniform_4_f32_slice(location, values),
+				UniformValue::Int(1, values) => context.uniform_1_i32_slice(location, values),
+				UniformValue::Int(2, values) => context.uniform_2_i32_slice(location, values),
+				UniformValue::Int(3, values) => context.uniform_3_i32_slice(location, values),
+				UniformValue::Int(4, values) => context.uniform_4_i32_slice(location, values),
+				UniformValue::Matrix3(values) => context.uniform_matrix_3_f32_slice(location, false, values),
+				UniformValue::Matrix4(values) => context.uniform_matrix_4_f32_slice(location, false, values),
+				UniformValue::Float(component_count, _) | UniformValue::Int(component_count, _) => {
+					panic!("GraphicsDevice::write_uniform: 유니폼의 성분 수는 1 ~ 4 입니다. (받은 것 {})", component_count);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 지우기를 미룬 프로그램 가운데 링크가 끝난 것 지우기. (프레임마다 부른다, 데스크탑은 미루지 않아 하는 일이 없다)
 	//==============================================================================
 	pub(crate) fn delete_settled_programs(&self) {
@@ -2594,8 +2624,14 @@ impl GraphicsDevice for GlDevice {
 		unsafe { self.context.get_uniform_location(program, name) }
 	}
 
-	fn write_uniform(&self, _program: ProgramHandle, _location: &GlUniformLocation, _value: UniformValue) {
-		panic!("{}", describe_missing_function("write_uniform"));
+	//==============================================================================
+	/// 유니폼 하나 쓰기. (프로그램을 쓰게 한 뒤 그대로 둔다, 앞단이 상태 캐시에 알려야 한다)
+	//==============================================================================
+	fn write_uniform(&self, program: ProgramHandle, location: &GlUniformLocation, value: UniformValue) {
+		unsafe {
+			self.context.use_program(Some(program));
+		}
+		self.write_used_uniform(location, value);
 	}
 
 	//==============================================================================
