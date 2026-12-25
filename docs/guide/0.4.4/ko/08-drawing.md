@@ -194,6 +194,8 @@ fn main() {
 - `set_color(color)` 의 알파가 0 보다 크면 그림의 모양(불투명한 곳) 안에만 그 색을 알파 비율로 덮습니다.
 - `set_horizontal_flip`, `set_vertical_flip` 은 내용 영역의 왼쪽 끝(위쪽 끝)을 축으로 뒤집어, 그림이 내용 영역의 왼쪽(위쪽) 바깥에 그려집니다. 제자리에서 뒤집으려면 노드의 로컬 크기 배율을 음수로 줍니다. (`set_local_scale_xy(-1.0, 1.0)`, 기준점을 축으로 뒤집힙니다)
 
+![192 x 192 판 그림을 같은 크기로 늘인 나인 슬라이스 셋: 배율 1, 0.5, 0.25 로 갈수록 테두리가 얇습니다](../images/nine-slice-scale.webp)
+
 ```rust
 use vanilla::{BlendMode, Image, Rect, Sprite, SpriteDrawMode, Vector2};
 
@@ -348,6 +350,8 @@ assert_eq!(text.get_text_render_mode(), TextRenderMode::DistanceField);
 - 이모지처럼 제 색을 가진 글자는 거리장 방식에서도 그림으로 그립니다.
 
 획 굵기는 `set_text_weight`, 가장자리 부드러움은 `set_text_softness` 로 조절합니다. 값은 글자 크기에 대한 비율이라 글자 크기와 화면 배율이 달라도 같은 느낌입니다. 굵기 0.05 면 획이 글자 크기의 5% 만큼 굵어지고, 음수면 가늘어집니다.
+
+![거리장 글자: 윗줄은 굵기 -0.03, 0, 0.03, 0.06, 아랫줄은 부드러움 0, 0.03, 0.06 과 부드러운 사본을 깐 그림자](../images/text-weight-softness.webp)
 
 ```rust
 use vanilla::{Color, Graphic, Text, TextRenderMode};

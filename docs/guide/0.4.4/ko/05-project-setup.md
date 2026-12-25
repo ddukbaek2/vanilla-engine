@@ -275,10 +275,10 @@ init();
 | --- | --- |
 | `PageEvent`, `PlatformType` | `UserChanged`, `Console` |
 | `QualityItem`, `QualityValue` | 환경 반사, 프로브, 라이트맵, 모서리 어둠의 방식, 깊이 림의 항목 아홉 |
-| `ToonProgramKind`, `ShaderPass` | `FakeShadow`, `HairShadow` |
+| `ToonProgramKind`, `ShaderPass` | `FakeShadow`, `HairShadow`. `ShaderPass` 에는 `Subsurface` 도 |
 | `IndirectSource` | `Environment` |
 
-빠짐없이 가르는 `match` 에는 그 갈래나 나머지 갈래(`_`)를 더합니다.
+빠짐없이 가르는 `match` 에는 그 갈래나 나머지 갈래(`_`)를 더합니다. `QualityItem::ALL` 의 길이도 46 으로 늘었습니다. 배열 타입에 길이를 적어 두었으면 `&[QualityItem]` 로 받습니다.
 
 이름과 뜻이 바뀐 것입니다.
 
