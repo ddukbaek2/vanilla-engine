@@ -1,0 +1,125 @@
+# DirectX 12 위에서 그리기 확인. (메사의 GLon12: 엔진이 부르는 OpenGL 을 DirectX 12 로 바꿔 주는 드라이버)
+# - DirectX 12 만 있는 기기에 엔진을 올리는 길을 미리 본다. 엔진 코드는 그대로이고 opengl32.dll 만 바뀐다.
+# - 윈도우 기계에서 같은 실행 파일을 두 번 돌린다. 한 번은 메사 llvmpipe(소프트웨어 GL, platforms.yml 과 같은 것), 한 번은 메사 d3d12. 두 그림을 화소로 견준다.
+# - 이 기계에는 GPU 가 없어 DirectX 12 는 WARP(윈도우의 소프트웨어 DirectX 12)로 돈다. 그래서 보는 것은 셰이더가 지어지는지, 화면이 같은지까지이고 속도는 보지 않는다.
+# - 손으로만 돌린다(workflow_dispatch).
+name: DirectX 12 확인
+
+on:
+  workflow_dispatch:
+    inputs:
+      examples:
+        description: 찍을 예제 (쉼표로 나눔, 비우면 모두)
+        required: false
+        default: ""
+      tests:
+        description: 라이브러리와 통합 시험도 DirectX 12 로 돌릴지
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+  MESA_VERSION: 26.3.3
+
+jobs:
+  directx:
+    name: GLon12
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: vanilla-engine
+    steps:
+      - name: 엔진 받기
+        uses: actions/checkout@v7
+        with:
+          path: vanilla-engine
+
+      - name: 원본 vanilla.js 받기 (예제 애셋)
+        uses: actions/checkout@v7
+        with:
+          repository: ddukbaek2/vanilla.js
+          ref: dev
+          path: vanilla.js
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 빌드 캐시
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vanilla-engine
+          cache-on-failure: true
+
+      - name: 가상 소리 장치
+        uses: LABSN/sound-ci-helpers@v1
+
+      - name: 결과 폴더와 노드 꾸러미 (pngjs)
+        run: |
+          workspace_path=$(cygpath -m "$GITHUB_WORKSPACE")
+          temporary_path=$(cygpath -m "$RUNNER_TEMP")
+          echo "OUT=$workspace_path/out" >> "$GITHUB_ENV"
+          mkdir -p "$workspace_path/out/shots" "$workspace_path/out/logs"
+          npm install --no-save --no-package-lock --prefix "$temporary_path/npm" pngjs@7.0.0
+          echo "NODE_PATH=$temporary_path/npm/node_modules" >> "$GITHUB_ENV"
+
+      - name: 드라이버 받기 (메사 llvmpipe 와 d3d12, 셰이더 서명기 dxil.dll)
+        run: |
+          temporary_path=$(cygpath -m "$RUNNER_TEMP")
+          for driver in llvmpipe d3d12; do
+            curl -sSfL -o "$temporary_path/$driver.7z" "https://github.com/mmozeiko/build-mesa/releases/download/$MESA_VERSION/mesa-$driver-x64-$MESA_VERSION.7z"
+            7z x -y -bso0 -o"$temporary_path/$driver" "$temporary_path/$driver.7z" opengl32.dll
+          done
+          # d3d12 드라이버는 지은 DXIL 셰이더를 dxil.dll 로 검사하고 서명한다. 윈도우 SDK 의 것을 옆에 둔다.
+          signer=$(find "/c/Program Files (x86)/Windows Kits/10/bin" -path "*/x64/dxil.dll" | sort -V | tail -n 1)
+          echo "dxil.dll: $signer"
+          cp "$signer" "$temporary_path/d3d12/"
+          ls -l "$temporary_path/llvmpipe" "$temporary_path/d3d12"
+
+      - name: 예제 빌드
+        run: cargo build --examples
+
+      - name: 예제 찍기 (llvmpipe, 기준)
+        run: |
+          cp "$RUNNER_TEMP/llvmpipe/opengl32.dll" target/debug/examples/
+          node .github/scripts/captureexamples.cjs "$OUT/shots" software "${{ inputs.examples }}"
+
+      - name: 예제 찍기 (DirectX 12)
+        if: success() || failure()
+        env:
+          GALLIUM_DRIVER: d3d12
+        run: |
+          cp "$RUNNER_TEMP/d3d12/opengl32.dll" "$RUNNER_TEMP/d3d12/dxil.dll" target/debug/examples/
+          node .github/scripts/captureexamples.cjs "$OUT/shots" directx12 "${{ inputs.examples }}"
+
+      - name: 두 그림 견주기
+        if: success() || failure()
+        run: node .github/scripts/comparecaptures.cjs "$OUT/shots" software directx12
+
+      - name: 시험 (DirectX 12)
+        if: (success() || failure()) && inputs.tests
+        timeout-minutes: 90
+        env:
+          GALLIUM_DRIVER: d3d12
+        run: |
+          cargo test --lib --tests --no-run
+          for directory in $(find target/debug -name "*.exe" -exec dirname {} \; | sort -u) target/debug/deps; do
+            cp "$RUNNER_TEMP/d3d12/opengl32.dll" "$RUNNER_TEMP/d3d12/dxil.dll" "$directory/"
+          done
+          cargo test --lib --tests --no-fail-fast 2>&1 | tee "$OUT/logs/directx12_test.log"
+
+      - name: 결과 올리기
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: directx12
+          path: out
+          retention-days: 14
