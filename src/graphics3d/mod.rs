@@ -56,6 +56,7 @@ pub mod shadowmap;
 mod drawrenderstate;
 mod shadowregion;
 mod surfacedescription;
+mod surfacefield;
 pub mod skinnedmodel;
 pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;
@@ -107,3 +108,5 @@ mod screenreflectiontests;
 mod skinmaterialtests;
 #[cfg(all(test, target_os = "macos"))]
 mod stencilstatetests;
+#[cfg(all(test, target_os = "macos"))]
+mod surfacefieldtests;

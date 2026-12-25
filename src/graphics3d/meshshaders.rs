@@ -15,6 +15,7 @@
 //!   환경 바탕빛과 반사는 그 길을 고르거나 키워드를 켠 요청에서만 readIndirect 를 바꿔 넣는다. (environmentlight.rs, 켜지 않은 몸의 글은 그대로다, 모두 켬을 뜻하는 장면 낱말 None 과 u32::MAX 는 반사와 프로브를 켜지 않는다)
 //! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
 //!   surface_chunk 는 void applySurface(inout Surface surface)(틴트와 빛 전, baseColor 는 선형), light_chunk 는 void applyLight(Surface surface, inout Lighting lighting)(Lit 만, 빛을 모은 뒤 합치기 전)를 정의한다.
+//!   표면의 자리, UV, 노멀, 보는 쪽은 짓는 마지막에 구조체 밖의 전역 변수로 올린다. 조각이 바꾼 값은 뒤의 셈이 그대로 따른다. 표면을 베끼는 조각은 구조체 그대로 짓는다. (surfacefield.rs)
 //!   Surface { vec3 baseColor, float alpha, vec3 emission, vec3 normal, vec3 geometryNormal, vec3 localPosition, vec3 worldPosition, vec3 viewDirection, vec2 uv, vec2 uv1, float metallic, float roughness, float occlusion, vec3 specularTint }
 //!   Lighting { vec3 direct (해와 추가 빛, 바탕색까지 곱한 것), vec3 indirect (간접광), float shadow (해 그림자 0 ~ 1) }
 //==============================================================================
@@ -27,6 +28,7 @@ use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, Shade
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
 use crate::graphics3d::skinshader::{skin_hair_sway_glsl, skin_surface_glsl, SKIN_SHADING_KEYWORD_DEFINE_TABLE, SKIN_SHADING_KEYWORD_LIST};
+use crate::graphics3d::surfacefield::{lift_surface_fields, rewrite_surface_chunks};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source};
 use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, AMBIENT_OCCLUSION_COLOR_GLSL, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_DISSOLVE_VERTEX_GLSL, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
 use std::rc::Rc;
@@ -585,7 +587,7 @@ Surface readSurface() {
 	surface.baseColor = skinSurface.albedo * readSkinTint();
 #endif
 	surface.emission = emissiveFactor.rgb + toLinear(emissiveColor.rgb) * emissiveColor.a + toLinear(surfaceEmissive.rgb) * surfaceEmissive.a;
-	surface.normal = skinSurface.normal;
+	surface.normal = skinNormal;
 	surface.metallic = 0.0;
 	surface.roughness = skinSurface.roughness;
 	surface.occlusion = skinSurface.occlusion;
@@ -600,12 +602,12 @@ Surface readSurface() {
 	return surface;
 }
 // 추가 빛의 고리(readAdditionalLighting)가 빛마다 부른다. (피부의 조도와 반사는 나눠 모아 돌려주는 값은 0 이다, 빛의 감싸기 값은 부위의 셈이 스스로 감싸서 읽지 않는다)
-vec3 evaluateDirectWithCosine(Surface surface, Light light, float normalDotLight) {
-	addSkinLight(skinLighting, skinSurface, light.direction, light.color, light.shadow);
+vec3 evaluateDirectWithCosine(Surface surface, vec3 lightDirection, vec3 lightColor, float lightShadow, float normalDotLight) {
+	addSkinLight(skinLighting, skinSurface, lightDirection, lightColor, lightShadow);
 	return vec3(0.0);
 }
-vec3 evaluateDirect(Surface surface, Light light) {
-	return evaluateDirectWithCosine(surface, light, 0.0);
+vec3 evaluateDirect(Surface surface, vec3 lightDirection, vec3 lightColor, float lightShadow) {
+	return evaluateDirectWithCosine(surface, lightDirection, lightColor, lightShadow, 0.0);
 }
 ");
 
@@ -628,7 +630,7 @@ const SKIN_LIGHTING_CHUNK: &str = "Lighting readLighting(Surface surface) {
 	skinIrradiance = vec3(0.0);
 #ifndef SKIN_OCCLUSION
 	skinSurface.albedo = surface.baseColor;
-	skinSurface.normal = surface.normal;
+	skinNormal = surface.normal;
 	skinSurface.roughness = surface.roughness;
 	skinSurface.occlusion = surface.occlusion;
 	float lightColorScale = energyNormalized > 0.5 ? RECIPROCAL_PI : 1.0;
@@ -738,15 +740,12 @@ Lighting readLighting(Surface surface) {
 	float lightColorScale = isEnergyNormalized ? 1.0 : LIT_PI;
 	float ambientOcclusion = readAmbientOcclusion();
 	float directOcclusion = 1.0 - ambientOcclusionDirectLightingStrength * (1.0 - ambientOcclusion);
-	Light sun;
-	sun.direction = -normalize(sunDirection);
-	sun.color = sunColor * lightColorScale;
-	sun.shadow = 1.0;
+	float sunShadow = 1.0;
 #ifdef MESH_SHADOW
-	sun.shadow = readShadow();
+	sunShadow = readShadow();
 #endif
-	lighting.shadow = sun.shadow;
-	lighting.direct = evaluateDirect(surface, sun);
+	lighting.shadow = sunShadow;
+	lighting.direct = evaluateDirect(surface, -normalize(sunDirection), sunColor * lightColorScale, sunShadow);
 #if defined(LIT_FILL_LIGHT) || defined(LIT_POINT_LIGHTS)
 	lighting.direct += readAdditionalLighting(surface, lightColorScale);
 #endif
@@ -1003,8 +1002,16 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		let fragment_shader = format!("#version 300 es\n{}{}", write_defines(&depth_define_list), if is_skin { SKIN_DEPTH_ALPHA_TEST_FRAGMENT_CHUNK } else { DEPTH_ALPHA_TEST_FRAGMENT_CHUNK });
 		return Some(ShaderPassSources { vertex_shader: read_vertex(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_ALPHA_TEST_VERTEX_BODY))), fragment_shader: read_depth_fragment(&fragment_shader), attribute_locations });
 	}
-	let uniform_chunk = read_material_chunk(material.map(|material| material.get_uniform_chunk()), "");
-	let surface_chunk = read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
+	// 표면의 자리와 UV 와 노멀은 전역 변수로 올린다. (조각이 표면을 베껴 쓰면 구조체 그대로, surfacefield.rs)
+	let material_chunks = [
+		read_material_chunk(material.map(|material| material.get_uniform_chunk()), ""),
+		read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK),
+		read_material_chunk(material.filter(|_| is_lit).map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK),
+	];
+	let exact_chunks = rewrite_surface_chunks(&material_chunks, "Surface", "Lighting");
+	let is_surface_lifted = exact_chunks.is_some();
+	let [uniform_chunk, surface_chunk, light_chunk] = exact_chunks.unwrap_or(material_chunks);
+	let read_surface_fragment = |fragment_shader: &str| -> String { if is_surface_lifted { read_fragment(&lift_surface_fields(fragment_shader, "Surface")) } else { read_fragment(fragment_shader) } };
 	let mut fragment_shader = String::from("#version 300 es\n");
 	if request.is_ambient_occlusion && is_lit {
 		fragment_shader.push_str("#define TOON_AMBIENT_OCCLUSION\n");
@@ -1032,7 +1039,6 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let sun_shadow_chunk = if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK };
 	let occlusion_color_chunk = if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" };
 	if is_skin {
-		let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let indirect_chunk = read_skin_indirect_chunk(is_harmonics, is_reflection, probe_features);
 		for chunk in [lit_uniform_chunk.as_str(), "#ifdef MESH_SHADOW\n", sun_shadow_chunk, "#endif\n", AMBIENT_OCCLUSION_CHUNK, occlusion_color_chunk, SKIN_SURFACE_CHUNK, additional_lighting_glsl!(), &indirect_chunk, SKIN_LIGHTING_CHUNK, &uniform_chunk, &surface_chunk, &light_chunk, &main_head_chunk] {
 			fragment_shader.push_str(chunk);
@@ -1042,7 +1048,6 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		}
 	}
 	else if is_lit {
-		let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let is_environment = is_harmonics || is_reflection || probe_features.is_some();
 		let lit_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
 		let plain_lighting_chunk = if is_legacy { insert_legacy_lit_lighting(&lit_lighting_chunk, is_environment, is_lightmap) } else { lit_lighting_chunk };
@@ -1086,12 +1091,12 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		let legacy_vertex_body = if is_plain { read_legacy_lit_plain_vertex(is_lightmap) } else { read_vertex_body(LEGACY_LIT_VERTEX_BODY) };
 		let legacy_vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(&legacy_vertex_body, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), LEGACY_LIT_CHARACTER_SHADOW_BODY_ANCHOR, &read_legacy_lit_character_shadow_body()) } else { legacy_vertex_body };
 		let legacy_vertex_head = if is_plain { format!("{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK) } else { vertex_head };
-		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", legacy_vertex_head, legacy_vertex_body), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations });
+		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", legacy_vertex_head, legacy_vertex_body), color_space), fragment_shader: read_surface_fragment(&fragment_shader), attribute_locations });
 	}
 	let solid_vertex_body = if is_vertex_color { format!("{}{}", COLOR_SPACE_CHUNK, replace_shader_anchor(SOLID_VERTEX_BODY, VERTEX_COLOR_OUTPUT_ANCHOR, VERTEX_COLOR_OUTPUT_GLSL)) } else { String::from(SOLID_VERTEX_BODY) };
 	let solid_vertex_body = read_vertex_body(&solid_vertex_body);
 	let vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(&solid_vertex_body, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL) } else { solid_vertex_body };
-	Some(ShaderPassSources { vertex_shader: read_vertex(&format!("{}{}", vertex_head, vertex_body)), fragment_shader: read_fragment(&fragment_shader), attribute_locations })
+	Some(ShaderPassSources { vertex_shader: read_vertex(&format!("{}{}", vertex_head, vertex_body)), fragment_shader: read_surface_fragment(&fragment_shader), attribute_locations })
 }
 
 //==============================================================================

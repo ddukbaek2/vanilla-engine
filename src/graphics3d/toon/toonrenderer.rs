@@ -202,6 +202,7 @@ use crate::graphics3d::meshshaders::{read_legacy_lit_shader, read_lit_mesh_shade
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
+use crate::graphics3d::surfacefield::{lift_surface_fields, rewrite_surface_chunks};
 use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS, SHADER_VARIANT_KEY_SCALE};
 use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
@@ -2729,9 +2730,16 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 		fragment_defines.push_str(&format!("#define {}\n", define_name));
 	}
 	let vertex_chunk = read_material_chunk(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
-	let uniform_chunk = read_material_chunk(material.map(|material| material.get_uniform_chunk()), "");
-	let surface_chunk = read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
-	let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
+	// 표면의 자리와 UV 와 노멀은 전역 변수로 올린다. (조각이 표면을 베껴 쓰면 구조체 그대로, surfacefield.rs)
+	let material_chunks = [
+		read_material_chunk(material.map(|material| material.get_uniform_chunk()), ""),
+		read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK),
+		read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK),
+	];
+	let exact_chunks = rewrite_surface_chunks(&material_chunks, "ToonSurface", "ToonLighting");
+	let is_surface_lifted = exact_chunks.is_some();
+	let [uniform_chunk, surface_chunk, light_chunk] = exact_chunks.unwrap_or(material_chunks);
+	let read_surface_fragment = |fragment_shader: String| -> String { if is_surface_lifted { lift_surface_fields(&fragment_shader, "ToonSurface") } else { fragment_shader } };
 	let instance_chunk = instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
 	let vertex_struct_chunk = if is_morphed { format!("{}{}", TOON_MORPH_GLSL, MORPH_VERTEX_STRUCT_CHUNK) } else { String::from(VERTEX_STRUCT_CHUNK) };
 	let vertex_head = format!("{}{}{}{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, vertex_struct_chunk, vertex_chunk);
@@ -2775,7 +2783,7 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 	let read_depth_fragment = |fragment_shader: &str| insert_added_features(fragment_shader, depth_features, &TOON_DEPTH_FRAGMENT_GLSL_TABLE);
 	ToonProgramSources {
 		solid_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, solid_vertex_body), color_space),
-		solid_fragment_shader: add_color_space_define(&read_fragment(format!("{}{}{}{}{}", solid_fragment_head, uniform_chunk, surface_chunk, light_chunk, solid_fragment_body)), color_space),
+		solid_fragment_shader: add_color_space_define(&read_fragment(read_surface_fragment(format!("{}{}{}{}{}", solid_fragment_head, uniform_chunk, surface_chunk, light_chunk, solid_fragment_body))), color_space),
 		outline_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, outline_vertex_body), color_space),
 		outline_fragment_shader: add_color_space_define(&read_fragment(outline_fragment_shader), color_space),
 		depth_vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_depth_vertex_body(DEPTH_VERTEX_BODY)), color_space),

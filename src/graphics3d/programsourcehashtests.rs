@@ -17,6 +17,7 @@
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
 //!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임, 깊이 림을 켠 프레임, 화면 공간 반사를 켠 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
+//! - 조각 셰이더의 구조체 이름도 본다. 아드레노(Adreno 660, 크롬 159)는 조각 셰이더의 구조체를 highp 여도 16 비트 실수로 담아, 자리나 깊이를 담으면 그 기기에서만 화면이 깨진다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
@@ -55,6 +56,11 @@ const TOON_SET_NAMES: [&str; 4] = ["solid", "outline", "depth", "depthalphatest"
 const DRAW_FEATURE_NAMES: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
 /// 빛 낱말의 이름. (비트 i 가 i 번째)
 const LIGHT_FEATURE_NAMES: [&str; 10] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular"];
+/// 조각 셰이더가 써도 되는 구조체.
+const FRAGMENT_STRUCT_NAMES: [&str; 8] = ["Reflector", "Surface", "Indirect", "Lighting", "ToonSurface", "ToonLighting", "SkinSurface", "SkinLighting"];
+/// 표면 구조체의 이름과, 거기 담지 않는 정밀한 칸. (surfacefield.rs)
+const SURFACE_STRUCT_NAMES: [&str; 3] = ["Surface", "ToonSurface", "SkinSurface"];
+const EXACT_FIELD_NAMES: [&str; 8] = ["normal", "geometryNormal", "localPosition", "worldPosition", "viewDirection", "strandTangent", "uv", "uv1"];
 /// 그릴 판 크기. (원본 시험의 캔버스와 같다)
 const WIDTH: i32 = 64;
 const HEIGHT: i32 = 48;
@@ -116,6 +122,35 @@ fn read_sha256(text: &str) -> String {
 //==============================================================================
 fn read_pair_hash(pair: &(String, String)) -> String {
 	format!("{} {}", read_sha256(&pair.0), read_sha256(&pair.1))
+}
+
+//==============================================================================
+/// 셰이더 글의 구조체. (이름과 중괄호 안의 글, 원본 시험의 정규식과 같은 자리를 찾는다)
+//==============================================================================
+fn read_struct_list(source: &str) -> Vec<(&str, &str)> {
+	let is_name_character = |character: char| character.is_ascii_alphanumeric() || character == '_';
+	let mut struct_list = Vec::new();
+	for (index, keyword) in source.match_indices("struct") {
+		let after = &source[index + keyword.len()..];
+		let named = after.trim_start();
+		if source[..index].ends_with(is_name_character) || named.len() == after.len() {
+			continue;
+		}
+		let name_length = named.find(|character: char| !is_name_character(character)).unwrap_or(named.len());
+		if name_length == 0 {
+			continue;
+		}
+		let body = named[name_length..].trim_start().strip_prefix('{').and_then(|body| body.split_once('}')).map_or("", |(body, _)| body);
+		struct_list.push((&named[..name_length], body));
+	}
+	struct_list
+}
+
+//==============================================================================
+/// 구조체 글에 정밀한 칸이 있는지. (자리, UV, 노멀, 보는 쪽)
+//==============================================================================
+fn has_exact_field(struct_body: &str) -> bool {
+	struct_body.match_indices(';').any(|(index, _)| struct_body[..index].rsplit(|character: char| !character.is_ascii_alphanumeric() && character != '_').next().is_some_and(|field| EXACT_FIELD_NAMES.contains(&field)))
 }
 
 //==============================================================================
@@ -780,6 +815,22 @@ fn program_source_hash_matches_table() {
 		}
 		eprintln!("글을 씀: {}", dump_path.display());
 	}
+	// 조각 셰이더의 구조체. (아드레노는 highp 여도 16 비트 실수로 담는다. 자리와 깊이는 벡터나 행렬로 나른다, 새 구조체는 담는 값이 16 비트로 충분한지 보고 목록에 넣는다)
+	let mut unlisted_struct_names = BTreeSet::new();
+	// 표면의 자리, UV, 노멀, 보는 쪽은 짓는 글에서 구조체 밖에 있다. (surfacefield.rs)
+	let mut exact_field_names = Vec::new();
+	for (name, (_, fragment_source)) in source_table.iter() {
+		for (struct_name, struct_body) in read_struct_list(fragment_source) {
+			if !FRAGMENT_STRUCT_NAMES.contains(&struct_name) {
+				unlisted_struct_names.insert(struct_name);
+			}
+			if SURFACE_STRUCT_NAMES.contains(&struct_name) && has_exact_field(struct_body) {
+				exact_field_names.push(format!("{} {}", name, struct_name));
+			}
+		}
+	}
+	assert!(exact_field_names.is_empty(), "표면의 자리와 UV 와 노멀은 구조체에 담지 않음: {}", exact_field_names.join(", "));
+	assert!(unlisted_struct_names.is_empty(), "조각 셰이더의 구조체는 목록에 있는 것뿐 (아드레노의 16 비트 구조체): {:?}", unlisted_struct_names);
 	let table: BTreeMap<String, String> = source_table.iter().map(|(name, pair)| (name.clone(), read_pair_hash(pair))).collect();
 	let unique_count = table.values().collect::<BTreeSet<_>>().len();
 	eprintln!("프로그램 {} 개 (서로 다른 짝 {} 개)", table.len(), unique_count);
@@ -798,6 +849,19 @@ fn program_source_hash_matches_table() {
 		let different_list = read_different_names(&other_table, &table, "원본에 없음", "러스트에 없음");
 		eprintln!("두 엔진 해시가 다른 이름 {} 개{}", different_list.len(), if different_list.is_empty() { String::new() } else { format!(":\n  {}", different_list.join("\n  ")) });
 	}
+}
+
+//==============================================================================
+/// 구조체 찾기가 이름과 칸을 읽는다. (주석 속 낱말이나 이어진 이름은 구조체가 아니다)
+//==============================================================================
+#[test]
+fn struct_list_reads_names_and_fields() {
+	let source = "struct Surface {\n\tvec3 baseColor;\n\tvec2 uv1;\n};\nuniform float constructed;\nstruct  Ray{ float range; };\n// struct\n";
+	let struct_list = read_struct_list(source);
+	assert_eq!(struct_list.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["Surface", "Ray"]);
+	assert!(has_exact_field(struct_list[0].1));
+	assert!(!has_exact_field(struct_list[1].1));
+	assert!(!has_exact_field("\tvec3 diffuseNormal;\n\tfloat uvScale;\n"));
 }
 
 //==============================================================================

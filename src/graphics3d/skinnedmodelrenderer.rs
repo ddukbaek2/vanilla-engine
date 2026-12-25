@@ -71,6 +71,7 @@ use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
 use crate::graphics3d::skinshader::{insert_skin_shading_defines, SKIN_SHADING_KEYWORD_DEFINE_TABLE};
 use crate::graphics3d::stencilstate::StencilState;
+use crate::graphics3d::surfacefield::lift_surface_fields;
 use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
@@ -229,6 +230,8 @@ pub struct SkinnedModelRenderer {
 	render_origin: [f64; 3],
 	/// 렌더 원점을 뺀 값으로 그리는지.
 	is_relative_pass: bool,
+	/// 엔진 PBR 의 본 패스를 그대로 쓰는지. (그때만 표면의 칸을 전역 변수로 올린다, surfacefield.rs, 받은 소스는 그대로 둔다)
+	is_surface_lifted: bool,
 	/// 본 패스 프래그먼트 원본. (그림자 거르기 변형을 지을 때 앞에 정의를 넣는다)
 	fragment_shader_source: String,
 	/// 본 패스 버텍스 원본.
@@ -359,6 +362,7 @@ impl SkinnedModelRenderer {
 		let shadow_caster_sources = draw_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() }).ok_or_else(|| format!("SkinnedModelRenderer: 셰이더 {} 는 shadowCaster 패스를 내지 않는다", draw_shader.get_name()))?;
 		let resolved_fragment_shader_source = fragment_shader_source.unwrap_or(&forward_sources.fragment_shader);
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
+		let is_surface_lifted = fragment_shader_source.is_none() && Rc::ptr_eq(&draw_shader, &read_lit_shader());
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
 		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION | VARIANT_LIGHT_PROBE | VARIANT_REFLECTION_PROBE | VARIANT_REFLECTION_PROBE_BLENDING | VARIANT_REFLECTION_PROBE_BOX_PROJECTION } else { 0 };
@@ -371,7 +375,7 @@ impl SkinnedModelRenderer {
 		light_environment.set_light([0.0, -1.0, 0.0], DEFAULT_SUN_COLOR, DEFAULT_SKY_COLOR, DEFAULT_GROUND_COLOR);
 		let is_common = !is_source_replaced && shader.is_none();
 		let program_use = Rc::new(ProgramUse::default());
-		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source)?;
+		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &SkinnedModelRenderer::read_drawn_fragment_shader_source(is_surface_lifted, fragment_shader_source.clone()))?;
 		let depth_shader_program = ShaderProgram::new(gl, &shadow_caster_sources.vertex_shader, &shadow_caster_sources.fragment_shader)?;
 		let (shader_program, depth_shader_program) = if is_common { (shader_program.watch_use(program_use.clone()), depth_shader_program.watch_use(program_use.clone())) } else { (shader_program, depth_shader_program) };
 		let common_path = if is_common {
@@ -408,6 +412,7 @@ impl SkinnedModelRenderer {
 			fog_range: DEFAULT_FOG_RANGE,
 			render_origin: [0.0; 3],
 			is_relative_pass: false,
+			is_surface_lifted,
 			fragment_shader_source,
 			vertex_shader_source,
 			filter_shader_program_list: RefCell::new(Vec::new()),
@@ -1247,6 +1252,13 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
+	/// 짓는 본 패스 프래그먼트 읽기. (엔진 PBR 이면 표면의 자리와 UV 와 노멀을 전역 변수로 올린 글, 변형까지 넣은 프래그먼트를 받는다)
+	//==============================================================================
+	fn read_drawn_fragment_shader_source(is_surface_lifted: bool, fragment_shader_source: String) -> String {
+		if is_surface_lifted { lift_surface_fields(&fragment_shader_source, "Surface") } else { fragment_shader_source }
+	}
+
+	//==============================================================================
 	/// 거르기 변형 프로그램 꺼내기. (원본 readFilterShaderProgram, 처음 부를 때 짓는다, 짓지 못하면 한 번 알리고 기본 프로그램)
 	//==============================================================================
 	fn read_filter_shader_program(&self, gl: &GlContext, variant_mask: u32) -> Rc<ShaderProgram> {
@@ -1267,6 +1279,7 @@ impl SkinnedModelRenderer {
 				base_source
 			}
 		};
+		let base_source = SkinnedModelRenderer::read_drawn_fragment_shader_source(self.is_surface_lifted, base_source);
 		let fragment_shader_source = match base_source.find('\n') {
 			Some(line_end) if base_source.starts_with("#version") => {
 				format!("{}{}{}", &base_source[..=line_end], define_text, &base_source[line_end + 1..])
