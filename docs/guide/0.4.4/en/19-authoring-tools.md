@@ -10,7 +10,7 @@ This chapter covers how the Rust version loads files made by the authoring tools
 | Timeline Editor | [Open](https://vanillapunch.com/tools/editor/timelineeditor/) | `.timeline.json` (default name `titlecard.timeline.json`) | `Timeline::load_from_text`, `load_from_url`, `create_from_json_asset` |
 | Particle Editor | [Open](https://vanillapunch.com/tools/editor/particleeditor/) | `.vfx.json` (default name `effect.vfx.json`) | `ParticleSystem::apply_description` |
 | Visual Editor | [Open](https://vanillapunch.com/tools/editor/visualeditor/) | `scenes/*.scene.json`, `prefabs/*.prefab.json` | `UIDocument::from_json_text` |
-| Scene Viewer | [Open](https://vanillapunch.com/tools/editor/sceneviewer/) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" chapter) |
+| Scene Viewer | [Download](https://github.com/ddukbaek2/vanilla.js/blob/release/tools/sceneviewer/sceneviewer.html) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" chapter) |
 
 - Each editor is `tools/<tool name>/<tool name>.html` in the [vanilla.js repository](https://github.com/ddukbaek2/vanilla.js). It is a build that bundles the engine into one file, so it works when opened as a file without a server.
 - The UI Editor, Timeline Editor, and Particle Editor save through a browser download. The Visual Editor writes straight into a folder opened with the folder picker in Chromium-based browsers, and uses a download in other browsers.

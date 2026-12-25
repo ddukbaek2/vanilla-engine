@@ -9,7 +9,7 @@ The engine repository holds four tools. They are not part of the engine library 
 | `gdkpackage` | Packs a game folder into an Xbox PC package (the "Xbox PC" chapter) |
 | `licenses` | Builds the third-party license notice file for the dependent crates (the license section of the "vanilla-engine" chapter) |
 
-The authoring tools for building UI, particles, timelines and scenes live in the original vanilla.js repository, and the Rust port reads the files those tools save as they are. The Scene Viewer ([Open](https://vanillapunch.com/tools/editor/sceneviewer/), `tools/sceneviewer` in the original repository), which shows and edits 3D scene files (`.scene3d.json`), is also a web tool both engines share, and Rust reads those files with `Scene3D`.
+The authoring tools for building UI, particles, timelines and scenes live in the original vanilla.js repository, and the Rust port reads the files those tools save as they are. The Scene Viewer ([Download](https://github.com/ddukbaek2/vanilla.js/blob/release/tools/sceneviewer/sceneviewer.html), `tools/sceneviewer` in the original repository), which shows and edits 3D scene files (`.scene3d.json`), is also a web tool both engines share, and Rust reads those files with `Scene3D`.
 
 ## apidoc
 
