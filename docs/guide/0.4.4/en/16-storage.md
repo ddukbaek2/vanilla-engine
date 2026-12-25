@@ -1,6 +1,6 @@
 # Storage
 
-This chapter covers how to keep values that must survive a restart, such as settings, high scores, and progress. It walks through `LocalStorage`, which reads and writes one value per key, and `PersistedStore`, which keeps one state object as JSON under a single key and notifies you when it changes.
+This chapter covers how to keep values that must survive a restart, such as settings, high scores, and progress. It walks through `LocalStorage`, which reads and writes one value per key, `PersistedStore`, which keeps one state object as JSON under a single key and notifies you when it changes, `SaveGameManager`, which saves per slot, and `PlatformService`, which connects a store's accounts and cloud saves.
 
 Where values end up depends on the platform. On the web (wasm32) it is the browser's `window.localStorage`, as in the original, and on the desktop it is a single `localstorage.json` file in the app folder. Game code is the same either way.
 
@@ -337,7 +337,71 @@ assert_eq!(save_game_manager.list_slots()[0].name, "Forest Gate");
 - When the save format changes, raise the version number given at creation and add `add_migration(old_version, function)`. Loading an old save calls them one version at a time.
 - Set the slot, the interval and the data provider with `set_autosave`, and call `update(elapsed_seconds)` every frame to save automatically.
 - Both engines write the same format and can read each other's saves.
-- `vanilla::experimental::savegame` from 0.4.2 and earlier remains as the same thing for this version only. Change it to `vanilla::SaveGameManager`.
+- To keep files in a folder you choose on desktop, call `set_storage(Box::new(FolderSaveStorage::new(folder)))`. To keep them in the cloud, plug in the storage the platform service gives. (below)
+- `vanilla::experimental::savegame` from 0.4.2 and earlier is gone. Use `vanilla::SaveGameManager`.
+
+## Platform services (PlatformService)
+
+This is one form for a store's and a device's accounts, achievements and cloud saves. The SDK that differs from store to store is hidden behind a type that implements the `PlatformService` trait, and the game calls the same functions on every store. The engine includes an Xbox PC implementation (the "Xbox PC" chapter). The game or a platform crate builds the others.
+
+```rust
+use std::rc::Rc;
+use vanilla::{Engine, EngineConfiguration, MemorySaveStorage, PlatformService, PlatformServiceError, PlatformSignInMode, PlatformUser, Promise, SaveStorage};
+
+// Call the store SDK inside these functions. What is left out answers NotSupported.
+struct StorePlatformService {
+	user: Option<PlatformUser>,
+}
+
+impl PlatformService for StorePlatformService {
+	fn get_name(&self) -> &str {
+		"store"
+	}
+
+	fn sign_in(&mut self, _sign_in_mode: PlatformSignInMode) -> Promise<Result<PlatformUser, PlatformServiceError>> {
+		let user = PlatformUser { id: String::from("1000"), display_name: String::from("Player"), is_guest: false };
+		self.user = Some(user.clone());
+		Promise::resolved(Ok(user))
+	}
+
+	fn get_signed_in_user(&self) -> Option<PlatformUser> {
+		self.user.clone()
+	}
+
+	fn request_save_storage(&mut self) -> Promise<Result<Box<dyn SaveStorage>, PlatformServiceError>> {
+		Promise::resolved(Ok(Box::new(MemorySaveStorage::new()) as Box<dyn SaveStorage>))
+	}
+}
+
+let engine = Engine::new(EngineConfiguration::new());
+engine.set_platform_service(Box::new(StorePlatformService { user: None })).unwrap();
+let user_name = Rc::new(std::cell::RefCell::new(String::new()));
+let task_user_name = user_name.clone();
+engine.spawn_task(move |mut engine_context| async move {
+	let sign_in = engine_context.with(|engine| engine.with_platform_service(|service| service.sign_in(PlatformSignInMode::Silent)));
+	if let Some(sign_in) = sign_in {
+		if let Ok(user) = sign_in.await {
+			*task_user_name.borrow_mut() = user.display_name;
+		}
+	}
+});
+assert_eq!(*user_name.borrow(), "Player");
+engine.remove_platform_service();
+```
+
+| Function | What it does |
+| --- | --- |
+| `initialize()`, `update()`, `shutdown()` | Called when the engine plugs it in, every frame, and when it ends or is removed |
+| `sign_in(sign_in_mode)` | `PlatformSignInMode::Silent` signs in as the default user with no screen, and `AllowUi` shows the platform's sign-in screen if there is none |
+| `get_signed_in_user()` | The current user (`id`, `display_name`, `is_guest`). `None` if there is none |
+| `take_user_changed()` | Whether the user changed outside the game since the last call. When true, the engine announces `PageEvent::UserChanged` |
+| `set_achievement_progress(achievement_id, progress_percent)` | Progress of an achievement (0 to 100, unlocked at 100) |
+| `request_save_storage()` | The cloud save storage (`Box<dyn SaveStorage>`). Give it to `SaveGameManager::set_storage` |
+
+- Everything you wait for is a `Promise`, and a failure is `Err(PlatformServiceError)`. Tell the causes apart with `error.kind`. (`NotSupported`, `NotAvailable`, `NotInitialized`, `NotConfigured`, `NotSignedIn`, `Cancelled`, `Failed`)
+- Use the plugged-in service with `engine.with_platform_service(|service| ...)`. It is `None` if nothing is plugged in. Do not take the service out again inside that function. Carry the `Promise` out and wait for it there.
+- If it fails to start, `set_platform_service` does not plug it in and gives `Err`. Build the game so that it runs without a platform service.
+- When the user changes, the progress you are holding no longer belongs to the new user. Go back to the first screen, sign in again and get the storage again.
 
 ## Removing data
 
@@ -364,4 +428,4 @@ During development you can view, add, edit, and remove keys and values in the Lo
 
 ## Related types
 
-LocalStorage, LocalStorageBackend, PersistedStore, PersistedStoreSubscription, DevTools, SaveGameManager, SaveSlotOptions, SaveStorage, MemorySaveStorage
+LocalStorage, LocalStorageBackend, PersistedStore, PersistedStoreSubscription, DevTools, SaveGameManager, SaveSlotOptions, SaveStorage, MemorySaveStorage, FolderSaveStorage, PlatformService, PlatformUser, PlatformSignInMode, PlatformServiceError, PlatformServiceErrorKind

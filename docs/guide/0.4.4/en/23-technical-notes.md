@@ -22,7 +22,7 @@ Here is how vanilla-engine solves the problems you meet when building a game eng
 
 **Reflection built at compile time.** vanilla.js scans an object's prototype at run time to find get, is, and set functions and uses them for UI document saving and the inspector. Rust has no run-time reflection, so code is generated at compile time, like Unreal's UHT or Qt's moc. The procedural macro `#[vanilla::reflect]` produces the function list of the impl block and the code that calls those functions, and getters of a form that cannot be turned into a value are picked out and skipped with autoref specialization. The saved result matches the JSON vanilla.js writes, down to keys, order, and values.
 
-**Platform layer separation.** Windows, GL, input, the main loop, file reading, and audio exist only in `platform/desktop` and `platform/web`, and the engine core does not depend on the platform. A new platform needs only a module added to this layer.
+**Platform layer separation.** Windows, GL, input, the main loop, file reading, and audio exist only in `platform/desktop` and `platform/web`, and the engine core does not depend on the platform. A device that cannot have its implementation in this repository is plugged in by a separate crate that implements the `ExternalPlatform` trait. (the "Attaching an External Platform" chapter)
 
 ## Performance
 

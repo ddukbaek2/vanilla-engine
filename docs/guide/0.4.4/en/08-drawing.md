@@ -186,12 +186,15 @@ fn main() {
 
 `examples/assets/atlas/icons.png` is a 128 x 128 icon sheet included in the repository. Request the image in `load` and hand it over with `track_asset`; then take it out with `get_image()` in `initialize`, which is called after loading finishes. (the "Assets" chapter)
 
-- `Sprite::create_with_image(image)` and `set_image(Some(image))` take an `Rc<Image>`. The image is stretched to the node's content size. With `set_image(None)` it fills a color rectangle.
+- `Sprite::create_with_image(image)` and `set_image(Some(image))` take an `Rc<Image>`. The live image of a render target (`RenderTarget::get_color_image`) and the image of a compressed texture (`CompressedTexture::get_image`) are the same `Image`. The image is stretched to the node's content size. With `set_image(None)` it fills a color rectangle.
 - `set_image_rect(rect)` draws only one piece of the image. (in pixels, from the image's top left) `Rect::zero()` means the whole image. `set_frame(Some(&frame))` applies a `Frame` (an image and a region) at once. (`SpriteAtlas` is in the "Assets" chapter)
 - `set_sprite_draw_mode(mode)`: `SpriteDrawMode::Simple` (default, stretch), `SpriteDrawMode::Sliced` (nine slice), `SpriteDrawMode::Tiled` (repeats the piece at its own size to fill, clipping what overflows).
 - `Sliced` takes the border thickness from `set_nine_slice(rect)`. The rectangle's `x` is the left, `y` the top, `width` the right and `height` the bottom thickness. `Sliced` uses the whole image and ignores the image rect. If the content size is smaller than the sum of the borders, nothing is drawn.
+- `set_nine_slice_scale(scale)` is a multiplier on the drawn thickness of the border (1 by default). For a panel image made at double size, give 0.5 to draw the crisp border at half thickness. 0 or less stretches only the middle with no border. `UIImageView` has the same function, and for direct drawing use `graphic.draw_image_with_image_rect_and_nine_slice_scale`.
 - When the alpha of `set_color(color)` is above 0, that color is laid over only the image's shape (its opaque parts) at the alpha ratio.
 - `set_horizontal_flip` and `set_vertical_flip` flip around the left edge (top edge) of the content area, so the image is drawn outside the content area to the left (top). To flip in place, give the node a negative local scale. (`set_local_scale_xy(-1.0, 1.0)`, which flips around the pivot)
+
+![Three nine-slice draws of a 192 x 192 panel image at the same size: with scale 1, 0.5 and 0.25 the border gets thinner](../images/nine-slice-scale.webp)
 
 ```rust
 use vanilla::{BlendMode, Image, Rect, Sprite, SpriteDrawMode, Vector2};
@@ -205,6 +208,8 @@ assert_eq!(sprite.get_sprite_blend_mode(), BlendMode::Normal);
 sprite.set_sprite_draw_mode(SpriteDrawMode::Sliced);
 sprite.set_nine_slice(Rect::create(16.0, 16.0, 16.0, 16.0));
 assert_eq!(sprite.get_nine_slice().size.x, 16.0);
+sprite.set_nine_slice_scale(0.5);
+assert_eq!(sprite.get_nine_slice_scale(), 0.5);
 
 sprite.set_horizontal_flip(true);
 assert_eq!(sprite.get_flip(), Vector2::create(-1.0, 1.0));
@@ -340,9 +345,46 @@ assert_eq!(text.get_text_render_mode(), TextRenderMode::DistanceField);
 ```
 
 - `Graphic::set_text_render_mode` applies to the whole game, and `set_text_render_mode` of `Text`, `RichText` and `UILabel` applies to that text only. A component starts as `TextRenderMode::Inherit` (follow the whole), and the whole starts as `TextRenderMode::Bitmap`.
-- The text color, the stroke color and width, and bold use the same functions in both modes. There are no controls for glyph weight or softness that belong to the distance field alone.
+- The text color, the stroke color and width, and bold use the same functions in both modes. The distance field can also take a stroke weight and an edge softness of its own. (below)
 - On desktop, the distance field uses the font outline as it is, so Windows, macOS and Linux give the same shapes. The operating system's hinting of small text does not apply, so small text can look thinner than baked text.
 - Glyphs with their own colors, such as emoji, are drawn as images in distance field mode too.
+
+Adjust the stroke weight with `set_text_weight` and the edge softness with `set_text_softness`. The values are ratios of the font size, so they feel the same at any font size and screen scale. A weight of 0.05 makes the strokes 5% of the font size thicker, and a negative value makes them thinner.
+
+![Distance field text: the top row has weights -0.03, 0, 0.03 and 0.06, and the bottom row has softness 0, 0.03 and 0.06 and a shadow made by laying a soft copy underneath](../images/text-weight-softness.webp)
+
+```rust
+use vanilla::{Color, Graphic, Text, TextRenderMode};
+
+// For one text only.
+let mut text = Text::new();
+text.set_text("A little heavier");
+text.set_text_render_mode(TextRenderMode::DistanceField);
+assert_eq!(text.get_text_weight(), None);
+text.set_text_weight(Some(0.03));
+text.set_text_softness(Some(0.02));
+assert_eq!(text.get_text_weight(), Some(0.03));
+
+// Or directly, with a soft copy below as a shadow.
+fn draw_title(graphic: &mut Graphic) {
+	graphic.push_state();
+	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	graphic.set_font_string("bold 40px default");
+	graphic.set_text_softness(0.08);
+	graphic.set_fill_color(Color::create_from_bytes(48, 96, 192, 255));
+	graphic.draw_fill_text("Soft shadow", 63.0, 183.0);
+	graphic.set_text_softness(0.0);
+	graphic.set_fill_color(Color::white());
+	graphic.draw_fill_text("Soft shadow", 60.0, 180.0);
+	graphic.pop_state();
+}
+```
+
+- The `Graphic` values are 0 at first and apply to everything. For `Text`, `RichText` and `UILabel` the first value is `None`, which follows the `Graphic` value, and giving `Some(number)` applies it to that text only.
+- Nothing is rebaked and batching is not interrupted. You can move the values every frame.
+- The spacing between glyphs and the line breaks stay as they are, and only the strokes change. The outline grows outward with the glyph, so its visible width stays the same.
+- Values beyond the distance the distance field holds stop at the limit. The sum of weight and softness is applied up to 0.16 for 32 pixel text on screen and 0.078 for 64 pixel text.
+- It does not apply to baked text (`TextRenderMode::Bitmap`).
 
 ## RichText
 
@@ -727,6 +769,30 @@ Like the original, get `Graphic` from `engine.get_graphic_mut()` and set these i
 - `set_image_smoothing_enabled(false)`: stretches images with the nearest pixel. Pixel art games use this. (on by default)
 - `set_image_mipmap_enabled(true)`: reduces shimmering when large images are drawn much smaller. (off by default)
 - `set_batching_enabled`, `set_culling_enabled`: batching and off-screen culling. Both are on by default. Culling skips drawing a node's components while it is off screen only when every enabled component of the node reports its drawn rectangle. Children are judged separately.
+- `set_dynamic_atlas_enabled(true)`: gathers small images loaded one by one into a few textures and draws them from there. (off by default, below)
+
+### Screens with many small images (run time atlas)
+
+Batching is interrupted every time the image changes. A bag or shop screen that receives its icons one by one gathers them automatically at the first draw and draws them in one go when you turn on the run time atlas. Images that can be packed ahead of time are better packed with `SpriteAtlas` (the "Assets" chapter) first.
+
+```rust,no_run
+use std::rc::Rc;
+use vanilla::{Graphic, Image, Vector2};
+
+fn draw_icons(graphic: &mut Graphic, icon_list: &[Rc<Image>]) {
+	// Calling it every frame costs nothing. It is usually set once at the start.
+	graphic.set_dynamic_atlas_enabled(true);
+	for (index, icon) in icon_list.iter().enumerate() {
+		graphic.draw_image(icon, Vector2::create(index as f64 * 40.0, 20.0), Vector2::create(32.0, 32.0));
+	}
+	println!("{} {} {}", graphic.get_dynamic_atlas_page_count(), graphic.get_dynamic_atlas_image_count(), graphic.get_last_frame_draw_call_count());
+}
+```
+
+- The size of images to gather is set with `set_dynamic_atlas_maximum_image_size` (the longer side, 256 by default), and the size of one page with `set_dynamic_atlas_page_size` (2048 by default). One 2048 page is 16 MiB of GPU memory, and at most 4 pages are used.
+- Images given by a canvas, render target images, compressed images, and draws with smoothing off or mipmaps on are not gathered and are drawn as before.
+- Gathered images do not release their CPU pixels. Main memory use grows by that much.
+- The picture is the same when it is on. If `get_last_frame_draw_call_count()` does not drop compared with before you turned it on, there is no reason to keep it on.
 
 ## Things to watch out for
 
@@ -734,6 +800,7 @@ Like the original, get `Graphic` from `engine.get_graphic_mut()` and set these i
 - `Sprite` accepts only `Rc<Image>`. There is no equivalent of the original's `HTMLImageElement` or canvas. To build an image from pixels, use `Image::create_from_pixels(width, height, pixels)`.
 - Color strings must start with `"#..."` or `"rgb..."`. Strings in any other form become white. (`Paint`, `Text` and `Graphic` all take `impl Into<Color>` and follow the same rule)
 - Draw modes and blend modes are given as the `SpriteDrawMode` and `BlendMode` enums, not as strings as in the original. Convert names that arrive as strings, such as from JSON, with `BlendMode::from_name`.
+- The bends of joined lines and borders are joined with a point. (the same as Canvas2D `lineJoin` set to `miter`) Even when drawn with a translucent color, the bends do not overlap and darken. A bend sharper than 168.5 degrees is cut off instead.
 - Shader blended modes cost an area copy per draw and are not batched, so heavy use slows things down.
 - Text is baked into a texture per string and style and kept in a cache. (limit of 512 entries; the least recently used are dropped first) Glyphs are baked in white and the color is multiplied in when drawing, so a color change alone does not rebake, but text that changes often, such as a number that changes every frame, is rebaked on every change.
 - On desktop the engine shapes and bakes text itself; on the web it bakes with the browser's Canvas2D like the original. Even with the same font, glyph shapes can differ slightly at the pixel level.

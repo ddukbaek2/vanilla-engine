@@ -14,11 +14,11 @@ What the engine is made of, what holds what, and in what order a frame runs. Thi
 | `effect` | `ParticleSystem`, `ShaderSprite`, `ScreenEffect`, `TrailRenderer`, `HeatHazeEffect` |
 | `misc` | Game helpers such as `Camera2D`, `PathFinder`, `Collision2D`, `LocalStorage`, `Localization`, `DialogueRunner`, `DevTools` |
 | `animation` | `Timeline`, `Animator`, `Action` |
-| `graphics3d` | `SkinnedModel`, `SkinnedModelRenderer`, `HumanSkinRenderer`, `Material`, `ShadowMap`, `RenderTarget`, bloom, AO, SSS, `Camera3D`, toon 3D (`graphics3d/toon`) |
+| `graphics3d` | `DrawQueue3D`, `Renderer3D`, materials (`MaterialBase`, `LitMaterial`, `UnlitMaterial`), scene lights (`LightEnvironment`, `EnvironmentMap`, probes, lightmaps), `ShadowMap`, `ShadowAtlas`, `PostProcessStack`, `ScreenOutline`, `SkinnedModel`, `SkinnedModelRenderer`, `HumanSkinRenderer`, `RenderTarget`, bloom, AO, SSS, `Camera3D`, toon 3D (`graphics3d/toon`) |
 | `ui` | UI widgets, window stacking, `UIDocument`, `UINode`, `UIScene`, auto layout (`LayoutSolver` and others) |
 | `game` | `GameScene`, `GameSceneBase` (a scene for games with a loading screen, touch routing, safe area, fades and developer tools) |
 | `web` | `WebSocketClient`, `Pane` |
-| `platform` | Windows, GL context, input events, frame loop, asset byte loading, sound. Desktop (winit, glutin) and web (canvas, WebGL2) |
+| `platform` | Windows, GL context, input events, frame loop, asset byte loading, sound. Desktop (winit, glutin) and web (canvas, WebGL2), the branch an outside crate plugs in (`ExternalPlatform`), and `PlatformService` for accounts and achievements |
 
 - `src/lib.rs` re-exports the public names at the crate root, so you write `use vanilla::{Engine, Scene, SceneBase};`. Module paths (such as `vanilla::core::scene::SceneAny`) also work.
 - As in the original, layers depend only upward. (`base` ← `core` ← upper layers such as `resource`, `effect`, `misc`) `platform` sits under `core` and provides the window, GL and input; the engine core does not know the platform.
@@ -185,7 +185,7 @@ Renaming and ownership rules from the porting side are in the "Porting from vani
 
 - The version number moves together with vanilla.js (continued from 0.3.2). The current version is at the top of [UPDATE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md).
 - Of the original 200 files in vanilla.js, 182 have been ported. (176 with the same name, 6 merged into other files) The other 18 are empty files, dead code, or things Rust's standard library handles (collections, object model helpers), so they were left out on purpose. The list and reasons are in chapter 9 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).
-- `vanilla::experimental` is the place for drafts of features after 0.4.0. (The same place as the `Experimental` namespace in vanilla.js, and the API may change) Features that have grown up are moved to their proper modules and exported directly. The drafts now are five: 2D physics, tilemap, 2D skeleton, spatial sound, and spatial partitioning (spatial).
+- `vanilla::experimental` is the place for drafts of features after 0.4.0. (The same place as the `Experimental` namespace in vanilla.js, and the API may change) Features that have grown up are moved to their proper modules and exported directly. The drafts now are eight: 2D physics, 3D physics, 3D navigation mesh, the higher level features of 3D skeleton animation, tilemap, 2D skeleton, spatial sound, and spatial partitioning (spatial).
 - The two engines have no feature gap. What truly cannot be matched because of language or platform, and the forms chosen to suit Rust, are collected in chapter 10 of [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md).
 - The macOS (Apple silicon) desktop and Chrome were run and checked on this repository's local machine. Windows and Linux (X11, Wayland) are checked with a GitHub Actions run (workflow_dispatch) before each release.
 - The platform check on GitHub Actions (`.github/workflows/platforms.yml`) runs the tests and captures the examples on Windows Server 2025 and Ubuntu 26.04 (Xvfb for X11, weston headless for Wayland). It is run by hand only (workflow_dispatch). macOS is checked on a local machine, so no macOS runner is used. The machines have no GPU, so Windows and Linux draw with Mesa llvmpipe software GL, and sound goes through virtual devices (PulseAudio, VB-CABLE, Background Music). Everything compared is Chrome on the same machine.

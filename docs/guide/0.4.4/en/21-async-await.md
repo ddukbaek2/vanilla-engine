@@ -108,7 +108,7 @@ assert_eq!(title_scene.greeting, "hello");
 | `TaskHandle` | The `spawn_task` functions | `()` (when that task finishes) |
 | Scene loading and unloading | `engine.load_scene_async(scene)`, `unload_scene_async(scene)`, `unload_all_scenes_async()` | `SceneId`, `()`, `()` |
 | Dialogs, clipboard, frame capture | `engine.alert_async`, `confirm_async`, `prompt_async`, `read_clipboard_text_async`, `request_frame_capture_async(frame_number)` | `()`, `bool`, `Option<String>`, `Option<String>`, `Vec<u8>` (PNG) |
-| 3D and timelines | `FbxLoader::load_from_url`, `Material::load_image_description`, `SkinnedModel::load_from_url_async`, `load_from_fbx_url_async`, `add_animations_from_fbx_url`, `Timeline::load_from_url` | `Result<..., String>` for each |
+| 3D and timelines | `FbxLoader::load_from_url`, `LitMaterial::load_image_description`, `SkinnedModel::load_from_url_async`, `load_from_fbx_url_async`, `add_animations_from_fbx_url`, `Timeline::load_from_url` | `Result<..., String>` for each |
 
 - An asset you have already called `load` on can also be waited for with `wait_for_load()` (the `Asset` trait, `SpriteAtlas`, `AssetLoader`, `SoundSystem`, `BuildInfo`, `AudioAsset`).
 - `wait::seconds` is wall-clock time, like the original `setTimeout`. It is not multiplied by the time scale (`time_scale`) and is measured from the moment it is called. Even 0 seconds skips one polling turn before finishing. `wait::next_frame` finishes in the next polling turn.

@@ -1,16 +1,25 @@
 # Tools
 
-The only tool in the engine repository is `apidoc`, which extracts API documentation data and checks the documentation. The authoring tools for building UI, particles, timelines and scenes live in the original vanilla.js repository, and the Rust port reads the files those tools save as they are.
+The engine repository holds four tools. They are not part of the engine library that is distributed.
+
+| Tool | What it does |
+| --- | --- |
+| `apidoc` | Extracts the API documentation data and checks the documentation (below) |
+| `lightbaker` | Bakes lightmaps and light probes (the "3D" chapter) |
+| `gdkpackage` | Packs a game folder into an Xbox PC package (the "Xbox PC" chapter) |
+| `licenses` | Builds the third-party license notice file for the dependent crates (the license section of the "vanilla-engine" chapter) |
+
+The authoring tools for building UI, particles, timelines and scenes live in the original vanilla.js repository, and the Rust port reads the files those tools save as they are.
 
 ## apidoc
 
 A tool that extracts the engine API documentation data (JSON). It is the workspace crate `vanilla-engine-apidoc` and uses the same data format as `tools/apidoc.cjs` in the original vanilla.js. Run it from the engine repository root.
 
 ```bash
-cargo run -p vanilla-engine-apidoc -- 0.4.1
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --check
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --missing
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --gaps --only src/ui/
+cargo run -p vanilla-engine-apidoc -- 0.4.4
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --check
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --missing
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --gaps --only src/ui/
 ```
 
 | Mode | What it does |

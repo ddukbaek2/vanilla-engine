@@ -213,7 +213,7 @@ assert!(!timeline.is_playing());
 - Notifications: `set_marker_handler`, `set_event_handler`, and `set_complete_handler` receive the timeline itself last, as in the original, followed by the node tree. Completion fires when the end is reached without looping. Handlers cannot borrow the scene, so put shared values in `Rc<RefCell>`.
 - For documents with sound nodes, instead of the original `Timeline.setAudioManager`, call `load_sounds(node_tree, engine)` once after building the stage to load an audio asset for each sound.
 
-The detailed rules for tracks, easing, and keys are covered in the "Tweens, Animation, and Timelines" chapter.
+The detailed rules for tracks, easing, and keys are covered in the "Tweens and Timelines" chapter.
 
 ## Using Particle Editor assets
 
@@ -479,16 +479,25 @@ Detailed usage is covered in the "Assets" chapter.
 
 ## Command-line tools
 
-The only command-line tool in the Rust repository is `vanilla-engine-apidoc`, which extracts the API documentation data. Full usage is in [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/dev/tools/TOOLS.md).
+The command-line tools in the Rust repository are workspace crates. Full usage is in [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md).
 
 ```bash
-cargo run -p vanilla-engine-apidoc -- 0.4.1
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --check
+cargo run --release -p vanilla-engine-lightbaker -- room.json --out assets/room
+cargo run -p vanilla-engine-gdkpackage -- gdk.json --content dist/mygame --gdk C:\GDK --out dist/package
+cargo run -p vanilla-engine-licenses -- --manifest-path ../mygame/Cargo.toml --out ../mygame/dist/THIRD_PARTY_LICENSES.txt
+cargo run -p vanilla-engine-apidoc -- 0.4.4
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --check
 cargo test --doc -p vanilla-engine-apidoc
 ```
 
-- The first line writes `docs/api/<version>.json` from the doc comments in the engine source. The data format is the same as vanilla.js's `apidoc.cjs`.
-- `--check` checks the data format and this guide (whether the ko and en file names and code blocks match).
+| Tool | Result | Used for |
+| --- | --- | --- |
+| `vanilla-engine-lightbaker` | A folder of baked lightmaps, directional lightmaps and light probes from the scene data written by `LightBakeScene` | `LightmapBake` in both engines (the "3D" chapter) |
+| `vanilla-engine-gdkpackage` | An Xbox PC package of the game folder | The Microsoft Store (the "Xbox PC" chapter) |
+| `vanilla-engine-licenses` | A third-party license notice file for the crates the game uses | The game's distribution |
+| `vanilla-engine-apidoc` | `docs/api/<version>.json` extracted from the doc comments in the engine source. The data format is the same as vanilla.js's `apidoc.cjs` | The documentation site |
+
+- `--check` of `vanilla-engine-apidoc` checks the data format and this guide (whether the ko and en file names and code blocks match).
 - `cargo test --doc -p vanilla-engine-apidoc` compiles and runs this guide's rust code blocks as doctests.
 
 The vanilla.js command-line tools run on Node.js, and of their outputs the Rust version uses the two in the table above. `SpriteAtlas` reads the atlases from `atlas.cjs`, and `AudioAsset` reads the `.webm` files from `webm.cjs`. `project.cjs` (bundling with esbuild) and `mangle.cjs` (shortening names in bundled JavaScript) are for JavaScript builds and have no use in the Rust version. Desktop builds of the Rust version use `cargo build`, and web builds use `cargo build --target wasm32-unknown-unknown`. (See the "Project Setup" chapter.)

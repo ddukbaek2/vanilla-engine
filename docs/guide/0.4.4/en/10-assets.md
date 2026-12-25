@@ -1,6 +1,6 @@
 # Assets
 
-This chapter covers loading images, text, JSON, binary data, fonts, and sounds for use in the engine. It goes through the asset structs that load one asset each (`ImageAsset`, `TextAsset`, `JsonAsset`, and so on), `AssetLoader`, which loads many assets together and reports progress and a failure list, `LoadingProgress`, which moves a loading bar smoothly, and `SpriteAtlas`, which picks packed images by name.
+This chapter covers loading images, text, JSON, binary data, fonts, and sounds for use in the engine. It goes through the asset structs that load one asset each (`ImageAsset`, `TextAsset`, `JsonAsset`, and so on), `AssetLoader`, which loads many assets together and reports progress and a failure list, `LoadingProgress`, which moves a loading bar smoothly, compressed textures that reduce GPU memory, and `SpriteAtlas`, which picks packed images by name.
 
 ## Loading in the scene's create
 
@@ -280,7 +280,7 @@ fn main() {
 
 - The `load_font` functions return a `FontLoadHandle`. Awaiting it finishes once the font is in the font list (or with the reason, if loading or adding failed). `track_asset` waits only for the bytes, but the font is added at the start of the very next frame, so it is already there in `initialize` 0.3 seconds later.
 - Calling `load_font` again on a `FontAsset` that already has a request returns that handle. `unload(engine)` removes the face from the font list, like the original.
-- The default fonts the engine starts with (`default_font_paths`, `default_font_bytes`, `default_font_url`) and fonts for several languages are covered in the "Language Packs" chapter.
+- The default fonts the engine starts with (`default_font_paths`, `default_font_bytes`, `default_font_url`) and fonts for several languages are covered in the "Languages" chapter.
 
 ## Sounds
 
@@ -528,6 +528,38 @@ assert!(image_asset.get_image().is_none());
 assert_eq!(image_asset.get_image_size().x, 0.0);
 ```
 
+## GPU compressed textures (KTX2)
+
+A png or webp file is small, but it is unpacked to 4 bytes per pixel on the GPU. A Khronos KTX2 file is uploaded as it is compressed, which cuts GPU memory to between a quarter and a sixteenth. Use it in games with many large backgrounds. A few small icons are fine as png.
+
+Each device accepts different formats. Desktop takes BC, and mobile web takes ASTC and ETC2. Prepare a file for each format and pick the first one the device accepts with `CompressedTexture::select_format`. Keep a png as well for devices that accept none.
+
+```rust,no_run
+use std::rc::Rc;
+use vanilla::{CompressedTexture, CompressedTextureFormat, Graphic, Image, Sprite};
+
+fn select_panel_path(graphic: &Graphic) -> String {
+	let format_list = [CompressedTextureFormat::Bc7, CompressedTextureFormat::Astc4x4, CompressedTextureFormat::Etc2Rgba8];
+	match CompressedTexture::select_format(graphic.get_gl(), &format_list) {
+		Some(format) => format!("images/panel.{}.ktx2", format.get_name()),
+		None => String::from("images/panel.png"),
+	}
+}
+
+// The bytes come from a BlobAsset or Engine::request_asset_bytes.
+fn set_panel_image(sprite: &mut Sprite, bytes: &[u8]) -> Result<(), String> {
+	let image: Rc<Image> = CompressedTexture::create_from_bytes(bytes)?.get_image()?;
+	sprite.set_image(Some(image));
+	Ok(())
+}
+```
+
+- The image from `get_image()` is accepted like an ordinary image by `Sprite`, `UIImageView` and `Graphic::draw_image` (`is_compressed_image()` is true). Tint, opacity, pieces and nine-slice apply the same way.
+- Make images for 2D with alpha premultiplied. If the tool that made the file left no mark, call `set_alpha_premultiplied(true)` and then `get_image()`. For opaque images, just call it.
+- BC formats need a width and height that are multiples of 4. Images with text and atlases can bleed color across the borders of the 4x4 blocks, so use BC7 or ASTC 4x4 and leave more than 4 pixels between pieces.
+- ETC2 on desktop is unpacked by the driver and does not save memory, so it is treated as not accepted.
+- The commands that make the files are in [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md), and how to use them for 3D materials is in the "3D" chapter.
+
 ## SpriteAtlas
 
 Several images are packed into a few page images and picked by name. The engine batches sprites that use the same page image into one draw, so there are fewer draw calls.
@@ -673,7 +705,7 @@ assert!(image_asset.is_image_ready());
 
 ## Supported formats and decoding
 
-- Images (png, jpg, webp, first frame of gif, bmp, ico, svg, avif), text, JSON, binary, fonts (ttf, otf, woff, woff2), and audio (Opus and Vorbis in webm and ogg, mp3, wav, flac, AAC in m4a and aac) are supported. On desktop the engine decodes them, and on the web the browser does, as in the original. Desktop images convert embedded color profiles (cICP, iCCP, gAMA and cHRM in PNG, ICC in JPEG, ICCP in WebP, ICC and nclx in AVIF) to sRGB like Chrome (PNG, WebP, AVIF, and JPEG match Chrome 158 bit for bit). JPEG is decoded by the engine's own decoder (the same integer arithmetic as Chrome's libjpeg-turbo, baseline, progressive, lossless, CMYK and YCCK, EXIF orientation), and animated AVIF uses the first frame, like Chrome. Desktop audio is decoded by the same decoders as Chrome decodeAudioData (symphonia for FLAC, MP3, PCM, and Vorbis, which Chrome uses), including trimming at both ends and conversion to 44100 Hz (a port of Chromium's SincResampler), so lengths and samples match Chrome. (The 27 files in `tests/assets/audio` are compared with Chrome 158 results. HE-AAC v1, v2 and 5.1 AAC are also decoded)
+- Images (png, jpg, webp, first frame of gif, bmp, ico, svg, avif, GPU compressed textures in KTX2), text, JSON, binary, fonts (ttf, otf, woff, woff2), and audio (Opus and Vorbis in webm and ogg, mp3, wav, flac, AAC in m4a and aac) are supported. On desktop the engine decodes them, and on the web the browser does, as in the original. Desktop images convert embedded color profiles (cICP, iCCP, gAMA and cHRM in PNG, ICC in JPEG, ICCP in WebP, ICC and nclx in AVIF) to sRGB like Chrome (PNG, WebP, AVIF, and JPEG match Chrome 158 bit for bit). JPEG is decoded by the engine's own decoder (the same integer arithmetic as Chrome's libjpeg-turbo, baseline, progressive, lossless, CMYK and YCCK, EXIF orientation), and animated AVIF uses the first frame, like Chrome. Desktop audio is decoded by the same decoders as Chrome decodeAudioData (symphonia for FLAC, MP3, PCM, and Vorbis, which Chrome uses), including trimming at both ends and conversion to 44100 Hz (a port of Chromium's SincResampler), so lengths and samples match Chrome. (The 27 files in `tests/assets/audio` are compared with Chrome 158 results. HE-AAC v1, v2 and 5.1 AAC are also decoded)
 
 ## Things to watch
 
@@ -687,4 +719,4 @@ assert!(image_asset.is_image_ready());
 
 ## Related types
 
-Asset, AssetBase, AssetType, AssetLoadHandle, AssetLoadFuture, ImageAsset, TextAsset, JsonAsset, BlobAsset, BunchAsset, FontAsset, FontLoadHandle, FontFaceDescriptors, AudioAsset, AudioLoadHandle, VisualAsset, AssetLoader, AssetLoaderLoadHandle, AssetLoadFailure, LoadingProgress, SpriteAtlas, SpriteAtlasLoadHandle, Frame, Image, Sprite, SceneBase, EngineConfiguration, ImageReadyFuture
+Asset, AssetBase, AssetType, AssetLoadHandle, AssetLoadFuture, ImageAsset, TextAsset, JsonAsset, BlobAsset, BunchAsset, FontAsset, FontLoadHandle, FontFaceDescriptors, AudioAsset, AudioLoadHandle, VisualAsset, AssetLoader, AssetLoaderLoadHandle, AssetLoadFailure, LoadingProgress, CompressedTexture, CompressedTextureFormat, SpriteAtlas, SpriteAtlasLoadHandle, Frame, Image, Sprite, SceneBase, EngineConfiguration, ImageReadyFuture

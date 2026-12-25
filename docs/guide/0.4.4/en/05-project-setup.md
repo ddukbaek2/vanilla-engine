@@ -1,6 +1,6 @@
 # Project Setup
 
-This chapter covers adding the engine to a game crate as a dependency, feature flags and build profiles, the project folder layout and asset folders, the smallest `main.rs`, and running on desktop and building for the web.
+This chapter covers adding the engine to a game crate as a dependency, feature flags and build profiles, the project folder layout and asset folders, the smallest `main.rs`, and running on desktop and building for the web. It ends with a section on moving a game to a new engine version.
 
 ## Engine Dependency
 
@@ -34,8 +34,8 @@ cp -R tools/projecttemplate ../mygame
 cargo run --manifest-path ../mygame/Cargo.toml
 ```
 
-- After copying, change `name` in `Cargo.toml` to the name of your game. To pin the engine version, add `tag = "v0.4.3"` to the dependency.
-- `main.rs` is one empty scene and contains one line for the initial quality level (`quality_level`). The "Engine and Scenes" chapter covers quality levels.
+- After copying, change `name` in `Cargo.toml` to the name of your game. To pin the engine version, add `tag = "v0.4.4"` to the dependency.
+- `main.rs` is one empty scene and contains one line for the initial quality level (`quality_level`). The "Engine and Scene Lifecycle" chapter covers quality levels.
 
 ## Feature Flags
 
@@ -241,6 +241,63 @@ Fields used only on the web:
 | `asset_base_url` | `""` | Prefix for asset URLs |
 | `default_font_url` | `""` | Default font URL. Fetched when `default_font_bytes` is not set. When empty, nothing is fetched and the browser's system font is used |
 | `resume_audio_on_touch_end` | `false` | Whether `touchend` and `pointerup` also count as user gestures that wake the audio |
+
+## Moving to a New Engine Version
+
+When you switch to a new engine version, go through this section in order. The full list of changes for each version is in [`UPDATE.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md) in the repository.
+
+1. In the engine dependency in your game's `Cargo.toml`, change `tag` to the new version and run `cargo update -p vanilla-engine`.
+2. Compile. Most of what needs fixing shows up as compile errors. Find the type named in the error in the tables below.
+3. Look at what compiles but can change the picture.
+4. Capture the same screen on both versions and compare. How to capture is in "Frame capture for verification" in the "Developer Tools" chapter.
+
+Two habits make moving up easier. Import names from the top of the crate, as in `vanilla::LitMaterial`. Module paths (`vanilla::graphics3d::...`) can move from version to version. For option structs, write only the fields you use and end with `..Type::default()`. Then adding fields leaves nothing to fix.
+
+### Moving to 0.4.4
+
+These are the types that gained fields or variants and can cause compile errors. Code that built them by writing every field behaves as before once you add the right-hand column.
+
+| Struct that gained fields | What to add |
+| --- | --- |
+| `ToonDrawOptions` | `..ToonDrawOptions::default()` |
+| `LineDrawOptions` (old name `ToonLineDrawOptions`) | `..LineDrawOptions::default()` |
+| `ToonTextureOptions`, `ToonPointLight` | `..ToonTextureOptions::default()`, `..ToonPointLight::default()` |
+| `ToonMeshArrays`, `ToonOutlineOptions`, `ToonMaterialRange` | `default()` of that type, as in `..ToonMeshArrays::default()` |
+| `ToonGlbReadOptions` | `..ToonGlbReadOptions::default()`. Code that built it as a constant writes `is_material_followed: false` |
+| `ToonProgramPrewarmOptions`, `PostProcessStackPrewarmOptions` | `default()` of that type |
+| `RenderTargetOptions`, `PostProcessStackOptions` | `default()` of that type |
+| `QualityValues` | `..QualityValues::default()` |
+| `MaterialDescription` | `..LitMaterial::create_default_description()` |
+| `MeshDescription`, `FbxMaterial` | `vertex_colors: None`, `opacity: 1.0` |
+| `AnimationChannel`, `ToonAnimationChannel` | `interpolation: AnimationInterpolation::Linear`, `is_cubic_spline: false` |
+
+| Enum that gained variants | New ones |
+| --- | --- |
+| `PageEvent`, `PlatformType` | `UserChanged`, `Console` |
+| `QualityItem`, `QualityValue` | Nine items: environment reflections, probes, lightmaps, the method of ambient occlusion, depth rim |
+| `ToonProgramKind`, `ShaderPass` | `FakeShadow`, `HairShadow`. `ShaderPass` also gets `Subsurface` |
+| `IndirectSource` | `Environment` |
+
+Add the new variants, or a catch-all arm (`_`), to any `match` that must cover every variant. The length of `QualityItem::ALL` also grew to 46. If you wrote that length in an array type, take it as `&[QualityItem]` instead.
+
+These changed in name or meaning.
+
+| What you used | What to do |
+| --- | --- |
+| Names under `vanilla::experimental::savegame` | Removed. Use them from the top of the crate, as in `vanilla::SaveGameManager` |
+| The name `Material` for the PBR material | Change it to `LitMaterial`. In this version both names are the same type, so leaving it works. From the next version `Material` becomes the name of the base of all materials (today's `MaterialBase`) |
+| `set_depth_write(false)` and `set_render_queue` written on a skinned model's material | The previous version only stored them. `SkinnedModelRenderer` and `HumanSkinRenderer` now follow them. Check the values |
+| `set_cull_mode` written on a `ToonMaterial` | Toon drawing now follows it. If you wrote `Front` or `Off`, back faces show |
+| Code that draws shadow depth by hand | Call `ShadowMap::update_light_matrix` and `ShadowAtlas::update_lights` before `begin_render`. The receiving side reads the lights as they were when `begin_render` was called |
+
+Some places can also look different from the previous version because they were fixed to be correct.
+
+- The edges and joined lines of translucent colors no longer paint over themselves at the bends, and the outside of a bend over 90 degrees is pointed.
+- The seams of translucent nine-slice images are not painted twice.
+- On desktop, joined full-width marks (such as "）。") are narrowed by half a cell, as on the web. The width and line breaks of such text change.
+- On macOS the font weight is read from the value in the font file. Regular Hiragino Sans becomes one step heavier.
+- The glTF `STEP` and `CUBICSPLINE` animations move as the file says. The previous version joined everything with straight lines.
+- In draws that use two-sided materials and an alpha cutoff, a scene with the screen space outline or ambient occlusion on draws the lines and the darkening in the same shape as the body.
 
 ## Cautions
 
