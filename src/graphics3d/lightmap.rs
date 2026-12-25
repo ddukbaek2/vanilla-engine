@@ -69,8 +69,7 @@ fn create_byte_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &
 /// 그림의 바이트를 곧은 알파 RGBA 로 풀기. (알파가 자료라 미리 곱하지 않고, 색 프로필도 걸지 않는다)
 //==============================================================================
 fn decode_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-	let image = image::load_from_memory(bytes).map_err(|error| format!("Lightmap: 그림을 풀지 못했다. ({})", error))?.to_rgba8();
-	Ok((image.width(), image.height(), image.into_raw()))
+	crate::core::image::Image::decode_texture_straight_pixels(bytes).map_err(|error| format!("Lightmap: 그림을 풀지 못했다. ({})", error))
 }
 
 //==============================================================================

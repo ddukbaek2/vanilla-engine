@@ -214,7 +214,7 @@ impl Image {
 	}
 
 	//==============================================================================
-	/// 텍스처용 곧은 알파 RGBA 로 풀기. (데스크탑, 툰 렌더러 create_texture_async 의 풀기, 원본 createImageBitmap 의 premultiplyAlpha none, colorSpaceConversion none)
+	/// 텍스처용 곧은 알파 RGBA 로 풀기. (데스크탑의 툰 렌더러 create_texture_async, 웹에서 그 자리에서 푸는 3D 모형의 텍스처, 라이트맵. 원본 createImageBitmap 의 premultiplyAlpha none, colorSpaceConversion none)
 	/// - 박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않는다. JPEG 은 엔진 해독기로 풀고 EXIF 방향을 따른다. 그 밖은 image 크레이트(PNG, WebP, GIF 의 첫 장, BMP, ICO)다.
 	/// - AVIF 와 SVG 는 받지 않는다. (decode_straight_pixels 와 같다)
 	///
@@ -224,7 +224,6 @@ impl Image {
 	/// # 돌려줌
 	/// (너비, 높이, 곧은 알파 RGBA 픽셀). 풀지 못하면 까닭.
 	//==============================================================================
-	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn decode_texture_straight_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
 			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
