@@ -5,7 +5,10 @@
 //!   엔진의 상태 함수 호출이 이 모듈의 같은 이름 함수(첫 인자 gl)를 거쳐 GL 을 부른다.
 //! - 상태를 바꾸는 함수는 늘 GL 을 부르고 바뀐 값을 기억한다. 같은 값이면 건너뛰는 것은 부르는 쪽이 is_program_in_use 같은 것으로 물어 한다. (원본과 같음)
 //! - 읽는 함수(get_parameter_*, is_enabled, read_*)는 기억한 값으로 답한다. 모르는 값(처음, reset 뒤, 검사하지 못한 인자를 받은 뒤)만 GL 에 한 번 묻고 기억한다.
-//! - 기억하지 않는 값(ARRAY_BUFFER 와 UNIFORM_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음은 견주기(is_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 장치(GlDevice)가 한 번 묻고 기억한다.
+//! - 기억하지 않는 값(ARRAY_BUFFER 와 UNIFORM_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 앞면과 뒷면마다 기억하지만, 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)는 두 면을 한 번에 건 뒤에만 참이고 get_parameter_i32 로 읽으면 GL 에 묻는다. ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음은 견주기(is_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 장치(GlDevice)가 한 번 묻고 기억한다.
+//! - 그리기 하나를 다른 장치에 넘길 때 필요한 값(유닛마다 따로 묶은 샘플러, 유니폼 블록 번호마다의 버퍼, 깊이 밀기, 고정 정점 속성, 판마다의 그릴 색 버퍼, 섞기 색, 면마다의 스텐실)도 기억한다.
+//!   엔진과 게임이 GL 을 부르는 차례는 이 기억과 상관없다. read_* 함수가 기억으로 답하고, graphicsdevice/glrenderstate.rs 가 그것으로 그리기 하나의 고정 상태를 짓는다.
+//!   번호가 있는 것은 어느 기기에서나 되는 번호까지만 기억하고(REMEMBERED_*_COUNT), 그 뒤의 번호는 물을 때마다 GL 에 묻는다.
 //! - 이 모듈을 거치지 않고 glow 로 상태를 바꾸면 reset 을 부른다. (Graphic::reset_gl_state_cache, 게임에 넘기는 GlContext 의 상태 함수는 이 모듈을 거친다)
 //! - 검사 모드(VANILLA_GL_STATE_CHECK=1)는 그리기 앞마다 기억한 값을 진짜 GL 과 견준다. (아래 '검사 모드')
 //! - 캐시를 걸지 않은 컨텍스트(Graphic 밖에서 만든 것)는 기억 없이 GL 을 그대로 부르고 묻는다.
@@ -13,9 +16,12 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::gldevice::HandleHasher;
+use crate::core::graphicsdevice::SamplerHandle;
 use glow::HasContext;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -41,6 +47,24 @@ const STENCIL_OPERATION_LIST: [u32; 8] = [glow::KEEP, glow::ZERO, glow::REPLACE,
 /// 섞기 식으로 받는 값. (원본 BLEND_EQUATION_SET)
 const BLEND_EQUATION_LIST: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow::FUNC_REVERSE_SUBTRACT, glow::MIN, glow::MAX];
 
+/// 따로 묶은 샘플러를 기억하는 유닛 수. (WebGL2 의 MAX_COMBINED_TEXTURE_IMAGE_UNITS 의 가장 작은 값, GL 3.3 은 48)
+pub(crate) const REMEMBERED_SAMPLER_UNIT_COUNT: usize = 32;
+
+/// 버퍼를 기억하는 유니폼 블록 번호의 수. (WebGL2 의 MAX_UNIFORM_BUFFER_BINDINGS 의 가장 작은 값, GL 3.3 은 36)
+pub(crate) const REMEMBERED_UNIFORM_BLOCK_COUNT: usize = 24;
+
+/// 고정 값을 기억하는 정점 속성 자리의 수. (WebGL2 와 GL 3.3 의 MAX_VERTEX_ATTRIBS 의 가장 작은 값)
+pub(crate) const REMEMBERED_ATTRIBUTE_COUNT: usize = 16;
+
+/// 판마다 기억하는 그릴 색 버퍼의 수. (MAX_DRAW_BUFFERS 의 가장 작은 값, WebGL2 는 4, GL 3.3 은 8)
+pub(crate) const REMEMBERED_DRAW_BUFFER_COUNT: usize = if cfg!(target_arch = "wasm32") { 4 } else { 8 };
+
+/// 스텐실을 묻는 GL 이름. (앞면과 뒷면마다 견주기, 기준값, 읽기 마스크, 떨어짐, 깊이 떨어짐, 통과, 쓰기 마스크)
+const STENCIL_PARAMETER_LIST: [[u32; 7]; 2] = [
+	[glow::STENCIL_FUNC, glow::STENCIL_REF, glow::STENCIL_VALUE_MASK, glow::STENCIL_FAIL, glow::STENCIL_PASS_DEPTH_FAIL, glow::STENCIL_PASS_DEPTH_PASS, glow::STENCIL_WRITEMASK],
+	[glow::STENCIL_BACK_FUNC, glow::STENCIL_BACK_REF, glow::STENCIL_BACK_VALUE_MASK, glow::STENCIL_BACK_FAIL, glow::STENCIL_BACK_PASS_DEPTH_FAIL, glow::STENCIL_BACK_PASS_DEPTH_PASS, glow::STENCIL_BACK_WRITEMASK],
+];
+
 /// 화면 판을 읽기 전에 그 영역(x, y, 가로, 세로)을 같은 형식의 멀티샘플 없는 판에 풀고 그 판을 돌려주는 함수. (엔진 화면 판이 단다)
 pub(crate) type ScreenReadResolver = Rc<dyn Fn(&GlContext, i32, i32, i32, i32) -> Option<GlFramebuffer>>;
 
@@ -52,6 +76,103 @@ thread_local! {
 	static THREAD_SERIAL: Cell<u64> = const { Cell::new(0) };
 	/// 다음에 거는 상태 캐시의 번호. (1 부터)
 	static NEXT_STATE_CACHE_SERIAL: Cell<u64> = const { Cell::new(1) };
+}
+
+//==============================================================================
+/// 앞면과 뒷면마다의 값. (칸마다 None 이면 모른다)
+//==============================================================================
+struct GlFacePair<T: Copy> {
+	front: Cell<Option<T>>,
+	back: Cell<Option<T>>,
+	/// 마지막에 두 면을 한 번에 걸었는지. (면을 따로 건 뒤에는 두 값이 같아도 거짓이라, 건너뛰는 코드가 다시 건다)
+	is_shared: Cell<bool>,
+}
+
+impl<T: Copy> GlFacePair<T> {
+	//==============================================================================
+	/// 생성. (모름)
+	//==============================================================================
+	const fn new() -> GlFacePair<T> {
+		GlFacePair { front: Cell::new(None), back: Cell::new(None), is_shared: Cell::new(false) }
+	}
+
+	//==============================================================================
+	/// 두 면을 한 번에 건 값 적기. (None 이면 모른다)
+	//==============================================================================
+	#[inline]
+	fn set_shared(&self, value: Option<T>) {
+		self.front.set(value);
+		self.back.set(value);
+		self.is_shared.set(value.is_some());
+	}
+
+	//==============================================================================
+	/// 한 면에 건 값 적기. (FRONT, BACK, FRONT_AND_BACK, 그 밖의 면은 GL 이 무시한다)
+	//==============================================================================
+	fn set_face(&self, face: u32, value: Option<T>) {
+		if face == glow::FRONT || face == glow::FRONT_AND_BACK {
+			self.front.set(value);
+		}
+		if face == glow::BACK || face == glow::FRONT_AND_BACK {
+			self.back.set(value);
+		}
+		self.is_shared.set(false);
+	}
+
+	//==============================================================================
+	/// 두 면을 한 번에 건 값. (면을 따로 걸었거나 모르면 None)
+	//==============================================================================
+	#[inline]
+	fn get_shared(&self) -> Option<T> {
+		if self.is_shared.get() {
+			self.front.get()
+		}
+		else {
+			None
+		}
+	}
+}
+
+//==============================================================================
+/// 유니폼 블록 번호 하나에 묶은 것.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GlUniformBlockBinding {
+	/// 버퍼. (없으면 None)
+	pub(crate) buffer: Option<GlBuffer>,
+	/// 시작 자리와 바이트 수. (버퍼 전체를 묶었으면 None)
+	pub(crate) byte_range: Option<(i32, i32)>,
+}
+
+impl GlUniformBlockBinding {
+	/// 묶은 것이 없다.
+	const EMPTY: GlUniformBlockBinding = GlUniformBlockBinding { buffer: None, byte_range: None };
+}
+
+//==============================================================================
+/// 판의 그릴 색 버퍼. (셰이더 출력마다 COLOR_ATTACHMENT0 + 번호, 화면이면 BACK, 그리지 않으면 NONE)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GlDrawBufferList(pub(crate) [u32; REMEMBERED_DRAW_BUFFER_COUNT]);
+
+impl GlDrawBufferList {
+	//==============================================================================
+	/// 색 판을 모두 그리는 것. (첫 색 판부터 color_count 개, 새 프레임 버퍼는 하나다, 기억할 수보다 많으면 None)
+	//==============================================================================
+	pub(crate) fn new_enabled(color_count: usize) -> Option<GlDrawBufferList> {
+		if color_count > REMEMBERED_DRAW_BUFFER_COUNT {
+			return None;
+		}
+		Some(GlDrawBufferList(std::array::from_fn(|index| if index < color_count { glow::COLOR_ATTACHMENT0 + index as u32 } else { glow::NONE })))
+	}
+
+	//==============================================================================
+	/// 프레임 버퍼에 고른 목록. (출력마다 제 번호의 색 판이나 NONE 일 때만, 다른 꼴은 기기마다 받는지가 달라 None)
+	//==============================================================================
+	fn read_list(buffer_list: &[u32]) -> Option<GlDrawBufferList> {
+		let is_known = buffer_list.len() <= REMEMBERED_DRAW_BUFFER_COUNT && buffer_list.iter().enumerate().all(|(index, buffer)| *buffer == glow::NONE || *buffer == glow::COLOR_ATTACHMENT0 + index as u32);
+		is_known.then(|| GlDrawBufferList(std::array::from_fn(|index| buffer_list.get(index).copied().unwrap_or(glow::NONE))))
+	}
 }
 
 //==============================================================================
@@ -69,9 +190,11 @@ pub(crate) struct GlStateCache {
 	blend_equations: Cell<Option<[u32; 2]>>,
 	depth_write_mask: Cell<Option<bool>>,
 	depth_function: Cell<Option<u32>>,
-	stencil_function: Cell<Option<(u32, i32, u32)>>, // 스텐실 견주기. (견주기, 기준값, 읽기 마스크, 앞면과 뒷면이 같을 때만 기억한다, 아래 둘도 같다)
-	stencil_operation: Cell<Option<[u32; 3]>>, // 스텐실 연산. (떨어짐, 깊이 떨어짐, 통과)
-	stencil_write_mask: Cell<Option<u32>>, // 스텐실 쓰기 마스크.
+	blend_color: Cell<Option<[f32; 4]>>,
+	polygon_offset: Cell<Option<[f32; 2]>>, // 깊이 밀기의 두 값. (factor, units)
+	stencil_function: GlFacePair<(u32, i32, u32)>, // 스텐실 견주기. (견주기, 기준값, 읽기 마스크)
+	stencil_operation: GlFacePair<[u32; 3]>, // 스텐실 연산. (떨어짐, 깊이 떨어짐, 통과)
+	stencil_write_mask: GlFacePair<u32>, // 스텐실 쓰기 마스크.
 	stencil_written_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 3D 가 스텐실에 값을 쓴 판. (화면은 None, mark_stencil_written, reset 이 잊지 않는다)
 	stencil_framebuffer_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 스텐실이 붙었다고 안 판. (화면은 None)
 	front_face: Cell<Option<u32>>,
@@ -80,6 +203,10 @@ pub(crate) struct GlStateCache {
 	vertex_array: Cell<Option<Option<GlVertexArray>>>,
 	array_buffer: Cell<Option<Option<GlBuffer>>>, // ARRAY_BUFFER 에 묶은 버퍼. (버텍스 어레이에 들지 않는 전역 묶음, 견주기에만 쓰고 읽기는 GL 에 묻는다)
 	uniform_buffer: Cell<Option<Option<GlBuffer>>>, // UNIFORM_BUFFER 에 묶은 버퍼. (블록 번호마다의 묶음과 다른 전역 묶음이고 블록에 묶을 때도 바뀐다, 견주기에만 쓴다)
+	uniform_block_list: [Cell<Option<GlUniformBlockBinding>>; REMEMBERED_UNIFORM_BLOCK_COUNT], // 유니폼 블록 번호마다의 버퍼와 범위.
+	sampler_binding_list: [Cell<Option<Option<SamplerHandle>>>; REMEMBERED_SAMPLER_UNIT_COUNT], // 유닛마다 따로 묶은 샘플러.
+	constant_attribute_list: [Cell<Option<[f32; 4]>>; REMEMBERED_ATTRIBUTE_COUNT], // 배열을 끈 정점 속성이 읽는 고정 값.
+	draw_buffer_table: RefCell<HashMap<Option<GlFramebuffer>, GlDrawBufferList>>, // 판마다의 그릴 색 버퍼. (화면은 None, 없으면 모른다)
 	active_texture: Cell<Option<u32>>,
 	capability_list: [Cell<Option<bool>>; 10],
 	texture_binding_table: RefCell<HashMap<u32, Option<GlTexture>>>, // 키 유닛 * 4 + 대상 칸. (없으면 모른다)
@@ -89,8 +216,9 @@ pub(crate) struct GlStateCache {
 	deleted_framebuffer_set: RefCell<HashSet<GlFramebuffer>>, // 지운 것. (묶으면 GL 이 무시한다, 이 모듈의 create_* 로 같은 이름을 다시 받으면 뺀다)
 	deleted_texture_set: RefCell<HashSet<GlTexture>>,
 	deleted_vertex_array_set: RefCell<HashSet<GlVertexArray>>,
-	deleted_buffer_set: RefCell<HashSet<GlBuffer>>,
-	buffer_element_table: RefCell<HashMap<GlBuffer, bool>>, // 버퍼마다 처음 묶은 대상이 ELEMENT_ARRAY_BUFFER 인지. (WebGL 은 둘 사이를 오가며 묶지 못하게 한다)
+	deleted_buffer_set: RefCell<HashSet<GlBuffer, BuildHasherDefault<HandleHasher>>>,
+	deleted_sampler_set: RefCell<HashSet<SamplerHandle>>,
+	buffer_element_table: RefCell<HashMap<GlBuffer, bool, BuildHasherDefault<HandleHasher>>>, // 버퍼마다 처음 묶은 대상이 ELEMENT_ARRAY_BUFFER 인지. (WebGL 은 둘 사이를 오가며 묶지 못하게 한다)
 	screen_framebuffer: Cell<Option<GlFramebuffer>>, // 엔진 화면 판. (있으면 기본 프레임 버퍼 묶기가 이것을 묶고 묶음 읽기는 None 으로 답한다, 원본 WebGLStateCache 의 #screenFramebuffer, reset 이 잊지 않는다)
 	screen_read_resolver: RefCell<Option<ScreenReadResolver>>, // 화면 판을 읽기 전에 푸는 함수. (화면 판과 같이 단다)
 }
@@ -112,9 +240,11 @@ impl GlStateCache {
 			blend_equations: Cell::new(None),
 			depth_write_mask: Cell::new(None),
 			depth_function: Cell::new(None),
-			stencil_function: Cell::new(None),
-			stencil_operation: Cell::new(None),
-			stencil_write_mask: Cell::new(None),
+			blend_color: Cell::new(None),
+			polygon_offset: Cell::new(None),
+			stencil_function: GlFacePair::new(),
+			stencil_operation: GlFacePair::new(),
+			stencil_write_mask: GlFacePair::new(),
 			stencil_written_set: RefCell::new(HashSet::new()),
 			stencil_framebuffer_set: RefCell::new(HashSet::new()),
 			front_face: Cell::new(None),
@@ -123,6 +253,10 @@ impl GlStateCache {
 			vertex_array: Cell::new(None),
 			array_buffer: Cell::new(None),
 			uniform_buffer: Cell::new(None),
+			uniform_block_list: [const { Cell::new(None) }; REMEMBERED_UNIFORM_BLOCK_COUNT],
+			sampler_binding_list: [const { Cell::new(None) }; REMEMBERED_SAMPLER_UNIT_COUNT],
+			constant_attribute_list: [const { Cell::new(None) }; REMEMBERED_ATTRIBUTE_COUNT],
+			draw_buffer_table: RefCell::new(HashMap::new()),
 			active_texture: Cell::new(None),
 			capability_list: Default::default(),
 			texture_binding_table: RefCell::new(HashMap::new()),
@@ -132,8 +266,9 @@ impl GlStateCache {
 			deleted_framebuffer_set: RefCell::new(HashSet::new()),
 			deleted_texture_set: RefCell::new(HashSet::new()),
 			deleted_vertex_array_set: RefCell::new(HashSet::new()),
-			deleted_buffer_set: RefCell::new(HashSet::new()),
-			buffer_element_table: RefCell::new(HashMap::new()),
+			deleted_buffer_set: RefCell::new(HashSet::default()),
+			deleted_sampler_set: RefCell::new(HashSet::new()),
+			buffer_element_table: RefCell::new(HashMap::default()),
 			screen_framebuffer: Cell::new(None),
 			screen_read_resolver: RefCell::new(None),
 		}
@@ -153,15 +288,27 @@ impl GlStateCache {
 		self.blend_equations.set(None);
 		self.depth_write_mask.set(None);
 		self.depth_function.set(None);
-		self.stencil_function.set(None);
-		self.stencil_operation.set(None);
-		self.stencil_write_mask.set(None);
+		self.blend_color.set(None);
+		self.polygon_offset.set(None);
+		self.stencil_function.set_shared(None);
+		self.stencil_operation.set_shared(None);
+		self.stencil_write_mask.set_shared(None);
 		self.front_face.set(None);
 		self.cull_face_mode.set(None);
 		self.program.set(None);
 		self.vertex_array.set(None);
 		self.array_buffer.set(None);
 		self.uniform_buffer.set(None);
+		for uniform_block in &self.uniform_block_list {
+			uniform_block.set(None);
+		}
+		for sampler_binding in &self.sampler_binding_list {
+			sampler_binding.set(None);
+		}
+		for constant_attribute in &self.constant_attribute_list {
+			constant_attribute.set(None);
+		}
+		self.draw_buffer_table.borrow_mut().clear();
 		self.active_texture.set(None);
 		for capability in &self.capability_list {
 			capability.set(None);
@@ -386,6 +533,9 @@ pub(crate) fn note_framebuffer_created(gl: &GlContext, framebuffer: GlFramebuffe
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_framebuffer_set.borrow_mut().remove(&framebuffer);
+			if let Some(draw_buffer_list) = GlDrawBufferList::new_enabled(1) {
+				state_cache.draw_buffer_table.borrow_mut().insert(Some(framebuffer), draw_buffer_list);
+			}
 		}
 	});
 }
@@ -421,6 +571,7 @@ pub(crate) fn note_framebuffer_deleted(gl: &GlContext, framebuffer: GlFramebuffe
 		state_cache.deleted_framebuffer_set.borrow_mut().insert(framebuffer);
 		state_cache.stencil_written_set.borrow_mut().remove(&Some(framebuffer));
 		state_cache.stencil_framebuffer_set.borrow_mut().remove(&Some(framebuffer));
+		state_cache.draw_buffer_table.borrow_mut().remove(&Some(framebuffer));
 		if state_cache.screen_framebuffer.get() == Some(framebuffer) {
 			state_cache.screen_framebuffer.set(None);
 			*state_cache.screen_read_resolver.borrow_mut() = None;
@@ -432,6 +583,64 @@ pub(crate) fn note_framebuffer_deleted(gl: &GlContext, framebuffer: GlFramebuffe
 			state_cache.read_framebuffer.set(Some(None));
 		}
 	});
+}
+
+/// 그릴 색 버퍼 고르기. (glow draw_buffers, 지금 그리기에 묶인 판의 성질이다)
+#[inline]
+pub(crate) unsafe fn draw_buffers(gl: &GlContext, buffer_list: &[u32]) {
+	unsafe {
+		gl.read_opengl("draw_buffers").draw_buffers(buffer_list);
+	}
+	let framebuffer = find_bound_framebuffer(gl, glow::DRAW_FRAMEBUFFER);
+	note_draw_buffers(gl, framebuffer, if framebuffer == Some(None) { None } else { GlDrawBufferList::read_list(buffer_list) });
+}
+
+/// 판의 그릴 색 버퍼 적기. (draw_buffers 와, 장치가 판을 지을 때와 옮긴 뒤 되돌린 것을 GlContext 의 앞단이 알릴 때)
+/// - framebuffer 가 None 이면 어느 판인지 모르는 것이라 모든 판의 기억을 지운다. draw_buffer_list 가 None 이면 그 판의 것을 모른다로 둔다. (창은 이름이 BACK 인지 BACK_LEFT 인지가 기기마다 달라 늘 GL 에 묻는다)
+#[inline]
+pub(crate) fn note_draw_buffers(gl: &GlContext, framebuffer: Option<Option<GlFramebuffer>>, draw_buffer_list: Option<GlDrawBufferList>) {
+	note_call(|| format!("draw_buffers({:?}, {:?})", framebuffer, draw_buffer_list));
+	with_state_cache(gl, |state_cache| {
+		let Some(state_cache) = state_cache else {
+			return;
+		};
+		let mut draw_buffer_table = state_cache.draw_buffer_table.borrow_mut();
+		match (framebuffer, draw_buffer_list) {
+			(Some(framebuffer), Some(draw_buffer_list)) => {
+				draw_buffer_table.insert(framebuffer, draw_buffer_list);
+			}
+			(Some(framebuffer), None) => {
+				draw_buffer_table.remove(&framebuffer);
+			}
+			(None, _) => {
+				draw_buffer_table.clear();
+			}
+		}
+	});
+}
+
+/// 지금 그리는 판의 그릴 색 버퍼 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_draw_buffers(gl: &GlContext) -> GlDrawBufferList {
+	let context = gl.read_opengl("get_parameter_i32");
+	let framebuffer = find_bound_framebuffer(gl, glow::DRAW_FRAMEBUFFER);
+	with_state_cache(gl, |state_cache| {
+		let remembered = state_cache.zip(framebuffer).and_then(|(state_cache, framebuffer)| state_cache.draw_buffer_table.borrow().get(&framebuffer).copied());
+		if let Some(remembered) = remembered {
+			return remembered;
+		}
+		let draw_buffer_list = query_draw_buffers(context);
+		if let Some((state_cache, framebuffer)) = state_cache.zip(framebuffer) {
+			state_cache.draw_buffer_table.borrow_mut().insert(framebuffer, draw_buffer_list);
+		}
+		draw_buffer_list
+	})
+}
+
+/// 그리기에 묶인 판의 그릴 색 버퍼를 GL 에 묻기.
+fn query_draw_buffers(gl: &glow::Context) -> GlDrawBufferList {
+	GlDrawBufferList(std::array::from_fn(|index| unsafe { gl.get_parameter_i32(glow::DRAW_BUFFER0 + index as u32) } as u32))
 }
 
 //==============================================================================
@@ -629,6 +838,37 @@ pub(crate) unsafe fn blend_equation_separate(gl: &GlContext, mode_rgb: u32, mode
 	});
 }
 
+/// 섞기 색. (glow blend_color, 상수 색과 상수 알파 인자가 읽는다)
+#[inline]
+pub(crate) unsafe fn blend_color(gl: &GlContext, red: f32, green: f32, blue: f32, alpha: f32) {
+	let context = gl.read_opengl("blend_color");
+	note_call(|| format!("blend_color({:?}, {:?}, {:?}, {:?})", red, green, blue, alpha));
+	unsafe {
+		context.blend_color(red, green, blue, alpha);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.blend_color.set(Some([red, green, blue, alpha]));
+		}
+	});
+}
+
+/// 섞기 색 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_blend_color(gl: &GlContext) -> [f32; 4] {
+	let context = gl.read_opengl("get_parameter_f32_slice");
+	with_state_cache(gl, |state_cache| {
+		remember(state_cache.map(|state_cache| &state_cache.blend_color), || {
+			let mut value = [0f32; 4];
+			unsafe {
+				context.get_parameter_f32_slice(glow::BLEND_COLOR, &mut value);
+			}
+			value
+		})
+	})
+}
+
 //==============================================================================
 // 잊기. (원본 WebGL2 에 없는 데스크탑 GL 함수가 기억한 값을 바꿀 수 있을 때, 다음에 읽을 때 GL 에 묻는다)
 //==============================================================================
@@ -659,6 +899,7 @@ pub(crate) fn forget(gl: &GlContext, part: GlStatePart) {
 			}
 			GlStatePart::Framebuffer(framebuffer) => {
 				state_cache.deleted_framebuffer_set.borrow_mut().remove(&framebuffer);
+				state_cache.draw_buffer_table.borrow_mut().remove(&Some(framebuffer));
 			}
 			GlStatePart::Program(program) => {
 				state_cache.program_link_status_table.borrow_mut().remove(&program);
@@ -670,7 +911,6 @@ pub(crate) fn forget(gl: &GlContext, part: GlStatePart) {
 				state_cache.deleted_buffer_set.borrow_mut().remove(&buffer);
 				state_cache.buffer_element_table.borrow_mut().remove(&buffer);
 			}
-			GlStatePart::UniformBufferBinding => state_cache.uniform_buffer.set(None),
 			GlStatePart::Texture(texture) => {
 				state_cache.deleted_texture_set.borrow_mut().remove(&texture);
 				state_cache.texture_target_table.borrow_mut().remove(&texture);
@@ -699,7 +939,7 @@ pub(crate) enum GlStatePart {
 	/// 그리기와 읽기 프레임 버퍼 묶음. (웹의 bind_external_framebuffer 뒤)
 	#[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
 	FramebufferBinding,
-	/// 프레임 버퍼 하나의 기억. (지웠는지, 새 이름을 받았을 때)
+	/// 프레임 버퍼 하나의 기억. (지웠는지와 그릴 색 버퍼, 새 이름을 받았을 때)
 	Framebuffer(GlFramebuffer),
 	/// 프로그램 하나의 기억. (링크 결과, 바이너리를 올렸을 때나 새 이름을 받았을 때)
 	Program(GlProgram),
@@ -707,8 +947,6 @@ pub(crate) enum GlStatePart {
 	VertexArray(GlVertexArray),
 	/// 버퍼 하나의 기억. (지웠는지와 처음 묶은 대상, 새 이름을 받았을 때)
 	Buffer(GlBuffer),
-	/// UNIFORM_BUFFER 의 전역 묶음. (게임이 유니폼 블록 번호에 버퍼를 묶었을 때)
-	UniformBufferBinding,
 	/// 텍스처 하나의 기억. (지웠는지와 처음 묶은 대상, 새 이름을 받았을 때)
 	Texture(GlTexture),
 }
@@ -746,8 +984,31 @@ pub(crate) unsafe fn depth_func(gl: &GlContext, function: u32) {
 	});
 }
 
+/// 깊이 밀기. (glow polygon_offset, 켜고 끄는 것은 POLYGON_OFFSET_FILL)
+#[inline]
+pub(crate) unsafe fn polygon_offset(gl: &GlContext, factor: f32, units: f32) {
+	let context = gl.read_opengl("polygon_offset");
+	note_call(|| format!("polygon_offset({:?}, {:?})", factor, units));
+	unsafe {
+		context.polygon_offset(factor, units);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.polygon_offset.set(Some([factor, units]));
+		}
+	});
+}
+
+/// 깊이 밀기의 두 값 읽기. (factor 와 units, 기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_polygon_offset(gl: &GlContext) -> [f32; 2] {
+	let context = gl.read_opengl("get_parameter_f32");
+	with_state_cache(gl, |state_cache| remember(state_cache.map(|state_cache| &state_cache.polygon_offset), || unsafe { [context.get_parameter_f32(glow::POLYGON_OFFSET_FACTOR), context.get_parameter_f32(glow::POLYGON_OFFSET_UNITS)] }))
+}
+
 //==============================================================================
-// 스텐실. (앞면과 뒷면을 따로 건 것은 기억하지 않는다)
+// 스텐실. (앞면과 뒷면마다 기억한다. 건너뛰는 코드가 견주는 is_stencil_* 는 두 면을 한 번에 건 뒤에만 참이다)
 //==============================================================================
 /// 스텐실 견주기. (원본 stencilFunc, NEVER ~ ALWAYS)
 #[inline]
@@ -759,7 +1020,7 @@ pub(crate) unsafe fn stencil_func(gl: &GlContext, function: u32, reference: i32,
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			state_cache.stencil_function.set(if (glow::NEVER..=glow::ALWAYS).contains(&function) { Some((function, reference, read_mask)) } else { None });
+			state_cache.stencil_function.set_shared(if (glow::NEVER..=glow::ALWAYS).contains(&function) { Some((function, reference, read_mask)) } else { None });
 		}
 	});
 }
@@ -774,7 +1035,7 @@ pub(crate) unsafe fn stencil_func_separate(gl: &GlContext, face: u32, function: 
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			state_cache.stencil_function.set(None);
+			state_cache.stencil_function.set_face(face, if (glow::NEVER..=glow::ALWAYS).contains(&function) { Some((function, reference, read_mask)) } else { None });
 		}
 	});
 }
@@ -789,10 +1050,15 @@ pub(crate) unsafe fn stencil_op(gl: &GlContext, fail_operation: u32, depth_fail_
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			let operation_list = [fail_operation, depth_fail_operation, pass_operation];
-			state_cache.stencil_operation.set(if operation_list.iter().all(|operation| STENCIL_OPERATION_LIST.contains(operation)) { Some(operation_list) } else { None });
+			state_cache.stencil_operation.set_shared(read_stencil_operation_list([fail_operation, depth_fail_operation, pass_operation]));
 		}
 	});
+}
+
+/// GL 이 받는 스텐실 연산 셋. (받지 않는 값이 있으면 None)
+#[inline]
+fn read_stencil_operation_list(operation_list: [u32; 3]) -> Option<[u32; 3]> {
+	operation_list.iter().all(|operation| STENCIL_OPERATION_LIST.contains(operation)).then_some(operation_list)
 }
 
 /// 한 면의 스텐실 연산. (원본 stencilOpSeparate)
@@ -805,7 +1071,7 @@ pub(crate) unsafe fn stencil_op_separate(gl: &GlContext, face: u32, fail_operati
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			state_cache.stencil_operation.set(None);
+			state_cache.stencil_operation.set_face(face, read_stencil_operation_list([fail_operation, depth_fail_operation, pass_operation]));
 		}
 	});
 }
@@ -820,7 +1086,7 @@ pub(crate) unsafe fn stencil_mask(gl: &GlContext, write_mask: u32) {
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			state_cache.stencil_write_mask.set(Some(write_mask));
+			state_cache.stencil_write_mask.set_shared(Some(write_mask));
 		}
 	});
 }
@@ -835,7 +1101,7 @@ pub(crate) unsafe fn stencil_mask_separate(gl: &GlContext, face: u32, write_mask
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			state_cache.stencil_write_mask.set(None);
+			state_cache.stencil_write_mask.set_face(face, Some(write_mask));
 		}
 	});
 }
@@ -843,9 +1109,12 @@ pub(crate) unsafe fn stencil_mask_separate(gl: &GlContext, face: u32, write_mask
 /// 적어 둔 스텐실 견주기, 연산, 쓰기 마스크. (원본 readStencilState 의 배열)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlStencilState {
-	function: (u32, i32, u32),
-	operation: [u32; 3],
-	write_mask: u32,
+	/// 견주기, 기준값, 읽기 마스크.
+	pub(crate) function: (u32, i32, u32),
+	/// 떨어짐, 깊이 떨어짐, 통과일 때의 연산.
+	pub(crate) operation: [u32; 3],
+	/// 쓰기 마스크.
+	pub(crate) write_mask: u32,
 }
 
 /// 스텐실 견주기, 연산, 쓰기 마스크 적어 두기. (원본 readStencilState, apply_stencil_state 로 되돌린다, 기억한 값이면 GL 에 묻지 않는다)
@@ -855,9 +1124,9 @@ pub(crate) unsafe fn read_stencil_state(gl: &GlContext) -> GlStencilState {
 	with_state_cache(gl, |state_cache| {
 		let query = |parameter: u32| unsafe { context.get_parameter_i32(parameter) };
 		GlStencilState {
-			function: state_cache.and_then(|state_cache| state_cache.stencil_function.get()).unwrap_or_else(|| (query(glow::STENCIL_FUNC) as u32, query(glow::STENCIL_REF), query(glow::STENCIL_VALUE_MASK) as u32)),
-			operation: state_cache.and_then(|state_cache| state_cache.stencil_operation.get()).unwrap_or_else(|| [query(glow::STENCIL_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_PASS) as u32]),
-			write_mask: state_cache.and_then(|state_cache| state_cache.stencil_write_mask.get()).unwrap_or_else(|| query(glow::STENCIL_WRITEMASK) as u32),
+			function: state_cache.and_then(|state_cache| state_cache.stencil_function.get_shared()).unwrap_or_else(|| (query(glow::STENCIL_FUNC) as u32, query(glow::STENCIL_REF), query(glow::STENCIL_VALUE_MASK) as u32)),
+			operation: state_cache.and_then(|state_cache| state_cache.stencil_operation.get_shared()).unwrap_or_else(|| [query(glow::STENCIL_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_PASS) as u32]),
+			write_mask: state_cache.and_then(|state_cache| state_cache.stencil_write_mask.get_shared()).unwrap_or_else(|| query(glow::STENCIL_WRITEMASK) as u32),
 		}
 	})
 }
@@ -878,6 +1147,26 @@ pub(crate) unsafe fn apply_stencil_state(gl: &GlContext, stencil_state: &GlStenc
 			stencil_mask(gl, stencil_state.write_mask);
 		}
 	}
+}
+
+/// 앞면과 뒷면의 스텐실 견주기, 연산, 쓰기 마스크 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+/// - GL 은 기준값을 묶인 판의 스텐실 비트로 잘라 답한다. 스텐실이 있는 판이 그리기에 묶였을 때만 부른다.
+/// - 물어서 안 값은 is_stencil_function 같은 견주기에 쓰지 않는다. (두 면을 한 번에 걸 때까지 거짓)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_stencil_faces(gl: &GlContext) -> [GlStencilState; 2] {
+	let context = gl.read_opengl("get_parameter_i32");
+	with_state_cache(gl, |state_cache| {
+		std::array::from_fn(|face_index| {
+			let query = |parameter_index: usize| unsafe { context.get_parameter_i32(STENCIL_PARAMETER_LIST[face_index][parameter_index]) };
+			let is_front = face_index == 0;
+			GlStencilState {
+				function: remember(state_cache.map(|state_cache| if is_front { &state_cache.stencil_function.front } else { &state_cache.stencil_function.back }), || (query(0) as u32, query(1), query(2) as u32)),
+				operation: remember(state_cache.map(|state_cache| if is_front { &state_cache.stencil_operation.front } else { &state_cache.stencil_operation.back }), || [query(3) as u32, query(4) as u32, query(5) as u32]),
+				write_mask: remember(state_cache.map(|state_cache| if is_front { &state_cache.stencil_write_mask.front } else { &state_cache.stencil_write_mask.back }), || query(6) as u32),
+			}
+		})
+	})
 }
 
 /// 지금 그리는 판에 스텐실이 있는지. (원본 hasStencilAttachment, 판마다 처음 한 번 GL 에 묻고, 있으면 기억한다, 없으면 부를 때마다 묻는다)
@@ -1130,8 +1419,35 @@ pub(crate) fn note_vertex_array_deleted(gl: &GlContext, vertex_array: GlVertexAr
 	});
 }
 
+/// 배열을 끈 정점 속성의 고정 값 적기. (GlContext 의 vertex_attrib_* 와 앞단이 건 뒤 알린다, 정수로 건 것은 None 으로 모른다로 둔다)
+#[inline]
+pub(crate) fn note_constant_attribute(gl: &GlContext, location: u32, value: Option<[f32; 4]>) {
+	note_call(|| format!("vertex_attrib({}, {:?})", location, value));
+	with_state_cache(gl, |state_cache| {
+		if let Some(constant_attribute) = state_cache.and_then(|state_cache| state_cache.constant_attribute_list.get(location as usize)) {
+			constant_attribute.set(value);
+		}
+	});
+}
+
+/// 배열을 끈 정점 속성의 고정 값 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다, 정수로 건 값은 뜻이 없다)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_constant_attribute(gl: &GlContext, location: u32) -> [f32; 4] {
+	let context = gl.read_opengl("get_vertex_attrib_parameter_f32_slice");
+	with_state_cache(gl, |state_cache| {
+		remember(state_cache.and_then(|state_cache| state_cache.constant_attribute_list.get(location as usize)), || {
+			let mut value = [0f32; 4];
+			unsafe {
+				context.get_vertex_attrib_parameter_f32_slice(location, glow::CURRENT_VERTEX_ATTRIB, &mut value);
+			}
+			value
+		})
+	})
+}
+
 //==============================================================================
-// 버퍼. (ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음만 기억한다, 버퍼는 ELEMENT_ARRAY_BUFFER 와 그 밖의 대상 사이를 오가며 묶지 못한다, 어기면 WebGL 이 무시한다)
+// 버퍼. (ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음과 유니폼 블록 번호마다의 묶음을 기억한다, 버퍼는 ELEMENT_ARRAY_BUFFER 와 그 밖의 대상 사이를 오가며 묶지 못한다, 어기면 WebGL 이 무시한다)
 //==============================================================================
 /// 버퍼 묶기. (원본 bindBuffer)
 #[inline]
@@ -1165,6 +1481,89 @@ pub(crate) unsafe fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlB
 		let is_known = is_buffer_object && state_cache.buffer_element_table.borrow().get(&buffer) == Some(&false);
 		binding.set(if is_known { Some(Some(buffer)) } else { None });
 	});
+}
+
+/// 유니폼 블록 번호에 묶은 버퍼 적기. (게임이 GlContext 의 bind_buffer_base 와 bind_buffer_range 로 묶은 뒤, 지운 버퍼나 GL 이 받지 않는 구간이면 모른다로 둔다)
+/// - 같이 바뀌는 UNIFORM_BUFFER 의 전역 묶음은 잊는다. (버퍼 쓰기가 다시 묶는다)
+#[inline]
+pub(crate) fn note_uniform_block_bound(gl: &GlContext, index: u32, buffer: Option<GlBuffer>, byte_range: Option<(i32, i32)>) {
+	note_call(|| format!("bind_buffer_range(UNIFORM_BUFFER, {}, {:?}, {:?})", index, buffer, byte_range));
+	with_state_cache(gl, |state_cache| {
+		let Some(state_cache) = state_cache else {
+			return;
+		};
+		state_cache.uniform_buffer.set(None);
+		let Some(uniform_block) = state_cache.uniform_block_list.get(index as usize) else {
+			return;
+		};
+		let is_range_valid = byte_range.is_none_or(|(byte_offset, byte_count)| {
+			let alignment = gl.get_limits().uniform_offset_alignment as i32;
+			byte_count > 0 && byte_offset >= 0 && alignment > 0 && byte_offset % alignment == 0
+		});
+		let Some(buffer) = buffer else {
+			uniform_block.set(is_range_valid.then_some(GlUniformBlockBinding::EMPTY));
+			return;
+		};
+		if state_cache.deleted_buffer_set.borrow().contains(&buffer) {
+			uniform_block.set(None);
+			return;
+		}
+		let mut buffer_element_table = state_cache.buffer_element_table.borrow_mut();
+		// 한 번도 묶지 않은 이름은 아직 버퍼가 아니라, 구간을 묶는 것을 GL 이 받지 않는다.
+		let is_element = if byte_range.is_none() { Some(*buffer_element_table.entry(buffer).or_insert(false)) } else { buffer_element_table.get(&buffer).copied() };
+		uniform_block.set((is_range_valid && is_element == Some(false)).then_some(GlUniformBlockBinding { buffer: Some(buffer), byte_range }));
+	});
+}
+
+/// 장치가 유니폼 블록 번호에 묶은 버퍼 적기. (GlContext 의 앞단이 알린다, 살아 있는 유니폼 버퍼를 맞춘 자리에 묶은 것이라 살피지 않는다, UNIFORM_BUFFER 의 전역 묶음도 그 버퍼가 된다)
+#[inline]
+pub(crate) fn note_device_uniform_block_bound(gl: &GlContext, index: u32, buffer: GlBuffer, byte_range: Option<(usize, usize)>) {
+	note_call(|| format!("bind_buffer_range(UNIFORM_BUFFER, {}, {:?}, {:?}) 장치", index, buffer, byte_range));
+	with_state_cache(gl, |state_cache| {
+		let Some(state_cache) = state_cache else {
+			return;
+		};
+		state_cache.uniform_buffer.set(Some(Some(buffer)));
+		if let Some(uniform_block) = state_cache.uniform_block_list.get(index as usize) {
+			uniform_block.set(Some(GlUniformBlockBinding { buffer: Some(buffer), byte_range: byte_range.map(|(byte_offset, byte_count)| (byte_offset as i32, byte_count as i32)) }));
+		}
+	});
+}
+
+/// 유니폼 블록 번호에 묶은 버퍼 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+/// - 웹에서 모르면 None 이다. glow 0.18 이 번호마다의 묶음을 버퍼 손잡이로 돌려주는 길이 없다. (getIndexedParameter 가 준 WebGLBuffer 를 손잡이로 바꾸는 표가 glow 안에만 있다)
+/// - 물어서 안 것은 크기가 0 이면 버퍼 전체를 묶은 것이다. (GL 의 UNIFORM_BUFFER_SIZE)
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_uniform_block_binding(gl: &GlContext, index: u32) -> Option<GlUniformBlockBinding> {
+	with_state_cache(gl, |state_cache| {
+		let uniform_block = state_cache.and_then(|state_cache| state_cache.uniform_block_list.get(index as usize));
+		if let Some(binding) = uniform_block.and_then(|uniform_block| uniform_block.get()) {
+			return Some(binding);
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			None
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let binding = query_uniform_block_binding(gl.read_opengl("get_parameter_indexed_i32"), index);
+			if let Some(uniform_block) = uniform_block {
+				uniform_block.set(Some(binding));
+			}
+			Some(binding)
+		}
+	})
+}
+
+/// 유니폼 블록 번호에 묶은 버퍼를 GL 에 묻기.
+#[cfg(not(target_arch = "wasm32"))]
+fn query_uniform_block_binding(gl: &glow::Context, index: u32) -> GlUniformBlockBinding {
+	let Some(buffer_name) = std::num::NonZeroU32::new(unsafe { gl.get_parameter_indexed_i32(glow::UNIFORM_BUFFER_BINDING, index) } as u32) else {
+		return GlUniformBlockBinding::EMPTY;
+	};
+	let (byte_offset, byte_count) = unsafe { (gl.get_parameter_indexed_i64(glow::UNIFORM_BUFFER_START, index) as i32, gl.get_parameter_indexed_i64(glow::UNIFORM_BUFFER_SIZE, index) as i32) };
+	GlUniformBlockBinding { buffer: Some(glow::NativeBuffer(buffer_name)), byte_range: (byte_count > 0).then_some((byte_offset, byte_count)) }
 }
 
 /// 장치가 바이트를 올리느라 묶은 버퍼 적기. (GlContext 의 앞단이 알린다, 살아 있는 버퍼를 제 대상에 묶은 것이라 지운 이름과 처음 묶은 대상을 살피지 않는다)
@@ -1233,6 +1632,11 @@ pub(crate) fn note_buffer_deleted(gl: &GlContext, buffer: GlBuffer) {
 			for binding in [&state_cache.array_buffer, &state_cache.uniform_buffer] {
 				if binding.get() == Some(Some(buffer)) {
 					binding.set(Some(None));
+				}
+			}
+			for uniform_block in &state_cache.uniform_block_list {
+				if uniform_block.get().is_some_and(|binding| binding.buffer == Some(buffer)) {
+					uniform_block.set(Some(GlUniformBlockBinding::EMPTY));
 				}
 			}
 		}
@@ -1370,6 +1774,69 @@ pub(crate) fn note_texture_deleted(gl: &GlContext, texture: GlTexture) {
 }
 
 //==============================================================================
+// 샘플러. (유닛에 따로 묶은 것, 텍스처에 붙은 샘플러를 이긴다)
+//==============================================================================
+/// 유닛에 샘플러 묶기. (glow bind_sampler, 활성 유닛과 상관없다)
+#[inline]
+pub(crate) unsafe fn bind_sampler(gl: &GlContext, unit: u32, sampler: Option<SamplerHandle>) {
+	let context = gl.read_opengl("bind_sampler");
+	note_call(|| format!("bind_sampler({}, {:?})", unit, sampler));
+	unsafe {
+		context.bind_sampler(unit, sampler);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some((state_cache, sampler_binding)) = state_cache.and_then(|state_cache| Some((state_cache, state_cache.sampler_binding_list.get(unit as usize)?))) {
+			let is_known = sampler.is_none_or(|sampler| !state_cache.deleted_sampler_set.borrow().contains(&sampler));
+			sampler_binding.set(is_known.then_some(sampler));
+		}
+	});
+}
+
+/// 새로 지은 샘플러 적기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
+#[inline]
+pub(crate) fn note_sampler_created(gl: &GlContext, sampler: SamplerHandle) {
+	note_call(|| String::from("create_sampler()"));
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.deleted_sampler_set.borrow_mut().remove(&sampler);
+		}
+	});
+}
+
+/// 지운 샘플러 적기. (묶여 있던 유닛은 빈 것으로 적는다)
+#[inline]
+pub(crate) fn note_sampler_deleted(gl: &GlContext, sampler: SamplerHandle) {
+	note_call(|| format!("delete_sampler({:?})", sampler));
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.deleted_sampler_set.borrow_mut().insert(sampler);
+			for sampler_binding in &state_cache.sampler_binding_list {
+				if sampler_binding.get() == Some(Some(sampler)) {
+					sampler_binding.set(Some(None));
+				}
+			}
+		}
+	});
+}
+
+/// 유닛에 따로 묶은 샘플러 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
+/// - GL 은 활성 유닛의 것만 답한다. 묻는 동안 활성 유닛을 바꾸고 되돌린다.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn read_sampler_binding(gl: &GlContext, unit: u32) -> Option<SamplerHandle> {
+	let context = gl.read_opengl("get_parameter_sampler");
+	with_state_cache(gl, |state_cache| {
+		remember(state_cache.and_then(|state_cache| state_cache.sampler_binding_list.get(unit as usize)), || unsafe {
+			let active_texture = state_cache.map_or_else(|| context.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32, |state_cache| state_cache.read_active_texture(context));
+			context.active_texture(glow::TEXTURE0 + unit);
+			let sampler = if crate::core::graphic::is_gl_binding_present(glow::SAMPLER_BINDING) { context.get_parameter_sampler(glow::SAMPLER_BINDING) } else { None };
+			context.active_texture(active_texture);
+			sampler
+		})
+	})
+}
+
+//==============================================================================
 // 픽셀 올리기와 읽기 설정.
 //==============================================================================
 /// 픽셀 저장 설정. (원본 pixelStorei)
@@ -1450,6 +1917,22 @@ pub(crate) unsafe fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 			_ => gl.read_opengl_device("get_parameter_i32").find_constant_parameter(parameter).unwrap_or_else(query),
 		}
 	})
+}
+
+//==============================================================================
+/// 기억한 값으로 답하고, 모르면 물어 적기. (칸이 없으면 물을 때마다 묻는다)
+//==============================================================================
+#[allow(dead_code)]
+#[inline]
+fn remember<T: Copy>(cell: Option<&Cell<Option<T>>>, query: impl FnOnce() -> T) -> T {
+	if let Some(value) = cell.and_then(|cell| cell.get()) {
+		return value;
+	}
+	let value = query();
+	if let Some(cell) = cell {
+		cell.set(Some(value));
+	}
+	value
 }
 
 //==============================================================================
@@ -1848,26 +2331,26 @@ pub(crate) fn is_texture_bound(gl: &GlContext, texture_unit: u32, target: u32, t
 /// 스텐실 견주기가 그것인지. (원본 isStencilFunction)
 #[inline]
 pub(crate) fn is_stencil_function(gl: &GlContext, function: u32, reference: i32, read_mask: u32) -> bool {
-	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get() == Some((function, reference, read_mask))))
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get_shared() == Some((function, reference, read_mask))))
 }
 
 /// 스텐실 연산이 그것인지. (원본 isStencilOperation)
 #[inline]
 pub(crate) fn is_stencil_operation(gl: &GlContext, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) -> bool {
-	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_operation.get() == Some([fail_operation, depth_fail_operation, pass_operation])))
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_operation.get_shared() == Some([fail_operation, depth_fail_operation, pass_operation])))
 }
 
 /// 스텐실 쓰기 마스크가 그것인지. (원본 isStencilMask)
 #[inline]
 pub(crate) fn is_stencil_mask(gl: &GlContext, write_mask: u32) -> bool {
-	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_write_mask.get() == Some(write_mask)))
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_write_mask.get_shared() == Some(write_mask)))
 }
 
 /// 스텐실 견주기, 연산, 마스크 가운데 하나라도 건 적이 있는지. (처음 값인 3D 그리기가 스텐실 함수를 부르지 않는지 보는 시험이 쓴다)
 #[cfg(all(test, target_os = "macos"))]
 #[inline]
 pub(crate) fn is_stencil_known(gl: &GlContext) -> bool {
-	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get().is_some() || state_cache.stencil_operation.get().is_some() || state_cache.stencil_write_mask.get().is_some()))
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get_shared().is_some() || state_cache.stencil_operation.get_shared().is_some() || state_cache.stencil_write_mask.get_shared().is_some()))
 }
 
 /// 앞면 감김이 그것인지. (원본 isFrontFace)
@@ -1991,18 +2474,51 @@ fn collect_check_mismatch_list(gl: &glow::Context, state_cache: &GlStateCache) -
 		compare_cell!("BLEND_EQUATION", state_cache.blend_equations, [gl.get_parameter_i32(glow::BLEND_EQUATION_RGB) as u32, gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32]);
 		compare_cell!("DEPTH_WRITEMASK", state_cache.depth_write_mask, gl.get_parameter_bool(glow::DEPTH_WRITEMASK));
 		compare_cell!("DEPTH_FUNC", state_cache.depth_function, gl.get_parameter_i32(glow::DEPTH_FUNC) as u32);
-		// 기준값은 견주지 않는다. (GL 이 묶인 판의 스텐실 비트 수로 잘라 돌려줘, 스텐실이 없는 판이 묶였으면 0 이다)
-		if let Some((_, reference, _)) = state_cache.stencil_function.get() {
-			compare_cell!("STENCIL_FUNC", state_cache.stencil_function, (gl.get_parameter_i32(glow::STENCIL_FUNC) as u32, reference, gl.get_parameter_i32(glow::STENCIL_VALUE_MASK) as u32));
+		compare_cell!("BLEND_COLOR", state_cache.blend_color, {
+			let mut value = [0f32; 4];
+			gl.get_parameter_f32_slice(glow::BLEND_COLOR, &mut value);
+			value
+		});
+		compare_cell!("POLYGON_OFFSET", state_cache.polygon_offset, [gl.get_parameter_f32(glow::POLYGON_OFFSET_FACTOR), gl.get_parameter_f32(glow::POLYGON_OFFSET_UNITS)]);
+		let stencil_cell_list = [(&state_cache.stencil_function.front, &state_cache.stencil_operation.front, &state_cache.stencil_write_mask.front), (&state_cache.stencil_function.back, &state_cache.stencil_operation.back, &state_cache.stencil_write_mask.back)];
+		for ((face_name, parameter_list), (stencil_function, stencil_operation, stencil_write_mask)) in ["STENCIL", "STENCIL_BACK"].iter().zip(STENCIL_PARAMETER_LIST).zip(stencil_cell_list) {
+			let query = |parameter_index: usize| gl.get_parameter_i32(parameter_list[parameter_index]) as u32;
+			// 기준값은 견주지 않는다. (GL 이 묶인 판의 스텐실 비트 수로 잘라 돌려줘, 스텐실이 없는 판이 묶였으면 0 이다)
+			if let Some((_, reference, _)) = stencil_function.get() {
+				compare_cell!(format!("{}_FUNC", face_name), stencil_function, (query(0), reference, query(2)));
+			}
+			compare_cell!(format!("{}_OP", face_name), stencil_operation, [query(3), query(4), query(5)]);
+			compare_cell!(format!("{}_WRITEMASK", face_name), stencil_write_mask, query(6));
 		}
-		compare_cell!("STENCIL_OP", state_cache.stencil_operation, [gl.get_parameter_i32(glow::STENCIL_FAIL) as u32, gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_FAIL) as u32, gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_PASS) as u32]);
-		compare_cell!("STENCIL_WRITEMASK", state_cache.stencil_write_mask, gl.get_parameter_i32(glow::STENCIL_WRITEMASK) as u32);
 		compare_cell!("FRONT_FACE", state_cache.front_face, gl.get_parameter_i32(glow::FRONT_FACE) as u32);
 		compare_cell!("CULL_FACE_MODE", state_cache.cull_face_mode, gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32);
 		compare_cell!("CURRENT_PROGRAM", state_cache.program, gl.get_parameter_program(glow::CURRENT_PROGRAM));
 		compare_cell!("VERTEX_ARRAY_BINDING", state_cache.vertex_array, gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING));
 		compare_cell!("ARRAY_BUFFER_BINDING", state_cache.array_buffer, gl.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING));
 		compare_cell!("UNIFORM_BUFFER_BINDING", state_cache.uniform_buffer, gl.get_parameter_buffer(glow::UNIFORM_BUFFER_BINDING));
+		// 웹에서는 번호마다의 묶음을 물을 수 없다. (query_uniform_block_binding)
+		#[cfg(not(target_arch = "wasm32"))]
+		for (index, uniform_block) in state_cache.uniform_block_list.iter().enumerate() {
+			compare_cell!(format!("UNIFORM_BUFFER_BINDING {}", index), uniform_block, query_uniform_block_binding(gl, index as u32));
+		}
+		for (location, constant_attribute) in state_cache.constant_attribute_list.iter().enumerate() {
+			compare_cell!(format!("CURRENT_VERTEX_ATTRIB {}", location), constant_attribute, {
+				let mut value = [0f32; 4];
+				gl.get_vertex_attrib_parameter_f32_slice(location as u32, glow::CURRENT_VERTEX_ATTRIB, &mut value);
+				value
+			});
+		}
+		// 그릴 색 버퍼는 묶인 판의 것만 물을 수 있다.
+		if let Some(framebuffer) = state_cache.draw_framebuffer.get() {
+			let remembered = state_cache.draw_buffer_table.borrow().get(&framebuffer).copied();
+			if let Some(remembered) = remembered {
+				let real = query_draw_buffers(gl);
+				if remembered != real {
+					mismatch_list.push((format!("DRAW_BUFFERS {:?}", framebuffer), format!("{:?}", remembered), format!("{:?}", real)));
+					state_cache.draw_buffer_table.borrow_mut().remove(&framebuffer);
+				}
+			}
+		}
 		let real_active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
 		compare_cell!("ACTIVE_TEXTURE", state_cache.active_texture, real_active_texture);
 		for (capability_index, capability) in CAPABILITY_LIST.iter().enumerate() {
@@ -2033,6 +2549,13 @@ fn collect_check_mismatch_list(gl: &glow::Context, state_cache: &GlStateCache) -
 				mismatch_list.push((format!("unit {} {:?}", key / 4, ["TEXTURE_2D", "TEXTURE_CUBE_MAP", "TEXTURE_3D", "TEXTURE_2D_ARRAY"][key as usize % 4]), format!("{:?}", remembered), format!("{:?}", real)));
 				state_cache.texture_binding_table.borrow_mut().remove(&key);
 			}
+		}
+		for (unit, sampler_binding) in state_cache.sampler_binding_list.iter().enumerate() {
+			compare_cell!(format!("SAMPLER_BINDING {}", unit), sampler_binding, {
+				current_texture_unit = glow::TEXTURE0 + unit as u32;
+				gl.active_texture(current_texture_unit);
+				gl.get_parameter_sampler(glow::SAMPLER_BINDING)
+			});
 		}
 		if current_texture_unit != real_active_texture {
 			gl.active_texture(real_active_texture);
@@ -2205,7 +2728,138 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// 마구 부르기 뒤 캐시 답이 진짜 GL 과 같은지. (원본 600 번)
+	/// 섞기 쉬운 수로 고른 그리기 상태를 하나 바꾸기. (섞기 색, 깊이 밀기, 면마다의 스텐실, 샘플러, 유니폼 블록, 고정 정점 속성, 그릴 색 버퍼, 지우고 다시 받기도 한다)
+	unsafe fn change_draw_state(gl: &GlContext, number_sequence: &mut NumberSequence, sampler_list: &mut [SamplerHandle], buffer_list: &mut [GlBuffer]) {
+		let face_list = [glow::FRONT, glow::BACK, glow::FRONT_AND_BACK];
+		unsafe {
+			match number_sequence.read(9) {
+				0 => gl.blend_color(number_sequence.read(5) as f32 * 0.25, 0.5, number_sequence.read(3) as f32 * 0.5, 1.0),
+				1 => gl.polygon_offset(number_sequence.read(5) as f32 - 2.0, number_sequence.read(5) as f32),
+				2 => {
+					let (function, reference, read_mask) = ([glow::ALWAYS, glow::EQUAL, glow::NEVER, 0x1234][number_sequence.read(4)], number_sequence.read(300) as i32, number_sequence.read(256) as u32);
+					if number_sequence.read(2) == 0 {
+						gl.stencil_func(function, reference, read_mask);
+					}
+					else {
+						gl.stencil_func_separate(face_list[number_sequence.read(3)], function, reference, read_mask);
+					}
+				}
+				3 => {
+					let operation_list = [glow::KEEP, glow::ZERO, glow::REPLACE, glow::INCR, glow::DECR_WRAP, 0x1234];
+					let (fail_operation, depth_fail_operation, pass_operation) = (operation_list[number_sequence.read(6)], operation_list[number_sequence.read(5)], operation_list[number_sequence.read(5)]);
+					if number_sequence.read(2) == 0 {
+						gl.stencil_op(fail_operation, depth_fail_operation, pass_operation);
+					}
+					else {
+						gl.stencil_op_separate(face_list[number_sequence.read(3)], fail_operation, depth_fail_operation, pass_operation);
+					}
+				}
+				4 => {
+					let write_mask = number_sequence.read(256) as u32;
+					if number_sequence.read(2) == 0 {
+						gl.stencil_mask(write_mask);
+					}
+					else {
+						gl.stencil_mask_separate(face_list[number_sequence.read(3)], write_mask);
+					}
+				}
+				5 => {
+					let index = number_sequence.read(sampler_list.len());
+					match number_sequence.read(5) {
+						0 => {
+							gl.delete_sampler(sampler_list[index]);
+							sampler_list[index] = gl.create_sampler().unwrap();
+						}
+						1 => {
+							gl.delete_sampler(sampler_list[index]);
+							gl.bind_sampler(number_sequence.read(4) as u32, Some(sampler_list[index]));
+							sampler_list[index] = gl.create_sampler().unwrap();
+						}
+						_ => gl.bind_sampler([0, 1, 2, 31, 40, 4000][number_sequence.read(6)], if number_sequence.read(4) == 0 { None } else { Some(sampler_list[index]) }),
+					}
+				}
+				6 => {
+					let index = number_sequence.read(buffer_list.len());
+					let block_binding = [0, 1, 2, 23, 30, 4000][number_sequence.read(6)];
+					match number_sequence.read(6) {
+						0 => {
+							gl.delete_buffer(buffer_list[index]);
+							buffer_list[index] = gl.create_buffer().unwrap();
+						}
+						1 => gl.bind_buffer_base(glow::UNIFORM_BUFFER, block_binding, if number_sequence.read(3) == 0 { None } else { Some(buffer_list[index]) }),
+						// 0 바이트, 음수 자리, 맞지 않는 자리는 GL 이 받지 않는다.
+						_ => gl.bind_buffer_range(glow::UNIFORM_BUFFER, block_binding, if number_sequence.read(5) == 0 { None } else { Some(buffer_list[index]) }, [0, 256, 512, 7, -256][number_sequence.read(5)], [256, 16, 0][number_sequence.read(3)]),
+					}
+				}
+				7 => {
+					let location = [0, 1, 5, 15, 4000][number_sequence.read(5)];
+					let value = number_sequence.read(5) as f32 * 0.5;
+					match number_sequence.read(9) {
+						0 => gl.vertex_attrib_1_f32(location, value),
+						1 => gl.vertex_attrib_2_f32(location, value, 2.0),
+						2 => gl.vertex_attrib_3_f32(location, value, 2.0, 3.0),
+						3 => gl.vertex_attrib_4_f32(location, value, 2.0, 3.0, 4.0),
+						4 => gl.vertex_attrib_1_f32_slice(location, &[value]),
+						5 => gl.vertex_attrib_2_f32_slice(location, &[value, 5.0]),
+						6 => gl.vertex_attrib_3_f32_slice(location, &[value, 5.0, 6.0]),
+						7 => gl.vertex_attrib_4_f32_slice(location, &[value, 5.0, 6.0, 7.0]),
+						_ => gl.vertex_attrib_4_i32(location, 1, 2, 3, 4),
+					}
+				}
+				_ => {
+					let attachment = |index: u32| glow::COLOR_ATTACHMENT0 + index;
+					match number_sequence.read(7) {
+						0 => gl.draw_buffers(&[glow::NONE]),
+						1 => gl.draw_buffers(&[attachment(0)]),
+						2 => gl.draw_buffers(&[attachment(0), attachment(1), attachment(2)]),
+						3 => gl.draw_buffers(&[glow::NONE, attachment(1)]),
+						4 => gl.draw_buffers(&[attachment(1), attachment(0)]),
+						5 => gl.draw_buffers(&[attachment(0), attachment(0)]),
+						_ => gl.draw_buffer(attachment(number_sequence.read(2) as u32)),
+					}
+				}
+			}
+		}
+	}
+
+	/// 기억한 그리기 상태가 진짜 GL 과 다른 것. (유닛 1 을 뺀 활성 유닛은 그대로 둔다)
+	unsafe fn collect_draw_state_mismatches(gl: &GlContext, step: usize, mismatch_list: &mut Vec<String>) {
+		let raw = gl.read_opengl("raw");
+		let mut compare = |name: String, cached: String, real: String| {
+			if cached != real {
+				mismatch_list.push(format!("{} 번째 {}: 캐시 {} 진짜 {}", step, name, cached, real));
+			}
+		};
+		unsafe {
+			let mut real_color = [0f32; 4];
+			raw.get_parameter_f32_slice(glow::BLEND_COLOR, &mut real_color);
+			compare(String::from("BLEND_COLOR"), format!("{:?}", read_blend_color(gl)), format!("{:?}", real_color));
+			compare(String::from("POLYGON_OFFSET"), format!("{:?}", read_polygon_offset(gl)), format!("{:?}", [raw.get_parameter_f32(glow::POLYGON_OFFSET_FACTOR), raw.get_parameter_f32(glow::POLYGON_OFFSET_UNITS)]));
+			for (face, parameter_list) in read_stencil_faces(gl).iter().zip(STENCIL_PARAMETER_LIST) {
+				let real = parameter_list.map(|parameter| raw.get_parameter_i32(parameter) as u32);
+				// 스텐실이 없는 판이라 GL 의 기준값은 늘 0 이다.
+				compare(String::from("STENCIL"), format!("{:?}", (face.function.0, face.function.2, face.operation, face.write_mask)), format!("{:?}", (real[0], real[2], [real[3], real[4], real[5]], real[6])));
+			}
+			let real_active_texture = raw.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+			for unit in [0, 1, 2, 31, 40] {
+				let cached = read_sampler_binding(gl, unit);
+				raw.active_texture(glow::TEXTURE0 + unit);
+				compare(format!("SAMPLER_BINDING {}", unit), format!("{:?}", cached), format!("{:?}", raw.get_parameter_sampler(glow::SAMPLER_BINDING)));
+				raw.active_texture(real_active_texture);
+			}
+			for block_binding in [0, 1, 2, 23, 30] {
+				compare(format!("UNIFORM_BUFFER_BINDING {}", block_binding), format!("{:?}", read_uniform_block_binding(gl, block_binding)), format!("{:?}", Some(query_uniform_block_binding(raw, block_binding))));
+			}
+			for location in [0, 1, 5, 15] {
+				let mut real = [0f32; 4];
+				raw.get_vertex_attrib_parameter_f32_slice(location, glow::CURRENT_VERTEX_ATTRIB, &mut real);
+				compare(format!("CURRENT_VERTEX_ATTRIB {}", location), format!("{:?}", read_constant_attribute(gl, location)), format!("{:?}", real));
+			}
+			compare(String::from("DRAW_BUFFERS"), format!("{:?}", read_draw_buffers(gl)), format!("{:?}", query_draw_buffers(raw)));
+		}
+	}
+
+	/// 마구 부르기 뒤 캐시 답이 진짜 GL 과 같은지. (원본 600 번, 그리기 상태를 바꾸는 것이 셋에 하나 더 낀다)
 	#[test]
 	fn cache_answers_match_real_gl_after_random_calls() {
 		let Some(gl) = create_surfaceless_context() else {
@@ -2227,7 +2881,13 @@ pub(crate) mod tests {
 			let mut vertex_array_list: Vec<GlVertexArray> = (0..2).map(|_| create_vertex_array(gl).unwrap()).collect();
 			let capability_list = [glow::BLEND, glow::CULL_FACE, glow::DEPTH_TEST, glow::SCISSOR_TEST, glow::STENCIL_TEST, glow::POLYGON_OFFSET_FILL];
 			let factor_list = [glow::ZERO, glow::ONE, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::DST_COLOR, glow::CONSTANT_COLOR, glow::CONSTANT_ALPHA, 0x1234];
+			let mut sampler_list: Vec<SamplerHandle> = (0..3).map(|_| gl.create_sampler().unwrap()).collect();
+			let mut buffer_list: Vec<GlBuffer> = (0..3).map(|_| gl.create_buffer().unwrap()).collect();
+			let mut draw_state_sequence = NumberSequence(20261226);
 			for step in 0..600 {
+				for _ in 0..draw_state_sequence.read(4) {
+					change_draw_state(gl, &mut draw_state_sequence, &mut sampler_list, &mut buffer_list);
+				}
 				match number_sequence.read(19) {
 					0 => bind_framebuffer(gl, [glow::FRAMEBUFFER, glow::DRAW_FRAMEBUFFER, glow::READ_FRAMEBUFFER][number_sequence.read(3)], if number_sequence.read(4) == 0 { None } else { Some(framebuffer_list[number_sequence.read(framebuffer_list.len())]) }),
 					1 => {
@@ -2270,6 +2930,7 @@ pub(crate) mod tests {
 				if number_sequence.read(40) == 0 {
 					reset(gl);
 				}
+				collect_draw_state_mismatches(gl, step, &mut mismatch_list);
 				// 캐시 답과 진짜 GL 견주기.
 				let mut compare = |name: &str, cached: String, real: String| {
 					if cached != real {
@@ -2788,10 +3449,11 @@ pub(crate) mod tests {
 			let mut buffer_list: Vec<GlBuffer> = (0..3).map(|_| context.create_buffer().unwrap()).collect();
 			let renderbuffer = context.create_renderbuffer().unwrap();
 			let sampler = context.create_sampler().unwrap();
+			let mut sampler_list: Vec<SamplerHandle> = (0..3).map(|_| context.create_sampler().unwrap()).collect();
 			let capability_list = [glow::BLEND, glow::CULL_FACE, glow::DEPTH_TEST, glow::SCISSOR_TEST, glow::STENCIL_TEST, glow::POLYGON_OFFSET_FILL, glow::DITHER, glow::SAMPLE_COVERAGE, glow::RASTERIZER_DISCARD];
 			let factor_list = [glow::ZERO, glow::ONE, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::DST_COLOR, glow::CONSTANT_COLOR, 0x1234];
 			let equation_list = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow::FUNC_REVERSE_SUBTRACT, glow::MIN, glow::MAX, 0x1234];
-			let mut call_count_list = [0usize; 44];
+			let mut call_count_list = [0usize; 48];
 			for _ in 0..2000 {
 				let call_index = number_sequence.read(call_count_list.len());
 				call_count_list[call_index] += 1;
@@ -2873,6 +3535,7 @@ pub(crate) mod tests {
 					40 => context.stencil_func(glow::ALWAYS, number_sequence.read(4) as i32, 0xFF),
 					41 => context.polygon_offset(1.0, number_sequence.read(4) as f32),
 					42 => context.clear(glow::COLOR_BUFFER_BIT),
+					43..=46 => change_draw_state(context, &mut number_sequence, &mut sampler_list, &mut buffer_list),
 					_ => {
 						let _ = context.get_parameter_i32(glow::ACTIVE_TEXTURE);
 						let _ = context.is_enabled(capability_list[number_sequence.read(capability_list.len())]);

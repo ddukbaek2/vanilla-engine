@@ -18,7 +18,7 @@
 //! - `use glow::HasContext;` 는 없어도 된다. (있어도 고유 메서드가 골리고, GlContext 는 HasContext 를 구현하지 않는다)
 //! - 엔진은 GL 을 넘기는 자리에서 상태 캐시를 스스로 잊지 않는다. (원본과 같음) 상태 캐시를 거치지 않은 호출은 VANILLA_GL_STATE_CHECK=1 로 돌려 찾는다.
 //==============================================================================
-use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
+use crate::core::glstatecache::{self, GlDrawBufferList, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
@@ -879,7 +879,7 @@ impl GlContext {
 		unsafe { glstatecache::bind_buffer(self, target, buffer) }
 	}
 	//==============================================================================
-	/// 버퍼를 번호 자리에 묶기. (원본 bindBufferBase, UNIFORM_BUFFER 면 전역 묶음도 바뀌어 상태 캐시가 그것을 잊는다)
+	/// 버퍼를 번호 자리에 묶기. (원본 bindBufferBase, UNIFORM_BUFFER 면 상태 캐시가 그 번호의 버퍼를 기억하고, 같이 바뀌는 전역 묶음은 잊는다)
 	///
 	/// # 인자
 	/// - `target`: glow 의 같은 인자.
@@ -890,12 +890,12 @@ impl GlContext {
 	pub unsafe fn bind_buffer_base(&self, target: u32, index: u32, buffer: Option<glow::Buffer>) {
 		unsafe { self.read_opengl("bind_buffer_base").bind_buffer_base(target, index, buffer) }
 		if target == glow::UNIFORM_BUFFER {
-			glstatecache::forget(self, GlStatePart::UniformBufferBinding);
+			glstatecache::note_uniform_block_bound(self, index, buffer, None);
 		}
 	}
 
 	//==============================================================================
-	/// 버퍼의 한 구간을 번호 자리에 묶기. (원본 bindBufferRange, UNIFORM_BUFFER 면 전역 묶음도 바뀌어 상태 캐시가 그것을 잊는다)
+	/// 버퍼의 한 구간을 번호 자리에 묶기. (원본 bindBufferRange, UNIFORM_BUFFER 면 상태 캐시가 그 번호의 버퍼와 구간을 기억하고, 같이 바뀌는 전역 묶음은 잊는다)
 	///
 	/// # 인자
 	/// - `target`: glow 의 같은 인자.
@@ -908,7 +908,7 @@ impl GlContext {
 	pub unsafe fn bind_buffer_range(&self, target: u32, index: u32, buffer: Option<glow::Buffer>, offset: i32, size: i32) {
 		unsafe { self.read_opengl("bind_buffer_range").bind_buffer_range(target, index, buffer, offset, size) }
 		if target == glow::UNIFORM_BUFFER {
-			glstatecache::forget(self, GlStatePart::UniformBufferBinding);
+			glstatecache::note_uniform_block_bound(self, index, buffer, Some((offset, size)));
 		}
 	}
 
@@ -1192,14 +1192,55 @@ impl GlContext {
 	}
 
 	//==============================================================================
-	/// 그릴 색 버퍼 고르기. (원본 drawBuffers, 엔진 화면 판이 그리기 묶음이면 BACK 을 COLOR_ATTACHMENT0 으로)
+	/// 그릴 색 버퍼 고르기. (원본 drawBuffers, 그리기에 묶인 판의 성질이라 상태 캐시가 판마다 기억한다, 엔진 화면 판이 그리기 묶음이면 BACK 을 COLOR_ATTACHMENT0 으로)
 	///
 	/// # 인자
 	/// - `buffers`: 그릴 버퍼 목록.
 	//==============================================================================
 	pub unsafe fn draw_buffers(&self, buffers: &[u32]) {
 		let buffer_list: Vec<u32> = buffers.iter().map(|buffer| glstatecache::translate_screen_attachment(self, glow::DRAW_FRAMEBUFFER, *buffer)).collect();
-		unsafe { self.read_opengl("draw_buffers").draw_buffers(&buffer_list) }
+		unsafe { glstatecache::draw_buffers(self, &buffer_list) }
+	}
+
+	//==============================================================================
+	/// 그릴 색 버퍼 하나 고르기. (데스크탑 GL 의 glDrawBuffer, 상태 캐시가 그리기에 묶인 판의 그릴 색 버퍼를 잊는다)
+	///
+	/// # 인자
+	/// - `buffer`: 그릴 버퍼. (COLOR_ATTACHMENT0 같은 것, NONE 이면 그리지 않는다)
+	//==============================================================================
+	pub unsafe fn draw_buffer(&self, buffer: u32) {
+		unsafe {
+			self.read_opengl("draw_buffer").draw_buffer(buffer);
+		}
+		glstatecache::note_draw_buffers(self, glstatecache::find_bound_framebuffer(self, glow::DRAW_FRAMEBUFFER), None);
+	}
+
+	//==============================================================================
+	/// 이름으로 고른 판의 그릴 색 버퍼 하나 고르기. (데스크탑 GL 4.5 의 glNamedFramebufferDrawBuffer, 상태 캐시가 그 판의 그릴 색 버퍼를 잊는다)
+	///
+	/// # 인자
+	/// - `framebuffer`: 판. (None 이면 창)
+	/// - `draw_buffer`: 그릴 버퍼.
+	//==============================================================================
+	pub unsafe fn named_framebuffer_draw_buffer(&self, framebuffer: Option<glow::Framebuffer>, draw_buffer: u32) {
+		unsafe {
+			self.read_opengl("named_framebuffer_draw_buffer").named_framebuffer_draw_buffer(framebuffer, draw_buffer);
+		}
+		glstatecache::note_draw_buffers(self, Some(framebuffer), None);
+	}
+
+	//==============================================================================
+	/// 이름으로 고른 판의 그릴 색 버퍼 고르기. (데스크탑 GL 4.5 의 glNamedFramebufferDrawBuffers, 상태 캐시가 그 판의 그릴 색 버퍼를 잊는다)
+	///
+	/// # 인자
+	/// - `framebuffer`: 판. (None 이면 창)
+	/// - `buffers`: 그릴 버퍼 목록.
+	//==============================================================================
+	pub unsafe fn named_framebuffer_draw_buffers(&self, framebuffer: Option<glow::Framebuffer>, buffers: &[u32]) {
+		unsafe {
+			self.read_opengl("named_framebuffer_draw_buffers").named_framebuffer_draw_buffers(framebuffer, buffers);
+		}
+		glstatecache::note_draw_buffers(self, Some(framebuffer), None);
 	}
 
 	//==============================================================================
@@ -1359,13 +1400,15 @@ impl GlContext {
 	pub(crate) fn create_device_sampler(&self, sampler: &SamplerDescriptor) -> Result<SamplerHandle, String> {
 		match &self.device {
 			DeviceSlot::OpenGl(device) => {
-				GraphicsDevice::create_sampler(device, sampler)
+				let sampler_handle = GraphicsDevice::create_sampler(device, sampler)?;
+				glstatecache::note_sampler_created(self, sampler_handle);
+				Ok(sampler_handle)
 			}
 		}
 	}
 
 	//==============================================================================
-	/// 샘플러 지우기.
+	/// 샘플러 지우기. (묶여 있던 유닛은 빈다)
 	///
 	/// # 인자
 	/// - `sampler`: 샘플러.
@@ -1376,6 +1419,7 @@ impl GlContext {
 				GraphicsDevice::delete_sampler(device, sampler);
 			}
 		}
+		glstatecache::note_sampler_deleted(self, sampler);
 	}
 
 	//==============================================================================
@@ -1664,6 +1708,7 @@ impl GlContext {
 				device.set_constant_attribute(location, value);
 			}
 		}
+		glstatecache::note_constant_attribute(self, location, Some(value));
 	}
 
 	//==============================================================================
@@ -1679,7 +1724,7 @@ impl GlContext {
 		match &self.device {
 			DeviceSlot::OpenGl(device) => {
 				device.set_uniform_buffer(block_binding, buffer, byte_range);
-				glstatecache::note_device_buffer_bound(self, glow::UNIFORM_BUFFER, buffer);
+				glstatecache::note_device_uniform_block_bound(self, block_binding, buffer, byte_range);
 			}
 		}
 	}
@@ -1778,6 +1823,7 @@ impl GlContext {
 				if let Some(bound_target) = bound_target {
 					glstatecache::note_framebuffer_bound(self, bound_target, Some(render_target));
 				}
+				glstatecache::note_draw_buffers(self, Some(Some(render_target)), GlDrawBufferList::new_enabled(descriptor.colors.len()));
 				Ok(render_target)
 			}
 		}
@@ -2118,7 +2164,9 @@ impl GlContext {
 			DeviceSlot::OpenGl(device) => {
 				self.bind_opengl_target(glow::READ_FRAMEBUFFER, descriptor.source);
 				self.bind_opengl_target(glow::DRAW_FRAMEBUFFER, descriptor.target);
-				device.blit_bound_targets(descriptor);
+				if let Some(color_count) = device.blit_bound_targets(descriptor) {
+					glstatecache::note_draw_buffers(self, Some(descriptor.target), GlDrawBufferList::new_enabled(color_count));
+				}
 			}
 		}
 	}
@@ -2370,6 +2418,215 @@ impl GlContext {
 				GraphicsDevice::flush(device);
 			}
 		}
+	}
+}
+
+//==============================================================================
+// 그리기 하나를 장치에 넘길 때 필요한 상태. (섞기 색, 깊이 밀기, 따로 묶은 샘플러, 고정 정점 속성, 상태 캐시를 거쳐 GL 을 부른다. 스텐실과 유니폼 블록 묶음과 그릴 색 버퍼는 위의 절에 있다)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 섞기 색. (원본 blendColor, 상수 색과 상수 알파 섞기 인자가 읽는다)
+	///
+	/// # 인자
+	/// - `red`: 빨강.
+	/// - `green`: 초록.
+	/// - `blue`: 파랑.
+	/// - `alpha`: 알파.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn blend_color(&self, red: f32, green: f32, blue: f32, alpha: f32) {
+		unsafe { glstatecache::blend_color(self, red, green, blue, alpha) }
+	}
+
+	//==============================================================================
+	/// 깊이 밀기. (원본 polygonOffset, POLYGON_OFFSET_FILL 이 켜져 있을 때 삼각형에 듣는다)
+	///
+	/// # 인자
+	/// - `factor`: 기울기에 곱하는 값.
+	/// - `units`: 깊이의 가장 작은 단위에 곱하는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn polygon_offset(&self, factor: f32, units: f32) {
+		unsafe { glstatecache::polygon_offset(self, factor, units) }
+	}
+
+	//==============================================================================
+	/// 샘플러 만들기. (glow 의 같은 이름, 지운 이름을 GL 이 다시 주면 상태 캐시가 지운 기억에서 뺀다)
+	///
+	/// # 돌려줌
+	/// 새 샘플러. 못 만들면 까닭.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn create_sampler(&self) -> Result<glow::Sampler, String> {
+		let sampler = unsafe { self.read_opengl("create_sampler").create_sampler() }?;
+		glstatecache::note_sampler_created(self, sampler);
+		Ok(sampler)
+	}
+
+	//==============================================================================
+	/// 샘플러 지우기. (원본 deleteSampler, 묶여 있던 유닛은 빈다)
+	///
+	/// # 인자
+	/// - `texture`: 지울 샘플러.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn delete_sampler(&self, texture: glow::Sampler) {
+		self.delete_device_sampler(texture);
+	}
+
+	//==============================================================================
+	/// 유닛에 샘플러 따로 묶기. (원본 bindSampler, 텍스처에 붙은 샘플러를 이긴다, 활성 유닛과 상관없다)
+	///
+	/// # 인자
+	/// - `unit`: 유닛 번호. (0 부터)
+	/// - `sampler`: 묶을 샘플러. None 이면 풀기.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn bind_sampler(&self, unit: u32, sampler: Option<glow::Sampler>) {
+		unsafe { glstatecache::bind_sampler(self, unit, sampler) }
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값. (실수 1 개, 나머지 성분은 0, 0, 1 이다, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_1_f32(&self, index: u32, x: f32) {
+		unsafe { self.read_opengl("vertex_attrib_1_f32").vertex_attrib_1_f32(index, x) }
+		glstatecache::note_constant_attribute(self, index, Some([x, 0.0, 0.0, 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값. (실수 2 개, 나머지 성분은 0, 1 이다, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	/// - `y`: 2 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_2_f32(&self, index: u32, x: f32, y: f32) {
+		unsafe { self.read_opengl("vertex_attrib_2_f32").vertex_attrib_2_f32(index, x, y) }
+		glstatecache::note_constant_attribute(self, index, Some([x, y, 0.0, 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값. (실수 3 개, 나머지 성분은 1 이다, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	/// - `y`: 2 번째 성분.
+	/// - `z`: 3 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_3_f32(&self, index: u32, x: f32, y: f32, z: f32) {
+		unsafe { self.read_opengl("vertex_attrib_3_f32").vertex_attrib_3_f32(index, x, y, z) }
+		glstatecache::note_constant_attribute(self, index, Some([x, y, z, 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값. (실수 4 개, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	/// - `y`: 2 번째 성분.
+	/// - `z`: 3 번째 성분.
+	/// - `w`: 4 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_4_f32(&self, index: u32, x: f32, y: f32, z: f32, w: f32) {
+		unsafe { self.read_opengl("vertex_attrib_4_f32").vertex_attrib_4_f32(index, x, y, z, w) }
+		glstatecache::note_constant_attribute(self, index, Some([x, y, z, w]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 정수로. (부호 있는 정수 넷, 상태 캐시는 실수만 기억하므로 그 자리의 값을 잊는다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	/// - `y`: 2 번째 성분.
+	/// - `z`: 3 번째 성분.
+	/// - `w`: 4 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_4_i32(&self, index: u32, x: i32, y: i32, z: i32, w: i32) {
+		unsafe { self.read_opengl("vertex_attrib_4_i32").vertex_attrib_4_i32(index, x, y, z, w) }
+		glstatecache::note_constant_attribute(self, index, None);
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 정수로. (부호 없는 정수 넷, 상태 캐시는 실수만 기억하므로 그 자리의 값을 잊는다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `x`: 1 번째 성분.
+	/// - `y`: 2 번째 성분.
+	/// - `z`: 3 번째 성분.
+	/// - `w`: 4 번째 성분.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_4_u32(&self, index: u32, x: u32, y: u32, z: u32, w: u32) {
+		unsafe { self.read_opengl("vertex_attrib_4_u32").vertex_attrib_4_u32(index, x, y, z, w) }
+		glstatecache::note_constant_attribute(self, index, None);
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 목록으로. (실수 1 개, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `v`: 성분 1 개.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_1_f32_slice(&self, index: u32, v: &[f32]) {
+		unsafe { self.read_opengl("vertex_attrib_1_f32_slice").vertex_attrib_1_f32_slice(index, v) }
+		glstatecache::note_constant_attribute(self, index, Some([v[0], 0.0, 0.0, 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 목록으로. (실수 2 개, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `v`: 성분 2 개.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_2_f32_slice(&self, index: u32, v: &[f32]) {
+		unsafe { self.read_opengl("vertex_attrib_2_f32_slice").vertex_attrib_2_f32_slice(index, v) }
+		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], 0.0, 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 목록으로. (실수 3 개, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `v`: 성분 3 개.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_3_f32_slice(&self, index: u32, v: &[f32]) {
+		unsafe { self.read_opengl("vertex_attrib_3_f32_slice").vertex_attrib_3_f32_slice(index, v) }
+		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], v[2], 1.0]));
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값을 목록으로. (실수 4 개, 상태 캐시가 고정 값을 기억한다)
+	///
+	/// # 인자
+	/// - `index`: 속성 자리.
+	/// - `v`: 성분 4 개.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_4_f32_slice(&self, index: u32, v: &[f32]) {
+		unsafe { self.read_opengl("vertex_attrib_4_f32_slice").vertex_attrib_4_f32_slice(index, v) }
+		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], v[2], v[3]]));
 	}
 }
 

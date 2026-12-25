@@ -343,10 +343,10 @@ impl GlBufferRecord {
 }
 
 //==============================================================================
-/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표와 판을 옮길 때마다 찾는 판의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
+/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표와 판을 옮길 때마다 찾는 판의 표, 상태 캐시가 유니폼 블록을 묶을 때마다 찾는 버퍼의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
 //==============================================================================
 #[derive(Clone, Copy, Default)]
-struct HandleHasher(u64);
+pub(crate) struct HandleHasher(u64);
 
 impl Hasher for HandleHasher {
 	fn finish(&self) -> u64 {
@@ -1721,8 +1721,11 @@ impl GlDevice {
 	///
 	/// # 인자
 	/// - `descriptor`: 옮길 것. (원본이 READ_FRAMEBUFFER 에, 대상이 DRAW_FRAMEBUFFER 에 묶여 있어야 한다)
+	///
+	/// # 돌려줌
+	/// 대상이 그릴 색 버퍼를 고쳤으면, 되돌린 뒤 그리는 색 판의 수. (첫 색 판부터, 앞단이 상태 캐시에 알린다) 고치지 않았으면 None.
 	//==============================================================================
-	pub(crate) fn blit_bound_targets(&self, descriptor: &BlitDescriptor) {
+	pub(crate) fn blit_bound_targets(&self, descriptor: &BlitDescriptor) -> Option<usize> {
 		let context = &self.context;
 		// 색 판이 하나인 판과 창은 GL 의 처음 값이 그것이라 색 버퍼를 고르지 않는다.
 		let (source_color_count, target_color_count) = if descriptor.is_color {
@@ -1756,6 +1759,7 @@ impl GlDevice {
 				context.read_buffer(glow::COLOR_ATTACHMENT0);
 			}
 		}
+		(target_color_count > 1).then_some(target_color_count)
 	}
 
 	//==============================================================================
@@ -2975,7 +2979,7 @@ mod tests {
 		let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
 		assert_eq!(device.get_name(), "opengl");
 		let program = ProgramHandle::from_index(NonZeroU32::new(1).expect("번호"));
-		let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
+		let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], color_attachment_mask: 1, cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
 		let error = device.set_pipeline(&PipelineDescriptor { program, vertex_layout: 0, state, target: TargetSignature::EMPTY }).expect_err("아직 없다");
 		assert_eq!(error, "GraphicsDevice::set_pipeline 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
 		let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.wait_idle())).expect_err("아직 없다");

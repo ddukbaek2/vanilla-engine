@@ -128,6 +128,20 @@ impl TextureFormat {
 	}
 
 	//==============================================================================
+	/// 정수 형식인지. (셰이더가 정수로 읽고 쓴다, 판으로 그리면 섞지 않는다)
+	//==============================================================================
+	pub const fn is_integer(self) -> bool {
+		matches!(self, TextureFormat::R8Uint | TextureFormat::Rg16Uint | TextureFormat::Rgba16Uint)
+	}
+
+	//==============================================================================
+	/// 0 ~ 1 로 자르는 색 형식인지.
+	//==============================================================================
+	pub const fn is_normalized(self) -> bool {
+		matches!(self, TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10A2Unorm | TextureFormat::Rgb8Unorm)
+	}
+
+	//==============================================================================
 	/// 스텐실이 붙은 형식인지.
 	//==============================================================================
 	pub const fn has_stencil(self) -> bool {
@@ -704,7 +718,9 @@ pub enum UniformValue<'a> {
 }
 
 //==============================================================================
-/// 그리는 도형. (엔진이 쓰는 셋)
+/// 그리는 도형. (엔진이 그리는 셋과 예제가 그리는 점)
+/// - 삼각형 부채(TRIANGLE_FAN)와 닫힌 선(LINE_LOOP)은 Metal 과 DirectX 12 에 없어 두지 않는다. 색인을 지어 삼각형이나 선분으로 그린다.
+/// - 이어진 선(LINE_STRIP)은 쓰는 곳이 없어 두지 않는다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Topology {
@@ -714,6 +730,9 @@ pub enum Topology {
 	TriangleStrip,
 	/// 선분.
 	Lines,
+	/// 점. (셰이더의 gl_PointSize 가 화소 크기를 정하고 gl_PointCoord 가 점 안의 자리다)
+	/// - Metal 은 점의 크기를 정점 셰이더의 [[point_size]] 로 받는다. DirectX 12 는 점이 늘 한 화소라, 백엔드가 점마다 사각형 하나를 인스턴스로 펼쳐 그린다.
+	Points,
 }
 
 //==============================================================================
@@ -752,6 +771,25 @@ pub enum BlendFactor {
 	TargetAlpha,
 	/// 1 - 판의 알파.
 	OneMinusTargetAlpha,
+	/// 섞기 색의 색. (set_blend_color)
+	ConstantColor,
+	/// 1 - 섞기 색의 색.
+	OneMinusConstantColor,
+	/// 섞기 색의 알파.
+	ConstantAlpha,
+	/// 1 - 섞기 색의 알파.
+	OneMinusConstantAlpha,
+	/// 그리는 알파와 (1 - 판의 알파) 가운데 작은 것. (알파의 인자면 1, 그리는 것의 인자로만 쓴다)
+	SourceAlphaSaturate,
+}
+
+impl BlendFactor {
+	//==============================================================================
+	/// 섞기 색을 읽는 인자인지.
+	//==============================================================================
+	pub const fn is_constant(self) -> bool {
+		matches!(self, BlendFactor::ConstantColor | BlendFactor::OneMinusConstantColor | BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha)
+	}
 }
 
 //==============================================================================
@@ -782,6 +820,15 @@ pub struct BlendState {
 	pub alpha: [BlendFactor; 2],
 	/// 색의 식과 알파의 식.
 	pub operation: [BlendOperation; 2],
+}
+
+impl BlendState {
+	//==============================================================================
+	/// 섞기 색을 읽는지. (읽지 않으면 set_blend_color 를 부르지 않아도 된다)
+	//==============================================================================
+	pub const fn uses_blend_color(&self) -> bool {
+		self.color[0].is_constant() || self.color[1].is_constant() || self.alpha[0].is_constant() || self.alpha[1].is_constant()
+	}
 }
 
 //==============================================================================
@@ -819,13 +866,16 @@ pub struct RenderState {
 	pub topology: Topology,
 	/// 섞기. (None 이면 끔)
 	pub blend: Option<BlendState>,
-	/// 빨강, 초록, 파랑, 알파를 쓰는지.
+	/// 빨강, 초록, 파랑, 알파를 쓰는지. (모든 색 판이 같다)
 	pub color_write: [bool; 4],
+	/// 그리는 색 판의 비트. (0 번 비트가 0 번 색 판이고 셰이더 출력의 번호와 같다, 빠진 색 판은 그대로 둔다)
+	/// - GL 의 drawBuffers 가 하는 일이다. Metal 은 파이프라인의 colorAttachments 마다의 writeMask, DirectX 12 는 RenderTargetWriteMask 를 0 으로 둔다.
+	pub color_attachment_mask: u8,
 	/// 버릴 면. (None 이면 끔)
 	pub cull: Option<Face>,
-	/// 시계 반대 방향이 앞면인지.
+	/// 시계 반대 방향이 앞면인지. (셰이더의 gl_FrontFacing 도 이것을 따른다)
 	pub is_front_counter_clockwise: bool,
-	/// 깊이 견주기와 쓰기. (None 이면 깊이 시험 끔)
+	/// 깊이 견주기와 쓰기. (None 이면 깊이 시험 끔, 깊이도 쓰지 않는다)
 	pub depth: Option<(CompareFunction, bool)>,
 	/// 스텐실. (None 이면 끔)
 	pub stencil: Option<StencilFaces>,
