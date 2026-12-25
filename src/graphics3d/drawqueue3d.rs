@@ -69,7 +69,7 @@ use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOpt
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
-use crate::graphics3d::screenoutline::{read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenoutline::{read_line_surface_variant, read_reflector_textures, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MATERIAL, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::graphics3d::GlFramebuffer;
@@ -174,10 +174,11 @@ type LineGroupKey = (usize, u8, bool, usize, usize, Option<[u64; 3]>, u8, Option
 type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
 
 //==============================================================================
-/// 선의 판 묶음의 알파 시험 열쇠 읽기. (알파 시험을 하지 않으면 None 이라 묶기가 갈리지 않는다)
+/// 선의 판 묶음의 알파 시험과 재질 텍스처 열쇠 읽기. (둘 다 쓰지 않으면 None 이라 묶기가 갈리지 않는다)
+/// - `is_material_drawn`: 재질 판을 같이 그리는 프레임인지.
 //==============================================================================
-fn read_line_alpha_test_key(options: &ToonDrawOptions) -> Option<LineAlphaTestKey> {
-	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST == 0 {
+fn read_line_alpha_test_key(options: &ToonDrawOptions, is_material_drawn: bool) -> Option<LineAlphaTestKey> {
+	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn) & (LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL) == 0 {
 		return None;
 	}
 	let material_id = options.mesh_material.map_or(0, |mesh_material| mesh_material.get_material_base().get_id());
@@ -207,6 +208,8 @@ struct LineBatch {
 	group_table: HashMap<LineGroupKey, usize>,
 	/// 이 프레임 선의 판에서 지금까지 쓴 묶음 자리 수. (프레임마다 같은 차례로 자리를 준다)
 	slot_count: usize,
+	/// 이 프레임에 재질 판을 같이 그리는지.
+	is_material_drawn: bool,
 }
 
 //==============================================================================
@@ -291,6 +294,8 @@ pub struct DrawQueue3D<'a> {
 	screen_reflection_matrices: Cell<Option<(Matrix4, Matrix4)>>,
 	/// 담은 것 가운데 반사하는 것이 있는지. (원본 #isReflectorFound, read_reflectors 가 본다)
 	is_reflector_found: Cell<bool>,
+	/// 그 가운데 재질의 텍스처를 따라 반사하는 것이 있는지. (원본 #isReflectorTextureFound, 선의 판이 재질 판을 같이 그린다)
+	is_reflector_texture_found: Cell<bool>,
 	/// 담은 것 가운데 환경 반사의 몫을 알파에 적는 것이 있는지. (원본 #isReflectionShareFound)
 	is_reflection_share_found: Cell<bool>,
 	/// 앞머리 그림자 설정. (원본 #hairShadow, 다듬은 값)
@@ -646,7 +651,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflection_share_found: Cell::new(false), hair_shadow: HairShadowSettings::default(), is_hair_caster_found: false, is_hair_receiver_found: false, hair_shadow_frame: Cell::new(None), hair_caster_index_list: RefCell::new(Vec::new()) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflector_texture_found: Cell::new(false), is_reflection_share_found: Cell::new(false), hair_shadow: HairShadowSettings::default(), is_hair_caster_found: false, is_hair_receiver_found: false, hair_shadow_frame: Cell::new(None), hair_caster_index_list: RefCell::new(Vec::new()) }
 	}
 
 	//==============================================================================
@@ -1296,7 +1301,7 @@ impl<'a> DrawQueue3D<'a> {
 				continue;
 			}
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
-			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff);
+			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff, item.options.screen_reflection, self.is_reflector_texture_found.get());
 			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
 			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
 			for variant_index in [surface_variant, surface_variant | morph_variant, surface_variant | dissolve_variant, surface_variant | morph_variant | dissolve_variant] {
@@ -2001,6 +2006,7 @@ impl<'a> DrawQueue3D<'a> {
 	fn read_reflectors(&self) {
 		let post_process_slot = self.post_process.borrow();
 		let post_process = post_process_slot.as_ref().filter(|post_process| post_process.is_screen_reflection_enabled());
+		self.is_reflector_texture_found.set(false);
 		if post_process.is_none() && !self.is_reflector_found.get() {
 			return;
 		}
@@ -2008,6 +2014,7 @@ impl<'a> DrawQueue3D<'a> {
 		let is_alpha_free = post_process.is_some_and(|post_process| !post_process.is_alpha_output_enabled());
 		let mut is_reflector_found = false;
 		let mut is_reflection_share_found = false;
+		let mut is_reflector_texture_found = false;
 		for item in self.item_list.iter() {
 			let mut reflector = if post_process.is_some() && is_depth_normals_drawn(item) { read_draw_reflector(&item.options, maximum_roughness) } else { None };
 			if let Some(reflector) = reflector.as_mut().filter(|reflector| reflector.fade > 0.0 && is_alpha_free && read_item_shader(&item.options).read_scene_keyword_bit(REFLECTION_SHARE_KEYWORD) != 0) {
@@ -2016,9 +2023,11 @@ impl<'a> DrawQueue3D<'a> {
 				is_reflection_share_found = true;
 			}
 			is_reflector_found = is_reflector_found || reflector.is_some();
+			is_reflector_texture_found = is_reflector_texture_found || reflector.is_some_and(|reflector| reflector.texture_mode > 0.0);
 			item.reflector.set(reflector);
 		}
 		self.is_reflector_found.set(is_reflector_found);
+		self.is_reflector_texture_found.set(is_reflector_texture_found);
 		self.is_reflection_share_found.set(is_reflection_share_found);
 	}
 
@@ -2156,11 +2165,13 @@ impl<'a> DrawQueue3D<'a> {
 		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
 		// 스킨 모형의 뼈 행렬은 렌더러의 모형마다 버퍼를 같이 쓴다. (몸과 그림자가 이미 올렸으면 묶기만 한다)
 		screen_outline.set_joint_block_source(Some((Rc::clone(&renderer.joint_block_buffer_pool), renderer.frame_number)));
-		if screen_outline.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, render_origin) {
+		// 거칠기나 금속 텍스처를 따라 반사하는 것이 있는 프레임만 재질 판을 같이 그린다.
+		let is_material_drawn = self.screen_reflection_matrices.get().is_some() && self.is_reflector_texture_found.get();
+		if screen_outline.begin_line_ids_with_material(gl, view_matrix, projection_matrix, render_origin, is_material_drawn) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
-			let mut line_batch = LineBatch::default();
+			let mut line_batch = LineBatch { is_material_drawn, ..LineBatch::default() };
 			for (item_index, item) in self.item_list.iter().enumerate() {
 				if !is_depth_normals_drawn(item) {
 					continue;
@@ -2176,7 +2187,7 @@ impl<'a> DrawQueue3D<'a> {
 					has_screen_outline: item.options.has_screen_outline,
 					has_crease_line: item.options.has_crease_line,
 					world_offset: item.options.world_offset,
-					..DrawQueue3D::read_line_surface_options(renderer, &item.options)
+					..DrawQueue3D::read_line_surface_options(renderer, &item.options, is_material_drawn)
 				};
 				if let Some(instance_buffer) = item.instance_buffer {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
@@ -2199,7 +2210,7 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options));
+				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options, is_material_drawn));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -2221,12 +2232,22 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 그리기 꼴의 디졸브, 재질, 알파 시험을 선의 판 꼴로. (끈 것은 기본값, 텍스처가 스트리밍 텍스처면 몸과 같은 단계의 텍스처, 원본은 선의 판이 그리기 꼴을 그대로 읽는다)
 	//==============================================================================
-	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>) -> LineDrawOptions<'o> {
+	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>, is_material_drawn: bool) -> LineDrawOptions<'o> {
 		let amount = read_dissolve_amount(options);
 		let cull_mode = read_draw_cull_mode(options);
-		let is_alpha_tested = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST != 0;
+		let surface_variant = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn);
+		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let texture_streaming = renderer.get_texture_streaming();
-		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), ..LineDrawOptions::default() };
+		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), screen_reflection: options.screen_reflection, ..LineDrawOptions::default() };
+		if let Some(mesh_material) = options.mesh_material.filter(|_| surface_variant & LINE_VARIANT_MATERIAL != 0) {
+			let textures = read_reflector_textures(mesh_material);
+			let read_current = |texture: Option<GlTexture>| texture.map(|texture| texture_streaming.get_current_texture(texture));
+			line_options.base_color_texture = read_current(textures.base_color_texture);
+			line_options.metallic_roughness_texture = read_current(textures.metallic_roughness_texture);
+			line_options.glossiness_texture = read_current(textures.glossiness_texture);
+			line_options.specular_texture = read_current(textures.specular_texture);
+			line_options.uv_transform = options.uv_transform;
+		}
 		if is_alpha_tested {
 			line_options.alpha_cutoff = options.alpha_cutoff;
 			line_options.alpha = options.alpha;
@@ -2277,7 +2298,7 @@ impl<'a> DrawQueue3D<'a> {
 				has_screen_outline: item.options.has_screen_outline,
 				has_crease_line: item.options.has_crease_line,
 				world_offset: item.options.world_offset,
-				..DrawQueue3D::read_line_surface_options(renderer, &item.options)
+				..DrawQueue3D::read_line_surface_options(renderer, &item.options, line_batch.is_material_drawn)
 			};
 			screen_outline.draw_mesh_batch(gl, item.mesh, &ordered_matrices, &ordered_ids, line_options, line_batch.slot_count, group.is_mirrored);
 			line_batch.slot_count += 1;

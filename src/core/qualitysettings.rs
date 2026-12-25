@@ -63,7 +63,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 45;
+const QUALITY_ITEM_COUNT: usize = 46;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -211,6 +211,8 @@ pub enum QualityItem {
 	LightmapBicubic,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion,
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	AmbientOcclusionMethod,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	AmbientOcclusionResolutionScale,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
@@ -285,6 +287,7 @@ impl QualityItem {
 		QualityItem::LightmapDirectional,
 		QualityItem::LightmapBicubic,
 		QualityItem::AmbientOcclusion,
+		QualityItem::AmbientOcclusionMethod,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
 		QualityItem::DepthRim,
@@ -381,6 +384,9 @@ impl QualityItem {
 			}
 			QualityItem::AmbientOcclusion => {
 				"ambientOcclusion"
+			}
+			QualityItem::AmbientOcclusionMethod => {
+				"ambientOcclusionMethod"
 			}
 			QualityItem::AmbientOcclusionResolutionScale => {
 				"ambientOcclusionResolutionScale"
@@ -531,6 +537,9 @@ impl QualityItem {
 			"ambientOcclusion" => {
 				Some(QualityItem::AmbientOcclusion)
 			}
+			"ambientOcclusionMethod" => {
+				Some(QualityItem::AmbientOcclusionMethod)
+			}
 			"ambientOcclusionResolutionScale" => {
 				Some(QualityItem::AmbientOcclusionResolutionScale)
 			}
@@ -672,6 +681,50 @@ impl ShadowFilter {
 }
 
 //==============================================================================
+/// 모서리 어둠의 셈 방식. (QualityItem::AmbientOcclusionMethod 의 값, 원본 AmbientOcclusionMethod, PostProcessStack::set_ambient_occlusion_method 로 바로 정할 수도 있다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AmbientOcclusionMethod {
+	/// 기본. (칸마다 표본 48 개, 노멀과 깊이를 읽는 가로 흐림과 세로 흐림)
+	#[default]
+	Standard,
+	/// 가벼운 방식. (칸마다 표본 6 개, 깊이만 보는 흐림 한 번, 폰과 태블릿에서 모서리 어둠의 값이 기본의 3분의 1 안팎이다)
+	Light,
+}
+
+impl AmbientOcclusionMethod {
+	//==============================================================================
+	/// 이름 반환. (원본 글 값, JSON 에 쓰는 이름)
+	///
+	/// # 돌려줌
+	/// "standard", "light" 가운데 하나.
+	//==============================================================================
+	pub fn as_str(self) -> &'static str {
+		match self {
+			AmbientOcclusionMethod::Standard => {
+				"standard"
+			}
+			AmbientOcclusionMethod::Light => {
+				"light"
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이름으로 찾기. (as_str 의 거꾸로)
+	///
+	/// # 인자
+	/// - `name`: 이름.
+	///
+	/// # 돌려줌
+	/// 그 이름의 값. 모르는 이름이면 None.
+	//==============================================================================
+	pub fn from_name(name: &str) -> Option<AmbientOcclusionMethod> {
+		[AmbientOcclusionMethod::Standard, AmbientOcclusionMethod::Light].into_iter().find(|ambient_occlusion_method| ambient_occlusion_method.as_str() == name)
+	}
+}
+
+//==============================================================================
 /// 앞머리 그림자 길. (QualityItem::FrontHairShadowPath 의 값, 원본 FrontHairShadowPath, DrawQueue3D::set_hair_shadow 의 path 로 바로 정할 수도 있다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -788,6 +841,8 @@ pub enum QualityValue {
 	LightmapBicubic(bool),
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion(bool),
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	AmbientOcclusionMethod(AmbientOcclusionMethod),
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	AmbientOcclusionResolutionScale(f64),
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
@@ -917,6 +972,9 @@ impl QualityValue {
 			}
 			QualityValue::AmbientOcclusion(_) => {
 				QualityItem::AmbientOcclusion
+			}
+			QualityValue::AmbientOcclusionMethod(_) => {
+				QualityItem::AmbientOcclusionMethod
 			}
 			QualityValue::AmbientOcclusionResolutionScale(_) => {
 				QualityItem::AmbientOcclusionResolutionScale
@@ -1052,6 +1110,8 @@ pub struct QualityValues {
 	pub lightmap_bicubic: bool,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	pub ambient_occlusion: bool,
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	pub ambient_occlusion_method: AmbientOcclusionMethod,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	pub ambient_occlusion_resolution_scale: f64,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
@@ -1156,6 +1216,7 @@ impl QualityValues {
 				lightmap_directional: false,
 				lightmap_bicubic: false,
 				ambient_occlusion: false,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
 				depth_rim: false,
@@ -1205,6 +1266,7 @@ impl QualityValues {
 				lightmap_directional: true,
 				lightmap_bicubic: false,
 				ambient_occlusion: false,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
 				depth_rim: true,
@@ -1254,6 +1316,7 @@ impl QualityValues {
 				lightmap_directional: true,
 				lightmap_bicubic: true,
 				ambient_occlusion: true,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
 				depth_rim: true,
@@ -1303,6 +1366,7 @@ impl QualityValues {
 				lightmap_directional: true,
 				lightmap_bicubic: true,
 				ambient_occlusion: true,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
 				depth_rim: true,
@@ -1405,6 +1469,9 @@ impl QualityValues {
 			}
 			QualityItem::AmbientOcclusion => {
 				QualityValue::AmbientOcclusion(self.ambient_occlusion)
+			}
+			QualityItem::AmbientOcclusionMethod => {
+				QualityValue::AmbientOcclusionMethod(self.ambient_occlusion_method)
 			}
 			QualityItem::AmbientOcclusionResolutionScale => {
 				QualityValue::AmbientOcclusionResolutionScale(self.ambient_occlusion_resolution_scale)
@@ -1551,6 +1618,9 @@ impl QualityValues {
 			}
 			QualityValue::AmbientOcclusion(value) => {
 				self.ambient_occlusion = value;
+			}
+			QualityValue::AmbientOcclusionMethod(value) => {
+				self.ambient_occlusion_method = value;
 			}
 			QualityValue::AmbientOcclusionResolutionScale(value) => {
 				self.ambient_occlusion_resolution_scale = value;
@@ -2477,6 +2547,9 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::AmbientOcclusion(value) => {
 			Some(QualityValue::AmbientOcclusion(value))
 		}
+		QualityValue::AmbientOcclusionMethod(value) => {
+			Some(QualityValue::AmbientOcclusionMethod(value))
+		}
 		QualityValue::AmbientOcclusionResolutionScale(value) => {
 			if !value.is_finite() {
 				return None;
@@ -2696,6 +2769,9 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::AmbientOcclusion => {
 			Some(QualityValue::AmbientOcclusion(json_value.as_bool()?))
 		}
+		QualityItem::AmbientOcclusionMethod => {
+			Some(QualityValue::AmbientOcclusionMethod(AmbientOcclusionMethod::from_name(json_value.as_str()?)?))
+		}
 		QualityItem::AmbientOcclusionResolutionScale => {
 			read_quality_value(QualityValue::AmbientOcclusionResolutionScale(json_value.as_f64()?))
 		}
@@ -2876,6 +2952,9 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::AmbientOcclusion(value) => {
 			serde_json::Value::from(value)
 		}
+		QualityValue::AmbientOcclusionMethod(value) => {
+			serde_json::Value::from(value.as_str())
+		}
 		QualityValue::AmbientOcclusionResolutionScale(value) => {
 			write_json_number(value)
 		}
@@ -2989,7 +3068,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 45);
+		assert_eq!(QualityItem::ALL.len(), 46);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

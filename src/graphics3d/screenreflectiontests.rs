@@ -7,12 +7,14 @@
 //! - 닿은 선과 윤곽: 상자가 바닥에 닿는 선에 다른 색 줄이 남지 않고(멀티샘플 4 와 0), 줄인 판에서 걸어도 비친 윤곽이 온 해상도의 화소를 따른다.
 //! - 두께: 앞에 뜬 판의 뒤로 지나가는 광선은 두께 밖이면 맞지 않고, 두께를 크게 주면 맞는다.
 //! - LitMaterial: 금속과 거칠기로 정한 반사율과 덮는 몫이 식과 같다. 비친 자리에서는 환경 반사가 빠지고 확산 빛이 남아 두 번 비치지 않는다. 거칠면 흐리고, maximum_roughness 에서 사라진다.
+//! - LitMaterial 의 텍스처: 고른 텍스처는 같은 값의 팩터와 같다. 거칠기, 금속, 바탕색 텍스처가 반씩 다르면 반씩 다르게 비치고, 거칠어 비추지 않는 쪽은 켜지 않은 화면과 같다. 세기를 준 그리기는 흐림만 따른다. 같은 모형도 재질마다 제 텍스처를 읽는다.
 //! - 함께 켠 것: 비치는 그리기, 후처리 뒤 그리기, 판에 없는 앞의 것, 화면 바깥선, 안개, 라이트맵, 알파 출력, 스텐실이 있는 판, 멀티샘플, 해상도 배율, 화면 사각형, 카메라 상대 렌더링, 직교 투영, 인스턴스, LOD 교차 페이드.
 //! - 미리 지으면 첫 프레임에 새로 짓는 프로그램이 없다. 노멀과 깊이의 판이 없으면 그리지 않고 한 번만 알린다. 품질 항목 셋을 따른다. GL 상태가 돌아오고 GL 오류가 없다.
 //! - 두 엔진이 같은 값을 내는지는 빛을 받는 장면(HDR, ACES)의 정한 자리 색을 표(PROBE_TABLE)와 견준다.
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
+use crate::core::graphic::GlTexture;
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::{create_box_geometry, create_sphere_geometry, Camera3D, DepthRimSettings, DrawQueue3D, DrawStage3D, EnvironmentMap, EnvironmentMapOptions, Lightmap, LitMaterial, LitMaterialOptions, MeshBuilder, OutlineWidthUnit, PostProcessStack, PostProcessStackOptions, PostProcessStackPrewarmOptions, ScreenOutline, ScreenReflectionSettings, ToneMapping, ToonBlendMode, ToonDrawOptions, ToonGeometry, ToonInstance, ToonMesh, ToonPartOptions, ToonRenderer, Vector3};
 use std::rc::Rc;
@@ -788,6 +790,174 @@ fn direct_calls_match_queue_and_report() {
 	assert!(missing_post_process.is_screen_reflection_target_reported(), "판이 없으면 알림");
 	assert!(missing_pixels == off_pixels && !missing_post_process.draw_screen_reflection(gl, None, &view_matrix, &projection_matrix), "판이 없으면 그리지 않음");
 	assert!(!post_process.is_screen_reflection_target_reported(), "그린 프레임에는 알리지 않음");
+	assert_no_gl_error(gl);
+}
+
+//==============================================================================
+/// 두 칸 텍스처. (1 x 2, 가까운 텍셀, 바닥의 v 는 월드 x 의 반대쪽으로 자라 첫 칸이 화면 오른쪽이다)
+//==============================================================================
+fn create_split_texture(gl: &GlContext, left: [u8; 3], right: [u8; 3]) -> GlTexture {
+	let pixels = [right[0], right[1], right[2], 255, left[0], left[1], left[2], 255];
+	unsafe {
+		let texture = crate::core::glstatecache::create_texture(gl).expect("텍스처");
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 2, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+		texture
+	}
+}
+
+//==============================================================================
+/// 두 그림의 가장 큰 채널 차. (x 의 범위 안에서)
+//==============================================================================
+fn read_largest_difference(first: &[u8], second: &[u8], left: usize, right: usize) -> u8 {
+	(0..SIZE).flat_map(|y| (y * SIZE + left) * 4..(y * SIZE + right) * 4).map(|index| first[index].abs_diff(second[index])).max().unwrap_or(0)
+}
+
+//==============================================================================
+/// 재질의 텍스처를 화소마다 따른다. (바닥의 텍스처는 화면 가운데에서 왼쪽과 오른쪽으로 갈린다)
+//==============================================================================
+#[test]
+fn lit_material_textures_shape_reflection() {
+	let glow_context = create_context();
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let mut scene = MirrorScene::new(gl);
+	scene.renderer.set_light([0.0, 0.0, -1.0], [0.0; 3], [0.0; 3], [0.0; 3]);
+	let white = create_mesh(gl, &scene.renderer, &create_box_geometry(1.0, 1.0, 1.0), "#ffffff", false);
+	let camera = scene.camera.clone();
+	let wide_matrix = read_placement(0.0, 3.0, -0.5, [30.0, 6.0, 1.0]);
+	let mut post_process = create_post_process(gl, read_ldr_options());
+	let draw_floor = |scene: &mut MirrorScene, post_process: &mut PostProcessStack, material_options: &LitMaterialOptions, settings: &ScreenReflectionSettings, screen_reflection: Option<f64>, box_matrix: &Matrix4| {
+		post_process.set_screen_reflection(settings);
+		let material = LitMaterial::new_with_options(material_options.clone());
+		draw_frame(gl, &mut scene.renderer, &scene.output, post_process, None, &camera, [0.0; 3], |queue| {
+			queue.add_mesh(&white, &read_floor_matrix(), ToonDrawOptions { mesh_material: Some(&material), screen_reflection, ..ToonDrawOptions::default() });
+			queue.add_mesh(&scene.cube, box_matrix, ToonDrawOptions::default());
+		});
+		scene.read_output_pixels(gl)
+	};
+	let off = ScreenReflectionSettings { is_enabled: false, ..MIRROR };
+	let read_factor_options = |metallic_factor: f64, roughness_factor: f64, metallic_roughness_texture: Option<GlTexture>| LitMaterialOptions { metallic_factor, roughness_factor, metallic_roughness_texture, ..LitMaterialOptions::default() };
+	// 고른 텍스처. (텍스처의 G 와 B 를 곱한 값이 팩터와 같은 재질끼리, 거칠기는 7 비트로 담아 흐림이 조금 다르다)
+	for (name, factor_options, texture_options) in [
+		("금속과 거칠기", read_factor_options(1.0, 0.4, None), read_factor_options(1.0, 0.8, Some(create_split_texture(gl, [0, 128, 255], [0, 128, 255])))),
+		("비금속", read_factor_options(0.0, 0.1, None), read_factor_options(1.0, 0.1, Some(create_split_texture(gl, [0, 255, 0], [0, 255, 0])))),
+	] {
+		let texture_pixels = draw_floor(&mut scene, &mut post_process, &texture_options, &MIRROR, None, &wide_matrix);
+		let factor_pixels = draw_floor(&mut scene, &mut post_process, &factor_options, &MIRROR, None, &wide_matrix);
+		let difference = read_largest_difference(&texture_pixels, &factor_pixels, 0, SIZE);
+		println!("고른 텍스처 {} 와 팩터의 가장 큰 차: {}", name, difference);
+		assert!(difference <= 3, "고른 {} 텍스처는 같은 값의 팩터와 같음 (가장 큰 차 {})", name, difference);
+	}
+	// 거칠기가 반씩 다른 거울. (왼쪽은 매끈, 오른쪽은 거칠기 1 이라 비추지 않는다, 회색 하늘을 비추고 있어 몸이 알파에 적은 몫이 남으면 어긋난다)
+	let environment_map = create_solid_environment(gl, [120, 120, 120, 255]);
+	let roughness_texture = create_split_texture(gl, [0, 0, 255], [0, 255, 255]);
+	let rough_options = read_factor_options(1.0, 1.0, Some(roughness_texture));
+	for is_environment_lit in [false, true] {
+		scene.renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(if is_environment_lit { Some(&environment_map) } else { None });
+		for (resolution_scale, sample_count) in [(1.0, 0), (0.5, 0), (1.0, 4)] {
+			let mut target = create_post_process(gl, PostProcessStackOptions { sample_count, ..read_ldr_options() });
+			let settings = ScreenReflectionSettings { resolution_scale, ..MIRROR };
+			let pixels = draw_floor(&mut scene, &mut target, &rough_options, &settings, None, &read_box_matrix());
+			let smooth_pixels = draw_floor(&mut scene, &mut target, &read_factor_options(1.0, 0.0, None), &settings, None, &read_box_matrix());
+			let off_pixels = draw_floor(&mut scene, &mut target, &rough_options, &off, None, &read_box_matrix());
+			let left_difference = read_largest_difference(&pixels, &smooth_pixels, 0, 63);
+			let right_difference = read_largest_difference(&pixels, &off_pixels, 65, SIZE);
+			assert!(left_difference <= 2 && right_difference <= 1 && is_near(read_pixel(&pixels, 56, 12), BOX, 2.0), "거칠기 텍스처: 매끈한 쪽은 거울이고 거친 쪽은 켜지 않은 화면과 같음 (하늘 {}, 배율 {}, 표본 {}, 차 {}, {})", is_environment_lit, resolution_scale, sample_count, left_difference, right_difference);
+			target.destroy(gl);
+		}
+	}
+	// 금속이 반씩 다른 바닥. (왼쪽 금속, 오른쪽 비금속, 회색 하늘 위에서 비친 자리에는 하늘이 남지 않는다, 알파 출력의 덮기 길에서도 금속은 다 바뀐다)
+	let metal_options = read_factor_options(1.0, 0.0, Some(create_split_texture(gl, [0, 0, 255], [0, 0, 0])));
+	let read_reflected = |reflectance: [f64; 3], y: usize| {
+		let distance = read_floor_distance(y);
+		let fresnel = (1.0 - 1.0 / (1.0 + distance * distance).sqrt()).powi(5);
+		std::array::from_fn::<f64, 3, _>(|channel| BOX[channel] * (reflectance[channel] + (1.0 - reflectance[channel]) * fresnel))
+	};
+	for y in [12, 28] {
+		let metal_pixel = read_pixel(&draw_floor(&mut scene, &mut post_process, &LitMaterialOptions { base_color_factor: [0.5, 0.25, 0.1], ..metal_options.clone() }, &MIRROR, None, &read_box_matrix()), 56, y);
+		let dielectric_pixel = read_pixel(&draw_floor(&mut scene, &mut post_process, &LitMaterialOptions { base_color_factor: [0.0; 3], ..metal_options.clone() }, &MIRROR, None, &read_box_matrix()), 72, y);
+		assert!(is_near(metal_pixel, read_reflected([0.5, 0.25, 0.1], y), 2.0) && is_near(dielectric_pixel, read_reflected([0.04; 3], y), 3.0), "금속 텍스처: 금속은 바탕색, 비금속은 0.04 로 비춤 (줄 {}, {:?}, {:?})", y, metal_pixel, dielectric_pixel);
+	}
+	post_process.set_alpha_output(true, 0.0);
+	let alpha_pixels = draw_floor(&mut scene, &mut post_process, &metal_options, &MIRROR, None, &read_box_matrix());
+	let (alpha_metal_pixel, alpha_dielectric_pixel) = (read_pixel(&alpha_pixels, 56, 12), read_pixel(&alpha_pixels, 72, 12));
+	assert!(is_near(alpha_metal_pixel, BOX, 2.0) && alpha_metal_pixel[3] == 255 && alpha_dielectric_pixel[3] == 255 && alpha_dielectric_pixel[0] > 20 && alpha_dielectric_pixel[0] < 160, "금속 텍스처의 알파 출력 ({:?}, {:?})", alpha_metal_pixel, alpha_dielectric_pixel);
+	post_process.set_alpha_output(false, 0.0);
+	scene.renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(None);
+	// 금속의 바탕색 텍스처. (감마로 담은 색을 풀어 곱한다)
+	let tint_options = LitMaterialOptions { base_color_texture: Some(create_split_texture(gl, [255, 128, 64], [64, 255, 128])), ..read_factor_options(1.0, 0.0, None) };
+	let tint_pixels = draw_floor(&mut scene, &mut post_process, &tint_options, &MIRROR, None, &read_box_matrix());
+	let read_linear = |value: f64| (value / 255.0).powf(2.2);
+	assert!(is_near(read_pixel(&tint_pixels, 56, 12), read_reflected([1.0, read_linear(128.0), read_linear(64.0)], 12), 2.0) && is_near(read_pixel(&tint_pixels, 72, 12), read_reflected([read_linear(64.0), 1.0, read_linear(128.0)], 12), 2.0), "바탕색 텍스처: 금속은 그 색으로 비춤 ({:?}, {:?})", read_pixel(&tint_pixels, 56, 12), read_pixel(&tint_pixels, 72, 12));
+	// 세기를 준 그리기. (세기는 그대로이고 비친 그림의 흐림만 거칠기 텍스처를 따른다, 비친 상자의 두 옆 모서리에서 옮겨 가는 화소 수)
+	let given_pixels = draw_floor(&mut scene, &mut post_process, &read_factor_options(0.0, 0.3, Some(roughness_texture)), &MIRROR, Some(0.5), &read_placement(0.0, 1.0, -0.5, [1.0, 2.0, 1.0]));
+	let maximum_red = read_pixel(&given_pixels, 60, 4)[0] as f64;
+	let read_edge_width = |left: usize, right: usize| (left..right).map(|x| read_pixel(&given_pixels, x, 4)[0] as f64).filter(|value| *value > maximum_red * 0.1 && *value < maximum_red * 0.9).count();
+	let edge_width_list = [read_edge_width(0, 60), read_edge_width(68, SIZE)];
+	println!("세기를 준 그리기의 모서리 (매끈한 쪽, 거친 쪽): {:?}", edge_width_list);
+	assert!(edge_width_list[0] <= 1 && edge_width_list[1] >= 4 && is_near(read_pixel(&given_pixels, 60, 4), mix_color([0.0; 3], BOX, 0.5), 2.0), "세기를 준 그리기는 흐림만 거칠기 텍스처를 따름 ({:?}, {:?})", edge_width_list, read_pixel(&given_pixels, 60, 4));
+	// 같은 모형의 두 바닥이 재질마다 제 텍스처를 읽는지. (자동 인스턴싱의 묶음이 재질로 갈린다) 반사하지 않는 것과 텍스처가 없는 거울도 같이 그린다.
+	let smooth_material = LitMaterial::new_with_options(read_factor_options(1.0, 1.0, Some(create_split_texture(gl, [0, 0, 255], [0, 0, 255]))));
+	let dark_material = LitMaterial::new_with_options(read_factor_options(1.0, 1.0, Some(create_split_texture(gl, [0, 255, 255], [0, 255, 255]))));
+	let mirror_material = LitMaterial::new_with_options(read_factor_options(1.0, 0.0, None));
+	post_process.set_screen_reflection(&MIRROR);
+	draw_frame(gl, &mut scene.renderer, &scene.output, &mut post_process, None, &camera, [0.0; 3], |queue| {
+		for (x, material) in [(-0.125, &smooth_material), (0.125, &dark_material), (-0.375, &mirror_material)] {
+			queue.add_mesh(&white, &read_placement(x, -0.5, 0.0, [0.25, 1.0, 40.0]), ToonDrawOptions { mesh_material: Some(material), ..ToonDrawOptions::default() });
+		}
+		queue.add_mesh(&scene.cube, &read_box_matrix(), ToonDrawOptions::default());
+	});
+	let batch_pixels = scene.read_output_pixels(gl);
+	let batch_reds = [52, 60, 68].map(|x| read_pixel(&batch_pixels, x, 4)[0]);
+	assert!(batch_reds[0] > 195 && batch_reds[1] > 195 && batch_reds[2] < 3, "같은 모형도 재질마다 제 텍스처를 따름 ({:?})", batch_reds);
+	// 재질 판은 텍스처를 따르는 프레임에만 그린다. 다시 텍스처 없는 장면으로 돌아오면 처음과 같다.
+	let mut plain_post_process = create_post_process(gl, read_ldr_options());
+	let plain_options = read_factor_options(1.0, 0.2, None);
+	let read_material_state = |post_process: &mut PostProcessStack| {
+		let line_target = post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기").get_line_target().expect("선의 판");
+		(line_target.material_texture.is_some(), line_target.is_material_drawn)
+	};
+	let plain_pixels = draw_floor(&mut scene, &mut plain_post_process, &plain_options, &MIRROR, None, &read_box_matrix());
+	assert_eq!(read_material_state(&mut plain_post_process), (false, false));
+	draw_floor(&mut scene, &mut plain_post_process, &rough_options, &MIRROR, None, &read_box_matrix());
+	assert_eq!(read_material_state(&mut plain_post_process), (true, true));
+	let returned_pixels = draw_floor(&mut scene, &mut plain_post_process, &plain_options, &MIRROR, None, &read_box_matrix());
+	assert_eq!(read_material_state(&mut plain_post_process), (true, false));
+	assert!(plain_pixels == returned_pixels, "텍스처 없는 장면은 그대로");
+	assert_no_gl_error(gl);
+}
+
+//==============================================================================
+/// 재질의 텍스처를 따르는 갈래도 미리 지으면 첫 프레임에 새로 짓는 프로그램이 없다.
+//==============================================================================
+#[test]
+fn prewarm_builds_textured_reflection_programs() {
+	use crate::core::shaderprogram::BUILT_SOURCE_LOG;
+	let glow_context = create_context();
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let mut scene = MirrorScene::new(gl);
+	let mut post_process = create_post_process(gl, read_ldr_options());
+	post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: true, ..ScreenReflectionSettings::default() });
+	let mut post_process_prewarm = post_process.prewarm(gl, PostProcessStackPrewarmOptions { is_ambient_occlusion_prepass_drawn: true, is_screen_reflection_textured: true, ..PostProcessStackPrewarmOptions::default() });
+	post_process_prewarm.wait(gl, &mut post_process);
+	let material = LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 1.0, metallic_roughness_texture: Some(create_split_texture(gl, [0, 0, 255], [0, 255, 255])), ..LitMaterialOptions::default() });
+	let camera = scene.camera.clone();
+	scene.output.bind(gl);
+	scene.renderer.set_hdr_output(false);
+	post_process.begin(gl, [0.0; 3]);
+	let mut queue = DrawQueue3D::new();
+	queue.set_post_process(Some(&mut post_process));
+	queue.add_mesh(&scene.floor, &read_floor_matrix(), ToonDrawOptions { mesh_material: Some(&material), ..ToonDrawOptions::default() });
+	queue.add_mesh(&scene.cube, &read_box_matrix(), ToonDrawOptions::default());
+	let mut queue_prewarm = scene.renderer.prewarm_draw_queue(gl, &queue);
+	queue_prewarm.wait(gl, &mut scene.renderer);
+	BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+	queue.draw(gl, &mut scene.renderer, &camera);
+	queue.end_post_process(gl, &mut scene.renderer, scene.output.get_framebuffer(), [0, 0, SIZE as i32, SIZE as i32]);
+	assert_eq!(BUILT_SOURCE_LOG.with(|log| log.borrow().len()), 0, "텍스처를 따르는 갈래도 미리 지음");
 	assert_no_gl_error(gl);
 }
 
