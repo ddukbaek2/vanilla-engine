@@ -21,7 +21,7 @@ use std::rc::Rc;
 use vanilla::core::graphic::GlFramebuffer;
 use vanilla::{
 	create_box_geometry, create_sphere_geometry, Camera3D, ColorSpace, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, GlContext, Graphic, GpuMemoryKind, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
-	ProceduralSky, Quaternion, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
+	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
 	ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
@@ -551,6 +551,41 @@ fn check_motion_fit(target: &Target) {
 }
 
 //==============================================================================
+/// 파일에 적은 효과는 낮은 품질 단계가 끄지 않고, 밝은 자리(litArea)는 씬 깊이를 두고 그린다.
+//==============================================================================
+fn check_stated_effects(target: &Target) {
+	let gl = target.gl;
+	let create_data = |lit_area: Value| {
+		json!({
+			"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 1.2, 4], "targetPosition": [0, 0.4, 0] }], "postProcess": { "depthBits": 24, "brightness": 0.3, "litArea": lit_area },
+			"objects": [{ "name": "floor", "mesh": { "type": "plane", "width": 8, "depth": 8 } }, { "name": "box", "mesh": { "type": "box" }, "position": [0, 0.5, 0] }],
+		})
+	};
+	let read_following = |scene: &Scene3D| {
+		let post_process = scene.get_post_process().expect("후처리");
+		[QualityItem::DepthRim, QualityItem::ScreenSpaceReflection].map(|item| post_process.is_quality_following(item))
+	};
+	let scene = create_scene(gl, &create_data(Value::Null));
+	let plain_pixels = target.draw_scene(&scene);
+	check(read_following(&scene) == [true, true], "적지 않은 효과는 품질 단계를 따른다");
+	scene.set_settings(gl, SceneSection3D::PostProcess, json!({ "depthRim": { "isEnabled": true }, "screenReflection": { "isEnabled": true } })).expect("설정");
+	target.draw_scene(&scene);
+	check(read_following(&scene) == [false, false], "적은 효과는 품질 단계를 따르지 않는다");
+	scene.set_settings(gl, SceneSection3D::PostProcess, json!({ "depthRim": null, "screenReflection": null })).expect("설정");
+	check(count_differences(&plain_pixels, &target.draw_scene(&scene)) == 0, "적었던 효과를 지우면 처음 화면");
+	check(read_following(&scene) == [true, true], "적었던 효과를 지우면 다시 품질 단계를 따른다");
+	let lit_area = json!({ "center": [0, 0, 0], "innerRadius": 0.5, "outerRadius": 1.2 });
+	scene.set_settings(gl, SceneSection3D::PostProcess, json!({ "litArea": lit_area.clone() })).expect("설정");
+	let changed_pixels = target.draw_scene(&scene);
+	let lit_scene = create_scene(gl, &create_data(lit_area));
+	let lit_pixels = target.draw_scene(&lit_scene);
+	check(count_differences(&plain_pixels, &lit_pixels) > 1000, "밝은 자리가 화면에 걸린다");
+	check(count_differences(&changed_pixels, &lit_pixels) == 0, "밝은 자리를 뒤에 더해도 같은 화면");
+	lit_scene.destroy(gl);
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 7. 구운 것과 환경 그림.
 //==============================================================================
 fn check_baked(target: &Target) {
@@ -904,6 +939,7 @@ fn main() {
 		check_round_trip(&target, engine);
 		check_edited(&target, engine);
 		check_motion_fit(&target);
+		check_stated_effects(&target);
 		check_baked(&target);
 		check_camera_and_names(&target);
 	}

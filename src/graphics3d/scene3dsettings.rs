@@ -599,6 +599,8 @@ pub(crate) fn create_post_process(gl: &GlContext, width: i32, height: i32, setti
 		sample_count: read_integer(settings, "sampleCount").unwrap_or(0),
 		use_float_color: read_boolean(settings, "useFloatColor").unwrap_or(true),
 		depth_bits: read_integer(settings, "depthBits").unwrap_or(16),
+		// set_lit_area 가 씬 깊이로 월드 자리를 되짚는다.
+		use_depth_texture: read_given(settings, "litArea").is_some(),
 		use_stencil: read_boolean(settings, "useStencil").unwrap_or(false),
 		color_space,
 		..PostProcessStackOptions::default()
@@ -683,6 +685,8 @@ pub(crate) fn apply_post_process_settings(gl: &GlContext, post_process: &mut Pos
 			light_direction_amount: read_number(rim_settings, "lightDirectionAmount").unwrap_or(defaults.light_direction_amount),
 			light_direction: read_vector(rim_settings, "lightDirection"),
 		});
+		// 적은 것은 낮은 품질 단계가 끄지 않는다. (어디서 열어도 같은 화면)
+		post_process.set_quality_following(QualityItem::DepthRim, false);
 	}
 	if let Some(scattering_settings) = read_given(settings, "subsurfaceScattering") {
 		let defaults = SubsurfaceScatteringSettings::default();
@@ -707,6 +711,7 @@ pub(crate) fn apply_post_process_settings(gl: &GlContext, post_process: &mut Pos
 			edge_fade: read_number(reflection_settings, "edgeFade").unwrap_or(defaults.edge_fade),
 			maximum_roughness: read_number(reflection_settings, "maximumRoughness").unwrap_or(defaults.maximum_roughness),
 		});
+		post_process.set_quality_following(QualityItem::ScreenSpaceReflection, false);
 	}
 	Ok(())
 }

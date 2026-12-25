@@ -2214,7 +2214,8 @@ impl SceneState {
 			return Ok(());
 		};
 		let is_rebuilt = self.applied_post_process.as_ref().is_some_and(|(applied_serial, applied_settings)| {
-			*applied_serial != serial && (has_removed_setting(Some(applied_settings), Some(&settings)) || ["useFloatColor", "depthBits", "useStencil"].into_iter().any(|name| !is_same_scene_value(applied_settings.get(name), settings.get(name))))
+			*applied_serial != serial && (has_removed_setting(Some(applied_settings), Some(&settings)) || ["useFloatColor", "depthBits", "useStencil"].into_iter().any(|name| !is_same_scene_value(applied_settings.get(name), settings.get(name)))
+				|| read_given(applied_settings, "litArea").is_some() != read_given(&settings, "litArea").is_some())
 		});
 		if is_rebuilt {
 			self.delete_post_process(gl);
