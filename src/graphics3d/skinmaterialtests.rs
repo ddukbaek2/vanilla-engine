@@ -9,15 +9,16 @@
 //! - 6. 표면 아래 흐림: 피부가 아닌 화소는 바이트까지 그대로, 피부의 빛은 옮겨질 뿐 합이 같고, 그늘 쪽으로 빨강이 가장 멀리 번진다. (멀티샘플 끔과 4) 흐림의 몫이 0 이거나 끄면 그대로다.
 //! - 7. 피부를 뺀 장면과 툰, Lit 화소가 바이트까지 같다. (재질 그리기가 다른 재질의 상태를 건드리지 않는다) 미리 지은 뒤 첫 프레임은 프로그램을 짓지 않는다.
 //! - 8. 사본과 Lit 에서 만들기, HumanSkinRenderer 가 SkinMaterial 의 부위와 값을 읽는 것.
-//! - 9. 스킨 모형: SkinMaterial 을 입힌 모형을 그리기 줄에 담으면 머리카락은 옅은 가장자리까지 둘씩 담긴다. 1x1 대신 텍스처를 처음 지을 때 고른 유닛의 묶음이 그대로다.
+//! - 9. 스킨 모형: SkinMaterial 을 입힌 모형을 그리기 줄에 담으면 머리카락은 옅은 가장자리까지 둘씩 담긴다. 1x1 대신 텍스처를 처음 지을 때 고른 유닛의 묶음이 그대로다. 가짜 그림자와 앞머리 그림자의 셰이더도 지어진다.
 //! - `VANILLA_SKIN_MATERIAL_IMAGE=<png 경로>` 를 주면 툰, Lit, 피부가 해와 점광과 그림자를 나눠 받는 장면을 640 x 360 으로 그려 남긴다. (원본 시험의 --image 와 같은 장면)
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
-use crate::core::shaderprogram::BUILT_SOURCE_LOG;
+use crate::core::shaderprogram::{ShaderProgram, BUILT_SOURCE_LOG};
 use crate::graphics3d::materialbase::MeshMaterial;
 use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
+use crate::graphics3d::shader::{ShaderPass, ShaderProgramRequest};
 use crate::{create_box_geometry, create_sphere_geometry, Camera3D, CullMode, DrawQueue3D, EnvironmentMap, EnvironmentMapOptions, HdrImage, HumanSkinRenderer, LitMaterial, LitMaterialOptions, MeshBuilder, PostProcessStack, PostProcessStackOptions, PostProcessStackPrewarmOptions, ShadowMap, SkinMaterial, SkinMaterialOptions, SkinnedModel, SubsurfaceScatteringSettings, ToonDrawOptions, ToonGeometry, ToonLightModel, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
 use crate::{SKIN_SHADING_EYE, SKIN_SHADING_FACIALHAIR, SKIN_SHADING_FLUID, SKIN_SHADING_HAIR, SKIN_SHADING_OCCLUSION, SKIN_SHADING_SKIN, SKIN_TEXTURE_UNIT_DETAILHEIGHT, SKIN_TEXTURE_UNIT_MICRO};
 use std::rc::Rc;
@@ -690,6 +691,26 @@ fn skin_material_dresses_skinned_model() {
 		assert_eq!(glow::HasContext::get_parameter_texture(&*glow_context, glow::TEXTURE_BINDING_2D), Some(base_texture), "바탕색 텍스처가 유닛 0 에 묶인 채다");
 	}
 	material.destroy(gl);
+	assert_no_gl_error(&glow_context);
+}
+
+//==============================================================================
+/// 9. 가짜 그림자와 앞머리 그림자의 셰이더가 피부의 알파 시험 깊이로 지어진다. (머리카락은 흔들림까지, 원본은 셰이더마다 짓는 readMeshOverlayShader)
+//==============================================================================
+#[test]
+fn skin_material_overlay_shaders_link() {
+	let glow_context = create_context();
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let skin_mesh_shader = crate::graphics3d::meshshaders::read_skin_mesh_shader();
+	let overlay_shader = crate::graphics3d::toon::toonrenderer::read_mesh_overlay_shader(&skin_mesh_shader).expect("덮어 그리는 셰이더");
+	for pass in [ShaderPass::FakeShadow, ShaderPass::HairShadow] {
+		for (name_list, is_swayed) in [(&["baseTexture", "opacityTexture"][..], false), (&["baseTexture", "skinHair", "skinLayerNormal"][..], true)] {
+			let request = ShaderProgramRequest { pass: Some(pass), is_alpha_tested: true, material_keyword_mask: Some(skin_mesh_shader.read_material_keyword_mask(name_list).expect("재질 키워드")), scene_keyword_mask: Some(0), ..ShaderProgramRequest::default() };
+			let sources = overlay_shader.read_program_sources(&request).expect("소스");
+			assert_eq!(sources.vertex_shader.contains("applyHairSway(vertex);"), is_swayed, "머리카락만 흔들린다");
+			ShaderProgram::new(gl, &sources.vertex_shader, &sources.fragment_shader).expect("프로그램 링크");
+		}
+	}
 	assert_no_gl_error(&glow_context);
 }
 
