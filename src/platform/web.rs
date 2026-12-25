@@ -1337,6 +1337,20 @@ fn add_page_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> Res
 }
 
 //==============================================================================
+/// 되살린 컨텍스트에 처음 켤 때와 같은 WebGL 확장을 다시 켜기.
+/// - 컨텍스트를 잃으면 켠 확장도 꺼진다. 다시 켜지 않으면 실수 색 판(EXT_color_buffer_float)이 미완성이 되고, 맡긴 셰이더 짓기가 끝났는지 묻는 것(KHR_parallel_shader_compile)이 오류가 나 끝나지 않는다.
+/// - glow 의 컨텍스트를 짓는 것이 확장을 켜는 일이라, 처음과 같은 목록을 켜려고 하나 더 짓고 버린다. (버려도 켜진 채 남는다, 엔진이 쥔 컨텍스트와 지은 자원은 그대로다)
+//==============================================================================
+fn enable_context_extensions() {
+	ENGINE_GL_CONTEXT.with(|engine_gl_context| {
+		// 되살리자마자 다시 잃었으면 판을 묻는 답이 비어 glow 가 멈춘다. 다음 되살림이 켠다.
+		if let Some(context) = engine_gl_context.borrow().as_ref().filter(|context| !context.is_context_lost()) {
+			drop(glow::Context::from_webgl2_context(context.clone()));
+		}
+	});
+}
+
+//==============================================================================
 /// GL 컨텍스트를 잃거나 되살림. (원본 WebGLStateCache 처럼 캔버스의 webglcontextlost, webglcontextrestored 에서 GL 상태 기억을 잊는다)
 /// - 컨텍스트를 잃거나 되살리면 GL 의 묶음이 처음으로 돌아가므로 기억을 잊는다. 프레임 콜백 안에서 겹쳐 불리지 않게 try_borrow 로 본다.
 //==============================================================================
@@ -1352,9 +1366,10 @@ fn add_context_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> 
 	});
 	canvas.add_event_listener_with_callback("webglcontextlost", context_lost_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
 	context_lost_callback.forget();
-	// 되살림: 엔진이 기본 자원을 다시 짓고 리스너에 알린다. (원본 Graphic 의 webglcontextrestored)
+	// 되살림: 확장을 다시 켜고, 엔진이 기본 자원을 다시 짓고 리스너에 알린다. (원본 Graphic 의 webglcontextrestored)
 	let web_application_cell_for_restore = web_application_cell.clone();
 	let context_restored_callback: Closure<dyn FnMut()> = Closure::new(move || {
+		enable_context_extensions();
 		if let Ok(web_application) = web_application_cell_for_restore.try_borrow() {
 			web_application.engine_runner.handle_context_restored();
 		}
