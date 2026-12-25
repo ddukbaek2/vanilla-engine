@@ -7,7 +7,7 @@
 //! - 2. 더 받는 것: 꼴로 준 디졸브, LOD 교차 페이드, 틴트, 모서리 어둠이 걸리고, 빈 꼴은 꼴 없는 것과 차이 1 안이고, 끄면 처음 화면으로 돌아온다. 디졸브는 그림자 깊이에도 걸린다. 콜백(on_before_draw)이 불린다.
 //! - 3. 그리기 줄: add_to_draw_queue 로 담아 get_renderer_3d 로 그린 화면이 바로 그린 것과 차이 1 안이고, 화면 공간 바깥선과 그림자 드리우기와 툰 모형이 같이 든다. 툰의 그리기 뒤에도 전용 깊이가 거부되지 않는다.
 //! - 4. 재질: LegacyLitMaterial::from 은 재질마다 하나이고 원본을 따라간다. 대체 소스와 셰이더를 준 렌더러는 줄에 담기지 않는다.
-//! - 5. 미리 지은 거르기는 다시 짓지 않는다. prepare_mesh_material 이 첫 그리기가 쓰는 변형을 짓는다.
+//! - 5. 미리 지은 거르기는 다시 짓지 않는다. (prepare_mesh_material 이 첫 그리기의 변형을 짓는지는 lib 시험 prepared_mesh_material_builds_the_drawn_program 이 센다)
 //! - 6. 참조 프로그램(get_shader_program 들)을 게임이 직접 쓴 렌더러는 그 프로그램으로 그려 1 의 모든 장면이 같고, 유니폼 블록 자리를 바꾼 것이 전용 셰이더의 렌더러와 같게 화면과 그림자에 나온다. 참조로 넘기기만 한 렌더러는 공통 길에 남는다.
 //! - 원본의 Unlit 재질을 쥔 드로어블과 apply 를 덮어쓴 재질과 프로그램 함수를 덮어쓴 파생 렌더러는 러스트에 없다. (드로어블의 재질은 LitMaterial 이고 상속이 없다)
 //! - VANILLA_BENCH_LEGACY_LIT=<모형 수> 를 주면 시험 대신 그 수의 마네킹을 두 길로 그리는 CPU 시간을 찍는다. (--release 로 잰다)
@@ -411,6 +411,22 @@ fn main() {
 		renderer.get_light_environment_mut().set_lightmaps(std::slice::from_ref(&lightmap));
 		renderer.set_lightmap(Some(0), [0.5, 0.5, 0.25, 0.25]);
 	}, ..Scene::default() });
+	// 첫 모형을 그린 뒤에 켠 라이트맵 쌍삼차 읽기. (바뀜 차례 번호를 올리지 않는 설정도 다음 그리기에 걸린다)
+	let set_plain_lightmap = |renderer: &mut SkinnedModelRenderer| {
+		renderer.get_light_environment_mut().set_lightmaps(std::slice::from_ref(&lightmap));
+		renderer.get_light_environment_mut().set_lightmap_bicubic(false);
+		renderer.set_lightmap(Some(0), [1.0, 1.0, 0.0, 0.0]);
+	};
+	let set_bicubic_after_first = |renderer: &mut SkinnedModelRenderer, index: usize| {
+		if index == 1 {
+			renderer.get_light_environment_mut().set_lightmap_bicubic(true);
+		}
+	};
+	let plain_lightmap_pixels = stage.draw_scene(&mut create_common_renderer(gl), &Scene { set_up: &set_plain_lightmap, ..Scene::default() }, EYE_LIST[0], None, None).0;
+	let bicubic_scene = Scene { set_up: &set_plain_lightmap, before_model: &set_bicubic_after_first, ..Scene::default() };
+	let bicubic_change = compare(&plain_lightmap_pixels, &stage.draw_scene(&mut create_common_renderer(gl), &bicubic_scene, EYE_LIST[0], None, None).0).0;
+	check(bicubic_change > 300, &format!("그리는 사이에 켠 쌍삼차 읽기 ({})", bicubic_change));
+	compare_scene("그리는 사이에 켠 쌍삼차 읽기", &bicubic_scene);
 	compare_scene("카메라 상대", &Scene { origin: Some([100000.0, 0.0, -250000.0]), ..Scene::default() });
 	// 모프: 표정을 움직인 모형.
 	for drawable in stage.model_list.borrow_mut()[2].0.get_drawable_list_mut().iter_mut() {
@@ -476,7 +492,7 @@ fn main() {
 			set_material(model_index, index, material.clone());
 		}
 	}
-	check(scene_count.get() == 23, "견준 장면 수");
+	check(scene_count.get() == 24, "견준 장면 수");
 
 	// 2. 꼴로 켜는 공통 기능.
 	let eye = EYE_LIST[0];
@@ -526,6 +542,23 @@ fn main() {
 	let red_material = UnlitMaterial::new(UnlitMaterialOptions { base_color_factor: [1.0, 0.0, 0.0], ..UnlitMaterialOptions::default() });
 	let unlit_pixels = stage.draw_scene(&mut feature_renderer, &Scene::default(), eye, Some(ToonDrawOptions { mesh_material: Some(&red_material), ..ToonDrawOptions::default() }), None).0;
 	check(unlit_pixels.chunks(4).any(|pixel| pixel[0] > 200 && pixel[1] < 120), "꼴로 준 Unlit 재질의 셰이딩 모형으로 그림");
+	// 드로어블의 LitMaterial 을 꼴로 주면 새 겉모습이고, 그것을 따라가는 옛 겉모습 재질을 주면 처음 화면과 차이 1 안이다.
+	let fox_material = stage.model_list.borrow()[0].0.get_drawable_list()[0].material.clone();
+	let fox_legacy_material = LegacyLitMaterial::from(&fox_material);
+	let draw_fox = |mesh_material: Option<&dyn MeshMaterial>| {
+		stage.bind();
+		let (fox_view, mut fox_view_projection) = stage.read_view(eye, false);
+		fox_view_projection.multiply(&fox_view);
+		unsafe {
+			gl.enable(glow::DEPTH_TEST);
+		}
+		let (model, matrix) = &mut stage.model_list.borrow_mut()[0];
+		feature_renderer.draw_with_options(gl, model, &fox_view_projection.elements, &matrix.elements, eye[0], eye[1], eye[2], ToonDrawOptions { mesh_material, ..ToonDrawOptions::default() }, &[]);
+		stage.read_pixels()
+	};
+	let own_pixels = draw_fox(None);
+	let (new_look, legacy_look) = (compare(&own_pixels, &draw_fox(Some(&*fox_material))), compare(&own_pixels, &draw_fox(Some(&fox_legacy_material))));
+	check(new_look.0 > 500 && legacy_look.1 <= 1, &format!("드로어블의 재질을 주면 새 겉모습, 옛 겉모습 재질을 주면 처음 화면 ({:?}, {:?})", new_look, legacy_look));
 	// 콜백: 몸과 그림자 깊이마다 불리고, 콜백이 건 유니폼이 다음 그리기에 남지 않는다.
 	let callback_count = Cell::new([0u32; 2]);
 	let count_draw = |_program: &ShaderProgram, _gl: &GlContext, kind: vanilla::ToonProgramKind| {

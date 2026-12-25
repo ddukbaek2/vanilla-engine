@@ -59,7 +59,7 @@ use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::legacylitmaterial::{LegacyLitMaterial, LegacyLitView};
 use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::renderer3d::DirectPass3D;
-use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
+use crate::graphics3d::skinnedmodelmesh::{find_drawable_options, read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
 use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
@@ -480,17 +480,17 @@ impl SkinnedModelRenderer {
 	/// - `is_render_queue_given`: 그리기 차례 값을 정한 재질이 있는지. (없으면 모델의 차례로 그린다)
 	//==============================================================================
 	fn read_drawable_options<'a>(&self, skinned_model: &'a SkinnedModel, drawable_index: usize, options: &ToonDrawOptions<'a>, drawable_options_list: &[DrawableOptions3D<'a>], is_render_queue_given: Option<bool>) -> Option<ToonDrawOptions<'a>> {
-		let material: &'a crate::graphics3d::litmaterial::LitMaterial = &skinned_model.get_drawable_list().get(drawable_index)?.material;
-		let is_material_given = drawable_options_list.iter().any(|entry| entry.options.mesh_material.is_some() || entry.options.material.is_some()) || options.mesh_material.is_some() || options.material.is_some();
-		let mut draw_options = read_skinned_draw_options(skinned_model, drawable_index, options, drawable_options_list)?;
-		// 재질을 주지 않은 드로어블은 제 재질(read_skinned_draw_options 가 채운 것)을 옛 겉모습으로 그린다.
-		let is_own_material = !is_material_given || draw_options.mesh_material.is_some_and(|mesh_material| std::ptr::eq(mesh_material as *const dyn crate::graphics3d::materialbase::MeshMaterial as *const (), material as *const crate::graphics3d::litmaterial::LitMaterial as *const ()));
-		if is_own_material {
-			draw_options.mesh_material = Some(LegacyLitView::from_material(material));
+		let drawable = skinned_model.get_drawable_list().get(drawable_index)?;
+		let mut draw_options = find_drawable_options(skinned_model, drawable_index, drawable_options_list).unwrap_or(*options);
+		// 재질을 주지 않은 드로어블은 제 재질을 옛 겉모습으로 그린다. (LitMaterial 을 주면 새 겉모습이다)
+		if draw_options.mesh_material.is_none() && draw_options.material.is_none() {
+			draw_options.mesh_material = Some(LegacyLitView::from_material(&drawable.material));
 		}
-		let material_base = material.get_material_base();
+		// 뼈 행렬과 모프 가중치는 모델의 것이다.
+		let mut draw_options = read_skinned_draw_options(skinned_model, drawable_index, &draw_options, &[])?;
+		let material_base = drawable.material.get_material_base();
 		if let Some(is_render_queue_given) = is_render_queue_given.filter(|_| draw_options.render_queue < 0) {
-			draw_options.render_queue = if !is_render_queue_given { SKINNED_RENDER_QUEUE_OPAQUE } else if material_base.get_render_queue() >= 0 { material_base.get_render_queue() } else { read_default_render_queue(&skinned_model.get_drawable_list()[drawable_index]) };
+			draw_options.render_queue = if !is_render_queue_given { SKINNED_RENDER_QUEUE_OPAQUE } else if material_base.get_render_queue() >= 0 { material_base.get_render_queue() } else { read_default_render_queue(drawable) };
 		}
 		if !material_base.get_depth_write() {
 			draw_options.depth_write = draw_options.depth_write.or(Some(false));
@@ -800,11 +800,13 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
-	/// 알린 스텐실 경고 수. (스텐실이 없는 판, 2D 스텐실 자르기 안, 시험이 본다)
+	/// 알린 스텐실 경고 수. (스텐실이 없는 판, 2D 스텐실 자르기 안, 공통 길이 알린 것까지, 시험이 본다)
 	//==============================================================================
 	#[cfg(all(test, target_os = "macos"))]
 	pub(crate) fn get_stencil_warning_counts(&self) -> (usize, usize) {
-		self.draw_render_state.get_stencil_warning_counts()
+		let (missing_count, clipped_count) = self.draw_render_state.get_stencil_warning_counts();
+		let (common_missing_count, common_clipped_count) = self.borrow_common_path().map_or((0, 0), |common_path| common_path.renderer.get_stencil_warning_counts());
+		(missing_count + common_missing_count, clipped_count + common_clipped_count)
 	}
 
 	//==============================================================================
@@ -2189,6 +2191,10 @@ impl SkinnedModelRenderer {
 	/// ```
 	//==============================================================================
 	pub fn get_light_environment_mut(&mut self) -> &mut LightEnvironment {
+		// 바뀜 차례 번호를 올리지 않는 설정(라이트맵 읽기, 프로브 섞기 같은 것)도 있어, 내준 뒤의 첫 그리기에서 공통 길의 빛을 늘 다시 맞춘다.
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().light_key = None;
+		}
 		&mut self.light_environment
 	}
 

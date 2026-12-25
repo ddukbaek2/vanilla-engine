@@ -13,7 +13,7 @@
 //!   정점 셰이더가 쓰는 샘플러 수도 WebGL2 최솟값 MAX_VERTEX_TEXTURE_IMAGE_UNITS 16 안인지 본다.
 //!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고(맥 밖에서는 드라이버가 안 쓰는 샘플러를 빼기도 해 셈이 모자라지 않는지 보고)
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
-//!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다. 스킨 모형과 사람 피부의 캐릭터 그림자 칸과 그림자 꿰뚫음을 같이 켠 변형도 거르기 셋으로 짓는다.
+//!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit", 꼴 없는 그리기인 것과 아닌 "vanilla/legacyLit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다. 스킨 모형과 사람 피부의 캐릭터 그림자 칸과 그림자 꿰뚫음을 같이 켠 변형도 거르기 셋으로 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -494,10 +494,10 @@ fn main() {
 	let mesh_program_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
 	let mesh_instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).expect("인스턴스 꼴");
 	let mut mesh_program_list = Vec::new();
-	for shader_name in ["vanilla/litMesh", "vanilla/unlit"] {
+	for (shader_name, excluded_keyword) in [("vanilla/litMesh", ""), ("vanilla/unlit", ""), ("vanilla/legacyLit", "plainDraw"), ("vanilla/legacyLit", "")] {
 		let shader = ShaderLibrary::find(shader_name).expect("메시 꼴 셰이더");
 		for disabled_keyword in ["", "softShadow", "shadowCompare"] {
-			let scene_keyword_list: Vec<&str> = shader.get_scene_keyword_list().iter().map(|keyword| keyword.as_str()).filter(|keyword| *keyword != disabled_keyword).collect();
+			let scene_keyword_list: Vec<&str> = shader.get_scene_keyword_list().iter().map(|keyword| keyword.as_str()).filter(|keyword| *keyword != disabled_keyword && *keyword != excluded_keyword).collect();
 			let scene_keyword_mask = Some(shader.read_scene_keyword_mask(&scene_keyword_list).expect("장면 키워드"));
 			let base_request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), scene_keyword_mask, ..ShaderProgramRequest::default() };
 			let material_keyword_mask = Some(shader.read_material_keyword_mask(&shader.get_material_keyword_list().iter().map(|keyword| keyword.as_str()).collect::<Vec<&str>>()).expect("재질 키워드")); // 낱말에 적어야 켜지는 것까지 모두. (꼭짓점 색, 알파 무시, 선형으로 옮길 텍스처, 디졸브)
@@ -515,7 +515,7 @@ fn main() {
 		}
 	}
 	let (mesh_program_count, worst_mesh_samplers) = COUNT_LIST.with(|count_list| (count_list.borrow().len() - mesh_program_start, count_list.borrow()[mesh_program_start..].iter().map(|count| count.fragment_samplers).max().unwrap_or(0)));
-	let mut lit_skinned_renderer = with_label("빛을 더한 스키닝 렌더러", || SkinnedModelRenderer::new(gl, None, None).expect("스키닝 렌더러"));
+	let mut lit_skinned_renderer = with_label("빛을 더한 스키닝 렌더러", || SkinnedModelRenderer::new_with_shader(gl, ShaderLibrary::find("vanilla/lit").expect("vanilla/lit")).expect("스키닝 렌더러"));
 	let lit_shadow_atlas = ShadowAtlas::new(gl, 256, 64).expect("그림자 아틀라스");
 	lit_skinned_renderer.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
 	lit_skinned_renderer.get_light_environment_mut().set_point_lights(&[ToonPointLight { position: [0.0, 1.0, 0.0], range: 4.0, casts_shadow: true, ..ToonPointLight::default() }]);
@@ -631,7 +631,7 @@ fn main() {
 	check(&mut check_count, sampler_mismatch_list.is_empty(), format!("머티리얼 텍스처가 없으면 모든 조합이 한도 안 ({})", sampler_mismatch_list.join("; ")));
 	check(&mut check_count, sampler_skipped_count > 0 && solid_sampler_check_count == sampler_built_count, format!("머티리얼 텍스처 8 개를 쓰면 한도를 넘는 조합이 있고 짓지 않음 (지음 {}, 넘어 안 지음 {})", sampler_built_count, sampler_skipped_count));
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
-	check(&mut check_count, mesh_program_count == 36, format!("셰이더를 든 재질의 메시 꼴 프로그램 36 개 ({})", mesh_program_count));
+	check(&mut check_count, mesh_program_count == 72, format!("셰이더를 든 재질의 메시 꼴 프로그램 72 개 ({})", mesh_program_count));
 	check(&mut check_count, worst_mesh_samplers == 16, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 16 개 (텍스처 8, 디졸브 마스크, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	check(&mut check_count, region_skinned_program_count == 6, format!("캐릭터 칸과 그림자 꿰뚫음을 받는 스킨 모형과 사람 피부 변형 6 개 ({})", region_skinned_program_count));
