@@ -80,7 +80,7 @@
 
 ## 고친 것
 
-- 나인 슬라이스(Graphic::draw_image_with_nine_slice, draw_image_with_image_rect_and_nine_slice, Sprite 의 Sliced, UIImageView)가 이웃한 조각을 1 화소씩 겹쳐 그려, 비치는 그림의 이음매가 두 번 칠해지던 것을 고쳤다. 이웃한 조각이 같은 경계를 나눠 갖는다. 화면 배율이 어중간해도 틈이 없고, 넓이 없는 조각은 그리지 않는다. (원본과 같음)
+- 나인 슬라이스(Graphic::draw_image_with_nine_slice, draw_image_with_image_rect_and_nine_slice, Sprite 의 Sliced, UIImageView)가 이웃한 조각을 1 화소씩 겹쳐 그려, 비치는 그림의 이음매가 두 번 칠해지던 것을 고쳤다. 이웃한 조각이 같은 경계를 나눠 갖는다. 화면 배율이 어중간해도 틈이 없다. 두께의 합이 그림 크기와 같은 그림의 가운데는 전처럼 두 테두리가 만나는 자리의 색을 늘려 채운다. (원본과 같음)
 - 비치는 색으로 그린 테두리와 이어진 선(Outline, draw_stroke_rect, draw_stroke_round_rect, draw_stroke_circle, draw_line, draw_line_loop)의 꺾인 곳이 겹쳐 칠해져 점이 찍히던 것을 고쳤다. 꺾인 곳은 Canvas2D 의 lineJoin miter 처럼 잇는다. 두 선분이 꼭짓점을 나눠 갖고 바깥 귀퉁이는 뾰족하며, 168.5 도를 넘게 꺾이면(miterLimit 10) 깎아 잇는다. 굵기에 견줘 선분이 짧은 곳(굵기가 모서리 반지름이나 변보다 큰 테두리, 굵기가 반지름보다 큰 원, 짧은 선분이 낀 선)도 겹치지 않는다. 90 도 넘게 꺾인 곳의 바깥은 굵기의 반만큼 튀어나온 네모 대신 뾰족한 귀퉁이가 되어, UILineChart 의 봉우리도 뾰족해진다(그리는 사각형 calculate_drawn_rect 도 그 끝까지 본다). 겹친 채 남는 것은 셋이고, 이때도 칠하는 자리는 Canvas2D 와 같다: 선분이 (굵기의 반) x tan(꺾인 각의 반) 보다 짧은 채 거의 되돌아가는 곳, 굵기보다 짧은 선분들이 이쪽저쪽으로 꺾인 곳, 이웃하지 않은 선분이 가로지르는 곳. (원본과 같음)
 - 둥근 사각형의 모서리가 반지름이 커도 8 조각이라 각져 보이던 것을 고쳤다. 화면에서의 반지름을 따라 호와의 차이가 0.15 화소를 넘지 않게 64 조각까지 나눈다. 화면에서 반지름 31 화소쯤까지는 8 조각 그대로라 전과 같은 점이다. 공개 함수 build_round_rect_positions 의 점 수(36)는 그대로다. (원본과 같음)
 - 열린 선(draw_line)의 첫 점이나 끝 점이 이웃 점과 겹치면 그 끝이 굵기의 반만큼 튀어나오던 것을 고쳤다. 둥근 UIProgressRing 의 채운 몫이 시작과 끝에서 조금 길게 그려지던 것이 이 탓이고, 이제 위 가운데에서 바로 시작해 채운 몫에서 끝난다. (원본과 같음)
@@ -127,6 +127,12 @@
 - 그림자 깊이를 렌더러의 그리기 줄이나 그림자 패스 없이 직접 그리는 코드는 ShadowMap::update_light_matrix 와 ShadowAtlas::update_lights 를 begin_render 앞에서 부른다. 받는 렌더러가 begin_render 를 부른 때의 빛으로 그 깊이를 읽는다. 문서와 예제의 차례가 원래 이렇고, 그 차례면 바꿀 것이 없다. (원본과 같음)
 - ToonDrawOptions 에 칸 cull_mode(None), is_alpha_ignored(false), LineDrawOptions 에 칸 cull_mode(None), ToonMaterialRange 에 칸 draw_options(None), ToonGlbReadOptions 에 칸 is_material_followed(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default(), ..LineDrawOptions::default(), ..ToonMaterialRange::default(), ..ToonGlbReadOptions::default() 를 붙인다. (상수로 짓던 ToonGlbReadOptions 는 is_material_followed: false 를 적는다)
 - 0.4.3 에서 담아 두기만 하던 ToonMaterial 의 set_cull_mode 를 툰 그리기가 따른다. ToonMaterial 에 Front 나 Off 를 적어 둔 게임은 뒷면이 보이니 값을 확인한다. 적지 않았으면(처음 값 Back) 전과 같다. (원본과 같음)
+- 라이트맵과 라이트 프로브로 ToonDrawOptions 에 칸 lightmap_index(None), lightmap_scale_offset([1.0, 1.0, 0.0, 0.0]), is_lightmap_static(false), probe_anchor(None)이, ToonPointLight 에 칸 bake_mode(LightBakeMode::Realtime)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default(), ..ToonPointLight::default() 를 붙인다.
+- 화면 공간 반사의 재질 판으로 LineDrawOptions 에 칸 screen_reflection, metallic_roughness_texture, glossiness_texture, specular_texture(모두 None)가, PostProcessStackPrewarmOptions 에 칸 is_screen_reflection_textured(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..LineDrawOptions::default(), ..PostProcessStackPrewarmOptions::default() 를 붙인다. ScreenOutline::get_line_target 이 주는 LineTarget 에 칸 material_framebuffer, material_texture, is_material_drawn 이 늘었다(읽기만 하는 코드는 바꿀 것이 없다).
+- QualityValues 에 칸 ambient_occlusion_method(AmbientOcclusionMethod::Standard)가, QualityItem 과 QualityValue 에 갈래 AmbientOcclusionMethod 가 늘었다. QualityItem::ALL 의 길이가 37 에서 46 으로 바뀌었다. 배열 타입에 길이를 적어 둔 코드는 &[QualityItem] 로 받는다.
+- ToonTextureOptions 에 칸 is_streamed(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonTextureOptions::default() 를 붙인다.
+- PageEvent 에 갈래 UserChanged, PlatformType 에 갈래 Console, IndirectSource 에 갈래 Environment 가 늘었다. 모든 갈래를 적은 match 는 나머지 갈래(_)를 더한다.
+- 초안(experimental)의 ShapeDefinition2D 와 ChainDefinition2D 에 칸 rolling_resistance(0.0)가 늘었다. 칸을 모두 적어 짓던 코드는 Default 로 나머지를 채운다.
 
 # 0.4.3 (2026-12-23)
 

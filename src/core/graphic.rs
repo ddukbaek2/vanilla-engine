@@ -9756,7 +9756,8 @@ fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2,
 				source_column[0], source_row[0], source_column[1] - source_column[0], source_row[1] - source_row[0],
 				destination_column[0], destination_row[0], destination_column[1] - destination_column[0], destination_row[1] - destination_row[0],
 			];
-			if rect[2] > 0.0 && rect[3] > 0.0 && rect[6] > 0.0 && rect[7] > 0.0 {
+			// 원본의 넓이가 없는 조각도 그릴 넓이가 있으면 그린다. (두께의 합이 그림 크기와 같으면 가운데는 두 테두리가 만나는 자리의 색을 늘려 채운다)
+			if rect[6] > 0.0 && rect[7] > 0.0 {
 				rect_list.push(rect);
 			}
 		}
@@ -9818,6 +9819,12 @@ mod nine_slice_image_rect_tests {
 		}
 		// 판이 경계 두께의 합과 같으면 가운데 조각은 넓이가 없어 빠진다.
 		assert_eq!(read_nine_slice_rects(128.0, 64.0, position, Vector2::create(32.0, 32.0), Rect::zero(), Rect::create(16.0, 16.0, 16.0, 16.0), 1.0).len(), 4);
+		// 두께의 합이 그림 크기와 같으면 가운데의 원본은 넓이가 없지만, 두 테두리가 만나는 자리의 색을 늘려 판을 빈틈없이 채운다. (알약 단추 그림)
+		for (nine_slice, piece_count) in [(Rect::create(64.0, 32.0, 64.0, 32.0), 9), (Rect::create(64.0, 0.0, 64.0, 0.0), 3), (Rect::create(0.0, 32.0, 0.0, 32.0), 3), (Rect::create(70.0, 40.0, 70.0, 40.0), 9)] {
+			let rect_list = read_nine_slice_rects(128.0, 64.0, position, Vector2::create(400.0, 200.0), Rect::zero(), nine_slice, 1.0);
+			assert_eq!(rect_list.len(), piece_count);
+			assert_eq!(rect_list.iter().map(|rect| rect[6] * rect[7]).sum::<f64>(), 400.0 * 200.0);
+		}
 	}
 
 	//==============================================================================

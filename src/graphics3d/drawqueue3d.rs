@@ -2573,6 +2573,10 @@ impl<'a> DrawQueue3D<'a> {
 			if !DrawQueue3D::is_batchable_item(item, other) {
 				break;
 			}
+			// 라이트맵은 물체마다 아틀라스 안 자리가 다르다. (아래는 첫 것만 보므로 라이트맵이 갈리는 것은 여기서 가른다)
+			if !renderer.is_shadow_pass() && other.options.lightmap_index != item.options.lightmap_index {
+				break;
+			}
 			if renderer.is_light_probe_draw(&item.options) {
 				break;
 			}

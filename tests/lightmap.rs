@@ -365,6 +365,29 @@ fn main() {
 			check_near(color[channel], lightmap_data[texel * 4 + channel] as f64, 0.02, "자동 인스턴싱");
 		}
 	}
+	// 라이트맵이 없는 것과 있는 것이 이어져도 저마다의 빛을 받는다. (담는 차례를 바꿔도 같다)
+	for is_baked_first in [false, true] {
+		{
+			let mut queue = DrawQueue3D::new();
+			let baked_options = ToonDrawOptions { lightmap_scale_offset: [0.0, 0.0, 0.875, 0.875], ..lit(&white_material, 0) };
+			let plain_options = ToonDrawOptions { mesh_material: Some(&white_material), ..ToonDrawOptions::default() };
+			if is_baked_first {
+				queue.add_mesh(&quad_mesh, &create_half_matrix(0.5), baked_options);
+			}
+			queue.add_mesh(&quad_mesh, &create_half_matrix(-0.5), plain_options);
+			if !is_baked_first {
+				queue.add_mesh(&quad_mesh, &create_half_matrix(0.5), baked_options);
+			}
+			target.bind();
+			queue.draw_with_matrices(gl, &mut renderer, &target.view_matrix, &target.projection_matrix);
+		}
+		let mixed_pixels = target.read();
+		let (plain, baked) = (read_pixel(&mixed_pixels, 16, 32), read_pixel(&mixed_pixels, 48, 32));
+		for channel in 0..3 {
+			check_near(baked[channel], lightmap_data[15 * 4 + channel] as f64, 0.02, "섞인 줄의 구운 것");
+			check_near(plain[channel], 0.0, 0.002, "섞인 줄의 굽지 않은 것");
+		}
+	}
 
 	// 5. 샘플러 한도.
 	let white_texture = create_texel(gl, &mut renderer, [255; 4]);
