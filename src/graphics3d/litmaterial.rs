@@ -1713,7 +1713,9 @@ impl MeshMaterial for LitMaterial {
 	/// 굽는 도구가 쓸 재질 값 읽기. (이 재질의 인자 값, 텍스처는 파일 이름으로 따로 준다)
 	//==============================================================================
 	fn read_light_bake_material(&self) -> LightBakeMaterial {
-		LightBakeMaterial { base_color: self.base_color_factor.get(), emissive: self.emissive_factor.get(), metallic: self.metallic_factor.get(), roughness: self.roughness_factor.get(), model: LightBakeModel::Lit }
+		// 피부 셰이더는 금속 값을 읽지 않으니 굽기와 화면 공간 반사도 금속이 아닌 것으로 본다.
+		let metallic = if self.skin_values.is_some() { 0.0 } else { self.metallic_factor.get() };
+		LightBakeMaterial { base_color: self.base_color_factor.get(), emissive: self.emissive_factor.get(), metallic, roughness: self.roughness_factor.get(), model: LightBakeModel::Lit }
 	}
 
 	//==============================================================================

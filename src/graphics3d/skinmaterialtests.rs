@@ -773,3 +773,14 @@ fn skin_material_mixed_scene_image() {
 	eprintln!("그림: {}", image_path);
 	assert_no_gl_error(&glow_context);
 }
+
+//==============================================================================
+/// 금속 값이 있는 재질을 피부로 바꾸면 굽기와 화면 공간 반사는 금속이 아닌 것으로 읽는다. (피부 셰이더가 금속을 읽지 않는다, 값 자체는 남는다)
+//==============================================================================
+#[test]
+fn skin_material_is_read_as_dielectric() {
+	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 1.0, ..LitMaterialOptions::default() });
+	assert_eq!(MeshMaterial::read_light_bake_material(&lit_material).metallic, 1.0);
+	let skin_material = SkinMaterial::create_from_lit_material(&lit_material, SKIN_SHADING_SKIN);
+	assert_eq!(MeshMaterial::read_light_bake_material(skin_material.get_lit_material().as_ref()).metallic, 0.0);
+}
