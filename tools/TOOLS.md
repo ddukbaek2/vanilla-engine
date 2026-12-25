@@ -119,6 +119,11 @@ cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> -
 - --msixvc1 은 앞 꼴인 MSIXVC 다. 2027 년 10 월에 없어질 꼴이라고 makepkg 가 알린다. 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다. (MSIXVC2 는 스토어가 암호화를 맡아 열쇠가 없다)
 - 게임 코드는 GdkPlatformService 를 Engine::set_platform_service 에 끼운다. (src/platform/service/gdk.rs)
 
+## 씬 뷰어
+3D 씬 파일(`.scene3d.json`) 하나와 모델 파일 하나를 띄우고, 고쳐서 씬 파일로 내려받는 웹 도구. 두 엔진이 같이 쓴다. (원본 vanilla.js 저장소의 tools/sceneviewer, 설치 없이 여는 주소: https://vanillapunch.com/tools/editor/sceneviewer/ )
+- 내려받은 씬 파일은 `Scene3D::load_from_url` 이나 `Scene3D::create_from_files` 로 읽는다. 같은 씬 파일과 모델 파일이면 도구와 같은 화면이다.
+- 주소 꼬리(scene, model, clip, time, capture)와 기본 씬 셋(studio, toon, realistic)은 원본 tools/TOOLS.md 의 '씬 뷰어' 절, 씬 파일의 꼴은 ARCHITECTURE.md 6 장의 '3D 씬 파일'.
+
 ## lightbaker
 라이트맵과 라이트 프로브를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-lightbaker, CPU 경로 추적, 엔진과 serde_json 과 png 만 씀, 엔진 라이브러리는 이 도구를 모른다)
 ```bash

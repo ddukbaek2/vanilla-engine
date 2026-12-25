@@ -1,0 +1,197 @@
+//==============================================================================
+// 3D 씬을 두 엔진으로 그려 맞대기. (화면의 다른 화소와, 고친 뒤 저장한 글이 바이트까지 같은지)
+// - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
+//   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
+//   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+// - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
+//==============================================================================
+import childProcess from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import zlib from "node:zlib";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const require = createRequire(import.meta.url);
+const puppeteer = require("puppeteer-core");
+const [originalPath, folderText] = process.argv.slice(2).filter((argument) => !argument.startsWith("--")).map((argument) => path.resolve(argument));
+const enginePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const { gotoPage, launchBrowser } = await import(pathToFileURL(path.join(originalPath, "tests/chromepage.mjs")).href);
+fs.mkdirSync(folderText, { recursive: true });
+
+const FOX = "examples/assets/ancientmountain/fox.glb";
+const VRM = "examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm";
+const CAMP = { scene: "examples/assets/scene3d/camp.scene3d.json", directory: "examples/assets/scene3d/", size: [960, 540] };
+const sceneList = [];
+for (const name of ["studio", "toon", "realistic"]) {
+	sceneList.push({ name: name + "_fox", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: FOX, animation: { clip: "Survey", time: 1.2 } });
+	sceneList.push({ name: name + "_vrm", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: VRM });
+}
+for (const camera of ["main", "fox", "top"]) {
+	sceneList.push({ name: "camp_" + camera, ...CAMP, camera: camera, times: [0.4, 0.35] });
+}
+sceneList.push({ name: "camp_evening", ...CAMP, times: [6.1], edits: [
+	["light", { sunDirection: [-0.9, -0.16, -0.4], sunColor: [0.62, 0.32, 0.2], skyColor: [0.16, 0.15, 0.28], groundColor: [0.1, 0.08, 0.1], pointLights: [{ position: [-0.35, 1, 0.35], color: [1, 0.62, 0.28], intensity: 2.6, range: 5, castsShadow: true }] }],
+	["environment", { sky: { zenithColor: [0.05, 0.07, 0.2], horizonColor: [0.32, 0.26, 0.4], groundColor: [0.12, 0.12, 0.16] } }],
+] });
+sceneList.push({ name: "edited", scene: "tests/assets/scene3d/toon.scene3d.json", size: [960, 720], model: FOX, animation: { clip: "Run", timeScale: 1.5 }, times: [0.2, 0.13, 1 / 60, 1 / 60], edits: [
+	["camera:main", { fieldOfView: 0.6, fit: null }], ["camera:side", { isOrthographic: true, orthographicHeight: 3, eyePosition: [5, 1, 0] }],
+	["material:metal", { type: "lit", metallicFactor: 1, roughnessFactor: 0.25, baseColorFactor: [0.9, 0.7, 0.3] }], ["material:character", { rimScale: 2, shadeOffset: -0.05 }],
+	["object:box", { name: "box", mesh: { type: "roundedBox", width: 0.5, height: 0.5, depth: 0.5, radius: 0.06 }, position: [0.9, 0.25, 0.4], rotation: [0, 0.38268343236508984, 0, 0.9238795325112867], material: "metal" }],
+	["object:ring", { name: "ring", parent: "box", mesh: { type: "torus", radius: 0.22, tube: 0.05 }, position: [0, 0.45, 0] }], ["object:ring", { material: "metal", drawOptions: { hasScreenOutline: false }, position: [0, 0.4, 0] }],
+	["postProcess", { vignetteStrength: 0.3, bloom: { strength: 0.6 }, colorGrade: { saturation: 1.1, contrast: 1.05 } }], ["shadow", { filter: "pcss16", margin: 0.1 }], ["toon", { backlight: { color: [0.4, 0.3, 0.2] }, bandCount: null }],
+	["environment", { backgroundColor: [0.3, 0.4, 0.5] }], ["fog", null], ["fog", { color: [0.3, 0.4, 0.5], startDistance: 4, endDistance: 1e1 }],
+], fitCamera: 1.15 });
+fs.writeFileSync(path.join(folderText, "scenes.json"), JSON.stringify(sceneList));
+
+if (!process.argv.includes("--skip-rust")) {
+	const result = childProcess.spawnSync("cargo", ["test", "--config", path.join(enginePath, ".cargo/config.toml"), "--lib", "scene3dtests::screens_for_comparison"], { cwd: enginePath, env: { ...process.env, SCREEN_DUMP_PATH: folderText }, encoding: "utf8" });
+	if (result.status !== 0) {
+		console.log(result.stdout + result.stderr);
+		process.exit(1);
+	}
+}
+
+//==============================================================================
+// RGBA(아래 줄부터) 를 PNG 로. (알파는 버린다)
+//==============================================================================
+function writePng(filePath, pixels, width, height) {
+	const rows = Buffer.alloc((width * 3 + 1) * height);
+	for (let y = 0; y < height; ++y) {
+		for (let x = 0; x < width; ++x) {
+			for (let channel = 0; channel < 3; ++channel) {
+				rows[y * (width * 3 + 1) + 1 + x * 3 + channel] = pixels[((height - 1 - y) * width + x) * 4 + channel];
+			}
+		}
+	}
+	const createChunk = (type, data) => {
+		const body = Buffer.concat([Buffer.from(type), data]);
+		const chunk = Buffer.alloc(body.length + 8);
+		chunk.writeUInt32BE(data.length, 0);
+		body.copy(chunk, 4);
+		chunk.writeUInt32BE(zlib.crc32(body), body.length + 4);
+		return chunk;
+	};
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(width, 0);
+	header.writeUInt32BE(height, 4);
+	header.set([8, 2, 0, 0, 0], 8);
+	fs.writeFileSync(filePath, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), createChunk("IHDR", header), createChunk("IDAT", zlib.deflateSync(rows)), createChunk("IEND", Buffer.alloc(0))]));
+}
+
+// /original/ 은 원본 저장소, /engine/ 은 러스트 저장소의 파일.
+const rootTable = { "/original/": originalPath, "/engine/": enginePath };
+const server = http.createServer((request, response) => {
+	const requestPath = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
+	const prefix = Object.keys(rootTable).find((name) => requestPath.startsWith(name));
+	const filePath = prefix !== undefined ? path.join(rootTable[prefix], requestPath.slice(prefix.length)) : "";
+	if (requestPath === "/") {
+		response.writeHead(200, { "Content-Type": "text/html" });
+		response.end("<!doctype html><title>scene3dcompare</title><canvas id=\"canvas\"></canvas>");
+		return;
+	}
+	if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+		response.writeHead(404);
+		response.end();
+		return;
+	}
+	response.writeHead(200, { "Content-Type": { ".js": "text/javascript", ".json": "application/json" }[path.extname(filePath)] ?? "application/octet-stream" });
+	fs.createReadStream(filePath).pipe(response);
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe", "/usr/bin/google-chrome"].find((chromePath) => chromePath && fs.existsSync(chromePath));
+const browser = await launchBrowser(puppeteer, { executablePath, headless: true, args: ["--mute-audio"] });
+const resultList = [];
+try {
+	for (const item of sceneList) {
+		const page = await browser.newPage();
+		page.on("pageerror", (error) => console.log(item.name + " 페이지 오류: " + error.message));
+		await gotoPage(page, "http://127.0.0.1:" + server.address().port + "/");
+		const captured = await page.evaluate(async (item) => {
+			const { Scene3D } = await import("/original/import.js");
+			const canvas = Object.assign(document.getElementById("canvas"), { width: item.size[0], height: item.size[1] });
+			const gl = canvas.getContext("webgl2", { antialias: false, stencil: true, preserveDrawingBuffer: true });
+			const readFile = async (filePath) => {
+				const response = await fetch(new URL("/engine/" + (item.directory ?? "") + filePath, location.href));
+				if (!response.ok) {
+					throw new Error("missing file " + filePath);
+				}
+				return new Uint8Array(await response.arrayBuffer());
+			};
+			const scene = await Scene3D.createFromFiles(gl, await (await fetch("/engine/" + item.scene)).text(), readFile);
+			scene.getRenderer().setAsyncProgramBuild(false);
+			if (item.model !== undefined) {
+				await scene.findSlot().setModel(item.model, new Uint8Array(await (await fetch("/engine/" + item.model)).arrayBuffer()));
+			}
+			if (item.animation !== undefined) {
+				await scene.findSlot().setSettings({ animation: item.animation });
+			}
+			if (item.camera !== undefined) {
+				scene.setActiveCamera(item.camera);
+			}
+			(item.times ?? []).forEach((time) => scene.update(time));
+			for (const [key, values] of item.edits ?? []) {
+				const [kind, name] = key.split(":");
+				if (kind === "material") {
+					await scene.setMaterialSettings(name, values);
+				}
+				else if (kind === "object") {
+					const object = scene.findObject(name);
+					await (object !== null ? object.setSettings(values) : scene.addObject(values));
+				}
+				else if (kind === "camera") {
+					scene.setCameraSettings(name, values);
+				}
+				else {
+					await scene.setSettings(kind, values);
+				}
+			}
+			if (item.fitCamera !== undefined) {
+				scene.draw();
+				scene.fitCamera(null, item.fitCamera);
+			}
+			scene.draw();
+			const pixels = new Uint8Array(canvas.width * canvas.height * 4);
+			gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+			let binaryText = "";
+			for (let offset = 0; offset < pixels.length; offset += 32768) {
+				binaryText += String.fromCharCode(...pixels.subarray(offset, offset + 32768));
+			}
+			return { pixels: btoa(binaryText), text: scene.toJsonText(), error: gl.getError() };
+		}, item);
+		await page.close();
+		const [width, height] = item.size;
+		const pixels = Buffer.from(captured.pixels, "base64");
+		const enginePixels = fs.readFileSync(path.join(folderText, item.name + ".rgba"));
+		const differencePixels = Buffer.alloc(pixels.length);
+		const result = { name: item.name, average: 0, maximum: 0, overTwo: 0, overSixteen: 0, isSameText: fs.readFileSync(path.join(folderText, item.name + ".json"), "utf8") === captured.text };
+		for (let offset = 0; offset < pixels.length; offset += 4) {
+			let pixelDifference = 0;
+			for (let channel = 0; channel < 3; ++channel) {
+				const difference = Math.abs(pixels[offset + channel] - enginePixels[offset + channel]);
+				result.average += difference;
+				differencePixels[offset + channel] = Math.min(255, difference * 4);
+				pixelDifference = Math.max(pixelDifference, difference);
+			}
+			result.maximum = Math.max(result.maximum, pixelDifference);
+			result.overTwo += pixelDifference > 2 ? 1 : 0;
+			result.overSixteen += pixelDifference > 16 ? 1 : 0;
+		}
+		result.average /= width * height * 3;
+		result.overTwo /= width * height;
+		result.overSixteen /= width * height;
+		resultList.push(result);
+		writePng(path.join(folderText, item.name + "_vanillajs.png"), pixels, width, height);
+		writePng(path.join(folderText, item.name + "_vanillaengine.png"), enginePixels, width, height);
+		writePng(path.join(folderText, item.name + "_diff.png"), differencePixels, width, height);
+		fs.writeFileSync(path.join(folderText, item.name + "_vanillajs.json"), captured.text);
+		console.log(`${item.name}: 평균 ${result.average.toFixed(4)}, 가장 큰 ${result.maximum}, 2 넘는 화소 ${(result.overTwo * 100).toFixed(3)}%, 16 넘는 화소 ${(result.overSixteen * 100).toFixed(3)}%, 저장한 글 ${result.isSameText ? "같음" : "다름"}, GL 오류 ${captured.error}`);
+	}
+}
+finally {
+	await browser.close();
+	server.close();
+}
+fs.writeFileSync(path.join(folderText, "compare.json"), JSON.stringify(resultList, null, "\t") + "\n");
