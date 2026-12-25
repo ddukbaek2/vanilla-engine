@@ -35,6 +35,8 @@ pub mod lightbakescene;
 pub mod lightenvironment;
 pub mod lightmap;
 pub(crate) mod litshader;
+pub mod legacylitmaterial;
+pub(crate) mod legacylitshader;
 pub mod litmaterial;
 pub mod material;
 pub mod materialbase;

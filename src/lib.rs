@@ -161,6 +161,7 @@ pub use crate::effect::shadersprite::{ShaderSprite, ShaderSpriteEffect};
 pub use crate::effect::trailrenderer::TrailRenderer;
 pub use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 pub use crate::graphics3d::bloomeffect::BloomEffect;
+pub use crate::graphics3d::legacylitmaterial::LegacyLitMaterial;
 pub use crate::graphics3d::litmaterial::{ImageDescription, ImageDescriptionLoadFuture, ImageDescriptionOptions, ImageSource, LitMaterial, LitMaterialOptions, MaterialDescription};
 pub use crate::graphics3d::material::Material;
 pub use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};

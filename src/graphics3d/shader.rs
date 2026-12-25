@@ -167,7 +167,7 @@ const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
 pub struct ShaderSampler<'a> {
 	/// 셰이더의 샘플러 이름.
 	pub name: &'a str,
-	/// 켜면 이 샘플러를 쓰는 키워드.
+	/// 켜면 이 샘플러를 쓰는 키워드. (빈 글이면 늘 쓴다, 원본의 null)
 	pub keyword: &'a str,
 	/// 함께 켜져야 쓰는 키워드. (없으면 None)
 	pub requires: Option<&'a str>,
@@ -288,6 +288,8 @@ static NEXT_SHADER_ID: AtomicU32 = AtomicU32::new(1);
 #[derive(Clone, Debug)]
 struct SamplerBits {
 	name: String,
+	/// 키워드와 상관없이 늘 쓰는지. (설명의 keyword 가 빈 글)
+	is_always_enabled: bool,
 	material_bit: u32,
 	scene_bit: u32,
 	required_material_bit: u32,
@@ -380,6 +382,7 @@ impl Shader {
 		}
 		shader.sampler_list = description.sampler_list.iter().map(|sampler| SamplerBits {
 			name: String::from(sampler.name),
+			is_always_enabled: sampler.keyword.is_empty(),
 			material_bit: shader.read_material_keyword_bit(sampler.keyword),
 			scene_bit: shader.read_scene_keyword_bit(sampler.keyword),
 			required_material_bit: sampler.requires.map(|requires| shader.read_material_keyword_bit(requires)).unwrap_or(0),
@@ -629,7 +632,7 @@ impl Shader {
 	/// 내장 샘플러가 두 마스크에서 쓰이는지.
 	//==============================================================================
 	fn is_sampler_used(sampler: &SamplerBits, material_keyword_mask: u32, scene_keyword_mask: u32) -> bool {
-		(material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
+		(sampler.is_always_enabled || material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
 	}
 
 	//==============================================================================
@@ -761,7 +764,7 @@ impl ShaderLibrary {
 		if IS_BUILTIN_REGISTERED.with(|flag| flag.replace(true)) {
 			return;
 		}
-		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::humanskinrenderer::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader()] {
+		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::humanskinrenderer::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader(), crate::graphics3d::meshshaders::read_legacy_lit_shader()] {
 			ShaderLibrary::insert(shader);
 		}
 	}

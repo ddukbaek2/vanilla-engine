@@ -333,14 +333,17 @@ pub(crate) use skinned_shadow_factor_glsl;
 /// 칸이나 꿰뚫음을 받을 때의 해 그림자 받기 글. (원본 SKINNED_SHADOW_REGION_FACTOR_GLSL)
 //==============================================================================
 pub(crate) fn read_skinned_shadow_region_glsl() -> String {
-	compose_skinned_shadow_region_glsl("float sampleShadowFactor()", "	// 장면 칸의 치우침은 칸을 켜지 않은 판과 같은 상수다.
+	compose_skinned_shadow_region_glsl("float sampleShadowFactor()", SKINNED_SHADOW_BIAS_GLSL, "readShadowRegion", "")
+}
+
+/// 장면 칸의 치우침. (칸을 켜지 않은 판과 같은 상수, 원본 SKINNED_SHADOW_BIAS_GLSL, 옛 겉모습의 메시 꼴 legacylitshader.rs 도 쓴다)
+pub(crate) const SKINNED_SHADOW_BIAS_GLSL: &str = "	// 장면 칸의 치우침은 칸을 켜지 않은 판과 같은 상수다.
 #ifdef SHADOW_FILTER_HARD
 	float bias = 0.0012;
 #else
 	float bias = 0.0018;
 #endif
-", "readShadowRegion", "")
-}
+";
 
 /// 스키닝 프래그먼트 셰이더. (metallic-roughness PBR + 장면 빛(LightEnvironment) + 섀도우 맵 + 거리 안개)
 /// - 노멀 매핑은 화면 공간 미분 기반 코탄젠트 프레임 사용. (탄젠트 어트리뷰트 불필요)
@@ -469,18 +472,18 @@ void main() {
 	outputColor = vec4(color, 1.0);
 }");
 
-/// 환경 바탕빛이나 반사를 켠 스킨 모형 꼴의 간접광. (원본 SKINNED_ENVIRONMENT_INDIRECT_GLSL, 바탕빛은 해 그림자 안에서 0.6 배 그대로, 반사는 줄이지 않는다)
-const SKINNED_INDIRECT_ANCHOR: &str = "	Indirect indirect;
+/// 환경 바탕빛이나 반사를 켠 스킨 모형 꼴의 간접광. (원본 SKINNED_ENVIRONMENT_INDIRECT_GLSL, 바탕빛은 해 그림자 안에서 0.6 배 그대로, 반사는 줄이지 않는다, 옛 겉모습의 메시 꼴 legacylitshader.rs 도 같은 글을 쓴다)
+pub(crate) const SKINNED_INDIRECT_ANCHOR: &str = "	Indirect indirect;
 	indirect.diffuse = mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5);
 	indirect.specular = vec3(0.0);
 	indirect.visibility = 0.6 + 0.4 * shadowFactor;
 ";
-const SKINNED_ENVIRONMENT_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5), 0.6 + 0.4 * shadowFactor, 1.0);
+pub(crate) const SKINNED_ENVIRONMENT_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5), 0.6 + 0.4 * shadowFactor, 1.0);
 ";
 const SKINNED_FUNCTION_ANCHOR: &str = "// 섀도우. (품질 항목 shadowFilter 를 따른다,";
 
 /// 라이트맵을 켠 스킨 모형 꼴이 바꾸는 자리. (원본 SKINNED_LIGHTMAP_INDIRECT_GLSL, 두 번째 UV 를 꼭짓점 칸 vertexUv 의 zw 에서 넘긴다)
-const SKINNED_LIGHTMAP_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, vec3(0.0), 1.0, 1.0);
+pub(crate) const SKINNED_LIGHTMAP_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, vec3(0.0), 1.0, 1.0);
 ";
 const SKINNED_UV_INPUT_ANCHOR: &str = "in vec2 fragmentTextureCoordinate;\n";
 const SKINNED_SECOND_UV_ANCHOR: &str = "	surface.uv1 = fragmentTextureCoordinate;\n";

@@ -34,6 +34,7 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::legacylitmaterial::LegacyLitState;
 use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
 use crate::graphics3d::surfacedescription::{resolve_surface_description, SurfaceDescription};
@@ -71,7 +72,7 @@ pub const TEXTURE_UNIT_SPECULAR: u32 = 7;
 pub const TEXTURE_UNIT_OPACITY: u32 = 8;
 
 /// 알파 컷아웃(오파시티 맵)의 알파 시험 문턱. (알파 시험 문턱을 따로 정하지 않은 재질을 메시 꼴로 그릴 때, 스킨 모형 셰이더의 상수와 같다)
-const ALPHA_CUTOUT_CUTOFF: f64 = 0.5;
+pub(crate) const ALPHA_CUTOUT_CUTOFF: f64 = 0.5;
 
 //==============================================================================
 /// 이미 푼 RGBA 픽셀. (원본 이미지 서술의 source, 캔버스/비트맵 자리, 스트레이트 알파, 위에서 아래로)
@@ -411,6 +412,10 @@ pub struct LitMaterial {
 	texture_byte_count: usize,
 	/// 기본 슬롯 그림 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, create_instance 사본과 같이 쓴다)
 	texture_quality_tracker: Rc<TextureQualityTracker>,
+	/// 옛 겉모습으로 그릴 때의 재질 상태. (LegacyLitMaterial, 처음 그릴 때 짓는다, 사본은 따로 짓는다)
+	legacy_state: OnceCell<LegacyLitState>,
+	/// 옛 겉모습이 비운 슬롯에 묶는 1x1 검은 텍스처. (옛 생성으로 지은 것만, 묶지 않은 유닛을 읽던 값)
+	legacy_black_texture: Cell<Option<GlTexture>>,
 }
 
 //==============================================================================
@@ -609,6 +614,8 @@ impl LitMaterial {
 			is_emissive_texture_encoded: Cell::new(false),
 			texture_byte_count: 0,
 			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
+			legacy_state: OnceCell::new(),
+			legacy_black_texture: Cell::new(None),
 		}
 	}
 
@@ -1110,6 +1117,10 @@ impl LitMaterial {
 		}
 
 		let texture_bindings = self.get_texture_bindings();
+		// 비운 자리의 텍스처는 묶기 앞에 짓는다. (묶는 도중에 지으면 앞 유닛에 묶은 것이 풀려 처음 그리는 화면이 틀린다)
+		if self.is_fallback_textured && texture_bindings.iter().any(|(_, _, texture)| texture.is_none()) {
+			self.read_fallback_texture(gl, false);
+		}
 		for (uniform_name, texture_unit, texture) in texture_bindings.iter() {
 			let uniform_location = shader_program.get_uniform_location(gl, uniform_name);
 			let texture = match texture {
@@ -1161,6 +1172,67 @@ impl LitMaterial {
 			self.fallback_textures.set(Some((white_texture, normal_texture)));
 		}
 		self.fallback_textures.get().map(|(white_texture, normal_texture)| if is_normal { normal_texture } else { white_texture })
+	}
+
+	//==============================================================================
+	/// 옛 겉모습으로 그릴 때의 재질 상태의 칸. (legacylitmaterial.rs 가 짓고 읽는다)
+	//==============================================================================
+	pub(crate) fn get_legacy_state(&self) -> &OnceCell<LegacyLitState> {
+		&self.legacy_state
+	}
+
+	//==============================================================================
+	/// 노멀 맵 텍스처. (없으면 None)
+	//==============================================================================
+	pub(crate) fn get_normal_texture(&self) -> Option<GlTexture> {
+		self.normal_texture.get()
+	}
+
+	//==============================================================================
+	/// 옛 겉모습이 비운 슬롯에 묶을 1x1 텍스처 짓기. (비운 슬롯이 있을 때 한 번, 값으로 지은 것은 흰 것과 평평한 노멀, 옛 생성은 검정)
+	//==============================================================================
+	pub(crate) fn prepare_legacy_fallback_textures(&self, gl: &GlContext) {
+		let slot_list = [&self.base_color_texture, &self.normal_texture, &self.metallic_roughness_texture, &self.glossiness_texture, &self.occlusion_texture, &self.emissive_texture, &self.specular_texture, &self.opacity_texture];
+		if slot_list.iter().all(|slot| slot.get().is_some()) {
+			return;
+		}
+		if self.is_fallback_textured {
+			self.read_fallback_texture(gl, false);
+		}
+		else if self.legacy_black_texture.get().is_none() {
+			self.legacy_black_texture.set(LitMaterial::create_texture(gl, None, [0, 0, 0, 255]).ok());
+		}
+	}
+
+	//==============================================================================
+	/// 옛 겉모습이 묶을 텍스처 목록. (셰이더의 샘플러 이름과 텍스처, 늘 여덟과 set_texture 로 넣은 것, 같은 이름은 뒤 것, 비운 슬롯은 prepare_legacy_fallback_textures 가 지은 것)
+	//==============================================================================
+	pub(crate) fn read_legacy_texture_list(&self) -> Vec<(Cow<'static, str>, Option<GlTexture>)> {
+		let (white_texture, normal_texture) = if self.is_fallback_textured { self.fallback_textures.get().map_or((None, None), |(white_texture, normal_texture)| (Some(white_texture), Some(normal_texture))) } else { (self.legacy_black_texture.get(), self.legacy_black_texture.get()) };
+		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = vec![
+			(Cow::Borrowed("baseColorTexture"), self.base_color_texture.get().or(white_texture)),
+			(Cow::Borrowed("normalMapTexture"), self.normal_texture.get().or(normal_texture)),
+			(Cow::Borrowed("metallicRoughnessTexture"), self.metallic_roughness_texture.get().or(white_texture)),
+			(Cow::Borrowed("glossinessTexture"), self.glossiness_texture.get().or(white_texture)),
+			(Cow::Borrowed("occlusionTexture"), self.occlusion_texture.get().or(white_texture)),
+			(Cow::Borrowed("emissiveTexture"), self.emissive_texture.get().or(white_texture)),
+			(Cow::Borrowed("specularTexture"), self.specular_texture.get().or(white_texture)),
+			(Cow::Borrowed("opacityTexture"), self.opacity_texture.get().or(white_texture)),
+		];
+		for (uniform_name, _, texture) in self.extra_texture_bindings.borrow().iter() {
+			let is_normal = uniform_name == "normalTexture";
+			let sampler_name = if is_normal { "normalMapTexture" } else { uniform_name.as_str() };
+			let texture = texture.or(if is_normal { normal_texture } else { white_texture });
+			match texture_list.iter_mut().find(|(listed_name, _)| listed_name == sampler_name) {
+				Some(listed) => {
+					listed.1 = texture;
+				}
+				None => {
+					texture_list.push((Cow::Owned(String::from(sampler_name)), texture));
+				}
+			}
+		}
+		texture_list
 	}
 
 	//==============================================================================
@@ -1604,6 +1676,11 @@ impl LitMaterial {
 			unsafe {
 				crate::core::glstatecache::delete_texture(gl, white_texture);
 				crate::core::glstatecache::delete_texture(gl, normal_texture);
+			}
+		}
+		if let Some(black_texture) = self.legacy_black_texture.take() {
+			unsafe {
+				crate::core::glstatecache::delete_texture(gl, black_texture);
 			}
 		}
 		let owned_texture_list = self.owned_texture_list.take();

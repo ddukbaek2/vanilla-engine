@@ -1,5 +1,5 @@
 //==============================================================================
-//! 메시 꼴 셰이딩 모형의 셰이더. (원본 graphics3d/meshshaders.js 와 같은 글, LitMaterial 의 "vanilla/litMesh", UnlitMaterial 의 "vanilla/unlit")
+//! 메시 꼴 셰이딩 모형의 셰이더. (원본 graphics3d/meshshaders.js 와 같은 글, LitMaterial 의 "vanilla/litMesh", UnlitMaterial 의 "vanilla/unlit", LegacyLitMaterial 의 "vanilla/legacyLit")
 //! - 정점 셰이더는 툰 몸과 같은 글이다. (꼭짓점 꼴, 인스턴싱, 뼈대, 모프, 재질 정점 조각, 해 그림자 자리) 그래서 같은 모형을 어느 재질로 그려도 자리와 깊이가 같다.
 //! - 조각 셰이더는 공통 머리(프레임 블록, 재질 블록 MeshDrawMaterial, 색 공간, 표면 읽기, 안개)에 모형의 셈을 잇는다. Lit 은 litshader.rs 의 PBR 셈과 추가 빛, 툰과 같은 그림자 받기를 쓴다.
 //! - 갈래는 켠 키워드의 정의만 넣는다. (쓰지 않는 텍스처와 빛은 프로그램에 없다, 유니티 shader_feature 와 multi_compile 꼴)
@@ -9,6 +9,7 @@
 //!   characterShadow(캐릭터 칸이 있는 해 그림자 판 받기)와 shadowExtinction(그림자 꿰뚫음, 둘 다 shadow 와 같이, 툰 몸과 같은 글 shadowregion.rs),
 //!   ambientOcclusionColor(모서리 어둠의 색, 모서리 어둠을 받는 몸에만, 툰 몸과 같은 글 AMBIENT_OCCLUSION_COLOR_GLSL),
 //!   reflectionShare(화면 공간 반사가 바꿀 몫, 이 화소의 밝기 가운데 간접 반사의 몫을 1 에서 뺀 값을 알파에 적는다, 불투명한 몸에만).
+//! - 옛 겉모습 Lit(LegacyLitMaterial)은 Lit 과 같은 틀에서 정점 몸통, 표면 읽기, 해 그림자 받기, 색 공간, 바탕빛 줄이기만 legacylitshader.rs 의 조각으로 바꾼다. 장면 키워드는 Lit 과 같고 재질 키워드는 디졸브뿐이다. (텍스처 여덟은 늘 읽는다)
 //! - 간접광은 Indirect 하나로 받는다. Lit 은 반구(IndirectMode::Hemisphere), 환경의 구면 조화 함수(SphericalHarmonics), 물체 자리의 라이트 프로브(LightProbe), 두 번째 UV 의 라이트맵(Lightmap, DirectionalLightmap)을 갖췄고, 다른 길은 readIndirect 의 글만 늘린다.
 //!   환경 바탕빛과 반사는 그 길을 고르거나 키워드를 켠 요청에서만 readIndirect 를 바꿔 넣는다. (environmentlight.rs, 켜지 않은 몸의 글은 그대로다, 모두 켬을 뜻하는 장면 낱말 None 과 u32::MAX 는 반사와 프로브를 켜지 않는다)
 //! - 재질의 셰이더 조각: uniform_chunk 는 유니폼과 함수, vertex_chunk 는 void applyVertex(inout ToonVertex vertex)(툰과 같다),
@@ -18,6 +19,7 @@
 //==============================================================================
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
 use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_SAMPLER_NAME, REFLECTION_PROBE_SAMPLER_NAME};
+use crate::graphics3d::legacylitshader::{insert_legacy_lit_lighting, read_legacy_lit_character_shadow_body, read_legacy_lit_plain_main, read_legacy_lit_plain_vertex, read_legacy_lit_shadow_region_chunk, LEGACY_LIT_CHARACTER_SHADOW_BODY_ANCHOR, LEGACY_LIT_COLOR_CHUNK, LEGACY_LIT_FRAGMENT_INPUT_CHUNK, LEGACY_LIT_PLAIN_DEPTH_VERTEX_CHUNK, LEGACY_LIT_PLAIN_VIEW_DIRECTION_CHUNK, LEGACY_LIT_SHADOW_CHUNK, LEGACY_LIT_SURFACE_CHUNK, LEGACY_LIT_TEXTURE_CHUNK, LEGACY_LIT_VERTEX_BODY};
 use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
 use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
 use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
@@ -56,17 +58,19 @@ pub(crate) const VERTEX_COLOR_KEYWORD: &str = "vertexColor";
 pub(crate) const OPAQUE_ALPHA_KEYWORD: &str = "opaqueAlpha";
 /// 디졸브를 받는 재질 키워드. (그리기 꼴이 디졸브를 켠 그리기만 렌더러가 켠다, 툰 몸과 같은 조각 toondissolve.rs)
 pub(crate) const DISSOLVE_KEYWORD: &str = "dissolve";
+/// 옛 겉모습 Lit 의 꼴 없는 그리기의 장면 키워드. (스킨 모형 렌더러가 꼴과 모서리 어둠 없이 그릴 때만 켠다, legacylitshader.rs)
+pub(crate) const PLAIN_DRAW_KEYWORD: &str = "plainDraw";
 /// 재질 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
 const EXPLICIT_MATERIAL_KEYWORD_LIST: [&str; 4] = [ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD, DISSOLVE_KEYWORD];
 /// 장면 낱말에 그 비트를 적었을 때만 켜는 키워드. (모두 켬은 켜지 않는다)
-const LIT_EXPLICIT_KEYWORD_LIST: [&str; 11] = [ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
+const LIT_EXPLICIT_KEYWORD_LIST: [&str; 12] = [PLAIN_DRAW_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 /// 재질 키워드와 장면 키워드. (차례가 소스의 정의 차례, 원본과 같다)
 const LIT_MATERIAL_KEYWORD_LIST: [&str; 13] = ["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "emissiveTexture", "glossinessTexture", "specularTexture", "opacityTexture", "alphaTest", ENCODED_COLOR_TEXTURE_KEYWORD, VERTEX_COLOR_KEYWORD, OPAQUE_ALPHA_KEYWORD, DISSOLVE_KEYWORD];
 const UNLIT_MATERIAL_KEYWORD_LIST: [&str; 4] = ["baseTexture", "alphaTest", VERTEX_COLOR_KEYWORD, DISSOLVE_KEYWORD];
 const LIT_SCENE_KEYWORD_LIST: [&str; 18] = ["shadow", "softShadow", "shadowCompare", "pointLights", "localShadow", "fillLight", "fog", ENVIRONMENT_REFLECTION_KEYWORD, REFLECTION_PROBE_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, LIGHTMAP_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, REFLECTION_SHARE_KEYWORD];
 const UNLIT_SCENE_KEYWORD_LIST: [&str; 1] = ["fog"];
 /// 키워드 → 정의 이름.
-const KEYWORD_DEFINE_TABLE: [(&str, &str); 31] = [
+const KEYWORD_DEFINE_TABLE: [(&str, &str); 32] = [
 	("baseTexture", "MESH_BASE_TEXTURE"),
 	("metallicRoughnessTexture", "MESH_METALLIC_ROUGHNESS_TEXTURE"),
 	("normalMap", "MESH_NORMAL_MAP"),
@@ -98,6 +102,7 @@ const KEYWORD_DEFINE_TABLE: [(&str, &str); 31] = [
 	(SHADOW_EXTINCTION_KEYWORD, "TOON_SHADOW_EXTINCTION"),
 	(AMBIENT_OCCLUSION_COLOR_KEYWORD, "TOON_AMBIENT_OCCLUSION_COLOR"),
 	(REFLECTION_SHARE_KEYWORD, "MESH_REFLECTION_SHARE"),
+	(PLAIN_DRAW_KEYWORD, "MESH_PLAIN_DRAW"),
 ];
 
 /// 키워드가 켜면 쓰는 내장 샘플러. (모서리 어둠은 요청의 is_ambient_occlusion 이 켠다)
@@ -506,8 +511,9 @@ in float surfaceTintAlpha;
 //==============================================================================
 /// 메시 꼴 셰이더의 패스 하나 소스 짓기. (원본 composeMeshShaderSources, Shader::read_program_sources 가 푼 요청)
 /// - 깊이와 노멀 판은 재질과 상관없는 선의 판 프로그램이라 툰 셰이더의 것을 그대로 준다.
+/// - `is_legacy` 는 옛 겉모습 Lit 이다. (legacylitshader.rs 의 조각으로 바꾼다)
 //==============================================================================
-fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, is_lit: bool) -> Option<ShaderPassSources> {
+fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, is_lit: bool, is_legacy: bool) -> Option<ShaderPassSources> {
 	let pass = request.pass?;
 	if pass == ShaderPass::DepthNormals {
 		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, false, request.is_alpha_tested));
@@ -559,6 +565,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let is_shadow_extinction = is_scene_keyword_enabled(SHADOW_EXTINCTION_KEYWORD);
 	let is_occlusion_color = is_scene_keyword_enabled(AMBIENT_OCCLUSION_COLOR_KEYWORD);
 	let is_reflection_share = is_scene_keyword_enabled(REFLECTION_SHARE_KEYWORD);
+	let is_plain = is_legacy && is_scene_keyword_enabled(PLAIN_DRAW_KEYWORD);
 	let is_harmonics = is_lit && !is_lightmap && request.indirect_mode == IndirectMode::SphericalHarmonics;
 	let probe_features = ProbeFeatures { is_light_probe: is_lit && !is_lightmap && request.indirect_mode == IndirectMode::LightProbe, is_reflection_probe: is_scene_keyword_enabled(REFLECTION_PROBE_KEYWORD), is_blending: is_scene_keyword_enabled(REFLECTION_PROBE_BLENDING_KEYWORD), is_lightmap, is_lightmap_directional: is_scene_keyword_enabled(LIGHTMAP_DIRECTION_KEYWORD), is_lightmap_bicubic: is_scene_keyword_enabled(LIGHTMAP_BICUBIC_KEYWORD) };
 	let probe_features = Some(probe_features).filter(|probe_features| probe_features.is_light_probe || probe_features.is_reflection_probe || probe_features.is_lightmap);
@@ -569,10 +576,13 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let read_vertex_body = |body: &str| -> String { if is_dissolved { replace_shader_anchor(body, TOON_DISSOLVE_VERTEX_GLSL.1, TOON_DISSOLVE_VERTEX_GLSL.2) } else { String::from(body) } };
 	let read_depth_fragment = |body: &str| -> String { if is_dissolved { read_fragment(&replace_shader_anchor(body, DISSOLVE_DEPTH_ANCHOR, DISSOLVE_DEPTH_GLSL)) } else { read_fragment(body) } };
 	if pass == ShaderPass::ShadowCaster {
+		if is_plain {
+			return Some(ShaderPassSources { vertex_shader: format!("{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, LEGACY_LIT_PLAIN_DEPTH_VERTEX_CHUNK), fragment_shader: String::from(DEPTH_FRAGMENT_SHADER), attribute_locations });
+		}
 		if !request.is_alpha_tested {
 			return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_VERTEX_BODY)), color_space), fragment_shader: read_depth_fragment(DEPTH_FRAGMENT_SHADER), attribute_locations });
 		}
-		let depth_define_list: Vec<&str> = define_list.iter().copied().filter(|define_name| *define_name == "MESH_BASE_TEXTURE" || *define_name == "MESH_OPACITY_TEXTURE").collect();
+		let depth_define_list: Vec<&str> = if is_legacy { vec!["MESH_OPACITY_TEXTURE"] } else { define_list.iter().copied().filter(|define_name| *define_name == "MESH_BASE_TEXTURE" || *define_name == "MESH_OPACITY_TEXTURE").collect() };
 		let fragment_shader = format!("#version 300 es\n{}{}", write_defines(&depth_define_list), DEPTH_ALPHA_TEST_FRAGMENT_CHUNK);
 		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_ALPHA_TEST_VERTEX_BODY)), color_space), fragment_shader: read_depth_fragment(&fragment_shader), attribute_locations });
 	}
@@ -584,10 +594,11 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	}
 	fragment_shader.push_str(&write_defines(&define_list));
 	fragment_shader.push_str("precision highp float;\nprecision highp sampler2DShadow;\n");
-	for chunk in [FRAME_BLOCK_CHUNK, FRAGMENT_INPUT_CHUNK, MATERIAL_BLOCK_CHUNK, MATERIAL_TEXTURE_CHUNK, COLOR_SPACE_CHUNK, VIEW_DIRECTION_CHUNK, surface_light_glsl!()] {
+	let (input_chunk, texture_chunk, color_chunk) = if is_legacy { (LEGACY_LIT_FRAGMENT_INPUT_CHUNK, LEGACY_LIT_TEXTURE_CHUNK, LEGACY_LIT_COLOR_CHUNK) } else { (FRAGMENT_INPUT_CHUNK, MATERIAL_TEXTURE_CHUNK, COLOR_SPACE_CHUNK) };
+	for chunk in [FRAME_BLOCK_CHUNK, input_chunk, MATERIAL_BLOCK_CHUNK, texture_chunk, color_chunk, if is_plain { LEGACY_LIT_PLAIN_VIEW_DIRECTION_CHUNK } else { VIEW_DIRECTION_CHUNK }, surface_light_glsl!()] {
 		fragment_shader.push_str(chunk);
 	}
-	let mut surface_read_chunk = String::from(SURFACE_CHUNK);
+	let mut surface_read_chunk = String::from(if is_legacy { LEGACY_LIT_SURFACE_CHUNK } else { SURFACE_CHUNK });
 	for (is_enabled, anchor, replacement) in [(is_encoded_color_texture, ENCODED_COLOR_TEXEL_ANCHOR, ENCODED_COLOR_TEXEL_GLSL), (is_vertex_color, VERTEX_COLOR_SURFACE_ANCHOR, VERTEX_COLOR_SURFACE_GLSL), (is_opaque_alpha, OPAQUE_ALPHA_ANCHOR, "")] {
 		if is_enabled {
 			surface_read_chunk = replace_shader_anchor(&surface_read_chunk, anchor, replacement);
@@ -596,19 +607,53 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	let main_head_chunk = if is_dissolved { format!("{}{}", DISSOLVE_HEAD_GLSL, replace_shader_anchor(FRAGMENT_MAIN_HEAD_CHUNK, DISSOLVE_SURFACE_ANCHOR, &format!("{}{}", DISSOLVE_SURFACE_ANCHOR, DISSOLVE_SURFACE_GLSL))) } else { String::from(FRAGMENT_MAIN_HEAD_CHUNK) };
 	if is_lit {
 		let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
-		let plain_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
-		let lighting_chunk = if is_occlusion_color { insert_lit_occlusion_color(&plain_lighting_chunk) } else { plain_lighting_chunk };
+		let is_environment = is_harmonics || is_reflection || probe_features.is_some();
+		let lit_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
+		let plain_lighting_chunk = if is_legacy { insert_legacy_lit_lighting(&lit_lighting_chunk, is_environment, is_lightmap) } else { lit_lighting_chunk };
+		let is_shadow_region = is_character_shadow || is_shadow_extinction;
+		let legacy_shadow_region_chunk = if is_legacy && is_shadow_region { read_legacy_lit_shadow_region_chunk() } else { String::new() };
+		let shadow_chunk = match (is_legacy, is_shadow_region) {
+			(true, true) => legacy_shadow_region_chunk.as_str(),
+			(true, false) => LEGACY_LIT_SHADOW_CHUNK,
+			(false, true) => SHADOW_REGION_GLSL,
+			(false, false) => SUN_SHADOW_CHUNK,
+		};
+		let lighting_chunk = if is_plain {
+			// 꼴 없는 그리기는 전용 셰이더의 main 이 빛을 모은다. (환경이나 프로브나 라이트맵을 받을 때만 그 간접광의 글)
+			if is_environment { read_environment_indirect_glsl(is_harmonics, is_reflection, probe_features) } else { String::new() }
+		}
+		else if is_occlusion_color {
+			insert_lit_occlusion_color(&plain_lighting_chunk)
+		}
+		else {
+			plain_lighting_chunk
+		};
 		let lit_uniform_chunk = if is_shadow_extinction { replace_shader_anchor(LIT_UNIFORM_CHUNK, "uniform sampler2DShadow shadowTexture;\n", "uniform highp sampler2D shadowTexture;\n") } else { String::from(LIT_UNIFORM_CHUNK) };
 		let lit_model_chunk = if is_reflection_share { replace_shader_anchor(lit_model_glsl!(), LIT_REFLECTED_LIGHT_ANCHOR, LIT_REFLECTED_LIGHT_GLSL) } else { String::from(lit_model_glsl!()) };
-		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_harmonics && !is_reflection && probe_features.is_none()) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
-		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, &uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, &main_head_chunk, LIT_MAIN_CHUNK, &tail_chunk] {
+		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_environment) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
+		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", shadow_chunk, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk] {
 			fragment_shader.push_str(chunk);
+		}
+		if is_plain {
+			fragment_shader.push_str(&surface_read_chunk);
+			fragment_shader.push_str(&read_legacy_lit_plain_main(is_environment, is_lightmap));
+		}
+		else {
+			for chunk in [uniform_chunk.as_str(), &surface_read_chunk, &surface_chunk, &light_chunk, &main_head_chunk, LIT_MAIN_CHUNK, &tail_chunk] {
+				fragment_shader.push_str(chunk);
+			}
 		}
 	}
 	else {
 		for chunk in [uniform_chunk.as_str(), &surface_read_chunk, &surface_chunk, &main_head_chunk, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
+	}
+	if is_legacy {
+		let legacy_vertex_body = if is_plain { read_legacy_lit_plain_vertex(is_lightmap) } else { read_vertex_body(LEGACY_LIT_VERTEX_BODY) };
+		let legacy_vertex_body = if is_character_shadow { replace_shader_anchor(&replace_shader_anchor(&legacy_vertex_body, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL), LEGACY_LIT_CHARACTER_SHADOW_BODY_ANCHOR, &read_legacy_lit_character_shadow_body()) } else { legacy_vertex_body };
+		let legacy_vertex_head = if is_plain { format!("{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK) } else { vertex_head };
+		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", legacy_vertex_head, legacy_vertex_body), color_space), fragment_shader: read_fragment(&fragment_shader), attribute_locations });
 	}
 	let solid_vertex_body = if is_vertex_color { format!("{}{}", COLOR_SPACE_CHUNK, replace_shader_anchor(SOLID_VERTEX_BODY, VERTEX_COLOR_OUTPUT_ANCHOR, VERTEX_COLOR_OUTPUT_GLSL)) } else { String::from(SOLID_VERTEX_BODY) };
 	let solid_vertex_body = read_vertex_body(&solid_vertex_body);
@@ -620,14 +665,35 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 /// 메시 꼴 Lit 셰이더의 소스 짓기. (LIT_MESH_SHADER)
 //==============================================================================
 fn compose_lit_mesh_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
-	compose_mesh_shader_sources(request, &read_lit_mesh_shader(), true)
+	compose_mesh_shader_sources(request, &read_lit_mesh_shader(), true, false)
 }
 
 //==============================================================================
 /// Unlit 셰이더의 소스 짓기. (UNLIT_SHADER)
 //==============================================================================
 fn compose_unlit_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
-	compose_mesh_shader_sources(request, &read_unlit_shader(), false)
+	compose_mesh_shader_sources(request, &read_unlit_shader(), false, false)
+}
+
+//==============================================================================
+/// 옛 겉모습 Lit 셰이더의 소스 짓기. (LEGACY_LIT_SHADER)
+//==============================================================================
+fn compose_legacy_lit_shader_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_shader_sources(request, &read_legacy_lit_shader(), true, true)
+}
+
+//==============================================================================
+/// 옛 겉모습 Lit 의 내장 샘플러. (원본 LEGACY_LIT_SAMPLER_LIST, 재질 텍스처 여덟은 늘 쓴다, 장면 샘플러와 디졸브는 Lit 과 같다)
+//==============================================================================
+fn read_legacy_lit_sampler_list() -> Vec<ShaderSampler<'static>> {
+	LIT_SAMPLER_LIST.iter().map(|sampler| if LIT_MATERIAL_KEYWORD_LIST.contains(&sampler.keyword) && sampler.keyword != DISSOLVE_KEYWORD { ShaderSampler { name: sampler.name, keyword: "", requires: None } } else { *sampler }).collect()
+}
+
+//==============================================================================
+/// 옛 겉모습 Lit 의 장면 키워드. (원본 LEGACY_LIT_SCENE_KEYWORD_LIST, Lit 의 것 뒤에 꼴 없는 그리기)
+//==============================================================================
+fn read_legacy_lit_scene_keyword_list() -> Vec<&'static str> {
+	LIT_SCENE_KEYWORD_LIST.iter().copied().chain([PLAIN_DRAW_KEYWORD]).collect()
 }
 
 thread_local! {
@@ -640,6 +706,17 @@ thread_local! {
 		sampler_list: &LIT_SAMPLER_LIST,
 		indirect_mode_list: &[IndirectMode::Hemisphere, IndirectMode::SphericalHarmonics, IndirectMode::LightProbe, IndirectMode::Lightmap, IndirectMode::DirectionalLightmap],
 		compose_sources: Some(compose_lit_mesh_shader_sources),
+		..ShaderDescription::default()
+	}));
+	/// 옛 겉모습 Lit 셰이더. (원본 LEGACY_LIT_SHADER, ShaderLibrary 의 "vanilla/legacyLit", LegacyLitMaterial 이 쓴다, SkinnedModelRenderer 가 그려 온 화면)
+	static LEGACY_LIT_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription {
+		name: "vanilla/legacyLit",
+		pass_list: &[ShaderPass::Forward, ShaderPass::ShadowCaster, ShaderPass::DepthNormals],
+		material_keyword_list: &[DISSOLVE_KEYWORD],
+		scene_keyword_list: &read_legacy_lit_scene_keyword_list(),
+		sampler_list: &read_legacy_lit_sampler_list(),
+		indirect_mode_list: &[IndirectMode::Hemisphere, IndirectMode::SphericalHarmonics, IndirectMode::LightProbe, IndirectMode::Lightmap, IndirectMode::DirectionalLightmap],
+		compose_sources: Some(compose_legacy_lit_shader_sources),
 		..ShaderDescription::default()
 	}));
 	/// Unlit 셰이더. (원본 UNLIT_SHADER, ShaderLibrary 의 "vanilla/unlit", UnlitMaterial 이 쓴다, 빛과 그림자를 받지 않는다)
@@ -659,6 +736,13 @@ thread_local! {
 //==============================================================================
 pub(crate) fn read_lit_mesh_shader() -> Rc<Shader> {
 	LIT_MESH_SHADER.with(Rc::clone)
+}
+
+//==============================================================================
+/// 옛 겉모습 Lit 셰이더. (ShaderLibrary 가 엔진 셰이더를 넣을 때와 LegacyLitMaterial 이 부른다)
+//==============================================================================
+pub(crate) fn read_legacy_lit_shader() -> Rc<Shader> {
+	LEGACY_LIT_SHADER.with(Rc::clone)
 }
 
 //==============================================================================

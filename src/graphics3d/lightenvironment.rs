@@ -394,6 +394,17 @@ impl Clone for LightEnvironment {
 
 impl LightEnvironment {
 	//==============================================================================
+	/// 다른 장면 빛의 값 베끼기. (번호는 그대로, 바뀜 차례 번호와 그림자 판 번호는 오른다, 렌더러가 품은 렌더러의 빛을 제 것과 맞출 때)
+	//==============================================================================
+	pub(crate) fn copy_from(&mut self, source: &LightEnvironment) {
+		let (id, version, shadow_version) = (self.id, self.version.get(), self.shadow_version);
+		*self = source.clone();
+		self.id = id;
+		self.version.set(version.max(source.version.get()) + 1);
+		self.shadow_version = shadow_version.max(source.shadow_version) + 1;
+	}
+
+	//==============================================================================
 	/// 생성. (기본은 비스듬히 내리쬐는 따뜻한 해, 서늘한 하늘과 어두운 땅의 반구 바탕빛)
 	///
 	/// # 돌려줌
