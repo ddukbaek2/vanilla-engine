@@ -15,6 +15,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
 use crate::core::graphic::{read_texture_binding, GlTexture};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureShape, TextureUsage, WrapMode};
 use crate::graphics3d::cubemapfilter::{CubeFaceTarget, CubeMapFilter};
 use crate::graphics3d::lightenvironment::LightEnvironment;
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -254,9 +255,7 @@ impl EnvironmentMap {
 		let limited_data: Option<Vec<f32>> = if hdr_image.get_data().iter().any(|value| *value > HALF_FLOAT_MAXIMUM) { Some(hdr_image.get_data().iter().map(|value| value.min(HALF_FLOAT_MAXIMUM)).collect()) } else { None };
 		let data: &[f32] = limited_data.as_deref().unwrap_or(hdr_image.get_data());
 		let is_mipmapped = PostProcessStack::is_float_color_supported(gl);
-		let source = upload_source_texture(gl, glow::TEXTURE_2D, width, height, is_mipmapped, || unsafe {
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, width, height, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(float_slice_to_bytes(data))));
-		})?;
+		let source = upload_source_texture(gl, TextureShape::Flat, TextureFormat::Rgba16Float, [width as u32, height as u32], is_mipmapped, &TextureData { format: TextureFormat::Rgba32Float, image_list: &[float_slice_to_bytes(data)] })?;
 		let environment_map = EnvironmentMap::new(gl, EnvironmentSource::Equirectangular, Some(source), None, options)?;
 		*environment_map.state.spherical_harmonics.borrow_mut() = Some(Rc::new(harmonics));
 		environment_map.state.version.set(1);
@@ -280,9 +279,7 @@ impl EnvironmentMap {
 		if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
 			return Err(format!("EnvironmentMap: 바이트 수가 크기와 맞지 않는다. ({} x {}, {} 바이트)", width, height, pixels.len()));
 		}
-		let source = upload_source_texture(gl, glow::TEXTURE_2D, width as i32, height as i32, true, || unsafe {
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::SRGB8_ALPHA8 as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
-		})?;
+		let source = upload_source_texture(gl, TextureShape::Flat, TextureFormat::Rgba8UnormSrgb, [width, height], true, &TextureData { format: TextureFormat::Rgba8UnormSrgb, image_list: &[pixels] })?;
 		EnvironmentMap::new(gl, EnvironmentSource::Equirectangular, Some(source), None, options)
 	}
 
@@ -313,13 +310,7 @@ impl EnvironmentMap {
 		if size == 0 || pixels_list.iter().any(|pixels| pixels.len() != size as usize * size as usize * 4) {
 			return Err(String::from("EnvironmentMap: 큐브 그림은 같은 크기의 정사각형 여섯 장이어야 한다. (오른쪽, 왼쪽, 위, 아래, 앞, 뒤)"));
 		}
-		let source = upload_source_texture(gl, glow::TEXTURE_CUBE_MAP, size as i32, size as i32, true, || {
-			for (face, pixels) in pixels_list.iter().enumerate() {
-				unsafe {
-					gl.tex_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X + face as u32, 0, glow::SRGB8_ALPHA8 as i32, size as i32, size as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
-				}
-			}
-		})?;
+		let source = upload_source_texture(gl, TextureShape::Cube, TextureFormat::Rgba8UnormSrgb, [size, size], true, &TextureData { format: TextureFormat::Rgba8UnormSrgb, image_list: pixels_list })?;
 		EnvironmentMap::new(gl, EnvironmentSource::Cube, Some(source), None, options)
 	}
 
@@ -354,9 +345,7 @@ impl EnvironmentMap {
 		let build_texture = state.build_state.borrow_mut().take().map(|build_state| build_state.target.texture);
 		let texture_list = [state.reflection.take().map(|reflection| reflection.texture), state.spare_reflection.take().map(|reflection| reflection.texture), state.radiance.take().map(|(texture, _)| texture), build_texture, state.source_texture.take()];
 		for texture in texture_list.into_iter().flatten() {
-			unsafe {
-				glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 		}
 		state.cube_map_filter.destroy(gl);
 		*state.spherical_harmonics.borrow_mut() = None;
@@ -659,9 +648,7 @@ impl EnvironmentMap {
 				*state.spherical_harmonics.borrow_mut() = Some(Rc::new(SphericalHarmonics::create_from_cube_faces(&face_data_list, IRRADIANCE_CUBE_SIZE as usize)));
 				self.mark_changed();
 			}
-			unsafe {
-				glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 			result
 		});
 		state.cube_map_filter.end_pass(gl);
@@ -705,9 +692,7 @@ impl EnvironmentMap {
 		let level_count = CubeMapFilter::read_filtered_level_count(resolution);
 		let mut spare_reflection = state.spare_reflection.take();
 		if let Some(reflection) = spare_reflection.filter(|reflection| reflection.resolution != resolution) {
-			unsafe {
-				glstatecache::delete_texture(gl, reflection.texture);
-			}
+			gl.delete_device_texture(reflection.texture);
 			spare_reflection = None;
 		}
 		let texture = match spare_reflection {
@@ -736,9 +721,7 @@ impl EnvironmentMap {
 		let target = build_state.target;
 		if build_state.step_index == 0 {
 			if let Some((texture, _)) = state.radiance.get().filter(|(_, resolution)| *resolution != target.resolution) {
-				unsafe {
-					glstatecache::delete_texture(gl, texture);
-				}
+				gl.delete_device_texture(texture);
 				state.radiance.set(None);
 			}
 			let radiance_texture = match state.radiance.get() {
@@ -746,15 +729,14 @@ impl EnvironmentMap {
 					texture
 				}
 				None => {
-					CubeMapFilter::create_cube_texture(gl, target.resolution, read_full_level_count(target.resolution), state.is_float)?
+					let texture = CubeMapFilter::create_cube_texture(gl, target.resolution, read_full_level_count(target.resolution), state.is_float)?;
+					gl.note_outside_texture(texture, TextureShape::Cube, None);
+					texture
 				}
 			};
 			state.radiance.set(Some((radiance_texture, target.resolution)));
 			self.draw_source(gl, radiance_texture, target.resolution, build_state.sky_values.as_ref())?;
-			unsafe {
-				glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, Some(radiance_texture));
-				gl.generate_mipmap(glow::TEXTURE_CUBE_MAP);
-			}
+			gl.generate_device_texture_mipmap(radiance_texture);
 		}
 		else if let Some((radiance_texture, _)) = state.radiance.get() {
 			let face_index = build_state.step_index - 1;
@@ -782,9 +764,7 @@ impl EnvironmentMap {
 		if state.sky.is_none() {
 			// 그림은 다시 지을 일이 드물다. (거를 큐브와 앞의 반사를 남기지 않는다)
 			for texture in [state.radiance.take().map(|(texture, _)| texture), state.spare_reflection.take().map(|reflection| reflection.texture)].into_iter().flatten() {
-				unsafe {
-					glstatecache::delete_texture(gl, texture);
-				}
+				gl.delete_device_texture(texture);
 			}
 		}
 		Ok(())
@@ -794,32 +774,36 @@ impl EnvironmentMap {
 //==============================================================================
 /// 원본 텍스처 올리기. (원본 #uploadSourceTexture, 밉까지, 앞의 유닛 0 묶음과 픽셀 저장 상태를 돌린다, 돌려주는 것은 텍스처, 너비, 밉 수)
 //==============================================================================
-fn upload_source_texture(gl: &GlContext, target: u32, width: i32, height: i32, is_mipmapped: bool, upload_callback: impl FnOnce()) -> Result<(GlTexture, i32, i32), String> {
+fn upload_source_texture(gl: &GlContext, shape: TextureShape, format: TextureFormat, size: [u32; 2], is_mipmapped: bool, initial_data: &TextureData) -> Result<(GlTexture, i32, i32), String> {
+	let is_plane = shape == TextureShape::Flat;
+	let level_count = if is_mipmapped { read_full_level_count(size[0].max(size[1]) as i32) } else { 1 };
+	// 정거 원통은 가로로만 이어진다. (큐브의 깊이 방향 감싸기는 GL 의 처음 값 그대로)
+	let wrap = [if is_plane { WrapMode::Repeat } else { WrapMode::ClampToEdge }, WrapMode::ClampToEdge, WrapMode::Repeat];
+	let sampler = SamplerDescriptor { wrap, ..SamplerDescriptor::new(true, if is_mipmapped { MipmapFilter::Linear } else { MipmapFilter::None }, WrapMode::ClampToEdge) };
 	unsafe {
-		let is_plane = target == glow::TEXTURE_2D;
 		let active_texture = glstatecache::get_parameter_i32(gl, glow::ACTIVE_TEXTURE) as u32;
 		glstatecache::active_texture(gl, glow::TEXTURE0);
 		let previous_texture = read_texture_binding(gl);
 		let unpack_alignment = glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
 		glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
-		let texture = glstatecache::create_texture(gl)?;
-		glstatecache::bind_texture(gl, target, Some(texture));
-		upload_callback();
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			shape,
+			level_count: level_count as u32,
+			usage: TextureUsage { is_sampled: true, is_mipmap_generated: is_mipmapped, ..TextureUsage::default() },
+			initial_data: Some(*initial_data),
+			..TextureDescriptor::new_plane("EnvironmentSource", format, size, sampler)
+		})?;
 		if is_mipmapped {
-			gl.generate_mipmap(target);
+			gl.generate_device_texture_mipmap(texture);
 		}
-		gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, if is_mipmapped { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR } as i32);
-		gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, if is_plane { glow::REPEAT } else { glow::CLAMP_TO_EDGE } as i32);
-		gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
 		if is_plane {
-			glstatecache::bind_texture(gl, target, previous_texture);
+			glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 		}
 		else {
-			glstatecache::bind_texture(gl, target, None);
+			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, None);
 		}
 		glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
 		glstatecache::active_texture(gl, active_texture);
-		Ok((texture, width, if is_mipmapped { read_full_level_count(width.max(height)) } else { 1 }))
+		Ok((texture, size[0] as i32, level_count))
 	}
 }

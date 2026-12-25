@@ -10,6 +10,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, WrapMode};
 use crate::core::image::Image;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -342,11 +343,11 @@ impl DynamicAtlas {
 		let padding = read_atlas_padding(width, height);
 		let page = &self.page_list[slot.page_index];
 		let padded_pixels = build_padded_pixels(&image.get_pixels(), width as usize, height as usize, padding as usize);
+		let region = TextureRegion { level: 0, layer: 0, origin: [slot.x, slot.y], size: [width + padding * 2, height + padding * 2] };
 		unsafe {
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(page.texture));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-			gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, slot.x as i32, slot.y as i32, (width + padding * 2) as i32, (height + padding * 2) as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&padded_pixels)));
 		}
+		gl.write_device_texture(page.texture, &region, TextureFormat::Rgba8Unorm, &padded_pixels, region.size[0] as usize * 4);
 		let entry = Rc::new(DynamicAtlasEntry { image: Rc::downgrade(image), page_id: page.page_id, texture: page.texture, x: slot.x + padding, y: slot.y + padding, width, padding, last_used_frame: Cell::new(frame_number) });
 		self.entry_table.insert(image.get_instance_id(), entry.clone());
 		entry
@@ -363,9 +364,7 @@ impl DynamicAtlas {
 		if is_released {
 			self.page_list.retain(|page| {
 				if page.packer.is_empty() {
-					unsafe {
-						crate::core::glstatecache::delete_texture(gl, page.texture);
-					}
+					gl.delete_device_texture(page.texture);
 				}
 				!page.packer.is_empty()
 			});
@@ -378,9 +377,7 @@ impl DynamicAtlas {
 	//==============================================================================
 	pub(crate) fn destroy(&mut self, gl: &GlContext) {
 		for page in self.page_list.drain(..) {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, page.texture);
-			}
+			gl.delete_device_texture(page.texture);
 		}
 		self.entry_table.clear();
 	}
@@ -435,19 +432,10 @@ impl DynamicAtlas {
 	/// 새 장 짓기. (텍스처를 짓지 못하면 false)
 	//==============================================================================
 	fn create_page(&mut self, gl: &GlContext) -> bool {
-		let page_size = self.page_size as i32;
-		let texture = unsafe {
-			let Ok(texture) = crate::core::glstatecache::create_texture(gl)
-			else {
-				return false;
-			};
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, page_size, page_size, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			texture
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+		let Ok(texture) = gl.create_device_texture(&TextureDescriptor::new_plane("DynamicAtlas", TextureFormat::Rgba8Unorm, [self.page_size, self.page_size], sampler))
+		else {
+			return false;
 		};
 		self.last_page_id += 1;
 		self.page_list.push(DynamicAtlasPage { page_id: self.last_page_id, texture, packer: AtlasShelfPacker::new(self.page_size, self.page_size) });

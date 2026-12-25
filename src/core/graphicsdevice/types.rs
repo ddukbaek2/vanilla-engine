@@ -95,6 +95,40 @@ pub enum TextureFormat {
 	Compressed(CompressedTextureFormat, ColorSpace),
 }
 
+impl TextureFormat {
+	//==============================================================================
+	/// 블록 하나의 가로, 세로(텍셀)와 바이트. (압축하지 않은 형식은 텍셀 하나가 블록 하나다)
+	/// - 깊이 24 비트는 32 비트 정수 하나로 올린다. (값은 위쪽 24 비트)
+	//==============================================================================
+	pub fn read_block_size(self) -> (u32, u32, u32) {
+		match self {
+			TextureFormat::R8Unorm | TextureFormat::R8Uint => (1, 1, 1),
+			TextureFormat::Depth16 => (1, 1, 2),
+			TextureFormat::Rgb8Unorm => (1, 1, 3),
+			TextureFormat::Rg16Uint | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Depth24 | TextureFormat::Depth24Stencil8 => (1, 1, 4),
+			TextureFormat::Rgb16Float => (1, 1, 6),
+			TextureFormat::Rgba16Uint | TextureFormat::Rgba16Float => (1, 1, 8),
+			TextureFormat::Rgba32Float => (1, 1, 16),
+			TextureFormat::Compressed(compressed_format, _) => compressed_format.read_block_size(),
+		}
+	}
+
+	//==============================================================================
+	/// 행 하나의 바이트. (행 사이에 빈틈이 없을 때, 압축 형식은 블록 한 줄)
+	//==============================================================================
+	pub fn compute_row_byte_count(self, width: u32) -> usize {
+		let (block_width, _, block_byte_count) = self.read_block_size();
+		width.div_ceil(block_width) as usize * block_byte_count as usize
+	}
+
+	//==============================================================================
+	/// 그 높이의 행 수. (압축 형식은 블록 줄 수)
+	//==============================================================================
+	pub fn compute_row_count(self, height: u32) -> usize {
+		height.div_ceil(self.read_block_size().1) as usize
+	}
+}
+
 //==============================================================================
 /// 텍스처의 꼴.
 //==============================================================================
@@ -121,6 +155,8 @@ pub struct TextureUsage {
 	pub is_render_target: bool,
 	/// 복사나 읽기의 원본, 대상이 된다.
 	pub is_copied: bool,
+	/// 0 단계 아래를 generate_mipmap 으로 짓는다. (GL 은 이때 단계의 자리도 잡으므로, 지을 때 0 단계만 잡는다)
+	pub is_mipmap_generated: bool,
 }
 
 //==============================================================================
@@ -152,7 +188,7 @@ pub enum WrapMode {
 //==============================================================================
 /// 샘플러의 값.
 //==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDescriptor {
 	/// 늘릴 때 선형으로 거른다.
 	pub is_magnify_linear: bool,
@@ -160,14 +196,46 @@ pub struct SamplerDescriptor {
 	pub is_minify_linear: bool,
 	/// 밉 단계 사이의 거르기.
 	pub mipmap: MipmapFilter,
-	/// 가로, 세로, 깊이 방향의 감싸기.
+	/// 가로, 세로, 깊이 방향의 감싸기. (깊이 방향은 큐브와 3D 텍스처, 따로 묶는 샘플러만 쓴다)
 	pub wrap: [WrapMode; 3],
 	/// 깊이 견주기. (None 이면 값을 그대로 읽는다)
 	pub compare: Option<CompareFunction>,
-	/// 이방성의 가장 큰 값. (1 이면 끔)
-	pub maximum_anisotropy: u8,
-	/// 읽을 밉 단계의 처음과 끝. (GL 의 BASE_LEVEL 과 MAX_LEVEL)
+	/// 이방성의 가장 큰 값. (1 이하면 끔, 장치가 한도로 자르고 이방성이 없는 기기에서는 보지 않는다)
+	pub maximum_anisotropy: f32,
+	/// 읽을 밉 단계의 처음과 끝. (GL 의 BASE_LEVEL 과 MAX_LEVEL, 텍스처에 붙은 샘플러만 쓴다)
 	pub level_range: [u8; 2],
+}
+
+impl SamplerDescriptor {
+	/// 처음부터 끝까지의 밉 단계. (끝이 u8::MAX 면 텍스처의 마지막 단계까지다)
+	pub const ALL_LEVELS: [u8; 2] = [0, u8::MAX];
+
+	//==============================================================================
+	/// 늘릴 때와 줄일 때를 같게 거르는 샘플러. (모든 방향을 같게 감싸고, 견주지 않고, 이방성이 없고, 모든 단계를 읽는다)
+	///
+	/// # 인자
+	/// - `is_linear`: 선형으로 거를지. (아니면 가까운 텍셀)
+	/// - `mipmap`: 밉 단계 사이의 거르기.
+	/// - `wrap`: 감싸기.
+	///
+	/// # 돌려줌
+	/// 샘플러의 값.
+	//==============================================================================
+	pub const fn new(is_linear: bool, mipmap: MipmapFilter, wrap: WrapMode) -> SamplerDescriptor {
+		SamplerDescriptor { is_magnify_linear: is_linear, is_minify_linear: is_linear, mipmap, wrap: [wrap; 3], compare: None, maximum_anisotropy: 1.0, level_range: SamplerDescriptor::ALL_LEVELS }
+	}
+}
+
+//==============================================================================
+/// 지을 때 채울 바이트.
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub struct TextureData<'a> {
+	/// 바이트의 형식. (텍스처의 형식과 같다. 반 정밀도 실수 텍스처에는 Rgba32Float 도 주고, 줄이는 것은 장치가 한다)
+	pub format: TextureFormat,
+	/// 장마다의 바이트. (0 단계부터 단계마다, 큐브는 단계마다 면 여섯, 배열과 3D 는 단계마다 층을 이어 붙인 하나, 행 사이에 빈틈이 없고 첫 행이 아래)
+	/// - 단계 수보다 적게 주면 나머지 단계의 내용은 정해지지 않는다.
+	pub image_list: &'a [&'a [u8]],
 }
 
 //==============================================================================
@@ -191,6 +259,39 @@ pub struct TextureDescriptor<'a> {
 	pub usage: TextureUsage,
 	/// 텍스처에 붙은 샘플러. (유닛에 따로 묶은 샘플러가 있으면 그것이 이긴다)
 	pub sampler: SamplerDescriptor,
+	/// 저장소를 한 번에 잡아 크기와 형식을 굳힌다. (GL 의 glTexStorage, 없는 GL 3.3 은 단계마다 빈 glTexImage 로 잡는다, 다른 백엔드는 늘 굳는다)
+	pub is_storage_immutable: bool,
+	/// 처음 채울 바이트. (None 이면 내용이 정해지지 않는다)
+	pub initial_data: Option<TextureData<'a>>,
+}
+
+impl<'a> TextureDescriptor<'a> {
+	//==============================================================================
+	/// 셰이더가 읽는 2D 한 장. (밉맵 없음, 처음 바이트 없음, 나머지 칸은 구조체 갱신 문법으로 바꾼다)
+	///
+	/// # 인자
+	/// - `label`: 이름.
+	/// - `format`: 형식.
+	/// - `size`: 가로와 세로. (픽셀)
+	/// - `sampler`: 텍스처에 붙은 샘플러.
+	///
+	/// # 돌려줌
+	/// 지을 텍스처.
+	//==============================================================================
+	pub const fn new_plane(label: &'a str, format: TextureFormat, size: [u32; 2], sampler: SamplerDescriptor) -> TextureDescriptor<'a> {
+		TextureDescriptor {
+			label,
+			shape: TextureShape::Flat,
+			format,
+			size,
+			level_count: 1,
+			sample_count: 1,
+			usage: TextureUsage { is_sampled: true, is_render_target: false, is_copied: false, is_mipmap_generated: false },
+			sampler,
+			is_storage_immutable: false,
+			initial_data: None,
+		}
+	}
 }
 
 //==============================================================================

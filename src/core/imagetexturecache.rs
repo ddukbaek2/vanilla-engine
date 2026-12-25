@@ -10,7 +10,9 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureShape, TextureUsage, WrapMode};
 use crate::core::image::Image;
+use crate::graphics3d::texturequality::read_texture_level_count;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -132,8 +134,8 @@ struct RenderTargetImageEntry {
 struct CompressedImageEntry {
 	image: Weak<Image>,
 	texture: Option<GlTexture>,
-	/// 파일에 밉맵이 들었는지.
-	has_mipmap: bool,
+	/// 파일에 든 밉 단계 수.
+	level_count: usize,
 	is_smoothing: bool,
 	is_mipmap: bool,
 }
@@ -248,10 +250,7 @@ impl ImageTextureCache {
 		let instance_id = image.get_instance_id();
 		if let Some(entry) = self.entry_table.get_mut(&instance_id) {
 			if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
-				unsafe {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(entry.texture));
-					apply_filter(gl, is_smoothing, is_mipmap);
-				}
+				gl.set_device_texture_sampler(entry.texture, &create_image_sampler(is_smoothing, is_mipmap));
 				entry.is_smoothing = is_smoothing;
 				entry.is_mipmap = is_mipmap;
 			}
@@ -265,29 +264,19 @@ impl ImageTextureCache {
 			eprintln!("ImageTextureCache: pixel length {} does not match {}x{} RGBA", image.get_pixels().len(), image.get_width(), image.get_height());
 			return None;
 		}
-		let texture = unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			let pixels = image.get_pixels();
+		let size = [image.get_width(), image.get_height()];
+		let pixels = image.get_pixels();
+		unsafe {
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-			gl.tex_image_2d(
-				glow::TEXTURE_2D,
-				0,
-				glow::RGBA8 as i32,
-				image.get_width() as i32,
-				image.get_height() as i32,
-				0,
-				glow::RGBA,
-				glow::UNSIGNED_BYTE,
-				glow::PixelUnpackData::Slice(Some(&pixels)),
-			);
-			drop(pixels);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.generate_mipmap(glow::TEXTURE_2D);
-			apply_filter(gl, is_smoothing, is_mipmap);
-			texture
-		};
+		}
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			level_count: read_texture_level_count(size[0], size[1]),
+			usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&pixels] }),
+			..TextureDescriptor::new_plane("Image", TextureFormat::Rgba8Unorm, size, create_image_sampler(is_smoothing, is_mipmap))
+		}).ok()?;
+		drop(pixels);
+		gl.generate_device_texture_mipmap(texture);
 		image.release_pixels(texture);
 		self.entry_table.insert(instance_id, ImageTextureEntry {
 			image: Rc::downgrade(image),
@@ -308,7 +297,8 @@ impl ImageTextureCache {
 		if let std::collections::hash_map::Entry::Vacant(vacant_entry) = self.compressed_entry_table.entry(instance_id) {
 			// 다른 저장소가 올리며 놓았으면 올릴 것이 없다.
 			let compressed_texture = image.get_compressed_texture()?;
-			let texture = match unsafe { upload_compressed_texture(gl, &compressed_texture) } {
+			let level_count = compressed_texture.get_level_count();
+			let texture = match compressed_texture.create_texture(gl, false, create_image_sampler(is_smoothing, is_smoothing && is_mipmap && level_count > 1)) {
 				Ok(texture) => {
 					Some(texture)
 				}
@@ -318,16 +308,13 @@ impl ImageTextureCache {
 				}
 			};
 			image.release_compressed_texture();
-			// 거르기는 아래에서 건다.
-			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, has_mipmap: compressed_texture.get_level_count() > 1, is_smoothing: !is_smoothing, is_mipmap });
+			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, level_count, is_smoothing, is_mipmap });
 		}
 		let entry = self.compressed_entry_table.get_mut(&instance_id)?;
 		if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
 			if let Some(texture) = entry.texture {
-				unsafe {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-					apply_filter(gl, is_smoothing, is_smoothing && is_mipmap && entry.has_mipmap);
-				}
+				let last_level = (entry.level_count - 1) as u8;
+				gl.set_device_texture_sampler(texture, &SamplerDescriptor { level_range: [0, last_level], ..create_image_sampler(is_smoothing, is_smoothing && is_mipmap && last_level > 0) });
 			}
 			entry.is_smoothing = is_smoothing;
 			entry.is_mipmap = is_mipmap;
@@ -353,15 +340,15 @@ impl ImageTextureCache {
 			entry.serial = serial;
 			entry.is_usable = unsafe { gl.is_texture(texture) };
 			entry.is_smoothing = true;
+			if entry.is_usable {
+				gl.note_outside_texture(texture, TextureShape::Flat, Some(create_image_sampler(true, false)));
+			}
 		}
 		if !entry.is_usable {
 			return None;
 		}
 		if entry.is_smoothing != is_smoothing {
-			unsafe {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				apply_filter(gl, is_smoothing, false);
-			}
+			gl.set_device_texture_sampler(texture, &create_image_sampler(is_smoothing, false));
 			entry.is_smoothing = is_smoothing;
 		}
 		Some(texture)
@@ -378,18 +365,14 @@ impl ImageTextureCache {
 		self.compressed_entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if let (false, Some(texture)) = (is_alive, entry.texture) {
-				unsafe {
-					crate::core::glstatecache::delete_texture(gl, texture);
-				}
+				gl.delete_device_texture(texture);
 			}
 			is_alive
 		});
 		self.entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if !is_alive {
-				unsafe {
-					crate::core::glstatecache::delete_texture(gl, entry.texture);
-				}
+				gl.delete_device_texture(entry.texture);
 			}
 			is_alive
 		});
@@ -423,45 +406,15 @@ fn has_complete_pixels(image: &Image) -> bool {
 }
 
 //==============================================================================
-/// 압축 텍스처를 새 GL 텍스처에 올리기. (2D, 가장자리 붙임, 못 올리면 텍스처를 지우고 까닭)
+/// 2D 그림의 샘플러. (가장자리 붙임, 스무딩을 끄면 도트가 또렷한 가까운 텍셀, 밉 단계는 스무딩이면 섞고 아니면 하나만)
 //==============================================================================
-unsafe fn upload_compressed_texture(gl: &GlContext, compressed_texture: &crate::core::compressedtexture::CompressedTexture) -> Result<GlTexture, String> {
-	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		if let Err(error_message) = compressed_texture.upload_to_bound_texture(gl, false) {
-			crate::core::glstatecache::delete_texture(gl, texture);
-			return Err(error_message);
-		}
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		Ok(texture)
-	}
-}
-
-//==============================================================================
-/// 텍스처 필터 적용. (스무딩 끄면 도트가 또렷한 NEAREST)
-//==============================================================================
-unsafe fn apply_filter(gl: &GlContext, is_smoothing: bool, is_mipmap: bool) {
-	let magnify_filter = if is_smoothing {
-		glow::LINEAR
-	}
-	else {
-		glow::NEAREST
+fn create_image_sampler(is_smoothing: bool, is_mipmap: bool) -> SamplerDescriptor {
+	let mipmap = match (is_mipmap, is_smoothing) {
+		(false, _) => MipmapFilter::None,
+		(true, false) => MipmapFilter::Nearest,
+		(true, true) => MipmapFilter::Linear,
 	};
-	let minify_filter = if is_mipmap {
-		if is_smoothing {
-			glow::LINEAR_MIPMAP_LINEAR
-		}
-		else {
-			glow::NEAREST_MIPMAP_NEAREST
-		}
-	}
-	else {
-		magnify_filter
-	};
-	gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
-	gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
+	SamplerDescriptor::new(is_smoothing, mipmap, WrapMode::ClampToEdge)
 }
 
 //==============================================================================

@@ -484,7 +484,7 @@ impl SkinnedModelAsset {
 					crate::core::glstatecache::delete_buffer(gl, index_buffer);
 				}
 				if let Some(morph_texture) = drawable.morph_texture {
-					crate::core::glstatecache::delete_texture(gl, morph_texture);
+					gl.delete_device_texture(morph_texture);
 				}
 			}
 		}

@@ -192,6 +192,7 @@ use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, Stencil
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::environmentlight::{environment_irradiance_glsl, light_probe_irradiance_glsl, lightmap_bilinear_glsl, lightmap_direction_glsl, lightmap_head_glsl, lightmap_plain_glsl, EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, IndirectSource, MaterialBase, MeshMaterial};
@@ -214,7 +215,7 @@ use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_b
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
 use crate::graphics3d::drawrenderstate::AppliedDrawRenderState;
-use crate::graphics3d::renderer3d::{draw_triangle_range, index_slice_to_bytes, is_mirrored_mesh, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
+use crate::graphics3d::renderer3d::{create_on_unit, draw_triangle_range, index_slice_to_bytes, is_mirrored_mesh, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
 pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
 pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
@@ -8264,24 +8265,14 @@ impl ToonRenderer {
 	/// 빈 그림자 텍스처 짓기. (1x1 깊이 1, 비교 샘플링)
 	//==============================================================================
 	fn create_empty_shadow_texture(gl: &crate::GlContext) -> Result<GlTexture, String> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + SHADOW_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			// 웹의 glow 는 UNSIGNED_INT 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
+		create_on_unit(gl, SHADOW_TEXTURE_UNIT, || {
+			// 웹의 glow 는 깊이 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
 			let depth_values = [u32::MAX];
-			let depth_bytes = index_slice_to_bytes(&depth_values);
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, 1, 1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(Some(depth_bytes)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			Ok(texture)
-		}
+			gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Depth24, image_list: &[index_slice_to_bytes(&depth_values)] }),
+				..TextureDescriptor::new_plane("EmptyShadow", TextureFormat::Depth24, [1, 1], SamplerDescriptor { compare: Some(CompareFunction::LessEqual), ..SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge) })
+			})
+		})
 	}
 
 	//==============================================================================
@@ -8313,13 +8304,11 @@ impl ToonRenderer {
 				ToonRenderer::delete_batch_slot(gl, slot);
 			}
 		}
-		unsafe {
-			crate::core::glstatecache::delete_texture(gl, self.empty_shadow_texture);
-			if let Some(shadow_depth_sampler) = self.shadow_depth_sampler.take() {
-				gl.delete_sampler(shadow_depth_sampler);
-			}
-			crate::core::glstatecache::delete_texture(gl, self.white_texture);
+		gl.delete_device_texture(self.empty_shadow_texture);
+		if let Some(shadow_depth_sampler) = self.shadow_depth_sampler.take() {
+			gl.delete_device_sampler(shadow_depth_sampler);
 		}
+		gl.delete_device_texture(self.white_texture);
 		self.renderer.destroy(gl);
 	}
 

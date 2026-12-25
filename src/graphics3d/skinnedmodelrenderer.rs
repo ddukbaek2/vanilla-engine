@@ -44,6 +44,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::shaderprogram::{ProgramUse, ShaderProgram};
 use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
@@ -54,7 +55,7 @@ use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::litshader::{insert_skinned_environment, insert_skinned_lightmap_uv, is_skinned_environment_supported, is_skinned_lightmap_supported, morph_glsl_source, read_lit_shader};
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
 pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
-use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, upload_light_environment};
+use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, create_on_unit, upload_light_environment};
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::legacylitmaterial::{LegacyLitMaterial, LegacyLitView};
 use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
@@ -70,7 +71,7 @@ use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix,
 use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
 use crate::graphics3d::skinshader::{insert_skin_shading_defines, SKIN_SHADING_KEYWORD_DEFINE_TABLE};
-use crate::graphics3d::stencilstate::StencilState;
+use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
 use crate::graphics3d::surfacefield::lift_surface_fields;
 use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
@@ -600,24 +601,15 @@ impl SkinnedModelRenderer {
 	/// - sampler2DShadow 유닛에 비교 모드가 없는 텍스처가 묶이면 WebGL 이 그리기를 거부하고, 깊이 텍스처가 없으면 맥 드라이버가 알린다.
 	//==============================================================================
 	fn create_empty_shadow_texture(gl: &GlContext) -> Result<GlTexture, String> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UNIT_SHADOWMAP);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			// 웹의 glow 는 UNSIGNED_INT 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
+		create_on_unit(gl, TEXTURE_UNIT_SHADOWMAP, || {
+			// 웹의 glow 는 깊이 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
 			let depth_values = [u32::MAX];
-			let depth_bytes = std::slice::from_raw_parts(depth_values.as_ptr() as *const u8, std::mem::size_of_val(&depth_values));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, 1, 1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(Some(depth_bytes)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			Ok(texture)
-		}
+			let depth_bytes = unsafe { std::slice::from_raw_parts(depth_values.as_ptr() as *const u8, std::mem::size_of_val(&depth_values)) };
+			gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Depth24, image_list: &[depth_bytes] }),
+				..TextureDescriptor::new_plane("EmptyShadow", TextureFormat::Depth24, [1, 1], SamplerDescriptor { compare: Some(CompareFunction::LessEqual), ..SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge) })
+			})
+		})
 	}
 
 	//==============================================================================

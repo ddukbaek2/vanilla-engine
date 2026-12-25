@@ -3,7 +3,10 @@
 //! - 기기의 한도, 확장, 판, 형식을 묻는 GL 은 이 파일에만 있다. 엔진은 GlContext::get_limits, GlContext::read_format_support 로 묻는다.
 //!   GL 에만 있는 물음(판 버리기, 저장소 잡기, 엔진 표에 없는 형식의 표본 수)은 이 장치의 함수로 두고 GlContext::read_opengl_device 로 부른다.
 //! - 상태 캐시 아래에 있어 상태 캐시를 모른다. 묻느라 묶은 것은 GL 에서 읽어 둔 앞의 것으로 되돌려, 상태 캐시의 기억이 어긋나지 않게 한다.
-//! - 자원, 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 텍스처를 짓고 쓰고 고치는 함수는 활성 유닛에 그 텍스처를 묶고 묶은 채 둔다. (앞의 것을 GL 에 물으면 GPU 를 기다릴 수 있다)
+//!   GlContext 의 앞단 함수(create_device_texture 같은 것)가 바뀐 묶음을 상태 캐시에 알리므로 엔진은 장치를 바로 부르지 않는다.
+//! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
+//! - 버퍼, 렌더 판, 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -12,7 +15,9 @@ use crate::core::graphic::{is_gl_binding_present, GlUniformLocation};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use glow::HasContext;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// 바뀌지 않는 한도 값 가운데 i32 하나로 읽는 것. (처음 읽을 때 한 번 묻고 기억한다)
@@ -38,6 +43,28 @@ const INTERNAL_FORMAT_TABLE: [(TextureFormat, u32); 13] = [
 /// 컨텍스트를 잃어 물을 수 없는 동안의 한도.
 static UNKNOWN_LIMITS: DeviceLimits = DeviceLimits::new_unknown();
 
+/// 새 텍스처의 TEXTURE_MAX_LEVEL. (GL 의 처음 값)
+const INITIAL_MAXIMUM_LEVEL: i32 = 1000;
+
+/// 새 텍스처와 새 샘플러가 갖는 GL 의 처음 값. (list_sampler_parameters 와 같은 차례)
+const INITIAL_SAMPLER_PARAMETER_LIST: [(u32, i32); 9] = [
+	(glow::TEXTURE_MIN_FILTER, glow::NEAREST_MIPMAP_LINEAR as i32),
+	(glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
+	(glow::TEXTURE_WRAP_S, glow::REPEAT as i32),
+	(glow::TEXTURE_WRAP_T, glow::REPEAT as i32),
+	(glow::TEXTURE_WRAP_R, glow::REPEAT as i32),
+	(glow::TEXTURE_COMPARE_MODE, glow::NONE as i32),
+	(glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32),
+	(glow::TEXTURE_BASE_LEVEL, 0),
+	(glow::TEXTURE_MAX_LEVEL, INITIAL_MAXIMUM_LEVEL),
+];
+
+/// WebGL 의 올리기 설정. (박힌 색 프로필 바꾸기와 그 처음 값, glow 에 없는 상수)
+#[cfg(target_arch = "wasm32")]
+const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
+#[cfg(target_arch = "wasm32")]
+const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
+
 //==============================================================================
 /// GL 내부 형식의 엔진 형식 찾기. (엔진이 쓰지 않는 형식이면 None)
 //==============================================================================
@@ -50,6 +77,197 @@ pub(crate) fn find_texture_format(internal_format: u32) -> Option<TextureFormat>
 //==============================================================================
 fn find_internal_format(format: TextureFormat) -> Option<u32> {
 	INTERNAL_FORMAT_TABLE.iter().find(|(table_format, _)| *table_format == format).map(|(_, internal_format)| *internal_format)
+}
+
+//==============================================================================
+/// 엔진 형식의 GL 내부 형식. (압축 형식까지, 기기에 없는 짝(BC5 의 sRGB 같은 것)이면 0)
+//==============================================================================
+pub(crate) fn read_internal_format(format: TextureFormat) -> u32 {
+	match format {
+		TextureFormat::Compressed(compressed_format, color_space) => {
+			compressed_format.read_internal_format(color_space)
+		}
+		_ => {
+			find_internal_format(format).unwrap_or(0)
+		}
+	}
+}
+
+//==============================================================================
+/// 바이트의 형식을 GL 에 알리는 두 값. (픽셀 꼴, 성분의 타입)
+/// - 압축 형식은 빈 저장소를 잡을 때만 쓴다. (바이트는 압축 부르기로 올린다)
+//==============================================================================
+fn read_pixel_format(format: TextureFormat) -> (u32, u32) {
+	match format {
+		TextureFormat::R8Unorm => (glow::RED, glow::UNSIGNED_BYTE),
+		TextureFormat::R8Uint => (glow::RED_INTEGER, glow::UNSIGNED_BYTE),
+		TextureFormat::Rg16Uint => (glow::RG_INTEGER, glow::UNSIGNED_SHORT),
+		TextureFormat::Rgba16Uint => (glow::RGBA_INTEGER, glow::UNSIGNED_SHORT),
+		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Compressed(_, _) => (glow::RGBA, glow::UNSIGNED_BYTE),
+		TextureFormat::Rgba16Float => (glow::RGBA, glow::HALF_FLOAT),
+		TextureFormat::Rgba32Float => (glow::RGBA, glow::FLOAT),
+		TextureFormat::Rgb8Unorm => (glow::RGB, glow::UNSIGNED_BYTE),
+		TextureFormat::Rgb16Float => (glow::RGB, glow::HALF_FLOAT),
+		TextureFormat::Depth16 => (glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT),
+		TextureFormat::Depth24 => (glow::DEPTH_COMPONENT, glow::UNSIGNED_INT),
+		TextureFormat::Depth24Stencil8 => (glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
+	}
+}
+
+//==============================================================================
+/// 텍스처의 꼴을 묶는 GL 대상.
+//==============================================================================
+pub(crate) fn read_shape_target(shape: TextureShape) -> u32 {
+	match shape {
+		TextureShape::Flat => glow::TEXTURE_2D,
+		TextureShape::Cube => glow::TEXTURE_CUBE_MAP,
+		TextureShape::Array(_) => glow::TEXTURE_2D_ARRAY,
+		TextureShape::Volume(_) => glow::TEXTURE_3D,
+	}
+}
+
+//==============================================================================
+/// 단계 하나의 장. (장마다 부르는 GL 대상, 층이나 깊이가 있는 꼴이면 그 단계의 깊이)
+//==============================================================================
+pub(crate) fn list_level_images(shape: TextureShape, level: u32) -> (std::ops::Range<u32>, Option<u32>) {
+	match shape {
+		TextureShape::Flat => (glow::TEXTURE_2D..glow::TEXTURE_2D + 1, None),
+		TextureShape::Cube => (glow::TEXTURE_CUBE_MAP_POSITIVE_X..glow::TEXTURE_CUBE_MAP_POSITIVE_X + 6, None),
+		TextureShape::Array(layer_count) => (glow::TEXTURE_2D_ARRAY..glow::TEXTURE_2D_ARRAY + 1, Some(layer_count)),
+		TextureShape::Volume(depth) => (glow::TEXTURE_3D..glow::TEXTURE_3D + 1, Some((depth >> level).max(1))),
+	}
+}
+
+//==============================================================================
+/// 지을 때 자리를 잡는 단계 수. (generate_mipmap 이 나머지를 짓는 텍스처는 처음 바이트를 준 단계까지, 적어도 하나)
+//==============================================================================
+pub(crate) fn read_defined_level_count(descriptor: &TextureDescriptor) -> u32 {
+	if !descriptor.usage.is_mipmap_generated || descriptor.is_storage_immutable {
+		return descriptor.level_count.max(1);
+	}
+	let image_count = descriptor.initial_data.map_or(0, |initial_data| initial_data.image_list.len());
+	let level_image_count = if descriptor.shape == TextureShape::Cube { 6 } else { 1 };
+	(image_count / level_image_count).max(1) as u32
+}
+
+//==============================================================================
+/// 단계 하나의 가로와 세로.
+//==============================================================================
+pub(crate) fn read_level_size(size: [u32; 2], level: u32) -> [u32; 2] {
+	size.map(|length| (length >> level).max(1))
+}
+
+//==============================================================================
+/// 줄일 때의 거르기의 GL 값.
+//==============================================================================
+fn read_minify_filter(sampler: &SamplerDescriptor) -> u32 {
+	match (sampler.is_minify_linear, sampler.mipmap) {
+		(false, MipmapFilter::None) => glow::NEAREST,
+		(true, MipmapFilter::None) => glow::LINEAR,
+		(false, MipmapFilter::Nearest) => glow::NEAREST_MIPMAP_NEAREST,
+		(true, MipmapFilter::Nearest) => glow::LINEAR_MIPMAP_NEAREST,
+		(false, MipmapFilter::Linear) => glow::NEAREST_MIPMAP_LINEAR,
+		(true, MipmapFilter::Linear) => glow::LINEAR_MIPMAP_LINEAR,
+	}
+}
+
+//==============================================================================
+/// 감싸기의 GL 값.
+//==============================================================================
+fn read_wrap_mode(wrap: WrapMode) -> u32 {
+	match wrap {
+		WrapMode::ClampToEdge => glow::CLAMP_TO_EDGE,
+		WrapMode::Repeat => glow::REPEAT,
+		WrapMode::MirroredRepeat => glow::MIRRORED_REPEAT,
+	}
+}
+
+//==============================================================================
+/// 샘플러의 값을 GL 이름과 값으로 풀기. (이방성은 실수라 따로 건다)
+///
+/// # 인자
+/// - `sampler`: 샘플러의 값.
+/// - `last_level`: 읽을 단계의 끝이 '마지막 단계까지' 일 때의 TEXTURE_MAX_LEVEL.
+///
+/// # 돌려줌
+/// (GL 이름, 값) 아홉. (INITIAL_SAMPLER_PARAMETER_LIST 와 같은 차례)
+//==============================================================================
+fn list_sampler_parameters(sampler: &SamplerDescriptor, last_level: i32) -> [(u32, i32); 9] {
+	let [base_level, maximum_level] = sampler.level_range;
+	[
+		(glow::TEXTURE_MIN_FILTER, read_minify_filter(sampler) as i32),
+		(glow::TEXTURE_MAG_FILTER, if sampler.is_magnify_linear { glow::LINEAR } else { glow::NEAREST } as i32),
+		(glow::TEXTURE_WRAP_S, read_wrap_mode(sampler.wrap[0]) as i32),
+		(glow::TEXTURE_WRAP_T, read_wrap_mode(sampler.wrap[1]) as i32),
+		(glow::TEXTURE_WRAP_R, read_wrap_mode(sampler.wrap[2]) as i32),
+		(glow::TEXTURE_COMPARE_MODE, if sampler.compare.is_some() { glow::COMPARE_REF_TO_TEXTURE } else { glow::NONE } as i32),
+		(glow::TEXTURE_COMPARE_FUNC, sampler.compare.map_or(glow::LEQUAL, |compare| compare.to_gl()) as i32),
+		(glow::TEXTURE_BASE_LEVEL, base_level as i32),
+		(glow::TEXTURE_MAX_LEVEL, if maximum_level == u8::MAX { last_level } else { maximum_level as i32 }),
+	]
+}
+
+//==============================================================================
+/// 행 사이의 빈틈을 뺀 바이트. (빈틈이 없으면 받은 그대로)
+//==============================================================================
+fn pack_rows(bytes: &[u8], row_byte_count: usize, packed_row_byte_count: usize, row_count: usize) -> Cow<'_, [u8]> {
+	if row_byte_count == packed_row_byte_count {
+		return Cow::Borrowed(bytes);
+	}
+	Cow::Owned(bytes.chunks(row_byte_count.max(1)).take(row_count).flat_map(|row| &row[..packed_row_byte_count]).copied().collect())
+}
+
+//==============================================================================
+/// 지을 텍스처를 GL 로 지을 수 있는지 살피기. (바이트가 모자라면 GL 이 메모리 밖을 읽는다)
+//==============================================================================
+fn check_texture_descriptor(descriptor: &TextureDescriptor) -> Result<(), String> {
+	if descriptor.sample_count > 1 {
+		return Err(format!("GraphicsDevice::create_texture: '{}' 은 표본이 {} 개인 판이라 'opengl' 장치가 텍스처로 짓지 않습니다. 지금은 GlContext 의 렌더버퍼 함수로 짓습니다.", descriptor.label, descriptor.sample_count));
+	}
+	if read_internal_format(descriptor.format) == 0 {
+		return Err(format!("GraphicsDevice::create_texture: '{}' 의 형식 {:?} 은 'opengl' 장치에 없습니다.", descriptor.label, descriptor.format));
+	}
+	let Some(initial_data) = descriptor.initial_data else {
+		return Ok(());
+	};
+	let level_image_count = list_level_images(descriptor.shape, 0).0.len();
+	for (image_index, image_bytes) in initial_data.image_list.iter().enumerate() {
+		let level = (image_index / level_image_count) as u32;
+		let [width, height] = read_level_size(descriptor.size, level);
+		let depth = list_level_images(descriptor.shape, level).1.unwrap_or(1);
+		let byte_count = initial_data.format.compute_row_byte_count(width) * initial_data.format.compute_row_count(height) * depth as usize;
+		if image_bytes.len() < byte_count {
+			return Err(format!("GraphicsDevice::create_texture: '{}' 의 {} 단계 바이트가 모자랍니다. ({} x {} x {} 에 {} 바이트, 받은 것 {} 바이트)", descriptor.label, level, width, height, depth, byte_count, image_bytes.len()));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 텍스처 하나의 기억. (GL 의 텍스처는 처음 묶은 대상에만 묶이는데 그 대상을 되묻는 길이 GL 3.3 과 WebGL2 에 없다)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct GlTextureRecord {
+	/// 묶는 대상. (TEXTURE_2D 같은 것)
+	target: u32,
+	/// 마지막에 건 샘플러. (모르면 None, 다음에 걸 때 모두 건다)
+	sampler: Option<SamplerDescriptor>,
+	/// 읽을 단계의 끝이 '마지막 단계까지' 일 때의 TEXTURE_MAX_LEVEL.
+	last_level: i32,
+}
+
+impl GlTextureRecord {
+	/// 장치가 모르는 텍스처. (게임이 GL 로 지은 것과 아직 GL 함수로 짓는 렌더 판, 2D 한 장으로 본다)
+	const UNKNOWN: GlTextureRecord = GlTextureRecord { target: glow::TEXTURE_2D, sampler: None, last_level: INITIAL_MAXIMUM_LEVEL };
+}
+
+//==============================================================================
+/// 살아 있는 텍스처의 기억.
+//==============================================================================
+struct GlTextureTable {
+	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 텍스처가 모두 사라져 비운다)
+	loss_count: u32,
+	record_table: HashMap<TextureHandle, GlTextureRecord>,
 }
 
 //==============================================================================
@@ -69,6 +287,8 @@ pub(crate) struct GlDevice {
 	limits: OnceLock<DeviceLimits>,
 	format_support_cache: Mutex<FormatSupportCache>,
 	constant_parameter_list: [OnceLock<i32>; CONSTANT_PARAMETER_LIST.len()], // CONSTANT_PARAMETER_LIST 와 같은 차례.
+	texture_table: Mutex<GlTextureTable>,
+	changed_unpack_alignment: AtomicI32, // 올리느라 바꾼 UNPACK_ALIGNMENT. (0 이면 바꾸지 않았다)
 }
 
 impl GlDevice {
@@ -81,6 +301,8 @@ impl GlDevice {
 			limits: OnceLock::new(),
 			format_support_cache: Mutex::new(FormatSupportCache { loss_count: 0, support_table: HashMap::new() }),
 			constant_parameter_list: std::array::from_fn(|_| OnceLock::new()),
+			texture_table: Mutex::new(GlTextureTable { loss_count: 0, record_table: HashMap::new() }),
+			changed_unpack_alignment: AtomicI32::new(0),
 		}
 	}
 
@@ -445,6 +667,343 @@ impl GlDevice {
 		}
 		format_support_cache
 	}
+
+	//==============================================================================
+	/// 텍스처의 기억 빌리기. (앞서 컨텍스트를 잃었으면 비운다)
+	//==============================================================================
+	fn borrow_texture_table(&self) -> MutexGuard<'_, GlTextureTable> {
+		let mut texture_table = self.texture_table.lock().unwrap_or_else(PoisonError::into_inner);
+		let loss_count = read_context_loss().1;
+		if texture_table.loss_count != loss_count {
+			texture_table.loss_count = loss_count;
+			texture_table.record_table.clear();
+		}
+		texture_table
+	}
+
+	//==============================================================================
+	/// 텍스처 하나의 기억 읽기. (장치가 모르는 텍스처면 2D 한 장)
+	//==============================================================================
+	fn read_texture_record(&self, texture: TextureHandle) -> GlTextureRecord {
+		self.borrow_texture_table().record_table.get(&texture).copied().unwrap_or(GlTextureRecord::UNKNOWN)
+	}
+
+	//==============================================================================
+	/// 텍스처를 묶는 GL 대상. (앞단이 상태 캐시에 묶음을 알릴 때)
+	//==============================================================================
+	pub(crate) fn read_texture_target(&self, texture: TextureHandle) -> u32 {
+		self.read_texture_record(texture).target
+	}
+
+	//==============================================================================
+	/// 장치 밖에서 GL 로 지은 텍스처의 꼴과 지금 샘플러 알리기. (렌더 판의 텍스처처럼 아직 GL 함수로 짓는 것을 장치의 함수로 고칠 때, 이미 아는 텍스처면 그대로 둔다)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `shape`: 꼴.
+	/// - `sampler`: 지금 걸린 샘플러. (모르면 None, 다음에 걸 때 모두 건다)
+	//==============================================================================
+	pub(crate) fn note_outside_texture(&self, texture: TextureHandle, shape: TextureShape, sampler: Option<SamplerDescriptor>) {
+		self.borrow_texture_table().record_table.entry(texture).or_insert(GlTextureRecord { target: read_shape_target(shape), sampler, ..GlTextureRecord::UNKNOWN });
+	}
+
+	//==============================================================================
+	/// 앞서 올리느라 바꾼 UNPACK_ALIGNMENT 꺼내기. (앞단이 상태 캐시에 알린다, 바꾸지 않았으면 None)
+	//==============================================================================
+	pub(crate) fn take_changed_unpack_alignment(&self) -> Option<i32> {
+		match self.changed_unpack_alignment.swap(0, Ordering::Relaxed) {
+			0 => None,
+			alignment => Some(alignment),
+		}
+	}
+
+	//==============================================================================
+	/// 빈틈없는 행을 그대로 읽게 행 맞춤 바꾸기.
+	/// - 엔진은 UNPACK_ALIGNMENT 를 1 이나 4 로만 둔다. 행의 바이트가 4 의 배수면 어느 쪽이든 같아 부르는 쪽이 정한 값을 그대로 쓴다.
+	//==============================================================================
+	unsafe fn prepare_unpack_alignment(&self, format: TextureFormat, width: u32, row_count: usize) {
+		if matches!(format, TextureFormat::Compressed(_, _)) || row_count <= 1 || format.compute_row_byte_count(width).is_multiple_of(4) {
+			return;
+		}
+		unsafe {
+			self.context.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+		}
+		self.changed_unpack_alignment.store(1, Ordering::Relaxed);
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처의 한 장에 크기와 형식을 정하고 바이트 올리기. (glTexImage, bytes 가 None 이면 자리만 잡는다)
+	///
+	/// # 인자
+	/// - `image_target`: 장의 대상. (큐브는 면)
+	/// - `level`: 밉 단계.
+	/// - `format`: 텍스처의 형식.
+	/// - `size`: 그 단계의 가로와 세로.
+	/// - `depth`: 층 수나 깊이. (2D 와 큐브의 면은 None)
+	/// - `data`: 바이트의 형식과 바이트.
+	//==============================================================================
+	unsafe fn define_image(&self, image_target: u32, level: u32, format: TextureFormat, size: [u32; 2], depth: Option<u32>, data: Option<(TextureFormat, &[u8])>) {
+		let context = &self.context;
+		let internal_format = read_internal_format(format) as i32;
+		let level = level as i32;
+		let [width, height] = size.map(|length| length as i32);
+		unsafe {
+			if let (TextureFormat::Compressed(_, _), Some((_, bytes))) = (format, data) {
+				match depth {
+					Some(depth) => {
+						context.compressed_tex_image_3d(image_target, level, internal_format, width, height, depth as i32, 0, bytes.len() as i32, bytes);
+					}
+					None => {
+						context.compressed_tex_image_2d(image_target, level, internal_format, width, height, 0, bytes.len() as i32, bytes);
+					}
+				}
+				return;
+			}
+			let data_format = data.map_or(format, |(data_format, _)| data_format);
+			let (pixel_format, pixel_type) = read_pixel_format(data_format);
+			if data.is_some() {
+				self.prepare_unpack_alignment(data_format, size[0], size[1] as usize * depth.unwrap_or(1) as usize);
+			}
+			let pixels = glow::PixelUnpackData::Slice(data.map(|(_, bytes)| bytes));
+			match depth {
+				Some(depth) => {
+					context.tex_image_3d(image_target, level, internal_format, width, height, depth as i32, 0, pixel_format, pixel_type, pixels);
+				}
+				None => {
+					context.tex_image_2d(image_target, level, internal_format, width, height, 0, pixel_format, pixel_type, pixels);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처의 한 장의 네모에 빈틈없는 바이트 쓰기. (glTexSubImage)
+	///
+	/// # 인자
+	/// - `image_target`: 장의 대상. (큐브는 면)
+	/// - `region`: 네모. (단계, 층, 자리, 크기)
+	/// - `depth`: 이어서 쓸 층 수. (2D 와 큐브의 면은 None)
+	/// - `format`: 바이트의 형식.
+	/// - `bytes`: 바이트.
+	//==============================================================================
+	unsafe fn write_image(&self, image_target: u32, region: &TextureRegion, depth: Option<u32>, format: TextureFormat, bytes: &[u8]) {
+		let context = &self.context;
+		let level = region.level as i32;
+		let [left, bottom] = region.origin.map(|length| length as i32);
+		let [width, height] = region.size.map(|length| length as i32);
+		unsafe {
+			if matches!(format, TextureFormat::Compressed(_, _)) {
+				let pixels = glow::CompressedPixelUnpackData::Slice(bytes);
+				match depth {
+					Some(depth) => {
+						context.compressed_tex_sub_image_3d(image_target, level, left, bottom, region.layer as i32, width, height, depth as i32, read_internal_format(format), pixels);
+					}
+					None => {
+						context.compressed_tex_sub_image_2d(image_target, level, left, bottom, width, height, read_internal_format(format), pixels);
+					}
+				}
+				return;
+			}
+			let (pixel_format, pixel_type) = read_pixel_format(format);
+			self.prepare_unpack_alignment(format, region.size[0], region.size[1] as usize * depth.unwrap_or(1) as usize);
+			let pixels = glow::PixelUnpackData::Slice(Some(bytes));
+			match depth {
+				Some(depth) => {
+					context.tex_sub_image_3d(image_target, level, left, bottom, region.layer as i32, width, height, depth as i32, pixel_format, pixel_type, pixels);
+				}
+				None => {
+					context.tex_sub_image_2d(image_target, level, left, bottom, width, height, pixel_format, pixel_type, pixels);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처의 저장소를 잡고 처음 바이트 올리기.
+	/// - 굳히는 저장소는 glTexStorage 로 한 번에 잡는다. (압축 형식의 빈 단계를 잡는 GL ES 와 WebGL2 의 하나뿐인 길)
+	///   없는 GL 3.3 은 단계마다 빈 glTexImage 로 잡는다. (압축 내부 형식도 받는다)
+	//==============================================================================
+	unsafe fn define_storage(&self, descriptor: &TextureDescriptor) {
+		let is_storage_allocated = descriptor.is_storage_immutable && self.is_texture_storage_supported();
+		if is_storage_allocated {
+			let target = read_shape_target(descriptor.shape);
+			let internal_format = read_internal_format(descriptor.format);
+			let level_count = descriptor.level_count.max(1) as i32;
+			let [width, height] = descriptor.size.map(|length| length as i32);
+			unsafe {
+				match list_level_images(descriptor.shape, 0).1 {
+					Some(depth) => {
+						self.context.tex_storage_3d(target, level_count, internal_format, width, height, depth as i32);
+					}
+					None => {
+						self.context.tex_storage_2d(target, level_count, internal_format, width, height);
+					}
+				}
+			}
+		}
+		let mut image_index = 0;
+		for level in 0..read_defined_level_count(descriptor) {
+			let (image_target_range, depth) = list_level_images(descriptor.shape, level);
+			let size = read_level_size(descriptor.size, level);
+			for image_target in image_target_range {
+				let data = descriptor.initial_data.and_then(|initial_data| initial_data.image_list.get(image_index).map(|image_bytes| (initial_data.format, *image_bytes)));
+				image_index += 1;
+				unsafe {
+					if !is_storage_allocated {
+						self.define_image(image_target, level, descriptor.format, size, depth, data);
+					}
+					else if let Some((data_format, image_bytes)) = data {
+						self.write_image(image_target, &TextureRegion { level, layer: 0, origin: [0, 0], size }, depth, data_format, image_bytes);
+					}
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처의 이름을 받아 묶고, 저장소를 잡고, 샘플러를 걸고 기억하기. (묶은 채 둔다)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처.
+	/// - `define_storage`: 묶인 텍스처의 저장소를 잡고 처음 바이트를 올리는 것.
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. GL 이 이름을 주지 않으면 까닭.
+	//==============================================================================
+	fn create_texture_with(&self, descriptor: &TextureDescriptor, define_storage: impl FnOnce()) -> Result<TextureHandle, String> {
+		let context = &self.context;
+		let target = read_shape_target(descriptor.shape);
+		// 단계마다 따로 잡은 저장소는 GL 이 마지막 단계를 몰라, 읽을 끝을 알려야 온전한 텍스처가 된다.
+		let is_storage_emulated = descriptor.is_storage_immutable && !self.is_texture_storage_supported();
+		let last_level = if is_storage_emulated { descriptor.level_count.max(1) as i32 - 1 } else { INITIAL_MAXIMUM_LEVEL };
+		let texture = unsafe { context.create_texture() }?;
+		unsafe {
+			context.bind_texture(target, Some(texture));
+		}
+		define_storage();
+		self.apply_texture_parameters(target, &list_sampler_parameters(&descriptor.sampler, last_level), Some(&INITIAL_SAMPLER_PARAMETER_LIST));
+		if descriptor.sampler.maximum_anisotropy > 1.0 {
+			self.apply_anisotropy(target, descriptor.sampler.maximum_anisotropy);
+		}
+		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { target, sampler: Some(descriptor.sampler), last_level });
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처에 샘플러 값 걸기. (앞의 값과 다른 것만, 앞의 값을 모르면 모두)
+	///
+	/// # 인자
+	/// - `target`: 묶인 대상. (깊이 방향 감싸기는 큐브와 3D 만 건다)
+	/// - `parameter_list`: 걸 값. (list_sampler_parameters)
+	/// - `previous_parameter_list`: 지금 걸린 값. (모르면 None)
+	//==============================================================================
+	fn apply_texture_parameters(&self, target: u32, parameter_list: &[(u32, i32); 9], previous_parameter_list: Option<&[(u32, i32); 9]>) {
+		let has_depth_wrap = matches!(target, glow::TEXTURE_CUBE_MAP | glow::TEXTURE_3D);
+		for (parameter_index, (parameter, value)) in parameter_list.iter().enumerate() {
+			let is_changed = previous_parameter_list.is_none_or(|previous_parameter_list| previous_parameter_list[parameter_index].1 != *value);
+			if is_changed && (has_depth_wrap || *parameter != glow::TEXTURE_WRAP_R) {
+				unsafe {
+					self.context.tex_parameter_i32(target, *parameter, *value);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처에 이방성 걸기. (1 과 기기 한도 사이로 자르고, 이방성이 없는 기기면 하지 않는다)
+	//==============================================================================
+	fn apply_anisotropy(&self, target: u32, anisotropy: f32) {
+		if let Some(maximum_anisotropy) = self.get_limits().maximum_anisotropy {
+			unsafe {
+				self.context.tex_parameter_f32(target, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy.min(maximum_anisotropy).max(1.0));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지금 묶인 TEXTURE_2D 에 저장소와 바이트를 새로 정하기. (게임이 GL 로 짓고 묶은 텍스처, GL 에만 있는 길)
+	/// - 샘플러는 읽을 단계의 끝(TEXTURE_MAX_LEVEL)만 건다. 거르기와 감싸기는 게임이 건다.
+	///
+	/// # 인자
+	/// - `descriptor`: 저장소와 바이트. (꼴은 2D 한 장)
+	///
+	/// # 돌려줌
+	/// 바이트가 모자라거나 없는 형식이면 까닭.
+	//==============================================================================
+	pub(crate) fn define_bound_texture(&self, descriptor: &TextureDescriptor) -> Result<(), String> {
+		check_texture_descriptor(descriptor)?;
+		unsafe {
+			if descriptor.sampler.level_range[1] != u8::MAX {
+				self.context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, descriptor.sampler.level_range[1] as i32);
+			}
+			self.define_storage(descriptor);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 브라우저가 푼 ImageBitmap 으로 2D 텍스처 짓기. (바이트로 풀지 않는다, 웹의 GL 에만 있는 길)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처. (크기는 그림의 크기, 처음 바이트는 보지 않는다)
+	/// - `image_bitmap`: 그림.
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. GL 이 이름을 주지 않으면 까닭.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	pub(crate) fn create_texture_from_image_bitmap(&self, descriptor: &TextureDescriptor, image_bitmap: &web_sys::ImageBitmap) -> Result<TextureHandle, String> {
+		let (pixel_format, pixel_type) = read_pixel_format(descriptor.format);
+		self.create_texture_with(descriptor, || unsafe {
+			self.context.tex_image_2d_with_image_bitmap(glow::TEXTURE_2D, 0, read_internal_format(descriptor.format) as i32, pixel_format, pixel_type, image_bitmap);
+		})
+	}
+
+	//==============================================================================
+	/// 그림 요소로 2D 텍스처 짓기. (바이트로 풀지 않는다, 웹의 GL 에만 있는 길)
+	/// - 박힌 색 프로필은 바꾸지 않는다. (ImageBitmap 의 colorSpaceConversion none 과 같게, 알파 곱하기와 뒤집기는 엔진이 켜지 않는 처음 값이 거짓이다)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처. (크기는 그림의 크기, 처음 바이트는 보지 않는다)
+	/// - `image_element`: 다 받은 그림 요소.
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. GL 이 이름을 주지 않으면 까닭.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	pub(crate) fn create_texture_from_image_element(&self, descriptor: &TextureDescriptor, image_element: &web_sys::HtmlImageElement) -> Result<TextureHandle, String> {
+		let (pixel_format, pixel_type) = read_pixel_format(descriptor.format);
+		self.create_texture_with(descriptor, || unsafe {
+			self.context.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, 0);
+			self.context.tex_image_2d_with_html_image(glow::TEXTURE_2D, 0, read_internal_format(descriptor.format) as i32, pixel_format, pixel_type, image_element);
+			self.context.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, BROWSER_DEFAULT_WEBGL);
+		})
+	}
+
+	//==============================================================================
+	/// ImageBitmap 의 줄 띠를 2D 텍스처의 같은 줄에 쓰기. (바이트로 풀지 않는다, 웹의 GL 에만 있는 길)
+	/// - 그림 안의 띠는 UNPACK_SKIP_ROWS 로 고르고 되돌린다. (WebGL2)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `region`: 띠. (왼쪽은 0, 아래는 그림의 첫 줄부터 센 줄)
+	/// - `format`: 텍스처의 형식.
+	/// - `image_bitmap`: 그림.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	pub(crate) fn write_texture_from_image_bitmap(&self, texture: TextureHandle, region: &TextureRegion, format: TextureFormat, image_bitmap: &web_sys::ImageBitmap) {
+		let context = &self.context;
+		let (pixel_format, pixel_type) = read_pixel_format(format);
+		let [left, bottom] = region.origin.map(|length| length as i32);
+		let [width, height] = region.size.map(|length| length as i32);
+		unsafe {
+			context.bind_texture(glow::TEXTURE_2D, Some(texture));
+			let skip_row_count = context.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
+			context.pixel_store_i32(glow::UNPACK_SKIP_ROWS, bottom);
+			context.tex_sub_image_2d_with_image_bitmap_and_width_and_height(glow::TEXTURE_2D, region.level as i32, left, bottom, width, height, pixel_format, pixel_type, image_bitmap);
+			context.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
+		}
+	}
 }
 
 //==============================================================================
@@ -492,32 +1051,105 @@ impl GraphicsDevice for GlDevice {
 		format_support
 	}
 
-	fn create_texture(&self, _descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
-		Err(describe_missing_function("create_texture"))
+	//==============================================================================
+	/// 텍스처 짓기. (활성 유닛에 묶은 채 둔다)
+	//==============================================================================
+	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
+		check_texture_descriptor(descriptor)?;
+		self.create_texture_with(descriptor, || unsafe { self.define_storage(descriptor) })
 	}
 
-	fn write_texture(&self, _texture: TextureHandle, _region: &TextureRegion, _bytes: &[u8], _row_byte_count: usize) {
-		panic!("{}", describe_missing_function("write_texture"));
+	//==============================================================================
+	/// 텍스처의 한 네모에 바이트 쓰기. (활성 유닛에 묶은 채 둔다, 바이트가 모자라면 GL 이 메모리 밖을 읽으므로 멈춘다)
+	//==============================================================================
+	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize) {
+		let packed_row_byte_count = format.compute_row_byte_count(region.size[0]);
+		let row_count = format.compute_row_count(region.size[1]);
+		if row_count == 0 || packed_row_byte_count == 0 {
+			return;
+		}
+		assert!(row_byte_count >= packed_row_byte_count && bytes.len() >= row_byte_count * (row_count - 1) + packed_row_byte_count, "GraphicsDevice::write_texture: 바이트가 모자랍니다. ({:?} 에 {:?}, 받은 것 {} 바이트, 행 {} 바이트)", region, format, bytes.len(), row_byte_count);
+		let target = self.read_texture_target(texture);
+		let (image_target, depth) = match target {
+			glow::TEXTURE_CUBE_MAP => (glow::TEXTURE_CUBE_MAP_POSITIVE_X + region.layer, None),
+			glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D => (target, Some(1)),
+			_ => (target, None),
+		};
+		unsafe {
+			self.context.bind_texture(target, Some(texture));
+			self.write_image(image_target, region, depth, format, &pack_rows(bytes, row_byte_count, packed_row_byte_count, row_count));
+		}
 	}
 
-	fn set_texture_sampler(&self, _texture: TextureHandle, _sampler: &SamplerDescriptor) {
-		panic!("{}", describe_missing_function("set_texture_sampler"));
+	//==============================================================================
+	/// 텍스처에 붙은 샘플러 바꾸기. (활성 유닛에 묶은 채 둔다)
+	/// - 앞서 장치로 건 값과 다른 것만 건다. 게임이 그 사이 GL 로 바꾼 나머지 값은 그대로 남는다.
+	//==============================================================================
+	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor) {
+		let record = self.read_texture_record(texture);
+		let previous_parameter_list = record.sampler.map(|previous_sampler| list_sampler_parameters(&previous_sampler, record.last_level));
+		unsafe {
+			self.context.bind_texture(record.target, Some(texture));
+		}
+		self.apply_texture_parameters(record.target, &list_sampler_parameters(sampler, record.last_level), previous_parameter_list.as_ref());
+		if record.sampler.is_none_or(|previous_sampler| previous_sampler.maximum_anisotropy != sampler.maximum_anisotropy) {
+			self.apply_anisotropy(record.target, sampler.maximum_anisotropy);
+		}
+		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { sampler: Some(*sampler), ..record });
 	}
 
-	fn generate_mipmap(&self, _texture: TextureHandle) {
-		panic!("{}", describe_missing_function("generate_mipmap"));
+	//==============================================================================
+	/// 0 단계로 나머지 밉 단계 짓기. (활성 유닛에 묶은 채 둔다, 읽을 첫 단계를 올린 텍스처는 그 단계부터 짓는다)
+	//==============================================================================
+	fn generate_mipmap(&self, texture: TextureHandle) {
+		let target = self.read_texture_target(texture);
+		unsafe {
+			self.context.bind_texture(target, Some(texture));
+			self.context.generate_mipmap(target);
+		}
 	}
 
-	fn delete_texture(&self, _texture: TextureHandle) {
-		panic!("{}", describe_missing_function("delete_texture"));
+	//==============================================================================
+	/// 텍스처 지우기. (묶인 유닛에서는 GL 이 풀어 준다)
+	//==============================================================================
+	fn delete_texture(&self, texture: TextureHandle) {
+		self.borrow_texture_table().record_table.remove(&texture);
+		unsafe {
+			self.context.delete_texture(texture);
+		}
 	}
 
-	fn create_sampler(&self, _sampler: &SamplerDescriptor) -> Result<SamplerHandle, String> {
-		Err(describe_missing_function("create_sampler"))
+	//==============================================================================
+	/// 유닛에 따로 묶을 샘플러 짓기. (읽을 밉 단계는 텍스처의 것이라 걸지 않는다)
+	//==============================================================================
+	fn create_sampler(&self, sampler: &SamplerDescriptor) -> Result<SamplerHandle, String> {
+		let context = &self.context;
+		let sampler_handle = unsafe { context.create_sampler() }?;
+		for (sampler_parameter, initial_parameter) in list_sampler_parameters(sampler, INITIAL_MAXIMUM_LEVEL).into_iter().zip(INITIAL_SAMPLER_PARAMETER_LIST) {
+			let (parameter, value) = sampler_parameter;
+			if sampler_parameter != initial_parameter && !matches!(parameter, glow::TEXTURE_BASE_LEVEL | glow::TEXTURE_MAX_LEVEL) {
+				unsafe {
+					context.sampler_parameter_i32(sampler_handle, parameter, value);
+				}
+			}
+		}
+		if sampler.maximum_anisotropy > 1.0 {
+			if let Some(maximum_anisotropy) = self.get_limits().maximum_anisotropy {
+				unsafe {
+					context.sampler_parameter_f32(sampler_handle, glow::TEXTURE_MAX_ANISOTROPY_EXT, sampler.maximum_anisotropy.min(maximum_anisotropy));
+				}
+			}
+		}
+		Ok(sampler_handle)
 	}
 
-	fn delete_sampler(&self, _sampler: SamplerHandle) {
-		panic!("{}", describe_missing_function("delete_sampler"));
+	//==============================================================================
+	/// 샘플러 지우기. (묶인 유닛에서는 GL 이 풀어 준다)
+	//==============================================================================
+	fn delete_sampler(&self, sampler: SamplerHandle) {
+		unsafe {
+			self.context.delete_sampler(sampler);
+		}
 	}
 
 	fn create_buffer(&self, _descriptor: &BufferDescriptor) -> Result<BufferHandle, String> {
@@ -824,8 +1456,11 @@ mod tests {
 		assert_eq!(gl.get_limits().maximum_sample_count, 4);
 		assert_eq!(gl.read_format_support(TextureFormat::Rgba8Unorm).sample_counts, [2, 4]);
 		assert_eq!(gl.read_opengl_device("시험").borrow_format_support_cache(read_context_loss().1).support_table.len(), 1);
-		// 다시 잃으면 형식의 기억을 비운다. 한도는 처음 값 그대로다.
+		let texture = gl.create_device_texture(&TextureDescriptor::new_plane("시험", TextureFormat::Rgba8Unorm, [2, 2], SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
+		assert!(gl.read_opengl_device("시험").borrow_texture_table().record_table.contains_key(&texture));
+		// 다시 잃으면 형식과 텍스처의 기억을 비운다. 한도는 처음 값 그대로다.
 		GlContext::set_context_lost(true);
+		assert!(gl.read_opengl_device("시험").borrow_texture_table().record_table.is_empty());
 		assert!(gl.read_opengl_device("시험").borrow_format_support_cache(read_context_loss().1).support_table.is_empty());
 		assert_eq!(gl.get_limits().maximum_sample_count, 4);
 		GlContext::set_context_lost(false);

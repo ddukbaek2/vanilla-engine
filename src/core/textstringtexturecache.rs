@@ -48,6 +48,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::base::color::Color;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, WrapMode};
 use crate::core::distancefield::{align_distance_field_size, create_distance_field, select_distance_field_font_size, DISTANCE_FIELD_SAMPLE_SCALE, DISTANCE_FIELD_SPREAD};
 use crate::core::textshaping::{self, FontFaceDescriptors, LoadedFont, RegisteredFontFace, ResolvedFontFace, ShapedText, ShapingDirection};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
@@ -2030,9 +2031,7 @@ impl TextStringTextureCache {
 	//==============================================================================
 	pub(crate) fn delete_pending_textures(&mut self, gl: &GlContext) {
 		for texture in self.pending_deleted_texture_list.drain(..) {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 		}
 	}
 
@@ -3248,11 +3247,11 @@ impl TextStringTextureCache {
 					span_pixels[destination_start..destination_start + row_bytes].copy_from_slice(&placed_glyph.pixels[source_start..source_start + row_bytes]);
 				}
 			}
+			let region = TextureRegion { level: 0, layer: 0, origin: [*atlas_x as u32, *atlas_y as u32], size: [*span_width as u32, *span_height as u32] };
 			unsafe {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 				crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-				gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, *atlas_x, *atlas_y, *span_width, *span_height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&span_pixels)));
 			}
+			gl.write_device_texture(texture, &region, TextureFormat::Rgba8Unorm, &span_pixels, region.size[0] as usize * 4);
 			self.baked_glyph_count += glyph_order_list.len() as u64;
 			self.upload_count += 1;
 		}
@@ -3310,24 +3309,14 @@ impl TextStringTextureCache {
 	/// 아틀라스 장 만들기. (원본 createAtlasPage, 빈 텍셀로 채운 텍스처, 만든 장의 차례)
 	//==============================================================================
 	fn create_atlas_page(&mut self, gl: &GlContext, width: i32, height: i32, is_nearest: bool, is_distance_field: bool, is_dedicated: bool) -> Option<usize> {
-		let texture_filter = if is_nearest {
-			glow::NEAREST
-		}
-		else {
-			glow::LINEAR
-		};
 		let empty_pixels = vec![0u8; (width * height * 4) as usize];
-		let texture = unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+		unsafe {
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&empty_pixels)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, texture_filter as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, texture_filter as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			texture
-		};
+		}
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&empty_pixels] }),
+			..TextureDescriptor::new_plane("GlyphAtlas", TextureFormat::Rgba8Unorm, [width as u32, height as u32], SamplerDescriptor::new(!is_nearest, MipmapFilter::None, WrapMode::ClampToEdge))
+		}).ok()?;
 		let id = self.next_atlas_page_id;
 		self.next_atlas_page_id += 1;
 		self.atlas_page_list.push(AtlasPage {

@@ -21,7 +21,7 @@
 //!   알파를 낮추는 모드 뒤에 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 달랐다. 렌더 타겟에는 알파도 쓴다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use crate::core::graphicsdevice::TextureFormat;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::base::color::Color;
 use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
@@ -2530,12 +2530,10 @@ impl Graphic {
 			crate::core::glstatecache::bind_vertex_array(gl, None);
 
 			// 단색 도형용 1x1 흰색 텍스처.
-			let white_texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(white_texture));
-			let white_pixel: [u8; 4] = [255, 255, 255, 255];
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&white_pixel)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+			let white_texture = gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[255, 255, 255, 255]] }),
+				..TextureDescriptor::new_plane("GraphicWhite", TextureFormat::Rgba8Unorm, [1, 1], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::Repeat))
+			})?;
 
 			// 고정 렌더 상태.
 			crate::core::glstatecache::enable(gl, glow::BLEND);
@@ -5919,26 +5917,10 @@ impl Graphic {
 				pixels[pixel_index + 3] = alpha;
 			}
 		}
-		let soft_disc_texture = unsafe {
-			let texture = crate::core::glstatecache::create_texture(&self.gl).expect("soft disc texture");
-			crate::core::glstatecache::bind_texture(&self.gl, glow::TEXTURE_2D, Some(texture));
-			self.gl.tex_image_2d(
-				glow::TEXTURE_2D,
-				0,
-				glow::RGBA8 as i32,
-				SOFT_DISC_TEXTURE_SIZE as i32,
-				SOFT_DISC_TEXTURE_SIZE as i32,
-				0,
-				glow::RGBA,
-				glow::UNSIGNED_BYTE,
-				glow::PixelUnpackData::Slice(Some(&pixels)),
-			);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			texture
-		};
+		let soft_disc_texture = self.gl.create_device_texture(&TextureDescriptor {
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&pixels] }),
+			..TextureDescriptor::new_plane("GraphicSoftDisc", TextureFormat::Rgba8Unorm, [SOFT_DISC_TEXTURE_SIZE as u32; 2], SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge))
+		}).expect("soft disc texture");
 		self.soft_disc_texture = Some(soft_disc_texture);
 		soft_disc_texture
 	}

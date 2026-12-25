@@ -16,8 +16,9 @@ use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::{mark_two_channel_texture, CompressedTexture, TextureUploadFormat};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, WrapMode};
 use crate::graphics3d::renderer3d::ToonTextureOptions;
-use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_requested_texture_anisotropy, read_texture_level_count, read_texture_quality};
+use crate::graphics3d::texturequality::{create_quality_sampler, read_requested_texture_anisotropy, read_texture_level_count, read_texture_quality};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -160,8 +161,8 @@ struct StreamedTexture {
 	is_target_blocked: bool,
 	/// 바라는 단계의 소수 값.
 	raw_level: f64,
-	is_filtered: bool,
-	is_repeated: bool,
+	/// 품질을 걸기 전의 샘플러.
+	sampler: SamplerDescriptor,
 	requested_anisotropy: f64,
 	priority: f64,
 	requested_level: Option<u32>,
@@ -171,6 +172,13 @@ struct StreamedTexture {
 }
 
 impl StreamedTexture {
+	//==============================================================================
+	/// 그 단계부터 든 텍스처에 걸 샘플러. (지금 품질까지)
+	//==============================================================================
+	fn read_level_sampler(&self, top_level: u32) -> SamplerDescriptor {
+		read_level_sampler(self.sampler, self.requested_anisotropy, self.level_bytes_list.len() as u32, top_level)
+	}
+
 	//==============================================================================
 	/// 그 단계까지 들 때의 GPU 메모리. (늘 두는 가장 작은 단계의 텍스처까지)
 	//==============================================================================
@@ -587,8 +595,7 @@ impl TextureStreaming {
 		}
 		let is_linear_color = color_space == ColorSpace::Linear && options.is_color_data;
 		let level_bytes_list = Rc::new(build_mipmap_levels(pixels[..byte_count].to_vec(), width, height, is_linear_color));
-		let internal_format = if is_linear_color { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
-		let format = TextureUploadFormat { internal_format, block_width: 1, block_height: 1, block_byte_count: 4, size_step: 1, is_two_channel: false, is_compressed: false };
+		let format = TextureUploadFormat { texture_format: if is_linear_color { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm }, size_step: 1, is_two_channel: false };
 		self.create_entry(gl, width, height, format, level_bytes_list, options)
 	}
 
@@ -637,7 +644,19 @@ impl TextureStreaming {
 		if tail_level == 0 {
 			return Ok(None);
 		}
-		let texture = create_tracked_texture(gl)?;
+		let mipmap = if options.is_filtered { MipmapFilter::Linear } else { MipmapFilter::Nearest };
+		let sampler = SamplerDescriptor::new(options.is_filtered, mipmap, if options.is_repeated { WrapMode::Repeat } else { WrapMode::ClampToEdge });
+		let requested_anisotropy = read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
+		begin_upload(gl);
+		let texture = match create_level_texture(gl, format.texture_format, [width, height], level_count as u32, tail_level, read_level_sampler(sampler, requested_anisotropy, level_count as u32, tail_level)) {
+			Ok(texture) => {
+				texture
+			}
+			Err(error_message) => {
+				end_upload(gl);
+				return Err(error_message);
+			}
+		};
 		let mut entry = StreamedTexture {
 			texture,
 			current_texture: texture,
@@ -653,17 +672,14 @@ impl TextureStreaming {
 			target_level: tail_level,
 			is_target_blocked: false,
 			raw_level: tail_level as f64,
-			is_filtered: options.is_filtered,
-			is_repeated: options.is_repeated,
-			requested_anisotropy: read_requested_texture_anisotropy(options.is_filtered, options.anisotropy),
+			sampler,
+			requested_anisotropy,
 			priority: 0.0,
 			requested_level: None,
 			reported_height: 0.0,
 			height_list: [0.0; HEIGHT_HISTORY_COUNT],
 		};
 		let mut job = StreamingJob { entry_index: 0, level: tail_level, texture, upload_level: tail_level, upload_row: 0 };
-		begin_upload(gl);
-		define_storage(gl, &entry, texture, tail_level);
 		upload_rows(gl, &mut entry, &mut job, u64::MAX, false);
 		end_upload(gl);
 		if format.is_two_channel {
@@ -690,9 +706,9 @@ impl TextureStreaming {
 			state.cancel_job(gl);
 		}
 		let entry = state.entry_list.remove(entry_index);
-		delete_tracked_texture(gl, entry.texture);
+		gl.delete_device_texture(entry.texture);
 		if entry.current_texture != entry.texture {
-			delete_tracked_texture(gl, entry.current_texture);
+			gl.delete_device_texture(entry.current_texture);
 		}
 		// 뒤 칸의 번호를 당긴다.
 		for index in state.index_table.values_mut() {
@@ -822,13 +838,13 @@ impl StreamingState {
 		self.applied_change_serial = texture_quality.change_serial;
 		self.mipmap_limit = texture_quality.mipmap_limit.max(0) as u32;
 		for entry in &self.entry_list {
-			apply_texture_quality(gl, entry, entry.texture, entry.tail_level, true);
+			gl.set_device_texture_sampler(entry.texture, &entry.read_level_sampler(entry.tail_level));
 			if entry.current_texture != entry.texture {
-				apply_texture_quality(gl, entry, entry.current_texture, entry.resident_level, true);
+				gl.set_device_texture_sampler(entry.current_texture, &entry.read_level_sampler(entry.resident_level));
 			}
 		}
 		if let Some(job) = &self.job {
-			apply_texture_quality(gl, &self.entry_list[job.entry_index], job.texture, job.level, true);
+			gl.set_device_texture_sampler(job.texture, &self.entry_list[job.entry_index].read_level_sampler(job.level));
 		}
 	}
 
@@ -897,7 +913,7 @@ impl StreamingState {
 			}
 			// 다 지은 것으로 바꾸고 옛 것을 지운다.
 			if entry.current_texture != entry.texture {
-				delete_tracked_texture(gl, entry.current_texture);
+				gl.delete_device_texture(entry.current_texture);
 			}
 			entry.current_texture = job.texture;
 			entry.resident_level = job.level;
@@ -951,16 +967,15 @@ impl StreamingState {
 			let entry = &mut self.entry_list[entry_index];
 			if level == entry.tail_level {
 				// 가장 작은 단계는 늘 있으므로 지금 것을 지우기만 한다.
-				delete_tracked_texture(gl, entry.current_texture);
+				gl.delete_device_texture(entry.current_texture);
 				entry.current_texture = entry.texture;
 				entry.resident_level = level;
 				continue;
 			}
-			let Ok(texture) = create_tracked_texture(gl)
+			let Ok(texture) = create_level_texture(gl, entry.format.texture_format, [entry.width, entry.height], entry.level_bytes_list.len() as u32, level, entry.read_level_sampler(level))
 			else {
 				return false;
 			};
-			define_storage(gl, entry, texture, level);
 			self.job = Some(StreamingJob { entry_index, level, texture, upload_level: level, upload_row: 0 });
 			return true;
 		}
@@ -986,24 +1001,8 @@ impl StreamingState {
 	//==============================================================================
 	fn cancel_job(&mut self, gl: &GlContext) {
 		if let Some(job) = self.job.take() {
-			delete_tracked_texture(gl, job.texture);
+			gl.delete_device_texture(job.texture);
 		}
-	}
-}
-
-//==============================================================================
-/// 텍스처 하나 만들기.
-//==============================================================================
-fn create_tracked_texture(gl: &GlContext) -> Result<GlTexture, String> {
-	unsafe { crate::core::glstatecache::create_texture(gl) }
-}
-
-//==============================================================================
-/// 텍스처 하나 지우기.
-//==============================================================================
-fn delete_tracked_texture(gl: &GlContext, texture: GlTexture) {
-	unsafe {
-		crate::core::glstatecache::delete_texture(gl, texture);
 	}
 }
 
@@ -1027,45 +1026,33 @@ fn end_upload(gl: &GlContext) {
 }
 
 //==============================================================================
-/// 텍스처 하나에 품질 걸기. (맨 위 단계만큼 덜어 낸 해상도 한계, 이방성, 묶은 채 둔다)
+/// 그 단계부터 든 텍스처에 걸 샘플러. (맨 위 단계만큼 덜어 낸 해상도 한계와 이방성, 지금 품질로)
 //==============================================================================
-fn apply_texture_quality(gl: &GlContext, entry: &StreamedTexture, texture: GlTexture, top_level: u32, is_reapplied: bool) {
+fn read_level_sampler(sampler: SamplerDescriptor, requested_anisotropy: f64, level_count: u32, top_level: u32) -> SamplerDescriptor {
 	let texture_quality = read_texture_quality();
-	unsafe {
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		apply_bound_texture_quality(gl, entry.requested_anisotropy, entry.level_bytes_list.len() as u32 - top_level, texture_quality.anisotropy_quality, texture_quality.mipmap_limit - top_level as i32, is_reapplied);
-	}
+	create_quality_sampler(sampler, requested_anisotropy, level_count - top_level, texture_quality.anisotropy_quality, texture_quality.mipmap_limit - top_level as i32)
 }
 
 //==============================================================================
-/// 그 단계부터 든 빈 저장소 잡기. (거르기, 감싸기, 품질까지, 묶은 채 둔다)
-/// - WebGL2 와 GLES 3 은 glTexStorage2D 로 잡는다. (압축 꼴의 빈 단계를 잡는 유일한 길)
-///   데스크탑은 GL 3.3 에 glTexStorage2D 가 없어 단계마다 빈 glTexImage2D 로 잡는다. (압축 내부 형식도 받는다)
+/// 그 단계부터 든 빈 텍스처 짓기. (저장소를 한 번에 잡는다, 압축 꼴의 빈 단계를 잡는 길이다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `format`: 형식.
+/// - `size`: 0 단계의 가로와 세로.
+/// - `level_count`: 0 단계부터의 단계 수.
+/// - `top_level`: 텍스처의 맨 위가 될 단계.
+/// - `sampler`: 걸 샘플러.
+///
+/// # 돌려줌
+/// 지은 텍스처. 짓지 못하면 까닭.
 //==============================================================================
-fn define_storage(gl: &GlContext, entry: &StreamedTexture, texture: GlTexture, top_level: u32) {
-	let level_count = entry.level_bytes_list.len() as u32 - top_level;
-	let internal_format = entry.format.internal_format;
-	let read_size = |level: u32| ((entry.width >> level).max(1) as i32, (entry.height >> level).max(1) as i32);
-	unsafe {
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		if gl.read_opengl_device("tex_storage_2d").is_texture_storage_supported() {
-			let (width, height) = read_size(top_level);
-			gl.tex_storage_2d(glow::TEXTURE_2D, level_count as i32, internal_format, width, height);
-		}
-		else {
-			for level_index in 0..level_count {
-				let (width, height) = read_size(top_level + level_index);
-				gl.tex_image_2d(glow::TEXTURE_2D, level_index as i32, internal_format as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			}
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level_count as i32 - 1);
-		}
-		let wrap = if entry.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, if entry.is_filtered { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST_MIPMAP_NEAREST } as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, if entry.is_filtered { glow::LINEAR } else { glow::NEAREST } as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
-	}
-	apply_texture_quality(gl, entry, texture, top_level, false);
+fn create_level_texture(gl: &GlContext, format: TextureFormat, size: [u32; 2], level_count: u32, top_level: u32, sampler: SamplerDescriptor) -> Result<GlTexture, String> {
+	gl.create_device_texture(&TextureDescriptor {
+		level_count: level_count - top_level,
+		is_storage_immutable: true,
+		..TextureDescriptor::new_plane("TextureStreaming", format, size.map(|length| (length >> top_level).max(1)), sampler)
+	})
 }
 
 //==============================================================================
@@ -1075,17 +1062,17 @@ fn define_storage(gl: &GlContext, entry: &StreamedTexture, texture: GlTexture, t
 /// 올린 바이트.
 //==============================================================================
 fn upload_rows(gl: &GlContext, entry: &mut StreamedTexture, job: &mut StreamingJob, byte_limit: u64, is_progress_forced: bool) -> u64 {
-	let format = entry.format;
+	let format = entry.format.texture_format;
+	let block_height = format.read_block_size().1;
 	let mut uploaded_byte_count = 0u64;
 	unsafe {
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(job.texture));
 		crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
 	}
 	while (job.upload_level as usize) < entry.level_bytes_list.len() {
 		let width = (entry.width >> job.upload_level).max(1);
 		let height = (entry.height >> job.upload_level).max(1);
-		let row_byte_count = width.div_ceil(format.block_width) as u64 * format.block_byte_count;
-		let row_count = height.div_ceil(format.block_height);
+		let row_byte_count = format.compute_row_byte_count(width) as u64;
+		let row_count = format.compute_row_count(height) as u32;
 		let mut upload_row_count = (byte_limit.saturating_sub(uploaded_byte_count) / row_byte_count).min((row_count - job.upload_row) as u64) as u32;
 		if upload_row_count == 0 {
 			if !is_progress_forced || uploaded_byte_count > 0 {
@@ -1093,18 +1080,11 @@ fn upload_rows(gl: &GlContext, entry: &mut StreamedTexture, job: &mut StreamingJ
 			}
 			upload_row_count = 1;
 		}
-		let top = job.upload_row * format.block_height;
-		let band_height = (upload_row_count * format.block_height).min(height - top);
+		let top = job.upload_row * block_height;
+		let band_height = (upload_row_count * block_height).min(height - top);
 		let bytes = &entry.level_bytes_list[job.upload_level as usize][(job.upload_row as u64 * row_byte_count) as usize..((job.upload_row + upload_row_count) as u64 * row_byte_count) as usize];
-		let level_index = (job.upload_level - job.level) as i32;
-		unsafe {
-			if format.is_compressed {
-				gl.compressed_tex_sub_image_2d(glow::TEXTURE_2D, level_index, 0, top as i32, width as i32, band_height as i32, format.internal_format, glow::CompressedPixelUnpackData::Slice(bytes));
-			}
-			else {
-				gl.tex_sub_image_2d(glow::TEXTURE_2D, level_index, 0, top as i32, width as i32, band_height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
-			}
-		}
+		let region = TextureRegion { level: job.upload_level - job.level, layer: 0, origin: [0, top], size: [width, band_height] };
+		gl.write_device_texture(job.texture, &region, format, bytes, row_byte_count as usize);
 		uploaded_byte_count += upload_row_count as u64 * row_byte_count;
 		job.upload_row += upload_row_count;
 		if job.upload_row >= row_count {

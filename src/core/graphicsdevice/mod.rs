@@ -5,6 +5,8 @@
 //! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
 //==============================================================================
 pub(crate) mod gldevice;
+#[cfg(all(test, target_os = "macos"))]
+mod texturetests;
 pub mod types;
 
 pub use types::*;
@@ -25,11 +27,11 @@ pub trait GraphicsDevice {
 	fn read_format_support(&self, format: TextureFormat) -> FormatSupport;
 
 	// 자원. (지우면 이름은 바로 죽고, 메모리는 GPU 가 다 쓴 뒤 백엔드가 놓는다)
-	/// 텍스처 짓기. (내용은 정해지지 않는다)
+	/// 텍스처 짓기. (initial_data 를 주지 않은 자리의 내용은 정해지지 않는다)
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String>;
 
-	/// 텍스처의 한 네모에 바이트 쓰기. (첫 행이 아래, row_byte_count 는 행 하나의 바이트)
-	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, bytes: &[u8], row_byte_count: usize);
+	/// 텍스처의 한 네모에 바이트 쓰기. (첫 행이 아래, format 은 바이트의 형식(TextureData 와 같다), row_byte_count 는 행 하나의 바이트이고 압축 형식은 블록 한 줄)
+	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize);
 
 	/// 텍스처에 붙은 샘플러 바꾸기.
 	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor);

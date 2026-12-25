@@ -1162,13 +1162,18 @@ pub(crate) unsafe fn active_texture(gl: &GlContext, texture_unit: u32) {
 /// 텍스처 묶기. (원본 bindTexture, 텍스처는 처음 묶은 대상에만 묶인다)
 #[inline]
 pub(crate) unsafe fn bind_texture(gl: &GlContext, target: u32, texture: Option<GlTexture>) {
-	let context = gl.read_opengl("bind_texture");
+	unsafe {
+		gl.read_opengl("bind_texture").bind_texture(target, texture);
+	}
+	note_texture_bound(gl, target, texture);
+}
+
+/// 활성 유닛에 텍스처가 묶였다고 적기. (bind_texture 와, 장치가 텍스처를 짓고 고치느라 묶은 것을 GlContext 의 앞단이 알릴 때)
+#[inline]
+pub(crate) fn note_texture_bound(gl: &GlContext, target: u32, texture: Option<GlTexture>) {
 	#[cfg(test)]
 	TEXTURE_CALL_COUNT.with(|count| count.set((count.get().0, count.get().1 + 1)));
 	note_call(|| format!("bind_texture(0x{:X}, {:?})", target, texture));
-	unsafe {
-		context.bind_texture(target, texture);
-	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return;
@@ -1209,9 +1214,16 @@ pub(crate) unsafe fn bind_texture(gl: &GlContext, target: u32, texture: Option<G
 #[track_caller]
 #[inline]
 pub(crate) unsafe fn create_texture(gl: &GlContext) -> Result<GlTexture, String> {
-	let context = gl.read_opengl("create_texture");
+	let texture = unsafe { gl.read_opengl("create_texture").create_texture() }?;
+	note_texture_created(gl, texture);
+	Ok(texture)
+}
+
+/// 새로 지은 텍스처 적기. (create_texture 와, 장치가 지은 것을 GlContext 의 앞단이 알릴 때)
+#[track_caller]
+#[inline]
+pub(crate) fn note_texture_created(gl: &GlContext, texture: GlTexture) {
 	note_call(|| String::from("create_texture()"));
-	let texture = unsafe { context.create_texture() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture), crate::core::gpumemorytracker::GpuMemoryKind::Texture);
 	crate::core::compressedtexture::forget_two_channel_texture(texture);
 	with_state_cache(gl, |state_cache| {
@@ -1220,18 +1232,18 @@ pub(crate) unsafe fn create_texture(gl: &GlContext) -> Result<GlTexture, String>
 			state_cache.texture_target_table.borrow_mut().remove(&texture);
 		}
 	});
-	Ok(texture)
 }
 
-/// 텍스처 지우기. (원본 deleteTexture, 묶인 것을 지우면 GL 이 그 유닛에서 풀어 준다)
+/// 텍스처 지우기. (원본 deleteTexture, 묶인 것을 지우면 GL 이 그 유닛에서 풀어 준다, 장치의 지우기를 거친다)
 #[inline]
 pub(crate) unsafe fn delete_texture(gl: &GlContext, texture: GlTexture) {
-	let context = gl.read_opengl("delete_texture");
+	gl.delete_device_texture(texture);
+}
+
+/// 지운 텍스처 적기. (GlContext 의 앞단이 장치로 지운 뒤 알린다, 묶여 있던 유닛은 빈 것으로 적는다)
+#[inline]
+pub(crate) fn note_texture_deleted(gl: &GlContext, texture: GlTexture) {
 	note_call(|| format!("delete_texture({:?})", texture));
-	crate::core::gpumemorytracker::unregister(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture));
-	unsafe {
-		context.delete_texture(texture);
-	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_texture_set.borrow_mut().insert(texture);
@@ -1250,11 +1262,16 @@ pub(crate) unsafe fn delete_texture(gl: &GlContext, texture: GlTexture) {
 /// 픽셀 저장 설정. (원본 pixelStorei)
 #[inline]
 pub(crate) unsafe fn pixel_store_i32(gl: &GlContext, parameter: u32, value: i32) {
-	let context = gl.read_opengl("pixel_store_i32");
-	note_call(|| format!("pixel_store_i32(0x{:X}, {:?})", parameter, value));
 	unsafe {
-		context.pixel_store_i32(parameter, value);
+		gl.read_opengl("pixel_store_i32").pixel_store_i32(parameter, value);
 	}
+	note_pixel_store(gl, parameter, value);
+}
+
+/// 바뀐 픽셀 저장 설정 적기. (pixel_store_i32 와, 장치가 바이트를 올리느라 바꾼 것을 GlContext 의 앞단이 알릴 때)
+#[inline]
+pub(crate) fn note_pixel_store(gl: &GlContext, parameter: u32, value: i32) {
+	note_call(|| format!("pixel_store_i32(0x{:X}, {:?})", parameter, value));
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			if parameter == glow::PACK_ALIGNMENT || parameter == glow::UNPACK_ALIGNMENT {

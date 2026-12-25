@@ -25,6 +25,7 @@ use std::rc::Rc;
 use crate::base::matrix4::Matrix4;
 use crate::base::vector3::Vector3;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, WrapMode};
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::GlFramebuffer;
 
@@ -383,15 +384,8 @@ pub(crate) const DEFAULT_SHADOW_FILTER_SETTINGS: [f64; 4] = [SHADOW_FILTER_MODE_
 /// - 샘플러 객체는 텍스처의 비교 설정을 덮어쓴다. 쓴 뒤 bind_sampler(유닛, None) 로 풀어 다른 프로그램의 비교 읽기를 지킨다.
 //==============================================================================
 pub(crate) fn create_shadow_depth_sampler(gl: &crate::GlContext) -> Result<glow::Sampler, String> {
-	unsafe {
-		let sampler = gl.create_sampler()?;
-		gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-		gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-		gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		gl.sampler_parameter_i32(sampler, glow::TEXTURE_COMPARE_MODE, glow::NONE as i32);
-		Ok(sampler)
-	}
+	// 깊이 방향은 쓰지 않아 GL 의 처음 값 그대로 둔다.
+	gl.create_device_sampler(&SamplerDescriptor { wrap: [WrapMode::ClampToEdge, WrapMode::ClampToEdge, WrapMode::Repeat], ..SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge) })
 }
 
 //==============================================================================

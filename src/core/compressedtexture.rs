@@ -16,7 +16,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::colorspace::ColorSpace;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::TextureFormat;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::image::Image;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -191,6 +191,34 @@ impl CompressedTextureFormat {
 	}
 
 	//==============================================================================
+	/// 블록 하나의 가로, 세로(텍셀)와 바이트.
+	//==============================================================================
+	pub(crate) fn read_block_size(self) -> (u32, u32, u32) {
+		let format_info = self.read_info();
+		(format_info.block_width, format_info.block_height, format_info.block_byte_count as u32)
+	}
+
+	//==============================================================================
+	/// GL 내부 형식. (선형 색 공간이면 읽을 때 sRGB 를 선형으로 푸는 형식, 없으면 0)
+	//==============================================================================
+	pub(crate) fn read_internal_format(self, color_space: ColorSpace) -> u32 {
+		if color_space == ColorSpace::Linear { self.read_info().color_internal_format } else { self.read_info().internal_format }
+	}
+
+	//==============================================================================
+	/// 이 꼴의 텍스처 형식. (누르지 않은 실수는 보통 텍스처의 형식이다)
+	///
+	/// # 인자
+	/// - `is_color_data`: 읽을 때 sRGB 를 선형으로 푸는 형식을 쓸지.
+	//==============================================================================
+	pub(crate) fn read_texture_format(self, is_color_data: bool) -> TextureFormat {
+		if self.read_family() == FormatFamily::Uncompressed {
+			return TextureFormat::Rgba16Float;
+		}
+		TextureFormat::Compressed(self, if is_color_data { ColorSpace::Linear } else { ColorSpace::Gamma })
+	}
+
+	//==============================================================================
 	/// 꼴의 이름. (원본 CompressedTextureFormat 의 값, 파일 이름에 쓰기 좋은 글)
 	///
 	/// # 돌려줌
@@ -231,24 +259,16 @@ pub(crate) fn read_compressed_level_byte_count(internal_format: u32, width: u32,
 }
 
 //==============================================================================
-/// 올릴 GL 형식과 블록의 꼴. (CompressedTexture::read_upload_format, 보통 그림은 화소 하나가 블록 하나)
+/// 올릴 형식과 크기의 규칙. (CompressedTexture::read_upload_format)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextureUploadFormat {
-	/// GL 내부 형식.
-	pub(crate) internal_format: u32,
-	/// 블록 너비. (화소)
-	pub(crate) block_width: u32,
-	/// 블록 높이. (화소)
-	pub(crate) block_height: u32,
-	/// 블록 하나의 바이트.
-	pub(crate) block_byte_count: u64,
+	/// 텍스처의 형식.
+	pub(crate) texture_format: TextureFormat,
 	/// 맨 위 단계의 너비와 높이가 이 배수여야 한다. (BC 는 4)
 	pub(crate) size_step: u32,
 	/// 두 채널(BC5)인지.
 	pub(crate) is_two_channel: bool,
-	/// 압축 꼴인지.
-	pub(crate) is_compressed: bool,
 }
 
 //==============================================================================
@@ -268,7 +288,7 @@ pub(crate) fn mark_two_channel_texture(texture: GlTexture) {
 }
 
 //==============================================================================
-/// 새로 지은 텍스처의 기억 지우기. (GL 이름은 지운 뒤 다시 나오므로 glstatecache::create_texture 가 부른다)
+/// 새로 지은 텍스처의 기억 지우기. (GL 이름은 지운 뒤 다시 나오므로 glstatecache::note_texture_created 가 부른다)
 //==============================================================================
 pub(crate) fn forget_two_channel_texture(texture: GlTexture) {
 	TWO_CHANNEL_TEXTURE_SET.with(|texture_set| {
@@ -722,23 +742,56 @@ impl CompressedTexture {
 	//==============================================================================
 	pub fn upload_to_bound_texture(&self, gl: &GlContext, is_color_data: bool) -> Result<(), String> {
 		let upload_format = self.read_upload_format(gl, is_color_data)?;
-		unsafe {
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, self.level_bytes_list.len() as i32 - 1);
-			for (level, level_bytes) in self.level_bytes_list.iter().enumerate() {
-				let (level_width, level_height) = ((self.width >> level).max(1) as i32, (self.height >> level).max(1) as i32);
-				if self.is_uncompressed() {
-					gl.tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, level_width, level_height, 0, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(level_bytes)));
-					continue;
-				}
-				gl.compressed_tex_image_2d(glow::TEXTURE_2D, level as i32, upload_format.internal_format as i32, level_width, level_height, 0, level_bytes.len() as i32, level_bytes);
-			}
-			if upload_format.is_two_channel {
-				if let Some(texture) = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) {
-					mark_two_channel_texture(texture);
-				}
+		// 거르기와 감싸기는 보지 않는다. (읽을 단계의 끝만 건다)
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+		self.with_descriptor(upload_format.texture_format, sampler, |descriptor| gl.define_bound_texture(descriptor))?;
+		if upload_format.is_two_channel {
+			if let Some(texture) = unsafe { gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) } {
+				mark_two_channel_texture(texture);
 			}
 		}
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 파일의 모든 단계를 든 텍스처 짓기. (엔진의 2D 그림, 3D 재질, 라이트맵이 쓴다)
+	/// - 읽을 단계의 끝을 파일의 단계 수에 맞춘다. (끝까지 들지 않은 밉맵도 온전한 텍스처가 되게)
+	///
+	/// # 인자
+	/// - `gl`: 텍스처를 지을 GL 컨텍스트.
+	/// - `is_color_data`: true 면 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽는다.
+	/// - `sampler`: 텍스처에 붙일 샘플러. (읽을 단계의 끝은 이 함수가 정한다)
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. 기기가 받지 않는 꼴이거나 기기의 텍스처 한도보다 크거나 GL 이 짓지 못하면 까닭을 담은 Err.
+	//==============================================================================
+	#[track_caller]
+	pub(crate) fn create_texture(&self, gl: &GlContext, is_color_data: bool, sampler: SamplerDescriptor) -> Result<GlTexture, String> {
+		let upload_format = self.read_upload_format(gl, is_color_data)?;
+		let texture = self.with_descriptor(upload_format.texture_format, sampler, |descriptor| gl.create_device_texture(descriptor))?;
+		if upload_format.is_two_channel {
+			mark_two_channel_texture(texture);
+		}
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// 읽을 단계의 끝을 파일의 단계 수에 맞춘 샘플러. (지은 텍스처의 샘플러를 바꿀 때도 이것으로 바꾼다)
+	//==============================================================================
+	pub(crate) fn limit_sampler(&self, sampler: SamplerDescriptor) -> SamplerDescriptor {
+		SamplerDescriptor { level_range: [sampler.level_range[0], (self.level_bytes_list.len() - 1) as u8], ..sampler }
+	}
+
+	//==============================================================================
+	/// 파일의 모든 단계를 담은 서술자로 하기.
+	//==============================================================================
+	fn with_descriptor<R>(&self, format: TextureFormat, sampler: SamplerDescriptor, callback: impl FnOnce(&TextureDescriptor) -> R) -> R {
+		let image_list: Vec<&[u8]> = self.level_bytes_list.iter().map(|level_bytes| level_bytes.as_slice()).collect();
+		callback(&TextureDescriptor {
+			level_count: image_list.len() as u32,
+			initial_data: Some(TextureData { format, image_list: &image_list }),
+			..TextureDescriptor::new_plane("CompressedTexture", format, [self.width, self.height], self.limit_sampler(sampler))
+		})
 	}
 
 	//==============================================================================
@@ -749,15 +802,14 @@ impl CompressedTexture {
 	}
 
 	//==============================================================================
-	/// 올릴 GL 형식과 블록의 꼴 읽기. (기기가 받지 않거나, 색으로 읽을 수 없거나, 기기 한도보다 크면 까닭을 담은 Err, 원본 readUploadFormat)
+	/// 올릴 형식과 크기의 규칙 읽기. (기기가 받지 않거나, 색으로 읽을 수 없거나, 기기 한도보다 크면 까닭을 담은 Err, 원본 readUploadFormat)
 	//==============================================================================
 	pub(crate) fn read_upload_format(&self, gl: &GlContext, is_color_data: bool) -> Result<TextureUploadFormat, String> {
 		let format_info = self.format.read_info();
 		if !CompressedTexture::is_format_supported(gl, self.format) {
 			return Err(format!("CompressedTexture: 이 기기가 받지 않는 꼴이다 ({}, CompressedTexture::select_format 으로 받는 꼴을 고른다)", format_info.name));
 		}
-		let internal_format = if is_color_data { format_info.color_internal_format } else { format_info.internal_format };
-		if internal_format == 0 {
+		if is_color_data && format_info.color_internal_format == 0 {
 			return Err(format!("CompressedTexture: {} 은 색으로 읽을 수 없다 (sRGB 형식이 없다, is_color_data 를 false 로 준다)", format_info.name));
 		}
 		let maximum_texture_size = gl.get_limits().maximum_texture_size;
@@ -765,6 +817,6 @@ impl CompressedTexture {
 			return Err(format!("CompressedTexture: 기기의 텍스처 한도보다 크다 ({} x {}, 한도 {})", self.width, self.height, maximum_texture_size));
 		}
 		let is_block_sized = matches!(format_info.family, FormatFamily::S3tc | FormatFamily::Rgtc | FormatFamily::Bptc);
-		Ok(TextureUploadFormat { internal_format, block_width: format_info.block_width, block_height: format_info.block_height, block_byte_count: format_info.block_byte_count, size_step: if is_block_sized { 4 } else { 1 }, is_two_channel: format_info.channel_count == 2, is_compressed: true })
+		Ok(TextureUploadFormat { texture_format: self.format.read_texture_format(is_color_data), size_step: if is_block_sized { 4 } else { 1 }, is_two_channel: format_info.channel_count == 2 })
 	}
 }

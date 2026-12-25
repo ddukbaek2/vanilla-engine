@@ -60,6 +60,7 @@ use crate::core::asset::AssetLoadHandle;
 use crate::core::colorspace::ColorSpace;
 use crate::core::engine::Engine;
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
@@ -972,32 +973,23 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 	let vertex_count = drawable.vertex_count;
 	if target_count == 0 || vertex_count == 0 {
 		if let Some(morph_texture) = drawable.morph_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, morph_texture);
-			}
+			gl.delete_device_texture(morph_texture);
 		}
 		drawable.is_morph_dirty = false;
 		return Ok(());
 	}
 	let (texture_width, rows_per_target, texel_data) = SkinnedModel::build_morph_texel_data(&drawable.morph_target_list, vertex_count);
 	let texture_height = rows_per_target * 2 * target_count;
+	let morph_texture = gl.create_device_texture(&TextureDescriptor {
+		initial_data: Some(TextureData { format: TextureFormat::Rgba32Float, image_list: &[slice_to_bytes(&texel_data)] }),
+		..TextureDescriptor::new_plane("MorphTargets", TextureFormat::Rgba32Float, [texture_width as u32, texture_height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))
+	})?;
 	unsafe {
-		let morph_texture = match drawable.morph_texture {
-			Some(morph_texture) => {
-				morph_texture
-			}
-			None => {
-				crate::core::glstatecache::create_texture(gl)?
-			}
-		};
-		drawable.morph_texture = Some(morph_texture);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(morph_texture));
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, texture_width as i32, texture_height as i32, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(slice_to_bytes(&texel_data))));
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
+	}
+	// 타깃이 늘면 텍스처의 크기가 바뀌므로 앞의 것을 고치지 않고 지운다.
+	if let Some(previous_texture) = drawable.morph_texture.replace(morph_texture) {
+		gl.delete_device_texture(previous_texture);
 	}
 	drawable.morph_rows_per_target = rows_per_target as i32;
 	drawable.morph_texture_width = texture_width as i32;
@@ -4299,7 +4291,7 @@ impl SkinnedModel {
 				}
 				if !drawable.is_morph_texture_shared {
 					if let Some(morph_texture) = drawable.morph_texture {
-						crate::core::glstatecache::delete_texture(gl, morph_texture);
+						gl.delete_device_texture(morph_texture);
 					}
 				}
 			}

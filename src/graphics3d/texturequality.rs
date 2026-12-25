@@ -7,11 +7,12 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::SamplerDescriptor;
 use std::cell::{Cell, RefCell};
 
 //==============================================================================
 /// 텍스처 짓기 옵션의 이방성을 텍스처마다 준 이방성으로 읽기. (원본 readRequestedTextureAnisotropy, 가까운 화소 거르기면 -1, 1 이하면 0 = 걸지 않음, 아니면 그 값)
-/// - 기기 한도로 자르는 것은 걸 때 한다. (apply_bound_texture_quality) 품질 항목 TextureAnisotropy 가 0(텍스처마다)이면 이 값을 쓰고, 1 이나 2 ~ 16 이면 품질이 이긴다.
+/// - 기기 한도로 자르는 것은 걸 때 장치가 한다. 품질 항목 TextureAnisotropy 가 0(텍스처마다)이면 이 값을 쓰고, 1 이나 2 ~ 16 이면 품질이 이긴다.
 //==============================================================================
 pub(crate) fn read_requested_texture_anisotropy(is_filtered: bool, anisotropy: i32) -> f64 {
 	if !is_filtered {
@@ -52,21 +53,26 @@ pub(crate) fn read_texture_level_count(width: u32, height: u32) -> u32 {
 }
 
 //==============================================================================
-/// 지금 묶인 TEXTURE_2D 에 텍스처 품질 걸기. (원본 applyBoundTextureQuality, 텍스처를 묶은 채로 부른다)
-/// - is_reapplied 가 false 면 처음 값과 다른 것만 건다. (이방성 0 이면 걸지 않고, 해상도 한계 0 이면 TEXTURE_BASE_LEVEL 을 건드리지 않는다)
+/// 텍스처의 샘플러에 텍스처 품질을 더하기. (원본 applyBoundTextureQuality 가 거는 이방성과 TEXTURE_BASE_LEVEL)
+/// - 이방성을 걸지 않으면 1(끔)이고, 해상도 한계가 0 이면 받은 샘플러의 처음 단계 그대로 0 이다. 장치는 앞의 값과 다른 것만 건다.
+/// - 밉맵을 짓는 텍스처는 지은 뒤에 이 샘플러를 건다. (GL 은 읽을 첫 단계부터 밉맵을 짓는다)
+///
+/// # 인자
+/// - `sampler`: 품질을 걸기 전의 샘플러.
+/// - `requested_anisotropy`: 텍스처마다 준 이방성. (read_requested_texture_anisotropy)
+/// - `level_count`: 밉 단계 수.
+/// - `anisotropy_quality`: 품질 항목 TextureAnisotropy.
+/// - `mipmap_limit`: 품질 항목 TextureMipmapLimit.
+///
+/// # 돌려줌
+/// 품질을 더한 샘플러.
 //==============================================================================
-pub(crate) unsafe fn apply_bound_texture_quality(gl: &GlContext, requested_anisotropy: f64, level_count: u32, anisotropy_quality: i32, mipmap_limit: i32, is_reapplied: bool) {
-	let anisotropy = read_texture_anisotropy(requested_anisotropy, anisotropy_quality);
-	unsafe {
-		if anisotropy > 0.0 || is_reapplied {
-			if let Some(maximum_anisotropy) = gl.get_limits().maximum_anisotropy {
-				gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy.min(maximum_anisotropy as f64).max(1.0) as f32);
-			}
-		}
-		let base_level = mipmap_limit.min(level_count as i32 - 1).max(0);
-		if base_level > 0 || is_reapplied {
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, base_level);
-		}
+pub(crate) fn create_quality_sampler(sampler: SamplerDescriptor, requested_anisotropy: f64, level_count: u32, anisotropy_quality: i32, mipmap_limit: i32) -> SamplerDescriptor {
+	let base_level = mipmap_limit.min(level_count as i32 - 1).max(0);
+	SamplerDescriptor {
+		maximum_anisotropy: read_texture_anisotropy(requested_anisotropy, anisotropy_quality).max(1.0) as f32,
+		level_range: [base_level as u8, sampler.level_range[1]],
+		..sampler
 	}
 }
 
@@ -108,11 +114,12 @@ pub(crate) fn read_texture_quality() -> TextureQuality {
 }
 
 //==============================================================================
-/// 들고 있는 밉맵 텍스처 하나. (텍스처, 텍스처마다 준 이방성, 밉 단계 수)
+/// 들고 있는 밉맵 텍스처 하나. (텍스처, 품질을 걸기 전의 샘플러, 텍스처마다 준 이방성, 밉 단계 수)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 struct TextureQualityEntry {
 	texture: GlTexture,
+	sampler: SamplerDescriptor,
 	requested_anisotropy: f64,
 	level_count: u32,
 }
@@ -138,15 +145,15 @@ impl TextureQualityTracker {
 	}
 
 	//==============================================================================
-	/// 텍스처 넣기. (올릴 때 지금 값을 건 뒤 부른다, upload_change_serial 은 올릴 때 건 값의 바뀜 차례 번호)
+	/// 텍스처 넣기. (올릴 때 지금 값을 건 뒤 부른다, sampler 는 품질을 걸기 전의 것, upload_change_serial 은 올릴 때 건 값의 바뀜 차례 번호)
 	//==============================================================================
-	pub(crate) fn add(&self, texture: GlTexture, requested_anisotropy: f64, level_count: u32, upload_change_serial: Option<u64>) {
+	pub(crate) fn add(&self, texture: GlTexture, sampler: SamplerDescriptor, requested_anisotropy: f64, level_count: u32, upload_change_serial: Option<u64>) {
 		let mut entry_list = self.entry_list.borrow_mut();
 		if entry_list.is_empty() {
 			self.applied_change_serial.set(upload_change_serial);
 		}
 		entry_list.retain(|entry| entry.texture != texture);
-		entry_list.push(TextureQualityEntry { texture, requested_anisotropy, level_count });
+		entry_list.push(TextureQualityEntry { texture, sampler, requested_anisotropy, level_count });
 	}
 
 	//==============================================================================
@@ -183,8 +190,7 @@ impl TextureQualityTracker {
 		unsafe {
 			let previous_texture = crate::core::glstatecache::read_texture_binding_2d(gl, || gl.get_parameter_texture(glow::TEXTURE_BINDING_2D));
 			for entry in entry_list.iter() {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(entry.texture));
-				apply_bound_texture_quality(gl, entry.requested_anisotropy, entry.level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, true);
+				gl.set_device_texture_sampler(entry.texture, &create_quality_sampler(entry.sampler, entry.requested_anisotropy, entry.level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit));
 			}
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 		}

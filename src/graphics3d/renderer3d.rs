@@ -24,6 +24,7 @@ use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
 use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::hairshadow::HairShadowTarget;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
@@ -41,7 +42,7 @@ use crate::graphics3d::jointblock::{JointBlockBuffer, JointBlockBufferPool};
 use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
 use crate::graphics3d::drawrenderstate::{AppliedDrawRenderState, DrawRenderState};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
-use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
+use crate::graphics3d::texturequality::{create_quality_sampler, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use crate::graphics3d::texturestreaming::{read_sphere_screen_height, TextureStreaming};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonmaterial::ToonBufferUsage;
@@ -2212,9 +2213,7 @@ impl Renderer3D {
 			return;
 		}
 		self.texture_quality_tracker.remove(texture);
-		unsafe {
-			crate::core::glstatecache::delete_texture(gl, texture);
-		}
+		gl.delete_device_texture(texture);
 	}
 
 	//==============================================================================
@@ -2542,20 +2541,14 @@ impl Renderer3D {
 		}
 		let (texture_width, rows_per_target, texel_data) = SkinnedModel::build_morph_texel_data(&morph_targets[..target_count.min(morph_targets.len())], vertex_count);
 		let texture_height = rows_per_target * 2 * target_count;
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			// create_texture 와 같이 제 유닛에 묶어 올리고 풀어 유닛 0 을 고른 채 둔다. (그리기 밖에서 불러도 엔진 2D 의 묶음을 건드리지 않는다)
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + MORPH_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, texture_width as i32, texture_height as i32, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(float_slice_to_bytes(&texel_data))));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			Some(ToonMorphTexture { texture, texture_width, rows_per_target, first_vertex: vertex_range.0, vertex_count, target_count })
-		}
+		// create_texture 와 같이 제 유닛에 묶어 올리고 풀어 유닛 0 을 고른 채 둔다. (그리기 밖에서 불러도 엔진 2D 의 묶음을 건드리지 않는다)
+		let texture = create_on_unit(gl, MORPH_TEXTURE_UNIT, || {
+			gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Rgba32Float, image_list: &[float_slice_to_bytes(&texel_data)] }),
+				..TextureDescriptor::new_plane("MorphTargets", TextureFormat::Rgba32Float, [texture_width as u32, texture_height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))
+			})
+		}).ok()?;
+		Some(ToonMorphTexture { texture, texture_width, rows_per_target, first_vertex: vertex_range.0, vertex_count, target_count })
 	}
 
 	//==============================================================================
@@ -2751,7 +2744,7 @@ impl Renderer3D {
 	pub fn delete_mesh(&self, gl: &crate::GlContext, mesh: ToonMesh) {
 		unsafe {
 			for morph in [mesh.morph, mesh.outline_morph].into_iter().flatten() {
-				crate::core::glstatecache::delete_texture(gl, morph.texture);
+				gl.delete_device_texture(morph.texture);
 			}
 			crate::core::glstatecache::delete_vertex_array(gl, mesh.body_vertex_array);
 			if let Some(outline_vertex_array) = mesh.outline_vertex_array {
@@ -4098,18 +4091,64 @@ pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pix
 	if width == 0 || height == 0 || pixels.len() < byte_count {
 		return Err(format!("텍스처 바이트가 모자란다: {} x {} 에 {} 바이트", width, height, pixels.len()));
 	}
+	let descriptor = create_texture_descriptor([width, height], options, color_space);
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+		let texture = gl.create_device_texture(&TextureDescriptor { initial_data: Some(TextureData { format: descriptor.format, image_list: &[&pixels[..byte_count]] }), ..descriptor })?;
+		if options.is_mipmapped {
+			gl.generate_device_texture_mipmap(texture);
+		}
+		Ok(texture)
+	})
+}
+
+//==============================================================================
+/// 텍스처를 제 유닛에서 짓기. (끝나면 그 유닛을 비우고 유닛 0 을 고른 채 둔다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `texture_unit`: 묶을 유닛. (0 부터의 번호)
+/// - `create`: 짓는 일.
+///
+/// # 돌려줌
+/// create 가 돌려준 것.
+//==============================================================================
+pub(crate) fn create_on_unit<R>(gl: &crate::GlContext, texture_unit: u32, create: impl FnOnce() -> R) -> R {
 	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		// 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (감마 색 공간은 지금까지처럼 RGBA)
-		let internal_format = read_texture_internal_format(options, color_space);
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels[..byte_count])));
-		apply_texture_parameters(gl, options);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + texture_unit);
+		let result = create();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		Ok(texture)
+		result
 	}
+}
+
+//==============================================================================
+/// 옵션과 색 공간으로 지을 텍스처 정하기. (처음 바이트 없음)
+/// - 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (선형의 자료와 감마 색 공간은 값 그대로)
+//==============================================================================
+fn create_texture_descriptor(size: [u32; 2], options: ToonTextureOptions, color_space: ColorSpace) -> TextureDescriptor<'static> {
+	let format = if color_space == ColorSpace::Linear && options.is_color_data { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
+	TextureDescriptor {
+		level_count: if options.is_mipmapped { read_texture_level_count(size[0], size[1]) } else { 1 },
+		usage: TextureUsage { is_sampled: true, is_mipmap_generated: options.is_mipmapped, ..TextureUsage::default() },
+		..TextureDescriptor::new_plane("Renderer3D", format, size, create_texture_sampler(options, options.is_mipmapped))
+	}
+}
+
+//==============================================================================
+/// 옵션의 거르기와 감싸기를 담은 샘플러. (품질을 걸기 전)
+///
+/// # 인자
+/// - `options`: 되풀이, 고르게 읽기.
+/// - `is_mipmapped`: 밉맵으로 줄여 읽을지.
+//==============================================================================
+fn create_texture_sampler(options: ToonTextureOptions, is_mipmapped: bool) -> SamplerDescriptor {
+	let mipmap = match (is_mipmapped, options.is_filtered) {
+		(false, _) => MipmapFilter::None,
+		(true, false) => MipmapFilter::Nearest,
+		(true, true) => MipmapFilter::Linear,
+	};
+	SamplerDescriptor::new(options.is_filtered, mipmap, if options.is_repeated { WrapMode::Repeat } else { WrapMode::ClampToEdge })
 }
 
 //==============================================================================
@@ -4118,26 +4157,7 @@ pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pix
 fn upload_compressed_texture(gl: &crate::GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
 	compressed_texture.check_surface_alpha()?;
 	let is_mipmapped = options.is_mipmapped && compressed_texture.get_level_count() > 1;
-	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		let result = compressed_texture.upload_to_bound_texture(gl, color_space == ColorSpace::Linear && options.is_color_data);
-		if result.is_ok() {
-			apply_texture_filter(gl, options, is_mipmapped);
-		}
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		match result {
-			Ok(()) => {
-				Ok(texture)
-			}
-			Err(error_message) => {
-				crate::core::glstatecache::delete_texture(gl, texture);
-				Err(error_message)
-			}
-		}
-	}
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || compressed_texture.create_texture(gl, color_space == ColorSpace::Linear && options.is_color_data, create_texture_sampler(options, is_mipmapped)))
 }
 
 //==============================================================================
@@ -4146,7 +4166,7 @@ fn upload_compressed_texture(gl: &crate::GlContext, compressed_texture: &Compres
 fn apply_compressed_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, compressed_texture: &CompressedTexture, options: ToonTextureOptions) {
 	let level_count = compressed_texture.get_level_count() as u32;
 	if options.is_mipmapped && level_count > 1 {
-		apply_level_texture_quality(gl, texture_quality_tracker, texture, level_count, options);
+		apply_level_texture_quality(gl, texture_quality_tracker, texture, compressed_texture.limit_sampler(create_texture_sampler(options, true)), level_count, options);
 	}
 }
 
@@ -4158,76 +4178,20 @@ fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker
 	if !options.is_mipmapped {
 		return;
 	}
-	apply_level_texture_quality(gl, texture_quality_tracker, texture, read_texture_level_count(width, height), options);
+	apply_level_texture_quality(gl, texture_quality_tracker, texture, create_texture_sampler(options, true), read_texture_level_count(width, height), options);
 }
 
 //==============================================================================
-/// 밉 단계 수를 아는 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (보통 텍스처와 압축 텍스처가 같이 쓴다)
+/// 밉 단계 수를 아는 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (보통 텍스처와 압축 텍스처가 같이 쓴다, sampler 는 지을 때 건 것)
 //==============================================================================
-fn apply_level_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, level_count: u32, options: ToonTextureOptions) {
+fn apply_level_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, sampler: SamplerDescriptor, level_count: u32, options: ToonTextureOptions) {
 	let requested_anisotropy = crate::graphics3d::texturequality::read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
 	let texture_quality = read_texture_quality();
-	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
-	let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
-	if anisotropy > 0.0 || base_level > 0 {
-		unsafe {
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		}
+	let quality_sampler = create_quality_sampler(sampler, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit);
+	if quality_sampler != sampler {
+		create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || gl.set_device_texture_sampler(texture, &quality_sampler));
 	}
-	texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
-}
-
-//==============================================================================
-/// 묶인 텍스처에 밉맵과 거르기, 감싸기 걸기. (upload_texture 와 ToonTextureFuture 가 다 올린 뒤 부른다)
-///
-/// # 인자
-/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
-/// - `options`: 밉맵, 되풀이, 고르게 읽기.
-//==============================================================================
-unsafe fn apply_texture_parameters(gl: &crate::GlContext, options: ToonTextureOptions) {
-	unsafe {
-		if options.is_mipmapped {
-			gl.generate_mipmap(glow::TEXTURE_2D);
-		}
-		apply_texture_filter(gl, options, options.is_mipmapped);
-	}
-}
-
-//==============================================================================
-/// 묶인 텍스처에 거르기와 감싸기 걸기. (밉맵은 이미 있다)
-///
-/// # 인자
-/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
-/// - `options`: 되풀이, 고르게 읽기.
-/// - `is_mipmapped`: 밉맵으로 줄여 읽을지.
-//==============================================================================
-unsafe fn apply_texture_filter(gl: &crate::GlContext, options: ToonTextureOptions, is_mipmapped: bool) {
-	unsafe {
-		let wrap = if options.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
-		let magnify_filter = if options.is_filtered { glow::LINEAR } else { glow::NEAREST };
-		let mut minify_filter = magnify_filter;
-		if is_mipmapped {
-			minify_filter = if options.is_filtered { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST_MIPMAP_NEAREST };
-		}
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
-	}
-}
-
-//==============================================================================
-/// 텍스처 내부 형식 고르기. (선형 색 공간의 색 텍스처는 SRGB8_ALPHA8, 선형의 자료는 RGBA8, 감마는 RGBA, upload_texture 와 같다)
-//==============================================================================
-fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorSpace) -> u32 {
-	if color_space == ColorSpace::Linear {
-		return if options.is_color_data { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
-	}
-	glow::RGBA
+	texture_quality_tracker.add(texture, sampler, requested_anisotropy, level_count, texture_quality.change_serial);
 }
 
 /// create_texture_async 가 한 프레임에 올리는 바이트의 기본값. (넘는 그림은 줄 띠로 나눠 프레임마다 올린다, 4 MiB 는 1024 x 1024 RGBA 한 장, 원본과 같다)
@@ -4440,27 +4404,27 @@ impl ToonTextureFuture {
 }
 
 //==============================================================================
-/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵과 거르기를 건다)
+/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵을 짓는다)
 ///
 /// # 돌려줌
 /// 다 올렸으면 true.
 //==============================================================================
-unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
-	unsafe {
-		let row_start = upload.next_row;
-		let row_count = band_row_count.min(upload.height - row_start);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		match upload.texture {
+fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
+	let row_start = upload.next_row;
+	let row_count = band_row_count.min(upload.height - row_start);
+	let descriptor = create_texture_descriptor([upload.width, upload.height], options, color_space);
+	let region = TextureRegion { level: 0, layer: 0, origin: [0, row_start], size: [upload.width, row_count] };
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+		let texture = match upload.texture {
 			Some(texture) => {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				texture
 			}
 			None => {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
+				let texture = gl.create_device_texture(&descriptor)?;
 				upload.texture = Some(texture);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				gl.tex_image_2d(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, upload.width as i32, upload.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+				texture
 			}
-		}
+		};
 		match &upload.source {
 			// 압축 텍스처는 나누지 않는다. (poll 이 upload_texture_whole 로 보낸다)
 			ToonTextureSource::Compressed(_) => {
@@ -4474,26 +4438,20 @@ unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpl
 			ToonTextureSource::Pixels(pixels) => {
 				let row_bytes = upload.width as usize * 4;
 				let band_pixels = &pixels[row_start as usize * row_bytes..(row_start + row_count) as usize * row_bytes];
-				gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(band_pixels)));
+				gl.write_device_texture(texture, &region, descriptor.format, band_pixels, row_bytes);
 			}
 			#[cfg(target_arch = "wasm32")]
 			ToonTextureSource::Bitmap(bitmap) => {
-				// 그림 안의 띠는 UNPACK_SKIP_ROWS 로 고른다. (WebGL2, 원본과 같다)
-				let skip_row_count = gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
-				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, row_start as i32);
-				gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
-				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
+				gl.write_device_texture_from_image_bitmap(texture, &region, descriptor.format, bitmap);
 			}
 		}
 		upload.next_row = row_start + row_count;
 		let is_finished = upload.next_row >= upload.height;
-		if is_finished {
-			apply_texture_parameters(gl, options);
+		if is_finished && options.is_mipmapped {
+			gl.generate_device_texture_mipmap(texture);
 		}
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		Ok(is_finished)
-	}
+	})
 }
 
 //==============================================================================
@@ -4510,32 +4468,23 @@ fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, optio
 		}
 		#[cfg(target_arch = "wasm32")]
 		ToonTextureSource::Bitmap(bitmap) => {
-			unsafe {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				gl.tex_image_2d_with_image_bitmap(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
-				apply_texture_parameters(gl, options);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+				let texture = gl.create_device_texture_from_image_bitmap(&create_texture_descriptor([upload.width, upload.height], options, color_space), bitmap)?;
+				if options.is_mipmapped {
+					gl.generate_device_texture_mipmap(texture);
+				}
 				Ok(texture)
-			}
+			})
 		}
 		#[cfg(target_arch = "wasm32")]
 		ToonTextureSource::Element(image_element) => {
-			unsafe {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				// 박힌 색 프로필은 바꾸지 않는다. (ImageBitmap 의 colorSpaceConversion none 과 같게, 알파 곱하기와 뒤집기는 엔진이 켜지 않는 처음 값이 거짓이다)
-				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, 0);
-				gl.tex_image_2d_with_html_image(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, image_element);
-				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, BROWSER_DEFAULT_WEBGL);
-				apply_texture_parameters(gl, options);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+				let texture = gl.create_device_texture_from_image_element(&create_texture_descriptor([upload.width, upload.height], options, color_space), image_element)?;
+				if options.is_mipmapped {
+					gl.generate_device_texture_mipmap(texture);
+				}
 				Ok(texture)
-			}
+			})
 		}
 	}
 }
@@ -4557,20 +4506,12 @@ fn create_streamed_texture(gl: &crate::GlContext, texture_streaming: &TextureStr
 			let plain_options = ToonTextureOptions { is_mipmapped: false, is_color_data: false, is_streamed: false, ..options };
 			let texture = upload_texture_whole(gl, upload, plain_options, ColorSpace::Gamma)?;
 			let pixels = crate::core::imagetexturecache::read_texture_pixels(gl, texture, upload.width, upload.height);
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 			let pixels = pixels.ok_or_else(|| String::from("ToonTextureFuture: 그림의 픽셀을 되읽지 못했다"))?;
 			texture_streaming.create_texture(gl, upload.width, upload.height, &pixels, options, color_space)
 		}
 	}
 }
-
-/// WebGL 의 올리기 설정. (박힌 색 프로필 바꾸기와 그 처음 값, glow 에 없는 상수)
-#[cfg(target_arch = "wasm32")]
-const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
-#[cfg(target_arch = "wasm32")]
-const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
 
 //==============================================================================
 /// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap, 곧은 알파 색이 뭉개지는 사파리에서 알파가 있는 그림만 그림 요소, 원본 decodeStraightImage)
@@ -4671,7 +4612,7 @@ impl std::future::Future for ToonTextureFuture {
 			return std::task::Poll::Ready(result);
 		}
 		let band_row_count = (this.upload_bytes_per_frame / (upload.width as usize * 4)).max(1).min(u32::MAX as usize) as u32;
-		match unsafe { upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) } {
+		match upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) {
 			Ok(true) => {
 				let texture = upload.texture.take();
 				if let Some(texture) = texture {
@@ -4714,9 +4655,7 @@ impl ToonTextureFuture {
 	fn delete_pending_texture(&mut self) {
 		let texture = self.upload.as_mut().and_then(|upload| upload.texture.take());
 		if let (Some(texture), Some(gl_owner)) = (texture, self.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade())) {
-			unsafe {
-				crate::core::glstatecache::delete_texture(&gl_owner, texture);
-			}
+			gl_owner.delete_device_texture(texture);
 		}
 		self.close_upload();
 	}

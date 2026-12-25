@@ -4,6 +4,7 @@
 //!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
 //! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
+//! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임과 아직 옮기지 않은 렌더 판이 쓴다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
@@ -16,8 +17,8 @@
 use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::gldevice::GlDevice;
-use crate::core::graphicsdevice::{DeviceLimits, FormatSupport, GraphicsDevice, TextureFormat};
+use crate::core::graphicsdevice::gldevice::{self, GlDevice};
+use crate::core::graphicsdevice::{DeviceLimits, FormatSupport, GraphicsDevice, SamplerDescriptor, SamplerHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureShape};
 use glow::HasContext;
 
 mod generated;
@@ -1195,6 +1196,257 @@ impl GlContext {
 			return crate::core::graphic::read_texture_binding(self);
 		}
 		unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(parameter) }
+	}
+}
+
+//==============================================================================
+// 텍스처와 샘플러의 앞단. (엔진이 부른다, 그래픽 장치로 하고 상태 캐시와 GPU 메모리 셈에 알린다)
+// - OpenGL 장치는 활성 유닛에 텍스처를 묶고 일한다. 그 묶음을 상태 캐시에 알리므로 기억이 어긋나지 않는다. 앞의 묶음을 GL 에 묻지 않는다.
+// - 짓거나 고친 뒤 그 텍스처가 묶여 있는지는 장치마다 다르다. 이어서 그릴 코드는 스스로 묶고, 앞의 묶음을 지켜야 하는 코드는 스스로 되돌린다.
+// - 행 맞춤(UNPACK_ALIGNMENT)은 부르는 쪽이 pixel_store_i32 로 정한 값을 그대로 쓴다. 행의 바이트가 4 의 배수가 아닐 때만 장치가 1 로 바꾼다.
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 텍스처 짓기.
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처. (꼴, 형식, 크기, 밉 단계, 샘플러, 처음 바이트)
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. (다 쓰면 delete_device_texture) 짓지 못하면 까닭.
+	//==============================================================================
+	#[track_caller]
+	pub(crate) fn create_device_texture(&self, descriptor: &TextureDescriptor) -> Result<GlTexture, String> {
+		let texture = match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.create_texture(descriptor)?
+			}
+		};
+		self.note_device_texture(texture, descriptor);
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// 텍스처의 한 네모에 바이트 쓰기.
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `region`: 네모. (밉 단계, 층, 왼쪽 아래, 크기)
+	/// - `format`: 바이트의 형식. (보통 텍스처의 형식, 반 정밀도 실수 텍스처에는 Rgba32Float 도 된다)
+	/// - `bytes`: 바이트. (첫 행이 아래)
+	/// - `row_byte_count`: 행 하나의 바이트. (압축 형식은 블록 한 줄)
+	//==============================================================================
+	pub(crate) fn write_device_texture(&self, texture: GlTexture, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.write_texture(texture, region, format, bytes, row_byte_count);
+				self.note_opengl_upload(device, texture);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처에 붙은 샘플러 바꾸기. (거르기, 감싸기, 이방성, 견주기, 읽을 밉 단계)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `sampler`: 새 값.
+	//==============================================================================
+	pub(crate) fn set_device_texture_sampler(&self, texture: GlTexture, sampler: &SamplerDescriptor) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_texture_sampler(texture, sampler);
+				self.note_opengl_upload(device, texture);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 0 단계로 나머지 밉 단계 짓기.
+	///
+	/// # 인자
+	/// - `texture`: 텍스처. (지을 때 usage.is_mipmap_generated 를 준 것)
+	//==============================================================================
+	pub(crate) fn generate_device_texture_mipmap(&self, texture: GlTexture) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.generate_mipmap(texture);
+				self.note_opengl_upload(device, texture);
+				if gpumemorytracker::is_enabled() {
+					gpumemorytracker::set_generated_mipmap(Some(texture), device.read_texture_target(texture));
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 텍스처 지우기. (묶여 있던 유닛은 빈다)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	//==============================================================================
+	pub(crate) fn delete_device_texture(&self, texture: GlTexture) {
+		gpumemorytracker::unregister(GpuMemoryKey::Texture(texture));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_texture(texture);
+			}
+		}
+		glstatecache::note_texture_deleted(self, texture);
+	}
+
+	//==============================================================================
+	/// 유닛에 따로 묶을 샘플러 짓기. (묶은 유닛에서는 텍스처에 붙은 샘플러를 이긴다)
+	///
+	/// # 인자
+	/// - `sampler`: 샘플러의 값.
+	///
+	/// # 돌려줌
+	/// 지은 샘플러. (다 쓰면 delete_device_sampler) 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn create_device_sampler(&self, sampler: &SamplerDescriptor) -> Result<SamplerHandle, String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				GraphicsDevice::create_sampler(device, sampler)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 샘플러 지우기.
+	///
+	/// # 인자
+	/// - `sampler`: 샘플러.
+	//==============================================================================
+	pub(crate) fn delete_device_sampler(&self, sampler: SamplerHandle) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				GraphicsDevice::delete_sampler(device, sampler);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 장치 밖에서 GL 로 지은 텍스처의 꼴과 지금 샘플러 알리기. (아직 GL 함수로 짓는 렌더 판의 텍스처를 앞단 함수로 고치기 전에)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `shape`: 꼴.
+	/// - `sampler`: 지금 걸린 샘플러. (모르면 None)
+	//==============================================================================
+	pub(crate) fn note_outside_texture(&self, texture: GlTexture, shape: TextureShape, sampler: Option<SamplerDescriptor>) {
+		self.read_opengl_device("note_outside_texture").note_outside_texture(texture, shape, sampler);
+	}
+
+	//==============================================================================
+	/// 지금 묶인 TEXTURE_2D 에 저장소와 바이트를 새로 정하기. (게임이 GL 로 짓고 묶은 텍스처, OpenGL 장치에만 있는 길)
+	///
+	/// # 인자
+	/// - `descriptor`: 저장소와 바이트. (꼴은 2D 한 장, 샘플러는 읽을 단계의 끝만 본다)
+	///
+	/// # 돌려줌
+	/// 바이트가 모자라거나 없는 형식이면 까닭.
+	//==============================================================================
+	pub(crate) fn define_bound_texture(&self, descriptor: &TextureDescriptor) -> Result<(), String> {
+		self.read_opengl_device("define_bound_texture").define_bound_texture(descriptor)?;
+		if gpumemorytracker::is_enabled() {
+			if let Some(texture) = self.read_tracked_texture(glow::TEXTURE_2D) {
+				track_texture_levels(texture, descriptor);
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 브라우저가 푼 ImageBitmap 으로 2D 텍스처 짓기. (웹의 OpenGL 장치에만 있는 길)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처. (크기는 그림의 크기)
+	/// - `image_bitmap`: 그림.
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. 짓지 못하면 까닭.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	#[track_caller]
+	pub(crate) fn create_device_texture_from_image_bitmap(&self, descriptor: &TextureDescriptor, image_bitmap: &web_sys::ImageBitmap) -> Result<GlTexture, String> {
+		let texture = self.read_opengl_device("create_device_texture_from_image_bitmap").create_texture_from_image_bitmap(descriptor, image_bitmap)?;
+		self.note_device_texture(texture, descriptor);
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// 그림 요소로 2D 텍스처 짓기. (박힌 색 프로필은 바꾸지 않는다, 웹의 OpenGL 장치에만 있는 길)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 텍스처. (크기는 그림의 크기)
+	/// - `image_element`: 다 받은 그림 요소.
+	///
+	/// # 돌려줌
+	/// 지은 텍스처. 짓지 못하면 까닭.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	#[track_caller]
+	pub(crate) fn create_device_texture_from_image_element(&self, descriptor: &TextureDescriptor, image_element: &web_sys::HtmlImageElement) -> Result<GlTexture, String> {
+		let texture = self.read_opengl_device("create_device_texture_from_image_element").create_texture_from_image_element(descriptor, image_element)?;
+		self.note_device_texture(texture, descriptor);
+		Ok(texture)
+	}
+
+	//==============================================================================
+	/// ImageBitmap 의 줄 띠를 2D 텍스처의 같은 줄에 쓰기. (웹의 OpenGL 장치에만 있는 길)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `region`: 띠.
+	/// - `format`: 텍스처의 형식.
+	/// - `image_bitmap`: 그림.
+	//==============================================================================
+	#[cfg(target_arch = "wasm32")]
+	pub(crate) fn write_device_texture_from_image_bitmap(&self, texture: GlTexture, region: &TextureRegion, format: TextureFormat, image_bitmap: &web_sys::ImageBitmap) {
+		let device = self.read_opengl_device("write_device_texture_from_image_bitmap");
+		device.write_texture_from_image_bitmap(texture, region, format, image_bitmap);
+		self.note_opengl_upload(device, texture);
+	}
+
+	//==============================================================================
+	/// 새로 지은 텍스처 알리기. (GPU 메모리 셈, 두 채널 기억, 상태 캐시)
+	//==============================================================================
+	#[track_caller]
+	fn note_device_texture(&self, texture: GlTexture, descriptor: &TextureDescriptor) {
+		glstatecache::note_texture_created(self, texture);
+		if gpumemorytracker::is_enabled() {
+			track_texture_levels(texture, descriptor);
+		}
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				self.note_opengl_upload(device, texture);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// OpenGL 장치가 텍스처를 짓거나 고치며 바꾼 상태를 상태 캐시에 알리기. (활성 유닛의 묶음과 행 맞춤)
+	//==============================================================================
+	fn note_opengl_upload(&self, device: &GlDevice, texture: GlTexture) {
+		glstatecache::note_texture_bound(self, device.read_texture_target(texture), Some(texture));
+		if let Some(alignment) = device.take_changed_unpack_alignment() {
+			glstatecache::note_pixel_store(self, glow::UNPACK_ALIGNMENT, alignment);
+		}
+	}
+}
+
+//==============================================================================
+/// 자리를 잡은 단계마다 GPU 메모리 셈에 바이트 적기.
+//==============================================================================
+fn track_texture_levels(texture: GlTexture, descriptor: &TextureDescriptor) {
+	let internal_format = gldevice::read_internal_format(descriptor.format);
+	for level in 0..gldevice::read_defined_level_count(descriptor) {
+		let (image_target_range, depth) = gldevice::list_level_images(descriptor.shape, level);
+		let [width, height] = gldevice::read_level_size(descriptor.size, level).map(|length| length as i32);
+		for image_target in image_target_range {
+			gpumemorytracker::set_texture_level(Some(texture), image_target, level as i32, internal_format, width, height, depth.unwrap_or(1) as i32, 0);
+		}
 	}
 }
 

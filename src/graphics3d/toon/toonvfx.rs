@@ -37,7 +37,9 @@ use crate::base::seededrandom::SeededRandom;
 use crate::base::vector2::Vector2;
 use crate::misc::shaker::{Shaker, ShakerOptions};
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
+use crate::graphics3d::renderer3d::create_on_unit;
 use crate::core::qualitysettings::QualityItem;
 use std::cell::Cell;
 use crate::graphics3d::toon::meshbuilder::read_color_values;
@@ -1818,29 +1820,21 @@ impl ToonVfx {
 		paint_ramps(&mut pixels, &self.ramp_list);
 		self.is_ramp_dirty = false;
 		unsafe {
-			let is_new = self.atlas_texture.is_none();
-			let atlas_texture = match self.atlas_texture {
-				Some(atlas_texture) => {
-					atlas_texture
-				}
-				None => {
-					crate::core::glstatecache::create_texture(gl).ok()?
-				}
-			};
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + VFX_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(atlas_texture));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, ATLAS_WIDTH as i32, ATLAS_HEIGHT as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-			if is_new {
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			}
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			self.atlas_texture = Some(atlas_texture);
 		}
+		let size = [ATLAS_WIDTH as u32, ATLAS_HEIGHT as u32];
+		self.atlas_texture = create_on_unit(gl, VFX_TEXTURE_UNIT, || match self.atlas_texture {
+			Some(atlas_texture) => {
+				gl.write_device_texture(atlas_texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size }, TextureFormat::Rgba8Unorm, &pixels, ATLAS_WIDTH * 4);
+				Some(atlas_texture)
+			}
+			None => {
+				gl.create_device_texture(&TextureDescriptor {
+					initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&pixels] }),
+					..TextureDescriptor::new_plane("ToonVfxAtlas", TextureFormat::Rgba8Unorm, size, SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge))
+				}).ok()
+			}
+		});
 		self.atlas_pixels = Some(pixels);
 		self.atlas_texture
 	}
@@ -3131,7 +3125,7 @@ impl ToonVfx {
 				shader_program.destroy(gl);
 			}
 			if let Some(atlas_texture) = self.atlas_texture.take() {
-				crate::core::glstatecache::delete_texture(gl, atlas_texture);
+				gl.delete_device_texture(atlas_texture);
 			}
 		}
 	}
