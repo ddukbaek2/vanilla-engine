@@ -202,7 +202,7 @@ use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_unlit_shader, DI
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
-use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS, SHADER_VARIANT_KEY_SCALE};
+use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS, SHADER_VARIANT_KEY_SCALE};
 use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
@@ -2725,20 +2725,10 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 		};
 		fragment_defines.push_str(&format!("#define {}\n", define_name));
 	}
-	let pick = |chunk: Option<&str>, fallback: &'static str| -> String {
-		match chunk {
-			Some(chunk) if !chunk.is_empty() => {
-				String::from(chunk)
-			}
-			_ => {
-				String::from(fallback)
-			}
-		}
-	};
-	let vertex_chunk = pick(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
-	let uniform_chunk = material.map(|material| String::from(material.get_uniform_chunk())).unwrap_or_default();
-	let surface_chunk = pick(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
-	let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
+	let vertex_chunk = read_material_chunk(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
+	let uniform_chunk = read_material_chunk(material.map(|material| material.get_uniform_chunk()), "");
+	let surface_chunk = read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
+	let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 	let instance_chunk = instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
 	let vertex_struct_chunk = if is_morphed { format!("{}{}", TOON_MORPH_GLSL, MORPH_VERTEX_STRUCT_CHUNK) } else { String::from(VERTEX_STRUCT_CHUNK) };
 	let vertex_head = format!("{}{}{}{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, vertex_struct_chunk, vertex_chunk);

@@ -20,7 +20,7 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
 use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_SAMPLER_NAME, REFLECTION_PROBE_SAMPLER_NAME};
 use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
 use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
-use crate::graphics3d::shader::{IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
+use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source};
@@ -516,18 +516,8 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		return None;
 	}
 	let color_space = request.color_space.unwrap_or_else(read_engine_color_space);
-	let pick = |chunk: Option<&str>, fallback: &'static str| -> String {
-		match chunk {
-			Some(chunk) if !chunk.is_empty() => {
-				String::from(chunk)
-			}
-			_ => {
-				String::from(fallback)
-			}
-		}
-	};
 	let material = request.material;
-	let vertex_chunk = pick(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
+	let vertex_chunk = read_material_chunk(material.map(|material| material.get_vertex_chunk()), DEFAULT_VERTEX_CHUNK);
 	let instance_chunk = request.instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
 	// 값 그대로 올린 색 텍스처의 풀기, 꼭짓점 색, 알파 읽지 않기, 디졸브는 재질 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다)
 	let is_material_keyword_enabled = |name: &str| request.material_keyword_mask.is_some_and(|material_keyword_mask| material_keyword_mask != u32::MAX && material_keyword_mask & shader.read_material_keyword_bit(name) != 0);
@@ -586,8 +576,8 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		let fragment_shader = format!("#version 300 es\n{}{}", write_defines(&depth_define_list), DEPTH_ALPHA_TEST_FRAGMENT_CHUNK);
 		return Some(ShaderPassSources { vertex_shader: add_color_space_define(&format!("{}{}", vertex_head, read_vertex_body(DEPTH_ALPHA_TEST_VERTEX_BODY)), color_space), fragment_shader: read_depth_fragment(&fragment_shader), attribute_locations });
 	}
-	let uniform_chunk = material.map(|material| material.get_uniform_chunk()).unwrap_or("");
-	let surface_chunk = pick(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
+	let uniform_chunk = read_material_chunk(material.map(|material| material.get_uniform_chunk()), "");
+	let surface_chunk = read_material_chunk(material.map(|material| material.get_surface_chunk()), DEFAULT_SURFACE_CHUNK);
 	let mut fragment_shader = String::from("#version 300 es\n");
 	if request.is_ambient_occlusion && is_lit {
 		fragment_shader.push_str("#define TOON_AMBIENT_OCCLUSION\n");
@@ -605,18 +595,18 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 	}
 	let main_head_chunk = if is_dissolved { format!("{}{}", DISSOLVE_HEAD_GLSL, replace_shader_anchor(FRAGMENT_MAIN_HEAD_CHUNK, DISSOLVE_SURFACE_ANCHOR, &format!("{}{}", DISSOLVE_SURFACE_ANCHOR, DISSOLVE_SURFACE_GLSL))) } else { String::from(FRAGMENT_MAIN_HEAD_CHUNK) };
 	if is_lit {
-		let light_chunk = pick(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
+		let light_chunk = read_material_chunk(material.map(|material| material.get_light_chunk()), DEFAULT_LIGHT_CHUNK);
 		let plain_lighting_chunk = read_lit_lighting_chunk(is_harmonics, is_reflection, probe_features);
 		let lighting_chunk = if is_occlusion_color { insert_lit_occlusion_color(&plain_lighting_chunk) } else { plain_lighting_chunk };
 		let lit_uniform_chunk = if is_shadow_extinction { replace_shader_anchor(LIT_UNIFORM_CHUNK, "uniform sampler2DShadow shadowTexture;\n", "uniform highp sampler2D shadowTexture;\n") } else { String::from(LIT_UNIFORM_CHUNK) };
 		let lit_model_chunk = if is_reflection_share { replace_shader_anchor(lit_model_glsl!(), LIT_REFLECTED_LIGHT_ANCHOR, LIT_REFLECTED_LIGHT_GLSL) } else { String::from(lit_model_glsl!()) };
 		let tail_chunk = if is_reflection_share { read_reflection_share_tail(!is_harmonics && !is_reflection && probe_features.is_none()) } else { String::from(FRAGMENT_MAIN_TAIL_CHUNK) };
-		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, &main_head_chunk, LIT_MAIN_CHUNK, &tail_chunk] {
+		for chunk in [tangent_normal_glsl!(), &lit_uniform_chunk, "#ifdef MESH_SHADOW\n", if is_character_shadow || is_shadow_extinction { SHADOW_REGION_GLSL } else { SUN_SHADOW_CHUNK }, "#endif\n", AMBIENT_OCCLUSION_CHUNK, if is_occlusion_color { AMBIENT_OCCLUSION_COLOR_GLSL } else { "" }, &lit_model_chunk, additional_lighting_glsl!(), &lighting_chunk, &uniform_chunk, &surface_read_chunk, &surface_chunk, &light_chunk, &main_head_chunk, LIT_MAIN_CHUNK, &tail_chunk] {
 			fragment_shader.push_str(chunk);
 		}
 	}
 	else {
-		for chunk in [uniform_chunk, &surface_read_chunk, &surface_chunk, &main_head_chunk, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
+		for chunk in [uniform_chunk.as_str(), &surface_read_chunk, &surface_chunk, &main_head_chunk, UNLIT_MAIN_CHUNK, FRAGMENT_MAIN_TAIL_CHUNK] {
 			fragment_shader.push_str(chunk);
 		}
 	}

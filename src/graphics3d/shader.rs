@@ -721,6 +721,21 @@ thread_local! {
 }
 
 //==============================================================================
+/// 이어 붙일 재질의 셰이더 조각 읽기. (없거나 비었으면 처음 글)
+/// - 줄바꿈 없이 끝난 조각은 줄을 닫아 준다. 바로 뒤에 붙는 글이 #ifdef 로 시작하거나 조각이 // 주석으로 끝나면 셰이더가 지어지지 않는다.
+//==============================================================================
+pub(crate) fn read_material_chunk(chunk: Option<&str>, fallback: &str) -> String {
+	match chunk {
+		Some(chunk) if !chunk.is_empty() => {
+			if chunk.ends_with('\n') { String::from(chunk) } else { format!("{}\n", chunk) }
+		}
+		_ => {
+			String::from(fallback)
+		}
+	}
+}
+
+//==============================================================================
 /// 이름으로 셰이더 찾기. (원본 ShaderLibrary, 엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit" 은 처음 쓸 때 넣는다)
 /// - 같은 이름을 다시 넣으면 새 것으로 바뀐다. (이미 짓은 렌더러는 그대로 자기 셰이더를 쓴다)
 ///

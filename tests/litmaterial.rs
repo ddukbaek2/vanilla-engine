@@ -12,11 +12,12 @@
 //! - 7. 옛 Material: LitMaterial 과 같은 타입이고 Material::new(program), set_texture, set_base_color_factor, create_instance, destroy 가 그대로 돈다. 스킨 모형(fox.glb)에 값으로 지은 LitMaterial 을 걸어도 그려진다.
 //! - 8. 스킨 모형의 장면 빛: SkinnedModelRenderer 의 LightEnvironment 에 점광을 두면 밝아지고, 아틀라스를 받으면 벽 뒤의 여우에는 그 빛이 닿지 않으며, 점광을 빼면 처음 화면으로 돌아온다.
 //! - 9. 거리 안개: 원근 카메라(y = 0 의 화소 자리가 직교와 같은 시야각)에서 끝 거리를 넘은 Lit 과 Unlit 은 안개 색이고, 반쯤 든 Unlit 은 반씩 섞인다. 안개 받음을 끈 재질과 툰은 그대로다.
+//! - 10. 줄바꿈 없이 주석으로 끝나는 셰이더 조각: 툰, Lit, Unlit 이 모두 지어지고, 아무 일도 하지 않는 조각이라 조각 없이 그린 것과 바이트까지 같다.
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 그린다. GL 컨텍스트를 짓지 못하면 실패한다.
 //! - 실행: cargo test --test litmaterial
 //==============================================================================
 use std::rc::Rc;
-use vanilla::{create_box_geometry, CullMode, DrawQueue3D, Engine, EngineConfiguration, GlContext, LitMaterial, LitMaterialOptions, Material, Matrix4, MeshBuilder, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonBufferUsage, ToonDrawOptions, ToonInstance, ToonLightModel, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
+use vanilla::{create_box_geometry, CullMode, DrawQueue3D, Engine, EngineConfiguration, GlContext, LitMaterial, LitMaterialOptions, Material, Matrix4, MeshBuilder, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonBufferUsage, ToonDrawOptions, ToonInstance, ToonLightModel, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
 
 const WIDTH: usize = 160;
 const HEIGHT: usize = 120;
@@ -548,6 +549,32 @@ fn main() {
 	assert!(fox_light > green_sum[1] * 0.2, "시험 실패: 점광이 여우를 밝힘 ({} → {})", green_sum[1], lit_sum[1]);
 	assert!(shadowed_sum[1] - green_sum[1] < fox_light * 0.02, "시험 실패: 벽 뒤의 여우에는 점광이 닿지 않음 ({})", shadowed_sum[1]);
 	assert_eq!(plain_sum, green_sum, "시험 실패: 점광을 빼면 처음 화면");
+	// 10. 줄바꿈 없이 끝나는 셰이더 조각.
+	renderer.set_light([-0.3, -1.0, -0.2], SUN_COLOR, SKY_COLOR, [0.1, 0.1, 0.1]);
+	let read_chunks = |surface_type: &str, lighting_type: &str| ToonMaterialChunks {
+		name: String::new(),
+		uniform_chunk: String::from("uniform float unusedValue; // unusedValue"),
+		surface_chunk: format!("void applySurface(inout {} surface) {{}} // applySurface", surface_type),
+		light_chunk: format!("void applyLight({} surface, inout {} lighting) {{}} // applyLight", surface_type, lighting_type),
+		vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) {} // applyVertex"),
+	};
+	let toon_chunk_material = ToonMaterial::new(read_chunks("ToonSurface", "ToonLighting"));
+	let create_lit = |chunks: ToonMaterialChunks| LitMaterial::new_with_options(LitMaterialOptions { base_color_factor: BASE_COLOR, metallic_factor: 0.25, roughness_factor: 0.65, uniform_chunk: chunks.uniform_chunk, surface_chunk: chunks.surface_chunk, light_chunk: chunks.light_chunk, vertex_chunk: chunks.vertex_chunk, ..LitMaterialOptions::default() });
+	let create_unlit = |chunks: ToonMaterialChunks| UnlitMaterial::new(UnlitMaterialOptions { base_color_factor: BASE_COLOR, uniform_chunk: chunks.uniform_chunk, surface_chunk: chunks.surface_chunk, vertex_chunk: chunks.vertex_chunk, ..UnlitMaterialOptions::default() });
+	let (lit_plain_material, lit_chunk_material) = (create_lit(ToonMaterialChunks::default()), create_lit(read_chunks("Surface", "Lighting")));
+	let (unlit_plain_material, unlit_chunk_material) = (create_unlit(ToonMaterialChunks::default()), create_unlit(read_chunks("Surface", "Lighting")));
+	for (name, plain_options, chunk_options) in [
+		("toon", ToonDrawOptions::default(), ToonDrawOptions { material: Some(&toon_chunk_material), ..ToonDrawOptions::default() }),
+		("lit", with_material(&lit_plain_material), with_material(&lit_chunk_material)),
+		("unlit", with_material(&unlit_plain_material), with_material(&unlit_chunk_material)),
+	] {
+		let mut draw_plate = |options: ToonDrawOptions| target.draw(gl, &mut renderer, |renderer| renderer.draw_mesh(gl, &plate_mesh, &Matrix4::create_translation(0.0, -0.05, 0.0), options));
+		let plain_pixels = draw_plate(plain_options);
+		let chunk_pixels = draw_plate(chunk_options);
+		assert!(read_pixel(&plain_pixels, 0.0, 0.0)[0] > 0.1, "시험 실패: {} 판이 그려짐", name);
+		let different_count = plain_pixels.iter().zip(&chunk_pixels).filter(|(plain, chunk)| plain != chunk).count();
+		assert_eq!(different_count, 0, "시험 실패: {} 의 줄바꿈 없이 끝나는 조각이 지어지고 화면은 조각 없이 그린 것과 같음", name);
+	}
 	let error = unsafe { gl.get_error() };
 	assert_eq!(error, 0, "시험 실패: GL 오류");
 	println!("litmaterial: 격자 {:.5}, 점광 {:.5}, 텍스처 {:.5}, 그림자 {:?}, 인스턴스 {:?}, 여우 {:?}", grid_error, point_error, textured_error, shadow_list, instance_report, [green_sum[1], lit_sum[1], shadowed_sum[1]]);
