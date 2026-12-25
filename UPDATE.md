@@ -127,6 +127,12 @@
 - 그림자 깊이를 렌더러의 그리기 줄이나 그림자 패스 없이 직접 그리는 코드는 ShadowMap::update_light_matrix 와 ShadowAtlas::update_lights 를 begin_render 앞에서 부른다. 받는 렌더러가 begin_render 를 부른 때의 빛으로 그 깊이를 읽는다. 문서와 예제의 차례가 원래 이렇고, 그 차례면 바꿀 것이 없다. (원본과 같음)
 - ToonDrawOptions 에 칸 cull_mode(None), is_alpha_ignored(false), LineDrawOptions 에 칸 cull_mode(None), ToonMaterialRange 에 칸 draw_options(None), ToonGlbReadOptions 에 칸 is_material_followed(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default(), ..LineDrawOptions::default(), ..ToonMaterialRange::default(), ..ToonGlbReadOptions::default() 를 붙인다. (상수로 짓던 ToonGlbReadOptions 는 is_material_followed: false 를 적는다)
 - 0.4.3 에서 담아 두기만 하던 ToonMaterial 의 set_cull_mode 를 툰 그리기가 따른다. ToonMaterial 에 Front 나 Off 를 적어 둔 게임은 뒷면이 보이니 값을 확인한다. 적지 않았으면(처음 값 Back) 전과 같다. (원본과 같음)
+- 라이트맵과 라이트 프로브로 ToonDrawOptions 에 칸 lightmap_index(None), lightmap_scale_offset([1.0, 1.0, 0.0, 0.0]), is_lightmap_static(false), probe_anchor(None)이, ToonPointLight 에 칸 bake_mode(LightBakeMode::Realtime)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonDrawOptions::default(), ..ToonPointLight::default() 를 붙인다.
+- 화면 공간 반사의 재질 판으로 LineDrawOptions 에 칸 screen_reflection, metallic_roughness_texture, glossiness_texture, specular_texture(모두 None)가, PostProcessStackPrewarmOptions 에 칸 is_screen_reflection_textured(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..LineDrawOptions::default(), ..PostProcessStackPrewarmOptions::default() 를 붙인다. ScreenOutline::get_line_target 이 주는 LineTarget 에 칸 material_framebuffer, material_texture, is_material_drawn 이 늘었다(읽기만 하는 코드는 바꿀 것이 없다).
+- QualityValues 에 칸 ambient_occlusion_method(AmbientOcclusionMethod::Standard)가, QualityItem 과 QualityValue 에 갈래 AmbientOcclusionMethod 가 늘었다. QualityItem::ALL 의 길이가 37 에서 46 으로 바뀌었다. 배열 타입에 길이를 적어 둔 코드는 &[QualityItem] 로 받는다.
+- ToonTextureOptions 에 칸 is_streamed(false)가 늘었다. 칸을 모두 적어 짓던 코드는 ..ToonTextureOptions::default() 를 붙인다.
+- PageEvent 에 갈래 UserChanged, PlatformType 에 갈래 Console, IndirectSource 에 갈래 Environment 가 늘었다. 모든 갈래를 적은 match 는 나머지 갈래(_)를 더한다.
+- 초안(experimental)의 ShapeDefinition2D 와 ChainDefinition2D 에 칸 rolling_resistance(0.0)가 늘었다. 칸을 모두 적어 짓던 코드는 Default 로 나머지를 채운다.
 
 # 0.4.3 (2026-12-23)
 
