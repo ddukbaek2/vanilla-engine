@@ -1,6 +1,6 @@
 # Authoring Tools and Files Shared by Both Engines
 
-This chapter covers how the Rust version loads files made by the authoring tools that come with the original vanilla.js. The Rust version has no editors of its own. It reads the files saved by the vanilla.js editors and command-line tools in the same format as the original. It walks through the UI Editor's `.uiasset.json`, the Timeline Editor's `.timeline.json`, the Particle Editor's `.vfx.json`, and the Visual Editor's `.scene.json` and `.prefab.json`, and ends with other files both engines share, such as sprite atlases, language files, font lists, and saved values. The tool list and where to open each tool are in the "Tools" chapter.
+This chapter covers how the Rust version loads files made by the authoring tools that come with the original vanilla.js. The Rust version has no editors of its own. It reads the files saved by the vanilla.js editors and command-line tools in the same format as the original. It walks through the UI Editor's `.uiasset.json`, the Timeline Editor's `.timeline.json`, the Particle Editor's `.vfx.json`, the Visual Editor's `.scene.json` and `.prefab.json`, and the Scene Viewer's `.scene3d.json`, and ends with other files both engines share, such as sprite atlases, language files, font lists, and saved values. The tool list and where to open each tool are in the "Tools" chapter.
 
 ## Tools and files
 
@@ -10,6 +10,7 @@ This chapter covers how the Rust version loads files made by the authoring tools
 | Timeline Editor | [Open](https://vanillapunch.com/tools/editor/timelineeditor/) | `.timeline.json` (default name `titlecard.timeline.json`) | `Timeline::load_from_text`, `load_from_url`, `create_from_json_asset` |
 | Particle Editor | [Open](https://vanillapunch.com/tools/editor/particleeditor/) | `.vfx.json` (default name `effect.vfx.json`) | `ParticleSystem::apply_description` |
 | Visual Editor | [Open](https://vanillapunch.com/tools/editor/visualeditor/) | `scenes/*.scene.json`, `prefabs/*.prefab.json` | `UIDocument::from_json_text` |
+| Scene Viewer | [Open](https://vanillapunch.com/tools/editor/sceneviewer/) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" chapter) |
 
 - Each editor is `tools/<tool name>/<tool name>.html` in the [vanilla.js repository](https://github.com/ddukbaek2/vanilla.js). It is a build that bundles the engine into one file, so it works when opened as a file without a server.
 - The UI Editor, Timeline Editor, and Particle Editor save through a browser download. The Visual Editor writes straight into a folder opened with the folder picker in Chromium-based browsers, and uses a download in other browsers.
@@ -434,6 +435,24 @@ assert_eq!(node_tree[coin_ids[2]].get_local_position().x, 440.0);
 
 `VisualAsset` reads scenes and prefabs saved by the Visual Editor (`.scene.json`, `.prefab.json`, in `UIDocument` form) and holds a `Visual` that carries the document. `VisualAsset::load(engine, path)` returns a load handle you can await; if the download fails or the document form (a JSON object with root) is wrong, it stays not loaded. Downloaded bytes also work with `load_from_bytes`, and text with `VisualAsset::create_visual_from_text`. `Visual::create_node(&mut document, &mut node_tree)` builds a new node tree from the document, sets the root's local position to `location`, and returns that root. (`Ok(None)` without a document, `Err` for a wrong document form; the caller attaches it to the parent it wants) This is the same as the original `VisualAsset` and `Visual.createNode`.
 
+## Opening 3D scene files in the Scene Viewer
+
+The Scene Viewer is a web tool that shows one 3D scene file (`.scene3d.json`) and one model file, lets you edit them, and downloads the result as a scene file. Both engines share it, and it lives in the vanilla.js repository. It has the engine inside, so it also opens from a file without a server. Opened from a file it cannot read by address, so drop the files onto it. The Rust version reads the same scene file with `Scene3D` and draws the same picture. The shape of the scene file and how a game reads it are in the "3D scene files" section of the "3D" chapter.
+
+Address tails choose what to show. All of them are optional.
+
+| Tail | Meaning |
+| --- | --- |
+| `scene` | the address of a scene file, or the name of a default scene (`studio`, `toon`, `realistic`) |
+| `model` | the address of a model. It is put in the empty slot (`isSlot`) of the scene, and in a scene with no slot an object is added for it |
+| `clip`, `time` | the name of the clip to play and the time (seconds) to stop at. Omitted, the model stays in its default pose |
+| `lang` | the language of the tool (`ko`, `en`) |
+| `capture` | with `1` it draws on the whole window with no controls. After the models and textures are read and the shaders are built it freezes the picture and sets `window.__sceneReady` to true, and if reading fails it puts the message in `window.__sceneError` |
+
+- Drag and drop: `.scene3d.json` (with the models and textures it lists, a whole folder also works), `.glb` and `.vrm` (into the slot), `.hdr` (as the environment). Changing to another scene keeps the model you put in.
+- Controls: drag to orbit, right drag or shift drag to pan, wheel and two fingers to zoom, double click or `F` to fit the model. The right panel edits animation, camera field of view, sun, environment, and post-processing.
+- Download: everything you changed is held in the scene document and goes into the downloaded `.scene3d.json`. A team's scene file is made by copying and editing a default scene (`tools/sceneviewer/scenes` in the vanilla.js repository).
+
 ## Other files shared by both engines
 
 | File | Made by | Where the Rust version reads it |
@@ -513,4 +532,4 @@ The vanilla.js command-line tools run on Node.js, and of their outputs the Rust 
 
 ## Related types
 
-UIDocument, UIDocumentSaveContext, UIDocumentLoadContext, NodeTree, TextAsset, JsonAsset, ImageAsset, Image, Timeline, TimelineTarget, TimelineMarker, ParticleSystem, WorldNode, UIButton, UILabel, UIInputField, UIScrollBar, UISnapScrollView, Visual, VisualAsset, SpriteAtlas, SpriteAtlasLoadHandle, AudioAsset, AssetLoader
+UIDocument, UIDocumentSaveContext, UIDocumentLoadContext, NodeTree, TextAsset, JsonAsset, ImageAsset, Image, Timeline, TimelineTarget, TimelineMarker, ParticleSystem, WorldNode, UIButton, UILabel, UIInputField, UIScrollBar, UISnapScrollView, Visual, VisualAsset, Scene3D, SpriteAtlas, SpriteAtlasLoadHandle, AudioAsset, AssetLoader
