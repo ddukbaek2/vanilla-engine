@@ -13,7 +13,7 @@
 //!   "Defines how deep light will penetrate inside the model for the shadow map occluder distance.", "A value of 1 means that exp(-1)=36% of the energy will remain after 1 meter."
 //==============================================================================
 use crate::graphics3d::environmentlight::replace_shader_anchor;
-use crate::graphics3d::humanskinrenderer::{skin_shadow_factor_glsl, read_skin_shadow_region_glsl};
+use crate::graphics3d::skinshader::{read_skin_shadow_region_glsl, skin_shadow_factor_glsl};
 use crate::graphics3d::litshader::{read_skinned_shadow_region_glsl, skinned_shadow_factor_glsl};
 
 

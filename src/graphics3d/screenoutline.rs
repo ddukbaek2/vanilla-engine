@@ -1928,13 +1928,16 @@ impl ScreenOutline {
 		let mut opacity_texture = None;
 		if let Some(mesh_material) = options.mesh_material {
 			opacity *= mesh_material.read_mesh_opacity();
+			let mut material_texture = None;
 			for (uniform_name, texture) in mesh_material.read_mesh_texture_list() {
 				match uniform_name.as_ref() {
-					"baseColorTexture" => base_color_texture = base_color_texture.or(texture),
+					// 알파 칸에 담은 오파시티 맵(SkinMaterial)은 바탕색 텍스처의 자리로 읽는다. (이 판은 그 텍스처의 알파만 읽는다)
+					"baseColorTexture" | "opacityAlphaTexture" => material_texture = texture,
 					"opacityTexture" => opacity_texture = texture,
 					_ => {}
 				}
 			}
+			base_color_texture = base_color_texture.or(material_texture);
 		}
 		else if base_color_texture.is_some() {
 			box_projection_scale = options.box_projection_scale.max(0.0);

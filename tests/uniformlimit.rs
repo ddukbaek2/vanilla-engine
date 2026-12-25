@@ -14,6 +14,7 @@
 //!   몸 조각 셰이더는 머티리얼 텍스처(유니폼 조각의 sampler, 8 개까지)까지 세어, 렌더러의 셈(read_toon_solid_sampler_count)이 링크한 프로그램의 활성 샘플러 수와 같은지 보고(맥 밖에서는 드라이버가 안 쓰는 샘플러를 빼기도 해 셈이 모자라지 않는지 보고)
 //!   한도(TOON_MAXIMUM_SOLID_SAMPLERS 16)를 넘는 조합은 짓지 않는다. (렌더러도 짓지 않고 그 그리기를 건너뛴다)
 //!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit", 꼴 없는 그리기인 것과 아닌 "vanilla/legacyLit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다. 스킨 모형과 사람 피부의 캐릭터 그림자 칸과 그림자 꿰뚫음을 같이 켠 변형도 거르기 셋으로 짓는다.
+//!   사람 피부의 메시 꼴("vanilla/skinMesh")은 부위마다 읽는 텍스처를 다 준 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠, 프로브마다, 피부는 표면 아래 흐림 패스까지, 스킨 모형 꼴은 부위마다 짓는다. 표면 아래 흐림의 패스(set_subsurface_scattering)도 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
 //!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
@@ -544,6 +545,44 @@ fn main() {
 		}
 	});
 	let region_skinned_program_count = COUNT_LIST.with(|count_list| count_list.borrow().len()) - region_skinned_start;
+	// 사람 피부의 메시 꼴과 스킨 모형 꼴. (부위마다, 메시 꼴의 장면 키워드는 렌더러가 한도 안으로 덜어 내는 만큼만)
+	let skin_program_start = COUNT_LIST.with(|count_list| count_list.borrow().len());
+	let skin_mesh_shader = ShaderLibrary::find("vanilla/skinMesh").expect("메시 꼴 피부 셰이더");
+	let skin_part_list: [&[&str]; 8] = [
+		&["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "specularTexture", "skinDetail", "skinMicro", "skinWrinkle", "skinLayerNormal", "skinLayerColor"],
+		&["baseTexture", "normalMap", "opacityTexture", "alphaTest", "dissolve", "vertexColor", "encodedColorTexture"],
+		&["skinEye", "baseTexture", "normalMap", "skinLayerNormal", "skinLayerColor"],
+		&["skinHair", "baseTexture", "alphaTest", "skinLayerNormal"],
+		&["skinHair", "skinFringe", "baseTexture", "skinLayerNormal"],
+		&["skinFacialHair", "baseTexture", "alphaTest", "skinLayerNormal"],
+		&["skinOcclusion", "baseTexture"],
+		&["skinFluid", "baseTexture"],
+	];
+	for (part_index, material_name_list) in skin_part_list.into_iter().enumerate() {
+		for filter_name_list in [&["softShadow", "shadowCompare"][..], &["shadowCompare"], &["softShadow"]] {
+			let mut scene_name_list = vec!["shadow", "pointLights", "localShadow", "fillLight", "fog", "characterShadow", "shadowExtinction", "environmentReflection", "reflectionProbe", "reflectionProbeBlending", "reflectionProbeBoxProjection", "ambientOcclusionColor"];
+			scene_name_list.extend(filter_name_list);
+			let base_request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), material_keyword_mask: Some(skin_mesh_shader.read_material_keyword_mask(material_name_list).expect("재질 키워드")), scene_keyword_mask: Some(skin_mesh_shader.read_scene_keyword_mask(&scene_name_list).expect("장면 키워드")), ..ShaderProgramRequest::default() };
+			for (request_name, request) in [
+				("환경과 모서리 어둠", ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, is_ambient_occlusion: true, ..base_request }),
+				("라이트 프로브와 모프", ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, is_morphed: true, is_lod_faded: true, ..base_request }),
+				("인스턴스 꼴", ShaderProgramRequest { instance_layout: Some(&mesh_instance_layout), color_space: Some(ColorSpace::Linear), ..base_request }),
+				("표면 아래 흐림", ShaderProgramRequest { pass: Some(ShaderPass::Subsurface), indirect_mode: IndirectMode::LightProbe, is_ambient_occlusion: true, is_morphed: true, ..base_request }),
+				("알파 시험 그림자", ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, is_morphed: true, ..base_request }),
+			] {
+				let sources = skin_mesh_shader.read_program_sources(&request).expect("피부 소스");
+				mesh_program_list.push(with_label(&format!("vanilla/skinMesh {} {} {:?}", part_index, request_name, filter_name_list), || ShaderProgram::create_with_attribute_locations(gl, &sources.vertex_shader, &sources.fragment_shader, &sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect::<Vec<(&str, u32)>>()).expect("피부 프로그램 링크")));
+			}
+		}
+	}
+	with_label("부위마다의 피부 렌더러", || {
+		let mut part_skin_renderer = HumanSkinRenderer::new(gl).expect("피부 렌더러");
+		for shading_mode in [vanilla::SKIN_SHADING_EYE, vanilla::SKIN_SHADING_HAIR, vanilla::SKIN_SHADING_FACIALHAIR, vanilla::SKIN_SHADING_OCCLUSION, vanilla::SKIN_SHADING_FLUID] {
+			part_skin_renderer.set_material_shading(&std::rc::Rc::new(LitMaterial::new_with_options(LitMaterialOptions::default())), shading_mode);
+		}
+		part_skin_renderer.prewarm(&[ShadowFilter::Hard, ShadowFilter::Pcss16]).wait(gl, &mut part_skin_renderer);
+	});
+	let (skin_program_count, worst_skin_samplers) = COUNT_LIST.with(|count_list| (count_list.borrow().len() - skin_program_start, count_list.borrow()[skin_program_start..].iter().map(|count| count.fragment_samplers).max().unwrap_or(0)));
 	// 툰 후처리 합성 갈래. (곡선마다 색 표를 건 것과 뺀 것, 합성은 처음 쓸 때 지어 한 프레임씩 그린다)
 	let mut post_process = with_label("툰 후처리", || ToonPostProcess::new(gl, 16, 16).expect("툰 후처리"));
 	let color_lookup = vanilla::ToonColorLookup { size: 2, data: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], domain_minimum: [0.0; 3], domain_maximum: [1.0; 3], title: None };
@@ -596,6 +635,12 @@ fn main() {
 			prewarm.wait(gl, &mut post_process);
 		});
 	}
+	// 표면 아래 흐림. (흐리기와 더하기)
+	post_process.set_subsurface_scattering(&vanilla::SubsurfaceScatteringSettings { is_enabled: true, ..vanilla::SubsurfaceScatteringSettings::default() });
+	with_label("툰 후처리 표면 아래 흐림", || {
+		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+		prewarm.wait(gl, &mut post_process);
+	});
 	let error = unsafe { count_gl.get_error() };
 
 	let count_list = COUNT_LIST.with(|count_list| std::mem::take(&mut *count_list.borrow_mut()));
@@ -633,6 +678,8 @@ fn main() {
 	check(&mut check_count, joint_program_count >= 40, format!("뼈 행렬 블록(JointBlock)을 쓰는 프로그램 수 ({})", joint_program_count));
 	check(&mut check_count, mesh_program_count == 72, format!("셰이더를 든 재질의 메시 꼴 프로그램 72 개 ({})", mesh_program_count));
 	check(&mut check_count, worst_mesh_samplers == 16, format!("모두 켠 메시 꼴 Lit 의 조각 샘플러 16 개 (텍스처 8, 디졸브 마스크, 해 그림자, 점광 그림자, 모서리 어둠, 환경 반사, 반사 프로브, 라이트맵 둘, {})", worst_mesh_samplers));
+	check(&mut check_count, skin_program_count == 147, format!("사람 피부의 메시 꼴 120 개와 스킨 모형 꼴 27 개 (생성 때 넷, 그림자 거르기 셋 x 부위와 옅은 가장자리 여덟에서 생성 때 지은 기본 하나를 뺀 스물셋, {})", skin_program_count));
+	check(&mut check_count, (15..=16).contains(&worst_skin_samplers), format!("텍스처를 다 준 피부의 조각 샘플러가 한도 안 ({})", worst_skin_samplers));
 	check(&mut check_count, lit_skinned_program_count == 3, format!("빛을 더한 스킨 모형 변형 3 개 (그림자 거르기 셋, {})", lit_skinned_program_count));
 	check(&mut check_count, region_skinned_program_count == 6, format!("캐릭터 칸과 그림자 꿰뚫음을 받는 스킨 모형과 사람 피부 변형 6 개 ({})", region_skinned_program_count));
 	let mut worst_vertex_samplers = 0;

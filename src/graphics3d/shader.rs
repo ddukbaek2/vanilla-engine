@@ -3,10 +3,10 @@
 //! - Shader: 셰이딩 모형 하나의 소스 짓기와 키워드 변형 규칙. (유니티 Shader, 고도 Shader 와 같은 자리)
 //!   재질 키워드(shader_feature, 재질이 켜고 끔)와 장면 키워드(multi_compile, 렌더러가 빛과 그림자를 보고 켬)를 두 마스크로 나눠 든다.
 //!   꺼진 키워드는 정의 차례(keyword_order)대로 셰이더가 글을 빼는 정의가 된다. 두 마스크가 모두 켠 것이 기본 변형이다.
-//! - ShaderPass: 셰이더가 내는 패스. (유니티 LightMode 태그, forward, outline, shadow_caster, depth_normals, meta)
+//! - ShaderPass: 셰이더가 내는 패스. (유니티 LightMode 태그, forward, outline, shadow_caster, depth_normals, subsurface, meta)
 //!   meta 는 라이트맵 굽기 패스 자리다. 이 판에서는 어느 셰이더도 내지 않는다.
 //! - IndirectMode: 간접광 길. (장면 키워드 자리, 이 판은 반구(Hemisphere)만 있다, 셰이더가 갖추지 않은 길은 Hemisphere 로 내린다)
-//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit"(스킨 모형의 PBR), "vanilla/skin", "vanilla/litMesh"(LitMaterial 의 메시 꼴), "vanilla/unlit"(UnlitMaterial), "vanilla/legacyLit"(LegacyLitMaterial)을 처음 찾을 때 넣는다)
+//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit"(스킨 모형의 PBR), "vanilla/skin"(사람 피부의 스킨 모형 꼴), "vanilla/litMesh"(LitMaterial 의 메시 꼴), "vanilla/skinMesh"(SkinMaterial 의 메시 꼴), "vanilla/unlit"(UnlitMaterial), "vanilla/legacyLit"(LegacyLitMaterial)을 처음 찾을 때 넣는다)
 //!   원본은 모듈을 읽을 때 넣고, 러스트는 처음 쓸 때 넣는다. GL 객체가 아니라 스레드마다 하나다(GL 컨텍스트가 도는 스레드).
 //! - 프로그램 짓기와 캐시는 ShaderProgramCache 가 한다. 셰이더는 소스만 짓는다(GL 없이 부를 수 있다).
 //!
@@ -60,6 +60,8 @@ pub enum ShaderPass {
 	DepthNormals,
 	/// 라이트맵 굽기 패스. (재질의 알베도와 빛남을 라이트맵 UV 공간에 그린다, 유니티 Meta)
 	Meta,
+	/// 표면 아래 흐림. (재질의 확산 조도와 바탕색을 나눠 그린다, 후처리가 조도를 흐려 씬에 더한다, 유니티 HDRP 의 SSS 버퍼 자리)
+	Subsurface,
 }
 
 impl ShaderPass {
@@ -67,7 +69,7 @@ impl ShaderPass {
 	/// 원본의 값 글. (원본 ShaderPass 의 값, 프로그램 캐시 열쇠와 알림 글)
 	///
 	/// # 돌려줌
-	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "fakeShadow", "hairShadow", "depthNormals", "meta")
+	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "fakeShadow", "hairShadow", "depthNormals", "meta", "subsurface")
 	//==============================================================================
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -91,6 +93,9 @@ impl ShaderPass {
 			}
 			ShaderPass::Meta => {
 				"meta"
+			}
+			ShaderPass::Subsurface => {
+				"subsurface"
 			}
 		}
 	}
@@ -764,7 +769,7 @@ impl ShaderLibrary {
 		if IS_BUILTIN_REGISTERED.with(|flag| flag.replace(true)) {
 			return;
 		}
-		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::humanskinrenderer::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader(), crate::graphics3d::meshshaders::read_legacy_lit_shader()] {
+		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::skinshader::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_skin_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader(), crate::graphics3d::meshshaders::read_legacy_lit_shader()] {
 			ShaderLibrary::insert(shader);
 		}
 	}

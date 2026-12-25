@@ -76,7 +76,7 @@ edition = "2021"
 name = "my_platform"
 
 [dependencies]
-vanilla-engine = { path = "/Users/ddukbaek2/Github/vanilla-engine/.worktrees/rsplatform7/vanilla-engine", default-features = false }
+vanilla-engine = { path = "../../vanilla-engine", default-features = false }
 ```
 
 - 엔진 크레이트의 패키지 이름은 `vanilla-engine` 이고 코드에서는 `vanilla` 로 부른다.
@@ -92,7 +92,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-vanilla-engine = { path = "/Users/ddukbaek2/Github/vanilla-engine/.worktrees/rsplatform7/vanilla-engine", default-features = false }
+vanilla-engine = { path = "../../vanilla-engine", default-features = false }
 my-platform = { path = "../myplatform" }
 
 [lints.rust]

@@ -61,9 +61,12 @@ pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;
 pub mod stencilstate;
 pub mod skinnedmodelasset;
+pub mod skinmaterial;
 pub mod skinnedmodelmesh;
 pub mod skinnedmodelrenderer;
+pub(crate) mod skinshader;
 pub mod subsurfacescatteringeffect;
+pub(crate) mod subsurfacescatteringpass;
 pub(crate) mod texturequality;
 pub mod texturestreaming;
 #[cfg(all(test, target_os = "macos"))]
@@ -100,5 +103,7 @@ mod postprocessalphatests;
 mod rendertargetimagetests;
 #[cfg(all(test, target_os = "macos"))]
 mod screenreflectiontests;
+#[cfg(all(test, target_os = "macos"))]
+mod skinmaterialtests;
 #[cfg(all(test, target_os = "macos"))]
 mod stencilstatetests;
