@@ -54,6 +54,7 @@ use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewa
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, ReceivedLight, ShadowMap, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
+use crate::graphics3d::skinshader::{insert_skin_shading_defines, SKIN_SHADING_KEYWORD_DEFINE_TABLE};
 use crate::graphics3d::stencilstate::StencilState;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -95,7 +96,11 @@ const VARIANT_LIGHTMAP_BICUBIC: u32 = 8192;
 const VARIANT_CHARACTER_SHADOW: u32 = 16384;
 /// 그림자 꿰뚫음을 넣은 변형. (재질마다)
 const VARIANT_SHADOW_EXTINCTION: u32 = 32768;
-const VARIANT_DEFINE_LIST: [(u32, &str); 16] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION"), (VARIANT_CHARACTER_SHADOW, "TOON_CHARACTER_SHADOW"), (VARIANT_SHADOW_EXTINCTION, "TOON_SHADOW_EXTINCTION")];
+/// 재질이 고르는 변형의 첫 비트. (사람 피부의 부위, SKIN_SHADING_KEYWORD_DEFINE_TABLE 의 차례, HumanSkinRenderer 가 재질마다 고른다)
+const VARIANT_MATERIAL_SHIFT: u32 = 16;
+/// 머리카락 부위의 변형. (정점 셰이더에도 정의를 넣는다)
+const VARIANT_SKIN_HAIR: u32 = 1 << (VARIANT_MATERIAL_SHIFT + 1);
+const VARIANT_DEFINE_LIST: [(u32, &str); 22] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION"), (VARIANT_CHARACTER_SHADOW, "TOON_CHARACTER_SHADOW"), (VARIANT_SHADOW_EXTINCTION, "TOON_SHADOW_EXTINCTION"), (1 << VARIANT_MATERIAL_SHIFT, SKIN_SHADING_KEYWORD_DEFINE_TABLE[0].1), (VARIANT_SKIN_HAIR, SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1), (1 << (VARIANT_MATERIAL_SHIFT + 2), SKIN_SHADING_KEYWORD_DEFINE_TABLE[2].1), (1 << (VARIANT_MATERIAL_SHIFT + 3), SKIN_SHADING_KEYWORD_DEFINE_TABLE[3].1), (1 << (VARIANT_MATERIAL_SHIFT + 4), SKIN_SHADING_KEYWORD_DEFINE_TABLE[4].1), (1 << (VARIANT_MATERIAL_SHIFT + 5), SKIN_SHADING_KEYWORD_DEFINE_TABLE[5].1)];
 
 /// 재질이 그리기 차례 값을 정하지 않았을 때의 값. (DrawQueue3D 와 같은 값, 유니티 렌더 큐 Geometry, AlphaTest, Transparent)
 pub(crate) const SKINNED_RENDER_QUEUE_OPAQUE: i32 = 2000;
@@ -207,6 +212,8 @@ pub struct SkinnedModelRenderer {
 	vertex_shader_source: String,
 	/// 그림자 거르기 변형 프로그램. (SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 정의, 처음 쓸 때 짓는다, 그리기가 &self 라 RefCell)
 	filter_shader_program_list: RefCell<Vec<(u32, Rc<ShaderProgram>)>>,
+	/// 미리 지을 재질 변형. (원본 readPrewarmMaterialVariantNames, 품은 렌더러가 재질마다 다른 셈을 넣을 때 정한다, 기본 0 하나)
+	prewarm_material_variant_list: RefCell<Vec<u32>>,
 	/// 본 패스 프래그먼트가 엔진 PBR 의 장면 빛 유니폼을 읽는지. (해의 색 sunRadiance 를 선언한 것, 정점 셰이더만 바꾼 렌더러와 SKINNED_FRAGMENTSHADER_SOURCE 를 넘긴 것도 읽는다)
 	is_lit_light_read: bool,
 	/// 본 패스 원본이 갖춘 변형 비트. (원본에 그 정의 이름이 있는 것)
@@ -354,6 +361,7 @@ impl SkinnedModelRenderer {
 			fragment_shader_source,
 			vertex_shader_source,
 			filter_shader_program_list: RefCell::new(Vec::new()),
+			prewarm_material_variant_list: RefCell::new(vec![0]),
 			is_lit_light_read,
 			supported_variant_mask,
 			environment_block_buffer: EnvironmentBlockBuffer::default(),
@@ -464,7 +472,7 @@ impl SkinnedModelRenderer {
 				gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
 			}
 			self.apply_light_environment_uniforms(gl, shader_program);
-		}, None);
+		}, None, &|_drawable| 0);
 		*self.draw_probe_selection.borrow_mut() = None;
 		self.draw_light_probe_sphere.set(None);
 		self.is_lightmap_drawn.set(false);
@@ -472,7 +480,7 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 드로어블 그리기. (원본 drawDrawables, 그리기 차례 값의 차례로, 해 그림자 받기, 재질의 유니폼과 렌더 상태, 사람 피부 렌더러의 패스도 같이 쓴다)
-	/// - 그림자 꿰뚫음을 켠 재질은 변형이 달라 그 자리에서 프로그램을 바꾼다. (바꿀 때마다 apply_frame_uniforms 를 다시 부른다)
+	/// - 그림자 꿰뚫음을 켠 재질과 재질 변형이 다른 재질은 그 자리에서 프로그램을 바꾼다. (바꿀 때마다 apply_frame_uniforms 를 다시 부른다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -481,13 +489,14 @@ impl SkinnedModelRenderer {
 	/// - `read_default_render_queue`: 재질이 정하지 않았을 때의 그리기 차례 값.
 	/// - `apply_frame_uniforms`: 드로어블과 상관없는 유니폼을 넣는다. (프로그램을 쓰게 한 뒤, 해 그림자는 이 함수 뒤에 넣는다)
 	/// - `apply_drawable_uniforms`: 드로어블의 유니폼을 넣는다. (재질 앞, 없으면 None)
+	/// - `read_material_variant`: 드로어블의 재질이 고르는 변형. (원본 readMaterialVariantName, read_skin_shading_mask 의 비트, 없으면 0)
 	//==============================================================================
 	#[allow(clippy::type_complexity)]
-	pub(crate) fn draw_drawables(&self, gl: &GlContext, skinned_model: &SkinnedModel, is_drawn: &dyn Fn(&Drawable) -> bool, read_default_render_queue: &dyn Fn(&Drawable) -> i32, apply_frame_uniforms: &dyn Fn(&ShaderProgram), apply_drawable_uniforms: Option<&dyn Fn(&ShaderProgram, &Drawable)>) {
+	pub(crate) fn draw_drawables(&self, gl: &GlContext, skinned_model: &SkinnedModel, is_drawn: &dyn Fn(&Drawable) -> bool, read_default_render_queue: &dyn Fn(&Drawable) -> i32, apply_frame_uniforms: &dyn Fn(&ShaderProgram), apply_drawable_uniforms: Option<&dyn Fn(&ShaderProgram, &Drawable)>, read_material_variant: &dyn Fn(&Drawable) -> u32) {
 		let skin_list = skinned_model.get_skin_list();
 		let drawable_list = skinned_model.get_drawable_list();
 		let shadow_input = self.read_shadow_input();
-		let mut current: Option<(Rc<ShaderProgram>, Option<Rc<SkinnedVertexLayout>>, bool)> = None;
+		let mut current: Option<(Rc<ShaderProgram>, Option<Rc<SkinnedVertexLayout>>, bool, u32)> = None;
 		let mut is_shadow_depth_read = false;
 		let mut saved_stencil_state = None;
 		for drawable_index in sort_drawable_list(drawable_list, read_default_render_queue) {
@@ -498,19 +507,20 @@ impl SkinnedModelRenderer {
 			let material = &drawable.material;
 			let shadow_extinction = if self.is_shadow_extinction_enabled.get() && self.shadow_region.is_some() && shadow_input.is_some() { material.get_shadow_extinction() } else { 0.0 };
 			let is_shadow_extinction = shadow_extinction > 0.0;
-			if !matches!(&current, Some((_, _, is_extinction_program)) if *is_extinction_program == is_shadow_extinction) {
+			let material_variant = read_material_variant(drawable);
+			if !matches!(&current, Some((_, _, is_extinction_program, program_material_variant)) if *is_extinction_program == is_shadow_extinction && *program_material_variant == material_variant) {
 				if is_shadow_depth_read {
 					self.bind_shadow_depth_sampler(gl, false);
 				}
-				let shader_program = self.read_draw_shader_program(gl, is_shadow_extinction);
+				let shader_program = self.read_draw_shader_program(gl, is_shadow_extinction, material_variant);
 				shader_program.use_program(gl);
 				apply_frame_uniforms(&shader_program);
 				self.apply_shadow_map_uniforms(gl, &shader_program, shadow_input.as_ref());
 				is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, &shader_program, shadow_input.as_ref());
 				let vertex_layout = self.read_vertex_layout(gl, &shader_program);
-				current = Some((shader_program, vertex_layout, is_shadow_extinction));
+				current = Some((shader_program, vertex_layout, is_shadow_extinction, material_variant));
 			}
-			let Some((shader_program, vertex_layout, _)) = current.as_ref() else {
+			let Some((shader_program, vertex_layout, _, _)) = current.as_ref() else {
 				continue;
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
@@ -779,18 +789,32 @@ impl SkinnedModelRenderer {
 	/// 본 패스 프로그램.
 	//==============================================================================
 	pub fn get_active_shader_program(&self, gl: &GlContext) -> Rc<ShaderProgram> {
-		self.read_draw_shader_program(gl, false)
+		self.read_draw_shader_program(gl, false, 0)
 	}
 
 	//==============================================================================
-	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를 넣은 변형)
+	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를, 재질 변형이 있으면 그 정의를 넣은 변형)
 	//==============================================================================
-	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool) -> Rc<ShaderProgram> {
-		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 };
+	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool, material_variant: u32) -> Rc<ShaderProgram> {
+		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 } | self.read_material_variant_mask(material_variant);
 		if variant_mask == 0 {
 			return self.shader_program.clone();
 		}
 		self.read_filter_shader_program(gl, variant_mask)
+	}
+
+	//==============================================================================
+	/// 재질 변형의 비트. (원본 readMaterialVariantName, 조각 원본이 갖춘 것만)
+	//==============================================================================
+	fn read_material_variant_mask(&self, material_variant: u32) -> u32 {
+		(material_variant << VARIANT_MATERIAL_SHIFT) & self.supported_variant_mask
+	}
+
+	//==============================================================================
+	/// 미리 지을 재질 변형 정하기. (prewarm 이 그림자 거르기마다 이 변형을 곱해 짓는다, 품은 렌더러가 부른다)
+	//==============================================================================
+	pub(crate) fn set_prewarm_material_variants(&self, material_variant_list: Vec<u32>) {
+		self.prewarm_material_variant_list.replace(material_variant_list);
 	}
 
 	//==============================================================================
@@ -991,6 +1015,7 @@ impl SkinnedModelRenderer {
 			}
 		};
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
+		let vertex_shader_source = if variant_mask & VARIANT_SKIN_HAIR != 0 { insert_skin_shading_defines(&vertex_shader_source, &[SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1]) } else { vertex_shader_source };
 		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
 		let program = match ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source) {
 			Ok(program) => {
@@ -1010,6 +1035,7 @@ impl SkinnedModelRenderer {
 	/// 그릴 때 쓸 본 패스 변형을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp 꼴)
 	/// - 본 패스, 그림자 깊이, 선은 생성 때 짓는다. 처음 쓸 때 짓는 것은 해 그림자 거르기의 변형(SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS)이라 그것을 앞당긴다.
 	/// - 지금 거르기(품질 단계를 따르면 지금 품질 값을 먼저 건다)와 shadow_filter_list 의 거르기 가운데 원본에 그 변형이 있고 아직 짓지 않은 것을 칸으로 맡긴다.
+	/// - HumanSkinRenderer 는 set_material_shading 으로 등록한 부위의 변형까지 짓는다.
 	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. 걷는 쪽은 이 렌더러다. (HumanSkinRenderer 는 Deref 로 품은 이 렌더러)
 	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
 	///
@@ -1045,10 +1071,12 @@ impl SkinnedModelRenderer {
 		for draw_probe_selection in if is_probe_planned { vec![None, Some(ReflectionProbeSelection::default())] } else { vec![None] } {
 			*self.draw_probe_selection.borrow_mut() = draw_probe_selection;
 			for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
-				let variant_mask = self.read_variant_mask(shadow_filter);
-				let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
-				if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
-					variant_mask_list.push(variant_mask);
+				for material_variant in self.prewarm_material_variant_list.borrow().iter() {
+					let variant_mask = self.read_variant_mask(shadow_filter) | self.read_material_variant_mask(*material_variant);
+					let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
+					if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
+						variant_mask_list.push(variant_mask);
+					}
 				}
 			}
 		}

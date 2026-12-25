@@ -29,7 +29,7 @@ src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFin
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
                      GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
-src/graphics3d/      LitMaterial(옛 이름 Material), UnlitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
+src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
                      LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
                      ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료)
@@ -191,11 +191,11 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 |---|---|---|
 | 읽기 | `SkinnedModel::load_from_bytes_without_renderer(gl, bytes)` 처럼 렌더러 없이 (`load_from_fbx_bytes_without_renderer`, `load_from_url_async_without_renderer`, `load_from_fbx_url_async_without_renderer`, 받기 손잡이의 `create_model_without_renderer`, 원본은 렌더러 인자를 비운다) | 렌더러를 주어도 되고(`load_from_bytes`) 없어도 된다. 주면 그 셰이더 프로그램이 머티리얼의 참조 셰이더가 된다 |
 | 부르는 것 | `DrawQueue3D::add_skinned_model`(줄에 담기), `ToonRenderer::draw_skinned_model`(바로 그리기) | `SkinnedModelRenderer::draw`, `draw_depth`, `HumanSkinRenderer` |
-| 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
+| 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), SkinMaterial, UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
 | 빛과 화면 | 장면의 다른 모형과 같은 LightEnvironment, 그림자, 선의 판, 모서리 어둠, 후처리, 색 공간, 스텐실, 카메라 상대 | 렌더러가 따로 쥔 장면 빛, 그림자, 안개. 선형 값을 그대로 낸다 |
 | 모형 파일의 면과 알파(doubleSided, alphaMode, alphaCutoff), 꼭짓점 색 COLOR_0 | glTF 2.0 의 뜻대로 따른다. FBX 는 불투명도만 읽고 양면 | 읽지 않는다(양면, 불투명) |
 | 컬링 | 지금 자세의 경계 구로 드로어블마다 | 부르는 쪽 |
-| 쓰는 때 | 보통의 캐릭터와 움직이는 물체 모두 | 전용 셰이더로 그리는 사람 피부, 눈, 머리카락(HumanSkinRenderer)과 이미 그 화면에 맞춘 게임 |
+| 쓰는 때 | 보통의 캐릭터와 움직이는 물체 모두 | 조도와 바탕색과 반사를 판 넷에 나눠 받아 스스로 합치는 사람 피부(HumanSkinRenderer)와 이미 그 화면에 맞춘 게임 |
 
   - 공통 길의 그리기 꼴은 모형 전체에 하나(`ToonDrawOptions`)이고, 드로어블마다의 꼴은 `DrawableOptions3D { drawable, options }` 목록으로 바꾼다. 원본은 준 칸만 덮고 러스트는 그 꼴로 통째 바꾸므로 `..options` 로 모형 전체의 꼴을 잇는다. 뼈 행렬과 모프 가중치는 모형의 지금 자세에서 읽는다. 뼈 행렬은 모형마다의 유니폼 버퍼에 자세가 바뀐 프레임마다 한 번 올린다. (JointBlockBufferPool)
   - 드로어블의 버텍스 어레이는 두 길이 같이 쓴다. 스킨 꼭짓점에 없는 어트리뷰트(꼭짓점 색, 무늬, 인스턴스 행렬)는 자산마다 하나인 116 바이트 버퍼가 값 하나로 채운다.
