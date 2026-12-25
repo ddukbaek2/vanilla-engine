@@ -4,6 +4,8 @@
 //!   덮기: 씬 x (1 - 덮는 몫) + 비친 색 x 반사율. 세기를 준 그리기와 알파를 나르는 후처리가 쓴다. (URP 의 afterOpaque 와 같은 SrcAlpha, OneMinusSrcAlpha 섞기)
 //!   바꾸기: 씬 - 환경 반사 + 비친 색 x 반사율. 재질의 금속과 거칠기로 반사하는 LitMaterial 이 쓴다. 몸이 화소마다 환경 반사의 몫을 씬 판의 알파에 적어 두고(meshshaders.rs 의 reflectionShare), 섞기가 그 몫을 지운 뒤 알파를 1 로 돌린다.
 //!   포워드에는 재질의 반사만 따로 둔 판이 없어 그 몫을 알파로 나른다. (URP 와 HDRP 의 보통 길은 앞 프레임의 색으로 몸 앞에 미리 비춰 두고 몸이 환경 반사 대신 읽는다, 앞 프레임의 색과 움직임 벡터가 있어야 한다)
+//! - 거칠기, 금속, 스페큘러 텍스처가 있는 재질은 화소마다 반사가 다르다. 그런 것이 있는 프레임만 선의 판이 재질 판(정면 반사율과 거칠기)을 색 판 하나 더로 같이 그리고, 패스들은 표 대신 그 판을 읽는 갈래로 바뀐다.
+//!   디퍼드의 재질 판(HDRP 의 노멀과 거칠기 판, 언리얼의 GBuffer)에서 반사에 드는 것만 둔 꼴이다. 텍스처가 없는 장면은 판도 셰이더도 그대로다.
 //! - 셰이더 글과 셈은 원본과 글자까지 같다. (시험이 견준다)
 use crate::base::matrix4::Matrix4;
 use crate::core::fullscreenpass::FullscreenPass;
@@ -12,7 +14,7 @@ use crate::core::gluniform::GlUniformF64;
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::lightbakescene::LightBakeModel;
 use crate::graphics3d::rendertarget::RenderTarget;
-use crate::graphics3d::screenoutline::{LineTarget, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenoutline::{read_reflector_textures, LineTarget, ReflectorTextures, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer};
 
@@ -38,6 +40,12 @@ const REFLECTOR_SHARP_ROUGHNESS: u8 = 12;
 const BLUR_MAXIMUM_LEVEL_COUNT: i32 = 7;
 /// 비금속의 정면 반사율. (Lit 셰이더의 값)
 const DIELECTRIC_REFLECTANCE: f64 = 0.04;
+/// 반사 꼴이 재질 판을 읽는 정도. (원본 REFLECTOR_TEXTURE_MODE_NONE, 표의 넷째 칸에 적는다, 표의 값만)
+const REFLECTOR_TEXTURE_MODE_NONE: f64 = 0.0;
+/// 거칠기만 재질 판에서. (원본 REFLECTOR_TEXTURE_MODE_ROUGHNESS)
+const REFLECTOR_TEXTURE_MODE_ROUGHNESS: f64 = 0.5;
+/// 반사율과 거칠기를 모두 재질 판에서. (원본 REFLECTOR_TEXTURE_MODE_ALL)
+const REFLECTOR_TEXTURE_MODE_ALL: f64 = 1.0;
 /// 판을 덮어쓰기 앞에 비울 값.
 const ZERO_CLEAR_FLOAT_VALUE: [f32; 4] = [0.0; 4];
 const ZERO_CLEAR_INTEGER_VALUE: [u32; 4] = [0; 4];
@@ -620,6 +628,43 @@ fn read_hit_fragment_shader() -> String {
 	SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER.replacen("#version 300 es\n", "#version 300 es\n#define REFLECTION_HIT_PIXEL\n", 1)
 }
 
+/// 재질 판을 읽는 갈래가 바꿀 반사 꼴 읽기의 끝. (원본 TEXTURED_REFLECTOR_ANCHOR)
+const TEXTURED_REFLECTOR_ANCHOR: &str = "	return Reflector(first.rgb, first.a, second.r, second.g, second.b > 0.5);
+}
+";
+/// 재질 판을 읽는 갈래의 반사 꼴 읽기. (원본 TEXTURED_REFLECTOR_GLSL, 표의 둘째 텍셀 a 가 0 이면 표 그대로, 0.5 면 거칠기만, 1 이면 반사율과 거칠기를 모두 재질 판에서 읽는다)
+/// - 재질 판에서 읽는 번호의 표에는 반사율과 두 몫 자리에 보이는 몫(LOD 교차 페이드)만 들어 있다. 셈은 read_draw_reflector 와 같다.
+const TEXTURED_REFLECTOR_GLSL: &str = "	Reflector reflector = Reflector(first.rgb, first.a, second.r, second.g, second.b > 0.5);
+	if (second.a > 0.25) {
+		vec4 material = texelFetch(materialTexture, pixel, 0);
+		int packedRoughness = int(material.a * 255.0 + 0.5);
+		reflector.roughness = float(packedRoughness & 127) / 127.0;
+		if (second.a > 0.75) {
+			float fade = clamp(2.0 - 2.0 * reflector.roughness / max(maximumRoughness, 0.0001), 0.0, 1.0);
+			reflector.reflectance *= material.rgb * fade;
+			reflector.coverage *= fade * (reflector.isExchanged || packedRoughness > 127 ? 1.0 : 0.04);
+			reflector.grazing *= fade * max(1.0 - reflector.roughness, max(max(material.r, material.g), material.b));
+		}
+	}
+	return reflector;
+}
+";
+
+//==============================================================================
+/// 재질 판을 읽는 갈래의 셰이더 글 짓기. (원본 composeTexturedShader, 반사 꼴을 화소마다 읽게 바꾼다, 바탕 글은 그대로 둔다)
+/// - 바꾸기 길의 화소가 거칠기 때문에 비추지 않아도 섞기는 그 화소를 그려야 한다. (몸이 알파에 적은 몫을 1 로 돌린다)
+//==============================================================================
+pub(crate) fn compose_textured_shader(source: &str) -> String {
+	source.replacen("uniform highp sampler2D reflectorTexture;\n", "uniform highp sampler2D reflectorTexture;\nuniform highp sampler2D materialTexture;\nuniform float maximumRoughness;\n", 1)
+		.replacen("Reflector readReflector(int id) {", "Reflector readReflector(int id, ivec2 pixel) {", 1)
+		.replacen(TEXTURED_REFLECTOR_ANCHOR, TEXTURED_REFLECTOR_GLSL, 1)
+		.replacen("readReflector(readLineId(line))", "readReflector(readLineId(line), pixel)", 1)
+		.replacen("readReflector(sideId)", "readReflector(sideId, clamp(pixel + side, ivec2(0), ivec2(sourceSize) - 1))", 1)
+		.replacen("readReflector(readLineId(surfaceLine))", "readReflector(readLineId(surfaceLine), surfacePixel)", 1)
+		.replacen("readReflector(id)", "readReflector(id, pixel)", 1)
+		.replacen("	if (!isReflecting(reflector)) {\n		if (!isEdgePossible) {", "	if (!isReflecting(reflector) && !reflector.isExchanged) {\n		if (!isEdgePossible) {", 1)
+}
+
 //==============================================================================
 /// 화면 공간 반사 설정. (원본 setScreenReflection, getScreenReflection 의 { isEnabled, resolutionScale, maximumSteps, thickness, maximumDistance, quantizeSteps, edgeFade, maximumRoughness })
 /// - 수가 아닌 칸(NaN 이나 무한)은 기본값이고, 범위 밖은 자른다.
@@ -682,7 +727,7 @@ pub(crate) fn read_screen_reflection_settings(screen_reflection: &ScreenReflecti
 	}
 }
 
-/// 그리기 하나의 반사 꼴. (원본 createStrengthReflector, readDrawReflector 의 { reflectance, roughness, coverage, grazing, fade, isExchanged })
+/// 그리기 하나의 반사 꼴. (원본 createStrengthReflector, readDrawReflector 의 { reflectance, roughness, coverage, grazing, fade, isExchanged, textureMode })
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScreenReflector {
 	/// 정면 반사율. (채널마다)
@@ -697,13 +742,15 @@ pub(crate) struct ScreenReflector {
 	pub(crate) fade: f64,
 	/// 바꾸기 길인지.
 	pub(crate) is_exchanged: bool,
+	/// 재질 판을 읽는 정도. (REFLECTOR_TEXTURE_MODE_ 셋 가운데 하나)
+	pub(crate) texture_mode: f64,
 }
 
 //==============================================================================
 /// 준 세기로 반사 꼴 짓기. (원본 createStrengthReflector, 보는 각과 상관없이 그 몫으로 섞는다)
 //==============================================================================
 pub(crate) fn create_strength_reflector(strength: f64, roughness: f64) -> ScreenReflector {
-	ScreenReflector { reflectance: [strength; 3], roughness, coverage: strength, grazing: strength, fade: 0.0, is_exchanged: false }
+	ScreenReflector { reflectance: [strength; 3], roughness, coverage: strength, grazing: strength, fade: 0.0, is_exchanged: false, texture_mode: REFLECTOR_TEXTURE_MODE_NONE }
 }
 
 //==============================================================================
@@ -711,6 +758,8 @@ pub(crate) fn create_strength_reflector(strength: f64, roughness: f64) -> Screen
 /// - 재질에서 정하는 셈은 Lit 셰이더와 같다. 정면 반사율은 비금속 0.04, 금속은 바탕색이고 비스듬할수록 1 - 거칠기까지 오른다. (슐릭)
 ///   덮는 몫(coverage)은 비금속이면 그 반사율, 금속이면 1 이다. 금속은 화면 색이 다 비친 빛이라 다 덮고, 비금속은 확산 빛이 남는다. fade 는 바꾸기 길에서 환경 반사를 지울 몫이다. (그리기 줄이 길을 고른다)
 /// - 거칠기가 maximum_roughness 의 반부터 옅어져 그 값에서 사라진다. (언리얼 화면 공간 반사의 Max Roughness 자리, 기본 0.6)
+/// - 반사에 드는 텍스처(금속과 거칠기, 글로시니스, 스페큘러, 금속의 바탕색)가 있으면 이 셈을 셰이더가 화소마다 한다. (texture_mode, 표에는 1 만 적는다) 거칠기는 텍스처가 재질의 값보다 줄이기만 하니 표의 거칠기는 가장 거친 값이다.
+///   세기를 준 그리기는 비친 그림의 흐림만 거칠기 텍스처를 따른다.
 //==============================================================================
 pub(crate) fn read_draw_reflector(options: &ToonDrawOptions, maximum_roughness: f64) -> Option<ScreenReflector> {
 	let given_strength = options.screen_reflection.filter(|strength| !strength.is_nan());
@@ -718,18 +767,23 @@ pub(crate) fn read_draw_reflector(options: &ToonDrawOptions, maximum_roughness: 
 		return None;
 	}
 	let surface = options.mesh_material.map(|mesh_material| mesh_material.read_light_bake_material()).filter(|surface| surface.model == LightBakeModel::Lit);
+	let textures = options.mesh_material.filter(|_| surface.is_some()).map_or(ReflectorTextures::default(), read_reflector_textures);
 	if let Some(strength) = given_strength {
-		return Some(create_strength_reflector(strength.min(1.0), surface.map_or(0.0, |surface| surface.roughness)));
+		let texture_mode = if textures.is_roughness_textured { REFLECTOR_TEXTURE_MODE_ROUGHNESS } else { REFLECTOR_TEXTURE_MODE_NONE };
+		return Some(ScreenReflector { texture_mode, ..create_strength_reflector(strength.min(1.0), surface.map_or(0.0, |surface| surface.roughness)) });
 	}
 	let surface = surface?;
 	let roughness = surface.roughness.clamp(0.0, 1.0);
 	let fade = if maximum_roughness > 0.0 { (2.0 - 2.0 * roughness / maximum_roughness).clamp(0.0, 1.0) } else { 0.0 };
-	if fade <= 0.0 {
+	if maximum_roughness <= 0.0 || (fade <= 0.0 && !textures.is_roughness_textured) {
 		return None;
+	}
+	if textures.is_textured {
+		return Some(ScreenReflector { reflectance: [1.0; 3], roughness, coverage: 1.0, grazing: 1.0, fade: 1.0, is_exchanged: false, texture_mode: REFLECTOR_TEXTURE_MODE_ALL });
 	}
 	let metallic = surface.metallic.clamp(0.0, 1.0);
 	let reflectance = surface.base_color.map(|value| (DIELECTRIC_REFLECTANCE + (value.clamp(0.0, 1.0) - DIELECTRIC_REFLECTANCE) * metallic) * fade);
-	Some(ScreenReflector { reflectance, roughness, coverage: (DIELECTRIC_REFLECTANCE + (1.0 - DIELECTRIC_REFLECTANCE) * metallic) * fade, grazing: ((1.0 - roughness) * fade).max(reflectance[0]).max(reflectance[1]).max(reflectance[2]), fade, is_exchanged: false })
+	Some(ScreenReflector { reflectance, roughness, coverage: (DIELECTRIC_REFLECTANCE + (1.0 - DIELECTRIC_REFLECTANCE) * metallic) * fade, grazing: ((1.0 - roughness) * fade).max(reflectance[0]).max(reflectance[1]).max(reflectance[2]), fade, is_exchanged: false, texture_mode: REFLECTOR_TEXTURE_MODE_NONE })
 }
 
 /// 색 판 하나. (원본 createTarget 의 { texture, framebuffer, width, height, useFloatColor })
@@ -741,25 +795,34 @@ struct ReflectionTarget {
 	use_float_color: bool,
 }
 
+/// 패스 한 벌. (원본 #passes, #texturedPasses, 처음 그릴 때 쓰는 것만 짓는다)
+#[derive(Default)]
+struct ReflectionPasses {
+	/// 온 해상도의 광선 걷기 패스. (원본 tracePass)
+	trace_pass: Option<FullscreenPass>,
+	/// 줄인 판에서 맞은 화소를 찾는 패스. (원본 hitPass)
+	hit_pass: Option<FullscreenPass>,
+	/// 온 해상도에서 되찾는 패스. (원본 resolvePass)
+	resolve_pass: Option<FullscreenPass>,
+	/// 섞기 패스. (원본 blendPass)
+	blend_pass: Option<FullscreenPass>,
+}
+
 //==============================================================================
 /// 화면 공간 반사 효과. (원본 ScreenReflectionEffect, 패스, 선 번호마다의 반사 표, 판, PostProcessStack 이 하나를 쥔다)
 //==============================================================================
 pub(crate) struct ScreenReflectionEffect {
-	/// 온 해상도의 광선 걷기 패스. (원본 #passes 의 tracePass, 처음 그릴 때 쓰는 것만 짓는다)
-	trace_pass: Option<FullscreenPass>,
-	/// 줄인 판에서 맞은 화소를 찾는 패스. (원본 #passes 의 hitPass)
-	hit_pass: Option<FullscreenPass>,
-	/// 온 해상도에서 되찾는 패스. (원본 #passes 의 resolvePass)
-	resolve_pass: Option<FullscreenPass>,
-	/// 섞기 패스. (원본 #passes 의 blendPass)
-	blend_pass: Option<FullscreenPass>,
+	/// 패스. (원본 #passes)
+	passes: ReflectionPasses,
+	/// 재질 판을 읽는 갈래의 같은 패스. (원본 #texturedPasses, 반사에 드는 텍스처가 있는 것을 처음 그릴 때 짓는다)
+	textured_passes: ReflectionPasses,
 	/// 비친 색의 판. (원본 #target, 선의 판과 같은 크기)
 	target: Option<ReflectionTarget>,
 	/// 줄인 판이 찾은 맞은 화소의 판. (원본 #hitTarget, RG16UI, 배율이 1 보다 작을 때만 짓는다)
 	hit_target: Option<ReflectionTarget>,
 	/// 흐린 씬 판. (원본 #blurTarget, 거친 것이 있을 때만 짓는다)
 	blur_target: Option<ReflectionTarget>,
-	/// 선 번호마다 여덟 바이트. (원본 #table, 반사율 r, g, b, 거칠기, 덮거나 지울 몫, 비스듬한 끝의 반사율, 바꾸기 길이면 255, 0)
+	/// 선 번호마다 여덟 바이트. (원본 #table, 반사율 r, g, b, 거칠기, 덮거나 지울 몫, 비스듬한 끝의 반사율, 바꾸기 길이면 255, 재질 판을 읽는 정도 0 이나 128 이나 255)
 	table: Vec<u8>,
 	/// 텍스처에 올린 표. (원본 #uploadedWords)
 	uploaded_table: Option<Vec<u8>>,
@@ -773,6 +836,8 @@ pub(crate) struct ScreenReflectionEffect {
 	rough_line_count: usize,
 	/// 그 가운데 바꾸기 길의 번호 수. (원본 #exchangedLineCount)
 	exchanged_line_count: usize,
+	/// 그 가운데 재질 판을 읽는 번호 수. (원본 #texturedLineCount)
+	textured_line_count: usize,
 	/// 그리기 줄이 덮어쓴 번호와 앞의 값. (원본 #heldValues)
 	held_values: Vec<(u32, [u8; REFLECTOR_BYTE_COUNT])>,
 }
@@ -782,7 +847,7 @@ impl ScreenReflectionEffect {
 	/// 생성. (GL 객체는 처음 그릴 때 짓는다)
 	//==============================================================================
 	pub(crate) fn new() -> ScreenReflectionEffect {
-		ScreenReflectionEffect { trace_pass: None, hit_pass: None, resolve_pass: None, blend_pass: None, target: None, hit_target: None, blur_target: None, table: vec![0; REFLECTOR_TABLE_ROW_BYTE_COUNT * REFLECTOR_TABLE_HEIGHT], uploaded_table: None, table_texture: None, dirty_rows: None, line_count: 0, rough_line_count: 0, exchanged_line_count: 0, held_values: Vec::new() }
+		ScreenReflectionEffect { passes: ReflectionPasses::default(), textured_passes: ReflectionPasses::default(), target: None, hit_target: None, blur_target: None, table: vec![0; REFLECTOR_TABLE_ROW_BYTE_COUNT * REFLECTOR_TABLE_HEIGHT], uploaded_table: None, table_texture: None, dirty_rows: None, line_count: 0, rough_line_count: 0, exchanged_line_count: 0, textured_line_count: 0, held_values: Vec::new() }
 	}
 
 	//==============================================================================
@@ -793,7 +858,7 @@ impl ScreenReflectionEffect {
 			return;
 		}
 		let read_byte = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-		self.write_line(line_id, reflector.map_or([0; REFLECTOR_BYTE_COUNT], |reflector| [read_byte(reflector.reflectance[0]), read_byte(reflector.reflectance[1]), read_byte(reflector.reflectance[2]), read_byte(reflector.roughness), read_byte(reflector.coverage), read_byte(reflector.grazing), if reflector.is_exchanged { 255 } else { 0 }, 0]));
+		self.write_line(line_id, reflector.map_or([0; REFLECTOR_BYTE_COUNT], |reflector| [read_byte(reflector.reflectance[0]), read_byte(reflector.reflectance[1]), read_byte(reflector.reflectance[2]), read_byte(reflector.roughness), read_byte(reflector.coverage), read_byte(reflector.grazing), if reflector.is_exchanged { 255 } else { 0 }, read_byte(reflector.texture_mode)]));
 	}
 
 	//==============================================================================
@@ -837,6 +902,9 @@ impl ScreenReflectionEffect {
 		if bytes[6] != 0 {
 			change(&mut self.exchanged_line_count);
 		}
+		if bytes[7] != 0 {
+			change(&mut self.textured_line_count);
+		}
 	}
 
 	//==============================================================================
@@ -878,6 +946,7 @@ impl ScreenReflectionEffect {
 		self.line_count = 0;
 		self.rough_line_count = 0;
 		self.exchanged_line_count = 0;
+		self.textured_line_count = 0;
 		self.dirty_rows = Some((0, REFLECTOR_TABLE_HEIGHT - 1));
 	}
 
@@ -893,9 +962,11 @@ impl ScreenReflectionEffect {
 	///
 	/// # 인자
 	/// - `is_reduced`: 광선을 줄인 판에서 걷는지. (배율이 1 보다 작음)
+	/// - `is_textured`: 재질 판을 읽는 갈래인지.
 	//==============================================================================
-	pub(crate) fn is_built(&self, is_reduced: bool) -> bool {
-		self.blend_pass.is_some() && if is_reduced { self.hit_pass.is_some() && self.resolve_pass.is_some() } else { self.trace_pass.is_some() }
+	pub(crate) fn is_built(&self, is_reduced: bool, is_textured: bool) -> bool {
+		let passes = if is_textured { &self.textured_passes } else { &self.passes };
+		passes.blend_pass.is_some() && if is_reduced { passes.hit_pass.is_some() && passes.resolve_pass.is_some() } else { passes.trace_pass.is_some() }
 	}
 
 	//==============================================================================
@@ -904,11 +975,13 @@ impl ScreenReflectionEffect {
 	/// # 인자
 	/// - `gl`: 후처리와 같은 컨텍스트.
 	/// - `is_reduced`: 광선을 줄인 판에서 걷는지.
+	/// - `is_textured`: 재질 판을 읽는 갈래인지.
 	//==============================================================================
-	pub(crate) fn ensure_passes(&mut self, gl: &GlContext, is_reduced: bool) -> bool {
+	pub(crate) fn ensure_passes(&mut self, gl: &GlContext, is_reduced: bool, is_textured: bool) -> bool {
 		let build = |slot: &mut Option<FullscreenPass>, name: &str, fragment_shader: &str| {
 			if slot.is_none() {
-				match FullscreenPass::new(gl, fragment_shader) {
+				let pass = if is_textured { FullscreenPass::new(gl, &compose_textured_shader(fragment_shader)) } else { FullscreenPass::new(gl, fragment_shader) };
+				match pass {
 					Ok(pass) => {
 						*slot = Some(pass);
 					}
@@ -919,13 +992,14 @@ impl ScreenReflectionEffect {
 			}
 			slot.is_some()
 		};
+		let passes = if is_textured { &mut self.textured_passes } else { &mut self.passes };
 		let is_ray_built = if is_reduced {
-			build(&mut self.hit_pass, "맞은 화소 찾기", &read_hit_fragment_shader()) && build(&mut self.resolve_pass, "되찾기", SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER)
+			build(&mut passes.hit_pass, "맞은 화소 찾기", &read_hit_fragment_shader()) && build(&mut passes.resolve_pass, "되찾기", SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER)
 		}
 		else {
-			build(&mut self.trace_pass, "광선 걷기", SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER)
+			build(&mut passes.trace_pass, "광선 걷기", SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER)
 		};
-		is_ray_built && build(&mut self.blend_pass, "섞기", SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER)
+		is_ray_built && build(&mut passes.blend_pass, "섞기", SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER)
 	}
 
 	//==============================================================================
@@ -1051,7 +1125,7 @@ impl ScreenReflectionEffect {
 
 	//==============================================================================
 	/// 그리기. (원본 draw, 씬 판을 풀고, 거친 것이 있으면 흐린 씬 판을 짓고, 광선을 걷고, 지금 묶인 씬 판에 섞는다)
-	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 5 의 2D 텍스처 묶음은 푼다.
+	/// - 프레임버퍼, 뷰포트, 프로그램, 버텍스 어레이, 고른 유닛, 섞기, 깊이, 면 버리기, 가위 상태는 부르기 전으로 돌린다. 유닛 0 ~ 6 의 2D 텍스처 묶음은 푼다.
 	///
 	/// # 돌려줌
 	/// 그렸으면 true.
@@ -1063,7 +1137,10 @@ impl ScreenReflectionEffect {
 		let cell_width = ((width as f64 * settings.resolution_scale).ceil() as i32).max(1);
 		let cell_height = ((height as f64 * settings.resolution_scale).ceil() as i32).max(1);
 		let is_reduced = cell_width != width || cell_height != height;
-		if !self.ensure_passes(gl, is_reduced) {
+		// 재질 판을 읽는 번호가 있으면 그 갈래의 패스를 쓴다.
+		let material_texture = line_target.material_texture.filter(|_| self.textured_line_count > 0 && line_target.is_material_drawn);
+		let is_textured = material_texture.is_some();
+		if !self.ensure_passes(gl, is_reduced, is_textured) {
 			return false;
 		}
 		let use_float_color = scene_render_target.get_use_float_color();
@@ -1104,7 +1181,8 @@ impl ScreenReflectionEffect {
 			let is_multisampled = scene_render_target.get_sample_count() > 1;
 			let blur_texture = if is_target_ready && self.rough_line_count > 0 { self.draw_blur(gl, scene_render_target, viewport, use_float_color) } else { None };
 			let table_texture = if is_target_ready { self.upload_table(gl) } else { None };
-			let is_drawn = match (self.target.as_ref().filter(|_| is_target_ready), self.blend_pass.as_ref(), table_texture) {
+			let passes = if is_textured { &self.textured_passes } else { &self.passes };
+			let is_drawn = match (self.target.as_ref().filter(|_| is_target_ready), passes.blend_pass.as_ref(), table_texture) {
 				(Some(target), Some(blend_pass), Some(table_texture)) => {
 					// 3. 광선 걷기. (줄인 판이면 맞은 화소만 찾고, 온 해상도의 되찾기가 색을 읽는다)
 					let view_elements = view_matrix.get_elements();
@@ -1115,10 +1193,14 @@ impl ScreenReflectionEffect {
 					let scene_height = scene_render_target.get_height() as f64;
 					let bind_common = |pass: &FullscreenPass, texture_list: &[(&str, Option<GlTexture>)]| {
 						pass.use_program(gl);
-						for (unit, (name, texture)) in [("lineTexture", Some(line_target.line_texture)), ("depthTexture", Some(line_target.depth_texture)), ("reflectorTexture", Some(table_texture))].iter().chain(texture_list.iter()).enumerate() {
+						let material_list = [("materialTexture", material_texture)];
+						for (unit, (name, texture)) in [("lineTexture", Some(line_target.line_texture)), ("depthTexture", Some(line_target.depth_texture)), ("reflectorTexture", Some(table_texture))].iter().chain(texture_list.iter()).chain(material_list.iter().filter(|_| is_textured)).enumerate() {
 							crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit as u32);
 							crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, *texture);
 							gl.uniform_1_i32(pass.get_uniform_location(gl, name).as_ref(), unit as i32);
+						}
+						if is_textured {
+							gl.uniform_1_f64(pass.get_uniform_location(gl, "maximumRoughness").as_ref(), settings.maximum_roughness);
 						}
 						gl.uniform_matrix_4_f32_slice(pass.get_uniform_location(gl, "inverseProjectionMatrix").as_ref(), false, &inverse_projection_matrix.elements);
 						gl.uniform_matrix_3_f32_slice(pass.get_uniform_location(gl, "viewRotation").as_ref(), false, &[view_elements[0], view_elements[1], view_elements[2], view_elements[4], view_elements[5], view_elements[6], view_elements[8], view_elements[9], view_elements[10]]);
@@ -1139,7 +1221,7 @@ impl ScreenReflectionEffect {
 						gl.uniform_1_f64(pass.get_uniform_location(gl, "blurScale").as_ref(), if blur_texture.is_some() { viewport[2] as f64 / width as f64 } else { 0.0 });
 					};
 					let hit_target = self.hit_target.as_ref().filter(|_| is_reduced);
-					if let (Some(hit_target), Some(hit_pass)) = (hit_target, self.hit_pass.as_ref()) {
+					if let (Some(hit_target), Some(hit_pass)) = (hit_target, passes.hit_pass.as_ref()) {
 						crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(hit_target.framebuffer));
 						gl.clear_buffer_u32_slice(glow::COLOR, 0, &ZERO_CLEAR_INTEGER_VALUE);
 						crate::core::glstatecache::viewport(gl, 0, 0, cell_width, cell_height);
@@ -1149,12 +1231,12 @@ impl ScreenReflectionEffect {
 					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(target.framebuffer));
 					gl.clear_buffer_f32_slice(glow::COLOR, 0, &ZERO_CLEAR_FLOAT_VALUE);
 					crate::core::glstatecache::viewport(gl, 0, 0, width, height);
-					if let (Some(hit_target), Some(resolve_pass)) = (hit_target, self.resolve_pass.as_ref()) {
+					if let (Some(hit_target), Some(resolve_pass)) = (hit_target, passes.resolve_pass.as_ref()) {
 						bind_ray(resolve_pass, Some(hit_target.texture));
 						gl.uniform_2_f64(resolve_pass.get_uniform_location(gl, "cellCount").as_ref(), cell_width as f64, cell_height as f64);
 						resolve_pass.draw(gl);
 					}
-					else if let Some(trace_pass) = self.trace_pass.as_ref() {
+					else if let Some(trace_pass) = passes.trace_pass.as_ref() {
 						bind_ray(trace_pass, None);
 						trace_pass.draw(gl);
 					}
@@ -1198,7 +1280,7 @@ impl ScreenReflectionEffect {
 			};
 
 			// 5. 되돌리기.
-			for unit in (0..6u32).rev() {
+			for unit in (0..7u32).rev() {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + unit);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			}
@@ -1240,8 +1322,10 @@ impl ScreenReflectionEffect {
 	/// 지우기. (원본 destroy)
 	//==============================================================================
 	pub(crate) fn destroy(&mut self, gl: &GlContext) {
-		for pass in [self.trace_pass.take(), self.hit_pass.take(), self.resolve_pass.take(), self.blend_pass.take()].into_iter().flatten() {
-			pass.destroy(gl);
+		for passes in [&mut self.passes, &mut self.textured_passes] {
+			for pass in [passes.trace_pass.take(), passes.hit_pass.take(), passes.resolve_pass.take(), passes.blend_pass.take()].into_iter().flatten() {
+				pass.destroy(gl);
+			}
 		}
 		ScreenReflectionEffect::delete_target(gl, self.target.take());
 		ScreenReflectionEffect::delete_target(gl, self.hit_target.take());
@@ -1284,6 +1368,24 @@ mod tests {
 		assert!(source.contains("const SCREEN_REFLECTION_HIT_FRAGMENT_SHADER = SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER.replace(\"#version 300 es\\n\", \"#version 300 es\\n#define REFLECTION_HIT_PIXEL\\n\");"), "줄인 판의 셰이더를 짓는 법이 원본과 다름");
 		assert!(read_hit_fragment_shader().starts_with("#version 300 es\n#define REFLECTION_HIT_PIXEL\nprecision"));
 		assert_eq!(SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER, common_chunk + &read_template("SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER", "CHUNK + `"), "섞기 셰이더가 원본과 다름");
+		assert_eq!(TEXTURED_REFLECTOR_ANCHOR, read_template("TEXTURED_REFLECTOR_ANCHOR", "`"), "바꿀 자리가 원본과 다름");
+		assert_eq!(TEXTURED_REFLECTOR_GLSL, read_template("TEXTURED_REFLECTOR_GLSL", "`").replace("${DIELECTRIC_REFLECTANCE}", "0.04"), "재질 판을 읽는 반사 꼴이 원본과 다름");
+	}
+
+	//==============================================================================
+	/// 재질 판을 읽는 갈래는 네 셰이더 모두 반사 꼴을 화소 자리로 읽는다. (한 인자로 부르는 곳이 남지 않는다)
+	//==============================================================================
+	#[test]
+	fn textured_shaders_read_reflector_by_pixel() {
+		for source in [SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER, &read_hit_fragment_shader(), SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER, SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER] {
+			let textured = compose_textured_shader(source);
+			assert!(textured.contains(TEXTURED_REFLECTOR_GLSL) && !textured.contains(TEXTURED_REFLECTOR_ANCHOR));
+			assert_eq!(textured.matches("readReflector(").count(), source.matches("readReflector(").count());
+			for call in ["readReflector(readLineId(line))", "readReflector(id)", "readReflector(sideId)", "readReflector(readLineId(surfaceLine))"] {
+				assert!(!textured.contains(call), "{} 가 남음", call);
+			}
+		}
+		assert!(compose_textured_shader(SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER).contains("if (!isReflecting(reflector) && !reflector.isExchanged) {"));
 	}
 
 	//==============================================================================

@@ -460,6 +460,11 @@ fn main() {
 		let (vertex_source, fragment_source) = ToonScreenOutline::read_surface_program_sources(variant_index & 4 != 0, variant_index & 8 != 0, variant_index & 1 != 0, variant_index & 2 != 0);
 		with_label(&format!("양면과 알파 시험 선의 판 {}", variant_index), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &vanilla::TOON_ATTRIBUTE_LOCATIONS).expect("양면과 알파 시험 선의 판 프로그램 링크"));
 	}
+	// 재질 판도 적는 선의 판: 텍스처를 읽는 것과 읽지 않는 것, 다른 갈래를 모두 켠 것까지.
+	for (is_textured, is_all) in [(false, false), (true, false), (false, true), (true, true)] {
+		let (vertex_source, fragment_source) = ToonScreenOutline::read_material_program_sources(is_textured, is_all, is_all, is_all, is_all);
+		with_label(&format!("재질 판도 적는 선의 판 텍스처 {} 모두 {}", is_textured, is_all), || ShaderProgram::create_with_attribute_locations(gl, &vertex_source, &fragment_source, &vanilla::TOON_ATTRIBUTE_LOCATIONS).expect("재질 판도 적는 선의 판 프로그램 링크"));
+	}
 	// 렌더러의 기본 프로그램 칸. (몸, 바깥선, 깊이)
 	let toon_renderer = with_label("툰 렌더러", || ToonRenderer::new(gl).expect("툰 렌더러"));
 	let toon_count = COUNT_LIST.with(|count_list| count_list.borrow().len());
@@ -564,10 +569,13 @@ fn main() {
 	// 모서리 어둠 셋과 캡슐 가림 둘. (GTAO 와 캡슐을 곱한 키우기, 캡슐만, 미리 짓기로 짓는다)
 	post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
 	post_process.set_capsule_occlusion(Some(&vanilla::ToonCapsuleOcclusion { capsules: vec![vanilla::ToonCapsule { start: [0.0, 0.0, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..vanilla::ToonCapsuleOcclusion::default() }));
-	with_label("툰 후처리 모서리 어둠과 캡슐 가림", || {
-		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
-		prewarm.wait(gl, &mut post_process);
-	});
+	for method in [vanilla::AmbientOcclusionMethod::Standard, vanilla::AmbientOcclusionMethod::Light] {
+		post_process.set_ambient_occlusion_method(method);
+		with_label("툰 후처리 모서리 어둠과 캡슐 가림", || {
+			let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+			prewarm.wait(gl, &mut post_process);
+		});
+	}
 	post_process.set_ambient_occlusion(false, 0.5, 0.5, 0.5, 0.0);
 	with_label("툰 후처리 캡슐 가림만", || {
 		let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
@@ -584,7 +592,7 @@ fn main() {
 	for resolution_scale in [0.5, 1.0] {
 		post_process.set_screen_reflection(&vanilla::ScreenReflectionSettings { is_enabled: true, resolution_scale, ..vanilla::ScreenReflectionSettings::default() });
 		with_label("툰 후처리 화면 공간 반사", || {
-			let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions::default());
+			let mut prewarm = post_process.prewarm(gl, vanilla::ToonPostProcessPrewarmOptions { is_screen_reflection_textured: true, ..vanilla::ToonPostProcessPrewarmOptions::default() });
 			prewarm.wait(gl, &mut post_process);
 		});
 	}

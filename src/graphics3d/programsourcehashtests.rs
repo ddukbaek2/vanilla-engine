@@ -422,6 +422,9 @@ fn program_source_hash_matches_table() {
 	for (name, is_double_sided, is_alpha_tested, is_morphed, is_dissolved) in [("doublesided", true, false, false, false), ("alphatest", false, true, false, false), ("alphatestmorph", false, true, true, false), ("alphatestdissolve", false, true, false, true), ("all", true, true, true, true)] {
 		add_sources(table, "screenoutline/surface", &[ToonScreenOutline::read_surface_program_sources(is_double_sided, is_alpha_tested, is_morphed, is_dissolved)], Some(&[name]));
 	}
+	for (name, is_textured, is_double_sided, is_alpha_tested, is_morphed, is_dissolved) in [("plain", false, false, false, false, false), ("textured", true, false, false, false, false), ("texturedalphatest", true, false, true, false, false), ("plainall", false, true, true, true, true), ("texturedall", true, true, true, true, true)] {
+		add_sources(table, "screenoutline/material", &[ToonScreenOutline::read_material_program_sources(is_textured, is_double_sided, is_alpha_tested, is_morphed, is_dissolved)], Some(&[name]));
+	}
 	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
 	// 배경 하늘. (원본 꼴마다, 선형 색 공간은 절차 하늘만)
 	for (path, name) in [(SkyPath::Equirectangular, "equirectangular"), (SkyPath::Cube, "cube"), (SkyPath::Filtered, "filtered"), (SkyPath::Sky, "sky")] {
@@ -627,6 +630,22 @@ fn program_source_hash_matches_table() {
 		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
 		capsule_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
+	run_step(table, "toonpostprocess/lightambientocclusion", || {
+		let mut light_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("가벼운 방식 후처리");
+		light_post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+		light_post_process.set_ambient_occlusion_method(crate::AmbientOcclusionMethod::Light);
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		light_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = light_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		light_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		light_post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [0.0, 0.2, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+		light_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		light_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
 	run_step(table, "toonpostprocess/depthrim", || {
 		let mut rim_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("깊이 림 후처리");
 		rim_post_process.set_depth_rim(&DepthRimSettings { is_enabled: true, ..DepthRimSettings::default() });
@@ -655,6 +674,14 @@ fn program_source_hash_matches_table() {
 		reflection_post_process.set_screen_reflection(&ScreenReflectionSettings { is_enabled: true, resolution_scale: 1.0, ..ScreenReflectionSettings::default() });
 		reflection_post_process.draw_screen_reflection_with_prepass(gl, &view_matrix, &projection_matrix);
 		reflection_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
+	run_step(table, "toonpostprocess/texturedscreenreflection", || {
+		let _textured_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("재질의 텍스처를 따르는 화면 공간 반사 후처리");
+		let mut effect = crate::graphics3d::screenreflection::ScreenReflectionEffect::new();
+		for is_reduced in [true, false] {
+			assert!(effect.ensure_passes(gl, is_reduced, true), "재질의 텍스처를 따르는 화면 공간 반사");
+		}
+		effect.destroy(gl);
 	});
 	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
