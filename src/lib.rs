@@ -355,5 +355,5 @@ pub use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightCol
 pub use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
 pub use crate::graphics3d::toon::toonrenderer::{compose_toon_program_sources, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_outline_features, compose_toon_program_sources_with_lod_fade, read_toon_solid_sampler_count, read_toon_solid_sampler_count_with_enabled_features, create_reflection_matrix, is_sphere_in_frustum, read_instance_buffer_sphere, ToonBeforeDrawCallback, ToonFrameCamera, ToonProgramKind, ToonProgramSources, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, TOON_MORPH_GLSL};
 pub use crate::graphics3d::toon::toondrawqueue::{ToonDrawStage, ToonPassCallback};
-pub use crate::graphics3d::toon::meshbuilder::ToonMaterialRange;
+pub use crate::graphics3d::toon::meshbuilder::{ToonMaterialRange, ToonRangeDrawOptions};
 pub use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, read_glb_images, ToonGlbImage};

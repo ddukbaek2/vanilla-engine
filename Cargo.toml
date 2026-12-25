@@ -108,6 +108,11 @@ harness = false
 name = "skinnedmodelmaterial"
 harness = false
 
+# 정적 GLB 읽기가 glTF 재질의 면과 알파와 꼭짓점 색을 따르는지와 그리기 꼴 cull_mode, is_alpha_ignored 의 찍기 시험. (원본 tests/graphics3d/glbmaterialfollowchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "glbmaterialfollow"
+harness = false
+
 # 공통 그리기 길로 그리는 스킨 모형 찍기 시험. (원본 tests/graphics3d/skinnedmodelqueuechrome.test.mjs 와 같은 장면)
 [[test]]
 name = "skinnedmodelqueue"

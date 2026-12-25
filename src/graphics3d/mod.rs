@@ -53,6 +53,7 @@ pub mod shaderprogramcache;
 pub mod shadowmap;
 mod drawrenderstate;
 mod shadowregion;
+mod surfacedescription;
 pub mod skinnedmodel;
 pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;

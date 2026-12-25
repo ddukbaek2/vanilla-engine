@@ -11,7 +11,7 @@ use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
 use crate::graphics3d::jointblock::JOINT_UPLOAD_COUNT;
 use crate::graphics3d::toon::toonrenderer::{FORCE_DEFERRED_PREWARM, UPLOAD_COUNTS};
-use crate::{CullMode, DrawQueue3D, LitMaterial, LitMaterialOptions, MeshBuilder, MeshMaterial, MorphTarget, ScreenOutline, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDissolveMode, ToonDrawOptions, ToonMesh, ToonProgramPrewarmOptions, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
+use crate::{read_glb_arrays_with_options, ToonGlbReadOptions, CullMode, DrawQueue3D, LitMaterial, LitMaterialOptions, MeshBuilder, MeshMaterial, MorphTarget, ScreenOutline, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDissolveMode, ToonDrawOptions, ToonMesh, ToonProgramPrewarmOptions, ToonRenderer, ToonTextureOptions, UnlitMaterial, UnlitMaterialOptions, Vector3};
 use glow::HasContext;
 
 const SIZE: i32 = 128;
@@ -122,7 +122,7 @@ fn line_batches_split_by_surface() {
 }
 
 //==============================================================================
-/// 양면과 문턱을 쓰는 줄을 미리 지으면 첫 프레임이 프로그램을 짓지 않는다. (모프를 같이 쓰는 것, 모형 파일의 알파 꼴과 꼭짓점 색을 쓰는 스킨 모형과 그 그림자도)
+/// 양면과 문턱을 쓰는 줄을 미리 지으면 첫 프레임이 프로그램을 짓지 않는다. (모프를 같이 쓰는 것, 모형 파일의 알파 꼴과 꼭짓점 색을 쓰는 스킨 모형과 그 그림자, 같은 파일을 재질 범위마다 툰으로 그리는 것도)
 //==============================================================================
 #[test]
 fn prewarm_builds_surface_line_programs() {
@@ -134,12 +134,14 @@ fn prewarm_builds_surface_line_programs() {
 	let skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
 	let glb_bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/skinnedmaterial.glb")).expect("모형 파일");
 	let model = SkinnedModel::load_from_bytes(gl, &glb_bytes, &skinned_renderer).expect("모형");
+	let static_arrays = read_glb_arrays_with_options(&glb_bytes, None, None, Some(&ToonGlbReadOptions { is_material_followed: true, ..ToonGlbReadOptions::default() })).expect("배열");
 	let shadow_map = ShadowMap::new(gl, 64).expect("그림자 판");
 	for (is_prewarmed, is_forced_deferred) in [(false, false), (true, false), (true, true)] {
 		let mut renderer = ToonRenderer::new(gl).expect("렌더러");
 		let mut outline = ScreenOutline::new(gl).expect("바깥선");
 		let back_mesh = create_plate(gl, &renderer, true, false);
 		let morph_mesh = create_plate(gl, &renderer, false, true);
+		let static_mesh = renderer.create_mesh(gl, &static_arrays).expect("정적 모형");
 		let cut_texture = create_alpha_texture(gl, &renderer, [0, 0, 255, 255]);
 		let off_material = create_lit(CullMode::Off, None, 0.0);
 		let cut_material = create_lit(CullMode::Off, Some(cut_texture), 0.5);
@@ -149,6 +151,9 @@ fn prewarm_builds_surface_line_programs() {
 		queue.add_mesh(&back_mesh, &Matrix4::create_identity(), with_material(&cut_material));
 		queue.add_mesh(&morph_mesh, &Matrix4::create_identity(), ToonDrawOptions { alpha_cutoff: 0.5, base_color_texture: Some(cut_texture), morph_weights: Some(&[1.0]), has_outline: false, ..ToonDrawOptions::default() });
 		queue.add_skinned_model(&model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+		for material_range in static_arrays.material_ranges.iter() {
+			queue.add_mesh(&static_mesh, &Matrix4::create_identity(), ToonDrawOptions { base_color_texture: material_range.base_color_image.map(|_| cut_texture), ..material_range.draw_options.unwrap().read_draw_options() });
+		}
 		if is_prewarmed {
 			FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
 			let mut prewarm = renderer.prewarm_draw_queue_with_options(gl, &queue, &ToonProgramPrewarmOptions::default()).expect("미리 짓기");

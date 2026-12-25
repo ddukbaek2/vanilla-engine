@@ -5,8 +5,8 @@
 //! - 그리기 차례(render_queue), 섞는 방식, 면 버리기, 깊이 시험과 비교와 쓰기, 스텐실, 알파 시험 문턱, 재질 키워드, 셰이더 조각, 그림자 드리움과 받음, 간접광 받는 길, 안개 받음, 번호와 바뀜 차례 번호를 든다.
 //!   유니티 Material(renderQueue, EnableKeyword), 언리얼 Blend Mode 와 Two Sided, 고도 BaseMaterial3D, three.js Material(side, depthTest, depthWrite, alphaTest) 의 공통 칸과 같은 자리다.
 //! - 그리기 줄(DrawQueue3D)이 그리기 차례 값(render_queue)과 그림자 드리움(casts_shadow)을 읽는다.
-//!   셰이더를 든 재질(MeshMaterial 인 LitMaterial, UnlitMaterial)은 나머지 값(섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 키워드, 그림자 받음, 안개 받음)도 렌더러가 읽는다. 그리기 꼴이 준 blend_mode 와 alpha_cutoff 가 재질 값보다 먼저다.
-//!   스텐실(set_stencil_state)과 깊이 비교(set_depth_compare)는 ToonMaterial 도 렌더러가 읽는다. 그리기 꼴의 stencil_state, depth_compare, render_queue, depth_write 가 재질 값보다 먼저다.
+//!   셰이더를 든 재질(MeshMaterial 인 LitMaterial, UnlitMaterial)은 나머지 값(섞는 방식, 면 버리기, 깊이 시험과 쓰기, 알파 시험 문턱, 키워드, 그림자 받음, 안개 받음)도 렌더러가 읽는다. 그리기 꼴이 준 blend_mode, alpha_cutoff, cull_mode 가 재질 값보다 먼저다.
+//!   스텐실(set_stencil_state)과 깊이 비교(set_depth_compare)와 면 버리기(set_cull_mode)는 ToonMaterial 도 렌더러가 읽는다. 그리기 꼴의 stencil_state, depth_compare, render_queue, depth_write, cull_mode 가 재질 값보다 먼저다.
 //!   스킨 모형 렌더러(SkinnedModelRenderer, HumanSkinRenderer)는 그리기 차례(모델 안의 차례), 스텐실, 깊이 비교, 깊이 쓰기 끔을 읽는다.
 //!   ToonMaterial 의 나머지 값은 담아 두기만 한다. (툰 그리기는 렌더러와 그리기 꼴(그리기 옵션)이 정한다)
 //! - MeshMaterial: 셰이더를 든 재질의 트레이트. (원본은 MaterialBase 의 getShader 와 그 형제 함수를 덮어쓴다)
@@ -43,6 +43,23 @@ static NEXT_MATERIAL_ID: AtomicU32 = AtomicU32::new(1);
 /// let material = ToonMaterial::new(ToonMaterialChunks { name: String::from("leaf"), ..ToonMaterialChunks::default() });
 /// material.get_material_base().set_cull_mode(CullMode::Off);
 /// assert_eq!(material.get_material_base().get_cull_mode(), CullMode::Off);
+/// ```
+///
+/// 재질을 바꾸지 않고 그리기 하나만 양면으로
+/// ```rust,no_run
+/// use vanilla::{create_lathe_geometry, CullMode, Matrix4, MeshBuilder, ToonDrawOptions, ToonPartOptions, ToonRenderer, Vector3};
+///
+/// fn draw_bowl(gl: &vanilla::GlContext) -> Result<(), String> {
+/// 	let mut renderer = ToonRenderer::new(gl)?;
+/// 	let mut builder = MeshBuilder::new();
+/// 	builder.add_part(&create_lathe_geometry(&[[0.1, 0.0], [0.4, 0.1], [0.5, 0.4]], 32), &Matrix4::create_identity(), "#80c0e0", ToonPartOptions { has_outline: false, ..ToonPartOptions::default() });
+/// 	let bowl_mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 1.5, 2.0), Vector3::create(0.0, 0.2, 0.0), Vector3::create(0.0, 1.0, 0.0));
+/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(0.8, 1.0, 0.1, 20.0));
+/// 	renderer.draw_mesh(gl, &bowl_mesh, &Matrix4::create_identity(), ToonDrawOptions { cull_mode: Some(CullMode::Off), ..ToonDrawOptions::default() });
+/// 	renderer.end_frame(gl);
+/// 	Ok(())
+/// }
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

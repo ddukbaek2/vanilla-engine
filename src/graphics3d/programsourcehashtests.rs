@@ -305,6 +305,10 @@ fn program_source_hash_matches_table() {
 	] {
 		add_sources(table, &format!("toon/drawon/{}", name), &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | draw_mask), light_feature_all | light_mask, false)[..1], Some(&TOON_SET_NAMES));
 	}
+	// 면과 알파. (뒷면의 노멀 뒤집기와 바탕 텍스처의 알파 읽지 않기, 모형 노멀을 읽는 다른 갈래와 같이 켠 것까지)
+	let surface_coverage_bit = toon_shader.read_material_keyword_bit("surfaceCoverage");
+	add_sources(table, "toon/drawon/surfaceCoverage", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit), light_feature_all, false)[..1], Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/drawon/surfaceCoverageNormals", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit | toon_shader.read_material_keyword_bit("parallax")), light_feature_all | toon_shader.read_scene_keyword_bit("rimShade") | toon_shader.read_scene_keyword_bit("lightmapDiffuse"), false)[..1], Some(&TOON_SET_NAMES));
 	// 가짜 그림자. (그림자 깊이의 글에 밀기와 색을 넣은 것)
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, false, false)], Some(&["default"]));
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, ColorSpace::Linear, false, false, false, false)], Some(&["linear"]));
