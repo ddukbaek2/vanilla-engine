@@ -1,6 +1,6 @@
 # 저작 도구와 두 엔진이 같이 쓰는 파일
 
-원본 vanilla.js 와 함께 오는 저작 도구가 만드는 파일을 러스트 판에서 불러 쓰는 방법을 다룹니다. 러스트 판에는 따로 편집기가 없고, vanilla.js 의 편집기와 명령줄 도구가 저장하는 파일을 원본과 같은 꼴로 읽습니다. UI Editor 의 `.uiasset.json`, Timeline Editor 의 `.timeline.json`, Particle Editor 의 `.vfx.json`, Visual Editor 의 `.scene.json` 과 `.prefab.json` 차례로 보고, 끝에 스프라이트 아틀라스, 언어 파일, 글꼴 목록, 저장 값처럼 두 엔진이 같이 쓰는 다른 파일을 정리합니다. 도구 목록과 여는 곳은 "도구" 장에 있습니다.
+원본 vanilla.js 와 함께 오는 저작 도구가 만드는 파일을 러스트 판에서 불러 쓰는 방법을 다룹니다. 러스트 판에는 따로 편집기가 없고, vanilla.js 의 편집기와 명령줄 도구가 저장하는 파일을 원본과 같은 꼴로 읽습니다. UI Editor 의 `.uiasset.json`, Timeline Editor 의 `.timeline.json`, Particle Editor 의 `.vfx.json`, Visual Editor 의 `.scene.json` 과 `.prefab.json`, Scene Viewer 의 `.scene3d.json` 차례로 보고, 끝에 스프라이트 아틀라스, 언어 파일, 글꼴 목록, 저장 값처럼 두 엔진이 같이 쓰는 다른 파일을 정리합니다. 도구 목록과 여는 곳은 "도구" 장에 있습니다.
 
 ## 도구와 파일
 
@@ -10,6 +10,7 @@
 | Timeline Editor | [열기](https://vanillapunch.com/tools/editor/timelineeditor/) | `.timeline.json` (처음 이름 `titlecard.timeline.json`) | `Timeline::load_from_text`, `load_from_url`, `create_from_json_asset` |
 | Particle Editor | [열기](https://vanillapunch.com/tools/editor/particleeditor/) | `.vfx.json` (처음 이름 `effect.vfx.json`) | `ParticleSystem::apply_description` |
 | Visual Editor | [열기](https://vanillapunch.com/tools/editor/visualeditor/) | `scenes/*.scene.json`, `prefabs/*.prefab.json` | `UIDocument::from_json_text` |
+| Scene Viewer | [열기](https://vanillapunch.com/tools/editor/sceneviewer/) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" 장) |
 
 - 편집기는 [vanilla.js 저장소](https://github.com/ddukbaek2/vanilla.js)의 `tools/<도구 이름>/<도구 이름>.html` 이고, 엔진까지 한 파일에 담은 빌드라서 서버 없이 파일로 열어도 동작합니다.
 - UI Editor, Timeline Editor, Particle Editor 는 저장하면 브라우저 내려받기로 파일을 받습니다. Visual Editor 는 크롬 계열 브라우저에서 폴더 열기로 연 폴더에 바로 쓰고, 그 밖의 브라우저에서는 내려받기로 받습니다.
@@ -434,6 +435,24 @@ assert_eq!(node_tree[coin_ids[2]].get_local_position().x, 440.0);
 
 `VisualAsset` 은 Visual Editor 가 저장한 씬과 프리팹(`.scene.json`, `.prefab.json`, `UIDocument` 꼴)을 읽어 그 문서를 든 `Visual` 을 담습니다. `VisualAsset::load(engine, path)` 는 기다릴 수 있는 읽기 손잡이를 돌려주고, 받기에 실패하거나 문서 꼴(JSON 객체와 root)이 틀리면 읽히지 않은 것으로 남습니다. 받은 바이트는 `load_from_bytes`, 글은 `VisualAsset::create_visual_from_text` 로도 됩니다. `Visual::create_node(&mut document, &mut node_tree)` 가 문서의 노드 트리를 새로 지어 뿌리의 로컬 위치를 `location` 으로 두고 그 뿌리를 돌려줍니다. (문서가 없으면 `Ok(None)`, 문서 꼴이 틀리면 `Err`, 부르는 쪽이 원하는 부모에 붙입니다) 원본 `VisualAsset`, `Visual.createNode` 와 같습니다.
 
+## Scene Viewer 로 3D 씬 파일 열기
+
+Scene Viewer 는 3D 씬 파일(`.scene3d.json`) 하나와 모델 파일 하나를 띄우고, 고쳐서 씬 파일로 내려받는 웹 도구입니다. 두 엔진이 같이 쓰는 도구이고 vanilla.js 저장소에 있으며, 엔진이 들어 있어 서버 없이 파일로도 열립니다. 파일로 열면 주소로 읽지 못하니 파일을 끌어다 놓습니다. 러스트 판은 같은 씬 파일을 `Scene3D` 로 읽어 같은 화면을 그립니다. 씬 파일의 꼴과 게임에서 읽는 법은 "3D" 장의 "3D 씬 파일" 절에 있습니다.
+
+주소 꼬리로 무엇을 띄울지 정합니다. 모두 없어도 됩니다.
+
+| 꼬리 | 뜻 |
+| --- | --- |
+| `scene` | 씬 파일의 주소, 또는 기본 씬 셋의 이름(`studio`, `toon`, `realistic`) |
+| `model` | 모델의 주소. 씬의 빈 자리(`isSlot`)에 끼우고, 빈 자리가 없는 씬이면 물체를 더해 끼웁니다 |
+| `clip`, `time` | 돌릴 클립의 이름과 멈출 시각(초). 주지 않으면 모델의 기본 자세입니다 |
+| `lang` | 도구의 글 언어(`ko`, `en`) |
+| `capture` | `1` 이면 조작 칸 없이 창 전체에 그립니다. 모델과 텍스처를 다 읽고 셰이더까지 지은 화면을 고정한 뒤 `window.__sceneReady` 를 참으로 두고, 읽지 못하면 `window.__sceneError` 에 글을 둡니다 |
+
+- 끌어다 놓기: `.scene3d.json`(딸린 모델과 텍스처를 같이, 폴더째도 됩니다), `.glb` 와 `.vrm`(빈 자리에), `.hdr`(환경으로). 다른 씬으로 바꿔도 끼운 모델은 이어서 끼웁니다.
+- 조작: 끌기는 돌리기, 오른쪽 끌기나 시프트 끌기는 옮기기, 휠과 두 손가락은 확대, 두 번 누르기나 `F` 는 모델에 맞추기입니다. 오른쪽 칸에서 애니메이션, 카메라 시야각, 해, 환경, 후처리를 고칩니다.
+- 내려받기: 고친 것은 모두 씬 문서에 담겨, 내려받는 `.scene3d.json` 에 들어갑니다. 팀의 씬 파일은 기본 씬 셋(vanilla.js 저장소의 `tools/sceneviewer/scenes`)을 베껴 고쳐 만듭니다.
+
 ## 두 엔진이 같이 쓰는 다른 파일
 
 | 파일 | 만드는 곳 | 러스트 판에서 읽는 곳 |
@@ -513,4 +532,4 @@ vanilla.js 의 명령줄 도구는 Node.js 로 실행하고, 결과물 가운데
 
 ## 관련 타입
 
-UIDocument, UIDocumentSaveContext, UIDocumentLoadContext, NodeTree, TextAsset, JsonAsset, ImageAsset, Image, Timeline, TimelineTarget, TimelineMarker, ParticleSystem, WorldNode, UIButton, UILabel, UIInputField, UIScrollBar, UISnapScrollView, Visual, VisualAsset, SpriteAtlas, SpriteAtlasLoadHandle, AudioAsset, AssetLoader
+UIDocument, UIDocumentSaveContext, UIDocumentLoadContext, NodeTree, TextAsset, JsonAsset, ImageAsset, Image, Timeline, TimelineTarget, TimelineMarker, ParticleSystem, WorldNode, UIButton, UILabel, UIInputField, UIScrollBar, UISnapScrollView, Visual, VisualAsset, Scene3D, SpriteAtlas, SpriteAtlasLoadHandle, AudioAsset, AssetLoader

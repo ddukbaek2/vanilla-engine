@@ -140,6 +140,7 @@ cargo run --release --example modelviewer
 | `toonpost` | 툰 HDR 마무리 세 판(기본, 멀티샘플 4 와 다단 블룸, LDR 길의 밝기와 밝힌 자리), 새 자국 꼴과 발밑 그늘 |
 | `toonmaterial` | 툰 머티리얼 셰이더 조각, 바탕색 텍스처와 데칼, 점광과 정반사와 림, 반 램버트 띠, 더하기 홀로그램, 평면 거울, 영구 인스턴스 버퍼 |
 | `toonstyle` | 툰 셰이딩과 바깥선 견주기: 그늘 셋, 그림자, 점광과 스포트라이트, 단단한 하이라이트, 림, 매트캡, 화면 공간 바깥선(반 크기 선의 판 TOON_STYLE_SCALE, 모형마다의 꼴 TOON_STYLE_TOGGLES), 껍데기 바깥선(TOON_STYLE_SHELL) |
+| `scene3d` | 3D 씬 파일: `camp.scene3d.json` 을 `Scene3D` 로 읽어 노드 사각형에 띄우고, 누르면 씬 파일의 다음 카메라로, 낮과 저녁 바꾸기, 3D 점 위에 얹은 이름표 |
 | `audiotone` | 소리 재생, 효과음 풀, 비프 |
 | `gamepadlist` | 연결된 게임패드 목록 |
 | `uiscenelayout` | UIScene 과 UINode 오토레이아웃(세이프 에어리어 가이드, 여백 가이드, 같은 너비 단추, 글의 자연 크기) |

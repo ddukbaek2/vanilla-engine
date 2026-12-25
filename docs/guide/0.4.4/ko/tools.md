@@ -9,7 +9,7 @@
 | `gdkpackage` | 게임 폴더를 엑스박스 PC 꾸러미로 묶습니다 ("엑스박스 PC" 장) |
 | `licenses` | 의존 크레이트의 제3자 라이선스 고지 파일을 짓습니다 ("vanilla-engine" 장의 라이선스) |
 
-UI, 파티클, 타임라인, 씬을 짜는 저작 도구는 원본 vanilla.js 저장소에 있고, 러스트 판은 그 도구가 저장한 파일을 그대로 읽습니다.
+UI, 파티클, 타임라인, 씬을 짜는 저작 도구는 원본 vanilla.js 저장소에 있고, 러스트 판은 그 도구가 저장한 파일을 그대로 읽습니다. 3D 씬 파일(`.scene3d.json`)을 띄우고 고치는 Scene Viewer([열기](https://vanillapunch.com/tools/editor/sceneviewer/), 원본 저장소의 `tools/sceneviewer`)도 두 엔진이 같이 쓰는 웹 도구이고, 러스트는 그 파일을 `Scene3D` 로 읽습니다.
 
 ## apidoc
 
