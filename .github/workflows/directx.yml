@@ -111,6 +111,7 @@ jobs:
           GALLIUM_DRIVER: d3d12
         run: |
           cargo test --lib --tests --no-run
+          mkdir -p target/debug/deps
           for directory in $(find target/debug -name "*.exe" -exec dirname {} \; | sort -u) target/debug/deps; do
             cp "$RUNNER_TEMP/d3d12/opengl32.dll" "$RUNNER_TEMP/d3d12/dxil.dll" "$directory/"
           done
