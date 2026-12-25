@@ -436,6 +436,8 @@ pub struct ScreenOutline {
 	crease_width: f64,
 	crease_opacity: f64,
 	resolution_scale: f64,
+	/// 이번 프레임의 선의 판을 몫과 상관없이 그리는 영역 크기로 그릴지. (그리기 줄이 정한다, 원본 #isFullResolutionRequired)
+	is_full_resolution_required: bool,
 	/// 선의 판 몫이 품질 항목 OutlineResolutionScale 을 따르는지. (처음 따름, set_resolution_scale 을 부르면 끈다)
 	is_resolution_scale_quality_following: bool,
 	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 begin_line_ids 에서 다시 건다)
@@ -774,6 +776,7 @@ impl ScreenOutline {
 			crease_width: 1.0,
 			crease_opacity: 1.0,
 			resolution_scale: 1.0,
+			is_full_resolution_required: false,
 			is_resolution_scale_quality_following: true,
 			applied_quality_change_serial: Cell::new(None),
 			is_hdr_output: false,
@@ -1053,6 +1056,14 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 다음 선의 판을 몫과 상관없이 그리는 영역 크기로 그릴지 설정. (그리기 줄이 프레임마다 부른다, 원본 setFullResolutionRequired)
+	/// - 모서리 어둠은 몸의 화소와 선의 판의 화소가 하나씩 짝이라 줄인 선의 판에서는 몸이 다른 자리의 값을 읽어 어둠이 사라진다.
+	//==============================================================================
+	pub(crate) fn set_full_resolution_required(&mut self, is_required: bool) {
+		self.is_full_resolution_required = is_required;
+	}
+
+	//==============================================================================
 	/// 선의 판 해상도 몫 걸기. (따름을 건드리지 않는다, set_resolution_scale 과 품질 따름이 같이 쓴다)
 	//==============================================================================
 	fn apply_resolution_scale(&mut self, resolution_scale: f64) {
@@ -1273,8 +1284,9 @@ impl ScreenOutline {
 		self.drawn_distance_count = 0;
 		let width = viewport[2].max(1);
 		let height = viewport[3].max(1);
-		let line_width = ((width as f64 * self.resolution_scale).ceil() as i32).max(1);
-		let line_height = ((height as f64 * self.resolution_scale).ceil() as i32).max(1);
+		let resolution_scale = if self.is_full_resolution_required { 1.0 } else { self.resolution_scale };
+		let line_width = ((width as f64 * resolution_scale).ceil() as i32).max(1);
+		let line_height = ((height as f64 * resolution_scale).ceil() as i32).max(1);
 		if self.read_line_target(gl, line_width, line_height, line_width, line_height).is_none() {
 			return false;
 		}

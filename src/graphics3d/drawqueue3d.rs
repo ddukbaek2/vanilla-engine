@@ -2140,7 +2140,10 @@ impl<'a> DrawQueue3D<'a> {
 		self.prepare_depth_rim(view_matrix, projection_matrix);
 		self.prepare_screen_reflection(view_matrix, projection_matrix);
 		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켰으면 후처리의 미리 그리기, 모두 아니면 그리지 않는다)
+		// 모서리 어둠을 셈하는 프레임은 줄인 선의 판을 쓰지 못한다. (몸의 화소와 하나씩 짝이다)
+		let is_full_resolution_required = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled() || post_process.is_capsule_occlusion_applied());
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
+			screen_outline.set_full_resolution_required(is_full_resolution_required);
 			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix, render_origin);
 			return;
 		}
@@ -2148,6 +2151,7 @@ impl<'a> DrawQueue3D<'a> {
 			if self.is_prepass_drawn(post_process) {
 				match post_process.get_ambient_occlusion_prepass(gl) {
 					Ok(prepass) => {
+						prepass.set_full_resolution_required(is_full_resolution_required);
 						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix, render_origin);
 					}
 					Err(error) => {

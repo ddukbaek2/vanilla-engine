@@ -249,12 +249,19 @@ fn main() {
 		CaseItem { name: "lightOrthographic", is_orthographic: true, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
 		CaseItem { name: "lightOutline", is_orthographic: true, has_outline: true, is_enabled: true, direct_lighting_strength: 0.0 },
 		CaseItem { name: "onAgainPerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScalePerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScaleOutline", is_orthographic: true, has_outline: true, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScaleOffOutline", is_orthographic: true, has_outline: true, is_enabled: false, direct_lighting_strength: 0.0 },
 	];
 	let mut result_table: std::collections::HashMap<&'static str, CaseResult> = std::collections::HashMap::new();
+	let mut line_width_table: std::collections::HashMap<&'static str, i32> = std::collections::HashMap::new();
 	for case_item in case_list.iter() {
 		let projection_matrix = if case_item.is_orthographic { scene.orthographic_matrix } else { scene.perspective_matrix };
 		post_process.set_ambient_occlusion(case_item.is_enabled, 0.5, 0.5, 0.5, case_item.direct_lighting_strength);
 		post_process.set_ambient_occlusion_method(if case_item.name.starts_with("light") { AmbientOcclusionMethod::Light } else { AmbientOcclusionMethod::Standard });
+		let resolution_scale = if case_item.name.starts_with("halfScale") { 0.5 } else { 1.0 };
+		outline.set_resolution_scale(resolution_scale);
+		post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기").set_resolution_scale(resolution_scale);
 		post_process.begin(gl, [0.1, 0.1, 0.12]);
 		{
 			let mut queue = ToonDrawQueue::new();
@@ -268,6 +275,7 @@ fn main() {
 			queue.add_mesh(&scene.robot_mesh, &Matrix4::create_identity(), ToonDrawOptions { line_id: Some(4), ..ToonDrawOptions::default() });
 			queue.draw_with_matrices(gl, &mut renderer, &scene.view_matrix, &projection_matrix);
 		}
+		line_width_table.insert(case_item.name, if case_item.has_outline { outline.get_line_target().expect("선의 판").width } else { 0 });
 		check(&mut check_count, renderer.get_ambient_occlusion_texture().is_none(), &format!("{}: 그린 뒤 렌더러의 모서리 어둠을 푼다", case_item.name));
 		post_process.end(gl, Some(target.framebuffer), [0, 0, WIDTH as i32, HEIGHT as i32]);
 		let pixels = read_target_pixels(gl, target.framebuffer, WIDTH, HEIGHT);
@@ -405,6 +413,10 @@ fn main() {
 	}
 	check(&mut check_count, count_different(result_table["lightOrthographic"].occlusion.as_ref().unwrap(), result_table["lightOutline"].occlusion.as_ref().unwrap()) == 0, "가벼운 방식: 바깥선의 선의 판을 다시 써도 AO 판이 같음");
 	check(&mut check_count, count_different(&result_table["onPerspective"].pixels, &result_table["onAgainPerspective"].pixels) == 0, "가벼운 방식 뒤에 기본 방식으로 돌리면 처음의 켬과 바이트까지 같음");
+	// 줄인 선의 판. (모서리 어둠을 켠 프레임만 그리는 영역 크기)
+	check(&mut check_count, count_different(&result_table["onPerspective"].pixels, &result_table["halfScalePerspective"].pixels) == 0, "반으로 줄인 미리 그리기: 켬의 화면이 줄이지 않은 것과 바이트까지 같음");
+	check(&mut check_count, count_different(&result_table["onOutline"].pixels, &result_table["halfScaleOutline"].pixels) == 0, "반으로 줄인 바깥선: 켬의 화면이 줄이지 않은 것과 바이트까지 같음");
+	check(&mut check_count, line_width_table["halfScaleOutline"] == line_width_table["onOutline"] && line_width_table["halfScaleOffOutline"] * 2 == line_width_table["onOutline"], "끈 프레임의 선의 판만 반");
 	// 설정 읽기와 자르기.
 	post_process.set_ambient_occlusion(true, 2.0, -1.0, 0.1, 3.0);
 	let ambient_occlusion = post_process.get_ambient_occlusion();
