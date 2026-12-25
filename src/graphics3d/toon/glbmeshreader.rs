@@ -1348,7 +1348,7 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 /// - BLEND 는 미리 곱한 알파로 섞는다. (곧은 알파와 같은 색이고, 불투명도가 1 이어도 비치는 것으로 그린다)
 /// - 바깥선 껍데기는 재질마다 나뉘지 않아 끈다. (범위마다 껍데기 전체를 겹쳐 그리지 않게, 따로 한 번 그린다)
 //==============================================================================
-fn create_surface_draw_options(material: &Value, index_start: usize, index_count: usize) -> ToonRangeDrawOptions {
+pub(crate) fn create_surface_draw_options(material: &Value, index_start: usize, index_count: usize) -> ToonRangeDrawOptions {
 	let surface = resolve_surface_description(read_gltf_surface_description(material));
 	let alpha_cutoff = if surface.alpha_cutoff <= 0.0 { 0.0 } else if surface.mask_opacity > 0.0 { surface.alpha_cutoff / surface.mask_opacity } else { DISCARD_ALL_ALPHA_CUTOFF };
 	ToonRangeDrawOptions {

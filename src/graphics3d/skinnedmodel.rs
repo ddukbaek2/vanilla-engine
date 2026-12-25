@@ -57,6 +57,7 @@
 use crate::base::matrix4::Matrix4;
 use crate::base::quaternion::Quaternion;
 use crate::core::asset::AssetLoadHandle;
+use crate::core::colorspace::ColorSpace;
 use crate::core::engine::Engine;
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
@@ -1157,6 +1158,8 @@ pub struct SkinnedModel {
 	pose_sphere_scratch: Vec<([f64; 3], f64)>,
 	/// 재질을 주지 않은 메시의 기본 재질이 양면인지. (glTF 를 읽으면 명세의 처음 값대로 거짓)
 	is_default_material_double_sided: bool,
+	/// 파일의 꼭짓점 색을 담을 색 공간. (load_from_bytes_with_color_space 가 받은 값, None 이면 엔진의 색 공간)
+	color_space: Option<ColorSpace>,
 }
 
 //==============================================================================
@@ -1693,6 +1696,7 @@ impl SkinnedModel {
 			model_bounds: ([0.0; 3], 0.0),
 			pose_sphere_scratch: Vec::new(),
 			is_default_material_double_sided: true,
+			color_space: None,
 		}
 	}
 
@@ -1752,6 +1756,44 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn load_from_bytes_without_renderer(gl: &crate::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
 		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, None)
+	}
+
+	//==============================================================================
+	/// 꼭짓점 색을 담을 색 공간을 정해 바이트로부터 로드. (GLB, 원본 loadFromBytes 의 넷째 인자 colorSpace)
+	/// - 엔진과 다른 색 공간의 ToonRenderer 로 그릴 모형은 그 렌더러의 값을 준다. (다른 load_from_bytes 는 엔진의 색 공간이다)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러. (None 이면 렌더러 없이 읽는다)
+	/// - `color_space`: 파일의 꼭짓점 색을 담을 색 공간. (그릴 ToonRenderer 의 get_color_space 와 같은 값)
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 렌더러의 색 공간으로 읽기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SkinnedModel, ToonRenderer};
+	///
+	/// fn create_model(gl: &GlContext, renderer: &ToonRenderer, glb_bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	SkinnedModel::load_from_bytes_with_color_space(gl, glb_bytes, None, renderer.get_color_space())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_bytes_with_color_space(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
+		SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, skinned_model_renderer.map(|skinned_model_renderer| skinned_model_renderer.get_shader_program()), color_space)
+	}
+
+	//==============================================================================
+	/// 이미 나눈 GLB 청크로부터 로드. (load_from_bytes_with_color_space 의 몸통, Scene3D 는 청크를 따로 들고 쓴다)
+	//==============================================================================
+	pub(crate) fn load_from_content_with_color_space(gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], shader_program: Option<Rc<ShaderProgram>>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
+		skinned_model.color_space = Some(color_space);
+		skinned_model.parse_content(gl, json, binary_buffer)?;
+		Ok(skinned_model)
 	}
 
 	//==============================================================================
@@ -2887,7 +2929,7 @@ impl SkinnedModel {
 			buffer_byte_count += std::mem::size_of_val(float32_weights.as_slice());
 			let color_buffer = match read_vertex_colors(&mesh_description) {
 				Some(vertex_colors) => {
-					let color_data = encode_vertex_colors(vertex_colors, crate::core::colorspace::read_engine_color_space());
+					let color_data = encode_vertex_colors(vertex_colors, self.color_space.unwrap_or_else(crate::core::colorspace::read_engine_color_space));
 					buffer_byte_count += color_data.len();
 					Some(upload_vertex_buffer(gl, &color_data)?)
 				}
@@ -3808,6 +3850,43 @@ impl SkinnedModel {
 		self.current_time = 0.0;
 		self.fade_duration = fade_duration;
 		self.fade_elapsed = 0.0;
+	}
+
+	//==============================================================================
+	/// 돌리는 클립의 시각 설정. (원본 setAnimationTime, 유니티 AnimationState.time, 다음 update 가 여기서부터 나아간다)
+	/// - 자세는 update 가 셈한다. 멈춘 자세 하나를 보려면 이것을 부른 뒤 update(0.0) 을 부른다. 크로스페이드 중이면 앞 클립을 놓고 이 클립의 자세만 남긴다.
+	///
+	/// # 인자
+	/// - `time`: 클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다)
+	///
+	/// # 예제
+	/// 걷는 클립의 0.4 초 자세로 멈추기
+	/// ```rust
+	/// use vanilla::SkinnedModel;
+	///
+	/// let glb_bytes = std::fs::read("examples/assets/ancientmountain/fox.glb").unwrap();
+	/// let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).unwrap();
+	/// let mut skinned_model = SkinnedModel::create_without_shader_program();
+	/// skinned_model.interpret_content(&json, &binary_buffer).unwrap();
+	/// skinned_model.play_animation("Walk", 0.0);
+	/// skinned_model.set_animation_time(0.4);
+	/// skinned_model.update(0.0);
+	/// assert_eq!(skinned_model.get_animation_time(), 0.4);
+	/// ```
+	//==============================================================================
+	pub fn set_animation_time(&mut self, time: f64) {
+		self.current_time = time;
+		self.previous_animation_index = None;
+	}
+
+	//==============================================================================
+	/// 돌리는 클립의 시각 반환. (원본 getAnimationTime)
+	///
+	/// # 돌려줌
+	/// 클립 시각. (초, 되감지 않고 이어진 값, 클립이 없으면 0)
+	//==============================================================================
+	pub fn get_animation_time(&self) -> f64 {
+		self.current_time
 	}
 
 	//==============================================================================
