@@ -2,6 +2,8 @@
 
 엔진이 직접 쓰는 크레이트입니다. (반사 매크로 크레이트 `macros/` 가 쓰는 것 포함) 버전은 `Cargo.lock` 기준이고, 라이선스는 각 크레이트의 `Cargo.toml` 에 적힌 것입니다. 직접 의존성은 symphonia 를 빼고 모두 MIT, Apache-2.0, Zlib, BSD, ISC, Unicode-3.0 같은 허용적 라이선스입니다. (self_cell 은 Apache-2.0 과 GPL-2.0 가운데 하나를 고르는 이중 라이선스입니다) 데스크탑 소리 해석의 symphonia 는 파일 단위 약한 카피레프트인 MPL-2.0 입니다. 원본이 쓰는 크롬도 decodeAudioData 의 FLAC, MP3, PCM, Vorbis 를 같은 symphonia 0.6 으로 풀어 MPL-2.0 그대로 싣고, 엔진은 크롬과 같은 해석기를 쓰려고 이것을 골랐습니다.
 
+바깥 플랫폼 갈래(cfg `vanilla_external_platform`)로 지으면 데스크탑의 창, 입력, 소리, 글꼴 크레이트(winit, glutin, arboard, gilrs, cpal, sys-locale 과 운영체제마다의 글꼴 크레이트)가 빠집니다. ("바깥 플랫폼 붙이기" 장)
+
 **데스크탑, 웹 공통**
 
 | 크레이트 | 버전 | 쓰는 곳 | 하는 일 | 라이선스 |
@@ -16,7 +18,7 @@
 | [unicode-properties](https://crates.io/crates/unicode-properties) | 0.1.5 | `core/textshaping.rs` | 이모지 성질(UTS #51 Emoji_Presentation)과 일반 범주. 글자 묶음을 색 이모지 글꼴로 그릴지 가리고, 크롬 캔버스처럼 낱말마다 모양 지을 때 결합 부호를 앞 글자에 붙입니다 | MIT / Apache-2.0, Unicode-3.0 |
 | [unicode-script](https://crates.io/crates/unicode-script) | 0.5.9 | `core/textshaping.rs` | 글자의 문자(Script). 크롬 캔버스처럼 낱말을 나눌 때 씁니다 | MIT / Apache-2.0 |
 | [unicode-segmentation](https://crates.io/crates/unicode-segmentation) | 1.13.3 | `core/component/text.rs`, `core/textshaping.rs`, `misc/typewriter.rs`, `misc/dynamicfont.rs` | 글자 묶음 나누기(UAX #29). 줄바꿈과 표시 글자 수가 받침, 결합 부호, 이모지 묶음을 쪼개지 않습니다 | MIT / Apache-2.0 |
-| [image](https://crates.io/crates/image) | 0.25.10 | `core/image.rs`, `graphics3d/material.rs`, `graphics3d/toon/glbmeshreader.rs`, `core/colorglyph.rs`, 창 아이콘, 화면 저장 | png, webp, gif, bmp, ico 디코딩과 PNG 저장 (이 다섯 형식만 켭니다. JPEG 은 엔진 해독기 `core/jpegimage.rs`). 색 이모지 글꼴(sbix, CBDT)의 PNG 글리프도 풉니다 | MIT / Apache-2.0 |
+| [image](https://crates.io/crates/image) | 0.25.10 | `core/image.rs`, `graphics3d/litmaterial.rs`, `graphics3d/toon/glbmeshreader.rs`, `core/colorglyph.rs`, 창 아이콘, 화면 저장 | png, webp, gif, bmp, ico 디코딩과 PNG 저장 (이 다섯 형식만 켭니다. JPEG 은 엔진 해독기 `core/jpegimage.rs`). 색 이모지 글꼴(sbix, CBDT)의 PNG 글리프도 풉니다 | MIT / Apache-2.0 |
 | [png](https://crates.io/crates/png) | 0.18.1 | `core/colorprofile.rs` | PNG 의 색 청크(cICP, iCCP, sRGB, gAMA, cHRM) 읽기. image 가 이미 쓰는 같은 판이고, 크롬의 스키아 SkPngRustCodec 도 같은 png 0.18 로 읽습니다 | MIT / Apache-2.0 |
 | [slotmap](https://crates.io/crates/slotmap) | 1.1.1 | `core/node/nodetree.rs` | 노드 저장소. 제너레이셔널 핸들 `NodeId` 를 만듭니다 | Zlib |
 | [serde_json](https://crates.io/crates/serde_json) | 1.0.154 | JSON 애셋, 타임라인, 애니메이터, 파티클 설정, 다국어, 로컬 저장소, 애니메이션 클립, 아틀라스, 웹소켓 메시지, UI 문서(씬 파일) | JSON 파싱과 저장. 객체 키는 적힌 차례를 지킵니다 (preserve_order) | MIT / Apache-2.0 |
@@ -58,7 +60,7 @@
 
 | 크레이트 | 버전 | 쓰는 곳 | 하는 일 | 라이선스 |
 | --- | --- | --- | --- | --- |
-| [windows-sys](https://crates.io/crates/windows-sys) | 0.52.0 | `platform/desktop/windowsplatform.rs`, `platform/desktop/systemfont.rs`, `platform/desktop/windowsinputpane.rs`, `platform/desktop.rs`, `platform/audio/threadpriority.rs` | 잠자기에서 깸(WM_POWERBROADCAST)을 받는 창 서브클래싱, 크롬처럼 소리 스레드를 올리는 SetThreadPriority 와 MMCSS(AvSetMmThreadCharacteristicsW "Pro Audio"), 주된 손이 손가락인지, system-ui 의 메뉴 글꼴과 ClearType 켜짐, 대체 글꼴을 고를 사용자 기본 언어, 터치 키보드 스레드의 메시지 큐, 개발자 도구의 힙 사용량(HeapSummary), 크롬처럼 SendInput 으로 윈도우 키 + '.' 을 보내 이모티콘 창 띄우기. 켜는 기능은 Win32_Foundation, Win32_Devices_Display, Win32_Globalization, Win32_Graphics_Gdi, Win32_System_Memory, Win32_System_Power, Win32_System_Threading, Win32_UI_Input_KeyboardAndMouse, Win32_UI_Shell, Win32_UI_WindowsAndMessaging 뿐입니다 | MIT / Apache-2.0 |
+| [windows-sys](https://crates.io/crates/windows-sys) | 0.52.0 | `platform/desktop/windowsplatform.rs`, `platform/desktop/systemfont.rs`, `platform/desktop/windowsinputpane.rs`, `platform/desktop.rs`, `platform/audio/threadpriority.rs`, `platform/service/gdkfunctions.rs` | 잠자기에서 깸(WM_POWERBROADCAST)을 받는 창 서브클래싱, 크롬처럼 소리 스레드를 올리는 SetThreadPriority 와 MMCSS(AvSetMmThreadCharacteristicsW "Pro Audio"), 주된 손이 손가락인지, system-ui 의 메뉴 글꼴과 ClearType 켜짐, 대체 글꼴을 고를 사용자 기본 언어, 터치 키보드 스레드의 메시지 큐, 개발자 도구의 힙 사용량(HeapSummary), 크롬처럼 SendInput 으로 윈도우 키 + '.' 을 보내 이모티콘 창 띄우기, 엑스박스 PC 서비스의 DLL 을 실행할 때 열기. 켜는 기능은 Win32_Foundation, Win32_Devices_Display, Win32_Globalization, Win32_Graphics_Gdi, Win32_System_LibraryLoader, Win32_System_Memory, Win32_System_Power, Win32_System_Registry, Win32_System_SystemInformation, Win32_System_Threading, Win32_UI_Input_KeyboardAndMouse, Win32_UI_Shell, Win32_UI_WindowsAndMessaging 뿐입니다 | MIT / Apache-2.0 |
 | [windows](https://crates.io/crates/windows), [windows-core](https://crates.io/crates/windows-core) | 0.62.2 | `platform/desktop/systemfont.rs`, `platform/desktop/windowsinputpane.rs` | DirectWrite 로 글꼴 이름의 파일을 찾고, 글꼴에 없는 글자의 대체 글꼴을 IDWriteFontFallback 으로 고릅니다. 크롬 윈도우처럼 창에 묶은 WinRT InputPane 으로 터치 키보드를 띄우고 내리며 가린 영역을 받습니다 (cpal, gilrs 가 쓰는 같은 판) | MIT / Apache-2.0 |
 
 **macOS 만**

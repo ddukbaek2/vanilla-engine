@@ -213,7 +213,7 @@ assert!(!timeline.is_playing());
 - 알림: `set_marker_handler`, `set_event_handler`, `set_complete_handler` 는 원본처럼 마지막에 타임라인 자신을 받고, 그 뒤에 노드 트리를 같이 받습니다. 완료는 반복이 아닐 때 끝에 닿으면 불립니다. 핸들러는 씬을 빌릴 수 없으므로 나눌 값은 `Rc<RefCell>` 에 담습니다.
 - 소리 노드가 있는 문서는 원본 `Timeline.setAudioManager` 대신, 무대를 만든 뒤 `load_sounds(node_tree, engine)` 를 한 번 불러 소리마다 오디오 애셋을 읽습니다.
 
-트랙, 이징, 키의 자세한 규칙은 "트윈, 애니메이션, 타임라인" 장에서 다룹니다.
+트랙, 이징, 키의 자세한 규칙은 "트윈과 타임라인" 장에서 다룹니다.
 
 ## Particle Editor 애셋 쓰기
 
@@ -479,16 +479,25 @@ assert!(sprite_atlas.apply_frame(&mut sprite, "star"));
 
 ## 명령줄 도구
 
-러스트 판 저장소의 명령줄 도구는 API 문서 자료를 뽑는 `vanilla-engine-apidoc` 하나입니다. 쓰는 법의 전체는 [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/dev/tools/TOOLS.md) 에 있습니다.
+러스트 판 저장소의 명령줄 도구는 워크스페이스 크레이트입니다. 쓰는 법의 전체는 [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md) 에 있습니다.
 
 ```bash
-cargo run -p vanilla-engine-apidoc -- 0.4.1
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --check
+cargo run --release -p vanilla-engine-lightbaker -- room.json --out assets/room
+cargo run -p vanilla-engine-gdkpackage -- gdk.json --content dist/mygame --gdk C:\GDK --out dist/package
+cargo run -p vanilla-engine-licenses -- --manifest-path ../mygame/Cargo.toml --out ../mygame/dist/THIRD_PARTY_LICENSES.txt
+cargo run -p vanilla-engine-apidoc -- 0.4.4
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --check
 cargo test --doc -p vanilla-engine-apidoc
 ```
 
-- 첫 줄은 엔진 소스의 문서 주석에서 `docs/api/<판>.json` 을 씁니다. 자료 꼴은 vanilla.js 의 `apidoc.cjs` 와 같습니다.
-- `--check` 는 자료의 꼴과 이 가이드(ko 와 en 의 파일 이름과 코드 칸이 같은지)를 봅니다.
+| 도구 | 결과 | 쓰는 곳 |
+| --- | --- | --- |
+| `vanilla-engine-lightbaker` | `LightBakeScene` 이 쓴 장면 자료를 구운 라이트맵, 방향 라이트맵, 라이트 프로브 폴더 | 두 엔진의 `LightmapBake` ("3D" 장) |
+| `vanilla-engine-gdkpackage` | 게임 폴더를 묶은 엑스박스 PC 꾸러미 | 마이크로소프트 스토어 ("엑스박스 PC" 장) |
+| `vanilla-engine-licenses` | 게임이 쓰는 크레이트의 제3자 라이선스 고지 파일 | 게임 배포물 |
+| `vanilla-engine-apidoc` | 엔진 소스의 문서 주석에서 뽑은 `docs/api/<판>.json`. 자료 꼴은 vanilla.js 의 `apidoc.cjs` 와 같습니다 | 문서 사이트 |
+
+- `vanilla-engine-apidoc` 의 `--check` 는 자료의 꼴과 이 가이드(ko 와 en 의 파일 이름과 코드 칸이 같은지)를 봅니다.
 - `cargo test --doc -p vanilla-engine-apidoc` 는 이 가이드의 rust 코드 칸을 doctest 로 컴파일하고 돌립니다.
 
 vanilla.js 의 명령줄 도구는 Node.js 로 실행하고, 결과물 가운데 러스트 판이 쓰는 것은 위 표의 둘입니다. `atlas.cjs` 의 아틀라스는 `SpriteAtlas` 가, `webm.cjs` 의 `.webm` 은 `AudioAsset` 이 읽습니다. `project.cjs`(esbuild 로 묶기), `mangle.cjs`(묶은 자바스크립트의 이름 줄이기)는 자바스크립트 빌드용이라 러스트 판에는 쓸 곳이 없습니다. 러스트 판의 데스크탑 빌드는 `cargo build`, 웹 빌드는 `cargo build --target wasm32-unknown-unknown` 입니다. ("프로젝트 시작" 장)

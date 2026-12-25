@@ -25,7 +25,7 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 - **바로 쓰는 UI 위젯.** 버튼, 슬라이더, 스크롤 뷰, 리스트 뷰, 드롭다운, 대화 상자, 토스트, 차트, 진행 고리, 창 쌓기와 확인 창, 단추 반응과 토스트 모션, 누름 자리 넓히기, 제약 기반 오토레이아웃, 그리고 한글 조합까지 되는 입력 필드와 리치텍스트가 들어 있습니다.
 - **vanilla.js 와 같은 저작 도구.** UI Editor, Timeline Editor, Particle Editor, Visual Editor 가 저장한 파일(`.uiasset.json`, `.timeline.json`, `.vfx.json`, `.scene.json`, `.prefab.json`)을 vanilla.js 와 같은 형식으로 읽습니다. 도구는 설치 없이 브라우저에서 바로 열립니다(<https://vanillapunch.com/tools/>, [저작 도구 안내](https://vanillapunch.com/docs/vanilla-engine/guide/authoring-tools/)).
 - **연출 도구가 엔진 안에.** 파티클, 셰이더 스프라이트 효과 49종, 화면 효과 59종, 트레일, 아지랑이, 이징 31종을 갖춘 타임라인과 애니메이터, 트윈. 블렌드 모드는 Canvas2D 합성 26 가지를 모두 그립니다.
-- **3D 도 같은 화면에서.** glTF/GLB 와 FBX(순수 러스트 로더) 스키닝 모델, PBR 머티리얼, 사람 피부 렌더러, 그림자, 블룸과 다단 블룸, 멀티샘플 렌더 타겟, 앰비언트 오클루전, 서브서피스 스캐터링. 툰 3D 는 그늘 램프 셀 셰이딩(바탕과 1 차, 2 차 그늘의 Step, Feather, 램프 텍스처, 그림자가 그늘 색으로, 단단한 툰 하이라이트와 림, 그늘 쪽 림, 매트캡, 천사 고리, 색마다 빛 색 켜고 끄기, 점광과 스포트라이트 그림자 아틀라스)과 바깥선(거리에 따라 굵기를 맞추고 멀면 사라지는 껍데기, 바로 이웃 경계에서 잡고 점프 플러딩으로 넓히는 화면 공간), 빛 묶음(점광, 스포트라이트, 림, 하이라이트), 셰이더 조각을 끼우는 머티리얼, 인스턴스 꼴과 영구 인스턴스 버퍼, 그리기 단계 콜백, HDR 마무리(MSAA, 다단 블룸, 색 보정), GPU 효과(파티클, 불덩이, 충격파, 자국, 빔, 번개)를 갖췄습니다. 3D 장면 위에 2D UI 를 바로 얹고, 노드 사각형 안에도 3D 를 그립니다.
+- **3D 도 같은 화면에서.** glTF/GLB 와 FBX(순수 러스트 로더) 스키닝 모델, PBR 과 빛을 받지 않는 재질과 툰을 섞어 담는 그리기 줄, 환경맵과 절차 하늘, 반사 프로브와 라이트 프로브, 라이트맵과 굽는 도구, 해 그림자(캐릭터 전용 칸)와 점광 그림자, 후처리(블룸, 톤매핑, 모서리 어둠, 깊이 림, 화면 공간 반사), 사람 피부 렌더러와 서브서피스 스캐터링, GPU 압축 텍스처와 텍스처 스트리밍. 툰 3D 는 그늘 램프 셀 셰이딩(바탕과 1 차, 2 차 그늘의 Step, Feather, 램프 텍스처, 그림자가 그늘 색으로, 단단한 툰 하이라이트와 림, 그늘 쪽 림, 매트캡, 천사 고리, 색마다 빛 색 켜고 끄기, 점광과 스포트라이트 그림자 아틀라스)과 바깥선(거리에 따라 굵기를 맞추고 멀면 사라지는 껍데기, 바로 이웃 경계에서 잡고 점프 플러딩으로 넓히는 화면 공간), 빛 묶음(점광, 스포트라이트, 림, 하이라이트), 셰이더 조각을 끼우는 머티리얼, 인스턴스 꼴과 영구 인스턴스 버퍼, 그리기 단계 콜백, HDR 마무리(MSAA, 다단 블룸, 색 보정), GPU 효과(파티클, 불덩이, 충격파, 자국, 빔, 번개)를 갖췄습니다. 3D 장면 위에 2D UI 를 바로 얹고, 노드 사각형 안에도 3D 를 그립니다.
 - **게임 제작에 필요한 기능까지.** 길찾기, 2D 충돌, 스티어링, 플랫포머 캐릭터 물리, 상태 머신(FSM), 오브젝트 풀, 고정 걸음, 시드 기반 난수(vanilla.js 와 비트까지 같은 수열), 다국어와 언어 묶음, 대화 시스템, 타자기 효과, 로컬 저장소, 입력 동작(키, 패드 단추, 축 묶기), 게임패드와 진동, 카메라 손짓, 애셋 함께 받기와 로딩 진행률, 스프라이트 아틀라스, 소리 표와 음악, 효과음 버스, 화질 자동 조절, 웹소켓(wss 포함).
 - **원본처럼 쓰는 async/await.** 엔진이 스레드 하나짜리 실행기를 품습니다. 작업은 원본 async 함수처럼 맡기는 자리에서 첫 await 까지 돌고, 남은 것은 매 프레임 이어 돕니다. `await this.atlas.load(path)` 는 `scene_context.with(|scene, engine| scene.atlas.load(engine, path)).await` 한 줄이고, `wait::seconds(1.0).await`, 씬을 내려도 이어 도는 작업, `await unloadScene` 까지 vanilla.js 와 같습니다. tokio 같은 외부 런타임 없이 데스크탑과 웹이 같은 코드로 돌고, await 없이 손잡이를 맡겨 두는 꼴도 그대로 됩니다.
 
@@ -34,13 +34,13 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 | 갈래 | 내용 |
 | --- | --- |
 | 코어 | `Engine`(최대 FPS, 페이지 이벤트, 검증용 화면 저장), `EngineConfiguration`, `Scene` / `SceneBase`, `NodeTree` / `WorldNode` / `NodeId`, `Component` / `ComponentBase`, `TimeManager`, `InputManager`, `InputActions`, `GamepadManager`, `ViewManager`(기준 해상도, 세이프 에어리어, 렌더 배율 상한), `TouchRecognizer`, `PointerCursor` |
-| 렌더링 | `Graphic`(스프라이트, 글, 도형, 스텐실 클립, 블렌드 모드 26 가지), `Paint`, `Sprite`, `Text`, `RichText`, `Mask`, `Outline`, `SoftShade`, `ShadowText`, `ShadowImage`, `Camera2D`, `ShaderProgram`, `ShaderWarmer` |
+| 렌더링 | `Graphic`(스프라이트, 구운 글자와 거리장 글자, 도형, 스텐실 클립, 블렌드 모드 26 가지, 실행 중 아틀라스), `Paint`, `Sprite`, `Text`, `RichText`, `Mask`, `Outline`, `SoftShade`, `ShadowText`, `ShadowImage`, `Camera2D`, `CompressedTexture`(KTX2), `ShaderProgram`, `ShaderWarmer` |
 | UI | `UIButton`, `UIToggleButton`, `UISlider`, `UIScrollView`, `UISnapScrollView`, `UIScrollBar`, `UIInputField`, `UIProgressView`, `UIProgressRing`, `UIListView`, `UIDropdown`, `UIContextMenu`, `UIDialog`, `UIToast`, `UISpinner`, `UILineChart`, `UIBarChart`, 창 쌓기(`UIWindowLayer`, `UIWindow`, `UIConfirmWindow`), `ButtonMotion`, `ToastMotion`, `UIHitArea`, `UIScale`, `UIDocument`, 제약 기반 레이아웃(`LayoutSolver`, `UINode`, `UIScene`) |
 | 효과 | `ParticleSystem`, `TrailRenderer`, `ShaderSprite`(효과 49 종), `ScreenEffect`(59 종), `HeatHazeEffect`, `Shaker`, `FloatingText` |
 | 애니메이션 | `Timeline`(이징 31 종과 계단, 베지어), `Animator`, `Action`, `Tween`, `SpriteAnimator` |
-| 3D | `SkinnedModel`(glTF, GLB, FBX, 스키닝, 모프 타깃), `SkinnedModelRenderer`, `HumanSkinRenderer`, `ShadowMap`, `BloomEffect`, `MultiLevelBloomEffect`, `AmbientOcclusionEffect`, `SubsurfaceScatteringEffect`, `Camera3D`, `Material`, `RenderTarget`, `FullscreenPass` |
-| 툰 3D | `ToonRenderer`, `ToonLightSet`, `ToonMaterial`, `MeshBuilder`, GLB 읽기(`read_glb_arrays` 등), `ToonDrawQueue`, `ToonScreenOutline`, `ToonVfx`, `ToonPostProcess`, `ToonView3D` |
-| 게임 보조 | `FiniteStateMachine`, `PathFinder`, `Grid`, `Collision2D`, `Steering2D`, `PlatformerBody`, `ObjectPool`, `SeededRandom`, `FixedStepper`, `Localization`, `languagepack`, `uifont`, `DynamicFont`, `format`, `PersistedStore`, `LocalStorage`, `DialogueRunner`, `Typewriter`, `CameraGestures`, `FocusNavigator`, `VirtualPad`, `FrameProbe`, `GraphicsQualityGovernor`, `BuildInfo` |
+| 3D | `DrawQueue3D`, `LitMaterial`, `UnlitMaterial`, `SkinnedModel`(glTF, GLB, FBX, 스키닝, 모프 타깃), `LightEnvironment`, `EnvironmentMap`, `ProceduralSky`, `ReflectionProbeGroup`, `LightProbeGroup`, `LightmapBake`, `ShadowMap`, `ShadowAtlas`, `PostProcessStack`, `ScreenOutline`, `TextureStreaming`, `LodGroup`, `SkinnedModelRenderer`, `HumanSkinRenderer`, `Camera3D`, `RenderTarget`, `FullscreenPass` |
+| 툰 3D | `ToonRenderer`, `ToonLightSet`, `ToonMaterial`, `MeshBuilder`, GLB 읽기(`read_glb_arrays` 등), `ToonVfx`, `ToonView3D` |
+| 게임 보조 | `FiniteStateMachine`, `PathFinder`, `Grid`, `Collision2D`, `Steering2D`, `PlatformerBody`, `ObjectPool`, `SeededRandom`, `FixedStepper`, `Localization`, `languagepack`, `uifont`, `DynamicFont`, `format`, `PersistedStore`, `LocalStorage`, `DialogueRunner`, `Typewriter`, `CameraGestures`, `FocusNavigator`, `VirtualPad`, `FrameProbe`, `GraphicsQualityGovernor`, `BuildInfo`, `SaveGameManager`(세이브 슬롯), `PlatformService`(계정, 도전 과제, 클라우드 세이브) |
 | 애셋 | `ImageAsset`, `TextAsset`, `JsonAsset`, `BlobAsset`, `BunchAsset`, `FontAsset`, `AudioAsset`, `VisualAsset`, `AssetLoader`, `LoadingProgress`, `SpriteAtlas` |
 | 소리 | `AudioPlayer`, `AudioBus`, `SoundSystem`, `SoundEffectPool`, `BeepPlayer` |
 | 웹 | `WebSocketClient`, `Pane` |
@@ -52,6 +52,8 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 | --- | --- | --- |
 | 데스크탑 | winit 창과 glutin 의 OpenGL 3.3 코어 컨텍스트 (깊이 24, 스텐실 8) | macOS(애플 실리콘)는 로컬 기계에서 돌려 확인했고, 윈도우와 리눅스(X11, 웨이랜드)는 판을 내기 전에 GitHub Actions 실행으로 확인합니다 |
 | 웹 | `wasm32-unknown-unknown`, 캔버스와 WebGL2, `requestAnimationFrame` | 크롬에서 돌려 확인했습니다 |
+| 엑스박스 PC | 윈도우 데스크탑과 같음. 로그인, 도전 과제, 세이브는 Microsoft GDK 의 DLL 을 실행할 때 엽니다 | "엑스박스 PC" 장 |
+| 그 밖의 기기 | 따로 둔 크레이트가 `ExternalPlatform` 으로 잇습니다 | "바깥 플랫폼 붙이기" 장. 엔진의 가짜 플랫폼 시험은 맥에서 돕니다 |
 
 실제 모바일 기기에서는 아직 돌려 보지 않았습니다.
 
@@ -70,11 +72,13 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 | `src/animation/` | `Timeline`, `Animator`, `Action` |
 | `src/graphics3d/` | 3D 와 툰 3D |
 | `src/web/` | `WebSocketClient`, `Pane` |
-| `src/platform/` | 데스크탑과 웹의 창, GL, 입력, 프레임 루프, 애셋 읽기, 소리 |
+| `src/platform/` | 데스크탑과 웹의 창, GL, 입력, 프레임 루프, 애셋 읽기, 소리, 바깥 플랫폼의 이음매, 플랫폼 서비스 |
 | `macros/` | 반사 절차 매크로 (엔진이 `vanilla::reflect` 로 다시 내보냅니다) |
 | `examples/` | 예제 (`cargo run --example 이름`) |
 | `tests/` | 시험과 시험용 애셋 |
 | `tools/apidoc/` | API 문서 자료 뽑기와 가이드 코드 검사 |
+| `tools/lightbaker/` | 라이트맵과 라이트 프로브 굽기 |
+| `tools/gdkpackage/` | 엑스박스 PC 꾸러미 묶기 |
 | `docs/` | API 문서 자료, 가이드, 업데이트 문서 |
 | `ARCHITECTURE.md` | 구조 설계 문서 |
 | `UPDATE.md` | 업데이트 기록 |

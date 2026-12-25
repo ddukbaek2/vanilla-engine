@@ -1,6 +1,6 @@
 # 애셋
 
-그림, 글, JSON, 바이너리, 글꼴, 소리를 받아 엔진에서 쓰는 방법을 다룹니다. 애셋 하나를 받는 애셋 구조체(`ImageAsset`, `TextAsset`, `JsonAsset` 같은 것), 여러 애셋을 함께 받으며 진행률과 실패 목록을 주는 `AssetLoader`, 로딩 막대를 부드럽게 움직이는 `LoadingProgress`, 묶은 그림을 이름으로 꺼내는 `SpriteAtlas` 차례로 봅니다.
+그림, 글, JSON, 바이너리, 글꼴, 소리를 받아 엔진에서 쓰는 방법을 다룹니다. 애셋 하나를 받는 애셋 구조체(`ImageAsset`, `TextAsset`, `JsonAsset` 같은 것), 여러 애셋을 함께 받으며 진행률과 실패 목록을 주는 `AssetLoader`, 로딩 막대를 부드럽게 움직이는 `LoadingProgress`, GPU 메모리를 줄이는 압축 텍스처, 묶은 그림을 이름으로 꺼내는 `SpriteAtlas` 차례로 봅니다.
 
 ## 씬의 create 에서 불러오기
 
@@ -280,7 +280,7 @@ fn main() {
 
 - `load_font` 들은 `FontLoadHandle` 을 돌려줍니다. `await` 하면 글꼴 목록에 올린 뒤(또는 받기나 올리기에 실패하면 까닭으로) 끝납니다. `track_asset` 은 바이트 받기만 기다리지만, 올리기는 바로 다음 프레임 시작이라 0.3 초 뒤의 `initialize` 에서는 이미 올라 있습니다.
 - 이미 요청한 `FontAsset` 에 `load_font` 를 다시 부르면 그 손잡이를 돌려줍니다. `unload(engine)` 는 원본처럼 그 얼굴을 글꼴 목록에서 뺍니다.
-- 엔진이 처음 쓰는 기본 글꼴(`default_font_paths`, `default_font_bytes`, `default_font_url`)과 여러 언어 글꼴은 "언어 묶음" 장에서 다룹니다.
+- 엔진이 처음 쓰는 기본 글꼴(`default_font_paths`, `default_font_bytes`, `default_font_url`)과 여러 언어 글꼴은 "언어" 장에서 다룹니다.
 
 ## 소리
 
@@ -528,6 +528,38 @@ assert!(image_asset.get_image().is_none());
 assert_eq!(image_asset.get_image_size().x, 0.0);
 ```
 
+## GPU 압축 텍스처 (KTX2)
+
+png 와 webp 는 파일이 작아도 GPU 에는 화소마다 4 바이트로 풀려 올라갑니다. 크로노스 KTX2 파일은 압축된 그대로 올려 GPU 메모리를 4 분의 1 에서 16 분의 1 로 줄입니다. 큰 배경이 많은 게임에서 씁니다. 작은 아이콘 몇 장이면 png 로 충분합니다.
+
+기기마다 받는 꼴이 다릅니다. 데스크탑은 BC, 모바일 웹은 ASTC 와 ETC2 입니다. 꼴마다 파일을 준비해 두고 `CompressedTexture::select_format` 으로 받는 첫 번째를 고릅니다. 하나도 받지 않는 기기를 위해 png 도 둡니다.
+
+```rust,no_run
+use std::rc::Rc;
+use vanilla::{CompressedTexture, CompressedTextureFormat, Graphic, Image, Sprite};
+
+fn select_panel_path(graphic: &Graphic) -> String {
+	let format_list = [CompressedTextureFormat::Bc7, CompressedTextureFormat::Astc4x4, CompressedTextureFormat::Etc2Rgba8];
+	match CompressedTexture::select_format(graphic.get_gl(), &format_list) {
+		Some(format) => format!("images/panel.{}.ktx2", format.get_name()),
+		None => String::from("images/panel.png"),
+	}
+}
+
+// The bytes come from a BlobAsset or Engine::request_asset_bytes.
+fn set_panel_image(sprite: &mut Sprite, bytes: &[u8]) -> Result<(), String> {
+	let image: Rc<Image> = CompressedTexture::create_from_bytes(bytes)?.get_image()?;
+	sprite.set_image(Some(image));
+	Ok(())
+}
+```
+
+- `get_image()` 의 그림은 `Sprite`, `UIImageView`, `Graphic::draw_image` 가 보통 그림처럼 받습니다(`is_compressed_image()` 가 참). 틴트, 투명도, 조각, 나인 슬라이스가 같게 걸립니다.
+- 2D 로 쓸 그림은 알파를 미리 곱해 만듭니다. 만든 도구가 표시를 남기지 않았으면 `set_alpha_premultiplied(true)` 를 부른 뒤 `get_image()` 를 부릅니다. 불투명한 그림은 부르기만 하면 됩니다.
+- BC 꼴은 너비와 높이가 4 의 배수여야 합니다. 글자가 든 그림과 아틀라스는 4x4 칸의 경계에서 색이 번질 수 있어 BC7 이나 ASTC 4x4 를 쓰고 조각 사이를 4 화소 넘게 띄웁니다.
+- 데스크탑의 ETC2 는 드라이버가 풀어 올려 메모리가 줄지 않으므로 받지 않는 것으로 칩니다.
+- 파일을 만드는 명령은 [`tools/TOOLS.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/tools/TOOLS.md) 에, 3D 재질에 쓰는 법은 "3D" 장에 있습니다.
+
 ## SpriteAtlas
 
 여러 그림을 쪽 그림 몇 장에 모아 두고 이름으로 꺼냅니다. 같은 쪽 그림을 쓰는 스프라이트는 엔진이 묶어 한 번에 그리므로 그리기 호출이 줄어듭니다.
@@ -673,7 +705,7 @@ assert!(image_asset.is_image_ready());
 
 ## 읽는 형식과 해독
 
-- 이미지(png, jpg, webp, gif 첫 장, bmp, ico, svg, avif), 텍스트, JSON, 바이너리, 폰트(ttf, otf, woff, woff2), 오디오(webm, ogg 의 Opus 와 Vorbis, mp3, wav, flac, m4a 와 aac 의 AAC)를 지원합니다. 데스크탑은 엔진이 풀고, 웹은 원본처럼 브라우저가 풉니다. 데스크탑 그림은 박힌 색 프로필(PNG 의 cICP, iCCP, gAMA 와 cHRM, JPEG 의 ICC, WebP 의 ICCP, AVIF 의 ICC 와 nclx)을 크롬처럼 sRGB 로 바꾸고(PNG, WebP, AVIF, JPEG 은 크롬 158 과 비트까지 같습니다), JPEG 은 엔진에 짠 해독기(크롬의 libjpeg-turbo 와 같은 정수 셈, 기준선, 프로그레시브, 무손실, CMYK 와 YCCK, EXIF 방향)로 풀고, 움직이는 AVIF 는 크롬처럼 첫 장을 씁니다. 데스크탑 소리는 크롬 decodeAudioData 와 같은 해석기(FLAC, MP3, PCM, Vorbis 는 크롬이 쓰는 symphonia)로 풀고 앞뒤 다듬기, 44100Hz 로 바꾸기(크로미엄 SincResampler 를 옮긴 것)까지 같게 해 길이와 표본이 크롬과 같습니다. (`tests/assets/audio` 의 27 파일을 크롬 158 의 결과와 견줍니다. HE-AAC v1, v2 와 5.1 AAC 도 풉니다)
+- 이미지(png, jpg, webp, gif 첫 장, bmp, ico, svg, avif, GPU 압축 텍스처 KTX2), 텍스트, JSON, 바이너리, 폰트(ttf, otf, woff, woff2), 오디오(webm, ogg 의 Opus 와 Vorbis, mp3, wav, flac, m4a 와 aac 의 AAC)를 지원합니다. 데스크탑은 엔진이 풀고, 웹은 원본처럼 브라우저가 풉니다. 데스크탑 그림은 박힌 색 프로필(PNG 의 cICP, iCCP, gAMA 와 cHRM, JPEG 의 ICC, WebP 의 ICCP, AVIF 의 ICC 와 nclx)을 크롬처럼 sRGB 로 바꾸고(PNG, WebP, AVIF, JPEG 은 크롬 158 과 비트까지 같습니다), JPEG 은 엔진에 짠 해독기(크롬의 libjpeg-turbo 와 같은 정수 셈, 기준선, 프로그레시브, 무손실, CMYK 와 YCCK, EXIF 방향)로 풀고, 움직이는 AVIF 는 크롬처럼 첫 장을 씁니다. 데스크탑 소리는 크롬 decodeAudioData 와 같은 해석기(FLAC, MP3, PCM, Vorbis 는 크롬이 쓰는 symphonia)로 풀고 앞뒤 다듬기, 44100Hz 로 바꾸기(크로미엄 SincResampler 를 옮긴 것)까지 같게 해 길이와 표본이 크롬과 같습니다. (`tests/assets/audio` 의 27 파일을 크롬 158 의 결과와 견줍니다. HE-AAC v1, v2 와 5.1 AAC 도 풉니다)
 
 ## 주의할 점
 
@@ -687,4 +719,4 @@ assert!(image_asset.is_image_ready());
 
 ## 관련 타입
 
-Asset, AssetBase, AssetType, AssetLoadHandle, AssetLoadFuture, ImageAsset, TextAsset, JsonAsset, BlobAsset, BunchAsset, FontAsset, FontLoadHandle, FontFaceDescriptors, AudioAsset, AudioLoadHandle, VisualAsset, AssetLoader, AssetLoaderLoadHandle, AssetLoadFailure, LoadingProgress, SpriteAtlas, SpriteAtlasLoadHandle, Frame, Image, Sprite, SceneBase, EngineConfiguration, ImageReadyFuture
+Asset, AssetBase, AssetType, AssetLoadHandle, AssetLoadFuture, ImageAsset, TextAsset, JsonAsset, BlobAsset, BunchAsset, FontAsset, FontLoadHandle, FontFaceDescriptors, AudioAsset, AudioLoadHandle, VisualAsset, AssetLoader, AssetLoaderLoadHandle, AssetLoadFailure, LoadingProgress, CompressedTexture, CompressedTextureFormat, SpriteAtlas, SpriteAtlasLoadHandle, Frame, Image, Sprite, SceneBase, EngineConfiguration, ImageReadyFuture

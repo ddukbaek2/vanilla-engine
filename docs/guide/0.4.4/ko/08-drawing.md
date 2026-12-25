@@ -186,10 +186,11 @@ fn main() {
 
 `examples/assets/atlas/icons.png` 는 저장소에 든 128 x 128 아이콘 시트입니다. 그림은 `load` 에서 받기를 청하고 `track_asset` 으로 맡기면, 다 받은 뒤에 불리는 `initialize` 에서 `get_image()` 로 꺼냅니다. ("애셋" 장)
 
-- `Sprite::create_with_image(image)` 와 `set_image(Some(image))` 는 `Rc<Image>` 를 받습니다. 그림은 노드의 내용 크기로 늘여 그립니다. `set_image(None)` 이면 색 사각형을 칠합니다.
+- `Sprite::create_with_image(image)` 와 `set_image(Some(image))` 는 `Rc<Image>` 를 받습니다. 렌더 타겟의 살아 있는 그림(`RenderTarget::get_color_image`)과 압축 텍스처의 그림(`CompressedTexture::get_image`)도 같은 `Image` 입니다. 그림은 노드의 내용 크기로 늘여 그립니다. `set_image(None)` 이면 색 사각형을 칠합니다.
 - `set_image_rect(rect)` 는 그림 안의 한 조각만 그립니다. (픽셀, 그림 왼쪽 위 기준) `Rect::zero()` 면 그림 전체입니다. `set_frame(Some(&frame))` 은 `Frame`(그림과 영역)을 한 번에 겁니다. (`SpriteAtlas` 는 "애셋" 장)
 - `set_sprite_draw_mode(mode)`: `SpriteDrawMode::Simple`(처음 값, 늘이기), `SpriteDrawMode::Sliced`(나인 슬라이스), `SpriteDrawMode::Tiled`(조각을 제 크기대로 되풀이해 채움, 넘치는 곳은 자름).
 - `Sliced` 는 `set_nine_slice(rect)` 로 테두리 두께를 줍니다. 사각형의 `x` 가 왼쪽, `y` 가 위, `width` 가 오른쪽, `height` 가 아래 두께입니다. `Sliced` 는 그림 전체를 쓰고 그림 영역은 보지 않습니다. 내용 크기가 테두리 합보다 작으면 그리지 않습니다.
+- `set_nine_slice_scale(scale)` 은 테두리의 그릴 두께에 곱하는 배율입니다(처음 1). 두 배 크기로 만든 판 그림이면 0.5 를 주어 또렷한 테두리를 반 두께로 그립니다. 0 이하는 테두리 없이 가운데만 늘립니다. `UIImageView` 에도 같은 함수가 있고, 바로 그릴 때는 `graphic.draw_image_with_image_rect_and_nine_slice_scale` 을 씁니다.
 - `set_color(color)` 의 알파가 0 보다 크면 그림의 모양(불투명한 곳) 안에만 그 색을 알파 비율로 덮습니다.
 - `set_horizontal_flip`, `set_vertical_flip` 은 내용 영역의 왼쪽 끝(위쪽 끝)을 축으로 뒤집어, 그림이 내용 영역의 왼쪽(위쪽) 바깥에 그려집니다. 제자리에서 뒤집으려면 노드의 로컬 크기 배율을 음수로 줍니다. (`set_local_scale_xy(-1.0, 1.0)`, 기준점을 축으로 뒤집힙니다)
 
@@ -205,6 +206,8 @@ assert_eq!(sprite.get_sprite_blend_mode(), BlendMode::Normal);
 sprite.set_sprite_draw_mode(SpriteDrawMode::Sliced);
 sprite.set_nine_slice(Rect::create(16.0, 16.0, 16.0, 16.0));
 assert_eq!(sprite.get_nine_slice().size.x, 16.0);
+sprite.set_nine_slice_scale(0.5);
+assert_eq!(sprite.get_nine_slice_scale(), 0.5);
 
 sprite.set_horizontal_flip(true);
 assert_eq!(sprite.get_flip(), Vector2::create(-1.0, 1.0));
@@ -340,9 +343,44 @@ assert_eq!(text.get_text_render_mode(), TextRenderMode::DistanceField);
 ```
 
 - `Graphic::set_text_render_mode` 는 게임 전체에, `Text`, `RichText`, `UILabel` 의 `set_text_render_mode` 는 그 글자에만 겁니다. 컴포넌트의 처음 값은 `TextRenderMode::Inherit`(전체를 따름)이고, 전체의 처음 값은 `TextRenderMode::Bitmap` 입니다.
-- 글자색, 바깥선 색과 두께, 굵게는 두 방식에서 같은 함수를 씁니다. 거리장만의 획 굵기나 번짐 조절은 없습니다.
+- 글자색, 바깥선 색과 두께, 굵게는 두 방식에서 같은 함수를 씁니다. 거리장에는 획 굵기와 가장자리 부드러움을 따로 줄 수 있습니다. (아래)
 - 데스크탑의 거리장은 글꼴 윤곽을 그대로 써서 윈도우, 맥, 리눅스의 모양이 같습니다. 운영체제가 작은 글자를 다듬는 처리(힌팅)가 들지 않으므로, 작은 글자는 구운 글자보다 획이 가늘어 보일 수 있습니다.
 - 이모지처럼 제 색을 가진 글자는 거리장 방식에서도 그림으로 그립니다.
+
+획 굵기는 `set_text_weight`, 가장자리 부드러움은 `set_text_softness` 로 조절합니다. 값은 글자 크기에 대한 비율이라 글자 크기와 화면 배율이 달라도 같은 느낌입니다. 굵기 0.05 면 획이 글자 크기의 5% 만큼 굵어지고, 음수면 가늘어집니다.
+
+```rust
+use vanilla::{Color, Graphic, Text, TextRenderMode};
+
+// For one text only.
+let mut text = Text::new();
+text.set_text("A little heavier");
+text.set_text_render_mode(TextRenderMode::DistanceField);
+assert_eq!(text.get_text_weight(), None);
+text.set_text_weight(Some(0.03));
+text.set_text_softness(Some(0.02));
+assert_eq!(text.get_text_weight(), Some(0.03));
+
+// Or directly, with a soft copy below as a shadow.
+fn draw_title(graphic: &mut Graphic) {
+	graphic.push_state();
+	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	graphic.set_font_string("bold 40px default");
+	graphic.set_text_softness(0.08);
+	graphic.set_fill_color(Color::create_from_bytes(48, 96, 192, 255));
+	graphic.draw_fill_text("Soft shadow", 63.0, 183.0);
+	graphic.set_text_softness(0.0);
+	graphic.set_fill_color(Color::white());
+	graphic.draw_fill_text("Soft shadow", 60.0, 180.0);
+	graphic.pop_state();
+}
+```
+
+- `Graphic` 의 값은 처음 0 이고 전체에 걸립니다. `Text`, `RichText`, `UILabel` 의 처음 값은 `None` 이라 `Graphic` 의 값을 따르고, `Some(수)` 를 주면 그 글자에만 겁니다.
+- 다시 굽지 않고 묶어 그리기도 끊기지 않습니다. 값을 매 프레임 움직여도 됩니다.
+- 글자 사이와 줄바꿈은 그대로이고 획만 바뀝니다. 바깥선은 글자와 같이 밖으로 나가 보이는 폭이 그대로입니다.
+- 거리장이 담는 거리를 넘는 값은 한계에서 멈춥니다. 굵기와 부드러움을 더한 값이 화면에서 32 픽셀 글자면 0.16, 64 픽셀 글자면 0.078 까지 걸립니다.
+- 구운 글자(`TextRenderMode::Bitmap`)에는 걸리지 않습니다.
 
 ## RichText
 
@@ -727,6 +765,30 @@ fn main() {
 - `set_image_smoothing_enabled(false)`: 그림을 가장 가까운 픽셀로 늘입니다. 도트 그림 게임이 씁니다. (처음 켬)
 - `set_image_mipmap_enabled(true)`: 큰 그림을 크게 줄여 그릴 때 자글거림을 줄입니다. (처음 끔)
 - `set_batching_enabled`, `set_culling_enabled`: 묶어 그리기와 화면 밖 거르기. 둘 다 처음 켜져 있습니다. 거르기는 켜진 컴포넌트가 모두 그리는 사각형을 알려 준 노드만 화면 밖일 때 컴포넌트 그리기를 건너뜁니다. 자식은 따로 판정합니다.
+- `set_dynamic_atlas_enabled(true)`: 따로따로 읽은 작은 그림들을 텍스처 몇 장에 모아 그립니다. (처음 끔, 아래)
+
+### 작은 그림이 많은 화면 (실행 중 아틀라스)
+
+그림이 바뀔 때마다 묶어 그리기가 끊깁니다. 아이콘을 따로따로 받는 가방이나 상점 화면은 실행 중 아틀라스를 켜면 처음 그릴 때 저절로 모아 한 번에 그립니다. 미리 묶을 수 있는 그림은 `SpriteAtlas`("애셋" 장)로 묶는 쪽이 먼저입니다.
+
+```rust,no_run
+use std::rc::Rc;
+use vanilla::{Graphic, Image, Vector2};
+
+fn draw_icons(graphic: &mut Graphic, icon_list: &[Rc<Image>]) {
+	// Calling it every frame costs nothing. It is usually set once at the start.
+	graphic.set_dynamic_atlas_enabled(true);
+	for (index, icon) in icon_list.iter().enumerate() {
+		graphic.draw_image(icon, Vector2::create(index as f64 * 40.0, 20.0), Vector2::create(32.0, 32.0));
+	}
+	println!("{} {} {}", graphic.get_dynamic_atlas_page_count(), graphic.get_dynamic_atlas_image_count(), graphic.get_last_frame_draw_call_count());
+}
+```
+
+- 모을 그림의 크기는 `set_dynamic_atlas_maximum_image_size`(긴 쪽, 처음 256), 한 장의 크기는 `set_dynamic_atlas_page_size`(처음 2048)로 정합니다. 2048 한 장은 GPU 메모리 16 MiB 이고 많아야 4 장을 씁니다.
+- 캔버스가 준 그림, 렌더 타겟 그림, 압축 그림, 스무딩을 끄거나 밉맵을 켠 그리기는 모으지 않고 전처럼 그립니다.
+- 모은 그림은 CPU 의 픽셀을 놓지 않습니다. 그만큼 주 메모리를 더 씁니다.
+- 켜도 화면은 같습니다. `get_last_frame_draw_call_count()` 를 켜기 전과 견주어 줄지 않으면 켜 둘 까닭이 없습니다.
 
 ## 주의할 점
 
@@ -734,6 +796,7 @@ fn main() {
 - `Sprite` 는 `Rc<Image>` 만 받습니다. 원본의 `HTMLImageElement` 나 캔버스 자리는 없습니다. 픽셀로 그림을 지을 때는 `Image::create_from_pixels(width, height, pixels)` 를 씁니다.
 - 색을 글로 줄 때는 `"#..."` 이나 `"rgb..."` 로 시작해야 합니다. 모르는 꼴의 글은 흰색이 됩니다. (`Paint`, `Text`, `Graphic` 모두 `impl Into<Color>` 를 받고 같은 규칙입니다)
 - 그리기 모드와 블렌드 모드는 원본처럼 글이 아니라 `SpriteDrawMode`, `BlendMode` 열거로 줍니다. JSON 처럼 글로 온 이름은 `BlendMode::from_name` 으로 바꿉니다.
+- 이어진 선과 테두리의 꺾인 곳은 뾰족하게 잇습니다. (Canvas2D 의 `lineJoin` 이 `miter` 인 꼴) 비치는 색으로 그려도 꺾인 곳이 겹쳐 진해지지 않습니다. 168.5 도를 넘게 꺾이면 깎아 잇습니다.
 - 셰이더로 섞는 블렌드 모드는 그리기마다 영역 복사가 들고 묶어 그리지 않으므로 많이 쓰면 느려집니다.
 - 글은 문자열과 꼴마다 텍스처로 구워 캐시에 둡니다. (상한 512 개, 오래 안 쓴 것부터 버립니다) 글자는 흰색으로 굽고 그릴 때 색을 곱하므로 색만 바뀌면 다시 굽지 않지만, 매 프레임 바뀌는 숫자처럼 글이 자주 바뀌면 바뀔 때마다 새로 굽습니다.
 - 데스크탑은 엔진이 글을 모양 짓고 구우며, 웹은 원본처럼 브라우저 Canvas2D 로 굽습니다. 같은 글꼴이라도 글자 모양이 화소 단위로 조금 다를 수 있습니다.

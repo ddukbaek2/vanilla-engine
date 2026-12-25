@@ -1,6 +1,6 @@
 # 프로젝트 시작
 
-게임 크레이트에 엔진을 의존성으로 넣는 법, 기능 플래그와 빌드 프로필, 프로젝트 폴더 꼴과 애셋 폴더, 가장 작은 `main.rs`, 데스크탑 실행과 웹 빌드를 차례로 봅니다.
+게임 크레이트에 엔진을 의존성으로 넣는 법, 기능 플래그와 빌드 프로필, 프로젝트 폴더 꼴과 애셋 폴더, 가장 작은 `main.rs`, 데스크탑 실행과 웹 빌드를 차례로 보고, 끝에 엔진 판을 올리는 법을 모았습니다.
 
 ## 엔진 의존성
 
@@ -34,8 +34,8 @@ cp -R tools/projecttemplate ../mygame
 cargo run --manifest-path ../mygame/Cargo.toml
 ```
 
-- 복사한 뒤 `Cargo.toml` 의 `name` 을 게임 이름으로 바꿉니다. 엔진 판을 묶으려면 의존성에 `tag = "v0.4.3"` 을 더합니다.
-- `main.rs` 는 빈 씬 하나이고, 처음 품질 단계 한 줄(`quality_level`)이 들어 있습니다. 품질 단계는 "엔진과 씬" 장에서 봅니다.
+- 복사한 뒤 `Cargo.toml` 의 `name` 을 게임 이름으로 바꿉니다. 엔진 판을 묶으려면 의존성에 `tag = "v0.4.4"` 을 더합니다.
+- `main.rs` 는 빈 씬 하나이고, 처음 품질 단계 한 줄(`quality_level`)이 들어 있습니다. 품질 단계는 "엔진과 씬 생명 주기" 장에서 봅니다.
 
 ## 기능 플래그
 
@@ -241,6 +241,63 @@ init();
 | `asset_base_url` | `""` | 애셋 주소 앞에 붙일 것 |
 | `default_font_url` | `""` | 기본 글꼴 주소. `default_font_bytes` 가 없으면 여기서 받습니다. 비우면 받지 않고 브라우저 시스템 글꼴로 그립니다 |
 | `resume_audio_on_touch_end` | `false` | `touchend` 와 `pointerup` 도 사용자 동작으로 보고 오디오를 깨울지 |
+
+## 엔진 판 올리기
+
+엔진의 새 판으로 바꿀 때는 이 절을 차례로 봅니다. 판마다 바뀐 것의 전체 목록은 저장소의 [`UPDATE.md`](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md) 에 있습니다.
+
+1. 게임 `Cargo.toml` 의 엔진 의존성에서 `tag` 를 새 판으로 바꾸고 `cargo update -p vanilla-engine` 을 부릅니다.
+2. 컴파일합니다. 고칠 곳은 대부분 컴파일 오류로 나옵니다. 아래 표에서 오류에 나온 타입을 찾습니다.
+3. 컴파일은 되지만 화면이 달라질 수 있는 것을 봅니다.
+4. 같은 화면을 두 판에서 찍어 견줍니다. 찍는 법은 "개발자 도구" 장의 "검증용 화면 저장" 에 있습니다.
+
+판을 올리기 쉽게 하는 버릇이 둘 있습니다. 이름은 `vanilla::LitMaterial` 처럼 크레이트 맨 위에서 불러옵니다. 모듈 길(`vanilla::graphics3d::...`)은 판마다 옮겨질 수 있습니다. 옵션 구조체는 쓰는 칸만 적고 끝에 `..타입::default()` 를 붙입니다. 그러면 칸이 늘어도 고칠 것이 없습니다.
+
+### 0.4.4 로 옮기기
+
+칸이나 갈래가 늘어 컴파일 오류가 날 수 있는 타입입니다. 칸을 모두 적어 짓던 코드는 표의 오른쪽을 붙이면 전과 같습니다.
+
+| 칸이 는 구조체 | 붙일 것 |
+| --- | --- |
+| `ToonDrawOptions` | `..ToonDrawOptions::default()` |
+| `LineDrawOptions`(옛 이름 `ToonLineDrawOptions`) | `..LineDrawOptions::default()` |
+| `ToonTextureOptions`, `ToonPointLight` | `..ToonTextureOptions::default()`, `..ToonPointLight::default()` |
+| `ToonMeshArrays`, `ToonOutlineOptions`, `ToonMaterialRange` | `..ToonMeshArrays::default()` 처럼 그 타입의 `default()` |
+| `ToonGlbReadOptions` | `..ToonGlbReadOptions::default()`. 상수로 짓던 것은 `is_material_followed: false` 를 적습니다 |
+| `ToonProgramPrewarmOptions`, `PostProcessStackPrewarmOptions` | 그 타입의 `default()` |
+| `RenderTargetOptions`, `PostProcessStackOptions` | 그 타입의 `default()` |
+| `QualityValues` | `..QualityValues::default()` |
+| `MaterialDescription` | `..LitMaterial::create_default_description()` |
+| `MeshDescription`, `FbxMaterial` | `vertex_colors: None`, `opacity: 1.0` |
+| `AnimationChannel`, `ToonAnimationChannel` | `interpolation: AnimationInterpolation::Linear`, `is_cubic_spline: false` |
+
+| 갈래가 는 열거 | 는 것 |
+| --- | --- |
+| `PageEvent`, `PlatformType` | `UserChanged`, `Console` |
+| `QualityItem`, `QualityValue` | 환경 반사, 프로브, 라이트맵, 모서리 어둠의 방식, 깊이 림의 항목 아홉 |
+| `ToonProgramKind`, `ShaderPass` | `FakeShadow`, `HairShadow` |
+| `IndirectSource` | `Environment` |
+
+빠짐없이 가르는 `match` 에는 그 갈래나 나머지 갈래(`_`)를 더합니다.
+
+이름과 뜻이 바뀐 것입니다.
+
+| 쓰던 것 | 할 일 |
+| --- | --- |
+| `vanilla::experimental::savegame` 의 이름들 | 뺐습니다. `vanilla::SaveGameManager` 처럼 크레이트 맨 위에서 씁니다 |
+| PBR 재질의 이름 `Material` | `LitMaterial` 로 바꿔 둡니다. 이 판에서는 두 이름이 같은 타입이라 그대로도 됩니다. 다음 판부터 `Material` 은 모든 재질의 바탕(지금의 `MaterialBase`) 이름이 됩니다 |
+| 스킨 모형의 재질에 적어 둔 `set_depth_write(false)`, `set_render_queue` | 앞 판은 담아 두기만 했고 이제 `SkinnedModelRenderer` 와 `HumanSkinRenderer` 가 따릅니다. 값을 확인합니다 |
+| `ToonMaterial` 에 적어 둔 `set_cull_mode` | 이제 툰 그리기가 따릅니다. `Front` 나 `Off` 를 적어 두었으면 뒷면이 보입니다 |
+| 그림자 깊이를 직접 그리는 코드 | `ShadowMap::update_light_matrix` 와 `ShadowAtlas::update_lights` 를 `begin_render` 앞에서 부릅니다. 받는 쪽은 `begin_render` 를 부른 때의 빛으로 읽습니다 |
+
+화면이 바르게 고쳐져 앞 판과 달라 보일 수 있는 곳도 있습니다.
+
+- 비치는 색의 테두리와 이어진 선은 꺾인 곳이 겹쳐 칠해지지 않고, 90 도 넘게 꺾인 곳의 바깥이 뾰족합니다.
+- 비치는 나인 슬라이스 그림의 이음매가 두 번 칠해지지 않습니다.
+- 데스크탑은 이어진 전각 부호("）。" 같은)를 웹처럼 반 칸 줄입니다. 그런 글의 너비와 줄바꿈이 달라집니다.
+- 맥의 글꼴 굵기를 글꼴 파일의 값으로 읽습니다. 보통 굵기의 Hiragino Sans 가 한 단계 굵어집니다.
+- glTF 의 `STEP`, `CUBICSPLINE` 애니메이션이 파일의 뜻대로 움직입니다. 앞 판은 모두 직선으로 이었습니다.
+- 양면 재질과 알파 문턱을 쓰는 그리기에 화면 공간 바깥선이나 모서리 어둠을 켠 장면은, 선과 어둠이 몸과 같은 모양으로 그려집니다.
 
 ## 주의할 점
 

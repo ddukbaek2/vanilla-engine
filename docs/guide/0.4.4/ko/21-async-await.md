@@ -108,7 +108,7 @@ assert_eq!(title_scene.greeting, "hello");
 | `TaskHandle` | `spawn_task` 들 | `()` (그 작업이 끝날 때) |
 | 씬 불러오기, 내리기 | `engine.load_scene_async(씬)`, `unload_scene_async(씬)`, `unload_all_scenes_async()` | `SceneId`, `()`, `()` |
 | 질문 창, 클립보드, 화면 저장 | `engine.alert_async`, `confirm_async`, `prompt_async`, `read_clipboard_text_async`, `request_frame_capture_async(프레임 번호)` | `()`, `bool`, `Option<String>`, `Option<String>`, `Vec<u8>` (PNG) |
-| 3D 와 타임라인 | `FbxLoader::load_from_url`, `Material::load_image_description`, `SkinnedModel::load_from_url_async`, `load_from_fbx_url_async`, `add_animations_from_fbx_url`, `Timeline::load_from_url` | 각각 `Result<..., String>` |
+| 3D 와 타임라인 | `FbxLoader::load_from_url`, `LitMaterial::load_image_description`, `SkinnedModel::load_from_url_async`, `load_from_fbx_url_async`, `add_animations_from_fbx_url`, `Timeline::load_from_url` | 각각 `Result<..., String>` |
 
 - 이미 `load` 한 애셋은 `wait_for_load()` 로도 기다립니다. (`Asset` 트레이트, `SpriteAtlas`, `AssetLoader`, `SoundSystem`, `BuildInfo`, `AudioAsset`)
 - `wait::seconds` 는 원본 `setTimeout` 처럼 벽시계 시간입니다. 시간 배율(`time_scale`)을 곱하지 않고, 부른 때부터 잽니다. 0 초라도 폴링 차례를 한 번 쉬고 끝납니다. `wait::next_frame` 은 다음 폴링 차례에 끝납니다.

@@ -1,6 +1,6 @@
 # 저장
 
-설정, 최고 점수, 진행 상황처럼 다음에 켜도 남아 있어야 하는 값을 저장하는 방법을 다룹니다. 키 하나에 값 하나를 쓰고 읽는 `LocalStorage` 와, 상태 객체 하나를 JSON 으로 한 키에 두고 바뀔 때 알려 주는 `PersistedStore` 차례로 봅니다.
+설정, 최고 점수, 진행 상황처럼 다음에 켜도 남아 있어야 하는 값을 저장하는 방법을 다룹니다. 키 하나에 값 하나를 쓰고 읽는 `LocalStorage` 와, 상태 객체 하나를 JSON 으로 한 키에 두고 바뀔 때 알려 주는 `PersistedStore`, 칸마다 저장하는 `SaveGameManager`, 출시처의 계정과 클라우드 세이브를 잇는 `PlatformService` 차례로 봅니다.
 
 값이 저장되는 곳은 플랫폼마다 다릅니다. 웹(wasm32)은 원본처럼 브라우저의 `window.localStorage` 이고, 데스크탑은 앱 폴더의 `localstorage.json` 파일 하나입니다. 게임 코드는 어느 쪽이든 같습니다.
 
@@ -337,7 +337,71 @@ assert_eq!(save_game_manager.list_slots()[0].name, "Forest Gate");
 - 저장 꼴을 바꾸면 만들 때의 판 번호를 올리고 `add_migration(옛 판, 함수)` 를 겁니다. 옛 저장을 읽을 때 판마다 차례로 부릅니다.
 - `set_autosave` 로 칸, 간격, 자료를 주는 함수를 걸고 매 프레임 `update(지난 초)` 를 부르면 자동으로 저장합니다.
 - 두 엔진이 같은 꼴로 적어 서로의 저장을 읽습니다.
-- 0.4.2 까지의 `vanilla::experimental::savegame` 은 이 판에서만 같은 것으로 남아 있습니다. `vanilla::SaveGameManager` 로 바꿉니다.
+- 데스크탑에서 정한 폴더에 파일로 두려면 `set_storage(Box::new(FolderSaveStorage::new(폴더)))` 를 부릅니다. 클라우드에 두려면 플랫폼 서비스가 준 저장소를 끼웁니다. (아래)
+- 0.4.2 까지의 `vanilla::experimental::savegame` 은 없습니다. `vanilla::SaveGameManager` 를 씁니다.
+
+## 플랫폼 서비스 (PlatformService)
+
+출시처와 기기의 계정, 도전 과제, 클라우드 세이브를 한 꼴로 씁니다. 출시처마다 다른 SDK 는 `PlatformService` 트레이트를 구현한 타입 뒤에 숨기고, 게임은 어느 출시처에서나 같은 함수를 부릅니다. 엔진에는 엑스박스 PC 의 구현이 들어 있습니다("엑스박스 PC" 장). 나머지는 게임이나 플랫폼 크레이트가 짓습니다.
+
+```rust
+use std::rc::Rc;
+use vanilla::{Engine, EngineConfiguration, MemorySaveStorage, PlatformService, PlatformServiceError, PlatformSignInMode, PlatformUser, Promise, SaveStorage};
+
+// Call the store SDK inside these functions. What is left out answers NotSupported.
+struct StorePlatformService {
+	user: Option<PlatformUser>,
+}
+
+impl PlatformService for StorePlatformService {
+	fn get_name(&self) -> &str {
+		"store"
+	}
+
+	fn sign_in(&mut self, _sign_in_mode: PlatformSignInMode) -> Promise<Result<PlatformUser, PlatformServiceError>> {
+		let user = PlatformUser { id: String::from("1000"), display_name: String::from("Player"), is_guest: false };
+		self.user = Some(user.clone());
+		Promise::resolved(Ok(user))
+	}
+
+	fn get_signed_in_user(&self) -> Option<PlatformUser> {
+		self.user.clone()
+	}
+
+	fn request_save_storage(&mut self) -> Promise<Result<Box<dyn SaveStorage>, PlatformServiceError>> {
+		Promise::resolved(Ok(Box::new(MemorySaveStorage::new()) as Box<dyn SaveStorage>))
+	}
+}
+
+let engine = Engine::new(EngineConfiguration::new());
+engine.set_platform_service(Box::new(StorePlatformService { user: None })).unwrap();
+let user_name = Rc::new(std::cell::RefCell::new(String::new()));
+let task_user_name = user_name.clone();
+engine.spawn_task(move |mut engine_context| async move {
+	let sign_in = engine_context.with(|engine| engine.with_platform_service(|service| service.sign_in(PlatformSignInMode::Silent)));
+	if let Some(sign_in) = sign_in {
+		if let Ok(user) = sign_in.await {
+			*task_user_name.borrow_mut() = user.display_name;
+		}
+	}
+});
+assert_eq!(*user_name.borrow(), "Player");
+engine.remove_platform_service();
+```
+
+| 함수 | 하는 일 |
+| --- | --- |
+| `initialize()`, `update()`, `shutdown()` | 엔진이 끼울 때, 프레임마다, 끝나거나 뺄 때 부릅니다 |
+| `sign_in(sign_in_mode)` | `PlatformSignInMode::Silent` 는 화면 없이 기본 사용자로, `AllowUi` 는 없으면 플랫폼의 로그인 화면을 띄워 로그인합니다 |
+| `get_signed_in_user()` | 지금 사용자(`id`, `display_name`, `is_guest`). 없으면 `None` |
+| `take_user_changed()` | 지난 부름 뒤에 게임 밖에서 사용자가 바뀌었는지. 참이면 엔진이 `PageEvent::UserChanged` 를 알립니다 |
+| `set_achievement_progress(achievement_id, progress_percent)` | 도전 과제의 진행도(0 ~ 100, 100 이면 풀림) |
+| `request_save_storage()` | 클라우드 세이브 저장소(`Box<dyn SaveStorage>`). `SaveGameManager::set_storage` 에 줍니다 |
+
+- 기다리는 일은 모두 `Promise` 이고, 실패는 `Err(PlatformServiceError)` 입니다. 까닭은 `error.kind` 로 가릅니다. (`NotSupported`, `NotAvailable`, `NotInitialized`, `NotConfigured`, `NotSignedIn`, `Cancelled`, `Failed`)
+- 끼운 서비스는 `engine.with_platform_service(|service| ...)` 로 씁니다. 끼운 것이 없으면 `None` 입니다. 그 함수 안에서 서비스를 다시 꺼내지 않습니다. `Promise` 를 밖으로 들고 나와 기다립니다.
+- `set_platform_service` 는 시작에 실패하면 끼우지 않고 `Err` 를 줍니다. 플랫폼 서비스가 없어도 게임이 돌게 짓습니다.
+- 사용자가 바뀌면 지금 들고 있는 진행은 새 사용자의 것이 아닙니다. 처음 화면으로 돌아가 다시 로그인하고 저장소를 다시 받습니다.
 
 ## 지우기
 
@@ -364,4 +428,4 @@ assert_eq!(save_game_manager.list_slots()[0].name, "Forest Gate");
 
 ## 관련 타입
 
-LocalStorage, LocalStorageBackend, PersistedStore, PersistedStoreSubscription, DevTools, SaveGameManager, SaveSlotOptions, SaveStorage, MemorySaveStorage
+LocalStorage, LocalStorageBackend, PersistedStore, PersistedStoreSubscription, DevTools, SaveGameManager, SaveSlotOptions, SaveStorage, MemorySaveStorage, FolderSaveStorage, PlatformService, PlatformUser, PlatformSignInMode, PlatformServiceError, PlatformServiceErrorKind

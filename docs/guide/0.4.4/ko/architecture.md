@@ -14,11 +14,11 @@
 | `effect` | `ParticleSystem`, `ShaderSprite`, `ScreenEffect`, `TrailRenderer`, `HeatHazeEffect` |
 | `misc` | `Camera2D`, `PathFinder`, `Collision2D`, `LocalStorage`, `Localization`, `DialogueRunner`, `DevTools` 같은 게임 보조 기능 |
 | `animation` | `Timeline`, `Animator`, `Action` |
-| `graphics3d` | `SkinnedModel`, `SkinnedModelRenderer`, `HumanSkinRenderer`, `Material`, `ShadowMap`, `RenderTarget`, 블룸, AO, SSS, `Camera3D`, 툰 3D(`graphics3d/toon`) |
+| `graphics3d` | `DrawQueue3D`, `Renderer3D`, 재질(`MaterialBase`, `LitMaterial`, `UnlitMaterial`), 장면 빛(`LightEnvironment`, `EnvironmentMap`, 프로브, 라이트맵), `ShadowMap`, `ShadowAtlas`, `PostProcessStack`, `ScreenOutline`, `SkinnedModel`, `SkinnedModelRenderer`, `HumanSkinRenderer`, `RenderTarget`, 블룸, AO, SSS, `Camera3D`, 툰 3D(`graphics3d/toon`) |
 | `ui` | UI 위젯, 창 쌓기, `UIDocument`, `UINode`, `UIScene`, 오토레이아웃(`LayoutSolver` 등) |
 | `game` | `GameScene`, `GameSceneBase` (로딩 화면, 터치 라우팅, 세이프 에어리어, 페이드, 개발자 도구를 갖춘 게임용 씬) |
 | `web` | `WebSocketClient`, `Pane` |
-| `platform` | 창, GL 컨텍스트, 입력 이벤트, 프레임 루프, 애셋 바이트 읽기, 소리. 데스크탑(winit, glutin)과 웹(캔버스, WebGL2) |
+| `platform` | 창, GL 컨텍스트, 입력 이벤트, 프레임 루프, 애셋 바이트 읽기, 소리. 데스크탑(winit, glutin)과 웹(캔버스, WebGL2), 바깥 크레이트가 잇는 갈래(`ExternalPlatform`), 계정과 도전 과제의 `PlatformService` |
 
 - 공개 이름은 `src/lib.rs` 가 크레이트 맨 위로 다시 내보냅니다. 그래서 `use vanilla::{Engine, Scene, SceneBase};` 처럼 씁니다. 모듈 경로(`vanilla::core::scene::SceneAny` 같은)로도 닿습니다.
 - 레이어는 원본처럼 아래에서 위로만 의존합니다. (`base` ← `core` ← `resource`, `effect`, `misc` 같은 위층) `platform` 은 `core` 밑에서 창, GL, 입력을 대 주고, 엔진 본체는 플랫폼을 모릅니다.
@@ -185,7 +185,7 @@ EngineRunner
 
 - 버전 번호는 vanilla.js 와 같이 갑니다(0.3.2 에서 이어 받음). 지금 버전은 [UPDATE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md) 맨 위에 있습니다.
 - vanilla.js 의 원본 200 파일 가운데 182 파일을 옮겼습니다. (같은 이름 176, 다른 파일에 합친 것 6) 18 파일은 빈 파일, 죽은 코드, 러스트 표준이 맡는 것(컬렉션, 객체 모델 도우미)이라 일부러 옮기지 않았습니다. 목록과 까닭은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 9장에 있습니다.
-- `vanilla::experimental` 은 0.4.0 뒤 기능의 초안 자리입니다. (vanilla.js 의 `Experimental` 이름 공간과 같은 자리, API 가 바뀔 수 있습니다) 다 자란 기능은 제자리 모듈로 옮겨 바로 내보냅니다. 지금 초안은 2D 물리, 타일맵, 2D 뼈대, 공간 소리, 공간 분할(spatial) 다섯입니다.
+- `vanilla::experimental` 은 0.4.0 뒤 기능의 초안 자리입니다. (vanilla.js 의 `Experimental` 이름 공간과 같은 자리, API 가 바뀔 수 있습니다) 다 자란 기능은 제자리 모듈로 옮겨 바로 내보냅니다. 지금 초안은 2D 물리, 3D 물리, 3D 내비게이션 메시, 3D 뼈대 애니메이션의 상위 기능, 타일맵, 2D 뼈대, 공간 소리, 공간 분할(spatial) 여덟입니다.
 - 두 엔진은 기능 차이를 두지 않습니다. 언어나 플랫폼 때문에 정말 맞출 수 없는 것과 러스트에 맞게 정한 꼴은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 10장에 모았습니다.
 - macOS(애플 실리콘) 데스크탑과 크롬은 이 저장소의 로컬 기계에서 돌려 확인했습니다. 윈도우와 리눅스(X11, 웨이랜드)는 판을 내기 전에 GitHub Actions 실행(workflow_dispatch)으로 확인합니다.
 - GitHub Actions 의 플랫폼 확인(`.github/workflows/platforms.yml`)이 윈도우 서버 2025, 우분투 26.04(X11 은 Xvfb, 웨이랜드는 weston headless)에서 시험을 돌리고 예제를 찍습니다. 손으로만 돌립니다(workflow_dispatch). 맥은 로컬 기계로 확인하므로 맥 러너는 쓰지 않습니다. GPU 가 없는 기계라 윈도우와 리눅스는 메사 llvmpipe 소프트웨어 GL 로 그리고, 소리는 가상 장치(PulseAudio, VB-CABLE, Background Music)로 냅니다. 견주는 것은 모두 같은 기계의 크롬입니다.

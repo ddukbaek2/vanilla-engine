@@ -694,9 +694,10 @@ assert!(quality_text.contains("screenMsaaSampleCount"));
 ```
 
 - 처음 단계는 보통(`Medium`)이고, 보통의 값은 설정을 두지 않던 때의 화면과 같습니다. 엔진은 기기를 보고 단계를 스스로 바꾸지 않습니다.
-- 화면 배율, MSAA, FXAA, 해와 점광 그림자, 모서리 어둠, 블룸, 텍스처 거르기, 뒤 흐림, LOD 배율 같은 항목이 있습니다. 그 일을 하는 엔진 객체가 스스로 따르므로 게임이 값을 옮겨 주지 않아도 됩니다.
+- 화면 배율, MSAA, FXAA, 해와 점광 그림자, 환경 반사, 프로브, 라이트맵, 모서리 어둠, 깊이 림, 화면 공간 반사, 블룸, 텍스처 거르기, 뒤 흐림, LOD 배율 같은 항목이 있습니다. 3D 항목의 단계마다 값은 "3D" 장의 "품질 단계가 정하는 3D 항목" 에 있습니다. 그 일을 하는 엔진 객체가 스스로 따르므로 게임이 값을 옮겨 주지 않아도 됩니다.
 - 항목의 설정 함수를 직접 부른 객체(예: `PostProcessStack::set_fxaa`)는 그 항목을 더 따르지 않습니다. 다시 따르게 하려면 `set_quality_following(항목, true)` 를 부릅니다.
 - `set_level` 은 덮어쓴 항목을 지우지 않습니다. `clear_value(item)`, `clear_all_values()` 로 풉니다.
+- MSAA 표본 수를 기기가 받지 않으면 청한 수보다 큰 받는 수 가운데 가장 작은 것, 없으면 가장 큰 것으로 짓습니다. `read_effective_value(item)` 가 실제로 걸리는 값을 줍니다.
 - 바뀐 값은 `get_value` 로 바로 읽히고, `add_change_listener` 로 건 알림은 다음 프레임 첫머리에 한 번 모아 옵니다.
 - JSON 글은 vanilla.js 와 같은 꼴입니다.
 
@@ -713,6 +714,7 @@ assert!(quality_text.contains("screenMsaaSampleCount"));
 | `PageEvent::PointerDown` | 창을 누름 |
 | `PageEvent::FullscreenEntered` | 전체 화면이 됨 |
 | `PageEvent::FullscreenExited` | 전체 화면에서 나옴 |
+| `PageEvent::UserChanged` | 플랫폼 서비스에 로그인한 사용자가 게임 밖에서 바뀜 (로그아웃, 다른 사용자. "저장" 장의 "플랫폼 서비스") |
 
 리스너는 `PageEventListener`(`Rc<RefCell<dyn FnMut(PageEvent)>>`)이고, 엔진은 약한 참조로 듭니다. 부른 쪽이 리스너를 살려 두어야 하고, 버리면 더 부르지 않습니다. 리스너는 엔진을 받지 않으므로 씬 상태는 `Rc` 로 나눠 쥡니다. `engine.is_page_hidden()` 은 마지막 이벤트가 `Hidden` 인지 알려 줍니다.
 

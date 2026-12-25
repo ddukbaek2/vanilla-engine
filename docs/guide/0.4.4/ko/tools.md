@@ -1,16 +1,25 @@
 # 도구
 
-엔진 저장소에 든 도구는 API 문서 자료를 뽑고 문서를 검사하는 `apidoc` 하나입니다. UI, 파티클, 타임라인, 씬을 짜는 저작 도구는 원본 vanilla.js 저장소에 있고, 러스트 판은 그 도구가 저장한 파일을 그대로 읽습니다.
+엔진 저장소에 든 도구는 넷입니다. 배포되는 엔진 라이브러리에는 들어가지 않습니다.
+
+| 도구 | 하는 일 |
+| --- | --- |
+| `apidoc` | API 문서 자료를 뽑고 문서를 검사합니다 (아래) |
+| `lightbaker` | 라이트맵과 라이트 프로브를 굽습니다 ("3D" 장) |
+| `gdkpackage` | 게임 폴더를 엑스박스 PC 꾸러미로 묶습니다 ("엑스박스 PC" 장) |
+| `licenses` | 의존 크레이트의 제3자 라이선스 고지 파일을 짓습니다 ("vanilla-engine" 장의 라이선스) |
+
+UI, 파티클, 타임라인, 씬을 짜는 저작 도구는 원본 vanilla.js 저장소에 있고, 러스트 판은 그 도구가 저장한 파일을 그대로 읽습니다.
 
 ## apidoc
 
 엔진 API 문서 자료(JSON)를 뽑는 도구입니다. 워크스페이스 크레이트 `vanilla-engine-apidoc` 이고, 원본 vanilla.js 의 `tools/apidoc.cjs` 와 같은 자료 꼴을 씁니다. 엔진 저장소 루트에서 실행합니다.
 
 ```bash
-cargo run -p vanilla-engine-apidoc -- 0.4.1
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --check
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --missing
-cargo run -p vanilla-engine-apidoc -- 0.4.1 --gaps --only src/ui/
+cargo run -p vanilla-engine-apidoc -- 0.4.4
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --check
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --missing
+cargo run -p vanilla-engine-apidoc -- 0.4.4 --gaps --only src/ui/
 ```
 
 | 갈래 | 하는 일 |
