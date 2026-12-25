@@ -8,6 +8,8 @@
 // - HRTF: 표본율 22050, 32000, 44100, 48000, 96000(FFT 크기 256 ~ 1024, 응답 표본율 바꾸기), 모노와 스테레오, 높이(위아래 끝), 움직이는 소리와 돈 리스너(크로스페이드),
 //   그리는 도중 좌우 방식 바꾸기(등력 ↔ HRTF, 같은 방식 다시 주기), 조용한 입력 동안과 소스가 끝난 뒤의 꼬리(침묵 넘기기 시각)를 그린다.
 // - 소리는 산수로만 짓는다. (tests/assets/mixer/chromemixer.cjs 와 같은 버퍼)
+// - 크롬은 그 표본율의 HRTF 자료를 읽는 동안 startRendering 을 부르면 약속이 끝나지 않을 때가 있다. (코어가 모자란 기계에서 잦다)
+//   그래서 HRTF 경우는 자료를 읽을 틈을 준 뒤 그린다. 한 번 멈춘 크롬은 컨텍스트를 새로 만들어도 계속 멈추므로, 시간 안에 끝나지 않으면 크롬을 새로 띄워 다시 그린다.
 //==============================================================================
 const fs = require("fs");
 const path = require("path");
@@ -23,12 +25,12 @@ const chromePathList = [
 	"/usr/bin/google-chrome",
 ];
 
-(async () => {
-	const executablePath = chromePathList.find((chromePath) => fs.existsSync(chromePath));
-	const browser = await puppeteer.launch({ executablePath, headless: true });
-	const page = await browser.newPage();
-	await page.goto("about:blank");
-	const result = await page.evaluate(async () => {
+const RENDER_TIMEOUT = 60000;
+const RENDER_ATTEMPT_COUNT = 5;
+
+// 페이지에서 모든 경우를 그린다. (등력과 HRTF)
+const renderInPage = (page) => {
+	return page.evaluate(async () => {
 		const BUFFER_SAMPLE_RATE = 44100;
 		const BUFFER_LENGTH = 3000;
 		function createChannel(multiplier, modulus, offset, divisor) {
@@ -223,6 +225,9 @@ const chromePathList = [
 						context.resume();
 					});
 				}
+				if (pannerSetting.panningModel === "HRTF") {
+					await new Promise((resolve) => setTimeout(resolve, 500));
+				}
 				const rendered = await context.startRendering();
 				const valueList = [];
 				const energyList = [];
@@ -241,8 +246,39 @@ const chromePathList = [
 		};
 		return { equalPower: await renderCaseList(caseList, 4096, 13), hrtf: await renderCaseList(hrtfCaseList, 8192, 11) };
 	});
-	const chromeVersion = await browser.version();
-	await browser.close();
+};
+
+(async () => {
+	const executablePath = chromePathList.find((chromePath) => fs.existsSync(chromePath));
+	let result = null;
+	let chromeVersion = "";
+	for (let attemptIndex = 0; attemptIndex < RENDER_ATTEMPT_COUNT && !result; attemptIndex++) {
+		const browser = await puppeteer.launch({ executablePath, headless: true });
+		const page = await browser.newPage();
+		await page.goto("about:blank");
+		chromeVersion = await browser.version();
+		// 시간이 지나 크롬을 닫으면 evaluate 가 거절되므로 그때는 null 로 받는다. 그 전의 오류는 그대로 던진다.
+		let isTimedOut = false;
+		const timer = setTimeout(() => {
+			isTimedOut = true;
+			browser.process().kill("SIGKILL");
+		}, RENDER_TIMEOUT);
+		result = await renderInPage(page).catch((error) => {
+			if (!isTimedOut) {
+				throw error;
+			}
+			return null;
+		});
+		clearTimeout(timer);
+		if (!result) {
+			console.log(`${chromeVersion}: ${RENDER_TIMEOUT / 1000} 초 안에 그리기가 끝나지 않아 크롬을 새로 띄운다. (${attemptIndex + 1} 번째)`);
+			continue;
+		}
+		await browser.close();
+	}
+	if (!result) {
+		throw new Error(`크롬이 ${RENDER_ATTEMPT_COUNT} 번 모두 그리기를 끝내지 못했다.`);
+	}
 	for (const [output, filePath] of [[result.equalPower, outputPath], [result.hrtf, hrtfOutputPath]]) {
 		output.chrome = chromeVersion;
 		fs.writeFileSync(filePath, JSON.stringify(output));
