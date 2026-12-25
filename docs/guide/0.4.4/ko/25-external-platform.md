@@ -32,13 +32,13 @@
 
 ```text
 my-device/
-	Cargo.toml          작업 공간
-	.cargo/config.toml  cfg 를 켠다
-	myplatform/         ExternalPlatform 을 구현한 크레이트
+	Cargo.toml          the workspace
+	.cargo/config.toml  turns on the cfg
+	myplatform/         the crate that implements ExternalPlatform
 		Cargo.toml
 		src/lib.rs
-		src/device.rs   그 기기의 SDK 를 부르는 자리. 기기마다 다른 것은 이 파일에 모은다
-	mygame/             게임의 시작 파일
+		src/device.rs   where the device's SDK is called. What differs per device is collected in this file
+	mygame/             the game's start file
 		Cargo.toml
 		src/main.rs
 ```
@@ -571,7 +571,7 @@ cargo check --workspace
 엔진 저장소의 `tests/externalplatform.rs` 는 창 없이 도는 가짜 플랫폼으로 바깥 갈래를 확인합니다. 맥의 창 없는 OpenGL 컨텍스트(CGL)를 화면으로 주고, 프레임마다 적어 둔 대본대로 사건을 냅니다. 맥에서만 돌고, 그 밖의 운영체제와 cfg 를 켜지 않은 빌드에서는 빈 `main` 입니다.
 
 ```text
-cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_external_platform"]' --target-dir <따로 둔 폴더>
+cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_external_platform"]' --target-dir <separate folder>
 ```
 
 대본은 키, 마우스, 손가락, 휠, 포커스, 가려짐, 멈춤과 이어 하기, 화면 바뀜, 끝내기를 온 차례대로 게임에 닿게 하고, 두 번 돌려 기록과 화면이 바이트까지 같은지 봅니다. 게임패드, 소리, 글자, 언어, 파일과 저장, 멈춤, 최대 FPS 도 봅니다. 엔진은 프로세스에 하나라 시나리오마다 자기 자신을 자식 프로세스로 띄웁니다.

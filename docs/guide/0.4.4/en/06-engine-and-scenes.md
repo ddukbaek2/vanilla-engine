@@ -694,7 +694,7 @@ assert!(quality_text.contains("screenMsaaSampleCount"));
 ```
 
 - The initial level is `Medium`, and its values give the same screen as before the settings existed. The engine never changes the level on its own by looking at the device.
-- Items cover the render scale, MSAA, FXAA, sun and point light shadows, environment reflections, probes, lightmaps, ambient occlusion, depth rim, screen space reflections, bloom, texture filtering, backdrop blur, the LOD bias and more. The values for each level of the 3D items are in "Items set by the quality level" in the "3D" chapter. The engine object that does the work follows its item, so the game does not have to carry values over.
+- Items cover the render scale, MSAA, FXAA, sun and point light shadows, environment reflections, probes, lightmaps, ambient occlusion, depth rim, screen space reflections, bloom, texture filtering, backdrop blur, the LOD bias and more. The values for each level of the 3D items are in "3D items set by the quality level" in the "3D" chapter. The engine object that does the work follows its item, so the game does not have to carry values over.
 - If the device does not accept the MSAA sample count, it builds with the smallest accepted count above the requested one, or the largest if there is none. `read_effective_value(item)` gives the value actually in effect.
 - An object whose own setter was called directly (for example `PostProcessStack::set_fxaa`) stops following that item. Call `set_quality_following(item, true)` to make it follow again.
 - `set_level` does not clear overridden items. Clear them with `clear_value(item)` or `clear_all_values()`.

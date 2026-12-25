@@ -571,7 +571,7 @@ Both crates must have 0 errors. Called without the cfg (`--config 'build.rustfla
 `tests/externalplatform.rs` in the engine repository checks the external branch with a fake platform that runs without a window. It gives a macOS windowless OpenGL context (CGL) as the screen, and raises events every frame as a written script says. It runs only on macOS, and on other operating systems and in builds without the cfg it is an empty `main`.
 
 ```text
-cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_external_platform"]' --target-dir <따로 둔 폴더>
+cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_external_platform"]' --target-dir <separate folder>
 ```
 
 The script makes keys, mouse, fingers, wheel, focus, hidden, suspending and resuming, screen changes and exit reach the game in order, runs twice, and checks that the log and the screen are the same down to the byte. It also checks gamepads, sound, text, languages, files and saves, suspending and the maximum FPS. The engine is one per process, so each scenario starts itself as a child process.
