@@ -38,9 +38,9 @@ const PROBE_TABLE: [(&str, [[u8; 4]; 6]); 5] = [
 //==============================================================================
 /// 창 없는 컨텍스트. (전역 GL 상태 셈에 붙인다)
 //==============================================================================
-fn create_context() -> Rc<glow::Context> {
+fn create_context() -> Rc<GlContext> {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
 	glow_context
 }
 
@@ -241,7 +241,7 @@ fn assert_no_gl_error(gl: &GlContext) {
 #[test]
 fn off_settings_keep_pixels() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	assert_eq!((post_process.get_screen_reflection(), post_process.is_screen_reflection_enabled()), (ScreenReflectionSettings::default(), false), "처음 값");
@@ -267,7 +267,7 @@ fn off_settings_keep_pixels() {
 #[test]
 fn box_reflects_at_computed_place() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	for resolution_scale in [1.0, 0.5] {
@@ -345,7 +345,7 @@ fn box_reflects_at_computed_place() {
 #[test]
 fn contact_lines_and_outlines_follow_pixels() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let white = create_mesh(gl, &scene.renderer, &create_box_geometry(1.0, 1.0, 1.0), "#ffffff", false);
 	let mut turned_matrix = Matrix4::create_translation(0.0, 0.5, -0.5);
@@ -404,7 +404,7 @@ fn contact_lines_and_outlines_follow_pixels() {
 #[test]
 fn rays_behind_objects_miss() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	let camera = scene.camera.clone();
@@ -437,7 +437,7 @@ fn create_solid_environment(gl: &GlContext, color: [u8; 4]) -> EnvironmentMap {
 #[test]
 fn lit_material_reflects_by_surface() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	post_process.set_screen_reflection(&MIRROR);
@@ -559,7 +559,7 @@ fn lit_material_reflects_by_surface() {
 #[test]
 fn reflection_works_with_other_stages() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	post_process.set_screen_reflection(&MIRROR);
@@ -673,7 +673,7 @@ fn reflection_works_with_other_stages() {
 #[test]
 fn draw_strength_follows_lines() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	post_process.set_screen_reflection(&MIRROR);
@@ -704,7 +704,7 @@ fn draw_strength_follows_lines() {
 #[test]
 fn alpha_output_keeps_coverage() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let camera = scene.camera.clone();
 	for sample_count in [0, 4] {
@@ -736,7 +736,7 @@ fn alpha_output_keeps_coverage() {
 #[test]
 fn direct_calls_match_queue_and_report() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	post_process.set_screen_reflection(&MIRROR);
@@ -798,7 +798,7 @@ fn direct_calls_match_queue_and_report() {
 fn prewarm_builds_reflection_programs() {
 	use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
 	post_process.set_screen_reflection(&MIRROR);
@@ -832,7 +832,7 @@ fn quality_levels_apply() {
 	use crate::core::engine::{Engine, EngineConfiguration};
 	use crate::core::qualitysettings::{QualityItem, QualityLevel};
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let engine = Engine::new(EngineConfiguration::new());
 	let scene = MirrorScene::new(gl);
 	let mut post_process = create_post_process(gl, read_ldr_options());
@@ -862,7 +862,7 @@ fn quality_levels_apply() {
 #[test]
 fn lit_scene_matches_original_colors() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = MirrorScene::new(gl);
 	scene.renderer.set_light([-0.5, -0.8, -0.6], [1.4, 1.3, 1.1], [0.5, 0.55, 0.7], [0.3, 0.27, 0.24]);
 	let floor = create_mesh(gl, &scene.renderer, &create_box_geometry(1.0, 1.0, 1.0), "#506070", false);

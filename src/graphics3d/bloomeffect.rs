@@ -514,26 +514,26 @@ mod tests {
 	fn failure_deletes_partially_created_objects() {
 		let gl = fake_gl::create_context();
 		fake_gl::fail_after(FakeGlObject::Shader, 2);
-		assert!(BloomEffect::new(GlContext::from_context(&gl)).is_err());
+		assert!(BloomEffect::new(&gl).is_err());
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 
 		let gl = fake_gl::create_context();
 		fake_gl::fail_after(FakeGlObject::Framebuffer, 1);
-		assert!(BloomEffect::new(GlContext::from_context(&gl)).is_err());
+		assert!(BloomEffect::new(&gl).is_err());
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 
 		let gl = fake_gl::create_context();
-		let mut bloom_effect = BloomEffect::new(GlContext::from_context(&gl)).expect("bloom effect");
+		let mut bloom_effect = BloomEffect::new(&gl).expect("bloom effect");
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
 		fake_gl::fail_after(FakeGlObject::Framebuffer, 1);
-		assert!(bloom_effect.set_use_float_color(GlContext::from_context(&gl), true).is_err());
+		assert!(bloom_effect.set_use_float_color(&gl, true).is_err());
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
 		assert!(!bloom_effect.get_use_float_color());
 		fake_gl::fail_after(FakeGlObject::Framebuffer, 2);
-		bloom_effect.set_use_float_color(GlContext::from_context(&gl), true).expect("float color");
+		bloom_effect.set_use_float_color(&gl, true).expect("float color");
 		assert!(bloom_effect.get_use_float_color());
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
-		bloom_effect.destroy(GlContext::from_context(&gl));
+		bloom_effect.destroy(&gl);
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 	}
 
@@ -543,15 +543,15 @@ mod tests {
 	#[test]
 	fn render_clears_overwritten_targets_without_invalidating() {
 		let gl = fake_gl::create_context();
-		let mut bloom_effect = BloomEffect::new(GlContext::from_context(&gl)).expect("bloom effect");
-		bloom_effect.resize(GlContext::from_context(&gl), 64, 32).expect("resize");
+		let mut bloom_effect = BloomEffect::new(&gl).expect("bloom effect");
+		bloom_effect.resize(&gl, 64, 32).expect("resize");
 		fake_gl::take_cleared_float_buffer_list();
-		bloom_effect.render(GlContext::from_context(&gl), None);
+		bloom_effect.render(&gl, None);
 		let cleared_list = fake_gl::take_cleared_float_buffer_list();
 		assert_eq!(cleared_list.len(), 1 + 2 * bloom_effect.iteration_count as usize);
 		assert!(cleared_list.iter().all(|cleared| *cleared == (glow::COLOR, 0, [0.0; 4])));
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
-		bloom_effect.destroy(GlContext::from_context(&gl));
+		bloom_effect.destroy(&gl);
 	}
 
 	//==============================================================================
@@ -560,19 +560,19 @@ mod tests {
 	#[test]
 	fn resolution_scale_resizes_targets_and_builds_wide_bright_pass() {
 		let gl = fake_gl::create_context();
-		let mut bloom_effect = BloomEffect::new(GlContext::from_context(&gl)).expect("bloom effect");
-		bloom_effect.resize(GlContext::from_context(&gl), 64, 32).expect("resize");
+		let mut bloom_effect = BloomEffect::new(&gl).expect("bloom effect");
+		bloom_effect.resize(&gl, 64, 32).expect("resize");
 		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (32, 16));
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
-		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), 0.1).expect("quarter");
+		bloom_effect.set_resolution_scale(&gl, 0.1).expect("quarter");
 		assert_eq!(bloom_effect.get_resolution_scale(), 0.25);
 		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (16, 8));
 		assert_eq!(read_live_counts(), [2, 2, 3, 3]);
-		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), f64::NAN).expect("not a number");
+		bloom_effect.set_resolution_scale(&gl, f64::NAN).expect("not a number");
 		assert_eq!(bloom_effect.get_resolution_scale(), 0.25);
-		bloom_effect.set_resolution_scale(GlContext::from_context(&gl), 0.5).expect("half");
+		bloom_effect.set_resolution_scale(&gl, 0.5).expect("half");
 		assert_eq!((bloom_effect.get_ping_render_target().get_width(), bloom_effect.get_ping_render_target().get_height()), (32, 16));
-		bloom_effect.destroy(GlContext::from_context(&gl));
+		bloom_effect.destroy(&gl);
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 		let original_path = std::env::var("VANILLA_JS_PATH").unwrap_or_else(|_| format!("{}/../vanilla.js", env!("CARGO_MANIFEST_DIR")));
 		let Ok(original_source) = std::fs::read_to_string(format!("{}/src/graphics3d/bloomeffect.js", original_path)) else {

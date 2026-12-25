@@ -1273,7 +1273,7 @@ pub struct ScreenEffect {
 	is_bound: bool,
 	region: Option<ScreenEffectRegion>,
 	/// GL 자원을 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
-	gl_context: Weak<glow::Context>,
+	gl_context: Weak<GlContext>,
 }
 
 impl ScreenEffect {
@@ -1925,10 +1925,10 @@ impl ScreenEffect {
 			}
 		};
 		if let Some(render_target_set) = render_target_set {
-			destroy_render_target_set(GlContext::from_context(&gl), &render_target_set);
+			destroy_render_target_set(&gl, &render_target_set);
 		}
 		for pass in pass_list {
-			pass.destroy(GlContext::from_context(&gl));
+			pass.destroy(&gl);
 		}
 	}
 }
@@ -1981,22 +1981,22 @@ mod tests {
 			[FakeGlObject::Texture, FakeGlObject::Framebuffer, FakeGlObject::Program, FakeGlObject::VertexArray].iter().map(|object| fake_gl::get_live_count(*object)).sum()
 		};
 		let mut screen_effect = ScreenEffect::new();
-		screen_effect.gl_context = crate::core::imagetexturecache::find_gl_context_handle(GlContext::from_context(&gl)).expect("handle");
-		screen_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
-		screen_effect.ensure_pass(GlContext::from_context(&gl), "copy");
+		screen_effect.gl_context = crate::core::imagetexturecache::find_gl_context_handle(&gl).expect("handle");
+		screen_effect.ensure_targets(&gl, 64, 32).expect("targets");
+		screen_effect.ensure_pass(&gl, "copy");
 		assert_eq!(live_object_count(), 12);
 		screen_effect.destroy();
 		assert_eq!(live_object_count(), 0);
-		screen_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
-		screen_effect.ensure_pass(GlContext::from_context(&gl), "vignette");
+		screen_effect.ensure_targets(&gl, 64, 32).expect("targets");
+		screen_effect.ensure_pass(&gl, "vignette");
 		drop(screen_effect);
 		assert_eq!(live_object_count(), 0);
 		let mut failing_effect = ScreenEffect::new();
 		fake_gl::fail_after(FakeGlObject::Framebuffer, 3);
-		assert!(failing_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).is_err());
+		assert!(failing_effect.ensure_targets(&gl, 64, 32).is_err());
 		assert_eq!(live_object_count(), 0);
 		fake_gl::fail_after(FakeGlObject::Framebuffer, 5);
-		failing_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
+		failing_effect.ensure_targets(&gl, 64, 32).expect("targets");
 		assert_eq!(live_object_count(), 10);
 	}
 

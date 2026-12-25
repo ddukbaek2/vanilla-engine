@@ -148,11 +148,11 @@ fn run_step(table: &mut BTreeMap<String, (String, String)>, step_name: &str, cal
 //==============================================================================
 fn create_output_framebuffer(gl: &GlContext) -> GlFramebuffer {
 	use glow::HasContext;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).expect("색 텍스처");
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-		GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
 		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).expect("프레임버퍼");
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 		raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -436,8 +436,8 @@ fn program_source_hash_matches_table() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let framebuffer = create_output_framebuffer(gl);
 	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
 	run_step(table, "skinnedmodelrenderer", || {
@@ -660,7 +660,7 @@ fn program_source_hash_matches_table() {
 		reflection_post_process.draw_screen_reflection_with_prepass(gl, &view_matrix, &projection_matrix);
 		reflection_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
-	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
+	let gl_error = unsafe { gl.get_error() };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
 	if let Ok(dump_path) = std::env::var("VANILLA_DUMP_PROGRAM_SOURCE") {
 		let dump_path = std::path::Path::new(&dump_path);

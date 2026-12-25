@@ -5008,8 +5008,8 @@ mod tests {
 		use crate::graphics3d::cubicspline::testscene::{assert_values_near, calculate_expected, create_interpolation_curves, create_interpolation_glb, SAMPLE_TIME_LIST};
 		use crate::core::imagetexturecache::fake_gl;
 		let gl = fake_gl::create_context();
-		let shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
-		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &create_interpolation_glb(), Some(shader_program)).expect("model");
+		let shader_program = Rc::new(ShaderProgram::new(&gl, "", "").expect("shader program"));
+		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(&gl, &create_interpolation_glb(), Some(shader_program)).expect("model");
 		for (animation_index, interpolation) in [(1, "STEP"), (2, "CUBICSPLINE")] {
 			for time in SAMPLE_TIME_LIST {
 				skinned_model.sample_animation(animation_index, time, 1.0);
@@ -5474,10 +5474,10 @@ mod tests {
 		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
 		let context = fake_gl::create_context();
 		let other_context = fake_gl::create_context();
-		let _state_cache = crate::core::glstatecache::attach(&context);
-		let _other_state_cache = crate::core::glstatecache::attach(&other_context);
-		let gl = crate::GlContext::from_context(&context);
-		let other_gl = crate::GlContext::from_context(&other_context);
+		crate::core::glstatecache::attach(&context);
+		crate::core::glstatecache::attach(&other_context);
+		let gl: &crate::GlContext = &context;
+		let other_gl: &crate::GlContext = &other_context;
 		let create_program = || Rc::new(ShaderProgram::new(gl, "", "").expect("shader program"));
 		let (first_program, second_program) = (create_program(), create_program());
 		SkinnedModelAsset::clear_cache();
@@ -5555,7 +5555,7 @@ mod tests {
 	fn asset_cache_shares_resources_and_releases_by_reference_count() {
 		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
 		let gl = fake_gl::create_context();
-		let shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
+		let shader_program = Rc::new(ShaderProgram::new(&gl, "", "").expect("shader program"));
 		SkinnedModelAsset::clear_cache();
 
 		// 삼각형 하나, 인덱스, 머티리얼 하나, 모프 타깃 하나, 클립 하나. (원본 시험 GLB 와 같다)
@@ -5600,9 +5600,9 @@ mod tests {
 		let live_count = |object: FakeGlObject| fake_gl::get_live_count(object);
 
 		// 1. 같은 자산을 다르게 적어 세 번 지으면 올리기 한 번.
-		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("first model");
-		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("second model");
-		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("third model");
+		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(&gl, Some(shader_program.clone())).expect("finished").expect("first model");
+		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(&gl, Some(shader_program.clone())).expect("finished").expect("second model");
+		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(&gl, Some(shader_program.clone())).expect("finished").expect("third model");
 		let asset = first_model.get_asset().expect("asset").clone();
 		assert!(Rc::ptr_eq(&asset, second_model.get_asset().expect("asset")) && Rc::ptr_eq(&asset, third_model.get_asset().expect("asset")));
 		assert_eq!(asset.get_key().as_deref(), Some("models/triangle.glb"));
@@ -5636,25 +5636,25 @@ mod tests {
 		// 3. 모프 타깃 갈라짐. (더한 인스턴스만 제 텍스처를 짓는다)
 		let shared_morph_texture = third_model.get_drawable_list()[0].morph_texture;
 		third_model.add_morph_target(0, "Push", vec![0.0; 9], None).expect("morph target");
-		third_model.upload_pending_morph_targets(crate::GlContext::from_context(&gl));
+		third_model.upload_pending_morph_targets(&gl);
 		assert_ne!(third_model.get_drawable_list()[0].morph_texture, shared_morph_texture);
 		assert_eq!(live_count(FakeGlObject::Texture), 18);
 		assert_eq!(first_model.get_drawable_list()[0].morph_target_list.len(), 1);
 		assert_eq!(third_model.get_drawable_list()[0].morph_target_list.len(), 2);
 
 		// 4. 해제 차례. (마지막 인스턴스가 지울 때까지 자산 자원은 남는다)
-		third_model.destroy(crate::GlContext::from_context(&gl));
+		third_model.destroy(&gl);
 		assert_eq!(live_count(FakeGlObject::Texture), 17);
 		assert_eq!(asset.get_reference_count(), 2);
-		first_model.destroy(crate::GlContext::from_context(&gl));
+		first_model.destroy(&gl);
 		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (1, 5, 17));
 		assert_eq!(asset.get_reference_count(), 1);
 		assert!(!asset.is_destroyed());
 		let mut fourth_model = second_model.create_instance().expect("fourth model");
 		assert_eq!(asset.get_reference_count(), 2);
 		assert_eq!(live_count(FakeGlObject::Buffer), 5);
-		fourth_model.destroy(crate::GlContext::from_context(&gl));
-		second_model.destroy(crate::GlContext::from_context(&gl));
+		fourth_model.destroy(&gl);
+		second_model.destroy(&gl);
 		assert!(asset.is_destroyed());
 		assert_eq!(asset.get_reference_count(), 0);
 		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (0, 0, 0));
@@ -5663,31 +5663,31 @@ mod tests {
 		assert!(SkinnedModel::create_from_asset(&asset).is_err());
 
 		// 5. 다 지운 뒤 다시 지으면 새 자산. 캐시를 비우면 다음 받기는 새 자산, 쓰던 인스턴스는 그대로.
-		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("reloaded model");
+		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(&gl, Some(shader_program.clone())).expect("finished").expect("reloaded model");
 		assert!(!Rc::ptr_eq(reloaded_model.get_asset().expect("asset"), &asset));
 		SkinnedModelAsset::clear_cache();
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 0);
 		assert_eq!(reloaded_model.get_asset().expect("asset").get_key(), None);
-		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("fresh model");
+		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(&gl, Some(shader_program.clone())).expect("finished").expect("fresh model");
 		assert!(!Rc::ptr_eq(fresh_model.get_asset().expect("asset"), reloaded_model.get_asset().expect("asset")));
 		assert!(!reloaded_model.get_asset().expect("asset").is_destroyed());
-		reloaded_model.destroy(crate::GlContext::from_context(&gl));
-		fresh_model.destroy(crate::GlContext::from_context(&gl));
+		reloaded_model.destroy(&gl);
+		fresh_model.destroy(&gl);
 		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (0, 0, 0));
 
 		// 6. 이름으로 넣고 찾기. (바이트로 지은 모델)
-		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &glb_bytes, Some(shader_program.clone())).expect("bytes model");
+		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(&gl, &glb_bytes, Some(shader_program.clone())).expect("bytes model");
 		assert_eq!(bytes_model.get_asset().expect("asset").get_key(), None);
 		SkinnedModelAsset::register("Triangle", bytes_model.get_asset().expect("asset")).expect("register");
 		let found_asset = SkinnedModelAsset::find("./Triangle", &shader_program).expect("found asset");
 		assert!(Rc::ptr_eq(&found_asset, bytes_model.get_asset().expect("asset")));
-		let other_shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
+		let other_shader_program = Rc::new(ShaderProgram::new(&gl, "", "").expect("shader program"));
 		assert!(SkinnedModelAsset::find("Triangle", &other_shader_program).is_none());
 		// 다른 이름으로 다시 넣으면 새 이름으로만 찾는다.
 		SkinnedModelAsset::register("Renamed", bytes_model.get_asset().expect("asset")).expect("register");
 		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_some() && SkinnedModelAsset::find("Triangle", &shader_program).is_none());
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 1);
-		bytes_model.destroy(crate::GlContext::from_context(&gl));
+		bytes_model.destroy(&gl);
 		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_none());
 
 		// 7. 키 정규화.

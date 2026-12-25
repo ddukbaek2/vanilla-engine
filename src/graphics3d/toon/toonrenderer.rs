@@ -11477,7 +11477,7 @@ mod tests {
 		};
 		// 다 지으면 버퍼 일곱(인스턴스, 몸, 뼈대, UV, 몸 번호, 바깥선, 바깥선 뼈대, 바깥선 번호 가운데 인스턴스 뺀 것은 buffer_list)과 버텍스 어레이 둘.
 		let gl = fake_gl::create_context();
-		let mesh = Renderer3D::create_mesh_objects(crate::GlContext::from_context(&gl), &arrays).expect("mesh");
+		let mesh = Renderer3D::create_mesh_objects(&gl, &arrays).expect("mesh");
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 8);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 2);
 		assert_eq!(mesh.buffer_list.len(), 7);
@@ -11485,14 +11485,14 @@ mod tests {
 		for success_count in 0..8 {
 			let gl = fake_gl::create_context();
 			fake_gl::fail_after(FakeGlObject::Buffer, success_count);
-			assert!(Renderer3D::create_mesh_objects(crate::GlContext::from_context(&gl), &arrays).is_none());
+			assert!(Renderer3D::create_mesh_objects(&gl, &arrays).is_none());
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 0);
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 0);
 		}
 		for success_count in 0..2 {
 			let gl = fake_gl::create_context();
 			fake_gl::fail_after(FakeGlObject::VertexArray, success_count);
-			assert!(Renderer3D::create_mesh_objects(crate::GlContext::from_context(&gl), &arrays).is_none());
+			assert!(Renderer3D::create_mesh_objects(&gl, &arrays).is_none());
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 0);
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 0);
 		}

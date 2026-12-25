@@ -28,14 +28,14 @@ struct Target<'a> {
 //==============================================================================
 fn create_target<'a>(gl: &'a GlContext) -> Target<'a> {
 	use glow::HasContext;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	let framebuffer = unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-		GlContext::from_context(&raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-		let depth = GlContext::from_context(&raw).create_renderbuffer().unwrap();
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+		let depth = gl.create_renderbuffer().unwrap();
 		raw.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
-		GlContext::from_context(&raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
+		gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
 		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 		raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -145,8 +145,8 @@ fn auto_instancing_batches_and_keeps_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -180,8 +180,7 @@ fn auto_instancing_batches_and_keeps_pixels() {
 //==============================================================================
 /// glow 맥락을 못 만들 때의 오류를 돌려준다.
 //==============================================================================
-unsafe fn glow_context_error(glow_context: &glow::Context) -> u32 {
-	use glow::HasContext;
+unsafe fn glow_context_error(glow_context: &GlContext) -> u32 {
 	unsafe { glow_context.get_error() }
 }
 
@@ -194,8 +193,8 @@ fn material_block_shares_values_and_evicts() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let solid_program = renderer.get_solid_program().get_program();
@@ -252,8 +251,8 @@ fn line_batching_keeps_pixels_and_stops_uploads() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -286,8 +285,8 @@ fn auto_instancing_matches_original_instance_counts() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -396,8 +395,8 @@ fn line_batching_uploads_only_changed_group() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let box_mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
@@ -459,8 +458,8 @@ fn shader_build_failure_is_reported_once_and_not_remembered_while_context_lost()
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let engine = Engine::new(EngineConfiguration::new());
 	let received_list: Rc<RefCell<Vec<GraphicError>>> = Rc::new(RefCell::new(Vec::new()));
 	let listener_received_list = received_list.clone();
@@ -500,8 +499,8 @@ fn body_feature_variant_keeps_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -616,8 +615,8 @@ fn program_prewarm_removes_first_frame_builds_and_keeps_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let is_parallel = crate::ShaderProgram::is_parallel_compile_supported(gl);
 	let plain = run_prewarm_scenario(gl, &target, 0);
@@ -700,8 +699,8 @@ fn lod_fade_prewarm_builds_dither_variants_only_when_asked() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let (unwarmed_built, unwarmed_hash) = run_lod_fade_prewarm(gl, &target, false);
 	let (warmed_built, warmed_hash) = run_lod_fade_prewarm(gl, &target, true);
@@ -797,8 +796,8 @@ fn prewarm_options_and_async_program_build_keep_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -889,8 +888,8 @@ fn quality_mask_fallback_body_keeps_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -924,8 +923,8 @@ fn prewarm_flushes_while_not_drawing_and_pixels_remain() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let camera = create_camera();
 	let name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit"];
@@ -990,7 +989,7 @@ fn fill_morph_queue<'a>(queue: &mut ToonDrawQueue<'a>, floor_mesh: &'a ToonMesh,
 /// 모프 장면 한 갈래. (가중치 [0, 1, 0.5, 0] 프레임마다 (지은 프로그램 수, 화면 해시, GL 오류), 원본 크롬 시험 toonmorphprewarmchrome 의 runSteps)
 /// - is_prewarmed 면 가중치 0 인 채로 담은 줄을 미리 짓고 기다린 뒤 그린다. 돌려주는 것은 (미리 짓기가 지은 수, 미리 짓기가 끝났는지, 프레임 목록)이다.
 //==============================================================================
-fn run_morph_prewarm_steps(gl: &GlContext, glow_context: &glow::Context, target: &Target, is_prewarmed: bool) -> (u32, bool, Vec<(u32, u64, u32)>) {
+fn run_morph_prewarm_steps(gl: &GlContext, glow_context: &GlContext, target: &Target, is_prewarmed: bool) -> (u32, bool, Vec<(u32, u64, u32)>) {
 	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
 	use crate::MorphTarget;
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
@@ -1065,8 +1064,8 @@ fn morph_prewarm_removes_mid_scene_builds_and_keeps_pixels() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let (_, _, plain_frame_list) = run_morph_prewarm_steps(gl, &glow_context, &target, false);
 	let built_list = |frame_list: &[(u32, u64, u32)]| -> Vec<u32> { frame_list.iter().map(|frame| frame.0).collect() };
@@ -1096,8 +1095,8 @@ fn frame_time_reaches_shader_without_engine() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let mut builder = MeshBuilder::new();
@@ -1269,8 +1268,8 @@ fn hair_shadow_programs_are_prewarmed() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	attach_stencil(&target);
 	for path in [FrontHairShadowPath::ScreenSpace, FrontHairShadowPath::Mesh] {
@@ -1289,9 +1288,9 @@ fn hair_shadow_programs_are_prewarmed() {
 fn attach_stencil(target: &Target) {
 	use glow::HasContext;
 	unsafe {
-		let buffer = GlContext::from_context(&target.raw).create_renderbuffer().unwrap();
+		let buffer = target.gl.create_renderbuffer().unwrap();
 		target.raw.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
-		GlContext::from_context(&target.raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, SIZE, SIZE);
+		target.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, SIZE, SIZE);
 		crate::core::glstatecache::bind_framebuffer(target.gl, glow::FRAMEBUFFER, Some(target.framebuffer));
 		target.raw.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(buffer));
 		assert_eq!(target.raw.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
@@ -1311,8 +1310,8 @@ fn program_source_variants_match_renderer_built_sources() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let drawn = run_variant_source_scenario(gl, &target, false, false);
 	assert_eq!(drawn.request_count, 4, "그리기 넷이 서로 다른 요청 넷");
@@ -1355,8 +1354,8 @@ fn quality_following_objects_follow_engine_quality_settings() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let engine = Engine::new(EngineConfiguration::new());
 	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
 	let mut view = ToonView3D::new();
@@ -1405,13 +1404,12 @@ fn texture_quality_follows_engine_quality_settings() {
 	use crate::core::qualitysettings::{QualityLevel, QualityValue};
 	use crate::graphics3d::litmaterial::{ImageDescription, ImageSource, LitMaterial};
 	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
-	use glow::HasContext;
 	use std::rc::Rc;
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let engine = Engine::new(EngineConfiguration::new());
 	let has_anisotropy = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
 	let read_texture_state = |texture| unsafe {
@@ -1454,12 +1452,11 @@ fn toon_texture_anisotropy_option() {
 	use crate::core::engine::{Engine, EngineConfiguration};
 	use crate::core::qualitysettings::QualityValue;
 	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
-	use glow::HasContext;
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	if !gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic")) {
 		println!("(이방성 확장이 없어 건너뜀)");
 		return;
@@ -1500,8 +1497,8 @@ fn alpha_tested_draws_after_opaque_and_point_lights_appear_without_builds() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let camera = create_camera();
 	let center = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;

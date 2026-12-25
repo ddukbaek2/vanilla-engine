@@ -5,10 +5,9 @@
 //! - 이름의 f64 는 받는 수의 꼴이다. GPU 에 가는 값은 glow 의 f32 함수 그대로다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use glow::HasContext;
 
 //==============================================================================
-/// f64 를 받아 f32 유니폼과 정점 속성으로 넘기는 GL 함수들. (glow::Context 에 붙는다, glow 의 GL 함수처럼 unsafe 다)
+/// f64 를 받아 f32 유니폼과 정점 속성으로 넘기는 GL 함수들. (GlContext 에 붙는다, 그 GL 함수처럼 unsafe 다)
 //==============================================================================
 pub(crate) trait GlUniformF64 {
 	/// float 유니폼 하나. (원본 gl.uniform1f)
@@ -23,9 +22,9 @@ pub(crate) trait GlUniformF64 {
 	unsafe fn vertex_attrib_4_f64(&self, index: u32, x: f64, y: f64, z: f64, w: f64);
 }
 
-impl GlUniformF64 for glow::Context {
+impl GlUniformF64 for GlContext {
 	//==============================================================================
-	/// float 유니폼 하나. (f64 를 f32 로 줄여 glow uniform_1_f32 에)
+	/// float 유니폼 하나. (f64 를 f32 로 줄여 uniform_1_f32 에)
 	//==============================================================================
 	unsafe fn uniform_1_f64(&self, location: Option<&glow::UniformLocation>, x: f64) {
 		unsafe {
@@ -34,7 +33,7 @@ impl GlUniformF64 for glow::Context {
 	}
 
 	//==============================================================================
-	/// vec2 유니폼. (f64 를 f32 로 줄여 glow uniform_2_f32 에)
+	/// vec2 유니폼. (f64 를 f32 로 줄여 uniform_2_f32 에)
 	//==============================================================================
 	unsafe fn uniform_2_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64) {
 		unsafe {
@@ -43,7 +42,7 @@ impl GlUniformF64 for glow::Context {
 	}
 
 	//==============================================================================
-	/// vec3 유니폼. (f64 를 f32 로 줄여 glow uniform_3_f32 에)
+	/// vec3 유니폼. (f64 를 f32 로 줄여 uniform_3_f32 에)
 	//==============================================================================
 	unsafe fn uniform_3_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64, z: f64) {
 		unsafe {
@@ -52,7 +51,7 @@ impl GlUniformF64 for glow::Context {
 	}
 
 	//==============================================================================
-	/// vec4 유니폼. (f64 를 f32 로 줄여 glow uniform_4_f32 에)
+	/// vec4 유니폼. (f64 를 f32 로 줄여 uniform_4_f32 에)
 	//==============================================================================
 	unsafe fn uniform_4_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64, z: f64, w: f64) {
 		unsafe {
@@ -61,48 +60,11 @@ impl GlUniformF64 for glow::Context {
 	}
 
 	//==============================================================================
-	/// 정점 속성의 고정 값. (f64 를 f32 로 줄여 glow vertex_attrib_4_f32 에)
+	/// 정점 속성의 고정 값. (f64 를 f32 로 줄여 vertex_attrib_4_f32 에)
 	//==============================================================================
 	unsafe fn vertex_attrib_4_f64(&self, index: u32, x: f64, y: f64, z: f64, w: f64) {
 		unsafe {
 			self.vertex_attrib_4_f32(index, x as f32, y as f32, z as f32, w as f32);
 		}
-	}
-}
-
-impl GlUniformF64 for GlContext {
-	//==============================================================================
-	/// float 유니폼 하나. (안의 glow::Context 의 같은 함수, 유니폼은 상태 캐시와 상관없다)
-	//==============================================================================
-	unsafe fn uniform_1_f64(&self, location: Option<&glow::UniformLocation>, x: f64) {
-		unsafe { self.get_glow_context_unchecked().uniform_1_f64(location, x) }
-	}
-
-	//==============================================================================
-	/// vec2 유니폼. (안의 glow::Context 의 같은 함수)
-	//==============================================================================
-	unsafe fn uniform_2_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64) {
-		unsafe { self.get_glow_context_unchecked().uniform_2_f64(location, x, y) }
-	}
-
-	//==============================================================================
-	/// vec3 유니폼. (안의 glow::Context 의 같은 함수)
-	//==============================================================================
-	unsafe fn uniform_3_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64, z: f64) {
-		unsafe { self.get_glow_context_unchecked().uniform_3_f64(location, x, y, z) }
-	}
-
-	//==============================================================================
-	/// vec4 유니폼. (안의 glow::Context 의 같은 함수)
-	//==============================================================================
-	unsafe fn uniform_4_f64(&self, location: Option<&glow::UniformLocation>, x: f64, y: f64, z: f64, w: f64) {
-		unsafe { self.get_glow_context_unchecked().uniform_4_f64(location, x, y, z, w) }
-	}
-
-	//==============================================================================
-	/// 배열을 끄지 않은 정점 속성의 고정 값. (안의 glow::Context 의 같은 함수)
-	//==============================================================================
-	unsafe fn vertex_attrib_4_f64(&self, index: u32, x: f64, y: f64, z: f64, w: f64) {
-		unsafe { self.get_glow_context_unchecked().vertex_attrib_4_f64(index, x, y, z, w) }
 	}
 }

@@ -1,7 +1,9 @@
 //==============================================================================
 //! 엔진 GL 컨텍스트. (원본 Graphic.getWebGL2RenderingContext 가 주는 컨텍스트, 상태 함수를 가로챈 것)
 //! - 원본은 컨텍스트 객체의 상태 함수를 가로채 게임이 직접 부른 GL 까지 상태 캐시가 기억한다. glow 의 HasContext 는 봉인된 트레이트라
-//!   밖에서 구현할 수 없어, glow::Context 를 감싼 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
+//!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
+//! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(glow::Context) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
+//!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
 //! - 그 밖의 것(그리기, 버퍼 채우기, 유니폼, 셰이더 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다)
@@ -10,11 +12,10 @@
 //! - `use glow::HasContext;` 는 없어도 된다. (있어도 고유 메서드가 골리고, GlContext 는 HasContext 를 구현하지 않는다)
 //! - 엔진은 GL 을 넘기는 자리에서 상태 캐시를 스스로 잊지 않는다. (원본과 같음) 상태 캐시를 거치지 않은 호출은 VANILLA_GL_STATE_CHECK=1 로 돌려 찾는다.
 //==============================================================================
-use crate::core::glstatecache::{self, GlStatePart};
+use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use glow::HasContext;
-use std::rc::Rc;
 
 mod generated;
 
@@ -61,9 +62,17 @@ pub(crate) struct GlContextIdentity {
 /// }
 /// ```
 //==============================================================================
-#[repr(transparent)]
 pub struct GlContext {
-	context: glow::Context,
+	device: DeviceSlot,
+	state_cache: GlStateCacheSlot, // Graphic::new 가 걸기 전에는 비어 있다. (비어 있으면 기억 없이 GL 을 그대로 부른다)
+}
+
+//==============================================================================
+/// 그래픽 장치 자리. (GlContext 가 드는 백엔드, 지금은 OpenGL 하나)
+//==============================================================================
+enum DeviceSlot {
+	/// OpenGL. (데스크탑 GL 3.3, 웹 WebGL2, 가상 호출 없이 glow 를 바로 부른다)
+	OpenGl(glow::Context),
 }
 
 impl GlContext {
@@ -107,23 +116,60 @@ impl GlContext {
 	/// 컨텍스트를 가르는 값 읽기. (상태 캐시를 건 컨텍스트마다 다르고, 컨텍스트를 잃으면 바뀐다, 상태 캐시를 걸지 않았으면 None)
 	//==============================================================================
 	pub(crate) fn read_identity(&self) -> Option<GlContextIdentity> {
-		let state_cache_serial = glstatecache::read_serial(&self.context)?;
+		let state_cache_serial = glstatecache::read_serial(self)?;
 		Some(GlContextIdentity { state_cache_serial, loss_count: CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()) })
 	}
 
 	//==============================================================================
-	/// glow 컨텍스트를 엔진 컨텍스트로 보기. (같은 자리를 가리킨다, 상태 캐시는 Graphic::new 가 건다)
+	/// OpenGL 컨텍스트로 짓기. (상태 캐시는 아직 없다, Graphic::new 가 glstatecache::attach 로 건다)
 	//==============================================================================
-	pub(crate) fn from_context(context: &glow::Context) -> &GlContext {
-		// repr(transparent) 라 GlContext 와 glow::Context 는 같은 꼴이다.
-		unsafe { &*(context as *const glow::Context as *const GlContext) }
+	pub(crate) fn new(context: glow::Context) -> GlContext {
+		GlContext { device: DeviceSlot::OpenGl(context), state_cache: GlStateCacheSlot::new() }
 	}
 
 	//==============================================================================
-	/// 안의 glow 컨텍스트 꺼내기. (엔진 안의 GL 초기화와 상태 캐시만 쓴다, 여기로 상태 함수를 부르면 상태 캐시를 건너뛴다)
+	/// 상태 캐시 자리. (glstatecache 만 쓴다)
 	//==============================================================================
-	pub(crate) fn get_glow_context_unchecked(&self) -> &glow::Context {
-		&self.context
+	#[inline]
+	pub(crate) fn get_state_cache_slot(&self) -> &GlStateCacheSlot {
+		&self.state_cache
+	}
+
+	//==============================================================================
+	/// OpenGL 장치의 glow 컨텍스트 읽기. (엔진 안의 GL 넘기기와 상태 캐시만 쓴다, 여기로 상태 함수를 부르면 상태 캐시를 건너뛴다)
+	/// - 장치가 OpenGL 이 아니면 부른 함수의 이름을 담은 오류가 나는 자리다. 지금은 장치가 하나라 이름을 쓰지 않는다.
+	///
+	/// # 인자
+	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	///
+	/// # 돌려줌
+	/// 안의 glow 컨텍스트.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn read_opengl(&self, _function_name: &str) -> &glow::Context {
+		match &self.device {
+			DeviceSlot::OpenGl(context) => {
+				context
+			}
+		}
+	}
+
+	//==============================================================================
+	/// OpenGL 장치의 glow 컨텍스트를 고쳐 쓰려고 읽기. (read_opengl 과 같다, glow 가 &mut self 를 받는 debug_message_callback 만 쓴다)
+	///
+	/// # 인자
+	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	///
+	/// # 돌려줌
+	/// 안의 glow 컨텍스트.
+	//==============================================================================
+	#[inline]
+	fn read_opengl_mut(&mut self, _function_name: &str) -> &mut glow::Context {
+		match &mut self.device {
+			DeviceSlot::OpenGl(context) => {
+				context
+			}
+		}
 	}
 
 	//==============================================================================
@@ -133,8 +179,8 @@ impl GlContext {
 	/// 새 프레임 버퍼. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_framebuffer(&self) -> Result<GlFramebuffer, String> {
-		let framebuffer = unsafe { self.context.create_named_framebuffer() }?;
-		glstatecache::forget(&self.context, GlStatePart::Framebuffer(framebuffer));
+		let framebuffer = unsafe { self.read_opengl("create_named_framebuffer").create_named_framebuffer() }?;
+		glstatecache::forget(self, GlStatePart::Framebuffer(framebuffer));
 		Ok(framebuffer)
 	}
 
@@ -148,8 +194,8 @@ impl GlContext {
 	/// 새 텍스처. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_texture(&self, target: u32) -> Result<GlTexture, String> {
-		let texture = unsafe { self.context.create_named_texture(target) }?;
-		glstatecache::forget(&self.context, GlStatePart::Texture(texture));
+		let texture = unsafe { self.read_opengl("create_named_texture").create_named_texture(target) }?;
+		glstatecache::forget(self, GlStatePart::Texture(texture));
 		Ok(texture)
 	}
 
@@ -160,8 +206,8 @@ impl GlContext {
 	/// 새 버퍼. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_buffer(&self) -> Result<GlBuffer, String> {
-		let buffer = unsafe { self.context.create_named_buffer() }?;
-		glstatecache::forget(&self.context, GlStatePart::Buffer(buffer));
+		let buffer = unsafe { self.read_opengl("create_named_buffer").create_named_buffer() }?;
+		glstatecache::forget(self, GlStatePart::Buffer(buffer));
 		Ok(buffer)
 	}
 
@@ -172,8 +218,8 @@ impl GlContext {
 	/// 새 버텍스 어레이. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_vertex_array(&self) -> Result<GlVertexArray, String> {
-		let vertex_array = unsafe { self.context.create_named_vertex_array() }?;
-		glstatecache::forget(&self.context, GlStatePart::VertexArray(vertex_array));
+		let vertex_array = unsafe { self.read_opengl("create_named_vertex_array").create_named_vertex_array() }?;
+		glstatecache::forget(self, GlStatePart::VertexArray(vertex_array));
 		Ok(vertex_array)
 	}
 
@@ -186,9 +232,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn program_binary(&self, program: GlProgram, binary: &glow::ProgramBinary) {
 		unsafe {
-			self.context.program_binary(program, binary);
+			self.read_opengl("program_binary").program_binary(program, binary);
 		}
-		glstatecache::forget(&self.context, GlStatePart::Program(program));
+		glstatecache::forget(self, GlStatePart::Program(program));
 	}
 
 	//==============================================================================
@@ -199,7 +245,7 @@ impl GlContext {
 	/// - `value`: 값.
 	//==============================================================================
 	pub unsafe fn pixel_store_bool(&self, parameter: u32, value: bool) {
-		unsafe { glstatecache::pixel_store_i32(&self.context, parameter, value as i32) }
+		unsafe { glstatecache::pixel_store_i32(self, parameter, value as i32) }
 	}
 
 	//==============================================================================
@@ -212,9 +258,9 @@ impl GlContext {
 	#[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
 	pub unsafe fn bind_external_framebuffer(&self, target: u32, framebuffer: &web_sys::WebGlFramebuffer) {
 		unsafe {
-			self.context.bind_external_framebuffer(target, framebuffer);
+			self.read_opengl("bind_external_framebuffer").bind_external_framebuffer(target, framebuffer);
 		}
-		glstatecache::forget(&self.context, GlStatePart::FramebufferBinding);
+		glstatecache::forget(self, GlStatePart::FramebufferBinding);
 	}
 
 	//==============================================================================
@@ -224,7 +270,7 @@ impl GlContext {
 	/// 새 프레임 버퍼. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_framebuffer(&self) -> Result<GlFramebuffer, String> {
-		unsafe { glstatecache::create_framebuffer(&self.context) }
+		unsafe { glstatecache::create_framebuffer(self) }
 	}
 
 	//==============================================================================
@@ -235,7 +281,7 @@ impl GlContext {
 	/// - `framebuffer`: 묶을 프레임 버퍼. None 이면 기본 프레임 버퍼.
 	//==============================================================================
 	pub unsafe fn bind_framebuffer(&self, target: u32, framebuffer: Option<GlFramebuffer>) {
-		unsafe { glstatecache::bind_framebuffer(&self.context, target, framebuffer) }
+		unsafe { glstatecache::bind_framebuffer(self, target, framebuffer) }
 	}
 
 	//==============================================================================
@@ -245,7 +291,7 @@ impl GlContext {
 	/// - `framebuffer`: 지울 프레임 버퍼.
 	//==============================================================================
 	pub unsafe fn delete_framebuffer(&self, framebuffer: GlFramebuffer) {
-		unsafe { glstatecache::delete_framebuffer(&self.context, framebuffer) }
+		unsafe { glstatecache::delete_framebuffer(self, framebuffer) }
 	}
 
 	//==============================================================================
@@ -258,7 +304,7 @@ impl GlContext {
 	/// - `height`: 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { glstatecache::viewport(&self.context, x, y, width, height) }
+		unsafe { glstatecache::viewport(self, x, y, width, height) }
 	}
 
 	//==============================================================================
@@ -271,10 +317,10 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn viewport_f32_slice(&self, first: u32, count: i32, values: &[[f32; 4]]) {
 		unsafe {
-			self.context.viewport_f32_slice(first, count, values);
+			self.read_opengl("viewport_f32_slice").viewport_f32_slice(first, count, values);
 		}
 		if first == 0 && count > 0 {
-			glstatecache::forget(&self.context, GlStatePart::Viewport);
+			glstatecache::forget(self, GlStatePart::Viewport);
 		}
 	}
 
@@ -288,7 +334,7 @@ impl GlContext {
 	/// - `height`: 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn scissor(&self, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { glstatecache::scissor(&self.context, x, y, width, height) }
+		unsafe { glstatecache::scissor(self, x, y, width, height) }
 	}
 
 	//==============================================================================
@@ -301,10 +347,10 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn scissor_slice(&self, first: u32, count: i32, scissors: &[[i32; 4]]) {
 		unsafe {
-			self.context.scissor_slice(first, count, scissors);
+			self.read_opengl("scissor_slice").scissor_slice(first, count, scissors);
 		}
 		if first == 0 && count > 0 {
-			glstatecache::forget(&self.context, GlStatePart::ScissorBox);
+			glstatecache::forget(self, GlStatePart::ScissorBox);
 		}
 	}
 
@@ -315,7 +361,7 @@ impl GlContext {
 	/// - `parameter`: 켤 기능. (BLEND, DEPTH_TEST, SCISSOR_TEST 같은 것)
 	//==============================================================================
 	pub unsafe fn enable(&self, parameter: u32) {
-		unsafe { glstatecache::enable(&self.context, parameter) }
+		unsafe { glstatecache::enable(self, parameter) }
 	}
 
 	//==============================================================================
@@ -325,7 +371,7 @@ impl GlContext {
 	/// - `parameter`: 끌 기능. (BLEND, DEPTH_TEST, SCISSOR_TEST 같은 것)
 	//==============================================================================
 	pub unsafe fn disable(&self, parameter: u32) {
-		unsafe { glstatecache::disable(&self.context, parameter) }
+		unsafe { glstatecache::disable(self, parameter) }
 	}
 
 	//==============================================================================
@@ -337,9 +383,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn enable_draw_buffer(&self, parameter: u32, draw_buffer: u32) {
 		unsafe {
-			self.context.enable_draw_buffer(parameter, draw_buffer);
+			self.read_opengl("enable_draw_buffer").enable_draw_buffer(parameter, draw_buffer);
 		}
-		glstatecache::forget(&self.context, GlStatePart::Capability(parameter));
+		glstatecache::forget(self, GlStatePart::Capability(parameter));
 	}
 
 	//==============================================================================
@@ -351,9 +397,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn disable_draw_buffer(&self, parameter: u32, draw_buffer: u32) {
 		unsafe {
-			self.context.disable_draw_buffer(parameter, draw_buffer);
+			self.read_opengl("disable_draw_buffer").disable_draw_buffer(parameter, draw_buffer);
 		}
-		glstatecache::forget(&self.context, GlStatePart::Capability(parameter));
+		glstatecache::forget(self, GlStatePart::Capability(parameter));
 	}
 
 	//==============================================================================
@@ -366,7 +412,7 @@ impl GlContext {
 	/// 켜졌으면 true.
 	//==============================================================================
 	pub unsafe fn is_enabled(&self, parameter: u32) -> bool {
-		unsafe { glstatecache::is_enabled(&self.context, parameter) }
+		unsafe { glstatecache::is_enabled(self, parameter) }
 	}
 
 	//==============================================================================
@@ -379,7 +425,7 @@ impl GlContext {
 	/// - `alpha`: 알파. (0 ~ 1)
 	//==============================================================================
 	pub unsafe fn clear_color(&self, red: f32, green: f32, blue: f32, alpha: f32) {
-		unsafe { glstatecache::clear_color(&self.context, red, green, blue, alpha) }
+		unsafe { glstatecache::clear_color(self, red, green, blue, alpha) }
 	}
 
 	//==============================================================================
@@ -392,7 +438,7 @@ impl GlContext {
 	/// - `alpha`: 알파를 쓰는지.
 	//==============================================================================
 	pub unsafe fn color_mask(&self, red: bool, green: bool, blue: bool, alpha: bool) {
-		unsafe { glstatecache::color_mask(&self.context, red, green, blue, alpha) }
+		unsafe { glstatecache::color_mask(self, red, green, blue, alpha) }
 	}
 
 	//==============================================================================
@@ -407,9 +453,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn color_mask_draw_buffer(&self, buffer: u32, red: bool, green: bool, blue: bool, alpha: bool) {
 		unsafe {
-			self.context.color_mask_draw_buffer(buffer, red, green, blue, alpha);
+			self.read_opengl("color_mask_draw_buffer").color_mask_draw_buffer(buffer, red, green, blue, alpha);
 		}
-		glstatecache::forget(&self.context, GlStatePart::ColorWriteMask);
+		glstatecache::forget(self, GlStatePart::ColorWriteMask);
 	}
 
 	//==============================================================================
@@ -420,7 +466,7 @@ impl GlContext {
 	/// - `dst`: 대상 인자. (ONE_MINUS_SRC_ALPHA 같은 것)
 	//==============================================================================
 	pub unsafe fn blend_func(&self, src: u32, dst: u32) {
-		unsafe { glstatecache::blend_func(&self.context, src, dst) }
+		unsafe { glstatecache::blend_func(self, src, dst) }
 	}
 
 	//==============================================================================
@@ -433,7 +479,7 @@ impl GlContext {
 	/// - `dst_alpha`: 알파의 대상 인자.
 	//==============================================================================
 	pub unsafe fn blend_func_separate(&self, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
-		unsafe { glstatecache::blend_func_separate(&self.context, src_rgb, dst_rgb, src_alpha, dst_alpha) }
+		unsafe { glstatecache::blend_func_separate(self, src_rgb, dst_rgb, src_alpha, dst_alpha) }
 	}
 
 	//==============================================================================
@@ -446,9 +492,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn blend_func_draw_buffer(&self, draw_buffer: u32, src: u32, dst: u32) {
 		unsafe {
-			self.context.blend_func_draw_buffer(draw_buffer, src, dst);
+			self.read_opengl("blend_func_draw_buffer").blend_func_draw_buffer(draw_buffer, src, dst);
 		}
-		glstatecache::forget(&self.context, GlStatePart::BlendFactors);
+		glstatecache::forget(self, GlStatePart::BlendFactors);
 	}
 
 	//==============================================================================
@@ -463,9 +509,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn blend_func_separate_draw_buffer(&self, draw_buffer: u32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
 		unsafe {
-			self.context.blend_func_separate_draw_buffer(draw_buffer, src_rgb, dst_rgb, src_alpha, dst_alpha);
+			self.read_opengl("blend_func_separate_draw_buffer").blend_func_separate_draw_buffer(draw_buffer, src_rgb, dst_rgb, src_alpha, dst_alpha);
 		}
-		glstatecache::forget(&self.context, GlStatePart::BlendFactors);
+		glstatecache::forget(self, GlStatePart::BlendFactors);
 	}
 
 	//==============================================================================
@@ -475,7 +521,7 @@ impl GlContext {
 	/// - `mode`: 섞기 식. (FUNC_ADD, FUNC_SUBTRACT, FUNC_REVERSE_SUBTRACT, MIN, MAX)
 	//==============================================================================
 	pub unsafe fn blend_equation(&self, mode: u32) {
-		unsafe { glstatecache::blend_equation(&self.context, mode) }
+		unsafe { glstatecache::blend_equation(self, mode) }
 	}
 
 	//==============================================================================
@@ -486,7 +532,7 @@ impl GlContext {
 	/// - `mode_alpha`: 알파의 섞기 식.
 	//==============================================================================
 	pub unsafe fn blend_equation_separate(&self, mode_rgb: u32, mode_alpha: u32) {
-		unsafe { glstatecache::blend_equation_separate(&self.context, mode_rgb, mode_alpha) }
+		unsafe { glstatecache::blend_equation_separate(self, mode_rgb, mode_alpha) }
 	}
 
 	//==============================================================================
@@ -498,9 +544,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn blend_equation_draw_buffer(&self, draw_buffer: u32, mode: u32) {
 		unsafe {
-			self.context.blend_equation_draw_buffer(draw_buffer, mode);
+			self.read_opengl("blend_equation_draw_buffer").blend_equation_draw_buffer(draw_buffer, mode);
 		}
-		glstatecache::forget(&self.context, GlStatePart::BlendEquations);
+		glstatecache::forget(self, GlStatePart::BlendEquations);
 	}
 
 	//==============================================================================
@@ -513,9 +559,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn blend_equation_separate_draw_buffer(&self, buffer: u32, mode_rgb: u32, mode_alpha: u32) {
 		unsafe {
-			self.context.blend_equation_separate_draw_buffer(buffer, mode_rgb, mode_alpha);
+			self.read_opengl("blend_equation_separate_draw_buffer").blend_equation_separate_draw_buffer(buffer, mode_rgb, mode_alpha);
 		}
-		glstatecache::forget(&self.context, GlStatePart::BlendEquations);
+		glstatecache::forget(self, GlStatePart::BlendEquations);
 	}
 
 	//==============================================================================
@@ -525,7 +571,7 @@ impl GlContext {
 	/// - `value`: 깊이를 쓰는지.
 	//==============================================================================
 	pub unsafe fn depth_mask(&self, value: bool) {
-		unsafe { glstatecache::depth_mask(&self.context, value) }
+		unsafe { glstatecache::depth_mask(self, value) }
 	}
 
 	//==============================================================================
@@ -535,7 +581,7 @@ impl GlContext {
 	/// - `func`: 견주기. (NEVER ~ ALWAYS)
 	//==============================================================================
 	pub unsafe fn depth_func(&self, func: u32) {
-		unsafe { glstatecache::depth_func(&self.context, func) }
+		unsafe { glstatecache::depth_func(self, func) }
 	}
 
 	//==============================================================================
@@ -547,7 +593,7 @@ impl GlContext {
 	/// - `mask`: 읽기 마스크.
 	//==============================================================================
 	pub unsafe fn stencil_func(&self, func: u32, reference: i32, mask: u32) {
-		unsafe { glstatecache::stencil_func(&self.context, func, reference, mask) }
+		unsafe { glstatecache::stencil_func(self, func, reference, mask) }
 	}
 
 	//==============================================================================
@@ -560,7 +606,7 @@ impl GlContext {
 	/// - `mask`: 읽기 마스크.
 	//==============================================================================
 	pub unsafe fn stencil_func_separate(&self, face: u32, func: u32, reference: i32, mask: u32) {
-		unsafe { glstatecache::stencil_func_separate(&self.context, face, func, reference, mask) }
+		unsafe { glstatecache::stencil_func_separate(self, face, func, reference, mask) }
 	}
 
 	//==============================================================================
@@ -570,7 +616,7 @@ impl GlContext {
 	/// - `mask`: 쓰기 마스크.
 	//==============================================================================
 	pub unsafe fn stencil_mask(&self, mask: u32) {
-		unsafe { glstatecache::stencil_mask(&self.context, mask) }
+		unsafe { glstatecache::stencil_mask(self, mask) }
 	}
 
 	//==============================================================================
@@ -581,7 +627,7 @@ impl GlContext {
 	/// - `mask`: 쓰기 마스크.
 	//==============================================================================
 	pub unsafe fn stencil_mask_separate(&self, face: u32, mask: u32) {
-		unsafe { glstatecache::stencil_mask_separate(&self.context, face, mask) }
+		unsafe { glstatecache::stencil_mask_separate(self, face, mask) }
 	}
 
 	//==============================================================================
@@ -593,7 +639,7 @@ impl GlContext {
 	/// - `pass`: 통과했을 때의 연산.
 	//==============================================================================
 	pub unsafe fn stencil_op(&self, stencil_fail: u32, depth_fail: u32, pass: u32) {
-		unsafe { glstatecache::stencil_op(&self.context, stencil_fail, depth_fail, pass) }
+		unsafe { glstatecache::stencil_op(self, stencil_fail, depth_fail, pass) }
 	}
 
 	//==============================================================================
@@ -606,7 +652,7 @@ impl GlContext {
 	/// - `pass`: 통과했을 때의 연산.
 	//==============================================================================
 	pub unsafe fn stencil_op_separate(&self, face: u32, stencil_fail: u32, depth_fail: u32, pass: u32) {
-		unsafe { glstatecache::stencil_op_separate(&self.context, face, stencil_fail, depth_fail, pass) }
+		unsafe { glstatecache::stencil_op_separate(self, face, stencil_fail, depth_fail, pass) }
 	}
 
 	//==============================================================================
@@ -616,7 +662,7 @@ impl GlContext {
 	/// - `value`: CW 나 CCW.
 	//==============================================================================
 	pub unsafe fn front_face(&self, value: u32) {
-		unsafe { glstatecache::front_face(&self.context, value) }
+		unsafe { glstatecache::front_face(self, value) }
 	}
 
 	//==============================================================================
@@ -626,7 +672,7 @@ impl GlContext {
 	/// - `value`: FRONT, BACK, FRONT_AND_BACK.
 	//==============================================================================
 	pub unsafe fn cull_face(&self, value: u32) {
-		unsafe { glstatecache::cull_face(&self.context, value) }
+		unsafe { glstatecache::cull_face(self, value) }
 	}
 
 	//==============================================================================
@@ -636,7 +682,7 @@ impl GlContext {
 	/// 새 프로그램. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_program(&self) -> Result<GlProgram, String> {
-		unsafe { glstatecache::create_program(&self.context) }
+		unsafe { glstatecache::create_program(self) }
 	}
 
 	//==============================================================================
@@ -646,7 +692,7 @@ impl GlContext {
 	/// - `program`: 링크할 프로그램.
 	//==============================================================================
 	pub unsafe fn link_program(&self, program: GlProgram) {
-		unsafe { glstatecache::link_program(&self.context, program) }
+		unsafe { glstatecache::link_program(self, program) }
 	}
 
 	//==============================================================================
@@ -659,7 +705,7 @@ impl GlContext {
 	/// 링크에 성공했으면 true.
 	//==============================================================================
 	pub unsafe fn get_program_link_status(&self, program: GlProgram) -> bool {
-		unsafe { glstatecache::get_program_link_status(&self.context, program) }
+		unsafe { glstatecache::get_program_link_status(self, program) }
 	}
 
 	//==============================================================================
@@ -675,14 +721,14 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn get_program_parameter_i32(&self, program: GlProgram, parameter: u32) -> i32 {
 		if parameter == glow::LINK_STATUS {
-			return unsafe { glstatecache::get_program_link_status(&self.context, program) } as i32;
+			return unsafe { glstatecache::get_program_link_status(self, program) } as i32;
 		}
 		// glow 의 웹 get_program_completion_status 는 확장을 켜지 않은 컨텍스트에서 멈추므로(panic) 확장이 있을 때만 그 길로 묻는다.
 		#[cfg(target_arch = "wasm32")]
-		if parameter == glow::COMPLETION_STATUS && self.context.supported_extensions().contains("KHR_parallel_shader_compile") {
-			return unsafe { self.context.get_program_completion_status(program) } as i32;
+		if parameter == glow::COMPLETION_STATUS && self.read_opengl("supported_extensions").supported_extensions().contains("KHR_parallel_shader_compile") {
+			return unsafe { self.read_opengl("get_program_completion_status").get_program_completion_status(program) } as i32;
 		}
-		unsafe { self.context.get_program_parameter_i32(program, parameter) }
+		unsafe { self.read_opengl("get_program_parameter_i32").get_program_parameter_i32(program, parameter) }
 	}
 
 	//==============================================================================
@@ -692,7 +738,7 @@ impl GlContext {
 	/// - `program`: 쓸 프로그램. None 이면 풀기.
 	//==============================================================================
 	pub unsafe fn use_program(&self, program: Option<GlProgram>) {
-		unsafe { glstatecache::use_program(&self.context, program) }
+		unsafe { glstatecache::use_program(self, program) }
 	}
 
 	//==============================================================================
@@ -702,7 +748,7 @@ impl GlContext {
 	/// - `program`: 지울 프로그램.
 	//==============================================================================
 	pub unsafe fn delete_program(&self, program: GlProgram) {
-		unsafe { glstatecache::delete_program(&self.context, program) }
+		unsafe { glstatecache::delete_program(self, program) }
 	}
 
 	//==============================================================================
@@ -712,7 +758,7 @@ impl GlContext {
 	/// 새 버텍스 어레이. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_vertex_array(&self) -> Result<GlVertexArray, String> {
-		unsafe { glstatecache::create_vertex_array(&self.context) }
+		unsafe { glstatecache::create_vertex_array(self) }
 	}
 
 	//==============================================================================
@@ -722,7 +768,7 @@ impl GlContext {
 	/// - `vertex_array`: 묶을 버텍스 어레이. None 이면 풀기.
 	//==============================================================================
 	pub unsafe fn bind_vertex_array(&self, vertex_array: Option<GlVertexArray>) {
-		unsafe { glstatecache::bind_vertex_array(&self.context, vertex_array) }
+		unsafe { glstatecache::bind_vertex_array(self, vertex_array) }
 	}
 
 	//==============================================================================
@@ -732,7 +778,7 @@ impl GlContext {
 	/// - `vertex_array`: 지울 버텍스 어레이.
 	//==============================================================================
 	pub unsafe fn delete_vertex_array(&self, vertex_array: GlVertexArray) {
-		unsafe { glstatecache::delete_vertex_array(&self.context, vertex_array) }
+		unsafe { glstatecache::delete_vertex_array(self, vertex_array) }
 	}
 
 	//==============================================================================
@@ -743,7 +789,7 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub unsafe fn create_buffer(&self) -> Result<GlBuffer, String> {
-		unsafe { glstatecache::create_buffer(&self.context) }
+		unsafe { glstatecache::create_buffer(self) }
 	}
 
 	//==============================================================================
@@ -754,7 +800,7 @@ impl GlContext {
 	/// - `buffer`: 묶을 버퍼. None 이면 풀기.
 	//==============================================================================
 	pub unsafe fn bind_buffer(&self, target: u32, buffer: Option<GlBuffer>) {
-		unsafe { glstatecache::bind_buffer(&self.context, target, buffer) }
+		unsafe { glstatecache::bind_buffer(self, target, buffer) }
 	}
 
 	//==============================================================================
@@ -764,7 +810,7 @@ impl GlContext {
 	/// - `buffer`: 지울 버퍼.
 	//==============================================================================
 	pub unsafe fn delete_buffer(&self, buffer: GlBuffer) {
-		unsafe { glstatecache::delete_buffer(&self.context, buffer) }
+		unsafe { glstatecache::delete_buffer(self, buffer) }
 	}
 
 	//==============================================================================
@@ -775,7 +821,7 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub unsafe fn create_texture(&self) -> Result<GlTexture, String> {
-		unsafe { glstatecache::create_texture(&self.context) }
+		unsafe { glstatecache::create_texture(self) }
 	}
 
 	//==============================================================================
@@ -785,7 +831,7 @@ impl GlContext {
 	/// - `unit`: TEXTURE0 + 유닛 번호.
 	//==============================================================================
 	pub unsafe fn active_texture(&self, unit: u32) {
-		unsafe { glstatecache::active_texture(&self.context, unit) }
+		unsafe { glstatecache::active_texture(self, unit) }
 	}
 
 	//==============================================================================
@@ -796,7 +842,7 @@ impl GlContext {
 	/// - `texture`: 묶을 텍스처. None 이면 풀기.
 	//==============================================================================
 	pub unsafe fn bind_texture(&self, target: u32, texture: Option<GlTexture>) {
-		unsafe { glstatecache::bind_texture(&self.context, target, texture) }
+		unsafe { glstatecache::bind_texture(self, target, texture) }
 	}
 
 	//==============================================================================
@@ -808,9 +854,9 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn bind_texture_unit(&self, unit: u32, texture: Option<GlTexture>) {
 		unsafe {
-			self.context.bind_texture_unit(unit, texture);
+			self.read_opengl("bind_texture_unit").bind_texture_unit(unit, texture);
 		}
-		glstatecache::forget(&self.context, GlStatePart::TextureUnit(unit));
+		glstatecache::forget(self, GlStatePart::TextureUnit(unit));
 	}
 
 	//==============================================================================
@@ -820,7 +866,7 @@ impl GlContext {
 	/// - `texture`: 지울 텍스처.
 	//==============================================================================
 	pub unsafe fn delete_texture(&self, texture: GlTexture) {
-		unsafe { glstatecache::delete_texture(&self.context, texture) }
+		unsafe { glstatecache::delete_texture(self, texture) }
 	}
 
 	//==============================================================================
@@ -831,7 +877,7 @@ impl GlContext {
 	/// - `value`: 값.
 	//==============================================================================
 	pub unsafe fn pixel_store_i32(&self, parameter: u32, value: i32) {
-		unsafe { glstatecache::pixel_store_i32(&self.context, parameter, value) }
+		unsafe { glstatecache::pixel_store_i32(self, parameter, value) }
 	}
 
 	//==============================================================================
@@ -844,7 +890,7 @@ impl GlContext {
 	/// 그 값.
 	//==============================================================================
 	pub unsafe fn get_parameter_i32(&self, parameter: u32) -> i32 {
-		unsafe { glstatecache::get_parameter_i32(&self.context, parameter) }
+		unsafe { glstatecache::get_parameter_i32(self, parameter) }
 	}
 
 	//==============================================================================
@@ -857,7 +903,7 @@ impl GlContext {
 	/// 그 값.
 	//==============================================================================
 	pub unsafe fn get_parameter_bool(&self, parameter: u32) -> bool {
-		unsafe { glstatecache::get_parameter_bool(&self.context, parameter) }
+		unsafe { glstatecache::get_parameter_bool(self, parameter) }
 	}
 
 	//==============================================================================
@@ -870,7 +916,7 @@ impl GlContext {
 	/// 그 값들.
 	//==============================================================================
 	pub unsafe fn get_parameter_bool_array<const N: usize>(&self, parameter: u32) -> [bool; N] {
-		unsafe { glstatecache::get_parameter_bool_array::<N>(&self.context, parameter) }
+		unsafe { glstatecache::get_parameter_bool_array::<N>(self, parameter) }
 	}
 
 	//==============================================================================
@@ -881,7 +927,7 @@ impl GlContext {
 	/// - `out`: 값을 받을 자리.
 	//==============================================================================
 	pub unsafe fn get_parameter_i32_slice(&self, parameter: u32, out: &mut [i32]) {
-		unsafe { glstatecache::get_parameter_i32_slice(&self.context, parameter, out) }
+		unsafe { glstatecache::get_parameter_i32_slice(self, parameter, out) }
 	}
 
 	//==============================================================================
@@ -892,7 +938,7 @@ impl GlContext {
 	/// - `out`: 값을 받을 자리.
 	//==============================================================================
 	pub unsafe fn get_parameter_f32_slice(&self, parameter: u32, out: &mut [f32]) {
-		unsafe { glstatecache::get_parameter_f32_slice(&self.context, parameter, out) }
+		unsafe { glstatecache::get_parameter_f32_slice(self, parameter, out) }
 	}
 
 	//==============================================================================
@@ -907,8 +953,8 @@ impl GlContext {
 	pub unsafe fn get_parameter_framebuffer(&self, parameter: u32) -> Option<GlFramebuffer> {
 		match parameter {
 			glow::DRAW_FRAMEBUFFER_BINDING => crate::core::graphic::read_framebuffer_binding(self),
-			glow::READ_FRAMEBUFFER_BINDING => glstatecache::read_reading_framebuffer(&self.context, || unsafe { self.context.get_parameter_framebuffer(parameter) }),
-			_ => unsafe { self.context.get_parameter_framebuffer(parameter) },
+			glow::READ_FRAMEBUFFER_BINDING => glstatecache::read_reading_framebuffer(self, || unsafe { self.read_opengl("get_parameter_framebuffer").get_parameter_framebuffer(parameter) }),
+			_ => unsafe { self.read_opengl("get_parameter_framebuffer").get_parameter_framebuffer(parameter) },
 		}
 	}
 
@@ -925,7 +971,7 @@ impl GlContext {
 	/// - `pixels`: 받을 자리.
 	//==============================================================================
 	pub unsafe fn read_pixels(&self, x: i32, y: i32, width: i32, height: i32, format: u32, gltype: u32, pixels: glow::PixelPackData) {
-		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.read_pixels(x, y, width, height, format, gltype, pixels)) }
+		unsafe { glstatecache::with_screen_read(self, x, y, width, height, || self.read_opengl("read_pixels").read_pixels(x, y, width, height, format, gltype, pixels)) }
 	}
 
 	//==============================================================================
@@ -942,7 +988,7 @@ impl GlContext {
 	/// - `border`: 0.
 	//==============================================================================
 	pub unsafe fn copy_tex_image_2d(&self, target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) {
-		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)) }
+		unsafe { glstatecache::with_screen_read(self, x, y, width, height, || self.read_opengl("copy_tex_image_2d").copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)) }
 	}
 
 	//==============================================================================
@@ -959,7 +1005,7 @@ impl GlContext {
 	/// - `height`: 읽을 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn copy_tex_sub_image_2d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_2d(target, level, x_offset, y_offset, x, y, width, height)) }
+		unsafe { glstatecache::with_screen_read(self, x, y, width, height, || self.read_opengl("copy_tex_sub_image_2d").copy_tex_sub_image_2d(target, level, x_offset, y_offset, x, y, width, height)) }
 	}
 
 	//==============================================================================
@@ -977,7 +1023,7 @@ impl GlContext {
 	/// - `height`: 읽을 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn copy_tex_sub_image_3d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, z_offset: i32, x: i32, y: i32, width: i32, height: i32) {
-		unsafe { glstatecache::with_screen_read(&self.context, x, y, width, height, || self.context.copy_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, x, y, width, height)) }
+		unsafe { glstatecache::with_screen_read(self, x, y, width, height, || self.read_opengl("copy_tex_sub_image_3d").copy_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, x, y, width, height)) }
 	}
 
 	//==============================================================================
@@ -992,8 +1038,8 @@ impl GlContext {
 	/// GL 이 돌려주는 값.
 	//==============================================================================
 	pub unsafe fn get_framebuffer_attachment_parameter_i32(&self, target: u32, attachment: u32, parameter: u32) -> i32 {
-		let attachment = glstatecache::translate_screen_attachment(&self.context, target, attachment);
-		unsafe { self.context.get_framebuffer_attachment_parameter_i32(target, attachment, parameter) }
+		let attachment = glstatecache::translate_screen_attachment(self, target, attachment);
+		unsafe { self.read_opengl("get_framebuffer_attachment_parameter_i32").get_framebuffer_attachment_parameter_i32(target, attachment, parameter) }
 	}
 
 	//==============================================================================
@@ -1004,8 +1050,8 @@ impl GlContext {
 	/// - `attachments`: 버릴 붙임.
 	//==============================================================================
 	pub unsafe fn invalidate_framebuffer(&self, target: u32, attachments: &[u32]) {
-		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(&self.context, target, *attachment)).collect();
-		unsafe { self.context.invalidate_framebuffer(target, &attachment_list) }
+		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(self, target, *attachment)).collect();
+		unsafe { self.read_opengl("invalidate_framebuffer").invalidate_framebuffer(target, &attachment_list) }
 	}
 
 	//==============================================================================
@@ -1020,8 +1066,8 @@ impl GlContext {
 	/// - `height`: 버릴 영역의 높이. (픽셀)
 	//==============================================================================
 	pub unsafe fn invalidate_sub_framebuffer(&self, target: u32, attachments: &[u32], x: i32, y: i32, width: i32, height: i32) {
-		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(&self.context, target, *attachment)).collect();
-		unsafe { self.context.invalidate_sub_framebuffer(target, &attachment_list, x, y, width, height) }
+		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(self, target, *attachment)).collect();
+		unsafe { self.read_opengl("invalidate_sub_framebuffer").invalidate_sub_framebuffer(target, &attachment_list, x, y, width, height) }
 	}
 
 	//==============================================================================
@@ -1031,8 +1077,8 @@ impl GlContext {
 	/// - `src`: 읽을 버퍼.
 	//==============================================================================
 	pub unsafe fn read_buffer(&self, src: u32) {
-		let src = glstatecache::translate_screen_attachment(&self.context, glow::READ_FRAMEBUFFER, src);
-		unsafe { self.context.read_buffer(src) }
+		let src = glstatecache::translate_screen_attachment(self, glow::READ_FRAMEBUFFER, src);
+		unsafe { self.read_opengl("read_buffer").read_buffer(src) }
 	}
 
 	//==============================================================================
@@ -1042,8 +1088,8 @@ impl GlContext {
 	/// - `buffers`: 그릴 버퍼 목록.
 	//==============================================================================
 	pub unsafe fn draw_buffers(&self, buffers: &[u32]) {
-		let buffer_list: Vec<u32> = buffers.iter().map(|buffer| glstatecache::translate_screen_attachment(&self.context, glow::DRAW_FRAMEBUFFER, *buffer)).collect();
-		unsafe { self.context.draw_buffers(&buffer_list) }
+		let buffer_list: Vec<u32> = buffers.iter().map(|buffer| glstatecache::translate_screen_attachment(self, glow::DRAW_FRAMEBUFFER, *buffer)).collect();
+		unsafe { self.read_opengl("draw_buffers").draw_buffers(&buffer_list) }
 	}
 
 	//==============================================================================
@@ -1059,7 +1105,7 @@ impl GlContext {
 		if parameter == glow::CURRENT_PROGRAM {
 			return crate::core::graphic::read_program_binding(self);
 		}
-		unsafe { self.context.get_parameter_program(parameter) }
+		unsafe { self.read_opengl("get_parameter_program").get_parameter_program(parameter) }
 	}
 
 	//==============================================================================
@@ -1075,7 +1121,7 @@ impl GlContext {
 		if parameter == glow::VERTEX_ARRAY_BINDING {
 			return crate::core::graphic::read_vertex_array_binding(self);
 		}
-		unsafe { self.context.get_parameter_vertex_array(parameter) }
+		unsafe { self.read_opengl("get_parameter_vertex_array").get_parameter_vertex_array(parameter) }
 	}
 
 	//==============================================================================
@@ -1091,7 +1137,7 @@ impl GlContext {
 		if parameter == glow::TEXTURE_BINDING_2D {
 			return crate::core::graphic::read_texture_binding(self);
 		}
-		unsafe { self.context.get_parameter_texture(parameter) }
+		unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(parameter) }
 	}
 }
 
@@ -1103,9 +1149,9 @@ impl GlContext {
 	fn read_tracked_texture(&self, target: u32) -> Option<GlTexture> {
 		match target {
 			glow::TEXTURE_2D => unsafe { self.get_parameter_texture(glow::TEXTURE_BINDING_2D) },
-			glow::TEXTURE_3D => unsafe { self.context.get_parameter_texture(glow::TEXTURE_BINDING_3D) },
-			glow::TEXTURE_2D_ARRAY => unsafe { self.context.get_parameter_texture(glow::TEXTURE_BINDING_2D_ARRAY) },
-			_ => unsafe { self.context.get_parameter_texture(glow::TEXTURE_BINDING_CUBE_MAP) },
+			glow::TEXTURE_3D => unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(glow::TEXTURE_BINDING_3D) },
+			glow::TEXTURE_2D_ARRAY => unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(glow::TEXTURE_BINDING_2D_ARRAY) },
+			_ => unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(glow::TEXTURE_BINDING_CUBE_MAP) },
 		}
 	}
 
@@ -1117,7 +1163,7 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub unsafe fn create_renderbuffer(&self) -> Result<glow::Renderbuffer, String> {
-		let renderbuffer = unsafe { self.context.create_renderbuffer() }?;
+		let renderbuffer = unsafe { self.read_opengl("create_renderbuffer").create_renderbuffer() }?;
 		gpumemorytracker::register(GpuMemoryKey::Renderbuffer(renderbuffer), GpuMemoryKind::Renderbuffer);
 		Ok(renderbuffer)
 	}
@@ -1130,7 +1176,7 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn delete_renderbuffer(&self, renderbuffer: glow::Renderbuffer) {
 		gpumemorytracker::unregister(GpuMemoryKey::Renderbuffer(renderbuffer));
-		unsafe { self.context.delete_renderbuffer(renderbuffer) }
+		unsafe { self.read_opengl("delete_renderbuffer").delete_renderbuffer(renderbuffer) }
 	}
 
 	//==============================================================================
@@ -1148,7 +1194,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, format: u32, ty: u32, pixels: glow::PixelUnpackData) {
-		unsafe { self.context.tex_image_2d(target, level, internal_format, width, height, border, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_2d").tex_image_2d(target, level, internal_format, width, height, border, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1168,7 +1214,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn compressed_tex_image_2d(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, image_size: i32, pixels: &[u8]) {
-		unsafe { self.context.compressed_tex_image_2d(target, level, internal_format, width, height, border, image_size, pixels) }
+		unsafe { self.read_opengl("compressed_tex_image_2d").compressed_tex_image_2d(target, level, internal_format, width, height, border, image_size, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, 0);
 		}
@@ -1190,7 +1236,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, pixels: glow::PixelUnpackData) {
-		unsafe { self.context.tex_image_3d(target, level, internal_format, width, height, depth, border, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_3d").tex_image_3d(target, level, internal_format, width, height, depth, border, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1207,7 +1253,7 @@ impl GlContext {
 	/// - `height`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_storage_2d(&self, target: u32, levels: i32, internal_format: u32, width: i32, height: i32) {
-		unsafe { self.context.tex_storage_2d(target, levels, internal_format, width, height) }
+		unsafe { self.read_opengl("tex_storage_2d").tex_storage_2d(target, levels, internal_format, width, height) }
 		if gpumemorytracker::is_enabled() {
 			let texture = self.read_tracked_texture(target);
 			let mut level_width = width;
@@ -1232,7 +1278,7 @@ impl GlContext {
 	/// - `depth`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_storage_3d(&self, target: u32, levels: i32, internal_format: u32, width: i32, height: i32, depth: i32) {
-		unsafe { self.context.tex_storage_3d(target, levels, internal_format, width, height, depth) }
+		unsafe { self.read_opengl("tex_storage_3d").tex_storage_3d(target, levels, internal_format, width, height, depth) }
 		if gpumemorytracker::is_enabled() {
 			let texture = self.read_tracked_texture(target);
 			let mut level_width = width;
@@ -1256,7 +1302,7 @@ impl GlContext {
 	/// - `target`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn generate_mipmap(&self, target: u32) {
-		unsafe { self.context.generate_mipmap(target) }
+		unsafe { self.read_opengl("generate_mipmap").generate_mipmap(target) }
 		if gpumemorytracker::is_enabled() && matches!(target, glow::TEXTURE_2D | glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY | glow::TEXTURE_CUBE_MAP) {
 			gpumemorytracker::set_generated_mipmap(self.read_tracked_texture(target), target);
 		}
@@ -1272,9 +1318,9 @@ impl GlContext {
 	/// - `height`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn renderbuffer_storage(&self, target: u32, internal_format: u32, width: i32, height: i32) {
-		unsafe { self.context.renderbuffer_storage(target, internal_format, width, height) }
+		unsafe { self.read_opengl("renderbuffer_storage").renderbuffer_storage(target, internal_format, width, height) }
 		if gpumemorytracker::is_enabled() {
-			if let Some(renderbuffer) = unsafe { self.context.get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) } {
+			if let Some(renderbuffer) = unsafe { self.read_opengl("get_parameter_renderbuffer").get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) } {
 				let byte_count = (width.max(0) as u64) * (height.max(0) as u64) * gpumemorytracker::read_format_byte_count(internal_format, 0);
 				gpumemorytracker::set_bytes(GpuMemoryKey::Renderbuffer(renderbuffer), None, byte_count);
 			}
@@ -1292,9 +1338,9 @@ impl GlContext {
 	/// - `height`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn renderbuffer_storage_multisample(&self, target: u32, samples: i32, internal_format: u32, width: i32, height: i32) {
-		unsafe { self.context.renderbuffer_storage_multisample(target, samples, internal_format, width, height) }
+		unsafe { self.read_opengl("renderbuffer_storage_multisample").renderbuffer_storage_multisample(target, samples, internal_format, width, height) }
 		if gpumemorytracker::is_enabled() {
-			if let Some(renderbuffer) = unsafe { self.context.get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) } {
+			if let Some(renderbuffer) = unsafe { self.read_opengl("get_parameter_renderbuffer").get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) } {
 				let byte_count = (width.max(0) as u64) * (height.max(0) as u64) * gpumemorytracker::read_format_byte_count(internal_format, 0) * (samples.max(1) as u64);
 				gpumemorytracker::set_bytes(GpuMemoryKey::Renderbuffer(renderbuffer), None, byte_count);
 			}
@@ -1314,7 +1360,7 @@ impl GlContext {
 			glow::TRANSFORM_FEEDBACK_BUFFER => glow::TRANSFORM_FEEDBACK_BUFFER_BINDING,
 			_ => return None,
 		};
-		unsafe { self.context.get_parameter_buffer(binding) }
+		unsafe { self.read_opengl("get_parameter_buffer").get_parameter_buffer(binding) }
 	}
 
 	//==============================================================================
@@ -1326,7 +1372,7 @@ impl GlContext {
 	/// - `usage`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn buffer_data_size(&self, target: u32, size: i32, usage: u32) {
-		unsafe { self.context.buffer_data_size(target, size, usage) }
+		unsafe { self.read_opengl("buffer_data_size").buffer_data_size(target, size, usage) }
 		if gpumemorytracker::is_enabled() {
 			if let Some(buffer) = self.read_tracked_buffer(target) {
 				gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, size.max(0) as u64);
@@ -1343,7 +1389,7 @@ impl GlContext {
 	/// - `usage`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn buffer_data_u8_slice(&self, target: u32, data: &[u8], usage: u32) {
-		unsafe { self.context.buffer_data_u8_slice(target, data, usage) }
+		unsafe { self.read_opengl("buffer_data_u8_slice").buffer_data_u8_slice(target, data, usage) }
 		if gpumemorytracker::is_enabled() {
 			if let Some(buffer) = self.read_tracked_buffer(target) {
 				gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, data.len() as u64);
@@ -1369,7 +1415,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_image_bitmap(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, pixels: &web_sys::ImageBitmap) {
-		unsafe { self.context.tex_image_2d_with_image_bitmap(target, level, internal_format, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_2d_with_image_bitmap").tex_image_2d_with_image_bitmap(target, level, internal_format, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, pixels.width() as i32, pixels.height() as i32, 1, ty);
 		}
@@ -1389,7 +1435,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_image_bitmap_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, pixels: &web_sys::ImageBitmap) {
-		unsafe { self.context.tex_image_2d_with_image_bitmap_and_width_and_height(target, level, internal_format, width, height, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_2d_with_image_bitmap_and_width_and_height").tex_image_2d_with_image_bitmap_and_width_and_height(target, level, internal_format, width, height, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1407,7 +1453,7 @@ impl GlContext {
 	/// - `canvas`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_canvas(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, canvas: &web_sys::HtmlCanvasElement) {
-		unsafe { self.context.tex_image_2d_with_html_canvas(target, level, internal_format, format, ty, canvas) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_canvas").tex_image_2d_with_html_canvas(target, level, internal_format, format, ty, canvas) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, canvas.width() as i32, canvas.height() as i32, 1, ty);
 		}
@@ -1427,7 +1473,7 @@ impl GlContext {
 	/// - `canvas`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_canvas_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, canvas: &web_sys::HtmlCanvasElement) {
-		unsafe { self.context.tex_image_2d_with_html_canvas_and_width_and_height(target, level, internal_format, width, height, format, ty, canvas) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_canvas_and_width_and_height").tex_image_2d_with_html_canvas_and_width_and_height(target, level, internal_format, width, height, format, ty, canvas) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1445,7 +1491,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_image(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, image: &web_sys::HtmlImageElement) {
-		unsafe { self.context.tex_image_2d_with_html_image(target, level, internal_format, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_image").tex_image_2d_with_html_image(target, level, internal_format, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, image.natural_width() as i32, image.natural_height() as i32, 1, ty);
 		}
@@ -1465,7 +1511,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_image_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, image: &web_sys::HtmlImageElement) {
-		unsafe { self.context.tex_image_2d_with_html_image_and_width_and_height(target, level, internal_format, width, height, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_image_and_width_and_height").tex_image_2d_with_html_image_and_width_and_height(target, level, internal_format, width, height, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1483,7 +1529,7 @@ impl GlContext {
 	/// - `video`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_video(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, video: &web_sys::HtmlVideoElement) {
-		unsafe { self.context.tex_image_2d_with_html_video(target, level, internal_format, format, ty, video) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_video").tex_image_2d_with_html_video(target, level, internal_format, format, ty, video) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, video.video_width() as i32, video.video_height() as i32, 1, ty);
 		}
@@ -1503,7 +1549,7 @@ impl GlContext {
 	/// - `video`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_html_video_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, video: &web_sys::HtmlVideoElement) {
-		unsafe { self.context.tex_image_2d_with_html_video_and_width_and_height(target, level, internal_format, width, height, format, ty, video) }
+		unsafe { self.read_opengl("tex_image_2d_with_html_video_and_width_and_height").tex_image_2d_with_html_video_and_width_and_height(target, level, internal_format, width, height, format, ty, video) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1521,7 +1567,7 @@ impl GlContext {
 	/// - `video_frame`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_video_frame(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, video_frame: &web_sys::VideoFrame) {
-		unsafe { self.context.tex_image_2d_with_video_frame(target, level, internal_format, format, ty, video_frame) }
+		unsafe { self.read_opengl("tex_image_2d_with_video_frame").tex_image_2d_with_video_frame(target, level, internal_format, format, ty, video_frame) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, video_frame.display_width() as i32, video_frame.display_height() as i32, 1, ty);
 		}
@@ -1541,7 +1587,7 @@ impl GlContext {
 	/// - `video_frame`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_video_frame_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, video_frame: &web_sys::VideoFrame) {
-		unsafe { self.context.tex_image_2d_with_video_frame_and_width_and_height(target, level, internal_format, width, height, format, ty, video_frame) }
+		unsafe { self.read_opengl("tex_image_2d_with_video_frame_and_width_and_height").tex_image_2d_with_video_frame_and_width_and_height(target, level, internal_format, width, height, format, ty, video_frame) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1559,7 +1605,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_image_data(&self, target: u32, level: i32, internal_format: i32, format: u32, ty: u32, pixels: &web_sys::ImageData) {
-		unsafe { self.context.tex_image_2d_with_image_data(target, level, internal_format, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_2d_with_image_data").tex_image_2d_with_image_data(target, level, internal_format, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, pixels.width() as i32, pixels.height() as i32, 1, ty);
 		}
@@ -1579,7 +1625,7 @@ impl GlContext {
 	/// - `pixels`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_2d_with_image_data_and_width_and_height(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, format: u32, ty: u32, pixels: &web_sys::ImageData) {
-		unsafe { self.context.tex_image_2d_with_image_data_and_width_and_height(target, level, internal_format, width, height, format, ty, pixels) }
+		unsafe { self.read_opengl("tex_image_2d_with_image_data_and_width_and_height").tex_image_2d_with_image_data_and_width_and_height(target, level, internal_format, width, height, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
 		}
@@ -1601,7 +1647,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_image_bitmap(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, image: &web_sys::ImageBitmap) {
-		unsafe { self.context.tex_image_3d_with_image_bitmap(target, level, internal_format, width, height, depth, border, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_3d_with_image_bitmap").tex_image_3d_with_image_bitmap(target, level, internal_format, width, height, depth, border, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1623,7 +1669,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_html_canvas_element(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, image: &web_sys::HtmlCanvasElement) {
-		unsafe { self.context.tex_image_3d_with_html_canvas_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_3d_with_html_canvas_element").tex_image_3d_with_html_canvas_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1645,7 +1691,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_html_image_element(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, image: &web_sys::HtmlImageElement) {
-		unsafe { self.context.tex_image_3d_with_html_image_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_3d_with_html_image_element").tex_image_3d_with_html_image_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1667,7 +1713,7 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_html_video_element(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, image: &web_sys::HtmlVideoElement) {
-		unsafe { self.context.tex_image_3d_with_html_video_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_3d_with_html_video_element").tex_image_3d_with_html_video_element(target, level, internal_format, width, height, depth, border, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1689,7 +1735,7 @@ impl GlContext {
 	/// - `video_frame`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_video_frame(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, video_frame: &web_sys::VideoFrame) {
-		unsafe { self.context.tex_image_3d_with_video_frame(target, level, internal_format, width, height, depth, border, format, ty, video_frame) }
+		unsafe { self.read_opengl("tex_image_3d_with_video_frame").tex_image_3d_with_video_frame(target, level, internal_format, width, height, depth, border, format, ty, video_frame) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
@@ -1711,56 +1757,10 @@ impl GlContext {
 	/// - `image`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn tex_image_3d_with_image_data(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, ty: u32, image: &web_sys::ImageData) {
-		unsafe { self.context.tex_image_3d_with_image_data(target, level, internal_format, width, height, depth, border, format, ty, image) }
+		unsafe { self.read_opengl("tex_image_3d_with_image_data").tex_image_3d_with_image_data(target, level, internal_format, width, height, depth, border, format, ty, image) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, depth, ty);
 		}
-	}
-}
-
-//==============================================================================
-/// 상태 캐시 함수가 받는 컨텍스트. (glow::Context 와 GlContext 둘 다, crate 안에서만 보인다)
-//==============================================================================
-pub(crate) trait GlowContextSource {
-	//==============================================================================
-	/// 안의 glow 컨텍스트. (같은 자리를 가리킨다, 상태 캐시가 컨텍스트를 찾는 열쇠)
-	//==============================================================================
-	fn read_glow_context(&self) -> &glow::Context;
-}
-
-impl GlowContextSource for glow::Context {
-	//==============================================================================
-	/// 그 자신.
-	//==============================================================================
-	fn read_glow_context(&self) -> &glow::Context {
-		self
-	}
-}
-
-impl GlowContextSource for GlContext {
-	//==============================================================================
-	/// 감싼 glow 컨텍스트.
-	//==============================================================================
-	fn read_glow_context(&self) -> &glow::Context {
-		&self.context
-	}
-}
-
-impl<T: GlowContextSource + ?Sized> GlowContextSource for &T {
-	//==============================================================================
-	/// 가리키는 것의 glow 컨텍스트.
-	//==============================================================================
-	fn read_glow_context(&self) -> &glow::Context {
-		(**self).read_glow_context()
-	}
-}
-
-impl<T: GlowContextSource + ?Sized> GlowContextSource for Rc<T> {
-	//==============================================================================
-	/// 가리키는 것의 glow 컨텍스트.
-	//==============================================================================
-	fn read_glow_context(&self) -> &glow::Context {
-		(**self).read_glow_context()
 	}
 }
 
@@ -1804,7 +1804,7 @@ impl<T: GlowContextSource + ?Sized> GlowContextSource for Rc<T> {
 /// crate 안 길은 밖에서 보이지 않는다.
 /// ```compile_fail
 /// fn draw(graphic: &mut vanilla::Graphic) {
-/// 	let raw: &glow::Context = graphic.get_gl().get_glow_context_unchecked();
+/// 	let raw: &glow::Context = graphic.get_gl().read_opengl("enable");
 /// 	let _ = raw;
 /// }
 /// ```
@@ -1824,3 +1824,30 @@ impl<T: GlowContextSource + ?Sized> GlowContextSource for Rc<T> {
 /// ```
 #[cfg(doctest)]
 struct RawContextAccessTest;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+	use super::*;
+	use std::panic::{RefUnwindSafe, UnwindSafe};
+
+	//==============================================================================
+	/// 네이티브의 GlContext 가 glow::Context 처럼 스레드 사이로 넘기고 나눌 수 있는지와, 상태 캐시가 건 스레드에서만 보이는지.
+	//==============================================================================
+	#[test]
+	fn context_is_shared_between_threads_without_state_cache() {
+		fn require_shareable<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+		require_shareable::<glow::Context>();
+		require_shareable::<GlContext>();
+		let gl = crate::core::imagetexturecache::fake_gl::create_context();
+		assert!(gl.read_identity().is_none(), "걸기 전에는 기억이 없다");
+		glstatecache::attach(&gl);
+		let identity = gl.read_identity();
+		assert!(identity.is_some(), "건 스레드");
+		glstatecache::attach(&gl);
+		assert_eq!(gl.read_identity(), identity, "같은 컨텍스트에는 하나만 건다");
+		let shared_gl: &GlContext = &gl;
+		std::thread::scope(|scope| {
+			scope.spawn(move || assert!(shared_gl.read_identity().is_none(), "다른 스레드"));
+		});
+	}
+}

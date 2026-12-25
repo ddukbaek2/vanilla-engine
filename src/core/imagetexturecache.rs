@@ -18,13 +18,13 @@ use std::rc::{Rc, Weak};
 thread_local! {
 	/// 그림 텍스처를 되읽을 GL 컨텍스트. (Graphic 이 만들 때 건다, Graphic 이 사라지면 비어 있다)
 	/// - GL 자원을 든 쪽이 Drop 에서 지울 손잡이로도 쓴다. (find_gl_context_handle)
-	static PIXEL_READ_CONTEXT: RefCell<Weak<glow::Context>> = RefCell::new(Weak::new());
+	static PIXEL_READ_CONTEXT: RefCell<Weak<GlContext>> = RefCell::new(Weak::new());
 }
 
 //==============================================================================
 /// 그림 텍스처를 되읽을 GL 컨텍스트 걸기. (Graphic::new)
 //==============================================================================
-pub(crate) fn register_pixel_read_context(gl: &Rc<glow::Context>) {
+pub(crate) fn register_pixel_read_context(gl: &Rc<GlContext>) {
 	PIXEL_READ_CONTEXT.with(|context_cell| {
 		*context_cell.borrow_mut() = Rc::downgrade(gl);
 	});
@@ -38,11 +38,11 @@ pub(crate) fn register_pixel_read_context(gl: &Rc<glow::Context>) {
 /// # 돌려줌
 /// `gl` 이 Graphic 이 건 컨텍스트와 같으면 그 손잡이. 걸린 컨텍스트가 없거나 다른 컨텍스트면 None.
 //==============================================================================
-pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<glow::Context>> {
+pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<GlContext>> {
 	PIXEL_READ_CONTEXT.with(|context_cell| {
 		let context_handle = context_cell.borrow().clone();
 		let registered_gl = context_handle.upgrade()?;
-		if std::ptr::eq(Rc::as_ptr(&registered_gl), gl.get_glow_context_unchecked()) {
+		if std::ptr::eq(Rc::as_ptr(&registered_gl), gl) {
 			Some(context_handle)
 		}
 		else {
@@ -100,7 +100,7 @@ pub(crate) fn restore_image_pixels_from_texture(image: &Image) -> bool {
 			return false;
 		}
 	};
-	match read_texture_pixels(GlContext::from_context(&gl), texture, image.get_width(), image.get_height()) {
+	match read_texture_pixels(&gl, texture, image.get_width(), image.get_height()) {
 		Some(pixels) => {
 			image.restore_pixels(pixels);
 			true
@@ -340,7 +340,6 @@ impl ImageTextureCache {
 	/// - 지운 타깃, 컨텍스트를 잃기 전에 지은 타깃이면 None.
 	//==============================================================================
 	fn get_render_target_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool) -> Option<crate::core::graphic::GlTexture> {
-		use glow::HasContext;
 		let texture = image.get_render_target_texture()?;
 		let serial = image.get_render_target_serial();
 		let entry = self.render_target_entry_table.entry(image.get_instance_id()).or_insert_with(|| RenderTargetImageEntry {
@@ -352,7 +351,7 @@ impl ImageTextureCache {
 		if entry.serial != serial {
 			// 렌더 타깃의 텍스처는 LINEAR 로 짓는다. 쓸 수 있는 텍스처인지는 처음 한 번만 묻는다.
 			entry.serial = serial;
-			entry.is_usable = unsafe { gl.get_glow_context_unchecked().is_texture(texture) };
+			entry.is_usable = unsafe { gl.is_texture(texture) };
 			entry.is_smoothing = true;
 		}
 		if !entry.is_usable {
@@ -472,6 +471,7 @@ unsafe fn apply_filter(gl: &GlContext, is_smoothing: bool, is_mipmap: bool) {
 //==============================================================================
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod fake_gl {
+	use crate::core::glcontext::GlContext;
 	use std::cell::RefCell;
 	use std::collections::HashMap;
 	use std::ffi::{c_char, c_void, CStr};
@@ -508,14 +508,14 @@ pub(crate) mod fake_gl {
 	//==============================================================================
 	/// 가짜 GL 컨텍스트 생성. (센 것과 실패 설정을 비운다)
 	//==============================================================================
-	pub(crate) fn create_context() -> Rc<glow::Context> {
+	pub(crate) fn create_context() -> Rc<GlContext> {
 		FAKE_GL_STATE.with(|state_cell| {
 			*state_cell.borrow_mut() = FakeGlState::default();
 		});
 		let gl = unsafe {
 			glow::Context::from_loader_function_cstr(|symbol_name| find_function(symbol_name))
 		};
-		Rc::new(gl)
+		Rc::new(GlContext::new(gl))
 	}
 
 	//==============================================================================
@@ -985,18 +985,18 @@ mod tests {
 		let gl = fake_gl::create_context();
 		let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
 		let mut first_cache = ImageTextureCache::new();
-		assert!(first_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_some());
+		assert!(first_cache.get_texture(&gl, &image, true, false).is_some());
 		assert!(!image.has_pixels());
 		let mut second_cache = ImageTextureCache::new();
-		assert!(second_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_none());
+		assert!(second_cache.get_texture(&gl, &image, true, false).is_none());
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 1);
 		register_pixel_read_context(&gl);
-		assert!(second_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_some());
+		assert!(second_cache.get_texture(&gl, &image, true, false).is_some());
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 2);
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Framebuffer), 0);
 		drop(image);
-		first_cache.sweep(GlContext::from_context(&gl));
-		second_cache.sweep(GlContext::from_context(&gl));
+		first_cache.sweep(&gl);
+		second_cache.sweep(&gl);
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 0);
 	}
 
@@ -1006,13 +1006,13 @@ mod tests {
 	#[test]
 	fn gl_context_handle_matches_registered_context() {
 		let gl = fake_gl::create_context();
-		assert!(find_gl_context_handle(GlContext::from_context(&gl)).is_none());
+		assert!(find_gl_context_handle(&gl).is_none());
 		register_pixel_read_context(&gl);
-		let context_handle = find_gl_context_handle(GlContext::from_context(&gl)).expect("handle");
+		let context_handle = find_gl_context_handle(&gl).expect("handle");
 		let other_gl = fake_gl::create_context();
-		assert!(find_gl_context_handle(GlContext::from_context(&other_gl)).is_none());
+		assert!(find_gl_context_handle(&other_gl).is_none());
 		drop(gl);
 		assert!(context_handle.upgrade().is_none());
-		assert!(find_gl_context_handle(GlContext::from_context(&other_gl)).is_none());
+		assert!(find_gl_context_handle(&other_gl).is_none());
 	}
 }

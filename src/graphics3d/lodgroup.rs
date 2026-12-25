@@ -1140,10 +1140,10 @@ mod gltests {
 		unsafe {
 			let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-			GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			let depth = GlContext::from_context(raw).create_renderbuffer().unwrap();
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			let depth = gl.create_renderbuffer().unwrap();
 			raw.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
-			GlContext::from_context(raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
+			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
 			let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 			raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -1188,9 +1188,10 @@ mod gltests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
-		let framebuffer = create_framebuffer(gl, &glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
+		let raw = gl.read_opengl("raw");
+		let framebuffer = create_framebuffer(gl, raw);
 		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 		let create_mesh = |renderer: &mut ToonRenderer, geometry: &crate::ToonGeometry| {
 			let mut builder = MeshBuilder::new();
@@ -1211,7 +1212,7 @@ mod gltests {
 		let draw_level = |lod_group: &mut LodGroup, node_tree: &mut NodeTree, renderer: &mut ToonRenderer, camera: &Camera3D| {
 			let level = lod_group.update_in_tree(camera, node_tree);
 			let selected: Vec<&ToonMesh> = mesh_list.get(level).into_iter().collect();
-			let (drawn_object_count, draw_call_count, hash) = draw_meshes(gl, &glow_context, framebuffer, renderer, camera, &selected);
+			let (drawn_object_count, draw_call_count, hash) = draw_meshes(gl, raw, framebuffer, renderer, camera, &selected);
 			let visible_nodes = node_list.iter().map(|node_id| if node_tree[*node_id].is_visible() { '1' } else { '0' }).collect::<String>();
 			Drawn { level, visible_nodes, drawn_object_count, draw_call_count, hash }
 		};
@@ -1254,9 +1255,9 @@ mod gltests {
 		// 3. LodGroup 없이 같은 모형을 그린 화면.
 		move_camera(&mut camera, 1.5);
 		let lod_drawn = draw_level(&mut lod_group, &mut node_tree, &mut renderer, &camera);
-		let (_, _, direct_hash) = draw_meshes(gl, &glow_context, framebuffer, &mut renderer, &camera, &[&mesh_list[0]]);
+		let (_, _, direct_hash) = draw_meshes(gl, raw, framebuffer, &mut renderer, &camera, &[&mesh_list[0]]);
 		assert!(lod_drawn.level == 0 && lod_drawn.hash == direct_hash, "LodGroup 으로 고른 화면은 LodGroup 없이 그린 화면과 바이트까지 같음");
-		assert_eq!(unsafe { glow::HasContext::get_error(&*glow_context) }, 0, "GL 오류");
+		assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
 		let [high_mesh, middle_mesh, low_mesh] = mesh_list;
 		renderer.delete_mesh(gl, high_mesh);
 		renderer.delete_mesh(gl, middle_mesh);
@@ -1300,9 +1301,10 @@ mod gltests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
-		let framebuffer = create_framebuffer(gl, &glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
+		let raw = gl.read_opengl("raw");
+		let framebuffer = create_framebuffer(gl, raw);
 		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 		let create_mesh = |renderer: &mut ToonRenderer, geometry: &crate::ToonGeometry, color: &str| {
 			let mut builder = MeshBuilder::new();
@@ -1319,13 +1321,13 @@ mod gltests {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
-				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
-				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 			}
 			let mut queue = ToonDrawQueue::new();
 			queue.add_mesh(&wall_mesh, &model_matrix, options);
 			queue.draw(gl, renderer, &camera);
-			read_cover(gl, &glow_context, framebuffer)
+			read_cover(gl, raw, framebuffer)
 		};
 		let (full_cover, full_hash) = draw_cover(&mut renderer, ToonDrawOptions::default());
 		let (_, one_hash) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: 1.0, ..ToonDrawOptions::default() });
@@ -1381,14 +1383,14 @@ mod gltests {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
-				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
-				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 			}
 			queue.draw(gl, renderer, &shadow_camera);
 			let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-				glow_context.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+				raw.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
 			}
 			pixels
 		};

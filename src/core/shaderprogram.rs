@@ -619,7 +619,7 @@ mod tests {
 		}));
 		engine.add_graphic_error_listener(&graphic_error_listener);
 		let gl = fake_gl::create_context();
-		let gl_context = GlContext::from_context(&gl);
+		let gl_context: &GlContext = &gl;
 		assert!(report_shader_build_failure(gl_context, "stripe", "compile failed"));
 		assert_eq!(*received_list.borrow(), vec![GraphicError { kind: GraphicErrorKind::ShaderBuildFailed, name: String::from("stripe"), error: String::from("compile failed") }]);
 		GlContext::set_context_lost(true);
@@ -637,14 +637,14 @@ mod tests {
 	fn failure_deletes_created_shaders() {
 		let gl = fake_gl::create_context();
 		fake_gl::fail_after(FakeGlObject::Shader, 1);
-		assert!(ShaderProgram::new(GlContext::from_context(&gl), "", "").is_err());
+		assert!(ShaderProgram::new(&gl, "", "").is_err());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Shader), 0);
 		let gl = fake_gl::create_context();
 		fake_gl::fail_after(FakeGlObject::Program, 0);
-		assert!(ShaderProgram::new(GlContext::from_context(&gl), "", "").is_err());
+		assert!(ShaderProgram::new(&gl, "", "").is_err());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Shader), 0);
 		let gl = fake_gl::create_context();
-		let shader_program = ShaderProgram::new(GlContext::from_context(&gl), "", "").expect("shader program");
+		let shader_program = ShaderProgram::new(&gl, "", "").expect("shader program");
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Shader), 0);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Program), 1);
 		unsafe {

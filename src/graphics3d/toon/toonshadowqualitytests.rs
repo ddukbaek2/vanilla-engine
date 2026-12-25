@@ -45,7 +45,7 @@ struct Scene {
 //==============================================================================
 fn create_scene(gl: &GlContext, renderer: &mut ToonRenderer) -> Scene {
 	use glow::HasContext;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	let framebuffer = unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
@@ -127,8 +127,8 @@ fn followed_shadow_adds_no_gl_calls() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_async_program_build(false);
 	let scene = create_scene(gl, &mut renderer);
@@ -195,9 +195,9 @@ fn toon_shadow_follows_quality_settings() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
-	let maximum_texture_size = unsafe { glow::HasContext::get_parameter_i32(gl.get_glow_context_unchecked(), glow::MAX_TEXTURE_SIZE) };
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
+	let maximum_texture_size = unsafe { glow::HasContext::get_parameter_i32(gl.read_opengl("raw"), glow::MAX_TEXTURE_SIZE) };
 	let limit = |resolution: i32| resolution.min(maximum_texture_size);
 	// 엔진이 없으면 따르지 않고 처음 값. (그림자 판 2048, 아틀라스 2048 / 1024, 3x3 PCF, 받기 켬, 점광 8)
 	let mut free_renderer = ToonRenderer::new(gl).expect("툰 렌더러");
@@ -332,9 +332,9 @@ fn character_shadow_follows_quality_settings() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
-	let maximum_texture_size = unsafe { glow::HasContext::get_parameter_i32(gl.get_glow_context_unchecked(), glow::MAX_TEXTURE_SIZE) };
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
+	let maximum_texture_size = unsafe { glow::HasContext::get_parameter_i32(gl.read_opengl("raw"), glow::MAX_TEXTURE_SIZE) };
 	// 엔진이 없으면 켰을 때 1024.
 	let mut free_shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
 	assert_eq!(free_shadow_map.get_character_resolution(), 0, "캐릭터 칸은 처음 꺼짐");
@@ -374,7 +374,7 @@ fn character_shadow_follows_quality_settings() {
 	assert_eq!(shadow_map.get_character_resolution(), 0, "끄면 칸이 없음");
 	shadow_map.destroy(gl);
 	renderer.destroy(gl);
-	assert_eq!(unsafe { glow::HasContext::get_error(gl.get_glow_context_unchecked()) }, 0, "GL 오류");
+	assert_eq!(unsafe { glow::HasContext::get_error(gl.read_opengl("raw")) }, 0, "GL 오류");
 }
 
 //==============================================================================
@@ -385,8 +385,8 @@ fn prewarm_builds_character_shadow_variants() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut shadow_map = ShadowMap::new(gl, 256).expect("그림자 판");
 	shadow_map.set_character_shadow_enabled(gl, true);
 	shadow_map.set_character_resolution(gl, 256);
@@ -443,7 +443,7 @@ fn prewarm_builds_character_shadow_variants() {
 	renderer.destroy(gl);
 	late_shadow_map.destroy(gl);
 	shadow_map.destroy(gl);
-	assert_eq!(unsafe { glow::HasContext::get_error(gl.get_glow_context_unchecked()) }, 0, "GL 오류");
+	assert_eq!(unsafe { glow::HasContext::get_error(gl.read_opengl("raw")) }, 0, "GL 오류");
 }
 
 //==============================================================================
@@ -454,8 +454,8 @@ fn skinned_shadow_follows_quality_settings() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	const FLAT_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
 precision highp float;
 out vec4 outputColor;
@@ -502,5 +502,5 @@ void main() {
 	assert!(Rc::ptr_eq(&read_active(&skinned_renderer), &hard_program), "설정한 거르기는 단계를 따르지 않는다");
 	skinned_renderer.set_quality_following(QualityItem::ShadowFilter, true);
 	assert!(Rc::ptr_eq(&read_active(&skinned_renderer), &skinned_renderer.get_shader_program()), "다시 따르면 보통의 기본 프로그램");
-	assert_eq!(unsafe { glow::HasContext::get_error(gl.get_glow_context_unchecked()) }, 0, "GL 오류");
+	assert_eq!(unsafe { glow::HasContext::get_error(gl.read_opengl("raw")) }, 0, "GL 오류");
 }

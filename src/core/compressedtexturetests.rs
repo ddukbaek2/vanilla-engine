@@ -333,8 +333,8 @@ mod upload {
 	/// 창 없는 컨텍스트에 Graphic 을 짓고 64 x 64 판을 묶는다.
 	//==============================================================================
 	fn create_test_graphic() -> Graphic {
-		let gl = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-		let mut graphic = Graphic::new(Rc::try_unwrap(gl).ok().unwrap(), false, ColorSpace::Gamma).expect("Graphic");
+		let gl = crate::core::glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트");
+		let mut graphic = Graphic::new(gl, false, ColorSpace::Gamma).expect("Graphic");
 		unsafe {
 			let gl = graphic.get_gl();
 			let texture = gl.create_texture().unwrap();

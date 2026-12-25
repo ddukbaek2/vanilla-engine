@@ -37,7 +37,7 @@ struct Target<'a> {
 //==============================================================================
 fn create_target<'a>(gl: &'a GlContext) -> Target<'a> {
 	use glow::HasContext;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	let framebuffer = unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
@@ -86,8 +86,7 @@ impl Target<'_> {
 //==============================================================================
 /// glow 맥락을 못 만들 때의 오류를 돌려준다.
 //==============================================================================
-unsafe fn glow_context_error(glow_context: &glow::Context) -> u32 {
-	use glow::HasContext;
+unsafe fn glow_context_error(glow_context: &GlContext) -> u32 {
 	unsafe { glow_context.get_error() }
 }
 
@@ -298,11 +297,11 @@ fn run_scene(gl: &GlContext, target: &Target, is_buffer: bool, frame_count: usiz
 //==============================================================================
 /// 시험용 그리기 맥락을 만든다.
 //==============================================================================
-fn create_context() -> std::rc::Rc<glow::Context> {
+fn create_context() -> std::rc::Rc<GlContext> {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
 	glow_context
 }
 
@@ -312,7 +311,7 @@ fn create_context() -> std::rc::Rc<glow::Context> {
 #[test]
 fn instance_buffer_path_matches_array_path() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let array_frames = run_scene(gl, &target, false, 75, 40, 2);
 	let buffer_frames = run_scene(gl, &target, true, 75, 40, 2);
@@ -346,7 +345,7 @@ fn instance_buffer_path_matches_array_path() {
 #[test]
 fn instance_buffer_works_with_body_variants() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	// 프로그램 꼴끼리 화면을 견준다. (버리기 문을 둔 채, KEEP_ALPHA_TEST_BRANCH)
 	KEEP_ALPHA_TEST_BRANCH.with(|flag| flag.set(true));
 	let target = create_target(gl);
@@ -367,7 +366,7 @@ fn instance_buffer_works_with_body_variants() {
 #[test]
 fn instance_buffer_bounds_and_culling() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), &Matrix4::create_identity(), "#c08060", true);

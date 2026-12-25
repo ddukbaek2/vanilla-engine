@@ -16,7 +16,7 @@
 //!   셰이더를 든 재질의 메시 꼴("vanilla/litMesh", "vanilla/unlit")은 재질과 장면 키워드를 모두 켠 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠마다 짓고, 스킨 모형 렌더러는 채움 빛, 점광, 점광 그림자를 더한 변형도 짓는다. 스킨 모형과 사람 피부의 캐릭터 그림자 칸과 그림자 꿰뚫음을 같이 켠 변형도 거르기 셋으로 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
-//!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
+//!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트로 Graphic 을 하나 더 지어 그 GlContext 를 엔진 객체에 넘긴다)
 //!   유니폼 이름이 그 단계 셰이더 소스에 낱말로 나오면 그 단계의 것으로 본다. (원본과 같다)
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 돌린다. GL 컨텍스트를 짓지 못하면 실패한다.
 //! - 실행: cargo test --test uniformlimit
@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, Graphic, HumanSkinRenderer, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -334,9 +334,11 @@ fn main() {
 	let graphic = graphic.unwrap();
 	let count_gl = graphic.get_gl();
 	COUNT_GL.with(|gl| gl.set(count_gl as *const GlContext));
-	// 같은 GL 컨텍스트(현재)에 가로채는 함수를 끼운 glow 컨텍스트. (GlContext 는 glow::Context 를 repr(transparent) 로 감싼 것)
+	// 같은 GL 컨텍스트(현재)에 가로채는 함수를 끼운 glow 컨텍스트로 Graphic 을 하나 더 짓고 그 GlContext 를 쓴다. (Graphic 의 2D 프로그램은 세지 않는다)
 	let recording_context = unsafe { glow::Context::from_loader_function_cstr(load_recording_function) };
-	let gl: &GlContext = unsafe { &*(&recording_context as *const glow::Context as *const GlContext) };
+	let recording_graphic = Graphic::new(recording_context, false, ColorSpace::Gamma).expect("가로채는 Graphic");
+	COUNT_LIST.with(|count_list| count_list.borrow_mut().clear());
+	let gl: &GlContext = recording_graphic.get_gl();
 
 	// 툰 몸 기능 비트: 전부 켠 것(두 낱말 모두), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 켜면 세 정점 셰이더에 TOON_MORPH_GLSL)의 조합.
 	// 몸 기능 갈래 이름. (그리기 낱말 다음 빛 낱말, 엔진의 TOON_DRAW_FEATURE_LIST 와 TOON_LIGHT_FEATURE_LIST 차례, 원본과 같다)

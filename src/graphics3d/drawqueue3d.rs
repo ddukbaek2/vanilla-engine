@@ -2645,18 +2645,18 @@ mod tests {
 			eprintln!("drawqueue3d: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
-		let raw: &glow::Context = gl.get_glow_context_unchecked();
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
+		let raw: &glow::Context = gl.read_opengl("raw");
 		let read_parameter = |name: u32| unsafe { raw.get_parameter_i32(name) };
 		let (width, height) = (160i32, 120i32);
 		let framebuffer = unsafe {
 			let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-			GlContext::from_context(&raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			let depth = GlContext::from_context(&raw).create_renderbuffer().unwrap();
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			let depth = gl.create_renderbuffer().unwrap();
 			raw.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
-			GlContext::from_context(&raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
+			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
 			let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 			raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);

@@ -1886,14 +1886,14 @@ mod tests {
 	fn failed_description_deletes_created_textures() {
 		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
 		let gl = fake_gl::create_context();
-		let shader_program = Rc::new(ShaderProgram::new(GlContext::from_context(&gl), "", "").expect("shader program"));
+		let shader_program = Rc::new(ShaderProgram::new(&gl, "", "").expect("shader program"));
 		let mut description = LitMaterial::create_default_description();
 		description.metallic_roughness_image = Some(LitMaterial::create_image_description(vec![1, 2, 3], None, None));
-		assert!(LitMaterial::create_from_description(GlContext::from_context(&gl), shader_program.clone(), &description).is_err());
+		assert!(LitMaterial::create_from_description(&gl, shader_program.clone(), &description).is_err());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
-		let material = LitMaterial::create_from_description(GlContext::from_context(&gl), shader_program, &LitMaterial::create_default_description()).expect("material");
+		let material = LitMaterial::create_from_description(&gl, shader_program, &LitMaterial::create_default_description()).expect("material");
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 8);
-		material.destroy(GlContext::from_context(&gl));
+		material.destroy(&gl);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
 	}
 }

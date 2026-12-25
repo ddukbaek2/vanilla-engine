@@ -507,7 +507,7 @@ impl ScreenFramebuffer {
 				// 멀티샘플 판만 읽기 전에 푼다. (멀티샘플이 아닌 판은 그대로 읽는다)
 				let screen_read_resolver: Option<crate::core::glstatecache::ScreenReadResolver> = if self.color_renderbuffer.is_some() {
 					let resolve_target = self.resolve_target.clone();
-					Some(Rc::new(move |gl: &glow::Context, x: i32, y: i32, width: i32, height: i32| resolve_target.borrow_mut().resolve_region(GlContext::from_context(gl), x, y, width, height)))
+					Some(Rc::new(move |gl: &GlContext, x: i32, y: i32, width: i32, height: i32| resolve_target.borrow_mut().resolve_region(gl, x, y, width, height)))
 				}
 				else {
 					None
@@ -685,8 +685,7 @@ mod tests {
 
 	/// 창 없는 컨텍스트에 Graphic 을 짓고 Engine 길로 둔다. (못 지으면 None, 시험을 건너뛴다)
 	fn create_engine_path_graphic() -> Option<Graphic> {
-		let gl = crate::core::glstatecache::tests::create_surfaceless_context()?;
-		let gl = Rc::try_unwrap(gl).ok()?;
+		let gl = crate::core::glstatecache::tests::create_surfaceless_opengl()?;
 		let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).ok()?;
 		graphic.set_screen_msaa_path(ScreenMsaaPath::Engine);
 		Some(graphic)
@@ -720,7 +719,7 @@ mod tests {
 			let gl = graphic.get_gl();
 			assert_eq!(gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), None);
 			assert_eq!(gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), None);
-			assert_eq!(gl.get_glow_context_unchecked().get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), screen_framebuffer);
+			assert_eq!(gl.read_opengl("raw").get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), screen_framebuffer);
 		}
 		graphic.set_fill_color(Color::create_from_bytes(255, 0, 0, 255));
 		graphic.draw_rect(Rect::create(0.0, 0.0, 16.0, 16.0));
@@ -731,7 +730,7 @@ mod tests {
 		unsafe {
 			let gl = graphic.get_gl();
 			gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-			assert_eq!(gl.get_glow_context_unchecked().get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), screen_framebuffer);
+			assert_eq!(gl.read_opengl("raw").get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), screen_framebuffer);
 			assert_eq!(gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, glow::BACK, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE), 8);
 			assert_eq!(gl.get_error(), glow::NO_ERROR);
 		}

@@ -2072,7 +2072,7 @@ pub enum ImageSmoothingQuality {
 /// ```
 //==============================================================================
 pub struct Graphic {
-	gl: Rc<glow::Context>,
+	gl: Rc<GlContext>,
 	is_force_gizmos_visible: bool,
 	is_image_smoothing_enabled: bool,
 	image_smoothing_quality: ImageSmoothingQuality,
@@ -2332,7 +2332,7 @@ impl Graphic {
 	//==============================================================================
 	pub fn new(gl: glow::Context, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
 		// 그림 텍스처를 되읽는 쪽(Canvas2D 의 drawImage)도 같은 컨텍스트를 쓴다.
-		let gl = Rc::new(gl);
+		let gl = Rc::new(GlContext::new(gl));
 		crate::core::imagetexturecache::register_pixel_read_context(&gl);
 		// 상태 캐시. (원본 WebGLStateCache.attach, 엔진의 상태 함수가 이것을 거쳐 부르고, 그리는 중 상태 읽기는 기억한 값으로 답한다)
 		crate::core::glstatecache::attach(&gl);
@@ -2342,7 +2342,7 @@ impl Graphic {
 		let vertex_data = vec![0.0f32; VERTEX_CAPACITY * FLOATS_PER_VERTEX];
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&gl, &vertex_data)?;
 		// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 멀티샘플이 아니면 0)
-		let canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&*gl, glow::SAMPLES) }.max(0);
+		let canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&gl, glow::SAMPLES) }.max(0);
 
 		Ok(Graphic {
 			gl,
@@ -2504,20 +2504,20 @@ impl Graphic {
 	/// # 돌려줌
 	/// (기본 셰이더, 버텍스 어레이, 버텍스 버퍼, 흰 텍스처). 짓지 못하면 그 오류 글.
 	//==============================================================================
-	fn create_core_resources(gl: &Rc<glow::Context>, vertex_data: &[f32]) -> Result<(ShaderProgram, GlVertexArray, GlBuffer, GlTexture), String> {
+	fn create_core_resources(gl: &GlContext, vertex_data: &[f32]) -> Result<(ShaderProgram, GlVertexArray, GlBuffer, GlTexture), String> {
 		// 셰이더 프로그램.
-		let shader_program = ShaderProgram::new(GlContext::from_context(&gl), VERTEXSHADER_SOURCE, FRAGMENTSHADER_SOURCE)?;
+		let shader_program = ShaderProgram::new(gl, VERTEXSHADER_SOURCE, FRAGMENTSHADER_SOURCE)?;
 
 		// 버텍스 어레이 / 버텍스 버퍼. (스트리밍, 인터리브 x/y/u/v)
 		let (vertex_array, vertex_buffer, white_texture) = unsafe {
-			let vertex_array = crate::core::glstatecache::create_vertex_array(&gl)?;
-			let vertex_buffer = crate::core::glstatecache::create_buffer(&gl)?;
-			crate::core::glstatecache::bind_vertex_array(&gl, Some(vertex_array));
-			crate::core::glstatecache::bind_buffer(&gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-			GlContext::from_context(&gl).buffer_data_size(glow::ARRAY_BUFFER, (vertex_data.len() * 4) as i32, glow::DYNAMIC_DRAW);
+			let vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
+			let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
+			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
+			gl.buffer_data_size(glow::ARRAY_BUFFER, (vertex_data.len() * 4) as i32, glow::DYNAMIC_DRAW);
 			let stride_bytes = (FLOATS_PER_VERTEX * 4) as i32;
-			let vertex_position_location = shader_program.get_attribute_location(GlContext::from_context(&gl), "vertexPosition");
-			let vertex_texture_coordinate_location = shader_program.get_attribute_location(GlContext::from_context(&gl), "vertexTextureCoordinate");
+			let vertex_position_location = shader_program.get_attribute_location(gl, "vertexPosition");
+			let vertex_texture_coordinate_location = shader_program.get_attribute_location(gl, "vertexTextureCoordinate");
 			if let Some(vertex_position_location) = vertex_position_location {
 				gl.enable_vertex_attrib_array(vertex_position_location);
 				gl.vertex_attrib_pointer_f32(vertex_position_location, 2, glow::FLOAT, false, stride_bytes, 0);
@@ -2526,33 +2526,33 @@ impl Graphic {
 				gl.enable_vertex_attrib_array(vertex_texture_coordinate_location);
 				gl.vertex_attrib_pointer_f32(vertex_texture_coordinate_location, 2, glow::FLOAT, false, stride_bytes, 8);
 			}
-			crate::core::glstatecache::bind_vertex_array(&gl, None);
+			crate::core::glstatecache::bind_vertex_array(gl, None);
 
 			// 단색 도형용 1x1 흰색 텍스처.
-			let white_texture = crate::core::glstatecache::create_texture(&gl)?;
-			crate::core::glstatecache::bind_texture(&gl, glow::TEXTURE_2D, Some(white_texture));
+			let white_texture = crate::core::glstatecache::create_texture(gl)?;
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(white_texture));
 			let white_pixel: [u8; 4] = [255, 255, 255, 255];
-			GlContext::from_context(&gl).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&white_pixel)));
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&white_pixel)));
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
 			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
 
 			// 고정 렌더 상태.
-			crate::core::glstatecache::enable(&gl, glow::BLEND);
-			crate::core::glstatecache::blend_func(&gl, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-			crate::core::glstatecache::disable(&gl, glow::DEPTH_TEST);
-			crate::core::glstatecache::disable(&gl, glow::CULL_FACE);
+			crate::core::glstatecache::enable(gl, glow::BLEND);
+			crate::core::glstatecache::blend_func(gl, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
+			crate::core::glstatecache::disable(gl, glow::CULL_FACE);
 
 			(vertex_array, vertex_buffer, white_texture)
 		};
 
 		// 텍스처 유닛 고정.
-		shader_program.use_program(GlContext::from_context(&gl));
-		let main_texture_location = shader_program.get_uniform_location(GlContext::from_context(&gl), "mainTexture");
-		let texture_lod_bias_location = shader_program.get_uniform_location(GlContext::from_context(&gl), "textureLodBias");
+		shader_program.use_program(gl);
+		let main_texture_location = shader_program.get_uniform_location(gl, "mainTexture");
+		let texture_lod_bias_location = shader_program.get_uniform_location(gl, "textureLodBias");
 		unsafe {
 			gl.uniform_1_i32(main_texture_location.as_ref(), 0);
 			gl.uniform_1_f64(texture_lod_bias_location.as_ref(), 0.0);
-			crate::core::glstatecache::active_texture(&gl, glow::TEXTURE0);
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
 
 		Ok((shader_program, vertex_array, vertex_buffer, white_texture))
@@ -2598,7 +2598,7 @@ impl Graphic {
 
 		// 프로그램/버퍼 바인딩 및 프로젝션 업로드. (바깥 GL 이 바꾼 묶음은 상태 캐시가 알므로 따로 잊지 않는다)
 		self.use_shader_program(&self.shader_program);
-		let projection_matrix_location = self.shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
+		let projection_matrix_location = self.shader_program.get_uniform_location(&self.gl, "projectionMatrix");
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
 			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
@@ -2609,7 +2609,7 @@ impl Graphic {
 		self.state_stack_depth = 0;
 		self.is_uploaded_uniform_known = false;
 		self.framebuffer_format_table.clear();
-		self.backdrop_blur_renderer.begin_frame(GlContext::from_context(&self.gl));
+		self.backdrop_blur_renderer.begin_frame(&self.gl);
 		self.transform_matrix.set_identity();
 		self.global_alpha = 1.0;
 		self.image_tint_color = None;
@@ -2621,7 +2621,7 @@ impl Graphic {
 		// 기본 프레임버퍼가 멀티샘플인지 처음 한 번 읽어 둔다. (프레임 첫머리는 기본 프레임버퍼를 칠한다, 엔진 화면 판을 묶은 동안은 읽지 않고 판의 표본 수를 따른다)
 		let is_screen_framebuffer_bound = self.screen_framebuffer.as_ref().map(|screen_framebuffer| screen_framebuffer.has_framebuffer()).unwrap_or(false);
 		if self.framebuffer_sample_state < 0 && !is_screen_framebuffer_bound {
-			if let Some(is_multisampled) = read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)) {
+			if let Some(is_multisampled) = read_default_framebuffer_multisampled(&self.gl) {
 				self.framebuffer_sample_state = if is_multisampled {
 					1
 				}
@@ -2656,7 +2656,7 @@ impl Graphic {
 				self.gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 			}
 		}
-		crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl)));
+		crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(&self.gl));
 	}
 
 	//==============================================================================
@@ -2664,10 +2664,10 @@ impl Graphic {
 	//==============================================================================
 	pub fn end_frame(&mut self) {
 		self.flush_batch();
-		crate::core::shaderprogram::delete_settled_programs(GlContext::from_context(&self.gl));
+		crate::core::shaderprogram::delete_settled_programs(&self.gl);
 		if self.frame_number.is_multiple_of(IMAGE_TEXTURE_SWEEP_INTERVAL) {
-			self.image_texture_cache.sweep(GlContext::from_context(&self.gl));
-			if self.dynamic_atlas.as_mut().is_some_and(|dynamic_atlas| dynamic_atlas.sweep(GlContext::from_context(&self.gl))) {
+			self.image_texture_cache.sweep(&self.gl);
+			if self.dynamic_atlas.as_mut().is_some_and(|dynamic_atlas| dynamic_atlas.sweep(&self.gl)) {
 				self.geometry_cache_generation += 1;
 			}
 		}
@@ -2679,7 +2679,7 @@ impl Graphic {
 	/// - Graphic 은 쓰게 한 프로그램을 따로 기억하지 않는다. 게임이 같은 컨텍스트로 다른 프로그램을 쓰게 해도 다음 그리기가 제 프로그램을 다시 건다.
 	//==============================================================================
 	fn use_shader_program(&self, shader_program: &ShaderProgram) {
-		shader_program.use_program(GlContext::from_context(&self.gl));
+		shader_program.use_program(&self.gl);
 	}
 
 	//==============================================================================
@@ -2705,7 +2705,7 @@ impl Graphic {
 	///   게임이 run_external_pass 밖에서 같은 컨텍스트로 이것들을 바꿔 두고 돌아와도 다음 2D 그리기가 맞게 된다.
 	//==============================================================================
 	fn apply_draw_state(&self) {
-		let gl: &GlContext = GlContext::from_context(&self.gl);
+		let gl: &GlContext = &self.gl;
 		unsafe {
 			if !crate::core::glstatecache::is_capability_set(gl, glow::BLEND, true) {
 				crate::core::glstatecache::enable(gl, glow::BLEND);
@@ -2772,7 +2772,7 @@ impl Graphic {
 		if self.batch_suspend_depth > 0 {
 			return;
 		}
-		let is_alpha_written = read_framebuffer_binding(GlContext::from_context(&self.gl)).is_some();
+		let is_alpha_written = read_framebuffer_binding(&self.gl).is_some();
 		if crate::core::glstatecache::is_color_mask(&self.gl, true, true, true, is_alpha_written) {
 			return;
 		}
@@ -2801,7 +2801,7 @@ impl Graphic {
 	/// - 스텐실 자르기 안에서는 3D 가 스텐실을 쓰지 않으니 비울 것이 없다. (Renderer3D::is_stencil_drawable)
 	//==============================================================================
 	fn clear_written_stencil(&mut self) {
-		if self.stencil_clip_depth != 0 || !crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl))) {
+		if self.stencil_clip_depth != 0 || !crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(&self.gl)) {
 			return;
 		}
 		unsafe {
@@ -2871,7 +2871,7 @@ impl Graphic {
 		let shader_clip_count = self.write_shader_clips_to_stencil(true);
 		self.release_color_mask();
 		let guard = ExternalPassGuard { graphic: self, shader_clip_count };
-		pass(GlContext::from_context(&guard.graphic.gl))
+		pass(&guard.graphic.gl)
 	}
 
 	//==============================================================================
@@ -3057,7 +3057,7 @@ impl Graphic {
 		};
 		self.flush_batch();
 		self.geometry_cache_generation += 1;
-		dynamic_atlas.destroy(GlContext::from_context(&self.gl));
+		dynamic_atlas.destroy(&self.gl);
 	}
 
 	//==============================================================================
@@ -3073,7 +3073,7 @@ impl Graphic {
 	fn read_dynamic_atlas_entry(&mut self, image: &Rc<Image>) -> Option<Rc<DynamicAtlasEntry>> {
 		let frame_number = self.draw_frame_number;
 		if self.dynamic_atlas.is_none() {
-			self.dynamic_atlas = Some(DynamicAtlas::new(GlContext::from_context(&self.gl), self.dynamic_atlas_page_size));
+			self.dynamic_atlas = Some(DynamicAtlas::new(&self.gl, self.dynamic_atlas_page_size));
 		}
 		let dynamic_atlas = self.dynamic_atlas.as_ref()?;
 		if let Some(atlas_entry) = dynamic_atlas.find_entry(image, frame_number) {
@@ -3083,13 +3083,13 @@ impl Graphic {
 			return None;
 		}
 		let mut dynamic_atlas = self.dynamic_atlas.take()?;
-		let (slot, is_released) = dynamic_atlas.allocate_slot(GlContext::from_context(&self.gl), image, frame_number);
+		let (slot, is_released) = dynamic_atlas.allocate_slot(&self.gl, image, frame_number);
 		if is_released {
 			// 놓은 자리를 읽는 정점이 쌓여 있을 수 있어 먼저 그리고, 옛 자리를 적은 기하 캐시를 잊는다.
 			self.flush_batch();
 			self.geometry_cache_generation += 1;
 		}
-		let atlas_entry = slot.map(|slot| dynamic_atlas.upload(GlContext::from_context(&self.gl), slot, image, frame_number));
+		let atlas_entry = slot.map(|slot| dynamic_atlas.upload(&self.gl, slot, image, frame_number));
 		self.dynamic_atlas = Some(dynamic_atlas);
 		atlas_entry
 	}
@@ -3127,7 +3127,7 @@ impl Graphic {
 	/// 사용 중인 셰이더 프로그램에 밉맵 단계 보정 적용. (유니폼이 없는 프로그램은 넘어간다)
 	//==============================================================================
 	fn apply_image_mipmap_bias(&self, shader_program: &ShaderProgram) {
-		let texture_lod_bias_location = match shader_program.get_uniform_location(GlContext::from_context(&self.gl), "textureLodBias") {
+		let texture_lod_bias_location = match shader_program.get_uniform_location(&self.gl, "textureLodBias") {
 			Some(texture_lod_bias_location) => {
 				texture_lod_bias_location
 			}
@@ -3376,7 +3376,7 @@ impl Graphic {
 		if self.blend_mode != BlendMode::Multiply {
 			return self.shader_blend_mode_index;
 		}
-		if read_framebuffer_binding(GlContext::from_context(&self.gl)).is_none() {
+		if read_framebuffer_binding(&self.gl).is_none() {
 			return 0;
 		}
 		MULTIPLY_SHADER_BLEND_MODE_INDEX
@@ -3553,7 +3553,7 @@ impl Graphic {
 		let float_count = vertex_count * FLOATS_PER_VERTEX;
 		let vertex_bytes = float_slice_to_bytes(&self.vertex_data[..float_count]);
 		unsafe {
-			GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 		}
 
 		// 유니폼 업로드. (묶음을 내보낸 뒤에는 묶음 프로그램이 걸려 있을 수 있어 지금 쓰는 프로그램을 건다)
@@ -3614,10 +3614,10 @@ impl Graphic {
 		};
 		let program = shader_program.get_program();
 		if self.uniform_location_program != Some(program) {
-			let model_matrix_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "modelMatrix");
-			let main_color_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainColor");
-			let tint_color_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "tintColor");
-			let global_alpha_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "globalAlpha");
+			let model_matrix_location = shader_program.get_uniform_location(&self.gl, "modelMatrix");
+			let main_color_location = shader_program.get_uniform_location(&self.gl, "mainColor");
+			let tint_color_location = shader_program.get_uniform_location(&self.gl, "tintColor");
+			let global_alpha_location = shader_program.get_uniform_location(&self.gl, "globalAlpha");
 			self.uniform_location_program = Some(program);
 			self.model_matrix_location = model_matrix_location;
 			self.main_color_location = main_color_location;
@@ -3676,14 +3676,14 @@ impl Graphic {
 				return;
 			}
 		};
-		let framebuffer = read_framebuffer_binding(GlContext::from_context(&self.gl));
+		let framebuffer = read_framebuffer_binding(&self.gl);
 		if let Err(error) = self.copy_backdrop(framebuffer, backdrop_rect) {
 			eprintln!("Graphic: backdrop copy failed: {}", error);
 			return;
 		}
 		let vertex_bytes = float_slice_to_bytes(&self.vertex_data[..float_count]);
 		unsafe {
-			GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 		}
 		if self.shader_program_override.is_none() {
 			self.draw_with_blend_shader_program(vertex_count, texture, color, shader_blend_mode_index);
@@ -3732,7 +3732,7 @@ impl Graphic {
 		let layer_vertex_count = self.write_quad(0, left_x, top_y, right_x, bottom_y, left_x / viewport_width, (viewport_height - top_y) / viewport_height, right_x / viewport_width, (viewport_height - bottom_y) / viewport_height) / FLOATS_PER_VERTEX;
 		let layer_vertex_bytes = float_slice_to_bytes(&self.vertex_data[..layer_vertex_count * FLOATS_PER_VERTEX]);
 		unsafe {
-			GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, layer_vertex_bytes, glow::DYNAMIC_DRAW);
+			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, layer_vertex_bytes, glow::DYNAMIC_DRAW);
 		}
 		let transform_matrix = self.transform_matrix;
 		let global_alpha = self.global_alpha;
@@ -3764,8 +3764,8 @@ impl Graphic {
 			}
 		};
 		self.use_shader_program(blend_shader_program);
-		let projection_matrix_location = blend_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
-		let blend_mode_index_location = blend_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "blendModeIndex");
+		let projection_matrix_location = blend_shader_program.get_uniform_location(&self.gl, "projectionMatrix");
+		let blend_mode_index_location = blend_shader_program.get_uniform_location(&self.gl, "blendModeIndex");
 		unsafe {
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 			self.gl.uniform_1_i32(blend_mode_index_location.as_ref(), shader_blend_mode_index);
@@ -3818,7 +3818,7 @@ impl Graphic {
 			}
 		};
 		// 엔진 화면 판이 묶였으면 GlContext 가 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임으로 읽는다.
-		let gl = GlContext::from_context(&self.gl);
+		let gl: &GlContext = &self.gl;
 		unsafe {
 			let component_type = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
 			if component_type == glow::FLOAT {
@@ -3947,7 +3947,7 @@ impl Graphic {
 		unsafe {
 			let texture = crate::core::glstatecache::create_texture(&self.gl)?;
 			self.bind_main_texture(texture);
-			GlContext::from_context(&self.gl).tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, pixel_format, pixel_type, glow::PixelUnpackData::Slice(None));
+			self.gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, pixel_format, pixel_type, glow::PixelUnpackData::Slice(None));
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
@@ -3984,11 +3984,11 @@ impl Graphic {
 		}
 		let mut attribute_location_list: Vec<(&str, u32)> = Vec::new();
 		for attribute_name in ["vertexPosition", "vertexTextureCoordinate"] {
-			if let Some(attribute_location) = self.shader_program.get_attribute_location(GlContext::from_context(&self.gl), attribute_name) {
+			if let Some(attribute_location) = self.shader_program.get_attribute_location(&self.gl, attribute_name) {
 				attribute_location_list.push((attribute_name, attribute_location));
 			}
 		}
-		let blend_shader_program = ShaderProgram::create_with_attribute_locations(GlContext::from_context(&self.gl), VERTEXSHADER_SOURCE, BLEND_FRAGMENTSHADER_SOURCE, &attribute_location_list)?;
+		let blend_shader_program = ShaderProgram::create_with_attribute_locations(&self.gl, VERTEXSHADER_SOURCE, BLEND_FRAGMENTSHADER_SOURCE, &attribute_location_list)?;
 		self.use_shader_program(&blend_shader_program);
 		self.apply_blend_texture_units(&blend_shader_program);
 		self.blend_shader_program = Some(blend_shader_program);
@@ -4012,11 +4012,11 @@ impl Graphic {
 		};
 		let mut attribute_location_list: Vec<(&str, u32)> = Vec::new();
 		for attribute_name in ["vertexPosition", "vertexTextureCoordinate", "vertexColor"] {
-			if let Some(attribute_location) = particle_shader_program.get_attribute_location(GlContext::from_context(&self.gl), attribute_name) {
+			if let Some(attribute_location) = particle_shader_program.get_attribute_location(&self.gl, attribute_name) {
 				attribute_location_list.push((attribute_name, attribute_location));
 			}
 		}
-		let particle_blend_shader_program = ShaderProgram::create_with_attribute_locations(GlContext::from_context(&self.gl), PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_BLEND_FRAGMENTSHADER_SOURCE, &attribute_location_list)?;
+		let particle_blend_shader_program = ShaderProgram::create_with_attribute_locations(&self.gl, PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_BLEND_FRAGMENTSHADER_SOURCE, &attribute_location_list)?;
 		self.use_shader_program(&particle_blend_shader_program);
 		self.apply_blend_texture_units(&particle_blend_shader_program);
 		self.particle_blend_shader_program = Some(particle_blend_shader_program);
@@ -4027,8 +4027,8 @@ impl Graphic {
 	/// 사용 중인 섞기 셰이더 프로그램에 텍스처 유닛(그릴 그림 0 번, 떠 온 아래 1 번)과 밉맵 단계 보정 걸기.
 	//==============================================================================
 	fn apply_blend_texture_units(&self, shader_program: &ShaderProgram) {
-		let main_texture_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainTexture");
-		let backdrop_texture_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "backdropTexture");
+		let main_texture_location = shader_program.get_uniform_location(&self.gl, "mainTexture");
+		let backdrop_texture_location = shader_program.get_uniform_location(&self.gl, "backdropTexture");
 		unsafe {
 			self.gl.uniform_1_i32(main_texture_location.as_ref(), 0);
 			self.gl.uniform_1_i32(backdrop_texture_location.as_ref(), 1);
@@ -4197,7 +4197,7 @@ impl Graphic {
 		let stride_bytes = (BATCH_FLOATS_PER_VERTEX * 4) as i32;
 		let attribute_layout: [(&str, i32, i32); 5] = [("vertexPosition", 2, 0), ("vertexTextureCoordinate", 2, 8), ("vertexColor", 4, 16), ("vertexTintColor", 4, 32), ("vertexSlot", 2, 48)];
 		for (attribute_name, component_count, byte_offset) in attribute_layout {
-			let attribute_location = batch_shader_program.get_attribute_location(GlContext::from_context(&self.gl), attribute_name);
+			let attribute_location = batch_shader_program.get_attribute_location(&self.gl, attribute_name);
 			if let Some(attribute_location) = attribute_location {
 				unsafe {
 					self.gl.enable_vertex_attrib_array(attribute_location);
@@ -5108,9 +5108,9 @@ impl Graphic {
 			}
 		};
 		self.use_shader_program(batch_shader_program);
-		let projection_matrix_location = batch_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
-		let framebuffer_height_location = batch_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "framebufferHeight");
-		let clip_rect_list_location = batch_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "clipRectList");
+		let projection_matrix_location = batch_shader_program.get_uniform_location(&self.gl, "projectionMatrix");
+		let framebuffer_height_location = batch_shader_program.get_uniform_location(&self.gl, "framebufferHeight");
+		let clip_rect_list_location = batch_shader_program.get_uniform_location(&self.gl, "clipRectList");
 		let vertex_bytes = float_slice_to_bytes(&self.batch_vertex_data[..vertex_count * BATCH_FLOATS_PER_VERTEX]);
 		unsafe {
 			match retained_index {
@@ -5138,7 +5138,7 @@ impl Graphic {
 					else if is_full_upload {
 						// 처음이거나, 지난번보다 정점이 많거나, 모두 바뀌었으면 새 저장소를 잡으며 모두 올린다.
 						crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, vertex_buffer);
-						GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+						self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 						retained_flush.buffer_vertex_count = vertex_count;
 						self.batch_upload_byte_count += vertex_bytes.len() as u64;
 					}
@@ -5157,7 +5157,7 @@ impl Graphic {
 				None => {
 					crate::core::glstatecache::bind_vertex_array(&self.gl, self.batch_vertex_array);
 					crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, self.batch_vertex_buffer);
-					GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+					self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 					self.batch_upload_byte_count += vertex_bytes.len() as u64;
 				}
 			}
@@ -5617,7 +5617,7 @@ impl Graphic {
 		}
 		let maximum_texture_unit_count = unsafe { crate::core::glstatecache::get_parameter_i32(&self.gl, glow::MAX_TEXTURE_IMAGE_UNITS) };
 		let texture_slot_count = (maximum_texture_unit_count.max(1) as usize).min(BATCH_TEXTURE_SLOT_LIMIT);
-		let batch_shader_program = ShaderProgram::new(GlContext::from_context(&self.gl), BATCH_VERTEXSHADER_SOURCE, &create_batch_fragment_shader_source(texture_slot_count))?;
+		let batch_shader_program = ShaderProgram::new(&self.gl, BATCH_VERTEXSHADER_SOURCE, &create_batch_fragment_shader_source(texture_slot_count))?;
 		self.batch_texture_slot_count = texture_slot_count;
 		self.clear_batch_textures();
 		self.batch_clip_rect_data = create_batch_clip_rect_data();
@@ -5635,7 +5635,7 @@ impl Graphic {
 		}
 		self.use_shader_program(&batch_shader_program);
 		let texture_unit_list: Vec<i32> = (0..texture_slot_count as i32).collect();
-		let main_texture_list_location = batch_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainTextureList");
+		let main_texture_list_location = batch_shader_program.get_uniform_location(&self.gl, "mainTextureList");
 		unsafe {
 			self.gl.uniform_1_i32_slice(main_texture_list_location.as_ref(), &texture_unit_list);
 		}
@@ -5651,17 +5651,17 @@ impl Graphic {
 		if self.particle_shader_program.is_some() {
 			return Ok(());
 		}
-		let particle_shader_program = ShaderProgram::new(GlContext::from_context(&self.gl), PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_FRAGMENTSHADER_SOURCE)?;
+		let particle_shader_program = ShaderProgram::new(&self.gl, PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_FRAGMENTSHADER_SOURCE)?;
 		unsafe {
 			let particle_vertex_array = crate::core::glstatecache::create_vertex_array(&self.gl)?;
 			let particle_vertex_buffer = crate::core::glstatecache::create_buffer(&self.gl)?;
 			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(particle_vertex_array));
 			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(particle_vertex_buffer));
-			GlContext::from_context(&self.gl).buffer_data_size(glow::ARRAY_BUFFER, (PARTICLE_VERTEX_CAPACITY * PARTICLE_FLOATS_PER_VERTEX * 4) as i32, glow::DYNAMIC_DRAW);
+			self.gl.buffer_data_size(glow::ARRAY_BUFFER, (PARTICLE_VERTEX_CAPACITY * PARTICLE_FLOATS_PER_VERTEX * 4) as i32, glow::DYNAMIC_DRAW);
 			let stride_bytes = (PARTICLE_FLOATS_PER_VERTEX * 4) as i32;
 			let attribute_layout: [(&str, i32, i32); 3] = [("vertexPosition", 2, 0), ("vertexTextureCoordinate", 2, 8), ("vertexColor", 4, 16)];
 			for (attribute_name, component_count, byte_offset) in attribute_layout {
-				let attribute_location = particle_shader_program.get_attribute_location(GlContext::from_context(&self.gl), attribute_name);
+				let attribute_location = particle_shader_program.get_attribute_location(&self.gl, attribute_name);
 				if let Some(attribute_location) = attribute_location {
 					self.gl.enable_vertex_attrib_array(attribute_location);
 					self.gl.vertex_attrib_pointer_f32(attribute_location, component_count, glow::FLOAT, false, stride_bytes, byte_offset);
@@ -5673,7 +5673,7 @@ impl Graphic {
 			self.particle_vertex_buffer = Some(particle_vertex_buffer);
 		}
 		self.use_shader_program(&particle_shader_program);
-		let main_texture_location = particle_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainTexture");
+		let main_texture_location = particle_shader_program.get_uniform_location(&self.gl, "mainTexture");
 		unsafe {
 			self.gl.uniform_1_i32(main_texture_location.as_ref(), 0);
 		}
@@ -5777,15 +5777,15 @@ impl Graphic {
 		};
 		self.transform_matrix.write_to_float32_array(&mut self.model_matrix_array);
 		self.use_shader_program(particle_shader_program);
-		let projection_matrix_location = particle_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
-		let model_matrix_location = particle_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "modelMatrix");
-		let global_alpha_location = particle_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "globalAlpha");
-		let blend_mode_index_location = particle_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "blendModeIndex");
+		let projection_matrix_location = particle_shader_program.get_uniform_location(&self.gl, "projectionMatrix");
+		let model_matrix_location = particle_shader_program.get_uniform_location(&self.gl, "modelMatrix");
+		let global_alpha_location = particle_shader_program.get_uniform_location(&self.gl, "globalAlpha");
+		let blend_mode_index_location = particle_shader_program.get_uniform_location(&self.gl, "blendModeIndex");
 		let vertex_bytes = float_slice_to_bytes(&self.particle_vertex_data[..vertex_count * PARTICLE_FLOATS_PER_VERTEX]);
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(&self.gl, self.particle_vertex_array);
 			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, self.particle_vertex_buffer);
-			GlContext::from_context(&self.gl).buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 			self.gl.uniform_matrix_3_f32_slice(model_matrix_location.as_ref(), false, &self.model_matrix_array);
 			self.gl.uniform_1_f64(global_alpha_location.as_ref(), self.global_alpha);
@@ -5823,7 +5823,7 @@ impl Graphic {
 	//==============================================================================
 	fn draw_colored_quad_groups(&mut self, vertex_count: usize, texture: GlTexture) {
 		self.break_geometry_record();
-		let framebuffer = read_framebuffer_binding(GlContext::from_context(&self.gl));
+		let framebuffer = read_framebuffer_binding(&self.gl);
 		let quad_float_count = 6 * PARTICLE_FLOATS_PER_VERTEX;
 		let quad_count = vertex_count / 6;
 		let mut group_rect_list = std::mem::take(&mut self.particle_group_rect_list);
@@ -5924,7 +5924,7 @@ impl Graphic {
 		let soft_disc_texture = unsafe {
 			let texture = crate::core::glstatecache::create_texture(&self.gl).expect("soft disc texture");
 			crate::core::glstatecache::bind_texture(&self.gl, glow::TEXTURE_2D, Some(texture));
-			GlContext::from_context(&self.gl).tex_image_2d(
+			self.gl.tex_image_2d(
 				glow::TEXTURE_2D,
 				0,
 				glow::RGBA8 as i32,
@@ -6032,7 +6032,7 @@ impl Graphic {
 	/// 읽은 그림의 주인 번호. (이 Graphic 의 GL 컨텍스트, ImageAsset::load 가 손잡이에 건다)
 	//==============================================================================
 	pub(crate) fn read_image_owner(&self) -> usize {
-		crate::core::decodedimagestore::read_owner(GlContext::from_context(&self.gl))
+		crate::core::decodedimagestore::read_owner(&self.gl)
 	}
 
 	//==============================================================================
@@ -6052,7 +6052,7 @@ impl Graphic {
 		}
 
 		// 새로 올리거나 필터를 다시 걸면 텍스처 바인드가 바뀐다. (상태 캐시를 거쳐 묶으므로 따로 잊지 않는다)
-		self.image_texture_cache.get_texture(GlContext::from_context(&self.gl), image, is_image_smoothing_enabled, is_image_mipmap_enabled)
+		self.image_texture_cache.get_texture(&self.gl, image, is_image_smoothing_enabled, is_image_mipmap_enabled)
 	}
 
 	//==============================================================================
@@ -6073,7 +6073,7 @@ impl Graphic {
 			}
 		};
 		self.flush_batch();
-		match crate::core::imagetexturecache::read_texture_pixels(GlContext::from_context(&self.gl), texture, image.get_width(), image.get_height()) {
+		match crate::core::imagetexturecache::read_texture_pixels(&self.gl, texture, image.get_width(), image.get_height()) {
 			Some(pixels) => {
 				image.restore_pixels(pixels);
 				true
@@ -6995,13 +6995,13 @@ impl Graphic {
 		let source_rect = [backdrop_rect.x, backdrop_rect.y, backdrop_rect.width, backdrop_rect.height];
 		let resolution_scale = self.backdrop_blur_resolution_scale;
 		self.release_color_mask();
-		let mut blurred_target = self.backdrop_blur_renderer.blur(GlContext::from_context(&self.gl), source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, if coverage_blend_mode_index == 0 { mask_value_list } else { None })?;
+		let mut blurred_target = self.backdrop_blur_renderer.blur(&self.gl, source, source_rect, sigma_x, sigma_y, resolution_scale, is_float_target, is_source_filterable, result_slot, if coverage_blend_mode_index == 0 { mask_value_list } else { None })?;
 		if let (Some(mask_value_list), true) = (mask_value_list, coverage_blend_mode_index > 0) {
 			let tint_value_list = match self.image_tint_color {
 				Some(image_tint_color) => [image_tint_color.red as f32, image_tint_color.green as f32, image_tint_color.blue as f32, image_tint_color.alpha as f32],
 				None => [0.0, 0.0, 0.0, 0.0],
 			};
-			blurred_target = self.backdrop_blur_renderer.blend_round_rect(GlContext::from_context(&self.gl), blurred_target, source, source_rect, mask_value_list, coverage_blend_mode_index, tint_value_list, self.global_alpha as f32, is_float_target, is_source_filterable, result_slot)?;
+			blurred_target = self.backdrop_blur_renderer.blend_round_rect(&self.gl, blurred_target, source, source_rect, mask_value_list, coverage_blend_mode_index, tint_value_list, self.global_alpha as f32, is_float_target, is_source_filterable, result_slot)?;
 		}
 		self.draw_call_count += self.backdrop_blur_renderer.get_last_pass_count();
 		Ok(blurred_target.texture)
@@ -8205,12 +8205,12 @@ impl Graphic {
 		// 새 글리프는 장의 빈 칸에만 올리므로 묶음을 내보내지 않는다. (올리며 텍스처를 묶는 것은 상태 캐시를 거친다)
 		if self.text_string_texture_cache.has_pending_deleted_textures() {
 			self.flush_batch();
-			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
+			self.text_string_texture_cache.delete_pending_textures(&self.gl);
 		}
-		let entry = self.text_string_texture_cache.get_entry_with_distance_field(GlContext::from_context(&self.gl), text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field);
+		let entry = self.text_string_texture_cache.get_entry_with_distance_field(&self.gl, text_draw_kind, text, &self.font_string, line_width, bake_scale, shaping_direction, is_distance_field);
 		if self.text_string_texture_cache.has_pending_deleted_textures() {
 			self.flush_batch();
-			self.text_string_texture_cache.delete_pending_textures(GlContext::from_context(&self.gl));
+			self.text_string_texture_cache.delete_pending_textures(&self.gl);
 		}
 		entry
 	}
@@ -8383,7 +8383,7 @@ impl Graphic {
 	pub fn begin_opacity_layer(&mut self) {
 		self.break_geometry_record();
 		self.flush_batch();
-		let previous_framebuffer = read_framebuffer_binding(GlContext::from_context(&self.gl));
+		let previous_framebuffer = read_framebuffer_binding(&self.gl);
 		let global_alpha = self.global_alpha;
 		let target = match self.acquire_opacity_layer_target(previous_framebuffer) {
 			Ok(target) => {
@@ -8475,14 +8475,14 @@ impl Graphic {
 		unsafe {
 			let texture = crate::core::glstatecache::create_texture(&self.gl)?;
 			self.bind_main_texture(texture);
-			GlContext::from_context(&self.gl).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, viewport_width, viewport_height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			self.gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, viewport_width, viewport_height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
 			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			let stencil_renderbuffer = GlContext::from_context(&self.gl).create_renderbuffer()?;
+			let stencil_renderbuffer = self.gl.create_renderbuffer()?;
 			self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(stencil_renderbuffer));
-			GlContext::from_context(&self.gl).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, viewport_width, viewport_height);
+			self.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, viewport_width, viewport_height);
 			self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
 			let target_framebuffer = crate::core::glstatecache::create_framebuffer(&self.gl)?;
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, Some(target_framebuffer));
@@ -8511,7 +8511,7 @@ impl Graphic {
 	fn destroy_opacity_layer_target(&self, target: OpacityLayerTarget) {
 		unsafe {
 			crate::core::glstatecache::delete_framebuffer(&self.gl, target.framebuffer);
-			GlContext::from_context(&self.gl).delete_renderbuffer(target.stencil_renderbuffer);
+			self.gl.delete_renderbuffer(target.stencil_renderbuffer);
 			crate::core::glstatecache::delete_texture(&self.gl, target.texture);
 		}
 	}
@@ -8737,8 +8737,8 @@ impl Graphic {
 		self.shader_program_override = shader_program;
 		let active_shader_program = self.get_shader_program();
 		self.use_shader_program(active_shader_program);
-		let projection_matrix_location = active_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
-		let main_texture_location = active_shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainTexture");
+		let projection_matrix_location = active_shader_program.get_uniform_location(&self.gl, "projectionMatrix");
+		let main_texture_location = active_shader_program.get_uniform_location(&self.gl, "mainTexture");
 		unsafe {
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 			self.gl.uniform_1_i32(main_texture_location.as_ref(), 0);
@@ -8810,18 +8810,18 @@ impl Graphic {
 		let (vertex_shader_source, fragment_shader_source) = create_shader_source();
 		let mut attribute_location_list: Vec<(&str, u32)> = Vec::new();
 		for attribute_name in ["vertexPosition", "vertexTextureCoordinate"] {
-			if let Some(attribute_location) = self.shader_program.get_attribute_location(GlContext::from_context(&self.gl), attribute_name) {
+			if let Some(attribute_location) = self.shader_program.get_attribute_location(&self.gl, attribute_name) {
 				attribute_location_list.push((attribute_name, attribute_location));
 			}
 		}
-		let shader_program = match ShaderProgram::create_with_attribute_locations(GlContext::from_context(&self.gl), &vertex_shader_source, &fragment_shader_source, &attribute_location_list) {
+		let shader_program = match ShaderProgram::create_with_attribute_locations(&self.gl, &vertex_shader_source, &fragment_shader_source, &attribute_location_list) {
 			Ok(shader_program) => {
 				Some(Rc::new(shader_program))
 			}
 			Err(error) => {
 				eprintln!("Graphic: shader program \"{}.{}\" failed: {}", program_group_name, program_name, error);
 				// 컨텍스트를 잃은 탓이면 알리지도 기억하지도 않는다. (되살린 뒤 다시 짓는다)
-				if !crate::core::shaderprogram::report_shader_build_failure(GlContext::from_context(&self.gl), &format!("{}.{}", program_group_name, program_name), &error) {
+				if !crate::core::shaderprogram::report_shader_build_failure(&self.gl, &format!("{}.{}", program_group_name, program_name), &error) {
 					return None;
 				}
 				None
@@ -8843,8 +8843,8 @@ impl Graphic {
 		self.is_clip_scissor_enabled = false;
 		let shader_program = self.get_shader_program();
 		self.use_shader_program(shader_program);
-		let projection_matrix_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "projectionMatrix");
-		let main_texture_location = shader_program.get_uniform_location(GlContext::from_context(&self.gl), "mainTexture");
+		let projection_matrix_location = shader_program.get_uniform_location(&self.gl, "projectionMatrix");
+		let main_texture_location = shader_program.get_uniform_location(&self.gl, "mainTexture");
 		unsafe {
 			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
 			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
@@ -8911,7 +8911,7 @@ impl Graphic {
 		let mut bottom_up_pixels = vec![0u8; row_byte_count * height];
 		unsafe {
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			GlContext::from_context(&self.gl).read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
+			self.gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
 		}
 		let mut top_down_pixels = vec![0u8; row_byte_count * height];
 		for row_index in 0..height {
@@ -8957,7 +8957,7 @@ impl Graphic {
 		if screen_framebuffer.has_framebuffer() || self.is_context_lost() {
 			return screen_framebuffer.get_sample_count();
 		}
-		screen_framebuffer.read_limited_sample_count(GlContext::from_context(&self.gl))
+		screen_framebuffer.read_limited_sample_count(&self.gl)
 	}
 
 	//==============================================================================
@@ -9013,7 +9013,7 @@ impl Graphic {
 			}
 		}
 		else if let Some(mut screen_framebuffer) = self.screen_framebuffer.take() {
-			screen_framebuffer.destroy_framebuffer(GlContext::from_context(&self.gl));
+			screen_framebuffer.destroy_framebuffer(&self.gl);
 		}
 	}
 
@@ -9035,7 +9035,7 @@ impl Graphic {
 		if self.screen_framebuffer.is_none() || self.is_context_lost() {
 			return;
 		}
-		let gl = GlContext::from_context(&self.gl);
+		let gl: &GlContext = &self.gl;
 		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
 			screen_framebuffer.begin_frame(gl, drawing_buffer_width, drawing_buffer_height);
 		}
@@ -9049,7 +9049,7 @@ impl Graphic {
 			return;
 		}
 		self.flush_batch();
-		let gl = GlContext::from_context(&self.gl);
+		let gl: &GlContext = &self.gl;
 		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
 			screen_framebuffer.present(gl);
 		}
@@ -9060,14 +9060,14 @@ impl Graphic {
 	/// - 읽는 프레임버퍼가 기본이 아니면 잠깐 기본으로 바꿨다가 되돌린다.
 	//==============================================================================
 	pub(crate) fn wait_gpu_for_throughput(&self) {
-		let previous_read_framebuffer = crate::core::glstatecache::read_reading_framebuffer(&self.gl, || unsafe { self.gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) });
+		let previous_read_framebuffer = crate::core::glstatecache::read_reading_framebuffer(&self.gl, || unsafe { self.gl.read_opengl("get_parameter_framebuffer").get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) });
 		let mut pixel = [0u8; 4];
 		unsafe {
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, None);
 			}
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			GlContext::from_context(&self.gl).read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			self.gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, previous_read_framebuffer);
 			}
@@ -9096,7 +9096,7 @@ impl Graphic {
 	//==============================================================================
 	pub fn get_gl(&self) -> &GlContext {
 		self.release_color_mask();
-		GlContext::from_context(&self.gl)
+		&self.gl
 	}
 
 	//==============================================================================
@@ -9104,7 +9104,7 @@ impl Graphic {
 	//==============================================================================
 	pub(crate) fn get_tracked_gl(&self) -> &GlContext {
 		self.release_color_mask();
-		GlContext::from_context(&self.gl)
+		&self.gl
 	}
 
 	//==============================================================================
@@ -9127,7 +9127,7 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn get_current_framebuffer(&self) -> Option<GlFramebuffer> {
-		read_framebuffer_binding(GlContext::from_context(&self.gl))
+		read_framebuffer_binding(&self.gl)
 	}
 
 	//==============================================================================
@@ -9178,7 +9178,7 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn is_context_lost(&self) -> bool {
-		GlContext::from_context(&self.gl).is_context_lost()
+		self.gl.is_context_lost()
 	}
 
 	//==============================================================================
@@ -9252,7 +9252,7 @@ impl Graphic {
 					self.canvas_sample_count >= 2
 				}
 				None => {
-					read_default_framebuffer_multisampled(GlContext::from_context(&self.gl)).unwrap_or(self.framebuffer_sample_state != 0)
+					read_default_framebuffer_multisampled(&self.gl).unwrap_or(self.framebuffer_sample_state != 0)
 				}
 			};
 			let sample_count: u64 = if is_canvas_multisampled { 4 } else { 1 };
@@ -9359,7 +9359,7 @@ impl Graphic {
 		crate::core::glstatecache::reset(&self.gl);
 		self.forget_geometry();
 		if let Some(screen_framebuffer) = &mut self.screen_framebuffer {
-			screen_framebuffer.forget(GlContext::from_context(&self.gl));
+			screen_framebuffer.forget(&self.gl);
 		}
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&self.gl, &self.vertex_data)?;
 		self.shader_program = shader_program;
@@ -9557,7 +9557,7 @@ pub(crate) fn read_framebuffer_binding(gl: &GlContext) -> Option<<glow::Context 
 			return None;
 		}
 		unsafe {
-			gl.get_glow_context_unchecked().get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING)
+			gl.read_opengl("get_parameter_framebuffer").get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING)
 		}
 	})
 }
@@ -9571,7 +9571,7 @@ pub(crate) fn read_texture_binding(gl: &GlContext) -> Option<GlTexture> {
 			return None;
 		}
 		unsafe {
-			gl.get_glow_context_unchecked().get_parameter_texture(glow::TEXTURE_BINDING_2D)
+			gl.read_opengl("get_parameter_texture").get_parameter_texture(glow::TEXTURE_BINDING_2D)
 		}
 	})
 }
@@ -9585,7 +9585,7 @@ pub(crate) fn read_program_binding(gl: &GlContext) -> Option<GlProgram> {
 			return None;
 		}
 		unsafe {
-			gl.get_glow_context_unchecked().get_parameter_program(glow::CURRENT_PROGRAM)
+			gl.read_opengl("get_parameter_program").get_parameter_program(glow::CURRENT_PROGRAM)
 		}
 	})
 }
@@ -9599,7 +9599,7 @@ pub(crate) fn read_vertex_array_binding(gl: &GlContext) -> Option<GlVertexArray>
 			return None;
 		}
 		unsafe {
-			gl.get_glow_context_unchecked().get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)
+			gl.read_opengl("get_parameter_vertex_array").get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)
 		}
 	})
 }
@@ -10229,8 +10229,7 @@ mod tests {
 
 		/// 창 없는 컨텍스트에 Graphic 을 짓고, 색과 깊이 스텐실이 있는 16 x 16 칸을 묶어 프레임을 연다. (못 지으면 None, 시험을 건너뛴다)
 		fn create_test_graphic() -> Option<Graphic> {
-			let gl = crate::core::glstatecache::tests::create_surfaceless_context()?;
-			let gl = Rc::try_unwrap(gl).ok()?;
+			let gl = crate::core::glstatecache::tests::create_surfaceless_opengl()?;
 			let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).ok()?;
 			unsafe {
 				let gl = graphic.get_gl();
@@ -10276,7 +10275,7 @@ mod tests {
 			};
 			let vertex_shader_source = "#version 300 es\nin vec2 vertexPosition; in vec2 vertexTextureCoordinate; uniform mat3 projectionMatrix; uniform mat3 modelMatrix; out vec2 textureCoordinate;\nvoid main() { vec3 position = projectionMatrix * modelMatrix * vec3(vertexPosition, 1.0); gl_Position = vec4(position.xy, 0.0, 1.0); textureCoordinate = vertexTextureCoordinate; }";
 			let fragment_shader_source = "#version 300 es\nprecision highp float; in vec2 textureCoordinate; uniform sampler2D mainTexture; uniform vec4 mainColor; uniform float globalAlpha; out vec4 outputColor;\nvoid main() { float alpha = texture(mainTexture, textureCoordinate).a * mainColor.a * globalAlpha; outputColor = vec4(vec3(1.0, 0.3, 0.1) * alpha, alpha); }";
-			let override_program = Rc::new(ShaderProgram::new(GlContext::from_context(&graphic.gl), vertex_shader_source, fragment_shader_source).unwrap());
+			let override_program = Rc::new(ShaderProgram::new(&graphic.gl, vertex_shader_source, fragment_shader_source).unwrap());
 			fill_target(&mut graphic, BACKGROUND_BYTES);
 			graphic.begin_clip_rect(Rect::create(8.0, 0.0, 8.0, 16.0), 0.0);
 			graphic.set_blend_mode(BlendMode::Overlay);
@@ -10439,7 +10438,7 @@ mod tests {
 
 		/// 주어진 크기의 화면(색 텍스처와 깊이 스텐실을 붙인 프레임버퍼)에 그리는 시험용 Graphic. (창 없는 GL 컨텍스트를 못 지으면 None)
 		fn create_sized_test_graphic(width: i32, height: i32) -> Option<Graphic> {
-			let gl = match crate::core::glstatecache::tests::create_surfaceless_context().and_then(|gl| Rc::try_unwrap(gl).ok()) {
+			let gl = match crate::core::glstatecache::tests::create_surfaceless_opengl() {
 				Some(gl) => {
 					gl
 				}
@@ -11170,19 +11169,11 @@ mod tests {
 		#[test]
 		fn geometry_cache_matches_uncached_and_retains_still_batches() {
 			const SIZE: i32 = 256;
-			let gl = match crate::core::glstatecache::tests::create_surfaceless_context() {
+			let gl = match crate::core::glstatecache::tests::create_surfaceless_opengl() {
 				Some(gl) => {
 					gl
 				}
 				None => {
-					return;
-				}
-			};
-			let gl = match Rc::try_unwrap(gl) {
-				Ok(gl) => {
-					gl
-				}
-				Err(_) => {
 					return;
 				}
 			};
@@ -11733,7 +11724,7 @@ mod tests {
 				eprintln!("graphic: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 				return;
 			};
-			let red_program = ShaderProgram::new(GlContext::from_context(&graphic.gl), FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap();
+			let red_program = ShaderProgram::new(&graphic.gl, FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap();
 			let (other_vertex_array, other_buffer) = unsafe {
 				let gl = graphic.get_gl();
 				let vertex_array = gl.create_vertex_array().unwrap();

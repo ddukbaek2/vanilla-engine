@@ -1231,20 +1231,20 @@ mod tests {
 			color_attachment_count: 2,
 			..Default::default()
 		};
-		assert!(RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).is_err());
+		assert!(RenderTarget::new(&gl, 64, 32, true, Some(options)).is_err());
 		assert_eq!(read_live_counts(), [0, 0, 0]);
 
 		let gl = fake_gl::create_context();
-		let mut render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, None).expect("render target");
+		let mut render_target = RenderTarget::new(&gl, 64, 32, true, None).expect("render target");
 		assert_eq!(read_live_counts(), [1, 1, 1]);
 		fake_gl::fail_after(FakeGlObject::Renderbuffer, 0);
-		assert!(render_target.resize(GlContext::from_context(&gl), 128, 64).is_err());
+		assert!(render_target.resize(&gl, 128, 64).is_err());
 		assert_eq!(read_live_counts(), [0, 0, 0]);
 		assert_eq!(render_target.get_width(), 0);
 		fake_gl::fail_after(FakeGlObject::Renderbuffer, u32::MAX);
-		render_target.resize(GlContext::from_context(&gl), 128, 64).expect("resize");
+		render_target.resize(&gl, 128, 64).expect("resize");
 		assert_eq!(read_live_counts(), [1, 1, 1]);
-		render_target.destroy(GlContext::from_context(&gl));
+		render_target.destroy(&gl);
 		assert_eq!(read_live_counts(), [0, 0, 0]);
 	}
 
@@ -1254,21 +1254,21 @@ mod tests {
 	#[test]
 	fn resolve_does_not_invalidate_attachments() {
 		let gl = fake_gl::create_context();
-		let render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, None).expect("render target");
-		render_target.resolve(GlContext::from_context(&gl));
+		let render_target = RenderTarget::new(&gl, 64, 32, true, None).expect("render target");
+		render_target.resolve(&gl);
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
 
 		let options = RenderTargetOptions {
 			sample_count: 4,
 			..Default::default()
 		};
-		let multisample_render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).expect("multisample render target");
-		multisample_render_target.resolve(GlContext::from_context(&gl));
+		let multisample_render_target = RenderTarget::new(&gl, 64, 32, true, Some(options)).expect("multisample render target");
+		multisample_render_target.resolve(&gl);
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
 
 		// 남기라고 해도 같다.
-		render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
-		multisample_render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
+		render_target.resolve_with_attachment_kept(&gl, true);
+		multisample_render_target.resolve_with_attachment_kept(&gl, true);
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
 	}
 
@@ -1283,13 +1283,13 @@ mod tests {
 			color_attachment_count: 2,
 			..Default::default()
 		};
-		let mut render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).expect("multisample render target");
+		let mut render_target = RenderTarget::new(&gl, 64, 32, true, Some(options)).expect("multisample render target");
 		assert_eq!(render_target.get_sample_count(), 4);
 		render_target.set_multisample_discarded_after_resolve(true);
 		assert!(render_target.is_multisample_discarded_after_resolve());
-		render_target.resolve(GlContext::from_context(&gl));
+		render_target.resolve(&gl);
 		assert_eq!(fake_gl::take_invalidated_attachment_list(), vec![(glow::READ_FRAMEBUFFER, vec![glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT0 + 1])]);
-		render_target.resolve_with_attachment_kept(GlContext::from_context(&gl), true);
+		render_target.resolve_with_attachment_kept(&gl, true);
 		assert!(fake_gl::take_invalidated_attachment_list().is_empty());
 
 		let depth_texture_options = RenderTargetOptions {
@@ -1297,9 +1297,9 @@ mod tests {
 			use_depth_texture: true,
 			..Default::default()
 		};
-		let mut depth_texture_render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(depth_texture_options)).expect("depth texture render target");
+		let mut depth_texture_render_target = RenderTarget::new(&gl, 64, 32, true, Some(depth_texture_options)).expect("depth texture render target");
 		depth_texture_render_target.set_multisample_discarded_after_resolve(true);
-		depth_texture_render_target.resolve(GlContext::from_context(&gl));
+		depth_texture_render_target.resolve(&gl);
 		assert_eq!(fake_gl::take_invalidated_attachment_list(), vec![(glow::READ_FRAMEBUFFER, vec![glow::COLOR_ATTACHMENT0, glow::DEPTH_ATTACHMENT])]);
 	}
 
@@ -1314,20 +1314,20 @@ mod tests {
 			depth_bits: 24,
 			..Default::default()
 		};
-		let mut render_target = RenderTarget::new(GlContext::from_context(&gl), 64, 32, true, Some(options)).expect("render target");
+		let mut render_target = RenderTarget::new(&gl, 64, 32, true, Some(options)).expect("render target");
 		render_target.set_multisample_discarded_after_resolve(true);
 		let first_serial = render_target.get_resource_serial();
 		assert_eq!(read_live_counts(), [1, 1, 1]);
-		render_target.rebuild_with_sample_count(GlContext::from_context(&gl), 64, 32, 4).expect("rebuild");
+		render_target.rebuild_with_sample_count(&gl, 64, 32, 4).expect("rebuild");
 		assert_eq!((render_target.get_width(), render_target.get_height(), render_target.get_sample_count(), render_target.get_depth_bits()), (64, 32, 4, 24));
 		assert!(render_target.get_use_float_color() && render_target.is_multisample_discarded_after_resolve());
 		assert_ne!(render_target.get_resource_serial(), first_serial);
 		// 해상도 판 (텍스처 하나, 프레임버퍼 하나) + 멀티샘플 (프레임버퍼 하나, 색과 깊이 렌더버퍼 둘)
 		assert_eq!(read_live_counts(), [1, 2, 2]);
-		render_target.rebuild_with_sample_count(GlContext::from_context(&gl), 64, 32, 0).expect("rebuild without multisample");
+		render_target.rebuild_with_sample_count(&gl, 64, 32, 0).expect("rebuild without multisample");
 		assert_eq!(render_target.get_sample_count(), 0);
 		assert_eq!(read_live_counts(), [1, 1, 1]);
-		render_target.destroy(GlContext::from_context(&gl));
+		render_target.destroy(&gl);
 		assert_eq!(read_live_counts(), [0, 0, 0]);
 	}
 }

@@ -44,14 +44,14 @@ struct Scene {
 /// 시험 판을 짓는다. (RGBA8 색, 깊이 24)
 //==============================================================================
 fn create_target(gl: &GlContext) -> glow::Framebuffer {
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-		GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-		let depth = GlContext::from_context(raw).create_renderbuffer().unwrap();
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+		let depth = gl.create_renderbuffer().unwrap();
 		raw.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
-		GlContext::from_context(raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, WIDTH, HEIGHT);
+		gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, WIDTH, HEIGHT);
 		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 		raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -129,7 +129,7 @@ fn draw_frame(gl: &GlContext, scene: &mut Scene, framebuffer: glow::Framebuffer)
 	scene.skinned_renderer.get_active_shader_program(gl);
 	scene.skinned_renderer.set_shadow_filter(ShadowFilter::Hard);
 	let built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
 	unsafe {
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
@@ -147,8 +147,8 @@ fn prewarm_group_removes_first_frame_builds_with_post_effects() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let framebuffer = create_target(gl);
 	let is_parallel = crate::ShaderProgram::is_parallel_compile_supported(gl);
 	let mut plain_scene = create_scene(gl);

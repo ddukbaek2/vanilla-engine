@@ -140,8 +140,8 @@ mod tests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
 		let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 		for internal_format_list in [[glow::RGBA8, glow::DEPTH_COMPONENT24], [glow::RGBA16F, glow::DEPTH_COMPONENT24], [glow::RGB8, glow::DEPTH24_STENCIL8]] {
 			let supported_sample_count_list = read_supported_sample_count_list(gl, &internal_format_list);

@@ -1,7 +1,7 @@
 //==============================================================================
 //! GL 상태 캐시. (원본 WebGLStateCache)
 //! - 원본은 컨텍스트 객체의 상태 함수(bindFramebuffer, viewport, enable, useProgram, bindTexture 같은 것)를 가로채 바뀐 값을 기억하고,
-//!   getParameter, isEnabled 를 기억한 값으로 답한다. glow 는 가로챌 수 없어, 컨텍스트마다 하나인 캐시를 두고
+//!   getParameter, isEnabled 를 기억한 값으로 답한다. glow 는 가로챌 수 없어, 엔진 컨텍스트(GlContext)마다 캐시 하나를 그 안에 두고
 //!   엔진의 상태 함수 호출이 이 모듈의 같은 이름 함수(첫 인자 gl)를 거쳐 GL 을 부른다.
 //! - 상태를 바꾸는 함수는 늘 GL 을 부르고 바뀐 값을 기억한다. 같은 값이면 건너뛰는 것은 부르는 쪽이 is_program_in_use 같은 것으로 물어 한다. (원본과 같음)
 //! - 읽는 함수(get_parameter_*, is_enabled, read_*)는 기억한 값으로 답한다. 모르는 값(처음, reset 뒤, 검사하지 못한 인자를 받은 뒤)만 GL 에 한 번 묻고 기억한다.
@@ -9,13 +9,16 @@
 //! - 이 모듈을 거치지 않고 glow 로 상태를 바꾸면 reset 을 부른다. (Graphic::reset_gl_state_cache, 게임에 넘기는 GlContext 의 상태 함수는 이 모듈을 거친다)
 //! - 검사 모드(VANILLA_GL_STATE_CHECK=1)는 그리기 앞마다 기억한 값을 진짜 GL 과 견준다. (아래 '검사 모드')
 //! - 캐시를 걸지 않은 컨텍스트(Graphic 밖에서 만든 것)는 기억 없이 GL 을 그대로 부르고 묻는다.
+//! - 그리기마다 여러 번 부르는 작은 함수들이라 모두 #[inline] 을 단다. (빼면 코드 단위가 나뉜 릴리스 빌드에서 상태 함수 한 번이 1 ~ 3 ns 늦어진다)
 //==============================================================================
-use crate::core::glcontext::GlowContextSource;
+use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use glow::HasContext;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 //==============================================================================
 // 상수 목록.
@@ -43,11 +46,14 @@ const BLEND_EQUATION_LIST: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow
 const CONSTANT_PARAMETER_LIST: [u32; 17] = [glow::MAX_TEXTURE_SIZE, glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS, glow::MAX_RENDERBUFFER_SIZE, glow::MAX_SAMPLES, glow::MAX_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_ATTRIBS, glow::MAX_VERTEX_UNIFORM_VECTORS, glow::MAX_FRAGMENT_UNIFORM_VECTORS, glow::MAX_VARYING_VECTORS, glow::MAX_DRAW_BUFFERS, glow::MAX_COLOR_ATTACHMENTS, glow::MAX_UNIFORM_BUFFER_BINDINGS, glow::MAX_UNIFORM_BLOCK_SIZE];
 
 /// 화면 판을 읽기 전에 그 영역(x, y, 가로, 세로)을 같은 형식의 멀티샘플 없는 판에 풀고 그 판을 돌려주는 함수. (엔진 화면 판이 단다)
-pub(crate) type ScreenReadResolver = Rc<dyn Fn(&glow::Context, i32, i32, i32, i32) -> Option<GlFramebuffer>>;
+pub(crate) type ScreenReadResolver = Rc<dyn Fn(&GlContext, i32, i32, i32, i32) -> Option<GlFramebuffer>>;
+
+/// 다음 스레드 번호. (1 부터, 상태 캐시를 처음 거는 스레드가 하나씩 받는다)
+static NEXT_THREAD_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-	/// 컨텍스트마다 하나인 상태 캐시. (원본 stateCacheTable, 컨텍스트가 사라지면 다음에 걸 때 치운다)
-	static STATE_CACHE_LIST: RefCell<Vec<(Weak<glow::Context>, Rc<GlStateCache>)>> = const { RefCell::new(Vec::new()) };
+	/// 이 스레드의 번호. (상태 캐시를 건 적이 없으면 0)
+	static THREAD_SERIAL: Cell<u64> = const { Cell::new(0) };
 	/// 다음에 거는 상태 캐시의 번호. (1 부터)
 	static NEXT_STATE_CACHE_SERIAL: Cell<u64> = const { Cell::new(1) };
 }
@@ -224,6 +230,63 @@ impl GlStateCache {
 }
 
 //==============================================================================
+/// GlContext 안의 상태 캐시 자리. (Graphic::new 가 걸기 전에는 비어 있다, 원본 stateCacheTable 의 컨텍스트 하나 몫)
+/// - 기억은 건 스레드에서만 보인다. 다른 스레드에는 걸지 않은 것과 같아서 GL 을 그대로 부르고 묻는다.
+//==============================================================================
+pub(crate) struct GlStateCacheSlot {
+	attached: OnceLock<AttachedStateCache>,
+}
+
+/// 건 상태 캐시와 건 스레드의 번호.
+struct AttachedStateCache {
+	thread_serial: u64,
+	state_cache: GlStateCache,
+}
+
+// GlStateCache 는 잠그지 않는 칸(Cell, RefCell)과 Rc 를 든다. 그래도 GlContext 는 glow::Context 처럼 스레드 사이로 넘기고 나눌 수 있어야 한다.
+// - 나누기(Sync): 안의 state_cache 를 꺼내는 길은 GlStateCacheSlot::find 하나이고, 건 스레드에서만 준다.
+// - 넘기기(Send): 상태 캐시는 attach 만 걸고 attach 는 Rc<GlContext> 를 받는다. Rc 는 다른 스레드로 가지 않으므로 건 스레드에서 버려진다.
+unsafe impl Send for AttachedStateCache {}
+unsafe impl Sync for AttachedStateCache {}
+
+// 패닉을 잡은 뒤에도 전처럼 이어 쓴다. (칸마다 값 하나를 통째로 바꾸므로 반만 바뀐 값이 남지 않는다)
+impl std::panic::UnwindSafe for AttachedStateCache {}
+impl std::panic::RefUnwindSafe for AttachedStateCache {}
+
+impl GlStateCacheSlot {
+	//==============================================================================
+	/// 빈 자리.
+	//==============================================================================
+	pub(crate) const fn new() -> GlStateCacheSlot {
+		GlStateCacheSlot { attached: OnceLock::new() }
+	}
+
+	//==============================================================================
+	/// 건 상태 캐시. (걸지 않았거나 건 스레드가 아니면 None)
+	//==============================================================================
+	#[inline]
+	fn find(&self) -> Option<&GlStateCache> {
+		let attached = self.attached.get()?;
+		if attached.thread_serial != THREAD_SERIAL.with(|thread_serial| thread_serial.get()) {
+			return None;
+		}
+		Some(&attached.state_cache)
+	}
+}
+
+//==============================================================================
+/// 이 스레드의 번호. (없으면 받는다)
+//==============================================================================
+fn ensure_thread_serial() -> u64 {
+	THREAD_SERIAL.with(|thread_serial| {
+		if thread_serial.get() == 0 {
+			thread_serial.set(NEXT_THREAD_SERIAL.fetch_add(1, Ordering::Relaxed));
+		}
+		thread_serial.get()
+	})
+}
+
+//==============================================================================
 /// 섞기 인자 짝을 GL 이 받는지. (원본 isBlendFactorPairValid)
 //==============================================================================
 fn is_blend_factor_pair_valid(source_factor: u32, destination_factor: u32) -> bool {
@@ -242,53 +305,40 @@ fn is_blend_factor_pair_valid(source_factor: u32, destination_factor: u32) -> bo
 
 //==============================================================================
 /// 컨텍스트에 상태 캐시 걸기. (원본 WebGLStateCache.attach, 같은 컨텍스트에는 하나만, Graphic::new 가 부른다)
+/// - Rc 를 받는 까닭은 GlStateCacheSlot 의 Send 가 그것에 기대서다.
 //==============================================================================
-pub(crate) fn attach(gl: &Rc<glow::Context>) -> Rc<GlStateCache> {
-	if let Some(state_cache) = find(gl) {
-		return state_cache;
-	}
-	let state_cache = Rc::new(GlStateCache::new());
-	STATE_CACHE_LIST.with(|state_cache_list| {
-		let mut state_cache_list = state_cache_list.borrow_mut();
-		state_cache_list.retain(|(context, _)| context.strong_count() > 0);
-		state_cache_list.push((Rc::downgrade(gl), state_cache.clone()));
-	});
-	state_cache
+pub(crate) fn attach(gl: &Rc<GlContext>) {
+	gl.get_state_cache_slot().attached.get_or_init(|| AttachedStateCache { thread_serial: ensure_thread_serial(), state_cache: GlStateCache::new() });
 }
 
 //==============================================================================
 /// 컨텍스트의 상태 캐시 찾기. (원본 WebGLStateCache.find, 걸지 않았으면 None)
 //==============================================================================
-pub(crate) fn find(gl: &impl GlowContextSource) -> Option<Rc<GlStateCache>> {
-	let gl = gl.read_glow_context();
-	STATE_CACHE_LIST.with(|state_cache_list| {
-		state_cache_list.borrow().iter().find(|(context, _)| std::ptr::eq(context.as_ptr(), gl) && context.strong_count() > 0).map(|(_, state_cache)| state_cache.clone())
-	})
+#[inline]
+pub(crate) fn find(gl: &GlContext) -> Option<&GlStateCache> {
+	gl.get_state_cache_slot().find()
 }
 
 //==============================================================================
 /// 컨텍스트에 건 상태 캐시의 번호. (걸지 않았으면 None)
 //==============================================================================
-pub(crate) fn read_serial(gl: &glow::Context) -> Option<u64> {
-	with_state_cache(gl, |state_cache| state_cache.map(|state_cache| state_cache.serial))
+pub(crate) fn read_serial(gl: &GlContext) -> Option<u64> {
+	find(gl).map(|state_cache| state_cache.serial)
 }
 
 //==============================================================================
 /// 컨텍스트의 상태 캐시로 하기. (걸지 않았으면 None 을 받는다)
 //==============================================================================
-fn with_state_cache<R>(gl: &glow::Context, callback: impl FnOnce(Option<&GlStateCache>) -> R) -> R {
-	STATE_CACHE_LIST.with(|state_cache_list| {
-		let state_cache_list = state_cache_list.borrow();
-		let state_cache = state_cache_list.iter().find(|(context, _)| std::ptr::eq(context.as_ptr(), gl) && context.strong_count() > 0).map(|(_, state_cache)| state_cache.as_ref());
-		callback(state_cache)
-	})
+#[inline]
+fn with_state_cache<R>(gl: &GlContext, callback: impl FnOnce(Option<&GlStateCache>) -> R) -> R {
+	callback(find(gl))
 }
 
 //==============================================================================
 /// 컨텍스트의 기억 모두 잊기. (원본 Graphic.resetGLStateCache, 이 모듈을 거치지 않고 glow 로 상태를 바꾼 뒤)
 //==============================================================================
-pub(crate) fn reset(gl: &impl GlowContextSource) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn reset(gl: &GlContext) {
 	note_call(|| String::from("reset"));
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -301,8 +351,8 @@ pub(crate) fn reset(gl: &impl GlowContextSource) {
 // 프레임 버퍼.
 //==============================================================================
 /// 프레임 버퍼 묶기. (원본 bindFramebuffer, 엔진 화면 판이 있으면 기본 프레임 버퍼(None) 대신 화면 판을 묶는다)
-pub(crate) unsafe fn bind_framebuffer(gl: &impl GlowContextSource, target: u32, framebuffer: Option<GlFramebuffer>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn bind_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
 	let framebuffer = match framebuffer {
 		Some(framebuffer) => {
 			Some(framebuffer)
@@ -317,11 +367,12 @@ pub(crate) unsafe fn bind_framebuffer(gl: &impl GlowContextSource, target: u32, 
 }
 
 /// 프레임 버퍼를 그대로 묶기. (화면 판으로 돌리지 않는다, None 이면 진짜 기본 프레임 버퍼(창, 캔버스), 화면 판을 창에 풀 때 쓴다)
-pub(crate) unsafe fn bind_exact_framebuffer(gl: &impl GlowContextSource, target: u32, framebuffer: Option<GlFramebuffer>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn bind_exact_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
+	let context = gl.read_opengl("bind_framebuffer");
 	note_call(|| format!("bind_framebuffer(0x{:X}, {:?})", target, framebuffer));
 	unsafe {
-		gl.bind_framebuffer(target, framebuffer);
+		context.bind_framebuffer(target, framebuffer);
 	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
@@ -348,10 +399,11 @@ pub(crate) unsafe fn bind_exact_framebuffer(gl: &impl GlowContextSource, target:
 }
 
 /// 프레임 버퍼 만들기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
-pub(crate) unsafe fn create_framebuffer(gl: &impl GlowContextSource) -> Result<GlFramebuffer, String> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn create_framebuffer(gl: &GlContext) -> Result<GlFramebuffer, String> {
+	let context = gl.read_opengl("create_framebuffer");
 	note_call(|| String::from("create_framebuffer()"));
-	let framebuffer = unsafe { gl.create_framebuffer() }?;
+	let framebuffer = unsafe { context.create_framebuffer() }?;
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_framebuffer_set.borrow_mut().remove(&framebuffer);
@@ -361,11 +413,12 @@ pub(crate) unsafe fn create_framebuffer(gl: &impl GlowContextSource) -> Result<G
 }
 
 /// 프레임 버퍼 지우기. (원본 deleteFramebuffer, 묶인 것을 지우면 GL 이 기본 프레임 버퍼로 되돌린다)
-pub(crate) unsafe fn delete_framebuffer(gl: &impl GlowContextSource, framebuffer: GlFramebuffer) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn delete_framebuffer(gl: &GlContext, framebuffer: GlFramebuffer) {
+	let context = gl.read_opengl("delete_framebuffer");
 	note_call(|| format!("delete_framebuffer({:?})", framebuffer));
 	unsafe {
-		gl.delete_framebuffer(framebuffer);
+		context.delete_framebuffer(framebuffer);
 	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
@@ -391,11 +444,12 @@ pub(crate) unsafe fn delete_framebuffer(gl: &impl GlowContextSource, framebuffer
 // 뷰포트와 가위. (너비나 높이가 음수면 GL 이 무시한다, 뷰포트 크기는 한도에 맞춰 줄인다)
 //==============================================================================
 /// 뷰포트. (원본 viewport)
-pub(crate) unsafe fn viewport(gl: &impl GlowContextSource, x: i32, y: i32, width: i32, height: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn viewport(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
+	let context = gl.read_opengl("viewport");
 	note_call(|| format!("viewport({:?}, {:?}, {:?}, {:?})", x, y, width, height));
 	unsafe {
-		gl.viewport(x, y, width, height);
+		context.viewport(x, y, width, height);
 	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
@@ -404,7 +458,7 @@ pub(crate) unsafe fn viewport(gl: &impl GlowContextSource, x: i32, y: i32, width
 		if width < 0 || height < 0 {
 			return;
 		}
-		let maximum_viewport_size = state_cache.read_maximum_viewport_size(gl);
+		let maximum_viewport_size = state_cache.read_maximum_viewport_size(context);
 		if maximum_viewport_size[0] <= 0 || maximum_viewport_size[1] <= 0 {
 			state_cache.viewport.set(None);
 			return;
@@ -414,11 +468,12 @@ pub(crate) unsafe fn viewport(gl: &impl GlowContextSource, x: i32, y: i32, width
 }
 
 /// 가위 상자. (원본 scissor)
-pub(crate) unsafe fn scissor(gl: &impl GlowContextSource, x: i32, y: i32, width: i32, height: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn scissor(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
+	let context = gl.read_opengl("scissor");
 	note_call(|| format!("scissor({:?}, {:?}, {:?}, {:?})", x, y, width, height));
 	unsafe {
-		gl.scissor(x, y, width, height);
+		context.scissor(x, y, width, height);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -433,21 +488,23 @@ pub(crate) unsafe fn scissor(gl: &impl GlowContextSource, x: i32, y: i32, width:
 // 켜고 끄기.
 //==============================================================================
 /// 기능 켜기. (원본 enable)
-pub(crate) unsafe fn enable(gl: &impl GlowContextSource, capability: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn enable(gl: &GlContext, capability: u32) {
+	let context = gl.read_opengl("enable");
 	note_call(|| format!("enable(0x{:X})", capability));
 	unsafe {
-		gl.enable(capability);
+		context.enable(capability);
 	}
 	set_capability(gl, capability, true);
 }
 
 /// 기능 끄기. (원본 disable)
-pub(crate) unsafe fn disable(gl: &impl GlowContextSource, capability: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn disable(gl: &GlContext, capability: u32) {
+	let context = gl.read_opengl("disable");
 	note_call(|| format!("disable(0x{:X})", capability));
 	unsafe {
-		gl.disable(capability);
+		context.disable(capability);
 	}
 	set_capability(gl, capability, false);
 }
@@ -455,7 +512,7 @@ pub(crate) unsafe fn disable(gl: &impl GlowContextSource, capability: u32) {
 //==============================================================================
 /// 기능(깊이, 블렌드 같은) 켜짐을 바꾸고 기억한다.
 //==============================================================================
-fn set_capability(gl: &glow::Context, capability: u32, is_enabled: bool) {
+fn set_capability(gl: &GlContext, capability: u32, is_enabled: bool) {
 	with_state_cache(gl, |state_cache| {
 		if let (Some(state_cache), Some(capability_index)) = (state_cache, GlStateCache::find_capability_index(capability)) {
 			state_cache.capability_list[capability_index].set(Some(is_enabled));
@@ -464,16 +521,17 @@ fn set_capability(gl: &glow::Context, capability: u32, is_enabled: bool) {
 }
 
 /// 기능이 켜졌는지. (원본 isEnabled, 기억한 값으로 답한다)
-pub(crate) unsafe fn is_enabled(gl: &impl GlowContextSource, capability: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn is_enabled(gl: &GlContext, capability: u32) -> bool {
+	let context = gl.read_opengl("is_enabled");
 	with_state_cache(gl, |state_cache| {
 		let (Some(state_cache), Some(capability_index)) = (state_cache, GlStateCache::find_capability_index(capability)) else {
-			return unsafe { gl.is_enabled(capability) };
+			return unsafe { context.is_enabled(capability) };
 		};
 		if let Some(is_enabled) = state_cache.capability_list[capability_index].get() {
 			return is_enabled;
 		}
-		let is_enabled = unsafe { gl.is_enabled(capability) };
+		let is_enabled = unsafe { context.is_enabled(capability) };
 		state_cache.capability_list[capability_index].set(Some(is_enabled));
 		is_enabled
 	})
@@ -483,11 +541,12 @@ pub(crate) unsafe fn is_enabled(gl: &impl GlowContextSource, capability: u32) ->
 // 비우기 색과 색 쓰기. (비우기 색은 0 ~ 1 로 자르지 않고 그대로 기억한다)
 //==============================================================================
 /// 비우기 색. (원본 clearColor)
-pub(crate) unsafe fn clear_color(gl: &impl GlowContextSource, red: f32, green: f32, blue: f32, alpha: f32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn clear_color(gl: &GlContext, red: f32, green: f32, blue: f32, alpha: f32) {
+	let context = gl.read_opengl("clear_color");
 	note_call(|| format!("clear_color({:?}, {:?}, {:?}, {:?})", red, green, blue, alpha));
 	unsafe {
-		gl.clear_color(red, green, blue, alpha);
+		context.clear_color(red, green, blue, alpha);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -497,11 +556,12 @@ pub(crate) unsafe fn clear_color(gl: &impl GlowContextSource, red: f32, green: f
 }
 
 /// 색 쓰기 가림. (원본 colorMask)
-pub(crate) unsafe fn color_mask(gl: &impl GlowContextSource, red: bool, green: bool, blue: bool, alpha: bool) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn color_mask(gl: &GlContext, red: bool, green: bool, blue: bool, alpha: bool) {
+	let context = gl.read_opengl("color_mask");
 	note_call(|| format!("color_mask({:?}, {:?}, {:?}, {:?})", red, green, blue, alpha));
 	unsafe {
-		gl.color_mask(red, green, blue, alpha);
+		context.color_mask(red, green, blue, alpha);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -514,11 +574,12 @@ pub(crate) unsafe fn color_mask(gl: &impl GlowContextSource, red: bool, green: b
 // 섞기.
 //==============================================================================
 /// 섞기 인자. (원본 blendFunc)
-pub(crate) unsafe fn blend_func(gl: &impl GlowContextSource, source_factor: u32, destination_factor: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn blend_func(gl: &GlContext, source_factor: u32, destination_factor: u32) {
+	let context = gl.read_opengl("blend_func");
 	note_call(|| format!("blend_func(0x{:X}, 0x{:X})", source_factor, destination_factor));
 	unsafe {
-		gl.blend_func(source_factor, destination_factor);
+		context.blend_func(source_factor, destination_factor);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -528,11 +589,12 @@ pub(crate) unsafe fn blend_func(gl: &impl GlowContextSource, source_factor: u32,
 }
 
 /// 섞기 인자 따로. (원본 blendFuncSeparate)
-pub(crate) unsafe fn blend_func_separate(gl: &impl GlowContextSource, source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn blend_func_separate(gl: &GlContext, source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) {
+	let context = gl.read_opengl("blend_func_separate");
 	note_call(|| format!("blend_func_separate(0x{:X}, 0x{:X}, 0x{:X}, 0x{:X})", source_rgb, destination_rgb, source_alpha, destination_alpha));
 	unsafe {
-		gl.blend_func_separate(source_rgb, destination_rgb, source_alpha, destination_alpha);
+		context.blend_func_separate(source_rgb, destination_rgb, source_alpha, destination_alpha);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -543,11 +605,12 @@ pub(crate) unsafe fn blend_func_separate(gl: &impl GlowContextSource, source_rgb
 }
 
 /// 섞기 식. (원본 blendEquation)
-pub(crate) unsafe fn blend_equation(gl: &impl GlowContextSource, mode: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn blend_equation(gl: &GlContext, mode: u32) {
+	let context = gl.read_opengl("blend_equation");
 	note_call(|| format!("blend_equation(0x{:X})", mode));
 	unsafe {
-		gl.blend_equation(mode);
+		context.blend_equation(mode);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -557,11 +620,12 @@ pub(crate) unsafe fn blend_equation(gl: &impl GlowContextSource, mode: u32) {
 }
 
 /// 섞기 식 따로. (원본 blendEquationSeparate)
-pub(crate) unsafe fn blend_equation_separate(gl: &impl GlowContextSource, mode_rgb: u32, mode_alpha: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn blend_equation_separate(gl: &GlContext, mode_rgb: u32, mode_alpha: u32) {
+	let context = gl.read_opengl("blend_equation_separate");
 	note_call(|| format!("blend_equation_separate(0x{:X}, 0x{:X})", mode_rgb, mode_alpha));
 	unsafe {
-		gl.blend_equation_separate(mode_rgb, mode_alpha);
+		context.blend_equation_separate(mode_rgb, mode_alpha);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -575,8 +639,8 @@ pub(crate) unsafe fn blend_equation_separate(gl: &impl GlowContextSource, mode_r
 // 잊기. (원본 WebGL2 에 없는 데스크탑 GL 함수가 기억한 값을 바꿀 수 있을 때, 다음에 읽을 때 GL 에 묻는다)
 //==============================================================================
 /// 기억한 값 한 갈래 잊기.
-pub(crate) fn forget(gl: &impl GlowContextSource, part: GlStatePart) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn forget(gl: &GlContext, part: GlStatePart) {
 	note_call(|| format!("forget({:?})", part));
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
@@ -656,11 +720,12 @@ pub(crate) enum GlStatePart {
 // 깊이와 면.
 //==============================================================================
 /// 깊이 쓰기. (원본 depthMask)
-pub(crate) unsafe fn depth_mask(gl: &impl GlowContextSource, value: bool) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn depth_mask(gl: &GlContext, value: bool) {
+	let context = gl.read_opengl("depth_mask");
 	note_call(|| format!("depth_mask({:?})", value));
 	unsafe {
-		gl.depth_mask(value);
+		context.depth_mask(value);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -670,11 +735,12 @@ pub(crate) unsafe fn depth_mask(gl: &impl GlowContextSource, value: bool) {
 }
 
 /// 깊이 견주기. (원본 depthFunc, NEVER ~ ALWAYS)
-pub(crate) unsafe fn depth_func(gl: &impl GlowContextSource, function: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn depth_func(gl: &GlContext, function: u32) {
+	let context = gl.read_opengl("depth_func");
 	note_call(|| format!("depth_func(0x{:X})", function));
 	unsafe {
-		gl.depth_func(function);
+		context.depth_func(function);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -687,11 +753,12 @@ pub(crate) unsafe fn depth_func(gl: &impl GlowContextSource, function: u32) {
 // 스텐실. (앞면과 뒷면을 따로 건 것은 기억하지 않는다)
 //==============================================================================
 /// 스텐실 견주기. (원본 stencilFunc, NEVER ~ ALWAYS)
-pub(crate) unsafe fn stencil_func(gl: &impl GlowContextSource, function: u32, reference: i32, read_mask: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_func(gl: &GlContext, function: u32, reference: i32, read_mask: u32) {
+	let context = gl.read_opengl("stencil_func");
 	note_call(|| format!("stencil_func(0x{:X}, {}, 0x{:X})", function, reference, read_mask));
 	unsafe {
-		gl.stencil_func(function, reference, read_mask);
+		context.stencil_func(function, reference, read_mask);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -701,11 +768,12 @@ pub(crate) unsafe fn stencil_func(gl: &impl GlowContextSource, function: u32, re
 }
 
 /// 한 면의 스텐실 견주기. (원본 stencilFuncSeparate)
-pub(crate) unsafe fn stencil_func_separate(gl: &impl GlowContextSource, face: u32, function: u32, reference: i32, read_mask: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_func_separate(gl: &GlContext, face: u32, function: u32, reference: i32, read_mask: u32) {
+	let context = gl.read_opengl("stencil_func_separate");
 	note_call(|| format!("stencil_func_separate(0x{:X}, 0x{:X}, {}, 0x{:X})", face, function, reference, read_mask));
 	unsafe {
-		gl.stencil_func_separate(face, function, reference, read_mask);
+		context.stencil_func_separate(face, function, reference, read_mask);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -715,11 +783,12 @@ pub(crate) unsafe fn stencil_func_separate(gl: &impl GlowContextSource, face: u3
 }
 
 /// 스텐실 연산. (원본 stencilOp)
-pub(crate) unsafe fn stencil_op(gl: &impl GlowContextSource, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_op(gl: &GlContext, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
+	let context = gl.read_opengl("stencil_op");
 	note_call(|| format!("stencil_op(0x{:X}, 0x{:X}, 0x{:X})", fail_operation, depth_fail_operation, pass_operation));
 	unsafe {
-		gl.stencil_op(fail_operation, depth_fail_operation, pass_operation);
+		context.stencil_op(fail_operation, depth_fail_operation, pass_operation);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -730,11 +799,12 @@ pub(crate) unsafe fn stencil_op(gl: &impl GlowContextSource, fail_operation: u32
 }
 
 /// 한 면의 스텐실 연산. (원본 stencilOpSeparate)
-pub(crate) unsafe fn stencil_op_separate(gl: &impl GlowContextSource, face: u32, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_op_separate(gl: &GlContext, face: u32, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
+	let context = gl.read_opengl("stencil_op_separate");
 	note_call(|| format!("stencil_op_separate(0x{:X}, 0x{:X}, 0x{:X}, 0x{:X})", face, fail_operation, depth_fail_operation, pass_operation));
 	unsafe {
-		gl.stencil_op_separate(face, fail_operation, depth_fail_operation, pass_operation);
+		context.stencil_op_separate(face, fail_operation, depth_fail_operation, pass_operation);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -744,11 +814,12 @@ pub(crate) unsafe fn stencil_op_separate(gl: &impl GlowContextSource, face: u32,
 }
 
 /// 스텐실 쓰기 마스크. (원본 stencilMask)
-pub(crate) unsafe fn stencil_mask(gl: &impl GlowContextSource, write_mask: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_mask(gl: &GlContext, write_mask: u32) {
+	let context = gl.read_opengl("stencil_mask");
 	note_call(|| format!("stencil_mask(0x{:X})", write_mask));
 	unsafe {
-		gl.stencil_mask(write_mask);
+		context.stencil_mask(write_mask);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -758,11 +829,12 @@ pub(crate) unsafe fn stencil_mask(gl: &impl GlowContextSource, write_mask: u32) 
 }
 
 /// 한 면의 스텐실 쓰기 마스크. (원본 stencilMaskSeparate)
-pub(crate) unsafe fn stencil_mask_separate(gl: &impl GlowContextSource, face: u32, write_mask: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn stencil_mask_separate(gl: &GlContext, face: u32, write_mask: u32) {
+	let context = gl.read_opengl("stencil_mask_separate");
 	note_call(|| format!("stencil_mask_separate(0x{:X}, 0x{:X})", face, write_mask));
 	unsafe {
-		gl.stencil_mask_separate(face, write_mask);
+		context.stencil_mask_separate(face, write_mask);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -780,10 +852,11 @@ pub(crate) struct GlStencilState {
 }
 
 /// 스텐실 견주기, 연산, 쓰기 마스크 적어 두기. (원본 readStencilState, apply_stencil_state 로 되돌린다, 기억한 값이면 GL 에 묻지 않는다)
-pub(crate) unsafe fn read_stencil_state(gl: &impl GlowContextSource) -> GlStencilState {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn read_stencil_state(gl: &GlContext) -> GlStencilState {
+	let context = gl.read_opengl("get_parameter_i32");
 	with_state_cache(gl, |state_cache| {
-		let query = |parameter: u32| unsafe { gl.get_parameter_i32(parameter) };
+		let query = |parameter: u32| unsafe { context.get_parameter_i32(parameter) };
 		GlStencilState {
 			function: state_cache.and_then(|state_cache| state_cache.stencil_function.get()).unwrap_or_else(|| (query(glow::STENCIL_FUNC) as u32, query(glow::STENCIL_REF), query(glow::STENCIL_VALUE_MASK) as u32)),
 			operation: state_cache.and_then(|state_cache| state_cache.stencil_operation.get()).unwrap_or_else(|| [query(glow::STENCIL_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_PASS) as u32]),
@@ -793,7 +866,8 @@ pub(crate) unsafe fn read_stencil_state(gl: &impl GlowContextSource) -> GlStenci
 }
 
 /// 적어 둔 스텐실 견주기, 연산, 쓰기 마스크 다시 걸기. (원본 applyStencilState, 같은 값이면 부르지 않는다)
-pub(crate) unsafe fn apply_stencil_state(gl: &impl GlowContextSource, stencil_state: &GlStencilState) {
+#[inline]
+pub(crate) unsafe fn apply_stencil_state(gl: &GlContext, stencil_state: &GlStencilState) {
 	let (function, reference, read_mask) = stencil_state.function;
 	let operation = stencil_state.operation;
 	unsafe {
@@ -811,14 +885,15 @@ pub(crate) unsafe fn apply_stencil_state(gl: &impl GlowContextSource, stencil_st
 
 /// 지금 그리는 판에 스텐실이 있는지. (원본 hasStencilAttachment, 판마다 처음 한 번 GL 에 묻고, 있으면 기억한다, 없으면 부를 때마다 묻는다)
 /// - framebuffer 는 read_draw_framebuffer 의 값이다. (화면이면 None)
-pub(crate) unsafe fn has_stencil_attachment(gl: &impl GlowContextSource, framebuffer: Option<GlFramebuffer>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn has_stencil_attachment(gl: &GlContext, framebuffer: Option<GlFramebuffer>) -> bool {
+	let context = gl.read_opengl("get_framebuffer_attachment_parameter_i32");
 	let is_known = with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_framebuffer_set.borrow().contains(&framebuffer)));
 	if is_known {
 		return true;
 	}
 	let attachment = if framebuffer.is_none() { translate_screen_attachment(gl, glow::DRAW_FRAMEBUFFER, glow::STENCIL) } else { glow::STENCIL_ATTACHMENT };
-	let attachment_type = unsafe { gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) };
+	let attachment_type = unsafe { context.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) };
 	if attachment_type == glow::NONE as i32 {
 		return false;
 	}
@@ -831,8 +906,8 @@ pub(crate) unsafe fn has_stencil_attachment(gl: &impl GlowContextSource, framebu
 }
 
 /// 판의 스텐실에 3D 가 값을 썼다고 적기. (원본 markStencilWritten, 2D 가 다음에 스텐실 자르기를 적기 앞에 비운다, take_stencil_written)
-pub(crate) fn mark_stencil_written(gl: &impl GlowContextSource, framebuffer: Option<GlFramebuffer>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn mark_stencil_written(gl: &GlContext, framebuffer: Option<GlFramebuffer>) {
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.stencil_written_set.borrow_mut().insert(framebuffer);
@@ -842,8 +917,8 @@ pub(crate) fn mark_stencil_written(gl: &impl GlowContextSource, framebuffer: Opt
 
 /// 판의 스텐실에 3D 가 값을 썼는지 읽고 지우기. (원본 takeStencilWritten, 참이면 부른 쪽이 스텐실을 비운다)
 /// - query 는 그리는 판을 모를 때 GL 에 묻는 길이다. (쓴 판이 하나도 없으면 묻지 않는다)
-pub(crate) fn take_stencil_written(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlFramebuffer>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn take_stencil_written(gl: &GlContext, query: impl FnOnce() -> Option<GlFramebuffer>) -> bool {
 	let is_empty = with_state_cache(gl, |state_cache| state_cache.is_none_or(|state_cache| state_cache.stencil_written_set.borrow().is_empty()));
 	if is_empty {
 		return false;
@@ -853,11 +928,12 @@ pub(crate) fn take_stencil_written(gl: &impl GlowContextSource, query: impl FnOn
 }
 
 /// 앞면 감김 방향. (원본 frontFace, CW, CCW)
-pub(crate) unsafe fn front_face(gl: &impl GlowContextSource, mode: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn front_face(gl: &GlContext, mode: u32) {
+	let context = gl.read_opengl("front_face");
 	note_call(|| format!("front_face(0x{:X})", mode));
 	unsafe {
-		gl.front_face(mode);
+		context.front_face(mode);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -867,11 +943,12 @@ pub(crate) unsafe fn front_face(gl: &impl GlowContextSource, mode: u32) {
 }
 
 /// 가리는 면. (원본 cullFace, FRONT, BACK, FRONT_AND_BACK)
-pub(crate) unsafe fn cull_face(gl: &impl GlowContextSource, mode: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn cull_face(gl: &GlContext, mode: u32) {
+	let context = gl.read_opengl("cull_face");
 	note_call(|| format!("cull_face(0x{:X})", mode));
 	unsafe {
-		gl.cull_face(mode);
+		context.cull_face(mode);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -884,11 +961,12 @@ pub(crate) unsafe fn cull_face(gl: &impl GlowContextSource, mode: u32) {
 // 프로그램과 버텍스 어레이. (링크에 실패한 프로그램을 쓰게 하면 GL 이 무시하므로, 링크 결과를 모를 때는 다음에 읽을 때 묻는다)
 //==============================================================================
 /// 프로그램 쓰기. (원본 useProgram)
-pub(crate) unsafe fn use_program(gl: &impl GlowContextSource, program: Option<GlProgram>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn use_program(gl: &GlContext, program: Option<GlProgram>) {
+	let context = gl.read_opengl("use_program");
 	note_call(|| format!("use_program({:?})", program));
 	unsafe {
-		gl.use_program(program);
+		context.use_program(program);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -902,10 +980,11 @@ pub(crate) unsafe fn use_program(gl: &impl GlowContextSource, program: Option<Gl
 }
 
 /// 프로그램 만들기. (지운 이름을 GL 이 다시 주면 그 이름의 링크 결과를 잊는다)
-pub(crate) unsafe fn create_program(gl: &impl GlowContextSource) -> Result<GlProgram, String> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn create_program(gl: &GlContext) -> Result<GlProgram, String> {
+	let context = gl.read_opengl("create_program");
 	note_call(|| String::from("create_program()"));
-	let program = unsafe { gl.create_program() }?;
+	let program = unsafe { context.create_program() }?;
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.program_link_status_table.borrow_mut().remove(&program);
@@ -915,11 +994,12 @@ pub(crate) unsafe fn create_program(gl: &impl GlowContextSource) -> Result<GlPro
 }
 
 /// 프로그램 링크. (원본 linkProgram, 다시 링크하면 결과를 다시 알아내야 한다)
-pub(crate) unsafe fn link_program(gl: &impl GlowContextSource, program: GlProgram) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn link_program(gl: &GlContext, program: GlProgram) {
+	let context = gl.read_opengl("link_program");
 	note_call(|| format!("link_program({:?})", program));
 	unsafe {
-		gl.link_program(program);
+		context.link_program(program);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -929,9 +1009,10 @@ pub(crate) unsafe fn link_program(gl: &impl GlowContextSource, program: GlProgra
 }
 
 /// 링크 결과 묻기. (원본 getProgramParameter(LINK_STATUS), 물은 것을 보고 기억한다)
-pub(crate) unsafe fn get_program_link_status(gl: &impl GlowContextSource, program: GlProgram) -> bool {
-	let gl = gl.read_glow_context();
-	let is_linked = unsafe { gl.get_program_link_status(program) };
+#[inline]
+pub(crate) unsafe fn get_program_link_status(gl: &GlContext, program: GlProgram) -> bool {
+	let context = gl.read_opengl("get_program_link_status");
+	let is_linked = unsafe { context.get_program_link_status(program) };
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			let mut program_link_status_table = state_cache.program_link_status_table.borrow_mut();
@@ -944,11 +1025,12 @@ pub(crate) unsafe fn get_program_link_status(gl: &impl GlowContextSource, progra
 }
 
 /// 프로그램 지우기. (원본 deleteProgram, 쓰는 중인 것은 지워도 계속 쓰이고, 다시 쓰게 하면 GL 이 무시한다)
-pub(crate) unsafe fn delete_program(gl: &impl GlowContextSource, program: GlProgram) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn delete_program(gl: &GlContext, program: GlProgram) {
+	let context = gl.read_opengl("delete_program");
 	note_call(|| format!("delete_program({:?})", program));
 	unsafe {
-		gl.delete_program(program);
+		context.delete_program(program);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -958,11 +1040,12 @@ pub(crate) unsafe fn delete_program(gl: &impl GlowContextSource, program: GlProg
 }
 
 /// 버텍스 어레이 묶기. (원본 bindVertexArray)
-pub(crate) unsafe fn bind_vertex_array(gl: &impl GlowContextSource, vertex_array: Option<GlVertexArray>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArray>) {
+	let context = gl.read_opengl("bind_vertex_array");
 	note_call(|| format!("bind_vertex_array({:?})", vertex_array));
 	unsafe {
-		gl.bind_vertex_array(vertex_array);
+		context.bind_vertex_array(vertex_array);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -976,10 +1059,11 @@ pub(crate) unsafe fn bind_vertex_array(gl: &impl GlowContextSource, vertex_array
 }
 
 /// 버텍스 어레이 만들기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
-pub(crate) unsafe fn create_vertex_array(gl: &impl GlowContextSource) -> Result<GlVertexArray, String> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn create_vertex_array(gl: &GlContext) -> Result<GlVertexArray, String> {
+	let context = gl.read_opengl("create_vertex_array");
 	note_call(|| String::from("create_vertex_array()"));
-	let vertex_array = unsafe { gl.create_vertex_array() }?;
+	let vertex_array = unsafe { context.create_vertex_array() }?;
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_vertex_array_set.borrow_mut().remove(&vertex_array);
@@ -989,11 +1073,12 @@ pub(crate) unsafe fn create_vertex_array(gl: &impl GlowContextSource) -> Result<
 }
 
 /// 버텍스 어레이 지우기. (원본 deleteVertexArray, 묶인 것을 지우면 GL 이 기본으로 되돌린다)
-pub(crate) unsafe fn delete_vertex_array(gl: &impl GlowContextSource, vertex_array: GlVertexArray) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn delete_vertex_array(gl: &GlContext, vertex_array: GlVertexArray) {
+	let context = gl.read_opengl("delete_vertex_array");
 	note_call(|| format!("delete_vertex_array({:?})", vertex_array));
 	unsafe {
-		gl.delete_vertex_array(vertex_array);
+		context.delete_vertex_array(vertex_array);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -1009,11 +1094,12 @@ pub(crate) unsafe fn delete_vertex_array(gl: &impl GlowContextSource, vertex_arr
 // 버퍼. (ARRAY_BUFFER 묶음만 기억한다, 버퍼는 ELEMENT_ARRAY_BUFFER 와 그 밖의 대상 사이를 오가며 묶지 못한다, 어기면 WebGL 이 무시한다)
 //==============================================================================
 /// 버퍼 묶기. (원본 bindBuffer)
-pub(crate) unsafe fn bind_buffer(gl: &impl GlowContextSource, target: u32, buffer: Option<GlBuffer>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlBuffer>) {
+	let context = gl.read_opengl("bind_buffer");
 	note_call(|| format!("bind_buffer(0x{:X}, {:?})", target, buffer));
 	unsafe {
-		gl.bind_buffer(target, buffer);
+		context.bind_buffer(target, buffer);
 	}
 	if !BUFFER_TARGET_LIST.contains(&target) {
 		return;
@@ -1041,10 +1127,11 @@ pub(crate) unsafe fn bind_buffer(gl: &impl GlowContextSource, target: u32, buffe
 
 /// 버퍼 만들기. (지운 이름을 GL 이 다시 주면 지운 기억과 처음 묶은 대상을 뺀다)
 #[track_caller]
-pub(crate) unsafe fn create_buffer(gl: &impl GlowContextSource) -> Result<GlBuffer, String> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn create_buffer(gl: &GlContext) -> Result<GlBuffer, String> {
+	let context = gl.read_opengl("create_buffer");
 	note_call(|| String::from("create_buffer()"));
-	let buffer = unsafe { gl.create_buffer() }?;
+	let buffer = unsafe { context.create_buffer() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Buffer(buffer), crate::core::gpumemorytracker::GpuMemoryKind::Buffer);
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -1056,12 +1143,13 @@ pub(crate) unsafe fn create_buffer(gl: &impl GlowContextSource) -> Result<GlBuff
 }
 
 /// 버퍼 지우기. (원본 deleteBuffer, ARRAY_BUFFER 에 묶인 것을 지우면 GL 이 풀어 준다)
-pub(crate) unsafe fn delete_buffer(gl: &impl GlowContextSource, buffer: GlBuffer) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn delete_buffer(gl: &GlContext, buffer: GlBuffer) {
+	let context = gl.read_opengl("delete_buffer");
 	note_call(|| format!("delete_buffer({:?})", buffer));
 	crate::core::gpumemorytracker::unregister(crate::core::gpumemorytracker::GpuMemoryKey::Buffer(buffer));
 	unsafe {
-		gl.delete_buffer(buffer);
+		context.delete_buffer(buffer);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -1089,17 +1177,18 @@ pub(crate) fn read_texture_call_count() -> (u32, u32) {
 }
 
 /// 활성 텍스처 유닛. (원본 activeTexture, TEXTURE0 + 번호)
-pub(crate) unsafe fn active_texture(gl: &impl GlowContextSource, texture_unit: u32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn active_texture(gl: &GlContext, texture_unit: u32) {
+	let context = gl.read_opengl("active_texture");
 	#[cfg(test)]
 	TEXTURE_CALL_COUNT.with(|count| count.set((count.get().0 + 1, count.get().1)));
 	note_call(|| format!("active_texture(0x{:X})", texture_unit));
 	unsafe {
-		gl.active_texture(texture_unit);
+		context.active_texture(texture_unit);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			let maximum_texture_unit_count = state_cache.read_constant_parameter(gl, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS).max(0) as u32;
+			let maximum_texture_unit_count = state_cache.read_constant_parameter(context, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS).max(0) as u32;
 			let is_valid = texture_unit >= glow::TEXTURE0 && texture_unit < glow::TEXTURE0 + maximum_texture_unit_count;
 			state_cache.active_texture.set(if is_valid { Some(texture_unit) } else { None });
 		}
@@ -1107,13 +1196,14 @@ pub(crate) unsafe fn active_texture(gl: &impl GlowContextSource, texture_unit: u
 }
 
 /// 텍스처 묶기. (원본 bindTexture, 텍스처는 처음 묶은 대상에만 묶인다)
-pub(crate) unsafe fn bind_texture(gl: &impl GlowContextSource, target: u32, texture: Option<GlTexture>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn bind_texture(gl: &GlContext, target: u32, texture: Option<GlTexture>) {
+	let context = gl.read_opengl("bind_texture");
 	#[cfg(test)]
 	TEXTURE_CALL_COUNT.with(|count| count.set((count.get().0, count.get().1 + 1)));
 	note_call(|| format!("bind_texture(0x{:X}, {:?})", target, texture));
 	unsafe {
-		gl.bind_texture(target, texture);
+		context.bind_texture(target, texture);
 	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
@@ -1153,10 +1243,11 @@ pub(crate) unsafe fn bind_texture(gl: &impl GlowContextSource, target: u32, text
 
 /// 텍스처 만들기. (지운 이름을 GL 이 다시 주면 지운 기억과 처음 묶은 대상을 뺀다)
 #[track_caller]
-pub(crate) unsafe fn create_texture(gl: &impl GlowContextSource) -> Result<GlTexture, String> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn create_texture(gl: &GlContext) -> Result<GlTexture, String> {
+	let context = gl.read_opengl("create_texture");
 	note_call(|| String::from("create_texture()"));
-	let texture = unsafe { gl.create_texture() }?;
+	let texture = unsafe { context.create_texture() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture), crate::core::gpumemorytracker::GpuMemoryKind::Texture);
 	crate::core::compressedtexture::forget_two_channel_texture(texture);
 	with_state_cache(gl, |state_cache| {
@@ -1169,12 +1260,13 @@ pub(crate) unsafe fn create_texture(gl: &impl GlowContextSource) -> Result<GlTex
 }
 
 /// 텍스처 지우기. (원본 deleteTexture, 묶인 것을 지우면 GL 이 그 유닛에서 풀어 준다)
-pub(crate) unsafe fn delete_texture(gl: &impl GlowContextSource, texture: GlTexture) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn delete_texture(gl: &GlContext, texture: GlTexture) {
+	let context = gl.read_opengl("delete_texture");
 	note_call(|| format!("delete_texture({:?})", texture));
 	crate::core::gpumemorytracker::unregister(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture));
 	unsafe {
-		gl.delete_texture(texture);
+		context.delete_texture(texture);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -1192,11 +1284,12 @@ pub(crate) unsafe fn delete_texture(gl: &impl GlowContextSource, texture: GlText
 // 픽셀 올리기와 읽기 설정.
 //==============================================================================
 /// 픽셀 저장 설정. (원본 pixelStorei)
-pub(crate) unsafe fn pixel_store_i32(gl: &impl GlowContextSource, parameter: u32, value: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn pixel_store_i32(gl: &GlContext, parameter: u32, value: i32) {
+	let context = gl.read_opengl("pixel_store_i32");
 	note_call(|| format!("pixel_store_i32(0x{:X}, {:?})", parameter, value));
 	unsafe {
-		gl.pixel_store_i32(parameter, value);
+		context.pixel_store_i32(parameter, value);
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
@@ -1217,17 +1310,18 @@ pub(crate) unsafe fn pixel_store_i32(gl: &impl GlowContextSource, parameter: u32
 // 읽기. (기억한 값으로 답하고 모르면 GL 에 한 번 묻고 기억한다)
 //==============================================================================
 /// 정수 하나 읽기. (원본 getParameter)
-pub(crate) unsafe fn get_parameter_i32(gl: &impl GlowContextSource, parameter: u32) -> i32 {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
+	let context = gl.read_opengl("get_parameter_i32");
 	with_state_cache(gl, |state_cache| {
-		let query = || unsafe { gl.get_parameter_i32(parameter) };
+		let query = || unsafe { context.get_parameter_i32(parameter) };
 		let Some(state_cache) = state_cache else {
 			return query();
 		};
 		match parameter {
 			glow::BLEND_SRC_RGB | glow::BLEND_DST_RGB | glow::BLEND_SRC_ALPHA | glow::BLEND_DST_ALPHA => {
 				let blend_factors = state_cache.blend_factors.get().unwrap_or_else(|| {
-					let blend_factors = unsafe { [gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32, gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32, gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32, gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32] };
+					let blend_factors = unsafe { [context.get_parameter_i32(glow::BLEND_SRC_RGB) as u32, context.get_parameter_i32(glow::BLEND_DST_RGB) as u32, context.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32, context.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32] };
 					state_cache.blend_factors.set(Some(blend_factors));
 					blend_factors
 				});
@@ -1241,7 +1335,7 @@ pub(crate) unsafe fn get_parameter_i32(gl: &impl GlowContextSource, parameter: u
 			}
 			glow::BLEND_EQUATION_RGB | glow::BLEND_EQUATION_ALPHA => {
 				let blend_equations = state_cache.blend_equations.get().unwrap_or_else(|| {
-					let blend_equations = unsafe { [gl.get_parameter_i32(glow::BLEND_EQUATION_RGB) as u32, gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32] };
+					let blend_equations = unsafe { [context.get_parameter_i32(glow::BLEND_EQUATION_RGB) as u32, context.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32] };
 					state_cache.blend_equations.set(Some(blend_equations));
 					blend_equations
 				});
@@ -1250,7 +1344,7 @@ pub(crate) unsafe fn get_parameter_i32(gl: &impl GlowContextSource, parameter: u
 			glow::DEPTH_FUNC => remember_u32(&state_cache.depth_function, query) as i32,
 			glow::FRONT_FACE => remember_u32(&state_cache.front_face, query) as i32,
 			glow::CULL_FACE_MODE => remember_u32(&state_cache.cull_face_mode, query) as i32,
-			glow::ACTIVE_TEXTURE => state_cache.read_active_texture(gl) as i32,
+			glow::ACTIVE_TEXTURE => state_cache.read_active_texture(context) as i32,
 			glow::PACK_ALIGNMENT | glow::UNPACK_ALIGNMENT => {
 				if let Some(value) = state_cache.pixel_store_table.borrow().get(&parameter) {
 					return *value;
@@ -1259,7 +1353,7 @@ pub(crate) unsafe fn get_parameter_i32(gl: &impl GlowContextSource, parameter: u
 				state_cache.pixel_store_table.borrow_mut().insert(parameter, value);
 				value
 			}
-			_ if CONSTANT_PARAMETER_LIST.contains(&parameter) => state_cache.read_constant_parameter(gl, parameter),
+			_ if CONSTANT_PARAMETER_LIST.contains(&parameter) => state_cache.read_constant_parameter(context, parameter),
 			_ => query(),
 		}
 	})
@@ -1278,35 +1372,37 @@ fn remember_u32(cell: &Cell<Option<u32>>, query: impl FnOnce() -> i32) -> u32 {
 }
 
 /// 참 거짓 하나 읽기. (원본 getParameter)
-pub(crate) unsafe fn get_parameter_bool(gl: &impl GlowContextSource, parameter: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn get_parameter_bool(gl: &GlContext, parameter: u32) -> bool {
+	let context = gl.read_opengl("get_parameter_bool");
 	with_state_cache(gl, |state_cache| match (state_cache, parameter) {
 		(Some(state_cache), glow::DEPTH_WRITEMASK) => {
 			if let Some(value) = state_cache.depth_write_mask.get() {
 				return value;
 			}
-			let value = unsafe { gl.get_parameter_bool(parameter) };
+			let value = unsafe { context.get_parameter_bool(parameter) };
 			state_cache.depth_write_mask.set(Some(value));
 			value
 		}
-		_ => unsafe { gl.get_parameter_bool(parameter) },
+		_ => unsafe { context.get_parameter_bool(parameter) },
 	})
 }
 
 /// 정수 여럿 읽기. (원본 getParameter, VIEWPORT, SCISSOR_BOX, MAX_VIEWPORT_DIMS)
-pub(crate) unsafe fn get_parameter_i32_slice(gl: &impl GlowContextSource, parameter: u32, out: &mut [i32]) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn get_parameter_i32_slice(gl: &GlContext, parameter: u32, out: &mut [i32]) {
+	let context = gl.read_opengl("get_parameter_i32_slice");
 	with_state_cache(gl, |state_cache| {
 		let cell = match (state_cache, parameter) {
 			(Some(state_cache), glow::VIEWPORT) if out.len() >= 4 => &state_cache.viewport,
 			(Some(state_cache), glow::SCISSOR_BOX) if out.len() >= 4 => &state_cache.scissor_box,
 			(Some(state_cache), glow::MAX_VIEWPORT_DIMS) if out.len() >= 2 => {
-				out[..2].copy_from_slice(&state_cache.read_maximum_viewport_size(gl));
+				out[..2].copy_from_slice(&state_cache.read_maximum_viewport_size(context));
 				return;
 			}
 			_ => {
 				unsafe {
-					gl.get_parameter_i32_slice(parameter, out);
+					context.get_parameter_i32_slice(parameter, out);
 				}
 				return;
 			}
@@ -1314,7 +1410,7 @@ pub(crate) unsafe fn get_parameter_i32_slice(gl: &impl GlowContextSource, parame
 		let value = cell.get().unwrap_or_else(|| {
 			let mut value = [0i32; 4];
 			unsafe {
-				gl.get_parameter_i32_slice(parameter, &mut value);
+				context.get_parameter_i32_slice(parameter, &mut value);
 			}
 			cell.set(Some(value));
 			value
@@ -1324,19 +1420,20 @@ pub(crate) unsafe fn get_parameter_i32_slice(gl: &impl GlowContextSource, parame
 }
 
 /// 실수 여럿 읽기. (원본 getParameter, COLOR_CLEAR_VALUE)
-pub(crate) unsafe fn get_parameter_f32_slice(gl: &impl GlowContextSource, parameter: u32, out: &mut [f32]) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn get_parameter_f32_slice(gl: &GlContext, parameter: u32, out: &mut [f32]) {
+	let context = gl.read_opengl("get_parameter_f32_slice");
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache.filter(|_| parameter == glow::COLOR_CLEAR_VALUE && out.len() >= 4) else {
 			unsafe {
-				gl.get_parameter_f32_slice(parameter, out);
+				context.get_parameter_f32_slice(parameter, out);
 			}
 			return;
 		};
 		let value = state_cache.clear_color.get().unwrap_or_else(|| {
 			let mut value = [0f32; 4];
 			unsafe {
-				gl.get_parameter_f32_slice(parameter, &mut value);
+				context.get_parameter_f32_slice(parameter, &mut value);
 			}
 			state_cache.clear_color.set(Some(value));
 			value
@@ -1346,14 +1443,15 @@ pub(crate) unsafe fn get_parameter_f32_slice(gl: &impl GlowContextSource, parame
 }
 
 /// 참 거짓 넷 읽기. (원본 getParameter, COLOR_WRITEMASK)
-pub(crate) unsafe fn get_parameter_bool_array<const N: usize>(gl: &impl GlowContextSource, parameter: u32) -> [bool; N] {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn get_parameter_bool_array<const N: usize>(gl: &GlContext, parameter: u32) -> [bool; N] {
+	let context = gl.read_opengl("get_parameter_bool_array");
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache.filter(|_| parameter == glow::COLOR_WRITEMASK && N == 4) else {
-			return unsafe { gl.get_parameter_bool_array::<N>(parameter) };
+			return unsafe { context.get_parameter_bool_array::<N>(parameter) };
 		};
 		let value = state_cache.color_write_mask.get().unwrap_or_else(|| {
-			let value = unsafe { gl.get_parameter_bool_array::<4>(parameter) };
+			let value = unsafe { context.get_parameter_bool_array::<4>(parameter) };
 			state_cache.color_write_mask.set(Some(value));
 			value
 		});
@@ -1364,8 +1462,8 @@ pub(crate) unsafe fn get_parameter_bool_array<const N: usize>(gl: &impl GlowCont
 }
 
 /// 그리는 프레임 버퍼 읽기. (원본 getDrawFramebuffer, 기본 프레임 버퍼면 None, query 는 모를 때 GL 에 묻는 길)
-pub(crate) fn read_draw_framebuffer(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlFramebuffer>) -> Option<GlFramebuffer> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_draw_framebuffer(gl: &GlContext, query: impl FnOnce() -> Option<GlFramebuffer>) -> Option<GlFramebuffer> {
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return query();
@@ -1385,8 +1483,8 @@ pub(crate) fn read_draw_framebuffer(gl: &impl GlowContextSource, query: impl FnO
 }
 
 /// 읽는 프레임 버퍼 읽기. (원본 getParameter(READ_FRAMEBUFFER_BINDING), 기본 프레임 버퍼면 None)
-pub(crate) fn read_reading_framebuffer(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlFramebuffer>) -> Option<GlFramebuffer> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_reading_framebuffer(gl: &GlContext, query: impl FnOnce() -> Option<GlFramebuffer>) -> Option<GlFramebuffer> {
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return query();
@@ -1420,8 +1518,8 @@ fn hide_screen_framebuffer(state_cache: &GlStateCache, framebuffer: Option<GlFra
 // - 화면 판을 읽는 호출(read_pixels, copy_tex_image_2d 같은 것)은 with_screen_read 가 그 영역을 먼저 푼 판에서 읽게 한다. (멀티샘플 판은 바로 읽을 수 없다)
 //==============================================================================
 /// 화면 판 달기. (None 이면 떼고, 기본 프레임 버퍼 묶기가 다시 창을 묶는다)
-pub(crate) fn set_screen_framebuffer(gl: &impl GlowContextSource, screen_framebuffer: Option<GlFramebuffer>, screen_read_resolver: Option<ScreenReadResolver>) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn set_screen_framebuffer(gl: &GlContext, screen_framebuffer: Option<GlFramebuffer>, screen_read_resolver: Option<ScreenReadResolver>) {
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return;
@@ -1432,14 +1530,15 @@ pub(crate) fn set_screen_framebuffer(gl: &impl GlowContextSource, screen_framebu
 }
 
 /// 단 화면 판 읽기. (없으면 None)
-pub(crate) fn read_screen_framebuffer(gl: &impl GlowContextSource) -> Option<GlFramebuffer> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_screen_framebuffer(gl: &GlContext) -> Option<GlFramebuffer> {
 	with_state_cache(gl, |state_cache| state_cache.and_then(|state_cache| state_cache.screen_framebuffer.get()))
 }
 
 /// 대상에 화면 판이 묶여 있는지. (READ_FRAMEBUFFER 는 읽기 묶음, 나머지는 그리기 묶음을 본다)
-pub(crate) fn is_screen_framebuffer_bound(gl: &impl GlowContextSource, target: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_screen_framebuffer_bound(gl: &GlContext, target: u32) -> bool {
+	let context = gl.read_opengl("get_parameter_framebuffer");
 	let Some(screen_framebuffer) = read_screen_framebuffer(gl) else {
 		return false;
 	};
@@ -1467,15 +1566,15 @@ pub(crate) fn is_screen_framebuffer_bound(gl: &impl GlowContextSource, target: u
 			Some(framebuffer) => {
 				framebuffer
 			}
-			None => unsafe { gl.get_parameter_framebuffer(binding_parameter) },
+			None => unsafe { context.get_parameter_framebuffer(binding_parameter) },
 		}
 	});
 	bound_framebuffer == Some(screen_framebuffer)
 }
 
 /// 화면 판을 읽는 호출 감싸기. (읽기 묶음이 화면 판이면 그 영역을 푼 판을 읽기 묶음으로 두고 부른 뒤 화면 판으로 되돌린다, 아니면 그대로 부른다)
-pub(crate) unsafe fn with_screen_read<R>(gl: &impl GlowContextSource, x: i32, y: i32, width: i32, height: i32, read_function: impl FnOnce() -> R) -> R {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn with_screen_read<R>(gl: &GlContext, x: i32, y: i32, width: i32, height: i32, read_function: impl FnOnce() -> R) -> R {
 	if !is_screen_framebuffer_bound(gl, glow::READ_FRAMEBUFFER) {
 		return read_function();
 	}
@@ -1503,7 +1602,8 @@ pub(crate) unsafe fn with_screen_read<R>(gl: &impl GlowContextSource, x: i32, y:
 }
 
 /// 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임 이름으로. (대상에 화면 판이 묶였을 때, BACK 과 COLOR 는 COLOR_ATTACHMENT0, DEPTH 는 DEPTH_ATTACHMENT, STENCIL 은 STENCIL_ATTACHMENT)
-pub(crate) fn translate_screen_attachment(gl: &impl GlowContextSource, target: u32, attachment: u32) -> u32 {
+#[inline]
+pub(crate) fn translate_screen_attachment(gl: &GlContext, target: u32, attachment: u32) -> u32 {
 	if !is_screen_framebuffer_bound(gl, target) {
 		return attachment;
 	}
@@ -1524,8 +1624,8 @@ pub(crate) fn translate_screen_attachment(gl: &impl GlowContextSource, target: u
 }
 
 /// 쓰는 프로그램 읽기. (원본 getParameter(CURRENT_PROGRAM))
-pub(crate) fn read_program(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlProgram>) -> Option<GlProgram> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_program(gl: &GlContext, query: impl FnOnce() -> Option<GlProgram>) -> Option<GlProgram> {
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return query();
@@ -1540,8 +1640,8 @@ pub(crate) fn read_program(gl: &impl GlowContextSource, query: impl FnOnce() -> 
 }
 
 /// 묶인 버텍스 어레이 읽기. (원본 getParameter(VERTEX_ARRAY_BINDING))
-pub(crate) fn read_vertex_array(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlVertexArray>) -> Option<GlVertexArray> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_vertex_array(gl: &GlContext, query: impl FnOnce() -> Option<GlVertexArray>) -> Option<GlVertexArray> {
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return query();
@@ -1556,13 +1656,14 @@ pub(crate) fn read_vertex_array(gl: &impl GlowContextSource, query: impl FnOnce(
 }
 
 /// 활성 유닛에 묶인 2D 텍스처 읽기. (원본 getParameter(TEXTURE_BINDING_2D))
-pub(crate) fn read_texture_binding_2d(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlTexture>) -> Option<GlTexture> {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn read_texture_binding_2d(gl: &GlContext, query: impl FnOnce() -> Option<GlTexture>) -> Option<GlTexture> {
+	let context = gl.read_opengl("get_parameter_i32");
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return query();
 		};
-		let key = (state_cache.read_active_texture(gl) - glow::TEXTURE0) * 4;
+		let key = (state_cache.read_active_texture(context) - glow::TEXTURE0) * 4;
 		if let Some(texture) = state_cache.texture_binding_table.borrow().get(&key) {
 			return *texture;
 		}
@@ -1576,26 +1677,26 @@ pub(crate) fn read_texture_binding_2d(gl: &impl GlowContextSource, query: impl F
 // 견주기. (기억한 값이 같을 때만 참, 모르면 거짓, 부르는 쪽이 같은 값 호출을 건너뛸 때)
 //==============================================================================
 /// 그 프로그램을 쓰는 중인지. (원본 isProgramInUse)
-pub(crate) fn is_program_in_use(gl: &impl GlowContextSource, program: Option<GlProgram>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_program_in_use(gl: &GlContext, program: Option<GlProgram>) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.program.get() == Some(program)))
 }
 
 /// 그 버텍스 어레이가 묶였는지. (원본 isVertexArrayBound)
-pub(crate) fn is_vertex_array_bound(gl: &impl GlowContextSource, vertex_array: Option<GlVertexArray>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_vertex_array_bound(gl: &GlContext, vertex_array: Option<GlVertexArray>) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.vertex_array.get() == Some(vertex_array)))
 }
 
 /// ARRAY_BUFFER 에 그 버퍼가 묶였는지. (원본 isArrayBufferBound)
-pub(crate) fn is_array_buffer_bound(gl: &impl GlowContextSource, buffer: Option<GlBuffer>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_array_buffer_bound(gl: &GlContext, buffer: Option<GlBuffer>) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.array_buffer.get() == Some(buffer)))
 }
 
 /// 기능이 그렇게 켜졌거나 꺼졌는지. (원본 isCapabilitySet, GL 에 묻지 않는다)
-pub(crate) fn is_capability_set(gl: &impl GlowContextSource, capability: u32, is_enabled: bool) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_capability_set(gl: &GlContext, capability: u32, is_enabled: bool) -> bool {
 	let Some(capability_index) = GlStateCache::find_capability_index(capability) else {
 		return false;
 	};
@@ -1603,38 +1704,38 @@ pub(crate) fn is_capability_set(gl: &impl GlowContextSource, capability: u32, is
 }
 
 /// 섞기 인자가 그것인지. (원본 isBlendFunction, blend_func 로 건 꼴, RGB 와 알파가 같은 인자)
-pub(crate) fn is_blend_function(gl: &impl GlowContextSource, source_factor: u32, destination_factor: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_blend_function(gl: &GlContext, source_factor: u32, destination_factor: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.blend_factors.get() == Some([source_factor, destination_factor, source_factor, destination_factor])))
 }
 
 /// 섞기 식이 그것인지. (원본 isBlendEquation, RGB 와 알파가 같은 식)
-pub(crate) fn is_blend_equation(gl: &impl GlowContextSource, mode: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_blend_equation(gl: &GlContext, mode: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.blend_equations.get() == Some([mode, mode])))
 }
 
 /// 뷰포트가 그것인지. (원본 isViewport, GL 에 묻지 않는다)
-pub(crate) fn is_viewport(gl: &impl GlowContextSource, x: i32, y: i32, width: i32, height: i32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_viewport(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.viewport.get() == Some([x, y, width, height])))
 }
 
 /// 색 쓰기 가림이 그것인지. (GL 에 묻지 않는다, 데스크탑 기본 프레임버퍼에 알파를 쓰지 않는 Graphic 의 색 쓰기 마스크가 견준다)
-pub(crate) fn is_color_mask(gl: &impl GlowContextSource, red: bool, green: bool, blue: bool, alpha: bool) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_color_mask(gl: &GlContext, red: bool, green: bool, blue: bool, alpha: bool) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.color_write_mask.get() == Some([red, green, blue, alpha])))
 }
 
 /// 활성 텍스처 유닛이 그것인지. (원본 isActiveTexture, TEXTURE0 + 번호)
-pub(crate) fn is_active_texture(gl: &impl GlowContextSource, texture_unit: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_active_texture(gl: &GlContext, texture_unit: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.active_texture.get() == Some(texture_unit)))
 }
 
 /// 그 유닛과 대상에 그 텍스처가 묶였는지. (원본 isTextureBound)
-pub(crate) fn is_texture_bound(gl: &impl GlowContextSource, texture_unit: u32, target: u32, texture: Option<GlTexture>) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_texture_bound(gl: &GlContext, texture_unit: u32, target: u32, texture: Option<GlTexture>) -> bool {
 	let Some(texture_target_index) = TEXTURE_TARGET_LIST.iter().position(|&value| value == target) else {
 		return false;
 	};
@@ -1646,39 +1747,39 @@ pub(crate) fn is_texture_bound(gl: &impl GlowContextSource, texture_unit: u32, t
 }
 
 /// 스텐실 견주기가 그것인지. (원본 isStencilFunction)
-pub(crate) fn is_stencil_function(gl: &impl GlowContextSource, function: u32, reference: i32, read_mask: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_stencil_function(gl: &GlContext, function: u32, reference: i32, read_mask: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get() == Some((function, reference, read_mask))))
 }
 
 /// 스텐실 연산이 그것인지. (원본 isStencilOperation)
-pub(crate) fn is_stencil_operation(gl: &impl GlowContextSource, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_stencil_operation(gl: &GlContext, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_operation.get() == Some([fail_operation, depth_fail_operation, pass_operation])))
 }
 
 /// 스텐실 쓰기 마스크가 그것인지. (원본 isStencilMask)
-pub(crate) fn is_stencil_mask(gl: &impl GlowContextSource, write_mask: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_stencil_mask(gl: &GlContext, write_mask: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_write_mask.get() == Some(write_mask)))
 }
 
 /// 스텐실 견주기, 연산, 마스크 가운데 하나라도 건 적이 있는지. (처음 값인 3D 그리기가 스텐실 함수를 부르지 않는지 보는 시험이 쓴다)
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) fn is_stencil_known(gl: &impl GlowContextSource) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_stencil_known(gl: &GlContext) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get().is_some() || state_cache.stencil_operation.get().is_some() || state_cache.stencil_write_mask.get().is_some()))
 }
 
 /// 앞면 감김이 그것인지. (원본 isFrontFace)
-pub(crate) fn is_front_face(gl: &impl GlowContextSource, mode: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_front_face(gl: &GlContext, mode: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.front_face.get() == Some(mode)))
 }
 
 /// 가리는 면이 그것인지. (원본 isCullFace)
-pub(crate) fn is_cull_face(gl: &impl GlowContextSource, mode: u32) -> bool {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn is_cull_face(gl: &GlContext, mode: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.cull_face_mode.get() == Some(mode)))
 }
 
@@ -1841,14 +1942,14 @@ fn collect_check_mismatch_list(gl: &glow::Context, state_cache: &GlStateCache) -
 }
 
 /// 그리기 앞 견주기. (검사 모드일 때만, 어긋나면 표준 오류에 그 갈래와 앞의 상태 호출 차례를 남긴다)
-pub(crate) fn check_before_draw(gl: &impl GlowContextSource, draw_name: &str) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) fn check_before_draw(gl: &GlContext, draw_name: &str) {
 	if !is_check_enabled() {
 		return;
 	}
 	let mismatch_list = with_state_cache(gl, |state_cache| match state_cache {
 		Some(state_cache) => {
-			collect_check_mismatch_list(gl, state_cache)
+			collect_check_mismatch_list(gl.read_opengl("get_parameter_i32"), state_cache)
 		}
 		None => {
 			Vec::new()
@@ -1885,31 +1986,34 @@ pub(crate) fn check_before_draw(gl: &impl GlowContextSource, draw_name: &str) {
 // 그리기. (검사 모드일 때 그리기 앞에 견준다, 꺼져 있으면 GL 을 그대로 부른다)
 //==============================================================================
 /// 배열 그리기. (glow draw_arrays)
-pub(crate) unsafe fn draw_arrays(gl: &impl GlowContextSource, mode: u32, first: i32, count: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn draw_arrays(gl: &GlContext, mode: u32, first: i32, count: i32) {
+	let context = gl.read_opengl("draw_arrays");
 	check_before_draw(gl, "draw_arrays");
 	unsafe {
-		gl.draw_arrays(mode, first, count);
+		context.draw_arrays(mode, first, count);
 	}
 }
 
 /// 배열 여럿 그리기. (glow draw_arrays_instanced)
-pub(crate) unsafe fn draw_arrays_instanced(gl: &impl GlowContextSource, mode: u32, first: i32, count: i32, instance_count: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn draw_arrays_instanced(gl: &GlContext, mode: u32, first: i32, count: i32, instance_count: i32) {
+	let context = gl.read_opengl("draw_arrays_instanced");
 	check_before_draw(gl, "draw_arrays_instanced");
 	unsafe {
-		gl.draw_arrays_instanced(mode, first, count, instance_count);
+		context.draw_arrays_instanced(mode, first, count, instance_count);
 	}
 }
 
 /// 인덱스 그리기. (glow draw_elements)
-pub(crate) unsafe fn draw_elements(gl: &impl GlowContextSource, mode: u32, count: i32, element_type: u32, offset: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn draw_elements(gl: &GlContext, mode: u32, count: i32, element_type: u32, offset: i32) {
+	let context = gl.read_opengl("draw_elements");
 	#[cfg(test)]
 	DRAW_RECORD.with(|record| record.borrow_mut().0 += 1);
 	check_before_draw(gl, "draw_elements");
 	unsafe {
-		gl.draw_elements(mode, count, element_type, offset);
+		context.draw_elements(mode, count, element_type, offset);
 	}
 }
 
@@ -1926,13 +2030,14 @@ pub(crate) fn take_draw_record() -> (u32, Vec<i32>) {
 }
 
 /// 인덱스 여럿 그리기. (glow draw_elements_instanced)
-pub(crate) unsafe fn draw_elements_instanced(gl: &impl GlowContextSource, mode: u32, count: i32, element_type: u32, offset: i32, instance_count: i32) {
-	let gl = gl.read_glow_context();
+#[inline]
+pub(crate) unsafe fn draw_elements_instanced(gl: &GlContext, mode: u32, count: i32, element_type: u32, offset: i32, instance_count: i32) {
+	let context = gl.read_opengl("draw_elements_instanced");
 	#[cfg(test)]
 	DRAW_RECORD.with(|record| record.borrow_mut().1.push(instance_count));
 	check_before_draw(gl, "draw_elements_instanced");
 	unsafe {
-		gl.draw_elements_instanced(mode, count, element_type, offset, instance_count);
+		context.draw_elements_instanced(mode, count, element_type, offset, instance_count);
 	}
 }
 
@@ -1960,8 +2065,13 @@ pub(crate) mod tests {
 	const VERTEX_SHADER_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nvoid main() {\n\tgl_Position = vec4(vertexPosition, 0.0, 1.0);\n}\n";
 	const FRAGMENT_SHADER_SOURCE: &str = "#version 300 es\nprecision highp float;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = vec4(1.0);\n}\n";
 
-	/// 창 없는 GL 3.2 이상 코어 컨텍스트. (CGL 을 바로 불러 AppKit 과 주 스레드 없이 짓는다, 못 지으면 None, 시험을 건너뛴다)
-	pub(crate) fn create_surfaceless_context() -> Option<Rc<glow::Context>> {
+	/// 창 없는 GL 컨텍스트를 엔진 컨텍스트로. (상태 캐시는 걸지 않았다, 못 지으면 None, 시험을 건너뛴다)
+	pub(crate) fn create_surfaceless_context() -> Option<Rc<GlContext>> {
+		create_surfaceless_opengl().map(|gl| Rc::new(GlContext::new(gl)))
+	}
+
+	/// 창 없는 GL 3.2 이상 코어 컨텍스트. (Graphic::new 에 넘긴다, CGL 을 바로 불러 AppKit 과 주 스레드 없이 짓는다, 못 지으면 None, 시험을 건너뛴다)
+	pub(crate) fn create_surfaceless_opengl() -> Option<glow::Context> {
 		// kCGLPFAOpenGLProfile, kCGLOGLPVersion_3_2_Core (맥은 4.1 코어를 준다), kCGLPFAAccelerated.
 		let attribute_list: [i32; 4] = [99, 0x3200, 73, 0];
 		let mut pixel_format: *mut c_void = std::ptr::null_mut();
@@ -1978,7 +2088,7 @@ pub(crate) mod tests {
 			}
 			// RTLD_DEFAULT 는 맥에서 -2.
 			let gl = glow::Context::from_loader_function_cstr(|symbol_name| dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const _);
-			Some(Rc::new(gl))
+			Some(gl)
 		}
 	}
 
@@ -2002,12 +2112,13 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let gl: &glow::Context = &gl;
+		attach(&gl);
+		let gl: &GlContext = &gl;
+		let raw = gl.read_opengl("raw");
 		let mut number_sequence = NumberSequence(20261127);
 		let mut mismatch_list: Vec<String> = Vec::new();
 		unsafe {
-			let program_list = [crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap().get_program(), crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap().get_program()];
+			let program_list = [crate::core::shaderprogram::ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap().get_program(), crate::core::shaderprogram::ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap().get_program()];
 			let failed_program = create_program(gl).unwrap();
 			link_program(gl, failed_program);
 			let _ = get_program_link_status(gl, failed_program);
@@ -2065,63 +2176,63 @@ pub(crate) mod tests {
 						mismatch_list.push(format!("{} 번째 {}: 캐시 {} 진짜 {}", step, name, cached, real));
 					}
 				};
-				compare("FRAMEBUFFER_BINDING", format!("{:?}", read_draw_framebuffer(gl, || gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING))), format!("{:?}", gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING)));
+				compare("FRAMEBUFFER_BINDING", format!("{:?}", read_draw_framebuffer(gl, || raw.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING))), format!("{:?}", raw.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING)));
 				let mut cached_viewport = [0i32; 4];
 				let mut real_viewport = [0i32; 4];
 				get_parameter_i32_slice(gl, glow::VIEWPORT, &mut cached_viewport);
-				gl.get_parameter_i32_slice(glow::VIEWPORT, &mut real_viewport);
+				raw.get_parameter_i32_slice(glow::VIEWPORT, &mut real_viewport);
 				compare("VIEWPORT", format!("{:?}", cached_viewport), format!("{:?}", real_viewport));
 				get_parameter_i32_slice(gl, glow::SCISSOR_BOX, &mut cached_viewport);
-				gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut real_viewport);
+				raw.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut real_viewport);
 				compare("SCISSOR_BOX", format!("{:?}", cached_viewport), format!("{:?}", real_viewport));
 				let mut cached_color = [0f32; 4];
 				let mut real_color = [0f32; 4];
 				get_parameter_f32_slice(gl, glow::COLOR_CLEAR_VALUE, &mut cached_color);
-				gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut real_color);
+				raw.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut real_color);
 				compare("COLOR_CLEAR_VALUE", format!("{:?}", cached_color), format!("{:?}", real_color));
-				compare("COLOR_WRITEMASK", format!("{:?}", get_parameter_bool_array::<4>(gl, glow::COLOR_WRITEMASK)), format!("{:?}", gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)));
-				compare("DEPTH_WRITEMASK", format!("{}", get_parameter_bool(gl, glow::DEPTH_WRITEMASK)), format!("{}", gl.get_parameter_bool(glow::DEPTH_WRITEMASK)));
+				compare("COLOR_WRITEMASK", format!("{:?}", get_parameter_bool_array::<4>(gl, glow::COLOR_WRITEMASK)), format!("{:?}", raw.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)));
+				compare("DEPTH_WRITEMASK", format!("{}", get_parameter_bool(gl, glow::DEPTH_WRITEMASK)), format!("{}", raw.get_parameter_bool(glow::DEPTH_WRITEMASK)));
 				for parameter in [glow::BLEND_SRC_RGB, glow::BLEND_DST_RGB, glow::BLEND_SRC_ALPHA, glow::BLEND_DST_ALPHA, glow::DEPTH_FUNC, glow::FRONT_FACE, glow::CULL_FACE_MODE, glow::ACTIVE_TEXTURE, glow::PACK_ALIGNMENT, glow::UNPACK_ALIGNMENT, glow::MAX_TEXTURE_SIZE] {
-					compare(&format!("0x{:04X}", parameter), format!("{}", get_parameter_i32(gl, parameter)), format!("{}", gl.get_parameter_i32(parameter)));
+					compare(&format!("0x{:04X}", parameter), format!("{}", get_parameter_i32(gl, parameter)), format!("{}", raw.get_parameter_i32(parameter)));
 				}
 				for capability in capability_list {
-					compare(&format!("is_enabled 0x{:04X}", capability), format!("{}", is_enabled(gl, capability)), format!("{}", gl.is_enabled(capability)));
+					compare(&format!("is_enabled 0x{:04X}", capability), format!("{}", is_enabled(gl, capability)), format!("{}", raw.is_enabled(capability)));
 				}
-				compare("CURRENT_PROGRAM", format!("{:?}", read_program(gl, || gl.get_parameter_program(glow::CURRENT_PROGRAM))), format!("{:?}", gl.get_parameter_program(glow::CURRENT_PROGRAM)));
-				compare("VERTEX_ARRAY_BINDING", format!("{:?}", read_vertex_array(gl, || gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING))), format!("{:?}", gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)));
-				compare("TEXTURE_BINDING_2D", format!("{:?}", read_texture_binding_2d(gl, || gl.get_parameter_texture(glow::TEXTURE_BINDING_2D))), format!("{:?}", gl.get_parameter_texture(glow::TEXTURE_BINDING_2D)));
+				compare("CURRENT_PROGRAM", format!("{:?}", read_program(gl, || raw.get_parameter_program(glow::CURRENT_PROGRAM))), format!("{:?}", raw.get_parameter_program(glow::CURRENT_PROGRAM)));
+				compare("VERTEX_ARRAY_BINDING", format!("{:?}", read_vertex_array(gl, || raw.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING))), format!("{:?}", raw.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)));
+				compare("TEXTURE_BINDING_2D", format!("{:?}", read_texture_binding_2d(gl, || raw.get_parameter_texture(glow::TEXTURE_BINDING_2D))), format!("{:?}", raw.get_parameter_texture(glow::TEXTURE_BINDING_2D)));
 				// 견주기 함수가 참이면 진짜 GL 도 그 값이어야 한다.
-				let real_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+				let real_program = raw.get_parameter_program(glow::CURRENT_PROGRAM);
 				for program in [None, Some(program_list[0]), Some(program_list[1]), Some(failed_program)] {
 					if is_program_in_use(gl, program) && program != real_program {
 						mismatch_list.push(format!("{} 번째 is_program_in_use 참인데 진짜 {:?}", step, real_program));
 					}
 				}
-				let real_active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+				let real_active_texture = raw.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
 				for texture_unit in 0..6 {
 					if is_active_texture(gl, glow::TEXTURE0 + texture_unit) && glow::TEXTURE0 + texture_unit != real_active_texture {
 						mismatch_list.push(format!("{} 번째 is_active_texture 참인데 진짜 {}", step, real_active_texture));
 					}
 				}
-				let real_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+				let real_texture = raw.get_parameter_texture(glow::TEXTURE_BINDING_2D);
 				for texture in texture_list.iter().map(|texture| Some(*texture)).chain([None]) {
 					if is_texture_bound(gl, real_active_texture, glow::TEXTURE_2D, texture) && texture != real_texture {
 						mismatch_list.push(format!("{} 번째 is_texture_bound 참인데 진짜 {:?}", step, real_texture));
 					}
 				}
-				let real_vertex_array = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+				let real_vertex_array = raw.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
 				for vertex_array in vertex_array_list.iter().map(|vertex_array| Some(*vertex_array)).chain([None]) {
 					if is_vertex_array_bound(gl, vertex_array) && vertex_array != real_vertex_array {
 						mismatch_list.push(format!("{} 번째 is_vertex_array_bound 참인데 진짜 {:?}", step, real_vertex_array));
 					}
 				}
 				for mode in [glow::CW, glow::CCW] {
-					if is_front_face(gl, mode) && mode as i32 != gl.get_parameter_i32(glow::FRONT_FACE) {
+					if is_front_face(gl, mode) && mode as i32 != raw.get_parameter_i32(glow::FRONT_FACE) {
 						mismatch_list.push(format!("{} 번째 is_front_face 틀림", step));
 					}
 				}
 				for mode in [glow::FRONT, glow::BACK, glow::FRONT_AND_BACK] {
-					if is_cull_face(gl, mode) && mode as i32 != gl.get_parameter_i32(glow::CULL_FACE_MODE) {
+					if is_cull_face(gl, mode) && mode as i32 != raw.get_parameter_i32(glow::CULL_FACE_MODE) {
 						mismatch_list.push(format!("{} 번째 is_cull_face 틀림", step));
 					}
 				}
@@ -2150,13 +2261,14 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let gl: &glow::Context = &gl;
-		let context = crate::core::glcontext::GlContext::from_context(gl);
+		attach(&gl);
+		let gl: &GlContext = &gl;
+		let raw = gl.read_opengl("raw");
+		let context = gl;
 		let mut number_sequence = NumberSequence(20261128);
 		let mut mismatch_list: Vec<String> = Vec::new();
 		unsafe {
-			let shader_program_list = [crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap(), crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap()];
+			let shader_program_list = [crate::core::shaderprogram::ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap(), crate::core::shaderprogram::ShaderProgram::new(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE).unwrap()];
 			let program_list = [shader_program_list[0].get_program(), shader_program_list[1].get_program()];
 			let failed_program = context.create_program().unwrap();
 			context.link_program(failed_program);
@@ -2229,46 +2341,46 @@ pub(crate) mod tests {
 					}
 				};
 				for parameter in [glow::DRAW_FRAMEBUFFER_BINDING, glow::READ_FRAMEBUFFER_BINDING] {
-					compare(&format!("0x{:04X}", parameter), format!("{:?}", context.get_parameter_framebuffer(parameter)), format!("{:?}", gl.get_parameter_framebuffer(parameter)));
+					compare(&format!("0x{:04X}", parameter), format!("{:?}", context.get_parameter_framebuffer(parameter)), format!("{:?}", raw.get_parameter_framebuffer(parameter)));
 				}
 				for parameter in [glow::VIEWPORT, glow::SCISSOR_BOX] {
 					let mut cached_value = [0i32; 4];
 					let mut real_value = [0i32; 4];
 					context.get_parameter_i32_slice(parameter, &mut cached_value);
-					gl.get_parameter_i32_slice(parameter, &mut real_value);
+					raw.get_parameter_i32_slice(parameter, &mut real_value);
 					compare(&format!("0x{:04X}", parameter), format!("{:?}", cached_value), format!("{:?}", real_value));
 				}
 				let mut cached_color = [0f32; 4];
 				let mut real_color = [0f32; 4];
 				context.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut cached_color);
-				gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut real_color);
+				raw.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut real_color);
 				compare("COLOR_CLEAR_VALUE", format!("{:?}", cached_color), format!("{:?}", real_color));
-				compare("COLOR_WRITEMASK", format!("{:?}", context.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)), format!("{:?}", gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)));
-				compare("DEPTH_WRITEMASK", format!("{}", context.get_parameter_bool(glow::DEPTH_WRITEMASK)), format!("{}", gl.get_parameter_bool(glow::DEPTH_WRITEMASK)));
+				compare("COLOR_WRITEMASK", format!("{:?}", context.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)), format!("{:?}", raw.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)));
+				compare("DEPTH_WRITEMASK", format!("{}", context.get_parameter_bool(glow::DEPTH_WRITEMASK)), format!("{}", raw.get_parameter_bool(glow::DEPTH_WRITEMASK)));
 				for parameter in [glow::BLEND_SRC_RGB, glow::BLEND_DST_RGB, glow::BLEND_SRC_ALPHA, glow::BLEND_DST_ALPHA, glow::BLEND_EQUATION_RGB, glow::BLEND_EQUATION_ALPHA, glow::DEPTH_FUNC, glow::FRONT_FACE, glow::CULL_FACE_MODE, glow::ACTIVE_TEXTURE, glow::PACK_ALIGNMENT, glow::UNPACK_ALIGNMENT, glow::MAX_TEXTURE_SIZE] {
-					compare(&format!("0x{:04X}", parameter), format!("{}", context.get_parameter_i32(parameter)), format!("{}", gl.get_parameter_i32(parameter)));
+					compare(&format!("0x{:04X}", parameter), format!("{}", context.get_parameter_i32(parameter)), format!("{}", raw.get_parameter_i32(parameter)));
 				}
 				for capability in capability_list {
-					compare(&format!("is_enabled 0x{:04X}", capability), format!("{}", context.is_enabled(capability)), format!("{}", gl.is_enabled(capability)));
+					compare(&format!("is_enabled 0x{:04X}", capability), format!("{}", context.is_enabled(capability)), format!("{}", raw.is_enabled(capability)));
 				}
-				compare("CURRENT_PROGRAM", format!("{:?}", context.get_parameter_program(glow::CURRENT_PROGRAM)), format!("{:?}", gl.get_parameter_program(glow::CURRENT_PROGRAM)));
-				compare("VERTEX_ARRAY_BINDING", format!("{:?}", context.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)), format!("{:?}", gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)));
-				compare("TEXTURE_BINDING_2D", format!("{:?}", context.get_parameter_texture(glow::TEXTURE_BINDING_2D)), format!("{:?}", gl.get_parameter_texture(glow::TEXTURE_BINDING_2D)));
+				compare("CURRENT_PROGRAM", format!("{:?}", context.get_parameter_program(glow::CURRENT_PROGRAM)), format!("{:?}", raw.get_parameter_program(glow::CURRENT_PROGRAM)));
+				compare("VERTEX_ARRAY_BINDING", format!("{:?}", context.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)), format!("{:?}", raw.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING)));
+				compare("TEXTURE_BINDING_2D", format!("{:?}", context.get_parameter_texture(glow::TEXTURE_BINDING_2D)), format!("{:?}", raw.get_parameter_texture(glow::TEXTURE_BINDING_2D)));
 				// 엔진의 건너뛰기 견주기도 참이면 진짜 GL 이 그 값이어야 한다.
-				let real_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+				let real_program = raw.get_parameter_program(glow::CURRENT_PROGRAM);
 				for program in [None, Some(program_list[0]), Some(program_list[1]), Some(failed_program)] {
 					if is_program_in_use(gl, program) && program != real_program {
 						mismatch_list.push(format!("{} 번째 is_program_in_use 참인데 진짜 {:?}", step, real_program));
 					}
 				}
-				let real_active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
-				let real_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+				let real_active_texture = raw.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+				let real_texture = raw.get_parameter_texture(glow::TEXTURE_BINDING_2D);
 				for texture in texture_list.iter().map(|texture| Some(*texture)).chain([None]) {
 					if is_texture_bound(gl, real_active_texture, glow::TEXTURE_2D, texture) && texture != real_texture {
 						mismatch_list.push(format!("{} 번째 is_texture_bound 참인데 진짜 {:?}", step, real_texture));
 					}
 				}
-				let real_vertex_array = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+				let real_vertex_array = raw.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
 				for vertex_array in vertex_array_list.iter().map(|vertex_array| Some(*vertex_array)).chain([None]) {
 					if is_vertex_array_bound(gl, vertex_array) && vertex_array != real_vertex_array {
 						mismatch_list.push(format!("{} 번째 is_vertex_array_bound 참인데 진짜 {:?}", step, real_vertex_array));
@@ -2298,10 +2410,10 @@ pub(crate) mod tests {
 	}
 
 	/// 왼쪽 아래 픽셀 읽기.
-	unsafe fn read_corner_pixel(gl: &glow::Context) -> [u8; 4] {
+	unsafe fn read_corner_pixel(raw: &glow::Context) -> [u8; 4] {
 		let mut pixel = [0u8; 4];
 		unsafe {
-			gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			raw.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
 		}
 		pixel
 	}
@@ -2314,9 +2426,10 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let gl: &glow::Context = &gl;
-		let context = crate::core::glcontext::GlContext::from_context(gl);
+		attach(&gl);
+		let gl: &GlContext = &gl;
+		let raw = gl.read_opengl("raw");
+		let context = gl;
 		unsafe {
 			// 4 x 4 렌더 타겟과 빈 버텍스 어레이. (꼭짓점은 셰이더가 번호로 짓는다)
 			let target_texture = context.create_texture().unwrap();
@@ -2329,17 +2442,17 @@ pub(crate) mod tests {
 			context.viewport(0, 0, 4, 4);
 			let vertex_array = context.create_vertex_array().unwrap();
 			context.bind_vertex_array(Some(vertex_array));
-			let red_program = crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap();
-			let green_program = crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, GREEN_FRAGMENT_SHADER_SOURCE).unwrap();
-			let texture_program = crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, TEXTURE_FRAGMENT_SHADER_SOURCE).unwrap();
+			let red_program = crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap();
+			let green_program = crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, GREEN_FRAGMENT_SHADER_SOURCE).unwrap();
+			let texture_program = crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, TEXTURE_FRAGMENT_SHADER_SOURCE).unwrap();
 			let blue_texture = create_color_texture(context, [0, 0, 255, 255]);
 			let yellow_texture = create_color_texture(context, [255, 255, 0, 255]);
 
 			// 엔진 그리기. (ShaderProgram::use_program 은 상태 캐시가 같은 프로그램이라 하면 건너뛴다)
 			let draw_with_engine_program = |shader_program: &crate::core::shaderprogram::ShaderProgram| {
-				shader_program.use_program(GlContext::from_context(gl));
-				gl.draw_arrays(glow::TRIANGLES, 0, 3);
-				read_corner_pixel(gl)
+				shader_program.use_program(gl);
+				raw.draw_arrays(glow::TRIANGLES, 0, 3);
+				read_corner_pixel(raw)
 			};
 			// 엔진 텍스처 묶기. (Graphic 처럼 상태 캐시가 묶였다 하면 건너뛴다)
 			let draw_with_engine_texture = |texture: GlTexture| {
@@ -2357,7 +2470,7 @@ pub(crate) mod tests {
 			context.use_program(Some(green_program.get_program()));
 			assert_eq!(draw_with_engine_program(&red_program), [255, 0, 0, 255], "GlContext 로 프로그램을 바꾼 뒤 엔진이 건너뛰었다");
 			// 날 glow 로 바꾸면 상태 캐시가 몰라 건너뛰어 초록이 나온다. (그래서 날 GL 뒤에는 reset 을 부른다)
-			gl.use_program(Some(green_program.get_program()));
+			raw.use_program(Some(green_program.get_program()));
 			assert_eq!(draw_with_engine_program(&red_program), [0, 255, 0, 255], "시험이 건너뛰기 문제를 잡지 못한다");
 			reset(gl);
 			assert_eq!(draw_with_engine_program(&red_program), [255, 0, 0, 255]);
@@ -2397,9 +2510,10 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let gl: &glow::Context = &gl;
-		let context = crate::core::glcontext::GlContext::from_context(gl);
+		attach(&gl);
+		let gl: &GlContext = &gl;
+		let raw = gl.read_opengl("raw");
+		let context = gl;
 		let mut number_sequence = NumberSequence(20261128);
 		let mut mismatch_list: Vec<String> = Vec::new();
 		unsafe {
@@ -2429,13 +2543,13 @@ pub(crate) mod tests {
 						if !is_array_buffer_bound(gl, Some(buffer)) {
 							context.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
 						}
-						let real = gl.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING);
+						let real = raw.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING);
 						if real != Some(buffer) {
 							mismatch_list.push(format!("{}: {:?} 기대, 진짜 {:?}", step, buffer, real));
 						}
 					}
 				}
-				let real = gl.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING);
+				let real = raw.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING);
 				let remembered = find(gl).unwrap().array_buffer.get();
 				if remembered.is_some_and(|remembered| remembered != real) {
 					mismatch_list.push(format!("{}: 기억 {:?}, 진짜 {:?}", step, remembered, real));
@@ -2452,9 +2566,10 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let gl: &glow::Context = &gl;
-		let context = crate::core::glcontext::GlContext::from_context(gl);
+		attach(&gl);
+		let gl: &GlContext = &gl;
+		let raw = gl.read_opengl("raw");
+		let context = gl;
 		set_check_enabled(true);
 		unsafe {
 			let target_texture = context.create_texture().unwrap();
@@ -2466,12 +2581,12 @@ pub(crate) mod tests {
 			let vertex_array = context.create_vertex_array().unwrap();
 			context.bind_vertex_array(Some(vertex_array));
 			let program_list = [
-				crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap(),
-				crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, GREEN_FRAGMENT_SHADER_SOURCE).unwrap(),
-				crate::core::shaderprogram::ShaderProgram::new(GlContext::from_context(gl), FULLSCREEN_VERTEX_SHADER_SOURCE, TEXTURE_FRAGMENT_SHADER_SOURCE).unwrap(),
+				crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, RED_FRAGMENT_SHADER_SOURCE).unwrap(),
+				crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, GREEN_FRAGMENT_SHADER_SOURCE).unwrap(),
+				crate::core::shaderprogram::ShaderProgram::new(gl, FULLSCREEN_VERTEX_SHADER_SOURCE, TEXTURE_FRAGMENT_SHADER_SOURCE).unwrap(),
 			];
 			let texture_list = [create_color_texture(context, [0, 0, 255, 255]), create_color_texture(context, [255, 255, 0, 255]), create_color_texture(context, [0, 255, 255, 255])];
-			program_list[0].use_program(GlContext::from_context(gl));
+			program_list[0].use_program(gl);
 
 			// 1. GlContext 와 엔진 길로 마구 바꾸고 열 번마다 그리기. (어긋남 0)
 			let mut number_sequence = NumberSequence(20261127);
@@ -2529,8 +2644,8 @@ pub(crate) mod tests {
 			assert_eq!(mismatch_count, 0, "상태 캐시를 거친 호출만 했는데 검사가 어긋남을 찾았다");
 
 			// 2. 날 glow 로 프로그램을 바꾼 뒤 그리면 잡는다. (그 갈래를 잊으므로 다음 그리기에서는 다시 세지 않는다)
-			program_list[0].use_program(GlContext::from_context(gl));
-			gl.use_program(Some(program_list[1].get_program()));
+			program_list[0].use_program(gl);
+			raw.use_program(Some(program_list[1].get_program()));
 			draw_arrays(gl, glow::TRIANGLES, 0, 3);
 			assert_eq!(get_check_count().0, 1, "날 glow 로 바꾼 프로그램을 잡지 못했다");
 			draw_arrays(gl, glow::TRIANGLES, 0, 3);
@@ -2540,12 +2655,12 @@ pub(crate) mod tests {
 			active_texture(gl, glow::TEXTURE2);
 			bind_texture(gl, glow::TEXTURE_2D, Some(texture_list[0]));
 			active_texture(gl, glow::TEXTURE0);
-			gl.active_texture(glow::TEXTURE2);
-			gl.bind_texture(glow::TEXTURE_2D, Some(texture_list[1]));
-			gl.active_texture(glow::TEXTURE0);
+			raw.active_texture(glow::TEXTURE2);
+			raw.bind_texture(glow::TEXTURE_2D, Some(texture_list[1]));
+			raw.active_texture(glow::TEXTURE0);
 			draw_arrays(gl, glow::TRIANGLES, 0, 3);
 			assert_eq!(get_check_count().0, 2, "날 glow 로 바꾼 유닛 텍스처를 잡지 못했다");
-			assert_eq!(gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32, glow::TEXTURE0, "견주는 읽기가 활성 유닛을 바꿨다");
+			assert_eq!(raw.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32, glow::TEXTURE0, "견주는 읽기가 활성 유닛을 바꿨다");
 		}
 		set_check_enabled(false);
 		eprintln!("glstatecache: 검사 모드가 날 glow 호출만 잡음");
@@ -2559,8 +2674,8 @@ pub(crate) mod tests {
 			eprintln!("glstatecache: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let _ = attach(&gl);
-		let context = GlContext::from_context(&gl);
+		attach(&gl);
+		let context: &GlContext = &gl;
 		set_check_enabled(true);
 		let mut number_sequence = NumberSequence(20261128);
 		unsafe {

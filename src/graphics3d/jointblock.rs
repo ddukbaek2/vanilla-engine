@@ -318,7 +318,7 @@ mod tests {
 			eprintln!("jointblock: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let gl = GlContext::from_context(&glow_context);
+		let gl: &GlContext = &glow_context;
 		let first = JointBlockBuffer::new(gl).expect("첫 버퍼");
 		let second = JointBlockBuffer::new(gl).expect("둘째 버퍼");
 		let third = JointBlockBuffer::new(gl).expect("셋째 버퍼");
@@ -343,7 +343,7 @@ mod tests {
 			eprintln!("jointblock: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let gl = GlContext::from_context(&glow_context);
+		let gl: &GlContext = &glow_context;
 		let pool = JointBlockBufferPool::default();
 		let joint_array_list: Vec<Vec<f32>> = (1..=4).map(|value| vec![value as f32; 32]).collect();
 		let mut name_list = Vec::new();

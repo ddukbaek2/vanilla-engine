@@ -2658,7 +2658,7 @@ mod tests {
 			eprintln!("shadowmap: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let gl: &crate::GlContext = crate::GlContext::from_context(&gl);
+		let gl: &crate::GlContext = &gl;
 		let mut every_map = ShadowMap::new(gl, 1024).unwrap();
 		let mut step_map = ShadowMap::new(gl, 1024).unwrap();
 		assert_eq!(every_map.get_focus_step(), 0.0, "기본 칸은 0");
@@ -2715,7 +2715,7 @@ mod tests {
 			eprintln!("shadowmap: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
 			return;
 		};
-		let gl: &crate::GlContext = crate::GlContext::from_context(&gl);
+		let gl: &crate::GlContext = &gl;
 		let shadow_map = ShadowMap::new(gl, 16).unwrap();
 		let shadow_atlas = ShadowAtlas::new(gl, 16, 8).unwrap();
 		let mut scissor_result_list = Vec::new();
@@ -2730,7 +2730,7 @@ mod tests {
 			else {
 				shadow_map.begin_render(gl);
 			}
-			scissor_result_list.push(unsafe { glow::HasContext::is_enabled(gl.get_glow_context_unchecked(), glow::SCISSOR_TEST) });
+			scissor_result_list.push(unsafe { glow::HasContext::is_enabled(gl.read_opengl("raw"), glow::SCISSOR_TEST) });
 		}
 		assert_eq!(scissor_result_list, vec![false, false], "begin_render 가 가위 시험을 끄지 않았다 (ShadowMap, ShadowAtlas)");
 	}

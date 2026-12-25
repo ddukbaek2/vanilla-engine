@@ -5698,8 +5698,8 @@ mod tests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
 		let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 		let read_sample_count = |requested_sample_count: i32| if requested_sample_count < 2 { 0 } else { requested_sample_count.min(maximum_sample_count) };
 		// 엔진이 없으면 따르지 않고 지금 값(보통 단계와 같음)을 쓴다.

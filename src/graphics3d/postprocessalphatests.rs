@@ -14,7 +14,6 @@ use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::{create_box_geometry, create_sphere_geometry, Camera3D, ColorLookup, DrawQueue3D, GlareSettings, MeshBuilder, PostProcessStack, PostProcessStackOptions, ScreenOutline, ToneMapping, ToonDrawOptions, ToonMesh, ToonPartOptions, ToonRenderer, ToonRendererOptions, Vector3};
-use std::rc::Rc;
 
 /// 판 한 변. (픽셀)
 const SIZE: i32 = 96;
@@ -107,8 +106,7 @@ impl TestScene {
 	/// 창 없는 컨텍스트에 렌더러와 판을 짓는다.
 	//==============================================================================
 	fn new() -> TestScene {
-		let gl = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-		let gl = Rc::try_unwrap(gl).ok().expect("컨텍스트");
+		let gl = crate::core::glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트를 짓지 못함");
 		let graphic = Graphic::new(gl, false, ColorSpace::Gamma).expect("그래픽");
 		let mut camera = Camera3D::new();
 		camera.set_orthographic(3.0, 0.1, 20.0);

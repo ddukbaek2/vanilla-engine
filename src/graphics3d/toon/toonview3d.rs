@@ -157,7 +157,7 @@ pub struct ToonView3D {
 	/// 배율 판을 지을 때 바란 표본 수. (화면 표본 수, 바뀌면 판을 다시 짓는다)
 	render_scale_sample_count: i32,
 	/// 배율 판을 지은 GL 컨텍스트의 약한 손잡이. (detach 와 Drop 이 판을 지울 때 쓴다)
-	gl_context: Weak<glow::Context>,
+	gl_context: Weak<GlContext>,
 }
 
 #[crate::reflect]
@@ -729,7 +729,7 @@ impl ToonView3D {
 			return;
 		};
 		if let Some(gl) = self.gl_context.upgrade() {
-			render_scale_target.destroy(GlContext::from_context(&gl));
+			render_scale_target.destroy(&gl);
 		}
 	}
 }

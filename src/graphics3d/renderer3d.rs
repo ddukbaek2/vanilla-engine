@@ -4222,7 +4222,7 @@ enum ToonTextureDecode {
 //==============================================================================
 pub struct ToonTextureFuture {
 	/// 텍스처를 지을 GL 컨텍스트. (Graphic 이 지은 것의 약한 참조)
-	gl_owner: Option<std::rc::Weak<glow::Context>>,
+	gl_owner: Option<std::rc::Weak<crate::core::glcontext::GlContext>>,
 	options: ToonTextureOptions,
 	color_space: ColorSpace,
 	upload_bytes_per_frame: usize,
@@ -4547,7 +4547,7 @@ impl std::future::Future for ToonTextureFuture {
 			this.upload = None;
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 텍스처를 지을 GL 컨텍스트가 사라졌다")));
 		};
-		let gl = crate::core::glcontext::GlContext::from_context(&gl_owner);
+		let gl: &crate::core::glcontext::GlContext = &gl_owner;
 		let Some(upload) = this.upload.as_mut() else {
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 올릴 그림이 없다")));
 		};
@@ -4630,7 +4630,7 @@ impl ToonTextureFuture {
 		let texture = self.upload.as_mut().and_then(|upload| upload.texture.take());
 		if let (Some(texture), Some(gl_owner)) = (texture, self.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade())) {
 			unsafe {
-				crate::core::glstatecache::delete_texture(crate::core::glcontext::GlContext::from_context(&gl_owner), texture);
+				crate::core::glstatecache::delete_texture(&gl_owner, texture);
 			}
 		}
 		self.close_upload();

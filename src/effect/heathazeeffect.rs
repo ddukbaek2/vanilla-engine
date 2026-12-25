@@ -56,7 +56,7 @@ pub struct HeatHazeEffect {
 	capture_texture_width: i32,
 	capture_texture_height: i32,
 	/// 떠 온 텍스처를 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
-	gl_context: Weak<glow::Context>,
+	gl_context: Weak<GlContext>,
 }
 
 #[crate::reflect]
@@ -414,16 +414,16 @@ mod tests {
 		let gl = fake_gl::create_context();
 		crate::core::imagetexturecache::register_pixel_read_context(&gl);
 		let mut heat_haze_effect = HeatHazeEffect::new();
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 32, 16).is_some());
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 64, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 32, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 64, 16).is_some());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 1);
 		heat_haze_effect.destroy();
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 32, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 32, 16).is_some());
 		drop(heat_haze_effect);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
 		let mut orphan_effect = HeatHazeEffect::new();
-		assert!(orphan_effect.ensure_capture_texture(GlContext::from_context(&gl), 8, 8).is_some());
+		assert!(orphan_effect.ensure_capture_texture(&gl, 8, 8).is_some());
 		drop(gl);
 		drop(orphan_effect);
 	}

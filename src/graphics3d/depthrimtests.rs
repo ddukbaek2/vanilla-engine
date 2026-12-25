@@ -32,9 +32,9 @@ const RIM: DepthRimSettings = DepthRimSettings { is_enabled: true, width: 2.0, t
 //==============================================================================
 /// 창 없는 컨텍스트. (전역 GL 상태 셈에 붙인다)
 //==============================================================================
-fn create_context() -> Rc<glow::Context> {
+fn create_context() -> Rc<GlContext> {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
 	glow_context
 }
 
@@ -214,7 +214,7 @@ fn assert_no_gl_error(gl: &GlContext) {
 #[test]
 fn off_settings_keep_pixels() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	assert_eq!((post_process.get_depth_rim(), post_process.is_depth_rim_enabled()), (DepthRimSettings::default(), false), "처음 값");
@@ -241,7 +241,7 @@ fn off_settings_keep_pixels() {
 #[test]
 fn rim_width_is_constant_on_screen() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	for (name, matrix) in [("작은 공", read_ball_placement(0.0, 0.0, -3.0, 0.3)), ("먼 공", read_ball_placement(0.0, 0.0, -9.0, 1.0)), ("큰 공", read_ball_placement(0.0, 0.0, -7.0, 2.0))] {
@@ -281,7 +281,7 @@ fn rim_width_is_constant_on_screen() {
 #[test]
 fn seams_and_grazing_floor_have_no_rim() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	post_process.set_depth_rim(&RIM);
@@ -320,7 +320,7 @@ fn seams_and_grazing_floor_have_no_rim() {
 #[test]
 fn light_side_limits_rim() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	let read_sides = |pixels: &[u8]| (read_red_count_in(pixels, 0, 0, SIZE / 2 - 2, SIZE), read_red_count_in(pixels, SIZE / 2 + 2, 0, SIZE, SIZE));
@@ -346,7 +346,7 @@ fn light_side_limits_rim() {
 #[test]
 fn draw_strength_scales_rim() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	post_process.set_depth_rim(&RIM);
@@ -385,7 +385,7 @@ fn draw_strength_scales_rim() {
 #[test]
 fn rim_is_occluded_and_below_lines() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 4, false);
 	post_process.set_depth_rim(&RIM);
@@ -428,7 +428,7 @@ fn rim_is_occluded_and_below_lines() {
 #[test]
 fn alpha_output_keeps_coverage() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	for sample_count in [0, 4] {
 		let mut post_process = create_post_process(gl, sample_count, false);
@@ -449,7 +449,7 @@ fn alpha_output_keeps_coverage() {
 #[test]
 fn camera_relative_and_direct_calls_match_queue() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	post_process.set_depth_rim(&DepthRimSettings { width: 3.0, light_direction_amount: 0.5, ..RIM });
@@ -505,7 +505,7 @@ fn camera_relative_and_direct_calls_match_queue() {
 #[test]
 fn missing_line_target_is_reported() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	let mut post_process = create_post_process(gl, 0, false);
 	let draw_without_queue = |scene: &mut RimScene, post_process: &PostProcessStack| {
@@ -538,7 +538,7 @@ fn quality_level_gates_rim() {
 	use crate::core::engine::{Engine, EngineConfiguration};
 	use crate::core::qualitysettings::{QualityItem, QualityLevel};
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let engine = Engine::new(EngineConfiguration::new());
 	let scene = RimScene::new(gl);
 	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
@@ -566,7 +566,7 @@ fn quality_level_gates_rim() {
 #[test]
 fn lit_scene_matches_original_colors() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = RimScene::new(gl);
 	scene.renderer.set_light([-0.5, -0.8, -0.6], [1.4, 1.3, 1.1], [0.5, 0.55, 0.7], [0.3, 0.27, 0.24]);
 	let ball = create_mesh(gl, &scene.renderer, &create_sphere_geometry(1.0, 96, 64, std::f64::consts::PI), "#d0a080");
