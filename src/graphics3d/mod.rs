@@ -102,4 +102,6 @@ mod rendertargetimagetests;
 #[cfg(all(test, target_os = "macos"))]
 mod screenreflectiontests;
 #[cfg(all(test, target_os = "macos"))]
+mod skinmaterialtests;
+#[cfg(all(test, target_os = "macos"))]
 mod stencilstatetests;
