@@ -113,6 +113,7 @@ cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> -
 	"usesXboxServices": true, "titleId": "0123ABCD", "msaAppId": "0000000000000000", "storeId": "9NXXXXXXXXXX"
 }
 ```
+- titleId 와 msaAppId 를 주면 사용자 모형을 '로그인한 사용자가 도는 동안 바뀌지 않음'(AdvancedUserModel false)으로 적는다. 시작할 때 운영체제가 로그인을 맡고, 로그아웃하면 게임을 끝낸다. 그래서 게임 안에 계정을 고르는 화면이 없어도 된다.
 - 로고 크기: 스토어 100x100, 150x150, 44x44, 480x480, 시작 화면 1920x1080.
 - 낼 폴더에 꾸러미(.msixvc)와 제출 검사 기록(Validator_*.xml)이 나온다. 개발 기계에는 `wdapp install <꾸러미>` 로 깐다.
 - --msixvc1 은 앞 꼴인 MSIXVC 다. 2027 년 10 월에 없어질 꼴이라고 makepkg 가 알린다. 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다. (MSIXVC2 는 스토어가 암호화를 맡아 열쇠가 없다)

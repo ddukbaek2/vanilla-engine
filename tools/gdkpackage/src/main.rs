@@ -229,6 +229,11 @@ fn create_configuration_text(configuration: &PackageConfiguration) -> String {
 			line_list.push(format!("\t<{}>{}</{}>", element_name, escape_xml(element_text), element_name));
 		}
 	}
+	// 로그인한 사용자가 도는 동안 바뀌지 않는 모형. (시작할 때 운영체제가 로그인을 맡고, 로그아웃하면 게임을 끝낸다)
+	// 이 줄이 없으면 GDK 는 사용자가 바뀌는 모형으로 보고, 심사가 게임 안에 계정을 고르는 화면을 바란다. (XR-112) 타이틀 번호와 앱 번호가 있어야 쓸 수 있다.
+	if configuration.title_id.is_some() && configuration.msa_app_id.is_some() {
+		line_list.push(String::from("\t<AdvancedUserModel>false</AdvancedUserModel>"));
+	}
 	line_list.push(String::from("</Game>"));
 	line_list.join("\n") + "\n"
 }
@@ -385,6 +390,17 @@ mod tests {
 		assert!(text.contains("BackgroundColor=\"#000000\""));
 		assert!(text.contains("<TitleId>0123ABCD</TitleId>"));
 		assert!(text.contains("<StoreId>9NBLGGH4R2R6</StoreId>"));
+		assert!(text.contains("<AdvancedUserModel>false</AdvancedUserModel>"));
+	}
+
+	//==============================================================================
+	/// 타이틀 번호와 앱 번호가 없는 꾸러미에는 사용자 모형을 적지 않는다. (번호 없이 적으면 GDK 가 거절한다)
+	//==============================================================================
+	#[test]
+	fn configuration_text_without_numbers_has_no_user_model() {
+		let text_without_numbers = CONFIGURATION_TEXT.replace("\"titleId\": \"0123ABCD\", \"msaAppId\": \"000000004812AB34\", ", "").replace("\"usesXboxServices\": true", "\"usesXboxServices\": false");
+		let text = create_configuration_text(&parse_configuration(&text_without_numbers).unwrap());
+		assert!(!text.contains("TitleId") && !text.contains("AdvancedUserModel"));
 	}
 
 	//==============================================================================
