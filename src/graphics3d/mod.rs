@@ -116,3 +116,5 @@ mod stencilstatetests;
 mod surfacefieldtests;
 #[cfg(test)]
 mod scene3ddocumenttests;
+#[cfg(all(test, target_os = "macos"))]
+mod scene3dtests;

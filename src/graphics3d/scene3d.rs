@@ -179,11 +179,11 @@ pub struct Scene3DOptions {
 //==============================================================================
 /// 파일을 받는 것. (손잡이마다 하나, 웹은 받는 동안 프레임이 계속 돈다)
 //==============================================================================
-struct SceneFileFetcher {
+pub(super) struct SceneFileFetcher {
 	/// 씬 파일의 폴더에서 본 경로 → 읽기 손잡이.
-	request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
+	pub(super) request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
 	/// 받기 시작한 파일. (경로 → 손잡이)
-	table: HashMap<String, AssetLoadHandle>,
+	pub(super) table: HashMap<String, AssetLoadHandle>,
 }
 
 impl SceneFileFetcher {
@@ -203,7 +203,7 @@ impl SceneFileFetcher {
 //==============================================================================
 /// 파일을 얻는 길.
 //==============================================================================
-enum SceneFileSource {
+pub(super) enum SceneFileSource {
 	/// 없다. (set_file_bytes 로 준 것만)
 	None,
 	/// 그 자리에서 읽는 함수.
@@ -3172,7 +3172,7 @@ impl Scene3D {
 	//==============================================================================
 	/// 살핀 문서로 짓기.
 	//==============================================================================
-	fn create_from_document(gl: &GlContext, data: Map<String, Value>, file_source: SceneFileSource) -> Result<Scene3D, String> {
+	pub(super) fn create_from_document(gl: &GlContext, data: Map<String, Value>, file_source: SceneFileSource) -> Result<Scene3D, String> {
 		let color_space = read_scene_color_space(data.get("colorSpace").and_then(Value::as_str));
 		if get_global_engine().is_ok() && read_engine_color_space() != color_space {
 			eprintln!("Scene3D: 씬 파일의 색 공간({:?})이 엔진의 색 공간({:?})과 다릅니다. 이 씬은 씬 파일의 색 공간으로 그립니다.", color_space, read_engine_color_space());

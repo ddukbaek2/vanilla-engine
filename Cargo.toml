@@ -118,6 +118,11 @@ harness = false
 name = "skinnedmodelqueue"
 harness = false
 
+# 3D 씬(Scene3D) 찍기 시험. (원본 tests/graphics3d/scene3dchrome.test.mjs 와 같은 장면)
+[[test]]
+name = "scene3d"
+harness = false
+
 # 옛 겉모습 Lit 재질과 스킨 모형 렌더러의 공통 그리기 길 찍기 시험. (원본 tests/graphics3d/legacylitmaterialchrome.test.mjs 와 같은 장면)
 [[test]]
 name = "legacylitmaterial"
