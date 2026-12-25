@@ -51,8 +51,8 @@ const CHARACTER_SHADOW_DEPTH_SCALE: f64 = 8.0;
 pub const SHADOW_ATLAS_MAXIMUM_LIGHTS: usize = 4;
 
 /// 해 그림자 치우침의 기본값. (그림자 텍셀 단위, 유니티 URP 애셋의 Depth Bias 1, Normal Bias 1 과 같은 단위와 값)
-const DEFAULT_SHADOW_DEPTH_BIAS: f64 = 1.0;
-const DEFAULT_SHADOW_NORMAL_BIAS: f64 = 1.0;
+pub(crate) const DEFAULT_SHADOW_DEPTH_BIAS: f64 = 1.0;
+pub(crate) const DEFAULT_SHADOW_NORMAL_BIAS: f64 = 1.0;
 
 /// 해 그림자 거르기의 치우침 반지름. (텍셀, ShadowMap::set_bias 의 텍셀 단위 치우침에 곱한다, read_shadow_filter_radius)
 /// - 거르기가 받는 자리에서 멀리 읽을수록 치우침도 키운다. 유니티 URP ShadowUtils.GetShadowBias 는 부드러운 그림자일 때만 깊이와 노멀 치우침에

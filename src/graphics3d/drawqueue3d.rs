@@ -19,6 +19,7 @@
 //!   러스트 판은 바깥선을 &'a mut 로 빌려 RefCell 에 담는다. (draw(&self) 에서 고쳐 쓴다)
 //! - 모서리 어둠: set_post_process(PostProcessStack) 를 주고 후처리에서 set_ambient_occlusion 을 켜면 선의 판 뒤, 몸 앞에 셈해 렌더러에 걸고 end_frame 뒤에 푼다. (바깥선이 없으면 선 없이 선의 판만 그린다)
 //! - 깊이 림: 후처리에서 set_depth_rim 을 켜면 불투명한 몸과 하늘 뒤, 바깥선 앞에 그린다. 그리기마다의 세기는 꼴 depth_rim_strength(0 ~ 1, 기본 1)다. (선 번호에 거는 값이라 같은 line_id 를 나눠 쓰는 그리기는 세기도 나눠 쓴다)
+//! - 표면 아래 흐림: 후처리에서 set_subsurface_scattering 을 켜면 피부 재질(SkinMaterial 의 피부 부위)의 확산 빛만 흐린다. 불투명한 몸 바로 뒤에 피부만 한 번 더 그려 셈한다. 받는 재질이 없으면 아무것도 하지 않는다.
 //! - 화면 공간 반사: 후처리에서 set_screen_reflection 을 켜면 불투명한 몸과 하늘 뒤, 깊이 림 앞에 그린다. 그리기마다의 세기는 꼴 screen_reflection(0 ~ 1)이고, 주지 않으면(None) LitMaterial 은 금속과 거칠기로 정하고 그 밖은 0 이다. 반사하는 것이 없으면 아무것도 하지 않는다. (선 번호에 거는 것은 깊이 림과 같다)
 //! - 앞머리 그림자: 머리카락에 꼴 is_hair_shadow_caster: true, 얼굴에 receives_hair_shadow: true 를 주면 머리카락이 얼굴에 드리우는 또렷한 그림자를 그린다. 품질 단계에 따라 화면 공간 길이나 메시 길로 그리고, 거리와 색과 길은 set_hair_shadow 로 바꾼다.
 //! - 단계 콜백: add_pass(stage, callback) 의 callback(gl, renderer) 를 그 자리에서 부른다. 부른 뒤 렌더러가 프레임의 그리기 상태를 다시 건다.
@@ -69,7 +70,7 @@ use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOpt
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
-use crate::graphics3d::screenoutline::{read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenoutline::{read_line_surface_variant, read_reflector_textures, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MATERIAL, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::graphics3d::GlFramebuffer;
@@ -174,10 +175,11 @@ type LineGroupKey = (usize, u8, bool, usize, usize, Option<[u64; 3]>, u8, Option
 type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
 
 //==============================================================================
-/// 선의 판 묶음의 알파 시험 열쇠 읽기. (알파 시험을 하지 않으면 None 이라 묶기가 갈리지 않는다)
+/// 선의 판 묶음의 알파 시험과 재질 텍스처 열쇠 읽기. (둘 다 쓰지 않으면 None 이라 묶기가 갈리지 않는다)
+/// - `is_material_drawn`: 재질 판을 같이 그리는 프레임인지.
 //==============================================================================
-fn read_line_alpha_test_key(options: &ToonDrawOptions) -> Option<LineAlphaTestKey> {
-	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST == 0 {
+fn read_line_alpha_test_key(options: &ToonDrawOptions, is_material_drawn: bool) -> Option<LineAlphaTestKey> {
+	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn) & (LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL) == 0 {
 		return None;
 	}
 	let material_id = options.mesh_material.map_or(0, |mesh_material| mesh_material.get_material_base().get_id());
@@ -207,6 +209,8 @@ struct LineBatch {
 	group_table: HashMap<LineGroupKey, usize>,
 	/// 이 프레임 선의 판에서 지금까지 쓴 묶음 자리 수. (프레임마다 같은 차례로 자리를 준다)
 	slot_count: usize,
+	/// 이 프레임에 재질 판을 같이 그리는지.
+	is_material_drawn: bool,
 }
 
 //==============================================================================
@@ -287,10 +291,14 @@ pub struct DrawQueue3D<'a> {
 	depth_rim_matrices: Cell<Option<(Matrix4, Matrix4)>>,
 	/// 이번 프레임에 세기를 건 선 번호와 걸기 전 세기. (원본 #depthRimLineStrengths, 그린 뒤 되돌린다)
 	depth_rim_line_strengths: RefCell<Vec<(u32, f64)>>,
+	/// 표면 아래 흐림을 그릴 프레임의 투영 행렬. (원본 #subsurfaceProjectionMatrix, draw_line_ids 가 넣고, 단계 그리기가 쓴 뒤 None)
+	subsurface_projection_matrix: Cell<Option<Matrix4>>,
 	/// 화면 공간 반사를 그릴 프레임의 선의 판 보기 행렬과 투영 행렬. (원본 #screenReflectionViewMatrix, #screenReflectionProjectionMatrix, prepare_screen_reflection 이 넣고, 그린 뒤 None)
 	screen_reflection_matrices: Cell<Option<(Matrix4, Matrix4)>>,
 	/// 담은 것 가운데 반사하는 것이 있는지. (원본 #isReflectorFound, read_reflectors 가 본다)
 	is_reflector_found: Cell<bool>,
+	/// 그 가운데 재질의 텍스처를 따라 반사하는 것이 있는지. (원본 #isReflectorTextureFound, 선의 판이 재질 판을 같이 그린다)
+	is_reflector_texture_found: Cell<bool>,
 	/// 담은 것 가운데 환경 반사의 몫을 알파에 적는 것이 있는지. (원본 #isReflectionShareFound)
 	is_reflection_share_found: Cell<bool>,
 	/// 앞머리 그림자 설정. (원본 #hairShadow, 다듬은 값)
@@ -439,6 +447,13 @@ fn is_shadow_pass_available(item: &DrawItem3D) -> bool {
 //==============================================================================
 fn is_depth_normals_drawn(item: &DrawItem3D) -> bool {
 	is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item)
+}
+
+//==============================================================================
+/// 표면 아래 흐림을 받는 그리기인지. (원본 resolveItems 의 isSubsurfaceScattered, 불투명한 몸이고 셰이더가 Subsurface 패스를 내는 재질)
+//==============================================================================
+fn is_subsurface_scattered(item: &DrawItem3D) -> bool {
+	!item.is_transparent && !item.options.is_drawn_after_post_process && item.options.is_body_drawn && item.options.mesh_material.is_some_and(|mesh_material| mesh_material.is_subsurface_scattered() && mesh_material.get_shader().has_pass(ShaderPass::Subsurface))
 }
 
 //==============================================================================
@@ -646,7 +661,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 빈 그리기 줄. (화면 공간 바깥선을 맡기지 않은 것)
 	//==============================================================================
 	pub fn new() -> DrawQueue3D<'a> {
-		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflection_share_found: Cell::new(false), hair_shadow: HairShadowSettings::default(), is_hair_caster_found: false, is_hair_receiver_found: false, hair_shadow_frame: Cell::new(None), hair_caster_index_list: RefCell::new(Vec::new()) }
+		DrawQueue3D { item_list: Vec::new(), pass_list: RefCell::new(Vec::new()), outer_caster_list: RefCell::new(Vec::new()), screen_outline: RefCell::new(None), post_process: RefCell::new(None), opaque_index_list: RefCell::new(None), batch_matrix_list: RefCell::new(Vec::new()), after_post_process_item_count: 0, has_after_post_process_pass: false, after_post_process_matrices: Cell::new((Matrix4::create_identity(), Matrix4::create_identity())), after_post_process_render_origin: Cell::new(None), depth_rim_matrices: Cell::new(None), depth_rim_line_strengths: RefCell::new(Vec::new()), subsurface_projection_matrix: Cell::new(None), screen_reflection_matrices: Cell::new(None), is_reflector_found: Cell::new(false), is_reflector_texture_found: Cell::new(false), is_reflection_share_found: Cell::new(false), hair_shadow: HairShadowSettings::default(), is_hair_caster_found: false, is_hair_receiver_found: false, hair_shadow_frame: Cell::new(None), hair_caster_index_list: RefCell::new(Vec::new()) }
 	}
 
 	//==============================================================================
@@ -1054,7 +1069,8 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 스킨 모형 하나 담기. (원본 addSkinnedModel, 드로어블마다 재질 하나, 뼈대와 모프는 모형의 지금 자세, 유니티 SkinnedMeshRenderer 처럼 다른 모형과 같은 빛, 그림자, 선, 후처리를 받는다)
 	/// - 드로어블마다 담은 것 하나다. (add_mesh 를 드로어블마다 부른 것과 같다) 그래서 드로어블마다 정렬하고 거르고, 재질이 비치는 드로어블은 비치는 것으로 그린다.
-	/// - 재질: 꼴의 mesh_material(LitMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
+	/// - 재질: 꼴의 mesh_material(LitMaterial, SkinMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
+	///   머리카락 부위의 SkinMaterial 은 옅은 가장자리를 섞는 것을 하나 더 담는다. (SkinMaterial::get_fringe_material)
 	///   툰으로 그리려면 ToonMaterial 을 준다. (조각이 없는 것도 된다) 툰의 텍스처는 꼴의 base_color_texture 같은 칸에 렌더러의 create_texture 로 지은 것을 준다.
 	/// - 꼴(options)은 모형 전체에 건다. 드로어블마다 다르게 할 것은 drawable_options_list 에 DrawableOptions3D 로 준다. 그 드로어블은 모형 전체의 꼴 대신 그 꼴로 그리니, 모형 전체의 값을 이으려면 `..options` 로 적는다.
 	///   이름은 재질 이름(material_name)이나 메시 노드의 이름이고 같은 이름이 여럿이면 모두에 걸린다. 한 드로어블에 여럿이 맞으면 목록의 뒤 것이다.
@@ -1092,6 +1108,10 @@ impl<'a> DrawQueue3D<'a> {
 			if let (Ok(mesh), Some(mut draw_options)) = (skinned_model.get_drawable_mesh(drawable_index), read_skinned_draw_options(skinned_model, drawable_index, &options, drawable_options_list)) {
 				draw_options.line_id = draw_options.line_id.or(Some(shared_line_id));
 				self.add_mesh(mesh, model_matrix, draw_options);
+				// 같은 드로어블을 섞는 패스에 한 번 더 그리는 재질. (SkinMaterial 의 머리카락, 컷아웃이 버린 옅은 가장자리)
+				if let Some(blended_material) = draw_options.mesh_material.and_then(|mesh_material| mesh_material.read_blended_pass_material()) {
+					self.add_mesh(mesh, model_matrix, ToonDrawOptions { mesh_material: Some(blended_material), casts_shadow: false, casts_character_shadow: false, ..draw_options });
+				}
 			}
 		}
 	}
@@ -1199,6 +1219,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub(crate) fn read_program_requests(&self, gl: &GlContext, renderer: &ToonRenderer, is_dissolve_paired: bool) -> ToonProgramRequests<'a> {
 		self.read_reflectors();
+		let is_subsurface_enabled = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_subsurface_scattering_enabled());
 		// 후처리의 모서리 어둠과, 거기에 색이나 다중 반사를 건 것.
 		let (is_ambient_occlusion, is_ambient_occlusion_colored) = self.post_process.borrow().as_ref().filter(|post_process| post_process.is_ambient_occlusion_enabled()).map_or((false, false), |post_process| (true, is_ambient_occlusion_color_used(post_process.get_ambient_occlusion_color(), post_process.is_ambient_occlusion_multi_bounce())));
 		// 앞머리 그림자의 길. (맡긴 후처리가 있으면 그 판에 스텐실이 있는지로 가른다, 그리지 않으면 None)
@@ -1247,7 +1268,7 @@ impl<'a> DrawQueue3D<'a> {
 			if let Some(mesh_material) = options.mesh_material {
 				for is_dissolved in [false, true] {
 					if !is_dissolved || is_dissolve_given {
-						mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, is_dissolved, has_morph_targets, item.mesh.has_vertex_color, is_opaque_caster, is_reflection_share(item)));
+						mesh_request_list.extend(renderer.read_mesh_prewarm_requests(mesh_material, instance_layout, options, is_dissolved, has_morph_targets, item.mesh.has_vertex_color, is_opaque_caster, is_reflection_share(item), is_subsurface_enabled && is_subsurface_scattered(item)));
 					}
 				}
 				continue;
@@ -1296,7 +1317,7 @@ impl<'a> DrawQueue3D<'a> {
 				continue;
 			}
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
-			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff);
+			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff, item.options.screen_reflection, self.is_reflector_texture_found.get());
 			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
 			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
 			for variant_index in [surface_variant, surface_variant | morph_variant, surface_variant | dissolve_variant, surface_variant | morph_variant | dissolve_variant] {
@@ -1688,6 +1709,7 @@ impl<'a> DrawQueue3D<'a> {
 		apply_engine_frame_time(renderer);
 		self.release_depth_rim();
 		self.release_screen_reflection();
+		self.subsurface_projection_matrix.set(None);
 		self.hair_shadow_frame.set(None);
 		let elements = view.view_matrix.read_elements();
 		let eye_position = view.position;
@@ -2001,6 +2023,7 @@ impl<'a> DrawQueue3D<'a> {
 	fn read_reflectors(&self) {
 		let post_process_slot = self.post_process.borrow();
 		let post_process = post_process_slot.as_ref().filter(|post_process| post_process.is_screen_reflection_enabled());
+		self.is_reflector_texture_found.set(false);
 		if post_process.is_none() && !self.is_reflector_found.get() {
 			return;
 		}
@@ -2008,6 +2031,7 @@ impl<'a> DrawQueue3D<'a> {
 		let is_alpha_free = post_process.is_some_and(|post_process| !post_process.is_alpha_output_enabled());
 		let mut is_reflector_found = false;
 		let mut is_reflection_share_found = false;
+		let mut is_reflector_texture_found = false;
 		for item in self.item_list.iter() {
 			let mut reflector = if post_process.is_some() && is_depth_normals_drawn(item) { read_draw_reflector(&item.options, maximum_roughness) } else { None };
 			if let Some(reflector) = reflector.as_mut().filter(|reflector| reflector.fade > 0.0 && is_alpha_free && read_item_shader(&item.options).read_scene_keyword_bit(REFLECTION_SHARE_KEYWORD) != 0) {
@@ -2016,9 +2040,11 @@ impl<'a> DrawQueue3D<'a> {
 				is_reflection_share_found = true;
 			}
 			is_reflector_found = is_reflector_found || reflector.is_some();
+			is_reflector_texture_found = is_reflector_texture_found || reflector.is_some_and(|reflector| reflector.texture_mode > 0.0);
 			item.reflector.set(reflector);
 		}
 		self.is_reflector_found.set(is_reflector_found);
+		self.is_reflector_texture_found.set(is_reflector_texture_found);
 		self.is_reflection_share_found.set(is_reflection_share_found);
 	}
 
@@ -2045,6 +2071,31 @@ impl<'a> DrawQueue3D<'a> {
 			let reflector = item.reflector.get().map(|reflector| ScreenReflector { reflectance: reflector.reflectance.map(|value| value * share), coverage: reflector.coverage * share, grazing: reflector.grazing * share, ..reflector });
 			DrawQueue3D::visit_line_ids(item, item_index, |line_id| post_process.hold_screen_reflection_line(line_id, reflector));
 		}
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림 그리기. (원본 drawSubsurfaceScattering, 불투명한 몸 뒤, 앞머리 그림자와 하늘 앞, 후처리가 켰고 담은 것에 흐림을 받는 재질이 있을 때만, 프로브가 찍는 보기에서는 하지 않는다)
+	/// - 피부를 셰이더의 Subsurface 패스로 한 번 더 그려 확산 조도를 받고, 후처리가 흐려 씬에 더한다. (SubsurfaceScatteringPass)
+	//==============================================================================
+	fn draw_subsurface_scattering(&self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let Some(projection_matrix) = self.subsurface_projection_matrix.take() else {
+			return;
+		};
+		let opaque_index_list = self.read_opaque_index_list(gl, renderer);
+		if !opaque_index_list.iter().any(|item_index| is_subsurface_scattered(&self.item_list[*item_index])) || !self.post_process.borrow_mut().as_mut().is_some_and(|post_process| post_process.begin_subsurface_scattering(gl, &projection_matrix)) {
+			return;
+		}
+		renderer.apply_frame_state(gl);
+		renderer.set_mesh_body_pass(ShaderPass::Subsurface);
+		for item in opaque_index_list.iter().map(|item_index| &self.item_list[*item_index]).filter(|item| is_subsurface_scattered(item)) {
+			DrawQueue3D::draw_item(gl, renderer, item, item.options);
+		}
+		renderer.set_mesh_body_pass(ShaderPass::Forward);
+		let projected_height = renderer.get_screen_rect().map(|screen_rect| screen_rect.size.y);
+		if let Some(post_process) = self.post_process.borrow_mut().as_mut() {
+			post_process.end_subsurface_scattering(gl, &projection_matrix, projected_height);
+		}
+		renderer.apply_frame_state(gl);
 	}
 
 	//==============================================================================
@@ -2128,10 +2179,14 @@ impl<'a> DrawQueue3D<'a> {
 	/// 화면 공간 바깥선의 선의 판 그리기. (재질의 DepthNormals 패스, 맡긴 것이 없으면 아무것도 하지 않음, 그 패스를 내는 불투명한 것만, 화면 사각형이 있으면 그 사각형을 그리는 영역으로)
 	//==============================================================================
 	fn draw_line_ids(&self, gl: &GlContext, renderer: &ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		self.subsurface_projection_matrix.set(Some(*projection_matrix));
 		self.prepare_depth_rim(view_matrix, projection_matrix);
 		self.prepare_screen_reflection(view_matrix, projection_matrix);
 		// 선의 판 주인. (원본 readLineSource, 화면 공간 바깥선, 없고 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켰으면 후처리의 미리 그리기, 모두 아니면 그리지 않는다)
+		// 모서리 어둠을 셈하는 프레임은 줄인 선의 판을 쓰지 못한다. (몸의 화소와 하나씩 짝이다)
+		let is_full_resolution_required = self.post_process.borrow().as_ref().is_some_and(|post_process| post_process.is_ambient_occlusion_enabled() || post_process.is_capsule_occlusion_applied());
 		if let Some(screen_outline) = self.screen_outline.borrow_mut().as_mut() {
+			screen_outline.set_full_resolution_required(is_full_resolution_required);
 			self.draw_line_ids_into(gl, renderer, screen_outline, view_matrix, projection_matrix, render_origin);
 			return;
 		}
@@ -2139,6 +2194,7 @@ impl<'a> DrawQueue3D<'a> {
 			if self.is_prepass_drawn(post_process) {
 				match post_process.get_ambient_occlusion_prepass(gl) {
 					Ok(prepass) => {
+						prepass.set_full_resolution_required(is_full_resolution_required);
 						self.draw_line_ids_into(gl, renderer, prepass, view_matrix, projection_matrix, render_origin);
 					}
 					Err(error) => {
@@ -2156,11 +2212,13 @@ impl<'a> DrawQueue3D<'a> {
 		let viewport = DrawQueue3D::apply_line_viewport(gl, renderer);
 		// 스킨 모형의 뼈 행렬은 렌더러의 모형마다 버퍼를 같이 쓴다. (몸과 그림자가 이미 올렸으면 묶기만 한다)
 		screen_outline.set_joint_block_source(Some((Rc::clone(&renderer.joint_block_buffer_pool), renderer.frame_number)));
-		if screen_outline.begin_line_ids_with_render_origin(gl, view_matrix, projection_matrix, render_origin) {
+		// 거칠기나 금속 텍스처를 따라 반사하는 것이 있는 프레임만 재질 판을 같이 그린다.
+		let is_material_drawn = self.screen_reflection_matrices.get().is_some() && self.is_reflector_texture_found.get();
+		if screen_outline.begin_line_ids_with_material(gl, view_matrix, projection_matrix, render_origin, is_material_drawn) {
 			// 자동 인스턴싱: 보통 모형은 담은 차례로 거르고 초점 거리에 더한 뒤(accept_mesh), 같은 모형과 선 꼴인 것을 모아 인스턴스 그리기 한 번으로.
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
-			let mut line_batch = LineBatch::default();
+			let mut line_batch = LineBatch { is_material_drawn, ..LineBatch::default() };
 			for (item_index, item) in self.item_list.iter().enumerate() {
 				if !is_depth_normals_drawn(item) {
 					continue;
@@ -2176,7 +2234,7 @@ impl<'a> DrawQueue3D<'a> {
 					has_screen_outline: item.options.has_screen_outline,
 					has_crease_line: item.options.has_crease_line,
 					world_offset: item.options.world_offset,
-					..DrawQueue3D::read_line_surface_options(renderer, &item.options)
+					..DrawQueue3D::read_line_surface_options(renderer, &item.options, is_material_drawn)
 				};
 				if let Some(instance_buffer) = item.instance_buffer {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
@@ -2199,7 +2257,7 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options));
+				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options, is_material_drawn));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -2221,12 +2279,22 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 그리기 꼴의 디졸브, 재질, 알파 시험을 선의 판 꼴로. (끈 것은 기본값, 텍스처가 스트리밍 텍스처면 몸과 같은 단계의 텍스처, 원본은 선의 판이 그리기 꼴을 그대로 읽는다)
 	//==============================================================================
-	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>) -> LineDrawOptions<'o> {
+	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>, is_material_drawn: bool) -> LineDrawOptions<'o> {
 		let amount = read_dissolve_amount(options);
 		let cull_mode = read_draw_cull_mode(options);
-		let is_alpha_tested = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST != 0;
+		let surface_variant = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn);
+		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let texture_streaming = renderer.get_texture_streaming();
-		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), ..LineDrawOptions::default() };
+		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), screen_reflection: options.screen_reflection, ..LineDrawOptions::default() };
+		if let Some(mesh_material) = options.mesh_material.filter(|_| surface_variant & LINE_VARIANT_MATERIAL != 0) {
+			let textures = read_reflector_textures(mesh_material);
+			let read_current = |texture: Option<GlTexture>| texture.map(|texture| texture_streaming.get_current_texture(texture));
+			line_options.base_color_texture = read_current(textures.base_color_texture);
+			line_options.metallic_roughness_texture = read_current(textures.metallic_roughness_texture);
+			line_options.glossiness_texture = read_current(textures.glossiness_texture);
+			line_options.specular_texture = read_current(textures.specular_texture);
+			line_options.uv_transform = options.uv_transform;
+		}
 		if is_alpha_tested {
 			line_options.alpha_cutoff = options.alpha_cutoff;
 			line_options.alpha = options.alpha;
@@ -2277,7 +2345,7 @@ impl<'a> DrawQueue3D<'a> {
 				has_screen_outline: item.options.has_screen_outline,
 				has_crease_line: item.options.has_crease_line,
 				world_offset: item.options.world_offset,
-				..DrawQueue3D::read_line_surface_options(renderer, &item.options)
+				..DrawQueue3D::read_line_surface_options(renderer, &item.options, line_batch.is_material_drawn)
 			};
 			screen_outline.draw_mesh_batch(gl, item.mesh, &ordered_matrices, &ordered_ids, line_options, line_batch.slot_count, group.is_mirrored);
 			line_batch.slot_count += 1;
@@ -2389,6 +2457,8 @@ impl<'a> DrawQueue3D<'a> {
 				renderer.set_reflection_share_written(false);
 			}
 		}
+		// 표면 아래 흐림. (피부의 확산 빛만 흐린다, 앞머리 그림자가 흐린 살갗에 곱해지게 그 앞에)
+		self.draw_subsurface_scattering(gl, renderer);
 		// 앞머리 그림자. (보이는 얼굴 화소에만 곱한다, 하늘과 바깥선과 비치는 것 앞에)
 		self.draw_hair_shadow(gl, renderer);
 		self.run_passes(gl, renderer, DrawStage3D::AfterOpaque);
@@ -2546,6 +2616,10 @@ impl<'a> DrawQueue3D<'a> {
 		while position < index_list.len() {
 			let other = &self.item_list[index_list[position]];
 			if !DrawQueue3D::is_batchable_item(item, other) {
+				break;
+			}
+			// 라이트맵은 물체마다 아틀라스 안 자리가 다르다. (아래는 첫 것만 보므로 라이트맵이 갈리는 것은 여기서 가른다)
+			if !renderer.is_shadow_pass() && other.options.lightmap_index != item.options.lightmap_index {
 				break;
 			}
 			if renderer.is_light_probe_draw(&item.options) {

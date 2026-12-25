@@ -2,7 +2,7 @@
 //! 장면 미리 짓기 묶음(ShaderProgramPrewarmGroup) 시험. (원본 tests/graphics3d/shaderprewarmgroupchrome.test.mjs 짝)
 //! - 창 없는 컨텍스트에서 후처리 효과(블룸, 블룸 해상도 배율 1/4, 글레어, FXAA, 톤매핑 Neutral, 색 표, 모서리 어둠)를 켜고 화면 공간 바깥선을 건 툰 장면을 그린다.
 //!   장면에는 재질(셰이더 조각)을 쓴 그리기, 림 빛 묶음 그리기, 그림자 받기를 끈 그리기가 있고 렌더러는 품질 기능 덜기(노멀 맵, 하이라이트, 림)를 건다.
-//!   스키닝 렌더러는 거르기 Hard 로 두고 프레임마다 PCSS 로도 꺼낸다.
+//!   스키닝 렌더러는 거르기 Hard 로 두고 프레임마다 네모 모형을 Hard 와 PCSS 로 그린다.
 //! - 미리 짓기 없이 첫 프레임은 프로그램을 짓고, ToonRenderer::prewarm_draw_queue, ToonPostProcess::prewarm, SkinnedModelRenderer::prewarm 을 묶음에 넣어
 //!   프레임마다 update(SHADER_PREWARM_TIME_BUDGET) 로 끝낸 뒤 첫 프레임은 프로그램 짓기 0 번이다. 진행률은 0 에서 1 로 가고 끝낸 칸 수가 맡긴 칸 수와 같다. 화면은 바이트까지 같다.
 //! - 이 기계(맥 GL)는 병렬 컴파일 확장이 없어 툰 변형을 호출 안에서 짓는 길을, FORCE_DEFERRED_PREWARM 으로 맡기는 길을 둘 다 돌린다.
@@ -17,9 +17,13 @@ use crate::core::glcontext::GlContext;
 use crate::core::qualitysettings::ShadowFilter;
 use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
 use crate::graphics3d::shaderprogramcache::{ShaderProgramPrewarmGroup, SHADER_PREWARM_TIME_BUDGET};
+use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::{create_box_geometry, create_sphere_geometry, MeshBuilder, ToonLightSet, ToonMaterial, ToonMaterialChunks, ToonPartOptions, Vector3};
 use glow::HasContext;
+
+#[path = "../../../tests/plateglb/mod.rs"]
+mod plateglb;
 
 const WIDTH: i32 = 160;
 const HEIGHT: i32 = 100;
@@ -32,6 +36,7 @@ struct Scene {
 	renderer: ToonRenderer,
 	outline: ToonScreenOutline,
 	skinned_renderer: SkinnedModelRenderer,
+	skinned_model: SkinnedModel,
 	sphere_mesh: ToonMesh,
 	floor_mesh: ToonMesh,
 	material: ToonMaterial,
@@ -94,9 +99,11 @@ fn create_scene(gl: &GlContext) -> Scene {
 	rim_light_set.set_rim_light([0.6, 0.65, 0.8], 2.5, 0.0, 1.0);
 	let mut skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스키닝 렌더러");
 	skinned_renderer.set_shadow_filter(ShadowFilter::Hard);
+	let mut skinned_model = SkinnedModel::load_from_bytes_without_renderer(gl, &plateglb::build_plate_glb(&[[-1.0, -1.0, 1.0, 1.0, 0.0]])).expect("네모 모형");
+	skinned_model.update(0.0);
 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 2.2, 4.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
 	let projection_matrix = Matrix4::create_perspective(0.8, WIDTH as f64 / HEIGHT as f64, 0.1, 40.0);
-	Scene { post_process, renderer, outline, skinned_renderer, sphere_mesh, floor_mesh, material, rim_light_set, view_matrix, projection_matrix }
+	Scene { post_process, renderer, outline, skinned_renderer, skinned_model, sphere_mesh, floor_mesh, material, rim_light_set, view_matrix, projection_matrix }
 }
 
 //==============================================================================
@@ -110,7 +117,7 @@ fn fill_queue<'a>(queue: &mut ToonDrawQueue<'a>, sphere_mesh: &'a ToonMesh, floo
 }
 
 //==============================================================================
-/// 한 프레임 그리기. (후처리 시작, 그리기 줄, 후처리 끝, 스키닝 렌더러의 본 패스를 거르기 Hard 와 PCSS 로 꺼냄)
+/// 한 프레임 그리기. (후처리 시작, 그리기 줄, 후처리 끝, 스키닝 렌더러로 네모 모형을 거르기 Hard 와 PCSS 로 그림)
 /// - 돌려줌: (이 프레임이 지은 프로그램 수, 화면 해시)
 //==============================================================================
 fn draw_frame(gl: &GlContext, scene: &mut Scene, framebuffer: glow::Framebuffer) -> (u32, u64) {
@@ -124,10 +131,13 @@ fn draw_frame(gl: &GlContext, scene: &mut Scene, framebuffer: glow::Framebuffer)
 		queue.draw_with_matrices(gl, &mut scene.renderer, &scene.view_matrix, &scene.projection_matrix);
 	}
 	scene.post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
-	scene.skinned_renderer.get_active_shader_program(gl);
-	scene.skinned_renderer.set_shadow_filter(ShadowFilter::Pcss16);
-	scene.skinned_renderer.get_active_shader_program(gl);
-	scene.skinned_renderer.set_shadow_filter(ShadowFilter::Hard);
+	unsafe {
+		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+	}
+	for shadow_filter in [ShadowFilter::Pcss16, ShadowFilter::Hard] {
+		scene.skinned_renderer.set_shadow_filter(shadow_filter);
+		scene.skinned_renderer.draw(gl, &mut scene.skinned_model, &Matrix4::create_scale(0.2, 0.2, 0.2).elements, &Matrix4::create_identity().elements, 0.0, 0.0, 1.0);
+	}
 	let built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before;
 	let raw: &glow::Context = gl.read_opengl("raw");
 	let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];

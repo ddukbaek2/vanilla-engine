@@ -5,12 +5,13 @@
 //! - 꺼짐: 켠 적 없음, 켰다 끔 모두 화소가 같다. TOON_AO_BASE_PATH(고치기 전 사본이 남긴 .rgba 폴더)를 주면 고치기 전의 같은 장면과 바이트까지 같다.
 //! - 켬: 벽과 바닥이 만나는 곳, 상자 옆 바닥, 로봇 발밑이 어두워지고 트인 바닥은 그대로다. 해 칸 경계(로봇 몸의 밝기 단계)는 그 자리 그대로다.
 //! - 직접 빛 몫(set_ambient_occlusion 다섯째 인자)을 0.25, 0.5, 1 로 올릴수록 해가 비추는 구석이 더 어두워진다. 로봇 머리는 몫을 올려도 끔과 바이트까지 같고 트인 바닥은 한 단계 안에서 같다.
+//! - 가벼운 방식(set_ambient_occlusion_method 의 Light): 같은 자리가 어두워지고 트인 바닥은 그대로이며, 판의 평균 어둡기가 기본 방식과 비슷하다. 재는 자리의 AO 값은 두 엔진이 같은 표(LIGHT_OCCLUSION_TABLE)와 견준다. 다시 기본 방식으로 돌리면 바이트까지 처음의 켬과 같다.
 //!   바깥선(ToonScreenOutline)을 켠 장면은 그 선의 판을 다시 쓰고, 끈 장면은 후처리의 미리 그리기(선 없이 선의 판만)를 쓴다. 둘의 모서리 어둠 판은 같다.
 //! - TOON_AO_PICTURE_PATH 를 주면 화면과 AO 판을 그 폴더에 .rgba(왼쪽 아래 원점, 640 x 360)로 남긴다. (두 엔진 화면 견주기)
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test toonambientocclusion
 //==============================================================================
-use vanilla::{create_box_geometry, create_cylinder_geometry, create_sphere_geometry, Engine, EngineConfiguration, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonDrawQueue, ToonGeometry, ToonMesh, ToonOutlineWidthUnit, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, ToonScreenOutline, Vector3};
+use vanilla::{AmbientOcclusionMethod, create_box_geometry, create_cylinder_geometry, create_sphere_geometry, Engine, EngineConfiguration, GlContext, Matrix4, MeshBuilder, ToonDrawOptions, ToonDrawQueue, ToonGeometry, ToonMesh, ToonOutlineWidthUnit, ToonPartOptions, ToonPostProcess, ToonPostProcessOptions, ToonRenderer, ToonScreenOutline, Vector3};
 
 //==============================================================================
 /// 검사 하나. (어기면 글과 함께 멈춘다)
@@ -26,6 +27,8 @@ fn check(check_count: &mut u32, condition: bool, message: &str) {
 const WIDTH: usize = 640;
 /// 찍는 높이.
 const HEIGHT: usize = 360;
+/// 가벼운 방식의 AO 판. (재는 자리 다섯의 3 x 3 평균: 벽 구석, 왼쪽 구석, 상자 옆, 로봇 발밑, 트인 바닥, 원본 시험과 같은 표)
+const LIGHT_OCCLUSION_TABLE: [(&str, &str, [f64; 5]); 2] = [("lightPerspective", "onPerspective", [191.0, 217.0, 206.0, 217.0, 255.0]), ("lightOrthographic", "onOrthographic", [189.0, 194.0, 215.0, 199.0, 255.0])];
 
 //==============================================================================
 /// 찍을 판. (RGBA8 색 텍스처, 깊이 24 렌더버퍼, MSAA 없음)
@@ -137,7 +140,7 @@ fn project_point(scene: &RoomScene, projection_matrix: &Matrix4, point: [f64; 3]
 }
 
 //==============================================================================
-/// 한 경우. (이름, 직교인지, 바깥선, 모서리 어둠 켬, 직접 빛 몫)
+/// 한 경우. (이름, 직교인지, 바깥선, 모서리 어둠 켬, 직접 빛 몫, 이름이 light 로 시작하면 가벼운 방식)
 //==============================================================================
 struct CaseItem {
 	name: &'static str,
@@ -242,11 +245,23 @@ fn main() {
 		CaseItem { name: "directFullPerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 1.0 },
 		CaseItem { name: "directFullOutline", is_orthographic: true, has_outline: true, is_enabled: true, direct_lighting_strength: 1.0 },
 		CaseItem { name: "offAfterDirectPerspective", is_orthographic: false, has_outline: false, is_enabled: false, direct_lighting_strength: 0.0 },
+		CaseItem { name: "lightPerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "lightOrthographic", is_orthographic: true, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "lightOutline", is_orthographic: true, has_outline: true, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "onAgainPerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScalePerspective", is_orthographic: false, has_outline: false, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScaleOutline", is_orthographic: true, has_outline: true, is_enabled: true, direct_lighting_strength: 0.0 },
+		CaseItem { name: "halfScaleOffOutline", is_orthographic: true, has_outline: true, is_enabled: false, direct_lighting_strength: 0.0 },
 	];
 	let mut result_table: std::collections::HashMap<&'static str, CaseResult> = std::collections::HashMap::new();
+	let mut line_width_table: std::collections::HashMap<&'static str, i32> = std::collections::HashMap::new();
 	for case_item in case_list.iter() {
 		let projection_matrix = if case_item.is_orthographic { scene.orthographic_matrix } else { scene.perspective_matrix };
 		post_process.set_ambient_occlusion(case_item.is_enabled, 0.5, 0.5, 0.5, case_item.direct_lighting_strength);
+		post_process.set_ambient_occlusion_method(if case_item.name.starts_with("light") { AmbientOcclusionMethod::Light } else { AmbientOcclusionMethod::Standard });
+		let resolution_scale = if case_item.name.starts_with("halfScale") { 0.5 } else { 1.0 };
+		outline.set_resolution_scale(resolution_scale);
+		post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기").set_resolution_scale(resolution_scale);
 		post_process.begin(gl, [0.1, 0.1, 0.12]);
 		{
 			let mut queue = ToonDrawQueue::new();
@@ -260,6 +275,7 @@ fn main() {
 			queue.add_mesh(&scene.robot_mesh, &Matrix4::create_identity(), ToonDrawOptions { line_id: Some(4), ..ToonDrawOptions::default() });
 			queue.draw_with_matrices(gl, &mut renderer, &scene.view_matrix, &projection_matrix);
 		}
+		line_width_table.insert(case_item.name, if case_item.has_outline { outline.get_line_target().expect("선의 판").width } else { 0 });
 		check(&mut check_count, renderer.get_ambient_occlusion_texture().is_none(), &format!("{}: 그린 뒤 렌더러의 모서리 어둠을 푼다", case_item.name));
 		post_process.end(gl, Some(target.framebuffer), [0, 0, WIDTH as i32, HEIGHT as i32]);
 		let pixels = read_target_pixels(gl, target.framebuffer, WIDTH, HEIGHT);
@@ -324,7 +340,7 @@ fn main() {
 	}
 	// 켬: 화소 밝기 견주기.
 	let mut darkening_table: std::collections::HashMap<&'static str, std::collections::HashMap<&'static str, f64>> = std::collections::HashMap::new();
-	for (on_name, off_name) in [("onPerspective", "offPerspective"), ("onOrthographic", "offOrthographic"), ("onOutline", "offOutline"), ("directQuarterPerspective", "offPerspective"), ("directHalfPerspective", "offPerspective"), ("directFullPerspective", "offPerspective"), ("directFullOutline", "offOutline")] {
+	for (on_name, off_name) in [("onPerspective", "offPerspective"), ("onOrthographic", "offOrthographic"), ("onOutline", "offOutline"), ("directQuarterPerspective", "offPerspective"), ("directHalfPerspective", "offPerspective"), ("directFullPerspective", "offPerspective"), ("directFullOutline", "offOutline"), ("lightPerspective", "offPerspective"), ("lightOrthographic", "offOrthographic")] {
 		let on_result = &result_table[on_name];
 		let off_pixels = &result_table[off_name].pixels;
 		let occlusion_pixels = on_result.occlusion.as_ref().unwrap();
@@ -385,6 +401,22 @@ fn main() {
 	let occlusion_different = count_different(result_table["onOrthographic"].occlusion.as_ref().unwrap(), result_table["onOutline"].occlusion.as_ref().unwrap());
 	println!("  바깥선 선의 판과 미리 그리기의 AO 판 다른 바이트: {}", occlusion_different);
 	check(&mut check_count, occlusion_different == 0, "바깥선의 선의 판을 다시 써도 AO 판이 같음");
+	// 가벼운 방식. (판의 평균 어둡기, 두 엔진이 같은 표, 바깥선의 선의 판, 기본 방식으로 돌아옴)
+	let read_mean_darkness = |pixels: &[u8]| pixels.chunks_exact(4).map(|pixel| 255.0 - pixel[0] as f64).sum::<f64>() / (pixels.len() / 4) as f64;
+	for (light_name, standard_name, expected) in LIGHT_OCCLUSION_TABLE {
+		let light_pixels = result_table[light_name].occlusion.as_ref().unwrap();
+		let ratio = read_mean_darkness(light_pixels) / read_mean_darkness(result_table[standard_name].occlusion.as_ref().unwrap());
+		let values: Vec<f64> = result_table[light_name].probes.iter().take(5).map(|(_, point)| read_luminance(light_pixels, *point)).collect();
+		println!("  {} AO 판: 평균 어둡기가 기본의 {:.3} 배, 재는 자리 {:.1?}", light_name, ratio, values);
+		check(&mut check_count, ratio > 0.8 && ratio < 1.2, &format!("{}: 평균 어둡기가 기본 방식과 비슷함 ({:.3})", light_name, ratio));
+		check(&mut check_count, values.iter().zip(expected.iter()).all(|(value, expected)| (value - expected).abs() <= 3.0), &format!("{}: 재는 자리의 AO 가 두 엔진의 표와 같음 ({:.1?})", light_name, values));
+	}
+	check(&mut check_count, count_different(result_table["lightOrthographic"].occlusion.as_ref().unwrap(), result_table["lightOutline"].occlusion.as_ref().unwrap()) == 0, "가벼운 방식: 바깥선의 선의 판을 다시 써도 AO 판이 같음");
+	check(&mut check_count, count_different(&result_table["onPerspective"].pixels, &result_table["onAgainPerspective"].pixels) == 0, "가벼운 방식 뒤에 기본 방식으로 돌리면 처음의 켬과 바이트까지 같음");
+	// 줄인 선의 판. (모서리 어둠을 켠 프레임만 그리는 영역 크기)
+	check(&mut check_count, count_different(&result_table["onPerspective"].pixels, &result_table["halfScalePerspective"].pixels) == 0, "반으로 줄인 미리 그리기: 켬의 화면이 줄이지 않은 것과 바이트까지 같음");
+	check(&mut check_count, count_different(&result_table["onOutline"].pixels, &result_table["halfScaleOutline"].pixels) == 0, "반으로 줄인 바깥선: 켬의 화면이 줄이지 않은 것과 바이트까지 같음");
+	check(&mut check_count, line_width_table["halfScaleOutline"] == line_width_table["onOutline"] && line_width_table["halfScaleOffOutline"] * 2 == line_width_table["onOutline"], "끈 프레임의 선의 판만 반");
 	// 설정 읽기와 자르기.
 	post_process.set_ambient_occlusion(true, 2.0, -1.0, 0.1, 3.0);
 	let ambient_occlusion = post_process.get_ambient_occlusion();

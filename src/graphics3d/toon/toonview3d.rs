@@ -137,6 +137,8 @@ pub struct ToonView3D {
 	/// 렌더러를 짓지 못함. (다시 짓지 않음)
 	is_renderer_failed: bool,
 	camera: Camera3D,
+	/// 그린 뒤 이 뷰의 카메라가 따라갈 카메라. (Scene3D::attach_to_view 가 씬의 카메라를 건다, 없으면 None)
+	followed_camera: Option<Rc<RefCell<Camera3D>>>,
 	draw_callback: Option<ToonViewDrawCallback>,
 	fallback_draw_callback: Option<ToonViewFallbackDrawCallback>,
 	is_depth_cleared: bool,
@@ -174,6 +176,7 @@ impl ToonView3D {
 			renderer: None,
 			is_renderer_failed: false,
 			camera: Camera3D::new(),
+			followed_camera: None,
 			draw_callback: None,
 			fallback_draw_callback: None,
 			is_depth_cleared: true,
@@ -630,6 +633,7 @@ impl Component for ToonView3D {
 			is_drawn_to_target = is_drawn_to_target || global_alpha < 1.0 || graphic.get_image_tint_color().is_some_and(|image_tint_color| image_tint_color.alpha > 0.0);
 		}
 		if is_drawn_to_target && self.draw_with_render_scale(graphic, &renderer) {
+			self.follow_camera();
 			return;
 		}
 		let camera = &self.camera;
@@ -647,6 +651,7 @@ impl Component for ToonView3D {
 			guard.renderer.set_screen_rect(screen_rect.position.x, screen_rect.position.y, screen_rect.size.x, screen_rect.size.y);
 			draw_callback(&mut guard.renderer, camera, screen_rect, gl, output);
 		});
+		self.follow_camera();
 	}
 
 	//==============================================================================
@@ -658,6 +663,31 @@ impl Component for ToonView3D {
 }
 
 impl ToonView3D {
+	//==============================================================================
+	/// 따라갈 카메라 걸기. (그린 뒤마다 이 뷰의 카메라를 그것과 같게 맞춘다, None 이면 따라가지 않는다)
+	/// - 그리기 함수는 카메라를 읽기만 하는 참조로 받아, 그 안에서 뷰의 카메라를 고치지 못한다. (원본은 그리기 함수 안에서 고친다)
+	//==============================================================================
+	pub(crate) fn set_followed_camera(&mut self, followed_camera: Option<Rc<RefCell<Camera3D>>>) {
+		self.followed_camera = followed_camera;
+	}
+
+	//==============================================================================
+	/// 건 카메라와 같게 맞추기. (투영과 보는 자리, 원본 Scene3D 의 #copyCameraTo, 가로 세로 비는 그릴 때 맞춘 사각형의 것)
+	//==============================================================================
+	fn follow_camera(&mut self) {
+		let Some(followed_camera) = &self.followed_camera else {
+			return;
+		};
+		let followed_camera = followed_camera.borrow();
+		if followed_camera.is_orthographic() {
+			self.camera.set_orthographic(followed_camera.get_orthographic_height(), followed_camera.get_near_distance(), followed_camera.get_far_distance());
+		}
+		else {
+			self.camera.set_perspective(followed_camera.get_field_of_view(), followed_camera.get_near_distance(), followed_camera.get_far_distance());
+		}
+		self.camera.look_at(followed_camera.get_eye_position(), followed_camera.get_target_position(), followed_camera.get_up_direction());
+	}
+
 	//==============================================================================
 	/// 판에 그려 얹기. (렌더 스케일이 1 이 아니거나, 전역 알파와 틴트를 걸 때. 얹었으면 true, 판을 짓지 못했으면 false 이고 화면에 바로 그린다)
 	/// - 배율이 1 이 아니면 판 전체를 화면 사각형에 늘여 얹는다.

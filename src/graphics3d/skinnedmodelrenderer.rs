@@ -2,7 +2,14 @@
 //! 스킨드 모델 렌더러. (원본 graphics3d/skinnedmodelrenderer.js)
 //! - 스키닝 PBR 셰이더 템플릿 + 환경 상태(섀도우 맵 / 장면 빛 / 안개) 소유, 씬당 하나. SkinnedModel 은 데이터/포즈만 갖고,
 //!   렌더링은 이 객체가 모델 인스턴스를 받아 한다. 본 패스 GLSL 은 litshader.rs 의 "vanilla/lit" 이다.
-//! - 새 게임은 스킨 모형을 공통 길(DrawQueue3D::add_skinned_model, ToonRenderer::draw_skinned_model)로 그린다. 이 렌더러는 전용 셰이더로 그리는 길이다. (ARCHITECTURE.md 6 절)
+//! - 그리는 길은 둘이다. 셰이더를 주지 않고 지으면(new 의 두 소스가 None) 공통 그리기 길(ToonRenderer, get_renderer_3d)로 그린다. 드로어블의 LitMaterial 을 옛 겉모습(LegacyLitMaterial)으로 그리므로 화면은 전용 셰이더로 그리던 것 그대로다.
+//!   그래서 공통 기능을 켜면 받는다: draw_with_options 와 draw_depth_with_options 의 꼴(ToonDrawOptions)의 디졸브, LOD 교차 페이드, 틴트, 빛남, UV 옮김, 모서리 어둠(set_ambient_occlusion_texture), 점광과 그 그림자, 해 그림자 판의 캐릭터 칸.
+//!   선의 판과 바깥선, 그리기 차례, 후처리까지 받으려면 add_to_draw_queue 로 그리기 줄에 담고 get_renderer_3d 의 렌더러로 그린다. 켜지 않은 기능은 셰이더에도 들어가지 않는다.
+//!   대체 소스나 셰이더를 주고 지은 렌더러와 그것을 품은 HumanSkinRenderer 는 받은 셰이더에 유니폼을 걸어 그린다. (아래의 셰이더 프로그램 함수들이 그 프로그램이다, 공통 기능은 받지 않는다)
+//!   셰이더를 주지 않은 렌더러의 셰이더 프로그램 함수들은 같은 화면을 내는 참조 프로그램을 준다. 게임이 그것을 직접 쓰면(use_program, get_program, get_uniform_location) 그 렌더러는 그 뒤로 꼴 없는 그리기를 그 프로그램으로 한다.
+//!   그래서 유니폼 블록의 바인딩 자리를 바꾼 것처럼 프로그램에 남는 것이 화면에 나온다. 재질의 생성자에 참조로 넘기기만 한 것은 쓴 것이 아니다. (유니폼 값은 그리기마다 렌더러와 재질이 다시 건다)
+//!   어느 길이든 프레임버퍼, 뷰포트, 깊이, 섞기, 면 버리기 상태는 부르는 쪽이 건 대로 그린다.
+//! - 새 게임은 스킨 모형을 새 겉모습(DrawQueue3D::add_skinned_model, ToonRenderer::draw_skinned_model)으로 그린다. 이 렌더러는 옛 겉모습을 부르는 쪽의 상태로 그리는 길이다. (ARCHITECTURE.md 6 절)
 //! - 장면 빛은 get_light_environment_mut 의 LightEnvironment 다. 해의 색, 하늘과 땅의 바탕빛, 채움 빛, 점광과 스포트라이트(8 개까지), 그 그림자 아틀라스(set_shadow_atlas)를 여기서 정한다.
 //!   기본 PBR 셰이더("vanilla/lit")가 읽는다. 대체 소스와 사람 피부 셰이더는 해의 방향(sunDirection)만 받는다.
 //!   채움 빛과 점광은 있을 때만 셰이더에 들어간다. (처음 그릴 때 그 변형을 짓는다) 해 그림자는 set_shadow(ShadowMap 객체)나 set_shadow_map(깊이 텍스처와 행렬)으로 준다.
@@ -31,10 +38,13 @@
 //!   - set_shadow_map 은 원본처럼 배열을 참조로 들지 않고 16개를 복사해 둔다.
 //!   - 생성은 셰이더 컴파일 실패를 오류(Result)로 돌려준다.
 //!   - 원본 draw, draw_depth, draw_wireframe 의 마지막 인자 worldOffset 은 *_with_world_offset 함수다. (러스트에 기본 인자가 없음)
+//!   - 원본 draw, drawDepth 의 꼴 인자(options, drawableOptionsList)는 draw_with_options, draw_depth_with_options 다.
+//!   - 원본은 공통 길의 렌더러가 이 렌더러의 장면 빛 객체를 같이 쥐고, 러스트는 그리기와 get_renderer_3d 앞에 값을 맞춘다. 빛은 get_light_environment_mut 로 바꾼다. (get_renderer_3d 의 렌더러에서 바꾼 빛은 다음에 맞출 때 이 렌더러의 것으로 돌아간다)
+//!   - 원본은 참조 프로그램을 쓸 때 짓고, 러스트는 생성 때 짓는다. (get_shader_program 과 ShaderProgram::get_program 이 gl 을 받지 않아 그 자리에서 짓지 못한다)
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
-use crate::core::shaderprogram::ShaderProgram;
+use crate::core::shaderprogram::{ProgramUse, ShaderProgram};
 use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
@@ -45,7 +55,12 @@ use crate::graphics3d::litshader::{insert_skinned_environment, insert_skinned_li
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
 pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
 use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, upload_light_environment};
+use crate::graphics3d::drawqueue3d::DrawQueue3D;
+use crate::graphics3d::legacylitmaterial::{LegacyLitMaterial, LegacyLitView};
 use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
+use crate::graphics3d::renderer3d::DirectPass3D;
+use crate::graphics3d::skinnedmodelmesh::{find_drawable_options, read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
+use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
 use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
@@ -54,8 +69,10 @@ use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewa
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, ReceivedLight, ShadowMap, DEFAULT_SHADOW_FILTER_SETTINGS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS};
 use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
+use crate::graphics3d::skinshader::{insert_skin_shading_defines, SKIN_SHADING_KEYWORD_DEFINE_TABLE};
 use crate::graphics3d::stencilstate::StencilState;
-use std::cell::{Cell, RefCell};
+use crate::graphics3d::surfacefield::lift_surface_fields;
+use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
 //==============================================================================
@@ -70,6 +87,9 @@ const LOCAL_SHADOW_TEXTURE_UNIT: u32 = 16;
 const DEFAULT_SUN_COLOR: [f64; 3] = [1.15, 1.05, 0.9];
 const DEFAULT_SKY_COLOR: [f64; 3] = [0.52, 0.58, 0.66];
 const DEFAULT_GROUND_COLOR: [f64; 3] = [0.3, 0.33, 0.36];
+/// 안개의 처음 값. (선형 색, 시작과 끝 거리)
+const DEFAULT_FOG_COLOR: [f64; 3] = [0.8, 0.85, 0.92];
+const DEFAULT_FOG_RANGE: [f64; 2] = [55.0, 250.0];
 /// 장면 빛의 색에 곱할 π. (f32, 셰이더의 LIT_PI 와 같은 수)
 #[allow(clippy::approx_constant)]
 const LIGHT_COLOR_SCALE: f32 = 3.14159265;
@@ -95,7 +115,16 @@ const VARIANT_LIGHTMAP_BICUBIC: u32 = 8192;
 const VARIANT_CHARACTER_SHADOW: u32 = 16384;
 /// 그림자 꿰뚫음을 넣은 변형. (재질마다)
 const VARIANT_SHADOW_EXTINCTION: u32 = 32768;
-const VARIANT_DEFINE_LIST: [(u32, &str); 16] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION"), (VARIANT_CHARACTER_SHADOW, "TOON_CHARACTER_SHADOW"), (VARIANT_SHADOW_EXTINCTION, "TOON_SHADOW_EXTINCTION")];
+/// 재질이 고르는 변형의 첫 비트. (사람 피부의 부위, SKIN_SHADING_KEYWORD_DEFINE_TABLE 의 차례, HumanSkinRenderer 가 재질마다 고른다)
+const VARIANT_MATERIAL_SHIFT: u32 = 16;
+/// 머리카락 부위의 변형. (정점 셰이더에도 정의를 넣는다)
+const VARIANT_SKIN_HAIR: u32 = 1 << (VARIANT_MATERIAL_SHIFT + 1);
+const VARIANT_DEFINE_LIST: [(u32, &str); 22] = [(VARIANT_SHADOW_FILTER_HARD, "SHADOW_FILTER_HARD"), (VARIANT_SHADOW_FILTER_PCSS, "SHADOW_FILTER_PCSS"), (VARIANT_FILL_LIGHT, "LIT_FILL_LIGHT"), (VARIANT_POINT_LIGHTS, "LIT_POINT_LIGHTS"), (VARIANT_LOCAL_SHADOW, "LIT_LOCAL_SHADOW"), (VARIANT_LIGHTMAP, "LIT_LIGHTMAP"), (VARIANT_LIGHTMAP_DIRECTION, "LIT_LIGHTMAP_DIRECTION"), (VARIANT_LIGHTMAP_BICUBIC, "LIT_LIGHTMAP_BICUBIC"), (VARIANT_LIGHT_PROBE, "LIT_LIGHT_PROBE"), (VARIANT_ENVIRONMENT_DIFFUSE, "LIT_ENVIRONMENT_DIFFUSE"), (VARIANT_ENVIRONMENT_REFLECTION, "LIT_ENVIRONMENT_REFLECTION"), (VARIANT_REFLECTION_PROBE, "LIT_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BLENDING, "LIT_BLENDED_REFLECTION_PROBE"), (VARIANT_REFLECTION_PROBE_BOX_PROJECTION, "REFLECTION_PROBE_BOX_PROJECTION"), (VARIANT_CHARACTER_SHADOW, "TOON_CHARACTER_SHADOW"), (VARIANT_SHADOW_EXTINCTION, "TOON_SHADOW_EXTINCTION"), (1 << VARIANT_MATERIAL_SHIFT, SKIN_SHADING_KEYWORD_DEFINE_TABLE[0].1), (VARIANT_SKIN_HAIR, SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1), (1 << (VARIANT_MATERIAL_SHIFT + 2), SKIN_SHADING_KEYWORD_DEFINE_TABLE[2].1), (1 << (VARIANT_MATERIAL_SHIFT + 3), SKIN_SHADING_KEYWORD_DEFINE_TABLE[3].1), (1 << (VARIANT_MATERIAL_SHIFT + 4), SKIN_SHADING_KEYWORD_DEFINE_TABLE[4].1), (1 << (VARIANT_MATERIAL_SHIFT + 5), SKIN_SHADING_KEYWORD_DEFINE_TABLE[5].1)];
+
+/// 공통 길의 몸을 미리 짓는 칸의 표시. (미리 짓기 열쇠의 재질 번호 자리, 아래 비트는 거르기의 차례, 변형 비트와 겹치지 않는다)
+const COMMON_PREWARM_UNIT_BIT: u32 = 0x8000_0000;
+/// 해 그림자 거르기의 차례. (공통 길의 미리 짓기 칸)
+const SHADOW_FILTER_LIST: [ShadowFilter; 4] = [ShadowFilter::Hard, ShadowFilter::Pcf3x3, ShadowFilter::Pcss16, ShadowFilter::Pcss32];
 
 /// 재질이 그리기 차례 값을 정하지 않았을 때의 값. (DrawQueue3D 와 같은 값, 유니티 렌더 큐 Geometry, AlphaTest, Transparent)
 pub(crate) const SKINNED_RENDER_QUEUE_OPAQUE: i32 = 2000;
@@ -201,12 +230,16 @@ pub struct SkinnedModelRenderer {
 	render_origin: [f64; 3],
 	/// 렌더 원점을 뺀 값으로 그리는지.
 	is_relative_pass: bool,
+	/// 엔진 PBR 의 본 패스를 그대로 쓰는지. (그때만 표면의 칸을 전역 변수로 올린다, surfacefield.rs, 받은 소스는 그대로 둔다)
+	is_surface_lifted: bool,
 	/// 본 패스 프래그먼트 원본. (그림자 거르기 변형을 지을 때 앞에 정의를 넣는다)
 	fragment_shader_source: String,
 	/// 본 패스 버텍스 원본.
 	vertex_shader_source: String,
 	/// 그림자 거르기 변형 프로그램. (SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 정의, 처음 쓸 때 짓는다, 그리기가 &self 라 RefCell)
 	filter_shader_program_list: RefCell<Vec<(u32, Rc<ShaderProgram>)>>,
+	/// 미리 지을 재질 변형. (원본 readPrewarmMaterialVariantNames, 품은 렌더러가 재질마다 다른 셈을 넣을 때 정한다, 기본 0 하나)
+	prewarm_material_variant_list: RefCell<Vec<u32>>,
 	/// 본 패스 프래그먼트가 엔진 PBR 의 장면 빛 유니폼을 읽는지. (해의 색 sunRadiance 를 선언한 것, 정점 셰이더만 바꾼 렌더러와 SKINNED_FRAGMENTSHADER_SOURCE 를 넘긴 것도 읽는다)
 	is_lit_light_read: bool,
 	/// 본 패스 원본이 갖춘 변형 비트. (원본에 그 정의 이름이 있는 것)
@@ -240,6 +273,21 @@ pub struct SkinnedModelRenderer {
 	shadow_depth_sampler: Cell<Option<glow::Sampler>>,
 	/// 프로그램마다 읽는 꼭짓점 꼴. (SkinnedModel::read_vertex_layout, 표준 꼴이면 None, 처음 그릴 때 읽는다, 그리기가 &self 라 RefCell)
 	vertex_layout_list: RefCell<Vec<(GlProgram, Option<Rc<SkinnedVertexLayout>>)>>,
+	/// 공통 그리기 길. (원본 #commonRenderer, 셰이더를 주지 않고 지었을 때, 아니면 None, 그리기가 &self 라 RefCell)
+	common_path: Option<RefCell<CommonPath>>,
+	/// 참조 프로그램의 쓰임. (원본 #referenceUse)
+	program_use: Rc<ProgramUse>,
+}
+
+//==============================================================================
+/// 공통 그리기 길. (품은 툰 렌더러와 마지막으로 맞춘 장면 빛)
+//==============================================================================
+struct CommonPath {
+	renderer: ToonRenderer,
+	/// 마지막으로 맞춘 장면 빛의 번호와 바뀜 차례 번호, 그림자 판 번호, 환경 번호. (None 이면 다음에 맞춘다)
+	light_key: Option<(u32, u64, u64, u64)>,
+	/// 프로그램을 미리 지을 때의 재질. (원본 #prewarmMaterial, 어느 재질이든 같은 프로그램이다)
+	prewarm_material: LegacyLitMaterial,
 }
 
 impl SkinnedModelRenderer {
@@ -314,6 +362,7 @@ impl SkinnedModelRenderer {
 		let shadow_caster_sources = draw_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..ShaderProgramRequest::default() }).ok_or_else(|| format!("SkinnedModelRenderer: 셰이더 {} 는 shadowCaster 패스를 내지 않는다", draw_shader.get_name()))?;
 		let resolved_fragment_shader_source = fragment_shader_source.unwrap_or(&forward_sources.fragment_shader);
 		let resolved_vertex_shader_source = vertex_shader_source.unwrap_or(&forward_sources.vertex_shader);
+		let is_surface_lifted = fragment_shader_source.is_none() && Rc::ptr_eq(&draw_shader, &read_lit_shader());
 		let fragment_shader_source = resolved_fragment_shader_source.trim().to_string();
 		let vertex_shader_source = resolved_vertex_shader_source.trim().to_string();
 		let environment_variant_mask = if is_skinned_environment_supported(&fragment_shader_source) { VARIANT_ENVIRONMENT_DIFFUSE | VARIANT_ENVIRONMENT_REFLECTION | VARIANT_LIGHT_PROBE | VARIANT_REFLECTION_PROBE | VARIANT_REFLECTION_PROBE_BLENDING | VARIANT_REFLECTION_PROBE_BOX_PROJECTION } else { 0 };
@@ -324,12 +373,24 @@ impl SkinnedModelRenderer {
 		let is_lit_light_read = fragment_shader_source.contains(LIT_LIGHT_DECLARATION);
 		let mut light_environment = LightEnvironment::new();
 		light_environment.set_light([0.0, -1.0, 0.0], DEFAULT_SUN_COLOR, DEFAULT_SKY_COLOR, DEFAULT_GROUND_COLOR);
-		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source)?;
+		let is_common = !is_source_replaced && shader.is_none();
+		let program_use = Rc::new(ProgramUse::default());
+		let shader_program = ShaderProgram::new(gl, &vertex_shader_source, &SkinnedModelRenderer::read_drawn_fragment_shader_source(is_surface_lifted, fragment_shader_source.clone()))?;
 		let depth_shader_program = ShaderProgram::new(gl, &shadow_caster_sources.vertex_shader, &shadow_caster_sources.fragment_shader)?;
+		let (shader_program, depth_shader_program) = if is_common { (shader_program.watch_use(program_use.clone()), depth_shader_program.watch_use(program_use.clone())) } else { (shader_program, depth_shader_program) };
+		let common_path = if is_common {
+			light_environment.set_fog(DEFAULT_FOG_COLOR, DEFAULT_FOG_RANGE[0], DEFAULT_FOG_RANGE[1]);
+			let mut renderer = ToonRenderer::new_deferred(gl, ToonRendererOptions::default())?;
+			renderer.set_owner_name("SkinnedModelRenderer");
+			Some(RefCell::new(CommonPath { renderer, light_key: None, prewarm_material: LegacyLitMaterial::new_with_options(LegacyLitMaterial::read_default_options()) }))
+		}
+		else {
+			None
+		};
 		let wireframe_shader_program = ShaderProgram::new(gl, SKINNED_WIREFRAME_VERTEXSHADER_SOURCE.trim(), SKINNED_WIREFRAME_FRAGMENTSHADER_SOURCE.trim())?;
 		let joint_block_buffer = JointBlockBuffer::new(gl)?;
 		let empty_shadow_texture = SkinnedModelRenderer::create_empty_shadow_texture(gl)?;
-		Ok(SkinnedModelRenderer {
+		let skinned_model_renderer = SkinnedModelRenderer {
 			shader: if shader.is_some() || !is_source_replaced { Some(draw_shader) } else { None },
 			shader_program: Rc::new(shader_program),
 			depth_shader_program,
@@ -347,13 +408,15 @@ impl SkinnedModelRenderer {
 			shadow_strength: 0.0,
 			shadow_texel_size: 1.0 / 2048.0,
 			light_environment,
-			fog_color: [0.8, 0.85, 0.92],
-			fog_range: [55.0, 250.0],
+			fog_color: DEFAULT_FOG_COLOR,
+			fog_range: DEFAULT_FOG_RANGE,
 			render_origin: [0.0; 3],
 			is_relative_pass: false,
+			is_surface_lifted,
 			fragment_shader_source,
 			vertex_shader_source,
 			filter_shader_program_list: RefCell::new(Vec::new()),
+			prewarm_material_variant_list: RefCell::new(vec![0]),
 			is_lit_light_read,
 			supported_variant_mask,
 			environment_block_buffer: EnvironmentBlockBuffer::default(),
@@ -371,7 +434,154 @@ impl SkinnedModelRenderer {
 			light_angular_radius: DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS,
 			shadow_depth_sampler: Cell::new(None),
 			vertex_layout_list: RefCell::new(Vec::new()),
-		})
+			common_path,
+			program_use,
+		};
+		// 첫 그리기가 끊기지 않게 공통 길의 기본 몸과 그림자 깊이를 지어 둔다.
+		if let Some(mut common_path) = skinned_model_renderer.borrow_common_path() {
+			let CommonPath { renderer, prewarm_material, .. } = &mut *common_path;
+			renderer.prepare_direct_body(Some(gl), prewarm_material, ShadowFilter::Pcf3x3, None);
+			renderer.prepare_direct_depth(gl, prewarm_material);
+		}
+		Ok(skinned_model_renderer)
+	}
+
+	//==============================================================================
+	/// 공통 길을 이 렌더러의 값과 맞춰 빌리기. (장면 빛, 받는 그림자와 세기, 품질)
+	/// - 대체 소스나 셰이더를 준 렌더러면 None 이다. get_renderer_3d 로 빌려 간 동안(그리기 줄의 콜백 안 같은)도 None 이고, 그때의 그리기는 참조 프로그램으로 한다. (화면은 같다)
+	//==============================================================================
+	fn borrow_common_path(&self) -> Option<RefMut<'_, CommonPath>> {
+		let mut common_path = self.common_path.as_ref()?.try_borrow_mut().ok()?;
+		self.light_environment.follow_quality_settings();
+		let light_environment = &self.light_environment;
+		let light_key = Some((light_environment.get_id(), light_environment.get_version(), light_environment.get_shadow_version(), light_environment.get_environment_version()));
+		if common_path.light_key != light_key {
+			common_path.light_key = light_key;
+			common_path.renderer.get_light_set_mut().get_light_environment_mut().copy_from(light_environment);
+		}
+		common_path.renderer.refresh_received_values();
+		common_path.renderer.apply_shadow_strength(self.shadow_strength);
+		common_path.renderer.write_texture_shadow_input(self.read_texture_shadow(), self.shadow_strength);
+		Some(common_path)
+	}
+
+	//==============================================================================
+	/// 깊이 텍스처와 행렬로 받은 해 그림자. (원본 readTextureShadow, set_shadow_map 으로 받은 것, 판으로 받았거나 받지 않으면 None)
+	//==============================================================================
+	fn read_texture_shadow(&self) -> Option<(GlTexture, [f32; 16], f64, f64)> {
+		if !self.is_shadow_enabled.get() || self.received_shadow.is_some() {
+			return None;
+		}
+		Some((self.shadow_map_texture?, self.light_view_projection_elements?, self.shadow_texel_size, self.light_angular_radius))
+	}
+
+	//==============================================================================
+	/// 이 그리기를 참조 프로그램으로 할지. (원본 isReferenceDrawn, 게임이 참조 프로그램을 직접 쓴 렌더러의 꼴 없는 그리기, 모서리 어둠은 참조 프로그램이 모르는 것이라 공통 길로 그린다)
+	//==============================================================================
+	fn is_reference_drawn(&self, common_path: &CommonPath) -> bool {
+		self.program_use.is_touched() && common_path.renderer.get_ambient_occlusion_texture().is_none()
+	}
+
+	//==============================================================================
+	/// 공통 길의 드로어블 하나의 꼴. (부르는 쪽이 준 꼴 위에 옛 겉모습의 재질과 이 렌더러가 받는 것을 채운다)
+	///
+	/// # 인자
+	/// - `skinned_model`: 그릴 모델.
+	/// - `drawable_index`: 드로어블 번호.
+	/// - `options`: 부르는 쪽이 준 모델 전체의 꼴.
+	/// - `drawable_options_list`: 부르는 쪽이 준 드로어블마다의 꼴.
+	/// - `is_render_queue_given`: 그리기 차례 값을 정한 재질이 있는지. (없으면 모델의 차례로 그린다)
+	//==============================================================================
+	fn read_drawable_options<'a>(&self, skinned_model: &'a SkinnedModel, drawable_index: usize, options: &ToonDrawOptions<'a>, drawable_options_list: &[DrawableOptions3D<'a>], is_render_queue_given: Option<bool>) -> Option<ToonDrawOptions<'a>> {
+		let drawable = skinned_model.get_drawable_list().get(drawable_index)?;
+		let mut draw_options = find_drawable_options(skinned_model, drawable_index, drawable_options_list).unwrap_or(*options);
+		// 재질을 주지 않은 드로어블은 제 재질을 옛 겉모습으로 그린다. (LitMaterial 을 주면 새 겉모습이다)
+		if draw_options.mesh_material.is_none() && draw_options.material.is_none() {
+			draw_options.mesh_material = Some(LegacyLitView::from_material(&drawable.material));
+		}
+		// 뼈 행렬과 모프 가중치는 모델의 것이다.
+		let mut draw_options = read_skinned_draw_options(skinned_model, drawable_index, &draw_options, &[])?;
+		let material_base = drawable.material.get_material_base();
+		if let Some(is_render_queue_given) = is_render_queue_given.filter(|_| draw_options.render_queue < 0) {
+			draw_options.render_queue = if !is_render_queue_given { SKINNED_RENDER_QUEUE_OPAQUE } else if material_base.get_render_queue() >= 0 { material_base.get_render_queue() } else { read_default_render_queue(drawable) };
+		}
+		if !material_base.get_depth_write() {
+			draw_options.depth_write = draw_options.depth_write.or(Some(false));
+		}
+		draw_options.receives_character_shadow |= self.receives_character_shadow;
+		if draw_options.lightmap_index.is_none() {
+			draw_options.lightmap_index = self.lightmap_index;
+			draw_options.lightmap_scale_offset = self.lightmap_scale_offset;
+		}
+		Some(draw_options)
+	}
+
+	//==============================================================================
+	/// 공통 길로 그리기. (원본 drawCommon, 부르는 쪽의 GL 상태 그대로, 깊이만이면 그림자 깊이)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: 공통 길의 렌더러. (borrow_common_path 로 맞춘 것)
+	/// - `skinned_model`: 그릴 모델.
+	/// - `view_projection_elements`: 보기와 투영을 곱한 행렬. (그림자 깊이면 광원의 것)
+	/// - `model_matrix_elements`: 모델 행렬.
+	/// - `camera_position`: 카메라 월드 자리.
+	/// - `world_offset`: 모델 행렬 앞에 거는 월드 옮김.
+	/// - `options`: 부르는 쪽이 준 모델 전체의 꼴과 드로어블마다의 꼴. (꼴 없는 그리기면 None)
+	/// - `is_depth_only`: 그림자 깊이만 그리는지.
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn draw_common(&self, gl: &GlContext, renderer: &mut ToonRenderer, skinned_model: &SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_position: [f64; 3], world_offset: Option<[f64; 3]>, options: Option<(&ToonDrawOptions, &[DrawableOptions3D])>, is_depth_only: bool) {
+		let render_origin = self.render_origin;
+		let drawable_list = skinned_model.get_drawable_list();
+		let is_anchor_given = options.is_some_and(|(options, _)| options.probe_anchor.is_some());
+		let direct_pass = DirectPass3D {
+			camera_position: std::array::from_fn(|axis| camera_position[axis] - render_origin[axis]),
+			render_origin: if self.is_relative_pass { Some(render_origin) } else { None },
+			is_depth_only,
+			// 오파시티 맵으로 버리는 재질의 그림자는 버리지 않고 드리운다. (부르는 쪽이 문턱을 주면 버린다)
+			is_depth_solid: is_depth_only && options.is_none_or(|(options, _)| options.alpha_cutoff <= 0.0),
+			is_plain: options.is_none(),
+			probe_sphere: if is_depth_only || is_anchor_given { None } else { self.read_draw_probe_sphere(skinned_model, model_matrix_elements, world_offset) },
+		};
+		let is_stencil_saved = !is_depth_only && (options.is_some() || drawable_list.iter().any(|drawable| drawable.material.get_material_base().get_stencil_state().is_some()));
+		let saved_stencil_state = if is_stencil_saved { Some(DrawRenderState::save_stencil(gl)) } else { None };
+		let model_matrix = Matrix4 { elements: *model_matrix_elements };
+		renderer.begin_direct_pass(gl, view_projection_elements, direct_pass);
+		match options {
+			None => {
+				let plain_options = ToonDrawOptions { is_culled: false, world_offset, ..ToonDrawOptions::default() };
+				for drawable_index in sort_drawable_list(drawable_list, &read_default_render_queue) {
+					if let (Ok(mesh), Some(draw_options)) = (skinned_model.get_drawable_mesh(drawable_index), self.read_drawable_options(skinned_model, drawable_index, &plain_options, &[], None)) {
+						renderer.draw_mesh(gl, mesh, &model_matrix, draw_options);
+					}
+				}
+			}
+			Some((options, drawable_options_list)) => {
+				let is_render_queue_given = drawable_list.iter().any(|drawable| drawable.material.get_material_base().get_render_queue() >= 0);
+				let entry_list: Vec<DrawableOptions3D> = (0..drawable_list.len()).filter_map(|drawable_index| {
+					let draw_options = self.read_drawable_options(skinned_model, drawable_index, options, drawable_options_list, Some(is_render_queue_given))?;
+					Some(DrawableOptions3D { drawable: DrawableKey3D::Index(drawable_index), options: ToonDrawOptions { is_culled: false, world_offset: draw_options.world_offset.or(world_offset), ..draw_options } })
+				}).collect();
+				renderer.draw_skinned_model(gl, skinned_model, &model_matrix, ToonDrawOptions::default(), &entry_list);
+			}
+		}
+		renderer.end_direct_pass(gl);
+		if let Some(saved_stencil_state) = saved_stencil_state {
+			DrawRenderState::restore_stencil(gl, &saved_stencil_state);
+		}
+	}
+
+	//==============================================================================
+	/// 공통 길의 그리기가 프로브를 고를 구. (원본 readDrawProbeSphere, 장면 빛에 찍은 프로브가 없으면 None)
+	//==============================================================================
+	fn read_draw_probe_sphere(&self, skinned_model: &SkinnedModel, model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) -> Option<[f64; 4]> {
+		let light_environment = &self.light_environment;
+		let is_light_probe = light_environment.read_active_light_probes().is_some() && light_environment.read_lightmap(self.lightmap_index).is_none();
+		if !is_light_probe && light_environment.read_active_reflection_probes().is_none() {
+			return None;
+		}
+		Some(self.read_model_sphere(skinned_model, &self.read_shifted_model_elements(model_matrix_elements, world_offset)))
 	}
 
 	//==============================================================================
@@ -440,12 +650,68 @@ impl SkinnedModelRenderer {
 	/// - `camera_z`: 카메라 월드 Z.
 	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음)
 	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
 	pub fn draw_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
+		skinned_model.upload_pending_morph_targets(gl);
+		self.follow_quality_settings();
+		if let Some(mut common_path) = self.borrow_common_path() {
+			if !self.is_reference_drawn(&common_path) {
+				self.draw_common(gl, &mut common_path.renderer, skinned_model, view_projection_elements, model_matrix_elements, [camera_x, camera_y, camera_z], world_offset, None, false);
+				return;
+			}
+		}
+		let _own_use = self.program_use.begin_own_use();
+		self.draw_with_program(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, world_offset);
+	}
+
+	//==============================================================================
+	/// 꼴을 주어 출력. (원본 draw 의 인자 options 와 drawableOptionsList, draw_with_world_offset 과 같고 공통 기능을 켠다)
+	/// - 꼴은 ToonRenderer::draw_mesh 의 꼴이다. (dissolve_mode 와 dissolve_amount, lod_fade, tint_color, emissive_color, uv_transform, mesh_material 같은 것) 화면 밖 거르기(is_culled)는 하지 않는다.
+	///   alpha 와 틴트의 알파는 내보내는 알파에만 든다. 섞기는 부르는 쪽이 켠다. mesh_material 을 주면 드로어블의 재질 대신 그 재질의 셰이딩 모형으로 그린다. (LitMaterial 은 새 겉모습, LegacyLitMaterial 은 옛 겉모습)
+	/// - 대체 소스나 셰이더를 준 렌더러는 꼴을 읽지 않고 draw_with_world_offset 처럼 그린다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그릴 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `view_projection_elements`: 뷰 x 투영 행렬. (열 우선 16개, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `camera_x`: 카메라 월드 X.
+	/// - `camera_y`: 카메라 월드 Y.
+	/// - `camera_z`: 카메라 월드 Z.
+	/// - `options`: 모델 전체에 거는 꼴. (world_offset 이 월드 옮김이다)
+	/// - `drawable_options_list`: 드로어블마다의 꼴. (ToonRenderer::draw_skinned_model 과 같다, 없으면 빈 목록)
+	///
+	/// # 예제
+	/// 디졸브로 녹아 사라지는 모델
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Matrix4, SkinnedModel, SkinnedModelRenderer, ToonDissolveMode, ToonDrawOptions};
+	///
+	/// fn draw_dissolving(gl: &GlContext, renderer: &SkinnedModelRenderer, skinned_model: &mut SkinnedModel, view_projection_matrix: &Matrix4, amount: f64) {
+	/// 	let options = ToonDrawOptions { dissolve_mode: ToonDissolveMode::Position, dissolve_amount: amount, dissolve_edge_width: 0.05, ..ToonDrawOptions::default() };
+	/// 	renderer.draw_with_options(gl, skinned_model, view_projection_matrix.get_elements(), Matrix4::create_identity().get_elements(), 0.0, 1.6, 4.0, options, &[]);
+	/// }
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn draw_with_options(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, options: ToonDrawOptions, drawable_options_list: &[DrawableOptions3D]) {
+		skinned_model.upload_pending_morph_targets(gl);
+		self.follow_quality_settings();
+		if let Some(mut common_path) = self.borrow_common_path() {
+			self.draw_common(gl, &mut common_path.renderer, skinned_model, view_projection_elements, model_matrix_elements, [camera_x, camera_y, camera_z], None, Some((&options, drawable_options_list)), false);
+			return;
+		}
+		let _own_use = self.program_use.begin_own_use();
+		self.draw_with_program(gl, skinned_model, view_projection_elements, model_matrix_elements, camera_x, camera_y, camera_z, options.world_offset);
+	}
+
+	//==============================================================================
+	/// 프로그램에 유니폼을 걸어 그리기. (원본 drawWithProgram, 받은 셰이더를 쥔 렌더러와 참조 프로그램으로 그리는 렌더러)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn draw_with_program(&self, gl: &GlContext, skinned_model: &SkinnedModel, view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], camera_x: f64, camera_y: f64, camera_z: f64, world_offset: Option<[f64; 3]>) {
 		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
 		let render_origin = self.render_origin;
 		let (camera_x, camera_y, camera_z) = (camera_x - render_origin[0], camera_y - render_origin[1], camera_z - render_origin[2]);
-		skinned_model.upload_pending_morph_targets(gl);
-		self.follow_quality_settings();
 		if self.supported_variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0 {
 			self.light_environment.prepare_environment(gl);
 		}
@@ -464,7 +730,7 @@ impl SkinnedModelRenderer {
 				gl.uniform_2_f64(fog_range_location.as_ref(), self.fog_range[0], self.fog_range[1]);
 			}
 			self.apply_light_environment_uniforms(gl, shader_program);
-		}, None);
+		}, None, &|_drawable| 0);
 		*self.draw_probe_selection.borrow_mut() = None;
 		self.draw_light_probe_sphere.set(None);
 		self.is_lightmap_drawn.set(false);
@@ -472,7 +738,7 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 드로어블 그리기. (원본 drawDrawables, 그리기 차례 값의 차례로, 해 그림자 받기, 재질의 유니폼과 렌더 상태, 사람 피부 렌더러의 패스도 같이 쓴다)
-	/// - 그림자 꿰뚫음을 켠 재질은 변형이 달라 그 자리에서 프로그램을 바꾼다. (바꿀 때마다 apply_frame_uniforms 를 다시 부른다)
+	/// - 그림자 꿰뚫음을 켠 재질과 재질 변형이 다른 재질은 그 자리에서 프로그램을 바꾼다. (바꿀 때마다 apply_frame_uniforms 를 다시 부른다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -481,13 +747,14 @@ impl SkinnedModelRenderer {
 	/// - `read_default_render_queue`: 재질이 정하지 않았을 때의 그리기 차례 값.
 	/// - `apply_frame_uniforms`: 드로어블과 상관없는 유니폼을 넣는다. (프로그램을 쓰게 한 뒤, 해 그림자는 이 함수 뒤에 넣는다)
 	/// - `apply_drawable_uniforms`: 드로어블의 유니폼을 넣는다. (재질 앞, 없으면 None)
+	/// - `read_material_variant`: 드로어블의 재질이 고르는 변형. (원본 readMaterialVariantName, read_skin_shading_mask 의 비트, 없으면 0)
 	//==============================================================================
 	#[allow(clippy::type_complexity)]
-	pub(crate) fn draw_drawables(&self, gl: &GlContext, skinned_model: &SkinnedModel, is_drawn: &dyn Fn(&Drawable) -> bool, read_default_render_queue: &dyn Fn(&Drawable) -> i32, apply_frame_uniforms: &dyn Fn(&ShaderProgram), apply_drawable_uniforms: Option<&dyn Fn(&ShaderProgram, &Drawable)>) {
+	pub(crate) fn draw_drawables(&self, gl: &GlContext, skinned_model: &SkinnedModel, is_drawn: &dyn Fn(&Drawable) -> bool, read_default_render_queue: &dyn Fn(&Drawable) -> i32, apply_frame_uniforms: &dyn Fn(&ShaderProgram), apply_drawable_uniforms: Option<&dyn Fn(&ShaderProgram, &Drawable)>, read_material_variant: &dyn Fn(&Drawable) -> u32) {
 		let skin_list = skinned_model.get_skin_list();
 		let drawable_list = skinned_model.get_drawable_list();
 		let shadow_input = self.read_shadow_input();
-		let mut current: Option<(Rc<ShaderProgram>, Option<Rc<SkinnedVertexLayout>>, bool)> = None;
+		let mut current: Option<(Rc<ShaderProgram>, Option<Rc<SkinnedVertexLayout>>, bool, u32)> = None;
 		let mut is_shadow_depth_read = false;
 		let mut saved_stencil_state = None;
 		for drawable_index in sort_drawable_list(drawable_list, read_default_render_queue) {
@@ -498,19 +765,20 @@ impl SkinnedModelRenderer {
 			let material = &drawable.material;
 			let shadow_extinction = if self.is_shadow_extinction_enabled.get() && self.shadow_region.is_some() && shadow_input.is_some() { material.get_shadow_extinction() } else { 0.0 };
 			let is_shadow_extinction = shadow_extinction > 0.0;
-			if !matches!(&current, Some((_, _, is_extinction_program)) if *is_extinction_program == is_shadow_extinction) {
+			let material_variant = read_material_variant(drawable);
+			if !matches!(&current, Some((_, _, is_extinction_program, program_material_variant)) if *is_extinction_program == is_shadow_extinction && *program_material_variant == material_variant) {
 				if is_shadow_depth_read {
 					self.bind_shadow_depth_sampler(gl, false);
 				}
-				let shader_program = self.read_draw_shader_program(gl, is_shadow_extinction);
+				let shader_program = self.read_draw_shader_program(gl, is_shadow_extinction, material_variant);
 				shader_program.use_program(gl);
 				apply_frame_uniforms(&shader_program);
 				self.apply_shadow_map_uniforms(gl, &shader_program, shadow_input.as_ref());
 				is_shadow_depth_read = self.apply_shadow_filter_uniforms(gl, &shader_program, shadow_input.as_ref());
 				let vertex_layout = self.read_vertex_layout(gl, &shader_program);
-				current = Some((shader_program, vertex_layout, is_shadow_extinction));
+				current = Some((shader_program, vertex_layout, is_shadow_extinction, material_variant));
 			}
-			let Some((shader_program, vertex_layout, _)) = current.as_ref() else {
+			let Some((shader_program, vertex_layout, _, _)) = current.as_ref() else {
 				continue;
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
@@ -547,11 +815,13 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
-	/// 알린 스텐실 경고 수. (스텐실이 없는 판, 2D 스텐실 자르기 안, 시험이 본다)
+	/// 알린 스텐실 경고 수. (스텐실이 없는 판, 2D 스텐실 자르기 안, 공통 길이 알린 것까지, 시험이 본다)
 	//==============================================================================
 	#[cfg(all(test, target_os = "macos"))]
 	pub(crate) fn get_stencil_warning_counts(&self) -> (usize, usize) {
-		self.draw_render_state.get_stencil_warning_counts()
+		let (missing_count, clipped_count) = self.draw_render_state.get_stencil_warning_counts();
+		let (common_missing_count, common_clipped_count) = self.borrow_common_path().map_or((0, 0), |common_path| common_path.renderer.get_stencil_warning_counts());
+		(missing_count + common_missing_count, clipped_count + common_clipped_count)
 	}
 
 	//==============================================================================
@@ -721,6 +991,9 @@ impl SkinnedModelRenderer {
 	pub fn set_shadow_filter(&mut self, shadow_filter: ShadowFilter) {
 		self.is_shadow_filter_quality_following.set(false);
 		self.shadow_filter.set(shadow_filter);
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().renderer.set_shadow_filter(shadow_filter);
+		}
 	}
 
 	//==============================================================================
@@ -754,6 +1027,9 @@ impl SkinnedModelRenderer {
 	pub fn set_shadow_enabled(&mut self, is_enabled: bool) {
 		self.is_shadow_enabled_quality_following.set(false);
 		self.is_shadow_enabled.set(is_enabled);
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().renderer.set_shadow_enabled(is_enabled);
+		}
 	}
 
 	//==============================================================================
@@ -779,18 +1055,32 @@ impl SkinnedModelRenderer {
 	/// 본 패스 프로그램.
 	//==============================================================================
 	pub fn get_active_shader_program(&self, gl: &GlContext) -> Rc<ShaderProgram> {
-		self.read_draw_shader_program(gl, false)
+		self.read_draw_shader_program(gl, false, 0)
 	}
 
 	//==============================================================================
-	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를 넣은 변형)
+	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를, 재질 변형이 있으면 그 정의를 넣은 변형)
 	//==============================================================================
-	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool) -> Rc<ShaderProgram> {
-		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 };
+	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool, material_variant: u32) -> Rc<ShaderProgram> {
+		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 } | self.read_material_variant_mask(material_variant);
 		if variant_mask == 0 {
 			return self.shader_program.clone();
 		}
 		self.read_filter_shader_program(gl, variant_mask)
+	}
+
+	//==============================================================================
+	/// 재질 변형의 비트. (원본 readMaterialVariantName, 조각 원본이 갖춘 것만)
+	//==============================================================================
+	fn read_material_variant_mask(&self, material_variant: u32) -> u32 {
+		(material_variant << VARIANT_MATERIAL_SHIFT) & self.supported_variant_mask
+	}
+
+	//==============================================================================
+	/// 미리 지을 재질 변형 정하기. (prewarm 이 그림자 거르기마다 이 변형을 곱해 짓는다, 품은 렌더러가 부른다)
+	//==============================================================================
+	pub(crate) fn set_prewarm_material_variants(&self, material_variant_list: Vec<u32>) {
+		self.prewarm_material_variant_list.replace(material_variant_list);
 	}
 
 	//==============================================================================
@@ -962,6 +1252,13 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
+	/// 짓는 본 패스 프래그먼트 읽기. (엔진 PBR 이면 표면의 자리와 UV 와 노멀을 전역 변수로 올린 글, 변형까지 넣은 프래그먼트를 받는다)
+	//==============================================================================
+	fn read_drawn_fragment_shader_source(is_surface_lifted: bool, fragment_shader_source: String) -> String {
+		if is_surface_lifted { lift_surface_fields(&fragment_shader_source, "Surface") } else { fragment_shader_source }
+	}
+
+	//==============================================================================
 	/// 거르기 변형 프로그램 꺼내기. (원본 readFilterShaderProgram, 처음 부를 때 짓는다, 짓지 못하면 한 번 알리고 기본 프로그램)
 	//==============================================================================
 	fn read_filter_shader_program(&self, gl: &GlContext, variant_mask: u32) -> Rc<ShaderProgram> {
@@ -982,6 +1279,7 @@ impl SkinnedModelRenderer {
 				base_source
 			}
 		};
+		let base_source = SkinnedModelRenderer::read_drawn_fragment_shader_source(self.is_surface_lifted, base_source);
 		let fragment_shader_source = match base_source.find('\n') {
 			Some(line_end) if base_source.starts_with("#version") => {
 				format!("{}{}{}", &base_source[..=line_end], define_text, &base_source[line_end + 1..])
@@ -991,10 +1289,11 @@ impl SkinnedModelRenderer {
 			}
 		};
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
+		let vertex_shader_source = if variant_mask & VARIANT_SKIN_HAIR != 0 { insert_skin_shading_defines(&vertex_shader_source, &[SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1]) } else { vertex_shader_source };
 		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
 		let program = match ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source) {
 			Ok(program) => {
-				Rc::new(program)
+				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
 			}
 			Err(error) => {
 				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
@@ -1008,8 +1307,10 @@ impl SkinnedModelRenderer {
 
 	//==============================================================================
 	/// 그릴 때 쓸 본 패스 변형을 그리지 않고 미리 짓기. (원본 prewarm, 유니티 ShaderVariantCollection.WarmUp 꼴)
-	/// - 본 패스, 그림자 깊이, 선은 생성 때 짓는다. 처음 쓸 때 짓는 것은 해 그림자 거르기의 변형(SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS)이라 그것을 앞당긴다.
+	/// - 본 패스, 그림자 깊이, 선은 생성 때 짓는다. 처음 쓸 때 짓는 것은 해 그림자 거르기와 추가 빛과 환경의 변형이라 그것을 앞당긴다.
+	/// - 셰이더를 주지 않은 렌더러는 꼴 없이 그리는 몸을 짓는다. 꼴(디졸브, LOD 교차 페이드, 틴트)이나 모서리 어둠을 켠 몸은 add_to_draw_queue 로 담은 줄을 get_renderer_3d 의 prewarm_draw_queue 에 넘겨 짓는다.
 	/// - 지금 거르기(품질 단계를 따르면 지금 품질 값을 먼저 건다)와 shadow_filter_list 의 거르기 가운데 원본에 그 변형이 있고 아직 짓지 않은 것을 칸으로 맡긴다.
+	/// - HumanSkinRenderer 는 set_material_shading 으로 등록한 부위의 변형까지 짓는다.
 	/// - 칸은 걸음마다 SHADER_PREWARM_FINISH_PER_STEP 개까지 그 자리에서 짓는다. 걷는 쪽은 이 렌더러다. (HumanSkinRenderer 는 Deref 로 품은 이 렌더러)
 	///   ShaderProgramPrewarmGroup 에 넣으면 그 update 의 시간 예산 안에서 짓는다.
 	///
@@ -1037,6 +1338,18 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn prewarm(&self, shadow_filter_list: &[ShadowFilter]) -> ShaderProgramPrewarm {
 		self.follow_quality_settings();
+		if let Some(mut common_path) = self.borrow_common_path().filter(|_| !self.program_use.is_touched()) {
+			// 공통 길의 몸. (꼴 없이 그리는 몸, 거르기마다 한 칸이고 모두 지은 거르기는 넣지 않는다)
+			let CommonPath { renderer, prewarm_material, .. } = &mut *common_path;
+			let mut unit_list: Vec<u32> = Vec::new();
+			for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
+				let unit = COMMON_PREWARM_UNIT_BIT | SHADOW_FILTER_LIST.iter().position(|listed_filter| *listed_filter == shadow_filter).unwrap_or(1) as u32;
+				if !unit_list.contains(&unit) && !renderer.prepare_direct_body(None, prewarm_material, shadow_filter, self.lightmap_index) {
+					unit_list.push(unit);
+				}
+			}
+			return ShaderProgramPrewarm::new(unit_list.into_iter().map(ShaderProgramKey::create_prewarm_unit).collect());
+		}
 		let mut variant_mask_list: Vec<u32> = Vec::new();
 		// 프로브를 건 장면이면 프로브를 받는 변형도. (찍기 전이면 찍은 뒤의 것으로 본다)
 		self.is_lightmap_drawn.set(self.light_environment.read_lightmap(self.lightmap_index).is_some());
@@ -1045,10 +1358,12 @@ impl SkinnedModelRenderer {
 		for draw_probe_selection in if is_probe_planned { vec![None, Some(ReflectionProbeSelection::default())] } else { vec![None] } {
 			*self.draw_probe_selection.borrow_mut() = draw_probe_selection;
 			for shadow_filter in std::iter::once(self.shadow_filter.get()).chain(shadow_filter_list.iter().copied()) {
-				let variant_mask = self.read_variant_mask(shadow_filter);
-				let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
-				if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
-					variant_mask_list.push(variant_mask);
+				for material_variant in self.prewarm_material_variant_list.borrow().iter() {
+					let variant_mask = self.read_variant_mask(shadow_filter) | self.read_material_variant_mask(*material_variant);
+					let is_built = self.filter_shader_program_list.borrow().iter().any(|(listed_mask, _)| *listed_mask == variant_mask);
+					if variant_mask != 0 && !is_built && !variant_mask_list.contains(&variant_mask) {
+						variant_mask_list.push(variant_mask);
+					}
 				}
 			}
 		}
@@ -1224,6 +1539,9 @@ impl SkinnedModelRenderer {
 				return;
 			}
 		}
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().renderer.set_quality_following(item, is_following);
+		}
 		if is_following {
 			self.applied_quality_change_serial.set(None);
 		}
@@ -1328,8 +1646,159 @@ impl SkinnedModelRenderer {
 	/// - `world_offset`: 월드 옮김. ([x, y, z] f64, None 이면 없음)
 	//==============================================================================
 	pub fn draw_depth_with_world_offset(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) {
-		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
 		skinned_model.upload_pending_morph_targets(gl);
+		if let Some(mut common_path) = self.borrow_common_path() {
+			if !self.is_reference_drawn(&common_path) {
+				self.draw_common(gl, &mut common_path.renderer, skinned_model, light_view_projection_elements, model_matrix_elements, self.render_origin, world_offset, None, true);
+				return;
+			}
+		}
+		let _own_use = self.program_use.begin_own_use();
+		self.draw_depth_with_program(gl, skinned_model, light_view_projection_elements, model_matrix_elements, world_offset);
+	}
+
+	//==============================================================================
+	/// 꼴을 주어 섀도우 깊이 출력. (원본 drawDepth 의 인자 options 와 drawableOptionsList)
+	/// - draw_with_options 와 같은 꼴을 주면 디졸브로 녹은 자리와 LOD 디더로 빈 자리에 그림자가 지지 않는다. 오파시티 맵으로 버리는 재질은 alpha_cutoff 를 줄 때만 버린 자리를 비운다.
+	/// - 대체 소스나 셰이더를 준 렌더러는 꼴을 읽지 않고 draw_depth_with_world_offset 처럼 그린다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `skinned_model`: 그림자를 드리울 모델. (바뀐 모프 타깃을 먼저 올린다)
+	/// - `light_view_projection_elements`: 빛의 뷰 x 투영 행렬. (열 우선 16개, 렌더 원점을 정했으면 그 원점을 뺀 점을 받는 것)
+	/// - `model_matrix_elements`: 모델 행렬. (열 우선 16개)
+	/// - `options`: 모델 전체에 거는 꼴. (world_offset 이 월드 옮김이다)
+	/// - `drawable_options_list`: 드로어블마다의 꼴. (없으면 빈 목록)
+	///
+	/// # 예제
+	/// 녹은 만큼 그림자도 사라지게
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Matrix4, ShadowMap, SkinnedModel, SkinnedModelRenderer, ToonDissolveMode, ToonDrawOptions};
+	///
+	/// fn draw_dissolving_shadow(gl: &GlContext, renderer: &SkinnedModelRenderer, shadow_map: &mut ShadowMap, skinned_model: &mut SkinnedModel, amount: f64) {
+	/// 	let options = ToonDrawOptions { dissolve_mode: ToonDissolveMode::Position, dissolve_amount: amount, ..ToonDrawOptions::default() };
+	/// 	shadow_map.begin_render(gl);
+	/// 	renderer.draw_depth_with_options(gl, skinned_model, shadow_map.get_light_view_projection_matrix().get_elements(), Matrix4::create_identity().get_elements(), options, &[]);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_depth_with_options(&self, gl: &GlContext, skinned_model: &mut SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], options: ToonDrawOptions, drawable_options_list: &[DrawableOptions3D]) {
+		skinned_model.upload_pending_morph_targets(gl);
+		if let Some(mut common_path) = self.borrow_common_path() {
+			self.draw_common(gl, &mut common_path.renderer, skinned_model, light_view_projection_elements, model_matrix_elements, self.render_origin, None, Some((&options, drawable_options_list)), true);
+			return;
+		}
+		let _own_use = self.program_use.begin_own_use();
+		self.draw_depth_with_program(gl, skinned_model, light_view_projection_elements, model_matrix_elements, options.world_offset);
+	}
+
+	//==============================================================================
+	/// 공통 길로 그릴 모델을 그리기 줄에 담기. (원본 addToDrawQueue, 옛 겉모습 그대로 DrawQueue3D::add_skinned_model 로, 그리기 차례와 그림자 드리우기, 선의 판과 바깥선, 모서리 어둠, 후처리까지 다른 모형과 같이 받는다)
+	/// - 줄은 get_renderer_3d 의 렌더러로 그린다. 그 렌더러가 이 렌더러의 장면 빛, 안개, 받는 그림자를 쥔다. 다른 ToonRenderer 로 그리면 그 렌더러의 빛과 그림자를 받는다.
+	/// - 재질의 오파시티 맵은 그림자에도 든다. (줄의 다른 모형과 같다) set_receives_character_shadow 와 set_lightmap 의 지금 값을 같이 담는다.
+	/// - add_morph_target 으로 더한 모프는 SkinnedModel::upload_pending_morph_targets 를 부른 뒤부터 걸린다.
+	///
+	/// # 인자
+	/// - `draw_queue`: 담을 줄.
+	/// - `skinned_model`: 담을 모델.
+	/// - `model_matrix`: 모델 행렬.
+	/// - `options`: 모델 전체에 거는 꼴. (DrawQueue3D::add_skinned_model 과 같다)
+	/// - `drawable_options_list`: 드로어블마다의 꼴. (없으면 빈 목록)
+	///
+	/// # 돌려줌
+	/// 담았으면 true. (대체 소스나 셰이더를 준 렌더러면 담지 않고 false)
+	///
+	/// # 예제
+	/// 옛 겉모습 그대로 화면 공간 바깥선을 두르기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, GlContext, Matrix4, ScreenOutline, SkinnedModel, SkinnedModelRenderer, ToonDrawOptions};
+	///
+	/// fn draw_outlined(gl: &GlContext, renderer: &SkinnedModelRenderer, screen_outline: &mut ScreenOutline, camera: &Camera3D, skinned_model: &SkinnedModel) {
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	assert!(renderer.add_to_draw_queue(&mut queue, skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]));
+	/// 	queue.set_screen_outline(Some(screen_outline));
+	/// 	if let Some(mut renderer_3d) = renderer.get_renderer_3d(gl) {
+	/// 		queue.draw(gl, &mut renderer_3d, camera);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_to_draw_queue<'a>(&self, draw_queue: &mut DrawQueue3D<'a>, skinned_model: &'a SkinnedModel, model_matrix: &Matrix4, options: ToonDrawOptions<'a>, drawable_options_list: &[DrawableOptions3D<'a>]) -> bool {
+		if self.common_path.is_none() {
+			return false;
+		}
+		let entry_list: Vec<DrawableOptions3D<'a>> = (0..skinned_model.get_drawable_list().len()).filter_map(|drawable_index| {
+			let draw_options = self.read_drawable_options(skinned_model, drawable_index, &options, drawable_options_list, None)?;
+			Some(DrawableOptions3D { drawable: DrawableKey3D::Index(drawable_index), options: draw_options })
+		}).collect();
+		draw_queue.add_skinned_model(skinned_model, model_matrix, options, &entry_list);
+		true
+	}
+
+	//==============================================================================
+	/// 공통 그리기 길의 렌더러 빌리기. (원본 getRenderer3D, 이 렌더러의 장면 빛, 안개, 받는 그림자, 모서리 어둠을 쥔 ToonRenderer, 그리기 줄을 이 렌더러의 빛으로 그릴 때)
+	/// - 빌린 동안 이 렌더러로 그리면 참조 프로그램으로 그린다. (그리기 줄의 콜백 안에서 draw_depth 를 부르는 것처럼, 화면은 같고 꼴은 받지 않는다)
+	/// - 처음 부를 때 툰의 기본 프로그램을 짓는다. (이 렌더러만 쓰는 게임은 짓지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 렌더러. (대체 소스나 셰이더를 준 렌더러거나 이미 빌려 간 동안이면 None)
+	//==============================================================================
+	pub fn get_renderer_3d(&self, gl: &GlContext) -> Option<RefMut<'_, ToonRenderer>> {
+		self.follow_quality_settings();
+		let mut common_path = self.borrow_common_path()?;
+		if let Err(error) = common_path.renderer.ensure_default_program_set(gl) {
+			eprintln!("[SkinnedModelRenderer] 툰의 기본 프로그램을 짓지 못했다: {}", error);
+			return None;
+		}
+		Some(RefMut::map(common_path, |common_path| &mut common_path.renderer))
+	}
+
+	//==============================================================================
+	/// 모서리 어둠 텍스처 설정. (원본 setAmbientOcclusionTexture, PostProcessStack::draw_ambient_occlusion 의 결과나 None, 다음 draw 부터 바탕빛에 곱한다, ToonRenderer::set_ambient_occlusion_texture 와 같다)
+	/// - 대체 소스나 셰이더를 준 렌더러는 받지 않는다.
+	///
+	/// # 인자
+	/// - `texture`: 선의 판 크기의 RGBA8. (None 이면 끈다, 처음 값)
+	/// - `direct_lighting_strength`: 직접 빛에 미치는 몫 0 ~ 1. (원본 기본 0)
+	///
+	/// # 예제
+	/// 모서리 어둠을 걸었다가 끄기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, GlTexture, SkinnedModelRenderer};
+	///
+	/// fn toggle_occlusion(gl: &GlContext, renderer: &mut SkinnedModelRenderer, texture: GlTexture) {
+	/// 	renderer.set_ambient_occlusion_texture(Some(texture), 0.5);
+	/// 	assert_eq!(renderer.get_renderer_3d(gl).and_then(|renderer_3d| renderer_3d.get_ambient_occlusion_texture()), Some(texture));
+	/// 	renderer.set_ambient_occlusion_texture(None, 0.0);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_ambient_occlusion_texture(&mut self, texture: Option<GlTexture>, direct_lighting_strength: f64) {
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().renderer.set_ambient_occlusion_texture(texture, direct_lighting_strength);
+		}
+	}
+
+	//==============================================================================
+	/// 공통 길의 렌더러가 지은 것 지우기. (원본 destroy, 프로그램과 버퍼, 지운 뒤에는 참조 프로그램으로 그린다)
+	///
+	/// # 인자
+	/// - `gl`: 만들 때 쓴 GL 컨텍스트.
+	//==============================================================================
+	pub fn destroy(&mut self, gl: &GlContext) {
+		if let Some(common_path) = self.common_path.take() {
+			common_path.into_inner().renderer.destroy(gl);
+		}
+	}
+
+	//==============================================================================
+	/// 프로그램에 유니폼을 걸어 깊이 그리기. (원본 drawDepthWithProgram, 받은 셰이더를 쥔 렌더러와 참조 프로그램으로 그리는 렌더러)
+	//==============================================================================
+	fn draw_depth_with_program(&self, gl: &GlContext, skinned_model: &SkinnedModel, light_view_projection_elements: &[f32; 16], model_matrix_elements: &[f32; 16], world_offset: Option<[f64; 3]>) {
+		let model_matrix_elements = &self.read_shifted_model_elements(model_matrix_elements, world_offset);
 		let depth_shader_program = &self.depth_shader_program;
 		depth_shader_program.use_program(gl);
 		let light_view_projection_location = depth_shader_program.get_uniform_location(gl, "lightViewProjectionMatrix");
@@ -1581,6 +2050,9 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn set_shadow_map_with_light_angular_radius(&mut self, shadow_map_texture: Option<GlTexture>, light_view_projection_elements: Option<&[f32; 16]>, texel_size: f64, light_angular_radius: f64) {
 		self.received_shadow = None;
+		if self.common_path.is_some() {
+			self.light_environment.set_shadow_map(None, 0.0);
+		}
 		self.shadow_map_texture = shadow_map_texture;
 		self.light_view_projection_elements = light_view_projection_elements.copied();
 		self.shadow_texel_size = texel_size;
@@ -1628,6 +2100,9 @@ impl SkinnedModelRenderer {
 		let shadow_texel_size = self.shadow_texel_size;
 		self.set_shadow_map(None, None, shadow_texel_size);
 		self.received_shadow = shadow_map.map(ReceivedShadowMap::new);
+		if self.common_path.is_some() {
+			self.light_environment.set_shadow_map(shadow_map, strength);
+		}
 		self.set_shadow_strength(strength);
 	}
 
@@ -1684,6 +2159,9 @@ impl SkinnedModelRenderer {
 	pub fn set_shadow_extinction_enabled(&mut self, is_enabled: bool) {
 		self.is_shadow_extinction_quality_following.set(false);
 		self.is_shadow_extinction_enabled.set(is_enabled);
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().renderer.set_shadow_extinction_enabled(is_enabled);
+		}
 	}
 
 	//==============================================================================
@@ -1754,6 +2232,10 @@ impl SkinnedModelRenderer {
 	/// ```
 	//==============================================================================
 	pub fn get_light_environment_mut(&mut self) -> &mut LightEnvironment {
+		// 바뀜 차례 번호를 올리지 않는 설정(라이트맵 읽기, 프로브 섞기 같은 것)도 있어, 내준 뒤의 첫 그리기에서 공통 길의 빛을 늘 다시 맞춘다.
+		if let Some(common_path) = self.common_path.as_mut() {
+			common_path.get_mut().light_key = None;
+		}
 		&mut self.light_environment
 	}
 
@@ -1767,6 +2249,17 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn set_fog_color(&mut self, red: f64, green: f64, blue: f64) {
 		self.fog_color = [red, green, blue];
+		self.apply_common_fog();
+	}
+
+	//==============================================================================
+	/// 공통 길의 안개 맞추기. (원본 applyCommonFog, 늘 켠다, 장면 빛의 안개로 둔다, 같은 값이면 건너뛴다)
+	//==============================================================================
+	fn apply_common_fog(&mut self) {
+		let is_same = self.light_environment.get_fog().is_some_and(|fog| fog.color == self.fog_color && [fog.start_distance, fog.end_distance] == self.fog_range);
+		if self.common_path.is_some() && !is_same {
+			self.light_environment.set_fog(self.fog_color, self.fog_range[0], self.fog_range[1]);
+		}
 	}
 
 	//==============================================================================
@@ -1778,6 +2271,7 @@ impl SkinnedModelRenderer {
 	//==============================================================================
 	pub fn set_fog_range(&mut self, start_distance: f64, end_distance: f64) {
 		self.fog_range = [start_distance, end_distance];
+		self.apply_common_fog();
 	}
 
 	//==============================================================================
@@ -1930,6 +2424,14 @@ impl ShaderProgramPrewarmSource for SkinnedModelRenderer {
 		while budget > 0 && !unit_list.is_empty() {
 			let unit = unit_list.remove(0);
 			budget -= 1;
+			if unit.material_id & COMMON_PREWARM_UNIT_BIT != 0 {
+				let shadow_filter = SHADOW_FILTER_LIST[(unit.material_id & !COMMON_PREWARM_UNIT_BIT) as usize];
+				if let Some(mut common_path) = self.borrow_common_path() {
+					let CommonPath { renderer, prewarm_material, .. } = &mut *common_path;
+					renderer.prepare_direct_body(Some(gl), prewarm_material, shadow_filter, self.lightmap_index);
+				}
+				continue;
+			}
 			self.read_filter_shader_program(gl, unit.material_id);
 		}
 		unit_list.is_empty()

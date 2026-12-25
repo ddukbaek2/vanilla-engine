@@ -25,6 +25,7 @@ const EXAMPLE_LIST = [
 	{ name: "toonpost", frames: [60] },
 	{ name: "toonshowcase", frames: [60] },
 	{ name: "toonview", frames: [60] },
+	{ name: "scene3d", frames: [60, 400] },
 	{ name: "toonshading", frames: [300] },
 	{ name: "modelviewer", frames: [60, 180] },
 	{ name: "ancientmountain", frames: [300] },

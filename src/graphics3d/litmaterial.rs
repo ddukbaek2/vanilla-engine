@@ -34,11 +34,13 @@ use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
+use crate::graphics3d::legacylitmaterial::LegacyLitState;
 use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
 use crate::graphics3d::surfacedescription::{resolve_surface_description, SurfaceDescription};
-use crate::graphics3d::meshshaders::read_lit_mesh_shader;
+use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_skin_mesh_shader};
 use crate::graphics3d::shader::Shader;
+use crate::graphics3d::skinmaterial::SkinValues;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
 use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::borrow::Cow;
@@ -71,7 +73,7 @@ pub const TEXTURE_UNIT_SPECULAR: u32 = 7;
 pub const TEXTURE_UNIT_OPACITY: u32 = 8;
 
 /// 알파 컷아웃(오파시티 맵)의 알파 시험 문턱. (알파 시험 문턱을 따로 정하지 않은 재질을 메시 꼴로 그릴 때, 스킨 모형 셰이더의 상수와 같다)
-const ALPHA_CUTOUT_CUTOFF: f64 = 0.5;
+pub(crate) const ALPHA_CUTOUT_CUTOFF: f64 = 0.5;
 
 //==============================================================================
 /// 이미 푼 RGBA 픽셀. (원본 이미지 서술의 source, 캔버스/비트맵 자리, 스트레이트 알파, 위에서 아래로)
@@ -371,7 +373,7 @@ pub struct LitMaterial {
 	metallic_factor: Cell<f64>,
 	roughness_factor: Cell<f64>,
 	emissive_factor: Cell<[f64; 3]>,
-	use_glossiness: bool,
+	use_glossiness: Cell<bool>,
 	use_alpha_cutout: Cell<bool>,
 	base_color_texture: Cell<Option<GlTexture>>,
 	normal_texture: Cell<Option<GlTexture>>,
@@ -386,8 +388,8 @@ pub struct LitMaterial {
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처. (destroy 가 지운다, create_instance 로 갈라진 사본과 set_*_texture 로 준 것은 빌려 쓴다)
 	owned_texture_list: RefCell<Vec<GlTexture>>,
 	/// 비운 슬롯에 1x1 텍스처를 묶을지. (값으로 지은 것만, 옛 생성은 0.4.3 처럼 비운 채 묶는다)
-	is_fallback_textured: bool,
-	/// 비운 슬롯에 묶는 1x1 흰 텍스처와 평평한 노멀. (스킨 모형 셰이더에 처음 적용할 때 짓는다)
+	is_fallback_textured: Cell<bool>,
+	/// 비운 슬롯에 묶는 1x1 흰 텍스처와 평평한 노멀. (스킨 모형 셰이더에 처음 적용할 때 짓는다, 피부 재질의 비운 추가 텍스처도 쓴다)
 	fallback_textures: Cell<Option<(GlTexture, GlTexture)>>,
 	/// 불투명도. (메시 꼴)
 	opacity: Cell<f64>,
@@ -410,7 +412,13 @@ pub struct LitMaterial {
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처의 GPU 바이트 수. (밉맵 포함)
 	texture_byte_count: usize,
 	/// 기본 슬롯 그림 텍스처의 품질(이방성, 해상도 한계) 다시 걸기. (원본 #textureQualityTracker, create_instance 사본과 같이 쓴다)
-	texture_quality_tracker: Rc<TextureQualityTracker>,
+	texture_quality_tracker: RefCell<Rc<TextureQualityTracker>>,
+	/// 피부 값. (SkinMaterial 이 지은 것만, 원본은 SkinMaterial 이 이 재질을 상속해 덮어쓴다, 러스트는 드로어블의 재질 칸이 Rc<LitMaterial> 이라 이 재질이 값을 들고 원본이 덮어쓰는 함수마다 먼저 묻는다)
+	skin_values: Option<Rc<SkinValues>>,
+	/// 옛 겉모습으로 그릴 때의 재질 상태. (LegacyLitMaterial, 처음 그릴 때 짓는다, 사본은 따로 짓는다)
+	legacy_state: OnceCell<LegacyLitState>,
+	/// 옛 겉모습이 비운 슬롯에 묶는 1x1 검은 텍스처. (옛 생성으로 지은 것만, 묶지 않은 유닛을 읽던 값)
+	legacy_black_texture: Cell<Option<GlTexture>>,
 }
 
 //==============================================================================
@@ -555,8 +563,8 @@ impl LitMaterial {
 	pub fn new_with_options(options: LitMaterialOptions) -> LitMaterial {
 		let material_base = MaterialBase::new(ToonMaterialChunks { name: options.name, uniform_chunk: options.uniform_chunk, surface_chunk: options.surface_chunk, light_chunk: options.light_chunk, vertex_chunk: options.vertex_chunk });
 		material_base.initialize_defaults(options.cull_mode, true);
-		let mut material = LitMaterial::create(material_base, None);
-		material.is_fallback_textured = true;
+		let material = LitMaterial::create(material_base, None);
+		material.is_fallback_textured.set(true);
 		material.set_base_color_factor(options.base_color_factor);
 		material.set_opacity(options.opacity);
 		material.set_metallic_factor(options.metallic_factor);
@@ -583,7 +591,7 @@ impl LitMaterial {
 			metallic_factor: Cell::new(1.0),
 			roughness_factor: Cell::new(1.0),
 			emissive_factor: Cell::new([0.0, 0.0, 0.0]),
-			use_glossiness: false,
+			use_glossiness: Cell::new(false),
 			use_alpha_cutout: Cell::new(false),
 			base_color_texture: Cell::new(None),
 			normal_texture: Cell::new(None),
@@ -596,7 +604,7 @@ impl LitMaterial {
 			extra_texture_bindings: RefCell::new(Vec::new()),
 			subsurface_factor: Cell::new(1.0),
 			owned_texture_list: RefCell::new(Vec::new()),
-			is_fallback_textured: false,
+			is_fallback_textured: Cell::new(false),
 			fallback_textures: Cell::new(None),
 			opacity: Cell::new(1.0),
 			is_alpha_ignored: Cell::new(false),
@@ -608,8 +616,26 @@ impl LitMaterial {
 			is_base_color_texture_encoded: Cell::new(false),
 			is_emissive_texture_encoded: Cell::new(false),
 			texture_byte_count: 0,
-			texture_quality_tracker: Rc::new(TextureQualityTracker::new()),
+			texture_quality_tracker: RefCell::new(Rc::new(TextureQualityTracker::new())),
+			skin_values: None,
+			legacy_state: OnceCell::new(),
+			legacy_black_texture: Cell::new(None),
 		}
+	}
+
+	//==============================================================================
+	/// 피부 값 붙이기. (SkinMaterial 이 지을 때 한 번, 원본의 상속 자리)
+	//==============================================================================
+	pub(crate) fn attach_skin_values(mut self, skin_values: Rc<SkinValues>) -> LitMaterial {
+		self.skin_values = Some(skin_values);
+		self
+	}
+
+	//==============================================================================
+	/// 피부 값 꺼내기. (SkinMaterial 이 지은 것이 아니면 None, 원본 instanceof SkinMaterial 자리)
+	//==============================================================================
+	pub(crate) fn get_skin_values(&self) -> Option<&Rc<SkinValues>> {
+		self.skin_values.as_ref()
 	}
 
 
@@ -698,7 +724,7 @@ impl LitMaterial {
 		material.metallic_factor.set(description.metallic_factor);
 		material.roughness_factor.set(description.roughness_factor);
 		material.emissive_factor.set(description.emissive_factor);
-		material.use_glossiness = description.glossiness_image.is_some();
+		material.use_glossiness.set(description.glossiness_image.is_some());
 		material.use_alpha_cutout.set(description.opacity_image.is_some());
 		if let Err(error) = material.create_description_textures(gl, description) {
 			material.destroy(gl);
@@ -828,7 +854,7 @@ impl LitMaterial {
 		self.texture_byte_count += texture_creation.byte_count;
 		self.owned_texture_list.borrow_mut().push(texture_creation.texture);
 		if texture_creation.level_count > 1 {
-			self.texture_quality_tracker.add(texture_creation.texture, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
+			self.texture_quality_tracker.borrow().add(texture_creation.texture, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
 		}
 		Ok(texture_creation.texture)
 	}
@@ -1042,16 +1068,22 @@ impl LitMaterial {
 	/// ```
 	//==============================================================================
 	pub fn set_texture(&self, uniform_name: &str, texture_unit: u32, texture: Option<GlTexture>) {
+		let mut is_found = false;
 		let mut extra_texture_bindings = self.extra_texture_bindings.borrow_mut();
 		for binding in extra_texture_bindings.iter_mut() {
 			if binding.0 == uniform_name {
 				binding.1 = texture_unit;
 				binding.2 = texture;
-				self.material_base.mark_changed();
-				return;
+				is_found = true;
 			}
 		}
-		extra_texture_bindings.push((uniform_name.to_string(), texture_unit, texture));
+		if !is_found {
+			extra_texture_bindings.push((uniform_name.to_string(), texture_unit, texture));
+		}
+		drop(extra_texture_bindings);
+		if let Some(skin_values) = &self.skin_values {
+			skin_values.set_texture(self, uniform_name, texture);
+		}
 		self.material_base.mark_changed();
 	}
 
@@ -1087,7 +1119,7 @@ impl LitMaterial {
 	/// ```
 	//==============================================================================
 	pub fn apply_with_program(&self, gl: &GlContext, shader_program: &ShaderProgram) {
-		self.texture_quality_tracker.apply_if_changed(gl);
+		self.texture_quality_tracker.borrow().apply_if_changed(gl);
 		let base_color_factor_location = shader_program.get_uniform_location(gl, "baseColorFactor");
 		let metallic_factor_location = shader_program.get_uniform_location(gl, "metallicFactor");
 		let roughness_factor_location = shader_program.get_uniform_location(gl, "roughnessFactor");
@@ -1103,17 +1135,21 @@ impl LitMaterial {
 			gl.uniform_1_f64(metallic_factor_location.as_ref(), self.metallic_factor.get());
 			gl.uniform_1_f64(roughness_factor_location.as_ref(), self.roughness_factor.get());
 			gl.uniform_3_f64(emissive_factor_location.as_ref(), emissive_factor[0], emissive_factor[1], emissive_factor[2]);
-			gl.uniform_1_i32(use_glossiness_location.as_ref(), i32::from(self.use_glossiness));
+			gl.uniform_1_i32(use_glossiness_location.as_ref(), i32::from(self.use_glossiness.get()));
 			gl.uniform_1_i32(use_alpha_cutout_location.as_ref(), i32::from(self.use_alpha_cutout.get()));
 			gl.uniform_1_i32(is_normal_map_two_channel_location.as_ref(), i32::from(is_two_channel_texture(self.normal_texture.get())));
 			gl.uniform_1_f64(subsurface_factor_location.as_ref(), self.subsurface_factor.get());
 		}
 
 		let texture_bindings = self.get_texture_bindings();
+		// 비운 자리의 텍스처는 묶기 앞에 짓는다. (묶는 도중에 지으면 앞 유닛에 묶은 것이 풀려 처음 그리는 화면이 틀린다)
+		if self.is_fallback_textured.get() && texture_bindings.iter().any(|(_, _, texture)| texture.is_none()) {
+			self.read_fallback_texture(gl, false);
+		}
 		for (uniform_name, texture_unit, texture) in texture_bindings.iter() {
 			let uniform_location = shader_program.get_uniform_location(gl, uniform_name);
 			let texture = match texture {
-				None if self.is_fallback_textured => {
+				None if self.is_fallback_textured.get() => {
 					self.read_fallback_texture(gl, uniform_name == "normalTexture")
 				}
 				_ => {
@@ -1125,6 +1161,9 @@ impl LitMaterial {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + *texture_unit);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, texture);
 			}
+		}
+		if let Some(skin_values) = &self.skin_values {
+			skin_values.bind_missing_textures(gl, shader_program, self);
 		}
 		unsafe {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
@@ -1153,14 +1192,80 @@ impl LitMaterial {
 
 	//==============================================================================
 	/// 텍스처를 주지 않은 슬롯의 1x1 텍스처 꺼내기. (원본 readFallbackTexture, 처음 한 번 짓고 destroy 가 지운다, 못 지으면 None)
+	/// - 재질을 거는 중에 부르니, 지을 때 고른 유닛에 묶여 있던 텍스처를 되돌린다.
 	//==============================================================================
-	fn read_fallback_texture(&self, gl: &GlContext, is_normal: bool) -> Option<GlTexture> {
+	pub(crate) fn read_fallback_texture(&self, gl: &GlContext, is_normal: bool) -> Option<GlTexture> {
 		if self.fallback_textures.get().is_none() {
-			let white_texture = LitMaterial::create_texture(gl, None, [255, 255, 255, 255]).ok()?;
-			let normal_texture = LitMaterial::create_texture(gl, None, [128, 128, 255, 255]).ok()?;
-			self.fallback_textures.set(Some((white_texture, normal_texture)));
+			let previous_texture = unsafe { crate::core::glstatecache::read_texture_binding_2d(gl, || gl.get_parameter_texture(glow::TEXTURE_BINDING_2D)) };
+			let white_texture = LitMaterial::create_texture(gl, None, [255, 255, 255, 255]);
+			let normal_texture = LitMaterial::create_texture(gl, None, [128, 128, 255, 255]);
+			unsafe {
+				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
+			}
+			self.fallback_textures.set(Some((white_texture.ok()?, normal_texture.ok()?)));
 		}
 		self.fallback_textures.get().map(|(white_texture, normal_texture)| if is_normal { normal_texture } else { white_texture })
+	}
+
+	//==============================================================================
+	/// 옛 겉모습으로 그릴 때의 재질 상태의 칸. (legacylitmaterial.rs 가 짓고 읽는다)
+	//==============================================================================
+	pub(crate) fn get_legacy_state(&self) -> &OnceCell<LegacyLitState> {
+		&self.legacy_state
+	}
+
+	//==============================================================================
+	/// 노멀 맵 텍스처. (없으면 None)
+	//==============================================================================
+	pub(crate) fn get_normal_texture(&self) -> Option<GlTexture> {
+		self.normal_texture.get()
+	}
+
+	//==============================================================================
+	/// 옛 겉모습이 비운 슬롯에 묶을 1x1 텍스처 짓기. (비운 슬롯이 있을 때 한 번, 값으로 지은 것은 흰 것과 평평한 노멀, 옛 생성은 검정)
+	//==============================================================================
+	pub(crate) fn prepare_legacy_fallback_textures(&self, gl: &GlContext) {
+		let slot_list = [&self.base_color_texture, &self.normal_texture, &self.metallic_roughness_texture, &self.glossiness_texture, &self.occlusion_texture, &self.emissive_texture, &self.specular_texture, &self.opacity_texture];
+		if slot_list.iter().all(|slot| slot.get().is_some()) {
+			return;
+		}
+		if self.is_fallback_textured.get() {
+			self.read_fallback_texture(gl, false);
+		}
+		else if self.legacy_black_texture.get().is_none() {
+			self.legacy_black_texture.set(LitMaterial::create_texture(gl, None, [0, 0, 0, 255]).ok());
+		}
+	}
+
+	//==============================================================================
+	/// 옛 겉모습이 묶을 텍스처 목록. (셰이더의 샘플러 이름과 텍스처, 늘 여덟과 set_texture 로 넣은 것, 같은 이름은 뒤 것, 비운 슬롯은 prepare_legacy_fallback_textures 가 지은 것)
+	//==============================================================================
+	pub(crate) fn read_legacy_texture_list(&self) -> Vec<(Cow<'static, str>, Option<GlTexture>)> {
+		let (white_texture, normal_texture) = if self.is_fallback_textured.get() { self.fallback_textures.get().map_or((None, None), |(white_texture, normal_texture)| (Some(white_texture), Some(normal_texture))) } else { (self.legacy_black_texture.get(), self.legacy_black_texture.get()) };
+		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = vec![
+			(Cow::Borrowed("baseColorTexture"), self.base_color_texture.get().or(white_texture)),
+			(Cow::Borrowed("normalMapTexture"), self.normal_texture.get().or(normal_texture)),
+			(Cow::Borrowed("metallicRoughnessTexture"), self.metallic_roughness_texture.get().or(white_texture)),
+			(Cow::Borrowed("glossinessTexture"), self.glossiness_texture.get().or(white_texture)),
+			(Cow::Borrowed("occlusionTexture"), self.occlusion_texture.get().or(white_texture)),
+			(Cow::Borrowed("emissiveTexture"), self.emissive_texture.get().or(white_texture)),
+			(Cow::Borrowed("specularTexture"), self.specular_texture.get().or(white_texture)),
+			(Cow::Borrowed("opacityTexture"), self.opacity_texture.get().or(white_texture)),
+		];
+		for (uniform_name, _, texture) in self.extra_texture_bindings.borrow().iter() {
+			let is_normal = uniform_name == "normalTexture";
+			let sampler_name = if is_normal { "normalMapTexture" } else { uniform_name.as_str() };
+			let texture = texture.or(if is_normal { normal_texture } else { white_texture });
+			match texture_list.iter_mut().find(|(listed_name, _)| listed_name == sampler_name) {
+				Some(listed) => {
+					listed.1 = texture;
+				}
+				None => {
+					texture_list.push((Cow::Owned(String::from(sampler_name)), texture));
+				}
+			}
+		}
+		texture_list
 	}
 
 	//==============================================================================
@@ -1396,6 +1501,43 @@ impl LitMaterial {
 	}
 
 	//==============================================================================
+	/// 스펙큘러 텍스처 설정. (None 이면 뺀다, 비금속의 정면 반사율에 rgb 를 곱한다, 피부는 R 이 매끈한 정도다)
+	///
+	/// # 인자
+	/// - `specular_texture`: 스펙큘러 텍스처. (색이 아닌 값으로 올린 것)
+	//==============================================================================
+	pub fn set_specular_texture(&self, specular_texture: Option<GlTexture>) {
+		self.specular_texture.set(specular_texture);
+		self.apply_texture_keyword("specularTexture", specular_texture);
+	}
+
+	//==============================================================================
+	/// 오파시티 맵 설정. (None 이면 뺀다, R 이 불투명도다, 피부 재질은 A 를 읽는다, 주면 알파 컷아웃도 켠다)
+	///
+	/// # 인자
+	/// - `opacity_texture`: 오파시티 맵.
+	///
+	/// # 예제
+	/// 잎 카드의 투명한 곳 잘라 내기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{LitMaterial, LitMaterialOptions};
+	///
+	/// fn create_leaf(opacity_texture: GlTexture) -> LitMaterial {
+	/// 	let material = LitMaterial::new_with_options(LitMaterialOptions { base_color_factor: [0.2, 0.5, 0.1], ..LitMaterialOptions::default() });
+	/// 	material.set_opacity_texture(Some(opacity_texture));
+	/// 	assert!(material.get_use_alpha_cutout());
+	/// 	material
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_opacity_texture(&self, opacity_texture: Option<GlTexture>) {
+		self.opacity_texture.set(opacity_texture);
+		self.use_alpha_cutout.set(opacity_texture.is_some());
+		self.apply_texture_keyword("opacityTexture", opacity_texture);
+	}
+
+	//==============================================================================
 	/// 텍스처를 준 슬롯의 재질 키워드 켜고 끄기. (바뀜 차례 번호도 올린다)
 	//==============================================================================
 	fn apply_texture_keyword(&self, keyword: &str, texture: Option<GlTexture>) {
@@ -1418,34 +1560,53 @@ impl LitMaterial {
 	//==============================================================================
 	pub fn create_instance(&self) -> LitMaterial {
 		let mut material = LitMaterial::create(self.material_base.create_copy(), self.shader_program.get().cloned());
-		material.base_color_factor.set(self.base_color_factor.get());
-		material.metallic_factor.set(self.metallic_factor.get());
-		material.roughness_factor.set(self.roughness_factor.get());
-		material.emissive_factor.set(self.emissive_factor.get());
-		material.use_glossiness = self.use_glossiness;
-		material.use_alpha_cutout.set(self.use_alpha_cutout.get());
-		material.base_color_texture.set(self.base_color_texture.get());
-		material.normal_texture.set(self.normal_texture.get());
-		material.metallic_roughness_texture.set(self.metallic_roughness_texture.get());
-		material.glossiness_texture.set(self.glossiness_texture.get());
-		material.occlusion_texture.set(self.occlusion_texture.get());
-		material.emissive_texture.set(self.emissive_texture.get());
-		material.specular_texture.set(self.specular_texture.get());
-		material.opacity_texture.set(self.opacity_texture.get());
-		material.extra_texture_bindings = RefCell::new(self.extra_texture_bindings.borrow().clone());
-		material.subsurface_factor.set(self.subsurface_factor.get());
-		material.is_fallback_textured = self.is_fallback_textured;
-		material.opacity.set(self.opacity.get());
-		material.is_alpha_ignored.set(self.is_alpha_ignored.get());
-		material.mask_opacity.set(self.mask_opacity.get());
-		material.normal_scale.set(self.normal_scale.get());
-		material.shadow_extinction.set(self.shadow_extinction.get());
-		material.is_base_color_texture_linear.set(self.is_base_color_texture_linear.get());
-		material.is_emissive_texture_linear.set(self.is_emissive_texture_linear.get());
-		material.is_base_color_texture_encoded.set(self.is_base_color_texture_encoded.get());
-		material.is_emissive_texture_encoded.set(self.is_emissive_texture_encoded.get());
-		material.texture_quality_tracker = self.texture_quality_tracker.clone();
+		material.copy_values_from(self);
+		material.skin_values = self.skin_values.as_ref().map(|skin_values| Rc::new(skin_values.create_copy()));
 		material
+	}
+
+	//==============================================================================
+	/// 다른 Lit 머티리얼의 재질 상태와 값과 텍스처 베끼기. (원본 copyLitMaterialFrom, 이미 지은 사본이 원본의 바뀐 값을 다시 따라갈 때 부른다, 텍스처는 빌려 쓰고 셰이더 조각은 지을 때의 것)
+	//==============================================================================
+	pub(crate) fn copy_lit_material_from(&self, source: &LitMaterial) {
+		self.material_base.copy_state_from(&source.material_base);
+		self.copy_values_from(source);
+		if let Some(shader_program) = source.shader_program.get() {
+			self.adopt_shader_program(shader_program);
+		}
+	}
+
+	//==============================================================================
+	/// 다른 Lit 머티리얼의 값과 텍스처 베끼기. (재질 상태와 참조 셰이더는 빼고)
+	//==============================================================================
+	fn copy_values_from(&self, source: &LitMaterial) {
+		self.base_color_factor.set(source.base_color_factor.get());
+		self.metallic_factor.set(source.metallic_factor.get());
+		self.roughness_factor.set(source.roughness_factor.get());
+		self.emissive_factor.set(source.emissive_factor.get());
+		self.use_glossiness.set(source.use_glossiness.get());
+		self.use_alpha_cutout.set(source.use_alpha_cutout.get());
+		self.base_color_texture.set(source.base_color_texture.get());
+		self.normal_texture.set(source.normal_texture.get());
+		self.metallic_roughness_texture.set(source.metallic_roughness_texture.get());
+		self.glossiness_texture.set(source.glossiness_texture.get());
+		self.occlusion_texture.set(source.occlusion_texture.get());
+		self.emissive_texture.set(source.emissive_texture.get());
+		self.specular_texture.set(source.specular_texture.get());
+		self.opacity_texture.set(source.opacity_texture.get());
+		self.extra_texture_bindings.replace(source.extra_texture_bindings.borrow().clone());
+		self.subsurface_factor.set(source.subsurface_factor.get());
+		self.is_fallback_textured.set(source.is_fallback_textured.get());
+		self.opacity.set(source.opacity.get());
+		self.is_alpha_ignored.set(source.is_alpha_ignored.get());
+		self.mask_opacity.set(source.mask_opacity.get());
+		self.normal_scale.set(source.normal_scale.get());
+		self.shadow_extinction.set(source.shadow_extinction.get());
+		self.is_base_color_texture_linear.set(source.is_base_color_texture_linear.get());
+		self.is_emissive_texture_linear.set(source.is_emissive_texture_linear.get());
+		self.is_base_color_texture_encoded.set(source.is_base_color_texture_encoded.get());
+		self.is_emissive_texture_encoded.set(source.is_emissive_texture_encoded.get());
+		self.texture_quality_tracker.replace(source.texture_quality_tracker.borrow().clone());
 	}
 
 
@@ -1525,7 +1686,7 @@ impl LitMaterial {
 	/// 글로시니스 맵으로 러프니스를 근사하면 true. (서술에 glossiness_image 가 있었을 때)
 	//==============================================================================
 	pub fn get_use_glossiness(&self) -> bool {
-		self.use_glossiness
+		self.use_glossiness.get()
 	}
 
 	//==============================================================================
@@ -1606,6 +1767,11 @@ impl LitMaterial {
 				crate::core::glstatecache::delete_texture(gl, normal_texture);
 			}
 		}
+		if let Some(black_texture) = self.legacy_black_texture.take() {
+			unsafe {
+				crate::core::glstatecache::delete_texture(gl, black_texture);
+			}
+		}
 		let owned_texture_list = self.owned_texture_list.take();
 		if owned_texture_list.is_empty() {
 			return;
@@ -1615,7 +1781,7 @@ impl LitMaterial {
 				crate::core::glstatecache::delete_texture(gl, texture);
 			}
 		}
-		self.texture_quality_tracker.clear();
+		self.texture_quality_tracker.borrow().clear();
 	}
 }
 
@@ -1624,7 +1790,9 @@ impl MeshMaterial for LitMaterial {
 	/// 굽는 도구가 쓸 재질 값 읽기. (이 재질의 인자 값, 텍스처는 파일 이름으로 따로 준다)
 	//==============================================================================
 	fn read_light_bake_material(&self) -> LightBakeMaterial {
-		LightBakeMaterial { base_color: self.base_color_factor.get(), emissive: self.emissive_factor.get(), metallic: self.metallic_factor.get(), roughness: self.roughness_factor.get(), model: LightBakeModel::Lit }
+		// 피부 셰이더는 금속 값을 읽지 않으니 굽기와 화면 공간 반사도 금속이 아닌 것으로 본다.
+		let metallic = if self.skin_values.is_some() { 0.0 } else { self.metallic_factor.get() };
+		LightBakeMaterial { base_color: self.base_color_factor.get(), emissive: self.emissive_factor.get(), metallic, roughness: self.roughness_factor.get(), model: LightBakeModel::Lit }
 	}
 
 	//==============================================================================
@@ -1635,10 +1803,10 @@ impl MeshMaterial for LitMaterial {
 	}
 
 	//==============================================================================
-	/// 메시 꼴로 그리는 셰이더 반환. (ShaderLibrary 의 "vanilla/litMesh")
+	/// 메시 꼴로 그리는 셰이더 반환. (ShaderLibrary 의 "vanilla/litMesh", 피부 값을 든 재질은 "vanilla/skinMesh")
 	//==============================================================================
 	fn get_shader(&self) -> Rc<Shader> {
-		read_lit_mesh_shader()
+		if self.skin_values.is_some() { read_skin_mesh_shader() } else { read_lit_mesh_shader() }
 	}
 
 	//==============================================================================
@@ -1653,7 +1821,8 @@ impl MeshMaterial for LitMaterial {
 	//==============================================================================
 	fn read_mesh_alpha_cutoff(&self) -> f64 {
 		let alpha_cutoff = self.material_base.get_alpha_cutoff();
-		if alpha_cutoff == 0.0 && self.use_alpha_cutout.get() { ALPHA_CUTOUT_CUTOFF } else { alpha_cutoff }
+		let alpha_cutoff = if alpha_cutoff == 0.0 && self.use_alpha_cutout.get() { ALPHA_CUTOUT_CUTOFF } else { alpha_cutoff };
+		self.skin_values.as_ref().map_or(alpha_cutoff, |skin_values| skin_values.read_mesh_alpha_cutoff(alpha_cutoff))
 	}
 
 	//==============================================================================
@@ -1668,7 +1837,7 @@ impl MeshMaterial for LitMaterial {
 	/// - 게임이 섞는 방식이나 알파 문턱을 정하면 그 알파를 읽는다. (렌더러의 read_draw_keyword_mask)
 	//==============================================================================
 	fn is_mesh_alpha_ignored(&self) -> bool {
-		self.is_alpha_ignored.get()
+		self.is_alpha_ignored.get() && self.skin_values.as_ref().is_none_or(|skin_values| !skin_values.is_mesh_alpha_read())
 	}
 
 	//==============================================================================
@@ -1689,7 +1858,7 @@ impl MeshMaterial for LitMaterial {
 	/// 기본 슬롯 텍스처의 품질 다시 걸기. (이방성과 밉 한계, 품질 설정이 바뀌었을 때만, 메시 꼴 그리기 앞에 렌더러가 부른다)
 	//==============================================================================
 	fn apply_mesh_texture_quality(&self, gl: &GlContext) {
-		self.texture_quality_tracker.apply_if_changed(gl);
+		self.texture_quality_tracker.borrow().apply_if_changed(gl);
 	}
 
 	//==============================================================================
@@ -1708,7 +1877,14 @@ impl MeshMaterial for LitMaterial {
 		];
 		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = slot_list.into_iter().filter(|(keyword, _, _)| self.material_base.is_keyword_enabled(keyword)).map(|(_, uniform_name, texture)| (Cow::Borrowed(uniform_name), texture)).collect();
 		texture_list.extend(self.extra_texture_bindings.borrow().iter().map(|(uniform_name, _, texture)| (Cow::Owned(uniform_name.clone()), *texture)));
-		texture_list
+		match &self.skin_values {
+			Some(skin_values) => {
+				skin_values.read_mesh_texture_list(self, texture_list)
+			}
+			None => {
+				texture_list
+			}
+		}
 	}
 
 	//==============================================================================
@@ -1728,6 +1904,32 @@ impl MeshMaterial for LitMaterial {
 		// 텍스처 풀기. (0 선형으로 읽힘, 1 감마 색 공간에서만 셰이더가 품, 2 어느 색 공간에서나 셰이더가 품)
 		values[22] = if self.is_base_color_texture_encoded.get() { 2.0 } else if self.is_base_color_texture_linear.get() { 0.0 } else { 1.0 };
 		values[23] = if self.is_emissive_texture_encoded.get() { 2.0 } else if self.is_emissive_texture_linear.get() { 0.0 } else { 1.0 };
+		if let Some(skin_values) = &self.skin_values {
+			skin_values.write_mesh_material_block(self, values);
+		}
+	}
+
+	//==============================================================================
+	/// 재질 블록에 담지 못하는 유니폼 올리기. (피부의 주름 채널 가중치)
+	//==============================================================================
+	fn upload_mesh_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram) {
+		if let Some(skin_values) = &self.skin_values {
+			skin_values.upload_mesh_uniforms(self, gl, shader_program);
+		}
+	}
+
+	//==============================================================================
+	/// 같은 모형을 섞는 패스에 한 번 더 그릴 재질. (피부 재질의 머리카락의 옅은 가장자리)
+	//==============================================================================
+	fn read_blended_pass_material(&self) -> Option<&dyn MeshMaterial> {
+		self.skin_values.as_ref().and_then(|skin_values| skin_values.read_fringe_material(self)).map(|fringe_material| fringe_material as &dyn MeshMaterial)
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림을 받는 재질인지. (피부 부위이고 흐림의 몫이 0 보다 큰 것)
+	//==============================================================================
+	fn is_subsurface_scattered(&self) -> bool {
+		self.skin_values.as_ref().is_some_and(|skin_values| skin_values.is_subsurface_scattered(self))
 	}
 }
 
@@ -1771,25 +1973,12 @@ fn compute_mipmap_byte_count(width: u32, height: u32) -> usize {
 /// ```
 //==============================================================================
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-	// JPEG 은 image 크레이트가 아니라 엔진 해독기가 푼다. (데스크탑)
+	// JPEG 은 image 크레이트가 아니라 엔진 해독기가 푼다.
 	#[cfg(not(target_arch = "wasm32"))]
-	{
-		return crate::core::image::Image::decode_straight_pixels(bytes).map_err(|error| format!("LitMaterial: image decode failed: {}", error));
-	}
+	let decoded = crate::core::image::Image::decode_straight_pixels(bytes);
 	#[cfg(target_arch = "wasm32")]
-	{
-		decode_image_bytes_with_image_crate(bytes)
-	}
-}
-
-// 웹에서 image 크레이트로 그림 바이트를 풀어 (너비, 높이, RGBA 바이트)로 돌려준다.
-#[cfg(target_arch = "wasm32")]
-fn decode_image_bytes_with_image_crate(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-	let dynamic_image = image::load_from_memory(bytes).map_err(|error| format!("LitMaterial: image decode failed: {}", error))?;
-	let rgba_image = dynamic_image.to_rgba8();
-	let width = rgba_image.width();
-	let height = rgba_image.height();
-	Ok((width, height, rgba_image.into_raw()))
+	let decoded = crate::core::image::Image::decode_texture_straight_pixels(bytes);
+	decoded.map_err(|error| format!("LitMaterial: image decode failed: {}", error))
 }
 
 //==============================================================================

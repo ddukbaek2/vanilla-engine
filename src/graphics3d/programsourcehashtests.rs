@@ -11,11 +11,13 @@
 //!     빛 낱말 하나씩 끔, 모두 끔, LOD 교차 페이드 칸의 넷, 더하는 갈래 하나씩 켬(빛 쪽 rampRows, specularRamp 와 그 둘을 선형 색 공간에서 같이, rampRowControl 은 rampRows 와, 그리기 쪽 matcapTransform, matcapNormalTexture, hatching, parallax, emissionAnimation, 빛 쪽 rimShade, backlight), 디졸브(몸, 바깥선, 그림자 깊이 둘 모두, 선형과 모프와 LOD 교차 페이드, 셰이더 조각 재질), 캐릭터 그림자 칸과 그림자 꿰뚫음(하나씩, 같이, 거르기 셋), 인스턴스 꼴, 셰이더 조각 재질), ToonScreenOutline::read_program_sources(감마, 선형, 모프)와 read_dissolve_program_sources(기본, 모프), ToonVfx::read_program_sources().
 //!     ToonRenderer::read_outline_program_sources(바깥선 갈래 하나씩 켬, 모두 켬, 선형, 모프와 LOD 교차 페이드, 셰이더 조각 재질),
 //!     ToonRenderer::read_fake_shadow_program_sources 와 read_hair_shadow_program_sources(기본, 선형, 알파 시험, 디졸브, 둘 다 켠 모프와 LOD 교차 페이드, 인스턴스 꼴, 셰이더 조각 재질), LitMaterial 의 알파 시험(디졸브와 함께도) 가짜 그림자와 앞머리 그림자(read_mesh_overlay_shader),
-//!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, 화면 공간 반사가 바꿀 몫, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit".
+//!     SkyRenderer::read_program_sources(그리는 길 넷, 선형), 셰이더를 든 재질의 메시 꼴 "vanilla/litMesh"(빈 것, 모두 켠 것, 키워드 하나씩, 환경 바탕빛과 반사, 화면 공간 반사가 바꿀 몫, PCSS, 선형, 모서리 어둠, 모프, 디더, 인스턴스 꼴, 그림자 깊이, 재질 조각)와 "vanilla/unlit",
+//!     사람 피부의 메시 꼴 "vanilla/skinMesh"(빈 것, 키워드 하나씩, 부위마다, 환경과 프로브와 라이트맵, 그림자 깊이, 표면 아래 흐림 패스, 재질 조각)와 스킨 모형 꼴 "vanilla/skin"(부위마다).
 //!   - 창 없는 GL 컨텍스트에서 지을 때의 소스(ShaderProgram 의 시험용 BUILT_SOURCE_LOG):
 //!     SkinnedModelRenderer(기본과 추가 빛 변형과 환경 변형), EnvironmentMap 짓기, HumanSkinRenderer, BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect 생성,
 //!     ToonPostProcess 생성(감마, 선형)과 톤 매핑 곡선 넷, 색 표, FXAA, 글레어, 후처리 뒤 그리기, 알파 출력, 다단 블룸, 블룸 해상도 배율, 모서리 어둠을 켠 프레임, 캡슐 가림(GTAO 와 함께, 캡슐만)을 건 프레임, 깊이 림을 켠 프레임, 화면 공간 반사를 켠 프레임.
 //!     단계마다 새로 지은 짝을 해시 차례로 늘어놓아 '단계 이름/번호' 로 적는다. (짓는 차례가 바뀌어도 같은 글이면 같은 표)
+//! - 조각 셰이더의 구조체 이름도 본다. 아드레노(Adreno 660, 크롬 159)는 조각 셰이더의 구조체를 highp 여도 16 비트 실수로 담아, 자리나 깊이를 담으면 그 기기에서만 화면이 깨진다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
@@ -54,6 +56,11 @@ const TOON_SET_NAMES: [&str; 4] = ["solid", "outline", "depth", "depthalphatest"
 const DRAW_FEATURE_NAMES: [&str; 14] = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest"];
 /// 빛 낱말의 이름. (비트 i 가 i 번째)
 const LIGHT_FEATURE_NAMES: [&str; 10] = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular"];
+/// 조각 셰이더가 써도 되는 구조체.
+const FRAGMENT_STRUCT_NAMES: [&str; 8] = ["Reflector", "Surface", "Indirect", "Lighting", "ToonSurface", "ToonLighting", "SkinSurface", "SkinLighting"];
+/// 표면 구조체의 이름과, 거기 담지 않는 정밀한 칸. (surfacefield.rs)
+const SURFACE_STRUCT_NAMES: [&str; 3] = ["Surface", "ToonSurface", "SkinSurface"];
+const EXACT_FIELD_NAMES: [&str; 8] = ["normal", "geometryNormal", "localPosition", "worldPosition", "viewDirection", "strandTangent", "uv", "uv1"];
 /// 그릴 판 크기. (원본 시험의 캔버스와 같다)
 const WIDTH: i32 = 64;
 const HEIGHT: i32 = 48;
@@ -118,6 +125,35 @@ fn read_pair_hash(pair: &(String, String)) -> String {
 }
 
 //==============================================================================
+/// 셰이더 글의 구조체. (이름과 중괄호 안의 글, 원본 시험의 정규식과 같은 자리를 찾는다)
+//==============================================================================
+fn read_struct_list(source: &str) -> Vec<(&str, &str)> {
+	let is_name_character = |character: char| character.is_ascii_alphanumeric() || character == '_';
+	let mut struct_list = Vec::new();
+	for (index, keyword) in source.match_indices("struct") {
+		let after = &source[index + keyword.len()..];
+		let named = after.trim_start();
+		if source[..index].ends_with(is_name_character) || named.len() == after.len() {
+			continue;
+		}
+		let name_length = named.find(|character: char| !is_name_character(character)).unwrap_or(named.len());
+		if name_length == 0 {
+			continue;
+		}
+		let body = named[name_length..].trim_start().strip_prefix('{').and_then(|body| body.split_once('}')).map_or("", |(body, _)| body);
+		struct_list.push((&named[..name_length], body));
+	}
+	struct_list
+}
+
+//==============================================================================
+/// 구조체 글에 정밀한 칸이 있는지. (자리, UV, 노멀, 보는 쪽)
+//==============================================================================
+fn has_exact_field(struct_body: &str) -> bool {
+	struct_body.match_indices(';').any(|(index, _)| struct_body[..index].rsplit(|character: char| !character.is_ascii_alphanumeric() && character != '_').next().is_some_and(|field| EXACT_FIELD_NAMES.contains(&field)))
+}
+
+//==============================================================================
 /// 소스 짝 적기. (이름이 없으면 번호)
 //==============================================================================
 fn add_sources(table: &mut BTreeMap<String, (String, String)>, prefix: &str, source_list: &[(String, String)], name_list: Option<&[&str]>) {
@@ -141,6 +177,13 @@ fn run_step(table: &mut BTreeMap<String, (String, String)>, step_name: &str, cal
 	for (index, (_, pair)) in pair_table.into_iter().enumerate() {
 		table.insert(format!("{}/{}", step_name, index), pair);
 	}
+}
+
+//==============================================================================
+/// 셰이더를 준 스킨 모형 렌더러. (그 셰이더에 유니폼을 걸어 그린다, 주지 않은 것은 옛 겉모습의 메시 꼴로 그린다)
+//==============================================================================
+fn create_lit_skinned_renderer(gl: &GlContext) -> SkinnedModelRenderer {
+	SkinnedModelRenderer::new_with_shader(gl, ShaderLibrary::find("vanilla/lit").expect("vanilla/lit")).expect("스킨 모형 렌더러")
 }
 
 //==============================================================================
@@ -355,22 +398,26 @@ fn program_source_hash_matches_table() {
 	for name in lit_shader.get_material_keyword_list() {
 		add_mesh_source(&format!("litmesh/materialon/{}", name), &lit_shader, Some(&[name.as_str()]), empty, ShaderProgramRequest::default());
 	}
-	for name in lit_shader.get_scene_keyword_list() {
-		let scene_name_list = if name == "localShadow" {
-			vec!["pointLights", name.as_str()]
+	// 장면 키워드 하나를 켤 때 같이 켤 것.
+	fn read_scene_name_list(name: &str) -> Vec<&str> {
+		if name == "localShadow" {
+			vec!["pointLights", name]
 		}
 		else if name.starts_with("reflectionProbeB") {
-			vec!["reflectionProbe", name.as_str()]
+			vec!["reflectionProbe", name]
 		}
 		else if name.starts_with("lightmap") && name != "lightmap" {
-			vec!["lightmap", name.as_str()]
+			vec!["lightmap", name]
 		}
 		else if name == "characterShadow" || name == "shadowExtinction" {
-			vec!["shadow", "softShadow", "shadowCompare", name.as_str()]
+			vec!["shadow", "softShadow", "shadowCompare", name]
 		}
 		else {
-			vec![name.as_str()]
-		};
+			vec![name]
+		}
+	}
+	for name in lit_shader.get_scene_keyword_list() {
+		let scene_name_list = read_scene_name_list(name);
 		add_mesh_source(&format!("litmesh/sceneon/{}", name), &lit_shader, empty, Some(&scene_name_list), ShaderProgramRequest::default());
 	}
 	add_mesh_source("litmesh/shadowregion/characterextinctionhard", &lit_shader, Some(&[]), Some(&["shadow", "shadowCompare", "characterShadow", "shadowExtinction"]), ShaderProgramRequest::default());
@@ -413,11 +460,74 @@ fn program_source_hash_matches_table() {
 		..LitMaterialOptions::default()
 	});
 	add_mesh_source("litmesh/material", &lit_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
+	// 옛 겉모습 Lit. (plain 은 SkinnedModelRenderer 가 꼴 없이 그릴 때의 갈래, 나머지는 그리기 줄과 꼴을 준 그리기의 갈래)
+	let legacy_lit_shader = ShaderLibrary::find("vanilla/legacyLit").expect("vanilla/legacyLit");
+	let compare_shadow = ["shadow", "softShadow", "shadowCompare"];
+	add_mesh_source("legacylit/none", &legacy_lit_shader, empty, empty, ShaderProgramRequest::default());
+	add_mesh_source("legacylit/all", &legacy_lit_shader, None, None, ShaderProgramRequest::default());
+	for (variant_name, plain_list) in [("scene", &[][..]), ("plain", &["plainDraw"][..])] {
+		let request = ShaderProgramRequest { is_morphed: !plain_list.is_empty(), ..ShaderProgramRequest::default() };
+		let mut add_variant = |name: &str, scene_list: &[&[&str]], request: ShaderProgramRequest| {
+			let scene_name_list: Vec<&str> = scene_list.iter().copied().flatten().copied().chain(plain_list.iter().copied()).collect();
+			add_mesh_source(&format!("legacylit/{}/{}", variant_name, name), &legacy_lit_shader, empty, Some(&scene_name_list), request);
+		};
+		add_variant("shadow", &[&compare_shadow, &["fog"]], request);
+		add_variant("hard", &[&["shadow", "shadowCompare", "fog"]], request);
+		add_variant("pcss", &[&["shadow", "softShadow", "fog"]], request);
+		add_variant("lights", &[&compare_shadow, &["pointLights", "localShadow", "fillLight", "fog"]], request);
+		add_variant("shadowregion", &[&compare_shadow, &["characterShadow", "fog"]], request);
+		add_variant("shadowextinction", &[&compare_shadow, &["characterShadow", "shadowExtinction", "fog"]], request);
+		add_variant("environment", &[&compare_shadow, &["environmentReflection", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..request });
+		add_variant("probe", &[&compare_shadow, &["reflectionProbe", "reflectionProbeBlending", "reflectionProbeBoxProjection", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..request });
+		add_variant("lightmap", &[&compare_shadow, &["lightmap", "lightmapDirection", "lightmapBicubic", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::DirectionalLightmap, ..request });
+		add_variant("linear", &[&compare_shadow, &["fog"]], ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..request });
+		add_variant("depth", &[], ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..request });
+	}
+	add_mesh_source("legacylit/dissolve", &legacy_lit_shader, Some(&["dissolve"]), Some(&["shadow", "softShadow", "shadowCompare", "characterShadow", "fog"]), ShaderProgramRequest { is_lod_faded: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/ambientocclusion", &legacy_lit_shader, empty, Some(&["fog"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/ambientocclusioncolor", &legacy_lit_shader, empty, Some(&["ambientOcclusionColor", "fog"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/reflectionshare", &legacy_lit_shader, empty, Some(&["fog", "reflectionShare"]), ShaderProgramRequest::default());
+	add_mesh_source("legacylit/morph", &legacy_lit_shader, empty, empty, ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/instance", &legacy_lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/depthalphatest", &legacy_lit_shader, Some(&["dissolve"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/material", &legacy_lit_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
 	add_mesh_source("unlit/none", &unlit_shader, empty, empty, ShaderProgramRequest::default());
 	add_mesh_source("unlit/all", &unlit_shader, None, None, ShaderProgramRequest::default());
 	add_mesh_source("unlit/linear", &unlit_shader, Some(&["baseTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
 	add_mesh_source("unlit/vertexcolor", &unlit_shader, Some(&["baseTexture", "vertexColor"]), empty, ShaderProgramRequest::default());
 	add_mesh_source("unlit/dissolve", &unlit_shader, Some(&["baseTexture", "alphaTest", "dissolve"]), empty, ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
+	// 사람 피부. (메시 꼴은 부위마다의 몸과 텍스처를 다 준 피부, 스킨 모형 꼴은 부위마다)
+	let skin_mesh_shader = ShaderLibrary::find("vanilla/skinMesh").expect("메시 꼴 피부 셰이더");
+	let skin_texture_list: Option<&[&str]> = Some(&["baseTexture", "metallicRoughnessTexture", "normalMap", "occlusionTexture", "specularTexture", "skinDetail", "skinMicro", "skinWrinkle", "skinLayerNormal", "skinLayerColor"]);
+	let read_shading_name_list = |name: &'static str| if name == "skinFringe" { vec!["skinHair", name] } else { vec![name] };
+	add_mesh_source("skinmesh/none", &skin_mesh_shader, empty, empty, ShaderProgramRequest::default());
+	add_mesh_source("skinmesh/all", &skin_mesh_shader, None, None, ShaderProgramRequest::default());
+	for name in skin_mesh_shader.get_material_keyword_list() {
+		let name_list = if name == "skinFringe" { vec!["skinHair", name.as_str()] } else { vec![name.as_str()] };
+		add_mesh_source(&format!("skinmesh/materialon/{}", name), &skin_mesh_shader, Some(&name_list), empty, ShaderProgramRequest::default());
+	}
+	for name in skin_mesh_shader.get_scene_keyword_list() {
+		add_mesh_source(&format!("skinmesh/sceneon/{}", name), &skin_mesh_shader, empty, Some(&read_scene_name_list(name)), ShaderProgramRequest::default());
+	}
+	add_mesh_source("skinmesh/hair", &skin_mesh_shader, Some(&["baseTexture", "alphaTest", "skinLayerNormal", "skinHair"]), Some(&["shadow", "softShadow", "shadowCompare", "pointLights"]), ShaderProgramRequest::default());
+	add_mesh_source("skinmesh/environment/harmonicsreflection", &skin_mesh_shader, skin_texture_list, Some(&["environmentReflection"]), ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/probe/lightprobereflection", &skin_mesh_shader, empty, Some(&PROBE_KEYWORD_LIST), ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/lightmap/environmentreflection", &skin_mesh_shader, empty, Some(&["environmentReflection", "lightmap", "lightmapDirection"]), ShaderProgramRequest { indirect_mode: IndirectMode::DirectionalLightmap, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/pcss", &skin_mesh_shader, Some(&["baseTexture"]), Some(&["shadow", "softShadow"]), ShaderProgramRequest::default());
+	add_mesh_source("skinmesh/linearencoded", &skin_mesh_shader, Some(&["baseTexture", "encodedColorTexture", "vertexColor", "opaqueAlpha"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/dissolve", &skin_mesh_shader, Some(&["baseTexture", "skinHair", "dissolve"]), Some(&["shadow", "softShadow", "shadowCompare", "characterShadow"]), ShaderProgramRequest { is_lod_faded: true, is_morphed: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/ambientocclusioncolor", &skin_mesh_shader, empty, Some(&["ambientOcclusionColor"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/instance", &skin_mesh_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/depth", &skin_mesh_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/depthalphatest", &skin_mesh_shader, Some(&["baseTexture", "opacityTexture"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/depthalphatest/hair", &skin_mesh_shader, Some(&["baseTexture", "skinHair", "skinLayerNormal"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/depthnormals", &skin_mesh_shader, empty, empty, ShaderProgramRequest { pass: Some(ShaderPass::DepthNormals), ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/subsurface", &skin_mesh_shader, skin_texture_list, Some(&["shadow", "softShadow", "shadowCompare", "pointLights", "fillLight", "fog"]), ShaderProgramRequest { pass: Some(ShaderPass::Subsurface), ..ShaderProgramRequest::default() });
+	add_mesh_source("skinmesh/material", &skin_mesh_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
+	let skin_shader = ShaderLibrary::find("vanilla/skin").expect("스킨 모형 꼴 피부 셰이더");
+	for name in crate::graphics3d::skinshader::SKIN_SHADING_KEYWORD_LIST {
+		add_mesh_source(&format!("skin/{}", name), &skin_shader, Some(&read_shading_name_list(name)), empty, ShaderProgramRequest::default());
+	}
 	// 화면 바깥선과 효과. (GL 없이 짓는 소스)
 	add_sources(table, "screenoutline/gamma", &ToonScreenOutline::read_program_sources(gamma, false), None);
 	add_sources(table, "screenoutline/linear", &ToonScreenOutline::read_program_sources(ColorSpace::Linear, false), None);
@@ -425,6 +535,9 @@ fn program_source_hash_matches_table() {
 	add_sources(table, "screenoutline/dissolve", &[ToonScreenOutline::read_dissolve_program_sources(false), ToonScreenOutline::read_dissolve_program_sources(true)], Some(&["line", "morph"]));
 	for (name, is_double_sided, is_alpha_tested, is_morphed, is_dissolved) in [("doublesided", true, false, false, false), ("alphatest", false, true, false, false), ("alphatestmorph", false, true, true, false), ("alphatestdissolve", false, true, false, true), ("all", true, true, true, true)] {
 		add_sources(table, "screenoutline/surface", &[ToonScreenOutline::read_surface_program_sources(is_double_sided, is_alpha_tested, is_morphed, is_dissolved)], Some(&[name]));
+	}
+	for (name, is_textured, is_double_sided, is_alpha_tested, is_morphed, is_dissolved) in [("plain", false, false, false, false, false), ("textured", true, false, false, false, false), ("texturedalphatest", true, false, true, false, false), ("plainall", false, true, true, true, true), ("texturedall", true, true, true, true, true)] {
+		add_sources(table, "screenoutline/material", &[ToonScreenOutline::read_material_program_sources(is_textured, is_double_sided, is_alpha_tested, is_morphed, is_dissolved)], Some(&[name]));
 	}
 	add_sources(table, "vfx", &ToonVfx::read_program_sources(), None);
 	// 배경 하늘. (원본 꼴마다, 선형 색 공간은 절차 하늘만)
@@ -441,11 +554,17 @@ fn program_source_hash_matches_table() {
 	let framebuffer = create_output_framebuffer(gl);
 	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
 	run_step(table, "skinnedmodelrenderer", || {
+		create_lit_skinned_renderer(gl);
+	});
+	let reference_pair_list: Vec<(String, String)> = table.iter().filter(|(name, _)| name.starts_with("skinnedmodelrenderer/")).map(|(_, pair)| pair.clone()).collect();
+	// 셰이더를 주지 않은 스킨 모형 렌더러의 공통 길. (원본은 참조 프로그램을 쓸 때 짓고 러스트는 생성 때 지어, 위 단계에 이미 든 짝은 뺀다)
+	run_step(table, "skinnedmodelrenderer/common", || {
 		SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().retain(|pair| !reference_pair_list.contains(pair)));
 	});
 	// 장면 빛에 채움 빛과 점광을 둔 스킨 모형 꼴의 변형. (그림자 거르기 셋, 점광 그림자는 아틀라스를 받을 때)
 	run_step(table, "skinnedmodelrenderer/lights", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
 		renderer.get_light_environment_mut().set_point_lights(&[ToonPointLight { position: [0.0, 1.0, 0.0], range: 4.0, casts_shadow: true, ..ToonPointLight::default() }]);
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -466,7 +585,7 @@ fn program_source_hash_matches_table() {
 		}
 	});
 	run_step(table, "skinnedmodelrenderer/environment", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
@@ -483,7 +602,7 @@ fn program_source_hash_matches_table() {
 		reflection_probe_group.set_probe_faces(gl, &probe, &vec![vec![0.0; 4]; 6], 1).expect("프로브 채우기");
 	});
 	run_step(table, "skinnedmodelrenderer/probe", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
 		renderer.get_light_environment_mut().set_reflection_probes(Some(&reflection_probe_group));
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -498,7 +617,7 @@ fn program_source_hash_matches_table() {
 	});
 	// 라이트맵을 받는 스킨 모형 꼴의 변형. (색만, 방향과 쌍삼차까지)
 	run_step(table, "skinnedmodelrenderer/lightmap", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		let lightmap_list = [Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], None).expect("라이트맵"), Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], Some(&[128, 128, 128, 255])).expect("방향 라이트맵")];
 		renderer.get_light_environment_mut().set_lightmaps(&lightmap_list);
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -517,14 +636,14 @@ fn program_source_hash_matches_table() {
 		for shadow_filter in [ShadowFilter::Pcf3x3, ShadowFilter::Hard, ShadowFilter::Pcss16] {
 			renderer.set_shadow_filter(shadow_filter);
 			renderer.set_shadow(None, 0.6);
-			renderer.read_draw_shader_program(gl, true);
+			renderer.read_draw_shader_program(gl, true, 0);
 			renderer.set_shadow(Some(&shadow_map), 0.6);
-			renderer.read_draw_shader_program(gl, false);
-			renderer.read_draw_shader_program(gl, true);
+			renderer.read_draw_shader_program(gl, false, 0);
+			renderer.read_draw_shader_program(gl, true, 0);
 		}
 	};
 	run_step(table, "skinnedmodelrenderer/shadowregion", || {
-		build_region_variants(&mut SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러"));
+		build_region_variants(&mut create_lit_skinned_renderer(gl));
 	});
 	run_step(table, "humanskinrenderer/shadowregion", || {
 		build_region_variants(&mut HumanSkinRenderer::new(gl).expect("사람 피부 렌더러"));
@@ -631,6 +750,22 @@ fn program_source_hash_matches_table() {
 		capsule_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
 		capsule_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
+	run_step(table, "toonpostprocess/lightambientocclusion", || {
+		let mut light_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("가벼운 방식 후처리");
+		light_post_process.set_ambient_occlusion(true, 0.5, 0.5, 0.5, 0.0);
+		light_post_process.set_ambient_occlusion_method(crate::AmbientOcclusionMethod::Light);
+		let view_matrix = Matrix4::create_look_at(Vector3::create(2.0, 3.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+		let projection_matrix = Matrix4::create_orthographic(-2.0, 2.0, -1.0, 1.0, 0.1, 20.0);
+		light_post_process.begin(gl, [0.0, 0.0, 0.0]);
+		let prepass = light_post_process.get_ambient_occlusion_prepass(gl).expect("미리 그리기");
+		if prepass.begin_line_ids(gl, &view_matrix, &projection_matrix) {
+			prepass.end_line_ids(gl);
+		}
+		light_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		light_post_process.set_capsule_occlusion(Some(&ToonCapsuleOcclusion { capsules: vec![ToonCapsule { start: [0.0, 0.2, 0.0], end: [0.0, 1.0, 0.0], radius: 0.3 }], ..ToonCapsuleOcclusion::default() }));
+		light_post_process.draw_ambient_occlusion_with_prepass(gl, &view_matrix, &projection_matrix);
+		light_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
+	});
 	run_step(table, "toonpostprocess/depthrim", || {
 		let mut rim_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("깊이 림 후처리");
 		rim_post_process.set_depth_rim(&DepthRimSettings { is_enabled: true, ..DepthRimSettings::default() });
@@ -660,6 +795,14 @@ fn program_source_hash_matches_table() {
 		reflection_post_process.draw_screen_reflection_with_prepass(gl, &view_matrix, &projection_matrix);
 		reflection_post_process.end(gl, Some(framebuffer), [0, 0, WIDTH, HEIGHT]);
 	});
+	run_step(table, "toonpostprocess/texturedscreenreflection", || {
+		let _textured_post_process = ToonPostProcess::new_with_options(gl, WIDTH, HEIGHT, ToonPostProcessOptions { depth_bits: 24, ..gamma_options }).expect("재질의 텍스처를 따르는 화면 공간 반사 후처리");
+		let mut effect = crate::graphics3d::screenreflection::ScreenReflectionEffect::new();
+		for is_reduced in [true, false] {
+			assert!(effect.ensure_passes(gl, is_reduced, true), "재질의 텍스처를 따르는 화면 공간 반사");
+		}
+		effect.destroy(gl);
+	});
 	let gl_error = unsafe { gl.get_error() };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
 	if let Ok(dump_path) = std::env::var("VANILLA_DUMP_PROGRAM_SOURCE") {
@@ -672,6 +815,22 @@ fn program_source_hash_matches_table() {
 		}
 		eprintln!("글을 씀: {}", dump_path.display());
 	}
+	// 조각 셰이더의 구조체. (아드레노는 highp 여도 16 비트 실수로 담는다. 자리와 깊이는 벡터나 행렬로 나른다, 새 구조체는 담는 값이 16 비트로 충분한지 보고 목록에 넣는다)
+	let mut unlisted_struct_names = BTreeSet::new();
+	// 표면의 자리, UV, 노멀, 보는 쪽은 짓는 글에서 구조체 밖에 있다. (surfacefield.rs)
+	let mut exact_field_names = Vec::new();
+	for (name, (_, fragment_source)) in source_table.iter() {
+		for (struct_name, struct_body) in read_struct_list(fragment_source) {
+			if !FRAGMENT_STRUCT_NAMES.contains(&struct_name) {
+				unlisted_struct_names.insert(struct_name);
+			}
+			if SURFACE_STRUCT_NAMES.contains(&struct_name) && has_exact_field(struct_body) {
+				exact_field_names.push(format!("{} {}", name, struct_name));
+			}
+		}
+	}
+	assert!(exact_field_names.is_empty(), "표면의 자리와 UV 와 노멀은 구조체에 담지 않음: {}", exact_field_names.join(", "));
+	assert!(unlisted_struct_names.is_empty(), "조각 셰이더의 구조체는 목록에 있는 것뿐 (아드레노의 16 비트 구조체): {:?}", unlisted_struct_names);
 	let table: BTreeMap<String, String> = source_table.iter().map(|(name, pair)| (name.clone(), read_pair_hash(pair))).collect();
 	let unique_count = table.values().collect::<BTreeSet<_>>().len();
 	eprintln!("프로그램 {} 개 (서로 다른 짝 {} 개)", table.len(), unique_count);
@@ -690,6 +849,19 @@ fn program_source_hash_matches_table() {
 		let different_list = read_different_names(&other_table, &table, "원본에 없음", "러스트에 없음");
 		eprintln!("두 엔진 해시가 다른 이름 {} 개{}", different_list.len(), if different_list.is_empty() { String::new() } else { format!(":\n  {}", different_list.join("\n  ")) });
 	}
+}
+
+//==============================================================================
+/// 구조체 찾기가 이름과 칸을 읽는다. (주석 속 낱말이나 이어진 이름은 구조체가 아니다)
+//==============================================================================
+#[test]
+fn struct_list_reads_names_and_fields() {
+	let source = "struct Surface {\n\tvec3 baseColor;\n\tvec2 uv1;\n};\nuniform float constructed;\nstruct  Ray{ float range; };\n// struct\n";
+	let struct_list = read_struct_list(source);
+	assert_eq!(struct_list.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["Surface", "Ray"]);
+	assert!(has_exact_field(struct_list[0].1));
+	assert!(!has_exact_field(struct_list[1].1));
+	assert!(!has_exact_field("\tvec3 diffuseNormal;\n\tfloat uvScale;\n"));
 }
 
 //==============================================================================

@@ -1,6 +1,6 @@
 //==============================================================================
 //! 공통 조명 셰이더 조각과 스킨 모형 꼴의 Lit 셰이더. (원본 graphics3d/litshader.js 와 같은 글)
-//! - 조명 조각은 셰이딩 모형이 같이 쓰는 꼴이다. 빛 하나(방향광, 점광, 스포트라이트)는 모두 Light 로 풀고, 간접광은 어느 길(반구, SH, 프로브, 라이트맵)이든 Indirect 로 풀어 모형 함수에 넘긴다.
+//! - 조명 조각은 셰이딩 모형이 같이 쓰는 꼴이다. 빛 하나(방향광, 점광, 스포트라이트)는 모두 방향, 색, 받는 몫으로 풀고, 간접광은 어느 길(반구, SH, 프로브, 라이트맵)이든 Indirect 로 풀어 모형 함수에 넘긴다.
 //!   유니티 URP 의 Light, SurfaceData, BRDFData, 고도 light() 의 자리와 같다. 새 간접광 길은 Indirect 를 채우는 쪽만 늘리고 모형 함수는 고치지 않는다.
 //! - evaluateDirect, evaluateIndirect 는 Lit(메탈릭 러프니스 PBR) 모형이다. GGX 분포, 스미스 가림, 슐릭 프레넬의 반사와 람베르트 확산이다.
 //! - 조각을 쓰는 셰이더는 둘이다. SkinnedModelRenderer 의 "vanilla/lit"(이 모듈, 유니폼만 쓰는 꼴)와 Renderer3D 메시 꼴의 "vanilla/litMesh"(meshshaders.rs, 프레임 블록과 재질 블록을 쓰는 꼴).
@@ -63,7 +63,7 @@ pub const MORPH_GLSL: &str = morph_glsl_source!();
 
 /// 표면, 빛, 간접광의 꼴. (모든 셰이딩 모형이 같은 꼴을 주고받는다, 원본 SURFACE_LIGHT_GLSL)
 /// - Surface: 재질과 꼭짓점을 푼 표면. baseColor 와 emission 은 선형, normal 은 노멀 맵을 건 월드 노멀, geometryNormal 은 그 앞의 월드 노멀, viewDirection 은 면에서 카메라 쪽 단위 벡터다.
-/// - Light: 빛 하나. direction 은 면에서 빛 쪽 단위 벡터, color 는 감쇠까지 곱한 빛의 세기, shadow 는 받는 몫(1 이면 가리지 않음)이다.
+/// - 빛 하나는 구조체가 아니라 셋으로 나른다. lightDirection 은 면에서 빛 쪽 단위 벡터, lightColor 는 감쇠까지 곱한 빛의 세기, lightShadow 는 받는 몫(1 이면 가리지 않음)이다. (구조체는 일부 GPU 가 16 비트로 담는다, surfacefield.rs)
 /// - Indirect: 간접광. diffuse 는 확산으로 받는 빛, specular 는 환경 BRDF 까지 곱한 반사빛(갖춘 길이 없으면 0), visibility 는 받는 몫(모서리 어둠)이다.
 macro_rules! surface_light_glsl {
 	() => {
@@ -82,11 +82,6 @@ macro_rules! surface_light_glsl {
 	float roughness;
 	float occlusion;
 	vec3 specularTint;
-};
-struct Light {
-	vec3 direction;
-	vec3 color;
-	float shadow;
 };
 struct Indirect {
 	vec3 diffuse;
@@ -133,8 +128,8 @@ pub(crate) use tangent_normal_glsl;
 macro_rules! lit_model_glsl {
 	() => {
 		"const float LIT_PI = 3.14159265;
-vec3 evaluateDirectWithCosine(Surface surface, Light light, float normalDotLight) {
-	vec3 halfVector = normalize(surface.viewDirection + light.direction);
+vec3 evaluateDirectWithCosine(Surface surface, vec3 lightDirection, vec3 lightColor, float lightShadow, float normalDotLight) {
+	vec3 halfVector = normalize(surface.viewDirection + lightDirection);
 	float normalDotView = max(dot(surface.normal, surface.viewDirection), 0.0001);
 	float normalDotHalf = max(dot(surface.normal, halfVector), 0.0);
 	float viewDotHalf = max(dot(surface.viewDirection, halfVector), 0.0);
@@ -148,10 +143,10 @@ vec3 evaluateDirectWithCosine(Surface surface, Light light, float normalDotLight
 	vec3 fresnel = fresnelBase + (vec3(1.0) - fresnelBase) * pow(1.0 - viewDotHalf, 5.0);
 	vec3 specular = fresnel * (distribution * geometryTerm / max(4.0 * normalDotView * normalDotLight, 0.0001));
 	vec3 diffuse = surface.baseColor * (1.0 - surface.metallic) * (vec3(1.0) - fresnel) / LIT_PI;
-	return (diffuse + specular) * light.color * normalDotLight * light.shadow;
+	return (diffuse + specular) * lightColor * normalDotLight * lightShadow;
 }
-vec3 evaluateDirect(Surface surface, Light light) {
-	return evaluateDirectWithCosine(surface, light, max(dot(surface.normal, light.direction), 0.0));
+vec3 evaluateDirect(Surface surface, vec3 lightDirection, vec3 lightColor, float lightShadow) {
+	return evaluateDirectWithCosine(surface, lightDirection, lightColor, lightShadow, max(dot(surface.normal, lightDirection), 0.0));
 }
 vec3 evaluateIndirect(Surface surface, Indirect indirect) {
 	return surface.baseColor * indirect.diffuse * indirect.visibility * surface.occlusion + indirect.specular * surface.occlusion;
@@ -191,14 +186,13 @@ pub(crate) use additional_light_uniform_glsl;
 macro_rules! additional_light_glsl {
 	() => {
 		"#ifdef LIT_POINT_LIGHTS
-Light readAdditionalLight(int index, Surface surface, float lightColorScale) {
-	Light light;
+void readAdditionalLight(int index, Surface surface, float lightColorScale, out vec3 lightDirection, out vec3 lightColor, out float lightShadow) {
 	vec3 toLight = pointLightPositions[index].xyz - surface.worldPosition;
 	float lightDistance = length(toLight);
 	float lightRange = pointLightPositions[index].w;
 	vec3 shape = pointLightShapes[index];
 	vec4 spot = pointLightSpots[index];
-	light.direction = toLight / max(lightDistance, 0.0001);
+	lightDirection = toLight / max(lightDistance, 0.0001);
 	float falloff = 1.0;
 	if (lightRange > 0.0) {
 		falloff = clamp(1.0 - pow(lightDistance / lightRange, shape.y), 0.0, 1.0);
@@ -209,28 +203,23 @@ Light readAdditionalLight(int index, Surface surface, float lightColorScale) {
 	}
 	if (spot.w > 0.5) {
 		vec2 cone = pointLightCones[index];
-		float angular = clamp(dot(spot.xyz, -light.direction) * cone.x + cone.y, 0.0, 1.0);
+		float angular = clamp(dot(spot.xyz, -lightDirection) * cone.x + cone.y, 0.0, 1.0);
 		falloff *= angular * angular;
 	}
-	light.color = pointLightColors[index] * falloff * lightColorScale;
-	light.shadow = 1.0;
+	lightColor = pointLightColors[index] * falloff * lightColorScale;
+	lightShadow = 1.0;
 #ifdef LIT_LOCAL_SHADOW
 	int shadowSlot = int(pointLightShadowSlots[index] + 0.5) - 1;
 	if (shadowSlot >= 0) {
-		light.shadow = readLocalShadow(shadowSlot, surface.worldPosition, surface.geometryNormal);
+		lightShadow = readLocalShadow(shadowSlot, surface.worldPosition, surface.geometryNormal);
 	}
 #endif
-	return light;
 }
 #endif
 vec3 readAdditionalLighting(Surface surface, float lightColorScale) {
 	vec3 lightSum = vec3(0.0);
 #ifdef LIT_FILL_LIGHT
-	Light fillLight;
-	fillLight.direction = -normalize(fillDirection);
-	fillLight.color = fillColor * lightColorScale;
-	fillLight.shadow = 1.0;
-	lightSum += evaluateDirect(surface, fillLight);
+	lightSum += evaluateDirect(surface, -normalize(fillDirection), fillColor * lightColorScale, 1.0);
 #endif
 #ifdef LIT_POINT_LIGHTS
 	int pointLightActiveMask = ~pointLightCulledMask & ((1 << pointLightCount) - 1);
@@ -241,10 +230,13 @@ vec3 readAdditionalLighting(Surface surface, float lightColorScale) {
 		if (((pointLightActiveMask >> index) & 1) == 0) {
 			continue;
 		}
-		Light light = readAdditionalLight(index, surface, lightColorScale);
+		vec3 lightDirection;
+		vec3 lightColor;
+		float lightShadow;
+		readAdditionalLight(index, surface, lightColorScale, lightDirection, lightColor, lightShadow);
 		float wrap = pointLightShapes[index].z;
-		float normalDotLight = max((dot(surface.normal, light.direction) + wrap) / (1.0 + wrap), 0.0);
-		lightSum += evaluateDirectWithCosine(surface, light, normalDotLight);
+		float normalDotLight = max((dot(surface.normal, lightDirection) + wrap) / (1.0 + wrap), 0.0);
+		lightSum += evaluateDirectWithCosine(surface, lightDirection, lightColor, lightShadow, normalDotLight);
 	}
 #endif
 	return lightSum;
@@ -333,14 +325,17 @@ pub(crate) use skinned_shadow_factor_glsl;
 /// 칸이나 꿰뚫음을 받을 때의 해 그림자 받기 글. (원본 SKINNED_SHADOW_REGION_FACTOR_GLSL)
 //==============================================================================
 pub(crate) fn read_skinned_shadow_region_glsl() -> String {
-	compose_skinned_shadow_region_glsl("float sampleShadowFactor()", "	// 장면 칸의 치우침은 칸을 켜지 않은 판과 같은 상수다.
+	compose_skinned_shadow_region_glsl("float sampleShadowFactor()", SKINNED_SHADOW_BIAS_GLSL, "readShadowRegion", "")
+}
+
+/// 장면 칸의 치우침. (칸을 켜지 않은 판과 같은 상수, 원본 SKINNED_SHADOW_BIAS_GLSL, 옛 겉모습의 메시 꼴 legacylitshader.rs 도 쓴다)
+pub(crate) const SKINNED_SHADOW_BIAS_GLSL: &str = "	// 장면 칸의 치우침은 칸을 켜지 않은 판과 같은 상수다.
 #ifdef SHADOW_FILTER_HARD
 	float bias = 0.0012;
 #else
 	float bias = 0.0018;
 #endif
-", "readShadowRegion", "")
-}
+";
 
 /// 스키닝 프래그먼트 셰이더. (metallic-roughness PBR + 장면 빛(LightEnvironment) + 섀도우 맵 + 거리 안개)
 /// - 노멀 매핑은 화면 공간 미분 기반 코탄젠트 프레임 사용. (탄젠트 어트리뷰트 불필요)
@@ -448,11 +443,7 @@ void main() {
 	}
 
 	// 해. (sunRadiance 는 장면 빛의 해 색 x π 라 확산이 baseColor x 해 색 x N.L 이 된다)
-	Light sun;
-	sun.direction = normalize(sunDirection);
-	sun.color = sunRadiance;
-	sun.shadow = shadowFactor;
-	vec3 color = evaluateDirect(surface, sun);
+	vec3 color = evaluateDirect(surface, normalize(sunDirection), sunRadiance, shadowFactor);
 #if defined(LIT_FILL_LIGHT) || defined(LIT_POINT_LIGHTS)
 	color += readAdditionalLighting(surface, LIT_PI);
 #endif
@@ -469,18 +460,18 @@ void main() {
 	outputColor = vec4(color, 1.0);
 }");
 
-/// 환경 바탕빛이나 반사를 켠 스킨 모형 꼴의 간접광. (원본 SKINNED_ENVIRONMENT_INDIRECT_GLSL, 바탕빛은 해 그림자 안에서 0.6 배 그대로, 반사는 줄이지 않는다)
-const SKINNED_INDIRECT_ANCHOR: &str = "	Indirect indirect;
+/// 환경 바탕빛이나 반사를 켠 스킨 모형 꼴의 간접광. (원본 SKINNED_ENVIRONMENT_INDIRECT_GLSL, 바탕빛은 해 그림자 안에서 0.6 배 그대로, 반사는 줄이지 않는다, 옛 겉모습의 메시 꼴 legacylitshader.rs 도 같은 글을 쓴다)
+pub(crate) const SKINNED_INDIRECT_ANCHOR: &str = "	Indirect indirect;
 	indirect.diffuse = mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5);
 	indirect.specular = vec3(0.0);
 	indirect.visibility = 0.6 + 0.4 * shadowFactor;
 ";
-const SKINNED_ENVIRONMENT_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5), 0.6 + 0.4 * shadowFactor, 1.0);
+pub(crate) const SKINNED_ENVIRONMENT_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, mix(groundColor, skyColor, surface.normal.y * 0.5 + 0.5), 0.6 + 0.4 * shadowFactor, 1.0);
 ";
 const SKINNED_FUNCTION_ANCHOR: &str = "// 섀도우. (품질 항목 shadowFilter 를 따른다,";
 
 /// 라이트맵을 켠 스킨 모형 꼴이 바꾸는 자리. (원본 SKINNED_LIGHTMAP_INDIRECT_GLSL, 두 번째 UV 를 꼭짓점 칸 vertexUv 의 zw 에서 넘긴다)
-const SKINNED_LIGHTMAP_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, vec3(0.0), 1.0, 1.0);
+pub(crate) const SKINNED_LIGHTMAP_INDIRECT_GLSL: &str = "	Indirect indirect = readEnvironmentIndirect(surface, vec3(0.0), 1.0, 1.0);
 ";
 const SKINNED_UV_INPUT_ANCHOR: &str = "in vec2 fragmentTextureCoordinate;\n";
 const SKINNED_SECOND_UV_ANCHOR: &str = "	surface.uv1 = fragmentTextureCoordinate;\n";

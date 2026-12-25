@@ -13,7 +13,7 @@
 //!   "Defines how deep light will penetrate inside the model for the shadow map occluder distance.", "A value of 1 means that exp(-1)=36% of the energy will remain after 1 meter."
 //==============================================================================
 use crate::graphics3d::environmentlight::replace_shader_anchor;
-use crate::graphics3d::humanskinrenderer::{skin_shadow_factor_glsl, read_skin_shadow_region_glsl};
+use crate::graphics3d::skinshader::{read_skin_shadow_region_glsl, skin_shadow_factor_glsl};
 use crate::graphics3d::litshader::{read_skinned_shadow_region_glsl, skinned_shadow_factor_glsl};
 
 
@@ -162,7 +162,7 @@ out vec4 characterLightSpacePosition;
 ";
 pub(crate) const CHARACTER_SHADOW_VERTEX_BODY_ANCHOR: &str = character_shadow_vertex_body_anchor!();
 pub(crate) const CHARACTER_SHADOW_VERTEX_BODY_GLSL: &str = concat!(character_shadow_vertex_body_anchor!(), character_shadow_vertex_write_glsl!());
-const CHARACTER_SHADOW_VERTEX_WRITE_GLSL: &str = character_shadow_vertex_write_glsl!();
+pub(crate) const CHARACTER_SHADOW_VERTEX_WRITE_GLSL: &str = character_shadow_vertex_write_glsl!();
 
 /// 해 그림자 받기. (SUN_SHADOW_CHUNK 를 대신한다, readShadow)
 pub(crate) const SHADOW_REGION_GLSL: &str = concat!(shadow_region_sample_glsl!(), "float readShadow() {
@@ -247,6 +247,20 @@ pub(crate) fn find_skinned_shadow_region(fragment_shader_source: &str) -> Option
 /// - `region_function_glsl`: 그 함수의 글. (readShadowRegion 이면 빈 글)
 //==============================================================================
 pub(crate) fn compose_skinned_shadow_region_glsl(signature: &str, bias_glsl: &str, region_function_name: &str, region_function_glsl: &str) -> String {
+	format!("{}{}", SKINNED_SHADOW_REGION_HEAD_GLSL, compose_shadow_region_factor_glsl(signature, bias_glsl, region_function_name, region_function_glsl))
+}
+
+//==============================================================================
+/// 장면 칸의 치우침이 상수인 해 그림자 받기 글. (원본 composeShadowRegionFactorGlsl, compose_skinned_shadow_region_glsl 에서 이름 잇기를 뺀 것, 공통 이름을 쓰는 메시 꼴의 옛 겉모습 Lit 도 쓴다)
+/// - 거르기 갈래는 SHADOW_FILTER_HARD, SHADOW_FILTER_PCSS 이고 칸 셈의 정의(TOON_NO_SHADOW_COMPARE, TOON_USES_SOFT_SHADOW)는 부르는 쪽이 앞에 둔다.
+///
+/// # 인자
+/// - `signature`: 받기 함수의 머리.
+/// - `bias_glsl`: 장면 칸의 치우침 줄. (float bias 를 정한다, 0 ~ 1 깊이)
+/// - `region_function_name`: 칸 하나의 받는 몫 함수 이름.
+/// - `region_function_glsl`: 그 함수의 글. (readShadowRegion 이면 빈 글)
+//==============================================================================
+pub(crate) fn compose_shadow_region_factor_glsl(signature: &str, bias_glsl: &str, region_function_name: &str, region_function_glsl: &str) -> String {
 	let factor_glsl = "@SIGNATURE@ {
 	vec4 region = vec4(0.0, 0.0, 1.0, 1.0);
 	vec4 filterSettings = vec4(0.0);
@@ -279,7 +293,7 @@ pub(crate) fn compose_skinned_shadow_region_glsl(signature: &str, bias_glsl: &st
 	return lit;
 }
 ".replace("@SIGNATURE@", signature).replace("@BIAS@", bias_glsl).replace("@REGION@", region_function_name);
-	format!("{}{}{}{}", SKINNED_SHADOW_REGION_HEAD_GLSL, shadow_region_sample_glsl!(), region_function_glsl, factor_glsl)
+	format!("{}{}{}", shadow_region_sample_glsl!(), region_function_glsl, factor_glsl)
 }
 
 //==============================================================================

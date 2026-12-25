@@ -70,6 +70,7 @@ use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, i
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, JointBlockBufferPool, JOINT_BLOCK_GLSL, MORPH_WEIGHT_VECTOR_COUNT};
+use crate::graphics3d::lightbakescene::LightBakeModel;
 use crate::graphics3d::materialbase::{CullMode, MeshMaterial};
 use crate::graphics3d::GlFramebuffer;
 use crate::graphics3d::shader::ShaderPassSources;
@@ -94,6 +95,10 @@ const LINE_CONTROL_TEXTURE_UNIT: u32 = 21;
 /// 알파 시험이 읽는 텍스처의 유닛. (알파 시험 선의 판만 쓴다, 툰 렌더러의 바탕 텍스처와 얼굴 그림자 맵과 같은 유닛)
 const LINE_BASE_COLOR_TEXTURE_UNIT: u32 = 4;
 const LINE_OPACITY_TEXTURE_UNIT: u32 = 20;
+/// 재질 판에 적는 텍스처의 유닛. (재질 텍스처를 읽는 선의 판만 쓴다, 바탕 텍스처는 위의 유닛 4, 툰 렌더러의 노멀 맵과 마스크와 그늘 색 텍스처와 같은 유닛)
+const LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT: u32 = 17;
+const LINE_GLOSSINESS_TEXTURE_UNIT: u32 = 18;
+const LINE_SPECULAR_TEXTURE_UNIT: u32 = 19;
 /// 선의 판 변형 번호의 모프 비트. (ensure_line_variant)
 pub(crate) const LINE_VARIANT_MORPH: usize = 1;
 /// 선의 판 변형 번호의 디졸브 비트.
@@ -102,10 +107,14 @@ pub(crate) const LINE_VARIANT_DISSOLVE: usize = 2;
 pub(crate) const LINE_VARIANT_DOUBLE_SIDED: usize = 4;
 /// 선의 판 변형 번호의 알파 시험 비트. (몸이 버리는 화소를 선의 판에서도 버린다)
 pub(crate) const LINE_VARIANT_ALPHA_TEST: usize = 8;
-/// 변형 번호의 수. (네 비트의 합)
-const LINE_VARIANT_COUNT: usize = 16;
+/// 선의 판 변형 번호의 재질 판 비트. (색 판이 둘인 프레임의 모든 그리기, 화면 공간 반사가 재질의 텍스처를 따르는 장면만)
+pub(crate) const LINE_VARIANT_MATERIAL_TARGET: usize = 16;
+/// 선의 판 변형 번호의 재질 텍스처 비트. (정면 반사율과 거칠기를 텍스처에서 읽어 재질 판에 적는다, 재질 판 비트와 같이 쓴다)
+pub(crate) const LINE_VARIANT_MATERIAL: usize = 32;
+/// 변형 번호의 수. (여섯 비트의 합)
+const LINE_VARIANT_COUNT: usize = 64;
 /// 갈래를 넣은 선의 판 프로그램이 읽는 텍스처의 유닛. (샘플러 이름, 유닛)
-const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 4] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT)];
+const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 7] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT), ("metallicRoughnessTexture", LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT), ("glossinessTexture", LINE_GLOSSINESS_TEXTURE_UNIT), ("specularTexture", LINE_SPECULAR_TEXTURE_UNIT)];
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -211,6 +220,14 @@ pub struct LineDrawOptions<'a> {
 	pub base_color_texture: Option<GlTexture>,
 	/// 면 버리기. (ToonDrawOptions 의 cull_mode 와 같은 것, None 이면 셰이더를 든 재질의 것, 재질도 없으면 Back, 원본 cullMode)
 	pub cull_mode: Option<CullMode>,
+	/// 화면 공간 반사를 섞는 몫. (ToonDrawOptions 의 screen_reflection 과 같은 것, 0 이하면 재질 판에 재질의 텍스처를 읽지 않는다, 기본 None, 원본 screenReflection)
+	pub screen_reflection: Option<f64>,
+	/// 재질 판에 적는 금속과 거칠기 텍스처. (None 이면 셰이더를 든 재질의 것, 스트리밍 텍스처면 지금 단계의 것을 준다)
+	pub metallic_roughness_texture: Option<GlTexture>,
+	/// 재질 판에 적는 글로시니스 텍스처. (None 이면 셰이더를 든 재질의 것)
+	pub glossiness_texture: Option<GlTexture>,
+	/// 재질 판에 적는 스페큘러 텍스처. (None 이면 셰이더를 든 재질의 것)
+	pub specular_texture: Option<GlTexture>,
 }
 
 impl Default for LineDrawOptions<'_> {
@@ -218,7 +235,7 @@ impl Default for LineDrawOptions<'_> {
 	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬, 디졸브 끔, 앞면만, 알파 시험 끔)
 	//==============================================================================
 	fn default() -> Self {
-		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0, mesh_material: None, alpha_cutoff: 0.0, alpha: 1.0, tint_color: [1.0; 4], base_color_texture: None, cull_mode: None }
+		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0, mesh_material: None, alpha_cutoff: 0.0, alpha: 1.0, tint_color: [1.0; 4], base_color_texture: None, screen_reflection: None, metallic_roughness_texture: None, glossiness_texture: None, specular_texture: None, cull_mode: None }
 	}
 }
 
@@ -292,6 +309,12 @@ pub struct LineTarget {
 	pub coverage_texture: Option<GlTexture>,
 	/// 이번 프레임의 길. (end_line_ids 가 정한다)
 	pub outline_path: OutlinePath,
+	/// 선의 판과 재질 판을 색 판 둘로 묶은 프레임버퍼. (재질 판을 처음 그릴 때 짓는다, 그 전에는 None, 원본 materialFramebuffer)
+	pub material_framebuffer: Option<GlFramebuffer>,
+	/// 재질 판. (RGBA8, rgb 정면 반사율, a 는 거칠기 7 비트와 금속인지 1 비트, 처음 그리기 전에는 None, 원본 materialTexture)
+	pub material_texture: Option<GlTexture>,
+	/// 이번 프레임에 재질 판을 그렸는지. (원본 isMaterialDrawn)
+	pub is_material_drawn: bool,
 	/// 선의 판 너비. (그리는 영역 x set_resolution_scale 의 몫, 픽셀)
 	pub width: i32,
 	/// 선의 판 높이. (그리는 영역 x set_resolution_scale 의 몫, 픽셀)
@@ -413,6 +436,8 @@ pub struct ScreenOutline {
 	crease_width: f64,
 	crease_opacity: f64,
 	resolution_scale: f64,
+	/// 이번 프레임의 선의 판을 몫과 상관없이 그리는 영역 크기로 그릴지. (그리기 줄이 정한다, 원본 #isFullResolutionRequired)
+	is_full_resolution_required: bool,
 	/// 선의 판 몫이 품질 항목 OutlineResolutionScale 을 따르는지. (처음 따름, set_resolution_scale 을 부르면 끈다)
 	is_resolution_scale_quality_following: bool,
 	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 begin_line_ids 에서 다시 건다)
@@ -425,6 +450,8 @@ pub struct ScreenOutline {
 	line_instance_origin: [f64; 3],
 	saved_state: Option<SavedState>,
 	is_drawing_line_ids: bool,
+	/// 이번 프레임에 재질 판을 같이 그리는지. (원본 #isMaterialDrawn, begin_line_ids_with_material)
+	is_material_drawn: bool,
 	instance_data: Vec<f32>,
 	/// 자동 인스턴싱 묶음 자리. (원본 #batchSlots, 그리기 줄이 프레임마다 같은 차례로 주고 값이 같으면 다시 올리지 않는다)
 	batch_slots: Vec<LineBatchSlot>,
@@ -661,6 +688,34 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 재질 판도 같이 적는 선의 판 셰이더 소스 반환. (원본 readMaterialProgramSources, 화면 공간 반사가 재질의 거칠기와 금속 텍스처를 따르는 프레임에 선의 판을 그리는 프로그램)
+	///
+	/// # 인자
+	/// - `is_textured`: 재질의 텍스처를 읽는 그리기인지. (false 면 그 프레임의 다른 그리기)
+	/// - `is_double_sided`: 뒷면을 그리는 재질인지.
+	/// - `is_alpha_tested`: 알파 문턱을 준 그리기인지.
+	/// - `is_morphed`: 모프 타깃도 거는지.
+	/// - `is_dissolved`: 디졸브도 넣는지.
+	///
+	/// # 돌려줌
+	/// (정점, 조각) 소스.
+	///
+	/// # 예제
+	/// 거칠기 텍스처를 쓰는 바닥을 비추는 장면의 선의 판을 미리 링크할 목록에 넣기
+	/// ```rust
+	/// use vanilla::ScreenOutline;
+	///
+	/// let (vertex_source, fragment_source) = ScreenOutline::read_material_program_sources(true, false, false, false, false);
+	/// assert!(vertex_source.contains("materialUv"));
+	/// assert!(fragment_source.contains("metallicRoughnessTexture"));
+	/// ```
+	//==============================================================================
+	pub fn read_material_program_sources(is_textured: bool, is_double_sided: bool, is_alpha_tested: bool, is_morphed: bool, is_dissolved: bool) -> (String, String) {
+		let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, is_double_sided, is_alpha_tested) | LINE_VARIANT_MATERIAL_TARGET | if is_textured { LINE_VARIANT_MATERIAL } else { 0 });
+		(vertex_shader.into_owned(), fragment_shader.into_owned())
+	}
+
+	//==============================================================================
 	/// 생성. (아홉 프로그램과 빈 버텍스 어레이를 짓는다, 선의 판은 첫 begin_line_ids 에서, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -721,6 +776,7 @@ impl ScreenOutline {
 			crease_width: 1.0,
 			crease_opacity: 1.0,
 			resolution_scale: 1.0,
+			is_full_resolution_required: false,
 			is_resolution_scale_quality_following: true,
 			applied_quality_change_serial: Cell::new(None),
 			is_hdr_output: false,
@@ -729,6 +785,7 @@ impl ScreenOutline {
 			line_instance_origin: [0.0; 3],
 			saved_state: None,
 			is_drawing_line_ids: false,
+			is_material_drawn: false,
 			instance_data: Vec::new(),
 			batch_slots: Vec::new(),
 			line_uniform_values: Cell::new([f32::NAN; 4]),
@@ -999,6 +1056,14 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 다음 선의 판을 몫과 상관없이 그리는 영역 크기로 그릴지 설정. (그리기 줄이 프레임마다 부른다, 원본 setFullResolutionRequired)
+	/// - 모서리 어둠은 몸의 화소와 선의 판의 화소가 하나씩 짝이라 줄인 선의 판에서는 몸이 다른 자리의 값을 읽어 어둠이 사라진다.
+	//==============================================================================
+	pub(crate) fn set_full_resolution_required(&mut self, is_required: bool) {
+		self.is_full_resolution_required = is_required;
+	}
+
+	//==============================================================================
 	/// 선의 판 해상도 몫 걸기. (따름을 건드리지 않는다, set_resolution_scale 과 품질 따름이 같이 쓴다)
 	//==============================================================================
 	fn apply_resolution_scale(&mut self, resolution_scale: f64) {
@@ -1169,6 +1234,37 @@ impl ScreenOutline {
 	/// 선의 판을 짓지 못했으면 false. (그때 draw_mesh 는 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn begin_line_ids_with_render_origin(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> bool {
+		self.begin_line_ids_with_material(gl, view_matrix, projection_matrix, render_origin, false)
+	}
+
+	//==============================================================================
+	/// 재질 판도 같이 그릴지 정해 번호 그리기 시작. (begin_line_ids_with_render_origin 과 같고, 원본 beginLineIds 의 넷째 인자)
+	/// - 화면 공간 반사가 재질의 거칠기와 금속 텍스처를 따르는 프레임에 그리기 줄이 켠다. 재질 판(LineTarget 의 material_texture)의 rgb 는 정면 반사율, a 는 거칠기 7 비트와 금속인지 1 비트다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `view_matrix`: 보기 행렬. (render_origin 을 주면 그 원점을 뺀 점을 받는 것)
+	/// - `projection_matrix`: 투영 행렬. (원근이나 직교)
+	/// - `render_origin`: 렌더 원점. (None 이면 월드 원점)
+	/// - `is_material_drawn`: 재질 판도 같이 그릴지.
+	///
+	/// # 돌려줌
+	/// 선의 판을 짓지 못했으면 false. (그때 draw_mesh 는 아무것도 하지 않는다)
+	///
+	/// # 예제
+	/// 그리기 줄 없이 재질의 텍스처를 따르는 화면 공간 반사의 판을 그리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, LineDrawOptions, LitMaterial, Matrix4, ScreenOutline, ToonMesh};
+	///
+	/// fn draw_floor_line(gl: &GlContext, screen_outline: &mut ScreenOutline, floor_mesh: &ToonMesh, floor_material: &LitMaterial, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
+	/// 	if screen_outline.begin_line_ids_with_material(gl, view_matrix, projection_matrix, None, true) {
+	/// 		screen_outline.draw_mesh(gl, floor_mesh, &Matrix4::create_identity(), 1, LineDrawOptions { mesh_material: Some(floor_material), ..LineDrawOptions::default() });
+	/// 		screen_outline.end_line_ids(gl);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn begin_line_ids_with_material(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>, is_material_drawn: bool) -> bool {
 		self.follow_quality_settings();
 		self.render_origin = render_origin;
 		let mut viewport = [0i32; 4];
@@ -1188,16 +1284,22 @@ impl ScreenOutline {
 		self.drawn_distance_count = 0;
 		let width = viewport[2].max(1);
 		let height = viewport[3].max(1);
-		let line_width = ((width as f64 * self.resolution_scale).ceil() as i32).max(1);
-		let line_height = ((height as f64 * self.resolution_scale).ceil() as i32).max(1);
-		let (framebuffer, target_width, target_height) = match self.read_line_target(gl, line_width, line_height, line_width, line_height) {
-			Some(line_target) => {
-				(line_target.framebuffer, line_target.width, line_target.height)
-			}
-			None => {
-				return false;
-			}
+		let resolution_scale = if self.is_full_resolution_required { 1.0 } else { self.resolution_scale };
+		let line_width = ((width as f64 * resolution_scale).ceil() as i32).max(1);
+		let line_height = ((height as f64 * resolution_scale).ceil() as i32).max(1);
+		if self.read_line_target(gl, line_width, line_height, line_width, line_height).is_none() {
+			return false;
+		}
+		let Some(line_target) = self.line_target.as_mut() else {
+			return false;
 		};
+		if is_material_drawn && !ScreenOutline::read_material_target(gl, line_target) {
+			return false;
+		}
+		line_target.is_material_drawn = is_material_drawn;
+		let framebuffer = line_target.material_framebuffer.filter(|_| is_material_drawn).unwrap_or(line_target.framebuffer);
+		let (target_width, target_height) = (line_target.width, line_target.height);
+		self.is_material_drawn = is_material_drawn;
 		self.save_state(gl);
 		self.is_drawing_line_ids = true;
 		unsafe {
@@ -1502,14 +1604,16 @@ impl ScreenOutline {
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
 		let is_dissolved = dissolve.read_amount() > 0.0;
-		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff);
+		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, self.is_material_drawn);
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
+		let is_material_textured = surface_variant & LINE_VARIANT_MATERIAL != 0;
 		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
 		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
-		if is_variant && (is_alpha_tested || is_dissolved && dissolve.read_mask_texture().is_none()) {
+		if is_variant && (is_alpha_tested || is_material_textured || is_dissolved && dissolve.read_mask_texture().is_none()) {
 			self.ensure_white_texture(gl);
 		}
 		let white_texture = self.white_texture;
+		let color_space = self.color_space;
 		let view_projection_matrix = self.line_view_projection_matrix;
 		let mut line_variant = if is_variant { self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok()) } else { None };
 		if let Some(line_variant) = line_variant.as_mut() {
@@ -1528,6 +1632,9 @@ impl ScreenOutline {
 			}
 			if is_alpha_tested {
 				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, mesh, &options, white_texture);
+			}
+			if is_material_textured {
+				ScreenOutline::upload_line_material_uniforms(gl, &line_variant.program, &options, color_space, white_texture);
 			}
 		}
 		let is_skinned = mesh.is_skinned() && options.joint_matrices.is_some();
@@ -1651,7 +1758,7 @@ impl ScreenOutline {
 					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
 				}
 				Err(error) => {
-					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
+					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
 					Err(error)
 				}
 			});
@@ -1821,13 +1928,16 @@ impl ScreenOutline {
 		let mut opacity_texture = None;
 		if let Some(mesh_material) = options.mesh_material {
 			opacity *= mesh_material.read_mesh_opacity();
+			let mut material_texture = None;
 			for (uniform_name, texture) in mesh_material.read_mesh_texture_list() {
 				match uniform_name.as_ref() {
-					"baseColorTexture" => base_color_texture = base_color_texture.or(texture),
+					// 알파 칸에 담은 오파시티 맵(SkinMaterial)은 바탕색 텍스처의 자리로 읽는다. (이 판은 그 텍스처의 알파만 읽는다)
+					"baseColorTexture" | "opacityAlphaTexture" => material_texture = texture,
 					"opacityTexture" => opacity_texture = texture,
 					_ => {}
 				}
 			}
+			base_color_texture = base_color_texture.or(material_texture);
 		}
 		else if base_color_texture.is_some() {
 			box_projection_scale = options.box_projection_scale.max(0.0);
@@ -1839,6 +1949,35 @@ impl ScreenOutline {
 		}
 		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, base_color_texture.or(white_texture));
 		ScreenOutline::bind_line_texture(gl, LINE_OPACITY_TEXTURE_UNIT, opacity_texture.or(white_texture));
+	}
+
+	//==============================================================================
+	/// 재질 판 유니폼 올리기와 텍스처 묶기. (원본 uploadLineMaterialUniforms, 그 프로그램을 쓴 뒤, 값은 read_draw_reflector 와 같은 재질 값이고 텍스처와 텍스처 좌표는 몸과 같다)
+	//==============================================================================
+	fn upload_line_material_uniforms(gl: &GlContext, line_program: &ShaderProgram, options: &LineDrawOptions, color_space: ColorSpace, white_texture: Option<GlTexture>) {
+		let Some(mesh_material) = options.mesh_material else {
+			return;
+		};
+		let uv_transform = options.uv_transform;
+		let surface = mesh_material.read_light_bake_material();
+		let textures = read_reflector_textures(mesh_material);
+		// 바탕 텍스처를 푸는 길은 몸과 같다. (감마 색 공간은 그대로 읽히는 텍스처만 빼고 2.2, 선형 색 공간은 값 그대로 올린 텍스처만 sRGB)
+		let mut block_values = [0.0f32; 32];
+		mesh_material.write_mesh_material_block(&mut block_values);
+		let encoded_value = block_values[22];
+		let decode_value = match color_space {
+			ColorSpace::Linear => if encoded_value > 1.5 { 2.0 } else { 0.0 },
+			ColorSpace::Gamma => if encoded_value > 0.5 { 1.0 } else { 0.0 },
+		};
+		unsafe {
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "materialUvTransform").as_ref(), uv_transform[0], uv_transform[1], uv_transform[2], uv_transform[3]);
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "materialBaseColor").as_ref(), surface.base_color[0], surface.base_color[1], surface.base_color[2], if textures.base_color_texture.is_some() { decode_value } else { 0.0 });
+			gl.uniform_3_f64(line_program.get_uniform_location(gl, "materialFactors").as_ref(), surface.metallic, surface.roughness, if textures.glossiness_texture.is_some() { 1.0 } else { 0.0 });
+		}
+		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, options.base_color_texture.or(textures.base_color_texture).or(white_texture));
+		ScreenOutline::bind_line_texture(gl, LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT, options.metallic_roughness_texture.or(textures.metallic_roughness_texture).or(white_texture));
+		ScreenOutline::bind_line_texture(gl, LINE_GLOSSINESS_TEXTURE_UNIT, options.glossiness_texture.or(textures.glossiness_texture).or(white_texture));
+		ScreenOutline::bind_line_texture(gl, LINE_SPECULAR_TEXTURE_UNIT, options.specular_texture.or(textures.specular_texture).or(white_texture));
 	}
 
 	//==============================================================================
@@ -2370,6 +2509,9 @@ impl ScreenOutline {
 				coverage_framebuffer: None,
 				coverage_texture: None,
 				outline_path: OutlinePath::None,
+				material_framebuffer: None,
+				material_texture: None,
+				is_material_drawn: false,
 				width,
 				height,
 				jump_flood_width,
@@ -2381,6 +2523,43 @@ impl ScreenOutline {
 			}
 			Some(line_target)
 		}
+	}
+
+	//==============================================================================
+	/// 재질 판 짓기. (원본 readMaterialTarget, RGBA8, 선의 판과 같은 크기, 선의 판과 재질 판을 색 판 둘로 묶은 프레임버퍼, 처음 재질 판을 그릴 때 한 번)
+	///
+	/// # 돌려줌
+	/// 판이 있으면 true. (짓지 못하면 false)
+	//==============================================================================
+	fn read_material_target(gl: &GlContext, line_target: &mut LineTarget) -> bool {
+		if line_target.material_texture.is_some() {
+			return true;
+		}
+		unsafe {
+			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
+			let previous_texture = crate::graphics3d::read_texture_binding(gl);
+			let material_texture = ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, line_target.width, line_target.height);
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
+			let Some(material_texture) = material_texture else {
+				return false;
+			};
+			let Some((framebuffer, _)) = ScreenOutline::create_target_framebuffer(gl, line_target.line_texture, Some(line_target.depth_texture)) else {
+				crate::core::glstatecache::delete_texture(gl, material_texture);
+				return false;
+			};
+			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT1, glow::TEXTURE_2D, Some(material_texture), 0);
+			gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
+			let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
+			if !is_complete {
+				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
+				crate::core::glstatecache::delete_texture(gl, material_texture);
+				return false;
+			}
+			line_target.material_framebuffer = Some(framebuffer);
+			line_target.material_texture = Some(material_texture);
+		}
+		true
 	}
 
 	//==============================================================================
@@ -2524,6 +2703,12 @@ impl ScreenOutline {
 			}
 			if let Some(coverage_texture) = line_target.coverage_texture {
 				crate::core::glstatecache::delete_texture(gl, coverage_texture);
+			}
+			if let Some(material_framebuffer) = line_target.material_framebuffer {
+				crate::core::glstatecache::delete_framebuffer(gl, material_framebuffer);
+			}
+			if let Some(material_texture) = line_target.material_texture {
+				crate::core::glstatecache::delete_texture(gl, material_texture);
 			}
 		}
 	}
@@ -2740,14 +2925,63 @@ fn read_line_alpha_cutoff(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff
 /// 그리기 꼴이 고르는 선의 판의 양면과 알파 시험 비트. (원본 readLineSurfaceVariant, 몸이 뒷면을 그리거나 화소를 버리는 것과 같은 조건, 그리기 줄의 묶기와 미리 짓기도 읽는다)
 /// - 양면은 몸의 면 버리기(cull_mode)가 Back 이 아닐 때다.
 /// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다.
+/// - 재질 판을 같이 그리는 프레임(is_material_drawn)이면 재질 판 비트를 더하고, 반사에 드는 텍스처가 있는 재질이면(screen_reflection 을 0 으로 끈 그리기는 빼고) 재질 텍스처 비트도 더한다.
 //==============================================================================
-pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64) -> usize {
-	read_line_variant_index(false, false, cull_mode != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0)
+pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64, screen_reflection: Option<f64>, is_material_drawn: bool) -> usize {
+	let surface_variant = read_line_variant_index(false, false, cull_mode != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0);
+	if !is_material_drawn {
+		return surface_variant;
+	}
+	let is_textured = !screen_reflection.is_some_and(|strength| strength <= 0.0) && mesh_material.is_some_and(|mesh_material| read_reflector_textures(mesh_material).is_textured);
+	surface_variant | LINE_VARIANT_MATERIAL_TARGET | if is_textured { LINE_VARIANT_MATERIAL } else { 0 }
+}
+
+/// 재질에서 화면 공간 반사에 드는 텍스처. (원본 readReflectorTextures 의 돌려줌)
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReflectorTextures {
+	/// 하나라도 있는지.
+	pub(crate) is_textured: bool,
+	/// 거칠기를 정하는 텍스처가 있는지.
+	pub(crate) is_roughness_textured: bool,
+	pub(crate) base_color_texture: Option<GlTexture>,
+	pub(crate) metallic_roughness_texture: Option<GlTexture>,
+	pub(crate) glossiness_texture: Option<GlTexture>,
+	pub(crate) specular_texture: Option<GlTexture>,
+}
+
+//==============================================================================
+/// 재질에서 화면 공간 반사에 드는 텍스처 읽기. (원본 readReflectorTextures, LitMaterial 이 아니면 없는 것)
+/// - 거칠기는 금속과 거칠기 텍스처(G)와 글로시니스 텍스처, 정면 반사율은 금속(B)과 스페큘러 텍스처, 금속이면 바탕 텍스처가 정한다. 비금속의 바탕 텍스처는 반사에 들지 않아 세지 않는다.
+/// - 원본은 재질마다 기억하고, 러스트는 텍스처 키워드를 켠 재질만 목록을 읽는다.
+//==============================================================================
+pub(crate) fn read_reflector_textures(mesh_material: &dyn MeshMaterial) -> ReflectorTextures {
+	let mut textures = ReflectorTextures::default();
+	let material_base = mesh_material.get_material_base();
+	if !["metallicRoughnessTexture", "glossinessTexture", "specularTexture", "baseTexture"].iter().any(|keyword| material_base.is_keyword_enabled(keyword)) {
+		return textures;
+	}
+	let surface = mesh_material.read_light_bake_material();
+	if surface.model != LightBakeModel::Lit {
+		return textures;
+	}
+	for (uniform_name, texture) in mesh_material.read_mesh_texture_list() {
+		match uniform_name.as_ref() {
+			"baseColorTexture" => textures.base_color_texture = texture,
+			"metallicRoughnessTexture" => textures.metallic_roughness_texture = texture,
+			"glossinessTexture" => textures.glossiness_texture = texture,
+			"specularTexture" => textures.specular_texture = texture,
+			_ => {}
+		}
+	}
+	textures.is_roughness_textured = textures.metallic_roughness_texture.is_some() || textures.glossiness_texture.is_some();
+	textures.is_textured = textures.is_roughness_textured || textures.specular_texture.is_some() || (surface.metallic > 0.0 && textures.base_color_texture.is_some());
+	textures
 }
 
 //==============================================================================
 /// 선의 판 변형의 (정점, 조각) 소스. (원본 composeLineVertexShader 와 composeLineFragmentShader)
-/// - 모프와 디졸브는 지어 둔 글이고, 양면과 알파 시험은 그 글에 갈래의 글을 끼운다. (켜지 않으면 글이 바이트까지 그대로다)
+/// - 모프와 디졸브는 지어 둔 글이고, 양면과 알파 시험과 재질 판은 그 글에 갈래의 글을 끼운다. (켜지 않으면 글이 바이트까지 그대로다)
+/// - 재질 판을 같이 그리는 프레임의 프로그램은 모두 둘째 색 판에도 적는다. 재질의 텍스처를 읽지 않는 것은 거칠기 1 이다. (색 판이 둘인 프레임버퍼에는 모든 프로그램이 둘 다 적어야 한다)
 //==============================================================================
 fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
 	let is_morphed = variant_index & LINE_VARIANT_MORPH != 0;
@@ -2771,6 +3005,17 @@ fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'s
 		let dissolve_lines = if is_dissolved { "\tapplyDissolve(readDissolveValue());\n" } else { "" };
 		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", ALPHA_TEST_FRAGMENT_GLSL, dissolve_head, dissolve_lines);
 		fragment_shader = Cow::Owned(LINE_FRAGMENT_SHADER.replacen("void main() {\n", &fragment_text, 1));
+	}
+	let is_material_textured = variant_index & LINE_VARIANT_MATERIAL != 0;
+	if is_material_textured {
+		let uv_line = if is_dissolved || is_alpha_tested { "" } else { "in vec4 vertexUv;\n" };
+		vertex_shader = Cow::Owned(vertex_shader.replacen(JOINT_BLOCK_GLSL, &format!("{}out vec2 materialUv;\n{}", uv_line, JOINT_BLOCK_GLSL), 1).replacen("\tmat4 skinMatrix = readSkinMatrix();\n", "\tmaterialUv = vertexUv.xy;\n\tmat4 skinMatrix = readSkinMatrix();\n", 1));
+		let base_color_line = if is_alpha_tested { "" } else { "uniform sampler2D baseColorTexture;\n" };
+		fragment_shader = Cow::Owned(fragment_shader.replacen("void main() {\n", &format!("{}{}void main() {{\n\tvec4 material = readMaterial();\n", base_color_line, MATERIAL_FRAGMENT_GLSL), 1));
+	}
+	if variant_index & LINE_VARIANT_MATERIAL_TARGET != 0 {
+		let material_value = if is_material_textured { "material" } else { "vec4(0.0, 0.0, 0.0, 127.0 / 255.0)" };
+		fragment_shader = Cow::Owned(fragment_shader.replacen("out vec4 fragmentLine;\n", "layout(location = 0) out vec4 fragmentLine;\nlayout(location = 1) out vec4 fragmentMaterial;\n", 1).replacen("(highPart + lineFlags * 64.0) / 255.0);\n", &format!("(highPart + lineFlags * 64.0) / 255.0);\n\tfragmentMaterial = {};\n", material_value), 1));
 	}
 	if variant_index & LINE_VARIANT_DOUBLE_SIDED != 0 {
 		fragment_shader = Cow::Owned(fragment_shader.replacen("normalize(worldNormal)", "normalize(gl_FrontFacing ? worldNormal : -worldNormal)", 1));
@@ -2817,6 +3062,34 @@ float readAlphaTestOpacity() {
 		uv = boxUv * alphaTestSettings.z * alphaTestUvTransform.zw + alphaTestUvTransform.xy;
 	}
 	return alphaTestSettings.y * alphaTestTint * texture(baseColorTexture, uv).a * texture(opacityTexture, uv).r;
+}
+";
+
+/// 재질 판에 적을 값을 텍스처에서 읽는 조각 셰이더 글. (원본 MATERIAL_FRAGMENT_GLSL, rgb 정면 반사율, a 는 거칠기 7 비트와 금속인지 1 비트, 재질 텍스처를 읽는 선의 판만)
+/// - 몸(meshshaders.rs 의 readSurface)과 같은 텍스처와 텍스처 좌표다. 금속은 바탕색이 반사율이라 바탕 텍스처도 읽는다. 주지 않은 텍스처는 흰 텍스처다.
+/// - 꼭짓점 색, 틴트, 재질의 표면 조각이 바꾼 값은 들지 않는다. (알파 시험과 같다)
+/// - materialBaseColor 의 w 는 바탕 텍스처를 푸는 길이다. (0 그대로, 1 감마 2.2, 2 sRGB) materialFactors 는 금속, 거칠기, 글로시니스 텍스처를 쓰는지다.
+const MATERIAL_FRAGMENT_GLSL: &str = "in vec2 materialUv;
+uniform sampler2D metallicRoughnessTexture;
+uniform sampler2D glossinessTexture;
+uniform sampler2D specularTexture;
+uniform vec4 materialUvTransform;
+uniform vec4 materialBaseColor;
+uniform vec3 materialFactors;
+vec4 readMaterial() {
+	vec2 uv = materialUv * materialUvTransform.zw + materialUvTransform.xy;
+	vec3 color = texture(baseColorTexture, uv).rgb;
+	if (materialBaseColor.w > 1.5) {
+		color = mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), color));
+	}
+	else if (materialBaseColor.w > 0.5) {
+		color = pow(color, vec3(2.2));
+	}
+	vec4 metallicRoughness = texture(metallicRoughnessTexture, uv);
+	float roughness = clamp(materialFactors.y * (1.0 - materialFactors.z * texture(glossinessTexture, uv).r) * metallicRoughness.g, 0.0, 1.0);
+	float metallic = clamp(materialFactors.x * metallicRoughness.b, 0.0, 1.0);
+	vec3 reflectance = mix(0.04 * texture(specularTexture, uv).rgb, clamp(materialBaseColor.rgb * color, 0.0, 1.0), metallic);
+	return vec4(reflectance, (floor(roughness * 127.0 + 0.5) + (metallic >= 0.5 ? 128.0 : 0.0)) / 255.0);
 }
 ";
 
@@ -2912,6 +3185,8 @@ void main() {
 //   거기에 여유 배율(setDepthMargin)을 곱한다. 두 면이 나란한 턱은 꺾임 몫이 0 이라 화소 한 칸보다 낮아도 잡힌다.
 // - 꺾임 선: 같은 번호이고 떨어지지 않았는데 두 노멀이 꺾임 각보다 더 벌어짐. (비스듬한 면과 둥근 면은 접평면 안이라 바깥 선으로 잡히지 않는다)
 // - 경계를 보는 함수(readPixel, readEdge)는 가는 선의 씨앗 쪽 판 셰이더와 같이 쓴다. (LINE_EDGE_SHADER_PART)
+// - 화소 하나의 값은 구조체가 아니라 벡터 셋으로 나른다. (번호와 꼴과 화소 한 칸의 길이와 깊이 오차, 노멀, 자리)
+//   아드레노(갤럭시 Z 폴드3 의 Adreno 660, 크롬 159)는 조각 셰이더의 구조체를 highp 여도 16 비트 실수로 담는다. 자리가 230 이면 0.125 씩 뭉개져 이어진 면이 떨어진 것으로 잡히고 면 위에 검은 줄이 낀다. 벡터와 행렬은 32 비트 그대로다.
 const SEED_FRAGMENT_SHADER: &str = "#version 300 es
 precision highp float;
 precision highp int;
@@ -2927,14 +3202,6 @@ uniform float creaseCosine;
 const float NORMAL_ERROR = 0.0165;
 const float DEPTH_STEP = 1.0 / 16777215.0;
 const ivec2 SIDES[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-struct LinePixel {
-	float id;
-	float flags;
-	vec3 normal;
-	vec3 position;
-	float footprint;
-	float depthError;
-};
 vec3 readNormal(vec2 encoded) {
 	vec2 folded = encoded * 2.0 - 1.0;
 	vec3 normal = vec3(folded.x, 1.0 - abs(folded.x) - abs(folded.y), folded.y);
@@ -2943,28 +3210,29 @@ vec3 readNormal(vec2 encoded) {
 	normal.z += normal.z >= 0.0 ? -fold : fold;
 	return normalize(normal);
 }
-LinePixel readPixel(ivec2 pixel, vec2 size) {
+void readPixel(ivec2 pixel, vec2 size, out vec4 values, out vec3 normal, out vec3 position) {
 	vec4 value = texelFetch(lineTexture, pixel, 0);
 	float highPart = floor(value.a * 255.0 + 0.5);
-	LinePixel result;
-	result.id = floor(value.b * 255.0 + 0.5) + mod(highPart, 64.0) * 256.0;
-	result.flags = floor(highPart / 64.0);
-	result.normal = normalize(viewRotation * readNormal(value.rg));
+	float id = floor(value.b * 255.0 + 0.5) + mod(highPart, 64.0) * 256.0;
+	float flags = floor(highPart / 64.0);
+	normal = normalize(viewRotation * readNormal(value.rg));
+	float footprint;
+	float depthError;
 	float clipDepth = texelFetch(depthTexture, pixel, 0).r * 2.0 - 1.0;
 	vec2 clipPoint = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
 	if (isPerspective > 0.5) {
 		float viewZ = -projectionDepth.y / (clipDepth + projectionDepth.x);
-		result.position = vec3(-viewZ * (clipPoint.x + projectionScale.z) / projectionScale.x, -viewZ * (clipPoint.y + projectionScale.w) / projectionScale.y, viewZ);
-		result.footprint = -viewZ * 2.0 / (projectionScale.y * size.y);
-		result.depthError = DEPTH_STEP * viewZ * viewZ / abs(projectionDepth.y) * length(result.position) / max(-viewZ, 1e-6);
+		position = vec3(-viewZ * (clipPoint.x + projectionScale.z) / projectionScale.x, -viewZ * (clipPoint.y + projectionScale.w) / projectionScale.y, viewZ);
+		footprint = -viewZ * 2.0 / (projectionScale.y * size.y);
+		depthError = DEPTH_STEP * viewZ * viewZ / abs(projectionDepth.y) * length(position) / max(-viewZ, 1e-6);
 	}
 	else {
 		float viewZ = (clipDepth - projectionDepth.y) / projectionDepth.x;
-		result.position = vec3((clipPoint.x - projectionDepth.z) / projectionScale.x, (clipPoint.y - projectionDepth.w) / projectionScale.y, viewZ);
-		result.footprint = 2.0 / (projectionScale.y * size.y);
-		result.depthError = DEPTH_STEP / abs(projectionDepth.x);
+		position = vec3((clipPoint.x - projectionDepth.z) / projectionScale.x, (clipPoint.y - projectionDepth.w) / projectionScale.y, viewZ);
+		footprint = 2.0 / (projectionScale.y * size.y);
+		depthError = DEPTH_STEP / abs(projectionDepth.x);
 	}
-	return result;
+	values = vec4(id, flags, footprint, depthError);
 }
 bool hasContour(float flags) {
 	return flags >= 1.5;
@@ -2972,33 +3240,28 @@ bool hasContour(float flags) {
 bool hasCrease(float flags) {
 	return mod(flags, 2.0) > 0.5;
 }
-int readEdge(LinePixel first, LinePixel second) {
-	if (first.id < 0.5 && second.id < 0.5) {
+int readEdge(vec4 first, vec3 firstNormal, vec3 firstPosition, vec4 second, vec3 secondNormal, vec3 secondPosition) {
+	if (first.x < 0.5 && second.x < 0.5) {
 		return 0;
 	}
-	bool isFirstNearer = second.id < 0.5 || (first.id > 0.5 && first.position.z >= second.position.z);
-	float nearFlags = isFirstNearer ? first.flags : second.flags;
-	float farId = isFirstNearer ? second.id : first.id;
-	if (farId < 0.5) {
+	bool isFirstNearer = second.x < 0.5 || (first.x > 0.5 && firstPosition.z >= secondPosition.z);
+	vec4 nearPixel = isFirstNearer ? first : second;
+	vec4 farPixel = isFirstNearer ? second : first;
+	float nearFlags = nearPixel.y;
+	if (farPixel.x < 0.5) {
 		return hasContour(nearFlags) ? 2 : 0;
 	}
-	LinePixel nearPixel = first;
-	LinePixel farPixel = second;
-	if (!isFirstNearer) {
-		nearPixel = second;
-		farPixel = first;
-	}
-	vec3 offset = nearPixel.position - farPixel.position;
-	float planeDistance = abs(dot(offset, farPixel.normal));
-	float pixelError = length(offset) * NORMAL_ERROR + nearPixel.footprint * length(cross(nearPixel.normal, farPixel.normal)) + nearPixel.depthError + farPixel.depthError;
+	vec3 offset = firstPosition - secondPosition;
+	float planeDistance = abs(dot(offset, isFirstNearer ? secondNormal : firstNormal));
+	float pixelError = length(offset) * NORMAL_ERROR + nearPixel.z * length(cross(firstNormal, secondNormal)) + nearPixel.w + farPixel.w;
 	bool isSeparated = planeDistance > depthThreshold + depthMargin * pixelError;
 	if (isSeparated) {
 		return hasContour(nearFlags) ? 2 : 0;
 	}
-	if (abs(first.id - second.id) > 0.5) {
-		return hasContour(first.flags) || hasContour(second.flags) ? 2 : 0;
+	if (abs(first.x - second.x) > 0.5) {
+		return hasContour(first.y) || hasContour(second.y) ? 2 : 0;
 	}
-	if (hasCrease(nearFlags) && dot(first.normal, second.normal) < creaseCosine) {
+	if (hasCrease(nearFlags) && dot(firstNormal, secondNormal) < creaseCosine) {
 		return 1;
 	}
 	return 0;
@@ -3009,7 +3272,10 @@ void main() {
 	ivec2 size = textureSize(lineTexture, 0);
 	vec2 sizeValue = vec2(size);
 	ivec2 pixel = ivec2(gl_FragCoord.xy);
-	LinePixel center = readPixel(pixel, sizeValue);
+	vec4 center;
+	vec3 centerNormal;
+	vec3 centerPosition;
+	readPixel(pixel, sizeValue, center, centerNormal, centerPosition);
 	uvec2 contourSeed = uvec2(NO_SEED);
 	uvec2 creaseSeed = uvec2(NO_SEED);
 	for (int index = 0; index < 4; ++index) {
@@ -3017,7 +3283,11 @@ void main() {
 		if (neighborPixel.x < 0 || neighborPixel.y < 0 || neighborPixel.x >= size.x || neighborPixel.y >= size.y) {
 			continue;
 		}
-		int edge = readEdge(center, readPixel(neighborPixel, sizeValue));
+		vec4 neighbor;
+		vec3 neighborNormal;
+		vec3 neighborPosition;
+		readPixel(neighborPixel, sizeValue, neighbor, neighborNormal, neighborPosition);
+		int edge = readEdge(center, centerNormal, centerPosition, neighbor, neighborNormal, neighborPosition);
 		uvec2 seed = uvec2(pixel * 2 + SIDES[index]);
 		if (edge == 2 && contourSeed.x == NO_SEED) {
 			contourSeed = seed;
@@ -3048,14 +3318,6 @@ uniform float creaseCosine;
 const float NORMAL_ERROR = 0.0165;
 const float DEPTH_STEP = 1.0 / 16777215.0;
 const ivec2 SIDES[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-struct LinePixel {
-	float id;
-	float flags;
-	vec3 normal;
-	vec3 position;
-	float footprint;
-	float depthError;
-};
 vec3 readNormal(vec2 encoded) {
 	vec2 folded = encoded * 2.0 - 1.0;
 	vec3 normal = vec3(folded.x, 1.0 - abs(folded.x) - abs(folded.y), folded.y);
@@ -3064,28 +3326,29 @@ vec3 readNormal(vec2 encoded) {
 	normal.z += normal.z >= 0.0 ? -fold : fold;
 	return normalize(normal);
 }
-LinePixel readPixel(ivec2 pixel, vec2 size) {
+void readPixel(ivec2 pixel, vec2 size, out vec4 values, out vec3 normal, out vec3 position) {
 	vec4 value = texelFetch(lineTexture, pixel, 0);
 	float highPart = floor(value.a * 255.0 + 0.5);
-	LinePixel result;
-	result.id = floor(value.b * 255.0 + 0.5) + mod(highPart, 64.0) * 256.0;
-	result.flags = floor(highPart / 64.0);
-	result.normal = normalize(viewRotation * readNormal(value.rg));
+	float id = floor(value.b * 255.0 + 0.5) + mod(highPart, 64.0) * 256.0;
+	float flags = floor(highPart / 64.0);
+	normal = normalize(viewRotation * readNormal(value.rg));
+	float footprint;
+	float depthError;
 	float clipDepth = texelFetch(depthTexture, pixel, 0).r * 2.0 - 1.0;
 	vec2 clipPoint = (vec2(pixel) + 0.5) / size * 2.0 - 1.0;
 	if (isPerspective > 0.5) {
 		float viewZ = -projectionDepth.y / (clipDepth + projectionDepth.x);
-		result.position = vec3(-viewZ * (clipPoint.x + projectionScale.z) / projectionScale.x, -viewZ * (clipPoint.y + projectionScale.w) / projectionScale.y, viewZ);
-		result.footprint = -viewZ * 2.0 / (projectionScale.y * size.y);
-		result.depthError = DEPTH_STEP * viewZ * viewZ / abs(projectionDepth.y) * length(result.position) / max(-viewZ, 1e-6);
+		position = vec3(-viewZ * (clipPoint.x + projectionScale.z) / projectionScale.x, -viewZ * (clipPoint.y + projectionScale.w) / projectionScale.y, viewZ);
+		footprint = -viewZ * 2.0 / (projectionScale.y * size.y);
+		depthError = DEPTH_STEP * viewZ * viewZ / abs(projectionDepth.y) * length(position) / max(-viewZ, 1e-6);
 	}
 	else {
 		float viewZ = (clipDepth - projectionDepth.y) / projectionDepth.x;
-		result.position = vec3((clipPoint.x - projectionDepth.z) / projectionScale.x, (clipPoint.y - projectionDepth.w) / projectionScale.y, viewZ);
-		result.footprint = 2.0 / (projectionScale.y * size.y);
-		result.depthError = DEPTH_STEP / abs(projectionDepth.x);
+		position = vec3((clipPoint.x - projectionDepth.z) / projectionScale.x, (clipPoint.y - projectionDepth.w) / projectionScale.y, viewZ);
+		footprint = 2.0 / (projectionScale.y * size.y);
+		depthError = DEPTH_STEP / abs(projectionDepth.x);
 	}
-	return result;
+	values = vec4(id, flags, footprint, depthError);
 }
 bool hasContour(float flags) {
 	return flags >= 1.5;
@@ -3093,33 +3356,28 @@ bool hasContour(float flags) {
 bool hasCrease(float flags) {
 	return mod(flags, 2.0) > 0.5;
 }
-int readEdge(LinePixel first, LinePixel second) {
-	if (first.id < 0.5 && second.id < 0.5) {
+int readEdge(vec4 first, vec3 firstNormal, vec3 firstPosition, vec4 second, vec3 secondNormal, vec3 secondPosition) {
+	if (first.x < 0.5 && second.x < 0.5) {
 		return 0;
 	}
-	bool isFirstNearer = second.id < 0.5 || (first.id > 0.5 && first.position.z >= second.position.z);
-	float nearFlags = isFirstNearer ? first.flags : second.flags;
-	float farId = isFirstNearer ? second.id : first.id;
-	if (farId < 0.5) {
+	bool isFirstNearer = second.x < 0.5 || (first.x > 0.5 && firstPosition.z >= secondPosition.z);
+	vec4 nearPixel = isFirstNearer ? first : second;
+	vec4 farPixel = isFirstNearer ? second : first;
+	float nearFlags = nearPixel.y;
+	if (farPixel.x < 0.5) {
 		return hasContour(nearFlags) ? 2 : 0;
 	}
-	LinePixel nearPixel = first;
-	LinePixel farPixel = second;
-	if (!isFirstNearer) {
-		nearPixel = second;
-		farPixel = first;
-	}
-	vec3 offset = nearPixel.position - farPixel.position;
-	float planeDistance = abs(dot(offset, farPixel.normal));
-	float pixelError = length(offset) * NORMAL_ERROR + nearPixel.footprint * length(cross(nearPixel.normal, farPixel.normal)) + nearPixel.depthError + farPixel.depthError;
+	vec3 offset = firstPosition - secondPosition;
+	float planeDistance = abs(dot(offset, isFirstNearer ? secondNormal : firstNormal));
+	float pixelError = length(offset) * NORMAL_ERROR + nearPixel.z * length(cross(firstNormal, secondNormal)) + nearPixel.w + farPixel.w;
 	bool isSeparated = planeDistance > depthThreshold + depthMargin * pixelError;
 	if (isSeparated) {
 		return hasContour(nearFlags) ? 2 : 0;
 	}
-	if (abs(first.id - second.id) > 0.5) {
-		return hasContour(first.flags) || hasContour(second.flags) ? 2 : 0;
+	if (abs(first.x - second.x) > 0.5) {
+		return hasContour(first.y) || hasContour(second.y) ? 2 : 0;
 	}
-	if (hasCrease(nearFlags) && dot(first.normal, second.normal) < creaseCosine) {
+	if (hasCrease(nearFlags) && dot(firstNormal, secondNormal) < creaseCosine) {
 		return 1;
 	}
 	return 0;
@@ -3129,7 +3387,10 @@ void main() {
 	ivec2 size = textureSize(lineTexture, 0);
 	vec2 sizeValue = vec2(size);
 	ivec2 pixel = ivec2(gl_FragCoord.xy);
-	LinePixel center = readPixel(pixel, sizeValue);
+	vec4 center;
+	vec3 centerNormal;
+	vec3 centerPosition;
+	readPixel(pixel, sizeValue, center, centerNormal, centerPosition);
 	uint contourSide = 0u;
 	uint creaseSide = 0u;
 	for (int index = 0; index < 4; ++index) {
@@ -3137,7 +3398,11 @@ void main() {
 		if (neighborPixel.x < 0 || neighborPixel.y < 0 || neighborPixel.x >= size.x || neighborPixel.y >= size.y) {
 			continue;
 		}
-		int edge = readEdge(center, readPixel(neighborPixel, sizeValue));
+		vec4 neighbor;
+		vec3 neighborNormal;
+		vec3 neighborPosition;
+		readPixel(neighborPixel, sizeValue, neighbor, neighborNormal, neighborPosition);
+		int edge = readEdge(center, centerNormal, centerPosition, neighbor, neighborNormal, neighborPosition);
 		if (edge == 2 && contourSide == 0u) {
 			contourSide = uint(index + 1);
 		}

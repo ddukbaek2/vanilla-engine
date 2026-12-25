@@ -491,6 +491,41 @@ fn shader_build_failure_is_reported_once_and_not_remembered_while_context_lost()
 }
 
 //==============================================================================
+/// 셰이더를 든 재질을 미리 지으면(prepare_mesh_material) 첫 그리기가 프로그램을 더 짓지 않는다. (원본 litmaterialchrome 의 prepareMaterial 검사, 바탕 텍스처의 알파를 읽는 재질에 읽지 않는 변형을 짓지 않는다)
+//==============================================================================
+#[test]
+fn prepared_mesh_material_builds_the_drawn_program() {
+	use crate::core::shaderprogram::BUILT_SOURCE_LOG;
+	use crate::graphics3d::litmaterial::MaterialDescription;
+	use crate::{LegacyLitMaterial, LitMaterial, LitMaterialOptions, MeshMaterial, UnlitMaterial, UnlitMaterialOptions};
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
+	// 바탕색 텍스처의 알파를 읽는 재질과, 모형 파일이 불투명으로 정해(alpha_mode OPAQUE) 읽지 않는 재질은 변형이 다르다.
+	let base_color_texture = renderer.create_texture(gl, 1, 1, &[255, 255, 255, 128], crate::ToonTextureOptions::default()).expect("텍스처");
+	let read_material = LitMaterial::new_with_options(LitMaterialOptions { base_color_texture: Some(base_color_texture), ..LitMaterialOptions::default() });
+	let ignored_material = LitMaterial::create_from_description_with_reference(gl, None, &MaterialDescription { alpha_mode: Some(String::from("OPAQUE")), ..LitMaterial::create_default_description() }).expect("불투명 재질");
+	ignored_material.set_base_color_texture(Some(base_color_texture));
+	let legacy_material = LegacyLitMaterial::new_with_options(LitMaterialOptions { base_color_texture: Some(base_color_texture), ..LitMaterialOptions::default() });
+	let unlit_material = UnlitMaterial::new(UnlitMaterialOptions::default());
+	let material_list: [(&str, &dyn MeshMaterial); 4] = [("알파를 읽는", &read_material), ("알파를 읽지 않는", &ignored_material), ("옛 겉모습", &legacy_material), ("빛 없음", &unlit_material)];
+	for (name, mesh_material) in material_list {
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		assert!(renderer.prepare_mesh_material(gl, mesh_material, None, false), "{}", name);
+		let prepared_count = BUILT_SOURCE_LOG.with(|log| log.borrow().len());
+		renderer.begin_frame(gl, &Matrix4::create_identity());
+		renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(mesh_material), ..ToonDrawOptions::default() });
+		renderer.end_frame(gl);
+		assert_eq!((prepared_count, BUILT_SOURCE_LOG.with(|log| log.borrow().len())), (1, 1), "{} 재질은 미리 지은 프로그램 하나로 그린다", name);
+	}
+	renderer.destroy(gl);
+}
+
+//==============================================================================
 /// 몸 셰이더 기능 변형: 쓰지 않는 갈래를 뺀 몸 프로그램은 그리기 꼴마다 하나만 짓고, 화면은 모든 갈래를 켠 기본 프로그램과 바이트까지 같다.
 /// - 기본 장면(텍스처 없음, 그림자 받음, 기본 빛)은 변형 하나, 그림자 받지 않는 그리기는 다른 변형 하나, 같은 조합은 다시 짓지 않는다.
 //==============================================================================

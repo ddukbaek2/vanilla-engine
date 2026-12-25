@@ -36,6 +36,13 @@ pub(crate) struct GlContextIdentity {
 }
 
 //==============================================================================
+/// 컨텍스트를 잃었는지와 지금까지 잃은 수. (GL 자원을 지은 때의 수와 견줘, 되살아난 뒤 다시 지을지 gl 없이도 안다)
+//==============================================================================
+pub(crate) fn read_context_loss() -> (bool, u32) {
+	(IS_CONTEXT_LOST.with(|is_context_lost| is_context_lost.get()), CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()))
+}
+
+//==============================================================================
 /// 엔진 GL 컨텍스트. (원본 WebGL2RenderingContext, Graphic::get_gl 이 준다, 상태 함수가 상태 캐시를 거친다)
 /// - glow 의 HasContext 메서드 모두를 같은 이름, 같은 꼴로 둔다. 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는
 ///   상태 캐시를 거쳐 GL 을 부르고, 읽기(get_parameter_*, is_enabled)는 기억한 값으로 답한다. 그 밖의 함수는 안의 glow::Context 를 그대로 부른다.
