@@ -134,7 +134,7 @@
 //!   바깥선 껍데기는 몸 꼭짓점의 위치 델타만 받고 미는 쪽(지은 굵기의 쪽)은 그대로다. (껍데기가 이음매에서 갈라지지 않는다, 유니티 툰 셰이더가 꼭짓점 색이나 접선에 구운 바깥선 노멀을 쓰는 것과 같다)
 //!   모형에 모프 타깃이 없거나 쓰는 가중치가 모두 0 이면 모프를 넣기 전과 같은 프로그램으로 그려 화면과 비용이 그대로다. 모프 가중치를 준 그리기는 자동 인스턴싱으로 묶지 않는다.
 //! - GPU 인스턴싱: draw_mesh_instanced 로 같은 모형 여럿을 인스턴스마다 행렬과 틴트로 한 번에 그린다. (몸과 바깥선 모두, 그릴 때마다 걸러서 올림)
-//! - 셰이더를 든 재질(LitMaterial, UnlitMaterial, MeshMaterial 을 지은 게임 재질)을 mesh_material 에 주면 툰 대신 그 재질의 셰이더로 몸과 그림자 깊이를 그린다. (바깥선 껍데기는 없다)
+//! - 셰이더를 든 재질(LitMaterial, SkinMaterial, UnlitMaterial, MeshMaterial 을 지은 게임 재질)을 mesh_material 에 주면 툰 대신 그 재질의 셰이더로 몸과 그림자 깊이를 그린다. (바깥선 껍데기는 없다)
 //!   빛 묶음의 장면 빛(해, 반구, 채움 빛, 점광과 스포트라이트, 안개)과 해 그림자, 점광 그림자, 모서리 어둠을 툰과 같이 받고, 그림자도 같이 드리운다. 툰 빛 반응(그늘 띠, 램프, 림, 매트캡)과 툰 텍스처 칸은 읽지 않는다.
 //!   그리기 꼴의 tint_color, tint_amount, emissive_color, alpha, uv_transform, color_scale, soft_edge, blend_mode, alpha_cutoff, is_alpha_ignored, cull_mode, textures, light_set, joint_matrices, morph_weights, lod_fade, receives_shadow, receives_character_shadow, shadow_extinction 은 그대로 걸린다.
 //!   오래 두는 인스턴스는 create_instance_layout 과 create_instance_buffer 로 영구 버퍼를 짓고 draw_mesh_instance_buffer 로 그린다. (버퍼 전체의 경계로 통째 거름, 머티리얼 정점 조각이 사용자 어트리뷰트를 읽음)
@@ -198,7 +198,7 @@ use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, Indirec
 use crate::graphics3d::drawqueue3d::read_options_render_queue;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
-use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_unlit_shader, DISSOLVE_KEYWORD, OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
+use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_skin_mesh_shader, read_unlit_shader, DISSOLVE_KEYWORD, OPAQUE_ALPHA_KEYWORD, VERTEX_COLOR_KEYWORD, ENCODED_COLOR_TEXTURE_KEYWORD, ENVIRONMENT_REFLECTION_KEYWORD, CHARACTER_SHADOW_KEYWORD, SHADOW_EXTINCTION_KEYWORD, AMBIENT_OCCLUSION_COLOR_KEYWORD, LIGHTMAP_BICUBIC_KEYWORD, LIGHTMAP_DIRECTION_KEYWORD, LIGHTMAP_KEYWORD, REFLECTION_PROBE_BLENDING_KEYWORD, REFLECTION_SHARE_KEYWORD, REFLECTION_PROBE_BOX_PROJECTION_KEYWORD, REFLECTION_PROBE_KEYWORD};
 use crate::graphics3d::probecapture::ProbeCaptureView;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeSelection};
 use crate::graphics3d::skyrenderer::SkyRenderer;
@@ -2829,6 +2829,13 @@ fn compose_lit_overlay_sources(request: &ShaderProgramRequest) -> Option<ShaderP
 }
 
 //==============================================================================
+/// SkinMaterial 의 가짜 그림자와 앞머리 그림자 소스 짓기. (SKIN_OVERLAY_SHADER 의 소스 짓기)
+//==============================================================================
+fn compose_skin_overlay_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+	compose_mesh_overlay_sources(&read_skin_mesh_shader(), request)
+}
+
+//==============================================================================
 /// UnlitMaterial 의 가짜 그림자와 앞머리 그림자 소스 짓기. (UNLIT_OVERLAY_SHADER 의 소스 짓기)
 //==============================================================================
 fn compose_unlit_overlay_sources(request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
@@ -2838,6 +2845,7 @@ fn compose_unlit_overlay_sources(request: &ShaderProgramRequest) -> Option<Shade
 thread_local! {
 	/// 메시 꼴 셰이더의 알파 시험 그림자 깊이로 가짜 그림자와 앞머리 그림자를 짓는 셰이더. (원본 meshOverlayShaderTable, ShaderLibrary 에 등록하지 않는다)
 	static LIT_OVERLAY_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription { name: "vanilla/litMesh/shadowOverlay", pass_list: &[ShaderPass::FakeShadow, ShaderPass::HairShadow], compose_sources: Some(compose_lit_overlay_sources), ..ShaderDescription::default() }));
+	static SKIN_OVERLAY_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription { name: "vanilla/skinMesh/shadowOverlay", pass_list: &[ShaderPass::FakeShadow, ShaderPass::HairShadow], compose_sources: Some(compose_skin_overlay_sources), ..ShaderDescription::default() }));
 	static UNLIT_OVERLAY_SHADER: Rc<Shader> = Rc::new(Shader::new(ShaderDescription { name: "vanilla/unlit/shadowOverlay", pass_list: &[ShaderPass::FakeShadow, ShaderPass::HairShadow], compose_sources: Some(compose_unlit_overlay_sources), ..ShaderDescription::default() }));
 }
 
@@ -2851,6 +2859,9 @@ thread_local! {
 pub(crate) fn read_mesh_overlay_shader(shader: &Shader) -> Option<Rc<Shader>> {
 	if shader.get_id() == read_lit_mesh_shader().get_id() {
 		return Some(LIT_OVERLAY_SHADER.with(Rc::clone));
+	}
+	if shader.get_id() == read_skin_mesh_shader().get_id() {
+		return Some(SKIN_OVERLAY_SHADER.with(Rc::clone));
 	}
 	if shader.get_id() == read_unlit_shader().get_id() {
 		return Some(UNLIT_OVERLAY_SHADER.with(Rc::clone));
@@ -2983,7 +2994,7 @@ pub struct ToonDrawOptions<'a> {
 	pub tint_color: [f64; 4],
 	/// 불투명도. (기본 1, 1 보다 작으면 비치는 것으로 그린다)
 	pub alpha: f64,
-	/// 셰이더를 든 재질. (LitMaterial, UnlitMaterial 이나 MeshMaterial 을 지은 게임 재질, None 이면 툰, 원본은 material 칸에 같이 준다)
+	/// 셰이더를 든 재질. (LitMaterial, SkinMaterial, UnlitMaterial 이나 MeshMaterial 을 지은 게임 재질, None 이면 툰, 원본은 material 칸에 같이 준다)
 	/// - 툰 재질 칸(material)과 툰 텍스처, 그늘, 바깥선 칸은 읽지 않는다. 틴트, 알파, 빛남, UV 옮김, 색 배, 소프트 엣지, 빛 묶음, 그림자, 뼈대, 모프, LOD 페이드는 그대로 걸린다.
 	/// - blend_mode 가 Alpha 면 재질의 섞는 방식을, alpha_cutoff 가 0 이면 재질의 알파 시험 문턱을 쓴다.
 	pub mesh_material: Option<&'a dyn MeshMaterial>,
@@ -4602,7 +4613,7 @@ struct ProbeCaptureState {
 //==============================================================================
 struct MeshShaderTable {
 	material_keyword_list: Vec<(String, u32)>,
-	/// 알파 시험 그림자 깊이가 읽는 텍스처의 키워드. (바탕색과 오파시티)
+	/// 알파 시험 그림자 깊이가 읽는 텍스처의 키워드. (바탕색과 오파시티, 피부의 머리카락은 정점 셰이더의 흔들림이 자리를 옮기니 그 갈래와 가닥 좌표 텍스처도, 그 키워드가 없는 셰이더는 0)
 	alpha_keyword_mask: u32,
 	alpha_test: u32,
 	encoded_color_texture: u32,
@@ -4649,7 +4660,7 @@ impl MeshShaderTable {
 		}
 		MeshShaderTable {
 			material_keyword_list: shader.get_material_keyword_list().iter().map(|name| (name.clone(), shader.read_material_keyword_bit(name))).collect(),
-			alpha_keyword_mask: shader.read_material_keyword_bit("baseTexture") | shader.read_material_keyword_bit("opacityTexture"),
+			alpha_keyword_mask: shader.read_material_keyword_bit("baseTexture") | shader.read_material_keyword_bit("opacityTexture") | shader.read_material_keyword_bit("skinHair") | shader.read_material_keyword_bit("skinLayerNormal"),
 			alpha_test: shader.read_material_keyword_bit("alphaTest"),
 			encoded_color_texture: shader.read_material_keyword_bit(ENCODED_COLOR_TEXTURE_KEYWORD),
 			vertex_color: shader.read_material_keyword_bit(VERTEX_COLOR_KEYWORD),
@@ -5216,6 +5227,8 @@ pub struct ToonRenderer {
 	ambient_occlusion_color: [f64; 3],
 	/// 셰이더를 든 재질의 몸이 화면 공간 반사가 바꿀 몫을 알파에 적는지. (원본 #isReflectionShareWritten, 그리기 줄이 반사하는 불투명한 그리기마다 켜고 끈다)
 	is_reflection_share_written: bool,
+	/// 셰이더를 든 재질의 몸을 그리는 패스. (원본 #meshBodyPass, 그리기 줄이 표면 아래 흐림의 판에 그리는 동안만 Subsurface)
+	mesh_body_pass: ShaderPass,
 	/// 모서리 어둠이 바탕색으로 물드는지. (원본 #isAmbientOcclusionMultiBounce, 다중 반사)
 	is_ambient_occlusion_multi_bounce: bool,
 	/// (머티리얼 번호, 인스턴스 꼴 번호, 칸 비트) → 모서리 어둠 몸 칸. (원본 열쇠 "번호/번호/ao" 의 칸, 바깥선과 그림자 깊이는 기본 칸 것을 같이 쓴다, 짓지 못했으면 None 이라 기본 칸으로 그린다)
@@ -5638,6 +5651,7 @@ impl ToonRenderer {
 			ambient_occlusion_input: None,
 			ambient_occlusion_color: [0.0; 3],
 			is_reflection_share_written: false,
+			mesh_body_pass: ShaderPass::Forward,
 			is_ambient_occlusion_multi_bounce: false,
 			ambient_occlusion_program_table: HashMap::new(),
 			solid_variant_table: HashMap::new(),
@@ -7544,7 +7558,7 @@ impl ToonRenderer {
 	#[allow(clippy::too_many_arguments)]
 	fn create_mesh_program_request<'r>(&self, material_base: &'r MaterialBase, instance_layout: Option<&'r ToonInstanceLayout>, pass: ShaderPass, is_morphed: bool, is_lod_faded: bool, is_alpha_tested: bool, is_ambient_occlusion: bool, material_keyword_mask: u32, scene_keyword_mask: u32, indirect_mode: IndirectMode) -> ShaderProgramRequest<'r> {
 		let has_body_chunk = !material_base.get_uniform_chunk().is_empty() || !material_base.get_surface_chunk().is_empty() || !material_base.get_light_chunk().is_empty();
-		let has_chunk = !material_base.get_vertex_chunk().is_empty() || (pass == ShaderPass::Forward && has_body_chunk);
+		let has_chunk = !material_base.get_vertex_chunk().is_empty() || (pass != ShaderPass::ShadowCaster && has_body_chunk);
 		ShaderProgramRequest { pass: Some(pass), material: if has_chunk { Some(material_base) } else { None }, instance_layout, material_keyword_mask: Some(material_keyword_mask), scene_keyword_mask: Some(scene_keyword_mask), indirect_mode, is_morphed, is_lod_faded, is_ambient_occlusion, is_alpha_tested, color_space: Some(self.renderer.color_space), ..ShaderProgramRequest::default() }
 	}
 
@@ -7801,7 +7815,7 @@ impl ToonRenderer {
 			let Some(is_ambient_occlusion) = self.read_mesh_ambient_occlusion(gl, &shader, material_base, material_keyword_mask, scene_keyword_mask, self.ambient_occlusion_input.is_some()) else {
 				return;
 			};
-			let request = self.create_mesh_program_request(material_base, instance_layout, ShaderPass::Forward, is_morphed, is_lod_faded, false, is_ambient_occlusion, material_keyword_mask, scene_keyword_mask, indirect_mode);
+			let request = self.create_mesh_program_request(material_base, instance_layout, self.mesh_body_pass, is_morphed, is_lod_faded, false, is_ambient_occlusion, material_keyword_mask, scene_keyword_mask, indirect_mode);
 			Some(self.ensure_mesh_program(gl, &shader, material_base, &request))
 		};
 		if program_key.is_some_and(|program_key| !matches!(self.mesh_program_table.get(&program_key), Some(Some(_)))) {
@@ -7877,6 +7891,9 @@ impl ToonRenderer {
 				let block_index = self.renderer.read_material_block_index(gl, |values| write_draw_material_block_values(values, &options));
 				self.renderer.bind_material_block(gl, block_index);
 				self.bind_mesh_textures(gl, program, &table, mesh_material, if is_shadow_pass { &[] } else { options.textures });
+			}
+			if !is_shadow_pass {
+				mesh_material.upload_mesh_uniforms(gl, program);
 			}
 			if is_dissolved {
 				self.upload_dissolve_uniforms(gl, program, &options);
@@ -7986,6 +8003,14 @@ impl ToonRenderer {
 	}
 
 	//==============================================================================
+	/// 셰이더를 든 재질의 몸을 그릴 패스 설정. (원본 setMeshBodyPass, 그리기 줄이 표면 아래 흐림의 판에 그리기 앞에 Subsurface 로, 뒤에 Forward 로)
+	/// - 그 패스를 내는 셰이더의 그리기에만 바꾼다. 툰 몸은 이 값을 읽지 않는다.
+	//==============================================================================
+	pub(crate) fn set_mesh_body_pass(&mut self, pass: ShaderPass) {
+		self.mesh_body_pass = pass;
+	}
+
+	//==============================================================================
 	/// 셰이더를 든 재질의 몸이 화면 공간 반사가 바꿀 몫을 적을지 설정. (원본 setReflectionShareWritten, 그리기 줄이 부른다, 불투명한 그리기에만 켠다)
 	/// - 켜면 이 화소의 밝기 가운데 간접 반사의 몫을 1 에서 뺀 값을 색 대신 알파에 적는다. 화면 공간 반사가 그 몫을 비친 색으로 바꾸고 알파를 1 로 돌린다.
 	/// - 그 키워드(reflectionShare)를 갖춘 셰이더만 적는다. 처음은 꺼짐이고, 끄면 프로그램과 화면이 그대로다.
@@ -7997,10 +8022,10 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 셰이더를 든 재질의 미리 지을 요청 짓기. (원본 readMeshPrewarmRequests, 그리기 줄이 담은 것 하나, 몸과 그림자 깊이, 모프 타깃이 있으면 모프를 넣은 것도)
 	/// - is_dissolved 면 디졸브를 넣은 것을 짓는다. (dissolve_mode 를 준 것이면 줄이 넣은 것과 뺀 것을 둘 다 부른다)
-	/// - has_vertex_color 면 모형 파일의 꼭짓점 색을 받는 것, is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을 짓는다. (원본은 담은 것의 mesh.hasVertexColor, isReflectionShare)
+	/// - has_vertex_color 면 모형 파일의 꼭짓점 색을 받는 것, is_reflection_share 면 화면 공간 반사가 바꿀 몫을 적는 몸을, is_subsurface_drawn 이면 표면 아래 흐림 패스도 짓는다. (원본은 담은 것의 mesh.hasVertexColor, isReflectionShare, isSubsurfaceDrawn)
 	/// - 몸은 지금 받는 그림자대로와, 아직 그림자를 받지 않았으면 해 그림자를 받는 것까지 짓는다. (불러오는 화면에서 그림자 판을 걸기 전에 불러도 첫 그리기가 끊기지 않게)
 	//==============================================================================
-	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, is_dissolved: bool, has_morph_targets: bool, has_vertex_color: bool, casts_shadow: bool, is_reflection_share: bool) -> Vec<MeshProgramRequest<'a>> {
+	pub(crate) fn read_mesh_prewarm_requests<'a>(&self, mesh_material: &'a dyn MeshMaterial, instance_layout: Option<&'a ToonInstanceLayout>, options: &ToonDrawOptions<'a>, is_dissolved: bool, has_morph_targets: bool, has_vertex_color: bool, casts_shadow: bool, is_reflection_share: bool, is_subsurface_drawn: bool) -> Vec<MeshProgramRequest<'a>> {
 		let shader = mesh_material.get_shader();
 		let table = self.read_mesh_shader_table(&shader);
 		let material_base = mesh_material.get_material_base();
@@ -8031,7 +8056,11 @@ impl ToonRenderer {
 			if options.is_body_drawn {
 				for scene_keyword_mask in scene_keyword_mask_list.iter().copied() {
 					if material_base.get_sampler_count() + shader.read_sampler_count(material_keyword_mask, scene_keyword_mask) <= SHADER_MAXIMUM_SAMPLERS {
-						request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass: ShaderPass::Forward, is_morphed, is_lod_faded, is_alpha_tested: false, material_keyword_mask, scene_keyword_mask, indirect_mode });
+						for pass in [ShaderPass::Forward, ShaderPass::Subsurface] {
+							if pass == ShaderPass::Forward || is_subsurface_drawn {
+								request_list.push(MeshProgramRequest { mesh_material, instance_layout, pass, is_morphed, is_lod_faded, is_alpha_tested: false, material_keyword_mask, scene_keyword_mask, indirect_mode });
+							}
+						}
 					}
 				}
 			}
@@ -8053,8 +8082,8 @@ impl ToonRenderer {
 			let shader = mesh_request.mesh_material.get_shader();
 			let material_base = mesh_request.mesh_material.get_material_base();
 			let sampler_count = material_base.get_sampler_count() + shader.read_sampler_count(mesh_request.material_keyword_mask, mesh_request.scene_keyword_mask);
-			let is_ambient_occlusion_drawn = is_ambient_occlusion && mesh_request.pass == ShaderPass::Forward && sampler_count < SHADER_MAXIMUM_SAMPLERS;
-			let occlusion_color_mask = if is_ambient_occlusion_colored && mesh_request.pass == ShaderPass::Forward { self.read_mesh_shader_table(&shader).ambient_occlusion_color } else { 0 };
+			let is_ambient_occlusion_drawn = is_ambient_occlusion && mesh_request.pass != ShaderPass::ShadowCaster && sampler_count < SHADER_MAXIMUM_SAMPLERS;
+			let occlusion_color_mask = if is_ambient_occlusion_colored && mesh_request.pass != ShaderPass::ShadowCaster { self.read_mesh_shader_table(&shader).ambient_occlusion_color } else { 0 };
 			let request = self.create_mesh_program_request(material_base, mesh_request.instance_layout, mesh_request.pass, mesh_request.is_morphed, mesh_request.is_lod_faded, mesh_request.is_alpha_tested, is_ambient_occlusion_drawn, mesh_request.material_keyword_mask, mesh_request.scene_keyword_mask | occlusion_color_mask, mesh_request.indirect_mode);
 			if !is_deferred {
 				self.ensure_mesh_program(gl, &shader, material_base, &request);
@@ -8562,7 +8591,7 @@ impl ToonRenderer {
 
 	//==============================================================================
 	/// 스킨 모형 하나 그리기. (원본 drawSkinnedModel, 드로어블마다 재질 하나, 뼈대와 모프는 모형의 지금 자세, 그림자 패스면 깊이만, 유니티 SkinnedMeshRenderer 처럼)
-	/// - 재질: 꼴의 mesh_material(LitMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
+	/// - 재질: 꼴의 mesh_material(LitMaterial, SkinMaterial, UnlitMaterial)이나 material(ToonMaterial)을 주면 그것, 둘 다 주지 않으면 드로어블의 재질(모형 파일의 LitMaterial, SkinnedModel::set_material 과 get_material 로 바꾼 것)이다.
 	///   툰으로 그리려면 ToonMaterial 을 준다. (조각이 없는 것도 된다) 툰의 텍스처는 꼴의 base_color_texture 같은 칸에 이 렌더러의 create_texture 로 지은 것을 준다.
 	/// - 꼴(options)은 모형 전체에 건다. 드로어블마다 다르게 할 것은 drawable_options_list 에 DrawableOptions3D 로 준다. 그 드로어블은 모형 전체의 꼴 대신 그 꼴로 그리니, 모형 전체의 값을 이으려면 `..options` 로 적는다.
 	///   이름은 재질 이름(material_name)이나 메시 노드의 이름이고 같은 이름이 여럿이면 모두에 걸린다. 한 드로어블에 여럿이 맞으면 목록의 뒤 것이다.
