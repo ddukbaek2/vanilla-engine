@@ -57,6 +57,16 @@ fn read_smooth_step(edge0: f64, edge1: f64, value: f64) -> f64 {
 
 //==============================================================================
 /// 절차 하늘의 해 원반과 후광. (원본 getSun 의 객체, ProceduralSky::set_sun)
+///
+/// # 예제
+/// 해 원반을 키우고 후광을 세게
+/// ```rust
+/// use vanilla::{ProceduralSky, ProceduralSkySun};
+///
+/// let mut sky = ProceduralSky::new();
+/// sky.set_sun(ProceduralSkySun { radius: 0.05, glow_strength: 0.8, ..ProceduralSkySun::default() });
+/// assert_eq!(sky.get_sun().radius, 0.05);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProceduralSkySun {

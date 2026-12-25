@@ -168,6 +168,9 @@ impl CharacterController3D {
 	/// # 인자
 	/// - `radius`: 캡슐의 반지름.
 	/// - `height`: 캡슐의 온 키. (양 끝 반구까지, 반지름의 두 배보다 작으면 공)
+	///
+	/// # 돌려줌
+	/// 원점에 선 캐릭터 제어기.
 	//==============================================================================
 	pub fn new(radius: f64, height: f64) -> CharacterController3D {
 		let radius = js_max(0.0, radius);

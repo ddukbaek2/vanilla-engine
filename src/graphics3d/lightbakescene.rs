@@ -58,6 +58,16 @@ impl LightBakeModel {
 
 //==============================================================================
 /// 굽는 재질 값. (MeshMaterial::read_light_bake_material)
+///
+/// # 예제
+/// 그리는 재질에서 굽는 값 읽기
+/// ```rust
+/// use vanilla::{LitMaterial, LitMaterialOptions, MeshMaterial};
+///
+/// let material = LitMaterial::new_with_options(LitMaterialOptions { metallic_factor: 0.0, roughness_factor: 0.5, ..LitMaterialOptions::default() });
+/// let bake_material = material.read_light_bake_material();
+/// assert_eq!((bake_material.metallic, bake_material.roughness), (0.0, 0.5));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightBakeMaterial {
@@ -84,6 +94,15 @@ impl Default for LightBakeMaterial {
 
 //==============================================================================
 /// 물체 하나의 굽기에만 쓰는 값. (원본은 add_object 의 꼴에 함께 담는다)
+///
+/// # 예제
+/// 라이트맵 자리는 받지 않고 빛을 막고 튕기기만 하는 물체
+/// ```rust
+/// use vanilla::LightBakeObjectOptions;
+///
+/// let options = LightBakeObjectOptions { receives_lightmap: false, ..LightBakeObjectOptions::default() };
+/// assert_eq!(options.lightmap_scale, 1.0);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct LightBakeObjectOptions {
@@ -112,6 +131,15 @@ impl Default for LightBakeObjectOptions {
 
 //==============================================================================
 /// 빛의 크기. (0 은 또렷한 그림자)
+///
+/// # 예제
+/// 해와 등의 그림자 가장자리를 부드럽게 굽기
+/// ```rust
+/// use vanilla::{LightBakeLightOptions, LightBakeScene, LightEnvironment};
+///
+/// let mut scene = LightBakeScene::new();
+/// scene.set_light_environment(&LightEnvironment::new(), LightBakeLightOptions { sun_angular_radius: 0.02, point_light_radius: 0.1 });
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LightBakeLightOptions {
@@ -123,6 +151,16 @@ pub struct LightBakeLightOptions {
 
 //==============================================================================
 /// 굽기 설정. (칸이 None 이면 도구의 처음 값)
+///
+/// # 예제
+/// 빠르게 미리 보는 굽기 설정
+/// ```rust
+/// use vanilla::{LightBakeScene, LightBakeSettings};
+///
+/// let mut scene = LightBakeScene::new();
+/// scene.set_settings(LightBakeSettings { texels_per_unit: Some(8.0), sample_count: Some(32), bounce_count: Some(2), ..LightBakeSettings::default() });
+/// assert!(scene.to_json_text().contains("\"sampleCount\":32"));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LightBakeSettings {
@@ -148,6 +186,15 @@ pub struct LightBakeSettings {
 
 //==============================================================================
 /// 구울 라이트 프로브의 격자. (LightProbeGroupOptions 의 같은 이름 칸과 같은 뜻)
+///
+/// # 예제
+/// 방 하나에 간격 2 로 프로브 놓기
+/// ```rust
+/// use vanilla::{LightBakeProbeOptions, LightBakeScene};
+///
+/// let mut scene = LightBakeScene::new();
+/// scene.set_light_probes(Some(LightBakeProbeOptions { minimum: [-4.0, 0.5, -4.0], maximum: [4.0, 2.5, 4.0], spacing: [2.0; 3], ..LightBakeProbeOptions::default() }));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightBakeProbeOptions {

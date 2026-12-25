@@ -2635,7 +2635,14 @@ pub fn compose_toon_program_sources_with_enabled_features(material: Option<&Toon
 /// 머티리얼과 인스턴스 꼴로 세 프로그램의 소스 짓기에 바깥선 갈래 넣기. (원본 composeToonProgramSources 의 outlineFeatures 인자, 그 밖은 compose_toon_program_sources_with_enabled_features 와 같다)
 ///
 /// # 인자
-/// - `material`, `instance_layout`, `is_ambient_occlusion`, `color_space`, `disabled_features`, `is_morphed`, `is_lod_faded`, `enabled_features`: compose_toon_program_sources_with_enabled_features 와 같다.
+/// - `material`: 머티리얼. (None 이면 기본 툰)
+/// - `instance_layout`: 인스턴스 꼴. (None 이면 인스턴스 없음)
+/// - `is_ambient_occlusion`: 모서리 어둠 꼴의 몸 조각 셰이더로 지을지.
+/// - `color_space`: 셰이더의 색 공간.
+/// - `disabled_features`: 몸 조각 셰이더에서 지울 갈래. (compose_toon_program_sources 와 같은 이름)
+/// - `is_morphed`: 정점 셰이더에 모프 타깃을 넣을지.
+/// - `is_lod_faded`: 조각 셰이더에 LOD 교차 페이드 디더 버리기를 넣을지.
+/// - `enabled_features`: 몸 조각 셰이더에 넣을 더하는 갈래. (compose_toon_program_sources_with_enabled_features 와 같은 이름)
 /// - `outline_features`: 바깥선 셰이더에 넣을 바깥선 갈래. (outlineWidthTexture, outlineColorTexture, outlineBaseColor, dissolve, outlineVertexDepth 가운데, 비었으면 compose_toon_program_sources_with_enabled_features 와 바이트까지 같다, 렌더러는 그 꼴을 켠 그리기만 넣는다, 몸과 그림자 깊이 소스는 바뀌지 않는다)
 ///   outlineWidthTexture 는 ToonDrawOptions 의 outline_width_texture, outlineColorTexture 는 outline_color_texture, outlineBaseColor 는 0 보다 큰 outline_base_color_blend, outlineVertexDepth 는 0 이 아닌 outline_vertex_depth_scale 과 껍데기 깊이 밀기가 있는 모형의 그리기다.
 ///

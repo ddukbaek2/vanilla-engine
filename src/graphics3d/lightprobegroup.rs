@@ -36,6 +36,15 @@ const FACE_COUNT: usize = 6;
 
 //==============================================================================
 /// 라이트 프로브 무리의 격자와 받는 법. (격자의 간격은 상자에 맞아떨어지게 조금 줄인다)
+///
+/// # 예제
+/// 방 하나를 덮는 격자
+/// ```rust
+/// use vanilla::{LightProbeGroup, LightProbeGroupOptions};
+///
+/// let light_probes = LightProbeGroup::new(LightProbeGroupOptions { minimum: [-4.0, 0.5, -4.0], maximum: [4.0, 2.5, 4.0], spacing: [2.0; 3], intensity: 0.8, ..LightProbeGroupOptions::default() });
+/// assert_eq!(light_probes.get_probe_count(), 5 * 2 * 5);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightProbeGroupOptions {

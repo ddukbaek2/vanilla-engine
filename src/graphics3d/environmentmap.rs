@@ -57,6 +57,16 @@ pub enum EnvironmentSource {
 
 //==============================================================================
 /// 환경맵을 지을 때의 선택. (원본의 options 객체)
+///
+/// # 예제
+/// 반사 큐브 한 변 256 으로 여덟 프레임에 나눠 짓기
+/// ```rust,no_run
+/// use vanilla::{EnvironmentMap, EnvironmentMapOptions, GlContext, ProceduralSky};
+///
+/// fn create_environment_map(gl: &GlContext) -> Result<EnvironmentMap, String> {
+/// 	EnvironmentMap::create_from_sky(gl, ProceduralSky::new(), EnvironmentMapOptions { resolution: 256, update_step_count: 8 })
+/// }
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnvironmentMapOptions {

@@ -20684,5 +20684,15 @@
 	"반사 프로브 목록. (ReflectionProbeGroup)": "List of reflection probes. (ReflectionProbeGroup)",
 	"클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다)": "Clip time. (seconds, wraps around when it passes the length of the clip)",
 	"걷는 클립의 0.4 초 자세로 멈추기": "Stop at the 0.4 second pose of the walk clip",
-	"클립 시각. (초, 되감지 않고 이어진 값, 클립이 없으면 0)": "Clip time. (seconds, a continuous value that does not wrap, 0 when there is no clip)"
+	"클립 시각. (초, 되감지 않고 이어진 값, 클립이 없으면 0)": "Clip time. (seconds, a continuous value that does not wrap, 0 when there is no clip)",
+	"원점에 선 캐릭터 제어기.": "A character controller standing at the origin.",
+	"반사 큐브 한 변 256 으로 여덟 프레임에 나눠 짓기": "Building with a 256 per side reflection cube, spread over eight frames",
+	"그리는 재질에서 굽는 값 읽기": "Reading the bake values from a drawing material",
+	"라이트맵 자리는 받지 않고 빛을 막고 튕기기만 하는 물체": "An object that takes no lightmap space and only blocks and bounces light",
+	"해와 등의 그림자 가장자리를 부드럽게 굽기": "Baking soft shadow edges for the sun and the lamps",
+	"빠르게 미리 보는 굽기 설정": "Bake settings for a quick preview",
+	"방 하나에 간격 2 로 프로브 놓기": "Placing probes in one room at a spacing of 2",
+	"방 하나를 덮는 격자": "A grid that covers one room",
+	"해 원반을 키우고 후광을 세게": "Enlarging the sun disk and strengthening the glow",
+	"프로브 자리의 공 모형 짓기": "Building the sphere mesh at the probe positions"
 }

@@ -458,6 +458,17 @@ struct ReflectionProbeGroupState {
 
 //==============================================================================
 /// 확인용 모형 배열. (ToonRenderer::create_mesh 에 준다, 프로브가 없으면 빈 배열)
+///
+/// # 예제
+/// 프로브 자리의 공 모형 짓기
+/// ```rust,no_run
+/// use vanilla::{GlContext, ReflectionProbeDebugArrays, ReflectionProbeGroup, ToonMesh, ToonRenderer};
+///
+/// fn create_sphere_mesh(gl: &GlContext, renderer: &mut ToonRenderer, probe_group: &ReflectionProbeGroup) -> Option<ToonMesh> {
+/// 	let debug_arrays: ReflectionProbeDebugArrays = probe_group.create_debug_arrays(0.25, 0.05);
+/// 	renderer.create_mesh(gl, &debug_arrays.sphere_arrays)
+/// }
+/// ```
 //==============================================================================
 pub struct ReflectionProbeDebugArrays {
 	/// 프로브 자리의 공. (금속 LitMaterial 로 그리면 그 프로브가 찍은 것을 비춘다)
