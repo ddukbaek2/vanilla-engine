@@ -14,7 +14,9 @@
 //! - 명세: KTX File Format Specification 2.0 (https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html), Data Format Specification 1.3 (https://registry.khronos.org/DataFormat/specs/1.3/dataformat.1.3.html)
 //==============================================================================
 use crate::core::glcontext::GlContext;
+use crate::core::colorspace::ColorSpace;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::TextureFormat;
 use crate::core::image::Image;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -105,7 +107,7 @@ pub enum CompressedTextureFormat {
 
 /// 꼴의 갈래. (기기가 받는지 묻는 확장이 같은 것끼리)
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FormatFamily {
+pub(crate) enum FormatFamily {
 	S3tc,
 	Rgtc,
 	Bptc,
@@ -174,6 +176,20 @@ static FORMAT_INFO_TABLE: [FormatInfo; 18] = [
 ];
 
 impl CompressedTextureFormat {
+	//==============================================================================
+	/// 꼴의 갈래. (장치가 받는지 묻는 확장이 같은 것끼리)
+	//==============================================================================
+	pub(crate) fn read_family(self) -> FormatFamily {
+		self.read_info().family
+	}
+
+	//==============================================================================
+	/// 읽을 때 sRGB 를 선형으로 푸는 형식이 있는지. (BC4, BC5 와 실수는 없다)
+	//==============================================================================
+	pub(crate) fn has_color_format(self) -> bool {
+		self.read_info().color_internal_format != 0
+	}
+
 	//==============================================================================
 	/// 꼴의 이름. (원본 CompressedTextureFormat 의 값, 파일 이름에 쓰기 좋은 글)
 	///
@@ -529,32 +545,7 @@ impl CompressedTexture {
 	/// 올려서 그릴 수 있으면 true.
 	//==============================================================================
 	pub fn is_format_supported(gl: &GlContext, format: CompressedTextureFormat) -> bool {
-		let has_extension = |extension_name: &str| gl.supported_extensions().contains(extension_name);
-		#[cfg(target_arch = "wasm32")]
-		{
-			match format.read_info().family {
-				FormatFamily::S3tc => has_extension("WEBGL_compressed_texture_s3tc") && has_extension("WEBGL_compressed_texture_s3tc_srgb"),
-				FormatFamily::Rgtc => has_extension("EXT_texture_compression_rgtc"),
-				FormatFamily::Bptc => has_extension("EXT_texture_compression_bptc"),
-				FormatFamily::Etc => has_extension("WEBGL_compressed_texture_etc"),
-				FormatFamily::Astc => gl.compressed_texture_astc_supports_ldr_profile(),
-				FormatFamily::Uncompressed => true,
-			}
-		}
-		#[cfg(not(target_arch = "wasm32"))]
-		{
-			let version = gl.version();
-			let is_desktop_version = |major: u32, minor: u32| !version.is_embedded && (version.major, version.minor) >= (major, minor);
-			match format.read_info().family {
-				// 맥의 GL 은 sRGB 확장을 목록에 올리지 않지만 sRGB S3TC 를 받는다. (GL 4.1 에 직접 올려 확인)
-				FormatFamily::S3tc => has_extension("GL_EXT_texture_compression_s3tc") && (cfg!(target_os = "macos") || has_extension("GL_EXT_texture_sRGB") || has_extension("GL_EXT_texture_compression_s3tc_srgb")),
-				FormatFamily::Rgtc => is_desktop_version(3, 0) || has_extension("GL_EXT_texture_compression_rgtc"),
-				FormatFamily::Bptc => is_desktop_version(4, 2) || has_extension("GL_ARB_texture_compression_bptc") || has_extension("GL_EXT_texture_compression_bptc"),
-				FormatFamily::Etc => version.is_embedded && version.major >= 3,
-				FormatFamily::Astc => has_extension("GL_KHR_texture_compression_astc_ldr"),
-				FormatFamily::Uncompressed => true,
-			}
-		}
+		gl.read_format_support(TextureFormat::Compressed(format, ColorSpace::Gamma)).is_sampled
 	}
 
 	//==============================================================================
@@ -769,7 +760,7 @@ impl CompressedTexture {
 		if internal_format == 0 {
 			return Err(format!("CompressedTexture: {} 은 색으로 읽을 수 없다 (sRGB 형식이 없다, is_color_data 를 false 로 준다)", format_info.name));
 		}
-		let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(0) as u32;
+		let maximum_texture_size = gl.get_limits().maximum_texture_size;
 		if self.width > maximum_texture_size || self.height > maximum_texture_size {
 			return Err(format!("CompressedTexture: 기기의 텍스처 한도보다 크다 ({} x {}, 한도 {})", self.width, self.height, maximum_texture_size));
 		}

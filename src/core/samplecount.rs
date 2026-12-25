@@ -5,6 +5,7 @@
 //! - 2 보다 작게 청하면 멀티샘플 없음(0)이다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
+use crate::core::graphicsdevice::gldevice;
 
 //==============================================================================
 /// 받는 수 목록에서 표본 수 고르기. (GL 을 부르지 않는다)
@@ -34,7 +35,7 @@ pub(crate) fn choose_sample_count(requested_sample_count: i32, supported_sample_
 //==============================================================================
 /// 렌더버퍼 포맷들이 모두 받는 표본 수 목록 읽기. (한 프레임버퍼의 어태치먼트는 표본 수가 같아야 완성된다)
 /// - MAX_SAMPLES 를 넘는 수는 뺀다.
-/// - 웹은 물을 때마다 GPU 프로세스를 기다리므로 프레임마다 부르는 쪽은 읽은 것을 쥐어 둔다.
+/// - 엔진이 쓰는 형식의 답은 장치가 기억하지만, 목록을 새로 지으므로 프레임마다 부르는 쪽은 읽은 것을 쥐어 둔다.
 ///
 /// # 인자
 /// - `gl`: 물을 컨텍스트.
@@ -44,10 +45,10 @@ pub(crate) fn choose_sample_count(requested_sample_count: i32, supported_sample_
 /// 받는 표본 수 목록. (컨텍스트를 잃었거나 모두 받는 수가 없으면 빈 목록)
 //==============================================================================
 pub(crate) fn read_supported_sample_count_list(gl: &GlContext, internal_format_list: &[u32]) -> Vec<i32> {
-	let maximum_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_SAMPLES) };
+	let maximum_sample_count = gl.get_limits().maximum_sample_count as i32;
 	let mut common_sample_count_list: Option<Vec<i32>> = None;
 	for internal_format in internal_format_list {
-		let format_sample_count_list = read_format_sample_count_list(gl, *internal_format, maximum_sample_count);
+		let format_sample_count_list = read_format_sample_count_list(gl, *internal_format);
 		let mut sample_count_list = common_sample_count_list.unwrap_or_else(|| format_sample_count_list.clone());
 		sample_count_list.retain(|sample_count| *sample_count <= maximum_sample_count && format_sample_count_list.contains(sample_count));
 		common_sample_count_list = Some(sample_count_list);
@@ -56,55 +57,19 @@ pub(crate) fn read_supported_sample_count_list(gl: &GlContext, internal_format_l
 }
 
 //==============================================================================
-/// 렌더버퍼 포맷 하나가 받는 표본 수. (웹, 플랫폼 층이 SAMPLES 목록을 읽는다)
+/// 렌더버퍼 포맷 하나가 받는 표본 수. (GL 내부 형식으로)
+/// - 엔진이 쓰지 않는 형식(게임이 RenderTarget::read_supported_sample_count 에 준 것)은 GL 장치에 바로 묻는다.
 //==============================================================================
-#[cfg(target_arch = "wasm32")]
-fn read_format_sample_count_list(_gl: &GlContext, internal_format: u32, _maximum_sample_count: i32) -> Vec<i32> {
-	crate::platform::read_renderbuffer_sample_counts(internal_format)
-}
-
-//==============================================================================
-/// 렌더버퍼 포맷 하나가 받는 표본 수. (데스크탑, glGetInternalformativ)
-/// - 그 함수는 GL 4.2, GL ES 3.0, GL_ARB_internalformat_query 에 있다. 없으면(GL 3.3) MAX_SAMPLES 까지의 2 의 거듭제곱을 받는 것으로 본다.
-///   그때는 GL 이 더 큰 수로 지을 수 있어, 지은 쪽이 RENDERBUFFER_SAMPLES 로 실제 수를 읽는다.
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn read_format_sample_count_list(gl: &GlContext, internal_format: u32, maximum_sample_count: i32) -> Vec<i32> {
-	if is_internal_format_query_supported(gl) {
-		let mut sample_count_count = [0i32];
-		unsafe {
-			gl.get_internal_format_i32_slice(glow::RENDERBUFFER, internal_format, glow::NUM_SAMPLE_COUNTS, &mut sample_count_count);
+fn read_format_sample_count_list(gl: &GlContext, internal_format: u32) -> Vec<i32> {
+	let sample_count_list = match gldevice::find_texture_format(internal_format) {
+		Some(texture_format) => {
+			gl.read_format_support(texture_format).sample_counts
 		}
-		if sample_count_count[0] > 0 {
-			let mut sample_count_list = vec![0i32; sample_count_count[0] as usize];
-			unsafe {
-				gl.get_internal_format_i32_slice(glow::RENDERBUFFER, internal_format, glow::SAMPLES, &mut sample_count_list);
-			}
-			return sample_count_list;
+		None => {
+			gl.read_opengl_device("get_internal_format_i32_slice").read_sample_count_list(internal_format)
 		}
-	}
-	let mut sample_count_list = Vec::new();
-	let mut sample_count = 2;
-	while sample_count < maximum_sample_count {
-		sample_count_list.push(sample_count);
-		sample_count *= 2;
-	}
-	if maximum_sample_count >= 2 {
-		sample_count_list.push(maximum_sample_count);
-	}
-	sample_count_list
-}
-
-//==============================================================================
-/// 포맷마다 받는 표본 수를 물을 수 있는지. (glow 는 싣지 못한 GL 함수를 부르면 멈추므로 먼저 본다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn is_internal_format_query_supported(gl: &GlContext) -> bool {
-	let version = gl.version();
-	if version.is_embedded {
-		return version.major >= 3;
-	}
-	(version.major, version.minor) >= (4, 2) || gl.supported_extensions().contains("GL_ARB_internalformat_query")
+	};
+	sample_count_list.into_iter().map(|sample_count| sample_count as i32).collect()
 }
 
 #[cfg(test)]
@@ -145,7 +110,7 @@ mod tests {
 		let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 		for internal_format_list in [[glow::RGBA8, glow::DEPTH_COMPONENT24], [glow::RGBA16F, glow::DEPTH_COMPONENT24], [glow::RGB8, glow::DEPTH24_STENCIL8]] {
 			let supported_sample_count_list = read_supported_sample_count_list(gl, &internal_format_list);
-			println!("받는 수 {:?} (물을 수 있음 {}, MAX_SAMPLES {})", supported_sample_count_list, is_internal_format_query_supported(gl), maximum_sample_count);
+			println!("받는 수 {:?} (물을 수 있음 {}, MAX_SAMPLES {})", supported_sample_count_list, gl.read_opengl_device("get_internal_format_i32_slice").is_internal_format_query_supported(), maximum_sample_count);
 			for requested_sample_count in [2, 3, 4, 8] {
 				let chosen_sample_count = choose_sample_count(requested_sample_count, &supported_sample_count_list);
 				unsafe {

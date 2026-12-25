@@ -87,7 +87,8 @@ tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore]
 5. **성능 기능은 엔진 기본.** 묶어 그리기와 화면 밖 거르기를 기본으로 켠다. (원본도 같이 기본 켬으로 바꿨다)
 6. **ECS 로 가지 않는다.** 원본의 씬, 노드, 컴포넌트 꼴을 그대로 둬서 vanilla.js 게임을 옮기기 쉽게 한다.
 7. **2D 와 3D 는 GL 컨텍스트 하나를 같이 쓴다.** (원본 원칙 그대로) 원본 3D 씬은 자체 rAF 를 돌지만 러스트 판은 씬의 pre_draw 에서 그림자, 씬, 블룸 패스를 그리고 `graphic.restore_render_state()` 뒤에 2D 를 그린다. 2D 그리기 사이에 끼우는 3D 는 `Graphic.run_external_pass` 로 감싼다. (노드 사각형 안의 툰 3D 는 ToonView3D 가 이 길로 그린다, 원본과 같다) 데스크탑 GL 설정은 깊이 24, 스텐실 8 이다. (examples/modelviewer.rs)
-   그 컨텍스트가 `GlContext`(core/glcontext.rs)다. 안에 그래픽 장치 자리(`DeviceSlot`, 지금은 OpenGL 하나로 `glow::Context` 를 든다)와 GL 상태 캐시(core/glstatecache.rs)를 든다. Graphic 이 `Rc<GlContext>` 로 가지고, 버려질 때 GL 자원을 스스로 지우는 것(ScreenEffect, HeatHazeEffect, ToonView3D, 비동기 텍스처)은 `Weak<GlContext>` 로 든다. glow 를 바로 부르는 길은 crate 안의 `GlContext::read_opengl` 하나이고, 상태를 바꾸는 GL 은 상태 캐시를 거친다. 상태 캐시는 Graphic 이 지어질 때 걸리고 그 스레드에서만 보인다.
+   그 컨텍스트가 `GlContext`(core/glcontext.rs)다. 안에 그래픽 장치 자리(`DeviceSlot`, 지금은 OpenGL 하나로 `GlDevice` 를 든다)와 GL 상태 캐시(core/glstatecache.rs)를 든다. Graphic 이 `Rc<GlContext>` 로 가지고, 버려질 때 GL 자원을 스스로 지우는 것(ScreenEffect, HeatHazeEffect, ToonView3D, 비동기 텍스처)은 `Weak<GlContext>` 로 든다. glow 를 바로 부르는 길은 crate 안의 `GlContext::read_opengl` 하나이고, 상태를 바꾸는 GL 은 상태 캐시를 거친다. 상태 캐시는 Graphic 이 지어질 때 걸리고 그 스레드에서만 보인다.
+   장치는 core/graphicsdevice/ 에 있다: 백엔드가 구현할 트레이트 `GraphicsDevice`(mod.rs), 그 타입(types.rs), OpenGL 장치 `GlDevice`(gldevice.rs). 기기의 한도와 확장, 판, 형식을 묻는 GL 은 gldevice.rs 에만 있고, 엔진은 `GlContext::get_limits`(`DeviceLimits`)와 `GlContext::read_format_support`(`FormatSupport`)로 묻는다. 자원 짓기와 그리기는 아직 GlContext 의 GL 함수로 한다. 밖에 열지 않은 자리라 `#[doc(hidden)]` 이고 API 자료에 나오지 않는다.
 
 ## 3. 소유 구조
 

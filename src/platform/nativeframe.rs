@@ -10,6 +10,7 @@
 use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::gldevice;
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::platform::external::PlatformTouchPhase;
 use std::time::Duration;
@@ -66,14 +67,10 @@ pub(crate) fn read_screen_sample_count(engine: &Engine) -> u8 {
 /// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니면 실패)
 //==============================================================================
 pub(crate) fn create_graphic(gl: glow::Context, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
-	// 3.3 을 청해도 드라이버가 없는 윈도우는 GDI 의 GL 1.1 을 돌려준다. (WGL_ARB_create_context 가 없으면 glutin 이 판을 묻지 않은 컨텍스트를 만든다) 셰이더 함수가 없어 그리기 전에 알린다.
-	let gl_version = glow::HasContext::version(&gl);
-	if gl_version.is_embedded || (gl_version.major, gl_version.minor) < (3, 3) {
-		return Err(format!("OpenGL 3.3 코어가 없다: {}.{} {} (그래픽 드라이버를 깔거나, GPU 가 없는 기계는 메사 llvmpipe 같은 소프트웨어 GL 을 둔다)", gl_version.major, gl_version.minor, gl_version.vendor_info));
-	}
+	gldevice::check_version(&gl)?;
 	// 찍기 모드는 GL 렌더러를 남긴다. (CI 기계가 하드웨어 GL 인지 소프트웨어 GL 인지 기록에서 가른다)
 	if std::env::var("VANILLA_CAPTURE_PATH").is_ok() {
-		let (renderer, version_text) = unsafe { (glow::HasContext::get_parameter_string(&gl, glow::RENDERER), glow::HasContext::get_parameter_string(&gl, glow::VERSION)) };
+		let (renderer, version_text) = gldevice::read_renderer_text(&gl);
 		eprintln!("Engine: 찍기 GL 렌더러 {}, 판 {}", renderer, version_text);
 	}
 	Graphic::new(gl, preserve_drawing_buffer, color_space)

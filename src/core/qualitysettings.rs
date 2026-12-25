@@ -2662,25 +2662,18 @@ fn read_sample_count_step(value: f64) -> i32 {
 }
 
 //==============================================================================
-/// GL 컨텍스트에서 기기 한도 읽기.
+/// 장치에서 기기 한도 읽기. (컨텍스트를 잃은 동안은 None)
 //==============================================================================
 fn read_device_limits_from_gl(gl: &GlContext) -> Option<QualityDeviceLimits> {
 	if gl.is_context_lost() {
 		return None;
 	}
-	let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
-	let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
-	let has_anisotropic_extension = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
-	let mut maximum_anisotropy = 1.0;
-	if has_anisotropic_extension {
-		maximum_anisotropy = unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) };
-	}
-	let is_float_color_supported = crate::graphics3d::postprocessstack::PostProcessStack::is_float_color_supported(gl);
+	let device_limits = gl.get_limits();
 	Some(QualityDeviceLimits {
-		maximum_sample_count,
-		maximum_anisotropy,
-		maximum_texture_size,
-		is_float_color_supported,
+		maximum_sample_count: device_limits.maximum_sample_count as i32,
+		maximum_anisotropy: device_limits.maximum_anisotropy.unwrap_or(1.0),
+		maximum_texture_size: device_limits.maximum_texture_size as i32,
+		is_float_color_supported: crate::graphics3d::postprocessstack::PostProcessStack::is_float_color_supported(gl),
 	})
 }
 

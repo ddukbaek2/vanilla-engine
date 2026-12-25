@@ -1,0 +1,164 @@
+//==============================================================================
+//! 그래픽 장치. (백엔드가 구현하는 트레이트와 그 타입, OpenGL 장치)
+//! - GlContext 가 장치 하나를 든다. 엔진은 한도와 형식을 GlContext::get_limits, GlContext::read_format_support 로 묻고, 기기에 묻는 GL 은 gldevice.rs 에만 있다.
+//! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다.
+//! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
+//==============================================================================
+pub(crate) mod gldevice;
+pub mod types;
+
+pub use types::*;
+
+//==============================================================================
+/// 그래픽 장치. (백엔드가 구현하는 것 모두, GlContext 가 하나를 들고 게임은 부르지 않는다)
+/// - 명령은 부른 차례가 곧 그리는 차례다. 장벽과 메모리와 동시에 도는 프레임 수는 백엔드가 스스로 정한다.
+/// - 좌표는 GL 과 같다. 깊이는 -1 ~ 1, 텍스처와 판의 첫 행은 아래다.
+//==============================================================================
+pub trait GraphicsDevice {
+	/// 장치의 이름. ("opengl" 같은 것, 오류 글에 쓴다)
+	fn get_name(&self) -> &str;
+
+	/// 한도와 기능. (처음 물을 때 읽고 기억한다)
+	fn get_limits(&self) -> &DeviceLimits;
+
+	/// 형식 하나로 할 수 있는 일. (처음 물을 때 읽고 기억한다)
+	fn read_format_support(&self, format: TextureFormat) -> FormatSupport;
+
+	// 자원. (지우면 이름은 바로 죽고, 메모리는 GPU 가 다 쓴 뒤 백엔드가 놓는다)
+	/// 텍스처 짓기. (내용은 정해지지 않는다)
+	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String>;
+
+	/// 텍스처의 한 네모에 바이트 쓰기. (첫 행이 아래, row_byte_count 는 행 하나의 바이트)
+	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, bytes: &[u8], row_byte_count: usize);
+
+	/// 텍스처에 붙은 샘플러 바꾸기.
+	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor);
+
+	/// 0 단계로 나머지 밉 단계 짓기.
+	fn generate_mipmap(&self, texture: TextureHandle);
+
+	/// 텍스처 지우기.
+	fn delete_texture(&self, texture: TextureHandle);
+
+	/// 유닛에 따로 묶을 샘플러 짓기.
+	fn create_sampler(&self, sampler: &SamplerDescriptor) -> Result<SamplerHandle, String>;
+
+	/// 샘플러 지우기.
+	fn delete_sampler(&self, sampler: SamplerHandle);
+
+	/// 버퍼 짓기.
+	fn create_buffer(&self, descriptor: &BufferDescriptor) -> Result<BufferHandle, String>;
+
+	/// 버퍼의 한 자리에 바이트 쓰기. (is_rest_discarded 면 나머지 내용은 버려도 된다)
+	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool);
+
+	/// 버퍼 지우기.
+	fn delete_buffer(&self, buffer: BufferHandle);
+
+	/// 정점 묶음 짓기.
+	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String>;
+
+	/// 정점 묶음의 꼴 번호. (같은 꼴이면 같은 번호, PipelineDescriptor 의 vertex_layout)
+	fn read_vertex_layout(&self, vertex_input: VertexInputHandle) -> u32;
+
+	/// 정점 묶음 지우기.
+	fn delete_vertex_input(&self, vertex_input: VertexInputHandle);
+
+	/// 렌더 판 짓기.
+	fn create_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String>;
+
+	/// 판에 붙은 텍스처의 단계와 면 바꾸기. (attachment_index 는 색 판 번호)
+	fn set_render_target_view(&self, render_target: RenderTargetHandle, attachment_index: usize, view: &TextureView);
+
+	/// 판의 꼴. (형식과 표본 수, None 이면 화면)
+	fn read_target_signature(&self, render_target: Option<RenderTargetHandle>) -> TargetSignature;
+
+	/// 렌더 판 지우기. (붙은 텍스처는 그대로 둔다)
+	fn delete_render_target(&self, render_target: RenderTargetHandle);
+
+	// 셰이더와 파이프라인.
+	/// 프로그램 짓기. (is_deferred 면 맡기기만 한다)
+	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String>;
+
+	/// 프로그램 짓기가 어디까지 왔는지.
+	fn read_program_state(&self, program: ProgramHandle) -> ProgramState;
+
+	/// 유니폼의 자리 찾기. (셰이더가 쓰지 않으면 None)
+	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
+
+	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다)
+	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
+
+	/// 프로그램 지우기.
+	fn delete_program(&self, program: ProgramHandle);
+
+	/// 파이프라인 미리 짓기. (GL 은 하는 일이 없다)
+	fn prepare_pipeline(&self, descriptor: &PipelineDescriptor);
+
+	// 프레임과 패스.
+	/// 프레임 열기. (앞 프레임을 기다리는 유일한 자리)
+	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError>;
+
+	/// 프레임 닫기. (명령을 내고 화면을 넘긴다)
+	fn end_frame(&self) -> Result<(), DeviceError>;
+
+	/// 패스 열기.
+	fn begin_pass(&self, descriptor: &PassDescriptor);
+
+	/// 패스 닫기.
+	fn end_pass(&self);
+
+	// 패스 안. (앞단이 바뀐 것만 부른다)
+	/// 파이프라인 고르기. (짓지 못하면 까닭)
+	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String>;
+
+	/// 정점 묶음 고르기.
+	fn set_vertex_input(&self, vertex_input: VertexInputHandle);
+
+	/// 배열을 끈 정점 속성의 고정 값.
+	fn set_constant_attribute(&self, location: u32, value: [f32; 4]);
+
+	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것)
+	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
+
+	/// 유니폼 블록의 버퍼 고르기.
+	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_offset: usize, byte_count: usize);
+
+	/// 뷰포트. (왼쪽, 아래, 가로, 세로)
+	fn set_viewport(&self, rect: [i32; 4]);
+
+	/// 가위. (왼쪽, 아래, 가로, 세로, None 이면 끔)
+	fn set_scissor(&self, rect: Option<[i32; 4]>);
+
+	/// 스텐실 기준값.
+	fn set_stencil_reference(&self, reference: u8);
+
+	/// 패스 가운데에 네모 비우기. (값이 None 인 판은 그대로 둔다, stencil 은 값과 쓰기 마스크)
+	fn clear_rect(&self, rect: [i32; 4], color: Option<[f32; 4]>, color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>);
+
+	/// 그리기.
+	fn draw(&self, draw_call: &DrawCall);
+
+	// 패스 밖.
+	/// 판에서 판으로 옮기기.
+	fn blit(&self, descriptor: &BlitDescriptor);
+
+	/// 판의 네모를 텍스처로 옮기기. (source 가 None 이면 화면)
+	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion);
+
+	/// 판의 네모를 기다려 읽기. (첫 행이 아래, source 가 None 이면 화면)
+	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String>;
+
+	// 재기.
+	/// GPU 시간 재기 시작. (잴 수 없는 기기면 None)
+	fn begin_timer(&self) -> Option<TimerHandle>;
+
+	/// GPU 시간 재기 끝.
+	fn end_timer(&self);
+
+	/// 잰 시간. (나노초, 아직 나오지 않았으면 None)
+	fn read_timer(&self, timer: TimerHandle) -> Option<u64>;
+
+	/// 맡긴 명령이 모두 끝나기를 기다리기.
+	fn wait_idle(&self);
+}

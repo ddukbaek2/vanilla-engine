@@ -1048,7 +1048,7 @@ fn define_storage(gl: &GlContext, entry: &StreamedTexture, texture: GlTexture, t
 	let read_size = |level: u32| ((entry.width >> level).max(1) as i32, (entry.height >> level).max(1) as i32);
 	unsafe {
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		if cfg!(target_arch = "wasm32") || gl.version().is_embedded {
+		if gl.read_opengl_device("tex_storage_2d").is_texture_storage_supported() {
 			let (width, height) = read_size(top_level);
 			gl.tex_storage_2d(glow::TEXTURE_2D, level_count as i32, internal_format, width, height);
 		}

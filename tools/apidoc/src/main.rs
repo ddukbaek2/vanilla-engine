@@ -11,6 +11,7 @@
 //! - counterpart 는 docs/api/counterpart.<판>.json 의 짝(vanilla.js 의 같은 항목)이다. `--counterpart <vanilla.js 의 docs/api/<판>.json>` 으로 그 표를 다시 짓는다.
 //! - 초안 모듈(이름이 experimental 이거나 experimental/ 로 시작하는 것)은 자료와 짝 표에 넣지 않는다. 초안을 가리키는 짝도 뺀다.
 //!   밖에서 닿지 않는 모듈의 아이템을 초안 모듈에서만 다시 내보냈으면 그것도 초안이다. (split_draft_modules)
+//! - `#[doc(hidden)]` 을 단 모듈은 아직 밖에 열지 않은 자리라 자료에 넣지 않는다. (멤버 하나에 단 것은 그대로 넣는다)
 //!   `--check`(초안은 메모리에서 지어 따로 본다), `--gaps`, `--missing`, doctest 는 초안도 본다.
 //! - 사용:
 //!   ```text
@@ -309,6 +310,21 @@ fn has_test_configuration(attributes: &[syn::Attribute]) -> bool {
 		}
 		if let syn::Meta::List(list) = &attribute.meta {
 			return list.tokens.to_string().trim() == "test";
+		}
+		false
+	})
+}
+
+//==============================================================================
+/// `#[doc(hidden)]` 이 붙었는지.
+//==============================================================================
+fn is_document_hidden(attributes: &[syn::Attribute]) -> bool {
+	attributes.iter().any(|attribute| {
+		if !attribute.path().is_ident("doc") {
+			return false;
+		}
+		if let syn::Meta::List(list) = &attribute.meta {
+			return list.tokens.to_string().trim() == "hidden";
 		}
 		false
 	})
@@ -957,7 +973,8 @@ impl Collector {
 		for item in items {
 			match item {
 				syn::Item::Mod(item_module) => {
-					if has_test_configuration(&item_module.attrs) {
+					// 문서에서 숨긴 모듈(#[doc(hidden)] pub mod)은 아직 밖에 열지 않은 자리라 읽지 않는다.
+					if has_test_configuration(&item_module.attrs) || is_document_hidden(&item_module.attrs) {
 						continue;
 					}
 					// path 로 이은 모듈은 그 파일이 제자리에서 이미 읽힌다. (바깥 갈래가 같이 쓰는 데스크탑 모듈)

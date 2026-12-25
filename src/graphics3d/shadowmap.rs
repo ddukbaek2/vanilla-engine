@@ -395,10 +395,10 @@ pub(crate) fn create_shadow_depth_sampler(gl: &crate::GlContext) -> Result<glow:
 }
 
 //==============================================================================
-/// 품질 값의 그림자 해상도를 기기 한도로 줄이기. (원본 readQualityShadowResolution 의 readEffectiveValue, 한도는 GL MAX_TEXTURE_SIZE)
+/// 품질 값의 그림자 해상도를 기기 한도로 줄이기. (원본 readQualityShadowResolution 의 readEffectiveValue, 한도는 장치의 maximum_texture_size)
 //==============================================================================
 fn read_limited_shadow_resolution(gl: &crate::GlContext, resolution: i32) -> i32 {
-	let maximum_texture_size = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_TEXTURE_SIZE) };
+	let maximum_texture_size = gl.get_limits().maximum_texture_size as i32;
 	if maximum_texture_size > 0 {
 		resolution.min(maximum_texture_size).max(1)
 	}
@@ -1425,7 +1425,7 @@ impl ShadowMap {
 		if !self.is_character_shadow_enabled.get() || requested_resolution < CHARACTER_SHADOW_RESOLUTION_MINIMUM {
 			return 0;
 		}
-		let maximum_texture_size = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_TEXTURE_SIZE) };
+		let maximum_texture_size = gl.get_limits().maximum_texture_size as i32;
 		let limited_resolution = requested_resolution.min(maximum_texture_size - resolution);
 		if limited_resolution >= CHARACTER_SHADOW_RESOLUTION_MINIMUM { limited_resolution } else { 0 }
 	}

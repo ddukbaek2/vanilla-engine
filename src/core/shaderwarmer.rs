@@ -73,7 +73,7 @@ impl ShaderWarmer {
 	/// 만든 워머. 확장이 없으면 아무것도 걸지 않아 is_finished 가 바로 true 다. (컴파일이나 링크가 틀려도 오류를 내지 않는다)
 	//==============================================================================
 	pub fn new(gl: &GlContext, program_source_list: &[ShaderWarmerSource]) -> ShaderWarmer {
-		let is_supported = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("parallel_shader_compile"));
+		let is_supported = gl.get_limits().has_parallel_program_build;
 		let mut shader_warmer = ShaderWarmer { is_supported, pending_program_list: Vec::new() };
 		if !is_supported {
 			return shader_warmer;

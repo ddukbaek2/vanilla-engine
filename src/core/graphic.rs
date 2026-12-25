@@ -21,6 +21,7 @@
 //!   알파를 낮추는 모드 뒤에 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 달랐다. 렌더 타겟에는 알파도 쓴다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
+use crate::core::graphicsdevice::TextureFormat;
 use crate::base::color::Color;
 use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
@@ -3925,10 +3926,8 @@ impl Graphic {
 			self.destroy_offscreen_target(layer_target);
 			self.layer_target = None;
 		}
-		#[cfg(not(target_arch = "wasm32"))]
-		let offscreen_format = OffscreenFormat::Rgba16Float;
-		#[cfg(target_arch = "wasm32")]
-		let offscreen_format = if self.gl.supported_extensions().contains("EXT_color_buffer_float") {
+		// 32 비트 실수 판까지 그리는 기기에서만 반 정밀도 실수로 짓는다. (웹에서 EXT_color_buffer_float 가 있는지와 같다, 반 정밀도 판만 그리는 기기는 RGBA8)
+		let offscreen_format = if self.gl.read_format_support(TextureFormat::Rgba32Float).is_render_target {
 			OffscreenFormat::Rgba16Float
 		}
 		else {
@@ -5615,8 +5614,7 @@ impl Graphic {
 		if self.batch_shader_program.is_some() {
 			return Ok(());
 		}
-		let maximum_texture_unit_count = unsafe { crate::core::glstatecache::get_parameter_i32(&self.gl, glow::MAX_TEXTURE_IMAGE_UNITS) };
-		let texture_slot_count = (maximum_texture_unit_count.max(1) as usize).min(BATCH_TEXTURE_SLOT_LIMIT);
+		let texture_slot_count = (self.gl.get_limits().maximum_fragment_samplers.max(1) as usize).min(BATCH_TEXTURE_SLOT_LIMIT);
 		let batch_shader_program = ShaderProgram::new(&self.gl, BATCH_VERTEXSHADER_SOURCE, &create_batch_fragment_shader_source(texture_slot_count))?;
 		self.batch_texture_slot_count = texture_slot_count;
 		self.clear_batch_textures();
@@ -6979,13 +6977,8 @@ impl Graphic {
 		let offscreen_format = self.framebuffer_format_table.get(&framebuffer).copied().unwrap_or(OffscreenFormat::Rgba8);
 		let is_float_format = offscreen_format == OffscreenFormat::Rgba16Float || offscreen_format == OffscreenFormat::Rgba32Float;
 		// RGBA32F 칸은 웹에서 OES_texture_float_linear 가 있어야 쌍선형으로 읽는다. (데스크탑 GL 3.3 은 늘 읽는다)
-		#[cfg(not(target_arch = "wasm32"))]
-		let (is_float_target, is_source_filterable) = (is_float_format, true);
-		#[cfg(target_arch = "wasm32")]
-		let (is_float_target, is_source_filterable) = {
-			let supported_extensions = self.gl.supported_extensions();
-			(is_float_format && supported_extensions.contains("EXT_color_buffer_float"), offscreen_format != OffscreenFormat::Rgba32Float || supported_extensions.contains("OES_texture_float_linear"))
-		};
+		let is_float_target = is_float_format && self.gl.read_format_support(TextureFormat::Rgba32Float).is_render_target;
+		let is_source_filterable = offscreen_format != OffscreenFormat::Rgba32Float || self.gl.read_format_support(TextureFormat::Rgba32Float).is_filtered;
 		let source = BackdropBlurSource {
 			texture: backdrop_target.texture,
 			framebuffer: backdrop_target.framebuffer,
@@ -9504,7 +9497,7 @@ impl Graphic {
 /// - 웹의 glow 는 묶인 것이 없을 때(null) 읽으면 "A resource was created externally" 로 패닉한다.
 ///   그래서 웹은 플랫폼 층이 들고 있는 WebGL2 컨텍스트로 먼저 null 인지 보고, 묶인 것이 있을 때만 glow 로 읽는다. 데스크탑 glow 는 0 을 None 으로 준다.
 //==============================================================================
-fn is_gl_binding_present(parameter: u32) -> bool {
+pub(crate) fn is_gl_binding_present(parameter: u32) -> bool {
 	#[cfg(target_arch = "wasm32")]
 	{
 		crate::platform::is_gl_binding_present(parameter)

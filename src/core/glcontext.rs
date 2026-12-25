@@ -2,8 +2,9 @@
 //! 엔진 GL 컨텍스트. (원본 Graphic.getWebGL2RenderingContext 가 주는 컨텍스트, 상태 함수를 가로챈 것)
 //! - 원본은 컨텍스트 객체의 상태 함수를 가로채 게임이 직접 부른 GL 까지 상태 캐시가 기억한다. glow 의 HasContext 는 봉인된 트레이트라
 //!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
-//! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(glow::Context) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
+//! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
+//! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
 //! - 그 밖의 것(그리기, 버퍼 채우기, 유니폼, 셰이더 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다)
@@ -15,6 +16,8 @@
 use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::gldevice::GlDevice;
+use crate::core::graphicsdevice::{DeviceLimits, FormatSupport, GraphicsDevice, TextureFormat};
 use glow::HasContext;
 
 mod generated;
@@ -79,7 +82,7 @@ pub struct GlContext {
 //==============================================================================
 enum DeviceSlot {
 	/// OpenGL. (데스크탑 GL 3.3, 웹 WebGL2, 가상 호출 없이 glow 를 바로 부른다)
-	OpenGl(glow::Context),
+	OpenGl(GlDevice),
 }
 
 impl GlContext {
@@ -131,7 +134,7 @@ impl GlContext {
 	/// OpenGL 컨텍스트로 짓기. (상태 캐시는 아직 없다, Graphic::new 가 glstatecache::attach 로 건다)
 	//==============================================================================
 	pub(crate) fn new(context: glow::Context) -> GlContext {
-		GlContext { device: DeviceSlot::OpenGl(context), state_cache: GlStateCacheSlot::new() }
+		GlContext { device: DeviceSlot::OpenGl(GlDevice::new(context)), state_cache: GlStateCacheSlot::new() }
 	}
 
 	//==============================================================================
@@ -153,10 +156,57 @@ impl GlContext {
 	/// 안의 glow 컨텍스트.
 	//==============================================================================
 	#[inline]
-	pub(crate) fn read_opengl(&self, _function_name: &str) -> &glow::Context {
+	pub(crate) fn read_opengl(&self, function_name: &str) -> &glow::Context {
+		self.read_opengl_device(function_name).get_context()
+	}
+
+	//==============================================================================
+	/// OpenGL 장치 읽기. (GL 에만 있는 물음, 판 버리기와 저장소 잡기 같은 것을 부를 때)
+	/// - 장치가 OpenGL 이 아니면 부른 함수의 이름을 담은 오류가 나는 자리다. 지금은 장치가 하나라 이름을 쓰지 않는다.
+	///
+	/// # 인자
+	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	///
+	/// # 돌려줌
+	/// OpenGL 장치.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn read_opengl_device(&self, _function_name: &str) -> &GlDevice {
 		match &self.device {
-			DeviceSlot::OpenGl(context) => {
-				context
+			DeviceSlot::OpenGl(device) => {
+				device
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 장치의 한도와 기능. (처음 물을 때 한 번 읽는다, 컨텍스트를 잃은 동안 처음 물으면 모두 0 이고 없음)
+	///
+	/// # 돌려줌
+	/// 한도와 기능.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn get_limits(&self) -> &DeviceLimits {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.get_limits()
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 형식 하나로 장치가 할 수 있는 일. (형식마다 처음 물을 때 한 번 읽는다)
+	///
+	/// # 인자
+	/// - `format`: 물을 형식.
+	///
+	/// # 돌려줌
+	/// 읽기, 거르기, 그리기, 섞기를 할 수 있는지와 받는 표본 수.
+	//==============================================================================
+	pub(crate) fn read_format_support(&self, format: TextureFormat) -> FormatSupport {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.read_format_support(format)
 			}
 		}
 	}
@@ -173,8 +223,8 @@ impl GlContext {
 	#[inline]
 	fn read_opengl_mut(&mut self, _function_name: &str) -> &mut glow::Context {
 		match &mut self.device {
-			DeviceSlot::OpenGl(context) => {
-				context
+			DeviceSlot::OpenGl(device) => {
+				device.get_context_mut()
 			}
 		}
 	}

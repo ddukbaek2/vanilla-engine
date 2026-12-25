@@ -276,7 +276,7 @@ impl DynamicAtlas {
 	/// 생성. (한 장의 크기는 기기 한도로 자른다)
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext, page_size: u32) -> DynamicAtlas {
-		let maximum_texture_size = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::MAX_TEXTURE_SIZE) }.max(MINIMUM_PAGE_SIZE as i32) as u32;
+		let maximum_texture_size = gl.get_limits().maximum_texture_size.max(MINIMUM_PAGE_SIZE);
 		DynamicAtlas { page_size: page_size.clamp(MINIMUM_PAGE_SIZE, maximum_texture_size), page_list: Vec::new(), last_page_id: 0, entry_table: HashMap::new(), retry_frame: 0 }
 	}
 

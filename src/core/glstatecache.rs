@@ -5,7 +5,7 @@
 //!   엔진의 상태 함수 호출이 이 모듈의 같은 이름 함수(첫 인자 gl)를 거쳐 GL 을 부른다.
 //! - 상태를 바꾸는 함수는 늘 GL 을 부르고 바뀐 값을 기억한다. 같은 값이면 건너뛰는 것은 부르는 쪽이 is_program_in_use 같은 것으로 물어 한다. (원본과 같음)
 //! - 읽는 함수(get_parameter_*, is_enabled, read_*)는 기억한 값으로 답한다. 모르는 값(처음, reset 뒤, 검사하지 못한 인자를 받은 뒤)만 GL 에 한 번 묻고 기억한다.
-//! - 기억하지 않는 값(ARRAY_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 묶음은 견주기(is_array_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 한 번 묻고 기억한다.
+//! - 기억하지 않는 값(ARRAY_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 묶음은 견주기(is_array_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 장치(GlDevice)가 한 번 묻고 기억한다.
 //! - 이 모듈을 거치지 않고 glow 로 상태를 바꾸면 reset 을 부른다. (Graphic::reset_gl_state_cache, 게임에 넘기는 GlContext 의 상태 함수는 이 모듈을 거친다)
 //! - 검사 모드(VANILLA_GL_STATE_CHECK=1)는 그리기 앞마다 기억한 값을 진짜 GL 과 견준다. (아래 '검사 모드')
 //! - 캐시를 걸지 않은 컨텍스트(Graphic 밖에서 만든 것)는 기억 없이 GL 을 그대로 부르고 묻는다.
@@ -40,10 +40,6 @@ const STENCIL_OPERATION_LIST: [u32; 8] = [glow::KEEP, glow::ZERO, glow::REPLACE,
 
 /// 섞기 식으로 받는 값. (원본 BLEND_EQUATION_SET)
 const BLEND_EQUATION_LIST: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow::FUNC_REVERSE_SUBTRACT, glow::MIN, glow::MAX];
-
-
-/// 바뀌지 않는 한도 값 가운데 i32 하나로 읽는 것. (처음 읽을 때 한 번 묻고 기억한다)
-const CONSTANT_PARAMETER_LIST: [u32; 17] = [glow::MAX_TEXTURE_SIZE, glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS, glow::MAX_RENDERBUFFER_SIZE, glow::MAX_SAMPLES, glow::MAX_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_ATTRIBS, glow::MAX_VERTEX_UNIFORM_VECTORS, glow::MAX_FRAGMENT_UNIFORM_VECTORS, glow::MAX_VARYING_VECTORS, glow::MAX_DRAW_BUFFERS, glow::MAX_COLOR_ATTACHMENTS, glow::MAX_UNIFORM_BUFFER_BINDINGS, glow::MAX_UNIFORM_BLOCK_SIZE];
 
 /// 화면 판을 읽기 전에 그 영역(x, y, 가로, 세로)을 같은 형식의 멀티샘플 없는 판에 풀고 그 판을 돌려주는 함수. (엔진 화면 판이 단다)
 pub(crate) type ScreenReadResolver = Rc<dyn Fn(&GlContext, i32, i32, i32, i32) -> Option<GlFramebuffer>>;
@@ -87,8 +83,6 @@ pub(crate) struct GlStateCache {
 	capability_list: [Cell<Option<bool>>; 10],
 	texture_binding_table: RefCell<HashMap<u32, Option<GlTexture>>>, // 키 유닛 * 4 + 대상 칸. (없으면 모른다)
 	pixel_store_table: RefCell<HashMap<u32, i32>>,
-	constant_parameter_table: RefCell<HashMap<u32, i32>>,
-	maximum_viewport_size: Cell<Option<[i32; 2]>>,
 	texture_target_table: RefCell<HashMap<GlTexture, usize>>, // 텍스처마다 처음 묶은 대상 칸. (다른 대상으로 묶으면 GL 이 무시한다)
 	program_link_status_table: RefCell<HashMap<GlProgram, bool>>, // 링크에 실패한 프로그램은 쓰게 해도 GL 이 무시한다.
 	deleted_framebuffer_set: RefCell<HashSet<GlFramebuffer>>, // 지운 것. (묶으면 GL 이 무시한다, 이 모듈의 create_* 로 같은 이름을 다시 받으면 뺀다)
@@ -131,8 +125,6 @@ impl GlStateCache {
 			capability_list: Default::default(),
 			texture_binding_table: RefCell::new(HashMap::new()),
 			pixel_store_table: RefCell::new(HashMap::new()),
-			constant_parameter_table: RefCell::new(HashMap::new()),
-			maximum_viewport_size: Cell::new(None),
 			texture_target_table: RefCell::new(HashMap::new()),
 			program_link_status_table: RefCell::new(HashMap::new()),
 			deleted_framebuffer_set: RefCell::new(HashSet::new()),
@@ -146,7 +138,7 @@ impl GlStateCache {
 	}
 
 	//==============================================================================
-	/// 기억 모두 잊기. (원본 reset, 다음에 읽을 때 GL 에 한 번씩 묻는다, 바뀌지 않는 한도 값과 객체마다의 기억은 그대로 둔다)
+	/// 기억 모두 잊기. (원본 reset, 다음에 읽을 때 GL 에 한 번씩 묻는다, 객체마다의 기억은 그대로 둔다)
 	//==============================================================================
 	pub(crate) fn reset(&self) {
 		self.draw_framebuffer.set(None);
@@ -173,33 +165,6 @@ impl GlStateCache {
 		}
 		self.texture_binding_table.borrow_mut().clear();
 		self.pixel_store_table.borrow_mut().clear();
-	}
-
-	//==============================================================================
-	/// 바뀌지 않는 한도 값 읽기. (처음에 한 번 묻는다)
-	//==============================================================================
-	fn read_constant_parameter(&self, gl: &glow::Context, parameter: u32) -> i32 {
-		if let Some(value) = self.constant_parameter_table.borrow().get(&parameter) {
-			return *value;
-		}
-		let value = unsafe { gl.get_parameter_i32(parameter) };
-		self.constant_parameter_table.borrow_mut().insert(parameter, value);
-		value
-	}
-
-	//==============================================================================
-	/// 뷰포트 크기 한도 읽기. (원본 MAX_VIEWPORT_DIMS)
-	//==============================================================================
-	fn read_maximum_viewport_size(&self, gl: &glow::Context) -> [i32; 2] {
-		if let Some(value) = self.maximum_viewport_size.get() {
-			return value;
-		}
-		let mut value = [0i32; 2];
-		unsafe {
-			gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut value);
-		}
-		self.maximum_viewport_size.set(Some(value));
-		value
 	}
 
 	//==============================================================================
@@ -458,7 +423,7 @@ pub(crate) unsafe fn viewport(gl: &GlContext, x: i32, y: i32, width: i32, height
 		if width < 0 || height < 0 {
 			return;
 		}
-		let maximum_viewport_size = state_cache.read_maximum_viewport_size(context);
+		let maximum_viewport_size = gl.get_limits().maximum_viewport_size.map(|size| size as i32);
 		if maximum_viewport_size[0] <= 0 || maximum_viewport_size[1] <= 0 {
 			state_cache.viewport.set(None);
 			return;
@@ -1188,8 +1153,7 @@ pub(crate) unsafe fn active_texture(gl: &GlContext, texture_unit: u32) {
 	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
-			let maximum_texture_unit_count = state_cache.read_constant_parameter(context, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS).max(0) as u32;
-			let is_valid = texture_unit >= glow::TEXTURE0 && texture_unit < glow::TEXTURE0 + maximum_texture_unit_count;
+			let is_valid = texture_unit >= glow::TEXTURE0 && texture_unit < glow::TEXTURE0 + gl.get_limits().maximum_texture_units;
 			state_cache.active_texture.set(if is_valid { Some(texture_unit) } else { None });
 		}
 	});
@@ -1353,8 +1317,7 @@ pub(crate) unsafe fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 				state_cache.pixel_store_table.borrow_mut().insert(parameter, value);
 				value
 			}
-			_ if CONSTANT_PARAMETER_LIST.contains(&parameter) => state_cache.read_constant_parameter(context, parameter),
-			_ => query(),
+			_ => gl.read_opengl_device("get_parameter_i32").find_constant_parameter(parameter).unwrap_or_else(query),
 		}
 	})
 }
@@ -1396,8 +1359,8 @@ pub(crate) unsafe fn get_parameter_i32_slice(gl: &GlContext, parameter: u32, out
 		let cell = match (state_cache, parameter) {
 			(Some(state_cache), glow::VIEWPORT) if out.len() >= 4 => &state_cache.viewport,
 			(Some(state_cache), glow::SCISSOR_BOX) if out.len() >= 4 => &state_cache.scissor_box,
-			(Some(state_cache), glow::MAX_VIEWPORT_DIMS) if out.len() >= 2 => {
-				out[..2].copy_from_slice(&state_cache.read_maximum_viewport_size(context));
+			(Some(_), glow::MAX_VIEWPORT_DIMS) if out.len() >= 2 => {
+				out[..2].copy_from_slice(&gl.get_limits().maximum_viewport_size.map(|size| size as i32));
 				return;
 			}
 			_ => {

@@ -76,6 +76,7 @@ use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer, GlRenderbuffer};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::TextureFormat;
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::subsurfacescatteringpass::{read_subsurface_scattering_settings, SubsurfaceScatteringPass, SubsurfaceScatteringSettings};
 use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
@@ -2168,34 +2169,7 @@ impl PostProcessStack {
 	/// RGBA16F 판에 그릴 수 있으면 true.
 	//==============================================================================
 	pub fn is_float_color_supported(gl: &GlContext) -> bool {
-		#[cfg(target_arch = "wasm32")]
-		{
-			let supported_extensions = gl.supported_extensions();
-			if !supported_extensions.contains("EXT_color_buffer_float") && !supported_extensions.contains("EXT_color_buffer_half_float") {
-				return false;
-			}
-		}
-		let previous_framebuffer = read_framebuffer_binding(gl);
-		let previous_texture = read_texture_binding(gl);
-		unsafe {
-			let Ok(test_texture) = crate::core::glstatecache::create_texture(gl) else {
-				return false;
-			};
-			let Ok(test_framebuffer) = crate::core::glstatecache::create_framebuffer(gl) else {
-				crate::core::glstatecache::delete_texture(gl, test_texture);
-				return false;
-			};
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(test_texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, 1, 1, 0, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(None));
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(test_framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(test_texture), 0);
-			let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-			crate::core::glstatecache::delete_framebuffer(gl, test_framebuffer);
-			crate::core::glstatecache::delete_texture(gl, test_texture);
-			is_complete
-		}
+		gl.read_format_support(TextureFormat::Rgba16Float).is_render_target
 	}
 
 	//==============================================================================

@@ -187,7 +187,7 @@ pub(crate) use web::read_optional_clipboard_text_with_callback;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::request_clipboard_paste;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use web::read_renderbuffer_sample_counts;
+pub(crate) use web::read_engine_gl_context;
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::systemfont::{find_fallback_font_file, find_family_font_file, list_family_font_faces};
 

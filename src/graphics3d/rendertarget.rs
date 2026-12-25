@@ -217,26 +217,6 @@ impl Drop for RenderGuard<'_> {
 	}
 }
 
-//==============================================================================
-/// 판 버리기(glInvalidateFramebuffer)를 부를 수 있는지. (웹과 GL ES 3.0 은 늘, 데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때)
-/// - glow 는 싣지 못한 GL 함수를 부르면 멈추므로 데스크탑 GL 3.3, 4.1 에서는 부르지 않는다.
-//==============================================================================
-fn is_invalidate_framebuffer_supported(gl: &GlContext) -> bool {
-	#[cfg(target_arch = "wasm32")]
-	{
-		let _ = gl;
-		true
-	}
-	#[cfg(not(target_arch = "wasm32"))]
-	{
-		let version = gl.version();
-		if version.is_embedded {
-			return version.major >= 3;
-		}
-		(version.major, version.minor) >= (4, 3) || gl.supported_extensions().contains("GL_ARB_invalidate_subdata")
-	}
-}
-
 impl RenderTarget {
 	//==============================================================================
 	/// 기기가 받는 표본 수. (포맷이 모두 받는 수 가운데 요청 수보다 크거나 같은 가장 작은 수, 없으면 가장 큰 수, 요청이 2 밑이면 0)
@@ -426,7 +406,7 @@ impl RenderTarget {
 			if state.depth_texture.is_some() {
 				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT | if state.use_stencil { glow::STENCIL_BUFFER_BIT } else { 0 }, glow::NEAREST);
 			}
-			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && is_invalidate_framebuffer_supported(gl) {
+			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && gl.read_opengl_device("invalidate_framebuffer").is_invalidate_framebuffer_supported() {
 				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
 				let mut attachment_list: Vec<u32> = (0..state.color_attachment_count).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
 				if state.depth_texture.is_some() {

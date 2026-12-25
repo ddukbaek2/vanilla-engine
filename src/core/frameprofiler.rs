@@ -339,15 +339,7 @@ impl FrameProfilerState {
 		if gl.is_context_lost() {
 			return;
 		}
-		#[cfg(target_arch = "wasm32")]
-		{
-			let is_supported = gl.supported_extensions().contains("EXT_disjoint_timer_query_webgl2");
-			self.is_gpu_timer_supported = Some(is_supported);
-		}
-		#[cfg(not(target_arch = "wasm32"))]
-		{
-			self.is_gpu_timer_supported = Some(true);
-		}
+		self.is_gpu_timer_supported = Some(gl.get_limits().has_timer);
 	}
 
 	//==============================================================================

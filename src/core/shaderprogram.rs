@@ -337,7 +337,7 @@ impl ShaderProgram {
 	/// 있으면 true. (있으면 컴파일과 링크를 맡기고 주 스레드를 막지 않고 끝을 물을 수 있다)
 	//==============================================================================
 	pub fn is_parallel_compile_supported(gl: &GlContext) -> bool {
-		gl.supported_extensions().iter().any(|extension_name| extension_name.contains("parallel_shader_compile"))
+		gl.get_limits().has_parallel_program_build
 	}
 
 	//==============================================================================

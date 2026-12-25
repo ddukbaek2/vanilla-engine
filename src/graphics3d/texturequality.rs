@@ -59,10 +59,8 @@ pub(crate) unsafe fn apply_bound_texture_quality(gl: &GlContext, requested_aniso
 	let anisotropy = read_texture_anisotropy(requested_anisotropy, anisotropy_quality);
 	unsafe {
 		if anisotropy > 0.0 || is_reapplied {
-			let has_anisotropic_extension = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
-			if has_anisotropic_extension {
-				let maximum_anisotropy = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) as f64;
-				gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy.min(maximum_anisotropy).max(1.0) as f32);
+			if let Some(maximum_anisotropy) = gl.get_limits().maximum_anisotropy {
+				gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy.min(maximum_anisotropy as f64).max(1.0) as f32);
 			}
 		}
 		let base_level = mipmap_limit.min(level_count as i32 - 1).max(0);

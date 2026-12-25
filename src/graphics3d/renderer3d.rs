@@ -2534,7 +2534,7 @@ impl Renderer3D {
 			return None;
 		}
 		let vertex_count = vertex_range.1;
-		let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+		let maximum_texture_size = gl.get_limits().maximum_texture_size;
 		let planned_height = vertex_count.div_ceil(vertex_count.clamp(1, 2048)) * 2 * target_count;
 		if maximum_texture_size > 0 && planned_height > maximum_texture_size as usize {
 			eprintln!("ToonRenderer: 모프 텍스처 높이 {} 가 이 기기의 MAX_TEXTURE_SIZE {} 를 넘어 모프 타깃을 올리지 않습니다. (꼭짓점 범위 {} 개, 타깃 {} 개)", planned_height, maximum_texture_size, vertex_count, target_count);

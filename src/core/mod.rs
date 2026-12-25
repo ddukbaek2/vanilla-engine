@@ -26,6 +26,9 @@ pub mod gamepadmanager;
 pub mod graphic;
 pub mod glcontext;
 pub(crate) mod glstatecache;
+// 그래픽 장치. (백엔드의 트레이트와 타입, OpenGL 장치, 아직 밖에 열지 않아 문서에 나오지 않는다)
+#[doc(hidden)]
+pub mod graphicsdevice;
 pub mod gpumemorytracker;
 pub mod frameprofiler;
 // GPU 경계의 수 바꾸기. (f64 를 유니폼의 f32 로)
