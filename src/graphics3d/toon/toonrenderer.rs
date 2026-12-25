@@ -192,7 +192,7 @@ use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, Stencil
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::environmentlight::{environment_irradiance_glsl, light_probe_irradiance_glsl, lightmap_bilinear_glsl, lightmap_direction_glsl, lightmap_head_glsl, lightmap_plain_glsl, EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::materialbase::{read_render_queue_value, CullMode, IndirectSource, MaterialBase, MeshMaterial};
@@ -7947,9 +7947,7 @@ impl ToonRenderer {
 					return;
 				};
 				if !instance_buffer.layout.has_tint() {
-					unsafe {
-						gl.vertex_attrib_4_f64(INSTANCE_TINT_LOCATION, 1.0, 1.0, 1.0, 1.0);
-					}
+					gl.set_device_constant_attribute(INSTANCE_TINT_LOCATION, [1.0; 4]);
 				}
 				(body_vertex_array, if instance_buffer.layout.has_matrix() { 1.0 } else { 2.0 })
 			}
@@ -8816,10 +8814,7 @@ impl ToonRenderer {
 		}
 		self.renderer.frame_statistics.drawn_object_count += instance_count;
 		if instance_count > 0 {
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.instance_buffer));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-			}
+			gl.write_device_buffer(mesh.instance_buffer, 0, float_slice_to_bytes(&instance_data), true);
 			#[cfg(test)]
 			count_instance_upload();
 			// 물체별 빛 목록이 인스턴스마다의 행렬을 읽게 칸을 먼저 돌려놓는다.
@@ -9499,9 +9494,7 @@ impl ToonRenderer {
 	//==============================================================================
 	fn apply_vertex_array(gl: &crate::GlContext, vertex_array: GlVertexArray) {
 		if !crate::core::glstatecache::is_vertex_array_bound(gl, Some(vertex_array)) {
-			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-			}
+			gl.set_device_vertex_input(Some(vertex_array));
 		}
 	}
 
@@ -9774,7 +9767,7 @@ impl ToonRenderer {
 			let slot_list_cell = if self.renderer.is_shadow_pass { &self.shadow_batch_slots } else { &self.batch_slots };
 			let mut slot_list = slot_list_cell.borrow_mut();
 			while slot_list.len() <= slot_index {
-				let Ok(buffer) = (unsafe { crate::core::glstatecache::create_buffer(gl) }) else {
+				let Ok(buffer) = gl.create_device_buffer(&BufferDescriptor::new_empty("BatchInstances", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)) else {
 					self.batch_data.replace(instance_data);
 					return;
 				};
@@ -9789,10 +9782,7 @@ impl ToonRenderer {
 				slot.count = count;
 				#[cfg(test)]
 				count_upload(0);
-				unsafe {
-					crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(slot.buffer));
-					gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-				}
+				gl.write_device_buffer(slot.buffer, 0, float_slice_to_bytes(&instance_data), true);
 			}
 			let found = slot.vertex_arrays.iter().find(|entry| entry.0 == mesh.mesh_id).map(|entry| (entry.1, entry.2));
 			match found {
@@ -9802,11 +9792,9 @@ impl ToonRenderer {
 				None => {
 					if slot.vertex_arrays.len() >= BATCH_SLOT_MESH_LIMIT {
 						for (_, body_vertex_array, outline_vertex_array) in slot.vertex_arrays.drain(..) {
-							unsafe {
-								crate::core::glstatecache::delete_vertex_array(gl, body_vertex_array);
-								if let Some(outline_vertex_array) = outline_vertex_array {
-									crate::core::glstatecache::delete_vertex_array(gl, outline_vertex_array);
-								}
+							gl.delete_device_vertex_input(body_vertex_array);
+							if let Some(outline_vertex_array) = outline_vertex_array {
+								gl.delete_device_vertex_input(outline_vertex_array);
 							}
 						}
 					}
@@ -9830,46 +9818,20 @@ impl ToonRenderer {
 	/// 모형과 묶음 자리의 버퍼를 함께 묶은 버텍스 어레이 짓기. (원본 createBatchVertexArrays, 모형의 버텍스 어레이와 같은 꼴, 인스턴스 어트리뷰트만 자리의 버퍼에서)
 	//==============================================================================
 	fn create_batch_vertex_arrays(gl: &crate::GlContext, mesh: &ToonMesh, buffer: GlBuffer) -> Option<(GlVertexArray, Option<GlVertexArray>)> {
-		unsafe {
-			let body_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
-			crate::core::glstatecache::bind_vertex_array(gl, Some(body_vertex_array));
-			Renderer3D::attach_body_attributes(gl, mesh);
-			Renderer3D::attach_instance_attributes(gl, buffer);
-			let mut outline_vertex_array = None;
-			if mesh.outline_vertex_array.is_some() {
-				let vertex_array = match crate::core::glstatecache::create_vertex_array(gl) {
-					Ok(vertex_array) => {
-						vertex_array
-					}
-					Err(_) => {
-						crate::core::glstatecache::bind_vertex_array(gl, None);
-						crate::core::glstatecache::delete_vertex_array(gl, body_vertex_array);
-						return None;
-					}
-				};
-				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-				Renderer3D::attach_outline_attributes(gl, mesh);
-				Renderer3D::attach_instance_attributes(gl, buffer);
-				outline_vertex_array = Some(vertex_array);
-			}
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-			Some((body_vertex_array, outline_vertex_array))
-		}
+		Renderer3D::create_mesh_vertex_arrays(gl, mesh, |vertex_input| Renderer3D::add_instance_attributes(vertex_input, buffer))
 	}
 
 	//==============================================================================
 	/// 묶음 자리 지우기. (버퍼와 버텍스 어레이)
 	//==============================================================================
 	fn delete_batch_slot(gl: &crate::GlContext, slot: BatchSlot) {
-		unsafe {
-			for (_, body_vertex_array, outline_vertex_array) in slot.vertex_arrays {
-				crate::core::glstatecache::delete_vertex_array(gl, body_vertex_array);
-				if let Some(outline_vertex_array) = outline_vertex_array {
-					crate::core::glstatecache::delete_vertex_array(gl, outline_vertex_array);
-				}
+		for (_, body_vertex_array, outline_vertex_array) in slot.vertex_arrays {
+			gl.delete_device_vertex_input(body_vertex_array);
+			if let Some(outline_vertex_array) = outline_vertex_array {
+				gl.delete_device_vertex_input(outline_vertex_array);
 			}
-			crate::core::glstatecache::delete_buffer(gl, slot.buffer);
 		}
+		gl.delete_device_buffer(slot.buffer);
 	}
 
 	//==============================================================================
@@ -9970,9 +9932,7 @@ impl ToonRenderer {
 					return;
 				};
 				if !instance_buffer.layout.has_tint() {
-					unsafe {
-						gl.vertex_attrib_4_f64(INSTANCE_TINT_LOCATION, 1.0, 1.0, 1.0, 1.0);
-					}
+					gl.set_device_constant_attribute(INSTANCE_TINT_LOCATION, [1.0; 4]);
 				}
 				(body_vertex_array, if instance_buffer.layout.has_matrix() { 1.0 } else { 2.0 })
 			}
@@ -10150,9 +10110,7 @@ impl ToonRenderer {
 					}
 				};
 				if !instance_buffer.layout.has_tint() {
-					unsafe {
-						gl.vertex_attrib_4_f64(INSTANCE_TINT_LOCATION, 1.0, 1.0, 1.0, 1.0);
-					}
+					gl.set_device_constant_attribute(INSTANCE_TINT_LOCATION, [1.0; 4]);
 				}
 				(body_vertex_array, outline_vertex_array, if instance_buffer.layout.has_matrix() { 1.0 } else { 2.0 })
 			}
@@ -10338,26 +10296,22 @@ impl ToonRenderer {
 			// 껍데기 꼭짓점 색이 없는 모형의 바탕색 섞기는 흰색으로 읽게. (그 어트리뷰트가 꺼진 버텍스 어레이에만 걸리는 기본값, 그린 뒤 처음 값 검정으로 돌린다)
 			let is_outline_color_defaulted = is_base_color_blended && mesh.outline_color_buffer.get().is_none() && mesh.outline_color_source.borrow().is_none();
 			if is_outline_color_defaulted {
-				unsafe {
-					gl.vertex_attrib_4_f32(OUTLINE_VERTEX_COLOR_LOCATION, 1.0, 1.0, 1.0, 1.0);
-				}
+				gl.set_device_constant_attribute(OUTLINE_VERTEX_COLOR_LOCATION, [1.0; 4]);
 			}
 			if let Some(on_before_draw) = options.on_before_draw {
 				on_before_draw(outline_program, gl, ToonProgramKind::Outline);
 				self.forget_uniform_values(outline_program);
 			}
 			self.apply_cull_face(gl, glow::FRONT);
-			ToonRenderer::apply_vertex_array(gl, outline_vertex_array);
 			if is_base_color_blended {
 				Renderer3D::apply_outline_color(gl, mesh, outline_vertex_array);
 			}
+			ToonRenderer::apply_vertex_array(gl, outline_vertex_array);
 			let applied_render_state = self.apply_options_render_state(gl, &options);
 			draw_elements(gl, outline_index_start, outline_index_count, glow::UNSIGNED_INT);
 			Renderer3D::release_draw_render_state(gl, applied_render_state);
 			if is_outline_color_defaulted {
-				unsafe {
-					gl.vertex_attrib_4_f32(OUTLINE_VERTEX_COLOR_LOCATION, 0.0, 0.0, 0.0, 1.0);
-				}
+				gl.set_device_constant_attribute(OUTLINE_VERTEX_COLOR_LOCATION, [0.0, 0.0, 0.0, 1.0]);
 			}
 		}
 		if parts & DRAW_PART_BODY == 0 || !options.is_body_drawn {
@@ -11779,26 +11733,34 @@ mod tests {
 			uv_data: vec![0.0; 6],
 			..ToonMeshArrays::default()
 		};
+		// 색인 버퍼를 올릴 때 장치가 쓰는 버텍스 어레이 하나는 컨텍스트가 사는 동안 남는다. 미리 짓게 하고 센 수에서 뺀다.
+		let create_context = || {
+			let gl = fake_gl::create_context();
+			gl.delete_device_buffer(Renderer3D::create_index_buffer(&gl, &[0]).expect("색인"));
+			assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 1);
+			gl
+		};
+		let read_vertex_array_count = || fake_gl::get_live_count(FakeGlObject::VertexArray) - 1;
 		// 다 지으면 버퍼 일곱(인스턴스, 몸, 뼈대, UV, 몸 번호, 바깥선, 바깥선 뼈대, 바깥선 번호 가운데 인스턴스 뺀 것은 buffer_list)과 버텍스 어레이 둘.
-		let gl = fake_gl::create_context();
+		let gl = create_context();
 		let mesh = Renderer3D::create_mesh_objects(&gl, &arrays).expect("mesh");
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 8);
-		assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 2);
+		assert_eq!(read_vertex_array_count(), 2);
 		assert_eq!(mesh.buffer_list.len(), 7);
 		assert!(mesh.outline_vertex_array.is_some());
 		for success_count in 0..8 {
-			let gl = fake_gl::create_context();
+			let gl = create_context();
 			fake_gl::fail_after(FakeGlObject::Buffer, success_count);
 			assert!(Renderer3D::create_mesh_objects(&gl, &arrays).is_none());
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 0);
-			assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 0);
+			assert_eq!(read_vertex_array_count(), 0);
 		}
 		for success_count in 0..2 {
-			let gl = fake_gl::create_context();
+			let gl = create_context();
 			fake_gl::fail_after(FakeGlObject::VertexArray, success_count);
 			assert!(Renderer3D::create_mesh_objects(&gl, &arrays).is_none());
 			assert_eq!(fake_gl::get_live_count(FakeGlObject::Buffer), 0);
-			assert_eq!(fake_gl::get_live_count(FakeGlObject::VertexArray), 0);
+			assert_eq!(read_vertex_array_count(), 0);
 		}
 	}
 

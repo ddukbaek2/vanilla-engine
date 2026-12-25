@@ -1281,7 +1281,7 @@ impl ScreenReflectionEffect {
 				set_capability(capability, is_enabled);
 			}
 			crate::core::glstatecache::use_program(gl, previous_program);
-			crate::core::glstatecache::bind_vertex_array(gl, previous_vertex_array);
+			gl.set_device_vertex_input(previous_vertex_array);
 			crate::core::glstatecache::active_texture(gl, previous_active_texture);
 			is_drawn
 		}

@@ -231,7 +231,7 @@ impl CubeMapFilter {
 	pub(crate) fn new(gl: &GlContext) -> Result<CubeMapFilter, String> {
 		unsafe {
 			let framebuffer = glstatecache::create_framebuffer(gl)?;
-			let vertex_array = glstatecache::create_vertex_array(gl)?;
+			let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
 			#[cfg(not(target_arch = "wasm32"))]
 			glstatecache::enable(gl, glow::TEXTURE_CUBE_MAP_SEAMLESS);
 			Ok(CubeMapFilter { framebuffer, vertex_array, program_list: RefCell::new([const { None }; FILTER_PROGRAM_COUNT]), saved_state: RefCell::new(None) })
@@ -249,7 +249,7 @@ impl CubeMapFilter {
 		}
 		unsafe {
 			glstatecache::delete_framebuffer(gl, self.framebuffer);
-			glstatecache::delete_vertex_array(gl, self.vertex_array);
+			gl.delete_device_vertex_input(self.vertex_array);
 		}
 	}
 
@@ -341,7 +341,7 @@ impl CubeMapFilter {
 			}
 			glstatecache::color_mask(gl, true, true, true, true);
 			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(self.framebuffer));
-			glstatecache::bind_vertex_array(gl, Some(self.vertex_array));
+			gl.set_device_vertex_input(Some(self.vertex_array));
 			*self.saved_state.borrow_mut() = Some(CubePassState { framebuffer, viewport, program, vertex_array, active_texture, texture, color_mask, enabled_capability_list });
 		}
 	}
@@ -361,7 +361,7 @@ impl CubeMapFilter {
 			glstatecache::bind_texture(gl, glow::TEXTURE_2D, saved_state.texture);
 			glstatecache::active_texture(gl, saved_state.active_texture);
 			glstatecache::use_program(gl, saved_state.program);
-			glstatecache::bind_vertex_array(gl, saved_state.vertex_array);
+			gl.set_device_vertex_input(saved_state.vertex_array);
 			glstatecache::color_mask(gl, saved_state.color_mask[0], saved_state.color_mask[1], saved_state.color_mask[2], saved_state.color_mask[3]);
 			for capability in saved_state.enabled_capability_list {
 				glstatecache::enable(gl, capability);

@@ -86,7 +86,7 @@ impl RenderScaler {
 			self.fullscreen_pass.draw(gl);
 			crate::core::glstatecache::viewport(gl, 0, 0, render_width, render_height);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			if is_blend_enabled {
 				crate::core::glstatecache::enable(gl, glow::BLEND);
 			}

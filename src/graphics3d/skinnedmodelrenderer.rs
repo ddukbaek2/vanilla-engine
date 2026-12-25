@@ -62,7 +62,7 @@ use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::renderer3d::DirectPass3D;
 use crate::graphics3d::skinnedmodelmesh::{find_drawable_options, read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
 use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
-use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
+use crate::graphics3d::skinnedmodel::{read_index_format, Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
@@ -795,9 +795,7 @@ impl SkinnedModelRenderer {
 			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 			DrawRenderState::release(gl, applied_render_state);
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 		if is_shadow_depth_read {
 			self.bind_shadow_depth_sampler(gl, false);
 		}
@@ -1814,9 +1812,7 @@ impl SkinnedModelRenderer {
 			self.apply_morph_uniforms(gl, depth_shader_program, drawable);
 			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 	}
 
 	//==============================================================================
@@ -1883,16 +1879,14 @@ impl SkinnedModelRenderer {
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, wireframe_shader_program, drawable);
+			gl.set_device_index_buffer(drawable.vertex_array, Some((wireframe_index_buffer, read_index_format(drawable.wireframe_index_component_type))));
+			gl.set_device_vertex_input(Some(drawable.vertex_array));
 			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(drawable.vertex_array));
-				crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(wireframe_index_buffer));
 				crate::core::glstatecache::draw_elements(gl, glow::LINES, drawable.wireframe_index_count as i32, drawable.wireframe_index_component_type, 0);
-				crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, drawable.index_buffer);
 			}
+			gl.set_device_index_buffer(drawable.vertex_array, drawable.index_buffer.map(|index_buffer| (index_buffer, read_index_format(drawable.index_component_type))));
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 	}
 
 	//==============================================================================
@@ -2396,7 +2390,7 @@ fn read_default_render_queue(drawable: &Drawable) -> i32 {
 //==============================================================================
 fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable, vertex_array: GlVertexArray) {
 	unsafe {
-		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+		gl.set_device_vertex_input(Some(vertex_array));
 		if drawable.is_indexed {
 			crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
 		}

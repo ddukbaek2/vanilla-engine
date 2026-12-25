@@ -1610,7 +1610,7 @@ impl ScreenEffect {
 		unsafe {
 			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 		}
 		graphic.restore_render_state();
 	}

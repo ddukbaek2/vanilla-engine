@@ -4924,7 +4924,7 @@ impl PostProcessStack {
 				}
 			}
 			crate::core::glstatecache::use_program(gl, previous_program);
-			crate::core::glstatecache::bind_vertex_array(gl, previous_vertex_array);
+			gl.set_device_vertex_input(previous_vertex_array);
 			crate::core::glstatecache::active_texture(gl, previous_active_texture);
 		}
 		true
@@ -5617,7 +5617,7 @@ impl PostProcessStack {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			crate::core::glstatecache::viewport(gl, previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]);
 			crate::core::glstatecache::use_program(gl, previous_program);
-			crate::core::glstatecache::bind_vertex_array(gl, previous_vertex_array);
+			gl.set_device_vertex_input(previous_vertex_array);
 			crate::core::glstatecache::active_texture(gl, previous_active_texture);
 			for (capability, is_enabled) in [(glow::DEPTH_TEST, is_depth_test_enabled), (glow::BLEND, is_blend_enabled), (glow::SCISSOR_TEST, is_scissor_test_enabled), (glow::CULL_FACE, is_cull_face_enabled)] {
 				if is_enabled {

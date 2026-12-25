@@ -21,7 +21,7 @@
 //!   알파를 낮추는 모드 뒤에 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 달랐다. 렌더 타겟에는 알파도 쓴다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::base::color::Color;
 use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
@@ -2510,39 +2510,21 @@ impl Graphic {
 		let shader_program = ShaderProgram::new(gl, VERTEXSHADER_SOURCE, FRAGMENTSHADER_SOURCE)?;
 
 		// 버텍스 어레이 / 버텍스 버퍼. (스트리밍, 인터리브 x/y/u/v)
-		let (vertex_array, vertex_buffer, white_texture) = unsafe {
-			let vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
-			let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-			gl.buffer_data_size(glow::ARRAY_BUFFER, (vertex_data.len() * 4) as i32, glow::DYNAMIC_DRAW);
-			let stride_bytes = (FLOATS_PER_VERTEX * 4) as i32;
-			let vertex_position_location = shader_program.get_attribute_location(gl, "vertexPosition");
-			let vertex_texture_coordinate_location = shader_program.get_attribute_location(gl, "vertexTextureCoordinate");
-			if let Some(vertex_position_location) = vertex_position_location {
-				gl.enable_vertex_attrib_array(vertex_position_location);
-				gl.vertex_attrib_pointer_f32(vertex_position_location, 2, glow::FLOAT, false, stride_bytes, 0);
-			}
-			if let Some(vertex_texture_coordinate_location) = vertex_texture_coordinate_location {
-				gl.enable_vertex_attrib_array(vertex_texture_coordinate_location);
-				gl.vertex_attrib_pointer_f32(vertex_texture_coordinate_location, 2, glow::FLOAT, false, stride_bytes, 8);
-			}
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+		let (vertex_array, vertex_buffer) = create_stream_vertex_input(gl, &shader_program, "GraphicVertices", vertex_data.len() * 4, FLOATS_PER_VERTEX * 4, &[("vertexPosition", VertexFormat::Float2, 0), ("vertexTextureCoordinate", VertexFormat::Float2, 8)])?;
 
-			// 단색 도형용 1x1 흰색 텍스처.
-			let white_texture = gl.create_device_texture(&TextureDescriptor {
-				initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[255, 255, 255, 255]] }),
-				..TextureDescriptor::new_plane("GraphicWhite", TextureFormat::Rgba8Unorm, [1, 1], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::Repeat))
-			})?;
+		// 단색 도형용 1x1 흰색 텍스처.
+		let white_texture = gl.create_device_texture(&TextureDescriptor {
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[255, 255, 255, 255]] }),
+			..TextureDescriptor::new_plane("GraphicWhite", TextureFormat::Rgba8Unorm, [1, 1], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::Repeat))
+		})?;
 
-			// 고정 렌더 상태.
+		// 고정 렌더 상태.
+		unsafe {
 			crate::core::glstatecache::enable(gl, glow::BLEND);
 			crate::core::glstatecache::blend_func(gl, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::disable(gl, glow::CULL_FACE);
-
-			(vertex_array, vertex_buffer, white_texture)
-		};
+		}
 
 		// 텍스처 유닛 고정.
 		shader_program.use_program(gl);
@@ -2599,8 +2581,7 @@ impl Graphic {
 		self.use_shader_program(&self.shader_program);
 		let projection_matrix_location = self.shader_program.get_uniform_location(&self.gl, "projectionMatrix");
 		unsafe {
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
+			self.gl.set_device_vertex_input(Some(self.vertex_array));
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 		}
 
@@ -2732,16 +2713,11 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 기본 경로의 버텍스 어레이와 정점 버퍼 묶기. (원본 bindDefaultVertexArray, 상태 캐시가 이미 묶였다고 기억하면 다시 묶지 않는다)
+	/// 기본 경로의 버텍스 어레이 묶기. (원본 bindDefaultVertexArray, 상태 캐시가 이미 묶였다고 기억하면 다시 묶지 않는다, 정점 버퍼는 올리는 함수가 스스로 묶는다)
 	//==============================================================================
 	fn bind_default_vertex_array(&self) {
-		unsafe {
-			if !crate::core::glstatecache::is_vertex_array_bound(&self.gl, Some(self.vertex_array)) {
-				crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			}
-			if !crate::core::glstatecache::is_array_buffer_bound(&self.gl, Some(self.vertex_buffer)) {
-				crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
-			}
+		if !crate::core::glstatecache::is_vertex_array_bound(&self.gl, Some(self.vertex_array)) {
+			self.gl.set_device_vertex_input(Some(self.vertex_array));
 		}
 	}
 
@@ -3550,10 +3526,7 @@ impl Graphic {
 
 		// 버텍스 업로드. (쓸 만큼만 새 저장소를 잡으며 올린다. 지난 드로우와 저장소가 겹치지 않는다)
 		let float_count = vertex_count * FLOATS_PER_VERTEX;
-		let vertex_bytes = float_slice_to_bytes(&self.vertex_data[..float_count]);
-		unsafe {
-			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
-		}
+		self.gl.write_device_buffer(self.vertex_buffer, 0, float_slice_to_bytes(&self.vertex_data[..float_count]), true);
 
 		// 유니폼 업로드. (묶음을 내보낸 뒤에는 묶음 프로그램이 걸려 있을 수 있어 지금 쓰는 프로그램을 건다)
 		self.use_shader_program(self.get_shader_program());
@@ -3680,10 +3653,7 @@ impl Graphic {
 			eprintln!("Graphic: backdrop copy failed: {}", error);
 			return;
 		}
-		let vertex_bytes = float_slice_to_bytes(&self.vertex_data[..float_count]);
-		unsafe {
-			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
-		}
+		self.gl.write_device_buffer(self.vertex_buffer, 0, float_slice_to_bytes(&self.vertex_data[..float_count]), true);
 		if self.shader_program_override.is_none() {
 			self.draw_with_blend_shader_program(vertex_count, texture, color, shader_blend_mode_index);
 			return;
@@ -3729,10 +3699,7 @@ impl Graphic {
 		let top_y = viewport_height - (backdrop_rect.y + backdrop_rect.height) as f64;
 		let bottom_y = viewport_height - backdrop_rect.y as f64;
 		let layer_vertex_count = self.write_quad(0, left_x, top_y, right_x, bottom_y, left_x / viewport_width, (viewport_height - top_y) / viewport_height, right_x / viewport_width, (viewport_height - bottom_y) / viewport_height) / FLOATS_PER_VERTEX;
-		let layer_vertex_bytes = float_slice_to_bytes(&self.vertex_data[..layer_vertex_count * FLOATS_PER_VERTEX]);
-		unsafe {
-			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, layer_vertex_bytes, glow::DYNAMIC_DRAW);
-		}
+		self.gl.write_device_buffer(self.vertex_buffer, 0, float_slice_to_bytes(&self.vertex_data[..layer_vertex_count * FLOATS_PER_VERTEX]), true);
 		let transform_matrix = self.transform_matrix;
 		let global_alpha = self.global_alpha;
 		let image_tint_color = self.image_tint_color;
@@ -4188,20 +4155,11 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 묶음 셰이더의 정점 속성을 지금 묶인 버텍스 어레이와 버퍼에 걸기. (묶음 버퍼와 남김 칸 버퍼가 같은 꼴을 쓴다)
+	/// 묶음 셰이더의 버텍스 어레이와 정점 버퍼 짓기. (묶음 버퍼와 남김 칸 버퍼가 같은 꼴을 쓴다, 저장소는 첫 올리기가 잡는다)
 	//==============================================================================
-	fn setup_batch_vertex_attributes(&self, batch_shader_program: &ShaderProgram) {
-		let stride_bytes = (BATCH_FLOATS_PER_VERTEX * 4) as i32;
-		let attribute_layout: [(&str, i32, i32); 5] = [("vertexPosition", 2, 0), ("vertexTextureCoordinate", 2, 8), ("vertexColor", 4, 16), ("vertexTintColor", 4, 32), ("vertexSlot", 2, 48)];
-		for (attribute_name, component_count, byte_offset) in attribute_layout {
-			let attribute_location = batch_shader_program.get_attribute_location(&self.gl, attribute_name);
-			if let Some(attribute_location) = attribute_location {
-				unsafe {
-					self.gl.enable_vertex_attrib_array(attribute_location);
-					self.gl.vertex_attrib_pointer_f32(attribute_location, component_count, glow::FLOAT, false, stride_bytes, byte_offset);
-				}
-			}
-		}
+	fn create_batch_vertex_input(&self, batch_shader_program: &ShaderProgram) -> Result<(GlVertexArray, GlBuffer), String> {
+		let attribute_layout = [("vertexPosition", VertexFormat::Float2, 0), ("vertexTextureCoordinate", VertexFormat::Float2, 8), ("vertexColor", VertexFormat::Float4, 16), ("vertexTintColor", VertexFormat::Float4, 32), ("vertexSlot", VertexFormat::Float2, 48)];
+		create_stream_vertex_input(&self.gl, batch_shader_program, "GraphicBatchVertices", 0, BATCH_FLOATS_PER_VERTEX * 4, &attribute_layout)
 	}
 
 	//==============================================================================
@@ -5114,47 +5072,43 @@ impl Graphic {
 				Some(retained_index) => {
 					let (vertex_array, vertex_buffer) = match (self.batch_retained_flush_list[retained_index].vertex_array, self.batch_retained_flush_list[retained_index].vertex_buffer) {
 						(Some(vertex_array), Some(vertex_buffer)) => {
-							crate::core::glstatecache::bind_vertex_array(&self.gl, Some(vertex_array));
 							(Some(vertex_array), Some(vertex_buffer))
 						}
 						_ => {
-							let vertex_array = crate::core::glstatecache::create_vertex_array(&self.gl).ok();
-							let vertex_buffer = crate::core::glstatecache::create_buffer(&self.gl).ok();
-							crate::core::glstatecache::bind_vertex_array(&self.gl, vertex_array);
-							crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, vertex_buffer);
-							self.setup_batch_vertex_attributes(batch_shader_program);
-							(vertex_array, vertex_buffer)
+							self.create_batch_vertex_input(batch_shader_program).ok().unzip()
 						}
 					};
+					self.gl.set_device_vertex_input(vertex_array);
 					let retained_flush = &mut self.batch_retained_flush_list[retained_index];
 					retained_flush.vertex_array = vertex_array;
 					retained_flush.vertex_buffer = vertex_buffer;
 					if dirty_range_count == Some(0) {
 						self.retained_batch_count += 1;
 					}
-					else if is_full_upload {
-						// 처음이거나, 지난번보다 정점이 많거나, 모두 바뀌었으면 새 저장소를 잡으며 모두 올린다.
-						crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, vertex_buffer);
-						self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
-						retained_flush.buffer_vertex_count = vertex_count;
-						self.batch_upload_byte_count += vertex_bytes.len() as u64;
-					}
-					else {
-						// 바뀐 범위만 buffer_sub_data 로 고쳐 올린다.
-						crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, vertex_buffer);
-						let stride_bytes = BATCH_FLOATS_PER_VERTEX * 4;
-						for (start_vertex, end_vertex) in self.batch_dirty_range_list.iter() {
-							let range_bytes = &vertex_bytes[start_vertex * stride_bytes..end_vertex * stride_bytes];
-							self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (start_vertex * stride_bytes) as i32, range_bytes);
-							self.batch_upload_byte_count += range_bytes.len() as u64;
+					else if let Some(vertex_buffer) = vertex_buffer {
+						if is_full_upload {
+							// 처음이거나, 지난번보다 정점이 많거나, 모두 바뀌었으면 새 저장소를 잡으며 모두 올린다.
+							self.gl.write_device_buffer(vertex_buffer, 0, vertex_bytes, true);
+							retained_flush.buffer_vertex_count = vertex_count;
+							self.batch_upload_byte_count += vertex_bytes.len() as u64;
+						}
+						else {
+							// 바뀐 범위만 고쳐 올린다.
+							let stride_bytes = BATCH_FLOATS_PER_VERTEX * 4;
+							for (start_vertex, end_vertex) in self.batch_dirty_range_list.iter() {
+								let range_bytes = &vertex_bytes[start_vertex * stride_bytes..end_vertex * stride_bytes];
+								self.gl.write_device_buffer(vertex_buffer, start_vertex * stride_bytes, range_bytes, false);
+								self.batch_upload_byte_count += range_bytes.len() as u64;
+							}
 						}
 					}
 					self.batch_retained_flush_list[retained_index].is_valid = vertex_array.is_some() && vertex_buffer.is_some();
 				}
 				None => {
-					crate::core::glstatecache::bind_vertex_array(&self.gl, self.batch_vertex_array);
-					crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, self.batch_vertex_buffer);
-					self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
+					self.gl.set_device_vertex_input(self.batch_vertex_array);
+					if let Some(batch_vertex_buffer) = self.batch_vertex_buffer {
+						self.gl.write_device_buffer(batch_vertex_buffer, 0, vertex_bytes, true);
+					}
 					self.batch_upload_byte_count += vertex_bytes.len() as u64;
 				}
 			}
@@ -5194,8 +5148,7 @@ impl Graphic {
 			crate::core::glstatecache::draw_arrays(&self.gl, glow::TRIANGLES, 0, vertex_count as i32);
 
 			// 기본 버텍스 어레이로 복귀. (프로그램은 다음에 낱장으로 그릴 때 건다)
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
+			self.gl.set_device_vertex_input(Some(self.vertex_array));
 		}
 		self.draw_call_count += 1;
 		self.draw_vertex_count += vertex_count as u32;
@@ -5618,17 +5571,10 @@ impl Graphic {
 		self.clear_batch_textures();
 		self.batch_clip_rect_data = create_batch_clip_rect_data();
 		self.batch_clip_rect_count = 1;
-		unsafe {
-			let batch_vertex_array = crate::core::glstatecache::create_vertex_array(&self.gl)?;
-			let batch_vertex_buffer = crate::core::glstatecache::create_buffer(&self.gl)?;
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(batch_vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(batch_vertex_buffer));
-			self.setup_batch_vertex_attributes(&batch_shader_program);
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
-			self.batch_vertex_array = Some(batch_vertex_array);
-			self.batch_vertex_buffer = Some(batch_vertex_buffer);
-		}
+		let (batch_vertex_array, batch_vertex_buffer) = self.create_batch_vertex_input(&batch_shader_program)?;
+		self.gl.set_device_vertex_input(Some(self.vertex_array));
+		self.batch_vertex_array = Some(batch_vertex_array);
+		self.batch_vertex_buffer = Some(batch_vertex_buffer);
 		self.use_shader_program(&batch_shader_program);
 		let texture_unit_list: Vec<i32> = (0..texture_slot_count as i32).collect();
 		let main_texture_list_location = batch_shader_program.get_uniform_location(&self.gl, "mainTextureList");
@@ -5648,26 +5594,11 @@ impl Graphic {
 			return Ok(());
 		}
 		let particle_shader_program = ShaderProgram::new(&self.gl, PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_FRAGMENTSHADER_SOURCE)?;
-		unsafe {
-			let particle_vertex_array = crate::core::glstatecache::create_vertex_array(&self.gl)?;
-			let particle_vertex_buffer = crate::core::glstatecache::create_buffer(&self.gl)?;
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(particle_vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(particle_vertex_buffer));
-			self.gl.buffer_data_size(glow::ARRAY_BUFFER, (PARTICLE_VERTEX_CAPACITY * PARTICLE_FLOATS_PER_VERTEX * 4) as i32, glow::DYNAMIC_DRAW);
-			let stride_bytes = (PARTICLE_FLOATS_PER_VERTEX * 4) as i32;
-			let attribute_layout: [(&str, i32, i32); 3] = [("vertexPosition", 2, 0), ("vertexTextureCoordinate", 2, 8), ("vertexColor", 4, 16)];
-			for (attribute_name, component_count, byte_offset) in attribute_layout {
-				let attribute_location = particle_shader_program.get_attribute_location(&self.gl, attribute_name);
-				if let Some(attribute_location) = attribute_location {
-					self.gl.enable_vertex_attrib_array(attribute_location);
-					self.gl.vertex_attrib_pointer_f32(attribute_location, component_count, glow::FLOAT, false, stride_bytes, byte_offset);
-				}
-			}
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
-			self.particle_vertex_array = Some(particle_vertex_array);
-			self.particle_vertex_buffer = Some(particle_vertex_buffer);
-		}
+		let attribute_layout = [("vertexPosition", VertexFormat::Float2, 0), ("vertexTextureCoordinate", VertexFormat::Float2, 8), ("vertexColor", VertexFormat::Float4, 16)];
+		let (particle_vertex_array, particle_vertex_buffer) = create_stream_vertex_input(&self.gl, &particle_shader_program, "GraphicParticleVertices", PARTICLE_VERTEX_CAPACITY * PARTICLE_FLOATS_PER_VERTEX * 4, PARTICLE_FLOATS_PER_VERTEX * 4, &attribute_layout)?;
+		self.gl.set_device_vertex_input(Some(self.vertex_array));
+		self.particle_vertex_array = Some(particle_vertex_array);
+		self.particle_vertex_buffer = Some(particle_vertex_buffer);
 		self.use_shader_program(&particle_shader_program);
 		let main_texture_location = particle_shader_program.get_uniform_location(&self.gl, "mainTexture");
 		unsafe {
@@ -5778,10 +5709,11 @@ impl Graphic {
 		let global_alpha_location = particle_shader_program.get_uniform_location(&self.gl, "globalAlpha");
 		let blend_mode_index_location = particle_shader_program.get_uniform_location(&self.gl, "blendModeIndex");
 		let vertex_bytes = float_slice_to_bytes(&self.particle_vertex_data[..vertex_count * PARTICLE_FLOATS_PER_VERTEX]);
+		self.gl.set_device_vertex_input(self.particle_vertex_array);
+		if let Some(particle_vertex_buffer) = self.particle_vertex_buffer {
+			self.gl.write_device_buffer(particle_vertex_buffer, 0, vertex_bytes, true);
+		}
 		unsafe {
-			crate::core::glstatecache::bind_vertex_array(&self.gl, self.particle_vertex_array);
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, self.particle_vertex_buffer);
-			self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 			self.gl.uniform_matrix_3_f32_slice(model_matrix_location.as_ref(), false, &self.model_matrix_array);
 			self.gl.uniform_1_f64(global_alpha_location.as_ref(), self.global_alpha);
@@ -5805,10 +5737,7 @@ impl Graphic {
 		}
 
 		// 기본 버텍스 어레이로 복귀. (프로그램은 다음에 낱장으로 그릴 때 건다)
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
-		}
+		self.gl.set_device_vertex_input(Some(self.vertex_array));
 		self.release_clip_scissor();
 	}
 
@@ -8821,8 +8750,7 @@ impl Graphic {
 		let projection_matrix_location = shader_program.get_uniform_location(&self.gl, "projectionMatrix");
 		let main_texture_location = shader_program.get_uniform_location(&self.gl, "mainTexture");
 		unsafe {
-			crate::core::glstatecache::bind_vertex_array(&self.gl, Some(self.vertex_array));
-			crate::core::glstatecache::bind_buffer(&self.gl, glow::ARRAY_BUFFER, Some(self.vertex_buffer));
+			self.gl.set_device_vertex_input(Some(self.vertex_array));
 			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
 			self.gl.uniform_1_i32(main_texture_location.as_ref(), 0);
 			crate::core::glstatecache::active_texture(&self.gl, glow::TEXTURE0);
@@ -9648,6 +9576,35 @@ fn measure_backdrop_rect(vertex_values: &[f32], floats_per_vertex: usize, matrix
 		width: (right_x - left_x) as i32,
 		height: (bottom_y - top_y) as i32,
 	})
+}
+
+//==============================================================================
+/// 그릴 때마다 정점을 새로 올리는 버텍스 어레이와 정점 버퍼 짓기. (버텍스 어레이를 짓지 못하면 버퍼도 지운다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `shader_program`: 속성 자리를 찾을 셰이더.
+/// - `label`: 버퍼의 이름.
+/// - `byte_count`: 처음 잡을 크기. (0 이면 첫 올리기가 잡는다)
+/// - `stride`: 정점 하나의 바이트.
+/// - `attribute_layout`: (속성 이름, 꼴, 정점 안의 자리) 의 목록. (셰이더가 쓰지 않는 이름은 건너뛴다)
+///
+/// # 돌려줌
+/// (버텍스 어레이, 정점 버퍼). 짓지 못하면 그 오류 글.
+//==============================================================================
+fn create_stream_vertex_input(gl: &GlContext, shader_program: &ShaderProgram, label: &str, byte_count: usize, stride: usize, attribute_layout: &[(&str, VertexFormat, usize)]) -> Result<(GlVertexArray, GlBuffer), String> {
+	let vertex_buffer = gl.create_device_buffer(&BufferDescriptor::new_empty(label, BufferKind::Vertex, BufferUpdate::EveryFrame, byte_count))?;
+	let mut vertex_input = VertexInputBuilder::new();
+	vertex_input.add_buffer(vertex_buffer, stride, false, attribute_layout.iter().filter_map(|(attribute_name, format, offset)| shader_program.get_attribute_location(gl, attribute_name).map(|location| (location, *format, *offset))));
+	match gl.create_device_vertex_input(&vertex_input.get_descriptor()) {
+		Ok(vertex_array) => {
+			Ok((vertex_array, vertex_buffer))
+		}
+		Err(error) => {
+			gl.delete_device_buffer(vertex_buffer);
+			Err(error)
+		}
+	}
 }
 
 //==============================================================================

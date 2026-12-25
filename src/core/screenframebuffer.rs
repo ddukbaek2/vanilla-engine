@@ -378,7 +378,7 @@ impl ScreenFramebuffer {
 			}
 		}
 		if self.composite_vertex_array.is_none() {
-			self.composite_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl) }.ok();
+			self.composite_vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default()).ok();
 		}
 		unsafe {
 			let capability_state_list = COMPOSITE_DISABLED_CAPABILITY_LIST.map(|capability| crate::core::glstatecache::is_enabled(gl, capability));
@@ -414,7 +414,7 @@ impl ScreenFramebuffer {
 				crate::core::glstatecache::viewport(gl, 0, 0, width, height);
 				crate::core::glstatecache::color_mask(gl, true, true, true, true);
 				composite_program.use_program(gl);
-				crate::core::glstatecache::bind_vertex_array(gl, self.composite_vertex_array);
+				gl.set_device_vertex_input(self.composite_vertex_array);
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
 				crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);

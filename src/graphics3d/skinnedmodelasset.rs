@@ -470,28 +470,22 @@ impl SkinnedModelAsset {
 	//==============================================================================
 	fn destroy_resources(&self, gl: &GlContext) {
 		for (_source_vertex_array, _layout_key, vertex_array) in self.layout_vertex_array_list.borrow_mut().drain(..) {
-			unsafe {
-				crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
-			}
+			gl.delete_device_vertex_input(vertex_array);
 		}
 		for drawable in self.drawable_list.borrow_mut().drain(..) {
-			unsafe {
-				crate::core::glstatecache::delete_vertex_array(gl, drawable.vertex_array);
-				for vertex_buffer in drawable.vertex_buffer_list.iter() {
-					crate::core::glstatecache::delete_buffer(gl, *vertex_buffer);
-				}
-				if let Some(index_buffer) = drawable.index_buffer {
-					crate::core::glstatecache::delete_buffer(gl, index_buffer);
-				}
-				if let Some(morph_texture) = drawable.morph_texture {
-					gl.delete_device_texture(morph_texture);
-				}
+			gl.delete_device_vertex_input(drawable.vertex_array);
+			for vertex_buffer in drawable.vertex_buffer_list.iter() {
+				gl.delete_device_buffer(*vertex_buffer);
+			}
+			if let Some(index_buffer) = drawable.index_buffer {
+				gl.delete_device_buffer(index_buffer);
+			}
+			if let Some(morph_texture) = drawable.morph_texture {
+				gl.delete_device_texture(morph_texture);
 			}
 		}
 		if let Some(constant_attribute_buffer) = self.constant_attribute_buffer.take() {
-			unsafe {
-				crate::core::glstatecache::delete_buffer(gl, constant_attribute_buffer);
-			}
+			gl.delete_device_buffer(constant_attribute_buffer);
 		}
 		for material in self.material_list.borrow_mut().drain(..) {
 			material.destroy(gl);

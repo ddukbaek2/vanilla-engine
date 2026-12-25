@@ -10,6 +10,7 @@
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::graphic::GlBuffer;
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexFormat, VertexInputBuilder};
 use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
 use crate::graphics3d::skinnedmodel::{Drawable, MeshDescription, MorphTarget, SkinnedModel};
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
@@ -102,27 +103,24 @@ pub(crate) struct JointBounds {
 //==============================================================================
 pub(crate) fn create_constant_attribute_buffer(gl: &crate::GlContext) -> Result<GlBuffer, String> {
 	let values: Vec<f32> = CONSTANT_ATTRIBUTE_LIST.iter().flat_map(|(_, default_values)| default_values.iter().copied()).collect();
-	unsafe {
-		let buffer = crate::core::glstatecache::create_buffer(gl)?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&values), glow::STATIC_DRAW);
-		Ok(buffer)
-	}
+	gl.create_device_buffer(&BufferDescriptor::new_filled("SkinnedConstantAttributes", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(&values)))
 }
 
 //==============================================================================
-/// 값 하나짜리 버퍼를 지금 묶인 버텍스 어레이에 붙이기. (인스턴스마다 하나씩 읽는 어트리뷰트라 보통 그리기의 모든 꼭짓점이 같은 값을 읽는다)
+/// 값 하나짜리 버퍼를 지을 버텍스 어레이에 더하기. (인스턴스마다 하나씩 읽는 어트리뷰트라 보통 그리기의 모든 꼭짓점이 같은 값을 읽는다)
+/// - 꼭짓점 색 버퍼(encode_vertex_colors 의 바이트를 올린 것)가 있으면 색 어트리뷰트는 값 하나짜리 버퍼의 흰색 대신 그것을 꼭짓점마다 하나씩 읽는다.
 //==============================================================================
-pub(crate) fn attach_constant_attributes(gl: &crate::GlContext, buffer: GlBuffer) {
+pub(crate) fn add_constant_attributes(vertex_input: &mut VertexInputBuilder, buffer: GlBuffer, color_buffer: Option<GlBuffer>) {
+	let (color_location, _) = CONSTANT_ATTRIBUTE_LIST[0];
 	let mut offset = 0;
-	unsafe {
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		for (location, default_values) in CONSTANT_ATTRIBUTE_LIST {
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, default_values.len() as i32, glow::FLOAT, false, CONSTANT_ATTRIBUTE_BYTE_COUNT as i32, offset);
-			gl.vertex_attrib_divisor(location, 1);
-			offset += default_values.len() as i32 * 4;
-		}
+	let attribute_list = CONSTANT_ATTRIBUTE_LIST.map(|(location, default_values)| {
+		let attribute = (location, VertexFormat::new_float(default_values.len()), offset);
+		offset += default_values.len() * 4;
+		attribute
+	});
+	vertex_input.add_buffer(buffer, CONSTANT_ATTRIBUTE_BYTE_COUNT, true, attribute_list.into_iter().filter(|(location, _, _)| color_buffer.is_none() || *location != color_location));
+	if let Some(color_buffer) = color_buffer {
+		vertex_input.add_buffer(color_buffer, 4, false, [(color_location, VertexFormat::Unorm8x4, 0)]);
 	}
 }
 
@@ -145,19 +143,6 @@ pub(crate) fn encode_vertex_colors(vertex_colors: &[f64], color_space: ColorSpac
 		}
 		(value * 255.0 + 0.5).floor() as u8
 	}).collect()
-}
-
-//==============================================================================
-/// 꼭짓점 색 버퍼를 지금 묶인 버텍스 어레이에 붙이기. (값 하나짜리 버퍼의 흰색 대신, 꼭짓점마다 하나씩 읽는다, buffer 는 encode_vertex_colors 의 바이트를 올린 것)
-//==============================================================================
-pub(crate) fn attach_vertex_colors(gl: &crate::GlContext, buffer: GlBuffer) {
-	let (location, _) = CONSTANT_ATTRIBUTE_LIST[0];
-	unsafe {
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		gl.enable_vertex_attrib_array(location);
-		gl.vertex_attrib_pointer_f32(location, 4, glow::UNSIGNED_BYTE, true, 0, 0);
-		gl.vertex_attrib_divisor(location, 0);
-	}
 }
 
 //==============================================================================

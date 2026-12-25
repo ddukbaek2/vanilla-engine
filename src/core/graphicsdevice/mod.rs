@@ -4,6 +4,8 @@
 //! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다.
 //! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
 //==============================================================================
+#[cfg(all(test, target_os = "macos"))]
+mod buffertests;
 pub(crate) mod gldevice;
 #[cfg(all(test, target_os = "macos"))]
 mod texturetests;
@@ -48,19 +50,34 @@ pub trait GraphicsDevice {
 	/// 샘플러 지우기.
 	fn delete_sampler(&self, sampler: SamplerHandle);
 
-	/// 버퍼 짓기.
+	/// 버퍼 짓기. (initial_bytes 를 주지 않은 버퍼의 내용은 정해지지 않는다)
 	fn create_buffer(&self, descriptor: &BufferDescriptor) -> Result<BufferHandle, String>;
 
-	/// 버퍼의 한 자리에 바이트 쓰기. (is_rest_discarded 면 나머지 내용은 버려도 된다)
+	/// 버퍼의 한 자리에 바이트 쓰기. (앞서 맡긴 그리기는 쓰기 전의 내용을 읽는다)
+	/// - is_rest_discarded 면 앞의 내용을 버리고 버퍼가 이 바이트만 담는다. byte_offset 은 0 이고, 크기가 지을 때와 달라도 된다. GPU 가 읽는 중이면 기다리지 않고 새 저장소를 잡는다.
 	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool);
+
+	/// 버퍼의 모든 내용을 기다려 읽기. (자주 부르지 않는다)
+	fn read_buffer(&self, buffer: BufferHandle) -> Vec<u8>;
 
 	/// 버퍼 지우기.
 	fn delete_buffer(&self, buffer: BufferHandle);
 
-	/// 정점 묶음 짓기.
+	/// 정점 묶음 짓기. (버퍼의 내용은 그리는 순간의 것을 읽는다)
 	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String>;
 
-	/// 정점 묶음의 꼴 번호. (같은 꼴이면 같은 번호, PipelineDescriptor 의 vertex_layout)
+	/// 지은 묶음에 칸과 속성 더하기. (descriptor 의 칸은 묶음의 칸 뒤에 잇고, 이미 있는 속성 자리는 새것으로 바꾸고, 색인 버퍼는 보지 않는다. 꼴 번호가 바뀐다)
+	fn add_vertex_attributes(&self, vertex_input: VertexInputHandle, descriptor: &VertexInputDescriptor);
+
+	/// 묶음의 칸 하나가 읽을 버퍼와 시작 자리 바꾸기. (바이트, 꼴 번호는 그대로)
+	/// - 그리기마다 불러도 되는 가벼운 길이다. 큰 버퍼 하나에 인스턴스를 이어 담고 그리기마다 시작 자리만 옮길 때 묶음을 새로 짓지 않고 이것을 부른다.
+	///   백엔드는 그릴 때 정점 버퍼와 그 시작 자리를 넘긴다. (Metal 의 setVertexBuffer 의 offset, DirectX 12 의 정점 버퍼 보기, OpenGL 은 그 칸의 속성 자리를 다시 건다)
+	fn set_vertex_buffer(&self, vertex_input: VertexInputHandle, buffer_slot: u32, buffer: BufferHandle, byte_offset: usize);
+
+	/// 묶음의 색인 버퍼 바꾸기. (None 이면 뺀다, 꼴 번호는 그대로)
+	fn set_index_buffer(&self, vertex_input: VertexInputHandle, index: Option<(BufferHandle, IndexFormat)>);
+
+	/// 정점 묶음의 꼴 번호. (속성과 걸음이 같으면 같은 번호이고 1 부터다, PipelineDescriptor 의 vertex_layout, 장치가 모르는 묶음이면 0)
 	fn read_vertex_layout(&self, vertex_input: VertexInputHandle) -> u32;
 
 	/// 정점 묶음 지우기.
@@ -114,8 +131,8 @@ pub trait GraphicsDevice {
 	/// 파이프라인 고르기. (짓지 못하면 까닭)
 	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String>;
 
-	/// 정점 묶음 고르기.
-	fn set_vertex_input(&self, vertex_input: VertexInputHandle);
+	/// 정점 묶음 고르기. (None 이면 고른 것을 푼다)
+	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>);
 
 	/// 배열을 끈 정점 속성의 고정 값.
 	fn set_constant_attribute(&self, location: u32, value: [f32; 4]);
@@ -123,8 +140,8 @@ pub trait GraphicsDevice {
 	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것)
 	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
 
-	/// 유니폼 블록의 버퍼 고르기.
-	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_offset: usize, byte_count: usize);
+	/// 유니폼 블록의 버퍼 고르기. (byte_range 는 시작 자리와 바이트 수, None 이면 버퍼 전체)
+	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>);
 
 	/// 뷰포트. (왼쪽, 아래, 가로, 세로)
 	fn set_viewport(&self, rect: [i32; 4]);

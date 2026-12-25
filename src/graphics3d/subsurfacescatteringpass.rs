@@ -328,7 +328,7 @@ impl SubsurfaceScatteringPass {
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			crate::core::glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
 		}
 	}

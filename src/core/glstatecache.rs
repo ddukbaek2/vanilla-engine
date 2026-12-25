@@ -5,7 +5,7 @@
 //!   엔진의 상태 함수 호출이 이 모듈의 같은 이름 함수(첫 인자 gl)를 거쳐 GL 을 부른다.
 //! - 상태를 바꾸는 함수는 늘 GL 을 부르고 바뀐 값을 기억한다. 같은 값이면 건너뛰는 것은 부르는 쪽이 is_program_in_use 같은 것으로 물어 한다. (원본과 같음)
 //! - 읽는 함수(get_parameter_*, is_enabled, read_*)는 기억한 값으로 답한다. 모르는 값(처음, reset 뒤, 검사하지 못한 인자를 받은 뒤)만 GL 에 한 번 묻고 기억한다.
-//! - 기억하지 않는 값(ARRAY_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 묶음은 견주기(is_array_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 장치(GlDevice)가 한 번 묻고 기억한다.
+//! - 기억하지 않는 값(ARRAY_BUFFER 와 UNIFORM_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음은 견주기(is_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 장치(GlDevice)가 한 번 묻고 기억한다.
 //! - 이 모듈을 거치지 않고 glow 로 상태를 바꾸면 reset 을 부른다. (Graphic::reset_gl_state_cache, 게임에 넘기는 GlContext 의 상태 함수는 이 모듈을 거친다)
 //! - 검사 모드(VANILLA_GL_STATE_CHECK=1)는 그리기 앞마다 기억한 값을 진짜 GL 과 견준다. (아래 '검사 모드')
 //! - 캐시를 걸지 않은 컨텍스트(Graphic 밖에서 만든 것)는 기억 없이 GL 을 그대로 부르고 묻는다.
@@ -79,6 +79,7 @@ pub(crate) struct GlStateCache {
 	program: Cell<Option<Option<GlProgram>>>,
 	vertex_array: Cell<Option<Option<GlVertexArray>>>,
 	array_buffer: Cell<Option<Option<GlBuffer>>>, // ARRAY_BUFFER 에 묶은 버퍼. (버텍스 어레이에 들지 않는 전역 묶음, 견주기에만 쓰고 읽기는 GL 에 묻는다)
+	uniform_buffer: Cell<Option<Option<GlBuffer>>>, // UNIFORM_BUFFER 에 묶은 버퍼. (블록 번호마다의 묶음과 다른 전역 묶음이고 블록에 묶을 때도 바뀐다, 견주기에만 쓴다)
 	active_texture: Cell<Option<u32>>,
 	capability_list: [Cell<Option<bool>>; 10],
 	texture_binding_table: RefCell<HashMap<u32, Option<GlTexture>>>, // 키 유닛 * 4 + 대상 칸. (없으면 모른다)
@@ -121,6 +122,7 @@ impl GlStateCache {
 			program: Cell::new(None),
 			vertex_array: Cell::new(None),
 			array_buffer: Cell::new(None),
+			uniform_buffer: Cell::new(None),
 			active_texture: Cell::new(None),
 			capability_list: Default::default(),
 			texture_binding_table: RefCell::new(HashMap::new()),
@@ -159,6 +161,7 @@ impl GlStateCache {
 		self.program.set(None);
 		self.vertex_array.set(None);
 		self.array_buffer.set(None);
+		self.uniform_buffer.set(None);
 		self.active_texture.set(None);
 		for capability in &self.capability_list {
 			capability.set(None);
@@ -641,6 +644,7 @@ pub(crate) fn forget(gl: &GlContext, part: GlStatePart) {
 				state_cache.deleted_buffer_set.borrow_mut().remove(&buffer);
 				state_cache.buffer_element_table.borrow_mut().remove(&buffer);
 			}
+			GlStatePart::UniformBufferBinding => state_cache.uniform_buffer.set(None),
 			GlStatePart::Texture(texture) => {
 				state_cache.deleted_texture_set.borrow_mut().remove(&texture);
 				state_cache.texture_target_table.borrow_mut().remove(&texture);
@@ -677,6 +681,8 @@ pub(crate) enum GlStatePart {
 	VertexArray(GlVertexArray),
 	/// 버퍼 하나의 기억. (지웠는지와 처음 묶은 대상, 새 이름을 받았을 때)
 	Buffer(GlBuffer),
+	/// UNIFORM_BUFFER 의 전역 묶음. (게임이 유니폼 블록 번호에 버퍼를 묶었을 때)
+	UniformBufferBinding,
 	/// 텍스처 하나의 기억. (지웠는지와 처음 묶은 대상, 새 이름을 받았을 때)
 	Texture(GlTexture),
 }
@@ -1007,11 +1013,16 @@ pub(crate) unsafe fn delete_program(gl: &GlContext, program: GlProgram) {
 /// 버텍스 어레이 묶기. (원본 bindVertexArray)
 #[inline]
 pub(crate) unsafe fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArray>) {
-	let context = gl.read_opengl("bind_vertex_array");
-	note_call(|| format!("bind_vertex_array({:?})", vertex_array));
 	unsafe {
-		context.bind_vertex_array(vertex_array);
+		gl.read_opengl("bind_vertex_array").bind_vertex_array(vertex_array);
 	}
+	note_vertex_array_bound(gl, vertex_array);
+}
+
+/// 묶은 버텍스 어레이 적기. (bind_vertex_array 와, 장치로 고른 것을 GlContext 의 앞단이 알릴 때)
+#[inline]
+pub(crate) fn note_vertex_array_bound(gl: &GlContext, vertex_array: Option<GlVertexArray>) {
+	note_call(|| format!("bind_vertex_array({:?})", vertex_array));
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			let is_known = match vertex_array {
@@ -1026,25 +1037,44 @@ pub(crate) unsafe fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVe
 /// 버텍스 어레이 만들기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
 #[inline]
 pub(crate) unsafe fn create_vertex_array(gl: &GlContext) -> Result<GlVertexArray, String> {
-	let context = gl.read_opengl("create_vertex_array");
+	let vertex_array = unsafe { gl.read_opengl("create_vertex_array").create_vertex_array() }?;
+	note_vertex_array_created(gl, vertex_array);
+	Ok(vertex_array)
+}
+
+/// 새로 지은 버텍스 어레이 적기. (create_vertex_array 와, 장치가 지은 것을 GlContext 의 앞단이 알릴 때)
+#[inline]
+pub(crate) fn note_vertex_array_created(gl: &GlContext, vertex_array: GlVertexArray) {
 	note_call(|| String::from("create_vertex_array()"));
-	let vertex_array = unsafe { context.create_vertex_array() }?;
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_vertex_array_set.borrow_mut().remove(&vertex_array);
 		}
 	});
-	Ok(vertex_array)
 }
 
-/// 버텍스 어레이 지우기. (원본 deleteVertexArray, 묶인 것을 지우면 GL 이 기본으로 되돌린다)
+/// 장치가 정점 묶음을 짓거나 고치며 바꾼 묶음 적기. (끝에 묶인 버텍스 어레이, ARRAY_BUFFER 는 어느 버퍼가 남았는지 장치만 알아 모른다로 둔다)
+#[inline]
+pub(crate) fn note_vertex_array_edited(gl: &GlContext, bound_vertex_array: Option<GlVertexArray>) {
+	note_call(|| format!("edit_vertex_array(묶인 것 {:?})", bound_vertex_array));
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.vertex_array.set(Some(bound_vertex_array));
+			state_cache.array_buffer.set(None);
+		}
+	});
+}
+
+/// 버텍스 어레이 지우기. (원본 deleteVertexArray, 묶인 것을 지우면 GL 이 기본으로 되돌린다, 장치의 지우기를 거친다)
 #[inline]
 pub(crate) unsafe fn delete_vertex_array(gl: &GlContext, vertex_array: GlVertexArray) {
-	let context = gl.read_opengl("delete_vertex_array");
+	gl.delete_device_vertex_input(vertex_array);
+}
+
+/// 지운 버텍스 어레이 적기. (GlContext 의 앞단이 장치로 지운 뒤 알린다)
+#[inline]
+pub(crate) fn note_vertex_array_deleted(gl: &GlContext, vertex_array: GlVertexArray) {
 	note_call(|| format!("delete_vertex_array({:?})", vertex_array));
-	unsafe {
-		context.delete_vertex_array(vertex_array);
-	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_vertex_array_set.borrow_mut().insert(vertex_array);
@@ -1056,7 +1086,7 @@ pub(crate) unsafe fn delete_vertex_array(gl: &GlContext, vertex_array: GlVertexA
 }
 
 //==============================================================================
-// 버퍼. (ARRAY_BUFFER 묶음만 기억한다, 버퍼는 ELEMENT_ARRAY_BUFFER 와 그 밖의 대상 사이를 오가며 묶지 못한다, 어기면 WebGL 이 무시한다)
+// 버퍼. (ARRAY_BUFFER 와 UNIFORM_BUFFER 묶음만 기억한다, 버퍼는 ELEMENT_ARRAY_BUFFER 와 그 밖의 대상 사이를 오가며 묶지 못한다, 어기면 WebGL 이 무시한다)
 //==============================================================================
 /// 버퍼 묶기. (원본 bindBuffer)
 #[inline]
@@ -1078,15 +1108,36 @@ pub(crate) unsafe fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlB
 		if let (true, Some(buffer)) = (is_buffer_object, buffer) {
 			state_cache.buffer_element_table.borrow_mut().entry(buffer).or_insert(is_element_target);
 		}
-		if target != glow::ARRAY_BUFFER {
-			return;
-		}
+		let binding = match target {
+			glow::ARRAY_BUFFER => &state_cache.array_buffer,
+			glow::UNIFORM_BUFFER => &state_cache.uniform_buffer,
+			_ => return,
+		};
 		let Some(buffer) = buffer else {
-			state_cache.array_buffer.set(Some(None));
+			binding.set(Some(None));
 			return;
 		};
 		let is_known = is_buffer_object && state_cache.buffer_element_table.borrow().get(&buffer) == Some(&false);
-		state_cache.array_buffer.set(if is_known { Some(Some(buffer)) } else { None });
+		binding.set(if is_known { Some(Some(buffer)) } else { None });
+	});
+}
+
+/// 장치가 바이트를 올리느라 묶은 버퍼 적기. (GlContext 의 앞단이 알린다, 살아 있는 버퍼를 제 대상에 묶은 것이라 지운 이름과 처음 묶은 대상을 살피지 않는다)
+/// - 색인 버퍼는 장치가 제 버텍스 어레이에 묶고 일한 뒤 버텍스 어레이를 풀므로 버텍스 어레이가 풀린 것만 적는다.
+#[inline]
+pub(crate) fn note_device_buffer_bound(gl: &GlContext, target: u32, buffer: GlBuffer) {
+	note_call(|| format!("bind_buffer(0x{:X}, {:?}) 장치", target, buffer));
+	with_state_cache(gl, |state_cache| {
+		let Some(state_cache) = state_cache else {
+			return;
+		};
+		match target {
+			glow::ARRAY_BUFFER => state_cache.array_buffer.set(Some(Some(buffer))),
+			glow::UNIFORM_BUFFER => state_cache.uniform_buffer.set(Some(Some(buffer))),
+			glow::ELEMENT_ARRAY_BUFFER => state_cache.vertex_array.set(Some(None)),
+			_ => {
+			}
+		}
 	});
 }
 
@@ -1094,33 +1145,50 @@ pub(crate) unsafe fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlB
 #[track_caller]
 #[inline]
 pub(crate) unsafe fn create_buffer(gl: &GlContext) -> Result<GlBuffer, String> {
-	let context = gl.read_opengl("create_buffer");
+	let buffer = unsafe { gl.read_opengl("create_buffer").create_buffer() }?;
+	note_buffer_created(gl, buffer, None);
+	Ok(buffer)
+}
+
+/// 새로 지은 버퍼 적기. (create_buffer 와, 장치가 지은 것을 GlContext 의 앞단이 알릴 때, first_target 은 처음 묶은 대상이고 아직 묶지 않았으면 None)
+#[track_caller]
+#[inline]
+pub(crate) fn note_buffer_created(gl: &GlContext, buffer: GlBuffer, first_target: Option<u32>) {
 	note_call(|| String::from("create_buffer()"));
-	let buffer = unsafe { context.create_buffer() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Buffer(buffer), crate::core::gpumemorytracker::GpuMemoryKind::Buffer);
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_buffer_set.borrow_mut().remove(&buffer);
-			state_cache.buffer_element_table.borrow_mut().remove(&buffer);
+			let mut buffer_element_table = state_cache.buffer_element_table.borrow_mut();
+			match first_target {
+				Some(first_target) => {
+					buffer_element_table.insert(buffer, first_target == glow::ELEMENT_ARRAY_BUFFER);
+				}
+				None => {
+					buffer_element_table.remove(&buffer);
+				}
+			}
 		}
 	});
-	Ok(buffer)
 }
 
-/// 버퍼 지우기. (원본 deleteBuffer, ARRAY_BUFFER 에 묶인 것을 지우면 GL 이 풀어 준다)
+/// 버퍼 지우기. (원본 deleteBuffer, 묶인 것을 지우면 GL 이 풀어 준다, 장치의 지우기를 거친다)
 #[inline]
 pub(crate) unsafe fn delete_buffer(gl: &GlContext, buffer: GlBuffer) {
-	let context = gl.read_opengl("delete_buffer");
+	gl.delete_device_buffer(buffer);
+}
+
+/// 지운 버퍼 적기. (GlContext 의 앞단이 장치로 지운 뒤 알린다, 묶여 있던 대상은 빈 것으로 적는다)
+#[inline]
+pub(crate) fn note_buffer_deleted(gl: &GlContext, buffer: GlBuffer) {
 	note_call(|| format!("delete_buffer({:?})", buffer));
-	crate::core::gpumemorytracker::unregister(crate::core::gpumemorytracker::GpuMemoryKey::Buffer(buffer));
-	unsafe {
-		context.delete_buffer(buffer);
-	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_buffer_set.borrow_mut().insert(buffer);
-			if state_cache.array_buffer.get() == Some(Some(buffer)) {
-				state_cache.array_buffer.set(Some(None));
+			for binding in [&state_cache.array_buffer, &state_cache.uniform_buffer] {
+				if binding.get() == Some(Some(buffer)) {
+					binding.set(Some(None));
+				}
 			}
 		}
 	});
@@ -1668,10 +1736,16 @@ pub(crate) fn is_vertex_array_bound(gl: &GlContext, vertex_array: Option<GlVerte
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.vertex_array.get() == Some(vertex_array)))
 }
 
-/// ARRAY_BUFFER 에 그 버퍼가 묶였는지. (원본 isArrayBufferBound)
+/// 대상에 그 버퍼가 묶였는지. (원본 isArrayBufferBound 를 넓힌 것, ARRAY_BUFFER 와 UNIFORM_BUFFER 밖의 대상은 기억하지 않아 늘 거짓)
 #[inline]
-pub(crate) fn is_array_buffer_bound(gl: &GlContext, buffer: Option<GlBuffer>) -> bool {
-	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.array_buffer.get() == Some(buffer)))
+pub(crate) fn is_buffer_bound(gl: &GlContext, target: u32, buffer: Option<GlBuffer>) -> bool {
+	with_state_cache(gl, |state_cache| {
+		state_cache.is_some_and(|state_cache| match target {
+			glow::ARRAY_BUFFER => state_cache.array_buffer.get() == Some(buffer),
+			glow::UNIFORM_BUFFER => state_cache.uniform_buffer.get() == Some(buffer),
+			_ => false,
+		})
+	})
 }
 
 /// 기능이 그렇게 켜졌거나 꺼졌는지. (원본 isCapabilitySet, GL 에 묻지 않는다)
@@ -1883,6 +1957,7 @@ fn collect_check_mismatch_list(gl: &glow::Context, state_cache: &GlStateCache) -
 		compare_cell!("CURRENT_PROGRAM", state_cache.program, gl.get_parameter_program(glow::CURRENT_PROGRAM));
 		compare_cell!("VERTEX_ARRAY_BINDING", state_cache.vertex_array, gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING));
 		compare_cell!("ARRAY_BUFFER_BINDING", state_cache.array_buffer, gl.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING));
+		compare_cell!("UNIFORM_BUFFER_BINDING", state_cache.uniform_buffer, gl.get_parameter_buffer(glow::UNIFORM_BUFFER_BINDING));
 		let real_active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
 		compare_cell!("ACTIVE_TEXTURE", state_cache.active_texture, real_active_texture);
 		for (capability_index, capability) in CAPABILITY_LIST.iter().enumerate() {
@@ -2520,7 +2595,7 @@ pub(crate) mod tests {
 					}
 					_ => {
 						let buffer = buffer_list[number_sequence.read(buffer_list.len())];
-						if !is_array_buffer_bound(gl, Some(buffer)) {
+						if !is_buffer_bound(gl, glow::ARRAY_BUFFER, Some(buffer)) {
 							context.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
 						}
 						let real = raw.get_parameter_buffer(glow::ARRAY_BUFFER_BINDING);

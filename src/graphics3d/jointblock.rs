@@ -19,6 +19,7 @@
 //==============================================================================
 use crate::core::graphic::GlBuffer;
 use crate::core::glcontext::GlContext;
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
 use crate::core::shaderprogram::JOINT_BLOCK_BINDING;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -86,16 +87,11 @@ impl JointBlockBuffer {
 	/// 뼈 행렬 6144 바이트를 담을 유니폼 버퍼. 버퍼를 짓지 못하면 Err(오류 글).
 	//==============================================================================
 	pub fn new(gl: &GlContext) -> Result<JointBlockBuffer, String> {
-		unsafe {
-			let buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-			gl.buffer_data_size(glow::UNIFORM_BUFFER, (JOINT_BLOCK_MAXIMUM * 64) as i32, glow::DYNAMIC_DRAW);
-			// 뼈대가 아닌 그리기도 프로그램이 JointBlock 을 쓰는 것으로 잡히므로(셰이더가 분기 안에서 읽어도 블록은 쓰는 것) 바인딩 자리에 버퍼가 늘 묶여 있어야 한다. (안 묶이면 그리기가 INVALID_OPERATION)
-			gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-			LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow_mut().push((read_context_key(gl), buffer)));
-			Ok(JointBlockBuffer { buffer: Cell::new(Some(buffer)), last_values: RefCell::new(vec![0.0; JOINT_BLOCK_MAXIMUM * 16]), last_count: Cell::new(0) })
-		}
+		let buffer = gl.create_device_buffer(&BufferDescriptor::new_empty("JointBlock", BufferKind::Uniform, BufferUpdate::EveryFrame, JOINT_BLOCK_MAXIMUM * 64))?;
+		// 뼈대가 아닌 그리기도 프로그램이 JointBlock 을 쓰는 것으로 잡히므로(셰이더가 분기 안에서 읽어도 블록은 쓰는 것) 바인딩 자리에 버퍼가 늘 묶여 있어야 한다. (안 묶이면 그리기가 INVALID_OPERATION)
+		gl.set_device_uniform_buffer(JOINT_BLOCK_BINDING, buffer, None);
+		LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow_mut().push((read_context_key(gl), buffer)));
+		Ok(JointBlockBuffer { buffer: Cell::new(Some(buffer)), last_values: RefCell::new(vec![0.0; JOINT_BLOCK_MAXIMUM * 16]), last_count: Cell::new(0) })
 	}
 
 	//==============================================================================
@@ -113,13 +109,11 @@ impl JointBlockBuffer {
 		let source = &values[..count];
 		let mut last_values = self.last_values.borrow_mut();
 		let is_same = count == self.last_count.get() && last_values[..count] == *source;
-		unsafe {
-			gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
-			if is_same {
-				return;
-			}
-			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, bytes_of(source));
+		gl.set_device_uniform_buffer(JOINT_BLOCK_BINDING, buffer, None);
+		if is_same {
+			return;
 		}
+		gl.write_device_buffer(buffer, 0, bytes_of(source), false);
 		#[cfg(test)]
 		JOINT_UPLOAD_COUNT.with(|upload_count| upload_count.set(upload_count.get() + 1));
 		last_values[..count].copy_from_slice(source);
@@ -134,9 +128,7 @@ impl JointBlockBuffer {
 	//==============================================================================
 	pub fn bind(&self, gl: &GlContext) {
 		if let Some(buffer) = self.buffer.get() {
-			unsafe {
-				gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(buffer));
-			}
+			gl.set_device_uniform_buffer(JOINT_BLOCK_BINDING, buffer, None);
 		}
 	}
 
@@ -152,9 +144,7 @@ impl JointBlockBuffer {
 		let Some(buffer) = self.buffer.take() else {
 			return;
 		};
-		unsafe {
-			crate::core::glstatecache::delete_buffer(gl, buffer);
-		}
+		gl.delete_device_buffer(buffer);
 		let context_key = read_context_key(gl);
 		let live_buffer = LIVE_BUFFER_LIST.with(|live_buffer_list| {
 			let mut live_buffer_list = live_buffer_list.borrow_mut();
@@ -170,9 +160,7 @@ impl JointBlockBuffer {
 			return;
 		}
 		if !is_joint_block_binding_present(gl) {
-			unsafe {
-				gl.bind_buffer_base(glow::UNIFORM_BUFFER, JOINT_BLOCK_BINDING, Some(live_buffer));
-			}
+			gl.set_device_uniform_buffer(JOINT_BLOCK_BINDING, live_buffer, None);
 		}
 	}
 }

@@ -117,7 +117,7 @@ impl PreservedDrawingBuffer {
 			gl.uniform_1_i32(self.source_texture_location.as_ref(), 0);
 			self.fullscreen_pass.draw(gl);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			if is_blend_enabled {
 				crate::core::glstatecache::enable(gl, glow::BLEND);
 			}

@@ -323,16 +323,18 @@ pub enum BufferKind {
 }
 
 //==============================================================================
-/// 버퍼를 고치는 잦기.
+/// 버퍼를 고치는 잦기. (백엔드가 버퍼를 둘 메모리와, GPU 가 읽는 중에 고칠 때의 길을 고르는 데 쓴다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferUpdate {
-	/// 지은 뒤 고치지 않는다.
-	Never,
+	/// 거의 고치지 않는다. (한 번 올려 오래 그리는 정점과 색인, 고칠 수는 있다)
+	Rarely,
 	/// 가끔 고친다.
 	Sometimes,
 	/// 프레임마다 고친다.
 	EveryFrame,
+	/// 프레임마다 고치되 GPU 가 다 읽은 자리에만 쓴다. (엔진이 버퍼 여럿을 돌려 쓴다, 새 저장소를 잡거나 기다릴 까닭이 없다)
+	Cycled,
 }
 
 //==============================================================================
@@ -346,10 +348,44 @@ pub struct BufferDescriptor<'a> {
 	pub kind: BufferKind,
 	/// 고치는 잦기.
 	pub update: BufferUpdate,
-	/// 크기. (바이트)
+	/// 크기. (바이트, 0 이고 처음 바이트가 없으면 저장소는 나머지를 버리는 첫 쓰기가 잡는다)
 	pub byte_count: usize,
-	/// 처음 채울 바이트. (None 이면 내용이 정해지지 않는다)
+	/// 처음 채울 바이트. (byte_count 와 길이가 같다, None 이면 내용이 정해지지 않는다)
 	pub initial_bytes: Option<&'a [u8]>,
+}
+
+impl<'a> BufferDescriptor<'a> {
+	//==============================================================================
+	/// 바이트를 채운 버퍼의 서술자.
+	///
+	/// # 인자
+	/// - `label`: 이름.
+	/// - `kind`: 종류.
+	/// - `update`: 고치는 잦기.
+	/// - `bytes`: 처음 채울 바이트. (이 길이가 버퍼의 크기다)
+	///
+	/// # 돌려줌
+	/// 서술자.
+	//==============================================================================
+	pub const fn new_filled(label: &'a str, kind: BufferKind, update: BufferUpdate, bytes: &'a [u8]) -> BufferDescriptor<'a> {
+		BufferDescriptor { label, kind, update, byte_count: bytes.len(), initial_bytes: Some(bytes) }
+	}
+
+	//==============================================================================
+	/// 비운 버퍼의 서술자.
+	///
+	/// # 인자
+	/// - `label`: 이름.
+	/// - `kind`: 종류.
+	/// - `update`: 고치는 잦기.
+	/// - `byte_count`: 크기. (바이트, 0 이면 저장소는 첫 쓰기가 잡는다)
+	///
+	/// # 돌려줌
+	/// 서술자.
+	//==============================================================================
+	pub const fn new_empty(label: &'a str, kind: BufferKind, update: BufferUpdate, byte_count: usize) -> BufferDescriptor<'a> {
+		BufferDescriptor { label, kind, update, byte_count, initial_bytes: None }
+	}
 }
 
 //==============================================================================
@@ -367,8 +403,45 @@ pub enum VertexFormat {
 	Float4,
 	/// 16 비트 정수 넷. (셰이더가 정수로 읽는다)
 	Uint16x4,
+	/// 16 비트 정수 넷. (셰이더가 실수로 읽는다, 7 은 7.0. 스킨 모형의 관절 번호가 쓴다. Metal 과 DirectX 12 의 정점 꼴에는 없어, 그 백엔드는 셰이더가 정수로 읽게 굽거나 실수로 바꿔 올린다)
+	Uscaled16x4,
 	/// 8 비트 넷. (셰이더가 0 ~ 1 로 읽는다)
 	Unorm8x4,
+}
+
+impl VertexFormat {
+	//==============================================================================
+	/// 실수 몇 개의 꼴.
+	///
+	/// # 인자
+	/// - `component_count`: 실수의 수. (1 ~ 4, 밖의 수는 가까운 쪽으로 자른다)
+	///
+	/// # 돌려줌
+	/// 꼴.
+	//==============================================================================
+	pub const fn new_float(component_count: usize) -> VertexFormat {
+		match component_count {
+			0 | 1 => VertexFormat::Float1,
+			2 => VertexFormat::Float2,
+			3 => VertexFormat::Float3,
+			_ => VertexFormat::Float4,
+		}
+	}
+
+	//==============================================================================
+	/// 속성 하나의 바이트 수.
+	///
+	/// # 돌려줌
+	/// 바이트 수.
+	//==============================================================================
+	pub const fn read_byte_count(self) -> u32 {
+		match self {
+			VertexFormat::Float1 | VertexFormat::Unorm8x4 => 4,
+			VertexFormat::Float2 | VertexFormat::Uint16x4 | VertexFormat::Uscaled16x4 => 8,
+			VertexFormat::Float3 => 12,
+			VertexFormat::Float4 => 16,
+		}
+	}
 }
 
 //==============================================================================
@@ -410,10 +483,11 @@ pub enum IndexFormat {
 
 //==============================================================================
 /// 지을 정점 묶음. (GL 의 버텍스 어레이)
+/// - 비어 있어도 된다. (정점 버퍼 없이 정점 번호로 그리는 패스)
 //==============================================================================
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VertexInputDescriptor<'a> {
-	/// 속성 목록.
+	/// 속성 목록. (같은 속성 자리가 둘이면 안 된다)
 	pub attributes: &'a [VertexAttribute],
 	/// 칸마다의 걸음.
 	pub layouts: &'a [VertexBufferLayout],
@@ -421,6 +495,69 @@ pub struct VertexInputDescriptor<'a> {
 	pub buffers: &'a [(BufferHandle, usize)],
 	/// 색인 버퍼와 꼴. (없으면 None)
 	pub index: Option<(BufferHandle, IndexFormat)>,
+}
+
+//==============================================================================
+/// 정점 묶음을 버퍼 하나씩 모아 짓기. (버퍼를 더할 때마다 칸 하나, VertexInputDescriptor 의 목록을 든다)
+//==============================================================================
+#[derive(Clone, Debug, Default)]
+pub struct VertexInputBuilder {
+	attributes: Vec<VertexAttribute>,
+	layouts: Vec<VertexBufferLayout>,
+	buffers: Vec<(BufferHandle, usize)>,
+	index: Option<(BufferHandle, IndexFormat)>,
+}
+
+impl VertexInputBuilder {
+	//==============================================================================
+	/// 빈 묶음으로 시작.
+	///
+	/// # 돌려줌
+	/// 버퍼가 없는 묶음.
+	//==============================================================================
+	pub fn new() -> VertexInputBuilder {
+		VertexInputBuilder::default()
+	}
+
+	//==============================================================================
+	/// 버퍼 하나와 거기서 읽는 속성 더하기.
+	///
+	/// # 인자
+	/// - `buffer`: 정점 버퍼.
+	/// - `stride`: 걸음. (바이트)
+	/// - `is_per_instance`: 정점이 아니라 인스턴스마다 넘어가는지.
+	/// - `attribute_list`: (속성 자리, 꼴, 걸음 안의 자리) 의 목록. (비면 아무것도 더하지 않는다)
+	//==============================================================================
+	pub fn add_buffer(&mut self, buffer: BufferHandle, stride: usize, is_per_instance: bool, attribute_list: impl IntoIterator<Item = (u32, VertexFormat, usize)>) {
+		let buffer_slot = self.layouts.len() as u32;
+		let attribute_count = self.attributes.len();
+		self.attributes.extend(attribute_list.into_iter().map(|(location, format, offset)| VertexAttribute { location, buffer_slot, format, offset: offset as u32 }));
+		if self.attributes.len() > attribute_count {
+			self.layouts.push(VertexBufferLayout { stride: stride as u32, is_per_instance });
+			self.buffers.push((buffer, 0));
+		}
+	}
+
+	//==============================================================================
+	/// 색인 버퍼 정하기.
+	///
+	/// # 인자
+	/// - `buffer`: 색인 버퍼.
+	/// - `format`: 색인의 꼴.
+	//==============================================================================
+	pub fn set_index(&mut self, buffer: BufferHandle, format: IndexFormat) {
+		self.index = Some((buffer, format));
+	}
+
+	//==============================================================================
+	/// 모은 것의 서술자.
+	///
+	/// # 돌려줌
+	/// 지을 정점 묶음.
+	//==============================================================================
+	pub fn get_descriptor(&self) -> VertexInputDescriptor<'_> {
+		VertexInputDescriptor { attributes: &self.attributes, layouts: &self.layouts, buffers: &self.buffers, index: self.index }
+	}
 }
 
 //==============================================================================

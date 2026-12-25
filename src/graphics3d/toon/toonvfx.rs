@@ -37,7 +37,7 @@ use crate::base::seededrandom::SeededRandom;
 use crate::base::vector2::Vector2;
 use crate::misc::shaker::{Shaker, ShakerOptions};
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, WrapMode};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::renderer3d::create_on_unit;
 use crate::core::qualitysettings::QualityItem;
@@ -1651,92 +1651,79 @@ impl ToonVfx {
 		let mut buffer_list = Vec::new();
 		let corner_data = [-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
 		let particle_capacity = particle_capacity.max(1);
-		unsafe {
-			let particle_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			buffer_list.push(particle_buffer);
-			let particle_vertex_array = ToonVfx::create_particle_vertex_array(gl, &mut buffer_list, &corner_data, particle_buffer)?;
-			let glint_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			buffer_list.push(glint_buffer);
-			let glint_vertex_array = ToonVfx::create_particle_vertex_array(gl, &mut buffer_list, &corner_data, glint_buffer)?;
-			// 리본: 자리와 (길이 쪽, 가로).
-			let ribbon_vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
-			crate::core::glstatecache::bind_vertex_array(gl, Some(ribbon_vertex_array));
-			let ribbon_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			buffer_list.push(ribbon_buffer);
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(ribbon_buffer));
-			gl.enable_vertex_attrib_array(0);
-			gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, (RIBBON_FLOAT_COUNT * 4) as i32, 0);
-			gl.enable_vertex_attrib_array(1);
-			gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, (RIBBON_FLOAT_COUNT * 4) as i32, 12);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-			// 바닥 자국: 네 귀퉁이만.
-			let decal_vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
-			crate::core::glstatecache::bind_vertex_array(gl, Some(decal_vertex_array));
-			ToonVfx::bind_corner_buffer(gl, &mut buffer_list, &corner_data, 0)?;
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-			let (sphere_positions, sphere_indices) = create_sphere_arrays();
-			let sphere_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &sphere_positions, &sphere_indices, 3)?;
-			let (band_positions, band_indices) = create_grid_arrays(BAND_SEGMENTS);
-			let band_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &band_positions, &band_indices, 2)?;
-			let (lathe_positions, lathe_indices) = create_grid_arrays(LATHE_SEGMENTS);
-			let lathe_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &lathe_positions, &lathe_indices, 2)?;
-			Ok(ToonVfx {
-				atlas_texture: None,
-				atlas_pixels: None,
-				ramp_list: ToonVfx::read_default_ramps(),
-				is_ramp_dirty: true,
-				particle_program,
-				fireball_program,
-				band_program,
-				decal_program,
-				beam_program,
-				plume_program,
-				ribbon_program,
-				flash_program,
-				rim_color: DEFAULT_RIM_COLOR,
-				buffer_list,
-				particle_vertex_array,
-				particle_buffer,
-				particle_data: vec![0.0; particle_capacity * PARTICLE_FLOAT_COUNT],
-				particle_capacity,
-				particle_write_index: 0,
-				particle_used_count: 0,
-				is_particle_dirty: false,
-				particle_live_until: 0.0,
-				count_ratio: 1.0,
-				is_count_ratio_quality_following: true,
-				applied_quality_change_serial: Cell::new(None),
-				sphere_mesh,
-				band_mesh,
-				lathe_mesh,
-				decal_vertex_array,
-				ribbon_vertex_array,
-				ribbon_buffer,
-				ribbon_data: Vec::new(),
-				glint_vertex_array,
-				glint_buffer,
-				glint_data: vec![0.0; DEFAULT_GLINT_CAPACITY * PARTICLE_FLOAT_COUNT],
-				glint_capacity: DEFAULT_GLINT_CAPACITY,
-				look_gain_list: [1.0; LOOK_COUNT],
-				used_event_key_set: HashSet::new(),
-				fireball_list: Vec::new(),
-				shockwave_list: Vec::new(),
-				decal_list: Vec::new(),
-				plume_list: Vec::new(),
-				lightning_list: Vec::new(),
-				flash_list: Vec::new(),
-				shaker: Shaker::new(ShakerOptions::default()),
-				queued_decal_list: Vec::new(),
-				queued_beam_list: Vec::new(),
-				queued_ribbon_list: Vec::new(),
-				queued_glint_count: 0,
-				time: 0.0,
-				seeded_random: SeededRandom::new(164),
-				floor_height_reader: None,
-				particle_origin: [0.0; 3],
-				is_particle_origin_written: false,
-			})
-		}
+		let particle_buffer = ToonVfx::create_buffer(gl, &mut buffer_list, &BufferDescriptor::new_empty("VfxParticles", BufferKind::Vertex, BufferUpdate::EveryFrame, 0))?;
+		let particle_vertex_array = ToonVfx::create_particle_vertex_array(gl, &mut buffer_list, &corner_data, particle_buffer)?;
+		let glint_buffer = ToonVfx::create_buffer(gl, &mut buffer_list, &BufferDescriptor::new_empty("VfxGlints", BufferKind::Vertex, BufferUpdate::EveryFrame, 0))?;
+		let glint_vertex_array = ToonVfx::create_particle_vertex_array(gl, &mut buffer_list, &corner_data, glint_buffer)?;
+		// 리본: 자리와 (길이 쪽, 가로).
+		let ribbon_buffer = ToonVfx::create_buffer(gl, &mut buffer_list, &BufferDescriptor::new_empty("VfxRibbons", BufferKind::Vertex, BufferUpdate::EveryFrame, 0))?;
+		let mut ribbon_input = VertexInputBuilder::new();
+		ribbon_input.add_buffer(ribbon_buffer, RIBBON_FLOAT_COUNT * 4, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float2, 12)]);
+		let ribbon_vertex_array = gl.create_device_vertex_input(&ribbon_input.get_descriptor())?;
+		// 바닥 자국: 네 귀퉁이만.
+		let decal_vertex_array = gl.create_device_vertex_input(&ToonVfx::create_corner_input(gl, &mut buffer_list, &corner_data)?.get_descriptor())?;
+		let (sphere_positions, sphere_indices) = create_sphere_arrays();
+		let sphere_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &sphere_positions, &sphere_indices, 3)?;
+		let (band_positions, band_indices) = create_grid_arrays(BAND_SEGMENTS);
+		let band_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &band_positions, &band_indices, 2)?;
+		let (lathe_positions, lathe_indices) = create_grid_arrays(LATHE_SEGMENTS);
+		let lathe_mesh = ToonVfx::create_indexed_mesh(gl, &mut buffer_list, &lathe_positions, &lathe_indices, 2)?;
+		Ok(ToonVfx {
+			atlas_texture: None,
+			atlas_pixels: None,
+			ramp_list: ToonVfx::read_default_ramps(),
+			is_ramp_dirty: true,
+			particle_program,
+			fireball_program,
+			band_program,
+			decal_program,
+			beam_program,
+			plume_program,
+			ribbon_program,
+			flash_program,
+			rim_color: DEFAULT_RIM_COLOR,
+			buffer_list,
+			particle_vertex_array,
+			particle_buffer,
+			particle_data: vec![0.0; particle_capacity * PARTICLE_FLOAT_COUNT],
+			particle_capacity,
+			particle_write_index: 0,
+			particle_used_count: 0,
+			is_particle_dirty: false,
+			particle_live_until: 0.0,
+			count_ratio: 1.0,
+			is_count_ratio_quality_following: true,
+			applied_quality_change_serial: Cell::new(None),
+			sphere_mesh,
+			band_mesh,
+			lathe_mesh,
+			decal_vertex_array,
+			ribbon_vertex_array,
+			ribbon_buffer,
+			ribbon_data: Vec::new(),
+			glint_vertex_array,
+			glint_buffer,
+			glint_data: vec![0.0; DEFAULT_GLINT_CAPACITY * PARTICLE_FLOAT_COUNT],
+			glint_capacity: DEFAULT_GLINT_CAPACITY,
+			look_gain_list: [1.0; LOOK_COUNT],
+			used_event_key_set: HashSet::new(),
+			fireball_list: Vec::new(),
+			shockwave_list: Vec::new(),
+			decal_list: Vec::new(),
+			plume_list: Vec::new(),
+			lightning_list: Vec::new(),
+			flash_list: Vec::new(),
+			shaker: Shaker::new(ShakerOptions::default()),
+			queued_decal_list: Vec::new(),
+			queued_beam_list: Vec::new(),
+			queued_ribbon_list: Vec::new(),
+			queued_glint_count: 0,
+			time: 0.0,
+			seeded_random: SeededRandom::new(164),
+			floor_height_reader: None,
+			particle_origin: [0.0; 3],
+			is_particle_origin_written: false,
+		})
 	}
 
 	//==============================================================================
@@ -1747,53 +1734,43 @@ impl ToonVfx {
 	}
 
 	//==============================================================================
-	/// 파티클 꼴의 버텍스 어레이. (네 귀퉁이와 인스턴스 값 일곱)
+	/// 버퍼 하나를 짓고 지울 목록에 넣기.
 	//==============================================================================
-	unsafe fn create_particle_vertex_array(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, corner_data: &[f32], instance_buffer: GlBuffer) -> Result<GlVertexArray, String> {
-		let vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
-		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-		ToonVfx::bind_corner_buffer(gl, buffer_list, corner_data, 0)?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer));
-		for attribute_index in 0..7u32 {
-			let location = 1 + attribute_index;
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, (PARTICLE_FLOAT_COUNT * 4) as i32, (attribute_index * 16) as i32);
-			gl.vertex_attrib_divisor(location, 1);
-		}
-		crate::core::glstatecache::bind_vertex_array(gl, None);
-		Ok(vertex_array)
+	fn create_buffer(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, descriptor: &BufferDescriptor) -> Result<GlBuffer, String> {
+		let buffer = gl.create_device_buffer(descriptor)?;
+		buffer_list.push(buffer);
+		Ok(buffer)
 	}
 
 	//==============================================================================
-	/// 네 귀퉁이 버퍼를 묶인 버텍스 어레이에 붙이기.
+	/// 파티클 꼴의 버텍스 어레이. (네 귀퉁이와 인스턴스 값 일곱)
 	//==============================================================================
-	unsafe fn bind_corner_buffer(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, corner_data: &[f32], location: u32) -> Result<(), String> {
-		let corner_buffer = crate::core::glstatecache::create_buffer(gl)?;
-		buffer_list.push(corner_buffer);
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(corner_buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(corner_data), glow::STATIC_DRAW);
-		gl.enable_vertex_attrib_array(location);
-		gl.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, 8, 0);
-		Ok(())
+	fn create_particle_vertex_array(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, corner_data: &[f32], instance_buffer: GlBuffer) -> Result<GlVertexArray, String> {
+		let mut vertex_input = ToonVfx::create_corner_input(gl, buffer_list, corner_data)?;
+		vertex_input.add_buffer(instance_buffer, PARTICLE_FLOAT_COUNT * 4, true, (0..7u32).map(|attribute_index| (1 + attribute_index, VertexFormat::Float4, attribute_index as usize * 16)));
+		gl.create_device_vertex_input(&vertex_input.get_descriptor())
+	}
+
+	//==============================================================================
+	/// 네 귀퉁이 버퍼를 짓고 어트리뷰트 0 으로 읽는 버텍스 어레이를 모으기 시작.
+	//==============================================================================
+	fn create_corner_input(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, corner_data: &[f32]) -> Result<VertexInputBuilder, String> {
+		let corner_buffer = ToonVfx::create_buffer(gl, buffer_list, &BufferDescriptor::new_filled("VfxCorners", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(corner_data)))?;
+		let mut vertex_input = VertexInputBuilder::new();
+		vertex_input.add_buffer(corner_buffer, 8, false, [(0, VertexFormat::Float2, 0)]);
+		Ok(vertex_input)
 	}
 
 	//==============================================================================
 	/// 번호로 그리는 메쉬 짓기. (자리는 어트리뷰트 0)
 	//==============================================================================
-	unsafe fn create_indexed_mesh(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, positions: &[f32], indices: &[u16], component_count: i32) -> Result<IndexedMesh, String> {
-		let vertex_array = crate::core::glstatecache::create_vertex_array(gl)?;
-		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-		let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
-		buffer_list.push(vertex_buffer);
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(positions), glow::STATIC_DRAW);
-		gl.enable_vertex_attrib_array(0);
-		gl.vertex_attrib_pointer_f32(0, component_count, glow::FLOAT, false, component_count * 4, 0);
-		let index_buffer = crate::core::glstatecache::create_buffer(gl)?;
-		buffer_list.push(index_buffer);
-		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
-		gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_slice_to_bytes(indices), glow::STATIC_DRAW);
-		crate::core::glstatecache::bind_vertex_array(gl, None);
+	fn create_indexed_mesh(gl: &GlContext, buffer_list: &mut Vec<GlBuffer>, positions: &[f32], indices: &[u16], component_count: usize) -> Result<IndexedMesh, String> {
+		let vertex_buffer = ToonVfx::create_buffer(gl, buffer_list, &BufferDescriptor::new_filled("VfxMeshVertices", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(positions)))?;
+		let index_buffer = ToonVfx::create_buffer(gl, buffer_list, &BufferDescriptor::new_filled("VfxMeshIndices", BufferKind::Index, BufferUpdate::Rarely, index_slice_to_bytes(indices)))?;
+		let mut vertex_input = VertexInputBuilder::new();
+		vertex_input.add_buffer(vertex_buffer, component_count * 4, false, [(0, VertexFormat::new_float(component_count), 0)]);
+		vertex_input.set_index(index_buffer, IndexFormat::Uint16);
+		let vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
 		Ok(IndexedMesh { vertex_array, index_count: indices.len() as i32 })
 	}
 
@@ -2700,7 +2677,7 @@ impl ToonVfx {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + VFX_TEXTURE_UNIT);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_vertex_array(gl, previous_vertex_array);
+			gl.set_device_vertex_input(previous_vertex_array);
 			crate::core::glstatecache::use_program(gl, previous_program);
 			crate::core::glstatecache::depth_mask(gl, depth_mask);
 			crate::core::glstatecache::depth_func(gl, depth_function as u32);
@@ -2772,9 +2749,7 @@ impl ToonVfx {
 		ToonVfx::use_program(gl, decal_program, frame);
 		set_uniform_float(gl, decal_program, "decalTime", self.time);
 		set_uniform_vector3(gl, decal_program, "rimColor", self.rim_color);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.decal_vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.decal_vertex_array));
 		for decal in self.decal_list.iter() {
 			if decal.age < 0.0 {
 				continue;
@@ -2826,9 +2801,7 @@ impl ToonVfx {
 		let band_program = &self.band_program;
 		ToonVfx::use_program(gl, band_program, frame);
 		set_uniform_vector3(gl, band_program, "rimColor", self.rim_color);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.band_mesh.vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.band_mesh.vertex_array));
 		for shockwave in self.shockwave_list.iter() {
 			let options = &shockwave.options;
 			let active_age = shockwave.age - options.delay;
@@ -2874,9 +2847,7 @@ impl ToonVfx {
 		ToonVfx::use_program(gl, plume_program, frame);
 		let view_direction = frame.view_direction;
 		set_uniform_vector4(gl, plume_program, "cameraPoint", [view_direction[0], view_direction[1], view_direction[2], 0.0]);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.lathe_mesh.vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.lathe_mesh.vertex_array));
 		for plume in self.plume_list.iter() {
 			if plume.age < 0.0 {
 				continue;
@@ -2905,9 +2876,7 @@ impl ToonVfx {
 		ToonVfx::use_program(gl, fireball_program, frame);
 		set_uniform_vector3(gl, fireball_program, "viewDirection", frame.view_direction);
 		set_uniform_vector3(gl, fireball_program, "rimColor", self.rim_color);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.sphere_mesh.vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.sphere_mesh.vertex_array));
 		for fireball in self.fireball_list.iter() {
 			if fireball.age < 0.0 {
 				continue;
@@ -2942,9 +2911,7 @@ impl ToonVfx {
 		let beam_program = &self.beam_program;
 		ToonVfx::use_program(gl, beam_program, frame);
 		set_uniform_vector4(gl, beam_program, "cameraPoint", frame.camera_point);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.lathe_mesh.vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.lathe_mesh.vertex_array));
 		for beam in self.queued_beam_list.iter() {
 			let start = beam.start;
 			let axis = [beam.end[0] - start[0], beam.end[1] - start[1], beam.end[2] - start[2]];
@@ -3008,11 +2975,8 @@ impl ToonVfx {
 		let ribbon_program = &self.ribbon_program;
 		ToonVfx::use_program(gl, ribbon_program, frame);
 		set_uniform_vector3(gl, ribbon_program, "rimColor", self.rim_color);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.ribbon_vertex_array));
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(self.ribbon_buffer));
-			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&ribbon_data), glow::DYNAMIC_DRAW);
-		}
+		gl.set_device_vertex_input(Some(self.ribbon_vertex_array));
+		gl.write_device_buffer(self.ribbon_buffer, 0, float_slice_to_bytes(&ribbon_data), true);
 		let mut first_vertex = 0;
 		for (ribbon, ribbon_length) in self.queued_ribbon_list.iter().zip(ribbon_length_list.iter()) {
 			let vertex_count = (ribbon.points.len() * 2) as i32;
@@ -3061,19 +3025,17 @@ impl ToonVfx {
 		unsafe {
 			gl.uniform_1_f32_slice(particle_program.get_uniform_location(gl, "lookGains").as_ref(), &self.look_gain_list);
 			if is_particle_live {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(self.particle_vertex_array));
+				gl.set_device_vertex_input(Some(self.particle_vertex_array));
 				let used_count = self.particle_used_count;
 				if self.is_particle_dirty {
-					crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(self.particle_buffer));
-					gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&self.particle_data[..used_count * PARTICLE_FLOAT_COUNT]), glow::DYNAMIC_DRAW);
+					gl.write_device_buffer(self.particle_buffer, 0, float_slice_to_bytes(&self.particle_data[..used_count * PARTICLE_FLOAT_COUNT]), true);
 					self.is_particle_dirty = false;
 				}
 				crate::core::glstatecache::draw_arrays_instanced(gl, glow::TRIANGLE_STRIP, 0, 4, used_count as i32);
 			}
 			if glint_count > 0 {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(self.glint_vertex_array));
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(self.glint_buffer));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&self.glint_data[..glint_count * PARTICLE_FLOAT_COUNT]), glow::DYNAMIC_DRAW);
+				gl.set_device_vertex_input(Some(self.glint_vertex_array));
+				gl.write_device_buffer(self.glint_buffer, 0, float_slice_to_bytes(&self.glint_data[..glint_count * PARTICLE_FLOAT_COUNT]), true);
 				crate::core::glstatecache::draw_arrays_instanced(gl, glow::TRIANGLE_STRIP, 0, 4, glint_count as i32);
 			}
 		}
@@ -3090,7 +3052,7 @@ impl ToonVfx {
 		flash_program.use_program(gl);
 		unsafe {
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.decal_vertex_array));
+			gl.set_device_vertex_input(Some(self.decal_vertex_array));
 		}
 		for flash in self.flash_list.iter() {
 			if flash.age < 0.0 {
@@ -3114,19 +3076,17 @@ impl ToonVfx {
 	/// - `gl`: 만들 때 쓴 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&mut self, gl: &GlContext) {
-		unsafe {
-			for buffer in self.buffer_list.drain(..) {
-				crate::core::glstatecache::delete_buffer(gl, buffer);
-			}
-			for vertex_array in [self.particle_vertex_array, self.glint_vertex_array, self.ribbon_vertex_array, self.decal_vertex_array, self.sphere_mesh.vertex_array, self.band_mesh.vertex_array, self.lathe_mesh.vertex_array] {
-				crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
-			}
-			for shader_program in [&self.particle_program, &self.fireball_program, &self.band_program, &self.decal_program, &self.beam_program, &self.plume_program, &self.ribbon_program, &self.flash_program] {
-				shader_program.destroy(gl);
-			}
-			if let Some(atlas_texture) = self.atlas_texture.take() {
-				gl.delete_device_texture(atlas_texture);
-			}
+		for buffer in self.buffer_list.drain(..) {
+			gl.delete_device_buffer(buffer);
+		}
+		for vertex_array in [self.particle_vertex_array, self.glint_vertex_array, self.ribbon_vertex_array, self.decal_vertex_array, self.sphere_mesh.vertex_array, self.band_mesh.vertex_array, self.lathe_mesh.vertex_array] {
+			gl.delete_device_vertex_input(vertex_array);
+		}
+		for shader_program in [&self.particle_program, &self.fireball_program, &self.band_program, &self.decal_program, &self.beam_program, &self.plume_program, &self.ribbon_program, &self.flash_program] {
+			shader_program.destroy(gl);
+		}
+		if let Some(atlas_texture) = self.atlas_texture.take() {
+			gl.delete_device_texture(atlas_texture);
 		}
 	}
 }

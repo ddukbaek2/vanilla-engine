@@ -60,7 +60,7 @@ use crate::core::asset::AssetLoadHandle;
 use crate::core::colorspace::ColorSpace;
 use crate::core::engine::Engine;
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
@@ -69,7 +69,7 @@ use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDesc
 use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 use crate::graphics3d::renderer3d::ToonMesh;
-use crate::graphics3d::skinnedmodelmesh::{attach_vertex_colors, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
+use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -828,14 +828,28 @@ pub struct SkinnedVertexLayout {
 }
 
 //==============================================================================
-/// 정점 버퍼 하나 짓고 올리기. (ARRAY_BUFFER 에 묶고 STATIC_DRAW 로 올린다)
+/// 정점 버퍼 하나 짓고 올리기. (한 번 올려 오래 그린다)
 //==============================================================================
 fn upload_vertex_buffer(gl: &crate::GlContext, byte_slice: &[u8]) -> Result<GlBuffer, String> {
-	unsafe {
-		let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, byte_slice, glow::STATIC_DRAW);
-		Ok(vertex_buffer)
+	gl.create_device_buffer(&BufferDescriptor::new_filled("SkinnedVertices", BufferKind::Vertex, BufferUpdate::Rarely, byte_slice))
+}
+
+//==============================================================================
+/// 번호 버퍼 하나 짓고 올리기. (한 번 올려 오래 그린다)
+//==============================================================================
+fn upload_index_buffer(gl: &crate::GlContext, indices: &IndexArray) -> Result<GlBuffer, String> {
+	gl.create_device_buffer(&BufferDescriptor::new_filled("SkinnedIndices", BufferKind::Index, BufferUpdate::Rarely, indices.as_bytes()))
+}
+
+//==============================================================================
+/// GL 의 번호 형식(UNSIGNED_SHORT, UNSIGNED_INT)에 맞는 번호 버퍼의 꼴.
+//==============================================================================
+pub(crate) fn read_index_format(component_type: u32) -> IndexFormat {
+	if component_type == glow::UNSIGNED_SHORT {
+		IndexFormat::Uint16
+	}
+	else {
+		IndexFormat::Uint32
 	}
 }
 
@@ -874,12 +888,12 @@ fn read_standard_attribute_location(attribute_name: &str) -> Option<u32> {
 }
 
 //==============================================================================
-/// 드로어블 꼭짓점 버퍼를 지금 묶인 버텍스 어레이의 어트리뷰트로 붙이기. (번호 버퍼도 붙인다, 원본 attachDrawableAttributes)
-/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 꼭짓점 색이 있으면 색이다. (upload_meshes_and_materials 가 지은 차례, 색은 공통 길만 읽어 attach_vertex_colors 가 붙인다)
+/// 드로어블 꼭짓점 버퍼를 지을 버텍스 어레이의 어트리뷰트로 더하기. (원본 attachDrawableAttributes)
+/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 꼭짓점 색이 있으면 색이다. (upload_meshes_and_materials 가 지은 차례, 색은 공통 길만 읽어 add_constant_attributes 가 붙인다)
 /// - UV 는 2 번 UV 가 있으면 (UV, 2 번 UV) 넷을 섞은 버퍼다. vertexUv 는 넷 모두, 옛 이름 vertexTextureCoordinate 는 앞의 둘을 읽는다.
 /// - 관절은 u16 버퍼다. 실수 어트리뷰트(vec4)면 정규화 없이 실수로, 정수 어트리뷰트(uvec4)면 정수로 읽는다.
 //==============================================================================
-fn attach_drawable_attributes(gl: &crate::GlContext, vertex_buffer_list: &[GlBuffer], mesh_description: &MeshDescription, index_buffer: Option<GlBuffer>, attribute_list: &[SkinnedVertexAttribute]) {
+fn add_drawable_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_list: &[GlBuffer], mesh_description: &MeshDescription, attribute_list: &[SkinnedVertexAttribute]) {
 	let uv_component_count = read_uv_component_count(mesh_description);
 	let buffer_offset = if uv_component_count > 0 {
 		1
@@ -887,60 +901,30 @@ fn attach_drawable_attributes(gl: &crate::GlContext, vertex_buffer_list: &[GlBuf
 	else {
 		0
 	};
-	let attach_float = |location: u32, vertex_buffer: Option<&GlBuffer>, component_count: i32, data_type: u32, stride: i32| {
-		let Some(vertex_buffer) = vertex_buffer else {
-			return;
-		};
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(*vertex_buffer));
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, component_count, data_type, false, stride, 0);
-		}
-	};
 	for attribute in attribute_list.iter() {
-		let location = attribute.location;
-		match attribute.name.as_str() {
+		// 버퍼의 차례, 어트리뷰트의 꼴, 걸음.
+		let (buffer_index, format, stride) = match attribute.name.as_str() {
 			"vertexPosition" => {
-				attach_float(location, vertex_buffer_list.first(), 3, glow::FLOAT, 0);
+				(0, VertexFormat::Float3, 12)
 			}
 			"vertexNormal" => {
-				attach_float(location, vertex_buffer_list.get(1), 3, glow::FLOAT, 0);
+				(1, VertexFormat::Float3, 12)
 			}
-			"vertexUv" | "vertexTextureCoordinate" => {
-				if uv_component_count > 0 {
-					let component_count = if attribute.name == "vertexUv" {
-						uv_component_count as i32
-					}
-					else {
-						2
-					};
-					attach_float(location, vertex_buffer_list.get(2), component_count, glow::FLOAT, uv_component_count as i32 * 4);
-				}
+			"vertexUv" | "vertexTextureCoordinate" if uv_component_count > 0 => {
+				(2, VertexFormat::new_float(if attribute.name == "vertexUv" { uv_component_count } else { 2 }), uv_component_count * 4)
 			}
 			"vertexJoints" => {
-				if attribute.is_integer {
-					if let Some(vertex_buffer) = vertex_buffer_list.get(2 + buffer_offset) {
-						unsafe {
-							crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(*vertex_buffer));
-							gl.enable_vertex_attrib_array(location);
-							gl.vertex_attrib_pointer_i32(location, 4, glow::UNSIGNED_SHORT, 0, 0);
-						}
-					}
-				}
-				else {
-					attach_float(location, vertex_buffer_list.get(2 + buffer_offset), 4, glow::UNSIGNED_SHORT, 0);
-				}
+				(2 + buffer_offset, if attribute.is_integer { VertexFormat::Uint16x4 } else { VertexFormat::Uscaled16x4 }, 8)
 			}
 			"vertexWeights" => {
-				attach_float(location, vertex_buffer_list.get(3 + buffer_offset), 4, glow::FLOAT, 0);
+				(3 + buffer_offset, VertexFormat::Float4, 16)
 			}
 			_ => {
+				continue;
 			}
-		}
-	}
-	if let Some(index_buffer) = index_buffer {
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
+		};
+		if let Some(vertex_buffer) = vertex_buffer_list.get(buffer_index) {
+			vertex_input.add_buffer(*vertex_buffer, stride, false, [(attribute.location, format, 0)]);
 		}
 	}
 }
@@ -2902,13 +2886,7 @@ impl SkinnedModel {
 					None
 				}
 			};
-			let vertex_array = unsafe {
-				crate::core::glstatecache::create_vertex_array(gl)?
-			};
 			let mut vertex_buffer_list = Vec::new();
-			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-			}
 			let float32_array_list = [Some(to_float32_list(&mesh_description.positions)), Some(to_float32_list(normals)), uv_data];
 			for float32_array in float32_array_list.iter().flatten() {
 				vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(float32_array))?);
@@ -2930,11 +2908,9 @@ impl SkinnedModel {
 				}
 			};
 			vertex_buffer_list.extend(color_buffer);
-			attach_drawable_attributes(gl, &vertex_buffer_list, &mesh_description, None, &read_standard_vertex_attribute_list());
-			attach_constant_attributes(gl, constant_attribute_buffer);
-			if let Some(color_buffer) = color_buffer {
-				attach_vertex_colors(gl, color_buffer);
-			}
+			let mut vertex_input = VertexInputBuilder::new();
+			add_drawable_attributes(&mut vertex_input, &vertex_buffer_list, &mesh_description, &read_standard_vertex_attribute_list());
+			add_constant_attributes(&mut vertex_input, constant_attribute_buffer, color_buffer);
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -2942,19 +2918,14 @@ impl SkinnedModel {
 			let mut index_buffer = None;
 			let is_indexed = mesh_description.indices.is_some();
 			if let Some(indices) = &mesh_description.indices {
-				unsafe {
-					let created_index_buffer = crate::core::glstatecache::create_buffer(gl)?;
-					crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(created_index_buffer));
-					gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, indices.as_bytes(), glow::STATIC_DRAW);
-					index_buffer = Some(created_index_buffer);
-				}
+				let created_index_buffer = upload_index_buffer(gl, indices)?;
+				index_buffer = Some(created_index_buffer);
 				index_count = indices.len();
 				index_component_type = indices.get_gl_component_type();
 				buffer_byte_count += indices.as_bytes().len();
+				vertex_input.set_index(created_index_buffer, read_index_format(index_component_type));
 			}
-			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, None);
-			}
+			let vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
 
 			let material = match mesh_description.material_index.and_then(|material_index| material_list.get(material_index)) {
 				Some(material) => {
@@ -3153,9 +3124,7 @@ impl SkinnedModel {
 	pub fn upload_wireframe_indices(&mut self, gl: &crate::GlContext, drawable_index: usize) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer.take() {
-			unsafe {
-				crate::core::glstatecache::delete_buffer(gl, wireframe_index_buffer);
-			}
+			gl.delete_device_buffer(wireframe_index_buffer);
 		}
 		let edge_list = SkinnedModel::build_wireframe_edge_list(drawable.mesh_description.indices.as_ref(), drawable.vertex_count);
 		let use_unsigned_int = drawable.vertex_count > 65535;
@@ -3165,14 +3134,7 @@ impl SkinnedModel {
 		else {
 			IndexArray::UnsignedShort(edge_list.iter().map(|index| *index as u16).collect())
 		};
-		unsafe {
-			let wireframe_index_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-			crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(wireframe_index_buffer));
-			gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, wireframe_indices.as_bytes(), glow::STATIC_DRAW);
-			crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, None);
-			drawable.wireframe_index_buffer = Some(wireframe_index_buffer);
-		}
+		drawable.wireframe_index_buffer = Some(upload_index_buffer(gl, &wireframe_indices)?);
 		drawable.wireframe_index_count = wireframe_indices.len();
 		drawable.wireframe_index_component_type = wireframe_indices.get_gl_component_type();
 		Ok(())
@@ -3635,16 +3597,11 @@ impl SkinnedModel {
 				return Ok(None);
 			}
 		};
-		unsafe {
-			let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-			// 셈은 f64 로 들고 GPU 에는 f32 로 올린다. (원본 Float32Array)
-			let float32_array: Vec<f32> = data_array.iter().map(|value| *value as f32).collect();
-			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_to_bytes(&float32_array), glow::STATIC_DRAW);
-			gl.enable_vertex_attrib_array(attribute_location);
-			gl.vertex_attrib_pointer_f32(attribute_location, component_count, glow::FLOAT, false, 0, 0);
-			Ok(Some(vertex_buffer))
-		}
+		// 셈은 f64 로 들고 GPU 에는 f32 로 올린다. (원본 Float32Array)
+		let float32_array: Vec<f32> = data_array.iter().map(|value| *value as f32).collect();
+		let vertex_buffer = upload_vertex_buffer(gl, slice_to_bytes(&float32_array))?;
+		gl.attach_bound_attribute(attribute_location, vertex_buffer, component_count, false);
+		Ok(Some(vertex_buffer))
 	}
 
 	//==============================================================================
@@ -3670,15 +3627,10 @@ impl SkinnedModel {
 				return Ok(None);
 			}
 		};
-		unsafe {
-			let vertex_buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(vertex_buffer));
-			// u16 그대로 올린다. (원본 Uint16Array, 포인터가 UNSIGNED_SHORT 라 f32 로 바꿔 올리면 조인트 번호가 깨져 jointMatrices 밖을 읽는다)
-			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_to_bytes(data_array), glow::STATIC_DRAW);
-			gl.enable_vertex_attrib_array(attribute_location);
-			gl.vertex_attrib_pointer_i32(attribute_location, component_count, glow::UNSIGNED_SHORT, 0, 0);
-			Ok(Some(vertex_buffer))
-		}
+		// u16 그대로 올린다. (원본 Uint16Array, 포인터가 UNSIGNED_SHORT 라 f32 로 바꿔 올리면 조인트 번호가 깨져 jointMatrices 밖을 읽는다)
+		let vertex_buffer = upload_vertex_buffer(gl, slice_to_bytes(data_array))?;
+		gl.attach_bound_attribute(attribute_location, vertex_buffer, component_count, true);
+		Ok(Some(vertex_buffer))
 	}
 
 	//==============================================================================
@@ -3797,16 +3749,12 @@ impl SkinnedModel {
 		if let Some(vertex_array) = skinned_model_asset.find_layout_vertex_array(drawable.vertex_array, &vertex_layout.key) {
 			return Ok(vertex_array);
 		}
-		let vertex_array = unsafe {
-			crate::core::glstatecache::create_vertex_array(gl)?
-		};
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+		let mut vertex_input = VertexInputBuilder::new();
+		add_drawable_attributes(&mut vertex_input, &drawable.vertex_buffer_list, &drawable.mesh_description, &vertex_layout.attribute_list);
+		if let Some(index_buffer) = drawable.index_buffer {
+			vertex_input.set_index(index_buffer, read_index_format(drawable.index_component_type));
 		}
-		attach_drawable_attributes(gl, &drawable.vertex_buffer_list, &drawable.mesh_description, drawable.index_buffer, &vertex_layout.attribute_list);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		let vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
 		skinned_model_asset.add_layout_vertex_array(drawable.vertex_array, vertex_layout.key.clone(), vertex_array);
 		Ok(vertex_array)
 	}
@@ -4285,14 +4233,12 @@ impl SkinnedModel {
 	pub fn destroy(&mut self, gl: &crate::GlContext) {
 		self.drawable_mesh_list.clear();
 		for drawable in self.drawable_list.drain(..) {
-			unsafe {
-				if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer {
-					crate::core::glstatecache::delete_buffer(gl, wireframe_index_buffer);
-				}
-				if !drawable.is_morph_texture_shared {
-					if let Some(morph_texture) = drawable.morph_texture {
-						gl.delete_device_texture(morph_texture);
-					}
+			if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer {
+				gl.delete_device_buffer(wireframe_index_buffer);
+			}
+			if !drawable.is_morph_texture_shared {
+				if let Some(morph_texture) = drawable.morph_texture {
+					gl.delete_device_texture(morph_texture);
 				}
 			}
 		}

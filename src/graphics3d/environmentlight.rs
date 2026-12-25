@@ -9,6 +9,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
 use crate::core::graphic::GlBuffer;
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
 use crate::core::shaderprogram::ENVIRONMENT_BLOCK_BINDING;
 use crate::graphics3d::lightenvironment::LightEnvironment;
 use crate::graphics3d::renderer3d::float_slice_to_bytes;
@@ -445,9 +446,7 @@ impl EnvironmentBlockBuffer {
 	//==============================================================================
 	pub(crate) fn destroy(&self, gl: &GlContext) {
 		for entry in self.entry_list.borrow_mut().drain(..) {
-			unsafe {
-				glstatecache::delete_buffer(gl, entry.buffer);
-			}
+			gl.delete_device_buffer(entry.buffer);
 		}
 		self.forget_binding();
 	}
@@ -472,20 +471,15 @@ impl EnvironmentBlockBuffer {
 				entry_index
 			}
 			None => {
-				unsafe {
-					if entry_list.len() >= BLOCK_BUFFER_MAXIMUM {
-						let oldest_entry = entry_list.remove(0);
-						glstatecache::delete_buffer(gl, oldest_entry.buffer);
-						self.bound_light_environment_id.set(0);
-					}
-					let Ok(buffer) = glstatecache::create_buffer(gl) else {
-						return;
-					};
-					glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-					gl.buffer_data_size(glow::UNIFORM_BUFFER, (ENVIRONMENT_BLOCK_FLOAT_COUNT * 4) as i32, glow::DYNAMIC_DRAW);
-					glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-					entry_list.push(EnvironmentBlockEntry { light_environment_id, buffer, environment_version: None, environment_map_id: 0, map_version: 0, light_version: 0, hemisphere_scale: 0.0 });
+				if entry_list.len() >= BLOCK_BUFFER_MAXIMUM {
+					let oldest_entry = entry_list.remove(0);
+					gl.delete_device_buffer(oldest_entry.buffer);
+					self.bound_light_environment_id.set(0);
 				}
+				let Ok(buffer) = gl.create_device_buffer(&BufferDescriptor::new_empty("EnvironmentBlock", BufferKind::Uniform, BufferUpdate::Sometimes, ENVIRONMENT_BLOCK_FLOAT_COUNT * 4)) else {
+					return;
+				};
+				entry_list.push(EnvironmentBlockEntry { light_environment_id, buffer, environment_version: None, environment_map_id: 0, map_version: 0, light_version: 0, hemisphere_scale: 0.0 });
 				entry_list.len() - 1
 			}
 		};
@@ -521,16 +515,10 @@ impl EnvironmentBlockBuffer {
 			values[37] = rotation.sin() as f32;
 			values[40] = (light_environment.get_reflection_intensity() * exposure) as f32;
 			values[42] = light_environment.get_reflection_intensity() as f32;
-			unsafe {
-				glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(entry.buffer));
-				gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, float_slice_to_bytes(&values));
-				glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-			}
+			gl.write_device_buffer(entry.buffer, 0, float_slice_to_bytes(&values), false);
 		}
 		if self.bound_light_environment_id.get() != light_environment_id {
-			unsafe {
-				gl.bind_buffer_base(glow::UNIFORM_BUFFER, ENVIRONMENT_BLOCK_BINDING, Some(entry.buffer));
-			}
+			gl.set_device_uniform_buffer(ENVIRONMENT_BLOCK_BINDING, entry.buffer, None);
 			self.bound_light_environment_id.set(light_environment_id);
 		}
 		let Some(environment_map) = light_environment.get_environment_map().filter(|_| is_reflection) else {

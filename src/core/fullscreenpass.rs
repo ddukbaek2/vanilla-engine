@@ -7,6 +7,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlUniformLocation, GlVertexArray};
+use crate::core::graphicsdevice::VertexInputDescriptor;
 use crate::core::shaderprogram::ShaderProgram;
 
 //==============================================================================
@@ -84,9 +85,7 @@ impl FullscreenPass {
 	//==============================================================================
 	pub fn new(gl: &GlContext, fragment_shader_source: &str) -> Result<FullscreenPass, String> {
 		let shader_program = ShaderProgram::new(gl, FULLSCREEN_VERTEXSHADER_SOURCE.trim(), fragment_shader_source.trim())?;
-		let vertex_array = unsafe {
-			crate::core::glstatecache::create_vertex_array(gl)?
-		};
+		let vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(FullscreenPass {
 			shader_program,
 			vertex_array,
@@ -101,9 +100,7 @@ impl FullscreenPass {
 	//==============================================================================
 	pub fn use_program(&self, gl: &GlContext) {
 		self.shader_program.use_program(gl);
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.vertex_array));
-		}
+		gl.set_device_vertex_input(Some(self.vertex_array));
 	}
 
 	//==============================================================================
@@ -160,8 +157,6 @@ impl FullscreenPass {
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
 		self.shader_program.destroy(gl);
-		unsafe {
-			crate::core::glstatecache::delete_vertex_array(gl, self.vertex_array);
-		}
+		gl.delete_device_vertex_input(self.vertex_array);
 	}
 }

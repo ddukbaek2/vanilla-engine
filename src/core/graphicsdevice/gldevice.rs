@@ -5,8 +5,10 @@
 //! - 상태 캐시 아래에 있어 상태 캐시를 모른다. 묻느라 묶은 것은 GL 에서 읽어 둔 앞의 것으로 되돌려, 상태 캐시의 기억이 어긋나지 않게 한다.
 //! - 텍스처를 짓고 쓰고 고치는 함수는 활성 유닛에 그 텍스처를 묶고 묶은 채 둔다. (앞의 것을 GL 에 물으면 GPU 를 기다릴 수 있다)
 //!   GlContext 의 앞단 함수(create_device_texture 같은 것)가 바뀐 묶음을 상태 캐시에 알리므로 엔진은 장치를 바로 부르지 않는다.
-//! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
-//! - 버퍼, 렌더 판, 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 버퍼를 짓고 쓰는 함수는 종류의 대상(ARRAY_BUFFER, UNIFORM_BUFFER)에 그 버퍼를 묶고 묶은 채 둔다. 색인 버퍼의 묶음은 버텍스 어레이에 드는 상태라, 색인 버퍼는 장치만 쓰는 버텍스 어레이에 묶고 쓴 뒤 버텍스 어레이를 푼다.
+//!   정점 묶음을 짓고 나면 버텍스 어레이를 푼다. 이미 지은 묶음을 고치는 함수는 그 묶음을 묶은 채 둔다.
+//! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처나 버텍스 어레이에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
+//! - 렌더 판, 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -17,6 +19,7 @@ use crate::core::graphicsdevice::GraphicsDevice;
 use glow::HasContext;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -271,6 +274,140 @@ struct GlTextureTable {
 }
 
 //==============================================================================
+/// 버퍼 하나의 기억. (쓰임 힌트와 처음 묶은 대상을 GL 에 되물으면 GPU 를 기다릴 수 있다)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct GlBufferRecord {
+	/// 묶는 대상. (ARRAY_BUFFER 같은 것, WebGL 의 버퍼는 색인과 그 밖의 대상 사이를 오가지 못한다)
+	target: u32,
+	/// 쓰임 힌트. (STATIC_DRAW 같은 것, 저장소를 새로 잡을 때마다 다시 준다)
+	usage: u32,
+}
+
+impl GlBufferRecord {
+	/// 장치가 모르는 버퍼. (게임이 GL 로 지은 것, 자주 고치는 정점 버퍼로 본다)
+	const UNKNOWN: GlBufferRecord = GlBufferRecord { target: glow::ARRAY_BUFFER, usage: glow::DYNAMIC_DRAW };
+
+	//==============================================================================
+	/// 지을 버퍼의 기억. (엔진은 프레임마다 고치는 버퍼도 STREAM_DRAW 가 아니라 DYNAMIC_DRAW 로 둔다)
+	//==============================================================================
+	fn new(kind: BufferKind, update: BufferUpdate) -> GlBufferRecord {
+		GlBufferRecord {
+			target: match kind {
+				BufferKind::Vertex => glow::ARRAY_BUFFER,
+				BufferKind::Index => glow::ELEMENT_ARRAY_BUFFER,
+				BufferKind::Uniform => glow::UNIFORM_BUFFER,
+			},
+			usage: match update {
+				BufferUpdate::Rarely | BufferUpdate::Cycled => glow::STATIC_DRAW,
+				BufferUpdate::Sometimes | BufferUpdate::EveryFrame => glow::DYNAMIC_DRAW,
+			},
+		}
+	}
+}
+
+//==============================================================================
+/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
+//==============================================================================
+#[derive(Clone, Copy, Default)]
+struct HandleHasher(u64);
+
+impl Hasher for HandleHasher {
+	fn finish(&self) -> u64 {
+		self.0
+	}
+
+	fn write(&mut self, bytes: &[u8]) {
+		for byte in bytes {
+			self.write_u64(*byte as u64);
+		}
+	}
+
+	#[inline]
+	fn write_u32(&mut self, value: u32) {
+		self.write_u64(value as u64);
+	}
+
+	#[inline]
+	fn write_u64(&mut self, value: u64) {
+		// 표가 위쪽 비트와 아래쪽 비트를 모두 쓰므로 곱한 뒤 위아래를 섞는다.
+		let product = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+		self.0 = product ^ (product >> 32);
+	}
+}
+
+//==============================================================================
+/// 살아 있는 버퍼의 기억.
+//==============================================================================
+struct GlBufferTable {
+	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 버퍼가 모두 사라져, 다음 버퍼를 지을 때 비운다)
+	loss_count: u32,
+	record_table: HashMap<BufferHandle, GlBufferRecord, BuildHasherDefault<HandleHasher>>,
+}
+
+//==============================================================================
+/// 정점 묶음의 꼴. (버퍼와 시작 자리를 뺀 것, 속성은 자리 차례)
+//==============================================================================
+#[derive(Clone, Default, PartialEq, Eq)]
+struct GlVertexLayout {
+	attribute_list: Vec<VertexAttribute>,
+	buffer_layout_list: Vec<VertexBufferLayout>,
+}
+
+//==============================================================================
+/// 살아 있는 정점 묶음의 기억.
+//==============================================================================
+struct GlVertexInputTable {
+	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 묶음이 모두 사라져 묶음마다의 기억을 비운다, 꼴의 번호는 그대로다)
+	loss_count: u32,
+	/// 묶음마다의 꼴 번호.
+	layout_number_table: HashMap<VertexInputHandle, u32>,
+	/// 지금까지 나온 꼴. (번호는 자리 + 1)
+	layout_list: Vec<GlVertexLayout>,
+	/// 색인 버퍼를 올리고 읽을 때 묶는 버텍스 어레이. (처음 쓸 때 짓는다)
+	index_work_vertex_array: Option<VertexInputHandle>,
+}
+
+impl GlVertexInputTable {
+	//==============================================================================
+	/// 묶음의 꼴 읽기. (모르는 묶음이면 빈 꼴)
+	//==============================================================================
+	fn read_layout(&self, vertex_input: VertexInputHandle) -> GlVertexLayout {
+		self.layout_number_table.get(&vertex_input).map_or_else(GlVertexLayout::default, |layout_number| self.layout_list[*layout_number as usize - 1].clone())
+	}
+
+	//==============================================================================
+	/// 묶음의 꼴 적기. (처음 보는 꼴이면 새 번호를 준다)
+	//==============================================================================
+	fn set_layout(&mut self, vertex_input: VertexInputHandle, mut layout: GlVertexLayout) {
+		layout.attribute_list.sort_unstable_by_key(|attribute| attribute.location);
+		let layout_index = self.layout_list.iter().position(|known_layout| *known_layout == layout).unwrap_or_else(|| {
+			self.layout_list.push(layout);
+			self.layout_list.len() - 1
+		});
+		self.layout_number_table.insert(vertex_input, layout_index as u32 + 1);
+	}
+}
+
+//==============================================================================
+/// 정점 묶음의 서술자가 앞뒤가 맞는지 살피기. (칸과 버퍼의 수, 속성의 칸, 겹친 속성 자리)
+//==============================================================================
+fn check_vertex_input_descriptor(descriptor: &VertexInputDescriptor) -> Result<(), String> {
+	if descriptor.layouts.len() != descriptor.buffers.len() {
+		return Err(format!("GraphicsDevice::create_vertex_input: 칸은 {} 개인데 버퍼는 {} 개입니다.", descriptor.layouts.len(), descriptor.buffers.len()));
+	}
+	for (attribute_index, attribute) in descriptor.attributes.iter().enumerate() {
+		if attribute.buffer_slot as usize >= descriptor.layouts.len() {
+			return Err(format!("GraphicsDevice::create_vertex_input: 속성 자리 {} 의 칸 {} 이 없습니다. (칸 {} 개)", attribute.location, attribute.buffer_slot, descriptor.layouts.len()));
+		}
+		if descriptor.attributes[..attribute_index].iter().any(|previous_attribute| previous_attribute.location == attribute.location) {
+			return Err(format!("GraphicsDevice::create_vertex_input: 속성 자리 {} 이 두 번 나옵니다.", attribute.location));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
 /// 기억한 형식의 답.
 //==============================================================================
 struct FormatSupportCache {
@@ -289,6 +426,8 @@ pub(crate) struct GlDevice {
 	constant_parameter_list: [OnceLock<i32>; CONSTANT_PARAMETER_LIST.len()], // CONSTANT_PARAMETER_LIST 와 같은 차례.
 	texture_table: Mutex<GlTextureTable>,
 	changed_unpack_alignment: AtomicI32, // 올리느라 바꾼 UNPACK_ALIGNMENT. (0 이면 바꾸지 않았다)
+	buffer_table: Mutex<GlBufferTable>,
+	vertex_input_table: Mutex<GlVertexInputTable>,
 }
 
 impl GlDevice {
@@ -303,6 +442,8 @@ impl GlDevice {
 			constant_parameter_list: std::array::from_fn(|_| OnceLock::new()),
 			texture_table: Mutex::new(GlTextureTable { loss_count: 0, record_table: HashMap::new() }),
 			changed_unpack_alignment: AtomicI32::new(0),
+			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
+			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), layout_list: Vec::new(), index_work_vertex_array: None }),
 		}
 	}
 
@@ -1004,6 +1145,172 @@ impl GlDevice {
 			context.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
 		}
 	}
+
+	//==============================================================================
+	/// 새 버퍼 기억하기. (앞서 컨텍스트를 잃었으면 사라진 버퍼의 기억을 비운다)
+	//==============================================================================
+	fn remember_buffer(&self, buffer: BufferHandle, record: GlBufferRecord) {
+		let mut buffer_table = self.buffer_table.lock().unwrap_or_else(PoisonError::into_inner);
+		let loss_count = read_context_loss().1;
+		if buffer_table.loss_count != loss_count {
+			buffer_table.loss_count = loss_count;
+			buffer_table.record_table.clear();
+		}
+		buffer_table.record_table.insert(buffer, record);
+	}
+
+	//==============================================================================
+	/// 정점 묶음의 기억 빌리기. (앞서 컨텍스트를 잃었으면 묶음마다의 기억을 비운다)
+	//==============================================================================
+	fn borrow_vertex_input_table(&self) -> MutexGuard<'_, GlVertexInputTable> {
+		let mut vertex_input_table = self.vertex_input_table.lock().unwrap_or_else(PoisonError::into_inner);
+		let loss_count = read_context_loss().1;
+		if vertex_input_table.loss_count != loss_count {
+			vertex_input_table.loss_count = loss_count;
+			vertex_input_table.layout_number_table.clear();
+			vertex_input_table.index_work_vertex_array = None;
+		}
+		vertex_input_table
+	}
+
+	//==============================================================================
+	/// 버퍼 하나의 기억 읽기. (장치가 모르는 버퍼면 자주 고치는 정점 버퍼, 쓸 때마다 부르므로 잃은 수는 보지 않는다. 사라진 버퍼의 기억은 다음에 지을 때 비운다)
+	//==============================================================================
+	#[inline]
+	fn read_buffer_record(&self, buffer: BufferHandle) -> GlBufferRecord {
+		self.buffer_table.lock().unwrap_or_else(PoisonError::into_inner).record_table.get(&buffer).copied().unwrap_or(GlBufferRecord::UNKNOWN)
+	}
+
+	//==============================================================================
+	/// 바이트를 올리거나 읽으려고 버퍼 묶기. (색인 버퍼는 묶여 있던 버텍스 어레이의 색인을 바꾸지 않게 장치만 쓰는 버텍스 어레이에 묶는다)
+	/// - 버텍스 어레이를 풀고 묶지 않는 까닭: GL 3.3 코어는 버텍스 어레이 없이 색인 버퍼를 묶는 것을 정하지 않았고, WebGL 은 게임이 기본 버텍스 어레이에 묶어 둔 색인을 바꾼다.
+	//==============================================================================
+	unsafe fn bind_buffer(&self, target: u32, buffer: BufferHandle) {
+		unsafe {
+			if target == glow::ELEMENT_ARRAY_BUFFER {
+				let mut vertex_input_table = self.borrow_vertex_input_table();
+				if vertex_input_table.index_work_vertex_array.is_none() {
+					vertex_input_table.index_work_vertex_array = self.context.create_vertex_array().ok();
+				}
+				self.context.bind_vertex_array(vertex_input_table.index_work_vertex_array);
+			}
+			self.context.bind_buffer(target, Some(buffer));
+		}
+	}
+
+	//==============================================================================
+	/// 색인 버퍼면 색인 묶음과 버텍스 어레이 풀기. (그 밖의 대상은 묶은 채 둔다, 색인을 묶은 채 두면 지운 버퍼의 메모리가 그 버텍스 어레이에 남는다)
+	//==============================================================================
+	unsafe fn release_index_buffer(&self, target: u32) {
+		if target == glow::ELEMENT_ARRAY_BUFFER {
+			unsafe {
+				self.context.bind_buffer(target, None);
+				self.context.bind_vertex_array(None);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 버퍼의 한 자리에 바이트 쓰기. (이미 묶여 있으면 다시 묶지 않는 꼴, 묶였는지는 부르는 쪽이 답한다)
+	///
+	/// # 인자
+	/// - `buffer`: 버퍼.
+	/// - `byte_offset`: 쓸 자리. (is_rest_discarded 면 0)
+	/// - `bytes`: 바이트.
+	/// - `is_rest_discarded`: 앞의 내용을 버리고 새 저장소를 잡는지.
+	/// - `is_bound`: 받은 GL 대상에 이 버퍼가 이미 묶여 있는지 답하는 것. (모르면 false)
+	///
+	/// # 돌려줌
+	/// 이 함수가 버퍼를 묶은 GL 대상. 이미 묶여 있어 묶지 않았으면 None.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn write_buffer_with(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool, is_bound: impl FnOnce(u32) -> bool) -> Option<u32> {
+		assert!(!is_rest_discarded || byte_offset == 0, "GraphicsDevice::write_buffer: 나머지를 버리는 쓰기는 버퍼의 처음부터 합니다. (받은 자리 {} 바이트)", byte_offset);
+		let record = self.read_buffer_record(buffer);
+		let is_binding_needed = record.target == glow::ELEMENT_ARRAY_BUFFER || !is_bound(record.target);
+		unsafe {
+			if is_binding_needed {
+				self.bind_buffer(record.target, buffer);
+			}
+			if is_rest_discarded {
+				self.context.buffer_data_u8_slice(record.target, bytes, record.usage);
+			}
+			else {
+				self.context.buffer_sub_data_u8_slice(record.target, byte_offset as i32, bytes);
+			}
+			self.release_index_buffer(record.target);
+		}
+		is_binding_needed.then_some(record.target)
+	}
+
+	//==============================================================================
+	/// 버퍼를 묶는 GL 대상. (앞단이 상태 캐시에 묶음을 알릴 때)
+	//==============================================================================
+	pub(crate) fn read_buffer_target(&self, buffer: BufferHandle) -> u32 {
+		self.read_buffer_record(buffer).target
+	}
+
+	//==============================================================================
+	/// 묶인 버텍스 어레이의 속성 하나를 묶인 정점 버퍼에서 읽게 걸기.
+	//==============================================================================
+	unsafe fn attach_attribute(&self, attribute: &VertexAttribute, stride: u32, buffer_offset: usize) {
+		let context = &self.context;
+		let location = attribute.location;
+		let stride = stride as i32;
+		let offset = (buffer_offset + attribute.offset as usize) as i32;
+		unsafe {
+			match attribute.format {
+				VertexFormat::Float1 => context.vertex_attrib_pointer_f32(location, 1, glow::FLOAT, false, stride, offset),
+				VertexFormat::Float2 => context.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, stride, offset),
+				VertexFormat::Float3 => context.vertex_attrib_pointer_f32(location, 3, glow::FLOAT, false, stride, offset),
+				VertexFormat::Float4 => context.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, offset),
+				VertexFormat::Uint16x4 => context.vertex_attrib_pointer_i32(location, 4, glow::UNSIGNED_SHORT, stride, offset),
+				VertexFormat::Uscaled16x4 => context.vertex_attrib_pointer_f32(location, 4, glow::UNSIGNED_SHORT, false, stride, offset),
+				VertexFormat::Unorm8x4 => context.vertex_attrib_pointer_f32(location, 4, glow::UNSIGNED_BYTE, true, stride, offset),
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶인 버텍스 어레이에 서술자의 정점 버퍼와 속성 붙이기. (is_divisor_reset 면 정점마다 읽는 속성의 나눗수도 0 으로 건다, 새로 지은 버텍스 어레이는 처음부터 0 이다)
+	//==============================================================================
+	unsafe fn attach_vertex_buffers(&self, descriptor: &VertexInputDescriptor, is_divisor_reset: bool) {
+		for (buffer_slot, (layout, (buffer, buffer_offset))) in descriptor.layouts.iter().zip(descriptor.buffers).enumerate() {
+			unsafe {
+				self.context.bind_buffer(glow::ARRAY_BUFFER, Some(*buffer));
+				for attribute in descriptor.attributes.iter().filter(|attribute| attribute.buffer_slot as usize == buffer_slot) {
+					self.context.enable_vertex_attrib_array(attribute.location);
+					self.attach_attribute(attribute, layout.stride, *buffer_offset);
+					if layout.is_per_instance || is_divisor_reset {
+						self.context.vertex_attrib_divisor(attribute.location, layout.is_per_instance as u32);
+					}
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지금 묶인 버텍스 어레이의 속성 하나를 버퍼에서 읽게 하기. (게임이 GL 로 짓고 묶은 버텍스 어레이, GL 에만 있는 길, 버퍼를 ARRAY_BUFFER 에 묶은 채 둔다)
+	///
+	/// # 인자
+	/// - `location`: 속성 자리.
+	/// - `buffer`: 빈틈없이 이어 담은 정점 버퍼.
+	/// - `component_count`: 정점마다의 성분 수. (1 ~ 4)
+	/// - `is_integer`: 실수(f32)가 아니라 셰이더가 정수로 읽는 u16 인지.
+	//==============================================================================
+	pub(crate) fn attach_bound_attribute(&self, location: u32, buffer: BufferHandle, component_count: i32, is_integer: bool) {
+		let context = &self.context;
+		unsafe {
+			context.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+			context.enable_vertex_attrib_array(location);
+			if is_integer {
+				context.vertex_attrib_pointer_i32(location, component_count, glow::UNSIGNED_SHORT, 0, 0);
+			}
+			else {
+				context.vertex_attrib_pointer_f32(location, component_count, glow::FLOAT, false, 0, 0);
+			}
+		}
+	}
 }
 
 //==============================================================================
@@ -1152,28 +1459,149 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
-	fn create_buffer(&self, _descriptor: &BufferDescriptor) -> Result<BufferHandle, String> {
-		Err(describe_missing_function("create_buffer"))
+	//==============================================================================
+	/// 버퍼 짓기. (종류의 대상에 묶은 채 둔다, 색인 버퍼면 버텍스 어레이를 푼 채 둔다)
+	//==============================================================================
+	fn create_buffer(&self, descriptor: &BufferDescriptor) -> Result<BufferHandle, String> {
+		if let Some(initial_bytes) = descriptor.initial_bytes {
+			if initial_bytes.len() != descriptor.byte_count {
+				return Err(format!("GraphicsDevice::create_buffer: '{}' 의 크기는 {} 바이트인데 처음 바이트는 {} 바이트입니다.", descriptor.label, descriptor.byte_count, initial_bytes.len()));
+			}
+		}
+		let record = GlBufferRecord::new(descriptor.kind, descriptor.update);
+		let buffer = unsafe { self.context.create_buffer() }?;
+		unsafe {
+			self.bind_buffer(record.target, buffer);
+			match descriptor.initial_bytes {
+				Some(initial_bytes) => {
+					self.context.buffer_data_u8_slice(record.target, initial_bytes, record.usage);
+				}
+				None if descriptor.byte_count > 0 => {
+					self.context.buffer_data_size(record.target, descriptor.byte_count as i32, record.usage);
+				}
+				None => {
+				}
+			}
+			self.release_index_buffer(record.target);
+		}
+		self.remember_buffer(buffer, record);
+		Ok(buffer)
 	}
 
-	fn write_buffer(&self, _buffer: BufferHandle, _byte_offset: usize, _bytes: &[u8], _is_rest_discarded: bool) {
-		panic!("{}", describe_missing_function("write_buffer"));
+	//==============================================================================
+	/// 버퍼의 한 자리에 바이트 쓰기. (종류의 대상에 묶은 채 둔다, 색인 버퍼면 버텍스 어레이를 푼 채 둔다)
+	//==============================================================================
+	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) {
+		self.write_buffer_with(buffer, byte_offset, bytes, is_rest_discarded, |_| false);
 	}
 
-	fn delete_buffer(&self, _buffer: BufferHandle) {
-		panic!("{}", describe_missing_function("delete_buffer"));
+	//==============================================================================
+	/// 버퍼의 모든 내용을 기다려 읽기. (종류의 대상에 묶은 채 둔다, 색인 버퍼면 버텍스 어레이를 푼 채 둔다)
+	//==============================================================================
+	fn read_buffer(&self, buffer: BufferHandle) -> Vec<u8> {
+		let target = self.read_buffer_target(buffer);
+		unsafe {
+			self.bind_buffer(target, buffer);
+			let mut bytes = vec![0u8; self.context.get_buffer_parameter_i32(target, glow::BUFFER_SIZE).max(0) as usize];
+			self.context.get_buffer_sub_data(target, 0, &mut bytes);
+			self.release_index_buffer(target);
+			bytes
+		}
 	}
 
-	fn create_vertex_input(&self, _descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
-		Err(describe_missing_function("create_vertex_input"))
+	//==============================================================================
+	/// 버퍼 지우기. (묶여 있던 대상에서는 GL 이 풀어 준다)
+	//==============================================================================
+	fn delete_buffer(&self, buffer: BufferHandle) {
+		self.buffer_table.lock().unwrap_or_else(PoisonError::into_inner).record_table.remove(&buffer);
+		unsafe {
+			self.context.delete_buffer(buffer);
+		}
 	}
 
-	fn read_vertex_layout(&self, _vertex_input: VertexInputHandle) -> u32 {
-		panic!("{}", describe_missing_function("read_vertex_layout"));
+	//==============================================================================
+	/// 정점 묶음 짓기. (버텍스 어레이를 푼 채 둔다, 정점 버퍼가 있으면 마지막 것이 ARRAY_BUFFER 에 묶여 있다)
+	//==============================================================================
+	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
+		check_vertex_input_descriptor(descriptor)?;
+		let vertex_input = unsafe { self.context.create_vertex_array() }?;
+		if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
+			unsafe {
+				self.context.bind_vertex_array(Some(vertex_input));
+				self.attach_vertex_buffers(descriptor, false);
+				if let Some((index_buffer, _)) = descriptor.index {
+					self.context.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
+				}
+				self.context.bind_vertex_array(None);
+			}
+		}
+		self.borrow_vertex_input_table().set_layout(vertex_input, GlVertexLayout { attribute_list: descriptor.attributes.to_vec(), buffer_layout_list: descriptor.layouts.to_vec() });
+		Ok(vertex_input)
 	}
 
-	fn delete_vertex_input(&self, _vertex_input: VertexInputHandle) {
-		panic!("{}", describe_missing_function("delete_vertex_input"));
+	//==============================================================================
+	/// 지은 묶음에 칸과 속성 더하기. (그 버텍스 어레이를 묶은 채 둔다)
+	//==============================================================================
+	fn add_vertex_attributes(&self, vertex_input: VertexInputHandle, descriptor: &VertexInputDescriptor) {
+		if let Err(error) = check_vertex_input_descriptor(descriptor) {
+			panic!("{}", error);
+		}
+		unsafe {
+			self.context.bind_vertex_array(Some(vertex_input));
+			self.attach_vertex_buffers(descriptor, true);
+		}
+		let mut vertex_input_table = self.borrow_vertex_input_table();
+		let mut layout = vertex_input_table.read_layout(vertex_input);
+		let buffer_slot_count = layout.buffer_layout_list.len() as u32;
+		layout.attribute_list.retain(|attribute| descriptor.attributes.iter().all(|added_attribute| added_attribute.location != attribute.location));
+		layout.attribute_list.extend(descriptor.attributes.iter().map(|attribute| VertexAttribute { buffer_slot: buffer_slot_count + attribute.buffer_slot, ..*attribute }));
+		layout.buffer_layout_list.extend_from_slice(descriptor.layouts);
+		vertex_input_table.set_layout(vertex_input, layout);
+	}
+
+	//==============================================================================
+	/// 묶음의 칸 하나가 읽을 버퍼와 시작 자리 바꾸기. (그 칸의 속성 자리를 다시 건다, 그 버텍스 어레이와 버퍼를 묶은 채 둔다)
+	//==============================================================================
+	fn set_vertex_buffer(&self, vertex_input: VertexInputHandle, buffer_slot: u32, buffer: BufferHandle, byte_offset: usize) {
+		let vertex_input_table = self.borrow_vertex_input_table();
+		let layout_number = vertex_input_table.layout_number_table.get(&vertex_input).copied().unwrap_or(0) as usize;
+		let Some(layout) = vertex_input_table.layout_list.get(layout_number.wrapping_sub(1)).filter(|layout| layout.buffer_layout_list.len() > buffer_slot as usize) else {
+			panic!("GraphicsDevice::set_vertex_buffer: {:?} 은 이 장치가 지은 묶음이 아니거나 칸 {} 이 없습니다.", vertex_input, buffer_slot);
+		};
+		unsafe {
+			self.context.bind_vertex_array(Some(vertex_input));
+			self.context.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+			for attribute in layout.attribute_list.iter().filter(|attribute| attribute.buffer_slot == buffer_slot) {
+				self.attach_attribute(attribute, layout.buffer_layout_list[buffer_slot as usize].stride, byte_offset);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶음의 색인 버퍼 바꾸기. (그 버텍스 어레이를 묶은 채 둔다, 색인의 꼴은 그리는 함수가 받는다)
+	//==============================================================================
+	fn set_index_buffer(&self, vertex_input: VertexInputHandle, index: Option<(BufferHandle, IndexFormat)>) {
+		unsafe {
+			self.context.bind_vertex_array(Some(vertex_input));
+			self.context.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, index.map(|(index_buffer, _)| index_buffer));
+		}
+	}
+
+	//==============================================================================
+	/// 정점 묶음의 꼴 번호. (GL 의 그리기는 쓰지 않는다)
+	//==============================================================================
+	fn read_vertex_layout(&self, vertex_input: VertexInputHandle) -> u32 {
+		self.borrow_vertex_input_table().layout_number_table.get(&vertex_input).copied().unwrap_or(0)
+	}
+
+	//==============================================================================
+	/// 정점 묶음 지우기. (묶여 있던 것이면 GL 이 풀어 준다, 붙은 버퍼는 그대로 둔다)
+	//==============================================================================
+	fn delete_vertex_input(&self, vertex_input: VertexInputHandle) {
+		self.borrow_vertex_input_table().layout_number_table.remove(&vertex_input);
+		unsafe {
+			self.context.delete_vertex_array(vertex_input);
+		}
 	}
 
 	fn create_render_target(&self, _descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String> {
@@ -1236,20 +1664,43 @@ impl GraphicsDevice for GlDevice {
 		Err(describe_missing_function("set_pipeline"))
 	}
 
-	fn set_vertex_input(&self, _vertex_input: VertexInputHandle) {
-		panic!("{}", describe_missing_function("set_vertex_input"));
+	//==============================================================================
+	/// 정점 묶음 고르기. (None 이면 푼다)
+	//==============================================================================
+	#[inline]
+	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>) {
+		unsafe {
+			self.context.bind_vertex_array(vertex_input);
+		}
 	}
 
-	fn set_constant_attribute(&self, _location: u32, _value: [f32; 4]) {
-		panic!("{}", describe_missing_function("set_constant_attribute"));
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값.
+	//==============================================================================
+	fn set_constant_attribute(&self, location: u32, value: [f32; 4]) {
+		unsafe {
+			self.context.vertex_attrib_4_f32(location, value[0], value[1], value[2], value[3]);
+		}
 	}
 
 	fn set_texture(&self, _texture_unit: u32, _texture: Option<TextureHandle>, _sampler: Option<SamplerHandle>) {
 		panic!("{}", describe_missing_function("set_texture"));
 	}
 
-	fn set_uniform_buffer(&self, _block_binding: u32, _buffer: BufferHandle, _byte_offset: usize, _byte_count: usize) {
-		panic!("{}", describe_missing_function("set_uniform_buffer"));
+	//==============================================================================
+	/// 유니폼 블록의 버퍼 고르기. (GL 은 UNIFORM_BUFFER 에도 그 버퍼를 묶는다)
+	//==============================================================================
+	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>) {
+		unsafe {
+			match byte_range {
+				Some((byte_offset, byte_count)) => {
+					self.context.bind_buffer_range(glow::UNIFORM_BUFFER, block_binding, Some(buffer), byte_offset as i32, byte_count as i32);
+				}
+				None => {
+					self.context.bind_buffer_base(glow::UNIFORM_BUFFER, block_binding, Some(buffer));
+				}
+			}
+		}
 	}
 
 	fn set_viewport(&self, _rect: [i32; 4]) {
@@ -1435,8 +1886,8 @@ mod tests {
 		let gl = fake_gl::create_context();
 		let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
 		assert_eq!(device.get_name(), "opengl");
-		let error = device.create_buffer(&BufferDescriptor { label: "시험", kind: BufferKind::Vertex, update: BufferUpdate::Never, byte_count: 4, initial_bytes: None }).expect_err("아직 없다");
-		assert_eq!(error, "GraphicsDevice::create_buffer 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
+		let error = device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &[], depth_stencil: None }).expect_err("아직 없다");
+		assert_eq!(error, "GraphicsDevice::create_render_target 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
 		let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.wait_idle())).expect_err("아직 없다");
 		assert_eq!(panic_payload.downcast_ref::<String>().map(String::as_str), Some("GraphicsDevice::wait_idle 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다."));
 	}

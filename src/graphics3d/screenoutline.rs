@@ -62,6 +62,7 @@ use crate::core::gluniform::GlUniformF64;
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexInputDescriptor};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
@@ -749,7 +750,7 @@ impl ScreenOutline {
 		let thin_composite_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, &add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, options.color_space))?;
 		let thin_coverage_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, &add_coverage_pass_define(&add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, options.color_space)))?;
 		let coverage_blit_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, COVERAGE_BLIT_FRAGMENT_SHADER)?;
-		let empty_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl)? };
+		let empty_vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(ScreenOutline {
 			line_program,
 			line_variants: std::array::from_fn(|_| None),
@@ -1410,7 +1411,7 @@ impl ScreenOutline {
 			instance_data.extend_from_slice(&[line_id.min(SCREEN_OUTLINE_MAXIMUM_LINE_ID) as f32, 0.0, 0.0, 1.0]);
 		}
 		while self.batch_slots.len() <= slot_index {
-			let Ok(buffer) = (unsafe { crate::core::glstatecache::create_buffer(gl) }) else {
+			let Ok(buffer) = gl.create_device_buffer(&BufferDescriptor::new_empty("ScreenOutlineInstances", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)) else {
 				self.instance_data = instance_data;
 				return;
 			};
@@ -1424,10 +1425,7 @@ impl ScreenOutline {
 			slot.count = count;
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(3);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(slot.buffer));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-			}
+			gl.write_device_buffer(slot.buffer, 0, float_slice_to_bytes(&instance_data), true);
 		}
 		let mesh_id = mesh.get_mesh_id();
 		let found = slot.vertex_arrays.iter().find(|entry| entry.0 == mesh_id).map(|entry| entry.1);
@@ -1438,9 +1436,7 @@ impl ScreenOutline {
 			None => {
 				if slot.vertex_arrays.len() >= LINE_BATCH_SLOT_MESH_LIMIT {
 					for (_, old_vertex_array) in slot.vertex_arrays.drain(..) {
-						unsafe {
-							crate::core::glstatecache::delete_vertex_array(gl, old_vertex_array);
-						}
+						gl.delete_device_vertex_input(old_vertex_array);
 					}
 				}
 				let Some(vertex_array) = create_mesh_instance_vertex_array(gl, mesh, slot.buffer) else {
@@ -1485,10 +1481,7 @@ impl ScreenOutline {
 		}
 		if instance_count > 0 {
 			debug_assert_eq!(instance_data.len(), instance_count * TOON_INSTANCE_FLOAT_COUNT);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.get_instance_buffer()));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-			}
+			gl.write_device_buffer(mesh.get_instance_buffer(), 0, float_slice_to_bytes(&instance_data), true);
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_instance_upload();
 			let (body_vertex_array, _) = mesh.get_body();
@@ -1706,7 +1699,7 @@ impl ScreenOutline {
 				CullMode::Front => crate::core::glstatecache::cull_face(gl, glow::FRONT),
 				CullMode::Back => {}
 			}
-			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+			gl.set_device_vertex_input(Some(vertex_array));
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(4);
 			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
@@ -2065,7 +2058,7 @@ impl ScreenOutline {
 			return;
 		}
 		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::viewport(gl, 0, 0, line_target.width, line_target.height);
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::depth_mask(gl, false);
@@ -2221,7 +2214,7 @@ impl ScreenOutline {
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 		}
 	}
 
@@ -2303,9 +2296,9 @@ impl ScreenOutline {
 			gl.uniform_1_f64(location("creaseOpacity").as_ref(), self.crease_opacity);
 			gl.uniform_4_f64(location("outlineColor").as_ref(), color[0], color[1], color[2], color[3]);
 			gl.uniform_1_f64(location("hdrOutput").as_ref(), if self.is_hdr_output { 1.0 } else { 0.0 });
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			for texture_unit in [LINE_TEXTURE_UNIT, COMPOSITE_LINE_TEXTURE_UNIT, COMPOSITE_DEPTH_TEXTURE_UNIT, LINE_COLOR_TEXTURE_UNIT] {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + texture_unit);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
@@ -2342,9 +2335,9 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(coverage_texture));
 			gl.uniform_1_i32(program.get_uniform_location(gl, "coverageTexture").as_ref(), LINE_TEXTURE_UNIT as i32);
 			gl.uniform_4_f64(program.get_uniform_location(gl, "viewportRect").as_ref(), viewport[0] as f64, viewport[1] as f64, viewport[2].max(1) as f64, viewport[3].max(1) as f64);
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
@@ -2759,7 +2752,7 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, saved_state.framebuffer);
 			crate::core::glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
 			crate::core::glstatecache::clear_color(gl, saved_state.clear_color[0], saved_state.clear_color[1], saved_state.clear_color[2], saved_state.clear_color[3]);
-			crate::core::glstatecache::bind_vertex_array(gl, saved_state.vertex_array);
+			gl.set_device_vertex_input(saved_state.vertex_array);
 			crate::core::glstatecache::use_program(gl, saved_state.program);
 			crate::core::glstatecache::depth_mask(gl, saved_state.depth_mask);
 			crate::core::glstatecache::depth_func(gl, saved_state.depth_function as u32);
@@ -2787,18 +2780,16 @@ impl ScreenOutline {
 		self.delete_line_target(gl);
 		self.joint_block_buffer.destroy(gl);
 		for slot in self.batch_slots.drain(..) {
-			unsafe {
-				for (_, vertex_array) in slot.vertex_arrays {
-					crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
-				}
-				crate::core::glstatecache::delete_buffer(gl, slot.buffer);
+			for (_, vertex_array) in slot.vertex_arrays {
+				gl.delete_device_vertex_input(vertex_array);
 			}
+			gl.delete_device_buffer(slot.buffer);
 		}
 		unsafe {
 			if let Some(line_color_texture) = self.line_color_texture.take() {
 				crate::core::glstatecache::delete_texture(gl, line_color_texture);
 			}
-			crate::core::glstatecache::delete_vertex_array(gl, self.empty_vertex_array);
+			gl.delete_device_vertex_input(self.empty_vertex_array);
 		}
 		self.line_program.destroy(gl);
 		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).flatten() {

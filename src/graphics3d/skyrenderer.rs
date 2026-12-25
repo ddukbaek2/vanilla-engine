@@ -96,7 +96,7 @@ impl SkyRenderer {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext, color_space: ColorSpace) -> Result<SkyRenderer, String> {
-		let vertex_array = unsafe { glstatecache::create_vertex_array(gl)? };
+		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
 		Ok(SkyRenderer { color_space, vertex_array, program_list: [const { None }; SKY_PATH_COUNT], is_failure_reported: false })
 	}
 
@@ -109,9 +109,7 @@ impl SkyRenderer {
 				program.destroy(gl);
 			}
 		}
-		unsafe {
-			glstatecache::delete_vertex_array(gl, self.vertex_array);
-		}
+		gl.delete_device_vertex_input(self.vertex_array);
 	}
 
 	//==============================================================================
@@ -202,7 +200,7 @@ impl SkyRenderer {
 				gl.uniform_1_i32(program.get_uniform_location(gl, "skyTexture").as_ref(), unit as i32);
 				glstatecache::active_texture(gl, active_texture);
 			}
-			glstatecache::bind_vertex_array(gl, Some(self.vertex_array));
+			gl.set_device_vertex_input(Some(self.vertex_array));
 			let is_cull_face_enabled = glstatecache::is_enabled(gl, glow::CULL_FACE);
 			glstatecache::disable(gl, glow::CULL_FACE);
 			glstatecache::depth_mask(gl, false);

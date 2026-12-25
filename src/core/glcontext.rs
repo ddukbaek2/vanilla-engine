@@ -5,6 +5,7 @@
 //! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임과 아직 옮기지 않은 렌더 판이 쓴다.
+//!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
@@ -18,7 +19,7 @@ use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{DeviceLimits, FormatSupport, GraphicsDevice, SamplerDescriptor, SamplerHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureShape};
+use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, SamplerDescriptor, SamplerHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -860,6 +861,40 @@ impl GlContext {
 	pub unsafe fn bind_buffer(&self, target: u32, buffer: Option<GlBuffer>) {
 		unsafe { glstatecache::bind_buffer(self, target, buffer) }
 	}
+	//==============================================================================
+	/// 버퍼를 번호 자리에 묶기. (원본 bindBufferBase, UNIFORM_BUFFER 면 전역 묶음도 바뀌어 상태 캐시가 그것을 잊는다)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `index`: glow 의 같은 인자.
+	/// - `buffer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn bind_buffer_base(&self, target: u32, index: u32, buffer: Option<glow::Buffer>) {
+		unsafe { self.read_opengl("bind_buffer_base").bind_buffer_base(target, index, buffer) }
+		if target == glow::UNIFORM_BUFFER {
+			glstatecache::forget(self, GlStatePart::UniformBufferBinding);
+		}
+	}
+
+	//==============================================================================
+	/// 버퍼의 한 구간을 번호 자리에 묶기. (원본 bindBufferRange, UNIFORM_BUFFER 면 전역 묶음도 바뀌어 상태 캐시가 그것을 잊는다)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `index`: glow 의 같은 인자.
+	/// - `buffer`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	/// - `size`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn bind_buffer_range(&self, target: u32, index: u32, buffer: Option<glow::Buffer>, offset: i32, size: i32) {
+		unsafe { self.read_opengl("bind_buffer_range").bind_buffer_range(target, index, buffer, offset, size) }
+		if target == glow::UNIFORM_BUFFER {
+			glstatecache::forget(self, GlStatePart::UniformBufferBinding);
+		}
+	}
+
 
 	//==============================================================================
 	/// 버퍼 지우기. (원본 deleteBuffer)
@@ -1433,6 +1468,229 @@ impl GlContext {
 		if let Some(alignment) = device.take_changed_unpack_alignment() {
 			glstatecache::note_pixel_store(self, glow::UNPACK_ALIGNMENT, alignment);
 		}
+	}
+}
+
+//==============================================================================
+// 버퍼와 정점 묶음의 앞단. (엔진이 부른다, 그래픽 장치로 하고 상태 캐시와 GPU 메모리 셈에 알린다)
+// - OpenGL 장치는 버퍼를 묶고 일한다. 그 묶음을 상태 캐시에 알리므로 기억이 어긋나지 않고, 이미 묶인 버퍼에 쓸 때는 다시 묶지 않는다.
+// - 색인 버퍼를 짓거나 쓰거나 정점 묶음을 짓고 고친 뒤에 고른 정점 묶음은 정해지지 않는다. 이어서 그릴 코드는 set_device_vertex_input 으로 스스로 고른다.
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 버퍼 짓기.
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 버퍼. (종류, 고치는 잦기, 크기, 처음 바이트)
+	///
+	/// # 돌려줌
+	/// 지은 버퍼. (다 쓰면 delete_device_buffer) 짓지 못하면 까닭.
+	//==============================================================================
+	#[track_caller]
+	pub(crate) fn create_device_buffer(&self, descriptor: &BufferDescriptor) -> Result<GlBuffer, String> {
+		let buffer = match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let buffer = device.create_buffer(descriptor)?;
+				let target = device.read_buffer_target(buffer);
+				glstatecache::note_buffer_created(self, buffer, Some(target));
+				glstatecache::note_device_buffer_bound(self, target, buffer);
+				buffer
+			}
+		};
+		if gpumemorytracker::is_enabled() {
+			gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, descriptor.byte_count as u64);
+		}
+		Ok(buffer)
+	}
+
+	//==============================================================================
+	/// 버퍼의 한 자리에 바이트 쓰기.
+	///
+	/// # 인자
+	/// - `buffer`: 버퍼.
+	/// - `byte_offset`: 쓸 자리. (바이트, is_rest_discarded 면 0)
+	/// - `bytes`: 바이트.
+	/// - `is_rest_discarded`: 앞의 내용을 버리고 버퍼가 이 바이트만 담는지. (크기가 달라도 된다, GPU 가 읽는 중이면 새 저장소를 잡는다)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn write_device_buffer(&self, buffer: GlBuffer, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				if let Some(bound_target) = device.write_buffer_with(buffer, byte_offset, bytes, is_rest_discarded, |target| glstatecache::is_buffer_bound(self, target, Some(buffer))) {
+					glstatecache::note_device_buffer_bound(self, bound_target, buffer);
+				}
+			}
+		}
+		if is_rest_discarded && gpumemorytracker::is_enabled() {
+			gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, bytes.len() as u64);
+		}
+	}
+
+	//==============================================================================
+	/// 버퍼의 모든 내용을 기다려 읽기. (GPU 를 기다린다)
+	///
+	/// # 인자
+	/// - `buffer`: 버퍼.
+	///
+	/// # 돌려줌
+	/// 버퍼의 바이트.
+	//==============================================================================
+	pub(crate) fn read_device_buffer(&self, buffer: GlBuffer) -> Vec<u8> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let bytes = GraphicsDevice::read_buffer(device, buffer);
+				glstatecache::note_device_buffer_bound(self, device.read_buffer_target(buffer), buffer);
+				bytes
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 버퍼 지우기. (묶여 있던 자리는 빈다)
+	///
+	/// # 인자
+	/// - `buffer`: 버퍼.
+	//==============================================================================
+	pub(crate) fn delete_device_buffer(&self, buffer: GlBuffer) {
+		gpumemorytracker::unregister(GpuMemoryKey::Buffer(buffer));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_buffer(buffer);
+			}
+		}
+		glstatecache::note_buffer_deleted(self, buffer);
+	}
+
+	//==============================================================================
+	/// 정점 묶음 짓기.
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 묶음. (속성, 칸마다의 걸음과 버퍼, 색인 버퍼. VertexInputBuilder 가 모아 준다)
+	///
+	/// # 돌려줌
+	/// 지은 묶음. (다 쓰면 delete_device_vertex_input, 버퍼는 따로 지운다) 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn create_device_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<GlVertexArray, String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let vertex_input = device.create_vertex_input(descriptor)?;
+				glstatecache::note_vertex_array_created(self, vertex_input);
+				if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
+					glstatecache::note_vertex_array_edited(self, None);
+				}
+				Ok(vertex_input)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지은 정점 묶음에 칸과 속성 더하기.
+	///
+	/// # 인자
+	/// - `vertex_input`: 정점 묶음.
+	/// - `descriptor`: 더할 칸과 속성. (칸 번호는 이 안에서 0 부터 센다, 색인 버퍼는 보지 않는다)
+	//==============================================================================
+	pub(crate) fn add_device_vertex_attributes(&self, vertex_input: GlVertexArray, descriptor: &VertexInputDescriptor) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.add_vertex_attributes(vertex_input, descriptor);
+				glstatecache::note_vertex_array_edited(self, Some(vertex_input));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 정점 묶음의 색인 버퍼 바꾸기.
+	///
+	/// # 인자
+	/// - `vertex_input`: 정점 묶음.
+	/// - `index`: 색인 버퍼와 꼴. (None 이면 뺀다)
+	//==============================================================================
+	pub(crate) fn set_device_index_buffer(&self, vertex_input: GlVertexArray, index: Option<(GlBuffer, IndexFormat)>) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_index_buffer(vertex_input, index);
+				glstatecache::note_vertex_array_bound(self, Some(vertex_input));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 정점 묶음 지우기. (고른 것이면 풀린다)
+	///
+	/// # 인자
+	/// - `vertex_input`: 정점 묶음.
+	//==============================================================================
+	pub(crate) fn delete_device_vertex_input(&self, vertex_input: GlVertexArray) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_vertex_input(vertex_input);
+			}
+		}
+		glstatecache::note_vertex_array_deleted(self, vertex_input);
+	}
+
+	//==============================================================================
+	/// 그릴 정점 묶음 고르기. (이미 고른 것이어도 다시 고른다, 건너뛸 코드는 glstatecache::is_vertex_array_bound 로 묻는다)
+	///
+	/// # 인자
+	/// - `vertex_input`: 정점 묶음. (None 이면 푼다)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn set_device_vertex_input(&self, vertex_input: Option<GlVertexArray>) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_vertex_input(vertex_input);
+			}
+		}
+		glstatecache::note_vertex_array_bound(self, vertex_input);
+	}
+
+	//==============================================================================
+	/// 버퍼에서 읽지 않는 정점 속성의 고정 값.
+	///
+	/// # 인자
+	/// - `location`: 속성 자리.
+	/// - `value`: 모든 정점이 읽을 값.
+	//==============================================================================
+	pub(crate) fn set_device_constant_attribute(&self, location: u32, value: [f32; 4]) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_constant_attribute(location, value);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 유니폼 블록의 버퍼 고르기.
+	///
+	/// # 인자
+	/// - `block_binding`: 블록 번호.
+	/// - `buffer`: 유니폼 버퍼.
+	/// - `byte_range`: 시작 자리와 바이트 수. (None 이면 버퍼 전체, 시작 자리는 한도의 uniform_offset_alignment 의 배수)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn set_device_uniform_buffer(&self, block_binding: u32, buffer: GlBuffer, byte_range: Option<(usize, usize)>) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_uniform_buffer(block_binding, buffer, byte_range);
+				glstatecache::note_device_buffer_bound(self, glow::UNIFORM_BUFFER, buffer);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지금 묶인 버텍스 어레이의 속성 하나를 버퍼에서 읽게 하기. (게임이 GL 로 짓고 묶은 버텍스 어레이, GL 에만 있는 길)
+	///
+	/// # 인자
+	/// - `location`: 속성 자리.
+	/// - `buffer`: 빈틈없이 이어 담은 정점 버퍼.
+	/// - `component_count`: 정점마다의 성분 수. (1 ~ 4)
+	/// - `is_integer`: 실수(f32)가 아니라 셰이더가 정수로 읽는 u16 인지.
+	//==============================================================================
+	pub(crate) fn attach_bound_attribute(&self, location: u32, buffer: GlBuffer, component_count: i32, is_integer: bool) {
+		self.read_opengl_device("vertex_attrib_pointer_f32").attach_bound_attribute(location, buffer, component_count, is_integer);
+		glstatecache::note_device_buffer_bound(self, glow::ARRAY_BUFFER, buffer);
 	}
 }
 
