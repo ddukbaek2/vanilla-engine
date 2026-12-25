@@ -29,7 +29,7 @@ src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFin
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
                      GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
-src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
+src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, LegacyLitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
                      LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
                      ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료)
@@ -185,21 +185,24 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 - 기본 프레임버퍼에 그릴 때는 알파를 쓰지 않는다(`apply_color_mask`, 원본에 없음). 원본과 웹은 캔버스가 `alpha: false` 라 화면 알파가 늘 1 이고, 데스크탑 기본 프레임버퍼도 프레임 첫머리에 알파를 1 로 비운 뒤 그대로 두어 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 같게 나온다. 렌더 타겟에는 알파도 쓰고, GL 을 밖에 내줄 때는 모두 쓰는 마스크로 되돌린다.
 - 묶어 그리기와 거르기는 `set_batching_enabled`, `set_culling_enabled` 로 끈다.
 - 3D 렌더 타겟은 멀티샘플(RenderTargetOptions.sample_count, 기기가 받는 수로 줄임)과 깊이 비트(16, 24)를 받는다. get_color_image 가 색 텍스처를 가리키는 살아 있는 Image 를 주어 2D 의 그림이 되고, read_image 와 bake_image 가 보통 Image 로 굽는다. 툰 3D 의 HDR 마무리(ToonPostProcess)는 멀티샘플, 실수 판(못 쓰는 기기는 RGBA8 LDR 길), 다단 블룸(MultiLevelBloomEffect), 색 보정을 건다.
-- 스킨 모형(SkinnedModel)을 그리는 길은 둘이다. (원본과 같음) 새 게임은 공통 길로 그린다.
+- 스킨 모형(SkinnedModel)을 그리는 길은 셋이다. (원본과 같음) 새 게임은 새 겉모습의 공통 길로 그린다.
 
-| | 공통 길 | 전용 길 |
-|---|---|---|
-| 읽기 | `SkinnedModel::load_from_bytes_without_renderer(gl, bytes)` 처럼 렌더러 없이 (`load_from_fbx_bytes_without_renderer`, `load_from_url_async_without_renderer`, `load_from_fbx_url_async_without_renderer`, 받기 손잡이의 `create_model_without_renderer`, 원본은 렌더러 인자를 비운다) | 렌더러를 주어도 되고(`load_from_bytes`) 없어도 된다. 주면 그 셰이더 프로그램이 머티리얼의 참조 셰이더가 된다 |
-| 부르는 것 | `DrawQueue3D::add_skinned_model`(줄에 담기), `ToonRenderer::draw_skinned_model`(바로 그리기) | `SkinnedModelRenderer::draw`, `draw_depth`, `HumanSkinRenderer` |
-| 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), SkinMaterial, UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
-| 빛과 화면 | 장면의 다른 모형과 같은 LightEnvironment, 그림자, 선의 판, 모서리 어둠, 후처리, 색 공간, 스텐실, 카메라 상대 | 렌더러가 따로 쥔 장면 빛, 그림자, 안개. 선형 값을 그대로 낸다 |
-| 모형 파일의 면과 알파(doubleSided, alphaMode, alphaCutoff), 꼭짓점 색 COLOR_0 | glTF 2.0 의 뜻대로 따른다. FBX 는 불투명도만 읽고 양면 | 읽지 않는다(양면, 불투명) |
-| 컬링 | 지금 자세의 경계 구로 드로어블마다 | 부르는 쪽 |
-| 쓰는 때 | 보통의 캐릭터와 움직이는 물체 모두 | 조도와 바탕색과 반사를 판 넷에 나눠 받아 스스로 합치는 사람 피부(HumanSkinRenderer)와 이미 그 화면에 맞춘 게임 |
+| | 공통 길, 새 겉모습 | 공통 길, 옛 겉모습 | 전용 셰이더 |
+|---|---|---|---|
+| 읽기 | `SkinnedModel::load_from_bytes_without_renderer(gl, bytes)` 처럼 렌더러 없이 (`load_from_fbx_bytes_without_renderer`, `load_from_url_async_without_renderer`, `load_from_fbx_url_async_without_renderer`, 받기 손잡이의 `create_model_without_renderer`, 원본은 렌더러 인자를 비운다) | 렌더러를 주어도 되고(`load_from_bytes`) 없어도 된다. 주면 그 셰이더 프로그램이 머티리얼의 참조 셰이더가 된다 (게임이 참조 프로그램을 직접 쓰면 그 렌더러는 꼴 없는 그리기를 그 프로그램으로 한다) | 렌더러를 주어도 되고 없어도 된다 |
+| 부르는 것 | `DrawQueue3D::add_skinned_model`(줄에 담기), `ToonRenderer::draw_skinned_model`(바로 그리기) | 셰이더를 주지 않고 지은 `SkinnedModelRenderer` 의 `draw`, `draw_depth`, `draw_with_options`, `draw_depth_with_options`(부르는 쪽의 GL 상태로 바로), `add_to_draw_queue`(줄에 담기) | `HumanSkinRenderer`, 대체 소스나 셰이더를 준 `SkinnedModelRenderer` |
+| 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), SkinMaterial, UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 을 따라가는 옛 겉모습 재질 (`LegacyLitMaterial::from`) | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
+| 빛과 화면 | 장면의 다른 모형과 같은 LightEnvironment, 그림자, 선의 판, 모서리 어둠, 후처리, 색 공간, 스텐실, 카메라 상대 | 렌더러가 쥔 LightEnvironment 와 그림자, 안개, 모서리 어둠을 품은 공통 렌더러(`get_renderer_3d`)에 맞춰 그린다. 색 공간을 바꾸지 않는다. 꼴을 주면 디졸브, LOD 교차 페이드, 틴트가, 줄에 담으면 선의 판과 후처리까지 걸린다 | 렌더러가 따로 쥔 장면 빛, 그림자, 안개. 선형 값을 그대로 낸다 |
+| 모형 파일의 면과 알파(doubleSided, alphaMode, alphaCutoff), 꼭짓점 색 COLOR_0 | glTF 2.0 의 뜻대로 따른다. FBX 는 불투명도만 읽고 양면 | 읽지 않는다(양면, 불투명, 오파시티 맵만 버린다) | 읽지 않는다(양면, 불투명) |
+| 컬링 | 지금 자세의 경계 구로 드로어블마다 | 바로 그리면 부르는 쪽, 줄에 담으면 드로어블마다 | 부르는 쪽 |
+| 쓰는 때 | 보통의 캐릭터와 움직이는 물체 모두 | 이미 그 화면에 맞춘 게임 | 조도와 바탕색과 반사를 판 넷에 나눠 받아 스스로 합치는 사람 피부(HumanSkinRenderer)와 게임이 지은 스키닝 셰이더 |
 
   - 공통 길의 그리기 꼴은 모형 전체에 하나(`ToonDrawOptions`)이고, 드로어블마다의 꼴은 `DrawableOptions3D { drawable, options }` 목록으로 바꾼다. 원본은 준 칸만 덮고 러스트는 그 꼴로 통째 바꾸므로 `..options` 로 모형 전체의 꼴을 잇는다. 뼈 행렬과 모프 가중치는 모형의 지금 자세에서 읽는다. 뼈 행렬은 모형마다의 유니폼 버퍼에 자세가 바뀐 프레임마다 한 번 올린다. (JointBlockBufferPool)
   - 드로어블의 버텍스 어레이는 두 길이 같이 쓴다. 스킨 꼭짓점에 없는 어트리뷰트(꼭짓점 색, 무늬, 인스턴스 행렬)는 자산마다 하나인 116 바이트 버퍼가 값 하나로 채운다.
-  - 두 길의 화면은 같지 않다. 전용 길은 바탕색 그림을 sRGB 값 그대로 읽어 선형 값을 내고, 안개가 늘 걸리며, 그늘 속 바탕빛을 0.6 배로 줄인다. 옮길 때는 빛 값을 다시 맞춘다.
+  - 새 겉모습과 옛 겉모습의 화면은 같지 않다. 옛 겉모습("vanilla/legacyLit", legacylitshader.rs)은 바탕색 그림을 받은 값 그대로 읽어 색 공간을 바꾸지 않고 내고, 안개가 늘 걸리며, 그늘 속 바탕빛을 0.6 배로 줄이고, 해 그림자의 치우침이 상수다. 새 겉모습으로 옮길 때는 빛 값을 다시 맞춘다.
+  - 옛 겉모습은 전용 셰이더 "vanilla/lit"(litshader.rs)과 화면이 바이트까지 같다. 꼴과 모서리 어둠이 없는 그리기는 장면 키워드 plainDraw 의 갈래로 그리고, 이 갈래는 셈의 차례와 넘기는 값까지 전용 셰이더와 같다. 갈래나 넘기는 값을 더하면 GPU 컴파일러가 셈을 달리 묶어 윤곽의 화소 몇이 갈리니, 새 기능은 plainDraw 가 아닌 갈래에 넣는다.
+  - `SkinnedModelRenderer::draw` 는 부르는 쪽이 건 프레임버퍼, 뷰포트, 깊이, 섞기, 면 버리기 상태로 그린다. (Renderer3D::begin_direct_pass) 줄과 begin_frame 은 상태를 스스로 걸고 되돌린다.
+  - 원본은 공통 렌더러가 이 렌더러의 장면 빛 객체를 같이 쥐고, 러스트는 그리기와 `get_renderer_3d` 앞에 바뀐 값을 베낀다. 빌린 렌더러에서 바꾼 빛은 다음 그리기에 남지 않으니 빛은 `get_light_environment_mut` 로 바꾼다.
 - 툰 셰이딩은 그늘 램프다. (원본과 같은 셰이더) 빛을 받는 몫 x(반 램버트 기본, shade_offset 을 더하고 해는 그림자를 곱함)를 칸마다 자리, 색, 부드러움(fwidth 로 막음)인 램프나 램프 텍스처에 대어, 해는 램프 색을 통째로, 채움 빛과 점광과 스포트라이트는 램프의 밝기 단계를 받는다. 하이라이트와 림은 0.5 를 가른 단단한 꼴에서 부드러운 꼴까지, 림은 더한다. 색 = 바탕색 x irradiance + specular x specularMask + rim x rimMask + 빛남, 그 뒤 매트캡. 노멀은 역행렬의 전치로 옮긴다. 점광과 스포트라이트 그림자는 ShadowAtlas(점광은 큐브 여섯 칸, 스포트라이트는 원근 한 칸)를 set_local_shadows 로 받아 그 빛의 x 에 곱한다. 색마다 빛 색 쓰기, 빛 세기 막기, 그늘 쪽 림, 천사 고리(보기 노멀 x 와 2 번 UV 의 y, 카메라 기울임을 되돌림)는 유니티 툰 셰이더 소스의 식이다. 아틀라스 칸은 URP 기본처럼 1024 에서 다 들어갈 때까지 반씩 줄인다.
 - 툰 바깥선은 두 가지이고 함께 써도 된다. (원본과 같은 셰이더)
   - 껍데기(inverted hull): MeshBuilder 가 같은 자리의 노멀을 모아 평균한 쪽으로 민 굵기를 짓고, ToonRenderer 가 바탕 자리에서 그리기마다의 굵기 배와 거리 배(set_outline_distance_scale)만큼 밀어 뒷면만 그린다. 색은 그리기마다(outline_color).

@@ -6,7 +6,7 @@
 //! - ShaderPass: 셰이더가 내는 패스. (유니티 LightMode 태그, forward, outline, shadow_caster, depth_normals, subsurface, meta)
 //!   meta 는 라이트맵 굽기 패스 자리다. 이 판에서는 어느 셰이더도 내지 않는다.
 //! - IndirectMode: 간접광 길. (장면 키워드 자리, 이 판은 반구(Hemisphere)만 있다, 셰이더가 갖추지 않은 길은 Hemisphere 로 내린다)
-//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit"(스킨 모형의 PBR), "vanilla/skin"(사람 피부의 스킨 모형 꼴), "vanilla/litMesh"(LitMaterial 의 메시 꼴), "vanilla/skinMesh"(SkinMaterial 의 메시 꼴), "vanilla/unlit"(UnlitMaterial)을 처음 찾을 때 넣는다)
+//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit"(스킨 모형의 PBR), "vanilla/skin"(사람 피부의 스킨 모형 꼴), "vanilla/litMesh"(LitMaterial 의 메시 꼴), "vanilla/skinMesh"(SkinMaterial 의 메시 꼴), "vanilla/unlit"(UnlitMaterial), "vanilla/legacyLit"(LegacyLitMaterial)을 처음 찾을 때 넣는다)
 //!   원본은 모듈을 읽을 때 넣고, 러스트는 처음 쓸 때 넣는다. GL 객체가 아니라 스레드마다 하나다(GL 컨텍스트가 도는 스레드).
 //! - 프로그램 짓기와 캐시는 ShaderProgramCache 가 한다. 셰이더는 소스만 짓는다(GL 없이 부를 수 있다).
 //!
@@ -172,7 +172,7 @@ const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
 pub struct ShaderSampler<'a> {
 	/// 셰이더의 샘플러 이름.
 	pub name: &'a str,
-	/// 켜면 이 샘플러를 쓰는 키워드.
+	/// 켜면 이 샘플러를 쓰는 키워드. (빈 글이면 늘 쓴다, 원본의 null)
 	pub keyword: &'a str,
 	/// 함께 켜져야 쓰는 키워드. (없으면 None)
 	pub requires: Option<&'a str>,
@@ -293,6 +293,8 @@ static NEXT_SHADER_ID: AtomicU32 = AtomicU32::new(1);
 #[derive(Clone, Debug)]
 struct SamplerBits {
 	name: String,
+	/// 키워드와 상관없이 늘 쓰는지. (설명의 keyword 가 빈 글)
+	is_always_enabled: bool,
 	material_bit: u32,
 	scene_bit: u32,
 	required_material_bit: u32,
@@ -385,6 +387,7 @@ impl Shader {
 		}
 		shader.sampler_list = description.sampler_list.iter().map(|sampler| SamplerBits {
 			name: String::from(sampler.name),
+			is_always_enabled: sampler.keyword.is_empty(),
 			material_bit: shader.read_material_keyword_bit(sampler.keyword),
 			scene_bit: shader.read_scene_keyword_bit(sampler.keyword),
 			required_material_bit: sampler.requires.map(|requires| shader.read_material_keyword_bit(requires)).unwrap_or(0),
@@ -634,7 +637,7 @@ impl Shader {
 	/// 내장 샘플러가 두 마스크에서 쓰이는지.
 	//==============================================================================
 	fn is_sampler_used(sampler: &SamplerBits, material_keyword_mask: u32, scene_keyword_mask: u32) -> bool {
-		(material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
+		(sampler.is_always_enabled || material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
 	}
 
 	//==============================================================================
@@ -741,7 +744,7 @@ pub(crate) fn read_material_chunk(chunk: Option<&str>, fallback: &str) -> String
 }
 
 //==============================================================================
-/// 이름으로 셰이더 찾기. (원본 ShaderLibrary, 엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit" 은 처음 쓸 때 넣는다)
+/// 이름으로 셰이더 찾기. (원본 ShaderLibrary, 엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit", "vanilla/legacyLit" 은 처음 쓸 때 넣는다)
 /// - 같은 이름을 다시 넣으면 새 것으로 바뀐다. (이미 짓은 렌더러는 그대로 자기 셰이더를 쓴다)
 ///
 /// # 예제
@@ -750,7 +753,7 @@ pub(crate) fn read_material_chunk(chunk: Option<&str>, fallback: &str) -> String
 /// use vanilla::ShaderLibrary;
 ///
 /// let name_list = ShaderLibrary::read_name_list();
-/// for name in ["vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit"] {
+/// for name in ["vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit", "vanilla/legacyLit"] {
 /// 	assert!(name_list.iter().any(|registered| registered == name));
 /// }
 /// assert!(ShaderLibrary::find("vanilla/unknown").is_none());
@@ -766,7 +769,7 @@ impl ShaderLibrary {
 		if IS_BUILTIN_REGISTERED.with(|flag| flag.replace(true)) {
 			return;
 		}
-		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::skinshader::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_skin_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader()] {
+		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::skinshader::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_skin_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader(), crate::graphics3d::meshshaders::read_legacy_lit_shader()] {
 			ShaderLibrary::insert(shader);
 		}
 	}

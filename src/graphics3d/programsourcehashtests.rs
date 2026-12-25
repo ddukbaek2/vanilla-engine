@@ -145,6 +145,13 @@ fn run_step(table: &mut BTreeMap<String, (String, String)>, step_name: &str, cal
 }
 
 //==============================================================================
+/// 셰이더를 준 스킨 모형 렌더러. (그 셰이더에 유니폼을 걸어 그린다, 주지 않은 것은 옛 겉모습의 메시 꼴로 그린다)
+//==============================================================================
+fn create_lit_skinned_renderer(gl: &GlContext) -> SkinnedModelRenderer {
+	SkinnedModelRenderer::new_with_shader(gl, ShaderLibrary::find("vanilla/lit").expect("vanilla/lit")).expect("스킨 모형 렌더러")
+}
+
+//==============================================================================
 /// 후처리를 낼 판 짓기. (RGBA8 색 하나, 창 없는 컨텍스트에는 기본 프레임버퍼가 없다)
 //==============================================================================
 fn create_output_framebuffer(gl: &GlContext) -> GlFramebuffer {
@@ -418,6 +425,37 @@ fn program_source_hash_matches_table() {
 		..LitMaterialOptions::default()
 	});
 	add_mesh_source("litmesh/material", &lit_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
+	// 옛 겉모습 Lit. (plain 은 SkinnedModelRenderer 가 꼴 없이 그릴 때의 갈래, 나머지는 그리기 줄과 꼴을 준 그리기의 갈래)
+	let legacy_lit_shader = ShaderLibrary::find("vanilla/legacyLit").expect("vanilla/legacyLit");
+	let compare_shadow = ["shadow", "softShadow", "shadowCompare"];
+	add_mesh_source("legacylit/none", &legacy_lit_shader, empty, empty, ShaderProgramRequest::default());
+	add_mesh_source("legacylit/all", &legacy_lit_shader, None, None, ShaderProgramRequest::default());
+	for (variant_name, plain_list) in [("scene", &[][..]), ("plain", &["plainDraw"][..])] {
+		let request = ShaderProgramRequest { is_morphed: !plain_list.is_empty(), ..ShaderProgramRequest::default() };
+		let mut add_variant = |name: &str, scene_list: &[&[&str]], request: ShaderProgramRequest| {
+			let scene_name_list: Vec<&str> = scene_list.iter().copied().flatten().copied().chain(plain_list.iter().copied()).collect();
+			add_mesh_source(&format!("legacylit/{}/{}", variant_name, name), &legacy_lit_shader, empty, Some(&scene_name_list), request);
+		};
+		add_variant("shadow", &[&compare_shadow, &["fog"]], request);
+		add_variant("hard", &[&["shadow", "shadowCompare", "fog"]], request);
+		add_variant("pcss", &[&["shadow", "softShadow", "fog"]], request);
+		add_variant("lights", &[&compare_shadow, &["pointLights", "localShadow", "fillLight", "fog"]], request);
+		add_variant("shadowregion", &[&compare_shadow, &["characterShadow", "fog"]], request);
+		add_variant("shadowextinction", &[&compare_shadow, &["characterShadow", "shadowExtinction", "fog"]], request);
+		add_variant("environment", &[&compare_shadow, &["environmentReflection", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::SphericalHarmonics, ..request });
+		add_variant("probe", &[&compare_shadow, &["reflectionProbe", "reflectionProbeBlending", "reflectionProbeBoxProjection", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::LightProbe, ..request });
+		add_variant("lightmap", &[&compare_shadow, &["lightmap", "lightmapDirection", "lightmapBicubic", "fog"]], ShaderProgramRequest { indirect_mode: IndirectMode::DirectionalLightmap, ..request });
+		add_variant("linear", &[&compare_shadow, &["fog"]], ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..request });
+		add_variant("depth", &[], ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), ..request });
+	}
+	add_mesh_source("legacylit/dissolve", &legacy_lit_shader, Some(&["dissolve"]), Some(&["shadow", "softShadow", "shadowCompare", "characterShadow", "fog"]), ShaderProgramRequest { is_lod_faded: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/ambientocclusion", &legacy_lit_shader, empty, Some(&["fog"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/ambientocclusioncolor", &legacy_lit_shader, empty, Some(&["ambientOcclusionColor", "fog"]), ShaderProgramRequest { is_ambient_occlusion: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/reflectionshare", &legacy_lit_shader, empty, Some(&["fog", "reflectionShare"]), ShaderProgramRequest::default());
+	add_mesh_source("legacylit/morph", &legacy_lit_shader, empty, empty, ShaderProgramRequest { is_morphed: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/instance", &legacy_lit_shader, empty, empty, ShaderProgramRequest { instance_layout: Some(&instance_layout), ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/depthalphatest", &legacy_lit_shader, Some(&["dissolve"]), empty, ShaderProgramRequest { pass: Some(ShaderPass::ShadowCaster), is_alpha_tested: true, ..ShaderProgramRequest::default() });
+	add_mesh_source("legacylit/material", &legacy_lit_shader, empty, empty, ShaderProgramRequest { material: Some(lit_material.get_material_base()), ..ShaderProgramRequest::default() });
 	add_mesh_source("unlit/none", &unlit_shader, empty, empty, ShaderProgramRequest::default());
 	add_mesh_source("unlit/all", &unlit_shader, None, None, ShaderProgramRequest::default());
 	add_mesh_source("unlit/linear", &unlit_shader, Some(&["baseTexture"]), empty, ShaderProgramRequest { color_space: Some(ColorSpace::Linear), ..ShaderProgramRequest::default() });
@@ -481,11 +519,17 @@ fn program_source_hash_matches_table() {
 	let framebuffer = create_output_framebuffer(gl);
 	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
 	run_step(table, "skinnedmodelrenderer", || {
+		create_lit_skinned_renderer(gl);
+	});
+	let reference_pair_list: Vec<(String, String)> = table.iter().filter(|(name, _)| name.starts_with("skinnedmodelrenderer/")).map(|(_, pair)| pair.clone()).collect();
+	// 셰이더를 주지 않은 스킨 모형 렌더러의 공통 길. (원본은 참조 프로그램을 쓸 때 짓고 러스트는 생성 때 지어, 위 단계에 이미 든 짝은 뺀다)
+	run_step(table, "skinnedmodelrenderer/common", || {
 		SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().retain(|pair| !reference_pair_list.contains(pair)));
 	});
 	// 장면 빛에 채움 빛과 점광을 둔 스킨 모형 꼴의 변형. (그림자 거르기 셋, 점광 그림자는 아틀라스를 받을 때)
 	run_step(table, "skinnedmodelrenderer/lights", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_fill_light([0.4, -0.2, 0.7], [0.1, 0.12, 0.18]);
 		renderer.get_light_environment_mut().set_point_lights(&[ToonPointLight { position: [0.0, 1.0, 0.0], range: 4.0, casts_shadow: true, ..ToonPointLight::default() }]);
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -506,7 +550,7 @@ fn program_source_hash_matches_table() {
 		}
 	});
 	run_step(table, "skinnedmodelrenderer/environment", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
 		renderer.prewarm(&[]).wait(gl, &mut renderer);
@@ -523,7 +567,7 @@ fn program_source_hash_matches_table() {
 		reflection_probe_group.set_probe_faces(gl, &probe, &vec![vec![0.0; 4]; 6], 1).expect("프로브 채우기");
 	});
 	run_step(table, "skinnedmodelrenderer/probe", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		renderer.get_light_environment_mut().set_environment_map(Some(&environment_map_list[0]));
 		renderer.get_light_environment_mut().set_reflection_probes(Some(&reflection_probe_group));
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -538,7 +582,7 @@ fn program_source_hash_matches_table() {
 	});
 	// 라이트맵을 받는 스킨 모형 꼴의 변형. (색만, 방향과 쌍삼차까지)
 	run_step(table, "skinnedmodelrenderer/lightmap", || {
-		let mut renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
+		let mut renderer = create_lit_skinned_renderer(gl);
 		let lightmap_list = [Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], None).expect("라이트맵"), Lightmap::create_from_pixels(gl, 1, 1, &[0.0; 4], Some(&[128, 128, 128, 255])).expect("방향 라이트맵")];
 		renderer.get_light_environment_mut().set_lightmaps(&lightmap_list);
 		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
@@ -564,7 +608,7 @@ fn program_source_hash_matches_table() {
 		}
 	};
 	run_step(table, "skinnedmodelrenderer/shadowregion", || {
-		build_region_variants(&mut SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러"));
+		build_region_variants(&mut create_lit_skinned_renderer(gl));
 	});
 	run_step(table, "humanskinrenderer/shadowregion", || {
 		build_region_variants(&mut HumanSkinRenderer::new(gl).expect("사람 피부 렌더러"));

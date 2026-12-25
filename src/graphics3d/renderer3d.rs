@@ -458,6 +458,25 @@ pub fn read_camera_roll(view_rotation: &[f32; 9], is_mirrored: bool) -> f64 {
 }
 
 //==============================================================================
+/// 부르는 쪽의 상태로 그리는 패스의 값. (원본 beginDirectPass 의 directPass, SkinnedModelRenderer 가 제 그리기마다 연다)
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectPass3D {
+	/// 눈의 자리. (렌더 원점을 뺀 것)
+	pub(crate) camera_position: [f64; 3],
+	/// 렌더 원점. (카메라 상대가 아니면 None)
+	pub(crate) render_origin: Option<[f64; 3]>,
+	/// 그림자 깊이만 그리는지.
+	pub(crate) is_depth_only: bool,
+	/// 그림자 깊이에서 알파 시험을 하지 않을지. (버리는 재질도 버리지 않고 드리운다)
+	pub(crate) is_depth_solid: bool,
+	/// 꼴 없이 스킨 모형을 그리는지. (장면 키워드 plainDraw 의 갈래)
+	pub(crate) is_plain: bool,
+	/// 프로브를 고를 월드 구. ([x, y, z, 반지름], None 이면 그리기의 경계 구)
+	pub(crate) probe_sphere: Option<[f64; 4]>,
+}
+
+//==============================================================================
 /// 3D 렌더러 바탕. (머리말)
 ///
 /// # 예제
@@ -538,6 +557,10 @@ pub struct Renderer3D {
 	draw_render_state: DrawRenderState,
 	/// 물체별 빛 목록에 쓸 점광 자리. (원본 #cullLightEnvironment, #cullLightVersion, #cullLightOrigin, #cullLightBits, #cullLightValues)
 	pub(crate) point_light_cull: PointLightCullCache,
+	/// 부르는 쪽이 건 GL 상태 그대로 그리는 패스인지. (원본 #isDirectPass, begin_direct_pass)
+	is_direct_pass: bool,
+	/// 부르는 쪽의 상태로 그리는 패스에서 마지막으로 올리고 묶은 뼈 행렬 배열의 주소. (원본 #directJointMatrices, 같은 뼈대의 드로어블이 이어지면 다시 견주지 않는다)
+	direct_joint_matrices: Cell<usize>,
 }
 
 impl Default for Renderer3D {
@@ -587,7 +610,16 @@ impl Renderer3D {
 			is_depth_prepass: false,
 			draw_render_state: DrawRenderState::new("Renderer3D"),
 			point_light_cull: PointLightCullCache::new(),
+			is_direct_pass: false,
+			direct_joint_matrices: Cell::new(0),
 		}
+	}
+
+	//==============================================================================
+	/// 알림 글의 앞에 붙일 렌더러 이름 정하기. (원본 생성 옵션 ownerName, 안쪽에 렌더러를 품은 렌더러가 제 이름으로 알린다)
+	//==============================================================================
+	pub(crate) fn set_owner_name(&mut self, owner_name: &'static str) {
+		self.draw_render_state = DrawRenderState::new(owner_name);
 	}
 
 	//==============================================================================
@@ -643,7 +675,7 @@ impl Renderer3D {
 	//==============================================================================
 	/// 유닛 0 에 묶인 텍스처 읽기. (지금 고른 유닛은 그대로 둔다, 이미 유닛 0 이면 고르지 않는다)
 	//==============================================================================
-	fn read_first_unit_texture(gl: &crate::GlContext) -> Option<GlTexture> {
+	pub(crate) fn read_first_unit_texture(gl: &crate::GlContext) -> Option<GlTexture> {
 		unsafe {
 			let active_texture = crate::core::glstatecache::get_parameter_i32(gl, glow::ACTIVE_TEXTURE);
 			if active_texture == glow::TEXTURE0 as i32 {
@@ -791,6 +823,53 @@ impl Renderer3D {
 			self.texture_streaming.set_frame_view(&self.view_projection_matrix.elements, viewport_height as f64);
 		}
 		self.apply_frame_state(gl);
+	}
+
+	//==============================================================================
+	/// 부르는 쪽의 상태로 그리는 패스 시작. (원본 beginDirectPass, SkinnedModelRenderer 가 제 그리기마다 연다, 끝은 end_direct_pass)
+	/// - 프레임버퍼, 뷰포트, 섞기, 깊이, 면 버리기와 감기는 부르는 쪽이 건 대로 두고 적어 두지도 되돌리지도 않는다. 그리기마다의 스텐실과 깊이 비교와 깊이 쓰기는 걸고 앞의 것으로 돌린다.
+	/// - 보기와 투영과 눈의 자리는 받은 값 그대로다. (행렬에서 눈을 되풀지 않는다, 늘 원근으로 본다) 앞의 패스와 값이 같으면 프레임 블록도 그대로 쓴다.
+	///
+	/// # 인자
+	/// - `view_projection_elements`: 보기와 투영 행렬의 수 16. (그림자 깊이면 빛의 보기와 투영, 렌더 원점을 주면 그것을 뺀 점을 받는 것)
+	/// - `direct_pass`: 패스의 값.
+	//==============================================================================
+	pub(crate) fn begin_direct_pass(&mut self, view_projection_elements: &[f32; 16], direct_pass: &DirectPass3D) {
+		let camera_position = [direct_pass.camera_position[0], direct_pass.camera_position[1], direct_pass.camera_position[2], 1.0];
+		let is_same = self.is_relative_pass == direct_pass.render_origin.is_some() && self.render_origin == direct_pass.render_origin.unwrap_or([0.0; 3]) && self.camera_position == camera_position && self.view_projection_matrix.elements == *view_projection_elements;
+		if !is_same {
+			let view_projection_matrix = Matrix4 { elements: *view_projection_elements };
+			let frame_camera = read_frame_camera(&view_projection_matrix);
+			self.view_projection_matrix = view_projection_matrix;
+			self.frustum_planes = extract_frustum_planes(&view_projection_matrix);
+			self.camera_position = camera_position;
+			self.camera_forward = frame_camera.forward;
+			self.is_frame_mirrored = frame_camera.is_mirrored;
+			self.view_rotation = read_view_rotation(&view_projection_matrix, frame_camera.forward).map(|value| value as f32);
+			self.camera_roll = read_camera_roll(&self.view_rotation, frame_camera.is_mirrored);
+			self.apply_render_origin(direct_pass.render_origin);
+			self.frame_serial += 1;
+			self.frame_number += 1;
+		}
+		self.is_shadow_pass = direct_pass.is_depth_only; // 프레임 블록의 값은 깊이만 그리는지와 상관없다.
+		self.is_direct_pass = true;
+		self.direct_joint_matrices.set(0);
+	}
+
+	//==============================================================================
+	/// 부르는 쪽의 상태로 그리는 패스 끝. (원본 endDirectPass, 버텍스 어레이를 풀고 텍스처 유닛 0 을 고른다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	//==============================================================================
+	pub(crate) fn end_direct_pass(&mut self, gl: &crate::GlContext) {
+		self.is_direct_pass = false;
+		self.direct_joint_matrices.set(0);
+		self.is_shadow_pass = false;
+		unsafe {
+			crate::core::glstatecache::bind_vertex_array(gl, None);
+		}
+		Renderer3D::apply_active_texture(gl, glow::TEXTURE0);
 	}
 
 	//==============================================================================
@@ -1740,6 +1819,12 @@ impl Renderer3D {
 	/// - `joint_matrices`: SkinnedModel 이 쥔 뼈 행렬 배열.
 	//==============================================================================
 	pub(crate) fn upload_drawable_joint_matrices(&self, gl: &crate::GlContext, joint_matrices: &[f32]) {
+		if self.is_direct_pass {
+			let joint_matrices_key = joint_matrices.as_ptr() as usize;
+			if self.direct_joint_matrices.replace(joint_matrices_key) == joint_matrices_key {
+				return;
+			}
+		}
 		if !self.joint_block_buffer_pool.upload(gl, joint_matrices, self.frame_number) {
 			self.upload_joint_matrices(gl, joint_matrices);
 		}

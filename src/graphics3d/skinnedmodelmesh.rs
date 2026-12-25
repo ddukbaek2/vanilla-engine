@@ -367,18 +367,26 @@ pub(crate) fn read_model_bounds(mesh_list: &[ToonMesh]) -> ([f64; 3], f64) {
 pub(crate) fn read_skinned_draw_options<'a>(skinned_model: &'a SkinnedModel, drawable_index: usize, options: &ToonDrawOptions<'a>, drawable_options_list: &[DrawableOptions3D<'a>]) -> Option<ToonDrawOptions<'a>> {
 	let drawable = skinned_model.get_drawable_list().get(drawable_index)?;
 	let skin = skinned_model.get_skin_list().get(drawable.skin_index)?;
-	let node_name = drawable.node_index.and_then(|node_index| skinned_model.get_node_list().get(node_index)).map(|node| node.name.as_str());
-	let is_matched = |key: &DrawableKey3D| match key {
-		DrawableKey3D::Index(index) => *index == drawable_index,
-		DrawableKey3D::Name(name) => !name.is_empty() && (*name == drawable.material_name || Some(*name) == node_name),
-	};
-	let mut draw_options = drawable_options_list.iter().rev().find(|entry| is_matched(&entry.drawable)).map(|entry| entry.options).unwrap_or(*options);
+	let mut draw_options = find_drawable_options(skinned_model, drawable_index, drawable_options_list).unwrap_or(*options);
 	if draw_options.mesh_material.is_none() && draw_options.material.is_none() {
 		draw_options.mesh_material = Some(&*drawable.material);
 	}
 	draw_options.joint_matrices = Some(&skin.joint_matrix_array);
 	draw_options.morph_weights = if drawable.morph_weights.is_empty() { None } else { Some(&drawable.morph_weights) };
 	Some(draw_options)
+}
+
+//==============================================================================
+/// 드로어블마다의 꼴 목록에서 그 드로어블의 것 찾기. (원본 findDrawableOptions, 번호나 재질 이름이나 메시 노드의 이름, 여럿이 맞으면 뒤 것, 없으면 None)
+//==============================================================================
+pub(crate) fn find_drawable_options<'a>(skinned_model: &SkinnedModel, drawable_index: usize, drawable_options_list: &[DrawableOptions3D<'a>]) -> Option<ToonDrawOptions<'a>> {
+	let drawable = skinned_model.get_drawable_list().get(drawable_index)?;
+	let node_name = drawable.node_index.and_then(|node_index| skinned_model.get_node_list().get(node_index)).map(|node| node.name.as_str());
+	let is_matched = |key: &DrawableKey3D| match key {
+		DrawableKey3D::Index(index) => *index == drawable_index,
+		DrawableKey3D::Name(name) => !name.is_empty() && (*name == drawable.material_name || Some(*name) == node_name),
+	};
+	drawable_options_list.iter().rev().find(|entry| is_matched(&entry.drawable)).map(|entry| entry.options)
 }
 
 #[cfg(test)]
