@@ -21,7 +21,7 @@
 //!   알파를 낮추는 모드 뒤에 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 달랐다. 렌더 타겟에는 알파도 쓴다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::base::color::Color;
 use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
@@ -676,12 +676,6 @@ const MULTIPLY_SHADER_BLEND_MODE_INDEX: i32 = 14;
 /// 셰이더 섞기로 파티클을 그릴 때 한 번에 그리는 쿼드 수 상한. (서로 겹치지 않는 쿼드끼리 한 번 떠 와 함께 그린다, 겹침을 따질 때 견주는 수)
 const SHADER_BLEND_PARTICLE_GROUP_CAPACITY: usize = 32;
 
-/// 기본 프레임버퍼의 색 버퍼 이름. (붙인 색 텍스처의 형식을 물을 때. 데스크탑 GL 3.3 은 BACK_LEFT, WebGL2 는 BACK 을 받는다)
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_FRAMEBUFFER_COLOR_BUFFER: u32 = glow::BACK_LEFT;
-#[cfg(target_arch = "wasm32")]
-const DEFAULT_FRAMEBUFFER_COLOR_BUFFER: u32 = glow::BACK;
-
 /// 버텍스 1개당 float 수. (x, y, u, v)
 pub const FLOATS_PER_VERTEX: usize = 4;
 /// 파티클 버텍스 1개당 float 수. (x, y, u, v, r, g, b, a)
@@ -1071,21 +1065,21 @@ enum OffscreenFormat {
 
 impl OffscreenFormat {
 	//==============================================================================
-	/// GL 텍스처 형식. (내부 형식, 픽셀 형식, 픽셀 자료형)
+	/// 텍스처 형식.
 	//==============================================================================
-	fn get_texture_format(&self) -> (u32, u32, u32) {
+	fn get_texture_format(&self) -> TextureFormat {
 		match self {
 			OffscreenFormat::Rgb8 => {
-				(glow::RGB8, glow::RGB, glow::UNSIGNED_BYTE)
+				TextureFormat::Rgb8Unorm
 			}
 			OffscreenFormat::Rgba8 => {
-				(glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE)
+				TextureFormat::Rgba8Unorm
 			}
 			OffscreenFormat::Rgba16Float => {
-				(glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)
+				TextureFormat::Rgba16Float
 			}
 			OffscreenFormat::Rgba32Float => {
-				(glow::RGBA32F, glow::RGBA, glow::FLOAT)
+				TextureFormat::Rgba32Float
 			}
 		}
 	}
@@ -1108,7 +1102,7 @@ struct OffscreenTarget {
 struct OpacityLayerTarget {
 	texture: GlTexture,
 	framebuffer: GlFramebuffer,
-	stencil_renderbuffer: glow::Renderbuffer,
+	stencil_renderbuffer: SurfaceHandle,
 	width: i32,
 	height: i32,
 }
@@ -3772,33 +3766,20 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 프레임버퍼의 색 텍스처 형식 읽기. (웹 기본 프레임버퍼는 alpha: false 라 RGB8, 데스크탑 기본 프레임버퍼와 렌더 타겟은 RGBA8 이나 실수 RGBA16F / RGBA32F)
+	/// 묶인 프레임버퍼의 색 텍스처 형식 읽기. (웹 기본 프레임버퍼는 alpha: false 라 RGB8, 데스크탑 기본 프레임버퍼와 렌더 타겟은 RGBA8 이나 실수 RGBA16F / RGBA32F)
 	//==============================================================================
 	fn read_framebuffer_format(&self, framebuffer: Option<GlFramebuffer>) -> OffscreenFormat {
-		let attachment = match framebuffer {
-			Some(_) => {
-				glow::COLOR_ATTACHMENT0
+		match self.gl.read_current_color_format(framebuffer) {
+			TextureFormat::Rgba32Float => {
+				OffscreenFormat::Rgba32Float
 			}
-			None => {
-				DEFAULT_FRAMEBUFFER_COLOR_BUFFER
+			TextureFormat::Rgba16Float | TextureFormat::Rgb16Float => {
+				OffscreenFormat::Rgba16Float
 			}
-		};
-		// 엔진 화면 판이 묶였으면 GlContext 가 기본 프레임 버퍼의 붙임 이름을 화면 판의 붙임으로 읽는다.
-		let gl: &GlContext = &self.gl;
-		unsafe {
-			let component_type = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
-			if component_type == glow::FLOAT {
-				let red_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
-				if red_size > 16 {
-					return OffscreenFormat::Rgba32Float;
-				}
-				return OffscreenFormat::Rgba16Float;
-			}
-			let alpha_size = gl.get_framebuffer_attachment_parameter_i32(glow::FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
-			if alpha_size > 0 {
+			TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba16Uint => {
 				OffscreenFormat::Rgba8
 			}
-			else {
+			_ => {
 				OffscreenFormat::Rgb8
 			}
 		}
@@ -3907,36 +3888,37 @@ impl Graphic {
 	/// 오프스크린 칸 만들기. (색 텍스처 하나를 붙인 프레임버퍼, 거르기 NEAREST. 만든 뒤 framebuffer 를 다시 바인드한다)
 	//==============================================================================
 	fn create_offscreen_target(&self, framebuffer: Option<GlFramebuffer>, offscreen_format: OffscreenFormat, width: i32, height: i32) -> Result<OffscreenTarget, String> {
-		let (internal_format, pixel_format, pixel_type) = offscreen_format.get_texture_format();
+		let texture = self.create_offscreen_texture("GraphicOffscreen", offscreen_format.get_texture_format(), width, height)?;
+		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOffscreen", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None })?;
 		unsafe {
-			let texture = crate::core::glstatecache::create_texture(&self.gl)?;
-			self.bind_main_texture(texture);
-			self.gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, pixel_format, pixel_type, glow::PixelUnpackData::Slice(None));
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			let target_framebuffer = crate::core::glstatecache::create_framebuffer(&self.gl)?;
-			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, Some(target_framebuffer));
-			self.gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
-			Ok(OffscreenTarget {
-				texture,
-				framebuffer: target_framebuffer,
-				width,
-				height,
-			})
 		}
+		Ok(OffscreenTarget {
+			texture,
+			framebuffer: target_framebuffer,
+			width,
+			height,
+		})
+	}
+
+	//==============================================================================
+	/// 오프스크린 칸의 색 텍스처 짓기. (화면과 같은 자리를 그대로 읽는 가까운 텍셀, 유닛 0 에 묶은 채 둔다)
+	//==============================================================================
+	fn create_offscreen_texture(&self, label: &str, format: TextureFormat, width: i32, height: i32) -> Result<GlTexture, String> {
+		if !crate::core::glstatecache::is_active_texture(&self.gl, glow::TEXTURE0) {
+			unsafe {
+				crate::core::glstatecache::active_texture(&self.gl, glow::TEXTURE0);
+			}
+		}
+		self.gl.create_device_texture(&TextureDescriptor::new_target_plane(label, format, [width as u32, height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge)))
 	}
 
 	//==============================================================================
 	/// 오프스크린 칸 지우기. (지운 텍스처의 묶음 기억은 상태 캐시가 잊는다. 데스크탑은 지운 이름을 다시 쓰므로 남으면 새 텍스처를 묶지 않게 된다)
 	//==============================================================================
 	fn destroy_offscreen_target(&self, offscreen_target: OffscreenTarget) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(&self.gl, offscreen_target.framebuffer);
-			crate::core::glstatecache::delete_texture(&self.gl, offscreen_target.texture);
-		}
+		self.gl.delete_device_render_target(offscreen_target.framebuffer);
+		self.gl.delete_device_texture(offscreen_target.texture);
 	}
 
 	//==============================================================================
@@ -8376,48 +8358,34 @@ impl Graphic {
 			}
 			self.destroy_opacity_layer_target(target);
 		}
+		let texture = self.create_offscreen_texture("GraphicOpacityLayer", TextureFormat::Rgba8Unorm, viewport_width, viewport_height)?;
+		let stencil_renderbuffer = self.gl.create_device_surface(&SurfaceDescriptor { label: "GraphicOpacityLayerStencil", format: TextureFormat::Depth24Stencil8, size: [viewport_width as u32, viewport_height as u32], sample_count: 1 })?;
+		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOpacityLayer", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(stencil_renderbuffer)) })?;
+		let check_result = self.gl.check_device_render_target(target_framebuffer);
 		unsafe {
-			let texture = crate::core::glstatecache::create_texture(&self.gl)?;
-			self.bind_main_texture(texture);
-			self.gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, viewport_width, viewport_height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			let stencil_renderbuffer = self.gl.create_renderbuffer()?;
-			self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(stencil_renderbuffer));
-			self.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, viewport_width, viewport_height);
-			self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-			let target_framebuffer = crate::core::glstatecache::create_framebuffer(&self.gl)?;
-			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, Some(target_framebuffer));
-			self.gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-			self.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(stencil_renderbuffer));
-			let status = self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
-			let target = OpacityLayerTarget {
-				texture,
-				framebuffer: target_framebuffer,
-				stencil_renderbuffer,
-				width: viewport_width,
-				height: viewport_height,
-			};
-			if status != glow::FRAMEBUFFER_COMPLETE {
-				self.destroy_opacity_layer_target(target);
-				return Err(format!("framebuffer status 0x{:X}", status));
-			}
-			Ok(target)
 		}
+		let target = OpacityLayerTarget {
+			texture,
+			framebuffer: target_framebuffer,
+			stencil_renderbuffer,
+			width: viewport_width,
+			height: viewport_height,
+		};
+		if let Err(error) = check_result {
+			self.destroy_opacity_layer_target(target);
+			return Err(error);
+		}
+		Ok(target)
 	}
 
 	//==============================================================================
 	/// 투명도 층 칸 지우기.
 	//==============================================================================
 	fn destroy_opacity_layer_target(&self, target: OpacityLayerTarget) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(&self.gl, target.framebuffer);
-			self.gl.delete_renderbuffer(target.stencil_renderbuffer);
-			crate::core::glstatecache::delete_texture(&self.gl, target.texture);
-		}
+		self.gl.delete_device_render_target(target.framebuffer);
+		self.gl.delete_device_surface(target.stencil_renderbuffer);
+		self.gl.delete_device_texture(target.texture);
 	}
 
 	//==============================================================================
@@ -9434,8 +9402,7 @@ fn read_default_framebuffer_multisampled(gl: &GlContext) -> Option<bool> {
 		if read_framebuffer_binding(gl).is_some() {
 			return None;
 		}
-		let sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(gl, glow::SAMPLES) };
-		Some(sample_count > 1)
+		Some(gl.read_current_sample_count(None) > 1)
 	}
 }
 

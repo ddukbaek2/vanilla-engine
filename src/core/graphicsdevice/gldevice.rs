@@ -7,8 +7,11 @@
 //!   GlContext 의 앞단 함수(create_device_texture 같은 것)가 바뀐 묶음을 상태 캐시에 알리므로 엔진은 장치를 바로 부르지 않는다.
 //! - 버퍼를 짓고 쓰는 함수는 종류의 대상(ARRAY_BUFFER, UNIFORM_BUFFER)에 그 버퍼를 묶고 묶은 채 둔다. 색인 버퍼의 묶음은 버텍스 어레이에 드는 상태라, 색인 버퍼는 장치만 쓰는 버텍스 어레이에 묶고 쓴 뒤 버텍스 어레이를 푼다.
 //!   정점 묶음을 짓고 나면 버텍스 어레이를 푼다. 이미 지은 묶음을 고치는 함수는 그 묶음을 묶은 채 둔다.
+//! - 표면(렌더버퍼)을 짓는 함수는 RENDERBUFFER 의 묶음을 푼 채 둔다. 렌더 판(프레임버퍼)을 짓고 고치고 살피는 함수는 DRAW_FRAMEBUFFER 에 그 판을 묶은 채 두고 READ_FRAMEBUFFER 는 건드리지 않는다. (색이 없는 판을 지을 때만 둘 다, 읽을 색 버퍼를 끄는 것이 읽기 묶음에 듣는다)
+//!   판이 이미 묶여 있는지는 앞단이 상태 캐시로 답해, 묶인 판에 면을 바꿔 붙일 때 다시 묶지 않는다. 앞의 판을 되돌려 묶는 것은 부르는 쪽이 한다.
+//! - 판의 꼴은 지을 때 붙인 것의 형식으로 기억해 GL 에 묻지 않고 답한다. 붙인 텍스처의 형식을 모르거나 게임이 GL 로 붙인 것을 바꾼 판은 기억하지 않고 부를 때마다 GL 에 묻는다.
 //! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처나 버텍스 어레이에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
-//! - 렌더 판, 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 프로그램, 패스, 그리기, 판의 복사와 읽기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -61,6 +64,12 @@ const INITIAL_SAMPLER_PARAMETER_LIST: [(u32, i32); 9] = [
 	(glow::TEXTURE_BASE_LEVEL, 0),
 	(glow::TEXTURE_MAX_LEVEL, INITIAL_MAXIMUM_LEVEL),
 ];
+
+/// 기본 프레임버퍼(창, 캔버스)의 색 붙임 이름. (붙인 것의 형식을 물을 때, 데스크탑 GL 3.3 은 BACK_LEFT, WebGL2 는 BACK 을 받는다)
+#[cfg(target_arch = "wasm32")]
+const SCREEN_COLOR_ATTACHMENT: u32 = glow::BACK;
+#[cfg(not(target_arch = "wasm32"))]
+const SCREEN_COLOR_ATTACHMENT: u32 = glow::BACK_LEFT;
 
 /// WebGL 의 올리기 설정. (박힌 색 프로필 바꾸기와 그 처음 값, glow 에 없는 상수)
 #[cfg(target_arch = "wasm32")]
@@ -142,10 +151,10 @@ pub(crate) fn list_level_images(shape: TextureShape, level: u32) -> (std::ops::R
 }
 
 //==============================================================================
-/// 지을 때 자리를 잡는 단계 수. (generate_mipmap 이 나머지를 짓는 텍스처는 처음 바이트를 준 단계까지, 적어도 하나)
+/// 지을 때 자리를 잡는 단계 수. (generate_mipmap 이 나머지를 짓는 텍스처는 처음 바이트를 준 단계까지, 적어도 하나, 렌더 판에 붙이는 텍스처는 모두)
 //==============================================================================
 pub(crate) fn read_defined_level_count(descriptor: &TextureDescriptor) -> u32 {
-	if !descriptor.usage.is_mipmap_generated || descriptor.is_storage_immutable {
+	if !descriptor.usage.is_mipmap_generated || descriptor.usage.is_render_target || descriptor.is_storage_immutable {
 		return descriptor.level_count.max(1);
 	}
 	let image_count = descriptor.initial_data.map_or(0, |initial_data| initial_data.image_list.len());
@@ -154,9 +163,12 @@ pub(crate) fn read_defined_level_count(descriptor: &TextureDescriptor) -> u32 {
 }
 
 //==============================================================================
-/// 단계 하나의 가로와 세로.
+/// 단계 하나의 가로와 세로. (0 단계는 받은 크기 그대로, 창을 접어 0 이 된 판도 0 으로 짓는다)
 //==============================================================================
 pub(crate) fn read_level_size(size: [u32; 2], level: u32) -> [u32; 2] {
+	if level == 0 {
+		return size;
+	}
 	size.map(|length| (length >> level).max(1))
 }
 
@@ -225,7 +237,7 @@ fn pack_rows(bytes: &[u8], row_byte_count: usize, packed_row_byte_count: usize, 
 //==============================================================================
 fn check_texture_descriptor(descriptor: &TextureDescriptor) -> Result<(), String> {
 	if descriptor.sample_count > 1 {
-		return Err(format!("GraphicsDevice::create_texture: '{}' 은 표본이 {} 개인 판이라 'opengl' 장치가 텍스처로 짓지 않습니다. 지금은 GlContext 의 렌더버퍼 함수로 짓습니다.", descriptor.label, descriptor.sample_count));
+		return Err(format!("GraphicsDevice::create_texture: '{}' 은 표본이 {} 개인 판이라 텍스처로 짓지 않습니다. GraphicsDevice::create_surface 로 짓습니다.", descriptor.label, descriptor.sample_count));
 	}
 	if read_internal_format(descriptor.format) == 0 {
 		return Err(format!("GraphicsDevice::create_texture: '{}' 의 형식 {:?} 은 'opengl' 장치에 없습니다.", descriptor.label, descriptor.format));
@@ -257,11 +269,13 @@ struct GlTextureRecord {
 	sampler: Option<SamplerDescriptor>,
 	/// 읽을 단계의 끝이 '마지막 단계까지' 일 때의 TEXTURE_MAX_LEVEL.
 	last_level: i32,
+	/// 형식. (모르면 None, 렌더 판에 붙일 때 판의 꼴에 적는다)
+	format: Option<TextureFormat>,
 }
 
 impl GlTextureRecord {
-	/// 장치가 모르는 텍스처. (게임이 GL 로 지은 것과 아직 GL 함수로 짓는 렌더 판, 2D 한 장으로 본다)
-	const UNKNOWN: GlTextureRecord = GlTextureRecord { target: glow::TEXTURE_2D, sampler: None, last_level: INITIAL_MAXIMUM_LEVEL };
+	/// 장치가 모르는 텍스처. (게임이 GL 로 지은 것과 아직 GL 함수로 짓는 후처리의 판, 2D 한 장으로 본다)
+	const UNKNOWN: GlTextureRecord = GlTextureRecord { target: glow::TEXTURE_2D, sampler: None, last_level: INITIAL_MAXIMUM_LEVEL, format: None };
 }
 
 //==============================================================================
@@ -408,6 +422,43 @@ fn check_vertex_input_descriptor(descriptor: &VertexInputDescriptor) -> Result<(
 }
 
 //==============================================================================
+/// 표면 하나의 기억.
+//==============================================================================
+#[derive(Clone, Copy)]
+struct GlSurfaceRecord {
+	/// 형식.
+	format: TextureFormat,
+	/// 청한 표본 수. (1 이면 멀티샘플이 아니다)
+	sample_count: u32,
+	/// 기기가 지은 표본 수. (처음 물을 때 읽는다, 아직이면 None)
+	built_sample_count: Option<u32>,
+}
+
+//==============================================================================
+/// 렌더 판 하나의 기억.
+//==============================================================================
+#[derive(Clone, Copy)]
+struct GlRenderTargetRecord {
+	/// 붙인 것의 형식. (표본 수는 sample_surface 로 답한다)
+	signature: TargetSignature,
+	/// 표본 수를 물을 표면. (처음 물을 때 GL 에 한 번 묻고 표면이 기억한다, 멀티샘플이 아니면 None)
+	sample_surface: Option<SurfaceHandle>,
+}
+
+//==============================================================================
+/// 살아 있는 표면과 렌더 판의 기억.
+//==============================================================================
+struct GlRenderTargetTable {
+	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 모두 사라져 비운다)
+	loss_count: u32,
+	surface_table: HashMap<SurfaceHandle, GlSurfaceRecord>,
+	/// 붙인 것의 형식을 모두 아는 판만 있다. (없는 판의 꼴은 GL 에 묻는다)
+	record_table: HashMap<RenderTargetHandle, GlRenderTargetRecord>,
+	/// 창(캔버스)의 꼴. (처음 물을 때 읽는다, 창이 사는 동안 바뀌지 않는다)
+	screen_signature: Option<TargetSignature>,
+}
+
+//==============================================================================
 /// 기억한 형식의 답.
 //==============================================================================
 struct FormatSupportCache {
@@ -428,6 +479,7 @@ pub(crate) struct GlDevice {
 	changed_unpack_alignment: AtomicI32, // 올리느라 바꾼 UNPACK_ALIGNMENT. (0 이면 바꾸지 않았다)
 	buffer_table: Mutex<GlBufferTable>,
 	vertex_input_table: Mutex<GlVertexInputTable>,
+	render_target_table: Mutex<GlRenderTargetTable>,
 }
 
 impl GlDevice {
@@ -444,6 +496,7 @@ impl GlDevice {
 			changed_unpack_alignment: AtomicI32::new(0),
 			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
 			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), layout_list: Vec::new(), index_work_vertex_array: None }),
+			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::new(), screen_signature: None }),
 		}
 	}
 
@@ -837,18 +890,6 @@ impl GlDevice {
 	}
 
 	//==============================================================================
-	/// 장치 밖에서 GL 로 지은 텍스처의 꼴과 지금 샘플러 알리기. (렌더 판의 텍스처처럼 아직 GL 함수로 짓는 것을 장치의 함수로 고칠 때, 이미 아는 텍스처면 그대로 둔다)
-	///
-	/// # 인자
-	/// - `texture`: 텍스처.
-	/// - `shape`: 꼴.
-	/// - `sampler`: 지금 걸린 샘플러. (모르면 None, 다음에 걸 때 모두 건다)
-	//==============================================================================
-	pub(crate) fn note_outside_texture(&self, texture: TextureHandle, shape: TextureShape, sampler: Option<SamplerDescriptor>) {
-		self.borrow_texture_table().record_table.entry(texture).or_insert(GlTextureRecord { target: read_shape_target(shape), sampler, ..GlTextureRecord::UNKNOWN });
-	}
-
-	//==============================================================================
 	/// 앞서 올리느라 바꾼 UNPACK_ALIGNMENT 꺼내기. (앞단이 상태 캐시에 알린다, 바꾸지 않았으면 None)
 	//==============================================================================
 	pub(crate) fn take_changed_unpack_alignment(&self) -> Option<i32> {
@@ -1026,7 +1067,7 @@ impl GlDevice {
 		if descriptor.sampler.maximum_anisotropy > 1.0 {
 			self.apply_anisotropy(target, descriptor.sampler.maximum_anisotropy);
 		}
-		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { target, sampler: Some(descriptor.sampler), last_level });
+		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { target, sampler: Some(descriptor.sampler), last_level, format: Some(descriptor.format) });
 		Ok(texture)
 	}
 
@@ -1310,6 +1351,372 @@ impl GlDevice {
 				context.vertex_attrib_pointer_f32(location, component_count, glow::FLOAT, false, 0, 0);
 			}
 		}
+	}
+
+	//==============================================================================
+	/// 표면과 렌더 판의 기억 빌리기. (앞서 컨텍스트를 잃었으면 비운다)
+	//==============================================================================
+	fn borrow_render_target_table(&self) -> MutexGuard<'_, GlRenderTargetTable> {
+		let mut render_target_table = self.render_target_table.lock().unwrap_or_else(PoisonError::into_inner);
+		let loss_count = read_context_loss().1;
+		if render_target_table.loss_count != loss_count {
+			render_target_table.loss_count = loss_count;
+			render_target_table.surface_table.clear();
+			render_target_table.record_table.clear();
+			render_target_table.screen_signature = None;
+		}
+		render_target_table
+	}
+
+	//==============================================================================
+	/// 판에 붙일 것의 형식. (장치가 모르는 텍스처나 렌더버퍼면 None)
+	//==============================================================================
+	fn read_attachment_format(&self, attachment: &RenderTargetAttachment) -> Option<TextureFormat> {
+		match attachment {
+			RenderTargetAttachment::Texture(view) => {
+				self.read_texture_record(view.texture).format
+			}
+			RenderTargetAttachment::Surface(surface) => {
+				self.borrow_render_target_table().surface_table.get(surface).map(|record| record.format)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그리기에 묶인 판의 한 자리에 붙이기.
+	///
+	/// # 인자
+	/// - `attachment_point`: 붙일 자리. (COLOR_ATTACHMENT0 + 번호, DEPTH_ATTACHMENT, DEPTH_STENCIL_ATTACHMENT)
+	/// - `attachment`: 붙일 것. (None 이면 뗀다)
+	//==============================================================================
+	unsafe fn attach_to_bound_target(&self, attachment_point: u32, attachment: Option<&RenderTargetAttachment>) {
+		let context = &self.context;
+		unsafe {
+			match attachment {
+				Some(RenderTargetAttachment::Texture(view)) => {
+					let target = self.read_texture_target(view.texture);
+					let level = view.level as i32;
+					if matches!(target, glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D) {
+						context.framebuffer_texture_layer(glow::DRAW_FRAMEBUFFER, attachment_point, Some(view.texture), level, view.layer as i32);
+					}
+					else {
+						let image_target = if target == glow::TEXTURE_CUBE_MAP { glow::TEXTURE_CUBE_MAP_POSITIVE_X + view.layer } else { target };
+						context.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment_point, image_target, Some(view.texture), level);
+					}
+				}
+				Some(RenderTargetAttachment::Surface(surface)) => {
+					context.framebuffer_renderbuffer(glow::DRAW_FRAMEBUFFER, attachment_point, glow::RENDERBUFFER, Some(*surface));
+				}
+				None => {
+					context.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment_point, glow::TEXTURE_2D, None, 0);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지을 렌더 판의 꼴 모으기. (붙인 것의 자리와 형식이 맞는지도 살핀다)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 판.
+	///
+	/// # 돌려줌
+	/// 판의 기억. (형식을 모르는 것이 있거나 색 판이 기억할 수보다 많으면 None) 붙일 자리가 없거나 형식이 자리에 맞지 않으면 까닭.
+	//==============================================================================
+	fn build_render_target_record(&self, descriptor: &RenderTargetDescriptor) -> Result<Option<GlRenderTargetRecord>, String> {
+		if descriptor.colors.is_empty() && descriptor.depth_stencil.is_none() {
+			return Err(format!("GraphicsDevice::create_render_target: '{}' 에 붙일 것이 없습니다.", descriptor.label));
+		}
+		let mut record = GlRenderTargetRecord { signature: TargetSignature::EMPTY, sample_surface: None };
+		let mut is_known = descriptor.colors.len() <= MAXIMUM_COLOR_ATTACHMENT_COUNT;
+		let slot_list = descriptor.colors.iter().enumerate().map(|(attachment_index, color)| (Some(attachment_index), color)).chain([(None, &descriptor.depth_stencil)]);
+		for (color_index, attachment) in slot_list {
+			let Some(attachment) = attachment else {
+				continue;
+			};
+			let format = self.read_attachment_format(attachment);
+			if let Some(format) = format {
+				if format.is_depth() == color_index.is_some() {
+					return Err(format!("GraphicsDevice::create_render_target: '{}' 의 {} 자리에 {:?} 을 붙일 수 없습니다.", descriptor.label, if color_index.is_some() { "색" } else { "깊이" }, format));
+				}
+			}
+			is_known = is_known && format.is_some();
+			match color_index {
+				Some(color_index) => {
+					if let Some(slot) = record.signature.colors.get_mut(color_index) {
+						*slot = format;
+					}
+				}
+				None => {
+					record.signature.depth_stencil = format;
+				}
+			}
+			if let (None, RenderTargetAttachment::Surface(surface)) = (record.sample_surface, attachment) {
+				record.sample_surface = self.borrow_render_target_table().surface_table.get(surface).is_some_and(|surface_record| surface_record.sample_count > 1).then_some(*surface);
+			}
+		}
+		Ok(is_known.then_some(record))
+	}
+
+	//==============================================================================
+	/// 렌더 판을 짓고 판을 묶은 대상 알리기. (GlContext 의 앞단이 부른다)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 판.
+	///
+	/// # 돌려줌
+	/// (판, 판을 묶은 채 둔 대상). 붙일 것이 모두 비어 있으면 묶지 않아 None. (DRAW_FRAMEBUFFER, 색이 없는 판은 FRAMEBUFFER) 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn create_render_target_with(&self, descriptor: &RenderTargetDescriptor) -> Result<(RenderTargetHandle, Option<u32>), String> {
+		let record = self.build_render_target_record(descriptor)?;
+		let context = &self.context;
+		let render_target = unsafe { context.create_framebuffer() }?;
+		let has_draw_buffer_list = descriptor.colors.len() != 1;
+		let bound_target = if descriptor.colors.is_empty() {
+			Some(glow::FRAMEBUFFER)
+		}
+		else if has_draw_buffer_list || descriptor.colors[0].is_some() || descriptor.depth_stencil.is_some() {
+			Some(glow::DRAW_FRAMEBUFFER)
+		}
+		else {
+			None
+		};
+		if let Some(bound_target) = bound_target {
+			unsafe {
+				context.bind_framebuffer(bound_target, Some(render_target));
+				for (attachment_index, color) in descriptor.colors.iter().enumerate() {
+					if color.is_some() {
+						self.attach_to_bound_target(glow::COLOR_ATTACHMENT0 + attachment_index as u32, color.as_ref());
+					}
+				}
+				if let Some(depth_stencil) = &descriptor.depth_stencil {
+					// 형식을 모르는 것은 깊이만 있는 것으로 본다.
+					let has_stencil = self.read_attachment_format(depth_stencil).is_some_and(|format| format.has_stencil());
+					self.attach_to_bound_target(if has_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT }, Some(depth_stencil));
+				}
+				if descriptor.colors.is_empty() {
+					// 데스크탑 GL 은 색이 없는 판에서 읽고 그릴 색 버퍼를 꺼야 온전한 판으로 본다.
+					context.draw_buffers(&[glow::NONE]);
+					context.read_buffer(glow::NONE);
+				}
+				else if has_draw_buffer_list {
+					let draw_buffer_list: Vec<u32> = (0..descriptor.colors.len()).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
+					context.draw_buffers(&draw_buffer_list);
+				}
+			}
+		}
+		let mut render_target_table = self.borrow_render_target_table();
+		match record {
+			Some(record) => {
+				render_target_table.record_table.insert(render_target, record);
+			}
+			None => {
+				render_target_table.record_table.remove(&render_target);
+			}
+		}
+		Ok((render_target, bound_target))
+	}
+
+	//==============================================================================
+	/// 렌더 판을 그리기에 묶기. (이미 묶여 있으면 하지 않는다)
+	//==============================================================================
+	unsafe fn bind_render_target(&self, render_target: RenderTargetHandle, is_bound: bool) {
+		if !is_bound {
+			unsafe {
+				self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(render_target));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 기기가 그 판에 그릴 수 있는지. (GlContext 의 앞단이 부른다, DRAW_FRAMEBUFFER 에 묶은 채 둔다)
+	///
+	/// # 인자
+	/// - `render_target`: 판.
+	/// - `is_bound`: 그 판이 이미 DRAW_FRAMEBUFFER 에 묶여 있는지.
+	///
+	/// # 돌려줌
+	/// 그릴 수 없으면 까닭.
+	//==============================================================================
+	pub(crate) fn check_render_target_with(&self, render_target: RenderTargetHandle, is_bound: bool) -> Result<(), String> {
+		let status = unsafe {
+			self.bind_render_target(render_target, is_bound);
+			self.context.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
+		};
+		if status == glow::FRAMEBUFFER_COMPLETE {
+			Ok(())
+		}
+		else {
+			Err(format!("framebuffer status 0x{:X}", status))
+		}
+	}
+
+	//==============================================================================
+	/// 색 판에 붙은 텍스처의 단계와 면 바꾸기. (GlContext 의 앞단이 부른다, DRAW_FRAMEBUFFER 에 묶은 채 둔다)
+	///
+	/// # 인자
+	/// - `render_target`: 판.
+	/// - `attachment_index`: 색 판 번호.
+	/// - `view`: 붙일 텍스처의 한 장. (None 이면 뗀다)
+	/// - `is_bound`: 그 판이 이미 DRAW_FRAMEBUFFER 에 묶여 있는지.
+	//==============================================================================
+	pub(crate) fn set_render_target_view_with(&self, render_target: RenderTargetHandle, attachment_index: usize, view: Option<&TextureView>, is_bound: bool) {
+		let attachment = view.map(|view| RenderTargetAttachment::Texture(*view));
+		unsafe {
+			self.bind_render_target(render_target, is_bound);
+			self.attach_to_bound_target(glow::COLOR_ATTACHMENT0 + attachment_index as u32, attachment.as_ref());
+		}
+		let format = attachment.as_ref().and_then(|attachment| self.read_attachment_format(attachment));
+		let mut render_target_table = self.borrow_render_target_table();
+		if attachment.is_some() && format.is_none() {
+			render_target_table.record_table.remove(&render_target);
+		}
+		else if let Some(slot) = render_target_table.record_table.get_mut(&render_target).and_then(|record| record.signature.colors.get_mut(attachment_index)) {
+			*slot = format;
+		}
+	}
+
+	//==============================================================================
+	/// 판의 꼴 기억 지우기. (게임이 GL 로 붙인 것을 바꿨을 때, 다음에 물으면 GL 에 묻는다)
+	///
+	/// # 인자
+	/// - `render_target`: 판. (어느 판인지 모르면 None, 모든 판의 기억을 지운다)
+	//==============================================================================
+	pub(crate) fn forget_target_signature(&self, render_target: Option<RenderTargetHandle>) {
+		let mut render_target_table = self.borrow_render_target_table();
+		match render_target {
+			Some(render_target) => {
+				render_target_table.record_table.remove(&render_target);
+			}
+			None => {
+				render_target_table.record_table.clear();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 기억한 판의 꼴. (꼴을 모르는 판이면 None, 멀티샘플 판의 실제 표본 수만 처음에 한 번 GL 에 묻는다)
+	//==============================================================================
+	pub(crate) fn find_target_signature(&self, render_target: RenderTargetHandle) -> Option<TargetSignature> {
+		let record = self.borrow_render_target_table().record_table.get(&render_target).copied()?;
+		let sample_count = record.sample_surface.map_or(1, |sample_surface| self.read_surface_sample_count(sample_surface).min(u8::MAX as u32) as u8);
+		Some(TargetSignature { sample_count, ..record.signature })
+	}
+
+	//==============================================================================
+	/// 지금 그리기에 묶인 판의 첫 색 판을 담을 형식. (장치가 꼴을 모르는 판과 창을 떠 올 텍스처의 형식, GL 에만 있는 길)
+	/// - 표에 없는 형식(RGB10_A2 같은 것)도 실수인지와 알파가 있는지로 넷 가운데 하나를 고른다. 물음은 둘뿐이다. (부를 때마다 묻는다)
+	///
+	/// # 인자
+	/// - `is_screen`: 묶인 것이 창(캔버스)의 기본 프레임버퍼인지.
+	///
+	/// # 돌려줌
+	/// Rgba32Float, Rgba16Float, Rgba8Unorm, Rgb8Unorm 가운데 하나.
+	//==============================================================================
+	pub(crate) fn read_bound_color_format(&self, is_screen: bool) -> TextureFormat {
+		let attachment = if is_screen { SCREEN_COLOR_ATTACHMENT } else { glow::COLOR_ATTACHMENT0 };
+		if self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32 == glow::FLOAT {
+			if self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE) > 16 {
+				return TextureFormat::Rgba32Float;
+			}
+			return TextureFormat::Rgba16Float;
+		}
+		if self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE) > 0 {
+			TextureFormat::Rgba8Unorm
+		}
+		else {
+			TextureFormat::Rgb8Unorm
+		}
+	}
+
+	//==============================================================================
+	/// 지금 그리기에 묶인 판의 표본 수. (장치가 꼴을 모르는 판과 창, GL 에만 있는 길, 부를 때마다 묻는다)
+	///
+	/// # 돌려줌
+	/// 표본 수. (멀티샘플이 아니면 1)
+	//==============================================================================
+	pub(crate) fn read_bound_sample_count(&self) -> u8 {
+		unsafe { self.context.get_parameter_i32(glow::SAMPLES) }.clamp(1, u8::MAX as i32) as u8
+	}
+
+	//==============================================================================
+	/// 그리기에 묶인 판의 붙임 하나의 값 읽기.
+	//==============================================================================
+	fn read_attachment_parameter(&self, attachment: u32, parameter: u32) -> i32 {
+		unsafe { self.context.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, attachment, parameter) }
+	}
+
+	//==============================================================================
+	/// 그리기에 묶인 판의 색 붙임의 형식을 GL 에 묻기. (붙인 것이 없거나 표에 없는 형식이면 None)
+	//==============================================================================
+	fn read_color_format_from_gl(&self, attachment: u32) -> Option<TextureFormat> {
+		if self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) as u32 == glow::NONE {
+			return None;
+		}
+		let component_type = self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) as u32;
+		let size_list = [glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE, glow::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, glow::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE].map(|parameter| self.read_attachment_parameter(attachment, parameter));
+		match (component_type, size_list) {
+			(glow::UNSIGNED_NORMALIZED, [8, 0, 0, 0]) => Some(TextureFormat::R8Unorm),
+			(glow::UNSIGNED_NORMALIZED, [8, 8, 8, 0]) => Some(TextureFormat::Rgb8Unorm),
+			(glow::UNSIGNED_NORMALIZED, [8, 8, 8, 8]) => {
+				let is_srgb = self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) as u32 == glow::SRGB;
+				Some(if is_srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm })
+			}
+			(glow::FLOAT, [16, 16, 16, 0]) => Some(TextureFormat::Rgb16Float),
+			(glow::FLOAT, [16, 16, 16, 16]) => Some(TextureFormat::Rgba16Float),
+			(glow::FLOAT, [32, 32, 32, 32]) => Some(TextureFormat::Rgba32Float),
+			(glow::UNSIGNED_INT, [8, 0, 0, 0]) => Some(TextureFormat::R8Uint),
+			(glow::UNSIGNED_INT, [16, 16, 0, 0]) => Some(TextureFormat::Rg16Uint),
+			(glow::UNSIGNED_INT, [16, 16, 16, 16]) => Some(TextureFormat::Rgba16Uint),
+			_ => None,
+		}
+	}
+
+	//==============================================================================
+	/// 그리기에 묶인 판의 깊이와 스텐실 붙임의 형식을 GL 에 묻기. (32 비트 깊이는 24 비트로 답한다)
+	//==============================================================================
+	fn read_depth_format_from_gl(&self, depth_attachment: u32, stencil_attachment: u32) -> Option<TextureFormat> {
+		if self.read_attachment_parameter(depth_attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) as u32 == glow::NONE {
+			return None;
+		}
+		let depth_size = self.read_attachment_parameter(depth_attachment, glow::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE);
+		let has_stencil = self.read_attachment_parameter(stencil_attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) as u32 != glow::NONE && self.read_attachment_parameter(stencil_attachment, glow::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE) > 0;
+		match (depth_size, has_stencil) {
+			(_, true) => Some(TextureFormat::Depth24Stencil8),
+			(0, false) => None,
+			(16, false) => Some(TextureFormat::Depth16),
+			(_, false) => Some(TextureFormat::Depth24),
+		}
+	}
+
+	//==============================================================================
+	/// 판의 꼴을 GL 에 묻기. (창과 장치가 모르는 판, 그리기 묶음은 GL 에서 읽어 둔 앞의 것으로 되돌린다)
+	//==============================================================================
+	fn read_target_signature_from_gl(&self, render_target: Option<RenderTargetHandle>) -> TargetSignature {
+		let context = &self.context;
+		let mut signature = TargetSignature::EMPTY;
+		unsafe {
+			let previous_render_target = if is_gl_binding_present(glow::DRAW_FRAMEBUFFER_BINDING) { context.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) } else { None };
+			if previous_render_target != render_target {
+				context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, render_target);
+			}
+			if render_target.is_some() {
+				let attachment_count = (self.get_limits().maximum_color_attachments as usize).min(MAXIMUM_COLOR_ATTACHMENT_COUNT);
+				for (attachment_index, slot) in signature.colors.iter_mut().take(attachment_count).enumerate() {
+					*slot = self.read_color_format_from_gl(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
+				}
+				signature.depth_stencil = self.read_depth_format_from_gl(glow::DEPTH_ATTACHMENT, glow::STENCIL_ATTACHMENT);
+			}
+			else {
+				signature.colors[0] = self.read_color_format_from_gl(SCREEN_COLOR_ATTACHMENT);
+				signature.depth_stencil = self.read_depth_format_from_gl(glow::DEPTH, glow::STENCIL);
+			}
+			signature.sample_count = self.read_bound_sample_count();
+			if previous_render_target != render_target {
+				context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, previous_render_target);
+			}
+		}
+		signature
 	}
 }
 
@@ -1604,20 +2011,118 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
-	fn create_render_target(&self, _descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String> {
-		Err(describe_missing_function("create_render_target"))
+	//==============================================================================
+	/// 표면 짓기. (RENDERBUFFER 의 묶음을 푼 채 둔다)
+	//==============================================================================
+	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
+		let internal_format = find_internal_format(descriptor.format).ok_or_else(|| format!("GraphicsDevice::create_surface: '{}' 의 형식 {:?} 은 표면으로 짓지 못합니다.", descriptor.label, descriptor.format))?;
+		let context = &self.context;
+		let [width, height] = descriptor.size.map(|length| length as i32);
+		let surface = unsafe { context.create_renderbuffer() }?;
+		unsafe {
+			context.bind_renderbuffer(glow::RENDERBUFFER, Some(surface));
+			if descriptor.sample_count > 1 {
+				context.renderbuffer_storage_multisample(glow::RENDERBUFFER, descriptor.sample_count as i32, internal_format, width, height);
+			}
+			else {
+				context.renderbuffer_storage(glow::RENDERBUFFER, internal_format, width, height);
+			}
+			context.bind_renderbuffer(glow::RENDERBUFFER, None);
+		}
+		self.borrow_render_target_table().surface_table.insert(surface, GlSurfaceRecord { format: descriptor.format, sample_count: descriptor.sample_count, built_sample_count: None });
+		Ok(surface)
 	}
 
-	fn set_render_target_view(&self, _render_target: RenderTargetHandle, _attachment_index: usize, _view: &TextureView) {
-		panic!("{}", describe_missing_function("set_render_target_view"));
+	//==============================================================================
+	/// 표면의 실제 표본 수. (멀티샘플 표면은 처음 물을 때 한 번 GL 에 묻는다, 장치가 모르는 렌더버퍼는 부를 때마다)
+	//==============================================================================
+	fn read_surface_sample_count(&self, surface: SurfaceHandle) -> u32 {
+		let record = self.borrow_render_target_table().surface_table.get(&surface).copied();
+		if let Some(record) = record {
+			if record.sample_count <= 1 {
+				return 1;
+			}
+			if let Some(built_sample_count) = record.built_sample_count {
+				return built_sample_count;
+			}
+		}
+		let context = &self.context;
+		let sample_count = unsafe {
+			context.bind_renderbuffer(glow::RENDERBUFFER, Some(surface));
+			let sample_count = context.get_renderbuffer_parameter_i32(glow::RENDERBUFFER, glow::RENDERBUFFER_SAMPLES);
+			context.bind_renderbuffer(glow::RENDERBUFFER, None);
+			sample_count
+		};
+		// 0 은 컨텍스트를 잃어 답하지 못한 값이라 기억하지 않는다.
+		if sample_count > 0 {
+			if let Some(record) = self.borrow_render_target_table().surface_table.get_mut(&surface) {
+				record.built_sample_count = Some(sample_count as u32);
+			}
+		}
+		sample_count.max(1) as u32
 	}
 
-	fn read_target_signature(&self, _render_target: Option<RenderTargetHandle>) -> TargetSignature {
-		panic!("{}", describe_missing_function("read_target_signature"));
+	//==============================================================================
+	/// 표면 지우기. (붙은 판이 그리기에 묶여 있으면 GL 이 떼고, 묶여 있지 않으면 판을 지울 때까지 메모리가 남는다)
+	//==============================================================================
+	fn delete_surface(&self, surface: SurfaceHandle) {
+		self.borrow_render_target_table().surface_table.remove(&surface);
+		unsafe {
+			self.context.delete_renderbuffer(surface);
+		}
 	}
 
-	fn delete_render_target(&self, _render_target: RenderTargetHandle) {
-		panic!("{}", describe_missing_function("delete_render_target"));
+	//==============================================================================
+	/// 렌더 판 짓기. (DRAW_FRAMEBUFFER 에 묶은 채 둔다, 색이 없는 판은 READ_FRAMEBUFFER 에도, 붙일 것이 모두 비어 있으면 묶지 않는다)
+	//==============================================================================
+	fn create_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String> {
+		self.create_render_target_with(descriptor).map(|(render_target, _)| render_target)
+	}
+
+	//==============================================================================
+	/// 기기가 그 판에 그릴 수 있는지. (DRAW_FRAMEBUFFER 에 묶은 채 둔다)
+	//==============================================================================
+	fn check_render_target(&self, render_target: RenderTargetHandle) -> Result<(), String> {
+		self.check_render_target_with(render_target, false)
+	}
+
+	//==============================================================================
+	/// 색 판에 붙은 텍스처의 단계와 면 바꾸기. (DRAW_FRAMEBUFFER 에 묶은 채 둔다)
+	//==============================================================================
+	fn set_render_target_view(&self, render_target: RenderTargetHandle, attachment_index: usize, view: Option<&TextureView>) {
+		self.set_render_target_view_with(render_target, attachment_index, view, false);
+	}
+
+	//==============================================================================
+	/// 판의 꼴. (장치가 지은 판은 기억으로, 창은 처음 한 번, 모르는 판은 부를 때마다 GL 에 묻는다)
+	//==============================================================================
+	fn read_target_signature(&self, render_target: Option<RenderTargetHandle>) -> TargetSignature {
+		let known_signature = match render_target {
+			Some(render_target) => {
+				self.find_target_signature(render_target)
+			}
+			None => {
+				self.borrow_render_target_table().screen_signature
+			}
+		};
+		if let Some(signature) = known_signature {
+			return signature;
+		}
+		let signature = self.read_target_signature_from_gl(render_target);
+		if render_target.is_none() && !read_context_loss().0 {
+			self.borrow_render_target_table().screen_signature = Some(signature);
+		}
+		signature
+	}
+
+	//==============================================================================
+	/// 렌더 판 지우기. (묶인 것이면 GL 이 기본 프레임버퍼로 되돌린다)
+	//==============================================================================
+	fn delete_render_target(&self, render_target: RenderTargetHandle) {
+		self.borrow_render_target_table().record_table.remove(&render_target);
+		unsafe {
+			self.context.delete_framebuffer(render_target);
+		}
 	}
 
 	fn create_program(&self, _descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
@@ -1870,6 +2375,7 @@ mod tests {
 		let index = NonZeroU32::new(7).expect("번호");
 		assert_eq!(TextureHandle::from_index(index).read_index(), index);
 		assert_eq!(RenderTargetHandle::from_index(index), glow::NativeFramebuffer(index));
+		assert_eq!(SurfaceHandle::from_index(index), glow::NativeRenderbuffer(index));
 		for (format, internal_format) in INTERNAL_FORMAT_TABLE {
 			assert_eq!(find_texture_format(internal_format), Some(format));
 			assert_eq!(find_internal_format(format), Some(internal_format));
@@ -1886,8 +2392,8 @@ mod tests {
 		let gl = fake_gl::create_context();
 		let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
 		assert_eq!(device.get_name(), "opengl");
-		let error = device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &[], depth_stencil: None }).expect_err("아직 없다");
-		assert_eq!(error, "GraphicsDevice::create_render_target 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
+		let error = device.create_program(&ProgramDescriptor { label: "시험", vertex_source: "", fragment_source: "", attribute_locations: &[], uniform_blocks: &[], is_deferred: false }).expect_err("아직 없다");
+		assert_eq!(error, "GraphicsDevice::create_program 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
 		let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.wait_idle())).expect_err("아직 없다");
 		assert_eq!(panic_payload.downcast_ref::<String>().map(String::as_str), Some("GraphicsDevice::wait_idle 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다."));
 	}
@@ -1909,10 +2415,15 @@ mod tests {
 		assert_eq!(gl.read_opengl_device("시험").borrow_format_support_cache(read_context_loss().1).support_table.len(), 1);
 		let texture = gl.create_device_texture(&TextureDescriptor::new_plane("시험", TextureFormat::Rgba8Unorm, [2, 2], SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
 		assert!(gl.read_opengl_device("시험").borrow_texture_table().record_table.contains_key(&texture));
-		// 다시 잃으면 형식과 텍스처의 기억을 비운다. 한도는 처음 값 그대로다.
+		let surface = gl.create_device_surface(&SurfaceDescriptor { label: "시험", format: TextureFormat::Depth16, size: [2, 2], sample_count: 1 }).expect("표면");
+		let render_target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(surface)) }).expect("판");
+		assert!(gl.read_opengl_device("시험").find_target_signature(render_target).is_some_and(|signature| signature.depth_stencil == Some(TextureFormat::Depth16)));
+		// 다시 잃으면 형식과 텍스처와 표면과 판의 기억을 비운다. 한도는 처음 값 그대로다.
 		GlContext::set_context_lost(true);
 		assert!(gl.read_opengl_device("시험").borrow_texture_table().record_table.is_empty());
 		assert!(gl.read_opengl_device("시험").borrow_format_support_cache(read_context_loss().1).support_table.is_empty());
+		assert_eq!(gl.read_opengl_device("시험").find_target_signature(render_target), None);
+		assert!(gl.read_opengl_device("시험").borrow_render_target_table().surface_table.is_empty());
 		assert_eq!(gl.get_limits().maximum_sample_count, 4);
 		GlContext::set_context_lost(false);
 	}

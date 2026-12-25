@@ -10,7 +10,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureShape, TextureUsage, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
 use crate::core::image::Image;
 use crate::graphics3d::texturequality::read_texture_level_count;
 use std::cell::RefCell;
@@ -59,23 +59,19 @@ pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<GlContext>> 
 //==============================================================================
 pub(crate) fn read_texture_pixels(gl: &GlContext, texture: GlTexture, width: u32, height: u32) -> Option<Vec<u8>> {
 	let mut pixels = vec![0u8; width as usize * height as usize * 4];
+	let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "TextureRead", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).ok()?;
+	let is_complete = gl.check_device_render_target(framebuffer).is_ok();
 	unsafe {
-		let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
-		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).ok()?;
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-		let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
 		if is_complete {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::PACK_ALIGNMENT, 1);
 			gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
 		}
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-		crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-		if !is_complete {
-			return None;
-		}
 	}
-	Some(pixels)
+	gl.delete_device_render_target(framebuffer);
+	is_complete.then_some(pixels)
 }
 
 //==============================================================================
@@ -340,9 +336,6 @@ impl ImageTextureCache {
 			entry.serial = serial;
 			entry.is_usable = unsafe { gl.is_texture(texture) };
 			entry.is_smoothing = true;
-			if entry.is_usable {
-				gl.note_outside_texture(texture, TextureShape::Flat, Some(create_image_sampler(true, false)));
-			}
 		}
 		if !entry.is_usable {
 			return None;

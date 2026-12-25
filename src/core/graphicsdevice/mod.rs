@@ -8,6 +8,8 @@
 mod buffertests;
 pub(crate) mod gldevice;
 #[cfg(all(test, target_os = "macos"))]
+mod rendertargettests;
+#[cfg(all(test, target_os = "macos"))]
 mod texturetests;
 pub mod types;
 
@@ -83,16 +85,31 @@ pub trait GraphicsDevice {
 	/// 정점 묶음 지우기.
 	fn delete_vertex_input(&self, vertex_input: VertexInputHandle);
 
-	/// 렌더 판 짓기.
+	/// 표면 짓기. (멀티샘플 판과 셰이더가 읽지 않는 깊이 판, 내용은 정해지지 않는다)
+	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String>;
+
+	/// 표면의 실제 표본 수. (청한 수를 그대로 받지 않는 기기는 더 크게 짓는다. 처음 물을 때 한 번 읽는다, 멀티샘플이 아니면 1)
+	fn read_surface_sample_count(&self, surface: SurfaceHandle) -> u32;
+
+	/// 표면 지우기.
+	fn delete_surface(&self, surface: SurfaceHandle);
+
+	/// 렌더 판 짓기. (그릴 수 있는 짝인지는 보지 않는다, 물러설 길이 있는 쪽이 check_render_target 으로 묻는다)
 	fn create_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String>;
 
-	/// 판에 붙은 텍스처의 단계와 면 바꾸기. (attachment_index 는 색 판 번호)
-	fn set_render_target_view(&self, render_target: RenderTargetHandle, attachment_index: usize, view: &TextureView);
+	/// 기기가 그 판의 붙인 것들에 그릴 수 있는지. (없으면 까닭)
+	/// - GL 은 GPU 를 기다릴 수 있다. 지은 뒤 한 번만 묻고, 프레임마다 묻지 않는다.
+	fn check_render_target(&self, render_target: RenderTargetHandle) -> Result<(), String>;
+
+	/// 색 판에 붙은 텍스처의 단계와 면 바꾸기. (attachment_index 는 색 판 번호, None 이면 뗀다)
+	fn set_render_target_view(&self, render_target: RenderTargetHandle, attachment_index: usize, view: Option<&TextureView>);
 
 	/// 판의 꼴. (형식과 표본 수, None 이면 화면)
+	/// - 장치가 지은 판은 기억으로 답한다. 화면은 처음 물을 때 한 번 읽고 기억한다.
+	/// - 장치가 모르는 판(게임이 GL 로 지은 것, OpenGL 장치에만 있다)은 부를 때마다 GL 에 물어 답하므로 GPU 를 기다릴 수 있다.
 	fn read_target_signature(&self, render_target: Option<RenderTargetHandle>) -> TargetSignature;
 
-	/// 렌더 판 지우기. (붙은 텍스처는 그대로 둔다)
+	/// 렌더 판 지우기. (붙은 텍스처와 표면은 그대로 둔다)
 	fn delete_render_target(&self, render_target: RenderTargetHandle);
 
 	// 셰이더와 파이프라인.

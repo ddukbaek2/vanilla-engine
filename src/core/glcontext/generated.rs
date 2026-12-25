@@ -1,7 +1,7 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 108 개)을 뺀 333 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 117 개)을 뺀 324 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
@@ -1676,139 +1676,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn flush(&self) {
 		unsafe { self.read_opengl("flush").flush() }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `renderbuffer_target`: glow 의 같은 인자.
-	/// - `renderbuffer`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_renderbuffer(&self, target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: Option<glow::Renderbuffer>) {
-		unsafe { self.read_opengl("framebuffer_renderbuffer").framebuffer_renderbuffer(target, attachment, renderbuffer_target, renderbuffer) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_texture(&self, target: u32, attachment: u32, texture: Option<glow::Texture>, level: i32) {
-		unsafe { self.read_opengl("framebuffer_texture").framebuffer_texture(target, attachment, texture, level) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture_target`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_texture_2d(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32) {
-		unsafe { self.read_opengl("framebuffer_texture_2d").framebuffer_texture_2d(target, attachment, texture_target, texture, level) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture_target`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `samples`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_texture_2d_multisample(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32, samples: i32) {
-		unsafe { self.read_opengl("framebuffer_texture_2d_multisample").framebuffer_texture_2d_multisample(target, attachment, texture_target, texture, level, samples) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture_target`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `layer`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_texture_3d(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
-		unsafe { self.read_opengl("framebuffer_texture_3d").framebuffer_texture_3d(target, attachment, texture_target, texture, level, layer) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `layer`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn framebuffer_texture_layer(&self, target: u32, attachment: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
-		unsafe { self.read_opengl("framebuffer_texture_layer").framebuffer_texture_layer(target, attachment, texture, level, layer) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `framebuffer`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `renderbuffer_target`: glow 의 같은 인자.
-	/// - `renderbuffer`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn named_framebuffer_renderbuffer(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, renderbuffer_target: u32, renderbuffer: Option<glow::Renderbuffer>) {
-		unsafe { self.read_opengl("named_framebuffer_renderbuffer").named_framebuffer_renderbuffer(framebuffer, attachment, renderbuffer_target, renderbuffer) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `framebuffer`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn named_framebuffer_texture(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, texture: Option<glow::Texture>, level: i32) {
-		unsafe { self.read_opengl("named_framebuffer_texture").named_framebuffer_texture(framebuffer, attachment, texture, level) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `framebuffer`: glow 의 같은 인자.
-	/// - `attachment`: glow 의 같은 인자.
-	/// - `texture`: glow 의 같은 인자.
-	/// - `level`: glow 의 같은 인자.
-	/// - `layer`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn named_framebuffer_texture_layer(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
-		unsafe { self.read_opengl("named_framebuffer_texture_layer").named_framebuffer_texture_layer(framebuffer, attachment, texture, level, layer) }
 	}
 
 	//==============================================================================

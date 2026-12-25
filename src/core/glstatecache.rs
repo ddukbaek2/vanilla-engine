@@ -337,11 +337,16 @@ pub(crate) unsafe fn bind_framebuffer(gl: &GlContext, target: u32, framebuffer: 
 /// 프레임 버퍼를 그대로 묶기. (화면 판으로 돌리지 않는다, None 이면 진짜 기본 프레임 버퍼(창, 캔버스), 화면 판을 창에 풀 때 쓴다)
 #[inline]
 pub(crate) unsafe fn bind_exact_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
-	let context = gl.read_opengl("bind_framebuffer");
-	note_call(|| format!("bind_framebuffer(0x{:X}, {:?})", target, framebuffer));
 	unsafe {
-		context.bind_framebuffer(target, framebuffer);
+		gl.read_opengl("bind_framebuffer").bind_framebuffer(target, framebuffer);
 	}
+	note_framebuffer_bound(gl, target, framebuffer);
+}
+
+/// 묶은 프레임 버퍼 적기. (bind_exact_framebuffer 와, 장치가 판을 짓고 고치느라 묶은 것을 GlContext 의 앞단이 알릴 때, None 이면 진짜 기본 프레임 버퍼)
+#[inline]
+pub(crate) fn note_framebuffer_bound(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
+	note_call(|| format!("bind_framebuffer(0x{:X}, {:?})", target, framebuffer));
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return;
@@ -369,25 +374,46 @@ pub(crate) unsafe fn bind_exact_framebuffer(gl: &GlContext, target: u32, framebu
 /// 프레임 버퍼 만들기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
 #[inline]
 pub(crate) unsafe fn create_framebuffer(gl: &GlContext) -> Result<GlFramebuffer, String> {
-	let context = gl.read_opengl("create_framebuffer");
+	let framebuffer = unsafe { gl.read_opengl("create_framebuffer").create_framebuffer() }?;
+	note_framebuffer_created(gl, framebuffer);
+	Ok(framebuffer)
+}
+
+/// 새로 지은 프레임 버퍼 적기. (create_framebuffer 와, 장치가 지은 판을 GlContext 의 앞단이 알릴 때)
+#[inline]
+pub(crate) fn note_framebuffer_created(gl: &GlContext, framebuffer: GlFramebuffer) {
 	note_call(|| String::from("create_framebuffer()"));
-	let framebuffer = unsafe { context.create_framebuffer() }?;
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_framebuffer_set.borrow_mut().remove(&framebuffer);
 		}
 	});
-	Ok(framebuffer)
 }
 
-/// 프레임 버퍼 지우기. (원본 deleteFramebuffer, 묶인 것을 지우면 GL 이 기본 프레임 버퍼로 되돌린다)
+/// 그리기에 그 프레임 버퍼가 묶였는지. (모르면 거짓, 화면 판도 진짜 프레임 버퍼 그대로 견준다)
+#[inline]
+pub(crate) fn is_draw_framebuffer_bound(gl: &GlContext, framebuffer: GlFramebuffer) -> bool {
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.draw_framebuffer.get() == Some(Some(framebuffer))))
+}
+
+/// 대상에 묶인 진짜 프레임 버퍼. (화면 판을 None 으로 바꾸지 않는다, 모르면 None, 기본 프레임 버퍼면 Some(None), GL 에 묻지 않는다)
+#[inline]
+pub(crate) fn find_bound_framebuffer(gl: &GlContext, target: u32) -> Option<Option<GlFramebuffer>> {
+	with_state_cache(gl, |state_cache| {
+		state_cache.and_then(|state_cache| if target == glow::READ_FRAMEBUFFER { state_cache.read_framebuffer.get() } else { state_cache.draw_framebuffer.get() })
+	})
+}
+
+/// 프레임 버퍼 지우기. (원본 deleteFramebuffer, 묶인 것을 지우면 GL 이 기본 프레임 버퍼로 되돌린다, 장치의 지우기를 거친다)
 #[inline]
 pub(crate) unsafe fn delete_framebuffer(gl: &GlContext, framebuffer: GlFramebuffer) {
-	let context = gl.read_opengl("delete_framebuffer");
+	gl.delete_device_render_target(framebuffer);
+}
+
+/// 지운 프레임 버퍼 적기. (GlContext 의 앞단이 장치로 지운 뒤 알린다)
+#[inline]
+pub(crate) fn note_framebuffer_deleted(gl: &GlContext, framebuffer: GlFramebuffer) {
 	note_call(|| format!("delete_framebuffer({:?})", framebuffer));
-	unsafe {
-		context.delete_framebuffer(framebuffer);
-	}
 	with_state_cache(gl, |state_cache| {
 		let Some(state_cache) = state_cache else {
 			return;

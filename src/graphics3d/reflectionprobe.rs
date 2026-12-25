@@ -902,9 +902,7 @@ impl ReflectionProbeGroup {
 			capture_target.destroy(gl);
 		}
 		if let Some(texture) = state.texture.take() {
-			unsafe {
-				glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 		}
 		state.layer_count.set(0);
 	}
@@ -949,16 +947,14 @@ impl ReflectionProbeGroup {
 				glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, Some(texture));
 				for layer in 0..previous_layer_count {
 					for level in 0..level_count {
-						gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(previous_texture), level, layer);
+						state.cube_map_filter.attach_view(gl, previous_texture, level, layer as u32);
 						gl.copy_tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, level, 0, 0, layer, 0, 0, size >> level, size >> level);
 					}
 				}
 				glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, None);
 			}
 			state.cube_map_filter.end_pass(gl);
-			unsafe {
-				glstatecache::delete_texture(gl, previous_texture);
-			}
+			gl.delete_device_texture(previous_texture);
 		}
 		Ok(previous_layer_count)
 	}

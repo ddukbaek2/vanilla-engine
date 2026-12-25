@@ -4,8 +4,9 @@
 //!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
 //! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
-//! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임과 아직 옮기지 않은 렌더 판이 쓴다.
+//! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임과 아직 옮기지 않은 후처리의 판이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
+//!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
@@ -19,7 +20,7 @@ use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, SamplerDescriptor, SamplerHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -1362,18 +1363,6 @@ impl GlContext {
 	}
 
 	//==============================================================================
-	/// 장치 밖에서 GL 로 지은 텍스처의 꼴과 지금 샘플러 알리기. (아직 GL 함수로 짓는 렌더 판의 텍스처를 앞단 함수로 고치기 전에)
-	///
-	/// # 인자
-	/// - `texture`: 텍스처.
-	/// - `shape`: 꼴.
-	/// - `sampler`: 지금 걸린 샘플러. (모르면 None)
-	//==============================================================================
-	pub(crate) fn note_outside_texture(&self, texture: GlTexture, shape: TextureShape, sampler: Option<SamplerDescriptor>) {
-		self.read_opengl_device("note_outside_texture").note_outside_texture(texture, shape, sampler);
-	}
-
-	//==============================================================================
 	/// 지금 묶인 TEXTURE_2D 에 저장소와 바이트를 새로 정하기. (게임이 GL 로 짓고 묶은 텍스처, OpenGL 장치에만 있는 길)
 	///
 	/// # 인자
@@ -1695,6 +1684,381 @@ impl GlContext {
 }
 
 //==============================================================================
+// 표면과 렌더 판의 앞단. (엔진이 부른다, 그래픽 장치로 하고 상태 캐시와 GPU 메모리 셈에 알린다)
+// - 판을 짓거나 면을 바꾸거나 살핀 뒤에 그리기에 묶인 판은 정해지지 않는다. (OpenGL 장치는 그 판을 그리기에 묶은 채 둔다) 앞의 판에 이어 그릴 코드는 먼저 읽어 둔 것을 bind_framebuffer 로 되돌려 묶는다.
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 표면 짓기. (멀티샘플 판과 셰이더가 읽지 않는 깊이 판)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 표면. (형식, 크기, 표본 수)
+	///
+	/// # 돌려줌
+	/// 지은 표면. (다 쓰면 delete_device_surface) 짓지 못하면 까닭.
+	//==============================================================================
+	#[track_caller]
+	pub(crate) fn create_device_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
+		let surface = match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.create_surface(descriptor)?
+			}
+		};
+		if gpumemorytracker::is_enabled() {
+			gpumemorytracker::register(GpuMemoryKey::Renderbuffer(surface), GpuMemoryKind::Renderbuffer);
+			let [width, height] = descriptor.size.map(|length| (length as i32).max(0) as u64);
+			let byte_count = width * height * gpumemorytracker::read_format_byte_count(gldevice::read_internal_format(descriptor.format), 0) * descriptor.sample_count.max(1) as u64;
+			gpumemorytracker::set_bytes(GpuMemoryKey::Renderbuffer(surface), None, byte_count);
+		}
+		Ok(surface)
+	}
+
+	//==============================================================================
+	/// 표면의 실제 표본 수. (기기가 청한 수보다 크게 지을 수 있다, 처음 물을 때 GPU 를 기다릴 수 있다)
+	///
+	/// # 인자
+	/// - `surface`: 표면.
+	///
+	/// # 돌려줌
+	/// 표본 수. (멀티샘플이 아니면 1)
+	//==============================================================================
+	pub(crate) fn read_device_surface_sample_count(&self, surface: SurfaceHandle) -> u32 {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.read_surface_sample_count(surface)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 표면 지우기. (붙은 판을 먼저 지운다)
+	///
+	/// # 인자
+	/// - `surface`: 표면.
+	//==============================================================================
+	pub(crate) fn delete_device_surface(&self, surface: SurfaceHandle) {
+		gpumemorytracker::unregister(GpuMemoryKey::Renderbuffer(surface));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_surface(surface);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 렌더 판 짓기. (붙이기만 하고 기기가 그릴 수 있는 짝인지는 보지 않는다, check_device_render_target 으로 묻는다)
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 판. (색 판과 깊이 판)
+	///
+	/// # 돌려줌
+	/// 지은 판. (다 쓰면 delete_device_render_target, 붙인 텍스처와 표면은 따로 지운다) 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn create_device_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<GlFramebuffer, String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let (render_target, bound_target) = device.create_render_target_with(descriptor)?;
+				glstatecache::note_framebuffer_created(self, render_target);
+				if let Some(bound_target) = bound_target {
+					glstatecache::note_framebuffer_bound(self, bound_target, Some(render_target));
+				}
+				Ok(render_target)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 기기가 그 판에 그릴 수 있는지. (GPU 를 기다릴 수 있다, 물러설 길이 있는 쪽이 지은 뒤 한 번만 묻는다)
+	///
+	/// # 인자
+	/// - `render_target`: 판.
+	///
+	/// # 돌려줌
+	/// 그릴 수 없으면 까닭. (판은 부르는 쪽이 지운다)
+	//==============================================================================
+	pub(crate) fn check_device_render_target(&self, render_target: GlFramebuffer) -> Result<(), String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let result = device.check_render_target_with(render_target, glstatecache::is_draw_framebuffer_bound(self, render_target));
+				glstatecache::note_framebuffer_bound(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
+				result
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 색 판에 붙은 텍스처의 단계와 면 바꾸기. (이미 그리기에 묶인 판이면 다시 묶지 않는다)
+	///
+	/// # 인자
+	/// - `render_target`: 판.
+	/// - `attachment_index`: 색 판 번호.
+	/// - `view`: 붙일 텍스처의 한 장. (None 이면 뗀다)
+	//==============================================================================
+	pub(crate) fn set_device_render_target_view(&self, render_target: GlFramebuffer, attachment_index: usize, view: Option<&TextureView>) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				let is_bound = glstatecache::is_draw_framebuffer_bound(self, render_target);
+				device.set_render_target_view_with(render_target, attachment_index, view, is_bound);
+				if !is_bound {
+					glstatecache::note_framebuffer_bound(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 판의 꼴. (형식과 표본 수, 장치가 지은 판은 기억으로 답하고, 창은 처음 한 번, 게임이 GL 로 지은 판은 부를 때마다 GPU 를 기다릴 수 있다)
+	///
+	/// # 인자
+	/// - `render_target`: 판. (None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	///
+	/// # 돌려줌
+	/// 판의 꼴.
+	//==============================================================================
+	pub(crate) fn read_device_target_signature(&self, render_target: Option<GlFramebuffer>) -> TargetSignature {
+		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.read_target_signature(render_target)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지금 그리는 판의 첫 색 판을 떠 올 텍스처의 형식. (장치가 지은 판은 기억으로 답한다)
+	/// - 창과 게임이 GL 로 지은 판은 GL 에 둘만 묻고, 엔진의 표에 없는 형식이면 실수인지와 알파가 있는지로 가장 가까운 형식을 준다.
+	///
+	/// # 인자
+	/// - `render_target`: 지금 그리기에 묶인 판. (None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	///
+	/// # 돌려줌
+	/// 형식.
+	//==============================================================================
+	pub(crate) fn read_current_color_format(&self, render_target: Option<GlFramebuffer>) -> TextureFormat {
+		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				render_target.and_then(|render_target| device.find_target_signature(render_target)).and_then(|signature| signature.colors[0]).unwrap_or_else(|| device.read_bound_color_format(render_target.is_none()))
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지금 그리는 판의 표본 수. (장치가 지은 판은 기억으로 답하고, 창과 게임이 GL 로 지은 판은 GL 에 하나만 묻는다)
+	///
+	/// # 인자
+	/// - `render_target`: 지금 그리기에 묶인 판. (None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	///
+	/// # 돌려줌
+	/// 표본 수. (멀티샘플이 아니면 1)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn read_current_sample_count(&self, render_target: Option<GlFramebuffer>) -> u8 {
+		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				render_target.and_then(|render_target| device.find_target_signature(render_target)).map_or_else(|| device.read_bound_sample_count(), |signature| signature.sample_count)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 렌더 판 지우기. (묶여 있던 자리는 진짜 기본 프레임버퍼가 된다)
+	///
+	/// # 인자
+	/// - `render_target`: 판.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn delete_device_render_target(&self, render_target: GlFramebuffer) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_render_target(render_target);
+			}
+		}
+		glstatecache::note_framebuffer_deleted(self, render_target);
+	}
+
+	//==============================================================================
+	/// 게임이 GL 로 판에 붙인 것을 바꿨을 때 장치가 기억한 그 판의 꼴 지우기. (어느 판이 묶였는지 모르면 모든 판의 기억을 지운다, GL 에 묻지 않는다)
+	///
+	/// # 인자
+	/// - `target`: 판을 묶은 대상.
+	//==============================================================================
+	fn forget_bound_target_signature(&self, target: u32) {
+		match glstatecache::find_bound_framebuffer(self, target) {
+			Some(Some(framebuffer)) => {
+				self.read_opengl_device("framebuffer_texture").forget_target_signature(Some(framebuffer));
+			}
+			Some(None) => {
+			}
+			None => {
+				self.read_opengl_device("framebuffer_texture").forget_target_signature(None);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `renderbuffer_target`: glow 의 같은 인자.
+	/// - `renderbuffer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_renderbuffer(&self, target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: Option<glow::Renderbuffer>) {
+		unsafe {
+			self.read_opengl("framebuffer_renderbuffer").framebuffer_renderbuffer(target, attachment, renderbuffer_target, renderbuffer);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_texture(&self, target: u32, attachment: u32, texture: Option<glow::Texture>, level: i32) {
+		unsafe {
+			self.read_opengl("framebuffer_texture").framebuffer_texture(target, attachment, texture, level);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture_target`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_texture_2d(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32) {
+		unsafe {
+			self.read_opengl("framebuffer_texture_2d").framebuffer_texture_2d(target, attachment, texture_target, texture, level);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture_target`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `samples`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_texture_2d_multisample(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32, samples: i32) {
+		unsafe {
+			self.read_opengl("framebuffer_texture_2d_multisample").framebuffer_texture_2d_multisample(target, attachment, texture_target, texture, level, samples);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture_target`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `layer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_texture_3d(&self, target: u32, attachment: u32, texture_target: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
+		unsafe {
+			self.read_opengl("framebuffer_texture_3d").framebuffer_texture_3d(target, attachment, texture_target, texture, level, layer);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `layer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn framebuffer_texture_layer(&self, target: u32, attachment: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
+		unsafe {
+			self.read_opengl("framebuffer_texture_layer").framebuffer_texture_layer(target, attachment, texture, level, layer);
+		}
+		self.forget_bound_target_signature(target);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `framebuffer`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `renderbuffer_target`: glow 의 같은 인자.
+	/// - `renderbuffer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn named_framebuffer_renderbuffer(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, renderbuffer_target: u32, renderbuffer: Option<glow::Renderbuffer>) {
+		unsafe {
+			self.read_opengl("named_framebuffer_renderbuffer").named_framebuffer_renderbuffer(framebuffer, attachment, renderbuffer_target, renderbuffer);
+		}
+		self.read_opengl_device("named_framebuffer_renderbuffer").forget_target_signature(framebuffer);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `framebuffer`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn named_framebuffer_texture(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, texture: Option<glow::Texture>, level: i32) {
+		unsafe {
+			self.read_opengl("named_framebuffer_texture").named_framebuffer_texture(framebuffer, attachment, texture, level);
+		}
+		self.read_opengl_device("named_framebuffer_texture").forget_target_signature(framebuffer);
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `framebuffer`: glow 의 같은 인자.
+	/// - `attachment`: glow 의 같은 인자.
+	/// - `texture`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `layer`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn named_framebuffer_texture_layer(&self, framebuffer: Option<glow::Framebuffer>, attachment: u32, texture: Option<glow::Texture>, level: i32, layer: i32) {
+		unsafe {
+			self.read_opengl("named_framebuffer_texture_layer").named_framebuffer_texture_layer(framebuffer, attachment, texture, level, layer);
+		}
+		self.read_opengl_device("named_framebuffer_texture_layer").forget_target_signature(framebuffer);
+	}
+}
+
+//==============================================================================
 /// 자리를 잡은 단계마다 GPU 메모리 셈에 바이트 적기.
 //==============================================================================
 fn track_texture_levels(texture: GlTexture, descriptor: &TextureDescriptor) {
@@ -1742,8 +2106,7 @@ impl GlContext {
 	/// - `renderbuffer`: 지울 렌더버퍼.
 	//==============================================================================
 	pub unsafe fn delete_renderbuffer(&self, renderbuffer: glow::Renderbuffer) {
-		gpumemorytracker::unregister(GpuMemoryKey::Renderbuffer(renderbuffer));
-		unsafe { self.read_opengl("delete_renderbuffer").delete_renderbuffer(renderbuffer) }
+		self.delete_device_surface(renderbuffer);
 	}
 
 	//==============================================================================

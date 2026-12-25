@@ -23,6 +23,8 @@ pub type BufferHandle = GlBuffer;
 pub type VertexInputHandle = GlVertexArray;
 /// 프로그램의 손잡이.
 pub type ProgramHandle = GlProgram;
+/// 표면의 손잡이. (셰이더가 읽지 않는 판)
+pub type SurfaceHandle = <glow::Context as glow::HasContext>::Renderbuffer;
 /// 렌더 판의 손잡이.
 pub type RenderTargetHandle = GlFramebuffer;
 /// GPU 시간 재기의 손잡이.
@@ -58,7 +60,7 @@ macro_rules! implement_device_handle {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-implement_device_handle!(NativeTexture, NativeSampler, NativeBuffer, NativeVertexArray, NativeProgram, NativeFramebuffer, NativeQuery);
+implement_device_handle!(NativeTexture, NativeSampler, NativeBuffer, NativeVertexArray, NativeProgram, NativeRenderbuffer, NativeFramebuffer, NativeQuery);
 
 //==============================================================================
 /// 텍스처와 판의 형식. (엔진이 쓰는 것 모두)
@@ -114,6 +116,20 @@ impl TextureFormat {
 	}
 
 	//==============================================================================
+	/// 깊이 형식인지. (스텐실이 붙은 것도, 판의 깊이 자리에 붙인다)
+	//==============================================================================
+	pub const fn is_depth(self) -> bool {
+		matches!(self, TextureFormat::Depth16 | TextureFormat::Depth24 | TextureFormat::Depth24Stencil8)
+	}
+
+	//==============================================================================
+	/// 스텐실이 붙은 형식인지.
+	//==============================================================================
+	pub const fn has_stencil(self) -> bool {
+		matches!(self, TextureFormat::Depth24Stencil8)
+	}
+
+	//==============================================================================
 	/// 행 하나의 바이트. (행 사이에 빈틈이 없을 때, 압축 형식은 블록 한 줄)
 	//==============================================================================
 	pub fn compute_row_byte_count(self, width: u32) -> usize {
@@ -155,7 +171,7 @@ pub struct TextureUsage {
 	pub is_render_target: bool,
 	/// 복사나 읽기의 원본, 대상이 된다.
 	pub is_copied: bool,
-	/// 0 단계 아래를 generate_mipmap 으로 짓는다. (GL 은 이때 단계의 자리도 잡으므로, 지을 때 0 단계만 잡는다)
+	/// 0 단계 아래를 generate_mipmap 으로 짓는다. (GL 은 이때 단계의 자리도 잡으므로, 지을 때 0 단계만 잡는다. 렌더 판에 붙이는 텍스처는 아래 단계에도 그릴 수 있어 모두 잡는다)
 	pub is_mipmap_generated: bool,
 }
 
@@ -253,7 +269,7 @@ pub struct TextureDescriptor<'a> {
 	pub size: [u32; 2],
 	/// 밉 단계 수.
 	pub level_count: u32,
-	/// 표본 수. (1 보다 크면 멀티샘플 판, GL 은 렌더버퍼로 짓는다)
+	/// 표본 수. (1 만 받는다, 멀티샘플 판은 SurfaceDescriptor 로 짓는다)
 	pub sample_count: u32,
 	/// 쓰임.
 	pub usage: TextureUsage,
@@ -291,6 +307,22 @@ impl<'a> TextureDescriptor<'a> {
 			is_storage_immutable: false,
 			initial_data: None,
 		}
+	}
+
+	//==============================================================================
+	/// 렌더 판에 붙이고 셰이더가 읽는 2D 한 장. (밉맵 없음, 나머지 칸은 구조체 갱신 문법으로 바꾼다)
+	///
+	/// # 인자
+	/// - `label`: 이름.
+	/// - `format`: 형식.
+	/// - `size`: 가로와 세로. (픽셀)
+	/// - `sampler`: 텍스처에 붙은 샘플러.
+	///
+	/// # 돌려줌
+	/// 지을 텍스처.
+	//==============================================================================
+	pub const fn new_target_plane(label: &'a str, format: TextureFormat, size: [u32; 2], sampler: SamplerDescriptor) -> TextureDescriptor<'a> {
+		TextureDescriptor { usage: TextureUsage { is_sampled: true, is_render_target: true, is_copied: false, is_mipmap_generated: false }, ..TextureDescriptor::new_plane(label, format, size, sampler) }
 	}
 }
 
@@ -561,6 +593,22 @@ impl VertexInputBuilder {
 }
 
 //==============================================================================
+/// 지을 표면. (그리기만 하고 셰이더가 읽지 않는 판, 멀티샘플 색과 깊이, 읽지 않는 깊이)
+/// - GL 은 렌더버퍼로 짓는다. Metal 과 DirectX 12 에서는 셰이더가 읽지 않는 텍스처 하나다.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceDescriptor<'a> {
+	/// 이름. (디버그 도구에 보인다)
+	pub label: &'a str,
+	/// 형식.
+	pub format: TextureFormat,
+	/// 가로와 세로. (픽셀)
+	pub size: [u32; 2],
+	/// 표본 수. (1 이면 멀티샘플이 아니다. 받는 수는 FormatSupport 의 sample_counts, 실제로 지은 수는 read_surface_sample_count)
+	pub sample_count: u32,
+}
+
+//==============================================================================
 /// 판에 붙일 텍스처의 한 장.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,21 +617,51 @@ pub struct TextureView {
 	pub texture: TextureHandle,
 	/// 밉 단계.
 	pub level: u32,
-	/// 큐브의 면, 배열의 층.
+	/// 큐브의 면, 배열의 층, 3D 의 깊이.
 	pub layer: u32,
 }
 
 //==============================================================================
+/// 렌더 판에 붙일 것.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderTargetAttachment {
+	/// 텍스처의 한 장.
+	Texture(TextureView),
+	/// 표면.
+	Surface(SurfaceHandle),
+}
+
+impl RenderTargetAttachment {
+	//==============================================================================
+	/// 2D 텍스처의 0 단계.
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	///
+	/// # 돌려줌
+	/// 붙일 것.
+	//==============================================================================
+	pub const fn new_plane(texture: TextureHandle) -> RenderTargetAttachment {
+		RenderTargetAttachment::Texture(TextureView { texture, level: 0, layer: 0 })
+	}
+}
+
+/// 한 판의 색 판 수의 끝. (기기의 한도는 DeviceLimits 의 maximum_color_attachments 다)
+pub const MAXIMUM_COLOR_ATTACHMENT_COUNT: usize = 8;
+
+//==============================================================================
 /// 지을 렌더 판. (GL 의 프레임버퍼)
+/// - 붙인 텍스처와 표면은 판의 것이 아니다. 여러 판이 나눠 붙여도 되고, 지우는 것은 지은 쪽이 한다.
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct RenderTargetDescriptor<'a> {
 	/// 이름. (디버그 도구에 보인다)
 	pub label: &'a str,
-	/// 색 판. (넷까지)
-	pub colors: &'a [TextureView],
+	/// 색 판. (셰이더 출력의 차례, None 은 비워 두고 그리기 전에 set_render_target_view 로 붙이는 자리, 빈 목록이면 깊이만 그리는 판)
+	pub colors: &'a [Option<RenderTargetAttachment>],
 	/// 깊이와 스텐실 판. (없으면 None)
-	pub depth_stencil: Option<TextureView>,
+	pub depth_stencil: Option<RenderTargetAttachment>,
 }
 
 //==============================================================================
@@ -770,12 +848,17 @@ pub struct RenderState {
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetSignature {
-	/// 색 판의 형식.
-	pub colors: [Option<TextureFormat>; 4],
+	/// 색 판의 형식. (붙인 것이 없거나 엔진의 표에 없는 형식이면 None)
+	pub colors: [Option<TextureFormat>; MAXIMUM_COLOR_ATTACHMENT_COUNT],
 	/// 깊이와 스텐실 판의 형식.
 	pub depth_stencil: Option<TextureFormat>,
-	/// 표본 수.
+	/// 표본 수. (멀티샘플이 아니면 1)
 	pub sample_count: u8,
+}
+
+impl TargetSignature {
+	/// 붙인 것이 없는 판.
+	pub const EMPTY: TargetSignature = TargetSignature { colors: [None; MAXIMUM_COLOR_ATTACHMENT_COUNT], depth_stencil: None, sample_count: 1 };
 }
 
 //==============================================================================
@@ -827,9 +910,9 @@ pub struct PassDescriptor<'a> {
 	/// 그릴 판. (None 이면 화면)
 	pub target: Option<RenderTargetHandle>,
 	/// 색 판마다 여닫을 때 하는 일.
-	pub color_actions: [(LoadAction, StoreAction); 4],
+	pub color_actions: [(LoadAction, StoreAction); MAXIMUM_COLOR_ATTACHMENT_COUNT],
 	/// 색 판마다 비우는 색.
-	pub clear_colors: [[f32; 4]; 4],
+	pub clear_colors: [[f32; 4]; MAXIMUM_COLOR_ATTACHMENT_COUNT],
 	/// 깊이 판을 여닫을 때 하는 일.
 	pub depth_actions: (LoadAction, StoreAction),
 	/// 스텐실 판을 여닫을 때 하는 일.

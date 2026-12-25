@@ -10,6 +10,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
 use crate::core::graphic::{read_framebuffer_binding, read_program_binding, read_texture_binding, read_vertex_array_binding, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureShape, TextureUsage, TextureView, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::proceduralsky::{procedural_sky_glsl, PROCEDURAL_SKY_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
@@ -229,13 +230,14 @@ impl CubeMapFilter {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext) -> Result<CubeMapFilter, String> {
+		// 그릴 면은 그리기마다 붙인다.
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "CubeMapFilter", colors: &[None], depth_stencil: None })?;
+		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
+		#[cfg(not(target_arch = "wasm32"))]
 		unsafe {
-			let framebuffer = glstatecache::create_framebuffer(gl)?;
-			let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
-			#[cfg(not(target_arch = "wasm32"))]
 			glstatecache::enable(gl, glow::TEXTURE_CUBE_MAP_SEAMLESS);
-			Ok(CubeMapFilter { framebuffer, vertex_array, program_list: RefCell::new([const { None }; FILTER_PROGRAM_COUNT]), saved_state: RefCell::new(None) })
 		}
+		Ok(CubeMapFilter { framebuffer, vertex_array, program_list: RefCell::new([const { None }; FILTER_PROGRAM_COUNT]), saved_state: RefCell::new(None) })
 	}
 
 	//==============================================================================
@@ -247,10 +249,8 @@ impl CubeMapFilter {
 				program.destroy(gl);
 			}
 		}
-		unsafe {
-			glstatecache::delete_framebuffer(gl, self.framebuffer);
-			gl.delete_device_vertex_input(self.vertex_array);
-		}
+		gl.delete_device_render_target(self.framebuffer);
+		gl.delete_device_vertex_input(self.vertex_array);
 	}
 
 	//==============================================================================
@@ -303,22 +303,7 @@ impl CubeMapFilter {
 	/// 빈 큐브 텍스처 짓기. (밉까지 자리를 잡고 쌍선형과 밉 사이 섞기, 가장자리 막기, is_float 면 RGBA16F, 아니면 SRGB8_ALPHA8)
 	//==============================================================================
 	pub(crate) fn create_cube_texture(gl: &GlContext, size: i32, level_count: i32, is_float: bool) -> Result<GlTexture, String> {
-		unsafe {
-			let texture = glstatecache::create_texture(gl)?;
-			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, Some(texture));
-			let (internal_format, component_type) = if is_float { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::SRGB8_ALPHA8, glow::UNSIGNED_BYTE) };
-			for level in 0..level_count {
-				for face in 0..6 {
-					gl.tex_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, level, internal_format as i32, size >> level, size >> level, 0, glow::RGBA, component_type, glow::PixelUnpackData::Slice(None));
-				}
-			}
-			gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP, glow::TEXTURE_MAX_LEVEL, level_count - 1);
-			gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			Ok(texture)
-		}
+		create_filtered_texture(gl, "FilteredCube", TextureShape::Cube, size, level_count, is_float, MipmapFilter::Linear)
 	}
 
 	//==============================================================================
@@ -354,7 +339,7 @@ impl CubeMapFilter {
 			return;
 		};
 		unsafe {
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X, None, 0);
+			gl.set_device_render_target_view(self.framebuffer, 0, None);
 			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, saved_state.framebuffer);
 			glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
 			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, None);
@@ -376,13 +361,20 @@ impl CubeMapFilter {
 		self.use_filter_program(gl, filter_program, |program| {
 			write_uniforms(program);
 			let size = (target.size >> target.level).max(1);
+			self.attach_view(gl, target.texture, target.level, target.face);
 			unsafe {
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X + target.face, Some(target.texture), target.level);
 				glstatecache::viewport(gl, 0, 0, size, size);
 				gl.uniform_1_i32(program.get_uniform_location(gl, "face").as_ref(), target.face as i32);
 				glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
 			}
 		})
+	}
+
+	//==============================================================================
+	/// 그리거나 읽을 텍스처의 한 장 붙이기. (begin_pass 와 end_pass 사이에서, layer 는 큐브의 면이나 배열의 층)
+	//==============================================================================
+	pub(crate) fn attach_view(&self, gl: &GlContext, texture: GlTexture, level: i32, layer: u32) {
+		gl.set_device_render_target_view(self.framebuffer, 0, Some(&TextureView { texture, level: level as u32, layer }));
 	}
 
 	//==============================================================================
@@ -426,21 +418,11 @@ impl CubeMapFilter {
 	/// 빈 팔면체 배열 텍스처 짓기. (원본 createOctahedralTexture, 층마다 거른 큐브 하나, 밉 하나 안은 쌍선형이고 밉 사이는 셰이더가 섞는다, 둘레의 한 텍셀 몫이 밉마다 다르다)
 	//==============================================================================
 	pub(crate) fn create_octahedral_texture(gl: &GlContext, size: i32, level_count: i32, layer_count: i32, is_float: bool) -> Result<GlTexture, String> {
+		let texture = create_filtered_texture(gl, "OctahedralArray", TextureShape::Array(layer_count as u32), size, level_count, is_float, MipmapFilter::Nearest)?;
 		unsafe {
-			let texture = glstatecache::create_texture(gl)?;
-			glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, Some(texture));
-			let (internal_format, component_type) = if is_float { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::SRGB8_ALPHA8, glow::UNSIGNED_BYTE) };
-			for level in 0..level_count {
-				gl.tex_image_3d(glow::TEXTURE_2D_ARRAY, level, internal_format as i32, size >> level, size >> level, layer_count, 0, glow::RGBA, component_type, glow::PixelUnpackData::Slice(None));
-			}
-			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAX_LEVEL, level_count - 1);
-			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
 			glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, None);
-			Ok(texture)
 		}
+		Ok(texture)
 	}
 
 	//==============================================================================
@@ -458,7 +440,7 @@ impl CubeMapFilter {
 					gl.uniform_4_f32_slice(program.get_uniform_location(gl, "filterSamples").as_ref(), filter_samples);
 					gl.uniform_1_i32(program.get_uniform_location(gl, "filterSampleCount").as_ref(), (filter_samples.len() / 4) as i32);
 				}
-				gl.framebuffer_texture_layer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, Some(target.texture), target.level, target.layer);
+				self.attach_view(gl, target.texture, target.level, target.layer as u32);
 				glstatecache::viewport(gl, 0, 0, size, size);
 				glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
 			}
@@ -510,13 +492,13 @@ impl CubeMapFilter {
 	}
 
 	//==============================================================================
-	/// 큐브의 여섯 면 읽기. (GPU 를 기다린다, 환경광 투영에 쓰는 작은 큐브만, 면마다 선형 RGBA, is_float 가 거짓이면 sRGB 를 풀어 돌려준다)
+	/// 큐브의 여섯 면 읽기. (begin_pass 와 end_pass 사이에서, GPU 를 기다린다, 환경광 투영에 쓰는 작은 큐브만, 면마다 선형 RGBA, is_float 가 거짓이면 sRGB 를 풀어 돌려준다)
 	//==============================================================================
-	pub(crate) fn read_faces(gl: &GlContext, texture: GlTexture, size: i32, level: i32, is_float: bool) -> Vec<Vec<f32>> {
+	pub(crate) fn read_faces(&self, gl: &GlContext, texture: GlTexture, size: i32, level: i32, is_float: bool) -> Vec<Vec<f32>> {
 		let value_count = (size * size * 4) as usize;
 		(0..6)
 			.map(|face| unsafe {
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, Some(texture), level);
+				self.attach_view(gl, texture, level, face);
 				if is_float {
 					let mut bytes = vec![0u8; value_count * 4];
 					gl.read_pixels(0, 0, size, size, glow::RGBA, glow::FLOAT, glow::PixelPackData::Slice(Some(&mut bytes)));
@@ -534,4 +516,20 @@ impl CubeMapFilter {
 			})
 			.collect()
 	}
+}
+
+//==============================================================================
+/// 거른 반사를 담을 빈 텍스처 짓기. (큐브나 층마다 팔면체 판, 모든 밉의 자리를 잡는다, 가장자리를 막고 쌍선형으로 읽는다, is_float 면 RGBA16F, 아니면 SRGB8_ALPHA8, 묶은 채 둔다)
+//==============================================================================
+fn create_filtered_texture(gl: &GlContext, label: &str, shape: TextureShape, size: i32, level_count: i32, is_float: bool, mipmap: MipmapFilter) -> Result<GlTexture, String> {
+	let format = if is_float { TextureFormat::Rgba16Float } else { TextureFormat::Rgba8UnormSrgb };
+	// 깊이 방향 감싸기는 GL 의 처음 값 그대로다. (큐브의 면 사이는 이어 거른다)
+	let sampler = SamplerDescriptor { wrap: [WrapMode::ClampToEdge, WrapMode::ClampToEdge, WrapMode::Repeat], level_range: [0, (level_count - 1) as u8], ..SamplerDescriptor::new(true, mipmap, WrapMode::ClampToEdge) };
+	gl.create_device_texture(&TextureDescriptor {
+		shape,
+		level_count: level_count as u32,
+		// 큐브는 거를 원본으로도 짓는다. (0 단계에 그리고 밉을 짓는다)
+		usage: TextureUsage { is_sampled: true, is_render_target: true, is_copied: false, is_mipmap_generated: shape == TextureShape::Cube },
+		..TextureDescriptor::new_plane(label, format, [size as u32, size as u32], sampler)
+	})
 }

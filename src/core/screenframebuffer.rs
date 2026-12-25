@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::ScreenMsaaResolvePath;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::core::shaderprogram::ShaderProgram;
@@ -41,7 +42,7 @@ struct ScreenResolveTarget {
 	/// 화면 판 높이. (픽셀)
 	screen_height: i32,
 	/// 색 형식. (화면 판과 같다)
-	color_internal_format: u32,
+	color_format: TextureFormat,
 	/// 푸는 판. (처음 쓸 때 짓는다)
 	resolve_framebuffer: Option<GlFramebuffer>,
 	/// 푸는 판의 색 텍스처. (멀티샘플 창에 얹을 때 읽는다)
@@ -61,30 +62,24 @@ impl ScreenResolveTarget {
 			return self.resolve_framebuffer;
 		}
 		self.destroy(gl);
+		let previous_draw_framebuffer = read_draw_framebuffer(gl);
+		let resolve_texture = create_color_texture(gl, self.color_format, self.screen_width, self.screen_height).ok()?;
+		self.resolve_texture = Some(resolve_texture);
+		let create_result = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenResolve", colors: &[Some(RenderTargetAttachment::new_plane(resolve_texture))], depth_stencil: None });
+		let Ok(resolve_framebuffer) = create_result else {
+			self.destroy(gl);
+			return None;
+		};
+		self.resolve_framebuffer = Some(resolve_framebuffer);
+		let check_result = gl.check_device_render_target(resolve_framebuffer);
 		unsafe {
-			let previous_draw_framebuffer = crate::core::glstatecache::read_draw_framebuffer(gl, || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING));
-			let resolve_framebuffer = crate::core::glstatecache::create_framebuffer(gl).ok()?;
-			let resolve_texture = match create_color_texture(gl, self.color_internal_format, self.screen_width, self.screen_height) {
-				Ok(resolve_texture) => {
-					resolve_texture
-				}
-				Err(_) => {
-					crate::core::glstatecache::delete_framebuffer(gl, resolve_framebuffer);
-					return None;
-				}
-			};
-			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-			gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(resolve_texture), 0);
-			let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);
-			self.resolve_framebuffer = Some(resolve_framebuffer);
-			self.resolve_texture = Some(resolve_texture);
-			self.resolve_width = self.screen_width;
-			self.resolve_height = self.screen_height;
-			if status != glow::FRAMEBUFFER_COMPLETE {
-				self.destroy(gl);
-				return None;
-			}
+		}
+		self.resolve_width = self.screen_width;
+		self.resolve_height = self.screen_height;
+		if check_result.is_err() {
+			self.destroy(gl);
+			return None;
 		}
 		self.resolve_framebuffer
 	}
@@ -103,7 +98,7 @@ impl ScreenResolveTarget {
 			return Some(resolve_framebuffer);
 		}
 		unsafe {
-			let previous_draw_framebuffer = crate::core::glstatecache::read_draw_framebuffer(gl, || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING));
+			let previous_draw_framebuffer = read_draw_framebuffer(gl);
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 			if is_scissor_test_enabled {
 				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
@@ -122,13 +117,11 @@ impl ScreenResolveTarget {
 	/// 푸는 판 지우기.
 	//==============================================================================
 	fn destroy(&mut self, gl: &GlContext) {
-		unsafe {
-			if let Some(resolve_framebuffer) = self.resolve_framebuffer.take() {
-				crate::core::glstatecache::delete_framebuffer(gl, resolve_framebuffer);
-			}
-			if let Some(resolve_texture) = self.resolve_texture.take() {
-				crate::core::glstatecache::delete_texture(gl, resolve_texture);
-			}
+		if let Some(resolve_framebuffer) = self.resolve_framebuffer.take() {
+			gl.delete_device_render_target(resolve_framebuffer);
+		}
+		if let Some(resolve_texture) = self.resolve_texture.take() {
+			gl.delete_device_texture(resolve_texture);
 		}
 		self.resolve_width = 0;
 		self.resolve_height = 0;
@@ -148,13 +141,13 @@ pub(crate) struct ScreenFramebuffer {
 	/// 창(캔버스) 기본 프레임 버퍼의 표본 수. (바라는 수가 이것과 같으면 판 없이 창에 그린다)
 	canvas_sample_count: i32,
 	/// 멀티샘플 색 렌더버퍼. (표본 수가 2 이상일 때)
-	color_renderbuffer: Option<glow::Renderbuffer>,
+	color_renderbuffer: Option<SurfaceHandle>,
 	/// 판의 색과 깊이 스텐실 포맷이 모두 받는 표본 수. (빈 목록이면 아직 못 읽었다, 색은 RGB8 로 묻는다, RGBA8 판도 같은 수를 받는다)
 	supported_sample_count_list: RefCell<Vec<i32>>,
 	/// 멀티샘플이 아닌 판의 색 텍스처. (멀티샘플 창에서 표본 수를 2 보다 작게 바랄 때)
 	color_texture: Option<GlTexture>,
 	/// 깊이 스텐실 렌더버퍼. (판과 같은 표본 수)
-	depth_stencil_renderbuffer: Option<glow::Renderbuffer>,
+	depth_stencil_renderbuffer: Option<SurfaceHandle>,
 	/// 판 너비. (픽셀)
 	width: i32,
 	/// 판 높이. (픽셀)
@@ -207,7 +200,7 @@ impl ScreenFramebuffer {
 				screen_framebuffer: None,
 				screen_width: 0,
 				screen_height: 0,
-				color_internal_format: glow::RGBA8,
+				color_format: TextureFormat::Rgba8Unorm,
 				resolve_framebuffer: None,
 				resolve_texture: None,
 				resolve_width: 0,
@@ -459,19 +452,17 @@ impl ScreenFramebuffer {
 	//==============================================================================
 	pub(crate) fn destroy_framebuffer(&mut self, gl: &GlContext) {
 		crate::core::glstatecache::set_screen_framebuffer(gl, None, None);
-		unsafe {
-			if let Some(framebuffer) = self.framebuffer.take() {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-			}
-			if let Some(color_renderbuffer) = self.color_renderbuffer.take() {
-				gl.delete_renderbuffer(color_renderbuffer);
-			}
-			if let Some(color_texture) = self.color_texture.take() {
-				crate::core::glstatecache::delete_texture(gl, color_texture);
-			}
-			if let Some(depth_stencil_renderbuffer) = self.depth_stencil_renderbuffer.take() {
-				gl.delete_renderbuffer(depth_stencil_renderbuffer);
-			}
+		if let Some(framebuffer) = self.framebuffer.take() {
+			gl.delete_device_render_target(framebuffer);
+		}
+		if let Some(color_renderbuffer) = self.color_renderbuffer.take() {
+			gl.delete_device_surface(color_renderbuffer);
+		}
+		if let Some(color_texture) = self.color_texture.take() {
+			gl.delete_device_texture(color_texture);
+		}
+		if let Some(depth_stencil_renderbuffer) = self.depth_stencil_renderbuffer.take() {
+			gl.delete_device_surface(depth_stencil_renderbuffer);
 		}
 		self.sample_count = 0;
 		let mut resolve_target = self.resolve_target.borrow_mut();
@@ -486,8 +477,8 @@ impl ScreenFramebuffer {
 		if !self.is_canvas_format_known {
 			self.read_canvas_format(gl);
 		}
-		let color_internal_format = self.resolve_target.borrow().color_internal_format;
-		let build_result = unsafe { create_screen_framebuffer(gl, width, height, sample_count, color_internal_format) };
+		let color_format = self.resolve_target.borrow().color_format;
+		let build_result = create_screen_framebuffer(gl, width, height, sample_count, color_format);
 		match build_result {
 			Ok(ScreenAttachment { framebuffer, color_renderbuffer, color_texture, depth_stencil_renderbuffer, sample_count: built_sample_count }) => {
 				self.framebuffer = Some(framebuffer);
@@ -524,40 +515,16 @@ impl ScreenFramebuffer {
 	}
 
 	//==============================================================================
-	/// 창 색 형식 읽기. (진짜 기본 프레임 버퍼를 묶고 붙임의 색 비트를 읽는다, 8 비트 색이면 같은 형식으로 블릿 한 번, 아니면 RGBA8 로 두 번)
+	/// 창 색 형식 읽기. (화면 판이 없을 때 부른다, 8 비트 색이면 같은 형식으로 블릿 한 번, 아니면 RGBA8 로 두 번)
 	//==============================================================================
 	fn read_canvas_format(&mut self, gl: &GlContext) {
 		self.is_canvas_format_known = true;
-		#[cfg(target_arch = "wasm32")]
-		let color_attachment = glow::BACK;
-		#[cfg(not(target_arch = "wasm32"))]
-		let color_attachment = glow::BACK_LEFT;
-		let (red_size, alpha_size) = unsafe {
-			let previous_draw_framebuffer = crate::core::glstatecache::read_draw_framebuffer(gl, || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING));
-			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, None);
-			let red_size = gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, color_attachment, glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE);
-			let alpha_size = gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, color_attachment, glow::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE);
-			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);
-			(red_size, alpha_size)
-		};
+		let canvas_format = gl.read_device_target_signature(None).colors[0];
 		let mut resolve_target = self.resolve_target.borrow_mut();
-		if self.canvas_sample_count >= 2 {
-			// 멀티샘플 창은 블릿으로 넣지 못해 텍스처로 풀어 그려 얹는다. (두 걸음)
-			resolve_target.color_internal_format = if alpha_size == 0 && red_size == 8 { glow::RGB8 } else { glow::RGBA8 };
-			self.resolve_path = ScreenMsaaResolvePath::TwoPass;
-		}
-		else if red_size == 8 && alpha_size == 0 {
-			resolve_target.color_internal_format = glow::RGB8;
-			self.resolve_path = ScreenMsaaResolvePath::Direct;
-		}
-		else if red_size == 8 && alpha_size == 8 {
-			resolve_target.color_internal_format = glow::RGBA8;
-			self.resolve_path = ScreenMsaaResolvePath::Direct;
-		}
-		else {
-			resolve_target.color_internal_format = glow::RGBA8;
-			self.resolve_path = ScreenMsaaResolvePath::TwoPass;
-		}
+		resolve_target.color_format = if canvas_format == Some(TextureFormat::Rgb8Unorm) { TextureFormat::Rgb8Unorm } else { TextureFormat::Rgba8Unorm };
+		// 멀티샘플 창은 블릿으로 넣지 못해 텍스처로 풀어 그려 얹는다. (두 걸음)
+		let is_blit_allowed = self.canvas_sample_count < 2 && matches!(canvas_format, Some(TextureFormat::Rgb8Unorm | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb));
+		self.resolve_path = if is_blit_allowed { ScreenMsaaResolvePath::Direct } else { ScreenMsaaResolvePath::TwoPass };
 	}
 
 	//==============================================================================
@@ -593,11 +560,11 @@ struct ScreenAttachment {
 	/// 프레임 버퍼.
 	framebuffer: GlFramebuffer,
 	/// 멀티샘플 색 렌더버퍼. (표본 수가 2 이상일 때)
-	color_renderbuffer: Option<glow::Renderbuffer>,
+	color_renderbuffer: Option<SurfaceHandle>,
 	/// 색 텍스처. (표본 수가 2 보다 작을 때)
 	color_texture: Option<GlTexture>,
 	/// 깊이 스텐실 렌더버퍼.
-	depth_stencil_renderbuffer: glow::Renderbuffer,
+	depth_stencil_renderbuffer: SurfaceHandle,
 	/// 실제 표본 수. (멀티샘플이 아니면 0)
 	sample_count: i32,
 }
@@ -605,72 +572,61 @@ struct ScreenAttachment {
 //==============================================================================
 /// 화면 판 짓기. (표본 수가 2 이상이면 멀티샘플 색과 깊이 스텐실 렌더버퍼, 아니면 색 텍스처와 깊이 스텐실 렌더버퍼, 그리기 묶음을 되돌린다)
 //==============================================================================
-unsafe fn create_screen_framebuffer(gl: &GlContext, width: i32, height: i32, sample_count: i32, color_internal_format: u32) -> Result<ScreenAttachment, String> {
-	unsafe {
-		let previous_draw_framebuffer = crate::core::glstatecache::read_draw_framebuffer(gl, || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING));
-		let framebuffer = crate::core::glstatecache::create_framebuffer(gl)?;
-		let depth_stencil_renderbuffer = gl.create_renderbuffer()?;
-		let mut color_renderbuffer = None;
-		let mut color_texture = None;
-		let mut built_sample_count = 0;
-		if sample_count >= 2 {
-			let created_renderbuffer = gl.create_renderbuffer()?;
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(created_renderbuffer));
-			gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, sample_count, color_internal_format, width, height);
-			built_sample_count = gl.get_renderbuffer_parameter_i32(glow::RENDERBUFFER, glow::RENDERBUFFER_SAMPLES);
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_stencil_renderbuffer));
-			gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, sample_count, glow::DEPTH24_STENCIL8, width, height);
-			color_renderbuffer = Some(created_renderbuffer);
-		}
-		else {
-			color_texture = Some(create_color_texture(gl, color_internal_format, width, height)?);
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_stencil_renderbuffer));
-			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, width, height);
-		}
-		gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-		crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-		match (color_renderbuffer, color_texture) {
-			(Some(color_renderbuffer), _) => {
-				gl.framebuffer_renderbuffer(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(color_renderbuffer));
-			}
-			(None, Some(color_texture)) => {
-				gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
-			}
-			(None, None) => {
-			}
-		}
-		gl.framebuffer_renderbuffer(glow::DRAW_FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(depth_stencil_renderbuffer));
-		let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
-		crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);
-		if status != glow::FRAMEBUFFER_COMPLETE {
-			crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-			if let Some(color_renderbuffer) = color_renderbuffer {
-				gl.delete_renderbuffer(color_renderbuffer);
-			}
-			if let Some(color_texture) = color_texture {
-				crate::core::glstatecache::delete_texture(gl, color_texture);
-			}
-			gl.delete_renderbuffer(depth_stencil_renderbuffer);
-			return Err(format!("framebuffer status 0x{:X}", status));
-		}
-		Ok(ScreenAttachment { framebuffer, color_renderbuffer, color_texture, depth_stencil_renderbuffer, sample_count: built_sample_count })
+fn create_screen_framebuffer(gl: &GlContext, width: i32, height: i32, sample_count: i32, color_format: TextureFormat) -> Result<ScreenAttachment, String> {
+	let previous_draw_framebuffer = read_draw_framebuffer(gl);
+	let size = [width as u32, height as u32];
+	let surface_sample_count = if sample_count >= 2 { sample_count as u32 } else { 1 };
+	let mut color_renderbuffer = None;
+	let mut color_texture = None;
+	let mut built_sample_count = 0;
+	let color_attachment = if sample_count >= 2 {
+		let created_renderbuffer = gl.create_device_surface(&SurfaceDescriptor { label: "ScreenColor", format: color_format, size, sample_count: surface_sample_count })?;
+		built_sample_count = gl.read_device_surface_sample_count(created_renderbuffer) as i32;
+		color_renderbuffer = Some(created_renderbuffer);
+		RenderTargetAttachment::Surface(created_renderbuffer)
 	}
+	else {
+		let created_texture = create_color_texture(gl, color_format, width, height)?;
+		color_texture = Some(created_texture);
+		RenderTargetAttachment::new_plane(created_texture)
+	};
+	let depth_stencil_renderbuffer = gl.create_device_surface(&SurfaceDescriptor { label: "ScreenDepthStencil", format: TextureFormat::Depth24Stencil8, size, sample_count: surface_sample_count })?;
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Screen", colors: &[Some(color_attachment)], depth_stencil: Some(RenderTargetAttachment::Surface(depth_stencil_renderbuffer)) })?;
+	let check_result = gl.check_device_render_target(framebuffer);
+	unsafe {
+		crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);
+	}
+	if let Err(error) = check_result {
+		gl.delete_device_render_target(framebuffer);
+		if let Some(color_renderbuffer) = color_renderbuffer {
+			gl.delete_device_surface(color_renderbuffer);
+		}
+		if let Some(color_texture) = color_texture {
+			gl.delete_device_texture(color_texture);
+		}
+		gl.delete_device_surface(depth_stencil_renderbuffer);
+		return Err(error);
+	}
+	Ok(ScreenAttachment { framebuffer, color_renderbuffer, color_texture, depth_stencil_renderbuffer, sample_count: built_sample_count })
+}
+
+//==============================================================================
+/// 그리기에 묶인 판 읽기. (되돌려 묶을 때, 화면 판이나 창이면 None)
+//==============================================================================
+fn read_draw_framebuffer(gl: &GlContext) -> Option<GlFramebuffer> {
+	crate::core::glstatecache::read_draw_framebuffer(gl, || unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) })
 }
 
 //==============================================================================
 /// 색 텍스처 짓기. (밉 없는 한 장, 가장 가까운 거르기, 활성 유닛의 2D 묶음은 되돌린다, 화면 읽기 도중에 지어도 부르는 쪽 텍스처를 건드리지 않게)
 //==============================================================================
-unsafe fn create_color_texture(gl: &GlContext, color_internal_format: u32, width: i32, height: i32) -> Result<GlTexture, String> {
+fn create_color_texture(gl: &GlContext, color_format: TextureFormat, width: i32, height: i32) -> Result<GlTexture, String> {
+	let previous_texture = crate::core::graphic::read_texture_binding(gl);
+	let texture = gl.create_device_texture(&TextureDescriptor { is_storage_immutable: true, ..TextureDescriptor::new_target_plane("ScreenColor", color_format, [width as u32, height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::Repeat)) })?;
 	unsafe {
-		let previous_texture = crate::core::glstatecache::read_texture_binding_2d(gl, || gl.get_parameter_texture(glow::TEXTURE_BINDING_2D));
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		gl.tex_storage_2d(glow::TEXTURE_2D, 1, color_internal_format, width, height);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-		Ok(texture)
 	}
+	Ok(texture)
 }
 
 // 창 없는 GL 컨텍스트(CGL)로 그려 보는 시험이라 맥에서만 짓는다. (glstatecache 의 tests::create_surfaceless_context)

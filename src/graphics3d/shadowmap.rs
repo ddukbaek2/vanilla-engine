@@ -25,8 +25,9 @@ use std::rc::Rc;
 use crate::base::matrix4::Matrix4;
 use crate::base::vector3::Vector3;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
+use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::GlFramebuffer;
 
 //==============================================================================
@@ -556,11 +557,8 @@ impl ShadowCache {
 	/// 지우기. (원본 deleteShadowCache, 구운 판의 프레임버퍼와 텍스처)
 	//==============================================================================
 	fn delete(&mut self, gl: &crate::GlContext) {
-		if let Some((framebuffer, depth_texture)) = self.cache_target.take() {
-			unsafe {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				crate::core::glstatecache::delete_texture(gl, depth_texture);
-			}
+		if let Some(depth_target) = self.cache_target.take() {
+			delete_depth_target(gl, depth_target);
 		}
 		self.caster_record_list.clear();
 		self.light_key = None;
@@ -583,28 +581,25 @@ pub(crate) fn create_depth_target(gl: &crate::GlContext, width: i32, height: i32
 /// - 깊이 텍스처를 묶은 채로 두면, 그 유닛을 읽는 프로그램이 이 프레임버퍼에 그릴 때 되먹임 고리로 INVALID_OPERATION 이 난다.
 //==============================================================================
 pub(crate) fn create_depth_target_with_bits(gl: &crate::GlContext, width: i32, height: i32, depth_bits: i32) -> Result<(GlFramebuffer, GlTexture), String> {
-	let depth_format = if depth_bits == 16 { glow::DEPTH_COMPONENT16 } else { glow::DEPTH_COMPONENT24 };
+	let depth_format = if depth_bits == 16 { TextureFormat::Depth16 } else { TextureFormat::Depth24 };
+	let previous_texture = crate::graphics3d::read_texture_binding(gl);
+	let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
+	let sampler = SamplerDescriptor { compare: Some(CompareFunction::LessEqual), ..SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge) };
+	let depth_texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("ShadowDepth", depth_format, [width as u32, height as u32], sampler))?;
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Shadow", colors: &[], depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)) })?;
 	unsafe {
-		let previous_texture = crate::graphics3d::read_texture_binding(gl);
-		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
-		let depth_texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(depth_texture));
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, depth_format as i32, width, height, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32);
-		let framebuffer = crate::core::glstatecache::create_framebuffer(gl)?;
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth_texture), 0);
-		gl.draw_buffers(&[glow::NONE]);
-		gl.read_buffer(glow::NONE);
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-		Ok((framebuffer, depth_texture))
 	}
+	Ok((framebuffer, depth_texture))
+}
+
+//==============================================================================
+/// 깊이 판 지우기. (create_depth_target 이 지은 프레임버퍼와 깊이 텍스처)
+//==============================================================================
+pub(crate) fn delete_depth_target(gl: &crate::GlContext, (framebuffer, depth_texture): (GlFramebuffer, GlTexture)) {
+	gl.delete_device_render_target(framebuffer);
+	gl.delete_device_texture(depth_texture);
 }
 
 //==============================================================================
@@ -1471,10 +1466,7 @@ impl ShadowMap {
 				return;
 			}
 		};
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
-			crate::core::glstatecache::delete_texture(gl, target.depth_texture);
-		}
+		delete_depth_target(gl, (target.framebuffer, target.depth_texture));
 		for (shadow_cache, region_resolution, origin_x) in [(&self.shadow_cache, next_resolution, 0), (&self.character_shadow_cache, next_character_resolution, next_resolution)] {
 			let mut shadow_cache = shadow_cache.borrow_mut();
 			shadow_cache.delete(gl);
@@ -1824,10 +1816,7 @@ impl ShadowMap {
 	/// - `gl`: 만들 때 쓴 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &crate::GlContext) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, self.target.get().framebuffer);
-			crate::core::glstatecache::delete_texture(gl, self.target.get().depth_texture);
-		}
+		delete_depth_target(gl, (self.target.get().framebuffer, self.target.get().depth_texture));
 		self.shadow_cache.borrow_mut().delete(gl);
 		self.character_shadow_cache.borrow_mut().delete(gl);
 	}
@@ -2245,10 +2234,7 @@ impl ShadowAtlas {
 					return;
 				}
 			};
-			unsafe {
-				crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
-				crate::core::glstatecache::delete_texture(gl, target.depth_texture);
-			}
+			delete_depth_target(gl, (target.framebuffer, target.depth_texture));
 			let mut shadow_cache = self.shadow_cache.borrow_mut();
 			shadow_cache.delete(gl);
 			shadow_cache.resolution = next_resolution;
@@ -2545,10 +2531,7 @@ impl ShadowAtlas {
 	/// - `gl`: 이 아틀라스를 지은 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &crate::GlContext) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, self.target.get().framebuffer);
-			crate::core::glstatecache::delete_texture(gl, self.target.get().depth_texture);
-		}
+		delete_depth_target(gl, (self.target.get().framebuffer, self.target.get().depth_texture));
 		self.shadow_cache.borrow_mut().delete(gl);
 	}
 }

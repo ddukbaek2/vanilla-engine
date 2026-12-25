@@ -13,6 +13,8 @@ use crate::base::vector3::Vector3;
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
 use crate::core::graphic::{read_framebuffer_binding, read_texture_binding, GlTexture};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureView, WrapMode};
+use crate::graphics3d::cubemapfilter::CubeMapFilter;
 use crate::graphics3d::renderer3d::float_slice_to_bytes;
 use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::graphics3d::{GlFramebuffer, GlRenderbuffer};
@@ -121,70 +123,50 @@ impl ProbeCaptureTarget {
 	/// 생성. (is_cube 면 밉이 끝까지 있는 큐브, 아니면 여섯 면을 늘어놓은 2D 판)
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext, size: i32, is_cube: bool, is_float: bool) -> Result<ProbeCaptureTarget, String> {
-		let (internal_format, component_type) = if is_float { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::SRGB8_ALPHA8, glow::UNSIGNED_BYTE) };
-		let target = if is_cube { glow::TEXTURE_CUBE_MAP } else { glow::TEXTURE_2D };
-		let width = if is_cube { size } else { size * 6 };
+		let size_list = [if is_cube { size } else { size * 6 }, size].map(|length| length as u32);
 		let previous_framebuffer = read_framebuffer_binding(gl);
 		let previous_texture = read_texture_binding(gl);
-		unsafe {
-			let texture = glstatecache::create_texture(gl)?;
-			let depth_renderbuffer = match gl.create_renderbuffer() {
-				Ok(depth_renderbuffer) => {
-					depth_renderbuffer
-				}
-				Err(error) => {
-					glstatecache::delete_texture(gl, texture);
-					return Err(error);
-				}
-			};
-			let framebuffer = match glstatecache::create_framebuffer(gl) {
-				Ok(framebuffer) => {
-					framebuffer
-				}
-				Err(error) => {
-					glstatecache::delete_texture(gl, texture);
-					gl.delete_renderbuffer(depth_renderbuffer);
-					return Err(error);
-				}
-			};
-			glstatecache::bind_texture(gl, target, Some(texture));
-			if is_cube {
-				let level_count = size.max(1).ilog2() as i32 + 1;
-				for level in 0..level_count {
-					for face in 0..6 {
-						gl.tex_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, level, internal_format as i32, size >> level, size >> level, 0, glow::RGBA, component_type, glow::PixelUnpackData::Slice(None));
-					}
-				}
-				gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, level_count - 1);
-			}
-			else {
-				gl.tex_image_2d(target, 0, internal_format as i32, width, size, 0, glow::RGBA, component_type, glow::PixelUnpackData::Slice(None));
-			}
-			gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, if is_cube { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST } as i32);
-			gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, if is_cube { glow::LINEAR } else { glow::NEAREST } as i32);
-			gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			glstatecache::bind_texture(gl, target, if is_cube { None } else { previous_texture });
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_renderbuffer));
-			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, size);
-			gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, if is_cube { glow::TEXTURE_CUBE_MAP_POSITIVE_X } else { glow::TEXTURE_2D }, Some(texture), 0);
-			gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth_renderbuffer));
-			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-			Ok(ProbeCaptureTarget { size, is_cube, is_float, texture, depth_renderbuffer, framebuffer, saved_state: RefCell::new(None) })
+		let texture = if is_cube {
+			CubeMapFilter::create_cube_texture(gl, size, size.max(1).ilog2() as i32 + 1, is_float)?
 		}
+		else {
+			gl.create_device_texture(&TextureDescriptor::new_target_plane("ProbeCaptureColor", if is_float { TextureFormat::Rgba16Float } else { TextureFormat::Rgba8UnormSrgb }, size_list, SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge)))?
+		};
+		unsafe {
+			glstatecache::bind_texture(gl, if is_cube { glow::TEXTURE_CUBE_MAP } else { glow::TEXTURE_2D }, if is_cube { None } else { previous_texture });
+		}
+		let depth_renderbuffer = match gl.create_device_surface(&SurfaceDescriptor { label: "ProbeCaptureDepth", format: TextureFormat::Depth24, size: size_list, sample_count: 1 }) {
+			Ok(depth_renderbuffer) => {
+				depth_renderbuffer
+			}
+			Err(error) => {
+				gl.delete_device_texture(texture);
+				return Err(error);
+			}
+		};
+		let framebuffer = match gl.create_device_render_target(&RenderTargetDescriptor { label: "ProbeCapture", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(depth_renderbuffer)) }) {
+			Ok(framebuffer) => {
+				framebuffer
+			}
+			Err(error) => {
+				gl.delete_device_texture(texture);
+				gl.delete_device_surface(depth_renderbuffer);
+				return Err(error);
+			}
+		};
+		unsafe {
+			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
+		}
+		Ok(ProbeCaptureTarget { size, is_cube, is_float, texture, depth_renderbuffer, framebuffer, saved_state: RefCell::new(None) })
 	}
 
 	//==============================================================================
 	/// 지우기.
 	//==============================================================================
 	pub(crate) fn destroy(&self, gl: &GlContext) {
-		unsafe {
-			glstatecache::delete_framebuffer(gl, self.framebuffer);
-			gl.delete_renderbuffer(self.depth_renderbuffer);
-			glstatecache::delete_texture(gl, self.texture);
-		}
+		gl.delete_device_render_target(self.framebuffer);
+		gl.delete_device_surface(self.depth_renderbuffer);
+		gl.delete_device_texture(self.texture);
 	}
 
 	//==============================================================================
@@ -250,7 +232,7 @@ impl ProbeCaptureTarget {
 		unsafe {
 			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(self.framebuffer));
 			if self.is_cube {
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_CUBE_MAP_POSITIVE_X + view.face as u32, Some(self.texture), 0);
+				gl.set_device_render_target_view(self.framebuffer, 0, Some(&TextureView { texture: self.texture, level: 0, layer: view.face as u32 }));
 			}
 			glstatecache::viewport(gl, left, 0, self.size, self.size);
 			glstatecache::scissor(gl, left, 0, self.size, self.size);
@@ -275,9 +257,8 @@ impl ProbeCaptureTarget {
 	/// 큐브의 밉 짓기. (거르기가 읽는다)
 	//==============================================================================
 	pub(crate) fn generate_mipmap(&self, gl: &GlContext) {
+		gl.generate_device_texture_mipmap(self.texture);
 		unsafe {
-			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, Some(self.texture));
-			gl.generate_mipmap(glow::TEXTURE_CUBE_MAP);
 			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, None);
 		}
 	}
@@ -286,23 +267,23 @@ impl ProbeCaptureTarget {
 	/// 여섯 면의 화소를 큐브에 올리기. (구운 자료, 면마다 선형 RGBA, 면 차례와 줄 차례는 OpenGL 큐브맵 그대로)
 	//==============================================================================
 	pub(crate) fn upload_faces(&self, gl: &GlContext, face_data_list: &[Vec<f32>]) {
-		unsafe {
-			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, Some(self.texture));
-			for (face, face_data) in face_data_list.iter().enumerate() {
-				let face_target = glow::TEXTURE_CUBE_MAP_POSITIVE_X + face as u32;
-				if self.is_float {
-					gl.tex_sub_image_2d(face_target, 0, 0, 0, self.size, self.size, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(float_slice_to_bytes(face_data))));
-					continue;
-				}
-				let bytes: Vec<u8> = face_data
-					.iter()
-					.map(|value| {
-						let value = (*value as f64).clamp(0.0, 1.0);
-						(255.0 * if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }).round() as u8
-					})
-					.collect();
-				gl.tex_sub_image_2d(face_target, 0, 0, 0, self.size, self.size, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&bytes)));
+		let size = self.size as u32;
+		for (face, face_data) in face_data_list.iter().enumerate() {
+			let region = TextureRegion { level: 0, layer: face as u32, origin: [0, 0], size: [size, size] };
+			if self.is_float {
+				gl.write_device_texture(self.texture, &region, TextureFormat::Rgba32Float, float_slice_to_bytes(face_data), TextureFormat::Rgba32Float.compute_row_byte_count(size));
+				continue;
 			}
+			let bytes: Vec<u8> = face_data
+				.iter()
+				.map(|value| {
+					let value = (*value as f64).clamp(0.0, 1.0);
+					(255.0 * if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }).round() as u8
+				})
+				.collect();
+			gl.write_device_texture(self.texture, &region, TextureFormat::Rgba8UnormSrgb, &bytes, TextureFormat::Rgba8UnormSrgb.compute_row_byte_count(size));
+		}
+		unsafe {
 			glstatecache::bind_texture(gl, glow::TEXTURE_CUBE_MAP, None);
 		}
 	}

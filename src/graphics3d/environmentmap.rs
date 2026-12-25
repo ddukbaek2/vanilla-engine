@@ -644,7 +644,7 @@ impl EnvironmentMap {
 		let result = CubeMapFilter::create_cube_texture(gl, IRRADIANCE_CUBE_SIZE, 1, state.is_float).and_then(|texture| {
 			let result = self.draw_source(gl, texture, IRRADIANCE_CUBE_SIZE, None);
 			if result.is_ok() {
-				let face_data_list = CubeMapFilter::read_faces(gl, texture, IRRADIANCE_CUBE_SIZE, 0, state.is_float);
+				let face_data_list = state.cube_map_filter.read_faces(gl, texture, IRRADIANCE_CUBE_SIZE, 0, state.is_float);
 				*state.spherical_harmonics.borrow_mut() = Some(Rc::new(SphericalHarmonics::create_from_cube_faces(&face_data_list, IRRADIANCE_CUBE_SIZE as usize)));
 				self.mark_changed();
 			}
@@ -729,9 +729,7 @@ impl EnvironmentMap {
 					texture
 				}
 				None => {
-					let texture = CubeMapFilter::create_cube_texture(gl, target.resolution, read_full_level_count(target.resolution), state.is_float)?;
-					gl.note_outside_texture(texture, TextureShape::Cube, None);
-					texture
+					CubeMapFilter::create_cube_texture(gl, target.resolution, read_full_level_count(target.resolution), state.is_float)?
 				}
 			};
 			state.radiance.set(Some((radiance_texture, target.resolution)));

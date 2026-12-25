@@ -303,7 +303,7 @@ fn sampler_values_reach_gl_and_change_only_differences() {
 }
 
 //==============================================================================
-/// 장치 밖에서 지은 텍스처는 알린 꼴로 묶고, 샘플러를 모르면 모두 건다. 이름을 다시 받으면 앞의 기억이 남지 않는다.
+/// 게임이 GL 로 지은 텍스처는 2D 한 장으로 보고 샘플러를 모두 건다. 이름을 다시 받으면 앞의 기억이 남지 않는다.
 //==============================================================================
 #[test]
 fn outside_textures_and_reused_names_use_the_right_target() {
@@ -317,20 +317,20 @@ fn outside_textures_and_reused_names_use_the_right_target() {
 		check_state(&gl, "게임의 텍스처");
 		assert_eq!([glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER, glow::TEXTURE_WRAP_S].map(|parameter| read_parameter(&gl, glow::TEXTURE_2D, texture, parameter)), [glow::NEAREST, glow::NEAREST, glow::CLAMP_TO_EDGE]);
 		gl.delete_texture(texture);
-
-		// GL 로 지은 큐브의 밉맵.
-		let cube = gl.create_texture().expect("큐브");
-		gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(cube));
-		for face in 0..6 {
-			gl.tex_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, glow::RGBA8 as i32, 2, 2, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&[60; 16])));
-		}
-		gl.bind_texture(glow::TEXTURE_CUBE_MAP, None);
-		gl.note_outside_texture(cube, TextureShape::Cube, None);
-		gl.generate_device_texture_mipmap(cube);
-		check_state(&gl, "큐브의 밉맵");
-		assert_eq!(read_image(&gl, glow::TEXTURE_CUBE_MAP, cube, glow::TEXTURE_CUBE_MAP_NEGATIVE_Z, 1, (glow::RGBA, glow::UNSIGNED_BYTE), 4), [60; 4]);
-		gl.delete_texture(cube);
 	}
+	// 큐브의 밉맵.
+	let image: &[u8] = &[60; 16];
+	let cube = gl.create_device_texture(&TextureDescriptor {
+		shape: TextureShape::Cube,
+		level_count: 2,
+		usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
+		initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[image; 6] }),
+		..TextureDescriptor::new_plane("큐브", TextureFormat::Rgba8Unorm, [2, 2], NEAREST_SAMPLER)
+	}).expect("큐브");
+	gl.generate_device_texture_mipmap(cube);
+	check_state(&gl, "큐브의 밉맵");
+	assert_eq!(read_image(&gl, glow::TEXTURE_CUBE_MAP, cube, glow::TEXTURE_CUBE_MAP_NEGATIVE_Z, 1, (glow::RGBA, glow::UNSIGNED_BYTE), 4), [60; 4]);
+	gl.delete_device_texture(cube);
 	// 지운 이름을 다시 받아도 새 꼴이다. (데스크탑 GL 은 지운 이름을 다시 준다)
 	for shape in [TextureShape::Cube, TextureShape::Flat, TextureShape::Array(2), TextureShape::Volume(2), TextureShape::Flat] {
 		let texture = gl.create_device_texture(&TextureDescriptor { shape, ..TextureDescriptor::new_plane("이름", TextureFormat::Rgba8Unorm, [2, 2], NEAREST_SAMPLER) }).expect("텍스처");
