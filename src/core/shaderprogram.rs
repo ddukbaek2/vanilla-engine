@@ -1,10 +1,10 @@
 //==============================================================================
 //! 셰이더 프로그램.
-//! - 원본은 GLSL ES 3.00 (#version 300 es) 이다. 데스크탑 GL 3.3 코어에서 돌도록 머리만 #version 330 core 로 바꿔 컴파일한다.
-//!   (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
+//! - 글은 GLSL ES 3.00 (#version 300 es) 이다. 짓기, 끝났는지 묻기, 자리 찾기, 지우기는 그래픽 장치가 한다. (GlContext 의 create_device_program 같은 앞단 함수, 데스크탑 GL 3.3 의 머리 바꾸기도 OpenGL 장치 안이다)
 //! - 유니폼 / 어트리뷰트 위치는 처음 물을 때 읽어 담아 둔다.
 //==============================================================================
 use crate::core::glcontext::{GlContext, GlContextIdentity};
+use crate::core::graphicsdevice::ProgramDescriptor;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -18,6 +18,8 @@ pub const JOINT_BLOCK_BINDING: u32 = 3;
 pub(crate) const ENVIRONMENT_BLOCK_NAME: &str = "EnvironmentLight";
 /// 환경광 유니폼 블록의 바인딩 자리. (원본 ENVIRONMENT_BLOCK_BINDING)
 pub(crate) const ENVIRONMENT_BLOCK_BINDING: u32 = 4;
+/// 엔진이 이름으로 정한 유니폼 블록. (어느 프로그램이든 링크한 뒤 그 이름의 블록이 있으면 그 자리에 묶는다, 원본 bindKnownBlocks)
+const KNOWN_BLOCK_LIST: [(&str, u32); 2] = [(JOINT_BLOCK_NAME, JOINT_BLOCK_BINDING), (ENVIRONMENT_BLOCK_NAME, ENVIRONMENT_BLOCK_BINDING)];
 
 //==============================================================================
 /// 참조 프로그램의 쓰임. (원본 ReferenceShaderProgram 의 referenceUse, 공통 길로 그리는 SkinnedModelRenderer 가 내준 프로그램을 게임이 직접 썼는지)
@@ -117,10 +119,8 @@ pub struct ShaderProgram {
 	program: crate::core::graphic::GlProgram,
 	uniform_location_table: RefCell<HashMap<String, Option<crate::core::graphic::GlUniformLocation>>>,
 	attribute_location_table: RefCell<HashMap<String, Option<u32>>>,
-	/// 짓기를 맡긴 채 아직 끝내지 않은 셰이더. (맡기지 않았거나 끝냈으면 None, 원본 pendingVertexShader, pendingFragmentShader)
-	pending_shader_list: RefCell<Option<(crate::core::graphic::GlShader, crate::core::graphic::GlShader)>>,
-	/// 맡긴 짓기가 끝났다고 한 번 확인했는지. (끝남은 되돌지 않으니 다시 묻지 않는다, 원본 isBuildCompleted)
-	is_build_completed: std::cell::Cell<bool>,
+	/// 짓기를 맡긴 채 아직 끝내지 않았는지. (맡긴 셰이더와 끝났다고 확인한 것은 그래픽 장치가 기억한다)
+	is_build_pending: std::cell::Cell<bool>,
 	/// 지은 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
 	context_identity: Option<GlContextIdentity>,
 	/// 참조 프로그램이면 그 쓰임. (watch_use, 아니면 None)
@@ -135,10 +135,34 @@ thread_local! {
 	pub(crate) static BUILT_SOURCE_LOG: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 링크가 끝났는지 묻는 값. (KHR_parallel_shader_compile 의 COMPLETION_STATUS_KHR)
-const COMPLETION_STATUS: u32 = 0x91B1;
-
 impl ShaderProgram {
+	//==============================================================================
+	/// 짓기. (바로 짓기와 맡기기의 같은 몸, 바로 지으면 결과까지 보고 짓지 못한 까닭을 준다)
+	//==============================================================================
+	fn build(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)], is_deferred: bool) -> Result<ShaderProgram, String> {
+		#[cfg(test)]
+		{
+			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
+			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
+		}
+		let program = gl.create_device_program(&ProgramDescriptor {
+			label: "셰이더 프로그램",
+			vertex_source: vertex_shader_source,
+			fragment_source: fragment_shader_source,
+			attribute_locations: attribute_location_list,
+			uniform_blocks: &KNOWN_BLOCK_LIST,
+			is_deferred,
+		})?;
+		Ok(ShaderProgram {
+			program,
+			uniform_location_table: RefCell::new(HashMap::new()),
+			attribute_location_table: RefCell::new(HashMap::new()),
+			is_build_pending: std::cell::Cell::new(is_deferred),
+			context_identity: gl.read_identity(),
+			program_use: None,
+		})
+	}
+
 	//==============================================================================
 	/// 생성. (컴파일 / 링크 실패면 로그를 담은 오류, 그때까지 지은 셰이더와 프로그램은 지운다)
 	///
@@ -167,61 +191,7 @@ impl ShaderProgram {
 	/// 링크한 프로그램. 셰이더 컴파일이나 프로그램 링크에 실패하면 정보 로그를 담은 Err, GL 객체를 만들지 못하면 그 오류 글을 담은 Err.
 	//==============================================================================
 	pub fn create_with_attribute_locations(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
-		#[cfg(test)]
-		{
-			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
-			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
-		}
-		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
-		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
-		unsafe {
-			let vertex_shader = compile_shader(gl, glow::VERTEX_SHADER, &desktop_vertex_shader_source)?;
-			let fragment_shader = match compile_shader(gl, glow::FRAGMENT_SHADER, &desktop_fragment_shader_source) {
-				Ok(fragment_shader) => {
-					fragment_shader
-				}
-				Err(error) => {
-					gl.delete_shader(vertex_shader);
-					return Err(error);
-				}
-			};
-			let program = match crate::core::glstatecache::create_program(gl) {
-				Ok(program) => {
-					program
-				}
-				Err(error) => {
-					gl.delete_shader(vertex_shader);
-					gl.delete_shader(fragment_shader);
-					return Err(error);
-				}
-			};
-			gl.attach_shader(program, vertex_shader);
-			gl.attach_shader(program, fragment_shader);
-			for (attribute_name, attribute_location) in attribute_location_list {
-				gl.bind_attrib_location(program, *attribute_location, attribute_name);
-			}
-			crate::core::glstatecache::link_program(gl, program);
-			let is_linked = crate::core::glstatecache::get_program_link_status(gl, program);
-			gl.detach_shader(program, vertex_shader);
-			gl.detach_shader(program, fragment_shader);
-			gl.delete_shader(vertex_shader);
-			gl.delete_shader(fragment_shader);
-			if !is_linked {
-				let program_info_log = gl.get_program_info_log(program);
-				crate::core::glstatecache::delete_program(gl, program);
-				return Err(format!("셰이더 프로그램 링크 실패: {}", program_info_log));
-			}
-			bind_known_blocks(gl, program);
-			Ok(ShaderProgram {
-				program,
-				uniform_location_table: RefCell::new(HashMap::new()),
-				attribute_location_table: RefCell::new(HashMap::new()),
-				pending_shader_list: RefCell::new(None),
-				is_build_completed: std::cell::Cell::new(false),
-				context_identity: gl.read_identity(),
-				program_use: None,
-			})
-		}
+		ShaderProgram::build(gl, vertex_shader_source, fragment_shader_source, attribute_location_list, false)
 	}
 
 	//==============================================================================
@@ -270,54 +240,7 @@ impl ShaderProgram {
 	/// ```
 	//==============================================================================
 	pub fn create_deferred(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
-		#[cfg(test)]
-		{
-			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
-			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
-		}
-		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
-		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
-		unsafe {
-			let vertex_shader = gl.create_shader(glow::VERTEX_SHADER)?;
-			gl.shader_source(vertex_shader, &desktop_vertex_shader_source);
-			gl.compile_shader(vertex_shader);
-			let fragment_shader = match gl.create_shader(glow::FRAGMENT_SHADER) {
-				Ok(fragment_shader) => {
-					fragment_shader
-				}
-				Err(error) => {
-					gl.delete_shader(vertex_shader);
-					return Err(error);
-				}
-			};
-			gl.shader_source(fragment_shader, &desktop_fragment_shader_source);
-			gl.compile_shader(fragment_shader);
-			let program = match crate::core::glstatecache::create_program(gl) {
-				Ok(program) => {
-					program
-				}
-				Err(error) => {
-					gl.delete_shader(vertex_shader);
-					gl.delete_shader(fragment_shader);
-					return Err(error);
-				}
-			};
-			gl.attach_shader(program, vertex_shader);
-			gl.attach_shader(program, fragment_shader);
-			for (attribute_name, attribute_location) in attribute_location_list {
-				gl.bind_attrib_location(program, *attribute_location, attribute_name);
-			}
-			crate::core::glstatecache::link_program(gl, program);
-			Ok(ShaderProgram {
-				program,
-				uniform_location_table: RefCell::new(HashMap::new()),
-				attribute_location_table: RefCell::new(HashMap::new()),
-				pending_shader_list: RefCell::new(Some((vertex_shader, fragment_shader))),
-				is_build_completed: std::cell::Cell::new(false),
-				context_identity: gl.read_identity(),
-				program_use: None,
-			})
-		}
+		ShaderProgram::build(gl, vertex_shader_source, fragment_shader_source, attribute_location_list, true)
 	}
 
 	//==============================================================================
@@ -347,7 +270,7 @@ impl ShaderProgram {
 	/// 맡긴 짓기가 아직 안 끝났으면 true.
 	//==============================================================================
 	pub fn is_deferred(&self) -> bool {
-		self.pending_shader_list.borrow().is_some()
+		self.is_build_pending.get()
 	}
 
 	//==============================================================================
@@ -360,19 +283,7 @@ impl ShaderProgram {
 	/// 끝났으면 true. (true 여도 finish_build 로 결과를 확인해야 쓴다)
 	//==============================================================================
 	pub fn is_build_complete(&self, gl: &GlContext) -> bool {
-		if self.pending_shader_list.borrow().is_none() {
-			return true;
-		}
-		if !ShaderProgram::is_parallel_compile_supported(gl) {
-			return true;
-		}
-		if self.is_build_completed.get() {
-			return true;
-		}
-		// 끝남을 묻는 일은 GPU 와 오가는 일이라 끝난 것은 다시 묻지 않는다.
-		let is_complete = unsafe { gl.get_program_parameter_i32(self.program, COMPLETION_STATUS) != 0 };
-		self.is_build_completed.set(is_complete);
-		is_complete
+		!self.is_build_pending.get() || gl.is_device_program_built(self.program)
 	}
 
 	//==============================================================================
@@ -386,31 +297,10 @@ impl ShaderProgram {
 	/// 성공하면 Ok. 컴파일이나 링크에 실패하면 Err.
 	//==============================================================================
 	pub fn finish_build(&self, gl: &GlContext) -> Result<(), String> {
-		let Some((vertex_shader, fragment_shader)) = self.pending_shader_list.borrow_mut().take() else {
+		if !self.is_build_pending.replace(false) {
 			return Ok(());
-		};
-		unsafe {
-			let mut error_message = None;
-			if !gl.get_shader_compile_status(vertex_shader) {
-				error_message = Some(format!("셰이더 컴파일 실패: {}", gl.get_shader_info_log(vertex_shader)));
-			}
-			else if !gl.get_shader_compile_status(fragment_shader) {
-				error_message = Some(format!("셰이더 컴파일 실패: {}", gl.get_shader_info_log(fragment_shader)));
-			}
-			else if !crate::core::glstatecache::get_program_link_status(gl, self.program) {
-				error_message = Some(format!("셰이더 프로그램 링크 실패: {}", gl.get_program_info_log(self.program)));
-			}
-			gl.detach_shader(self.program, vertex_shader);
-			gl.detach_shader(self.program, fragment_shader);
-			gl.delete_shader(vertex_shader);
-			gl.delete_shader(fragment_shader);
-			if let Some(error_message) = error_message {
-				crate::core::glstatecache::delete_program(gl, self.program);
-				return Err(error_message);
-			}
-			bind_known_blocks(gl, self.program);
 		}
-		Ok(())
+		gl.finish_device_program(self.program)
 	}
 
 	//==============================================================================
@@ -448,9 +338,7 @@ impl ShaderProgram {
 			// 웹의 위치 객체는 Copy 가 아니라 복제한다. (데스크탑은 정수 하나라 복사와 같다)
 			return location.clone();
 		}
-		let location = unsafe {
-			gl.get_uniform_location(self.program, name)
-		};
+		let location = gl.find_device_uniform(self.program, name);
 		uniform_location_table.insert(name.to_string(), location.clone());
 		location
 	}
@@ -470,9 +358,7 @@ impl ShaderProgram {
 		if let Some(location) = attribute_location_table.get(name) {
 			return *location;
 		}
-		let location = unsafe {
-			gl.get_attrib_location(self.program, name)
-		};
+		let location = gl.find_device_attribute(self.program, name);
 		attribute_location_table.insert(name.to_string(), location);
 		location
 	}
@@ -536,91 +422,14 @@ impl ShaderProgram {
 	/// ```
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
-		let program = self.program;
-		let current_program = crate::core::graphic::read_program_binding(gl);
-		unsafe {
-			if current_program == Some(program) {
+		if crate::core::graphic::read_program_binding(gl) == Some(self.program) {
+			unsafe {
 				crate::core::glstatecache::use_program(gl, None);
 			}
-			if let Some((vertex_shader, fragment_shader)) = self.pending_shader_list.borrow_mut().take() {
-				gl.delete_shader(vertex_shader);
-				gl.delete_shader(fragment_shader);
-			}
-			// 웹: 병렬 컴파일 중(링크 결과를 브라우저가 아직 못 받음)이면 GL 의 지우기는 끝난 뒤로 미룬다. (원본 deleteProgramAfterLink)
-			#[cfg(target_arch = "wasm32")]
-			if !is_link_settled(gl, program) {
-				DEFERRED_DELETION_LIST.with(|list| list.borrow_mut().push(program));
-				return;
-			}
-			crate::core::glstatecache::delete_program(gl, program);
 		}
+		self.is_build_pending.set(false);
+		gl.delete_device_program(self.program);
 	}
-}
-
-// 링크가 끝났다는 것을 아직 모르는 채 지우기를 미룬 프로그램. (웹만, delete_settled_programs 가 프레임마다 끝난 것부터 지운다)
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-	static DEFERRED_DELETION_LIST: RefCell<Vec<crate::core::graphic::GlProgram>> = const { RefCell::new(Vec::new()) };
-}
-
-//==============================================================================
-/// 링크 결과를 브라우저가 받았는지. (원본 isLinkSettled, 확장이 없거나 컨텍스트를 잃었으면 true, 물을 뿐 주 스레드를 막지 않는다)
-/// - 크롬은 KHR_parallel_shader_compile 을 켠 컨텍스트에서 링크마다 GPU 프로세스에 링크가 끝났는지 묻는 쿼리를 걸고 끝날 때까지 다시 묻는다.
-///   크롬 158 은 그 사이 프로그램이 지워지면 지운 프로그램의 링크 결과를 읽어 GL_INVALID_VALUE 를 남기고 다음 getError 가 그것을 돌려준다. (원본 03178f7)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-fn is_link_settled(gl: &GlContext, program: crate::core::graphic::GlProgram) -> bool {
-	if gl.is_context_lost() || !ShaderProgram::is_parallel_compile_supported(gl) {
-		return true;
-	}
-	unsafe { gl.get_program_parameter_i32(program, COMPLETION_STATUS) != 0 }
-}
-
-//==============================================================================
-/// 미룬 프로그램 가운데 링크 결과를 받은 것 지우기. (프레임마다 부른다, 원본 deleteSettledPrograms, 컨텍스트를 잃었으면 다 지운다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn delete_settled_programs(gl: &GlContext) {
-	DEFERRED_DELETION_LIST.with(|list| {
-		let mut list = list.borrow_mut();
-		if list.is_empty() {
-			return;
-		}
-		list.retain(|&program| {
-			if is_link_settled(gl, program) {
-				unsafe {
-					crate::core::glstatecache::delete_program(gl, program);
-				}
-				false
-			}
-			else {
-				true
-			}
-		});
-	});
-}
-
-//==============================================================================
-/// 데스크탑은 미루는 일이 없다. (OpenGL 에는 그 크롬 GPU 프로세스 쿼리가 없다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn delete_settled_programs(_gl: &GlContext) {
-}
-
-//==============================================================================
-/// GLSL ES 3.00 머리를 데스크탑 GLSL 3.30 으로 바꾼다. (웹 WebGL2 에서는 원본 그대로)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn convert_to_desktop_source(source: &str) -> String {
-	source.replacen("#version 300 es", "#version 330 core", 1)
-}
-
-//==============================================================================
-/// GLSL ES 3.00 소스를 그대로 돌려준다. (웹 WebGL2 는 원본 머리를 그대로 받는다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn convert_to_desktop_source(source: &str) -> String {
-	source.to_string()
 }
 
 //==============================================================================
@@ -644,38 +453,6 @@ pub(crate) fn report_shader_build_failure(gl: &GlContext, name: &str, error: &st
 		engine.dispatch_graphic_error(&crate::core::engine::GraphicError { kind: crate::core::engine::GraphicErrorKind::ShaderBuildFailed, name: String::from(name), error: String::from(error) });
 	}
 	true
-}
-
-//==============================================================================
-/// 셰이더 하나 컴파일.
-//==============================================================================
-//==============================================================================
-// 엔진이 이름으로 정한 유니폼 블록 묶기. (링크 뒤에 한 번, 블록이 없으면 아무것도 하지 않는다, 원본 bindKnownBlocks)
-//==============================================================================
-unsafe fn bind_known_blocks(gl: &GlContext, program: crate::core::graphic::GlProgram) {
-	unsafe {
-		for (block_name, block_binding) in [(JOINT_BLOCK_NAME, JOINT_BLOCK_BINDING), (ENVIRONMENT_BLOCK_NAME, ENVIRONMENT_BLOCK_BINDING)] {
-			if let Some(block_index) = gl.get_uniform_block_index(program, block_name) {
-				gl.uniform_block_binding(program, block_index, block_binding);
-			}
-		}
-	}
-}
-
-//==============================================================================
-// 셰이더 한 단계(정점 또는 조각)를 컴파일한다.
-// - 컴파일에 실패하면 GL 의 정보 로그를 Err 로 돌려준다.
-//==============================================================================
-unsafe fn compile_shader(gl: &GlContext, shader_type: u32, source: &str) -> Result<crate::core::graphic::GlShader, String> {
-	let shader = gl.create_shader(shader_type)?;
-	gl.shader_source(shader, source);
-	gl.compile_shader(shader);
-	if !gl.get_shader_compile_status(shader) {
-		let shader_info_log = gl.get_shader_info_log(shader);
-		gl.delete_shader(shader);
-		return Err(format!("셰이더 컴파일 실패: {}", shader_info_log));
-	}
-	Ok(shader)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

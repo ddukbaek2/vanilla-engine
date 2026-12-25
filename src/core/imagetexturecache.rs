@@ -446,6 +446,10 @@ pub(crate) mod fake_gl {
 		invalidated_attachment_list: Vec<(u32, Vec<u32>)>,
 		/// glClearBufferfv 로 비운 판. (대상, 판 번호, 값 넷)
 		cleared_float_buffer_list: Vec<(u32, i32, [f32; 4])>,
+		/// 맡긴 링크가 아직 끝나지 않았다고 답할지. (COMPLETION_STATUS)
+		is_link_running: bool,
+		/// 링크가 끝났는지 물은 수.
+		completion_query_count: u32,
 	}
 
 	thread_local! {
@@ -493,6 +497,20 @@ pub(crate) mod fake_gl {
 	//==============================================================================
 	pub(crate) fn take_cleared_float_buffer_list() -> Vec<(u32, i32, [f32; 4])> {
 		FAKE_GL_STATE.with(|state_cell| std::mem::take(&mut state_cell.borrow_mut().cleared_float_buffer_list))
+	}
+
+	//==============================================================================
+	/// 맡긴 링크가 아직 끝나지 않았다고 답할지 정하기.
+	//==============================================================================
+	pub(crate) fn set_link_running(is_link_running: bool) {
+		FAKE_GL_STATE.with(|state_cell| state_cell.borrow_mut().is_link_running = is_link_running);
+	}
+
+	//==============================================================================
+	/// 링크가 끝났는지 물은 수를 꺼내기. (꺼낸 뒤 0 이 된다)
+	//==============================================================================
+	pub(crate) fn take_completion_query_count() -> u32 {
+		FAKE_GL_STATE.with(|state_cell| std::mem::take(&mut state_cell.borrow_mut().completion_query_count))
 	}
 
 	//==============================================================================
@@ -745,11 +763,19 @@ pub(crate) mod fake_gl {
 	}
 
 	//==============================================================================
-	/// glGetShaderiv, glGetProgramiv 자리. (늘 1, 컴파일과 링크가 됐다고 본다)
+	/// glGetShaderiv, glGetProgramiv 자리. (늘 1, 컴파일과 링크가 됐다고 본다, 링크가 끝났는지만 set_link_running 을 따른다)
 	//==============================================================================
-	extern "system" fn get_object_parameter(_name: u32, _parameter: u32, value: *mut i32) {
+	extern "system" fn get_object_parameter(_name: u32, parameter: u32, value: *mut i32) {
+		let mut answer = 1;
+		if parameter == glow::COMPLETION_STATUS {
+			FAKE_GL_STATE.with(|state_cell| {
+				let mut state = state_cell.borrow_mut();
+				state.completion_query_count += 1;
+				answer = !state.is_link_running as i32;
+			});
+		}
 		unsafe {
-			*value = 1;
+			*value = answer;
 		}
 	}
 
@@ -892,7 +918,7 @@ pub(crate) mod fake_gl {
 			b"glGetUniformBlockIndex" => get_uniform_block_index as *const c_void,
 			b"glReadPixels" => read_pixels as *const c_void,
 			b"glInvalidateFramebuffer" => invalidate_framebuffer as *const c_void,
-			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" => do_nothing as *const c_void,
+			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" | b"glBindAttribLocation" => do_nothing as *const c_void,
 			b"glClearBufferfv" => clear_buffer_f32_slice as *const c_void,
 			b"glBlitFramebuffer" => blit_framebuffer as *const c_void,
 			b"glRenderbufferStorageMultisample" => renderbuffer_storage_multisample as *const c_void,

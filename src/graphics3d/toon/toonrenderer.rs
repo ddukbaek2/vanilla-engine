@@ -5871,11 +5871,7 @@ impl ToonRenderer {
 	/// 프로그램의 유니폼 블록을 바인딩 자리에 잇기. (원본 createProgramSet 의 bindBlock, 블록이 없으면 건너뛴다)
 	//==============================================================================
 	unsafe fn bind_uniform_block(gl: &crate::GlContext, program: &ShaderProgram, name: &str, binding: u32) {
-		unsafe {
-			if let Some(block_index) = gl.get_uniform_block_index(program.get_program(), name) {
-				gl.uniform_block_binding(program.get_program(), block_index, binding);
-			}
-		}
+		gl.set_device_program_uniform_block(program.get_program(), name, binding);
 	}
 
 	//==============================================================================
@@ -7085,9 +7081,7 @@ impl ToonRenderer {
 	fn flush_prewarm(gl: &crate::GlContext) {
 		#[cfg(test)]
 		PREWARM_FLUSH_COUNT.with(|count| count.set(count.get() + 1));
-		unsafe {
-			gl.flush();
-		}
+		gl.flush_device();
 	}
 
 	//==============================================================================

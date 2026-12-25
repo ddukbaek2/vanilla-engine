@@ -85,9 +85,6 @@ use std::task::{Context, Poll};
 /// 스킨 모형 꼭짓점 어트리뷰트 이름. (엔진 표준 꼴의 vertexUv 와 옛 꼴의 vertexTextureCoordinate, 정점 셰이더가 이 이름으로 읽는다)
 const SKINNED_VERTEX_ATTRIBUTE_NAME_LIST: [&str; 6] = ["vertexPosition", "vertexNormal", "vertexUv", "vertexTextureCoordinate", "vertexJoints", "vertexWeights"];
 
-/// 정수 어트리뷰트 타입. (glGetActiveAttrib 의 type, INT 0x1404, UNSIGNED_INT 0x1405, INT_VEC2 ~ 4 0x8b53 ~ 0x8b55, UNSIGNED_INT_VEC2 ~ 4 0x8dc6 ~ 0x8dc8)
-const INTEGER_ATTRIBUTE_TYPE_LIST: [u32; 8] = [0x1404, 0x1405, 0x8b53, 0x8b54, 0x8b55, 0x8dc6, 0x8dc7, 0x8dc8];
-
 /// GLB 머리와 청크 타입.
 const GLB_MAGIC: u32 = 0x46546c67;
 const GLB_CHUNKTYPE_JSON: u32 = 0x4e4f534a;
@@ -3664,18 +3661,7 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn read_vertex_layout(gl: &crate::GlContext, shader_program: &ShaderProgram) -> Option<SkinnedVertexLayout> {
-		let program = shader_program.get_program();
-		let mut integer_name_list: Vec<String> = Vec::new();
-		unsafe {
-			let active_attribute_count = gl.get_active_attributes(program);
-			for attribute_index in 0..active_attribute_count {
-				if let Some(active_attribute) = gl.get_active_attribute(program, attribute_index) {
-					if INTEGER_ATTRIBUTE_TYPE_LIST.contains(&active_attribute.atype) {
-						integer_name_list.push(active_attribute.name);
-					}
-				}
-			}
-		}
+		let integer_name_list = gl.list_device_integer_attributes(shader_program.get_program());
 		let mut attribute_list = Vec::new();
 		let mut is_standard = true;
 		for attribute_name in SKINNED_VERTEX_ATTRIBUTE_NAME_LIST {

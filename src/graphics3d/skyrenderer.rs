@@ -164,11 +164,7 @@ impl SkyRenderer {
 			let (vertex_shader, fragment_shader) = SkyRenderer::read_program_sources(path, self.color_space);
 			match ShaderProgram::new(gl, &vertex_shader, &fragment_shader) {
 				Ok(program) => {
-					unsafe {
-						if let Some(block_index) = gl.get_uniform_block_index(program.get_program(), "ToonFrame") {
-							gl.uniform_block_binding(program.get_program(), block_index, FRAME_BLOCK_BINDING);
-						}
-					}
+					gl.set_device_program_uniform_block(program.get_program(), "ToonFrame", FRAME_BLOCK_BINDING);
 					self.program_list[path as usize] = Some(program);
 				}
 				Err(error) => {

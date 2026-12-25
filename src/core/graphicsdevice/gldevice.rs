@@ -14,12 +14,14 @@
 //! - 판의 복사와 읽기는 원본을 READ_FRAMEBUFFER 에, 옮길 대상을 DRAW_FRAMEBUFFER 에 묶고 묶은 채 둔다. 앞단은 이미 묶인 판을 다시 묶지 않으려고 묶는 일을 스스로 하고 이 장치의 blit_bound_targets 같은 함수를 부른다.
 //!   읽을 색 버퍼와 그릴 색 버퍼는 색 판이 여럿인 판에서만 고르고, 끝나면 처음 것(첫 색 판에서 읽고 모든 색 판에 그린다)으로 되돌린다.
 //! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
-//! - 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
+//!   바로 짓기는 컴파일과 링크마다 결과를 물어 기다린다. 맡기기는 링크까지 묻지 않고 걸고, 셰이더 손잡이를 프로그램의 표에 든 채 finish_program 에서 결과를 묻는다. 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (GL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
+//! - 유니폼, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
 use crate::core::glcontext::read_context_loss;
-use crate::core::graphic::{is_gl_binding_present, GlUniformLocation};
+use crate::core::graphic::{is_gl_binding_present, GlShader, GlUniformLocation};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use glow::HasContext;
@@ -90,6 +92,9 @@ const TIME_ELAPSED: u32 = 0x88BF;
 /// GPU 시계가 끊겼는지. (웹 GPU_DISJOINT_EXT)
 #[cfg(target_arch = "wasm32")]
 const GPU_DISJOINT: u32 = 0x8FBB;
+
+/// 셰이더가 정수로 읽는 정점 속성의 타입. (glGetActiveAttrib 의 type)
+const INTEGER_ATTRIBUTE_TYPE_LIST: [u32; 8] = [glow::INT, glow::UNSIGNED_INT, glow::INT_VEC2, glow::INT_VEC3, glow::INT_VEC4, glow::UNSIGNED_INT_VEC2, glow::UNSIGNED_INT_VEC3, glow::UNSIGNED_INT_VEC4];
 
 //==============================================================================
 /// GL 내부 형식의 엔진 형식 찾기. (엔진이 쓰지 않는 형식이면 None)
@@ -477,6 +482,48 @@ struct GlRenderTargetTable {
 }
 
 //==============================================================================
+/// GLSL ES 3.00 의 글을 이 GL 이 받는 글로 바꾸기. (데스크탑은 머리만 GLSL 3.30 으로, 웹은 그대로)
+//==============================================================================
+fn read_opengl_source(source: &str) -> Cow<'_, str> {
+	if cfg!(target_arch = "wasm32") {
+		return Cow::Borrowed(source);
+	}
+	Cow::Owned(source.replacen("#version 300 es", "#version 330 core", 1))
+}
+
+//==============================================================================
+/// 맡긴 짓기를 끝낼 때 쓸 것.
+//==============================================================================
+struct GlPendingProgram {
+	vertex_shader: GlShader,
+	fragment_shader: GlShader,
+	/// 이을 유니폼 블록의 이름과 묶는 번호.
+	uniform_block_list: Vec<(String, u32)>,
+}
+
+//==============================================================================
+/// 프로그램 하나의 기억.
+//==============================================================================
+struct GlProgramRecord {
+	/// 맡긴 채 아직 끝내지 않은 짓기. (바로 지었거나 끝냈으면 None)
+	pending: Option<GlPendingProgram>,
+	/// 링크가 끝났다고 GL 이 답한 적이 있는지. (끝남은 되돌지 않아 다시 묻지 않는다)
+	is_completion_seen: bool,
+}
+
+//==============================================================================
+/// 살아 있는 프로그램의 기억.
+//==============================================================================
+struct GlProgramTable {
+	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 프로그램과 셰이더가 모두 사라져 비운다)
+	loss_count: u32,
+	/// 장치가 지은 프로그램. (게임이 GL 로 지은 것은 없다)
+	record_table: HashMap<ProgramHandle, GlProgramRecord, BuildHasherDefault<HandleHasher>>,
+	/// 링크가 끝났다는 것을 모르는 채 지우라고 한 프로그램. (웹만, delete_settled_programs 가 끝난 것부터 지운다)
+	deferred_deletion_list: Vec<ProgramHandle>,
+}
+
+//==============================================================================
 /// 기억한 형식의 답.
 //==============================================================================
 struct FormatSupportCache {
@@ -499,6 +546,7 @@ pub(crate) struct GlDevice {
 	buffer_table: Mutex<GlBufferTable>,
 	vertex_input_table: Mutex<GlVertexInputTable>,
 	render_target_table: Mutex<GlRenderTargetTable>,
+	program_table: Mutex<GlProgramTable>,
 }
 
 impl GlDevice {
@@ -517,6 +565,7 @@ impl GlDevice {
 			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
 			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), layout_list: Vec::new(), index_work_vertex_array: None }),
 			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::default(), screen_signature: None }),
+			program_table: Mutex::new(GlProgramTable { loss_count: 0, record_table: HashMap::default(), deferred_deletion_list: Vec::new() }),
 		}
 	}
 
@@ -1907,6 +1956,89 @@ impl GlDevice {
 		}
 		signature
 	}
+
+	//==============================================================================
+	/// 프로그램의 기억 빌리기. (앞서 컨텍스트를 잃었으면 비운다)
+	//==============================================================================
+	fn borrow_program_table(&self) -> MutexGuard<'_, GlProgramTable> {
+		let mut program_table = self.program_table.lock().unwrap_or_else(PoisonError::into_inner);
+		let loss_count = read_context_loss().1;
+		if program_table.loss_count != loss_count {
+			program_table.loss_count = loss_count;
+			program_table.record_table.clear();
+			program_table.deferred_deletion_list.clear();
+		}
+		program_table
+	}
+
+	//==============================================================================
+	/// 셰이더 하나 컴파일하기.
+	///
+	/// # 인자
+	/// - `shader_type`: VERTEX_SHADER 나 FRAGMENT_SHADER.
+	/// - `source`: 셰이더의 글. (GLSL ES 3.00)
+	/// - `is_deferred`: 결과를 묻지 않고 맡기기만 하는지.
+	///
+	/// # 돌려줌
+	/// 컴파일한 셰이더. 짓지 못했거나 결과를 물어 실패했으면 까닭. (지은 셰이더는 지운다)
+	//==============================================================================
+	unsafe fn compile_shader(&self, shader_type: u32, source: &str, is_deferred: bool) -> Result<GlShader, String> {
+		let context = &self.context;
+		unsafe {
+			let shader = context.create_shader(shader_type)?;
+			context.shader_source(shader, &read_opengl_source(source));
+			context.compile_shader(shader);
+			if !is_deferred && !context.get_shader_compile_status(shader) {
+				let shader_info_log = context.get_shader_info_log(shader);
+				context.delete_shader(shader);
+				return Err(format!("셰이더 컴파일 실패: {}", shader_info_log));
+			}
+			Ok(shader)
+		}
+	}
+
+	//==============================================================================
+	/// 링크를 마친 프로그램에서 셰이더 둘을 떼고 지우기.
+	//==============================================================================
+	unsafe fn release_shaders(&self, program: ProgramHandle, vertex_shader: GlShader, fragment_shader: GlShader) {
+		let context = &self.context;
+		unsafe {
+			context.detach_shader(program, vertex_shader);
+			context.detach_shader(program, fragment_shader);
+			context.delete_shader(vertex_shader);
+			context.delete_shader(fragment_shader);
+		}
+	}
+
+	//==============================================================================
+	/// 링크가 끝났다는 것을 브라우저가 받았는지. (확장이 없거나 컨텍스트를 잃었으면 참, 물을 뿐 기다리지 않는다)
+	/// - 크롬은 KHR_parallel_shader_compile 을 켠 컨텍스트에서 링크마다 GPU 프로세스에 링크가 끝났는지 묻는 쿼리를 걸고 끝날 때까지 다시 묻는다.
+	///   크롬 158 은 그 사이 프로그램이 지워지면 지운 프로그램의 링크 결과를 읽어 GL_INVALID_VALUE 를 남기고 다음 getError 가 그것을 돌려준다.
+	//==============================================================================
+	fn is_link_settled(&self, program: ProgramHandle) -> bool {
+		if read_context_loss().0 || !self.get_limits().has_parallel_program_build {
+			return true;
+		}
+		unsafe { self.context.get_program_completion_status(program) }
+	}
+
+	//==============================================================================
+	/// 지우기를 미룬 프로그램 가운데 링크가 끝난 것 지우기. (프레임마다 부른다, 데스크탑은 미루지 않아 하는 일이 없다)
+	//==============================================================================
+	pub(crate) fn delete_settled_programs(&self) {
+		if !cfg!(target_arch = "wasm32") {
+			return;
+		}
+		self.borrow_program_table().deferred_deletion_list.retain(|program| {
+			let is_settled = self.is_link_settled(*program);
+			if is_settled {
+				unsafe {
+					self.context.delete_program(*program);
+				}
+			}
+			!is_settled
+		});
+	}
 }
 
 //==============================================================================
@@ -2314,24 +2446,175 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
-	fn create_program(&self, _descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
-		Err(describe_missing_function("create_program"))
+	//==============================================================================
+	/// 프로그램 짓기. (맡기기만 하면 결과를 묻지 않고 링크까지 건다)
+	//==============================================================================
+	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
+		let context = &self.context;
+		unsafe {
+			let vertex_shader = self.compile_shader(glow::VERTEX_SHADER, descriptor.vertex_source, descriptor.is_deferred)?;
+			let fragment_shader = match self.compile_shader(glow::FRAGMENT_SHADER, descriptor.fragment_source, descriptor.is_deferred) {
+				Ok(fragment_shader) => {
+					fragment_shader
+				}
+				Err(error) => {
+					context.delete_shader(vertex_shader);
+					return Err(error);
+				}
+			};
+			let program = match context.create_program() {
+				Ok(program) => {
+					program
+				}
+				Err(error) => {
+					context.delete_shader(vertex_shader);
+					context.delete_shader(fragment_shader);
+					return Err(error);
+				}
+			};
+			context.attach_shader(program, vertex_shader);
+			context.attach_shader(program, fragment_shader);
+			for (attribute_name, location) in descriptor.attribute_locations {
+				context.bind_attrib_location(program, *location, attribute_name);
+			}
+			context.link_program(program);
+			let mut pending = None;
+			if descriptor.is_deferred {
+				let uniform_block_list = descriptor.uniform_blocks.iter().map(|(block_name, block_binding)| (String::from(*block_name), *block_binding)).collect();
+				pending = Some(GlPendingProgram { vertex_shader, fragment_shader, uniform_block_list });
+			}
+			else {
+				let is_linked = context.get_program_link_status(program);
+				self.release_shaders(program, vertex_shader, fragment_shader);
+				if !is_linked {
+					let program_info_log = context.get_program_info_log(program);
+					context.delete_program(program);
+					return Err(format!("셰이더 프로그램 링크 실패: {}", program_info_log));
+				}
+				for (block_name, block_binding) in descriptor.uniform_blocks {
+					self.set_program_uniform_block(program, block_name, *block_binding);
+				}
+			}
+			self.borrow_program_table().record_table.insert(program, GlProgramRecord { pending, is_completion_seen: false });
+			Ok(program)
+		}
 	}
 
-	fn read_program_state(&self, _program: ProgramHandle) -> ProgramState {
-		panic!("{}", describe_missing_function("read_program_state"));
+	//==============================================================================
+	/// 맡긴 짓기가 끝났는지. (KHR_parallel_shader_compile 이 없으면 늘 참)
+	/// - 끝남을 묻는 일은 GPU 와 오가는 일이라 끝난 것은 다시 묻지 않는다.
+	//==============================================================================
+	fn is_program_built(&self, program: ProgramHandle) -> bool {
+		if !self.get_limits().has_parallel_program_build {
+			return true;
+		}
+		let mut program_table = self.borrow_program_table();
+		let Some(record) = program_table.record_table.get_mut(&program).filter(|record| record.pending.is_some()) else {
+			return true;
+		};
+		if !record.is_completion_seen {
+			record.is_completion_seen = unsafe { self.context.get_program_completion_status(program) };
+		}
+		record.is_completion_seen
 	}
 
-	fn find_uniform(&self, _program: ProgramHandle, _name: &str) -> Option<GlUniformLocation> {
-		panic!("{}", describe_missing_function("find_uniform"));
+	//==============================================================================
+	/// 맡긴 짓기 끝내기. (정점, 조각, 링크의 차례로 묻고 처음 틀린 것의 까닭을 준다)
+	//==============================================================================
+	fn finish_program(&self, program: ProgramHandle) -> Result<(), String> {
+		let pending = match self.borrow_program_table().record_table.get_mut(&program) {
+			Some(record) => {
+				record.pending.take()
+			}
+			None => {
+				// 컨텍스트를 잃어 사라졌다. (잃은 GL 에 물은 것과 같은 글, 로그가 비어 있다)
+				return Err(String::from("셰이더 컴파일 실패: "));
+			}
+		};
+		let Some(GlPendingProgram { vertex_shader, fragment_shader, uniform_block_list }) = pending else {
+			return Ok(());
+		};
+		let context = &self.context;
+		unsafe {
+			let mut error_message = None;
+			if !context.get_shader_compile_status(vertex_shader) {
+				error_message = Some(format!("셰이더 컴파일 실패: {}", context.get_shader_info_log(vertex_shader)));
+			}
+			else if !context.get_shader_compile_status(fragment_shader) {
+				error_message = Some(format!("셰이더 컴파일 실패: {}", context.get_shader_info_log(fragment_shader)));
+			}
+			else if !context.get_program_link_status(program) {
+				error_message = Some(format!("셰이더 프로그램 링크 실패: {}", context.get_program_info_log(program)));
+			}
+			self.release_shaders(program, vertex_shader, fragment_shader);
+			if let Some(error_message) = error_message {
+				self.borrow_program_table().record_table.remove(&program);
+				context.delete_program(program);
+				return Err(error_message);
+			}
+		}
+		for (block_name, block_binding) in &uniform_block_list {
+			self.set_program_uniform_block(program, block_name, *block_binding);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 유니폼 블록 하나 잇기. (블록의 자리를 묻고, 있으면 묶는 번호를 준다)
+	//==============================================================================
+	fn set_program_uniform_block(&self, program: ProgramHandle, block_name: &str, block_binding: u32) {
+		unsafe {
+			if let Some(block_index) = self.context.get_uniform_block_index(program, block_name) {
+				self.context.uniform_block_binding(program, block_index, block_binding);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 정점 속성의 자리 찾기.
+	//==============================================================================
+	fn find_attribute(&self, program: ProgramHandle, name: &str) -> Option<u32> {
+		unsafe { self.context.get_attrib_location(program, name) }
+	}
+
+	//==============================================================================
+	/// 셰이더가 정수로 읽는 정점 속성의 이름. (살아 있는 속성을 하나씩 묻는다)
+	//==============================================================================
+	fn list_integer_attributes(&self, program: ProgramHandle) -> Vec<String> {
+		unsafe {
+			let attribute_count = self.context.get_active_attributes(program);
+			(0..attribute_count).filter_map(|attribute_index| self.context.get_active_attribute(program, attribute_index)).filter(|attribute| INTEGER_ATTRIBUTE_TYPE_LIST.contains(&attribute.atype)).map(|attribute| attribute.name).collect()
+		}
+	}
+
+	//==============================================================================
+	/// 유니폼의 자리 찾기.
+	//==============================================================================
+	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<GlUniformLocation> {
+		unsafe { self.context.get_uniform_location(program, name) }
 	}
 
 	fn write_uniform(&self, _program: ProgramHandle, _location: &GlUniformLocation, _value: UniformValue) {
 		panic!("{}", describe_missing_function("write_uniform"));
 	}
 
-	fn delete_program(&self, _program: ProgramHandle) {
-		panic!("{}", describe_missing_function("delete_program"));
+	//==============================================================================
+	/// 프로그램 지우기. (맡긴 채면 그 셰이더도 지운다)
+	/// - 웹은 링크가 끝났다는 것을 브라우저가 받기 전이면 GL 의 지우기를 끝난 뒤로 미룬다. (is_link_settled, delete_settled_programs)
+	//==============================================================================
+	fn delete_program(&self, program: ProgramHandle) {
+		let record = self.borrow_program_table().record_table.remove(&program);
+		unsafe {
+			if let Some(pending) = record.as_ref().and_then(|record| record.pending.as_ref()) {
+				self.context.delete_shader(pending.vertex_shader);
+				self.context.delete_shader(pending.fragment_shader);
+			}
+			if cfg!(target_arch = "wasm32") && record.is_some_and(|record| !record.is_completion_seen) && !self.is_link_settled(program) {
+				self.borrow_program_table().deferred_deletion_list.push(program);
+				return;
+			}
+			self.context.delete_program(program);
+		}
 	}
 
 	// GL 은 그리는 순간의 상태로 그려 미리 지을 파이프라인이 없다.
@@ -2344,6 +2627,15 @@ impl GraphicsDevice for GlDevice {
 
 	fn end_frame(&self) -> Result<(), DeviceError> {
 		panic!("{}", describe_missing_function("end_frame"));
+	}
+
+	//==============================================================================
+	/// 맡긴 명령을 GPU 로 보내기.
+	//==============================================================================
+	fn flush(&self) {
+		unsafe {
+			self.context.flush();
+		}
 	}
 
 	fn begin_pass(&self, _descriptor: &PassDescriptor) {
@@ -2646,8 +2938,10 @@ mod tests {
 		let gl = fake_gl::create_context();
 		let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
 		assert_eq!(device.get_name(), "opengl");
-		let error = device.create_program(&ProgramDescriptor { label: "시험", vertex_source: "", fragment_source: "", attribute_locations: &[], uniform_blocks: &[], is_deferred: false }).expect_err("아직 없다");
-		assert_eq!(error, "GraphicsDevice::create_program 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
+		let program = ProgramHandle::from_index(NonZeroU32::new(1).expect("번호"));
+		let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
+		let error = device.set_pipeline(&PipelineDescriptor { program, vertex_layout: 0, state, target: TargetSignature::EMPTY }).expect_err("아직 없다");
+		assert_eq!(error, "GraphicsDevice::set_pipeline 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
 		let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.wait_idle())).expect_err("아직 없다");
 		assert_eq!(panic_payload.downcast_ref::<String>().map(String::as_str), Some("GraphicsDevice::wait_idle 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다."));
 	}
@@ -2680,6 +2974,121 @@ mod tests {
 		assert!(gl.read_opengl_device("시험").borrow_render_target_table().surface_table.is_empty());
 		assert_eq!(gl.get_limits().maximum_sample_count, 4);
 		GlContext::set_context_lost(false);
+	}
+
+	//==============================================================================
+	/// 맡길 프로그램의 서술자.
+	//==============================================================================
+	fn describe_program(is_deferred: bool) -> ProgramDescriptor<'static> {
+		ProgramDescriptor { label: "시험", vertex_source: "", fragment_source: "", attribute_locations: &[("vertexPosition", 0)], uniform_blocks: &[("JointBlock", 3)], is_deferred }
+	}
+
+	//==============================================================================
+	/// 살아 있는 셰이더와 프로그램 수.
+	//==============================================================================
+	fn read_live_counts() -> (usize, usize) {
+		(fake_gl::get_live_count(fake_gl::FakeGlObject::Shader), fake_gl::get_live_count(fake_gl::FakeGlObject::Program))
+	}
+
+	//==============================================================================
+	/// 뒤에서 짓는 기기는 끝날 때까지 묻고 끝난 것은 다시 묻지 않는다. 바로 지은 것과 뒤에서 짓지 못하는 기기는 묻지 않고 늘 끝났다고 답한다.
+	//==============================================================================
+	#[test]
+	fn completion_is_asked_until_done_and_only_on_parallel_devices() {
+		let gl = fake_gl::create_context();
+		let device = gl.read_opengl_device("시험");
+		device.set_limits_for_test(DeviceLimits { has_parallel_program_build: true, ..DeviceLimits::new_unknown() });
+		fake_gl::set_link_running(true);
+		let program = device.create_program(&describe_program(true)).expect("맡기기");
+		assert_eq!(read_live_counts(), (2, 1), "맡긴 동안 셰이더 둘을 장치가 든다");
+		assert!(!device.is_program_built(program) && !device.is_program_built(program));
+		assert_eq!(fake_gl::take_completion_query_count(), 2);
+		fake_gl::set_link_running(false);
+		assert!(device.is_program_built(program) && device.is_program_built(program));
+		assert_eq!(fake_gl::take_completion_query_count(), 1, "끝난 것은 다시 묻지 않는다");
+		assert_eq!(device.finish_program(program), Ok(()));
+		assert_eq!(device.finish_program(program), Ok(()), "끝낸 것은 하는 일이 없다");
+		assert_eq!(read_live_counts(), (0, 1));
+		fake_gl::set_link_running(true);
+		let immediate_program = device.create_program(&describe_program(false)).expect("바로 짓기");
+		assert!(device.is_program_built(program) && device.is_program_built(immediate_program));
+		device.delete_program(program);
+		device.delete_program(immediate_program);
+		assert_eq!((read_live_counts(), fake_gl::take_completion_query_count()), ((0, 0), 0), "데스크탑은 지울 때도 묻지 않는다");
+		assert!(device.borrow_program_table().record_table.is_empty());
+
+		let gl = fake_gl::create_context();
+		let device = gl.read_opengl_device("시험");
+		device.set_limits_for_test(DeviceLimits { has_parallel_program_build: false, ..DeviceLimits::new_unknown() });
+		fake_gl::set_link_running(true);
+		let program = device.create_program(&describe_program(true)).expect("맡기기");
+		assert!(device.is_program_built(program));
+		assert_eq!(fake_gl::take_completion_query_count(), 0);
+		assert_eq!(device.finish_program(program), Ok(()));
+	}
+
+	//==============================================================================
+	/// 맡기기도 짓지 못하면 앞서 지은 것을 지운다.
+	//==============================================================================
+	#[test]
+	fn deferred_failure_deletes_created_objects() {
+		for (object, success_count) in [(fake_gl::FakeGlObject::Shader, 0), (fake_gl::FakeGlObject::Shader, 1), (fake_gl::FakeGlObject::Program, 0)] {
+			let gl = fake_gl::create_context();
+			let device = gl.read_opengl_device("시험");
+			fake_gl::fail_after(object, success_count);
+			assert!(device.create_program(&describe_program(true)).is_err());
+			assert_eq!(read_live_counts(), (0, 0), "{:?} {}", object, success_count);
+			assert!(device.borrow_program_table().record_table.is_empty());
+		}
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 잃으면 프로그램의 표를 비운다. 맡긴 것은 끝났다고 답하고, 끝내면 GL 을 부르지 않고 까닭을 준다.
+	//==============================================================================
+	#[test]
+	fn lost_programs_are_forgotten_and_finish_with_an_error() {
+		let gl = fake_gl::create_context();
+		let device = gl.read_opengl_device("시험");
+		device.set_limits_for_test(DeviceLimits { has_parallel_program_build: true, ..DeviceLimits::new_unknown() });
+		fake_gl::set_link_running(true);
+		let pending_program = device.create_program(&describe_program(true)).expect("맡기기");
+		let built_program = device.create_program(&describe_program(false)).expect("바로 짓기");
+		assert_eq!(device.borrow_program_table().record_table.len(), 2);
+		GlContext::set_context_lost(true);
+		assert!(device.borrow_program_table().record_table.is_empty());
+		assert!(device.is_program_built(pending_program) && device.is_program_built(built_program));
+		assert_eq!(device.finish_program(pending_program), Err(String::from("셰이더 컴파일 실패: ")));
+		assert_eq!(fake_gl::take_completion_query_count(), 0);
+		device.delete_program(pending_program);
+		GlContext::set_context_lost(false);
+		// 되살린 뒤에는 새로 지은 것만 기억한다.
+		let next_program = device.create_program(&describe_program(true)).expect("맡기기");
+		assert_eq!(device.borrow_program_table().record_table.keys().copied().collect::<Vec<_>>(), [next_program]);
+		assert!(!device.is_program_built(next_program));
+		fake_gl::set_link_running(false);
+		assert_eq!(device.finish_program(next_program), Ok(()));
+	}
+
+	//==============================================================================
+	/// 셰이더 미리 링크는 뒤에서 짓는 기기에서만 맡기고, 끝난 것부터 프로그램과 셰이더를 지운다.
+	//==============================================================================
+	#[test]
+	fn shader_warmer_deletes_programs_when_done() {
+		use crate::core::shaderwarmer::ShaderWarmer;
+		let gl = fake_gl::create_context();
+		gl.read_opengl_device("시험").set_limits_for_test(DeviceLimits { has_parallel_program_build: true, ..DeviceLimits::new_unknown() });
+		fake_gl::set_link_running(true);
+		let mut shader_warmer = ShaderWarmer::new(&gl, &[("", "", &[("vertexPosition", 0)]), ("", "", &[])]);
+		assert_eq!(read_live_counts(), (4, 2));
+		shader_warmer.update(&gl);
+		assert!(!shader_warmer.is_finished());
+		fake_gl::set_link_running(false);
+		shader_warmer.update(&gl);
+		assert!(shader_warmer.is_finished());
+		assert_eq!(read_live_counts(), (0, 0));
+		let gl = fake_gl::create_context();
+		assert!(ShaderWarmer::new(&gl, &[("", "", &[])]).is_finished());
+		assert_eq!(read_live_counts(), (0, 0));
 	}
 
 	//==============================================================================

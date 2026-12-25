@@ -1021,14 +1021,33 @@ pub(crate) unsafe fn get_program_link_status(gl: &GlContext, program: GlProgram)
 	is_linked
 }
 
-/// 프로그램 지우기. (원본 deleteProgram, 쓰는 중인 것은 지워도 계속 쓰이고, 다시 쓰게 하면 GL 이 무시한다)
+/// 장치가 지은 프로그램 적기. (GlContext 의 앞단이 알린다, is_linked 는 링크까지 됐다고 확인했는지, 맡기기만 했으면 모른다로 둔다)
+#[inline]
+pub(crate) fn note_program_built(gl: &GlContext, program: GlProgram, is_linked: bool) {
+	note_call(|| format!("build_program({:?}, 링크 확인 {})", program, is_linked));
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			let mut program_link_status_table = state_cache.program_link_status_table.borrow_mut();
+			if is_linked {
+				program_link_status_table.insert(program, true);
+			}
+			else {
+				program_link_status_table.remove(&program);
+			}
+		}
+	});
+}
+
+/// 프로그램 지우기. (원본 deleteProgram, 쓰는 중인 것은 지워도 계속 쓰이고, 다시 쓰게 하면 GL 이 무시한다, 장치의 지우기를 거친다)
 #[inline]
 pub(crate) unsafe fn delete_program(gl: &GlContext, program: GlProgram) {
-	let context = gl.read_opengl("delete_program");
+	gl.delete_device_program(program);
+}
+
+/// 지운 프로그램 적기. (GlContext 의 앞단이 장치로 지운 뒤 알린다)
+#[inline]
+pub(crate) fn note_program_deleted(gl: &GlContext, program: GlProgram) {
 	note_call(|| format!("delete_program({:?})", program));
-	unsafe {
-		context.delete_program(program);
-	}
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.program_link_status_table.borrow_mut().insert(program, false);

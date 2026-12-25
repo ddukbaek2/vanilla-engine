@@ -6,6 +6,7 @@
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
+//!   셰이더 프로그램도 create_device_program 같은 앞단 함수로 짓고 묻고 지운다. (ShaderProgram 과 ShaderWarmer 가 부른다) create_shader, link_program 같은 GL 함수는 게임이 쓴다.
 //!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
@@ -18,9 +19,9 @@
 //==============================================================================
 use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
-use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -2192,6 +2193,180 @@ impl GlContext {
 			}
 			ReadSource::Canvas => {
 				self.bind_opengl_target(glow::READ_FRAMEBUFFER, None);
+			}
+		}
+	}
+}
+
+//==============================================================================
+// 셰이더 프로그램의 앞단. (ShaderProgram, ShaderWarmer 와 렌더러가 부른다, 그래픽 장치로 하고 상태 캐시에 링크 결과를 알린다)
+// - 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (ShaderProgram::destroy, OpenGL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 프로그램 짓기.
+	///
+	/// # 인자
+	/// - `descriptor`: 지을 프로그램. (GLSL ES 3.00 의 두 글, 정점 속성의 자리, 이을 유니폼 블록, 맡기기만 하는지)
+	///
+	/// # 돌려줌
+	/// 지은 프로그램. (다 쓰면 delete_device_program) 짓지 못하면 까닭. 맡기기만 했으면 finish_device_program 이 결과를 알린다.
+	//==============================================================================
+	pub(crate) fn create_device_program(&self, descriptor: &ProgramDescriptor) -> Result<GlProgram, String> {
+		let program = match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.create_program(descriptor)?
+			}
+		};
+		glstatecache::note_program_built(self, program, !descriptor.is_deferred);
+		Ok(program)
+	}
+
+	//==============================================================================
+	/// 맡긴 짓기가 끝났는지. (기다리지 않는다, 뒤에서 짓지 못하는 기기면 늘 참)
+	///
+	/// # 인자
+	/// - `program`: 프로그램.
+	///
+	/// # 돌려줌
+	/// 끝났으면 true. (잘 지었는지는 finish_device_program 이 알린다)
+	//==============================================================================
+	pub(crate) fn is_device_program_built(&self, program: GlProgram) -> bool {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.is_program_built(program)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 맡긴 짓기 끝내기. (끝날 때까지 기다린다)
+	///
+	/// # 인자
+	/// - `program`: 맡긴 프로그램.
+	///
+	/// # 돌려줌
+	/// 짓지 못했으면 까닭. (프로그램은 지워졌다)
+	//==============================================================================
+	pub(crate) fn finish_device_program(&self, program: GlProgram) -> Result<(), String> {
+		let result = match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.finish_program(program)
+			}
+		};
+		match result {
+			Ok(()) => {
+				glstatecache::note_program_built(self, program, true);
+			}
+			Err(_) => {
+				glstatecache::note_program_deleted(self, program);
+			}
+		}
+		result
+	}
+
+	//==============================================================================
+	/// 다 지은 프로그램의 유니폼 블록 하나를 묶는 번호에 잇기.
+	///
+	/// # 인자
+	/// - `program`: 프로그램.
+	/// - `block_name`: 블록의 이름. (없으면 하는 일이 없다)
+	/// - `block_binding`: 묶는 번호. (set_device_uniform_buffer 의 block_binding)
+	//==============================================================================
+	pub(crate) fn set_device_program_uniform_block(&self, program: GlProgram, block_name: &str, block_binding: u32) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.set_program_uniform_block(program, block_name, block_binding);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 정점 속성의 자리 찾기. (부를 때마다 장치에 묻는다, ShaderProgram 이 기억한다)
+	///
+	/// # 인자
+	/// - `program`: 다 지은 프로그램.
+	/// - `name`: 속성의 이름.
+	///
+	/// # 돌려줌
+	/// 자리. 셰이더가 쓰지 않으면 None.
+	//==============================================================================
+	pub(crate) fn find_device_attribute(&self, program: GlProgram, name: &str) -> Option<u32> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.find_attribute(program, name)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 셰이더가 정수로 읽는 정점 속성의 이름. (부를 때마다 장치에 묻는다)
+	///
+	/// # 인자
+	/// - `program`: 다 지은 프로그램.
+	///
+	/// # 돌려줌
+	/// 이름의 목록.
+	//==============================================================================
+	pub(crate) fn list_device_integer_attributes(&self, program: GlProgram) -> Vec<String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.list_integer_attributes(program)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 유니폼의 자리 찾기. (부를 때마다 장치에 묻는다, ShaderProgram 이 기억한다)
+	///
+	/// # 인자
+	/// - `program`: 다 지은 프로그램.
+	/// - `name`: 유니폼의 이름.
+	///
+	/// # 돌려줌
+	/// 자리. 셰이더가 쓰지 않으면 None.
+	//==============================================================================
+	pub(crate) fn find_device_uniform(&self, program: GlProgram, name: &str) -> Option<GlUniformLocation> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.find_uniform(program, name)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 프로그램 지우기. (맡긴 채여도 된다)
+	///
+	/// # 인자
+	/// - `program`: 프로그램.
+	//==============================================================================
+	pub(crate) fn delete_device_program(&self, program: GlProgram) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_program(program);
+			}
+		}
+		glstatecache::note_program_deleted(self, program);
+	}
+
+	//==============================================================================
+	/// 장치가 지우기를 미룬 프로그램 가운데 지울 수 있게 된 것 지우기. (프레임을 마칠 때 부른다, 웹의 OpenGL 만 미룬다)
+	//==============================================================================
+	pub(crate) fn delete_settled_programs(&self) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_settled_programs();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 맡긴 명령을 GPU 로 보내기. (기다리지 않는다, 그리지 않는 프레임에도 맡긴 짓기가 나아가게)
+	//==============================================================================
+	pub(crate) fn flush_device(&self) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				GraphicsDevice::flush(device);
 			}
 		}
 	}

@@ -2638,7 +2638,7 @@ impl Graphic {
 	//==============================================================================
 	pub fn end_frame(&mut self) {
 		self.flush_batch();
-		crate::core::shaderprogram::delete_settled_programs(&self.gl);
+		self.gl.delete_settled_programs();
 		if self.frame_number.is_multiple_of(IMAGE_TEXTURE_SWEEP_INTERVAL) {
 			self.image_texture_cache.sweep(&self.gl);
 			if self.dynamic_atlas.as_mut().is_some_and(|dynamic_atlas| dynamic_atlas.sweep(&self.gl)) {

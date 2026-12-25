@@ -10,6 +10,8 @@ mod buffertests;
 mod copytests;
 pub(crate) mod gldevice;
 #[cfg(all(test, target_os = "macos"))]
+mod programtests;
+#[cfg(all(test, target_os = "macos"))]
 mod rendertargettests;
 #[cfg(all(test, target_os = "macos"))]
 mod texturetests;
@@ -117,19 +119,41 @@ pub trait GraphicsDevice {
 	fn delete_render_target(&self, render_target: RenderTargetHandle);
 
 	// 셰이더와 파이프라인.
-	/// 프로그램 짓기. (is_deferred 면 맡기기만 한다)
+	/// 프로그램 짓기. (짓지 못하면 지은 것을 스스로 지우고 까닭을 준다)
+	/// - is_deferred 가 아니면 다 지어 결과까지 보고 돌아온다. is_deferred 면 맡기기만 하고 셰이더가 틀린 것도 알리지 않는다. finish_program 이 알린다.
+	/// - Metal 과 DirectX 12 의 백엔드는 두 글의 해시로 구운 꾸러미에서 찾는다. 없으면 여기서(맡기기면 finish_program 에서) 까닭을 준다.
+	///   맡기기는 셰이더의 마지막 컴파일을 뒤 스레드에 시작만 시킨다. (Metal 은 MTLDevice 의 newLibraryWithSource 에 끝났을 때 부를 것을 주는 꼴, DirectX 12 는 D3DCompile 을 부르는 작업 스레드)
 	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String>;
 
-	/// 프로그램 짓기가 어디까지 왔는지.
-	fn read_program_state(&self, program: ProgramHandle) -> ProgramState;
+	/// 맡긴 짓기가 끝났는지. (기다리지 않는다, 잘 지었는지는 finish_program 이 알린다)
+	/// - 맡기지 않았거나 이미 끝낸 프로그램이면 참이다. 뒤에서 짓지 못하는 장치(한도의 has_parallel_program_build 가 거짓)도 늘 참이라, 부르는 쪽은 기다리지 않고 finish_program 으로 간다.
+	/// - 참은 다시 거짓이 되지 않는다. 장치를 잃어 사라진 프로그램도 참이다. (finish_program 이 까닭을 준다)
+	fn is_program_built(&self, program: ProgramHandle) -> bool;
+
+	/// 맡긴 짓기 끝내기. (끝날 때까지 기다린다, 맡기지 않았거나 이미 끝냈으면 하는 일이 없다)
+	/// - 지을 때 준 유니폼 블록을 여기서 잇는다. 짓지 못했으면 프로그램을 지우고 create_program 과 같은 글의 까닭을 준다.
+	fn finish_program(&self, program: ProgramHandle) -> Result<(), String>;
+
+	/// 다 지은 프로그램의 유니폼 블록 하나를 묶는 번호에 잇기. (그 이름의 블록이 없으면 하는 일이 없다)
+	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 블록을 찾아 프로그램마다의 표(블록의 버퍼 자리와 묶는 번호)에 적고, 그릴 때 set_uniform_buffer 로 고른 버퍼를 그 자리에 건다.
+	fn set_program_uniform_block(&self, program: ProgramHandle, block_name: &str, block_binding: u32);
+
+	/// 정점 속성의 자리 찾기. (셰이더가 쓰지 않으면 None)
+	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료의 속성 이름으로 답한다. attribute_locations 로 준 이름은 그 자리이고, 주지 않은 이름은 꾸러미를 구울 때 정한 자리다.
+	fn find_attribute(&self, program: ProgramHandle, name: &str) -> Option<u32>;
+
+	/// 셰이더가 정수(int, uint, 그 벡터)로 읽는 정점 속성의 이름. (정점 묶음의 형식을 고를 때, 차례는 정해지지 않는다)
+	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료의 속성 타입으로 답한다.
+	fn list_integer_attributes(&self, program: ProgramHandle) -> Vec<String>;
 
 	/// 유니폼의 자리 찾기. (셰이더가 쓰지 않으면 None)
+	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 찾은 유니폼의 번호를 자리에 담는다. (느슨한 유니폼을 모은 블록 안의 시작 자리와 타입, 샘플러면 텍스처 유닛을 적어 둘 칸)
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
 
 	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다)
 	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
 
-	/// 프로그램 지우기.
+	/// 프로그램 지우기. (짓는 중이어도, 쓰는 중이어도 된다. 이름은 바로 죽고, 짓던 것과 앞서 맡긴 그리기가 읽는 것은 백엔드가 뒤에 놓는다)
 	fn delete_program(&self, program: ProgramHandle);
 
 	/// 파이프라인 미리 짓기. (GL 은 하는 일이 없다)
@@ -141,6 +165,11 @@ pub trait GraphicsDevice {
 
 	/// 프레임 닫기. (명령을 내고 화면을 넘긴다)
 	fn end_frame(&self) -> Result<(), DeviceError>;
+
+	/// 맡긴 명령을 GPU 로 보내기. (기다리지 않는다, 패스 밖에서 부른다)
+	/// - 그리지 않는 프레임에도 맡긴 일이 나아가게 한다. OpenGL 은 뒤에서 짓는 프로그램의 컴파일과 링크도 명령이라 이것으로 시작된다.
+	/// - Metal 과 DirectX 12 의 백엔드는 모아 둔 명령을 낸다. (명령 버퍼의 commit, ExecuteCommandLists) 프로그램 짓기는 명령이 아니라 이것과 상관없이 나아간다.
+	fn flush(&self);
 
 	/// 패스 열기.
 	fn begin_pass(&self, descriptor: &PassDescriptor);

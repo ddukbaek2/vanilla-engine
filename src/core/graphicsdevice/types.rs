@@ -682,23 +682,10 @@ pub struct ProgramDescriptor<'a> {
 	pub fragment_source: &'a str,
 	/// 정점 속성의 이름과 자리.
 	pub attribute_locations: &'a [(&'a str, u32)],
-	/// 유니폼 블록의 이름과 묶는 번호.
+	/// 유니폼 블록의 이름과 묶는 번호. (다 지은 뒤 잇는다, 프로그램에 없는 이름은 넘어간다)
 	pub uniform_blocks: &'a [(&'a str, u32)],
-	/// 끝나기를 기다리지 않는다. (끝났는지는 read_program_state 로 묻는다)
+	/// 맡기기만 하고 끝나기를 기다리지 않는다. (끝났는지는 is_program_built 로 묻고, finish_program 으로 끝낸 뒤에 쓴다)
 	pub is_deferred: bool,
-}
-
-//==============================================================================
-/// 프로그램 짓기가 어디까지 왔는지.
-//==============================================================================
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProgramState {
-	/// 짓는 중.
-	Building,
-	/// 다 지었다.
-	Ready,
-	/// 짓지 못했다. (까닭)
-	Failed(String),
 }
 
 //==============================================================================
