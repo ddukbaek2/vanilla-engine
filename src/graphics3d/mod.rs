@@ -48,6 +48,10 @@ pub mod proceduralsky;
 pub mod reflectionprobe;
 pub mod renderer3d;
 pub mod rendertarget;
+pub mod scene3d;
+pub mod scene3dbounds;
+pub mod scene3ddocument;
+mod scene3dsettings;
 pub mod screenoutline;
 pub(crate) mod screenreflection;
 pub mod shader;
@@ -56,6 +60,7 @@ pub mod shadowmap;
 mod drawrenderstate;
 mod shadowregion;
 mod surfacedescription;
+mod surfacefield;
 pub mod skinnedmodel;
 pub(crate) mod skyrenderer;
 pub mod sphericalharmonics;
@@ -107,3 +112,9 @@ mod screenreflectiontests;
 mod skinmaterialtests;
 #[cfg(all(test, target_os = "macos"))]
 mod stencilstatetests;
+#[cfg(all(test, target_os = "macos"))]
+mod surfacefieldtests;
+#[cfg(test)]
+mod scene3ddocumenttests;
+#[cfg(all(test, target_os = "macos"))]
+mod scene3dtests;

@@ -29,6 +29,7 @@ const chromePathList = [
 const PAIR_LIST = [
 	{ name: "toonstyle", frame: "30", page: "examples/toonstyle/index.html", query: "", width: 1280, height: 720, readyFlag: "toonStyleReady" },
 	{ name: "toonmaterial", frame: "30", page: "examples/toonmaterial/index.html", query: "?frame=60", width: 1280, height: 720, readyFlag: "toonMaterialReady" },
+	{ name: "scene3d", frame: "60", page: "examples/scene3d/index.html", query: "", width: 1280, height: 720 },
 	{ name: "skeleton2d", frame: "170", page: "examples/skeleton2d/index.html", query: "?frame=135", width: 960, height: 540 },
 	{ name: "physics2d", frame: "60", page: "examples/physics2d/index.html", query: "?prestep=180", width: 1280, height: 720 },
 	{ name: "tilemapshowcase", frame: "60", page: "examples/tilemapshowcase/index.html", query: "?time=1.25", width: 1280, height: 720 },

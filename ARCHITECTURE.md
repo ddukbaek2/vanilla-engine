@@ -32,7 +32,8 @@ src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFin
 src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, LegacyLitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
                      LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
-                     ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료)
+                     ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료),
+                     Scene3D(씬 파일 .scene3d.json, scene3ddocument, scene3dsettings, scene3dbounds)
 src/graphics3d/toon/ 툰 3D: MeshBuilder, glbmeshreader, ToonRenderer, ToonLightSet, ToonMaterial, ToonDrawQueue, ToonScreenOutline, ToonVfx, ToonPostProcess, ToonView3D
 src/ui/              UIView, UIControl, UILabel, UIButton, UIToggleButton, UISlider, UIProgressView, UIProgressRing, UIImageView, UIScrollView, UIScrollBar,
                      TouchRecognizer, UIInputField(데스크탑 winit IME, 웹 숨긴 DOM input, 클립보드 arboard, 데스크탑 터치 빠른 메뉴 uiinputfieldmenu), UIListView, UISnapScrollView, UIDropdown,
@@ -207,6 +208,30 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 - 툰 바깥선은 두 가지이고 함께 써도 된다. (원본과 같은 셰이더)
   - 껍데기(inverted hull): MeshBuilder 가 같은 자리의 노멀을 모아 평균한 쪽으로 민 굵기를 짓고, ToonRenderer 가 바탕 자리에서 그리기마다의 굵기 배와 거리 배(set_outline_distance_scale)만큼 밀어 뒷면만 그린다. 색은 그리기마다(outline_color).
   - 화면 공간(ToonScreenOutline): 불투명한 모형을 같은 행렬로 한 번 더 그려 선의 판(노멀 팔면체 접기, 선 번호 14 비트, 꼴 2 비트, 깊이 24)을 짓고, 화소와 바로 이웃 넷 사이 경계마다 한 번 보아 선이면 경계 가운데를 씨앗(RGBA16UI, 반 화소 단위)으로 쓴다. 바깥 선은 빈 곳, 다른 번호, 서로의 접평면에서 깊이 문턱보다 떨어진 같은 번호. 꺾임 선은 같은 번호에서 두 노멀이 꺾임 각보다 벌어진 곳. 씨앗을 점프 플러딩(걸음 k, k/2, ..., 1)으로 퍼뜨리고, 그리는 영역 화소마다 선의 판 2x2 칸의 씨앗까지 거리로 clamp(굵기 / 2 - 거리 + 0.5, 0, 1) 만큼 섞는다. 선이 화소 사이에 서므로 띠와 평행한 둘째 선이 없다. 선의 판은 몸과 같은 화소에 그린다(모프, 디졸브, 양면, 알파 시험을 쓰는 그리기만 그 갈래를 더한 프로그램으로, 양면 재질의 뒷면은 노멀을 뒤집고 알파 문턱의 구멍은 여기서도 뚫린다). 스킨 모형의 뼈 행렬은 렌더러의 모형마다 버퍼를 같이 쓴다. 선의 판과 씨앗은 그리는 영역 해상도이고 set_resolution_scale 은 점프 플러딩 판만 줄여(모으기 패스) 줄여도 계단과 점선이 없다. 그리기 줄(ToonDrawQueue::set_screen_outline)에 맡기면 선의 판은 몸 앞에, 섞기는 바깥선 껍데기 뒤에 한다.
+
+### 3D 씬 파일 (Scene3D)
+
+씬 파일(`.scene3d.json`) 하나와 모형 파일이면 어느 도구, 어느 엔진에서 열어도 같은 화면이다. 유니티의 씬 파일, 언리얼의 레벨 자리다. 2D 와 UI 의 씬은 UIDocument 의 `.scene.json` 이 따로 맡는다. 칸의 표와 뜻은 원본 ARCHITECTURE.md 6-5 와 같고, 러스트의 표는 `scene3ddocument.rs` 의 머리에 있다.
+
+```
+Scene3D (scene3d.rs)          문서(serde_json 의 Value)를 쥐고 엔진 객체를 문서대로 조립한다. 새 렌더러가 아니다
+  scene3ddocument.rs          꼴의 표, 살피기, 글 쓰기, 상대 경로 (GL 없음)
+  scene3dsettings.rs          씬 파일의 값을 엔진 객체에 거는 자리 (처음 값은 갓 지은 엔진 객체에서 읽는다)
+  scene3dbounds.rs            경계 상자(SceneBounds3D)와 저절로 맞추기 (GL 없음)
+  SceneObject3D               물체의 손잡이 (모형은 SkinnedModel 인스턴스, 기본 도형은 MeshBuilder)
+  SceneTask3D                 고침 하나의 손잡이 (원본이 돌려주는 프로미스)
+```
+
+- **문서가 하나뿐인 원본이다.** 고치는 함수는 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태다. 엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 담기지 않는다.
+- 저장한 글은 원본의 toJsonText 와 바이트까지 같다. 칸의 차례를 지키고(serde_json 의 preserve_order, 배열 번호 꼴의 이름은 자바스크립트처럼 앞으로), 수는 자바스크립트의 글로 쓴다(misc/storagetext.rs). 맞추기의 셈은 크롬과 같은 함수로 한다(base/trigonometry.rs). 다만 구와 원통 같은 도형의 꼭짓점은 운영체제의 삼각 함수로 지어, 그런 물체에 카메라를 맞춘 값은 끝 자리가 다를 수 있다.
+- Scene3D 와 SceneObject3D 는 나눠 드는 손잡이다. clone 은 같은 씬을 가리킨다. 렌더러는 `Rc<RefCell<ToonRenderer>>`, 카메라는 붙인 ToonView3D 가 그릴 때마다 따라간다.
+- GL 을 쓰는 함수는 다른 3D 객체처럼 컨텍스트를 인자로 받는다. 씬을 다 쓰면 destroy 를 부른다.
+- 파일을 읽는 고침은 부른 차례대로 하나씩 한다. create_from_files 와 데스크탑의 load_from_url 은 그 자리에서 읽어 받은 SceneTask3D 가 이미 끝나 있다. 웹처럼 받는 동안이면 앞의 모습으로 그리다가, draw 나 손잡이의 await 가 파일을 다 받은 것부터 건다. 읽지 못하면 문서와 화면을 앞의 값으로 두고 결과가 Err 다. 꼴이 틀린 값은 함수가 바로 Err 를 돌려주고 아무것도 바꾸지 않는다.
+- 컨텍스트를 잃으면 그리지 않고, 되살아나면 문서와 파일로 다시 짓는다.
+- 엔진이 있으면 파일에 적지 않은 품질 항목은 엔진의 품질 단계를 따른다. 화면 공간 반사는 켜 두어도 품질 항목 ScreenSpaceReflection 이 거짓인 단계(Low, Medium)에서는 그리지 않는다. (원본과 같다)
+- PostProcessStack, ScreenOutline, ToonLightResponse, LightEnvironment, ShadowMap, 재질에 세터를 더하면 표에도 더한다. (scene3ddocumenttests.rs 가 표의 칸마다 거는 자리가 있는지 본다)
+- 시험: scene3ddocumenttests.rs(글과 셈, GL 없음, 원본이 낸 답 tests/assets/scene3d/reference.json 과 견줌), scene3dtests.rs(받는 동안과 컨텍스트 잃음), tests/scene3d.rs(손으로 조립한 같은 장면과 바이트까지 같은지, GL 자원이 남지 않는지). 원본과 맞대기는 tests/assets/scene3d/scene3dcompare.mjs 가 두 엔진으로 같은 씬을 그려 다른 화소와 저장한 글을 견준다.
+- 도구: 원본 저장소의 tools/sceneviewer (씬 뷰어, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
 
 ## 7. 애셋
 

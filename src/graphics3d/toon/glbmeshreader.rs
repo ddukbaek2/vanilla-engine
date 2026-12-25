@@ -1348,7 +1348,7 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 /// - BLEND 는 미리 곱한 알파로 섞는다. (곧은 알파와 같은 색이고, 불투명도가 1 이어도 비치는 것으로 그린다)
 /// - 바깥선 껍데기는 재질마다 나뉘지 않아 끈다. (범위마다 껍데기 전체를 겹쳐 그리지 않게, 따로 한 번 그린다)
 //==============================================================================
-fn create_surface_draw_options(material: &Value, index_start: usize, index_count: usize) -> ToonRangeDrawOptions {
+pub(crate) fn create_surface_draw_options(material: &Value, index_start: usize, index_count: usize) -> ToonRangeDrawOptions {
 	let surface = resolve_surface_description(read_gltf_surface_description(material));
 	let alpha_cutoff = if surface.alpha_cutoff <= 0.0 { 0.0 } else if surface.mask_opacity > 0.0 { surface.alpha_cutoff / surface.mask_opacity } else { DISCARD_ALL_ALPHA_CUTOFF };
 	ToonRangeDrawOptions {
@@ -1459,23 +1459,12 @@ pub fn read_glb_images(bytes: &[u8]) -> Result<Vec<ToonGlbImage>, String> {
 /// (너비, 높이, RGBA 바이트) 풀어 낸 그림. (ToonRenderer::create_texture 에 넘긴다) 풀지 못하면 Err(까닭 글).
 //==============================================================================
 pub fn decode_glb_image(image: &ToonGlbImage) -> Result<(u32, u32, Vec<u8>), String> {
-	// JPEG 은 image 크레이트가 아니라 엔진 해독기가 푼다. (데스크탑)
+	// JPEG 은 image 크레이트가 아니라 엔진 해독기가 푼다.
 	#[cfg(not(target_arch = "wasm32"))]
-	{
-		return crate::core::image::Image::decode_straight_pixels(&image.data).map_err(|error| format!("GLB 그림 {} 을 풀지 못했다: {}", image.name, error));
-	}
+	let decoded = crate::core::image::Image::decode_straight_pixels(&image.data);
 	#[cfg(target_arch = "wasm32")]
-	{
-		decode_glb_image_with_image_crate(image)
-	}
-}
-
-// 웹에서 image 크레이트로 GLB 안의 그림을 풀어 (너비, 높이, RGBA 바이트)로 돌려준다.
-#[cfg(target_arch = "wasm32")]
-fn decode_glb_image_with_image_crate(image: &ToonGlbImage) -> Result<(u32, u32, Vec<u8>), String> {
-	let decoded = image::load_from_memory(&image.data).map_err(|error| format!("GLB 그림 {} 을 풀지 못했다: {}", image.name, error))?;
-	let rgba = decoded.to_rgba8();
-	Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+	let decoded = crate::core::image::Image::decode_texture_straight_pixels(&image.data);
+	decoded.map_err(|error| format!("GLB 그림 {} 을 풀지 못했다: {}", image.name, error))
 }
 
 //==============================================================================

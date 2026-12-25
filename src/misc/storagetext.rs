@@ -533,7 +533,7 @@ fn push_json_number(json_text: &mut String, number_value: &Number) {
 //==============================================================================
 /// 배열 번호 꼴 이름이면 그 번호. (원본 객체가 먼저 수 차례로 두는 이름, 0 ~ 2^32 - 2 의 맨 꼴)
 //==============================================================================
-fn read_array_index_key(key: &str) -> Option<u32> {
+pub(crate) fn read_array_index_key(key: &str) -> Option<u32> {
 	if key.is_empty() || (key.len() > 1 && key.starts_with('0')) || !key.bytes().all(|byte| byte.is_ascii_digit()) {
 		return None;
 	}

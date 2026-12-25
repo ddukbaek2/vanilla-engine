@@ -589,7 +589,7 @@ No notice is required for these. They are listed so that the origin of the code 
 - The environment BRDF fit of `src/graphics3d/humanskinrenderer.rs` and the shader hash above are written for this engine. (The split sum integral is fitted by the engine's own least squares, not taken from another fit)
 ### Example assets (examples/assets/ancientmountain, toonshading, timelineshowcase, tilemapshowcase)
 
-The `ancientmountain`, `modelviewer`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase`, `scenedocument` and `tilemapshowcase` examples read the files below from the examples/assets folder of this repository (copied from the examples of the original vanilla.js repository, and also kept there with the same notice). They are not part of the engine crate, the published package or any build. Their sources are:
+The `ancientmountain`, `modelviewer`, `scene3d`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase`, `scenedocument` and `tilemapshowcase` examples read the files below from the examples/assets folder of this repository (copied from the examples of the original vanilla.js repository, and also kept there with the same notice). They are not part of the engine crate, the published package or any build. Their sources are:
 
 | Files | Source | License |
 | --- | --- | --- |

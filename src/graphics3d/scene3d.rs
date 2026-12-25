@@ -1,0 +1,3844 @@
+//==============================================================================
+//! 3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)
+//! - 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.
+//! - 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.
+//!   그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.
+//! - 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.
+//!   엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.
+//! - 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.
+//! - 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.
+//!   준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.
+//! - 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.
+//! - 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.
+//! - 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.
+//! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
+//! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.
+//! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
+//!   재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.
+//! - 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)
+//! - 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)
+//! - 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.
+//! - 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)
+//! - glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.
+//!   다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.
+//!   빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)
+//! - 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),
+//!   웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.
+//!   Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.
+//!
+//! # 예제
+//! 엔진 씬의 노드 안에 씬 파일 띄우기
+//! ```rust,no_run
+//! use vanilla::{Engine, NodeId, Scene, Scene3D, SceneBase, ToonView3D};
+//!
+//! struct ModelScene {
+//! 	scene_base: SceneBase,
+//! 	view_node: NodeId,
+//! 	model_scene: Option<Scene3D>,
+//! }
+//!
+//! impl Scene for ModelScene {
+//! 	fn get_scene_base(&self) -> &SceneBase {
+//! 		&self.scene_base
+//! 	}
+//!
+//! 	fn get_scene_base_mut(&mut self) -> &mut SceneBase {
+//! 		&mut self.scene_base
+//! 	}
+//!
+//! 	fn load(&mut self, engine: &Engine) {
+//! 		let scene_future = Scene3D::load_from_url_async(engine, "scene3d/camp.scene3d.json");
+//! 		let load_task_handle = engine.spawn_scene_task(self, |mut scene_context| async move {
+//! 			match scene_future.await {
+//! 				Ok(model_scene) => {
+//! 					scene_context.with(|scene: &mut ModelScene, _engine| scene.model_scene = Some(model_scene));
+//! 				}
+//! 				Err(error_message) => {
+//! 					eprintln!("{}", error_message);
+//! 				}
+//! 			}
+//! 		});
+//! 		self.scene_base.track_task(&load_task_handle);
+//! 	}
+//!
+//! 	fn initialize(&mut self, _engine: &Engine) {
+//! 		let mut view = ToonView3D::new();
+//! 		if let Some(model_scene) = &self.model_scene {
+//! 			model_scene.attach_to_view(&mut view);
+//! 		}
+//! 		self.scene_base.get_node_tree_mut()[self.view_node].add_component(view);
+//! 	}
+//!
+//! 	fn tick(&mut self, time_delta: f64) {
+//! 		if let Some(model_scene) = &self.model_scene {
+//! 			model_scene.update(time_delta);
+//! 		}
+//! 	}
+//! }
+//! ```
+//==============================================================================
+use crate::base::matrix4::Matrix4;
+use crate::base::quaternion::Quaternion;
+use crate::base::vector3::Vector3;
+use crate::core::asset::AssetLoadHandle;
+use crate::core::colorspace::{read_engine_color_space, ColorSpace};
+use crate::core::compressedtexture::CompressedTexture;
+use crate::core::engine::Engine;
+use crate::core::glcontext;
+use crate::core::globalengine::get_global_engine;
+use crate::core::graphic::{GlFramebuffer, GlTexture};
+use crate::core::image::Image;
+use crate::core::qualitysettings::{QualityItem, ShadowFilter};
+use crate::core::task;
+use crate::graphics3d::camera3d::Camera3D;
+use crate::graphics3d::drawqueue3d::DrawQueue3D;
+use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
+use crate::graphics3d::hdrimage::HdrImage;
+use crate::graphics3d::lightmap::LightmapBake;
+use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
+use crate::graphics3d::litmaterial::LitMaterial;
+use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, ColorLookup, ColorLookupStripPixels, PostProcessStack};
+use crate::graphics3d::proceduralsky::ProceduralSky;
+use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
+use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
+use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
+use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
+use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowMap};
+use crate::graphics3d::skinnedmodel::SkinnedModel;
+use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
+use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, ToonGlbImage};
+use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonPartOptions};
+use crate::graphics3d::toon::toonmaterial::ToonMaterial;
+use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
+use crate::graphics3d::toon::toonview3d::ToonView3D;
+use crate::misc::storagetext::{self, JsonSurrogateTable};
+use crate::GlContext;
+use serde_json::{Map, Value};
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll};
+
+//==============================================================================
+// 전역 상수 목록.
+//==============================================================================
+/// LightEnvironment::set_shadow_map 의 원본 처음 값.
+const DEFAULT_SHADOW_STRENGTH: f64 = 0.6;
+/// 그림자 판을 저절로 맞출 때 반지름에 더할 여유의 비율.
+const DEFAULT_SHADOW_MARGIN: f64 = 0.05;
+/// 카메라를 저절로 맞출 때 둘레에 둘 여유의 배.
+const DEFAULT_FIT_MARGIN: f64 = 1.1;
+/// ShadowMap::fit_character_light_matrix 의 원본 처음 값.
+const DEFAULT_CHARACTER_SHADOW_MARGIN: f64 = 0.1;
+/// Camera3D::fit_clip_distances 의 원본 처음 값. (가까운 거리의 아래 끝, 먼 거리와 가까운 거리의 비)
+const DEFAULT_MINIMUM_NEAR_DISTANCE: f64 = 0.01;
+const DEFAULT_MAXIMUM_DEPTH_RATIO: f64 = 100000.0;
+/// 반사 프로브가 구역을 적지 않았을 때의 반 변.
+const DEFAULT_PROBE_EXTENT: f64 = 5.0;
+/// 클립이 지나는 자리를 재는 자세의 수.
+const MOTION_SAMPLE_COUNT: usize = 12;
+
+/// 적지 않은 구역.
+static EMPTY_VALUE: Value = Value::Null;
+
+//==============================================================================
+/// 파일 읽는 함수. (씬 파일의 폴더에서 본 경로 → 바이트, "textures/skin.png" 처럼 "." 과 ".." 을 푼 경로, 함수 안에서 그 씬의 함수를 부르지 않는다)
+//==============================================================================
+pub type SceneReadFile3D = Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>;
+
+//==============================================================================
+/// 빈 씬을 지을 때의 꼴. (원본 new Scene3D 의 options)
+///
+/// # 예제
+/// 폴더에서 파일을 읽는 선형 색 공간의 씬
+/// ```rust
+/// use vanilla::{ColorSpace, Scene3DOptions};
+///
+/// let options = Scene3DOptions {
+/// 	name: String::from("Room"),
+/// 	color_space: Some(ColorSpace::Linear),
+/// 	read_file: Some(Box::new(|path| std::fs::read(format!("assets/{}", path)).map_err(|error| error.to_string()))),
+/// };
+/// assert_eq!(options.name, "Room");
+/// ```
+//==============================================================================
+#[derive(Default)]
+pub struct Scene3DOptions {
+	/// 씬의 이름.
+	pub name: String,
+	/// 색 공간. (None 이면 엔진의 색 공간, 엔진이 없으면 Gamma)
+	pub color_space: Option<ColorSpace>,
+	/// 모형과 텍스처를 읽을 함수. (None 이면 set_file_bytes 로 준 파일만 쓴다)
+	pub read_file: Option<SceneReadFile3D>,
+}
+
+//==============================================================================
+/// 파일을 받는 것. (손잡이마다 하나, 웹은 받는 동안 프레임이 계속 돈다)
+//==============================================================================
+pub(super) struct SceneFileFetcher {
+	/// 씬 파일의 폴더에서 본 경로 → 읽기 손잡이.
+	pub(super) request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
+	/// 받기 시작한 파일. (경로 → 손잡이)
+	pub(super) table: HashMap<String, AssetLoadHandle>,
+}
+
+impl SceneFileFetcher {
+	//==============================================================================
+	/// 파일들을 받기 시작하기. (모두 끝났으면 true, 실패도 끝난 것이고 까닭은 그 파일을 쓰는 일이 알린다)
+	//==============================================================================
+	fn request_files(&mut self, path_list: &[String]) -> bool {
+		let mut is_finished = true;
+		for path in path_list {
+			let load_handle = self.table.entry(path.clone()).or_insert_with(|| (self.request.borrow_mut())(path));
+			is_finished = is_finished && load_handle.is_finished();
+		}
+		is_finished
+	}
+}
+
+//==============================================================================
+/// 파일을 얻는 길.
+//==============================================================================
+pub(super) enum SceneFileSource {
+	/// 없다. (set_file_bytes 로 준 것만)
+	None,
+	/// 그 자리에서 읽는 함수.
+	Read(SceneReadFile3D),
+	/// 받는 동안 기다리는 것.
+	Fetch(SceneFileFetcher),
+}
+
+//==============================================================================
+/// 텍스처 표의 칸.
+//==============================================================================
+struct SceneTexture {
+	texture: GlTexture,
+	/// 쓰는 재질의 수. (0 이 되면 지운다)
+	count: usize,
+}
+
+//==============================================================================
+/// 재질 표의 칸.
+//==============================================================================
+struct SceneMaterial {
+	/// 지은 때의 문서 값의 번호. (문서가 바뀌면 다시 짓는다)
+	serial: u64,
+	settings: Value,
+	textures: SceneTextureTable,
+	texture_key_list: Vec<String>,
+	/// 모형의 재질을 이어받지 않는 꼴. (물체가 나눠 쓴다)
+	shared: Option<SceneDrawOptions>,
+	/// 모형의 재질마다 이어받은 꼴. ((모형 열쇠, 재질 번호) → 꼴)
+	variant_table: HashMap<(String, Option<usize>), SceneDrawOptions>,
+}
+
+//==============================================================================
+/// 모형 표의 칸. (같은 파일은 한 번만 올려 나눠 쓴다)
+//==============================================================================
+struct SceneModel {
+	file: String,
+	source: SkinnedModel,
+	json: Value,
+	/// GLB 의 바이너리 덩어리. (그림을 다 풀면 놓는다, 다시 쓸 때 다시 읽는다)
+	binary_buffer: Option<Vec<u8>>,
+	/// 쓰는 물체의 수.
+	count: usize,
+	/// 기본 자세의 상자. (모형 좌표)
+	rest_bounds: Option<SceneBounds3D>,
+	/// 클립 이름 → 클립이 지나는 자리의 상자.
+	motion_bounds_table: HashMap<String, Option<SceneBounds3D>>,
+	/// 툰과 Unlit 의 색 공간으로 따로 올린 그림. ((그림 번호, 색인지) → 텍스처)
+	image_texture_table: HashMap<(usize, bool), GlTexture>,
+}
+
+//==============================================================================
+/// 모형의 드로어블에서 재질을 고르는 데 쓰는 값.
+//==============================================================================
+struct SceneDrawable {
+	material_name: String,
+	node_name: String,
+	material_index: Option<usize>,
+	material: Rc<LitMaterial>,
+}
+
+//==============================================================================
+/// 물체가 쥔 모형이나 도형.
+//==============================================================================
+#[derive(Default)]
+struct SceneObjectSource {
+	/// 지금 걸린 모형이나 도형. (문서와 다르면 다시 읽는다)
+	source_key: String,
+	/// 모형 표의 열쇠.
+	model_key: Option<String>,
+	model: Option<SkinnedModel>,
+	mesh: Option<ToonMesh>,
+	/// 기본 자세의 상자. (모형 좌표)
+	rest_bounds: Option<SceneBounds3D>,
+}
+
+//==============================================================================
+/// 물체의 그리기 꼴.
+//==============================================================================
+#[derive(Default)]
+struct SceneObjectDrawing {
+	/// 기본 도형의 꼴.
+	options: SceneDrawOptions,
+	/// 모형의 보이는 드로어블마다의 꼴.
+	drawable_options_list: Vec<(usize, SceneDrawOptions)>,
+	/// 숨긴 드로어블이 있는지.
+	has_hidden_drawable: bool,
+	is_shadow_caster: bool,
+}
+
+//==============================================================================
+/// 물체의 지금 상태.
+//==============================================================================
+struct SceneRecord {
+	id: u64,
+	/// 문서의 값. (문서의 objects 는 이것을 모은 것이다)
+	data: Value,
+	/// 문서의 값의 번호. (갈아 끼울 때마다 새 번호)
+	data_serial: u64,
+	source: SceneObjectSource,
+	drawing: SceneObjectDrawing,
+	time: f64,
+	/// 돌릴 클립. (없으면 기본 자세)
+	clip_name: Option<String>,
+	/// 모형에 건 클립.
+	applied_clip_name: Option<String>,
+	is_pose_dirty: bool,
+	world_matrix: Matrix4,
+	model_matrix: Matrix4,
+	world_bounds: Option<SceneBounds3D>,
+	/// 기본 자세와 건 클립이 도는 동안의 자리를 합친 월드의 상자.
+	world_motion_bounds: Option<SceneBounds3D>,
+	is_shown: bool,
+}
+
+//==============================================================================
+/// 파일을 읽는 일의 꼴. (되돌릴 앞의 값을 함께 든다)
+//==============================================================================
+enum SceneTaskKind {
+	/// 문서대로 모두 짓기.
+	Build,
+	/// 구역의 파일을 읽어 걸기.
+	Section { section: SceneSection3D, previous: Option<Value>, next: Option<Value> },
+	/// 재질을 문서에 맞추기.
+	Material { name: String, previous: Option<(Value, u64)>, serial: u64 },
+	/// 물체를 문서에 맞추기.
+	Object { record_id: u64, previous: Option<(Value, u64)>, serial: u64, previous_file: Option<(String, Option<Rc<Vec<u8>>>)> },
+}
+
+/// 일의 결과. (끝나기 전에는 None)
+type SceneTaskResult = Rc<RefCell<Option<Result<(), String>>>>;
+
+//==============================================================================
+/// 줄에 선 일.
+//==============================================================================
+struct SceneTask {
+	kind: SceneTaskKind,
+	result: SceneTaskResult,
+}
+
+//==============================================================================
+/// 씬의 속. (Scene3D 와 SceneObject3D 와 노드 뷰의 그리기 함수가 나눠 든다)
+//==============================================================================
+struct SceneState {
+	color_space: ColorSpace,
+	/// 씬 문서. (objects 는 자리만 두고 값은 record_list 가 든다)
+	data: Map<String, Value>,
+	/// 문서의 값에 붙이는 다음 번호. (같은 이름의 새 값을 앞의 것과 가른다)
+	next_serial: u64,
+	/// 구역의 값의 번호.
+	section_serial_table: HashMap<SceneSection3D, u64>,
+	/// 재질의 값의 번호. (이름 → 번호)
+	material_serial_table: HashMap<String, u64>,
+	file_source: SceneFileSource,
+	/// set_file_bytes 로 받은 파일. (경로 → 바이트)
+	given_file_table: HashMap<String, Rc<Vec<u8>>>,
+	/// 파일을 다시 받을 때마다 오르는 번호. (경로 → 번호, 같은 경로의 새 파일을 앞의 것과 가른다)
+	file_revision_table: HashMap<String, u32>,
+	renderer: Rc<RefCell<ToonRenderer>>,
+	/// 마지막 그리기의 카메라. (노드 뷰가 따라간다)
+	camera: Rc<RefCell<Camera3D>>,
+	post_process: Option<PostProcessStack>,
+	/// 지금 후처리에 건 구역의 번호와 값.
+	applied_post_process: Option<(u64, Value)>,
+	/// 읽은 색 표. (열쇠, 표)
+	color_lookup_file: Option<(String, ColorLookup)>,
+	color_lookup_texture: Option<GlTexture>,
+	screen_outline: Option<ScreenOutline>,
+	applied_screen_outline: Option<(u64, Value)>,
+	shadow_map: Option<ShadowMap>,
+	applied_shadow: Option<(u64, Value)>,
+	shadow_atlas: Option<ShadowAtlas>,
+	applied_shadow_atlas: Value,
+	environment_map: Option<EnvironmentMap>,
+	/// 지금 환경맵을 지은 원본. (파일 이름과 해상도)
+	environment_key: String,
+	/// 툰 램프 텍스처. (텍스처 표의 열쇠)
+	ramp_texture_key: Option<String>,
+	lightmap_bake: Option<LightmapBake>,
+	light_probes: Option<LightProbeGroup>,
+	reflection_probes: Option<ReflectionProbeGroup>,
+	/// 반사 프로브 무리를 지은 큐브의 한 변. (0 이면 품질 항목을 따른다)
+	reflection_probe_resolution: i32,
+	/// 빛이나 물체가 바뀌어 반사 프로브를 다시 찍을지. (저장했다 다시 읽은 화면과 같게)
+	is_probe_dirty: bool,
+	texture_table: HashMap<String, SceneTexture>,
+	material_table: HashMap<String, SceneMaterial>,
+	/// 나눠 쓰는 툰 재질.
+	toon_material_table: HashMap<String, Rc<ToonMaterial>>,
+	model_table: HashMap<String, SceneModel>,
+	/// 재질을 적지 않은 기본 도형의 흰 Lit.
+	default_mesh_options: Option<SceneDrawOptions>,
+	/// 물체의 지금 상태. (문서의 objects 와 같은 차례)
+	record_list: Vec<SceneRecord>,
+	/// 월드 행렬과 경계를 다시 셈할지.
+	is_layout_dirty: bool,
+	caster_bounds: Option<SceneBounds3D>,
+	scene_bounds: Option<SceneBounds3D>,
+	/// 셰이더 시간 애니메이션의 시각.
+	elapsed_time: f64,
+	/// 파일을 읽는 일의 줄.
+	task_list: VecDeque<SceneTask>,
+	/// GPU 자원을 지은 때의 컨텍스트를 잃은 수. (달라졌으면 자원이 사라진 것이라 다시 짓는다)
+	context_loss_count: u32,
+	/// 마지막으로 알린 그리기 오류. (프레임마다 되풀이해 알리지 않게)
+	reported_error: String,
+	is_destroyed: bool,
+}
+
+//==============================================================================
+// 전역 함수 목록.
+//==============================================================================
+//==============================================================================
+/// 자리나 방향 셋을 벡터로.
+//==============================================================================
+fn create_vector(values: [f64; 3]) -> Vector3 {
+	Vector3::create(values[0], values[1], values[2])
+}
+
+//==============================================================================
+/// 래디언스 .hdr 파일인지. (첫머리의 "#?")
+//==============================================================================
+fn is_hdr_file(bytes: &[u8]) -> bool {
+	bytes.len() > 2 && bytes.starts_with(b"#?")
+}
+
+//==============================================================================
+/// 큐브 한 면의 선형 RGBA. (.hdr 은 그대로, 보통 그림은 sRGB 를 푼다)
+//==============================================================================
+fn read_face_pixels(bytes: &[u8]) -> Result<(usize, Vec<f32>), String> {
+	if is_hdr_file(bytes) {
+		let hdr_image = HdrImage::decode(bytes)?;
+		return Ok((hdr_image.get_width() as usize, hdr_image.get_data().to_vec()));
+	}
+	let (width, _, pixels) = Image::decode_texture_straight_pixels(bytes)?;
+	let data = pixels.iter().enumerate().map(|(index, pixel)| {
+		let value = *pixel as f64 * (1.0 / 255.0);
+		(if index % 4 == 3 { value } else if value <= 0.04045 { value / 12.92 } else { crate::base::math::pow((value + 0.055) / 1.055, 2.4) }) as f32
+	}).collect();
+	Ok((width as usize, data))
+}
+
+//==============================================================================
+/// 라이트맵 자료에서 모형이 새로 쓰인 파일의 이름. (원본 LightmapBake.readMeshFileName, 받기 앞이라 자료의 글에서 찾는다)
+//==============================================================================
+fn find_baked_mesh_file<'v>(bake_data: &'v Value, model_path: &str) -> Option<&'v str> {
+	read_group(bake_data, "meshes").as_array()?.iter().find(|mesh| read_scene_name(mesh) == model_path).and_then(|mesh| read_text(mesh, "file"))
+}
+
+//==============================================================================
+/// 구역이 읽을 파일들. (받기를 앞당길 때, 라이트맵은 자료를 받은 뒤에야 딸린 파일을 안다)
+///
+/// # 인자
+/// - `data`: 씬 문서.
+/// - `section`: 구역.
+/// - `bake_data`: 받은 lightmap.json. (아직이면 None)
+//==============================================================================
+fn list_section_files(data: &Map<String, Value>, section: SceneSection3D, bake_data: Option<&Value>) -> Vec<String> {
+	let settings = data.get(section.get_name()).unwrap_or(&EMPTY_VALUE);
+	let mut file_list: Vec<String> = Vec::new();
+	let list_face_files = |record: &Value| -> Vec<String> { read_group(record, "faceFiles").as_array().map_or(Vec::new(), |items| items.iter().filter_map(Value::as_str).map(String::from).collect()) };
+	match section {
+		SceneSection3D::Environment => {
+			match read_text(settings, "file") {
+				Some(file) => {
+					file_list.push(String::from(file));
+				}
+				None => {
+					file_list.extend(list_face_files(settings));
+				}
+			}
+		}
+		SceneSection3D::Toon => {
+			file_list.extend(read_text(read_group(settings, "rampTexture"), "file").map(String::from));
+		}
+		SceneSection3D::PostProcess => {
+			file_list.extend(read_text(read_group(settings, "colorLookup"), "file").map(String::from));
+		}
+		SceneSection3D::Lightmap => {
+			if let Some(lightmap_file) = settings.as_str() {
+				file_list.push(String::from(lightmap_file));
+				if let Some(bake_data) = bake_data {
+					let is_hdr = crate::core::engine::read_global_quality_snapshot().is_none_or(|(_, quality_values)| quality_values.lightmap_hdr);
+					let directory = read_scene_directory(lightmap_file);
+					for lightmap in read_group(bake_data, "lightmaps").as_array().map_or(&[][..], Vec::as_slice) {
+						let color_file = read_text(lightmap, "colorRgbm").filter(|_| !is_hdr).or_else(|| read_text(lightmap, "color"));
+						file_list.extend([color_file, read_text(lightmap, "direction")].into_iter().flatten().map(|file| join_scene_path(directory, file)));
+					}
+					file_list.extend(read_text(bake_data, "lightProbes").map(|file| join_scene_path(directory, file)));
+				}
+			}
+		}
+		SceneSection3D::LightProbes => {
+			file_list.extend(settings.as_str().map(String::from));
+		}
+		SceneSection3D::ReflectionProbes => {
+			file_list.extend(settings.as_array().map_or(&[][..], Vec::as_slice).iter().flat_map(list_face_files));
+		}
+		_ => {}
+	}
+	file_list
+}
+
+//==============================================================================
+/// 물체 하나가 읽을 파일들. (모형과 쓰는 재질의 텍스처)
+//==============================================================================
+fn list_object_files(data: &Map<String, Value>, object: &Value, bake_data: Option<&Value>) -> Vec<String> {
+	let mut file_list: Vec<String> = Vec::new();
+	if let Some(model_path) = read_text(object, "model") {
+		let baked_file = bake_data.and_then(|bake_data| find_baked_mesh_file(bake_data, model_path)).map(|file| join_scene_path(read_scene_directory(data.get("lightmap").and_then(Value::as_str).unwrap_or("")), file));
+		file_list.push(baked_file.unwrap_or_else(|| String::from(model_path)));
+	}
+	let material_list = read_scene_list(data, "materials");
+	for material_name in read_object_material_names(object) {
+		if let Some(material) = material_list.iter().find(|material| read_scene_name(material) == material_name) {
+			file_list.extend(read_material_texture_entries(material).into_iter().map(|entry| entry.file));
+		}
+	}
+	file_list
+}
+
+//==============================================================================
+/// 문서 전체가 읽을 파일들. (씬 파일의 폴더에서 본 경로)
+//==============================================================================
+fn list_document_files(data: &Map<String, Value>, object_list: &[&Value], bake_data: Option<&Value>) -> Vec<String> {
+	let mut file_list: Vec<String> = SceneSection3D::ALL.into_iter().flat_map(|section| list_section_files(data, section, bake_data)).collect();
+	for object in object_list {
+		file_list.extend(list_object_files(data, object, bake_data));
+	}
+	file_list.iter().map(|file| join_scene_path("", file)).collect()
+}
+
+impl SceneRecord {
+	//==============================================================================
+	/// 생성. (모형과 도형은 읽은 뒤에 건다)
+	//==============================================================================
+	fn new(id: u64, data: Value, data_serial: u64) -> SceneRecord {
+		let time = read_number(read_group(&data, "animation"), "time").unwrap_or(0.0);
+		SceneRecord {
+			id,
+			data,
+			data_serial,
+			source: SceneObjectSource::default(),
+			drawing: SceneObjectDrawing::default(),
+			time,
+			clip_name: None,
+			applied_clip_name: None,
+			is_pose_dirty: true,
+			world_matrix: Matrix4::create_identity(),
+			model_matrix: Matrix4::create_identity(),
+			world_bounds: None,
+			world_motion_bounds: None,
+			is_shown: true,
+		}
+	}
+
+	//==============================================================================
+	/// 이름.
+	//==============================================================================
+	fn get_name(&self) -> &str {
+		read_scene_name(&self.data)
+	}
+
+	//==============================================================================
+	/// 돌아간 클립의 시각을 문서에 적기. (돌지 않은 물체는 그대로)
+	//==============================================================================
+	fn write_animation_time(&mut self) {
+		let time = self.time;
+		if let Some(animation) = self.data.get_mut("animation").and_then(Value::as_object_mut) {
+			if animation.get("time").and_then(Value::as_f64).unwrap_or(0.0) != time {
+				animation.insert(String::from("time"), Value::from(time));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 돌릴 클립 고르기. (이름을 적지 않으면 첫 클립, 모형에 없는 이름이면 알리고 기본 자세)
+	//==============================================================================
+	fn refresh_clip(&mut self) {
+		self.clip_name = None;
+		let (Some(animation), Some(model)) = (read_given(&self.data, "animation"), self.source.model.as_ref()) else {
+			return;
+		};
+		let mut name_list = model.get_animation_name_list();
+		match read_text(animation, "clip") {
+			None => {
+				self.clip_name = if name_list.is_empty() { None } else { Some(name_list.remove(0)) };
+			}
+			Some(clip) if name_list.iter().any(|name| name == clip) => {
+				self.clip_name = Some(String::from(clip));
+			}
+			Some(clip) => {
+				eprintln!("Scene3D: 물체 \"{}\" 의 모형에 클립 \"{}\" 이(가) 없습니다. (있는 것: {})", self.get_name(), clip, name_list.join(", "));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 캐릭터 그림자 칸에 드리우는 물체인지.
+	//==============================================================================
+	fn is_character_caster(&self) -> bool {
+		self.drawing.options.values.casts_character_shadow || self.drawing.drawable_options_list.iter().any(|(_, options)| options.values.casts_character_shadow)
+	}
+
+	//==============================================================================
+	/// 자세 셈하기. (클립의 시각이 바뀌었거나 모형이 바뀐 것만, 시각만으로 정해져 저장했다 다시 읽어도 같은 자세다)
+	//==============================================================================
+	fn refresh_pose(&mut self, gl: &GlContext, model_table: &HashMap<String, SceneModel>) {
+		if !self.is_pose_dirty {
+			return;
+		}
+		let Some(model) = self.source.model.as_mut() else {
+			return;
+		};
+		self.is_pose_dirty = false;
+		if self.applied_clip_name.is_some() && self.applied_clip_name != self.clip_name {
+			// 앞 클립이 바꾼 모프 가중치가 남지 않게 새 인스턴스로 갈아 끼운다. (GPU 자원은 다시 올리지 않는다)
+			if let Some(Ok(instance)) = self.source.model_key.as_ref().and_then(|model_key| model_table.get(model_key)).map(|entry| entry.source.create_instance()) {
+				std::mem::replace(model, instance).destroy(gl);
+			}
+			self.applied_clip_name = None;
+		}
+		match &self.clip_name {
+			Some(clip_name) => {
+				if self.applied_clip_name.as_ref() != Some(clip_name) {
+					model.play_animation(clip_name, 0.0);
+					self.applied_clip_name = Some(clip_name.clone());
+				}
+				model.set_animation_time(self.time);
+				model.update(0.0);
+			}
+			None => {
+				model.apply_pose(&[]);
+			}
+		}
+		if let Some(morph_weights) = self.data.get("morphWeights").and_then(Value::as_object) {
+			for (target_name, weight) in morph_weights {
+				model.set_morph_weight(target_name, weight.as_f64().unwrap_or(0.0));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그리기 줄에 담기. (모형은 드로어블마다의 꼴로, 숨긴 드로어블은 그림자와 선에도 들지 않게 담지 않는다)
+	//==============================================================================
+	fn add_to_queue<'a>(&'a self, queue: &mut DrawQueue3D<'a>) {
+		if let Some(mesh) = &self.source.mesh {
+			queue.add_mesh(mesh, &self.model_matrix, self.drawing.options.read_draw_options());
+			return;
+		}
+		let Some(model) = &self.source.model else {
+			return;
+		};
+		if !self.drawing.has_hidden_drawable {
+			let drawable_options_list: Vec<DrawableOptions3D> = self.drawing.drawable_options_list.iter().map(|(drawable_index, options)| DrawableOptions3D { drawable: DrawableKey3D::Index(*drawable_index), options: options.read_draw_options() }).collect();
+			queue.add_skinned_model(model, &self.model_matrix, ToonDrawOptions::default(), &drawable_options_list);
+			return;
+		}
+		// add_skinned_model 과 같은 꼴과 차례.
+		let shared_line_id = queue.get_item_count() as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1;
+		for (drawable_index, options) in &self.drawing.drawable_options_list {
+			if let (Ok(mesh), Some(mut draw_options)) = (model.get_drawable_mesh(*drawable_index), read_skinned_draw_options(model, *drawable_index, &options.read_draw_options(), &[])) {
+				draw_options.line_id = draw_options.line_id.or(Some(shared_line_id));
+				queue.add_mesh(mesh, &self.model_matrix, draw_options);
+				if let Some(blended_material) = draw_options.mesh_material.and_then(|mesh_material| mesh_material.read_blended_pass_material()) {
+					queue.add_mesh(mesh, &self.model_matrix, ToonDrawOptions { mesh_material: Some(blended_material), casts_shadow: false, casts_character_shadow: false, ..draw_options });
+				}
+			}
+		}
+	}
+}
+
+impl SceneState {
+	//==============================================================================
+	/// 생성. (빈 문서와 렌더러)
+	//==============================================================================
+	fn new(gl: &GlContext, color_space: ColorSpace, data: Map<String, Value>, file_source: SceneFileSource) -> Result<SceneState, String> {
+		let renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space })?;
+		Ok(SceneState {
+			color_space,
+			data,
+			next_serial: 1,
+			section_serial_table: HashMap::new(),
+			material_serial_table: HashMap::new(),
+			file_source,
+			given_file_table: HashMap::new(),
+			file_revision_table: HashMap::new(),
+			renderer: Rc::new(RefCell::new(renderer)),
+			camera: Rc::new(RefCell::new(Camera3D::new())),
+			post_process: None,
+			applied_post_process: None,
+			color_lookup_file: None,
+			color_lookup_texture: None,
+			screen_outline: None,
+			applied_screen_outline: None,
+			shadow_map: None,
+			applied_shadow: None,
+			shadow_atlas: None,
+			applied_shadow_atlas: Value::Null,
+			environment_map: None,
+			environment_key: String::new(),
+			ramp_texture_key: None,
+			lightmap_bake: None,
+			light_probes: None,
+			reflection_probes: None,
+			reflection_probe_resolution: 0,
+			is_probe_dirty: false,
+			texture_table: HashMap::new(),
+			material_table: HashMap::new(),
+			toon_material_table: HashMap::new(),
+			model_table: HashMap::new(),
+			default_mesh_options: None,
+			record_list: Vec::new(),
+			is_layout_dirty: true,
+			caster_bounds: None,
+			scene_bounds: None,
+			elapsed_time: 0.0,
+			task_list: VecDeque::new(),
+			context_loss_count: glcontext::read_context_loss().1,
+			reported_error: String::new(),
+			is_destroyed: false,
+		})
+	}
+
+	//==============================================================================
+	/// GPU 자원을 지은 컨텍스트가 살아 있는지. (잃었거나 되살아난 뒤 아직 다시 짓지 않았으면 false)
+	//==============================================================================
+	fn is_context_alive(&self) -> bool {
+		glcontext::read_context_loss() == (false, self.context_loss_count)
+	}
+
+	//==============================================================================
+	/// 다음 번호 받기.
+	//==============================================================================
+	fn create_serial(&mut self) -> u64 {
+		self.next_serial += 1;
+		self.next_serial
+	}
+
+	//==============================================================================
+	/// 구역의 값 읽기. (적지 않았으면 Null)
+	//==============================================================================
+	fn read_section(&self, section: SceneSection3D) -> &Value {
+		self.data.get(section.get_name()).unwrap_or(&EMPTY_VALUE)
+	}
+
+	//==============================================================================
+	/// 켠 구역의 값과 번호 읽기. (적지 않았거나 isEnabled 가 false 면 None)
+	//==============================================================================
+	fn read_enabled_section(&self, section: SceneSection3D) -> Option<(u64, Value)> {
+		let value = self.read_section(section);
+		(value.is_object() && read_boolean(value, "isEnabled") != Some(false)).then(|| (self.section_serial_table.get(&section).copied().unwrap_or(0), value.clone()))
+	}
+
+	//==============================================================================
+	/// 구역의 값 쓰기. (None 이면 지운다)
+	//==============================================================================
+	fn write_section(&mut self, section: SceneSection3D, value: Option<Value>) {
+		let serial = self.create_serial();
+		self.section_serial_table.insert(section, serial);
+		match value {
+			Some(value) => {
+				self.data.insert(String::from(section.get_name()), value);
+			}
+			None => {
+				self.data.shift_remove(section.get_name());
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 문서의 목록 쓰기.
+	//==============================================================================
+	fn write_list(&mut self, name: &str, list: Vec<Value>) {
+		self.data.insert(String::from(name), Value::Array(list));
+	}
+
+	//==============================================================================
+	/// 저장할 문서. (물체의 값을 모아 제자리에 넣은 것)
+	//==============================================================================
+	fn read_document(&self) -> Value {
+		let mut data = self.data.clone();
+		if let Some(Value::Array(object_list)) = data.get_mut("objects") {
+			*object_list = self.record_list.iter().map(|record| record.data.clone()).collect();
+		}
+		Value::Object(data)
+	}
+
+	//==============================================================================
+	/// 문서의 물체 목록을 물체의 상태로 옮기기. (문서에는 자리만 남긴다)
+	//==============================================================================
+	fn take_document_objects(&mut self) {
+		if let Some(Value::Array(object_list)) = self.data.get_mut("objects") {
+			for data in std::mem::take(object_list) {
+				self.next_serial += 1;
+				self.record_list.push(SceneRecord::new(self.next_serial, data, self.next_serial));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이름으로 물체의 자리 찾기.
+	//==============================================================================
+	fn find_record_index(&self, name: &str) -> Option<usize> {
+		self.record_list.iter().position(|record| record.get_name() == name)
+	}
+
+	//==============================================================================
+	/// 번호로 물체 찾기.
+	//==============================================================================
+	fn find_record(&self, record_id: u64) -> Option<&SceneRecord> {
+		self.record_list.iter().find(|record| record.id == record_id)
+	}
+
+	//==============================================================================
+	/// 물체의 값 살피기. (꼴, 재질의 이름, 부모)
+	///
+	/// # 인자
+	/// - `data`: 살필 값.
+	/// - `replaced_id`: 이 값으로 갈아 끼울 물체. (더하는 것이면 None)
+	//==============================================================================
+	fn check_object(&self, data: &Value, replaced_id: Option<u64>) -> Result<(), String> {
+		check_scene_object(data, &format!("물체 \"{}\"", read_scene_name(data)))?;
+		let material_list = read_scene_list(&self.data, "materials");
+		for material_name in read_object_material_names(data) {
+			if !material_list.iter().any(|material| read_scene_name(material) == material_name) {
+				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) 없다. 재질을 먼저 짓는다.", read_scene_name(data), material_name));
+			}
+		}
+		let object_list: Vec<&Value> = self.record_list.iter().filter(|record| Some(record.id) != replaced_id).map(|record| &record.data).chain([data]).collect();
+		check_scene_parents(&object_list)
+	}
+
+	//==============================================================================
+	/// 물체의 문서 바꾸기. (자세와 배치를 다시 셈하게 한다)
+	//==============================================================================
+	fn replace_object_data(&mut self, record_id: u64, data: Value, data_serial: u64) {
+		if let Some(record) = self.record_list.iter_mut().find(|record| record.id == record_id) {
+			if !is_same_scene_value(record.data.get("animation"), data.get("animation")) {
+				record.time = read_number(read_group(&data, "animation"), "time").unwrap_or(0.0);
+			}
+			record.data = data;
+			record.data_serial = data_serial;
+			record.refresh_clip();
+			record.is_pose_dirty = true;
+		}
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
+	}
+
+	//==============================================================================
+	/// 재질의 문서 바꾸기. (없던 이름이면 뒤에 더한다, None 이면 지운다)
+	//==============================================================================
+	fn replace_material_data(&mut self, name: &str, material: Option<(Value, u64)>) {
+		let mut material_list = read_scene_list(&self.data, "materials").to_vec();
+		let index = material_list.iter().position(|entry| read_scene_name(entry) == name);
+		match (material, index) {
+			(Some((material, serial)), index) => {
+				self.material_serial_table.insert(String::from(name), serial);
+				match index {
+					Some(index) => {
+						material_list[index] = material;
+					}
+					None => {
+						material_list.push(material);
+					}
+				}
+			}
+			(None, Some(index)) => {
+				self.material_serial_table.remove(name);
+				material_list.remove(index);
+			}
+			(None, None) => {}
+		}
+		self.write_list("materials", material_list);
+	}
+
+	//==============================================================================
+	/// 지금 카메라의 값. (고르지 않았으면 첫 카메라, 없으면 None)
+	//==============================================================================
+	fn read_active_camera(&self) -> Option<&Value> {
+		let camera_list = read_scene_list(&self.data, "cameras");
+		let active_name = self.data.get("activeCamera").and_then(Value::as_str);
+		camera_list.iter().find(|camera| Some(read_scene_name(camera)) == active_name).or_else(|| camera_list.first())
+	}
+
+	//==============================================================================
+	/// 카메라의 값 고치기. (없는 이름이면 새로 짓는다)
+	//==============================================================================
+	fn change_camera(&mut self, name: &str, values: &Map<String, Value>) -> Result<(), String> {
+		let mut camera_list = read_scene_list(&self.data, "cameras").to_vec();
+		let index = camera_list.iter().position(|camera| read_scene_name(camera) == name);
+		let named_record = serde_json::json!({ "name": name });
+		let mut changes = values.clone();
+		changes.insert(String::from("name"), Value::from(name));
+		let next_camera = merge_scene_record(Some(index.map_or(&named_record, |index| &camera_list[index])), &changes);
+		check_scene_camera(&next_camera, &format!("cameras \"{}\"", name))?;
+		match index {
+			Some(index) => {
+				camera_list[index] = next_camera;
+			}
+			None => {
+				camera_list.push(next_camera);
+			}
+		}
+		self.write_list("cameras", camera_list);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 파일의 번호. (다시 받을 때마다 오른다)
+	//==============================================================================
+	fn read_file_revision(&self, path: &str) -> u32 {
+		self.file_revision_table.get(&join_scene_path("", path)).copied().unwrap_or(0)
+	}
+
+	//==============================================================================
+	/// 이미 받은 파일 넣기. (같은 내용이면 그대로 둔다)
+	//==============================================================================
+	fn write_given_file(&mut self, path: &str, bytes: Option<Rc<Vec<u8>>>) {
+		let key = join_scene_path("", path);
+		if self.given_file_table.get(&key) == bytes.as_ref() {
+			return;
+		}
+		*self.file_revision_table.entry(key.clone()).or_insert(0) += 1;
+		match bytes {
+			Some(bytes) => {
+				self.given_file_table.insert(key, bytes);
+			}
+			None => {
+				self.given_file_table.remove(&key);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 파일 읽기. (받아 둔 것, 받은 것, 읽는 함수의 차례)
+	//==============================================================================
+	fn read_bytes(&mut self, path: &str) -> Result<Rc<Vec<u8>>, String> {
+		let key = join_scene_path("", path);
+		if let Some(bytes) = self.given_file_table.get(&key) {
+			return Ok(bytes.clone());
+		}
+		match &mut self.file_source {
+			SceneFileSource::None => {
+				Err(format!("Scene3D: 파일 {} 을(를) 읽을 함수가 없다. (Scene3DOptions 의 read_file 이나 set_file_bytes)", key))
+			}
+			SceneFileSource::Read(read_file) => {
+				read_file(&key).map(Rc::new)
+			}
+			SceneFileSource::Fetch(fetcher) => {
+				fetcher.request_files(std::slice::from_ref(&key));
+				let load_handle = &fetcher.table[&key];
+				load_handle.get_bytes().ok_or_else(|| format!("Scene3D: 파일을 받지 못했다. ({})", load_handle.get_error_message().unwrap_or(key)))
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 받은 라이트맵 자료. (받기를 앞당길 때 딸린 파일을 알려고 본다)
+	//==============================================================================
+	fn read_fetched_bake(&self) -> Option<Value> {
+		let key = join_scene_path("", self.read_section(SceneSection3D::Lightmap).as_str()?);
+		let bytes = match (&self.file_source, self.given_file_table.get(&key)) {
+			(_, Some(bytes)) => bytes.clone(),
+			(SceneFileSource::Fetch(fetcher), None) => fetcher.table.get(&key)?.get_bytes()?,
+			_ => {
+				return None;
+			}
+		};
+		serde_json::from_slice(&bytes).ok()
+	}
+
+	//==============================================================================
+	/// 일이 쓸 파일을 받기 시작하기. (모두 받았으면 true, 그 자리에서 읽는 씬이면 늘 true)
+	//==============================================================================
+	fn prepare_task_files(&mut self, kind: &SceneTaskKind) -> bool {
+		if !matches!(self.file_source, SceneFileSource::Fetch(_)) {
+			return true;
+		}
+		// 자료를 받으면 딸린 파일이 드러나므로, 새로 받을 것이 없을 때까지 되풀이한다.
+		loop {
+			let bake_data = self.read_fetched_bake();
+			let file_list: Vec<String> = match kind {
+				SceneTaskKind::Build => {
+					let object_list: Vec<&Value> = self.record_list.iter().map(|record| &record.data).collect();
+					list_document_files(&self.data, &object_list, bake_data.as_ref())
+				}
+				SceneTaskKind::Section { section, .. } => {
+					let mut file_list = list_section_files(&self.data, *section, bake_data.as_ref());
+					if *section == SceneSection3D::Lightmap {
+						// 구운 폴더가 바뀌면 모형 파일도 바뀔 수 있다.
+						file_list.extend(self.record_list.iter().flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())));
+					}
+					else if *section == SceneSection3D::Environment {
+						file_list.extend(list_section_files(&self.data, SceneSection3D::ReflectionProbes, None));
+					}
+					file_list
+				}
+				SceneTaskKind::Material { name, .. } => {
+					self.record_list.iter().filter(|record| read_object_material_names(&record.data).contains(&name.as_str())).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())).collect()
+				}
+				SceneTaskKind::Object { record_id, .. } => {
+					self.find_record(*record_id).map_or(Vec::new(), |record| list_object_files(&self.data, &record.data, bake_data.as_ref()))
+				}
+			};
+			let given_file_table = &self.given_file_table;
+			let key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).filter(|key| !given_file_table.contains_key(key)).collect();
+			let SceneFileSource::Fetch(fetcher) = &mut self.file_source else {
+				return true;
+			};
+			let previous_count = fetcher.table.len();
+			let is_finished = fetcher.request_files(&key_list);
+			if !is_finished {
+				return false;
+			}
+			if fetcher.table.len() == previous_count {
+				return true;
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 파일을 읽는 일 맡기기. (부른 차례대로 하나씩, 그 자리에서 끝낼 수 있으면 끝낸다)
+	///
+	/// # 돌려줌
+	/// 일의 결과가 담길 자리. 그 자리에서 실패했으면 까닭을 담은 Err. (문서와 화면은 앞의 값으로 돌아갔다)
+	//==============================================================================
+	fn submit_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: SceneTaskKind) -> Result<SceneTaskResult, String> {
+		let result: SceneTaskResult = Rc::new(RefCell::new(None));
+		if !self.is_context_alive() {
+			// 잃은 동안의 고침은 문서에만 남는다. 되살리면 문서대로 다시 짓는다.
+			*result.borrow_mut() = Some(Ok(()));
+			return Ok(result);
+		}
+		self.task_list.push_back(SceneTask { kind, result: result.clone() });
+		self.process_tasks(gl, renderer);
+		let error_message = match &*result.borrow() {
+			Some(Err(error_message)) => Some(error_message.clone()),
+			_ => None,
+		};
+		error_message.map_or(Ok(result), Err)
+	}
+
+	//==============================================================================
+	/// 줄에 선 일 이어 하기. (파일을 다 받은 것까지)
+	//==============================================================================
+	fn process_tasks(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		while let Some(task) = self.task_list.pop_front() {
+			if !self.prepare_task_files(&task.kind) {
+				self.task_list.push_front(task);
+				return;
+			}
+			let result = self.run_task(gl, renderer, &task.kind);
+			for model_entry in self.model_table.values_mut() {
+				model_entry.binary_buffer = None;
+			}
+			if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
+				fetcher.table.clear();
+			}
+			if let Err(error_message) = &result {
+				self.revert_task(gl, renderer, task.kind);
+				// 결과를 볼 손잡이를 아무도 들지 않으면 여기서 알린다.
+				if Rc::strong_count(&task.result) == 1 {
+					self.report_error(error_message.clone());
+				}
+			}
+			*task.result.borrow_mut() = Some(result);
+		}
+	}
+
+	//==============================================================================
+	/// 일 하나 하기.
+	//==============================================================================
+	fn run_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: &SceneTaskKind) -> Result<(), String> {
+		match kind {
+			SceneTaskKind::Build => {
+				for section in SceneSection3D::ALL {
+					self.apply_section(gl, renderer, section)?;
+					if self.is_section_load_needed(section) {
+						self.load_section(gl, renderer, section)?;
+					}
+				}
+				self.sync_objects(gl, renderer, |_| true)
+			}
+			SceneTaskKind::Section { section, .. } => {
+				self.load_section(gl, renderer, *section)
+			}
+			SceneTaskKind::Material { name, .. } => {
+				if !self.record_list.iter().any(|record| read_object_material_names(&record.data).contains(&name.as_str())) {
+					self.delete_material_entry(gl, renderer, name);
+					return Ok(());
+				}
+				self.sync_objects(gl, renderer, |record| read_object_material_names(&record.data).contains(&name.as_str()))
+			}
+			SceneTaskKind::Object { record_id, .. } => {
+				self.sync_object(gl, renderer, *record_id)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 실패한 일의 문서 되돌리기. (그 사이 다시 고친 것은 건드리지 않는다)
+	//==============================================================================
+	fn revert_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: SceneTaskKind) {
+		match kind {
+			SceneTaskKind::Build => {}
+			SceneTaskKind::Section { section, previous, next } => {
+				if is_same_scene_value(self.data.get(section.get_name()), next.as_ref()) {
+					self.write_section(section, previous);
+					if let Err(error_message) = self.apply_section(gl, renderer, section) {
+						self.report_error(error_message);
+					}
+				}
+			}
+			SceneTaskKind::Material { name, previous, serial } => {
+				if self.material_serial_table.get(&name) == Some(&serial) {
+					self.replace_material_data(&name, previous);
+				}
+			}
+			SceneTaskKind::Object { record_id, previous, serial, previous_file } => {
+				match previous {
+					Some((previous_data, previous_serial)) => {
+						if self.find_record(record_id).is_some_and(|record| record.data_serial == serial) {
+							self.replace_object_data(record_id, previous_data, previous_serial);
+						}
+					}
+					None => {
+						if let Some(name) = self.find_record(record_id).map(|record| String::from(record.get_name())) {
+							self.delete_object(gl, renderer, &name);
+						}
+					}
+				}
+				if let Some((file, previous_bytes)) = previous_file {
+					self.write_given_file(&file, previous_bytes);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그리기 오류 알리기. (같은 글은 한 번만)
+	//==============================================================================
+	fn report_error(&mut self, error_message: String) {
+		if self.reported_error != error_message {
+			eprintln!("Scene3D: {}", error_message.strip_prefix("Scene3D: ").unwrap_or(&error_message));
+			self.reported_error = error_message;
+		}
+	}
+
+	//==============================================================================
+	/// 잃었던 컨텍스트가 되살아났으면 다시 짓기. (줄에 섰던 일은 조용히 끝내고 문서대로 모두 짓는다)
+	//==============================================================================
+	fn refresh_context(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		let (is_lost, loss_count) = glcontext::read_context_loss();
+		if is_lost || loss_count == self.context_loss_count {
+			return;
+		}
+		self.release_resources(gl, renderer);
+		match ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: self.color_space }) {
+			Ok(new_renderer) => {
+				*renderer = new_renderer;
+			}
+			Err(error_message) => {
+				self.report_error(error_message);
+				return;
+			}
+		}
+		self.context_loss_count = loss_count;
+		self.task_list.push_back(SceneTask { kind: SceneTaskKind::Build, result: Rc::new(RefCell::new(None)) });
+		let result = self.task_list.back().map(|task| task.result.clone());
+		self.process_tasks(gl, renderer);
+		if let Some(Err(error_message)) = result.and_then(|result| result.borrow().clone()) {
+			self.report_error(format!("컨텍스트를 되살린 뒤 씬을 다시 짓지 못했습니다. ({})", error_message));
+		}
+	}
+
+	//==============================================================================
+	/// GPU 자원 모두 놓기. (지울 때와 컨텍스트를 되살릴 때, 문서는 그대로)
+	//==============================================================================
+	fn release_resources(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		for task in self.task_list.drain(..) {
+			*task.result.borrow_mut() = Some(Ok(()));
+		}
+		if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
+			fetcher.table.clear();
+		}
+		for record_index in 0..self.record_list.len() {
+			let record = &mut self.record_list[record_index];
+			let source = std::mem::take(&mut record.source);
+			record.drawing = SceneObjectDrawing::default();
+			record.clip_name = None;
+			record.applied_clip_name = None;
+			self.release_source(gl, renderer, source);
+		}
+		for name in self.material_table.keys().cloned().collect::<Vec<String>>() {
+			self.delete_material_entry(gl, renderer, &name);
+		}
+		for (_, toon_material) in self.toon_material_table.drain() {
+			renderer.delete_material(gl, &toon_material);
+		}
+		for model_key in self.model_table.keys().cloned().collect::<Vec<String>>() {
+			self.delete_model_entry(gl, renderer, &model_key);
+		}
+		self.default_mesh_options = None;
+		let light_set = renderer.get_light_set_mut();
+		let light_environment = light_set.get_light_environment_mut();
+		light_environment.set_environment_map(None);
+		light_environment.set_lightmaps(&[]);
+		light_environment.set_light_probes(None);
+		light_environment.set_reflection_probes(None);
+		light_set.get_light_response_mut().set_ramp_texture(None, true);
+		renderer.set_shadow(None, DEFAULT_SHADOW_STRENGTH);
+		renderer.set_local_shadows(None, 1.0);
+		self.delete_post_process(gl);
+		self.color_lookup_file = None;
+		self.delete_screen_outline(gl);
+		self.delete_shadow_map(gl, renderer);
+		if let Some(shadow_atlas) = self.shadow_atlas.take() {
+			shadow_atlas.destroy(gl);
+		}
+		if let Some(environment_map) = self.environment_map.take() {
+			environment_map.destroy(gl);
+		}
+		self.environment_key.clear();
+		if let Some(mut lightmap_bake) = self.lightmap_bake.take() {
+			lightmap_bake.destroy(gl);
+		}
+		if let Some(light_probes) = self.light_probes.take() {
+			light_probes.destroy(gl);
+		}
+		if let Some(reflection_probes) = self.reflection_probes.take() {
+			reflection_probes.destroy(gl);
+		}
+		self.reflection_probe_resolution = 0;
+		self.is_probe_dirty = false;
+		self.ramp_texture_key = None;
+		for (_, texture_entry) in self.texture_table.drain() {
+			renderer.delete_texture(gl, texture_entry.texture);
+		}
+		renderer.destroy(gl);
+		self.is_layout_dirty = true;
+		self.caster_bounds = None;
+		self.scene_bounds = None;
+	}
+
+	//==============================================================================
+	/// 구역의 값을 엔진 객체에 걸기. (파일을 읽어야 하는 것은 앞의 것을 그대로 두고 값만)
+	//==============================================================================
+	fn apply_section(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, section: SceneSection3D) -> Result<(), String> {
+		if !self.is_context_alive() {
+			return Ok(());
+		}
+		self.is_probe_dirty = true;
+		match section {
+			SceneSection3D::Light | SceneSection3D::Fog => {
+				apply_light_settings(renderer.get_light_set_mut(), self.read_section(SceneSection3D::Light), self.read_section(SceneSection3D::Fog));
+			}
+			SceneSection3D::Environment => {
+				self.apply_environment(gl, renderer)?;
+			}
+			SceneSection3D::Toon => {
+				if read_given(self.read_section(SceneSection3D::Toon), "rampTexture").is_none() {
+					let previous_key = self.ramp_texture_key.take();
+					apply_toon_settings(renderer, self.read_section(SceneSection3D::Toon), None);
+					if let Some(previous_key) = previous_key {
+						self.release_texture(gl, renderer, &previous_key);
+					}
+					return Ok(());
+				}
+				let ramp_texture = self.ramp_texture_key.as_ref().and_then(|key| self.texture_table.get(key)).map(|entry| entry.texture);
+				apply_toon_settings(renderer, self.read_section(SceneSection3D::Toon), ramp_texture);
+			}
+			// 앞머리 그림자와 후처리, 바깥선, 그림자는 그릴 때 문서대로 짓고 건다. 구운 것은 읽은 뒤에 건다.
+			_ => {}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 구역이 파일을 읽어야 하는지. (지금 걸린 것과 문서가 다를 때)
+	//==============================================================================
+	fn is_section_load_needed(&self, section: SceneSection3D) -> bool {
+		match section {
+			SceneSection3D::Environment => {
+				self.read_environment_key() != self.environment_key || self.is_reflection_probe_resolution_changed()
+			}
+			SceneSection3D::Toon => {
+				let ramp_settings = read_group(self.read_section(SceneSection3D::Toon), "rampTexture");
+				read_text(ramp_settings, "file").is_some_and(|file| self.ramp_texture_key.as_ref() != Some(&self.read_texture_key(file, &SceneState::read_ramp_texture_options(ramp_settings))))
+			}
+			SceneSection3D::PostProcess => {
+				let key = self.read_color_lookup_key();
+				!key.is_empty() && self.color_lookup_file.as_ref().is_none_or(|(applied_key, _)| *applied_key != key)
+			}
+			SceneSection3D::Lightmap => {
+				self.read_section(section).is_string() || self.lightmap_bake.is_some()
+			}
+			SceneSection3D::LightProbes => {
+				self.read_section(section).is_string() || self.light_probes.is_some()
+			}
+			SceneSection3D::ReflectionProbes => {
+				self.read_section(section).as_array().is_some_and(|items| !items.is_empty()) || self.reflection_probes.is_some()
+			}
+			_ => {
+				false
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 구역의 파일을 읽어 걸기.
+	//==============================================================================
+	fn load_section(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, section: SceneSection3D) -> Result<(), String> {
+		match section {
+			SceneSection3D::Environment => {
+				self.load_environment(gl, renderer)?;
+				if self.is_reflection_probe_resolution_changed() {
+					self.load_reflection_probes(gl, renderer)?;
+				}
+				Ok(())
+			}
+			SceneSection3D::Toon => {
+				self.load_ramp_texture(gl, renderer)
+			}
+			SceneSection3D::PostProcess => {
+				self.load_color_lookup(gl)
+			}
+			SceneSection3D::Lightmap => {
+				self.load_lightmap(gl, renderer)
+			}
+			SceneSection3D::LightProbes => {
+				self.load_light_probes(gl, renderer)
+			}
+			SceneSection3D::ReflectionProbes => {
+				self.load_reflection_probes(gl, renderer)
+			}
+			_ => {
+				Err(format!("Scene3D: 파일이 없는 구역이다. ({})", section.get_name()))
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 환경맵의 원본 열쇠. (그림 파일, 여섯 면, 절차 하늘과 반사 해상도, 환경이 없으면 빈 글)
+	//==============================================================================
+	fn read_environment_key(&self) -> String {
+		let settings = self.read_section(SceneSection3D::Environment);
+		let resolution = read_number(settings, "reflectionResolution").unwrap_or(0.0);
+		if let Some(file) = read_text(settings, "file") {
+			return format!("file:{}|{}", file, resolution);
+		}
+		if let Some(face_files) = read_given(settings, "faceFiles").and_then(Value::as_array) {
+			return format!("faces:{}|{}", face_files.iter().filter_map(Value::as_str).collect::<Vec<&str>>().join("|"), resolution);
+		}
+		if read_given(settings, "sky").is_some() { format!("sky|{}", resolution) } else { String::new() }
+	}
+
+	//==============================================================================
+	/// 환경의 값 걸기. (절차 하늘과 환경 없음은 바로 짓고, 그림은 읽은 뒤에 바꾼다)
+	//==============================================================================
+	fn apply_environment(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let settings = self.read_section(SceneSection3D::Environment).clone();
+		let key = self.read_environment_key();
+		if key != self.environment_key && read_given(&settings, "file").is_none() && read_given(&settings, "faceFiles").is_none() {
+			let environment_map = if key.is_empty() { None } else { Some(EnvironmentMap::create_from_sky(gl, ProceduralSky::new(), SceneState::read_environment_options(&settings))?) };
+			self.replace_environment_map(gl, renderer, environment_map, key);
+		}
+		if let (Some(environment_map), Some(sky_settings)) = (&self.environment_map, read_given(&settings, "sky")) {
+			if let Some(mut sky) = environment_map.get_sky_mut() {
+				apply_sky_settings(&mut sky, sky_settings);
+			}
+		}
+		apply_environment_settings(renderer.get_light_set_mut().get_light_environment_mut(), &settings, self.environment_map.as_ref());
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 환경맵을 지을 옵션.
+	//==============================================================================
+	fn read_environment_options(settings: &Value) -> EnvironmentMapOptions {
+		EnvironmentMapOptions { resolution: read_integer(settings, "reflectionResolution").unwrap_or(0), ..EnvironmentMapOptions::default() }
+	}
+
+	//==============================================================================
+	/// 환경맵 바꾸기. (앞의 것은 지운다)
+	//==============================================================================
+	fn replace_environment_map(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, environment_map: Option<EnvironmentMap>, key: String) {
+		renderer.get_light_set_mut().get_light_environment_mut().set_environment_map(environment_map.as_ref());
+		if let Some(previous_map) = std::mem::replace(&mut self.environment_map, environment_map) {
+			previous_map.destroy(gl);
+		}
+		self.environment_key = key;
+	}
+
+	//==============================================================================
+	/// 환경 그림 읽기. (.hdr 은 HDR, 보통 그림은 정거 원통, 여섯 장은 큐브)
+	//==============================================================================
+	fn load_environment(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let key = self.read_environment_key();
+		let settings = self.read_section(SceneSection3D::Environment).clone();
+		let file = read_text(&settings, "file");
+		let face_files = read_given(&settings, "faceFiles").and_then(Value::as_array);
+		if key == self.environment_key || (file.is_none() && face_files.is_none()) {
+			return Ok(());
+		}
+		let options = SceneState::read_environment_options(&settings);
+		let environment_map = match file {
+			Some(file) => {
+				let bytes = self.read_bytes(file)?;
+				if is_hdr_file(&bytes) {
+					EnvironmentMap::create_from_hdr_image(gl, &HdrImage::decode(&bytes)?, options)?
+				}
+				else {
+					let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+					EnvironmentMap::create_from_image(gl, width, height, &pixels, options)?
+				}
+			}
+			None => {
+				let mut image_list: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+				for face_file in face_files.into_iter().flatten().filter_map(Value::as_str) {
+					image_list.push(Image::decode_texture_straight_pixels(&*self.read_bytes(face_file)?)?);
+				}
+				let pixels_list: Vec<&[u8]> = image_list.iter().map(|(_, _, pixels)| pixels.as_slice()).collect();
+				let faces: &[&[u8]; 6] = pixels_list.as_slice().try_into().map_err(|_| String::from("EnvironmentMap: 큐브 그림은 같은 크기의 정사각형 여섯 장이어야 한다. (오른쪽, 왼쪽, 위, 아래, 앞, 뒤)"))?;
+				EnvironmentMap::create_from_cube_images(gl, image_list[0].0, faces, options)?
+			}
+		};
+		self.replace_environment_map(gl, renderer, Some(environment_map), key);
+		self.apply_environment(gl, renderer)
+	}
+
+	//==============================================================================
+	/// 램프 텍스처를 올리는 꼴. (가장자리가 돌아 붙지 않게)
+	//==============================================================================
+	fn read_ramp_texture_options(ramp_settings: &Value) -> ToonTextureOptions {
+		ToonTextureOptions { is_mipmapped: false, is_repeated: false, is_filtered: read_boolean(ramp_settings, "isFiltered") != Some(false), ..ToonTextureOptions::default() }
+	}
+
+	//==============================================================================
+	/// 툰 램프 텍스처 읽기.
+	//==============================================================================
+	fn load_ramp_texture(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let ramp_settings = read_group(self.read_section(SceneSection3D::Toon), "rampTexture").clone();
+		let Some(file) = read_text(&ramp_settings, "file") else {
+			return Ok(());
+		};
+		let (key, _) = self.acquire_texture(gl, renderer, file, SceneState::read_ramp_texture_options(&ramp_settings))?;
+		let previous_key = self.ramp_texture_key.replace(key);
+		self.apply_section(gl, renderer, SceneSection3D::Toon)?;
+		if let Some(previous_key) = previous_key {
+			self.release_texture(gl, renderer, &previous_key);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 색 표의 열쇠. (없으면 빈 글)
+	//==============================================================================
+	fn read_color_lookup_key(&self) -> String {
+		let settings = read_group(self.read_section(SceneSection3D::PostProcess), "colorLookup");
+		read_text(settings, "file").map_or(String::new(), |file| format!("{}|{}", file, read_boolean(settings, "isBottomUp") == Some(true)))
+	}
+
+	//==============================================================================
+	/// 색 표 읽기. (.cube 글이나 띠 그림)
+	//==============================================================================
+	fn load_color_lookup(&mut self, gl: &GlContext) -> Result<(), String> {
+		let key = self.read_color_lookup_key();
+		let settings = read_group(self.read_section(SceneSection3D::PostProcess), "colorLookup").clone();
+		let Some(file) = read_text(&settings, "file") else {
+			return Ok(());
+		};
+		let bytes = self.read_bytes(file)?;
+		let color_lookup = if file.to_lowercase().ends_with(".cube") {
+			read_cube_color_lookup(&String::from_utf8_lossy(&bytes))?
+		}
+		else {
+			let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+			read_strip_color_lookup(width as i32, height as i32, ColorLookupStripPixels::Bytes(&pixels), read_boolean(&settings, "isBottomUp") == Some(true))?
+		};
+		self.color_lookup_file = Some((key, color_lookup));
+		self.delete_post_process(gl); // 다음 그리기에서 새 색 표로 다시 짓는다.
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 구운 라이트맵 읽기. (lightmap.json 과 그 폴더의 파일, 라이트 프로브를 따로 적지 않았으면 구운 폴더의 프로브도)
+	//==============================================================================
+	fn load_lightmap(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let lightmap_bake = match self.read_section(SceneSection3D::Lightmap).as_str().map(String::from) {
+			Some(lightmap_file) => {
+				let json_bytes = self.read_bytes(&lightmap_file)?;
+				let directory = read_scene_directory(&lightmap_file);
+				Some(LightmapBake::create_from_files(gl, &String::from_utf8_lossy(&json_bytes), |file_name| self.read_bytes(&join_scene_path(directory, file_name)).map(|bytes| bytes.as_ref().clone()), None)?)
+			}
+			None => {
+				None
+			}
+		};
+		renderer.get_light_set_mut().get_light_environment_mut().set_lightmaps(lightmap_bake.as_ref().map_or(&[], LightmapBake::get_lightmaps));
+		let previous_bake = std::mem::replace(&mut self.lightmap_bake, lightmap_bake);
+		self.apply_light_probes(renderer);
+		if let Some(mut previous_bake) = previous_bake {
+			previous_bake.destroy(gl);
+		}
+		self.sync_objects(gl, renderer, |record| !record.source.source_key.is_empty())
+	}
+
+	//==============================================================================
+	/// 라이트 프로브 읽기.
+	//==============================================================================
+	fn load_light_probes(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let light_probes = match self.read_section(SceneSection3D::LightProbes).as_str().map(String::from) {
+			Some(probe_file) => {
+				Some(LightProbeGroup::create_from_json_text(&String::from_utf8_lossy(&self.read_bytes(&probe_file)?), LightProbeGroupOptions::default())?)
+			}
+			None => {
+				None
+			}
+		};
+		let previous_probes = std::mem::replace(&mut self.light_probes, light_probes);
+		self.apply_light_probes(renderer);
+		if let Some(previous_probes) = previous_probes {
+			previous_probes.destroy(gl);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 받을 라이트 프로브 걸기. (따로 적은 것이 구운 폴더의 것보다 먼저)
+	//==============================================================================
+	fn apply_light_probes(&self, renderer: &mut ToonRenderer) {
+		let baked_probes = self.lightmap_bake.as_ref().and_then(LightmapBake::get_light_probes);
+		renderer.get_light_set_mut().get_light_environment_mut().set_light_probes(self.light_probes.as_ref().or(baked_probes));
+	}
+
+	//==============================================================================
+	/// 반사 프로브의 큐브 한 변 읽기. (environment.reflectionProbeResolution, 적지 않았으면 0)
+	//==============================================================================
+	fn read_reflection_probe_resolution(&self) -> i32 {
+		read_integer(self.read_section(SceneSection3D::Environment), "reflectionProbeResolution").unwrap_or(0)
+	}
+
+	//==============================================================================
+	/// 지은 반사 프로브의 큐브 한 변이 문서와 다른지. (면의 파일로 채운 프로브는 크기를 바꾸면 다시 채워야 해 무리를 다시 짓는다)
+	//==============================================================================
+	fn is_reflection_probe_resolution_changed(&self) -> bool {
+		self.reflection_probes.is_some() && self.reflection_probe_resolution != self.read_reflection_probe_resolution()
+	}
+
+	//==============================================================================
+	/// 반사 프로브 짓기. (여섯 면의 파일을 적었으면 그것으로 채우고, 아니면 그릴 때 장면을 찍는다)
+	//==============================================================================
+	fn load_reflection_probes(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let mut probe_list: Vec<(ReflectionProbeOptions, Option<Vec<(usize, Vec<f32>)>>)> = Vec::new();
+		for settings in self.read_section(SceneSection3D::ReflectionProbes).as_array().cloned().unwrap_or_default() {
+			let mut options = read_reflection_probe_options(&settings, DEFAULT_PROBE_EXTENT);
+			let face_list = match read_given(&settings, "faceFiles").and_then(Value::as_array) {
+				Some(face_files) => {
+					let mut face_list: Vec<(usize, Vec<f32>)> = Vec::new();
+					for file in face_files.iter().filter_map(Value::as_str) {
+						face_list.push(read_face_pixels(&*self.read_bytes(file)?)?);
+					}
+					options.refresh = ReflectionProbeRefresh::Manual;
+					Some(face_list)
+				}
+				None => {
+					None
+				}
+			};
+			probe_list.push((options, face_list));
+		}
+		let resolution = self.read_reflection_probe_resolution();
+		let reflection_probes = if probe_list.is_empty() { None } else { Some(ReflectionProbeGroup::new(gl, resolution)?) };
+		if let Some(reflection_probes) = &reflection_probes {
+			for (options, face_list) in probe_list {
+				let probe = reflection_probes.add_probe(options);
+				if let Some(face_list) = face_list {
+					let size = face_list.first().map_or(0, |(size, _)| *size);
+					let face_data_list: Vec<Vec<f32>> = face_list.into_iter().map(|(_, data)| data).collect();
+					if let Err(error_message) = reflection_probes.set_probe_faces(gl, &probe, &face_data_list, size) {
+						reflection_probes.destroy(gl);
+						return Err(error_message);
+					}
+				}
+			}
+		}
+		self.reflection_probe_resolution = resolution;
+		renderer.get_light_set_mut().get_light_environment_mut().set_reflection_probes(reflection_probes.as_ref());
+		if let Some(previous_probes) = std::mem::replace(&mut self.reflection_probes, reflection_probes) {
+			previous_probes.destroy(gl);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 텍스처의 열쇠. (같은 파일을 같은 꼴로 올린 것은 나눠 쓴다)
+	//==============================================================================
+	fn read_texture_key(&self, file: &str, options: &ToonTextureOptions) -> String {
+		format!("{}|{}|{}|{}|{}|{}|{}", join_scene_path("", file), self.read_file_revision(file), options.is_color_data, options.is_mipmapped, options.is_repeated, options.is_filtered, options.anisotropy)
+	}
+
+	//==============================================================================
+	/// 텍스처 꺼내기. (없으면 읽어 올린다, 다 쓰면 release_texture)
+	//==============================================================================
+	fn acquire_texture(&mut self, gl: &GlContext, renderer: &ToonRenderer, file: &str, options: ToonTextureOptions) -> Result<(String, GlTexture), String> {
+		let key = self.read_texture_key(file, &options);
+		if let Some(texture_entry) = self.texture_table.get_mut(&key) {
+			texture_entry.count += 1;
+			return Ok((key, texture_entry.texture));
+		}
+		let bytes = self.read_bytes(file)?;
+		let result = if CompressedTexture::is_compressed_texture_bytes(&bytes) {
+			CompressedTexture::create_from_bytes(&bytes).and_then(|compressed_texture| renderer.create_compressed_texture(gl, &compressed_texture, options))
+		}
+		else {
+			Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
+		};
+		let texture = result.map_err(|error_message| format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message))?;
+		self.texture_table.insert(key.clone(), SceneTexture { texture, count: 1 });
+		Ok((key, texture))
+	}
+
+	//==============================================================================
+	/// 텍스처 놓기. (아무도 쓰지 않으면 지운다)
+	//==============================================================================
+	fn release_texture(&mut self, gl: &GlContext, renderer: &ToonRenderer, key: &str) {
+		let Some(texture_entry) = self.texture_table.get_mut(key) else {
+			return;
+		};
+		texture_entry.count -= 1;
+		if texture_entry.count == 0 {
+			renderer.delete_texture(gl, texture_entry.texture);
+			self.texture_table.remove(key);
+		}
+	}
+
+	//==============================================================================
+	/// 재질의 칸 맞추기. (문서의 값이 바뀌었으면 텍스처를 읽어 새로 짓는다)
+	//==============================================================================
+	fn sync_material_entry(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name: &str) -> Result<(), String> {
+		let serial = self.material_serial_table.get(name).copied().unwrap_or(0);
+		if self.material_table.get(name).is_some_and(|entry| entry.serial == serial) {
+			return Ok(());
+		}
+		let settings = read_scene_list(&self.data, "materials").iter().find(|material| read_scene_name(material) == name).cloned().unwrap_or(Value::Null);
+		let mut textures = SceneTextureTable::new();
+		let mut texture_key_list: Vec<String> = Vec::new();
+		for entry in read_material_texture_entries(&settings) {
+			match self.acquire_texture(gl, renderer, &entry.file, entry.options) {
+				Ok((key, texture)) => {
+					texture_key_list.push(key);
+					textures.insert(entry.name, texture);
+				}
+				Err(error_message) => {
+					for key in &texture_key_list {
+						self.release_texture(gl, renderer, key);
+					}
+					return Err(error_message);
+				}
+			}
+		}
+		self.delete_material_entry(gl, renderer, name);
+		self.material_table.insert(String::from(name), SceneMaterial { serial, settings, textures, texture_key_list, shared: None, variant_table: HashMap::new() });
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 재질의 칸 지우기. (텍스처를 놓는다)
+	//==============================================================================
+	fn delete_material_entry(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name: &str) {
+		if let Some(material_entry) = self.material_table.remove(name) {
+			for key in &material_entry.texture_key_list {
+				self.release_texture(gl, renderer, key);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 재질의 그리기 꼴 꺼내기. (모형의 재질을 이어받는 것은 모형의 재질마다, 아니면 하나를 나눠 쓴다)
+	///
+	/// # 인자
+	/// - `name`: 재질의 이름.
+	/// - `followed`: 이어받을 모형의 열쇠와 드로어블. (기본 도형이면 None)
+	//==============================================================================
+	fn read_material_options(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name: &str, followed: Option<(&str, &SceneDrawable)>) -> Result<SceneDrawOptions, String> {
+		self.sync_material_entry(gl, renderer, name)?;
+		let Some(material_entry) = self.material_table.get_mut(name) else {
+			return Ok(SceneDrawOptions::default());
+		};
+		let is_followed = read_boolean(&material_entry.settings, "isMaterialFollowed") == Some(true);
+		let Some((model_key, drawable)) = followed.filter(|_| is_followed) else {
+			let (color_space, toon_material_table) = (self.color_space, &mut self.toon_material_table);
+			let (settings, textures) = (&material_entry.settings, &material_entry.textures);
+			return Ok(material_entry.shared.get_or_insert_with(|| create_material_options(settings, textures, None, color_space, toon_material_table)).clone());
+		};
+		let variant_key = (String::from(model_key), drawable.material_index);
+		if let Some(options) = material_entry.variant_table.get(&variant_key) {
+			return Ok(options.clone());
+		}
+		let settings = material_entry.settings.clone();
+		let gltf_material = match (self.model_table.get(model_key), drawable.material_index) {
+			(Some(model_entry), Some(material_index)) => model_entry.json["materials"][material_index].clone(),
+			_ => Value::Null,
+		};
+		// Lit 과 피부는 모형이 이미 올린 텍스처를 빌려 쓰고, 툰과 Unlit 은 제 색 공간의 꼴로 따로 올린다.
+		let material_type = read_material_type(&settings);
+		let textures = if matches!(material_type, "toon" | "unlit") { self.read_model_textures(gl, renderer, model_key, &gltf_material, material_type == "toon")? } else { SceneTextureTable::new() };
+		let followed_material = FollowedMaterial { lit_material: &drawable.material, gltf_material: &gltf_material, textures };
+		let Some(material_entry) = self.material_table.get_mut(name) else {
+			return Ok(SceneDrawOptions::default());
+		};
+		let options = create_material_options(&settings, &material_entry.textures, Some(&followed_material), self.color_space, &mut self.toon_material_table);
+		material_entry.variant_table.insert(variant_key, options.clone());
+		Ok(options)
+	}
+
+	//==============================================================================
+	/// 모형 파일의 그림을 툰과 Unlit 의 텍스처로 올리기. (그림마다 한 번, 바깥 파일을 가리키는 그림은 없는 것)
+	//==============================================================================
+	fn read_model_textures(&mut self, gl: &GlContext, renderer: &ToonRenderer, model_key: &str, gltf_material: &Value, is_toon: bool) -> Result<SceneTextureTable, String> {
+		let mut slot_list = vec![("baseColorTexture", read_group(read_group(gltf_material, "pbrMetallicRoughness"), "baseColorTexture"), true)];
+		if is_toon {
+			slot_list.extend([("normalTexture", read_group(gltf_material, "normalTexture"), false), ("emissiveTexture", read_group(gltf_material, "emissiveTexture"), true)]);
+		}
+		let mut textures = SceneTextureTable::new();
+		for (name, texture_info, is_color_data) in slot_list {
+			let Some(texture_index) = read_number(texture_info, "index") else {
+				continue;
+			};
+			let image_index = self.model_table.get(model_key).and_then(|model_entry| read_number(&model_entry.json["textures"][texture_index as usize], "source"));
+			if let Some(image_index) = image_index {
+				if let Some(texture) = self.read_model_texture(gl, renderer, model_key, image_index as usize, is_color_data)? {
+					textures.insert(name, texture);
+				}
+			}
+		}
+		Ok(textures)
+	}
+
+	//==============================================================================
+	/// 모형 파일의 그림 하나를 텍스처로. (바깥 파일을 가리키는 그림이면 None)
+	//==============================================================================
+	fn read_model_texture(&mut self, gl: &GlContext, renderer: &ToonRenderer, model_key: &str, image_index: usize, is_color_data: bool) -> Result<Option<GlTexture>, String> {
+		let Some(model_entry) = self.model_table.get(model_key) else {
+			return Ok(None);
+		};
+		if let Some(texture) = model_entry.image_texture_table.get(&(image_index, is_color_data)) {
+			return Ok(Some(*texture));
+		}
+		let image = &model_entry.json["images"][image_index];
+		let Some(buffer_view_index) = read_number(image, "bufferView") else {
+			return Ok(None);
+		};
+		let mime_type = String::from(read_text(image, "mimeType").unwrap_or(""));
+		let name = String::from(read_scene_name(image));
+		let buffer_view = &model_entry.json["bufferViews"][buffer_view_index as usize];
+		let byte_offset = read_number(buffer_view, "byteOffset").unwrap_or(0.0) as usize;
+		let byte_length = read_number(buffer_view, "byteLength").unwrap_or(0.0) as usize;
+		if model_entry.binary_buffer.is_none() {
+			let file = model_entry.file.clone();
+			let (_, binary_buffer) = SkinnedModel::read_glb_chunks(&*self.read_bytes(&file)?)?;
+			if let Some(model_entry) = self.model_table.get_mut(model_key) {
+				model_entry.binary_buffer = Some(binary_buffer);
+			}
+		}
+		let Some(model_entry) = self.model_table.get_mut(model_key) else {
+			return Ok(None);
+		};
+		let data = model_entry.binary_buffer.as_ref().and_then(|binary_buffer| binary_buffer.get(byte_offset..byte_offset + byte_length)).map_or(Vec::new(), <[u8]>::to_vec);
+		let (width, height, pixels) = decode_glb_image(&ToonGlbImage { name, mime_type, data })?;
+		let texture = renderer.create_texture(gl, width, height, &pixels, ToonTextureOptions { is_color_data, ..ToonTextureOptions::default() })?;
+		model_entry.image_texture_table.insert((image_index, is_color_data), texture);
+		Ok(Some(texture))
+	}
+
+	//==============================================================================
+	/// 모형 꺼내기. (같은 파일은 한 번만 올려 나눠 쓴다, 다 쓰면 release_model)
+	//==============================================================================
+	fn acquire_model(&mut self, gl: &GlContext, key: &str, file: &str) -> Result<(), String> {
+		if let Some(model_entry) = self.model_table.get_mut(key) {
+			model_entry.count += 1;
+			return Ok(());
+		}
+		let bytes = self.read_bytes(file)?;
+		let create_error = |error_message: String| format!("Scene3D: 모형 {} 을(를) 읽지 못했다. ({})", file, error_message);
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).map_err(create_error)?;
+		let mut source = SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, None, self.color_space).map_err(create_error)?;
+		source.apply_pose(&[]);
+		let rest_bounds = read_skinned_bounds(&source);
+		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer: Some(binary_buffer), count: 1, rest_bounds, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 모형 놓기. (아무도 쓰지 않으면 지운다)
+	//==============================================================================
+	fn release_model(&mut self, gl: &GlContext, renderer: &ToonRenderer, key: &str) {
+		let Some(model_entry) = self.model_table.get_mut(key) else {
+			return;
+		};
+		model_entry.count -= 1;
+		if model_entry.count == 0 {
+			self.delete_model_entry(gl, renderer, key);
+		}
+	}
+
+	//==============================================================================
+	/// 모형 지우기. (이어받은 재질과 따로 올린 텍스처까지)
+	//==============================================================================
+	fn delete_model_entry(&mut self, gl: &GlContext, renderer: &ToonRenderer, key: &str) {
+		let Some(mut model_entry) = self.model_table.remove(key) else {
+			return;
+		};
+		for material_entry in self.material_table.values_mut() {
+			material_entry.variant_table.retain(|(model_key, _), _| model_key != key);
+		}
+		for texture in model_entry.image_texture_table.values() {
+			renderer.delete_texture(gl, *texture);
+		}
+		model_entry.source.destroy(gl);
+	}
+
+	//==============================================================================
+	/// 물체가 읽을 모형 파일의 경로. (구운 폴더가 두 번째 UV 를 넣어 새로 쓴 모형이면 그 파일)
+	//==============================================================================
+	fn read_model_path(&self, model_file: &str) -> String {
+		match self.lightmap_bake.as_ref().and_then(|lightmap_bake| lightmap_bake.read_mesh_file_name(model_file)) {
+			Some(baked_file) => join_scene_path(read_scene_directory(self.read_section(SceneSection3D::Lightmap).as_str().unwrap_or("")), baked_file),
+			None => join_scene_path("", model_file),
+		}
+	}
+
+	//==============================================================================
+	/// 물체의 원본 열쇠와 모형 파일. (모형 파일과 그 번호, 기본 도형의 값, 비었으면 빈 글)
+	//==============================================================================
+	fn read_source_key(&self, data: &Value) -> (String, Option<String>) {
+		if let Some(model_file) = read_text(data, "model") {
+			let file = self.read_model_path(model_file);
+			return (format!("model:{}:{}", self.read_file_revision(&file), file), Some(file));
+		}
+		if let Some(mesh_settings) = read_given(data, "mesh") {
+			let lightmap_file = if self.lightmap_bake.is_some() { self.read_section(SceneSection3D::Lightmap).as_str().unwrap_or("") } else { "" };
+			return (format!("mesh:{}:{}", lightmap_file, storagetext::stringify_json(mesh_settings, &JsonSurrogateTable::new())), None);
+		}
+		(String::new(), None)
+	}
+
+	//==============================================================================
+	/// 여러 물체를 문서에 맞추기.
+	//==============================================================================
+	fn sync_objects(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, is_target: impl Fn(&SceneRecord) -> bool) -> Result<(), String> {
+		let record_id_list: Vec<u64> = self.record_list.iter().filter(|record| is_target(record)).map(|record| record.id).collect();
+		for record_id in record_id_list {
+			self.sync_object(gl, renderer, record_id)?;
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 물체를 문서에 맞추기. (모형이나 도형을 읽어 바꾸고, 그리기 꼴을 짓는다)
+	//==============================================================================
+	fn sync_object(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64) -> Result<(), String> {
+		let Some(record) = self.find_record(record_id) else {
+			return Ok(());
+		};
+		let data = record.data.clone();
+		let (source_key, model_file) = self.read_source_key(&data);
+		let next_source = if source_key == record.source.source_key {
+			None
+		}
+		else {
+			Some(match model_file {
+				Some(model_file) => {
+					self.acquire_model(gl, &source_key, &model_file)?;
+					let model_entry = &self.model_table[&source_key];
+					SceneObjectSource { model: Some(model_entry.source.create_instance()?), model_key: Some(source_key.clone()), mesh: None, rest_bounds: model_entry.rest_bounds, source_key }
+				}
+				None if source_key.is_empty() => {
+					SceneObjectSource::default()
+				}
+				None => {
+					let (mesh, rest_bounds) = self.create_mesh(gl, renderer, &data)?;
+					SceneObjectSource { mesh: Some(mesh), rest_bounds, source_key, ..SceneObjectSource::default() }
+				}
+			})
+		};
+		let result = match (&next_source, self.find_record(record_id)) {
+			(Some(next_source), _) => {
+				let (has_mesh, model_key) = (next_source.mesh.is_some(), next_source.model_key.clone());
+				self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref())
+			}
+			(None, Some(record)) => {
+				let (has_mesh, model_key) = (record.source.mesh.is_some(), record.source.model_key.clone());
+				self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref())
+			}
+			(None, None) => {
+				return Ok(());
+			}
+		};
+		let drawing = match result {
+			Ok(drawing) => {
+				drawing
+			}
+			Err(error_message) => {
+				if let Some(next_source) = next_source {
+					self.release_source(gl, renderer, next_source);
+				}
+				return Err(error_message);
+			}
+		};
+		let mut previous_source = None;
+		if let Some(record) = self.record_list.iter_mut().find(|record| record.id == record_id) {
+			if let Some(next_source) = next_source {
+				previous_source = Some(std::mem::replace(&mut record.source, next_source));
+				record.applied_clip_name = None;
+				record.refresh_clip();
+			}
+			record.drawing = drawing;
+			record.is_pose_dirty = true;
+		}
+		if let Some(previous_source) = previous_source {
+			self.release_source(gl, renderer, previous_source);
+		}
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 기본 도형 올리기.
+	//==============================================================================
+	fn create_mesh(&self, gl: &GlContext, renderer: &ToonRenderer, data: &Value) -> Result<(ToonMesh, Option<SceneBounds3D>), String> {
+		let mesh_settings = read_group(data, "mesh");
+		let geometry = create_scene_geometry(mesh_settings);
+		let outline_width = read_number(mesh_settings, "outlineWidth").unwrap_or(0.0);
+		let part_options = if outline_width > 0.0 { ToonPartOptions { outline_width, ..ToonPartOptions::default() } } else { ToonPartOptions { has_outline: false, ..ToonPartOptions::default() } };
+		let mut builder = MeshBuilder::new();
+		builder.add_part(&geometry, &Matrix4::create_identity(), "#ffffff", part_options);
+		let arrays = builder.read_arrays();
+		let arrays = match &self.lightmap_bake {
+			Some(lightmap_bake) => lightmap_bake.read_mesh_arrays(read_scene_name(data), &arrays)?,
+			None => arrays,
+		};
+		let mesh = renderer.create_mesh(gl, &arrays).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 의 도형을 올리지 못했다.", read_scene_name(data)))?;
+		Ok((mesh, SceneBounds3D::from_points(geometry.positions.chunks_exact(3).map(|position| [position[0], position[1], position[2]]))))
+	}
+
+	//==============================================================================
+	/// 물체의 그리기 꼴 짓기. (재질의 값, 라이트맵의 자리, 물체의 drawOptions 차례로 뒤가 이긴다)
+	//==============================================================================
+	fn create_drawing(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, data: &Value, has_mesh: bool, model_key: Option<&str>) -> Result<SceneObjectDrawing, String> {
+		let object_settings = read_group(data, "drawOptions");
+		let empty_textures = SceneTextureTable::new();
+		let lightmap_name = read_text(data, "lightmapName").unwrap_or(read_scene_name(data));
+		let lightmap_options = self.lightmap_bake.as_ref().map(|lightmap_bake| lightmap_bake.read_draw_options(lightmap_name)).filter(|options| options.is_lightmap_static);
+		let complete_options = |mut options: SceneDrawOptions| {
+			if let Some(lightmap_options) = &lightmap_options {
+				options.values.is_lightmap_static = true;
+				options.values.lightmap_index = lightmap_options.lightmap_index;
+				options.values.lightmap_scale_offset = lightmap_options.lightmap_scale_offset;
+			}
+			apply_draw_options(&mut options.values, object_settings, COMMON_DRAW_OPTION_TABLE, &empty_textures);
+			options
+		};
+		if has_mesh {
+			let material_options = match read_text(data, "material") {
+				Some(material_name) => self.read_material_options(gl, renderer, material_name, None)?,
+				None => self.read_default_mesh_options(),
+			};
+			let options = complete_options(material_options);
+			return Ok(SceneObjectDrawing { is_shadow_caster: options.is_shadow_caster(), options, ..SceneObjectDrawing::default() });
+		}
+		let Some(model_key) = model_key else {
+			return Ok(SceneObjectDrawing { is_shadow_caster: read_boolean(object_settings, "castsShadow") != Some(false), ..SceneObjectDrawing::default() });
+		};
+		let source = &self.model_table[model_key].source;
+		let node_list = source.get_node_list();
+		let drawable_list: Vec<SceneDrawable> = source.get_drawable_list().iter().map(|drawable| SceneDrawable {
+			material_name: drawable.material_name.clone(),
+			node_name: drawable.node_index.and_then(|node_index| node_list.get(node_index)).map_or(String::new(), |node| node.name.clone()),
+			material_index: drawable.mesh_description.material_index,
+			material: drawable.material.clone(),
+		}).collect();
+		let override_list = read_group(data, "drawableMaterials").as_array().map_or(&[][..], Vec::as_slice);
+		let mut drawing = SceneObjectDrawing::default();
+		for (drawable_index, drawable) in drawable_list.iter().enumerate() {
+			// 번호나 재질 이름이나 메시 노드의 이름, 여럿이 맞으면 뒤 것. (find_drawable_options 와 같은 규칙)
+			let drawable_override = override_list.iter().rev().find(|entry| match read_group(entry, "drawable") {
+				Value::Number(index) => index.as_f64() == Some(drawable_index as f64),
+				Value::String(name) => !name.is_empty() && (*name == drawable.material_name || *name == drawable.node_name),
+				_ => false,
+			});
+			if drawable_override.is_some_and(|entry| read_boolean(entry, "isVisible") == Some(false)) {
+				drawing.has_hidden_drawable = true;
+				continue;
+			}
+			let material_name = drawable_override.and_then(|entry| read_text(entry, "material")).or_else(|| read_text(data, "material"));
+			let material_options = match material_name {
+				Some(material_name) => self.read_material_options(gl, renderer, material_name, Some((model_key, drawable)))?,
+				None => SceneDrawOptions::default(),
+			};
+			let options = complete_options(material_options);
+			drawing.is_shadow_caster = drawing.is_shadow_caster || options.is_shadow_caster();
+			drawing.drawable_options_list.push((drawable_index, options));
+		}
+		Ok(drawing)
+	}
+
+	//==============================================================================
+	/// 재질을 적지 않은 기본 도형의 꼴. (흰 Lit 하나를 나눠 쓴다)
+	//==============================================================================
+	fn read_default_mesh_options(&mut self) -> SceneDrawOptions {
+		let (color_space, toon_material_table) = (self.color_space, &mut self.toon_material_table);
+		self.default_mesh_options.get_or_insert_with(|| create_material_options(&serde_json::json!({ "name": "sceneDefault", "type": "lit" }), &SceneTextureTable::new(), None, color_space, toon_material_table)).clone()
+	}
+
+	//==============================================================================
+	/// 모형과 도형 놓기.
+	//==============================================================================
+	fn release_source(&mut self, gl: &GlContext, renderer: &ToonRenderer, source: SceneObjectSource) {
+		if let Some(mut model) = source.model {
+			model.destroy(gl);
+		}
+		if let Some(model_key) = &source.model_key {
+			self.release_model(gl, renderer, model_key);
+		}
+		if let Some(mesh) = source.mesh {
+			renderer.delete_mesh(gl, mesh);
+		}
+	}
+
+	//==============================================================================
+	/// 물체 빼기. (딸린 물체도 같이 뺀다)
+	//==============================================================================
+	fn delete_object(&mut self, gl: &GlContext, renderer: &ToonRenderer, name: &str) {
+		if self.find_record_index(name).is_none() {
+			return;
+		}
+		let child_name_list: Vec<String> = self.record_list.iter().filter(|record| read_text(&record.data, "parent") == Some(name)).map(|record| String::from(record.get_name())).collect();
+		for child_name in child_name_list {
+			self.delete_object(gl, renderer, &child_name);
+		}
+		if let Some(record_index) = self.find_record_index(name) {
+			let record = self.record_list.remove(record_index);
+			self.release_source(gl, renderer, record.source);
+		}
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
+	}
+
+	//==============================================================================
+	/// 월드 행렬과 경계 다시 셈하기. (물체의 자리나 모형이 바뀐 때만)
+	//==============================================================================
+	fn refresh_layout(&mut self) {
+		if !self.is_layout_dirty {
+			return;
+		}
+		self.is_layout_dirty = false;
+		let mut is_done_list = vec![false; self.record_list.len()];
+		self.caster_bounds = None;
+		self.scene_bounds = None;
+		for record_index in 0..self.record_list.len() {
+			self.refresh_record_layout(record_index, &mut is_done_list);
+			let record = &self.record_list[record_index];
+			if !record.is_shown {
+				continue;
+			}
+			self.scene_bounds = unite_bounds(self.scene_bounds, record.world_motion_bounds);
+			if record.drawing.is_shadow_caster {
+				self.caster_bounds = unite_bounds(self.caster_bounds, record.world_motion_bounds);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 물체 하나의 월드 행렬과 경계. (부모부터)
+	//==============================================================================
+	fn refresh_record_layout(&mut self, record_index: usize, is_done_list: &mut [bool]) {
+		if is_done_list[record_index] {
+			return;
+		}
+		is_done_list[record_index] = true;
+		let parent_index = read_text(&self.record_list[record_index].data, "parent").and_then(|parent_name| self.find_record_index(parent_name));
+		let (mut world_matrix, is_parent_shown) = match parent_index {
+			Some(parent_index) => {
+				self.refresh_record_layout(parent_index, is_done_list);
+				(self.record_list[parent_index].world_matrix, self.record_list[parent_index].is_shown)
+			}
+			None => {
+				(Matrix4::create_identity(), true)
+			}
+		};
+		let motion_bounds = self.read_motion_bounds(record_index);
+		let record = &mut self.record_list[record_index];
+		if let Some([x, y, z]) = read_vector(&record.data, "position") {
+			world_matrix.translate(x, y, z);
+		}
+		if let Some([x, y, z, w]) = read_vector(&record.data, "rotation") {
+			world_matrix.multiply(&Matrix4::create_rotation_from_quaternion(Quaternion::create(x, y, z, w).normalize()));
+		}
+		if let Some([x, y, z]) = read_vector(&record.data, "scale") {
+			world_matrix.scale(x, y, z);
+		}
+		record.world_matrix = world_matrix;
+		record.is_shown = is_parent_shown && read_boolean(&record.data, "isVisible") != Some(false);
+		let rest_bounds = record.source.rest_bounds;
+		let mut model_matrix = world_matrix;
+		if let (Some(fit_settings), Some(rest_bounds)) = (read_given(&record.data, "fit"), &rest_bounds) {
+			let (scale, translation) = read_fit_transform(rest_bounds, read_number(fit_settings, "size").unwrap_or(1.0), read_text(fit_settings, "axis") == Some("height"));
+			model_matrix.translate(translation[0], translation[1], translation[2]);
+			model_matrix.scale(scale, scale, scale);
+		}
+		record.model_matrix = model_matrix;
+		record.world_bounds = rest_bounds.map(|bounds| bounds.transform(&model_matrix));
+		record.world_motion_bounds = unite_bounds(rest_bounds, motion_bounds).map(|bounds| bounds.transform(&model_matrix));
+	}
+
+	//==============================================================================
+	/// 클립이 지나는 자리의 상자. (클립을 고르게 나눈 자세마다 재어 두른다, 모형 파일마다 클립 이름으로 기억한다)
+	//==============================================================================
+	fn read_motion_bounds(&mut self, record_index: usize) -> Option<SceneBounds3D> {
+		let record = &self.record_list[record_index];
+		let clip_name = record.clip_name.as_ref()?;
+		let model_entry = self.model_table.get_mut(record.source.model_key.as_ref()?)?;
+		if let Some(motion_bounds) = model_entry.motion_bounds_table.get(clip_name) {
+			return *motion_bounds;
+		}
+		let source = &mut model_entry.source;
+		let duration = source.get_animation_list().iter().find(|animation| animation.name == *clip_name).map_or(0.0, |animation| animation.duration);
+		source.play_animation(clip_name, 0.0);
+		let mut motion_bounds = None;
+		for sample_index in 0..MOTION_SAMPLE_COUNT {
+			source.set_animation_time(duration * sample_index as f64 / MOTION_SAMPLE_COUNT as f64);
+			source.update(0.0);
+			motion_bounds = unite_bounds(motion_bounds, read_skinned_bounds(source));
+		}
+		model_entry.motion_bounds_table.insert(clip_name.clone(), motion_bounds);
+		motion_bounds
+	}
+
+	//==============================================================================
+	/// 카메라에 값 걸기. (fit 이 있으면 물체의 상자에 맞춘다)
+	///
+	/// # 인자
+	/// - `settings`: 카메라의 값. (없으면 Null)
+	/// - `aspect_ratio`: 화면의 너비 / 높이.
+	//==============================================================================
+	fn apply_camera(&mut self, settings: &Value, aspect_ratio: f64) {
+		let defaults = Camera3D::new();
+		let read_position = |name: &str, default_value: Vector3| read_vector(settings, name).unwrap_or([default_value.x, default_value.y, default_value.z]);
+		let mut eye_position = read_position("eyePosition", defaults.get_eye_position());
+		let mut target_position = read_position("targetPosition", defaults.get_target_position());
+		let up_direction = read_position("upDirection", defaults.get_up_direction());
+		let is_orthographic = read_boolean(settings, "isOrthographic") == Some(true);
+		let field_of_view = read_number(settings, "fieldOfView").unwrap_or(defaults.get_field_of_view());
+		let mut orthographic_height = read_number(settings, "orthographicHeight").unwrap_or(defaults.get_orthographic_height());
+		let mut fit_bounds = None;
+		if let Some(fit_settings) = read_given(settings, "fit") {
+			self.refresh_layout();
+			// 클립이 도는 동안 뻗는 자리까지 든다.
+			fit_bounds = match read_text(fit_settings, "object") {
+				Some(object_name) => self.find_record_index(object_name).and_then(|record_index| self.record_list[record_index].world_motion_bounds),
+				None => self.scene_bounds,
+			};
+			if let Some(fit_bounds) = &fit_bounds {
+				let view = read_fit_view(fit_bounds, &FitViewSource { eye_position, target_position, up_direction, is_orthographic, field_of_view, aspect_ratio, margin: read_number(fit_settings, "margin").unwrap_or(DEFAULT_FIT_MARGIN) });
+				eye_position = view.eye_position;
+				target_position = view.target_position;
+				orthographic_height = if is_orthographic { view.orthographic_height } else { orthographic_height };
+			}
+		}
+		let near_distance = read_number(settings, "nearDistance").unwrap_or(defaults.get_near_distance());
+		let far_distance = read_number(settings, "farDistance").unwrap_or(defaults.get_far_distance());
+		let mut camera = self.camera.borrow_mut();
+		camera.set_aspect_ratio(aspect_ratio);
+		if is_orthographic {
+			camera.set_orthographic(orthographic_height, near_distance, far_distance);
+		}
+		else {
+			camera.set_perspective(field_of_view, near_distance, far_distance);
+		}
+		camera.look_at(create_vector(eye_position), create_vector(target_position), create_vector(up_direction));
+		if let Some(fit_bounds) = fit_bounds.filter(|_| read_given(settings, "nearDistance").is_none() && read_given(settings, "farDistance").is_none()) {
+			let clip_bounds = self.scene_bounds.unwrap_or(fit_bounds);
+			camera.fit_clip_distances(create_vector(clip_bounds.read_center()), clip_bounds.read_radius() * 1.01, DEFAULT_MINIMUM_NEAR_DISTANCE, DEFAULT_MAXIMUM_DEPTH_RATIO);
+		}
+	}
+
+	//==============================================================================
+	/// 후처리 지우기. (색 표 텍스처까지, 다음 그리기에서 문서대로 다시 짓는다)
+	//==============================================================================
+	fn delete_post_process(&mut self, gl: &GlContext) {
+		if let Some(mut post_process) = self.post_process.take() {
+			post_process.delete_color_lookup_texture(gl, self.color_lookup_texture.take());
+			post_process.destroy(gl);
+			self.applied_post_process = None;
+		}
+	}
+
+	//==============================================================================
+	/// 후처리를 문서에 맞추기. (생성 때만 정하는 칸이 바뀌거나 적었던 칸을 지웠으면 다시 짓는다)
+	//==============================================================================
+	fn refresh_post_process(&mut self, gl: &GlContext, width: i32, height: i32) -> Result<(), String> {
+		let Some((serial, settings)) = self.read_enabled_section(SceneSection3D::PostProcess) else {
+			self.delete_post_process(gl);
+			return Ok(());
+		};
+		let is_rebuilt = self.applied_post_process.as_ref().is_some_and(|(applied_serial, applied_settings)| {
+			*applied_serial != serial && (has_removed_setting(Some(applied_settings), Some(&settings)) || ["useFloatColor", "depthBits", "useStencil"].into_iter().any(|name| !is_same_scene_value(applied_settings.get(name), settings.get(name)))
+				|| read_given(applied_settings, "litArea").is_some() != read_given(&settings, "litArea").is_some())
+		});
+		if is_rebuilt {
+			self.delete_post_process(gl);
+		}
+		let has_color_lookup = !self.read_color_lookup_key().is_empty();
+		let is_applied = self.applied_post_process.as_ref().is_some_and(|(applied_serial, _)| *applied_serial == serial);
+		let post_process = match &mut self.post_process {
+			Some(post_process) => post_process,
+			None => self.post_process.insert(create_post_process(gl, width, height, &settings, self.color_space)?),
+		};
+		if !is_applied {
+			let color_lookup = match self.color_lookup_file.as_ref().filter(|_| has_color_lookup) {
+				Some((_, color_lookup)) => {
+					let texture = match self.color_lookup_texture {
+						Some(texture) => texture,
+						None => *self.color_lookup_texture.insert(post_process.create_color_lookup_texture(gl, color_lookup)?),
+					};
+					Some((texture, (color_lookup.domain_minimum, color_lookup.domain_maximum)))
+				}
+				None => {
+					None
+				}
+			};
+			apply_post_process_settings(gl, post_process, &settings, color_lookup)?;
+			self.applied_post_process = Some((serial, settings));
+		}
+		post_process.resize(gl, width, height)
+	}
+
+	//==============================================================================
+	/// 화면 바깥선 지우기.
+	//==============================================================================
+	fn delete_screen_outline(&mut self, gl: &GlContext) {
+		if let Some(mut screen_outline) = self.screen_outline.take() {
+			screen_outline.destroy(gl);
+		}
+		self.applied_screen_outline = None;
+	}
+
+	//==============================================================================
+	/// 화면 바깥선을 문서에 맞추기.
+	//==============================================================================
+	fn refresh_screen_outline(&mut self, gl: &GlContext) -> Result<(), String> {
+		let Some((serial, settings)) = self.read_enabled_section(SceneSection3D::ScreenOutline) else {
+			self.delete_screen_outline(gl);
+			return Ok(());
+		};
+		if self.applied_screen_outline.as_ref().is_some_and(|(applied_serial, applied_settings)| *applied_serial != serial && has_removed_setting(Some(applied_settings), Some(&settings))) {
+			self.delete_screen_outline(gl);
+		}
+		let screen_outline = match &mut self.screen_outline {
+			Some(screen_outline) => screen_outline,
+			None => self.screen_outline.insert(ScreenOutline::new_with_options(gl, ScreenOutlineOptions { color_space: self.color_space })?),
+		};
+		if self.applied_screen_outline.as_ref().is_none_or(|(applied_serial, _)| *applied_serial != serial) {
+			apply_screen_outline_settings(screen_outline, &settings);
+			self.applied_screen_outline = Some((serial, settings));
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 해 그림자 판 지우기.
+	//==============================================================================
+	fn delete_shadow_map(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
+		if let Some(shadow_map) = self.shadow_map.take() {
+			renderer.set_shadow(None, DEFAULT_SHADOW_STRENGTH);
+			shadow_map.destroy(gl);
+		}
+		self.applied_shadow = None;
+	}
+
+	//==============================================================================
+	/// 해 그림자 판을 문서에 맞추고 빛 행렬 정하기. (extent 를 적지 않으면 드리우는 물체에 맞춘다)
+	//==============================================================================
+	fn refresh_shadow_map(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let Some((serial, settings)) = self.read_enabled_section(SceneSection3D::Shadow) else {
+			self.delete_shadow_map(gl, renderer);
+			return Ok(());
+		};
+		if self.applied_shadow.as_ref().is_some_and(|(applied_serial, applied_settings)| *applied_serial != serial && has_removed_setting(Some(applied_settings), Some(&settings))) {
+			self.delete_shadow_map(gl, renderer);
+		}
+		let shadow_map = match &mut self.shadow_map {
+			Some(shadow_map) => shadow_map,
+			None => self.shadow_map.insert(match read_integer(&settings, "resolution") {
+				Some(resolution) => ShadowMap::new(gl, resolution)?,
+				None => ShadowMap::new_from_quality(gl)?,
+			}),
+		};
+		if self.applied_shadow.as_ref().is_none_or(|(applied_serial, _)| *applied_serial != serial) {
+			SceneState::apply_shadow_settings(gl, renderer, shadow_map, &settings);
+			self.applied_shadow = Some((serial, settings.clone()));
+		}
+		let sun_direction = create_vector(renderer.get_sun_direction());
+		if let Some(extent) = read_number(&settings, "extent") {
+			shadow_map.update_light_matrix(create_vector(read_vector(&settings, "focusPosition").unwrap_or([0.0; 3])), sun_direction, extent, read_number(&settings, "nearDistance").unwrap_or(extent * 0.1), read_number(&settings, "farDistance").unwrap_or(extent * 4.0));
+		}
+		else if let (Some(caster_bounds), Some(scene_bounds)) = (&self.caster_bounds, &self.scene_bounds) {
+			let fit = read_fit_shadow(caster_bounds, scene_bounds, read_number(&settings, "margin").unwrap_or(DEFAULT_SHADOW_MARGIN));
+			shadow_map.update_light_matrix(create_vector(fit.focus_position), sun_direction, fit.extent, fit.near_distance, fit.far_distance);
+		}
+		if shadow_map.is_character_shadow_enabled() {
+			let bounds_list: Vec<CharacterShadowBounds> = self.record_list.iter().filter(|record| record.is_shown && record.is_character_caster()).filter_map(|record| record.world_motion_bounds).map(|bounds| CharacterShadowBounds { center: bounds.read_center(), radius: bounds.read_radius() }).collect();
+			shadow_map.fit_character_light_matrix(&bounds_list, sun_direction, DEFAULT_CHARACTER_SHADOW_MARGIN);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 해 그림자 판의 값 걸기.
+	//==============================================================================
+	fn apply_shadow_settings(gl: &GlContext, renderer: &mut ToonRenderer, shadow_map: &mut ShadowMap, settings: &Value) {
+		if let Some(resolution) = read_integer(settings, "resolution").filter(|resolution| shadow_map.get_resolution() != *resolution) {
+			shadow_map.set_resolution(gl, resolution);
+		}
+		if let Some(character_resolution) = read_integer(settings, "characterResolution") {
+			shadow_map.set_character_shadow_enabled(gl, character_resolution > 0);
+			shadow_map.set_character_resolution(gl, character_resolution);
+		}
+		let (depth_bias, normal_bias) = (read_number(settings, "depthBias"), read_number(settings, "normalBias"));
+		if depth_bias.is_some() || normal_bias.is_some() {
+			shadow_map.set_bias(depth_bias.unwrap_or(shadow_map.get_depth_bias()), normal_bias.unwrap_or(shadow_map.get_normal_bias()));
+		}
+		if let Some(light_angular_radius) = read_number(settings, "lightAngularRadius") {
+			shadow_map.set_light_angular_radius(light_angular_radius);
+		}
+		if let Some(focus_step) = read_number(settings, "focusStep") {
+			shadow_map.set_focus_step(focus_step);
+		}
+		if let Some(update_mode) = read_text(settings, "updateMode") {
+			shadow_map.set_update_mode(read_shadow_update_mode(update_mode), read_integer(settings, "updateInterval").unwrap_or(1).max(0) as u32);
+		}
+		let shadow_filter = read_text(settings, "filter");
+		renderer.set_shadow_filter(shadow_filter.map_or(ShadowFilter::Pcf3x3, read_shadow_filter));
+		renderer.set_quality_following(QualityItem::ShadowFilter, shadow_filter.is_none());
+		renderer.set_shadow(Some(shadow_map), read_number(settings, "strength").unwrap_or(DEFAULT_SHADOW_STRENGTH));
+	}
+
+	//==============================================================================
+	/// 점광과 스포트라이트 그림자 아틀라스를 문서에 맞추기. (그림자를 드리우는 점광이 있을 때만)
+	//==============================================================================
+	fn refresh_shadow_atlas(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
+		let shadow_settings = self.read_section(SceneSection3D::Shadow);
+		let light_source_list = renderer.get_light_set().get_light_environment().read_shadow_light_sources();
+		let is_used = light_source_list.iter().any(|light_source| light_source.casts_shadow) && read_boolean(shadow_settings, "isEnabled") != Some(false);
+		let settings = read_group(shadow_settings, "atlas").clone();
+		if self.shadow_atlas.is_some() && (!is_used || !is_same_scene_value(Some(&self.applied_shadow_atlas), Some(&settings))) {
+			renderer.set_local_shadows(None, 1.0);
+			if let Some(shadow_atlas) = self.shadow_atlas.take() {
+				shadow_atlas.destroy(gl);
+			}
+		}
+		if !is_used {
+			return Ok(());
+		}
+		let shadow_atlas = match &mut self.shadow_atlas {
+			Some(shadow_atlas) => shadow_atlas,
+			None => {
+				let shadow_atlas = self.shadow_atlas.insert(ShadowAtlas::new_from_quality(gl)?);
+				let (resolution, tile_resolution) = (read_integer(&settings, "resolution"), read_integer(&settings, "tileResolution"));
+				if resolution.is_some() || tile_resolution.is_some() {
+					// 적은 칸만 정하고, 적지 않은 칸은 품질 항목을 따른다.
+					shadow_atlas.set_resolution(gl, resolution.unwrap_or(shadow_atlas.get_resolution()), tile_resolution.unwrap_or(shadow_atlas.get_tile_resolution()));
+					shadow_atlas.set_quality_following(QualityItem::LocalShadowResolution, resolution.is_none());
+					shadow_atlas.set_quality_following(QualityItem::LocalShadowTileResolution, tile_resolution.is_none());
+				}
+				renderer.set_local_shadows(Some(shadow_atlas), read_number(&settings, "strength").unwrap_or(1.0));
+				self.applied_shadow_atlas = settings;
+				shadow_atlas
+			}
+		};
+		shadow_atlas.update_lights(&light_source_list);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 한 프레임 그리기. (is_overlay 면 엔진의 2D 위라, 비치는 바탕은 화면을 비우지 않고 얹는다)
+	//==============================================================================
+	fn draw_to(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, output_framebuffer: Option<GlFramebuffer>, output_viewport: [i32; 4], is_overlay: bool) {
+		if self.is_destroyed || gl.is_context_lost() {
+			return;
+		}
+		self.refresh_context(gl, renderer);
+		if !self.is_context_alive() {
+			return;
+		}
+		self.process_tasks(gl, renderer);
+		let width = output_viewport[2].max(1);
+		let height = output_viewport[3].max(1);
+		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
+		let mut previous_viewport = [0i32; 4];
+		unsafe {
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut previous_viewport);
+		}
+		self.refresh_layout();
+		let camera_settings = self.read_active_camera().cloned().unwrap_or(Value::Null);
+		let result = self.refresh_post_process(gl, width, height).and_then(|_| self.refresh_screen_outline(gl)).and_then(|_| {
+			self.apply_camera(&camera_settings, width as f64 / height as f64);
+			self.refresh_shadow_map(gl, renderer)
+		}).and_then(|_| self.refresh_shadow_atlas(gl, renderer));
+		match result {
+			Ok(()) => {
+				for record in self.record_list.iter_mut().filter(|record| record.is_shown) {
+					record.refresh_pose(gl, &self.model_table);
+				}
+				renderer.clear_screen_rect();
+				renderer.set_frame_time(self.elapsed_time);
+				self.draw_records(gl, renderer, output_framebuffer, output_viewport, is_overlay);
+			}
+			Err(error_message) => {
+				self.report_error(error_message);
+			}
+		}
+		unsafe {
+			gl.bind_framebuffer(glow::FRAMEBUFFER, previous_framebuffer);
+			gl.viewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]);
+		}
+	}
+
+	//==============================================================================
+	/// 물체를 문서의 차례대로 담아 그리기. (그림자, 반사 프로브, 장면, 후처리)
+	//==============================================================================
+	fn draw_records(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, output_framebuffer: Option<GlFramebuffer>, output_viewport: [i32; 4], is_overlay: bool) {
+		let environment_settings = self.read_section(SceneSection3D::Environment);
+		let background_color = read_vector(environment_settings, "backgroundColor").unwrap_or([0.0; 3]);
+		let background_alpha = read_number(environment_settings, "backgroundAlpha").unwrap_or(1.0);
+		let hair_shadow = read_hair_shadow(self.read_section(SceneSection3D::HairShadow));
+		let lit_area_settings = read_group(self.read_section(SceneSection3D::PostProcess), "litArea").clone();
+		let is_hdr = self.post_process.as_ref().is_some_and(PostProcessStack::get_use_float_color);
+		let camera = self.camera.borrow();
+		let mut queue = DrawQueue3D::new();
+		queue.set_hair_shadow(&hair_shadow);
+		for record in self.record_list.iter().filter(|record| record.is_shown) {
+			record.add_to_queue(&mut queue);
+		}
+		if let Some(shadow_map) = &self.shadow_map {
+			queue.draw_shadows(gl, renderer, shadow_map);
+		}
+		if let Some(shadow_atlas) = &self.shadow_atlas {
+			queue.draw_local_shadows(gl, renderer, shadow_atlas);
+		}
+		if let Some(reflection_probes) = &self.reflection_probes {
+			// 저절로 찍는 것은 씬을 고친 뒤 다시 찍는다. 클립이 움직인 것만으로는 다시 찍지 않는다.
+			if std::mem::take(&mut self.is_probe_dirty) {
+				for probe in reflection_probes.get_probes().iter().filter(|probe| probe.get_options().refresh != ReflectionProbeRefresh::Manual) {
+					probe.request_capture();
+				}
+			}
+			reflection_probes.update(gl, renderer, |renderer, view| queue.draw_probe_view(gl, renderer, view), usize::MAX);
+		}
+		renderer.set_hdr_output(is_hdr);
+		if let Some(screen_outline) = &mut self.screen_outline {
+			screen_outline.set_hdr_output(is_hdr);
+			queue.set_screen_outline(Some(screen_outline));
+		}
+		match &mut self.post_process {
+			Some(post_process) => {
+				post_process.set_alpha_output(background_alpha < 1.0, background_alpha);
+				if lit_area_settings.is_object() {
+					post_process.set_lit_area(read_vector(&lit_area_settings, "center").unwrap_or([0.0; 3]), read_number(&lit_area_settings, "innerRadius").unwrap_or(0.0), read_number(&lit_area_settings, "outerRadius").unwrap_or(1.0), &camera.get_inverse_view_projection_matrix());
+				}
+				post_process.begin(gl, if is_hdr { background_color } else { encode_display_color(background_color, self.color_space) });
+				queue.set_post_process(Some(post_process));
+				queue.draw(gl, renderer, &camera);
+				queue.end_post_process(gl, renderer, output_framebuffer, output_viewport);
+			}
+			None => {
+				SceneState::clear_output(gl, output_framebuffer, output_viewport, encode_display_color(background_color, self.color_space), background_alpha, is_overlay);
+				queue.draw(gl, renderer, &camera);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 화면에 바로 그릴 자리 비우기. (후처리를 적지 않은 씬)
+	//==============================================================================
+	fn clear_output(gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, output_viewport: [i32; 4], color: [f64; 3], background_alpha: f64, is_overlay: bool) {
+		unsafe {
+			gl.bind_framebuffer(glow::FRAMEBUFFER, output_framebuffer);
+			gl.viewport(output_viewport[0], output_viewport[1], output_viewport[2], output_viewport[3]);
+			let is_color_cleared = !is_overlay || background_alpha >= 1.0;
+			let clear_mask = (if is_color_cleared { glow::COLOR_BUFFER_BIT } else { 0 }) | (if is_overlay { 0 } else { glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT });
+			if clear_mask == 0 {
+				return;
+			}
+			let is_scissor_test_enabled = gl.is_enabled(glow::SCISSOR_TEST);
+			let mut scissor_box = [0i32; 4];
+			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::SCISSOR_BOX, &mut scissor_box);
+			// 바깥에서 건 가위(2D 자르기)가 있으면 겹친 자리만 비운다.
+			let (mut left, mut bottom, mut right, mut top) = (output_viewport[0], output_viewport[1], output_viewport[0] + output_viewport[2], output_viewport[1] + output_viewport[3]);
+			if is_scissor_test_enabled {
+				left = left.max(scissor_box[0]);
+				bottom = bottom.max(scissor_box[1]);
+				right = right.min(scissor_box[0] + scissor_box[2]);
+				top = top.min(scissor_box[1] + scissor_box[3]);
+			}
+			let clear_color = color.map(|value| (value * background_alpha) as f32);
+			gl.enable(glow::SCISSOR_TEST);
+			gl.scissor(left, bottom, (right - left).max(0), (top - bottom).max(0));
+			gl.color_mask(true, true, true, true);
+			gl.depth_mask(true);
+			gl.clear_color(clear_color[0], clear_color[1], clear_color[2], background_alpha as f32);
+			gl.clear(clear_mask);
+			gl.scissor(scissor_box[0], scissor_box[1], scissor_box[2], scissor_box[3]);
+			if !is_scissor_test_enabled {
+				gl.disable(glow::SCISSOR_TEST);
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 고침 하나의 손잡이. (원본이 돌려주는 프로미스, 파일을 다 읽어 걸리면 끝난다)
+/// - 그 자리에서 읽는 씬(create_from_files 의 읽는 함수, 데스크탑의 load_from_url)이면 받은 때 이미 끝나 있다. 웹처럼 받는 동안이면 draw 나 이 손잡이의 await 가 이어 간다.
+/// - 받아 보니 읽지 못하는 파일이면 결과가 Err 이고, 문서와 화면은 앞의 값으로 돌아간다. 읽는 사이 씬을 지웠거나 컨텍스트를 잃었으면 조용히 Ok 로 끝난다.
+///
+/// # 예제
+/// 받는 동안 앞의 모습으로 그리다가 결과를 보기
+/// ```rust,no_run
+/// use serde_json::json;
+/// use vanilla::{GlContext, Scene3D, SceneTask3D};
+///
+/// fn wear_metal(gl: &GlContext, scene: &Scene3D) -> Result<SceneTask3D, String> {
+/// 	scene.set_material_settings(gl, "armor", json!({ "metallicRoughnessTexture": "textures/armor.png", "metallicFactor": 1 }))
+/// }
+///
+/// fn check(task: &SceneTask3D) {
+/// 	match task.get_result() {
+/// 		None => println!("loading"),
+/// 		Some(Ok(())) => println!("applied"),
+/// 		Some(Err(error_message)) => println!("{}", error_message),
+/// 	}
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone)]
+pub struct SceneTask3D {
+	state: Weak<RefCell<SceneState>>,
+	result: SceneTaskResult,
+}
+
+impl SceneTask3D {
+	//==============================================================================
+	/// 끝났는지. (걸렸거나 실패했거나)
+	///
+	/// # 돌려줌
+	/// 끝났으면 true.
+	//==============================================================================
+	pub fn is_finished(&self) -> bool {
+		self.result.borrow().is_some()
+	}
+
+	//==============================================================================
+	/// 결과 반환.
+	///
+	/// # 돌려줌
+	/// 걸렸으면 Ok, 읽지 못했으면 까닭을 담은 Err. (아직이면 None)
+	//==============================================================================
+	pub fn get_result(&self) -> Option<Result<(), String>> {
+		self.result.borrow().clone()
+	}
+}
+
+impl std::fmt::Debug for SceneTask3D {
+	//==============================================================================
+	/// 디버그 출력. (결과만)
+	//==============================================================================
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.debug_struct("SceneTask3D").field("result", &self.result.borrow()).finish()
+	}
+}
+
+impl Future for SceneTask3D {
+	type Output = Result<(), String>;
+
+	//==============================================================================
+	/// 폴링. (엔진 작업 안에서 await 하면 그 엔진의 GL 로 일을 이어 간다)
+	//==============================================================================
+	fn poll(self: Pin<&mut SceneTask3D>, context: &mut Context<'_>) -> Poll<Result<(), String>> {
+		if !self.is_finished() {
+			continue_tasks(&self.state);
+		}
+		match self.get_result() {
+			Some(result) => {
+				Poll::Ready(result)
+			}
+			None if self.state.strong_count() == 0 => {
+				Poll::Ready(Ok(()))
+			}
+			None => {
+				context.waker().wake_by_ref();
+				Poll::Pending
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 폴링하는 엔진의 GL 로 씬의 일 이어 하기.
+//==============================================================================
+fn continue_tasks(state: &Weak<RefCell<SceneState>>) {
+	let Some(state) = state.upgrade() else {
+		return;
+	};
+	task::with_polling_graphic(|graphic| {
+		let gl = graphic.get_tracked_gl();
+		let renderer = state.borrow().renderer.clone();
+		let mut state = state.borrow_mut();
+		if !state.is_destroyed && !gl.is_context_lost() {
+			let renderer = &mut *renderer.borrow_mut();
+			state.refresh_context(gl, renderer);
+			state.process_tasks(gl, renderer);
+		}
+	});
+}
+
+//==============================================================================
+/// 씬 파일 받기의 손잡이. (Scene3D::load_from_url 이 준다, 씬 파일과 딸린 파일을 다 받으면 create_scene 으로 짓는다)
+///
+/// # 예제
+/// 다 받으면 한 번 짓기
+/// ```rust,no_run
+/// use vanilla::{GlContext, Scene3D, Scene3DLoadHandle};
+///
+/// fn build_when_loaded(gl: &GlContext, load_handle: &Scene3DLoadHandle, scene: &mut Option<Scene3D>) -> Result<(), String> {
+/// 	if scene.is_none() {
+/// 		*scene = load_handle.create_scene(gl).transpose()?;
+/// 	}
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone)]
+pub struct Scene3DLoadHandle {
+	load: Rc<RefCell<SceneLoad>>,
+}
+
+//==============================================================================
+/// 받기의 속.
+//==============================================================================
+struct SceneLoad {
+	text_handle: AssetLoadHandle,
+	/// 받은 씬 글을 읽은 것. (아직이면 None)
+	document: Option<Result<Map<String, Value>, String>>,
+	request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
+	table: HashMap<String, AssetLoadHandle>,
+}
+
+impl SceneLoad {
+	//==============================================================================
+	/// 받기 이어 가기. (씬 글 → 딸린 파일 → 라이트맵 자료의 파일, 다 끝났으면 true)
+	//==============================================================================
+	fn advance(&mut self) -> bool {
+		if !self.text_handle.is_finished() {
+			return false;
+		}
+		let document = self.document.get_or_insert_with(|| match self.text_handle.get_bytes() {
+			Some(bytes) => parse_scene_text(&String::from_utf8_lossy(&bytes)),
+			None => Err(format!("Scene3D: 파일을 받지 못했다. ({})", self.text_handle.get_error_message().unwrap_or_default())),
+		});
+		let Ok(data) = document else {
+			return true;
+		};
+		let object_list: Vec<&Value> = read_scene_list(data, "objects").iter().collect();
+		let mut fetcher = SceneFileFetcher { request: self.request.clone(), table: std::mem::take(&mut self.table) };
+		let is_finished = loop {
+			let bake_data = data.get("lightmap").and_then(Value::as_str).and_then(|file| fetcher.table.get(&join_scene_path("", file))).and_then(AssetLoadHandle::get_bytes).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+			let previous_count = fetcher.table.len();
+			let is_finished = fetcher.request_files(&list_document_files(data, &object_list, bake_data.as_ref()));
+			if !is_finished || fetcher.table.len() == previous_count {
+				break is_finished;
+			}
+		};
+		self.table = fetcher.table;
+		is_finished
+	}
+}
+
+impl Scene3DLoadHandle {
+	//==============================================================================
+	/// 씬 파일 받기의 손잡이 반환. (딸린 파일은 들지 않는다)
+	///
+	/// # 돌려줌
+	/// 씬 글의 바이트 읽기 손잡이.
+	//==============================================================================
+	pub fn get_load_handle(&self) -> AssetLoadHandle {
+		self.load.borrow().text_handle.clone()
+	}
+
+	//==============================================================================
+	/// 끝났는지. (씬 파일과 딸린 모형, 텍스처, 구운 것까지 받았거나 실패했거나, 부를 때마다 받을 것을 이어 부탁한다)
+	///
+	/// # 돌려줌
+	/// 받기가 끝났으면 true.
+	//==============================================================================
+	pub fn is_finished(&self) -> bool {
+		self.load.borrow_mut().advance()
+	}
+
+	//==============================================================================
+	/// 받은 파일로 씬 짓기. (다시 부르면 씬이 하나 더 생긴다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지을 GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 받는 중이면 None. 끝났으면 지은 씬, 받지 못했거나 꼴이 틀렸거나 짓지 못하면 까닭을 담은 Err.
+	//==============================================================================
+	pub fn create_scene(&self, gl: &GlContext) -> Option<Result<Scene3D, String>> {
+		if !self.is_finished() {
+			return None;
+		}
+		let load = self.load.borrow();
+		match load.document.clone()? {
+			Ok(data) => {
+				Some(Scene3D::create_from_document(gl, data, SceneFileSource::Fetch(SceneFileFetcher { request: load.request.clone(), table: load.table.clone() })))
+			}
+			Err(error_message) => {
+				Some(Err(error_message))
+			}
+		}
+	}
+}
+
+impl std::fmt::Debug for Scene3DLoadHandle {
+	//==============================================================================
+	/// 디버그 출력. (씬 파일의 손잡이와 받는 파일 수)
+	//==============================================================================
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let load = self.load.borrow();
+		formatter.debug_struct("Scene3DLoadHandle").field("text_handle", &load.text_handle).field("file_count", &load.table.len()).finish()
+	}
+}
+
+//==============================================================================
+/// 3D 씬의 물체 하나의 손잡이. (모형이나 기본 도형 하나와 그 자리, 재질, 애니메이션, 유니티의 GameObject 하나와 그 Renderer 자리)
+/// - Scene3D 의 find_object, find_slot, add_object 로 받는다. 값은 모두 씬의 문서에 있고 이것은 그 물체를 가리키는 손잡이라, 고친 값은 to_json_text 에 그대로 담긴다. (clone 은 같은 물체를 가리킨다)
+/// - 파일을 읽는 고침(모형, 재질)은 다 읽은 뒤에 걸린다. 읽는 동안에는 앞의 모습으로 그린다. 읽지 못하면 문서도 앞의 값으로 돌아가고 Err 다.
+/// - 씬에서 뺀 물체의 손잡이는 이름만 남고 값은 빈 것이다.
+///
+/// # 예제
+/// 빈 자리에 여우를 넣고 걷게 하기
+/// ```rust,no_run
+/// use serde_json::json;
+/// use vanilla::{GlContext, Scene3D};
+///
+/// fn walk_fox(gl: &GlContext, scene: &Scene3D, fox_bytes: &[u8]) -> Result<(), String> {
+/// 	let object = scene.find_slot().ok_or("no slot")?;
+/// 	object.set_model(gl, Some("fox.glb"), Some(fox_bytes))?;
+/// 	object.set_settings(gl, json!({ "animation": { "clip": "Walk" } }))?;
+/// 	scene.update(0.5);
+/// 	assert_eq!(object.get_animation_time(), 0.5);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone)]
+pub struct SceneObject3D {
+	state: Rc<RefCell<SceneState>>,
+	record_id: u64,
+	name: String,
+}
+
+impl SceneObject3D {
+	//==============================================================================
+	/// 이름 반환.
+	///
+	/// # 돌려줌
+	/// 이름. (씬 안에서 하나뿐이다)
+	//==============================================================================
+	pub fn get_name(&self) -> &str {
+		&self.name
+	}
+
+	//==============================================================================
+	/// 모형을 끼우는 빈 자리인지 반환. (씬 파일의 isSlot)
+	///
+	/// # 돌려줌
+	/// 빈 자리로 적었으면 true. (모형을 끼운 뒤에도 true)
+	//==============================================================================
+	pub fn is_slot(&self) -> bool {
+		self.read_record(|record| read_boolean(&record.data, "isSlot") == Some(true)).unwrap_or(false)
+	}
+
+	//==============================================================================
+	/// 물체의 상태에서 값 읽기. (뺀 물체면 None)
+	//==============================================================================
+	fn read_record<R>(&self, read: impl FnOnce(&SceneRecord) -> R) -> Option<R> {
+		self.state.borrow().find_record(self.record_id).map(read)
+	}
+
+	//==============================================================================
+	/// 값 반환. (씬 파일의 칸 이름 그대로, 사본)
+	///
+	/// # 돌려줌
+	/// 적은 칸의 객체. (적지 않은 칸은 없다, 돌아가는 클립의 시각은 지금 값, 뺀 물체면 빈 객체)
+	//==============================================================================
+	pub fn get_settings(&self) -> Value {
+		let mut state = self.state.borrow_mut();
+		match state.record_list.iter_mut().find(|record| record.id == self.record_id) {
+			Some(record) => {
+				record.write_animation_time();
+				record.data.clone()
+			}
+			None => {
+				Value::Object(Map::new())
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 값 고치기. (씬 파일의 칸 이름으로 준 칸만 고친다, null 은 그 칸을 지워 처음 값으로)
+	/// - 자리와 보임, 애니메이션은 다음 그리기에 바로 걸린다. 모형, 도형, 재질은 읽은 뒤에 걸린다.
+	/// - 이름은 바꾸지 못한다. (부모와 카메라가 이름으로 가리킨다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
+	///
+	/// # 예제
+	/// 상자를 돌려 놓고 그림자를 끄기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Quaternion, Scene3D, Scene3DOptions};
+	///
+	/// fn turn_box(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	let box_object = scene.add_object(gl, json!({ "name": "box", "mesh": { "type": "box" } }))?;
+	/// 	let rotation = Quaternion::create_from_euler(0.0, std::f64::consts::FRAC_PI_4, 0.0);
+	/// 	box_object.set_settings(gl, json!({ "position": [0, 0.5, 0], "rotation": [rotation.x, rotation.y, rotation.z, rotation.w], "drawOptions": { "castsShadow": false } }))?;
+	/// 	assert_eq!(box_object.get_world_matrix().get_elements()[13], 0.5);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_settings(&self, gl: &GlContext, values: Value) -> Result<SceneTask3D, String> {
+		self.change(gl, &values, None)
+	}
+
+	//==============================================================================
+	/// 값 고치기의 몸통.
+	///
+	/// # 인자
+	/// - `values`: 고칠 칸.
+	/// - `file`: 받은 파일. (경로, 바이트, 경로는 같아도 파일이 바뀐 것으로 본다)
+	//==============================================================================
+	fn change(&self, gl: &GlContext, values: &Value, file: Option<(&str, &[u8])>) -> Result<SceneTask3D, String> {
+		let Some(changes) = values.as_object() else {
+			return Err(String::from("Scene3D: 물체의 값은 객체여야 한다."));
+		};
+		edit_scene(&self.state, gl, |state, renderer| {
+			let Some(record) = state.record_list.iter_mut().find(|record| record.id == self.record_id) else {
+				return Err(format!("Scene3D: 뺀 물체는 고치지 못한다. (\"{}\")", self.name));
+			};
+			if changes.get("name").is_some_and(|name| name.as_str() != Some(&self.name)) {
+				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다."));
+			}
+			record.write_animation_time();
+			let previous = (record.data.clone(), record.data_serial);
+			let next_data = merge_scene_record(Some(&previous.0), changes);
+			state.check_object(&next_data, Some(self.record_id))?;
+			let previous_file = file.map(|(path, bytes)| {
+				let previous_bytes = state.given_file_table.get(&join_scene_path("", path)).cloned();
+				state.write_given_file(path, Some(Rc::new(bytes.to_vec())));
+				(String::from(path), previous_bytes)
+			});
+			let is_source_changed = previous_file.is_some() || ["model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"].into_iter().any(|name| !is_same_scene_value(previous.0.get(name), next_data.get(name)));
+			let serial = state.create_serial();
+			state.replace_object_data(self.record_id, next_data, serial);
+			if !is_source_changed {
+				return Ok(create_finished_result());
+			}
+			state.submit_task(gl, renderer, SceneTaskKind::Object { record_id: self.record_id, previous: Some(previous), serial, previous_file })
+		})
+	}
+
+	//==============================================================================
+	/// 모형 바꿔 끼우기. (뷰어의 빈 자리, 도형이 있던 물체면 도형 대신 모형이 된다)
+	/// - 앞 모형의 애니메이션과 모프 값은 지운다. (다른 모형의 이름이라 뜻이 없다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `file`: 모형 파일의 경로. (.glb, .vrm 같은 GLB, 씬 파일에서 본 자리, None 이면 비운다)
+	/// - `bytes`: 이미 받은 파일. (주면 그 경로를 읽지 않고 이것을 쓴다, 끌어다 놓은 파일, 같은 경로로 다시 주면 새 파일로 갈아 끼운다)
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
+	//==============================================================================
+	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
+		let values = serde_json::json!({ "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		self.change(gl, &values, file.zip(bytes))
+	}
+
+	//==============================================================================
+	/// 모형 반환.
+	///
+	/// # 돌려줌
+	/// 이 물체의 모형. (기본 도형이거나 비었거나 아직 읽는 중이면 None, 씬의 것이라 지우지 않는다, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_model(&self) -> Option<Ref<'_, SkinnedModel>> {
+		Ref::filter_map(self.state.borrow(), |state| state.find_record(self.record_id).and_then(|record| record.source.model.as_ref())).ok()
+	}
+
+	//==============================================================================
+	/// 클립 이름 목록 반환.
+	///
+	/// # 돌려줌
+	/// 모형 파일에 든 애니메이션 클립의 이름. (모형이 없으면 빈 목록)
+	//==============================================================================
+	pub fn get_animation_name_list(&self) -> Vec<String> {
+		self.get_model().map_or(Vec::new(), |model| model.get_animation_name_list())
+	}
+
+	//==============================================================================
+	/// 클립의 시각 반환.
+	///
+	/// # 돌려줌
+	/// 초. (클립을 고르지 않았으면 0)
+	//==============================================================================
+	pub fn get_animation_time(&self) -> f64 {
+		self.read_record(|record| record.time).unwrap_or(0.0)
+	}
+
+	//==============================================================================
+	/// 월드 행렬 반환. (부모까지 곱한 물체의 자리, 모형을 맞춘 fit 의 배율은 들지 않는다)
+	///
+	/// # 돌려줌
+	/// 월드 행렬. (사본)
+	//==============================================================================
+	pub fn get_world_matrix(&self) -> Matrix4 {
+		self.state.borrow_mut().refresh_layout();
+		self.read_record(|record| record.world_matrix).unwrap_or_else(Matrix4::create_identity)
+	}
+
+	//==============================================================================
+	/// 모형 좌표의 경계 상자 반환. (기본 자세, fit 과 물체의 배율을 걸기 전의 크기)
+	///
+	/// # 돌려줌
+	/// 상자. (비었거나 아직 읽는 중이면 None)
+	//==============================================================================
+	pub fn get_model_bounds(&self) -> Option<SceneBounds3D> {
+		self.read_record(|record| record.source.rest_bounds).flatten()
+	}
+
+	//==============================================================================
+	/// 월드의 경계 상자 반환. (기본 자세의 모형이나 도형, 클립으로 움직여도 그대로다)
+	///
+	/// # 돌려줌
+	/// 상자. (비었거나 아직 읽는 중이면 None)
+	//==============================================================================
+	pub fn get_bounds(&self) -> Option<SceneBounds3D> {
+		self.state.borrow_mut().refresh_layout();
+		self.read_record(|record| record.world_bounds).flatten()
+	}
+}
+
+impl std::fmt::Debug for SceneObject3D {
+	//==============================================================================
+	/// 디버그 출력. (이름)
+	//==============================================================================
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.debug_struct("SceneObject3D").field("name", &self.name).finish()
+	}
+}
+
+//==============================================================================
+/// 이미 끝난 고침의 결과. (파일을 읽지 않는 고침)
+//==============================================================================
+fn create_finished_result() -> SceneTaskResult {
+	Rc::new(RefCell::new(Some(Ok(()))))
+}
+
+//==============================================================================
+/// 씬 고치기. (속과 렌더러를 빌려 부르고, 결과를 손잡이로 감싼다)
+//==============================================================================
+fn edit_scene(state: &Rc<RefCell<SceneState>>, gl: &GlContext, edit: impl FnOnce(&mut SceneState, &mut ToonRenderer) -> Result<SceneTaskResult, String>) -> Result<SceneTask3D, String> {
+	let renderer = state.borrow().renderer.clone();
+	let mut renderer = renderer.borrow_mut();
+	let mut state_value = state.borrow_mut();
+	if state_value.is_destroyed {
+		return Err(String::from("Scene3D: 지운 씬은 고치지 못한다."));
+	}
+	state_value.refresh_context(gl, &mut renderer);
+	let result = edit(&mut state_value, &mut renderer)?;
+	Ok(SceneTask3D { state: Rc::downgrade(state), result })
+}
+
+//==============================================================================
+/// 3D 씬. (머리말 참고, clone 은 같은 씬을 가리킨다)
+///
+/// # 예제
+/// 코드로 씬을 지어 글로 저장하고 다시 읽기
+/// ```rust,no_run
+/// use serde_json::json;
+/// use vanilla::{GlContext, Scene3D, Scene3DOptions, SceneSection3D};
+///
+/// fn create_ball(gl: &GlContext) -> Result<(), String> {
+/// 	let scene = Scene3D::new(gl, Scene3DOptions { name: String::from("One Ball"), ..Scene3DOptions::default() })?;
+/// 	scene.set_camera_settings("main", json!({ "eyePosition": [0, 1.5, 4], "targetPosition": [0, 0.5, 0], "fieldOfView": 0.7 }))?;
+/// 	scene.set_settings(gl, SceneSection3D::Shadow, json!({ "resolution": 1024, "strength": 0.8 }))?;
+/// 	scene.set_material_settings(gl, "ball", json!({ "type": "toon", "tintColor": [0.95, 0.6, 0.4, 1] }))?;
+/// 	scene.add_object(gl, json!({ "name": "ground", "mesh": { "type": "plane", "width": 6, "depth": 6 }, "drawOptions": { "castsShadow": false } }))?;
+/// 	scene.add_object(gl, json!({ "name": "ball", "mesh": { "type": "sphere", "radius": 0.5 }, "position": [0, 0.5, 0], "material": "ball" }))?;
+/// 	scene.draw(gl, None, Some([0, 0, 640, 360]));
+/// 	let json_text = scene.to_json_text();
+/// 	let copy = Scene3D::create_from_files(gl, &json_text, |path| Err(format!("no file is needed: {}", path)))?;
+/// 	assert_eq!(copy.to_json_text(), json_text);
+/// 	copy.destroy(gl);
+/// 	scene.destroy(gl);
+/// 	Ok(())
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone)]
+pub struct Scene3D {
+	state: Rc<RefCell<SceneState>>,
+}
+
+impl Scene3D {
+	//==============================================================================
+	/// 생성. (빈 씬, 파일에서 읽으려면 load_from_url 이나 create_from_files)
+	///
+	/// # 인자
+	/// - `gl`: 그릴 GL 컨텍스트.
+	/// - `options`: 이름, 색 공간, 파일 읽는 함수.
+	///
+	/// # 돌려줌
+	/// 빈 씬. (렌더러를 짓지 못하면 Err)
+	//==============================================================================
+	pub fn new(gl: &GlContext, options: Scene3DOptions) -> Result<Scene3D, String> {
+		let color_space = options.color_space.unwrap_or_else(read_engine_color_space);
+		let mut data = Map::new();
+		data.insert(String::from("kind"), Value::from(SCENE3D_KIND));
+		data.insert(String::from("version"), Value::from(SCENE3D_VERSION));
+		data.insert(String::from("name"), Value::from(options.name));
+		data.insert(String::from("colorSpace"), Value::from(if color_space == ColorSpace::Linear { "linear" } else { "gamma" }));
+		let file_source = options.read_file.map_or(SceneFileSource::None, SceneFileSource::Read);
+		Ok(Scene3D { state: Rc::new(RefCell::new(SceneState::new(gl, color_space, data, file_source)?)) })
+	}
+
+	//==============================================================================
+	/// 애셋 경로나 주소에서 받기 부탁. (정적, 모형과 텍스처는 씬 파일의 자리에서 푼다, 다 받으면 손잡이의 create_scene 이 짓는다)
+	/// - 데스크탑은 애셋 폴더 후보에서 그 자리에서 읽고, 웹은 asset_base_url 에서 fetch 한다. 지은 뒤의 고침(set_model 에 경로만 준 것 같은)도 같은 길로 받는다.
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: .scene3d.json 의 애셋 경로나 주소.
+	///
+	/// # 돌려줌
+	/// 받기 손잡이.
+	//==============================================================================
+	pub fn load_from_url(engine: &Engine, url: &str) -> Scene3DLoadHandle {
+		let text_handle = engine.request_asset_bytes(url);
+		let scene_url = String::from(url);
+		let request = move |path: &str| {
+			let file_url = read_scene_file_url(&scene_url, path, cfg!(target_arch = "wasm32"));
+			match get_global_engine() {
+				Ok(engine) => {
+					engine.request_asset_bytes(&file_url)
+				}
+				Err(_) => {
+					let load_handle = AssetLoadHandle::create_pending(&file_url);
+					load_handle.finish(Err(format!("엔진이 없어 받지 못한다: {}", file_url)));
+					load_handle
+				}
+			}
+		};
+		Scene3DLoadHandle { load: Rc::new(RefCell::new(SceneLoad { text_handle, document: None, request: Rc::new(RefCell::new(request)), table: HashMap::new() })) }
+	}
+
+	//==============================================================================
+	/// 애셋 경로나 주소에서 읽기. (정적, 원본 await Scene3D.loadFromUrl(gl, url), 엔진 작업 안에서 await 한다)
+	/// - 다 받으면 작업을 폴링하는 엔진의 GL 로 짓는다.
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: .scene3d.json 의 애셋 경로나 주소.
+	///
+	/// # 돌려줌
+	/// 모형과 텍스처까지 다 읽은 씬으로 끝나는 퓨처. (받지 못하거나 꼴이 틀리면 Err)
+	///
+	/// # 예제
+	/// 엔진 작업에서 받아 나눠 든 자리에 넣기
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, Scene3D};
+	///
+	/// fn start_load(engine: &Engine, scene_slot: Rc<RefCell<Option<Scene3D>>>) {
+	/// 	let scene_future = Scene3D::load_from_url_async(engine, "scene3d/camp.scene3d.json");
+	/// 	engine.spawn_task(move |_engine_context| async move {
+	/// 		match scene_future.await {
+	/// 			Ok(scene) => {
+	/// 				*scene_slot.borrow_mut() = Some(scene);
+	/// 			}
+	/// 			Err(error_message) => {
+	/// 				eprintln!("{}", error_message);
+	/// 			}
+	/// 		}
+	/// 	});
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_url_async(engine: &Engine, url: &str) -> impl Future<Output = Result<Scene3D, String>> + 'static {
+		let load_handle = Scene3D::load_from_url(engine, url);
+		std::future::poll_fn(move |context| {
+			if load_handle.is_finished() {
+				match task::with_polling_graphic(|graphic| load_handle.create_scene(graphic.get_tracked_gl())) {
+					Some(Some(result)) => {
+						return Poll::Ready(result);
+					}
+					Some(None) => {}
+					None => {
+						return Poll::Ready(Err(String::from("Scene3D: 그래픽을 붙인 엔진의 작업 안에서만 씬을 지을 수 있습니다")));
+					}
+				}
+			}
+			context.waker().wake_by_ref();
+			Poll::Pending
+		})
+	}
+
+	//==============================================================================
+	/// 글과 파일 읽는 함수로 짓기. (정적, 묶음에 담은 파일이나 폴더의 파일)
+	///
+	/// # 인자
+	/// - `gl`: 그릴 GL 컨텍스트.
+	/// - `json_text`: .scene3d.json 의 글.
+	/// - `read_file`: 씬 파일의 폴더에서 본 경로 → 바이트. ("textures/skin.png" 처럼 "." 과 ".." 을 푼 경로, 지은 뒤의 고침도 이것으로 읽는다)
+	///
+	/// # 돌려줌
+	/// 모형과 텍스처까지 다 읽은 씬. (꼴이 틀리거나 파일을 읽지 못하면 Err)
+	///
+	/// # 예제
+	/// 폴더에서 읽기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Scene3D};
+	///
+	/// fn open_scene(gl: &GlContext, folder: &str) -> Result<Scene3D, String> {
+	/// 	let json_text = std::fs::read_to_string(format!("{}/room.scene3d.json", folder)).map_err(|error| error.to_string())?;
+	/// 	let folder = String::from(folder);
+	/// 	Scene3D::create_from_files(gl, &json_text, move |path| std::fs::read(format!("{}/{}", folder, path)).map_err(|error| format!("{} ({})", path, error)))
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_from_files(gl: &GlContext, json_text: &str, read_file: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static) -> Result<Scene3D, String> {
+		Scene3D::create_from_document(gl, parse_scene_text(json_text)?, SceneFileSource::Read(Box::new(read_file)))
+	}
+
+	//==============================================================================
+	/// 살핀 문서로 짓기.
+	//==============================================================================
+	pub(super) fn create_from_document(gl: &GlContext, data: Map<String, Value>, file_source: SceneFileSource) -> Result<Scene3D, String> {
+		let color_space = read_scene_color_space(data.get("colorSpace").and_then(Value::as_str));
+		if get_global_engine().is_ok() && read_engine_color_space() != color_space {
+			eprintln!("Scene3D: 씬 파일의 색 공간({:?})이 엔진의 색 공간({:?})과 다릅니다. 이 씬은 씬 파일의 색 공간으로 그립니다.", color_space, read_engine_color_space());
+		}
+		let mut state = SceneState::new(gl, color_space, data, file_source)?;
+		state.take_document_objects();
+		let scene = Scene3D { state: Rc::new(RefCell::new(state)) };
+		if let Err(error_message) = edit_scene(&scene.state, gl, |state, renderer| state.submit_task(gl, renderer, SceneTaskKind::Build)) {
+			scene.destroy(gl);
+			return Err(error_message);
+		}
+		Ok(scene)
+	}
+
+	//==============================================================================
+	/// 지우기. (렌더러와 모형과 텍스처까지 이 씬이 지은 GPU 자원을 모두 놓는다, 받던 파일은 버린다, clone 과 붙인 노드 뷰도 빈 것이 된다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	//==============================================================================
+	pub fn destroy(&self, gl: &GlContext) {
+		let renderer = self.state.borrow().renderer.clone();
+		let mut state = self.state.borrow_mut();
+		if state.is_destroyed {
+			return;
+		}
+		state.release_resources(gl, &mut renderer.borrow_mut());
+		state.is_destroyed = true;
+		state.record_list.clear();
+		state.given_file_table.clear();
+	}
+
+	//==============================================================================
+	/// 지금 상태를 글로 저장. (.scene3d.json, 돌아가는 클립은 지금 시각까지, 원본 toJsonText 와 바이트까지 같은 글)
+	/// - 읽은 파일의 칸 차례와 모르는 칸을 그대로 지켜, 고친 곳만 달라진다. 고친 것이 없으면 몇 번을 저장해도 바이트까지 같다.
+	///
+	/// # 돌려줌
+	/// 탭으로 들여쓴 JSON 글.
+	//==============================================================================
+	pub fn to_json_text(&self) -> String {
+		let mut state = self.state.borrow_mut();
+		for record in &mut state.record_list {
+			record.write_animation_time();
+		}
+		write_scene_text(&state.read_document())
+	}
+
+	//==============================================================================
+	/// 파일을 다 읽었는지. (받는 중이거나 컨텍스트를 잃은 동안이면 false)
+	///
+	/// # 돌려줌
+	/// 문서대로 다 지었으면 true.
+	//==============================================================================
+	pub fn is_ready(&self) -> bool {
+		let state = self.state.borrow();
+		!state.is_destroyed && state.is_context_alive() && state.task_list.is_empty()
+	}
+
+	//==============================================================================
+	/// 다 읽을 때까지 기다리기. (엔진 작업 안에서 await 한다, 읽지 못한 고침이 있어도 풀린다, 그 오류는 그 고침의 손잡이가 알린다)
+	///
+	/// # 돌려줌
+	/// 지금까지 맡긴 고침이 끝나면 풀리는 퓨처.
+	//==============================================================================
+	pub fn wait_until_ready(&self) -> impl Future<Output = ()> + 'static {
+		let state = Rc::downgrade(&self.state);
+		std::future::poll_fn(move |context| {
+			continue_tasks(&state);
+			let is_finished = state.upgrade().is_none_or(|state| {
+				let state = state.borrow();
+				state.is_destroyed || (state.is_context_alive() && state.task_list.is_empty())
+			});
+			if is_finished {
+				return Poll::Ready(());
+			}
+			context.waker().wake_by_ref();
+			Poll::Pending
+		})
+	}
+
+	//==============================================================================
+	/// 이름 반환.
+	///
+	/// # 돌려줌
+	/// 씬의 이름. (적지 않았으면 빈 글)
+	//==============================================================================
+	pub fn get_name(&self) -> String {
+		String::from(self.state.borrow().data.get("name").and_then(Value::as_str).unwrap_or(""))
+	}
+
+	//==============================================================================
+	/// 이름 설정.
+	///
+	/// # 인자
+	/// - `name`: 씬의 이름.
+	//==============================================================================
+	pub fn set_name(&self, name: &str) {
+		self.state.borrow_mut().data.insert(String::from("name"), Value::from(name));
+	}
+
+	//==============================================================================
+	/// 색 공간 반환. (읽거나 지을 때 정하고 바뀌지 않는다)
+	///
+	/// # 돌려줌
+	/// 색 공간.
+	//==============================================================================
+	pub fn get_color_space(&self) -> ColorSpace {
+		self.state.borrow().color_space
+	}
+
+	//==============================================================================
+	/// 이미 받은 파일 넣기. (그 경로를 읽을 때 읽는 함수 대신 이것을 쓴다, 끌어다 놓은 모형과 텍스처)
+	/// - 이미 걸린 모형과 텍스처는 그대로 두고, 다음에 그 경로를 걸 때(SceneObject3D::set_model, set_material_settings, set_settings)부터 새 파일을 쓴다.
+	///
+	/// # 인자
+	/// - `path`: 씬 파일의 폴더에서 본 경로.
+	/// - `bytes`: 파일의 바이트. (None 이면 뺀다)
+	//==============================================================================
+	pub fn set_file_bytes(&self, path: &str, bytes: Option<Vec<u8>>) {
+		self.state.borrow_mut().write_given_file(path, bytes.map(Rc::new));
+	}
+
+	//==============================================================================
+	/// 구역의 값 반환. (씬 파일의 칸 이름 그대로, 사본)
+	///
+	/// # 인자
+	/// - `section`: 구역.
+	///
+	/// # 돌려줌
+	/// 적은 칸. (구역을 적지 않았으면 None, Lightmap 과 LightProbes 는 경로 글, ReflectionProbes 는 목록)
+	//==============================================================================
+	pub fn get_settings(&self, section: SceneSection3D) -> Option<Value> {
+		Some(self.state.borrow().read_section(section).clone()).filter(|value| !value.is_null())
+	}
+
+	//==============================================================================
+	/// 구역의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 값 자체가 null 이면 구역을 지운다)
+	/// - 파일을 읽지 않는 값은 다음 그리기에 바로 걸린다. 환경 그림, 램프 텍스처, 색 표, 구운 것은 읽은 뒤에 걸린다.
+	/// - 후처리, 바깥선, 그림자는 isEnabled 로 값을 둔 채 끈다. 안쪽 객체(bloom 같은 것)도 준 칸만 고친다. 목록(pointLights 같은 것)은 통째로 바꾼다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `section`: 구역.
+	/// - `values`: 고칠 칸. (씬 파일의 칸 이름)
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (꼴이 틀리거나 그 자리에서 읽지 못하면 앞의 값으로 두고 Err)
+	///
+	/// # 예제
+	/// 노을로 바꾸고 블룸만 세게
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, SceneSection3D};
+	///
+	/// fn set_evening(gl: &GlContext, scene: &Scene3D) -> Result<(), String> {
+	/// 	scene.set_settings(gl, SceneSection3D::Light, json!({ "sunDirection": [-0.9, -0.12, -0.3], "sunColor": [1.2, 0.7, 0.4] }))?;
+	/// 	scene.set_settings(gl, SceneSection3D::Environment, json!({ "sky": {}, "isSkyVisible": true }))?;
+	/// 	scene.set_settings(gl, SceneSection3D::PostProcess, json!({ "sampleCount": 4, "bloom": { "strength": 0.9 } }))?;
+	/// 	scene.set_settings(gl, SceneSection3D::PostProcess, json!({ "bloom": { "thresholdStart": 1.2 } }))?;
+	/// 	assert_eq!(scene.get_settings(SceneSection3D::PostProcess).ok_or("no section")?["bloom"]["strength"], 0.9);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_settings(&self, gl: &GlContext, section: SceneSection3D, values: Value) -> Result<SceneTask3D, String> {
+		edit_scene(&self.state, gl, |state, renderer| {
+			let previous = state.data.get(section.get_name()).cloned();
+			let next = match &values {
+				Value::Null => None,
+				Value::Object(changes) => Some(merge_scene_record(previous.as_ref(), changes)),
+				_ => Some(values.clone()),
+			};
+			check_scene_section(section, next.as_ref().unwrap_or(&EMPTY_VALUE))?;
+			state.write_section(section, next.clone());
+			if let Err(error_message) = state.apply_section(gl, renderer, section) {
+				state.write_section(section, previous);
+				return Err(error_message);
+			}
+			if !state.is_section_load_needed(section) {
+				return Ok(create_finished_result());
+			}
+			state.submit_task(gl, renderer, SceneTaskKind::Section { section, previous, next })
+		})
+	}
+
+	//==============================================================================
+	/// 카메라 이름 목록 반환.
+	///
+	/// # 돌려줌
+	/// 이름. (문서의 차례)
+	//==============================================================================
+	pub fn get_camera_name_list(&self) -> Vec<String> {
+		read_scene_list(&self.state.borrow().data, "cameras").iter().map(|camera| String::from(read_scene_name(camera))).collect()
+	}
+
+	//==============================================================================
+	/// 지금 카메라의 이름 반환.
+	///
+	/// # 돌려줌
+	/// 이름. (고르지 않았으면 첫 카메라, 카메라가 없으면 None)
+	//==============================================================================
+	pub fn get_active_camera_name(&self) -> Option<String> {
+		self.state.borrow().read_active_camera().map(|camera| String::from(read_scene_name(camera)))
+	}
+
+	//==============================================================================
+	/// 지금 카메라 고르기.
+	///
+	/// # 인자
+	/// - `name`: 카메라의 이름.
+	///
+	/// # 돌려줌
+	/// 없는 이름이면 Err.
+	//==============================================================================
+	pub fn set_active_camera(&self, name: &str) -> Result<(), String> {
+		if !self.get_camera_name_list().iter().any(|camera_name| camera_name == name) {
+			return Err(format!("Scene3D: 카메라 \"{}\" 이(가) 없다.", name));
+		}
+		self.state.borrow_mut().data.insert(String::from("activeCamera"), Value::from(name));
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 카메라의 값 반환. (씬 파일의 칸 이름 그대로, 사본)
+	///
+	/// # 인자
+	/// - `name`: 카메라의 이름.
+	///
+	/// # 돌려줌
+	/// 적은 칸. (없는 이름이면 None)
+	//==============================================================================
+	pub fn get_camera_settings(&self, name: &str) -> Option<Value> {
+		read_scene_list(&self.state.borrow().data, "cameras").iter().find(|camera| read_scene_name(camera) == name).cloned()
+	}
+
+	//==============================================================================
+	/// 카메라의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 없는 이름이면 새로 짓는다)
+	/// - 값은 월드의 자리다. fit 을 적은 카메라는 보는 쪽(eyePosition 에서 targetPosition)만 쓰고 거리와 보는 곳은 물체에 맞춘다.
+	///
+	/// # 인자
+	/// - `name`: 카메라의 이름.
+	/// - `values`: 고칠 칸의 객체. (isOrthographic, fieldOfView 세로 시야각 라디안, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, fit)
+	///
+	/// # 돌려줌
+	/// 꼴이 틀리면 앞의 값으로 두고 Err.
+	///
+	/// # 예제
+	/// 직교 카메라를 더해 고르기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::Scene3D;
+	///
+	/// fn look_from_top(scene: &Scene3D) -> Result<(), String> {
+	/// 	scene.set_camera_settings("top", json!({ "isOrthographic": true, "orthographicHeight": 6, "eyePosition": [0, 10, 0], "targetPosition": [0, 0, 0], "upDirection": [0, 0, -1] }))?;
+	/// 	scene.set_active_camera("top")
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_camera_settings(&self, name: &str, values: Value) -> Result<(), String> {
+		let changes = values.as_object().ok_or("Scene3D: 카메라의 값은 객체여야 한다.")?;
+		self.state.borrow_mut().change_camera(name, changes)
+	}
+
+	//==============================================================================
+	/// 카메라 빼기. (지금 카메라면 첫 카메라가 지금 카메라가 된다)
+	///
+	/// # 인자
+	/// - `name`: 카메라의 이름. (없으면 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn remove_camera(&self, name: &str) {
+		let mut state = self.state.borrow_mut();
+		let camera_list: Vec<Value> = read_scene_list(&state.data, "cameras").iter().filter(|camera| read_scene_name(camera) != name).cloned().collect();
+		state.write_list("cameras", camera_list);
+		if state.data.get("activeCamera").and_then(Value::as_str) == Some(name) {
+			state.data.shift_remove("activeCamera");
+		}
+	}
+
+	//==============================================================================
+	/// 마지막 그리기의 카메라 반환. (3D 점 위에 2D 를 얹을 때, fit 까지 셈한 것)
+	///
+	/// # 돌려줌
+	/// 카메라의 사본. (그릴 때마다 문서의 값으로 다시 맞춘다, 고치려면 set_camera_settings)
+	//==============================================================================
+	pub fn get_camera(&self) -> Camera3D {
+		self.state.borrow().camera.borrow().clone()
+	}
+
+	//==============================================================================
+	/// 지금 카메라를 물체에 한 번 맞추기. (보는 쪽은 그대로, 셈한 자리를 문서에 적는다)
+	///
+	/// # 인자
+	/// - `object_name`: 물체의 이름. (None 이면 보이는 물체 모두)
+	/// - `margin`: 둘레에 둘 여유의 배. (원본 기본값 인자는 1.1)
+	///
+	/// # 돌려줌
+	/// 셈한 값을 적지 못하면 Err.
+	//==============================================================================
+	pub fn fit_camera(&self, object_name: Option<&str>, margin: f64) -> Result<(), String> {
+		let mut state = self.state.borrow_mut();
+		let mut settings = state.read_active_camera().and_then(Value::as_object).cloned().unwrap_or_default();
+		let name = settings.get("name").and_then(Value::as_str).map_or(String::from("main"), String::from);
+		settings.shift_remove("nearDistance");
+		settings.shift_remove("farDistance");
+		settings.insert(String::from("fit"), serde_json::json!({ "object": object_name, "margin": margin }));
+		let aspect_ratio = state.camera.borrow().get_aspect_ratio();
+		state.apply_camera(&Value::Object(settings), aspect_ratio);
+		let camera = state.camera.borrow().clone();
+		let read_position = |position: Vector3| [position.x, position.y, position.z];
+		let mut values = serde_json::json!({ "eyePosition": read_position(camera.get_eye_position()), "targetPosition": read_position(camera.get_target_position()), "nearDistance": camera.get_near_distance(), "farDistance": camera.get_far_distance(), "fit": null });
+		if camera.is_orthographic() {
+			values["orthographicHeight"] = Value::from(camera.get_orthographic_height());
+		}
+		state.change_camera(&name, values.as_object().unwrap_or(&Map::new()))
+	}
+
+	//==============================================================================
+	/// 재질 이름 목록 반환.
+	///
+	/// # 돌려줌
+	/// 이름. (문서의 차례)
+	//==============================================================================
+	pub fn get_material_name_list(&self) -> Vec<String> {
+		read_scene_list(&self.state.borrow().data, "materials").iter().map(|material| String::from(read_scene_name(material))).collect()
+	}
+
+	//==============================================================================
+	/// 재질의 값 반환. (씬 파일의 칸 이름 그대로, 사본)
+	///
+	/// # 인자
+	/// - `name`: 재질의 이름.
+	///
+	/// # 돌려줌
+	/// 적은 칸. (없는 이름이면 None)
+	//==============================================================================
+	pub fn get_material_settings(&self, name: &str) -> Option<Value> {
+		read_scene_list(&self.state.borrow().data, "materials").iter().find(|material| read_scene_name(material) == name).cloned()
+	}
+
+	//==============================================================================
+	/// 재질의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 없는 이름이면 새로 짓는다, 그 재질을 쓰는 물체가 모두 바뀐다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `name`: 재질의 이름.
+	/// - `values`: 고칠 칸의 객체. (type 은 "lit", "toon", "unlit", "skin", 나머지는 그 재질의 세터와 그리기 꼴의 이름, 텍스처는 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy })
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (꼴이 틀리거나 그 자리에서 텍스처를 읽지 못하면 앞의 값으로 두고 Err)
+	//==============================================================================
+	pub fn set_material_settings(&self, gl: &GlContext, name: &str, values: Value) -> Result<SceneTask3D, String> {
+		let mut changes = values.as_object().cloned().ok_or("Scene3D: 재질의 값은 객체여야 한다.")?;
+		changes.insert(String::from("name"), Value::from(name));
+		edit_scene(&self.state, gl, |state, renderer| {
+			let previous = read_scene_list(&state.data, "materials").iter().find(|material| read_scene_name(material) == name).cloned().map(|material| (material, state.material_serial_table.get(name).copied().unwrap_or(0)));
+			let named_record = serde_json::json!({ "name": name });
+			let next_material = merge_scene_record(Some(previous.as_ref().map_or(&named_record, |(material, _)| material)), &changes);
+			check_scene_material(&next_material, &format!("materials \"{}\"", name))?;
+			let serial = state.create_serial();
+			state.replace_material_data(name, Some((next_material, serial)));
+			state.submit_task(gl, renderer, SceneTaskKind::Material { name: String::from(name), previous, serial })
+		})
+	}
+
+	//==============================================================================
+	/// 재질 빼기.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `name`: 재질의 이름. (없으면 아무것도 하지 않는다)
+	///
+	/// # 돌려줌
+	/// 쓰는 물체가 있으면 Err.
+	//==============================================================================
+	pub fn remove_material(&self, gl: &GlContext, name: &str) -> Result<(), String> {
+		edit_scene(&self.state, gl, |state, renderer| {
+			if let Some(user) = state.record_list.iter().find(|record| read_object_material_names(&record.data).contains(&name)) {
+				return Err(format!("Scene3D: 물체 \"{}\" 이(가) 재질 \"{}\" 을(를) 쓴다.", user.get_name(), name));
+			}
+			state.replace_material_data(name, None);
+			state.delete_material_entry(gl, renderer, name);
+			Ok(create_finished_result())
+		}).map(|_| ())
+	}
+
+	//==============================================================================
+	/// 물체 이름 목록 반환.
+	///
+	/// # 돌려줌
+	/// 이름. (그리는 차례)
+	//==============================================================================
+	pub fn get_object_name_list(&self) -> Vec<String> {
+		self.state.borrow().record_list.iter().map(|record| String::from(record.get_name())).collect()
+	}
+
+	//==============================================================================
+	/// 조건에 맞는 첫 물체의 손잡이.
+	//==============================================================================
+	fn find_record_object(&self, is_target: impl Fn(&SceneRecord) -> bool) -> Option<SceneObject3D> {
+		self.state.borrow().record_list.iter().find(|record| is_target(record)).map(|record| SceneObject3D { state: self.state.clone(), record_id: record.id, name: String::from(record.get_name()) })
+	}
+
+	//==============================================================================
+	/// 이름으로 물체 찾기.
+	///
+	/// # 인자
+	/// - `name`: 물체의 이름.
+	///
+	/// # 돌려줌
+	/// 물체. (없으면 None)
+	//==============================================================================
+	pub fn find_object(&self, name: &str) -> Option<SceneObject3D> {
+		self.find_record_object(|record| record.get_name() == name)
+	}
+
+	//==============================================================================
+	/// 모형을 끼우는 첫 빈 자리 반환.
+	///
+	/// # 돌려줌
+	/// isSlot 을 켠 첫 물체. (없으면 None)
+	//==============================================================================
+	pub fn find_slot(&self) -> Option<SceneObject3D> {
+		self.find_record_object(|record| read_boolean(&record.data, "isSlot") == Some(true))
+	}
+
+	//==============================================================================
+	/// 물체 더하기.
+	/// - 웹처럼 파일을 받는 동안이면 손잡이를 먼저 주고, 다 받으면 걸린다. (wait_until_ready 나 SceneObject3D::get_model 로 안다) 받지 못하면 알리고 씬에서 뺀다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `settings`: 물체의 값의 객체. (씬 파일의 칸 이름, name 은 꼭 준다)
+	///
+	/// # 돌려줌
+	/// 더한 물체. (이름이 겹치거나 꼴이 틀리거나 그 자리에서 파일을 읽지 못하면 빼고 Err)
+	//==============================================================================
+	pub fn add_object(&self, gl: &GlContext, settings: Value) -> Result<SceneObject3D, String> {
+		let data = merge_scene_record(None, settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?);
+		let name = String::from(read_scene_name(&data));
+		if name.is_empty() {
+			return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
+		}
+		edit_scene(&self.state, gl, |state, renderer| {
+			if state.find_record_index(&name).is_some() {
+				return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", name));
+			}
+			state.check_object(&data, None)?;
+			if !state.data.get("objects").is_some_and(Value::is_array) {
+				state.write_list("objects", Vec::new());
+			}
+			let serial = state.create_serial();
+			state.record_list.push(SceneRecord::new(serial, data, serial));
+			state.is_layout_dirty = true;
+			state.submit_task(gl, renderer, SceneTaskKind::Object { record_id: serial, previous: None, serial, previous_file: None })
+		})?;
+		self.find_object(&name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 을(를) 더하지 못했다.", name))
+	}
+
+	//==============================================================================
+	/// 물체 빼기. (딸린 물체도 같이 뺀다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `name`: 물체의 이름. (없으면 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn remove_object(&self, gl: &GlContext, name: &str) {
+		let renderer = self.state.borrow().renderer.clone();
+		self.state.borrow_mut().delete_object(gl, &renderer.borrow(), name);
+	}
+
+	//==============================================================================
+	/// 장면의 경계 상자 반환. (보이는 물체 모두, 기본 자세와 건 클립이 도는 동안 뻗는 자리까지)
+	///
+	/// # 돌려줌
+	/// 월드의 상자. (보이는 것이 없으면 None)
+	//==============================================================================
+	pub fn get_bounds(&self) -> Option<SceneBounds3D> {
+		let mut state = self.state.borrow_mut();
+		state.refresh_layout();
+		state.scene_bounds
+	}
+
+	//==============================================================================
+	/// 렌더러 반환. (고친 값은 문서에 담기지 않는다, 컨텍스트를 되살리면 같은 자리에 새 렌더러가 든다)
+	///
+	/// # 돌려줌
+	/// 렌더러. (지웠으면 None, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_renderer(&self) -> Option<Rc<RefCell<ToonRenderer>>> {
+		let state = self.state.borrow();
+		(!state.is_destroyed).then(|| state.renderer.clone())
+	}
+
+	//==============================================================================
+	/// 후처리 반환. (처음 그릴 때 짓는다)
+	///
+	/// # 돌려줌
+	/// 후처리. (쓰지 않거나 아직 그리지 않았으면 None, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_post_process(&self) -> Option<Ref<'_, PostProcessStack>> {
+		Ref::filter_map(self.state.borrow(), |state| state.post_process.as_ref()).ok()
+	}
+
+	//==============================================================================
+	/// 후처리 반환. (변경용, 고친 값은 문서에 담기지 않는다)
+	///
+	/// # 돌려줌
+	/// 후처리. (쓰지 않거나 아직 그리지 않았으면 None)
+	//==============================================================================
+	pub fn get_post_process_mut(&self) -> Option<RefMut<'_, PostProcessStack>> {
+		RefMut::filter_map(self.state.borrow_mut(), |state| state.post_process.as_mut()).ok()
+	}
+
+	//==============================================================================
+	/// 해 그림자 판 반환. (처음 그릴 때 짓는다)
+	///
+	/// # 돌려줌
+	/// 그림자 판. (쓰지 않거나 아직 그리지 않았으면 None, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_shadow_map(&self) -> Option<Ref<'_, ShadowMap>> {
+		Ref::filter_map(self.state.borrow(), |state| state.shadow_map.as_ref()).ok()
+	}
+
+	//==============================================================================
+	/// 해 그림자 판 반환. (변경용, 고친 값은 문서에 담기지 않는다)
+	///
+	/// # 돌려줌
+	/// 그림자 판. (쓰지 않거나 아직 그리지 않았으면 None)
+	//==============================================================================
+	pub fn get_shadow_map_mut(&self) -> Option<RefMut<'_, ShadowMap>> {
+		RefMut::filter_map(self.state.borrow_mut(), |state| state.shadow_map.as_mut()).ok()
+	}
+
+	//==============================================================================
+	/// 화면 바깥선 반환. (처음 그릴 때 짓는다)
+	///
+	/// # 돌려줌
+	/// 바깥선. (쓰지 않거나 아직 그리지 않았으면 None, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_screen_outline(&self) -> Option<Ref<'_, ScreenOutline>> {
+		Ref::filter_map(self.state.borrow(), |state| state.screen_outline.as_ref()).ok()
+	}
+
+	//==============================================================================
+	/// 화면 바깥선 반환. (변경용, 고친 값은 문서에 담기지 않는다)
+	///
+	/// # 돌려줌
+	/// 바깥선. (쓰지 않거나 아직 그리지 않았으면 None)
+	//==============================================================================
+	pub fn get_screen_outline_mut(&self) -> Option<RefMut<'_, ScreenOutline>> {
+		RefMut::filter_map(self.state.borrow_mut(), |state| state.screen_outline.as_mut()).ok()
+	}
+
+	//==============================================================================
+	/// 시간 보내기. (클립과 셰이더의 시간 애니메이션, 프레임마다 draw 앞에)
+	///
+	/// # 인자
+	/// - `delta_time`: 흐른 시간. (초)
+	//==============================================================================
+	pub fn update(&self, delta_time: f64) {
+		let mut state = self.state.borrow_mut();
+		state.elapsed_time += delta_time;
+		if !state.is_context_alive() {
+			return;
+		}
+		for record in &mut state.record_list {
+			let animation = read_group(&record.data, "animation");
+			if record.clip_name.is_none() || read_boolean(animation, "isPlaying") == Some(false) {
+				continue;
+			}
+			record.time += delta_time * read_number(animation, "timeScale").unwrap_or(1.0);
+			record.is_pose_dirty = true;
+		}
+	}
+
+	//==============================================================================
+	/// 그리기. (그림자, 반사 프로브, 장면, 후처리까지 한 프레임, 묶여 있던 프레임 버퍼와 뷰포트는 되돌린다)
+	/// - 엔진의 2D 와 섞어 부를 때는 graphic.flush_batch() 뒤에 부르고 graphic.restore_render_state() 로 마친다. (노드 안이면 attach_to_view 가 다 한다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `output_framebuffer`: 낼 프레임 버퍼. (None 이면 기본 프레임 버퍼, 후처리를 쓰지 않으면 깊이가 붙어 있어야 한다)
+	/// - `output_viewport`: 낼 자리 [x, y, 너비, 높이]. (픽셀, 왼쪽 아래 원점, None 이면 지금 걸린 뷰포트, 엔진의 프레임에서는 화면 전체다)
+	///
+	/// # 예제
+	/// 화면을 반으로 나눠 씬 둘 견주기
+	/// ```rust,no_run
+	/// use vanilla::{Graphic, Scene3D};
+	///
+	/// fn draw_pair(graphic: &mut Graphic, first: &Scene3D, second: &Scene3D) {
+	/// 	graphic.flush_batch();
+	/// 	first.draw(graphic.get_gl(), None, Some([0, 0, 320, 240]));
+	/// 	second.draw(graphic.get_gl(), None, Some([320, 0, 320, 240]));
+	/// 	graphic.restore_render_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw(&self, gl: &GlContext, output_framebuffer: Option<GlFramebuffer>, output_viewport: Option<[i32; 4]>) {
+		let output_viewport = output_viewport.unwrap_or_else(|| {
+			let mut viewport = [0i32; 4];
+			unsafe {
+				crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut viewport);
+			}
+			viewport
+		});
+		let renderer = self.state.borrow().renderer.clone();
+		self.state.borrow_mut().draw_to(gl, &mut renderer.borrow_mut(), output_framebuffer, output_viewport, false);
+	}
+
+	//==============================================================================
+	/// 노드 뷰에 붙이기. (엔진 씬 안, ToonView3D 가 그려질 때마다 노드 사각형에 이 씬을 그린다)
+	/// - 뷰의 렌더러와 그리기 함수를 이 씬의 것으로 바꾼다. 뷰의 카메라(ToonView3D::get_camera)는 그릴 때마다 씬의 카메라와 같게 맞춰, project_to_view 로 3D 점 위에 2D 를 얹을 수 있다.
+	/// - 시간은 엔진 씬의 tick 에서 update 로 보낸다.
+	/// - 아래의 2D 가 비치게 하려면 environment.backgroundAlpha 를 0 으로 둔다.
+	///
+	/// # 인자
+	/// - `view`: 노드에 붙일(붙인) ToonView3D.
+	///
+	/// # 예제
+	/// 노드에 붙인 뷰에 씬 띄우기
+	/// ```rust,no_run
+	/// use vanilla::{NodeId, NodeTree, Scene3D, ToonView3D};
+	///
+	/// fn show_scene(node_tree: &mut NodeTree, node_id: NodeId, scene: &Scene3D) {
+	/// 	let mut view = ToonView3D::new();
+	/// 	scene.attach_to_view(&mut view);
+	/// 	node_tree[node_id].add_component(view);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn attach_to_view(&self, view: &mut ToonView3D) {
+		let (renderer, camera) = {
+			let state = self.state.borrow();
+			(state.renderer.clone(), state.camera.clone())
+		};
+		view.set_renderer(Some(renderer));
+		view.set_followed_camera(Some(camera));
+		let state = self.state.clone();
+		view.set_draw_callback(Some(Box::new(move |renderer, _camera, _screen_rect, gl, output| {
+			state.borrow_mut().draw_to(gl, renderer, output.output_framebuffer, output.output_viewport, true);
+		})));
+	}
+
+	//==============================================================================
+	/// 노드 뷰에서 떼기. (그 뷰는 아무것도 그리지 않는다)
+	///
+	/// # 인자
+	/// - `view`: attach_to_view 에 준 뷰. (이 씬을 붙이지 않은 뷰면 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn detach_from_view(&self, view: &mut ToonView3D) {
+		let state = self.state.borrow();
+		if view.get_renderer().is_none_or(|renderer| !Rc::ptr_eq(renderer, &state.renderer)) {
+			return;
+		}
+		view.set_draw_callback(None);
+		view.set_followed_camera(None);
+		view.set_renderer(None);
+	}
+}
+
+impl std::fmt::Debug for Scene3D {
+	//==============================================================================
+	/// 디버그 출력. (이름과 물체 이름)
+	//==============================================================================
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.debug_struct("Scene3D").field("name", &self.get_name()).field("objects", &self.get_object_name_list()).finish()
+	}
+}
