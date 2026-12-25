@@ -5,7 +5,7 @@
 //!   엔진의 상태 함수 호출이 이 모듈의 같은 이름 함수(첫 인자 gl)를 거쳐 GL 을 부른다.
 //! - 상태를 바꾸는 함수는 늘 GL 을 부르고 바뀐 값을 기억한다. 같은 값이면 건너뛰는 것은 부르는 쪽이 is_program_in_use 같은 것으로 물어 한다. (원본과 같음)
 //! - 읽는 함수(get_parameter_*, is_enabled, read_*)는 기억한 값으로 답한다. 모르는 값(처음, reset 뒤, 검사하지 못한 인자를 받은 뒤)만 GL 에 한 번 묻고 기억한다.
-//! - 기억하지 않는 값(스텐실 함수, ARRAY_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. ARRAY_BUFFER 묶음은 견주기(is_array_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 한 번 묻고 기억한다.
+//! - 기억하지 않는 값(ARRAY_BUFFER 밖의 버퍼 묶음 같은 것)은 GL 에 그대로 묻는다. 스텐실 함수, 연산, 마스크는 견주기(is_stencil_function, is_stencil_operation, is_stencil_mask)에만 쓰고 읽기는 GL 에 묻는다. ARRAY_BUFFER 묶음은 견주기(is_array_buffer_bound)에만 쓰고 읽기는 GL 에 묻는다. (원본과 같음) 바뀌지 않는 한도 값(MAX_SAMPLES 같은 것)은 한 번 묻고 기억한다.
 //! - 이 모듈을 거치지 않고 glow 로 상태를 바꾸면 reset 을 부른다. (Graphic::reset_gl_state_cache, 게임에 넘기는 GlContext 의 상태 함수는 이 모듈을 거친다)
 //! - 검사 모드(VANILLA_GL_STATE_CHECK=1)는 그리기 앞마다 기억한 값을 진짜 GL 과 견준다. (아래 '검사 모드')
 //! - 캐시를 걸지 않은 컨텍스트(Graphic 밖에서 만든 것)는 기억 없이 GL 을 그대로 부르고 묻는다.
@@ -32,6 +32,9 @@ const BUFFER_TARGET_LIST: [u32; 8] = [glow::ARRAY_BUFFER, glow::ELEMENT_ARRAY_BU
 /// 섞기 인자로 받는 값.
 const BLEND_FACTOR_LIST: [u32; 15] = [glow::ZERO, glow::ONE, glow::SRC_COLOR, glow::ONE_MINUS_SRC_COLOR, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::DST_ALPHA, glow::ONE_MINUS_DST_ALPHA, glow::DST_COLOR, glow::ONE_MINUS_DST_COLOR, glow::SRC_ALPHA_SATURATE, glow::CONSTANT_COLOR, glow::ONE_MINUS_CONSTANT_COLOR, glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA];
 
+/// 스텐실 연산으로 받는 값. (원본 STENCIL_OPERATION_SET)
+const STENCIL_OPERATION_LIST: [u32; 8] = [glow::KEEP, glow::ZERO, glow::REPLACE, glow::INCR, glow::DECR, glow::INVERT, glow::INCR_WRAP, glow::DECR_WRAP];
+
 /// 섞기 식으로 받는 값. (원본 BLEND_EQUATION_SET)
 const BLEND_EQUATION_LIST: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow::FUNC_REVERSE_SUBTRACT, glow::MIN, glow::MAX];
 
@@ -45,12 +48,15 @@ pub(crate) type ScreenReadResolver = Rc<dyn Fn(&glow::Context, i32, i32, i32, i3
 thread_local! {
 	/// 컨텍스트마다 하나인 상태 캐시. (원본 stateCacheTable, 컨텍스트가 사라지면 다음에 걸 때 치운다)
 	static STATE_CACHE_LIST: RefCell<Vec<(Weak<glow::Context>, Rc<GlStateCache>)>> = const { RefCell::new(Vec::new()) };
+	/// 다음에 거는 상태 캐시의 번호. (1 부터)
+	static NEXT_STATE_CACHE_SERIAL: Cell<u64> = const { Cell::new(1) };
 }
 
 //==============================================================================
 /// GL 상태 캐시. (원본 WebGLStateCache, 칸마다 None 이면 모른다)
 //==============================================================================
 pub(crate) struct GlStateCache {
+	serial: u64, // 건 차례의 번호. (컨텍스트마다 다르다, GlContext::read_identity 가 읽는다)
 	draw_framebuffer: Cell<Option<Option<GlFramebuffer>>>,
 	read_framebuffer: Cell<Option<Option<GlFramebuffer>>>,
 	viewport: Cell<Option<[i32; 4]>>,
@@ -61,6 +67,11 @@ pub(crate) struct GlStateCache {
 	blend_equations: Cell<Option<[u32; 2]>>,
 	depth_write_mask: Cell<Option<bool>>,
 	depth_function: Cell<Option<u32>>,
+	stencil_function: Cell<Option<(u32, i32, u32)>>, // 스텐실 견주기. (견주기, 기준값, 읽기 마스크, 앞면과 뒷면이 같을 때만 기억한다, 아래 둘도 같다)
+	stencil_operation: Cell<Option<[u32; 3]>>, // 스텐실 연산. (떨어짐, 깊이 떨어짐, 통과)
+	stencil_write_mask: Cell<Option<u32>>, // 스텐실 쓰기 마스크.
+	stencil_written_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 3D 가 스텐실에 값을 쓴 판. (화면은 None, mark_stencil_written, reset 이 잊지 않는다)
+	stencil_framebuffer_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 스텐실이 붙었다고 안 판. (화면은 None)
 	front_face: Cell<Option<u32>>,
 	cull_face_mode: Cell<Option<u32>>,
 	program: Cell<Option<Option<GlProgram>>>,
@@ -89,6 +100,7 @@ impl GlStateCache {
 	//==============================================================================
 	fn new() -> GlStateCache {
 		GlStateCache {
+			serial: NEXT_STATE_CACHE_SERIAL.with(|next_state_cache_serial| next_state_cache_serial.replace(next_state_cache_serial.get() + 1)),
 			draw_framebuffer: Cell::new(None),
 			read_framebuffer: Cell::new(None),
 			viewport: Cell::new(None),
@@ -99,6 +111,11 @@ impl GlStateCache {
 			blend_equations: Cell::new(None),
 			depth_write_mask: Cell::new(None),
 			depth_function: Cell::new(None),
+			stencil_function: Cell::new(None),
+			stencil_operation: Cell::new(None),
+			stencil_write_mask: Cell::new(None),
+			stencil_written_set: RefCell::new(HashSet::new()),
+			stencil_framebuffer_set: RefCell::new(HashSet::new()),
 			front_face: Cell::new(None),
 			cull_face_mode: Cell::new(None),
 			program: Cell::new(None),
@@ -136,6 +153,9 @@ impl GlStateCache {
 		self.blend_equations.set(None);
 		self.depth_write_mask.set(None);
 		self.depth_function.set(None);
+		self.stencil_function.set(None);
+		self.stencil_operation.set(None);
+		self.stencil_write_mask.set(None);
 		self.front_face.set(None);
 		self.cull_face_mode.set(None);
 		self.program.set(None);
@@ -247,6 +267,13 @@ pub(crate) fn find(gl: &impl GlowContextSource) -> Option<Rc<GlStateCache>> {
 }
 
 //==============================================================================
+/// 컨텍스트에 건 상태 캐시의 번호. (걸지 않았으면 None)
+//==============================================================================
+pub(crate) fn read_serial(gl: &glow::Context) -> Option<u64> {
+	with_state_cache(gl, |state_cache| state_cache.map(|state_cache| state_cache.serial))
+}
+
+//==============================================================================
 /// 컨텍스트의 상태 캐시로 하기. (걸지 않았으면 None 을 받는다)
 //==============================================================================
 fn with_state_cache<R>(gl: &glow::Context, callback: impl FnOnce(Option<&GlStateCache>) -> R) -> R {
@@ -345,6 +372,8 @@ pub(crate) unsafe fn delete_framebuffer(gl: &impl GlowContextSource, framebuffer
 			return;
 		};
 		state_cache.deleted_framebuffer_set.borrow_mut().insert(framebuffer);
+		state_cache.stencil_written_set.borrow_mut().remove(&Some(framebuffer));
+		state_cache.stencil_framebuffer_set.borrow_mut().remove(&Some(framebuffer));
 		if state_cache.screen_framebuffer.get() == Some(framebuffer) {
 			state_cache.screen_framebuffer.set(None);
 			*state_cache.screen_read_resolver.borrow_mut() = None;
@@ -654,6 +683,175 @@ pub(crate) unsafe fn depth_func(gl: &impl GlowContextSource, function: u32) {
 	});
 }
 
+//==============================================================================
+// 스텐실. (앞면과 뒷면을 따로 건 것은 기억하지 않는다)
+//==============================================================================
+/// 스텐실 견주기. (원본 stencilFunc, NEVER ~ ALWAYS)
+pub(crate) unsafe fn stencil_func(gl: &impl GlowContextSource, function: u32, reference: i32, read_mask: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_func(0x{:X}, {}, 0x{:X})", function, reference, read_mask));
+	unsafe {
+		gl.stencil_func(function, reference, read_mask);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_function.set(if (glow::NEVER..=glow::ALWAYS).contains(&function) { Some((function, reference, read_mask)) } else { None });
+		}
+	});
+}
+
+/// 한 면의 스텐실 견주기. (원본 stencilFuncSeparate)
+pub(crate) unsafe fn stencil_func_separate(gl: &impl GlowContextSource, face: u32, function: u32, reference: i32, read_mask: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_func_separate(0x{:X}, 0x{:X}, {}, 0x{:X})", face, function, reference, read_mask));
+	unsafe {
+		gl.stencil_func_separate(face, function, reference, read_mask);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_function.set(None);
+		}
+	});
+}
+
+/// 스텐실 연산. (원본 stencilOp)
+pub(crate) unsafe fn stencil_op(gl: &impl GlowContextSource, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_op(0x{:X}, 0x{:X}, 0x{:X})", fail_operation, depth_fail_operation, pass_operation));
+	unsafe {
+		gl.stencil_op(fail_operation, depth_fail_operation, pass_operation);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			let operation_list = [fail_operation, depth_fail_operation, pass_operation];
+			state_cache.stencil_operation.set(if operation_list.iter().all(|operation| STENCIL_OPERATION_LIST.contains(operation)) { Some(operation_list) } else { None });
+		}
+	});
+}
+
+/// 한 면의 스텐실 연산. (원본 stencilOpSeparate)
+pub(crate) unsafe fn stencil_op_separate(gl: &impl GlowContextSource, face: u32, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_op_separate(0x{:X}, 0x{:X}, 0x{:X}, 0x{:X})", face, fail_operation, depth_fail_operation, pass_operation));
+	unsafe {
+		gl.stencil_op_separate(face, fail_operation, depth_fail_operation, pass_operation);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_operation.set(None);
+		}
+	});
+}
+
+/// 스텐실 쓰기 마스크. (원본 stencilMask)
+pub(crate) unsafe fn stencil_mask(gl: &impl GlowContextSource, write_mask: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_mask(0x{:X})", write_mask));
+	unsafe {
+		gl.stencil_mask(write_mask);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_write_mask.set(Some(write_mask));
+		}
+	});
+}
+
+/// 한 면의 스텐실 쓰기 마스크. (원본 stencilMaskSeparate)
+pub(crate) unsafe fn stencil_mask_separate(gl: &impl GlowContextSource, face: u32, write_mask: u32) {
+	let gl = gl.read_glow_context();
+	note_call(|| format!("stencil_mask_separate(0x{:X}, 0x{:X})", face, write_mask));
+	unsafe {
+		gl.stencil_mask_separate(face, write_mask);
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_write_mask.set(None);
+		}
+	});
+}
+
+/// 적어 둔 스텐실 견주기, 연산, 쓰기 마스크. (원본 readStencilState 의 배열)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GlStencilState {
+	function: (u32, i32, u32),
+	operation: [u32; 3],
+	write_mask: u32,
+}
+
+/// 스텐실 견주기, 연산, 쓰기 마스크 적어 두기. (원본 readStencilState, apply_stencil_state 로 되돌린다, 기억한 값이면 GL 에 묻지 않는다)
+pub(crate) unsafe fn read_stencil_state(gl: &impl GlowContextSource) -> GlStencilState {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| {
+		let query = |parameter: u32| unsafe { gl.get_parameter_i32(parameter) };
+		GlStencilState {
+			function: state_cache.and_then(|state_cache| state_cache.stencil_function.get()).unwrap_or_else(|| (query(glow::STENCIL_FUNC) as u32, query(glow::STENCIL_REF), query(glow::STENCIL_VALUE_MASK) as u32)),
+			operation: state_cache.and_then(|state_cache| state_cache.stencil_operation.get()).unwrap_or_else(|| [query(glow::STENCIL_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_FAIL) as u32, query(glow::STENCIL_PASS_DEPTH_PASS) as u32]),
+			write_mask: state_cache.and_then(|state_cache| state_cache.stencil_write_mask.get()).unwrap_or_else(|| query(glow::STENCIL_WRITEMASK) as u32),
+		}
+	})
+}
+
+/// 적어 둔 스텐실 견주기, 연산, 쓰기 마스크 다시 걸기. (원본 applyStencilState, 같은 값이면 부르지 않는다)
+pub(crate) unsafe fn apply_stencil_state(gl: &impl GlowContextSource, stencil_state: &GlStencilState) {
+	let (function, reference, read_mask) = stencil_state.function;
+	let operation = stencil_state.operation;
+	unsafe {
+		if !is_stencil_function(gl, function, reference, read_mask) {
+			stencil_func(gl, function, reference, read_mask);
+		}
+		if !is_stencil_operation(gl, operation[0], operation[1], operation[2]) {
+			stencil_op(gl, operation[0], operation[1], operation[2]);
+		}
+		if !is_stencil_mask(gl, stencil_state.write_mask) {
+			stencil_mask(gl, stencil_state.write_mask);
+		}
+	}
+}
+
+/// 지금 그리는 판에 스텐실이 있는지. (원본 hasStencilAttachment, 판마다 처음 한 번 GL 에 묻고, 있으면 기억한다, 없으면 부를 때마다 묻는다)
+/// - framebuffer 는 read_draw_framebuffer 의 값이다. (화면이면 None)
+pub(crate) unsafe fn has_stencil_attachment(gl: &impl GlowContextSource, framebuffer: Option<GlFramebuffer>) -> bool {
+	let gl = gl.read_glow_context();
+	let is_known = with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_framebuffer_set.borrow().contains(&framebuffer)));
+	if is_known {
+		return true;
+	}
+	let attachment = if framebuffer.is_none() { translate_screen_attachment(gl, glow::DRAW_FRAMEBUFFER, glow::STENCIL) } else { glow::STENCIL_ATTACHMENT };
+	let attachment_type = unsafe { gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) };
+	if attachment_type == glow::NONE as i32 {
+		return false;
+	}
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_framebuffer_set.borrow_mut().insert(framebuffer);
+		}
+	});
+	true
+}
+
+/// 판의 스텐실에 3D 가 값을 썼다고 적기. (원본 markStencilWritten, 2D 가 다음에 스텐실 자르기를 적기 앞에 비운다, take_stencil_written)
+pub(crate) fn mark_stencil_written(gl: &impl GlowContextSource, framebuffer: Option<GlFramebuffer>) {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| {
+		if let Some(state_cache) = state_cache {
+			state_cache.stencil_written_set.borrow_mut().insert(framebuffer);
+		}
+	});
+}
+
+/// 판의 스텐실에 3D 가 값을 썼는지 읽고 지우기. (원본 takeStencilWritten, 참이면 부른 쪽이 스텐실을 비운다)
+/// - query 는 그리는 판을 모를 때 GL 에 묻는 길이다. (쓴 판이 하나도 없으면 묻지 않는다)
+pub(crate) fn take_stencil_written(gl: &impl GlowContextSource, query: impl FnOnce() -> Option<GlFramebuffer>) -> bool {
+	let gl = gl.read_glow_context();
+	let is_empty = with_state_cache(gl, |state_cache| state_cache.is_none_or(|state_cache| state_cache.stencil_written_set.borrow().is_empty()));
+	if is_empty {
+		return false;
+	}
+	let framebuffer = read_draw_framebuffer(gl, query);
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_written_set.borrow_mut().remove(&framebuffer)))
+}
+
 /// 앞면 감김 방향. (원본 frontFace, CW, CCW)
 pub(crate) unsafe fn front_face(gl: &impl GlowContextSource, mode: u32) {
 	let gl = gl.read_glow_context();
@@ -960,6 +1158,7 @@ pub(crate) unsafe fn create_texture(gl: &impl GlowContextSource) -> Result<GlTex
 	note_call(|| String::from("create_texture()"));
 	let texture = unsafe { gl.create_texture() }?;
 	crate::core::gpumemorytracker::register(crate::core::gpumemorytracker::GpuMemoryKey::Texture(texture), crate::core::gpumemorytracker::GpuMemoryKind::Texture);
+	crate::core::compressedtexture::forget_two_channel_texture(texture);
 	with_state_cache(gl, |state_cache| {
 		if let Some(state_cache) = state_cache {
 			state_cache.deleted_texture_set.borrow_mut().remove(&texture);
@@ -1446,6 +1645,31 @@ pub(crate) fn is_texture_bound(gl: &impl GlowContextSource, texture_unit: u32, t
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.texture_binding_table.borrow().get(&key) == Some(&texture)))
 }
 
+/// 스텐실 견주기가 그것인지. (원본 isStencilFunction)
+pub(crate) fn is_stencil_function(gl: &impl GlowContextSource, function: u32, reference: i32, read_mask: u32) -> bool {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get() == Some((function, reference, read_mask))))
+}
+
+/// 스텐실 연산이 그것인지. (원본 isStencilOperation)
+pub(crate) fn is_stencil_operation(gl: &impl GlowContextSource, fail_operation: u32, depth_fail_operation: u32, pass_operation: u32) -> bool {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_operation.get() == Some([fail_operation, depth_fail_operation, pass_operation])))
+}
+
+/// 스텐실 쓰기 마스크가 그것인지. (원본 isStencilMask)
+pub(crate) fn is_stencil_mask(gl: &impl GlowContextSource, write_mask: u32) -> bool {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_write_mask.get() == Some(write_mask)))
+}
+
+/// 스텐실 견주기, 연산, 마스크 가운데 하나라도 건 적이 있는지. (처음 값인 3D 그리기가 스텐실 함수를 부르지 않는지 보는 시험이 쓴다)
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn is_stencil_known(gl: &impl GlowContextSource) -> bool {
+	let gl = gl.read_glow_context();
+	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.stencil_function.get().is_some() || state_cache.stencil_operation.get().is_some() || state_cache.stencil_write_mask.get().is_some()))
+}
+
 /// 앞면 감김이 그것인지. (원본 isFrontFace)
 pub(crate) fn is_front_face(gl: &impl GlowContextSource, mode: u32) -> bool {
 	let gl = gl.read_glow_context();
@@ -1567,6 +1791,12 @@ fn collect_check_mismatch_list(gl: &glow::Context, state_cache: &GlStateCache) -
 		compare_cell!("BLEND_EQUATION", state_cache.blend_equations, [gl.get_parameter_i32(glow::BLEND_EQUATION_RGB) as u32, gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32]);
 		compare_cell!("DEPTH_WRITEMASK", state_cache.depth_write_mask, gl.get_parameter_bool(glow::DEPTH_WRITEMASK));
 		compare_cell!("DEPTH_FUNC", state_cache.depth_function, gl.get_parameter_i32(glow::DEPTH_FUNC) as u32);
+		// 기준값은 견주지 않는다. (GL 이 묶인 판의 스텐실 비트 수로 잘라 돌려줘, 스텐실이 없는 판이 묶였으면 0 이다)
+		if let Some((_, reference, _)) = state_cache.stencil_function.get() {
+			compare_cell!("STENCIL_FUNC", state_cache.stencil_function, (gl.get_parameter_i32(glow::STENCIL_FUNC) as u32, reference, gl.get_parameter_i32(glow::STENCIL_VALUE_MASK) as u32));
+		}
+		compare_cell!("STENCIL_OP", state_cache.stencil_operation, [gl.get_parameter_i32(glow::STENCIL_FAIL) as u32, gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_FAIL) as u32, gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_PASS) as u32]);
+		compare_cell!("STENCIL_WRITEMASK", state_cache.stencil_write_mask, gl.get_parameter_i32(glow::STENCIL_WRITEMASK) as u32);
 		compare_cell!("FRONT_FACE", state_cache.front_face, gl.get_parameter_i32(glow::FRONT_FACE) as u32);
 		compare_cell!("CULL_FACE_MODE", state_cache.cull_face_mode, gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32);
 		compare_cell!("CURRENT_PROGRAM", state_cache.program, gl.get_parameter_program(glow::CURRENT_PROGRAM));

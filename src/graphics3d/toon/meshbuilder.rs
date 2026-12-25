@@ -18,8 +18,11 @@ use std::f64::consts::PI;
 use serde_json::Value;
 
 use crate::base::matrix4::Matrix4;
+use crate::graphics3d::materialbase::CullMode;
 use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::glbmeshreader::ToonSkeleton;
+use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
+use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 
 /// 꼭짓점 하나의 수 개수. (자리 3, 노멀 3, 색 3, 재질 2, 무늬 4)
 pub const VERTEX_FLOAT_COUNT: usize = 15;
@@ -221,6 +224,12 @@ pub struct ToonMeshArrays {
 	pub skin_data: Vec<f32>,
 	/// 바깥선 껍데기의 점마다 뼈대 번호 넷과 무게 넷.
 	pub outline_skin_data: Vec<f32>,
+	/// 바깥선 껍데기의 점마다 꼭짓점 색. (sRGB 3 씩, MeshBuilder 는 모든 껍데기 점에 담는다, 부품 색을 베끼고 색이 없는 껍데기는 흰색, 비면 렌더러가 흰색으로 읽는다, 툰 렌더러의 outline_base_color_blend 가 읽는다)
+	pub outline_color_data: Vec<f32>,
+	/// 바깥선 껍데기의 점마다 깊이 밀기. (카메라에서 먼 쪽으로 밀 월드 길이 1 씩, 준 껍데기가 없으면 빈 것, 툰 렌더러의 outline_vertex_depth_scale 이 곱해 outline_offset_z 에 더한다)
+	pub outline_depth_data: Vec<f32>,
+	/// 바깥선 껍데기의 점마다 텍스처 좌표 둘. (UV 가 있는 껍데기가 없으면 빈 것, 툰 렌더러의 outline_width_texture, outline_color_texture, outline_base_color_blend 가 읽는다)
+	pub outline_uv_data: Vec<f32>,
 	/// 뼈대. (read_glb_arrays 가 채운다, MeshBuilder 는 None)
 	pub skeleton: Option<ToonSkeleton>,
 	/// GLB 의 안쪽 껍데기와 안쪽 몸이 든 자리. ((시작, 개수) 들, read_glb_arrays 가 채운다)
@@ -243,6 +252,34 @@ pub struct ToonMeshArrays {
 	pub outline_morph_targets: Vec<MorphTarget>,
 	/// 껍데기의 모프 델타가 든 꼭짓점 범위. ((첫 꼭짓점, 꼭짓점 수), 없으면 (0, 0))
 	pub outline_morph_vertex_range: (usize, usize),
+}
+
+//==============================================================================
+/// 바깥선 껍데기 점마다 담을 값. (원본 addTriangleShell 의 vertexData { colors, uvs, depthOffsets }, MeshBuilder::add_triangle_shell_with_vertex_data 가 읽는다)
+/// - colors 는 꼭짓점마다 sRGB [r, g, b] 를 잇댄 것이나 모든 점에 같은 [r, g, b] 하나, uvs 는 꼭짓점마다 둘, depth_offsets 는 꼭짓점마다 카메라에서 먼 쪽으로 밀 월드 길이 하나다. (모자라면 그 칸을 담지 않는다)
+/// - 툰 렌더러의 outline_base_color_blend 가 색을, outline_width_texture 와 outline_color_texture 가 UV 를, outline_vertex_depth_scale 이 깊이 밀기를 읽는다.
+///
+/// # 예제
+/// 모든 점에 같은 색을 담은 껍데기
+/// ```rust
+/// use vanilla::{create_faceted_chunk_geometry, Matrix4, MeshBuilder, ToonOutlineVertexData};
+///
+/// let body = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1], [1.0, 0.8, 1.0]);
+/// let mut builder = MeshBuilder::new();
+/// builder.add_triangle_shell_with_vertex_data(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), 0.03, None, None, None, Some(&ToonOutlineVertexData { colors: Some(&[0.8, 0.4, 0.2]), ..ToonOutlineVertexData::default() }));
+/// let arrays = builder.read_arrays();
+/// assert_eq!(&arrays.outline_color_data[..3], &[0.8, 0.4, 0.2]);
+/// assert!(arrays.outline_depth_data.is_empty());
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ToonOutlineVertexData<'a> {
+	/// sRGB 색. (꼭짓점마다 셋을 잇댄 것이나 모든 점에 같은 셋 하나, 없으면 흰색)
+	pub colors: Option<&'a [f64]>,
+	/// 꼭짓점마다 텍스처 좌표 둘. (없으면 0)
+	pub uvs: Option<&'a [f64]>,
+	/// 꼭짓점마다 깊이 밀기 하나. (월드 길이, 없으면 담지 않는다)
+	pub depth_offsets: Option<&'a [f64]>,
 }
 
 //==============================================================================
@@ -295,6 +332,136 @@ pub struct ToonMaterialRange {
 	pub emissive_image: Option<usize>,
 	/// 이 프리미티브에 텍스처 좌표가 있는지.
 	pub has_uv: bool,
+	/// 이 범위를 그대로 그릴 꼴. (ToonGlbReadOptions 의 is_material_followed 를 켜고 읽은 GLB 만 Some, glTF 재질의 면과 알파를 푼 것, 원본 drawOptions)
+	pub draw_options: Option<ToonRangeDrawOptions>,
+}
+
+//==============================================================================
+/// 재질 범위 하나를 glTF 재질의 면과 알파대로 그릴 꼴. (원본 재질 범위의 drawOptions, 공통 길로 그린 스킨 모형의 재질과 같은 뜻)
+/// - read_draw_options 로 ToonDrawOptions 를 지어 ToonRenderer::draw_mesh 나 DrawQueue3D::add_mesh 에 넘긴다. 바탕 텍스처는 따로 올려 base_color_texture 로 더한다. (재질 범위의 base_color_image 가 가리키는 그림)
+/// - 바깥선 껍데기는 재질마다 나뉘지 않아 꺼 둔다. draw_mesh_outline 이나 is_body_drawn: false, casts_shadow: false 로 한 번 따로 그린다.
+/// - 재질 범위의 배열은 스레드를 넘길 수 있어야 해서, 참조를 담는 ToonDrawOptions 대신 이 값을 담는다.
+///
+/// # 예제
+/// ```rust
+/// use vanilla::{CullMode, ToonBlendMode, ToonRangeDrawOptions};
+///
+/// let range_options = ToonRangeDrawOptions { index_start: 6, index_count: 12, cull_mode: CullMode::Off, alpha: 0.5, blend_mode: ToonBlendMode::Premultiplied, ..ToonRangeDrawOptions::default() };
+/// let draw_options = range_options.read_draw_options();
+/// assert_eq!((draw_options.index_start, draw_options.index_count, draw_options.cull_mode), (6, 12, Some(CullMode::Off)));
+/// assert!(!draw_options.has_outline);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToonRangeDrawOptions {
+	/// 몸의 꼭짓점 번호 가운데 그릴 첫 자리. (재질 범위의 index_start)
+	pub index_start: usize,
+	/// 몸의 꼭짓점 번호 가운데 그릴 수. (재질 범위의 index_count, 0 이면 끝까지)
+	pub index_count: usize,
+	/// 바깥선 껍데기를 그릴지. (늘 false 로 담는다, 범위마다 껍데기 전체를 겹쳐 그리지 않게)
+	pub has_outline: bool,
+	/// 면 버리기. (doubleSided 면 Off, 아니면 Back)
+	pub cull_mode: CullMode,
+	/// 바탕 텍스처의 알파를 읽지 않을지. (OPAQUE, 문턱이 0 인 MASK)
+	pub is_alpha_ignored: bool,
+	/// 알파 시험 문턱. (MASK 의 alphaCutoff 를 바탕색의 알파로 나눈 값, 1 을 넘으면 모두 버린다, 0 이면 끔)
+	pub alpha_cutoff: f64,
+	/// 불투명도. (BLEND 의 바탕색 알파, 아니면 1)
+	pub alpha: f64,
+	/// 섞는 방식. (BLEND 면 Premultiplied, 곧은 알파와 같은 색이고 불투명도가 1 이어도 비치는 것으로 그린다, 아니면 Alpha)
+	pub blend_mode: ToonBlendMode,
+}
+
+impl Default for ToonRangeDrawOptions {
+	//==============================================================================
+	/// 기본값. (몸 전체, 바깥선 끔, 앞면만, 불투명)
+	//==============================================================================
+	fn default() -> Self {
+		ToonRangeDrawOptions { index_start: 0, index_count: 0, has_outline: false, cull_mode: CullMode::Back, is_alpha_ignored: false, alpha_cutoff: 0.0, alpha: 1.0, blend_mode: ToonBlendMode::Alpha }
+	}
+}
+
+impl ToonRangeDrawOptions {
+	//==============================================================================
+	/// 그리기 꼴로 짓기. (나머지 칸은 ToonDrawOptions 의 기본값)
+	///
+	/// # 돌려줌
+	/// ToonRenderer::draw_mesh 나 DrawQueue3D::add_mesh 에 그대로 넘길 꼴. (더할 칸은 ToonDrawOptions { base_color_texture, ..range_options.read_draw_options() })
+	///
+	/// # 예제
+	/// 파일의 양면, 알파 문턱, 비침을 따라 ToonRenderer 로 바로 그리기
+	/// ```rust,no_run
+	/// use vanilla::core::graphic::GlTexture;
+	/// use vanilla::{decode_glb_image, read_glb_arrays_with_options, read_glb_images, Camera3D, Matrix4, ToonBlendMode, ToonDrawOptions, ToonGlbReadOptions, ToonRenderer, ToonTextureOptions, Vector3};
+	///
+	/// fn draw_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let arrays = read_glb_arrays_with_options(bytes, None, Some(renderer.get_color_space()), Some(&ToonGlbReadOptions { is_material_followed: true, ..ToonGlbReadOptions::default() }))?;
+	/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+	/// 	let mut textures: Vec<Option<GlTexture>> = Vec::new();
+	/// 	for image in read_glb_images(bytes)?.iter() {
+	/// 		let (width, height, pixels) = decode_glb_image(image)?;
+	/// 		textures.push(renderer.create_texture(gl, width, height, &pixels, ToonTextureOptions::default()).ok());
+	/// 	}
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 100.0);
+	/// 	camera.look_at(Vector3::create(0.0, 1.5, 4.0), Vector3::create(0.0, 1.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_camera(gl, &camera);
+	/// 	// Opaque ranges first, blended ranges last.
+	/// 	for is_blended_pass in [false, true] {
+	/// 		for material_range in arrays.material_ranges.iter() {
+	/// 			let range_options = material_range.draw_options.unwrap_or_default();
+	/// 			if (range_options.blend_mode != ToonBlendMode::Alpha) == is_blended_pass {
+	/// 				let base_color_texture = material_range.base_color_image.and_then(|image_index| textures[image_index]);
+	/// 				renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { base_color_texture, ..range_options.read_draw_options() });
+	/// 			}
+	/// 		}
+	/// 	}
+	/// 	renderer.end_frame(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	///
+	/// 같은 꼴을 DrawQueue3D 에 담아 그림자와 바깥선까지 그리기
+	/// ```rust,no_run
+	/// use vanilla::{read_glb_arrays_with_options, Camera3D, DrawQueue3D, Matrix4, ShadowMap, ToonDrawOptions, ToonGlbReadOptions, ToonOutlineOptions, ToonRenderer, Vector3};
+	///
+	/// fn draw_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let outline_options = ToonOutlineOptions { width: 0.02, added_parts: vec![String::from("Mannequin_F")], ..ToonOutlineOptions::default() };
+	/// 	let arrays = read_glb_arrays_with_options(bytes, Some(&outline_options), Some(renderer.get_color_space()), Some(&ToonGlbReadOptions { is_material_followed: true, ..ToonGlbReadOptions::default() }))?;
+	/// 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+	/// 	let mut shadow_map = ShadowMap::new(gl, 1024)?;
+	/// 	shadow_map.update_light_matrix(Vector3::create(0.0, 1.0, 0.0), Vector3::create(-0.4, -1.0, -0.3), 3.0, 0.5, 20.0);
+	/// 	let mut camera = Camera3D::new();
+	/// 	camera.set_perspective(0.8, 0.1, 100.0);
+	/// 	camera.look_at(Vector3::create(0.0, 1.5, 4.0), Vector3::create(0.0, 1.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	let model_matrix = Matrix4::create_identity();
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	for material_range in arrays.material_ranges.iter() {
+	/// 		queue.add_mesh(&mesh, &model_matrix, material_range.draw_options.unwrap_or_default().read_draw_options());
+	/// 	}
+	/// 	queue.add_mesh(&mesh, &model_matrix, ToonDrawOptions { is_body_drawn: false, casts_shadow: false, ..ToonDrawOptions::default() });
+	/// 	queue.draw_shadows(gl, &mut renderer, &shadow_map);
+	/// 	renderer.set_shadow(Some(&shadow_map), 0.6);
+	/// 	queue.draw(gl, &mut renderer, &camera);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_draw_options(&self) -> ToonDrawOptions<'static> {
+		ToonDrawOptions {
+			index_start: self.index_start,
+			index_count: self.index_count,
+			has_outline: self.has_outline,
+			cull_mode: Some(self.cull_mode),
+			is_alpha_ignored: self.is_alpha_ignored,
+			alpha_cutoff: self.alpha_cutoff,
+			alpha: self.alpha,
+			blend_mode: self.blend_mode,
+			..ToonDrawOptions::default()
+		}
+	}
 }
 
 //==============================================================================
@@ -1191,6 +1358,12 @@ pub struct MeshBuilder {
 	/// 꼭짓점마다 뼈대 번호 넷과 무게 넷. (뼈대가 있는 모형만, SKIN_FLOAT_COUNT 씩)
 	skin_values: Vec<f64>,
 	outline_skin_values: Vec<f64>,
+	/// 바깥선 껍데기의 점마다 꼭짓점 색. (sRGB 3 씩, 모든 껍데기 점, 부품 색을 베끼고 색이 없는 껍데기는 흰색)
+	outline_color_values: Vec<f64>,
+	/// 바깥선 껍데기의 점마다 깊이 밀기. (월드 길이 1 씩, 준 껍데기가 있을 때만, 없는 점은 0)
+	outline_depth_values: Vec<f64>,
+	/// 바깥선 껍데기의 점마다 텍스처 좌표. (2 씩, UV 가 있는 껍데기가 있을 때만, 없는 점은 0)
+	outline_uv_values: Vec<f64>,
 	/// 꼭짓점마다 텍스처 좌표 둘. (UV 를 준 꼭짓점이 있을 때만, 없는 꼭짓점은 0)
 	uv_values: Vec<f64>,
 	/// 꼭짓점마다 2 번 텍스처 좌표 둘. (같은 꼴)
@@ -1418,6 +1591,37 @@ impl MeshBuilder {
 	/// ```
 	//==============================================================================
 	pub fn add_part(&mut self, geometry: &ToonGeometry, matrix: &Matrix4, color_text: &str, options: ToonPartOptions) {
+		self.add_part_with_outline_depth_offsets(geometry, matrix, color_text, options, None);
+	}
+
+	//==============================================================================
+	/// 부위 하나 더하기에 바깥선 깊이 밀기 주기. (원본 addPart 의 options.outlineDepthOffsets, 그 밖은 add_part 와 같다)
+	/// - 바깥선 껍데기는 부품 색과 도형의 UV 를 껍데기 점마다 베낀다. (read_arrays 의 outline_color_data, outline_uv_data, 툰 렌더러의 outline_base_color_blend, outline_width_texture, outline_color_texture 가 읽는다, add_part 도 같다)
+	/// - outline_depth_offsets 는 꼭짓점마다 하나씩 껍데기를 카메라에서 먼 쪽으로 밀 월드 길이다. (read_arrays 의 outline_depth_data, 툰 렌더러가 outline_vertex_depth_scale 을 곱해 outline_offset_z 에 더한다)
+	///   안쪽 선을 몸 뒤로 묻어 바깥 윤곽만 남기는 꼭짓점 깊이 밀기다. (CEDEC 2024, lilToon 의 Z Bias) 도형 꼭짓점 수보다 짧거나 None 이면 담지 않는다.
+	///
+	/// # 인자
+	/// - `geometry`: 도형. (uvs 와 uvs1 은 비어도 된다)
+	/// - `matrix`: 도형에 곱할 자리, 돌림, 크기 행렬.
+	/// - `color_text`: "#rrggbb"
+	/// - `options`: add_part 와 같다.
+	/// - `outline_depth_offsets`: 꼭짓점마다 바깥선 깊이 밀기. (월드 길이, 없으면 None)
+	///
+	/// # 예제
+	/// 아래쪽 꼭짓점의 바깥선만 깊이로 민 구 짓기
+	/// ```rust
+	/// use vanilla::{create_sphere_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+	///
+	/// let geometry = create_sphere_geometry(0.5, 16, 12, std::f64::consts::PI);
+	/// let depth_offsets: Vec<f64> = geometry.positions.chunks(3).map(|point| if point[1] < 0.0 { 0.2 } else { 0.0 }).collect();
+	/// let mut builder = MeshBuilder::new();
+	/// builder.add_part_with_outline_depth_offsets(&geometry, &Matrix4::create_identity(), "#d08060", ToonPartOptions::default(), Some(&depth_offsets));
+	/// let arrays = builder.read_arrays();
+	/// assert_eq!(arrays.outline_depth_data.len(), depth_offsets.len());
+	/// assert_eq!(arrays.outline_color_data.len(), depth_offsets.len() * 3);
+	/// ```
+	//==============================================================================
+	pub fn add_part_with_outline_depth_offsets(&mut self, geometry: &ToonGeometry, matrix: &Matrix4, color_text: &str, options: ToonPartOptions, outline_depth_offsets: Option<&[f64]>) {
 		let color = read_color_values(color_text);
 		let unlit = if options.is_unlit { 1.0 } else { 0.0 };
 		let (world_positions, world_normals) = transform_points(&geometry.positions, &geometry.normals, matrix);
@@ -1448,6 +1652,8 @@ impl MeshBuilder {
 			return;
 		}
 		self.push_outline_shell(&world_positions, &world_normals, &geometry.indices, Some(&flips), options.outline_width);
+		let outline_depth_offsets = outline_depth_offsets.filter(|outline_depth_offsets| outline_depth_offsets.len() >= point_count);
+		self.push_outline_vertex_values(Some(&color), if geometry.uvs.len() >= point_count * 2 { Some(&geometry.uvs) } else { None }, outline_depth_offsets, point_count);
 	}
 
 	//==============================================================================
@@ -1519,6 +1725,7 @@ impl MeshBuilder {
 				self.outline_positions.extend_from_slice(&[corner[0] + sum[0] * scale, corner[1] + sum[1] * scale, corner[2] + sum[2] * scale]);
 				self.outline_base_positions.extend_from_slice(&corner);
 			}
+			self.push_outline_vertex_values(None, None, None, quad.corners.len());
 			let is_flipped = dot(read_face_normal(quad.corners[0], quad.corners[1], quad.corners[2]), quad.normal) < 0.0;
 			MeshBuilder::push_quad_indices(&mut self.outline_indices, start_index, is_flipped);
 		}
@@ -1570,7 +1777,7 @@ impl MeshBuilder {
 		self.push_uv_values(uvs, positions.len() / 3);
 		self.push_uv1_values(uvs1, positions.len() / 3);
 		self.indices.extend(indices.iter().map(|index| start_index + index));
-		MeshBuilder::push_skin_values(&mut self.skin_values, joints, weights, positions.len() / 3);
+		MeshBuilder::push_skin_values(&mut self.skin_values, joints, weights, positions.len() / 3, start_index as usize);
 	}
 
 	//==============================================================================
@@ -1810,7 +2017,8 @@ impl MeshBuilder {
 			self.outline_base_positions.extend_from_slice(&[transformed_point.x, transformed_point.y, transformed_point.z]);
 		}
 		self.outline_indices.extend(indices.iter().map(|index| start_index + index));
-		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3);
+		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3, start_index as usize);
+		self.push_outline_vertex_values(None, None, None, positions.len() / 3);
 	}
 
 	//==============================================================================
@@ -1829,7 +2037,9 @@ impl MeshBuilder {
 	pub fn add_triangle_shell(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, outline_width: f64, joints: Option<&[f64]>, weights: Option<&[f64]>) {
 		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
 		self.push_outline_shell(&world_positions, &world_normals, indices, None, outline_width);
-		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3);
+		let start_index = self.get_outline_vertex_count() - positions.len() / 3;
+		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3, start_index);
+		self.push_outline_vertex_values(None, None, None, positions.len() / 3);
 	}
 
 	//==============================================================================
@@ -1866,8 +2076,58 @@ impl MeshBuilder {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub fn add_triangle_shell_with_width_scales(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, outline_width: f64, joints: Option<&[f64]>, weights: Option<&[f64]>, width_scales: Option<&[f64]>) {
+		self.add_triangle_shell_with_vertex_data(positions, normals, indices, matrix, outline_width, joints, weights, width_scales, None);
+	}
+
+	//==============================================================================
+	/// 받은 모형의 몸으로 껍데기 점마다 색, UV, 깊이 밀기를 담은 바깥선 껍데기 짓기. (원본 addTriangleShell 의 widthScales, vertexData 인자, add_triangle_shell_with_width_scales 와 같은 셈)
+	/// - vertex_data 를 주면 껍데기 점마다 몸의 색, UV, 깊이 밀기를 담는다. (툰 렌더러의 outline_base_color_blend, outline_width_texture, outline_color_texture, outline_vertex_depth_scale 이 읽는다, 주지 않으면 색은 흰색, UV 와 깊이 밀기는 0)
+	///   GLB 는 read_glb_arrays 가 재질 색과 TEXCOORD_0 을, ToonOutlineOptions 의 outline_depth_from_vertex_color 를 주면 COLOR_0 의 그 채널 x outline_depth_scale 을 넘긴다.
+	/// - vertex_data 와 width_scales 가 None 이면 add_triangle_shell 과 같다.
+	///
+	/// # 인자
+	/// - `positions`: 몸의 꼭짓점마다 [x, y, z].
+	/// - `normals`: 몸의 꼭짓점마다 [x, y, z] 노멀.
+	/// - `indices`: 삼각형마다 꼭짓점 번호 셋.
+	/// - `matrix`: 꼭짓점에 곱할 행렬.
+	/// - `outline_width`: 껍데기 굵기. (행렬을 곱한 뒤의 길이)
+	/// - `joints`: 꼭짓점마다 뼈대 번호 넷. (없으면 None)
+	/// - `weights`: 꼭짓점마다 무게 넷. (없으면 None)
+	/// - `width_scales`: 꼭짓점마다 굵기 배 하나. (없으면 None, 모두 1)
+	/// - `vertex_data`: 껍데기 점마다 담을 색, UV, 깊이 밀기. (없으면 None, ToonOutlineVertexData)
+	///
+	/// # 예제
+	/// 몸의 색을 베끼고 아래쪽 점만 깊이로 민 껍데기 짓기
+	/// ```rust
+	/// use vanilla::{create_faceted_chunk_geometry, Matrix4, MeshBuilder, ToonOutlineVertexData};
+	///
+	/// let mut builder = MeshBuilder::new();
+	/// let body = create_faceted_chunk_geometry(0.5, &[1.0, 0.9, 1.1], [1.0, 0.8, 1.0]);
+	/// let mut depth_offsets = Vec::new();
+	/// for point_index in (1..body.positions.len()).step_by(3) {
+	/// 	depth_offsets.push(if body.positions[point_index] < 0.0 { 0.05 } else { 0.0 });
+	/// }
+	/// builder.add_triangles(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), [0.6, 0.55, 0.5], 0.0, false, None, None);
+	/// builder.add_triangle_shell_with_vertex_data(&body.positions, &body.normals, &body.indices, &Matrix4::create_identity(), 0.03, None, None, None, Some(&ToonOutlineVertexData { colors: Some(&[0.6, 0.55, 0.5]), uvs: None, depth_offsets: Some(&depth_offsets) }));
+	/// assert_eq!(builder.read_arrays().outline_depth_data.len(), body.positions.len() / 3);
+	/// ```
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub fn add_triangle_shell_with_vertex_data(&mut self, positions: &[f64], normals: &[f64], indices: &[u32], matrix: &Matrix4, outline_width: f64, joints: Option<&[f64]>, weights: Option<&[f64]>, width_scales: Option<&[f64]>, vertex_data: Option<&ToonOutlineVertexData>) {
+		let vertex_count = positions.len() / 3;
+		// 점마다의 값은 점 수만큼 있을 때만 쓴다. (모자라면 없는 것으로)
+		fn read_values(values: Option<&[f64]>, vertex_count: usize, size: usize) -> Option<&[f64]> {
+			values.filter(|values| values.len() >= vertex_count * size)
+		}
+		let colors = vertex_data.and_then(|vertex_data| vertex_data.colors).and_then(|colors| if colors.len() == 3 { Some(colors) } else { read_values(Some(colors), vertex_count, 3) });
+		let uvs = read_values(vertex_data.and_then(|vertex_data| vertex_data.uvs), vertex_count, 2);
+		let depth_offsets = read_values(vertex_data.and_then(|vertex_data| vertex_data.depth_offsets), vertex_count, 1);
 		let Some(width_scales) = width_scales else {
-			self.add_triangle_shell(positions, normals, indices, matrix, outline_width, joints, weights);
+			let (world_positions, world_normals) = transform_points(positions, normals, matrix);
+			self.push_outline_shell(&world_positions, &world_normals, indices, None, outline_width);
+			let start_index = self.get_outline_vertex_count() - vertex_count;
+			MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, vertex_count, start_index);
+			self.push_outline_vertex_values(colors, uvs, depth_offsets, vertex_count);
 			return;
 		};
 		let (world_positions, world_normals) = transform_points(positions, normals, matrix);
@@ -1884,7 +2144,40 @@ impl MeshBuilder {
 			self.outline_base_positions.extend_from_slice(&world_positions[point_index..point_index + 3]);
 		}
 		MeshBuilder::push_shell_triangles(&mut self.outline_indices, indices, None, start_index, &world_positions, &offsets);
-		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, positions.len() / 3);
+		MeshBuilder::push_skin_values(&mut self.outline_skin_values, joints, weights, vertex_count, start_index as usize);
+		self.push_outline_vertex_values(colors, uvs, depth_offsets, vertex_count);
+	}
+
+	//==============================================================================
+	/// 방금 담은 바깥선 껍데기 점들의 꼭짓점 색, 텍스처 좌표, 깊이 밀기 담기. (껍데기 자리를 담은 뒤 부른다, 원본 pushOutlineVertexValues)
+	/// - 색은 모든 껍데기 점에 담는다. (colors 가 None 이면 흰색, 셋이면 모든 점에 같은 색, 아니면 점마다 셋)
+	/// - 텍스처 좌표와 깊이 밀기는 준 껍데기가 있을 때만 담는다. (값이 None 이고 칸이 비면 아무것도 하지 않는다, 앞 점의 빈자리는 0)
+	//==============================================================================
+	fn push_outline_vertex_values(&mut self, colors: Option<&[f64]>, uvs: Option<&[f64]>, depth_offsets: Option<&[f64]>, vertex_count: usize) {
+		let is_single_color = colors.is_some_and(|colors| colors.len() == 3);
+		for vertex_index in 0..vertex_count {
+			let offset = if is_single_color { 0 } else { vertex_index * 3 };
+			match colors {
+				Some(colors) if offset + 2 < colors.len() => {
+					self.outline_color_values.extend_from_slice(&colors[offset..offset + 3]);
+				}
+				_ => {
+					self.outline_color_values.extend_from_slice(&[1.0, 1.0, 1.0]);
+				}
+			}
+		}
+		let start_vertex = self.outline_positions.len() / 3 - vertex_count;
+		let push_lazy_values = |target: &mut Vec<f64>, values: Option<&[f64]>, size: usize| {
+			if values.is_none() && target.is_empty() {
+				return;
+			}
+			target.resize(target.len().max(start_vertex * size), 0.0);
+			for value_index in 0..vertex_count * size {
+				target.push(values.and_then(|values| values.get(value_index)).copied().unwrap_or(0.0));
+			}
+		};
+		push_lazy_values(&mut self.outline_uv_values, uvs, 2);
+		push_lazy_values(&mut self.outline_depth_values, depth_offsets, 1);
 	}
 
 	//==============================================================================
@@ -1901,9 +2194,9 @@ impl MeshBuilder {
 	}
 
 	//==============================================================================
-	/// 뼈대 번호와 무게 담기. (뼈대가 없으면 담지 않는다)
+	/// 뼈대 번호와 무게 담기. (뼈대가 없으면 담지 않는다, 뼈대 없이 담은 앞 꼭짓점의 빈자리는 0, start_index 는 담을 첫 꼭짓점의 번호)
 	//==============================================================================
-	fn push_skin_values(target: &mut Vec<f64>, joints: Option<&[f64]>, weights: Option<&[f64]>, vertex_count: usize) {
+	fn push_skin_values(target: &mut Vec<f64>, joints: Option<&[f64]>, weights: Option<&[f64]>, vertex_count: usize, start_index: usize) {
 		let (joints, weights) = match (joints, weights) {
 			(Some(joints), Some(weights)) => {
 				(joints, weights)
@@ -1912,6 +2205,7 @@ impl MeshBuilder {
 				return;
 			}
 		};
+		target.resize(target.len().max(start_index * SKIN_FLOAT_COUNT), 0.0);
 		for vertex_index in 0..vertex_count {
 			let offset = vertex_index * 4;
 			target.extend_from_slice(&joints[offset..offset + 4]);
@@ -1939,6 +2233,25 @@ impl MeshBuilder {
 			uv1_data = self.uv1_values.clone();
 			uv1_data.resize(vertex_count * 2, 0.0);
 		}
+		let outline_vertex_count = self.outline_positions.len() / 3;
+		let mut outline_uv_data = Vec::new();
+		if !self.outline_uv_values.is_empty() {
+			outline_uv_data = self.outline_uv_values.clone();
+			outline_uv_data.resize(outline_vertex_count * 2, 0.0);
+		}
+		let mut outline_depth_data = Vec::new();
+		if !self.outline_depth_values.is_empty() {
+			outline_depth_data = self.outline_depth_values.clone();
+			outline_depth_data.resize(outline_vertex_count, 0.0);
+		}
+		let mut skin_data = to_float32_list(&self.skin_values);
+		if !skin_data.is_empty() {
+			skin_data.resize(vertex_count * SKIN_FLOAT_COUNT, 0.0);
+		}
+		let mut outline_skin_data = to_float32_list(&self.outline_skin_values);
+		if !outline_skin_data.is_empty() {
+			outline_skin_data.resize(outline_vertex_count * SKIN_FLOAT_COUNT, 0.0);
+		}
 		let (morph_targets, morph_weights, morph_vertex_range, outline_morph_targets, outline_morph_vertex_range) = self.read_morph_arrays();
 		ToonMeshArrays {
 			vertex_data: to_float32_list(&self.vertices),
@@ -1946,8 +2259,11 @@ impl MeshBuilder {
 			outline_vertex_data: to_float32_list(&self.outline_positions),
 			outline_index_data: self.outline_indices.clone(),
 			outline_base_data: to_float32_list(&self.outline_base_positions),
-			skin_data: to_float32_list(&self.skin_values),
-			outline_skin_data: to_float32_list(&self.outline_skin_values),
+			skin_data,
+			outline_skin_data,
+			outline_color_data: to_float32_list(&self.outline_color_values),
+			outline_depth_data: to_float32_list(&outline_depth_data),
+			outline_uv_data: to_float32_list(&outline_uv_data),
 			skeleton: None,
 			inner_outline_ranges: Vec::new(),
 			inner_body_ranges: Vec::new(),
@@ -2086,6 +2402,7 @@ impl MeshBuilder {
 	//==============================================================================
 	/// 지어 둔 배열 여럿을 옮겨 한 배열로 잇기. (움직이지 않는 조각을 한 메시로, 돌리거나 키우지 않음, 원본 MeshBuilder.combine)
 	/// - 조각마다 배열과 옮김. 자리에 옮김을 더하고 번호에 앞 조각의 꼭짓점 수를 더한다. 바깥선 껍데기와 껍데기 기준 자리, 안쪽 범위도 같이 옮겨 잇는다.
+	///   껍데기의 꼭짓점 색, 텍스처 좌표, 깊이 밀기(outline_color_data, outline_uv_data, outline_depth_data)도 잇는다. (없는 조각의 점은 색이 흰색, 텍스처 좌표와 깊이 밀기는 0)
 	/// - 뼈대는 잇지 않는다. 뼈대가 있는 조각도 쉬는 자세 그대로 움직이지 않는 몸이 된다. 모프 타깃도 잇지 않는다. (쉬는 모양 그대로)
 	///
 	/// # 인자
@@ -2098,6 +2415,11 @@ impl MeshBuilder {
 		let mut combined = ToonMeshArrays::default();
 		let has_uv = piece_list.iter().any(|piece| !piece.arrays.uv_data.is_empty());
 		let has_uv1 = piece_list.iter().any(|piece| !piece.arrays.uv1_data.is_empty());
+		let is_outline_data_given = |data: &[f32], arrays: &ToonMeshArrays, size: usize| -> bool {
+			!data.is_empty() && data.len() >= arrays.outline_vertex_data.len() / 3 * size
+		};
+		let has_outline_uv = piece_list.iter().any(|piece| is_outline_data_given(&piece.arrays.outline_uv_data, piece.arrays, 2));
+		let has_outline_depth = piece_list.iter().any(|piece| is_outline_data_given(&piece.arrays.outline_depth_data, piece.arrays, 1));
 		for piece in piece_list {
 			let arrays = piece.arrays;
 			let offset = piece.offset;
@@ -2126,7 +2448,10 @@ impl MeshBuilder {
 				combined.uv1_data.extend(arrays.uv1_data.iter().take(piece_vertex_count * 2));
 				combined.uv1_data.resize((start_vertex as usize + piece_vertex_count) * 2, 0.0);
 			}
-			combined.material_ranges.extend(arrays.material_ranges.iter().map(|range| ToonMaterialRange { index_start: range.index_start + index_offset, ..range.clone() }));
+			combined.material_ranges.extend(arrays.material_ranges.iter().map(|range| {
+				let index_start = range.index_start + index_offset;
+				ToonMaterialRange { index_start, draw_options: range.draw_options.map(|draw_options| ToonRangeDrawOptions { index_start, ..draw_options }), ..range.clone() }
+			}));
 			let outline_base_data = if arrays.outline_base_data.len() == arrays.outline_vertex_data.len() { &arrays.outline_base_data } else { &arrays.outline_vertex_data };
 			for (point_index, point) in arrays.outline_vertex_data.chunks(3).enumerate() {
 				for axis in 0..point.len() {
@@ -2135,6 +2460,29 @@ impl MeshBuilder {
 				}
 			}
 			combined.outline_index_data.extend(arrays.outline_index_data.iter().map(|index| index + start_outline_vertex));
+			let piece_outline_vertex_count = arrays.outline_vertex_data.len() / 3;
+			if is_outline_data_given(&arrays.outline_color_data, arrays, 3) {
+				combined.outline_color_data.extend_from_slice(&arrays.outline_color_data[..piece_outline_vertex_count * 3]);
+			}
+			else {
+				combined.outline_color_data.resize(combined.outline_color_data.len() + piece_outline_vertex_count * 3, 1.0);
+			}
+			if has_outline_uv {
+				if is_outline_data_given(&arrays.outline_uv_data, arrays, 2) {
+					combined.outline_uv_data.extend_from_slice(&arrays.outline_uv_data[..piece_outline_vertex_count * 2]);
+				}
+				else {
+					combined.outline_uv_data.resize(combined.outline_uv_data.len() + piece_outline_vertex_count * 2, 0.0);
+				}
+			}
+			if has_outline_depth {
+				if is_outline_data_given(&arrays.outline_depth_data, arrays, 1) {
+					combined.outline_depth_data.extend_from_slice(&arrays.outline_depth_data[..piece_outline_vertex_count]);
+				}
+				else {
+					combined.outline_depth_data.resize(combined.outline_depth_data.len() + piece_outline_vertex_count, 0.0);
+				}
+			}
 			combined.inner_outline_ranges.extend(arrays.inner_outline_ranges.iter().map(|(start, count)| (start + outline_index_offset, *count)));
 			combined.inner_body_ranges.extend(arrays.inner_body_ranges.iter().map(|(start, count)| (start + index_offset, *count)));
 		}

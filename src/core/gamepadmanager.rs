@@ -4,109 +4,37 @@
 //!   connect, disconnect, set_callback, update_all_gamepads, is_button_pressed, get_button_value, get_axis_value,
 //!   get_all_connected_gamepads, get_connected_gamepad_count, get_connected_gamepad)과 갱신 규칙은 원본 그대로다.
 //!   (값은 소수점 둘째 자리로 반올림, 축은 0.01 넘게 바뀔 때만 받기, 아날로그 값은 0 보다 클 때만 알리기, 로그 문구)
-//! - 원본은 navigator.getGamepads() 를 읽는다. 웹(wasm32)은 원본처럼 navigator.getGamepads() 를 직접 읽어 브라우저가 주는 버튼과 축을 모두 받고,
-//!   연결과 해제는 원본 engine.js 처럼 gamepadconnected / gamepaddisconnected 로 받는다.
-//!   데스크탑은 gilrs 가 OS 입력(윈도우는 Windows.Gaming.Input)을 읽고, 원본과 같은 W3C Standard Gamepad 꼴
-//!   (버튼 0~16, 축 0~3, 축 Y 는 아래가 양수)의 Gamepad 목록으로 바꾼 뒤 같은 규칙을 돌린다.
+//! - 원본은 navigator.getGamepads() 를 읽는다. 여기서는 갈래마다 읽개 하나(platform::gamepadreader)가 같은 W3C Standard Gamepad 꼴
+//!   (버튼 0~16, 축 0~3, 축 Y 는 아래가 양수)의 Gamepad 목록을 주고, 갱신 규칙은 이 파일이 같이 돌린다.
+//!   - 웹(platform/web/gamepadreader.rs): 원본처럼 navigator.getGamepads() 를 직접 읽는다. 연결과 해제는 gamepadconnected / gamepaddisconnected 로 받는다.
+//!   - 데스크탑(platform/desktop/gamepadreader.rs): gilrs 가 OS 입력을 읽는다. 표준에 없는 단추와 축은 처음 움직인 뒤에 표준 뒤로 붙고, 그러면 그 패드의 상태 칸도 늘린다.
+//!     플레이스테이션 패드의 터치패드 단추, 장치 이름 꼴, 맥의 진동도 거기 적었다.
+//!   - 바깥(platform/external/gamepadreader.rs): 끼운 플랫폼의 read_gamepad_list 를 읽는다.
 //! - 원본과 다른 점:
-//!   - gilrs 기본 필터(데드존, 떨림 거르기)는 끈다. 브라우저처럼 날값을 받고, 데드존은 원본처럼 게임이 건다.
-//!   - 아날로그 버튼(트리거)의 눌림은 크로미엄과 같이 값이 30/255 를 넘을 때다. (gilrs 기본은 0.75 에 눌림, 0.65 에 뗌)
-//!   - 축(햇 스위치)으로 오는 십자키는 버튼 12~15 로 바꾼다. (브라우저가 하는 일)
-//!   - 데스크탑의 버튼은 표준 17개 뒤에 gilrs 가 표준 버튼으로 잇지 못한 단추(매핑에 없는 단추, gilrs 의 C, Z)를, 축은 표준 4개 뒤에
-//!     매핑에 없는 축을 처음 움직인 차례로 붙인다. gilrs 가 장치의 단추 목록을 내주지 않고 한 번이라도 움직인 단추만 알려서, 그 단추를 처음 누른 뒤에야 생긴다.
-//!     버튼이나 축 수가 늘면 그 패드의 상태 칸도 늘린다.
-//!   - 플레이스테이션 패드(소니 054c 의 듀얼쇼크4 05c4, 09cc, 0ba0 와 듀얼센스 0ce6, 0df2, 0e5f)는 크롬(device/gamepad 의 MapperDualshock4, MapperDualSense)처럼
-//!     버튼 18개이고 원시 단추 13번(HID 단추 14)이 TOUCHPAD(17)다. 누르기 전에도 늘 있고, 그 밖의 단추(듀얼센스 마이크 단추)와 축은 붙이지 않는다.
-//!     gilrs 가 SDL 매핑의 touchpad:b13 을 이름 없는 단추(Button::Unknown, misc1 과 같은 이름)로 잇기만 해서, 그 단추의 원시 코드를 플랫폼마다 정해 찾는다.
-//!     (맥 IOKit 단추 쪽의 쓰임 14, 윈도우 Windows.Gaming.Input 의 단추 13번, 리눅스 hid-generic 의 BTN_GAMEPAD + 13)
-//!     리눅스의 hid-sony(커널 4.10 부터), hid-playstation(5.12 부터) 드라이버는 터치패드를 따로 장치로 내고 bcdHID 에 0x8000 을 붙인다.
-//!     그때는 크롬(MapperPs4Ps5)처럼 버튼 17개다. (gilrs 의 uuid 13, 14번째 바이트가 그 판 번호다)
-//!     맥 GameController 의 GCDualSenseGamepad.touchpadButton 도 있지만, GameController 는 패드의 제조사, 제품 번호를 내주지 않아 gilrs 패드와 짝짓지 못해 쓰지 않는다.
-//!   - Gamepad.index 는 데스크탑에서는 gilrs 의 GamepadId 번호다. (처음 붙은 순서로 0 부터, 브라우저 index 와 같은 쓰임) 웹은 브라우저 index 다.
-//!   - Gamepad.id 는 웹에서는 브라우저 id 그대로, 데스크탑에서는 크롬 꼴 "이름 (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)" 로 만든다.
+//!   - Gamepad.index 는 데스크탑에서는 처음 붙은 순서로 0 부터이고, 웹은 브라우저 index, 바깥은 플랫폼이 준 목록의 자리다.
+//!   - Gamepad.id 는 웹에서는 브라우저 id 그대로, 데스크탑에서는 크롬 꼴 "이름 (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)" 이고, 바깥은 플랫폼이 준 이름이다.
 //!   - 콜백의 button 값은 bool 대신 1.0(눌림) / 0.0(뗌) 이다.
-//!   - gilrs(웹은 연결 리스너)는 처음 부를 때(갱신, 진동, 패드 목록 읽기) 만든다. (부르지 않는 엔진과 시험에서는 장치를 열지 않는다)
+//!   - 읽개(데스크탑은 gilrs, 웹은 연결 리스너)는 처음 부를 때(갱신, 진동, 패드 목록 읽기) 만든다. (부르지 않는 엔진과 시험에서는 장치를 열지 않는다)
 //! - get_all_connected_gamepads / get_connected_gamepad 는 원본 navigator.getGamepads() 처럼 부를 때 그 자리에서 읽은 사본을 돌려준다(&self). (데스크탑은 gilrs 사건을 비워 지금 상태,
 //!   그 사이의 연결과 해제는 다음 갱신이 받는다) update_all_gamepads_with_list 로 목록을 넣은 관리자(시험, 다른 입력원)는 넣은 목록을 돌려준다.
 //!   - 더한 것: set_log_enabled (로그 켜고 끄기),
-//!     update_all_gamepads_with_list (gilrs 없이 목록을 넣는 길. 시험이나 다른 입력원)
+//!     update_all_gamepads_with_list (장치 없이 목록을 넣는 길. 시험이나 다른 입력원)
 //!   - 배터리 정보는 원본에 없어 옮기지 않는다.
 //!   - 단추와 축이 바뀔 때마다 찍는 로그는 원본처럼 set_input_log_enabled 로 켜고, 기본은 끔이다. set_log_enabled 는 연결과 해제를 포함한 모든 로그의 큰 스위치다.
 //!   - GamepadKind, read_gamepad_kind: 패드 이름으로 종류(엑스박스, 플레이스테이션, 닌텐도, 그 밖)를 가른다. get_active_gamepad_id 는 마지막 갱신에 단추를 누르거나 축을 크게 기울인 패드다.
-//!   - vibrate(strong_magnitude, weak_magnitude, seconds): 연결된 패드를 모두 떤다.
-//!     데스크탑은 gilrs force feedback(리눅스 evdev, 윈도우 XInput 과 Windows.Gaming.Input)으로 떨고, gilrs 가 진동을 대지 않는 macOS 는
-//!     플랫폼 층(platform/desktop/gamepadhaptics.rs)이 GameController 와 CoreHaptics 로 gilrs 패드와 짝인 컨트롤러를 떤다. (macOS 는 길이나 세기가 0 이면 앞 진동을 멈춘다)
-//!     그래서 gilrs 를 진동을 켠 채 만든다. (데스크탑에서 gilrs 의 진동 스레드 하나가 돈다) 웹은 원본처럼 navigator.getGamepads() 의 vibrationActuator 에 dual-rumble 을 건다.
-//!     첫 갱신(tick) 전에 불러도 그 자리에서 gilrs 를 만들어 떤다. (원본처럼)
+//!   - vibrate(strong_magnitude, weak_magnitude, seconds): 연결된 패드를 모두 떤다. 데스크탑은 gilrs force feedback 과 맥의 CoreHaptics, 웹은 vibrationActuator 의 dual-rumble,
+//!     바깥은 플랫폼의 vibrate_gamepads 다. (macOS 는 길이나 세기가 0 이면 앞 진동을 멈춘다) 첫 갱신(tick) 전에 불러도 그 자리에서 읽개를 만들어 떤다. (원본처럼)
 //==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-use gilrs::{Axis, Button, GilrsBuilder};
+use crate::platform::gamepadreader::GamepadReader;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// W3C Standard Gamepad 의 버튼 수. (0~16)
-const STANDARD_BUTTON_COUNT: usize = 17;
+pub(crate) const STANDARD_BUTTON_COUNT: usize = 17;
 /// W3C Standard Gamepad 의 축 수. (0~3)
-const STANDARD_AXIS_COUNT: usize = 4;
-/// 아날로그 버튼을 눌림으로 보는 값. (크로미엄 GamepadButton::kDefaultButtonPressedThreshold, XInput 트리거 데드존과 같다)
-#[cfg(not(target_arch = "wasm32"))]
-const BUTTON_PRESSED_THRESHOLD: f64 = 30.0 / 255.0;
-/// 축(햇 스위치)으로 오는 십자키를 눌림으로 보는 값.
-#[cfg(not(target_arch = "wasm32"))]
-const DIRECTIONAL_PAD_AXIS_THRESHOLD: f64 = 0.5;
+pub(crate) const STANDARD_AXIS_COUNT: usize = 4;
 /// 축 변화를 받는 최소 폭. (원본: 미세한 떨림을 거르려 0.01 넘는 변화만 받는다)
 const AXIS_CHANGE_THRESHOLD: f64 = 0.01;
-/// 플레이스테이션 패드의 USB 제조사 번호. (소니)
-#[cfg(not(target_arch = "wasm32"))]
-const PLAYSTATION_VENDOR_ID: u16 = 0x054c;
-/// 터치패드 단추를 TOUCHPAD(17) 에 두는 플레이스테이션 패드의 제품 번호. (크롬 gamepad_standard_mappings 가 MapperDualshock4, MapperDualSense 로 잇는 것)
-#[cfg(not(target_arch = "wasm32"))]
-const PLAYSTATION_TOUCHPAD_PRODUCT_ID_LIST: [u16; 6] = [0x05c4, 0x09cc, 0x0ba0, 0x0ce6, 0x0df2, 0x0e5f];
-/// 패드의 원시 단추 목록에서 터치패드의 자리. (크롬 `input.buttons[13]`, SDL 매핑 touchpad:b13)
-#[cfg(not(target_arch = "wasm32"))]
-const PLAYSTATION_TOUCHPAD_RAW_BUTTON_INDEX: u32 = 13;
-/// 맥 IOKit 의 단추 쪽 번호. (kHIDPage_Button, gilrs 의 맥 원시 코드는 쪽 << 16 | 쓰임)
-#[cfg(not(target_arch = "wasm32"))]
-const HID_BUTTON_USAGE_PAGE: u32 = 0x09;
-/// 리눅스 evdev 의 키 사건 종류와 첫 게임패드 단추. (EV_KEY, BTN_GAMEPAD. gilrs 의 리눅스 원시 코드는 종류 << 16 | 코드)
-#[cfg(not(target_arch = "wasm32"))]
-const LINUX_EVENT_KEY_TYPE: u32 = 0x01;
-#[cfg(not(target_arch = "wasm32"))]
-const LINUX_FIRST_GAMEPAD_BUTTON_CODE: u32 = 0x130;
-/// 리눅스 드라이버가 플레이스테이션 패드를 고쳐 잡았다는 표시. (hid-sony, hid-playstation 이 bcdHID 에 붙이는 것, 크롬 kDualshockPatchedBcdHidMask)
-#[cfg(not(target_arch = "wasm32"))]
-const LINUX_PATCHED_HID_VERSION_MASK: u16 = 0x8000;
-
-/// W3C Standard Gamepad 버튼 순서의 gilrs 버튼. (배열 번호가 GamepadButtonCode)
-#[cfg(not(target_arch = "wasm32"))]
-const STANDARD_BUTTON_LIST: [Button; STANDARD_BUTTON_COUNT] = [
-	Button::South,
-	Button::East,
-	Button::West,
-	Button::North,
-	Button::LeftTrigger,
-	Button::RightTrigger,
-	Button::LeftTrigger2,
-	Button::RightTrigger2,
-	Button::Select,
-	Button::Start,
-	Button::LeftThumb,
-	Button::RightThumb,
-	Button::DPadUp,
-	Button::DPadDown,
-	Button::DPadLeft,
-	Button::DPadRight,
-	Button::Mode,
-];
-
-/// W3C Standard Gamepad 축 순서의 gilrs 축과 곱할 부호. (gilrs 의 Y 는 위가 양수, W3C 는 아래가 양수라 뒤집는다)
-#[cfg(not(target_arch = "wasm32"))]
-const STANDARD_AXIS_LIST: [(Axis, f64); STANDARD_AXIS_COUNT] = [
-	(Axis::LeftStickX, 1.0),
-	(Axis::LeftStickY, -1.0),
-	(Axis::RightStickX, 1.0),
-	(Axis::RightStickY, -1.0),
-];
 
 //==============================================================================
 /// 게임패드 아날로그 스틱 식별자. (W3C Standard Gamepad 매핑 규격)
@@ -468,9 +396,9 @@ pub struct GamepadManager {
 	input_event_callback: Option<GamepadInputCallback>,
 	/// 마지막 갱신에 읽은 목록. (navigator.getGamepads() 자리, 번호가 index)
 	gamepad_list: Vec<Option<Gamepad>>,
-	/// gilrs 입력원. (처음 부를 때 만든다. 패드 목록 읽기가 &self 라 RefCell)
+	/// 갈래의 입력원. (처음 부를 때 만든다. 패드 목록 읽기가 &self 라 RefCell)
 	gamepad_reader: RefCell<Option<GamepadReader>>,
-	/// gilrs 를 만들어 봤는지.
+	/// 입력원을 만들어 봤는지.
 	is_gamepad_reader_creation_tried: Cell<bool>,
 	/// update_all_gamepads_with_list 로 목록을 넣었는지. (그러면 장치 대신 넣은 목록을 읽는다)
 	is_external_list_used: bool,
@@ -485,7 +413,7 @@ pub struct GamepadManager {
 impl GamepadManager {
 	//==============================================================================
 	/// 생성.
-	/// - 로그는 켜고 입력 로그는 끈 채 시작한다. 장치(gilrs)는 처음 부를 때 연다.
+	/// - 로그는 켜고 입력 로그는 끈 채 시작한다. 장치는 처음 부를 때 연다.
 	///
 	/// # 돌려줌
 	/// 연결된 패드가 없는 관리자.
@@ -620,7 +548,7 @@ impl GamepadManager {
 
 	//==============================================================================
 	/// 연결된 패드를 모두 떨기. (세기는 0 ~ 1, 무거운 모터와 가벼운 모터, 초)
-	/// - 데스크탑은 gilrs force feedback(macOS 는 GameController 와 CoreHaptics), 웹은 Gamepad.vibrationActuator 의 dual-rumble. 진동을 대지 않는 패드는 건너뛴다.
+	/// - 데스크탑은 gilrs force feedback(macOS 는 GameController 와 CoreHaptics), 웹은 Gamepad.vibrationActuator 의 dual-rumble, 바깥은 ExternalPlatform::vibrate_gamepads. 진동을 대지 않는 패드는 건너뛴다.
 	///
 	/// # 인자
 	/// - `strong_magnitude`: 무거운(낮은 주파수) 모터 세기. (0 ~ 1 로 자르고, 수가 아니면 0)
@@ -660,7 +588,7 @@ impl GamepadManager {
 		};
 		#[cfg(target_arch = "wasm32")]
 		{
-			vibrate_browser_gamepads(clamped_strong_magnitude, clamped_weak_magnitude, duration_milliseconds);
+			crate::platform::gamepadreader::vibrate_browser_gamepads(clamped_strong_magnitude, clamped_weak_magnitude, duration_milliseconds);
 		}
 		#[cfg(not(target_arch = "wasm32"))]
 		{
@@ -672,7 +600,7 @@ impl GamepadManager {
 	}
 
 	//==============================================================================
-	/// 모든 게임패드 갱신. (gilrs 를 읽어 update_all_gamepads_with_list 로 넘긴다)
+	/// 모든 게임패드 갱신. (입력원을 읽어 update_all_gamepads_with_list 와 같은 본문으로 넘긴다)
 	//==============================================================================
 	pub fn update_all_gamepads(&mut self) {
 		self.ensure_gamepad_reader();
@@ -716,7 +644,7 @@ impl GamepadManager {
 	}
 
 	//==============================================================================
-	/// 장치 입력원(gilrs, 웹은 연결 리스너)을 처음 부를 때 만든다.
+	/// 장치 입력원(데스크탑은 gilrs, 웹은 연결 리스너)을 처음 부를 때 만든다.
 	//==============================================================================
 	fn ensure_gamepad_reader(&self) {
 		if !self.is_gamepad_reader_creation_tried.get() {
@@ -745,7 +673,7 @@ impl GamepadManager {
 
 	//==============================================================================
 	/// 주어진 목록으로 모든 게임패드 갱신. (원본 updateAllGamepads 의 본문, 목록 번호가 index)
-	/// - gilrs 없이 상태를 넣을 때 쓴다. (시험, 다른 입력원)
+	/// - 장치 없이 상태를 넣을 때 쓴다. (시험, 다른 입력원)
 	/// - 목록에 새로 나타난 패드는 붙이고 사라진 패드는 놓는다. 값은 소수점 둘째 자리로 반올림하고 바뀐 것만 콜백에 알린다.
 	///
 	/// # 인자
@@ -1129,7 +1057,7 @@ fn round_to_hundredths(value: f64) -> f64 {
 //==============================================================================
 /// 0, -0, NaN 을 0 으로 바꾼다. (원본 `value || 0` 자리)
 //==============================================================================
-fn zero_if_falsy(value: f64) -> f64 {
+pub(crate) fn zero_if_falsy(value: f64) -> f64 {
 	if value == 0.0 || value.is_nan() {
 		0.0
 	}
@@ -1141,7 +1069,7 @@ fn zero_if_falsy(value: f64) -> f64 {
 //==============================================================================
 /// 로그 출력. (원본 console.log 자리. 웹은 브라우저 콘솔, 데스크탑은 표준 오류)
 //==============================================================================
-fn write_log(message: &str) {
+pub(crate) fn write_log(message: &str) {
 	#[cfg(target_arch = "wasm32")]
 	{
 		let message_value = wasm_bindgen::JsValue::from_str(message);
@@ -1154,632 +1082,16 @@ fn write_log(message: &str) {
 }
 
 //==============================================================================
-/// 브라우저 패드 떨기. (원본처럼 navigator.getGamepads() 의 vibrationActuator.playEffect("dual-rumble"), 없으면 건너뛴다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-fn vibrate_browser_gamepads(strong_magnitude: f64, weak_magnitude: f64, duration_milliseconds: u32) {
-	use wasm_bindgen::{JsCast, JsValue};
-	let window = match web_sys::window() {
-		Some(window) => {
-			window
-		}
-		None => {
-			return;
-		}
-	};
-	let navigator = window.navigator();
-	let get_gamepads_function: js_sys::Function = match js_sys::Reflect::get(&navigator, &JsValue::from_str("getGamepads")).ok().and_then(|value| value.dyn_into().ok()) {
-		Some(get_gamepads_function) => {
-			get_gamepads_function
-		}
-		None => {
-			return;
-		}
-	};
-	let gamepad_array: js_sys::Array = match get_gamepads_function.call0(&navigator).ok().and_then(|value| js_sys::Array::try_from(value).ok()) {
-		Some(gamepad_array) => {
-			gamepad_array
-		}
-		None => {
-			return;
-		}
-	};
-	let effect_parameters = js_sys::Object::new();
-	let _ = js_sys::Reflect::set(&effect_parameters, &JsValue::from_str("duration"), &JsValue::from_f64(duration_milliseconds as f64));
-	let _ = js_sys::Reflect::set(&effect_parameters, &JsValue::from_str("strongMagnitude"), &JsValue::from_f64(strong_magnitude as f64));
-	let _ = js_sys::Reflect::set(&effect_parameters, &JsValue::from_str("weakMagnitude"), &JsValue::from_f64(weak_magnitude as f64));
-	for gamepad in gamepad_array.iter() {
-		if gamepad.is_null() || gamepad.is_undefined() {
-			continue;
-		}
-		let vibration_actuator = match js_sys::Reflect::get(&gamepad, &JsValue::from_str("vibrationActuator")) {
-			Ok(vibration_actuator) => {
-				vibration_actuator
-			}
-			Err(_) => {
-				continue;
-			}
-		};
-		if vibration_actuator.is_null() || vibration_actuator.is_undefined() {
-			continue;
-		}
-		let play_effect_function: js_sys::Function = match js_sys::Reflect::get(&vibration_actuator, &JsValue::from_str("playEffect")).ok().and_then(|value| value.dyn_into().ok()) {
-			Some(play_effect_function) => {
-				play_effect_function
-			}
-			None => {
-				continue;
-			}
-		};
-		// 앞 진동이 끝나기 전에 부르면 앞 약속이 거절된다. 이어서 떠는 것이라 흘린다.
-		if let Ok(effect_promise) = play_effect_function.call2(&vibration_actuator, &JsValue::from_str("dual-rumble"), &effect_parameters) {
-			if let Ok(effect_promise) = effect_promise.dyn_into::<js_sys::Promise>() {
-				let ignore_rejection: wasm_bindgen::closure::Closure<dyn FnMut(JsValue)> = wasm_bindgen::closure::Closure::new(|_: JsValue| {
-				});
-				let _ = effect_promise.catch(&ignore_rejection);
-				ignore_rejection.forget();
-			}
-		}
-	}
-}
-
-//==============================================================================
-/// 패드 하나에서 버튼과 축을 읽는 것. (gilrs 패드, 시험용 가짜 패드)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-trait GamepadElementReader {
-	/// 버튼의 눌림과 값.
-	fn read_button(&self, button: Button) -> GamepadButton;
-	/// 축의 값. (gilrs 꼴, Y 는 위가 양수)
-	fn read_axis(&self, axis: Axis) -> f64;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl GamepadElementReader for gilrs::Gamepad<'_> {
-	//==============================================================================
-	/// 버튼 읽기. (gilrs 가 모르는 버튼은 뗀 상태)
-	//==============================================================================
-	fn read_button(&self, button: Button) -> GamepadButton {
-		match self.button_data(button) {
-			Some(button_data) => {
-				GamepadButton {
-					pressed: button_data.is_pressed(),
-					value: button_data.value() as f64,
-				}
-			}
-			None => {
-				GamepadButton {
-					pressed: false,
-					value: 0.0,
-				}
-			}
-		}
-	}
-
-	//==============================================================================
-	/// 축 읽기. (gilrs 가 모르는 축은 0)
-	//==============================================================================
-	fn read_axis(&self, axis: Axis) -> f64 {
-		self.value(axis) as f64
-	}
-}
-
-//==============================================================================
-/// 십자키 버튼에 겹쳐 읽을 축과 방향. (햇 스위치를 축으로 주는 패드. gilrs DPadX 는 오른쪽, DPadY 는 위가 양수)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn get_directional_pad_axis(button_index: usize) -> Option<(Axis, f64)> {
-	match button_index {
-		GamepadButtonCode::DPAD_UP => {
-			Some((Axis::DPadY, 1.0))
-		}
-		GamepadButtonCode::DPAD_DOWN => {
-			Some((Axis::DPadY, -1.0))
-		}
-		GamepadButtonCode::DPAD_LEFT => {
-			Some((Axis::DPadX, -1.0))
-		}
-		GamepadButtonCode::DPAD_RIGHT => {
-			Some((Axis::DPadX, 1.0))
-		}
-		_ => {
-			None
-		}
-	}
-}
-
-//==============================================================================
-/// 패드 하나를 W3C Standard Gamepad 꼴로 읽는다.
-/// - 아날로그 버튼은 값이 30/255 를 넘으면 눌림. 눌린 디지털 버튼의 값은 1.
-/// - 축은 Y 를 뒤집어 아래가 양수가 되게 한다.
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn create_standard_gamepad(index: usize, id: &str, element_reader: &impl GamepadElementReader) -> Gamepad {
-	let mut gamepad = Gamepad::create(index, id);
-	for (button_index, standard_button) in STANDARD_BUTTON_LIST.iter().enumerate() {
-		let raw_button = element_reader.read_button(*standard_button);
-		let mut is_pressed = raw_button.pressed || raw_button.value > BUTTON_PRESSED_THRESHOLD;
-		let mut button_value = raw_button.value.clamp(0.0, 1.0);
-		if let Some((directional_pad_axis, direction)) = get_directional_pad_axis(button_index) {
-			let directional_pad_axis_value = element_reader.read_axis(directional_pad_axis);
-			if directional_pad_axis_value * direction > DIRECTIONAL_PAD_AXIS_THRESHOLD {
-				is_pressed = true;
-			}
-		}
-		if is_pressed && button_value <= 0.0 {
-			button_value = 1.0;
-		}
-		gamepad.buttons[button_index] = GamepadButton {
-			pressed: is_pressed,
-			value: button_value,
-		};
-	}
-	for (axis_index, (standard_axis, direction)) in STANDARD_AXIS_LIST.iter().enumerate() {
-		let axis_value = element_reader.read_axis(*standard_axis) * direction;
-		gamepad.axes[axis_index] = zero_if_falsy(axis_value);
-	}
-	gamepad
-}
-
-//==============================================================================
-/// 데스크탑 패드 이름. (크롬 id 꼴. 게임이 "054c" 같은 제조사 번호로 패드 종류를 가른다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn create_desktop_gamepad_identifier(gamepad_name: &str, vendor_id: Option<u16>, product_id: Option<u16>) -> String {
-	match (vendor_id, product_id) {
-		(Some(vendor_id), Some(product_id)) => {
-			format!("{} (STANDARD GAMEPAD Vendor: {:04x} Product: {:04x})", gamepad_name, vendor_id, product_id)
-		}
-		_ => {
-			format!("{} (STANDARD GAMEPAD)", gamepad_name)
-		}
-	}
-}
-
-//==============================================================================
-/// gilrs 패드를 Gamepad 로. (표준 17 버튼, 4 축)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn create_gamepad_from_gilrs(gamepad_id: gilrs::GamepadId, gilrs_gamepad: &gilrs::Gamepad) -> Gamepad {
-	let index = usize::from(gamepad_id);
-	let vendor_id = gilrs_gamepad.vendor_id();
-	let product_id = gilrs_gamepad.product_id();
-	let id = create_desktop_gamepad_identifier(gilrs_gamepad.name(), vendor_id, product_id);
-	let mut gamepad = create_standard_gamepad(index, &id, gilrs_gamepad);
-	gamepad.connected = gilrs_gamepad.is_connected();
-	gamepad
-}
-
-//==============================================================================
-/// gilrs 의 단추 코드가 표준 버튼 뒤에 붙일 단추인지. (매핑에 없거나 표준 17 개가 아닌 gilrs 단추, 축으로 매핑된 것은 아니다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn is_extra_button_code(gilrs_gamepad: &gilrs::Gamepad, code: gilrs::ev::Code) -> bool {
-	match gilrs_gamepad.axis_or_btn_name(code) {
-		None => {
-			true
-		}
-		Some(gilrs::ev::AxisOrBtn::Btn(button)) => {
-			!STANDARD_BUTTON_LIST.contains(&button)
-		}
-		Some(gilrs::ev::AxisOrBtn::Axis(_)) => {
-			false
-		}
-	}
-}
-
-//==============================================================================
-/// gilrs 의 축 코드가 표준 축 뒤에 붙일 축인지. (매핑에 없는 축, 트리거와 십자키 축은 버튼으로 읽으므로 아니다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn is_extra_axis_code(gilrs_gamepad: &gilrs::Gamepad, code: gilrs::ev::Code) -> bool {
-	match gilrs_gamepad.axis_or_btn_name(code) {
-		None => {
-			true
-		}
-		Some(gilrs::ev::AxisOrBtn::Axis(axis)) => {
-			axis == Axis::Unknown
-		}
-		Some(gilrs::ev::AxisOrBtn::Btn(_)) => {
-			false
-		}
-	}
-}
-
-//==============================================================================
 /// 입력원에서 이번 갱신에 읽은 것.
 //==============================================================================
 #[derive(Default)]
-struct GamepadReadResult {
+pub(crate) struct GamepadReadResult {
 	/// 이번에 붙은 패드 index.
-	connected_gamepad_index_list: Vec<usize>,
+	pub(crate) connected_gamepad_index_list: Vec<usize>,
 	/// 이번에 떨어진 패드 index.
-	disconnected_gamepad_index_list: Vec<usize>,
+	pub(crate) disconnected_gamepad_index_list: Vec<usize>,
 	/// 연결된 패드 목록. (번호가 index, 빈 칸은 None)
-	gamepad_list: Vec<Option<Gamepad>>,
-}
-
-//==============================================================================
-/// gilrs 입력원. (데스크탑, gilrs 를 들고 W3C 꼴 목록을 만든다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-struct GamepadReader {
-	gilrs: gilrs::Gilrs,
-	/// 떨고 있는 진동과 끝나는 때. (gilrs 는 효과 손잡이를 놓으면 바로 멈추므로 끝날 때까지 든다)
-	vibration_effect_list: Vec<(gilrs::ff::Effect, web_time::Instant)>,
-	/// 패드 index 마다 표준 버튼 뒤에 붙인 단추 코드. (처음 움직인 차례, 번호가 17 부터의 버튼 번호)
-	extra_button_code_table: HashMap<usize, Vec<gilrs::ev::Code>>,
-	/// 패드 index 마다 표준 축 뒤에 붙인 축 코드. (처음 움직인 차례, 번호가 4 부터의 축 번호)
-	extra_axis_code_table: HashMap<usize, Vec<gilrs::ev::Code>>,
-	/// 다음 갱신에 넘길 연결과 해제. (목록을 그 자리에서 읽을 때 비운 사건)
-	pending_read_result: GamepadReadResult,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl GamepadReader {
-	//==============================================================================
-	/// 생성. (기본 필터는 끄고 진동은 켠다. 게임패드를 모르는 플랫폼이면 패드가 없는 것처럼 돈다)
-	//==============================================================================
-	fn create() -> Option<GamepadReader> {
-		let gilrs_builder = GilrsBuilder::new().with_default_filters(false).with_force_feedback(true);
-		match gilrs_builder.build() {
-			Ok(gilrs) => {
-				Some(GamepadReader::from_gilrs(gilrs))
-			}
-			Err(gilrs::Error::NotImplemented(gilrs)) => {
-				write_log("[GamepadManager] 이 플랫폼은 게임패드를 지원하지 않습니다.");
-				Some(GamepadReader::from_gilrs(gilrs))
-			}
-			Err(error) => {
-				write_log(&format!("[GamepadManager] gilrs 를 만들지 못했습니다: {}", error));
-				None
-			}
-		}
-	}
-
-	//==============================================================================
-	/// gilrs 로 만들기.
-	//==============================================================================
-	fn from_gilrs(gilrs: gilrs::Gilrs) -> GamepadReader {
-		GamepadReader {
-			gilrs,
-			vibration_effect_list: Vec::new(),
-			extra_button_code_table: HashMap::new(),
-			extra_axis_code_table: HashMap::new(),
-			pending_read_result: GamepadReadResult::default(),
-		}
-	}
-
-	//==============================================================================
-	/// 연결된 패드를 모두 떨기. (macOS: gilrs 패드의 OS 이름을 연결 차례로 넘겨 플랫폼 층이 짝인 GCController 를 떤다)
-	//==============================================================================
-	#[cfg(target_os = "macos")]
-	fn vibrate(&mut self, strong_magnitude: f64, weak_magnitude: f64, duration_milliseconds: u32) {
-		let gamepad_name_list: Vec<String> = self.gilrs.gamepads().map(|(_, gilrs_gamepad)| gilrs_gamepad.os_name().to_string()).collect();
-		crate::platform::vibrate_gamepads(&gamepad_name_list, strong_magnitude, weak_magnitude, duration_milliseconds);
-	}
-
-	//==============================================================================
-	/// 진동을 대는 연결된 패드를 모두 떨기. (gilrs force feedback, 무거운 모터 Strong 과 가벼운 모터 Weak)
-	//==============================================================================
-	#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-	fn vibrate(&mut self, strong_magnitude: f64, weak_magnitude: f64, duration_milliseconds: u32) {
-		use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
-		let gamepad_id_list: Vec<gilrs::GamepadId> = self.gilrs.gamepads().filter(|(_, gilrs_gamepad)| gilrs_gamepad.is_ff_supported()).map(|(gamepad_id, _)| gamepad_id).collect();
-		if gamepad_id_list.is_empty() || duration_milliseconds == 0 {
-			return;
-		}
-		let play_ticks = Ticks::from_ms(duration_milliseconds);
-		let scheduling = Replay {
-			play_for: play_ticks,
-			..Default::default()
-		};
-		let strong_effect = BaseEffect {
-			kind: BaseEffectType::Strong { magnitude: (strong_magnitude * u16::MAX as f64) as u16 },
-			scheduling,
-			..Default::default()
-		};
-		let weak_effect = BaseEffect {
-			kind: BaseEffectType::Weak { magnitude: (weak_magnitude * u16::MAX as f64) as u16 },
-			scheduling,
-			..Default::default()
-		};
-		let effect_result = EffectBuilder::new().add_effect(strong_effect).add_effect(weak_effect).gamepads(&gamepad_id_list).repeat(Repeat::For(play_ticks)).finish(&mut self.gilrs);
-		match effect_result {
-			Ok(effect) => {
-				if effect.play().is_ok() {
-					let end_instant = web_time::Instant::now() + std::time::Duration::from_millis(duration_milliseconds as u64);
-					self.vibration_effect_list.push((effect, end_instant));
-				}
-			}
-			Err(error) => {
-				write_log(&format!("[GamepadManager] 진동을 만들지 못했습니다: {}", error));
-			}
-		}
-	}
-
-	//==============================================================================
-	/// 지금 목록 읽기. (이벤트를 비워야 gilrs 의 상태가 갱신된다, 연결과 해제는 다음 read_gamepads 에 넘긴다, 끝난 진동은 놓는다)
-	//==============================================================================
-	fn read_gamepad_list(&mut self) -> Vec<Option<Gamepad>> {
-		let now = web_time::Instant::now();
-		self.vibration_effect_list.retain(|(_, end_instant)| *end_instant > now);
-		while let Some(event) = self.gilrs.next_event() {
-			let hardware_index = usize::from(event.id);
-			match event.event {
-				gilrs::EventType::Connected => {
-					self.pending_read_result.connected_gamepad_index_list.push(hardware_index);
-				}
-				gilrs::EventType::Disconnected => {
-					self.pending_read_result.disconnected_gamepad_index_list.push(hardware_index);
-					self.extra_button_code_table.remove(&hardware_index);
-					self.extra_axis_code_table.remove(&hardware_index);
-					#[cfg(target_os = "macos")]
-					{
-						crate::platform::release_disconnected_gamepad_haptics();
-					}
-				}
-				_ => {
-				}
-			}
-		}
-		let mut gamepad_list: Vec<Option<Gamepad>> = Vec::new();
-		for (gamepad_id, gilrs_gamepad) in self.gilrs.gamepads() {
-			let mut gamepad = create_gamepad_from_gilrs(gamepad_id, &gilrs_gamepad);
-			let hardware_index = gamepad.index;
-			append_extra_elements(&mut self.extra_button_code_table, &mut self.extra_axis_code_table, &mut gamepad, &gilrs_gamepad);
-			if gamepad_list.len() <= hardware_index {
-				gamepad_list.resize(hardware_index + 1, None);
-			}
-			gamepad_list[hardware_index] = Some(gamepad);
-		}
-		gamepad_list
-	}
-
-	//==============================================================================
-	/// 갱신 읽기. (지금 목록과, 지난 갱신 뒤의 연결과 해제)
-	//==============================================================================
-	fn read_gamepads(&mut self) -> GamepadReadResult {
-		let gamepad_list = self.read_gamepad_list();
-		let mut read_result = std::mem::take(&mut self.pending_read_result);
-		read_result.gamepad_list = gamepad_list;
-		read_result
-	}
-}
-
-//==============================================================================
-/// 플레이스테이션 패드의 터치패드 단추 자리. (크롬 MapperDualshock4, MapperDualSense, MapperPs4Ps5)
-/// - 플레이스테이션 패드가 아니면 None. 맞으면 Some 이고, 안의 값은 터치패드 단추의 gilrs 원시 코드(Code::into_u32)다. 터치패드 단추가 없는 장치면 Some(None).
-/// - operating_system 은 std::env::consts::OS 꼴이다. (시험이 플랫폼마다 부른다) hid_version 은 gilrs uuid 의 판 번호(리눅스 input_id.version, bcdHID)다.
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn find_playstation_touchpad_code(operating_system: &str, vendor_id: Option<u16>, product_id: Option<u16>, hid_version: u16) -> Option<Option<u32>> {
-	if vendor_id != Some(PLAYSTATION_VENDOR_ID) {
-		return None;
-	}
-	if !product_id.map(|product_id| PLAYSTATION_TOUCHPAD_PRODUCT_ID_LIST.contains(&product_id)).unwrap_or(false) {
-		return None;
-	}
-	match operating_system {
-		"macos" => {
-			// IOKit 단추 쪽의 쓰임은 1 부터다. (gilrs 가 쓰임 차례로 단추 목록을 지어 b13 이 쓰임 14)
-			Some(Some((HID_BUTTON_USAGE_PAGE << 16) | (PLAYSTATION_TOUCHPAD_RAW_BUTTON_INDEX + 1)))
-		}
-		"windows" => {
-			// Windows.Gaming.Input RawGameController 의 단추 번호. (gilrs 의 단추 종류는 0)
-			Some(Some(PLAYSTATION_TOUCHPAD_RAW_BUTTON_INDEX))
-		}
-		"linux" => {
-			if (hid_version & LINUX_PATCHED_HID_VERSION_MASK) != 0 {
-				return Some(None);
-			}
-			// hid-generic 은 게임패드 HID 단추 n 을 BTN_GAMEPAD + n - 1 로 낸다. (gilrs 와 joydev 가 코드 차례로 단추 목록을 지어 b13 이 BTN_GAMEPAD + 13)
-			Some(Some((LINUX_EVENT_KEY_TYPE << 16) | (LINUX_FIRST_GAMEPAD_BUTTON_CODE + PLAYSTATION_TOUCHPAD_RAW_BUTTON_INDEX)))
-		}
-		_ => {
-			None
-		}
-	}
-}
-
-//==============================================================================
-/// gilrs uuid 의 판 번호. (SDL GUID 꼴, 13, 14번째 바이트가 작은 쪽부터의 판 번호)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn read_uuid_version(uuid: &[u8; 16]) -> u16 {
-	u16::from_le_bytes([uuid[12], uuid[13]])
-}
-
-//==============================================================================
-/// gilrs 단추 상태를 W3C 버튼으로. (표준 버튼처럼 값이 30/255 를 넘으면 눌림, 눌린 디지털 단추의 값은 1)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn convert_button_data(button_data: Option<&gilrs::ev::state::ButtonData>) -> GamepadButton {
-	let (raw_pressed, raw_value) = match button_data {
-		Some(button_data) => {
-			(button_data.is_pressed(), button_data.value())
-		}
-		None => {
-			(false, 0.0)
-		}
-	};
-	let is_pressed = raw_pressed || raw_value > BUTTON_PRESSED_THRESHOLD as f32;
-	let mut button_value = raw_value.clamp(0.0, 1.0);
-	if is_pressed && button_value <= 0.0 {
-		button_value = 1.0;
-	}
-	GamepadButton {
-		pressed: is_pressed,
-		value: button_value as f64,
-	}
-}
-
-//==============================================================================
-/// 표준 버튼과 축 뒤에 gilrs 가 알린 나머지 단추와 축 붙이기. (처음 움직인 차례로 번호를 매겨 그 뒤로는 번호가 바뀌지 않는다)
-/// - 단추는 표준 버튼처럼 값이 30/255 를 넘으면 눌림, 눌린 디지털 단추의 값은 1 이다.
-/// - 플레이스테이션 패드는 크롬처럼 터치패드 단추 하나만 TOUCHPAD(17) 에 붙인다. (누른 적이 없으면 뗀 상태, 터치패드가 없는 장치면 붙이지 않는다)
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-fn append_extra_elements(extra_button_code_table: &mut HashMap<usize, Vec<gilrs::ev::Code>>, extra_axis_code_table: &mut HashMap<usize, Vec<gilrs::ev::Code>>, gamepad: &mut Gamepad, gilrs_gamepad: &gilrs::Gamepad) {
-	let gamepad_state = gilrs_gamepad.state();
-	let hid_version = read_uuid_version(&gilrs_gamepad.uuid());
-	if let Some(touchpad_code_value) = find_playstation_touchpad_code(std::env::consts::OS, gilrs_gamepad.vendor_id(), gilrs_gamepad.product_id(), hid_version) {
-		if let Some(touchpad_code_value) = touchpad_code_value {
-			let touchpad_button_data = gamepad_state.buttons().find(|(code, _)| code.into_u32() == touchpad_code_value).map(|(_, button_data)| button_data);
-			gamepad.buttons.push(convert_button_data(touchpad_button_data));
-		}
-		return;
-	}
-	let extra_button_code_list = extra_button_code_table.entry(gamepad.index).or_default();
-	let mut new_button_code_list: Vec<gilrs::ev::Code> = gamepad_state.buttons().map(|(code, _)| code).filter(|code| is_extra_button_code(gilrs_gamepad, *code) && !extra_button_code_list.contains(code)).collect();
-	new_button_code_list.sort_by_key(|code| code.into_u32());
-	extra_button_code_list.extend(new_button_code_list);
-	for code in extra_button_code_list.iter() {
-		gamepad.buttons.push(convert_button_data(gamepad_state.button_data(*code)));
-	}
-	let extra_axis_code_list = extra_axis_code_table.entry(gamepad.index).or_default();
-	let mut new_axis_code_list: Vec<gilrs::ev::Code> = gamepad_state.axes().map(|(code, _)| code).filter(|code| is_extra_axis_code(gilrs_gamepad, *code) && !extra_axis_code_list.contains(code)).collect();
-	new_axis_code_list.sort_by_key(|code| code.into_u32());
-	extra_axis_code_list.extend(new_axis_code_list);
-	for code in extra_axis_code_list.iter() {
-		let axis_value = gamepad_state.axis_data(*code).map(|axis_data| axis_data.value()).unwrap_or(0.0);
-		gamepad.axes.push(zero_if_falsy(axis_value as f64));
-	}
-}
-
-//==============================================================================
-/// 브라우저 입력원. (웹, 원본처럼 navigator.getGamepads() 를 직접 읽는다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-struct GamepadReader {
-	/// gamepadconnected / gamepaddisconnected 로 받은 패드 index 와 붙었는지. (리스너가 넣고 읽을 때 꺼낸다)
-	connection_event_list: std::rc::Rc<std::cell::RefCell<Vec<(usize, bool)>>>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl GamepadReader {
-	//==============================================================================
-	/// 생성. (원본 engine.js 처럼 창에 gamepadconnected / gamepaddisconnected 리스너를 단다. 리스너는 페이지가 살아 있는 동안 산다)
-	//==============================================================================
-	fn create() -> Option<GamepadReader> {
-		use wasm_bindgen::JsCast;
-		let window = web_sys::window()?;
-		let connection_event_list: std::rc::Rc<std::cell::RefCell<Vec<(usize, bool)>>> = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-		for (event_name, is_connected) in [("gamepadconnected", true), ("gamepaddisconnected", false)] {
-			let connection_event_list_for_listener = connection_event_list.clone();
-			let connection_listener: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)> = wasm_bindgen::closure::Closure::new(move |event: web_sys::Event| {
-				let gamepad = js_sys::Reflect::get(&event, &wasm_bindgen::JsValue::from_str("gamepad")).unwrap_or(wasm_bindgen::JsValue::NULL);
-				if let Some(hardware_index) = js_sys::Reflect::get(&gamepad, &wasm_bindgen::JsValue::from_str("index")).ok().and_then(|value| value.as_f64()) {
-					connection_event_list_for_listener.borrow_mut().push((hardware_index as usize, is_connected));
-				}
-			});
-			if window.add_event_listener_with_callback(event_name, connection_listener.as_ref().unchecked_ref()).is_err() {
-				write_log(&format!("[GamepadManager] {} 리스너를 달지 못했습니다.", event_name));
-			}
-			connection_listener.forget();
-		}
-		Some(GamepadReader {
-			connection_event_list,
-		})
-	}
-
-	//==============================================================================
-	/// 읽기. (연결 이벤트를 꺼내고, navigator.getGamepads() 의 패드마다 index, id, connected, 버튼 모두, 축 모두를 그대로 옮긴다)
-	//==============================================================================
-	fn read_gamepads(&mut self) -> GamepadReadResult {
-		let mut read_result = GamepadReadResult::default();
-		for (hardware_index, is_connected) in self.connection_event_list.borrow_mut().drain(..) {
-			if is_connected {
-				read_result.connected_gamepad_index_list.push(hardware_index);
-			}
-			else {
-				read_result.disconnected_gamepad_index_list.push(hardware_index);
-			}
-		}
-		read_result.gamepad_list = self.read_gamepad_list();
-		read_result
-	}
-
-	//==============================================================================
-	/// 지금 목록 읽기. (navigator.getGamepads(), 번호가 index)
-	//==============================================================================
-	fn read_gamepad_list(&mut self) -> Vec<Option<Gamepad>> {
-		let mut gamepad_list: Vec<Option<Gamepad>> = Vec::new();
-		for gamepad in read_browser_gamepads().into_iter().flatten() {
-			let hardware_index = gamepad.index;
-			if gamepad_list.len() <= hardware_index {
-				gamepad_list.resize(hardware_index + 1, None);
-			}
-			gamepad_list[hardware_index] = Some(gamepad);
-		}
-		gamepad_list
-	}
-}
-
-//==============================================================================
-/// navigator.getGamepads() 읽기. (빈 칸은 None, 브라우저가 주는 버튼과 축을 모두 옮긴다)
-//==============================================================================
-#[cfg(target_arch = "wasm32")]
-fn read_browser_gamepads() -> Vec<Option<Gamepad>> {
-	use wasm_bindgen::{JsCast, JsValue};
-	let mut gamepad_list: Vec<Option<Gamepad>> = Vec::new();
-	let navigator = match web_sys::window() {
-		Some(window) => {
-			window.navigator()
-		}
-		None => {
-			return gamepad_list;
-		}
-	};
-	let get_gamepads_function: js_sys::Function = match js_sys::Reflect::get(&navigator, &JsValue::from_str("getGamepads")).ok().and_then(|value| value.dyn_into().ok()) {
-		Some(get_gamepads_function) => {
-			get_gamepads_function
-		}
-		None => {
-			return gamepad_list;
-		}
-	};
-	let gamepad_array: js_sys::Array = match get_gamepads_function.call0(&navigator).ok().and_then(|value| js_sys::Array::try_from(value).ok()) {
-		Some(gamepad_array) => {
-			gamepad_array
-		}
-		None => {
-			return gamepad_list;
-		}
-	};
-	let read_property = |object: &JsValue, name: &str| -> JsValue {
-		js_sys::Reflect::get(object, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
-	};
-	for browser_gamepad in gamepad_array.iter() {
-		if browser_gamepad.is_null() || browser_gamepad.is_undefined() {
-			gamepad_list.push(None);
-			continue;
-		}
-		let index = read_property(&browser_gamepad, "index").as_f64().unwrap_or(0.0) as usize;
-		let id = read_property(&browser_gamepad, "id").as_string().unwrap_or_default();
-		let mut gamepad = Gamepad {
-			index,
-			id,
-			connected: read_property(&browser_gamepad, "connected").as_bool().unwrap_or(false),
-			buttons: Vec::new(),
-			axes: Vec::new(),
-		};
-		if let Ok(button_array) = read_property(&browser_gamepad, "buttons").dyn_into::<js_sys::Array>() {
-			for browser_button in button_array.iter() {
-				gamepad.buttons.push(GamepadButton {
-					pressed: read_property(&browser_button, "pressed").as_bool().unwrap_or(false),
-					value: read_property(&browser_button, "value").as_f64().unwrap_or(0.0) as f64,
-				});
-			}
-		}
-		if let Ok(axis_array) = read_property(&browser_gamepad, "axes").dyn_into::<js_sys::Array>() {
-			for axis_value in axis_array.iter() {
-				gamepad.axes.push(axis_value.as_f64().unwrap_or(0.0) as f64);
-			}
-		}
-		gamepad_list.push(Some(gamepad));
-	}
-	gamepad_list
+	pub(crate) gamepad_list: Vec<Option<Gamepad>>,
 }
 
 #[cfg(test)]
@@ -1792,172 +1104,12 @@ mod tests {
 	type ReceivedInputEvent = (usize, GamepadInputType, usize, f64);
 
 	//==============================================================================
-	/// 시험용 가짜 패드. (눌린 버튼과 값, 축 값을 직접 준다)
-	//==============================================================================
-	struct TestElementReader {
-		button_list: Vec<(Button, GamepadButton)>,
-		axis_list: Vec<(Axis, f64)>,
-	}
-
-	impl GamepadElementReader for TestElementReader {
-		//==============================================================================
-		/// 버튼 읽기.
-		//==============================================================================
-		fn read_button(&self, button: Button) -> GamepadButton {
-			for (listed_button, listed_state) in self.button_list.iter() {
-				if *listed_button == button {
-					return *listed_state;
-				}
-			}
-			GamepadButton {
-				pressed: false,
-				value: 0.0,
-			}
-		}
-
-		//==============================================================================
-		/// 축 읽기.
-		//==============================================================================
-		fn read_axis(&self, axis: Axis) -> f64 {
-			for (listed_axis, listed_value) in self.axis_list.iter() {
-				if *listed_axis == axis {
-					return *listed_value;
-				}
-			}
-			0.0
-		}
-	}
-
-	//==============================================================================
-	/// 가짜 패드에서 버튼 하나만 디지털로 눌러 읽는다.
-	//==============================================================================
-	fn read_with_pressed_button(button: Button) -> Gamepad {
-		let element_reader = TestElementReader {
-			button_list: vec![(button, GamepadButton { pressed: true, value: 1.0 })],
-			axis_list: Vec::new(),
-		};
-		create_standard_gamepad(0, "test", &element_reader)
-	}
-
-	//==============================================================================
-	/// 시험용 관리자. (gilrs 없이, 로그 끔)
+	/// 시험용 관리자. (장치 없이, 로그 끔)
 	//==============================================================================
 	fn create_test_manager() -> GamepadManager {
 		let mut gamepad_manager = GamepadManager::new();
 		gamepad_manager.set_log_enabled(false);
 		gamepad_manager
-	}
-
-	//==============================================================================
-	/// gilrs 버튼이 W3C 번호(원본 GamepadButtonCode)로 간다.
-	//==============================================================================
-	#[test]
-	fn button_index_mapping() {
-		let expected_mapping_list = [
-			(Button::South, GamepadButtonCode::A_CROSS),
-			(Button::East, GamepadButtonCode::B_CIRCLE),
-			(Button::West, GamepadButtonCode::X_SQUARE),
-			(Button::North, GamepadButtonCode::Y_TRIANGLE),
-			(Button::LeftTrigger, GamepadButtonCode::L1),
-			(Button::RightTrigger, GamepadButtonCode::R1),
-			(Button::LeftTrigger2, GamepadButtonCode::L2),
-			(Button::RightTrigger2, GamepadButtonCode::R2),
-			(Button::Select, GamepadButtonCode::SHARE_VIEW),
-			(Button::Start, GamepadButtonCode::OPTIONS_MENU),
-			(Button::LeftThumb, GamepadButtonCode::L3),
-			(Button::RightThumb, GamepadButtonCode::R3),
-			(Button::DPadUp, GamepadButtonCode::DPAD_UP),
-			(Button::DPadDown, GamepadButtonCode::DPAD_DOWN),
-			(Button::DPadLeft, GamepadButtonCode::DPAD_LEFT),
-			(Button::DPadRight, GamepadButtonCode::DPAD_RIGHT),
-			(Button::Mode, GamepadButtonCode::HOME_PS),
-		];
-		assert_eq!(expected_mapping_list.len(), STANDARD_BUTTON_COUNT);
-		for (button, expected_button_index) in expected_mapping_list {
-			let gamepad = read_with_pressed_button(button);
-			assert_eq!(gamepad.buttons.len(), STANDARD_BUTTON_COUNT);
-			for (button_index, gamepad_button) in gamepad.buttons.iter().enumerate() {
-				let is_expected_pressed = button_index == expected_button_index;
-				assert_eq!(gamepad_button.pressed, is_expected_pressed, "{:?} -> {}", button, button_index);
-			}
-		}
-		assert_eq!(GamepadTriggerCode::L2, GamepadButtonCode::L2);
-		assert_eq!(GamepadTriggerCode::R2, GamepadButtonCode::R2);
-	}
-
-	//==============================================================================
-	/// 축은 W3C 순서이고 Y 는 아래가 양수다.
-	//==============================================================================
-	#[test]
-	fn axis_index_mapping() {
-		let element_reader = TestElementReader {
-			button_list: Vec::new(),
-			axis_list: vec![(Axis::LeftStickX, -0.25), (Axis::LeftStickY, 0.5), (Axis::RightStickX, 0.75), (Axis::RightStickY, -1.0)],
-		};
-		let gamepad = create_standard_gamepad(3, "test", &element_reader);
-		assert_eq!(gamepad.index, 3);
-		assert_eq!(gamepad.axes.len(), STANDARD_AXIS_COUNT);
-		assert_eq!(gamepad.axes[GamepadAnalogStickCode::LEFT_X], -0.25);
-		assert_eq!(gamepad.axes[GamepadAnalogStickCode::LEFT_Y], -0.5);
-		assert_eq!(gamepad.axes[GamepadAnalogStickCode::RIGHT_X], 0.75);
-		assert_eq!(gamepad.axes[GamepadAnalogStickCode::RIGHT_Y], 1.0);
-
-		// 가만히 있는 Y 축은 -0 이 아니라 0.
-		let resting_reader = TestElementReader {
-			button_list: Vec::new(),
-			axis_list: Vec::new(),
-		};
-		let resting_gamepad = create_standard_gamepad(0, "test", &resting_reader);
-		assert!(resting_gamepad.axes[GamepadAnalogStickCode::LEFT_Y].is_sign_positive());
-	}
-
-	//==============================================================================
-	/// 트리거는 값이 30/255 를 넘으면 눌림이고 값은 그대로 간다.
-	//==============================================================================
-	#[test]
-	fn trigger_pressed_threshold() {
-		let element_reader = TestElementReader {
-			button_list: vec![
-				(Button::LeftTrigger2, GamepadButton { pressed: false, value: 0.1 }),
-				(Button::RightTrigger2, GamepadButton { pressed: false, value: 0.2 }),
-			],
-			axis_list: Vec::new(),
-		};
-		let gamepad = create_standard_gamepad(0, "test", &element_reader);
-		let left_trigger = gamepad.buttons[GamepadButtonCode::L2];
-		let right_trigger = gamepad.buttons[GamepadButtonCode::R2];
-		assert!(!left_trigger.pressed);
-		assert_eq!(left_trigger.value, 0.1);
-		assert!(right_trigger.pressed);
-		assert_eq!(right_trigger.value, 0.2);
-	}
-
-	//==============================================================================
-	/// 축(햇 스위치)으로 오는 십자키는 버튼 12~15 가 된다.
-	//==============================================================================
-	#[test]
-	fn directional_pad_from_hat_axis() {
-		let element_reader = TestElementReader {
-			button_list: Vec::new(),
-			axis_list: vec![(Axis::DPadX, -1.0), (Axis::DPadY, 1.0)],
-		};
-		let gamepad = create_standard_gamepad(0, "test", &element_reader);
-		assert!(gamepad.buttons[GamepadButtonCode::DPAD_LEFT].pressed);
-		assert_eq!(gamepad.buttons[GamepadButtonCode::DPAD_LEFT].value, 1.0);
-		assert!(gamepad.buttons[GamepadButtonCode::DPAD_UP].pressed);
-		assert!(!gamepad.buttons[GamepadButtonCode::DPAD_RIGHT].pressed);
-		assert!(!gamepad.buttons[GamepadButtonCode::DPAD_DOWN].pressed);
-	}
-
-	//==============================================================================
-	/// 데스크탑 패드 이름은 크롬 id 꼴이다.
-	//==============================================================================
-	#[test]
-	fn desktop_gamepad_identifier() {
-		let play_station_identifier = create_desktop_gamepad_identifier("Wireless Controller", Some(0x054c), Some(0x09cc));
-		assert_eq!(play_station_identifier, "Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 09cc)");
-		let unknown_identifier = create_desktop_gamepad_identifier("Pad", None, None);
-		assert_eq!(unknown_identifier, "Pad (STANDARD GAMEPAD)");
 	}
 
 	//==============================================================================
@@ -2049,27 +1201,6 @@ mod tests {
 		assert!(gamepad_manager.is_button_pressed(0, GamepadButtonCode::TOUCHPAD));
 		assert!(gamepad_manager.is_button_just_pressed(0, GamepadButtonCode::TOUCHPAD));
 		assert_eq!(gamepad_manager.get_axis_value(0, 4), 0.5);
-	}
-
-	//==============================================================================
-	/// 플레이스테이션 패드의 터치패드 단추 자리. (크롬 MapperDualshock4, MapperDualSense 의 `input.buttons[13]`, 리눅스 고친 드라이버는 MapperPs4Ps5 라 없음)
-	//==============================================================================
-	#[test]
-	fn playstation_touchpad_code() {
-		let dual_sense_product_id = Some(0x0ce6);
-		let sony_vendor_id = Some(0x054c);
-		assert_eq!(find_playstation_touchpad_code("macos", sony_vendor_id, dual_sense_product_id, 0), Some(Some(0x0009_000e)));
-		assert_eq!(find_playstation_touchpad_code("windows", sony_vendor_id, Some(0x09cc), 0), Some(Some(13)));
-		assert_eq!(find_playstation_touchpad_code("linux", sony_vendor_id, Some(0x05c4), 0x0111), Some(Some(0x0001_013d)));
-		assert_eq!(find_playstation_touchpad_code("linux", sony_vendor_id, dual_sense_product_id, 0x8111), Some(None));
-		// 듀얼쇼크3, 다른 제조사, 번호를 모르는 패드, 다른 OS 는 그대로 둔다.
-		assert_eq!(find_playstation_touchpad_code("macos", sony_vendor_id, Some(0x0268), 0), None);
-		assert_eq!(find_playstation_touchpad_code("windows", Some(0x045e), Some(0x0ce6), 0), None);
-		assert_eq!(find_playstation_touchpad_code("macos", None, None, 0), None);
-		assert_eq!(find_playstation_touchpad_code("freebsd", sony_vendor_id, dual_sense_product_id, 0), None);
-		// SDL GUID 꼴 uuid 의 판 번호. (리눅스 PS5 고친 드라이버 030000004c050000e60c000011810000)
-		let uuid: [u8; 16] = [0x03, 0x00, 0x00, 0x00, 0x4c, 0x05, 0x00, 0x00, 0xe6, 0x0c, 0x00, 0x00, 0x11, 0x81, 0x00, 0x00];
-		assert_eq!(read_uuid_version(&uuid), 0x8111);
 	}
 
 	//==============================================================================

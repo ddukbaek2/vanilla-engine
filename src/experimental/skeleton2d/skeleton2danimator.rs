@@ -436,6 +436,7 @@ impl Component for Skeleton2DAnimator {
 			let triangles = attachment.get_triangles();
 			let image_width = image.get_width() as f64;
 			let image_height = image.get_height() as f64;
+			let is_bottom_up = image.is_render_target_image(); // 렌더 타깃의 텍스처는 아래 줄이 0 행이다.
 			graphic.set_blend_mode(slot.get_data().get_blend_mode());
 
 			// 삼각형을 정점 자리에 담을 만큼씩 나눠 그린다.
@@ -450,7 +451,14 @@ impl Component for Skeleton2DAnimator {
 						vertex_data[offset] = ((self.vertex_positions[vertex_index * 2] + origin.0)) as f32;
 						vertex_data[offset + 1] = ((self.vertex_positions[vertex_index * 2 + 1] + origin.1)) as f32;
 						vertex_data[offset + 2] = (((image_rect.position.x + uvs[vertex_index * 2] * image_rect.size.x) / image_width)) as f32;
-						vertex_data[offset + 3] = (((image_rect.position.y + uvs[vertex_index * 2 + 1] * image_rect.size.y) / image_height)) as f32;
+						let image_y = image_rect.position.y + uvs[vertex_index * 2 + 1] * image_rect.size.y;
+						let texture_y = if is_bottom_up {
+							image_height - image_y
+						}
+						else {
+							image_y
+						};
+						vertex_data[offset + 3] = (texture_y / image_height) as f32;
 						offset += FLOATS_PER_VERTEX;
 					}
 				}

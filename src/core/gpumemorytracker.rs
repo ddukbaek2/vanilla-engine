@@ -2,7 +2,7 @@
 //! GPU 메모리 셈. (원본 GpuMemoryTracker 의 짝)
 //! - 텍스처, 렌더버퍼, 버퍼를 짓고 크기를 정하는 GlContext 의 함수(tex_image_2d, tex_storage_2d, renderbuffer_storage_multisample, buffer_data_size 같은 것)가
 //!   이 파일의 길을 불러 객체마다 바이트를 적는다. 지우면 빼고, 컨텍스트를 잃으면 모두 비운다.
-//! - 바이트는 형식과 크기로 셈한 이름값이다. (드라이버가 맞추는 줄 정렬, 타일 메모리, 멀티샘플 압축은 모른다. 멀티샘플 렌더버퍼는 샘플 수를 곱한다)
+//! - 바이트는 형식과 크기로 셈한 이름값이다. (드라이버가 맞추는 줄 정렬, 타일 메모리, 멀티샘플 압축은 모른다. 멀티샘플 렌더버퍼는 샘플 수를 곱하고, 압축 텍스처는 블록 수로 센다)
 //! - 주인은 객체를 지은 호출 스택의 위쪽 세 칸이다. (데스크탑은 지을 때 스택 칸만 잡고 이름은 읽을 때 한 번 푼다. 웹(wasm)은 스택이 없어 지은 소스 자리로 대신한다)
 //! - 기본은 꺼 둔다. 꺼져 있으면 GlContext 의 짓기, 크기 정하기 함수는 깃발 하나만 보고 지나가고 프레임마다 드는 일은 0 이다.
 //!   켜는 길은 EngineConfiguration::track_gpu_memory, Graphic::enable_gpu_memory_tracking, Engine::enable_gpu_memory_tracking 이고 켠 뒤에 지은 것부터 센다.
@@ -249,8 +249,9 @@ pub(crate) fn set_texture_level(texture: Option<glow::Texture>, target: u32, lev
 			}
 		}
 	});
-	let byte_count = (width.max(0) as u64) * (height.max(0) as u64) * (depth.max(0) as u64) * read_format_byte_count(internal_format, ty);
-	set_bytes(key, Some((target, level)), byte_count);
+	let compressed_byte_count = crate::core::compressedtexture::read_compressed_level_byte_count(internal_format, width.max(0) as u32, height.max(0) as u32);
+	let layer_byte_count = compressed_byte_count.unwrap_or_else(|| (width.max(0) as u64) * (height.max(0) as u64) * read_format_byte_count(internal_format, ty));
+	set_bytes(key, Some((target, level)), layer_byte_count * depth.max(0) as u64);
 }
 
 /// 밉맵을 만든 뒤의 바이트. (0 단계 크기에서 1x1 까지 절반씩)

@@ -16,10 +16,13 @@ pub mod toonvfx;
 pub mod toonlightset;
 pub mod toonlightresponse;
 pub mod toonmaterial;
+pub(crate) mod toondissolve;
 #[cfg(all(test, target_os = "macos"))]
 mod toonbatchtests;
 #[cfg(all(test, target_os = "macos"))]
 mod toonprewarmgrouptests;
+#[cfg(all(test, target_os = "macos"))]
+mod toondissolvetests;
 #[cfg(all(test, target_os = "macos"))]
 mod tooninstancebuffertests;
 #[cfg(all(test, target_os = "macos"))]

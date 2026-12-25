@@ -19,7 +19,7 @@ src/core/            엔진 본체 (Engine, 매니저, Scene, 노드 트리, Gra
                      browseruitext(브라우저가 그리는 글의 크로미엄 번역 82 로케일)
                      입력: InputManager, InputActions, GamepadManager, PointerCursor, textinput(글 입력 줄)
                      소리: AudioManager, AudioPlayer, AudioBus, SoundSystem, SoundEffectPool
-                     그리기: Graphic, ShaderProgram, ShaderWarmer, FullscreenPass, ImageTextureCache, TextStringTextureCache, sharedbakecache
+                     그리기: Graphic, ShaderProgram, ShaderWarmer, FullscreenPass, ImageTextureCache, CompressedTexture(KTX2 를 읽은 GPU 압축 텍스처), DynamicAtlas(작은 그림을 텍스처 몇 장에 모으기), TextStringTextureCache, sharedbakecache
                      글자와 그림: textshaping(양방향 정렬, 모양 짓기, 글꼴 얼굴), colorglyph(색 이모지), image(그림 풀기), avifimage(데스크탑 AVIF)
 src/core/node/       NodeTree(노드 저장소), WorldNode
 src/core/component/  Paint, Sprite, Text, RichText, Mask, Outline, SoftShade, ShadowText, ShadowImage
@@ -29,8 +29,11 @@ src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFin
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
                      GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
-src/graphics3d/      Material, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
-                     BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core)
+src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, LegacyLitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
+                     BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
+                     LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
+                     ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료),
+                     Scene3D(씬 파일 .scene3d.json, scene3ddocument, scene3dsettings, scene3dbounds)
 src/graphics3d/toon/ 툰 3D: MeshBuilder, glbmeshreader, ToonRenderer, ToonLightSet, ToonMaterial, ToonDrawQueue, ToonScreenOutline, ToonVfx, ToonPostProcess, ToonView3D
 src/ui/              UIView, UIControl, UILabel, UIButton, UIToggleButton, UISlider, UIProgressView, UIProgressRing, UIImageView, UIScrollView, UIScrollBar,
                      TouchRecognizer, UIInputField(데스크탑 winit IME, 웹 숨긴 DOM input, 클립보드 arboard, 데스크탑 터치 빠른 메뉴 uiinputfieldmenu), UIListView, UISnapScrollView, UIDropdown,
@@ -42,19 +45,27 @@ src/web/             WebSocketClient (ewebsock, 데스크탑과 웹), Pane (화�
 src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기, 애셋 바이트 읽기, 오디오 백엔드
   desktop.rs         winit 0.30 + glutin 0.32 (OpenGL 3.3 코어)
   document.rs        문서(html lang, head 의 meta): 웹은 브라우저 문서, 데스크탑은 엔진이 든 값 (Document, EngineConfiguration.document_language, document_meta_list)
-  desktop/           renderscaler(렌더 배율 상한), preserveddrawingbuffer(드로잉 버퍼 남기기), textinput(IME, 클립보드), systemfont(운영체제 글꼴과 대체 글꼴), emojipanel(운영체제 이모티콘 창),
-                     coretextglyph(맥 CoreText 글리프), directwriteglyph(윈도우 DirectWrite 글리프), gamepadhaptics(맥 패드 진동), windowsplatform(윈도우 잠자기 깸, 손가락 판정),
+  desktop/           textinput(IME, 클립보드), systemfont(운영체제 글꼴과 대체 글꼴), emojipanel(운영체제 이모티콘 창),
+                     coretextglyph(맥 CoreText 글리프), directwriteglyph(윈도우 DirectWrite 글리프), gamepadreader(gilrs 게임패드 읽개), gamepadhaptics(맥 패드 진동), windowsplatform(윈도우 잠자기 깸, 손가락 판정),
                      windowsinputpane(윈도우 터치 키보드), linuxplatform(리눅스 손가락 판정), waylandframecallback(웨이랜드 가려짐과 수직 동기)
   web.rs             캔버스 + WebGL2 + request_animation_frame + fetch
-  web/               systemfont(브라우저 Canvas2D 로 글자 굽기와 재기), textinput(숨긴 DOM input, 클립보드)
+  web/               systemfont(브라우저 Canvas2D 로 글자 굽기와 재기), textinput(숨긴 DOM input, 클립보드), gamepadreader(navigator.getGamepads())
+  external.rs        바깥 갈래의 이음매: 엔진 밖의 크레이트가 구현하는 ExternalPlatform 트레이트와 그것이 주고받는 타입 (늘 컴파일된다)
+  external/runner.rs 바깥 갈래의 몸: install_external_platform, 엔진이 도는 루프, 데스크탑과 같은 이름의 함수 묶음 (cfg vanilla_external_platform 일 때만)
+  assetfile.rs       경로로 애셋 파일을 보거나 읽는 길 (데스크탑과 웹은 표준 라이브러리, 바깥은 external/assetfile.rs)
+  external/          assetfile(끼운 플랫폼의 애셋 소스), gamepadreader(끼운 플랫폼의 게임패드), audiooutput(믹서의 손잡이를 플랫폼의 소리 스레드에 넘기기),
+                     systemfont(시스템 글꼴이 없다고 답하는 자리와 글자 렌더 설정)
+  nativeframe.rs     데스크탑과 바깥이 같이 쓰는 창을 모르는 프레임 코드 (크기 맞추기, 최대 FPS 차례, 입력 넣기)
+  nativeframe/       renderscaler(렌더 배율 상한), preserveddrawingbuffer(드로잉 버퍼 남기기)
   framelimiter.rs    웹 최대 FPS 의 프레임 세기
-  audio/             데스크탑 cpal 위의 엔진 믹서(mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio
+  audio/             네이티브(데스크탑과 바깥)는 엔진 믹서(desktop.rs, mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio. 믹서를 부르는 출력은 데스크탑이 cpal(cpaloutput.rs), 바깥이 external/audiooutput.rs
     decode/          데스크탑 소리 해석 (크롬 decodeAudioData 와 같게: symphonia 0.6, Opus 는 opus-pure, 앞뒤 다듬기, SincResampler, 내리기)
 third_party/         고쳐 쓰는 남의 크레이트 (워크스페이스 밖, 엔진이 경로로 의존한다)
   rustybuzz/         rustybuzz 0.20.1 에 크롬 HarfBuzz 처럼 자리 배율(Face::set_scale, 16.16)과 축 값 정규화를 더한 판
   ttf-parser/        ttf-parser 0.25.1 에서 짝 커닝(PairPos 꼴 1)의 장치 표 기준을 HarfBuzz 처럼 바로잡은 판 (fontdue 는 crates.io 판을 쓴다)
 tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore], 시스템 글꼴과 대체 글꼴, 색 이모지, 클립보드, 같은 기계의 크롬 measureText 견주기)
                      glTF 양자화 읽기 glbquantization.rs, 툰 강조 찍기 시험 toonhighlight.rs (시험 틀 없이 main, 숨긴 창의 GL, 원본 크롬 시험과 같은 장면을 화소까지 견줌)
+                     바깥 갈래 시험 externalplatform.rs (창 없는 GL 과 대본으로 도는 가짜 플랫폼, 맥에서 cfg vanilla_external_platform 을 줄 때만 돌고 그 밖에는 빈 main)
                      해 그림자 치우침 찍기 시험 shadowbias.rs (시험 틀 없이 main, 숨긴 창의 GL, 원본 크롬 시험과 같은 장면과 같은 검사, 잰 값을 원본과 견줌)
   assets/            크롬 기대값 자료와 그것을 찍는 스크립트 (소리 해석, 믹서, 비프, PannerNode, 글 재기)
 .github/workflows/   CI platforms.yml: 윈도우, 리눅스(X11 과 웨이랜드), 인텔 맥에서 시험, 예제 찍기(메사 llvmpipe 소프트웨어 GL), 같은 기계의 크롬과 견주기, wasm32 빌드
@@ -68,7 +79,11 @@ tests/               데스크탑 플랫폼 시험 desktopplatform.rs (#[ignore]
 1. **노드는 핸들로 가리킨다.** 원본은 부모가 children[] 으로 자식 객체를 들고 자식이 parent 로 거꾸로 가리킨다. 러스트 판은 씬의 NodeTree 가 노드를 slotmap 저장소 하나에 담고, 부모와 자식을 NodeId 로 잇는다. NodeId 는 칸 번호와 세대 번호라서 지운 노드의 핸들은 get_node 가 None 을 돌려준다. (원본은 늘 false 이던 isDestroyed 를 0.4.0 에서 뺐다) Rc<RefCell> 은 쓰지 않는다.
 2. **전역 엔진은 어디서나 꺼낸다.** 엔진은 처음 한 번 만들고 지우지 않는다. Engine::new 가 엔진을 프로그램 끝까지 사는 자리('static, Box::leak)에 두고 &'static Engine 을 준다. 원본 Engine.getEngine() 처럼 Engine::get_engine() 이 만든 직후부터 씬 함수, draw, 컴포넌트, 콜백, async 작업 안 어디서나 같은 엔진을 준다(core/globalengine.rs, 언리얼 GEngine, 고도 Engine 싱글톤 꼴). 엔진의 공개 함수는 모두 &self 이고 고치는 칸은 안쪽 가변성(Cell, RefCell)이라, 씬 함수의 engine 인자(&Engine)와 전역 엔진을 같이 써도 빌림 규칙이 깨지지 않는다(godot-rust 의 Gd 가 bind, bind_mut 으로 빌려 주는 꼴). 매니저와 그래픽은 get_x 가 Ref, get_x_mut 이 RefMut 을 주고, 같은 칸을 고치는 중에 또 빌리면 함수 이름과 칸 이름을 적은 패닉이다. 빌린 것은 한 문장 안에서 쓰고, 씬, 노드, 컴포넌트를 부르기 앞에서는 놓는다(drop). 다른 스레드는 Err(OtherThread)(Engine 은 Sync 가 아니라 &Engine 을 다른 스레드로 보낼 수 없다).
 3. **상속 대신 트레이트와 공통 상태 구조체.** Scene 트레이트 + SceneBase, Component 트레이트 + ComponentBase, Asset 트레이트 + AssetBase. 원본의 Node, ComponentNode, TransformNode, WorldNode 상속 넷은 WorldNode 하나로 합쳤다.
-4. **플랫폼 층을 뗐다.** 창, GL, 입력, 루프, 애셋 바이트, 오디오는 platform 아래에만 있다. 안드로이드, iOS 는 여기에 모듈을 더하면 된다.
+4. **플랫폼 층을 뗐다.** 창, GL, 입력, 루프, 애셋 바이트, 오디오는 platform 아래에만 있다. 안드로이드, iOS 는 여기에 모듈을 더하면 된다. 갈래는 cfg 로 고르고 셋이다: 데스크탑(기본), 웹(wasm32), 바깥.
+   **바깥 갈래**는 이 저장소에 구현을 둘 수 없는 기기의 자리다. 그 기기로 짓는 빌드의 rustflags 에 `--cfg vanilla_external_platform` 을 주면 데스크탑 갈래와 winit, glutin, arboard, gilrs, cpal, sys-locale, 운영체제 글꼴 의존이 빠지고, 따로 둔 크레이트가 구현한 `ExternalPlatform` 하나를 게임의 시작 파일이 `install_external_platform` 으로 끼운다. 데스크탑과 웹은 전과 같은 함수를 바로 불러 드는 비용이 없고 게임 코드도 바뀌지 않는다.
+   루프는 엔진이 돈다. 플랫폼은 사건을 내고(poll_events) 화면을 넘기기(present_screen)만 해서, 프레임 차례와 최대 FPS, 렌더 배율, 캔버스 비 제한, 멈춤의 차례가 기기마다 달라지지 않는다. 트레이트에는 OpenGL 이 드러나지 않고 화면을 만들 때 돌려주는 `PlatformGraphicSource` 의 값 하나에만 있다.
+   기능(feature)이 아니라 cfg 인 까닭은 어떤 기계로 짓는지가 빌드 전체에 한 번 걸려야 하기 때문이다(기능은 의존하는 크레이트 하나가 켜도 섞여 들어온다). `target_os` 로 가른 데스크탑 전용 코드에는 `not(vanilla_external_platform)` 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있다.
+   지금 바깥 갈래에서 플랫폼에 묻는 것은 화면, 사건, 멈춤, 끝내기, 게임패드, 소리 출력, 시스템 언어, 애셋 파일(PlatformAssetSource), LocalStorage 의 폴더, 현지 시각, 주소 열기다. 소리는 엔진 믹서가 섞고 플랫폼은 받은 손잡이로 표본을 채우기만 한다. 멈춤은 프레임 사이에서만 한다: Hidden 알리기(게임은 여기서 저장을 끝낸다), 믹서 멈춤, complete_suspend(돌아올 때까지 GL 을 부르지 않는다), Visible 과 씬의 두 복원 함수, 화면 상태 다시 읽기. 계정이 바뀐 것은 플랫폼이 아니라 PlatformService::take_user_changed 가 알리고 엔진이 PageEvent::UserChanged 로 넘긴다. 시스템 글꼴은 없다. 글자는 어떤 기기에서나 리눅스와 같은 길(skrifa 윤곽, 해석적 AA)로 그리고, 올리지 않은 이름은 엔진 기본 글꼴이다. 바깥 크레이트가 플랫폼을 붙이는 법은 docs/platform/external-platform.md 에 처음부터 끝까지 있다(판과 상관없는 자리라 판마다 만드는 docs/guide 가 아니다).
 5. **성능 기능은 엔진 기본.** 묶어 그리기와 화면 밖 거르기를 기본으로 켠다. (원본도 같이 기본 켬으로 바꿨다)
 6. **ECS 로 가지 않는다.** 원본의 씬, 노드, 컴포넌트 꼴을 그대로 둬서 vanilla.js 게임을 옮기기 쉽게 한다.
 7. **2D 와 3D 는 GL 컨텍스트 하나를 같이 쓴다.** (원본 원칙 그대로) 원본 3D 씬은 자체 rAF 를 돌지만 러스트 판은 씬의 pre_draw 에서 그림자, 씬, 블룸 패스를 그리고 `graphic.restore_render_state()` 뒤에 2D 를 그린다. 2D 그리기 사이에 끼우는 3D 는 `Graphic.run_external_pass` 로 감싼다. (노드 사각형 안의 툰 3D 는 ToonView3D 가 이 길로 그린다, 원본과 같다) 데스크탑 GL 설정은 깊이 24, 스텐실 8 이다. (examples/modelviewer.rs)
@@ -81,14 +96,14 @@ EngineRunner (플랫폼이 들고 프레임마다 부른다)
 │   ├── EngineConfiguration
 │   ├── TimeManager, ViewManager
 │   ├── InputManager
-│   │   ├── GamepadManager (데스크탑 gilrs, 웹 navigator.getGamepads(), 첫 tick 에 연다)
+│   │   ├── GamepadManager (데스크탑 gilrs, 웹 navigator.getGamepads(), 바깥은 끼운 플랫폼, 첫 tick 에 연다)
 │   │   ├── InputActions (입력 동작, tick 에서 갱신)
 │   │   └── TextInput (글 입력 줄, 입력 필드가 꺼내 쓴다)
 │   ├── PointerCursor (켜져 있으면 프레임 끝에 커서를 플랫폼에 넘긴다)
 │   ├── AudioManager (소리 장치는 처음 쓸 때 연다)
 │   ├── Platform (플랫폼, 브라우저 정보)
 │   ├── TaskExecutor (async 작업, 씬 작업은 씬 핸들로 그 씬을 가리킨다)
-│   ├── platform_window (창 손잡이: 데스크탑 winit Window, 웹 캔버스)
+│   ├── platform_window (창 손잡이: 데스크탑 winit Window, 웹 캔버스, 바깥 갈래는 늘 None)
 │   ├── Graphic (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넘김. 원본 getGraphic 처럼 get_graphic, get_graphic_mut 로 어느 훅에서나 꺼낸다)
 │   │   ├── ShaderProgram (기본), 묶음, 파티클, 블렌드 섞기 셰이더, 바꿔 낄 프로그램 표
 │   │   ├── ImageTextureCache
@@ -139,8 +154,8 @@ EngineRunner (플랫폼이 들고 프레임마다 부른다)
 6. 통계 출력(옵션: FPS, DrawCall, Vertex, Culled) → 마우스 커서(PointerCursor) → 1회성 입력 플래그 지우기
 7. graphic.end_frame() (묶음 내보내기) → 검증용 화면 저장(request_frame_capture, 데스크탑 VANILLA_CAPTURE_*, 웹 ?capture=) → 프레임 번호 증가 (첫 프레임 1)
 8. 씬 목록 바꾸기 (apply_pending_scenes: 내릴 씬 finalize, unload 와 내리기 마무리, 불러온 씬 create. create 와 unload 에서 맡긴 작업은 그 자리에서 첫 await 까지 돈다)
-플랫폼: 데스크탑은 preserve_drawing_buffer 면 update_engine 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다(desktop/preserveddrawingbuffer.rs)
-플랫폼: 데스크탑은 렌더 배율 상한이나 캔버스 비 상한으로 줄여 그렸으면 창의 캔버스 자리로 늘이고(desktop/renderscaler.rs), 화면 넘기기 (데스크탑 swap_buffers, 웹은 콜백이 끝나면 브라우저가)
+플랫폼: 데스크탑과 바깥은 preserve_drawing_buffer 면 update_engine 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다(nativeframe/preserveddrawingbuffer.rs)
+플랫폼: 데스크탑과 바깥은 렌더 배율 상한이나 캔버스 비 상한으로 줄여 그렸으면 화면의 캔버스 자리로 늘이고(nativeframe/renderscaler.rs), 화면 넘기기 (데스크탑 swap_buffers, 바깥 present_screen, 웹은 콜백이 끝나면 브라우저가)
 플랫폼: 웨이랜드는 EGL 스왑 간격을 0 으로 두고, 넘기기 전에 지난 프레임 콜백을 1/20 초까지 기다린 뒤 새 콜백을 보낸다 (desktop/waylandframecallback.rs)
 ```
 
@@ -170,11 +185,53 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 - Multiply 는 기본 프레임버퍼에서는 고정 블렌딩과 묶어 그리기 그대로이고, 렌더 타겟에 그릴 때만 위의 13종처럼 그릴 영역 아래를 떠 와 W3C 식(Cb x Cs)으로 섞는다. 고정 블렌딩은 바탕이 반투명하면 W3C 식과 달라서다. (원본과 같이 고쳤다)
 - 기본 프레임버퍼에 그릴 때는 알파를 쓰지 않는다(`apply_color_mask`, 원본에 없음). 원본과 웹은 캔버스가 `alpha: false` 라 화면 알파가 늘 1 이고, 데스크탑 기본 프레임버퍼도 프레임 첫머리에 알파를 1 로 비운 뒤 그대로 두어 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 같게 나온다. 렌더 타겟에는 알파도 쓰고, GL 을 밖에 내줄 때는 모두 쓰는 마스크로 되돌린다.
 - 묶어 그리기와 거르기는 `set_batching_enabled`, `set_culling_enabled` 로 끈다.
-- 3D 렌더 타겟은 멀티샘플(RenderTargetOptions.sample_count, 기기가 받는 수로 줄임)과 깊이 비트(16, 24)를 받는다. 툰 3D 의 HDR 마무리(ToonPostProcess)는 멀티샘플, 실수 판(못 쓰는 기기는 RGBA8 LDR 길), 다단 블룸(MultiLevelBloomEffect), 색 보정을 건다.
+- 3D 렌더 타겟은 멀티샘플(RenderTargetOptions.sample_count, 기기가 받는 수로 줄임)과 깊이 비트(16, 24)를 받는다. get_color_image 가 색 텍스처를 가리키는 살아 있는 Image 를 주어 2D 의 그림이 되고, read_image 와 bake_image 가 보통 Image 로 굽는다. 툰 3D 의 HDR 마무리(ToonPostProcess)는 멀티샘플, 실수 판(못 쓰는 기기는 RGBA8 LDR 길), 다단 블룸(MultiLevelBloomEffect), 색 보정을 건다.
+- 스킨 모형(SkinnedModel)을 그리는 길은 셋이다. (원본과 같음) 새 게임은 새 겉모습의 공통 길로 그린다.
+
+| | 공통 길, 새 겉모습 | 공통 길, 옛 겉모습 | 전용 셰이더 |
+|---|---|---|---|
+| 읽기 | `SkinnedModel::load_from_bytes_without_renderer(gl, bytes)` 처럼 렌더러 없이 (`load_from_fbx_bytes_without_renderer`, `load_from_url_async_without_renderer`, `load_from_fbx_url_async_without_renderer`, 받기 손잡이의 `create_model_without_renderer`, 원본은 렌더러 인자를 비운다) | 렌더러를 주어도 되고(`load_from_bytes`) 없어도 된다. 주면 그 셰이더 프로그램이 머티리얼의 참조 셰이더가 된다 (게임이 참조 프로그램을 직접 쓰면 그 렌더러는 꼴 없는 그리기를 그 프로그램으로 한다) | 렌더러를 주어도 되고 없어도 된다 |
+| 부르는 것 | `DrawQueue3D::add_skinned_model`(줄에 담기), `ToonRenderer::draw_skinned_model`(바로 그리기) | 셰이더를 주지 않고 지은 `SkinnedModelRenderer` 의 `draw`, `draw_depth`, `draw_with_options`, `draw_depth_with_options`(부르는 쪽의 GL 상태로 바로), `add_to_draw_queue`(줄에 담기) | `HumanSkinRenderer`, 대체 소스나 셰이더를 준 `SkinnedModelRenderer` |
+| 재질 | 드로어블마다 LitMaterial(처음은 모형 파일의 것), SkinMaterial, UnlitMaterial, ToonMaterial | 드로어블의 LitMaterial 을 따라가는 옛 겉모습 재질 (`LegacyLitMaterial::from`) | 드로어블의 LitMaterial 과 렌더러의 프래그먼트 셰이더 |
+| 빛과 화면 | 장면의 다른 모형과 같은 LightEnvironment, 그림자, 선의 판, 모서리 어둠, 후처리, 색 공간, 스텐실, 카메라 상대 | 렌더러가 쥔 LightEnvironment 와 그림자, 안개, 모서리 어둠을 품은 공통 렌더러(`get_renderer_3d`)에 맞춰 그린다. 색 공간을 바꾸지 않는다. 꼴을 주면 디졸브, LOD 교차 페이드, 틴트가, 줄에 담으면 선의 판과 후처리까지 걸린다 | 렌더러가 따로 쥔 장면 빛, 그림자, 안개. 선형 값을 그대로 낸다 |
+| 모형 파일의 면과 알파(doubleSided, alphaMode, alphaCutoff), 꼭짓점 색 COLOR_0 | glTF 2.0 의 뜻대로 따른다. FBX 는 불투명도만 읽고 양면 | 읽지 않는다(양면, 불투명, 오파시티 맵만 버린다) | 읽지 않는다(양면, 불투명) |
+| 컬링 | 지금 자세의 경계 구로 드로어블마다 | 바로 그리면 부르는 쪽, 줄에 담으면 드로어블마다 | 부르는 쪽 |
+| 쓰는 때 | 보통의 캐릭터와 움직이는 물체 모두 | 이미 그 화면에 맞춘 게임 | 조도와 바탕색과 반사를 판 넷에 나눠 받아 스스로 합치는 사람 피부(HumanSkinRenderer)와 게임이 지은 스키닝 셰이더 |
+
+  - 공통 길의 그리기 꼴은 모형 전체에 하나(`ToonDrawOptions`)이고, 드로어블마다의 꼴은 `DrawableOptions3D { drawable, options }` 목록으로 바꾼다. 원본은 준 칸만 덮고 러스트는 그 꼴로 통째 바꾸므로 `..options` 로 모형 전체의 꼴을 잇는다. 뼈 행렬과 모프 가중치는 모형의 지금 자세에서 읽는다. 뼈 행렬은 모형마다의 유니폼 버퍼에 자세가 바뀐 프레임마다 한 번 올린다. (JointBlockBufferPool)
+  - 드로어블의 버텍스 어레이는 두 길이 같이 쓴다. 스킨 꼭짓점에 없는 어트리뷰트(꼭짓점 색, 무늬, 인스턴스 행렬)는 자산마다 하나인 116 바이트 버퍼가 값 하나로 채운다.
+  - 새 겉모습과 옛 겉모습의 화면은 같지 않다. 옛 겉모습("vanilla/legacyLit", legacylitshader.rs)은 바탕색 그림을 받은 값 그대로 읽어 색 공간을 바꾸지 않고 내고, 안개가 늘 걸리며, 그늘 속 바탕빛을 0.6 배로 줄이고, 해 그림자의 치우침이 상수다. 새 겉모습으로 옮길 때는 빛 값을 다시 맞춘다.
+  - 옛 겉모습은 전용 셰이더 "vanilla/lit"(litshader.rs)과 화면이 바이트까지 같다. 꼴과 모서리 어둠이 없는 그리기는 장면 키워드 plainDraw 의 갈래로 그리고, 이 갈래는 셈의 차례와 넘기는 값까지 전용 셰이더와 같다. 갈래나 넘기는 값을 더하면 GPU 컴파일러가 셈을 달리 묶어 윤곽의 화소 몇이 갈리니, 새 기능은 plainDraw 가 아닌 갈래에 넣는다.
+  - `SkinnedModelRenderer::draw` 는 부르는 쪽이 건 프레임버퍼, 뷰포트, 깊이, 섞기, 면 버리기 상태로 그린다. (Renderer3D::begin_direct_pass) 줄과 begin_frame 은 상태를 스스로 걸고 되돌린다.
+  - 원본은 공통 렌더러가 이 렌더러의 장면 빛 객체를 같이 쥐고, 러스트는 그리기와 `get_renderer_3d` 앞에 바뀐 값을 베낀다. 빌린 렌더러에서 바꾼 빛은 다음 그리기에 남지 않으니 빛은 `get_light_environment_mut` 로 바꾼다.
 - 툰 셰이딩은 그늘 램프다. (원본과 같은 셰이더) 빛을 받는 몫 x(반 램버트 기본, shade_offset 을 더하고 해는 그림자를 곱함)를 칸마다 자리, 색, 부드러움(fwidth 로 막음)인 램프나 램프 텍스처에 대어, 해는 램프 색을 통째로, 채움 빛과 점광과 스포트라이트는 램프의 밝기 단계를 받는다. 하이라이트와 림은 0.5 를 가른 단단한 꼴에서 부드러운 꼴까지, 림은 더한다. 색 = 바탕색 x irradiance + specular x specularMask + rim x rimMask + 빛남, 그 뒤 매트캡. 노멀은 역행렬의 전치로 옮긴다. 점광과 스포트라이트 그림자는 ShadowAtlas(점광은 큐브 여섯 칸, 스포트라이트는 원근 한 칸)를 set_local_shadows 로 받아 그 빛의 x 에 곱한다. 색마다 빛 색 쓰기, 빛 세기 막기, 그늘 쪽 림, 천사 고리(보기 노멀 x 와 2 번 UV 의 y, 카메라 기울임을 되돌림)는 유니티 툰 셰이더 소스의 식이다. 아틀라스 칸은 URP 기본처럼 1024 에서 다 들어갈 때까지 반씩 줄인다.
 - 툰 바깥선은 두 가지이고 함께 써도 된다. (원본과 같은 셰이더)
   - 껍데기(inverted hull): MeshBuilder 가 같은 자리의 노멀을 모아 평균한 쪽으로 민 굵기를 짓고, ToonRenderer 가 바탕 자리에서 그리기마다의 굵기 배와 거리 배(set_outline_distance_scale)만큼 밀어 뒷면만 그린다. 색은 그리기마다(outline_color).
-  - 화면 공간(ToonScreenOutline): 불투명한 모형을 같은 행렬로 한 번 더 그려 선의 판(노멀 팔면체 접기, 선 번호 14 비트, 꼴 2 비트, 깊이 24)을 짓고, 화소와 바로 이웃 넷 사이 경계마다 한 번 보아 선이면 경계 가운데를 씨앗(RGBA16UI, 반 화소 단위)으로 쓴다. 바깥 선은 빈 곳, 다른 번호, 서로의 접평면에서 깊이 문턱보다 떨어진 같은 번호. 꺾임 선은 같은 번호에서 두 노멀이 꺾임 각보다 벌어진 곳. 씨앗을 점프 플러딩(걸음 k, k/2, ..., 1)으로 퍼뜨리고, 그리는 영역 화소마다 선의 판 2x2 칸의 씨앗까지 거리로 clamp(굵기 / 2 - 거리 + 0.5, 0, 1) 만큼 섞는다. 선이 화소 사이에 서므로 띠와 평행한 둘째 선이 없다. 선의 판과 씨앗은 그리는 영역 해상도이고 set_resolution_scale 은 점프 플러딩 판만 줄여(모으기 패스) 줄여도 계단과 점선이 없다. 그리기 줄(ToonDrawQueue::set_screen_outline)에 맡기면 선의 판은 몸 앞에, 섞기는 바깥선 껍데기 뒤에 한다.
+  - 화면 공간(ToonScreenOutline): 불투명한 모형을 같은 행렬로 한 번 더 그려 선의 판(노멀 팔면체 접기, 선 번호 14 비트, 꼴 2 비트, 깊이 24)을 짓고, 화소와 바로 이웃 넷 사이 경계마다 한 번 보아 선이면 경계 가운데를 씨앗(RGBA16UI, 반 화소 단위)으로 쓴다. 바깥 선은 빈 곳, 다른 번호, 서로의 접평면에서 깊이 문턱보다 떨어진 같은 번호. 꺾임 선은 같은 번호에서 두 노멀이 꺾임 각보다 벌어진 곳. 씨앗을 점프 플러딩(걸음 k, k/2, ..., 1)으로 퍼뜨리고, 그리는 영역 화소마다 선의 판 2x2 칸의 씨앗까지 거리로 clamp(굵기 / 2 - 거리 + 0.5, 0, 1) 만큼 섞는다. 선이 화소 사이에 서므로 띠와 평행한 둘째 선이 없다. 선의 판은 몸과 같은 화소에 그린다(모프, 디졸브, 양면, 알파 시험을 쓰는 그리기만 그 갈래를 더한 프로그램으로, 양면 재질의 뒷면은 노멀을 뒤집고 알파 문턱의 구멍은 여기서도 뚫린다). 스킨 모형의 뼈 행렬은 렌더러의 모형마다 버퍼를 같이 쓴다. 선의 판과 씨앗은 그리는 영역 해상도이고 set_resolution_scale 은 점프 플러딩 판만 줄여(모으기 패스) 줄여도 계단과 점선이 없다. 그리기 줄(ToonDrawQueue::set_screen_outline)에 맡기면 선의 판은 몸 앞에, 섞기는 바깥선 껍데기 뒤에 한다.
+
+### 3D 씬 파일 (Scene3D)
+
+씬 파일(`.scene3d.json`) 하나와 모형 파일이면 어느 도구, 어느 엔진에서 열어도 같은 화면이다. 유니티의 씬 파일, 언리얼의 레벨 자리다. 2D 와 UI 의 씬은 UIDocument 의 `.scene.json` 이 따로 맡는다. 칸의 표와 뜻은 원본 ARCHITECTURE.md 6-5 와 같고, 러스트의 표는 `scene3ddocument.rs` 의 머리에 있다.
+
+```
+Scene3D (scene3d.rs)          문서(serde_json 의 Value)를 쥐고 엔진 객체를 문서대로 조립한다. 새 렌더러가 아니다
+  scene3ddocument.rs          꼴의 표, 살피기, 글 쓰기, 상대 경로 (GL 없음)
+  scene3dsettings.rs          씬 파일의 값을 엔진 객체에 거는 자리 (처음 값은 갓 지은 엔진 객체에서 읽는다)
+  scene3dbounds.rs            경계 상자(SceneBounds3D)와 저절로 맞추기 (GL 없음)
+  SceneObject3D               물체의 손잡이 (모형은 SkinnedModel 인스턴스, 기본 도형은 MeshBuilder)
+  SceneTask3D                 고침 하나의 손잡이 (원본이 돌려주는 프로미스)
+```
+
+- **문서가 하나뿐인 원본이다.** 고치는 함수는 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태다. 엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 담기지 않는다.
+- 저장한 글은 원본의 toJsonText 와 바이트까지 같다. 칸의 차례를 지키고(serde_json 의 preserve_order, 배열 번호 꼴의 이름은 자바스크립트처럼 앞으로), 수는 자바스크립트의 글로 쓴다(misc/storagetext.rs). 맞추기의 셈은 크롬과 같은 함수로 한다(base/trigonometry.rs). 다만 구와 원통 같은 도형의 꼭짓점은 운영체제의 삼각 함수로 지어, 그런 물체에 카메라를 맞춘 값은 끝 자리가 다를 수 있다.
+- Scene3D 와 SceneObject3D 는 나눠 드는 손잡이다. clone 은 같은 씬을 가리킨다. 렌더러는 `Rc<RefCell<ToonRenderer>>`, 카메라는 붙인 ToonView3D 가 그릴 때마다 따라간다.
+- GL 을 쓰는 함수는 다른 3D 객체처럼 컨텍스트를 인자로 받는다. 씬을 다 쓰면 destroy 를 부른다.
+- 파일을 읽는 고침은 부른 차례대로 하나씩 한다. create_from_files 와 데스크탑의 load_from_url 은 그 자리에서 읽어 받은 SceneTask3D 가 이미 끝나 있다. 웹처럼 받는 동안이면 앞의 모습으로 그리다가, draw 나 손잡이의 await 가 파일을 다 받은 것부터 건다. 읽지 못하면 문서와 화면을 앞의 값으로 두고 결과가 Err 다. 꼴이 틀린 값은 함수가 바로 Err 를 돌려주고 아무것도 바꾸지 않는다.
+- 컨텍스트를 잃으면 그리지 않고, 되살아나면 문서와 파일로 다시 짓는다.
+- 엔진이 있으면 파일에 적지 않은 품질 항목은 엔진의 품질 단계를 따른다. 화면 공간 반사는 켜 두어도 품질 항목 ScreenSpaceReflection 이 거짓인 단계(Low, Medium)에서는 그리지 않는다. (원본과 같다)
+- PostProcessStack, ScreenOutline, ToonLightResponse, LightEnvironment, ShadowMap, 재질에 세터를 더하면 표에도 더한다. (scene3ddocumenttests.rs 가 표의 칸마다 거는 자리가 있는지 본다)
+- 시험: scene3ddocumenttests.rs(글과 셈, GL 없음, 원본이 낸 답 tests/assets/scene3d/reference.json 과 견줌), scene3dtests.rs(받는 동안과 컨텍스트 잃음), tests/scene3d.rs(손으로 조립한 같은 장면과 바이트까지 같은지, GL 자원이 남지 않는지). 원본과 맞대기는 tests/assets/scene3d/scene3dcompare.mjs 가 두 엔진으로 같은 씬을 그려 다른 화소와 저장한 글을 견준다.
+- 도구: 원본 저장소의 tools/sceneviewer (씬 뷰어, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
 
 ## 7. 애셋
 
@@ -229,7 +286,7 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 	//==============================================================================
 ```
 
-검증: 바꾼 뒤에는 `cargo test`, 데스크탑 빌드, 웹 빌드(`cargo build --target wasm32-unknown-unknown --examples`)를 확인한다. 화면이 바뀌는 일이면 예제를 띄워 화면을 저장해 본다. (`VANILLA_CAPTURE_PATH`, `VANILLA_CAPTURE_FRAMES`, `VANILLA_CAPTURE_EXIT`) 문서 자료는 `cargo run -p vanilla-engine-apidoc -- <판> --check` 로 검사한다. 검증용으로 띄운 프로세스(헤드리스 크롬, 정적 서버 등)는 결과를 받은 직후 같은 명령 안에서 끄고, 새로 띄우기 전에 이전 것을 먼저 끈다. 헤드리스 크롬은 한 번에 하나, 비교가 꼭 필요할 때만 둘까지 차례로 돌린다. 끝낼 때 자신이 띄운 프로세스가 남지 않았는지 확인하고, 자기가 띄운 것만 끈다.
+검증: 바꾼 뒤에는 `cargo test`, 데스크탑 빌드, 웹 빌드(`cargo build --target wasm32-unknown-unknown --examples`)를 확인한다. 바깥 플랫폼 갈래에 닿는 변경(platform/ 의 cfg, 의존, ExternalPlatform)은 `tools/checkexternalplatform.sh` 로 바깥 cfg 의 윈도우 대상 컴파일(`cargo check --target x86_64-pc-windows-msvc --no-default-features`)과 데스크탑 의존(winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows)이 바깥 cfg 의 `cargo tree` 에 없는지를 본다. 가짜 플랫폼 시험은 `cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_external_platform"]'` 다. 화면이 바뀌는 일이면 예제를 띄워 화면을 저장해 본다. (`VANILLA_CAPTURE_PATH`, `VANILLA_CAPTURE_FRAMES`, `VANILLA_CAPTURE_EXIT`) 문서 자료는 `cargo run -p vanilla-engine-apidoc -- <판> --check` 로 검사한다. 검증용으로 띄운 프로세스(헤드리스 크롬, 정적 서버 등)는 결과를 받은 직후 같은 명령 안에서 끄고, 새로 띄우기 전에 이전 것을 먼저 끈다. 헤드리스 크롬은 한 번에 하나, 비교가 꼭 필요할 때만 둘까지 차례로 돌린다. 끝낼 때 자신이 띄운 프로세스가 남지 않았는지 확인하고, 자기가 띄운 것만 끈다.
 
 브랜치와 판: 브랜치는 `dev` 와 `release` 둘이고 깃허브 기본 브랜치도 `dev` 다. 작업은 `dev` 에 올린다. 패치 판은 `dev` 에서 올리지 않고 `release` 로 합칠 때만 올린다. 마이너와 메이저 판은 저장소 주인이 정한다. `release` 로 합칠 때 `Cargo.toml` 의 `version`, `src/core/engine.rs` 의 `ENGINE_VERSION`, `README.md` 의 판 배지, `UPDATE.md` 의 머리를 그 판으로 바꾸고 `v<판>` 태그를 단다. 판 번호는 vanilla.js 0.3.2 에서 출발했고 그 뒤로는 이 저장소대로 올린다. `dev` 에서 바꾼 것은 `UPDATE.md` 의 "아직 release 에 합치지 않은 것" 아래에 적어 두고 `release` 로 합칠 때 그 판의 머리로 옮긴다.
 
@@ -350,4 +407,5 @@ async/await: 엔진은 외부 런타임 없이 스레드 하나짜리 실행기(
 | 질의 콜백은 돌려줌이 정해져 있다 (광선은 f64 몫, 겹침은 bool). 원본은 false 일 때만 멈추고 undefined 는 이어 간다 | 러스트 함수는 돌려줌을 빼먹을 수 없다. 같은 값을 돌려주면 같게 돈다 |
 | 정수 꼴: 타일 값 u32, 덩이 크기 i32, 세이브 판 u32 와 순번 u64, 거르기 비트 u32, 무리 번호 i32 (원본은 number) | 받는 값의 범위는 두 엔진이 같게 검사한다 (타일 값은 0 ~ 2^32 - 1 의 정수만, 세이브 판은 u32 안, 덩이 크기는 1 이상) |
 | 초안(물리, 공간 나누기)의 실수 고르기는 f64::max, min 이 아니라 원본 Math.max, min 과 같은 뜻의 js_max, js_min 이다 (experimental::jsmath) | f64::max, min 은 NaN 을 버리고 (-0, 0) 부호를 약속하지 않는다. 두 엔진이 NaN 과 ±0 에서도 비트까지 같은 결과를 내려고 |
+| 초안 3D 애니메이션의 동작(클립이나 블렌드 트리)은 AnimationMotion3D 열거이고 뼈대, 클립, 트리, 마스크는 Rc 로 나눠 든다. 층, 상태, 사슬은 가진 쪽에서 get_layer_mut, get_states_mut, get_chain_mut 로 빌려 고친다. 클립의 되풀이와 시작 어긋남과 사건, 트리의 자식은 Rc 로 싸기 전에 정한다 | 원본은 클립이나 트리 객체를 아무거나 받고, 넣은 뒤에도 같은 객체로 고친다. 동작은 같다 |
 | 원본의 문서상 비공개(@private)는 러스트에서 pub(crate) 나 비공개다 (skeleton2djsonreader, dragonbonesreader 모듈, collect_track_events 같은 것) | 공개 API 를 두 엔진이 같게 둔다 |

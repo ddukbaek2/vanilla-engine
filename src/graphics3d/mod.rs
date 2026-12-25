@@ -22,25 +22,62 @@
 //==============================================================================
 pub mod ambientocclusioneffect;
 pub mod bloomeffect;
+pub(crate) mod cubemapfilter;
+pub(crate) mod cubicspline;
+pub(crate) mod environmentlight;
+pub mod environmentmap;
 pub mod fbxloader;
+pub mod hairshadow;
+pub mod hdrimage;
 pub mod jointblock;
 pub mod drawqueue3d;
+pub mod lightbakescene;
 pub mod lightenvironment;
+pub mod lightmap;
+pub(crate) mod litshader;
+pub mod legacylitmaterial;
+pub(crate) mod legacylitshader;
+pub mod litmaterial;
 pub mod material;
 pub mod materialbase;
+pub(crate) mod meshshaders;
 pub mod postprocessstack;
+pub mod lightprobegroup;
+pub mod probecapture;
+pub mod proceduralsky;
+pub mod reflectionprobe;
 pub mod renderer3d;
 pub mod rendertarget;
+pub mod scene3d;
+pub mod scene3dbounds;
+pub mod scene3ddocument;
+mod scene3dsettings;
 pub mod screenoutline;
+pub(crate) mod screenreflection;
 pub mod shader;
 pub mod shaderprogramcache;
 pub mod shadowmap;
+mod drawrenderstate;
+mod shadowregion;
+mod surfacedescription;
+mod surfacefield;
 pub mod skinnedmodel;
+pub(crate) mod skyrenderer;
+pub mod sphericalharmonics;
+pub mod stencilstate;
 pub mod skinnedmodelasset;
+pub mod skinmaterial;
+pub mod skinnedmodelmesh;
 pub mod skinnedmodelrenderer;
+pub(crate) mod skinshader;
 pub mod subsurfacescatteringeffect;
+pub(crate) mod subsurfacescatteringpass;
 pub(crate) mod texturequality;
+pub mod texturestreaming;
+#[cfg(all(test, target_os = "macos"))]
+mod texturestreamingtests;
 pub mod toon;
+pub mod unlitmaterial;
 
 // 풀스크린 패스는 core 의 것을 쓴다. (원본 fullscreenpass.js, ScreenEffect 와 같이 쓰는 부품)
 pub use crate::core::fullscreenpass;
@@ -58,4 +95,26 @@ pub mod lodgroup;
 pub(crate) use crate::core::graphic::{read_framebuffer_binding, read_program_binding, read_texture_binding, read_vertex_array_binding};
 pub mod multilevelbloomeffect;
 #[cfg(all(test, target_os = "macos"))]
+mod ambientocclusioncolortests;
+#[cfg(all(test, target_os = "macos"))]
+mod depthrimtests;
+#[cfg(all(test, target_os = "macos"))]
+mod linesurfacetests;
+#[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
+#[cfg(all(test, target_os = "macos"))]
+mod postprocessalphatests;
+#[cfg(all(test, target_os = "macos"))]
+mod rendertargetimagetests;
+#[cfg(all(test, target_os = "macos"))]
+mod screenreflectiontests;
+#[cfg(all(test, target_os = "macos"))]
+mod skinmaterialtests;
+#[cfg(all(test, target_os = "macos"))]
+mod stencilstatetests;
+#[cfg(all(test, target_os = "macos"))]
+mod surfacefieldtests;
+#[cfg(test)]
+mod scene3ddocumenttests;
+#[cfg(all(test, target_os = "macos"))]
+mod scene3dtests;

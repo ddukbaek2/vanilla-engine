@@ -2866,6 +2866,10 @@ fn save_sprite(sprite: &Sprite, save_context: &UIDocumentSaveContext) -> Map<Str
 	]));
 	write_value(&mut component_data, "spriteDrawMode", Value::from(find_name(&SPRITE_DRAW_MODE_NAME_TABLE, sprite.get_sprite_draw_mode())));
 	write_value(&mut component_data, "spriteBlendMode", Value::from(sprite.get_sprite_blend_mode().get_name()));
+	// 테두리 배율은 처음 값(1)이 아닐 때만 적는다. (칸이 없으면 읽을 때 그대로 둔다)
+	if sprite.get_nine_slice_scale() != 1.0 {
+		write_value(&mut component_data, "nineSliceScale", UIDocument::number_to_value(sprite.get_nine_slice_scale()));
+	}
 	save_linear_gradient_property(sprite.get_linear_gradient(), &mut component_data);
 	component_data
 }
@@ -2901,6 +2905,9 @@ fn load_sprite_fields(sprite: &mut Sprite, component_data: &Map<String, Value>) 
 		if edges.len() == 4 {
 			sprite.set_nine_slice(Rect::create(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]));
 		}
+	}
+	if let Some(nine_slice_scale) = read_number(component_data, "nineSliceScale") {
+		sprite.set_nine_slice_scale(nine_slice_scale);
 	}
 	if let Some(sprite_draw_mode) = read_string(component_data, "spriteDrawMode").and_then(|name| find_value(&SPRITE_DRAW_MODE_NAME_TABLE, name)) {
 		sprite.set_sprite_draw_mode(sprite_draw_mode);
@@ -3524,6 +3531,8 @@ mod tests {
 
 	/// vanilla.js UIDocument.toJsonText(뿌리, false) 가 낸 글. (ShadowText 하나)
 	const SHADOW_TEXT_SCENE_TEXT: &str = include_str!("testdata/uidocument/shadow_text_scene.json");
+	/// 원본 toJsonText 가 낸 나인 슬라이스 테두리 배율 문서.
+	const NINE_SLICE_SCENE_TEXT: &str = include_str!("testdata/uidocument/nine_slice_scene.json");
 
 	/// vanilla.js 가 처음 값의 Outline, SoftShade, ShadowText, UIProgressRing, ShadowImage 를 반사로 적은 컴포넌트 목록. (UIDocument.serializeNode 의 components)
 	const REFLECTED_DEFAULTS_TEXT: &str = include_str!("testdata/uidocument/reflected_defaults.json");
@@ -3621,6 +3630,28 @@ mod tests {
 		assert_eq!(node_tree[ring_id].get_component::<UIProgressRing>().expect("ring").get_ratio(), 0.25);
 		let shade_id = node_tree.find_child_by_name(widget_root_id, "shade").expect("shade");
 		assert!(!node_tree[shade_id].get_component::<SoftShade>().expect("shade").is_enable());
+	}
+
+	//==============================================================================
+	/// 나인 슬라이스 테두리 배율의 왕복. (1 이 아닐 때만 적고, 칸이 없으면 그대로 둔다)
+	//==============================================================================
+	#[test]
+	fn nine_slice_scale_round_trip() {
+		let mut node_tree = NodeTree::new();
+		let mut document = UIDocument::new();
+		let panel_id = document.from_json_text(&mut node_tree, NINE_SLICE_SCENE_TEXT).expect("document");
+		assert_eq!(document.to_json_text(&mut node_tree, panel_id, false), NINE_SLICE_SCENE_TEXT);
+		assert_eq!(node_tree[panel_id].get_component::<Sprite>().expect("sprite").get_nine_slice_scale(), 0.5);
+		node_tree[panel_id].get_component_mut::<Sprite>().expect("sprite").set_nine_slice_scale(1.0);
+		let plain_scene_text = NINE_SLICE_SCENE_TEXT.replace("\"nineSliceScale\":0.5,", "");
+		assert_eq!(document.to_json_text(&mut node_tree, panel_id, false), plain_scene_text);
+		let plain_panel_id = document.from_json_text(&mut node_tree, &plain_scene_text).expect("document");
+		let sprite = node_tree[plain_panel_id].get_component_mut::<Sprite>().expect("sprite");
+		assert_eq!(sprite.get_nine_slice_scale(), 1.0);
+		sprite.set_nine_slice_scale(f64::NAN);
+		assert_eq!(sprite.get_nine_slice_scale(), 1.0);
+		sprite.set_nine_slice_scale(-2.0);
+		assert_eq!(sprite.get_nine_slice_scale(), 0.0);
 	}
 
 	//==============================================================================

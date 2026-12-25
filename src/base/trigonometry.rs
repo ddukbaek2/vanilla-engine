@@ -5,6 +5,8 @@
 //! - 셈: 2/π 비트 표로 Payne-Hanek 줄이기(f 를 200 비트 넘게 정확히) 뒤 |r| <= π/4 에서 두 배 정밀도(double-double) 테일러 급수, 마지막에 한 번 반올림.
 //!   두 배 정밀도 오차는 2^-100 안쪽이라 참값이 두 f64 의 가운데에서 그보다 가까운 입력(알려진 어려운 경우 몇 개)만 끝자리가 갈릴 수 있다.
 //!   크롬 158 과 22,000 입력(±7 부터 ±1e15, 2^-1000 ~ 2^1000)의 sin, cos, tan 을 견줘 모두 같았다.
+//! - sin, cos, acos 는 먼저 급수의 앞 몇 항만 두 배 정밀도로, 뒤는 f64 하나로 셈하고(오차 2^-65 안쪽), 그 오차로 반올림이 갈릴 수 없으면 그 값을 바로 준다(Ziv 의 두 단계 셈).
+//!   갈릴 수 있는 입력(200 에 하나쯤)만 위의 두 배 정밀도 급수를 끝까지 셈한다. 어느 쪽이든 바르게 반올림한 값이라 비트는 같다.
 //! - 아크 코사인은 직접 짠 두 배 정밀도 asin 급수. 아크 탄젠트 둘은 바르게 반올림이 아니라(llvm-libc 문서에 1 ULP) LLVM libc 의 셈 차례를 옮겼다.
 //!   빗변은 V8 이 직접 하는 셈(src/builtins/math.tq)을 그대로 옮겼다. 크롬 158 과 acos 34,022, atan2 70,484, hypot 둘 30,484, 셋 10,264, 넷 3,000 입력을 견줘 모두 같았다.
 //! - sin, cos, tan, acos 는 곱셈과 덧셈을 합치지 않는다(Dekker 나누기). atan2 는 크롬 arm64 와 같게 합친다(mul_add, 모든 플랫폼에서 한 번 반올림이라 같다).
@@ -29,6 +31,9 @@ const TINY: f64 = 7.450580596923828e-9;
 
 // π/4. (이보다 작으면 줄이지 않는다)
 const QUARTER_PI: f64 = 0.7853981633974483;
+
+// 짧은 급수의 상대 오차 상한. (2^-61, 실제 오차는 2^-65 안쪽이라 넉넉하다)
+const SHORT_SERIES_ERROR_BOUND: f64 = 4.336808689942018e-19;
 
 //==============================================================================
 /// 두 수의 합과 반올림 오차. (Knuth TwoSum)
@@ -317,7 +322,91 @@ fn sine_cosine(remainder: (f64, f64)) -> ((f64, f64), (f64, f64)) {
 }
 
 //==============================================================================
-/// 사분면과 나머지. (부호를 뗀 |x| 에 대해)
+/// 짧은 급수. (앞 leading_count 항은 두 배 정밀도, 그 뒤 last 항까지는 f64 하나로 호너)
+/// - f64 로 셈한 뒤쪽은 앞에 square 가 leading_count 번 더 곱해지므로 그 반올림 오차가 결과에서 2^-65 안쪽으로 준다.
+///
+/// # 인자
+/// - `coefficient_list`: 계수 표. (위, 아래)
+/// - `leading_count`: 두 배 정밀도로 셈할 앞 항 수.
+/// - `last`: 넣을 마지막 항 번호.
+/// - `is_alternating`: 홀수 항의 부호를 뒤집는지. (사인과 코사인)
+/// - `square`: 제곱한 변수. (위, 아래)
+///
+/// # 돌려줌
+/// 급수 값. (위, 아래)
+//==============================================================================
+fn short_series(coefficient_list: &[(f64, f64)], leading_count: usize, last: usize, is_alternating: bool, square: (f64, f64)) -> (f64, f64) {
+	let step = if is_alternating { (-square.0, -square.1) } else { square };
+	let mut tail = coefficient_list[last].0;
+	for index in (leading_count..last).rev() {
+		tail = coefficient_list[index].0 + tail * step.0;
+	}
+	let mut sum = (tail, 0.0);
+	for index in (0..leading_count).rev() {
+		sum = add(coefficient_list[index], multiply(sum, step));
+	}
+	sum
+}
+
+//==============================================================================
+/// 짧은 급수의 결과를 반올림. (오차 상한 안에서 반올림이 갈릴 수 있으면 None)
+///
+/// # 인자
+/// - `value`: 결과. (위, 아래)
+///
+/// # 돌려줌
+/// 바르게 반올림한 값. (가를 수 없으면 None, 끝까지 셈해야 한다)
+//==============================================================================
+fn round_short_series(value: (f64, f64)) -> Option<f64> {
+	let bound = value.0.abs() * SHORT_SERIES_ERROR_BOUND;
+	let upper = value.0 + (value.1 + bound);
+	let lower = value.0 + (value.1 - bound);
+	if upper == lower { Some(upper) } else { None }
+}
+
+//==============================================================================
+/// |r| <= π/4 의 사인. (바르게 반올림, 짧은 급수로 가를 수 없으면 끝까지 셈한다)
+///
+/// # 인자
+/// - `remainder`: r. (위, 아래)
+///
+/// # 돌려줌
+/// sin r.
+//==============================================================================
+fn rounded_sine(remainder: (f64, f64)) -> f64 {
+	let series = short_series(&SIN_COEFFICIENTS, 3, 10, true, multiply(remainder, remainder));
+	round_short_series(multiply(series, remainder)).unwrap_or_else(|| sine_cosine(remainder).0.0)
+}
+
+//==============================================================================
+/// |r| <= π/4 의 코사인. (바르게 반올림, 짧은 급수로 가를 수 없으면 끝까지 셈한다)
+///
+/// # 인자
+/// - `remainder`: r. (위, 아래)
+///
+/// # 돌려줌
+/// cos r.
+//==============================================================================
+fn rounded_cosine(remainder: (f64, f64)) -> f64 {
+	let series = short_series(&COS_COEFFICIENTS, 4, 11, true, multiply(remainder, remainder));
+	round_short_series(series).unwrap_or_else(|| sine_cosine(remainder).1.0)
+}
+
+//==============================================================================
+/// 사분면과 나머지. (부호를 뗀 |x| 에 대해, π/4 보다 작으면 그대로)
+///
+/// # 인자
+/// - `value`: |x|. (유한, TINY 이상)
+///
+/// # 돌려줌
+/// (사분면, 나머지 r). |r| <= π/4.
+//==============================================================================
+fn reduce_to_quarter(value: f64) -> (u32, (f64, f64)) {
+	if value < QUARTER_PI { (0, (value, 0.0)) } else { reduce(value) }
+}
+
+//==============================================================================
+/// 사분면과 사인, 코사인. (부호를 뗀 |x| 에 대해, 두 배 정밀도)
 ///
 /// # 인자
 /// - `value`: |x|. (유한, TINY 이상)
@@ -326,7 +415,7 @@ fn sine_cosine(remainder: (f64, f64)) -> ((f64, f64), (f64, f64)) {
 /// (사분면, sin r, cos r).
 //==============================================================================
 fn evaluate(value: f64) -> (u32, (f64, f64), (f64, f64)) {
-	let (quadrant, remainder) = if value < QUARTER_PI { (0, (value, 0.0)) } else { reduce(value) };
+	let (quadrant, remainder) = reduce_to_quarter(value);
 	let (sine, cosine) = sine_cosine(remainder);
 	(quadrant, sine, cosine)
 }
@@ -348,12 +437,12 @@ pub fn sin(value: f64) -> f64 {
 	if magnitude < TINY {
 		return value;
 	}
-	let (quadrant, sine, cosine) = evaluate(magnitude);
+	let (quadrant, remainder) = reduce_to_quarter(magnitude);
 	let result = match quadrant {
-		0 => sine.0,
-		1 => cosine.0,
-		2 => -sine.0,
-		_ => -cosine.0,
+		0 => rounded_sine(remainder),
+		1 => rounded_cosine(remainder),
+		2 => -rounded_sine(remainder),
+		_ => -rounded_cosine(remainder),
 	};
 	if value < 0.0 { -result } else { result }
 }
@@ -375,12 +464,12 @@ pub fn cos(value: f64) -> f64 {
 	if magnitude < TINY {
 		return 1.0;
 	}
-	let (quadrant, sine, cosine) = evaluate(magnitude);
+	let (quadrant, remainder) = reduce_to_quarter(magnitude);
 	match quadrant {
-		0 => cosine.0,
-		1 => -sine.0,
-		2 => -cosine.0,
-		_ => sine.0,
+		0 => rounded_cosine(remainder),
+		1 => -rounded_sine(remainder),
+		2 => -rounded_cosine(remainder),
+		_ => rounded_sine(remainder),
 	}
 }
 
@@ -634,19 +723,29 @@ pub fn acos(value: f64) -> f64 {
 	}
 	if magnitude <= 0.5 {
 		let square = two_product(value, value);
-		let arcsine = multiply((value, 0.0), asin_series(square));
-		let result = add(HALF_PI, (-arcsine.0, -arcsine.1));
-		return result.0 + result.1;
+		let combine = |series: (f64, f64)| -> (f64, f64) {
+			let arcsine = multiply((value, 0.0), series);
+			add(HALF_PI, (-arcsine.0, -arcsine.1))
+		};
+		return round_short_series(combine(short_series(&ASIN_COEFFICIENTS, 5, 30, false, square))).unwrap_or_else(|| {
+			let result = combine(asin_series(square));
+			result.0 + result.1
+		});
 	}
 	// 1 - |x| 는 정확하다. (Sterbenz)
 	let half = (1.0 - magnitude) * 0.5;
 	let root = half.sqrt();
 	let (product, error) = two_product(root, root);
 	let root_low = ((half - product) - error) / (root + root);
-	let arcsine = multiply((root, root_low), asin_series((half, 0.0)));
-	let doubled = (arcsine.0 * 2.0, arcsine.1 * 2.0);
-	let result = if value > 0.0 { doubled } else { add(PI, (-doubled.0, -doubled.1)) };
-	result.0 + result.1
+	let combine = |series: (f64, f64)| -> (f64, f64) {
+		let arcsine = multiply((root, root_low), series);
+		let doubled = (arcsine.0 * 2.0, arcsine.1 * 2.0);
+		if value > 0.0 { doubled } else { add(PI, (-doubled.0, -doubled.1)) }
+	};
+	round_short_series(combine(short_series(&ASIN_COEFFICIENTS, 5, 30, false, (half, 0.0)))).unwrap_or_else(|| {
+		let result = combine(asin_series((half, 0.0)));
+		result.0 + result.1
+	})
 }
 
 //==============================================================================
@@ -764,6 +863,42 @@ mod tests {
 		assert_eq!(cos(0.0), 1.0);
 		assert!(sin(f64::INFINITY).is_nan());
 		assert!(tan(f64::NAN).is_nan());
+	}
+
+	//==============================================================================
+	/// 짧은 급수로 끝낸 값과 끝까지 셈한 값이 같은 비트. (sin, cos, acos, 짧은 급수로 가르지 못한 입력도 있다)
+	//==============================================================================
+	#[test]
+	fn short_series_same_bits_as_full_series() {
+		let mut state = 88172645463325252u64;
+		let mut undecided_count = 0;
+		for index in 0..60000 {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			let unit = (state >> 11) as f64 / 9007199254740992.0;
+			let value = if index % 3 == 0 { unit * 200.0 + TINY } else { unit * 1.8 + TINY };
+			let (quadrant, sine, cosine) = evaluate(value);
+			let (expected_sine, expected_cosine) = match quadrant {
+				0 => (sine.0, cosine.0),
+				1 => (cosine.0, -sine.0),
+				2 => (-sine.0, -cosine.0),
+				_ => (-cosine.0, sine.0),
+			};
+			assert_eq!(sin(value).to_bits(), expected_sine.to_bits(), "sin {:e}", value);
+			assert_eq!(cos(value).to_bits(), expected_cosine.to_bits(), "cos {:e}", value);
+			let (_, remainder) = reduce_to_quarter(value);
+			let series = short_series(&SIN_COEFFICIENTS, 3, 10, true, multiply(remainder, remainder));
+			if round_short_series(multiply(series, remainder)).is_none() {
+				undecided_count += 1;
+			}
+			// |x| <= 1/2 의 아크 코사인.
+			let ratio = unit - 0.5;
+			let arcsine = multiply((ratio, 0.0), asin_series(two_product(ratio, ratio)));
+			let expected = add(HALF_PI, (-arcsine.0, -arcsine.1));
+			assert_eq!(acos(ratio).to_bits(), (expected.0 + expected.1).to_bits(), "acos {:e}", ratio);
+		}
+		assert!(undecided_count > 0 && undecided_count < 1200, "끝까지 셈한 입력 {}", undecided_count);
 	}
 
 	//==============================================================================

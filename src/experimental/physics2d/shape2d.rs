@@ -158,6 +158,8 @@ pub struct ShapeDefinition2D {
 	pub friction: f64,
 	/// 반발 계수. (기본 0, 두 모양의 값은 큰 쪽을 쓴다)
 	pub restitution: f64,
+	/// 구름 저항. (보통 0 ~ 1, 기본 0 이면 구르는 원과 캡슐이 평지에서 멈추지 않는다. 두 모양의 값은 큰 쪽을 쓰고, 버티는 돌림힘의 한도는 이 값 x 두 모양의 반지름 가운데 큰 것 x 누르는 힘이다. 반지름은 원, 캡슐, 모서리가 둥근 다각형에 있다)
+	pub rolling_resistance: f64,
 	/// 충돌 거르기.
 	pub filter: CollisionFilter2D,
 	/// 센서인지. (부딪히지 않고 겹침 사건만 낸다, 기본 false)
@@ -181,7 +183,7 @@ impl Default for ShapeDefinition2D {
 
 impl ShapeDefinition2D {
 	//==============================================================================
-	/// 생성. (밀도 1, 마찰 0.6, 반발 0)
+	/// 생성. (밀도 1, 마찰 0.6, 반발 0, 구름 저항 0)
 	///
 	/// # 돌려줌
 	/// 새 정의.
@@ -191,6 +193,7 @@ impl ShapeDefinition2D {
 			density: 1.0,
 			friction: 0.6,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
 			filter: CollisionFilter2D::new(),
 			is_sensor: false,
 			enable_sensor_events: true,
@@ -225,6 +228,8 @@ pub struct ChainDefinition2D {
 	pub friction: f64,
 	/// 반발 계수. (기본 0)
 	pub restitution: f64,
+	/// 구름 저항. (기본 0, ShapeDefinition2D 와 같다)
+	pub rolling_resistance: f64,
 	/// 충돌 거르기.
 	pub filter: CollisionFilter2D,
 	/// 사용자 값. (선분마다 같은 값)
@@ -253,6 +258,7 @@ impl ChainDefinition2D {
 			is_loop: false,
 			friction: 0.6,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
 			filter: CollisionFilter2D::new(),
 			user_data: PhysicsUserData2D::default(),
 		}
@@ -295,6 +301,7 @@ pub struct Shape2D {
 	pub(crate) density: f64,
 	pub(crate) friction: f64,
 	pub(crate) restitution: f64,
+	pub(crate) rolling_resistance: f64,
 	pub(crate) category_bits: u32,
 	pub(crate) mask_bits: u32,
 	pub(crate) group_index: i32,
@@ -329,6 +336,7 @@ impl Shape2D {
 			density: 1.0,
 			friction: 0.6,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
 			category_bits: 1,
 			mask_bits: u32::MAX,
 			group_index: 0,
@@ -450,6 +458,47 @@ impl Shape2D {
 	//==============================================================================
 	pub fn get_restitution(&self) -> f64 {
 		self.restitution
+	}
+
+	//==============================================================================
+	/// 구름 저항 설정. (다음 걸음부터)
+	///
+	/// # 인자
+	/// - `rolling_resistance`: 구름 저항. (0 이상, 보통 0 ~ 1, 원과 캡슐처럼 반지름이 있는 모양이 닿은 짝에만 걸린다)
+	///
+	/// # 예제
+	/// 평지에서 멈추는 공
+	/// ```rust
+	/// use vanilla::experimental::physics2d::{BodyDefinition2D, BodyType2D, Circle2D, PhysicsVector2, PhysicsWorld2D, Segment2D, ShapeDefinition2D, WorldDefinition2D};
+	///
+	/// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+	/// let ground_id = world.create_body(&BodyDefinition2D::new());
+	/// world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(PhysicsVector2::create(-20.0, 0.0), PhysicsVector2::create(20.0, 0.0)));
+	/// let mut body_definition = BodyDefinition2D::new();
+	/// body_definition.body_type = BodyType2D::Dynamic;
+	/// body_definition.position = PhysicsVector2::create(0.0, -0.5);
+	/// body_definition.linear_velocity = PhysicsVector2::create(2.0, 0.0);
+	/// let ball_id = world.create_body(&body_definition);
+	/// let shape_id = world.create_shape(ball_id, &ShapeDefinition2D::new(), Circle2D::create(PhysicsVector2::create(0.0, 0.0), 0.5)).expect("shape");
+	/// world.get_shape_mut(shape_id).expect("shape").set_rolling_resistance(0.1);
+	/// for _ in 0..300 {
+	/// 	world.step(1.0 / 60.0, 4);
+	/// }
+	/// assert!(world.get_body(ball_id).expect("body").get_linear_velocity().x.abs() < 0.001);
+	/// ```
+	//==============================================================================
+	pub fn set_rolling_resistance(&mut self, rolling_resistance: f64) {
+		self.rolling_resistance = js_max(0.0, rolling_resistance);
+	}
+
+	//==============================================================================
+	/// 구름 저항 반환.
+	///
+	/// # 돌려줌
+	/// 구름 저항.
+	//==============================================================================
+	pub fn get_rolling_resistance(&self) -> f64 {
+		self.rolling_resistance
 	}
 
 	//==============================================================================

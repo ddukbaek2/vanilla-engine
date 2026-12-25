@@ -643,6 +643,7 @@ impl PhysicsWorld2D {
 		data.density = js_max(shape_definition.density, 0.0);
 		data.friction = js_max(shape_definition.friction, 0.0);
 		data.restitution = js_max(shape_definition.restitution, 0.0);
+		data.rolling_resistance = js_max(0.0, shape_definition.rolling_resistance);
 		data.category_bits = shape_definition.filter.category_bits;
 		data.mask_bits = shape_definition.filter.mask_bits;
 		data.group_index = shape_definition.filter.group_index;
@@ -690,6 +691,7 @@ impl PhysicsWorld2D {
 		shape_definition.density = 0.0;
 		shape_definition.friction = chain_definition.friction;
 		shape_definition.restitution = chain_definition.restitution;
+		shape_definition.rolling_resistance = chain_definition.rolling_resistance;
 		shape_definition.filter = chain_definition.filter;
 		shape_definition.user_data = chain_definition.user_data.clone();
 		let segment_count = if chain_definition.is_loop && point_count > 2 {
@@ -1556,6 +1558,9 @@ impl PhysicsWorld2D {
 			}
 			let manifold = &mut contact.manifold;
 			let old_point_count = manifold.point_count;
+			if old_point_count == 0 {
+				contact.rolling_impulse = 0.0;
+			}
 			for point_index in 0..old_point_count {
 				old_id_list[point_index] = manifold.points[point_index].id;
 				old_normal_impulse_list[point_index] = manifold.points[point_index].normal_impulse;
@@ -1700,6 +1705,7 @@ impl PhysicsWorld2D {
 			let shape_b = self.shape_list[contact.shape_index_b].as_ref().expect("모양");
 			contact.friction = (shape_a.friction * shape_b.friction).sqrt();
 			contact.restitution = js_max(shape_a.restitution, shape_b.restitution);
+			contact.rolling_resistance = js_max(shape_a.rolling_resistance, shape_b.rolling_resistance) * js_max(shape_a.radius, shape_b.radius);
 			prepare_contact(contact, body_a, body_b, &self.solver_body_list, context);
 			active_contact_list.push(contact_index);
 		}

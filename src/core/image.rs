@@ -16,8 +16,19 @@
 //!   픽셀을 다시 읽어야 하는 그림은 set_pixels_retained(true) 로 남긴다. (ShadowImage 는 그림을 받을 때 스스로 남기고, 이미 놓였으면 텍스처에서 되읽는다)
 //!   그림은 올린 텍스처를 기억해, Canvas2D 처럼 Graphic 이 없는 곳도 놓인 픽셀을 텍스처에서 되읽는다. (imagetexturecache::restore_image_pixels_from_texture)
 //!   이 엔진은 GL 컨텍스트를 잃었다 되살리는 길이 없어서 놓은 픽셀로 텍스처를 다시 올릴 일은 없다.
+//! - 렌더 타깃 그림(원본 RenderTargetImage, RenderTarget::get_color_image 가 준다)은 픽셀 없이 타깃의 색 텍스처를 복사하지 않고 가리키는 살아 있는 그림이다.
+//!   Sprite, UIImageView, ImageScroller, Frame 과 Graphic 의 그림 그리기(draw_image 와 그 형제들)가 보통 그림처럼 받고, 틴트, 전역 알파, 자르기, 섞기, 조각, 나인 슬라이스가 같게 걸린다.
+//!   타깃의 지금 텍스처와 크기를 따라가고, 타깃을 지우면 크기가 0 이 되어 아무것도 그리지 않는다. 조각 사각형은 보통 그림처럼 왼쪽 위가 원점이다. (텍스처는 아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다)
+//!   픽셀은 미리 곱한 알파, 화면 색(sRGB 값 그대로)으로 읽는다. 실수 색(RGBA16F) 타깃은 값 그대로 그려 0 ~ 1 밖이 잘린다. (HDR 은 ToonPostProcess 로 마무리한 RGBA8 타깃을 쓴다)
+//!   거르기는 이미지 스무딩 설정을 따르고 밉맵은 쓰지 않는다. (크게 줄여 그릴 것은 그 크기로 그리거나 RenderTarget::read_image 로 구워 쓴다)
+//!   CPU 픽셀이 필요한 ShadowImage 와 Canvas2D 는 받지 않는다. (read_image 로 구운 그림을 준다)
+//! - 압축 그림(원본 CompressedImage, CompressedTexture::get_image 가 준다)은 GPU 압축 꼴(BC, ASTC, ETC2)을 풀지 않고 올리는 그림이다.
+//!   Sprite, UIImageView, ImageScroller, Frame, 파티클과 Graphic 의 그림 그리기가 보통 그림처럼 받고 틴트, 전역 알파, 자르기, 섞기, 조각, 나인 슬라이스가 같게 걸린다.
+//!   색은 화면 색(sRGB 값 그대로), 알파는 미리 곱한 것으로 읽는다. 밉맵 설정은 파일에 단계가 둘 이상일 때만 걸린다. (GPU 가 압축 꼴의 밉맵을 짓지 못한다)
+//!   기기가 받지 않는 꼴이면 처음 그릴 때 한 번 알리고 그리지 않는다. CPU 픽셀이 필요한 ShadowImage 와 Canvas2D 는 받지 않는다.
 //==============================================================================
 use crate::base::identifier;
+use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::GlTexture;
 use std::cell::{Cell, Ref, RefCell};
 use std::path::Path;
@@ -51,14 +62,28 @@ use std::rc::Rc;
 //==============================================================================
 pub struct Image {
 	instance_id: u64,
-	width: u32,
-	height: u32,
+	/// 너비. (렌더 타깃 그림은 타깃을 따라 바뀐다)
+	width: Cell<u32>,
+	/// 높이.
+	height: Cell<u32>,
 	/// 프리멀티플라이드 RGBA. (GPU 에 올린 뒤 놓았으면 비어 있다)
 	pixels: RefCell<Vec<u8>>,
 	/// GPU 에 올린 뒤에도 CPU 픽셀을 남길지.
 	is_pixels_retained: Cell<bool>,
 	/// GPU 에 올린 텍스처. (놓은 픽셀을 되읽을 때 쓴다, 올리기 전에는 None)
 	uploaded_texture: Cell<Option<GlTexture>>,
+	/// 렌더 타깃 그림인지. (RenderTarget::get_color_image 가 지은 것)
+	is_render_target_image: bool,
+	/// 렌더 타깃의 지금 색 텍스처. (렌더 타깃 그림만, 타깃을 지웠으면 None)
+	render_target_texture: Cell<Option<GlTexture>>,
+	/// 렌더 타깃이 텍스처를 지은 번호. (GL 이름은 지운 뒤 다시 나올 수 있어 이것으로 견준다)
+	render_target_serial: Cell<u64>,
+	/// 압축 그림인지. (CompressedTexture::get_image 가 지은 것)
+	is_compressed_image: bool,
+	/// 올릴 압축 텍스처. (압축 그림만, 올린 뒤 놓았으면 None)
+	compressed_texture: RefCell<Option<Rc<CompressedTexture>>>,
+	/// 캔버스가 준 그림인지. (Canvas2D::to_image, 내용이 자주 바뀌어 실행 중 아틀라스가 모으지 않는다)
+	is_canvas_image: Cell<bool>,
 }
 
 impl Image {
@@ -72,7 +97,7 @@ impl Image {
 	/// 읽어 푼 그림. 파일을 읽지 못하거나 풀지 못하면 그 까닭을 담은 Err.
 	//==============================================================================
 	pub fn load(path: &Path) -> Result<Rc<Image>, String> {
-		let bytes = std::fs::read(path).map_err(|error| format!("이미지 읽기 실패 ({}): {}", path.display(), error))?;
+		let bytes = crate::platform::assetfile::read_file(path).map_err(|error| format!("이미지 읽기 실패 ({}): {}", path.display(), error))?;
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			crate::base::platform::record_loaded_file(&path.to_string_lossy(), bytes.len() as u64);
@@ -189,7 +214,7 @@ impl Image {
 	}
 
 	//==============================================================================
-	/// 텍스처용 곧은 알파 RGBA 로 풀기. (데스크탑, 툰 렌더러 create_texture_async 의 풀기, 원본 createImageBitmap 의 premultiplyAlpha none, colorSpaceConversion none)
+	/// 텍스처용 곧은 알파 RGBA 로 풀기. (데스크탑의 툰 렌더러 create_texture_async, 웹에서 그 자리에서 푸는 3D 모형의 텍스처, 라이트맵. 원본 createImageBitmap 의 premultiplyAlpha none, colorSpaceConversion none)
 	/// - 박힌 색 프로필(ICC, gAMA 같은)은 바꾸지 않는다. JPEG 은 엔진 해독기로 풀고 EXIF 방향을 따른다. 그 밖은 image 크레이트(PNG, WebP, GIF 의 첫 장, BMP, ICO)다.
 	/// - AVIF 와 SVG 는 받지 않는다. (decode_straight_pixels 와 같다)
 	///
@@ -199,7 +224,6 @@ impl Image {
 	/// # 돌려줌
 	/// (너비, 높이, 곧은 알파 RGBA 픽셀). 풀지 못하면 까닭.
 	//==============================================================================
-	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn decode_texture_straight_pixels(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 		if sniff_image_mime_type(bytes) == Some("image/jpeg") {
 			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
@@ -227,11 +251,17 @@ impl Image {
 		assert_pixel_length(width, height, pixels.len());
 		Rc::new(Image {
 			instance_id: identifier::create_instance_id(),
-			width,
-			height,
+			width: Cell::new(width),
+			height: Cell::new(height),
 			pixels: RefCell::new(pixels),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			is_render_target_image: false,
+			render_target_texture: Cell::new(None),
+			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
 		})
 	}
 
@@ -255,12 +285,138 @@ impl Image {
 		premultiply_straight_pixels(&mut pixels);
 		Rc::new(Image {
 			instance_id: identifier::create_instance_id(),
-			width,
-			height,
+			width: Cell::new(width),
+			height: Cell::new(height),
 			pixels: RefCell::new(pixels),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			is_render_target_image: false,
+			render_target_texture: Cell::new(None),
+			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
 		})
+	}
+
+	//==============================================================================
+	/// 렌더 타깃 그림 생성. (RenderTarget::get_color_image 가 어태치먼트마다 하나 짓는다, 처음에는 텍스처 없이 크기 0)
+	//==============================================================================
+	pub(crate) fn create_render_target_image() -> Rc<Image> {
+		Rc::new(Image {
+			instance_id: identifier::create_instance_id(),
+			width: Cell::new(0),
+			height: Cell::new(0),
+			pixels: RefCell::new(Vec::new()),
+			is_pixels_retained: Cell::new(false),
+			uploaded_texture: Cell::new(None),
+			is_render_target_image: true,
+			render_target_texture: Cell::new(None),
+			render_target_serial: Cell::new(0),
+			is_compressed_image: false,
+			compressed_texture: RefCell::new(None),
+			is_canvas_image: Cell::new(false),
+		})
+	}
+
+	//==============================================================================
+	/// 압축 그림 생성. (CompressedTexture::get_image 가 짓는다, 크기는 0 단계)
+	//==============================================================================
+	pub(crate) fn create_compressed_image(compressed_texture: Rc<CompressedTexture>) -> Rc<Image> {
+		Rc::new(Image {
+			instance_id: identifier::create_instance_id(),
+			width: Cell::new(compressed_texture.get_width()),
+			height: Cell::new(compressed_texture.get_height()),
+			pixels: RefCell::new(Vec::new()),
+			is_pixels_retained: Cell::new(false),
+			uploaded_texture: Cell::new(None),
+			is_render_target_image: false,
+			render_target_texture: Cell::new(None),
+			render_target_serial: Cell::new(0),
+			is_compressed_image: true,
+			compressed_texture: RefCell::new(Some(compressed_texture)),
+			is_canvas_image: Cell::new(false),
+		})
+	}
+
+	//==============================================================================
+	/// 압축 그림인지. (CompressedTexture::get_image 가 준 그림, 원본의 image instanceof CompressedImage)
+	/// - 압축 그림은 CPU 픽셀이 없다. (has_pixels 가 false) 텍스처는 보통 그림처럼 위 줄이 0 행이다.
+	///
+	/// # 돌려줌
+	/// GPU 압축 꼴 그대로 올리는 그림이면 true.
+	///
+	/// # 예제
+	/// 보통 그림은 압축 그림이 아니다
+	/// ```rust
+	/// use vanilla::Image;
+	///
+	/// let image = Image::create_from_pixels(1, 1, vec![255, 0, 0, 255]);
+	/// assert!(!image.is_compressed_image());
+	/// ```
+	//==============================================================================
+	pub fn is_compressed_image(&self) -> bool {
+		self.is_compressed_image
+	}
+
+	//==============================================================================
+	/// 올릴 압축 텍스처. (압축 그림이 아니거나 올린 뒤 놓았으면 None)
+	//==============================================================================
+	pub(crate) fn get_compressed_texture(&self) -> Option<Rc<CompressedTexture>> {
+		self.compressed_texture.borrow().clone()
+	}
+
+	//==============================================================================
+	/// 올린 압축 텍스처 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 부른다, 픽셀을 남기게 했으면 그대로 둔다)
+	//==============================================================================
+	pub(crate) fn release_compressed_texture(&self) {
+		if !self.is_pixels_retained.get() {
+			*self.compressed_texture.borrow_mut() = None;
+		}
+	}
+
+	//==============================================================================
+	/// 렌더 타깃의 지금 텍스처와 크기 걸기. (타깃이 텍스처를 짓거나 지울 때 부른다)
+	//==============================================================================
+	pub(crate) fn set_render_target_texture(&self, texture: Option<GlTexture>, serial: u64, width: u32, height: u32) {
+		self.render_target_texture.set(texture);
+		self.render_target_serial.set(serial);
+		self.width.set(width);
+		self.height.set(height);
+	}
+
+	//==============================================================================
+	/// 렌더 타깃의 지금 텍스처. (타깃을 지웠거나 렌더 타깃 그림이 아니면 None)
+	//==============================================================================
+	pub(crate) fn get_render_target_texture(&self) -> Option<GlTexture> {
+		self.render_target_texture.get()
+	}
+
+	//==============================================================================
+	/// 렌더 타깃이 텍스처를 지은 번호. (0 은 텍스처가 없는 것)
+	//==============================================================================
+	pub(crate) fn get_render_target_serial(&self) -> u64 {
+		self.render_target_serial.get()
+	}
+
+	//==============================================================================
+	/// 렌더 타깃 그림인지. (RenderTarget::get_color_image 가 준 살아 있는 그림, 원본의 image instanceof RenderTargetImage)
+	/// - 렌더 타깃 그림은 CPU 픽셀이 없고(has_pixels 가 false) 텍스처의 아래 줄이 0 행이다. Graphic::get_image_texture 로 텍스처를 받아 직접 쿼드를 쓰면 V 를 뒤집는다.
+	///
+	/// # 돌려줌
+	/// 렌더 타깃의 텍스처를 가리키는 그림이면 true.
+	///
+	/// # 예제
+	/// 보통 그림은 렌더 타깃 그림이 아니다
+	/// ```rust
+	/// use vanilla::Image;
+	///
+	/// let image = Image::create_from_pixels(1, 1, vec![255, 0, 0, 255]);
+	/// assert!(!image.is_render_target_image());
+	/// ```
+	//==============================================================================
+	pub fn is_render_target_image(&self) -> bool {
+		self.is_render_target_image
 	}
 
 	//==============================================================================
@@ -277,20 +433,20 @@ impl Image {
 	/// 너비. (픽셀)
 	///
 	/// # 돌려줌
-	/// 너비. (픽셀)
+	/// 너비. (픽셀, 렌더 타깃 그림은 타깃의 지금 너비, 타깃을 지웠으면 0)
 	//==============================================================================
 	pub fn get_width(&self) -> u32 {
-		self.width
+		self.width.get()
 	}
 
 	//==============================================================================
 	/// 높이. (픽셀)
 	///
 	/// # 돌려줌
-	/// 높이. (픽셀)
+	/// 높이. (픽셀, 렌더 타깃 그림은 타깃의 지금 높이, 타깃을 지웠으면 0)
 	//==============================================================================
 	pub fn get_height(&self) -> u32 {
-		self.height
+		self.height.get()
 	}
 
 	//==============================================================================
@@ -331,6 +487,20 @@ impl Image {
 	//==============================================================================
 	pub fn is_pixels_retained(&self) -> bool {
 		self.is_pixels_retained.get()
+	}
+
+	//==============================================================================
+	/// 캔버스가 준 그림으로 적기. (Canvas2D::to_image)
+	//==============================================================================
+	pub(crate) fn mark_canvas_image(&self) {
+		self.is_canvas_image.set(true);
+	}
+
+	//==============================================================================
+	/// 캔버스가 준 그림인지.
+	//==============================================================================
+	pub(crate) fn is_canvas_image(&self) -> bool {
+		self.is_canvas_image.get()
 	}
 
 	//==============================================================================

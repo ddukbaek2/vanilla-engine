@@ -4,7 +4,7 @@
 //!   (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
 //! - 유니폼 / 어트리뷰트 위치는 처음 물을 때 읽어 담아 둔다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, GlContextIdentity};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -14,6 +14,65 @@ use std::collections::HashMap;
 pub const JOINT_BLOCK_NAME: &str = "JointBlock";
 /// 뼈 행렬 유니폼 블록의 바인딩 자리. (원본 JOINT_BLOCK_BINDING)
 pub const JOINT_BLOCK_BINDING: u32 = 3;
+/// 환경광 유니폼 블록의 이름. (원본 ENVIRONMENT_BLOCK_NAME, 환경맵을 받는 셰이더의 확산 바탕빛과 반사 설정, graphics3d/environmentlight.rs)
+pub(crate) const ENVIRONMENT_BLOCK_NAME: &str = "EnvironmentLight";
+/// 환경광 유니폼 블록의 바인딩 자리. (원본 ENVIRONMENT_BLOCK_BINDING)
+pub(crate) const ENVIRONMENT_BLOCK_BINDING: u32 = 4;
+
+//==============================================================================
+/// 참조 프로그램의 쓰임. (원본 ReferenceShaderProgram 의 referenceUse, 공통 길로 그리는 SkinnedModelRenderer 가 내준 프로그램을 게임이 직접 썼는지)
+/// - 프로그램에 무엇을 바꾸려면 프로그램 객체(get_program)나 유니폼 위치(get_uniform_location)를 받거나 쓰게(use_program) 해야 하므로 이 셋이 길목이다. 재질에 참조로 넘기기만 하는 것은 지나지 않는다.
+/// - 렌더러를 붙들지 않게 쓰임만 나눠 쥔다. (모형 자산이 참조 프로그램을 오래 쥔다)
+//==============================================================================
+#[derive(Debug, Default)]
+pub(crate) struct ProgramUse {
+	/// 렌더러가 스스로 쓰는 중인지. (그동안은 적지 않는다)
+	is_own_use: std::cell::Cell<bool>,
+	/// 렌더러 밖에서 쓴 적이 있는지.
+	is_touched: std::cell::Cell<bool>,
+}
+
+impl ProgramUse {
+	//==============================================================================
+	/// 렌더러 밖에서 쓴 적이 있는지.
+	//==============================================================================
+	pub(crate) fn is_touched(&self) -> bool {
+		self.is_touched.get()
+	}
+
+	//==============================================================================
+	/// 렌더러가 스스로 쓰기 시작. (돌려준 것을 놓을 때까지)
+	//==============================================================================
+	pub(crate) fn begin_own_use(&self) -> ProgramOwnUse<'_> {
+		ProgramOwnUse { program_use: self, previous: self.is_own_use.replace(true) }
+	}
+
+	//==============================================================================
+	/// 쓰임에 적기. (렌더러가 스스로 쓰는 동안은 적지 않는다)
+	//==============================================================================
+	fn mark_touched(&self) {
+		if !self.is_own_use.get() {
+			self.is_touched.set(true);
+		}
+	}
+}
+
+//==============================================================================
+/// 렌더러가 스스로 참조 프로그램을 쓰는 동안 쥐는 것. (놓으면 앞의 상태로 돌린다)
+//==============================================================================
+pub(crate) struct ProgramOwnUse<'a> {
+	program_use: &'a ProgramUse,
+	previous: bool,
+}
+
+impl Drop for ProgramOwnUse<'_> {
+	//==============================================================================
+	/// 놓기.
+	//==============================================================================
+	fn drop(&mut self) {
+		self.program_use.is_own_use.set(self.previous);
+	}
+}
 
 //==============================================================================
 /// 셰이더 프로그램. (버텍스, 프래그먼트 셰이더를 링크한 GL 프로그램과 유니폼, 어트리뷰트 위치 캐시)
@@ -62,6 +121,10 @@ pub struct ShaderProgram {
 	pending_shader_list: RefCell<Option<(crate::core::graphic::GlShader, crate::core::graphic::GlShader)>>,
 	/// 맡긴 짓기가 끝났다고 한 번 확인했는지. (끝남은 되돌지 않으니 다시 묻지 않는다, 원본 isBuildCompleted)
 	is_build_completed: std::cell::Cell<bool>,
+	/// 지은 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	context_identity: Option<GlContextIdentity>,
+	/// 참조 프로그램이면 그 쓰임. (watch_use, 아니면 None)
+	program_use: Option<std::rc::Rc<ProgramUse>>,
 }
 
 // 시험이 지은 프로그램 수를 셀 때. (그리기 프레임이 프로그램을 짓는지 보는 시험)
@@ -155,6 +218,8 @@ impl ShaderProgram {
 				attribute_location_table: RefCell::new(HashMap::new()),
 				pending_shader_list: RefCell::new(None),
 				is_build_completed: std::cell::Cell::new(false),
+				context_identity: gl.read_identity(),
+				program_use: None,
 			})
 		}
 	}
@@ -249,8 +314,17 @@ impl ShaderProgram {
 				attribute_location_table: RefCell::new(HashMap::new()),
 				pending_shader_list: RefCell::new(Some((vertex_shader, fragment_shader))),
 				is_build_completed: std::cell::Cell::new(false),
+				context_identity: gl.read_identity(),
+				program_use: None,
 			})
 		}
+	}
+
+	//==============================================================================
+	/// 지은 컨텍스트를 가르는 값. (상태 캐시를 걸지 않은 컨텍스트면 None)
+	//==============================================================================
+	pub(crate) fn get_context_identity(&self) -> Option<GlContextIdentity> {
+		self.context_identity
 	}
 
 	//==============================================================================
@@ -346,6 +420,7 @@ impl ShaderProgram {
 	/// - `gl`: 프로그램을 만든 GL 컨텍스트.
 	//==============================================================================
 	pub fn use_program(&self, gl: &GlContext) {
+		self.mark_used();
 		if crate::core::glstatecache::is_program_in_use(gl, Some(self.program)) {
 			return;
 		}
@@ -367,6 +442,7 @@ impl ShaderProgram {
 	/// 유니폼 위치. 그 이름의 활성 유니폼이 없으면 None. (처음 물을 때 읽고, 없다는 것까지 담아 둔다)
 	#[allow(clippy::clone_on_copy)]
 	pub fn get_uniform_location(&self, gl: &GlContext, name: &str) -> Option<crate::core::graphic::GlUniformLocation> {
+		self.mark_used();
 		let mut uniform_location_table = self.uniform_location_table.borrow_mut();
 		if let Some(location) = uniform_location_table.get(name) {
 			// 웹의 위치 객체는 Copy 가 아니라 복제한다. (데스크탑은 정수 하나라 복사와 같다)
@@ -408,7 +484,25 @@ impl ShaderProgram {
 	/// 링크한 GL 프로그램 객체.
 	//==============================================================================
 	pub fn get_program(&self) -> crate::core::graphic::GlProgram {
+		self.mark_used();
 		self.program
+	}
+
+	//==============================================================================
+	/// 쓰임을 적게 하기. (공통 길로 그리는 SkinnedModelRenderer 가 내주는 참조 프로그램)
+	//==============================================================================
+	pub(crate) fn watch_use(mut self, program_use: std::rc::Rc<ProgramUse>) -> ShaderProgram {
+		self.program_use = Some(program_use);
+		self
+	}
+
+	//==============================================================================
+	/// 쓰임에 적기. (참조 프로그램만)
+	//==============================================================================
+	fn mark_used(&self) {
+		if let Some(program_use) = self.program_use.as_ref() {
+			program_use.mark_touched();
+		}
 	}
 
 	//==============================================================================
@@ -560,8 +654,10 @@ pub(crate) fn report_shader_build_failure(gl: &GlContext, name: &str, error: &st
 //==============================================================================
 unsafe fn bind_known_blocks(gl: &GlContext, program: crate::core::graphic::GlProgram) {
 	unsafe {
-		if let Some(block_index) = gl.get_uniform_block_index(program, JOINT_BLOCK_NAME) {
-			gl.uniform_block_binding(program, block_index, JOINT_BLOCK_BINDING);
+		for (block_name, block_binding) in [(JOINT_BLOCK_NAME, JOINT_BLOCK_BINDING), (ENVIRONMENT_BLOCK_NAME, ENVIRONMENT_BLOCK_BINDING)] {
+			if let Some(block_index) = gl.get_uniform_block_index(program, block_name) {
+				gl.uniform_block_binding(program, block_index, block_binding);
+			}
 		}
 	}
 }

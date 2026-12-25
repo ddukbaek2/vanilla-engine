@@ -144,6 +144,10 @@ pub(crate) struct Contact {
 	pub(crate) manifold: Manifold,
 	pub(crate) friction: f64,
 	pub(crate) restitution: f64,
+	/// 구름 저항의 길이. (계수 x 반지름, 0 이면 없음)
+	pub(crate) rolling_resistance: f64,
+	pub(crate) rolling_mass: f64,
+	pub(crate) rolling_impulse: f64,
 	pub(crate) softness: Softness,
 	pub(crate) solver_index_a: usize,
 	pub(crate) solver_index_b: usize,
@@ -170,6 +174,9 @@ impl Contact {
 			manifold: Manifold::default(),
 			friction: 0.0,
 			restitution: 0.0,
+			rolling_resistance: 0.0,
+			rolling_mass: 0.0,
+			rolling_impulse: 0.0,
 			softness: Softness::new(),
 			solver_index_a: NO_INDEX,
 			solver_index_b: NO_INDEX,
@@ -197,6 +204,16 @@ pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_
 	contact.inverse_mass_b = inverse_mass_b;
 	contact.inverse_inertia_a = inverse_inertia_a;
 	contact.inverse_inertia_b = inverse_inertia_b;
+	let rolling_mass_inverse = inverse_inertia_a + inverse_inertia_b;
+	contact.rolling_mass = if rolling_mass_inverse > 0.0 {
+		1.0 / rolling_mass_inverse
+	}
+	else {
+		0.0
+	};
+	if !(contact.rolling_resistance > 0.0) {
+		contact.rolling_impulse = 0.0;
+	}
 	contact.softness = if inverse_mass_a == 0.0 || inverse_mass_b == 0.0 {
 		context.static_softness
 	}
@@ -282,6 +299,10 @@ pub(crate) fn warm_start_contact(contact: &Contact, solver_body_list: &mut [Solv
 		angular_velocity_b += inverse_inertia_b * (manifold_point.anchor_b_x * impulse_y - manifold_point.anchor_b_y * impulse_x);
 		velocity_b_x += inverse_mass_b * impulse_x;
 		velocity_b_y += inverse_mass_b * impulse_y;
+	}
+	if contact.rolling_resistance > 0.0 {
+		angular_velocity_a -= inverse_inertia_a * contact.rolling_impulse;
+		angular_velocity_b += inverse_inertia_b * contact.rolling_impulse;
 	}
 	write_solver_velocity(solver_body_list, contact.solver_index_a, velocity_a_x, velocity_a_y, angular_velocity_a);
 	write_solver_velocity(solver_body_list, contact.solver_index_b, velocity_b_x, velocity_b_y, angular_velocity_b);
@@ -385,6 +406,20 @@ pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [Solve
 		velocity_b_x += inverse_mass_b * impulse_x;
 		velocity_b_y += inverse_mass_b * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
+	}
+
+	// 구름 저항. (두 몸의 각속도 차이를 없애되 각 충격을 저항 x 누르는 충격으로 자른다)
+	if contact.rolling_resistance > 0.0 {
+		let mut total_impulse = 0.0;
+		for point_index in 0..contact.manifold.point_count {
+			total_impulse += contact.manifold.points[point_index].normal_impulse;
+		}
+		let maximum_impulse = contact.rolling_resistance * total_impulse;
+		let old_impulse = contact.rolling_impulse;
+		contact.rolling_impulse = js_max(-maximum_impulse, js_min(old_impulse - contact.rolling_mass * (angular_velocity_b - angular_velocity_a), maximum_impulse));
+		let impulse = contact.rolling_impulse - old_impulse;
+		angular_velocity_a -= inverse_inertia_a * impulse;
+		angular_velocity_b += inverse_inertia_b * impulse;
 	}
 
 	write_solver_velocity(solver_body_list, contact.solver_index_a, velocity_a_x, velocity_a_y, angular_velocity_a);

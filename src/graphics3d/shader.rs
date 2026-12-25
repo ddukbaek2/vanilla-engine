@@ -3,10 +3,10 @@
 //! - Shader: 셰이딩 모형 하나의 소스 짓기와 키워드 변형 규칙. (유니티 Shader, 고도 Shader 와 같은 자리)
 //!   재질 키워드(shader_feature, 재질이 켜고 끔)와 장면 키워드(multi_compile, 렌더러가 빛과 그림자를 보고 켬)를 두 마스크로 나눠 든다.
 //!   꺼진 키워드는 정의 차례(keyword_order)대로 셰이더가 글을 빼는 정의가 된다. 두 마스크가 모두 켠 것이 기본 변형이다.
-//! - ShaderPass: 셰이더가 내는 패스. (유니티 LightMode 태그, forward, outline, shadow_caster, depth_normals, meta)
+//! - ShaderPass: 셰이더가 내는 패스. (유니티 LightMode 태그, forward, outline, shadow_caster, depth_normals, subsurface, meta)
 //!   meta 는 라이트맵 굽기 패스 자리다. 이 판에서는 어느 셰이더도 내지 않는다.
 //! - IndirectMode: 간접광 길. (장면 키워드 자리, 이 판은 반구(Hemisphere)만 있다, 셰이더가 갖추지 않은 길은 Hemisphere 로 내린다)
-//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin" 을 처음 찾을 때 넣는다)
+//! - ShaderLibrary: 이름으로 셰이더 찾기. (엔진 셰이더 "vanilla/toon", "vanilla/lit"(스킨 모형의 PBR), "vanilla/skin"(사람 피부의 스킨 모형 꼴), "vanilla/litMesh"(LitMaterial 의 메시 꼴), "vanilla/skinMesh"(SkinMaterial 의 메시 꼴), "vanilla/unlit"(UnlitMaterial), "vanilla/legacyLit"(LegacyLitMaterial)을 처음 찾을 때 넣는다)
 //!   원본은 모듈을 읽을 때 넣고, 러스트는 처음 쓸 때 넣는다. GL 객체가 아니라 스레드마다 하나다(GL 컨텍스트가 도는 스레드).
 //! - 프로그램 짓기와 캐시는 ShaderProgramCache 가 한다. 셰이더는 소스만 짓는다(GL 없이 부를 수 있다).
 //!
@@ -52,10 +52,16 @@ pub enum ShaderPass {
 	Outline,
 	/// 그림자 판에 드리우는 깊이. (유니티 ShadowCaster, 알파 시험은 요청의 is_alpha_tested)
 	ShadowCaster,
+	/// 가짜 그림자. (모형을 해가 나아가는 쪽으로 밀어 한 색으로 곱한다, 머리카락이 얼굴에 드리우는 그림자, lilToon 의 FakeShadow 셰이더)
+	FakeShadow,
+	/// 화면 공간 앞머리 그림자. (얼굴을 한 번 더 그리며 머리카락 깊이 판을 읽어 한 색으로 곱한다, DrawQueue3D::set_hair_shadow)
+	HairShadow,
 	/// 깊이와 노멀 판. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 DepthNormals)
 	DepthNormals,
 	/// 라이트맵 굽기 패스. (재질의 알베도와 빛남을 라이트맵 UV 공간에 그린다, 유니티 Meta)
 	Meta,
+	/// 표면 아래 흐림. (재질의 확산 조도와 바탕색을 나눠 그린다, 후처리가 조도를 흐려 씬에 더한다, 유니티 HDRP 의 SSS 버퍼 자리)
+	Subsurface,
 }
 
 impl ShaderPass {
@@ -63,7 +69,7 @@ impl ShaderPass {
 	/// 원본의 값 글. (원본 ShaderPass 의 값, 프로그램 캐시 열쇠와 알림 글)
 	///
 	/// # 돌려줌
-	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "depthNormals", "meta")
+	/// 원본의 값 글. ("forward", "outline", "shadowCaster", "fakeShadow", "hairShadow", "depthNormals", "meta", "subsurface")
 	//==============================================================================
 	pub fn as_str(self) -> &'static str {
 		match self {
@@ -76,11 +82,20 @@ impl ShaderPass {
 			ShaderPass::ShadowCaster => {
 				"shadowCaster"
 			}
+			ShaderPass::FakeShadow => {
+				"fakeShadow"
+			}
+			ShaderPass::HairShadow => {
+				"hairShadow"
+			}
 			ShaderPass::DepthNormals => {
 				"depthNormals"
 			}
 			ShaderPass::Meta => {
 				"meta"
+			}
+			ShaderPass::Subsurface => {
+				"subsurface"
 			}
 		}
 	}
@@ -88,7 +103,7 @@ impl ShaderPass {
 
 //==============================================================================
 /// 간접광 길. (원본 IndirectMode, 장면 키워드 자리, 유니티의 바탕빛, 라이트 프로브, 라이트맵 키워드)
-/// - 이 판은 Hemisphere 만 있다. 셰이더가 갖추지 않은 길을 고르면 Hemisphere 로 내린다. (Shader::read_indirect_mode)
+/// - 툰은 Hemisphere 만, 메시 꼴 Lit 은 모두 갖췄다. (툰의 다른 바탕빛은 ToonLightResponse 에서 고른다) 셰이더가 갖추지 않은 길을 고르면 Hemisphere 로 내린다. (Shader::read_indirect_mode)
 ///
 /// # 예제
 /// 갖추지 않은 길은 반구로 내림
@@ -157,7 +172,7 @@ const SHADER_VARIANT_KEY_MAXIMUM: u64 = 9007199254740991;
 pub struct ShaderSampler<'a> {
 	/// 셰이더의 샘플러 이름.
 	pub name: &'a str,
-	/// 켜면 이 샘플러를 쓰는 키워드.
+	/// 켜면 이 샘플러를 쓰는 키워드. (빈 글이면 늘 쓴다, 원본의 null)
 	pub keyword: &'a str,
 	/// 함께 켜져야 쓰는 키워드. (없으면 None)
 	pub requires: Option<&'a str>,
@@ -221,7 +236,7 @@ pub struct ShaderProgramRequest<'a> {
 	pub is_lod_faded: bool,
 	/// 모서리 어둠 몸인지.
 	pub is_ambient_occlusion: bool,
-	/// 알파 시험 그림자 깊이인지. (shadow_caster 패스)
+	/// 알파 시험을 하는지. (shadow_caster 와 depth_normals 패스)
 	pub is_alpha_tested: bool,
 	/// 색 공간. (None 이면 엔진의 색 공간)
 	pub color_space: Option<ColorSpace>,
@@ -278,6 +293,8 @@ static NEXT_SHADER_ID: AtomicU32 = AtomicU32::new(1);
 #[derive(Clone, Debug)]
 struct SamplerBits {
 	name: String,
+	/// 키워드와 상관없이 늘 쓰는지. (설명의 keyword 가 빈 글)
+	is_always_enabled: bool,
 	material_bit: u32,
 	scene_bit: u32,
 	required_material_bit: u32,
@@ -370,6 +387,7 @@ impl Shader {
 		}
 		shader.sampler_list = description.sampler_list.iter().map(|sampler| SamplerBits {
 			name: String::from(sampler.name),
+			is_always_enabled: sampler.keyword.is_empty(),
 			material_bit: shader.read_material_keyword_bit(sampler.keyword),
 			scene_bit: shader.read_scene_keyword_bit(sampler.keyword),
 			required_material_bit: sampler.requires.map(|requires| shader.read_material_keyword_bit(requires)).unwrap_or(0),
@@ -619,7 +637,7 @@ impl Shader {
 	/// 내장 샘플러가 두 마스크에서 쓰이는지.
 	//==============================================================================
 	fn is_sampler_used(sampler: &SamplerBits, material_keyword_mask: u32, scene_keyword_mask: u32) -> bool {
-		(material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
+		(sampler.is_always_enabled || material_keyword_mask & sampler.material_bit != 0 || scene_keyword_mask & sampler.scene_bit != 0) && material_keyword_mask & sampler.required_material_bit == sampler.required_material_bit && scene_keyword_mask & sampler.required_scene_bit == sampler.required_scene_bit
 	}
 
 	//==============================================================================
@@ -711,7 +729,22 @@ thread_local! {
 }
 
 //==============================================================================
-/// 이름으로 셰이더 찾기. (원본 ShaderLibrary, 엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin" 은 처음 쓸 때 넣는다)
+/// 이어 붙일 재질의 셰이더 조각 읽기. (없거나 비었으면 처음 글)
+/// - 줄바꿈 없이 끝난 조각은 줄을 닫아 준다. 바로 뒤에 붙는 글이 #ifdef 로 시작하거나 조각이 // 주석으로 끝나면 셰이더가 지어지지 않는다.
+//==============================================================================
+pub(crate) fn read_material_chunk(chunk: Option<&str>, fallback: &str) -> String {
+	match chunk {
+		Some(chunk) if !chunk.is_empty() => {
+			if chunk.ends_with('\n') { String::from(chunk) } else { format!("{}\n", chunk) }
+		}
+		_ => {
+			String::from(fallback)
+		}
+	}
+}
+
+//==============================================================================
+/// 이름으로 셰이더 찾기. (원본 ShaderLibrary, 엔진 셰이더 "vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit", "vanilla/legacyLit" 은 처음 쓸 때 넣는다)
 /// - 같은 이름을 다시 넣으면 새 것으로 바뀐다. (이미 짓은 렌더러는 그대로 자기 셰이더를 쓴다)
 ///
 /// # 예제
@@ -720,7 +753,7 @@ thread_local! {
 /// use vanilla::ShaderLibrary;
 ///
 /// let name_list = ShaderLibrary::read_name_list();
-/// for name in ["vanilla/toon", "vanilla/lit", "vanilla/skin"] {
+/// for name in ["vanilla/toon", "vanilla/lit", "vanilla/skin", "vanilla/litMesh", "vanilla/unlit", "vanilla/legacyLit"] {
 /// 	assert!(name_list.iter().any(|registered| registered == name));
 /// }
 /// assert!(ShaderLibrary::find("vanilla/unknown").is_none());
@@ -736,7 +769,7 @@ impl ShaderLibrary {
 		if IS_BUILTIN_REGISTERED.with(|flag| flag.replace(true)) {
 			return;
 		}
-		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::skinnedmodelrenderer::read_lit_shader(), crate::graphics3d::humanskinrenderer::read_skin_shader()] {
+		for shader in [crate::graphics3d::toon::toonrenderer::read_toon_shader(), crate::graphics3d::litshader::read_lit_shader(), crate::graphics3d::skinshader::read_skin_shader(), crate::graphics3d::meshshaders::read_lit_mesh_shader(), crate::graphics3d::meshshaders::read_skin_mesh_shader(), crate::graphics3d::meshshaders::read_unlit_shader(), crate::graphics3d::meshshaders::read_legacy_lit_shader()] {
 			ShaderLibrary::insert(shader);
 		}
 	}
@@ -835,14 +868,14 @@ mod keyword_word_tests {
 	//==============================================================================
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열은 남긴 비트 14 를 건너뛴 15 ~ 24. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열넷은 남긴 비트 14 를 건너뛴 15 ~ 28. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 24);
+		assert_eq!(toon_draw_list.len(), 28);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture,hatching,parallax,emissionAnimation");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture,hatching,parallax,emissionAnimation,dissolve,characterShadow,shadowExtinction,surfaceCoverage");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
 		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
@@ -853,17 +886,26 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("hatching"), 4194304);
 		assert_eq!(toon_shader.read_material_keyword_bit("parallax"), 8388608);
 		assert_eq!(toon_shader.read_material_keyword_bit("emissionAnimation"), 16777216);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216);
-		// 툰 빛 갈래 16 개는 비트 0 ~ 15. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight");
+		assert_eq!(toon_shader.read_material_keyword_bit("dissolve"), 33554432);
+		assert_eq!(toon_shader.read_material_keyword_bit("characterShadow"), 67108864);
+		assert_eq!(toon_shader.read_material_keyword_bit("shadowExtinction"), 134217728);
+		assert_eq!(toon_shader.read_material_keyword_bit("surfaceCoverage"), 268435456);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 + 67108864 + 134217728 + 268435456);
+		// 툰 빛 갈래 21 개는 비트 0 ~ 20. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19, ambientOcclusionColor 20)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection,ambientOcclusionColor");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
 		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
 		assert_eq!(toon_shader.read_scene_keyword_bit("backlight"), 32768);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 65535);
+		assert_eq!(toon_shader.read_scene_keyword_bit("environmentDiffuse"), 65536);
+		assert_eq!(toon_shader.read_scene_keyword_bit("lightProbeDiffuse"), 131072);
+		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDiffuse"), 262144);
+		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDirection"), 524288);
+		assert_eq!(toon_shader.read_scene_keyword_bit("ambientOcclusionColor"), 1048576);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 2097151);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
-		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 15);
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 17);
 		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);
@@ -873,6 +915,10 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_sampler_name_list(toon_shader.read_material_keyword_bit("hatching") | toon_shader.read_material_keyword_bit("parallax"), 0).join(","), "hatchingTexture,controlTexture");
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("parallax") | toon_shader.read_material_keyword_bit("hairShiftTexture") | toon_shader.read_material_keyword_bit("hairHighlight"), 0), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("emissionAnimation"), 0), 0);
+		// 캐릭터 그림자 칸과 그림자 꿰뚫음은 해 그림자 샘플러 하나를 같이 쓴다.
+		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_mask(&["shadow", "characterShadow", "shadowExtinction"]).unwrap(), 0), 1);
+		// 디졸브와 시차는 컨트롤 텍스처 하나.
+		assert_eq!(toon_shader.read_sampler_name_list(toon_shader.read_material_keyword_bit("dissolve") | toon_shader.read_material_keyword_bit("parallax"), 0).join(","), "controlTexture");
 
 		// 2. 남긴 비트를 건너뛴 자리: 키워드 29 개면 비트 0 ~ 13, 15 ~ 29 를 받는다.
 		let wide_shader = create_shader(29, 22, LOD_FADE_BIT | MORPH_BIT);

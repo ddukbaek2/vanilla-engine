@@ -73,7 +73,7 @@ pub(crate) fn parse_canvas_font(font_string: &str) -> Option<CanvasFont> {
 				return None;
 			}
 			// 크롬 기본 제공자: 컨트롤 셋은 기본 글자 크기(16)보다 2pt(96dpi 에서 2 / 72 x 96 px) 작다. 윈도우의 small-caption, menu, status-bar 는 운영체제 글꼴이다.
-			let (family_name, font_size) = match crate::platform::desktop::systemfont::read_system_font_keyword(&keyword) {
+			let (family_name, font_size) = match crate::platform::systemfont::read_system_font_keyword(&keyword) {
 				Some(system_font) => {
 					system_font
 				}
@@ -428,7 +428,7 @@ fn serialize_family_name(family_name: &FamilyName) -> String {
 			return keyword.clone();
 		}
 		FamilyName::Named(name) => {
-			if cfg!(target_os = "macos") && name == "BlinkMacSystemFont" {
+			if cfg!(all(target_os = "macos", not(vanilla_external_platform))) && name == "BlinkMacSystemFont" {
 				"system-ui"
 			}
 			else {
@@ -1373,7 +1373,7 @@ mod tests {
 		for keyword in ["small-caption", "menu", "status-bar"] {
 			let serialized_font = parse_canvas_font(keyword).unwrap().serialized_font;
 			if cfg!(target_os = "windows") {
-				let (family_name, font_size) = crate::platform::desktop::systemfont::read_system_font_keyword(keyword).expect("NONCLIENTMETRICS");
+				let (family_name, font_size) = crate::platform::systemfont::read_system_font_keyword(keyword).expect("NONCLIENTMETRICS");
 				assert!(font_size >= 1.0);
 				assert_eq!(serialized_font, format!("{}px {}", format_css_number(font_size), serialize_family_name(&FamilyName::Named(family_name))));
 			}
@@ -1381,7 +1381,7 @@ mod tests {
 				assert_eq!(serialized_font, "16px Arial");
 			}
 		}
-		assert!(crate::platform::desktop::systemfont::read_system_font_keyword("caption").is_none());
+		assert!(crate::platform::systemfont::read_system_font_keyword("caption").is_none());
 	}
 
 	//==============================================================================

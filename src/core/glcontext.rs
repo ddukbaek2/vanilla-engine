@@ -21,6 +21,24 @@ mod generated;
 thread_local! {
 	/// WebGL 컨텍스트를 잃은 동안 참. (웹 플랫폼이 webglcontextlost 에서 세우고 되살려 자원을 다시 지은 뒤 내린다. 데스크탑은 늘 거짓)
 	static IS_CONTEXT_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	/// WebGL 컨텍스트를 잃은 수. (데스크탑은 늘 0)
+	static CONTEXT_LOSS_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+//==============================================================================
+/// GPU 자원을 나눠 쓸 수 있는 컨텍스트를 가르는 값. (같으면 같은 컨텍스트이고 그 사이에 잃지 않았다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct GlContextIdentity {
+	state_cache_serial: u64,
+	loss_count: u32,
+}
+
+//==============================================================================
+/// 컨텍스트를 잃었는지와 지금까지 잃은 수. (GL 자원을 지은 때의 수와 견줘, 되살아난 뒤 다시 지을지 gl 없이도 안다)
+//==============================================================================
+pub(crate) fn read_context_loss() -> (bool, u32) {
+	(IS_CONTEXT_LOST.with(|is_context_lost| is_context_lost.get()), CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()))
 }
 
 //==============================================================================
@@ -87,8 +105,17 @@ impl GlContext {
 	pub(crate) fn set_context_lost(is_context_lost: bool) {
 		IS_CONTEXT_LOST.with(|cell| cell.set(is_context_lost));
 		if is_context_lost {
+			CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.set(context_loss_count.get() + 1));
 			gpumemorytracker::forget_all();
 		}
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 가르는 값 읽기. (상태 캐시를 건 컨텍스트마다 다르고, 컨텍스트를 잃으면 바뀐다, 상태 캐시를 걸지 않았으면 None)
+	//==============================================================================
+	pub(crate) fn read_identity(&self) -> Option<GlContextIdentity> {
+		let state_cache_serial = glstatecache::read_serial(&self.context)?;
+		Some(GlContextIdentity { state_cache_serial, loss_count: CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()) })
 	}
 
 	//==============================================================================
@@ -516,6 +543,77 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn depth_func(&self, func: u32) {
 		unsafe { glstatecache::depth_func(&self.context, func) }
+	}
+
+	//==============================================================================
+	/// 스텐실 견주기. (원본 stencilFunc, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `func`: 견주기. (NEVER ~ ALWAYS)
+	/// - `reference`: 기준값.
+	/// - `mask`: 읽기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_func(&self, func: u32, reference: i32, mask: u32) {
+		unsafe { glstatecache::stencil_func(&self.context, func, reference, mask) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 견주기. (원본 stencilFuncSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `func`: 견주기. (NEVER ~ ALWAYS)
+	/// - `reference`: 기준값.
+	/// - `mask`: 읽기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_func_separate(&self, face: u32, func: u32, reference: i32, mask: u32) {
+		unsafe { glstatecache::stencil_func_separate(&self.context, face, func, reference, mask) }
+	}
+
+	//==============================================================================
+	/// 스텐실 쓰기 마스크. (원본 stencilMask, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `mask`: 쓰기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_mask(&self, mask: u32) {
+		unsafe { glstatecache::stencil_mask(&self.context, mask) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 쓰기 마스크. (원본 stencilMaskSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `mask`: 쓰기 마스크.
+	//==============================================================================
+	pub unsafe fn stencil_mask_separate(&self, face: u32, mask: u32) {
+		unsafe { glstatecache::stencil_mask_separate(&self.context, face, mask) }
+	}
+
+	//==============================================================================
+	/// 스텐실 연산. (원본 stencilOp, 앞면과 뒷면 모두)
+	///
+	/// # 인자
+	/// - `stencil_fail`: 스텐실에서 떨어졌을 때의 연산.
+	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
+	/// - `pass`: 통과했을 때의 연산.
+	//==============================================================================
+	pub unsafe fn stencil_op(&self, stencil_fail: u32, depth_fail: u32, pass: u32) {
+		unsafe { glstatecache::stencil_op(&self.context, stencil_fail, depth_fail, pass) }
+	}
+
+	//==============================================================================
+	/// 한 면의 스텐실 연산. (원본 stencilOpSeparate)
+	///
+	/// # 인자
+	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
+	/// - `stencil_fail`: 스텐실에서 떨어졌을 때의 연산.
+	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
+	/// - `pass`: 통과했을 때의 연산.
+	//==============================================================================
+	pub unsafe fn stencil_op_separate(&self, face: u32, stencil_fail: u32, depth_fail: u32, pass: u32) {
+		unsafe { glstatecache::stencil_op_separate(&self.context, face, stencil_fail, depth_fail, pass) }
 	}
 
 	//==============================================================================
@@ -1060,6 +1158,26 @@ impl GlContext {
 		unsafe { self.context.tex_image_2d(target, level, internal_format, width, height, border, format, ty, pixels) }
 		if gpumemorytracker::is_enabled() {
 			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, ty);
+		}
+	}
+
+	//==============================================================================
+	/// 압축된 2D 텍스처 올리기. (glow 의 같은 이름, GPU 메모리 셈이 켜져 있으면 묶인 텍스처의 그 단계 바이트를 블록 수로 적는다)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `level`: glow 의 같은 인자.
+	/// - `internal_format`: glow 의 같은 인자.
+	/// - `width`: glow 의 같은 인자.
+	/// - `height`: glow 의 같은 인자.
+	/// - `border`: glow 의 같은 인자.
+	/// - `image_size`: glow 의 같은 인자.
+	/// - `pixels`: glow 의 같은 인자.
+	//==============================================================================
+	pub unsafe fn compressed_tex_image_2d(&self, target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, image_size: i32, pixels: &[u8]) {
+		unsafe { self.context.compressed_tex_image_2d(target, level, internal_format, width, height, border, image_size, pixels) }
+		if gpumemorytracker::is_enabled() {
+			gpumemorytracker::set_texture_level(self.read_tracked_texture(target), target, level, internal_format as u32, width, height, 1, 0);
 		}
 	}
 

@@ -87,3 +87,80 @@ cargo run -p vanilla-engine-licenses -- --manifest-path <Cargo.toml> --out <파�
 - 표기 의무가 없는 라이선스(CC0-1.0, Unlicense, 0BSD, MIT-0)로 쓰는 크레이트는 끝 절에 한 줄씩만 둔다.
 - 실린 자료 절: 크레이트가 아닌 제3자 자료(소스에 옮겨 온 셈, 자료 파일)는 THIRD_PARTY_LICENSES.md 의 두 표시 줄(`<!-- vanilla-engine-licenses: bundled materials begin -->`, `end -->`) 사이에 손으로 쓴다. 다시 지을 때 그 사이는 그대로 남는다. (짓는 파일이 .md 면 그 파일에서, 아니면 워크스페이스 뿌리의 THIRD_PARTY_LICENSES.md 에서 읽는다) 의존 크레이트 폴더의 THIRD_PARTY_LICENSES.md 에 그 절이 있으면(게임이 쓰는 vanilla-engine 같은) "Materials bundled in <크레이트> <판>" 아래 싣는다.
 - 개인 경로(~/.cargo 같은)와 시각은 쓰지 않는다. 의존이 같으면 같은 파일이 나와 --check 로 견줄 수 있다.
+
+## checkexternalplatform.sh
+바깥 플랫폼 갈래(cfg vanilla_external_platform)의 컴파일과 의존 검사.
+```bash
+tools/checkexternalplatform.sh
+```
+- 바깥 cfg 로 윈도우 대상(x86_64-pc-windows-msvc)에 `cargo check --no-default-features` 가 오류 없이 끝나는지, 바깥 cfg 의 `cargo tree` 에 데스크탑 의존(winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows)이 맥, 윈도우, 리눅스 세 대상 모두에서 없는지 본다. cfg 를 주지 않은 맥에는 그 의존이 보여야 검사가 헛돌지 않은 것이므로 그것도 본다. 하나라도 어긋나면 0 이 아닌 값으로 끝난다.
+- 윈도우 대상이 안 깔려 있으면 rustup 으로 깐다. 쓰고 나서 교차 대상 폴더는 tools/engine/rust/cleantarget.sh 가 치운다.
+- 바깥 크레이트가 플랫폼을 붙이는 법은 docs/platform/external-platform.md.
+
+## gdkpackage
+게임 폴더를 엑스박스 PC 꾸러미(MSIXVC2)로 묶는 도구. (워크스페이스 크레이트 vanilla-engine-gdkpackage)
+```bash
+cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> --gdk <GDK 폴더> [--gdk <GDK 폴더>] --out <낼 폴더> [--msixvc1 [--key <key.lekb>]]
+```
+- 게임 폴더에 출시 빌드 실행 파일, 자산, 로고 PNG 를 먼저 둔다. 도구는 거기에 MicrosoftGame.config 를 쓰고 GDK 의 DLL 을 옮긴 뒤 makepkg 로 묶는다. 윈도우가 아니면 설정 파일까지만 하고 명령을 찍는다.
+- GDK 는 이 저장소에 없다. 마이크로소프트에서 받아 약관에 동의한 뒤, 설치한 폴더나 NuGet 꾸러미(Microsoft.GDK.Windows, Microsoft.GDK.Core)를 푼 폴더를 --gdk 로 준다.
+- gdk.json (파트너 센터의 제품 설정에서 옮겨 적는다. 로고 경로는 게임 폴더 기준, 번호 셋은 엑스박스 서비스를 쓸 때)
+```json
+{
+	"identityName": "Company.Game", "publisher": "CN=...", "version": "1.0.0.0", "executable": "game.exe",
+	"displayName": "Game", "publisherDisplayName": "Company", "description": "Game", "backgroundColor": "#000000",
+	"storeLogo": "logo/store.png", "square150x150Logo": "logo/150.png", "square44x44Logo": "logo/44.png", "square480x480Logo": "logo/480.png", "splashScreenImage": "logo/splash.png",
+	"usesXboxServices": true, "titleId": "0123ABCD", "msaAppId": "0000000000000000", "storeId": "9NXXXXXXXXXX"
+}
+```
+- titleId 와 msaAppId 를 주면 사용자 모형을 '로그인한 사용자가 도는 동안 바뀌지 않음'(AdvancedUserModel false)으로 적는다. 시작할 때 운영체제가 로그인을 맡고, 로그아웃하면 게임을 끝낸다. 그래서 게임 안에 계정을 고르는 화면이 없어도 된다.
+- 로고 크기: 스토어 100x100, 150x150, 44x44, 480x480, 시작 화면 1920x1080.
+- 낼 폴더에 꾸러미(.msixvc)와 제출 검사 기록(Validator_*.xml)이 나온다. 개발 기계에는 `wdapp install <꾸러미>` 로 깐다.
+- --msixvc1 은 앞 꼴인 MSIXVC 다. 2027 년 10 월에 없어질 꼴이라고 makepkg 가 알린다. 스토어에 낼 것은 `makepkg genkey` 로 지은 열쇠를 --key 로 준다. (MSIXVC2 는 스토어가 암호화를 맡아 열쇠가 없다)
+- 게임 코드는 GdkPlatformService 를 Engine::set_platform_service 에 끼운다. (src/platform/service/gdk.rs)
+
+## 씬 뷰어
+3D 씬 파일(`.scene3d.json`) 하나와 모델 파일 하나를 띄우고, 고쳐서 씬 파일로 내려받는 웹 도구. 두 엔진이 같이 쓴다. (원본 vanilla.js 저장소의 tools/sceneviewer, 한 파일이라 내려받아 바로 연다: https://github.com/ddukbaek2/vanilla.js/blob/release/tools/sceneviewer/sceneviewer.html )
+- 내려받은 씬 파일은 `Scene3D::load_from_url` 이나 `Scene3D::create_from_files` 로 읽는다. 같은 씬 파일과 모델 파일이면 도구와 같은 화면이다.
+- 주소 꼬리(scene, model, clip, time, capture)와 기본 씬 셋(studio, toon, realistic)은 원본 tools/TOOLS.md 의 '씬 뷰어' 절, 씬 파일의 꼴은 ARCHITECTURE.md 6 장의 '3D 씬 파일'.
+
+## lightbaker
+라이트맵과 라이트 프로브를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-lightbaker, CPU 경로 추적, 엔진과 serde_json 과 png 만 씀, 엔진 라이브러리는 이 도구를 모른다)
+```bash
+cargo run --release -p vanilla-engine-lightbaker -- <장면.json> --out <낼 폴더> [--threads <수>] [--samples <수>] [--bounces <수>] [--points <자리.json>] [--quiet]
+```
+- 장면 자료는 두 엔진의 LightBakeScene 이 쓴다. (정적 물체의 모형 배열이나 .glb 파일, 재질의 바탕색과 빛남, 빛, 하늘, 라이트 프로브 격자, 설정) 결과 폴더는 두 엔진의 LightmapBake 가 읽는다.
+- 나오는 파일: lightmap.json(물체마다의 자리와 펼친 UV), lightmap<번호>.ktx2(RGBA16F), lightmap<번호>.png(RGBM, 낮은 품질 단계용), lightmap<번호>_direction.png(방향), lightprobes.json(LightProbeGroup 의 자료), <모형>.lightmap.glb(두 번째 UV 가 없던 .glb 에 TEXCOORD_1 을 넣은 것)
+- 설정(처음 값): texelsPerUnit 월드 1 마다의 텍셀 수(16), maximumSize 아틀라스 한 변의 상한(1024), padding 조각 사이의 텍셀(4), sampleCount 텍셀마다의 표본(256), bounceCount 튕기는 수(4), seed 씨앗(1), isDenoised 잡음 거르기(참), isDirectional 방향 라이트맵(참), probeSampleCount 프로브마다의 표본(4096).
+- --samples 와 --bounces 는 자료의 설정 대신 쓴다. (빠르게 미리 볼 때) --threads 는 스레드 수이고 몇으로 해도 결과가 바이트까지 같다. --points 는 확인용으로, 자리 목록마다 라이트맵을 거치지 않은 답을 points.json 에 쓴다.
+- 벽을 사이에 두고 밝기가 크게 다른 두 방을 한 바닥이 가로지르면 벽 두께가 텍셀 둘보다 두꺼워야 빛이 새지 않는다. (얇으면 texelsPerUnit 을 올리거나 방마다 바닥을 나눈다)
+- 이음매 맞추기: 매끈하게 이어진 면(자리와 노멀이 같은 모서리)을 UV 조각 둘이 나눠 가지면, 두 쪽의 쌍선형 읽기가 같아지게 모서리의 텍셀과 여백을 최소 제곱으로 푼다. 색과 방향 라이트맵을 함께 맞춘다. (유니티의 Stitch Seams) 물체마다 LightBakeScene 의 stitchesLightmapSeams(러스트 stitches_lightmap_seams)로 켜고 끄고 처음은 켬이다. 각진 모서리, 물체와 물체 사이, 벽 속에 묻힌 모서리, 한쪽이 둘로 갈린 모서리(T 꼴)는 맞추지 않는다. 굽는 동안 맞추기 앞과 뒤의 차이를 알린다.
+- 면은 감기의 앞면만 빛을 튕긴다. 뒷면은 검은 면이고, 양면으로 구우려면 재질의 면 버리기를 끈다. 알파 시험으로 뚫린 자리도 막힌 것으로 본다.
+- .glb 는 뼈대와 모프가 없는 노드를 모두 합쳐 물체 하나로 굽는다. 파일에 TEXCOORD_1 이 있으면 그것을 쓰니, 파일 안의 모든 모형이 0 ~ 1 의 자리를 나눠 가져야 한다. (겹치면 알린다) 빛나는 작은 면이나 해가 또렷한 .hdr 하늘은 표본 수를 올린다.
+- 원본 vanilla.js 의 `node tools/lightbaker.mjs` 가 이 도구를 부른다.
+- 시험: `cargo test -p vanilla-engine-lightbaker` (답을 손으로 아는 장면: 하늘, 흰 화로, 점광의 식, 형태 계수, 벽 너머, 스레드 수, 이음매)
+
+## GPU 압축 텍스처(KTX2)
+엔진은 압축 파일을 만들지 않는다. 크로노스의 ktx 도구(KTX-Software, https://github.com/KhronosGroup/KTX-Software/releases )로 만들어 게임 애셋에 넣는다. 아래 명령은 4.4.2 로 만들어 엔진이 읽는 것을 확인했다.
+```bash
+# 3D 재질의 색. (PC 는 BC7, 모바일은 ASTC 와 ETC2, 밉맵까지)
+ktx create --format R8G8B8A8_SRGB --generate-mipmap --encode uastc rock.png rock.uastc.ktx2
+ktx transcode --target bc7 --zlib 9 rock.uastc.ktx2 rock.bc7.ktx2
+ktx transcode --target etc-rgba --zlib 9 rock.uastc.ktx2 rock.etc2Rgba8.ktx2
+ktx transcode --target bc1 --zlib 9 rock.uastc.ktx2 rock.bc1Rgb.ktx2
+ktx create --format ASTC_6x6_SRGB_BLOCK --generate-mipmap --zlib 9 rock.png rock.astc6x6.ktx2
+# 노멀 맵. (두 채널 BC5, 색이 아니라 자료)
+ktx create --format R8G8B8_UNORM --assign-tf linear --normal-mode --generate-mipmap --encode uastc normal.png normal.uastc.ktx2
+ktx transcode --target bc5 --zlib 9 normal.uastc.ktx2 normal.bc5.ktx2
+# 2D 그림. (panel.premultiplied.png 는 알파를 미리 곱한 그림)
+ktx create --format R8G8B8A8_SRGB --encode uastc panel.premultiplied.png panel.uastc.ktx2
+ktx transcode --target bc7 --zlib 9 panel.uastc.ktx2 panel.bc7.ktx2
+ktx create --format ASTC_4x4_SRGB_BLOCK --zlib 9 panel.premultiplied.png panel.astc4x4.ktx2
+```
+- 파일 이름에 CompressedTextureFormat::get_name 의 글을 쓰면 CompressedTexture::select_format 이 고른 꼴로 바로 주소를 짓는다. 하나도 받지 않는 기기를 위해 PNG 도 둔다.
+- 크로노스의 문서 페이지는 배포판보다 앞선 판의 옵션을 적는다. 4.4.2 의 --encode 는 basis-lz 와 uastc 뿐이다. 쓰는 판의 `ktx create --help` 를 본다.
+- 초압축은 --zlib 만 쓴다. --zstd 와 transcode 하지 않은 uastc, basis-lz 파일은 엔진이 까닭을 알리며 거절한다. 게임을 배포할 때 전송 압축(gzip, brotli)이 걸리면 --zlib 을 빼도 된다.
+- BC 꼴은 너비와 높이가 4 의 배수여야 한다. 밉맵을 쓸 것은 만들 때 --generate-mipmap 을 준다. (GPU 가 압축 꼴의 밉맵을 짓지 못한다)
+- 2D 그림은 알파를 미리 곱한 것이어야 한다. 화소마다 저장된 바이트에 그대로 색 x 알파 / 255 를 한다. (엔진의 2D 는 화면 색 그대로 합성한다) 4.4.2 는 곱하는 옵션도 표시도 없으니 곱한 PNG 를 준비하고, 게임에서 CompressedTexture::set_alpha_premultiplied(true) 를 부른 뒤 get_image 로 그림을 받는다. 불투명한 그림은 곱할 것이 없고 부르기만 한다.
+- 아래 줄부터 둔 텍스처가 필요하면(Material 의 flip_y) ktx create 에 --convert-texcoord-origin bottom-left 를 준다.
+- 아틀라스와 글자가 든 그림은 4x4 블록의 경계에서 색이 번질 수 있다. BC7 이나 ASTC 4x4 를 쓰고 조각 사이를 4 화소 넘게 띄운다.

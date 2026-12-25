@@ -171,12 +171,15 @@ jobs:
           mkdir -p "$OUT/textdump"
           SCREEN_DUMP_DIRECTORY="$OUT/textdump" cargo test --workspace --no-fail-fast 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_test.log"
 
-      - name: 초안 두 엔진 견주기 (원본 물리 장면이 러스트 comparison.txt 와 비트까지 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
         if: always()
         working-directory: vanilla.js
         shell: bash
         run: |
           node tools/physics2dcompare.mjs --check ../vanilla-engine/src/experimental/physics2d/comparison.txt
+          node tools/physics3dcompare.mjs --check ../vanilla-engine/src/experimental/physics3d/comparison.txt
+          node tools/animation3dcompare.mjs --check ../vanilla-engine/src/experimental/animation3d/comparison.txt
+          node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/experimental/navigation3d/comparison.txt
           node tests/run.mjs
           diff -r ../vanilla-engine/src/ui/testdata/uidocument tests/ui/testdata/uidocument
 

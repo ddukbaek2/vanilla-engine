@@ -687,14 +687,13 @@ pub(crate) fn read_preferred_language_tags() -> Vec<String> {
 }
 
 //==============================================================================
-/// 사용자 선호 언어 목록. (데스크탑: sys-locale 이 읽은 시스템 선호 언어 차례, 원본 navigator.languages 자리)
-/// - 윈도우 GetUserPreferredUILanguages, 맥 CFLocaleCopyPreferredLanguages, 리눅스 LANGUAGE(콜론으로 여럿) → LC_ALL → LC_MESSAGES → LANG.
+/// 사용자 선호 언어 목록. (데스크탑은 시스템 선호 언어 차례, 바깥 갈래는 끼운 플랫폼이 준 차례, 원본 navigator.languages 자리)
 /// - "ko_KR.UTF-8" 은 "ko-KR" 로 바꾸고, "C" 와 "POSIX" 와 겹친 것은 뺀다.
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_preferred_language_tags() -> Vec<String> {
 	let mut candidate_list: Vec<String> = Vec::new();
-	for locale_name in sys_locale::get_locales() {
+	for locale_name in crate::platform::read_language_tag_list() {
 		let language_tag = convert_locale_to_language_tag(&locale_name);
 		if !language_tag.is_empty() && !candidate_list.contains(&language_tag) {
 			candidate_list.push(language_tag);

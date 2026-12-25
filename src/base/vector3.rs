@@ -89,6 +89,29 @@ impl Vector3 {
 	}
 
 	//==============================================================================
+	/// [x, y, z] 배열로. (빛 방향이나 월드 자리를 배열로 받는 3D 함수에 넘길 때, `into()` 와 같다)
+	///
+	/// # 돌려줌
+	/// [x, y, z].
+	///
+	/// # 예제
+	/// 장면 빛의 방향(배열)을 벡터로, 벡터를 배열로
+	/// ```rust
+	/// use vanilla::{LightEnvironment, Vector3};
+	///
+	/// let mut light_environment = LightEnvironment::new();
+	/// light_environment.set_sun_direction(Vector3::create(-0.4, -1.0, -0.3).to_array());
+	/// let sun_direction = Vector3::from(light_environment.get_sun_direction());
+	/// assert_eq!(sun_direction, Vector3::create(-0.4, -1.0, -0.3));
+	/// let direction_array: [f64; 3] = sun_direction.into();
+	/// assert_eq!(direction_array, sun_direction.to_array());
+	/// ```
+	//==============================================================================
+	pub const fn to_array(&self) -> [f64; 3] {
+		[self.x, self.y, self.z]
+	}
+
+	//==============================================================================
 	/// 대입.
 	///
 	/// # 인자
@@ -369,6 +392,24 @@ impl Vector3 {
 	}
 }
 
+impl From<[f64; 3]> for Vector3 {
+	//==============================================================================
+	/// [x, y, z] 배열에서. (원본 Vector3.from)
+	//==============================================================================
+	fn from(value: [f64; 3]) -> Vector3 {
+		Vector3::create(value[0], value[1], value[2])
+	}
+}
+
+impl From<Vector3> for [f64; 3] {
+	//==============================================================================
+	/// [x, y, z] 배열로. (to_array 와 같다)
+	//==============================================================================
+	fn from(value: Vector3) -> [f64; 3] {
+		value.to_array()
+	}
+}
+
 impl Add for Vector3 {
 	type Output = Vector3;
 
@@ -427,6 +468,18 @@ impl SubAssign for Vector3 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// [x, y, z] 배열과 바꾸기. (원본 tests/base/vector3.test.mjs)
+	//==============================================================================
+	#[test]
+	fn converts_from_and_to_array() {
+		let vector = Vector3::create(-0.4, -1.0, 0.1);
+		assert_eq!(Vector3::from([-0.4, -1.0, 0.1]), vector);
+		assert_eq!(vector.to_array(), [-0.4, -1.0, 0.1]);
+		let array: [f64; 3] = vector.into();
+		assert_eq!(array, vector.to_array());
+	}
 
 	//==============================================================================
 	/// 외적이 오른손 좌표계를 따르는지. (x 외적 y = z, y 외적 z = x, z 외적 x = y)

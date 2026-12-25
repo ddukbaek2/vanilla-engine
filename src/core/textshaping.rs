@@ -35,12 +35,15 @@
 //!   맥 시스템 UI 글꼴(SFNS, opsz 17 ~ 96, 처음 28)이 16px 에서 opsz 17 과 trak -40 단위로 크롬과 같아진다. (색 이모지는 CoreText 의 전진폭 그대로 둔다)
 //! - 낱말마다 모양 짓기: 크롬 캔버스(platform/fonts/plain_text_node.cc 의 SegmentWord)는 글을 낱말로 나눠 따로 모양 짓는다. 빈칸을 낀 커닝과 합자가 없다.
 //!   빈칸(U+0020), 탭, ZWSP 는 하나씩, 한중일 글자와 이모지는 글자마다 따로다. (find_chrome_word_end) 캔버스의 탭, 줄바꿈, 폼 피드, 캐리지 리턴은 빈칸으로 바꾼다.
+//! - 이어진 전각 부호("）。", "」「" 같은)는 크롬처럼 글꼴의 halt, chws 기능으로 반 칸 줄인다. (hankerning.rs, CSS text-spacing-trim 의 normal)
 //! - 맥: 글리프를 원본 크롬 맥처럼 CoreText 로 그린다. (platform/desktop/coretextglyph.rs) 색이 아닌 글리프는 크롬 Canvas2D 와 같은 설정의 A8 마스크(글꼴 부드럽게,
 //!   CoreGraphics 감마 풀기, 글자 색 밝기의 감마 전보정, 1/4 픽셀 서브픽셀 자리)이고, 파일에서 읽은 색 이모지 글꼴(sbix)은 CoreText 색 그림이다. (rasterize_glyph_at)
 //!   색 이모지의 전진폭은 CoreText 가 작은 크기에서 키워 그리는 비를 곱하고 정수 픽셀로 반올림한다. (16px 에서 20, 13px 에서 16, 크롬 measureText 와 같다)
 //! - 윈도우: 색이 아닌 글리프를 크롬 윈도우처럼 DirectWrite 로 그린다. (platform/desktop/directwriteglyph.rs, 스키아 SkScalerContext_DW 의 그레이스케일 A8 과 감마 전보정, 1/4 픽셀 서브픽셀 자리)
 //! - 리눅스: 크롬 158 리눅스는 글꼴을 FreeType 이 아니라 스키아 Fontations(skrifa)로 그린다. 러스트 판도 skrifa 윤곽에 fontconfig 의 힌팅 단계로 힌팅을 걸고
 //!   감마 1.2, 대비 0.2 로 전보정하며 1/4 픽셀 서브픽셀 자리를 쓴다. (rasterize_hinted_outline_mask)
+//! - 바깥 갈래(cfg vanilla_external_platform)는 어떤 운영체제의 표적으로 지어도 리눅스와 같은 길이고, 힌팅 단계만 fontconfig 대신 크롬의 기본값이다. (platform/external/systemfont.rs)
+//!   운영체제의 글자 API 를 부르지 않아 모든 바깥 플랫폼에서 글자가 같다.
 //!
 //! # 예제
 //! 이모지 표시인지 글 표시인지 가리기
@@ -57,6 +60,7 @@
 //==============================================================================
 // 옮긴 원문: 크로미엄 third_party/blink/renderer/platform/text/character_property_data.h 의 표, 스키아 src/core/SkTextFormatParams.h 의 가짜 굵게 표, src/ports/SkScalerContext_win_dw.cpp 의 DirectWrite 렌더링 고르기, src/ports/SkTypeface_fontations.cpp 와 src/ports/fontations/src/hinting.rs 의 힌팅 고르기에서 옮김, BSD-3-Clause, THIRD_PARTY_LICENSES.md
 use crate::core::colorglyph;
+use crate::core::hankerning;
 use std::rc::Rc;
 use unicode_bidi::{BidiInfo, Level};
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
@@ -403,6 +407,8 @@ pub struct LoadedFont {
 	is_optical_sizing_auto: bool,
 	/// trak 표의 가로 자간. (크기 목록과 자간 값(track) → 크기마다의 값(글꼴 단위), 표가 없으면 None)
 	horizontal_track_table: Option<(Vec<f32>, Vec<(f32, Vec<i16>)>)>,
+	/// 전각 부호의 갈래 기억. (이어진 전각 부호 줄이기, 크기마다)
+	punctuation_cache: hankerning::PunctuationFontDataCache,
 }
 
 impl LoadedFont {
@@ -467,6 +473,7 @@ impl LoadedFont {
 			optical_size_range,
 			is_optical_sizing_auto: true,
 			horizontal_track_table,
+			punctuation_cache: hankerning::PunctuationFontDataCache::default(),
 		})
 	}
 
@@ -621,6 +628,26 @@ impl LoadedFont {
 	}
 
 	//==============================================================================
+	/// 전각 부호의 갈래 기억 반환.
+	//==============================================================================
+	pub(crate) fn get_punctuation_cache(&self) -> &hankerning::PunctuationFontDataCache {
+		&self.punctuation_cache
+	}
+
+	//==============================================================================
+	/// 글자 크기로 모양 짓기. (글리프 묶음과 자리 배율, 자리에 배율을 곱하면 픽셀)
+	/// - 크롬 HarfBuzzFace::GetScaledFont 처럼 자리 배율을 글자 크기의 16.16 고정 소수로 건다. (SkiaScalarToHarfBuzzPosition)
+	///   글꼴 단위 값은 HarfBuzz 의 em_scale 로, 가변 글꼴의 GPOS 델타는 em_scalef 로 이 배율에서 반올림된다.
+	//==============================================================================
+	pub(crate) fn shape_at_size(&self, unicode_buffer: rustybuzz::UnicodeBuffer, feature_list: &[rustybuzz::Feature], pixel_size: f32) -> (rustybuzz::GlyphBuffer, f32) {
+		let mut sized_shaping_face = self.create_sized_shaping_face(pixel_size);
+		let harfbuzz_scale = (pixel_size * HARFBUZZ_POSITION_ONE) as i32;
+		sized_shaping_face.set_scale(harfbuzz_scale, harfbuzz_scale);
+		let glyph_buffer = rustybuzz::shape(&sized_shaping_face, feature_list, unicode_buffer);
+		(glyph_buffer, self.read_advance_scale(pixel_size) / HARFBUZZ_POSITION_ONE)
+	}
+
+	//==============================================================================
 	/// 글꼴 파일 경로 적기. (파일에서 읽은 글꼴. 맥은 색 이모지와 윤곽 표가 없는 글꼴을 CoreText 로 그리게 한다)
 	///
 	/// # 인자
@@ -630,7 +657,7 @@ impl LoadedFont {
 	/// 경로를 적은 글꼴.
 	//==============================================================================
 	pub fn with_source_path(mut self, source_path: std::path::PathBuf) -> LoadedFont {
-		#[cfg(target_os = "macos")]
+		#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 		{
 			let tables = self.get_shaping_face().tables();
 			let has_outline_table = tables.glyf.is_some() || tables.cff.is_some() || tables.cff2.is_some();
@@ -660,11 +687,11 @@ impl LoadedFont {
 	/// 비. (맥 색 이모지 밖은 1)
 	//==============================================================================
 	pub fn read_advance_scale(&self, pixel_size: f32) -> f32 {
-		#[cfg(target_os = "macos")]
+		#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 		{
 			if self.is_core_text_raster && self.get_shaping_face().tables().sbix.is_some() {
 				if let Some(source_path) = self.source_path.as_ref() {
-					return crate::platform::desktop::coretextglyph::read_emoji_scale(source_path, self.face_index, pixel_size);
+					return crate::platform::coretextglyph::read_emoji_scale(source_path, self.face_index, pixel_size);
 				}
 			}
 		}
@@ -700,7 +727,7 @@ impl LoadedFont {
 	//==============================================================================
 	/// 맥 CoreText 에 줄 축 값. ((4 글자 태그의 수, 값) 목록)
 	//==============================================================================
-	#[cfg(target_os = "macos")]
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 	fn read_core_text_variation_list(&self, pixel_size: f32) -> Vec<(u32, f32)> {
 		self.read_sized_variation_list(pixel_size).iter().map(|variation| (variation.tag.0, variation.value)).collect()
 	}
@@ -784,10 +811,10 @@ impl LoadedFont {
 		let shaping_face = self.get_shaping_face();
 		let font_tables = shaping_face.tables();
 		let horizontal_header = font_tables.hhea;
-		if cfg!(target_os = "macos") && (horizontal_header.ascender != 0 || horizontal_header.descender != 0) {
+		if cfg!(all(target_os = "macos", not(vanilla_external_platform))) && (horizontal_header.ascender != 0 || horizontal_header.descender != 0) {
 			(horizontal_header.ascender as f32, horizontal_header.descender as f32, horizontal_header.line_gap as f32)
 		}
-		else if cfg!(target_os = "windows") {
+		else if cfg!(all(target_os = "windows", not(vanilla_external_platform))) {
 			match font_tables.os2 {
 				Some(os2_table) if !os2_table.use_typographic_metrics() => {
 					let windows_ascender = os2_table.windows_ascender() as f32;
@@ -809,7 +836,7 @@ impl LoadedFont {
 	/// 맥 크롬이 위 길이를 고치는 글꼴인지. (이름 표의 글꼴 모음 이름이 Times, Helvetica, Courier, 맥이 아니면 늘 false)
 	//==============================================================================
 	fn is_ascent_adjusted_family(&self) -> bool {
-		if !cfg!(target_os = "macos") {
+		if !cfg!(all(target_os = "macos", not(vanilla_external_platform))) {
 			return false;
 		}
 		// 이름 표의 글꼴 모음 이름. (맥 글꼴은 맥 로먼 글자만 있기도 해 그 바이트를 그대로 견준다)
@@ -881,11 +908,11 @@ impl LoadedFont {
 	/// (왼쪽, 아래, 너비, 높이). (픽셀, 위가 양수)
 	//==============================================================================
 	pub fn read_glyph_metrics(&self, glyph_index: u16, pixel_size: f32) -> (i32, i32, i32, i32) {
-		#[cfg(target_os = "macos")]
+		#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 		{
 			if self.is_core_text_raster {
 				if let Some(source_path) = self.source_path.as_ref() {
-					return match crate::platform::desktop::coretextglyph::read_glyph_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size)) {
+					return match crate::platform::coretextglyph::read_glyph_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size)) {
 						Some(glyph_rect) => {
 							let left_x = glyph_rect.origin.x.floor() as i32;
 							let bottom_y = glyph_rect.origin.y.floor() as i32;
@@ -961,20 +988,20 @@ impl LoadedFont {
 	/// (왼쪽, 아래, 오른쪽, 위). (펜 원점에서 픽셀, 위가 양수)
 	//==============================================================================
 	pub fn read_glyph_skia_bounds(&self, glyph_index: u16, pixel_size: f32, skew: f32) -> Option<(f32, f32, f32, f32)> {
-		#[cfg(target_os = "macos")]
+		#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 		{
 			if !self.is_core_text_raster {
 				return None;
 			}
 			let source_path = self.source_path.as_ref()?;
-			let glyph_rect = crate::platform::desktop::coretextglyph::read_glyph_skia_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size))?;
+			let glyph_rect = crate::platform::coretextglyph::read_glyph_skia_bounds(source_path, self.face_index, glyph_index, pixel_size, &self.read_core_text_variation_list(pixel_size))?;
 			let bottom_y = glyph_rect.origin.y as f32;
 			let top_y = (glyph_rect.origin.y + glyph_rect.size.height) as f32;
 			let left_x = glyph_rect.origin.x as f32 + (bottom_y * skew).min(top_y * skew);
 			let right_x = (glyph_rect.origin.x + glyph_rect.size.width) as f32 + (bottom_y * skew).max(top_y * skew);
 			Some((left_x.floor() - 1.0, bottom_y.floor() - 1.0, right_x.ceil() + 1.0, top_y.ceil() + 1.0))
 		}
-		#[cfg(not(target_os = "macos"))]
+		#[cfg(any(not(target_os = "macos"), vanilla_external_platform))]
 		{
 			let _ = (glyph_index, pixel_size, skew);
 			None
@@ -1032,7 +1059,23 @@ impl LoadedFont {
 	/// 글리프가 있으면 true.
 	//==============================================================================
 	pub fn has_character(&self, character: char) -> bool {
-		self.raster_font.lookup_glyph_index(character) != 0
+		self.raster_font.lookup_glyph_index(character) != 0 || self.has_symbol_character(character)
+	}
+
+	//==============================================================================
+	/// 윈도우 기호 글꼴(Wingdings, Webdings)의 글자인지. (기호 cmap 은 U+F000 ~ U+F0FF 에 그림을 두고, 하프버즈가 U+0000 ~ U+00FF 를 그 자리로 읽는다)
+	//==============================================================================
+	fn has_symbol_character(&self, character: char) -> bool {
+		if character > '\u{FF}' {
+			return false;
+		}
+		let Some(cmap_table) = self.get_shaping_face().tables().cmap
+		else {
+			return false;
+		};
+		cmap_table.subtables.into_iter().any(|subtable| {
+			subtable.platform_id == rustybuzz::ttf_parser::PlatformId::Windows && subtable.encoding_id == 0 && subtable.glyph_index(0xF000 + character as u32).is_some_and(|glyph_id| glyph_id.0 != 0)
+		})
 	}
 
 	//==============================================================================
@@ -1904,6 +1947,7 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 		}
 	}).collect();
 	let is_latin1 = shaping_text.chars().all(|character| (character as u32) <= 0xFF);
+	let is_punctuated = !is_latin1 && hankerning::may_apply(&shaping_text);
 	let bidi_info = BidiInfo::new(text, Some(paragraph_level));
 	let mut pen_x: f32 = 0.0;
 	for paragraph in &bidi_info.paragraphs {
@@ -1921,6 +1965,25 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 					break;
 				}
 				word_start = word_end;
+			}
+			// 이어진 전각 부호가 든 낱말에서 반으로 줄일 글자(바이트 자리와 수)와 낱말의 문자. (낱말의 시작과 끝, 문자)
+			let mut trimmed_list: Vec<(usize, usize)> = Vec::new();
+			let mut word_script_list: Vec<(usize, usize, rustybuzz::Script)> = Vec::new();
+			if is_punctuated {
+				for (word_index, word_start) in word_start_list.iter().copied().enumerate() {
+					let word_end = word_start_list.get(word_index + 1).copied().unwrap_or(run.end);
+					let word = &shaping_text[word_start..word_end];
+					if !hankerning::may_apply(word) {
+						continue;
+					}
+					if let Some(word_script) = hankerning::resolve_word_script(word) {
+						word_script_list.push((word_start, word_end, word_script));
+					}
+					let character_face_list: Vec<usize> = word.char_indices().map(|(byte_index, _)| find_face_at(word_start + byte_index)).collect();
+					if character_face_list.len() > 1 {
+						trimmed_list.extend(hankerning::find_trimmed_characters(face_list, word, &character_face_list, pixel_size).into_iter().map(|(byte_index, byte_count)| (word_start + byte_index, byte_count)));
+					}
+				}
 			}
 			// 얼굴이 같은 글자 묶음끼리, 낱말마다 조각으로 나눈다. (논리 차례)
 			let mut piece_list: Vec<(usize, usize, usize)> = Vec::new();
@@ -1990,14 +2053,20 @@ pub fn shape_text(face_list: &[ResolvedFontFace], text: &str, pixel_size: f32, d
 				if is_latin1 {
 					unicode_buffer.set_script(rustybuzz::script::LATIN);
 				}
+				if let Some((_, _, word_script)) = word_script_list.iter().find(|(word_start, word_end, _)| (*word_start..*word_end).contains(&piece_start)) {
+					unicode_buffer.set_script(*word_script);
+				}
 				unicode_buffer.guess_segment_properties();
-				// 크롬 HarfBuzzFace::GetScaledFont 처럼 자리 배율을 글자 크기의 16.16 고정 소수로 건다. (SkiaScalarToHarfBuzzPosition)
-				// 글꼴 단위 값은 HarfBuzz 의 em_scale 로, 가변 글꼴의 GPOS 델타는 em_scalef 로 이 배율에서 반올림된다.
-				let mut sized_shaping_face = face.font.create_sized_shaping_face(pixel_size);
+				// 이어진 전각의 자리(chws)는 늘 켜고, 줄일 글자에는 반각 자리(halt)를 건다. (한중일 부호가 없는 글에는 아무것도 걸지 않는다)
+				let mut feature_list: Vec<rustybuzz::Feature> = Vec::new();
+				if is_punctuated {
+					feature_list.push(rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"chws"), 1, ..));
+					feature_list.extend(trimmed_list.iter().filter(|(byte_index, _)| (piece_start..piece_end).contains(byte_index)).map(|(byte_index, byte_count)| {
+						rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"halt"), 1, byte_index - piece_start..byte_index - piece_start + byte_count)
+					}));
+				}
 				let harfbuzz_scale = (pixel_size * HARFBUZZ_POSITION_ONE) as i32;
-				sized_shaping_face.set_scale(harfbuzz_scale, harfbuzz_scale);
-				let glyph_buffer = rustybuzz::shape(&sized_shaping_face, &[], unicode_buffer);
-				let scale = face.font.read_advance_scale(pixel_size) / HARFBUZZ_POSITION_ONE;
+				let (glyph_buffer, scale) = face.font.shape_at_size(unicode_buffer, &feature_list, pixel_size);
 				let is_integer_advance = face.font.is_integer_advance();
 				let is_bitmap_only_font = face.font.is_bitmap_only_font();
 				// trak 자간. (글자 묶음의 첫 글리프에 더한다, HarfBuzz 의 foreach_grapheme 자리를 묶음 번호(cluster)가 바뀌는 글리프로 본다. HarfBuzz 처럼 em_scalef_x 로 배율에서 반올림한다)
@@ -2199,18 +2268,18 @@ pub fn rasterize_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f3
 /// ```
 //==============================================================================
 pub fn is_subpixel_positioned(face: &ResolvedFontFace, pixel_size: f32) -> bool {
-	#[cfg(any(target_os = "macos", target_os = "windows"))]
+	#[cfg(all(any(target_os = "macos", target_os = "windows"), not(vanilla_external_platform)))]
 	{
 		let _ = (face, pixel_size);
 		true
 	}
-	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+	#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 	{
 		let shaping_face = face.font.get_shaping_face();
-		let (is_antialiased, hint_level, _) = crate::platform::desktop::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
+		let (is_antialiased, hint_level, _) = crate::platform::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
 		is_antialiased && hint_level != 3
 	}
-	#[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+	#[cfg(not(any(vanilla_external_platform, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
 	{
 		let _ = (face, pixel_size);
 		false
@@ -2263,7 +2332,7 @@ pub fn is_subpixel_positioned(face: &ResolvedFontFace, pixel_size: f32) -> bool 
 /// ```
 //==============================================================================
 pub fn rasterize_glyph_at(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> GlyphRaster {
-	#[cfg(target_os = "macos")]
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 	{
 		if let Some(glyph_raster) = rasterize_core_text_glyph(face, glyph_index, pixel_size) {
 			return glyph_raster;
@@ -2275,7 +2344,7 @@ pub fn rasterize_glyph_at(face: &ResolvedFontFace, glyph_index: u16, pixel_size:
 			}
 		}
 	}
-	#[cfg(target_os = "windows")]
+	#[cfg(all(target_os = "windows", not(vanilla_external_platform)))]
 	{
 		let is_color_glyph = face.font.has_color_tables && colorglyph::has_color_glyph(face.font.get_shaping_face(), glyph_index);
 		if !is_color_glyph {
@@ -2284,7 +2353,7 @@ pub fn rasterize_glyph_at(face: &ResolvedFontFace, glyph_index: u16, pixel_size:
 			}
 		}
 	}
-	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+	#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 	{
 		let is_color_glyph = face.font.has_color_tables && colorglyph::has_color_glyph(face.font.get_shaping_face(), glyph_index);
 		if !is_color_glyph {
@@ -2293,7 +2362,7 @@ pub fn rasterize_glyph_at(face: &ResolvedFontFace, glyph_index: u16, pixel_size:
 			}
 		}
 	}
-	#[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+	#[cfg(not(any(vanilla_external_platform, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
 	{
 		let _ = (subpixel_x, luminance_color);
 	}
@@ -2380,7 +2449,7 @@ pub fn rasterize_glyph_at(face: &ResolvedFontFace, glyph_index: u16, pixel_size:
 /// 맥 CoreText 로 글리프 그리기. (CoreText 로 그리는 글꼴이 아니면 None. 색 글리프는 제 색, 그 밖은 흰색의 알파를 덮인 정도로)
 /// - 가짜 기울임은 색 글리프에도 입히고, 가짜 굵게는 색이 아닌 글리프에만 입힌다. (rasterize_glyph 와 같다)
 //==============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 fn rasterize_core_text_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32) -> Option<GlyphRaster> {
 	// 색 이모지 글꼴(sbix)만. (윤곽 표가 없는 글꼴은 rasterize_core_text_mask 가 그린다)
 	if !face.font.is_core_text_raster() || face.font.get_shaping_face().tables().sbix.is_none() {
@@ -2388,7 +2457,7 @@ fn rasterize_core_text_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_si
 	}
 	let source_path = face.font.source_path.as_ref()?;
 	let is_color_glyph = face.font.has_color_tables && colorglyph::has_color_glyph(face.font.get_shaping_face(), glyph_index);
-	let core_text_raster = match crate::platform::desktop::coretextglyph::rasterize_glyph(source_path, face.font.face_index, glyph_index, pixel_size, &face.font.read_core_text_variation_list(pixel_size)) {
+	let core_text_raster = match crate::platform::coretextglyph::rasterize_glyph(source_path, face.font.face_index, glyph_index, pixel_size, &face.font.read_core_text_variation_list(pixel_size)) {
 		Some(core_text_raster) => {
 			core_text_raster
 		}
@@ -2452,10 +2521,10 @@ fn rasterize_core_text_glyph(face: &ResolvedFontFace, glyph_index: u16, pixel_si
 /// - 파일에서 읽은 글꼴은 그 파일로, 바이트로 올린 글꼴은 그 바이트로 CoreText 글꼴을 짓는다. (크롬도 받은 웹 글꼴을 CoreText 로 그린다)
 /// - 가짜 굵게는 rasterize_glyph 처럼 덮인 정도를 넓힌다.
 //==============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 fn rasterize_core_text_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> Option<GlyphRaster> {
 	use crate::core::maskgamma;
-	use crate::platform::desktop::coretextglyph::{self, CoreTextFontSource, SmoothBehavior};
+	use crate::platform::coretextglyph::{self, CoreTextFontSource, SmoothBehavior};
 	let font_source = match face.font.source_path.as_ref() {
 		Some(source_path) => {
 			CoreTextFontSource::Path(source_path)
@@ -2635,7 +2704,7 @@ fn apply_synthetic_bold(glyph_raster: &mut GlyphRaster, pixel_size: f32) {
 }
 
 /// DirectWrite 렌더링 고르기. (스키아 SkScalerContext_DW 생성자가 고르는 렌더링 모드, 측정 모드, 그릴 글자 크기)
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DirectWriteRenderChoice {
 	/// DWRITE_RENDERING_MODE 값. (1 ALIASED, 2 GDI_CLASSIC, 4 NATURAL, 5 NATURAL_SYMMETRIC)
@@ -2649,7 +2718,7 @@ pub(crate) struct DirectWriteRenderChoice {
 //==============================================================================
 /// 글꼴 표의 큰 끝 u16, u32 읽기. (모자라면 None)
 //==============================================================================
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 fn read_table_u16(table: &[u8], offset: usize) -> Option<u16> {
 	Some(u16::from_be_bytes([*table.get(offset)?, *table.get(offset + 1)?]))
 }
@@ -2657,7 +2726,7 @@ fn read_table_u16(table: &[u8], offset: usize) -> Option<u16> {
 //==============================================================================
 /// 글꼴 표의 32 비트 값을 읽는다.
 //==============================================================================
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 fn read_table_u32(table: &[u8], offset: usize) -> Option<u32> {
 	Some(u32::from_be_bytes([*table.get(offset)?, *table.get(offset + 1)?, *table.get(offset + 2)?, *table.get(offset + 3)?]))
 }
@@ -2665,7 +2734,7 @@ fn read_table_u32(table: &[u8], offset: usize) -> Option<u32> {
 //==============================================================================
 /// gasp 표에서 크기의 범위 찾기. ((가장 작은 ppem, 가장 큰 ppem, 판, 깃발), 스키아 SkScalerContext_win_dw.cpp 의 get_gasp_range)
 //==============================================================================
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 fn find_gasp_range(face: &rustybuzz::Face<'_>, size: i32) -> Option<(i32, i32, u16, u16)> {
 	let gasp = face.raw_face().table(rustybuzz::ttf_parser::Tag::from_bytes(b"gasp"))?;
 	let version = read_table_u16(gasp, 0)?;
@@ -2690,7 +2759,7 @@ fn find_gasp_range(face: &rustybuzz::Face<'_>, size: i32) -> Option<(i32, i32, u
 //==============================================================================
 /// 범위 안의 비트맵 글리프가 있는지. (스키아 has_bitmap_strike: EBLC 의 같은 가로세로 ppem 에 글리프가 넷 넘게, 없으면 EBSC 의 같은 ppem)
 //==============================================================================
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 fn has_bitmap_strike(face: &rustybuzz::Face<'_>, minimum_ppem: i32, maximum_ppem: i32) -> bool {
 	let raw_face = face.raw_face();
 	let eblc = match raw_face.table(rustybuzz::ttf_parser::Tag::from_bytes(b"EBLC")) {
@@ -2743,7 +2812,7 @@ fn has_bitmap_strike(face: &rustybuzz::Face<'_>, minimum_ppem: i32, maximum_ppem
 /// - 크롬은 글꼴에 비트맵을 허락하고(setEmbeddedBitmaps), 힌팅은 kNormal(격자 맞춤 켬), 선형 측정은 끈다. CBDT 가 있으면 측정은 NATURAL 이다.
 /// - `is_axis_aligned`: 기울임이 없는지. (가짜 기울임은 fPreSkewX 라 아니다)
 //==============================================================================
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, all(target_os = "windows", not(vanilla_external_platform))))]
 fn choose_direct_write_render(face: &rustybuzz::Face<'_>, pixel_size: f32, is_axis_aligned: bool) -> DirectWriteRenderChoice {
 	const ALIASED_MODE: i32 = 1;
 	const GDI_CLASSIC_MODE: i32 = 2;
@@ -2825,10 +2894,10 @@ fn choose_direct_write_render(face: &rustybuzz::Face<'_>, pixel_size: f32, is_ax
 /// - 감마 전보정: 글자 색의 A8 밝기 단계 표, 대비와 감마는 크롬처럼 Avalon.Graphics 키가 있을 때만 시스템 값이고 없으면 대비 1, sRGB 다.
 /// - 가짜 굵게는 맥처럼 덮인 정도를 넓힌다. (스키아는 경로 획으로 그린다)
 //==============================================================================
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(vanilla_external_platform)))]
 fn rasterize_direct_write_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> Option<GlyphRaster> {
 	use crate::core::maskgamma;
-	use crate::platform::desktop::directwriteglyph;
+	use crate::platform::directwriteglyph;
 	let (contrast, gamma) = directwriteglyph::read_text_contrast_and_gamma();
 	let luminance = maskgamma::resolve_a8_luminance(luminance_color[0], luminance_color[1], luminance_color[2]);
 	let correcting_table = maskgamma::find_a8_correcting_table(luminance, contrast, gamma);
@@ -2861,10 +2930,10 @@ fn rasterize_direct_write_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_
 }
 
 /// 리눅스 힌팅 캐시 열쇠. (글꼴 바이트 자리, 얼굴 번호, 크기 비트, 축 값, 힌팅 단계, 자동 힌팅 강제)
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 type HintingCacheKey = (usize, u32, u32, Vec<(u32, u32)>, u8, bool);
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 thread_local! {
 	/// 힌팅 인스턴스 캐시. (바이트를 붙잡은 Rc 와 함께, None 은 힌팅 없음)
 	static HINTING_INSTANCE_CACHE: std::cell::RefCell<std::collections::HashMap<HintingCacheKey, (Rc<[u8]>, Option<skrifa::outline::HintingInstance>)>> = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -2873,20 +2942,20 @@ thread_local! {
 }
 
 /// 리눅스 힌팅 캐시 상한. (넘으면 비운다)
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 const MAXIMUM_HINTING_INSTANCE_COUNT: usize = 256;
 
 //==============================================================================
 /// skrifa 윤곽을 옮겨 ttf-parser 윤곽 받개로 넘기는 펜. (x' = x + 기울기 * y + 서브픽셀 자리, 픽셀 단위 위가 양수)
 //==============================================================================
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 struct ShiftedOutlinePen<'builder> {
 	outline_builder: &'builder mut dyn rustybuzz::ttf_parser::OutlineBuilder,
 	skew_x: f32,
 	shift_x: f32,
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 impl ShiftedOutlinePen<'_> {
 	//==============================================================================
 	/// 점 옮기기.
@@ -2896,7 +2965,7 @@ impl ShiftedOutlinePen<'_> {
 	}
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 impl skrifa::outline::OutlinePen for ShiftedOutlinePen<'_> {
 	//==============================================================================
 	/// 새 윤곽 시작.
@@ -2941,7 +3010,7 @@ impl skrifa::outline::OutlinePen for ShiftedOutlinePen<'_> {
 //==============================================================================
 /// 글꼴의 이름 표 가족 이름. (fontconfig 에 렌더 설정을 물을 이름, 없으면 빈 글)
 //==============================================================================
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 fn read_family_name(face: &rustybuzz::Face<'_>) -> String {
 	face.names()
 		.into_iter()
@@ -2959,14 +3028,14 @@ fn read_family_name(face: &rustybuzz::Face<'_>) -> String {
 /// - 감마 전보정: 크롬 리눅스의 감마 1.2, 대비 0.2. (크로미엄 skia/BUILD.gn, Fontations 의 onFilterRec 은 FreeType 과 달리 A8 의 전보정을 끄지 않는다)
 /// - 칠하기는 스키아 SkScan_AAAPath 와 같은 해석적 AA 다. (core/analyticrasterizer.rs, 상자는 조절점까지 넣은 경로 경계를 내림, 올림한 것)
 //==============================================================================
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 fn rasterize_hinted_outline_mask(face: &ResolvedFontFace, glyph_index: u16, pixel_size: f32, subpixel_x: f32, luminance_color: [u8; 3]) -> Option<GlyphRaster> {
 	use crate::core::maskgamma;
 	use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingMode, HintingOptions, OutlineGlyphFormat, SmoothMode, Target};
 	use skrifa::MetadataProvider;
 	let font = &face.font;
 	let shaping_face = font.get_shaping_face();
-	let (_, mut hint_level, is_autohint_forced) = crate::platform::desktop::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
+	let (_, mut hint_level, is_autohint_forced) = crate::platform::systemfont::read_font_render_style(&read_family_name(shaping_face), pixel_size, shaping_face.weight().to_number(), shaping_face.is_italic());
 	// 기울임은 축에 맞지 않아 힌팅을 끈다. (onFilterRec 의 isAxisAligned) 꽉은 LCD 가 아니라 보통으로.
 	if face.is_synthetic_italic {
 		hint_level = 0;
@@ -3095,10 +3164,10 @@ fn rasterize_hinted_outline_mask(face: &ResolvedFontFace, glyph_index: u16, pixe
 }
 
 /// 크롬 리눅스의 글자 대비. (크로미엄 skia/BUILD.gn 의 SK_GAMMA_CONTRAST=0.2)
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 const LINUX_TEXT_CONTRAST: f32 = 0.2;
 /// 크롬 리눅스의 글자 감마. (크로미엄 skia/BUILD.gn 의 SK_GAMMA_EXPONENT=1.2)
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(vanilla_external_platform, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 const LINUX_TEXT_GAMMA: f32 = 1.2;
 
 //==============================================================================
@@ -3279,7 +3348,7 @@ mod tests {
 	/// - USE_TYPO_METRICS 를 켠 Geneva 도 맥에서는 hhea 값이라 같다. 리눅스는 typo 값을 쓴다.
 	//==============================================================================
 	#[test]
-	#[cfg(target_os = "macos")]
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
 	fn normal_line_height_matches_chrome_mac() {
 		let case_list: [(&str, u32, [f32; 4]); 4] = [
 			("/System/Library/Fonts/Geneva.ttf", 0, [17.0, 19.0, 21.0, 27.0]),

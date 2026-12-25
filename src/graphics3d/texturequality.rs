@@ -85,10 +85,20 @@ pub(crate) struct TextureQuality {
 	pub(crate) change_serial: Option<u64>,
 }
 
+#[cfg(test)]
+thread_local! {
+	/// 시험이 엔진 대신 정하는 품질 값. (원본 시험은 엔진 자리에 품질 설정을 건다)
+	pub(crate) static TEST_TEXTURE_QUALITY: Cell<Option<TextureQuality>> = const { Cell::new(None) };
+}
+
 //==============================================================================
 /// 지금 품질 값 읽기. (원본 readTextureQuality, 엔진이 없으면 이방성 0, 해상도 한계 0 = 보통)
 //==============================================================================
 pub(crate) fn read_texture_quality() -> TextureQuality {
+	#[cfg(test)]
+	if let Some(texture_quality) = TEST_TEXTURE_QUALITY.get() {
+		return texture_quality;
+	}
 	match crate::core::engine::read_global_quality_snapshot() {
 		Some((change_serial, quality_values)) => {
 			TextureQuality { anisotropy_quality: quality_values.texture_anisotropy, mipmap_limit: quality_values.texture_mipmap_limit, change_serial: Some(change_serial) }

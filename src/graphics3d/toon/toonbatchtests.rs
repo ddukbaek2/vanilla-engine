@@ -492,6 +492,41 @@ fn shader_build_failure_is_reported_once_and_not_remembered_while_context_lost()
 }
 
 //==============================================================================
+/// 셰이더를 든 재질을 미리 지으면(prepare_mesh_material) 첫 그리기가 프로그램을 더 짓지 않는다. (원본 litmaterialchrome 의 prepareMaterial 검사, 바탕 텍스처의 알파를 읽는 재질에 읽지 않는 변형을 짓지 않는다)
+//==============================================================================
+#[test]
+fn prepared_mesh_material_builds_the_drawn_program() {
+	use crate::core::shaderprogram::BUILT_SOURCE_LOG;
+	use crate::graphics3d::litmaterial::MaterialDescription;
+	use crate::{LegacyLitMaterial, LitMaterial, LitMaterialOptions, MeshMaterial, UnlitMaterial, UnlitMaterialOptions};
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(0.8, 0.8, 0.8), "#c08060");
+	// 바탕색 텍스처의 알파를 읽는 재질과, 모형 파일이 불투명으로 정해(alpha_mode OPAQUE) 읽지 않는 재질은 변형이 다르다.
+	let base_color_texture = renderer.create_texture(gl, 1, 1, &[255, 255, 255, 128], crate::ToonTextureOptions::default()).expect("텍스처");
+	let read_material = LitMaterial::new_with_options(LitMaterialOptions { base_color_texture: Some(base_color_texture), ..LitMaterialOptions::default() });
+	let ignored_material = LitMaterial::create_from_description_with_reference(gl, None, &MaterialDescription { alpha_mode: Some(String::from("OPAQUE")), ..LitMaterial::create_default_description() }).expect("불투명 재질");
+	ignored_material.set_base_color_texture(Some(base_color_texture));
+	let legacy_material = LegacyLitMaterial::new_with_options(LitMaterialOptions { base_color_texture: Some(base_color_texture), ..LitMaterialOptions::default() });
+	let unlit_material = UnlitMaterial::new(UnlitMaterialOptions::default());
+	let material_list: [(&str, &dyn MeshMaterial); 4] = [("알파를 읽는", &read_material), ("알파를 읽지 않는", &ignored_material), ("옛 겉모습", &legacy_material), ("빛 없음", &unlit_material)];
+	for (name, mesh_material) in material_list {
+		BUILT_SOURCE_LOG.with(|log| log.borrow_mut().clear());
+		assert!(renderer.prepare_mesh_material(gl, mesh_material, None, false), "{}", name);
+		let prepared_count = BUILT_SOURCE_LOG.with(|log| log.borrow().len());
+		renderer.begin_frame(gl, &Matrix4::create_identity());
+		renderer.draw_mesh(gl, &mesh, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(mesh_material), ..ToonDrawOptions::default() });
+		renderer.end_frame(gl);
+		assert_eq!((prepared_count, BUILT_SOURCE_LOG.with(|log| log.borrow().len())), (1, 1), "{} 재질은 미리 지은 프로그램 하나로 그린다", name);
+	}
+	renderer.destroy(gl);
+}
+
+//==============================================================================
 /// 몸 셰이더 기능 변형: 쓰지 않는 갈래를 뺀 몸 프로그램은 그리기 꼴마다 하나만 짓고, 화면은 모든 갈래를 켠 기본 프로그램과 바이트까지 같다.
 /// - 기본 장면(텍스처 없음, 그림자 받음, 기본 빛)은 변형 하나, 그림자 받지 않는 그리기는 다른 변형 하나, 같은 조합은 다시 짓지 않는다.
 //==============================================================================
@@ -1202,7 +1237,7 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	queue.draw(gl, &mut renderer, &camera);
 	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
 	let linked_set: std::collections::HashSet<(String, String)> = BUILT_SOURCE_LOG.with(|log| log.borrow().iter().cloned().collect());
-	let request_list = queue.read_program_requests(&renderer).request_list;
+	let request_list = queue.read_program_requests(gl, &renderer, false).request_list;
 	let color_space = renderer.get_color_space();
 	let mut expected_set: std::collections::HashSet<(String, String)> = ToonRenderer::read_program_sources().into_iter().collect();
 	let mut outcome = VariantSourceOutcome { request_count: request_list.len(), variant_count: 0, alpha_tested_count: 0, no_alpha_test_count: 0, no_point_lights_count: 0, no_specular_count: 0, source_length_list: Vec::new(), linked_count: linked_set.len(), missing_count: 0, unexpected_count: 0, prewarm_built, draw_built };
@@ -1226,6 +1261,76 @@ fn run_variant_source_scenario(gl: &GlContext, target: &Target, is_prewarmed: bo
 	renderer.destroy(gl);
 	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
 	outcome
+}
+
+//==============================================================================
+/// 앞머리 그림자를 표시한 줄 하나를 새 렌더러로 처음 그리는 프레임에 지은 프로그램 수. (원본 크롬 시험 hairshadowchrome 의 countLinks, 얼굴과 알파 시험 머리카락 셋(툰, LitMaterial, 디졸브를 함께 켠 LitMaterial))
+/// - 메시 길은 스텐실이 있는 판이라야 해서 판에 스텐실을 붙여 두고 부른다. (attach_stencil)
+//==============================================================================
+fn count_hair_shadow_builds(gl: &GlContext, target: &Target, path: crate::FrontHairShadowPath, is_prewarmed: bool, is_forced_deferred: bool) -> u32 {
+	use crate::core::shaderprogram::BUILT_PROGRAM_COUNT;
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(is_forced_deferred));
+	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	renderer.set_async_program_build(false);
+	let mesh = create_mesh(gl, &mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#c0a080");
+	let texture = renderer.create_texture(gl, 2, 1, &[255, 255, 255, 0, 255, 255, 255, 255], crate::ToonTextureOptions { is_mipmapped: false, ..Default::default() }).expect("텍스처");
+	let cut_material = crate::LitMaterial::new_with_options(crate::LitMaterialOptions { base_color_texture: Some(texture), ..Default::default() });
+	cut_material.get_material_base().set_alpha_cutoff(0.5);
+	let mut queue = ToonDrawQueue::new();
+	queue.set_hair_shadow(&crate::HairShadowSettings { path: Some(path), ..Default::default() });
+	let hair_options = ToonDrawOptions { has_outline: false, casts_shadow: false, is_hair_shadow_caster: true, ..ToonDrawOptions::default() };
+	queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { has_outline: false, casts_shadow: false, receives_hair_shadow: true, ..ToonDrawOptions::default() });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.5), ToonDrawOptions { alpha_cutoff: 0.5, base_color_texture: Some(texture), ..hair_options });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.6), ToonDrawOptions { mesh_material: Some(&cut_material), ..hair_options });
+	queue.add_mesh(&mesh, &Matrix4::create_translation(0.0, 0.5, 0.7), ToonDrawOptions { mesh_material: Some(&cut_material), dissolve_mode: crate::ToonDissolveMode::Uv, dissolve_amount: 0.15, ..hair_options });
+	target.clear();
+	if is_prewarmed {
+		renderer.prewarm_draw_queue(gl, &queue).wait(gl, &mut renderer);
+	}
+	let before_draw = BUILT_PROGRAM_COUNT.with(|count| count.get());
+	queue.draw(gl, &mut renderer, &create_camera());
+	let draw_built = BUILT_PROGRAM_COUNT.with(|count| count.get()) - before_draw;
+	renderer.destroy(gl);
+	FORCE_DEFERRED_PREWARM.with(|flag| flag.set(false));
+	draw_built
+}
+
+//==============================================================================
+/// 앞머리 그림자의 미리 짓기. (두 길 모두, 미리 지으면 처음 그리는 프레임에 새로 짓는 프로그램이 없다, 호출 안에서 짓는 길과 맡기는 길 둘 다)
+//==============================================================================
+#[test]
+fn hair_shadow_programs_are_prewarmed() {
+	use crate::FrontHairShadowPath;
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	let _ = crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let target = create_target(gl);
+	attach_stencil(&target);
+	for path in [FrontHairShadowPath::ScreenSpace, FrontHairShadowPath::Mesh] {
+		let cold = count_hair_shadow_builds(gl, &target, path, false, false);
+		let warm = count_hair_shadow_builds(gl, &target, path, true, false);
+		let deferred = count_hair_shadow_builds(gl, &target, path, true, true);
+		eprintln!("앞머리 그림자 {:?}: 처음 그리는 프레임에 지은 프로그램 {} (미리 지으면 {}, 맡겨 지으면 {})", path, cold, warm, deferred);
+		assert!(cold > 0 && warm == 0 && deferred == 0, "미리 지으면 처음 그리는 프레임에 짓지 않음 ({:?}: {}, {}, {})", path, cold, warm, deferred);
+	}
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 시험 판의 깊이 버퍼를 깊이 스텐실 버퍼로 바꾼다.
+//==============================================================================
+fn attach_stencil(target: &Target) {
+	use glow::HasContext;
+	unsafe {
+		let buffer = GlContext::from_context(&target.raw).create_renderbuffer().unwrap();
+		target.raw.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+		GlContext::from_context(&target.raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, SIZE, SIZE);
+		crate::core::glstatecache::bind_framebuffer(target.gl, glow::FRAMEBUFFER, Some(target.framebuffer));
+		target.raw.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(buffer));
+		assert_eq!(target.raw.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+	}
 }
 
 //==============================================================================
@@ -1333,7 +1438,7 @@ fn quality_following_objects_follow_engine_quality_settings() {
 fn texture_quality_follows_engine_quality_settings() {
 	use crate::core::engine::{Engine, EngineConfiguration};
 	use crate::core::qualitysettings::{QualityLevel, QualityValue};
-	use crate::graphics3d::material::{ImageDescription, ImageSource, Material};
+	use crate::graphics3d::litmaterial::{ImageDescription, ImageSource, LitMaterial};
 	use crate::graphics3d::toon::toonrenderer::ToonTextureOptions;
 	use glow::HasContext;
 	use std::rc::Rc;
@@ -1354,7 +1459,7 @@ fn texture_quality_follows_engine_quality_settings() {
 	engine.get_quality_settings_mut().set_level(QualityLevel::Low);
 	let image_source = ImageSource { width: 16, height: 16, pixels: vec![0; 16 * 16 * 4] };
 	let image_description = ImageDescription { source: Some(Rc::new(image_source)), anisotropy: 2.0, ..ImageDescription::default() };
-	let material_texture = Material::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
+	let material_texture = LitMaterial::create_texture(gl, Some(&image_description), [255, 255, 255, 255]).expect("재질 텍스처");
 	let low_anisotropy = if has_anisotropy { 1.0 } else { -1.0 };
 	assert_eq!(read_texture_state(material_texture), (1, low_anisotropy));
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");

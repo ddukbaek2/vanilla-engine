@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
+use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -48,6 +49,10 @@ const SHADOW_RESOLUTION_MAXIMUM: i32 = 16384;
 /// 툰 점광 수의 상한. (툰 렌더러 TOON_MAXIMUM_POINT_LIGHTS 와 같다)
 const POINT_LIGHT_LIMIT_MAXIMUM: i32 = 8;
 
+/// 환경 반사 큐브 한 변의 범위.
+const ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM: i32 = 16;
+const ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM: i32 = 1024;
+
 /// 사람 피부 그림자 표본 수의 상한. (HumanSkinRenderer 의 표본 표 길이와 같다)
 const SKIN_SHADOW_SAMPLE_COUNT_MAXIMUM: i32 = 24;
 
@@ -58,7 +63,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 37;
+const QUALITY_ITEM_COUNT: usize = 46;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -159,7 +164,7 @@ impl QualityLevel {
 ///
 /// assert_eq!(QualityItem::ScreenMsaaSampleCount.as_str(), "screenMsaaSampleCount");
 /// assert_eq!(QualityItem::from_name("renderScale"), Some(QualityItem::RenderScale));
-/// assert_eq!(QualityItem::ALL.len(), 37);
+/// assert!(QualityItem::ALL.contains(&QualityItem::Fxaa));
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,16 +191,34 @@ pub enum QualityItem {
 	LocalShadowResolution,
 	/// 점광 그림자 아틀라스 칸 한 변. (정수 픽셀, 16 ~ 16384)
 	LocalShadowTileResolution,
-	/// 캐릭터 그림자 맵 칸 한 변. (정수 픽셀, 0 이면 끔, 16 ~ 16384)
+	/// 캐릭터 그림자 맵 칸 한 변. (정수 픽셀, 0 이면 끔, 16 ~ 16384, 게임이 켠 칸(ShadowMap::set_character_shadow_enabled)의 크기를 정하고 끄는 것이고 칸을 켜는 것은 게임 몫)
 	CharacterShadowResolution,
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	PointLightLimit,
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	EnvironmentReflection,
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	EnvironmentReflectionResolution,
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	ReflectionProbeBlending,
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	ReflectionProbeBoxProjection,
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	LightmapHdr,
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	LightmapDirectional,
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	LightmapBicubic,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion,
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	AmbientOcclusionMethod,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	AmbientOcclusionResolutionScale,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	CapsuleAmbientOcclusion,
+	/// 툰 후처리 깊이 림을 켠 장면에 그릴지. (참, 거짓. 거짓이면 켜도 그리지 않는다. 깊이 림을 켜는 것은 게임 몫)
+	DepthRim,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision,
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일, 유니티 URP Bloom 의 Downscale)
@@ -216,7 +239,7 @@ pub enum QualityItem {
 	ToonFeatureMask,
 	/// 사람 피부 그림자 표본 수. (정수, 1 ~ 24)
 	SkinShadowSampleCount,
-	/// 툰 후처리 화면 공간 반사. (참, 거짓)
+	/// 후처리 화면 공간 반사를 켠 장면에 그릴지. (참, 거짓. 거짓이면 켜도 그리지 않는다. 화면 공간 반사를 켜는 것은 게임 몫)
 	ScreenSpaceReflection,
 	/// 화면 공간 반사 판 해상도 배율. (수, 0.25 ~ 1)
 	ScreenSpaceReflectionResolutionScale,
@@ -230,7 +253,7 @@ pub enum QualityItem {
 	ViewNormalTarget,
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	FrontHairShadowPath,
-	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias,
@@ -256,9 +279,18 @@ impl QualityItem {
 		QualityItem::LocalShadowTileResolution,
 		QualityItem::CharacterShadowResolution,
 		QualityItem::PointLightLimit,
+		QualityItem::EnvironmentReflection,
+		QualityItem::EnvironmentReflectionResolution,
+		QualityItem::ReflectionProbeBlending,
+		QualityItem::ReflectionProbeBoxProjection,
+		QualityItem::LightmapHdr,
+		QualityItem::LightmapDirectional,
+		QualityItem::LightmapBicubic,
 		QualityItem::AmbientOcclusion,
+		QualityItem::AmbientOcclusionMethod,
 		QualityItem::AmbientOcclusionResolutionScale,
 		QualityItem::CapsuleAmbientOcclusion,
+		QualityItem::DepthRim,
 		QualityItem::BloomHighPrecision,
 		QualityItem::BloomResolutionScale,
 		QualityItem::BloomMaximumIterationCount,
@@ -329,14 +361,41 @@ impl QualityItem {
 			QualityItem::PointLightLimit => {
 				"pointLightLimit"
 			}
+			QualityItem::EnvironmentReflection => {
+				"environmentReflection"
+			}
+			QualityItem::EnvironmentReflectionResolution => {
+				"environmentReflectionResolution"
+			}
+			QualityItem::ReflectionProbeBlending => {
+				"reflectionProbeBlending"
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				"reflectionProbeBoxProjection"
+			}
+			QualityItem::LightmapHdr => {
+				"lightmapHdr"
+			}
+			QualityItem::LightmapDirectional => {
+				"lightmapDirectional"
+			}
+			QualityItem::LightmapBicubic => {
+				"lightmapBicubic"
+			}
 			QualityItem::AmbientOcclusion => {
 				"ambientOcclusion"
+			}
+			QualityItem::AmbientOcclusionMethod => {
+				"ambientOcclusionMethod"
 			}
 			QualityItem::AmbientOcclusionResolutionScale => {
 				"ambientOcclusionResolutionScale"
 			}
 			QualityItem::CapsuleAmbientOcclusion => {
 				"capsuleAmbientOcclusion"
+			}
+			QualityItem::DepthRim => {
+				"depthRim"
 			}
 			QualityItem::BloomHighPrecision => {
 				"bloomHighPrecision"
@@ -454,14 +513,41 @@ impl QualityItem {
 			"pointLightLimit" => {
 				Some(QualityItem::PointLightLimit)
 			}
+			"environmentReflection" => {
+				Some(QualityItem::EnvironmentReflection)
+			}
+			"environmentReflectionResolution" => {
+				Some(QualityItem::EnvironmentReflectionResolution)
+			}
+			"reflectionProbeBlending" => {
+				Some(QualityItem::ReflectionProbeBlending)
+			}
+			"reflectionProbeBoxProjection" => {
+				Some(QualityItem::ReflectionProbeBoxProjection)
+			}
+			"lightmapHdr" => {
+				Some(QualityItem::LightmapHdr)
+			}
+			"lightmapDirectional" => {
+				Some(QualityItem::LightmapDirectional)
+			}
+			"lightmapBicubic" => {
+				Some(QualityItem::LightmapBicubic)
+			}
 			"ambientOcclusion" => {
 				Some(QualityItem::AmbientOcclusion)
+			}
+			"ambientOcclusionMethod" => {
+				Some(QualityItem::AmbientOcclusionMethod)
 			}
 			"ambientOcclusionResolutionScale" => {
 				Some(QualityItem::AmbientOcclusionResolutionScale)
 			}
 			"capsuleAmbientOcclusion" => {
 				Some(QualityItem::CapsuleAmbientOcclusion)
+			}
+			"depthRim" => {
+				Some(QualityItem::DepthRim)
 			}
 			"bloomHighPrecision" => {
 				Some(QualityItem::BloomHighPrecision)
@@ -595,14 +681,58 @@ impl ShadowFilter {
 }
 
 //==============================================================================
-/// 앞머리 그림자 길. (QualityItem::FrontHairShadowPath 의 값, 원본 FrontHairShadowPath)
+/// 모서리 어둠의 셈 방식. (QualityItem::AmbientOcclusionMethod 의 값, 원본 AmbientOcclusionMethod, PostProcessStack::set_ambient_occlusion_method 로 바로 정할 수도 있다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AmbientOcclusionMethod {
+	/// 기본. (칸마다 표본 48 개, 노멀과 깊이를 읽는 가로 흐림과 세로 흐림)
+	#[default]
+	Standard,
+	/// 가벼운 방식. (칸마다 표본 6 개, 깊이만 보는 흐림 한 번, 폰과 태블릿에서 모서리 어둠의 값이 기본의 3분의 1 안팎이다)
+	Light,
+}
+
+impl AmbientOcclusionMethod {
+	//==============================================================================
+	/// 이름 반환. (원본 글 값, JSON 에 쓰는 이름)
+	///
+	/// # 돌려줌
+	/// "standard", "light" 가운데 하나.
+	//==============================================================================
+	pub fn as_str(self) -> &'static str {
+		match self {
+			AmbientOcclusionMethod::Standard => {
+				"standard"
+			}
+			AmbientOcclusionMethod::Light => {
+				"light"
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 이름으로 찾기. (as_str 의 거꾸로)
+	///
+	/// # 인자
+	/// - `name`: 이름.
+	///
+	/// # 돌려줌
+	/// 그 이름의 값. 모르는 이름이면 None.
+	//==============================================================================
+	pub fn from_name(name: &str) -> Option<AmbientOcclusionMethod> {
+		[AmbientOcclusionMethod::Standard, AmbientOcclusionMethod::Light].into_iter().find(|ambient_occlusion_method| ambient_occlusion_method.as_str() == name)
+	}
+}
+
+//==============================================================================
+/// 앞머리 그림자 길. (QualityItem::FrontHairShadowPath 의 값, 원본 FrontHairShadowPath, DrawQueue3D::set_hair_shadow 의 path 로 바로 정할 수도 있다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FrontHairShadowPath {
-	/// 가짜 그림자 메시.
+	/// 가짜 그림자 메시. (머리카락 모형을 화면에서 밀어 얼굴에 그린다, 가장자리가 또렷하고 깊이 판이 없다)
 	#[default]
 	Mesh,
-	/// 화면 공간.
+	/// 화면 공간. (머리카락의 깊이 판을 얼굴이 읽는다, 가장자리가 부드럽다)
 	ScreenSpace,
 }
 
@@ -695,12 +825,30 @@ pub enum QualityValue {
 	CharacterShadowResolution(i32),
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	PointLightLimit(i32),
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	EnvironmentReflection(bool),
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	EnvironmentReflectionResolution(i32),
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	ReflectionProbeBlending(bool),
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	ReflectionProbeBoxProjection(bool),
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	LightmapHdr(bool),
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	LightmapDirectional(bool),
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	LightmapBicubic(bool),
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	AmbientOcclusion(bool),
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	AmbientOcclusionMethod(AmbientOcclusionMethod),
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	AmbientOcclusionResolutionScale(f64),
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	CapsuleAmbientOcclusion(bool),
+	/// 깊이 림을 그릴지.
+	DepthRim(bool),
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	BloomHighPrecision(bool),
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1)
@@ -735,7 +883,7 @@ pub enum QualityValue {
 	ViewNormalTarget(bool),
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	FrontHairShadowPath(FrontHairShadowPath),
-	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	ShadowPenetration(bool),
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias(f64),
@@ -801,14 +949,41 @@ impl QualityValue {
 			QualityValue::PointLightLimit(_) => {
 				QualityItem::PointLightLimit
 			}
+			QualityValue::EnvironmentReflection(_) => {
+				QualityItem::EnvironmentReflection
+			}
+			QualityValue::EnvironmentReflectionResolution(_) => {
+				QualityItem::EnvironmentReflectionResolution
+			}
+			QualityValue::ReflectionProbeBlending(_) => {
+				QualityItem::ReflectionProbeBlending
+			}
+			QualityValue::ReflectionProbeBoxProjection(_) => {
+				QualityItem::ReflectionProbeBoxProjection
+			}
+			QualityValue::LightmapHdr(_) => {
+				QualityItem::LightmapHdr
+			}
+			QualityValue::LightmapDirectional(_) => {
+				QualityItem::LightmapDirectional
+			}
+			QualityValue::LightmapBicubic(_) => {
+				QualityItem::LightmapBicubic
+			}
 			QualityValue::AmbientOcclusion(_) => {
 				QualityItem::AmbientOcclusion
+			}
+			QualityValue::AmbientOcclusionMethod(_) => {
+				QualityItem::AmbientOcclusionMethod
 			}
 			QualityValue::AmbientOcclusionResolutionScale(_) => {
 				QualityItem::AmbientOcclusionResolutionScale
 			}
 			QualityValue::CapsuleAmbientOcclusion(_) => {
 				QualityItem::CapsuleAmbientOcclusion
+			}
+			QualityValue::DepthRim(_) => {
+				QualityItem::DepthRim
 			}
 			QualityValue::BloomHighPrecision(_) => {
 				QualityItem::BloomHighPrecision
@@ -919,12 +1094,30 @@ pub struct QualityValues {
 	pub character_shadow_resolution: i32,
 	/// 툰 점광 수. (정수, 0 ~ 8)
 	pub point_light_limit: i32,
+	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
+	pub environment_reflection: bool,
+	/// 환경 반사 큐브 한 변. (정수 픽셀, 16 ~ 1024, 2 의 거듭제곱으로 내린다)
+	pub environment_reflection_resolution: i32,
+	/// 반사 프로브를 화소마다 섞을지. (참, 거짓. 거짓이면 물체 가운데가 든 프로브 하나만 비춘다)
+	pub reflection_probe_blending: bool,
+	/// 반사 프로브의 상자 투영. (참, 거짓. 거짓이면 비친 벽이 물체의 자리를 따라 움직이지 않는다)
+	pub reflection_probe_box_projection: bool,
+	/// 라이트맵을 반 정밀도 실수 파일로 읽을지. (참, 거짓. 거짓이면 RGBM 그림을 읽어 메모리가 반이다, 읽을 때의 값을 쓴다)
+	pub lightmap_hdr: bool,
+	/// 방향 라이트맵을 읽을지. (참, 거짓. 거짓이면 노멀 맵이 구운 빛에 걸리지 않는다)
+	pub lightmap_directional: bool,
+	/// 라이트맵을 쌍삼차로 읽을지. (참, 거짓)
+	pub lightmap_bicubic: bool,
 	/// 툰 후처리 모서리 어둠(GTAO). (참, 거짓)
 	pub ambient_occlusion: bool,
+	/// 모서리 어둠의 셈 방식. (AmbientOcclusionMethod)
+	pub ambient_occlusion_method: AmbientOcclusionMethod,
 	/// 모서리 어둠 판 해상도 배율. (수, 0.25 ~ 1)
 	pub ambient_occlusion_resolution_scale: f64,
 	/// 캐릭터 캡슐 모서리 어둠. (참, 거짓)
 	pub capsule_ambient_occlusion: bool,
+	/// 깊이 림을 켠 장면에 그릴지. (거짓이면 켜도 그리지 않는다)
+	pub depth_rim: bool,
 	/// 블룸 판을 실수 판으로 둘지. (참, 거짓. 블룸을 켜는 것과 세기는 게임 몫)
 	pub bloom_high_precision: bool,
 	/// 블룸 시작 해상도 배율. (수, 0.25 ~ 1, 0.5 반, 0.25 사분의 일)
@@ -959,7 +1152,7 @@ pub struct QualityValues {
 	pub view_normal_target: bool,
 	/// 앞머리 그림자 길. (FrontHairShadowPath)
 	pub front_hair_shadow_path: FrontHairShadowPath,
-	/// 그림자 꿰뚫음 값을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
+	/// 그림자 꿰뚫음 값(ToonDrawOptions 의 shadow_extinction, LitMaterial::set_shadow_extinction)을 준 그리기에 걸지. (참, 거짓. 거짓이면 값을 줘도 무시한다)
 	pub shadow_penetration: bool,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	pub lod_bias: f64,
@@ -1015,9 +1208,18 @@ impl QualityValues {
 				local_shadow_tile_resolution: 512,
 				character_shadow_resolution: 0,
 				point_light_limit: 4,
+				environment_reflection: false,
+				environment_reflection_resolution: 64,
+				reflection_probe_blending: false,
+				reflection_probe_box_projection: false,
+				lightmap_hdr: false,
+				lightmap_directional: false,
+				lightmap_bicubic: false,
 				ambient_occlusion: false,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
+				depth_rim: false,
 				bloom_high_precision: false,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1056,9 +1258,18 @@ impl QualityValues {
 				local_shadow_tile_resolution: 1024,
 				character_shadow_resolution: 0,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 128,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: false,
 				ambient_occlusion: false,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: false,
+				depth_rim: true,
 				bloom_high_precision: false,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1097,9 +1308,18 @@ impl QualityValues {
 				local_shadow_tile_resolution: 1024,
 				character_shadow_resolution: 1024,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 256,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: true,
 				ambient_occlusion: true,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 0.5,
 				capsule_ambient_occlusion: true,
+				depth_rim: true,
 				bloom_high_precision: true,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1138,9 +1358,18 @@ impl QualityValues {
 				local_shadow_tile_resolution: 2048,
 				character_shadow_resolution: 2048,
 				point_light_limit: 8,
+				environment_reflection: true,
+				environment_reflection_resolution: 256,
+				reflection_probe_blending: true,
+				reflection_probe_box_projection: true,
+				lightmap_hdr: true,
+				lightmap_directional: true,
+				lightmap_bicubic: true,
 				ambient_occlusion: true,
+				ambient_occlusion_method: AmbientOcclusionMethod::Standard,
 				ambient_occlusion_resolution_scale: 1.0,
 				capsule_ambient_occlusion: true,
+				depth_rim: true,
 				bloom_high_precision: true,
 				bloom_resolution_scale: 0.5,
 				bloom_maximum_iteration_count: 0,
@@ -1217,14 +1446,41 @@ impl QualityValues {
 			QualityItem::PointLightLimit => {
 				QualityValue::PointLightLimit(self.point_light_limit)
 			}
+			QualityItem::EnvironmentReflection => {
+				QualityValue::EnvironmentReflection(self.environment_reflection)
+			}
+			QualityItem::EnvironmentReflectionResolution => {
+				QualityValue::EnvironmentReflectionResolution(self.environment_reflection_resolution)
+			}
+			QualityItem::ReflectionProbeBlending => {
+				QualityValue::ReflectionProbeBlending(self.reflection_probe_blending)
+			}
+			QualityItem::ReflectionProbeBoxProjection => {
+				QualityValue::ReflectionProbeBoxProjection(self.reflection_probe_box_projection)
+			}
+			QualityItem::LightmapHdr => {
+				QualityValue::LightmapHdr(self.lightmap_hdr)
+			}
+			QualityItem::LightmapDirectional => {
+				QualityValue::LightmapDirectional(self.lightmap_directional)
+			}
+			QualityItem::LightmapBicubic => {
+				QualityValue::LightmapBicubic(self.lightmap_bicubic)
+			}
 			QualityItem::AmbientOcclusion => {
 				QualityValue::AmbientOcclusion(self.ambient_occlusion)
+			}
+			QualityItem::AmbientOcclusionMethod => {
+				QualityValue::AmbientOcclusionMethod(self.ambient_occlusion_method)
 			}
 			QualityItem::AmbientOcclusionResolutionScale => {
 				QualityValue::AmbientOcclusionResolutionScale(self.ambient_occlusion_resolution_scale)
 			}
 			QualityItem::CapsuleAmbientOcclusion => {
 				QualityValue::CapsuleAmbientOcclusion(self.capsule_ambient_occlusion)
+			}
+			QualityItem::DepthRim => {
+				QualityValue::DepthRim(self.depth_rim)
 			}
 			QualityItem::BloomHighPrecision => {
 				QualityValue::BloomHighPrecision(self.bloom_high_precision)
@@ -1339,14 +1595,41 @@ impl QualityValues {
 			QualityValue::PointLightLimit(value) => {
 				self.point_light_limit = value;
 			}
+			QualityValue::EnvironmentReflection(value) => {
+				self.environment_reflection = value;
+			}
+			QualityValue::EnvironmentReflectionResolution(value) => {
+				self.environment_reflection_resolution = value;
+			}
+			QualityValue::ReflectionProbeBlending(value) => {
+				self.reflection_probe_blending = value;
+			}
+			QualityValue::ReflectionProbeBoxProjection(value) => {
+				self.reflection_probe_box_projection = value;
+			}
+			QualityValue::LightmapHdr(value) => {
+				self.lightmap_hdr = value;
+			}
+			QualityValue::LightmapDirectional(value) => {
+				self.lightmap_directional = value;
+			}
+			QualityValue::LightmapBicubic(value) => {
+				self.lightmap_bicubic = value;
+			}
 			QualityValue::AmbientOcclusion(value) => {
 				self.ambient_occlusion = value;
+			}
+			QualityValue::AmbientOcclusionMethod(value) => {
+				self.ambient_occlusion_method = value;
 			}
 			QualityValue::AmbientOcclusionResolutionScale(value) => {
 				self.ambient_occlusion_resolution_scale = value;
 			}
 			QualityValue::CapsuleAmbientOcclusion(value) => {
 				self.capsule_ambient_occlusion = value;
+			}
+			QualityValue::DepthRim(value) => {
+				self.depth_rim = value;
 			}
 			QualityValue::BloomHighPrecision(value) => {
 				self.bloom_high_precision = value;
@@ -1542,6 +1825,10 @@ pub struct QualitySettings {
 	next_listener_id: u64,
 	/// 읽어 둔 기기 한도. (컨텍스트 없이 지었으면 None)
 	device_limits: Option<QualityDeviceLimits>,
+	/// 화면 판의 포맷이 받는 표본 수. (기기 한도와 같이 읽는다)
+	screen_sample_count_list: Vec<i32>,
+	/// 후처리 씬 판의 포맷이 받는 표본 수. (기기 한도와 같이 읽는다)
+	post_process_sample_count_list: Vec<i32>,
 }
 
 impl QualitySettings {
@@ -1578,6 +1865,8 @@ impl QualitySettings {
 			listener_entry_list: Vec::new(),
 			next_listener_id: 1,
 			device_limits: None,
+			screen_sample_count_list: Vec::new(),
+			post_process_sample_count_list: Vec::new(),
 		};
 		for value in value_list {
 			quality_settings.set_value(*value);
@@ -1600,7 +1889,7 @@ impl QualitySettings {
 	//==============================================================================
 	pub fn new_with_gl(level: QualityLevel, value_list: &[QualityValue], gl: &GlContext) -> QualitySettings {
 		let mut quality_settings = QualitySettings::new(level, value_list);
-		quality_settings.device_limits = read_device_limits_from_gl(gl);
+		quality_settings.read_device_limits_from(gl);
 		quality_settings
 	}
 
@@ -1609,6 +1898,11 @@ impl QualitySettings {
 	//==============================================================================
 	pub(crate) fn read_device_limits_from(&mut self, gl: &GlContext) {
 		self.device_limits = read_device_limits_from_gl(gl);
+		if let Some(device_limits) = self.device_limits {
+			let post_process_color_format = if device_limits.is_float_color_supported { glow::RGBA16F } else { glow::RGBA8 };
+			self.screen_sample_count_list = read_supported_sample_count_list(gl, &[glow::RGB8, glow::DEPTH24_STENCIL8]);
+			self.post_process_sample_count_list = read_supported_sample_count_list(gl, &[post_process_color_format, glow::DEPTH_COMPONENT24]);
+		}
 	}
 
 	//==============================================================================
@@ -1839,7 +2133,7 @@ impl QualitySettings {
 
 	//==============================================================================
 	/// 기기 한도로 줄인 실제 값 반환. (기기 한도를 모르면 지금 값 그대로)
-	/// - MSAA 표본 수: MAX_SAMPLES 아래의 0, 2, 4, 8 가운데 가장 큰 것.
+	/// - MSAA 표본 수: 그 판의 포맷이 받는 수 가운데 값보다 크거나 같은 가장 작은 것, 없으면 가장 큰 것. (4 만 받는 기기에서 2 는 4)
 	/// - 이방성: 2 이상이면 기기 상한 아래로. (상한이 2 보다 작으면 1)
 	/// - 그림자 맵 한 변: MAX_TEXTURE_SIZE 아래로.
 	/// - hdr, bloom_high_precision: 실수 판을 못 쓰는 기기면 거짓.
@@ -1862,10 +2156,10 @@ impl QualitySettings {
 		};
 		match value {
 			QualityValue::ScreenMsaaSampleCount(sample_count) => {
-				QualityValue::ScreenMsaaSampleCount(read_limited_sample_count(sample_count, device_limits.maximum_sample_count))
+				QualityValue::ScreenMsaaSampleCount(choose_sample_count(sample_count, &self.screen_sample_count_list))
 			}
 			QualityValue::PostProcessMsaaSampleCount(sample_count) => {
-				QualityValue::PostProcessMsaaSampleCount(read_limited_sample_count(sample_count, device_limits.maximum_sample_count))
+				QualityValue::PostProcessMsaaSampleCount(choose_sample_count(sample_count, &self.post_process_sample_count_list))
 			}
 			QualityValue::TextureAnisotropy(anisotropy) => {
 				if anisotropy < 2 {
@@ -2229,8 +2523,32 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		QualityValue::PointLightLimit(value) => {
 			Some(QualityValue::PointLightLimit(value.clamp(0, POINT_LIGHT_LIMIT_MAXIMUM)))
 		}
+		QualityValue::EnvironmentReflection(value) => {
+			Some(QualityValue::EnvironmentReflection(value))
+		}
+		QualityValue::ReflectionProbeBlending(value) => {
+			Some(QualityValue::ReflectionProbeBlending(value))
+		}
+		QualityValue::ReflectionProbeBoxProjection(value) => {
+			Some(QualityValue::ReflectionProbeBoxProjection(value))
+		}
+		QualityValue::LightmapHdr(value) => {
+			Some(QualityValue::LightmapHdr(value))
+		}
+		QualityValue::LightmapDirectional(value) => {
+			Some(QualityValue::LightmapDirectional(value))
+		}
+		QualityValue::LightmapBicubic(value) => {
+			Some(QualityValue::LightmapBicubic(value))
+		}
+		QualityValue::EnvironmentReflectionResolution(value) => {
+			Some(QualityValue::EnvironmentReflectionResolution(value.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM)))
+		}
 		QualityValue::AmbientOcclusion(value) => {
 			Some(QualityValue::AmbientOcclusion(value))
+		}
+		QualityValue::AmbientOcclusionMethod(value) => {
+			Some(QualityValue::AmbientOcclusionMethod(value))
 		}
 		QualityValue::AmbientOcclusionResolutionScale(value) => {
 			if !value.is_finite() {
@@ -2240,6 +2558,9 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 		}
 		QualityValue::CapsuleAmbientOcclusion(value) => {
 			Some(QualityValue::CapsuleAmbientOcclusion(value))
+		}
+		QualityValue::DepthRim(value) => {
+			Some(QualityValue::DepthRim(value))
 		}
 		QualityValue::BloomHighPrecision(value) => {
 			Some(QualityValue::BloomHighPrecision(value))
@@ -2341,20 +2662,6 @@ fn read_sample_count_step(value: f64) -> i32 {
 }
 
 //==============================================================================
-/// 기기 한도 안의 MSAA 표본 수. (표본 수를 기기 MAX_SAMPLES 아래로 줄여 0, 2, 4, 8 가운데 그 값 이하인 가장 큰 것)
-//==============================================================================
-pub(crate) fn read_limited_sample_count(sample_count: i32, maximum_sample_count: i32) -> i32 {
-	let limited_sample_count = sample_count.min(maximum_sample_count);
-	let mut effective_sample_count = 0;
-	for step in SAMPLE_COUNT_STEP_LIST {
-		if step <= limited_sample_count {
-			effective_sample_count = step;
-		}
-	}
-	effective_sample_count
-}
-
-//==============================================================================
 /// GL 컨텍스트에서 기기 한도 읽기.
 //==============================================================================
 fn read_device_limits_from_gl(gl: &GlContext) -> Option<QualityDeviceLimits> {
@@ -2437,14 +2744,42 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 			let number = read_json_finite_number(json_value)?.floor();
 			Some(QualityValue::PointLightLimit(number.clamp(0 as f64, POINT_LIGHT_LIMIT_MAXIMUM as f64) as i32))
 		}
+		QualityItem::EnvironmentReflection => {
+			Some(QualityValue::EnvironmentReflection(json_value.as_bool()?))
+		}
+		QualityItem::ReflectionProbeBlending => {
+			Some(QualityValue::ReflectionProbeBlending(json_value.as_bool()?))
+		}
+		QualityItem::ReflectionProbeBoxProjection => {
+			Some(QualityValue::ReflectionProbeBoxProjection(json_value.as_bool()?))
+		}
+		QualityItem::LightmapHdr => {
+			Some(QualityValue::LightmapHdr(json_value.as_bool()?))
+		}
+		QualityItem::LightmapDirectional => {
+			Some(QualityValue::LightmapDirectional(json_value.as_bool()?))
+		}
+		QualityItem::LightmapBicubic => {
+			Some(QualityValue::LightmapBicubic(json_value.as_bool()?))
+		}
+		QualityItem::EnvironmentReflectionResolution => {
+			let number = read_json_finite_number(json_value)?.floor();
+			Some(QualityValue::EnvironmentReflectionResolution(number.clamp(ENVIRONMENT_REFLECTION_RESOLUTION_MINIMUM as f64, ENVIRONMENT_REFLECTION_RESOLUTION_MAXIMUM as f64) as i32))
+		}
 		QualityItem::AmbientOcclusion => {
 			Some(QualityValue::AmbientOcclusion(json_value.as_bool()?))
+		}
+		QualityItem::AmbientOcclusionMethod => {
+			Some(QualityValue::AmbientOcclusionMethod(AmbientOcclusionMethod::from_name(json_value.as_str()?)?))
 		}
 		QualityItem::AmbientOcclusionResolutionScale => {
 			read_quality_value(QualityValue::AmbientOcclusionResolutionScale(json_value.as_f64()?))
 		}
 		QualityItem::CapsuleAmbientOcclusion => {
 			Some(QualityValue::CapsuleAmbientOcclusion(json_value.as_bool()?))
+		}
+		QualityItem::DepthRim => {
+			Some(QualityValue::DepthRim(json_value.as_bool()?))
 		}
 		QualityItem::BloomHighPrecision => {
 			Some(QualityValue::BloomHighPrecision(json_value.as_bool()?))
@@ -2608,13 +2943,25 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::PointLightLimit(value) => {
 			serde_json::Value::from(value)
 		}
+		QualityValue::EnvironmentReflection(value) | QualityValue::ReflectionProbeBlending(value) | QualityValue::ReflectionProbeBoxProjection(value) | QualityValue::LightmapHdr(value) | QualityValue::LightmapDirectional(value) | QualityValue::LightmapBicubic(value) => {
+			serde_json::Value::from(value)
+		}
+		QualityValue::EnvironmentReflectionResolution(value) => {
+			serde_json::Value::from(value)
+		}
 		QualityValue::AmbientOcclusion(value) => {
 			serde_json::Value::from(value)
+		}
+		QualityValue::AmbientOcclusionMethod(value) => {
+			serde_json::Value::from(value.as_str())
 		}
 		QualityValue::AmbientOcclusionResolutionScale(value) => {
 			write_json_number(value)
 		}
 		QualityValue::CapsuleAmbientOcclusion(value) => {
+			serde_json::Value::from(value)
+		}
+		QualityValue::DepthRim(value) => {
 			serde_json::Value::from(value)
 		}
 		QualityValue::BloomHighPrecision(value) => {
@@ -2701,11 +3048,27 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 라이트맵 항목 셋의 단계 값과 JSON. (원본 시험과 같은 값)
+	//==============================================================================
+	#[test]
+	fn lightmap_items() {
+		for (level, expected) in [(QualityLevel::Low, [false, false, false]), (QualityLevel::Medium, [true, true, false]), (QualityLevel::High, [true, true, true]), (QualityLevel::Ultra, [true, true, true])] {
+			let quality_values = QualityValues::from_level(level);
+			assert_eq!([quality_values.lightmap_hdr, quality_values.lightmap_directional, quality_values.lightmap_bicubic], expected, "{:?}", level);
+		}
+		let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		quality_settings.set_value(QualityValue::LightmapBicubic(true));
+		let mut other_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		assert!(other_settings.apply_json(&quality_settings.to_json()).is_ok());
+		assert!(other_settings.read_values().lightmap_bicubic && other_settings.is_custom());
+	}
+
+	//==============================================================================
 	/// LOD 배율과 UI 뒤 흐림 항목의 단계 값, 이름, 범위 자르기. (원본 시험과 같은 값)
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 37);
+		assert_eq!(QualityItem::ALL.len(), 46);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");
@@ -2827,8 +3190,14 @@ mod tests {
 	fn effective_values_follow_device_limits() {
 		let mut quality_settings = QualitySettings::new(QualityLevel::Ultra, &[QualityValue::TextureAnisotropy(16)]);
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(8));
+		quality_settings.screen_sample_count_list = vec![4, 2];
+		quality_settings.post_process_sample_count_list = vec![4];
 		quality_settings.device_limits = Some(QualityDeviceLimits { maximum_sample_count: 4, maximum_anisotropy: 1.0, maximum_texture_size: 2048, is_float_color_supported: false });
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(4));
+		quality_settings.set_value(QualityValue::ScreenMsaaSampleCount(2));
+		quality_settings.set_value(QualityValue::PostProcessMsaaSampleCount(2));
+		assert_eq!(quality_settings.read_effective_value(QualityItem::ScreenMsaaSampleCount), QualityValue::ScreenMsaaSampleCount(2));
+		assert_eq!(quality_settings.read_effective_value(QualityItem::PostProcessMsaaSampleCount), QualityValue::PostProcessMsaaSampleCount(4));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::TextureAnisotropy), QualityValue::TextureAnisotropy(1));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::ShadowResolution), QualityValue::ShadowResolution(2048));
 		assert_eq!(quality_settings.read_effective_value(QualityItem::Hdr), QualityValue::Hdr(false));

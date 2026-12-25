@@ -1501,6 +1501,12 @@ impl Component for ParticleSystem {
 			};
 			push_quad(&mut vertex_values, corners, color);
 		}
+		// 렌더 타깃의 텍스처는 아래 줄이 0 행이다.
+		if is_image_drawn && self.image.as_ref().is_some_and(|image| image.is_render_target_image()) {
+			for vertex in vertex_values.chunks_exact_mut(PARTICLE_FLOATS_PER_VERTEX) {
+				vertex[3] = 1.0 - vertex[3];
+			}
+		}
 
 		let previous_blend_mode = graphic.get_blend_mode();
 		graphic.set_blend_mode(self.blend_mode);

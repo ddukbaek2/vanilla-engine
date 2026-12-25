@@ -249,7 +249,113 @@ fn run_comparison_scene() -> String {
 	}
 	let tree = world.get_broad_phase_tree();
 	line_list.push(format!("tree {} {} {}", tree.get_proxy_count(), tree.get_height(), to_bits(tree.get_area_ratio())));
+	run_rolling_scene(&mut line_list);
 	line_list.join("\n") + "\n"
+}
+
+//==============================================================================
+/// 구름 저항 장면. (저항이 다른 원, 캡슐, 둥근 다각형이 평지, 비탈, 저항이 있는 사슬을 구른다)
+//==============================================================================
+fn run_rolling_scene(line_list: &mut Vec<String>) {
+	let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+	let ground_id = world.create_body(&BodyDefinition2D::new());
+	world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(PhysicsVector2::create(-60.0, 0.0), PhysicsVector2::create(20.0, 0.0)));
+	world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(PhysicsVector2::create(20.0, 0.0), PhysicsVector2::create(60.0, 8.0)));
+	let mut chain_definition = ChainDefinition2D::new();
+	chain_definition.rolling_resistance = 0.05;
+	for index in 0..=20 {
+		chain_definition.points.push(PhysicsVector2::create((index * 3 - 30) as f64, 30.0 + 0.2 * ((index * 3) % 5) as f64));
+	}
+	world.create_chain(ground_id, &chain_definition);
+	let mut body_id_list = Vec::new();
+	for index in 0..24usize {
+		let mut shape_definition = ShapeDefinition2D::new();
+		shape_definition.rolling_resistance = [0.0, 0.02, 0.08, 0.3][index % 4];
+		let radius = 0.25 + 0.05 * (index % 3) as f64;
+		let x = [-50.0, 22.0, -26.0][index % 3] + 1.7 * index as f64;
+		let y = match index % 3 {
+			1 => (x - 20.0) * 0.2 - 0.5,
+			0 => -radius,
+			_ => 29.2,
+		};
+		let mut body_definition = BodyDefinition2D::new();
+		body_definition.body_type = BodyType2D::Dynamic;
+		body_definition.position = PhysicsVector2::create(x, y);
+		body_definition.linear_velocity = PhysicsVector2::create(3.0 - 0.4 * (index % 6) as f64, 0.0);
+		body_definition.angular_velocity = 4.0 - (index % 5) as f64;
+		let body_id = world.create_body(&body_definition);
+		match index % 5 {
+			2 => {
+				world.create_shape(body_id, &shape_definition, Capsule2D::create(PhysicsVector2::create(-0.2, 0.0), PhysicsVector2::create(0.2, 0.0), radius));
+			}
+			4 => {
+				world.create_shape(body_id, &shape_definition, Polygon2D::make_rounded_box(0.2, 0.2, 0.1));
+			}
+			_ => {
+				world.create_shape(body_id, &shape_definition, Circle2D::create(PhysicsVector2::create(0.0, 0.02 * (index % 2) as f64), radius));
+			}
+		}
+		body_id_list.push(body_id);
+	}
+	for step_index in 0..400 {
+		world.step(1.0 / 60.0, 4);
+		if step_index == 150 {
+			let shape_id = world.get_body(body_id_list[1]).expect("몸").get_shape_ids()[0];
+			world.get_shape_mut(shape_id).expect("모양").set_rolling_resistance(0.5);
+		}
+		if step_index % 100 != 99 {
+			continue;
+		}
+		for &body_id in &body_id_list {
+			let body = world.get_body(body_id).expect("몸");
+			let position = body.get_position();
+			let rotation = body.get_rotation();
+			let velocity = body.get_linear_velocity();
+			line_list.push(format!("roll {} {} {} {} {} {} {} {} {} {}", step_index, body_id.get_index(), to_bits(position.x), to_bits(position.y), to_bits(rotation.cosine), to_bits(rotation.sine), to_bits(velocity.x), to_bits(velocity.y), to_bits(body.get_angular_velocity()), if body.is_awake() { 1 } else { 0 }));
+		}
+	}
+}
+
+//==============================================================================
+/// 구름 저항: 구르는 원은 저항 x 중력 / 1.5 로 느려져 멈추고, 기본(0)은 멈추지 않는다.
+//==============================================================================
+#[test]
+fn physics2d_rolling() {
+	let speed = 2.0;
+	let radius = 0.5;
+	let resistance = 0.05;
+	let deceleration = resistance * 10.0 / 1.5;
+	let roll_ball = |ball_resistance: f64, ground_resistance: f64, step_count: usize| {
+		let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+		let ground_id = world.create_body(&BodyDefinition2D::new());
+		let mut ground_definition = ShapeDefinition2D::new();
+		ground_definition.rolling_resistance = ground_resistance;
+		world.create_shape(ground_id, &ground_definition, Segment2D::create(PhysicsVector2::create(-40.0, 0.0), PhysicsVector2::create(40.0, 0.0)));
+		let mut body_definition = BodyDefinition2D::new();
+		body_definition.body_type = BodyType2D::Dynamic;
+		body_definition.position = PhysicsVector2::create(0.0, -radius);
+		body_definition.linear_velocity = PhysicsVector2::create(speed, 0.0);
+		body_definition.angular_velocity = speed / radius;
+		let ball_id = world.create_body(&body_definition);
+		let shape_id = world.create_shape(ball_id, &ShapeDefinition2D::new(), Circle2D::create(PhysicsVector2::create(0.0, 0.0), radius)).expect("모양");
+		let shape = world.get_shape_mut(shape_id).expect("모양");
+		shape.set_rolling_resistance(ball_resistance);
+		assert_eq!(shape.get_rolling_resistance(), ball_resistance);
+		for _ in 0..step_count {
+			world.step(1.0 / 60.0, 4);
+		}
+		let ball = world.get_body(ball_id).expect("몸");
+		(ball.get_position().x, ball.get_linear_velocity().x, ball.get_angular_velocity(), ball.is_awake())
+	};
+	let (_, free_speed, _, is_free_awake) = roll_ball(0.0, 0.0, 600);
+	assert!(free_speed > 1.98 && is_free_awake, "저항이 없으면 계속 구름 {}", free_speed);
+	let (_, slow_speed, slow_angular_velocity, _) = roll_ball(resistance, 0.0, 180);
+	assert!((slow_speed - (speed - deceleration * 3.0)).abs() < 0.02, "느려진 속력 {}", slow_speed);
+	assert!((slow_angular_velocity - slow_speed / radius).abs() < 0.05, "미끄러지지 않고 구름 {}", slow_angular_velocity);
+	for (position_x, stopped_speed, _, is_awake) in [roll_ball(resistance, 0.0, 600), roll_ball(0.0, resistance, 600)] {
+		assert!((position_x - speed * speed / (2.0 * deceleration)).abs() < 0.05, "멈춘 자리 {}", position_x);
+		assert!(stopped_speed == 0.0 && !is_awake, "멈춰 잠듦");
+	}
 }
 
 //==============================================================================

@@ -266,6 +266,28 @@ impl UIImageView {
 	}
 
 	//==============================================================================
+	/// 나인슬라이스 테두리 배율 설정. (고해상도로 만든 판 그림의 테두리를 화면에서 줄이거나 늘린다)
+	///
+	/// # 인자
+	/// - `nine_slice_scale`: 테두리 배율. (출력 방식이 Sliced 일 때 쓴다, 1 이면 그림의 픽셀 그대로, 0.5 면 반 두께, 0 이하는 0 이고 테두리 없이 가운데만 늘려 그린다, 유한한 수가 아니면 무시한다, 처음 1)
+	///
+	/// # 예제
+	/// 두 배 크기로 만든 판 그림의 테두리를 반 두께로 그리기
+	/// ```rust
+	/// use vanilla::{Image, Rect, SpriteDrawMode, UIImageView};
+	///
+	/// let mut image_view = UIImageView::create_with_image(Image::create_from_pixels(64, 64, vec![255u8; 64 * 64 * 4]));
+	/// image_view.set_draw_mode(SpriteDrawMode::Sliced);
+	/// image_view.set_nine_slice(Rect::create(16.0, 16.0, 16.0, 16.0));
+	/// image_view.set_nine_slice_scale(0.5);
+	/// assert_eq!(image_view.get_sprite().get_nine_slice_scale(), 0.5);
+	/// ```
+	//==============================================================================
+	pub fn set_nine_slice_scale(&mut self, nine_slice_scale: f64) {
+		self.sprite.set_nine_slice_scale(nine_slice_scale);
+	}
+
+	//==============================================================================
 	/// 그림 경로 설정. (원본 imageView.imagePath, UI 문서가 적고 읽는다)
 	///
 	/// # 인자

@@ -27,8 +27,10 @@ use crate::base::math;
 use crate::base::rect::Rect;
 use crate::base::transformmatrix::TransformMatrix;
 use crate::base::vector2::Vector2;
+use crate::core::dynamicatlas::{read_atlas_minimum_scale, read_atlas_padding, DynamicAtlas, DynamicAtlasEntry};
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
+use crate::core::polylinestroke::PolylineStroke;
 use crate::core::backdropblurrenderer::{BackdropBlurRenderer, BackdropBlurSource, BACKDROP_BLUR_IDENTITY_SIGMA};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::textshaping::ShapingDirection;
@@ -59,21 +61,26 @@ pub type GlFramebuffer = <glow::Context as glow::HasContext>::Framebuffer;
 //==============================================================================
 // 전역 상수 목록.
 //==============================================================================
-/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드)
+/// 거리장 글자를 뜻하는 틴트 알파. (셰이더는 -1.5 보다 작은지로 가른다. -1 은 묶음 셰이더의 정점 색 쿼드. 가장자리를 더 부드럽게 하는 폭은 여기서 뺀다)
 const DISTANCE_FIELD_TINT_ALPHA: f64 = -2.0;
 
 /// 거리장 글자의 덮인 정도 함수. (기본, 묶음, 셰이더 섞기 프래그먼트 셰이더가 같이 쓴다, 원본과 같은 글)
-/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceRange 는 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것이다.
-/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 윤곽 둘레 화소 하나 폭으로 가장자리를 세운다.
+/// - distanceValue 는 거리장 텍셀 값(윤곽이 0.5), distanceParameter 는 틴트 자리에 실은 네 값이다. (write_distance_field_text_quads)
+///   빨강과 초록은 0 에서 1 까지의 거리를 텍스처 좌표로 적은 것, 파랑은 가장자리를 바깥으로 옮기는 거리, 알파는 -2 에서 부드러운 폭을 뺀 것. (둘 다 거리장 값)
+/// - 화면 화소 하나가 거리장에서 얼마인지를 텍스처 좌표의 미분으로 셈해(넓이의 제곱근이라 회전해도 같다), 옮긴 윤곽 둘레 화소 하나와 부드러운 폭으로 가장자리를 세운다.
+/// - 가장자리 폭의 바깥 끝이 거리장이 담는 거리를 넘으면 칸이 네모로 드러난다. 그래서 옮기는 거리를 먼저 그 안으로 자르고, 부드러운 폭은 남은 거리까지만 쓴다.
 /// - 셰이더 글에 concat! 으로 끼우려고 글자 그대로 내는 매크로로 둔다.
 macro_rules! distance_field_function_source {
 	() => {
-"float calculateDistanceFieldCoverage(float distanceValue, vec2 distanceRange, vec2 horizontalDelta, vec2 verticalDelta) {
-	vec2 horizontalStep = horizontalDelta / distanceRange;
-	vec2 verticalStep = verticalDelta / distanceRange;
-	float pixelStep = sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x));
-	float screenRange = 1.0 / clamp(pixelStep, 0.0001, 1.0);
-	return clamp((distanceValue - 0.5) * screenRange + 0.5, 0.0, 1.0);
+"float calculateDistanceFieldCoverage(float distanceValue, vec4 distanceParameter, vec2 horizontalDelta, vec2 verticalDelta) {
+	vec2 horizontalStep = horizontalDelta / distanceParameter.rg;
+	vec2 verticalStep = verticalDelta / distanceParameter.rg;
+	float pixelStep = clamp(sqrt(abs(horizontalStep.x * verticalStep.y - horizontalStep.y * verticalStep.x)), 0.0001, 1.0);
+	float offsetLimit = 0.5 - pixelStep * 0.5;
+	float edgeOffset = clamp(distanceParameter.b, -offsetLimit, offsetLimit);
+	float softness = max(-2.0 - distanceParameter.a, 0.0);
+	float screenRange = 1.0 / min(pixelStep + softness, 1.0 - abs(edgeOffset) * 2.0);
+	return clamp((distanceValue - 0.5 + edgeOffset) * screenRange + 0.5, 0.0, 1.0);
 }
 "
 	};
@@ -96,7 +103,7 @@ void main() {
 /// 프래그먼트 셰이더. (프리멀티플라이드 알파 출력)
 /// - 단색 도형은 1x1 흰색 텍스처를 바인드해 같은 경로로 처리한다.
 /// - tintColor 는 이미지 실루엣(알파) 안쪽에만 색을 덮는 틴트. (alpha 0 이면 비활성)
-/// - tintColor 의 알파가 -2 면 거리장 글자다. (distance_field_function_source, 빨강과 초록 칸은 거리장이 담는 거리, 틴트는 mainColor 에 미리 곱해 둔다)
+/// - tintColor 의 알파가 -2 이하면 거리장 글자다. (네 칸의 뜻은 distance_field_function_source, 틴트는 mainColor 에 미리 곱해 둔다)
 const FRAGMENTSHADER_SOURCE: &str = concat!("#version 300 es
 precision highp float;
 in vec2 fragmentTextureCoordinate;
@@ -113,7 +120,7 @@ void main() {
 	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
 	if (tintColor.a < -1.5) {
-		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor, horizontalDelta, verticalDelta));
 		tintedColor = textureColor.rgb;
 	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
@@ -403,7 +410,7 @@ void main() {
 /// - 텍스처는 칸 수만큼의 샘플러 배열에 묶고 칸 번호로 고른다. (GLSL ES 3.00 은 샘플러 배열을 상수로만 짚을 수 있어 칸마다 갈래를 둔다, PixiJS 와 같은 꼴)
 /// - 자르기는 화소 가운데(gl_FragCoord)를 디바이스 픽셀로 옮겨 사각형 [왼쪽, 오른쪽) x [위, 아래) 밖이면 버린다. (스텐실에 사각형을 그려 자른 것과 화소까지 같다)
 /// - 틴트 알파가 -1 인 정점은 정점 색 쿼드(draw_colored_quads)다. 정점 색은 곱하지 않은 색 그대로, 틴트 빨강 칸에 전역 알파를 싣고 파티클 셰이더와 같은 식으로 셈한다.
-/// - 틴트 알파가 -2 인 정점은 거리장 글자다. 틴트 빨강과 초록 칸에 거리장이 담는 거리를 싣는다. (distance_field_function_source)
+/// - 틴트 알파가 -2 이하인 정점은 거리장 글자다. 틴트 네 칸에 거리장이 담는 거리와 굵기, 부드러움을 싣는다. (distance_field_function_source)
 //==============================================================================
 fn create_batch_fragment_shader_source(texture_slot_count: usize) -> String {
 	let mut texture_sample_source = String::new();
@@ -442,7 +449,7 @@ void main() {{
 	}}
 	vec4 textureColor = vec4(0.0);
 {}	if (fragmentTintColor.a < -1.5) {{
-		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor.rg, horizontalDelta, verticalDelta);
+		outputColor = fragmentColor * calculateDistanceFieldCoverage(textureColor.a, fragmentTintColor, horizontalDelta, verticalDelta);
 		return;
 	}}
 	if (fragmentParticleAlpha >= 0.0) {{
@@ -633,7 +640,7 @@ void main() {
 	vec2 verticalDelta = dFdy(fragmentTextureCoordinate);
 	vec3 tintedColor = mix(textureColor.rgb, tintColor.rgb * textureColor.a, tintColor.a);
 	if (tintColor.a < -1.5) {
-		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor.rg, horizontalDelta, verticalDelta));
+		textureColor = vec4(calculateDistanceFieldCoverage(textureColor.a, tintColor, horizontalDelta, verticalDelta));
 		tintedColor = textureColor.rgb;
 	}
 	float finalAlpha = textureColor.a * mainColor.a * globalAlpha;
@@ -697,12 +704,20 @@ const BATCH_RETAINED_RANGE_LIMIT: usize = 4;
 /// 묶음을 GPU 버퍼에 남겨 두는 프레임당 그리기 차례 수. (넘는 차례는 남기지 않고 늘 올린다, 원본 BATCH_RETAINED_FLUSH_CAPACITY)
 const BATCH_RETAINED_FLUSH_CAPACITY: usize = 32;
 
-/// 라운드 사각형 / 원의 코너 아크 분할 수.
+/// 라운드 사각형의 코너 아크 분할 수. (화면에서 반지름이 작은 모서리, 큰 모서리는 read_corner_segment_count 가 늘린다)
 const CORNER_SEGMENT_COUNT: usize = 8;
+/// 코너 아크 분할 수 한도. (원본 CORNER_MAXIMUM_SEGMENT_COUNT)
+const CORNER_MAXIMUM_SEGMENT_COUNT: usize = 64;
+/// 코너 아크의 현과 호 사이에 받아들이는 가장 먼 거리. (화면 픽셀, 이보다 벌어지면 더 나눈다, 원본 CORNER_SEGMENT_TOLERANCE)
+const CORNER_SEGMENT_TOLERANCE: f64 = 0.15;
 const ROUND_RECT_POSITION_COUNT: usize = 4 * (CORNER_SEGMENT_COUNT + 1);
+const ROUND_RECT_MAXIMUM_POSITION_COUNT: usize = 4 * (CORNER_MAXIMUM_SEGMENT_COUNT + 1);
+
+/// 폴리라인에서 이 거리(제곱)보다 가까운 이웃 점은 한 점으로 본다. (라운드 사각형의 이웃 모서리가 맞닿을 때의 셈 오차, 원본 POLYLINE_MINIMUM_SQUARED_DISTANCE)
+const POLYLINE_MINIMUM_SQUARED_DISTANCE: f64 = 1e-12;
 
 /// 선형 그러데이션 판의 점 수 한도. (둥근 사각형의 점에 색 멈춤 선 둘로 자를 때 늘어나는 둘을 더한 것, 원본 GRADIENT_POLYGON_CAPACITY)
-const GRADIENT_POLYGON_CAPACITY: usize = ROUND_RECT_POSITION_COUNT + 2;
+const GRADIENT_POLYGON_CAPACITY: usize = ROUND_RECT_MAXIMUM_POSITION_COUNT + 2;
 /// 선형 그러데이션 판을 한 번에 그리는 정점 수 한도. (차면 그때까지 적은 것을 그리고 이어 적는다, 원본 GRADIENT_VERTEX_CHUNK)
 const GRADIENT_VERTEX_CHUNK: usize = 6 * 256;
 /// 그러데이션 자리가 판 끝과 이만큼 안에서 같으면 그 쪽은 자르지 않는다. (셈의 오차로 너비 0 의 조각을 짓지 않게, 원본 GRADIENT_OFFSET_EPSILON)
@@ -775,6 +790,26 @@ fn build_round_rect_unit_table() -> [(f64, f64); ROUND_RECT_POSITION_COUNT] {
 		}
 	}
 	unit_table
+}
+
+//==============================================================================
+/// 라운드 사각형 코너 아크의 분할 수. (현과 호 사이가 CORNER_SEGMENT_TOLERANCE 픽셀을 넘지 않게, 8 ~ 64, 원본 readCornerSegmentCount)
+/// - 화면에서 반지름이 31 픽셀쯤까지는 8 이라 작은 모서리는 늘 같은 점이다.
+///
+/// # 인자
+/// - `device_radius`: 화면에서의 모서리 반지름. (픽셀)
+///
+/// # 돌려줌
+/// 분할 수.
+//==============================================================================
+fn read_corner_segment_count(device_radius: f64) -> usize {
+	// 수가 아닌 값도 여기서 거른다.
+	if device_radius.is_nan() || device_radius <= CORNER_SEGMENT_TOLERANCE {
+		return CORNER_SEGMENT_COUNT;
+	}
+	let half_step_radian = (1.0 - CORNER_SEGMENT_TOLERANCE / device_radius).acos();
+	let segment_count = ((math::PI / 4.0) / half_step_radian).ceil();
+	segment_count.clamp(CORNER_SEGMENT_COUNT as f64, CORNER_MAXIMUM_SEGMENT_COUNT as f64) as usize
 }
 
 /// 텍스트 베이크 스케일 상한. (과도한 확대 굽기 방지)
@@ -1363,6 +1398,8 @@ struct GraphicState {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	text_weight: f64,
+	text_softness: f64,
 }
 
 //==============================================================================
@@ -1711,13 +1748,18 @@ impl GeometryKeyValue for Rect {
 	}
 }
 
+// 렌더 타깃 그림은 같은 객체라도 타깃을 다시 지으면 텍스처가 바뀌므로 지은 번호를 함께 적는다.
 impl<T: Any> GeometryKeyValue for &Rc<T> {
 	//==============================================================================
 	/// 이 값을 도형 캐시 열쇠에 더한다.
 	//==============================================================================
 	fn add_to_geometry_key(self, geometry_key: &mut GeometryKey) {
 		let object: Rc<dyn Any> = self.clone();
+		let render_target_serial = object.downcast_ref::<Image>().filter(|image| image.is_render_target_image()).map(|image| image.get_render_target_serial());
 		geometry_key.add_object(object);
+		if let Some(render_target_serial) = render_target_serial {
+			geometry_key.add_number_bits(f64::from_bits(render_target_serial));
+		}
 	}
 }
 
@@ -1787,8 +1829,12 @@ struct GeometryCommand {
 	text_direction: TextDirection,
 	text_align: TextAlign,
 	text_baseline: TextBaseline,
+	text_weight: f64,
+	text_softness: f64,
 	sub_append_list: Vec<GeometrySubAppend>,
 	sub_append_count: usize,
+	/// 그림 명령이 읽는 실행 중 아틀라스의 자리. (다시 그릴 때 쓴 것으로 적는다)
+	atlas_entry: Option<Rc<DynamicAtlasEntry>>,
 }
 
 //==============================================================================
@@ -1808,6 +1854,8 @@ pub(crate) struct GeometryCache {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	text_weight: f64,
+	text_softness: f64,
 	is_text_bake_scale_moving: bool,
 	tint_color: Option<Color>,
 	command_list: Vec<GeometryCommand>,
@@ -1820,6 +1868,8 @@ pub(crate) struct GeometryCache {
 	end_text_baseline: TextBaseline,
 	end_text_direction: TextDirection,
 	end_text_render_mode: TextRenderMode,
+	end_text_weight: f64,
+	end_text_softness: f64,
 }
 
 impl GeometryCache {
@@ -1839,6 +1889,8 @@ impl GeometryCache {
 			blend_mode: BlendMode::Normal,
 			text_direction: TextDirection::Ltr,
 			text_render_mode: TextRenderMode::Bitmap,
+			text_weight: 0.0,
+			text_softness: 0.0,
 			is_text_bake_scale_moving: false,
 			tint_color: None,
 			command_list: Vec::new(),
@@ -1851,6 +1903,8 @@ impl GeometryCache {
 			end_text_baseline: TextBaseline::Alphabetic,
 			end_text_direction: TextDirection::Ltr,
 			end_text_render_mode: TextRenderMode::Bitmap,
+			end_text_weight: 0.0,
+			end_text_softness: 0.0,
 		}
 	}
 
@@ -1878,13 +1932,17 @@ impl GeometryCache {
 				text_direction: TextDirection::Ltr,
 				text_align: TextAlign::Left,
 				text_baseline: TextBaseline::Alphabetic,
+				text_weight: 0.0,
+				text_softness: 0.0,
 				sub_append_list: Vec::new(),
 				sub_append_count: 0,
+				atlas_entry: None,
 			});
 		}
 		let geometry_command = &mut self.command_list[command_index];
 		geometry_command.command_type = command_type;
 		geometry_command.entry = None;
+		geometry_command.atlas_entry = None;
 		geometry_command.sub_append_count = 0;
 		self.command_count = command_index + 1;
 		command_index
@@ -2020,6 +2078,13 @@ pub struct Graphic {
 	image_smoothing_quality: ImageSmoothingQuality,
 	is_image_mipmap_enabled: bool,
 	image_mipmap_bias: f64,
+	is_dynamic_atlas_enabled: bool,
+	dynamic_atlas_page_size: u32,
+	dynamic_atlas_maximum_image_size: u32,
+	/// 실행 중 아틀라스. (켜고 처음 모을 때 짓는다)
+	dynamic_atlas: Option<DynamicAtlas>,
+	/// 지금 그리는 그림의 아틀라스 자리. (기하 캐시가 다시 그릴 때 쓴 것으로 적으려고 함께 적는다)
+	dynamic_atlas_draw_entry: Option<Rc<DynamicAtlasEntry>>,
 	shader_program: ShaderProgram,
 	/// 드로우에 잠시 바꿔 끼우는 프로그램. (ShaderSprite 등)
 	shader_program_override: Option<Rc<ShaderProgram>>,
@@ -2040,6 +2105,8 @@ pub struct Graphic {
 	vertex_array: GlVertexArray,
 	vertex_buffer: GlBuffer,
 	vertex_data: Vec<f32>,
+	/// draw_polyline 이 선마다 고쳐 쓰는 정점 짓기. (원본 POLYLINE_STROKE)
+	polyline_stroke: PolylineStroke,
 	white_texture: GlTexture,
 	particle_shader_program: Option<ShaderProgram>,
 	particle_vertex_array: Option<GlVertexArray>,
@@ -2102,6 +2169,10 @@ pub struct Graphic {
 	text_direction: TextDirection,
 	/// 글자를 그리는 방식. (Bitmap 이나 DistanceField)
 	text_render_mode: TextRenderMode,
+	/// 거리장 글자의 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 0 이면 글꼴 그대로)
+	text_weight: f64,
+	/// 거리장 글자의 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 0 이면 화소 하나 폭)
+	text_softness: f64,
 	clip_stack: Vec<ClipEntry>,
 	projection_matrix_array: [f32; 9],
 	model_matrix_array: [f32; 9],
@@ -2280,6 +2351,11 @@ impl Graphic {
 			image_smoothing_quality: ImageSmoothingQuality::High,
 			is_image_mipmap_enabled: false,
 			image_mipmap_bias: 0.0,
+			is_dynamic_atlas_enabled: false,
+			dynamic_atlas_page_size: 2048,
+			dynamic_atlas_maximum_image_size: 256,
+			dynamic_atlas: None,
+			dynamic_atlas_draw_entry: None,
 			shader_program,
 			shader_program_override: None,
 			shader_program_cache_table: HashMap::new(),
@@ -2294,6 +2370,7 @@ impl Graphic {
 			vertex_array,
 			vertex_buffer,
 			vertex_data,
+			polyline_stroke: PolylineStroke::new(),
 			white_texture,
 			particle_shader_program: None,
 			particle_vertex_array: None,
@@ -2337,6 +2414,8 @@ impl Graphic {
 			text_baseline: TextBaseline::Alphabetic,
 			text_direction: TextDirection::Inherit,
 			text_render_mode: TextRenderMode::Bitmap,
+			text_weight: 0.0,
+			text_softness: 0.0,
 			clip_stack: Vec::new(),
 			projection_matrix_array: [0.0; 9],
 			model_matrix_array: [0.0; 9],
@@ -2577,6 +2656,7 @@ impl Graphic {
 				self.gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 			}
 		}
+		crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl)));
 	}
 
 	//==============================================================================
@@ -2587,6 +2667,9 @@ impl Graphic {
 		crate::core::shaderprogram::delete_settled_programs(GlContext::from_context(&self.gl));
 		if self.frame_number.is_multiple_of(IMAGE_TEXTURE_SWEEP_INTERVAL) {
 			self.image_texture_cache.sweep(GlContext::from_context(&self.gl));
+			if self.dynamic_atlas.as_mut().is_some_and(|dynamic_atlas| dynamic_atlas.sweep(GlContext::from_context(&self.gl))) {
+				self.geometry_cache_generation += 1;
+			}
 		}
 		self.release_color_mask();
 	}
@@ -2709,12 +2792,46 @@ impl Graphic {
 			crate::core::glstatecache::depth_mask(&self.gl, true);
 			self.gl.clear(glow::DEPTH_BUFFER_BIT);
 		}
+		self.clear_written_stencil();
+	}
+
+	//==============================================================================
+	/// 3D 가 쓴 스텐실 비우기. (원본 clearWrittenStencil, 스텐실 자르기가 걸리지 않은 때 자르기를 적기 앞과 깊이를 비울 때, 3D 가 쓴 값이 없으면 아무것도 하지 않는다)
+	/// - 3D 렌더러는 스텐실에 쓴 판을 상태 캐시에 적어 둔다. (glstatecache::mark_stencil_written) 자르기는 0 에서 하나씩 더해 적으므로 남은 값이 있으면 어긋난다.
+	/// - 스텐실 자르기 안에서는 3D 가 스텐실을 쓰지 않으니 비울 것이 없다. (Renderer3D::is_stencil_drawable)
+	//==============================================================================
+	fn clear_written_stencil(&mut self) {
+		if self.stencil_clip_depth != 0 || !crate::core::glstatecache::take_stencil_written(&self.gl, || crate::graphics3d::read_framebuffer_binding(GlContext::from_context(&self.gl))) {
+			return;
+		}
+		unsafe {
+			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(&self.gl, glow::SCISSOR_TEST);
+			if is_scissor_test_enabled {
+				crate::core::glstatecache::disable(&self.gl, glow::SCISSOR_TEST);
+			}
+			crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
+			self.gl.clear_buffer_i32_slice(glow::STENCIL, 0, &[0]);
+			if is_scissor_test_enabled {
+				crate::core::glstatecache::enable(&self.gl, glow::SCISSOR_TEST);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 자르기가 걸려 있는지 반환. (begin_clip_rect 와 end_clip_rect 사이)
+	///
+	/// # 돌려줌
+	/// 걸린 자르기가 하나라도 있으면 true.
+	//==============================================================================
+	pub fn is_clipped(&self) -> bool {
+		!self.clip_stack.is_empty()
 	}
 
 	//==============================================================================
 	/// 2D 그리기 사이에 GL 패스 끼우기. (원본 runExternalPass)
 	/// - 앞의 2D 묶음을 내보내고, is_depth_cleared 면 깊이를 비운 뒤 pass 를 부르고, 끝나면 restore_render_state 를 부른다.
 	/// - pass 는 GL 컨텍스트를 받아 프로그램, 버텍스 어레이, 뷰포트, 섞기, 깊이, 면 가리기를 바꿔도 된다. (스텐실 자르기는 그대로 걸려 있고, 끝나면 스텐실 자르기 상태를 되돌린다)
+	/// - 3D 렌더러의 스텐실(StencilState)은 렌더러가 그리기마다 풀고, 쓴 값은 다음 2D 스텐실 자르기나 다음 3D 의 깊이 비우기가 비운다. 스텐실 자르기가 걸려 있으면 렌더러가 스텐실을 쓰지 않는다.
 	/// - 받은 컨텍스트(GlContext)의 상태 함수는 GL 상태 캐시를 거치므로, pass 안에서 상태를 바꾼 뒤 엔진 그리기를 이어 불러도 엔진이 바뀐 상태를 안다.
 	/// - 이 함수 밖에서 같은 컨텍스트로 GL 을 써도 다음 2D 그리기가 프로그램, 버텍스 어레이, 정점 버퍼, 텍스처 유닛, 섞기, 깊이, 면 가리기, 가위, 뷰포트를 상태 캐시에 견주어 다시 건다.
 	///   남는 약속은 둘이다. 2D 는 지금 묶인 프레임 버퍼에 그리므로 게임 프레임 버퍼를 묶었으면 들어올 때 것으로 돌려 두고, 스텐실 상태는 바꾸지 않는다.
@@ -2822,6 +2939,162 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 실행 중 아틀라스 켜고 끄기. (기본 false, 코코스의 Dynamic Atlas, 유니티 UI Toolkit 의 동적 아틀라스와 같은 자리, 원본 setDynamicAtlasEnabled)
+	/// - 켜면 따로따로 읽은 작은 그림들을 텍스처 몇 장에 모아, 그림이 바뀔 때마다 끊기던 그리기 묶음을 잇는다. 화면은 끈 것과 같다. (늘려 그릴 때 보간의 끝자리만 다를 수 있다)
+	/// - 그림 그리기(draw_image 와 그 형제들, Sprite, UIImageView, 나인 슬라이스)가 처음 그릴 때 저절로 모은다. 파티클과 타일맵처럼 텍스처를 직접 받는 곳은 그대로다.
+	/// - 모으지 않는 것: 스무딩을 끈 그리기, 이미지 밉맵을 켠 그리기, 캔버스가 준 그림, 렌더 타깃 그림, 압축 그림, 한도(set_dynamic_atlas_maximum_image_size)보다 큰 그림,
+	///   그림 밖까지 나간 조각, 아주 작게 줄인 그리기, 바꿔 끼운 셰이더. 이것들은 지금처럼 제 텍스처로 그린다.
+	/// - 자리가 모자라면 사라진 그림과 한동안 그리지 않은 그림을 놓고, 그래도 모자라면 새 장을 짓는다. (많아야 4 장, 그 뒤로는 모으지 않는다)
+	/// - 모은 그림은 CPU 픽셀을 놓지 않는다. 끄면 모은 텍스처를 모두 지운다.
+	///
+	/// # 인자
+	/// - `is_dynamic_atlas_enabled`: 켤지.
+	///
+	/// # 예제
+	/// 작은 그림을 모아 그리고 그리기 호출 수 보기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Vector2};
+	///
+	/// fn draw_icons(graphic: &mut Graphic, icon_list: &[Rc<Image>]) {
+	/// 	graphic.set_dynamic_atlas_enabled(true);
+	/// 	for (index, icon) in icon_list.iter().enumerate() {
+	/// 		graphic.draw_image(icon, Vector2::create(index as f64 * 40.0, 20.0), Vector2::create(32.0, 32.0));
+	/// 	}
+	/// 	println!("{} {}", graphic.get_dynamic_atlas_image_count(), graphic.get_last_frame_draw_call_count());
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_dynamic_atlas_enabled(&mut self, is_dynamic_atlas_enabled: bool) {
+		if self.is_dynamic_atlas_enabled == is_dynamic_atlas_enabled {
+			return;
+		}
+		self.is_dynamic_atlas_enabled = is_dynamic_atlas_enabled;
+		self.destroy_dynamic_atlas();
+		self.geometry_cache_generation += 1;
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스를 켰는지.
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_dynamic_atlas_enabled(&self) -> bool {
+		self.is_dynamic_atlas_enabled
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 한 장의 크기 설정. (기본 2048, RGBA8 한 장이 16 MiB)
+	/// - 64 보다 작으면 64 로, 기기 한도보다 크면 한도로 자른다. 이미 모은 것이 있으면 지우고 새 크기로 다시 모은다.
+	///
+	/// # 인자
+	/// - `page_size`: 한 변의 화소 수.
+	//==============================================================================
+	pub fn set_dynamic_atlas_page_size(&mut self, page_size: u32) {
+		self.dynamic_atlas_page_size = page_size.max(64);
+		self.destroy_dynamic_atlas();
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 한 장의 크기 반환.
+	///
+	/// # 돌려줌
+	/// 한 변의 화소 수. (설정한 값, 기기 한도로 자르기 전)
+	//==============================================================================
+	pub fn get_dynamic_atlas_page_size(&self) -> u32 {
+		self.dynamic_atlas_page_size
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모을 그림의 가장 큰 크기 설정. (기본 256, 너비와 높이가 모두 이 안이어야 모은다)
+	///
+	/// # 인자
+	/// - `maximum_image_size`: 긴 쪽의 화소 수. (이미 모은 그림은 그대로 둔다)
+	//==============================================================================
+	pub fn set_dynamic_atlas_maximum_image_size(&mut self, maximum_image_size: u32) {
+		self.dynamic_atlas_maximum_image_size = maximum_image_size;
+		self.geometry_cache_generation += 1;
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모을 그림의 가장 큰 크기 반환.
+	///
+	/// # 돌려줌
+	/// 긴 쪽의 화소 수.
+	//==============================================================================
+	pub fn get_dynamic_atlas_maximum_image_size(&self) -> u32 {
+		self.dynamic_atlas_maximum_image_size
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스의 장 수 반환.
+	///
+	/// # 돌려줌
+	/// 장 수. (꺼졌거나 아직 모은 것이 없으면 0)
+	//==============================================================================
+	pub fn get_dynamic_atlas_page_count(&self) -> usize {
+		self.dynamic_atlas.as_ref().map_or(0, |dynamic_atlas| dynamic_atlas.get_page_count())
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스가 모은 그림 수 반환.
+	///
+	/// # 돌려줌
+	/// 그림 수. (꺼졌거나 아직 모은 것이 없으면 0)
+	//==============================================================================
+	pub fn get_dynamic_atlas_image_count(&self) -> usize {
+		self.dynamic_atlas.as_ref().map_or(0, |dynamic_atlas| dynamic_atlas.get_image_count())
+	}
+
+	//==============================================================================
+	/// 실행 중 아틀라스 지우기. (쌓인 묶음을 먼저 그린다, 켜져 있으면 다음에 그릴 때 다시 모은다)
+	//==============================================================================
+	fn destroy_dynamic_atlas(&mut self) {
+		let Some(mut dynamic_atlas) = self.dynamic_atlas.take()
+		else {
+			return;
+		};
+		self.flush_batch();
+		self.geometry_cache_generation += 1;
+		dynamic_atlas.destroy(GlContext::from_context(&self.gl));
+	}
+
+	//==============================================================================
+	/// 지금 상태로 그리는 그림을 실행 중 아틀라스에서 그려도 되는지. (스무딩을 켜고 밉맵을 끄고 묶어 그리는 보통 그리기만)
+	//==============================================================================
+	fn is_dynamic_atlas_drawable(&self, image: &Image) -> bool {
+		self.is_dynamic_atlas_enabled && self.is_image_smoothing_enabled && !self.is_image_mipmap_enabled && self.is_batching_enabled && self.shader_program_override.is_none() && DynamicAtlas::is_atlas_image(image, self.dynamic_atlas_maximum_image_size)
+	}
+
+	//==============================================================================
+	/// 그림의 아틀라스 자리 반환. (없으면 모은다, 자리가 없거나 픽셀을 얻지 못하면 None)
+	//==============================================================================
+	fn read_dynamic_atlas_entry(&mut self, image: &Rc<Image>) -> Option<Rc<DynamicAtlasEntry>> {
+		let frame_number = self.draw_frame_number;
+		if self.dynamic_atlas.is_none() {
+			self.dynamic_atlas = Some(DynamicAtlas::new(GlContext::from_context(&self.gl), self.dynamic_atlas_page_size));
+		}
+		let dynamic_atlas = self.dynamic_atlas.as_ref()?;
+		if let Some(atlas_entry) = dynamic_atlas.find_entry(image, frame_number) {
+			return Some(atlas_entry);
+		}
+		if !dynamic_atlas.is_insertable(image, frame_number) || !self.restore_image_pixels(image) {
+			return None;
+		}
+		let mut dynamic_atlas = self.dynamic_atlas.take()?;
+		let (slot, is_released) = dynamic_atlas.allocate_slot(GlContext::from_context(&self.gl), image, frame_number);
+		if is_released {
+			// 놓은 자리를 읽는 정점이 쌓여 있을 수 있어 먼저 그리고, 옛 자리를 적은 기하 캐시를 잊는다.
+			self.flush_batch();
+			self.geometry_cache_generation += 1;
+		}
+		let atlas_entry = slot.map(|slot| dynamic_atlas.upload(GlContext::from_context(&self.gl), slot, image, frame_number));
+		self.dynamic_atlas = Some(dynamic_atlas);
+		atlas_entry
+	}
+
+	//==============================================================================
 	/// 이미지 밉맵 단계 보정 설정. (기본 0, 원본 setImageMipmapBias)
 	/// - 밉맵 단계를 고를 때 더하는 값. 음수면 한 단계 큰 그림 쪽을 골라 또렷해지고, 너무 작으면 다시 자글거린다. (-0.5 안팎)
 	/// - 기본 셰이더(낱장, 묶어 그리기, 파티클)에 적용한다. 바꿔 끼운 셰이더는 textureLodBias 유니폼이 있으면 받는다.
@@ -2906,6 +3179,8 @@ impl Graphic {
 			state_snapshot.text_baseline = self.text_baseline;
 			state_snapshot.text_direction = self.text_direction;
 			state_snapshot.text_render_mode = self.text_render_mode;
+			state_snapshot.text_weight = self.text_weight;
+			state_snapshot.text_softness = self.text_softness;
 		}
 		else {
 			self.state_stack.push(GraphicState {
@@ -2920,6 +3195,8 @@ impl Graphic {
 				text_baseline: self.text_baseline,
 				text_direction: self.text_direction,
 				text_render_mode: self.text_render_mode,
+				text_weight: self.text_weight,
+				text_softness: self.text_softness,
 			});
 		}
 		self.state_stack_depth += 1;
@@ -2945,6 +3222,8 @@ impl Graphic {
 		self.text_baseline = state_snapshot.text_baseline;
 		self.text_direction = state_snapshot.text_direction;
 		self.text_render_mode = state_snapshot.text_render_mode;
+		self.text_weight = state_snapshot.text_weight;
+		self.text_softness = state_snapshot.text_softness;
 		let blend_mode = state_snapshot.blend_mode;
 		if self.blend_mode != blend_mode {
 			self.set_blend_mode(blend_mode);
@@ -4262,6 +4541,7 @@ impl Graphic {
 		let matrix = self.transform_matrix;
 		let mut is_state_same = is_input_same && geometry_cache.is_valid && geometry_cache.generation == self.geometry_cache_generation;
 		is_state_same = is_state_same && geometry_cache.blend_mode == self.blend_mode && geometry_cache.text_direction == self.text_direction && geometry_cache.text_render_mode == self.text_render_mode && geometry_cache.is_text_bake_scale_moving == self.is_text_bake_scale_moving;
+		is_state_same = is_state_same && geometry_cache.text_weight == self.text_weight && geometry_cache.text_softness == self.text_softness;
 		is_state_same = is_state_same && geometry_cache.matrix.a == matrix.a && geometry_cache.matrix.b == matrix.b && geometry_cache.matrix.c == matrix.c && geometry_cache.matrix.d == matrix.d;
 		if is_state_same {
 			is_state_same = match (geometry_cache.tint_color, self.image_tint_color) {
@@ -4320,6 +4600,8 @@ impl Graphic {
 		geometry_cache.blend_mode = self.blend_mode;
 		geometry_cache.text_direction = self.text_direction;
 		geometry_cache.text_render_mode = self.text_render_mode;
+		geometry_cache.text_weight = self.text_weight;
+		geometry_cache.text_softness = self.text_softness;
 		geometry_cache.is_text_bake_scale_moving = self.is_text_bake_scale_moving;
 		geometry_cache.tint_color = self.image_tint_color;
 		self.geometry_rebuild_count += 1;
@@ -4353,6 +4635,8 @@ impl Graphic {
 		geometry_cache.end_text_baseline = self.text_baseline;
 		geometry_cache.end_text_direction = self.text_direction;
 		geometry_cache.end_text_render_mode = self.text_render_mode;
+		geometry_cache.end_text_weight = self.text_weight;
+		geometry_cache.end_text_softness = self.text_softness;
 		geometry_cache.is_valid = true;
 		geometry_cache
 	}
@@ -4372,6 +4656,8 @@ impl Graphic {
 		self.text_baseline = geometry_cache.end_text_baseline;
 		self.text_direction = geometry_cache.end_text_direction;
 		self.text_render_mode = geometry_cache.end_text_render_mode;
+		self.text_weight = geometry_cache.end_text_weight;
+		self.text_softness = geometry_cache.end_text_softness;
 	}
 
 	//==============================================================================
@@ -4426,6 +4712,7 @@ impl Graphic {
 				geometry_command.is_linear_position_valid = false;
 				geometry_command.color = Some(color);
 				geometry_command.tint_color = image_tint_color;
+				geometry_command.atlas_entry = self.dynamic_atlas_draw_entry.clone();
 				Graphic::check_geometry_translatable(geometry_cache, matrix, global_alpha);
 				command_index
 			}
@@ -4521,6 +4808,15 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 그림 명령이 읽는 아틀라스 자리를 쓴 것으로 적기. (기하 캐시로만 그리는 그림의 자리를 놓지 않게)
+	//==============================================================================
+	fn touch_atlas_entry(&self, geometry_command: &GeometryCommand) {
+		if let Some(atlas_entry) = &geometry_command.atlas_entry {
+			atlas_entry.last_used_frame.set(self.draw_frame_number);
+		}
+	}
+
+	//==============================================================================
 	/// 기하 캐시의 디바이스 정점을 묶음에 그대로 옮기기. (변환과 투명도가 적은 때와 같을 때, 원본 replayGeometryCache)
 	///
 	/// # 돌려줌
@@ -4532,6 +4828,7 @@ impl Graphic {
 		}
 		let command_count = geometry_cache.command_count;
 		for geometry_command in &mut geometry_cache.command_list[..command_count] {
+			self.touch_atlas_entry(geometry_command);
 			let sub_append_count = geometry_command.sub_append_count;
 			for sub_append in &mut geometry_command.sub_append_list[..sub_append_count] {
 				let vertex_count = sub_append.vertex_count;
@@ -4592,7 +4889,7 @@ impl Graphic {
 		if is_capturing {
 			self.geometry_active_cache = Some(geometry_cache);
 			for command_index in 0..command_count {
-				let (command_type, vertex_count, texture, color, tint_color, entry, position_x, position_y, text_direction, text_align, text_baseline) = {
+				let (command_type, vertex_count, texture, color, tint_color, entry, position_x, position_y, text_direction, text_align, text_baseline, text_weight, text_softness) = {
 					let geometry_command = match self.geometry_active_cache.as_mut() {
 						Some(geometry_cache) => {
 							&mut geometry_cache.command_list[command_index]
@@ -4601,12 +4898,15 @@ impl Graphic {
 							break;
 						}
 					};
+					if let Some(atlas_entry) = &geometry_command.atlas_entry {
+						atlas_entry.last_used_frame.set(self.draw_frame_number);
+					}
 					geometry_command.sub_append_count = 0;
 					if geometry_command.command_type == GeometryCommandType::Sprite {
 						let local_float_count = geometry_command.vertex_count * FLOATS_PER_VERTEX;
 						self.vertex_data[..local_float_count].copy_from_slice(&geometry_command.local_vertex_data[..local_float_count]);
 					}
-					(geometry_command.command_type, geometry_command.vertex_count, geometry_command.texture, geometry_command.color, geometry_command.tint_color, geometry_command.entry.clone(), geometry_command.position_x, geometry_command.position_y, geometry_command.text_direction, geometry_command.text_align, geometry_command.text_baseline)
+					(geometry_command.command_type, geometry_command.vertex_count, geometry_command.texture, geometry_command.color, geometry_command.tint_color, geometry_command.entry.clone(), geometry_command.position_x, geometry_command.position_y, geometry_command.text_direction, geometry_command.text_align, geometry_command.text_baseline, geometry_command.text_weight, geometry_command.text_softness)
 				};
 				self.geometry_capture_target = Some(command_index);
 				self.image_tint_color = tint_color;
@@ -4619,6 +4919,8 @@ impl Graphic {
 					GeometryCommandType::Text => {
 						self.text_align = text_align;
 						self.text_baseline = text_baseline;
+						self.text_weight = text_weight;
+						self.text_softness = text_softness;
 						if let Some(entry) = entry {
 							self.write_text_entry_quads(&entry, position_x, position_y, color, text_direction);
 						}
@@ -4638,6 +4940,7 @@ impl Graphic {
 		else {
 			let begin_matrix = geometry_cache.matrix;
 			for geometry_command in &mut geometry_cache.command_list[..command_count] {
+				self.touch_atlas_entry(geometry_command);
 				self.image_tint_color = geometry_command.tint_color;
 				match geometry_command.command_type {
 					GeometryCommandType::Sprite => {
@@ -4646,6 +4949,8 @@ impl Graphic {
 					GeometryCommandType::Text => {
 						self.text_align = geometry_command.text_align;
 						self.text_baseline = geometry_command.text_baseline;
+						self.text_weight = geometry_command.text_weight;
+						self.text_softness = geometry_command.text_softness;
 						if let Some(entry) = &geometry_command.entry {
 							self.write_text_entry_quads(entry, geometry_command.position_x, geometry_command.position_y, geometry_command.color, geometry_command.text_direction);
 						}
@@ -5674,6 +5979,9 @@ impl Graphic {
 		}
 		// 텍스처를 묶기 전에 쌓아 둔 묶음을 먼저 그린다.
 		self.flush_batch();
+		if self.is_dynamic_atlas_drawable(image) && self.read_dynamic_atlas_entry(image).is_some() {
+			return true;
+		}
 		self.get_image_texture(image).is_some()
 	}
 
@@ -5734,7 +6042,7 @@ impl Graphic {
 	/// - `image`: 텍스처를 받을 이미지. (처음이면 올리고 CPU 픽셀을 놓는다)
 	///
 	/// # 돌려줌
-	/// 지금 스무딩과 밉맵 설정을 건 텍스처. GL 텍스처를 만들지 못하면 None.
+	/// 지금 스무딩과 밉맵 설정을 건 텍스처. GL 텍스처를 만들지 못하면 None. (렌더 타깃 그림이면 타깃의 지금 텍스처이고 아래 줄이 0 행이다, Image::is_render_target_image 로 가려 V 를 뒤집는다)
 	//==============================================================================
 	pub fn get_image_texture(&mut self, image: &Rc<Image>) -> Option<GlTexture> {
 		let is_image_smoothing_enabled = self.is_image_smoothing_enabled();
@@ -5802,10 +6110,12 @@ impl Graphic {
 
 	//==============================================================================
 	/// 폴리라인 출력. (세그먼트별 두께 확장 쿼드)
-	/// - 내부 조인트는 반두께 연장으로 이음새를 메운다.
+	/// - 꺾인 곳은 Canvas2D 의 lineJoin miter 처럼 잇고(miterLimit 10 을 넘으면 깎아 잇는다), 이웃한 두 쿼드가 꼭짓점을 나눠 가져 틈도 겹침도 없다. (비치는 색의 이음매가 짙어지지 않는다, PolylineStroke)
+	///   굵기에 견줘 선분이 짧은 채 거의 되돌아가는 곳과, 이웃하지 않은 선분이 가로지르는 곳은 겹친다.
+	/// - 정점 버퍼가 차면 쌓인 것을 그리고 비운 뒤 이어 적는다. (점이 많아도 선분을 버리지 않는다)
 	///
 	/// # 인자
-	/// - `positions`: 이을 점들. (2 개 미만이면 그리지 않는다, 스크래치 배열에 들어가는 선분 682 개까지만 그린다)
+	/// - `positions`: 이을 점들. (2 개 미만이면 그리지 않는다)
 	/// - `size`: 선 두께. (픽셀)
 	/// - `is_closed`: true 면 마지막 점과 첫 점도 잇는다.
 	//==============================================================================
@@ -5814,14 +6124,12 @@ impl Graphic {
 			return;
 		}
 
-		// 정점 버퍼가 차면 쌓인 것을 그리고 비운 뒤 이어 적는다. (점이 많아도 선분을 버리지 않는다)
-		let half_size = size / 2.0;
-		let segment_count = read_polyline_segment_count(positions.len(), is_closed);
+		let segment_count = self.polyline_stroke.build(&compact_polyline_positions(positions, is_closed), size / 2.0, is_closed);
 		let stroke_color = self.get_stroke_color();
 		let white_texture = self.get_white_texture();
 		let mut segment_index = 0;
 		while segment_index < segment_count {
-			let (vertex_count, next_segment_index) = write_polyline_vertices(&mut self.vertex_data, positions, half_size, is_closed, segment_index);
+			let (vertex_count, next_segment_index) = self.polyline_stroke.write_vertices(&mut self.vertex_data, segment_index);
 			self.draw_vertices(vertex_count, white_texture, stroke_color);
 			segment_index = next_segment_index;
 		}
@@ -5878,11 +6186,34 @@ impl Graphic {
 	/// 모서리마다 9 개씩 36 개의 점. (우상, 우하, 좌하, 좌상 모서리 차례)
 	//==============================================================================
 	pub fn build_round_rect_positions(&self, rect: Rect, round_size: f64) -> [Vector2; ROUND_RECT_POSITION_COUNT] {
+		let mut positions = [Vector2::create(0.0, 0.0); ROUND_RECT_POSITION_COUNT];
+		self.write_round_rect_positions(rect, round_size, Some(CORNER_SEGMENT_COUNT), &mut positions);
+		positions
+	}
+
+	//==============================================================================
+	/// 라운드 사각형 경로 좌표를 칸에 적는다. (시계 방향, 볼록 다각형, 원본 writeRoundRectPositionData)
+	/// - 분할 수가 처음 값(8)이면 점마다의 cos / sin 은 처음에 구해 둔 표를 쓴다. 힙을 잡지 않게 부르는 쪽이 스택 배열을 준다.
+	///
+	/// # 인자
+	/// - `rect`: 사각형. (픽셀)
+	/// - `round_size`: 모서리 반지름. (짧은 변의 반을 넘으면 반으로 자른다)
+	/// - `corner_segment_count`: 코너마다의 분할 수. (None 이면 화면에서의 반지름을 따른다, read_corner_segment_count)
+	/// - `positions`: 적을 칸. (4 x (분할 수 + 1) 개 이상)
+	///
+	/// # 돌려줌
+	/// 적은 점 수.
+	//==============================================================================
+	fn write_round_rect_positions(&self, rect: Rect, round_size: f64, corner_segment_count: Option<usize>, positions: &mut [Vector2]) -> usize {
 		let left_x = rect.position.x;
 		let top_y = rect.position.y;
 		let right_x = left_x + rect.size.x;
 		let bottom_y = top_y + rect.size.y;
 		let clamped_round_size = round_size.min(rect.size.x.abs().min(rect.size.y.abs()) / 2.0);
+
+		let corner_segment_count = corner_segment_count.unwrap_or_else(|| {
+			read_corner_segment_count(clamped_round_size * self.transform_matrix.get_maximum_scale())
+		});
 
 		// 코너 중심 4개. (우상 → 우하 → 좌하 → 좌상)
 		let corner_centers: [(f64, f64); 4] = [
@@ -5892,16 +6223,21 @@ impl Graphic {
 			(left_x + clamped_round_size, top_y + clamped_round_size),
 		];
 
-		// 꼭짓점 각도는 늘 같으니 처음에 구해 둔 cos / sin 표를 쓴다. (힙 할당 없이 스택 배열로 돌려준다)
-		let mut positions = [Vector2::create(0.0, 0.0); ROUND_RECT_POSITION_COUNT];
+		let start_radian_list: [f64; 4] = [-math::PI / 2.0, 0.0, math::PI / 2.0, math::PI];
 		for (corner_index, (corner_center_x, corner_center_y)) in corner_centers.into_iter().enumerate() {
-			for segment_index in 0..=CORNER_SEGMENT_COUNT {
-				let position_index = corner_index * (CORNER_SEGMENT_COUNT + 1) + segment_index;
-				let (cosine, sine) = self.round_rect_unit_table[position_index];
+			for segment_index in 0..=corner_segment_count {
+				let position_index = corner_index * (corner_segment_count + 1) + segment_index;
+				let (cosine, sine) = if corner_segment_count == CORNER_SEGMENT_COUNT {
+					self.round_rect_unit_table[position_index]
+				}
+				else {
+					let radian = start_radian_list[corner_index] + (math::PI / 2.0) * (segment_index as f64 / corner_segment_count as f64);
+					(crate::base::trigonometry::cos(radian), crate::base::trigonometry::sin(radian))
+				};
 				positions[position_index] = Vector2::create(corner_center_x + cosine * clamped_round_size, corner_center_y + sine * clamped_round_size);
 			}
 		}
-		positions
+		4 * (corner_segment_count + 1)
 	}
 
 	//==============================================================================
@@ -5952,9 +6288,10 @@ impl Graphic {
 	//==============================================================================
 	pub fn draw_round_rect(&mut self, rect: Rect, round_size: f64) {
 		if round_size > 0.0 {
-			let positions = self.build_round_rect_positions(rect, round_size);
+			let mut positions = [Vector2::create(0.0, 0.0); ROUND_RECT_MAXIMUM_POSITION_COUNT];
+			let position_count = self.write_round_rect_positions(rect, round_size, None, &mut positions);
 			let fill_color = self.get_fill_color();
-			self.draw_convex_polygon(&positions, fill_color);
+			self.draw_convex_polygon(&positions[..position_count], fill_color);
 		}
 		else {
 			self.draw_rect(rect);
@@ -6026,12 +6363,12 @@ impl Graphic {
 		let mut source_data = [0.0; GRADIENT_POLYGON_CAPACITY * 3];
 		let mut source_count = 0;
 		if round_size > 0.0 {
-			let positions = self.build_round_rect_positions(rect, round_size);
-			for (position_index, position) in positions.iter().enumerate() {
+			let mut positions = [Vector2::create(0.0, 0.0); ROUND_RECT_MAXIMUM_POSITION_COUNT];
+			source_count = self.write_round_rect_positions(rect, round_size, None, &mut positions);
+			for (position_index, position) in positions[..source_count].iter().enumerate() {
 				source_data[position_index * 3] = position.x;
 				source_data[position_index * 3 + 1] = position.y;
 			}
-			source_count = ROUND_RECT_POSITION_COUNT;
 		}
 		else {
 			let left_x = rect.position.x;
@@ -6178,8 +6515,9 @@ impl Graphic {
 	//==============================================================================
 	pub fn draw_stroke_round_rect(&mut self, rect: Rect, round_size: f64, line_width: f64) {
 		if round_size > 0.0 {
-			let positions = self.build_round_rect_positions(rect, round_size);
-			self.draw_line_loop(&positions, line_width);
+			let mut positions = [Vector2::create(0.0, 0.0); ROUND_RECT_MAXIMUM_POSITION_COUNT];
+			let position_count = self.write_round_rect_positions(rect, round_size, None, &mut positions);
+			self.draw_line_loop(&positions[..position_count], line_width);
 		}
 		else {
 			self.draw_stroke_rect(rect, line_width);
@@ -6984,6 +7322,9 @@ impl Graphic {
 	/// - `destination_height`: 그릴 높이. (픽셀)
 	//==============================================================================
 	pub fn draw_image_with_source_and_destination(&mut self, image: &Rc<Image>, source_x: f64, source_y: f64, source_width: f64, source_height: f64, destination_x: f64, destination_y: f64, destination_width: f64, destination_height: f64) {
+		if self.is_dynamic_atlas_enabled && self.draw_dynamic_atlas_image(image, [source_x, source_y, source_width, source_height], [destination_x, destination_y, destination_width, destination_height]) {
+			return;
+		}
 		let texture = match self.get_image_texture(image) {
 			Some(texture) => {
 				texture
@@ -6996,12 +7337,55 @@ impl Graphic {
 		let image_width = image.get_width() as f64;
 		let image_height = image.get_height() as f64;
 		let left_u = source_x / image_width;
-		let top_v = source_y / image_height;
 		let right_u = (source_x + source_width) / image_width;
-		let bottom_v = (source_y + source_height) / image_height;
+		let (top_v, bottom_v) = if image.is_render_target_image() {
+			// 렌더 타깃의 텍스처는 아래 줄이 0 행이다.
+			((image_height - source_y) / image_height, (image_height - source_y - source_height) / image_height)
+		}
+		else {
+			(source_y / image_height, (source_y + source_height) / image_height)
+		};
 		let vertex_count_offset = self.write_quad(0, destination_x, destination_y, destination_x + destination_width, destination_y + destination_height, left_u, top_v, right_u, bottom_v);
 		let white_color = self.get_white_color();
 		self.draw_vertices(vertex_count_offset / FLOATS_PER_VERTEX, texture, white_color);
+	}
+
+	//==============================================================================
+	/// 그림을 실행 중 아틀라스에서 그리기. (모을 수 없는 그림이나 그리기면 아무것도 하지 않고 false, 원본 drawDynamicAtlasImage)
+	/// - 조각이 그림 안에 있어야 한다. (밖은 가장자리 붙임으로 늘어나는데 아틀라스의 둘레는 몇 화소뿐이다)
+	/// - 많이 줄여 그리면 멀티샘플 화면의 가장자리 화소가 둘레 밖을 읽으므로 제 텍스처로 그린다. (read_atlas_minimum_scale)
+	//==============================================================================
+	fn draw_dynamic_atlas_image(&mut self, image: &Rc<Image>, source_rect: [f64; 4], destination_rect: [f64; 4]) -> bool {
+		if !self.is_dynamic_atlas_drawable(image) {
+			return false;
+		}
+		let [source_x, source_y, source_width, source_height] = source_rect;
+		let [destination_x, destination_y, destination_width, destination_height] = destination_rect;
+		let is_inside = source_x >= 0.0 && source_y >= 0.0 && source_width > 0.0 && source_height > 0.0 && source_x + source_width <= image.get_width() as f64 && source_y + source_height <= image.get_height() as f64;
+		if !is_inside {
+			return false;
+		}
+		let matrix = self.transform_matrix;
+		let horizontal_scale = (matrix.a * matrix.a + matrix.b * matrix.b).sqrt() * destination_width.abs() / source_width;
+		let vertical_scale = (matrix.c * matrix.c + matrix.d * matrix.d).sqrt() * destination_height.abs() / source_height;
+		let minimum_scale = read_atlas_minimum_scale(read_atlas_padding(image.get_width(), image.get_height()));
+		if !(horizontal_scale >= minimum_scale && vertical_scale >= minimum_scale) {
+			return false;
+		}
+		let Some(atlas_entry) = self.read_dynamic_atlas_entry(image)
+		else {
+			return false;
+		};
+		let page_size = self.dynamic_atlas.as_ref().map_or(1, |dynamic_atlas| dynamic_atlas.get_page_size()) as f64;
+		let left = atlas_entry.x as f64 + source_x;
+		let top = atlas_entry.y as f64 + source_y;
+		let vertex_count_offset = self.write_quad(0, destination_x, destination_y, destination_x + destination_width, destination_y + destination_height, left / page_size, top / page_size, (left + source_width) / page_size, (top + source_height) / page_size);
+		let white_color = self.get_white_color();
+		let texture = atlas_entry.texture;
+		self.dynamic_atlas_draw_entry = Some(atlas_entry);
+		self.draw_vertices(vertex_count_offset / FLOATS_PER_VERTEX, texture, white_color);
+		self.dynamic_atlas_draw_entry = None;
+		true
 	}
 
 	//==============================================================================
@@ -7052,7 +7436,36 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_image_with_image_rect_and_nine_slice(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) {
-		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice);
+		self.draw_image_with_image_rect_and_nine_slice_scale(image, position, size, image_rect, nine_slice, 1.0);
+	}
+
+	//==============================================================================
+	/// 테두리 배율을 주어 그림 조각 안에서 이미지 나인패치 출력. (고해상도로 만든 판 그림의 테두리를 화면에서 줄이거나 늘린다, 원본 drawImageWithImageRectAndNineSliceScale)
+	/// - 테두리의 그릴 두께는 그림에서의 두께에 배율을 곱한 값이다. 배율 1 은 draw_image_with_image_rect_and_nine_slice 와 같다.
+	///   (CSS 의 border-image-width 를 border-image-slice 의 몇 배로 둔 것과 같고, 유니티 Image 의 pixelsPerUnitMultiplier 와는 역수다)
+	/// - 이웃한 조각은 어떤 배율에서도 같은 경계를 나눠 가져 틈도 겹침도 없다.
+	///
+	/// # 인자
+	/// - `image`: 그릴 이미지.
+	/// - `position`: 왼쪽 위. (픽셀, 내림한다)
+	/// - `size`: 그릴 크기. (픽셀, 올림하고, 배율을 곱한 양쪽 두께의 합보다 작으면 그 합)
+	/// - `image_rect`: 그림 안의 조각. (픽셀, 그림 왼쪽 위 기준, Rect::zero() 면 그림 전체)
+	/// - `nine_slice`: 네 테두리 두께. (조각의 픽셀, 두께가 모두 0 이면 그냥 늘려 그린다)
+	/// - `nine_slice_scale`: 테두리 배율. (1 이면 그림의 픽셀 그대로, 0.5 면 반 두께, 0 이하면 테두리 없이 가운데만 늘려 그린다, 유한한 수가 아니면 1)
+	///
+	/// # 예제
+	/// 512x512 아틀라스의 (256, 0, 128, 64) 조각을 테두리 16 픽셀을 8 픽셀로 줄여 400x64 로 늘리기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Graphic, Image, Rect, Vector2};
+	///
+	/// fn draw_panel(graphic: &mut Graphic, atlas_image: &Rc<Image>) {
+	/// 	graphic.draw_image_with_image_rect_and_nine_slice_scale(atlas_image, Vector2::create(20.0, 20.0), Vector2::create(400.0, 64.0), Rect::create(256.0, 0.0, 128.0, 64.0), Rect::create(16.0, 16.0, 16.0, 16.0), 0.5);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn draw_image_with_image_rect_and_nine_slice_scale(&mut self, image: &Rc<Image>, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect, nine_slice_scale: f64) {
+		let rect_list = read_nine_slice_rects(image.get_width() as f64, image.get_height() as f64, position, size, image_rect, nine_slice, nine_slice_scale);
 		for rect in rect_list {
 			self.draw_image_with_source_and_destination(image, rect[0], rect[1], rect[2], rect[3], rect[4], rect[5], rect[6], rect[7]);
 		}
@@ -7432,6 +7845,102 @@ impl Graphic {
 	}
 
 	//==============================================================================
+	/// 거리장 글자의 획 굵기 설정. (처음은 0, 이 뒤에 그리는 글부터 걸린다, 유니티 TextMeshPro 의 Face Dilate 자리, 원본 setTextWeight)
+	/// - 값은 획 굵기에 더하는 폭을 글자 크기에 대한 비율로 적은 것이다. 0.05 면 글자 크기의 5% 만큼 굵어지고(양옆이 반씩), 음수면 가늘어진다.
+	///   비율이라 글자 크기와 화면 배율이 달라도 같은 느낌이다. 보통 굵기와 굵은 글꼴의 차이가 0.05 쯤이다.
+	/// - 거리장으로 그리는 글자에만 걸린다. TextRenderMode::Bitmap 의 글자와 이모지처럼 제 색을 가진 글자는 그대로다.
+	/// - 글자 사이와 줄바꿈은 바뀌지 않고 획만 바뀐다. 다시 굽지 않으므로 값을 프레임마다 움직여도 된다.
+	/// - 바깥선(draw_stroke_text)도 양옆으로 반씩 굵어진다. 글자 아래에 바깥선을 깐 글자는 바깥선이 글자와 함께 밖으로 나가 보이는 바깥선 폭이 그대로다.
+	///   음수로 바깥선 굵기의 반보다 많이 줄이면 글자와 바깥선 사이가 벌어진다.
+	/// - 거리장이 담는 거리를 넘는 굵기는 한계에서 멈춘다. 굵기(부호 뺀 값)와 부드러움(set_text_softness)을 더한 값의 한계는 화면에 그려지는 글자 크기가
+	///   16 픽셀이면 0.31, 32 픽셀이면 0.16, 64 픽셀이면 0.078, 128 픽셀이면 0.039 다. 0.036 까지는 어느 크기에서나 그대로 걸린다. (24 픽셀은 0.2, 48 픽셀은 0.1, 96 픽셀은 0.05)
+	/// - push_state, pop_state 에 든다. 값을 따로 정하지 않은(None) 글자 컴포넌트가 이 값을 따른다.
+	///
+	/// # 인자
+	/// - `text_weight`: 획 굵기에 더하는 폭. (글자 크기에 대한 비율, 유한한 수가 아니면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 거리장 글자를 조금 굵게 그리기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.push_state();
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	graphic.set_text_weight(0.03);
+	/// 	assert_eq!(graphic.get_text_weight(), 0.03);
+	/// 	graphic.set_font_string("32px default");
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("A little heavier", 40.0, 80.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_weight(&mut self, text_weight: f64) {
+		if text_weight.is_finite() {
+			self.text_weight = text_weight;
+		}
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 획 굵기 반환. (원본 getTextWeight)
+	///
+	/// # 돌려줌
+	/// 획 굵기에 더하는 폭. (글자 크기에 대한 비율)
+	//==============================================================================
+	pub fn get_text_weight(&self) -> f64 {
+		self.text_weight
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 설정. (처음은 0, 이 뒤에 그리는 글부터 걸린다, 유니티 TextMeshPro 의 Softness 자리, 원본 setTextSoftness)
+	/// - 값은 가장자리가 비쳤다가 차오르는 폭에 더하는 폭을 글자 크기에 대한 비율로 적은 것이다. 0 이면 화면 화소 하나 폭으로 또렷하고,
+	///   0.05 면 글자 크기의 5% 만큼 더 넓게 번진다. 가장자리의 가운데(반쯤 비치는 자리)는 움직이지 않아 획 굵기는 그대로다.
+	/// - 폭이 획 굵기를 넘으면 획의 한가운데도 다 차지 않아 옅어진다.
+	/// - 거리장으로 그리는 글자에만 걸리고 바깥선(draw_stroke_text)에도 걸린다. 다시 굽지 않으므로 값을 프레임마다 움직여도 된다.
+	/// - 거리장이 담는 거리를 넘는 폭은 한계에서 멈춘다. 굵기를 먼저 걸고 남은 거리까지만 부드러워진다. (한계는 set_text_weight 에 적은 값)
+	/// - push_state, pop_state 에 든다. 값을 따로 정하지 않은(None) 글자 컴포넌트가 이 값을 따른다.
+	///
+	/// # 인자
+	/// - `text_softness`: 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율, 음수는 0 으로, 유한한 수가 아니면 바꾸지 않는다)
+	///
+	/// # 예제
+	/// 부드러운 그림자를 깔고 또렷한 글자를 얹기
+	/// ```rust,no_run
+	/// use vanilla::{Color, Graphic, TextRenderMode};
+	///
+	/// fn draw_title(graphic: &mut Graphic) {
+	/// 	graphic.push_state();
+	/// 	graphic.set_text_render_mode(TextRenderMode::DistanceField);
+	/// 	graphic.set_font_string("bold 40px default");
+	/// 	graphic.set_text_softness(0.08);
+	/// 	graphic.set_fill_color(Color::create_from_bytes(48, 96, 192, 255));
+	/// 	graphic.draw_fill_text("Soft shadow", 63.0, 183.0);
+	/// 	graphic.set_text_softness(0.0);
+	/// 	assert_eq!(graphic.get_text_softness(), 0.0);
+	/// 	graphic.set_fill_color(Color::white());
+	/// 	graphic.draw_fill_text("Soft shadow", 60.0, 180.0);
+	/// 	graphic.pop_state();
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_text_softness(&mut self, text_softness: f64) {
+		if text_softness.is_finite() {
+			self.text_softness = text_softness.max(0.0);
+		}
+	}
+
+	//==============================================================================
+	/// 거리장 글자의 가장자리 부드러움 반환. (원본 getTextSoftness)
+	///
+	/// # 돌려줌
+	/// 가장자리 폭에 더하는 폭. (글자 크기에 대한 비율)
+	//==============================================================================
+	pub fn get_text_softness(&self) -> f64 {
+		self.text_softness
+	}
+
+	//==============================================================================
 	/// 텍스트 베이크 스케일 계산. (현재 변환 행렬 기반, 양자화 단위는 set_text_bake_scale_step)
 	///
 	/// # 돌려줌
@@ -7472,6 +7981,8 @@ impl Graphic {
 			let image_tint_color = self.image_tint_color;
 			let text_align = self.text_align;
 			let text_baseline = self.text_baseline;
+			let text_weight = self.text_weight;
+			let text_softness = self.text_softness;
 			if let Some(geometry_cache) = self.geometry_active_cache.as_mut() {
 				let command_index = geometry_cache.acquire_command(GeometryCommandType::Text);
 				let geometry_command = &mut geometry_cache.command_list[command_index];
@@ -7482,6 +7993,8 @@ impl Graphic {
 				geometry_command.text_direction = text_direction;
 				geometry_command.text_align = text_align;
 				geometry_command.text_baseline = text_baseline;
+				geometry_command.text_weight = text_weight;
+				geometry_command.text_softness = text_softness;
 				geometry_command.tint_color = image_tint_color;
 				Graphic::check_geometry_translatable(geometry_cache, matrix, global_alpha);
 				self.geometry_capture_target = Some(command_index);
@@ -7572,7 +8085,8 @@ impl Graphic {
 
 	//==============================================================================
 	/// 거리장 글 엔트리의 글리프 쿼드를 그리기. (write_text_entry_quads 가 자리를 셈한 뒤 부른다, 원본 writeDistanceFieldTextQuads)
-	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리를 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 거리장 장의 글리프는 틴트 자리에 거리장이 담는 거리와 굵기, 부드러움을 걸고, 원래 틴트는 글자 색에 미리 셈해 그린다. (흰 글자에 틴트를 섞은 것과 같은 식)
+	/// - 굵기와 부드러움은 정점에 싣는 값이라 글자마다 달라도 한 묶음으로 나가고, 바뀌어도 다시 굽지 않는다. 굵기는 획의 양옆이 반씩 나눠 가진다.
 	/// - 제 색을 가진 글리프(담는 거리가 0)는 그림과 같은 길로 그린다.
 	//==============================================================================
 	fn write_distance_field_text_quads(&mut self, entry: &TextEntry, glyph_distance_ranges: &[[f64; 2]], quad_x: f64, quad_y: f64, draw_color: Color) {
@@ -7583,6 +8097,8 @@ impl Graphic {
 			distance_field_color.green *= 1.0 + (image_tint_color.green - 1.0) * image_tint_color.alpha;
 			distance_field_color.blue *= 1.0 + (image_tint_color.blue - 1.0) * image_tint_color.alpha;
 		}
+		let edge_offset = self.text_weight * 0.5 * entry.font_distance_range;
+		let tint_alpha = DISTANCE_FIELD_TINT_ALPHA - self.text_softness * entry.font_distance_range;
 		let maximum_float_count = VERTEX_CAPACITY * FLOATS_PER_VERTEX - 6 * FLOATS_PER_VERTEX;
 		let mut glyph_index = 0;
 		while glyph_index < entry.glyph_textures.len() {
@@ -7596,7 +8112,7 @@ impl Graphic {
 				glyph_index += 1;
 			}
 			if range_x > 0.0 {
-				self.image_tint_color = Some(Color::create(range_x, range_y, 0.0, DISTANCE_FIELD_TINT_ALPHA));
+				self.image_tint_color = Some(Color::create(range_x, range_y, edge_offset, tint_alpha));
 				self.draw_vertices(float_count / FLOATS_PER_VERTEX, texture, distance_field_color);
 			}
 			else {
@@ -7811,6 +8327,7 @@ impl Graphic {
 
 		// 클리핑 전에 쌓인 것을 먼저 그린다. (스텐실 상태가 바뀌기 전)
 		self.flush_batch();
+		self.clear_written_stencil();
 		let previous_stencil_clip_depth = self.stencil_clip_depth;
 		self.stencil_clip_depth += 1;
 		unsafe {
@@ -7820,8 +8337,8 @@ impl Graphic {
 
 			// 스텐실에 클립 영역 기록. (색상 출력 없이 INCR)
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::INCR);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::INCR);
 		}
 		self.batch_suspend_depth += 1;
 		if round_size > 0.0 {
@@ -7833,8 +8350,8 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
-			self.gl.stencil_func(glow::EQUAL, self.stencil_clip_depth, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, self.stencil_clip_depth, 0xFF);
 		}
 	}
 
@@ -7882,7 +8399,7 @@ impl Graphic {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, Some(target.framebuffer));
 				crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-				self.gl.stencil_mask(0xFF);
+				crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
 				crate::core::glstatecache::depth_mask(&self.gl, true);
 				self.gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 0.0]);
 				// 깊이는 1 로, 스텐실은 지금 자르기 깊이로 비운다. (지난 층의 깊이가 남으면 층 안의 깊이를 비우지 않는 3D 패스가 가려진다, 원본 clearBufferfi)
@@ -8029,8 +8546,8 @@ impl Graphic {
 		self.transform_matrix = clip_entry.transform_matrix;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::DECR);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::DECR);
 		}
 		self.batch_suspend_depth += 1;
 		if clip_entry.round_size > 0.0 {
@@ -8042,14 +8559,14 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 
 			self.stencil_clip_depth -= 1;
 			if self.stencil_clip_depth == 0 {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 			}
 			else {
-				self.gl.stencil_func(glow::EQUAL, self.stencil_clip_depth, 0xFF);
+				crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, self.stencil_clip_depth, 0xFF);
 			}
 		}
 		self.apply_shader_clip_from_stack();
@@ -8142,6 +8659,9 @@ impl Graphic {
 			return 0;
 		}
 		self.flush_batch();
+		if is_writing {
+			self.clear_written_stencil();
+		}
 		let is_shader_clip_active = self.is_shader_clip_active;
 		self.is_shader_clip_active = false;
 		self.push_state();
@@ -8150,14 +8670,14 @@ impl Graphic {
 				crate::core::glstatecache::enable(&self.gl, glow::STENCIL_TEST);
 			}
 			crate::core::glstatecache::color_mask(&self.gl, false, false, false, false);
-			self.gl.stencil_func(glow::ALWAYS, 0, 0xFF);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::ALWAYS, 0, 0xFF);
 			let stencil_operation = if is_writing {
 				glow::INCR
 			}
 			else {
 				glow::DECR
 			};
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, stencil_operation);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, stencil_operation);
 		}
 		self.batch_suspend_depth += 1;
 		for (rect, transform_matrix) in shader_clip_list {
@@ -8167,7 +8687,7 @@ impl Graphic {
 		self.batch_suspend_depth -= 1;
 		unsafe {
 			crate::core::glstatecache::color_mask(&self.gl, true, true, true, true);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 			let stencil_depth = if is_writing {
 				self.clip_stack.len() as i32
 			}
@@ -8178,7 +8698,7 @@ impl Graphic {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 			}
 			else {
-				self.gl.stencil_func(glow::EQUAL, stencil_depth, 0xFF);
+				crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, stencil_depth, 0xFF);
 			}
 		}
 		self.pop_state();
@@ -8345,15 +8865,15 @@ impl Graphic {
 	//==============================================================================
 	fn restore_stencil_clip_state(&mut self) {
 		unsafe {
-			self.gl.stencil_mask(0xFF);
-			self.gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+			crate::core::glstatecache::stencil_mask(&self.gl, 0xFF);
+			crate::core::glstatecache::stencil_op(&self.gl, glow::KEEP, glow::KEEP, glow::KEEP);
 			let stencil_depth = self.stencil_clip_depth;
 			if stencil_depth == 0 {
 				crate::core::glstatecache::disable(&self.gl, glow::STENCIL_TEST);
 				return;
 			}
 			crate::core::glstatecache::enable(&self.gl, glow::STENCIL_TEST);
-			self.gl.stencil_func(glow::EQUAL, stencil_depth, 0xFF);
+			crate::core::glstatecache::stencil_func(&self.gl, glow::EQUAL, stencil_depth, 0xFF);
 		}
 	}
 
@@ -8873,6 +9393,7 @@ impl Graphic {
 		self.applied_viewport_width = 0;
 		self.applied_viewport_height = 0;
 		self.image_texture_cache = ImageTextureCache::new();
+		self.dynamic_atlas = None;
 		self.text_string_texture_cache = TextStringTextureCache::new();
 		self.clear_batch_textures();
 		self.apply_image_mipmap_bias(&self.shader_program);
@@ -9084,102 +9605,39 @@ pub(crate) fn read_vertex_array_binding(gl: &GlContext) -> Option<GlVertexArray>
 }
 
 //==============================================================================
-/// 폴리라인의 선분 수. (닫힌 선은 마지막 점과 첫 점을 잇는 선분 하나가 더 있다)
-///
-/// # 인자
-/// - `position_count`: 점 수.
-/// - `is_closed`: 닫힌 선인지.
-///
-/// # 돌려줌
-/// 선분 수. (점이 2 개보다 적으면 0)
+/// 폴리라인의 두 점이 한 점으로 볼 만큼 가까운지. (원본 isNearPosition)
 //==============================================================================
-fn read_polyline_segment_count(position_count: usize, is_closed: bool) -> usize {
-	if position_count < 2 {
-		return 0;
-	}
-	if is_closed {
-		position_count
-	}
-	else {
-		position_count - 1
-	}
+fn is_near_position(first_position: Vector2, second_position: Vector2) -> bool {
+	let delta_x = second_position.x - first_position.x;
+	let delta_y = second_position.y - first_position.y;
+	delta_x * delta_x + delta_y * delta_y <= POLYLINE_MINIMUM_SQUARED_DISTANCE
 }
 
 //==============================================================================
-/// 폴리라인의 선분을 정점 버퍼에 들어가는 만큼 적는다. (세그먼트별 두께 확장 쿼드, draw_polyline 이 버퍼가 찰 때마다 그리고 이어 부른다)
-/// - 내부 조인트는 반두께 연장으로 이음새를 메운다. 길이가 0 인 선분은 건너뛴다.
+/// 폴리라인에서 겹친 이웃 점을 하나로 줄인 목록. (겹친 점이 없으면 받은 목록 그대로 빌려 준다, 원본 compactPolylinePositions)
 ///
 /// # 인자
-/// - `vertex_data`: 적을 정점 버퍼. (정점마다 x, y, u, v, 처음부터 적는다)
 /// - `positions`: 선이 지날 점 목록.
-/// - `half_size`: 선 굵기의 반.
-/// - `is_closed`: 참이면 마지막 점과 첫 점을 잇는다.
-/// - `first_segment_index`: 이번에 처음 적을 선분 번호.
+/// - `is_closed`: 참이면 마지막 점과 첫 점이 겹칠 때 마지막 점도 뺀다.
 ///
 /// # 돌려줌
-/// (적은 정점 수, 다음에 이어 적을 선분 번호). 다음 선분 번호가 선분 수와 같으면 다 적은 것이다.
+/// 이웃한 점이 모두 떨어진 목록.
 //==============================================================================
-fn write_polyline_vertices(vertex_data: &mut [f32], positions: &[Vector2], half_size: f64, is_closed: bool, first_segment_index: usize) -> (usize, usize) {
-	let segment_count = read_polyline_segment_count(positions.len(), is_closed);
-	let mut offset = 0;
-	let mut vertex_count = 0;
-	let mut segment_index = first_segment_index;
-	while segment_index < segment_count {
-		let start_position = positions[segment_index];
-		let end_position = positions[(segment_index + 1) % positions.len()];
-		let delta_x = end_position.x - start_position.x;
-		let delta_y = end_position.y - start_position.y;
-		let length = (delta_x * delta_x + delta_y * delta_y).sqrt();
-		if length <= 0.0 {
-			segment_index += 1;
-			continue;
-		}
-
-		// 쿼드(삼각형 2개)가 들어갈 자리가 없으면 여기까지.
-		if (vertex_count + 6) * FLOATS_PER_VERTEX > vertex_data.len() {
-			break;
-		}
-
-		let direction_x = delta_x / length;
-		let direction_y = delta_y / length;
-		let normal_x = -direction_y * half_size;
-		let normal_y = direction_x * half_size;
-
-		// 내부 조인트 이음새 메움. (열린 선의 양 끝은 연장하지 않음)
-		let has_start_joint = is_closed || segment_index > 0;
-		let has_end_joint = is_closed || segment_index < segment_count - 1;
-		let start_extension = if has_start_joint {
-			half_size
-		}
-		else {
-			0.0
-		};
-		let end_extension = if has_end_joint {
-			half_size
-		}
-		else {
-			0.0
-		};
-		let extended_start_x = start_position.x - direction_x * start_extension;
-		let extended_start_y = start_position.y - direction_y * start_extension;
-		let extended_end_x = end_position.x + direction_x * end_extension;
-		let extended_end_y = end_position.y + direction_y * end_extension;
-
-		// 쿼드(삼각형 2개) 기록.
-		let segment_values: [f32; 24] = [
-			(extended_start_x + normal_x) as f32, (extended_start_y + normal_y) as f32, 0.5, 0.5,
-			(extended_end_x + normal_x) as f32, (extended_end_y + normal_y) as f32, 0.5, 0.5,
-			(extended_start_x - normal_x) as f32, (extended_start_y - normal_y) as f32, 0.5, 0.5,
-			(extended_start_x - normal_x) as f32, (extended_start_y - normal_y) as f32, 0.5, 0.5,
-			(extended_end_x + normal_x) as f32, (extended_end_y + normal_y) as f32, 0.5, 0.5,
-			(extended_end_x - normal_x) as f32, (extended_end_y - normal_y) as f32, 0.5, 0.5,
-		];
-		vertex_data[offset..offset + 24].copy_from_slice(&segment_values);
-		offset += 24;
-		vertex_count += 6;
-		segment_index += 1;
+fn compact_polyline_positions(positions: &[Vector2], is_closed: bool) -> std::borrow::Cow<'_, [Vector2]> {
+	let is_end_near = is_closed && positions.len() > 1 && is_near_position(positions[positions.len() - 1], positions[0]);
+	if !is_end_near && !positions.windows(2).any(|pair| is_near_position(pair[0], pair[1])) {
+		return std::borrow::Cow::Borrowed(positions);
 	}
-	(vertex_count, segment_index)
+	let mut points: Vec<Vector2> = Vec::with_capacity(positions.len());
+	for position in positions {
+		if points.last().is_none_or(|last_position| !is_near_position(*last_position, *position)) {
+			points.push(*position);
+		}
+	}
+	while is_closed && points.len() > 1 && is_near_position(points[points.len() - 1], points[0]) {
+		points.pop();
+	}
+	std::borrow::Cow::Owned(points)
 }
 
 //==============================================================================
@@ -9227,11 +9685,31 @@ fn float_slice_to_bytes(values: &[f32]) -> &[u8] {
 }
 
 //==============================================================================
-/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice 의 나누기 셈, GL 없이 시험한다)
+/// 나인 슬라이스 테두리의 그릴 두께. (그림의 두께에 배율을 곱한 값, 원본 scaleNineSliceThickness)
+/// - 곱한 값을 32 비트 소수로 줄인다. 정수인 판 자리에 더하고 빼도 셈 오차가 없어, 이웃한 조각의 경계가 어떤 배율에서도 정확히 같은 수가 된다.
+/// - 배율이 1 이면 받은 두께 그대로다.
+///
+/// # 인자
+/// - `thickness`: 그림에서의 테두리 두께. (픽셀)
+/// - `nine_slice_scale`: 테두리 배율.
+///
+/// # 돌려줌
+/// 그릴 두께.
+//==============================================================================
+fn scale_nine_slice_thickness(thickness: f64, nine_slice_scale: f64) -> f64 {
+	if nine_slice_scale == 1.0 {
+		return thickness;
+	}
+	(thickness * nine_slice_scale) as f32 as f64
+}
+
+//==============================================================================
+/// 나인패치의 원본과 그릴 사각형 목록. (draw_image_with_image_rect_and_nine_slice_scale 의 나누기 셈, GL 없이 시험한다)
 /// - 사각형마다 [원본 왼쪽, 원본 위, 원본 너비, 원본 높이, 그릴 왼쪽, 그릴 위, 그릴 너비, 그릴 높이] 이다.
 /// - image_rect 가 비었으면 image_width x image_height 그림 전체를 나눈다.
+/// - nine_slice_scale 은 그릴 두께에만 걸린다. (0 이하는 0, 유한하지 않으면 1)
 //==============================================================================
-fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect) -> Vec<[f64; 8]> {
+fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2, size: Vector2, image_rect: Rect, nine_slice: Rect, nine_slice_scale: f64) -> Vec<[f64; 8]> {
 	let mut rect_list = Vec::with_capacity(9);
 	let is_whole_image = image_rect.is_zero();
 	let source_x = if is_whole_image { 0.0 } else { image_rect.position.x };
@@ -9245,56 +9723,44 @@ fn read_nine_slice_rects(image_width: f64, image_height: f64, position: Vector2,
 	let right = nine_slice.size.x;
 	let bottom = nine_slice.size.y;
 
+	// 테두리의 그릴 두께.
+	let border_scale = if nine_slice_scale.is_finite() { nine_slice_scale.max(0.0) } else { 1.0 };
+	let drawn_left = scale_nine_slice_thickness(left, border_scale);
+	let drawn_top = scale_nine_slice_thickness(top, border_scale);
+	let drawn_right = scale_nine_slice_thickness(right, border_scale);
+	let drawn_bottom = scale_nine_slice_thickness(bottom, border_scale);
+
 	// 최소 사이즈 제한 적용.
-	let destination_width = size.x.ceil().max(left + right);
-	let destination_height = size.y.ceil().max(top + bottom);
+	let destination_width = size.x.ceil().max(drawn_left + drawn_right);
+	let destination_height = size.y.ceil().max(drawn_top + drawn_bottom);
 
 	let has_horizontal = left > 0.0 || right > 0.0;
 	let has_vertical = top > 0.0 || bottom > 0.0;
 
-	if has_horizontal && has_vertical {
-		// 가로세로 다 쪼개기.
-		let center_source_width = source_width - left - right;
-		let center_source_height = source_height - top - bottom;
-		let center_destination_width = destination_width - left - right;
-		let center_destination_height = destination_height - top - bottom;
-
-		// 위쪽.
-		rect_list.push([source_x, source_y, left, top, destination_x, destination_y, left + 1.0, top + 1.0]);
-		rect_list.push([source_x + left, source_y, center_source_width, top, destination_x + left, destination_y, center_destination_width + 1.0, top + 1.0]);
-		rect_list.push([source_x + source_width - right, source_y, right, top, destination_x + destination_width - right, destination_y, right, top + 1.0]);
-
-		// 가운데쪽.
-		rect_list.push([source_x, source_y + top, left, center_source_height, destination_x, destination_y + top, left + 1.0, center_destination_height + 1.0]);
-		rect_list.push([source_x + left, source_y + top, center_source_width, center_source_height, destination_x + left, destination_y + top, center_destination_width + 1.0, center_destination_height + 1.0]);
-		rect_list.push([source_x + source_width - right, source_y + top, right, center_source_height, destination_x + destination_width - right, destination_y + top, right, center_destination_height + 1.0]);
-
-		// 아래쪽.
-		rect_list.push([source_x, source_y + source_height - bottom, left, bottom, destination_x, destination_y + destination_height - bottom, left + 1.0, bottom]);
-		rect_list.push([source_x + left, source_y + source_height - bottom, center_source_width, bottom, destination_x + left, destination_y + destination_height - bottom, center_destination_width + 1.0, bottom]);
-		rect_list.push([source_x + source_width - right, source_y + source_height - bottom, right, bottom, destination_x + destination_width - right, destination_y + destination_height - bottom, right, bottom]);
-	}
-	else if has_horizontal {
-		// 가로만 쪼개기.
-		let center_source_width = source_width - left - right;
-		let center_destination_width = destination_width - left - right;
-
-		rect_list.push([source_x, source_y, left, source_height, destination_x, destination_y, left + 1.0, destination_height]);
-		rect_list.push([source_x + left, source_y, center_source_width, source_height, destination_x + left, destination_y, center_destination_width + 1.0, destination_height]);
-		rect_list.push([source_x + source_width - right, source_y, right, source_height, destination_x + destination_width - right, destination_y, right, destination_height]);
-	}
-	else if has_vertical {
-		// 세로만 쪼개기.
-		let center_source_height = source_height - top - bottom;
-		let center_destination_height = destination_height - top - bottom;
-
-		rect_list.push([source_x, source_y, source_width, top, destination_x, destination_y, destination_width, top + 1.0]);
-		rect_list.push([source_x, source_y + top, source_width, center_source_height, destination_x, destination_y + top, destination_width, center_destination_height + 1.0]);
-		rect_list.push([source_x, source_y + source_height - bottom, source_width, bottom, destination_x, destination_y + destination_height - bottom, destination_width, bottom]);
-	}
-	else {
-		// 쪼개기 없음.
-		rect_list.push([source_x, source_y, source_width, source_height, destination_x, destination_y, destination_width, destination_height]);
+	// 이웃한 조각은 같은 경계를 나눠 갖는다. (겹치면 비치는 그림의 이음매가 두 번 칠해진다)
+	let read_edges = |start: f64, length: f64, first: f64, last: f64, is_sliced: bool| -> Vec<f64> {
+		if is_sliced {
+			vec![start, start + first, start + length - last, start + length]
+		}
+		else {
+			vec![start, start + length]
+		}
+	};
+	let source_x_list = read_edges(source_x, source_width, left, right, has_horizontal);
+	let source_y_list = read_edges(source_y, source_height, top, bottom, has_vertical);
+	let destination_x_list = read_edges(destination_x, destination_width, drawn_left, drawn_right, has_horizontal);
+	let destination_y_list = read_edges(destination_y, destination_height, drawn_top, drawn_bottom, has_vertical);
+	for (source_row, destination_row) in source_y_list.windows(2).zip(destination_y_list.windows(2)) {
+		for (source_column, destination_column) in source_x_list.windows(2).zip(destination_x_list.windows(2)) {
+			let rect = [
+				source_column[0], source_row[0], source_column[1] - source_column[0], source_row[1] - source_row[0],
+				destination_column[0], destination_row[0], destination_column[1] - destination_column[0], destination_row[1] - destination_row[0],
+			];
+			// 원본의 넓이가 없는 조각도 그릴 넓이가 있으면 그린다. (두께의 합이 그림 크기와 같으면 가운데는 두 테두리가 만나는 자리의 색을 늘려 채운다)
+			if rect[6] > 0.0 && rect[7] > 0.0 {
+				rect_list.push(rect);
+			}
+		}
 	}
 	rect_list
 }
@@ -9320,22 +9786,98 @@ mod nine_slice_image_rect_tests {
 		let slice_list = [Rect::create(16.0, 16.0, 16.0, 16.0), Rect::create(16.0, 0.0, 8.0, 0.0), Rect::create(0.0, 12.0, 0.0, 20.0), Rect::zero()];
 		for nine_slice in slice_list {
 			// 조각 안의 결과는 128x64 그림 하나를 나눈 것을 조각 자리만큼 옮긴 것과 같다.
-			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice);
-			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice).into_iter().map(|mut rect| {
+			let frame_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, nine_slice, 1.0);
+			let expected_rects: Vec<[f64; 8]> = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0).into_iter().map(|mut rect| {
 				rect[0] += frame_rect.position.x;
 				rect[1] += frame_rect.position.y;
 				rect
 			}).collect();
 			assert_eq!(frame_rects, expected_rects);
 			// 조각이 비었으면 그림 전체.
-			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice);
+			let whole_rects = read_nine_slice_rects(512.0, 512.0, position, size, Rect::zero(), nine_slice, 1.0);
 			assert_eq!(whole_rects.last().map(|rect| rect[0] + rect[2]), Some(512.0));
 		}
 		// 가로세로 쪼개기의 첫 조각과 끝 조각 자리. (원본 시험과 같은 수)
-		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0));
+		let corner_rects = read_nine_slice_rects(512.0, 512.0, position, size, frame_rect, Rect::create(16.0, 16.0, 16.0, 16.0), 1.0);
 		assert_eq!(corner_rects.len(), 9);
-		assert_eq!(corner_rects[0], [256.0, 0.0, 16.0, 16.0, 10.0, 20.0, 17.0, 17.0]);
+		assert_eq!(corner_rects[0], [256.0, 0.0, 16.0, 16.0, 10.0, 20.0, 16.0, 16.0]);
 		assert_eq!(corner_rects[8], [368.0, 48.0, 16.0, 16.0, 394.0, 68.0, 16.0, 16.0]);
+	}
+
+	//==============================================================================
+	/// 이웃한 조각이 겹치지 않고 경계를 나눠 갖는지. (그린 넓이의 합이 판의 넓이와 같다, 넓이 없는 조각은 넣지 않는다)
+	//==============================================================================
+	#[test]
+	fn nine_slice_pieces_share_edges() {
+		let position = Vector2::create(10.4, 20.6);
+		let size = Vector2::create(400.0, 64.0);
+		for (nine_slice, piece_count) in [(Rect::create(16.0, 16.0, 16.0, 16.0), 9), (Rect::create(16.0, 0.0, 8.0, 0.0), 3), (Rect::create(0.0, 12.0, 0.0, 20.0), 3), (Rect::create(0.0, 0.0, 20.0, 20.0), 4), (Rect::zero(), 1)] {
+			let rect_list = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0);
+			assert_eq!(rect_list.len(), piece_count);
+			assert_eq!(rect_list.iter().map(|rect| rect[6] * rect[7]).sum::<f64>(), 400.0 * 64.0);
+			assert_eq!(rect_list.iter().map(|rect| rect[2] * rect[3]).sum::<f64>(), 128.0 * 64.0);
+		}
+		// 판이 경계 두께의 합과 같으면 가운데 조각은 넓이가 없어 빠진다.
+		assert_eq!(read_nine_slice_rects(128.0, 64.0, position, Vector2::create(32.0, 32.0), Rect::zero(), Rect::create(16.0, 16.0, 16.0, 16.0), 1.0).len(), 4);
+		// 두께의 합이 그림 크기와 같으면 가운데의 원본은 넓이가 없지만, 두 테두리가 만나는 자리의 색을 늘려 판을 빈틈없이 채운다. (알약 단추 그림)
+		for (nine_slice, piece_count) in [(Rect::create(64.0, 32.0, 64.0, 32.0), 9), (Rect::create(64.0, 0.0, 64.0, 0.0), 3), (Rect::create(0.0, 32.0, 0.0, 32.0), 3), (Rect::create(70.0, 40.0, 70.0, 40.0), 9)] {
+			let rect_list = read_nine_slice_rects(128.0, 64.0, position, Vector2::create(400.0, 200.0), Rect::zero(), nine_slice, 1.0);
+			assert_eq!(rect_list.len(), piece_count);
+			assert_eq!(rect_list.iter().map(|rect| rect[6] * rect[7]).sum::<f64>(), 400.0 * 200.0);
+		}
+	}
+
+	//==============================================================================
+	/// 테두리 배율이 그릴 두께에만 걸리고, 어떤 배율에서도 이웃한 조각의 경계가 정확히 같은 수인지. (배율 1 과 유한하지 않은 배율은 배율 없는 것과 같고, 0 이하는 가운데만 늘린다)
+	//==============================================================================
+	#[test]
+	fn nine_slice_scale_keeps_shared_edges() {
+		let position = Vector2::create(10.4, 20.6);
+		let size = Vector2::create(400.0, 64.0);
+		let corner_slice = Rect::create(16.0, 12.0, 8.0, 20.0);
+		let half_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, 0.5);
+		assert_eq!(half_rects.len(), 9);
+		assert_eq!(half_rects[0], [0.0, 0.0, 16.0, 12.0, 10.0, 20.0, 8.0, 6.0]);
+		assert_eq!(half_rects[8], [120.0, 44.0, 8.0, 20.0, 406.0, 74.0, 4.0, 10.0]);
+		let double_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, 2.0);
+		assert_eq!(double_rects[0], [0.0, 0.0, 16.0, 12.0, 10.0, 20.0, 32.0, 24.0]);
+		// 배율 2 는 위아래 두께의 합(64)이 판의 높이와 같아 가운데 줄이 빠진다.
+		assert_eq!(double_rects.len(), 6);
+		// 판이 배율을 곱한 두께의 합보다 작으면 그 합으로 늘린다.
+		let minimum_rects: Vec<[f64; 4]> = read_nine_slice_rects(128.0, 64.0, position, Vector2::create(10.0, 10.0), Rect::zero(), corner_slice, 0.5).iter().map(|rect| [rect[4], rect[5], rect[6], rect[7]]).collect();
+		assert_eq!(minimum_rects, vec![[10.0, 20.0, 8.0, 6.0], [18.0, 20.0, 4.0, 6.0], [10.0, 26.0, 8.0, 10.0], [18.0, 26.0, 4.0, 10.0]]);
+		// 유한하지 않은 배율은 1 로 본다. 정수가 아닌 두께도 배율 1 이면 받은 두께 그대로다.
+		for nine_slice in [corner_slice, Rect::create(16.3, 12.7, 8.1, 20.9), Rect::zero()] {
+			let plain_rects = read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, 1.0);
+			assert_eq!(plain_rects[0][6], if nine_slice.position.x > 0.0 { 10.0 + nine_slice.position.x - 10.0 } else { 400.0 });
+			for nine_slice_scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+				assert_eq!(read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), nine_slice, nine_slice_scale), plain_rects);
+			}
+		}
+		// 0 이하는 테두리가 없어지고 가운데 조각이 판 전체를 채운다.
+		for nine_slice_scale in [0.0, -0.5] {
+			assert_eq!(read_nine_slice_rects(128.0, 64.0, position, size, Rect::zero(), corner_slice, nine_slice_scale), vec![[16.0, 12.0, 104.0, 32.0, 10.0, 20.0, 400.0, 64.0]]);
+		}
+		// 어떤 배율에서도 한 조각의 끝이 다음 조각의 처음과 정확히 같은 수이고, 판을 빈틈없이 채운다.
+		for step in 1..=400 {
+			let nine_slice_scale = step as f64 * 0.00731;
+			let step_position = Vector2::create(-1234.5 + step as f64 * 7.3, step as f64 * 3.1);
+			let rect_list = read_nine_slice_rects(128.0, 64.0, step_position, Vector2::create(401.2, 97.7), Rect::zero(), Rect::create(16.3, 12.0, 8.0, 20.7), nine_slice_scale);
+			assert_eq!(rect_list.len(), 9, "배율 {}", nine_slice_scale);
+			for row_index in 0..3 {
+				for column_index in 0..3 {
+					let rect = rect_list[row_index * 3 + column_index];
+					if column_index < 2 {
+						assert_eq!(rect[4] + rect[6], rect_list[row_index * 3 + column_index + 1][4], "배율 {} 의 가로 경계", nine_slice_scale);
+					}
+					if row_index < 2 {
+						assert_eq!(rect[5] + rect[7], rect_list[(row_index + 1) * 3 + column_index][5], "배율 {} 의 세로 경계", nine_slice_scale);
+					}
+				}
+			}
+			assert_eq!(rect_list[2][4] + rect_list[2][6] - rect_list[0][4], 402.0);
+			assert_eq!(rect_list[6][5] + rect_list[6][7] - rect_list[0][5], 98.0);
+		}
 	}
 }
 
@@ -9648,14 +10190,15 @@ mod tests {
 		for position_index in 0..10 {
 			positions.push(Vector2::create(position_index as f64 * 10.0, 0.0));
 		}
-		let segment_count = read_polyline_segment_count(positions.len(), false);
+		let mut polyline_stroke = PolylineStroke::new();
+		let segment_count = polyline_stroke.build(&compact_polyline_positions(&positions, false), 1.0, false);
 		assert_eq!(segment_count, 9);
 		let mut vertex_data = vec![0.0f32; 24 * FLOATS_PER_VERTEX];
 		let mut written_vertex_count_list = Vec::new();
 		let mut last_end_x = 0.0;
 		let mut segment_index = 0;
 		while segment_index < segment_count {
-			let (vertex_count, next_segment_index) = write_polyline_vertices(&mut vertex_data, &positions, 1.0, false, segment_index);
+			let (vertex_count, next_segment_index) = polyline_stroke.write_vertices(&mut vertex_data, segment_index);
 			assert!(next_segment_index > segment_index);
 			written_vertex_count_list.push(vertex_count);
 			// 이번에 적은 마지막 쿼드의 끝 x. (쿼드의 다섯째 정점이 끝 쪽 + 노멀)
@@ -9667,11 +10210,11 @@ mod tests {
 		// 마지막 선분은 마지막 점(90, 0)에서 끝난다. (열린 선의 끝은 늘이지 않는다)
 		assert_eq!(last_end_x, 90.0);
 
-		// 닫힌 선은 마지막 점과 첫 점을 잇는 선분이 하나 더 있고, 길이 0 인 선분은 건너뛴다.
+		// 닫힌 선은 마지막 점과 첫 점을 잇는 선분이 하나 더 있고, 겹친 점은 하나로 줄인다.
 		let closed_positions = [Vector2::create(0.0, 0.0), Vector2::create(0.0, 0.0), Vector2::create(10.0, 0.0), Vector2::create(10.0, 10.0)];
-		let closed_segment_count = read_polyline_segment_count(closed_positions.len(), true);
-		assert_eq!(closed_segment_count, 4);
-		let (closed_vertex_count, closed_next_segment_index) = write_polyline_vertices(&mut vertex_data, &closed_positions, 1.0, true, 0);
+		let closed_segment_count = polyline_stroke.build(&compact_polyline_positions(&closed_positions, true), 1.0, true);
+		assert_eq!(closed_segment_count, 3);
+		let (closed_vertex_count, closed_next_segment_index) = polyline_stroke.write_vertices(&mut vertex_data, 0);
 		assert_eq!(closed_vertex_count, 3 * 6);
 		assert_eq!(closed_next_segment_index, closed_segment_count);
 	}
@@ -10093,6 +10636,165 @@ mod tests {
 			// 그리는 사각형. (번진 꼴을 밀고 3 시그마 + 1 만큼 넓힌다, 원본 tests/core/boxshadow.test.mjs 와 같은 셈)
 			assert_eq!(drawn_rect_list[0], Some(Rect::create(-25.0, -19.0, 150.0, 110.0)), "흐림 16 의 그리는 사각형");
 			assert_eq!(drawn_rect_list[2], Some(Rect::create(-5.0, -5.0, 108.0, 63.0)), "흐림 없는 그리는 사각형");
+		}
+
+		/// 비치는 색으로 그린 나인 슬라이스와 테두리의 이음매가 한 번만 섞이는지, 큰 둥근 모서리가 원에 가까운지. (원본 translucentseamchrome 과 같은 장면, 같은 문턱)
+		#[test]
+		fn translucent_seam_is_blended_once() {
+			const SEAM_WIDTH: i32 = 400;
+			const SEAM_HEIGHT: i32 = 320;
+			let mut graphic = match create_sized_test_graphic(SEAM_WIDTH, SEAM_HEIGHT) {
+				Some(graphic) => {
+					graphic
+				}
+				None => {
+					return;
+				}
+			};
+			// 검은 바탕에 한 장면을 그려 빨강 값만 받는다. (위 줄부터)
+			let mut capture = |draw: &dyn Fn(&mut Graphic)| -> Vec<u8> {
+				unsafe {
+					let gl = graphic.get_gl();
+					gl.clear_color(0.0, 0.0, 0.0, 1.0);
+					gl.clear(glow::COLOR_BUFFER_BIT);
+				}
+				graphic.push_state();
+				draw(&mut graphic);
+				graphic.pop_state();
+				graphic.flush_batch();
+				let (_, _, pixel_list) = graphic.read_framebuffer_pixels();
+				pixel_list.chunks_exact(4).map(|pixel| pixel[0]).collect()
+			};
+			let source_image = Image::create_from_pixels(60, 60, [255u8, 255, 255, 128].repeat(60 * 60));
+			let slice_case_list = [
+				(1.0, Rect::create(20.0, 20.0, 20.0, 20.0)), (1.37, Rect::create(20.0, 20.0, 20.0, 20.0)), (0.83, Rect::create(12.0, 7.0, 9.0, 15.0)),
+				(1.0, Rect::create(20.0, 0.0, 20.0, 0.0)), (1.37, Rect::create(0.0, 20.0, 0.0, 20.0)), (1.0, Rect::create(0.0, 0.0, 20.0, 20.0)),
+			];
+			for (scale, nine_slice) in slice_case_list {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.scale(scale, scale);
+					graphic.draw_image_with_nine_slice(&source_image, Vector2::create(20.0, 20.0), Vector2::create(200.0, 120.0), nine_slice);
+				});
+				let first_row = (20.0 * scale).ceil() as i32 + 1;
+				let last_row = (140.0 * scale).floor() as i32 - 1;
+				let first_column = (20.0 * scale).ceil() as i32 + 1;
+				let last_column = (220.0 * scale).floor() as i32 - 1;
+				for row in first_row..last_row {
+					for column in first_column..last_column {
+						let value = value_list[(row * SEAM_WIDTH + column) as usize];
+						assert!((127..=129).contains(&value), "나인 슬라이스 {:?} 배율 {} 의 ({}, {}) 이 한 번 섞인 값이 아님: {}", nine_slice, scale, column, row, value);
+					}
+				}
+			}
+			// 테두리 배율을 준 나인 슬라이스. (화면 배율과 테두리 배율이 모두 어중간해도 이음매가 없다)
+			for (scale, nine_slice_scale) in [(1.0, 0.5), (1.0, 0.37), (1.37, 0.61), (0.83, 1.73), (1.0, 0.0)] {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.scale(scale, scale);
+					graphic.draw_image_with_image_rect_and_nine_slice_scale(&source_image, Vector2::create(20.0, 20.0), Vector2::create(200.0, 120.0), Rect::zero(), Rect::create(20.0, 17.0, 13.0, 20.0), nine_slice_scale);
+				});
+				let first_row = (20.0_f64 * scale).ceil() as i32 + 1;
+				let last_row = (140.0_f64 * scale).floor() as i32 - 1;
+				let first_column = (20.0_f64 * scale).ceil() as i32 + 1;
+				let last_column = (220.0_f64 * scale).floor() as i32 - 1;
+				for row in first_row..last_row {
+					for column in first_column..last_column {
+						let value = value_list[(row * SEAM_WIDTH + column) as usize];
+						assert!((127..=129).contains(&value), "테두리 배율 {} 화면 배율 {} 의 ({}, {}) 이 한 번 섞인 값이 아님: {}", nine_slice_scale, scale, column, row, value);
+					}
+				}
+			}
+			// Sprite 의 테두리 배율. (두께 20 의 테두리 안에 너비 10 의 흰 줄이 있는 그림, 화면의 흰 줄 너비가 10 에 배율을 곱한 값이다)
+			let border_pixels: Vec<u8> = (0..60 * 60).flat_map(|pixel_index| if pixel_index % 60 < 10 { [255u8, 255, 255, 255] } else { [0u8, 0, 0, 255] }).collect();
+			let border_image = Image::create_from_pixels(60, 60, border_pixels);
+			// 배율 없음 10, 0.5 는 5, 2 는 20 픽셀. 너비 30 의 판은 배율 1 이면 두께의 합 40 보다 작아 그리지 않고 0.5 면 그린다.
+			for (content_width, nine_slice_scale, expected_width) in [(200.0, None, 10.0), (200.0, Some(0.5), 5.0), (200.0, Some(2.0), 20.0), (30.0, Some(1.0), 0.0), (30.0, Some(0.5), 5.0)] {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					let mut transform = NodeTransform::default();
+					transform.set_content_size(Vector2::create(content_width, 120.0));
+					let mut sprite = crate::core::component::sprite::Sprite::create_with_image(border_image.clone());
+					sprite.set_sprite_draw_mode(crate::core::component::sprite::SpriteDrawMode::Sliced);
+					sprite.set_nine_slice(Rect::create(20.0, 20.0, 20.0, 20.0));
+					if let Some(nine_slice_scale) = nine_slice_scale {
+						sprite.set_nine_slice_scale(nine_slice_scale);
+					}
+					graphic.translate(20.0, 20.0);
+					sprite.draw(&transform, graphic);
+				});
+				let border_width: f64 = value_list[(80 * SEAM_WIDTH) as usize..(81 * SEAM_WIDTH) as usize].iter().map(|value| *value as f64 / 255.0).sum();
+				assert!((border_width - expected_width).abs() <= 0.25, "내용 너비 {} 배율 {:?} 의 Sprite 테두리 너비 {} / {}", content_width, nine_slice_scale, border_width, expected_width);
+			}
+			type StrokeDraw = fn(&mut Graphic);
+			let stroke_case_list: [(&str, StrokeDraw); 7] = [
+				("곧은 선", |graphic| graphic.draw_line(&[Vector2::create(20.0, 40.0), Vector2::create(300.0, 40.0)], 8.0)),
+				("사각형", |graphic| graphic.draw_stroke_rect(Rect::create(30.0, 30.0, 200.0, 120.0), 8.0)),
+				("둥근 사각형", |graphic| graphic.draw_stroke_round_rect(Rect::create(30.5, 30.5, 299.0, 239.0), 60.0, 3.0)),
+				("작은 둥근 사각형", |graphic| graphic.draw_stroke_round_rect(Rect::create(30.5, 30.5, 99.0, 59.0), 12.0, 1.0)),
+				("알약", |graphic| graphic.draw_stroke_round_rect(Rect::create(30.0, 30.0, 240.0, 76.0), 38.0, 2.0)),
+				("원", |graphic| graphic.draw_stroke_circle(Vector2::create(180.0, 150.0), 100.0, 5.0)),
+				("꺾은선", |graphic| graphic.draw_line(&[Vector2::create(40.0, 200.0), Vector2::create(120.0, 200.0), Vector2::create(180.0, 120.0), Vector2::create(180.0, 40.0), Vector2::create(300.0, 40.0)], 10.0)),
+			];
+			for (name, draw) in stroke_case_list {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.set_stroke_color("rgba(255, 255, 255, 0.5)");
+					draw(graphic);
+				});
+				assert!(value_list.iter().filter(|value| **value > 0).count() > 100, "{} 이 그려짐", name);
+				assert!(value_list.iter().all(|value| *value <= 129), "{} 에 두 번 섞인 화소가 있음", name);
+			}
+			// 많이 꺾이거나 선분이 짧은 비치는 선. (칠한 넓이는 원본 시험이 크롬 Canvas2D 로 같은 선을 그려 잰 값, 한 번 섞인 값 128 이 화소 하나)
+			let to_positions = |point_list: &[(f64, f64)]| -> Vec<Vector2> { point_list.iter().map(|point| Vector2::create(point.0, point.1)).collect() };
+			let star_positions: Vec<Vector2> = (0..10).map(|index| {
+				let radian = index as f64 / 5.0 * math::PI;
+				let radius = if index % 2 == 0 { 130.0 } else { 50.0 };
+				Vector2::create(200.0 + radian.cos() * radius, 160.0 + radian.sin() * radius)
+			}).collect();
+			let chart_positions: Vec<Vector2> = (0..24).map(|index| Vector2::create(20.0 + index as f64 * 15.0, 40.0 + (index * 37 % 41 * 6) as f64)).collect();
+			let small_circle_positions: Vec<Vector2> = (0..24).map(|index| {
+				let radian = index as f64 / 12.0 * math::PI;
+				Vector2::create(200.0 + radian.cos() * 10.0, 160.0 + radian.sin() * 10.0)
+			}).collect();
+			let sharp_case_list: Vec<(&str, Vec<Vector2>, f64, bool, f64)> = vec![
+				("뾰족한 꺾은선", to_positions(&[(40.0, 280.0), (120.0, 60.0), (160.0, 280.0), (240.0, 60.0), (262.0, 280.0), (300.0, 60.0), (308.0, 280.0)]), 10.0, false, 13560.26),
+				("깎아 이은 선", to_positions(&[(40.0, 40.0), (340.0, 60.0), (40.0, 80.0)]), 10.0, false, 5650.66),
+				("별", star_positions, 12.0, true, 11312.78),
+				("차트", chart_positions, 3.0, false, 3669.51),
+				("긴 선 사이의 짧은 선", to_positions(&[(40.0, 40.0), (140.0, 40.0), (146.0, 44.0), (148.0, 52.0), (148.0, 200.0), (154.0, 206.0), (300.0, 240.0)]), 20.0, false, 8432.80),
+				("굵기가 변보다 큰 사각형", to_positions(&[(100.0, 100.0), (160.0, 100.0), (160.0, 116.0), (100.0, 116.0)]), 28.0, true, 3872.0),
+				("굵기가 반지름보다 큰 원", small_circle_positions, 30.0, true, 1960.52),
+			];
+			for (name, positions, size, is_closed, reference_area) in sharp_case_list {
+				let value_list = capture(&|graphic: &mut Graphic| {
+					graphic.set_stroke_color("rgba(255, 255, 255, 0.5)");
+					graphic.draw_polyline(&positions, size, is_closed);
+				});
+				assert!(value_list.iter().all(|value| *value <= 129), "{} 에 두 번 섞인 화소가 있음", name);
+				let area = value_list.iter().map(|value| *value as f64 / 128.0).sum::<f64>();
+				assert!((area - reference_area).abs() / reference_area < 0.015, "{} 의 넓이가 Canvas2D 와 같음: {} / {}", name, area, reference_area);
+			}
+			// 큰 둥근 모서리의 채운 넓이. (모서리마다 8 조각이면 이상적인 원보다 0.64% 작다)
+			let circle_value_list = capture(&|graphic: &mut Graphic| {
+				graphic.set_fill_color("#ffffff");
+				graphic.draw_round_rect(Rect::create(50.0, 10.0, 300.0, 300.0), 150.0);
+			});
+			let circle_area = circle_value_list.iter().map(|value| *value as f64 / 255.0).sum::<f64>();
+			let ideal_area = math::PI * 150.0 * 150.0;
+			assert!((circle_area - ideal_area).abs() / ideal_area < 0.0015, "큰 둥근 판의 넓이 {} / {}", circle_area, ideal_area);
+			assert_eq!(read_corner_segment_count(30.0), CORNER_SEGMENT_COUNT, "작은 모서리의 분할 수는 그대로");
+			// 선 차트의 그리는 사각형. (범위를 정하면 봉우리의 뾰족한 끝까지, 스스로 잡으면 선 두께의 5 배까지)
+			let mut chart_transform = NodeTransform::default();
+			chart_transform.set_content_size(Vector2::create(160.0, 60.0));
+			for (is_range_fixed, expected_values) in [(true, [-5.0, -123.224, 170.0, 188.224]), (false, [-21.0, -21.0, 202.0, 102.0])] {
+				let mut line_chart = crate::ui::uichart::UILineChart::new();
+				line_chart.set_max_sample_count(5);
+				line_chart.set_line_width(4.0);
+				if is_range_fixed {
+					line_chart.set_value_range(Some(0.0), Some(1.0));
+				}
+				line_chart.set_value_list(&[0.1, 3.0, 0.2, 0.3, 0.4]);
+				let chart_rect = line_chart.calculate_drawn_rect(&chart_transform, &mut graphic).unwrap();
+				let chart_values = [chart_rect.position.x, chart_rect.position.y, chart_rect.size.x, chart_rect.size.y];
+				assert!(chart_values.iter().zip(expected_values.iter()).all(|(value, expected): (&f64, &f64)| (value - expected).abs() < 0.001), "선 차트의 그리는 사각형 {:?} / {:?}", chart_values, expected_values);
+			}
 		}
 
 		/// UI 뒤 흐림 시험 바탕색. (원본 backdropblurchrome 과 같은 값)
@@ -10778,6 +11480,237 @@ mod tests {
 			graphic.set_text_render_mode(TextRenderMode::DistanceField);
 			graphic.set_text_render_mode(TextRenderMode::Inherit);
 			assert_eq!(graphic.get_text_render_mode(), TextRenderMode::DistanceField);
+		}
+
+		/// 훑은 줄의 획. (덮인 정도의 합인 폭, 중간 화소 수, 이어진 덩어리 수)
+		#[derive(Clone, Copy, Debug)]
+		struct StemMeasurement {
+			width: f64,
+			middle_count: usize,
+			run_count: usize,
+		}
+
+		//==============================================================================
+		/// 그림의 한 줄에서 획 재기.
+		//==============================================================================
+		fn measure_stem(pixels: &[u8], row: i32) -> StemMeasurement {
+			let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+			let mut stem_measurement = StemMeasurement { width: 0.0, middle_count: 0, run_count: 0 };
+			let mut is_previous_ink = false;
+			for pixel in pixels[row as usize * row_bytes..(row as usize + 1) * row_bytes].chunks_exact(4) {
+				stem_measurement.width += f64::from(pixel[0]) / 255.0;
+				stem_measurement.middle_count += usize::from(pixel[0] > 2 && pixel[0] < 253);
+				stem_measurement.run_count += usize::from(pixel[0] > 0 && !is_previous_ink);
+				is_previous_ink = pixel[0] > 0;
+			}
+			stem_measurement
+		}
+
+		//==============================================================================
+		/// 화소마다 가장 큰 차이.
+		//==============================================================================
+		fn read_maximum_difference(first: &[u8], second: &[u8]) -> u8 {
+			first.iter().zip(second.iter()).map(|(first, second)| first.abs_diff(*second)).max().unwrap_or(0)
+		}
+
+		//==============================================================================
+		/// 거리장 글자의 굵기와 부드러움: 굵기는 글자 크기에 대한 비율만큼 획 폭을 바꾸고, 부드러움은 폭은 두고 가장자리만 넓힌다. (원본 textweightchrome 과 같은 장면과 같은 기준)
+		/// - 폭이 바뀌는 양은 글꼴에 달리지 않아 두 엔진이 같은 값이어야 한다.
+		/// - 한계를 넘는 값, 바깥선, 여러 줄 글의 잉크 양, 다시 굽지 않기, 한 묶음, 묶지 않고 그리기, 셰이더 섞기, 구운 글자, 상태, 컴포넌트와 기하 캐시를 본다.
+		//==============================================================================
+		#[test]
+		fn distance_field_text_weight_and_softness_change_edges() {
+			let Some(font_source) = crate::platform::find_fallback_font_file("저", 400, false, false) else {
+				eprintln!("graphic: 한글 글꼴을 찾지 못해 건너뜀");
+				return;
+			};
+			let Some(mut graphic) = create_sized_test_graphic(TEXT_TARGET_WIDTH, TEXT_TARGET_HEIGHT) else {
+				return;
+			};
+			let text_string_texture_cache = graphic.get_text_string_texture_cache();
+			text_string_texture_cache.set_default_font(false, std::fs::read(&font_source.path).expect("font file")).expect("font");
+			text_string_texture_cache.set_system_font_fallback_enabled(true);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.0, 0.0));
+			let is_near = |actual: f64, expected: f64, tolerance: f64| (actual - expected).abs() <= tolerance;
+
+			// 굵은 I 의 획을 훑은 줄. (글자 크기 x 배율이 120 픽셀이면 155 번째 줄이 획의 가운데 높이다)
+			let draw_stem = |text_weight: f64, text_softness: f64, font_size: f64, scale: f64| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_text_weight(text_weight);
+					graphic.set_text_softness(text_softness);
+					graphic.set_fill_color(Color::white());
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_font_string(&format!("bold {font_size}px default"));
+					graphic.translate(100.0, 200.0);
+					graphic.scale(scale, scale);
+					graphic.draw_fill_text("I", 0.0, 0.0);
+				}
+			};
+			let mut measure = |text_weight: f64, text_softness: f64, font_size: f64, scale: f64, row: i32| {
+				let pixels = capture_text_scene(&mut graphic, &draw_stem(text_weight, text_softness, font_size, scale));
+				(measure_stem(&pixels, row), pixels)
+			};
+			let (plain_stem, _) = measure(0.0, 0.0, 120.0, 1.0, 155);
+			assert!(plain_stem.width > 10.0 && plain_stem.run_count == 1, "획 {plain_stem:?}");
+
+			// 굵기 0.025 는 120 픽셀 글자의 획을 3 픽셀 굵게 하고, 가장자리 폭은 그대로다. 같은 비율은 글자 크기를 따르고, 배율로 키운 글자도 같다.
+			let (heavy_stem, _) = measure(0.025, 0.0, 120.0, 1.0, 155);
+			let (thin_stem, _) = measure(-0.025, 0.0, 120.0, 1.0, 155);
+			assert!(is_near(heavy_stem.width - plain_stem.width, 3.0, 0.15), "굵기 0.025 {plain_stem:?} {heavy_stem:?}");
+			assert!(is_near(thin_stem.width - plain_stem.width, -3.0, 0.15), "굵기 -0.025 {plain_stem:?} {thin_stem:?}");
+			assert!(plain_stem.middle_count <= 4 && heavy_stem.middle_count <= 4 && thin_stem.middle_count <= 4, "중간 화소 {plain_stem:?} {heavy_stem:?} {thin_stem:?}");
+			let half_delta = measure(0.025, 0.0, 60.0, 1.0, 178).0.width - measure(0.0, 0.0, 60.0, 1.0, 178).0.width;
+			assert!(is_near(half_delta, 1.5, 0.15), "60 픽셀 글자의 획 폭 변화 {half_delta}");
+			let scaled_delta = measure(0.025, 0.0, 30.0, 4.0, 155).0.width - measure(0.0, 0.0, 30.0, 4.0, 155).0.width;
+			assert!(is_near(scaled_delta, 3.0, 0.15), "네 배로 키운 30 픽셀 글자의 획 폭 변화 {scaled_delta}");
+
+			// 부드러움 0.03 은 획 폭은 두고 양쪽 가장자리를 3.6 픽셀씩 넓힌다.
+			let (soft_stem, _) = measure(0.0, 0.03, 120.0, 1.0, 155);
+			assert!(is_near(soft_stem.width, plain_stem.width, 0.15) && (7..=11).contains(&soft_stem.middle_count), "부드러움 0.03 {plain_stem:?} {soft_stem:?}");
+
+			// 한계를 넘는 값은 멈춘다. (120 픽셀 글자의 한계 0.0385 는 4.63 픽셀, 굵기를 먼저 걸고 남은 거리만 부드럽게)
+			let (limit_stem, limit_stem_pixels) = measure(5.0, 0.0, 120.0, 1.0, 155);
+			let (limit_thin_stem, _) = measure(-5.0, 0.0, 120.0, 1.0, 155);
+			let (limit_soft_stem, _) = measure(0.0, 5.0, 120.0, 1.0, 155);
+			let (_, limit_both_pixels) = measure(5.0, 5.0, 120.0, 1.0, 155);
+			assert!(is_near(limit_stem.width - plain_stem.width, 4.63, 0.3) && limit_stem.run_count == 1 && limit_stem.middle_count <= 4, "한계를 넘는 굵기 {plain_stem:?} {limit_stem:?}");
+			assert!(is_near(limit_thin_stem.width - plain_stem.width, -4.63, 0.3) && limit_thin_stem.run_count == 1, "한계를 넘는 음수 굵기 {plain_stem:?} {limit_thin_stem:?}");
+			assert!(is_near(limit_soft_stem.width, plain_stem.width, 0.3) && limit_soft_stem.run_count == 1 && limit_soft_stem.middle_count <= 14, "한계를 넘는 부드러움 {plain_stem:?} {limit_soft_stem:?}");
+			assert!(read_maximum_difference(&limit_stem_pixels, &limit_both_pixels) <= 2, "굵기가 한계면 부드러움은 걸리지 않는다");
+
+			// 바깥선 8 픽셀을 깔고 글자를 얹은 획: 바깥 끝은 굵기만큼 나가고, 보이는 바깥선 폭은 그대로다. ((바깥선까지의 폭, 글자의 폭))
+			let mut measure_outline = |text_weight: f64| {
+				let pixels = capture_text_scene(&mut graphic, &move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(TextRenderMode::DistanceField);
+					graphic.set_text_weight(text_weight);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_font_string("bold 120px default");
+					graphic.set_stroke_color(Color::create(1.0, 0.0, 0.0, 1.0));
+					graphic.draw_stroke_text("I", 100.0, 200.0, 8.0);
+					graphic.set_fill_color(Color::white());
+					graphic.draw_fill_text("I", 100.0, 200.0);
+				});
+				let row_bytes = (TEXT_TARGET_WIDTH * 4) as usize;
+				pixels[155 * row_bytes..156 * row_bytes].chunks_exact(4).fold((0.0, 0.0), |(total_width, face_width), pixel| (total_width + f64::from(pixel[0]) / 255.0, face_width + f64::from(pixel[1]) / 255.0))
+			};
+			let (plain_total_width, plain_face_width) = measure_outline(0.0);
+			let outline_width = plain_total_width - plain_face_width;
+			assert!(is_near(outline_width, 8.0, 1.0), "보이는 바깥선 폭 둘 {outline_width}");
+			for (text_weight, expected) in [(0.025, 3.0), (-0.025, -3.0)] {
+				let (total_width, face_width) = measure_outline(text_weight);
+				assert!(is_near(total_width - plain_total_width, expected, 0.2), "굵기 {text_weight} 의 바깥선 바깥 끝 {plain_total_width} {total_width}");
+				assert!(is_near(total_width - face_width, outline_width, 0.2), "굵기 {text_weight} 의 보이는 바깥선 폭 {outline_width} {}", total_width - face_width);
+			}
+
+			// 여러 줄 글의 잉크 양은 굵기를 따르고, 부드러움은 크게 바꾸지 않는다. (distance_field_text_is_sharper_and_colored_right 와 같은 세 줄)
+			let draw_line_list = |text_render_mode: TextRenderMode, value_list: [[f64; 2]; 3]| {
+				move |graphic: &mut Graphic| {
+					graphic.set_text_render_mode(text_render_mode);
+					graphic.set_text_align(TextAlign::Left);
+					graphic.set_text_baseline(TextBaseline::Alphabetic);
+					graphic.set_fill_color(Color::white());
+					for (line_index, (font_size, text)) in [(18.4, "저장하기 Save 12"), (11.0, "손님이 바라는 것 28"), (14.0, "30,000 7/14 850")].iter().enumerate() {
+						graphic.set_text_weight(value_list[line_index][0]);
+						graphic.set_text_softness(value_list[line_index][1]);
+						graphic.push_state();
+						graphic.translate(20.37, 70.4 + line_index as f64 * 70.0);
+						graphic.scale(2.61, 2.61);
+						graphic.set_font_string(&format!("{font_size}px default"));
+						graphic.draw_fill_text(text, 0.0, 0.0);
+						graphic.pop_state();
+					}
+				}
+			};
+			let sum_ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|pixel| f64::from(pixel[0]) / 255.0).sum::<f64>();
+			let plain_ink = sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[0.0, 0.0]; 3])));
+			let baked_glyph_count = graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count;
+			let ink_ratio_list: Vec<f64> = [-0.03, -0.015, 0.015, 0.03].iter().map(|text_weight| sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[*text_weight, 0.0]; 3]))) / plain_ink).collect();
+			let soft_ink_ratio = sum_ink(&capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, [[0.0, 0.03]; 3]))) / plain_ink;
+			eprintln!("굵기에 따른 잉크 양 비율(-0.03, -0.015, 0.015, 0.03): {ink_ratio_list:.3?}, 부드러움 0.03: {soft_ink_ratio:.3}");
+			assert!(ink_ratio_list[0] < ink_ratio_list[1] - 0.05 && ink_ratio_list[1] < 0.95 && ink_ratio_list[2] > 1.05 && ink_ratio_list[3] > ink_ratio_list[2] + 0.05, "굵기에 따른 잉크 양 비율 {ink_ratio_list:?}");
+			assert!(soft_ink_ratio > 0.95 && soft_ink_ratio < 1.05, "부드러움의 잉크 양 비율 {soft_ink_ratio}");
+
+			// 글자마다 값이 달라도 한 묶음이고, 묶지 않고 그려도, 셰이더로 섞어도 같은 화소다. 어느 것도 다시 굽지 않는다.
+			let mixed_value_list = [[0.03, 0.0], [-0.01, 0.04], [0.0, 0.02]];
+			let draw_call_count = graphic.draw_call_count;
+			let mixed_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, mixed_value_list));
+			assert!(graphic.draw_call_count - draw_call_count <= 2, "값이 다른 세 줄 드로 콜 {}", graphic.draw_call_count - draw_call_count);
+			graphic.set_batching_enabled(false);
+			let unbatched_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::DistanceField, mixed_value_list));
+			graphic.set_batching_enabled(true);
+			assert!(read_maximum_difference(&mixed_pixels, &unbatched_pixels) <= 2, "묶지 않고 그린 것과의 차이");
+			let blend_pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+				graphic.set_blend_mode(BlendMode::Lighten);
+				draw_line_list(TextRenderMode::DistanceField, mixed_value_list)(graphic);
+			});
+			assert!(read_maximum_difference(&mixed_pixels, &blend_pixels) <= 2, "셰이더로 섞은 것과의 차이");
+			assert_eq!(graphic.get_text_string_texture_cache().read_atlas_statistics().baked_glyph_count, baked_glyph_count);
+
+			// 구운 글자는 그대로다.
+			let bitmap_pixels = capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap, [[0.0, 0.0]; 3]));
+			assert!(bitmap_pixels == capture_text_scene(&mut graphic, &draw_line_list(TextRenderMode::Bitmap, mixed_value_list)), "구운 글자는 그대로");
+
+			// 상태에 들고, 유한하지 않은 값은 바꾸지 않고, 부드러움의 음수는 0 이다.
+			graphic.set_text_weight(0.01);
+			graphic.set_text_softness(0.02);
+			graphic.push_state();
+			graphic.set_text_weight(0.03);
+			graphic.set_text_softness(-1.0);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.03, 0.0));
+			graphic.pop_state();
+			graphic.set_text_weight(f64::NAN);
+			graphic.set_text_softness(f64::INFINITY);
+			assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (0.01, 0.02));
+			graphic.set_text_weight(0.0);
+			graphic.set_text_softness(0.0);
+
+			// 컴포넌트: None 이면 Graphic 값을 따르고, 정하면 그 값이 대신한다. 값을 바꾸거나 자리를 옮겨도 기하 캐시가 옛 값을 쓰지 않는다.
+			let mut transform = NodeTransform::default();
+			transform.set_content_size(Vector2::create(200.0, 160.0));
+			let mut capture_component = |component: &mut dyn Component, graphic_weight: f64, offset: f64| {
+				let component = std::cell::RefCell::new(component);
+				let pixels = capture_text_scene(&mut graphic, &|graphic: &mut Graphic| {
+					graphic.set_text_weight(graphic_weight);
+					graphic.translate(100.0 + offset, 75.0);
+					graphic.draw_component(&mut **component.borrow_mut(), &transform);
+					assert_eq!((graphic.get_text_weight(), graphic.get_text_softness()), (graphic_weight, 0.0));
+				});
+				measure_stem(&pixels, 155)
+			};
+			macro_rules! check_component {
+				($component:expr, $name:literal, $text:literal) => {
+					let mut component = $component;
+					assert_eq!((component.get_text_weight(), component.get_text_softness()), (None, None));
+					component.set_text($text);
+					component.set_font_size(120.0);
+					component.set_bold(true);
+					component.set_text_color(Color::white());
+					component.set_text_render_mode(TextRenderMode::DistanceField);
+					let plain_stem = capture_component(&mut component, 0.0, 0.0);
+					assert!(plain_stem.width > 10.0, "{} 의 획 {plain_stem:?}", $name);
+					let inherited_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(inherited_stem.width - plain_stem.width, 3.0, 0.15), "{} 이 따른 Graphic 굵기 {plain_stem:?} {inherited_stem:?}", $name);
+					component.set_text_weight(Some(-0.025));
+					let own_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(own_stem.width - plain_stem.width, -3.0, 0.15), "{} 의 제 굵기 {plain_stem:?} {own_stem:?}", $name);
+					// 옮긴 첫 프레임과 멈춘 프레임. (기하 캐시가 정점을 떠 두지 않는 길과 떠 두는 길)
+					for _ in 0..3 {
+						let moved_stem = capture_component(&mut component, 0.025, 17.0);
+						assert!(is_near(moved_stem.width - plain_stem.width, -3.0, 0.15), "{} 을 옮긴 뒤의 굵기 {plain_stem:?} {moved_stem:?}", $name);
+					}
+					component.set_text_weight(Some(0.0));
+					component.set_text_softness(Some(0.03));
+					assert_eq!((component.get_text_weight(), component.get_text_softness()), (Some(0.0), Some(0.03)));
+					let soft_stem = capture_component(&mut component, 0.025, 0.0);
+					assert!(is_near(soft_stem.width, plain_stem.width, 0.15) && (7..=11).contains(&soft_stem.middle_count), "{} 의 부드러움 {plain_stem:?} {soft_stem:?}", $name);
+				};
+			}
+			check_component!(crate::core::component::text::Text::new(), "Text", "I");
+			check_component!(crate::core::component::richtext::RichText::new(), "RichText", "<b>I</b>");
+			check_component!(crate::ui::uilabel::UILabel::new(), "UILabel", "I");
 		}
 
 		/// 묶음 CPU 배열은 사각형 512 개로 시작해 모자라면 한도(8192)까지 두 배씩 늘고, 늘려도 쌓인 정점은 그대로다. (원본 ensureBatchVertexCapacity 와 같은 내용)

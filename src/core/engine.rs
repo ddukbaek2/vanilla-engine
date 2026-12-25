@@ -62,6 +62,7 @@ use crate::core::scene::{Scene, SceneId};
 use crate::core::task::{self, EngineContext, Promise, PromiseResolver, SceneContext, TaskExecutor, TaskHandle};
 use crate::core::timemanager::TimeManager;
 use crate::core::viewmanager::{ViewManager, ViewScaleMode};
+use crate::platform::service::{PlatformService, PlatformServiceError};
 use crate::platform::{self, PlatformWindow};
 use crate::resource::audioasset::AudioAsset;
 use crate::resource::fontasset::FontLoadHandle;
@@ -72,7 +73,7 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 3);
+const ENGINE_VERSION: Version = Version::create(0, 4, 4);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
 pub(crate) const DEFAULT_ENGINE_TITLE: &str = "vanilla-engine";
@@ -173,7 +174,7 @@ pub struct EngineConfiguration {
 	/// 웹에서 끄면 캔버스의 CSS 크기(style 의 width, height)는 게임(페이지)이 정한다. 페이지가 CSS 크기를 주지 않았으면(보이는 크기가 화소 수를 따라가면) 엔진이 처음 읽은 크기를 CSS 크기로 넣어 고정한다. (화소 수를 맞출 때마다 화면 배율만큼 자라지 않게, 원본과 같다)
 	pub auto_resize_on_window_resize: bool,
 	/// 프레임이 끝난 뒤에도 그린 것을 캔버스에 남긴다. (원본 WebGL 컨텍스트 옵션 preserveDrawingBuffer, 켜면 프레임 첫머리에 색을 비우지 않아 지난 프레임 그림 위에 그린다.
-	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/desktop/preserveddrawingbuffer.rs)
+	/// 웹은 컨텍스트 옵션으로 넘기고, 데스크탑은 다 그린 프레임을 떠 두었다가 다음 프레임 첫머리에 되그린다. platform/nativeframe/preserveddrawingbuffer.rs)
 	pub preserve_drawing_buffer: bool,
 	/// 캔버스(기본 프레임 버퍼)의 멀티샘플 안티에일리어싱(MSAA)을 켤지. (원본 antialias, 기본 true, 생성 때 정한다)
 	/// - 끄면 도형과 3D 의 가장자리가 계단져 보이는 대신 고해상도 모바일에서 프레임마다 드는 리졸브 비용이 빠진다.
@@ -313,6 +314,8 @@ pub enum PageEvent {
 	FullscreenEntered,
 	/// 전체 화면에서 나옴. (set_window_mode(WindowMode::Windowed), 사용자가 Esc 나 운영체제 단추로 나감)
 	FullscreenExited,
+	/// 플랫폼 서비스에 로그인한 사용자가 게임 밖에서 바뀜. (로그아웃, 다른 사용자로 바뀜, PlatformService::take_user_changed. 지금 사용자는 PlatformService::get_signed_in_user)
+	UserChanged,
 }
 
 /// 페이지 이벤트 리스너. (엔진은 약한 참조로 들어, 리스너를 버리면 더 부르지 않는다)
@@ -462,6 +465,8 @@ pub struct Engine {
 	pub(crate) frame_number: Cell<u64>,
 	version: Version,
 	is_exit_requested: Cell<bool>,
+	/// 플랫폼 서비스. (끼우지 않았으면 None, set_platform_service)
+	platform_service: RefCell<Option<Box<dyn PlatformService>>>,
 	/// 그래픽. (플랫폼이 GL 컨텍스트를 만든 뒤 attach_graphic 으로 넣는다. 그리기 함수와 with_graphic 에 내어 준 동안은 비어 있다)
 	graphic: RefCell<Option<Graphic>>,
 	/// 재고 있는 GPU 처리량. (없으면 None, measure_gpu_throughput)
@@ -561,6 +566,7 @@ impl Engine {
 			frame_number: Cell::new(0),
 			version: ENGINE_VERSION,
 			is_exit_requested: Cell::new(false),
+			platform_service: RefCell::new(None),
 			gpu_throughput_measurement: RefCell::new(None),
 			has_loop_started: Cell::new(false),
 			is_capture_time_step_fixed: Cell::new(is_capture_mode),
@@ -1161,7 +1167,7 @@ impl Engine {
 	pub fn resolve_asset_path(&self, relative_path: &str) -> PathBuf {
 		for asset_directory_path in &self.engine_configuration.borrow().asset_directory_paths {
 			let candidate_path = asset_directory_path.join(relative_path);
-			if candidate_path.exists() {
+			if crate::platform::assetfile::has_file(&candidate_path) {
 				return candidate_path;
 			}
 		}
@@ -1465,6 +1471,94 @@ impl Engine {
 	pub fn exit_application(&self) {
 		self.is_exit_requested.set(true);
 		platform::exit_application();
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 끼우기. (출시처와 기기의 계정, 도전 과제, 클라우드 세이브)
+	/// - 앞에 끼운 것이 있으면 먼저 끝낸다. 시작에 실패하면 끼우지 않고, 게임은 플랫폼 서비스 없이 그대로 돈다.
+	/// - 끼운 것은 프레임마다 갱신되고, 데스크탑은 창이 닫힐 때 엔진이 끝낸다.
+	///
+	/// # 인자
+	/// - `platform_service`: 끼울 플랫폼 서비스.
+	///
+	/// # 돌려줌
+	/// 시작했으면 Ok(()). 못 했으면 Err(까닭).
+	///
+	/// # 예제
+	/// 직접 지은 플랫폼 서비스 끼우기
+	/// ```rust,no_run
+	/// use vanilla::{Engine, PlatformService};
+	///
+	/// struct StorePlatformService;
+	///
+	/// impl PlatformService for StorePlatformService {
+	/// 	fn get_name(&self) -> &str {
+	/// 		"store"
+	/// 	}
+	/// }
+	///
+	/// fn attach(engine: &Engine) {
+	/// 	if let Err(error) = engine.set_platform_service(Box::new(StorePlatformService)) {
+	/// 		println!("{}", error);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_platform_service(&self, mut platform_service: Box<dyn PlatformService>) -> Result<(), PlatformServiceError> {
+		self.remove_platform_service();
+		platform_service.initialize()?;
+		*self.platform_service.borrow_mut() = Some(platform_service);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 빼기. (끝내고 버린다, 끼운 것이 없으면 아무것도 하지 않는다)
+	//==============================================================================
+	pub fn remove_platform_service(&self) {
+		let platform_service = self.platform_service.borrow_mut().take();
+		if let Some(mut platform_service) = platform_service {
+			platform_service.shutdown();
+		}
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 갱신. (프레임마다 한 번. 로그인한 사용자가 게임 밖에서 바뀌었으면 PageEvent::UserChanged 를 알린다)
+	//==============================================================================
+	pub(crate) fn update_platform_service(&self) {
+		let is_user_changed = self.with_platform_service(|platform_service| {
+			platform_service.update();
+			platform_service.take_user_changed()
+		});
+		// 리스너가 서비스를 빌릴 수 있게 놓은 뒤에 알린다.
+		if is_user_changed == Some(true) {
+			self.dispatch_page_event(PageEvent::UserChanged);
+		}
+	}
+
+	//==============================================================================
+	/// 플랫폼 서비스 쓰기. (함수 안에서는 플랫폼 서비스를 다시 꺼내지 않는다)
+	///
+	/// # 인자
+	/// - `service_function`: 끼운 플랫폼 서비스를 받을 함수.
+	///
+	/// # 돌려줌
+	/// 함수가 돌려준 값. (끼운 것이 없으면 None)
+	///
+	/// # 예제
+	/// 도전 과제 풀기
+	/// ```rust,no_run
+	/// use vanilla::Engine;
+	///
+	/// fn unlock(engine: &Engine) {
+	/// 	engine.with_platform_service(|service| {
+	/// 		service.set_achievement_progress("1", 100);
+	/// 	});
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn with_platform_service<R>(&self, service_function: impl FnOnce(&mut dyn PlatformService) -> R) -> Option<R> {
+		let mut platform_service = self.platform_service.borrow_mut();
+		platform_service.as_mut().map(|platform_service| service_function(platform_service.as_mut()))
 	}
 
 	//==============================================================================
@@ -1891,7 +1985,7 @@ impl Engine {
 				];
 				for (weight, font_paths) in path_font_list {
 					for (path_index, font_path) in font_paths.iter().enumerate() {
-						if !font_path.exists() {
+						if !crate::platform::assetfile::has_file(font_path) {
 							continue;
 						}
 						let source = FontFileSource {
@@ -1908,7 +2002,7 @@ impl Engine {
 			}
 			else {
 				for font_path in engine_configuration.fallback_font_paths.iter() {
-					if font_path.exists() {
+					if crate::platform::assetfile::has_file(font_path) {
 						text_string_texture_cache.add_fallback_font_candidate(font_path.clone());
 					}
 				}
@@ -2124,6 +2218,13 @@ impl Engine {
 	#[track_caller]
 	pub fn get_graphic(&self) -> Option<Ref<'_, Graphic>> {
 		Ref::filter_map(crate::core::globalengine::borrow_engine_field(&self.graphic, "Engine::get_graphic", "그래픽"), |graphic| graphic.as_ref()).ok()
+	}
+
+	//==============================================================================
+	/// 빌릴 수 있을 때만 그래픽 읽기. (붙이기 전이거나, 인자로 내어 준 동안이거나, 고치려고 빌린 동안이면 None, 패닉하지 않는다)
+	//==============================================================================
+	pub(crate) fn read_available_graphic<R>(&self, graphic_function: impl FnOnce(&Graphic) -> R) -> Option<R> {
+		self.graphic.try_borrow().ok()?.as_ref().map(graphic_function)
 	}
 
 	//==============================================================================
@@ -3857,6 +3958,9 @@ impl EngineRunner {
 				crate::core::modaldialog::tick_modal_dialog(engine, &|text: &str| crate::core::modaldialog::measure_field_text_width(measure_graphic, text), time_delta);
 			});
 		}
+
+		// 플랫폼 서비스. (끝난 일의 Promise 를 풀어, 기다리던 작업이 바로 아래 폴링에서 이어 간다)
+		self.engine.update_platform_service();
 
 		// 깨어난 작업 폴링. (await 다음 줄이 이번 프레임의 시간과 입력을 보고, 바꾼 것이 이번 프레임에 그려진다. 그래픽은 엔진에 있어 with_graphic 이 받는다)
 		if !is_modal_dialog_open {

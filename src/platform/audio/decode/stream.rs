@@ -33,7 +33,7 @@ impl StreamMedia {
 	fn open_media_source(&self) -> Result<Box<dyn symphonia::core::io::MediaSource>, String> {
 		match self {
 			StreamMedia::File(path) => {
-				let file = std::fs::File::open(path).map_err(|error| format!("{}", error))?;
+				let file = crate::platform::assetfile::open_file(path).map_err(|error| format!("{}", error))?;
 				Ok(Box::new(file))
 			}
 			StreamMedia::Bytes(bytes) => {
@@ -79,7 +79,7 @@ pub(crate) fn read_stream_header(stream_media: &StreamMedia) -> Result<StreamHea
 	// 다듬기 계획은 컨테이너 바이트(WebM 블록, MP4 상자, Ogg 쪽)를 본다. 파일이면 여기서만 읽고 놓는다.
 	let bytes: Arc<[u8]> = match stream_media {
 		StreamMedia::File(path) => {
-			Arc::from(std::fs::read(path).map_err(|error| format!("{}", error))?)
+			Arc::from(crate::platform::assetfile::read_file(path).map_err(|error| format!("{}", error))?)
 		}
 		StreamMedia::Bytes(bytes) => {
 			bytes.clone()

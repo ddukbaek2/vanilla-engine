@@ -550,6 +550,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Box2D (experimental module)
 
 - `src/experimental/physics2d/` and `src/experimental/spatial/dynamictree.rs`: the 2D physics and the dynamic AABB tree follow Box2D (soft step solver, tree insertion and rotation).
+- `src/experimental/physics3d/` and `src/experimental/spatial/dynamictree3d.rs`: the 3D physics uses the same step order, soft constraints and tree as the 2D ones above. Its shapes, collision and joints are written for this engine.
 
 ````text
 MIT License
@@ -588,7 +589,7 @@ No notice is required for these. They are listed so that the origin of the code 
 - The environment BRDF fit of `src/graphics3d/humanskinrenderer.rs` and the shader hash above are written for this engine. (The split sum integral is fitted by the engine's own least squares, not taken from another fit)
 ### Example assets (examples/assets/ancientmountain, toonshading, timelineshowcase, tilemapshowcase)
 
-The `ancientmountain`, `modelviewer`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase`, `scenedocument` and `tilemapshowcase` examples read the files below from the examples/assets folder of this repository (copied from the examples of the original vanilla.js repository, and also kept there with the same notice). They are not part of the engine crate, the published package or any build. Their sources are:
+The `ancientmountain`, `modelviewer`, `scene3d`, `toonshowcase`, `toonshading`, `timelineshowcase`, `loadingshowcase`, `scenedocument` and `tilemapshowcase` examples read the files below from the examples/assets folder of this repository (copied from the examples of the original vanilla.js repository, and also kept there with the same notice). They are not part of the engine crate, the published package or any build. Their sources are:
 
 | Files | Source | License |
 | --- | --- | --- |

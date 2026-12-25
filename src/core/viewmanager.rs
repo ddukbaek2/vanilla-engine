@@ -8,7 +8,7 @@
 //! - 렌더 배율 상한(set_max_render_pixel_ratio): 원본과 같이 값만 적고(같은 값이면 하지 않는다) is_view_rect_pending 을 세운다.
 //!   다음 프레임 첫머리에 창 크기 바뀜과 같은 길(Engine::resize)로 상한을 건 배율로 다시 맞추고, calculate_view_rect 가 내린다.
 //!   (프레임 가운데에서 캔버스 크기를 바꾸면 그 프레임이 까맣다) 웹은 캔버스 드로잉 버퍼를 줄이고,
-//!   데스크탑은 기본 프레임버퍼의 왼쪽 아래에 줄인 크기로 그린 뒤 창 크기로 늘인다. (platform/desktop/renderscaler.rs)
+//!   데스크탑은 기본 프레임버퍼의 왼쪽 아래에 줄인 크기로 그린 뒤 창 크기로 늘인다. (platform/nativeframe/renderscaler.rs)
 //! - 세이프 에어리어 인셋(get_safe_area_insets, set_safe_area_override)은 원본 { top, right, bottom, left } 처럼 이름 붙은 칸을 가진 SafeAreaInsets 다.
 //!   주소의 ?safeArea=위,오른쪽,아래,왼쪽 자리는 데스크탑에서 환경 변수 VANILLA_SAFE_AREA=위,오른쪽,아래,왼쪽 이다.
 //!   CSS env(safe-area-inset-*) 는 웹에서 읽고 데스크탑은 0 이다. 크롬 데스크탑도 0 이다. (0 이 아닌 값은 안드로이드에서만 들어온다, platform/desktop.rs read_safe_area_insets)
@@ -536,7 +536,7 @@ impl ViewManager {
 	/// - 같은 값이면 아무것도 하지 않는다. 바뀌면 값만 적고 is_view_rect_pending 을 세운다.
 	/// - 캔버스 크기는 다음 프레임 머리에서 창 크기 바뀜과 같은 길(Engine::resize)로 맞춘다. (씬도 화면 영역이 바뀐 것을 받는다)
 	///   프레임 가운데(tick, draw)에서 캔버스 크기를 바꾸면 그리기 버퍼가 비워지는데 그 프레임은 앞서 맞춘 뷰포트로 그려 한 프레임이 까맣다.
-	/// - 웹은 캔버스 드로잉 버퍼를 줄이고, 데스크탑은 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (desktop/renderscaler.rs)
+	/// - 웹은 캔버스 드로잉 버퍼를 줄이고, 데스크탑은 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (nativeframe/renderscaler.rs)
 	/// - 부르면 품질 항목 MaxRenderPixelRatio 를 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자

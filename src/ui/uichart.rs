@@ -16,6 +16,7 @@ use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::Graphic;
 use crate::core::node::worldnode::NodeTransform;
+use crate::core::polylinestroke::MITER_MINIMUM_COSINE;
 
 //==============================================================================
 /// 라인 차트.
@@ -302,14 +303,18 @@ impl Component for UILineChart {
 
 	//==============================================================================
 	/// 그리는 사각형. (원본 UILineChart.calculateDrawnRect)
-	/// - 내용 영역에 선 두께만큼 넓힌 것. 값 범위를 정했으면 범위 밖 값이 놓이는 높이까지. (범위 밖 값의 선은 내용 영역 밖에 그린다)
+	/// - 내용 영역에 선 두께만큼 넓힌 것. 많이 꺾인 곳은 뾰족한 끝까지 보고, 범위를 스스로 잡으면 값이 바뀌어도 다시 셈하지 않으므로 뾰족한 끝이 닿을 수 있는 데까지(선 두께의 5 배, miterLimit 10) 본다.
+	/// - 값 범위를 정했으면 범위 밖 값이 놓이는 높이까지. (범위 밖 값의 선은 내용 영역 밖에 그린다)
 	//==============================================================================
 	fn calculate_drawn_rect(&mut self, transform: &NodeTransform, _graphic: &mut Graphic) -> Option<Rect> {
 		let content_size = transform.get_content_size();
 		let width = content_size.x;
 		let height = content_size.y;
+		let mut minimum_x = width.min(0.0);
+		let mut maximum_x = width.max(0.0);
 		let mut minimum_y = height.min(0.0);
 		let mut maximum_y = height.max(0.0);
+		let mut margin = (self.line_width * 5.0).max(1.0) + 1.0;
 		if self.value_list.len() >= 2 && (self.min_value.is_some() || self.max_value.is_some()) {
 			let mut low_value = self.value_list[0];
 			let mut high_value = self.value_list[0];
@@ -324,9 +329,34 @@ impl Component for UILineChart {
 			let high_y = height - (high_value - range_low_value) / value_range * (height - 4.0) - 2.0;
 			minimum_y = minimum_y.min(low_y).min(high_y);
 			maximum_y = maximum_y.max(low_y).max(high_y);
+			margin = self.line_width.max(1.0) + 1.0;
+
+			// 90 도 넘게 꺾인 곳의 뾰족한 끝. (그 밖은 선 두께 안이다)
+			let mut points = std::mem::take(&mut self.point_buffer);
+			self.fill_points(width, height, &mut points);
+			for point_list in points.windows(3) {
+				let [previous_point, point, next_point] = [point_list[0], point_list[1], point_list[2]];
+				let previous_x = point.x - previous_point.x;
+				let previous_y = point.y - previous_point.y;
+				let next_x = next_point.x - point.x;
+				let next_y = next_point.y - point.y;
+				let previous_length = (previous_x * previous_x + previous_y * previous_y).sqrt();
+				let next_length = (next_x * next_x + next_y * next_y).sqrt();
+				let cosine = (previous_x * next_x + previous_y * next_y) / (previous_length * next_length);
+				if !(MITER_MINIMUM_COSINE..0.0).contains(&cosine) {
+					continue;
+				}
+				let scale = self.line_width * 0.5 / (1.0 - cosine * cosine).sqrt();
+				let tip_x = point.x + (previous_x / previous_length - next_x / next_length) * scale;
+				let tip_y = point.y + (previous_y / previous_length - next_y / next_length) * scale;
+				minimum_x = minimum_x.min(tip_x);
+				maximum_x = maximum_x.max(tip_x);
+				minimum_y = minimum_y.min(tip_y);
+				maximum_y = maximum_y.max(tip_y);
+			}
+			self.point_buffer = points;
 		}
-		let margin = self.line_width.max(1.0) + 1.0;
-		Some(Rect::create(width.min(0.0) - margin, minimum_y - margin, width.abs() + margin * 2.0, maximum_y - minimum_y + margin * 2.0))
+		Some(Rect::create(minimum_x - margin, minimum_y - margin, maximum_x - minimum_x + margin * 2.0, maximum_y - minimum_y + margin * 2.0))
 	}
 
 	//==============================================================================

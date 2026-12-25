@@ -110,7 +110,7 @@ pub use crate::core::reflection::{FromReflectValue, Reflect, ReflectedGetter, Re
 pub use vanilla_engine_macros::reflect;
 pub use crate::core::engine::{Engine, EngineConfiguration, GpuThroughput};
 pub use crate::core::colorspace::ColorSpace;
-pub use crate::core::qualitysettings::{FrontHairShadowPath, QualityChangeListener, QualityDeviceLimits, QualityItem, QualityLevel, QualityListenerId, QualitySettings, QualityValue, QualityValues, ScreenMsaaPath, ScreenMsaaResolvePath, ShadowFilter};
+pub use crate::core::qualitysettings::{AmbientOcclusionMethod, FrontHairShadowPath, QualityChangeListener, QualityDeviceLimits, QualityItem, QualityLevel, QualityListenerId, QualitySettings, QualityValue, QualityValues, ScreenMsaaPath, ScreenMsaaResolvePath, ShadowFilter};
 pub use crate::core::globalengine::EngineAccessError;
 pub use crate::core::engine::{PageEvent, PageEventListener, WindowMode, GraphicContextEvent, GraphicContextEventListener, GraphicError, GraphicErrorKind, GraphicErrorListener};
 pub use crate::core::modaldialog::{ModalDialogHandle, ModalDialogKind, ModalDialogResult};
@@ -121,8 +121,24 @@ pub use crate::core::fullscreenpass::FullscreenPass;
 pub use crate::core::gamepadmanager::{Gamepad, GamepadAnalogStickCode, GamepadButton, GamepadButtonCode, GamepadInputCallback, GamepadInputType, GamepadManager, GamepadTriggerCode};
 pub use crate::core::graphic::{BlendMode, GeometryKey, GeometryKeyValue, Graphic, TextAlign, TextBaseline};
 pub use crate::core::glcontext::GlContext;
+/// GL 객체 손잡이 타입 모음이다. 공개 함수의 인자와 돌려줌에 나오는 이 타입들을 게임이 glow 를 따로 의존하지 않고도 구조체에 담을 수 있게 엔진 뿌리에서 내보낸다.
+///
+/// # 예제
+/// ```
+/// use vanilla::GlTexture;
+///
+/// struct TextureHolder {
+/// 	texture: Option<GlTexture>,
+/// }
+///
+/// let holder = TextureHolder { texture: None };
+/// assert!(holder.texture.is_none());
+/// ```
+pub use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlShader, GlTexture, GlUniformLocation, GlVertexArray};
+pub use crate::graphics3d::GlRenderbuffer;
 pub use crate::core::gpumemorytracker::{GpuMemoryKind, GpuMemoryKindUsage, GpuMemoryOwnerUsage, GpuMemoryUsage};
 pub use crate::core::frameprofiler::{FrameProfile, FrameTimeStatistics, GpuScopeProfile, FRAME_PROFILE_FRAME_COUNT, FRAME_PROFILE_ROOT_SCOPE_NAME};
+pub use crate::core::compressedtexture::{CompressedTexture, CompressedTextureFormat};
 pub use crate::core::image::Image;
 pub use crate::core::canvas2d::{Canvas2D, CanvasFillRule, CanvasGradient, CanvasGradientKind, CanvasImageSource, CanvasLineCap, CanvasLineJoin, CanvasMatrix, CanvasPattern, CanvasPatternRepetition, CanvasRadius, CanvasStyle, CanvasTextAlign, CanvasTextBaseline, ImageData, Path2D};
 pub use crate::core::inputmanager::{InputManager, KeyCode, MouseButton, TouchPoint};
@@ -145,21 +161,39 @@ pub use crate::effect::shadersprite::{ShaderSprite, ShaderSpriteEffect};
 pub use crate::effect::trailrenderer::TrailRenderer;
 pub use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
 pub use crate::graphics3d::bloomeffect::BloomEffect;
-pub use crate::graphics3d::material::{ImageDescription, ImageDescriptionLoadFuture, ImageDescriptionOptions, ImageSource, Material, MaterialDescription};
-pub use crate::graphics3d::materialbase::{CullMode, IndirectSource, MaterialBase};
+pub use crate::graphics3d::legacylitmaterial::LegacyLitMaterial;
+pub use crate::graphics3d::litmaterial::{ImageDescription, ImageDescriptionLoadFuture, ImageDescriptionOptions, ImageSource, LitMaterial, LitMaterialOptions, MaterialDescription};
+pub use crate::graphics3d::skinmaterial::{SkinMaterial, SkinMaterialOptions};
+pub use crate::graphics3d::material::Material;
+pub use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};
+pub use crate::graphics3d::materialbase::{CullMode, IndirectSource, MaterialBase, MeshMaterial};
+pub use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
+pub use crate::graphics3d::texturestreaming::TextureStreaming;
 pub use crate::graphics3d::shader::{IndirectMode, Shader, ShaderComposeFunction, ShaderDescription, ShaderLibrary, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler, SHADER_MAXIMUM_SAMPLERS};
-pub use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+pub use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions, EnvironmentSource};
+pub use crate::graphics3d::hdrimage::HdrImage;
+pub use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
+pub use crate::graphics3d::probecapture::ProbeCaptureView;
+pub use crate::graphics3d::reflectionprobe::{ReflectionProbe, ReflectionProbeDebugArrays, ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
+pub use crate::graphics3d::proceduralsky::{ProceduralSky, ProceduralSkySun};
+pub use crate::graphics3d::sphericalharmonics::{SphericalHarmonics, SPHERICAL_HARMONICS_COEFFICIENT_COUNT};
+pub use crate::graphics3d::lightbakescene::{LightBakeLightOptions, LightBakeMaterial, LightBakeModel, LightBakeObjectOptions, LightBakeProbeOptions, LightBakeScene, LightBakeSettings};
+pub use crate::graphics3d::lightenvironment::{LightBakeMode, LightEnvironment, LightFog, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+pub use crate::graphics3d::hairshadow::HairShadowSettings;
+pub use crate::graphics3d::lightmap::{Lightmap, LightmapBake};
 pub use crate::graphics3d::shaderprogramcache::{ShaderPendingBuild, ShaderProgramCache, ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmGroup, ShaderProgramPrewarmSource, SHADER_PREWARM_FINISH_PER_STEP, SHADER_PREWARM_TIME_BUDGET};
 pub use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
-pub use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowAtlasTile, ShadowMap, ShadowUpdateMode, DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS, SHADOW_PCSS_GLSL, read_point_light_shadow_far, read_point_light_shadow_near, read_shadow_filter_radius, read_shadow_filter_settings};
-pub use crate::graphics3d::skinnedmodel::{AnimationClip, AnimationPath, Drawable, MeshDescription, MorphTarget, Skin, SkinnedModel, SkinnedModelNode, MORPH_TARGET_MAXIMUM};
+pub use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowAtlasLight, ShadowAtlasLightSource, ShadowAtlasTile, ShadowMap, ShadowUpdateMode, DEFAULT_SHADOW_ATLAS_RESOLUTION, DEFAULT_SHADOW_ATLAS_TILE_RESOLUTION, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, SHADOW_ATLAS_MAXIMUM_LIGHTS, SHADOW_PCSS_GLSL, read_point_light_shadow_far, read_point_light_shadow_near, read_shadow_filter_radius, read_shadow_filter_settings};
+pub use crate::graphics3d::skinnedmodel::{AnimationClip, AnimationInterpolation, AnimationPath, Drawable, MeshDescription, MorphTarget, Skin, SkinnedModel, SkinnedModelNode, MORPH_TARGET_MAXIMUM};
 pub use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
+pub use crate::graphics3d::skinnedmodelmesh::{DrawableKey3D, DrawableOptions3D};
 pub use crate::graphics3d::skinnedmodelrenderer::{SkinnedModelRenderer, MORPH_GLSL};
 pub use crate::graphics3d::jointblock::{JOINT_BLOCK_GLSL, JOINT_BLOCK_MAXIMUM};
 pub use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
-pub use crate::graphics3d::toon::glbmeshreader::{adjust_bones, read_animation_swing, read_glb_arrays, read_glb_arrays_with_options, read_glb_node_arrays, read_glb_node_arrays_with_options, read_glb_node_infos, write_skin_pose, BoneModifier, BoneModifyMode, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonGlbReadOptions, ToonNodeInfo, ToonOutlineOptions, ToonPartArrays, ToonPoseAdjust, ToonPoseBlend, ToonSkeleton, ToonSkeletonNode, ToonSwingScales, ToonVertexColorUsage};
+pub use crate::graphics3d::subsurfacescatteringpass::SubsurfaceScatteringSettings;
+pub use crate::graphics3d::toon::glbmeshreader::{adjust_bones, read_animation_swing, read_glb_arrays, read_glb_arrays_with_options, read_glb_node_arrays, read_glb_node_arrays_with_options, read_glb_node_infos, write_skin_pose, BoneModifier, BoneModifyMode, ToonAnimation, ToonAnimationChannel, ToonChannelPath, ToonGlbReadOptions, ToonNodeInfo, ToonOutlineOptions, ToonPartArrays, ToonPoseAdjust, ToonPoseBlend, ToonSkeleton, ToonSkeletonNode, ToonSwingScales, ToonVertexColorChannel, ToonVertexColorUsage};
 pub use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_lathe_geometry, create_octahedron_geometry, create_part_matrix, create_rounded_box_geometry, create_sphere_geometry, create_torus_geometry, read_color_values, MeshBuilder, ToonGeometry, ToonMeshArrays, ToonPartOptions, ToonQuad, DEFAULT_OUTLINE_WIDTH, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
-pub use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, AfterPostProcessCallback, AmbientOcclusionSettings, CapsuleOcclusion, ColorLookup, ColorLookupStripPixels, GlareSettings, OcclusionCapsule, PostProcessStack, PostProcessStackOptions, PostProcessStackPrewarmOptions, ToneMapping};
+pub use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, AfterPostProcessCallback, AmbientOcclusionSettings, CapsuleOcclusion, ColorLookup, ColorLookupStripPixels, DepthRimSettings, GlareSettings, OcclusionCapsule, PostProcessStack, PostProcessStackOptions, PostProcessStackPrewarmOptions, ToneMapping};
 pub use crate::graphics3d::toon::toonpostprocess::ToonPostProcess;
 pub use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonFrameStatistics, ToonInstance, ToonProgramPrewarm, ToonProgramPrewarmOptions, ToonRenderer, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT, TOON_MAXIMUM_JOINTS, TOON_MAXIMUM_MORPH_TARGETS};
 pub use crate::misc::beepplayer::{BeepPlayer, BeepTone, BeepWaveform};
@@ -237,10 +271,13 @@ pub use crate::core::gamepadmanager::{read_gamepad_kind, GamepadKind};
 pub use crate::graphics3d::camera3d::{Camera3D, ProjectedPoint};
 pub use crate::graphics3d::camerashake::{create_offset_view_matrix, CameraShake, CameraShakeOffset, CameraShakeOptions};
 pub use crate::graphics3d::lodgroup::{LodFadeMode, LodGroup, LodLevel};
-pub use crate::graphics3d::drawqueue3d::{DrawPassCallback3D, DrawQueue3D, DrawStage3D};
+pub use crate::graphics3d::drawqueue3d::{DrawPassCallback3D, DrawQueue3D, DrawStage3D, ShadowCasterCallback3D, ShadowCasterOptions};
 pub use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 pub use crate::graphics3d::toon::toonview3d::{ToonView3D, ToonViewDrawCallback, ToonViewFallbackDrawCallback, ToonViewOutput};
-pub use crate::graphics3d::toon::meshbuilder::{blend_sphere_normals, create_faceted_chunk_geometry, ToonMeshPiece};
+pub use crate::graphics3d::scene3d::{Scene3D, Scene3DLoadHandle, Scene3DOptions, SceneObject3D, SceneReadFile3D, SceneTask3D};
+pub use crate::graphics3d::scene3dbounds::SceneBounds3D;
+pub use crate::graphics3d::scene3ddocument::SceneSection3D;
+pub use crate::graphics3d::toon::meshbuilder::{blend_sphere_normals, create_faceted_chunk_geometry, ToonMeshPiece, ToonOutlineVertexData};
 pub use crate::misc::graphicsqualitygovernor::{GraphicsQuality, GraphicsQualityGovernor};
 pub use crate::misc::fixedstepper::FixedStepper;
 pub use crate::misc::localstorage::LocalStorageBackend;
@@ -250,6 +287,16 @@ pub use crate::game::gamescene::LoadingDrawer;
 pub use crate::misc::buildinfo::{BuildInfo, BuildInfoLoadFuture, BuildInfoLoadHandle};
 pub use crate::platform::document::Document;
 pub use crate::platform::LocalTime;
+pub use crate::platform::service::{PlatformService, PlatformServiceError, PlatformServiceErrorKind, PlatformSignInMode, PlatformUser};
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::platform::external::{ExternalPlatform, PlatformAssetFile, PlatformAssetSource, PlatformAudioRenderer, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase, StandardAssetSource};
+#[cfg(vanilla_external_platform)]
+pub use crate::platform::external::install_external_platform;
+#[cfg(target_os = "windows")]
+pub use crate::platform::service::gdk::{GdkPlatformService, GdkPlatformServiceOptions};
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::misc::foldersavestorage::FolderSaveStorage;
+pub use crate::graphics3d::screenreflection::ScreenReflectionSettings;
 pub use crate::graphics3d::screenoutline::{read_jump_flood_steps, LineDrawOptions, LineTarget, OutlinePath, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 pub use crate::graphics3d::toon::toonscreenoutline::{ToonLineDrawOptions, ToonOutlinePath, ToonOutlineWidthUnit, ToonScreenOutline, TOON_SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 pub use crate::graphics3d::toon::toonvfx::{ToonBeamOptions, ToonDecalOptions, ToonFireballOptions, ToonGlintOptions, ToonLightningOptions, ToonParticleOptions, ToonPlumeOptions, ToonRibbonOptions, ToonShockwaveOptions, ToonVfx, ToonVfxCounts, ToonVfxDecalMode, ToonVfxLook, ToonVfxRange, ToonVfxShape, ToonVfxSlot, TOON_VFX_DEFAULT_PARTICLE_CAPACITY, TOON_VFX_MAXIMUM_RAMPS};
@@ -301,7 +348,7 @@ pub use crate::base::identifier::Identifier;
 pub use crate::core::engine::FrameCaptureHandler;
 pub use crate::base::fsm::StateChangeRequester;
 pub use crate::graphics3d::fbxloader::{FbxLoadFuture, FbxLoadHandle};
-pub use crate::graphics3d::material::ImageDescriptionLoadHandle;
+pub use crate::graphics3d::litmaterial::ImageDescriptionLoadHandle;
 pub use crate::graphics3d::skinnedmodel::{AnimationLoadFuture, AnimationLoadHandle, SkinnedModelLoadHandle, SkinnedVertexAttribute, SkinnedVertexLayout};
 pub use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 pub use crate::graphics3d::toon::toonpostprocess::{ToonAfterPostProcessCallback, ToonAmbientOcclusion, ToonCapsule, ToonCapsuleOcclusion, ToonColorLookup, ToonGlare, ToonPostProcessOptions, ToonPostProcessPrewarmOptions, ToonStripPixels, ToonToneMapping};
@@ -311,8 +358,8 @@ pub use crate::core::component::text::slice_graphemes;
 pub use crate::core::graphic::ImageSmoothingQuality;
 pub use crate::graphics3d::toon::toonlightset::{ToonLightSet, TOON_MAXIMUM_POINT_LIGHTS};
 pub use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightColorUsage, ToonLightColorUsageAmount, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonRimLight, ToonRimShade, ToonShade, ToonShadeRamp, ToonShadeRimLight, ToonSpecular, ToonSpecularRamp, TOON_MAXIMUM_BAND_STEPS, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
-pub use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonHairTangentAxis, ToonMatcapBlend, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
-pub use crate::graphics3d::toon::toonrenderer::{compose_toon_program_sources, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_lod_fade, read_toon_solid_sampler_count, read_toon_solid_sampler_count_with_enabled_features, create_reflection_matrix, is_sphere_in_frustum, read_instance_buffer_sphere, ToonBeforeDrawCallback, ToonFrameCamera, ToonProgramKind, ToonProgramSources, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, TOON_MORPH_GLSL};
+pub use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonBufferUsage, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel, ToonInstanceLayout, ToonMaterial, ToonMaterialChunks};
+pub use crate::graphics3d::toon::toonrenderer::{compose_toon_program_sources, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_outline_features, compose_toon_program_sources_with_lod_fade, read_toon_solid_sampler_count, read_toon_solid_sampler_count_with_enabled_features, create_reflection_matrix, is_sphere_in_frustum, read_instance_buffer_sphere, ToonBeforeDrawCallback, ToonFrameCamera, ToonProgramKind, ToonProgramSources, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, TOON_MORPH_GLSL};
 pub use crate::graphics3d::toon::toondrawqueue::{ToonDrawStage, ToonPassCallback};
-pub use crate::graphics3d::toon::meshbuilder::ToonMaterialRange;
+pub use crate::graphics3d::toon::meshbuilder::{ToonMaterialRange, ToonRangeDrawOptions};
 pub use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, read_glb_images, ToonGlbImage};

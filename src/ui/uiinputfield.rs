@@ -3043,7 +3043,7 @@ impl UIInputField {
 			let view_scale = UIInputField::read_view_scale(context);
 			let window_position = Vector2::create(view_input_position.x * view_scale.x, view_input_position.y * view_scale.y);
 			let now = web_time::Instant::now();
-			let interval_seconds = crate::platform::desktop::systemfont::read_double_click_seconds();
+			let interval_seconds = crate::platform::systemfont::read_double_click_seconds();
 			let previous_click = self.last_click.map(|(time, position, click_count)| (now.duration_since(time).as_secs_f64(), position, click_count));
 			let click_count = count_repeated_clicks(previous_click, window_position, interval_seconds as f64, REPEATED_CLICK_SLOP);
 			self.last_click = Some((now, window_position, click_count));

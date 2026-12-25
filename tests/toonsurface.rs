@@ -166,7 +166,7 @@ fn main() {
 		let red = if (index / 4) % 2 == 0 { 255 } else { 0 };
 		stripe_data[index * 4..index * 4 + 4].copy_from_slice(&[red, 255, 255, 0]);
 	}
-	let stripe_mask = renderer.create_texture(gl, 4, 4, &stripe_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0 }).expect("줄무늬 마스크");
+	let stripe_mask = renderer.create_texture(gl, 4, 4, &stripe_data, ToonTextureOptions { is_mipmapped: false, is_repeated: true, is_filtered: false, is_color_data: false, anisotropy: 0, ..ToonTextureOptions::default() }).expect("줄무늬 마스크");
 	let matcap_texture = renderer.create_texture(gl, 2, 2, &[60, 60, 70, 255, 255, 255, 255, 255, 60, 60, 70, 255, 160, 160, 180, 255], ToonTextureOptions { is_mipmapped: false, is_repeated: false, ..ToonTextureOptions::default() }).expect("매트캡");
 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 0.8, 4.4), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
 	let projection_matrix = Matrix4::create_perspective(0.6, WIDTH as f64 / HEIGHT as f64, 0.1, 50.0);

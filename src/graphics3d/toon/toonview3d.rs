@@ -19,6 +19,7 @@
 //!   멀티샘플이면 표본 4)에 투명하게 비운 뒤 그리고, 2D 그리기 길로 선형 거르기, source-over 로 늘여 얹는다. (UI 는 기기 화소 그대로,
 //!   유니티 URP renderScale, 언리얼 화면 비율과 같은 뜻) 판은 제 깊이를 쓰므로 set_depth_cleared(false) 로 앞의 3D 깊이를 이어 쓰던 것은 배율이 1 일 때만 된다.
 //!   판은 노드에서 떨어질 때(detach)와 버려질 때(Drop) 지운다.
+//! - 전역 알파(노드와 부모의 투명도를 곱한 값)와 이미지 틴트는 기본으로 걸지 않는다. set_alpha_and_tint_following(true) 면 UI 와 함께 사라지고 물든다.
 //! - 원본과 다른 것:
 //!   - 공유 렌더러는 `Rc<RefCell<ToonRenderer>>` 다. 원본은 객체 참조를 나눠 든다. 그리는 동안 렌더러를 빌려 그리기 함수에 넘긴다.
 //!   - 원본 화면 사각형 객체의 outputFramebuffer, outputViewport 는 다섯째 인자 ToonViewOutput 의 output_framebuffer, output_viewport 다.
@@ -79,38 +80,6 @@ pub struct ToonViewOutput {
 pub type ToonViewFallbackDrawCallback = Box<dyn FnMut(&mut Graphic, Vector2)>;
 
 //==============================================================================
-/// 렌더 스케일 판에 그리는 동안 들고, 끝나면(패닉해도) 판을 풀고 앞의 프레임 버퍼와 상태를 되돌리는 가드.
-//==============================================================================
-struct RenderScaleTargetGuard<'a> {
-	gl: &'a GlContext,
-	target: &'a RenderTarget,
-	output_framebuffer: Option<GlFramebuffer>,
-	color_write_mask: [bool; 4],
-	is_stencil_test_enabled: bool,
-	is_scissor_test_enabled: bool,
-}
-
-impl Drop for RenderScaleTargetGuard<'_> {
-	//==============================================================================
-	/// 판 풀기(리졸브), 앞의 프레임 버퍼 묶기, 색 쓰기 가리개와 스텐실, 가위 되돌리기.
-	//==============================================================================
-	fn drop(&mut self) {
-		let gl = self.gl;
-		self.target.resolve(gl);
-		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, self.output_framebuffer);
-			crate::core::glstatecache::color_mask(gl, self.color_write_mask[0], self.color_write_mask[1], self.color_write_mask[2], self.color_write_mask[3]);
-			if self.is_stencil_test_enabled {
-				crate::core::glstatecache::enable(gl, glow::STENCIL_TEST);
-			}
-			if self.is_scissor_test_enabled {
-				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
-			}
-		}
-	}
-}
-
-//==============================================================================
 /// 그리는 동안 렌더러를 빌려 들고, 끝나면(패닉해도) 화면 사각형을 푸는 가드.
 //==============================================================================
 struct ScreenRectGuard<'a> {
@@ -168,9 +137,13 @@ pub struct ToonView3D {
 	/// 렌더러를 짓지 못함. (다시 짓지 않음)
 	is_renderer_failed: bool,
 	camera: Camera3D,
+	/// 그린 뒤 이 뷰의 카메라가 따라갈 카메라. (Scene3D::attach_to_view 가 씬의 카메라를 건다, 없으면 None)
+	followed_camera: Option<Rc<RefCell<Camera3D>>>,
 	draw_callback: Option<ToonViewDrawCallback>,
 	fallback_draw_callback: Option<ToonViewFallbackDrawCallback>,
 	is_depth_cleared: bool,
+	/// 스텐실을 쓰는 장면인지. (원본 #isStencilEnabled, 기본 false)
+	is_stencil_enabled: bool,
 	/// 이번 그리기의 화면 사각형. (드로잉 버퍼 픽셀)
 	screen_rect: Rect,
 	/// 3D 를 그리는 판의 배율. (1 이면 화면에 바로, 아니면 그 배율의 판에 그려 선형으로 늘여 얹는다)
@@ -179,7 +152,9 @@ pub struct ToonView3D {
 	is_render_scale_quality_following: bool,
 	/// 마지막으로 건 품질 설정 바뀜 차례 번호. (None 이면 다음 그리기에서 다시 건다)
 	applied_quality_change_serial: Option<u64>,
-	/// 배율 판. (처음 쓸 때 짓는다)
+	/// 전역 알파와 이미지 틴트를 따르는지. (기본 false)
+	is_alpha_and_tint_following: bool,
+	/// 배율 판. (처음 쓸 때 짓는다, 전역 알파와 틴트를 걸 때도 쓴다)
 	render_scale_target: Option<RenderTarget>,
 	/// 배율 판을 지을 때 바란 표본 수. (화면 표본 수, 바뀌면 판을 다시 짓는다)
 	render_scale_sample_count: i32,
@@ -201,13 +176,16 @@ impl ToonView3D {
 			renderer: None,
 			is_renderer_failed: false,
 			camera: Camera3D::new(),
+			followed_camera: None,
 			draw_callback: None,
 			fallback_draw_callback: None,
 			is_depth_cleared: true,
+			is_stencil_enabled: false,
 			screen_rect: Rect::zero(),
 			render_scale: 1.0,
 			is_render_scale_quality_following: true,
 			applied_quality_change_serial: None,
+			is_alpha_and_tint_following: false,
 			render_scale_target: None,
 			render_scale_sample_count: 0,
 			gl_context: Weak::new(),
@@ -317,6 +295,48 @@ impl ToonView3D {
 	}
 
 	//==============================================================================
+	/// Graphic 의 전역 알파와 이미지 틴트를 따를지 설정. (기본 false, 3D 를 화면에 바로 그려 둘 다 걸지 않는다)
+	/// - true 면 노드와 부모의 투명도(set_local_opacity)에 따라 3D 도 2D 그림처럼 함께 사라지고, 그릴 때 걸려 있는 이미지 틴트(Graphic::set_image_tint_color)가 걸린다.
+	/// - 전역 알파가 1 이고 틴트가 없는 동안은 켜도 지금처럼 화면에 바로 그린다. (더 드는 것이 없다)
+	///   알파가 1 보다 작거나 틴트가 있으면 화면 크기의 판(깊이 포함, 화면과 같은 표본 수)에 투명하게 비운 뒤 그리고 한 장으로 얹는다. (겹친 3D 끼리 비치지 않는다)
+	/// - 판은 제 깊이를 쓰므로 set_depth_cleared(false) 로 앞의 3D 깊이를 이어 쓰던 것은 알파가 1 일 때만 된다.
+	/// - 대체 그리기 함수(set_fallback_draw_callback)의 2D 는 이 설정과 상관없이 전역 알파를 따른다.
+	///
+	/// # 인자
+	/// - `is_following`: 따를지.
+	///
+	/// # 예제
+	/// UI 판과 함께 사라지는 3D 뷰
+	/// ```rust
+	/// use vanilla::{NodeTree, ToonView3D};
+	///
+	/// let mut node_tree = NodeTree::new();
+	/// let root_id = node_tree.get_root_id();
+	/// let panel_id = node_tree.create_child(root_id, "panel");
+	/// let view_id = node_tree.create_child(panel_id, "view");
+	/// node_tree[view_id].set_content_size_xy(320.0, 240.0);
+	/// let view = node_tree[view_id].add_component(ToonView3D::new());
+	/// assert!(!view.is_alpha_and_tint_following());
+	/// view.set_alpha_and_tint_following(true);
+	/// assert!(view.is_alpha_and_tint_following());
+	/// node_tree[panel_id].set_local_opacity(0.5);
+	/// ```
+	//==============================================================================
+	pub fn set_alpha_and_tint_following(&mut self, is_following: bool) {
+		self.is_alpha_and_tint_following = is_following;
+	}
+
+	//==============================================================================
+	/// Graphic 의 전역 알파와 이미지 틴트를 따르는지 반환.
+	///
+	/// # 돌려줌
+	/// 따르면 true. (처음 false)
+	//==============================================================================
+	pub fn is_alpha_and_tint_following(&self) -> bool {
+		self.is_alpha_and_tint_following
+	}
+
+	//==============================================================================
 	/// 품질 설정 따르기. (원본 followQualitySettings, 그리기 입구에서 부른다, 엔진이 있고 바뀜 차례 번호가 달라졌을 때만 건다)
 	//==============================================================================
 	pub(crate) fn follow_quality_settings(&mut self) {
@@ -362,6 +382,43 @@ impl ToonView3D {
 	//==============================================================================
 	pub fn set_depth_cleared(&mut self, is_depth_cleared: bool) {
 		self.is_depth_cleared = is_depth_cleared;
+	}
+
+	//==============================================================================
+	/// 스텐실을 쓰는 장면인지 설정. (기본 false, 그리기 함수가 StencilState 를 준 그리기를 하면 켠다)
+	/// - 켜면 판에 그려 얹는 때(렌더 스케일이 1 이 아니거나 전역 알파와 틴트를 걸 때)의 판에 스텐실을 붙인다. 화면은 늘 스텐실이 있어 화면에 바로 그릴 때는 달라지는 것이 없다.
+	/// - 2D 자르기(스크롤 뷰, 마스크) 안이면 화면의 스텐실이 자르기 것이라, 켠 뷰는 렌더 스케일이 1 이어도 판에 그려 얹는다.
+	///
+	/// # 인자
+	/// - `is_stencil_enabled`: 스텐실을 쓰면 true.
+	///
+	/// # 예제
+	/// 스텐실을 쓰는 3D 뷰
+	/// ```rust
+	/// use vanilla::ToonView3D;
+	///
+	/// let mut view = ToonView3D::new();
+	/// view.set_stencil_enabled(true);
+	/// assert!(view.is_stencil_enabled());
+	/// ```
+	//==============================================================================
+	pub fn set_stencil_enabled(&mut self, is_stencil_enabled: bool) {
+		if is_stencil_enabled == self.is_stencil_enabled {
+			return;
+		}
+		self.is_stencil_enabled = is_stencil_enabled;
+		// 판의 깊이 꼴이 바뀌니 다음 그리기에서 다시 짓는다.
+		self.render_scale_sample_count = -1;
+	}
+
+	//==============================================================================
+	/// 스텐실을 쓰는 장면인지 반환.
+	///
+	/// # 돌려줌
+	/// 스텐실을 쓰면 true.
+	//==============================================================================
+	pub fn is_stencil_enabled(&self) -> bool {
+		self.is_stencil_enabled
 	}
 
 	//==============================================================================
@@ -566,8 +623,17 @@ impl Component for ToonView3D {
 		}
 		self.camera.set_aspect_ratio(screen_rect.size.x / screen_rect.size.y);
 		apply_engine_frame_time(&mut renderer.borrow_mut()); // 셰이더 시간 애니메이션의 프레임 시각. (그리기 함수가 렌더러를 바로 써도 엔진 시각)
-		if self.render_scale != 1.0 {
-			self.draw_with_render_scale(graphic, &renderer);
+		// 2D 자르기 안의 화면 스텐실은 자르기 것이라, 스텐실을 쓰는 장면은 제 스텐실이 있는 판에 그려 얹는다.
+		let mut is_drawn_to_target = self.render_scale != 1.0 || (self.is_stencil_enabled && graphic.is_clipped());
+		if self.is_alpha_and_tint_following {
+			let global_alpha = graphic.get_global_alpha();
+			if global_alpha <= 0.0 {
+				return;
+			}
+			is_drawn_to_target = is_drawn_to_target || global_alpha < 1.0 || graphic.get_image_tint_color().is_some_and(|image_tint_color| image_tint_color.alpha > 0.0);
+		}
+		if is_drawn_to_target && self.draw_with_render_scale(graphic, &renderer) {
+			self.follow_camera();
 			return;
 		}
 		let camera = &self.camera;
@@ -585,6 +651,7 @@ impl Component for ToonView3D {
 			guard.renderer.set_screen_rect(screen_rect.position.x, screen_rect.position.y, screen_rect.size.x, screen_rect.size.y);
 			draw_callback(&mut guard.renderer, camera, screen_rect, gl, output);
 		});
+		self.follow_camera();
 	}
 
 	//==============================================================================
@@ -597,87 +664,91 @@ impl Component for ToonView3D {
 
 impl ToonView3D {
 	//==============================================================================
-	/// 배율 판에 그려 늘여 얹기.
+	/// 따라갈 카메라 걸기. (그린 뒤마다 이 뷰의 카메라를 그것과 같게 맞춘다, None 이면 따라가지 않는다)
+	/// - 그리기 함수는 카메라를 읽기만 하는 참조로 받아, 그 안에서 뷰의 카메라를 고치지 못한다. (원본은 그리기 함수 안에서 고친다)
 	//==============================================================================
-	fn draw_with_render_scale(&mut self, graphic: &mut Graphic, renderer: &Rc<RefCell<ToonRenderer>>) {
+	pub(crate) fn set_followed_camera(&mut self, followed_camera: Option<Rc<RefCell<Camera3D>>>) {
+		self.followed_camera = followed_camera;
+	}
+
+	//==============================================================================
+	/// 건 카메라와 같게 맞추기. (투영과 보는 자리, 원본 Scene3D 의 #copyCameraTo, 가로 세로 비는 그릴 때 맞춘 사각형의 것)
+	//==============================================================================
+	fn follow_camera(&mut self) {
+		let Some(followed_camera) = &self.followed_camera else {
+			return;
+		};
+		let followed_camera = followed_camera.borrow();
+		if followed_camera.is_orthographic() {
+			self.camera.set_orthographic(followed_camera.get_orthographic_height(), followed_camera.get_near_distance(), followed_camera.get_far_distance());
+		}
+		else {
+			self.camera.set_perspective(followed_camera.get_field_of_view(), followed_camera.get_near_distance(), followed_camera.get_far_distance());
+		}
+		self.camera.look_at(followed_camera.get_eye_position(), followed_camera.get_target_position(), followed_camera.get_up_direction());
+	}
+
+	//==============================================================================
+	/// 판에 그려 얹기. (렌더 스케일이 1 이 아니거나, 전역 알파와 틴트를 걸 때. 얹었으면 true, 판을 짓지 못했으면 false 이고 화면에 바로 그린다)
+	/// - 배율이 1 이 아니면 판 전체를 화면 사각형에 늘여 얹는다.
+	/// - 배율이 1 이면 판을 화면 화소에 맞춰 놓고 그 안의 제자리에 그려, 화면에 바로 그린 것과 화소가 같은 자리다. (움직이는 동안 판 크기가 바뀌지 않게 소수 자리 몫의 한 줄을 더 둔다)
+	//==============================================================================
+	fn draw_with_render_scale(&mut self, graphic: &mut Graphic, renderer: &Rc<RefCell<ToonRenderer>>) -> bool {
 		let screen_rect = self.screen_rect;
 		let render_scale = self.render_scale;
-		let target_width = ((screen_rect.size.x * render_scale).round() as i32).max(1);
-		let target_height = ((screen_rect.size.y * render_scale).round() as i32).max(1);
+		let (composite_rect, draw_rect, target_width, target_height) = if render_scale == 1.0 {
+			let composite_x = screen_rect.position.x.floor();
+			let composite_y = screen_rect.position.y.floor();
+			let target_width = screen_rect.size.x.ceil() + 1.0;
+			let target_height = screen_rect.size.y.ceil() + 1.0;
+			let draw_rect = Rect::create(screen_rect.position.x - composite_x, screen_rect.position.y - composite_y, screen_rect.size.x, screen_rect.size.y);
+			(Rect::create(composite_x, composite_y, target_width, target_height), draw_rect, target_width as i32, target_height as i32)
+		}
+		else {
+			let target_width = ((screen_rect.size.x * render_scale).round() as i32).max(1);
+			let target_height = ((screen_rect.size.y * render_scale).round() as i32).max(1);
+			(screen_rect, Rect::create(0.0, 0.0, target_width as f64, target_height as f64), target_width, target_height)
+		};
 		// 화면이 멀티샘플이면 판도 같은 표본 수의 멀티샘플로 그린다. (Graphic::get_screen_sample_count, 품질 항목 screen_msaa_sample_count 를 실행 중 바꾸면 따라간다)
 		let screen_sample_count = graphic.get_screen_sample_count();
 		let sample_count = if screen_sample_count >= 2 { screen_sample_count } else { 0 };
+		// 판을 다시 짓거나 크기를 바꾸기 전에, 지난번 판을 쓰는 앞의 2D 묶음을 먼저 그린다.
+		graphic.flush_batch();
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(graphic.get_tracked_gl()) {
 			self.gl_context = gl_context;
 		}
-		let camera = &self.camera;
-		let render_scale_target = &mut self.render_scale_target;
-		let render_scale_sample_count = &mut self.render_scale_sample_count;
-		let render_scale_value = &mut self.render_scale;
-		let draw_callback = match self.draw_callback.as_mut() {
-			Some(draw_callback) => {
-				draw_callback
-			}
-			None => {
-				return;
-			}
+		let Some(target) = read_render_scale_target(graphic.get_tracked_gl(), &mut self.render_scale_target, &mut self.render_scale_sample_count, &mut self.render_scale, target_width, target_height, sample_count, self.is_stencil_enabled) else {
+			return false;
 		};
-		let color_texture = graphic.run_external_pass(false, |gl| {
-			let target = read_render_scale_target(gl, render_scale_target, render_scale_sample_count, render_scale_value, target_width, target_height, sample_count)?;
-			// 2D 자르기의 스텐실과 가위는 화면 것이라 판에는 걸지 않는다. (얹을 때 2D 길이 자른다)
-			let (is_stencil_test_enabled, is_scissor_test_enabled, clear_color, color_write_mask) = unsafe {
-				let mut clear_color = [0.0f32; 4];
-				crate::core::glstatecache::get_parameter_f32_slice(gl, glow::COLOR_CLEAR_VALUE, &mut clear_color);
-				(crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST), crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST), clear_color, crate::core::glstatecache::get_parameter_bool_array::<4>(gl, glow::COLOR_WRITEMASK))
-			};
-			let _target_guard = RenderScaleTargetGuard {
-				gl,
-				target,
-				output_framebuffer: read_framebuffer_binding(gl),
-				color_write_mask,
-				is_stencil_test_enabled,
-				is_scissor_test_enabled,
-			};
-			unsafe {
-				crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
-				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
-				target.bind(gl);
-				crate::core::glstatecache::color_mask(gl, true, true, true, true);
-				crate::core::glstatecache::depth_mask(gl, true);
-				crate::core::glstatecache::clear_color(gl, 0.0, 0.0, 0.0, 0.0);
-				gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-				crate::core::glstatecache::clear_color(gl, clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
-			}
-			let output = read_output(gl, 0.0, 0.0, target_width as f64, target_height as f64);
-			let target_rect = Rect::create(0.0, 0.0, target_width as f64, target_height as f64);
-			{
-				// 렌더러 가드가 먼저 풀려(화면 사각형) 그 뒤 판 가드가 판을 풀고 앞의 프레임 버퍼를 묶는다. (원본 finally 와 같은 차례)
-				let mut guard = ScreenRectGuard { renderer: renderer.borrow_mut() };
-				guard.renderer.set_screen_rect(0.0, 0.0, target_width as f64, target_height as f64);
-				draw_callback(&mut guard.renderer, camera, target_rect, gl, output);
-			}
-			target.get_color_texture(0)
+		let camera = &self.camera;
+		let Some(draw_callback) = self.draw_callback.as_mut() else {
+			return false;
+		};
+		target.render(graphic, Some([0.0; 4]), |gl| {
+			let output = read_output(gl, draw_rect.position.x, draw_rect.position.y, draw_rect.size.x, draw_rect.size.y);
+			// 렌더러 가드가 먼저 풀리고(화면 사각형) 그 뒤 판이 풀린다. (원본 finally 와 같은 차례)
+			let mut guard = ScreenRectGuard { renderer: renderer.borrow_mut() };
+			guard.renderer.set_screen_rect(draw_rect.position.x, draw_rect.position.y, draw_rect.size.x, draw_rect.size.y);
+			draw_callback(&mut guard.renderer, camera, draw_rect, gl, output);
 		});
-		let color_texture = match color_texture {
-			Some(color_texture) => {
-				color_texture
-			}
-			None => {
-				return;
-			}
+		let Some(color_texture) = target.get_color_texture(0) else {
+			return false;
 		};
 
-		// 판을 화면 사각형에 단위 행렬, 흰색, 틴트 없이 source-over 로 얹는다. (판은 미리 곱한 알파, 텍스처는 아래가 0 행, 선형 거르기)
-		// 3D 를 화면에 바로 그릴 때처럼 전역 알파는 걸지 않는다.
+		// 판을 단위 행렬, 흰색으로 source-over 로 얹는다. (판은 미리 곱한 알파, 텍스처는 아래가 0 행, 선형 거르기)
+		// 따르지 않으면 3D 를 화면에 바로 그릴 때처럼 전역 알파와 틴트는 걸지 않는다.
 		graphic.push_state();
 		graphic.reset_transform();
-		graphic.set_global_alpha(1.0);
-		graphic.set_image_tint_color(None);
+		if !self.is_alpha_and_tint_following {
+			graphic.set_global_alpha(1.0);
+			graphic.set_image_tint_color(None);
+		}
 		graphic.set_blend_mode(BlendMode::Normal);
-		let float_count = graphic.write_quad(0, screen_rect.position.x, screen_rect.position.y, screen_rect.position.x + screen_rect.size.x, screen_rect.position.y + screen_rect.size.y, 0.0, 1.0, 1.0, 0.0);
+		let float_count = graphic.write_quad(0, composite_rect.position.x, composite_rect.position.y, composite_rect.position.x + composite_rect.size.x, composite_rect.position.y + composite_rect.size.y, 0.0, 1.0, 1.0, 0.0);
 		let white_color = graphic.get_white_color();
 		graphic.draw_vertices(float_count / FLOATS_PER_VERTEX, color_texture, white_color);
 		graphic.pop_state();
+		true
 	}
 
 	//==============================================================================
@@ -722,7 +793,7 @@ fn read_output(gl: &GlContext, x: f64, y: f64, width: f64, height: f64) -> ToonV
 //==============================================================================
 /// 배율 판 읽기. (없거나 크기가 다르면 짓거나 고친다, 표본 수가 바뀌었으면 다시 짓는다, 못 지으면 렌더 스케일을 1 로 되돌리고 None)
 //==============================================================================
-fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32) -> Option<&'a RenderTarget> {
+fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Option<RenderTarget>, render_scale_sample_count: &mut i32, render_scale: &mut f64, width: i32, height: i32, sample_count: i32, use_stencil: bool) -> Option<&'a RenderTarget> {
 	// 화면 표본 수가 바뀌었으면 판을 다시 짓는다. (품질 항목 screen_msaa_sample_count 를 실행 중 바꾼 때)
 	if render_scale_target.is_some() && *render_scale_sample_count != sample_count {
 		if let Some(mut target) = render_scale_target.take() {
@@ -730,7 +801,7 @@ fn read_render_scale_target<'a>(gl: &GlContext, render_scale_target: &'a mut Opt
 		}
 	}
 	if render_scale_target.is_none() {
-		let options = RenderTargetOptions { sample_count, depth_bits: 24, ..RenderTargetOptions::default() };
+		let options = RenderTargetOptions { sample_count, depth_bits: 24, use_stencil, ..RenderTargetOptions::default() };
 		match RenderTarget::new(gl, width, height, true, Some(options)) {
 			Ok(target) => {
 				*render_scale_target = Some(target);

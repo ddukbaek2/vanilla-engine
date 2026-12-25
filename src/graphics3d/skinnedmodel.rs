@@ -12,13 +12,16 @@
 //!     바이트를 부탁하고 받기 손잡이(SkinnedModelLoadHandle)를 돌려준다. 다 받으면 손잡이의 create_model(gl, 렌더러)이 모델을 짓는다. (await 없는 꼴)
 //!     원본 await SkinnedModel.loadFromUrl(gl, url, renderer) 자리는 엔진 작업 안에서 load_from_url_async(엔진, 경로, 렌더러).await 다. (fbx 는 load_from_fbx_url_async)
 //!     다 받으면 작업을 폴링하는 엔진의 GL 로 모델을 짓는다. (렌더러는 부를 때 셰이더 프로그램만 나눠 들어 빌리지 않는다)
+//!   - 원본은 읽기 함수의 렌더러 인자를 비우면 렌더러 없이 읽는다. 러스트 판은 이름 끝에 _without_renderer 를 붙인 함수다.
+//!     (load_from_bytes_without_renderer, load_from_fbx_bytes_without_renderer, load_from_url_async_without_renderer, load_from_fbx_url_async_without_renderer, 받기 손잡이의 create_model_without_renderer)
+//!     공통 길(ToonRenderer::draw_skinned_model, DrawQueue3D::add_skinned_model)로 그리는 화면은 이것으로 읽는다. 뒤에 SkinnedModelRenderer 나 HumanSkinRenderer 로 그려도 화면은 렌더러를 주고 읽은 것과 같다.
 //!     add_animations_from_fbx_url 은 받기를 부탁하고 await 할 수 있는 AnimationLoadHandle 을 돌려준다. 원본처럼 await 가 끝날 때는 클립이 이미 더해져 있다.
 //!     (클립 목록을 손잡이와 나눠 들어, 다 받으면 await 하는 퓨처나 다음 update, play_animation 가운데 먼저 닿는 쪽이 더한다. 원본처럼 받은 차례로 더한다)
 //!   - GL 을 쓰는 함수는 gl 을 받는다. update(delta_time) 는 GL 을 쓰지 않는다. 원본 update 6단계(바뀐 모프 타깃 업로드)는
 //!     렌더러의 draw / draw_depth / draw_wireframe 가 upload_pending_morph_targets 로 대신한다. (그래서 그리기 함수가 &mut 모델을 받는다)
 //!     덕분에 씬의 tick 에서 update 를 부를 수 있다.
 //!   - 원본 노드 / 드로어블 / 스킨 / 클립 객체는 SkinnedModelNode / Drawable / Skin / AnimationClip 구조체다.
-//!     드로어블의 머티리얼은 `Rc<Material>` 이다. 클립은 인덱스로 가리키고, sample_animation 도 클립 인덱스를 받는다.
+//!     드로어블의 머티리얼은 `Rc<LitMaterial>` 이다. 클립은 인덱스로 가리키고, sample_animation 도 클립 인덱스를 받는다.
 //!     upload_wireframe_indices / upload_morph_targets 는 원본의 드로어블 객체 대신 드로어블 인덱스를 받는다. (모델을 &mut 로 빌린 채 드로어블을 넘길 수 없어서다)
 //!   - 드로어블의 mesh_description 은 모프 타깃을 morph_target_list 로 옮긴 뒤라 morph_targets 가 비어 있다. (큰 델타 배열을 두 벌 들지 않는다)
 //!   - 원본처럼 노드 matrix 와 CUBICSPLINE 보간, 프리미티브 mode 는 보지 않는다. FBX 는 원본처럼 스킨이 붙은 메시만 그린다.
@@ -54,13 +57,18 @@
 use crate::base::matrix4::Matrix4;
 use crate::base::quaternion::Quaternion;
 use crate::core::asset::AssetLoadHandle;
+use crate::core::colorspace::ColorSpace;
 use crate::core::engine::Engine;
 use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
+use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
-use crate::graphics3d::material::{ImageDescription, Material, MaterialDescription};
+use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
+use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
+use crate::graphics3d::renderer3d::ToonMesh;
+use crate::graphics3d::skinnedmodelmesh::{attach_vertex_colors, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -155,6 +163,63 @@ impl AnimationPath {
 			}
 			_ => {
 				None
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// 애니메이션 키 사이의 보간. (원본 문자열 "LINEAR" / "STEP" / "CUBICSPLINE", glTF 2.0 의 샘플러 interpolation)
+///
+/// # 예제
+/// 다음 키까지 값을 지키는 채널
+/// ```rust
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation};
+/// use vanilla::AnimationPath;
+///
+/// let channel = AnimationChannel {
+/// 	node_index: 0,
+/// 	path: AnimationPath::Translation,
+/// 	times: vec![0.0, 0.5],
+/// 	values: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+/// 	interpolation: AnimationInterpolation::Step,
+/// 	cursor: 0,
+/// };
+/// assert_eq!(channel.interpolation, AnimationInterpolation::from_name("STEP"));
+/// assert_eq!(AnimationInterpolation::default(), AnimationInterpolation::Linear);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationInterpolation {
+	/// 선형. (회전은 구면 선형, 기본)
+	#[default]
+	Linear,
+	/// 다음 키의 시각까지 앞 키의 값.
+	Step,
+	/// 접선을 쓰는 에르미트. (values 가 키마다 들어오는 접선, 값, 나가는 접선이라 세 배, 회전은 셈한 뒤 정규화)
+	CubicSpline,
+}
+
+impl AnimationInterpolation {
+	//==============================================================================
+	/// glTF 보간 문자열로부터. (모르는 문자열이면 명세의 기본값 Linear)
+	///
+	/// # 인자
+	/// - `interpolation_name`: glTF 샘플러 interpolation. ("LINEAR", "STEP", "CUBICSPLINE", 대소문자까지 같아야 한다)
+	///
+	/// # 돌려줌
+	/// 맞는 보간.
+	//==============================================================================
+	pub fn from_name(interpolation_name: &str) -> AnimationInterpolation {
+		match interpolation_name {
+			"STEP" => {
+				AnimationInterpolation::Step
+			}
+			"CUBICSPLINE" => {
+				AnimationInterpolation::CubicSpline
+			}
+			_ => {
+				AnimationInterpolation::Linear
 			}
 		}
 	}
@@ -601,6 +666,8 @@ pub struct MeshDescription {
 	pub texture_coordinates: Option<Vec<f64>>,
 	/// 정점 2 번 UV. (glTF TEXCOORD_1, FBX 두 번째 UV 레이어, 라이트맵 UV, 2개씩, 없으면 None, UV 가 꼭짓점 수만큼 함께 있을 때만 vertexUv 의 zw 로 올린다)
 	pub second_texture_coordinates: Option<Vec<f64>>,
+	/// 정점 색. (glTF COLOR_0, 선형 [r, g, b, a] 4개씩 0 ~ 1, 바탕색에 곱한다, 공통 길만 읽는다, 없으면 None)
+	pub vertex_colors: Option<Vec<f64>>,
 	/// 정점마다 조인트 4개. (스킨 joint_node_indices 안의 자리)
 	pub joints: Vec<u16>,
 	/// 정점마다 조인트 가중치 4개. (0 ~ 1)
@@ -611,7 +678,7 @@ pub struct MeshDescription {
 	pub skin_index: usize,
 	/// 머티리얼 서술 인덱스. (None 이면 기본 머티리얼)
 	pub material_index: Option<usize>,
-	/// 머티리얼 이름. (glTF materials 의 name, FBX 는 Material 이름, 없으면 빈 문자열)
+	/// 머티리얼 이름. (glTF materials 의 name, FBX 는 LitMaterial 이름, 없으면 빈 문자열)
 	pub material_name: String,
 	/// 이 메시를 가진 노드 인덱스. (모프 가중치 채널의 대상, 없으면 None)
 	pub node_index: Option<usize>,
@@ -662,7 +729,7 @@ pub struct Drawable {
 	/// 정점 개수.
 	pub vertex_count: usize,
 	/// 머티리얼. (같은 모델의 다른 드로어블이나 다른 곳과 Rc 로 나눠 들 수 있다)
-	pub material: Rc<Material>,
+	pub material: Rc<LitMaterial>,
 	/// 머티리얼 이름. (MeshDescription 의 material_name)
 	pub material_name: String,
 	/// 쓰는 스킨 인덱스.
@@ -807,7 +874,7 @@ fn read_standard_attribute_location(attribute_name: &str) -> Option<u32> {
 
 //==============================================================================
 /// 드로어블 꼭짓점 버퍼를 지금 묶인 버텍스 어레이의 어트리뷰트로 붙이기. (번호 버퍼도 붙인다, 원본 attachDrawableAttributes)
-/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치다. (upload_meshes_and_materials 가 지은 차례)
+/// - 버퍼 차례는 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 꼭짓점 색이 있으면 색이다. (upload_meshes_and_materials 가 지은 차례, 색은 공통 길만 읽어 attach_vertex_colors 가 붙인다)
 /// - UV 는 2 번 UV 가 있으면 (UV, 2 번 UV) 넷을 섞은 버퍼다. vertexUv 는 넷 모두, 옛 이름 vertexTextureCoordinate 는 앞의 둘을 읽는다.
 /// - 관절은 u16 버퍼다. 실수 어트리뷰트(vec4)면 정규화 없이 실수로, 정수 어트리뷰트(uvec4)면 정수로 읽는다.
 //==============================================================================
@@ -945,7 +1012,7 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 /// 클립에서 회전 채널만 세기
 /// ```rust
 /// use vanilla::{AnimationClip, AnimationPath};
-/// use vanilla::graphics3d::skinnedmodel::AnimationChannel;
+/// use vanilla::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation};
 ///
 /// let animation_clip = AnimationClip {
 /// 	name: String::from("Rise"),
@@ -955,6 +1022,7 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 /// 		path: AnimationPath::Translation,
 /// 		times: vec![0.0, 2.0],
 /// 		values: vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0],
+/// 		interpolation: AnimationInterpolation::Linear,
 /// 		cursor: 0,
 /// 	}],
 /// };
@@ -971,8 +1039,10 @@ pub struct AnimationChannel {
 	pub path: AnimationPath,
 	/// 키 시간 목록. (초, 오름차순)
 	pub times: Vec<f64>,
-	/// 키마다 값. (이동과 크기는 3개, 회전은 쿼터니언 4개, 모프 가중치는 타깃 수만큼)
+	/// 키마다 값. (이동과 크기는 3개, 회전은 쿼터니언 4개, 모프 가중치는 타깃 수만큼. CubicSpline 이면 키마다 들어오는 접선, 값, 나가는 접선)
 	pub values: Vec<f64>,
+	/// 키 사이의 보간.
+	pub interpolation: AnimationInterpolation,
 	/// 키프레임 커서. (지난 샘플링의 키 자리, 시간이 뒤로 가면 0 부터 다시 찾는다)
 	pub cursor: usize,
 }
@@ -1075,7 +1145,21 @@ pub struct SkinnedModel {
 	/// 나눠 쓰는 자산. (올리기 전이나 destroy 뒤에는 None)
 	asset: Option<Rc<SkinnedModelAsset>>,
 	/// get_material 로 갈라진 이 인스턴스의 머티리얼. (destroy 가 지운다)
-	instance_material_list: Vec<Rc<Material>>,
+	instance_material_list: Vec<Rc<LitMaterial>>,
+	/// 드로어블의 공통 길 모형. (drawable_list 와 같은 자리, 원본 drawable.mesh)
+	drawable_mesh_list: Vec<ToonMesh>,
+	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (자산의 것, add_morph_target 으로 갈라지면 morph_reach_list 가 따로 든다)
+	bind_bounds_list: Rc<Vec<(JointBounds, f64)>>,
+	/// 드로어블마다 모프가 옮길 수 있는 길이.
+	morph_reach_list: Vec<f64>,
+	/// 지금 자세의 모형 전체 경계 구. (모형 좌표의 가운데와 반지름)
+	model_bounds: ([f64; 3], f64),
+	/// 자세 경계를 셈할 때 다시 쓰는 칸.
+	pose_sphere_scratch: Vec<([f64; 3], f64)>,
+	/// 재질을 주지 않은 메시의 기본 재질이 양면인지. (glTF 를 읽으면 명세의 처음 값대로 거짓)
+	is_default_material_double_sided: bool,
+	/// 파일의 꼭짓점 색을 담을 색 공간. (load_from_bytes_with_color_space 가 받은 값, None 이면 엔진의 색 공간)
+	color_space: Option<ColorSpace>,
 }
 
 //==============================================================================
@@ -1323,19 +1407,32 @@ fn register_loaded_model(asset_key: &str, model_result: Result<SkinnedModel, Str
 }
 
 //==============================================================================
+/// 나눠 쓸 자산 찾기. (셰이더 프로그램의 것, 렌더러 없이 읽으면 컨텍스트의 것)
+//==============================================================================
+fn find_cached_asset(gl: &crate::GlContext, asset_key: &str, shader_program: Option<&Rc<ShaderProgram>>) -> Option<Rc<SkinnedModelAsset>> {
+	match shader_program {
+		Some(shader_program) => {
+			SkinnedModelAsset::find(asset_key, shader_program)
+		}
+		None => {
+			SkinnedModelAsset::find_without_renderer(gl, asset_key)
+		}
+	}
+}
+
+//==============================================================================
 /// 모델 받기 손잡이. (SkinnedModel::load_from_url, load_from_fbx_url 이 돌려준다. 원본 loadFromUrl, loadFromFbxUrl 의 Promise 자리)
 /// - 씬은 get_load_handle 을 SceneBase::track_load_handle 로 맡겨 다 받을 때까지 initialize 를 미룰 수 있다.
-/// - 모델은 GL 이 있는 자리에서 create_model(gl, 렌더러)로 짓는다.
+/// - 모델은 GL 이 있는 자리에서 create_model(gl, 렌더러)나 create_model_without_renderer(gl)로 짓는다.
 ///
 /// # 예제
-/// 씬이 받기를 맡기고 GL 이 있는 draw 에서 렌더러와 모델을 짓는다
+/// 씬이 받기를 맡기고 GL 이 있는 draw 에서 모델을 짓는다
 /// ```rust,no_run
-/// use vanilla::{Engine, Graphic, Scene, SceneBase, SkinnedModel, SkinnedModelLoadHandle, SkinnedModelRenderer};
+/// use vanilla::{Engine, Graphic, Scene, SceneBase, SkinnedModel, SkinnedModelLoadHandle};
 ///
 /// struct CharacterScene {
 /// 	scene_base: SceneBase,
 /// 	model_load_handle: Option<SkinnedModelLoadHandle>,
-/// 	skinned_model_renderer: Option<SkinnedModelRenderer>,
 /// 	skinned_model: Option<SkinnedModel>,
 /// }
 ///
@@ -1363,17 +1460,7 @@ fn register_loaded_model(asset_key: &str, model_result: Result<SkinnedModel, Str
 ///
 /// 	fn draw(&mut self, graphic: &mut Graphic) {
 /// 		let gl = graphic.get_gl();
-/// 		if self.skinned_model_renderer.is_none() {
-/// 			self.skinned_model_renderer = SkinnedModelRenderer::new(gl, None, None).ok();
-/// 		}
-/// 		let model_result = match (&self.skinned_model_renderer, &self.model_load_handle) {
-/// 			(Some(skinned_model_renderer), Some(model_load_handle)) => {
-/// 				model_load_handle.create_model(gl, skinned_model_renderer)
-/// 			}
-/// 			_ => {
-/// 				None
-/// 			}
-/// 		};
+/// 		let model_result = self.model_load_handle.as_ref().and_then(|model_load_handle| model_load_handle.create_model_without_renderer(gl));
 /// 		if let Some(model_result) = model_result {
 /// 			self.model_load_handle = None;
 /// 			match model_result {
@@ -1430,18 +1517,48 @@ impl SkinnedModelLoadHandle {
 	/// 받는 중이면 None. 끝났으면 지은 모델, 받기에 실패하면 Err("SkinnedModel load failed: 경로", FBX 는 "FbxLoader load failed: 경로"), 해석이나 업로드에 실패하면 그 Err.
 	//==============================================================================
 	pub fn create_model(&self, gl: &crate::GlContext, skinned_model_renderer: &SkinnedModelRenderer) -> Option<Result<SkinnedModel, String>> {
-		self.create_model_with_shader_program(gl, skinned_model_renderer.get_shader_program())
+		self.create_model_with_shader_program(gl, Some(skinned_model_renderer.get_shader_program()))
 	}
 
 	//==============================================================================
-	/// 받은 바이트로 모델 짓기 본문. (create_model 과 같고 렌더러 대신 셰이더 프로그램을 받는다)
+	/// 받은 바이트로 렌더러 없이 모델 짓기. (create_model 과 같고 렌더러를 받지 않는다, 원본 loadFromUrl 의 렌더러를 비운 것)
+	/// - 어느 길로 그려도 화면은 렌더러를 주고 지은 것과 같다. 렌더러를 주고 지은 자산과도 나눠 쓴다. (SkinnedModelAsset::find_without_renderer)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트. (graphic.get_gl())
+	///
+	/// # 돌려줌
+	/// 받는 중이면 None. 끝났으면 지은 모델, 받기나 해석이나 업로드에 실패하면 create_model 과 같은 Err.
+	///
+	/// # 예제
+	/// 다 받으면 지어 툰 렌더러로 그리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Matrix4, SkinnedModel, SkinnedModelLoadHandle, ToonDrawOptions, ToonRenderer};
+	///
+	/// fn draw_when_loaded(gl: &GlContext, renderer: &mut ToonRenderer, load_handle: &SkinnedModelLoadHandle, skinned_model: &mut Option<SkinnedModel>) -> Result<(), String> {
+	/// 	if skinned_model.is_none() {
+	/// 		*skinned_model = load_handle.create_model_without_renderer(gl).transpose()?;
+	/// 	}
+	/// 	if let Some(skinned_model) = skinned_model {
+	/// 		renderer.draw_skinned_model(gl, skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
 	//==============================================================================
-	fn create_model_with_shader_program(&self, gl: &crate::GlContext, shader_program: Rc<ShaderProgram>) -> Option<Result<SkinnedModel, String>> {
+	pub fn create_model_without_renderer(&self, gl: &crate::GlContext) -> Option<Result<SkinnedModel, String>> {
+		self.create_model_with_shader_program(gl, None)
+	}
+
+	//==============================================================================
+	/// 받은 바이트로 모델 짓기 본문. (create_model 과 같고 렌더러 대신 셰이더 프로그램을 받는다, 렌더러 없이 지으면 None)
+	//==============================================================================
+	fn create_model_with_shader_program(&self, gl: &crate::GlContext, shader_program: Option<Rc<ShaderProgram>>) -> Option<Result<SkinnedModel, String>> {
 		if !self.load_handle.is_finished() {
 			return None;
 		}
 		let asset_key = SkinnedModelAsset::normalize_key(self.load_handle.get_asset_path());
-		if let Some(cached_asset) = SkinnedModelAsset::find(&asset_key, &shader_program) {
+		if let Some(cached_asset) = find_cached_asset(gl, &asset_key, shader_program.as_ref()) {
 			return Some(SkinnedModel::create_from_asset(&cached_asset));
 		}
 		let bytes = match self.load_handle.get_bytes() {
@@ -1474,12 +1591,20 @@ impl SkinnedModelLoadHandle {
 	//==============================================================================
 	/// 다 받으면 모델을 짓는 퓨처. (load_from_url_async, load_from_fbx_url_async 가 돌려준다. GL 은 작업을 폴링하는 엔진의 것을 쓴다)
 	//==============================================================================
-	fn create_model_when_loaded(self, shader_program: Rc<ShaderProgram>) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+	fn create_model_when_loaded(self, shader_program: Option<Rc<ShaderProgram>>) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
 		async move {
 			let asset_key = SkinnedModelAsset::normalize_key(self.load_handle.get_asset_path());
 			let bytes_result = (&self.load_handle).await;
 			// 함께 받던 다른 쪽이 먼저 지었으면 나눠 쓴다.
-			if let Some(cached_asset) = SkinnedModelAsset::find(&asset_key, &shader_program) {
+			let cached_asset = match &shader_program {
+				Some(shader_program) => {
+					SkinnedModelAsset::find(&asset_key, shader_program)
+				}
+				None => {
+					task::with_polling_graphic(|graphic| SkinnedModelAsset::find_without_renderer(graphic.get_tracked_gl(), &asset_key)).flatten()
+				}
+			};
+			if let Some(cached_asset) = cached_asset {
 				return SkinnedModel::create_from_asset(&cached_asset);
 			}
 			let bytes = match bytes_result {
@@ -1539,10 +1664,12 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 셰이더 없이 생성. (해석과 포즈 계산만 하는 모델, upload_meshes_and_materials 는 오류)
+	/// 셰이더 없이 생성. (원본 createWithoutShaderProgram)
+	/// - GL 없이 해석(interpret_content, interpret_fbx_content)과 포즈 계산(update)을 한다.
+	/// - gl 을 받는 parse_binary, parse_fbx_content, upload_meshes_and_materials 로 렌더러 없이 올린다. 읽은 서술을 고쳐 올릴 때 쓴다.
 	///
 	/// # 돌려줌
-	/// 셰이더 없는 빈 모델. (interpret_content, interpret_fbx_content, update 는 되고 upload_meshes_and_materials 는 Err)
+	/// 셰이더 없는 빈 모델.
 	//==============================================================================
 	pub fn create_without_shader_program() -> SkinnedModel {
 		SkinnedModel {
@@ -1563,6 +1690,13 @@ impl SkinnedModel {
 			pending_animation_load_list: Vec::new(),
 			asset: None,
 			instance_material_list: Vec::new(),
+			drawable_mesh_list: Vec::new(),
+			bind_bounds_list: Rc::new(Vec::new()),
+			morph_reach_list: Vec::new(),
+			model_bounds: ([0.0; 3], 0.0),
+			pose_sphere_scratch: Vec::new(),
+			is_default_material_double_sided: true,
+			color_space: None,
 		}
 	}
 
@@ -1590,7 +1724,76 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_bytes(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: &SkinnedModelRenderer) -> Result<SkinnedModel, String> {
-		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, skinned_model_renderer.get_shader_program())
+		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, Some(skinned_model_renderer.get_shader_program()))
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 바이트로부터 로드. (GLB, load_from_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromBytes 의 렌더러를 비운 것)
+	/// - 공통 길(ToonRenderer::draw_skinned_model, DrawQueue3D::add_skinned_model)로 그리는 모형은 이것으로 읽는다. 뒤에 SkinnedModelRenderer 로 그려도 화면은 렌더러를 주고 읽은 것과 같다.
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 렌더러 없이 읽어 그리기 줄에 넣기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, GlContext, Matrix4, SkinnedModel, ToonDrawOptions, ToonRenderer};
+	///
+	/// fn draw_fox(gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D, glb_bytes: &[u8]) -> Result<(), String> {
+	/// 	let mut skinned_model = SkinnedModel::load_from_bytes_without_renderer(gl, glb_bytes)?;
+	/// 	skinned_model.play_animation("Walk", 0.0);
+	/// 	skinned_model.update(0.4);
+	/// 	let mut queue = DrawQueue3D::new();
+	/// 	queue.add_skinned_model(&skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &[]);
+	/// 	queue.draw(gl, renderer, camera);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_bytes_without_renderer(gl: &crate::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
+		SkinnedModel::load_from_bytes_with_shader_program(gl, bytes, None)
+	}
+
+	//==============================================================================
+	/// 꼭짓점 색을 담을 색 공간을 정해 바이트로부터 로드. (GLB, 원본 loadFromBytes 의 넷째 인자 colorSpace)
+	/// - 엔진과 다른 색 공간의 ToonRenderer 로 그릴 모형은 그 렌더러의 값을 준다. (다른 load_from_bytes 는 엔진의 색 공간이다)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러. (None 이면 렌더러 없이 읽는다)
+	/// - `color_space`: 파일의 꼭짓점 색을 담을 색 공간. (그릴 ToonRenderer 의 get_color_space 와 같은 값)
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 렌더러의 색 공간으로 읽기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SkinnedModel, ToonRenderer};
+	///
+	/// fn create_model(gl: &GlContext, renderer: &ToonRenderer, glb_bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	SkinnedModel::load_from_bytes_with_color_space(gl, glb_bytes, None, renderer.get_color_space())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_bytes_with_color_space(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
+		SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, skinned_model_renderer.map(|skinned_model_renderer| skinned_model_renderer.get_shader_program()), color_space)
+	}
+
+	//==============================================================================
+	/// 이미 나눈 GLB 청크로부터 로드. (load_from_bytes_with_color_space 의 몸통, Scene3D 는 청크를 따로 들고 쓴다)
+	//==============================================================================
+	pub(crate) fn load_from_content_with_color_space(gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], shader_program: Option<Rc<ShaderProgram>>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
+		skinned_model.color_space = Some(color_space);
+		skinned_model.parse_content(gl, json, binary_buffer)?;
+		Ok(skinned_model)
 	}
 
 	//==============================================================================
@@ -1618,14 +1821,50 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_fbx_bytes(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: &SkinnedModelRenderer) -> Result<SkinnedModel, String> {
-		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, skinned_model_renderer.get_shader_program())
+		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, Some(skinned_model_renderer.get_shader_program()))
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 바이트로부터 로드. (바이너리 FBX, load_from_fbx_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromFbxBytes 의 렌더러를 비운 것)
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: 바이너리 FBX 파일 바이트 전체.
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. (스킨이 붙은 메시만 드로어블이 된다) 파싱, 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// 캐릭터 FBX 를 렌더러 없이 읽고 애니메이션 FBX 를 붙이기
+	/// ```rust,no_run
+	/// use vanilla::SkinnedModel;
+	///
+	/// fn create_character(gl: &vanilla::GlContext, character_bytes: &[u8], walk_bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	let mut skinned_model = SkinnedModel::load_from_fbx_bytes_without_renderer(gl, character_bytes)?;
+	/// 	skinned_model.add_animations_from_fbx_bytes(walk_bytes, "Walk", true)?;
+	/// 	skinned_model.play_animation("Walk", 0.0);
+	/// 	Ok(skinned_model)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_fbx_bytes_without_renderer(gl: &crate::GlContext, bytes: &[u8]) -> Result<SkinnedModel, String> {
+		SkinnedModel::load_from_fbx_bytes_with_shader_program(gl, bytes, None)
+	}
+
+	//==============================================================================
+	/// 생성. (new 와 같고 렌더러 없이 읽으면 셰이더 프로그램이 None)
+	//==============================================================================
+	fn create_with_shader_program(shader_program: Option<Rc<ShaderProgram>>) -> SkinnedModel {
+		let mut skinned_model = SkinnedModel::create_without_shader_program();
+		skinned_model.shader_program = shader_program;
+		skinned_model
 	}
 
 	//==============================================================================
 	/// 바이트로부터 로드. (GLB, 렌더러 대신 그 셰이더 프로그램을 받는다)
 	//==============================================================================
-	fn load_from_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Rc<ShaderProgram>) -> Result<SkinnedModel, String> {
-		let mut skinned_model = SkinnedModel::new(shader_program);
+	fn load_from_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Option<Rc<ShaderProgram>>) -> Result<SkinnedModel, String> {
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
 		skinned_model.parse_binary(gl, bytes)?;
 		Ok(skinned_model)
 	}
@@ -1633,9 +1872,9 @@ impl SkinnedModel {
 	//==============================================================================
 	/// 바이트로부터 로드. (바이너리 FBX, 렌더러 대신 그 셰이더 프로그램을 받는다)
 	//==============================================================================
-	fn load_from_fbx_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Rc<ShaderProgram>) -> Result<SkinnedModel, String> {
+	fn load_from_fbx_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Option<Rc<ShaderProgram>>) -> Result<SkinnedModel, String> {
 		let scene_data = FbxLoader::new().parse(bytes)?;
-		let mut skinned_model = SkinnedModel::new(shader_program);
+		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
 		skinned_model.parse_fbx_content(gl, &scene_data)?;
 		Ok(skinned_model)
 	}
@@ -1709,15 +1948,58 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_url_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		SkinnedModel::load_cached_async(engine, url, skinned_model_renderer, SkinnedModelFileFormat::Glb)
+		SkinnedModel::load_cached_async(engine, url, Some(skinned_model_renderer.get_shader_program()), SkinnedModelFileFormat::Glb)
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (GLB, load_from_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromUrl(gl, url))
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: GLB 애셋 경로.
+	///
+	/// # 돌려줌
+	/// 엔진 작업 안에서 await 하는 퓨처. 실패는 load_from_url_async 와 같은 Err.
+	///
+	/// # 예제
+	/// 엔진 작업에서 렌더러 없이 모델을 받아 나눠 든 자리에 넣기
+	/// ```rust,no_run
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{Engine, SkinnedModel};
+	///
+	/// fn start_model_load(engine: &Engine, model_slot: Rc<RefCell<Option<SkinnedModel>>>) {
+	/// 	let model_future = SkinnedModel::load_from_url_async_without_renderer(engine, "fox.glb");
+	/// 	engine.spawn_task(move |_engine_context| async move {
+	/// 		match model_future.await {
+	/// 			Ok(skinned_model) => {
+	/// 				*model_slot.borrow_mut() = Some(skinned_model);
+	/// 			}
+	/// 			Err(error_message) => {
+	/// 				eprintln!("{}", error_message);
+	/// 			}
+	/// 		}
+	/// 	});
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_url_async_without_renderer(engine: &Engine, url: &str) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		SkinnedModel::load_cached_async(engine, url, None, SkinnedModelFileFormat::Glb)
 	}
 
 	//==============================================================================
 	/// 자산 캐시를 거쳐 받기. (캐시에 있으면 받지 않고 인스턴스, 받는 중이면 그 받기를 나눠 들고, 없으면 받아 지어 캐시에 넣는다)
+	/// - 렌더러 없이 받을 때 그래픽을 빌릴 수 없으면(붙이기 전이거나 내어 준 동안) 여기서 찾지 않고 다 받은 뒤에 찾는다. (바이트는 읽어도 다시 올리지는 않는다)
 	//==============================================================================
-	fn load_cached_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer, file_format: SkinnedModelFileFormat) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		let shader_program = skinned_model_renderer.get_shader_program();
-		let cached_asset = SkinnedModelAsset::find(url, &shader_program);
+	fn load_cached_async(engine: &Engine, url: &str, shader_program: Option<Rc<ShaderProgram>>, file_format: SkinnedModelFileFormat) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		let cached_asset = match &shader_program {
+			Some(shader_program) => {
+				SkinnedModelAsset::find(url, shader_program)
+			}
+			None => {
+				engine.read_available_graphic(|graphic| SkinnedModelAsset::find_without_renderer(graphic.get_tracked_gl(), url)).flatten()
+			}
+		};
 		let load_handle = match cached_asset {
 			Some(_) => {
 				None
@@ -1756,7 +2038,21 @@ impl SkinnedModel {
 	/// 엔진 작업 안에서 await 하는 퓨처. 받기에 실패하면 Err("FbxLoader load failed: 경로"), 그래픽이 붙은 엔진의 작업 밖에서 폴링하면 Err, 파싱, 해석, 업로드에 실패하면 그 Err.
 	//==============================================================================
 	pub fn load_from_fbx_url_async(engine: &Engine, url: &str, skinned_model_renderer: &SkinnedModelRenderer) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
-		SkinnedModel::load_cached_async(engine, url, skinned_model_renderer, SkinnedModelFileFormat::Fbx)
+		SkinnedModel::load_cached_async(engine, url, Some(skinned_model_renderer.get_shader_program()), SkinnedModelFileFormat::Fbx)
+	}
+
+	//==============================================================================
+	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (바이너리 FBX, load_from_fbx_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromFbxUrl(gl, url))
+	///
+	/// # 인자
+	/// - `engine`: 바이트를 부탁할 엔진.
+	/// - `url`: 바이너리 FBX 애셋 경로.
+	///
+	/// # 돌려줌
+	/// 엔진 작업 안에서 await 하는 퓨처. 실패는 load_from_fbx_url_async 와 같은 Err.
+	//==============================================================================
+	pub fn load_from_fbx_url_async_without_renderer(engine: &Engine, url: &str) -> impl Future<Output = Result<SkinnedModel, String>> + 'static {
+		SkinnedModel::load_cached_async(engine, url, None, SkinnedModelFileFormat::Fbx)
 	}
 
 	//==============================================================================
@@ -1932,11 +2228,13 @@ impl SkinnedModel {
 		}
 		self.skin_list = skin_list;
 
+		self.is_default_material_double_sided = false; // 재질을 주지 않은 프리미티브의 기본 재질도 명세의 처음 값이다. (한 면)
+
 		// 중립 머티리얼 서술 구성. (glTF metallic-roughness → 그대로 매핑)
 		let mut material_description_list = Vec::new();
 		if let Some(material_value_list) = json["materials"].as_array() {
 			for material_value in material_value_list.iter() {
-				let mut description = Material::create_default_description();
+				let mut description = LitMaterial::create_default_description();
 				let pbr_metallic_roughness = &material_value["pbrMetallicRoughness"];
 				if pbr_metallic_roughness.is_object() {
 					if let Some(base_color_factor) = read_float_array(&pbr_metallic_roughness["baseColorFactor"]) {
@@ -1949,6 +2247,12 @@ impl SkinnedModel {
 					description.base_color_image = create_gltf_image_description(json, binary_buffer, &pbr_metallic_roughness["baseColorTexture"]);
 					description.metallic_roughness_image = create_gltf_image_description(json, binary_buffer, &pbr_metallic_roughness["metallicRoughnessTexture"]);
 				}
+				// 면과 알파. (처음 값은 명세대로 한 면, OPAQUE, 문턱 0.5, 공통 길만 따른다)
+				let surface = read_gltf_surface_description(material_value);
+				description.is_double_sided = surface.is_double_sided;
+				description.alpha_mode = surface.alpha_mode.map(String::from);
+				description.alpha_cutoff = surface.alpha_cutoff;
+				description.opacity = surface.opacity;
 				description.normal_image = create_gltf_image_description(json, binary_buffer, &material_value["normalTexture"]);
 				description.occlusion_image = create_gltf_image_description(json, binary_buffer, &material_value["occlusionTexture"]);
 				description.emissive_image = create_gltf_image_description(json, binary_buffer, &material_value["emissiveTexture"]);
@@ -2034,6 +2338,7 @@ impl SkinnedModel {
 						apply_texture_transform(second_texture_coordinates, transformed_texture_info, 1.0);
 					}
 				}
+				let vertex_colors = read_vertex_color_array(json, binary_buffer, read_index(&attributes["COLOR_0"]))?;
 				let joints;
 				let mut weights;
 				if is_static_mesh {
@@ -2122,6 +2427,7 @@ impl SkinnedModel {
 					normals,
 					texture_coordinates,
 					second_texture_coordinates,
+					vertex_colors,
 					joints,
 					weights,
 					indices,
@@ -2160,7 +2466,8 @@ impl SkinnedModel {
 					let node_index = read_index(&channel_value["target"]["node"]);
 					let path = channel_value["target"]["path"].as_str().and_then(AnimationPath::from_name);
 					if let (Some(node_index), Some(path)) = (node_index, path) {
-						channels.push(AnimationChannel { node_index, path, times, values, cursor: 0 });
+						let interpolation = AnimationInterpolation::from_name(sampler_value["interpolation"].as_str().unwrap_or("LINEAR"));
+						channels.push(AnimationChannel { node_index, path, times, values, interpolation, cursor: 0 });
 					}
 				}
 				animation_list.push(AnimationClip {
@@ -2285,11 +2592,15 @@ impl SkinnedModel {
 			})
 		};
 
+		self.is_default_material_double_sided = true;
+
 		// 중립 머티리얼 서술 구성. (FBX phong → 비금속 + 스펙큘러/글로스 근사 경로)
+		// - 불투명도가 1 보다 작은 재질은 공통 길에서 비치는 것이다. 면은 양면 그대로다. (FBX 의 면 버리기 Culling 은 재질이 아니라 모형 노드의 칸이라 읽지 않는다)
 		let mut material_description_list = Vec::with_capacity(scene_data.material_by_id.len());
 		for fbx_material in scene_data.material_by_id.values().iter() {
-			let mut description = Material::create_default_description();
+			let mut description = LitMaterial::create_default_description();
 			description.base_color_factor = [fbx_material.diffuse_color[0], fbx_material.diffuse_color[1], fbx_material.diffuse_color[2]];
+			description.opacity = fbx_material.opacity;
 			description.base_color_image = create_fbx_image_description(fbx_material.diffuse_texture_id);
 			description.normal_image = create_fbx_image_description(fbx_material.normal_texture_id);
 			description.specular_image = create_fbx_image_description(fbx_material.specular_texture_id);
@@ -2401,6 +2712,7 @@ impl SkinnedModel {
 					normals: Some(corner_arrays.normals),
 					texture_coordinates: Some(corner_arrays.texture_coordinates),
 					second_texture_coordinates: corner_arrays.second_texture_coordinates,
+					vertex_colors: None,
 					joints: corner_arrays.joints,
 					weights: corner_arrays.weights,
 					indices: None,
@@ -2537,7 +2849,7 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 중립 메시/머티리얼 서술 업로드. (공용, Material 생성 + 버텍스 어레이/드로어블 구성)
+	/// 중립 메시/머티리얼 서술 업로드. (공용, LitMaterial 생성 + 버텍스 어레이/드로어블 구성)
 	/// - 예전 자산은 먼저 놓는다. (destroy, 다시 불러도 새지 않는다)
 	/// - 올린 버퍼, 머티리얼, 모프 텍스처와 지금 노드, 스킨, 클립을 새 자산(SkinnedModelAsset, 참조 수 1)으로 묶고 이 모델이 그 첫 인스턴스가 된다.
 	///
@@ -2547,27 +2859,26 @@ impl SkinnedModel {
 	/// - `material_description_list`: 머티리얼 서술 목록. (material_index 가 가리키는 자리)
 	///
 	/// # 돌려줌
-	/// 다 되면 Ok. 셰이더 없이 만든 모델이거나, 머티리얼이나 GL 객체를 지을 수 없으면 Err.
+	/// 다 되면 Ok. 머티리얼이나 GL 객체를 지을 수 없으면 Err.
 	//==============================================================================
 	pub fn upload_meshes_and_materials(&mut self, gl: &crate::GlContext, mesh_description_list: Vec<MeshDescription>, material_description_list: Vec<MaterialDescription>) -> Result<(), String> {
-		let shader_program = match &self.shader_program {
-			Some(shader_program) => {
-				shader_program.clone()
-			}
-			None => {
-				return Err(String::from("SkinnedModel: no shader program to upload with."));
-			}
-		};
+		let shader_program = self.shader_program.clone();
 		self.destroy(gl);
 		let mut material_list = Vec::with_capacity(material_description_list.len());
 		for material_description in material_description_list.iter() {
-			let material = Material::create_from_description(gl, shader_program.clone(), material_description)?;
+			let material = LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), material_description)?;
+			// 모형 파일의 바탕색과 빛남 그림은 sRGB 다. 값 그대로 올린 것(is_color_data 를 켜지 않은 것)은 공통 길의 셰이더가 푼다. (전용 길은 값 그대로 읽는다)
+			let is_encoded = |image_description: &Option<ImageDescription>| image_description.as_ref().is_some_and(|image_description| !image_description.is_color_data);
+			material.mark_encoded_color_textures(is_encoded(&material_description.base_color_image), is_encoded(&material_description.emissive_image));
 			material_list.push(Rc::new(material));
 		}
-		let default_description = Material::create_default_description();
-		let default_material = Rc::new(Material::create_from_description(gl, shader_program.clone(), &default_description)?);
+		let default_description = MaterialDescription { is_double_sided: self.is_default_material_double_sided, ..LitMaterial::create_default_description() };
+		let default_material = Rc::new(LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), &default_description)?);
 
-		let mut buffer_byte_count = 0;
+		// 공통 길의 셰이더가 읽지만 스킨 모형의 꼭짓점에 없는 어트리뷰트의 값. (드로어블이 모두 같이 쓰는 작은 버퍼 하나)
+		let constant_attribute_buffer = create_constant_attribute_buffer(gl)?;
+		let bind_bounds_list: Vec<(JointBounds, f64)> = mesh_description_list.iter().map(|mesh_description| (read_joint_bounds(mesh_description), read_morph_reach(&mesh_description.morph_targets, mesh_description.positions.len() / 3))).collect();
+		let mut buffer_byte_count = CONSTANT_ATTRIBUTE_BYTE_COUNT;
 		let mut template_drawable_list = Vec::with_capacity(mesh_description_list.len());
 		for mut mesh_description in mesh_description_list.into_iter() {
 			let generated_normals;
@@ -2580,7 +2891,7 @@ impl SkinnedModel {
 					&generated_normals
 				}
 			};
-			// 꼭짓점 버퍼. (셰이더와 상관없이 위치, 노멀, UV 가 있으면 UV, 관절, 가중치 차례로 늘 짓는다)
+			// 꼭짓점 버퍼. (셰이더와 상관없이 위치, 노멀, UV 가 있으면 UV, 관절, 가중치, 파일의 꼭짓점 색이 있으면 색 차례로 늘 짓는다)
 			// - 버텍스 어레이는 엔진 표준 꼭짓점 꼴(ATTRIBUTE_LOCATIONS_3D, UV 는 12 의 xy, 2 번 UV 는 12 의 zw, 관절 5, 가중치 6)로 붙인다.
 			//   그래서 표준 꼴을 읽는 프로그램이면 어느 셰이더로도 같은 버텍스 어레이로 그린다. 다른 꼴의 프로그램은 read_drawable_vertex_array 가 따로 짓는다.
 			// - 셈은 f64 로 들고 GPU 에는 f32 로 올린다. (원본 Float32Array) 관절은 u16 그대로 올린다. (원본 Uint16Array)
@@ -2616,7 +2927,22 @@ impl SkinnedModel {
 			let float32_weights = to_float32_list(&mesh_description.weights);
 			vertex_buffer_list.push(upload_vertex_buffer(gl, slice_to_bytes(&float32_weights))?);
 			buffer_byte_count += std::mem::size_of_val(float32_weights.as_slice());
+			let color_buffer = match read_vertex_colors(&mesh_description) {
+				Some(vertex_colors) => {
+					let color_data = encode_vertex_colors(vertex_colors, self.color_space.unwrap_or_else(crate::core::colorspace::read_engine_color_space));
+					buffer_byte_count += color_data.len();
+					Some(upload_vertex_buffer(gl, &color_data)?)
+				}
+				None => {
+					None
+				}
+			};
+			vertex_buffer_list.extend(color_buffer);
 			attach_drawable_attributes(gl, &vertex_buffer_list, &mesh_description, None, &read_standard_vertex_attribute_list());
+			attach_constant_attributes(gl, constant_attribute_buffer);
+			if let Some(color_buffer) = color_buffer {
+				attach_vertex_colors(gl, color_buffer);
+			}
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -2689,7 +3015,7 @@ impl SkinnedModel {
 		// 자산으로 묶고 첫 인스턴스로 붙는다.
 		let mut asset_material_list = material_list;
 		asset_material_list.push(default_material);
-		let skinned_model_asset = Rc::new(SkinnedModelAsset::new(shader_program, SkinnedModelAssetContent {
+		let asset_content = SkinnedModelAssetContent {
 			drawable_list: template_drawable_list,
 			material_list: asset_material_list,
 			node_list: self.node_list.clone(),
@@ -2697,7 +3023,16 @@ impl SkinnedModel {
 			skin_list: self.skin_list.iter().map(create_instance_skin).collect(),
 			animation_list: self.animation_list.clone(),
 			buffer_byte_count,
-		}));
+		};
+		let skinned_model_asset = Rc::new(match shader_program {
+			Some(shader_program) => {
+				SkinnedModelAsset::new(shader_program, asset_content)
+			}
+			None => {
+				SkinnedModelAsset::create_without_shader_program(gl, asset_content)
+			}
+		});
+		skinned_model_asset.set_drawable_mesh_content(constant_attribute_buffer, bind_bounds_list);
 		self.attach_asset(skinned_model_asset);
 		Ok(())
 	}
@@ -2719,7 +3054,28 @@ impl SkinnedModel {
 			Some(0)
 		};
 		self.previous_animation_index = None;
+		self.bind_bounds_list = skinned_model_asset.get_bind_bounds_list();
+		self.morph_reach_list = self.bind_bounds_list.iter().map(|(_, morph_reach)| *morph_reach).collect();
+		self.model_bounds = ([0.0; 3], 0.0);
+		self.drawable_mesh_list = match skinned_model_asset.get_constant_attribute_buffer() {
+			Some(constant_attribute_buffer) => {
+				self.drawable_list.iter().map(|drawable| create_drawable_mesh(drawable, constant_attribute_buffer, read_uv_component_count(&drawable.mesh_description))).collect()
+			}
+			None => {
+				Vec::new()
+			}
+		};
+		self.sync_drawable_meshes();
 		self.asset = Some(skinned_model_asset);
+	}
+
+	//==============================================================================
+	/// 드로어블의 공통 길 모형을 모프 상태에 맞추기. (모프 텍스처를 올렸거나 타깃이나 가중치를 바꾼 뒤)
+	//==============================================================================
+	fn sync_drawable_meshes(&mut self) {
+		for (mesh, drawable) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()) {
+			sync_drawable_mesh(mesh, drawable);
+		}
 	}
 
 	//==============================================================================
@@ -2733,7 +3089,7 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn create_from_asset(skinned_model_asset: &Rc<SkinnedModelAsset>) -> Result<SkinnedModel, String> {
 		skinned_model_asset.retain()?;
-		let mut skinned_model = SkinnedModel::new(skinned_model_asset.get_shader_program().clone());
+		let mut skinned_model = SkinnedModel::create_with_shader_program(skinned_model_asset.find_shader_program().cloned());
 		skinned_model.attach_asset(skinned_model_asset.clone());
 		Ok(skinned_model)
 	}
@@ -2976,7 +3332,9 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn upload_morph_targets(&mut self, gl: &crate::GlContext, drawable_index: usize) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
-		upload_drawable_morph_targets(gl, drawable)
+		let result = upload_drawable_morph_targets(gl, drawable);
+		self.sync_drawable_meshes();
+		result
 	}
 
 	//==============================================================================
@@ -3076,6 +3434,9 @@ impl SkinnedModel {
 		Rc::make_mut(&mut drawable.morph_target_list).push(MorphTarget { name: target_name.to_string(), position_deltas, normal_deltas });
 		drawable.morph_weights.resize(drawable.morph_target_list.len(), 0.0);
 		drawable.is_morph_dirty = true;
+		if let Some(morph_reach) = self.morph_reach_list.get_mut(drawable_index) {
+			*morph_reach = read_morph_reach(&drawable.morph_target_list, drawable.vertex_count);
+		}
 		Ok(())
 	}
 
@@ -3087,12 +3448,17 @@ impl SkinnedModel {
 	/// - `weight`: 가중치. (0 = 없음, 1 = 델타 그대로, 자르지 않는다)
 	//==============================================================================
 	pub fn set_morph_weight(&mut self, target_name: &str, weight: f64) {
+		let mut is_changed = false;
 		for drawable in self.drawable_list.iter_mut() {
 			for target_index in 0..drawable.morph_target_list.len() {
 				if drawable.morph_target_list[target_index].name == target_name {
 					drawable.morph_weights[target_index] = weight as f32;
+					is_changed = true;
 				}
 			}
+		}
+		if is_changed {
+			self.sync_drawable_meshes();
 		}
 	}
 
@@ -3126,7 +3492,7 @@ impl SkinnedModel {
 	/// # 돌려줌
 	/// 바꿨으면 Ok. 드로어블이 없으면 Err.
 	//==============================================================================
-	pub fn set_material(&mut self, drawable_index: usize, material: Rc<Material>) -> Result<(), String> {
+	pub fn set_material(&mut self, drawable_index: usize, material: Rc<LitMaterial>) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		drawable.material = material;
 		Ok(())
@@ -3156,7 +3522,7 @@ impl SkinnedModel {
 	/// }
 	/// ```
 	//==============================================================================
-	pub fn get_material(&mut self, drawable_index: usize) -> Result<Rc<Material>, String> {
+	pub fn get_material(&mut self, drawable_index: usize) -> Result<Rc<LitMaterial>, String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		let is_instance_material = self.instance_material_list.iter().any(|instance_material| Rc::ptr_eq(instance_material, &drawable.material));
 		if !is_instance_material {
@@ -3176,7 +3542,7 @@ impl SkinnedModel {
 	/// # 돌려줌
 	/// 지금 드로어블에 낀 머티리얼. (get_material 로 갈라졌으면 그 사본, set_material 로 바꿨으면 그것) 드로어블이 없으면 Err.
 	//==============================================================================
-	pub fn get_shared_material(&self, drawable_index: usize) -> Result<Rc<Material>, String> {
+	pub fn get_shared_material(&self, drawable_index: usize) -> Result<Rc<LitMaterial>, String> {
 		let drawable = self.drawable_list.get(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
 		Ok(drawable.material.clone())
 	}
@@ -3417,7 +3783,12 @@ impl SkinnedModel {
 	/// 		let vertex_array = skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_ref())?;
 	/// 		unsafe {
 	/// 			gl.bind_vertex_array(Some(vertex_array));
-	/// 			gl.draw_elements(glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
+	/// 			if drawable.is_indexed {
+	/// 				gl.draw_elements(glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
+	/// 			}
+	/// 			else {
+	/// 				gl.draw_arrays(glow::TRIANGLES, 0, drawable.vertex_count as i32);
+	/// 			}
 	/// 		}
 	/// 	}
 	/// 	unsafe {
@@ -3482,7 +3853,45 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// 돌리는 클립의 시각 설정. (원본 setAnimationTime, 유니티 AnimationState.time, 다음 update 가 여기서부터 나아간다)
+	/// - 자세는 update 가 셈한다. 멈춘 자세 하나를 보려면 이것을 부른 뒤 update(0.0) 을 부른다. 크로스페이드 중이면 앞 클립을 놓고 이 클립의 자세만 남긴다.
+	///
+	/// # 인자
+	/// - `time`: 클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다)
+	///
+	/// # 예제
+	/// 걷는 클립의 0.4 초 자세로 멈추기
+	/// ```rust
+	/// use vanilla::SkinnedModel;
+	///
+	/// let glb_bytes = std::fs::read("examples/assets/ancientmountain/fox.glb").unwrap();
+	/// let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).unwrap();
+	/// let mut skinned_model = SkinnedModel::create_without_shader_program();
+	/// skinned_model.interpret_content(&json, &binary_buffer).unwrap();
+	/// skinned_model.play_animation("Walk", 0.0);
+	/// skinned_model.set_animation_time(0.4);
+	/// skinned_model.update(0.0);
+	/// assert_eq!(skinned_model.get_animation_time(), 0.4);
+	/// ```
+	//==============================================================================
+	pub fn set_animation_time(&mut self, time: f64) {
+		self.current_time = time;
+		self.previous_animation_index = None;
+	}
+
+	//==============================================================================
+	/// 돌리는 클립의 시각 반환. (원본 getAnimationTime)
+	///
+	/// # 돌려줌
+	/// 클립 시각. (초, 되감지 않고 이어진 값, 클립이 없으면 0)
+	//==============================================================================
+	pub fn get_animation_time(&self) -> f64 {
+		self.current_time
+	}
+
+	//==============================================================================
 	/// 애니메이션 샘플링. (클립 인덱스, 현재 노드 포즈에 가중 블렌딩)
+	/// - 키 사이는 채널의 interpolation 대로다. Linear 는 선형(회전은 구면 선형), Step 은 앞 키의 값, CubicSpline 은 접선을 쓰는 에르미트(회전은 셈한 뒤 정규화)다.
 	///
 	/// # 인자
 	/// - `animation_index`: 클립 인덱스. (밖이면 무시)
@@ -3546,7 +3955,61 @@ impl SkinnedModel {
 				}
 			}
 		}
+		self.update_matrices();
+	}
 
+	//==============================================================================
+	/// 바깥에서 셈한 자세 걸기. (update 대신 부른다, 클립 시간은 흐르지 않고 월드/조인트 행렬까지 계산한다)
+	///
+	/// # 인자
+	/// - `pose_values`: 노드마다 열 칸(이동 x y z, 회전 x y z w, 배율 x y z)을 노드 번호 차례로 이은 자세. (부모 기준, 모자란 노드는 기본 포즈, 조인트 회전 오프셋은 이 뒤에 곱한다)
+	///
+	/// # 예제
+	/// 첫 노드를 옆으로 1 옮긴 자세 걸기
+	/// ```rust
+	/// use vanilla::SkinnedModel;
+	///
+	/// fn shift_first_node(skinned_model: &mut SkinnedModel) {
+	/// 	let mut pose_values = Vec::new();
+	/// 	for node in skinned_model.get_node_list() {
+	/// 		let rotation = node.base_rotation;
+	/// 		pose_values.extend_from_slice(&node.base_translation);
+	/// 		pose_values.extend_from_slice(&[rotation.x, rotation.y, rotation.z, rotation.w]);
+	/// 		pose_values.extend_from_slice(&node.base_scale);
+	/// 	}
+	/// 	if let Some(first_value) = pose_values.first_mut() {
+	/// 		*first_value += 1.0;
+	/// 	}
+	/// 	skinned_model.apply_pose(&pose_values);
+	/// }
+	///
+	/// let mut skinned_model = SkinnedModel::create_without_shader_program();
+	/// shift_first_node(&mut skinned_model);
+	/// assert!(skinned_model.get_node_list().is_empty());
+	/// ```
+	//==============================================================================
+	pub fn apply_pose(&mut self, pose_values: &[f64]) {
+		for (node_index, node) in self.node_list.iter_mut().enumerate() {
+			match pose_values.get(node_index * 10..node_index * 10 + 10) {
+				Some(values) => {
+					node.current_translation = [values[0], values[1], values[2]];
+					node.current_rotation = Quaternion::create(values[3], values[4], values[5], values[6]);
+					node.current_scale = [values[7], values[8], values[9]];
+				}
+				None => {
+					node.current_translation = node.base_translation;
+					node.current_rotation = node.base_rotation;
+					node.current_scale = node.base_scale;
+				}
+			}
+		}
+		self.update_matrices();
+	}
+
+	//==============================================================================
+	/// 지금 노드 포즈로 행렬 갱신. (조인트 회전 오프셋 → 월드 행렬 → 조인트 행렬 → 경계 구)
+	//==============================================================================
+	fn update_matrices(&mut self) {
 		// 3. 조인트 회전 오프셋. (절차 포즈 가공)
 		for (node_index, offset_rotation) in self.joint_rotation_offsets.iter() {
 			if let Some(node) = self.node_list.get_mut(*node_index) {
@@ -3604,6 +4067,23 @@ impl SkinnedModel {
 				};
 				joint_matrix.write_to_slice(&mut skin.joint_matrix_array, joint_index * 16);
 			}
+		}
+
+		// 6. 지금 자세의 경계 구. (드로어블마다, 모형 전체)
+		if self.drawable_mesh_list.is_empty() {
+			return;
+		}
+		self.sync_drawable_meshes();
+		for (drawable_index, (mesh, drawable)) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()).enumerate() {
+			if let (Some((joint_bounds, _)), Some(skin)) = (self.bind_bounds_list.get(drawable_index), self.skin_list.get(drawable.skin_index)) {
+				let morph_reach = self.morph_reach_list.get(drawable_index).copied().unwrap_or(0.0);
+				(mesh.bounding_center, mesh.bounding_radius) = read_pose_bounds(joint_bounds, &skin.joint_matrix_array, morph_reach, &drawable.morph_weights, &mut self.pose_sphere_scratch);
+				mesh.is_pose_mirrored = is_pose_mirrored(joint_bounds, &skin.joint_matrix_array);
+			}
+		}
+		self.model_bounds = read_model_bounds(&self.drawable_mesh_list);
+		for mesh in self.drawable_mesh_list.iter_mut() {
+			mesh.probe_bounds = Some(self.model_bounds);
 		}
 	}
 
@@ -3669,10 +4149,10 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 셰이더 프로그램 반환. (셰이더 없이 만든 모델이면 None)
+	/// 셰이더 프로그램 반환. (렌더러 없이 읽었거나 셰이더 없이 만든 모델이면 None)
 	///
 	/// # 돌려줌
-	/// 업로드에 쓰는 셰이더 프로그램. 셰이더 없이 만든 모델이면 None.
+	/// 머티리얼이 참조하는 셰이더 프로그램. 렌더러 없이 읽었거나 셰이더 없이 만든 모델이면 None. (렌더러가 먼저 올린 자산을 나눠 쓰면 그 렌더러의 것)
 	//==============================================================================
 	pub fn get_shader_program(&self) -> Option<&Rc<ShaderProgram>> {
 		self.shader_program.as_ref()
@@ -3719,6 +4199,60 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// 드로어블의 공통 길 모형 반환. (원본 getDrawableMesh, ToonRenderer::draw_mesh, DrawQueue3D::add_mesh, LodGroup::set_bounds_from_mesh 에 넘기는 모형, 유니티 SkinnedMeshRenderer.sharedMesh 자리)
+	/// - 꼭짓점과 번호 버퍼는 이 모델의 것을 그대로 쓴다. 관절 행렬은 그리기 꼴의 joint_matrices 로 넘긴다. (get_skin_list()[드로어블의 skin_index].joint_matrix_array)
+	///   모프 가중치는 set_morph_weight 로 정한 것이 바로 걸리고, 경계 구는 update 나 apply_pose 가 지금 자세로 바꾼다.
+	/// - 이 모델의 것이라 ToonRenderer::delete_mesh 로 지우지 않는다. 인스턴스 여럿으로 묶어 그리지(draw_mesh_instanced, add_mesh_instance_buffer) 못한다.
+	/// - 모형 전체를 그릴 때는 add_skinned_model 이나 draw_skinned_model 이 이것을 드로어블마다 부른다.
+	///
+	/// # 인자
+	/// - `drawable_index`: 드로어블 자리.
+	///
+	/// # 돌려줌
+	/// 공통 길의 모형. (ToonRenderer::create_mesh 의 결과와 같은 타입) 드로어블이 없으면 Err.
+	///
+	/// # 예제
+	/// 드로어블 하나만 자기 재질로 줄에 담기
+	/// ```rust,no_run
+	/// use vanilla::{DrawQueue3D, Matrix4, SkinnedModel, ToonDrawOptions, UnlitMaterial};
+	///
+	/// fn queue_first_drawable<'a>(queue: &mut DrawQueue3D<'a>, skinned_model: &'a SkinnedModel, material: &'a UnlitMaterial) -> Result<(), String> {
+	/// 	let drawable = &skinned_model.get_drawable_list()[0];
+	/// 	let joint_matrices = &skinned_model.get_skin_list()[drawable.skin_index].joint_matrix_array;
+	/// 	queue.add_mesh(skinned_model.get_drawable_mesh(0)?, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(material), joint_matrices: Some(joint_matrices), ..ToonDrawOptions::default() });
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_drawable_mesh(&self, drawable_index: usize) -> Result<&ToonMesh, String> {
+		self.drawable_mesh_list.get(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))
+	}
+
+	//==============================================================================
+	/// 지금 자세의 모형 전체 경계 구 반환. (원본 getBoundingSphere, 모형 좌표, update 나 apply_pose 가 바꾼다)
+	/// - 관절마다 그 관절을 따르는 꼭짓점의 구를 관절 행렬로 옮겨 두른 것이라 스킨 꼭짓점이 모두 안에 든다. 모프는 가중치 1 까지 옮길 수 있는 길이만큼 넓힌다.
+	/// - LodGroup::set_reference_point 와 set_size, ShadowMap::fit_character_light_matrix 에 넘길 때는 모형 행렬로 옮긴다.
+	///
+	/// # 돌려줌
+	/// (가운데, 반지름). (올리기 전이나 자세를 셈하기 전이면 모두 0)
+	///
+	/// # 예제
+	/// 자세가 바뀐 모형을 캐릭터 그림자 칸에 맞추기
+	/// ```rust,no_run
+	/// use vanilla::{CharacterShadowBounds, ShadowMap, SkinnedModel, Vector3};
+	///
+	/// fn fit_character(shadow_map: &mut ShadowMap, skinned_model: &mut SkinnedModel) {
+	/// 	skinned_model.update(1.0 / 60.0);
+	/// 	let (center, radius) = skinned_model.get_bounding_sphere();
+	/// 	shadow_map.fit_character_light_matrix(&[CharacterShadowBounds { center, radius }], Vector3::create(-0.4, -1.0, -0.3), 0.1);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_bounding_sphere(&self) -> ([f64; 3], f64) {
+		self.model_bounds
+	}
+
+	//==============================================================================
 	/// 드로어블 목록 반환.
 	///
 	/// # 돌려줌
@@ -3757,6 +4291,7 @@ impl SkinnedModel {
 	/// - `gl`: 드로어블을 지은 GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&mut self, gl: &crate::GlContext) {
+		self.drawable_mesh_list.clear();
 		for drawable in self.drawable_list.drain(..) {
 			unsafe {
 				if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer {
@@ -3810,16 +4345,31 @@ fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [Skinned
 		while channel.cursor + 2 < key_count && times[channel.cursor + 1] < looped_time {
 			channel.cursor += 1;
 		}
-		let frame_index = channel.cursor;
-		let next_index = (frame_index + 1).min(key_count - 1);
+		let mut frame_index = channel.cursor;
+		let mut next_index = (frame_index + 1).min(key_count - 1);
 		let span_duration = times[next_index] - times[frame_index];
-		let factor = if span_duration > 0.0 {
+		let mut factor = if span_duration > 0.0 {
 			((looped_time - (times[frame_index])) / span_duration).clamp(0.0, 1.0)
 		}
 		else {
 			0.0
 		};
 		let values = &channel.values;
+		match channel.interpolation {
+			AnimationInterpolation::Linear => {}
+			AnimationInterpolation::Step => {
+				// 다음 키의 시각부터는 다음 키, 그 앞은 앞 키의 값 그대로.
+				if looped_time >= times[next_index] {
+					frame_index = next_index;
+				}
+				next_index = frame_index;
+				factor = 0.0;
+			}
+			AnimationInterpolation::CubicSpline => {
+				apply_cubic_spline_channel(channel, node, drawable_list, [frame_index, next_index], span_duration, factor, blend_weight);
+				continue;
+			}
+		}
 
 		match channel.path {
 			AnimationPath::Rotation => {
@@ -3876,6 +4426,58 @@ fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [Skinned
 						let current_weight = drawable.morph_weights[target_index] as f64;
 						drawable.morph_weights[target_index] = (current_weight + (sampled_value - current_weight) * blend_weight) as f32;
 					}
+				}
+			}
+		}
+	}
+}
+
+//==============================================================================
+/// CUBICSPLINE 채널 하나를 지금 포즈에 섞기. (키 값이 모자란 채널은 건너뛴다)
+//==============================================================================
+fn apply_cubic_spline_channel(channel: &AnimationChannel, node: &mut SkinnedModelNode, drawable_list: &mut [Drawable], key_pair: [usize; 2], span_duration: f64, factor: f64, blend_weight: f64) {
+	let [frame_index, next_index] = key_pair;
+	let values = &channel.values;
+	let key_limit = (next_index + 1) * CUBIC_SPLINE_GROUP_COUNT;
+	let sample_component = |component_count: usize, component_index: usize| sample_cubic_spline(values, frame_index, next_index, component_count, component_index, span_duration, factor);
+	match channel.path {
+		AnimationPath::Rotation => {
+			if key_limit * 4 > values.len() {
+				return;
+			}
+			let sampled_rotation = Quaternion::create(sample_component(4, 0), sample_component(4, 1), sample_component(4, 2), sample_component(4, 3)).normalize();
+			node.current_rotation = if blend_weight >= 1.0 {
+				sampled_rotation
+			}
+			else {
+				Quaternion::slerp(node.current_rotation, sampled_rotation, blend_weight)
+			};
+		}
+		AnimationPath::Translation | AnimationPath::Scale => {
+			if key_limit * 3 > values.len() {
+				return;
+			}
+			let target_array = if channel.path == AnimationPath::Translation {
+				&mut node.current_translation
+			}
+			else {
+				&mut node.current_scale
+			};
+			for (component_index, target_value) in target_array.iter_mut().enumerate() {
+				let sampled_value = sample_component(3, component_index);
+				*target_value += (sampled_value - *target_value) * blend_weight;
+			}
+		}
+		AnimationPath::Weights => {
+			for drawable in drawable_list.iter_mut() {
+				let target_count = drawable.morph_weights.len();
+				if drawable.node_index != Some(channel.node_index) || key_limit * target_count > values.len() {
+					continue;
+				}
+				for target_index in 0..target_count {
+					let sampled_value = sample_component(target_count, target_index);
+					let current_weight = drawable.morph_weights[target_index] as f64;
+					drawable.morph_weights[target_index] = (current_weight + (sampled_value - current_weight) * blend_weight) as f32;
 				}
 			}
 		}
@@ -3942,10 +4544,10 @@ fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &Fbx
 				quaternion_values[key_index * 4 + 2] = rotation_quaternion.z;
 				quaternion_values[key_index * 4 + 3] = rotation_quaternion.w;
 			}
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 		else {
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 	}
 	channels
@@ -4129,6 +4731,44 @@ pub fn read_float_accessor_array(json: &Value, binary_buffer: &[u8], accessor_in
 }
 
 //==============================================================================
+/// 꼭짓점 색 COLOR_0 의 선형 RGBA. (꼭짓점마다 넷, VEC3 이면 A 가 1, 정수 색은 늘 정규화로 읽고, 모든 칸을 0 ~ 1 로 자른다, 접근자가 없으면 None, 원본 readVertexColorArray)
+/// - glTF 2.0 의 뜻이다. (<https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#meshes-overview> "All components of each COLOR_0 accessor element MUST be clamped to \[0.0, 1.0\] range.")
+//==============================================================================
+fn read_vertex_color_array(json: &Value, binary_buffer: &[u8], accessor_index: Option<usize>) -> Result<Option<Vec<f64>>, String> {
+	let Some(accessor_index) = accessor_index else {
+		return Ok(None);
+	};
+	let source_array = read_accessor_array(json, binary_buffer, accessor_index)?;
+	let divisor = match source_array.get_component_type() {
+		COMPONENT_TYPE_BYTE => {
+			127.0
+		}
+		COMPONENT_TYPE_UNSIGNED_BYTE => {
+			255.0
+		}
+		COMPONENT_TYPE_SHORT => {
+			32767.0
+		}
+		COMPONENT_TYPE_UNSIGNED_SHORT => {
+			65535.0
+		}
+		_ => {
+			1.0
+		}
+	};
+	let source_values = source_array.to_float_list();
+	let vertex_count = json["accessors"][accessor_index]["count"].as_u64().unwrap_or(0) as usize;
+	let component_count = if vertex_count > 0 { source_values.len() / vertex_count } else { 0 };
+	let mut vertex_colors = vec![1.0; vertex_count * 4];
+	for (vertex_index, vertex_color) in vertex_colors.chunks_exact_mut(4).enumerate() {
+		for component_index in 0..component_count.min(4) {
+			vertex_color[component_index] = ((source_values[vertex_index * component_count + component_index] / divisor).clamp(0.0, 1.0) as f32) as f64;
+		}
+	}
+	Ok(Some(vertex_colors))
+}
+
+//==============================================================================
 /// 텍스처 정보의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없거나 다른 좌표 묶음의 것이면 그대로 둔다)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
 ///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
@@ -4182,7 +4822,7 @@ fn unweld_attribute_array<T: Copy + Default>(values: &[T], corner_indices: &[usi
 
 //==============================================================================
 /// 노멀이 없는 glTF 프리미티브를 평평한 노멀로 풀기. (glTF 2.0 명세: 노멀이 없으면 삼각형마다 노멀 하나인 평평한 노멀이고, 탄젠트는 무시한다, 원본 createFlatNormalArrays)
-/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 2 번 텍스처 좌표, 조인트, 가중치, 모프 타깃의 델타)
+/// - 꼭짓점을 번호 차례대로 삼각형마다 따로 풀고 번호 없이 그린다. (위치, 텍스처 좌표, 2 번 텍스처 좌표, 색, 조인트, 가중치, 모프 타깃의 델타)
 /// - 삼각형마다 (p1 - p0) x (p2 - p0) 을 길이 1 로 줄여 세 꼭짓점에 준다. (넓이가 0 인 삼각형은 0, 셈은 64 비트 실수로 하고 원본 Float32Array 와 같게 32 비트 실수로 반올림해 담는다)
 /// - 툰 GLB 읽기(glbmeshreader.rs 의 create_flat_normals)와 같은 차례, 같은 셈이다.
 ///
@@ -4220,6 +4860,7 @@ fn create_flat_normal_arrays(mesh_description: &mut MeshDescription) {
 	}
 	mesh_description.texture_coordinates = mesh_description.texture_coordinates.as_ref().map(|texture_coordinates| unweld_attribute_array(texture_coordinates, &corner_indices, 2));
 	mesh_description.second_texture_coordinates = mesh_description.second_texture_coordinates.as_ref().map(|second_texture_coordinates| unweld_attribute_array(second_texture_coordinates, &corner_indices, 2));
+	mesh_description.vertex_colors = mesh_description.vertex_colors.as_ref().map(|vertex_colors| unweld_attribute_array(vertex_colors, &corner_indices, 4));
 	mesh_description.joints = unweld_attribute_array(&mesh_description.joints, &corner_indices, 4);
 	mesh_description.weights = unweld_attribute_array(&mesh_description.weights, &corner_indices, 4);
 	for morph_target in mesh_description.morph_targets.iter_mut() {
@@ -4436,6 +5077,62 @@ mod tests {
 			self.buffer_view_list.push(buffer_view);
 			self.buffer_view_list.len() - 1
 		}
+	}
+
+	//==============================================================================
+	/// glTF 의 보간 종류: STEP 은 앞 키의 값, CUBICSPLINE 은 명세의 에르미트. (원본 tests/graphics3d/animationinterpolation.test.mjs, 모프 가중치는 가짜 GL 로 올린 드로어블에서 읽는다)
+	//==============================================================================
+	#[test]
+	fn animation_interpolation_modes() {
+		use crate::graphics3d::cubicspline::testscene::{assert_values_near, calculate_expected, create_interpolation_curves, create_interpolation_glb, SAMPLE_TIME_LIST};
+		use crate::core::imagetexturecache::fake_gl;
+		let gl = fake_gl::create_context();
+		let shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
+		let mut skinned_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &create_interpolation_glb(), Some(shader_program)).expect("model");
+		for (animation_index, interpolation) in [(1, "STEP"), (2, "CUBICSPLINE")] {
+			for time in SAMPLE_TIME_LIST {
+				skinned_model.sample_animation(animation_index, time, 1.0);
+				for curve in create_interpolation_curves() {
+					let node = &skinned_model.get_node_list()[curve.node_index];
+					let rotation = node.current_rotation;
+					let actual_list: Vec<f64> = match curve.path {
+						"translation" => {
+							node.current_translation.to_vec()
+						}
+						"rotation" => {
+							vec![rotation.x, rotation.y, rotation.z, rotation.w]
+						}
+						"scale" => {
+							node.current_scale.to_vec()
+						}
+						_ => {
+							skinned_model.get_drawable_list()[0].morph_weights.iter().map(|weight| *weight as f64).collect()
+						}
+					};
+					assert_values_near(&actual_list, &calculate_expected(&curve, interpolation, time), 1.0e-6, &format!("{} {} {}", interpolation, curve.path, time));
+				}
+			}
+		}
+
+		// 키 자리에서의 기울기는 접선이다.
+		let step = 1.0e-4;
+		let mut read_translation = |time: f64| {
+			skinned_model.sample_animation(2, time, 1.0);
+			skinned_model.get_node_list()[1].current_translation
+		};
+		let key_translation = read_translation(0.75);
+		let after_translation = read_translation(0.75 + step);
+		let before_translation = read_translation(0.75 - step);
+		assert_values_near(&[0, 1, 2].map(|index| (after_translation[index] - key_translation[index]) / step), &[3.0, -2.0, 0.0], 5.0e-3, "나가는 접선");
+		assert_values_near(&[0, 1, 2].map(|index| (key_translation[index] - before_translation[index]) / step), &[-1.0, 4.0, 0.5], 5.0e-3, "들어오는 접선");
+
+		// 적히지 않은 보간은 LINEAR 다.
+		let (mut json, binary_buffer) = SkinnedModel::read_glb_chunks(&create_interpolation_glb()).expect("glb");
+		json["animations"][0]["samplers"][0].as_object_mut().expect("sampler").remove("interpolation");
+		let mut default_model = SkinnedModel::create_without_shader_program();
+		default_model.interpret_content(&json, &binary_buffer).expect("content");
+		default_model.sample_animation(0, 0.5, 1.0);
+		assert_values_near(&default_model.get_node_list()[1].current_translation, &[0.5, 1.5, -0.5], 1.0e-6, "LINEAR 의 가운데");
 	}
 
 	//==============================================================================
@@ -4755,6 +5452,27 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// glTF 재질의 면과 알파 칸, 꼭짓점 색. (tests/assets/skinnedmaterial.glb, 처음 값은 명세대로 한 면, OPAQUE, 문턱 0.5, 색은 선형 RGBA 로 0 ~ 1, 원본과 같은 값)
+	//==============================================================================
+	#[test]
+	fn material_surface_and_vertex_colors_from_glb() {
+		let glb_bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/skinnedmaterial.glb")).expect("모형 파일");
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).expect("chunks");
+		let (mesh_description_list, material_description_list) = SkinnedModel::create_without_shader_program().interpret_content(&json, &binary_buffer).expect("interpret");
+		let find_material = |name: &str| &material_description_list[json["materials"].as_array().unwrap().iter().position(|material| material["name"] == name).unwrap()];
+		for (name, opacity, alpha_mode, alpha_cutoff, is_double_sided) in [("Opaque", 0.25, "OPAQUE", 0.5, false), ("Mask", 1.0, "MASK", 0.5, false), ("MaskFactor", 0.5, "MASK", 0.3, false), ("MaskAll", 1.0, "MASK", 1.5, false), ("Blend", 0.5, "BLEND", 0.5, false), ("DoubleBack", 1.0, "OPAQUE", 0.5, true)] {
+			let description = find_material(name);
+			assert_eq!((description.opacity, description.alpha_mode.as_deref(), description.alpha_cutoff, description.is_double_sided), (opacity, Some(alpha_mode), alpha_cutoff, is_double_sided), "{}", name);
+		}
+		let read_colors = |mesh_index: usize| mesh_description_list[mesh_index].vertex_colors.as_deref();
+		assert_eq!(read_colors(0), None);
+		assert_eq!(read_colors(9).unwrap()[..8], [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
+		assert_eq!(read_colors(10).unwrap()[..8], [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+		assert_eq!(read_colors(11).unwrap()[..4], [1.0, (32768.0f64 / 65535.0) as f32 as f64, 0.0, 1.0]);
+		assert_eq!(read_colors(14).unwrap().len(), mesh_description_list[14].positions.len() / 3 * 4);
+	}
+
+	//==============================================================================
 	/// 실제 GLB. (원본 예제 fox.glb, 조인트 24개, 클립 Survey/Walk/Run, 노멀과 인덱스 없음(glTF 2.0 명세대로 평평한 노멀), PNG 텍스처, 파일이 없으면 건너뛴다)
 	//==============================================================================
 	#[test]
@@ -4793,7 +5511,7 @@ mod tests {
 		assert!(normals.iter().zip(fox_normals.iter()).all(|(smooth, flat)| (*smooth as f64 - *flat).abs() <= 1e-5), "번호 없는 메시의 부드러운 노멀은 평평한 노멀");
 		let base_color_image = material_description_list[0].base_color_image.as_ref().expect("fox texture");
 		assert_eq!(base_color_image.mime_type.as_deref(), Some("image/png"));
-		let (image_width, image_height, pixels) = crate::graphics3d::material::decode_image_bytes(&base_color_image.bytes).expect("fox png");
+		let (image_width, image_height, pixels) = crate::graphics3d::litmaterial::decode_image_bytes(&base_color_image.bytes).expect("fox png");
 		assert_eq!(pixels.len(), (image_width * image_height * 4) as usize);
 
 		// 걷기 클립 중간에서 조인트 행렬이 바인드 포즈와 달라야 한다.
@@ -4826,6 +5544,88 @@ mod tests {
 		assert_eq!(create_fbx_clip_name("", "Idle", 0, 2), "Idle");
 		assert_eq!(create_fbx_clip_name("Jump", "Take", 0, 1), "Jump");
 	}
+	//==============================================================================
+	/// 렌더러 없이 읽은 자산과 렌더러의 자산 나눠 쓰기. (원본 tests/graphics3d/skinnedmodelasset.test.mjs 의 8, 9, 10 과 같은 검사)
+	/// - 올린 것은 렌더러를 주고 읽은 것과 같고, 렌더러가 찾아 쓰면 그 렌더러의 자산이 된다. 컨텍스트를 잃으면 앞에 올린 자산을 나눠 쓰지 않는다.
+	//==============================================================================
+	#[test]
+	fn plain_assets_are_shared_with_renderers_until_the_context_is_lost() {
+		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
+		let context = fake_gl::create_context();
+		let other_context = fake_gl::create_context();
+		let _state_cache = crate::core::glstatecache::attach(&context);
+		let _other_state_cache = crate::core::glstatecache::attach(&other_context);
+		let gl = crate::GlContext::from_context(&context);
+		let other_gl = crate::GlContext::from_context(&other_context);
+		let create_program = || Rc::new(ShaderProgram::new(gl, "", "").expect("shader program"));
+		let (first_program, second_program) = (create_program(), create_program());
+		SkinnedModelAsset::clear_cache();
+		let glb_bytes = build_test_glb();
+		let create_handle = |path: &str| SkinnedModelLoadHandle {
+			load_handle: AssetLoadHandle::create_loaded(path, glb_bytes.clone()),
+			file_format: SkinnedModelFileFormat::Glb,
+		};
+		let read_live_counts = || (fake_gl::get_live_count(FakeGlObject::VertexArray), fake_gl::get_live_count(FakeGlObject::Buffer), fake_gl::get_live_count(FakeGlObject::Texture));
+		let is_same_asset = |first: &SkinnedModel, second: &SkinnedModel| Rc::ptr_eq(first.get_asset().expect("asset"), second.get_asset().expect("asset"));
+
+		// 렌더러를 주고 읽은 것과 같은 것을 올린다.
+		let mut given_model = SkinnedModel::load_from_bytes_with_shader_program(gl, &glb_bytes, Some(first_program.clone())).expect("given model");
+		let (given_counts, given_byte_count) = (read_live_counts(), given_model.get_asset().expect("asset").get_gpu_byte_count());
+		given_model.destroy(gl);
+		let mut plain_model = SkinnedModel::load_from_bytes_without_renderer(gl, &glb_bytes).expect("plain model");
+		assert_eq!((read_live_counts(), plain_model.get_asset().expect("asset").get_gpu_byte_count()), (given_counts, given_byte_count));
+		assert!(plain_model.get_shader_program().is_none() && plain_model.get_asset().expect("asset").find_shader_program().is_none());
+
+		// 이름으로 찾기. (렌더러로 찾으면 그 렌더러의 자산이 되고, 다른 렌더러의 자산은 전처럼 따로다)
+		let plain_asset = plain_model.get_asset().expect("asset").clone();
+		SkinnedModelAsset::register("Plain", &plain_asset).expect("register");
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "./Plain").is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		assert!(SkinnedModelAsset::find_without_renderer(other_gl, "Plain").is_none(), "다른 컨텍스트");
+		assert!(SkinnedModelAsset::find("Plain", &first_program).is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		assert!(Rc::ptr_eq(plain_asset.get_shader_program(), &first_program));
+		assert!(plain_asset.get_material_list().iter().all(|material| Rc::ptr_eq(material.get_shader_program(), &first_program)));
+		assert_eq!((plain_asset.get_key().as_deref(), SkinnedModelAsset::get_cached_count()), (Some("Plain"), 1));
+		assert!(SkinnedModelAsset::find("Plain", &second_program).is_none());
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "Plain").is_some_and(|asset| Rc::ptr_eq(&asset, &plain_asset)));
+		plain_model.destroy(gl);
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 받기 손잡이. (렌더러 없이, 렌더러로, 다시 렌더러 없이 지어도 올리기 한 번, 다른 렌더러는 따로 올리고 렌더러 없이는 먼저 넣은 것)
+		let mut first_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("first model");
+		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(gl, Some(first_program.clone())).expect("finished").expect("second model");
+		let mut third_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("third model");
+		assert!(is_same_asset(&first_model, &second_model) && is_same_asset(&first_model, &third_model));
+		assert_eq!(read_live_counts(), given_counts);
+		assert!(second_model.get_shader_program().is_some_and(|shader_program| Rc::ptr_eq(shader_program, &first_program)));
+		let mut fourth_model = create_handle("models/triangle.glb").create_model_with_shader_program(gl, Some(second_program.clone())).expect("finished").expect("fourth model");
+		assert!(!is_same_asset(&first_model, &fourth_model));
+		let mut fifth_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("fifth model");
+		assert!(is_same_asset(&first_model, &fifth_model));
+		for model in [&mut first_model, &mut second_model, &mut third_model, &mut fourth_model, &mut fifth_model] {
+			model.destroy(gl);
+		}
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 컨텍스트를 잃으면 앞에 올린 자산을 나눠 쓰지 않는다.
+		let mut before_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("before model");
+		crate::GlContext::set_context_lost(true);
+		crate::GlContext::set_context_lost(false);
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "models/triangle.glb").is_none());
+		assert!(SkinnedModelAsset::find("models/triangle.glb", &create_program()).is_none());
+		let mut after_model = create_handle("models/triangle.glb").create_model_without_renderer(gl).expect("finished").expect("after model");
+		assert!(!is_same_asset(&before_model, &after_model));
+		before_model.destroy(gl);
+		assert!(SkinnedModelAsset::find_without_renderer(gl, "models/triangle.glb").is_some_and(|asset| Rc::ptr_eq(&asset, after_model.get_asset().expect("asset"))));
+		after_model.destroy(gl);
+		assert_eq!((read_live_counts(), SkinnedModelAsset::get_cached_count()), ((0, 0, 0), 0));
+
+		// 셰이더 없이 지은 모델에 서술을 올린다.
+		let mut own_model = SkinnedModel::create_without_shader_program();
+		own_model.parse_binary(gl, &glb_bytes).expect("upload");
+		assert_eq!(read_live_counts(), given_counts);
+		own_model.destroy(gl);
+	}
+
 	//==============================================================================
 	/// 자산 캐시. (원본 tests/graphics3d/skinnedmodelasset.test.mjs 와 같은 값, 가짜 GL 로 GL 객체 수를 센다)
 	/// - 같은 자산 두 번 읽기에 올리기 한 번, 인스턴스 포즈 따로, 머티리얼 갈라짐, 모프 타깃 갈라짐, 해제 차례, 캐시 비우기, 이름으로 넣고 찾기.
@@ -4879,20 +5679,20 @@ mod tests {
 		let live_count = |object: FakeGlObject| fake_gl::get_live_count(object);
 
 		// 1. 같은 자산을 다르게 적어 세 번 지으면 올리기 한 번.
-		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("first model");
-		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("second model");
-		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("third model");
+		let mut first_model = create_handle("models/../models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("first model");
+		let mut second_model = create_handle("./models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("second model");
+		let mut third_model = create_handle("models\\triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("third model");
 		let asset = first_model.get_asset().expect("asset").clone();
 		assert!(Rc::ptr_eq(&asset, second_model.get_asset().expect("asset")) && Rc::ptr_eq(&asset, third_model.get_asset().expect("asset")));
 		assert_eq!(asset.get_key().as_deref(), Some("models/triangle.glb"));
 		assert_eq!(asset.get_reference_count(), 3);
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 1);
 		assert_eq!(live_count(FakeGlObject::VertexArray), 1);
-		// 삼각형에 노멀이 없어 glTF 2.0 명세대로 평평한 노멀로 풀고 번호 없이 그린다. (버퍼 넷: 위치, 노멀, 조인트, 가중치, 인덱스 버퍼 없음)
-		assert_eq!(live_count(FakeGlObject::Buffer), 4);
+		// 삼각형에 노멀이 없어 glTF 2.0 명세대로 평평한 노멀로 풀고 번호 없이 그린다. (버퍼 다섯: 위치, 노멀, 조인트, 가중치, 공통 길의 값 하나짜리, 인덱스 버퍼 없음)
+		assert_eq!(live_count(FakeGlObject::Buffer), 5);
 		assert_eq!(live_count(FakeGlObject::Texture), 17);
-		// 위치 36 + 노멀 36 + 조인트 24 + 가중치 48 + 모프 텍스처 3 x 2 x 16 + 머티리얼 텍스처 16 x 4 (번호 없이 그려 인덱스 버퍼 없음)
-		assert_eq!(asset.get_gpu_byte_count(), 36 + 36 + 24 + 48 + 3 * 2 * 16 + 16 * 4);
+		// 위치 36 + 노멀 36 + 조인트 24 + 가중치 48 + 공통 길의 값 하나짜리 (3 + 2 + 4 + 16 + 4) x 4 + 모프 텍스처 3 x 2 x 16 + 머티리얼 텍스처 16 x 4 (번호 없이 그려 인덱스 버퍼 없음)
+		assert_eq!(asset.get_gpu_byte_count(), 36 + 36 + 24 + 48 + 29 * 4 + 3 * 2 * 16 + 16 * 4);
 
 		// 인스턴스는 포즈와 재생 상태가 따로다. (첫 클립을 돌리고 한 쪽만 움직인다)
 		first_model.update(0.5);
@@ -4926,12 +5726,12 @@ mod tests {
 		assert_eq!(live_count(FakeGlObject::Texture), 17);
 		assert_eq!(asset.get_reference_count(), 2);
 		first_model.destroy(crate::GlContext::from_context(&gl));
-		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (1, 4, 17));
+		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (1, 5, 17));
 		assert_eq!(asset.get_reference_count(), 1);
 		assert!(!asset.is_destroyed());
 		let mut fourth_model = second_model.create_instance().expect("fourth model");
 		assert_eq!(asset.get_reference_count(), 2);
-		assert_eq!(live_count(FakeGlObject::Buffer), 4);
+		assert_eq!(live_count(FakeGlObject::Buffer), 5);
 		fourth_model.destroy(crate::GlContext::from_context(&gl));
 		second_model.destroy(crate::GlContext::from_context(&gl));
 		assert!(asset.is_destroyed());
@@ -4942,12 +5742,12 @@ mod tests {
 		assert!(SkinnedModel::create_from_asset(&asset).is_err());
 
 		// 5. 다 지운 뒤 다시 지으면 새 자산. 캐시를 비우면 다음 받기는 새 자산, 쓰던 인스턴스는 그대로.
-		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("reloaded model");
+		let mut reloaded_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("reloaded model");
 		assert!(!Rc::ptr_eq(reloaded_model.get_asset().expect("asset"), &asset));
 		SkinnedModelAsset::clear_cache();
 		assert_eq!(SkinnedModelAsset::get_cached_count(), 0);
 		assert_eq!(reloaded_model.get_asset().expect("asset").get_key(), None);
-		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), shader_program.clone()).expect("finished").expect("fresh model");
+		let mut fresh_model = create_handle("models/triangle.glb").create_model_with_shader_program(crate::GlContext::from_context(&gl), Some(shader_program.clone())).expect("finished").expect("fresh model");
 		assert!(!Rc::ptr_eq(fresh_model.get_asset().expect("asset"), reloaded_model.get_asset().expect("asset")));
 		assert!(!reloaded_model.get_asset().expect("asset").is_destroyed());
 		reloaded_model.destroy(crate::GlContext::from_context(&gl));
@@ -4955,15 +5755,19 @@ mod tests {
 		assert_eq!((live_count(FakeGlObject::VertexArray), live_count(FakeGlObject::Buffer), live_count(FakeGlObject::Texture)), (0, 0, 0));
 
 		// 6. 이름으로 넣고 찾기. (바이트로 지은 모델)
-		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &glb_bytes, shader_program.clone()).expect("bytes model");
+		let mut bytes_model = SkinnedModel::load_from_bytes_with_shader_program(crate::GlContext::from_context(&gl), &glb_bytes, Some(shader_program.clone())).expect("bytes model");
 		assert_eq!(bytes_model.get_asset().expect("asset").get_key(), None);
 		SkinnedModelAsset::register("Triangle", bytes_model.get_asset().expect("asset")).expect("register");
 		let found_asset = SkinnedModelAsset::find("./Triangle", &shader_program).expect("found asset");
 		assert!(Rc::ptr_eq(&found_asset, bytes_model.get_asset().expect("asset")));
 		let other_shader_program = Rc::new(ShaderProgram::new(crate::GlContext::from_context(&gl), "", "").expect("shader program"));
 		assert!(SkinnedModelAsset::find("Triangle", &other_shader_program).is_none());
+		// 다른 이름으로 다시 넣으면 새 이름으로만 찾는다.
+		SkinnedModelAsset::register("Renamed", bytes_model.get_asset().expect("asset")).expect("register");
+		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_some() && SkinnedModelAsset::find("Triangle", &shader_program).is_none());
+		assert_eq!(SkinnedModelAsset::get_cached_count(), 1);
 		bytes_model.destroy(crate::GlContext::from_context(&gl));
-		assert!(SkinnedModelAsset::find("Triangle", &shader_program).is_none());
+		assert!(SkinnedModelAsset::find("Renamed", &shader_program).is_none());
 
 		// 7. 키 정규화.
 		assert_eq!(SkinnedModelAsset::normalize_key("./a/b/../c.glb"), "a/c.glb");
