@@ -379,7 +379,8 @@ fn device_uniforms_match_uniform_functions() {
 		write(&gl, gl.find_device_uniform(programs[0], name).as_ref(), &floats, &integers);
 		let location = gl.find_device_uniform(programs[1], name).expect(name);
 		if case_index % 2 == 0 {
-			// 다른 프로그램이 쓰는 중이어도 그 프로그램에 쓴다. (쓰는 프로그램이 바뀐 것은 앞단이 상태 캐시에 알릴 몫이다)
+			// 다른 프로그램이 쓰는 중이어도 그 프로그램에 쓴다. (위에서 장치 모르게 프로그램을 바꿨으므로 장치의 기억을 잊게 한다)
+			device.forget_explicit_state();
 			device.write_uniform(programs[1], &location, value);
 			assert_eq!(unsafe { gl.read_opengl("raw").get_parameter_program(glow::CURRENT_PROGRAM) }, Some(programs[1]));
 		}
@@ -401,6 +402,7 @@ fn device_uniforms_match_uniform_functions() {
 		gl.use_program(Some(programs[0]));
 		gl.uniform_matrix_3_f32_slice(gl.find_device_uniform(programs[0], "matrixThree").as_ref(), true, &floats[..9]);
 	}
+	device.forget_explicit_state();
 	device.write_uniform(programs[1], &gl.find_device_uniform(programs[1], "matrixThree").expect("matrixThree"), UniformValue::Matrix3(&transposed));
 	assert_eq!(read_uniform::<9>(&gl, programs[0], "matrixThree"), read_uniform::<9>(&gl, programs[1], "matrixThree"));
 	unsafe {

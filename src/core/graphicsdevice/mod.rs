@@ -15,6 +15,8 @@ pub(crate) mod gldevice;
 #[allow(dead_code)]
 pub(crate) mod glrenderstate;
 #[cfg(all(test, target_os = "macos"))]
+mod passtests;
+#[cfg(all(test, target_os = "macos"))]
 mod programtests;
 #[cfg(all(test, target_os = "macos"))]
 mod rendertargettests;
@@ -30,6 +32,9 @@ pub use types::*;
 /// 그래픽 장치. (백엔드가 구현하는 것 모두, GlContext 가 하나를 들고 게임은 부르지 않는다)
 /// - 명령은 부른 차례가 곧 그리는 차례다. 장벽과 메모리와 동시에 도는 프레임 수는 백엔드가 스스로 정한다.
 /// - 좌표는 GL 과 같다. 깊이는 -1 ~ 1, 텍스처와 판의 첫 행은 아래다.
+/// - 그리기는 패스 안에서만 한다. 앞단은 패스를 열고, 그 패스에서 쓰는 것을 모두 고르고, 그 뒤로는 바뀐 것만 다시 고른다. 패스를 닫으면 고른 것이 모두 사라진다.
+/// - 자원을 짓고 지우고 쓰는 것은 패스 안에서도 된다. 패스가 이미 읽은 텍스처에 쓰는 것과, 그리는 판의 텍스처에 쓰는 것은 앞단이 패스를 닫고 한다.
+///   Metal 과 DirectX 12 의 백엔드는 패스 안에서 받은 텍스처 쓰기를 그 패스 앞에서 하는 옮기기로 낸다. (Metal 은 따로 연 명령 버퍼의 blit encoder, DirectX 12 는 패스 앞에 내는 명령 목록의 CopyTextureRegion) 버퍼 쓰기는 write_buffer 의 뜻대로 새 자리에 쓰고 다음 그리기부터 그 자리를 건다.
 //==============================================================================
 pub trait GraphicsDevice {
 	/// 장치의 이름. ("opengl" 같은 것, 오류 글에 쓴다)
@@ -155,22 +160,28 @@ pub trait GraphicsDevice {
 	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 찾은 유니폼의 번호를 자리에 담는다. (느슨한 유니폼을 모은 블록 안의 시작 자리와 타입, 샘플러면 텍스처 유닛을 적어 둘 칸)
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
 
-	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
-	/// - OpenGL 은 그 프로그램을 쓰게 하고 쓴 뒤 그대로 둔다.
+	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 패스 안에서도 밖에서도 된다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
+	/// - OpenGL 은 쓰는 중이 아니면 그 프로그램을 쓰게 하고 그대로 둔다. 연 패스의 프로그램은 다음 그리기 앞에 되돌린다.
 	/// - Metal 과 DirectX 12 의 백엔드는 프로그램마다의 그림자 블록에 적고, 바뀐 블록을 다음 그리기 앞에 유니폼 고리에 올린다. 앞서 맡긴 그리기는 쓰기 전의 값을 읽는다.
 	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
 
 	/// 프로그램 지우기. (짓는 중이어도, 쓰는 중이어도 된다. 이름은 바로 죽고, 짓던 것과 앞서 맡긴 그리기가 읽는 것은 백엔드가 뒤에 놓는다)
 	fn delete_program(&self, program: ProgramHandle);
 
-	/// 파이프라인 미리 짓기. (GL 은 하는 일이 없다)
+	/// 파이프라인 미리 짓기. (패스 밖에서 부른다, 짓지 못하면 다음 set_pipeline 이 까닭을 준다)
+	/// - OpenGL 은 그리는 순간의 상태로 그려 하는 일이 없다.
+	/// - Metal 과 DirectX 12 의 백엔드는 뒤 스레드에 짓기를 맡기고 서술자를 열쇠로 넣어 둔다. (newRenderPipelineStateWithDescriptor 의 completionHandler 꼴, 작업 스레드의 CreateGraphicsPipelineState) 깊이와 스텐실은 Metal 에서 따로 짓는 MTLDepthStencilState 다.
 	fn prepare_pipeline(&self, descriptor: &PipelineDescriptor);
 
 	// 프레임과 패스.
-	/// 프레임 열기. (앞 프레임을 기다리는 유일한 자리)
+	/// 프레임 열기. (앞 프레임을 기다리는 유일한 자리, screen_size 는 화면의 픽셀이고 바뀌었으면 화면 판을 다시 짓는다)
+	/// - OpenGL 은 기다리지 않는다. 걸린 것의 기억을 모두 잊어 프레임의 첫 그리기가 모두 다시 건다. (프레임 사이에 플랫폼과 게임이 GL 을 부를 수 있다) 컨텍스트를 잃은 동안이면 DeviceLost 다.
+	/// - Metal 은 동시에 도는 프레임 수를 세마포어로 막고 CAMetalLayer 의 nextDrawable 을 받는다. DirectX 12 는 그 프레임 자리의 펜스를 기다리고, 창의 크기가 바뀌었으면 ResizeBuffers 를 부른다.
 	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError>;
 
-	/// 프레임 닫기. (명령을 내고 화면을 넘긴다)
+	/// 프레임 닫기. (명령을 내고 화면을 넘긴다, 패스를 모두 닫은 뒤에 부른다)
+	/// - OpenGL 은 화면을 넘기지 않는다. 창을 쥔 플랫폼이 넘긴다. (swap_buffers, 웹은 브라우저) 웹에서 지우기를 미룬 프로그램 가운데 링크가 끝난 것을 여기서 지운다.
+	/// - Metal 은 명령 버퍼에 presentDrawable 을 넣고 commit 하고, DirectX 12 는 ExecuteCommandLists 뒤에 Present 와 펜스의 Signal 을 부른다. 지운 자원의 메모리는 그 펜스가 지난 뒤에 놓는다.
 	fn end_frame(&self) -> Result<(), DeviceError>;
 
 	/// 맡긴 명령을 GPU 로 보내기. (기다리지 않는다, 패스 밖에서 부른다)
@@ -178,46 +189,64 @@ pub trait GraphicsDevice {
 	/// - Metal 과 DirectX 12 의 백엔드는 모아 둔 명령을 낸다. (명령 버퍼의 commit, ExecuteCommandLists) 프로그램 짓기는 명령이 아니라 이것과 상관없이 나아간다.
 	fn flush(&self);
 
-	/// 패스 열기.
+	/// 패스 열기. (한 번에 하나만 연다)
+	/// - Clear 는 판 전체를 비운다. 앞서 고른 가위와 쓰기 마스크에 걸리지 않는다. 색 판마다 제 색으로 비우고, 정수 판은 색의 값을 정수로 바꿔 채운다.
+	/// - 연 패스는 비어 있다. 파이프라인, 정점 묶음, 텍스처, 유니폼 버퍼, 고정 정점 속성, 뷰포트를 그 패스에서 쓰기 전에 고른다. 가위는 꺼져 있고 스텐실 기준값과 섞기 색은 0 이다.
+	///   같은 판의 패스를 닫았다가 Load 로 다시 열어도 앞 패스에서 고른 것은 이어지지 않는다. (유니폼의 값은 프로그램의 것이라 남는다)
+	/// - Metal 은 패스 하나가 MTLRenderCommandEncoder 하나다. 새 encoder 는 비어 있어 받은 것을 그대로 건다. 비우기와 남기기는 MTLRenderPassDescriptor 의 loadAction 과 storeAction 이다.
+	/// - DirectX 12 는 명령 목록의 상태가 패스를 넘어 남는다. 백엔드는 패스를 열 때 제 기억을 비우고, 가위를 판 전체로, OMSetStencilRef 와 OMSetBlendFactor 를 0 으로 건다. 비우기는 ClearRenderTargetView 와 ClearDepthStencilView, 버리기는 DiscardResource 다.
+	/// - OpenGL 은 상태가 남는 기계라, 걸린 것을 기억해 두고 새로 고른 것 가운데 다른 것만 건다.
 	fn begin_pass(&self, descriptor: &PassDescriptor);
 
-	/// 패스 닫기.
+	/// 패스 닫기. (StoreAction::Discard 인 판의 내용은 정해지지 않는다)
+	/// - OpenGL 은 청한 판이 있고 기기가 지원할 때만 glInvalidateFramebuffer 를 부른다. 이 부르기가 오히려 느린 기기가 있어 장치가 스스로 정해 부르지 않는다.
 	fn end_pass(&self);
 
-	// 패스 안. (앞단이 바뀐 것만 부른다)
-	/// 파이프라인 고르기. (짓지 못하면 까닭)
+	// 패스 안. (앞단이 바뀐 것만 부른다, 패스가 열려 있지 않으면 멈춘다)
+	/// 파이프라인 고르기. (짓지 못하면 까닭, 맡긴 채인 프로그램이면 끝날 때까지 기다린다)
+	/// - 정점 묶음의 꼴과 판의 꼴이 맞는지는 보지 않는다. 서술자의 vertex_layout 과 target 은 Metal 과 DirectX 12 의 백엔드가 파이프라인을 짓고 찾는 데 쓴다.
+	/// - OpenGL 은 프로그램을 쓰고 RenderState 에서 바뀐 것만 건다. Metal 은 setRenderPipelineState, setDepthStencilState, setCullMode, setFrontFacingWinding, setDepthBias 이고, DirectX 12 는 SetPipelineState 와 IASetPrimitiveTopology 다.
 	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String>;
 
-	/// 정점 묶음 고르기. (None 이면 고른 것을 푼다)
+	/// 정점 묶음 고르기. (None 이면 고른 것을 푼다, 정점 버퍼 없이 정점 번호로 그릴 때도 빈 묶음을 고른다)
 	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>);
 
-	/// 배열을 끈 정점 속성의 고정 값.
+	/// 배열을 끈 정점 속성의 고정 값. (패스 안에서 정점 묶음을 바꿔도 남는다)
+	/// - Metal 과 DirectX 12 의 백엔드는 묶음에 없는 속성 자리를 걸음이 0 인 작은 버퍼로 채운다. 어느 자리가 비었는지는 파이프라인의 vertex_layout 이 안다.
 	fn set_constant_attribute(&self, location: u32, value: [f32; 4]);
 
 	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것)
+	/// - Metal 은 setFragmentTexture 와 setFragmentSamplerState(정점 셰이더가 읽으면 setVertex 도), DirectX 12 는 그리기 앞에 서술자 표를 새로 채운다.
 	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
 
 	/// 유니폼 블록의 버퍼 고르기. (byte_range 는 시작 자리와 바이트 수, None 이면 버퍼 전체)
 	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>);
 
-	/// 뷰포트. (왼쪽, 아래, 가로, 세로)
+	/// 뷰포트. (왼쪽, 아래, 가로, 세로, 첫 그리기 앞에 고른다)
+	/// - Metal 과 DirectX 12 의 백엔드는 정점 셰이더의 끝에서 y 를 뒤집어 판의 첫 행에 아래를 그린다. 그래서 아래에서 잰 자리를 그대로 준다. 가위도 같다. (화면에 낼 때 한 번 위아래를 돌린다)
 	fn set_viewport(&self, rect: [i32; 4]);
 
 	/// 가위. (왼쪽, 아래, 가로, 세로, None 이면 끔)
+	/// - Metal 은 가위가 판 밖으로 나가면 멈추므로 백엔드가 판 안으로 자르고, 끄면 판 전체로 건다.
 	fn set_scissor(&self, rect: Option<[i32; 4]>);
 
 	/// 스텐실 기준값.
 	fn set_stencil_reference(&self, reference: u8);
 
-	/// 패스 가운데에 네모 비우기. (값이 None 인 판은 그대로 둔다, stencil 은 값과 쓰기 마스크)
-	fn clear_rect(&self, rect: [i32; 4], color: Option<[f32; 4]>, color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>);
+	/// 섞기 색. (섞기 인자의 ConstantColor 들이 읽는다, Metal 의 setBlendColor, DirectX 12 의 OMSetBlendFactor)
+	fn set_blend_color(&self, color: [f32; 4]);
 
-	/// 그리기.
+	/// 패스 가운데에 네모 비우기. (colors 는 색 판마다의 색이고 None 이거나 목록에 없는 색 판은 그대로 둔다, depth 와 stencil 도 같다, stencil 은 값과 쓰기 마스크)
+	/// - 앞서 고른 가위와 쓰기 마스크에 걸리지 않고 이 네모와 받은 마스크만 따른다. 끝나면 고른 것이 그대로다.
+	/// - Metal 에는 패스 가운데의 비우기가 없어 백엔드가 그 마스크의 파이프라인으로 네모를 그린다. DirectX 12 는 마스크가 모두 켜져 있으면 네모를 준 ClearRenderTargetView, 아니면 네모를 그린다. 그린 뒤 고른 것을 다시 건다.
+	fn clear_rect(&self, rect: [i32; 4], colors: &[Option<[f32; 4]>], color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>);
+
+	/// 그리기. (색인으로 그리면 first 는 색인의 번호이고 바이트가 아니다, 색인의 폭은 정점 묶음이 안다, 수나 인스턴스가 0 이면 그리지 않는다)
 	fn draw(&self, draw_call: &DrawCall);
 
 	// 패스 밖.
 	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다)
-	/// - GL 의 blit 는 가위에 걸린다. 부르는 쪽이 가위를 끄고 부르면 어느 장치든 같다.
+	/// - GL 의 blit 는 가위에 걸려, OpenGL 장치가 가위를 끄고 옮긴다.
 	fn blit(&self, descriptor: &BlitDescriptor);
 
 	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서, 가위에 걸리지 않는다, source 가 None 이면 화면, source_origin 은 원본의 왼쪽과 아래, region 이 큐브의 면이나 층, 밉 단계도 고른다)
@@ -246,6 +275,7 @@ pub trait GraphicsDevice {
 	/// 재기 지우기. (end_timer 로 닫은 뒤에, 아직 나오지 않은 것도 된다)
 	fn delete_timer(&self, timer: TimerHandle);
 
-	/// 맡긴 명령이 모두 끝나기를 기다리기.
+	/// 맡긴 명령이 모두 끝나기를 기다리기. (패스 밖에서, 장치를 버리거나 화면을 다시 지을 때 부른다)
+	/// - OpenGL 은 glFinish 다. Metal 은 마지막 명령 버퍼의 waitUntilCompleted, DirectX 12 는 마지막 펜스를 기다린다.
 	fn wait_idle(&self);
 }

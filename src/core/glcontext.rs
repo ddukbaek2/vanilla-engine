@@ -1689,7 +1689,7 @@ impl GlContext {
 	pub(crate) fn set_device_vertex_input(&self, vertex_input: Option<GlVertexArray>) {
 		match &self.device {
 			DeviceSlot::OpenGl(device) => {
-				device.set_vertex_input(vertex_input);
+				device.bind_vertex_input(vertex_input);
 			}
 		}
 		glstatecache::note_vertex_array_bound(self, vertex_input);
@@ -1705,7 +1705,7 @@ impl GlContext {
 	pub(crate) fn set_device_constant_attribute(&self, location: u32, value: [f32; 4]) {
 		match &self.device {
 			DeviceSlot::OpenGl(device) => {
-				device.set_constant_attribute(location, value);
+				device.write_constant_attribute(location, value);
 			}
 		}
 		glstatecache::note_constant_attribute(self, location, Some(value));
@@ -1723,7 +1723,7 @@ impl GlContext {
 	pub(crate) fn set_device_uniform_buffer(&self, block_binding: u32, buffer: GlBuffer, byte_range: Option<(usize, usize)>) {
 		match &self.device {
 			DeviceSlot::OpenGl(device) => {
-				device.set_uniform_buffer(block_binding, buffer, byte_range);
+				device.bind_uniform_buffer(block_binding, buffer, byte_range);
 				glstatecache::note_device_uniform_block_bound(self, block_binding, buffer, byte_range);
 			}
 		}

@@ -279,9 +279,9 @@ pub(crate) fn build_draw_state(fixed_state: &GlFixedState, mode: u32, target: &T
 		match *draw_buffer {
 			glow::NONE => {
 			}
-			// 화면은 색 판이 하나다. (이름이 BACK 인지 BACK_LEFT 인지는 기기마다 다르다)
-			glow::BACK | glow::BACK_LEFT | glow::FRONT | glow::FRONT_LEFT if index == 0 => {
-				color_attachment_mask |= 1;
+			// 화면은 색 판이 하나라 첫 출력만 그린다. (이름이 BACK 인지 BACK_LEFT 인지는 기기마다 다르고, 크롬은 모든 번호에 BACK 이라고 답한다)
+			glow::BACK | glow::BACK_LEFT | glow::FRONT | glow::FRONT_LEFT => {
+				color_attachment_mask |= (index == 0) as u8;
 			}
 			draw_buffer if draw_buffer == glow::COLOR_ATTACHMENT0 + index as u32 => {
 				color_attachment_mask |= 1 << index;

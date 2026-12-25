@@ -927,7 +927,7 @@ pub enum LoadAction {
 	Load,
 	/// 비운다.
 	Clear,
-	/// 버린다. (내용이 정해지지 않는다)
+	/// 버린다. (내용이 정해지지 않는다, 판 전체를 덮어 그릴 때, GL 에서는 하는 일이 없다)
 	Discard,
 }
 
@@ -953,7 +953,7 @@ pub struct PassDescriptor<'a> {
 	pub target: Option<RenderTargetHandle>,
 	/// 색 판마다 여닫을 때 하는 일.
 	pub color_actions: [(LoadAction, StoreAction); MAXIMUM_COLOR_ATTACHMENT_COUNT],
-	/// 색 판마다 비우는 색.
+	/// 색 판마다 비우는 색. (정수 판이면 값을 정수로 바꿔 채운다)
 	pub clear_colors: [[f32; 4]; MAXIMUM_COLOR_ATTACHMENT_COUNT],
 	/// 깊이 판을 여닫을 때 하는 일.
 	pub depth_actions: (LoadAction, StoreAction),
@@ -1036,7 +1036,7 @@ impl BlitDescriptor {
 pub struct DrawCall {
 	/// 색인 버퍼로 그린다.
 	pub is_indexed: bool,
-	/// 첫 정점이나 첫 색인.
+	/// 첫 정점이나 첫 색인의 번호. (바이트가 아니다)
 	pub first: u32,
 	/// 정점이나 색인의 수.
 	pub count: u32,

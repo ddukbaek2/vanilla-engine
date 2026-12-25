@@ -17,7 +17,7 @@
 //! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
 //!   바로 짓기는 컴파일과 링크마다 결과를 물어 기다린다. 맡기기는 링크까지 묻지 않고 걸고, 셰이더 손잡이를 프로그램의 표에 든 채 finish_program 에서 결과를 묻는다. 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (GL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
 //! - 유니폼은 GlContext 의 uniform_* 가 GL 함수를 바로 부른다. (그리기마다 여러 번 도는 길이다) write_uniform 은 장치를 거쳐 쓰는 길이고, 프로그램을 쓰게 한 뒤 그대로 둔다. 이미 쓰는 중이면 write_used_uniform 이다.
-//! - 패스와 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 프레임, 패스, 파이프라인, 그리기는 gldevice/glpass.rs 의 명시 길이다. 앞단은 아직 GlContext 의 GL 함수로 그리고, 앞단이 정점 묶음과 유니폼 버퍼를 고를 때 쓰는 이 장치의 함수(bind_vertex_input, bind_uniform_buffer, write_constant_attribute)는 명시 길의 기억을 거치지 않고 GL 을 늘 부른다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -29,8 +29,10 @@ use glow::HasContext;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+mod glpass;
 
 /// 바뀌지 않는 한도 값 가운데 i32 하나로 읽는 것. (처음 읽을 때 한 번 묻고 기억한다)
 const CONSTANT_PARAMETER_LIST: [u32; 17] = [glow::MAX_TEXTURE_SIZE, glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS, glow::MAX_RENDERBUFFER_SIZE, glow::MAX_SAMPLES, glow::MAX_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_ATTRIBS, glow::MAX_VERTEX_UNIFORM_VECTORS, glow::MAX_FRAGMENT_UNIFORM_VECTORS, glow::MAX_VARYING_VECTORS, glow::MAX_DRAW_BUFFERS, glow::MAX_COLOR_ATTACHMENTS, glow::MAX_UNIFORM_BUFFER_BINDINGS, glow::MAX_UNIFORM_BLOCK_SIZE];
@@ -398,6 +400,8 @@ struct GlVertexInputTable {
 	loss_count: u32,
 	/// 묶음마다의 꼴 번호.
 	layout_number_table: HashMap<VertexInputHandle, u32>,
+	/// 묶음마다의 색인 폭. (색인 버퍼가 없으면 없다, 그릴 때 읽는다)
+	index_format_table: HashMap<VertexInputHandle, IndexFormat, BuildHasherDefault<HandleHasher>>,
 	/// 지금까지 나온 꼴. (번호는 자리 + 1)
 	layout_list: Vec<GlVertexLayout>,
 	/// 색인 버퍼를 올리고 읽을 때 묶는 버텍스 어레이. (처음 쓸 때 짓는다)
@@ -548,6 +552,8 @@ pub(crate) struct GlDevice {
 	vertex_input_table: Mutex<GlVertexInputTable>,
 	render_target_table: Mutex<GlRenderTargetTable>,
 	program_table: Mutex<GlProgramTable>,
+	explicit_state: Mutex<glpass::GlExplicitState>, // 명시 길이 GL 에 건 것과 연 패스.
+	changed_binding_mask: AtomicU32, // 명시 길 밖의 함수가 바꾼 묶음의 갈래. (glpass::CHANGED_* 의 비트)
 }
 
 impl GlDevice {
@@ -564,9 +570,11 @@ impl GlDevice {
 			changed_unpack_alignment: AtomicI32::new(0),
 			changed_pack_alignment: AtomicI32::new(0),
 			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
-			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), layout_list: Vec::new(), index_work_vertex_array: None }),
+			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), index_format_table: HashMap::default(), layout_list: Vec::new(), index_work_vertex_array: None }),
 			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::default(), screen_signature: None }),
 			program_table: Mutex::new(GlProgramTable { loss_count: 0, record_table: HashMap::default(), deferred_deletion_list: Vec::new() }),
+			explicit_state: Mutex::new(glpass::GlExplicitState::default()),
+			changed_binding_mask: AtomicU32::new(0),
 		}
 	}
 
@@ -1144,6 +1152,7 @@ impl GlDevice {
 		unsafe {
 			context.bind_texture(target, Some(texture));
 		}
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		define_storage();
 		self.apply_texture_parameters(target, &list_sampler_parameters(&descriptor.sampler, last_level), Some(&INITIAL_SAMPLER_PARAMETER_LIST));
 		if descriptor.sampler.maximum_anisotropy > 1.0 {
@@ -1260,6 +1269,7 @@ impl GlDevice {
 		let (pixel_format, pixel_type) = read_pixel_format(format);
 		let [left, bottom] = region.origin.map(|length| length as i32);
 		let [width, height] = region.size.map(|length| length as i32);
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		unsafe {
 			context.bind_texture(glow::TEXTURE_2D, Some(texture));
 			let skip_row_count = context.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
@@ -1291,6 +1301,7 @@ impl GlDevice {
 		if vertex_input_table.loss_count != loss_count {
 			vertex_input_table.loss_count = loss_count;
 			vertex_input_table.layout_number_table.clear();
+			vertex_input_table.index_format_table.clear();
 			vertex_input_table.index_work_vertex_array = None;
 		}
 		vertex_input_table
@@ -1311,6 +1322,7 @@ impl GlDevice {
 	unsafe fn bind_buffer(&self, target: u32, buffer: BufferHandle) {
 		unsafe {
 			if target == glow::ELEMENT_ARRAY_BUFFER {
+				self.note_binding_changed(glpass::CHANGED_VERTEX_INPUT);
 				let mut vertex_input_table = self.borrow_vertex_input_table();
 				if vertex_input_table.index_work_vertex_array.is_none() {
 					vertex_input_table.index_work_vertex_array = self.context.create_vertex_array().ok();
@@ -1565,6 +1577,7 @@ impl GlDevice {
 			None
 		};
 		if let Some(bound_target) = bound_target {
+			self.note_binding_changed(glpass::CHANGED_TARGET);
 			unsafe {
 				context.bind_framebuffer(bound_target, Some(render_target));
 				for (attachment_index, color) in descriptor.colors.iter().enumerate() {
@@ -1597,6 +1610,7 @@ impl GlDevice {
 	//==============================================================================
 	unsafe fn bind_render_target(&self, render_target: RenderTargetHandle, is_bound: bool) {
 		if !is_bound {
+			self.note_binding_changed(glpass::CHANGED_TARGET);
 			unsafe {
 				self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(render_target));
 			}
@@ -1776,6 +1790,7 @@ impl GlDevice {
 		let level = region.level as i32;
 		let [left, bottom] = region.origin.map(|length| length as i32);
 		let [width, height] = region.size.map(|length| length as i32);
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		unsafe {
 			context.bind_texture(target, Some(texture));
 			if matches!(target, glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D) {
@@ -2028,6 +2043,55 @@ impl GlDevice {
 	}
 
 	//==============================================================================
+	/// 버텍스 어레이 묶기. (앞단이 그릴 정점 묶음을 고를 때, 이미 묶인 것이어도 GL 을 부른다)
+	///
+	/// # 인자
+	/// - `vertex_input`: 정점 묶음. (None 이면 푼다)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn bind_vertex_input(&self, vertex_input: Option<VertexInputHandle>) {
+		unsafe {
+			self.context.bind_vertex_array(vertex_input);
+		}
+	}
+
+	//==============================================================================
+	/// 배열을 끈 정점 속성의 고정 값 걸기. (앞단이 고를 때, 같은 값이어도 GL 을 부른다)
+	///
+	/// # 인자
+	/// - `location`: 속성 자리.
+	/// - `value`: 모든 정점이 읽을 값.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn write_constant_attribute(&self, location: u32, value: [f32; 4]) {
+		unsafe {
+			self.context.vertex_attrib_4_f32(location, value[0], value[1], value[2], value[3]);
+		}
+	}
+
+	//==============================================================================
+	/// 유니폼 블록 번호에 버퍼 묶기. (앞단이 고를 때, 이미 묶인 것이어도 GL 을 부른다, GL 은 UNIFORM_BUFFER 에도 그 버퍼를 묶는다)
+	///
+	/// # 인자
+	/// - `block_binding`: 블록 번호.
+	/// - `buffer`: 유니폼 버퍼.
+	/// - `byte_range`: 시작 자리와 바이트 수. (None 이면 버퍼 전체)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn bind_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>) {
+		unsafe {
+			match byte_range {
+				Some((byte_offset, byte_count)) => {
+					self.context.bind_buffer_range(glow::UNIFORM_BUFFER, block_binding, Some(buffer), byte_offset as i32, byte_count as i32);
+				}
+				None => {
+					self.context.bind_buffer_base(glow::UNIFORM_BUFFER, block_binding, Some(buffer));
+				}
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 쓰는 중인 프로그램의 유니폼 하나 쓰기. (프로그램을 다시 고르지 않는다)
 	///
 	/// # 인자
@@ -2073,13 +2137,6 @@ impl GlDevice {
 			!is_settled
 		});
 	}
-}
-
-//==============================================================================
-/// 아직 장치로 옮기지 않은 함수의 오류 글.
-//==============================================================================
-fn describe_missing_function(function_name: &str) -> String {
-	format!("GraphicsDevice::{} 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.", function_name)
 }
 
 impl GraphicsDevice for GlDevice {
@@ -2144,6 +2201,7 @@ impl GraphicsDevice for GlDevice {
 			glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D => (target, Some(1)),
 			_ => (target, None),
 		};
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		unsafe {
 			self.context.bind_texture(target, Some(texture));
 			self.write_image(image_target, region, depth, format, &pack_rows(bytes, row_byte_count, packed_row_byte_count, row_count));
@@ -2157,6 +2215,7 @@ impl GraphicsDevice for GlDevice {
 	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor) {
 		let record = self.read_texture_record(texture);
 		let previous_parameter_list = record.sampler.map(|previous_sampler| list_sampler_parameters(&previous_sampler, record.last_level));
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		unsafe {
 			self.context.bind_texture(record.target, Some(texture));
 		}
@@ -2172,6 +2231,7 @@ impl GraphicsDevice for GlDevice {
 	//==============================================================================
 	fn generate_mipmap(&self, texture: TextureHandle) {
 		let target = self.read_texture_target(texture);
+		self.note_binding_changed(glpass::CHANGED_TEXTURE);
 		unsafe {
 			self.context.bind_texture(target, Some(texture));
 			self.context.generate_mipmap(target);
@@ -2186,6 +2246,7 @@ impl GraphicsDevice for GlDevice {
 		unsafe {
 			self.context.delete_texture(texture);
 		}
+		self.forget_deleted_texture(texture);
 	}
 
 	//==============================================================================
@@ -2219,6 +2280,7 @@ impl GraphicsDevice for GlDevice {
 		unsafe {
 			self.context.delete_sampler(sampler);
 		}
+		self.forget_deleted_sampler(sampler);
 	}
 
 	//==============================================================================
@@ -2279,6 +2341,7 @@ impl GraphicsDevice for GlDevice {
 		unsafe {
 			self.context.delete_buffer(buffer);
 		}
+		self.forget_deleted_buffer(buffer);
 	}
 
 	//==============================================================================
@@ -2288,6 +2351,7 @@ impl GraphicsDevice for GlDevice {
 		check_vertex_input_descriptor(descriptor)?;
 		let vertex_input = unsafe { self.context.create_vertex_array() }?;
 		if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
+			self.note_binding_changed(glpass::CHANGED_VERTEX_INPUT);
 			unsafe {
 				self.context.bind_vertex_array(Some(vertex_input));
 				self.attach_vertex_buffers(descriptor, false);
@@ -2297,7 +2361,11 @@ impl GraphicsDevice for GlDevice {
 				self.context.bind_vertex_array(None);
 			}
 		}
-		self.borrow_vertex_input_table().set_layout(vertex_input, GlVertexLayout { attribute_list: descriptor.attributes.to_vec(), buffer_layout_list: descriptor.layouts.to_vec() });
+		let mut vertex_input_table = self.borrow_vertex_input_table();
+		vertex_input_table.set_layout(vertex_input, GlVertexLayout { attribute_list: descriptor.attributes.to_vec(), buffer_layout_list: descriptor.layouts.to_vec() });
+		if let Some((_, index_format)) = descriptor.index {
+			vertex_input_table.index_format_table.insert(vertex_input, index_format);
+		}
 		Ok(vertex_input)
 	}
 
@@ -2308,6 +2376,7 @@ impl GraphicsDevice for GlDevice {
 		if let Err(error) = check_vertex_input_descriptor(descriptor) {
 			panic!("{}", error);
 		}
+		self.note_binding_changed(glpass::CHANGED_VERTEX_INPUT);
 		unsafe {
 			self.context.bind_vertex_array(Some(vertex_input));
 			self.attach_vertex_buffers(descriptor, true);
@@ -2330,6 +2399,7 @@ impl GraphicsDevice for GlDevice {
 		let Some(layout) = vertex_input_table.layout_list.get(layout_number.wrapping_sub(1)).filter(|layout| layout.buffer_layout_list.len() > buffer_slot as usize) else {
 			panic!("GraphicsDevice::set_vertex_buffer: {:?} 은 이 장치가 지은 묶음이 아니거나 칸 {} 이 없습니다.", vertex_input, buffer_slot);
 		};
+		self.note_binding_changed(glpass::CHANGED_VERTEX_INPUT);
 		unsafe {
 			self.context.bind_vertex_array(Some(vertex_input));
 			self.context.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
@@ -2340,9 +2410,18 @@ impl GraphicsDevice for GlDevice {
 	}
 
 	//==============================================================================
-	/// 묶음의 색인 버퍼 바꾸기. (그 버텍스 어레이를 묶은 채 둔다, 색인의 꼴은 그리는 함수가 받는다)
+	/// 묶음의 색인 버퍼 바꾸기. (그 버텍스 어레이를 묶은 채 둔다)
 	//==============================================================================
 	fn set_index_buffer(&self, vertex_input: VertexInputHandle, index: Option<(BufferHandle, IndexFormat)>) {
+		self.note_binding_changed(glpass::CHANGED_VERTEX_INPUT);
+		match index {
+			Some((_, index_format)) => {
+				self.borrow_vertex_input_table().index_format_table.insert(vertex_input, index_format);
+			}
+			None => {
+				self.borrow_vertex_input_table().index_format_table.remove(&vertex_input);
+			}
+		}
 		unsafe {
 			self.context.bind_vertex_array(Some(vertex_input));
 			self.context.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, index.map(|(index_buffer, _)| index_buffer));
@@ -2360,10 +2439,15 @@ impl GraphicsDevice for GlDevice {
 	/// 정점 묶음 지우기. (묶여 있던 것이면 GL 이 풀어 준다, 붙은 버퍼는 그대로 둔다)
 	//==============================================================================
 	fn delete_vertex_input(&self, vertex_input: VertexInputHandle) {
-		self.borrow_vertex_input_table().layout_number_table.remove(&vertex_input);
+		{
+			let mut vertex_input_table = self.borrow_vertex_input_table();
+			vertex_input_table.layout_number_table.remove(&vertex_input);
+			vertex_input_table.index_format_table.remove(&vertex_input);
+		}
 		unsafe {
 			self.context.delete_vertex_array(vertex_input);
 		}
+		self.forget_deleted_vertex_input(vertex_input);
 	}
 
 	//==============================================================================
@@ -2478,6 +2562,7 @@ impl GraphicsDevice for GlDevice {
 		unsafe {
 			self.context.delete_framebuffer(render_target);
 		}
+		self.forget_deleted_target(render_target);
 	}
 
 	//==============================================================================
@@ -2629,12 +2714,10 @@ impl GraphicsDevice for GlDevice {
 	}
 
 	//==============================================================================
-	/// 유니폼 하나 쓰기. (프로그램을 쓰게 한 뒤 그대로 둔다, 앞단이 상태 캐시에 알려야 한다)
+	/// 유니폼 하나 쓰기. (명시 길이 쓰는 중이라고 아는 프로그램이 아니면 쓰게 한 뒤 그대로 둔다, 패스의 프로그램은 그리기 앞에 되돌린다)
 	//==============================================================================
 	fn write_uniform(&self, program: ProgramHandle, location: &GlUniformLocation, value: UniformValue) {
-		unsafe {
-			self.context.use_program(Some(program));
-		}
+		self.use_explicit_program(program);
 		self.write_used_uniform(location, value);
 	}
 
@@ -2644,6 +2727,7 @@ impl GraphicsDevice for GlDevice {
 	//==============================================================================
 	fn delete_program(&self, program: ProgramHandle) {
 		let record = self.borrow_program_table().record_table.remove(&program);
+		self.forget_deleted_program(program);
 		unsafe {
 			if let Some(pending) = record.as_ref().and_then(|record| record.pending.as_ref()) {
 				self.context.delete_shader(pending.vertex_shader);
@@ -2661,12 +2745,13 @@ impl GraphicsDevice for GlDevice {
 	fn prepare_pipeline(&self, _descriptor: &PipelineDescriptor) {
 	}
 
+	// 화면의 크기는 플랫폼이 창에 맞춰 두었고, 앞 프레임을 기다리는 것은 화면을 넘길 때 드라이버가 한다.
 	fn begin_frame(&self, _screen_size: [u32; 2]) -> Result<(), DeviceError> {
-		panic!("{}", describe_missing_function("begin_frame"));
+		self.open_frame()
 	}
 
 	fn end_frame(&self) -> Result<(), DeviceError> {
-		panic!("{}", describe_missing_function("end_frame"));
+		self.close_frame()
 	}
 
 	//==============================================================================
@@ -2678,81 +2763,64 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
-	fn begin_pass(&self, _descriptor: &PassDescriptor) {
-		panic!("{}", describe_missing_function("begin_pass"));
+	fn begin_pass(&self, descriptor: &PassDescriptor) {
+		self.open_pass(descriptor);
 	}
 
 	fn end_pass(&self) {
-		panic!("{}", describe_missing_function("end_pass"));
+		self.close_pass();
 	}
 
-	fn set_pipeline(&self, _descriptor: &PipelineDescriptor) -> Result<(), String> {
-		Err(describe_missing_function("set_pipeline"))
+	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String> {
+		self.select_pipeline(descriptor)
 	}
 
-	//==============================================================================
-	/// 정점 묶음 고르기. (None 이면 푼다)
-	//==============================================================================
-	#[inline]
 	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>) {
-		unsafe {
-			self.context.bind_vertex_array(vertex_input);
-		}
+		self.select_vertex_input(vertex_input);
 	}
 
-	//==============================================================================
-	/// 배열을 끈 정점 속성의 고정 값.
-	//==============================================================================
 	fn set_constant_attribute(&self, location: u32, value: [f32; 4]) {
-		unsafe {
-			self.context.vertex_attrib_4_f32(location, value[0], value[1], value[2], value[3]);
-		}
+		self.select_constant_attribute(location, value);
 	}
 
-	fn set_texture(&self, _texture_unit: u32, _texture: Option<TextureHandle>, _sampler: Option<SamplerHandle>) {
-		panic!("{}", describe_missing_function("set_texture"));
+	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>) {
+		self.select_texture(texture_unit, texture, sampler);
 	}
 
-	//==============================================================================
-	/// 유니폼 블록의 버퍼 고르기. (GL 은 UNIFORM_BUFFER 에도 그 버퍼를 묶는다)
-	//==============================================================================
 	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>) {
-		unsafe {
-			match byte_range {
-				Some((byte_offset, byte_count)) => {
-					self.context.bind_buffer_range(glow::UNIFORM_BUFFER, block_binding, Some(buffer), byte_offset as i32, byte_count as i32);
-				}
-				None => {
-					self.context.bind_buffer_base(glow::UNIFORM_BUFFER, block_binding, Some(buffer));
-				}
-			}
-		}
+		self.select_uniform_buffer(block_binding, buffer, byte_range);
 	}
 
-	fn set_viewport(&self, _rect: [i32; 4]) {
-		panic!("{}", describe_missing_function("set_viewport"));
+	fn set_viewport(&self, rect: [i32; 4]) {
+		self.select_viewport(rect);
 	}
 
-	fn set_scissor(&self, _rect: Option<[i32; 4]>) {
-		panic!("{}", describe_missing_function("set_scissor"));
+	fn set_scissor(&self, rect: Option<[i32; 4]>) {
+		self.select_scissor(rect);
 	}
 
-	fn set_stencil_reference(&self, _reference: u8) {
-		panic!("{}", describe_missing_function("set_stencil_reference"));
+	fn set_stencil_reference(&self, reference: u8) {
+		self.select_stencil_reference(reference);
 	}
 
-	fn clear_rect(&self, _rect: [i32; 4], _color: Option<[f32; 4]>, _color_write: [bool; 4], _depth: Option<f32>, _stencil: Option<(u8, u8)>) {
-		panic!("{}", describe_missing_function("clear_rect"));
+	fn set_blend_color(&self, color: [f32; 4]) {
+		self.select_blend_color(color);
 	}
 
-	fn draw(&self, _draw_call: &DrawCall) {
-		panic!("{}", describe_missing_function("draw"));
+	fn clear_rect(&self, rect: [i32; 4], colors: &[Option<[f32; 4]>], color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>) {
+		self.clear_pass_rect(rect, colors, color_write, depth, stencil);
+	}
+
+	fn draw(&self, draw_call: &DrawCall) {
+		self.draw_in_pass(draw_call);
 	}
 
 	//==============================================================================
-	/// 판에서 판으로 옮기기. (두 판을 READ_FRAMEBUFFER 와 DRAW_FRAMEBUFFER 에 묶은 채 둔다, 가위가 켜져 있으면 그 안만 옮긴다)
+	/// 판에서 판으로 옮기기. (두 판을 READ_FRAMEBUFFER 와 DRAW_FRAMEBUFFER 에 묶은 채 두고, 명시 길이 켠 가위를 끈다)
 	//==============================================================================
 	fn blit(&self, descriptor: &BlitDescriptor) {
+		self.release_explicit_scissor();
+		self.note_binding_changed(glpass::CHANGED_TARGET);
 		unsafe {
 			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, descriptor.source);
 			self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, descriptor.target);
@@ -2838,8 +2906,13 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
+	//==============================================================================
+	/// 맡긴 명령이 모두 끝나기를 기다리기. (glFinish, 웹의 finish 는 브라우저가 기다리지 않고 내기만 할 수 있다)
+	//==============================================================================
 	fn wait_idle(&self) {
-		panic!("{}", describe_missing_function("wait_idle"));
+		unsafe {
+			self.context.finish();
+		}
 	}
 }
 
@@ -2968,22 +3041,6 @@ mod tests {
 		}
 		assert_eq!(find_texture_format(glow::R11F_G11F_B10F), None);
 		assert_eq!(find_internal_format(TextureFormat::Compressed(CompressedTextureFormat::Bc7, ColorSpace::Gamma)), None);
-	}
-
-	//==============================================================================
-	/// 아직 옮기지 않은 함수는 장치와 함수의 이름을 담은 오류로 끝난다. (트레이트 객체로도 같다)
-	//==============================================================================
-	#[test]
-	fn missing_functions_end_with_clear_errors() {
-		let gl = fake_gl::create_context();
-		let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
-		assert_eq!(device.get_name(), "opengl");
-		let program = ProgramHandle::from_index(NonZeroU32::new(1).expect("번호"));
-		let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], color_attachment_mask: 1, cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
-		let error = device.set_pipeline(&PipelineDescriptor { program, vertex_layout: 0, state, target: TargetSignature::EMPTY }).expect_err("아직 없다");
-		assert_eq!(error, "GraphicsDevice::set_pipeline 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다.");
-		let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.wait_idle())).expect_err("아직 없다");
-		assert_eq!(panic_payload.downcast_ref::<String>().map(String::as_str), Some("GraphicsDevice::wait_idle 는 'opengl' 장치에 아직 없습니다. 지금은 GlContext 의 GL 함수로 합니다."));
 	}
 
 	//==============================================================================

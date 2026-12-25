@@ -268,6 +268,13 @@ fn meaningless_values_become_one() {
 	assert_eq!((hidden.state.blend, hidden.state.color_attachment_mask), (None, 0));
 	assert_eq!(build(&GlFixedState { draw_buffer_list: GlDrawBufferList::new_enabled(0).expect("빈 목록").0, ..blended.clone() }, &target), hidden, "그릴 색 버퍼가 없는 것과 색 쓰기를 끈 것은 같다");
 
+	// 화면의 그릴 색 버퍼. (크롬은 모든 번호에 BACK 이라고 답한다)
+	for (first_name, other_name) in [(glow::BACK, glow::BACK), (glow::BACK, glow::NONE), (glow::BACK_LEFT, glow::NONE)] {
+		let mut draw_buffer_list = [other_name; glstatecache::REMEMBERED_DRAW_BUFFER_COUNT];
+		draw_buffer_list[0] = first_name;
+		assert_eq!(build(&GlFixedState { draw_buffer_list, ..base.clone() }, &target), plain);
+	}
+
 	// 스텐실의 불리지 않는 연산과 버리는 면.
 	let stencil_of = |front: GlStencilState, back: GlStencilState, change: &dyn Fn(&mut GlFixedState)| {
 		let mut fixed_state = GlFixedState { is_stencil_test: true, stencil_faces: Some([front, back]), ..base.clone() };
