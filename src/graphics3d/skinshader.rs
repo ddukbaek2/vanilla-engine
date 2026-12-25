@@ -5,6 +5,17 @@
 //! - 조각을 쓰는 셰이더는 둘이다. HumanSkinRenderer 의 "vanilla/skin"(이 모듈, 유니폼만 쓰고 방향광 셋과 절차 스튜디오 반사를 받아 판 넷에 나눠 낸다)과
 //!   SkinMaterial 의 메시 꼴 "vanilla/skinMesh"(meshshaders.rs, 프레임 블록과 재질 블록을 쓰고 장면 빛, 그림자, 환경, 프로브를 받는다).
 //! - 원본 템플릿 문자열의 ${WRINKLE_CHANNEL_COUNT} 와 ${SKIN_SHADOW_SAMPLE_COUNT} 는 숫자로 옮겼다. (시험이 숫자가 상수와 같은지 본다) 텍스처 유닛은 0 바탕색, 1 섀도우 맵, 2 ~ 8 머티리얼 슬롯, 9 ~ 14 피부 추가 슬롯, 15 모프 타깃 텍스처다.
+//!
+//! # 예제
+//! 눈 부위의 셈만 든 소스 읽기
+//! ```rust
+//! use vanilla::{ShaderLibrary, ShaderPass, ShaderProgramRequest};
+//!
+//! let skin_shader = ShaderLibrary::find("vanilla/skin").unwrap();
+//! let material_keyword_mask = skin_shader.read_material_keyword_mask(&["skinEye"]).unwrap();
+//! let sources = skin_shader.read_program_sources(&ShaderProgramRequest { pass: Some(ShaderPass::Forward), material_keyword_mask: Some(material_keyword_mask), ..ShaderProgramRequest::default() }).unwrap();
+//! assert!(sources.fragment_shader.starts_with("#version 300 es\n#define SKIN_EYE\n"));
+//! ```
 //==============================================================================
 use crate::graphics3d::jointblock::joint_block_glsl_source;
 use crate::graphics3d::litshader::morph_glsl_source;
