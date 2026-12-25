@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-lightbaker"
-version = "0.4.3"
+version = "0.4.4"
 description = "vanilla-engine 과 vanilla.js 가 같이 쓰는 라이트맵과 라이트 프로브 굽는 도구. 구울 장면 자료(LightBakeScene 의 JSON)를 읽어 CPU 경로 추적으로 굽고, 두 엔진의 LightmapBake 가 읽는 폴더를 쓴다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)
