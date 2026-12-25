@@ -93,6 +93,7 @@ fn every_format_keeps_created_and_written_bytes() {
 		(TextureFormat::Rgba16Uint, (glow::RGBA_INTEGER, glow::UNSIGNED_SHORT)),
 		(TextureFormat::Rgba8Unorm, (glow::RGBA, glow::UNSIGNED_BYTE)),
 		(TextureFormat::Rgba8UnormSrgb, (glow::RGBA, glow::UNSIGNED_BYTE)),
+		(TextureFormat::Rgb10A2Unorm, (glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV)),
 		(TextureFormat::Rgba16Float, (glow::RGBA, glow::HALF_FLOAT)),
 		(TextureFormat::Rgba32Float, (glow::RGBA, glow::FLOAT)),
 		(TextureFormat::Rgb8Unorm, (glow::RGB, glow::UNSIGNED_BYTE)),
@@ -433,6 +434,37 @@ fn compressed_files_fill_new_and_bound_textures() {
 		gl.read_opengl("raw").get_tex_level_parameter_i32(glow::TEXTURE_2D, 0, glow::TEXTURE_INTERNAL_FORMAT) as u32
 	};
 	assert_eq!((read_internal_format(created), read_internal_format(bound)), (0x83F0, 0x8C4C));
+	glstatecache::set_check_enabled(false);
+}
+
+//==============================================================================
+/// 세 채널 반 정밀도 실수의 3D 텍스처는 세 채널 32 비트 실수 바이트를 그대로 받는다. (3D 색 조회표, GL 로 바로 올린 것과 텍셀까지 같다)
+/// - 세 채널 32 비트 실수는 올리는 바이트의 형식으로만 쓴다. 그 형식의 텍스처는 짓지 않는다.
+//==============================================================================
+#[test]
+fn volume_accepts_three_channel_float_bytes() {
+	let gl = create_context();
+	const SIZE: usize = 5;
+	let values: Vec<f32> = (0..SIZE * SIZE * SIZE * 3).map(|index| index as f32 * 0.0137 - 0.5).collect();
+	let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_ne_bytes()).collect();
+	let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+	let descriptor = TextureDescriptor { shape: TextureShape::Volume(SIZE as u32), ..TextureDescriptor::new_plane("조회표", TextureFormat::Rgb16Float, [SIZE as u32; 2], sampler) };
+	let texture = gl.create_device_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgb32Float, image_list: &[&bytes] }), ..descriptor }).expect("텍스처");
+	check_state(&gl, "세 채널 실수");
+	let read_half_floats = |texture: GlTexture| read_image(&gl, glow::TEXTURE_3D, texture, glow::TEXTURE_3D, 0, (glow::RGB, glow::HALF_FLOAT), SIZE * SIZE * SIZE * 6);
+	let outside_texture = unsafe {
+		let outside_texture = gl.create_texture().expect("텍스처");
+		gl.bind_texture(glow::TEXTURE_3D, Some(outside_texture));
+		gl.tex_image_3d(glow::TEXTURE_3D, 0, glow::RGB16F as i32, SIZE as i32, SIZE as i32, SIZE as i32, 0, glow::RGB, glow::FLOAT, glow::PixelUnpackData::Slice(Some(&bytes)));
+		outside_texture
+	};
+	assert_eq!(read_half_floats(texture), read_half_floats(outside_texture));
+	assert_eq!(read_parameter(&gl, glow::TEXTURE_3D, texture, glow::TEXTURE_WRAP_R), glow::CLAMP_TO_EDGE);
+	assert_eq!(unsafe { gl.read_opengl("raw").get_tex_level_parameter_i32(glow::TEXTURE_3D, 0, glow::TEXTURE_INTERNAL_FORMAT) } as u32, glow::RGB16F);
+	assert!(gl.create_device_texture(&TextureDescriptor { format: TextureFormat::Rgb32Float, ..descriptor }).is_err_and(|error| error.contains("장치에 없습니다")));
+	assert_eq!(gl.read_format_support(TextureFormat::Rgb32Float), FormatSupport::default());
+	assert!(gl.create_device_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgb32Float, image_list: &[&bytes[4..]] }), ..descriptor }).is_err_and(|error| error.contains("바이트가 모자랍니다")));
+	check_state(&gl, "세 채널 실수 뒤");
 	glstatecache::set_check_enabled(false);
 }
 

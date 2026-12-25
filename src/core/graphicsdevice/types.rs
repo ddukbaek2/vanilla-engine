@@ -79,6 +79,8 @@ pub enum TextureFormat {
 	Rgba8Unorm,
 	/// 네 채널 8 비트, 읽을 때 sRGB 를 선형으로 푼다.
 	Rgba8UnormSrgb,
+	/// 색 세 채널 10 비트와 알파 2 비트. (엔진은 이 형식의 창을 떠 둘 때만 쓴다)
+	Rgb10A2Unorm,
 	/// 네 채널 반 정밀도 실수.
 	Rgba16Float,
 	/// 네 채널 실수.
@@ -87,6 +89,8 @@ pub enum TextureFormat {
 	Rgb8Unorm,
 	/// 세 채널 반 정밀도 실수. (위와 같다)
 	Rgb16Float,
+	/// 세 채널 실수. (올리는 바이트의 형식으로만 쓴다, 세 채널 반 정밀도 실수 텍스처에 준다. 세 채널이 없는 Metal 과 DirectX 12 의 백엔드는 올릴 때 네 채널로 풀고 알파를 1 로 채운다)
+	Rgb32Float,
 	/// 깊이 16 비트.
 	Depth16,
 	/// 깊이 24 비트. (없는 백엔드는 32 비트 실수로 짓는다)
@@ -107,9 +111,10 @@ impl TextureFormat {
 			TextureFormat::R8Unorm | TextureFormat::R8Uint => (1, 1, 1),
 			TextureFormat::Depth16 => (1, 1, 2),
 			TextureFormat::Rgb8Unorm => (1, 1, 3),
-			TextureFormat::Rg16Uint | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Depth24 | TextureFormat::Depth24Stencil8 => (1, 1, 4),
+			TextureFormat::Rg16Uint | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10A2Unorm | TextureFormat::Depth24 | TextureFormat::Depth24Stencil8 => (1, 1, 4),
 			TextureFormat::Rgb16Float => (1, 1, 6),
 			TextureFormat::Rgba16Uint | TextureFormat::Rgba16Float => (1, 1, 8),
+			TextureFormat::Rgb32Float => (1, 1, 12),
 			TextureFormat::Rgba32Float => (1, 1, 16),
 			TextureFormat::Compressed(compressed_format, _) => compressed_format.read_block_size(),
 		}
@@ -247,7 +252,7 @@ impl SamplerDescriptor {
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
 pub struct TextureData<'a> {
-	/// 바이트의 형식. (텍스처의 형식과 같다. 반 정밀도 실수 텍스처에는 Rgba32Float 도 주고, 줄이는 것은 장치가 한다)
+	/// 바이트의 형식. (텍스처의 형식과 같다. 반 정밀도 실수 텍스처에는 채널 수가 같은 Rgba32Float 나 Rgb32Float 도 주고, 줄이는 것은 장치가 한다)
 	pub format: TextureFormat,
 	/// 장마다의 바이트. (0 단계부터 단계마다, 큐브는 단계마다 면 여섯, 배열과 3D 는 단계마다 층을 이어 붙인 하나, 행 사이에 빈틈이 없고 첫 행이 아래)
 	/// - 단계 수보다 적게 주면 나머지 단계의 내용은 정해지지 않는다.

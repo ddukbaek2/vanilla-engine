@@ -3776,7 +3776,7 @@ impl Graphic {
 			TextureFormat::Rgba16Float | TextureFormat::Rgb16Float => {
 				OffscreenFormat::Rgba16Float
 			}
-			TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba16Uint => {
+			TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb10A2Unorm | TextureFormat::Rgba16Uint => {
 				OffscreenFormat::Rgba8
 			}
 			_ => {

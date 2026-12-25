@@ -37,6 +37,7 @@
 //==============================================================================
 use crate::base::format::format_fixed;
 use crate::core::glcontext::GlContext;
+use crate::core::graphicsdevice::TimerHandle;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use web_time::Instant;
@@ -52,13 +53,6 @@ pub const FRAME_PROFILE_ROOT_SCOPE_NAME: &str = "frame";
 
 /// 질의 결과의 단위를 밀리초로. (나노초)
 const NANOSECONDS_PER_MILLISECOND: f64 = 1000000.0;
-
-/// 타이머 질의 대상. (GL 3.3 TIME_ELAPSED, 웹 TIME_ELAPSED_EXT 와 같은 값)
-const TIME_ELAPSED: u32 = 0x88BF;
-
-/// GPU 시계가 끊겼는지. (웹 GPU_DISJOINT_EXT)
-#[cfg(target_arch = "wasm32")]
-const GPU_DISJOINT: u32 = 0x8FBB;
 
 //==============================================================================
 /// CPU 갈래. (원본 FrameProfilerSection, switch_cpu_section 이 받는다)
@@ -228,7 +222,7 @@ impl FrameTimeWindow {
 
 /// GPU 조각 하나. (질의와 그때 열려 있던 범위 번호들)
 struct GpuSegment {
-	query: glow::Query,
+	query: TimerHandle,
 	scope_path: Vec<usize>,
 }
 
@@ -263,11 +257,11 @@ struct FrameProfilerState {
 	scope_total_window_list: Vec<FrameTimeWindow>,
 	scope_self_window_list: Vec<FrameTimeWindow>,
 	scope_stack: Vec<usize>,
-	active_query: Option<glow::Query>,
+	active_query: Option<TimerHandle>,
 	active_scope_path: Vec<usize>,
 	segment_list: Vec<GpuSegment>,
 	pending_frame_list: std::collections::VecDeque<PendingGpuFrame>,
-	query_pool: Vec<glow::Query>,
+	query_pool: Vec<TimerHandle>,
 	// 그리기 수.
 	draw_call_count: u64,
 	triangle_count: u64,
@@ -456,9 +450,7 @@ impl FrameProfilerState {
 	//==============================================================================
 	fn restart_gpu_segment(&mut self, gl: &GlContext) {
 		if let Some(active_query) = self.active_query.take() {
-			unsafe {
-				gl.end_query(TIME_ELAPSED);
-			}
+			gl.end_device_timer();
 			let scope_path = std::mem::take(&mut self.active_scope_path);
 			self.segment_list.push(GpuSegment {
 				query: active_query,
@@ -468,24 +460,9 @@ impl FrameProfilerState {
 		if self.scope_stack.is_empty() {
 			return;
 		}
-		let query = match self.query_pool.pop() {
-			Some(query) => {
-				query
-			}
-			None => {
-				match unsafe { gl.create_query() } {
-					Ok(query) => {
-						query
-					}
-					Err(_) => {
-						return;
-					}
-				}
-			}
+		let Some(query) = gl.begin_device_timer(self.query_pool.pop()) else {
+			return;
 		};
-		unsafe {
-			gl.begin_query(TIME_ELAPSED, query);
-		}
 		self.active_query = Some(query);
 		self.active_scope_path = self.scope_stack.clone();
 	}
@@ -497,17 +474,13 @@ impl FrameProfilerState {
 		if self.pending_frame_list.is_empty() {
 			return;
 		}
-		#[cfg(target_arch = "wasm32")]
-		{
-			let is_disjoint = unsafe { gl.get_parameter_bool(GPU_DISJOINT) };
-			if is_disjoint {
-				for pending_frame in self.pending_frame_list.drain(..) {
-					for segment in pending_frame.segment_list {
-						self.query_pool.push(segment.query);
-					}
+		if gl.take_device_timer_disjoint() {
+			for pending_frame in self.pending_frame_list.drain(..) {
+				for segment in pending_frame.segment_list {
+					self.query_pool.push(segment.query);
 				}
-				return;
 			}
+			return;
 		}
 		while let Some(pending_frame) = self.pending_frame_list.front() {
 			let last_query = match pending_frame.segment_list.last() {
@@ -519,10 +492,10 @@ impl FrameProfilerState {
 					continue;
 				}
 			};
-			let is_available = unsafe { gl.get_query_parameter_u32(last_query, glow::QUERY_RESULT_AVAILABLE) } != 0;
-			if !is_available {
+			// 마지막 조각이 나왔으면 앞의 조각도 모두 나와 있다.
+			let Some(last_nanoseconds) = gl.read_device_timer(last_query) else {
 				break;
-			}
+			};
 			let pending_frame = match self.pending_frame_list.pop_front() {
 				Some(pending_frame) => {
 					pending_frame
@@ -535,7 +508,7 @@ impl FrameProfilerState {
 			let mut total_time_list = vec![0.0f64; scope_count];
 			let mut self_time_list = vec![0.0f64; scope_count];
 			for segment in pending_frame.segment_list {
-				let nanoseconds = unsafe { gl.get_query_parameter_u64(segment.query, glow::QUERY_RESULT) };
+				let nanoseconds = if segment.query == last_query { last_nanoseconds } else { gl.read_device_timer(segment.query).unwrap_or(0) };
 				let milliseconds = nanoseconds as f64 / NANOSECONDS_PER_MILLISECOND;
 				let scope_path = &segment.scope_path;
 				for path_index in 0..scope_path.len() {
@@ -580,22 +553,20 @@ impl FrameProfilerState {
 			self.forget_gpu_queries();
 			return;
 		}
-		unsafe {
-			if let Some(active_query) = self.active_query.take() {
-				gl.end_query(TIME_ELAPSED);
-				gl.delete_query(active_query);
+		if let Some(active_query) = self.active_query.take() {
+			gl.end_device_timer();
+			gl.delete_device_timer(active_query);
+		}
+		for segment in self.segment_list.drain(..) {
+			gl.delete_device_timer(segment.query);
+		}
+		for pending_frame in self.pending_frame_list.drain(..) {
+			for segment in pending_frame.segment_list {
+				gl.delete_device_timer(segment.query);
 			}
-			for segment in self.segment_list.drain(..) {
-				gl.delete_query(segment.query);
-			}
-			for pending_frame in self.pending_frame_list.drain(..) {
-				for segment in pending_frame.segment_list {
-					gl.delete_query(segment.query);
-				}
-			}
-			for query in self.query_pool.drain(..) {
-				gl.delete_query(query);
-			}
+		}
+		for query in self.query_pool.drain(..) {
+			gl.delete_device_timer(query);
 		}
 		self.forget_gpu_queries();
 	}

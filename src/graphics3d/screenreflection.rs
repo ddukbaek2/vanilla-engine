@@ -12,6 +12,7 @@ use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::graphics3d::lightbakescene::LightBakeModel;
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::graphics3d::screenoutline::{read_reflector_textures, LineTarget, ReflectorTextures, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -1001,39 +1002,37 @@ impl ScreenReflectionEffect {
 	/// - `is_hit_pixel`: 맞은 화소의 자리를 담는 RG16UI 판인지. (use_float_color 는 보지 않는다)
 	//==============================================================================
 	fn create_target(gl: &GlContext, width: i32, height: i32, use_float_color: bool, level_count: i32, is_hit_pixel: bool) -> Option<ReflectionTarget> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			let (internal_format, format, component_type) = match (is_hit_pixel, use_float_color) {
-				(true, _) => {
-					(glow::RG16UI, glow::RG_INTEGER, glow::UNSIGNED_SHORT)
-				}
-				(false, true) => {
-					(glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)
-				}
-				(false, false) => {
-					(glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE)
-				}
-			};
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, format, component_type, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level_count - 1);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, if level_count > 1 { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST } as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, if level_count > 1 { glow::LINEAR } else { glow::NEAREST } as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			let Ok(framebuffer) = crate::core::glstatecache::create_framebuffer(gl) else {
-				crate::core::glstatecache::delete_texture(gl, texture);
-				return None;
-			};
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-			let target = ReflectionTarget { texture, framebuffer, width, height, use_float_color };
-			if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-				ScreenReflectionEffect::delete_target(gl, Some(target));
-				return None;
+		let format = match (is_hit_pixel, use_float_color) {
+			(true, _) => {
+				TextureFormat::Rg16Uint
 			}
-			Some(target)
+			(false, true) => {
+				TextureFormat::Rgba16Float
+			}
+			(false, false) => {
+				TextureFormat::Rgba8Unorm
+			}
+		};
+		let is_mipmapped = level_count > 1;
+		let sampler = SamplerDescriptor { level_range: [0, (level_count - 1) as u8], ..SamplerDescriptor::new(is_mipmapped, if is_mipmapped { MipmapFilter::Linear } else { MipmapFilter::None }, WrapMode::ClampToEdge) };
+		let texture = gl
+			.create_device_texture(&TextureDescriptor {
+				// 한 화소짜리 판은 읽을 단계의 끝이 1 이어도 단계가 하나뿐이다.
+				level_count: (level_count as u32).min(width.max(height).max(1).ilog2() + 1),
+				usage: TextureUsage { is_sampled: true, is_render_target: true, is_copied: false, is_mipmap_generated: is_mipmapped },
+				..TextureDescriptor::new_plane("ScreenReflection", format, [width as u32, height as u32], sampler)
+			})
+			.ok()?;
+		let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenReflection", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }) else {
+			gl.delete_device_texture(texture);
+			return None;
+		};
+		let target = ReflectionTarget { texture, framebuffer, width, height, use_float_color };
+		if gl.check_device_render_target(framebuffer).is_err() {
+			ScreenReflectionEffect::delete_target(gl, Some(target));
+			return None;
 		}
+		Some(target)
 	}
 
 	//==============================================================================
@@ -1041,10 +1040,8 @@ impl ScreenReflectionEffect {
 	//==============================================================================
 	fn delete_target(gl: &GlContext, target: Option<ReflectionTarget>) {
 		if let Some(target) = target {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, target.texture);
-				crate::core::glstatecache::delete_framebuffer(gl, target.framebuffer);
-			}
+			gl.delete_device_texture(target.texture);
+			gl.delete_device_render_target(target.framebuffer);
 		}
 	}
 
@@ -1068,31 +1065,21 @@ impl ScreenReflectionEffect {
 	fn upload_table(&mut self, gl: &GlContext) -> Option<GlTexture> {
 		unsafe {
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE2);
-			let is_created = self.table_texture.is_none();
-			let texture = match self.table_texture {
-				Some(texture) => {
-					texture
+			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
+			let (Some(texture), Some(uploaded_table)) = (self.table_texture, self.uploaded_table.as_mut()) else {
+				crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
+				let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+				let initial_data = Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&self.table] });
+				self.table_texture = gl.create_device_texture(&TextureDescriptor { initial_data, ..TextureDescriptor::new_plane("ScreenReflectionTable", TextureFormat::Rgba8Unorm, [REFLECTOR_TABLE_WIDTH as u32, REFLECTOR_TABLE_HEIGHT as u32], sampler) }).ok();
+				crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
+				if self.table_texture.is_some() {
+					self.uploaded_table = Some(self.table.clone());
+					self.dirty_rows = None;
 				}
-				None => {
-					let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-					self.table_texture = Some(texture);
-					texture
-				}
+				return self.table_texture;
 			};
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 			let dirty_rows = self.dirty_rows.take();
-			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
-			let Some(uploaded_table) = self.uploaded_table.as_mut().filter(|_| !is_created) else {
-				self.uploaded_table = Some(self.table.clone());
-				crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
-				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, REFLECTOR_TABLE_WIDTH as i32, REFLECTOR_TABLE_HEIGHT as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.table)));
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-				crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
-				return Some(texture);
-			};
 			let Some((row_start, row_end)) = dirty_rows else {
 				return Some(texture);
 			};
@@ -1105,7 +1092,7 @@ impl ScreenReflectionEffect {
 			let byte_range = row_start * REFLECTOR_TABLE_ROW_BYTE_COUNT..(row_end + 1) * REFLECTOR_TABLE_ROW_BYTE_COUNT;
 			uploaded_table[byte_range.clone()].copy_from_slice(&self.table[byte_range.clone()]);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
-			gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row_start as i32, REFLECTOR_TABLE_WIDTH as i32, (row_end - row_start + 1) as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.table[byte_range])));
+			gl.write_device_texture(texture, &TextureRegion { level: 0, layer: 0, origin: [0, row_start as u32], size: [REFLECTOR_TABLE_WIDTH as u32, (row_end - row_start + 1) as u32] }, TextureFormat::Rgba8Unorm, &self.table[byte_range], REFLECTOR_TABLE_ROW_BYTE_COUNT);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
 			Some(texture)
 		}
@@ -1300,9 +1287,8 @@ impl ScreenReflectionEffect {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_resolve_framebuffer());
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(blur_target.framebuffer));
 			gl.blit_framebuffer(viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3], 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::LINEAR);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(blur_target.texture));
-			gl.generate_mipmap(glow::TEXTURE_2D);
 		}
+		gl.generate_device_texture_mipmap(blur_target.texture);
 		Some(blur_target.texture)
 	}
 
@@ -1319,9 +1305,7 @@ impl ScreenReflectionEffect {
 		ScreenReflectionEffect::delete_target(gl, self.hit_target.take());
 		ScreenReflectionEffect::delete_target(gl, self.blur_target.take());
 		if let Some(table_texture) = self.table_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, table_texture);
-			}
+			gl.delete_device_texture(table_texture);
 			self.uploaded_table = None;
 		}
 	}

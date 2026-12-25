@@ -16,6 +16,7 @@ use crate::platform::external::PlatformTouchPhase;
 use std::time::Duration;
 use web_time::Instant;
 
+mod canvascopy;
 mod preserveddrawingbuffer;
 mod renderscaler;
 
@@ -324,7 +325,7 @@ impl NativeFrame {
 				}
 			}
 		}
-		if let Some(render_scaler) = &self.render_scaler {
+		if let Some(render_scaler) = &mut self.render_scaler {
 			render_scaler.present(gl, render_width, render_height, destination_rect, screen_width, screen_height);
 		}
 	}

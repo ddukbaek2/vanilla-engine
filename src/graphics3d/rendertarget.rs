@@ -810,10 +810,10 @@ impl RenderTarget {
 	}
 
 	//==============================================================================
-	/// 깊이 어태치먼트의 내부 포맷. (원본 getDepthInternalFormat, use_stencil 이면 DEPTH24_STENCIL8, 아니면 depth_bits 의 깊이 포맷)
+	/// 깊이 어태치먼트의 형식. (원본 getDepthInternalFormat, use_stencil 이면 스텐실이 붙은 24 비트, 아니면 depth_bits 의 깊이)
 	//==============================================================================
-	pub(crate) fn get_depth_internal_format(&self) -> u32 {
-		gldevice::read_internal_format(self.state.borrow().read_depth_format())
+	pub(crate) fn get_depth_format(&self) -> TextureFormat {
+		self.state.borrow().read_depth_format()
 	}
 
 	//==============================================================================

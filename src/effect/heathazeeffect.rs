@@ -15,6 +15,7 @@ use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::{GlTexture, Graphic, PARTICLE_FLOATS_PER_VERTEX};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
 use crate::effect::particlesystem::draw_colored_quads_in_chunks;
 use crate::core::node::nodetree::ComponentContext;
 use crate::core::node::worldnode::NodeTransform;
@@ -175,9 +176,7 @@ impl HeatHazeEffect {
 	pub fn destroy(&mut self) {
 		if let Some(capture_texture) = self.capture_texture.take() {
 			if let Some(gl) = self.gl_context.upgrade() {
-				unsafe {
-					crate::core::glstatecache::delete_texture(&gl, capture_texture);
-				}
+				gl.delete_device_texture(capture_texture);
 			}
 		}
 		self.capture_texture_width = 0;
@@ -192,28 +191,22 @@ impl HeatHazeEffect {
 			if self.capture_texture_width == width && self.capture_texture_height == height {
 				return Some(capture_texture);
 			}
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, capture_texture);
-			}
+			gl.delete_device_texture(capture_texture);
 			self.capture_texture = None;
 		}
-		let capture_texture = unsafe {
-			let capture_texture = match crate::core::glstatecache::create_texture(gl) {
-				Ok(capture_texture) => {
-					capture_texture
-				}
-				Err(error) => {
-					eprintln!("HeatHazeEffect: {}", error);
-					return None;
-				}
-			};
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(capture_texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB8 as i32, width, height, 0, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			capture_texture
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+		let descriptor = TextureDescriptor {
+			usage: TextureUsage { is_sampled: true, is_render_target: false, is_copied: true, is_mipmap_generated: false },
+			..TextureDescriptor::new_plane("HeatHaze", TextureFormat::Rgb8Unorm, [width as u32, height as u32], sampler)
+		};
+		let capture_texture = match gl.create_device_texture(&descriptor) {
+			Ok(capture_texture) => {
+				capture_texture
+			}
+			Err(error) => {
+				eprintln!("HeatHazeEffect: {}", error);
+				return None;
+			}
 		};
 		self.capture_texture = Some(capture_texture);
 		self.capture_texture_width = width;

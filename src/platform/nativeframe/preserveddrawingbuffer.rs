@@ -10,7 +10,8 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::fullscreenpass::FullscreenPass;
-use crate::core::graphic::{GlTexture, GlUniformLocation};
+use crate::core::graphic::GlUniformLocation;
+use crate::platform::nativeframe::canvascopy::CanvasCopy;
 
 /// 떠 둔 그림을 그대로 되그리는 셰이더.
 const RESTORE_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
@@ -29,36 +30,22 @@ void main() {
 //==============================================================================
 pub(crate) struct PreservedDrawingBuffer {
 	fullscreen_pass: FullscreenPass,
-	saved_texture: GlTexture,
+	/// 떠 둔 그림. (같은 크기로 되그리므로 가장 가까운 픽셀로 거른다)
+	saved_copy: CanvasCopy,
 	source_texture_location: Option<GlUniformLocation>,
-	/// 떠 둔 그림의 크기. (렌더 픽셀, 아직 없으면 0)
-	saved_width: i32,
-	saved_height: i32,
 }
 
 impl PreservedDrawingBuffer {
 	//==============================================================================
-	/// 생성. (셰이더와 텍스처, 같은 크기로 되그리므로 가장 가까운 픽셀로 거른다)
+	/// 생성. (셰이더, 텍스처는 처음 떠 둘 때 짓는다)
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext) -> Result<PreservedDrawingBuffer, String> {
 		let fullscreen_pass = FullscreenPass::new(gl, RESTORE_FRAGMENTSHADER_SOURCE)?;
 		let source_texture_location = fullscreen_pass.get_uniform_location(gl, "sourceTexture");
-		let saved_texture = unsafe {
-			let saved_texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(saved_texture));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			saved_texture
-		};
 		Ok(PreservedDrawingBuffer {
 			fullscreen_pass,
-			saved_texture,
+			saved_copy: CanvasCopy::new(false),
 			source_texture_location,
-			saved_width: 0,
-			saved_height: 0,
 		})
 	}
 
@@ -71,13 +58,13 @@ impl PreservedDrawingBuffer {
 		}
 		unsafe {
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.saved_texture));
-			gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, render_width, render_height, 0);
+		}
+		if let Err(error) = self.saved_copy.capture(gl, [render_width, render_height]) {
+			eprintln!("Engine: 다 그린 프레임을 떠 두지 못함: {}", error);
+		}
+		unsafe {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		}
-		self.saved_width = render_width;
-		self.saved_height = render_height;
 	}
 
 	//==============================================================================
@@ -92,7 +79,7 @@ impl PreservedDrawingBuffer {
 		unsafe {
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::color_mask(gl, true, true, true, true);
-			if self.saved_width != render_width || self.saved_height != render_height {
+			let Some(saved_texture) = self.saved_copy.find_texture([render_width, render_height]) else {
 				let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 				crate::core::glstatecache::clear_color(gl, 0.0, 0.0, 0.0, 1.0);
@@ -101,7 +88,7 @@ impl PreservedDrawingBuffer {
 					crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
 				}
 				return;
-			}
+			};
 			let is_blend_enabled = crate::core::glstatecache::is_enabled(gl, glow::BLEND);
 			let is_stencil_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST);
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
@@ -112,7 +99,7 @@ impl PreservedDrawingBuffer {
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::viewport(gl, 0, 0, render_width, render_height);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.saved_texture));
+			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(saved_texture));
 			self.fullscreen_pass.use_program(gl);
 			gl.uniform_1_i32(self.source_texture_location.as_ref(), 0);
 			self.fullscreen_pass.draw(gl);

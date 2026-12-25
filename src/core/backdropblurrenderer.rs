@@ -21,6 +21,7 @@
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use std::collections::HashMap;
 
 //==============================================================================
@@ -369,6 +370,9 @@ pub(crate) fn describe_backdrop_blur_level(length: i32, step_count: u32, step_in
 	}
 }
 
+/// 흐림 칸과 떠 온 칸을 읽는 샘플러. (쌍선형, 가장자리 붙이기)
+const LINEAR_SAMPLER: SamplerDescriptor = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+
 //==============================================================================
 /// 흐림 칸. (색 텍스처 하나를 붙인 프레임버퍼, 쌍선형 거르기와 가장자리 붙이기)
 //==============================================================================
@@ -416,7 +420,7 @@ pub(crate) struct BackdropBlurRenderer {
 	/// 둥근 판 바탕 섞기 패스. (지연 생성)
 	round_rect_blend_pass: Option<FullscreenPass>,
 	/// 담아 둔 칸. ((형식, 폭, 높이, 쓰임) → 칸)
-	target_table: HashMap<(u32, i32, i32, u32), BackdropBlurTarget>,
+	target_table: HashMap<(TextureFormat, i32, i32, u32), BackdropBlurTarget>,
 	/// 프레임 번호. (begin_frame 마다 1 씩)
 	frame_serial: u64,
 	/// 지난 blur 가 그린 패스 수.
@@ -454,10 +458,8 @@ impl BackdropBlurRenderer {
 		let frame_serial = self.frame_serial;
 		self.target_table.retain(|_, target| {
 			if target.used_frame_serial + 1 < frame_serial {
-				unsafe {
-					gl.delete_framebuffer(target.framebuffer);
-					gl.delete_texture(target.texture);
-				}
+				gl.delete_device_render_target(target.framebuffer);
+				gl.delete_device_texture(target.texture);
 				return false;
 			}
 			true
@@ -486,7 +488,7 @@ impl BackdropBlurRenderer {
 	/// 흐린 칸. (영역 전체를 덮는다, 쌍선형 거르기, 가장자리 붙이기) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
 	pub(crate) fn blur(&mut self, gl: &GlContext, source: BackdropBlurSource, source_rect: [i32; 4], sigma_x: f64, sigma_y: f64, resolution_scale: f64, is_float_target: bool, is_source_filterable: bool, result_slot: u32, mask_value_list: Option<&[f32; 11]>) -> Result<BackdropBlurTarget, String> {
-		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
+		let format = if is_float_target || !is_source_filterable { TextureFormat::Rgba16Float } else { TextureFormat::Rgba8Unorm };
 		let region_width = source_rect[2];
 		let region_height = source_rect[3];
 		let step_count_x = calculate_backdrop_blur_step_count(sigma_x, resolution_scale);
@@ -506,14 +508,12 @@ impl BackdropBlurRenderer {
 			// 떠 온 칸은 NEAREST 로 지어졌으므로 쌍선형으로 읽게 바꾼다. (다른 쓰임은 texelFetch 라 거르기를 보지 않는다)
 			unsafe {
 				gl.active_texture(glow::TEXTURE0);
-				gl.bind_texture(glow::TEXTURE_2D, Some(current_texture));
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
 			}
+			gl.set_device_texture_sampler(current_texture, &LINEAR_SAMPLER);
 		}
 		else {
 			// 쌍선형으로 읽을 수 없는 실수 칸은 영역을 RGBA16F 칸으로 옮긴다. (실수끼리의 blit_framebuffer)
-			let copy_target = self.ensure_target(gl, internal_format, region_width, region_height, TARGET_USAGE_SOURCE_COPY)?;
+			let copy_target = self.ensure_target(gl, format, region_width, region_height, TARGET_USAGE_SOURCE_COPY)?;
 			unsafe {
 				gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.framebuffer));
 				gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(copy_target.framebuffer));
@@ -552,7 +552,7 @@ impl BackdropBlurRenderer {
 				current_level_y = next_level_y;
 			}
 			let usage = if downsample_pass_index % 2 == 0 { TARGET_USAGE_DOWNSAMPLE_ODD } else { TARGET_USAGE_DOWNSAMPLE_EVEN };
-			let target = self.ensure_target(gl, internal_format, current_level_x.size, current_level_y.size, usage)?;
+			let target = self.ensure_target(gl, format, current_level_x.size, current_level_y.size, usage)?;
 			self.ensure_downsample_pass(gl, merged_step_count)?;
 			let downsample_pass = self.downsample_pass_list[merged_step_count as usize - 1].as_ref().unwrap();
 			Self::begin_pass(gl, downsample_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
@@ -586,7 +586,7 @@ impl BackdropBlurRenderer {
 		}
 		if is_horizontal_pass_drawn {
 			let horizontal_usage = if is_vertical_pass_drawn { TARGET_USAGE_HORIZONTAL } else { TARGET_USAGE_RESULT + result_slot * 2 };
-			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, horizontal_usage)?;
+			let target = self.ensure_target(gl, format, blur_width, blur_height, horizontal_usage)?;
 			let horizontal_mask_value_list = if is_vertical_pass_drawn { None } else { folded_mask_value_list };
 			let gaussian_pass = if horizontal_mask_value_list.is_some() { self.round_masked_gaussian_pass.as_ref().unwrap() } else { self.gaussian_pass.as_ref().unwrap() };
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
@@ -608,7 +608,7 @@ impl BackdropBlurRenderer {
 		}
 		if is_vertical_pass_drawn {
 			// 가로를 건너뛰었으면 결과를 제 칸에 담아야 하므로 세로를 늘 그린다. (시그마가 0.03 이하면 가운데 텍셀만 옮긴다)
-			let target = self.ensure_target(gl, internal_format, blur_width, blur_height, TARGET_USAGE_RESULT + result_slot * 2)?;
+			let target = self.ensure_target(gl, format, blur_width, blur_height, TARGET_USAGE_RESULT + result_slot * 2)?;
 			let gaussian_pass = if folded_mask_value_list.is_some() { self.round_masked_gaussian_pass.as_ref().unwrap() } else { self.gaussian_pass.as_ref().unwrap() };
 			Self::begin_pass(gl, gaussian_pass, target, current_texture, current_texture_width, current_texture_height, current_rect);
 			if let Some(mask_value_list) = folded_mask_value_list {
@@ -625,7 +625,7 @@ impl BackdropBlurRenderer {
 		let mut result_target = result_target.unwrap();
 		// 줄였으면 영역 크기 칸에 늘려 읽으며 가린다.
 		if let (Some(mask_value_list), None) = (mask_value_list, folded_mask_value_list) {
-			result_target = self.draw_round_rect_mask(gl, result_target, region_width, region_height, mask_value_list, internal_format, result_slot)?;
+			result_target = self.draw_round_rect_mask(gl, result_target, region_width, region_height, mask_value_list, format, result_slot)?;
 			pass_count += 1;
 		}
 		self.last_pass_count = pass_count;
@@ -657,14 +657,14 @@ impl BackdropBlurRenderer {
 	/// - `source`: 줄여 흐린 칸.
 	/// - `region_width`, `region_height`: 영역 크기. (화소)
 	/// - `mask_value_list`: 가리기 값 11 개.
-	/// - `internal_format`: 칸 형식.
+	/// - `format`: 칸 형식.
 	/// - `result_slot`: 결과 칸 번호.
 	///
 	/// # 돌려줌
 	/// 가린 칸. (영역 크기, 미리 곱한 알파) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
-	fn draw_round_rect_mask(&mut self, gl: &GlContext, source: BackdropBlurTarget, region_width: i32, region_height: i32, mask_value_list: &[f32; 11], internal_format: u32, result_slot: u32) -> Result<BackdropBlurTarget, String> {
-		let target = self.ensure_target(gl, internal_format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
+	fn draw_round_rect_mask(&mut self, gl: &GlContext, source: BackdropBlurTarget, region_width: i32, region_height: i32, mask_value_list: &[f32; 11], format: TextureFormat, result_slot: u32) -> Result<BackdropBlurTarget, String> {
+		let target = self.ensure_target(gl, format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
 		if self.round_rect_mask_pass.is_none() {
 			self.round_rect_mask_pass = Some(FullscreenPass::new(gl, &build_round_rect_mask_fragment_shader_source())?);
 		}
@@ -704,10 +704,10 @@ impl BackdropBlurRenderer {
 	/// 섞은 칸. (영역 크기, 미리 곱한 알파) 셰이더나 칸을 짓지 못하면 그 오류 글.
 	//==============================================================================
 	pub(crate) fn blend_round_rect(&mut self, gl: &GlContext, source: BackdropBlurTarget, backdrop: BackdropBlurSource, source_rect: [i32; 4], mask_value_list: &[f32; 11], blend_mode_index: i32, tint_value_list: [f32; 4], global_alpha: f32, is_float_target: bool, is_source_filterable: bool, result_slot: u32) -> Result<BackdropBlurTarget, String> {
-		let internal_format = if is_float_target || !is_source_filterable { glow::RGBA16F } else { glow::RGBA8 };
+		let format = if is_float_target || !is_source_filterable { TextureFormat::Rgba16Float } else { TextureFormat::Rgba8Unorm };
 		let region_width = source_rect[2];
 		let region_height = source_rect[3];
-		let target = self.ensure_target(gl, internal_format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
+		let target = self.ensure_target(gl, format, region_width, region_height, TARGET_USAGE_RESULT + result_slot * 2 + 1)?;
 		if self.round_rect_blend_pass.is_none() {
 			self.round_rect_blend_pass = Some(FullscreenPass::new(gl, &build_round_rect_blend_fragment_shader_source())?);
 		}
@@ -757,32 +757,21 @@ impl BackdropBlurRenderer {
 	//==============================================================================
 	/// 칸 준비. (형식, 크기, 쓰임이 같은 칸을 다시 쓰고, 없으면 쌍선형 거르기와 가장자리 붙이기로 만든다, 원본 ensureTarget)
 	//==============================================================================
-	fn ensure_target(&mut self, gl: &GlContext, internal_format: u32, width: i32, height: i32, usage: u32) -> Result<BackdropBlurTarget, String> {
-		let target_key = (internal_format, width, height, usage);
+	fn ensure_target(&mut self, gl: &GlContext, format: TextureFormat, width: i32, height: i32, usage: u32) -> Result<BackdropBlurTarget, String> {
+		let target_key = (format, width, height, usage);
 		let frame_serial = self.frame_serial;
 		if let Some(target) = self.target_table.get_mut(&target_key) {
 			target.used_frame_serial = frame_serial;
 			return Ok(*target);
 		}
-		let is_float_target = internal_format == glow::RGBA16F;
-		let target = unsafe {
-			let texture = gl.create_texture()?;
-			gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, glow::RGBA, if is_float_target { glow::HALF_FLOAT } else { glow::UNSIGNED_BYTE }, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			let framebuffer = gl.create_framebuffer()?;
-			gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-			BackdropBlurTarget {
-				texture,
-				framebuffer,
-				width,
-				height,
-				used_frame_serial: frame_serial,
-			}
+		let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("BackdropBlur", format, [width as u32, height as u32], LINEAR_SAMPLER))?;
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "BackdropBlur", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None })?;
+		let target = BackdropBlurTarget {
+			texture,
+			framebuffer,
+			width,
+			height,
+			used_frame_serial: frame_serial,
 		};
 		self.target_table.insert(target_key, target);
 		Ok(target)

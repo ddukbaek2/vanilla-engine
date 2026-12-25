@@ -10,6 +10,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::GlFramebuffer;
@@ -93,7 +94,6 @@ pub(crate) fn read_subsurface_scattering_settings(settings: &SubsurfaceScatterin
 //==============================================================================
 /// 조도와 바탕색과 깊이의 판. (원본 #target)
 //==============================================================================
-#[derive(Default)]
 struct ScatteringTarget {
 	framebuffer: Option<GlFramebuffer>,
 	irradiance_texture: Option<GlTexture>,
@@ -101,7 +101,7 @@ struct ScatteringTarget {
 	depth_texture: Option<GlTexture>,
 	width: i32,
 	height: i32,
-	depth_format: u32,
+	depth_format: TextureFormat,
 	is_complete: bool,
 }
 
@@ -161,41 +161,30 @@ impl SubsurfaceScatteringPass {
 	}
 
 	//==============================================================================
-	/// 판의 텍스처 하나 짓기. (크기만 잡는다, 가장자리에서 멈춘다)
+	/// 판의 텍스처 하나 짓기. (크기만 잡는다, 가장자리에서 멈춘다, 깊이는 가까운 텍셀로 읽는다)
 	//==============================================================================
-	unsafe fn create_texture(gl: &GlContext, width: i32, height: i32, internal_format: u32, format: u32, component_type: u32) -> Result<GlTexture, String> {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width, height, 0, format, component_type, glow::PixelUnpackData::Slice(None));
-		let filter = if format == glow::RGBA { glow::LINEAR } else { glow::NEAREST };
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		Ok(texture)
+	fn create_texture(gl: &GlContext, label: &str, target: &ScatteringTarget, format: TextureFormat) -> Result<GlTexture, String> {
+		let sampler = SamplerDescriptor::new(!format.is_depth(), MipmapFilter::None, WrapMode::ClampToEdge);
+		gl.create_device_texture(&TextureDescriptor::new_target_plane(label, format, [target.width as u32, target.height as u32], sampler))
 	}
 
 	//==============================================================================
 	/// 판의 텍스처와 프레임버퍼 짓기. (짓는 대로 target 에 담아 중간에 실패해도 지울 수 있다)
 	//==============================================================================
-	unsafe fn build_target(gl: &GlContext, target: &mut ScatteringTarget) -> Result<(), String> {
-		let (width, height, depth_format) = (target.width, target.height, target.depth_format);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		target.irradiance_texture = Some(SubsurfaceScatteringPass::create_texture(gl, width, height, glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)?);
-		target.albedo_texture = Some(SubsurfaceScatteringPass::create_texture(gl, width, height, glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)?);
-		let (depth_component_format, depth_component_type, depth_attachment) = match depth_format {
-			glow::DEPTH24_STENCIL8 => (glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8, glow::DEPTH_STENCIL_ATTACHMENT),
-			glow::DEPTH_COMPONENT16 => (glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT, glow::DEPTH_ATTACHMENT),
-			_ => (glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::DEPTH_ATTACHMENT),
-		};
-		target.depth_texture = Some(SubsurfaceScatteringPass::create_texture(gl, width, height, depth_format, depth_component_format, depth_component_type)?);
-		target.framebuffer = Some(crate::core::glstatecache::create_framebuffer(gl)?);
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, target.framebuffer);
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, target.irradiance_texture, 0);
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT1, glow::TEXTURE_2D, target.albedo_texture, 0);
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, depth_attachment, glow::TEXTURE_2D, target.depth_texture, 0);
-		gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
-		target.is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+	fn build_target(gl: &GlContext, target: &mut ScatteringTarget) -> Result<(), String> {
+		unsafe {
+			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+		}
+		let irradiance_texture = SubsurfaceScatteringPass::create_texture(gl, "ScatteringIrradiance", target, TextureFormat::Rgba16Float)?;
+		target.irradiance_texture = Some(irradiance_texture);
+		let albedo_texture = SubsurfaceScatteringPass::create_texture(gl, "ScatteringAlbedo", target, TextureFormat::Rgba16Float)?;
+		target.albedo_texture = Some(albedo_texture);
+		let depth_texture = SubsurfaceScatteringPass::create_texture(gl, "ScatteringDepth", target, target.depth_format)?;
+		target.depth_texture = Some(depth_texture);
+		let colors = [irradiance_texture, albedo_texture].map(|texture| Some(RenderTargetAttachment::new_plane(texture)));
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Scattering", colors: &colors, depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)) })?;
+		target.framebuffer = Some(framebuffer);
+		target.is_complete = gl.check_device_render_target(framebuffer).is_ok();
 		Ok(())
 	}
 
@@ -205,16 +194,16 @@ impl SubsurfaceScatteringPass {
 	fn prepare_target(&mut self, gl: &GlContext, scene_render_target: &RenderTarget) -> bool {
 		let width = scene_render_target.get_width();
 		let height = scene_render_target.get_height();
-		let depth_format = if scene_render_target.get_use_depth_texture() && !scene_render_target.get_use_stencil() { glow::DEPTH_COMPONENT24 } else { scene_render_target.get_depth_internal_format() };
+		let depth_format = if scene_render_target.get_use_depth_texture() && !scene_render_target.get_use_stencil() { TextureFormat::Depth24 } else { scene_render_target.get_depth_format() };
 		if let Some(target) = self.target.as_ref().filter(|target| target.width == width && target.height == height && target.depth_format == depth_format) {
 			return target.is_complete;
 		}
 		self.delete_target(gl);
-		let mut target = ScatteringTarget { width, height, depth_format, ..ScatteringTarget::default() };
+		let mut target = ScatteringTarget { framebuffer: None, irradiance_texture: None, albedo_texture: None, depth_texture: None, width, height, depth_format, is_complete: false };
+		if let Err(error) = SubsurfaceScatteringPass::build_target(gl, &mut target) {
+			eprintln!("[PostProcessStack] 표면 아래 흐림의 판을 짓지 못했다. {}", error);
+		}
 		unsafe {
-			if let Err(error) = SubsurfaceScatteringPass::build_target(gl, &mut target) {
-				eprintln!("[PostProcessStack] 표면 아래 흐림의 판을 짓지 못했다. {}", error);
-			}
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		}
 		let is_complete = target.is_complete;
@@ -340,13 +329,11 @@ impl SubsurfaceScatteringPass {
 		let Some(target) = self.target.take() else {
 			return;
 		};
-		unsafe {
-			if let Some(framebuffer) = target.framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-			}
-			for texture in [target.irradiance_texture, target.albedo_texture, target.depth_texture].into_iter().flatten() {
-				crate::core::glstatecache::delete_texture(gl, texture);
-			}
+		if let Some(framebuffer) = target.framebuffer {
+			gl.delete_device_render_target(framebuffer);
+		}
+		for texture in [target.irradiance_texture, target.albedo_texture, target.depth_texture].into_iter().flatten() {
+			gl.delete_device_texture(texture);
 		}
 	}
 

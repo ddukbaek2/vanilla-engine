@@ -4,7 +4,7 @@
 //!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
 //! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
-//! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임과 아직 옮기지 않은 후처리의 판이 쓴다.
+//! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
 //!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
@@ -20,7 +20,7 @@ use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -1825,6 +1825,21 @@ impl GlContext {
 	}
 
 	//==============================================================================
+	/// 창(캔버스)의 꼴. (엔진 화면 판이 있어도 창의 것이다, 처음 한 번만 GPU 를 기다릴 수 있다)
+	///
+	/// # 돌려줌
+	/// 창의 꼴.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn read_canvas_signature(&self) -> TargetSignature {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.read_target_signature(None)
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 지금 그리는 판의 첫 색 판을 떠 올 텍스처의 형식. (장치가 지은 판은 기억으로 답한다)
 	/// - 창과 게임이 GL 로 지은 판은 GL 에 둘만 묻고, 엔진의 표에 없는 형식이면 실수인지와 알파가 있는지로 가장 가까운 형식을 준다.
 	///
@@ -2055,6 +2070,84 @@ impl GlContext {
 			self.read_opengl("named_framebuffer_texture_layer").named_framebuffer_texture_layer(framebuffer, attachment, texture, level, layer);
 		}
 		self.read_opengl_device("named_framebuffer_texture_layer").forget_target_signature(framebuffer);
+	}
+}
+
+//==============================================================================
+// GPU 시간 재기의 앞단. (프레임 프로파일러가 부른다)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// GPU 시간 재기 시작. (겹쳐 재지 못한다, 다른 것을 재려면 먼저 닫는다)
+	///
+	/// # 인자
+	/// - `previous_timer`: 다시 쓸 재기. (다 읽었거나 버릴 것, None 이면 새로 짓는다)
+	///
+	/// # 돌려줌
+	/// 재기. (닫고 뒤에 read_device_timer 로 읽는다, 다 쓰면 delete_device_timer) 잴 수 없는 기기거나 짓지 못하면 None.
+	//==============================================================================
+	pub(crate) fn begin_device_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.begin_timer(previous_timer)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// GPU 시간 재기 끝.
+	//==============================================================================
+	pub(crate) fn end_device_timer(&self) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.end_timer();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 잰 시간 읽기. (GPU 를 기다리지 않는다)
+	///
+	/// # 인자
+	/// - `timer`: 닫은 재기.
+	///
+	/// # 돌려줌
+	/// 나노초. 아직 나오지 않았으면 None. (나중에 닫은 재기가 나왔으면 앞서 닫은 것도 나와 있다)
+	//==============================================================================
+	pub(crate) fn read_device_timer(&self, timer: TimerHandle) -> Option<u64> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.read_timer(timer)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 앞서 물은 뒤로 GPU 시계가 끊겼는지. (끊겼으면 기다리던 재기를 모두 버린다, 물으면 지워진다)
+	///
+	/// # 돌려줌
+	/// 끊겼으면 true. (웹에서만 난다)
+	//==============================================================================
+	pub(crate) fn take_device_timer_disjoint(&self) -> bool {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.take_timer_disjoint()
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 재기 지우기.
+	///
+	/// # 인자
+	/// - `timer`: 닫은 재기. (아직 나오지 않은 것도 된다)
+	//==============================================================================
+	pub(crate) fn delete_device_timer(&self, timer: TimerHandle) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				device.delete_timer(timer);
+			}
+		}
 	}
 }
 

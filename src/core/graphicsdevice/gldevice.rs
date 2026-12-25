@@ -11,6 +11,7 @@
 //!   판이 이미 묶여 있는지는 앞단이 상태 캐시로 답해, 묶인 판에 면을 바꿔 붙일 때 다시 묶지 않는다. 앞의 판을 되돌려 묶는 것은 부르는 쪽이 한다.
 //! - 판의 꼴은 지을 때 붙인 것의 형식으로 기억해 GL 에 묻지 않고 답한다. 붙인 텍스처의 형식을 모르거나 게임이 GL 로 붙인 것을 바꾼 판은 기억하지 않고 부를 때마다 GL 에 묻는다.
 //! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처나 버텍스 어레이에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
+//! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
 //! - 프로그램, 패스, 그리기, 판의 복사와 읽기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
@@ -30,13 +31,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 const CONSTANT_PARAMETER_LIST: [u32; 17] = [glow::MAX_TEXTURE_SIZE, glow::MAX_CUBE_MAP_TEXTURE_SIZE, glow::MAX_3D_TEXTURE_SIZE, glow::MAX_ARRAY_TEXTURE_LAYERS, glow::MAX_RENDERBUFFER_SIZE, glow::MAX_SAMPLES, glow::MAX_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_TEXTURE_IMAGE_UNITS, glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS, glow::MAX_VERTEX_ATTRIBS, glow::MAX_VERTEX_UNIFORM_VECTORS, glow::MAX_FRAGMENT_UNIFORM_VECTORS, glow::MAX_VARYING_VECTORS, glow::MAX_DRAW_BUFFERS, glow::MAX_COLOR_ATTACHMENTS, glow::MAX_UNIFORM_BUFFER_BINDINGS, glow::MAX_UNIFORM_BLOCK_SIZE];
 
 /// 누르지 않은 형식과 GL 내부 형식의 짝.
-const INTERNAL_FORMAT_TABLE: [(TextureFormat, u32); 13] = [
+const INTERNAL_FORMAT_TABLE: [(TextureFormat, u32); 14] = [
 	(TextureFormat::R8Unorm, glow::R8),
 	(TextureFormat::R8Uint, glow::R8UI),
 	(TextureFormat::Rg16Uint, glow::RG16UI),
 	(TextureFormat::Rgba16Uint, glow::RGBA16UI),
 	(TextureFormat::Rgba8Unorm, glow::RGBA8),
 	(TextureFormat::Rgba8UnormSrgb, glow::SRGB8_ALPHA8),
+	(TextureFormat::Rgb10A2Unorm, glow::RGB10_A2),
 	(TextureFormat::Rgba16Float, glow::RGBA16F),
 	(TextureFormat::Rgba32Float, glow::RGBA32F),
 	(TextureFormat::Rgb8Unorm, glow::RGB8),
@@ -77,6 +79,13 @@ const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
 #[cfg(target_arch = "wasm32")]
 const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
 
+/// 시간 질의의 대상. (GL 3.3 의 TIME_ELAPSED, 웹 EXT_disjoint_timer_query_webgl2 의 TIME_ELAPSED_EXT 와 같은 값)
+const TIME_ELAPSED: u32 = 0x88BF;
+
+/// GPU 시계가 끊겼는지. (웹 GPU_DISJOINT_EXT)
+#[cfg(target_arch = "wasm32")]
+const GPU_DISJOINT: u32 = 0x8FBB;
+
 //==============================================================================
 /// GL 내부 형식의 엔진 형식 찾기. (엔진이 쓰지 않는 형식이면 None)
 //==============================================================================
@@ -116,10 +125,12 @@ fn read_pixel_format(format: TextureFormat) -> (u32, u32) {
 		TextureFormat::Rg16Uint => (glow::RG_INTEGER, glow::UNSIGNED_SHORT),
 		TextureFormat::Rgba16Uint => (glow::RGBA_INTEGER, glow::UNSIGNED_SHORT),
 		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Compressed(_, _) => (glow::RGBA, glow::UNSIGNED_BYTE),
+		TextureFormat::Rgb10A2Unorm => (glow::RGBA, glow::UNSIGNED_INT_2_10_10_10_REV),
 		TextureFormat::Rgba16Float => (glow::RGBA, glow::HALF_FLOAT),
 		TextureFormat::Rgba32Float => (glow::RGBA, glow::FLOAT),
 		TextureFormat::Rgb8Unorm => (glow::RGB, glow::UNSIGNED_BYTE),
 		TextureFormat::Rgb16Float => (glow::RGB, glow::HALF_FLOAT),
+		TextureFormat::Rgb32Float => (glow::RGB, glow::FLOAT),
 		TextureFormat::Depth16 => (glow::DEPTH_COMPONENT, glow::UNSIGNED_SHORT),
 		TextureFormat::Depth24 => (glow::DEPTH_COMPONENT, glow::UNSIGNED_INT),
 		TextureFormat::Depth24Stencil8 => (glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
@@ -274,7 +285,7 @@ struct GlTextureRecord {
 }
 
 impl GlTextureRecord {
-	/// 장치가 모르는 텍스처. (게임이 GL 로 지은 것과 아직 GL 함수로 짓는 후처리의 판, 2D 한 장으로 본다)
+	/// 장치가 모르는 텍스처. (게임이 GL 로 지은 것, 2D 한 장으로 본다)
 	const UNKNOWN: GlTextureRecord = GlTextureRecord { target: glow::TEXTURE_2D, sampler: None, last_level: INITIAL_MAXIMUM_LEVEL, format: None };
 }
 
@@ -514,6 +525,14 @@ impl GlDevice {
 	#[inline]
 	pub(crate) fn get_context_mut(&mut self) -> &mut glow::Context {
 		&mut self.context
+	}
+
+	//==============================================================================
+	/// 한도를 정한 값으로 두기. (시험이 그 기능이 없는 기기를 흉내 낼 때, 묻기 전에 부른다)
+	//==============================================================================
+	#[cfg(all(test, target_os = "macos"))]
+	pub(crate) fn set_limits_for_test(&self, limits: DeviceLimits) {
+		assert!(self.limits.set(limits).is_ok(), "이미 물은 한도다");
 	}
 
 	//==============================================================================
@@ -816,7 +835,7 @@ impl GlDevice {
 				let is_sampled = self.is_format_family_supported(compressed_format.read_family()) && (color_space == ColorSpace::Gamma || compressed_format.has_color_format());
 				return FormatSupport { is_sampled, is_filtered: is_sampled, ..FormatSupport::default() };
 			}
-			TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb8Unorm => {
+			TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgb8Unorm | TextureFormat::Rgb10A2Unorm => {
 				FormatSupport { is_sampled: true, is_filtered: true, is_render_target: true, is_blended: true, ..FormatSupport::default() }
 			}
 			TextureFormat::Rgba16Float => {
@@ -830,6 +849,10 @@ impl GlDevice {
 				let is_probed = cfg!(not(target_arch = "wasm32")) || self.has_extension("EXT_color_buffer_half_float");
 				let is_render_target = is_probed && self.probe_half_float_target(glow::RGB16F, glow::RGB);
 				FormatSupport { is_sampled: true, is_filtered: true, is_render_target, is_blended: is_render_target, ..FormatSupport::default() }
+			}
+			TextureFormat::Rgb32Float => {
+				// 올리는 바이트의 형식으로만 쓴다.
+				return FormatSupport::default();
 			}
 			TextureFormat::Rgba32Float => {
 				let (is_render_target, is_blended) = self.read_float_target_support();
@@ -1662,6 +1685,7 @@ impl GlDevice {
 				let is_srgb = self.read_attachment_parameter(attachment, glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) as u32 == glow::SRGB;
 				Some(if is_srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm })
 			}
+			(glow::UNSIGNED_NORMALIZED, [10, 10, 10, 2]) => Some(TextureFormat::Rgb10A2Unorm),
 			(glow::FLOAT, [16, 16, 16, 0]) => Some(TextureFormat::Rgb16Float),
 			(glow::FLOAT, [16, 16, 16, 16]) => Some(TextureFormat::Rgba16Float),
 			(glow::FLOAT, [32, 32, 32, 32]) => Some(TextureFormat::Rgba32Float),
@@ -2240,16 +2264,62 @@ impl GraphicsDevice for GlDevice {
 		Err(describe_missing_function("read_target"))
 	}
 
-	fn begin_timer(&self) -> Option<TimerHandle> {
-		panic!("{}", describe_missing_function("begin_timer"));
+	//==============================================================================
+	/// GPU 시간 재기 시작. (시간 질의가 없는 기기면 GL 을 부르지 않고 None)
+	//==============================================================================
+	fn begin_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle> {
+		if !self.get_limits().has_timer {
+			return None;
+		}
+		unsafe {
+			let timer = previous_timer.or_else(|| self.context.create_query().ok())?;
+			self.context.begin_query(TIME_ELAPSED, timer);
+			Some(timer)
+		}
 	}
 
+	//==============================================================================
+	/// GPU 시간 재기 끝.
+	//==============================================================================
 	fn end_timer(&self) {
-		panic!("{}", describe_missing_function("end_timer"));
+		unsafe {
+			self.context.end_query(TIME_ELAPSED);
+		}
 	}
 
-	fn read_timer(&self, _timer: TimerHandle) -> Option<u64> {
-		panic!("{}", describe_missing_function("read_timer"));
+	//==============================================================================
+	/// 잰 시간. (나왔는지 먼저 물어 GPU 를 기다리지 않는다)
+	//==============================================================================
+	fn read_timer(&self, timer: TimerHandle) -> Option<u64> {
+		unsafe {
+			if self.context.get_query_parameter_u32(timer, glow::QUERY_RESULT_AVAILABLE) == 0 {
+				return None;
+			}
+			Some(self.context.get_query_parameter_u64(timer, glow::QUERY_RESULT))
+		}
+	}
+
+	//==============================================================================
+	/// GPU 시계가 끊겼는지. (웹의 GPU_DISJOINT_EXT, 데스크탑의 시간 질의는 끊기지 않는다)
+	//==============================================================================
+	fn take_timer_disjoint(&self) -> bool {
+		#[cfg(target_arch = "wasm32")]
+		{
+			unsafe { self.context.get_parameter_bool(GPU_DISJOINT) }
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			false
+		}
+	}
+
+	//==============================================================================
+	/// 재기 지우기.
+	//==============================================================================
+	fn delete_timer(&self, timer: TimerHandle) {
+		unsafe {
+			self.context.delete_query(timer);
+		}
 	}
 
 	fn wait_idle(&self) {

@@ -62,7 +62,7 @@ use crate::core::gluniform::GlUniformF64;
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, VertexInputDescriptor, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
@@ -2351,41 +2351,28 @@ impl ScreenOutline {
 	/// 텍스처가 있으면 true.
 	//==============================================================================
 	fn upload_line_color_table(&mut self, gl: &GlContext) -> bool {
-		let texture = match self.line_color_texture {
-			Some(texture) => {
-				texture
-			}
-			None => {
-				match unsafe { crate::core::glstatecache::create_texture(gl) } {
-					Ok(texture) => {
-						self.line_color_texture = Some(texture);
-						self.is_line_color_table_dirty = true;
-						texture
-					}
-					Err(_) => {
-						return false;
-					}
-				}
-			}
-		};
-		if !self.is_line_color_table_dirty {
+		if self.line_color_texture.is_some() && !self.is_line_color_table_dirty {
 			return true;
 		}
+		let size = [LINE_COLOR_TABLE_WIDTH, (SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1) / LINE_COLOR_TABLE_WIDTH];
 		unsafe {
 			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LINE_COLOR_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			let height = (SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1) / LINE_COLOR_TABLE_WIDTH;
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, LINE_COLOR_TABLE_WIDTH as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.line_color_table)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			match self.line_color_texture {
+				Some(texture) => {
+					gl.write_device_texture(texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size }, TextureFormat::Rgba8Unorm, &self.line_color_table, TextureFormat::Rgba8Unorm.compute_row_byte_count(size[0]));
+				}
+				None => {
+					let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+					let initial_data = Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&self.line_color_table] });
+					self.line_color_texture = gl.create_device_texture(&TextureDescriptor { initial_data, ..TextureDescriptor::new_plane("OutlineLineColor", TextureFormat::Rgba8Unorm, size, sampler) }).ok();
+				}
+			}
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
 		}
-		self.is_line_color_table_dirty = false;
-		true
+		self.is_line_color_table_dirty = self.line_color_texture.is_none();
+		!self.is_line_color_table_dirty
 	}
 
 	//==============================================================================
@@ -2444,34 +2431,20 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
-	/// 선의 판 텍스처 하나 짓기. (가까운 칸 거르기, 가장자리 늘이기, 묶은 채로 둔다)
+	/// 선의 판 텍스처 하나 짓기. (가장자리 늘이기, is_linear 가 거짓이면 가까운 칸 거르기, 묶은 채로 둔다)
 	//==============================================================================
-	unsafe fn create_target_texture(gl: &GlContext, internal_format: u32, format: u32, data_type: u32, texture_width: i32, texture_height: i32) -> Option<GlTexture> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, texture_width, texture_height, 0, format, data_type, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			Some(texture)
-		}
+	fn create_target_texture(gl: &GlContext, label: &str, format: TextureFormat, texture_width: i32, texture_height: i32, is_linear: bool) -> Option<GlTexture> {
+		let sampler = SamplerDescriptor::new(is_linear, MipmapFilter::None, WrapMode::ClampToEdge);
+		gl.create_device_texture(&TextureDescriptor::new_target_plane(label, format, [texture_width as u32, texture_height as u32], sampler)).ok()
 	}
 
 	//==============================================================================
-	/// 선의 판 프레임버퍼 하나 짓기. (색 하나와 깊이, 묶은 채로 둔다, 다 됐는지 함께 돌려준다)
+	/// 선의 판 프레임버퍼 하나 짓기. (색 판과 깊이, 그리기에 묶은 채로 둔다, 다 됐는지 함께 돌려준다)
 	//==============================================================================
-	unsafe fn create_target_framebuffer(gl: &GlContext, color_texture: GlTexture, depth_texture: Option<GlTexture>) -> Option<(GlFramebuffer, bool)> {
-		unsafe {
-			let framebuffer = crate::core::glstatecache::create_framebuffer(gl).ok()?;
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
-			if depth_texture.is_some() {
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, depth_texture, 0);
-			}
-			Some((framebuffer, gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE))
-		}
+	fn create_target_framebuffer(gl: &GlContext, label: &str, color_textures: &[GlTexture], depth_texture: Option<GlTexture>) -> Option<(GlFramebuffer, bool)> {
+		let colors: Vec<Option<RenderTargetAttachment>> = color_textures.iter().map(|color_texture| Some(RenderTargetAttachment::new_plane(*color_texture))).collect();
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil: depth_texture.map(RenderTargetAttachment::new_plane) }).ok()?;
+		Some((framebuffer, gl.check_device_render_target(framebuffer).is_ok()))
 	}
 
 	//==============================================================================
@@ -2481,12 +2454,12 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let line_texture = ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, width, height)?;
-			let depth_texture = ScreenOutline::create_target_texture(gl, glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, width, height)?;
-			let edge_mask_texture = ScreenOutline::create_target_texture(gl, glow::R8UI, glow::RED_INTEGER, glow::UNSIGNED_BYTE, width, height)?;
+			let line_texture = ScreenOutline::create_target_texture(gl, "OutlineLine", TextureFormat::Rgba8Unorm, width, height, false)?;
+			let depth_texture = ScreenOutline::create_target_texture(gl, "OutlineDepth", TextureFormat::Depth24, width, height, false)?;
+			let edge_mask_texture = ScreenOutline::create_target_texture(gl, "OutlineEdgeMask", TextureFormat::R8Uint, width, height, false)?;
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-			let (framebuffer, is_line_complete) = ScreenOutline::create_target_framebuffer(gl, line_texture, Some(depth_texture))?;
-			let (edge_mask_framebuffer, is_edge_mask_complete) = ScreenOutline::create_target_framebuffer(gl, edge_mask_texture, None)?;
+			let (framebuffer, is_line_complete) = ScreenOutline::create_target_framebuffer(gl, "OutlineLine", &[line_texture], Some(depth_texture))?;
+			let (edge_mask_framebuffer, is_edge_mask_complete) = ScreenOutline::create_target_framebuffer(gl, "OutlineEdgeMask", &[edge_mask_texture], None)?;
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			let line_target = LineTarget {
 				framebuffer,
@@ -2531,22 +2504,19 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let material_texture = ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, line_target.width, line_target.height);
+			let material_texture = ScreenOutline::create_target_texture(gl, "OutlineMaterial", TextureFormat::Rgba8Unorm, line_target.width, line_target.height, false);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 			let Some(material_texture) = material_texture else {
 				return false;
 			};
-			let Some((framebuffer, _)) = ScreenOutline::create_target_framebuffer(gl, line_target.line_texture, Some(line_target.depth_texture)) else {
-				crate::core::glstatecache::delete_texture(gl, material_texture);
+			let Some((framebuffer, is_complete)) = ScreenOutline::create_target_framebuffer(gl, "OutlineMaterial", &[line_target.line_texture, material_texture], Some(line_target.depth_texture)) else {
+				gl.delete_device_texture(material_texture);
 				return false;
 			};
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT1, glow::TEXTURE_2D, Some(material_texture), 0);
-			gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
-			let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			if !is_complete {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				crate::core::glstatecache::delete_texture(gl, material_texture);
+				gl.delete_device_render_target(framebuffer);
+				gl.delete_device_texture(material_texture);
 				return false;
 			}
 			line_target.material_framebuffer = Some(framebuffer);
@@ -2573,7 +2543,7 @@ impl ScreenOutline {
 			let mut is_complete = true;
 			let size_list = [(line_target.width, line_target.height), (line_target.jump_flood_width, line_target.jump_flood_height), (line_target.jump_flood_width, line_target.jump_flood_height)];
 			for (texture_width, texture_height) in size_list {
-				match ScreenOutline::create_target_texture(gl, glow::RGBA16UI, glow::RGBA_INTEGER, glow::UNSIGNED_SHORT, texture_width, texture_height) {
+				match ScreenOutline::create_target_texture(gl, "OutlineJumpFlood", TextureFormat::Rgba16Uint, texture_width, texture_height, false) {
 					Some(texture) => {
 						texture_list.push(texture);
 					}
@@ -2585,7 +2555,7 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 			if is_complete {
 				for texture in texture_list.iter() {
-					match ScreenOutline::create_target_framebuffer(gl, *texture, None) {
+					match ScreenOutline::create_target_framebuffer(gl, "OutlineJumpFlood", &[*texture], None) {
 						Some((framebuffer, is_framebuffer_complete)) => {
 							framebuffer_list.push(framebuffer);
 							is_complete = is_complete && is_framebuffer_complete;
@@ -2599,10 +2569,10 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			if !is_complete {
 				for framebuffer in framebuffer_list {
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
+					gl.delete_device_render_target(framebuffer);
 				}
 				for texture in texture_list {
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_texture(texture);
 				}
 				return false;
 			}
@@ -2627,19 +2597,12 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let texture = match ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, line_target.width, line_target.height) {
-				Some(texture) => {
-					texture
-				}
-				None => {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-					return false;
-				}
-			};
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+			let texture = ScreenOutline::create_target_texture(gl, "OutlineCoverage", TextureFormat::Rgba8Unorm, line_target.width, line_target.height, true);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-			let framebuffer = ScreenOutline::create_target_framebuffer(gl, texture, None);
+			let Some(texture) = texture else {
+				return false;
+			};
+			let framebuffer = ScreenOutline::create_target_framebuffer(gl, "OutlineCoverage", &[texture], None);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			match framebuffer {
 				Some((framebuffer, true)) => {
@@ -2648,12 +2611,12 @@ impl ScreenOutline {
 					true
 				}
 				Some((framebuffer, false)) => {
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_render_target(framebuffer);
+					gl.delete_device_texture(texture);
 					false
 				}
 				None => {
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_texture(texture);
 					false
 				}
 			}
@@ -2673,36 +2636,34 @@ impl ScreenOutline {
 	/// 선의 판의 GL 객체 지우기. (굵은 선과 덮는 몫 판은 지었으면)
 	//==============================================================================
 	fn delete_target_objects(gl: &GlContext, line_target: &LineTarget) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, line_target.framebuffer);
-			crate::core::glstatecache::delete_framebuffer(gl, line_target.edge_mask_framebuffer);
-			crate::core::glstatecache::delete_texture(gl, line_target.line_texture);
-			crate::core::glstatecache::delete_texture(gl, line_target.depth_texture);
-			crate::core::glstatecache::delete_texture(gl, line_target.edge_mask_texture);
-			if let Some(seed_framebuffer) = line_target.seed_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, seed_framebuffer);
-			}
-			if let Some(seed_texture) = line_target.seed_texture {
-				crate::core::glstatecache::delete_texture(gl, seed_texture);
-			}
-			for jump_flood_framebuffer in line_target.jump_flood_framebuffers.iter() {
-				crate::core::glstatecache::delete_framebuffer(gl, *jump_flood_framebuffer);
-			}
-			for jump_flood_texture in line_target.jump_flood_textures.iter() {
-				crate::core::glstatecache::delete_texture(gl, *jump_flood_texture);
-			}
-			if let Some(coverage_framebuffer) = line_target.coverage_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, coverage_framebuffer);
-			}
-			if let Some(coverage_texture) = line_target.coverage_texture {
-				crate::core::glstatecache::delete_texture(gl, coverage_texture);
-			}
-			if let Some(material_framebuffer) = line_target.material_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, material_framebuffer);
-			}
-			if let Some(material_texture) = line_target.material_texture {
-				crate::core::glstatecache::delete_texture(gl, material_texture);
-			}
+		gl.delete_device_render_target(line_target.framebuffer);
+		gl.delete_device_render_target(line_target.edge_mask_framebuffer);
+		gl.delete_device_texture(line_target.line_texture);
+		gl.delete_device_texture(line_target.depth_texture);
+		gl.delete_device_texture(line_target.edge_mask_texture);
+		if let Some(seed_framebuffer) = line_target.seed_framebuffer {
+			gl.delete_device_render_target(seed_framebuffer);
+		}
+		if let Some(seed_texture) = line_target.seed_texture {
+			gl.delete_device_texture(seed_texture);
+		}
+		for jump_flood_framebuffer in line_target.jump_flood_framebuffers.iter() {
+			gl.delete_device_render_target(*jump_flood_framebuffer);
+		}
+		for jump_flood_texture in line_target.jump_flood_textures.iter() {
+			gl.delete_device_texture(*jump_flood_texture);
+		}
+		if let Some(coverage_framebuffer) = line_target.coverage_framebuffer {
+			gl.delete_device_render_target(coverage_framebuffer);
+		}
+		if let Some(coverage_texture) = line_target.coverage_texture {
+			gl.delete_device_texture(coverage_texture);
+		}
+		if let Some(material_framebuffer) = line_target.material_framebuffer {
+			gl.delete_device_render_target(material_framebuffer);
+		}
+		if let Some(material_texture) = line_target.material_texture {
+			gl.delete_device_texture(material_texture);
 		}
 	}
 
@@ -2785,12 +2746,10 @@ impl ScreenOutline {
 			}
 			gl.delete_device_buffer(slot.buffer);
 		}
-		unsafe {
-			if let Some(line_color_texture) = self.line_color_texture.take() {
-				crate::core::glstatecache::delete_texture(gl, line_color_texture);
-			}
-			gl.delete_device_vertex_input(self.empty_vertex_array);
+		if let Some(line_color_texture) = self.line_color_texture.take() {
+			gl.delete_device_texture(line_color_texture);
 		}
+		gl.delete_device_vertex_input(self.empty_vertex_array);
 		self.line_program.destroy(gl);
 		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).flatten() {
 			line_variant.program.destroy(gl);
@@ -2799,9 +2758,7 @@ impl ScreenOutline {
 			pending_program.destroy(gl);
 		}
 		if let Some(white_texture) = self.white_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, white_texture);
-			}
+			gl.delete_device_texture(white_texture);
 		}
 		self.seed_program.destroy(gl);
 		self.seed_gather_program.destroy(gl);

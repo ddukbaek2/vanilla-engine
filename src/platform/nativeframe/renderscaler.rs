@@ -8,7 +8,8 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::fullscreenpass::FullscreenPass;
-use crate::core::graphic::{GlTexture, GlUniformLocation};
+use crate::core::graphic::GlUniformLocation;
+use crate::platform::nativeframe::canvascopy::CanvasCopy;
 
 /// 렌더 영역을 늘여 그리는 셰이더.
 const RENDER_SCALE_FRAGMENTSHADER_SOURCE: &str = "#version 300 es
@@ -27,30 +28,21 @@ void main() {
 //==============================================================================
 pub(crate) struct RenderScaler {
 	fullscreen_pass: FullscreenPass,
-	source_texture: GlTexture,
+	/// 떠 온 렌더 영역. (늘여 읽으므로 선형으로 거른다)
+	source_copy: CanvasCopy,
 	source_texture_location: Option<GlUniformLocation>,
 }
 
 impl RenderScaler {
 	//==============================================================================
-	/// 생성. (셰이더와 텍스처)
+	/// 생성. (셰이더, 텍스처는 처음 늘일 때 짓는다)
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext) -> Result<RenderScaler, String> {
 		let fullscreen_pass = FullscreenPass::new(gl, RENDER_SCALE_FRAGMENTSHADER_SOURCE)?;
 		let source_texture_location = fullscreen_pass.get_uniform_location(gl, "sourceTexture");
-		let source_texture = unsafe {
-			let source_texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(source_texture));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			source_texture
-		};
 		Ok(RenderScaler {
 			fullscreen_pass,
-			source_texture,
+			source_copy: CanvasCopy::new(true),
 			source_texture_location,
 		})
 	}
@@ -59,17 +51,19 @@ impl RenderScaler {
 	/// 왼쪽 아래 렌더 영역(render_width x render_height)을 창의 캔버스 자리(destination_rect, GL 픽셀 [x, y, 가로, 세로], 왼쪽 아래 원점)로 늘여 그리기.
 	/// - 캔버스 자리가 창보다 작으면 나머지는 검게 비운다.
 	/// - 건드린 GL 상태(뷰포트, 블렌드, 스텐실, 시저, 깊이)는 되돌린다. 프로그램과 텍스처는 Graphic 이 다음 프레임 첫머리에 다시 건다.
+	/// - 떠 올 텍스처를 짓지 못하면 알리고 늘이지 않는다.
 	//==============================================================================
-	pub(crate) fn present(&self, gl: &GlContext, render_width: i32, render_height: i32, destination_rect: [i32; 4], window_width: i32, window_height: i32) {
+	pub(crate) fn present(&mut self, gl: &GlContext, render_width: i32, render_height: i32, destination_rect: [i32; 4], window_width: i32, window_height: i32) {
 		unsafe {
 			let is_blend_enabled = crate::core::glstatecache::is_enabled(gl, glow::BLEND);
 			let is_stencil_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::STENCIL_TEST);
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 			let is_depth_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(self.source_texture));
-			gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, render_width, render_height, 0);
+			if let Err(error) = self.source_copy.capture(gl, [render_width, render_height]) {
+				eprintln!("Engine: 렌더 영역을 떠 오지 못함: {}", error);
+				return;
+			}
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 			crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
 			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);

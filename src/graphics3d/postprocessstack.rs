@@ -76,7 +76,7 @@ use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer, GlRenderbuffer};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::TextureFormat;
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, WrapMode};
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::subsurfacescatteringpass::{read_subsurface_scattering_settings, SubsurfaceScatteringPass, SubsurfaceScatteringSettings};
 use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
@@ -893,8 +893,8 @@ enum AfterPostProcessDepth {
 	Texture(GlTexture),
 	/// 씬 판의 깊이 렌더버퍼. (멀티샘플 없음)
 	Renderbuffer(GlRenderbuffer),
-	/// 멀티샘플 씬 깊이를 푼 렌더버퍼와 [너비, 높이], 내부 포맷.
-	Resolved(GlRenderbuffer, [i32; 2], u32),
+	/// 멀티샘플 씬 깊이를 푼 렌더버퍼와 [너비, 높이], 형식.
+	Resolved(GlRenderbuffer, [i32; 2], TextureFormat),
 }
 
 // 글레어 기본값. (set_glare 에서 빠진 칸, Kawase 2003 이 권한 감쇠 0.9 ~ 0.95 와 패스 2 ~ 3, 원본 GLARE_DEFAULT_SETTINGS)
@@ -1838,7 +1838,7 @@ pub struct PostProcessStack {
 	/// 그 프레임버퍼에 붙인 것. (원본 #afterPostProcessColorTexture, #afterPostProcessDepthAttachment)
 	after_post_process_attachment: Cell<Option<AfterPostProcessAttachment>>,
 	/// 멀티샘플 씬 깊이를 푸는 렌더버퍼와 [너비, 높이], 내부 포맷. (원본 #afterPostProcessDepthRenderbuffer, #afterPostProcessDepthFormat, 깊이 텍스처 없이 멀티샘플일 때만)
-	after_post_process_depth_renderbuffer: Cell<Option<(GlRenderbuffer, [i32; 2], u32)>>,
+	after_post_process_depth_renderbuffer: Cell<Option<(GlRenderbuffer, [i32; 2], TextureFormat)>>,
 	/// FXAA 를 끈 때 끝 화면 판을 출력에 옮기는 패스. (원본 #afterPostProcessCopyPass, 처음 쓸 때 짓는다)
 	after_post_process_copy_pass: RefCell<Option<FullscreenPass>>,
 	/// 장면의 알파를 끝까지 나르는지. (원본 #isAlphaOutputEnabled, 기본 false, 알파 1 로 마무리)
@@ -2998,11 +2998,11 @@ impl PostProcessStack {
 				}
 			}
 			None => {
-				let internal_format = scene_render_target.get_depth_internal_format();
-				match self.read_after_post_process_depth_renderbuffer(gl, width, height, internal_format) {
+				let depth_format = scene_render_target.get_depth_format();
+				match self.read_after_post_process_depth_renderbuffer(gl, width, height, depth_format) {
 					Some(depth_renderbuffer) => {
 						resolved_depth_renderbuffer = Some(depth_renderbuffer);
-						AfterPostProcessDepth::Resolved(depth_renderbuffer, [width, height], internal_format)
+						AfterPostProcessDepth::Resolved(depth_renderbuffer, [width, height], depth_format)
 					}
 					None => {
 						AfterPostProcessDepth::None
@@ -3011,32 +3011,28 @@ impl PostProcessStack {
 			}
 		};
 		let attachment = AfterPostProcessAttachment { color_texture, depth, finish_resource_serial: finish_render_target.get_resource_serial(), scene_resource_serial: scene_render_target.get_resource_serial() };
-		let depth_attachment_point = if self.use_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT };
 		let mut framebuffer = self.after_post_process_framebuffer.get();
 		if framebuffer.is_none() || self.after_post_process_attachment.get() != Some(attachment) {
-			unsafe {
-				if let Some(previous_framebuffer) = framebuffer.take() {
-					crate::core::glstatecache::delete_framebuffer(gl, previous_framebuffer);
+			if let Some(previous_framebuffer) = framebuffer.take() {
+				gl.delete_device_render_target(previous_framebuffer);
+			}
+			let depth_stencil = match depth {
+				AfterPostProcessDepth::Texture(depth_texture) => {
+					Some(RenderTargetAttachment::new_plane(depth_texture))
 				}
-				match crate::core::glstatecache::create_framebuffer(gl) {
-					Ok(created_framebuffer) => {
-						crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(created_framebuffer));
-						gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, color_texture, 0);
-						match depth {
-							AfterPostProcessDepth::Texture(depth_texture) => {
-								gl.framebuffer_texture_2d(glow::FRAMEBUFFER, depth_attachment_point, glow::TEXTURE_2D, Some(depth_texture), 0);
-							}
-							AfterPostProcessDepth::Renderbuffer(depth_renderbuffer) | AfterPostProcessDepth::Resolved(depth_renderbuffer, _, _) => {
-								gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, depth_attachment_point, glow::RENDERBUFFER, Some(depth_renderbuffer));
-							}
-							AfterPostProcessDepth::None => {
-							}
-						}
-						framebuffer = Some(created_framebuffer);
-					}
-					Err(error) => {
-						eprintln!("[PostProcessStack] 후처리 뒤 그리기 프레임버퍼를 짓지 못했다. {}", error);
-					}
+				AfterPostProcessDepth::Renderbuffer(depth_renderbuffer) | AfterPostProcessDepth::Resolved(depth_renderbuffer, _, _) => {
+					Some(RenderTargetAttachment::Surface(depth_renderbuffer))
+				}
+				AfterPostProcessDepth::None => {
+					None
+				}
+			};
+			match gl.create_device_render_target(&RenderTargetDescriptor { label: "AfterPostProcess", colors: &[color_texture.map(RenderTargetAttachment::new_plane)], depth_stencil }) {
+				Ok(created_framebuffer) => {
+					framebuffer = Some(created_framebuffer);
+				}
+				Err(error) => {
+					eprintln!("[PostProcessStack] 후처리 뒤 그리기 프레임버퍼를 짓지 못했다. {}", error);
 				}
 			}
 			self.after_post_process_framebuffer.set(framebuffer);
@@ -3060,35 +3056,29 @@ impl PostProcessStack {
 	/// - `gl`: GL 컨텍스트.
 	/// - `width`: 너비. (픽셀)
 	/// - `height`: 높이. (픽셀)
-	/// - `internal_format`: 깊이 포맷. (씬 판의 멀티샘플 깊이와 같은 DEPTH_COMPONENT16, DEPTH_COMPONENT24, DEPTH24_STENCIL8)
+	/// - `depth_format`: 깊이 형식. (씬 판의 멀티샘플 깊이와 같은 것)
 	///
 	/// # 돌려줌
 	/// 깊이 렌더버퍼. 짓지 못하면 None.
 	//==============================================================================
-	fn read_after_post_process_depth_renderbuffer(&self, gl: &GlContext, width: i32, height: i32, internal_format: u32) -> Option<GlRenderbuffer> {
+	fn read_after_post_process_depth_renderbuffer(&self, gl: &GlContext, width: i32, height: i32, depth_format: TextureFormat) -> Option<GlRenderbuffer> {
 		if let Some((depth_renderbuffer, size, format)) = self.after_post_process_depth_renderbuffer.get() {
-			if size == [width, height] && format == internal_format {
+			if size == [width, height] && format == depth_format {
 				return Some(depth_renderbuffer);
 			}
 		}
-		unsafe {
-			if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
-				gl.delete_renderbuffer(depth_renderbuffer);
+		if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
+			gl.delete_device_surface(depth_renderbuffer);
+		}
+		match gl.create_device_surface(&SurfaceDescriptor { label: "AfterPostProcessDepth", format: depth_format, size: [width as u32, height as u32], sample_count: 1 }) {
+			Ok(depth_renderbuffer) => {
+				self.after_post_process_depth_renderbuffer.set(Some((depth_renderbuffer, [width, height], depth_format)));
+				Some(depth_renderbuffer)
 			}
-			let depth_renderbuffer = match gl.create_renderbuffer() {
-				Ok(depth_renderbuffer) => {
-					depth_renderbuffer
-				}
-				Err(error) => {
-					eprintln!("[PostProcessStack] 후처리 뒤 그리기의 깊이 렌더버퍼를 짓지 못했다. {}", error);
-					return None;
-				}
-			};
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_renderbuffer));
-			gl.renderbuffer_storage(glow::RENDERBUFFER, internal_format, width, height);
-			gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-			self.after_post_process_depth_renderbuffer.set(Some((depth_renderbuffer, [width, height], internal_format)));
-			Some(depth_renderbuffer)
+			Err(error) => {
+				eprintln!("[PostProcessStack] 후처리 뒤 그리기의 깊이 렌더버퍼를 짓지 못했다. {}", error);
+				None
+			}
 		}
 	}
 
@@ -3563,23 +3553,22 @@ impl PostProcessStack {
 			return Err(format!("PostProcessStack::create_color_lookup_texture: data 는 size x size x size x 3 = {} 개여야 한다", value_count));
 		}
 		let data_bytes = unsafe { std::slice::from_raw_parts(color_lookup.data.as_ptr() as *const u8, std::mem::size_of_val(color_lookup.data.as_slice())) };
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+		let descriptor = TextureDescriptor {
+			shape: TextureShape::Volume(size as u32),
+			initial_data: Some(TextureData { format: TextureFormat::Rgb32Float, image_list: &[data_bytes] }),
+			..TextureDescriptor::new_plane("ColorLookup", TextureFormat::Rgb16Float, [size as u32, size as u32], sampler)
+		};
 		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
 			// 한 줄이 4 바이트의 배수라 맞춤 4 로 올린다. (다른 값이 걸려 있어도 줄이 어긋나지 않게 잠깐 바꾼다)
 			let unpack_alignment = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + COLOR_LOOKUP_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, Some(texture));
-			gl.tex_image_3d(glow::TEXTURE_3D, 0, glow::RGB16F as i32, size, size, size, 0, glow::RGB, glow::FLOAT, glow::PixelUnpackData::Slice(Some(data_bytes)));
-			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_R, glow::CLAMP_TO_EDGE as i32);
+			let texture = gl.create_device_texture(&descriptor);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_3D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
-			Ok(texture)
+			texture
 		}
 	}
 
@@ -3597,9 +3586,7 @@ impl PostProcessStack {
 		if self.color_lookup_texture == Some(texture) {
 			self.color_lookup_texture = None;
 		}
-		unsafe {
-			crate::core::glstatecache::delete_texture(gl, texture);
-		}
+		gl.delete_device_texture(texture);
 	}
 
 	//==============================================================================
@@ -4298,9 +4285,7 @@ impl PostProcessStack {
 			depth_rim_pass.destroy(gl);
 		}
 		if let Some(depth_rim_strength_texture) = self.depth_rim_strength_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, depth_rim_strength_texture);
-			}
+			gl.delete_device_texture(depth_rim_strength_texture);
 		}
 		if let Some(mut effect) = self.screen_reflection_effect.take() {
 			effect.destroy(gl);
@@ -4311,14 +4296,12 @@ impl PostProcessStack {
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
 		}
-		unsafe {
-			if let Some(framebuffer) = self.after_post_process_framebuffer.take() {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-			}
-			self.after_post_process_attachment.set(None);
-			if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
-				gl.delete_renderbuffer(depth_renderbuffer);
-			}
+		if let Some(framebuffer) = self.after_post_process_framebuffer.take() {
+			gl.delete_device_render_target(framebuffer);
+		}
+		self.after_post_process_attachment.set(None);
+		if let Some((depth_renderbuffer, _, _)) = self.after_post_process_depth_renderbuffer.take() {
+			gl.delete_device_surface(depth_renderbuffer);
 		}
 		if let Some(copy_pass) = self.after_post_process_copy_pass.get_mut().take() {
 			copy_pass.destroy(gl);
@@ -4956,40 +4939,34 @@ impl PostProcessStack {
 	//==============================================================================
 	fn upload_depth_rim_strength_table(&mut self, gl: &GlContext) -> Option<GlTexture> {
 		let table = self.depth_rim_strength_table.as_ref()?;
-		let texture = match self.depth_rim_strength_texture {
-			Some(texture) => {
-				texture
+		if let Some(texture) = self.depth_rim_strength_texture {
+			// 그리기 줄이 프레임마다 걸고 되돌려도 값이 같으면 올리지 않는다.
+			if !std::mem::take(&mut self.is_depth_rim_strength_dirty) || self.uploaded_depth_rim_strength_table.as_ref() == Some(table) {
+				return Some(texture);
 			}
-			None => {
-				let texture = unsafe { crate::core::glstatecache::create_texture(gl) }.ok()?;
-				self.depth_rim_strength_texture = Some(texture);
-				self.uploaded_depth_rim_strength_table = None;
-				self.is_depth_rim_strength_dirty = true;
-				texture
-			}
-		};
-		if !self.is_depth_rim_strength_dirty {
-			return Some(texture);
 		}
-		self.is_depth_rim_strength_dirty = false;
-		// 그리기 줄이 프레임마다 걸고 되돌려도 값이 같으면 올리지 않는다.
-		if self.uploaded_depth_rim_strength_table.as_ref() == Some(table) {
-			return Some(texture);
-		}
-		self.uploaded_depth_rim_strength_table = Some(table.clone());
+		let size = [LINE_STRENGTH_TABLE_WIDTH as u32; 2];
 		unsafe {
 			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE2);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, LINE_STRENGTH_TABLE_WIDTH, LINE_STRENGTH_TABLE_WIDTH, 0, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(table)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			match self.depth_rim_strength_texture {
+				Some(texture) => {
+					gl.write_device_texture(texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size }, TextureFormat::R8Unorm, table, TextureFormat::R8Unorm.compute_row_byte_count(size[0]));
+				}
+				None => {
+					let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+					let initial_data = Some(TextureData { format: TextureFormat::R8Unorm, image_list: &[table] });
+					self.depth_rim_strength_texture = gl.create_device_texture(&TextureDescriptor { initial_data, ..TextureDescriptor::new_plane("DepthRimStrength", TextureFormat::R8Unorm, size, sampler) }).ok();
+				}
+			}
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
 		}
-		Some(texture)
+		if self.depth_rim_strength_texture.is_some() {
+			self.is_depth_rim_strength_dirty = false;
+			self.uploaded_depth_rim_strength_table = Some(table.clone());
+		}
+		self.depth_rim_strength_texture
 	}
 
 	//==============================================================================
@@ -5788,61 +5765,50 @@ impl PostProcessStack {
 			}
 		}
 		self.delete_ambient_occlusion_target(gl);
-		unsafe {
-			let previous_texture = read_texture_binding(gl);
-			let previous_framebuffer = read_framebuffer_binding(gl);
-			let mut is_complete = true;
-			let mut create_layer = |texture_width: i32, texture_height: i32, filter: u32| -> Option<(GlTexture, GlFramebuffer)> {
-				let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, texture_width, texture_height);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-				gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-				let framebuffer = match crate::core::glstatecache::create_framebuffer(gl) {
-					Ok(framebuffer) => {
-						framebuffer
-					}
-					Err(_) => {
-						crate::core::glstatecache::delete_texture(gl, texture);
-						is_complete = false;
-						return None;
-					}
-				};
-				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-				is_complete = is_complete && gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
-				Some((texture, framebuffer))
+		let previous_texture = read_texture_binding(gl);
+		let previous_framebuffer = read_framebuffer_binding(gl);
+		let mut is_complete = true;
+		let mut create_layer = |texture_width: i32, texture_height: i32, is_linear: bool| -> Option<(GlTexture, GlFramebuffer)> {
+			let sampler = SamplerDescriptor::new(is_linear, MipmapFilter::None, WrapMode::ClampToEdge);
+			let descriptor = TextureDescriptor { is_storage_immutable: true, ..TextureDescriptor::new_target_plane("AmbientOcclusion", TextureFormat::Rgba8Unorm, [texture_width as u32, texture_height as u32], sampler) };
+			let texture = gl.create_device_texture(&descriptor).ok()?;
+			let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "AmbientOcclusion", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }) else {
+				gl.delete_device_texture(texture);
+				is_complete = false;
+				return None;
 			};
-			// 셈하는 두 판은 선형 거르기다. (가벼운 방식이 섞어 읽는다, 기본 방식은 칸 하나씩만 읽어 거르기와 상관없다)
-			let occlusion_layer = create_layer(cell_width, cell_height, glow::LINEAR);
-			let blur_layer = create_layer(cell_width, cell_height, glow::LINEAR);
-			let result_layer = create_layer(width, height, glow::NEAREST);
+			is_complete = is_complete && gl.check_device_render_target(framebuffer).is_ok();
+			Some((texture, framebuffer))
+		};
+		// 셈하는 두 판은 선형 거르기다. (가벼운 방식이 섞어 읽는다, 기본 방식은 칸 하나씩만 읽어 거르기와 상관없다)
+		let occlusion_layer = create_layer(cell_width, cell_height, true);
+		let blur_layer = create_layer(cell_width, cell_height, true);
+		let result_layer = create_layer(width, height, false);
+		unsafe {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-			let layers = [occlusion_layer, blur_layer, result_layer];
-			if !is_complete || layers.iter().any(|layer| layer.is_none()) {
-				for (texture, framebuffer) in layers.into_iter().flatten() {
-					crate::core::glstatecache::delete_texture(gl, texture);
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				}
-				return false;
-			}
-			let [occlusion_layer, blur_layer, result_layer] = layers.map(|layer| layer.unwrap_or_else(|| unreachable!("앞에서 걸렀다")));
-			self.ambient_occlusion_target = Some(AmbientOcclusionTarget {
-				occlusion_texture: occlusion_layer.0,
-				occlusion_framebuffer: occlusion_layer.1,
-				blur_texture: blur_layer.0,
-				blur_framebuffer: blur_layer.1,
-				result_texture: result_layer.0,
-				result_framebuffer: result_layer.1,
-				width,
-				height,
-				cell_width,
-				cell_height,
-			});
 		}
+		let layers = [occlusion_layer, blur_layer, result_layer];
+		if !is_complete || layers.iter().any(|layer| layer.is_none()) {
+			for (texture, framebuffer) in layers.into_iter().flatten() {
+				gl.delete_device_texture(texture);
+				gl.delete_device_render_target(framebuffer);
+			}
+			return false;
+		}
+		let [occlusion_layer, blur_layer, result_layer] = layers.map(|layer| layer.unwrap_or_else(|| unreachable!("앞에서 걸렀다")));
+		self.ambient_occlusion_target = Some(AmbientOcclusionTarget {
+			occlusion_texture: occlusion_layer.0,
+			occlusion_framebuffer: occlusion_layer.1,
+			blur_texture: blur_layer.0,
+			blur_framebuffer: blur_layer.1,
+			result_texture: result_layer.0,
+			result_framebuffer: result_layer.1,
+			width,
+			height,
+			cell_width,
+			cell_height,
+		});
 		true
 	}
 
@@ -5851,13 +5817,11 @@ impl PostProcessStack {
 	//==============================================================================
 	fn delete_ambient_occlusion_target(&mut self, gl: &GlContext) {
 		if let Some(target) = self.ambient_occlusion_target.take() {
-			unsafe {
-				for texture in [target.occlusion_texture, target.blur_texture, target.result_texture] {
-					crate::core::glstatecache::delete_texture(gl, texture);
-				}
-				for framebuffer in [target.occlusion_framebuffer, target.blur_framebuffer, target.result_framebuffer] {
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				}
+			for texture in [target.occlusion_texture, target.blur_texture, target.result_texture] {
+				gl.delete_device_texture(texture);
+			}
+			for framebuffer in [target.occlusion_framebuffer, target.blur_framebuffer, target.result_framebuffer] {
+				gl.delete_device_render_target(framebuffer);
 			}
 		}
 	}

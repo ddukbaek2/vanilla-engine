@@ -11,6 +11,8 @@ pub(crate) mod gldevice;
 mod rendertargettests;
 #[cfg(all(test, target_os = "macos"))]
 mod texturetests;
+#[cfg(all(test, target_os = "macos"))]
+mod timertests;
 pub mod types;
 
 pub use types::*;
@@ -186,14 +188,21 @@ pub trait GraphicsDevice {
 	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String>;
 
 	// 재기.
-	/// GPU 시간 재기 시작. (잴 수 없는 기기면 None)
-	fn begin_timer(&self) -> Option<TimerHandle>;
+	/// GPU 시간 재기 시작. (잴 수 없는 기기거나 짓지 못하면 None, 겹쳐 재지 못하니 end_timer 로 닫고 다시 연다)
+	/// - previous_timer 는 다시 쓸 재기다. (다 읽었거나 버릴 것) None 이면 새로 짓는다.
+	fn begin_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle>;
 
 	/// GPU 시간 재기 끝.
 	fn end_timer(&self);
 
-	/// 잰 시간. (나노초, 아직 나오지 않았으면 None)
+	/// 잰 시간. (나노초, 아직 나오지 않았으면 None, 기다리지 않는다. 나중에 닫은 재기가 나왔으면 앞서 닫은 것도 나와 있다)
 	fn read_timer(&self, timer: TimerHandle) -> Option<u64>;
+
+	/// 앞서 물은 뒤로 GPU 시계가 끊겨 그동안 잰 시간을 믿을 수 없는지. (물으면 지워진다, 끊기지 않는 장치면 늘 거짓)
+	fn take_timer_disjoint(&self) -> bool;
+
+	/// 재기 지우기. (end_timer 로 닫은 뒤에, 아직 나오지 않은 것도 된다)
+	fn delete_timer(&self, timer: TimerHandle);
 
 	/// 맡긴 명령이 모두 끝나기를 기다리기.
 	fn wait_idle(&self);
