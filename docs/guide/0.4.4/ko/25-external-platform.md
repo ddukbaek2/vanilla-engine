@@ -433,14 +433,14 @@ pub fn take_user_changed() -> bool {
 | `MouseWheel { x, y }` | 휠 | 브라우저 `WheelEvent` 와 같은 방향의 값입니다. |
 | `TouchChanged { identifier, phase, x, y }` | 손가락 | `identifier` 는 닿아 있는 동안 같습니다. `phase` 는 `Started`, `Moved`, `Ended`, `Cancelled`. |
 
-`PlatformEvent` 는 값이 늘 수 있는 열거(`#[non_exhaustive]`)입닙니다. 플랫폼은 사건을 만들어 넣기만 하고, 되받아 `match` 할 때는 나머지 갈래를 `_` 로 받습니다.
+`PlatformEvent` 는 값이 늘 수 있는 열거(`#[non_exhaustive]`)입니다. 플랫폼은 사건을 만들어 넣기만 하고, 되받아 `match` 할 때는 나머지 갈래를 `_` 로 받습니다.
 
 ## 게임패드
 
 `read_gamepad_list` 는 프레임마다 한 번 불립니다. 지금 붙은 패드의 지금 상태만 줍니다. 연결과 해제는 엔진이 지난 목록과 견줘 압니다.
 
 - 돌려주는 목록의 번호가 패드의 자리입니다. 비어 있는 자리는 `None` 입니다. 패드가 붙어 있는 동안 자리를 바꾸지 않습니다.
-- 패드 하나는 `Gamepad` 입니다. `Gamepad::create(index, id)` 로 짓고 `buttons` 와 `axes` 를 채웁니다. 단추와 축은 W3C Standard Gamepad 의 차례(단추 17, 축 4)입닙니다.
+- 패드 하나는 `Gamepad` 입니다. `Gamepad::create(index, id)` 로 짓고 `buttons` 와 `axes` 를 채웁니다. 단추와 축은 W3C Standard Gamepad 의 차례(단추 17, 축 4)입니다.
 - 축의 값은 -1.0 에서 1.0, 단추의 `value` 는 0.0 에서 1.0 입니다.
 - `vibrate_gamepads` 는 붙은 모든 패드에 진동을 겁니다. `duration_milliseconds` 가 0 이면 앞 진동을 멈춥니다.
 
