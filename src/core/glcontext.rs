@@ -6,7 +6,7 @@
 //!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
-//!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
+//!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
@@ -20,7 +20,7 @@ use crate::core::glstatecache::{self, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -46,6 +46,20 @@ pub(crate) struct GlContextIdentity {
 //==============================================================================
 pub(crate) fn read_context_loss() -> (bool, u32) {
 	(IS_CONTEXT_LOST.with(|is_context_lost| is_context_lost.get()), CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()))
+}
+
+//==============================================================================
+/// 텍스처로 옮기거나 읽을 원본 판.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadSource {
+	/// 지금 읽기에 묶인 판. (어느 판인지 묻지도, 다시 묶지도 않는다)
+	Current,
+	/// 판. (None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	Target(Option<GlFramebuffer>),
+	/// 창(캔버스). (엔진 화면 판이 있어도 창이다)
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+	Canvas,
 }
 
 //==============================================================================
@@ -2070,6 +2084,116 @@ impl GlContext {
 			self.read_opengl("named_framebuffer_texture_layer").named_framebuffer_texture_layer(framebuffer, attachment, texture, level, layer);
 		}
 		self.read_opengl_device("named_framebuffer_texture_layer").forget_target_signature(framebuffer);
+	}
+}
+
+//==============================================================================
+// 판의 복사와 읽기의 앞단. (엔진이 부른다, 그래픽 장치로 하고 상태 캐시에 알린다)
+// - 원본은 읽기에, 옮길 대상은 그리기에 묶는다. 이미 묶인 판은 다시 묶지 않고, 끝나도 앞의 판으로 되돌리지 않는다. 이어서 그릴 코드는 스스로 bind_framebuffer 로 묶는다.
+// - 장치의 뜻으로는 가위에 걸리지 않는다. OpenGL 의 판에서 판으로 옮기기(blit)만 가위에 걸리므로, 네모를 다 옮기려면 가위를 끄고 부른다.
+// - 멀티샘플 엔진 화면 판에서 텍스처로 옮기거나 읽으면 그 영역을 먼저 푼 판에서 한다. (glstatecache 의 화면 판 절)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 판에서 판으로 옮기기. (크기가 다르면 늘이고 줄인다, 원본만 멀티샘플이면 푼다)
+	///
+	/// # 인자
+	/// - `descriptor`: 옮길 것. (판이 None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	//==============================================================================
+	pub(crate) fn blit_device_target(&self, descriptor: &BlitDescriptor) {
+		let read_exact = |render_target: Option<GlFramebuffer>| render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
+		self.blit_exact_device_target(&BlitDescriptor { source: read_exact(descriptor.source), target: read_exact(descriptor.target), ..*descriptor });
+	}
+
+	//==============================================================================
+	/// 판에서 판으로 그대로 옮기기. (엔진 화면 판으로 돌리지 않는다, 화면 판을 창에 낼 때 쓴다)
+	///
+	/// # 인자
+	/// - `descriptor`: 옮길 것. (판이 None 이면 창)
+	//==============================================================================
+	pub(crate) fn blit_exact_device_target(&self, descriptor: &BlitDescriptor) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				self.bind_opengl_target(glow::READ_FRAMEBUFFER, descriptor.source);
+				self.bind_opengl_target(glow::DRAW_FRAMEBUFFER, descriptor.target);
+				device.blit_bound_targets(descriptor);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서)
+	///
+	/// # 인자
+	/// - `source`: 원본 판. (멀티샘플이 아닌 것)
+	/// - `source_origin`: 판 안의 왼쪽과 아래. (픽셀, 왼쪽 아래 원점)
+	/// - `texture`: 대상 텍스처. (OpenGL 은 활성 유닛에 묶은 채 둔다)
+	/// - `region`: 텍스처 안의 네모. (밉 단계, 큐브의 면이나 층, 왼쪽 아래, 크기)
+	//==============================================================================
+	pub(crate) fn copy_device_target_to_texture(&self, source: ReadSource, source_origin: [i32; 2], texture: GlTexture, region: &TextureRegion) {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				self.bind_opengl_read_source(source);
+				unsafe {
+					glstatecache::with_screen_read(self, source_origin[0], source_origin[1], region.size[0] as i32, region.size[1] as i32, || device.copy_bound_target_to_texture(source_origin, texture, region));
+				}
+				glstatecache::note_texture_bound(self, device.read_texture_target(texture), Some(texture));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 판의 네모를 기다려 읽기. (GPU 를 기다린다, 자주 부르지 않는다)
+	///
+	/// # 인자
+	/// - `source`: 판. (멀티샘플이 아닌 것)
+	/// - `attachment_index`: 색 판 번호.
+	/// - `rect`: 네모. (왼쪽, 아래, 가로, 세로, 픽셀, 왼쪽 아래 원점)
+	/// - `format`: 받을 바이트의 형식. (0 ~ 1 로 자르는 색 판은 Rgba8Unorm, 실수 색 판은 Rgba32Float)
+	/// - `bytes`: 받을 자리. (첫 행이 아래, 행 사이의 빈틈 없음)
+	///
+	/// # 돌려줌
+	/// 받을 자리가 모자라거나 읽지 못하는 형식이면 까닭. (읽지 않는다)
+	//==============================================================================
+	pub(crate) fn read_device_target(&self, source: ReadSource, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				self.bind_opengl_read_source(source);
+				let render_target = if let ReadSource::Target(render_target) = source { render_target } else { None };
+				let result = unsafe { glstatecache::with_screen_read(self, rect[0], rect[1], rect[2], rect[3], || device.read_bound_target(render_target, attachment_index, rect, format, bytes)) };
+				if let Some(alignment) = device.take_changed_pack_alignment() {
+					glstatecache::note_pixel_store(self, glow::PACK_ALIGNMENT, alignment);
+				}
+				result
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 복사하고 읽을 판을 OpenGL 의 한 대상에 묶기. (이미 묶여 있으면 하지 않는다, None 이면 창)
+	//==============================================================================
+	fn bind_opengl_target(&self, target: u32, render_target: Option<GlFramebuffer>) {
+		if glstatecache::find_bound_framebuffer(self, target) != Some(render_target) {
+			unsafe {
+				glstatecache::bind_exact_framebuffer(self, target, render_target);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 원본 판을 OpenGL 의 읽기에 묶기. (지금 묶인 판에서 읽으면 하지 않는다)
+	//==============================================================================
+	fn bind_opengl_read_source(&self, source: ReadSource) {
+		match source {
+			ReadSource::Current => {
+			}
+			ReadSource::Target(render_target) => {
+				self.bind_opengl_target(glow::READ_FRAMEBUFFER, render_target.or_else(|| glstatecache::read_screen_framebuffer(self)));
+			}
+			ReadSource::Canvas => {
+				self.bind_opengl_target(glow::READ_FRAMEBUFFER, None);
+			}
+		}
 	}
 }
 

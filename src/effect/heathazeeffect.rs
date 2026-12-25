@@ -10,12 +10,12 @@
 //!     컴포넌트가 버려질 때(Drop, 노드를 지우거나 씬을 내릴 때)도 스스로 지운다. (ScreenEffect 와 같다)
 //!   - 줄이 한 번에 그릴 수 있는 정점 수(Graphic 한도)를 넘으면 나눠 그린다. 원본은 배열을 늘려 한 번에 그린다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::{GlTexture, Graphic, PARTICLE_FLOATS_PER_VERTEX};
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::effect::particlesystem::draw_colored_quads_in_chunks;
 use crate::core::node::nodetree::ComponentContext;
 use crate::core::node::worldnode::NodeTransform;
@@ -337,8 +337,7 @@ impl Component for HeatHazeEffect {
 		unsafe {
 			let gl = graphic.get_tracked_gl();
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(capture_texture));
-			gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, region_x, buffer_height - region_bottom, region_width, region_height);
+			gl.copy_device_target_to_texture(ReadSource::Current, [region_x, buffer_height - region_bottom], capture_texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: [region_width as u32, region_height as u32] });
 		}
 
 		// 줄마다 쿼드. (x, y, u, v, r, g, b, a)

@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::ScreenMsaaResolvePath;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::core::shaderprogram::ShaderProgram;
@@ -104,7 +104,7 @@ impl ScreenResolveTarget {
 				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			}
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-			gl.blit_framebuffer(left, bottom, right, top, left, bottom, right, top, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			gl.blit_device_target(&BlitDescriptor::new_color(self.screen_framebuffer, [left, bottom, right, top], Some(resolve_framebuffer), [left, bottom, right, top]));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);
 			if is_scissor_test_enabled {
 				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
@@ -319,12 +319,11 @@ impl ScreenFramebuffer {
 		let Some(framebuffer) = self.framebuffer else {
 			return;
 		};
-		let width = self.width;
-		let height = self.height;
 		if self.canvas_sample_count >= 2 {
 			self.composite_to_multisampled_canvas(gl, framebuffer);
 			return;
 		}
+		let rect = [0, 0, self.width, self.height];
 		unsafe {
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 			if is_scissor_test_enabled {
@@ -336,13 +335,13 @@ impl ScreenFramebuffer {
 				if let Some(resolve_framebuffer) = resolve_framebuffer {
 					crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 					crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-					gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+					gl.blit_device_target(&BlitDescriptor::new_color(Some(framebuffer), rect, Some(resolve_framebuffer), rect));
 					read_framebuffer = Some(resolve_framebuffer);
 				}
 			}
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, read_framebuffer);
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, None);
-			gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			gl.blit_exact_device_target(&BlitDescriptor::new_color(read_framebuffer, rect, None, rect));
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 			if is_scissor_test_enabled {
 				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
@@ -390,7 +389,7 @@ impl ScreenFramebuffer {
 						Some(resolve_framebuffer) => {
 							crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 							crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-							gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+							gl.blit_device_target(&BlitDescriptor::new_color(Some(framebuffer), [0, 0, width, height], Some(resolve_framebuffer), [0, 0, width, height]));
 							resolve_target.resolve_texture
 						}
 						None => {

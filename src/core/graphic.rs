@@ -14,14 +14,14 @@
 //!   GL 을 밖에서 만질 수 있는 때(get_gl 로 컨텍스트를 내줄 때, restore_render_state, 프레임 시작과 끝)에는 잊고 다음에 다시 건다.
 //! - 밉맵 단계 보정(set_image_mipmap_bias)은 기본, 묶음, 파티클 셰이더의 textureLodBias 유니폼으로 건다. 바꿔 끼운 셰이더는 그 유니폼이 있으면 받는다. (원본과 같음)
 //! - 글자 방향(set_text_direction, 원본 setTextDirection)은 상태에 들고, 구운 문자열을 그 문단 방향으로 모양 짓는다. (textshaping.rs 의 양방향 정렬과 모양 짓기)
-//! - 블렌드 모드 26 가지(원본과 같음): 13 가지는 고정 블렌딩, 13 가지는 그릴 영역 아래를 지금 프레임버퍼에서 blit_framebuffer 로 떠 와 W3C 공식대로 셰이더로 섞는다.
+//! - 블렌드 모드 26 가지(원본과 같음): 13 가지는 고정 블렌딩, 13 가지는 그릴 영역 아래를 지금 프레임버퍼에서 떠 와 W3C 공식대로 셰이더로 섞는다.
 //!   Multiply 는 기본 프레임버퍼에서는 고정 블렌딩, 렌더 타겟에 그릴 때는 셰이더로 섞는다. (바탕이 반투명하면 고정 블렌딩이 W3C 식과 달라서, 원본과 같음)
 //!   셰이더 글은 원본과 한 글자도 다르지 않다. 바꿔 끼운 셰이더는 덧그림 칸(데스크탑은 늘 RGBA16F, 웹은 원본처럼 EXT_color_buffer_float 가 있을 때 RGBA16F)에 먼저 그리고 섞어 옮긴다.
 //! - 기본 프레임버퍼에 그릴 때는 알파를 쓰지 않는다(apply_color_mask). 원본과 웹은 캔버스가 alpha: false 라 화면 알파가 늘 1 인데, 데스크탑 기본 프레임버퍼는 알파가 있어
 //!   알파를 낮추는 모드 뒤에 DST_ALPHA 를 쓰는 모드와 셰이더 섞기가 웹과 달랐다. 렌더 타겟에는 알파도 쓴다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
-use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
+use crate::core::glcontext::{GlContext, ReadSource};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::base::color::Color;
 use crate::base::lineargradient::LinearGradient;
 use crate::base::math;
@@ -3741,8 +3741,8 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 그릴 영역 아래 떠 오기. (지금 프레임버퍼의 그 영역을 같은 형식, 같은 자리의 칸에 blit_framebuffer 로 옮기고 유닛 1 에 바인드한다)
-	/// - 같은 자리로 옮기므로 멀티샘플 기본 프레임버퍼(데스크탑의 멀티샘플 4, 웹의 안티에일리어싱)에서도 된다. copy_tex_sub_image_2d 는 멀티샘플에서 안 된다.
+	/// 그릴 영역 아래 떠 오기. (지금 프레임버퍼의 그 영역을 같은 형식, 같은 자리의 칸에 옮기고 유닛 1 에 바인드한다)
+	/// - 같은 자리로 옮기므로 멀티샘플 기본 프레임버퍼(데스크탑의 멀티샘플 4, 웹의 안티에일리어싱)에서도 된다. 판에서 텍스처로 옮기기는 멀티샘플에서 안 된다.
 	/// - 렌더 타겟에 그리는 중이어도 그 색 텍스처를 바로 읽지 않고 떠 온다. 그리는 대상의 텍스처를 셰이더가 읽으면 피드백 루프라 GL 이 그리기를 막거나 결과가 정해지지 않는다.
 	//==============================================================================
 	fn copy_backdrop(&mut self, framebuffer: Option<GlFramebuffer>, backdrop_rect: BackdropRect) -> Result<(), String> {
@@ -3754,7 +3754,7 @@ impl Graphic {
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, framebuffer);
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::DRAW_FRAMEBUFFER, Some(backdrop_target.framebuffer));
-			self.gl.blit_framebuffer(left_x, bottom_y, right_x, top_y, left_x, bottom_y, right_x, top_y, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			self.gl.blit_device_target(&BlitDescriptor::new_color(framebuffer, [left_x, bottom_y, right_x, top_y], Some(backdrop_target.framebuffer), [left_x, bottom_y, right_x, top_y]));
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
 			if !crate::core::glstatecache::is_texture_bound(&self.gl, glow::TEXTURE1, glow::TEXTURE_2D, Some(backdrop_target.texture)) {
 				crate::core::glstatecache::active_texture(&self.gl, glow::TEXTURE1);
@@ -3830,7 +3830,7 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 프레임버퍼를 그 형식의 칸으로 blit_framebuffer 할 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 컨텍스트마다 처음 한 번)
+	/// 프레임버퍼를 그 형식의 칸으로 옮길 수 있는지. (원본 isBlitToFormatAllowed, 1 화소 칸에 옮겨 보고 GL 오류를 읽는다, 컨텍스트마다 처음 한 번)
 	/// - 알파 없는 멀티샘플 기본 프레임버퍼(웹 alpha: false, antialias)를 RGB8 칸으로 푸는 옮기기를 맥 인텔 GPU 의 ANGLE Metal(크롬 159, UHD Graphics 630)이
 	///   INVALID_OPERATION 으로 막는다. (RGBA8 칸은 된다) 막히면 칸이 비어 뒤 흐림이 검은 판을 흐렸다.
 	//==============================================================================
@@ -3847,7 +3847,7 @@ impl Graphic {
 		let is_allowed = unsafe {
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, framebuffer);
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::DRAW_FRAMEBUFFER, Some(probe_target.framebuffer));
-			self.gl.blit_framebuffer(0, 0, 1, 1, 0, 0, 1, 1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			self.gl.blit_device_target(&BlitDescriptor::new_color(framebuffer, [0, 0, 1, 1], Some(probe_target.framebuffer), [0, 0, 1, 1]));
 			let is_allowed = self.gl.get_error() == glow::NO_ERROR;
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
 			is_allowed
@@ -8782,7 +8782,9 @@ impl Graphic {
 		let mut bottom_up_pixels = vec![0u8; row_byte_count * height];
 		unsafe {
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bottom_up_pixels)));
+		}
+		if let Err(error) = self.gl.read_device_target(ReadSource::Current, 0, [0, 0, width as i32, height as i32], TextureFormat::Rgba8Unorm, &mut bottom_up_pixels) {
+			eprintln!("Graphic: framebuffer read failed: {}", error);
 		}
 		let mut top_down_pixels = vec![0u8; row_byte_count * height];
 		for row_index in 0..height {
@@ -8938,7 +8940,8 @@ impl Graphic {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, None);
 			}
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
-			self.gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+			// 화소 하나를 받을 자리가 있으니 늘 된다. (GPU 를 기다리려고 읽어 값은 보지 않는다)
+			let _ = self.gl.read_device_target(ReadSource::Current, 0, [0, 0, 1, 1], TextureFormat::Rgba8Unorm, &mut pixel);
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, previous_read_framebuffer);
 			}

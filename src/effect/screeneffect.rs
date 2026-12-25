@@ -21,12 +21,12 @@
 //!     그때 GL 컨텍스트의 약한 손잡이를 쥐어, destroy() 는 원본처럼 인자 없이 풀고, 버려질 때(Drop, 씬을 내릴 때)도 스스로 푼다.
 //!   - 효과는 문자열 대신 ScreenEffectType 열거형이다. (원본 문자열 이름은 get_name / from_name)
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::animation::timeline::TimelineValue;
 use crate::base::color::Color;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::graphic::{GlTexture, Graphic};
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::core::gluniform::GlUniformF64;
 use std::collections::HashMap;
 use std::rc::Weak;
@@ -1480,8 +1480,7 @@ impl ScreenEffect {
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(render_target_set.scene_target.texture));
-			gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, region_x, gl_region_y, width, height);
+			gl.copy_device_target_to_texture(ReadSource::Target(None), [region_x, gl_region_y], render_target_set.scene_target.texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: [width as u32, height as u32] });
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 			crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
 		}

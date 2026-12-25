@@ -25,9 +25,9 @@
 //! - 원본과 다른 점: GL 객체와 크기를 RefCell 안에 둔다. 툰 후처리가 &self 로 그리는 중(begin)에 품질 단계를 따라 표본 수를 바꿔 같은 판을 다시 지어야 해서다. (rebuild_with_sample_count, crate 안)
 //!   공개 함수의 꼴과 돌려주는 값(모두 복사한 값)은 그대로이고, 빌림은 함수 안에서만 잡았다 놓는다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::graphic::{GlTexture, Graphic};
-use crate::core::graphicsdevice::{gldevice, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{gldevice, BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::image::Image;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer, GlRenderbuffer};
@@ -375,37 +375,16 @@ impl RenderTarget {
 			return;
 		};
 		let previous_framebuffer = read_framebuffer_binding(gl);
-		let width = state.width;
-		let height = state.height;
+		let rect = [0, 0, state.width, state.height];
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(multisample_framebuffer));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, state.framebuffer);
-			if state.color_attachment_count > 1 {
-				let mut draw_buffer_list = vec![glow::NONE; state.color_attachment_count];
-				for attachment_index in 0..state.color_attachment_count {
-					for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
-						*draw_buffer = if buffer_index == attachment_index {
-							glow::COLOR_ATTACHMENT0 + buffer_index as u32
-						}
-						else {
-							glow::NONE
-						};
-					}
-					gl.read_buffer(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
-					gl.draw_buffers(&draw_buffer_list);
-					gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
-				}
-				for (buffer_index, draw_buffer) in draw_buffer_list.iter_mut().enumerate() {
-					*draw_buffer = glow::COLOR_ATTACHMENT0 + buffer_index as u32;
-				}
-				gl.read_buffer(glow::COLOR_ATTACHMENT0);
-				gl.draw_buffers(&draw_buffer_list);
-			}
-			else {
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+			let color_descriptor = BlitDescriptor::new_color(Some(multisample_framebuffer), rect, state.framebuffer, rect);
+			for attachment_index in 0..state.color_attachment_count {
+				gl.blit_device_target(&BlitDescriptor { source_attachment_index: attachment_index, target_attachment_index: attachment_index, ..color_descriptor });
 			}
 			if state.depth_texture.is_some() {
-				gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::DEPTH_BUFFER_BIT | if state.use_stencil { glow::STENCIL_BUFFER_BIT } else { 0 }, glow::NEAREST);
+				gl.blit_device_target(&BlitDescriptor::new_depth(Some(multisample_framebuffer), rect, state.framebuffer, rect, state.use_stencil));
 			}
 			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && gl.read_opengl_device("invalidate_framebuffer").is_invalidate_framebuffer_supported() {
 				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
@@ -616,20 +595,20 @@ impl RenderTarget {
 		let height = self.get_height();
 		let row_value_count = width as usize * 4;
 		let use_float_color = self.get_use_float_color();
-		let (value_byte_count, value_type) = if use_float_color {
-			(4, glow::FLOAT)
+		let (value_byte_count, format) = if use_float_color {
+			(4, TextureFormat::Rgba32Float)
 		}
 		else {
-			(1, glow::UNSIGNED_BYTE)
+			(1, TextureFormat::Rgba8Unorm)
 		};
 		let mut bottom_up_bytes = vec![0u8; row_value_count * height as usize * value_byte_count];
 		let previous_framebuffer = read_framebuffer_binding(gl);
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-			gl.read_buffer(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::PACK_ALIGNMENT, 1);
-			gl.read_pixels(0, 0, width, height, glow::RGBA, value_type, glow::PixelPackData::Slice(Some(&mut bottom_up_bytes)));
-			gl.read_buffer(glow::COLOR_ATTACHMENT0);
+			if let Err(error) = gl.read_device_target(ReadSource::Target(Some(framebuffer)), attachment_index, [0, 0, width, height], format, &mut bottom_up_bytes) {
+				eprintln!("RenderTarget: 픽셀을 읽지 못했다. {}", error);
+			}
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 		}
 		let mut pixels = Vec::with_capacity(row_value_count * height as usize);

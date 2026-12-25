@@ -7,10 +7,10 @@
 //! - 그리는 함수는 begin_pass 와 end_pass 사이에서만 부른다. 앞의 GL 상태(프레임버퍼, 뷰포트, 프로그램, 정점 배열, 유닛 0 의 묶음, 깊이 시험, 섞기, 면 버리기, 가위, 색 쓰기)를 end_pass 가 돌려놓는다.
 //! - 데스크탑 GL 은 큐브맵의 면 사이를 잇는 거르기(TEXTURE_CUBE_MAP_SEAMLESS)가 기본으로 꺼져 있어 지을 때 켠다. (WebGL2 는 늘 켜져 있다)
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::glstatecache;
 use crate::core::graphic::{read_framebuffer_binding, read_program_binding, read_texture_binding, read_vertex_array_binding, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureShape, TextureUsage, TextureView, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, TextureUsage, TextureView, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::proceduralsky::{procedural_sky_glsl, PROCEDURAL_SKY_VECTOR_COUNT};
 use crate::graphics3d::GlFramebuffer;
@@ -378,6 +378,13 @@ impl CubeMapFilter {
 	}
 
 	//==============================================================================
+	/// 붙인 장의 왼쪽 아래 정사각형을 텍스처의 한 장으로 옮기기. (attach_view 뒤에, 텍스처는 묶은 채 둔다)
+	//==============================================================================
+	pub(crate) fn copy_view(&self, gl: &GlContext, texture: GlTexture, level: i32, layer: u32, size: i32) {
+		gl.copy_device_target_to_texture(ReadSource::Target(Some(self.framebuffer)), [0, 0], texture, &TextureRegion { level: level as u32, layer, origin: [0, 0], size: [size as u32, size as u32] });
+	}
+
+	//==============================================================================
 	/// 프로그램 꺼내 쓰기. (처음 부를 때 짓는다, 쓴 뒤 draw 로 유니폼과 그리기를 한다)
 	//==============================================================================
 	fn use_filter_program(&self, gl: &GlContext, filter_program: FilterProgram, draw: impl FnOnce(&ShaderProgram)) -> Result<(), String> {
@@ -497,15 +504,16 @@ impl CubeMapFilter {
 	pub(crate) fn read_faces(&self, gl: &GlContext, texture: GlTexture, size: i32, level: i32, is_float: bool) -> Vec<Vec<f32>> {
 		let value_count = (size * size * 4) as usize;
 		(0..6)
-			.map(|face| unsafe {
+			.map(|face| {
 				self.attach_view(gl, texture, level, face);
+				let (format, value_byte_count) = if is_float { (TextureFormat::Rgba32Float, 4) } else { (TextureFormat::Rgba8Unorm, 1) };
+				let mut bytes = vec![0u8; value_count * value_byte_count];
+				if let Err(error) = gl.read_device_target(ReadSource::Target(Some(self.framebuffer)), 0, [0, 0, size, size], format, &mut bytes) {
+					eprintln!("CubeMapFilter: 큐브의 면을 읽지 못했다. {}", error);
+				}
 				if is_float {
-					let mut bytes = vec![0u8; value_count * 4];
-					gl.read_pixels(0, 0, size, size, glow::RGBA, glow::FLOAT, glow::PixelPackData::Slice(Some(&mut bytes)));
 					return bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect();
 				}
-				let mut bytes = vec![0u8; value_count];
-				gl.read_pixels(0, 0, size, size, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bytes)));
 				bytes
 					.iter()
 					.map(|byte| {

@@ -943,14 +943,13 @@ impl ReflectionProbeGroup {
 		state.layer_count.set(layer_count);
 		if let Some(previous_texture) = state.texture.replace(Some(texture)) {
 			state.cube_map_filter.begin_pass(gl);
-			unsafe {
-				glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, Some(texture));
-				for layer in 0..previous_layer_count {
-					for level in 0..level_count {
-						state.cube_map_filter.attach_view(gl, previous_texture, level, layer as u32);
-						gl.copy_tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, level, 0, 0, layer, 0, 0, size >> level, size >> level);
-					}
+			for layer in 0..previous_layer_count as u32 {
+				for level in 0..level_count {
+					state.cube_map_filter.attach_view(gl, previous_texture, level, layer);
+					state.cube_map_filter.copy_view(gl, texture, level, layer, size >> level);
 				}
+			}
+			unsafe {
 				glstatecache::bind_texture(gl, glow::TEXTURE_2D_ARRAY, None);
 			}
 			state.cube_map_filter.end_pass(gl);

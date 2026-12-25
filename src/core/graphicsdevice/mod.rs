@@ -6,6 +6,8 @@
 //==============================================================================
 #[cfg(all(test, target_os = "macos"))]
 mod buffertests;
+#[cfg(all(test, target_os = "macos"))]
+mod copytests;
 pub(crate) mod gldevice;
 #[cfg(all(test, target_os = "macos"))]
 mod rendertargettests;
@@ -178,13 +180,17 @@ pub trait GraphicsDevice {
 	fn draw(&self, draw_call: &DrawCall);
 
 	// 패스 밖.
-	/// 판에서 판으로 옮기기.
+	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다)
+	/// - GL 의 blit 는 가위에 걸린다. 부르는 쪽이 가위를 끄고 부르면 어느 장치든 같다.
 	fn blit(&self, descriptor: &BlitDescriptor);
 
-	/// 판의 네모를 텍스처로 옮기기. (source 가 None 이면 화면)
+	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서, 가위에 걸리지 않는다, source 가 None 이면 화면, source_origin 은 원본의 왼쪽과 아래, region 이 큐브의 면이나 층, 밉 단계도 고른다)
+	/// - 판은 멀티샘플이 아니고, 판의 채널이 텍스처의 채널을 다 갖는다.
 	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion);
 
-	/// 판의 네모를 기다려 읽기. (첫 행이 아래, source 가 None 이면 화면)
+	/// 판의 네모를 기다려 읽기. (첫 행이 아래, 행 사이의 빈틈 없음, source 가 None 이면 화면, rect 는 왼쪽, 아래, 가로, 세로)
+	/// - format 은 받을 바이트의 형식이다. 0 ~ 1 로 자르는 색 판은 Rgba8Unorm, 실수 색 판은 Rgba32Float 가 어느 기기에서나 된다.
+	/// - 바이트가 모자라거나 읽지 못하는 형식이면 까닭을 주고 읽지 않는다.
 	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String>;
 
 	// 재기.

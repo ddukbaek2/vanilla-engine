@@ -10,7 +10,7 @@
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::base::vector3::Vector3;
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::glstatecache;
 use crate::core::graphic::{read_framebuffer_binding, read_texture_binding, GlTexture};
 use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureView, WrapMode};
@@ -294,34 +294,34 @@ impl ProbeCaptureTarget {
 	pub(crate) fn read_faces(&self, gl: &GlContext) -> Vec<Vec<f32>> {
 		let size = self.size as usize;
 		let width = size * 6;
-		let value_count = width * size * 4;
-		let pixels: Vec<f32> = unsafe {
+		let (format, value_byte_count) = if self.is_float { (TextureFormat::Rgba32Float, 4) } else { (TextureFormat::Rgba8Unorm, 1) };
+		let mut bytes = vec![0u8; width * size * 4 * value_byte_count];
+		unsafe {
 			glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(self.framebuffer));
-			if self.is_float {
-				let mut bytes = vec![0u8; value_count * 4];
-				gl.read_pixels(0, 0, width as i32, self.size, glow::RGBA, glow::FLOAT, glow::PixelPackData::Slice(Some(&mut bytes)));
-				bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect()
-			}
-			else {
-				let mut bytes = vec![0u8; value_count];
-				gl.read_pixels(0, 0, width as i32, self.size, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bytes)));
-				bytes
-					.iter()
-					.enumerate()
-					.map(|(index, byte)| {
-						let value = *byte as f64 / 255.0;
-						(if index % 4 == 3 {
-							value
-						}
-						else if value <= 0.04045 {
-							value / 12.92
-						}
-						else {
-							((value + 0.055) / 1.055).powf(2.4)
-						}) as f32
-					})
-					.collect()
-			}
+		}
+		if let Err(error) = gl.read_device_target(ReadSource::Target(Some(self.framebuffer)), 0, [0, 0, width as i32, self.size], format, &mut bytes) {
+			eprintln!("ProbeCaptureTarget: 찍은 판을 읽지 못했다. {}", error);
+		}
+		let pixels: Vec<f32> = if self.is_float {
+			bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect()
+		}
+		else {
+			bytes
+				.iter()
+				.enumerate()
+				.map(|(index, byte)| {
+					let value = *byte as f64 / 255.0;
+					(if index % 4 == 3 {
+						value
+					}
+					else if value <= 0.04045 {
+						value / 12.92
+					}
+					else {
+						((value + 0.055) / 1.055).powf(2.4)
+					}) as f32
+				})
+				.collect()
 		};
 		(0..6)
 			.map(|face| {

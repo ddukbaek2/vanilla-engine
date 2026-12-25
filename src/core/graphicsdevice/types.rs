@@ -930,6 +930,8 @@ pub struct PassDescriptor<'a> {
 
 //==============================================================================
 /// 판에서 판으로 옮기기. (크기가 다르면 늘이고 줄인다, 원본만 멀티샘플이면 푼다)
+/// - 멀티샘플을 풀 때는 두 네모가 같다. 깊이와 스텐실은 두 판의 형식이 같고 가까운 텍셀로만 옮긴다.
+/// - 색은 고른 색 판 하나에서 하나로 옮긴다. 색 판이 여럿이면 하나씩 여러 번 옮긴다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitDescriptor {
@@ -937,18 +939,57 @@ pub struct BlitDescriptor {
 	pub source: Option<RenderTargetHandle>,
 	/// 원본의 네모. (왼쪽, 아래, 오른쪽, 위)
 	pub source_rect: [i32; 4],
+	/// 색을 읽을 원본의 색 판 번호.
+	pub source_attachment_index: usize,
 	/// 대상 판. (None 이면 화면)
 	pub target: Option<RenderTargetHandle>,
 	/// 대상의 네모. (왼쪽, 아래, 오른쪽, 위)
 	pub target_rect: [i32; 4],
+	/// 색을 쓸 대상의 색 판 번호. (다른 색 판은 그대로 둔다)
+	pub target_attachment_index: usize,
 	/// 색을 옮긴다.
 	pub is_color: bool,
 	/// 깊이를 옮긴다.
 	pub is_depth: bool,
 	/// 스텐실을 옮긴다.
 	pub is_stencil: bool,
-	/// 선형으로 거른다.
+	/// 선형으로 거른다. (색만)
 	pub is_linear: bool,
+}
+
+impl BlitDescriptor {
+	//==============================================================================
+	/// 첫 색 판의 색을 가까운 텍셀로 옮기기. (나머지 칸은 구조체 갱신 문법으로 바꾼다)
+	///
+	/// # 인자
+	/// - `source`: 원본 판. (None 이면 화면)
+	/// - `source_rect`: 원본의 네모. (왼쪽, 아래, 오른쪽, 위)
+	/// - `target`: 대상 판. (None 이면 화면)
+	/// - `target_rect`: 대상의 네모. (왼쪽, 아래, 오른쪽, 위)
+	///
+	/// # 돌려줌
+	/// 옮기기.
+	//==============================================================================
+	pub const fn new_color(source: Option<RenderTargetHandle>, source_rect: [i32; 4], target: Option<RenderTargetHandle>, target_rect: [i32; 4]) -> BlitDescriptor {
+		BlitDescriptor { source, source_rect, source_attachment_index: 0, target, target_rect, target_attachment_index: 0, is_color: true, is_depth: false, is_stencil: false, is_linear: false }
+	}
+
+	//==============================================================================
+	/// 깊이를 옮기기.
+	///
+	/// # 인자
+	/// - `source`: 원본 판. (None 이면 화면)
+	/// - `source_rect`: 원본의 네모. (왼쪽, 아래, 오른쪽, 위)
+	/// - `target`: 대상 판. (None 이면 화면)
+	/// - `target_rect`: 대상의 네모. (왼쪽, 아래, 오른쪽, 위)
+	/// - `is_stencil`: 스텐실도 옮길지. (두 판에 모두 있을 때)
+	///
+	/// # 돌려줌
+	/// 옮기기.
+	//==============================================================================
+	pub const fn new_depth(source: Option<RenderTargetHandle>, source_rect: [i32; 4], target: Option<RenderTargetHandle>, target_rect: [i32; 4], is_stencil: bool) -> BlitDescriptor {
+		BlitDescriptor { is_color: false, is_depth: true, is_stencil, ..BlitDescriptor::new_color(source, source_rect, target, target_rect) }
+	}
 }
 
 //==============================================================================

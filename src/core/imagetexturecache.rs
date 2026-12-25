@@ -8,7 +8,7 @@
 //! - 렌더 타깃 그림(Image::is_render_target_image)은 올리지 않고 타깃의 지금 텍스처를 그대로 준다. (아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다, 밉맵은 쓰지 않고, 텍스처는 타깃의 것이라 지우지 않는다)
 //! - 압축 그림(Image::is_compressed_image)은 압축 꼴 그대로 파일에 든 밉맵 단계까지 올린다. (밉맵을 짓지 않는다) 기기가 받지 않으면 한 번 알리고 None 이다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::graphic::GlTexture;
 use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
 use crate::core::image::Image;
@@ -62,16 +62,17 @@ pub(crate) fn read_texture_pixels(gl: &GlContext, texture: GlTexture, width: u32
 	let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
 	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "TextureRead", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).ok()?;
 	let is_complete = gl.check_device_render_target(framebuffer).is_ok();
+	let mut is_read = false;
 	unsafe {
 		if is_complete {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::PACK_ALIGNMENT, 1);
-			gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+			is_read = gl.read_device_target(ReadSource::Target(Some(framebuffer)), 0, [0, 0, width as i32, height as i32], TextureFormat::Rgba8Unorm, &mut pixels).is_ok();
 		}
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 	}
 	gl.delete_device_render_target(framebuffer);
-	is_complete.then_some(pixels)
+	is_read.then_some(pixels)
 }
 
 //==============================================================================

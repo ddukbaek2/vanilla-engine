@@ -3,9 +3,9 @@
 //! - 텍스처는 크기가 바뀔 때만 다시 짓고, 그 밖의 프레임은 있던 텍스처에 옮긴다.
 //! - 형식은 GL 이 창을 GL_RGBA 텍스처로 뜰 때 고르는 것과 같게 창의 비트를 따른다. 알파가 없는 창도 네 채널이고 알파는 1 이 된다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 
 //==============================================================================
 /// 창을 떠 둘 텍스처의 형식. (실수 창과 10 비트 창은 그 비트 그대로, 그 밖에는 네 채널 8 비트)
@@ -61,7 +61,7 @@ impl CanvasCopy {
 	}
 
 	//==============================================================================
-	/// 창의 왼쪽 아래 영역 뜨기. (부르는 쪽이 창을 묶어 둔다, 텍스처는 유닛 0 에 묶은 채 둔다)
+	/// 창의 왼쪽 아래 영역 뜨기. (텍스처는 유닛 0 에 묶은 채 둔다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -93,10 +93,7 @@ impl CanvasCopy {
 				texture
 			}
 		};
-		unsafe {
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, size[0], size[1]);
-		}
+		gl.copy_device_target_to_texture(ReadSource::Canvas, [0, 0], texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: size.map(|length| length as u32) });
 		Ok(texture)
 	}
 }

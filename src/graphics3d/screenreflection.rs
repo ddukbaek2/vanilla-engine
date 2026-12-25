@@ -12,7 +12,7 @@ use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::graphics3d::lightbakescene::LightBakeModel;
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::graphics3d::screenoutline::{read_reflector_textures, LineTarget, ReflectorTextures, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -1283,11 +1283,13 @@ impl ScreenReflectionEffect {
 		let level_count = (width.max(height).ilog2() as i32 + 1).clamp(2, BLUR_MAXIMUM_LEVEL_COUNT);
 		ScreenReflectionEffect::update_target(gl, &mut self.blur_target, width, height, use_float_color, level_count, false);
 		let blur_target = self.blur_target.as_ref()?;
+		let scene_framebuffer = scene_render_target.get_resolve_framebuffer();
 		unsafe {
-			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_resolve_framebuffer());
+			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_framebuffer);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(blur_target.framebuffer));
-			gl.blit_framebuffer(viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3], 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::LINEAR);
 		}
+		let viewport_rect = [viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3]];
+		gl.blit_device_target(&BlitDescriptor { is_linear: true, ..BlitDescriptor::new_color(scene_framebuffer, viewport_rect, Some(blur_target.framebuffer), [0, 0, width, height]) });
 		gl.generate_device_texture_mipmap(blur_target.texture);
 		Some(blur_target.texture)
 	}

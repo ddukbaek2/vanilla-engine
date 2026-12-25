@@ -14,14 +14,14 @@
 //!   - 낟알은 3 시그마까지이고, 시그마가 0.03 이하인 축은 흐리지 않는다. (스키아 SkBlurEngine::SigmaToRadius, IsEffectivelyIdentity)
 //!   - 낟알은 이웃한 두 텍셀을 쌍선형 읽기 하나로 묶는다. (ScreenEffect 의 gaussian_blur 와 같은 셈)
 //! - 해상도 배율을 주면 줄이는 배율을 4 / 시그마 와 해상도 배율 가운데 작은 것으로 삼는다. (같은 단계 셈이라 2 의 거듭제곱 칸으로 내려간다)
-//! - 떠 온 칸을 쌍선형으로 읽을 수 없으면(웹에서 RGBA32F 인데 OES_texture_float_linear 가 없음) 영역을 RGBA16F 칸에 blit_framebuffer 로 옮겨 그것을 읽는다.
+//! - 떠 온 칸을 쌍선형으로 읽을 수 없으면(웹에서 RGBA32F 인데 OES_texture_float_linear 가 없음) 영역을 RGBA16F 칸으로 옮겨 그것을 읽는다.
 //! - 칸은 형식과 크기와 쓰임(옮김, 줄이기 둘, 가로, 결과)마다 담아 두고, 지난 프레임에 쓰지 않은 것은 프레임 첫머리에 지운다. (begin_frame)
 //!   결과 칸은 부르는 쪽이 준 결과 칸 번호마다 따로 둔다. 아직 그리지 않은 묶음이 앞 흐림의 결과를 읽는 동안 다음 흐림이 그 칸을 덮지 않게 한다.
 //==============================================================================
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture};
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use std::collections::HashMap;
 
 //==============================================================================
@@ -512,13 +512,13 @@ impl BackdropBlurRenderer {
 			gl.set_device_texture_sampler(current_texture, &LINEAR_SAMPLER);
 		}
 		else {
-			// 쌍선형으로 읽을 수 없는 실수 칸은 영역을 RGBA16F 칸으로 옮긴다. (실수끼리의 blit_framebuffer)
+			// 쌍선형으로 읽을 수 없는 실수 칸은 영역을 RGBA16F 칸으로 옮긴다. (실수끼리의 옮기기)
 			let copy_target = self.ensure_target(gl, format, region_width, region_height, TARGET_USAGE_SOURCE_COPY)?;
 			unsafe {
 				gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source.framebuffer));
 				gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(copy_target.framebuffer));
-				gl.blit_framebuffer(source_rect[0], source_rect[1], source_rect[0] + region_width, source_rect[1] + region_height, 0, 0, region_width, region_height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
 			}
+			gl.blit_device_target(&BlitDescriptor::new_color(Some(source.framebuffer), [source_rect[0], source_rect[1], source_rect[0] + region_width, source_rect[1] + region_height], Some(copy_target.framebuffer), [0, 0, region_width, region_height]));
 			current_texture = copy_target.texture;
 			current_texture_width = region_width;
 			current_texture_height = region_height;

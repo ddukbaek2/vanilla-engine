@@ -2,7 +2,7 @@
 //! 표면 아래 흐림 패스. (원본 graphics3d/subsurfacescatteringpass.js, 피부가 받은 확산 조도만 화면에서 흐려 씬 판에 더한다, PostProcessStack 이 쥔다)
 //! - 씬 판에는 피부의 몸(조도 x 바탕색 + 반사)이 이미 그려져 있다. 그 피부를 셰이더의 Subsurface 패스로 한 번 더 그려 확산 조도(rgb)와 흐림의 몫(a), 바탕색을 판 둘에 받고, 조도를 깊이를 보며 흐린 뒤 차이만 씬에 더한다.
 //!   씬 판이 판 하나 그대로라 피부가 아닌 재질의 프로그램과 멀티샘플은 건드리지 않는다. (유니티 HDRP 는 몸이 SSS 버퍼에 같이 쓰고, 여기는 켠 프레임에 피부만 한 번 더 그린다)
-//! - 깊이는 씬 판의 것을 옮겨 받는다. (blitFramebuffer) 그래서 앞을 가린 머리카락이나 옷 뒤의 살갗은 흐림에 들지 않는다. 멀티샘플이면 풀린 깊이라 살갗을 아주 조금 앞으로 당겨 그린다.
+//! - 깊이는 씬 판의 것을 옮겨 받는다. (판에서 판으로 옮기기) 그래서 앞을 가린 머리카락이나 옷 뒤의 살갗은 흐림에 들지 않는다. 멀티샘플이면 풀린 깊이라 살갗을 아주 조금 앞으로 당겨 그린다.
 //! - 흐리기는 SubsurfaceScatteringEffect 를 그대로 쓴다. (분리형 커널 17 표본 두 번)
 //! - 원근 보기만 한다. 직교 보기와 실수 색이 아닌 씬 판에서는 아무것도 하지 않는다.
 //==============================================================================
@@ -10,7 +10,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::GlFramebuffer;
@@ -189,7 +189,7 @@ impl SubsurfaceScatteringPass {
 	}
 
 	//==============================================================================
-	/// 판 짓기. (원본 prepareTarget, 씬 판과 같은 크기, 깊이는 blitFramebuffer 가 받게 씬 판과 같은 형식의 텍스처, 완성되지 않는 형식이면 false)
+	/// 판 짓기. (원본 prepareTarget, 씬 판과 같은 크기, 깊이는 그대로 옮겨 받게 씬 판과 같은 형식의 텍스처, 완성되지 않는 형식이면 false)
 	//==============================================================================
 	fn prepare_target(&mut self, gl: &GlContext, scene_render_target: &RenderTarget) -> bool {
 		let width = scene_render_target.get_width();
@@ -239,8 +239,8 @@ impl SubsurfaceScatteringPass {
 			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_framebuffer());
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, target.framebuffer);
-			let depth_bits = glow::DEPTH_BUFFER_BIT | if scene_render_target.get_use_stencil() { glow::STENCIL_BUFFER_BIT } else { 0 };
-			gl.blit_framebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height, depth_bits, glow::NEAREST);
+			let rect = [0, 0, target.width, target.height];
+			gl.blit_device_target(&BlitDescriptor::new_depth(scene_render_target.get_framebuffer(), rect, target.framebuffer, rect, scene_render_target.get_use_stencil()));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, target.framebuffer);
 			gl.clear_buffer_f32_slice(glow::COLOR, 0, &CLEAR_VALUE);
 			gl.clear_buffer_f32_slice(glow::COLOR, 1, &CLEAR_VALUE);

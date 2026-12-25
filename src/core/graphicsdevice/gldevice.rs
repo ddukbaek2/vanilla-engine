@@ -11,8 +11,10 @@
 //!   판이 이미 묶여 있는지는 앞단이 상태 캐시로 답해, 묶인 판에 면을 바꿔 붙일 때 다시 묶지 않는다. 앞의 판을 되돌려 묶는 것은 부르는 쪽이 한다.
 //! - 판의 꼴은 지을 때 붙인 것의 형식으로 기억해 GL 에 묻지 않고 답한다. 붙인 텍스처의 형식을 모르거나 게임이 GL 로 붙인 것을 바꾼 판은 기억하지 않고 부를 때마다 GL 에 묻는다.
 //! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처나 버텍스 어레이에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
+//! - 판의 복사와 읽기는 원본을 READ_FRAMEBUFFER 에, 옮길 대상을 DRAW_FRAMEBUFFER 에 묶고 묶은 채 둔다. 앞단은 이미 묶인 판을 다시 묶지 않으려고 묶는 일을 스스로 하고 이 장치의 blit_bound_targets 같은 함수를 부른다.
+//!   읽을 색 버퍼와 그릴 색 버퍼는 색 판이 여럿인 판에서만 고르고, 끝나면 처음 것(첫 색 판에서 읽고 모든 색 판에 그린다)으로 되돌린다.
 //! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
-//! - 프로그램, 패스, 그리기, 판의 복사와 읽기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
+//! - 프로그램, 패스, 그리기는 아직 GlContext 의 GL 함수로 한다. 그 자리의 트레이트 함수는 부르면 분명한 오류가 난다.
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
@@ -78,6 +80,9 @@ const SCREEN_COLOR_ATTACHMENT: u32 = glow::BACK_LEFT;
 const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
 #[cfg(target_arch = "wasm32")]
 const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
+
+/// GL 의 색 붙임 이름의 수. (COLOR_ATTACHMENT0 ~ 31)
+const COLOR_ATTACHMENT_NAME_COUNT: usize = 32;
 
 /// 시간 질의의 대상. (GL 3.3 의 TIME_ELAPSED, 웹 EXT_disjoint_timer_query_webgl2 의 TIME_ELAPSED_EXT 와 같은 값)
 const TIME_ELAPSED: u32 = 0x88BF;
@@ -332,7 +337,7 @@ impl GlBufferRecord {
 }
 
 //==============================================================================
-/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
+/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표와 판을 옮길 때마다 찾는 판의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
 //==============================================================================
 #[derive(Clone, Copy, Default)]
 struct HandleHasher(u64);
@@ -450,8 +455,10 @@ struct GlSurfaceRecord {
 //==============================================================================
 #[derive(Clone, Copy)]
 struct GlRenderTargetRecord {
-	/// 붙인 것의 형식. (표본 수는 sample_surface 로 답한다)
-	signature: TargetSignature,
+	/// 색 판 수. (그릴 색 버퍼를 하나만 골랐다가 되돌릴 때 쓴다)
+	color_count: usize,
+	/// 붙인 것의 형식. (모르는 것이 있으면 None 이고 GL 에 묻는다, 표본 수는 sample_surface 로 답한다)
+	signature: Option<TargetSignature>,
 	/// 표본 수를 물을 표면. (처음 물을 때 GL 에 한 번 묻고 표면이 기억한다, 멀티샘플이 아니면 None)
 	sample_surface: Option<SurfaceHandle>,
 }
@@ -463,8 +470,8 @@ struct GlRenderTargetTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 모두 사라져 비운다)
 	loss_count: u32,
 	surface_table: HashMap<SurfaceHandle, GlSurfaceRecord>,
-	/// 붙인 것의 형식을 모두 아는 판만 있다. (없는 판의 꼴은 GL 에 묻는다)
-	record_table: HashMap<RenderTargetHandle, GlRenderTargetRecord>,
+	/// 장치가 지은 판. (게임이 GL 로 지은 판은 없다)
+	record_table: HashMap<RenderTargetHandle, GlRenderTargetRecord, BuildHasherDefault<HandleHasher>>,
 	/// 창(캔버스)의 꼴. (처음 물을 때 읽는다, 창이 사는 동안 바뀌지 않는다)
 	screen_signature: Option<TargetSignature>,
 }
@@ -488,6 +495,7 @@ pub(crate) struct GlDevice {
 	constant_parameter_list: [OnceLock<i32>; CONSTANT_PARAMETER_LIST.len()], // CONSTANT_PARAMETER_LIST 와 같은 차례.
 	texture_table: Mutex<GlTextureTable>,
 	changed_unpack_alignment: AtomicI32, // 올리느라 바꾼 UNPACK_ALIGNMENT. (0 이면 바꾸지 않았다)
+	changed_pack_alignment: AtomicI32, // 읽느라 바꾼 PACK_ALIGNMENT. (0 이면 바꾸지 않았다)
 	buffer_table: Mutex<GlBufferTable>,
 	vertex_input_table: Mutex<GlVertexInputTable>,
 	render_target_table: Mutex<GlRenderTargetTable>,
@@ -505,9 +513,10 @@ impl GlDevice {
 			constant_parameter_list: std::array::from_fn(|_| OnceLock::new()),
 			texture_table: Mutex::new(GlTextureTable { loss_count: 0, record_table: HashMap::new() }),
 			changed_unpack_alignment: AtomicI32::new(0),
+			changed_pack_alignment: AtomicI32::new(0),
 			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
 			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), layout_list: Vec::new(), index_work_vertex_array: None }),
-			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::new(), screen_signature: None }),
+			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::default(), screen_signature: None }),
 		}
 	}
 
@@ -1444,13 +1453,14 @@ impl GlDevice {
 	/// - `descriptor`: 지을 판.
 	///
 	/// # 돌려줌
-	/// 판의 기억. (형식을 모르는 것이 있거나 색 판이 기억할 수보다 많으면 None) 붙일 자리가 없거나 형식이 자리에 맞지 않으면 까닭.
+	/// 판의 기억. (형식을 모르는 것이 있거나 색 판이 기억할 수보다 많으면 꼴이 None) 붙일 자리가 없거나 형식이 자리에 맞지 않으면 까닭.
 	//==============================================================================
-	fn build_render_target_record(&self, descriptor: &RenderTargetDescriptor) -> Result<Option<GlRenderTargetRecord>, String> {
+	fn build_render_target_record(&self, descriptor: &RenderTargetDescriptor) -> Result<GlRenderTargetRecord, String> {
 		if descriptor.colors.is_empty() && descriptor.depth_stencil.is_none() {
 			return Err(format!("GraphicsDevice::create_render_target: '{}' 에 붙일 것이 없습니다.", descriptor.label));
 		}
-		let mut record = GlRenderTargetRecord { signature: TargetSignature::EMPTY, sample_surface: None };
+		let mut signature = TargetSignature::EMPTY;
+		let mut sample_surface = None;
 		let mut is_known = descriptor.colors.len() <= MAXIMUM_COLOR_ATTACHMENT_COUNT;
 		let slot_list = descriptor.colors.iter().enumerate().map(|(attachment_index, color)| (Some(attachment_index), color)).chain([(None, &descriptor.depth_stencil)]);
 		for (color_index, attachment) in slot_list {
@@ -1466,19 +1476,19 @@ impl GlDevice {
 			is_known = is_known && format.is_some();
 			match color_index {
 				Some(color_index) => {
-					if let Some(slot) = record.signature.colors.get_mut(color_index) {
+					if let Some(slot) = signature.colors.get_mut(color_index) {
 						*slot = format;
 					}
 				}
 				None => {
-					record.signature.depth_stencil = format;
+					signature.depth_stencil = format;
 				}
 			}
-			if let (None, RenderTargetAttachment::Surface(surface)) = (record.sample_surface, attachment) {
-				record.sample_surface = self.borrow_render_target_table().surface_table.get(surface).is_some_and(|surface_record| surface_record.sample_count > 1).then_some(*surface);
+			if let (None, RenderTargetAttachment::Surface(surface)) = (sample_surface, attachment) {
+				sample_surface = self.borrow_render_target_table().surface_table.get(surface).is_some_and(|surface_record| surface_record.sample_count > 1).then_some(*surface);
 			}
 		}
-		Ok(is_known.then_some(record))
+		Ok(GlRenderTargetRecord { color_count: descriptor.colors.len(), signature: is_known.then_some(signature), sample_surface })
 	}
 
 	//==============================================================================
@@ -1528,15 +1538,7 @@ impl GlDevice {
 				}
 			}
 		}
-		let mut render_target_table = self.borrow_render_target_table();
-		match record {
-			Some(record) => {
-				render_target_table.record_table.insert(render_target, record);
-			}
-			None => {
-				render_target_table.record_table.remove(&render_target);
-			}
-		}
+		self.borrow_render_target_table().record_table.insert(render_target, record);
 		Ok((render_target, bound_target))
 	}
 
@@ -1591,10 +1593,13 @@ impl GlDevice {
 		}
 		let format = attachment.as_ref().and_then(|attachment| self.read_attachment_format(attachment));
 		let mut render_target_table = self.borrow_render_target_table();
+		let Some(record) = render_target_table.record_table.get_mut(&render_target) else {
+			return;
+		};
 		if attachment.is_some() && format.is_none() {
-			render_target_table.record_table.remove(&render_target);
+			record.signature = None;
 		}
-		else if let Some(slot) = render_target_table.record_table.get_mut(&render_target).and_then(|record| record.signature.colors.get_mut(attachment_index)) {
+		else if let Some(slot) = record.signature.as_mut().and_then(|signature| signature.colors.get_mut(attachment_index)) {
 			*slot = format;
 		}
 	}
@@ -1609,10 +1614,14 @@ impl GlDevice {
 		let mut render_target_table = self.borrow_render_target_table();
 		match render_target {
 			Some(render_target) => {
-				render_target_table.record_table.remove(&render_target);
+				if let Some(record) = render_target_table.record_table.get_mut(&render_target) {
+					record.signature = None;
+				}
 			}
 			None => {
-				render_target_table.record_table.clear();
+				for record in render_target_table.record_table.values_mut() {
+					record.signature = None;
+				}
 			}
 		}
 	}
@@ -1622,8 +1631,164 @@ impl GlDevice {
 	//==============================================================================
 	pub(crate) fn find_target_signature(&self, render_target: RenderTargetHandle) -> Option<TargetSignature> {
 		let record = self.borrow_render_target_table().record_table.get(&render_target).copied()?;
+		let signature = record.signature?;
 		let sample_count = record.sample_surface.map_or(1, |sample_surface| self.read_surface_sample_count(sample_surface).min(u8::MAX as u32) as u8);
-		Some(TargetSignature { sample_count, ..record.signature })
+		Some(TargetSignature { sample_count, ..signature })
+	}
+
+	//==============================================================================
+	/// 판마다의 색 판 수. (창과 장치가 모르는 판이면 0)
+	//==============================================================================
+	fn read_color_counts<const COUNT: usize>(&self, render_target_list: [Option<RenderTargetHandle>; COUNT]) -> [usize; COUNT] {
+		let render_target_table = self.borrow_render_target_table();
+		render_target_list.map(|render_target| render_target.and_then(|render_target| render_target_table.record_table.get(&render_target)).map_or(0, |record| record.color_count))
+	}
+
+	//==============================================================================
+	/// 그리기에 묶인 판이 그릴 색 버퍼 고르기.
+	///
+	/// # 인자
+	/// - `color_count`: 판의 색 판 수.
+	/// - `attachment_index`: 그릴 색 판 하나. (None 이면 모두)
+	//==============================================================================
+	unsafe fn select_draw_buffers(&self, color_count: usize, attachment_index: Option<usize>) {
+		let mut draw_buffer_list = [glow::NONE; COLOR_ATTACHMENT_NAME_COUNT];
+		let color_count = color_count.min(COLOR_ATTACHMENT_NAME_COUNT);
+		for (index, draw_buffer) in draw_buffer_list.iter_mut().enumerate().take(color_count) {
+			if attachment_index.is_none_or(|attachment_index| attachment_index == index) {
+				*draw_buffer = glow::COLOR_ATTACHMENT0 + index as u32;
+			}
+		}
+		unsafe {
+			self.context.draw_buffers(&draw_buffer_list[..color_count]);
+		}
+	}
+
+	//==============================================================================
+	/// 읽기와 그리기에 묶인 판 사이에서 옮기기. (GlContext 의 앞단이 부른다, 묶음은 그대로 둔다)
+	/// - 대상의 색 판이 여럿이면 고른 하나에만 옮기고, 모든 색 판에 그리던 것으로 되돌린다.
+	/// - 장치가 모르는 판(게임이 GL 로 지은 것)의 첫 색 판에 옮길 때는 게임이 고른 그릴 색 버퍼를 그대로 쓴다.
+	///
+	/// # 인자
+	/// - `descriptor`: 옮길 것. (원본이 READ_FRAMEBUFFER 에, 대상이 DRAW_FRAMEBUFFER 에 묶여 있어야 한다)
+	//==============================================================================
+	pub(crate) fn blit_bound_targets(&self, descriptor: &BlitDescriptor) {
+		let context = &self.context;
+		// 색 판이 하나인 판과 창은 GL 의 처음 값이 그것이라 색 버퍼를 고르지 않는다.
+		let (source_color_count, target_color_count) = if descriptor.is_color {
+			let [source_color_count, target_color_count] = self.read_color_counts([descriptor.source, descriptor.target]);
+			(source_color_count.max(descriptor.source_attachment_index + 1), target_color_count.max(descriptor.target_attachment_index + 1))
+		}
+		else {
+			(0, 0)
+		};
+		let mut buffer_mask = 0;
+		for (is_copied, buffer_bit) in [(descriptor.is_color, glow::COLOR_BUFFER_BIT), (descriptor.is_depth, glow::DEPTH_BUFFER_BIT), (descriptor.is_stencil, glow::STENCIL_BUFFER_BIT)] {
+			if is_copied {
+				buffer_mask |= buffer_bit;
+			}
+		}
+		let [source_left, source_bottom, source_right, source_top] = descriptor.source_rect;
+		let [target_left, target_bottom, target_right, target_top] = descriptor.target_rect;
+		let filter = if descriptor.is_linear { glow::LINEAR } else { glow::NEAREST };
+		unsafe {
+			if source_color_count > 1 {
+				context.read_buffer(glow::COLOR_ATTACHMENT0 + descriptor.source_attachment_index as u32);
+			}
+			if target_color_count > 1 {
+				self.select_draw_buffers(target_color_count, Some(descriptor.target_attachment_index));
+			}
+			context.blit_framebuffer(source_left, source_bottom, source_right, source_top, target_left, target_bottom, target_right, target_top, buffer_mask, filter);
+			if target_color_count > 1 {
+				self.select_draw_buffers(target_color_count, None);
+			}
+			if descriptor.is_color && descriptor.source_attachment_index > 0 {
+				context.read_buffer(glow::COLOR_ATTACHMENT0);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 읽기에 묶인 판의 네모를 텍스처로 옮기기. (GlContext 의 앞단이 부른다, 텍스처는 활성 유닛에 묶은 채 둔다)
+	///
+	/// # 인자
+	/// - `source_origin`: 판 안의 왼쪽과 아래. (픽셀)
+	/// - `texture`: 대상 텍스처.
+	/// - `region`: 텍스처 안의 네모.
+	//==============================================================================
+	pub(crate) fn copy_bound_target_to_texture(&self, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
+		let context = &self.context;
+		let target = self.read_texture_target(texture);
+		let level = region.level as i32;
+		let [left, bottom] = region.origin.map(|length| length as i32);
+		let [width, height] = region.size.map(|length| length as i32);
+		unsafe {
+			context.bind_texture(target, Some(texture));
+			if matches!(target, glow::TEXTURE_2D_ARRAY | glow::TEXTURE_3D) {
+				context.copy_tex_sub_image_3d(target, level, left, bottom, region.layer as i32, source_origin[0], source_origin[1], width, height);
+			}
+			else {
+				let image_target = if target == glow::TEXTURE_CUBE_MAP { glow::TEXTURE_CUBE_MAP_POSITIVE_X + region.layer } else { target };
+				context.copy_tex_sub_image_2d(image_target, level, left, bottom, source_origin[0], source_origin[1], width, height);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 읽기에 묶인 판의 네모를 기다려 읽기. (GlContext 의 앞단이 부른다, 묶음은 그대로 둔다)
+	/// - 행 사이에 빈틈이 생길 수 있을 때만 PACK_ALIGNMENT 를 1 로 바꾸고 바꾼 채 둔다. (take_changed_pack_alignment 로 앞단이 상태 캐시에 알린다)
+	///
+	/// # 인자
+	/// - `source`: 묶인 판. (창이거나 앞단이 어느 판인지 모르면 None, 색 버퍼를 골라야 하는지 볼 때만 쓴다)
+	/// - `attachment_index`: 읽을 색 판 번호.
+	/// - `rect`: 네모. (왼쪽, 아래, 가로, 세로)
+	/// - `format`: 받을 바이트의 형식.
+	/// - `bytes`: 받을 자리. (첫 행이 아래)
+	///
+	/// # 돌려줌
+	/// 바이트가 모자라거나 읽지 못하는 형식이면 까닭. (GL 을 부르지 않는다)
+	//==============================================================================
+	pub(crate) fn read_bound_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
+		let [left, bottom, width, height] = rect;
+		if format.is_depth() || matches!(format, TextureFormat::Compressed(_, _)) {
+			return Err(format!("GraphicsDevice::read_target: {:?} 의 바이트로는 읽지 못합니다.", format));
+		}
+		if width < 0 || height < 0 {
+			return Err(format!("GraphicsDevice::read_target: 크기가 0 보다 작습니다. ({} x {})", width, height));
+		}
+		let row_byte_count = format.compute_row_byte_count(width as u32);
+		let byte_count = row_byte_count * height as usize;
+		if bytes.len() < byte_count {
+			return Err(format!("GraphicsDevice::read_target: 받을 자리가 모자랍니다. ({} x {} 의 {:?} 에 {} 바이트, 받은 것 {} 바이트)", width, height, format, byte_count, bytes.len()));
+		}
+		let context = &self.context;
+		let [color_count] = self.read_color_counts([source]);
+		let (pixel_format, pixel_type) = read_pixel_format(format);
+		unsafe {
+			// 행의 바이트가 8 의 배수면 어느 맞춤이든 빈틈이 없다.
+			if height > 1 && !row_byte_count.is_multiple_of(8) {
+				context.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+				self.changed_pack_alignment.store(1, Ordering::Relaxed);
+			}
+			if color_count > 1 || attachment_index > 0 {
+				context.read_buffer(glow::COLOR_ATTACHMENT0 + attachment_index as u32);
+			}
+			context.read_pixels(left, bottom, width, height, pixel_format, pixel_type, glow::PixelPackData::Slice(Some(bytes)));
+			if attachment_index > 0 {
+				context.read_buffer(glow::COLOR_ATTACHMENT0);
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 앞서 읽느라 바꾼 PACK_ALIGNMENT 꺼내기. (앞단이 상태 캐시에 알린다, 바꾸지 않았으면 None)
+	//==============================================================================
+	pub(crate) fn take_changed_pack_alignment(&self) -> Option<i32> {
+		match self.changed_pack_alignment.swap(0, Ordering::Relaxed) {
+			0 => None,
+			alignment => Some(alignment),
+		}
 	}
 
 	//==============================================================================
@@ -2252,16 +2417,35 @@ impl GraphicsDevice for GlDevice {
 		panic!("{}", describe_missing_function("draw"));
 	}
 
-	fn blit(&self, _descriptor: &BlitDescriptor) {
-		panic!("{}", describe_missing_function("blit"));
+	//==============================================================================
+	/// 판에서 판으로 옮기기. (두 판을 READ_FRAMEBUFFER 와 DRAW_FRAMEBUFFER 에 묶은 채 둔다, 가위가 켜져 있으면 그 안만 옮긴다)
+	//==============================================================================
+	fn blit(&self, descriptor: &BlitDescriptor) {
+		unsafe {
+			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, descriptor.source);
+			self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, descriptor.target);
+		}
+		self.blit_bound_targets(descriptor);
 	}
 
-	fn copy_target_to_texture(&self, _source: Option<RenderTargetHandle>, _source_origin: [i32; 2], _texture: TextureHandle, _region: &TextureRegion) {
-		panic!("{}", describe_missing_function("copy_target_to_texture"));
+	//==============================================================================
+	/// 판의 네모를 텍스처로 옮기기. (판을 READ_FRAMEBUFFER 에, 텍스처를 활성 유닛에 묶은 채 둔다)
+	//==============================================================================
+	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
+		unsafe {
+			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, source);
+		}
+		self.copy_bound_target_to_texture(source_origin, texture, region);
 	}
 
-	fn read_target(&self, _source: Option<RenderTargetHandle>, _attachment_index: usize, _rect: [i32; 4], _format: TextureFormat, _bytes: &mut [u8]) -> Result<(), String> {
-		Err(describe_missing_function("read_target"))
+	//==============================================================================
+	/// 판의 네모를 기다려 읽기. (판을 READ_FRAMEBUFFER 에 묶은 채 둔다)
+	//==============================================================================
+	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
+		unsafe {
+			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, source);
+		}
+		self.read_bound_target(source, attachment_index, rect, format, bytes)
 	}
 
 	//==============================================================================

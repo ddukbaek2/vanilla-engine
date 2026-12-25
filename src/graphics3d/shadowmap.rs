@@ -25,7 +25,7 @@ use std::rc::Rc;
 use crate::base::matrix4::Matrix4;
 use crate::base::vector3::Vector3;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::GlFramebuffer;
@@ -628,7 +628,7 @@ fn bind_shadow_target(gl: &crate::GlContext, shadow_cache: &mut ShadowCache, fra
 		if let (ShadowRenderTarget::Copy, Some(cache_framebuffer)) = (render_target, cache_framebuffer) {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(cache_framebuffer));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-			gl.blit_framebuffer(0, 0, resolution, resolution, origin_x, 0, origin_x + resolution, resolution, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+			gl.blit_device_target(&BlitDescriptor::new_depth(Some(cache_framebuffer), [0, 0, resolution, resolution], Some(framebuffer), [origin_x, 0, origin_x + resolution, resolution], false));
 		}
 		let (target_framebuffer, is_cache_drawn) = match (render_target, cache_framebuffer) {
 			(ShadowRenderTarget::Cache, Some(cache_framebuffer)) => {
