@@ -64,6 +64,7 @@ use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
+use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 use crate::graphics3d::renderer3d::ToonMesh;
 use crate::graphics3d::skinnedmodelmesh::{attach_vertex_colors, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, attach_constant_attributes, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
@@ -2197,7 +2198,6 @@ impl SkinnedModel {
 					if let Some(base_color_factor) = read_float_array(&pbr_metallic_roughness["baseColorFactor"]) {
 						if base_color_factor.len() >= 3 {
 							description.base_color_factor = [base_color_factor[0], base_color_factor[1], base_color_factor[2]];
-							description.opacity = base_color_factor.get(3).copied().unwrap_or(1.0);
 						}
 					}
 					description.metallic_factor = pbr_metallic_roughness["metallicFactor"].as_f64().map(|value| value).unwrap_or(1.0);
@@ -2206,9 +2206,11 @@ impl SkinnedModel {
 					description.metallic_roughness_image = create_gltf_image_description(json, binary_buffer, &pbr_metallic_roughness["metallicRoughnessTexture"]);
 				}
 				// 면과 알파. (처음 값은 명세대로 한 면, OPAQUE, 문턱 0.5, 공통 길만 따른다)
-				description.is_double_sided = material_value["doubleSided"].as_bool() == Some(true);
-				description.alpha_mode = Some(String::from(material_value["alphaMode"].as_str().unwrap_or("OPAQUE")));
-				description.alpha_cutoff = material_value["alphaCutoff"].as_f64().unwrap_or(0.5);
+				let surface = read_gltf_surface_description(material_value);
+				description.is_double_sided = surface.is_double_sided;
+				description.alpha_mode = surface.alpha_mode.map(String::from);
+				description.alpha_cutoff = surface.alpha_cutoff;
+				description.opacity = surface.opacity;
 				description.normal_image = create_gltf_image_description(json, binary_buffer, &material_value["normalTexture"]);
 				description.occlusion_image = create_gltf_image_description(json, binary_buffer, &material_value["occlusionTexture"]);
 				description.emissive_image = create_gltf_image_description(json, binary_buffer, &material_value["emissiveTexture"]);

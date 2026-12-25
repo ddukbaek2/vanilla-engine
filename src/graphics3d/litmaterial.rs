@@ -36,6 +36,7 @@ use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
 use crate::graphics3d::lightbakescene::{LightBakeMaterial, LightBakeModel};
 use crate::graphics3d::materialbase::{CullMode, MaterialBase, MeshMaterial};
+use crate::graphics3d::surfacedescription::{resolve_surface_description, SurfaceDescription};
 use crate::graphics3d::meshshaders::read_lit_mesh_shader;
 use crate::graphics3d::shader::Shader;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
@@ -710,33 +711,18 @@ impl LitMaterial {
 
 	//==============================================================================
 	/// 서술의 면과 알파 칸 걸기. (원본 #applySurfaceDescription, is_double_sided, alpha_mode, alpha_cutoff, opacity, glTF 2.0 의 뜻)
-	/// - <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#alpha-coverage> , #double-sided , #reference-material
-	/// - OPAQUE 는 알파를 읽지 않는다. MASK 는 알파(바탕색의 알파 x 텍스처의 알파 x 꼭짓점 색의 알파)가 문턱 이상이면 불투명, 아니면 버린다. 문턱 0 은 모두 남으니 OPAQUE 와 같고 1 을 넘으면 모두 버린다. BLEND 는 비치는 것이다.
-	/// - alpha_mode 가 None 이면 엔진의 규칙이다. (불투명도가 1 보다 작으면 비치는 것)
+	/// - 알파 꼴마다의 뜻은 정적 GLB 읽기와 나눠 쓰는 resolve_surface_description 의 머리말에 있다.
 	/// - 모두 메시 꼴만 읽는 값이다. 스킨 모형 렌더러는 깊이 쓰기 끔과 그리기 차례도 읽으므로 그 둘은 걸지 않는다. (옛 화면 그대로)
 	//==============================================================================
 	fn apply_surface_description(&self, description: &MaterialDescription) {
-		self.material_base.set_cull_mode(if description.is_double_sided { CullMode::Off } else { CullMode::Back });
-		match description.alpha_mode.as_deref() {
-			Some("OPAQUE") => {
-				self.is_alpha_ignored.set(true);
-			}
-			Some("MASK") => {
-				if description.alpha_cutoff <= 0.0 {
-					self.is_alpha_ignored.set(true);
-				}
-				else {
-					self.material_base.set_alpha_cutoff(description.alpha_cutoff);
-					self.mask_opacity.set(if description.alpha_cutoff > 1.0 { 0.0 } else { description.opacity });
-				}
-			}
-			Some("BLEND") => {
-				self.set_opacity(description.opacity);
-				self.material_base.set_blend_mode(Some(ToonBlendMode::Alpha));
-			}
-			_ => {
-				self.set_opacity(description.opacity);
-			}
+		let surface = resolve_surface_description(SurfaceDescription { is_double_sided: description.is_double_sided, alpha_mode: description.alpha_mode.as_deref(), alpha_cutoff: description.alpha_cutoff, opacity: description.opacity });
+		self.material_base.set_cull_mode(surface.cull_mode);
+		self.is_alpha_ignored.set(surface.is_alpha_ignored);
+		self.mask_opacity.set(surface.mask_opacity);
+		self.material_base.set_alpha_cutoff(surface.alpha_cutoff);
+		self.set_opacity(surface.opacity);
+		if surface.is_blended {
+			self.material_base.set_blend_mode(Some(ToonBlendMode::Alpha));
 		}
 	}
 

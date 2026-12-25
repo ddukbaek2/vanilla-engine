@@ -67,9 +67,9 @@ use crate::graphics3d::materialbase::read_render_queue_value;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
-use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
-use crate::graphics3d::screenoutline::{read_line_cull_mode, read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::screenoutline::{read_line_surface_variant, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::graphics3d::GlFramebuffer;
@@ -177,7 +177,7 @@ type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
 /// 선의 판 묶음의 알파 시험 열쇠 읽기. (알파 시험을 하지 않으면 None 이라 묶기가 갈리지 않는다)
 //==============================================================================
 fn read_line_alpha_test_key(options: &ToonDrawOptions) -> Option<LineAlphaTestKey> {
-	if read_line_surface_variant(options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST == 0 {
+	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST == 0 {
 		return None;
 	}
 	let material_id = options.mesh_material.map_or(0, |mesh_material| mesh_material.get_material_base().get_id());
@@ -493,7 +493,7 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 			0
 		}
 	};
-	let header = [matrix_count as i64, options.index_start as i64, options.index_count as i64, options.is_culled as i64, mirrored_value, options.joint_matrices.map_or(-1, |joint_matrices| joint_matrices.len() as i64)];
+	let header = [matrix_count as i64, options.index_start as i64, options.index_count as i64, options.is_culled as i64, mirrored_value, options.joint_matrices.map_or(-1, |joint_matrices| joint_matrices.len() as i64), read_draw_cull_mode(options) as i64];
 	let mut is_changed = record.mesh_id != mesh_id || record.material_id != material_id || record.header != header || record.instance_buffer != instance_buffer || record.alpha_test_block != alpha_test_block || record.alpha_test_texture != alpha_test_texture || record.dissolve_texture != dissolve_texture;
 	record.instance_buffer = instance_buffer;
 	record.alpha_test_block = alpha_test_block;
@@ -1296,7 +1296,7 @@ impl<'a> DrawQueue3D<'a> {
 				continue;
 			}
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
-			let surface_variant = read_line_surface_variant(item.options.mesh_material, item.options.alpha_cutoff);
+			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff);
 			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
 			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
 			for variant_index in [surface_variant, surface_variant | morph_variant, surface_variant | dissolve_variant, surface_variant | morph_variant | dissolve_variant] {
@@ -2199,7 +2199,7 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_line_cull_mode(item.options.mesh_material) as u8, read_line_alpha_test_key(&item.options));
+				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -2223,9 +2223,10 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>) -> LineDrawOptions<'o> {
 		let amount = read_dissolve_amount(options);
-		let is_alpha_tested = read_line_surface_variant(options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST != 0;
+		let cull_mode = read_draw_cull_mode(options);
+		let is_alpha_tested = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff) & LINE_VARIANT_ALPHA_TEST != 0;
 		let texture_streaming = renderer.get_texture_streaming();
-		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, ..LineDrawOptions::default() };
+		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), ..LineDrawOptions::default() };
 		if is_alpha_tested {
 			line_options.alpha_cutoff = options.alpha_cutoff;
 			line_options.alpha = options.alpha;

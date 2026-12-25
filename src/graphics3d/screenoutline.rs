@@ -209,6 +209,8 @@ pub struct LineDrawOptions<'a> {
 	pub tint_color: [f64; 4],
 	/// 알파 시험이 읽는 바탕색 텍스처. (None 이면 셰이더를 든 재질의 것, 툰이면 흰색, 원본 baseColorTexture)
 	pub base_color_texture: Option<GlTexture>,
+	/// 면 버리기. (ToonDrawOptions 의 cull_mode 와 같은 것, None 이면 셰이더를 든 재질의 것, 재질도 없으면 Back, 원본 cullMode)
+	pub cull_mode: Option<CullMode>,
 }
 
 impl Default for LineDrawOptions<'_> {
@@ -216,7 +218,7 @@ impl Default for LineDrawOptions<'_> {
 	/// 기본값. (거르기 켬, 몸 전체, 바깥 선과 꺾임 선 켬, 디졸브 끔, 앞면만, 알파 시험 끔)
 	//==============================================================================
 	fn default() -> Self {
-		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0, mesh_material: None, alpha_cutoff: 0.0, alpha: 1.0, tint_color: [1.0; 4], base_color_texture: None }
+		LineDrawOptions { joint_matrices: None, morph_weights: None, is_culled: true, index_start: 0, index_count: None, is_mirrored: None, has_screen_outline: true, has_crease_line: true, world_offset: None, dissolve_mode: ToonDissolveMode::None, dissolve_amount: 0.0, dissolve_feather: 0.01, dissolve_origin: [0.0; 3], dissolve_direction: [0.0, 1.0, 0.0], dissolve_noise_strength: 0.0, dissolve_noise_scale: 8.0, control_texture: None, uv_transform: [0.0, 0.0, 1.0, 1.0], box_projection_scale: 0.0, mesh_material: None, alpha_cutoff: 0.0, alpha: 1.0, tint_color: [1.0; 4], base_color_texture: None, cull_mode: None }
 	}
 }
 
@@ -635,7 +637,7 @@ impl ScreenOutline {
 	/// 양면이나 알파 시험을 넣은 선의 판 셰이더 소스 반환. (원본 readSurfaceProgramSources, 뒷면을 그리는 재질이나 알파 문턱을 준 그리기를 선의 판에 그리는 프로그램, ShaderWarmer 로 미리 링크할 때)
 	///
 	/// # 인자
-	/// - `is_double_sided`: 뒷면을 그리는 재질(면 버리기가 Back 이 아닌 LitMaterial, UnlitMaterial)인지.
+	/// - `is_double_sided`: 뒷면을 그리는지. (그리기 꼴의 cull_mode 나 재질의 면 버리기가 Back 이 아닌 것)
 	/// - `is_alpha_tested`: 알파 문턱(alpha_cutoff)을 준 그리기인지.
 	/// - `is_morphed`: 모프 타깃도 거는지. (원본 기본 false)
 	/// - `is_dissolved`: 디졸브도 넣는지. (원본 기본 false)
@@ -1500,7 +1502,7 @@ impl ScreenOutline {
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
 		let is_dissolved = dissolve.read_amount() > 0.0;
-		let surface_variant = read_line_surface_variant(options.mesh_material, options.alpha_cutoff);
+		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff);
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
 		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
@@ -1590,8 +1592,8 @@ impl ScreenOutline {
 			if is_mirrored {
 				crate::core::glstatecache::front_face(gl, glow::CW);
 			}
-			// 몸이 뒷면을 그리는 재질은 선의 판에도 뒷면을 그린다. (면 버리기 Off 는 양면, Front 는 뒷면만)
-			let cull_mode = read_line_cull_mode(options.mesh_material);
+			// 몸이 뒷면을 그리면 선의 판에도 뒷면을 그린다. (면 버리기 Off 는 양면, Front 는 뒷면만)
+			let cull_mode = read_line_cull_mode(&options);
 			match cull_mode {
 				CullMode::Off => crate::core::glstatecache::disable(gl, glow::CULL_FACE),
 				CullMode::Front => crate::core::glstatecache::cull_face(gl, glow::FRONT),
@@ -1734,7 +1736,7 @@ impl ScreenOutline {
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
-	/// - `is_double_sided`: 뒷면을 그리는 재질인지.
+	/// - `is_double_sided`: 뒷면을 그리는지. (그리기 꼴의 cull_mode 나 재질의 면 버리기가 Back 이 아닌 것)
 	/// - `is_alpha_tested`: 알파 문턱을 준 그리기인지.
 	/// - `is_morphed`: 모프 타깃도 거는지. (원본 기본 false)
 	/// - `is_dissolved`: 디졸브도 넣는지. (원본 기본 false)
@@ -2721,10 +2723,10 @@ fn read_line_variant_index(is_morphed: bool, is_dissolved: bool, is_double_sided
 }
 
 //==============================================================================
-/// 선의 판이 따를 면 버리기. (셰이더를 든 재질의 것, 툰 몸은 재질의 면 버리기를 읽지 않고 늘 앞면만 그려 Back)
+/// 선의 판이 따를 면 버리기. (선 그리기 꼴이 준 것이 먼저, 셰이더를 든 재질이면 재질의 것, 아니면 Back, 그리기 줄은 몸의 read_draw_cull_mode 를 준다)
 //==============================================================================
-pub(crate) fn read_line_cull_mode(mesh_material: Option<&dyn MeshMaterial>) -> CullMode {
-	mesh_material.map_or(CullMode::Back, |mesh_material| mesh_material.get_material_base().get_cull_mode())
+fn read_line_cull_mode(options: &LineDrawOptions) -> CullMode {
+	options.cull_mode.unwrap_or_else(|| options.mesh_material.map_or(CullMode::Back, |mesh_material| mesh_material.get_material_base().get_cull_mode()))
 }
 
 //==============================================================================
@@ -2736,11 +2738,11 @@ fn read_line_alpha_cutoff(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff
 
 //==============================================================================
 /// 그리기 꼴이 고르는 선의 판의 양면과 알파 시험 비트. (원본 readLineSurfaceVariant, 몸이 뒷면을 그리거나 화소를 버리는 것과 같은 조건, 그리기 줄의 묶기와 미리 짓기도 읽는다)
-/// - 양면은 셰이더를 든 재질(LitMaterial, UnlitMaterial)의 면 버리기가 Back 이 아닐 때다.
+/// - 양면은 몸의 면 버리기(cull_mode)가 Back 이 아닐 때다.
 /// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다.
 //==============================================================================
-pub(crate) fn read_line_surface_variant(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64) -> usize {
-	read_line_variant_index(false, false, read_line_cull_mode(mesh_material) != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0)
+pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64) -> usize {
+	read_line_variant_index(false, false, cull_mode != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0)
 }
 
 //==============================================================================

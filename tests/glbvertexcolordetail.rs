@@ -18,9 +18,9 @@ const COLORS: [[f64; 4]; 4] = [[1.0, 0.0, 0.5, 0.25], [0.2, 0.4, 0.6, 0.8], [0.0
 const FLOAT_COMPONENT: u64 = 5126;
 const UNSIGNED_BYTE_COMPONENT: u64 = 5121;
 /// 꼭짓점 색을 무늬 칸으로 읽는 꼴.
-const DETAIL_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail };
+const DETAIL_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail, is_material_followed: false };
 /// 꼭짓점 색을 바탕색에 곱하는 꼴.
-const BASE_COLOR_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::BaseColor };
+const BASE_COLOR_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::BaseColor, is_material_followed: false };
 /// 시험 GLB 재질의 baseColorFactor RGB.
 const BASE_COLOR_FACTOR: [f64; 3] = [0.5, 0.25, 1.0];
 
@@ -204,7 +204,7 @@ fn vertex_color_detail_matches_original() {
 	let color_arrays = read_glb_arrays(&color_glb, None, None).unwrap();
 	checker.check(is_same_floats(&read_glb_arrays(&plain_glb, None, None).unwrap().vertex_data, &color_arrays.vertex_data), "꼴이 없으면 COLOR_0 이 있어도 꼭짓점이 그대로");
 	checker.check(is_same_floats(&color_arrays.vertex_data, &read_glb_arrays_with_options(&color_glb, None, None, None).unwrap().vertex_data), "read_options None 은 주지 않은 것과 같음");
-	checker.check(is_same_floats(&color_arrays.vertex_data, &read_glb_arrays_with_options(&color_glb, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Color })).unwrap().vertex_data), "vertex_color_usage Color 는 주지 않은 것과 같음");
+	checker.check(is_same_floats(&color_arrays.vertex_data, &read_glb_arrays_with_options(&color_glb, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Color, ..ToonGlbReadOptions::default() })).unwrap().vertex_data), "vertex_color_usage Color 는 주지 않은 것과 같음");
 	checker.check_details(&read_details(&color_arrays), &[[0.0; 4]; 4], "Color 의 무늬 칸은 0");
 
 	// Detail 이면 COLOR_0 의 RGBA 가 무늬 칸에.
@@ -231,7 +231,7 @@ fn vertex_color_detail_matches_original() {
 
 	// read_glb_node_arrays_with_options 도 같다. (바깥선을 새로 짓는 꼴과 함께 줘도 무늬 칸이 같다)
 	checker.check_details(&read_details(&read_glb_node_arrays_with_options(&color_glb, None, None, Some(&DETAIL_OPTIONS)).unwrap()["hull"].arrays), &COLORS, "read_glb_node_arrays_with_options");
-	checker.check(is_same_floats(&read_glb_node_arrays(&color_glb, None, None).unwrap()["hull"].arrays.vertex_data, &read_glb_node_arrays_with_options(&color_glb, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Color })).unwrap()["hull"].arrays.vertex_data), "read_glb_node_arrays_with_options 의 Color 는 그대로");
+	checker.check(is_same_floats(&read_glb_node_arrays(&color_glb, None, None).unwrap()["hull"].arrays.vertex_data, &read_glb_node_arrays_with_options(&color_glb, None, None, Some(&ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Color, ..ToonGlbReadOptions::default() })).unwrap()["hull"].arrays.vertex_data), "read_glb_node_arrays_with_options 의 Color 는 그대로");
 	let outline_options = ToonOutlineOptions { width: 0.1, added_parts: vec![String::from("hull")], ..ToonOutlineOptions::default() };
 	checker.check_details(&read_details(&read_glb_arrays_with_options(&color_glb, Some(&outline_options), None, Some(&DETAIL_OPTIONS)).unwrap()), &COLORS, "바깥선을 새로 지어도");
 

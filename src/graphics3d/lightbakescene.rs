@@ -13,7 +13,7 @@ use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use crate::graphics3d::lightenvironment::{LightBakeMode, LightEnvironment};
 use crate::graphics3d::materialbase::CullMode;
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, VERTEX_FLOAT_COUNT};
-use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
+use crate::graphics3d::toon::toonrenderer::{read_draw_cull_mode, ToonDrawOptions};
 use serde_json::{json, Value};
 
 //==============================================================================
@@ -311,7 +311,7 @@ impl LightBakeScene {
 	//==============================================================================
 	fn add_material(&mut self, draw_options: &ToonDrawOptions, options: &LightBakeObjectOptions) -> usize {
 		let bake_material = draw_options.mesh_material.map_or(LightBakeMaterial::default(), |mesh_material| mesh_material.read_light_bake_material());
-		let is_double_sided = options.is_double_sided.unwrap_or_else(|| draw_options.mesh_material.is_some_and(|mesh_material| mesh_material.get_material_base().get_cull_mode() == CullMode::Off));
+		let is_double_sided = options.is_double_sided.unwrap_or_else(|| read_draw_cull_mode(draw_options) == CullMode::Off);
 		let mut description = json!({
 			"baseColor": bake_material.base_color,
 			"emissive": bake_material.emissive,
