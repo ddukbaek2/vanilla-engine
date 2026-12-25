@@ -165,7 +165,7 @@ impl std::fmt::Debug for dyn MeshMaterial + '_ {
 
 //==============================================================================
 /// 셰이더를 든 재질. (메시 꼴 그리기에서 자기 셰이더로 그리는 재질, 그리기 꼴의 mesh_material 에 준다)
-/// - LitMaterial("vanilla/litMesh"), UnlitMaterial("vanilla/unlit")이 이것이다. 원본은 MaterialBase 가 이 함수들을 들고 재질이 덮어쓴다. (getShader 가 null 이면 렌더러의 셰이더)
+/// - LitMaterial("vanilla/litMesh"), SkinMaterial("vanilla/skinMesh"), UnlitMaterial("vanilla/unlit")이 이것이다. 원본은 MaterialBase 가 이 함수들을 들고 재질이 덮어쓴다. (getShader 가 null 이면 렌더러의 셰이더)
 /// - 게임 재질은 LitMaterial 을 담고 이 함수들을 그 재질로 넘기면 값과 셰이더를 그대로 물려받는다. 새 셰이딩 모형은 자기 Shader 와 재질 블록 칸, 텍스처를 준다.
 ///
 /// # 예제
@@ -313,6 +313,41 @@ pub trait MeshMaterial {
 	}
 
 	//==============================================================================
+	/// 재질 블록에 담지 못하는 재질의 유니폼 올리기. (원본 uploadMeshUniforms, 메시 꼴 몸 그리기마다 렌더러가 텍스처를 묶은 뒤 부른다, 셰이더를 든 재질이 덮어쓴다, 엔진 안쪽)
+	/// - 렌더러가 쓰는 이름(빛, 그림자, 행렬)은 여기서 쓰지 않는다. (렌더러는 그 값을 기억해 두고 같으면 다시 올리지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `shader_program`: 지금 쓰는 프로그램.
+	//==============================================================================
+	#[doc(hidden)]
+	fn upload_mesh_uniforms(&self, gl: &crate::GlContext, shader_program: &crate::ShaderProgram) {
+		let _ = (gl, shader_program);
+	}
+
+	//==============================================================================
+	/// 같은 모형을 섞는 패스에 한 번 더 그릴 재질. (원본 readBlendedPassMaterial, 그리기 줄의 add_skinned_model 이 비치는 것으로 같이 담는다, SkinMaterial 의 머리카락이 덮어쓴다, 엔진 안쪽)
+	///
+	/// # 돌려줌
+	/// 재질. (없으면 None, 바탕은 늘 None)
+	//==============================================================================
+	#[doc(hidden)]
+	fn read_blended_pass_material(&self) -> Option<&dyn MeshMaterial> {
+		None
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림을 받는 재질인지. (원본 isSubsurfaceScattered, 셰이더가 ShaderPass::Subsurface 를 내는 재질이 덮어쓴다, 그리기 줄이 그 패스에 그릴 것을 고른다, 엔진 안쪽)
+	///
+	/// # 돌려줌
+	/// 받으면 true. (바탕은 늘 false)
+	//==============================================================================
+	#[doc(hidden)]
+	fn is_subsurface_scattered(&self) -> bool {
+		false
+	}
+
+	//==============================================================================
 	/// 굽는 도구가 쓸 재질 값 읽기. (원본 readLightBakeMaterial, LightBakeScene 이 부른다, 처음은 바탕색 흰색을 그대로 튕기는 면이다)
 	/// - 게임이 넓힌 재질은 이 함수를 덮어써 조각이 바꾸는 색과 빛남을 굽기에도 전한다. (유니티 셰이더의 Meta 패스 자리)
 	///
@@ -373,6 +408,26 @@ impl MaterialBase {
 		material_base.id = NEXT_MATERIAL_ID.fetch_add(1, Ordering::Relaxed);
 		material_base.version = Cell::new(0);
 		material_base
+	}
+
+	//==============================================================================
+	/// 다른 재질 바탕의 상태 베끼기. (번호와 셰이더 조각은 그대로, 바뀜 차례 번호는 올린다, 원본 재질의 값을 따라가는 사본이 다시 맞출 때 부른다)
+	//==============================================================================
+	pub(crate) fn copy_state_from(&self, source: &MaterialBase) {
+		self.render_queue.set(source.render_queue.get());
+		self.blend_mode.set(source.blend_mode.get());
+		self.cull_mode.set(source.cull_mode.get());
+		self.depth_test.set(source.depth_test.get());
+		self.depth_write.set(source.depth_write.get());
+		self.depth_compare.set(source.depth_compare.get());
+		self.stencil_state.set(source.stencil_state.get());
+		self.alpha_cutoff.set(source.alpha_cutoff.get());
+		self.keyword_set.replace(source.keyword_set.borrow().clone());
+		self.casts_shadow.set(source.casts_shadow.get());
+		self.receives_shadow.set(source.receives_shadow.get());
+		self.receives_indirect.set(source.receives_indirect.get());
+		self.receives_fog.set(source.receives_fog.get());
+		self.mark_changed();
 	}
 
 	//==============================================================================

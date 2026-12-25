@@ -37,6 +37,7 @@
 //!   모서리 어둠의 키우기 패스가 화소의 자리와 노멀로 캡슐 가림을 곱해 같은 판에 쓴다. 모서리 어둠을 끄고 캡슐만 걸면 같은 판에 캡슐 가림만 쓰는 패스 하나를 그린다. 몸 셰이더는 그대로다.
 //! - 깊이 림: set_depth_rim(&DepthRimSettings { is_enabled, width, threshold, color, strength, light_direction_amount, light_direction }) 로 윤곽 안쪽에 화면에서 일정한 폭의 밝은 테를 깊이 차로 그린다. (기본 꺼짐)
 //!   노멀과 깊이는 모서리 어둠처럼 선의 판을 읽는다. ToonDrawQueue::set_post_process(이것) 이면 줄이 불투명한 것 뒤, 바깥선과 비치는 것 앞에 draw_depth_rim 을 부른다. 합성 프로그램은 그대로다.
+//! - 표면 아래 흐림: set_subsurface_scattering(&SubsurfaceScatteringSettings { is_enabled, scatter_width, falloff_color, strength_color }) 로 피부 재질(SkinMaterial)이 받은 확산 빛만 흐린다. (기본 꺼짐) DrawQueue3D::set_post_process(이것) 이면 줄이 불투명한 몸 바로 뒤에 그린다.
 //! - 화면 공간 반사: set_screen_reflection(&ScreenReflectionSettings { is_enabled, resolution_scale, maximum_steps, thickness, maximum_distance, quantize_steps, edge_fade, maximum_roughness }) 로 화면에 보이는 불투명한 것을 바닥이나 금속에 비춘다. (기본 꺼짐)
 //!   그리기 꼴 screen_reflection 이나 LitMaterial 의 금속과 거칠기가 섞는 몫을 정한다. DrawQueue3D::set_post_process(이것) 이면 줄이 불투명한 것과 하늘 뒤, 깊이 림과 바깥선과 비치는 것 앞에 draw_screen_reflection 을 부른다. 합성 프로그램은 그대로다.
 //! - FXAA 와 대비 적응 샤픈: set_fxaa(켬, 샤픈 세기) 로 켠다. (기본 꺼짐) 켜면 합성을 마친 화면 색을 출력 크기의 RGBA8 판에 그리고 FXAA 패스가 읽어 출력에 쓴다. 끄면 화면과 비용이 그대로다.
@@ -76,6 +77,7 @@ use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFrameb
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
+use crate::graphics3d::subsurfacescatteringpass::{read_subsurface_scattering_settings, SubsurfaceScatteringPass, SubsurfaceScatteringSettings};
 use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
 use crate::graphics3d::toon::toonrenderer::read_ambient_occlusion_color_value;
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
@@ -1677,6 +1679,8 @@ const PREWARM_UNIT_DEPTH_RIM: u32 = 8;
 const PREWARM_UNIT_SCREEN_REFLECTION: u32 = 9;
 /// 재질의 텍스처를 따르는 화면 공간 반사의 패스. (원본 texturedScreenReflection)
 const PREWARM_UNIT_TEXTURED_SCREEN_REFLECTION: u32 = 10;
+/// 표면 아래 흐림의 두 패스. (원본 subsurfaceScattering)
+const PREWARM_UNIT_SUBSURFACE_SCATTERING: u32 = 11;
 
 //==============================================================================
 /// 밝힌 자리. (가운데, 안쪽과 바깥 반지름, 보기와 투영의 역행렬)
@@ -1820,6 +1824,10 @@ pub struct PostProcessStack {
 	is_screen_reflection_drawn: Cell<bool>,
 	/// 화면 공간 반사의 판이 없는 것을 알렸는지. (원본 #isScreenReflectionTargetReported)
 	is_screen_reflection_target_reported: Cell<bool>,
+	/// 표면 아래 흐림 설정. (원본 #subsurfaceScattering)
+	subsurface_scattering: SubsurfaceScatteringSettings,
+	/// 표면 아래 흐림의 판과 패스. (원본 #subsurfaceScatteringPass, 처음 쓸 때 짓는다)
+	subsurface_scattering_pass: Option<SubsurfaceScatteringPass>,
 	/// 색 공간. (원본 #colorSpace, 생성 때 정함, 톤매핑 뒤 화면 색의 곡선, Gamma 는 pow 1 / 2.2, Linear 는 sRGB 표준 곡선)
 	color_space: ColorSpace,
 	/// 이번 프레임의 후처리 뒤 그리기. (원본 #afterPostProcessPassList, end 가 넣은 차례로 부르고 비운다)
@@ -2110,6 +2118,8 @@ impl PostProcessStack {
 			quality_screen_reflection: Cell::new(None),
 			is_screen_reflection_drawn: Cell::new(false),
 			is_screen_reflection_target_reported: Cell::new(false),
+			subsurface_scattering: SubsurfaceScatteringSettings::default(),
+			subsurface_scattering_pass: None,
 			color_space: options.color_space,
 			after_post_process_pass_list: RefCell::new(Vec::new()),
 			after_post_process_framebuffer: Cell::new(None),
@@ -4244,6 +4254,9 @@ impl PostProcessStack {
 		if self.is_screen_reflection_enabled() && options.is_screen_reflection_textured && !self.screen_reflection_effect.as_ref().is_some_and(|effect| effect.is_built(self.screen_reflection.get().resolution_scale < 1.0, true)) {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_TEXTURED_SCREEN_REFLECTION));
 		}
+		if self.is_subsurface_scattering_enabled() && !self.subsurface_scattering_pass.as_ref().is_some_and(|subsurface_scattering_pass| subsurface_scattering_pass.is_built()) {
+			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_SUBSURFACE_SCATTERING));
+		}
 		if self.ambient_occlusion_prepass.is_none() && (is_ambient_occlusion_enabled || is_capsule_occlusion_applied || self.is_depth_rim_enabled() || self.is_screen_reflection_enabled()) && options.is_ambient_occlusion_prepass_drawn {
 			unit_list.push(ShaderProgramKey::create_prewarm_unit(PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS));
 		}
@@ -4317,6 +4330,9 @@ impl PostProcessStack {
 		}
 		if let Some(mut effect) = self.screen_reflection_effect.take() {
 			effect.destroy(gl);
+		}
+		if let Some(mut subsurface_scattering_pass) = self.subsurface_scattering_pass.take() {
+			subsurface_scattering_pass.destroy(gl);
 		}
 		if let Some(mut prepass) = self.ambient_occlusion_prepass.take() {
 			prepass.destroy(gl);
@@ -5018,6 +5034,81 @@ impl PostProcessStack {
 	#[cfg(test)]
 	pub(crate) fn is_depth_rim_target_reported(&self) -> bool {
 		self.is_depth_rim_target_reported.get()
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림 설정. (원본 setSubsurfaceScattering, 살갗에 든 빛이 번져 나오는 것, 피부가 받은 확산 빛만 흐리고 반짝임은 또렷하게 둔다, 기본 꺼짐)
+	/// - 피부 재질(SkinMaterial 의 피부 부위)만 받는다. 재질의 흐림의 몫(set_subsurface_amount x set_subsurface_factor)이 0 이면 받지 않는다. 툰, Lit, Unlit 재질의 화면은 그대로다.
+	/// - 그리기 줄에 맡겨야 한다. (DrawQueue3D::set_post_process) 줄이 불투명한 몸 바로 뒤에 피부만 한 번 더 그려 확산 조도를 받고, 깊이를 보며 흐린 뒤 씬 판에 차이를 더한다. 그래서 하늘, 바깥선, 비치는 것은 흐린 살갗 위에 그려진다.
+	/// - 앞을 가린 것(머리카락, 옷) 뒤의 살갗은 흐림에 들지 않는다. 깊이가 벌어진 곳(코와 뺨 사이)으로는 번지지 않는다.
+	/// - 확산 프로필은 언리얼 Subsurface Profile, 유니티 HDRP Diffusion Profile 자리다. 처음 값은 사람 피부다. 흐리기는 SubsurfaceScatteringEffect 의 분리형 커널이다.
+	/// - 실수 색 씬 판(use_float_color)과 원근 보기에서만 그린다. 아니면 켜도 아무것도 하지 않는다.
+	/// - 비용: 피부를 한 번 더 그리기, 씬 깊이 옮기기 한 번, 씬 판 크기의 패스 셋(흐리기 가로와 세로, 더하기). 받는 재질을 담지 않은 프레임은 하지 않는다. 끄면 화면과 비용이 그대로다.
+	///
+	/// # 인자
+	/// - `subsurface_scattering`: 표면 아래 흐림. (SubsurfaceScatteringSettings::default() 면 끔)
+	///
+	/// # 예제
+	/// 피부 공에 표면 아래 흐림 걸기
+	/// ```rust,no_run
+	/// use vanilla::{Camera3D, DrawQueue3D, Matrix4, PostProcessStack, SkinMaterial, SubsurfaceScatteringSettings, ToonDrawOptions, ToonMesh, ToonRenderer};
+	///
+	/// fn draw_face(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, post_process: &mut PostProcessStack, sphere: &ToonMesh, skin_material: &SkinMaterial, camera: &Camera3D) {
+	/// 	post_process.set_subsurface_scattering(&SubsurfaceScatteringSettings { is_enabled: true, scatter_width: 0.05, ..SubsurfaceScatteringSettings::default() });
+	/// 	assert_eq!(post_process.get_subsurface_scattering().scatter_width, 0.05);
+	/// 	post_process.begin(gl, [0.05, 0.05, 0.08]);
+	/// 	{
+	/// 		let mut queue = DrawQueue3D::new();
+	/// 		queue.set_post_process(Some(&mut *post_process));
+	/// 		queue.add_mesh(sphere, &Matrix4::create_identity(), ToonDrawOptions { mesh_material: Some(skin_material), ..ToonDrawOptions::default() });
+	/// 		queue.draw(gl, renderer, camera);
+	/// 	}
+	/// 	post_process.end(gl, None, [0, 0, 320, 180]);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_subsurface_scattering(&mut self, subsurface_scattering: &SubsurfaceScatteringSettings) {
+		self.subsurface_scattering = read_subsurface_scattering_settings(subsurface_scattering);
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림 설정 반환. (원본 getSubsurfaceScattering)
+	///
+	/// # 돌려줌
+	/// 다듬은 설정.
+	//==============================================================================
+	pub fn get_subsurface_scattering(&self) -> SubsurfaceScatteringSettings {
+		self.subsurface_scattering
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림을 그리는지 반환. (원본 isSubsurfaceScatteringEnabled, 켰고, 폭이 0 보다 크고, 씬 판이 실수 색일 때)
+	///
+	/// # 돌려줌
+	/// 그리면 true.
+	//==============================================================================
+	pub fn is_subsurface_scattering_enabled(&self) -> bool {
+		self.subsurface_scattering.is_enabled && self.subsurface_scattering.scatter_width > 0.0 && self.use_float_color
+	}
+
+	//==============================================================================
+	/// 표면 아래 흐림의 판 열기. (원본 beginSubsurfaceScattering, 그리기 줄이 부른다, 뒤이어 피부를 Subsurface 패스로 그리고 end_subsurface_scattering 을 부른다, 꺼졌거나 직교 보기이거나 판을 짓지 못하면 false)
+	//==============================================================================
+	pub(crate) fn begin_subsurface_scattering(&mut self, gl: &GlContext, projection_matrix: &Matrix4) -> bool {
+		if !self.is_subsurface_scattering_enabled() || projection_matrix.get_elements()[11].abs() < 0.5 {
+			return false;
+		}
+		self.subsurface_scattering_pass.get_or_insert_with(SubsurfaceScatteringPass::default).begin(gl, &self.scene_render_target)
+	}
+
+	//==============================================================================
+	/// 흐려서 씬 판에 더하기. (원본 endSubsurfaceScattering, 그리기 줄이 부른다, begin_subsurface_scattering 이 true 였을 때, projected_height 는 그 투영이 덮는 높이이고 None 이면 씬 판 전체)
+	//==============================================================================
+	pub(crate) fn end_subsurface_scattering(&mut self, gl: &GlContext, projection_matrix: &Matrix4, projected_height: Option<f64>) {
+		let projected_height = projected_height.unwrap_or(f64::from(self.scene_render_target.get_height()));
+		if let Some(subsurface_scattering_pass) = self.subsurface_scattering_pass.as_mut() {
+			subsurface_scattering_pass.end(gl, projection_matrix, projected_height, &self.subsurface_scattering);
+		}
 	}
 
 	//==============================================================================
@@ -5867,6 +5958,9 @@ impl ShaderProgramPrewarmSource for PostProcessStack {
 				PREWARM_UNIT_SCREEN_REFLECTION | PREWARM_UNIT_TEXTURED_SCREEN_REFLECTION => {
 					let is_reduced = self.screen_reflection.get().resolution_scale < 1.0;
 					self.read_screen_reflection_effect().ensure_passes(gl, is_reduced, unit.material_id == PREWARM_UNIT_TEXTURED_SCREEN_REFLECTION);
+				}
+				PREWARM_UNIT_SUBSURFACE_SCATTERING => {
+					self.subsurface_scattering_pass.get_or_insert_with(SubsurfaceScatteringPass::default).ensure_passes(gl);
 				}
 				PREWARM_UNIT_AMBIENT_OCCLUSION_PREPASS => {
 					if let Err(error) = self.get_ambient_occlusion_prepass(gl) {
