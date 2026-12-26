@@ -564,7 +564,9 @@ fn memory_stays_flat_over_a_thousand_frames() {
 	}
 	println!("백 프레임마다의 메모리 (Metal, 프로세스, MB): {:?}", sample_list.iter().map(|(metal_byte_count, process_byte_count)| (metal_byte_count >> 20, process_byte_count >> 20)).collect::<Vec<_>>());
 	// 처음 이백 프레임은 덩어리와 캐시가 자리를 잡는다. 그 뒤로는 늘지 않는다. (운영체제가 재는 폭만 봐준다)
-	let (first, last) = (sample_list[1], sample_list[9]);
+	// 잰 때에 몇 프레임이 겹쳐 도는지에 따라 4 MB 남짓 드나든다. 그래서 앞의 셋과 끝의 셋에서 가장 작은 것끼리 견준다.
+	let read_lowest = |list: &[(usize, usize)]| (list.iter().map(|sample| sample.0).min().unwrap_or(0), list.iter().map(|sample| sample.1).min().unwrap_or(0));
+	let (first, last) = (read_lowest(&sample_list[1..4]), read_lowest(&sample_list[7..]));
 	assert!(last.0 <= first.0 + (1 << 20) && last.1 <= first.1 + (4 << 20), "{:?}", sample_list);
 	assert_eq!(metal.read_resource_counts(), [0, 0, 2, 1, 0, 0, 1]);
 	device.wait_idle();
