@@ -66,9 +66,11 @@ fn convert_query_name_to_variable_name(name: &str) -> String {
 
 //==============================================================================
 /// 화면에 묻는 멀티샘플 표본 수. (품질 항목 screen_msaa_sample_count, 2 보다 작으면 0, 화면 MSAA 길과 상관없이 처음 값으로 짓는다)
+/// - 환경 변수 VANILLA_CAPTURE_SAMPLE_COUNT 가 있으면 그 수다. (검증용, 1 이면 멀티샘플을 바라지 않는다) 그림을 견줄 때 쓴다. 표본을 주는지와 표본의 자리가 드라이버마다 달라 모서리의 짙기가 갈린다.
 //==============================================================================
 pub(crate) fn read_screen_sample_count(engine: &Engine) -> u8 {
-	let sample_count = engine.get_quality_settings().read_values().screen_msaa_sample_count;
+	let chosen_sample_count = std::env::var("VANILLA_CAPTURE_SAMPLE_COUNT").ok().and_then(|value| value.trim().parse::<i32>().ok());
+	let sample_count = chosen_sample_count.unwrap_or_else(|| engine.get_quality_settings().read_values().screen_msaa_sample_count);
 	if sample_count < 2 {
 		return 0;
 	}

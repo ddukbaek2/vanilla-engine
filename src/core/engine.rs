@@ -3212,6 +3212,7 @@ struct GpuThroughputMeasurement {
 /// - VANILLA_CAPTURE_PATH:   저장 경로. "{frame}" 은 프레임 번호로 바뀐다. 예: shots/shot_{frame}.png
 /// - VANILLA_CAPTURE_FRAMES: 저장할 프레임 번호, 쉼표로 여럿. (기본 120, 프레임 번호는 1 에서 시작하고 0 은 첫 프레임으로 본다)
 /// - VANILLA_CAPTURE_EXIT:   1 이면 마지막 저장 뒤 끝낸다.
+/// - VANILLA_CAPTURE_SAMPLE_COUNT: 화면의 표본 수를 정한다. (1 이면 멀티샘플 없이, 드라이버가 다른 두 그림을 견줄 때)
 /// - VANILLA_CAPTURE_SHOW_WINDOW: 1 이면 창을 보인다. (찍기 모드의 데스크탑 창은 기본으로 숨긴다)
 /// - 찍기 모드는 표준 오류에 프레임마다 "Engine: 찍기 진행 프레임 <번호> / <마지막 번호>, <지난 초> 초" 를, 데스크탑은 처음에 GL 렌더러와 판을 남긴다.
 /// - 찍기 모드는 결정적으로 찍게 TimeManager 의 시간이 실제 시각 대신 프레임마다 1/60 초씩 간다. (프레임 번호 x 1000 / 60 밀리초 x 0.001, 원본 ?capture 찍기 모드와 같은 셈)

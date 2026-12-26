@@ -3,7 +3,7 @@
 //! - 지을 것 하나가 자리(BuildSlot) 하나다. 자리는 지을 일을 들고 있다가, 먼저 온 스레드가 그 일을 하고 결과를 담는다. 그래서 같은 것을 두 번 짓지 않는다.
 //! - 그리는 스레드가 아직 시작하지 않은 자리를 기다리면 줄이 돌아오기를 기다리지 않고 스스로 짓는다. 이미 짓는 중인 것만 끝나기를 기다린다.
 //! - 줄은 둘이다. 게임이 청한 것(맡긴 프로그램과 그 파이프라인)이 앞이고, 꾸러미를 보고 미리 짓는 것은 뒤다.
-//! - 스레드 몇 개가 나눠 한다. 첫 일을 받을 때 세운다.
+//! - 스레드 몇 개가 나눠 한다. 첫 일을 받을 때 세운다. 등급은 그리는 스레드보다 한 단계 낮다. (THREAD_PRIORITY_BELOW_NORMAL, 그리는 스레드의 몫을 빼앗지 않는다)
 //! - 일은 장치를 붙들고 있다. 윈도우는 같은 GPU 의 장치를 하나만 두므로, 잃은 장치를 붙든 일이 남아 있으면 새로 지어도 잃은 그 장치를 다시 받는다. 그래서 장치를 버릴 때는 stop 으로 줄을 비우고 하던 일이 끝나기까지 기다린다. (게임을 끄는 때에 드라이버 안에서 짓던 스레드가 끊기지도 않는다)
 //! - 여기의 자리와 줄은 backends/metal/src/worker.rs 와 같은 꼴이다. 다른 것은 스레드의 등급과 stop 뿐이다.
 //==============================================================================
@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 /// 일꾼의 수. (파이프라인 하나가 수십 ms 까지 걸려 여럿이 나눠 짓는다, 그리는 스레드의 몫은 남긴다)
 const WORKER_COUNT: usize = 3;
@@ -226,6 +227,10 @@ impl WorkerPool {
 //==============================================================================
 fn run_builds(shared: &(Mutex<BuildQueue>, Condvar)) {
 	let (queue, is_changed) = shared;
+	// SAFETY: 이 스레드의 등급만 바꾼다. 받지 않으면 보통 등급으로 돈다.
+	unsafe {
+		let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	}
 	loop {
 		let build = {
 			let mut queue = lock(queue);

@@ -5,11 +5,13 @@
 # - 이 기계에는 GPU 가 없어 DirectX 12 는 WARP(윈도우의 소프트웨어 DirectX 12)로 돈다. 그래서 보는 것은 셰이더가 지어지는지, 화면이 같은지까지이고 속도는 보지 않는다.
 # [셰이더] GLon12 대신 셰이더 굽는 도구를 본다. 예제를 GL 로 돌려 적은 셰이더를 윈도우의 dxc 로 DXIL 까지 굽고(해시와 두 단계의 이음은 도구가 본다), 도구의 시험을 dxc 와 함께 돌린다. (tools/shaderbaker/tests/dxil.rs)
 # [장치] 엔진의 DirectX 12 장치(backends/directx12)를 WARP 와 윈도우의 검사 층으로 본다. (와인에서 볼 수 없는 것: 틀린 부름을 말해 주는 검사 층, 진짜 창과 스왑체인, 장치를 잃음)
-# - 시험(단위, 장치, 장면, 2D, 창), 예제를 메사 llvmpipe 의 OpenGL 과 견주기, 창에 뜬 예제의 화면, CPU 시간 표를 한 번에 낸다. 앞의 것이 실패해도 뒤의 것이 돈다.
+# - 시험(단위, 장치, 장면, 2D 와 3D 그리기, 창), 예제를 메사 llvmpipe 의 OpenGL 과 견주기, 장치를 잃었다 되살아난 예제, 창에 뜬 예제의 화면, CPU 시간 표를 한 번에 낸다. 앞의 것이 실패해도 뒤의 것이 돈다.
 # - 시험의 기준 그림은 맥의 OpenGL 로 뜬 것이라 여기서 만들지 못한다. (backends/testscenes) 두 파일을 묶은 tar.gz 를 reference 의 주소에서 받아 reference_hash 로 확인한다.
 #   주소가 없으면 기준이 있어야 하는 시험은 스스로 건너뛰고 그렇다고 적는다. 주소는 로그에 가린다.
-# - 통과는 검사 층의 오류 0, 2D 예제에서 채널 차이 8 을 넘는 화소 0 이다. 3D 예제는 표만 낸다.
-#   메사는 멀티샘플 창의 표본 자리를 판과 위아래로 다르게 두므로 곡선 가장자리에서 넘을 수 있다. 표의 '모서리 밖' 이 0 이면 다른 것은 가장자리의 짙기뿐이다.
+#   기준은 애플 GPU 의 그림이라 다른 GPU 의 자(VANILLA_REFERENCE_LOOSE=1)로 견준다. 텍스처 거르기의 소수 자리와 압축 텍스처를 푸는 반올림이 WARP 와 다르다. (backends/testscenes/src/album.rs)
+# - 예제는 두 쪽 모두 화면의 표본 하나로 찍는다. (VANILLA_CAPTURE_SAMPLE_COUNT=1) 메사 llvmpipe 의 창은 멀티샘플을 주지 않아, 그대로 두면 표본 넷인 DirectX 12 와 모든 모서리가 다르다.
+# - 통과는 검사 층의 오류 0, 약속의 어긋남 0, 2D 예제에서 채널 차이 8 을 넘는 화소가 1% 아래이고 그 가운데 모서리 밖의 것이 0.02% 아래인 것이다. 래스터가 달라 모서리는 한 화소까지 갈린다. 3D 예제는 표만 낸다.
+#   asyncawait 는 견주지 않는다. (CLOCK_EXAMPLES) 애셋을 다 받은 때부터 시간이 가는 장면이라, 읽는 데 걸린 시간에 따라 화면 전환이 한 프레임쯤 어긋난다. 돌려서 검사 층과 약속만 본다.
 #
 # 손으로만 돌린다. (workflow_dispatch)
 name: DirectX 12 확인
@@ -240,6 +242,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       VANILLA_DIRECTX12_ADAPTER: warp
+      VANILLA_REFERENCE_LOOSE: 1
+      CLOCK_EXAMPLES: asyncawait
+      LOST_EXAMPLE: effectgallery
       PLANE_EXAMPLES: quickstart,glyphparity,nodebasics,textshaping,textnodeextras,inputgallery,uigallery,uigallery2,uiscenelayout,engineextras,devtoolsshowcase,windowshowcase,panelayout,blendmodes,effectgallery,misctour,cameratour,scenedocument,asyncawait,loadingshowcase,timelineshowcase,tilemapshowcase,skeleton2d,physics2d
       SPACE_EXAMPLES: toonstyle,toonmaterial,toonfx,toonpost,toonshowcase,toonview,scene3d,toonshading,modelviewer,ancientmountain,neonhorizon,oldface
     defaults:
@@ -345,7 +350,7 @@ jobs:
           VANILLA_PICTURE_FOLDER="$OUT/scenes" cargo test -p vanilla-engine-directx12 --test scenes -- --nocapture 2>&1 | tee "$OUT/logs/test_scenes.log"
           ! grep -E "검사 층 열기 에 실패|검사 층: 오류" "$OUT/logs/test_scenes.log"
 
-      - name: 2D 그리기의 시험 (검사 층)
+      - name: 2D 와 3D 그리기의 시험 (검사 층)
         if: ${{ !cancelled() }}
         timeout-minutes: 30
         env:
@@ -395,6 +400,7 @@ jobs:
         timeout-minutes: 60
         env:
           VANILLA_GRAPHICS_DEVICE: opengl
+          VANILLA_CAPTURE_SAMPLE_COUNT: 1
           VANILLA_CI_CAPTURE_TIMEOUT: 600
         run: |
           examples="${{ inputs.examples }}"
@@ -414,7 +420,9 @@ jobs:
         timeout-minutes: 60
         env:
           VANILLA_DIRECTX12_DEBUG: 1
+          VANILLA_DIRECTX12_BUILD_LOG: 1
           VANILLA_GRAPHICS_DEVICE_CHECK: 1
+          VANILLA_CAPTURE_SAMPLE_COUNT: 1
           VANILLA_CI_CAPTURE_TIMEOUT: 600
         run: |
           mkdir -p "$OUT/plane"
@@ -423,12 +431,13 @@ jobs:
           if [ -z "$examples" ]; then exit 0; fi
           CARGO_TARGET_DIR="$EXAMPLES" node .github/scripts/captureexamples.cjs "$OUT/plane" directx12 "$examples"
 
-      - name: 2D 견주기 (채널 차이 8 을 넘는 화소가 없어야 한다)
+      - name: 2D 견주기 (채널 차이 8 을 넘는 화소가 1% 아래, 모서리 밖은 0.02% 아래)
         if: ${{ !cancelled() }}
         run: |
           for example in ${PLANE_EXAMPLES//,/ }; do cp "$OUT/shots/opengl_${example}"_*.png "$OUT/plane/" 2> /dev/null || true; done
           if ! ls "$OUT"/plane/opengl_*.png > /dev/null 2>&1; then echo "견줄 2D 예제가 없다"; exit 0; fi
-          node .github/scripts/comparecaptures.cjs "$OUT/plane" opengl directx12 "$PLANE_EXAMPLES" | tee "$OUT/logs/compare_plane.log"
+          strict=$(node -e 'const clock = process.argv[2].split(","); console.log(process.argv[1].split(",").filter((name) => !clock.includes(name)).join(","))' "$PLANE_EXAMPLES" "$CLOCK_EXAMPLES")
+          node .github/scripts/comparecaptures.cjs "$OUT/plane" opengl directx12 "$strict" 0.01 0.0002 | tee "$OUT/logs/compare_plane.log"
 
       - name: 검사 층과 약속의 검사에 걸린 것 (2D 예제)
         if: ${{ !cancelled() }}
@@ -437,9 +446,27 @@ jobs:
           if grep -l "끼운 그래픽 장치로 시작하지 못해" "$OUT"/plane/directx12_*.log; then echo "::error::DirectX 12 로 돌지 않은 예제가 있다."; exit 1; fi
           grep -hE "검사 층" "$OUT"/plane/directx12_*.log | sort | uniq -c | sort -rn | head -60 | tee "$OUT/logs/debug_plane.log" || true
           grep -E "그래픽 장치 검사: |그래픽 장치 검사\] 어긋" "$OUT"/plane/directx12_*.log | sed 's#.*/directx12_##' | tee "$OUT/logs/check_plane.log" || true
+          # 그리는 스레드가 파이프라인을 짓거나 기다린 것. (꾸러미에 적힌 것을 미리 짓는다. 이 기계는 느려 첫 프레임까지 다 짓지 못할 수 있어 수만 적는다)
+          for log in "$OUT"/plane/directx12_*.log; do echo "$(basename "$log" .log | sed 's/directx12_//'): 멈춘 파이프라인 $(grep -c '그리는 스레드가 파이프라인' "$log" || true)"; done | tee "$OUT/logs/build_plane.log"
           ! grep -E "검사 층 열기 에 실패|검사 층: 오류|어긋남 [1-9]" "$OUT/logs/debug_plane.log" "$OUT/logs/check_plane.log"
 
-      - name: 창에 내기의 시험 (숨긴 창)
+      # 예순 번째 프레임에서 장치를 진짜로 잃게 하고, 잃지 않은 그림과 견준다. (엔진이 같은 창으로 새 장치를 짓고 자원을 다시 짓는다)
+      # 3D 예제는 스스로 지은 렌더러와 메시를 다시 짓지 않아 여기 쓰지 못한다. (게임의 몫이다, GraphicContextEvent::Restored)
+      - name: 장치를 잃었다 되살아난 예제 (DirectX 12)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          VANILLA_CAPTURE_SAMPLE_COUNT: 1
+          VANILLA_CI_CAPTURE_TIMEOUT: 240
+        run: |
+          examples="${{ inputs.examples }}"
+          if [ -n "$examples" ] && [[ ",$examples," != *",$LOST_EXAMPLE,"* ]]; then echo "고른 예제에 없다"; exit 0; fi
+          CARGO_TARGET_DIR="$EXAMPLES" node .github/scripts/captureexamples.cjs "$OUT/lost" kept "$LOST_EXAMPLE"
+          VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=60 CARGO_TARGET_DIR="$EXAMPLES" node .github/scripts/captureexamples.cjs "$OUT/lost" lost "$LOST_EXAMPLE"
+          grep "새 그래픽 장치를 끼우고" "$OUT/lost/lost_$LOST_EXAMPLE.log"
+          node .github/scripts/comparecaptures.cjs "$OUT/lost" kept lost "$LOST_EXAMPLE" | tee "$OUT/logs/compare_lost.log"
+
+      - name: 창에 내기의 시험 (숨긴 창, 장치를 잃음)
         if: ${{ !cancelled() }}
         timeout-minutes: 10
         env:
@@ -493,6 +520,7 @@ jobs:
         continue-on-error: true
         env:
           VANILLA_GRAPHICS_DEVICE_CHECK: 1
+          VANILLA_CAPTURE_SAMPLE_COUNT: 1
           VANILLA_CI_CAPTURE_TIMEOUT: 900
         run: |
           examples=$(node -e 'const pick = process.argv[1].split(",").filter(Boolean); console.log(process.argv[2].split(",").filter((name) => pick.length === 0 || pick.includes(name)).join(","))' "${{ inputs.examples }}" "$SPACE_EXAMPLES")
