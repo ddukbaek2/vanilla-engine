@@ -18,8 +18,8 @@ use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::CompressedTextureFormat;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation};
-#[cfg(not(target_arch = "wasm32"))]
 use std::hash::{Hash, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
 
 //==============================================================================

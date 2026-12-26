@@ -5,6 +5,7 @@
 //! - GL 이 오류를 내고 무시하는 인자를 받으면 앞의 값을 그대로 둔다. 없는 이름이나 지운 이름을 묶는 것도 같다.
 //! - 자원을 짓고 쓰는 앞단 함수가 GL 에서 바꾸는 묶음(올린 텍스처는 지금 유닛에, 지은 판은 그리기에 묶인 채 남는 것 같은)도 같게 기억한다. 엔진과 게임이 보는 상태가 지금 길과 다르지 않게 한다.
 //! - 밖에서 부르는 함수는 모두 #[cold] 와 #[inline(never)] 다. 부르는 상태 함수가 커져 OpenGL 을 바로 부르는 길에서 펼쳐지지 못하면 한 번에 2 ~ 4 ns 늦어진다.
+//! - 스레드는 앞단을 얻는 자리(expect_parts)에서 부름마다 한 번 본다. 그리기 하나가 쓰는 묶음과 고정 상태는 한 번에 읽는다(find_draw_binding, read_fixed_state). 값마다 상태 함수를 부르면 그때마다 스레드를 다시 본다. (맥에서 낱장 2D 그리기의 엔진 몫의 16% 가 그것이었다)
 //! - 값이 정말 바뀔 때만 앞단에 바뀐 갈래를 알린다. (DrawContext::mark_changed) 같은 값을 다시 거는 그리기는 앞단이 아무것도 견주지 않는다.
 //==============================================================================
 use super::{find_bound_framebuffer, GlDrawBufferList, GlFacePair, GlStateCache, GlStencilState, GlUniformBlockBinding, BLEND_EQUATION_LIST, BLEND_FACTOR_LIST, REMEMBERED_DRAW_BUFFER_COUNT, TEXTURE_TARGET_LIST};
