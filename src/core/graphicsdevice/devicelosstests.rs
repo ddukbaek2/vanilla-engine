@@ -191,6 +191,23 @@ fn recovery_gives_up_with_a_reason() {
 }
 
 //==============================================================================
+/// 지어지기는 해도 곧바로 다시 잃는 장치는 되살아난 것으로 치지 않아, 짓고 잃기를 끝없이 되풀이하지 않는다.
+//==============================================================================
+#[test]
+fn recovery_gives_up_on_devices_lost_right_away() {
+	let mut platform = TestPlatform::new();
+	platform.lose_device();
+	platform.run_frame(|| unreachable!("아직 잃은 것을 모른다")).expect("프레임");
+	let restored_count = (0..DEVICE_RETRY_LIMIT * 2).take_while(|_| platform.run_frame(|| {
+		let device = create_device();
+		assert!(device.lose_device());
+		Ok(device)
+	}).is_ok()).count();
+	assert_eq!(restored_count as u32, DEVICE_RETRY_LIMIT);
+	assert_eq!(platform.event_list.borrow().len() as u32, DEVICE_RETRY_LIMIT * 2 + 1);
+}
+
+//==============================================================================
 /// 앞 장치와 잃은 동안의 손잡이를 어디에 넘겨도 멈추지 않고, 번호가 같은 새 자원을 건드리지 않는다.
 //==============================================================================
 #[test]

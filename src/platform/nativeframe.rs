@@ -26,6 +26,8 @@ mod renderscaler;
 const DEVICE_RETRY_DURATION: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(1) };
 /// 다시 지어 보는 수의 끝. (2 분 남짓, 시계가 아니라 수로 세어 컴퓨터가 잠든 시간은 들지 않는다)
 pub(crate) const DEVICE_RETRY_LIMIT: u32 = 120;
+/// 되살린 장치가 이만큼 버텨야 되살아난 것으로 친다. (그 안에 다시 잃으면 사이를 두고 앞의 수를 이어 센다)
+const DEVICE_STABLE_DURATION: Duration = Duration::from_secs(5);
 /// 그릴 장치가 없는 동안 한 프레임의 시간. (화면이 걸음을 맞춰 주지 않는다)
 const LOST_FRAME_DURATION: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_micros(16_667) };
 
@@ -139,6 +141,8 @@ struct DeviceRecovery {
 	next_attempt_instant: Instant,
 	/// 앞 프레임의 때. (그리지 않는 동안의 걸음을 맞춘다)
 	last_frame_instant: Instant,
+	/// 되살린 때. (되살리는 중이면 없다)
+	restored_instant: Option<Instant>,
 }
 
 //==============================================================================
@@ -157,7 +161,7 @@ pub(crate) struct NativeFrame {
 	applied_client_size: Option<(f64, f64)>,
 	/// 화면 안의 캔버스 자리. (물리 픽셀 [왼쪽, 위, 가로, 세로], 위 왼쪽 원점)
 	canvas_physical_rect: [i32; 4],
-	/// 잃은 그래픽 장치를 되살리는 중이면 그 기억.
+	/// 잃은 그래픽 장치를 되살리는 중이거나 되살린 기억. (한 번도 잃지 않았으면 없다)
 	device_recovery: Option<DeviceRecovery>,
 }
 
@@ -297,6 +301,7 @@ impl NativeFrame {
 	/// 잃은 그래픽 장치 되살리기. (프레임 머리에서 begin_device_frame 앞에 늘 부른다, 잃지 않았으면 하는 일이 없다)
 	/// - 처음 알았을 때 게임에 GraphicContextEvent::Lost 를 알리고 바로 한 번 지어 본다. 지어지면 엔진의 자원을 다시 짓고 Restored 를 알린다. 지어지지 않으면 DEVICE_RETRY_DURATION 마다 다시 해 본다.
 	/// - 그동안 창과 입력과 소리와 씬의 갱신은 그대로 돌고 그리지만 않는다. (웹에서 컨텍스트를 잃은 동안과 같다)
+	/// - 지어지기는 해도 곧바로 다시 잃는 장치(DEVICE_STABLE_DURATION)는 되살아난 것으로 치지 않는다. 쉬지 않고 짓고 잃기를 되풀이하지 않게 사이를 두고 이어 센다.
 	/// - DEVICE_RETRY_LIMIT 번을 넘게 되지 않으면 까닭을 준다. 부르는 쪽이 게임을 끝낸다. OpenGL 로 물러서지 않는 까닭은 둘이다. 같은 드라이버의 OpenGL 도 그때 되지 않고, 화면 판을 한 번 붙인 창에는 OpenGL 이 다시 그리지 못하는 API 가 있다. (DirectX 12 의 flip 모델)
 	///
 	/// # 인자
@@ -311,17 +316,25 @@ impl NativeFrame {
 			return Ok(());
 		}
 		let now = Instant::now();
-		if self.device_recovery.is_none() {
+		let is_recovering = self.device_recovery.as_ref().is_some_and(|device_recovery| device_recovery.restored_instant.is_none());
+		if !is_recovering {
 			engine_runner.handle_context_lost();
 			// 늘이개와 남기개의 GPU 자원도 사라졌다. 쓸 때 다시 짓는다.
 			self.render_scaler = None;
 			self.preserved_drawing_buffer = None;
+			let unstable_recovery = self.device_recovery.take().filter(|device_recovery| device_recovery.restored_instant.is_some_and(|restored_instant| now.duration_since(restored_instant) < DEVICE_STABLE_DURATION));
+			let failure_count = unstable_recovery.map_or(0, |device_recovery| device_recovery.failure_count + 1);
+			if failure_count >= DEVICE_RETRY_LIMIT {
+				return Err(format!("그래픽 장치를 {} 번 되살려 보았으나 곧바로 다시 잃었습니다.", failure_count));
+			}
+			let next_attempt_instant = if failure_count == 0 { now } else { now + DEVICE_RETRY_DURATION };
+			self.device_recovery = Some(DeviceRecovery { failure_count, next_attempt_instant, last_frame_instant: now, restored_instant: None });
 		}
-		let device_recovery = self.device_recovery.get_or_insert(DeviceRecovery { failure_count: 0, next_attempt_instant: now, last_frame_instant: now });
+		let device_recovery = self.device_recovery.as_mut().expect("위에서 넣은 기억");
 		if now >= device_recovery.next_attempt_instant {
 			engine_runner.discard_lost_device();
 			let Err(error) = create_device().and_then(|device| engine_runner.replace_lost_device(wrap_checked_device(device))) else {
-				self.device_recovery = None;
+				device_recovery.restored_instant = Some(Instant::now());
 				return Ok(());
 			};
 			device_recovery.failure_count += 1;
