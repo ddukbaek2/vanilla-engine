@@ -81,7 +81,27 @@ mod quicktable;
 mod slottable;
 mod texture;
 mod vertexinput;
+// 바깥 플랫폼에는 창을 주는 요청이 없어 짓지 않는다.
+#[cfg_attr(vanilla_external_platform, allow(dead_code))]
+mod window;
 mod worker;
 
 pub use device::DirectX12Device;
 pub use monitor::{DirectX12CallCounts, DirectX12Monitor};
+
+//==============================================================================
+/// 게임을 DirectX 12 로 그리게 하기. (Engine::new 보다 먼저, 주 스레드에서 한 번 부른다)
+/// - 창을 지은 뒤 `DirectX12Device::new_for_window` 를 부르게 맡긴다. 짓지 못하면 까닭을 표준 오류에 적고 OpenGL 로 그린다.
+///
+/// # 예제
+/// 게임의 시작 파일
+/// ```rust,no_run
+/// #[cfg(target_os = "windows")]
+/// vanilla_directx12::install();
+/// let engine = vanilla::Engine::new(vanilla::EngineConfiguration::new());
+/// ```
+//==============================================================================
+#[cfg(not(vanilla_external_platform))]
+pub fn install() {
+	vanilla::install_graphics_device(|request| Ok(Box::new(DirectX12Device::new_for_window(request)?)));
+}

@@ -300,6 +300,20 @@ impl DeviceState {
 	}
 
 	//==============================================================================
+	/// 읽을 한 장. (화면이 멀티샘플이면 표본 하나로 푼 색)
+	//==============================================================================
+	fn find_source_attachment(&mut self, source: Option<RenderTargetHandle>, color_index: Option<usize>) -> Option<TargetAttachment> {
+		match (source, color_index) {
+			(None, Some(0)) => {
+				self.find_screen_color()
+			}
+			_ => {
+				self.find_attachment(source, color_index)
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 텍스처의 한 장을 판에 붙은 것의 꼴로. (모르는 텍스처면 None)
 	//==============================================================================
 	pub(crate) fn create_texture_attachment(&mut self, texture: TextureHandle, level: u32, layer: u32) -> Result<Option<TargetAttachment>, String> {
@@ -321,7 +335,7 @@ impl DeviceState {
 			self.is_screen_used = true;
 		}
 		if descriptor.is_color {
-			let source = self.find_attachment(descriptor.source, Some(descriptor.source_attachment_index));
+			let source = self.find_source_attachment(descriptor.source, Some(descriptor.source_attachment_index));
 			let target = self.find_attachment(descriptor.target, Some(descriptor.target_attachment_index));
 			if let (Some(source), Some(target)) = (source, target) {
 				self.copy_plane(PlaneCopy { source, source_rect: descriptor.source_rect, target, target_rect: descriptor.target_rect, is_linear: descriptor.is_linear }, true, false);
@@ -439,7 +453,7 @@ impl DeviceState {
 	//==============================================================================
 	/// 색 한 장을 통째로 풀기. (크기와 형식이 같은 한 장에)
 	//==============================================================================
-	fn resolve_color(&mut self, source: &TargetAttachment, target: &TargetAttachment) {
+	pub(crate) fn resolve_color(&mut self, source: &TargetAttachment, target: &TargetAttachment) {
 		self.commands.transition(&source.resource, source.select(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE, false);
 		self.commands.transition(&target.resource, target.select(), D3D12_RESOURCE_STATE_RESOLVE_DEST, false);
 		let list = self.commands.open_ready_main();
@@ -482,6 +496,29 @@ impl DeviceState {
 			self.copy_region(&target, whole_rect, &copy.target, [0, 0]);
 		}
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 다 그린 화면을 위아래로 돌려 창의 버퍼에 그리고, 버퍼를 넘길 수 있는 상태로 두기.
+	/// - 화면은 첫 행이 아래이고 창의 버퍼는 첫 행이 위다. 화소마다 그대로 옮긴다.
+	///
+	/// # 인자
+	/// - `screen`: 화면의 색. (표본 하나, 버퍼와 같은 크기)
+	/// - `window_buffer`: 창의 버퍼.
+	/// - `is_kept`: 그린 버퍼의 사본을 남기는지. (시험용)
+	///
+	/// # 돌려줌
+	/// 남긴 사본. 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn draw_window_buffer(&mut self, screen: TargetAttachment, window_buffer: &TargetAttachment, is_kept: bool) -> Result<Option<TargetAttachment>, String> {
+		let [width, height] = screen.size.map(|length| length as i32);
+		self.draw_plane_copy(&PlaneCopy { source: screen, source_rect: [0, height, width, 0], target: window_buffer.clone(), target_rect: [0, 0, width, height], is_linear: false })?;
+		let kept_copy = if is_kept { Some(self.create_scratch(window_buffer.format, window_buffer.size)?) } else { None };
+		if let Some(kept_copy) = &kept_copy {
+			self.copy_region(window_buffer, [0, 0, width, height], kept_copy, [0, 0]);
+		}
+		self.commands.transition(&window_buffer.resource, window_buffer.select(), D3D12_RESOURCE_STATE_PRESENT, false);
+		Ok(kept_copy)
 	}
 
 	//==============================================================================
@@ -543,7 +580,7 @@ impl DeviceState {
 	/// 판의 네모를 텍스처로 옮기기. (판 밖은 옮기지 않는다)
 	//==============================================================================
 	pub(crate) fn copy_target(&mut self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
-		let Some(source) = self.find_attachment(source, Some(0)) else {
+		let Some(source) = self.find_source_attachment(source, Some(0)) else {
 			return;
 		};
 		let Some(target) = self.create_texture_attachment(texture, region.level, region.layer).unwrap_or_else(|error| panic!("{}", error)) else {
@@ -594,7 +631,7 @@ impl DeviceState {
 	/// 판의 네모를 기다려 읽기.
 	//==============================================================================
 	pub(crate) fn read_target_bytes(&mut self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
-		let [left, bottom, width, height] = rect;
+		let [_, _, width, height] = rect;
 		if format.is_depth() || matches!(format, TextureFormat::Compressed(_, _)) {
 			return Err(format!("GraphicsDevice::read_target: {:?} 의 바이트로는 읽지 못합니다.", format));
 		}
@@ -606,9 +643,18 @@ impl DeviceState {
 		if bytes.len() < byte_count {
 			return Err(format!("GraphicsDevice::read_target: 받을 자리가 모자랍니다. ({} x {} 의 {:?} 에 {} 바이트, 받은 것 {} 바이트)", width, height, format, byte_count, bytes.len()));
 		}
-		let Some(attachment) = self.find_attachment(source, Some(attachment_index)) else {
+		let Some(attachment) = self.find_source_attachment(source, Some(attachment_index)) else {
 			return Err(format!("GraphicsDevice::read_target: 판에 {} 번 색 판이 없습니다.", attachment_index));
 		};
+		self.read_attachment_bytes(&attachment, rect, format, bytes)
+	}
+
+	//==============================================================================
+	/// 한 장의 네모를 기다려 읽기. (네모와 받을 자리는 부르는 쪽이 보았다)
+	//==============================================================================
+	pub(crate) fn read_attachment_bytes(&mut self, attachment: &TargetAttachment, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
+		let [left, bottom, width, _] = rect;
+		let row_byte_count = format.compute_row_byte_count(width as u32);
 		if attachment.sample_count > 1 {
 			return Err(String::from("GraphicsDevice::read_target: 멀티샘플 판은 바로 읽지 못합니다. 풀어서 읽습니다."));
 		}

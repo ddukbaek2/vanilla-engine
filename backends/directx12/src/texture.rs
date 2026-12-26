@@ -261,6 +261,24 @@ impl TextureBuilder {
 	}
 
 	//==============================================================================
+	/// 밖에서 지은 자원을 받아 쥐기. (스왑체인의 버퍼, 색 한 장이고 지금 COMMON 상태인 것)
+	//==============================================================================
+	pub(crate) fn adopt_resource(&self, resource: ID3D12Resource) -> Rc<TextureResource> {
+		Rc::new(TextureResource {
+			resource,
+			is_placed: false,
+			lease: Cell::new(None),
+			level_count: 1,
+			slice_count: 1,
+			plane_count: 1,
+			state_table: RefCell::new(StateTable { uniform: Some(D3D12_RESOURCE_STATE_COMMON), state_list: Vec::new() }),
+			last_use_serial: Cell::new(0),
+			main_use_serial: Cell::new(0),
+			graveyard: self.graveyard.clone(),
+		})
+	}
+
+	//==============================================================================
 	/// 셰이더에 걸 보기 짓기.
 	///
 	/// # 인자

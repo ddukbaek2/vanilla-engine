@@ -16,6 +16,7 @@ use std::rc::Rc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 /// GPU 가 끝내지 않은 묶음의 한도.
@@ -24,6 +25,7 @@ const MAXIMUM_SUBMISSION_COUNT: usize = 24;
 const TIMESTAMP_COUNT: u32 = 512;
 
 /// 명령 목록 하나와 그 메모리.
+#[derive(Clone)]
 struct CommandPair {
 	allocator: ID3D12CommandAllocator,
 	list: ID3D12GraphicsCommandList,
@@ -63,6 +65,8 @@ pub(crate) struct CommandStream {
 	/// 이 묶음에서 먼저 낸 앞 명령.
 	executed_list: Vec<CommandPair>,
 	free_pair_list: Vec<CommandPair>,
+	/// 장치를 잃은 뒤 새 목록 대신 주는 것. (잃은 장치는 목록을 짓지 못한다. 프레임의 나머지를 받아 버리고, 잃었다는 것은 프레임을 닫을 때 알린다)
+	lost_pair: CommandPair,
 	/// 본 명령의 모아 둔 장벽.
 	barrier_list: Vec<D3D12_RESOURCE_BARRIER>,
 	/// 지금 모으는 묶음의 차례. (1 부터)
@@ -96,6 +100,18 @@ fn create_transition(resource: &ID3D12Resource, subresource: u32, before: D3D12_
 }
 
 //==============================================================================
+/// 새 명령 목록과 그 메모리. (열린 채로)
+//==============================================================================
+fn create_pair(device: &ID3D12Device) -> windows::core::Result<CommandPair> {
+	// SAFETY: 막 지은 메모리에 목록 하나만 연다.
+	unsafe {
+		let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+		let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+		Ok(CommandPair { allocator, list })
+	}
+}
+
+//==============================================================================
 /// 지금 상태로 되는지. (읽는 상태들은 겹쳐 가질 수 있다)
 //==============================================================================
 fn is_state_covered(current: D3D12_RESOURCE_STATES, wanted: D3D12_RESOURCE_STATES) -> bool {
@@ -116,6 +132,7 @@ impl CommandStream {
 			let queue: ID3D12CommandQueue = explain("명령 큐 짓기", device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }))?;
 			let fence: ID3D12Fence = explain("펜스 짓기", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
 			let fence_event = explain("펜스의 사건 짓기", CreateEventW(None, false, false, None))?;
+			let lost_pair = explain("명령 목록 짓기", create_pair(device))?;
 			let mut query_heap: Option<ID3D12QueryHeap> = None;
 			let timestamp_frequency = queue.GetTimestampFrequency().unwrap_or(0);
 			if timestamp_frequency > 0 && device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: TIMESTAMP_COUNT, NodeMask: 0 }, &mut query_heap).is_err() {
@@ -133,6 +150,7 @@ impl CommandStream {
 				written_chunk_list: Vec::new(),
 				executed_list: Vec::new(),
 				free_pair_list: Vec::new(),
+				lost_pair,
 				barrier_list: Vec::new(),
 				serial: 1,
 				completed_serial: 0,
@@ -148,6 +166,13 @@ impl CommandStream {
 				timer_list: Vec::new(),
 			})
 		}
+	}
+
+	//==============================================================================
+	/// 명령 큐. (스왑체인이 여기에 넘기기를 적는다)
+	//==============================================================================
+	pub(crate) fn get_queue(&self) -> &ID3D12CommandQueue {
+		&self.queue
 	}
 
 	//==============================================================================
@@ -185,31 +210,38 @@ impl CommandStream {
 	//==============================================================================
 	fn open_pair(&mut self) -> CommandPair {
 		add_count(&self.monitor.list_count, 1);
-		// SAFETY: 쉬는 목록은 GPU 가 다 끝낸 것이다.
-		unsafe {
-			if let Some(pair) = self.free_pair_list.pop() {
-				let result = pair.allocator.Reset().and_then(|_| pair.list.Reset(&pair.allocator, None));
-				self.check_result("명령 목록 다시 열기", result);
+		if let Some(pair) = self.free_pair_list.pop() {
+			// SAFETY: 쉬는 목록은 GPU 가 다 끝낸 것이다.
+			let result = unsafe { pair.allocator.Reset().and_then(|_| pair.list.Reset(&pair.allocator, None)) };
+			if self.check_result("명령 목록 다시 열기", result).is_some() {
 				return pair;
 			}
-			let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap_or_else(|error| panic!("DirectX 12 장치: 명령 메모리를 짓지 못했습니다. ({})", error));
-			let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap_or_else(|error| panic!("DirectX 12 장치: 명령 목록을 짓지 못했습니다. ({})", error));
-			CommandPair { allocator, list }
 		}
+		else {
+			let result = create_pair(&self.device);
+			if let Some(pair) = self.check_result("명령 목록 짓기", result) {
+				return pair;
+			}
+		}
+		assert!(self.is_device_lost, "DirectX 12 장치: 명령 목록을 열지 못했습니다. 메모리가 모자랍니다.");
+		self.lost_pair.clone()
 	}
 
 	//==============================================================================
-	/// 실패를 적고 세기. (장치를 잃었으면 그 까닭도)
+	/// 실패를 적고 세기. (장치를 잃었으면 그 까닭도, 잃은 뒤의 실패는 모두 그 탓이라 다시 적지 않는다)
 	//==============================================================================
-	fn check_result<T>(&mut self, what: &str, result: windows::core::Result<T>) -> Option<T> {
+	pub(crate) fn check_result<T>(&mut self, what: &str, result: windows::core::Result<T>) -> Option<T> {
 		match result {
 			Ok(value) => {
 				Some(value)
 			}
 			Err(error) => {
-				add_count(&self.monitor.error_count, 1);
-				eprintln!("DirectX 12 장치: {} 에 실패했습니다. ({:#010x} {})", what, error.code().0, error.message());
-				self.check_removed();
+				if !self.is_device_lost {
+					add_count(&self.monitor.error_count, 1);
+					eprintln!("DirectX 12 장치: {} 에 실패했습니다. ({:#010x} {})", what, error.code().0, error.message());
+					self.check_removed();
+					self.is_device_lost |= [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&error.code());
+				}
 				None
 			}
 		}

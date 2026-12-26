@@ -15,6 +15,7 @@ use crate::quads::QuadRenderer;
 use crate::slottable::SlotTable;
 use crate::texture::{read_layer_count, read_level_size, ResourcePlan, SurfaceRecord, TargetAttachment, TextureBuilder, TextureRecord, TextureResource};
 use crate::vertexinput::{check_vertex_input_descriptor, BufferMemory, BufferRecord, VertexInputRecord, VertexLayout, VertexLayoutTable};
+use crate::window::WindowOutput;
 use crate::worker::{BuildSlot, WorkerPool};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -34,9 +35,9 @@ use windows::Win32::Graphics::Dxgi::*;
 const FRAME_COUNT_IN_FLIGHT: usize = 3;
 /// 비어 있는 유니폼 블록과 정점 버퍼에 거는 0 의 바이트. (유니폼 블록 하나의 한도)
 const ZERO_BYTE_COUNT: usize = 64 * 1024;
-/// 화면 대신 그리는 판의 색 형식.
+/// 화면으로 그리는 판의 색 형식.
 const SCREEN_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
-/// 화면 대신 그리는 판의 깊이 형식.
+/// 화면으로 그리는 판의 깊이 형식.
 const SCREEN_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24Stencil8;
 
 /// 묶은 것이 없는 샘플러에 거는 것의 열쇠. (꼴의 번호, 값의 타입, 깊이 견주기)
@@ -143,12 +144,20 @@ pub(crate) struct DeviceState {
 	pub(crate) target_table: SlotTable<TargetRecord>,
 	pub(crate) program_table: SlotTable<ProgramRecord>,
 	timer_table: SlotTable<()>,
-	/// 화면 대신 그리는 판. (첫 행이 아래라 화면에 낼 때 위아래를 돌린다)
+	/// 화면으로 그리는 판. (첫 행이 아래라 창에 낼 때 위아래를 돌린다)
 	screen: Option<TargetRecord>,
+	/// 화면의 표본 수.
+	screen_sample_count: u32,
+	/// 화면이 멀티샘플일 때 표본 하나로 푼 색.
+	screen_resolve: Option<TargetAttachment>,
+	/// 푼 색이 지금의 화면과 같은지.
+	pub(crate) is_screen_resolved: bool,
 	/// 이 프레임에 화면을 쓴 적이 있는지. (쓴 프레임만 화면을 넘긴다)
 	pub(crate) is_screen_used: bool,
 	/// 낸 프레임마다의 마지막 차례.
 	frame_serial_list: VecDeque<u64>,
+	/// 창에 내는 것. (창 없이 지었으면 None)
+	window: Option<WindowOutput>,
 	pub(crate) pass: PassState,
 }
 
@@ -256,25 +265,106 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 화면 대신 그리는 판 짓기. (크기가 같으면 그대로)
+	/// 화면으로 그리는 판 짓기. (크기가 같으면 그대로)
 	//==============================================================================
 	fn prepare_screen(&mut self, screen_size: [u32; 2]) -> Result<(), String> {
 		if screen_size.contains(&0) {
-			self.screen = None;
+			(self.screen, self.screen_resolve) = (None, None);
 			return Ok(());
 		}
 		if self.screen.as_ref().is_some_and(|screen| screen.size == screen_size) {
 			return Ok(());
 		}
-		let mut create = |label: &str, format: TextureFormat| {
-			let resource = self.builder.create_resource(label, &ResourcePlan { format, shape: TextureShape::Flat, size: screen_size, level_count: 1, sample_count: 1, is_target: true })?;
+		// 앞 크기의 것을 먼저 놓는다. (크기를 바꾸는 동안 두 벌을 쥐지 않게)
+		(self.screen, self.screen_resolve) = (None, None);
+		let mut create = |label: &str, format: TextureFormat, sample_count: u32| {
+			let resource = self.builder.create_resource(label, &ResourcePlan { format, shape: TextureShape::Flat, size: screen_size, level_count: 1, sample_count, is_target: true })?;
 			self.commands.initialize_target(&resource);
-			self.builder.create_attachment(&resource, format, screen_size, 1, 0, 0, None, true)
+			self.builder.create_attachment(&resource, format, screen_size, sample_count, 0, 0, None, true)
 		};
-		let color = create("vanilla-engine 화면", SCREEN_COLOR_FORMAT)?;
-		let depth_stencil = create("vanilla-engine 화면의 깊이", SCREEN_DEPTH_FORMAT)?;
+		let sample_count = self.screen_sample_count;
+		let color = create("vanilla-engine 화면", SCREEN_COLOR_FORMAT, sample_count)?;
+		let depth_stencil = create("vanilla-engine 화면의 깊이", SCREEN_DEPTH_FORMAT, sample_count)?;
+		if sample_count > 1 {
+			self.screen_resolve = Some(create("vanilla-engine 푼 화면", SCREEN_COLOR_FORMAT, 1)?);
+			self.is_screen_resolved = false;
+		}
 		self.screen = Some(TargetRecord::new(vec![Some(color)], Some(depth_stencil)));
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 화면의 색. (표본 하나, 멀티샘플이면 푼 것이고 앞서 푼 뒤에 그린 것이 있으면 지금 푼다)
+	//==============================================================================
+	pub(crate) fn find_screen_color(&mut self) -> Option<TargetAttachment> {
+		let color = self.screen.as_ref()?.color_list.first().cloned().flatten()?;
+		let Some(resolved_color) = self.screen_resolve.clone() else {
+			return Some(color);
+		};
+		if !self.is_screen_resolved {
+			self.is_screen_resolved = true;
+			self.resolve_color(&color, &resolved_color);
+		}
+		Some(resolved_color)
+	}
+
+	//==============================================================================
+	/// 창의 버퍼를 화면의 크기에 맞추기. (프레임 머리에서, GPU 가 버퍼를 다 쓸 때까지 기다린다)
+	//==============================================================================
+	fn follow_window(&mut self, screen_size: [u32; 2]) -> Result<(), DeviceError> {
+		let Some(mut window) = self.window.take_if(|window| window.needs_resize(screen_size)) else {
+			return Ok(());
+		};
+		// 버퍼를 쓰는 명령이 끝나고 버퍼를 쥔 것이 하나도 없어야 스왑체인이 크기를 바꾼다. 놓은 버퍼는 무덤에 들어가 있어, 기다린 뒤에 놓고 한 번 더 거둔다.
+		let serial = self.submit_commands();
+		self.commands.wait_for(serial);
+		window.release_buffers();
+		self.commands.collect();
+		let result = window.resize_buffers(screen_size);
+		let is_resized = self.commands.check_result("스왑체인의 크기 바꾸기", result).is_some();
+		let result = if is_resized { window.reopen_buffers(&mut self.builder) } else { Ok(()) };
+		self.window = Some(window);
+		if self.commands.is_device_lost() {
+			return Err(DeviceError::DeviceLost);
+		}
+		if let Err(error) = &result {
+			eprintln!("{}", error);
+		}
+		if is_resized && result.is_ok() { Ok(()) } else { Err(DeviceError::ScreenOutdated) }
+	}
+
+	//==============================================================================
+	/// 다 그린 화면을 창의 버퍼에 옮기는 명령 적기.
+	///
+	/// # 돌려줌
+	/// 옮겼으면 true. (명령을 낸 뒤에 넘긴다) 창 없이 지었거나 넘길 수 없는 창이면 false.
+	//==============================================================================
+	fn draw_to_window(&mut self) -> Result<bool, String> {
+		let Some(screen_size) = self.screen.as_ref().map(|screen| screen.size) else {
+			return Ok(false);
+		};
+		let Some((window_buffer, is_kept)) = self.window.as_mut().and_then(|window| window.find_next_buffer(screen_size).map(|window_buffer| (window_buffer, window.is_presented_kept))) else {
+			return Ok(false);
+		};
+		let Some(screen_color) = self.find_screen_color() else {
+			return Ok(false);
+		};
+		let presented_copy = self.draw_window_buffer(screen_color, &window_buffer, is_kept)?;
+		if let Some(window) = &mut self.window {
+			window.presented_copy = presented_copy;
+		}
+		Ok(true)
+	}
+
+	//==============================================================================
+	/// 옮겨 둔 버퍼를 창에 넘기기.
+	//==============================================================================
+	fn present_window(&mut self) -> bool {
+		let Some(window) = &mut self.window else {
+			return false;
+		};
+		let result = window.present();
+		self.commands.check_result("화면 넘기기", result).is_some()
 	}
 
 	//==============================================================================
@@ -299,7 +389,7 @@ impl DeviceState {
 
 //==============================================================================
 /// DirectX 12 그래픽 장치.
-/// - 엔진의 GlContext 에 끼운다. 창에 내는 길은 아직 없어, 화면(target 이 None)에 그린 것은 안의 텍스처에 남는다.
+/// - 게임은 `vanilla_directx12::install` 로 끼운다. 창 없이(`new`, `new_with_library`) 지으면 화면(target 이 None)에 그린 것이 안의 텍스처에만 남는다. (시험과 도구)
 ///
 /// # 예제
 /// ```rust,no_run
@@ -464,12 +554,118 @@ impl DirectX12Device {
 			program_table: SlotTable::new(),
 			timer_table: SlotTable::new(),
 			screen: None,
+			screen_sample_count: 1,
+			screen_resolve: None,
+			is_screen_resolved: false,
 			is_screen_used: false,
 			frame_serial_list: VecDeque::new(),
+			window: None,
 			pass: PassState::new(),
 			device: device.clone(),
 		};
 		Ok(DirectX12Device { limits: read_limits(&device, state.commands.has_timer()), adapter_name, device, support_table: RefCell::default(), state: RefCell::new(state) })
+	}
+
+	//==============================================================================
+	/// 창에 내는 장치 생성. (install_graphics_device 에 준 함수가 받은 것으로)
+	/// - 셰이더는 `ShaderPackLibrary::find_installed` 가 찾는 꾸러미의 것이다. (환경 변수 VANILLA_SHADER_PACK, 실행 파일 옆과 지금 폴더의 shaders.shaderpack)
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	///
+	/// # 돌려줌
+	/// 장치. 윈도우의 창이 아니거나, 꾸러미도 굽는 도구도 없거나, DirectX 12 를 쓸 수 없으면 까닭. (엔진이 OpenGL 로 그린다)
+	///
+	/// # 예제
+	/// 게임의 시작 파일에서 (한 줄로 하는 것은 `vanilla_directx12::install`)
+	/// ```rust,no_run
+	/// use vanilla_directx12::DirectX12Device;
+	///
+	/// vanilla::install_graphics_device(|request| Ok(Box::new(DirectX12Device::new_for_window(request)?)));
+	/// ```
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window(request: &vanilla::GraphicsDeviceRequest) -> Result<DirectX12Device, String> {
+		DirectX12Device::new_for_window_with_library(request, ShaderPackLibrary::find_installed(ShaderTarget::Dxil)?)
+	}
+
+	//==============================================================================
+	/// 셰이더를 찾을 곳을 정해 창에 내는 장치 생성. (꾸러미를 게임의 파일 꼴에 넣어 두었을 때)
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	/// - `library`: 셰이더를 찾을 곳. (표적은 DXIL)
+	///
+	/// # 돌려줌
+	/// 장치. 윈도우의 창이 아니거나 DirectX 12 를 쓸 수 없으면 까닭.
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window_with_library(request: &vanilla::GraphicsDeviceRequest, library: ShaderPackLibrary) -> Result<DirectX12Device, String> {
+		let vanilla::NativeWindowHandle::Windows { window, .. } = request.window_handle else {
+			return Err(format!("DirectX 12 장치: 윈도우의 창이 아닙니다. ({:?})", request.window_handle));
+		};
+		let mut device = DirectX12Device::new_with_library(library)?;
+		let supports = |sample_count: u32| [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT_S8X24_UINT].into_iter().all(|format| supports_sample_count(&device.device, format, sample_count));
+		let sample_count = [8, 4, 2].into_iter().find(|sample_count| *sample_count <= request.sample_count && supports(*sample_count)).unwrap_or(1);
+		let state = device.state.get_mut();
+		state.screen_sample_count = sample_count;
+		// 창에 한 번 붙이면 그 창에는 OpenGL 이 다시 그리지 못한다. 그래서 맨 뒤에 붙인다.
+		if std::env::var("VANILLA_DIRECTX12_PRESENT").map_or(true, |value| value != "0") {
+			state.window = Some(WindowOutput::new(state.commands.get_queue(), &mut state.builder, windows::Win32::Foundation::HWND(window), request.screen_size, request.use_vertical_sync)?);
+		}
+		Ok(device)
+	}
+
+	//==============================================================================
+	/// 넘긴 화면의 사본을 남기기. (시험용, 숨긴 창에도 넘긴다)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn keep_presented_screen(&self) {
+		if let Some(window) = &mut self.state.borrow_mut().window {
+			window.keep_presented();
+		}
+	}
+
+	//==============================================================================
+	/// 마지막에 창에 넘긴 버퍼의 바이트. (시험용, 첫 행이 위, RGBA 의 차례, keep_presented_screen 뒤에 넘긴 것만)
+	///
+	/// # 돌려줌
+	/// 가로와 세로와 바이트. 넘긴 것이 없으면 None.
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_presented_screen(&self) -> Option<([u32; 2], Vec<u8>)> {
+		let state = &mut *self.state.borrow_mut();
+		let presented_copy = state.window.as_ref()?.presented_copy.clone()?;
+		let size = presented_copy.size;
+		let mut bytes = vec![0; size[0] as usize * size[1] as usize * 4];
+		state.read_attachment_bytes(&presented_copy, [0, 0, size[0] as i32, size[1] as i32], TextureFormat::Rgba8Unorm, &mut bytes).unwrap_or_else(|error| panic!("{}", error));
+		Some((size, bytes))
+	}
+
+	//==============================================================================
+	/// 창의 스왑체인의 값. (시험용, 버퍼의 크기와 지금까지 넘긴 수, 창 없이 지었으면 None)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_window_values(&self) -> Option<([u32; 2], u32)> {
+		self.state.borrow().window.as_ref().and_then(WindowOutput::read_values)
+	}
+
+	//==============================================================================
+	/// 장치를 일부러 잃게 하기. (시험용, 드라이버를 새로 깔 때 일어나는 일을 흉내 낸다)
+	///
+	/// # 돌려줌
+	/// 잃었으면 true. 이 물음이 없는 윈도우(10 의 1809 앞)이거나 드라이버가 받지 않으면 false.
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn remove_device(&self) -> bool {
+		let Ok(device) = windows::core::Interface::cast::<ID3D12Device5>(&self.device) else {
+			return false;
+		};
+		// SAFETY: 받는 것도 돌려주는 것도 없다.
+		unsafe {
+			device.RemoveDevice();
+			device.GetDeviceRemovedReason().is_err()
+		}
 	}
 
 	//==============================================================================
@@ -839,7 +1035,7 @@ impl GraphicsDevice for DirectX12Device {
 				state.target_table.get(render_target.read_index()).map_or(TargetSignature::EMPTY, |record| record.signature)
 			}
 			None => {
-				let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), ..TargetSignature::EMPTY };
+				let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), sample_count: state.screen_sample_count as u8, ..TargetSignature::EMPTY };
 				signature.colors[0] = Some(SCREEN_COLOR_FORMAT);
 				signature
 			}
@@ -989,22 +1185,29 @@ impl GraphicsDevice for DirectX12Device {
 			eprintln!("{}", error);
 			return Err(DeviceError::DeviceLost);
 		}
-		Ok(())
+		state.follow_window(screen_size)
 	}
 
 	//==============================================================================
-	/// 프레임 닫기. (모은 명령을 낸다)
+	/// 프레임 닫기. (화면에 그린 것이 있으면 창의 버퍼에 옮기고, 모은 명령을 내고, 창에 넘기고, 다음 프레임을 시작할 때까지 화면의 주사를 기다린다)
 	//==============================================================================
 	fn end_frame(&self) -> Result<(), DeviceError> {
 		let state = &mut *self.state.borrow_mut();
 		assert!(!state.pass.is_open(), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
+		let is_drawn = std::mem::take(&mut state.is_screen_used) && state.draw_to_window().unwrap_or_else(|error| {
+			eprintln!("{}", error);
+			false
+		});
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
-		// 창에 내는 길을 붙일 자리는 여기다. (화면을 쓴 프레임만, is_screen_used)
+		let is_presented = is_drawn && state.present_window();
 		state.buffers.trim(state.commands.read_serials());
 		state.builder.arena.trim();
 		if state.commands.is_device_lost() {
 			return Err(DeviceError::DeviceLost);
+		}
+		if let Some(window) = &mut state.window {
+			window.wait_for_next_frame(is_presented);
 		}
 		Ok(())
 	}
