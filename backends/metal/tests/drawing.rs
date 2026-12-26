@@ -315,6 +315,9 @@ fn multisample_resolves_match_opengl() {
 //==============================================================================
 #[test]
 fn alpha_to_coverage_covers_the_same_ratio() {
+	if !has_shader_tools() {
+		return;
+	}
 	let run = |device: &dyn GraphicsDevice| -> Vec<f32> {
 		let painter = Painter::new(device);
 		device.begin_frame([SIZE, SIZE]).expect("프레임");

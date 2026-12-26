@@ -177,6 +177,9 @@ void main() {
 //==============================================================================
 #[test]
 fn deferred_programs_build_in_the_background() {
+	if !has_shader_tools() {
+		return;
+	}
 	// 돌릴 때마다 글이 달라, 운영체제가 기억하는 셰이더도 다시 쓰지 못한다. 굽는 것까지 뒤에서 한다.
 	let cache_folder = std::env::temp_dir().join(format!("vanilla-metal-deferred-{}", std::process::id()));
 	let metal = MetalDevice::new_with_library(ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, Some(find_shader_baker()), cache_folder.clone())).expect("Metal 장치");
@@ -304,6 +307,9 @@ fn errors_name_the_reason() {
 //==============================================================================
 #[test]
 fn timers_measure_the_commands_between() {
+	if !has_shader_tools() {
+		return;
+	}
 	let metal = create_metal();
 	let device: &dyn GraphicsDevice = &metal;
 	assert!(device.get_limits().has_timer && !device.take_timer_disjoint());
@@ -345,6 +351,62 @@ fn timers_measure_the_commands_between() {
 }
 
 //==============================================================================
+/// 화면(target 이 None)에 그리고 옮기고 푼다. 크기가 바뀌면 새 판이고, 도중에 내도(flush) 이어진다. (창 없는 GL 에는 화면이 없어 아는 값과 견준다)
+//==============================================================================
+#[test]
+fn screen_passes_draw_into_the_internal_target() {
+	if !has_shader_tools() {
+		return;
+	}
+	let metal = create_metal();
+	let device: &dyn GraphicsDevice = &metal;
+	let painter = Painter::new(device);
+	let program = painter.open_program(VERTEX_SOURCE, COLOR_SOURCE);
+	let vertex_input = painter.create_vertex_input(&create_quad(0.0, [1.0, 0.0, 0.0, 1.0]));
+	let signature = device.read_target_signature(None);
+	assert_eq!((signature.colors[0], signature.depth_stencil, signature.sample_count), (Some(TextureFormat::Rgba8Unorm), Some(TextureFormat::Depth24Stencil8), 1));
+	let read_pixel = |place: [i32; 2]| {
+		let mut bytes = [0; 4];
+		device.read_target(None, 0, [place[0], place[1], 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
+		bytes
+	};
+	for size in [[32u32, 24u32], [48, 40]] {
+		device.begin_frame(size).expect("프레임");
+		painter.begin_pass(None, LoadAction::Clear, [0.0, 0.0, 1.0, 1.0]);
+		device.set_pipeline(&PipelineDescriptor { program, vertex_layout: device.read_vertex_layout(vertex_input), state: create_state(), target: signature }).expect("파이프라인");
+		device.set_vertex_input(Some(vertex_input));
+		// 아래 왼쪽 네모다. (아래에서 잰 자리)
+		device.set_viewport([0, 0, 8, 6]);
+		device.write_uniform(program, &device.find_uniform(program, "transform").expect("유니폼"), UniformValue::Float(4, &[1.0, 1.0, 0.0, 0.0]));
+		device.draw(&DrawCall { is_indexed: false, first: 0, count: 6, instance_count: 1 });
+		device.end_pass();
+		device.flush();
+		assert_eq!([read_pixel([1, 1]), read_pixel([7, 5]), read_pixel([8, 5]), read_pixel([size[0] as i32 - 1, size[1] as i32 - 1])], [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255]]);
+		// 판에서 화면으로 옮기고, 멀티샘플 판을 화면에 푼다.
+		let (target, _) = painter.create_target([8, 8], &[TextureFormat::Rgba8Unorm], None);
+		painter.begin_pass(Some(target), LoadAction::Clear, [0.0, 1.0, 0.0, 1.0]);
+		device.end_pass();
+		device.blit(&BlitDescriptor::new_color(Some(target), [0, 0, 8, 8], None, [10, 10, 18, 18]));
+		assert_eq!([read_pixel([9, 10]), read_pixel([10, 10]), read_pixel([17, 17]), read_pixel([18, 17])], [[0, 0, 255, 255], [0, 255, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+		let surface = device.create_surface(&SurfaceDescriptor { label: "표본 넷", format: TextureFormat::Rgba8Unorm, size, sample_count: 4 }).expect("표면");
+		let source = device.create_render_target(&RenderTargetDescriptor { label: "멀티샘플", colors: &[Some(RenderTargetAttachment::Surface(surface))], depth_stencil: None, resolve_source: None }).expect("판");
+		for color in [[1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 1.0, 1.0]] {
+			painter.begin_pass(Some(source), LoadAction::Clear, color);
+			device.resolve_target(&ResolveDescriptor::new_color(source, None, size));
+			assert_eq!(read_pixel([3, 20]), color.map(|value: f32| (value * 255.0) as u8));
+		}
+		device.delete_render_target(source);
+		device.delete_surface(surface);
+		device.end_frame().expect("프레임");
+	}
+	// 화면이 없는 프레임(접은 창)도 여닫을 수 있다.
+	device.begin_frame([0, 0]).expect("프레임");
+	device.end_frame().expect("프레임");
+	device.wait_idle();
+	assert_eq!(metal.read_error_count(), 0);
+}
+
+//==============================================================================
 /// 이 프로세스가 쓰는 메모리. (바이트)
 //==============================================================================
 fn read_process_byte_count() -> usize {
@@ -357,6 +419,9 @@ fn read_process_byte_count() -> usize {
 //==============================================================================
 #[test]
 fn memory_stays_flat_over_a_thousand_frames() {
+	if !has_shader_tools() {
+		return;
+	}
 	let metal = create_metal();
 	let device: &dyn GraphicsDevice = &metal;
 	let painter = Painter::new(device);

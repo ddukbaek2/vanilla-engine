@@ -304,3 +304,20 @@ pub trait GraphicsDevice {
 	/// - OpenGL 은 glFinish 다. Metal 은 마지막 명령 버퍼의 waitUntilCompleted, DirectX 12 는 마지막 펜스를 기다린다.
 	fn wait_idle(&self);
 }
+
+//==============================================================================
+/// 장치를 끼운 2D 그래픽 짓기. (창 없이 백엔드를 시험하는 크레이트가 쓴다, 게임이 쓰는 길은 플랫폼이 연다)
+/// - 프레임은 처음 그릴 때 앞단이 연다. 그림은 렌더 판에 그려 읽는다.
+///
+/// # 인자
+/// - `device`: 끼울 장치.
+/// - `screen_size`: 화면의 가로와 세로. (픽셀)
+/// - `color_space`: 3D 색 공간.
+///
+/// # 돌려줌
+/// 그래픽. 기본 셰이더나 자원을 짓지 못하면 까닭.
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub fn create_installed_graphic(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2], color_space: crate::core::colorspace::ColorSpace) -> Result<crate::core::graphic::Graphic, String> {
+	crate::core::graphic::Graphic::new_with_context(crate::core::glcontext::GlContext::new_installed(device, screen_size), false, color_space)
+}

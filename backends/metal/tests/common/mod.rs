@@ -1,6 +1,6 @@
 //==============================================================================
 //! 시험들이 같이 쓰는 것. (창 없는 GL, 셰이더를 굽는 도구, 두 장치에 같은 부름을 넣고 그림 견주기)
-//! - 셰이더는 그 자리에서 굽는다. 굽는 도구는 `VANILLA_SHADER_BAKER` 가 가리키는 것이고, 없으면 여기서 cargo 로 짓는다. 도구가 부르는 glslang 과 spirv-cross 가 없으면 시험은 실패한다.
+//! - 셰이더는 그 자리에서 굽는다. 굽는 도구는 `VANILLA_SHADER_BAKER` 가 가리키는 것이고, 없으면 여기서 cargo 로 짓는다. 도구가 부르는 glslang 과 spirv-cross 가 없으면 그 시험을 건너뛰고 까닭을 적는다. `VANILLA_REQUIRE_SHADER_TOOLS=1` 이면 건너뛰지 않고 실패한다. (tools/shaderbaker 의 시험과 같다)
 //! - 색은 채널마다 1 까지 봐준다. (반올림이 갈린다) 그보다 다른 화소는 장면마다 적은 수까지만 받는다.
 //==============================================================================
 #![allow(dead_code)]
@@ -45,6 +45,18 @@ pub fn create_opengl() -> glow::Context {
 		opengl.enable(glow::FRAMEBUFFER_SRGB);
 		opengl
 	}
+}
+
+//==============================================================================
+/// 셰이더를 구울 수 있는 기계인지. (아니면 건너뛴다고 적는다)
+//==============================================================================
+pub fn has_shader_tools() -> bool {
+	let missing_name = ["glslang", "spirv-cross"].into_iter().find(|name| std::process::Command::new(name).arg("--help").output().is_err());
+	if let Some(name) = missing_name {
+		assert!(std::env::var("VANILLA_REQUIRE_SHADER_TOOLS").map_or(true, |value| value != "1"), "건너뛸 수 없다: {} 이 없다", name);
+		eprintln!("건너뜀: 셰이더를 굽는 {} 이 없다", name);
+	}
+	missing_name.is_none()
 }
 
 //==============================================================================
@@ -141,6 +153,9 @@ impl Album {
 /// - `scene`: 장면. (장치와 그림을 담을 곳을 받는다)
 //==============================================================================
 pub fn compare_devices(scene: impl Fn(&dyn GraphicsDevice, &Album)) {
+	if !has_shader_tools() {
+		return;
+	}
 	let opengl_album = Album::default();
 	scene(&GlDevice::new(create_opengl()), &opengl_album);
 	let metal_album = Album::default();

@@ -60,6 +60,7 @@ src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, �
   framelimiter.rs    웹 최대 FPS 의 프레임 세기
   audio/             네이티브(데스크탑과 바깥)는 엔진 믹서(desktop.rs, mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio. 믹서를 부르는 출력은 데스크탑이 cpal(cpaloutput.rs), 바깥이 external/audiooutput.rs
     decode/          데스크탑 소리 해석 (크롬 decodeAudioData 와 같게: symphonia 0.6, Opus 는 opus-pure, 앞뒤 다듬기, SincResampler, 내리기)
+backends/            따로 끼우는 그래픽 장치의 크레이트 (metal/ 은 vanilla-engine-metal, GraphicsDevice 트레이트를 맥의 Metal 로 구현한다. 엔진 라이브러리는 이것을 모르고 의존도 늘지 않는다. 구조와 약속은 그 lib.rs 의 머리말)
 third_party/         고쳐 쓰는 남의 크레이트 (워크스페이스 밖, 엔진이 경로로 의존한다)
   rustybuzz/         rustybuzz 0.20.1 에 크롬 HarfBuzz 처럼 자리 배율(Face::set_scale, 16.16)과 축 값 정규화를 더한 판
   ttf-parser/        ttf-parser 0.25.1 에서 짝 커닝(PairPos 꼴 1)의 장치 표 기준을 HarfBuzz 처럼 바로잡은 판 (fontdue 는 crates.io 판을 쓴다)
