@@ -3,11 +3,14 @@
 //! - `VANILLA_SHADER_PACK=<꾸러미> cargo test -p vanilla-engine-shaderbaker --test hlsl -- --ignored --nocapture`
 //!   GitHub Actions 의 .github/workflows/directx.yml 이 '셰이더' 를 고르면 돌린다.
 //! - 짝마다 vs_5_1 과 ps_5_1 로 지어지고, 조각 입력의 레지스터가 정점 출력과 같은지 본다. (다르면 DirectX 12 가 파이프라인을 짓지 않는다)
+//! - 컴파일러가 안에서 죽으면 짓던 짝의 이름을 표준 오류에 적고 끝난다.
 //==============================================================================
 #![cfg(target_os = "windows")]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CString};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -32,9 +35,36 @@ struct Blob {
 /// D3DCompile 의 꼴.
 type CompileFunction = unsafe extern "system" fn(*const c_void, usize, *const c_char, *const c_void, *const c_void, *const c_char, *const c_char, u32, u32, *mut *mut Blob, *mut *mut Blob) -> i32;
 
+/// EXCEPTION_POINTERS. (기록의 첫 칸이 예외의 번호다)
+#[repr(C)]
+struct ExceptionPointers {
+	record: *const u32,
+	context: *const c_void,
+}
+
+/// 아무도 받지 않은 예외를 윈도우가 넘기는 함수의 꼴.
+type ExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
 extern "system" {
 	fn LoadLibraryA(name: *const c_char) -> *mut c_void;
 	fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *mut c_void;
+	fn SetUnhandledExceptionFilter(filter: Option<ExceptionFilter>) -> Option<ExceptionFilter>;
+}
+
+thread_local! {
+	/// 이 스레드가 짓고 있는 글의 이름.
+	static COMPILING_LABEL: Cell<&'static str> = const { Cell::new("없음") };
+}
+
+//==============================================================================
+/// 컴파일러가 안에서 죽을 때 짓던 글의 이름을 표준 오류에 적고 프로세스를 끝낸다. (죽은 스레드에서 불린다)
+/// - 시험 틀이 모으는 eprintln 은 프로세스와 함께 사라지므로 표준 오류에 바로 쓴다.
+//==============================================================================
+unsafe extern "system" fn report_crash(pointers: *const ExceptionPointers) -> i32 {
+	const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+	let exception_code = unsafe { *(*pointers).record };
+	let _ = writeln!(std::io::stderr(), "컴파일러가 안에서 죽었다. (예외 {:#010x}) 짓던 글: {}", exception_code, COMPILING_LABEL.get());
+	EXCEPTION_EXECUTE_HANDLER
 }
 
 //==============================================================================
@@ -110,14 +140,17 @@ fn baked_hlsl_compiles() {
 	// 같은 글은 한 번만 짓는다.
 	let mut source_table: HashMap<(&str, &[u8]), usize> = HashMap::new();
 	let mut source_list: Vec<(&str, &[u8])> = Vec::new();
-	for (_, code) in &code_list {
+	let mut label_list: Vec<&'static str> = Vec::new();
+	for (name, code) in &code_list {
 		for source in [("vs_5_1", code.vertex.as_slice()), ("ps_5_1", code.fragment.as_slice())] {
 			source_table.entry(source).or_insert_with(|| {
 				source_list.push(source);
+				label_list.push(format!("{} {}", source.0, name).leak());
 				source_list.len() - 1
 			});
 		}
 	}
+	unsafe { SetUnhandledExceptionFilter(Some(report_crash)) };
 	let start_time = Instant::now();
 	let next_index = AtomicUsize::new(0);
 	let compiled_list: Mutex<Vec<Option<(Result<Vec<u8>, String>, f64)>>> = Mutex::new(source_list.iter().map(|_| None).collect());
@@ -125,6 +158,7 @@ fn baked_hlsl_compiles() {
 		for _ in 0..std::thread::available_parallelism().map_or(1, |count| count.get()) {
 			scope.spawn(|| {
 				while let Some((index, (profile, source))) = Some(next_index.fetch_add(1, Ordering::Relaxed)).and_then(|index| Some((index, source_list.get(index)?))) {
+					COMPILING_LABEL.set(label_list[index]);
 					let compile_time = Instant::now();
 					let result = compile(compiler, source, profile);
 					compiled_list.lock().unwrap()[index] = Some((result, compile_time.elapsed().as_secs_f64()));
@@ -142,6 +176,10 @@ fn baked_hlsl_compiles() {
 			(Ok(vertex), Ok(fragment)) => {
 				let output_table = read_signature(vertex, b"OSGN");
 				for (semantic, (register, mask)) in read_signature(fragment, b"ISGN") {
+					// 앞면인지는 정점이 내보내지 않고 하드웨어가 만든다.
+					if semantic.0 == "SV_ISFRONTFACE" {
+						continue;
+					}
 					let is_linked = output_table.get(&semantic).is_some_and(|(output_register, output_mask)| *output_register == register && output_mask & mask == mask);
 					if !is_linked {
 						failure_list.push(format!("{}: 조각의 {}{} (레지스터 {}) 이 정점과 이어지지 않는다. {:?}", name, semantic.0, semantic.1, register, output_table));

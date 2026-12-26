@@ -94,7 +94,7 @@ macro_rules! skin_shadow_factor_glsl {
 			break;
 		}
 		vec2 tapOffset = rotation * POISSON_DISK[sampleIndex] * radius;
-		shadowSum += texture(shadowMapTexture, vec3(projected.xy + tapOffset, projected.z - bias));
+		shadowSum += textureLod(shadowMapTexture, vec3(projected.xy + tapOffset, projected.z - bias), 0.0);
 	}
 	return shadowSum / float(max(shadowSampleCount, 1));
 #endif
@@ -134,9 +134,9 @@ pub(crate) fn read_skin_shadow_region_glsl() -> String {
 		}
 		vec2 coordinate = readShadowRegionCoordinate(projected.xy + rotation * POISSON_DISK[sampleIndex] * radius, region, texelSize);
 #ifdef TOON_SHADOW_EXTINCTION
-		shadowSum += readShadowDepthLight(texture(shadowMapTexture, coordinate).r, projected.z, receiverDepth, extinctionScale);
+		shadowSum += readShadowDepthLight(textureLod(shadowMapTexture, coordinate, 0.0).r, projected.z, receiverDepth, extinctionScale);
 #else
-		shadowSum += texture(shadowMapTexture, vec3(coordinate, projected.z));
+		shadowSum += textureLod(shadowMapTexture, vec3(coordinate, projected.z), 0.0);
 #endif
 	}
 	return shadowSum / float(max(shadowSampleCount, 1));

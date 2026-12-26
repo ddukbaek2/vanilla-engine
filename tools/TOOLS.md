@@ -156,6 +156,7 @@ cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름
 - 같은 글이면 몇 번을, 몇 스레드로 구워도 바이트까지 같은 꾸러미가 나온다. (시각과 경로를 넣지 않는다) --merge 는 앞 꾸러미의 짝과 표적을 합치고, 도구와 glslang 의 판이 같은 짝은 다시 굽지 않는다. spirv-cross 는 제 판을 말하지 않으므로, 그것만 올렸을 때는 --merge 없이 처음부터 굽는다.
 - 하나가 틀려도 나머지를 끝까지 굽고, 틀린 짝마다 원래 글의 줄 번호와 그 줄을 적고 끝 코드 1 이다.
 - 개발 중에는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 짝을 그 자리에서 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남는다. 아직 이 길을 쓰는 그래픽 장치가 없다.
+- 게임의 셰이더도 반복문 안에서는 밉이 없는 텍스처(그림자 지도, 깊이 판, 화면 판)를 `textureLod(..., 0.0)` 으로 읽는다. `texture()` 로 읽으면 윈도우의 셰이더 컴파일러가 반복문을 펼치느라 오래 걸리거나 짓지 못할 수 있다. 줄일 때와 늘릴 때의 거르기가 같은 텍스처면 그림도 같다.
 - 받지 못하는 것: 단계 하나에 샘플러 16 개 넘게, 유니폼 블록의 배열. HLSL 은 유니폼 구조체의 칸을 빈틈없이 채우므로, 구조체 안에서 vec2 가 8 바이트에 저절로 맞지 않으면 까닭을 말하고 굽지 않는다. (구조체 밖의 유니폼은 상관없다)
 - 꾸러미의 꼴, 묶는 자리의 번호, 축과 깊이에서 그래픽 장치가 맞출 것은 src/core/graphicsdevice/shaderpack.rs 의 머리말에 있다.
 - 시험: `cargo test -p vanilla-engine-shaderbaker`. glslang 과 spirv-cross 가 없으면 그것이 드는 시험은 건너뛰었다고 적는다. (`VANILLA_REQUIRE_SHADER_TOOLS=1` 이면 건너뛰지 않고 실패한다) 맥에서는 엔진의 셰이더 모두를 떠내 굽고, 되비추기 자료를 진짜 GL 의 답과 견주고, MSL 을 Metal 로 파이프라인까지 짓고, 장면 열하나를 GL 과 Metal 로 그려 견준다. HLSL 은 GitHub Actions 의 'DirectX 12 확인' 에서 work 를 '셰이더' 로 골라 윈도우의 컴파일러로 짓는다.
