@@ -2,6 +2,7 @@
 //! 명령의 흐름. (명령 버퍼를 열고 내고 기다리기, GPU 시간 재기)
 //! - 한 번에 내는 묶음은 명령 버퍼 둘까지다: 앞 명령(prelude)과 본 명령(main). 앞 명령에는 아직 본 명령이 쓰지 않은 텍스처의 올리기만 모은다. 그래서 패스가 열린 채로 받은 텍스처 쓰기가 패스를 끊지 않는다.
 //! - 낼 때마다 차례 번호(serial)가 하나 오른다. 자원은 마지막으로 쓴 차례를 기억하고, 끝난 차례(completed_serial)와 견줘 다시 써도 되는지 안다. 기다리는 곳은 프레임 열기, 되읽기, wait_idle 뿐이다.
+//! - 화면의 패스를 닫으면 그 명령 묶음을 바로 끝내지 않고 쥐고 있는다(ScreenTail). 다른 명령이 이어지면 표본과 깊이를 남기며 끝내고, 그대로 프레임이 끝나면 버리며 끝낸다. 타일로 그리는 GPU 는 버리는 판을 메모리에 쓰지 않는다.
 //! - 명령 버퍼는 쓰는 자원을 스스로 붙든다. 엔진이 지운 자원의 메모리는 그 자원을 쓴 명령을 GPU 가 끝낸 뒤에 놓인다.
 //! - GPU 시간은 명령 버퍼의 시작과 끝으로 잰다. 이 GPU 들은 그리기 사이에서 시각을 찍지 못해(MTLCounterSamplingPointAtDrawBoundary 가 없다) 재기를 여닫을 때 묶음을 낸다.
 //==============================================================================
@@ -9,7 +10,7 @@ use crate::memory::MetalDeviceObject;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice};
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLRenderCommandEncoder, MTLStoreAction};
 use std::collections::VecDeque;
 
 /// 명령 버퍼.
@@ -19,6 +20,15 @@ pub(crate) type MetalBlitEncoder = Retained<ProtocolObject<dyn MTLBlitCommandEnc
 
 /// GPU 가 끝내지 않은 묶음의 한도. (큐가 받는 명령 버퍼는 64 까지다)
 const MAXIMUM_SUBMISSION_COUNT: usize = 24;
+
+/// 닫았지만 아직 끝내지 않은 화면의 그리기.
+pub(crate) struct ScreenTail {
+	pub(crate) encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+	/// 닫으면서 표본 하나로 푸는지.
+	pub(crate) is_resolved: bool,
+	/// 다른 명령이 이어질 때 남기는 일. (색, 깊이, 스텐실)
+	pub(crate) store_actions: [MTLStoreAction; 3],
+}
 
 /// 낸 묶음 하나.
 struct Submission {
@@ -43,6 +53,7 @@ pub(crate) struct CommandStream {
 	main_blit: Option<MetalBlitEncoder>,
 	prelude_buffer: Option<MetalCommandBuffer>,
 	prelude_blit: Option<MetalBlitEncoder>,
+	screen_tail: Option<ScreenTail>,
 	/// 이 묶음에서 먼저 낸 앞 명령.
 	committed_list: Vec<MetalCommandBuffer>,
 	/// 지금 모으는 묶음의 차례. (1 부터)
@@ -51,6 +62,8 @@ pub(crate) struct CommandStream {
 	submission_list: VecDeque<Submission>,
 	/// 장치를 잃었는지.
 	is_device_lost: bool,
+	/// 이어서 실패한 묶음의 수.
+	failed_submission_count: usize,
 	/// 재는 중이거나 아직 읽지 않은 것.
 	pub(crate) timer_list: Vec<(u32, TimerRecord)>,
 	/// GPU 가 낸 오류의 수. (시험이 본다)
@@ -73,11 +86,13 @@ impl CommandStream {
 			main_blit: None,
 			prelude_buffer: None,
 			prelude_blit: None,
+			screen_tail: None,
 			committed_list: Vec::new(),
 			serial: 1,
 			completed_serial: 0,
 			submission_list: VecDeque::new(),
 			is_device_lost: false,
+			failed_submission_count: 0,
 			timer_list: Vec::new(),
 			error_count: 0,
 		})
@@ -120,6 +135,7 @@ impl CommandStream {
 	//==============================================================================
 	pub(crate) fn open_main(&mut self) -> &MetalCommandBuffer {
 		self.close_main_blit();
+		self.close_screen_tail(false);
 		if self.main_buffer.is_none() {
 			self.main_buffer = Some(self.create_command_buffer("vanilla-engine 본 명령"));
 		}
@@ -159,6 +175,34 @@ impl CommandStream {
 	}
 
 	//==============================================================================
+	/// 닫은 화면의 그리기를 쥐고 있기. (본 명령을 다시 열거나 낼 때 끝난다)
+	//==============================================================================
+	pub(crate) fn hold_screen_tail(&mut self, screen_tail: ScreenTail) {
+		self.screen_tail = Some(screen_tail);
+	}
+
+	//==============================================================================
+	/// 쥐고 있던 화면의 그리기 끝내기.
+	///
+	/// # 인자
+	/// - `is_frame_end`: 이 프레임에서 화면에 더 그릴 것이 없는지. (표본과 깊이와 스텐실을 버린다, 다음 프레임의 화면은 정해지지 않은 채로 연다)
+	//==============================================================================
+	pub(crate) fn close_screen_tail(&mut self, is_frame_end: bool) {
+		let Some(ScreenTail { encoder, is_resolved, store_actions }) = self.screen_tail.take() else {
+			return;
+		};
+		let last_color_action = if is_resolved { MTLStoreAction::MultisampleResolve } else { MTLStoreAction::Store };
+		let [color_action, depth_action, stencil_action] = if is_frame_end { [last_color_action, MTLStoreAction::DontCare, MTLStoreAction::DontCare] } else { store_actions };
+		// SAFETY: 화면의 판은 색 하나와 깊이와 스텐실이고 남기는 일을 정하지 않은 채 열었다.
+		unsafe {
+			encoder.setColorStoreAction_atIndex(color_action, 0);
+		}
+		encoder.setDepthStoreAction(depth_action);
+		encoder.setStencilStoreAction(stencil_action);
+		encoder.endEncoding();
+	}
+
+	//==============================================================================
 	/// 앞 명령을 먼저 내기. (올릴 것이 많이 쌓였을 때, 차례는 그대로다)
 	//==============================================================================
 	pub(crate) fn commit_prelude(&mut self) {
@@ -180,6 +224,7 @@ impl CommandStream {
 	pub(crate) fn submit(&mut self) -> u64 {
 		self.commit_prelude();
 		self.close_main_blit();
+		self.close_screen_tail(false);
 		if let Some(command_buffer) = self.main_buffer.take() {
 			command_buffer.commit();
 			self.committed_list.push(command_buffer);
@@ -207,8 +252,14 @@ impl CommandStream {
 			}
 			let submission = self.submission_list.pop_front().expect("위에서 보았다");
 			self.completed_serial = submission.serial;
+			let error_count = self.error_count;
 			for command_buffer in &submission.command_buffer_list {
 				self.finish_command_buffer(submission.serial, command_buffer);
+			}
+			self.failed_submission_count = if self.error_count > error_count { self.failed_submission_count + 1 } else { 0 };
+			// 하나가 실패하면 겹쳐 낸 것들도 따라 실패한다. 그 한도를 넘게 이어지면 실패를 안 뒤에 낸 것까지 실패한 것이라 더 그려지지 않는다.
+			if self.failed_submission_count > MAXIMUM_SUBMISSION_COUNT {
+				self.is_device_lost = true;
 			}
 		}
 	}

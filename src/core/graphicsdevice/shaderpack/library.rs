@@ -4,10 +4,14 @@
 //! - 꾸러미에 없으면 환경 변수 `VANILLA_SHADER_BAKER=<도구의 경로>` 가 가리키는 shaderbaker 를 불러 그 짝만 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남아 다음부터는 바로 읽는다.
 //!   도구가 구운 것보다 새것이면 다시 굽는다. 출시하는 게임에는 두 환경 변수가 없으므로 꾸러미만 본다.
 //!   도구가 부르는 프로그램(glslang, spirv-cross, DXIL 이면 dxc)은 PATH 에 있어야 하고, DXIL 의 정수 속성 변형은 vertexJoints 의 것만 생긴다. (--integer-attribute 는 꾸러미를 구울 때 준다)
+//! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더)
 //==============================================================================
 use super::record::write_program_sources;
 use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash};
 use std::path::{Path, PathBuf};
+
+/// 게임과 함께 싣는 꾸러미의 파일 이름.
+const INSTALLED_PACK_NAME: &str = "shaders.shaderpack";
 
 //==============================================================================
 /// 백엔드 하나가 쓰는 꾸러미의 모음.
@@ -43,6 +47,57 @@ impl ShaderPackLibrary {
 	pub fn new(target: ShaderTarget) -> ShaderPackLibrary {
 		let read_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
 		ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER"), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")))
+	}
+
+	//==============================================================================
+	/// 게임과 함께 실린 꾸러미를 찾아 생성. (백엔드가 창에 내는 장치를 지을 때 쓴다)
+	/// - 환경 변수 `VANILLA_SHADER_PACK=<파일>` 이 있으면 그것만 본다. 없으면 `shaders.shaderpack` 을 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더의 차례로 찾아 처음 있는 것을 싣는다.
+	/// - 하나도 없어도 그 자리에서 굽는 도구(`VANILLA_SHADER_BAKER`)가 있으면 빈 모음을 준다.
+	///
+	/// # 인자
+	/// - `target`: 찾을 표적.
+	///
+	/// # 돌려줌
+	/// 모음. 꾸러미가 깨졌거나, 꾸러미도 도구도 없으면 찾은 자리와 할 일을 담은 까닭.
+	//==============================================================================
+	pub fn find_installed(target: ShaderTarget) -> Result<ShaderPackLibrary, String> {
+		let mut library = ShaderPackLibrary::new(target);
+		let candidate_list = match std::env::var_os("VANILLA_SHADER_PACK").filter(|path| !path.is_empty()) {
+			Some(path) => {
+				let path = PathBuf::from(path);
+				if !path.is_file() {
+					return Err(format!("VANILLA_SHADER_PACK 의 {} 이 없다.", path.display()));
+				}
+				vec![path]
+			}
+			None => {
+				list_installed_paths(std::env::current_exe().ok().as_deref(), std::env::current_dir().ok().as_deref())
+			}
+		};
+		library.add_first_pack(&candidate_list)?;
+		Ok(library)
+	}
+
+	//==============================================================================
+	/// 후보 가운데 처음 있는 꾸러미 싣기. (하나도 없는데 굽는 도구도 없으면 까닭)
+	//==============================================================================
+	fn add_first_pack(&mut self, candidate_list: &[PathBuf]) -> Result<(), String> {
+		match candidate_list.iter().find(|path| path.is_file()) {
+			Some(path) => {
+				self.add_pack(ShaderPack::open(path)?);
+				Ok(())
+			}
+			None if self.baker_path.is_some() => {
+				Ok(())
+			}
+			None => {
+				let place_text = candidate_list.iter().map(|path| path.display().to_string()).collect::<Vec<String>>().join(", ");
+				Err(format!(
+					"셰이더의 꾸러미가 없다. 찾은 자리: {}. OpenGL 로 VANILLA_SHADER_RECORD_PATH=<폴더> 를 주고 게임을 돌려 셰이더를 적은 뒤 tools/shaderbaker 로 {} 을 구워 실행 파일 옆에 둔다. (다른 자리면 VANILLA_SHADER_PACK=<파일>) 개발 중에는 VANILLA_SHADER_BAKER=<shaderbaker 의 경로> 를 주면 그 자리에서 굽는다.",
+					place_text, INSTALLED_PACK_NAME
+				))
+			}
+		}
 	}
 
 	//==============================================================================
@@ -131,6 +186,27 @@ impl ShaderPackLibrary {
 		let _ = std::fs::remove_dir_all(&source_folder);
 		Ok(())
 	}
+}
+
+//==============================================================================
+/// 게임의 꾸러미가 있을 자리. (먼저 볼 것부터)
+///
+/// # 인자
+/// - `executable_path`: 실행 파일. (모르면 None)
+/// - `current_folder`: 지금 폴더. (모르면 None)
+//==============================================================================
+fn list_installed_paths(executable_path: Option<&Path>, current_folder: Option<&Path>) -> Vec<PathBuf> {
+	let executable_folder = executable_path.and_then(Path::parent);
+	// 맥의 앱 묶음은 실행 파일이 Contents/MacOS 에, 자원이 Contents/Resources 에 있다.
+	let resource_folder = executable_folder.filter(|folder| folder.ends_with("Contents/MacOS")).and_then(Path::parent).map(|folder| folder.join("Resources"));
+	let mut path_list: Vec<PathBuf> = Vec::new();
+	for folder in executable_folder.map(Path::to_path_buf).into_iter().chain(resource_folder).chain(current_folder.map(Path::to_path_buf)) {
+		let path = folder.join(INSTALLED_PACK_NAME);
+		if !path_list.contains(&path) {
+			path_list.push(path);
+		}
+	}
+	path_list
 }
 
 //==============================================================================

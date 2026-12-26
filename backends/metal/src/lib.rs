@@ -2,11 +2,37 @@
 //! vanilla-engine 의 Metal 그래픽 장치. (맥, 엔진 라이브러리와 따로 둔 크레이트)
 //! - 엔진의 `GraphicsDevice` 트레이트(core/graphicsdevice/mod.rs)를 Metal 로 구현한다. 부르는 차례의 약속은 그 파일과 drawcontext.rs 의 머리말이 기준이고, 묶는 자리와 축의 약속은 shaderpack.rs 의 머리말이 기준이다.
 //! - 맥이 아닌 표적에서는 빈 크레이트로 지어진다. 엔진은 이 크레이트를 모르고, 쓰는 쪽이 의존에 더해 끼운다.
-//! - 아직 창에 내는 길이 없다. 화면(target 이 None)에 그린 것은 안의 텍스처에 남고 read_target 으로 읽는다.
+//! - 게임의 코드는 그대로고, 시작 파일에서 `install` 한 줄을 부른다. 맥이 아니면 이 크레이트가 비어 있으므로 그 줄을 cfg 로 가른다. 부르지 않은 게임은 OpenGL 로 그린다.
+//!
+//! # 쓰는 법
+//! ```toml
+//! [target.'cfg(target_os = "macos")'.dependencies]
+//! vanilla-engine-metal = { path = "../vanilla-engine/backends/metal" }
+//! ```
+//! ```rust,no_run
+//! // Call this before Engine::new, on the main thread.
+//! #[cfg(target_os = "macos")]
+//! vanilla_metal::install();
+//! let engine = vanilla::Engine::new(vanilla::EngineConfiguration::new());
+//! ```
+//! 셰이더는 실행 중에 옮기지 않고 구운 꾸러미에서 찾는다.
+//! - 출시하는 게임: 게임을 OpenGL 로 돌리며 `VANILLA_SHADER_RECORD_PATH=<폴더>` 로 셰이더를 적고, tools/shaderbaker 로 `shaders.shaderpack` 을 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. (찾는 차례는 `ShaderPackLibrary::find_installed`)
+//! - 개발 중: `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 것을 그 자리에서 굽는다.
+//! - 둘 다 없거나 Metal 을 쓸 수 없는 기계면 까닭을 표준 오류에 적고 OpenGL 로 그린다.
+//!
+//! | 환경 변수 | 뜻 |
+//! |---|---|
+//! | `VANILLA_GRAPHICS_DEVICE=opengl` | `install` 한 게임을 OpenGL 로 돌린다. (그림을 견줄 때) |
+//! | `VANILLA_GRAPHICS_DEVICE_CHECK=1` | 엔진이 넘기는 것이 약속에 맞는지 본다. |
+//! | `VANILLA_SHADER_PACK=<파일>` | 꾸러미를 이 파일로 정한다. |
+//! | `VANILLA_METAL_BUILD_LOG=1` | 그리는 스레드가 셰이더나 파이프라인을 짓느라 멈춘 시간을 표준 오류에 적는다. |
+//! | `VANILLA_METAL_PRESENT_HIDDEN=1` | 보이지 않는 창에도 화면을 넘긴다. (시험과 재기) |
+//! | `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1` | Metal 의 검사 층. |
 //!
 //! # 구조
 //! ```text
 //! device.rs       MetalDevice 와 트레이트의 구현, 자원의 표, 프레임 여닫기
+//! window.rs       창에 내기 (CAMetalLayer, 드로어블, 색 공간, 다음 프레임까지 기다리기)
 //! commands.rs     명령 버퍼 둘(앞 명령, 본 명령)과 차례 번호, 기다리기, GPU 시간 재기
 //! memory.rs       버퍼의 자리 (한 번 쓰고 버리는 고리, 고칠 때마다 새로 받는 자리)
 //! vertexinput.rs  버퍼와 정점 묶음
@@ -20,7 +46,10 @@
 //! ```
 //!
 //! # 약속
-//! - 프레임은 셋까지 겹쳐 돈다. GPU 를 기다리는 곳은 begin_frame, read_target, finish_program(맡긴 셰이더), wait_idle 뿐이다.
+//! - 프레임은 셋까지 겹쳐 돈다. GPU 를 기다리는 곳은 begin_frame, read_target, finish_program(맡긴 셰이더), wait_idle 뿐이다. 화면의 주사는 end_frame 의 끝에서만 기다린다. (까닭은 window.rs)
+//! - 화면이 멀티샘플이면 화면의 패스를 닫을 때마다 표본 하나로 풀어 두고, 읽기와 옮기기와 창에 넘기기는 그것을 읽는다. 프레임의 마지막 화면 패스는 표본과 깊이를 메모리에 남기지 않는다.
+//! - 화면에 그리거나 옮긴 프레임만 창에 넘긴다. 보이지 않는 창에는 넘기지 않는다. (그리기와 읽기와 찍기는 그대로 된다)
+//! - GPU 가 명령을 끝내지 못하면 까닭을 표준 오류에 적고 그 프레임을 넘긴다. 장치를 떼었거나 쓰지 못하게 됐거나, 실패가 끝없이 이어지면 다음 begin_frame 이나 end_frame 이 DeviceLost 를 준다.
 //! - GPU 가 읽을 수 있는 버퍼에 쓰면 새 자리에 쓰고 다음 그리기부터 그 자리를 건다. 유니폼은 바뀐 블록만 고리 버퍼에 올려 시작 자리로 건다.
 //! - 패스 가운데의 텍스처 쓰기는 앞 명령에 적어 패스를 끊지 않는다. 같은 묶음의 앞선 패스가 이미 쓴 텍스처일 때만 패스를 끊고(남기고 닫고) 다음 그리기에서 이어 연다.
 //! - 축: 판의 첫 행이 GL 의 아래다. 뷰포트와 가위와 옮기기와 읽기의 자리를 뒤집지 않는다. 앞면의 방향만 반대로 건다. 깊이는 0 ~ 1 이다. (구운 셰이더가 y 와 깊이를 맞춘다)
@@ -42,6 +71,26 @@ mod quads;
 mod slottable;
 mod texture;
 mod vertexinput;
+// 바깥 플랫폼에는 창을 주는 요청이 없어 짓지 않는다.
+#[cfg_attr(vanilla_external_platform, allow(dead_code))]
+mod window;
 mod worker;
 
 pub use device::MetalDevice;
+
+//==============================================================================
+/// 게임을 Metal 로 그리게 하기. (Engine::new 보다 먼저, 주 스레드에서 한 번 부른다)
+/// - 창을 지은 뒤 `MetalDevice::new_for_window` 를 부르게 맡긴다. 짓지 못하면 까닭을 표준 오류에 적고 OpenGL 로 그린다.
+///
+/// # 예제
+/// 게임의 시작 파일
+/// ```rust,no_run
+/// #[cfg(target_os = "macos")]
+/// vanilla_metal::install();
+/// let engine = vanilla::Engine::new(vanilla::EngineConfiguration::new());
+/// ```
+//==============================================================================
+#[cfg(not(vanilla_external_platform))]
+pub fn install() {
+	vanilla::install_graphics_device(|request| Ok(Box::new(MetalDevice::new_for_window(request)?)));
+}

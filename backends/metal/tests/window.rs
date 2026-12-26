@@ -1,0 +1,177 @@
+//==============================================================================
+//! 창에 내기의 시험. (엔진이 지은 숨긴 창에 장치를 붙이고, 넘긴 드로어블을 되읽는다)
+//! - 창은 주 스레드에서만 지어지므로 시험 틀 없이 main 으로 돈다. 창은 화면에 보이지 않는다.
+//! - 셰이더 없이 비우기만으로 그린다. 그래서 굽는 도구가 없는 기계에서도 돈다.
+//==============================================================================
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+#[cfg(target_os = "macos")]
+use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderTarget};
+#[cfg(target_os = "macos")]
+use vanilla::graphicsdevice::*;
+#[cfg(target_os = "macos")]
+use vanilla::{install_graphics_device, Engine, EngineConfiguration, GraphicsDeviceRequest, NativeWindowHandle, Vector2};
+#[cfg(target_os = "macos")]
+use vanilla_metal::MetalDevice;
+
+#[cfg(target_os = "macos")]
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+#[cfg(target_os = "macos")]
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
+#[cfg(target_os = "macos")]
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+//==============================================================================
+/// 판의 패스 열기. (색을 주면 비우며, 없으면 이어서)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn open_pass(device: &MetalDevice, target: Option<RenderTargetHandle>, clear_color: Option<[f32; 4]>) {
+	let load_action = if clear_color.is_some() { LoadAction::Clear } else { LoadAction::Load };
+	let actions = (load_action, StoreAction::Store);
+	device.begin_pass(&PassDescriptor {
+		label: "Window test",
+		target,
+		color_actions: [actions; MAXIMUM_COLOR_ATTACHMENT_COUNT],
+		clear_colors: [clear_color.unwrap_or_default(); MAXIMUM_COLOR_ATTACHMENT_COUNT],
+		depth_actions: actions,
+		stencil_actions: actions,
+		clear_depth: 1.0,
+		clear_stencil: 0,
+	});
+}
+
+//==============================================================================
+/// 넘긴 드로어블의 한 화소. (왼쪽 위에서 잰 자리, 빨강 초록 파랑 알파)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn read_presented_pixel(presented: &([u32; 2], Vec<u8>), x: u32, y: u32) -> [u8; 4] {
+	let ([width, _], bytes) = presented;
+	let index = (y * width + x) as usize * 4;
+	[bytes[index + 2], bytes[index + 1], bytes[index], bytes[index + 3]]
+}
+
+//==============================================================================
+/// 받은 창마다의 확인. (표본 수마다 새 장치를 붙였다 뗀다)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn check_window(request: &GraphicsDeviceRequest) {
+	let [width, height] = request.screen_size;
+	for expected_sample_count in [4u32, 2, 1] {
+		let mut request = request.clone();
+		request.sample_count = expected_sample_count;
+		let device = MetalDevice::new_for_window_with_library(&request, ShaderPackLibrary::new(ShaderTarget::Msl)).expect("창에 붙는 장치");
+		let signature = device.read_target_signature(None);
+		assert_eq!(u32::from(signature.sample_count), expected_sample_count, "화면의 표본 수");
+		device.keep_presented_screen();
+
+		// 화면에 그리지 않은 프레임은 넘기지 않는다.
+		device.begin_frame([width, height]).unwrap();
+		device.end_frame().unwrap();
+		assert!(device.read_presented_screen().is_none(), "그리지 않은 프레임을 넘겼다");
+
+		// 비우고, 왼쪽 아래를 칠하고, 읽고, 이어서 오른쪽 위를 칠한다.
+		device.begin_frame([width, height]).unwrap();
+		open_pass(&device, None, Some(RED));
+		device.clear_rect([0, 0, 40, 30], &[Some(GREEN)], [true; 4], None, None);
+		device.end_pass();
+		let mut bytes = [0u8; 4];
+		device.read_target(None, 0, [39, 29, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
+		assert_eq!(bytes, [0, 255, 0, 128], "화면 읽기는 왼쪽 아래에서 잰다");
+		open_pass(&device, None, None);
+		device.clear_rect([width as i32 - 20, height as i32 - 10, 20, 10], &[Some(BLUE)], [true; 4], None, None);
+		device.end_pass();
+		device.end_frame().unwrap();
+		let presented = device.read_presented_screen().expect("넘긴 드로어블");
+		assert_eq!(presented.0, [width, height], "드로어블의 크기");
+		for (x, y, expected_pixel, place) in [
+			(0, 0, [255, 0, 0, 255], "왼쪽 위"),
+			(0, height - 1, [0, 255, 0, 255], "왼쪽 아래"),
+			(39, height - 30, [0, 255, 0, 255], "왼쪽 아래 네모의 끝"),
+			(40, height - 30, [255, 0, 0, 255], "네모의 오른쪽 밖"),
+			(39, height - 31, [255, 0, 0, 255], "네모의 위쪽 밖"),
+			(width - 1, 0, [0, 0, 255, 255], "오른쪽 위"),
+			(width - 20, 9, [0, 0, 255, 255], "오른쪽 위 네모의 끝"),
+			(width - 21, 9, [255, 0, 0, 255], "오른쪽 위 네모의 왼쪽 밖"),
+		] {
+			assert_eq!(read_presented_pixel(&presented, x, y), expected_pixel, "표본 {}, {}", expected_sample_count, place);
+		}
+
+		// 레이어는 창의 크기와 배율과 색 공간을 따르고, 화면의 크기가 바뀌면 드로어블도 바뀐다.
+		let (drawable_size, scale_factor, frame, is_window_color_space) = device.read_layer_values().expect("레이어");
+		assert_eq!(drawable_size, [f64::from(width), f64::from(height)]);
+		assert_eq!(scale_factor, request.scale_factor);
+		assert_eq!(frame, [0.0, 0.0, f64::from(width) / scale_factor, f64::from(height) / scale_factor]);
+		assert!(is_window_color_space, "레이어의 색 공간이 창의 것이 아니다");
+		for size in [[200, 100], [64, 300], [width, height]] {
+			device.begin_frame(size).unwrap();
+			open_pass(&device, None, Some(BLUE));
+			device.end_pass();
+			device.end_frame().unwrap();
+			let presented = device.read_presented_screen().expect("크기를 바꾼 뒤의 드로어블");
+			assert_eq!(presented.0, size);
+			assert_eq!(read_presented_pixel(&presented, size[0] - 1, size[1] - 1), [0, 0, 255, 255]);
+		}
+
+		// 표본 하나인 판에서 화면으로 옮긴 프레임도 넘긴다.
+		if expected_sample_count == 1 {
+			let surface = device.create_surface(&SurfaceDescriptor { label: "Window test", format: TextureFormat::Rgba8Unorm, size: [width, height], sample_count: 1 }).unwrap();
+			let target = device.create_render_target(&RenderTargetDescriptor { label: "Window test", colors: &[Some(RenderTargetAttachment::Surface(surface))], depth_stencil: None, resolve_source: None }).unwrap();
+			device.begin_frame([width, height]).unwrap();
+			open_pass(&device, Some(target), Some(GREEN));
+			device.end_pass();
+			let rect = [0, 0, width as i32, height as i32];
+			device.blit(&BlitDescriptor { source: Some(target), source_attachment_index: 0, target: None, target_attachment_index: 0, source_rect: rect, target_rect: rect, is_color: true, is_depth: false, is_stencil: false, is_linear: false });
+			device.end_frame().unwrap();
+			assert_eq!(read_presented_pixel(&device.read_presented_screen().unwrap(), 3, 3), [0, 255, 0, 255]);
+		}
+		assert_eq!(device.read_error_count(), 0, "GPU 의 오류");
+	}
+
+	// 보이지 않는 창에는 넘기지 않고, 드로어블을 기다리며 서지도 않는다. 수직 동기를 켰으면 주사율만큼 쉰다.
+	for use_vertical_sync in [true, false] {
+		let mut request = request.clone();
+		request.use_vertical_sync = use_vertical_sync;
+		let device = MetalDevice::new_for_window_with_library(&request, ShaderPackLibrary::new(ShaderTarget::Msl)).expect("창에 붙는 장치");
+		let start_instant = Instant::now();
+		for _ in 0..30 {
+			device.begin_frame([width, height]).unwrap();
+			open_pass(&device, None, Some(RED));
+			device.end_pass();
+			device.end_frame().unwrap();
+		}
+		let second_count = start_instant.elapsed().as_secs_f64();
+		eprintln!("숨긴 창 30 프레임, 수직 동기 {}: {:.3} 초", use_vertical_sync, second_count);
+		assert!(second_count < 2.0, "숨긴 창에서 드로어블을 기다렸다");
+		assert!(!use_vertical_sync || second_count > 0.08, "넘기지 않는 프레임이 쉬지 않고 돌았다");
+	}
+
+	// 맥의 창이 아니면 까닭을 준다.
+	let mut request = request.clone();
+	request.window_handle = NativeWindowHandle::Wayland { display: std::ptr::null_mut(), surface: std::ptr::null_mut() };
+	assert!(MetalDevice::new_for_window_with_library(&request, ShaderPackLibrary::new(ShaderTarget::Msl)).err().is_some_and(|error| error.contains("맥의 창이 아닙니다")));
+}
+
+//==============================================================================
+/// 시작.
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn main() {
+	// 찍기 모드는 창을 숨기고 독 아이콘과 포커스를 가져가지 않는다. (찍지는 않는다)
+	std::env::set_var("VANILLA_CAPTURE_PATH", std::env::temp_dir().join("vanilla-metal-window.png"));
+	let is_checked = std::rc::Rc::new(std::cell::Cell::new(false));
+	let shared_is_checked = is_checked.clone();
+	install_graphics_device(move |request| {
+		check_window(request);
+		shared_is_checked.set(true);
+		Err(String::from("확인이 끝나 장치를 끼우지 않는다"))
+	});
+	let _engine = Engine::new(EngineConfiguration { window_size: Vector2::create(320.0, 200.0), ..EngineConfiguration::new() });
+	assert!(is_checked.get(), "엔진이 맡긴 함수를 부르지 않았다");
+	println!("창에 내기: 통과");
+}
+
+//==============================================================================
+/// 맥이 아니면 볼 것이 없다.
+//==============================================================================
+#[cfg(not(target_os = "macos"))]
+fn main() {}

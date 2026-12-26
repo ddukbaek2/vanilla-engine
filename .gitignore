@@ -2,3 +2,4 @@
 /web/
 /tests/assets/systemfont/chrome_measure.json
 /tools/externalgraphicsdevice/Cargo.lock
+/backends/*/examples/

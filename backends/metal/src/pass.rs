@@ -7,6 +7,7 @@
 //! - 끊기(suspend)는 셋뿐이다: 이 묶음에서 앞선 패스가 쓴 텍스처를 패스 가운데에 고칠 때, 패스 가운데에 GPU 시간을 재기 시작하거나 끝낼 때, 깊이 판이 없는 판에 깊이를 쓰는 셰이더가 처음 올 때. 끊은 패스는 다음 그리기에서 이어서(Load) 연다.
 //! - 엔진이 고른 것(고른 값)과 명령 묶음에 걸린 것(BoundState)을 따로 들고, 그리기 앞에 바뀐 갈래만 맞춰 건다. 버퍼의 자리가 바뀌거나 샘플러를 고치면 그 갈래를 바뀌었다고 적는다.
 //==============================================================================
+use crate::commands::ScreenTail;
 use crate::device::{DeviceState, ResolveSet};
 use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
@@ -17,6 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLIndexType, MTLLoadAction, MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor, MTLRenderPassDescriptor, MTLSamplerState, MTLScissorRect, MTLStoreAction, MTLTexture, MTLViewport, MTLWinding};
 use std::sync::Arc;
+use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
 
@@ -311,6 +313,7 @@ impl DeviceState {
 	/// 패스 열기. (고른 것을 비우고, 명령 묶음은 처음 그릴 때 연다)
 	//==============================================================================
 	pub(crate) fn open_pass(&mut self, descriptor: &PassDescriptor) {
+		self.is_screen_changed |= descriptor.target.is_none();
 		assert!(!self.pass.is_open, "GraphicsDevice::begin_pass: '{}' 앞의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.", descriptor.label);
 		let target = self.find_target(descriptor.target).unwrap_or_else(|| panic!("GraphicsDevice::begin_pass: '{}' 의 판 {:?} 을 모릅니다. 지웠거나 화면이 없는 프레임입니다.", descriptor.label, descriptor.target));
 		let resolve_set = target.resolve_habit;
@@ -415,6 +418,9 @@ impl DeviceState {
 				depth_descriptor.setLoadAction(MTLLoadAction::DontCare);
 				depth_descriptor.setStoreAction(MTLStoreAction::DontCare);
 			}
+			if self.pass.target.is_none() {
+				self.apply_screen_sample_positions(&descriptor);
+			}
 			let encoder = self.commands.open_main().renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 			encoder.setLabel(Some(&NSString::from_str(&self.pass.label)));
 			self.pass.encoder = Some(encoder);
@@ -422,6 +428,18 @@ impl DeviceState {
 		self.pass.bound = BoundState::new();
 		self.pass.changed_mask = u32::MAX;
 		self.pass.is_started = true;
+	}
+
+	//==============================================================================
+	/// 화면을 여는 패스에 표본의 자리 걸기. (화면을 이어 그리거나 깊이를 푸는 패스도 같은 자리여야 한다)
+	//==============================================================================
+	pub(crate) fn apply_screen_sample_positions(&self, descriptor: &MTLRenderPassDescriptor) {
+		if !self.screen_sample_position_list.is_empty() {
+			// SAFETY: 자리의 수가 화면의 표본 수와 같다.
+			unsafe {
+				descriptor.setSamplePositions_count(self.screen_sample_position_list.as_ptr(), self.screen_sample_position_list.len());
+			}
+		}
 	}
 
 	//==============================================================================
@@ -483,8 +501,24 @@ impl DeviceState {
 		if !self.pass.is_started && self.has_pending_clear() {
 			self.open_encoder();
 		}
+		if self.pass.target.is_none() {
+			self.hold_screen_encoder();
+		}
 		self.close_encoder(None, false);
 		self.release_pass();
+	}
+
+	//==============================================================================
+	/// 닫는 화면의 명령 묶음을 끝내지 않고 넘겨 두기. (프레임의 마지막 그리기면 표본과 깊이를 남기지 않는다)
+	//==============================================================================
+	fn hold_screen_encoder(&mut self) {
+		let Some(encoder) = self.pass.encoder.take() else {
+			return;
+		};
+		let is_resolved = self.pass.resolve_set.color_mask & 1 != 0;
+		let read_action = |pass_attachment: &Option<PassAttachment>| pass_attachment.as_ref().is_some_and(|pass_attachment| pass_attachment.store_action == StoreAction::Store);
+		let store_actions = [read_store_action(read_action(&self.pass.color_list[0]), is_resolved), read_store_action(read_action(&self.pass.depth), false), read_store_action(self.pass.stencil_actions.1 == StoreAction::Store, false)];
+		self.commands.hold_screen_tail(ScreenTail { encoder, is_resolved, store_actions });
 	}
 
 	//==============================================================================
@@ -558,7 +592,10 @@ impl DeviceState {
 				let program = record.find_ready().expect("위에서 끝냈다");
 				let empty_layout = crate::vertexinput::VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
-				autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout))?
+				let start_instant = Instant::now();
+				let selected = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout))?;
+				self.log_build("파이프라인", &record.label, start_instant);
+				selected
 			}
 		};
 		self.pass.pipeline = Some(selected);

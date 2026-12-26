@@ -165,6 +165,20 @@ impl DeviceState {
 	}
 
 	//==============================================================================
+	/// 읽을 한 장. (화면이 멀티샘플이면 패스를 닫을 때마다 풀어 둔 색)
+	//==============================================================================
+	fn find_source_attachment(&self, source: Option<RenderTargetHandle>, color_index: Option<usize>) -> Option<TargetAttachment> {
+		match (source, color_index) {
+			(None, Some(0)) => {
+				self.find_screen_color()
+			}
+			_ => {
+				self.find_attachment(source, color_index)
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 붙은 텍스처를 이 묶음에서 쓴다고 적기.
 	//==============================================================================
 	fn mark_plane_used(&self, attachment: &TargetAttachment) {
@@ -177,8 +191,9 @@ impl DeviceState {
 	/// 판에서 판으로 옮기기.
 	//==============================================================================
 	pub(crate) fn blit_targets(&mut self, descriptor: &BlitDescriptor) {
+		self.is_screen_changed |= descriptor.target.is_none();
 		if descriptor.is_color {
-			let source = self.find_attachment(descriptor.source, Some(descriptor.source_attachment_index));
+			let source = self.find_source_attachment(descriptor.source, Some(descriptor.source_attachment_index));
 			let target = self.find_attachment(descriptor.target, Some(descriptor.target_attachment_index));
 			if let (Some(source), Some(target)) = (source, target) {
 				self.copy_plane(PlaneCopy { source, source_rect: descriptor.source_rect, target, target_rect: descriptor.target_rect, is_linear: descriptor.is_linear }, true, false);
@@ -405,15 +420,26 @@ impl DeviceState {
 				let color_descriptor = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
 				describe(&color_descriptor);
 			}
+			if self.is_screen_plane(source) {
+				self.apply_screen_sample_positions(&descriptor);
+			}
 			let encoder = self.commands.open_main().renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 			encoder.endEncoding();
 		});
 	}
 
 	//==============================================================================
+	/// 화면에 붙은 판인지.
+	//==============================================================================
+	fn is_screen_plane(&self, attachment: &TargetAttachment) -> bool {
+		self.find_target(None).is_some_and(|screen| screen.color_list.iter().flatten().chain(&screen.depth_stencil).any(|screen_attachment| screen_attachment.texture == attachment.texture))
+	}
+
+	//==============================================================================
 	/// 멀티샘플 판을 통째로 풀기. (그 판의 패스가 열려 있으면 닫으면서)
 	//==============================================================================
 	pub(crate) fn resolve_targets(&mut self, descriptor: &ResolveDescriptor) {
+		self.is_screen_changed |= descriptor.target.is_none();
 		let is_pass_closed = self.pass.is_open();
 		let resolved_set = if is_pass_closed { self.resolve_open_pass(descriptor) } else { ResolveSet::default() };
 		let scratch_list = self.target_table.get(descriptor.source.read_index()).map(|record| record.resolve_scratch_list.clone()).unwrap_or_default();
@@ -489,7 +515,7 @@ impl DeviceState {
 	/// 판의 네모를 텍스처로 옮기기. (판 밖은 옮기지 않는다)
 	//==============================================================================
 	pub(crate) fn copy_target(&mut self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
-		let Some(source) = self.find_attachment(source, Some(0)) else {
+		let Some(source) = self.find_source_attachment(source, Some(0)) else {
 			return;
 		};
 		let Some(target) = self.texture_table.get(texture.read_index()).map(|record| create_texture_attachment(record, texture, region.level, region.layer)) else {
@@ -528,7 +554,7 @@ impl DeviceState {
 		if bytes.len() < byte_count {
 			return Err(format!("GraphicsDevice::read_target: 받을 자리가 모자랍니다. ({} x {} 의 {:?} 에 {} 바이트, 받은 것 {} 바이트)", width, height, format, byte_count, bytes.len()));
 		}
-		let Some(attachment) = self.find_attachment(source, Some(attachment_index)) else {
+		let Some(attachment) = self.find_source_attachment(source, Some(attachment_index)) else {
 			return Err(format!("GraphicsDevice::read_target: 판에 {} 번 색 판이 없습니다.", attachment_index));
 		};
 		if attachment.sample_count > 1 {
@@ -563,6 +589,23 @@ impl DeviceState {
 			convert_read(attachment.format, stored_row, format, &mut bytes[start..start + clipped_width as usize * texel_byte_count]);
 		}
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 여덟 비트 네 채널 텍스처를 통째로 읽기. (시험용, 첫 행부터 빈틈 없이)
+	//==============================================================================
+	pub(crate) fn read_plain_texture(&mut self, texture: &crate::texture::MetalTexture) -> ([u32; 2], Vec<u8>) {
+		let size = [texture.width() as u32, texture.height() as u32];
+		let row_byte_count = size[0] as usize * 4;
+		let byte_count = row_byte_count * size[1] as usize;
+		let chunk = BufferChunk::new(&self.device, "vanilla-engine 읽기", byte_count).unwrap_or_else(|error| panic!("{}", error));
+		// SAFETY: 버퍼의 크기가 텍스처의 바이트와 같다.
+		unsafe {
+			self.commands.open_main_blit().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(texture, 0, 0, new_origin(0, 0, 0), new_size(size[0], size[1]), &chunk.buffer, 0, row_byte_count, byte_count);
+		}
+		let serial = self.submit_commands();
+		self.commands.wait_for(serial);
+		(size, BufferSlice::new_whole(chunk).read(byte_count).to_vec())
 	}
 }
 

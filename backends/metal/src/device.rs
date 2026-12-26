@@ -14,12 +14,15 @@ use crate::quads::QuadRenderer;
 use crate::slottable::SlotTable;
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, read_texture_type, MetalSampler, MetalTexture, SamplerCache, SurfaceRecord, TargetAttachment, TextureRecord};
 use crate::vertexinput::{check_vertex_input_descriptor, BufferRecord, VertexInputRecord, VertexLayout, VertexLayoutTable};
+use crate::window::WindowOutput;
 use crate::worker::{BuildSlot, WorkerPool};
 use objc2::rc::autoreleasepool;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage};
+use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSamplePosition, MTLSize, MTLStorageMode, MTLTextureUsage};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Instant;
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
 use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPack, ShaderTarget};
@@ -146,13 +149,23 @@ pub(crate) struct DeviceState {
 	pub(crate) target_table: SlotTable<TargetRecord>,
 	pub(crate) program_table: SlotTable<ProgramRecord>,
 	timer_table: SlotTable<()>,
-	/// 화면 대신 그리는 판. (첫 행이 아래라 화면에 낼 때 위아래를 돌린다)
+	/// 화면으로 그리는 판. (첫 행이 아래라 창에 낼 때 위아래를 돌린다, 멀티샘플이면 패스를 닫을 때마다 풀어 둘 자리가 resolve_scratch_list 에 있다)
 	screen: Option<TargetRecord>,
+	/// 화면의 표본 수.
+	screen_sample_count: u32,
+	/// 화면의 패스에 거는 표본의 자리. (비어 있으면 처음 값, read_screen_sample_positions)
+	pub(crate) screen_sample_position_list: Vec<MTLSamplePosition>,
+	/// 이 프레임에 화면의 패스를 열었거나 화면으로 옮겼는지. (그런 프레임만 창에 넘긴다)
+	pub(crate) is_screen_changed: bool,
+	/// 창. (창 없이 지은 장치면 None)
+	window: Option<WindowOutput>,
 	/// 낸 프레임마다의 마지막 차례.
 	frame_serial_list: VecDeque<u64>,
 	pub(crate) pass: PassState,
 	/// 버리는 깊이 판. (크기와 표본 수마다)
 	placeholder_depth_list: Vec<([u32; 2], u32, MetalTexture)>,
+	/// 그리는 스레드가 짓느라 멈춘 시간을 적는지. (환경 변수 VANILLA_METAL_BUILD_LOG=1)
+	is_build_logged: bool,
 }
 
 impl DeviceState {
@@ -201,6 +214,15 @@ impl DeviceState {
 	}
 
 	//==============================================================================
+	/// 그리는 스레드가 짓느라 멈춘 시간 적기. (VANILLA_METAL_BUILD_LOG=1 일 때만)
+	//==============================================================================
+	pub(crate) fn log_build(&self, kind_name: &str, label: &str, start_instant: Instant) {
+		if self.is_build_logged {
+			eprintln!("Metal 장치: 그리는 스레드가 {} '{}' 을 짓느라 {:.2} ms 멈췄습니다.", kind_name, label, start_instant.elapsed().as_secs_f64() * 1000.0);
+		}
+	}
+
+	//==============================================================================
 	/// 맡긴 프로그램 끝내기. (끝날 때까지 기다린다, 짓지 못했으면 지우고 까닭을 준다)
 	//==============================================================================
 	pub(crate) fn finish_program_build(&mut self, program: ProgramHandle) -> Result<(), String> {
@@ -211,10 +233,18 @@ impl DeviceState {
 		if matches!(record.state, ProgramState::Ready(_)) {
 			return Ok(());
 		}
+		let start_instant = Instant::now();
 		if let Err(error) = record.finish() {
 			self.program_table.remove(index);
 			return Err(error);
 		}
+		if self.is_build_logged && start_instant.elapsed().as_micros() > 100 {
+			let label = record.label.clone();
+			self.log_build("맡긴 셰이더", &label, start_instant);
+		}
+		let Some(record) = self.program_table.get_mut(index) else {
+			return Ok(());
+		};
 		let binding_list: Vec<SamplerBinding> = record.find_ready().map(|program| program.sampler_list.clone()).unwrap_or_default();
 		let pipeline_list = std::mem::take(&mut record.waiting_pipeline_list);
 		for binding in &binding_list {
@@ -282,7 +312,15 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 화면 대신 그리는 판 짓기. (크기가 같으면 그대로)
+	/// 화면의 색. (표본 하나, 멀티샘플이면 풀어 둔 것)
+	//==============================================================================
+	pub(crate) fn find_screen_color(&self) -> Option<TargetAttachment> {
+		let screen = self.screen.as_ref()?;
+		screen.resolve_scratch_list.first().or_else(|| screen.color_list.first()).cloned().flatten()
+	}
+
+	//==============================================================================
+	/// 화면으로 그리는 판 짓기. (크기가 같으면 그대로)
 	//==============================================================================
 	fn prepare_screen(&mut self, screen_size: [u32; 2]) -> Result<(), String> {
 		if screen_size.contains(&0) {
@@ -292,15 +330,36 @@ impl DeviceState {
 		if self.screen.as_ref().is_some_and(|screen| screen.size == screen_size) {
 			return Ok(());
 		}
-		let create = |label: &str, format: TextureFormat| {
+		// 앞 크기의 것을 먼저 놓는다. (크기를 바꾸는 동안 두 벌을 쥐지 않게)
+		self.screen = None;
+		let create = |label: &str, format: TextureFormat, sample_count: u32| {
 			let pixel_format = find_pixel_format(format).expect("화면의 형식은 Metal 에 있다");
-			let texture = allocate_texture(&self.device, label, &describe_plane(pixel_format, screen_size, 1, MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead, MTLStorageMode::Private))?;
-			Ok::<TargetAttachment, String>(TargetAttachment { texture, handle: None, format, size: screen_size, sample_count: 1, level: 0, slice: 0, depth_plane: 0 })
+			let texture = allocate_texture(&self.device, label, &describe_plane(pixel_format, screen_size, sample_count, MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead, MTLStorageMode::Private))?;
+			Ok::<TargetAttachment, String>(TargetAttachment { texture, handle: None, format, size: screen_size, sample_count, level: 0, slice: 0, depth_plane: 0 })
 		};
-		let color = create("vanilla-engine 화면", SCREEN_COLOR_FORMAT)?;
-		let depth_stencil = create("vanilla-engine 화면의 깊이", SCREEN_DEPTH_FORMAT)?;
-		self.screen = Some(TargetRecord::new(vec![Some(color)], Some(depth_stencil)));
+		let sample_count = self.screen_sample_count;
+		let color = create("vanilla-engine 화면", SCREEN_COLOR_FORMAT, sample_count)?;
+		let depth_stencil = create("vanilla-engine 화면의 깊이", SCREEN_DEPTH_FORMAT, sample_count)?;
+		let mut screen = TargetRecord::new(vec![Some(color)], Some(depth_stencil));
+		if sample_count > 1 {
+			screen.resolve_habit = ResolveSet { color_mask: 1, ..ResolveSet::default() };
+			screen.resolve_scratch_list = vec![Some(create("vanilla-engine 푼 화면", SCREEN_COLOR_FORMAT, 1)?)];
+		}
+		self.screen = Some(screen);
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 화면을 창에 넘기는 명령 적기.
+	///
+	/// # 돌려줌
+	/// 넘겼으면 true. 창 없이 지었거나 창이 보이지 않으면 false.
+	//==============================================================================
+	fn present_screen(&mut self) -> bool {
+		let Some(screen_color) = self.find_screen_color() else {
+			return false;
+		};
+		self.window.as_mut().is_some_and(|window| window.present(&mut self.commands, &screen_color))
 	}
 
 	//==============================================================================
@@ -323,16 +382,18 @@ impl DeviceState {
 	}
 }
 
-/// 화면 대신 그리는 판의 색 형식.
+/// 화면으로 그리는 판의 색 형식.
 const SCREEN_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
-/// 화면 대신 그리는 판의 깊이 형식.
+/// 화면으로 그리는 판의 깊이 형식.
 const SCREEN_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24Stencil8;
 
 //==============================================================================
 /// Metal 그래픽 장치.
-/// - 엔진의 GlContext 에 끼운다. 창에 내는 길은 아직 없어, 화면(target 이 None)에 그린 것은 안의 텍스처에 남는다.
+/// - 게임은 보통 `install` 을 부르고, 스스로 짓지 않는다. `new_for_window` 로 지으면 화면(target 이 None)에 그린 것을 프레임마다 창에 낸다.
+/// - `new` 로 지으면 창이 없다. 화면에 그린 것은 안의 텍스처에 남고 read_target 으로 읽는다.
 ///
 /// # 예제
+/// 창 없이 짓기
 /// ```rust,no_run
 /// use vanilla_metal::MetalDevice;
 /// use vanilla::graphicsdevice::GraphicsDevice;
@@ -380,6 +441,29 @@ fn read_limits(device: &MetalDeviceObject, sample_count_list: &[u32]) -> DeviceL
 //==============================================================================
 fn read_uniform_alignment(device: &MetalDeviceObject) -> usize {
 	if device.supportsFamily(MTLGPUFamily::Apple1) { 32 } else { 256 }
+}
+
+//==============================================================================
+/// 화면의 표본 자리. (처음 자리를 위아래로 뒤집은 것)
+/// - 화면을 첫 행이 아래인 텍스처에 그렸다가 창에 낼 때 돌리므로, 처음 자리로 그리면 창에서는 표본이 위아래로 뒤집혀 놓인다. 맥의 OpenGL 은 창에 바로 그려 뒤집히지 않는다.
+///   그래서 도형의 가장자리가 표본 하나(덮인 정도 1/4)만큼 갈린다. 뒤집은 자리로 그려 OpenGL 의 창과 같은 가장자리를 낸다. 판(RenderTarget)은 두 길이 처음부터 같아 그대로 둔다.
+/// - 자리를 고를 수 없는 GPU 면 처음 자리 그대로다. 가장자리만 갈린다.
+//==============================================================================
+#[cfg_attr(vanilla_external_platform, allow(dead_code))]
+fn read_screen_sample_positions(device: &MetalDeviceObject, sample_count: u32) -> Vec<MTLSamplePosition> {
+	if sample_count < 2 || !device.areProgrammableSamplePositionsSupported() {
+		return Vec::new();
+	}
+	let mut position_list = vec![MTLSamplePosition { x: 0.0, y: 0.0 }; sample_count as usize];
+	// SAFETY: 받는 표본 수이고 자리의 수가 그 수와 같다.
+	unsafe {
+		device.getDefaultSamplePositions_count(NonNull::from(&mut position_list[..]).cast(), sample_count as usize);
+	}
+	for position in &mut position_list {
+		// 자리는 1/16 칸이고 1 은 받지 않는다.
+		position.y = (1.0 - position.y).min(15.0 / 16.0);
+	}
+	position_list
 }
 
 impl MetalDevice {
@@ -439,13 +523,102 @@ impl MetalDevice {
 				program_table: SlotTable::new(),
 				timer_table: SlotTable::new(),
 				screen: None,
+				screen_sample_count: 1,
+				screen_sample_position_list: Vec::new(),
+				is_screen_changed: false,
+				window: None,
 				frame_serial_list: VecDeque::new(),
 				pass: PassState::new(),
 				placeholder_depth_list: Vec::new(),
+				is_build_logged: std::env::var("VANILLA_METAL_BUILD_LOG").is_ok_and(|value| value == "1"),
 				device: metal_device.clone(),
 			};
 			Ok(MetalDevice { limits: read_limits(&metal_device, &sample_count_list), adapter_name: metal_device.name().to_string(), sample_count_list, metal_device, state: RefCell::new(state) })
 		})
+	}
+
+	//==============================================================================
+	/// 창에 내는 장치 생성. (install 이 이것을 부른다, 주 스레드에서만 된다)
+	/// - 셰이더는 게임과 함께 실린 꾸러미에서 찾는다. (ShaderPackLibrary::find_installed)
+	/// - 화면의 표본 수는 청한 수를 넘지 않는 가장 큰 받는 수다.
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	///
+	/// # 돌려줌
+	/// 장치. 맥의 창이 아니거나, Metal 을 쓸 수 없거나, 셰이더의 꾸러미도 굽는 도구도 없으면 까닭. (엔진은 까닭을 적고 OpenGL 로 그린다)
+	///
+	/// # 예제
+	/// 장치를 스스로 지어 끼우기
+	/// ```rust,no_run
+	/// use vanilla_metal::MetalDevice;
+	///
+	/// vanilla::install_graphics_device(|request| {
+	/// 	let device = MetalDevice::new_for_window(request)?;
+	/// 	println!("{}", device.get_adapter_name());
+	/// 	Ok(Box::new(device))
+	/// });
+	/// ```
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window(request: &vanilla::GraphicsDeviceRequest) -> Result<MetalDevice, String> {
+		MetalDevice::new_for_window_with_library(request, ShaderPackLibrary::find_installed(ShaderTarget::Msl)?)
+	}
+
+	//==============================================================================
+	/// 셰이더를 찾을 곳을 정해 창에 내는 장치 생성. (꾸러미를 게임의 파일 꼴에 넣어 두었을 때)
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	/// - `library`: 셰이더를 찾을 곳. (표적은 MSL)
+	///
+	/// # 돌려줌
+	/// 장치. 맥의 창이 아니거나 Metal 을 쓸 수 없으면 까닭.
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window_with_library(request: &vanilla::GraphicsDeviceRequest, library: ShaderPackLibrary) -> Result<MetalDevice, String> {
+		let vanilla::NativeWindowHandle::MacOs { view } = request.window_handle else {
+			return Err(format!("Metal 장치: 맥의 창이 아닙니다. ({:?})", request.window_handle));
+		};
+		let mut device = MetalDevice::new_with_library(library)?;
+		let sample_count = device.sample_count_list.iter().copied().find(|sample_count| *sample_count <= request.sample_count).unwrap_or(1);
+		let window = autoreleasepool(|_| WindowOutput::new(&device.metal_device, view, request.scale_factor, request.use_vertical_sync))?;
+		let state = device.state.get_mut();
+		state.screen_sample_count = sample_count;
+		state.screen_sample_position_list = read_screen_sample_positions(&device.metal_device, sample_count);
+		state.window = Some(window);
+		Ok(device)
+	}
+
+	//==============================================================================
+	/// 넘긴 화면을 쥐어 두기. (시험용, 숨긴 창에도 넘긴다)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn keep_presented_screen(&self) {
+		if let Some(window) = &mut self.state.borrow_mut().window {
+			window.keep_presented();
+		}
+	}
+
+	//==============================================================================
+	/// 마지막에 창에 넘긴 드로어블의 바이트. (시험용, 첫 행이 위, BGRA 의 차례, keep_presented_screen 뒤에 넘긴 것만)
+	///
+	/// # 돌려줌
+	/// 가로와 세로와 바이트. 넘긴 것이 없으면 None.
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_presented_screen(&self) -> Option<([u32; 2], Vec<u8>)> {
+		let state = &mut *self.state.borrow_mut();
+		let texture = state.window.as_ref()?.find_presented_texture()?;
+		Some(autoreleasepool(|_| state.read_plain_texture(&texture)))
+	}
+
+	//==============================================================================
+	/// 창의 레이어에 적은 값. (시험용, 드로어블의 크기, 배율, 자리, 색 공간이 창의 것인지)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_layer_values(&self) -> Option<([f64; 2], f64, [f64; 4], bool)> {
+		self.state.borrow().window.as_ref().map(WindowOutput::read_layer_values)
 	}
 
 	//==============================================================================
@@ -806,7 +979,7 @@ impl GraphicsDevice for MetalDevice {
 				state.target_table.get(render_target.read_index()).map_or(TargetSignature::EMPTY, |record| record.signature)
 			}
 			None => {
-				let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), ..TargetSignature::EMPTY };
+				let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), sample_count: state.screen_sample_count as u8, ..TargetSignature::EMPTY };
 				signature.colors[0] = Some(SCREEN_COLOR_FORMAT);
 				signature
 			}
@@ -828,7 +1001,9 @@ impl GraphicsDevice for MetalDevice {
 		let slot = BuildSlot::new();
 		let program = ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, slot.clone())));
 		if !descriptor.is_deferred {
+			let start_instant = Instant::now();
 			autoreleasepool(|_| slot.finish(state.shader_builder.build(descriptor.label, descriptor.vertex_source, descriptor.fragment_source)));
+			state.log_build("셰이더", descriptor.label, start_instant);
 			state.finish_program_build(program)?;
 			return Ok(program);
 		}
@@ -958,16 +1133,21 @@ impl GraphicsDevice for MetalDevice {
 				eprintln!("{}", error);
 				return Err(DeviceError::DeviceLost);
 			}
+			if let Some(window) = &mut state.window {
+				window.follow_window(screen_size);
+			}
 			Ok(())
 		})
 	}
 
 	//==============================================================================
-	/// 프레임 닫기. (모은 명령을 낸다)
+	/// 프레임 닫기. (화면에 그린 것이 있으면 창에 넘기고, 모은 명령을 내고, 다음 프레임을 시작할 때까지 화면의 주사를 기다린다)
 	//==============================================================================
 	fn end_frame(&self) -> Result<(), DeviceError> {
 		let state = &mut *self.state.borrow_mut();
 		assert!(!state.pass.is_open(), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
+		state.commands.close_screen_tail(true);
+		let is_presented = std::mem::take(&mut state.is_screen_changed) && autoreleasepool(|_| state.present_screen());
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
 		let (serial, completed_serial) = (state.commands.get_serial(), state.commands.get_completed_serial());
@@ -975,6 +1155,9 @@ impl GraphicsDevice for MetalDevice {
 		state.versioned.trim(serial, completed_serial);
 		if state.commands.is_device_lost() {
 			return Err(DeviceError::DeviceLost);
+		}
+		if let Some(window) = &mut state.window {
+			autoreleasepool(|_| window.wait_for_next_frame(is_presented));
 		}
 		Ok(())
 	}
