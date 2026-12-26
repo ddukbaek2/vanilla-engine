@@ -1,0 +1,229 @@
+//==============================================================================
+//! 구운 셰이더 꾸러미의 시험. (GL 과 도구 없이 돈다)
+//! - 쓰고 읽은 것이 같은지, 깨지거나 잘리거나 모르는 판이면 까닭을 주는지, 같은 입력이 같은 바이트인지 본다.
+//! - 되비추기 자료의 물음(이름 찾기, 값 쓰기)이 GL 과 같은 답인지는 tools/shaderbaker/tests/reflection.rs 가 진짜 GL 과 견준다. 여기서는 규칙마다 하나씩 본다.
+//==============================================================================
+use super::*;
+
+//==============================================================================
+/// 해시 한 바이트로 채운 짝.
+//==============================================================================
+fn create_pair(vertex_byte: u8, fragment_byte: u8, target_list: &[ShaderTarget]) -> ShaderPackPair {
+	let float_type = |column_count: u8, row_count: u8| ShaderValueType { component: ShaderComponent::Float, column_count, row_count };
+	let place = |byte_offset: u32, array_stride: u32, matrix_stride: u32| Some(ShaderUniformPlace { byte_offset, array_stride, matrix_stride });
+	ShaderPackPair {
+		vertex_hash: [vertex_byte; 32],
+		fragment_hash: [fragment_byte; 32],
+		name: format!("시험/{}-{}", vertex_byte, fragment_byte),
+		reflection: ShaderReflection {
+			loose_blocks: [Some(ShaderLooseBlock { byte_count: 256, binding: 0 }), Some(ShaderLooseBlock { byte_count: 64, binding: 0 })],
+			uniforms: vec![
+				ShaderUniform { name: String::from("scale"), value_type: float_type(1, 1), count: 1, is_array: false, places: [place(0, 0, 0), place(48, 0, 0)] },
+				ShaderUniform { name: String::from("offsets"), value_type: float_type(1, 2), count: 3, is_array: true, places: [place(16, 16, 0), None] },
+				ShaderUniform { name: String::from("normalMatrix"), value_type: float_type(3, 3), count: 1, is_array: false, places: [place(64, 0, 16), None] },
+				ShaderUniform { name: String::from("lights[1].color"), value_type: float_type(1, 3), count: 1, is_array: false, places: [None, place(0, 0, 0)] },
+				ShaderUniform { name: String::from("lights[1].weights"), value_type: float_type(1, 1), count: 2, is_array: true, places: [None, place(16, 16, 0)] },
+				ShaderUniform { name: String::from("isFlipped"), value_type: ShaderValueType { component: ShaderComponent::Bool, column_count: 1, row_count: 1 }, count: 1, is_array: false, places: [place(112, 0, 0), None] },
+				ShaderUniform { name: String::from("viewMatrix"), value_type: float_type(4, 4), count: 2, is_array: true, places: [place(128, 64, 16), None] },
+			],
+			blocks: vec![ShaderUniformBlock { name: String::from("JointBlock"), byte_count: 6144, bindings: [Some(1), None] }],
+			samplers: vec![
+				ShaderSampler { name: String::from("mainTexture"), shape: TextureShape::Flat, component: ShaderComponent::Float, is_compare: false, count: 1, is_array: false, slots: [None, Some(0)] },
+				ShaderSampler { name: String::from("layerList"), shape: TextureShape::Array(0), component: ShaderComponent::Uint, is_compare: false, count: 2, is_array: true, slots: [Some(0), Some(1)] },
+				ShaderSampler { name: String::from("shadowTexture"), shape: TextureShape::Cube, component: ShaderComponent::Float, is_compare: true, count: 1, is_array: false, slots: [None, Some(3)] },
+				ShaderSampler { name: String::from("volume"), shape: TextureShape::Volume(0), component: ShaderComponent::Int, is_compare: false, count: 1, is_array: false, slots: [None, Some(4)] },
+			],
+			attributes: vec![
+				ShaderAttribute { name: String::from("vertexPosition"), value_type: float_type(1, 3), location: 0, source_location: None },
+				ShaderAttribute { name: String::from("vertexJoints"), value_type: ShaderValueType { component: ShaderComponent::Uint, column_count: 1, row_count: 4 }, location: 5, source_location: Some(5) },
+			],
+			outputs: vec![ShaderOutput { name: String::from("fragmentColor"), location: 0, value_type: float_type(1, 4), count: 1 }],
+			features: ShaderFeatures { writes_fragment_depth: vertex_byte == 1, uses_discard: true, writes_point_size: false, reads_point_coordinate: true, reads_vertex_index: false, reads_instance_index: true },
+		},
+		code_list: target_list.iter().map(|target| ShaderCode { target: *target, vertex: format!("정점 {} {}", target.get_name(), vertex_byte).into_bytes(), fragment: format!("조각 {} {}", target.get_name(), fragment_byte).into_bytes() }).collect(),
+	}
+}
+
+//==============================================================================
+/// 시험에 쓰는 짝 셋. (둘은 정점 글이 같다)
+//==============================================================================
+fn create_pair_list() -> Vec<ShaderPackPair> {
+	vec![create_pair(9, 1, &ShaderTarget::ALL), create_pair(1, 7, &[ShaderTarget::Msl]), create_pair(1, 2, &[ShaderTarget::Msl, ShaderTarget::Hlsl])]
+}
+
+//==============================================================================
+/// 짝을 모두 읽기. (목록, 되비추기 자료, 표적마다의 글, 하나라도 깨졌으면 Err)
+//==============================================================================
+fn read_all_pairs(bytes: Vec<u8>) -> Result<Vec<ShaderPackPair>, String> {
+	let pack = ShaderPack::from_bytes(bytes)?;
+	pack.list_entries().iter().map(|entry| pack.read_pair(entry)).collect()
+}
+
+//==============================================================================
+/// SHA-256 이 알려진 값과 같다. (FIPS 180-4 의 "abc", 빈 글, 덧붙임이 한 블록과 두 블록으로 갈리는 길이들)
+//==============================================================================
+#[test]
+fn sha256_matches_known_values() {
+	let read_hash_text = |bytes: &[u8]| write_hash_text(&read_sha256(bytes));
+	assert_eq!(read_hash_text(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+	assert_eq!(read_hash_text(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+	for (count, hash_text) in [
+		(55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+		(56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+		(63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+		(64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+		(65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+		(119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"),
+		(120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"),
+		(1000, "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"),
+	] {
+		assert_eq!(read_hash_text(&vec![b'a'; count]), hash_text, "{} 바이트", count);
+	}
+}
+
+//==============================================================================
+/// 쓴 꾸러미를 메모리와 파일에서 읽으면 짝이 그대로다. (해시의 차례로, 같은 덩어리는 한 번만 담는다)
+//==============================================================================
+#[test]
+fn pack_is_read_back() {
+	let pair_list = create_pair_list();
+	let bytes = write_shader_pack("shaderbaker 시험", &pair_list);
+	let mut sorted_list = pair_list.clone();
+	sorted_list.sort_by_key(|pair| (pair.vertex_hash, pair.fragment_hash));
+	assert_eq!(read_all_pairs(bytes.clone()).expect("읽기"), sorted_list);
+	let folder = std::env::temp_dir().join(format!("vanilla-shaderpack-{}", std::process::id()));
+	std::fs::create_dir_all(&folder).expect("임시 폴더");
+	let path = folder.join("test.shaderpack");
+	write_whole_file(&path, &bytes).expect("쓰기");
+	assert_eq!(std::fs::read_dir(&folder).expect("폴더").count(), 1, "쓰던 파일이 남지 않는다");
+	let pack = ShaderPack::open(&path).expect("열기");
+	assert_eq!(pack.get_tool(), "shaderbaker 시험");
+	assert_eq!(pack.list_entries().len(), 3);
+	let entry = pack.find(&[1; 32], &[2; 32]).expect("짝");
+	assert_eq!(pack.read_pair(entry).expect("짝 읽기"), pair_list[2]);
+	assert!(pack.read_code(entry, ShaderTarget::Spirv).expect("없는 표적").is_none());
+	assert_eq!(pack.read_code(entry, ShaderTarget::Hlsl).expect("글").expect("표적").fragment, "조각 hlsl 2".as_bytes());
+	assert_eq!(pack.read_code_size(entry, ShaderTarget::Hlsl).expect("크기").0, ("정점 hlsl 1".len() + "조각 hlsl 2".len()) as u64);
+	assert!(pack.find(&[1; 32], &[3; 32]).is_none());
+	// 되비추기 자료 셋 가운데 다른 것 둘과, 글 열둘 가운데 정점 글이 같은 두 짝이 나눠 쓰는 MSL 하나를 뺀 열하나.
+	assert_eq!(pack.block_list.len(), 2 + 11);
+	drop(pack);
+	std::fs::remove_dir_all(&folder).expect("치우기");
+}
+
+//==============================================================================
+/// 같은 짝이면 넘긴 차례가 달라도 바이트까지 같고, 같은 해시가 둘이면 뒤 것이 남는다. 빈 꾸러미도 된다.
+//==============================================================================
+#[test]
+fn same_pairs_write_same_bytes() {
+	let mut pair_list = create_pair_list();
+	let bytes = write_shader_pack("shaderbaker 시험", &pair_list);
+	pair_list.reverse();
+	pair_list[0].code_list.reverse();
+	assert_eq!(write_shader_pack("shaderbaker 시험", &pair_list), bytes);
+	let mut replaced_pair = pair_list[0].clone();
+	replaced_pair.name = String::from("뒤 것");
+	pair_list.push(replaced_pair.clone());
+	let read_list = read_all_pairs(write_shader_pack("shaderbaker 시험", &pair_list)).expect("읽기");
+	assert_eq!(read_list.len(), 3);
+	assert_eq!(read_list.iter().filter(|pair| pair.name == "뒤 것").count(), 1);
+	assert!(read_all_pairs(write_shader_pack("", &[])).expect("빈 꾸러미").is_empty());
+}
+
+//==============================================================================
+/// 바이트 하나라도 깨지거나 잘리거나 덧붙은 꾸러미는 멈추지 않고 까닭을 준다. (어느 자리든)
+//==============================================================================
+#[test]
+fn broken_packs_are_rejected() {
+	let bytes = write_shader_pack("shaderbaker 시험", &create_pair_list());
+	for index in 0..bytes.len() {
+		for mask in [0x01, 0x80, 0xff] {
+			let mut broken_bytes = bytes.clone();
+			broken_bytes[index] ^= mask;
+			// zlib 머리의 창 크기와 압축 정도의 비트는 내용을 바꾸지 않을 수 있다. 그때는 읽은 것이 그대로여야 한다.
+			if let Ok(pair_list) = read_all_pairs(broken_bytes) {
+				assert_eq!(pair_list, read_all_pairs(bytes.clone()).unwrap(), "{} 번째 바이트를 {:#x} 로 뒤집은 것", index, mask);
+			}
+		}
+		assert!(read_all_pairs(bytes[..index].to_vec()).is_err(), "{} 바이트로 자른 것", index);
+	}
+	let mut longer_bytes = bytes.clone();
+	longer_bytes.push(0);
+	assert!(ShaderPack::from_bytes(longer_bytes).is_err_and(|error_message| error_message.contains("깨졌다")));
+	assert!(ShaderPack::from_bytes(bytes[..bytes.len() - 1].to_vec()).is_err_and(|error_message| error_message.contains("잘렸다")));
+	assert!(ShaderPack::from_bytes(b"#version 300 es".to_vec()).is_err_and(|error_message| error_message.contains("꾸러미가 아니다")));
+	assert!(ShaderPack::from_bytes(Vec::new()).is_err());
+	let mut other_version = bytes.clone();
+	other_version[8..12].copy_from_slice(&7u32.to_le_bytes());
+	let error_message = ShaderPack::from_bytes(other_version).err().expect("모르는 판");
+	assert!(error_message.contains("판이 7"), "{}", error_message);
+	let error_message = ShaderPack::open(Path::new("없는/꾸러미.shaderpack")).err().expect("없는 파일");
+	assert!(error_message.contains("없는/꾸러미.shaderpack"), "{}", error_message);
+}
+
+//==============================================================================
+/// 유니폼을 GL 의 이름 꼴로 찾는다. (배열의 원소, 구조체 배열의 칸, 배열이 아닌 것에 붙인 번호와 넘는 번호는 없음)
+//==============================================================================
+#[test]
+fn uniform_names_are_found_like_gl() {
+	let reflection = create_pair(1, 2, &[]).reflection;
+	let value = |index: u32, element: u32| Some(ShaderUniformLocation::Value { index, element });
+	let sampler = |index: u32, element: u32| Some(ShaderUniformLocation::Sampler { index, element });
+	for (name, location) in [
+		("scale", value(0, 0)),
+		("scale[0]", None),
+		("offsets", value(1, 0)),
+		("offsets[0]", value(1, 0)),
+		("offsets[2]", value(1, 2)),
+		("offsets[3]", None),
+		("offsets[]", None),
+		("offsets[1", None),
+		("offsets[-1]", None),
+		("offsets[99999999999]", None),
+		("lights[1].color", value(3, 0)),
+		("lights[0].color", None),
+		("lights[1]", None),
+		("lights[1].weights[1]", value(4, 1)),
+		("lights[1].weights", value(4, 0)),
+		("mainTexture", sampler(0, 0)),
+		("mainTexture[0]", None),
+		("layerList[1]", sampler(1, 1)),
+		("layerList[2]", None),
+		("JointBlock", None),
+		("missing", None),
+		("", None),
+	] {
+		assert_eq!(reflection.find_uniform(name), location, "{}", name);
+	}
+	assert_eq!(reflection.find_attribute("vertexJoints"), Some(5));
+	assert_eq!(reflection.find_attribute("missing"), None);
+	assert_eq!(reflection.list_integer_attributes(), ["vertexJoints"]);
+	assert_eq!(reflection.find_block("JointBlock").expect("블록").bindings, [Some(1), None]);
+	assert_eq!(reflection.list_samplers()[1], ProgramSampler { name: String::from("layerList"), shape: TextureShape::Array(0), count: 2 });
+}
+
+//==============================================================================
+/// 값을 두 단계의 자리에 std140 으로 쓴다. (배열의 걸음, 행렬의 열, 참과 거짓, 가운데 원소부터, 맞지 않는 타입은 쓰지 않음)
+//==============================================================================
+#[test]
+fn uniform_values_are_written() {
+	let reflection = create_pair(1, 2, &[]).reflection;
+	let (mut vertex_bytes, mut fragment_bytes) = (vec![0u8; 256], vec![0u8; 64]);
+	let mut write = |name: &str, value: UniformValue| reflection.write_uniform([&mut vertex_bytes, &mut fragment_bytes], reflection.find_uniform(name).expect(name), value);
+	assert_eq!(write("scale", UniformValue::Float(1, &[2.5])), [true, true]);
+	assert_eq!(write("offsets[1]", UniformValue::Float(2, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])), [true, false]);
+	assert_eq!(write("normalMatrix", UniformValue::Matrix3(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])), [true, false]);
+	assert_eq!(write("lights[1].weights[1]", UniformValue::Float(1, &[7.5])), [false, true]);
+	assert_eq!(write("isFlipped", UniformValue::Int(1, &[-3])), [true, false]);
+	assert_eq!(write("viewMatrix[1]", UniformValue::Matrix4(&[3.0; 16])), [true, false]);
+	assert_eq!(write("mainTexture", UniformValue::Int(1, &[4])), [false, false]);
+	assert_eq!(write("scale", UniformValue::Int(1, &[9])), [false, false]);
+	assert_eq!(write("offsets", UniformValue::Float(3, &[9.0; 3])), [false, false]);
+	let read_float = |bytes: &[u8], offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+	assert_eq!((read_float(&vertex_bytes, 0), read_float(&fragment_bytes, 48)), (2.5, 2.5));
+	assert_eq!([16, 32, 36, 48, 52].map(|offset| read_float(&vertex_bytes, offset)), [0.0, 1.0, 2.0, 3.0, 4.0], "배열을 넘는 5, 6 은 버린다");
+	assert_eq!([64, 68, 72, 76, 80, 96, 104, 108].map(|offset| read_float(&vertex_bytes, offset)), [1.0, 2.0, 3.0, 0.0, 4.0, 7.0, 9.0, 0.0]);
+	assert_eq!(read_float(&fragment_bytes, 32), 7.5);
+	assert_eq!(vertex_bytes[112..116], [1, 0, 0, 0]);
+	assert_eq!([128, 188, 192, 252].map(|offset| read_float(&vertex_bytes, offset)), [0.0, 0.0, 3.0, 3.0]);
+}

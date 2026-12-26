@@ -23,6 +23,8 @@ mod passtests;
 mod programtests;
 #[cfg(all(test, target_os = "macos"))]
 mod rendertargettests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shaderpack;
 #[cfg(all(test, target_os = "macos"))]
 mod texturetests;
 #[cfg(all(test, target_os = "macos"))]
