@@ -6,7 +6,8 @@
 #![cfg(target_os = "macos")]
 mod common;
 
-use common::{create_state, find_shader_baker, has_shader_tools, to_bytes};
+use common::{find_shader_baker, has_shader_tools};
+use testscenes::{create_state, to_bytes};
 use std::path::{Path, PathBuf};
 use vanilla::graphicsdevice::shaderpack::record::{write_program_sources, write_recorded_pipeline, RecordedPipeline};
 use vanilla::graphicsdevice::shaderpack::{read_sha256, write_hash_text, write_shader_pack, ShaderPack, ShaderPackLibrary, ShaderPipeline, ShaderTarget};

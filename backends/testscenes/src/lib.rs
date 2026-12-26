@@ -1,7 +1,7 @@
 //==============================================================================
 //! 그래픽 백엔드의 시험이 같이 쓰는 장면. (장치에 바로 넣는 부름, 엔진의 2D 와 3D 그리기)
 //! - 장면은 `GraphicsDevice` 나 `Graphic` 하나를 받아 그리고, 읽은 화소를 그림첩(Album)에 담는다. 어느 백엔드인지 모르므로 같은 부름이 그대로 들어간다.
-//! - OpenGL 이 없는 기계에서도 견줄 수 있게, 맥의 OpenGL 로 그린 그림첩을 기준으로 파일에 떠 둔다. (src/bin/makereference.rs) 백엔드의 시험은 그 기준과 견준다.
+//! - OpenGL 이 없는 기계에서도 견줄 수 있게, 맥의 OpenGL 로 그린 그림첩을 기준으로 파일에 떠 둔다. (src/bin/makereference.rs) 윈도우의 백엔드(directx12)는 그 기준과 견준다. 맥의 백엔드(metal)는 그 자리에서 OpenGL 로 그려(opengl.rs) 견주므로 기준이 없어도 된다.
 //! - 셰이더는 만든 것을 모두 적어 두었다가(list_program_sources) 꾸러미로 굽는다. 기준과 한 폴더에 둔다.
 //!
 //! # 기준 폴더
@@ -18,6 +18,8 @@ mod album;
 mod drawing;
 mod extras;
 pub mod graphics;
+#[cfg(target_os = "macos")]
+pub mod opengl;
 pub mod painter;
 mod programs;
 pub mod reference;
@@ -38,11 +40,12 @@ pub struct DeviceScene {
 	pub draw: Box<dyn Fn(&dyn GraphicsDevice, &Album)>,
 }
 
-/// 난수로 고른 부름의 장면 수.
+/// 난수로 고른 부름의 장면 수. (기준에 든 수)
 const RANDOM_SCENE_COUNT: u64 = 12;
 
 //==============================================================================
 /// 장치에 바로 넣는 장면 모두.
+/// - 환경 변수 VANILLA_RANDOM_SCENE_COUNT 로 난수의 부름을 더 많은 씨앗으로 돌린다. (기준에 없는 씨앗이라 OpenGL 을 바로 돌려 견주는 맥의 시험에서만 쓴다)
 ///
 /// # 돌려줌
 /// 장면들. (차례가 늘 같다)
@@ -77,7 +80,8 @@ pub fn list_device_scenes() -> Vec<DeviceScene> {
 		("두 단계의 텍스처", extras::textures_in_both_stages),
 	];
 	let mut scene_list: Vec<DeviceScene> = plain_list.into_iter().map(|(name, draw)| DeviceScene { name: String::from(name), draw: Box::new(draw) }).collect();
-	scene_list.extend((1..=RANDOM_SCENE_COUNT).map(|seed| DeviceScene { name: format!("난수의 부름 {}", seed), draw: Box::new(move |device, album| drawing::random_calls(device, album, seed)) }));
+	let random_scene_count = std::env::var("VANILLA_RANDOM_SCENE_COUNT").ok().and_then(|text| text.parse().ok()).unwrap_or(RANDOM_SCENE_COUNT);
+	scene_list.extend((1..=random_scene_count).map(|seed| DeviceScene { name: format!("난수의 부름 {}", seed), draw: Box::new(move |device, album| drawing::random_calls(device, album, seed)) }));
 	scene_list
 }
 

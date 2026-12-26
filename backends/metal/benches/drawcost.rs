@@ -1,6 +1,6 @@
 //==============================================================================
 //! 2D 그리기의 CPU 시간. (GL 을 바로 부르는 길, OpenGL 장치를 끼운 길, Metal 장치를 끼운 길)
-//! - 장면 셋: 끊긴 묶음(사각형마다 섞기 모드를 바꿔 1500 번 그린다), 낱장(묶기를 끄고 그림 1500 장), 한 묶음(1500 장을 한 번에).
+//! - 장면 셋(backends/testscenes): 끊긴 묶음(사각형마다 섞기 모드를 바꿔 1500 번 그린다), 낱장(묶기를 끄고 그림 1500 장), 한 묶음(1500 장을 한 번에).
 //! - 길마다 컨텍스트를 새로 지어 번갈아 여러 바퀴를 돌고 가운데 값을 적는다. 이 스레드의 시간과, 드라이버의 스레드까지 더한 프로세스의 시간이다.
 //! - 실행: `cargo bench -p vanilla-engine-metal --bench drawcost`
 //==============================================================================
@@ -10,8 +10,9 @@ mod common;
 
 #[cfg(target_os = "macos")]
 mod cost {
-	use super::common::{create_metal, create_opengl};
-	use std::rc::Rc;
+	use super::common::create_metal;
+	use testscenes::graphics::{create_cost_images, draw_cost_scene, COST_SCENE_NAME_LIST};
+	use testscenes::opengl::create_opengl;
 	use vanilla::core::colorspace::ColorSpace;
 	use vanilla::graphicsdevice::installedgraphic::create_installed_graphic;
 	use vanilla::graphicsdevice::gldevice::GlDevice;
@@ -20,8 +21,6 @@ mod cost {
 
 	/// 판의 한 변.
 	const VIEW_SIZE: i32 = 256;
-	/// 한 프레임에 그리는 수.
-	const DRAW_COUNT: usize = 1500;
 	/// 재기 전에 돌리는 프레임.
 	const WARM_FRAME_COUNT: usize = 60;
 	/// 재는 프레임.
@@ -30,8 +29,6 @@ mod cost {
 	const ROUND_COUNT: usize = 5;
 	/// 길의 이름.
 	const PATH_NAME_LIST: [&str; 3] = ["GL 바로", "opengl-explicit", "Metal"];
-	/// 장면의 이름.
-	const SCENE_NAME_LIST: [&str; 3] = ["끊긴 묶음 1500", "낱장 1500", "한 묶음 1500"];
 
 	#[repr(C)]
 	struct TimeSpecification {
@@ -71,25 +68,6 @@ mod cost {
 	}
 
 	//==============================================================================
-	/// 장면 하나의 한 프레임.
-	//==============================================================================
-	fn draw_scene(graphic: &mut Graphic, scene_index: usize, image_list: &[Rc<Image>; 2]) {
-		graphic.set_batching_enabled(scene_index != 1);
-		for index in 0..DRAW_COUNT {
-			let (x, y) = ((index % 200) as f64, (index / 200) as f64);
-			if scene_index == 0 {
-				graphic.set_blend_mode(if index & 1 == 0 { BlendMode::Lighter } else { BlendMode::Normal });
-				graphic.set_fill_color(Colors::WHITE);
-				graphic.draw_rect(Rect::create(x, y, 3.0, 3.0));
-			}
-			else {
-				graphic.draw_image(&image_list[index & usize::from(scene_index == 1)], Vector2::create(x, y * 8.0), Vector2::create(6.0, 6.0));
-			}
-		}
-		graphic.set_blend_mode(BlendMode::Normal);
-	}
-
-	//==============================================================================
 	/// 가운데 값.
 	//==============================================================================
 	fn read_median(value_list: &mut [f64]) -> f64 {
@@ -105,14 +83,14 @@ mod cost {
 		for _ in 0..ROUND_COUNT {
 			for path_index in 0..3 {
 				let mut graphic = create_graphic(path_index);
-				let image_list = [40u8, 200].map(|shade| Image::create_from_pixels(16, 16, [shade, 128, 255 - shade, 255].repeat(256)));
+				let image_list = create_cost_images();
 				let render_target = RenderTarget::new(graphic.get_gl(), VIEW_SIZE, VIEW_SIZE, true, Some(RenderTargetOptions { use_stencil: true, ..RenderTargetOptions::default() })).expect("판");
 				for scene_index in 0..3 {
 					for frame in 0..WARM_FRAME_COUNT + FRAME_COUNT {
 						render_target.bind(graphic.get_gl());
 						let start = read_cpu_times();
 						graphic.apply_settings(VIEW_SIZE, VIEW_SIZE);
-						draw_scene(&mut graphic, scene_index, &image_list);
+						draw_cost_scene(&mut graphic, scene_index, &image_list);
 						graphic.end_frame();
 						unsafe {
 							graphic.get_gl().flush();
@@ -132,7 +110,7 @@ mod cost {
 		}
 		println!("| 장면 | 길 | 이 스레드 (ms) | 프로세스 (ms) |");
 		println!("|---|---|---|---|");
-		for (scene_name, path_table) in SCENE_NAME_LIST.iter().zip(&mut sample_table) {
+		for (scene_name, path_table) in COST_SCENE_NAME_LIST.iter().zip(&mut sample_table) {
 			for (path_name, sample_list) in PATH_NAME_LIST.iter().zip(path_table) {
 				println!("| {} | {} | {:.3} | {:.3} |", scene_name, path_name, read_median(&mut sample_list[0]), read_median(&mut sample_list[1]));
 			}
