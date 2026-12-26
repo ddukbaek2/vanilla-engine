@@ -1,14 +1,14 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, OpenGL 이 아닌 장치도 받을 유니폼, 모두 153 개)을 뺀 288 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 168 개)을 뺀 273 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
 //!   glcontext.rs 의 `impl GlContext` 에 있는 `pub fn`, `pub unsafe fn` 이름은 뺀다. 형의 `Self::X` 와 `<Self as HasContext>::X` 는 `glow::X`,
 //!   web_sys 에서 가져온 형은 `web_sys::X`, HashSet 은 `std::collections::HashSet`, 그 밖의 glow 형은 `glow::X` 로 쓴다.
 //!   메서드마다 `#[inline]` 을 달고 unsafe 면 `unsafe { self.read_opengl("이름").이름(인자) }`, 아니면 `self.read_opengl("이름").이름(인자)` 로 넘긴다.
-//!   첫 인자가 &mut self 인 것은 read_opengl_mut 를 쓴다. 두 함수에 주는 이름은 장치가 OpenGL 이 아닐 때 어느 함수가 되지 않는지 말하는 데 쓴다.
+//!   첫 인자가 &mut self 인 것은 read_opengl_mut 를, Result 를 주는 것은 request_opengl 을 쓴다. 세 함수에 주는 이름은 장치가 OpenGL 이 아닐 때 어느 함수가 되지 않는지 말하는 데 쓴다. (request_opengl 은 멈추지 않고 Err 를 준다)
 //!   glow 판을 올리면 새 판의 소스에서 같은 규칙으로 다시 짓고, 새 상태 함수가 생겼으면 glcontext.rs 에 손으로 두어 상태 캐시를 거치게 한다. 유니폼은 엔진이 쓰는 꼴(f32 와 i32 의 1 ~ 4 성분, 3 x 3 과 4 x 4 행렬)만 glcontext.rs 의 유니폼 절에 둔다.
 //==============================================================================
 #![allow(clippy::too_many_arguments)]
@@ -16,17 +16,6 @@ use super::GlContext;
 use glow::HasContext;
 
 impl GlContext {
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub fn supported_extensions(&self) -> &std::collections::HashSet<String> {
-		self.read_opengl("supported_extensions").supported_extensions()
-	}
-
 	//==============================================================================
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
@@ -71,7 +60,7 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn create_query(&self) -> Result<glow::Query, String> {
-		unsafe { self.read_opengl("create_query").create_query() }
+		unsafe { self.request_opengl("create_query")?.create_query() }
 	}
 
 	//==============================================================================
@@ -99,7 +88,7 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn create_shader(&self, shader_type: u32) -> Result<glow::Shader, String> {
-		unsafe { self.read_opengl("create_shader").create_shader(shader_type) }
+		unsafe { self.request_opengl("create_shader")?.create_shader(shader_type) }
 	}
 
 	//==============================================================================
@@ -114,20 +103,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn is_shader(&self, shader: glow::Shader) -> bool {
 		unsafe { self.read_opengl("is_shader").is_shader(shader) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `texture`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn is_texture(&self, texture: glow::Texture) -> bool {
-		unsafe { self.read_opengl("is_texture").is_texture(texture) }
 	}
 
 	//==============================================================================
@@ -969,50 +944,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `depth`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_depth_f64(&self, depth: f64) {
-		unsafe { self.read_opengl("clear_depth_f64").clear_depth_f64(depth) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `depth`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_depth_f32(&self, depth: f32) {
-		unsafe { self.read_opengl("clear_depth_f32").clear_depth_f32(depth) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `depth`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_depth(&self, depth: f64) {
-		unsafe { self.read_opengl("clear_depth").clear_depth(depth) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `stencil`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_stencil(&self, stencil: i32) {
-		unsafe { self.read_opengl("clear_stencil").clear_stencil(stencil) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `mask`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
@@ -1164,20 +1095,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn named_buffer_storage(&self, target: glow::Buffer, size: i32, data: Option<&[u8]>, flags: u32) {
 		unsafe { self.read_opengl("named_buffer_storage").named_buffer_storage(target, size, data, flags) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn check_framebuffer_status(&self, target: u32) -> u32 {
-		unsafe { self.read_opengl("check_framebuffer_status").check_framebuffer_status(target) }
 	}
 
 	//==============================================================================
@@ -1624,17 +1541,6 @@ impl GlContext {
 	//==============================================================================
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_error(&self) -> u32 {
-		unsafe { self.read_opengl("get_error").get_error() }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
 	/// # 인자
 	/// - `target`: glow 의 같은 인자.
 	/// - `parameter`: glow 의 같은 인자.
@@ -1783,37 +1689,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn get_parameter_indexed_i64(&self, parameter: u32, index: u32) -> i64 {
 		unsafe { self.read_opengl("get_parameter_indexed_i64").get_parameter_indexed_i64(parameter, index) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `parameter`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[doc(alias = "glGetFloatv")]
-	#[inline]
-	pub unsafe fn get_parameter_f32(&self, parameter: u32) -> f32 {
-		unsafe { self.read_opengl("get_parameter_f32").get_parameter_f32(parameter) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `parameter`: glow 의 같은 인자.
-	/// - `index`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[doc(alias = "glGetIntegeri_v")]
-	#[inline]
-	pub unsafe fn get_parameter_indexed_i32(&self, parameter: u32, index: u32) -> i32 {
-		unsafe { self.read_opengl("get_parameter_indexed_i32").get_parameter_indexed_i32(parameter, index) }
 	}
 
 	//==============================================================================
@@ -2007,36 +1882,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn get_active_uniform_block_name(&self, program: glow::Program, uniform_block_index: u32) -> String {
 		unsafe { self.read_opengl("get_active_uniform_block_name").get_active_uniform_block_name(program, uniform_block_index) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `program`: glow 의 같은 인자.
-	/// - `name`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_uniform_location(&self, program: glow::Program, name: &str) -> Option<glow::UniformLocation> {
-		unsafe { self.read_opengl("get_uniform_location").get_uniform_location(program, name) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `program`: glow 의 같은 인자.
-	/// - `name`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_attrib_location(&self, program: glow::Program, name: &str) -> Option<u32> {
-		unsafe { self.read_opengl("get_attrib_location").get_attrib_location(program, name) }
 	}
 
 	//==============================================================================
@@ -2662,7 +2507,7 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn fence_sync(&self, condition: u32, flags: u32) -> Result<glow::Fence, String> {
-		unsafe { self.read_opengl("fence_sync").fence_sync(condition, flags) }
+		unsafe { self.request_opengl("fence_sync")?.fence_sync(condition, flags) }
 	}
 
 	//==============================================================================
@@ -2846,42 +2691,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn compressed_tex_sub_image_3d(&self, target: u32, level: i32, x_offset: i32, y_offset: i32, z_offset: i32, width: i32, height: i32, depth: i32, format: u32, pixels: glow::CompressedPixelUnpackData) {
 		unsafe { self.read_opengl("compressed_tex_sub_image_3d").compressed_tex_sub_image_3d(target, level, x_offset, y_offset, z_offset, width, height, depth, format, pixels) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `near`: glow 의 같은 인자.
-	/// - `far`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn depth_range_f32(&self, near: f32, far: f32) {
-		unsafe { self.read_opengl("depth_range_f32").depth_range_f32(near, far) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `near`: glow 의 같은 인자.
-	/// - `far`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn depth_range_f64(&self, near: f64, far: f64) {
-		unsafe { self.read_opengl("depth_range_f64").depth_range_f64(near, far) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `near`: glow 의 같은 인자.
-	/// - `far`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn depth_range(&self, near: f64, far: f64) {
-		unsafe { self.read_opengl("depth_range").depth_range(near, far) }
 	}
 
 	//==============================================================================
@@ -3460,7 +3269,7 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn create_transform_feedback(&self) -> Result<glow::TransformFeedback, String> {
-		unsafe { self.read_opengl("create_transform_feedback").create_transform_feedback() }
+		unsafe { self.request_opengl("create_transform_feedback")?.create_transform_feedback() }
 	}
 
 	//==============================================================================

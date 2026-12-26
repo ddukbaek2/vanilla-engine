@@ -65,6 +65,10 @@ fn read_format_sample_count_list(gl: &GlContext, internal_format: u32) -> Vec<i3
 		Some(texture_format) => {
 			gl.read_format_support(texture_format).sample_counts
 		}
+		None if !gl.is_opengl() => {
+			// 끼운 장치는 엔진의 표에 있는 형식만 짓는다.
+			Vec::new()
+		}
 		None => {
 			gl.read_opengl_device("get_internal_format_i32_slice").read_sample_count_list(internal_format)
 		}

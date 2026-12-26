@@ -2,8 +2,9 @@
 //! 엔진 GL 컨텍스트. (원본 Graphic.getWebGL2RenderingContext 가 주는 컨텍스트, 상태 함수를 가로챈 것)
 //! - 원본은 컨텍스트 객체의 상태 함수를 가로채 게임이 직접 부른 GL 까지 상태 캐시가 기억한다. glow 의 HasContext 는 봉인된 트레이트라
 //!   밖에서 구현할 수 없어, 이 형이 HasContext 의 메서드 모두를 같은 이름, 같은 꼴의 고유 메서드로 둔다.
-//! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 지금 OpenGL(GlDevice) 하나다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
-//!   glow 를 부르는 길은 read_opengl 하나다. 부르는 GL 함수의 이름을 주어, OpenGL 이 아닌 장치를 끼웠을 때 어느 함수가 되지 않는지 말할 수 있게 한다.
+//! - 안에 그래픽 장치 자리(DeviceSlot)와 상태 캐시를 든다. 장치는 OpenGL(GlDevice)이거나 끼운 장치(InstalledDevice, 네이티브만)다. 엔진은 Rc<GlContext> 로 나눠 들고, 오래 드는 쪽은 Weak<GlContext> 로 든다.
+//!   앞단 함수마다 get_route 로 한 번 갈라진다. OpenGL 이면 장치를 바로 부르고 바뀐 묶음을 상태 캐시에 적는다. 끼운 장치면 GL 을 하나도 부르지 않고, 앞단(graphicsdevice/drawcontext.rs)이 기억했다가 GraphicsDevice 트레이트의 말로 넘긴다.
+//!   glow 를 부르는 길은 read_opengl(없으면 멈춤), request_opengl(없으면 Err), find_opengl(없으면 None) 셋이다. 앞의 둘은 부르는 GL 함수의 이름을 받아, 끼운 장치에서 어느 함수가 되지 않는지와 대신 쓸 것을 말한다.
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
 //!   셰이더 프로그램도 create_device_program 같은 앞단 함수로 짓고 묻고 지운다. (ShaderProgram 과 ShaderWarmer 가 부른다) create_shader, link_program 같은 GL 함수는 게임이 쓴다.
@@ -18,9 +19,10 @@
 //! - `use glow::HasContext;` 는 없어도 된다. (있어도 고유 메서드가 골리고, GlContext 는 HasContext 를 구현하지 않는다)
 //! - 엔진은 GL 을 넘기는 자리에서 상태 캐시를 스스로 잊지 않는다. (원본과 같음) 상태 캐시를 거치지 않은 호출은 VANILLA_GL_STATE_CHECK=1 로 돌려 찾는다.
 //==============================================================================
-use crate::core::glstatecache::{self, GlDrawBufferList, GlStateCacheSlot, GlStatePart};
+use crate::core::glstatecache::{self, installed, GlDrawBufferList, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
+use crate::core::graphicsdevice::drawcontext::InstalledDevice;
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
 use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
 use glow::HasContext;
@@ -48,6 +50,27 @@ pub(crate) struct GlContextIdentity {
 //==============================================================================
 pub(crate) fn read_context_loss() -> (bool, u32) {
 	(IS_CONTEXT_LOST.with(|is_context_lost| is_context_lost.get()), CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.get()))
+}
+
+//==============================================================================
+/// OpenGL 에만 있는 함수 대신 쓸 것. (끼운 장치에서 멈출 때의 글, 이름에 든 낱말로 고른다)
+///
+/// # 인자
+/// - `function_name`: GL 함수의 이름.
+//==============================================================================
+fn describe_replacement(function_name: &str) -> &'static str {
+	const MESH_REPLACEMENT: &str = "정점과 색인은 Renderer3D::create_mesh 로 짓습니다.";
+	const REPLACEMENT_TABLE: [(&[&str], &str); 8] = [
+		(&["framebuffer", "renderbuffer"], "그리는 판은 RenderTarget 으로 짓습니다."),
+		(&["query"], "GPU 시간은 Graphic::begin_gpu_scope 와 Engine::read_frame_profile 로 잽니다."),
+		(&["read_pixels"], "판의 내용은 RGBA 의 바이트나 실수로 읽습니다."),
+		(&["vertex"], MESH_REPLACEMENT),
+		(&["tex", "sampler", "mipmap"], "텍스처는 Renderer3D::create_texture 와 Image 로 짓습니다."),
+		(&["buffer"], MESH_REPLACEMENT),
+		(&["shader", "program", "attrib_location", "uniform"], "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다."),
+		(&[""], "어느 장치에서나 도는 코드는 GlContext::is_opengl 로 갈라 부르지 않습니다."),
+	];
+	REPLACEMENT_TABLE.iter().find(|(word_list, _)| word_list.iter().any(|word| function_name.contains(word))).map_or("", |(_, replacement)| replacement)
 }
 
 //==============================================================================
@@ -97,11 +120,25 @@ pub struct GlContext {
 }
 
 //==============================================================================
-/// 그래픽 장치 자리. (GlContext 가 드는 백엔드, 지금은 OpenGL 하나)
+/// 그래픽 장치 자리. (GlContext 가 드는 백엔드, 웹에는 OpenGL 갈래뿐이라 가르는 값도 없다)
 //==============================================================================
 enum DeviceSlot {
 	/// OpenGL. (데스크탑 GL 3.3, 웹 WebGL2, 가상 호출 없이 glow 를 바로 부른다)
 	OpenGl(GlDevice),
+	/// 끼운 장치. (GL 식의 함수를 앞단이 받아 GraphicsDevice 의 말로 넘긴다)
+	#[cfg(not(target_arch = "wasm32"))]
+	Installed(Box<InstalledDevice>),
+}
+
+//==============================================================================
+/// 앞단 함수가 갈 길. (웹에서는 늘 OpenGl 이라 끼운 장치의 갈래가 컴파일에서 사라진다)
+//==============================================================================
+enum DeviceRoute<'a> {
+	/// OpenGL 장치를 바로 부르고, 바뀐 묶음을 상태 캐시에 적는다.
+	OpenGl(&'a GlDevice),
+	/// 끼운 장치의 트레이트를 부르고, GL 이 바꿨을 묶음을 앞단에 적는다.
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+	Installed(&'a InstalledDevice),
 }
 
 impl GlContext {
@@ -165,11 +202,115 @@ impl GlContext {
 	}
 
 	//==============================================================================
-	/// OpenGL 장치의 glow 컨텍스트 읽기. (엔진 안의 GL 넘기기와 상태 캐시만 쓴다, 여기로 상태 함수를 부르면 상태 캐시를 건너뛴다)
-	/// - 장치가 OpenGL 이 아니면 부른 함수의 이름을 담은 오류가 나는 자리다. 지금은 장치가 하나라 이름을 쓰지 않는다.
+	/// 장치를 끼워 짓기. (상태 캐시도 GL 의 처음 값으로 함께 건다, 지은 스레드에서만 쓴다)
+	/// - Rc 로 주는 까닭은 GlStateCacheSlot 의 Send 가 그것에 기대서다.
 	///
 	/// # 인자
-	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	/// - `device`: 끼울 장치.
+	/// - `screen_size`: 화면의 가로와 세로. (픽셀, 뷰포트와 가위의 처음 값)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub(crate) fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
+		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
+	}
+
+	//==============================================================================
+	/// GL 함수를 모두 부를 수 있는지. (지금 그래픽 장치가 OpenGL 인지)
+	/// - 거짓이면 GL 식으로 자원을 짓는 함수(tex_image_2d, buffer_data_u8_slice, create_shader 같은 것)와 OpenGL 에만 있는 함수가 까닭을 담아 멈추거나 Err 를 준다. 상태 함수, 그리기, 비우기, 유니폼은 어느 장치에서나 된다.
+	///
+	/// # 돌려줌
+	/// OpenGL(웹은 WebGL2)이면 true.
+	///
+	/// # 예제
+	/// OpenGL 에서만 되는 확장 묻기를 가르기
+	/// ```rust,no_run
+	/// use vanilla::Graphic;
+	///
+	/// fn has_timer_extension(graphic: &Graphic) -> bool {
+	/// 	let gl = graphic.get_gl();
+	/// 	gl.is_opengl() && gl.supported_extensions().contains("GL_ARB_timer_query")
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn is_opengl(&self) -> bool {
+		self.find_installed().is_none()
+	}
+
+	//==============================================================================
+	/// 앞단 함수가 갈 길.
+	//==============================================================================
+	#[inline]
+	fn get_route(&self) -> DeviceRoute<'_> {
+		match &self.device {
+			DeviceSlot::OpenGl(device) => {
+				DeviceRoute::OpenGl(device)
+			}
+			#[cfg(not(target_arch = "wasm32"))]
+			DeviceSlot::Installed(installed_device) => {
+				DeviceRoute::Installed(installed_device)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 장치. (OpenGL 이면 None)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn find_installed(&self) -> Option<&InstalledDevice> {
+		match self.get_route() {
+			DeviceRoute::OpenGl(_) => {
+				None
+			}
+			DeviceRoute::Installed(installed_device) => {
+				Some(installed_device)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 장치. (끼운 길에서만 부른다)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn expect_installed(&self) -> &InstalledDevice {
+		self.find_installed().expect("끼운 그래픽 장치가 있는 길이다")
+	}
+
+	//==============================================================================
+	/// OpenGL 장치의 glow 컨텍스트. (끼운 장치면 None, 상태 함수가 갈래를 나눌 때)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn find_opengl(&self) -> Option<&glow::Context> {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				Some(device.get_context())
+			}
+			DeviceRoute::Installed(_) => {
+				None
+			}
+		}
+	}
+
+	//==============================================================================
+	/// OpenGL 장치의 glow 컨텍스트 청하기. (Result 를 주는 GL 식 함수에서)
+	///
+	/// # 인자
+	/// - `function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	///
+	/// # 돌려줌
+	/// 안의 glow 컨텍스트. 끼운 장치면 그 함수가 되지 않는다는 글.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn request_opengl(&self, function_name: &str) -> Result<&glow::Context, String> {
+		self.find_opengl().ok_or_else(|| self.describe_opengl_only(function_name, ""))
+	}
+
+	//==============================================================================
+	/// OpenGL 장치의 glow 컨텍스트 읽기. (엔진 안의 GL 넘기기와 상태 캐시만 쓴다, 여기로 상태 함수를 부르면 상태 캐시를 건너뛴다)
+	/// - 끼운 장치면 부른 함수의 이름을 담아 멈춘다. 안의 장치가 OpenGL 의 명시 길이라도 같다.
+	///
+	/// # 인자
+	/// - `function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
 	///
 	/// # 돌려줌
 	/// 안의 glow 컨텍스트.
@@ -181,21 +322,46 @@ impl GlContext {
 
 	//==============================================================================
 	/// OpenGL 장치 읽기. (GL 에만 있는 물음, 판 버리기와 저장소 잡기 같은 것을 부를 때)
-	/// - 장치가 OpenGL 이 아니면 부른 함수의 이름을 담은 오류가 나는 자리다. 지금은 장치가 하나라 이름을 쓰지 않는다.
+	/// - 끼운 장치면 부른 함수의 이름을 담아 멈춘다.
 	///
 	/// # 인자
-	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	/// - `function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
 	///
 	/// # 돌려줌
 	/// OpenGL 장치.
 	//==============================================================================
 	#[inline]
-	pub(crate) fn read_opengl_device(&self, _function_name: &str) -> &GlDevice {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+	pub(crate) fn read_opengl_device(&self, function_name: &str) -> &GlDevice {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device
 			}
+			DeviceRoute::Installed(_) => {
+				self.stop_opengl_only(function_name, "")
+			}
 		}
+	}
+
+	//==============================================================================
+	/// OpenGL 에만 있는 함수에서 멈추기.
+	///
+	/// # 인자
+	/// - `function_name`: GL 함수의 이름. (GlContext 의 메서드 이름)
+	/// - `detail`: 함수 이름 뒤에 붙일 것. (받은 인자 가운데 되지 않는 것, 없으면 빈 글)
+	//==============================================================================
+	#[cold]
+	#[track_caller]
+	pub(crate) fn stop_opengl_only(&self, function_name: &str, detail: &str) -> ! {
+		panic!("{}", self.describe_opengl_only(function_name, detail));
+	}
+
+	//==============================================================================
+	/// OpenGL 에만 있는 함수라는 글. (장치의 이름과 대신 쓸 것)
+	//==============================================================================
+	#[cold]
+	fn describe_opengl_only(&self, function_name: &str, detail: &str) -> String {
+		let device_name = self.find_installed().map_or("opengl", |installed_device| installed_device.get_device().get_name());
+		format!("GlContext::{}{} 는 OpenGL 장치에서만 됩니다. 지금 장치는 '{}' 입니다. {}", function_name, detail, device_name, describe_replacement(function_name))
 	}
 
 	//==============================================================================
@@ -206,9 +372,12 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn get_limits(&self) -> &DeviceLimits {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.get_limits()
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().get_limits()
 			}
 		}
 	}
@@ -223,9 +392,26 @@ impl GlContext {
 	/// 읽기, 거르기, 그리기, 섞기를 할 수 있는지와 받는 표본 수.
 	//==============================================================================
 	pub(crate) fn read_format_support(&self, format: TextureFormat) -> FormatSupport {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.read_format_support(format)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_format_support(format)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 판의 내용을 버리는 invalidate_framebuffer 를 부를 수 있는지. (끼운 장치는 패스를 닫을 때의 StoreAction 으로 버리므로 늘 거짓)
+	//==============================================================================
+	pub(crate) fn is_invalidate_framebuffer_supported(&self) -> bool {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				device.is_invalidate_framebuffer_supported()
+			}
+			DeviceRoute::Installed(_) => {
+				false
 			}
 		}
 	}
@@ -234,16 +420,23 @@ impl GlContext {
 	/// OpenGL 장치의 glow 컨텍스트를 고쳐 쓰려고 읽기. (read_opengl 과 같다, glow 가 &mut self 를 받는 debug_message_callback 만 쓴다)
 	///
 	/// # 인자
-	/// - `_function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
+	/// - `function_name`: 부르려는 GL 함수의 이름. (GlContext 의 메서드 이름)
 	///
 	/// # 돌려줌
 	/// 안의 glow 컨텍스트.
 	//==============================================================================
 	#[inline]
-	fn read_opengl_mut(&mut self, _function_name: &str) -> &mut glow::Context {
+	fn read_opengl_mut(&mut self, function_name: &str) -> &mut glow::Context {
+		if self.find_installed().is_some() {
+			self.stop_opengl_only(function_name, "");
+		}
 		match &mut self.device {
 			DeviceSlot::OpenGl(device) => {
 				device.get_context_mut()
+			}
+			#[cfg(not(target_arch = "wasm32"))]
+			DeviceSlot::Installed(_) => {
+				unreachable!("위에서 멈춘다")
 			}
 		}
 	}
@@ -255,7 +448,7 @@ impl GlContext {
 	/// 새 프레임 버퍼. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_framebuffer(&self) -> Result<GlFramebuffer, String> {
-		let framebuffer = unsafe { self.read_opengl("create_named_framebuffer").create_named_framebuffer() }?;
+		let framebuffer = unsafe { self.request_opengl("create_named_framebuffer")?.create_named_framebuffer() }?;
 		glstatecache::forget(self, GlStatePart::Framebuffer(framebuffer));
 		Ok(framebuffer)
 	}
@@ -270,7 +463,7 @@ impl GlContext {
 	/// 새 텍스처. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_texture(&self, target: u32) -> Result<GlTexture, String> {
-		let texture = unsafe { self.read_opengl("create_named_texture").create_named_texture(target) }?;
+		let texture = unsafe { self.request_opengl("create_named_texture")?.create_named_texture(target) }?;
 		glstatecache::forget(self, GlStatePart::Texture(texture));
 		Ok(texture)
 	}
@@ -282,7 +475,7 @@ impl GlContext {
 	/// 새 버퍼. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_buffer(&self) -> Result<GlBuffer, String> {
-		let buffer = unsafe { self.read_opengl("create_named_buffer").create_named_buffer() }?;
+		let buffer = unsafe { self.request_opengl("create_named_buffer")?.create_named_buffer() }?;
 		glstatecache::forget(self, GlStatePart::Buffer(buffer));
 		Ok(buffer)
 	}
@@ -294,7 +487,7 @@ impl GlContext {
 	/// 새 버텍스 어레이. 못 만들면 까닭.
 	//==============================================================================
 	pub unsafe fn create_named_vertex_array(&self) -> Result<GlVertexArray, String> {
-		let vertex_array = unsafe { self.read_opengl("create_named_vertex_array").create_named_vertex_array() }?;
+		let vertex_array = unsafe { self.request_opengl("create_named_vertex_array")?.create_named_vertex_array() }?;
 		glstatecache::forget(self, GlStatePart::VertexArray(vertex_array));
 		Ok(vertex_array)
 	}
@@ -888,6 +1081,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn bind_buffer_base(&self, target: u32, index: u32, buffer: Option<glow::Buffer>) {
+		if let (true, Some(_)) = (target == glow::UNIFORM_BUFFER, self.find_installed()) {
+			installed::bind_uniform_block(self, index, buffer, None);
+			return;
+		}
 		unsafe { self.read_opengl("bind_buffer_base").bind_buffer_base(target, index, buffer) }
 		if target == glow::UNIFORM_BUFFER {
 			glstatecache::note_uniform_block_bound(self, index, buffer, None);
@@ -906,6 +1103,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn bind_buffer_range(&self, target: u32, index: u32, buffer: Option<glow::Buffer>, offset: i32, size: i32) {
+		if let (true, Some(_)) = (target == glow::UNIFORM_BUFFER, self.find_installed()) {
+			installed::bind_uniform_block(self, index, buffer, Some((offset, size)));
+			return;
+		}
 		unsafe { self.read_opengl("bind_buffer_range").bind_buffer_range(target, index, buffer, offset, size) }
 		if target == glow::UNIFORM_BUFFER {
 			glstatecache::note_uniform_block_bound(self, index, buffer, Some((offset, size)));
@@ -1161,7 +1362,10 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn invalidate_framebuffer(&self, target: u32, attachments: &[u32]) {
 		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(self, target, *attachment)).collect();
-		unsafe { self.read_opengl("invalidate_framebuffer").invalidate_framebuffer(target, &attachment_list) }
+		// 끼운 장치에서는 하는 일이 없다. (버린 내용은 정해지지 않으니 남아 있어도 맞다, 장치는 패스를 닫을 때의 StoreAction 으로 버린다)
+		if let Some(context) = self.find_opengl() {
+			unsafe { context.invalidate_framebuffer(target, &attachment_list) }
+		}
 	}
 
 	//==============================================================================
@@ -1177,7 +1381,10 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn invalidate_sub_framebuffer(&self, target: u32, attachments: &[u32], x: i32, y: i32, width: i32, height: i32) {
 		let attachment_list: Vec<u32> = attachments.iter().map(|attachment| glstatecache::translate_screen_attachment(self, target, *attachment)).collect();
-		unsafe { self.read_opengl("invalidate_sub_framebuffer").invalidate_sub_framebuffer(target, &attachment_list, x, y, width, height) }
+		// 끼운 장치에서는 하는 일이 없다. (버린 내용은 정해지지 않으니 남아 있어도 맞다, 장치는 패스를 닫을 때의 StoreAction 으로 버린다)
+		if let Some(context) = self.find_opengl() {
+			unsafe { context.invalidate_sub_framebuffer(target, &attachment_list, x, y, width, height) }
+		}
 	}
 
 	//==============================================================================
@@ -1188,7 +1395,13 @@ impl GlContext {
 	//==============================================================================
 	pub unsafe fn read_buffer(&self, src: u32) {
 		let src = glstatecache::translate_screen_attachment(self, glow::READ_FRAMEBUFFER, src);
-		unsafe { self.read_opengl("read_buffer").read_buffer(src) }
+		let Some(context) = self.find_opengl() else {
+			if let Some(attachment_index) = src.checked_sub(glow::COLOR_ATTACHMENT0).filter(|attachment_index| *attachment_index < self.get_limits().maximum_color_attachments) {
+				self.expect_installed().get_draw_context().set_read_attachment(installed::read_read_target(self), attachment_index);
+			}
+			return;
+		};
+		unsafe { context.read_buffer(src) }
 	}
 
 	//==============================================================================
@@ -1288,6 +1501,14 @@ impl GlContext {
 		if parameter == glow::TEXTURE_BINDING_2D {
 			return crate::core::graphic::read_texture_binding(self);
 		}
+		if self.find_installed().is_some() {
+			return match parameter {
+				glow::TEXTURE_BINDING_CUBE_MAP => installed::read_texture_binding(self, glow::TEXTURE_CUBE_MAP),
+				glow::TEXTURE_BINDING_3D => installed::read_texture_binding(self, glow::TEXTURE_3D),
+				glow::TEXTURE_BINDING_2D_ARRAY => installed::read_texture_binding(self, glow::TEXTURE_2D_ARRAY),
+				_ => self.stop_opengl_only("get_parameter_texture", &format!("(이름 0x{:X})", parameter)),
+			};
+		}
 		unsafe { self.read_opengl("get_parameter_texture").get_parameter_texture(parameter) }
 	}
 }
@@ -1310,9 +1531,14 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub(crate) fn create_device_texture(&self, descriptor: &TextureDescriptor) -> Result<GlTexture, String> {
-		let texture = match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		let texture = match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.create_texture(descriptor)?
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let texture = installed_device.get_device().create_texture(descriptor)?;
+				installed_device.get_draw_context().note_texture_created(texture, glstatecache::read_shape_index(descriptor.shape));
+				texture
 			}
 		};
 		self.note_device_texture(texture, descriptor);
@@ -1330,10 +1556,14 @@ impl GlContext {
 	/// - `row_byte_count`: 행 하나의 바이트. (압축 형식은 블록 한 줄)
 	//==============================================================================
 	pub(crate) fn write_device_texture(&self, texture: GlTexture, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.write_texture(texture, region, format, bytes, row_byte_count);
 				self.note_opengl_upload(device, texture);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().write_texture(texture, region, format, bytes, row_byte_count);
+				installed::note_texture_used(self, texture);
 			}
 		}
 	}
@@ -1346,10 +1576,14 @@ impl GlContext {
 	/// - `sampler`: 새 값.
 	//==============================================================================
 	pub(crate) fn set_device_texture_sampler(&self, texture: GlTexture, sampler: &SamplerDescriptor) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.set_texture_sampler(texture, sampler);
 				self.note_opengl_upload(device, texture);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().set_texture_sampler(texture, sampler);
+				installed::note_texture_used(self, texture);
 			}
 		}
 	}
@@ -1361,12 +1595,19 @@ impl GlContext {
 	/// - `texture`: 텍스처. (지을 때 usage.is_mipmap_generated 를 준 것)
 	//==============================================================================
 	pub(crate) fn generate_device_texture_mipmap(&self, texture: GlTexture) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.generate_mipmap(texture);
 				self.note_opengl_upload(device, texture);
 				if gpumemorytracker::is_enabled() {
 					gpumemorytracker::set_generated_mipmap(Some(texture), device.read_texture_target(texture));
+				}
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().generate_mipmap(texture);
+				installed::note_texture_used(self, texture);
+				if let (true, Some(shape_index)) = (gpumemorytracker::is_enabled(), installed_device.get_draw_context().find_texture_shape_index(texture)) {
+					gpumemorytracker::set_generated_mipmap(Some(texture), glstatecache::read_shape_target(shape_index));
 				}
 			}
 		}
@@ -1380,12 +1621,16 @@ impl GlContext {
 	//==============================================================================
 	pub(crate) fn delete_device_texture(&self, texture: GlTexture) {
 		gpumemorytracker::unregister(GpuMemoryKey::Texture(texture));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_texture(texture);
+				glstatecache::note_texture_deleted(self, texture);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_texture(texture);
+				installed_device.get_draw_context().note_texture_deleted(texture);
 			}
 		}
-		glstatecache::note_texture_deleted(self, texture);
 	}
 
 	//==============================================================================
@@ -1398,10 +1643,15 @@ impl GlContext {
 	/// 지은 샘플러. (다 쓰면 delete_device_sampler) 짓지 못하면 까닭.
 	//==============================================================================
 	pub(crate) fn create_device_sampler(&self, sampler: &SamplerDescriptor) -> Result<SamplerHandle, String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let sampler_handle = GraphicsDevice::create_sampler(device, sampler)?;
 				glstatecache::note_sampler_created(self, sampler_handle);
+				Ok(sampler_handle)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let sampler_handle = installed_device.get_device().create_sampler(sampler)?;
+				installed_device.get_draw_context().note_sampler_created(sampler_handle);
 				Ok(sampler_handle)
 			}
 		}
@@ -1414,12 +1664,16 @@ impl GlContext {
 	/// - `sampler`: 샘플러.
 	//==============================================================================
 	pub(crate) fn delete_device_sampler(&self, sampler: SamplerHandle) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				GraphicsDevice::delete_sampler(device, sampler);
+				glstatecache::note_sampler_deleted(self, sampler);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_sampler(sampler);
+				installed_device.get_draw_context().note_sampler_deleted(sampler);
 			}
 		}
-		glstatecache::note_sampler_deleted(self, sampler);
 	}
 
 	//==============================================================================
@@ -1432,7 +1686,10 @@ impl GlContext {
 	/// 바이트가 모자라거나 없는 형식이면 까닭.
 	//==============================================================================
 	pub(crate) fn define_bound_texture(&self, descriptor: &TextureDescriptor) -> Result<(), String> {
-		self.read_opengl_device("define_bound_texture").define_bound_texture(descriptor)?;
+		let DeviceRoute::OpenGl(device) = self.get_route() else {
+			return Err(self.describe_opengl_only("tex_image_2d", ""));
+		};
+		device.define_bound_texture(descriptor)?;
 		if gpumemorytracker::is_enabled() {
 			if let Some(texture) = self.read_tracked_texture(glow::TEXTURE_2D) {
 				track_texture_levels(texture, descriptor);
@@ -1502,9 +1759,12 @@ impl GlContext {
 		if gpumemorytracker::is_enabled() {
 			track_texture_levels(texture, descriptor);
 		}
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				self.note_opengl_upload(device, texture);
+			}
+			DeviceRoute::Installed(_) => {
+				installed::note_texture_used(self, texture);
 			}
 		}
 	}
@@ -1537,12 +1797,19 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub(crate) fn create_device_buffer(&self, descriptor: &BufferDescriptor) -> Result<GlBuffer, String> {
-		let buffer = match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		let buffer = match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let buffer = device.create_buffer(descriptor)?;
 				let target = device.read_buffer_target(buffer);
 				glstatecache::note_buffer_created(self, buffer, Some(target));
 				glstatecache::note_device_buffer_bound(self, target, buffer);
+				buffer
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let buffer = installed_device.get_device().create_buffer(descriptor)?;
+				glstatecache::note_buffer_created(self, buffer, None);
+				installed_device.get_draw_context().note_buffer_created(buffer, descriptor.kind);
+				installed::note_buffer_used(self, buffer);
 				buffer
 			}
 		};
@@ -1563,11 +1830,15 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn write_device_buffer(&self, buffer: GlBuffer, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				if let Some(bound_target) = device.write_buffer_with(buffer, byte_offset, bytes, is_rest_discarded, |target| glstatecache::is_buffer_bound(self, target, Some(buffer))) {
 					glstatecache::note_device_buffer_bound(self, bound_target, buffer);
 				}
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().write_buffer(buffer, byte_offset, bytes, is_rest_discarded);
+				installed::note_buffer_used(self, buffer);
 			}
 		}
 		if is_rest_discarded && gpumemorytracker::is_enabled() {
@@ -1585,10 +1856,15 @@ impl GlContext {
 	/// 버퍼의 바이트.
 	//==============================================================================
 	pub(crate) fn read_device_buffer(&self, buffer: GlBuffer) -> Vec<u8> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let bytes = GraphicsDevice::read_buffer(device, buffer);
 				glstatecache::note_device_buffer_bound(self, device.read_buffer_target(buffer), buffer);
+				bytes
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let bytes = installed_device.get_device().read_buffer(buffer);
+				installed::note_buffer_used(self, buffer);
 				bytes
 			}
 		}
@@ -1602,12 +1878,17 @@ impl GlContext {
 	//==============================================================================
 	pub(crate) fn delete_device_buffer(&self, buffer: GlBuffer) {
 		gpumemorytracker::unregister(GpuMemoryKey::Buffer(buffer));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_buffer(buffer);
+				glstatecache::note_buffer_deleted(self, buffer);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_buffer(buffer);
+				installed_device.get_draw_context().note_buffer_deleted(buffer);
+				installed::note_buffer_deleted(self, buffer);
 			}
 		}
-		glstatecache::note_buffer_deleted(self, buffer);
 	}
 
 	//==============================================================================
@@ -1620,12 +1901,20 @@ impl GlContext {
 	/// 지은 묶음. (다 쓰면 delete_device_vertex_input, 버퍼는 따로 지운다) 짓지 못하면 까닭.
 	//==============================================================================
 	pub(crate) fn create_device_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<GlVertexArray, String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let vertex_input = device.create_vertex_input(descriptor)?;
 				glstatecache::note_vertex_array_created(self, vertex_input);
 				if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
 					glstatecache::note_vertex_array_edited(self, None);
+				}
+				Ok(vertex_input)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let vertex_input = installed_device.get_device().create_vertex_input(descriptor)?;
+				installed_device.get_draw_context().note_vertex_input_created(vertex_input, descriptor.index.map(|(_, index_format)| index_format));
+				if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
+					installed::note_vertex_input_edited(self, None, descriptor.buffers.last().map(|(buffer, _)| *buffer));
 				}
 				Ok(vertex_input)
 			}
@@ -1640,10 +1929,14 @@ impl GlContext {
 	/// - `descriptor`: 더할 칸과 속성. (칸 번호는 이 안에서 0 부터 센다, 색인 버퍼는 보지 않는다)
 	//==============================================================================
 	pub(crate) fn add_device_vertex_attributes(&self, vertex_input: GlVertexArray, descriptor: &VertexInputDescriptor) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.add_vertex_attributes(vertex_input, descriptor);
 				glstatecache::note_vertex_array_edited(self, Some(vertex_input));
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().add_vertex_attributes(vertex_input, descriptor);
+				installed::note_vertex_input_edited(self, Some(vertex_input), descriptor.buffers.last().map(|(buffer, _)| *buffer));
 			}
 		}
 	}
@@ -1656,10 +1949,15 @@ impl GlContext {
 	/// - `index`: 색인 버퍼와 꼴. (None 이면 뺀다)
 	//==============================================================================
 	pub(crate) fn set_device_index_buffer(&self, vertex_input: GlVertexArray, index: Option<(GlBuffer, IndexFormat)>) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.set_index_buffer(vertex_input, index);
 				glstatecache::note_vertex_array_bound(self, Some(vertex_input));
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().set_index_buffer(vertex_input, index);
+				installed_device.get_draw_context().note_vertex_input_created(vertex_input, index.map(|(_, index_format)| index_format));
+				installed::note_vertex_input_edited(self, Some(vertex_input), None);
 			}
 		}
 	}
@@ -1671,12 +1969,17 @@ impl GlContext {
 	/// - `vertex_input`: 정점 묶음.
 	//==============================================================================
 	pub(crate) fn delete_device_vertex_input(&self, vertex_input: GlVertexArray) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_vertex_input(vertex_input);
+				glstatecache::note_vertex_array_deleted(self, vertex_input);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_vertex_input(vertex_input);
+				installed_device.get_draw_context().note_vertex_input_deleted(vertex_input);
+				installed::note_vertex_input_deleted(self, vertex_input);
 			}
 		}
-		glstatecache::note_vertex_array_deleted(self, vertex_input);
 	}
 
 	//==============================================================================
@@ -1687,12 +1990,15 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn set_device_vertex_input(&self, vertex_input: Option<GlVertexArray>) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.bind_vertex_input(vertex_input);
+				glstatecache::note_vertex_array_bound(self, vertex_input);
+			}
+			DeviceRoute::Installed(_) => {
+				installed::bind_vertex_array(self, vertex_input);
 			}
 		}
-		glstatecache::note_vertex_array_bound(self, vertex_input);
 	}
 
 	//==============================================================================
@@ -1703,12 +2009,17 @@ impl GlContext {
 	/// - `value`: 모든 정점이 읽을 값.
 	//==============================================================================
 	pub(crate) fn set_device_constant_attribute(&self, location: u32, value: [f32; 4]) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.write_constant_attribute(location, value);
+				glstatecache::note_constant_attribute(self, location, Some(value));
+			}
+			DeviceRoute::Installed(installed_device) => {
+				if location < self.get_limits().maximum_vertex_attributes {
+					installed_device.get_draw_context().set_constant_attribute(location, value);
+				}
 			}
 		}
-		glstatecache::note_constant_attribute(self, location, Some(value));
 	}
 
 	//==============================================================================
@@ -1721,10 +2032,13 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn set_device_uniform_buffer(&self, block_binding: u32, buffer: GlBuffer, byte_range: Option<(usize, usize)>) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.bind_uniform_buffer(block_binding, buffer, byte_range);
 				glstatecache::note_device_uniform_block_bound(self, block_binding, buffer, byte_range);
+			}
+			DeviceRoute::Installed(_) => {
+				installed::bind_uniform_block(self, block_binding, Some(buffer), byte_range.map(|(byte_offset, byte_count)| (byte_offset as i32, byte_count as i32)));
 			}
 		}
 	}
@@ -1760,9 +2074,12 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub(crate) fn create_device_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
-		let surface = match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		let surface = match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.create_surface(descriptor)?
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().create_surface(descriptor)?
 			}
 		};
 		if gpumemorytracker::is_enabled() {
@@ -1784,9 +2101,12 @@ impl GlContext {
 	/// 표본 수. (멀티샘플이 아니면 1)
 	//==============================================================================
 	pub(crate) fn read_device_surface_sample_count(&self, surface: SurfaceHandle) -> u32 {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.read_surface_sample_count(surface)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_surface_sample_count(surface)
 			}
 		}
 	}
@@ -1799,9 +2119,12 @@ impl GlContext {
 	//==============================================================================
 	pub(crate) fn delete_device_surface(&self, surface: SurfaceHandle) {
 		gpumemorytracker::unregister(GpuMemoryKey::Renderbuffer(surface));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_surface(surface);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_surface(surface);
 			}
 		}
 	}
@@ -1816,14 +2139,20 @@ impl GlContext {
 	/// 지은 판. (다 쓰면 delete_device_render_target, 붙인 텍스처와 표면은 따로 지운다) 짓지 못하면 까닭.
 	//==============================================================================
 	pub(crate) fn create_device_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<GlFramebuffer, String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let (render_target, bound_target) = device.create_render_target_with(descriptor)?;
 				glstatecache::note_framebuffer_created(self, render_target);
 				if let Some(bound_target) = bound_target {
 					glstatecache::note_framebuffer_bound(self, bound_target, Some(render_target));
 				}
 				glstatecache::note_draw_buffers(self, Some(Some(render_target)), GlDrawBufferList::new_enabled(descriptor.colors.len()));
+				Ok(render_target)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let render_target = installed_device.get_device().create_render_target(descriptor)?;
+				installed_device.get_draw_context().note_target_created(render_target, descriptor);
+				installed::note_render_target_created(self, render_target, descriptor.colors.len(), gldevice::read_creation_binding(descriptor));
 				Ok(render_target)
 			}
 		}
@@ -1839,10 +2168,15 @@ impl GlContext {
 	/// 그릴 수 없으면 까닭. (판은 부르는 쪽이 지운다)
 	//==============================================================================
 	pub(crate) fn check_device_render_target(&self, render_target: GlFramebuffer) -> Result<(), String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let result = device.check_render_target_with(render_target, glstatecache::is_draw_framebuffer_bound(self, render_target));
 				glstatecache::note_framebuffer_bound(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
+				result
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let result = installed_device.get_device().check_render_target(render_target);
+				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
 				result
 			}
 		}
@@ -1857,13 +2191,17 @@ impl GlContext {
 	/// - `view`: 붙일 텍스처의 한 장. (None 이면 뗀다)
 	//==============================================================================
 	pub(crate) fn set_device_render_target_view(&self, render_target: GlFramebuffer, attachment_index: usize, view: Option<&TextureView>) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				let is_bound = glstatecache::is_draw_framebuffer_bound(self, render_target);
 				device.set_render_target_view_with(render_target, attachment_index, view, is_bound);
 				if !is_bound {
 					glstatecache::note_framebuffer_bound(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
 				}
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().set_render_target_view(render_target, attachment_index, view);
+				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
 			}
 		}
 	}
@@ -1879,9 +2217,12 @@ impl GlContext {
 	//==============================================================================
 	pub(crate) fn read_device_target_signature(&self, render_target: Option<GlFramebuffer>) -> TargetSignature {
 		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.read_target_signature(render_target)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_target_signature(render_target)
 			}
 		}
 	}
@@ -1894,9 +2235,12 @@ impl GlContext {
 	//==============================================================================
 	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn read_canvas_signature(&self) -> TargetSignature {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.read_target_signature(None)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_target_signature(None)
 			}
 		}
 	}
@@ -1913,9 +2257,12 @@ impl GlContext {
 	//==============================================================================
 	pub(crate) fn read_current_color_format(&self, render_target: Option<GlFramebuffer>) -> TextureFormat {
 		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				render_target.and_then(|render_target| device.find_target_signature(render_target)).and_then(|signature| signature.colors[0]).unwrap_or_else(|| device.read_bound_color_format(render_target.is_none()))
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_target_signature(render_target).colors[0].unwrap_or(TextureFormat::Rgba8Unorm)
 			}
 		}
 	}
@@ -1932,9 +2279,12 @@ impl GlContext {
 	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn read_current_sample_count(&self, render_target: Option<GlFramebuffer>) -> u8 {
 		let render_target = render_target.or_else(|| glstatecache::read_screen_framebuffer(self));
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				render_target.and_then(|render_target| device.find_target_signature(render_target)).map_or_else(|| device.read_bound_sample_count(), |signature| signature.sample_count)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_target_signature(render_target).sample_count
 			}
 		}
 	}
@@ -1947,12 +2297,17 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn delete_device_render_target(&self, render_target: GlFramebuffer) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_render_target(render_target);
+				glstatecache::note_framebuffer_deleted(self, render_target);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_render_target(render_target);
+				installed_device.get_draw_context().note_target_deleted(render_target);
+				installed::note_render_target_deleted(self, render_target);
 			}
 		}
-		glstatecache::note_framebuffer_deleted(self, render_target);
 	}
 
 	//==============================================================================
@@ -2160,13 +2515,16 @@ impl GlContext {
 	/// - `descriptor`: 옮길 것. (판이 None 이면 창)
 	//==============================================================================
 	pub(crate) fn blit_exact_device_target(&self, descriptor: &BlitDescriptor) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				self.bind_opengl_target(glow::READ_FRAMEBUFFER, descriptor.source);
 				self.bind_opengl_target(glow::DRAW_FRAMEBUFFER, descriptor.target);
 				if let Some(color_count) = device.blit_bound_targets(descriptor) {
 					glstatecache::note_draw_buffers(self, Some(descriptor.target), GlDrawBufferList::new_enabled(color_count));
 				}
+			}
+			DeviceRoute::Installed(_) => {
+				self.stop_opengl_only("blit_framebuffer", "");
 			}
 		}
 	}
@@ -2181,13 +2539,16 @@ impl GlContext {
 	/// - `region`: 텍스처 안의 네모. (밉 단계, 큐브의 면이나 층, 왼쪽 아래, 크기)
 	//==============================================================================
 	pub(crate) fn copy_device_target_to_texture(&self, source: ReadSource, source_origin: [i32; 2], texture: GlTexture, region: &TextureRegion) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				self.bind_opengl_read_source(source);
 				unsafe {
 					glstatecache::with_screen_read(self, source_origin[0], source_origin[1], region.size[0] as i32, region.size[1] as i32, || device.copy_bound_target_to_texture(source_origin, texture, region));
 				}
 				glstatecache::note_texture_bound(self, device.read_texture_target(texture), Some(texture));
+			}
+			DeviceRoute::Installed(_) => {
+				self.stop_opengl_only("copy_tex_sub_image_2d", "");
 			}
 		}
 	}
@@ -2206,8 +2567,8 @@ impl GlContext {
 	/// 받을 자리가 모자라거나 읽지 못하는 형식이면 까닭. (읽지 않는다)
 	//==============================================================================
 	pub(crate) fn read_device_target(&self, source: ReadSource, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				self.bind_opengl_read_source(source);
 				let render_target = if let ReadSource::Target(render_target) = source { render_target } else { None };
 				let result = unsafe { glstatecache::with_screen_read(self, rect[0], rect[1], rect[2], rect[3], || device.read_bound_target(render_target, attachment_index, rect, format, bytes)) };
@@ -2215,6 +2576,9 @@ impl GlContext {
 					glstatecache::note_pixel_store(self, glow::PACK_ALIGNMENT, alignment);
 				}
 				result
+			}
+			DeviceRoute::Installed(_) => {
+				self.stop_opengl_only("read_pixels", "")
 			}
 		}
 	}
@@ -2262,12 +2626,18 @@ impl GlContext {
 	/// 지은 프로그램. (다 쓰면 delete_device_program) 짓지 못하면 까닭. 맡기기만 했으면 finish_device_program 이 결과를 알린다.
 	//==============================================================================
 	pub(crate) fn create_device_program(&self, descriptor: &ProgramDescriptor) -> Result<GlProgram, String> {
-		let program = match &self.device {
-			DeviceSlot::OpenGl(device) => {
-				device.create_program(descriptor)?
+		let program = match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				let program = device.create_program(descriptor)?;
+				glstatecache::note_program_built(self, program, !descriptor.is_deferred);
+				program
+			}
+			DeviceRoute::Installed(installed_device) => {
+				let program = installed_device.get_device().create_program(descriptor)?;
+				installed_device.get_draw_context().note_program_created(program);
+				program
 			}
 		};
-		glstatecache::note_program_built(self, program, !descriptor.is_deferred);
 		Ok(program)
 	}
 
@@ -2281,9 +2651,12 @@ impl GlContext {
 	/// 끝났으면 true. (잘 지었는지는 finish_device_program 이 알린다)
 	//==============================================================================
 	pub(crate) fn is_device_program_built(&self, program: GlProgram) -> bool {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.is_program_built(program)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().is_program_built(program)
 			}
 		}
 	}
@@ -2298,20 +2671,27 @@ impl GlContext {
 	/// 짓지 못했으면 까닭. (프로그램은 지워졌다)
 	//==============================================================================
 	pub(crate) fn finish_device_program(&self, program: GlProgram) -> Result<(), String> {
-		let result = match &self.device {
-			DeviceSlot::OpenGl(device) => {
-				device.finish_program(program)
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				let result = device.finish_program(program);
+				match result {
+					Ok(()) => {
+						glstatecache::note_program_built(self, program, true);
+					}
+					Err(_) => {
+						glstatecache::note_program_deleted(self, program);
+					}
+				}
+				result
 			}
-		};
-		match result {
-			Ok(()) => {
-				glstatecache::note_program_built(self, program, true);
-			}
-			Err(_) => {
-				glstatecache::note_program_deleted(self, program);
+			DeviceRoute::Installed(installed_device) => {
+				let result = installed_device.get_device().finish_program(program);
+				if result.is_err() {
+					installed_device.get_draw_context().note_program_deleted(program);
+				}
+				result
 			}
 		}
-		result
 	}
 
 	//==============================================================================
@@ -2323,9 +2703,12 @@ impl GlContext {
 	/// - `block_binding`: 묶는 번호. (set_device_uniform_buffer 의 block_binding)
 	//==============================================================================
 	pub(crate) fn set_device_program_uniform_block(&self, program: GlProgram, block_name: &str, block_binding: u32) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.set_program_uniform_block(program, block_name, block_binding);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().set_program_uniform_block(program, block_name, block_binding);
 			}
 		}
 	}
@@ -2341,9 +2724,12 @@ impl GlContext {
 	/// 자리. 셰이더가 쓰지 않으면 None.
 	//==============================================================================
 	pub(crate) fn find_device_attribute(&self, program: GlProgram, name: &str) -> Option<u32> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.find_attribute(program, name)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().find_attribute(program, name)
 			}
 		}
 	}
@@ -2358,9 +2744,12 @@ impl GlContext {
 	/// 이름의 목록.
 	//==============================================================================
 	pub(crate) fn list_device_integer_attributes(&self, program: GlProgram) -> Vec<String> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.list_integer_attributes(program)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().list_integer_attributes(program)
 			}
 		}
 	}
@@ -2376,9 +2765,12 @@ impl GlContext {
 	/// 자리. 셰이더가 쓰지 않으면 None.
 	//==============================================================================
 	pub(crate) fn find_device_uniform(&self, program: GlProgram, name: &str) -> Option<GlUniformLocation> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.find_uniform(program, name)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().find_uniform(program, name)
 			}
 		}
 	}
@@ -2390,21 +2782,27 @@ impl GlContext {
 	/// - `program`: 프로그램.
 	//==============================================================================
 	pub(crate) fn delete_device_program(&self, program: GlProgram) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_program(program);
+				glstatecache::note_program_deleted(self, program);
+			}
+			DeviceRoute::Installed(_) => {
+				installed::delete_program(self, program);
 			}
 		}
-		glstatecache::note_program_deleted(self, program);
 	}
 
 	//==============================================================================
 	/// 장치가 지우기를 미룬 프로그램 가운데 지울 수 있게 된 것 지우기. (프레임을 마칠 때 부른다, 웹의 OpenGL 만 미룬다)
 	//==============================================================================
 	pub(crate) fn delete_settled_programs(&self) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_settled_programs();
+			}
+			DeviceRoute::Installed(_) => {
+				// 장치의 end_frame 이 한다.
 			}
 		}
 	}
@@ -2413,9 +2811,12 @@ impl GlContext {
 	/// 맡긴 명령을 GPU 로 보내기. (기다리지 않는다, 그리지 않는 프레임에도 맡긴 짓기가 나아가게)
 	//==============================================================================
 	pub(crate) fn flush_device(&self) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				GraphicsDevice::flush(device);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().flush();
 			}
 		}
 	}
@@ -2459,7 +2860,7 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn create_sampler(&self) -> Result<glow::Sampler, String> {
-		let sampler = unsafe { self.read_opengl("create_sampler").create_sampler() }?;
+		let sampler = unsafe { self.request_opengl("create_sampler")?.create_sampler() }?;
 		glstatecache::note_sampler_created(self, sampler);
 		Ok(sampler)
 	}
@@ -2496,7 +2897,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_1_f32(&self, index: u32, x: f32) {
-		unsafe { self.read_opengl("vertex_attrib_1_f32").vertex_attrib_1_f32(index, x) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [x, 0.0, 0.0, 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_1_f32(index, x) }
 		glstatecache::note_constant_attribute(self, index, Some([x, 0.0, 0.0, 1.0]));
 	}
 
@@ -2510,7 +2915,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_2_f32(&self, index: u32, x: f32, y: f32) {
-		unsafe { self.read_opengl("vertex_attrib_2_f32").vertex_attrib_2_f32(index, x, y) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [x, y, 0.0, 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_2_f32(index, x, y) }
 		glstatecache::note_constant_attribute(self, index, Some([x, y, 0.0, 1.0]));
 	}
 
@@ -2525,7 +2934,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_3_f32(&self, index: u32, x: f32, y: f32, z: f32) {
-		unsafe { self.read_opengl("vertex_attrib_3_f32").vertex_attrib_3_f32(index, x, y, z) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [x, y, z, 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_3_f32(index, x, y, z) }
 		glstatecache::note_constant_attribute(self, index, Some([x, y, z, 1.0]));
 	}
 
@@ -2541,7 +2954,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_4_f32(&self, index: u32, x: f32, y: f32, z: f32, w: f32) {
-		unsafe { self.read_opengl("vertex_attrib_4_f32").vertex_attrib_4_f32(index, x, y, z, w) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [x, y, z, w]);
+			return;
+		};
+		unsafe { context.vertex_attrib_4_f32(index, x, y, z, w) }
 		glstatecache::note_constant_attribute(self, index, Some([x, y, z, w]));
 	}
 
@@ -2586,7 +3003,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_1_f32_slice(&self, index: u32, v: &[f32]) {
-		unsafe { self.read_opengl("vertex_attrib_1_f32_slice").vertex_attrib_1_f32_slice(index, v) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [v[0], 0.0, 0.0, 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_1_f32_slice(index, v) }
 		glstatecache::note_constant_attribute(self, index, Some([v[0], 0.0, 0.0, 1.0]));
 	}
 
@@ -2599,7 +3020,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_2_f32_slice(&self, index: u32, v: &[f32]) {
-		unsafe { self.read_opengl("vertex_attrib_2_f32_slice").vertex_attrib_2_f32_slice(index, v) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [v[0], v[1], 0.0, 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_2_f32_slice(index, v) }
 		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], 0.0, 1.0]));
 	}
 
@@ -2612,7 +3037,11 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_3_f32_slice(&self, index: u32, v: &[f32]) {
-		unsafe { self.read_opengl("vertex_attrib_3_f32_slice").vertex_attrib_3_f32_slice(index, v) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [v[0], v[1], v[2], 1.0]);
+			return;
+		};
+		unsafe { context.vertex_attrib_3_f32_slice(index, v) }
 		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], v[2], 1.0]));
 	}
 
@@ -2625,8 +3054,270 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn vertex_attrib_4_f32_slice(&self, index: u32, v: &[f32]) {
-		unsafe { self.read_opengl("vertex_attrib_4_f32_slice").vertex_attrib_4_f32_slice(index, v) }
+		let Some(context) = self.find_opengl() else {
+			self.set_device_constant_attribute(index, [v[0], v[1], v[2], v[3]]);
+			return;
+		};
+		unsafe { context.vertex_attrib_4_f32_slice(index, v) }
 		glstatecache::note_constant_attribute(self, index, Some([v[0], v[1], v[2], v[3]]));
+	}
+}
+
+//==============================================================================
+// 묻기와 비우는 값.
+// - 상태 캐시가 기억하지 않아 OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단의 기억과 장치의 능력값으로 답하는 것이다.
+// - 끼운 장치에는 GL 의 확장도 오류도 없다. (supported_extensions 는 빈 목록, get_error 는 NO_ERROR)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub fn supported_extensions(&self) -> &std::collections::HashSet<String> {
+		static NO_EXTENSION: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+		match self.find_opengl() {
+			Some(context) => {
+				context.supported_extensions()
+			}
+			None => {
+				NO_EXTENSION.get_or_init(std::collections::HashSet::new)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn get_error(&self) -> u32 {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.get_error() },
+			None => glow::NO_ERROR,
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `texture`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn is_texture(&self, texture: glow::Texture) -> bool {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.is_texture(texture) },
+			None => self.expect_installed().get_draw_context().find_texture_shape_index(texture).is_some(),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn check_framebuffer_status(&self, target: u32) -> u32 {
+		let Some(context) = self.find_opengl() else {
+			let render_target = if target == glow::READ_FRAMEBUFFER { installed::read_read_target(self) } else { installed::read_draw_target(self) };
+			let is_usable = render_target.is_none_or(|render_target| self.expect_installed().get_device().check_render_target(render_target).is_ok());
+			return if is_usable { glow::FRAMEBUFFER_COMPLETE } else { glow::FRAMEBUFFER_UNSUPPORTED };
+		};
+		unsafe { context.check_framebuffer_status(target) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `program`: glow 의 같은 인자.
+	/// - `name`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn get_uniform_location(&self, program: glow::Program, name: &str) -> Option<glow::UniformLocation> {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.get_uniform_location(program, name) },
+			None => self.find_device_uniform(program, name),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `program`: glow 의 같은 인자.
+	/// - `name`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn get_attrib_location(&self, program: glow::Program, name: &str) -> Option<u32> {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.get_attrib_location(program, name) },
+			None => self.find_device_attribute(program, name),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `parameter`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[doc(alias = "glGetFloatv")]
+	#[inline]
+	pub unsafe fn get_parameter_f32(&self, parameter: u32) -> f32 {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.get_parameter_f32(parameter) },
+			None => installed::get_parameter_f32(self, parameter),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `parameter`: glow 의 같은 인자.
+	/// - `index`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[doc(alias = "glGetIntegeri_v")]
+	#[inline]
+	pub unsafe fn get_parameter_indexed_i32(&self, parameter: u32, index: u32) -> i32 {
+		#[cfg(not(target_arch = "wasm32"))]
+		if let (glow::UNIFORM_BUFFER_BINDING, Some(installed_device)) = (parameter, self.find_installed()) {
+			return installed_device.get_draw_context().read_uniform_block(index).buffer.map_or(0, |buffer| buffer.0.get() as i32);
+		}
+		unsafe { self.read_opengl("get_parameter_indexed_i32").get_parameter_indexed_i32(parameter, index) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `depth`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_depth_f64(&self, depth: f64) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_clear_depth(depth as f32);
+			return;
+		};
+		unsafe { context.clear_depth_f64(depth) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `depth`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_depth_f32(&self, depth: f32) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_clear_depth(depth);
+			return;
+		};
+		unsafe { context.clear_depth_f32(depth) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `depth`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_depth(&self, depth: f64) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_clear_depth(depth as f32);
+			return;
+		};
+		unsafe { context.clear_depth(depth) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `stencil`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_stencil(&self, stencil: i32) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_clear_stencil(stencil);
+			return;
+		};
+		unsafe { context.clear_stencil(stencil) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `near`: glow 의 같은 인자.
+	/// - `far`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn depth_range_f32(&self, near: f32, far: f32) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_depth_range(near, far);
+			return;
+		};
+		unsafe { context.depth_range_f32(near, far) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `near`: glow 의 같은 인자.
+	/// - `far`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn depth_range_f64(&self, near: f64, far: f64) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_depth_range(near as f32, far as f32);
+			return;
+		};
+		unsafe { context.depth_range_f64(near, far) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `near`: glow 의 같은 인자.
+	/// - `far`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn depth_range(&self, near: f64, far: f64) {
+		let Some(context) = self.find_opengl() else {
+			self.expect_installed().get_draw_context().set_depth_range(near as f32, far as f32);
+			return;
+		};
+		unsafe { context.depth_range(near, far) }
 	}
 }
 
@@ -2885,9 +3576,12 @@ impl GlContext {
 	/// 재기. (닫고 뒤에 read_device_timer 로 읽는다, 다 쓰면 delete_device_timer) 잴 수 없는 기기거나 짓지 못하면 None.
 	//==============================================================================
 	pub(crate) fn begin_device_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.begin_timer(previous_timer)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().begin_timer(previous_timer)
 			}
 		}
 	}
@@ -2896,9 +3590,12 @@ impl GlContext {
 	/// GPU 시간 재기 끝.
 	//==============================================================================
 	pub(crate) fn end_device_timer(&self) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.end_timer();
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().end_timer();
 			}
 		}
 	}
@@ -2913,9 +3610,12 @@ impl GlContext {
 	/// 나노초. 아직 나오지 않았으면 None. (나중에 닫은 재기가 나왔으면 앞서 닫은 것도 나와 있다)
 	//==============================================================================
 	pub(crate) fn read_device_timer(&self, timer: TimerHandle) -> Option<u64> {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.read_timer(timer)
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().read_timer(timer)
 			}
 		}
 	}
@@ -2927,9 +3627,12 @@ impl GlContext {
 	/// 끊겼으면 true. (웹에서만 난다)
 	//==============================================================================
 	pub(crate) fn take_device_timer_disjoint(&self) -> bool {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.take_timer_disjoint()
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().take_timer_disjoint()
 			}
 		}
 	}
@@ -2941,9 +3644,12 @@ impl GlContext {
 	/// - `timer`: 닫은 재기. (아직 나오지 않은 것도 된다)
 	//==============================================================================
 	pub(crate) fn delete_device_timer(&self, timer: TimerHandle) {
-		match &self.device {
-			DeviceSlot::OpenGl(device) => {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
 				device.delete_timer(timer);
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_device().delete_timer(timer);
 			}
 		}
 	}
@@ -2985,7 +3691,7 @@ impl GlContext {
 	//==============================================================================
 	#[track_caller]
 	pub unsafe fn create_renderbuffer(&self) -> Result<glow::Renderbuffer, String> {
-		let renderbuffer = unsafe { self.read_opengl("create_renderbuffer").create_renderbuffer() }?;
+		let renderbuffer = unsafe { self.request_opengl("create_renderbuffer")?.create_renderbuffer() }?;
 		gpumemorytracker::register(GpuMemoryKey::Renderbuffer(renderbuffer), GpuMemoryKind::Renderbuffer);
 		Ok(renderbuffer)
 	}

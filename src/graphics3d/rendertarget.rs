@@ -386,7 +386,7 @@ impl RenderTarget {
 			if state.depth_texture.is_some() {
 				gl.blit_device_target(&BlitDescriptor::new_depth(Some(multisample_framebuffer), rect, state.framebuffer, rect, state.use_stencil));
 			}
-			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && gl.read_opengl_device("invalidate_framebuffer").is_invalidate_framebuffer_supported() {
+			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && gl.is_invalidate_framebuffer_supported() {
 				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
 				let mut attachment_list: Vec<u32> = (0..state.color_attachment_count).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
 				if state.depth_texture.is_some() {

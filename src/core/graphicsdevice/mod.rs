@@ -10,6 +10,9 @@ mod buffertests;
 mod copytests;
 #[cfg(all(test, target_os = "macos"))]
 mod drawstatetests;
+pub(crate) mod drawcontext;
+#[cfg(all(test, target_os = "macos"))]
+mod drawcontexttests;
 pub(crate) mod gldevice;
 /// 앞단이 그리기를 장치로 넘길 때 쓴다. (지금 앞단은 GL 을 바로 불러 시험만 부른다)
 #[allow(dead_code)]

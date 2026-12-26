@@ -151,6 +151,16 @@ fn read_pixel_format(format: TextureFormat) -> (u32, u32) {
 }
 
 //==============================================================================
+/// 렌더 판을 지으면서 GL 이 묶는 대상. (붙일 것이 없으면 묶지 않아 None, 깊이만 있는 판은 읽을 색 판도 꺼야 해 두 자리에 모두 묶는다)
+//==============================================================================
+pub(crate) fn read_creation_binding(descriptor: &RenderTargetDescriptor) -> Option<u32> {
+	if descriptor.colors.is_empty() {
+		return Some(glow::FRAMEBUFFER);
+	}
+	(descriptor.colors.len() != 1 || descriptor.colors[0].is_some() || descriptor.depth_stencil.is_some()).then_some(glow::DRAW_FRAMEBUFFER)
+}
+
+//==============================================================================
 /// 텍스처의 꼴을 묶는 GL 대상.
 //==============================================================================
 pub(crate) fn read_shape_target(shape: TextureShape) -> u32 {
@@ -1567,15 +1577,7 @@ impl GlDevice {
 		let context = &self.context;
 		let render_target = unsafe { context.create_framebuffer() }?;
 		let has_draw_buffer_list = descriptor.colors.len() != 1;
-		let bound_target = if descriptor.colors.is_empty() {
-			Some(glow::FRAMEBUFFER)
-		}
-		else if has_draw_buffer_list || descriptor.colors[0].is_some() || descriptor.depth_stencil.is_some() {
-			Some(glow::DRAW_FRAMEBUFFER)
-		}
-		else {
-			None
-		};
+		let bound_target = read_creation_binding(descriptor);
 		if let Some(bound_target) = bound_target {
 			self.note_binding_changed(glpass::CHANGED_TARGET);
 			unsafe {
