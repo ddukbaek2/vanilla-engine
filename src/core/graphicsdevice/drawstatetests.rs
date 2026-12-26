@@ -268,6 +268,12 @@ fn meaningless_values_become_one() {
 	assert_eq!((hidden.state.blend, hidden.state.color_attachment_mask), (None, 0));
 	assert_eq!(build(&GlFixedState { draw_buffer_list: GlDrawBufferList::new_enabled(0).expect("빈 목록").0, ..blended.clone() }, &target), hidden, "그릴 색 버퍼가 없는 것과 색 쓰기를 끈 것은 같다");
 
+	// 붙은 것이 없는 자리는 그릴 색 버퍼를 켜도 빠지고, 남는 것이 없으면 색 쓰기도 꺼진다.
+	let wide_state = GlFixedState { draw_buffer_list: GlDrawBufferList::new_enabled(3).expect("셋").0, ..blended.clone() };
+	assert_eq!(build(&wide_state, &target), build(&blended, &target));
+	let depth_only = TargetSignature { colors: TargetSignature::EMPTY.colors, ..target };
+	assert_eq!(build(&wide_state, &depth_only), hidden, "깊이만 있는 판");
+
 	// 화면의 그릴 색 버퍼. (크롬은 모든 번호에 BACK 이라고 답한다)
 	for (first_name, other_name) in [(glow::BACK, glow::BACK), (glow::BACK, glow::NONE), (glow::BACK_LEFT, glow::NONE)] {
 		let mut draw_buffer_list = [other_name; glstatecache::REMEMBERED_DRAW_BUFFER_COUNT];

@@ -78,7 +78,11 @@ pub enum TextureFormat {
 	Rgba16Uint,
 	/// 네 채널 8 비트.
 	Rgba8Unorm,
-	/// 네 채널 8 비트, 읽을 때 sRGB 를 선형으로 푼다.
+	/// 네 채널 8 비트, sRGB 로 담는다. (알파는 그대로)
+	/// - 셰이더가 읽으면 선형 값으로 푼 뒤 거른다. 밉맵도 선형에서 평균한다.
+	/// - 판에 붙여 그리면 셰이더가 낸 선형 값을 sRGB 로 바꿔 담는다. 섞기는 판의 값을 선형으로 풀어 선형에서 한다. 비우는 색도 선형 값이다. Metal 과 DirectX 12 와 WebGL2 는 형식이 그렇게 하고, 데스크탑 OpenGL 은 이 형식의 판을 묶는 동안만 GL_FRAMEBUFFER_SRGB 를 켠다.
+	/// - read_target 이 주는 바이트와 write_texture 가 받는 바이트는 담긴 그대로(sRGB)다.
+	/// - 색 판이 여럿인 판에는 붙이지 않는다. (맥의 OpenGL 은 비운 뒤 그 색 판을 빼고 그리면 비운 색을 바꾸지 않고 담는다)
 	Rgba8UnormSrgb,
 	/// 색 세 채널 10 비트와 알파 2 비트. (엔진은 이 형식의 창을 떠 둘 때만 쓴다)
 	Rgb10A2Unorm,
@@ -466,7 +470,9 @@ pub enum VertexFormat {
 	Float4,
 	/// 16 비트 정수 넷. (셰이더가 정수로 읽는다)
 	Uint16x4,
-	/// 16 비트 정수 넷. (셰이더가 실수로 읽는다, 7 은 7.0. 스킨 모형의 관절 번호가 쓴다. Metal 과 DirectX 12 의 정점 꼴에는 없어, 그 백엔드는 셰이더가 정수로 읽게 굽거나 실수로 바꿔 올린다)
+	/// 16 비트 정수 넷. (셰이더가 실수로 읽는다, 7 은 7.0. 스킨 모형의 관절 번호가 쓴다)
+	/// - Metal 은 MTLVertexFormatUShort4 를 float4 속성에 걸면 그대로 된다.
+	/// - DirectX 12 에는 이 꼴이 없다. 백엔드는 DXGI_FORMAT_R16G16B16A16_UINT 로 걸고, 셰이더를 구울 때 그 속성을 uint4 로 받아 float4 로 바꾼다.
 	Uscaled16x4,
 	/// 8 비트 넷. (셰이더가 0 ~ 1 로 읽는다)
 	Unorm8x4,
@@ -693,8 +699,8 @@ pub struct RenderTargetDescriptor<'a> {
 	pub colors: &'a [Option<RenderTargetAttachment>],
 	/// 깊이와 스텐실 판. (없으면 None)
 	pub depth_stencil: Option<RenderTargetAttachment>,
-	/// 이 판에 통째로 풀 멀티샘플 판. (미리 알리는 것이고, 없으면 None 이다)
-	/// - Metal 은 패스를 열 때 풀 텍스처를 정한다. 백엔드는 이 판을 지을 때 그 멀티샘플 판의 기억에 이 판을 적어 두고, 그 판의 패스를 열 때 resolveTexture 로 건다. 닫을 때 GraphicsDevice::resolve_target 이 오면 그 패스에서 풀고, 다른 판에 풀라고 하거나 이 판이 먼저 지워졌으면 빈 패스를 따로 연다.
+	/// 이 판에 통째로 풀 멀티샘플 판. (미리 알리는 것이고, 없으면 None 이다. 이 판의 패스가 늘 풀면서 끝난다는 약속은 아니다)
+	/// - Metal 은 패스를 닫을 때 풀려면 열 때 풀 텍스처를 걸어야 하고, 걸고 열면 닫을 때 반드시 풀어야 한다. 그래서 걸어 둔 채 풀지 않고 닫으면 이 판의 내용이 바뀐다. 백엔드는 이 판을 바로 걸지 않는다. GraphicsDevice::resolve_target 의 설명에 하는 법이 있다.
 	/// - OpenGL 과 DirectX 12 는 풀 때 판을 정하므로 보지 않는다.
 	pub resolve_source: Option<RenderTargetHandle>,
 }
@@ -738,8 +744,10 @@ pub struct ProgramSampler {
 pub enum UniformValue<'a> {
 	/// 실수. (성분 수 1 ~ 4 와 값, 배열이면 이어 붙인 것)
 	Float(u8, &'a [f32]),
-	/// 정수. (성분 수 1 ~ 4 와 값, 배열이면 이어 붙인 것)
+	/// 부호 있는 정수. (성분 수 1 ~ 4 와 값, 배열이면 이어 붙인 것)
 	Int(u8, &'a [i32]),
+	/// 부호 없는 정수. (성분 수 1 ~ 4 와 값, 배열이면 이어 붙인 것)
+	Uint(u8, &'a [u32]),
 	/// 3 x 3 행렬. (열 우선)
 	Matrix3(&'a [f32]),
 	/// 4 x 4 행렬. (열 우선)
@@ -897,8 +905,9 @@ pub struct RenderState {
 	/// - Metal 과 DirectX 12 는 정수 형식에 섞기를 켠 파이프라인을 짓지 않는다. 백엔드가 정수 색 판만 섞기를 끈다.
 	pub blend: Option<BlendState>,
 	/// 빨강, 초록, 파랑, 알파를 쓰는지. (모든 색 판이 같다)
+	/// - color_attachment_mask 가 고른 색 판이 없으면(깊이만 그리는 판도) 모두 거짓이다. 이때 섞기도 None 이다. Metal 은 판에 없는 색 판에 쓰기를 켠 파이프라인을 짓지 않는다.
 	pub color_write: [bool; 4],
-	/// 그리는 색 판의 비트. (0 번 비트가 0 번 색 판이고 셰이더 출력의 번호와 같다, 빠진 색 판은 그대로 둔다)
+	/// 그리는 색 판의 비트. (0 번 비트가 0 번 색 판이고 셰이더 출력의 번호와 같다, 빠진 색 판은 그대로 둔다, 붙은 것이 없는 자리의 비트는 늘 0 이다)
 	/// - GL 의 drawBuffers 가 하는 일이다. Metal 은 파이프라인의 colorAttachments 마다의 writeMask, DirectX 12 는 RenderTargetWriteMask 를 0 으로 둔다.
 	pub color_attachment_mask: u8,
 	/// 버릴 면. (None 이면 끔)
@@ -999,6 +1008,7 @@ pub struct PassDescriptor<'a> {
 /// 판에서 판으로 옮기기. (크기가 다르면 늘이고 줄인다, 원본만 멀티샘플이면 푼다)
 /// - 멀티샘플을 풀 때는 두 네모가 같다. 깊이와 스텐실은 두 판의 형식이 같고 가까운 텍셀로만 옮긴다.
 /// - 색은 고른 색 판 하나에서 하나로 옮긴다. 색 판이 여럿이면 하나씩 여러 번 옮긴다.
+/// - 원본과 대상의 색 형식은 둘 다 sRGB 이거나 둘 다 아니다. (한쪽만 sRGB 면 값을 바꾸는지가 GL 의 드라이버마다 다르다) 둘 다 sRGB 면 바이트가 그대로 가고, 크기를 바꾸며 거르면 선형에서 거른다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitDescriptor {

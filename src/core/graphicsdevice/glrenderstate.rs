@@ -247,7 +247,7 @@ fn build_blend_part(factors: [u32; 2], equation: u32, is_written: bool) -> Resul
 /// GL 의 상태에서 그리기 하나의 고정 상태 짓기. (GL 에 묻지 않는다)
 /// - 뜻이 없는 값은 고른 값 하나로 모은다.
 ///   - 섞기를 껐거나, 색을 쓰지 않거나, 그리는 색 판이 모두 정수면 섞기는 None 이다. (정수 판은 GL 이 섞지 않는다) 원본을 그대로 쓰는 섞기(One, Zero, Add)는 0 ~ 1 로 자르는 판에서만 None 으로 모은다. 실수 판은 판의 무한대에 0 을 곱하면 숫자가 아니게 되어 끈 것과 다를 수 있다.
-///   - 색 쓰기가 모두 꺼졌거나 그릴 색 버퍼가 없으면 둘 다 0 이다.
+///   - 색 쓰기가 모두 꺼졌거나 그릴 색 버퍼가 없거나 그 자리에 붙은 것이 없으면 둘 다 0 이다.
 ///   - 깊이 시험을 껐거나, 판에 깊이가 없거나, 늘 통과하고 쓰지 않으면 깊이는 None 이다.
 ///   - 스텐실 시험을 껐거나, 판에 스텐실이 없거나, 두 면이 늘 통과하고 아무것도 쓰지 않으면 스텐실은 None 이다. (늘 통과하면 화소를 버리지 않고, 쓰지 않으면 판이 바뀌지 않아 끈 것과 같다) 버리는 면의 스텐실은 그리는 면의 것을 따른다.
 ///   - 깊이 밀기는 두 값이 모두 0 이면 None 이다. 깊이 시험이 꺼져 있어도 0 이 아니면 담는다. (셰이더가 읽는 gl_FragCoord.z 에 드는 기기가 있다)
@@ -291,6 +291,8 @@ pub(crate) fn build_draw_state(fixed_state: &GlFixedState, mode: u32, target: &T
 			}
 		}
 	}
+	// 붙은 것이 없는 자리에 그리는 것은 GL 에서 하는 일이 없다. (면을 뗀 판, 게임이 그릴 색 버퍼를 켠 깊이만의 판)
+	color_attachment_mask &= target.colors.iter().enumerate().filter(|(_, format)| format.is_some()).fold(0u8, |mask, (index, _)| mask | 1 << index);
 	let mut color_write = fixed_state.color_write_mask;
 	if color_attachment_mask == 0 || color_write == [false; 4] {
 		color_attachment_mask = 0;

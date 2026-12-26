@@ -351,6 +351,7 @@ impl Program {
 		let plain_bytes = match value {
 			UniformValue::Float(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Float && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
 			UniformValue::Int(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Int && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
+			UniformValue::Uint(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Uint && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
 			UniformValue::Matrix4(values) if !uniform.is_array && value_type.component == ShaderComponent::Float && value_type.column_count == 4 && value_type.row_count == 4 && values.len() == 16 => Some(read_word_bytes(values)),
 			_ => None,
 		};

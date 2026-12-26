@@ -229,12 +229,27 @@ impl ShaderProgramCache {
 			return Err(format!("ShaderProgramCache: 셰이더 {} 는 패스 {} 를 내지 않는다", shader.get_name(), request.pass.map(|pass| pass.as_str()).unwrap_or("none")));
 		};
 		let attribute_locations: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
-		if is_deferred {
-			ShaderProgram::create_deferred(gl, &sources.vertex_shader, &sources.fragment_shader, &attribute_locations)
+		ShaderProgram::create_named(gl, &ShaderProgramCache::describe_request(shader, request), &sources.vertex_shader, &sources.fragment_shader, &attribute_locations, is_deferred)
+	}
+
+	//==============================================================================
+	/// 요청의 이름. (셰이더와 패스, 재질의 이름, 켠 것과 키워드 마스크, 그래픽 장치의 오류 글과 디버그 도구에 나온다)
+	//==============================================================================
+	fn describe_request(shader: &Shader, request: &ShaderProgramRequest) -> String {
+		let mut name = format!("{} {}", shader.get_name(), request.pass.map(|pass| pass.as_str()).unwrap_or("none"));
+		if let Some(material) = request.material {
+			name.push_str(&format!(" '{}'", material.get_name()));
 		}
-		else {
-			ShaderProgram::create_with_attribute_locations(gl, &sources.vertex_shader, &sources.fragment_shader, &attribute_locations)
+		for (is_enabled, flag_name) in [(request.is_ambient_occlusion, "ambientOcclusion"), (request.is_morphed, "morph"), (request.is_lod_faded, "lodFade"), (request.is_alpha_tested, "alphaTest")] {
+			if is_enabled {
+				name.push(' ');
+				name.push_str(flag_name);
+			}
 		}
+		if let Some(material_keyword_mask) = request.material_keyword_mask {
+			name.push_str(&format!(" {:x}:{:x}", material_keyword_mask, request.scene_keyword_mask.unwrap_or(0)));
+		}
+		name
 	}
 
 	//==============================================================================

@@ -1635,8 +1635,9 @@ impl ToonVfx {
 		let source_list = ToonVfx::read_program_sources();
 		let location_list: [&[(&str, u32)]; 8] = [&PARTICLE_ATTRIBUTE_LOCATIONS, &SPHERE_ATTRIBUTE_LOCATIONS, &GRID_ATTRIBUTE_LOCATIONS, &CORNER_ATTRIBUTE_LOCATIONS, &GRID_ATTRIBUTE_LOCATIONS, &GRID_ATTRIBUTE_LOCATIONS, &RIBBON_ATTRIBUTE_LOCATIONS, &CORNER_ATTRIBUTE_LOCATIONS];
 		let mut program_list = Vec::new();
-		for ((vertex_source, fragment_source), attribute_locations) in source_list.iter().zip(location_list.iter()) {
-			program_list.push(ShaderProgram::create_with_attribute_locations(gl, vertex_source, fragment_source, attribute_locations)?);
+		let name_list = ["ToonVfx/particle", "ToonVfx/fireball", "ToonVfx/band", "ToonVfx/decal", "ToonVfx/beam", "ToonVfx/plume", "ToonVfx/ribbon", "ToonVfx/flash"];
+		for (((vertex_source, fragment_source), attribute_locations), name) in source_list.iter().zip(location_list.iter()).zip(name_list) {
+			program_list.push(ShaderProgram::create_named(gl, name, vertex_source, fragment_source, attribute_locations, false)?);
 		}
 		let mut program_iterator = program_list.into_iter();
 		let mut take_program = || program_iterator.next().ok_or_else(|| String::from("ToonVfx: 셰이더가 모자란다"));

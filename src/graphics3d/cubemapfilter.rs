@@ -166,7 +166,7 @@ void main() {
 const OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE: &str = concat!(octahedral_direction_glsl!(), filter_body_glsl!());
 
 /// 그리는 프로그램. (원본은 이름으로 가른다)
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FilterProgram {
 	Equirectangular,
 	Cube,
@@ -411,7 +411,7 @@ impl CubeMapFilter {
 					OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE
 				}
 			};
-			*slot = Some(ShaderProgram::new(gl, FACE_VERTEXSHADER_SOURCE, fragment_shader_source)?);
+			*slot = Some(ShaderProgram::create_named(gl, &format!("CubeMapFilter/{:?}", filter_program), FACE_VERTEXSHADER_SOURCE, fragment_shader_source, &[], false)?);
 		}
 		let Some(program) = slot.as_ref() else {
 			return Err(String::from("CubeMapFilter: 프로그램이 없다."));

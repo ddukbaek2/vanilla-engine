@@ -83,7 +83,8 @@ impl TargetKind {
 	//==============================================================================
 	fn read_color_formats(self) -> &'static [TextureFormat] {
 		match self {
-			TargetKind::Full => &[TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float, TextureFormat::Rgba8UnormSrgb],
+			// sRGB 형식은 섞지 않는다. 맥의 GL 은 비운 색 판을 그릴 색 버퍼에서 빼고 그리면 비운 색을 sRGB 로 바꾸지 않고 담는다. (sRGB 판은 colorencodingtests.rs 가 본다)
+			TargetKind::Full => &[TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float, TextureFormat::Rgba8Unorm],
 			TargetKind::Multisample => &[TextureFormat::Rgba8Unorm],
 			TargetKind::Opaque => &[TextureFormat::Rgb8Unorm],
 		}

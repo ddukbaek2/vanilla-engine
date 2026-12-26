@@ -5,6 +5,7 @@
 //! - 장치의 다른 함수가 묶음을 바꾸면(텍스처 올리기, 색인 버퍼 쓰기, 정점 묶음 고치기, 판 짓기와 옮기기) 바뀐 갈래의 비트만 세운다. (note_binding_changed) 비트는 다음에 이 길의 함수를 부를 때 읽고, 고른 것은 그리기 앞에 다시 건다.
 //!   지우기는 그 이름을 들고 있는 칸을 비운다. GL 이 지운 이름을 새 자원에 다시 주기 때문이다.
 //! - 켜고 끄는 기능 가운데 이 길이 정하는 것은 APPLIED_CAPABILITY_LIST 의 일곱이다. 나머지(DITHER, SAMPLE_COVERAGE, RASTERIZER_DISCARD, 프리미티브 다시 시작, 채우는 꼴, 깊이 범위)는 GL 의 처음 값이라고 본다. 고정 상태를 짓는 glrenderstate.rs 가 처음 값이 아닌 것을 거른다.
+//!   FRAMEBUFFER_SRGB 는 판을 묶을 때 장치가 맞춘다. (GlDevice::follow_drawn_target)
 //! - 장치가 지은 판은 늘 모든 색 판에 그리는 채로 둔다. 파이프라인이 일부에만 그리면 패스 동안만 고르고 되돌린다.
 //==============================================================================
 use super::{read_context_loss, read_shape_target, GlDevice};
@@ -158,12 +159,13 @@ impl GlAppliedState {
 	//==============================================================================
 	/// 그리는 판 묶기.
 	//==============================================================================
-	unsafe fn set_target(&mut self, context: &glow::Context, target: Option<RenderTargetHandle>) {
+	unsafe fn set_target(&mut self, device: &GlDevice, target: Option<RenderTargetHandle>) {
 		if self.target != Some(target) {
 			self.target = Some(target);
 			unsafe {
-				context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target);
+				device.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target);
 			}
+			device.follow_drawn_target(target);
 		}
 	}
 
@@ -671,7 +673,6 @@ impl GlDevice {
 	/// - 비우기는 GL 의 상태(clear_color)를 쓰지 않는 glClearBuffer 로 색 판마다 한다. 가위를 끄고 쓰기 마스크를 모두 켠 뒤라 판 전체가 비워진다.
 	//==============================================================================
 	pub(super) fn open_pass(&self, descriptor: &PassDescriptor) {
-		let context = &self.context;
 		let record = descriptor.target.and_then(|target| self.borrow_render_target_table().record_table.get(&target).copied());
 		let mut explicit_state = self.borrow_explicit_state();
 		assert!(!explicit_state.pass.is_open, "GraphicsDevice::begin_pass: '{}' 앞의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.", descriptor.label);
@@ -696,7 +697,7 @@ impl GlDevice {
 			}
 		}
 		unsafe {
-			applied.set_target(context, descriptor.target);
+			applied.set_target(self, descriptor.target);
 			let mut colors = [None; MAXIMUM_COLOR_ATTACHMENT_COUNT];
 			for (index, color) in colors.iter_mut().enumerate().take(color_count) {
 				if descriptor.color_actions[index].0 == LoadAction::Clear {
@@ -721,7 +722,7 @@ impl GlDevice {
 		let is_discard_needed = !pass.discarded_attachment_list.is_empty() && self.is_invalidate_framebuffer_supported();
 		unsafe {
 			if is_restore_needed || is_discard_needed {
-				applied.set_target(context, pass.target);
+				applied.set_target(self, pass.target);
 			}
 			if is_restore_needed {
 				pass.select_color_attachments(context, u8::MAX);
@@ -752,6 +753,7 @@ impl GlDevice {
 			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(descriptor.source));
 			self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, descriptor.target);
 		}
+		self.follow_drawn_target(descriptor.target);
 		self.resolve_bound_target(descriptor);
 		if let Some(discarded_attachment_list) = discarded_attachment_list.filter(|attachment_list| !attachment_list.is_empty() && self.is_invalidate_framebuffer_supported()) {
 			unsafe {
@@ -832,7 +834,7 @@ impl GlDevice {
 		let mut explicit_state = self.borrow_explicit_state();
 		let (pass, applied) = explicit_state.expect_pass("clear_rect");
 		unsafe {
-			applied.set_target(context, pass.target);
+			applied.set_target(self, pass.target);
 			self.clear_attachments(pass, applied, Some(rect), colors, color_write, depth, stencil);
 			applied.set_scissor(context, pass.scissor);
 			if let Some(pipeline) = pass.pipeline {
@@ -885,7 +887,7 @@ impl GlDevice {
 		let (pass, applied) = explicit_state.expect_pass("set_pipeline");
 		pass.pipeline = Some(*descriptor);
 		unsafe {
-			applied.set_target(context, pass.target);
+			applied.set_target(self, pass.target);
 			applied.set_program(context, descriptor.program);
 			applied.set_render_state(context, &descriptor.state, pass.stencil_reference);
 			pass.select_color_attachments(context, descriptor.state.color_attachment_mask);
@@ -1024,7 +1026,7 @@ impl GlDevice {
 	fn reapply_pass(&self, pass: &mut GlPass, applied: &mut GlAppliedState) {
 		let context = &self.context;
 		unsafe {
-			applied.set_target(context, pass.target);
+			applied.set_target(self, pass.target);
 			if let Some(pipeline) = pass.pipeline {
 				applied.set_program(context, pipeline.program);
 				applied.set_render_state(context, &pipeline.state, pass.stencil_reference);

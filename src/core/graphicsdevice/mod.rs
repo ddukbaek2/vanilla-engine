@@ -22,6 +22,8 @@ mod buffertests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod checkdevice;
 #[cfg(all(test, target_os = "macos"))]
+mod colorencodingtests;
+#[cfg(all(test, target_os = "macos"))]
 mod copytests;
 #[cfg(all(test, target_os = "macos"))]
 mod drawstatetests;
@@ -80,6 +82,8 @@ pub trait GraphicsDevice {
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String>;
 
 	/// 텍스처의 한 네모에 바이트 쓰기. (첫 행이 아래, format 은 바이트의 형식(TextureData 와 같다), row_byte_count 는 행 하나의 바이트이고 압축 형식은 블록 한 줄)
+	/// - 패스 안에서도 온다. 그 패스의 그리기가 이미 읽은 텍스처나 그 패스가 그리는 판의 텍스처면 앞단이 먼저 패스를 닫으므로, 백엔드는 대개 쓰기를 그 패스 앞으로 보내도 된다.
+	/// - 앞으로 보내면 안 되는 때가 하나 있다. 아직 내지 않은 같은 명령 묶음의 앞선 패스나 옮기기가 이 텍스처를 읽었거나 쓴 때다. 명령 묶음의 맨 앞으로 보내면 앞선 패스가 쓰기 뒤의 내용을 읽거나, 앞선 패스가 그린 것이 쓴 것을 덮는다. 그때는 연 패스를 끊고(내용을 남기고 닫고) 그 자리에서 쓴 뒤 다음 그리기에서 이어 연다. backends/metal 은 자원마다 마지막으로 쓴 명령 묶음의 번호를 적어 가른다.
 	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize);
 
 	/// 텍스처에 붙은 샘플러 바꾸기. (패스 안에서도 된다, 연 패스의 유닛에 고른 텍스처면 앞단이 다음 그리기 앞에 set_texture 로 다시 고른다)
@@ -200,7 +204,7 @@ pub trait GraphicsDevice {
 
 	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 패스 안에서도 밖에서도 된다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
 	/// - OpenGL 은 쓰는 중이 아니면 그 프로그램을 쓰게 하고 그대로 둔다. 연 패스의 프로그램은 다음 그리기 앞에 되돌린다.
-	/// - 값의 타입과 성분 수는 셰이더의 선언과 같다. (bool 은 실수와 정수 둘 다 된다, 다르면 쓰이지 않는다) 배열을 넘는 원소는 버린다.
+	/// - 값의 타입과 성분 수는 셰이더의 선언과 같다. (bool 은 실수와 두 정수 모두 된다, 다르면 쓰이지 않는다. 부호 없는 정수에 Int 를 주는 것도 다른 것이다) 배열을 넘는 원소는 버린다.
 	/// - Metal 과 DirectX 12 의 백엔드는 프로그램마다의 그림자 블록에 적고, 바뀐 블록을 다음 그리기 앞에 유니폼 고리에 올린다. 앞서 맡긴 그리기는 쓰기 전의 값을 읽는다.
 	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
 
@@ -265,6 +269,7 @@ pub trait GraphicsDevice {
 	/// - 프로그램이 읽는 유닛이 비어 있을 수 있다. (None 이거나 고르지 않은 유닛, 셰이더가 유니폼으로 갈라 정말 읽지는 않는 것이 대부분이다) GL 처럼 (0, 0, 0, 1) 을 읽고, 깊이를 견주는 샘플러는 0 이다.
 	///   Metal 과 DirectX 12 는 빈 자리를 그대로 두고 그리지 못하므로, 백엔드가 꼴마다(2D, 큐브, 배열, 3D, 깊이) 그 값의 1 x 1 텍스처를 하나씩 두고 건다.
 	/// - 프로그램이 읽는 유닛의 텍스처는 꼴과 정수인지와 깊이 견주기가 셰이더의 샘플러와 같다. 거르지 못하는 형식은 가까운 텍셀로만 읽는다.
+	/// - 깊이 텍스처를 견주지 않는 샘플러(sampler2D)로 읽으면 r 만 깊이다. g, b, a 는 장치마다 달라 셰이더가 읽지 않는다. (GL 은 0, 0, 1 이고 Metal 은 정해지지 않는다)
 	/// - Metal 은 setFragmentTexture 와 setFragmentSamplerState(정점 셰이더가 읽으면 setVertex 도), DirectX 12 는 그리기 앞에 서술자 표를 새로 채운다.
 	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
 
@@ -305,12 +310,14 @@ pub trait GraphicsDevice {
 	/// - 원본의 패스가 열린 채로 부르면 그 패스를 닫으면서 푼다. end_pass 는 따로 오지 않고, 돌아오면 패스 밖이다. 패스를 열 때 버리라고 한 것(StoreAction::Discard)은 푼 뒤에 버린다. 열린 패스가 없으면 패스 밖의 일이고, 다른 판의 패스가 열린 채로는 부르지 않는다.
 	/// - 연 패스가 풀어 담을 판의 텍스처를 읽었으면 앞단이 패스를 먼저 닫는다. (타일 GPU 는 다른 타일이 읽는 동안 앞선 타일을 풀어 쓴다)
 	/// - OpenGL 은 색 판마다의 blit 과 깊이의 blit 이고, 버려도 되면 기기가 지원할 때만 invalidate 를 부른다.
-	/// - Metal 은 연 패스의 storeAction 을 미뤄 두었다가(MTLStoreActionUnknown) 여기서 푸는 것은 storeAndMultisampleResolve, 버려도 되면 multisampleResolve, 풀지 않는 것은 store 로 정하고 encoder 를 닫는다. 풀 텍스처는 패스를 열 때 걸려 있어야 하므로 RenderTargetDescriptor 의 resolve_source 로 미리 안다. 패스가 열려 있지 않거나 다른 판에 풀면 Load 로 연 빈 패스로 푼다. 깊이는 depthResolveFilter 를 sample0 으로 둔다.
+	/// - Metal 은 풀 텍스처(resolveTexture)를 패스를 열 때 걸고, 건 채로 연 패스는 닫을 때 반드시 풀어야 한다. (storeAction 은 storeAndMultisampleResolve 나 multisampleResolve 뿐이다) 앞단은 패스를 열 때 뒤에 풀지 모르므로 알려 주지 못한다. 풀지 않고 end_pass 가 올 수도 있고, 그때 대상 판의 내용이 바뀌면 안 된다.
+	///   backends/metal 은 이렇게 한다. 앞서 한 번이라도 통째로 푼 판만, 엔진의 대상이 아니라 장치가 둔 임시 자리(타일 메모리에서 나온 것을 받는 텍스처)를 걸고 연다. resolve_target 이 오면 닫으면서 임시 자리에 풀고 거기서 대상으로 옮긴다. end_pass 가 오면 임시 자리에 푼 것을 버린다. 처음 푸는 판과 패스 밖에서 푸는 것은 Load 로 연 빈 패스로 푼다.
+	///   버려도 되는 것은 multisampleResolve, 남길 것은 storeAndMultisampleResolve 이고, 닫을 때 정하려고 열 때는 MTLStoreActionUnknown 으로 둔다. 깊이는 depthResolveFilter 를 sample0 으로 둔다.
 	/// - DirectX 12 는 ResolveSubresource 다. 깊이와 스텐실은 평균할 수 없어 ResolveSubresourceRegion 의 MIN 이나 첫 표본을 읽는 패스로 풀고, 버려도 되면 뒤에 DiscardResource 를 부른다.
 	fn resolve_target(&self, descriptor: &ResolveDescriptor);
 
 	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서, 가위에 걸리지 않는다, source 가 None 이면 화면, source_origin 은 원본의 왼쪽과 아래, region 이 큐브의 면이나 층, 밉 단계도 고른다)
-	/// - 판은 멀티샘플이 아니고(화면은 백엔드가 먼저 푼다), 판의 채널이 텍스처의 채널을 다 갖는다. 네모는 판과 텍스처 안이다.
+	/// - 판은 멀티샘플이 아니고(화면은 백엔드가 먼저 푼다), 판의 채널이 텍스처의 채널을 다 갖는다. 네모는 판과 텍스처 안이다. 두 형식은 둘 다 sRGB 이거나 둘 다 아니다.
 	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion);
 
 	/// 판의 네모를 기다려 읽기. (첫 행이 아래, 행 사이의 빈틈 없음, source 가 None 이면 화면, rect 는 왼쪽, 아래, 가로, 세로, 판은 멀티샘플이 아니다. 화면은 백엔드가 먼저 푼다)
@@ -321,6 +328,7 @@ pub trait GraphicsDevice {
 	// 재기.
 	/// GPU 시간 재기 시작. (잴 수 없는 기기거나 짓지 못하면 None, 겹쳐 재지 못하니 end_timer 로 닫고 다시 연다, 패스 안에서도 된다)
 	/// - previous_timer 는 다시 쓸 재기다. (다 읽었거나 버릴 것) None 이면 새로 짓는다.
+	/// - 그리기 사이에서 시각을 찍지 못하는 GPU 가 있다. (애플 실리콘의 타일 GPU 는 명령 묶음의 처음과 끝에서만 찍는다) 그런 백엔드는 패스 안에서 온 재기의 시작과 끝마다 연 패스를 끊었다가(내용을 남기고 닫고) 이어 연다. 그래서 재면 느려질 수 있고, 잰 값에 끊은 몫이 들어간다. 재지 않는 동안은 끊지 않는다.
 	fn begin_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle>;
 
 	/// GPU 시간 재기 끝.

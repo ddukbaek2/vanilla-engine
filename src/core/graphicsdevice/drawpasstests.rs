@@ -1200,6 +1200,8 @@ struct DeviceRecord {
 	chosen_vertex_input: Option<VertexInputHandle>,
 	/// 버퍼와 정점 묶음을 짓고 고치고 지운 것. (call_list 와 따로)
 	vertex_call_list: Vec<String>,
+	/// 지은 프로그램의 이름.
+	program_name_list: Vec<String>,
 }
 
 //==============================================================================
@@ -1256,7 +1258,6 @@ impl GraphicsDevice for RecordingDevice {
 		read_surface_sample_count(surface: SurfaceHandle) -> u32;
 		delete_surface(surface: SurfaceHandle);
 		check_render_target(render_target: RenderTargetHandle) -> Result<(), String>;
-		create_program(descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String>;
 		is_program_built(program: ProgramHandle) -> bool;
 		finish_program(program: ProgramHandle) -> Result<(), String>;
 		set_program_uniform_block(program: ProgramHandle, block_name: &str, block_binding: u32);
@@ -1401,6 +1402,11 @@ impl GraphicsDevice for RecordingDevice {
 			(None, Some(screen_signature)) => screen_signature,
 			_ => self.inner.read_target_signature(render_target),
 		}
+	}
+
+	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
+		self.record.borrow_mut().program_name_list.push(String::from(descriptor.label));
+		self.inner.create_program(descriptor)
 	}
 
 	fn generate_mipmap(&self, texture: TextureHandle) {
@@ -1938,6 +1944,43 @@ fn drawing_outside_a_frame_opens_it() {
 		gl.end_device_frame();
 		assert_eq!(take_calls(&record), ["wait_idle", "end_frame"]);
 	}
+}
+
+//==============================================================================
+/// 장치가 받는 프로그램의 이름: 공개 함수로 지으면 부른 자리이고, 엔진이 한곳에서 여럿을 지으면 무슨 셰이더인지다.
+//==============================================================================
+#[test]
+fn programs_are_named_after_their_origin() {
+	use crate::core::fullscreenpass::FullscreenPass;
+	use crate::core::shaderprogram::ShaderProgram;
+	use crate::graphics3d::cubemapfilter::{CubeFaceTarget, CubeMapFilter};
+	use crate::graphics3d::proceduralsky::PROCEDURAL_SKY_VECTOR_COUNT;
+	use crate::graphics3d::toon::toonrenderer::ToonRenderer;
+	const VERTEX: &str = "#version 300 es\nvoid main() {\n\tgl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+	const FRAGMENT: &str = "#version 300 es\nprecision highp float;\nout vec4 color;\nvoid main() {\n\tcolor = vec4(1.0);\n}\n";
+	let (gl, record) = create_recorded();
+	let gl: &GlContext = &gl;
+	let take_names = || std::mem::take(&mut record.borrow_mut().program_name_list);
+	let first_line = line!() + 1;
+	ShaderProgram::new(gl, VERTEX, FRAGMENT).expect("프로그램");
+	ShaderProgram::create_with_attribute_locations(gl, VERTEX, FRAGMENT, &[]).expect("프로그램");
+	ShaderProgram::create_deferred(gl, VERTEX, FRAGMENT, &[]).expect("프로그램");
+	FullscreenPass::new(gl, FRAGMENT).expect("패스");
+	assert_eq!(take_names(), (0..4).map(|index| format!("drawpasstests.rs:{}", first_line + index)).collect::<Vec<String>>());
+
+	let filter = CubeMapFilter::new(gl).expect("거르개");
+	let texture = CubeMapFilter::create_cube_texture(gl, 8, 1, true).expect("큐브");
+	filter.begin_pass(gl);
+	filter.draw_sky(gl, &[0.5; PROCEDURAL_SKY_VECTOR_COUNT * 4], &CubeFaceTarget { texture, size: 8, level: 0, face: 0 }).expect("하늘");
+	filter.end_pass(gl);
+	assert_eq!(take_names(), ["CubeMapFilter/Sky"]);
+
+	// 렌더러의 프로그램 표는 셰이더와 패스의 이름이고 서로 다르다.
+	ToonRenderer::new(gl).expect("렌더러");
+	let name_list = take_names();
+	assert!(name_list.iter().any(|name| name.starts_with("vanilla/toon forward")) && name_list.iter().any(|name| name.starts_with("vanilla/toon outline")), "{:?}", name_list);
+	assert_eq!(name_list.iter().collect::<HashSet<&String>>().len(), name_list.len(), "{:?}", name_list);
+	assert!(name_list.iter().all(|name| !name.contains('/') || !name.contains("src/")), "폴더는 이름에 없다. {:?}", name_list);
 }
 
 //==============================================================================

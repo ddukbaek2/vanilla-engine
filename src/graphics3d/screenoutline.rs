@@ -1733,7 +1733,7 @@ impl ScreenOutline {
 				}
 				None => {
 					let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-					ShaderProgram::create_with_attribute_locations(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations())
+					ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader, &read_line_attribute_locations(), false)
 				}
 			};
 			self.line_variants[variant_index] = Some(match built {
@@ -1873,7 +1873,7 @@ impl ScreenOutline {
 			return false;
 		}
 		let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-		match ShaderProgram::create_deferred(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations()) {
+		match ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader, &read_line_attribute_locations(), true) {
 			Ok(pending_program) => {
 				self.pending_line_programs[variant_index] = Some(pending_program);
 				true

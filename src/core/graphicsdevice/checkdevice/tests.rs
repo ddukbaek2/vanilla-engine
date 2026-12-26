@@ -707,6 +707,7 @@ fn broken_program_contracts_are_caught() {
 	check("find_uniform 이 준 자리가 아니다", &|stage, device| device.write_uniform(stage.program, &glow::NativeUniformLocation(500), UniformValue::Float(1, &[0.0])));
 	check("유니폼의 타입과 값의 타입이 다르다", &|stage, device| write(stage, device, "shift", UniformValue::Float(3, &[0.0; 3])));
 	check("유니폼의 타입과 값의 타입이 다르다", &|stage, device| write(stage, device, "shift", UniformValue::Int(2, &[0; 2])));
+	check("유니폼의 타입과 값의 타입이 다르다", &|stage, device| write(stage, device, "shift", UniformValue::Uint(2, &[0; 2])));
 	check("값의 수가 유니폼에 맞지 않는다", &|stage, device| write(stage, device, "shift", UniformValue::Float(2, &[0.0; 4])));
 	check("샘플러에 정수가 아닌 값을 쓴다", &|stage, device| write(stage, device, "planeTextures", UniformValue::Float(1, &[0.0])));
 	check("값의 수가 유니폼에 맞지 않는다", &|stage, device| write(stage, device, "planeTextures", UniformValue::Int(1, &[])));
@@ -784,6 +785,7 @@ fn broken_pass_contracts_are_caught() {
 	check("파이프라인의 판의 꼴이 연 판과 다르다", &|stage, device| { stage.open_pass(None); set_pipeline(stage, device, stage.program, Some(stage.target), STATE); });
 	check("정점 꼴의 번호가 0 이다", &|stage, device| { stage.open_pass(None); device.set_pipeline(&PipelineDescriptor { vertex_layout: 0, ..stage.create_pipeline(stage.program, stage.vertex_input, None, STATE) }).unwrap(); });
 	check("붙은 것이 없는 색 판에 그린다", &|stage, device| { stage.open_pass(None); set_pipeline(stage, device, stage.program, None, RenderState { color_attachment_mask: 3, ..STATE }); });
+	check("그리는 색 판이 없는데 색 쓰기가 켜져 있다", &|stage, device| { stage.open_pass(None); set_pipeline(stage, device, stage.program, None, RenderState { color_attachment_mask: 0, ..STATE }); });
 	let open_color_target = |stage: &Stage, device: &CheckDevice, format: TextureFormat| {
 		let target = stage.create_color_target(device.create_texture(&TextureDescriptor { format, ..COLOR }).unwrap());
 		in_frame(device);
@@ -969,6 +971,7 @@ fn broken_copy_contracts_are_caught() {
 	check("멀티샘플 판으로 옮긴다", &|stage, device| { prepared(stage, device, rgba); device.blit(&create_blit(Some(stage.target), Some(stage.multisample_target))); });
 	check("멀티샘플 판을 풀 때 두 네모나 형식이 다르거나 정수 형식이다", &|stage, device| { let other = prepared(stage, device, rgba); device.blit(&BlitDescriptor { target_rect: [0, 0, 4, 4], ..create_blit(Some(stage.multisample_target), Some(other)) }); });
 	check("정수 색 판을 실수 색 판과 옮기거나 선형으로 거른다", &|stage, device| { let other = prepared(stage, device, TextureFormat::R8Uint); device.blit(&create_blit(Some(stage.target), Some(other))); });
+	check("한쪽만 sRGB 인 색 판 사이에서 옮긴다", &|stage, device| { let other = prepared(stage, device, TextureFormat::Rgba8UnormSrgb); device.blit(&create_blit(Some(stage.target), Some(other))); });
 	check("네모가 판 밖으로 나간다", &|stage, device| { let other = prepared(stage, device, rgba); device.blit(&BlitDescriptor { source_rect: [1, 0, 9, 8], ..create_blit(Some(stage.target), Some(other)) }); });
 	let depth_target = |device: &CheckDevice, format: TextureFormat| {
 		let depth = device.create_texture(&TextureDescriptor { format, ..DEPTH }).unwrap();
@@ -1009,6 +1012,7 @@ fn broken_copy_contracts_are_caught() {
 	check("복사하는 쓰임(is_copied)으로 짓지 않았다", &|stage, device| copy(stage, device, stage.target, [0, 0], TextureDescriptor { usage: TextureUsage { is_sampled: true, ..TextureUsage::default() }, ..copied }));
 	check("멀티샘플 판에서 옮긴다", &|stage, device| copy(stage, device, stage.multisample_target, [0, 0], copied));
 	check("네모가 판 밖으로 나간다", &|stage, device| copy(stage, device, stage.target, [1, 0], copied));
+	check("한쪽만 sRGB 인 색 판과 텍스처 사이에서 옮긴다", &|stage, device| copy(stage, device, stage.target, [0, 0], TextureDescriptor { format: TextureFormat::Rgba8UnormSrgb, ..copied }));
 	check("판의 채널이 텍스처의 채널을 다 갖지 않거나 정수와 실수로 갈린다", &|stage, device| copy(stage, device, stage.target, [0, 0], TextureDescriptor { format: TextureFormat::R8Uint, ..copied }));
 	check("같은 이미지 안에서 옮긴다", &|stage, device| { prepared(stage, device, rgba); device.copy_target_to_texture(Some(stage.target), [0, 0], stage.color_texture, &FULL_REGION); });
 

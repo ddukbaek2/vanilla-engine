@@ -11,6 +11,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlProgram;
 use crate::core::graphicsdevice::ProgramDescriptor;
+use crate::core::shaderprogram::describe_caller;
 
 /// 미리 링크할 소스 하나. (정점 셰이더, 조각 셰이더, 어트리뷰트 위치 목록)
 pub type ShaderWarmerSource<'a> = (&'a str, &'a str, &'a [(&'a str, u32)]);
@@ -68,15 +69,18 @@ impl ShaderWarmer {
 	/// # 돌려줌
 	/// 만든 워머. 확장이 없으면 아무것도 걸지 않아 is_finished 가 바로 true 다. (컴파일이나 링크가 틀려도 오류를 내지 않는다)
 	//==============================================================================
+	#[track_caller]
 	pub fn new(gl: &GlContext, program_source_list: &[ShaderWarmerSource]) -> ShaderWarmer {
+		let caller = std::panic::Location::caller();
 		let is_supported = gl.get_limits().has_parallel_program_build;
 		let mut shader_warmer = ShaderWarmer { is_supported, pending_program_list: Vec::new() };
 		if !is_supported {
 			return shader_warmer;
 		}
-		for (vertex_shader_source, fragment_shader_source, attribute_location_list) in program_source_list {
+		for (index, (vertex_shader_source, fragment_shader_source, attribute_location_list)) in program_source_list.iter().enumerate() {
+			let name = format!("{} [{}]", describe_caller(caller), index);
 			// ShaderProgram 과 같은 차례로 컴파일하고 링크를 건다. 결과는 묻지 않아 지을 수 없는 것은 넘어간다.
-			let descriptor = ProgramDescriptor { label: "셰이더 미리 링크", vertex_source: vertex_shader_source, fragment_source: fragment_shader_source, attribute_locations: attribute_location_list, uniform_blocks: &[], is_deferred: true };
+			let descriptor = ProgramDescriptor { label: &name, vertex_source: vertex_shader_source, fragment_source: fragment_shader_source, attribute_locations: attribute_location_list, uniform_blocks: &[], is_deferred: true };
 			if let Ok(program) = gl.create_device_program(&descriptor) {
 				shader_warmer.pending_program_list.push(program);
 			}

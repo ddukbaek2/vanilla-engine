@@ -5,6 +5,7 @@
 ## 새 기능
 
 - GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. OpenGL 이 아닌 그래픽 장치를 넣을 자리를 준비하며 더한 것이고, 지금 나온 플랫폼에서는 늘 참이다. 거짓인 장치에서는 GL 식으로 텍스처와 판과 셰이더를 짓는 함수(tex_image_2d, framebuffer_texture_2d, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다. 정점과 색인을 GL 식으로 짓는 코드(create_buffer, buffer_data_u8_slice, create_vertex_array, vertex_attrib_pointer_f32 같은 것)와 묶인 텍스처의 성질을 고르는 코드(tex_parameter_i32, 밉 단계를 두고 지은 텍스처의 generate_mipmap)도 어느 장치에서나 된다. 이때 정점 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분이고 나눗수는 0 과 1 이다. 그 밖의 꼴이면 까닭을 말하며 멈춘다. 게임 코드가 어디서 막히는지는 데스크탑에서 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl-explicit 로 돌려 미리 볼 수 있다. (같은 OpenGL 을 다른 그래픽 장치처럼 돌리는 검증용이다, 받는 값은 opengl, opengl-explicit, null 이다)
+- 부호 없는 정수 유니폼(GlContext::uniform_1_u32 ~ uniform_4_u32 와 _slice)도 어느 그래픽 장치에서나 된다.
 - 데스크탑의 환경 변수 VANILLA_GRAPHICS_DEVICE=null: OpenGL 컨텍스트를 짓지 않고 아무것도 그리지 않는 장치로 게임을 돌린다. 창과 입력과 소리와 프레임은 그대로 돌고, 화면이나 렌더 타깃의 픽셀을 읽으면 0 이다. GPU 가 없는 기계에서 게임이 끝까지 도는지 볼 때 쓴다. 셰이더는 짓지 않으므로 셰이더가 맞는지는 알 수 없다. 찍기(VANILLA_CAPTURE_PATH)도 끝까지 돌고 빈 그림을 낸다.
 - 데스크탑의 환경 변수 VANILLA_GRAPHICS_DEVICE_CHECK=1: VANILLA_GRAPHICS_DEVICE 로 고른 장치(opengl-explicit 이나 null)에 엔진과 게임이 넘기는 것이 Metal 이나 DirectX 에서도 맞는지 보고, 어긋난 것을 자원과 셰이더의 이름과 함께 표준 오류에 적는다. 그리는 판의 텍스처를 같은 그리기에서 읽는 것, 버퍼 밖을 읽는 것, 셰이더와 맞지 않는 텍스처나 유니폼의 타입처럼 OpenGL 은 봐주지만 다른 그래픽 API 는 받지 않는 것이다. 검증용이라 느리고, 주지 않으면 하는 일이 없다.
 - 도구 vanilla-engine-shaderbaker(tools/shaderbaker): 엔진과 게임의 셰이더(GLSL ES 3.00)를 Metal, DirectX 12, Vulkan 이 읽는 꼴(MSL, DXIL, SPIR-V)로 미리 옮겨 꾸러미(.shaderpack) 하나로 굽는다. DXIL 은 마이크로소프트의 dxc 로 끝까지 지어 넣어 게임이 실행 중에 셰이더를 컴파일하지 않고, DirectX 12 에 없는 것(16 비트 정수를 실수로 읽는 정점 속성, 한 화소보다 큰 점)은 덧붙인 셰이더로 같은 그림을 낸다. OpenGL 이 아닌 그래픽 장치를 준비하는 것이고, 지금 나온 플랫폼은 전처럼 글을 그대로 지어 화면과 속도가 같다. 게임을 데스크탑에서 환경 변수 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 짓는 셰이더의 글이 그 폴더에 적히고(주지 않으면 하는 일이 없다), 그 폴더를 구우면 게임의 셰이더가 다른 그래픽 API 에서도 지어지는지 미리 볼 수 있다. 옮기지 못하는 셰이더는 원래 글의 줄 번호와 까닭을 말한다. 쓰는 법은 tools/TOOLS.md 의 shaderbaker 절에 있다.
@@ -13,6 +14,8 @@
 
 - 웹에서 WebGL 컨텍스트를 잃었다가 되살리면, 엔진이 자원을 다시 짓기 전에 처음 켤 때와 같은 WebGL 확장을 다시 켠다. 켜지 않아서 되살린 뒤에 지은 실수 색 판(HDR 후처리, 환경맵, 프로브)이 미완성이 되고, 셰이더 미리 짓기(ShaderWarmer, 렌더러와 후처리의 prewarm)가 끝나지 않으며 GL 오류 1280 을 남겼다. 데스크탑은 전과 같다.
 - 3D 셰이더가 반복문 안에서 읽는 밉 없는 텍스처(그림자 지도, 깊이 판, 화면 판)를 textureLod 로 단계 0 을 정해 읽는다. 해 그림자와 캐릭터 그림자와 점광 그림자의 거르기, PCSS, 그림자 꿰뚫음, 피부의 그림자와 표면 아래 흐림, 화면 공간 차폐, 블룸과 글레어의 흐림이 든다. GLSL ES 3.00 은 화소마다 다르게 도는 반복문 안의 texture() 가 고르는 밉 단계를 정하지 않는다. 화면은 전과 같다. (원본과 같음)
+- 실수 색 판(RGBA16F)에 그리지 못하는 데스크탑 기기에서 환경맵과 반사 프로브와 라이트 프로브의 빛이 어둡게 담기던 것을 고쳤다. 그런 기기는 sRGB 8 비트 판에 그리는데, 데스크탑 OpenGL 은 GL_FRAMEBUFFER_SRGB 를 켜야 선형 값을 sRGB 로 바꿔 담는다. 엔진이 지은 sRGB 판을 묶는 동안만 켜고, 창과 다른 판은 전과 같다. 게임이 스스로 켜 둔 것은 건드리지 않는다. 웹은 늘 바꿔 담아 고칠 것이 없다.
+- 셰이더 프로그램마다 그래픽 장치에 이름을 준다. ShaderProgram::new, create_with_attribute_locations, create_deferred, FullscreenPass::new, ShaderWarmer::new 로 지으면 부른 자리(파일 이름:줄)이고, 렌더러가 짓는 것은 셰이더와 패스의 이름이다. 셰이더를 적은 폴더(VANILLA_SHADER_RECORD_PATH)와 검사(VANILLA_GRAPHICS_DEVICE_CHECK)의 글에서 어느 프로그램인지 가려진다. 함수의 꼴은 그대로다.
 
 # 0.4.4 (2026-12-25)
 

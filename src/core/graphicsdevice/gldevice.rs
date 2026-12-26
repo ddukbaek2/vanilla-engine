@@ -13,6 +13,8 @@
 //! - 브라우저가 푼 그림(ImageBitmap, 그림 요소)을 바이트로 풀지 않고 올리는 길과 게임이 묶은 텍스처나 버텍스 어레이에 올리는 길은 GL 에만 있어 트레이트가 아니라 이 장치의 함수다.
 //! - 판의 복사와 읽기는 원본을 READ_FRAMEBUFFER 에, 옮길 대상을 DRAW_FRAMEBUFFER 에 묶고 묶은 채 둔다. 앞단은 이미 묶인 판을 다시 묶지 않으려고 묶는 일을 스스로 하고 이 장치의 blit_bound_targets 같은 함수를 부른다.
 //!   읽을 색 버퍼와 그릴 색 버퍼는 색 판이 여럿인 판에서만 고르고, 끝나면 처음 것(첫 색 판에서 읽고 모든 색 판에 그린다)으로 되돌린다.
+//! - sRGB 색 판에 그리면 셰이더가 낸 선형 값을 sRGB 로 바꿔 담는다. WebGL2 는 늘 그렇고 데스크탑 GL 은 FRAMEBUFFER_SRGB 를 켜야 한다. 장치가 지은 sRGB 판이 그리기에 묶이는 동안만 켠다. (follow_drawn_target)
+//!   창과 다른 판에서는 끈 채라, 창이 sRGB 를 받는 기계에서도 화면의 색이 바뀌지 않는다. 게임이 GL 로 지은 판은 장치가 모르고, 게임이 스스로 켜 둔 FRAMEBUFFER_SRGB 는 건드리지 않는다.
 //! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
 //! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
 //!   바로 짓기는 컴파일과 링크마다 결과를 물어 기다린다. 맡기기는 링크까지 묻지 않고 걸고, 셰이더 손잡이를 프로그램의 표에 든 채 finish_program 에서 결과를 묻는다. 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (GL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
@@ -607,6 +609,15 @@ struct GlRenderTargetRecord {
 	sample_surface: Option<SurfaceHandle>,
 }
 
+impl GlRenderTargetRecord {
+	//==============================================================================
+	/// sRGB 색 판이 붙었는지. (꼴을 모르는 판이면 거짓)
+	//==============================================================================
+	fn has_srgb_color(&self) -> bool {
+		self.signature.is_some_and(|signature| signature.colors.contains(&Some(TextureFormat::Rgba8UnormSrgb)))
+	}
+}
+
 //==============================================================================
 /// 살아 있는 표면과 렌더 판의 기억.
 //==============================================================================
@@ -688,6 +699,8 @@ pub struct GlDevice {
 	program_table: Mutex<GlProgramTable>,
 	explicit_state: Mutex<glpass::GlExplicitState>, // 명시 길이 GL 에 건 것과 연 패스.
 	changed_binding_mask: AtomicU32, // 명시 길 밖의 함수가 바꾼 묶음의 갈래. (glpass::CHANGED_* 의 비트)
+	srgb_target_count: AtomicU32, // sRGB 색 판이 붙은 판의 수. (0 이면 판을 묶을 때 하는 일이 없다)
+	srgb_target_name: AtomicU32, // FRAMEBUFFER_SRGB 를 켜고 그리는 판의 이름. (0 이면 켜지 않았다)
 }
 
 impl GlDevice {
@@ -709,6 +722,8 @@ impl GlDevice {
 			program_table: Mutex::new(GlProgramTable { loss_count: 0, record_table: HashMap::default(), deferred_deletion_list: Vec::new() }),
 			explicit_state: Mutex::new(glpass::GlExplicitState::default()),
 			changed_binding_mask: AtomicU32::new(0),
+			srgb_target_count: AtomicU32::new(0),
+			srgb_target_name: AtomicU32::new(0),
 		}
 	}
 
@@ -1742,6 +1757,12 @@ impl GlDevice {
 			}
 		}
 		self.borrow_render_target_table().record_table.insert(render_target, record);
+		if record.has_srgb_color() {
+			self.count_srgb_targets();
+		}
+		if bound_target.is_some() {
+			self.follow_drawn_target(Some(render_target));
+		}
 		Ok((render_target, bound_target))
 	}
 
@@ -1754,6 +1775,7 @@ impl GlDevice {
 			unsafe {
 				self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(render_target));
 			}
+			self.follow_drawn_target(Some(render_target));
 		}
 	}
 
@@ -1800,11 +1822,18 @@ impl GlDevice {
 		let Some(record) = render_target_table.record_table.get_mut(&render_target) else {
 			return;
 		};
+		let had_srgb_color = record.has_srgb_color();
 		if attachment.is_some() && format.is_none() {
 			record.signature = None;
 		}
 		else if let Some(slot) = record.signature.as_mut().and_then(|signature| signature.colors.get_mut(attachment_index)) {
 			*slot = format;
+		}
+		let is_changed = record.has_srgb_color() != had_srgb_color;
+		drop(render_target_table);
+		if is_changed {
+			self.count_srgb_targets();
+			self.follow_drawn_target(Some(render_target));
 		}
 	}
 
@@ -1828,6 +1857,69 @@ impl GlDevice {
 				}
 			}
 		}
+		drop(render_target_table);
+		if self.srgb_target_count.load(Ordering::Relaxed) != 0 {
+			self.count_srgb_targets();
+		}
+	}
+
+	//==============================================================================
+	/// sRGB 색 판이 붙은 판의 수 다시 세기. (판을 짓거나 지우거나 붙인 것이 바뀌어 sRGB 인지가 달라졌을 때)
+	//==============================================================================
+	fn count_srgb_targets(&self) {
+		let count = self.borrow_render_target_table().record_table.values().filter(|record| record.has_srgb_color()).count();
+		self.srgb_target_count.store(count as u32, Ordering::Relaxed);
+	}
+
+	//==============================================================================
+	/// 그리기에 판을 묶은 뒤 sRGB 로 바꿔 담기를 맞추기. (DRAW_FRAMEBUFFER 를 바꾸는 곳마다 부른다, sRGB 판이 없는 동안은 GL 을 부르지 않는다)
+	/// - 웹은 하는 일이 없다. WebGL2 는 sRGB 판이면 늘 바꾸고 이 기능이 없다.
+	///
+	/// # 인자
+	/// - `render_target`: 그리기에 묶은 판. (None 이면 창)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn follow_drawn_target(&self, render_target: Option<RenderTargetHandle>) {
+		if !cfg!(target_arch = "wasm32") && (self.srgb_target_count.load(Ordering::Relaxed) != 0 || self.srgb_target_name.load(Ordering::Relaxed) != 0) {
+			let is_srgb = render_target.is_some_and(|render_target| self.borrow_render_target_table().record_table.get(&render_target).is_some_and(|record| record.has_srgb_color()));
+			self.switch_srgb_write(render_target.filter(|_| is_srgb));
+		}
+	}
+
+	//==============================================================================
+	/// FRAMEBUFFER_SRGB 를 켜고 끄기. (sRGB 판에서 sRGB 판으로 가면 켠 채 둔다)
+	/// - 게임이 스스로 켜 둔 것은 게임의 것이라, 켤 때 이미 켜져 있으면 뒤에 끄지 않는다.
+	///
+	/// # 인자
+	/// - `srgb_target`: 이제 그리는 sRGB 판. (sRGB 가 아닌 판이나 창이면 None)
+	//==============================================================================
+	#[cold]
+	#[inline(never)]
+	fn switch_srgb_write(&self, srgb_target: Option<RenderTargetHandle>) {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let is_enabled = self.srgb_target_name.load(Ordering::Relaxed) != 0;
+			unsafe {
+				match srgb_target {
+					Some(srgb_target) => {
+						if is_enabled || !self.context.is_enabled(glow::FRAMEBUFFER_SRGB) {
+							self.srgb_target_name.store(srgb_target.read_index().get(), Ordering::Relaxed);
+							if !is_enabled {
+								self.context.enable(glow::FRAMEBUFFER_SRGB);
+							}
+						}
+					}
+					None => {
+						if is_enabled {
+							self.srgb_target_name.store(0, Ordering::Relaxed);
+							self.context.disable(glow::FRAMEBUFFER_SRGB);
+						}
+					}
+				}
+			}
+		}
+		#[cfg(target_arch = "wasm32")]
+		let _ = srgb_target;
 	}
 
 	//==============================================================================
@@ -2137,6 +2229,10 @@ impl GlDevice {
 			}
 			else {
 				signature.colors[0] = self.read_color_format_from_gl(SCREEN_COLOR_ATTACHMENT);
+				if !cfg!(target_arch = "wasm32") && signature.colors[0] == Some(TextureFormat::Rgba8UnormSrgb) {
+					// 데스크탑 GL 의 창은 FRAMEBUFFER_SRGB 를 끈 채 그려, sRGB 를 받는 창도 받은 값을 그대로 담는다.
+					signature.colors[0] = Some(TextureFormat::Rgba8Unorm);
+				}
 				signature.depth_stencil = self.read_depth_format_from_gl(glow::DEPTH, glow::STENCIL);
 			}
 			signature.sample_count = self.read_bound_sample_count();
@@ -2281,9 +2377,13 @@ impl GlDevice {
 				UniformValue::Int(2, values) => context.uniform_2_i32_slice(location, values),
 				UniformValue::Int(3, values) => context.uniform_3_i32_slice(location, values),
 				UniformValue::Int(4, values) => context.uniform_4_i32_slice(location, values),
+				UniformValue::Uint(1, values) => context.uniform_1_u32_slice(location, values),
+				UniformValue::Uint(2, values) => context.uniform_2_u32_slice(location, values),
+				UniformValue::Uint(3, values) => context.uniform_3_u32_slice(location, values),
+				UniformValue::Uint(4, values) => context.uniform_4_u32_slice(location, values),
 				UniformValue::Matrix3(values) => context.uniform_matrix_3_f32_slice(location, false, values),
 				UniformValue::Matrix4(values) => context.uniform_matrix_4_f32_slice(location, false, values),
-				UniformValue::Float(component_count, _) | UniformValue::Int(component_count, _) => {
+				UniformValue::Float(component_count, _) | UniformValue::Int(component_count, _) | UniformValue::Uint(component_count, _) => {
 					panic!("GraphicsDevice::write_uniform: 유니폼의 성분 수는 1 ~ 4 입니다. (받은 것 {})", component_count);
 				}
 			}
@@ -2736,11 +2836,19 @@ impl GraphicsDevice for GlDevice {
 	/// 렌더 판 지우기. (묶인 것이면 GL 이 기본 프레임버퍼로 되돌린다)
 	//==============================================================================
 	fn delete_render_target(&self, render_target: RenderTargetHandle) {
-		self.borrow_render_target_table().record_table.remove(&render_target);
+		let record = self.borrow_render_target_table().record_table.remove(&render_target);
 		unsafe {
 			self.context.delete_framebuffer(render_target);
 		}
 		self.forget_deleted_target(render_target);
+		if record.is_some_and(|record| record.has_srgb_color()) {
+			self.count_srgb_targets();
+			#[cfg(not(target_arch = "wasm32"))]
+			if self.srgb_target_name.load(Ordering::Relaxed) == render_target.read_index().get() {
+				// 묶여 있었으면 GL 이 창으로 되돌렸다.
+				self.switch_srgb_write(None);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -3016,6 +3124,7 @@ impl GraphicsDevice for GlDevice {
 			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, descriptor.source);
 			self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, descriptor.target);
 		}
+		self.follow_drawn_target(descriptor.target);
 		self.blit_bound_targets(descriptor);
 	}
 

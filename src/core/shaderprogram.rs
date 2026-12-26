@@ -2,6 +2,7 @@
 //! 셰이더 프로그램.
 //! - 글은 GLSL ES 3.00 (#version 300 es) 이다. 짓기, 끝났는지 묻기, 자리 찾기, 지우기는 그래픽 장치가 한다. (GlContext 의 create_device_program 같은 앞단 함수, 데스크탑 GL 3.3 의 머리 바꾸기도 OpenGL 장치 안이다)
 //! - 유니폼 / 어트리뷰트 위치는 처음 물을 때 읽어 담아 둔다.
+//! - 그래픽 장치에는 프로그램마다 이름을 준다. (오류 글과 GPU 디버그 도구에 나온다) 공개 함수로 지으면 부른 자리(파일 이름:줄)이고, 엔진이 한곳에서 여럿을 지으면 무슨 셰이더인지다. (create_named)
 //==============================================================================
 use crate::core::glcontext::{GlContext, GlContextIdentity};
 use crate::core::graphicsdevice::ProgramDescriptor;
@@ -77,6 +78,17 @@ impl Drop for ProgramOwnUse<'_> {
 }
 
 //==============================================================================
+/// 부른 자리의 이름. ("파일 이름:줄", 폴더는 뺀다, 이름을 주지 않고 지은 프로그램의 이름이다)
+///
+/// # 인자
+/// - `location`: `#[track_caller]` 를 단 함수에서 읽은 자리.
+//==============================================================================
+pub(crate) fn describe_caller(location: &std::panic::Location) -> String {
+	let file_name = location.file().rsplit(['/', '\\']).next().unwrap_or_default();
+	format!("{}:{}", file_name, location.line())
+}
+
+//==============================================================================
 /// 셰이더 프로그램. (버텍스, 프래그먼트 셰이더를 링크한 GL 프로그램과 유니폼, 어트리뷰트 위치 캐시)
 /// - 소스는 GLSL ES 3.00 으로 쓴다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다.
 /// - GL 컨텍스트를 들지 않고 함수마다 받는다. (Graphic 의 get_gl)
@@ -137,16 +149,23 @@ thread_local! {
 
 impl ShaderProgram {
 	//==============================================================================
-	/// 짓기. (바로 짓기와 맡기기의 같은 몸, 바로 지으면 결과까지 보고 짓지 못한 까닭을 준다)
+	/// 이름을 주고 짓기. (바로 짓기와 맡기기의 같은 몸, 바로 지으면 결과까지 보고 짓지 못한 까닭을 준다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `name`: 이름. (그래픽 장치의 오류 글과 디버그 도구에 나온다)
+	/// - `vertex_shader_source`, `fragment_shader_source`: 두 셰이더의 소스. (GLSL ES 3.00)
+	/// - `attribute_location_list`: (어트리뷰트 이름, 위치) 목록.
+	/// - `is_deferred`: 맡기기만 하는지.
 	//==============================================================================
-	fn build(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)], is_deferred: bool) -> Result<ShaderProgram, String> {
+	pub(crate) fn create_named(gl: &GlContext, name: &str, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)], is_deferred: bool) -> Result<ShaderProgram, String> {
 		#[cfg(test)]
 		{
 			BUILT_PROGRAM_COUNT.with(|count| count.set(count.get() + 1));
 			BUILT_SOURCE_LOG.with(|log| log.borrow_mut().push((String::from(vertex_shader_source), String::from(fragment_shader_source))));
 		}
 		let program = gl.create_device_program(&ProgramDescriptor {
-			label: "셰이더 프로그램",
+			label: name,
 			vertex_source: vertex_shader_source,
 			fragment_source: fragment_shader_source,
 			attribute_locations: attribute_location_list,
@@ -174,6 +193,7 @@ impl ShaderProgram {
 	/// # 돌려줌
 	/// 링크한 프로그램. 셰이더 컴파일이나 프로그램 링크에 실패하면 정보 로그를 담은 Err, GL 객체를 만들지 못하면 그 오류 글을 담은 Err.
 	//==============================================================================
+	#[track_caller]
 	pub fn new(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str) -> Result<ShaderProgram, String> {
 		ShaderProgram::create_with_attribute_locations(gl, vertex_shader_source, fragment_shader_source, &[])
 	}
@@ -190,8 +210,9 @@ impl ShaderProgram {
 	/// # 돌려줌
 	/// 링크한 프로그램. 셰이더 컴파일이나 프로그램 링크에 실패하면 정보 로그를 담은 Err, GL 객체를 만들지 못하면 그 오류 글을 담은 Err.
 	//==============================================================================
+	#[track_caller]
 	pub fn create_with_attribute_locations(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
-		ShaderProgram::build(gl, vertex_shader_source, fragment_shader_source, attribute_location_list, false)
+		ShaderProgram::create_named(gl, &describe_caller(std::panic::Location::caller()), vertex_shader_source, fragment_shader_source, attribute_location_list, false)
 	}
 
 	//==============================================================================
@@ -239,8 +260,9 @@ impl ShaderProgram {
 	/// }
 	/// ```
 	//==============================================================================
+	#[track_caller]
 	pub fn create_deferred(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Result<ShaderProgram, String> {
-		ShaderProgram::build(gl, vertex_shader_source, fragment_shader_source, attribute_location_list, true)
+		ShaderProgram::create_named(gl, &describe_caller(std::panic::Location::caller()), vertex_shader_source, fragment_shader_source, attribute_location_list, true)
 	}
 
 	//==============================================================================

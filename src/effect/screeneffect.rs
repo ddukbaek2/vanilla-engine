@@ -1658,7 +1658,7 @@ impl ScreenEffect {
 		}
 		let effect_body = find_effect_body(pass_name).unwrap_or("");
 		let fragment_shader_source = format!("{}{}{}", FRAGMENTSHADER_HEADER, effect_body, FRAGMENTSHADER_FOOTER);
-		let pass = match FullscreenPass::new(gl, &fragment_shader_source) {
+		let pass = match FullscreenPass::create_named(gl, &format!("ScreenEffect/{}", pass_name), &fragment_shader_source) {
 			Ok(pass) => {
 				Some(pass)
 			}

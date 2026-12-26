@@ -70,7 +70,7 @@ fn describe_replacement(function_name: &str) -> &'static str {
 		(&["vertex"], MESH_REPLACEMENT),
 		(&["tex", "sampler", "mipmap"], "텍스처는 Renderer3D::create_texture 와 Image 로 짓습니다."),
 		(&["buffer"], MESH_REPLACEMENT),
-		(&["shader", "program", "attrib_location", "uniform"], "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다."),
+		(&["shader", "program", "attrib_location", "uniform"], "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 와 u32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다."),
 		(&[""], "어느 장치에서나 도는 코드는 GlContext::is_opengl 로 갈라 부르지 않습니다."),
 	];
 	REPLACEMENT_TABLE.iter().find(|(word_list, _)| word_list.iter().any(|word| function_name.contains(word))).map_or("", |(_, replacement)| replacement)
@@ -284,9 +284,17 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub(crate) fn find_opengl(&self) -> Option<&glow::Context> {
+		self.find_opengl_device().map(|device| device.get_context())
+	}
+
+	//==============================================================================
+	/// OpenGL 장치. (끼운 장치면 None)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn find_opengl_device(&self) -> Option<&GlDevice> {
 		match self.get_route() {
 			DeviceRoute::OpenGl(device) => {
-				Some(device.get_context())
+				Some(device)
 			}
 			DeviceRoute::Installed(_) => {
 				None
@@ -3909,11 +3917,11 @@ impl GlContext {
 //==============================================================================
 // 유니폼. (엔진과 게임이 같이 부른다, 쓰는 중인 프로그램에 쓴다, f64 를 받는 uniform_1_f64 같은 것은 core/gluniform.rs 가 f32 로 줄여 이 함수를 부른다)
 // - OpenGL 장치는 같은 이름의 GL 함수를 그대로 부른다. 그리기마다 여러 번 도는 길이라 장치의 표를 찾거나 값을 싸지 않는다. (웹에서 uniform1f 를 uniform1fv 로 바꾸면 부를 때마다 배열을 짓는다)
-// - 다른 장치는 GraphicsDevice::write_uniform 으로 받는다. 지금은 장치가 하나라 그 갈래가 없고, 장치를 끼울 때 이 절의 함수에만 붙인다.
+// - 끼운 장치는 GraphicsDevice::write_uniform 으로 받는다.
 //   프로그램은 상태 캐시가 기억한 쓰는 중인 프로그램이다. 쓰는 프로그램이 없거나 자리가 None 이면 하는 일이 없다. (GL 은 자리 -1 을 말없이 넘긴다)
-//   값은 uniform_N_f32 와 그 slice 가 UniformValue::Float(N, 값), uniform_N_i32 와 그 slice 가 UniformValue::Int(N, 값), 행렬이 Matrix3 과 Matrix4 다. 낱개 함수는 값을 스택의 배열에 담아 준다. (샘플러의 유닛 번호도 Int(1, 값) 이다)
+//   값은 uniform_N_f32 와 그 slice 가 UniformValue::Float(N, 값), uniform_N_i32 와 그 slice 가 UniformValue::Int(N, 값), uniform_N_u32 와 그 slice 가 UniformValue::Uint(N, 값), 행렬이 Matrix3 과 Matrix4 다. 낱개 함수는 값을 스택의 배열에 담아 준다. (샘플러의 유닛 번호도 Int(1, 값) 이다)
 //   장치는 행렬을 늘 열 우선으로 받는다. transpose 가 참이면 행렬마다 행과 열을 바꾼 사본을 지어 준다. (엔진은 늘 거짓으로 부른다)
-// - 게임만 쓰는 u32, 2 x 2 와 정사각이 아닌 행렬, program_uniform_* 은 OpenGL 에만 있는 함수로 glcontext/generated.rs 에 남아 있다.
+// - 게임만 쓰는 2 x 2 와 정사각이 아닌 행렬, program_uniform_* 은 OpenGL 에만 있는 함수로 glcontext/generated.rs 에 남아 있다.
 //==============================================================================
 impl GlContext {
 	//==============================================================================
@@ -4040,6 +4048,132 @@ impl GlContext {
 			return self.expect_installed().write_uniform(self, location, UniformValue::Int(4, v));
 		};
 		unsafe { context.uniform_4_i32_slice(location, v) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `x`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_1_u32(&self, location: Option<&glow::UniformLocation>, x: u32) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(1, &[x]));
+		};
+		unsafe { context.uniform_1_u32(location, x) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `x`: glow 의 같은 인자.
+	/// - `y`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_2_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(2, &[x, y]));
+		};
+		unsafe { context.uniform_2_u32(location, x, y) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `x`: glow 의 같은 인자.
+	/// - `y`: glow 의 같은 인자.
+	/// - `z`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_3_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32, z: u32) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(3, &[x, y, z]));
+		};
+		unsafe { context.uniform_3_u32(location, x, y, z) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `x`: glow 의 같은 인자.
+	/// - `y`: glow 의 같은 인자.
+	/// - `z`: glow 의 같은 인자.
+	/// - `w`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_4_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32, z: u32, w: u32) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(4, &[x, y, z, w]));
+		};
+		unsafe { context.uniform_4_u32(location, x, y, z, w) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `v`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_1_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(1, v));
+		};
+		unsafe { context.uniform_1_u32_slice(location, v) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `v`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_2_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(2, v));
+		};
+		unsafe { context.uniform_2_u32_slice(location, v) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `v`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_3_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(3, v));
+		};
+		unsafe { context.uniform_3_u32_slice(location, v) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `location`: glow 의 같은 인자.
+	/// - `v`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn uniform_4_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Uint(4, v));
+		};
+		unsafe { context.uniform_4_u32_slice(location, v) }
 	}
 
 	//==============================================================================

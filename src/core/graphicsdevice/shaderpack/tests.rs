@@ -251,7 +251,9 @@ fn uniform_values_are_written() {
 	assert_eq!(write("offsets[1]", UniformValue::Float(2, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])), [true, false]);
 	assert_eq!(write("normalMatrix", UniformValue::Matrix3(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])), [true, false]);
 	assert_eq!(write("lights[1].weights[1]", UniformValue::Float(1, &[7.5])), [false, true]);
+	assert_eq!(write("isFlipped", UniformValue::Uint(1, &[0])), [true, false]);
 	assert_eq!(write("isFlipped", UniformValue::Int(1, &[-3])), [true, false]);
+	assert_eq!(write("scale", UniformValue::Uint(1, &[9])), [false, false]);
 	assert_eq!(write("viewMatrix[1]", UniformValue::Matrix4(&[3.0; 16])), [true, false]);
 	assert_eq!(write("mainTexture", UniformValue::Int(1, &[4])), [false, false]);
 	assert_eq!(write("scale", UniformValue::Int(1, &[9])), [false, false]);

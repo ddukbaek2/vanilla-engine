@@ -261,6 +261,13 @@ fn read_channel_count(format: TextureFormat) -> u32 {
 }
 
 //==============================================================================
+/// sRGB 로 담는 색 형식인지. (판에 붙일 수 있는 것은 하나다)
+//==============================================================================
+fn is_srgb(format: TextureFormat) -> bool {
+	format == TextureFormat::Rgba8UnormSrgb
+}
+
+//==============================================================================
 /// 텍스처의 꼴이 같은지. (층 수와 깊이는 보지 않는다)
 //==============================================================================
 fn is_same_shape(left: TextureShape, right: TextureShape) -> bool {
@@ -592,6 +599,7 @@ impl CheckDevice {
 		let (value_component, row_count, column_count, value_count) = match value {
 			UniformValue::Float(count, values) => (ShaderComponent::Float, count, 1, values.len()),
 			UniformValue::Int(count, values) => (ShaderComponent::Int, count, 1, values.len()),
+			UniformValue::Uint(count, values) => (ShaderComponent::Uint, count, 1, values.len()),
 			UniformValue::Matrix3(values) => (ShaderComponent::Float, 3, 3, values.len()),
 			UniformValue::Matrix4(values) => (ShaderComponent::Float, 4, 4, values.len()),
 		};
@@ -759,6 +767,8 @@ impl CheckDevice {
 		let state = &descriptor.state;
 		let is_attached = |attachment_index: usize| signature.colors.get(attachment_index).copied().flatten().is_some();
 		self.expect((0..8).all(|index| state.color_attachment_mask & (1 << index) == 0 || is_attached(index)), NAME, || (resource.clone(), "붙은 것이 없는 색 판에 그린다.", format!("{}: 비트 {:#b}", target_name, state.color_attachment_mask)));
+		let has_written_color = (0..8).any(|index| state.color_attachment_mask & (1 << index) != 0 && is_attached(index));
+		self.expect(has_written_color || state.color_write == [false; 4], NAME, || (resource.clone(), "그리는 색 판이 없는데 색 쓰기가 켜져 있다.", format!("{}: 비트 {:#b}, 쓰는 채널 {:?}", target_name, state.color_attachment_mask, state.color_write)));
 		self.expect(state.depth.is_none() || signature.depth_stencil.is_some(), NAME, || (resource.clone(), "깊이 판이 없는데 깊이를 견준다.", target_name.clone()));
 		self.expect(state.stencil.is_none() || signature.depth_stencil.is_some_and(|format| format.has_stencil()), NAME, || (resource.clone(), "스텐실 판이 없는데 스텐실을 견준다.", target_name.clone()));
 		self.expect(!state.is_alpha_to_coverage || signature.sample_count > 1, NAME, || (resource.clone(), "멀티샘플이 아닌 판에 알파로 표본을 덮는다.", target_name.clone()));
@@ -1668,6 +1678,7 @@ impl GraphicsDevice for CheckDevice {
 				self.expect(target_form.sample_count == 1, NAME, || (resource(), "멀티샘플 판으로 옮긴다.", format!("대상의 표본 {}", target_form.sample_count)));
 				self.expect(source_form.sample_count == 1 || source_form.is_screen || (descriptor.source_rect == descriptor.target_rect && source_form.format == target_form.format && !source_form.format.is_integer()), NAME, || (resource(), "멀티샘플 판을 풀 때 두 네모나 형식이 다르거나 정수 형식이다.", format!("{:?} {:?}, {:?} {:?}", source_form.format, descriptor.source_rect, target_form.format, descriptor.target_rect)));
 				if is_color {
+					self.expect(is_srgb(source_form.format) == is_srgb(target_form.format), NAME, || (resource(), "한쪽만 sRGB 인 색 판 사이에서 옮긴다. (값을 바꾸는지가 드라이버마다 다르다)", format!("{:?} 에서 {:?}", source_form.format, target_form.format)));
 					self.expect(source_form.format.is_integer() == target_form.format.is_integer() && (!descriptor.is_linear || !source_form.format.is_integer()), NAME, || (resource(), "정수 색 판을 실수 색 판과 옮기거나 선형으로 거른다.", format!("{:?} 에서 {:?}", source_form.format, target_form.format)));
 				}
 				else {
@@ -1741,6 +1752,7 @@ impl GraphicsDevice for CheckDevice {
 				self.expect(is_rect_inside([source_origin[0], source_origin[1], region.size[0] as i32, region.size[1] as i32], source_form.size), NAME, || (resource(), "네모가 판 밖으로 나간다.", format!("{:?} 부터 {:?}, 판 {:?}", source_origin, region.size, source_form.size)));
 				let (source_channel_count, target_channel_count) = (read_channel_count(source_form.format), read_channel_count(record.format));
 				self.expect(target_channel_count > 0 && source_channel_count >= target_channel_count && source_form.format.is_integer() == record.format.is_integer(), NAME, || (resource(), "판의 채널이 텍스처의 채널을 다 갖지 않거나 정수와 실수로 갈린다.", format!("{:?} 에서 {:?}", source_form.format, record.format)));
+				self.expect(is_srgb(source_form.format) == is_srgb(record.format), NAME, || (resource(), "한쪽만 sRGB 인 색 판과 텍스처 사이에서 옮긴다. (값을 바꾸는지가 드라이버마다 다르다)", format!("{:?} 에서 {:?}", source_form.format, record.format)));
 				self.expect(!matches!(source_image, ImageKey::Attachment(RenderTargetAttachment::Texture(view), _) if view.texture == texture && view.level == region.level && view.layer == region.layer), NAME, || (resource(), "같은 이미지 안에서 옮긴다.", String::new()));
 			}
 			let record = memory.texture_table.get_mut(&texture).expect("바로 앞에서 보았다");

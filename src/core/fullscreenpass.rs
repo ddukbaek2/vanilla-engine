@@ -8,7 +8,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlUniformLocation, GlVertexArray};
 use crate::core::graphicsdevice::VertexInputDescriptor;
-use crate::core::shaderprogram::ShaderProgram;
+use crate::core::shaderprogram::{describe_caller, ShaderProgram};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -83,8 +83,16 @@ impl FullscreenPass {
 	/// # 돌려줌
 	/// 만든 패스. 셰이더 컴파일이나 링크, 버텍스 어레이 만들기에 실패하면 그 오류 글을 담은 Err.
 	//==============================================================================
+	#[track_caller]
 	pub fn new(gl: &GlContext, fragment_shader_source: &str) -> Result<FullscreenPass, String> {
-		let shader_program = ShaderProgram::new(gl, FULLSCREEN_VERTEXSHADER_SOURCE.trim(), fragment_shader_source.trim())?;
+		FullscreenPass::create_named(gl, &describe_caller(std::panic::Location::caller()), fragment_shader_source)
+	}
+
+	//==============================================================================
+	/// 이름을 주고 생성. (엔진이 한곳에서 셰이더 여럿을 지을 때, 이름은 그래픽 장치의 오류 글과 디버그 도구에 나온다)
+	//==============================================================================
+	pub(crate) fn create_named(gl: &GlContext, name: &str, fragment_shader_source: &str) -> Result<FullscreenPass, String> {
+		let shader_program = ShaderProgram::create_named(gl, name, FULLSCREEN_VERTEXSHADER_SOURCE.trim(), fragment_shader_source.trim(), &[], false)?;
 		let vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(FullscreenPass {
 			shader_program,

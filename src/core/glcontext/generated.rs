@@ -1,7 +1,7 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 189 개)을 뺀 252 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 197 개)을 뺀 244 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
@@ -9,7 +9,7 @@
 //!   web_sys 에서 가져온 형은 `web_sys::X`, HashSet 은 `std::collections::HashSet`, 그 밖의 glow 형은 `glow::X` 로 쓴다.
 //!   메서드마다 `#[inline]` 을 달고 unsafe 면 `unsafe { self.read_opengl("이름").이름(인자) }`, 아니면 `self.read_opengl("이름").이름(인자)` 로 넘긴다.
 //!   첫 인자가 &mut self 인 것은 read_opengl_mut 를, Result 를 주는 것은 request_opengl 을 쓴다. 세 함수에 주는 이름은 장치가 OpenGL 이 아닐 때 어느 함수가 되지 않는지 말하는 데 쓴다. (request_opengl 은 멈추지 않고 Err 를 준다)
-//!   glow 판을 올리면 새 판의 소스에서 같은 규칙으로 다시 짓고, 새 상태 함수가 생겼으면 glcontext.rs 에 손으로 두어 상태 캐시를 거치게 한다. 유니폼은 엔진이 쓰는 꼴(f32 와 i32 의 1 ~ 4 성분, 3 x 3 과 4 x 4 행렬)만 glcontext.rs 의 유니폼 절에 둔다.
+//!   glow 판을 올리면 새 판의 소스에서 같은 규칙으로 다시 짓고, 새 상태 함수가 생겼으면 glcontext.rs 에 손으로 두어 상태 캐시를 거치게 한다. 유니폼은 엔진이 쓰는 꼴(f32 와 i32 와 u32 의 1 ~ 4 성분, 3 x 3 과 4 x 4 행렬)만 glcontext.rs 의 유니폼 절에 둔다.
 //==============================================================================
 #![allow(clippy::too_many_arguments)]
 use super::GlContext;
@@ -2024,108 +2024,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn get_uniform_f32(&self, program: glow::Program, location: &glow::UniformLocation, v: &mut [f32]) {
 		unsafe { self.read_opengl("get_uniform_f32").get_uniform_f32(program, location, v) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_1_u32(&self, location: Option<&glow::UniformLocation>, x: u32) {
-		unsafe { self.read_opengl("uniform_1_u32").uniform_1_u32(location, x) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_2_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32) {
-		unsafe { self.read_opengl("uniform_2_u32").uniform_2_u32(location, x, y) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `z`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_3_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32, z: u32) {
-		unsafe { self.read_opengl("uniform_3_u32").uniform_3_u32(location, x, y, z) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `x`: glow 의 같은 인자.
-	/// - `y`: glow 의 같은 인자.
-	/// - `z`: glow 의 같은 인자.
-	/// - `w`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_4_u32(&self, location: Option<&glow::UniformLocation>, x: u32, y: u32, z: u32, w: u32) {
-		unsafe { self.read_opengl("uniform_4_u32").uniform_4_u32(location, x, y, z, w) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `v`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_1_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
-		unsafe { self.read_opengl("uniform_1_u32_slice").uniform_1_u32_slice(location, v) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `v`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_2_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
-		unsafe { self.read_opengl("uniform_2_u32_slice").uniform_2_u32_slice(location, v) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `v`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_3_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
-		unsafe { self.read_opengl("uniform_3_u32_slice").uniform_3_u32_slice(location, v) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `location`: glow 의 같은 인자.
-	/// - `v`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn uniform_4_u32_slice(&self, location: Option<&glow::UniformLocation>, v: &[u32]) {
-		unsafe { self.read_opengl("uniform_4_u32_slice").uniform_4_u32_slice(location, v) }
 	}
 
 	//==============================================================================

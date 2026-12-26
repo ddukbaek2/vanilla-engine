@@ -908,7 +908,7 @@ impl GraphicsDevice for MetalDevice {
 	/// 유니폼 하나 쓰기.
 	//==============================================================================
 	fn write_uniform(&self, program: ProgramHandle, location: &GlUniformLocation, value: UniformValue) {
-		if let UniformValue::Float(component_count, _) | UniformValue::Int(component_count, _) = value {
+		if let UniformValue::Float(component_count, _) | UniformValue::Int(component_count, _) | UniformValue::Uint(component_count, _) = value {
 			assert!((1..=4).contains(&component_count), "GraphicsDevice::write_uniform: 유니폼의 성분 수는 1 ~ 4 입니다. (받은 것 {})", component_count);
 		}
 		let state = &mut *self.state.borrow_mut();

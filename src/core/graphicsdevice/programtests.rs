@@ -78,6 +78,11 @@ uniform int intOneList[3];
 uniform ivec2 intTwoList[3];
 uniform ivec3 intThreeList[3];
 uniform ivec4 intFourList[3];
+uniform uint uintOne;
+uniform uvec2 uintTwo;
+uniform uvec3 uintThree;
+uniform uvec4 uintFour;
+uniform uvec2 uintTwoList[3];
 uniform mat3 matrixThree;
 uniform mat4 matrixFour;
 uniform mat3 matrixThreeList[2];
@@ -85,10 +90,10 @@ uniform mat4 matrixFourList[2];
 uniform sampler2D mainTexture;
 out vec4 outputColor;
 void main() {
-	vec4 sum = floatFour + vec4(floatThree, floatOne) + vec4(floatTwo, 0.0, 0.0) + vec4(intFour) + vec4(ivec4(intThree, intOne)) + vec4(vec2(intTwo), 0.0, 0.0);
+	vec4 sum = floatFour + vec4(floatThree, floatOne) + vec4(floatTwo, 0.0, 0.0) + vec4(intFour) + vec4(ivec4(intThree, intOne)) + vec4(vec2(intTwo), 0.0, 0.0) + vec4(uintFour) + vec4(uvec4(uintThree, uintOne)) + vec4(vec2(uintTwo), 0.0, 0.0);
 	for (int index = 0; index < 3; index++) {
 		sum += floatFourList[index] + vec4(floatThreeList[index], floatOneList[index]) + vec4(floatTwoList[index], 0.0, 0.0);
-		sum += vec4(intFourList[index]) + vec4(ivec4(intThreeList[index], intOneList[index])) + vec4(vec2(intTwoList[index]), 0.0, 0.0);
+		sum += vec4(intFourList[index]) + vec4(ivec4(intThreeList[index], intOneList[index])) + vec4(vec2(intTwoList[index]) + vec2(uintTwoList[index]), 0.0, 0.0);
 	}
 	sum += matrixFour * sum + vec4(matrixThree * sum.xyz, 0.0);
 	sum += matrixFourList[0] * sum + matrixFourList[1] * sum + vec4(matrixThreeList[0] * sum.xyz + matrixThreeList[1] * sum.xyz, 0.0);
@@ -337,7 +342,7 @@ fn device_uniforms_match_uniform_functions() {
 	gl.finish_device_program(programs[1]).expect("끝내기");
 	let floats: Vec<f32> = (0..32).map(|index| index as f32 * 0.25 - 3.0).collect();
 	let integers: Vec<i32> = (0..12).map(|index| index * 7 - 20).collect();
-	let case_list: [(&str, UniformValue, UniformFunction); 27] = [
+	let case_list: [(&str, UniformValue, UniformFunction); 32] = [
 		("floatOne", UniformValue::Float(1, &floats[..1]), |gl, location, floats, _| unsafe { gl.uniform_1_f32(location, floats[0]) }),
 		("floatTwo", UniformValue::Float(2, &floats[..2]), |gl, location, floats, _| unsafe { gl.uniform_2_f32(location, floats[0], floats[1]) }),
 		("floatThree", UniformValue::Float(3, &floats[..3]), |gl, location, floats, _| unsafe { gl.uniform_3_f32(location, floats[0], floats[1], floats[2]) }),
@@ -357,6 +362,11 @@ fn device_uniforms_match_uniform_functions() {
 		("intThreeList", UniformValue::Int(3, &integers[..9]), |gl, location, _, integers| unsafe { gl.uniform_3_i32_slice(location, &integers[..9]) }),
 		("intFourList", UniformValue::Int(4, &integers), |gl, location, _, integers| unsafe { gl.uniform_4_i32_slice(location, integers) }),
 		("intThreeList[2]", UniformValue::Int(3, &integers[5..8]), |gl, location, _, integers| unsafe { gl.uniform_3_i32(location, integers[5], integers[6], integers[7]) }),
+		("uintOne", UniformValue::Uint(1, &[3_000_000_000]), |gl, location, _, _| unsafe { gl.uniform_1_u32(location, 3_000_000_000) }),
+		("uintTwo", UniformValue::Uint(2, &[4, 7]), |gl, location, _, _| unsafe { gl.uniform_2_u32(location, 4, 7) }),
+		("uintThree", UniformValue::Uint(3, &[4, 7, 9]), |gl, location, _, _| unsafe { gl.uniform_3_u32(location, 4, 7, 9) }),
+		("uintFour", UniformValue::Uint(4, &[4, 7, 9, 1]), |gl, location, _, _| unsafe { gl.uniform_4_u32(location, 4, 7, 9, 1) }),
+		("uintTwoList[1]", UniformValue::Uint(2, &[2, 5, 8, 1]), |gl, location, _, _| unsafe { gl.uniform_2_u32_slice(location, &[2, 5, 8, 1]) }),
 		("matrixThree", UniformValue::Matrix3(&floats[..9]), |gl, location, floats, _| unsafe { gl.uniform_matrix_3_f32_slice(location, false, &floats[..9]) }),
 		("matrixFour", UniformValue::Matrix4(&floats[..16]), |gl, location, floats, _| unsafe { gl.uniform_matrix_4_f32_slice(location, false, &floats[..16]) }),
 		("matrixThreeList", UniformValue::Matrix3(&floats[..18]), |gl, location, floats, _| unsafe { gl.uniform_matrix_3_f32_slice(location, false, &floats[..18]) }),
@@ -366,8 +376,8 @@ fn device_uniforms_match_uniform_functions() {
 		("floatOneList[0]", UniformValue::Float(1, &floats[20..23]), |gl, location, floats, _| unsafe { gl.uniform_1_f32_slice(location, &floats[20..23]) }),
 		("floatTwo", UniformValue::Float(2, &floats[7..9]), |gl, location, floats, _| unsafe { gl.uniform_2_f32_slice(location, &floats[7..9]) }),
 	];
-	let name_list = ["floatOne", "floatTwo", "floatThree", "floatFour", "intOne", "intTwo", "intThree", "intFour", "matrixThree", "matrixFour", "mainTexture"].map(String::from).into_iter();
-	let array_name_list = ["floatOneList", "floatTwoList", "floatThreeList", "floatFourList", "intOneList", "intTwoList", "intThreeList", "intFourList"].into_iter().flat_map(|name| (0..3).map(move |index| format!("{}[{}]", name, index)));
+	let name_list = ["floatOne", "floatTwo", "floatThree", "floatFour", "intOne", "intTwo", "intThree", "intFour", "uintOne", "uintTwo", "uintThree", "uintFour", "matrixThree", "matrixFour", "mainTexture"].map(String::from).into_iter();
+	let array_name_list = ["floatOneList", "floatTwoList", "floatThreeList", "floatFourList", "intOneList", "intTwoList", "intThreeList", "intFourList", "uintTwoList"].into_iter().flat_map(|name| (0..3).map(move |index| format!("{}[{}]", name, index)));
 	let matrix_name_list = ["matrixThreeList", "matrixFourList"].into_iter().flat_map(|name| (0..2).map(move |index| format!("{}[{}]", name, index)));
 	let name_list: Vec<String> = name_list.chain(array_name_list).chain(matrix_name_list).collect();
 	let read_all = |program: GlProgram| -> Vec<[f32; 16]> { name_list.iter().map(|name| read_uniform(&gl, program, name)).collect() };
@@ -396,6 +406,7 @@ fn device_uniforms_match_uniform_functions() {
 	}
 	assert_eq!(read_uniform::<1>(&gl, programs[1], "mainTexture"), [6.0]);
 	assert_eq!(read_uniform::<3>(&gl, programs[1], "intThreeList[2]"), [15.0, 22.0, 29.0]);
+	assert_eq!((read_uniform::<1>(&gl, programs[1], "uintOne"), read_uniform::<2>(&gl, programs[1], "uintTwoList[2]")), ([3_000_000_000.0], [8.0, 1.0]));
 	// transpose 는 행과 열을 바꿔 쓴 것과 같다. (다른 장치의 앞단이 지을 사본과 같은 값)
 	let transposed: Vec<f32> = (0..9).map(|index| floats[index % 3 * 3 + index / 3]).collect();
 	unsafe {
@@ -429,4 +440,60 @@ fn uniform_component_count_is_checked() {
 	let device = gl.read_opengl_device("시험");
 	let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.write_uniform(program, &location, UniformValue::Float(5, &[0.0; 5])))).expect_err("성분 수");
 	assert_eq!(payload.downcast_ref::<String>().map(String::as_str), Some("GraphicsDevice::write_uniform: 유니폼의 성분 수는 1 ~ 4 입니다. (받은 것 5)"));
+}
+
+//==============================================================================
+/// GL 식 함수로 쓴 부호 없는 정수 유니폼이 두 길(GL 을 바로 부름, 끼운 장치)에서 같은 색을 그린다. (낱개와 배열, 참과 거짓에도)
+//==============================================================================
+#[test]
+fn unsigned_uniforms_reach_installed_devices() {
+	use super::drawcontexttests::{create_direct, create_installed};
+	use crate::core::glcontext::ReadSource;
+	const COVER_SOURCE: &str = "#version 300 es\nvoid main() {\n\tgl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0);\n}\n";
+	const COLOR_SOURCE: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform uint one;
+uniform uvec2 two;
+uniform uvec3 three;
+uniform uvec4 four;
+uniform uint oneList[2];
+uniform uvec2 twoList[2];
+uniform uvec3 threeList[2];
+uniform uvec4 fourList[2];
+uniform bool isShown;
+out vec4 color;
+void main() {
+	// Each channel is wrong unless every value above arrived whole. (3000000000 does not fit a signed integer)
+	uvec4 sum = uvec4(one >> 24, two, 1u) + uvec4(three, 2u) + four + uvec4(oneList[1], twoList[1], 3u) + uvec4(threeList[1], 4u) + fourList[1];
+	color = isShown ? vec4(sum) / 255.0 : vec4(0.0);
+}
+";
+	for gl in [create_direct(), create_installed()] {
+		let program = build_program(&gl, COVER_SOURCE, COLOR_SOURCE, false).expect("프로그램");
+		let vertex_input = gl.create_device_vertex_input(&VertexInputDescriptor::default()).expect("정점 묶음");
+		let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("시험", TextureFormat::Rgba8Unorm, [2, 2], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
+		let target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
+		let find = |name: &str| gl.find_device_uniform(program, name);
+		unsafe {
+			gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
+			gl.viewport(0, 0, 2, 2);
+			gl.use_program(Some(program));
+			gl.bind_vertex_array(Some(vertex_input));
+			gl.uniform_1_u32(find("one").as_ref(), 3_000_000_000);
+			gl.uniform_2_u32(find("two").as_ref(), 10, 20);
+			gl.uniform_3_u32(find("three").as_ref(), 1, 2, 3);
+			gl.uniform_4_u32(find("four").as_ref(), 4, 5, 6, 7);
+			gl.uniform_1_u32_slice(find("oneList").as_ref(), &[90, 8]);
+			gl.uniform_2_u32_slice(find("twoList").as_ref(), &[90, 90, 9, 10]);
+			gl.uniform_3_u32_slice(find("threeList").as_ref(), &[90, 90, 90, 11, 12, 13]);
+			gl.uniform_4_u32_slice(find("fourList").as_ref(), &[90, 90, 90, 90, 14, 15, 16, 17]);
+			gl.uniform_1_u32(find("isShown").as_ref(), 1);
+			gl.uniform_1_u32(None, 9);
+			gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		}
+		let mut bytes = [0u8; 16];
+		gl.read_device_target(ReadSource::Target(Some(target)), 0, [0, 0, 2, 2], TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
+		assert_eq!(bytes[..4], [(3_000_000_000u32 >> 24) as u8 + 1 + 4 + 8 + 11 + 14, 10 + 2 + 5 + 9 + 12 + 15, 20 + 3 + 6 + 10 + 13 + 16, 1 + 2 + 7 + 3 + 4 + 17]);
+	}
 }

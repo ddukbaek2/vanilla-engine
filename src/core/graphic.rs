@@ -8711,7 +8711,7 @@ impl Graphic {
 				attribute_location_list.push((attribute_name, attribute_location));
 			}
 		}
-		let shader_program = match ShaderProgram::create_with_attribute_locations(&self.gl, &vertex_shader_source, &fragment_shader_source, &attribute_location_list) {
+		let shader_program = match ShaderProgram::create_named(&self.gl, &format!("{}/{}", program_group_name, program_name), &vertex_shader_source, &fragment_shader_source, &attribute_location_list, false) {
 			Ok(shader_program) => {
 				Some(Rc::new(shader_program))
 			}

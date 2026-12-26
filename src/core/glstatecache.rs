@@ -566,12 +566,15 @@ pub(crate) unsafe fn bind_framebuffer(gl: &GlContext, target: u32, framebuffer: 
 /// 프레임 버퍼를 그대로 묶기. (화면 판으로 돌리지 않는다, None 이면 진짜 기본 프레임 버퍼(창, 캔버스), 화면 판을 창에 풀 때 쓴다)
 #[inline]
 pub(crate) unsafe fn bind_exact_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
-	let Some(context) = gl.find_opengl() else {
+	let Some(device) = gl.find_opengl_device() else {
 		installed::bind_framebuffer(gl, target, framebuffer);
 		return;
 	};
 	unsafe {
-		context.bind_framebuffer(target, framebuffer);
+		device.get_context().bind_framebuffer(target, framebuffer);
+	}
+	if target != glow::READ_FRAMEBUFFER {
+		device.follow_drawn_target(framebuffer);
 	}
 	note_framebuffer_bound(gl, target, framebuffer);
 }

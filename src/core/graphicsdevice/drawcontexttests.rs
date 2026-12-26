@@ -416,6 +416,43 @@ pub(super) fn catch_stop(callback: impl FnOnce()) -> Option<String> {
 }
 
 //==============================================================================
+/// 붙은 색 판이 없는 자리에 그리면 색 쓰기를 끈 파이프라인을 넘긴다. (깊이만 있는 판에 그릴 색 버퍼를 켠 것, 면을 뗀 판. 어기면 검사 장치가 멈춘다)
+//==============================================================================
+#[test]
+fn draws_without_attached_colors_write_no_color() {
+	let gl = create_installed();
+	let gl: &GlContext = &gl;
+	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+	let color = create_texture(gl, TextureShape::Flat);
+	let depth = gl.create_device_texture(&TextureDescriptor::new_target_plane("깊이", TextureFormat::Depth24, [4, 4], sampler)).expect("깊이");
+	let depth_attachment = Some(RenderTargetAttachment::new_plane(depth));
+	let depth_target = gl.create_device_render_target(&RenderTargetDescriptor { label: "깊이만", colors: &[], depth_stencil: depth_attachment, resolve_source: None }).expect("판");
+	let detached_target = gl.create_device_render_target(&RenderTargetDescriptor { label: "뗀 판", colors: &[Some(RenderTargetAttachment::new_plane(color))], depth_stencil: depth_attachment, resolve_source: None }).expect("판");
+	gl.set_device_render_target_view(detached_target, 0, None);
+	let vertex_bytes: Vec<u8> = [0.0f32; 6].iter().flat_map(|value| value.to_ne_bytes()).collect();
+	let vertex_buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("정점", BufferKind::Vertex, BufferUpdate::Rarely, &vertex_bytes)).expect("버퍼");
+	let mut builder = VertexInputBuilder::new();
+	builder.add_buffer(vertex_buffer, 8, false, [(0, VertexFormat::Float2, 0)]);
+	let vertex_input = gl.create_device_vertex_input(&builder.get_descriptor()).expect("정점 묶음");
+	let program = create_program(gl);
+	unsafe {
+		gl.use_program(Some(program));
+		gl.bind_vertex_array(Some(vertex_input));
+		gl.viewport(0, 0, 4, 4);
+		gl.enable(glow::DEPTH_TEST);
+		gl.enable(glow::BLEND);
+		gl.blend_func(glow::ONE, glow::ONE);
+		for (target, draw_buffer) in [(depth_target, glow::NONE), (depth_target, glow::COLOR_ATTACHMENT0), (detached_target, glow::COLOR_ATTACHMENT0)] {
+			gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
+			gl.draw_buffers(&[draw_buffer]);
+			gl.clear(glow::DEPTH_BUFFER_BIT);
+			gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		}
+	}
+	gl.end_device_frame();
+}
+
+//==============================================================================
 /// OpenGL 에만 있는 함수는 안의 장치가 OpenGL 이라도 함수와 장치의 이름과 대신 쓸 것을 말하며 멈추고, Result 를 주는 것은 같은 글의 Err 다.
 //==============================================================================
 #[test]
@@ -427,7 +464,7 @@ fn opengl_only_functions_name_themselves() {
 	let texture_text = "텍스처는 Renderer3D::create_texture 와 Image 로 짓습니다.";
 	let mesh_text = "정점과 색인은 buffer_data_u8_slice 와 vertex_attrib_pointer_f32, vertex_attrib_pointer_i32 로 올리거나 Renderer3D::create_mesh 로 짓습니다. 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분을 나눗수 0 과 1 로 받습니다.";
 	let target_text = "그리는 판은 RenderTarget 으로 짓습니다.";
-	let shader_text = "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다.";
+	let shader_text = "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 와 u32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다.";
 	let timer_text = "GPU 시간은 Graphic::begin_gpu_scope 와 Engine::read_frame_profile 로 잽니다.";
 	let common_text = "어느 장치에서나 도는 코드는 GlContext::is_opengl 로 갈라 부르지 않습니다.";
 	unsafe {
@@ -445,7 +482,7 @@ fn opengl_only_functions_name_themselves() {
 			(expect("vertex_attrib_binding", mesh_text), catch_stop(|| gl.vertex_attrib_binding(0, 0))),
 			(expect("vertex_attrib_4_u32", "배열을 끈 속성의 고정 값은 vertex_attrib_4_f32 같은 실수 함수로 고릅니다."), catch_stop(|| gl.vertex_attrib_4_u32(0, 0, 0, 0, 0))),
 			(expect("framebuffer_texture_2d", target_text), catch_stop(|| gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, None, 0))),
-			(expect("uniform_1_u32", shader_text), catch_stop(|| gl.uniform_1_u32(None, 1))),
+			(expect("uniform_matrix_2_f32_slice", shader_text), catch_stop(|| gl.uniform_matrix_2_f32_slice(None, false, &[0.0; 4]))),
 			(expect("version", common_text), catch_stop(|| {
 				gl.version();
 			})),

@@ -536,6 +536,8 @@ impl ShaderReflection {
 			UniformValue::Float(count, values) if is_scalar_row(count) && value_type.component == ShaderComponent::Bool => values.iter().map(|value| u32::from(*value != 0.0)).collect(),
 			UniformValue::Int(count, values) if is_scalar_row(count) && value_type.component == ShaderComponent::Bool => values.iter().map(|value| u32::from(*value != 0)).collect(),
 			UniformValue::Int(count, values) if is_scalar_row(count) && value_type.component == ShaderComponent::Int => values.iter().map(|value| *value as u32).collect(),
+			UniformValue::Uint(count, values) if is_scalar_row(count) && value_type.component == ShaderComponent::Bool => values.iter().map(|value| u32::from(*value != 0)).collect(),
+			UniformValue::Uint(count, values) if is_scalar_row(count) && value_type.component == ShaderComponent::Uint => values.to_vec(),
 			UniformValue::Matrix3(values) if value_type == (ShaderValueType { component: ShaderComponent::Float, column_count: 3, row_count: 3 }) => values.iter().map(|value| value.to_bits()).collect(),
 			UniformValue::Matrix4(values) if value_type == (ShaderValueType { component: ShaderComponent::Float, column_count: 4, row_count: 4 }) => values.iter().map(|value| value.to_bits()).collect(),
 			_ => return [false; 2],

@@ -3687,7 +3687,7 @@ impl PostProcessStack {
 			return true;
 		}
 		let composite_source = if define_list.contains(&ALPHA_OUTPUT_DEFINE) { read_composite_alpha_fragment_shader() } else { COMPOSITE_FRAGMENT_SHADER.to_string() };
-		match FullscreenPass::new(gl, &add_color_space_define(&add_composite_defines(&composite_source, define_list), self.color_space)) {
+		match FullscreenPass::create_named(gl, &format!("PostProcessStack/composite {}", define_list.join(" ")), &add_color_space_define(&add_composite_defines(&composite_source, define_list), self.color_space)) {
 			Ok(composite_pass) => {
 				self.composite_pass_table.borrow_mut().insert(pass_key.to_string(), composite_pass);
 				true

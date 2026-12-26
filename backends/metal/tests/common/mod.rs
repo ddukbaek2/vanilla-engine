@@ -6,7 +6,6 @@
 #![allow(dead_code)]
 pub mod painter;
 
-use glow::HasContext;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
@@ -40,10 +39,7 @@ pub fn create_opengl() -> glow::Context {
 		assert_eq!(CGLCreateContext(pixel_format, std::ptr::null_mut(), &mut context), 0, "컨텍스트");
 		assert_eq!(CGLSetCurrentContext(context), 0, "컨텍스트 걸기");
 		// RTLD_DEFAULT 는 맥에서 -2.
-		let opengl = glow::Context::from_loader_function_cstr(|symbol_name| dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const _);
-		// sRGB 판에 쓸 때 굽는 것을 켠다. (웹과 Metal 은 늘 굽고 데스크탑 GL 은 꺼진 채 시작한다)
-		opengl.enable(glow::FRAMEBUFFER_SRGB);
-		opengl
+		glow::Context::from_loader_function_cstr(|symbol_name| dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const _)
 	}
 }
 

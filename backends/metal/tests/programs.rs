@@ -38,6 +38,8 @@ uniform mat3 matrix3;
 uniform vec3 vectorList[3];
 uniform Light lightList[2];
 uniform ivec2 integerPair;
+uniform uvec2 unsignedPair;
+uniform uvec3 unsignedList[2];
 uniform bool isShifted;
 out vec4 color;
 out vec3 coordinate;
@@ -46,6 +48,7 @@ void main() {
 	coordinate = matrix3 * (vertexPosition * 0.5 + 0.5);
 	vec4 position = firstMatrix * matrix4 * vec4(vertexPosition, 1.0);
 	position.x += isShifted ? float(integerPair.x - integerPair.y) * 0.1 : 0.0;
+	position.y += float((unsignedPair.x >> 30) + unsignedPair.y + unsignedList[1].z) * 0.01;
 	gl_Position = position;
 }
 ";
@@ -92,7 +95,9 @@ fn uniforms_and_names_match_opengl() {
 		write("lightList[1].tint", UniformValue::Float(4, &[0.2, 0.1, 0.4, 0.3]));
 		write("lightList[1].power[2]", UniformValue::Float(1, &[0.6]));
 		write("integerPair", UniformValue::Int(2, &[5, 3]));
-		write("isShifted", UniformValue::Int(1, &[1]));
+		write("unsignedPair", UniformValue::Uint(2, &[3_000_000_000, 5]));
+		write("unsignedList", UniformValue::Uint(3, &[9, 9, 9, 1, 1, 7]));
+		write("isShifted", UniformValue::Uint(1, &[1]));
 		write("ratio", UniformValue::Float(1, &[0.6]));
 		write("imageList", UniformValue::Int(1, &[3, 1]));
 		write("layeredImage", UniformValue::Int(1, &[6]));
@@ -100,6 +105,8 @@ fn uniforms_and_names_match_opengl() {
 		if device.get_name() == "metal" {
 			write("ratio", UniformValue::Float(2, &[9.0, 9.0]));
 			write("ratio", UniformValue::Int(1, &[9]));
+			write("unsignedPair", UniformValue::Int(2, &[9, 9]));
+			write("integerPair", UniformValue::Uint(2, &[9, 9]));
 		}
 		let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::Repeat);
 		let create = |shape: TextureShape, layer_count: usize, seed: usize| device.create_texture(&TextureDescriptor { shape, initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&(0..64 * layer_count).map(|index| (index * 53 + seed * 77) as u8).collect::<Vec<u8>>()] }), ..TextureDescriptor::new_plane("무늬", TextureFormat::Rgba8Unorm, [4, 4], sampler) }).expect("텍스처");

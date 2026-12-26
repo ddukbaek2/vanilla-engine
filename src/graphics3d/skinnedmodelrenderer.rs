@@ -1281,7 +1281,7 @@ impl SkinnedModelRenderer {
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
 		let vertex_shader_source = if variant_mask & VARIANT_SKIN_HAIR != 0 { insert_skin_shading_defines(&vertex_shader_source, &[SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1]) } else { vertex_shader_source };
 		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
-		let program = match ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source) {
+		let program = match ShaderProgram::create_named(gl, &format!("SkinnedModelRenderer {}", define_name_list.join(" ")), &vertex_shader_source, &fragment_shader_source, &[], false) {
 			Ok(program) => {
 				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
 			}
