@@ -315,6 +315,16 @@ impl ShaderComponent {
 
 //==============================================================================
 /// 셰이더 값의 타입. (낱값, 벡터, 행렬)
+///
+/// # 예제
+/// vec3 와 mat4
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderValueType};
+///
+/// let vector = ShaderValueType { component: ShaderComponent::Float, column_count: 1, row_count: 3 };
+/// let matrix = ShaderValueType { component: ShaderComponent::Float, column_count: 4, row_count: 4 };
+/// assert_ne!(vector, matrix);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderValueType {
@@ -328,6 +338,16 @@ pub struct ShaderValueType {
 
 //==============================================================================
 /// 느슨한 유니폼을 모은 블록. (단계마다 하나, 내용은 백엔드가 프로그램마다의 그림자 블록으로 든다)
+///
+/// # 예제
+/// 단계의 그림자 블록 잡기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::ShaderLooseBlock;
+///
+/// let block = ShaderLooseBlock { byte_count: 80, binding: 0 };
+/// let shadow_bytes = vec![0u8; block.byte_count as usize];
+/// assert_eq!(shadow_bytes.len(), 80);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShaderLooseBlock {
@@ -339,6 +359,15 @@ pub struct ShaderLooseBlock {
 
 //==============================================================================
 /// 느슨한 유니폼 하나가 한 단계의 블록에 놓인 자리.
+///
+/// # 예제
+/// 배열의 둘째 원소가 시작하는 자리
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::ShaderUniformPlace;
+///
+/// let place = ShaderUniformPlace { byte_offset: 32, array_stride: 16, matrix_stride: 0 };
+/// assert_eq!(place.byte_offset + place.array_stride, 48);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShaderUniformPlace {
@@ -352,6 +381,21 @@ pub struct ShaderUniformPlace {
 
 //==============================================================================
 /// 느슨한 유니폼 하나. (샘플러는 ShaderSampler 다)
+///
+/// # 예제
+/// 정점 단계만 읽는 행렬
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderUniform, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE};
+///
+/// let uniform = ShaderUniform {
+/// 	name: String::from("projectionMatrix"),
+/// 	value_type: ShaderValueType { component: ShaderComponent::Float, column_count: 4, row_count: 4 },
+/// 	count: 1,
+/// 	is_array: false,
+/// 	places: [Some(ShaderUniformPlace { byte_offset: 0, array_stride: 64, matrix_stride: 16 }), None],
+/// };
+/// assert!(uniform.places[FRAGMENT_STAGE].is_none());
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderUniform {
@@ -369,6 +413,15 @@ pub struct ShaderUniform {
 
 //==============================================================================
 /// 이름 있는 유니폼 블록 하나. (std140)
+///
+/// # 예제
+/// 두 단계가 읽는 블록의 번호
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderUniformBlock, FRAGMENT_STAGE, VERTEX_STAGE};
+///
+/// let block = ShaderUniformBlock { name: String::from("FrameBlock"), byte_count: 256, bindings: [Some(1), Some(1)] };
+/// assert_eq!(block.bindings[VERTEX_STAGE], block.bindings[FRAGMENT_STAGE]);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderUniformBlock {
@@ -382,6 +435,16 @@ pub struct ShaderUniformBlock {
 
 //==============================================================================
 /// 샘플러 유니폼 하나.
+///
+/// # 예제
+/// 견주며 읽는 그림자 지도
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderSampler};
+/// use vanilla::graphicsdevice::TextureShape;
+///
+/// let sampler = ShaderSampler { name: String::from("shadowMap"), shape: TextureShape::Flat, component: ShaderComponent::Float, is_compare: true, count: 1, is_array: false, slots: [None, Some(2)] };
+/// assert!(sampler.is_compare);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderSampler {
@@ -403,6 +466,15 @@ pub struct ShaderSampler {
 
 //==============================================================================
 /// 정점 속성 하나.
+///
+/// # 예제
+/// 글이 자리를 정하지 않은 속성
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderAttribute, ShaderComponent, ShaderValueType};
+///
+/// let attribute = ShaderAttribute { name: String::from("vertexPosition"), value_type: ShaderValueType { component: ShaderComponent::Float, column_count: 1, row_count: 3 }, location: 0, source_location: None };
+/// assert_eq!(attribute.location, 0);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderAttribute {
@@ -418,6 +490,15 @@ pub struct ShaderAttribute {
 
 //==============================================================================
 /// 조각 출력 하나.
+///
+/// # 예제
+/// 둘째 색 판에 내는 정수
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderOutput, ShaderValueType};
+///
+/// let output = ShaderOutput { name: String::from("lineId"), location: 1, value_type: ShaderValueType { component: ShaderComponent::Uint, column_count: 1, row_count: 4 }, count: 1 };
+/// assert_eq!(output.value_type.component, ShaderComponent::Uint);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderOutput {
@@ -433,6 +514,15 @@ pub struct ShaderOutput {
 
 //==============================================================================
 /// 백엔드가 알아야 할 셰이더의 쓰임. (셰이더가 실제로 지나는 코드만 본다)
+///
+/// # 예제
+/// 깊이를 쓰는 셰이더
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::ShaderFeatures;
+///
+/// let features = ShaderFeatures { writes_fragment_depth: true, ..ShaderFeatures::default() };
+/// assert!(!features.uses_discard);
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderFeatures {
@@ -473,6 +563,30 @@ pub enum ShaderUniformLocation {
 
 //==============================================================================
 /// 짝 하나의 되비추기 자료. (GraphicsDevice 의 프로그램 물음에 백엔드가 답할 것 모두, 셰이더가 쓰지 않는 것은 없다)
+///
+/// # 예제
+/// 그림자 블록에 유니폼 쓰기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderLooseBlock, ShaderReflection, ShaderUniform, ShaderUniformPlace, ShaderValueType};
+/// use vanilla::graphicsdevice::UniformValue;
+///
+/// let reflection = ShaderReflection {
+/// 	loose_blocks: [None, Some(ShaderLooseBlock { byte_count: 16, binding: 0 })],
+/// 	uniforms: vec![ShaderUniform {
+/// 		name: String::from("opacity"),
+/// 		value_type: ShaderValueType { component: ShaderComponent::Float, column_count: 1, row_count: 1 },
+/// 		count: 1,
+/// 		is_array: false,
+/// 		places: [None, Some(ShaderUniformPlace { byte_offset: 4, array_stride: 16, matrix_stride: 0 })],
+/// 	}],
+/// 	..ShaderReflection::default()
+/// };
+/// let mut fragment_bytes = [0u8; 16];
+/// let location = reflection.find_uniform("opacity").unwrap();
+/// assert_eq!(reflection.write_uniform([&mut [], &mut fragment_bytes], location, UniformValue::Float(1, &[0.5])), [false, true]);
+/// assert_eq!(fragment_bytes[4..8], 0.5f32.to_le_bytes());
+/// assert!(reflection.find_uniform("missing").is_none());
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShaderReflection {
@@ -619,6 +733,16 @@ impl ShaderReflection {
 
 //==============================================================================
 /// 덧붙인 셰이더의 갈래. (머리말의 'DirectX 12 의 변형')
+///
+/// # 예제
+/// 점을 그리는 변형이 있는지 보기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderTarget, ShaderVariant, ShaderVariantKind};
+///
+/// let point = ShaderVariant { kind: ShaderVariantKind::PointQuads, integer_attributes: Vec::new(), vertex: vec![1], fragment: None };
+/// let code = ShaderCode { target: ShaderTarget::Dxil, vertex: vec![2], fragment: vec![3], variants: vec![point] };
+/// assert!(code.variants.iter().any(|variant| variant.kind == ShaderVariantKind::PointQuads));
+/// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShaderVariantKind {
@@ -639,6 +763,15 @@ impl ShaderVariantKind {
 
 //==============================================================================
 /// 짝에 덧붙인 셰이더 하나.
+///
+/// # 예제
+/// 정수로 받는 관절 번호의 변형
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderVariant, ShaderVariantKind};
+///
+/// let variant = ShaderVariant { kind: ShaderVariantKind::IntegerAttributes, integer_attributes: vec![String::from("vertexJoints")], vertex: vec![1], fragment: None };
+/// assert_eq!(variant.integer_attributes, ["vertexJoints"]);
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderVariant {
@@ -654,6 +787,15 @@ pub struct ShaderVariant {
 
 //==============================================================================
 /// 표적 하나로 옮긴 두 단계. (MSL 은 UTF-8 글, DXIL 은 담는 통째의 바이트, SPIR-V 는 리틀 엔디언 32 비트 낱말들)
+///
+/// # 예제
+/// MSL 의 글로 읽기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderTarget};
+///
+/// let code = ShaderCode { target: ShaderTarget::Msl, vertex: b"vertex".to_vec(), fragment: b"fragment".to_vec(), variants: Vec::new() };
+/// assert_eq!(std::str::from_utf8(&code.vertex), Ok("vertex"));
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderCode {
@@ -678,6 +820,18 @@ impl ShaderCode {
 	///
 	/// # 돌려줌
 	/// 정점과 조각. 맞는 변형을 굽지 않았으면 까닭과 할 일.
+	///
+	/// # 예제
+	/// 관절 번호를 16 비트 정수로 넣는 파이프라인의 정점 셰이더 고르기
+	/// ```rust
+	/// use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderTarget, ShaderVariant, ShaderVariantKind};
+	///
+	/// let joint = ShaderVariant { kind: ShaderVariantKind::IntegerAttributes, integer_attributes: vec![String::from("vertexJoints")], vertex: vec![1], fragment: None };
+	/// let code = ShaderCode { target: ShaderTarget::Dxil, vertex: vec![2], fragment: vec![3], variants: vec![joint] };
+	/// assert_eq!(code.find_stages(&["vertexJoints"], false).unwrap(), [&[1u8][..], &[3u8][..]]);
+	/// assert_eq!(code.find_stages(&[], false).unwrap(), [&[2u8][..], &[3u8][..]]);
+	/// assert!(code.find_stages(&[], true).is_err());
+	/// ```
 	//==============================================================================
 	pub fn find_stages(&self, integer_attributes: &[&str], is_point: bool) -> Result<[&[u8]; 2], String> {
 		if self.target != ShaderTarget::Dxil || (integer_attributes.is_empty() && !is_point) {
@@ -711,6 +865,14 @@ impl ShaderCode {
 ///
 /// # 돌려줌
 /// 상수의 비트.
+///
+/// # 예제
+/// 1280 x 720 의 뷰포트에 처음부터 그리는 점
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::write_point_constants;
+///
+/// assert_eq!(write_point_constants([1280.0, 720.0], 0, 0), [1280.0f32.to_bits(), 720.0f32.to_bits(), 0, 0]);
+/// ```
 //==============================================================================
 pub fn write_point_constants(viewport_size: [f32; 2], first_vertex: i32, instance_index: i32) -> [u32; 4] {
 	[viewport_size[0].to_bits(), viewport_size[1].to_bits(), first_vertex as u32, instance_index as u32]
@@ -718,6 +880,16 @@ pub fn write_point_constants(viewport_size: [f32; 2], first_vertex: i32, instanc
 
 //==============================================================================
 /// 짝 하나의 내용 모두. (굽는 도구가 쓰고, 찾는 쪽이 받는다)
+///
+/// # 예제
+/// 꾸러미에서 꺼낸 짝에서 표적의 글 찾기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderPackPair, ShaderTarget};
+///
+/// fn find_code(pair: &ShaderPackPair, target: ShaderTarget) -> Option<&ShaderCode> {
+/// 	pair.code_list.iter().find(|code| code.target == target)
+/// }
+/// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderPackPair {
@@ -735,6 +907,16 @@ pub struct ShaderPackPair {
 
 //==============================================================================
 /// 꾸러미에 적힌 짝 하나. (목록의 줄, 내용은 아직 읽지 않았다)
+///
+/// # 예제
+/// 표적을 굽지 않은 짝 세기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderPack, ShaderTarget};
+///
+/// fn count_missing(pack: &ShaderPack, target: ShaderTarget) -> usize {
+/// 	pack.list_entries().iter().filter(|entry| !entry.target_list.contains(&target)).count()
+/// }
+/// ```
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct ShaderPackEntry {
@@ -806,6 +988,21 @@ impl PackSource {
 
 //==============================================================================
 /// 구운 꾸러미 하나. (열 때 목록만 읽는다)
+///
+/// # 예제
+/// 꾸러미를 열어 두 글의 해시로 찾기
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{read_sha256, ShaderCode, ShaderPack, ShaderTarget};
+///
+/// fn find_code(pack: &ShaderPack, vertex_source: &str, fragment_source: &str) -> Result<Option<ShaderCode>, String> {
+/// 	match pack.find(&read_sha256(vertex_source.as_bytes()), &read_sha256(fragment_source.as_bytes())) {
+/// 		Some(entry) => pack.read_code(entry, ShaderTarget::Dxil),
+/// 		None => Ok(None),
+/// 	}
+/// }
+///
+/// assert!(ShaderPack::from_bytes(vec![0; 64]).is_err());
+/// ```
 //==============================================================================
 pub struct ShaderPack {
 	source: PackSource,

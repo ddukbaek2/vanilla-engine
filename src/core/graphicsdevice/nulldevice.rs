@@ -90,7 +90,22 @@ impl NullMemory {
 }
 
 //==============================================================================
-/// 빈 장치.
+/// 빈 장치. (GPU 없이 모든 부름에 말이 되는 답을 준다, 그리지 않고 읽으면 0 이다)
+/// - 백엔드가 없는 기계에서 게임의 흐름을 돌리거나, 감싸서 부르는 차례를 보는 시험을 지을 때 쓴다.
+///
+/// # 예제
+/// GPU 없이 자원의 꼴을 묻기
+/// ```rust
+/// use vanilla::graphicsdevice::{GraphicsDevice, NullDevice, TextureFormat};
+///
+/// let device = NullDevice::new(4);
+/// assert_eq!(device.get_name(), "null");
+/// assert!(device.read_format_support(TextureFormat::Rgba16Float).is_render_target);
+/// let mut pixels = [9u8; 16];
+/// device.begin_frame([2, 2]).unwrap();
+/// device.read_target(None, 0, [0, 0, 2, 2], TextureFormat::Rgba8Unorm, &mut pixels).unwrap();
+/// assert_eq!(pixels, [0; 16]);
+/// ```
 //==============================================================================
 pub struct NullDevice {
 	limits: DeviceLimits,
@@ -104,6 +119,9 @@ impl NullDevice {
 	///
 	/// # 인자
 	/// - `screen_sample_count`: 화면의 표본 수. (받는 수 가운데 이것을 넘지 않는 것, 2 보다 작으면 1)
+	///
+	/// # 돌려줌
+	/// 빈 장치. (한도와 형식은 흔한 데스크탑 GPU 의 값이다)
 	//==============================================================================
 	pub fn new(screen_sample_count: u32) -> NullDevice {
 		let sample_count = SAMPLE_COUNT_LIST.into_iter().find(|sample_count| *sample_count <= screen_sample_count).unwrap_or(1);

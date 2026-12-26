@@ -402,9 +402,12 @@ pub fn take_user_changed() -> bool {
 | `read_pack_file` | 기기의 애셋 묶음에서 파일을 읽는다. |
 | `read_languages`, `read_save_directory`, `convert_local_time`, `take_user_changed` | 언어, 저장 폴더, 시간대, 사용자 바뀜. |
 
-## 6. 화면 (OpenGL 컨텍스트)
+## 6. 화면 (OpenGL 컨텍스트나 그래픽 장치)
 
-`create_screen` 은 `PlatformGraphicSource::OpenGl` 에 함수 찾개를 담아 돌려준다. 이름을 주면 주소를 돌려주는 함수이고, 없는 함수는 널을 준다. 엔진은 그래픽을 지을 때 한 번만 묻는다. 다른 그래픽 백엔드가 늘면 `PlatformGraphicSource` 의 값이 는다.
+`create_screen` 은 그리는 데 쓸 것을 `PlatformGraphicSource` 로 돌려준다. 둘 가운데 하나다.
+
+- `PlatformGraphicSource::OpenGl`: OpenGL 의 함수 찾개. 이름을 주면 주소를 돌려주는 함수이고, 없는 함수는 널을 준다. 엔진은 그래픽을 지을 때 한 번만 묻는다. 이 문서의 크레이트가 이것이다.
+- `PlatformGraphicSource::Device`: 플랫폼이 지은 그래픽 장치. OpenGL 이 없는 기기에서 쓴다. 장치는 `GraphicsDevice` 트레이트를 구현한 것이고, 짓는 법과 약속은 [external-graphics-device.md](external-graphics-device.md) 에 있다. 화면은 장치가 프레임을 닫으며 넘기므로 `present_screen` 은 `Ok(())` 만 돌려주면 된다. 아래에서 크기와 배율의 줄은 이쪽에도 같고, 컨텍스트와 0 번 프레임버퍼의 줄은 OpenGL 에만 해당한다.
 
 지킬 것은 다음과 같다.
 
@@ -580,7 +583,7 @@ cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_e
 
 ### 14.3 엔진 저장소의 컴파일과 의존 검사
 
-엔진 저장소에서 `tools/checkexternalplatform.sh` 를 돌린다. 두 가지를 본다.
+엔진 저장소에서 `tools/checkexternalplatform.sh` 를 돌린다. 네 가지를 본다. 앞의 둘이 이 갈래의 것이고, 셋째와 넷째는 엔진 밖의 크레이트가 그래픽 장치를 끼우는 두 길(데스크탑의 `install_graphics_device`, 이 갈래의 `PlatformGraphicSource::Device`)을 실제로 돌린다.
 
 1. 바깥 cfg 로 윈도우 대상에서 컴파일된다. (`cargo check --target x86_64-pc-windows-msvc --no-default-features`, 윈도우 대상은 데스크탑 윈도우 코드가 딸려 오기 쉬워 표본으로 쓴다)
 2. 바깥 cfg 의 의존 목록(`cargo tree`)에 winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows 가 없다. 맥, 윈도우, 리눅스 세 대상에서 본다. cfg 를 주지 않은 맥에는 그 의존이 있어야 검사가 헛돌지 않은 것이다.
@@ -608,7 +611,7 @@ cargo test --test externalplatform --config 'build.rustflags=["--cfg","vanilla_e
 | `Engine::run` 이 `Err` 로 끝나고 까닭에 `install_external_platform` 이 있다 | 플랫폼을 끼우지 않았거나 `Engine::new` 와 다른 스레드에서 끼웠다 | 시작 파일에서 `Engine::new` 앞, 같은 스레드에서 끼운다. |
 | `install_external_platform` 이 없다는 컴파일 오류 | cfg `vanilla_external_platform` 을 켜지 않은 빌드다 | `.cargo/config.toml` 의 `rustflags` 를 본다. 대상 폴더를 지우고 다시 짓는다. |
 | 오류 글에 "플랫폼 ... 이 화면을 만들지 못했다" | `create_screen` 이 `Err` 를 돌려줬다 | `Err` 의 까닭 글이 그대로 붙는다. 컨텍스트 만들기가 실패한 까닭을 본다. |
-| "OpenGL 3.3 코어가 없다" | 걸어 둔 컨텍스트가 3.3 코어 미만이다 | `open_screen` 에서 3.3 코어 프로필을 청한다. |
+| "OpenGL 3.3 코어가 없다" | 걸어 둔 컨텍스트가 3.3 코어 미만이다 | `open_screen` 에서 3.3 코어 프로필을 청한다. OpenGL 이 없는 기기면 `PlatformGraphicSource::Device` 로 장치를 준다. |
 | 화면이 검게 나오거나 한쪽 구석에만 나온다 | 0 번 프레임버퍼가 화면이 아니다 | 6 절의 함수 셋 감싸기, 또는 `read_screen_state` 의 크기가 실제 화면과 다르다. |
 | 3D 물체의 앞뒤가 틀리거나 마스크가 듣지 않는다 | 화면에 깊이나 스텐실 버퍼가 없거나 모자란다 | 깊이 24 비트, 스텐실 8 비트로 만든다. |
 | 게임이 늘 같은 크기로 그려진다 | 크기가 바뀌었는데 `ScreenChanged` 를 내지 않았다 | `poll_events` 에서 크기를 견줘 내거나 기기 사건에서 낸다. |

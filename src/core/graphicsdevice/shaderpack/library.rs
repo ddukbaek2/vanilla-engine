@@ -11,6 +11,17 @@ use std::path::{Path, PathBuf};
 
 //==============================================================================
 /// 백엔드 하나가 쓰는 꾸러미의 모음.
+///
+/// # 예제
+/// 꾸러미가 없으면 무엇을 해야 하는지 말한다
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderTarget};
+///
+/// // No baker, so only the added packs are searched. (ShaderPackLibrary::new follows the environment variables)
+/// let library = ShaderPackLibrary::new_with_baker(ShaderTarget::Dxil, None, std::env::temp_dir());
+/// let error = library.find("water", "#version 300 es", "#version 300 es").unwrap_err();
+/// assert!(error.contains("water") && error.contains("shaderbaker"));
+/// ```
 //==============================================================================
 pub struct ShaderPackLibrary {
 	target: ShaderTarget,

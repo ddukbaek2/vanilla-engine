@@ -119,6 +119,7 @@ cargo run --release --example modelviewer
 - 기술 노트와 성능: <https://vanillapunch.com/docs/vanilla-engine/guide/technical-notes/>
 - 외부 의존성: <https://vanillapunch.com/docs/vanilla-engine/guide/dependencies/>
 - 구조 설계: <https://vanillapunch.com/docs/vanilla-engine/guide/architecture/> 와 [ARCHITECTURE.md](ARCHITECTURE.md)
+- 엔진 밖에서 끼우기: [새 기기의 플랫폼](docs/platform/external-platform.md), [OpenGL 이 아닌 그래픽 장치](docs/platform/external-graphics-device.md)
 - 업데이트 기록: [UPDATE.md](UPDATE.md)
 
 ## 링크

@@ -1,7 +1,8 @@
 //==============================================================================
 //! 검사 장치. (아무 그래픽 장치나 감싸, 넘기기 앞에 트레이트의 약속을 본다, 네이티브만)
 //! - OpenGL 은 약속을 어겨도 봐주는 것이 많다. 그림이 같은 것만으로는 앞단이 약속을 지키는지 모르므로, Metal 과 DirectX 12 가 요구하는 만큼 여기서 엄하게 본다. 기준은 mod.rs 와 types.rs 의 설명이다.
-//! - 데스크탑에서 VANILLA_GRAPHICS_DEVICE_CHECK=1 로 켠다. 끼운 장치(VANILLA_GRAPHICS_DEVICE 가 opengl-explicit 이나 null)에만 걸린다. 켜지 않으면 감싸지 않으므로 드는 값이 없다.
+//! - 환경 변수 VANILLA_GRAPHICS_DEVICE_CHECK=1 로 켠다. 끼운 장치에만 걸린다. (install_graphics_device 와 PlatformGraphicSource::Device 로 끼운 것, VANILLA_GRAPHICS_DEVICE 의 opengl-explicit 과 null) 켜지 않으면 감싸지 않으므로 드는 값이 없다.
+//! - 새 백엔드는 두 가지로 쓴다. 제 시험에서는 CheckDevice::new 로 감싸 엔진 없이 부르는 차례를 짜고, 게임을 돌릴 때는 환경 변수로 켠다.
 //! - 본 것은 둘로 가른다.
 //!   - 어긋남: 약속을 어긴 부름. 시험(CheckDevice::new)에서는 그 자리에서 멈추고, 예제를 돌릴 때(CheckDevice::new_reporting)는 같은 글을 한 번만 표준 오류에 적고 센다. 어긋난 부름도 장치에 그대로 넘긴다.
 //!   - 주의: 약속을 어긴 것은 아니지만 백엔드가 알아야 하거나 백엔드마다 결과가 갈릴 수 있는 것. 정해지지 않은 내용을 읽거나 이어 그리는 것, 조각 셰이더의 출력이 없는 색 판, 빈 유닛을 읽는 것, 지은 종류와 다른 쓰임으로 거는 버퍼, 아직 도는 프레임이 읽는 돌려 쓰는 버퍼, 블록에 맞지 않는 압축 텍스처의 크기, 못 하는 기기가 있는 읽기의 형식이다. 멈추지 않고 적고 센다.
@@ -78,7 +79,19 @@ pub(crate) fn take_check_log() -> (Vec<String>, Vec<String>) {
 type Finding = (String, &'static str, String);
 
 //==============================================================================
-/// 검사 장치.
+/// 검사 장치. (아무 장치나 감싸, 넘기기 앞에 GraphicsDevice 의 약속을 본다)
+/// - 어긋남은 약속을 어긴 부름이고, 주의는 백엔드마다 결과가 갈릴 수 있어 알리기만 하는 것이다. 느리니 검증할 때만 쓴다.
+///
+/// # 예제
+/// 패스를 열지 않고 그리는 실수 잡기
+/// ```rust
+/// use vanilla::graphicsdevice::{CheckDevice, DrawCall, GraphicsDevice, NullDevice};
+///
+/// let device = CheckDevice::new(Box::new(NullDevice::new(1)));
+/// let draw_call = DrawCall { is_indexed: false, first: 0, count: 3, instance_count: 1 };
+/// let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.draw(&draw_call)));
+/// assert!(result.is_err());
+/// ```
 //==============================================================================
 pub struct CheckDevice {
 	inner: Box<dyn GraphicsDevice>,
@@ -93,6 +106,9 @@ impl CheckDevice {
 	///
 	/// # 인자
 	/// - `inner`: 감쌀 장치.
+	///
+	/// # 돌려줌
+	/// 검사 장치. (어긋난 부름에서 약속과 자원의 이름을 담아 멈춘다)
 	//==============================================================================
 	pub fn new(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
 		CheckDevice::new_with_mode(inner, true)
@@ -103,6 +119,9 @@ impl CheckDevice {
 	///
 	/// # 인자
 	/// - `inner`: 감쌀 장치.
+	///
+	/// # 돌려줌
+	/// 검사 장치. (어긋난 것을 표준 오류에 적고 그대로 넘기며, 버릴 때 끝까지 본 수를 적는다)
 	//==============================================================================
 	pub fn new_reporting(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
 		CheckDevice::new_with_mode(inner, false)
