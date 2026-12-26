@@ -13,7 +13,9 @@ use crate::memory::BufferSlice;
 use crate::pipeline::{count_color_attachments, SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT};
 use crate::quads::{Quad, QuadKind};
 use crate::texture::TargetAttachment;
+use crate::worker::log_build;
 use std::rc::Rc;
+use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::{write_point_constants, FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
 use windows::Win32::Foundation::RECT;
@@ -137,8 +139,8 @@ pub(crate) struct PassState {
 	texture_choice_list: Vec<TextureChoice>,
 	uniform_buffer_list: Vec<Option<UniformBufferChoice>>,
 	constant_attribute_list: [[f32; 4]; CONSTANT_ATTRIBUTE_COUNT],
-	/// 고정 정점 속성을 올린 자리와 그 차례.
-	constant_attribute_slice: Option<(BufferSlice, u64)>,
+	/// 고정 정점 속성을 올린 자리와 그 차례와 올린 값.
+	constant_attribute_slice: Option<(BufferSlice, u64, [[f32; 4]; CONSTANT_ATTRIBUTE_COUNT])>,
 	/// 정점 버퍼의 보기를 모으는 자리. (그리기마다 메모리를 새로 받지 않게 돌려 쓴다)
 	view_scratch: Vec<D3D12_VERTEX_BUFFER_VIEW>,
 	viewport: Option<[i32; 4]>,
@@ -498,7 +500,13 @@ impl DeviceState {
 				};
 				let empty_layout = crate::vertexinput::VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
-				self.pipelines.select(&descriptor, label, program, layout)?
+				let start_instant = Instant::now();
+				let (selected, is_ready) = self.pipelines.select(&descriptor, label, program, layout)?;
+				if !is_ready {
+					self.stall_count += 1;
+					log_build("파이프라인", label, start_instant);
+				}
+				selected
 			}
 		};
 		self.pass.pipeline = Some(selected);
@@ -743,7 +751,7 @@ impl DeviceState {
 		let bound = &mut self.pass.bound;
 		// SAFETY: 상태 객체와 서명은 GPU 가 다 쓸 때까지 산다. (지우면 무덤이 쥔다)
 		unsafe {
-			if bound.pipeline.as_ref().is_none_or(|bound_pipeline| !Rc::ptr_eq(&bound_pipeline.root, &pipeline.root)) {
+			if bound.pipeline.as_ref().is_none_or(|bound_pipeline| !std::sync::Arc::ptr_eq(&bound_pipeline.root, &pipeline.root)) {
 				list.set_root_signature(&pipeline.root.signature);
 				bound.parameter_table = [0; ROOT_PARAMETER_COUNT];
 			}
@@ -809,13 +817,22 @@ impl DeviceState {
 			});
 		}
 		if pipeline.has_constant_attribute {
-			let is_uploaded = pass.constant_attribute_slice.as_ref().is_some_and(|(_, upload_serial)| *upload_serial == serials[0]);
-			if !is_uploaded {
-				let bytes: Vec<u8> = pass.constant_attribute_list.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
-				let slice = self.buffers.transient.upload(&bytes, serials).unwrap_or_else(|error| panic!("{}", error));
-				pass.constant_attribute_slice = Some((slice, serials[0]));
+			// 셰이더의 구운 자리로 옮겨 놓는다. (프로그램마다 고른 자리가 달라도 대개 값이 같아 다시 올리지 않는다)
+			let mut value_list = [[0.0, 0.0, 0.0, 1.0]; CONSTANT_ATTRIBUTE_COUNT];
+			if let Some(program) = self.program_table.get(pipeline.descriptor.program.read_index()).and_then(|record| record.find_ready()) {
+				for binding in &program.attribute_list {
+					if let (Some(value), Some(chosen_value)) = (value_list.get_mut(binding.baked_location as usize), pass.constant_attribute_list.get(binding.location as usize)) {
+						*value = *chosen_value;
+					}
+				}
 			}
-			if let Some((slice, _)) = &pass.constant_attribute_slice {
+			let is_uploaded = pass.constant_attribute_slice.as_ref().is_some_and(|(_, upload_serial, uploaded_list)| *upload_serial == serials[0] && *uploaded_list == value_list);
+			if !is_uploaded {
+				let bytes: Vec<u8> = value_list.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
+				let slice = self.buffers.transient.upload(&bytes, serials).unwrap_or_else(|error| panic!("{}", error));
+				pass.constant_attribute_slice = Some((slice, serials[0], value_list));
+			}
+			if let Some((slice, _, _)) = &pass.constant_attribute_slice {
 				view_list.push(D3D12_VERTEX_BUFFER_VIEW { BufferLocation: slice.read_address(), SizeInBytes: (CONSTANT_ATTRIBUTE_COUNT * 16) as u32, StrideInBytes: 0 });
 			}
 		}

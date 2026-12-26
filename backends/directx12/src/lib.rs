@@ -15,7 +15,8 @@
 //! descriptors.rs  서술자. (보기를 짓는 곳, 셰이더가 보는 고리와 표의 기억)
 //! vertexinput.rs  버퍼와 정점 묶음
 //! texture.rs      텍스처, 샘플러, 표면, 판에 붙은 것, 하위 자원마다의 상태
-//! program.rs      구운 셰이더 찾기, 유니폼
+//! builder.rs      구운 셰이더 찾기, 파이프라인 미리 짓기
+//! program.rs      프로그램과 유니폼
 //! pipeline.rs     뿌리 서명과 파이프라인 상태
 //! pass.rs         패스 여닫기, 그리기 앞에 바뀐 것 걸기, 점 펼치기
 //! copy.rs         올리기, 옮기기, 풀기, 읽기, 밉맵
@@ -82,6 +83,7 @@
 //==============================================================================
 #![cfg(target_os = "windows")]
 
+mod builder;
 mod bytes;
 mod commandlist;
 mod commands;

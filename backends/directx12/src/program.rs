@@ -1,14 +1,15 @@
 //==============================================================================
-//! 프로그램. (구운 셰이더 찾기, 유니폼의 그림자 블록, 이름 물음)
-//! - 두 글의 해시로 꾸러미(ShaderPackLibrary)에서 DXIL 과 되비추기 자료를 찾는다. DXIL 은 이미 지은 것이라 여기서 컴파일하는 것이 없다. 시간이 드는 것은 파이프라인 짓기다. (pipeline.rs)
-//! - 맡기기(is_deferred)는 꾸러미에서 읽고 푸는 것까지 일꾼이 한다. 그래서 개발 때 그 자리에서 굽는 시간도 그리는 스레드를 막지 않는다.
+//! 프로그램. (유니폼의 그림자 블록, 이름 물음)
+//! - 셰이더를 찾고 짓는 것은 builder.rs 다. 맡기기(is_deferred)는 꾸러미에서 읽고 푸는 것까지 일꾼이 한다. 그래서 개발 때 그 자리에서 굽는 시간도 그리는 스레드를 막지 않는다.
 //! - 느슨한 유니폼은 단계마다의 블록 바이트에 적어 두고, 바뀐 블록만 그리기 앞에 고리 버퍼로 올린다.
 //==============================================================================
 use crate::memory::BufferSlice;
-use crate::worker::BuildSlot;
+use crate::worker::{log_build, BuildSlot};
 use std::sync::Arc;
-use vanilla::graphicsdevice::shaderpack::{ShaderAttribute, ShaderCode, ShaderComponent, ShaderPackLibrary, ShaderReflection, ShaderTarget, ShaderUniformLocation, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE, VERTEX_STAGE};
+use std::time::Instant;
+use vanilla::graphicsdevice::shaderpack::{ShaderAttribute, ShaderCode, ShaderComponent, ShaderPackPair, ShaderReflection, ShaderTarget, ShaderUniformLocation, ShaderUniformPlace, ShaderValueType, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::{PipelineDescriptor, ProgramDescriptor, TextureShape, UniformValue};
+use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
 
 /// 유니폼 자리의 번호에서 샘플러를 가르는 비트.
 const SAMPLER_LOCATION_BIT: u32 = 1 << 31;
@@ -20,27 +21,34 @@ const CONTAINER_MARK: &[u8; 4] = b"DXBC";
 /// 찾은 셰이더. (뒤 스레드에서 넘어온다)
 #[derive(Clone)]
 pub(crate) struct BuiltShader {
+	/// 정점과 조각 글의 해시. (같으면 같은 셰이더다)
+	pub(crate) hashes: [SourceHash; 2],
 	pub(crate) reflection: Arc<ShaderReflection>,
 	pub(crate) code: Arc<ShaderCode>,
+	/// 꾸러미에 적힌 파이프라인. (일꾼에게 맡겨 둔 것)
+	pub(crate) pipeline_list: Arc<[Arc<BuildSlot<ID3D12PipelineState>>]>,
 }
 
-/// 찾기의 결과.
-pub(crate) type BuildResult = Result<BuiltShader, String>;
+impl BuiltShader {
+	//==============================================================================
+	/// 꾸러미에 적힌 파이프라인까지 다 지었는지. (짓지 못한 것도 끝난 것이다, 그릴 때 까닭을 준다)
+	//==============================================================================
+	fn has_pipelines(&self) -> bool {
+		self.pipeline_list.iter().all(|pipeline| pipeline.is_finished())
+	}
+}
 
 //==============================================================================
-/// 두 글로 찾기. (끝날 때까지 기다린다, 어느 스레드에서나)
+/// 짝에서 DXIL 꺼내기.
 ///
 /// # 인자
-/// - `library`: 꾸러미의 모음.
 /// - `label`: 프로그램의 이름.
-/// - `vertex_source`: 정점 셰이더의 글. (GLSL ES 3.00)
-/// - `fragment_source`: 조각 셰이더의 글.
+/// - `pair`: 꾸러미에서 읽은 짝. (DXIL 을 꺼낸다)
 ///
 /// # 돌려줌
-/// 찾은 셰이더. 꾸러미에 없거나 DXIL 이 아니면 까닭.
+/// DXIL. 없거나 검증된 것이 아니면 까닭.
 //==============================================================================
-pub(crate) fn find_shader(library: &ShaderPackLibrary, label: &str, vertex_source: &str, fragment_source: &str) -> BuildResult {
-	let mut pair = library.find(label, vertex_source, fragment_source)?;
+pub(crate) fn find_code(label: &str, pair: &mut ShaderPackPair) -> Result<ShaderCode, String> {
 	let code_index = pair.code_list.iter().position(|code| code.target == ShaderTarget::Dxil).ok_or_else(|| format!("프로그램 '{}' 의 꾸러미에 DXIL 이 없습니다.", label))?;
 	let code = pair.code_list.swap_remove(code_index);
 	for (stage_name, bytes) in [("정점", &code.vertex), ("조각", &code.fragment)] {
@@ -49,7 +57,7 @@ pub(crate) fn find_shader(library: &ShaderPackLibrary, label: &str, vertex_sourc
 			return Err(format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더가 검증된 DXIL 이 아닙니다. tools/shaderbaker 로 꾸러미를 다시 굽습니다.", label, stage_name));
 		}
 	}
-	Ok(BuiltShader { reflection: Arc::new(pair.reflection), code: Arc::new(code) })
+	Ok(code)
 }
 
 /// 프로그램의 샘플러 하나. (배열은 원소마다 하나)
@@ -139,7 +147,7 @@ pub(crate) struct Program {
 /// 프로그램의 상태.
 pub(crate) enum ProgramState {
 	/// 맡긴 채다.
-	Building(Arc<BuildSlot<BuildResult>>),
+	Building(Arc<BuildSlot<BuiltShader>>),
 	/// 다 지었다.
 	Ready(Box<Program>),
 }
@@ -160,7 +168,7 @@ impl ProgramRecord {
 	//==============================================================================
 	/// 짓기 시작한 프로그램의 기억.
 	//==============================================================================
-	pub(crate) fn new(descriptor: &ProgramDescriptor, slot: Arc<BuildSlot<BuildResult>>) -> ProgramRecord {
+	pub(crate) fn new(descriptor: &ProgramDescriptor, slot: Arc<BuildSlot<BuiltShader>>) -> ProgramRecord {
 		let copy_list = |list: &[(&str, u32)]| list.iter().map(|(name, number)| (String::from(*name), *number)).collect();
 		ProgramRecord { label: String::from(descriptor.label), state: ProgramState::Building(slot), attribute_location_list: copy_list(descriptor.attribute_locations), uniform_block_list: copy_list(descriptor.uniform_blocks), waiting_pipeline_list: Vec::new() }
 	}
@@ -172,12 +180,33 @@ impl ProgramRecord {
 		let ProgramState::Building(slot) = &self.state else {
 			return Ok(());
 		};
-		let mut program = Program::new(slot.wait()?, &self.attribute_location_list);
+		let start_instant = Instant::now();
+		let is_waited = !slot.is_finished();
+		let shader = slot.wait()?;
+		if is_waited {
+			log_build("맡긴 셰이더", &self.label, start_instant);
+		}
+		let mut program = Program::new(shader, &self.attribute_location_list);
 		for (block_name, block_binding) in &self.uniform_block_list {
 			program.set_uniform_block(block_name, *block_binding);
 		}
 		self.state = ProgramState::Ready(Box::new(program));
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 맡긴 짓기가 끝났는지. (기다리지 않는다)
+	/// - 꾸러미에 적힌 파이프라인까지 다 지어야 끝난 것이다. 그래서 로딩 동안 끝나기를 기다린 게임은 처음 그릴 때 서지 않는다. 먼저 끝내면(finish) 셰이더만 기다리고 나머지는 뒤에서 이어 짓는다.
+	//==============================================================================
+	pub(crate) fn is_built(&self) -> bool {
+		match &self.state {
+			ProgramState::Building(slot) => {
+				slot.find_result().is_some_and(|result| result.map_or(true, |shader| shader.has_pipelines()))
+			}
+			ProgramState::Ready(_) => {
+				true
+			}
+		}
 	}
 
 	//==============================================================================
@@ -214,7 +243,7 @@ impl ProgramRecord {
 //==============================================================================
 /// 속성의 열 하나.
 //==============================================================================
-fn create_attribute_binding(attribute: &ShaderAttribute, attribute_index: usize, location: u32, column: u32) -> AttributeBinding {
+pub(crate) fn create_attribute_binding(attribute: &ShaderAttribute, attribute_index: usize, location: u32, column: u32) -> AttributeBinding {
 	AttributeBinding { location: location + column, baked_location: attribute.location + column, matrix_place: (attribute.value_type.column_count > 1).then_some((attribute.location, column)), attribute_index, component: attribute.value_type.component }
 }
 

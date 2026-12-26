@@ -1,23 +1,24 @@
 //==============================================================================
 //! 파이프라인과 뿌리 서명. (짓기와 기억)
 //! - 뿌리 서명은 되비추기 자료로 짓는다. (shaderpack.rs 의 머리말) 단계마다 텍스처의 표와 샘플러의 표가 하나씩이고, 샘플러 유니폼마다 범위 하나다. 유니폼 블록은 주소를 바로 건다. 꼴이 같은 프로그램은 서명을 나눠 쓴다.
-//! - 트레이트의 PipelineDescriptor 를 열쇠로 기억한다. 도형의 이어짐만 다른 것은 상태 객체를 나눠 쓴다.
-//! - 짓기는 PipelinePlan 하나에 모두 담아 넘긴다. 어느 스레드에서나 지을 수 있어, prepare_pipeline 은 일꾼에게 맡기고 set_pipeline 은 그 자리에서 짓거나 맡긴 것이 끝나기를 기다린다.
+//! - 트레이트의 PipelineDescriptor 를 열쇠로 고른 것(SelectedPipeline)을 기억한다. 상태 객체는 번호 없는 꼴(PipelineShape)마다 하나이고 ShaderBuilder 가 든다. 도형의 이어짐처럼 상태 객체에 들지 않는 것만 다른 것은 나눠 쓴다.
+//! - 짓기는 PipelinePlan 하나에 모두 담아 넘긴다. 어느 스레드에서나 지을 수 있어, 꾸러미에 적힌 것(ShaderPipeline)과 prepare_pipeline 은 일꾼에게 맡긴다. set_pipeline 은 이미 있으면 그대로 쓰고, 짓는 중이면 그것만 기다리고, 없으면 그 자리에서 짓는다.
 //! - 앞면의 방향은 RenderState 와 반대로 건다. 구운 정점 셰이더가 끝에서 y 를 뒤집기 때문이다.
-//! - 셰이더의 속성 가운데 정점 묶음에 없는 자리는 고정 값의 버퍼에서 읽는다. 그 버퍼는 묶음의 칸 다음 번호에 걸음 0 으로 건다.
+//! - 셰이더의 속성 가운데 정점 묶음에 없는 자리는 고정 값의 버퍼에서 읽는다. 그 버퍼는 묶음의 칸 다음 번호에 걸음 0 으로 걸고, 값은 구운 자리의 차례로 놓는다. (프로그램이 고른 자리가 꼴에 들지 않게)
 //! - 점은 점마다 사각형 하나를 인스턴스로 펼치는 변형으로 그린다. 그래서 정점마다의 속성도 인스턴스마다 넘어가게 짓는다.
 //==============================================================================
 use crate::format::{find_format_set, is_alpha_ignored, read_alpha_blend_factor, read_blend_operation, read_color_blend_factor, read_compare_function, read_stencil_operation, read_topology, read_vertex_format};
-use crate::memory::{explain, set_label, take_result, Graveyard, Retired};
-use crate::program::Program;
+use crate::builder::ShaderBuilder;
+use crate::memory::{explain, set_label, take_result};
+use crate::program::{create_attribute_binding, AttributeBinding, BuiltShader, Program};
 use crate::quicktable::QuickTable;
 use crate::vertexinput::VertexLayout;
-use crate::worker::{BuildSlot, WorkerPool};
+use crate::worker::BuildPriority;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::Arc;
-use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderComponent, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
-use vanilla::graphicsdevice::{BlendFactor, BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, TargetSignature, TextureFormat, Topology, VertexFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderComponent, ShaderPipeline, ShaderReflection, SourceHash, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
+use vanilla::graphicsdevice::{BlendFactor, BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, VertexFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -30,7 +31,7 @@ const RECENT_PIPELINE_COUNT: usize = 4;
 
 /// 뿌리 서명의 꼴. (같으면 나눠 쓴다)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct RootKey {
+pub(crate) struct RootKey {
 	/// 단계마다 느슨한 유니폼 블록의 자리.
 	loose_blocks: [Option<u32>; 2],
 	/// 이름 있는 블록마다 두 단계의 자리.
@@ -38,6 +39,20 @@ struct RootKey {
 	/// 단계마다 샘플러의 자리와 수.
 	samplers: [Vec<(u32, u32)>; 2],
 	is_point: bool,
+}
+
+impl RootKey {
+	//==============================================================================
+	/// 셰이더의 되비추기 자료로 꼴 정하기.
+	//==============================================================================
+	pub(crate) fn new(reflection: &ShaderReflection, is_point: bool) -> RootKey {
+		RootKey {
+			loose_blocks: [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| reflection.loose_blocks[stage].map(|block| block.binding)),
+			blocks: reflection.blocks.iter().map(|block| block.bindings).collect(),
+			samplers: [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| reflection.samplers.iter().filter_map(|sampler| sampler.slots[stage].map(|slot| (slot, sampler.count))).collect()),
+			is_point,
+		}
+	}
 }
 
 /// 뿌리 서명 하나와 인자의 자리.
@@ -77,7 +92,7 @@ impl RootLayout {
 	//==============================================================================
 	/// 꼴대로 짓기.
 	//==============================================================================
-	fn new(device: &ID3D12Device, key: &RootKey) -> Result<RootLayout, String> {
+	pub(crate) fn new(device: &ID3D12Device, key: &RootKey) -> Result<RootLayout, String> {
 		let visibility_list = [D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL];
 		// 텍스처는 정점 space0, 조각 space2. 유니폼 블록은 정점 space1, 조각 space3.
 		let create_ranges = |stage: usize, kind: D3D12_DESCRIPTOR_RANGE_TYPE| -> Vec<D3D12_DESCRIPTOR_RANGE> { key.samplers[stage].iter().map(|(slot, count)| D3D12_DESCRIPTOR_RANGE { RangeType: kind, NumDescriptors: *count, BaseShaderRegister: *slot, RegisterSpace: stage as u32 * 2, OffsetInDescriptorsFromTableStart: *slot }).collect() };
@@ -127,12 +142,13 @@ fn create_block_parameter(binding: u32, stage: usize, visibility: D3D12_SHADER_V
 }
 
 /// 정점 속성 하나의 읽기.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct AttributePlan {
 	/// 의미의 이름. (0 으로 끝난다)
 	semantic_name: String,
 	semantic_index: u32,
-	format: DXGI_FORMAT,
+	/// DXGI_FORMAT 의 값.
+	format: i32,
 	buffer_slot: u32,
 	byte_offset: u32,
 	is_per_instance: bool,
@@ -140,6 +156,7 @@ struct AttributePlan {
 
 /// 정점 묶음을 읽는 법.
 struct VertexPlan {
+	/// 속성. (의미의 이름의 차례)
 	attribute_list: Vec<AttributePlan>,
 	/// 정수로 넣는 실수 속성의 이름.
 	integer_attribute_list: Vec<String>,
@@ -148,16 +165,49 @@ struct VertexPlan {
 	has_constant_attribute: bool,
 }
 
-/// 파이프라인 상태를 짓는 데 드는 것 모두. (다른 스레드로 넘긴다)
-struct PipelinePlan {
-	label: String,
-	signature: ID3D12RootSignature,
-	code: Arc<ShaderCode>,
-	integer_attribute_list: Vec<String>,
+/// 파이프라인의 꼴. (같으면 상태 객체 하나를 나눠 쓴다)
+/// - 번호(손잡이)가 없다. 그래서 프로그램을 지우고 다시 지어도, 꾸러미를 보고 프로그램보다 먼저 지은 것도 같은 꼴이다.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineShape {
+	/// 정점과 조각 글의 해시.
+	hashes: [SourceHash; 2],
 	attribute_list: Vec<AttributePlan>,
+	integer_attribute_list: Vec<String>,
+	/// 고정 상태. (상태 객체에 들지 않는 차이는 지운 것)
 	state: RenderState,
 	target: TargetSignature,
-	has_alpha_factor: bool,
+}
+
+impl PipelineShape {
+	//==============================================================================
+	/// 판의 꼴.
+	//==============================================================================
+	pub(crate) fn get_target(&self) -> &TargetSignature {
+		&self.target
+	}
+
+	//==============================================================================
+	/// 점을 그리는지.
+	//==============================================================================
+	pub(crate) fn is_point(&self) -> bool {
+		self.state.topology == Topology::Points
+	}
+
+	//==============================================================================
+	/// 색의 섞기 인자로 섞기 색의 색과 알파를 함께 쓰는지. (옛 GPU 는 받지 않는다)
+	//==============================================================================
+	pub(crate) fn mixes_constant_factors(&self) -> bool {
+		self.state.blend.as_ref().is_some_and(|blend| read_constant_uses(blend) == (true, true))
+	}
+}
+
+/// 파이프라인 상태를 짓는 데 드는 것 모두. (다른 스레드로 넘긴다)
+pub(crate) struct PipelinePlan {
+	pub(crate) label: String,
+	pub(crate) signature: ID3D12RootSignature,
+	pub(crate) code: Arc<ShaderCode>,
+	pub(crate) shape: PipelineShape,
+	pub(crate) has_alpha_factor: bool,
 }
 
 /// 상태 객체 하나에 드는 것. (프로그램의 것과 장치가 스스로 그리는 네모의 것이 같이 쓴다)
@@ -316,14 +366,14 @@ fn describe_rasterizer(state: &RenderState, target: &TargetSignature) -> D3D12_R
 //==============================================================================
 /// 계획대로 파이프라인 짓기. (어느 스레드에서나)
 //==============================================================================
-fn build_pipeline(device: &ID3D12Device, plan: &PipelinePlan) -> PipelineResult {
-	let is_point = plan.state.topology == Topology::Points;
-	let integer_attribute_list: Vec<&str> = plan.integer_attribute_list.iter().map(String::as_str).collect();
-	let [vertex_code, fragment_code] = plan.code.find_stages(&integer_attribute_list, is_point).map_err(|error| format!("DirectX 12 장치: 프로그램 '{}' 의 파이프라인을 짓지 못했습니다. {}", plan.label, error))?;
-	let element_list: Vec<D3D12_INPUT_ELEMENT_DESC> = plan.attribute_list.iter().map(|attribute| D3D12_INPUT_ELEMENT_DESC {
+pub(crate) fn build_pipeline(device: &ID3D12Device, plan: &PipelinePlan) -> PipelineResult {
+	let shape = &plan.shape;
+	let integer_attribute_list: Vec<&str> = shape.integer_attribute_list.iter().map(String::as_str).collect();
+	let [vertex_code, fragment_code] = plan.code.find_stages(&integer_attribute_list, shape.is_point()).map_err(|error| format!("DirectX 12 장치: 프로그램 '{}' 의 파이프라인을 짓지 못했습니다. {}", plan.label, error))?;
+	let element_list: Vec<D3D12_INPUT_ELEMENT_DESC> = shape.attribute_list.iter().map(|attribute| D3D12_INPUT_ELEMENT_DESC {
 		SemanticName: PCSTR(attribute.semantic_name.as_ptr()),
 		SemanticIndex: attribute.semantic_index,
-		Format: attribute.format,
+		Format: DXGI_FORMAT(attribute.format),
 		InputSlot: attribute.buffer_slot,
 		AlignedByteOffset: attribute.byte_offset,
 		InputSlotClass: if attribute.is_per_instance { D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA } else { D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA },
@@ -335,11 +385,11 @@ fn build_pipeline(device: &ID3D12Device, plan: &PipelinePlan) -> PipelineResult 
 		vertex_code,
 		fragment_code,
 		element_list: &element_list,
-		blend: describe_blend(&plan.state, &plan.target, plan.has_alpha_factor),
-		rasterizer: describe_rasterizer(&plan.state, &plan.target),
-		depth_stencil: describe_depth_stencil(&plan.state),
-		topology_type: if plan.state.topology == Topology::Lines { D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE },
-		target: &plan.target,
+		blend: describe_blend(&shape.state, &shape.target, plan.has_alpha_factor),
+		rasterizer: describe_rasterizer(&shape.state, &shape.target),
+		depth_stencil: describe_depth_stencil(&shape.state),
+		topology_type: if shape.state.topology == Topology::Lines { D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE },
+		target: &shape.target,
 	})
 }
 
@@ -347,29 +397,31 @@ fn build_pipeline(device: &ID3D12Device, plan: &PipelinePlan) -> PipelineResult 
 /// 셰이더의 속성과 정점 묶음의 꼴을 맞대기.
 ///
 /// # 인자
-/// - `program`: 다 지은 프로그램.
-/// - `layout`: 묶음의 꼴.
+/// - `reflection`: 되비추기 자료.
+/// - `binding_list`: 셰이더의 속성마다의 자리.
+/// - `source_list`: 묶음의 속성. (자리는 binding_list 의 location 과 같은 것이다)
+/// - `buffer_layout_list`: 묶음의 칸마다의 걸음.
 /// - `is_point`: 점을 그리는지. (모든 속성이 인스턴스마다 넘어간다)
 //==============================================================================
-fn plan_vertex_input(program: &Program, layout: &VertexLayout, is_point: bool) -> VertexPlan {
-	let mut plan = VertexPlan { attribute_list: Vec::with_capacity(program.attribute_list.len()), integer_attribute_list: Vec::new(), stride_list: layout.buffer_layout_list.iter().map(|buffer_layout| buffer_layout.stride).collect(), has_constant_attribute: false };
-	for binding in &program.attribute_list {
+fn plan_vertex_input(reflection: &ShaderReflection, binding_list: &[AttributeBinding], source_list: &[VertexAttribute], buffer_layout_list: &[VertexBufferLayout], is_point: bool) -> VertexPlan {
+	let mut plan = VertexPlan { attribute_list: Vec::with_capacity(binding_list.len()), integer_attribute_list: Vec::new(), stride_list: buffer_layout_list.iter().map(|buffer_layout| buffer_layout.stride).collect(), has_constant_attribute: false };
+	for binding in binding_list {
 		let (semantic_name, semantic_index) = match binding.matrix_place {
 			Some((location, column)) => (format!("TEXCOORD{}_\0", location), column),
 			None => (String::from("TEXCOORD\0"), binding.baked_location),
 		};
-		let Some(attribute) = layout.attribute_list.iter().find(|attribute| attribute.location == binding.location) else {
+		let Some(attribute) = source_list.iter().find(|attribute| attribute.location == binding.location) else {
 			plan.has_constant_attribute = true;
 			let format = match binding.component {
 				ShaderComponent::Int => DXGI_FORMAT_R32G32B32A32_SINT,
 				ShaderComponent::Uint | ShaderComponent::Bool => DXGI_FORMAT_R32G32B32A32_UINT,
 				ShaderComponent::Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
 			};
-			plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format, buffer_slot: layout.buffer_layout_list.len() as u32, byte_offset: binding.location * 16, is_per_instance: is_point });
+			plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: format.0, buffer_slot: buffer_layout_list.len() as u32, byte_offset: binding.baked_location * 16, is_per_instance: is_point });
 			continue;
 		};
 		if attribute.format == VertexFormat::Uscaled16x4 && binding.component == ShaderComponent::Float {
-			let name = &program.shader.reflection.attributes[binding.attribute_index].name;
+			let name = &reflection.attributes[binding.attribute_index].name;
 			if !plan.integer_attribute_list.contains(name) {
 				plan.integer_attribute_list.push(name.clone());
 			}
@@ -379,17 +431,50 @@ fn plan_vertex_input(program: &Program, layout: &VertexLayout, is_point: bool) -
 			// 걸음 0 은 GL 에서 빈틈없이 이어진 속성이다.
 			*stride = attribute.format.read_byte_count();
 		}
-		let is_per_instance = is_point || layout.buffer_layout_list[attribute.buffer_slot as usize].is_per_instance;
-		plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: read_vertex_format(attribute.format), buffer_slot: attribute.buffer_slot, byte_offset: attribute.offset, is_per_instance });
+		let is_per_instance = is_point || buffer_layout_list[attribute.buffer_slot as usize].is_per_instance;
+		plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: read_vertex_format(attribute.format).0, buffer_slot: attribute.buffer_slot, byte_offset: attribute.offset, is_per_instance });
 	}
+	plan.attribute_list.sort_by(|left, right| (&left.semantic_name, left.semantic_index).cmp(&(&right.semantic_name, right.semantic_index)));
+	plan.integer_attribute_list.sort();
 	plan
+}
+
+//==============================================================================
+/// 꼴 짓기. (고정 상태에서 이 판과 셰이더에 뜻이 없는 것을 지운다)
+//==============================================================================
+fn describe_pipeline(shader: &BuiltShader, vertex_plan: VertexPlan, state: &RenderState, target: &TargetSignature) -> PipelineShape {
+	let output_mask = shader.reflection.outputs.iter().fold(0u32, |mask, output| mask | ((1u32 << output.count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) - 1) << output.location.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) as u8;
+	let has_stencil = target.depth_stencil.is_some_and(TextureFormat::has_stencil);
+	let state = RenderState {
+		color_attachment_mask: state.color_attachment_mask & output_mask,
+		depth: state.depth.filter(|_| target.depth_stencil.is_some()),
+		stencil: state.stencil.filter(|_| has_stencil),
+		is_alpha_to_coverage: state.is_alpha_to_coverage && target.sample_count > 1,
+		topology: if state.topology == Topology::TriangleStrip { Topology::Triangles } else { state.topology },
+		..*state
+	};
+	PipelineShape { hashes: shader.hashes, attribute_list: vertex_plan.attribute_list, integer_attribute_list: vertex_plan.integer_attribute_list, state, target: *target }
+}
+
+//==============================================================================
+/// 꾸러미에 적힌 파이프라인의 꼴. (그릴 때 고른 것과 같은 꼴이 나온다)
+///
+/// # 인자
+/// - `shader`: 찾은 셰이더.
+/// - `pipeline`: 적힌 것. (속성의 자리가 구운 자리다)
+/// - `screen_target`: 이 장치의 화면의 꼴.
+//==============================================================================
+pub(crate) fn describe_packed_pipeline(shader: &BuiltShader, pipeline: &ShaderPipeline, screen_target: &TargetSignature) -> PipelineShape {
+	let binding_list: Vec<AttributeBinding> = shader.reflection.attributes.iter().enumerate().flat_map(|(attribute_index, attribute)| (0..u32::from(attribute.value_type.column_count)).map(move |column| create_attribute_binding(attribute, attribute_index, attribute.location, column))).collect();
+	let vertex_plan = plan_vertex_input(&shader.reflection, &binding_list, &pipeline.attributes, &pipeline.layouts, pipeline.state.topology == Topology::Points);
+	describe_pipeline(shader, vertex_plan, &pipeline.state, if pipeline.is_screen { screen_target } else { &pipeline.target })
 }
 
 /// 고른 파이프라인. (그리기 앞에 거는 것 모두)
 pub(crate) struct SelectedPipeline {
 	pub(crate) descriptor: PipelineDescriptor,
 	pub(crate) pipeline: ID3D12PipelineState,
-	pub(crate) root: Rc<RootLayout>,
+	pub(crate) root: Arc<RootLayout>,
 	pub(crate) topology: D3D_PRIMITIVE_TOPOLOGY,
 	/// 묶음의 칸마다의 걸음. (고정 값의 버퍼는 그다음 번호다)
 	pub(crate) stride_list: Vec<u32>,
@@ -402,18 +487,24 @@ pub(crate) struct SelectedPipeline {
 	pub(crate) is_point: bool,
 }
 
-/// 파이프라인의 기억.
+/// 고른 파이프라인의 기억. (상태 객체는 ShaderBuilder 가 든다)
 pub(crate) struct PipelineCache {
-	device: ID3D12Device,
-	graveyard: Rc<Graveyard>,
-	has_alpha_factor: bool,
-	root_table: std::collections::HashMap<RootKey, Rc<RootLayout>>,
+	builder: Arc<ShaderBuilder>,
 	selected_table: QuickTable<PipelineDescriptor, Rc<SelectedPipeline>>,
 	/// 가까이 고른 것들. (그리기마다 몇 개를 번갈아 고르는 흔한 때에, 큰 열쇠를 해시하지 않고 견주기만 한다)
 	recent_list: [Option<Rc<SelectedPipeline>>; RECENT_PIPELINE_COUNT],
 	/// 다음에 덮을 칸.
 	recent_index: usize,
-	state_table: QuickTable<PipelineDescriptor, Arc<BuildSlot<PipelineResult>>>,
+}
+
+//==============================================================================
+/// 색의 섞기 인자로 섞기 색의 알파를 바로 받는지. (D3D12_BLEND_ALPHA_FACTOR, 없으면 섞기 색의 네 채널에 알파를 담아 건다)
+//==============================================================================
+pub(crate) fn supports_alpha_factor(device: &ID3D12Device) -> bool {
+	let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+	// SAFETY: 물음의 구조체와 크기가 맞다. (모르는 물음이면 실패한다)
+	let result = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut options).cast(), std::mem::size_of_val(&options) as u32) };
+	result.is_ok() && options.AlphaBlendFactorSupported.as_bool()
 }
 
 //==============================================================================
@@ -428,11 +519,8 @@ impl PipelineCache {
 	//==============================================================================
 	/// 빈 기억.
 	//==============================================================================
-	pub(crate) fn new(device: &ID3D12Device, graveyard: Rc<Graveyard>) -> PipelineCache {
-		let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
-		// SAFETY: 물음의 구조체와 크기가 맞다. (모르는 물음이면 실패한다)
-		let result = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut options).cast(), std::mem::size_of_val(&options) as u32) };
-		PipelineCache { device: device.clone(), graveyard, has_alpha_factor: result.is_ok() && options.AlphaBlendFactorSupported.as_bool(), root_table: std::collections::HashMap::new(), selected_table: QuickTable::default(), recent_list: [const { None }; RECENT_PIPELINE_COUNT], recent_index: 0, state_table: QuickTable::default() }
+	pub(crate) fn new(builder: Arc<ShaderBuilder>) -> PipelineCache {
+		PipelineCache { builder, selected_table: QuickTable::default(), recent_list: [const { None }; RECENT_PIPELINE_COUNT], recent_index: 0 }
 	}
 
 	//==============================================================================
@@ -450,127 +538,77 @@ impl PipelineCache {
 	}
 
 	//==============================================================================
-	/// 프로그램의 뿌리 서명. (같은 꼴이 있으면 그것)
-	//==============================================================================
-	fn find_root(&mut self, program: &Program, is_point: bool) -> Result<Rc<RootLayout>, String> {
-		let reflection = &program.shader.reflection;
-		let key = RootKey {
-			loose_blocks: [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| reflection.loose_blocks[stage].map(|block| block.binding)),
-			blocks: reflection.blocks.iter().map(|block| block.bindings).collect(),
-			samplers: [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| reflection.samplers.iter().filter_map(|sampler| sampler.slots[stage].map(|slot| (slot, sampler.count))).collect()),
-			is_point,
-		};
-		if let Some(root) = self.root_table.get(&key) {
-			return Ok(root.clone());
-		}
-		let root = Rc::new(RootLayout::new(&self.device, &key)?);
-		self.root_table.insert(key, root.clone());
-		Ok(root)
-	}
-
-	//==============================================================================
-	/// 파이프라인 상태의 자리. (없으면 짓기를 시작한다)
+	/// 미리 짓기. (일꾼에게 맡기고 돌아온다, 짓지 못한 까닭은 고를 때 준다)
 	///
 	/// # 인자
 	/// - `descriptor`: 파이프라인.
 	/// - `label`: 프로그램의 이름.
 	/// - `program`: 다 지은 프로그램.
 	/// - `layout`: 정점 묶음의 꼴.
-	/// - `worker`: 맡길 일꾼. (None 이면 그 자리에서 짓는다)
 	//==============================================================================
-	fn open_state(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, worker: Option<&mut WorkerPool>) -> Result<Arc<BuildSlot<PipelineResult>>, String> {
-		let output_mask = program.shader.reflection.outputs.iter().fold(0u32, |mask, output| mask | ((1u32 << output.count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) - 1) << output.location.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) as u8;
-		let mut key = *descriptor;
-		let has_stencil = key.target.depth_stencil.is_some_and(TextureFormat::has_stencil);
-		key.state.color_attachment_mask &= output_mask;
-		key.state.depth = key.state.depth.filter(|_| key.target.depth_stencil.is_some());
-		key.state.stencil = key.state.stencil.filter(|_| has_stencil);
-		if key.state.topology == Topology::TriangleStrip {
-			key.state.topology = Topology::Triangles;
+	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) {
+		if self.selected_table.contains_key(descriptor) {
+			return;
 		}
-		if let Some(slot) = self.state_table.get(&key) {
-			return Ok(slot.clone());
-		}
-		let is_point = key.state.topology == Topology::Points;
-		let vertex_plan = plan_vertex_input(program, layout, is_point);
-		let plan = PipelinePlan {
-			label: String::from(label),
-			signature: self.find_root(program, is_point)?.signature.clone(),
-			code: program.shader.code.clone(),
-			integer_attribute_list: vertex_plan.integer_attribute_list,
-			attribute_list: vertex_plan.attribute_list,
-			state: key.state,
-			target: key.target,
-			has_alpha_factor: self.has_alpha_factor,
-		};
-		let slot = BuildSlot::new();
-		self.state_table.insert(key, slot.clone());
-		match worker {
-			Some(worker) => {
-				let (worker_slot, device) = (slot.clone(), self.device.clone());
-				worker.run(move || {
-					let device = device;
-					worker_slot.finish(build_pipeline(&device, &plan));
-				});
-			}
-			None => {
-				slot.finish(build_pipeline(&self.device, &plan));
-			}
-		}
-		Ok(slot)
-	}
-
-	//==============================================================================
-	/// 미리 짓기. (일꾼에게 맡기고 돌아온다, 짓지 못한 까닭은 고를 때 준다)
-	//==============================================================================
-	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, worker: &mut WorkerPool) {
-		if !self.selected_table.contains_key(descriptor) {
-			let _ = self.open_state(descriptor, label, program, layout, Some(worker));
+		let vertex_plan = plan_program_input(program, layout, descriptor);
+		if let Ok(slot) = self.builder.open_pipeline(label, &program.shader, describe_pipeline(&program.shader, vertex_plan, &descriptor.state, &descriptor.target)) {
+			self.builder.workers.add(slot, BuildPriority::Requested);
 		}
 	}
 
 	//==============================================================================
-	/// 그릴 파이프라인 짓기. (맡긴 것이 있으면 끝나기를 기다린다)
+	/// 그릴 파이프라인 고르기. (이미 지었으면 그대로 쓰고, 일꾼이 짓는 중이면 끝나기를 기다리고, 아니면 그 자리에서 짓는다)
+	///
+	/// # 인자
+	/// - `descriptor`: 파이프라인.
+	/// - `label`: 프로그램의 이름.
+	/// - `program`: 다 지은 프로그램.
+	/// - `layout`: 정점 묶음의 꼴.
+	///
+	/// # 돌려줌
+	/// 고른 것과, 이미 지어져 있었는지. 짓지 못하면 까닭.
 	//==============================================================================
-	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<Rc<SelectedPipeline>, String> {
+	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<(Rc<SelectedPipeline>, bool), String> {
 		let state = &descriptor.state;
+		let has_alpha_factor = self.builder.has_alpha_factor;
 		let (reads_constant_alpha, reads_constant_color) = state.blend.as_ref().map_or((false, false), read_constant_uses);
-		if reads_constant_alpha && reads_constant_color && !self.has_alpha_factor {
+		if reads_constant_alpha && reads_constant_color && !has_alpha_factor {
 			return Err(format!("DirectX 12 장치: 프로그램 '{}' 의 섞기가 색의 인자로 ConstantColor 와 ConstantAlpha 를 함께 씁니다. 이 GPU 는 둘을 함께 받지 않습니다. (WebGL 도 받지 않습니다) 하나로 맞춥니다.", label));
 		}
-		let pipeline = self.open_state(descriptor, label, program, layout, None)?.wait()?;
 		let is_point = state.topology == Topology::Points;
-		let vertex_plan = plan_vertex_input(program, layout, is_point);
+		let mut vertex_plan = plan_program_input(program, layout, descriptor);
+		let (stride_list, has_constant_attribute) = (std::mem::take(&mut vertex_plan.stride_list), vertex_plan.has_constant_attribute);
+		let slot = self.builder.open_pipeline(label, &program.shader, describe_pipeline(&program.shader, vertex_plan, state, &descriptor.target))?;
+		let is_ready = slot.is_finished();
 		let selected = Rc::new(SelectedPipeline {
 			descriptor: *descriptor,
-			pipeline,
-			root: self.find_root(program, is_point)?,
+			pipeline: slot.wait()?,
+			root: self.builder.find_root(&program.shader, is_point)?,
 			topology: read_topology(state.topology),
-			stride_list: vertex_plan.stride_list,
+			stride_list,
 			instance_slot_list: layout.buffer_layout_list.iter().map(|buffer_layout| buffer_layout.is_per_instance).collect(),
-			has_constant_attribute: vertex_plan.has_constant_attribute,
-			is_blend_alpha_spread: reads_constant_alpha && !self.has_alpha_factor,
+			has_constant_attribute,
+			is_blend_alpha_spread: reads_constant_alpha && !has_alpha_factor,
 			is_point,
 		});
 		self.selected_table.insert(*descriptor, selected.clone());
-		Ok(selected)
+		Ok((selected, is_ready))
 	}
 
 	//==============================================================================
-	/// 지운 프로그램의 파이프라인 놓기. (상태 객체는 GPU 가 다 쓴 뒤에 놓는다)
+	/// 지운 프로그램의 것 잊기. (지은 상태 객체는 남아, 같은 셰이더를 다시 지으면 그대로 쓴다)
 	//==============================================================================
-	pub(crate) fn forget_program(&mut self, program: ProgramHandle, serial: u64) {
+	pub(crate) fn forget_program(&mut self, program: ProgramHandle) {
 		self.recent_list = [const { None }; RECENT_PIPELINE_COUNT];
-		let graveyard = &self.graveyard;
-		self.selected_table.retain(|descriptor, selected| {
-			let is_kept = descriptor.program != program;
-			if !is_kept {
-				graveyard.bury(serial, Retired::Pipeline(selected.pipeline.clone()));
-			}
-			is_kept
-		});
-		self.state_table.retain(|key, _| key.program != program);
+		self.selected_table.retain(|descriptor, _| descriptor.program != program);
 	}
+}
+
+//==============================================================================
+/// 그릴 파이프라인의 정점 입력. (프로그램이 고른 자리로 묶음의 속성을 찾는다)
+//==============================================================================
+fn plan_program_input(program: &Program, layout: &VertexLayout, descriptor: &PipelineDescriptor) -> VertexPlan {
+	plan_vertex_input(&program.shader.reflection, &program.attribute_list, &layout.attribute_list, &layout.buffer_layout_list, descriptor.state.topology == Topology::Points)
 }
 
 #[cfg(test)]

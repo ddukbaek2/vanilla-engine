@@ -53,8 +53,6 @@ pub(crate) fn set_label(object: &ID3D12Object, label: &str) {
 pub(crate) enum Retired {
 	/// 자원과 그 자리. (자원을 놓은 뒤에 자리가 빈다)
 	Resource(ID3D12Resource, Option<HeapLease>),
-	/// 파이프라인.
-	Pipeline(ID3D12PipelineState),
 	/// 서술자 더미.
 	DescriptorHeap(ID3D12DescriptorHeap),
 	/// GPU 의 힙에 둔 버퍼의 한 구간.

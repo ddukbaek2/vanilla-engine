@@ -1,5 +1,5 @@
 //==============================================================================
-//! 장치만의 시험. (맡긴 짓기, 까닭의 글, GPU 시간, 화면, 지운 자원, 모자란 서술자 더미, 늘지 않는 메모리, 한도와 형식)
+//! 장치만의 시험. (맡긴 짓기, 꾸러미로 미리 짓기, 까닭의 글, GPU 시간, 화면, 지운 자원, 모자란 서술자 더미, 늘지 않는 메모리, 한도와 형식)
 //! - 셰이더는 기준 폴더의 꾸러미에 있는 장면의 것만 쓴다. (이 기계에는 굽는 도구가 없다)
 //==============================================================================
 #![cfg(target_os = "windows")]
@@ -8,8 +8,9 @@ mod common;
 use common::*;
 use std::time::{Duration, Instant};
 use testscenes::painter::*;
-use testscenes::{create_state, select_pipeline, to_bytes, IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
-use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackLibrary, ShaderPackPair, ShaderReflection, ShaderTarget};
+use testscenes::{create_state, find_reference_folder, select_pipeline, to_bytes, IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
+use vanilla::graphics3d::stencilstate::CompareFunction;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackLibrary, ShaderPackPair, ShaderPipeline, ShaderReflection, ShaderTarget};
 use vanilla::graphicsdevice::*;
 use vanilla_directx12::DirectX12Device;
 
@@ -79,6 +80,113 @@ fn deferred_programs_build_in_the_background() {
 	assert!(device.is_program_built(abandoned));
 	assert!(device.finish_program(abandoned).is_err());
 	device.end_frame().expect("프레임");
+}
+
+//==============================================================================
+/// 미리 짓기의 시험이 그릴 고정 상태. (알파로 섞는 띠와, 깊이를 보고 뒷면을 버리는 것)
+//==============================================================================
+fn list_ahead_states() -> [RenderState; 2] {
+	let blend = BlendState { color: [BlendFactor::SourceAlpha, BlendFactor::OneMinusSourceAlpha], alpha: [BlendFactor::One, BlendFactor::OneMinusSourceAlpha], operation: [BlendOperation::Add; 2] };
+	let state = RenderState { color_attachment_mask: 1, ..create_state() };
+	[RenderState { blend: Some(blend), topology: Topology::TriangleStrip, ..state }, RenderState { depth: Some((CompareFunction::LessEqual, true)), ..state }]
+}
+
+//==============================================================================
+/// 기준 폴더의 꾸러미에서 한 짝을 꺼내 파이프라인을 적은 꾸러미. (판 하나, 다른 기계의 화면, 이 GPU 가 받지 않는 판 둘에 고정 상태 둘씩)
+//==============================================================================
+fn create_ahead_library(is_build_ahead: bool) -> ShaderPackLibrary {
+	let source_pack = ShaderPack::open(&find_reference_folder().join("dxil.shaderpack")).expect("꾸러미");
+	let entry = source_pack.find(&read_sha256(VERTEX_SOURCE.as_bytes()), &read_sha256(COLOR_SOURCE.as_bytes())).expect("짝");
+	let mut pair = source_pack.read_pair(entry).expect("짝");
+	let mut signature = TargetSignature { depth_stencil: Some(TextureFormat::Depth24), ..TargetSignature::EMPTY };
+	signature.colors[0] = Some(TextureFormat::Rgba16Float);
+	let mut screen_signature = TargetSignature { depth_stencil: Some(TextureFormat::Depth24), sample_count: 8, ..TargetSignature::EMPTY };
+	screen_signature.colors[0] = Some(TextureFormat::Rgb8Unorm);
+	let mut strange_signature = signature;
+	strange_signature.colors[1] = Some(TextureFormat::Rgb32Float);
+	// 셰이더의 색(자리 1)은 묶음에 없어 고정 값에서 읽는다.
+	let attributes = vec![VertexAttribute { location: 0, buffer_slot: 0, format: VertexFormat::Float3, offset: 0 }];
+	let layouts = vec![VertexBufferLayout { stride: 12, is_per_instance: false }];
+	pair.pipelines = list_ahead_states().into_iter().flat_map(|state| {
+		let target_list = [(false, signature), (true, screen_signature), (false, TargetSignature { sample_count: 32, ..signature }), (false, strange_signature)];
+		target_list.map(|(is_screen, target)| ShaderPipeline { attributes: attributes.clone(), layouts: layouts.clone(), state, target, is_screen })
+	}).collect();
+	let mut library = ShaderPackLibrary::new_with_baker(ShaderTarget::Dxil, None, std::env::temp_dir());
+	library.add_pack(ShaderPack::from_bytes(write_shader_pack("시험", &[pair])).expect("꾸러미"));
+	library.set_build_ahead(is_build_ahead);
+	library
+}
+
+//==============================================================================
+/// 판과 화면에 두 고정 상태로 그려 가운데 화소 읽기.
+//==============================================================================
+fn draw_ahead_picture(device: &DirectX12Device, program: ProgramHandle) -> [[u8; 4]; 2] {
+	let painter = Painter::new(device);
+	let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba16Float], Some(TextureFormat::Depth24));
+	let vertex_list = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, 1.0, 0.0], [1.0f32, 1.0, 0.0]].concat();
+	let buffer = device.create_buffer(&BufferDescriptor::new_filled("정점", BufferKind::Vertex, BufferUpdate::Rarely, &to_bytes(&vertex_list))).expect("버퍼");
+	let vertex_input = device.create_vertex_input(&VertexInputDescriptor { attributes: &[VertexAttribute { location: 0, buffer_slot: 0, format: VertexFormat::Float3, offset: 0 }], layouts: &[VertexBufferLayout { stride: 12, is_per_instance: false }], buffers: &[(buffer, 0)], index: None }).expect("정점 묶음");
+	device.begin_frame([SIZE, SIZE]).expect("프레임");
+	let pixel_list = [Some(target), None].map(|target| {
+		painter.begin_pass(target, LoadAction::Clear, [0.0, 0.0, 1.0, 1.0]);
+		for (index, state) in list_ahead_states().into_iter().enumerate().rev() {
+			device.set_pipeline(&PipelineDescriptor { program, vertex_layout: device.read_vertex_layout(vertex_input), state, target: device.read_target_signature(target) }).expect("파이프라인");
+			device.set_vertex_input(Some(vertex_input));
+			device.set_constant_attribute(1, [index as f32, 1.0 - index as f32, 0.0, 0.5]);
+			device.set_viewport(FULL_RECT);
+			device.write_uniform(program, &device.find_uniform(program, "transform").expect("유니폼"), UniformValue::Float(4, &[1.0, 1.0, 0.0, 0.0]));
+			device.draw(&DrawCall { is_indexed: false, first: 0, count: if index == 0 { 4 } else { 3 }, instance_count: 1 });
+		}
+		device.end_pass();
+		read_pixel(device, target, [4, 4])
+	});
+	device.end_frame().expect("프레임");
+	assert_eq!(device.get_monitor().read_error_count(), 0, "GPU 나 검사 층의 오류");
+	pixel_list
+}
+
+//==============================================================================
+/// 꾸러미에 적힌 파이프라인은 프로그램보다 먼저 지어지고, 그것을 고를 때 그리는 스레드가 서지 않는다. 이 GPU 가 받지 않는 판의 것은 건너뛴다.
+//==============================================================================
+#[test]
+fn packed_pipelines_are_ready_before_the_first_draw() {
+	let _turn = take_turn();
+	if open_reference().is_none() {
+		return;
+	}
+	let describe = |is_deferred| ProgramDescriptor { label: "미리 짓기", vertex_source: VERTEX_SOURCE, fragment_source: COLOR_SOURCE, attribute_locations: &[], uniform_blocks: &[], is_deferred };
+	let plain = create_device();
+	let expected_pixels = draw_ahead_picture(&plain, plain.create_program(&describe(false)).expect("프로그램"));
+	assert_eq!(expected_pixels, [[128, 128, 0, 191]; 2], "빨강 위에 초록이 반쯤 섞인다");
+	assert_eq!(plain.read_stall_count(), 4, "적은 것이 없으면 처음 그릴 때 짓는다");
+	drop(plain);
+
+	let device = DirectX12Device::new_with_library(create_ahead_library(true)).expect("장치");
+	device.wait_for_builds();
+	assert_eq!(device.read_pipeline_count(), 4, "이 GPU 가 받지 않는 판의 것은 건너뛴다");
+	let program = device.create_program(&describe(false)).expect("프로그램");
+	assert_eq!(draw_ahead_picture(&device, program), expected_pixels);
+	// 지우고 다시 지어도 지은 것을 쓴다.
+	device.delete_program(program);
+	let program = device.create_program(&describe(false)).expect("프로그램");
+	assert_eq!(draw_ahead_picture(&device, program), expected_pixels);
+	assert_eq!((device.read_stall_count(), device.read_pipeline_count()), (0, 4));
+	drop(device);
+
+	// 켤 때부터 짓지 않게 하면 프로그램을 지을 때 짓기 시작한다. 맡긴 프로그램은 적힌 파이프라인까지 지어야 끝난 것이다.
+	let device = DirectX12Device::new_with_library(create_ahead_library(false)).expect("장치");
+	device.wait_for_builds();
+	assert_eq!(device.read_pipeline_count(), 0, "게임이 짓기 전에는 짓지 않는다");
+	let program = device.create_program(&describe(true)).expect("맡기기");
+	let start = Instant::now();
+	while !device.is_program_built(program) {
+		assert!(start.elapsed() < Duration::from_secs(60), "끝나지 않는다");
+		std::thread::yield_now();
+	}
+	assert_eq!(device.read_pipeline_count(), 4);
+	device.finish_program(program).expect("끝내기");
+	assert_eq!(draw_ahead_picture(&device, program), expected_pixels);
+	assert_eq!(device.read_stall_count(), 0);
 }
 
 //==============================================================================

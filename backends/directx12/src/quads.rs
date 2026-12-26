@@ -9,6 +9,9 @@ use crate::commands::CommandStream;
 use crate::descriptors::{Descriptor, DescriptorTables, TableKey};
 use crate::pipeline::{create_plain_blend, create_root_signature, create_state, StateParts};
 use crate::quicktable::QuickTable;
+use crate::worker::{log_build, BuildPriority, BuildSlot, WorkerPool};
+use std::sync::Arc;
+use std::time::Instant;
 use vanilla::graphicsdevice::TargetSignature;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -112,7 +115,7 @@ struct QuadKey {
 pub(crate) struct QuadRenderer {
 	device: ID3D12Device,
 	signature: ID3D12RootSignature,
-	pipeline_table: QuickTable<QuadKey, ID3D12PipelineState>,
+	pipeline_table: QuickTable<QuadKey, Arc<BuildSlot<ID3D12PipelineState>>>,
 }
 
 impl QuadRenderer {
@@ -144,13 +147,27 @@ impl QuadRenderer {
 	}
 
 	//==============================================================================
-	/// 파이프라인. (없으면 짓는다)
+	/// 미리 짓기. (일꾼에게 맡기고 돌아온다)
 	//==============================================================================
-	fn open_pipeline(&mut self, quad: &Quad) -> Result<ID3D12PipelineState, String> {
+	pub(crate) fn prepare(&mut self, quad: &Quad, workers: &WorkerPool) {
+		workers.add(self.open_pipeline(quad), BuildPriority::Requested);
+	}
+
+	//==============================================================================
+	/// 파이프라인의 자리. (처음 보는 꼴이면 더한다, 짓기는 자리를 기다리거나 일꾼에게 맡길 때 시작한다)
+	//==============================================================================
+	fn open_pipeline(&mut self, quad: &Quad) -> Arc<BuildSlot<ID3D12PipelineState>> {
 		let key = QuadKey { kind: quad.kind, target: quad.target, color_write: quad.color_write, stencil_write_mask: quad.stencil_write_mask };
-		if let Some(pipeline) = self.pipeline_table.get(&key) {
-			return Ok(pipeline.clone());
-		}
+		self.pipeline_table.entry(key).or_insert_with(|| {
+			let (device, signature) = (self.device.clone(), self.signature.clone());
+			BuildSlot::new(move || QuadRenderer::build_pipeline(&device, &signature, &key))
+		}).clone()
+	}
+
+	//==============================================================================
+	/// 파이프라인 짓기. (어느 스레드에서나)
+	//==============================================================================
+	fn build_pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, quad: &QuadKey) -> Result<ID3D12PipelineState, String> {
 		let (label, fragment_code) = match quad.kind {
 			QuadKind::Float => ("copyFloat", COPY_FLOAT_CODE),
 			QuadKind::Volume => ("copyVolume", COPY_VOLUME_CODE),
@@ -171,9 +188,9 @@ impl QuadRenderer {
 		if writes_color {
 			blend.RenderTarget[0] = create_plain_blend(quad.color_write);
 		}
-		let pipeline = create_state(&self.device, &StateParts {
+		create_state(device, &StateParts {
 			label,
-			signature: &self.signature,
+			signature,
 			vertex_code: QUAD_VERTEX_CODE,
 			fragment_code,
 			element_list: &[],
@@ -191,9 +208,7 @@ impl QuadRenderer {
 			},
 			topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
 			target: &quad.target,
-		})?;
-		self.pipeline_table.insert(key, pipeline.clone());
-		Ok(pipeline)
+		})
 	}
 
 	//==============================================================================
@@ -206,7 +221,13 @@ impl QuadRenderer {
 	/// - `source`: 원본의 보기. (비우기면 None)
 	//==============================================================================
 	pub(crate) fn draw(&mut self, commands: &mut CommandStream, tables: &mut DescriptorTables, quad: &Quad, source: Option<&Descriptor>) -> Result<(), String> {
-		let pipeline = self.open_pipeline(quad)?;
+		let slot = self.open_pipeline(quad);
+		let start_instant = Instant::now();
+		let is_ready = slot.is_finished();
+		let pipeline = slot.wait()?;
+		if !is_ready {
+			log_build("네모", &format!("{:?}", quad.kind), start_instant);
+		}
 		let serials = commands.read_serials();
 		let table = match source {
 			Some(source) => {
