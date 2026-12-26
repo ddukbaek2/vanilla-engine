@@ -211,7 +211,6 @@ impl GlContext {
 	/// - `screen_size`: 화면의 가로와 세로. (픽셀, 뷰포트와 가위의 처음 값)
 	//==============================================================================
 	#[cfg(not(target_arch = "wasm32"))]
-	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
 		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device, screen_size))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
 	}
@@ -3671,7 +3670,7 @@ impl GlContext {
 	/// # 인자
 	/// - `screen_size`: 화면의 가로와 세로. (픽셀)
 	//==============================================================================
-	#[cfg_attr(any(target_arch = "wasm32", not(test)), allow(dead_code))]
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub(crate) fn begin_device_frame(&self, screen_size: [u32; 2]) {
 		if let Some(installed_device) = self.find_installed() {
 			installed_device.begin_frame(screen_size);
@@ -3681,7 +3680,7 @@ impl GlContext {
 	//==============================================================================
 	/// 프레임 닫기. (플랫폼의 프레임 고리가 화면을 넘기기 앞에 부른다, OpenGL 은 하는 일이 없다)
 	//==============================================================================
-	#[cfg_attr(any(target_arch = "wasm32", not(test)), allow(dead_code))]
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub(crate) fn end_device_frame(&self) {
 		if let Some(installed_device) = self.find_installed() {
 			installed_device.end_frame();

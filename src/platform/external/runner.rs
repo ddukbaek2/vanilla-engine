@@ -133,7 +133,7 @@ fn create_graphic(engine: &Engine) -> Result<Graphic, String> {
 			let gl = unsafe {
 				glow::Context::from_loader_function_cstr(find_function)
 			};
-			nativeframe::create_graphic(gl, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
+			nativeframe::create_graphic(gl, None, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
 		}
 	}
 }
@@ -231,8 +231,10 @@ impl ExternalApplication {
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
+		self.native_frame.begin_device_frame(&self.engine_runner, self.screen_state.width, self.screen_state.height);
 		self.native_frame.update_engine(&mut self.engine_runner);
 		self.native_frame.present_render_scaled(&self.engine_runner, self.screen_state.width, self.screen_state.height);
+		self.native_frame.end_device_frame(&self.engine_runner);
 		if let Some(Err(error)) = with_external_platform(|external_platform| external_platform.present_screen()) {
 			eprintln!("Engine: 화면 넘기기 실패: {}", error);
 		}

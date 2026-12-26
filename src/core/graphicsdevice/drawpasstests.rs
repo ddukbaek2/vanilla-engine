@@ -1423,6 +1423,27 @@ fn drawing_outside_a_frame_opens_it() {
 }
 
 //==============================================================================
+/// 검사 모드면 프레임을 닫을 때 쌓인 GL 오류를 읽어 낸다. (표준 오류에 적는다, 검사 모드가 아니면 묻지 않는다)
+//==============================================================================
+#[test]
+fn check_mode_reads_opengl_errors_per_frame() {
+	let gl = create_installed();
+	let raw = glstatecache::tests::load_current_opengl();
+	let was_enabled = glstatecache::is_check_enabled();
+	for (is_enabled, expected) in [(true, glow::NO_ERROR), (false, glow::INVALID_ENUM)] {
+		glstatecache::set_check_enabled(is_enabled);
+		gl.begin_device_frame([SIZE, SIZE]);
+		unsafe {
+			raw.enable(0x1234);
+			assert_eq!(gl.get_error(), glow::NO_ERROR, "앞단으로는 보이지 않는다");
+		}
+		gl.end_device_frame();
+		assert_eq!(unsafe { raw.get_error() }, expected, "검사 모드 {}", is_enabled);
+	}
+	glstatecache::set_check_enabled(was_enabled);
+}
+
+//==============================================================================
 /// 마구 섞은 줄에서도 트레이트의 약속을 어기지 않는다. (패스 안과 밖, 프레임, 지운 텍스처, 어기면 RecordingDevice 가 멈춘다)
 //==============================================================================
 #[test]

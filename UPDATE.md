@@ -4,7 +4,7 @@
 
 ## 새 기능
 
-- GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. OpenGL 이 아닌 그래픽 장치를 넣을 자리를 준비하며 더한 것이고, 지금 나온 플랫폼에서는 늘 참이다. 거짓인 장치에서는 GL 식으로 자원을 짓는 함수(tex_image_2d, buffer_data_u8_slice, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다.
+- GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. OpenGL 이 아닌 그래픽 장치를 넣을 자리를 준비하며 더한 것이고, 지금 나온 플랫폼에서는 늘 참이다. 거짓인 장치에서는 GL 식으로 자원을 짓는 함수(tex_image_2d, buffer_data_u8_slice, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다. 게임 코드가 어디서 막히는지는 데스크탑에서 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl-explicit 로 돌려 미리 볼 수 있다. (같은 OpenGL 을 다른 그래픽 장치처럼 돌리는 검증용이다, 받는 값은 opengl 과 opengl-explicit 이다)
 
 ## 고친 것
 

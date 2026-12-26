@@ -9,6 +9,7 @@
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
+use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
 use crate::core::graphicsdevice::gldevice;
 use crate::core::inputmanager::{InputDevice, MouseButton};
@@ -66,15 +67,28 @@ pub(crate) fn read_screen_sample_count(engine: &Engine) -> u8 {
 
 //==============================================================================
 /// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니면 실패)
+///
+/// # 인자
+/// - `gl`: 지금 GL 컨텍스트.
+/// - `explicit_screen_size`: 있으면 그 화면 크기로 OpenGL 장치를 끼운다. (다른 그래픽 장치와 같은 길로 도는 검증용, None 이면 GL 을 바로 부른다)
+/// - `preserve_drawing_buffer`: 다 그린 프레임을 다음 프레임에 남길지.
+/// - `color_space`: 3D 색 공간.
 //==============================================================================
-pub(crate) fn create_graphic(gl: glow::Context, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u32; 2]>, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
 	gldevice::check_version(&gl)?;
 	// 찍기 모드는 GL 렌더러를 남긴다. (CI 기계가 하드웨어 GL 인지 소프트웨어 GL 인지 기록에서 가른다)
 	if std::env::var("VANILLA_CAPTURE_PATH").is_ok() {
 		let (renderer, version_text) = gldevice::read_renderer_text(&gl);
 		eprintln!("Engine: 찍기 GL 렌더러 {}, 판 {}", renderer, version_text);
 	}
-	Graphic::new(gl, preserve_drawing_buffer, color_space)
+	match explicit_screen_size {
+		Some(screen_size) => {
+			Graphic::new_with_context(GlContext::new_installed(Box::new(gldevice::GlDevice::new(gl)), screen_size), preserve_drawing_buffer, color_space)
+		}
+		None => {
+			Graphic::new(gl, preserve_drawing_buffer, color_space)
+		}
+	}
 }
 
 //==============================================================================
@@ -224,6 +238,28 @@ impl NativeFrame {
 		drop(view_manager);
 		self.screen_scale_factor = scale_factor;
 		engine_runner.notify_scene_resize();
+	}
+
+	//==============================================================================
+	/// 끼운 그래픽 장치의 프레임 열기. (update_engine 앞에, OpenGL 이면 하는 일이 없다)
+	///
+	/// # 인자
+	/// - `engine_runner`: 엔진 실행자.
+	/// - `screen_width`, `screen_height`: 지금 화면(창 안쪽) 크기. (물리 픽셀)
+	//==============================================================================
+	pub(crate) fn begin_device_frame(&self, engine_runner: &EngineRunner, screen_width: u32, screen_height: u32) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.begin_device_frame(screen_width, screen_height);
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 그래픽 장치의 프레임 닫기. (present_render_scaled 뒤, 화면을 넘기기 앞에, OpenGL 이면 하는 일이 없다)
+	//==============================================================================
+	pub(crate) fn end_device_frame(&self, engine_runner: &EngineRunner) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.end_device_frame();
+		}
 	}
 
 	//==============================================================================

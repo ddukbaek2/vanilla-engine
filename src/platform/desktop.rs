@@ -37,6 +37,8 @@
 //! - 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.
 //!   가려짐 알림은 받지 않는다. 맥은 독 아이콘과 포커스도 가져가지 않는다. 창을 보려면 VANILLA_CAPTURE_SHOW_WINDOW=1.
+//! - 그래픽 장치(VANILLA_GRAPHICS_DEVICE): 없거나 opengl 이면 OpenGL 을 바로 부른다. opengl-explicit 이면 같은 GL 컨텍스트의 OpenGL 장치를 끼운 장치로 넣어, OpenGL 이 아닌 백엔드와 같은 길(앞단이 패스와 파이프라인으로 바꿔 넘기는 길)로 돈다.
+//!   검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.
 //!
 //! # 예제
 //! 페이지 쿼리 값, 세이프 에어리어, 주된 손 읽기 (데스크탑은 환경 변수, 0, 페이지 없음)
@@ -560,7 +562,7 @@ pub(crate) fn prepare_graphic(engine: &Engine) -> Option<Graphic> {
 		match &prepared_desktop.window_state {
 			// 앞서 버린 엔진이 지은 창이 남았으면 그 컨텍스트에 그래픽만 새로 짓는다.
 			Some(window_state) => {
-				let graphic = create_graphic(&window_state.context.display(), engine.get_engine_configuration().preserve_drawing_buffer, engine.get_color_space()).ok()?;
+				let graphic = create_graphic(&window_state.context.display(), window_state.window.inner_size(), engine.get_engine_configuration().preserve_drawing_buffer, engine.get_color_space()).ok()?;
 				*engine.platform_window.borrow_mut() = Some(window_state.window.clone());
 				Some(graphic)
 			}
@@ -704,7 +706,7 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 	if let Err(error) = surface.set_swap_interval(&context, swap_interval) {
 		eprintln!("Engine: 수직 동기 설정 실패: {}", error);
 	}
-	let graphic = create_graphic(&gl_display, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)?;
+	let graphic = create_graphic(&gl_display, window.inner_size(), engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)?;
 	let window_state = WindowState {
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 		wayland_frame_pacer,
@@ -716,13 +718,37 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 }
 
 //==============================================================================
-/// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니면 실패)
+/// 그래픽 장치 고르기. (환경 변수 VANILLA_GRAPHICS_DEVICE 의 값)
+///
+/// # 인자
+/// - `device_name`: 환경 변수의 값. (없으면 None)
+///
+/// # 돌려줌
+/// OpenGL 장치를 끼운 장치로 넣을지. 모르는 값이면 받는 값을 담은 까닭.
 //==============================================================================
-fn create_graphic(gl_display: &glutin::display::Display, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+fn read_explicit_device_choice(device_name: Option<&str>) -> Result<bool, String> {
+	match device_name {
+		None | Some("" | "opengl") => {
+			Ok(false)
+		}
+		Some("opengl-explicit") => {
+			Ok(true)
+		}
+		Some(device_name) => {
+			Err(format!("VANILLA_GRAPHICS_DEVICE 의 값 '{}' 을 모릅니다. 받는 값은 opengl, opengl-explicit 입니다.", device_name))
+		}
+	}
+}
+
+//==============================================================================
+/// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니거나 VANILLA_GRAPHICS_DEVICE 의 값을 모르면 실패)
+//==============================================================================
+fn create_graphic(gl_display: &glutin::display::Display, screen_size: winit::dpi::PhysicalSize<u32>, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+	let is_explicit = read_explicit_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref())?;
 	let gl = unsafe {
 		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
 	};
-	nativeframe::create_graphic(gl, preserve_drawing_buffer, color_space)
+	nativeframe::create_graphic(gl, is_explicit.then_some([screen_size.width, screen_size.height]), preserve_drawing_buffer, color_space)
 }
 
 //==============================================================================
@@ -1465,7 +1491,7 @@ impl DesktopApplication {
 				}
 				if self.engine_runner.get_graphic().is_none() {
 					let preserve_drawing_buffer = self.engine_runner.engine.get_engine_configuration().preserve_drawing_buffer;
-					let graphic = create_graphic(&window_state.context.display(), preserve_drawing_buffer, self.engine_runner.engine.get_color_space())?;
+					let graphic = create_graphic(&window_state.context.display(), window_state.window.inner_size(), preserve_drawing_buffer, self.engine_runner.engine.get_color_space())?;
 					self.engine_runner.attach_graphic(graphic);
 				}
 				window_state
@@ -1700,11 +1726,16 @@ impl DesktopApplication {
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
+		if let Some(window_state) = &self.window_state {
+			let window_size = window_state.window.inner_size();
+			self.native_frame.begin_device_frame(&self.engine_runner, window_size.width, window_size.height);
+		}
 		self.native_frame.update_engine(&mut self.engine_runner);
 		if let Some(window_state) = &self.window_state {
 			let window_size = window_state.window.inner_size();
 			self.native_frame.present_render_scaled(&self.engine_runner, window_size.width, window_size.height);
 		}
+		self.native_frame.end_device_frame(&self.engine_runner);
 		#[cfg(target_os = "windows")]
 		self.update_virtual_keyboard();
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -2183,6 +2214,16 @@ pub(crate) fn read_language_tag_list() -> Vec<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 그래픽 장치의 이름: 없거나 opengl 이면 바로 부르고, 모르는 이름이면 받는 값을 말한다.
+	//==============================================================================
+	#[test]
+	fn graphics_device_names_are_checked() {
+		assert_eq!([None, Some(""), Some("opengl")].map(read_explicit_device_choice), [Ok(false), Ok(false), Ok(false)]);
+		assert_eq!(read_explicit_device_choice(Some("opengl-explicit")), Ok(true));
+		assert_eq!(read_explicit_device_choice(Some("metal")), Err(String::from("VANILLA_GRAPHICS_DEVICE 의 값 'metal' 을 모릅니다. 받는 값은 opengl, opengl-explicit 입니다.")));
+	}
 
 	//==============================================================================
 	/// 포인터 잠금 걸기: 보이는 창이 포커스를 쥐었을 때만 건다. 숨긴 창은 포커스를 쥐어도, 운영체제가 숨었다고 알리면 엔진이 보였어도 걸지 않는다.
