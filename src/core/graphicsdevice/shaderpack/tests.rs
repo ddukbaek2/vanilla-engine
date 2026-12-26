@@ -227,3 +227,111 @@ fn uniform_values_are_written() {
 	assert_eq!(vertex_bytes[112..116], [1, 0, 0, 0]);
 	assert_eq!([128, 188, 192, 252].map(|offset| read_float(&vertex_bytes, offset)), [0.0, 0.0, 3.0, 3.0]);
 }
+
+//==============================================================================
+/// 시험마다의 빈 폴더. (놓이면 지운다)
+//==============================================================================
+struct TestFolder {
+	path: std::path::PathBuf,
+}
+
+impl TestFolder {
+	//==============================================================================
+	/// 새로 짓기.
+	//==============================================================================
+	fn create(name: &str) -> TestFolder {
+		let path = std::env::temp_dir().join(format!("vanilla-shaderpack-{}-{}", name, std::process::id()));
+		std::fs::create_dir_all(&path).expect("임시 폴더");
+		TestFolder { path }
+	}
+
+	//==============================================================================
+	/// 든 파일의 이름. (차례대로)
+	//==============================================================================
+	fn list_names(&self) -> Vec<String> {
+		let mut name_list: Vec<String> = std::fs::read_dir(&self.path).expect("폴더").flatten().map(|entry| entry.file_name().into_string().expect("이름")).collect();
+		name_list.sort();
+		name_list
+	}
+}
+
+impl Drop for TestFolder {
+	//==============================================================================
+	/// 지우기.
+	//==============================================================================
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.path);
+	}
+}
+
+//==============================================================================
+/// 적기는 짝마다 글 둘과 이름을 쓰고, 같은 짝을 다시 적어도 파일이 늘지 않는다.
+//==============================================================================
+#[test]
+fn program_sources_are_recorded_once() {
+	let folder = TestFolder::create("record");
+	let write = |label: &str, fragment_source: &str| record::write_program_sources(&folder.path, label, "#version 300 es\n정점", fragment_source).expect("적기");
+	let first_name = write("첫 프로그램", "조각 하나");
+	assert_eq!(write("다른 이름", "조각 하나"), first_name);
+	let second_name = write("둘째 프로그램", "조각 둘");
+	assert_eq!(first_name, write_pair_file_name(&read_sha256("#version 300 es\n정점".as_bytes()), &read_sha256("조각 하나".as_bytes())));
+	let mut expected_list: Vec<String> = [&first_name, &second_name].into_iter().flat_map(|name| ["frag", "label", "vert"].map(|extension| format!("{}.{}", name, extension))).collect();
+	expected_list.sort();
+	assert_eq!(folder.list_names(), expected_list);
+	let read = |extension: &str| std::fs::read_to_string(folder.path.join(format!("{}.{}", first_name, extension))).expect("읽기");
+	assert_eq!([read("vert"), read("frag"), read("label")], ["#version 300 es\n정점", "조각 하나", "첫 프로그램"]);
+	// 폴더를 지을 수 없으면 까닭.
+	assert!(record::write_program_sources(&folder.path.join(format!("{}.vert", first_name)), "", "", "").is_err());
+}
+
+//==============================================================================
+/// 환경 변수를 주면 엔진이 짓는 프로그램이 바로 짓기와 맡기기 모두 적힌다. (맥, 환경 변수는 처음 지을 때 한 번 읽어 다른 프로세스로 본다)
+//==============================================================================
+#[cfg(target_os = "macos")]
+#[test]
+fn environment_variable_records_built_programs() {
+	let folder = TestFolder::create("environment");
+	let run = |record_path: &str| {
+		let output = std::process::Command::new(std::env::current_exe().expect("시험 실행 파일")).args(["--exact", "core::graphicsdevice::programtests::immediate_and_deferred_builds_match"]).env("VANILLA_SHADER_RECORD_PATH", record_path).output().expect("시험 부르기");
+		assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&output.stdout));
+	};
+	run("");
+	assert!(folder.list_names().is_empty());
+	run(folder.path.to_str().expect("경로"));
+	let name_list = folder.list_names();
+	assert!(name_list.len() >= 3 && name_list.len() % 3 == 0, "{:?}", name_list);
+	for name in name_list.iter().filter(|name| name.ends_with(".vert")) {
+		assert!(std::fs::read_to_string(folder.path.join(name)).expect("글").starts_with("#version 300 es"));
+	}
+}
+
+//==============================================================================
+/// 두 글로 짝을 찾는다. 뒤에 실은 꾸러미가 먼저이고, 그 표적이 없는 꾸러미는 넘어가고, 어디에도 없으면 이름과 해시와 할 일을 말한다.
+//==============================================================================
+#[test]
+fn library_finds_pairs_by_source() {
+	let (vertex_source, fragment_source) = ("정점 글", "조각 글");
+	let create_pack = |name: &str, target_list: &[ShaderTarget]| {
+		let pair = ShaderPackPair { vertex_hash: read_sha256(vertex_source.as_bytes()), fragment_hash: read_sha256(fragment_source.as_bytes()), name: String::from(name), ..create_pair(1, 2, target_list) };
+		ShaderPack::from_bytes(write_shader_pack("shaderbaker 시험", &[pair])).expect("꾸러미")
+	};
+	let folder = TestFolder::create("library");
+	let mut library = library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, None, folder.path.clone());
+	let error_message = library.find("그림자", vertex_source, fragment_source).expect_err("빈 모음");
+	for expected_text in ["그림자", "msl", &write_hash_text(&read_sha256(vertex_source.as_bytes())), &write_hash_text(&read_sha256(fragment_source.as_bytes())), "VANILLA_SHADER_RECORD_PATH", "VANILLA_SHADER_BAKER"] {
+		assert!(error_message.contains(expected_text), "'{}' 가 없다. {}", expected_text, error_message);
+	}
+	library.add_pack(create_pack("앞 꾸러미", &ShaderTarget::ALL));
+	library.add_pack(create_pack("다른 표적", &[ShaderTarget::Hlsl]));
+	let pair = library.find("그림자", vertex_source, fragment_source).expect("찾기");
+	assert_eq!((pair.name.as_str(), pair.code_list.len(), pair.code_list[0].target), ("앞 꾸러미", 1, ShaderTarget::Msl));
+	assert_eq!(pair.reflection, create_pair(1, 2, &[]).reflection);
+	library.add_pack(create_pack("뒤 꾸러미", &[ShaderTarget::Msl]));
+	assert_eq!(library.find("그림자", vertex_source, fragment_source).expect("찾기").name, "뒤 꾸러미");
+	assert!(library.find("그림자", vertex_source, "다른 조각").is_err());
+	assert!(folder.list_names().is_empty(), "도구를 주지 않으면 폴더에 쓰지 않는다");
+	// 없는 도구를 주면 그 경로를 말한다.
+	let library = library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, Some(std::path::PathBuf::from("없는/도구")), folder.path.clone());
+	let error_message = library.find("그림자", vertex_source, fragment_source).expect_err("없는 도구");
+	assert!(error_message.contains("없는/도구"), "{}", error_message);
+}

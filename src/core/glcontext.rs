@@ -2744,6 +2744,8 @@ impl GlContext {
 	/// 지은 프로그램. (다 쓰면 delete_device_program) 짓지 못하면 까닭. 맡기기만 했으면 finish_device_program 이 결과를 알린다.
 	//==============================================================================
 	pub(crate) fn create_device_program(&self, descriptor: &ProgramDescriptor) -> Result<GlProgram, String> {
+		#[cfg(not(target_arch = "wasm32"))]
+		crate::core::graphicsdevice::shaderpack::record::record_program(descriptor);
 		let program = match self.get_route() {
 			DeviceRoute::OpenGl(device) => {
 				let program = device.create_program(descriptor)?;

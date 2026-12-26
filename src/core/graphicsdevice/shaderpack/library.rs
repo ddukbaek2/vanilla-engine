@@ -1,0 +1,130 @@
+//==============================================================================
+//! 구운 셰이더 찾기. (꾸러미 여럿과, 개발 중에 그 자리에서 굽기)
+//! - GraphicsDevice::create_program 을 구현하는 백엔드가 하나를 들고, 받은 두 글로 옮긴 셰이더와 되비추기 자료를 찾는다. 뒤에 실은 꾸러미가 먼저다. (패치로 덮을 때)
+//! - 꾸러미에 없으면 환경 변수 `VANILLA_SHADER_BAKER=<도구의 경로>` 가 가리키는 shaderbaker 를 불러 그 짝만 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남아 다음부터는 바로 읽는다.
+//!   도구가 구운 것보다 새것이면 다시 굽는다. 출시하는 게임에는 두 환경 변수가 없으므로 꾸러미만 본다.
+//==============================================================================
+use super::record::write_program_sources;
+use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash};
+use std::path::{Path, PathBuf};
+
+//==============================================================================
+/// 백엔드 하나가 쓰는 꾸러미의 모음.
+//==============================================================================
+pub struct ShaderPackLibrary {
+	target: ShaderTarget,
+	pack_list: Vec<ShaderPack>,
+	baker_path: Option<PathBuf>,
+	cache_folder: PathBuf,
+}
+
+impl ShaderPackLibrary {
+	//==============================================================================
+	/// 생성. (꾸러미 없이, 그 자리에서 굽기는 환경 변수를 따른다)
+	///
+	/// # 인자
+	/// - `target`: 찾을 표적.
+	///
+	/// # 돌려줌
+	/// 빈 모음.
+	//==============================================================================
+	pub fn new(target: ShaderTarget) -> ShaderPackLibrary {
+		let read_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
+		ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER"), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")))
+	}
+
+	//==============================================================================
+	/// 도구와 폴더를 골라 생성.
+	///
+	/// # 인자
+	/// - `target`: 찾을 표적.
+	/// - `baker_path`: 굽는 도구. (None 이면 그 자리에서 굽지 않는다)
+	/// - `cache_folder`: 그 자리에서 구운 것을 남길 폴더. (처음 구울 때 짓는다)
+	///
+	/// # 돌려줌
+	/// 빈 모음.
+	//==============================================================================
+	pub fn new_with_baker(target: ShaderTarget, baker_path: Option<PathBuf>, cache_folder: PathBuf) -> ShaderPackLibrary {
+		ShaderPackLibrary { target, pack_list: Vec::new(), baker_path, cache_folder }
+	}
+
+	//==============================================================================
+	/// 꾸러미 싣기. (뒤에 실은 것을 먼저 본다)
+	///
+	/// # 인자
+	/// - `pack`: 꾸러미.
+	//==============================================================================
+	pub fn add_pack(&mut self, pack: ShaderPack) {
+		self.pack_list.push(pack);
+	}
+
+	//==============================================================================
+	/// 두 글로 짝 찾기. (그 자리에서 구우면 끝날 때까지 기다린다)
+	///
+	/// # 인자
+	/// - `label`: 프로그램의 이름. (오류 글에 쓴다)
+	/// - `vertex_source`: 정점 셰이더의 글. (GLSL ES 3.00 그대로)
+	/// - `fragment_source`: 조각 셰이더의 글.
+	///
+	/// # 돌려줌
+	/// 짝. (code_list 에는 이 모음의 표적 하나만 든다) 없고 구울 수도 없으면 이름과 해시와 할 일을 담은 까닭, 꾸러미가 깨졌거나 도구가 굽지 못했으면 그 까닭.
+	//==============================================================================
+	pub fn find(&self, label: &str, vertex_source: &str, fragment_source: &str) -> Result<ShaderPackPair, String> {
+		let (vertex_hash, fragment_hash) = (read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes()));
+		for pack in self.pack_list.iter().rev() {
+			if let Some(pair) = self.read_pack_pair(pack, &vertex_hash, &fragment_hash)? {
+				return Ok(pair);
+			}
+		}
+		let Some(baker_path) = &self.baker_path else {
+			return Err(format!(
+				"프로그램 '{}' 의 구운 셰이더({})가 꾸러미에 없다. 정점 {}, 조각 {}. OpenGL 로 VANILLA_SHADER_RECORD_PATH=<폴더> 를 주고 게임을 돌려 적은 뒤 tools/shaderbaker 로 꾸러미를 다시 굽는다. 개발 중에는 VANILLA_SHADER_BAKER=<shaderbaker 의 경로> 를 주면 그 자리에서 굽는다.",
+				label, self.target.get_name(), write_hash_text(&vertex_hash), write_hash_text(&fragment_hash)
+			));
+		};
+		let cache_path = self.cache_folder.join(format!("{}.{}.shaderpack", write_pair_file_name(&vertex_hash, &fragment_hash), self.target.get_name()));
+		if is_newer_file(&cache_path, baker_path) {
+			// 깨졌거나 옛 판이면 다시 굽는다.
+			if let Ok(Some(pair)) = ShaderPack::open(&cache_path).and_then(|pack| self.read_pack_pair(&pack, &vertex_hash, &fragment_hash)) {
+				return Ok(pair);
+			}
+		}
+		self.bake_pair(baker_path, &cache_path, label, vertex_source, fragment_source)?;
+		self.read_pack_pair(&ShaderPack::open(&cache_path)?, &vertex_hash, &fragment_hash)?.ok_or_else(|| format!("{} 이 프로그램 '{}' 을 굽고도 {} 에 담지 않았다.", baker_path.display(), label, cache_path.display()))
+	}
+
+	//==============================================================================
+	/// 꾸러미 하나에서 이 표적의 짝 읽기. (짝이 있어도 이 표적을 굽지 않았으면 None)
+	//==============================================================================
+	fn read_pack_pair(&self, pack: &ShaderPack, vertex_hash: &SourceHash, fragment_hash: &SourceHash) -> Result<Option<ShaderPackPair>, String> {
+		let Some(entry) = pack.find(vertex_hash, fragment_hash) else {
+			return Ok(None);
+		};
+		let Some(code) = pack.read_code(entry, self.target)? else {
+			return Ok(None);
+		};
+		Ok(Some(ShaderPackPair { vertex_hash: *vertex_hash, fragment_hash: *fragment_hash, name: entry.name.clone(), reflection: pack.read_reflection(entry)?, code_list: vec![code] }))
+	}
+
+	//==============================================================================
+	/// 도구를 불러 짝 하나 굽기. (글은 짝마다의 폴더에 쓰고, 굽지 못했으면 볼 수 있게 남긴다)
+	//==============================================================================
+	fn bake_pair(&self, baker_path: &Path, cache_path: &Path, label: &str, vertex_source: &str, fragment_source: &str) -> Result<(), String> {
+		let source_folder = cache_path.with_extension("source");
+		write_program_sources(&source_folder, label, vertex_source, fragment_source)?;
+		let output = std::process::Command::new(baker_path).arg(&source_folder).arg("--output").arg(cache_path).args(["--target", self.target.get_name(), "--quiet"]).output().map_err(|error| format!("VANILLA_SHADER_BAKER 의 {} 을 부르지 못했다. ({})", baker_path.display(), error))?;
+		if !output.status.success() {
+			return Err(format!("프로그램 '{}' 을 굽지 못했다. (글은 {})\n{}{}", label, source_folder.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+		}
+		let _ = std::fs::remove_dir_all(&source_folder);
+		Ok(())
+	}
+}
+
+//==============================================================================
+/// 파일이 다른 파일보다 새것인지. (없거나 시각을 모르면 거짓)
+//==============================================================================
+fn is_newer_file(path: &Path, base_path: &Path) -> bool {
+	let read_time = |path: &Path| std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok();
+	matches!((read_time(path), read_time(base_path)), (Some(time), Some(base_time)) if time >= base_time)
+}

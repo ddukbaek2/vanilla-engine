@@ -1,7 +1,7 @@
 //==============================================================================
 //! 구운 셰이더 꾸러미. (.shaderpack, 네이티브만)
 //! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 글(MSL, HLSL)이나 SPIR-V 를 찾는다.
-//!   꾸러미는 tools/shaderbaker 가 굽는다.
+//!   꾸러미는 tools/shaderbaker 가 굽는다. 찾기와 그 자리에서 굽기는 shaderpack/library.rs, 무엇을 구울지 적기는 shaderpack/record.rs 다.
 //! - 아직 밖에 열지 않은 자리다. (mod.rs 의 머리말)
 //!
 //! 파일의 꼴 (수는 모두 리틀 엔디언)
@@ -50,6 +50,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
+pub mod library;
+pub mod record;
 #[cfg(test)]
 mod tests;
 

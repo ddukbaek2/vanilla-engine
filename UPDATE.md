@@ -5,6 +5,7 @@
 ## 새 기능
 
 - GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. OpenGL 이 아닌 그래픽 장치를 넣을 자리를 준비하며 더한 것이고, 지금 나온 플랫폼에서는 늘 참이다. 거짓인 장치에서는 GL 식으로 자원을 짓는 함수(tex_image_2d, buffer_data_u8_slice, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다. 게임 코드가 어디서 막히는지는 데스크탑에서 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl-explicit 로 돌려 미리 볼 수 있다. (같은 OpenGL 을 다른 그래픽 장치처럼 돌리는 검증용이다, 받는 값은 opengl 과 opengl-explicit 이다)
+- 도구 vanilla-engine-shaderbaker(tools/shaderbaker): 엔진과 게임의 셰이더(GLSL ES 3.00)를 Metal, DirectX, Vulkan 이 읽는 꼴로 미리 옮겨 꾸러미(.shaderpack) 하나로 굽는다. OpenGL 이 아닌 그래픽 장치를 준비하는 것이고, 지금 나온 플랫폼은 전처럼 글을 그대로 지어 화면과 속도가 같다. 게임을 데스크탑에서 환경 변수 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 짓는 셰이더의 글이 그 폴더에 적히고(주지 않으면 하는 일이 없다), 그 폴더를 구우면 게임의 셰이더가 다른 그래픽 API 에서도 지어지는지 미리 볼 수 있다. 옮기지 못하는 셰이더는 원래 글의 줄 번호와 까닭을 말한다. 쓰는 법은 tools/TOOLS.md 의 shaderbaker 절에 있다.
 
 ## 고친 것
 
