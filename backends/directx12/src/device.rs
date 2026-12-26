@@ -316,8 +316,8 @@ impl DeviceState {
 			return Ok(());
 		};
 		// 버퍼를 쓰는 명령이 끝나고 버퍼를 쥔 것이 하나도 없어야 스왑체인이 크기를 바꾼다. 놓은 버퍼는 무덤에 들어가 있어, 기다린 뒤에 놓고 한 번 더 거둔다.
-		let serial = self.submit_commands();
-		self.commands.wait_for(serial);
+		self.staged_byte_count = 0;
+		self.commands.drain();
 		window.release_buffers();
 		self.commands.collect();
 		let result = window.resize_buffers(screen_size);
@@ -717,8 +717,9 @@ impl Drop for DirectX12Device {
 		let state = self.state.get_mut();
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
-		// 버퍼를 쥔 것이 남으면 스왑체인이 창에 붙은 채로 남는다. 버퍼를 무덤까지 비운 뒤에 스왑체인을 놓는다.
+		// 넘긴 것까지 끝나고 버퍼를 쥔 것이 없어야 스왑체인이 창에서 떨어진다. 버퍼를 무덤까지 비운 뒤에 스왑체인을 놓는다.
 		if let Some(mut window) = state.window.take() {
+			state.commands.drain();
 			window.release_buffers();
 			state.commands.collect();
 		}

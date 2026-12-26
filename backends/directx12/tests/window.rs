@@ -8,6 +8,7 @@
 #[cfg(target_os = "windows")]
 mod checks {
 	use std::cell::{Cell, RefCell};
+	use std::mem::ManuallyDrop;
 	use std::rc::Rc;
 	use std::time::{Duration, Instant};
 	use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderTarget};
@@ -17,6 +18,8 @@ mod checks {
 	use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 	use windows::Win32::UI::WindowsAndMessaging::*;
 
+	/// 도는 도중에 장치를 잃게 하는 프로세스가 멈추지 않았을 때의 끝 코드.
+	const STUCK_EXIT_CODE: i32 = 3;
 	const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 	const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
 	const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -439,7 +442,7 @@ mod checks {
 			if is_losing {
 				// 도는 도중에 잃게 한다. (장치는 엔진이 가져가므로 같은 GPU 의 장치를 하나 더 열어 잃게 한다. Direct3D 12 의 장치는 GPU 마다 하나다)
 				let twin = DirectX12Device::new_with_library(ShaderPackLibrary::new(ShaderTarget::Dxil))?;
-				RUNNING_TWIN.with(|slot| *slot.borrow_mut() = Some(twin));
+				RUNNING_TWIN.with(|slot| *slot.borrow_mut() = Some(ManuallyDrop::new(twin)));
 			}
 			Ok(Box::new(device))
 		});
@@ -450,6 +453,12 @@ mod checks {
 			return;
 		};
 		if is_losing {
+			// 프레임이 오지 않아도 부른 쪽이 영영 기다리지 않게 한다. (와인의 창 없는 드라이버는 다시 그리라는 알림을 가끔 주지 않는다)
+			std::thread::spawn(|| {
+				std::thread::sleep(Duration::from_secs(40));
+				eprintln!("40 초 동안 멈추지 않았다");
+				std::process::exit(STUCK_EXIT_CODE);
+			});
 			engine.run(Box::new(LosingScene { scene_base: SceneBase::new(), frame_count: 0 })).expect("엔진");
 			unreachable!("장치를 잃었는데 엔진이 멈추지 않았다");
 		}
@@ -470,13 +479,17 @@ mod checks {
 			skip_lost_device();
 			return;
 		}
+		if output.status.code() == Some(STUCK_EXIT_CODE) && !is_enabled("VANILLA_REQUIRE_WINDOW") {
+			println!("건너뜀: 이 기계의 창에는 다시 그리라는 알림이 오지 않았다");
+			return;
+		}
 		assert!(!output.status.success() && text.contains("'directx12'") && (text.contains("를 잃었습니다") || text.contains("DeviceLost")), "엔진이 까닭을 담아 멈추지 않았다");
 		println!("창에 내기: 통과");
 	}
 
 	thread_local! {
-		/// 도는 도중에 잃게 할 짝 장치.
-		static RUNNING_TWIN: RefCell<Option<DirectX12Device>> = const { RefCell::new(None) };
+		/// 도는 도중에 잃게 할 짝 장치. (버리지 않는다. 프로세스를 끝내는 사이에는 다른 스레드가 멈춰 있어 GPU 를 기다리면 영영 선다)
+		static RUNNING_TWIN: RefCell<Option<ManuallyDrop<DirectX12Device>>> = const { RefCell::new(None) };
 	}
 
 	/// 몇 프레임 뒤에 장치를 잃게 하는 씬.
@@ -498,7 +511,7 @@ mod checks {
 			self.frame_count += 1;
 			assert!(self.frame_count < 600, "장치를 잃은 줄 모르고 돈다");
 			if self.frame_count == 30 {
-				let is_removed = RUNNING_TWIN.with(|slot| slot.borrow().as_ref().is_some_and(DirectX12Device::remove_device));
+				let is_removed = RUNNING_TWIN.with(|slot| slot.borrow().as_ref().is_some_and(|twin| twin.remove_device()));
 				eprintln!("30 번째 프레임에서 장치를 잃게 함: {}", is_removed);
 				if !is_removed {
 					std::process::exit(0);

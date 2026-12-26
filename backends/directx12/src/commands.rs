@@ -559,6 +559,20 @@ impl CommandStream {
 	}
 
 	//==============================================================================
+	/// 모은 것을 내고 큐가 빌 때까지 기다리기. (창에 넘긴 것까지)
+	/// - 화면 넘기기는 명령 묶음을 낸 뒤에 큐에 들어간다. 그 뒤에 펜스를 한 번 더 걸어야 그것까지 끝난 것을 안다. 스왑체인의 크기를 바꾸거나 놓기 앞에 부른다.
+	//==============================================================================
+	pub(crate) fn drain(&mut self) {
+		self.submit();
+		// SAFETY: 이 장치의 펜스다.
+		let result = unsafe { self.queue.Signal(&self.fence, self.serial) };
+		self.check_result("펜스에 차례 적기", result);
+		self.submission_list.push_back(Submission { serial: self.serial, pair_list: Vec::new() });
+		self.serial += 1;
+		self.wait_for(self.serial - 1);
+	}
+
+	//==============================================================================
 	/// 끝난 묶음 거두기. (기다리지 않는다)
 	//==============================================================================
 	pub(crate) fn collect(&mut self) {
