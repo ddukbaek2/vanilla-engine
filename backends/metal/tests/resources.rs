@@ -182,6 +182,10 @@ fn samplers_match_opengl() {
 		painter.paint_in_pass(&Paint { texture_list: vec![("image", Some(texture), None)], uniform_list: vec![("transform", [0.5, 1.0, -0.5, 0.0])], ..painter.describe(target, [SIZE, SIZE]) }.with_plane());
 		device.set_texture_sampler(texture, &SamplerDescriptor { level_range: [2, 2], ..base });
 		painter.paint_in_pass(&Paint { texture_list: vec![("image", Some(texture), None)], uniform_list: vec![("transform", [0.5, 1.0, 0.5, 0.0])], ..painter.describe(target, [SIZE, SIZE]) }.with_plane());
+		// 텍스처를 다시 고르지 않아도 듣는다.
+		device.set_texture_sampler(texture, &SamplerDescriptor { level_range: [1, 1], is_magnify_linear: true, ..base });
+		device.set_viewport([0, 0, 16, 16]);
+		device.draw(&DrawCall { is_indexed: false, first: 0, count: 6, instance_count: 1 });
 		device.end_pass();
 		album.take(device, "패스 가운데의 샘플러", Some(target), 0, FULL_RECT, TextureFormat::Rgba8Unorm);
 		device.end_frame().expect("프레임");

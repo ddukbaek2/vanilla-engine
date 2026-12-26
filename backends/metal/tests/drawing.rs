@@ -104,6 +104,15 @@ void main() {
 				device.end_pass();
 				album.take(device, format!("{:?} 깊이 밀기 {} {}", depth_format, factor, units), Some(target), 0, FULL_RECT, TextureFormat::Rgba8Unorm);
 			}
+			// 조금(깊이 0.004) 앞에 둔 면이 밀려 숨는지로 민 크기를 본다. (기울기 몫 1 은 0.0156, 상수 몫은 형식마다 다르다)
+			let near_list: Vec<f32> = slope_list.chunks_exact(7).flat_map(|vertex| [vertex[0], vertex[1], vertex[2] - 0.008, 0.0, 0.5, 1.0, 1.0]).collect();
+			for (factor, units) in [(1.0f32, 0.0f32), (0.1, 0.0), (0.0, 1.0), (0.0, 100.0), (0.0, 1000.0), (0.0, 32768.0), (0.0, 262144.0)] {
+				painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+				painter.paint_in_pass(&Paint { state: RenderState { depth: Some((CompareFunction::Always, true)), ..create_state() }, vertex_list: slope_list.clone(), ..painter.describe(target, [SIZE, SIZE]) });
+				painter.paint_in_pass(&Paint { state: RenderState { depth: Some((CompareFunction::Less, true)), depth_bias: Some([factor.to_bits(), units.to_bits()]), ..create_state() }, vertex_list: near_list.clone(), uniform_list: vec![("transform", [1.0, 0.5, 0.0, 0.0])], ..painter.describe(target, [SIZE, SIZE]) });
+				device.end_pass();
+				album.take(device, format!("{:?} 앞의 면 밀기 {} {}", depth_format, factor, units), Some(target), 0, FULL_RECT, TextureFormat::Rgba8Unorm);
+			}
 		}
 		let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], Some(TextureFormat::Depth24Stencil8));
 		let face = |compare: CompareFunction, operations: [StencilOperation; 3]| StencilFace { compare, operations };
