@@ -204,6 +204,7 @@ jobs:
         run: cargo test -p vanilla-engine-shaderbaker -- --nocapture
 
       - name: HLSL 짓기 (D3DCompile, vs_5_1 과 ps_5_1)
+        if: ${{ !cancelled() }}
         run: cargo test -p vanilla-engine-shaderbaker --test hlsl -- --ignored --nocapture
 
       - name: 결과 올리기

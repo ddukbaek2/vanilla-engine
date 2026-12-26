@@ -210,10 +210,10 @@ impl Toolchain {
 			};
 			return Err(format!("spirv-cross 가 {} 로 옮기지 못했다. {}{}", target.get_name(), standard_error.trim(), hint));
 		}
+		let text = unify_line_breaks(standard_output)?;
 		if target != ShaderTarget::Msl {
-			return Ok(standard_output);
+			return Ok(text.into_bytes());
 		}
-		let text = String::from_utf8(standard_output).map_err(|_| String::from("spirv-cross 가 낸 글이 UTF-8 이 아니다."))?;
 		Ok(text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1).into_bytes())
 	}
 
@@ -241,6 +241,14 @@ impl Toolchain {
 }
 
 //==============================================================================
+/// spirv-cross 가 낸 글의 줄바꿈을 LF 로 맞추기. (윈도우의 spirv-cross 는 표준 출력에 CRLF 로 적는다, 어느 플랫폼에서 구워도 같은 꾸러미가 나오게)
+//==============================================================================
+fn unify_line_breaks(bytes: Vec<u8>) -> Result<String, String> {
+	let text = String::from_utf8(bytes).map_err(|_| String::from("spirv-cross 가 낸 글이 UTF-8 이 아니다."))?;
+	Ok(text.replace("\r\n", "\n"))
+}
+
+//==============================================================================
 /// 고른 프로그램의 경로를 지금 폴더와 상관없게. (부를 때 폴더를 옮기므로, 이름만 준 것은 PATH 에서 찾게 그대로 둔다)
 //==============================================================================
 fn read_absolute_program(path: &Path) -> PathBuf {
@@ -249,5 +257,22 @@ fn read_absolute_program(path: &Path) -> PathBuf {
 	}
 	else {
 		path.to_path_buf()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	//==============================================================================
+	/// 윈도우의 줄바꿈으로 온 글이 맥과 리눅스에서 온 글과 같아진다.
+	//==============================================================================
+	#[test]
+	fn line_breaks_are_unified() {
+		let source = format!("{}\nstruct Output\n{{\n}};\n", PADDED_ELEMENT_TEMPLATE);
+		let unified = unify_line_breaks(source.replace('\n', "\r\n").into_bytes()).expect("글");
+		assert_eq!(unified, source);
+		assert_eq!(unify_line_breaks(source.clone().into_bytes()).expect("글"), source);
+		assert!(unify_line_breaks(vec![0xff]).is_err());
 	}
 }
