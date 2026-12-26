@@ -3,6 +3,7 @@
 //! - 패스 하나가 그리기 명령 묶음(MTLRenderCommandEncoder) 하나다. 처음 그리거나 네모를 비울 때 열고, 아무것도 그리지 않은 패스는 비울 것이 있을 때만 닫으면서 연다.
 //! - 남기고 버리는 것(storeAction)은 열 때 정하지 않고(Unknown) 닫을 때 정한다. 멀티샘플을 푸는 것이 닫는 순간에 오고(resolve_target), 도중에 끊어야 할 때(suspend)는 모두 남겨야 하기 때문이다.
 //! - 풀 텍스처는 열 때 걸어야 하고, 걸었으면 닫을 때 반드시 풀어야 한다. (검사 층이 멈춘다) 엔진이 풀지는 닫을 때에야 알므로 엔진의 판을 바로 걸지 않는다. 그 판이 앞서 푼 것(resolve_habit)만 임시 자리에 풀고, 청이 오면 그 자리에서 엔진의 판으로 옮긴다.
+//!   화면은 엔진이 풀라고 하지 않는다. 장치가 앞 프레임을 보고 닫을 때 풀 패스만 고른다. (copy.rs 의 ScreenResolves)
 //!   처음이거나 앞서와 다른 것을 풀라고 하면 남기고 닫은 뒤 따로 푼다. (1440p 표본 넷에서 GPU 시간이 따로 0.93 ms, 임시 자리 0.43 ms, 바로 0.22 ms 였다)
 //! - 렌더 판의 첫 행은 GL 의 아래이고, 화면의 첫 행은 위다. 화면은 높이가 음수인 뷰포트로 한 번 더 뒤집어 그린다. 창에 그대로 옮겨 낼 수 있고, 무엇보다 화소를 덮는 규칙이 맥의 OpenGL 창과 같아진다.
 //!   화면도 첫 행을 아래로 그려 넘길 때 돌리면, 표본의 자리와 딱 겹친 모서리에서 어느 쪽을 덮는지가 위아래로 갈린다. (2D 예제의 그림 30 장 가운데 12 장에서 화소 1 ~ 387 개가 표본 하나만큼 달랐고, 이렇게 그리면 1 을 넘게 다른 화소가 없다)
@@ -360,7 +361,7 @@ impl DeviceState {
 		self.is_screen_changed |= descriptor.target.is_none();
 		assert!(!self.pass.is_open, "GraphicsDevice::begin_pass: '{}' 앞의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.", descriptor.label);
 		let target = self.find_target(descriptor.target).unwrap_or_else(|| panic!("GraphicsDevice::begin_pass: '{}' 의 판 {:?} 을 모릅니다. 지웠거나 화면이 없는 프레임입니다.", descriptor.label, descriptor.target));
-		let resolve_set = target.resolve_habit;
+		let resolve_set = if descriptor.target.is_some() || self.screen_resolves.open_pass() { target.resolve_habit } else { ResolveSet::default() };
 		let has_placeholder_depth = target.has_placeholder_depth;
 		let find_resolve = |index: usize| target.resolve_scratch_list.get(index).cloned().flatten();
 		let pass = &mut self.pass;
@@ -545,6 +546,7 @@ impl DeviceState {
 			return;
 		};
 		let is_resolved = self.pass.resolve_set.color_mask & 1 != 0;
+		self.screen_resolves.close_pass(is_resolved);
 		let read_action = |pass_attachment: &Option<PassAttachment>| pass_attachment.as_ref().is_some_and(|pass_attachment| pass_attachment.store_action == StoreAction::Store);
 		let store_actions = [read_store_action(read_action(&self.pass.color_list[0]), is_resolved), read_store_action(read_action(&self.pass.depth), false), read_store_action(self.pass.stencil_actions.1 == StoreAction::Store, false)];
 		self.commands.hold_screen_tail(ScreenTail { encoder, is_resolved, store_actions });

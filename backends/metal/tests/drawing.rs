@@ -320,6 +320,57 @@ fn multisample_resolves_match_opengl() {
 }
 
 //==============================================================================
+/// 멀티샘플 판의 네모만 옮긴 것은 통째로 푼 것의 그 네모와 바이트까지 같다. (장치가 셰이더로 표본을 평균한다, 크기를 바꾸는 옮기기는 통째로 풀어서 한다)
+//==============================================================================
+#[test]
+fn copied_samples_match_the_resolve() {
+	if !has_shader_tools() {
+		return;
+	}
+	const PLANE_SIZE: u32 = 128;
+	let device = create_metal();
+	let painter = Painter::new(&device);
+	let mut sequence = NumberSequence(3);
+	device.begin_frame([PLANE_SIZE; 2]).expect("프레임");
+	for format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgb10A2Unorm, TextureFormat::Rgba16Float] {
+		for sample_count in [2, 4] {
+			let surface = device.create_surface(&SurfaceDescriptor { label: "표본", format, size: [PLANE_SIZE; 2], sample_count }).expect("표면");
+			let source = device.create_render_target(&RenderTargetDescriptor { label: "멀티샘플", colors: &[Some(RenderTargetAttachment::Surface(surface))], depth_stencil: None, resolve_source: None }).expect("판");
+			let [(resolved, _), (copied, _)] = [0, 1].map(|_| painter.create_target([PLANE_SIZE; 2], &[format], None));
+			// 표본마다 색이 다른 화소가 많게, 작은 삼각형을 겹쳐 그린다.
+			let vertex_list = (0..1500).flat_map(|_| {
+				let [x, y] = [0, 1].map(|_| sequence.read_ratio() * 2.0 - 1.0);
+				let color = [0; 4].map(|_| sequence.read_ratio());
+				[0; 3].map(|_| [x + sequence.read_ratio() * 0.2 - 0.1, y + sequence.read_ratio() * 0.2 - 0.1, 0.0, color[0], color[1], color[2], color[3]]).into_iter().flatten()
+			}).collect();
+			painter.begin_pass(Some(source), LoadAction::Clear, [0.1, 0.2, 0.3, 0.4]);
+			painter.paint_in_pass(&Paint { vertex_list, ..painter.describe(source, [PLANE_SIZE; 2]) });
+			device.end_pass();
+			painter.begin_pass(Some(copied), LoadAction::Clear, [0.0; 4]);
+			device.end_pass();
+			device.resolve_target(&ResolveDescriptor::new_color(source, Some(resolved), [PLANE_SIZE; 2]));
+			let rect = [3, 5, 120, 111];
+			device.blit(&BlitDescriptor::new_color(Some(source), rect, Some(copied), rect));
+			let read_format = if format == TextureFormat::Rgba16Float { TextureFormat::Rgba32Float } else { TextureFormat::Rgba8Unorm };
+			let read = |target: RenderTargetHandle, rect: [i32; 4]| {
+				let mut bytes = vec![0; read_format.compute_row_byte_count(rect[2] as u32) * rect[3] as usize];
+				device.read_target(Some(target), 0, rect, read_format, &mut bytes).expect("읽기");
+				bytes
+			};
+			let inner_rect = [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]];
+			let pixel_byte_count = read_format.compute_row_byte_count(1);
+			let (resolved_bytes, copied_bytes) = (read(resolved, inner_rect), read(copied, inner_rect));
+			let different_list: Vec<_> = resolved_bytes.chunks_exact(pixel_byte_count).zip(copied_bytes.chunks_exact(pixel_byte_count)).filter(|(left, right)| left != right).collect();
+			println!("표본의 평균 | {:?} | 표본 {} | 다른 화소 {}", format, sample_count, different_list.len());
+			assert!(different_list.is_empty(), "{:?} 표본 {}: 다른 화소 {}, 처음 것 {:?}", format, sample_count, different_list.len(), different_list[0]);
+			// 네모의 밖은 그대로다.
+			assert!(read(copied, [0, 0, PLANE_SIZE as i32, rect[1]]).iter().all(|byte| *byte == 0));
+		}
+	}
+	device.end_frame().expect("프레임");
+}
+
+//==============================================================================
 /// 색인으로 그려 꼭짓점을 나눠 쓰는 삼각형도 따로 그린 삼각형과 바이트까지 같게 칠한다. (꼭짓점마다 값이 다른 그물, 기울기를 내는 셰이더와 보간한 값을 내는 셰이더, 표본 하나와 넷)
 /// - 애플 GPU 는 그런 모서리의 화소를 묶어 칠한다. 굽는 도구가 넣은 글로 막지 않으면 기울기는 화소 넷에 하나가, 멀티샘플의 보간한 값은 아홉에 하나가 다르다. 맥의 OpenGL 도 묶어 칠해 견주지 않는다. (shaderpack.rs 의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
 //==============================================================================

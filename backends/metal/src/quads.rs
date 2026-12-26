@@ -39,6 +39,8 @@ struct QuadValues {
 pub(crate) enum CopyKind {
 	/// 실수와 0 ~ 1 색.
 	Float,
+	/// 0 ~ 1 색을 멀티샘플 원본에서. (형식과 크기를 바꾸지 않는 것만)
+	Samples,
 	/// 정수 색.
 	Integer,
 	/// 깊이.
@@ -72,6 +74,7 @@ impl QuadKey {
 		match self {
 			QuadKey::Clear(_, _, _) => "clearColors",
 			QuadKey::Copy(CopyKind::Float, _) => "copyFloat",
+			QuadKey::Copy(CopyKind::Samples, _) => "copySamples",
 			QuadKey::Copy(CopyKind::Integer, _) => "copyInteger",
 			QuadKey::Copy(CopyKind::Depth, _) => "copyDepth",
 			QuadKey::Copy(CopyKind::Stencil, _) => "copyStencil",
@@ -132,7 +135,7 @@ fn build_quad_pipeline(device: &ProtocolObject<dyn MTLDevice>, key: &QuadKey, ow
 		let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(index) };
 		attachment.setWriteMask(match key {
 			QuadKey::Clear(_, color_mask, color_write) if color_mask & 1 << index != 0 => read_write_mask(*color_write),
-			QuadKey::Copy(CopyKind::Float | CopyKind::Integer, _) => MTLColorWriteMask::All,
+			QuadKey::Copy(CopyKind::Float | CopyKind::Samples | CopyKind::Integer, _) => MTLColorWriteMask::All,
 			_ => MTLColorWriteMask::None,
 		});
 	}
@@ -221,8 +224,9 @@ impl QuadRenderer {
 	/// # 인자
 	/// - `workers`: 일꾼.
 	/// - `format`: 옮겨 받는 형식.
+	/// - `is_screen_multisampled`: 화면이 멀티샘플인지. (그러면 화면의 표본을 바로 읽어 옮기는 것도 짓는다)
 	//==============================================================================
-	pub(crate) fn prepare_copy(&mut self, workers: &WorkerPool, format: TextureFormat) {
+	pub(crate) fn prepare_copy(&mut self, workers: &WorkerPool, format: TextureFormat, is_screen_multisampled: bool) {
 		let mut target = TargetSignature::EMPTY;
 		let kind = if format.is_depth() {
 			target.depth_stencil = Some(format);
@@ -233,6 +237,9 @@ impl QuadRenderer {
 			if format.is_integer() { CopyKind::Integer } else { CopyKind::Float }
 		};
 		self.prepare(workers, QuadKey::Copy(kind, target));
+		if is_screen_multisampled && kind == CopyKind::Float {
+			self.prepare(workers, QuadKey::Copy(CopyKind::Samples, target));
+		}
 	}
 
 	//==============================================================================
@@ -370,15 +377,15 @@ mod tests {
 		target.sample_count = 1;
 		for _ in 0..2 {
 			quads.prepare_clear(&workers, &target);
-			[TextureFormat::Rgba8Unorm, TextureFormat::Rg16Uint, TextureFormat::Depth24].into_iter().for_each(|format| quads.prepare_copy(&workers, format));
+			[TextureFormat::Rgba8Unorm, TextureFormat::Rg16Uint, TextureFormat::Depth24].into_iter().for_each(|format| quads.prepare_copy(&workers, format, true));
 		}
-		assert_eq!((quads.pipeline_table.len(), quads.integer_clear_table.len()), (5, 1));
+		assert_eq!((quads.pipeline_table.len(), quads.integer_clear_table.len()), (6, 1));
 		let slot_list: Vec<_> = quads.pipeline_table.values().cloned().collect();
 		slot_list.iter().for_each(|slot| assert!(slot.wait().is_ok()));
 		assert!([0b11, 0].into_iter().all(|color_mask| quads.open_pipeline(QuadKey::Clear(target, color_mask, [true; 4])).is_ok()));
-		assert_eq!(quads.pipeline_table.len(), 5);
+		assert_eq!(quads.pipeline_table.len(), 6);
 		// 채널 몇만 비우는 꼴은 그 자리에서 짓는다.
 		assert!(quads.open_pipeline(QuadKey::Clear(target, 0b01, [true, false, false, false])).is_ok());
-		assert_eq!(quads.pipeline_table.len(), 6);
+		assert_eq!(quads.pipeline_table.len(), 7);
 	}
 }

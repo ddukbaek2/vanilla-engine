@@ -52,6 +52,55 @@ fn read_presented_pixel(presented: &([u32; 2], Vec<u8>), x: u32, y: u32) -> [u8;
 }
 
 //==============================================================================
+/// 화면을 그리는 도중에 옮기고 읽어도 언제나 그때까지 그린 것이 온다. (장치는 앞 프레임을 보고 어느 패스를 닫으면서 풀지 정한다, 프레임의 꼴이 바뀌어도 같은지 본다)
+/// - 패스마다 화면을 다른 색으로 덮는다. 프레임의 꼴은 글자의 줄이다: p 는 패스, c 는 같은 크기로 옮기기, s 는 절반으로 줄여 옮기기, r 은 읽기.
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn check_screen_copies(device: &MetalDevice, [width, height]: [u32; 2]) {
+	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+	let texture = device.create_texture(&TextureDescriptor::new_target_plane("Window test", TextureFormat::Rgba8Unorm, [width, height], sampler)).unwrap();
+	let target = device.create_render_target(&RenderTargetDescriptor { label: "Window test", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).unwrap();
+	let half = [width as i32 / 2, height as i32 / 2];
+	for (frame_index, plan) in ["p", "pcpspc", "pcpspc", "p", "prpcp", "pcpspc", "ppp", "pcpcpcpc", "pcpcpcp", "prs", "p", "cp"].into_iter().enumerate() {
+		device.begin_frame([width, height]).unwrap();
+		let mut color = [0u8; 4];
+		for (step_index, step) in plan.chars().enumerate() {
+			let place = format!("프레임 {} ({}) 의 {} 번째", frame_index, plan, step_index);
+			let read = |source: Option<RenderTargetHandle>, x: i32, y: i32| {
+				let mut bytes = [0u8; 4];
+				device.read_target(source, 0, [x, y, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
+				bytes
+			};
+			match step {
+				'p' => {
+					color = [step_index as u8 * 20 + 15, frame_index as u8 * 20 + 5, 200, 255];
+					open_pass(device, None, (step_index == 0).then_some(BLUE));
+					device.clear_rect([0, 0, width as i32, height as i32], &[Some(color.map(|value| f32::from(value) / 255.0))], [true; 4], None, None);
+					device.end_pass();
+				}
+				'r' => {
+					assert_eq!(read(None, 7, 9), color, "{}", place);
+				}
+				_ => {
+					let source_rect = [4, 6, 4 + half[0], 6 + half[1]];
+					let target_rect = if step == 'c' { source_rect } else { [4, 6, 4 + half[0] / 2, 6 + half[1] / 2] };
+					device.blit(&BlitDescriptor::new_color(None, source_rect, Some(target), target_rect));
+					// 아직 아무것도 그리지 않은 화면은 정해지지 않은 값이다.
+					if step_index > 0 {
+						assert_eq!(read(Some(target), 5, 7), color, "{}", place);
+					}
+				}
+			}
+		}
+		device.end_frame().unwrap();
+		let presented = device.read_presented_screen().unwrap();
+		assert_eq!(read_presented_pixel(&presented, width / 2, height / 2), color, "프레임 {} ({})", frame_index, plan);
+	}
+	device.delete_render_target(target);
+	device.delete_texture(texture);
+}
+
+//==============================================================================
 /// 받은 창마다의 확인. (표본 수마다 새 장치를 붙였다 뗀다)
 //==============================================================================
 #[cfg(target_os = "macos")]
@@ -147,6 +196,7 @@ fn check_window(request: &GraphicsDeviceRequest) {
 			device.end_frame().unwrap();
 			assert_eq!(read_presented_pixel(&device.read_presented_screen().unwrap(), 3, 3), [0, 255, 0, 255]);
 		}
+		check_screen_copies(&device, [width, height]);
 		assert_eq!(device.read_error_count(), 0, "GPU 의 오류");
 	}
 

@@ -25,6 +25,17 @@ vertex QuadVertex quadVertex(uint index [[vertex_id]], constant QuadValues& valu
 fragment float4 copyFloat(QuadVertex input [[stage_in]], texture2d<float> source [[texture(0)]], sampler sourceSampler [[sampler(0)]]) {
 	return source.sample(sourceSampler, input.coordinate / float2(source.get_width(), source.get_height()), level(0.0));
 }
+// 멀티샘플 원본의 표본을 평균해 옮긴다. (형식과 크기를 바꾸지 않는 0 ~ 1 색만, 값은 GPU 가 푸는 것과 바이트까지 같다)
+fragment float4 copySamples(QuadVertex input [[stage_in]], texture2d_ms<float> source [[texture(0)]]) {
+	uint2 texel = uint2(clamp(floor(input.coordinate), 0.0, float2(source.get_width(), source.get_height()) - 1.0));
+	uint sampleCount = source.get_num_samples();
+	float4 sum = float4(0.0);
+	for (uint index = 0; index < sampleCount; ++index) {
+		sum += source.read(texel, index);
+	}
+	// 두 값의 딱 가운데로 떨어진 평균은 GPU 가 푸는 것처럼 위로 보낸다. (더하는 것은 여덟 비트 한 단계의 64 분의 1)
+	return sum / float(sampleCount) + 1.0 / 16384.0;
+}
 fragment uint4 copyInteger(QuadVertex input [[stage_in]], texture2d<uint> source [[texture(0)]]) {
 	return source.read(uint2(clamp(floor(input.coordinate), 0.0, float2(source.get_width(), source.get_height()) - 1.0)));
 }

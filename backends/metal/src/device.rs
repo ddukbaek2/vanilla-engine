@@ -4,7 +4,7 @@
 //! - 실제 일은 pass.rs(패스와 그리기), copy.rs(올리기와 옮기기), texture.rs, vertexinput.rs, program.rs, pipeline.rs 가 나눠 한다.
 //==============================================================================
 use crate::commands::CommandStream;
-use crate::copy::create_texture_attachment;
+use crate::copy::{create_texture_attachment, ScreenResolves};
 use crate::format::{find_pixel_format, read_support};
 use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
@@ -160,8 +160,10 @@ pub(crate) struct DeviceState {
 	pub(crate) target_table: SlotTable<TargetRecord>,
 	pub(crate) program_table: SlotTable<ProgramRecord>,
 	timer_table: SlotTable<()>,
-	/// 화면으로 그리는 판. (렌더 판과 달리 첫 행이 위다, 멀티샘플이면 패스를 닫을 때마다 풀어 둘 자리가 resolve_scratch_list 에 있다)
+	/// 화면으로 그리는 판. (렌더 판과 달리 첫 행이 위다, 멀티샘플이면 풀어 둘 자리가 resolve_scratch_list 에 있다)
 	screen: Option<TargetRecord>,
+	/// 화면을 언제 푸는지.
+	pub(crate) screen_resolves: ScreenResolves,
 	/// 화면의 표본 수.
 	screen_sample_count: u32,
 	/// 이 프레임에 화면의 패스를 열었거나 화면으로 옮겼는지. (그런 프레임만 창에 넘긴다)
@@ -186,7 +188,7 @@ impl DeviceState {
 			// 화면을 렌더 판으로 옮길 때는 위아래를 뒤집느라 늘 네모를 그린다.
 			let screen_signature = read_screen_signature(self.screen_sample_count);
 			self.quads.prepare_clear(workers, &screen_signature);
-			screen_signature.colors.iter().flatten().for_each(|format| self.quads.prepare_copy(workers, *format));
+			screen_signature.colors.iter().flatten().for_each(|format| self.quads.prepare_copy(workers, *format, self.screen_sample_count > 1));
 		}
 		if self.is_built_ahead {
 			self.shader_builder.build_ahead();
@@ -327,14 +329,6 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 화면의 색. (표본 하나, 멀티샘플이면 풀어 둔 것)
-	//==============================================================================
-	pub(crate) fn find_screen_color(&self) -> Option<TargetAttachment> {
-		let screen = self.screen.as_ref()?;
-		screen.resolve_scratch_list.first().or_else(|| screen.color_list.first()).cloned().flatten()
-	}
-
-	//==============================================================================
 	/// 화면으로 그리는 판 짓기. (크기가 같으면 그대로)
 	//==============================================================================
 	fn prepare_screen(&mut self, screen_size: [u32; 2]) -> Result<(), String> {
@@ -371,7 +365,7 @@ impl DeviceState {
 	/// 넘겼으면 true. 창 없이 지었거나 창이 보이지 않으면 false.
 	//==============================================================================
 	fn present_screen(&mut self) -> bool {
-		let Some(screen_color) = self.find_screen_color() else {
+		let Some(screen_color) = self.open_screen_color() else {
 			return false;
 		};
 		self.window.as_mut().is_some_and(|window| window.present(&mut self.commands, &screen_color))
@@ -544,6 +538,7 @@ impl MetalDevice {
 				program_table: SlotTable::new(),
 				timer_table: SlotTable::new(),
 				screen: None,
+				screen_resolves: ScreenResolves::default(),
 				screen_sample_count,
 				is_screen_changed: false,
 				window: None,
@@ -977,7 +972,7 @@ impl GraphicsDevice for MetalDevice {
 		if target.is_drawable() {
 			let workers = &state.shader_builder.workers;
 			state.quads.prepare_clear(workers, &target.signature);
-			target.color_list.iter().flatten().for_each(|attachment| state.quads.prepare_copy(workers, attachment.format));
+			target.color_list.iter().flatten().for_each(|attachment| state.quads.prepare_copy(workers, attachment.format, state.screen_sample_count > 1));
 		}
 		Ok(RenderTargetHandle::from_index(state.target_table.insert(target)))
 	}
@@ -1186,6 +1181,7 @@ impl GraphicsDevice for MetalDevice {
 		assert!(!state.pass.is_open(), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 		state.commands.close_screen_tail(true);
 		let is_presented = std::mem::take(&mut state.is_screen_changed) && autoreleasepool(|_| state.present_screen());
+		state.screen_resolves.end_frame();
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
 		let (serial, completed_serial) = (state.commands.get_serial(), state.commands.get_completed_serial());

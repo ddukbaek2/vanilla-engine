@@ -1,7 +1,7 @@
 //==============================================================================
 //! 올리기, 옮기기, 풀기, 읽기, 밉맵.
 //! - 올리기는 고리 버퍼에 바이트를 담고 GPU 가 텍스처로 옮긴다. 이 묶음의 본 명령이 아직 쓰지 않은 텍스처면 앞 명령에 적어 연 패스를 끊지 않는다. 이미 쓴 텍스처면 본 명령에 차례대로 적고, 패스가 열려 있으면 끊는다.
-//! - 옮기기는 형식과 크기가 같으면 GPU 의 옮기기로, 다르면 네모를 그려 한다. 멀티샘플 원본은 먼저 푼다.
+//! - 옮기기는 형식과 크기가 같으면 GPU 의 옮기기로, 다르면 네모를 그려 한다. 멀티샘플 원본에서 크기를 바꾸지 않고 옮기면 그 네모의 표본만 읽어 평균하고, 아니면 먼저 통째로 푼다.
 //! - 화면은 첫 행이 위라(pass.rs), 화면과 렌더 판 사이의 옮기기는 화면 쪽 네모를 뒤집어 늘 그려서 한다. 화면 읽기는 행의 차례를 돌려 담는다.
 //==============================================================================
 use crate::device::{DeviceState, ResolveSet};
@@ -54,6 +54,78 @@ fn read_blit_rects(descriptor: &BlitDescriptor, source: &TargetAttachment, targe
 	(source_rect, target_rect)
 }
 
+/// 멀티샘플 화면을 언제 푸는지. (푼 그림이 있어야 했던 패스를 적어, 다음 프레임에서 그 패스만 닫으면서 푼다)
+/// - 풀 자리를 걸고 연 패스는 닫을 때 늘 풀어야 하고, 이어 그릴 패스면 표본까지 남겨 두 배로 비싸다. 걸지 않고 연 패스가 마지막이면 뒤에 따로 푸는 패스가 하나 는다. 프레임의 패스는 대개 앞 프레임과 같아 둘 다 드물다.
+#[derive(Default)]
+pub(crate) struct ScreenResolves {
+	/// 이 프레임에서 연 화면 패스의 수.
+	pass_count: usize,
+	/// 앞 프레임에서 연 수.
+	previous_pass_count: usize,
+	/// 이 프레임에서 마지막으로 그린 패스의 번호. (열기만 하고 그리지 않은 것은 뺀다)
+	drawn_index: Option<usize>,
+	/// 이 프레임에서 뒤에 푼 그림이 있어야 했던 패스의 번호. (작은 것부터)
+	needed_list: Vec<usize>,
+	previous_needed_list: Vec<usize>,
+	/// 푼 그림이 화면의 지금 그림인지.
+	is_resolved: bool,
+}
+
+impl ScreenResolves {
+	//==============================================================================
+	/// 화면의 패스를 하나 열기.
+	///
+	/// # 돌려줌
+	/// 풀 자리를 걸고 열지. (앞 프레임에 없던 차례면 건다)
+	//==============================================================================
+	pub(crate) fn open_pass(&mut self) -> bool {
+		let index = self.pass_count;
+		self.pass_count += 1;
+		index >= self.previous_pass_count || self.previous_needed_list.binary_search(&index).is_ok()
+	}
+
+	//==============================================================================
+	/// 화면에 그린 패스를 닫기.
+	///
+	/// # 인자
+	/// - `is_resolved`: 닫으면서 푸는지.
+	//==============================================================================
+	pub(crate) fn close_pass(&mut self, is_resolved: bool) {
+		self.drawn_index = self.pass_count.checked_sub(1);
+		self.is_resolved = is_resolved;
+	}
+
+	//==============================================================================
+	/// 패스가 아닌 것으로 화면을 고쳤다고 적기. (푼 그림이 낡았다)
+	//==============================================================================
+	fn mark_stale(&mut self) {
+		self.is_resolved = false;
+	}
+
+	//==============================================================================
+	/// 푼 그림이 있어야 한다고 적기.
+	///
+	/// # 돌려줌
+	/// 지금 풀어야 하는지. (이미 풀었으면 거짓)
+	//==============================================================================
+	fn note_need(&mut self) -> bool {
+		if let Some(index) = self.drawn_index.filter(|index| self.needed_list.last() != Some(index)) {
+			self.needed_list.push(index);
+		}
+		!std::mem::replace(&mut self.is_resolved, true)
+	}
+
+	//==============================================================================
+	/// 프레임 닫기.
+	//==============================================================================
+	pub(crate) fn end_frame(&mut self) {
+		self.previous_pass_count = std::mem::take(&mut self.pass_count);
+		self.drawn_index = None;
+		std::mem::swap(&mut self.previous_needed_list, &mut self.needed_list);
+		self.needed_list.clear();
+	}
+}
+
 /// 판 사이의 옮기기 하나. (색 한 장이나 깊이)
 struct PlaneCopy {
 	source: TargetAttachment,
@@ -64,6 +136,16 @@ struct PlaneCopy {
 }
 
 impl PlaneCopy {
+	//==============================================================================
+	/// 멀티샘플 원본의 표본을 셰이더로 평균해 옮길 수 있는지. (0 ~ 1 색을 형식과 크기를 바꾸지 않고, 뒤집는 것은 된다)
+	/// - 반 정밀도와 sRGB 는 셰이더가 낸 값을 담는 반올림이 GPU 가 푸는 것과 갈려 뺀다.
+	//==============================================================================
+	fn can_read_samples(&self) -> bool {
+		let read_lengths = |[left, bottom, right, top]: [i32; 4]| [(right - left).abs(), (top - bottom).abs()];
+		let is_supported = matches!(self.source.format, TextureFormat::Rgba8Unorm | TextureFormat::Rgb8Unorm | TextureFormat::R8Unorm | TextureFormat::Rgb10A2Unorm) && self.source.format == self.target.format;
+		self.source.sample_count > 1 && self.target.sample_count == 1 && is_supported && read_lengths(self.source_rect) == read_lengths(self.target_rect)
+	}
+
 	//==============================================================================
 	/// 같은 크기로 뒤집지 않고 두 판의 안에서만 옮기는지.
 	//==============================================================================
@@ -183,17 +265,26 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 읽을 한 장. (화면이 멀티샘플이면 패스를 닫을 때마다 풀어 둔 색)
+	/// 읽을 색 한 장. (화면이 멀티샘플이면 풀어 둔 색, 풀지 않았으면 여기서 푼다)
 	//==============================================================================
-	fn find_source_attachment(&self, source: Option<RenderTargetHandle>, color_index: Option<usize>) -> Option<TargetAttachment> {
-		match (source, color_index) {
-			(None, Some(0)) => {
-				self.find_screen_color()
-			}
-			_ => {
-				self.find_attachment(source, color_index)
-			}
+	fn open_source_color(&mut self, source: Option<RenderTargetHandle>, color_index: usize) -> Option<TargetAttachment> {
+		if source.is_none() && color_index == 0 { self.open_screen_color() } else { self.find_attachment(source, Some(color_index)) }
+	}
+
+	//==============================================================================
+	/// 화면을 표본 하나로 푼 색. (멀티샘플이 아니면 화면 그대로)
+	/// - 화면의 마지막 패스가 닫으면서 풀었으면 그대로 쓰고, 아니면 여기서 푼다. 어느 패스 뒤에 풀 것이 있었는지 적어 두어, 다음 프레임은 그 패스만 풀 자리를 걸고 연다. (ScreenResolves)
+	//==============================================================================
+	pub(crate) fn open_screen_color(&mut self) -> Option<TargetAttachment> {
+		let screen = self.find_target(None)?;
+		let color = screen.color_list.first().cloned().flatten()?;
+		let Some(resolved_color) = screen.resolve_scratch_list.first().cloned().flatten() else {
+			return Some(color);
+		};
+		if self.screen_resolves.note_need() {
+			self.resolve_plane(&color, &resolved_color, true, false, false);
 		}
+		Some(resolved_color)
 	}
 
 	//==============================================================================
@@ -211,11 +302,15 @@ impl DeviceState {
 	pub(crate) fn blit_targets(&mut self, descriptor: &BlitDescriptor) {
 		self.is_screen_changed |= descriptor.target.is_none();
 		if descriptor.is_color {
-			let source = self.find_source_attachment(descriptor.source, Some(descriptor.source_attachment_index));
+			let source = self.find_attachment(descriptor.source, Some(descriptor.source_attachment_index));
 			let target = self.find_attachment(descriptor.target, Some(descriptor.target_attachment_index));
 			if let (Some(source), Some(target)) = (source, target) {
 				let (source_rect, target_rect) = read_blit_rects(descriptor, &source, &target);
-				self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: descriptor.is_linear }, true, false);
+				let copy = PlaneCopy { source, source_rect, target, target_rect, is_linear: descriptor.is_linear };
+				self.copy_color(copy, descriptor.source.is_none());
+			}
+			if descriptor.target.is_none() {
+				self.screen_resolves.mark_stale();
 			}
 		}
 		if descriptor.is_depth || descriptor.is_stencil {
@@ -225,6 +320,30 @@ impl DeviceState {
 				self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: false }, descriptor.is_depth, descriptor.is_stencil && has_stencil);
 			}
 		}
+	}
+
+	//==============================================================================
+	/// 색 한 장 옮기기.
+	/// - 멀티샘플 원본에서 크기를 바꾸지 않고 옮길 때는 그 네모의 표본만 읽는다. 통째로 푸는 것보다 싸다. (화면에서 작은 네모를 예순여덟 번 떠 오는 프레임의 GPU 시간이 31.7 ms 에서 11.4 ms)
+	///
+	/// # 인자
+	/// - `copy`: 옮길 것. (원본은 풀지 않은 것)
+	/// - `is_screen_source`: 원본이 화면인지.
+	//==============================================================================
+	fn copy_color(&mut self, mut copy: PlaneCopy, is_screen_source: bool) {
+		if copy.can_read_samples() {
+			self.mark_plane_used(&copy.source);
+			self.mark_plane_used(&copy.target);
+			self.draw_plane_copy(&copy, false);
+			return;
+		}
+		if is_screen_source && copy.source.sample_count > 1 {
+			match self.open_screen_color() {
+				Some(resolved_color) => copy.source = resolved_color,
+				None => return,
+			}
+		}
+		self.copy_plane(copy, true, false);
 	}
 
 	//==============================================================================
@@ -278,6 +397,7 @@ impl DeviceState {
 				(true, _, _) => CopyKind::Stencil,
 				(false, true, _) => CopyKind::Depth,
 				(false, false, true) => CopyKind::Integer,
+				(false, false, false) if source.sample_count > 1 => CopyKind::Samples,
 				(false, false, false) => CopyKind::Float,
 			};
 			let view = (!is_stencil).then(|| self.create_plane_view(source));
@@ -528,7 +648,7 @@ impl DeviceState {
 	//==============================================================================
 	pub(crate) fn copy_target(&mut self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
 		let is_screen = source.is_none();
-		let Some(source) = self.find_source_attachment(source, Some(0)) else {
+		let Some(source) = self.find_attachment(source, Some(0)) else {
 			return;
 		};
 		let Some(target) = self.texture_table.get(texture.read_index()).map(|record| create_texture_attachment(record, texture, region.level, region.layer)) else {
@@ -549,7 +669,7 @@ impl DeviceState {
 			}
 		}
 		let source_rect = if is_screen { flip_edge_rect(source_rect, source.size[1]) } else { source_rect };
-		self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: false }, true, false);
+		self.copy_color(PlaneCopy { source, source_rect, target, target_rect, is_linear: false }, is_screen);
 	}
 
 	//==============================================================================
@@ -568,7 +688,7 @@ impl DeviceState {
 		if bytes.len() < byte_count {
 			return Err(format!("GraphicsDevice::read_target: 받을 자리가 모자랍니다. ({} x {} 의 {:?} 에 {} 바이트, 받은 것 {} 바이트)", width, height, format, byte_count, bytes.len()));
 		}
-		let Some(attachment) = self.find_source_attachment(source, Some(attachment_index)) else {
+		let Some(attachment) = self.open_source_color(source, attachment_index) else {
 			return Err(format!("GraphicsDevice::read_target: 판에 {} 번 색 판이 없습니다.", attachment_index));
 		};
 		if attachment.sample_count > 1 {
