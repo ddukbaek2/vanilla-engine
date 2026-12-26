@@ -102,6 +102,8 @@ fn errors_name_the_reason() {
 		fragment_hash: read_sha256(COLOR_SOURCE.as_bytes()),
 		name: String::from("틀린 것"),
 		reflection: ShaderReflection::default(),
+		pipelines: Vec::new(),
+		first_use: u32::MAX,
 		code_list: vec![ShaderCode { target: ShaderTarget::Dxil, vertex: b"DXBC0123456789abcdef".to_vec(), fragment: [&b"DXBC"[..], &[0; 16]].concat(), variants: Vec::new() }],
 	};
 	let mut library = ShaderPackLibrary::new_with_baker(ShaderTarget::Dxil, None, std::env::temp_dir());
