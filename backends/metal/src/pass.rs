@@ -317,6 +317,27 @@ pub(crate) fn clip_rect(rect: [i32; 4], size: [u32; 2]) -> Option<[u32; 4]> {
 }
 
 //==============================================================================
+/// 프레임에서 처음 여는 화면의 패스는 이어 그리라는 것(Load)도 비우며 열기. (색은 0, 깊이는 1, 스텐실은 0)
+/// - 화면의 내용은 앞 프레임의 것이 남지 않는다. (GraphicsDevice::begin_frame) 앞 프레임의 끝에서 버린 표본과 깊이를 메모리에서 읽어 들이지 않고, 게임이 비우지 않은 자리에 쓰레기가 보이지 않게 한다.
+//==============================================================================
+fn clear_first_screen_pass<'a>(descriptor: &PassDescriptor<'a>) -> PassDescriptor<'a> {
+	let mut descriptor = *descriptor;
+	if descriptor.color_actions[0].0 == LoadAction::Load {
+		descriptor.color_actions[0].0 = LoadAction::Clear;
+		descriptor.clear_colors[0] = [0.0; 4];
+	}
+	if descriptor.depth_actions.0 == LoadAction::Load {
+		descriptor.depth_actions.0 = LoadAction::Clear;
+		descriptor.clear_depth = 1.0;
+	}
+	if descriptor.stencil_actions.0 == LoadAction::Load {
+		descriptor.stencil_actions.0 = LoadAction::Clear;
+		descriptor.clear_stencil = 0;
+	}
+	descriptor
+}
+
+//==============================================================================
 /// 판 안의 네모를 위아래로 뒤집기. (왼쪽, 아래, 가로, 세로 를 왼쪽, 위, 가로, 세로 로, 거꾸로도 같다)
 //==============================================================================
 pub(crate) fn flip_clipped_rect([left, bottom, width, height]: [u32; 4], target_height: u32) -> [u32; 4] {
@@ -328,6 +349,14 @@ impl DeviceState {
 	/// 패스 열기. (고른 것을 비우고, 명령 묶음은 처음 그릴 때 연다)
 	//==============================================================================
 	pub(crate) fn open_pass(&mut self, descriptor: &PassDescriptor) {
+		let cleared_descriptor;
+		let descriptor = if descriptor.target.is_none() && !self.is_screen_changed {
+			cleared_descriptor = clear_first_screen_pass(descriptor);
+			&cleared_descriptor
+		}
+		else {
+			descriptor
+		};
 		self.is_screen_changed |= descriptor.target.is_none();
 		assert!(!self.pass.is_open, "GraphicsDevice::begin_pass: '{}' 앞의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.", descriptor.label);
 		let target = self.find_target(descriptor.target).unwrap_or_else(|| panic!("GraphicsDevice::begin_pass: '{}' 의 판 {:?} 을 모릅니다. 지웠거나 화면이 없는 프레임입니다.", descriptor.label, descriptor.target));

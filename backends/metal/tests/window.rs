@@ -96,12 +96,34 @@ fn check_window(request: &GraphicsDeviceRequest) {
 			assert_eq!(read_presented_pixel(&presented, x, y), expected_pixel, "표본 {}, {}", expected_sample_count, place);
 		}
 
+		// 앞 프레임의 화면은 남지 않는다. 비우지 않은 자리는 늘 검정이다.
+		device.begin_frame([width, height]).unwrap();
+		open_pass(&device, None, None);
+		device.clear_rect([0, 0, 40, 30], &[Some(GREEN)], [true; 4], None, None);
+		device.end_pass();
+		device.end_frame().unwrap();
+		let presented = device.read_presented_screen().expect("넘긴 드로어블");
+		assert_eq!([read_presented_pixel(&presented, 10, 10), read_presented_pixel(&presented, 10, height - 10)], [[0, 0, 0, 255], [0, 255, 0, 255]]);
+
 		// 레이어는 창의 크기와 배율과 색 공간을 따르고, 화면의 크기가 바뀌면 드로어블도 바뀐다.
 		let (drawable_size, scale_factor, frame, is_window_color_space) = device.read_layer_values().expect("레이어");
 		assert_eq!(drawable_size, [f64::from(width), f64::from(height)]);
 		assert_eq!(scale_factor, request.scale_factor);
 		assert_eq!(frame, [0.0, 0.0, f64::from(width) / scale_factor, f64::from(height) / scale_factor]);
 		assert!(is_window_color_space, "레이어의 색 공간이 창의 것이 아니다");
+		// 뷰의 크기가 바뀌면 다음 프레임 머리에서 레이어도 바뀐다. (창 라이브러리가 받은 크기와 같이 온다)
+		let NativeWindowHandle::MacOs { view } = request.window_handle else {
+			panic!("맥의 창이 아니다");
+		};
+		// SAFETY: 엔진이 쥔 창의 뷰이고 주 스레드다.
+		let view = unsafe { &*view.cast::<objc2_app_kit::NSView>() };
+		let first_size = view.frame().size;
+		view.setFrameSize(objc2_core_foundation::CGSize { width: 100.0, height: 50.0 });
+		device.begin_frame([(100.0 * scale_factor) as u32, (50.0 * scale_factor) as u32]).unwrap();
+		device.end_frame().unwrap();
+		let (drawable_size, _, frame, _) = device.read_layer_values().expect("레이어");
+		assert_eq!((drawable_size, frame), ([100.0 * scale_factor, 50.0 * scale_factor], [0.0, 0.0, 100.0, 50.0]), "뷰의 크기를 따르지 않는다");
+		view.setFrameSize(first_size);
 		for size in [[200, 100], [64, 300], [width, height]] {
 			device.begin_frame(size).unwrap();
 			open_pass(&device, None, Some(BLUE));

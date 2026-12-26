@@ -10,9 +10,9 @@
 //!
 //! # 기다리는 자리
 //! - 화면의 주사를 기다리는 곳은 프레임을 닫는 끝의 wait_for_next_frame 하나다. 방금 그린 것을 넘긴 뒤 다음 프레임의 드로어블을 미리 받는다. 셋이 돌아가므로, 앞앞 프레임의 드로어블이 돌아올 때(앞 프레임이 화면에 나갈 때)까지 여기서 선다.
-//!   OpenGL 의 flushBuffer 가 수직 동기에서 하는 것과 같은 자리이고 같은 깊이(넘긴 것 하나가 기다리는 동안 다음 것을 그린다)다. 기다린 뒤에 창의 사건을 받고 다음 프레임을 시작하므로 입력이 기다린 만큼 낡지 않는다. 프레임 머리에서 받으면 받은 입력을 들고 기다리게 된다.
+//!   OpenGL 도 프레임의 끝(flushBuffer)에서 앞의 것이 나갈 때까지 선다. 깊이도 같다: 넘긴 것 하나가 기다리는 동안 다음 것을 그린다. 기다린 뒤에 창의 사건을 받고 다음 프레임을 시작하므로 입력이 기다린 만큼 낡지 않는다. 프레임 머리에서 받으면 받은 입력을 들고 기다리게 된다.
 //! - 주사율을 셈하지 않고 레이어의 displaySyncEnabled 에 맡긴다. 60 Hz 는 주사마다, ProMotion 은 다 그린 때의 가장 가까운 주사에 나간다.
-//! - 보이지 않는 창(가려짐, 최소화, 숨김, 다른 스페이스)은 드로어블을 받지 않는다. 넘긴 것이 화면에 나가지 않아 드로어블이 돌아오지 않고, nextDrawable 이 1 초씩 선다. 그동안은 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
+//! - 보이지 않는 창(가려짐, 최소화, 숨김, 다른 스페이스)은 드로어블을 받지 않는다. 화면에 나가지 않는 창에서는 드로어블이 돌아오지 않을 수 있고, 그러면 nextDrawable 이 1 초까지 선다. 그동안은 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
 //==============================================================================
 use crate::commands::CommandStream;
 use crate::memory::MetalDeviceObject;
@@ -20,8 +20,8 @@ use crate::pipeline::MetalPipeline;
 use crate::program::build_library;
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::MainThreadMarker;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSColorSpace, NSScreen, NSView, NSWindow, NSWindowOcclusionState};
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::NSString;
@@ -83,6 +83,8 @@ pub(crate) struct WindowOutput {
 	retry_instant: Option<Instant>,
 	/// 앞 프레임을 닫은 때.
 	last_frame_instant: Instant,
+	/// 한 번이라도 넘겼는지.
+	has_presented: bool,
 	/// 보이지 않는 창에도 넘기는지. (시험과 재기용, 환경 변수 VANILLA_METAL_PRESENT_HIDDEN=1)
 	is_hidden_presented: bool,
 	/// 마지막에 넘긴 드로어블을 쥐어 두는지와 그것. (시험용)
@@ -134,7 +136,7 @@ impl WindowOutput {
 			root_layer.addSublayer(&layer);
 		});
 		let is_hidden_presented = std::env::var("VANILLA_METAL_PRESENT_HIDDEN").is_ok_and(|value| value == "1");
-		Ok(WindowOutput { view, layer, pipeline, use_vertical_sync, drawable_size: [0, 0], layer_frame, scale_factor, color_space: None, drawable: None, retry_instant: None, last_frame_instant: Instant::now(), is_hidden_presented, is_presented_kept: false, presented_drawable: None })
+		Ok(WindowOutput { view, layer, pipeline, use_vertical_sync, drawable_size: [0, 0], layer_frame, scale_factor, color_space: None, drawable: None, retry_instant: None, last_frame_instant: Instant::now(), has_presented: false, is_hidden_presented, is_presented_kept: false, presented_drawable: None })
 	}
 
 	//==============================================================================
@@ -172,9 +174,10 @@ impl WindowOutput {
 
 	//==============================================================================
 	/// 창이 조금이라도 보이는지.
+	/// - 갓 띄운 창은 보인다는 알림이 한두 프레임 늦다. 첫 프레임은 띄우기만 했으면 넘긴다. 그래야 빈 창이 먼저 보이지 않고, 아직 아무것도 넘기지 않아 드로어블이 남아 있으므로 서지도 않는다.
 	//==============================================================================
 	fn is_shown(&self) -> bool {
-		self.is_hidden_presented || self.view.window().is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
+		self.is_hidden_presented || self.view.window().is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible) || !self.has_presented && window.isVisible())
 	}
 
 	//==============================================================================
@@ -229,6 +232,7 @@ impl WindowOutput {
 		encoder.endEncoding();
 		let metal_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 		command_buffer.presentDrawable(metal_drawable);
+		self.has_presented = true;
 		if self.is_presented_kept {
 			self.presented_drawable = Some(drawable);
 		}
@@ -262,7 +266,8 @@ impl WindowOutput {
 	//==============================================================================
 	fn read_refresh_rate(&self) -> f64 {
 		let screen = self.view.window().and_then(|window: Retained<NSWindow>| window.screen()).or_else(|| MainThreadMarker::new().and_then(NSScreen::mainScreen));
-		screen.map(|screen| screen.maximumFramesPerSecond() as f64).filter(|refresh_rate| *refresh_rate >= 1.0).unwrap_or(FALLBACK_REFRESH_RATE)
+		// 맥 12 부터 있는 물음이다.
+		screen.filter(|screen| screen.respondsToSelector(sel!(maximumFramesPerSecond))).map(|screen| screen.maximumFramesPerSecond() as f64).filter(|refresh_rate| *refresh_rate >= 1.0).unwrap_or(FALLBACK_REFRESH_RATE)
 	}
 
 	//==============================================================================

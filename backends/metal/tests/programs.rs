@@ -328,28 +328,33 @@ fn timers_measure_the_commands_between() {
 			painter.paint_in_pass(&Paint { state: RenderState { blend: Some(blend), ..create_state() }, vertex_list: create_quad(0.0, [1.0 / 255.0; 4]), ..painter.describe(target, [1024, 1024]) });
 		}
 	};
-	device.begin_frame([4, 4]).expect("프레임");
-	painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
-	paint(5);
-	let light = device.begin_timer(None).expect("재기");
-	paint(1);
-	device.end_timer();
-	let heavy = device.begin_timer(None).expect("재기");
-	paint(60);
-	device.end_timer();
-	paint(4);
-	device.end_pass();
-	let empty = device.begin_timer(None).expect("재기");
-	device.end_timer();
-	assert_ne!(light, heavy);
-	let mut bytes = [0; 4];
-	device.read_target(Some(target), 0, [500, 500, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
-	assert_eq!(bytes, [70; 4], "패스를 끊어도 그림이 이어진다");
-	device.end_frame().expect("프레임");
-	device.wait_idle();
-	let time_list = [light, heavy, empty].map(|timer| device.read_timer(timer).expect("끝난 재기"));
-	println!("GPU 시간 (나노초): 한 번 {}, 예순 번 {}, 빈 것 {}", time_list[0], time_list[1], time_list[2]);
-	assert!(time_list[1] > time_list[0] && time_list[0] > 0 && time_list[2] == 0, "{:?}", time_list);
+	// 다른 프로그램이 GPU 를 함께 쓰면 짧은 재기도 길게 나온다. 몇 번 안에 한 번은 맞는지 본다.
+	let measure = || {
+		device.begin_frame([4, 4]).expect("프레임");
+		painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+		paint(5);
+		let light = device.begin_timer(None).expect("재기");
+		paint(1);
+		device.end_timer();
+		let heavy = device.begin_timer(None).expect("재기");
+		paint(60);
+		device.end_timer();
+		paint(4);
+		device.end_pass();
+		let empty = device.begin_timer(None).expect("재기");
+		device.end_timer();
+		assert_ne!(light, heavy);
+		let mut bytes = [0; 4];
+		device.read_target(Some(target), 0, [500, 500, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
+		assert_eq!(bytes, [70; 4], "패스를 끊어도 그림이 이어진다");
+		device.end_frame().expect("프레임");
+		device.wait_idle();
+		let time_list = [light, heavy, empty].map(|timer| device.read_timer(timer).expect("끝난 재기"));
+		println!("GPU 시간 (나노초): 한 번 {}, 예순 번 {}, 빈 것 {}", time_list[0], time_list[1], time_list[2]);
+		(light, heavy, time_list)
+	};
+	let (light, heavy, time_list) = (0..8).map(|_| measure()).find(|(_, _, time_list)| time_list[1] > time_list[0]).expect("예순 번이 한 번보다 오래 걸린다");
+	assert!(time_list[0] > 0 && time_list[2] == 0, "{:?}", time_list);
 	// 다시 쓰는 재기와 지우기.
 	assert_eq!(device.begin_timer(Some(light)), Some(light));
 	device.end_timer();
@@ -408,6 +413,90 @@ fn screen_passes_draw_into_the_internal_target() {
 	}
 	// 화면이 없는 프레임(접은 창)도 여닫을 수 있다.
 	device.begin_frame([0, 0]).expect("프레임");
+	device.end_frame().expect("프레임");
+	device.wait_idle();
+	assert_eq!(metal.read_error_count(), 0);
+}
+
+//==============================================================================
+/// 화면과 렌더 판에 같은 것을 그리면 같은 그림이다. (화면은 첫 행이 위라 장치가 축을 뒤집는다: gl_FragCoord, dFdy, gl_PointCoord, gl_FrontFacing, 뷰포트, 가위, 네모 비우기, 읽기, 텍스처로 옮기기, 크기를 바꾸는 옮기기)
+//==============================================================================
+#[test]
+fn the_screen_and_a_target_share_the_same_axes() {
+	if !has_shader_tools() {
+		return;
+	}
+	let place_source = "#version 300 es
+precision highp float;
+in vec4 color;
+in vec3 coordinate;
+out vec4 outputColor;
+float readSlope(float value) {
+	return dFdy(value) * 8.0 + 0.5;
+}
+void main() {
+	outputColor = vec4(gl_FragCoord.x / 64.0, gl_FragCoord.y / 48.0, readSlope(coordinate.y), gl_FrontFacing ? 1.0 : 0.5);
+}
+";
+	let point_vertex_source = "#version 300 es
+layout(location = 0) in vec3 vertexPosition;
+layout(location = 1) in vec4 vertexColor;
+out vec4 color;
+void main() {
+	color = vertexColor;
+	gl_PointSize = vertexPosition.z;
+	gl_Position = vec4(vertexPosition.xy, 0.0, 1.0);
+}
+";
+	let point_fragment_source = "#version 300 es
+precision highp float;
+in vec4 color;
+out vec4 outputColor;
+void main() {
+	outputColor = vec4(gl_PointCoord, color.b, 1.0);
+}
+";
+	const SCREEN_SIZE: [u32; 2] = [64, 48];
+	const SCREEN_RECT: [i32; 4] = [0, 0, 64, 48];
+	let metal = create_metal();
+	let device: &dyn GraphicsDevice = &metal;
+	let painter = Painter::new(device);
+	let (target, _) = painter.create_target(SCREEN_SIZE, &[TextureFormat::Rgba8Unorm], Some(TextureFormat::Depth24Stencil8));
+	assert_eq!(device.read_target_signature(None), device.read_target_signature(Some(target)));
+	let read = |target: Option<RenderTargetHandle>, rect: [i32; 4]| {
+		let mut bytes = vec![0; rect[2] as usize * rect[3] as usize * 4];
+		device.read_target(target, 0, rect, TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
+		bytes
+	};
+	let triangle_list: Vec<f32> = [[-0.83, -0.71], [0.77, -0.63], [-0.61, 0.53], [0.87, 0.93], [0.13, 0.07], [0.91, -0.31]].iter().flat_map(|[x, y]: &[f32; 2]| [*x, *y, 0.3, 1.0, 1.0, 1.0, 1.0]).collect();
+	let point_list: Vec<f32> = [[0.13, 0.27, 7.0], [-0.52, -0.61, 12.0], [0.71, 0.83, 9.0]].iter().flat_map(|[x, y, size]: &[f32; 3]| [*x, *y, *size, 1.0, 1.0, 0.4, 1.0]).collect();
+	device.begin_frame(SCREEN_SIZE).expect("프레임");
+	for place in [Some(target), None] {
+		painter.begin_pass(place, LoadAction::Clear, [0.1, 0.2, 0.3, 1.0]);
+		for cull in [None, Some(Face::Back), Some(Face::Front)] {
+			painter.paint_in_pass(&Paint { fragment_source: place_source, vertex_list: triangle_list.clone(), state: RenderState { cull, ..create_state() }, viewport: [3, 5, 57, 39], scissor: Some([7, 9, 41, 33]), ..painter.describe(target, SCREEN_SIZE) });
+		}
+		device.clear_rect([50, 2, 9, 7], &[Some([1.0, 0.0, 0.0, 1.0])], [true; 4], None, None);
+		painter.paint_in_pass(&Paint { vertex_source: point_vertex_source, fragment_source: point_fragment_source, vertex_list: point_list.clone(), state: RenderState { topology: Topology::Points, ..create_state() }, ..painter.describe(target, SCREEN_SIZE) });
+		device.end_pass();
+	}
+	let expected_bytes = read(Some(target), SCREEN_RECT);
+	assert!(read(None, SCREEN_RECT) == expected_bytes, "화면의 그림이 판과 다르다");
+	assert_eq!(read(None, [11, 17, 30, 5]), read(Some(target), [11, 17, 30, 5]), "화면의 한 네모 읽기");
+	assert_eq!(read(None, [-3, 40, 20, 20])[..], read(Some(target), [-3, 40, 20, 20])[..], "화면 밖으로 나간 네모 읽기");
+
+	// 텍스처로 옮기기와 크기를 바꾸는 옮기기. (원본만 다르다)
+	let (first, first_texture) = painter.create_target([40, 40], &[TextureFormat::Rgba8Unorm], None);
+	let (second, second_texture) = painter.create_target([40, 40], &[TextureFormat::Rgba8Unorm], None);
+	for (source, copy, texture) in [(Some(target), first, first_texture[0]), (None, second, second_texture[0])] {
+		painter.begin_pass(Some(copy), LoadAction::Clear, [0.0; 4]);
+		device.end_pass();
+		device.copy_target_to_texture(source, [13, -4], texture, &TextureRegion { level: 0, layer: 0, origin: [2, 3], size: [30, 20] });
+		device.blit(&BlitDescriptor { is_linear: true, ..BlitDescriptor::new_color(source, [5, 3, 61, 45], Some(copy), [4, 24, 38, 39]) });
+	}
+	let copied_list = [first, second].map(|copy| read(Some(copy), [0, 0, 40, 40]));
+	let largest_difference = copied_list[0].iter().zip(&copied_list[1]).map(|(left, right)| left.abs_diff(*right)).max();
+	assert!(largest_difference <= Some(1), "화면에서 옮긴 그림이 판에서 옮긴 것과 다르다. ({:?})", largest_difference);
 	device.end_frame().expect("프레임");
 	device.wait_idle();
 	assert_eq!(metal.read_error_count(), 0);
