@@ -1242,17 +1242,6 @@ impl RecordingDevice {
 	}
 }
 
-/// 안의 장치에 그대로 넘기는 함수들.
-macro_rules! forward_calls {
-	($($name:ident($($argument:ident: $argument_type:ty),*) $(-> $return_type:ty)?;)*) => {
-		$(
-			fn $name(&self, $($argument: $argument_type),*) $(-> $return_type)? {
-				self.inner.$name($($argument),*)
-			}
-		)*
-	};
-}
-
 impl GraphicsDevice for RecordingDevice {
 	forward_calls! {
 		get_name() -> &str;

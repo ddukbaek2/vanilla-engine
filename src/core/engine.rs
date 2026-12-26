@@ -3414,6 +3414,11 @@ impl EngineRunner {
 			}
 		};
 		let (width, height, pixels) = graphic.read_framebuffer_pixels();
+		// 끼운 그래픽 장치를 검사 장치로 감쌌으면 화면을 읽은 것까지 본 수를 남긴다. (VANILLA_GRAPHICS_DEVICE_CHECK=1)
+		#[cfg(not(target_arch = "wasm32"))]
+		if let Some(check_summary) = crate::core::graphicsdevice::checkdevice::read_check_summary() {
+			eprintln!("그래픽 장치 검사: 프레임 {} 까지 {}", frame_number, check_summary);
+		}
 		let output_path = capture_request.output_path.replace("{frame}", &frame_number.to_string());
 		let save_result = encode_png(&pixels, width, height).and_then(|png_bytes| platform::save_capture_file(&output_path, &png_bytes));
 		match save_result {

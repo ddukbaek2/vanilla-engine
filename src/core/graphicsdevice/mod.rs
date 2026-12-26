@@ -2,10 +2,25 @@
 //! 그래픽 장치. (백엔드가 구현하는 트레이트와 그 타입, OpenGL 장치)
 //! - GlContext 가 장치 하나를 든다. 엔진은 한도와 형식을 GlContext::get_limits, GlContext::read_format_support 로 묻고, 기기에 묻는 GL 은 gldevice.rs 에만 있다.
 //! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다. 끼운 장치(네이티브만)는 앞단(drawcontext.rs)이 GL 식의 호출을 모아 이 트레이트로 부른다. 부르는 차례의 약속과 한 프레임의 보기는 그 파일 머리에 있다.
+//! - 여기와 types.rs 의 설명이 백엔드와 앞단 사이의 약속이다. 검사 장치(checkdevice.rs)가 아무 장치나 감싸 그것을 지키는지 본다. 빈 장치(nulldevice.rs)는 GPU 없이 답만 한다.
 //! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
 //==============================================================================
+/// 안의 장치에 그대로 넘기는 함수들. (감싸는 장치를 짓는 시험이 쓴다)
+#[cfg(all(test, not(target_arch = "wasm32")))]
+macro_rules! forward_calls {
+	($($name:ident($($argument:ident: $argument_type:ty),*) $(-> $return_type:ty)?;)*) => {
+		$(
+			fn $name(&self, $($argument: $argument_type),*) $(-> $return_type)? {
+				self.inner.$name($($argument),*)
+			}
+		)*
+	};
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod buffertests;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod checkdevice;
 #[cfg(all(test, target_os = "macos"))]
 mod copytests;
 #[cfg(all(test, target_os = "macos"))]
@@ -65,7 +80,7 @@ pub trait GraphicsDevice {
 	/// 텍스처의 한 네모에 바이트 쓰기. (첫 행이 아래, format 은 바이트의 형식(TextureData 와 같다), row_byte_count 는 행 하나의 바이트이고 압축 형식은 블록 한 줄)
 	fn write_texture(&self, texture: TextureHandle, region: &TextureRegion, format: TextureFormat, bytes: &[u8], row_byte_count: usize);
 
-	/// 텍스처에 붙은 샘플러 바꾸기.
+	/// 텍스처에 붙은 샘플러 바꾸기. (패스 안에서도 된다, 연 패스의 유닛에 고른 텍스처면 앞단이 다음 그리기 앞에 set_texture 로 다시 고른다)
 	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor);
 
 	/// 0 단계로 나머지 밉 단계 짓기. (프레임 안, 패스 밖에서 부른다)
@@ -86,6 +101,7 @@ pub trait GraphicsDevice {
 
 	/// 버퍼의 한 자리에 바이트 쓰기. (앞서 맡긴 그리기는 쓰기 전의 내용을 읽는다)
 	/// - is_rest_discarded 면 앞의 내용을 버리고 버퍼가 이 바이트만 담는다. byte_offset 은 0 이고, 크기가 지을 때와 달라도 된다. GPU 가 읽는 중이면 기다리지 않고 새 저장소를 잡는다.
+	/// - 시작 자리와 길이는 아무 바이트나 된다. 옮기기에 4 바이트 맞춤이 필요한 백엔드(맥의 Metal)는 스스로 맞춘다.
 	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool);
 
 	/// 버퍼의 모든 내용을 기다려 읽기. (프레임 안, 패스 밖에서 부른다, 자주 부르지 않는다)
@@ -125,6 +141,7 @@ pub trait GraphicsDevice {
 	fn delete_surface(&self, surface: SurfaceHandle);
 
 	/// 렌더 판 짓기. (그릴 수 있는 짝인지는 보지 않는다, 물러설 길이 있는 쪽이 check_render_target 으로 묻는다)
+	/// - 그리는 판에 붙이는 텍스처는 is_render_target 으로 지은 것이다. 옮기고 읽기만 하는 판이면 is_copied 로 지은 것도 붙인다. 붙인 것들은 크기와 표본 수가 같다. 판을 그리거나 옮기거나 읽을 때까지 붙인 것이 살아 있다.
 	fn create_render_target(&self, descriptor: &RenderTargetDescriptor) -> Result<RenderTargetHandle, String>;
 
 	/// 기기가 그 판의 붙인 것들에 그릴 수 있는지. (없으면 까닭)
@@ -181,6 +198,7 @@ pub trait GraphicsDevice {
 
 	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 패스 안에서도 밖에서도 된다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
 	/// - OpenGL 은 쓰는 중이 아니면 그 프로그램을 쓰게 하고 그대로 둔다. 연 패스의 프로그램은 다음 그리기 앞에 되돌린다.
+	/// - 값의 타입과 성분 수는 셰이더의 선언과 같다. (bool 은 실수와 정수 둘 다 된다, 다르면 쓰이지 않는다) 배열을 넘는 원소는 버린다.
 	/// - Metal 과 DirectX 12 의 백엔드는 프로그램마다의 그림자 블록에 적고, 바뀐 블록을 다음 그리기 앞에 유니폼 고리에 올린다. 앞서 맡긴 그리기는 쓰기 전의 값을 읽는다.
 	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
 
@@ -195,6 +213,7 @@ pub trait GraphicsDevice {
 	// 프레임과 패스.
 	/// 프레임 열기. (앞 프레임을 기다리는 유일한 자리, screen_size 는 화면의 픽셀이고 바뀌었으면 화면 판을 다시 짓는다)
 	/// - 첫 프레임 앞(엔진과 게임의 init)이나 프레임 사이에 그리면 앞단이 그 자리에서 연다. 자원을 짓고 쓰는 것은 프레임 밖에서도 온다.
+	/// - 화면의 내용은 앞 프레임의 것이 남지 않는다. (정해지지 않은 채로 연다) 앞단은 화면을 비우지 않은 자리도 Load 로 열 수 있다. 백엔드는 이 프레임에 아직 쓰지 않은 화면과, 쓴 적이 없는 이미지를 Load 로 열면 읽어 들이지 않아도 된다.
 	/// - ScreenOutdated 를 주면 앞단이 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다.
 	/// - OpenGL 은 기다리지 않는다. 걸린 것의 기억을 모두 잊어 프레임의 첫 그리기가 모두 다시 건다. (프레임 사이에 플랫폼과 게임이 GL 을 부를 수 있다) 컨텍스트를 잃은 동안이면 DeviceLost 다.
 	/// - Metal 은 동시에 도는 프레임 수를 세마포어로 막고 CAMetalLayer 의 nextDrawable 을 받는다. DirectX 12 는 그 프레임 자리의 펜스를 기다리고, 창의 크기가 바뀌었으면 ResizeBuffers 를 부른다.
@@ -215,6 +234,8 @@ pub trait GraphicsDevice {
 	/// - Clear 는 판 전체를 비운다. 앞서 고른 가위와 쓰기 마스크에 걸리지 않는다. 색 판마다 제 색으로 비우고, 정수 판은 색의 값을 정수로 바꿔 채운다.
 	/// - 연 패스는 비어 있다. 파이프라인, 정점 묶음, 텍스처, 유니폼 버퍼, 고정 정점 속성, 뷰포트를 그 패스에서 쓰기 전에 고른다. 가위는 꺼져 있고 스텐실 기준값과 섞기 색은 0 이다.
 	///   같은 판의 패스를 닫았다가 Load 로 다시 열어도 앞 패스에서 고른 것은 이어지지 않는다. (유니폼의 값은 프로그램의 것이라 남는다)
+	///   한 번도 고르지 않은 고정 정점 속성은 (0, 0, 0, 1) 이고, 한 번도 고르지 않은 유닛은 비어 있다. 앞선 패스에서 고른 적이 있는 것은 패스마다 다시 고른다. (OpenGL 은 앞 패스의 것이 남아 있다)
+	/// - 되먹임: 그리는 색 판의 장은 쓰지 않는 색 판이라도 그 패스의 그리기가 읽지 않는다. 깊이 판의 텍스처는 그 패스가 깊이와 스텐실을 처음부터 끝까지 쓰지 않을 때만 읽는다. (비우며 여는 것과 clear_rect 도 쓰는 것이다) 같은 텍스처의 다른 밉 단계는 읽을 단계(level_range)를 좁혀 두고 읽는다.
 	/// - Metal 은 패스 하나가 MTLRenderCommandEncoder 하나다. 새 encoder 는 비어 있어 받은 것을 그대로 건다. 비우기와 남기기는 MTLRenderPassDescriptor 의 loadAction 과 storeAction 이다.
 	/// - DirectX 12 는 명령 목록의 상태가 패스를 넘어 남는다. 백엔드는 패스를 열 때 제 기억을 비우고, 가위를 판 전체로, OMSetStencilRef 와 OMSetBlendFactor 를 0 으로 건다. 비우기는 ClearRenderTargetView 와 ClearDepthStencilView, 버리기는 DiscardResource 다.
 	/// - OpenGL 은 상태가 남는 기계라, 걸린 것을 기억해 두고 새로 고른 것 가운데 다른 것만 건다.
@@ -227,6 +248,7 @@ pub trait GraphicsDevice {
 	// 패스 안. (앞단이 바뀐 것만 부른다, 패스가 열려 있지 않으면 멈춘다)
 	/// 파이프라인 고르기. (짓지 못하면 까닭, 맡긴 채인 프로그램이면 끝날 때까지 기다린다)
 	/// - 정점 묶음의 꼴과 판의 꼴이 맞는지는 보지 않는다. 서술자의 vertex_layout 과 target 은 Metal 과 DirectX 12 의 백엔드가 파이프라인을 짓고 찾는 데 쓴다.
+	/// - 앞단이 맞춰 준다: target 은 연 판의 꼴이고, 그리는 색 판(color_attachment_mask)에는 붙은 것이 있고 조각 셰이더의 출력과 정수인지가 같다. (출력이 없으면 그 색 판의 내용은 정해지지 않는다) 섞기는 섞을 수 있는 형식에만, 깊이와 스텐실은 그 판이 있을 때만 켠다. 점을 그리면 셰이더가 gl_PointSize 를 쓴다.
 	/// - OpenGL 은 프로그램을 쓰고 RenderState 에서 바뀐 것만 건다. Metal 은 setRenderPipelineState, setDepthStencilState, setCullMode, setFrontFacingWinding, setDepthBias 이고, DirectX 12 는 SetPipelineState 와 IASetPrimitiveTopology 다.
 	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String>;
 
@@ -238,10 +260,14 @@ pub trait GraphicsDevice {
 	fn set_constant_attribute(&self, location: u32, value: [f32; 4]);
 
 	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것, 큐브의 면 사이는 늘 이어서 거른다)
+	/// - 프로그램이 읽는 유닛이 비어 있을 수 있다. (None 이거나 고르지 않은 유닛, 셰이더가 유니폼으로 갈라 정말 읽지는 않는 것이 대부분이다) GL 처럼 (0, 0, 0, 1) 을 읽고, 깊이를 견주는 샘플러는 0 이다.
+	///   Metal 과 DirectX 12 는 빈 자리를 그대로 두고 그리지 못하므로, 백엔드가 꼴마다(2D, 큐브, 배열, 3D, 깊이) 그 값의 1 x 1 텍스처를 하나씩 두고 건다.
+	/// - 프로그램이 읽는 유닛의 텍스처는 꼴과 정수인지와 깊이 견주기가 셰이더의 샘플러와 같다. 거르지 못하는 형식은 가까운 텍셀로만 읽는다.
 	/// - Metal 은 setFragmentTexture 와 setFragmentSamplerState(정점 셰이더가 읽으면 setVertex 도), DirectX 12 는 그리기 앞에 서술자 표를 새로 채운다.
 	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
 
 	/// 유니폼 블록의 버퍼 고르기. (byte_range 는 시작 자리와 바이트 수, None 이면 버퍼 전체)
+	/// - 시작 자리는 한도의 uniform_offset_alignment 의 배수이고, 구간은 버퍼 안이고 그 블록보다 작지 않다. 프로그램이 읽는 블록은 패스마다 모두 고른다.
 	fn set_uniform_buffer(&self, block_binding: u32, buffer: BufferHandle, byte_range: Option<(usize, usize)>);
 
 	/// 뷰포트. (왼쪽, 아래, 가로, 세로, 첫 그리기 앞에 고른다)
@@ -264,10 +290,12 @@ pub trait GraphicsDevice {
 	fn clear_rect(&self, rect: [i32; 4], colors: &[Option<[f32; 4]>], color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>);
 
 	/// 그리기. (색인으로 그리면 first 는 색인의 번호이고 바이트가 아니다, 색인의 폭은 정점 묶음이 안다, 수나 인스턴스가 0 이면 그리지 않는다)
+	/// - 읽는 정점과 색인은 모두 버퍼 안이다. 정점 번호(gl_VertexID)를 읽는 셰이더를 색인 없이 그리면 first 는 0 이다. (DirectX 12 의 SV_VertexID 는 0 부터 센다) 이어진 삼각형의 색인에는 가장 큰 번호(0xFFFF, 0xFFFFFFFF)가 없다. (Metal 은 거기서 늘 끊는다)
 	fn draw(&self, draw_call: &DrawCall);
 
 	// 패스 밖. (프레임 안에서 부른다)
-	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다)
+	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다, 네모는 두 판 안이다)
+	/// - 원본이 화면이면 화면이 멀티샘플이어도 된다. 백엔드가 먼저 푼다. copy_target_to_texture 와 read_target 도 같다.
 	/// - GL 의 blit 는 가위에 걸려, OpenGL 장치가 가위를 끄고 옮긴다.
 	fn blit(&self, descriptor: &BlitDescriptor);
 
@@ -280,10 +308,10 @@ pub trait GraphicsDevice {
 	fn resolve_target(&self, descriptor: &ResolveDescriptor);
 
 	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서, 가위에 걸리지 않는다, source 가 None 이면 화면, source_origin 은 원본의 왼쪽과 아래, region 이 큐브의 면이나 층, 밉 단계도 고른다)
-	/// - 판은 멀티샘플이 아니고, 판의 채널이 텍스처의 채널을 다 갖는다.
+	/// - 판은 멀티샘플이 아니고(화면은 백엔드가 먼저 푼다), 판의 채널이 텍스처의 채널을 다 갖는다. 네모는 판과 텍스처 안이다.
 	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion);
 
-	/// 판의 네모를 기다려 읽기. (첫 행이 아래, 행 사이의 빈틈 없음, source 가 None 이면 화면, rect 는 왼쪽, 아래, 가로, 세로)
+	/// 판의 네모를 기다려 읽기. (첫 행이 아래, 행 사이의 빈틈 없음, source 가 None 이면 화면, rect 는 왼쪽, 아래, 가로, 세로, 판은 멀티샘플이 아니다. 화면은 백엔드가 먼저 푼다)
 	/// - format 은 받을 바이트의 형식이다. 0 ~ 1 로 자르는 색 판은 Rgba8Unorm, 실수 색 판은 Rgba32Float 가 어느 기기에서나 된다.
 	/// - 바이트가 모자라거나 읽지 못하는 형식이면 까닭을 주고 읽지 않는다.
 	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String>;

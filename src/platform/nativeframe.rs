@@ -11,6 +11,7 @@ use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::checkdevice::CheckDevice;
 use crate::core::graphicsdevice::{gldevice, GraphicsDevice};
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::platform::external::PlatformTouchPhase;
@@ -86,13 +87,23 @@ pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u3
 			create_device_graphic(Box::new(gldevice::GlDevice::new(gl)), screen_size, preserve_drawing_buffer, color_space)
 		}
 		None => {
+			if is_device_check_requested() {
+				eprintln!("Engine: VANILLA_GRAPHICS_DEVICE_CHECK 는 끼운 그래픽 장치에만 걸립니다. VANILLA_GRAPHICS_DEVICE 를 opengl-explicit 이나 null 로 함께 줍니다.");
+			}
 			Graphic::new(gl, preserve_drawing_buffer, color_space)
 		}
 	}
 }
 
 //==============================================================================
-/// 장치를 끼워 그래픽 짓기.
+/// 끼운 장치를 검사 장치로 감싸라고 했는지. (환경 변수 VANILLA_GRAPHICS_DEVICE_CHECK=1)
+//==============================================================================
+fn is_device_check_requested() -> bool {
+	std::env::var("VANILLA_GRAPHICS_DEVICE_CHECK").is_ok_and(|value| value == "1")
+}
+
+//==============================================================================
+/// 장치를 끼워 그래픽 짓기. (VANILLA_GRAPHICS_DEVICE_CHECK=1 이면 검사 장치로 감싼다)
 ///
 /// # 인자
 /// - `device`: 끼울 장치.
@@ -101,6 +112,7 @@ pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u3
 /// - `color_space`: 3D 색 공간.
 //==============================================================================
 pub(crate) fn create_device_graphic(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2], preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+	let device: Box<dyn GraphicsDevice> = if is_device_check_requested() { Box::new(CheckDevice::new_reporting(device)) } else { device };
 	Graphic::new_with_context(GlContext::new_installed(device, screen_size), preserve_drawing_buffer, color_space)
 }
 

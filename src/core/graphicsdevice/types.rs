@@ -190,6 +190,8 @@ pub struct TextureUsage {
 	/// 렌더 판에 붙인다.
 	pub is_render_target: bool,
 	/// 복사나 읽기의 원본, 대상이 된다.
+	/// - 렌더 판에 붙이는 텍스처(is_render_target)는 이것이 없어도 옮기고 풀고 읽는다. GL 식의 옮기기가 어느 판에나 올 수 있다.
+	/// - 이것만 있는 텍스처도 렌더 판에 붙여 옮기고 읽을 수 있다. 그 판의 패스는 열지 않는다. (그림의 픽셀을 되읽을 때)
 	pub is_copied: bool,
 	/// 0 단계 아래를 generate_mipmap 으로 짓는다. (GL 은 이때 단계의 자리도 잡으므로, 지을 때 0 단계만 잡는다. 렌더 판에 붙이는 텍스처는 아래 단계에도 그릴 수 있어 모두 잡는다)
 	pub is_mipmap_generated: bool,
@@ -291,6 +293,7 @@ pub struct TextureDescriptor<'a> {
 	/// 형식.
 	pub format: TextureFormat,
 	/// 가로와 세로. (픽셀, 0 단계)
+	/// - 압축 형식의 크기가 블록의 배수가 아닐 수 있다. (게임의 KTX2 파일) DirectX 12 는 기기가 UnalignedBlockTexturesSupported 를 알릴 때만 그대로 짓는다.
 	pub size: [u32; 2],
 	/// 밉 단계 수.
 	pub level_count: u32,
@@ -392,7 +395,8 @@ pub enum BufferUpdate {
 	Sometimes,
 	/// 프레임마다 고친다.
 	EveryFrame,
-	/// 프레임마다 고치되 GPU 가 다 읽은 자리에만 쓴다. (엔진이 버퍼 여럿을 돌려 쓴다, 새 저장소를 잡거나 기다릴 까닭이 없다)
+	/// 프레임마다 고치되 엔진이 버퍼 여럿을 돌려 써, 쓰는 자리를 GPU 가 거의 언제나 다 읽었다. (바로 써도 될 때가 많다는 힌트다)
+	/// - 약속은 아니다. 3D 렌더러는 화면이 아니라 장면을 그린 수를 세어, 한 화면에 장면을 아주 많이 그리면 아직 도는 프레임이 읽는 자리로 돌아올 수 있다. 백엔드는 버퍼를 마지막에 읽은 프레임을 기억해, 아직 돌면 다른 버퍼처럼 새 자리에 쓴다.
 	Cycled,
 }
 
@@ -514,7 +518,7 @@ pub struct VertexAttribute {
 	pub buffer_slot: u32,
 	/// 꼴.
 	pub format: VertexFormat,
-	/// 걸음 안의 자리. (바이트)
+	/// 걸음 안의 자리. (바이트, 4 의 배수이고 속성이 한 걸음을 넘지 않는다)
 	pub offset: u32,
 }
 
@@ -523,7 +527,7 @@ pub struct VertexAttribute {
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VertexBufferLayout {
-	/// 걸음. (바이트)
+	/// 걸음. (바이트, 4 의 배수)
 	pub stride: u32,
 	/// 정점이 아니라 인스턴스마다 넘어간다.
 	pub is_per_instance: bool,
@@ -550,7 +554,7 @@ pub struct VertexInputDescriptor<'a> {
 	pub attributes: &'a [VertexAttribute],
 	/// 칸마다의 걸음.
 	pub layouts: &'a [VertexBufferLayout],
-	/// 칸마다의 버퍼와 처음 자리. (바이트)
+	/// 칸마다의 버퍼와 처음 자리. (바이트, 4 의 배수)
 	pub buffers: &'a [(BufferHandle, usize)],
 	/// 색인 버퍼와 꼴. (없으면 None)
 	pub index: Option<(BufferHandle, IndexFormat)>,
@@ -889,7 +893,8 @@ pub struct StencilFaces {
 pub struct RenderState {
 	/// 도형.
 	pub topology: Topology,
-	/// 섞기. (None 이면 끔)
+	/// 섞기. (None 이면 끔, 모든 색 판이 같다. 정수 색 판은 켜도 섞지 않는다)
+	/// - Metal 과 DirectX 12 는 정수 형식에 섞기를 켠 파이프라인을 짓지 않는다. 백엔드가 정수 색 판만 섞기를 끈다.
 	pub blend: Option<BlendState>,
 	/// 빨강, 초록, 파랑, 알파를 쓰는지. (모든 색 판이 같다)
 	pub color_write: [bool; 4],
