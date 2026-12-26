@@ -5,11 +5,12 @@
 //!   - 읽기는 받은 자리를 그대로 두고 Ok, 화면의 꼴은 잃기 앞의 것이다.
 //! - 이름: 장치마다 번호를 처음부터 다시 센다. 그대로 두면 앞 장치에서 지은 텍스처를 나중에 지울 때 새 장치의 같은 번호를 지운다. 그래서 한 번 바꾼 뒤로는 이 자리가 이름을 주고 장치의 번호로 옮긴다.
 //!   바꾼 적이 없으면 장치의 번호가 그대로 이름이라, 그리기마다 깃발 하나를 볼 뿐이다.
+//! - 유니폼의 자리도 바꾼 뒤로는 이름을 준다. 게임이 되살린 뒤에도 앞 장치의 프로그램과 자리를 그대로 쓰면, 그때 묶여 있는 새 프로그램의 같은 번호에 값을 쓰게 된다. WebGL 처럼 그 프로그램의 자리가 아니면 버린다.
 //! - 죽은 이름을 받으면 그 부름을 버리고, 묶는 것이면 None 을 넘긴다. 앞 장치의 텍스처를 붙인 판도 죽은 이름이고, 그릴 수 있는지 물으면 까닭을 준다.
 //! - 잃은 장치는 discard_lost 를 부를 때 버린다. 창 하나에 화면 판을 둘 붙이지 못하는 API 가 있어(DirectX 12 의 flip 모델), 새것을 짓기 앞에 버려야 한다.
 //!
 //! # 일부러 잃기 (검증용)
-//! - 환경 변수 `VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=30` 이면 서른 번째로 여는 프레임에서 장치를 잃게 한다. `30,60` 처럼 여러 번도 된다. 그 프레임의 그리기를 받은 뒤 닫을 때 드러난다.
+//! - 환경 변수 `VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=30` 이면 서른 번째로 여는 프레임에서 장치를 잃게 한다. `30,120` 처럼 여러 번도 된다. 그 프레임의 그리기를 받은 뒤 닫을 때 드러난다.
 //!   장치에 GraphicsDevice::lose_device 를 부르고, 장치가 그것을 하지 못하면 이 자리가 잃은 척한다. 되살린 뒤의 그림을 잃지 않은 그림과 견줄 때 쓴다.
 //==============================================================================
 use crate::core::graphic::GlUniformLocation;
@@ -17,7 +18,7 @@ use crate::core::graphicsdevice::gldevice::HandleHasher;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -149,6 +150,69 @@ impl NameTable {
 }
 
 //==============================================================================
+/// 유니폼 자리의 이름과 장치의 번호. (장치를 한 번 잃은 뒤에 쓴다)
+/// - 번호는 장치가 32 비트를 마음대로 정해 다시 쓴 횟수를 끼워 넣을 자리가 없다. 이름을 따로 세고, 어느 프로그램의 자리인지 함께 적는다.
+//==============================================================================
+#[derive(Default)]
+struct LocationTable {
+	/// 첫 장치가 준 번호. (바꾼 뒤에는 죽은 자리라, 새 이름이 이것과 겹치지 않게 비켜 준다)
+	first_number_set: HashSet<u32, BuildHasherDefault<HandleHasher>>,
+	/// 다음에 줄 이름. (죽은 이름을 다시 주지 않게 늘 앞으로 간다)
+	next_name: u32,
+	/// 이름마다의 프로그램과 장치의 번호.
+	number_table: HashMap<u32, (ProgramHandle, u32), BuildHasherDefault<HandleHasher>>,
+	/// 프로그램과 장치의 번호마다의 이름. (같은 유니폼을 다시 물으면 같은 이름이다)
+	name_table: HashMap<(ProgramHandle, u32), u32, BuildHasherDefault<HandleHasher>>,
+}
+
+impl LocationTable {
+	//==============================================================================
+	/// 이름 주기.
+	///
+	/// # 인자
+	/// - `program`: 자리의 프로그램. (이 자리가 준 이름)
+	/// - `number`: 장치의 번호.
+	//==============================================================================
+	fn publish(&mut self, program: ProgramHandle, number: u32) -> u32 {
+		if let Some(name) = self.name_table.get(&(program, number)) {
+			return *name;
+		}
+		while self.first_number_set.contains(&self.next_name) || self.number_table.contains_key(&self.next_name) {
+			self.next_name = self.next_name.wrapping_add(1);
+		}
+		let name = self.next_name;
+		self.next_name = self.next_name.wrapping_add(1);
+		self.number_table.insert(name, (program, number));
+		self.name_table.insert((program, number), name);
+		name
+	}
+
+	//==============================================================================
+	/// 이름의 장치 번호. (죽은 자리이거나 다른 프로그램의 자리면 None)
+	//==============================================================================
+	#[inline]
+	fn find(&self, program: ProgramHandle, name: u32) -> Option<u32> {
+		self.number_table.get(&name).filter(|(owner, _)| *owner == program).map(|(_, number)| *number)
+	}
+
+	//==============================================================================
+	/// 프로그램의 자리를 모두 지우기.
+	//==============================================================================
+	fn close_program(&mut self, program: ProgramHandle) {
+		self.number_table.retain(|_, (owner, _)| *owner != program);
+		self.name_table.retain(|(owner, _), _| *owner != program);
+	}
+
+	//==============================================================================
+	/// 준 이름을 모두 죽이기. (장치를 잃었을 때)
+	//==============================================================================
+	fn kill_all(&mut self) {
+		self.number_table.clear();
+		self.name_table.clear();
+	}
+}
+
+//==============================================================================
 /// 참조로 빌려주는 값. (장치의 한도와 이름, 장치를 바꿔도 앞서 빌려준 것이 살아 있게 이 자리가 사라질 때까지 둔다)
 //==============================================================================
 struct LentValue<T> {
@@ -210,6 +274,7 @@ pub(crate) struct ReplaceableDevice {
 	/// 이 자리가 이름을 주는지. (장치를 한 번이라도 잃은 뒤)
 	is_renamed: Cell<bool>,
 	name_table_list: RefCell<[NameTable; HANDLE_KIND_COUNT]>,
+	location_table: RefCell<LocationTable>,
 	/// 일부러 잃을 프레임. (환경 변수 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME, 보통은 비어 있다)
 	lost_frame_list: Vec<u64>,
 	/// 연 프레임의 수. (일부러 잃을 프레임이 있을 때만 센다)
@@ -241,6 +306,7 @@ impl ReplaceableDevice {
 			lost_screen_signature: Cell::new(TargetSignature::EMPTY),
 			is_renamed: Cell::new(false),
 			name_table_list: RefCell::default(),
+			location_table: RefCell::default(),
 			lost_frame_list: read_lost_frame_list(std::env::var("VANILLA_GRAPHICS_DEVICE_LOSE_FRAME").ok().as_deref()),
 			frame_count: Cell::new(0),
 			is_loss_pretended: Cell::new(false),
@@ -264,6 +330,7 @@ impl ReplaceableDevice {
 		for name_table in self.name_table_list.borrow_mut().iter_mut() {
 			name_table.kill_all();
 		}
+		self.location_table.borrow_mut().kill_all();
 		true
 	}
 
@@ -298,11 +365,14 @@ impl ReplaceableDevice {
 	}
 
 	//==============================================================================
-	/// 기억의 크기. (시험용, 이름의 칸 수와 한도의 수, 거듭 잃어도 늘지 않아야 한다)
+	/// 기억의 크기. (시험용, 이름의 칸과 유니폼 자리의 수와 한도의 수, 거듭 잃어도 늘지 않아야 한다)
 	//==============================================================================
 	#[cfg(test)]
 	pub(crate) fn read_memory_sizes(&self) -> [usize; 2] {
-		[self.name_table_list.borrow().iter().map(|name_table| name_table.slot_list.len() + name_table.first_number_set.len()).sum(), self.limits.value_list.borrow().len()]
+		let location_table = self.location_table.borrow();
+		let location_count = location_table.first_number_set.len() + location_table.number_table.len() + location_table.name_table.len();
+		let name_count: usize = self.name_table_list.borrow().iter().map(|name_table| name_table.slot_list.len() + name_table.first_number_set.len()).sum();
+		[name_count + location_count, self.limits.value_list.borrow().len()]
 	}
 
 	//==============================================================================
@@ -729,7 +799,13 @@ impl GraphicsDevice for ReplaceableDevice {
 	/// 유니폼의 자리.
 	//==============================================================================
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<GlUniformLocation> {
-		self.call_with(program, None, |device, program| device.find_uniform(program, name))
+		let location = self.call_with(program, None, |device, program| device.find_uniform(program, name))?;
+		let mut location_table = self.location_table.borrow_mut();
+		if self.is_renamed.get() {
+			return Some(GlUniformLocation::from_index(location_table.publish(program, location.read_index())));
+		}
+		location_table.first_number_set.insert(location.read_index());
+		Some(location)
 	}
 
 	//==============================================================================
@@ -737,13 +813,20 @@ impl GraphicsDevice for ReplaceableDevice {
 	//==============================================================================
 	#[inline]
 	fn write_uniform(&self, program: ProgramHandle, location: &GlUniformLocation, value: UniformValue) {
-		self.call_with(program, (), |device, program| device.write_uniform(program, location, value));
+		if !self.is_renamed.get() {
+			return self.call((), |device| device.write_uniform(program, location, value));
+		}
+		let number = self.location_table.borrow().find(program, location.read_index());
+		if let Some(number) = number {
+			self.call_with(program, (), |device, program| device.write_uniform(program, &GlUniformLocation::from_index(number), value));
+		}
 	}
 
 	//==============================================================================
 	/// 프로그램 지우기.
 	//==============================================================================
 	fn delete_program(&self, program: ProgramHandle) {
+		self.location_table.borrow_mut().close_program(program);
 		self.delete(program, |device, program| device.delete_program(program));
 	}
 
@@ -1000,6 +1083,25 @@ mod tests {
 		let next_list: Vec<NonZeroU32> = (1..=6).map(|value| name_table.publish(Some(number(value)))).collect();
 		assert!(name_list.iter().chain([&dead_name]).all(|name| name_table.find(*name).is_none() && !next_list.contains(name)), "{:?} {:?}", name_list, next_list);
 		assert!(next_list.iter().all(|name| name.get() < 0x8000_0000));
+	}
+
+	//==============================================================================
+	/// 유니폼의 자리는 그 프로그램에만 통하고, 다시 물으면 같고, 지운 프로그램과 죽인 것은 되살아나지 않는다.
+	//==============================================================================
+	#[test]
+	fn locations_belong_to_their_program() {
+		let (first_program, second_program) = (ProgramHandle::from_index(NonZeroU32::new(1).unwrap()), ProgramHandle::from_index(NonZeroU32::new(2).unwrap()));
+		let mut location_table = LocationTable::default();
+		// 첫 장치가 0 과 2 와 가장 큰 수를 준 적이 있다.
+		location_table.first_number_set.extend([0, 2, u32::MAX]);
+		let name_list = [location_table.publish(first_program, 0), location_table.publish(first_program, u32::MAX), location_table.publish(second_program, 0)];
+		assert_eq!(name_list, [1, 3, 4], "첫 장치의 번호를 비켜 준다");
+		assert_eq!(location_table.publish(first_program, u32::MAX), 3, "같은 유니폼은 같은 이름이다");
+		assert_eq!([location_table.find(first_program, 3), location_table.find(second_program, 3), location_table.find(first_program, 0)], [Some(u32::MAX), None, None]);
+		location_table.close_program(first_program);
+		assert_eq!([location_table.find(first_program, 3), location_table.find(second_program, 4)], [None, Some(0)]);
+		location_table.kill_all();
+		assert_eq!((location_table.find(second_program, 4), location_table.publish(second_program, 0)), (None, 5));
 	}
 
 	//==============================================================================

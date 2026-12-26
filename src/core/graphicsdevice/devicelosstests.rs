@@ -284,6 +284,10 @@ fn old_handles_do_nothing() {
 	};
 	let first = create_all();
 	run_frame(&|| use_all(first));
+	// 유니폼이 둘인 프로그램. 뒤엣것의 번호는 유니폼이 하나인 새 프로그램에 없는 것이라, 거르지 않으면 검사 장치가 멈춘다.
+	let wide_program = gl.create_device_program(&ProgramDescriptor { label: "유니폼 둘", vertex_source: "#version 300 es\nuniform vec4 offset;\nvoid main() {\n\tgl_Position = offset;\n}\n", fragment_source: "#version 300 es\nprecision highp float;\nuniform vec4 tint;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = tint;\n}\n", attribute_locations: &[], uniform_blocks: &[], is_deferred: false }).expect("프로그램");
+	let first_location_list = ["offset", "tint"].map(|name| gl.find_device_uniform(wide_program, name).expect("유니폼"));
+	assert!(first_location_list[0] != first_location_list[1]);
 	assert!(gl.expect_installed().get_device().lose_device());
 	// 닫을 때 드러난다. 그 뒤로는 무엇을 불러도 된다.
 	run_frame(&|| use_all(first));
@@ -310,6 +314,12 @@ fn old_handles_do_nothing() {
 		use_all(first);
 		use_all(lost);
 		use_all(second);
+		// 새 프로그램이 묶인 채 앞 장치의 자리에 쓴다.
+		for location in &first_location_list {
+			unsafe {
+				gl.uniform_4_f32(Some(location), 1.0, 1.0, 1.0, 1.0);
+			}
+		}
 	});
 	delete_all(first);
 	delete_all(lost);
@@ -342,7 +352,8 @@ fn repeated_losses_do_not_grow() {
 }
 
 //==============================================================================
-/// 되살린 뒤의 그림이 잃기 앞과 바이트까지 같다. (맥의 OpenGL 을 끼워, 그림 텍스처와 글자 아틀라스와 섞기 판과 뒤 흐림까지)
+/// 되살린 뒤의 그림이 잃기 앞과 바이트까지 같다. (맥의 OpenGL 을 끼워, 그림 텍스처와 글자 아틀라스와 섞기 판과 뒤 흐림과 3D 뷰까지)
+/// - 3D 뷰의 렌더러와 배율 판은 컴포넌트가 스스로 지은 것이라 스스로 다시 짓고, 메시는 게임의 몫이라 시험이 다시 짓는다.
 //==============================================================================
 #[cfg(target_os = "macos")]
 #[test]
@@ -350,12 +361,33 @@ fn restored_pictures_are_identical() {
 	use crate::core::glstatecache::tests::{create_surfaceless_opengl, load_current_opengl};
 	use crate::core::graphicsdevice::gldevice::GlDevice;
 	use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
+	use crate::{create_sphere_geometry, Matrix4, MeshBuilder, NodeTree, ToonDrawOptions, ToonDrawQueue, ToonPartOptions, ToonView3D, Vector3};
 	let gl = GlContext::new_installed(Box::new(CheckDevice::new(Box::new(GlDevice::new(create_surfaceless_opengl().expect("창 없는 GL"))))), [SIZE, SIZE]);
 	let mut graphic = Graphic::new_with_context(gl.clone(), false, ColorSpace::Gamma).expect("그래픽");
 	graphic.get_text_string_texture_cache().set_default_font(false, std::fs::read("backends/testscenes/fonts/BlockLetters.ttf").expect("글꼴")).expect("글꼴");
 	let generated_image = Image::create_from_pixels(16, 16, (0..1024u32).map(|index| (index * 37 % 251) as u8 | if index % 4 == 3 { 128 } else { 0 }).collect());
 	let file_image = Image::load(std::path::Path::new("examples/assets/atlas/icons.png")).expect("그림");
-	let draw = |graphic: &mut Graphic| {
+	let mut node_tree = NodeTree::new();
+	let view_id = node_tree.create_child(node_tree.get_root_id(), "view");
+	node_tree[view_id].set_pivot(crate::Pivot::TOP_LEFT);
+	node_tree[view_id].set_local_position(Vector2::create(34.0, 34.0));
+	node_tree[view_id].set_content_size(Vector2::create(28.0, 28.0));
+	let view = node_tree[view_id].add_component(ToonView3D::new());
+	view.set_render_scale(0.5);
+	view.get_camera_mut().look_at(Vector3::create(0.0, 0.0, 3.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	let mut builder = MeshBuilder::new();
+	builder.add_part(&create_sphere_geometry(0.8, 16, 10, std::f64::consts::PI), &Matrix4::create_identity(), "#f0b080", ToonPartOptions::default());
+	let (mesh_arrays, mut mesh_slot) = (builder.read_arrays(), None);
+	view.set_draw_callback(Some(Box::new(move |renderer, camera, _screen_rect, gl, _output| {
+		let loss_count = read_context_loss().1;
+		if mesh_slot.as_ref().is_none_or(|(mesh_loss_count, _)| *mesh_loss_count != loss_count) {
+			mesh_slot = Some((loss_count, renderer.create_mesh(gl, &mesh_arrays).expect("메시")));
+		}
+		let mut queue = ToonDrawQueue::new();
+		queue.add_mesh(&mesh_slot.as_ref().expect("메시").1, &Matrix4::create_identity(), ToonDrawOptions::default());
+		queue.draw(gl, renderer, camera);
+	})));
+	let mut draw = |graphic: &mut Graphic| {
 		let gl: &GlContext = &gl;
 		let mut render_target = RenderTarget::new(gl, SIZE as i32, SIZE as i32, true, Some(RenderTargetOptions { use_stencil: true, ..RenderTargetOptions::default() })).expect("판");
 		gl.begin_device_frame([SIZE, SIZE]);
@@ -365,6 +397,7 @@ fn restored_pictures_are_identical() {
 		graphic.draw_image(&file_image, Vector2::create(30.0, 2.0), Vector2::create(32.0, 32.0));
 		graphic.set_fill_color(Color::white());
 		graphic.draw_fill_text("Ab1", 24.0, 56.0);
+		node_tree.draw_node(view_id, graphic);
 		graphic.end_frame();
 		let pixels = render_target.read_pixels(gl, 0).2;
 		gl.end_device_frame();
@@ -373,6 +406,8 @@ fn restored_pictures_are_identical() {
 	};
 	let expected = draw(&mut graphic);
 	assert!(expected.chunks_exact(4).collect::<std::collections::HashSet<_>>().len() > 40, "그림이 비지 않았다");
+	let center_index = (48 * SIZE as usize + 48) * 4;
+	assert!(expected[center_index] as i32 > expected[center_index + 2] as i32 + 40, "3D 뷰의 공이 그려졌다 {:?}", &expected[center_index..center_index + 4]);
 	assert!(!generated_image.has_pixels() && !file_image.has_pixels(), "올린 뒤 놓았다");
 	for _ in 0..2 {
 		gl.expect_installed().lose();

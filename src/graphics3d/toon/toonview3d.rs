@@ -136,6 +136,10 @@ pub struct ToonView3D {
 	renderer: Option<Rc<RefCell<ToonRenderer>>>,
 	/// 렌더러를 짓지 못함. (다시 짓지 않음)
 	is_renderer_failed: bool,
+	/// 렌더러를 스스로 지었는지. (컨텍스트를 잃었다 되살아나면 스스로 지은 것만 다시 짓는다)
+	is_renderer_owned: bool,
+	/// 렌더러와 배율 판을 지은 때까지 컨텍스트를 잃은 수. (달라졌으면 사라진 것이라 새로 짓는다)
+	context_loss_count: u32,
 	camera: Camera3D,
 	/// 그린 뒤 이 뷰의 카메라가 따라갈 카메라. (Scene3D::attach_to_view 가 씬의 카메라를 건다, 없으면 None)
 	followed_camera: Option<Rc<RefCell<Camera3D>>>,
@@ -175,6 +179,8 @@ impl ToonView3D {
 			component_base: ComponentBase::new(),
 			renderer: None,
 			is_renderer_failed: false,
+			is_renderer_owned: false,
+			context_loss_count: 0,
 			camera: Camera3D::new(),
 			followed_camera: None,
 			draw_callback: None,
@@ -436,10 +442,13 @@ impl ToonView3D {
 	///
 	/// # 인자
 	/// - `renderer`: 함께 쓸 렌더러. (None 이면 처음 그릴 때 짓는다)
+	///
+	/// 그래픽 컨텍스트를 잃었다 되살아나면 넣은 렌더러는 게임이 새로 지어 다시 넣는다. 스스로 지은 렌더러는 다음에 그릴 때 새로 짓는다.
 	//==============================================================================
 	pub fn set_renderer(&mut self, renderer: Option<Rc<RefCell<ToonRenderer>>>) {
 		self.renderer = renderer;
 		self.is_renderer_failed = false;
+		self.is_renderer_owned = false;
 	}
 
 	//==============================================================================
@@ -502,6 +511,7 @@ impl ToonView3D {
 	/// 렌더러. (짓지 못했으면 None)
 	//==============================================================================
 	pub fn read_renderer(&mut self, graphic: &mut Graphic) -> Option<Rc<RefCell<ToonRenderer>>> {
+		self.forget_lost_resources();
 		if self.renderer.is_some() || self.is_renderer_failed {
 			return self.renderer.clone();
 		}
@@ -509,6 +519,7 @@ impl ToonView3D {
 		match ToonRenderer::new(graphic.get_tracked_gl()) {
 			Ok(renderer) => {
 				self.renderer = Some(Rc::new(RefCell::new(renderer)));
+				self.is_renderer_owned = true;
 			}
 			Err(error) => {
 				eprintln!("[ToonView3D] 툰 렌더러를 짓지 못해 대체 그리기로 갑니다. {}", error);
@@ -749,6 +760,22 @@ impl ToonView3D {
 		graphic.draw_vertices(float_count / FLOATS_PER_VERTEX, color_texture, white_color);
 		graphic.pop_state();
 		true
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 잃었다 되살아났으면 사라진 배율 판과 스스로 지은 렌더러를 잊기. (다음에 쓸 때 새로 짓는다)
+	//==============================================================================
+	fn forget_lost_resources(&mut self) {
+		let context_loss_count = crate::core::glcontext::read_context_loss().1;
+		if self.context_loss_count == context_loss_count {
+			return;
+		}
+		self.context_loss_count = context_loss_count;
+		self.render_scale_target = None;
+		if self.is_renderer_owned {
+			self.renderer = None;
+			self.is_renderer_owned = false;
+		}
 	}
 
 	//==============================================================================

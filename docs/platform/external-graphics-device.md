@@ -301,7 +301,7 @@ device.begin_frame([640, 360]).unwrap();
 
 ### 일부러 잃어 보기
 
-`VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=30` 을 주면 서른 번째로 여는 프레임에서 장치를 잃는다. `30,60` 처럼 여러 번도 된다. 끼운 장치에만 걸린다. (`opengl-explicit` 과 `null` 도 된다) 잃게 하고 찍은 그림을 그냥 찍은 그림과 견주면, 백엔드가 같은 창에 다시 붙는지와 게임이 `Restored` 에서 제 자원을 모두 다시 짓는지가 보인다.
+`VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=30` 을 주면 서른 번째로 여는 프레임에서 장치를 잃는다. `30,120` 처럼 여러 번도 된다. 앞서 되살아난 지 5 초가 되지 않았으면 1 초를 쉬고 되살리므로(11.1 절) 그만큼 뒤의 프레임을 찍는다. 끼운 장치에만 걸린다. (`opengl-explicit` 과 `null` 도 된다) 잃게 하고 찍은 그림을 그냥 찍은 그림과 견주면, 백엔드가 같은 창에 다시 붙는지와 게임이 `Restored` 에서 제 자원을 모두 다시 짓는지가 보인다.
 
 엔진은 트레이트의 `lose_device` 를 부른다. 장치를 진짜로 잃게 하는 물음(DirectX 12 의 `ID3D12Device5::RemoveDevice`)이 있으면 그것을 부르고, 없으면 다음 `end_frame` 이나 `begin_frame` 이 `DeviceLost` 를 주게 한다. 구현하지 않으면 엔진이 잃은 척한다.
 
