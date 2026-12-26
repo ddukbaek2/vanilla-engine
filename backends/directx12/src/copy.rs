@@ -196,7 +196,7 @@ impl DeviceState {
 		let target = locate_texture(resource, resource.read_subresource(selection.first_level, selection.first_slice, 0));
 		// SAFETY: 네모가 텍스처 안인 것을 부르는 쪽이 보았고, 고리 버퍼는 이 명령이 끝날 때까지 다시 쓰지 않는다.
 		unsafe {
-			list.CopyTextureRegion(&target, origin[0], origin[1], origin[2], &source, None);
+			list.open().CopyTextureRegion(&target, origin[0], origin[1], origin[2], &source, None);
 		}
 		Ok(())
 	}
@@ -429,7 +429,7 @@ impl DeviceState {
 		let list = self.commands.open_ready_main();
 		// SAFETY: 두 자원의 꼴이 같다.
 		unsafe {
-			list.CopyResource(target.resource.get_resource(), source.resource.get_resource());
+			list.open().CopyResource(target.resource.get_resource(), source.resource.get_resource());
 		}
 	}
 
@@ -446,7 +446,7 @@ impl DeviceState {
 		let (source_location, target_location) = (locate_texture(&source.resource, source.read_subresource()), locate_texture(&target.resource, target.read_subresource()));
 		// SAFETY: 두 네모가 두 텍스처 안인 것을 부르는 쪽이 보았다.
 		unsafe {
-			list.CopyTextureRegion(&target_location, target_origin[0], target_origin[1], target.depth_plane, &source_location, (!is_whole_only).then_some(&raw const source_box));
+			list.open().CopyTextureRegion(&target_location, target_origin[0], target_origin[1], target.depth_plane, &source_location, (!is_whole_only).then_some(&raw const source_box));
 		}
 	}
 
@@ -460,7 +460,7 @@ impl DeviceState {
 		let format = find_format_set(target.format).map_or(DXGI_FORMAT_UNKNOWN, |format_set| format_set.target);
 		// SAFETY: 두 장의 크기와 형식이 같다.
 		unsafe {
-			list.ResolveSubresource(target.resource.get_resource(), target.read_subresource(), source.resource.get_resource(), source.read_subresource(), format);
+			list.open().ResolveSubresource(target.resource.get_resource(), target.read_subresource(), source.resource.get_resource(), source.read_subresource(), format);
 		}
 	}
 
@@ -620,7 +620,7 @@ impl DeviceState {
 		self.commands.transition_static(&slice.chunk, D3D12_RESOURCE_STATE_COPY_SOURCE, false);
 		// SAFETY: 두 자리 모두 버퍼 안이다.
 		unsafe {
-			self.commands.open_prelude().CopyBufferRegion(chunk.get_resource(), 0, slice.chunk.get_resource(), slice.byte_offset as u64, byte_count as u64);
+			self.commands.open_prelude().open().CopyBufferRegion(chunk.get_resource(), 0, slice.chunk.get_resource(), slice.byte_offset as u64, byte_count as u64);
 		}
 		let serial = self.submit_commands();
 		self.commands.wait_for(serial);
@@ -685,7 +685,7 @@ impl DeviceState {
 		let source_location = locate_texture(&attachment.resource, attachment.read_subresource());
 		// SAFETY: 네모를 판 안으로 잘랐고 버퍼의 크기가 그 행들과 같다.
 		unsafe {
-			list.CopyTextureRegion(&target_location, 0, 0, 0, &source_location, Some(&source_box));
+			list.open().CopyTextureRegion(&target_location, 0, 0, 0, &source_location, Some(&source_box));
 		}
 		let serial = self.submit_commands();
 		self.commands.wait_for(serial);

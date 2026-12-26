@@ -7,7 +7,7 @@
 use crate::memory::BufferSlice;
 use crate::worker::BuildSlot;
 use std::sync::Arc;
-use vanilla::graphicsdevice::shaderpack::{ShaderAttribute, ShaderCode, ShaderComponent, ShaderPackLibrary, ShaderReflection, ShaderTarget, ShaderUniformLocation, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{ShaderAttribute, ShaderCode, ShaderComponent, ShaderPackLibrary, ShaderReflection, ShaderTarget, ShaderUniformLocation, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::{PipelineDescriptor, ProgramDescriptor, TextureShape, UniformValue};
 
 /// 유니폼 자리의 번호에서 샘플러를 가르는 비트.
@@ -86,6 +86,28 @@ impl LooseBlock {
 	#[inline]
 	pub(crate) fn get_bytes(&self) -> &[u8] {
 		&self.bytes
+	}
+
+	//==============================================================================
+	/// 원소 하나 쓰기. (열마다 자리에 옮기고, 값이 달라졌을 때만 다시 올리게 한다)
+	///
+	/// # 인자
+	/// - `place`: 유니폼의 자리.
+	/// - `element`: 배열의 원소.
+	/// - `element_bytes`: 원소의 바이트. (열이 빈틈없이 이어진다)
+	/// - `column_byte_count`: 열 하나의 바이트.
+	//==============================================================================
+	#[inline]
+	fn store(&mut self, place: &ShaderUniformPlace, element: usize, element_bytes: &[u8], column_byte_count: usize) {
+		let element_offset = place.byte_offset as usize + element * place.array_stride as usize;
+		for (column, column_bytes) in element_bytes.chunks_exact(column_byte_count).enumerate() {
+			let column_offset = element_offset + column * place.matrix_stride as usize;
+			let target = &mut self.bytes[column_offset..column_offset + column_byte_count];
+			if target != column_bytes {
+				target.copy_from_slice(column_bytes);
+				self.uploaded = None;
+			}
+		}
 	}
 }
 
@@ -298,34 +320,36 @@ impl Program {
 		let Some(uniform) = self.shader.reflection.uniforms.get(index as usize) else {
 			return false;
 		};
-		// 배열이 아니고 타입이 딱 맞는 것은 바로 옮긴다. (그리기마다 쓰는 색과 행렬이 모두 여기다)
+		// 타입이 딱 맞는 것은 바로 옮긴다. (그리기마다 쓰는 색과 행렬과 그 배열이 모두 여기다)
 		let value_type = uniform.value_type;
-		let plain_bytes = match value {
-			UniformValue::Float(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Float && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
-			UniformValue::Int(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Int && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
-			UniformValue::Uint(count, values) if !uniform.is_array && value_type.component == ShaderComponent::Uint && value_type.column_count == 1 && value_type.row_count == count && values.len() == usize::from(count) => Some(read_word_bytes(values)),
-			UniformValue::Matrix4(values) if !uniform.is_array && value_type.component == ShaderComponent::Float && value_type.column_count == 4 && value_type.row_count == 4 && values.len() == 16 => Some(read_word_bytes(values)),
+		let is_vector = |component: ShaderComponent, count: u8| value_type == ShaderValueType { component, column_count: 1, row_count: count };
+		let is_matrix = |length: u8| value_type == ShaderValueType { component: ShaderComponent::Float, column_count: length, row_count: length };
+		let word_bytes = match value {
+			UniformValue::Float(count, values) if is_vector(ShaderComponent::Float, count) => Some(read_word_bytes(values)),
+			UniformValue::Int(count, values) if is_vector(ShaderComponent::Int, count) => Some(read_word_bytes(values)),
+			UniformValue::Uint(count, values) if is_vector(ShaderComponent::Uint, count) => Some(read_word_bytes(values)),
+			UniformValue::Matrix3(values) if is_matrix(3) => Some(read_word_bytes(values)),
+			UniformValue::Matrix4(values) if is_matrix(4) => Some(read_word_bytes(values)),
 			_ => None,
 		};
-		if let Some(plain_bytes) = plain_bytes {
+		if let Some(word_bytes) = word_bytes {
+			let element_byte_count = usize::from(value_type.column_count) * usize::from(value_type.row_count) * 4;
+			let element_list = word_bytes.chunks_exact(element_byte_count).take(uniform.count.saturating_sub(element) as usize);
 			for (place, block) in uniform.places.iter().zip(&mut self.loose_block_list) {
 				if let (Some(place), Some(block)) = (place, block) {
-					let target = &mut block.bytes[place.byte_offset as usize..place.byte_offset as usize + plain_bytes.len()];
-					if target != plain_bytes {
-						target.copy_from_slice(plain_bytes);
-						block.uploaded = None;
+					for (offset, element_bytes) in element_list.clone().enumerate() {
+						block.store(place, element as usize + offset, element_bytes, usize::from(value_type.row_count) * 4);
 					}
 				}
 			}
 			return false;
 		}
-		let reflection = self.shader.reflection.clone();
 		let [vertex_block, fragment_block] = &mut self.loose_block_list;
 		let block_bytes = [vertex_block, fragment_block].map(|block| block.as_mut().map_or(&mut [][..], |block| {
 			block.uploaded = None;
 			&mut block.bytes[..]
 		}));
-		reflection.write_uniform(block_bytes, ShaderUniformLocation::Value { index, element }, value);
+		self.shader.reflection.write_uniform(block_bytes, ShaderUniformLocation::Value { index, element }, value);
 		false
 	}
 

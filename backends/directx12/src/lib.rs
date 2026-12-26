@@ -10,6 +10,7 @@
 //! device.rs       DirectX12Device 와 트레이트의 구현, 자원의 표, 프레임 여닫기
 //! window.rs       창에 내기 (스왑체인, 크기 바꾸기, 다음 프레임까지 기다리기)
 //! commands.rs     명령 목록 둘(앞 명령, 본 명령)과 차례 번호, 펜스, 장벽 모으기, GPU 시간 재기, 검사 층의 글
+//! commandlist.rs  명령 목록의 함수를 부르는 자리 (부른 수를 센다)
 //! memory.rs       버퍼의 덩어리, 텍스처를 나눠 담는 힙, GPU 가 다 쓴 뒤에 놓는 무덤
 //! descriptors.rs  서술자. (보기를 짓는 곳, 셰이더가 보는 고리와 표의 기억)
 //! vertexinput.rs  버퍼와 정점 묶음
@@ -82,6 +83,7 @@
 #![cfg(target_os = "windows")]
 
 mod bytes;
+mod commandlist;
 mod commands;
 mod copy;
 mod descriptors;

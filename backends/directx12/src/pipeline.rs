@@ -25,6 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// 고정 정점 속성의 수. (속성 자리마다 실수 넷)
 pub(crate) const CONSTANT_ATTRIBUTE_COUNT: usize = 32;
+/// 가까이 고른 것으로 기억하는 파이프라인의 수.
+const RECENT_PIPELINE_COUNT: usize = 4;
 
 /// 뿌리 서명의 꼴. (같으면 나눠 쓴다)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -387,7 +389,7 @@ fn plan_vertex_input(program: &Program, layout: &VertexLayout, is_point: bool) -
 pub(crate) struct SelectedPipeline {
 	pub(crate) descriptor: PipelineDescriptor,
 	pub(crate) pipeline: ID3D12PipelineState,
-	pub(crate) root: Arc<RootLayout>,
+	pub(crate) root: Rc<RootLayout>,
 	pub(crate) topology: D3D_PRIMITIVE_TOPOLOGY,
 	/// 묶음의 칸마다의 걸음. (고정 값의 버퍼는 그다음 번호다)
 	pub(crate) stride_list: Vec<u32>,
@@ -405,8 +407,12 @@ pub(crate) struct PipelineCache {
 	device: ID3D12Device,
 	graveyard: Rc<Graveyard>,
 	has_alpha_factor: bool,
-	root_table: std::collections::HashMap<RootKey, Arc<RootLayout>>,
-	selected_table: QuickTable<PipelineDescriptor, Arc<SelectedPipeline>>,
+	root_table: std::collections::HashMap<RootKey, Rc<RootLayout>>,
+	selected_table: QuickTable<PipelineDescriptor, Rc<SelectedPipeline>>,
+	/// 가까이 고른 것들. (그리기마다 몇 개를 번갈아 고르는 흔한 때에, 큰 열쇠를 해시하지 않고 견주기만 한다)
+	recent_list: [Option<Rc<SelectedPipeline>>; RECENT_PIPELINE_COUNT],
+	/// 다음에 덮을 칸.
+	recent_index: usize,
 	state_table: QuickTable<PipelineDescriptor, Arc<BuildSlot<PipelineResult>>>,
 }
 
@@ -426,21 +432,27 @@ impl PipelineCache {
 		let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
 		// SAFETY: 물음의 구조체와 크기가 맞다. (모르는 물음이면 실패한다)
 		let result = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut options).cast(), std::mem::size_of_val(&options) as u32) };
-		PipelineCache { device: device.clone(), graveyard, has_alpha_factor: result.is_ok() && options.AlphaBlendFactorSupported.as_bool(), root_table: std::collections::HashMap::new(), selected_table: QuickTable::default(), state_table: QuickTable::default() }
+		PipelineCache { device: device.clone(), graveyard, has_alpha_factor: result.is_ok() && options.AlphaBlendFactorSupported.as_bool(), root_table: std::collections::HashMap::new(), selected_table: QuickTable::default(), recent_list: [const { None }; RECENT_PIPELINE_COUNT], recent_index: 0, state_table: QuickTable::default() }
 	}
 
 	//==============================================================================
-	/// 기억한 것 찾기.
+	/// 기억한 것 찾기. (가까이 고른 것부터)
 	//==============================================================================
 	#[inline]
-	pub(crate) fn find(&self, descriptor: &PipelineDescriptor) -> Option<&Arc<SelectedPipeline>> {
-		self.selected_table.get(descriptor)
+	pub(crate) fn find(&mut self, descriptor: &PipelineDescriptor) -> Option<Rc<SelectedPipeline>> {
+		if let Some(selected) = self.recent_list.iter().flatten().find(|selected| selected.descriptor == *descriptor) {
+			return Some(selected.clone());
+		}
+		let selected = self.selected_table.get(descriptor)?.clone();
+		self.recent_list[self.recent_index] = Some(selected.clone());
+		self.recent_index = (self.recent_index + 1) % RECENT_PIPELINE_COUNT;
+		Some(selected)
 	}
 
 	//==============================================================================
 	/// 프로그램의 뿌리 서명. (같은 꼴이 있으면 그것)
 	//==============================================================================
-	fn find_root(&mut self, program: &Program, is_point: bool) -> Result<Arc<RootLayout>, String> {
+	fn find_root(&mut self, program: &Program, is_point: bool) -> Result<Rc<RootLayout>, String> {
 		let reflection = &program.shader.reflection;
 		let key = RootKey {
 			loose_blocks: [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| reflection.loose_blocks[stage].map(|block| block.binding)),
@@ -451,7 +463,7 @@ impl PipelineCache {
 		if let Some(root) = self.root_table.get(&key) {
 			return Ok(root.clone());
 		}
-		let root = Arc::new(RootLayout::new(&self.device, &key)?);
+		let root = Rc::new(RootLayout::new(&self.device, &key)?);
 		self.root_table.insert(key, root.clone());
 		Ok(root)
 	}
@@ -520,7 +532,7 @@ impl PipelineCache {
 	//==============================================================================
 	/// 그릴 파이프라인 짓기. (맡긴 것이 있으면 끝나기를 기다린다)
 	//==============================================================================
-	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<Arc<SelectedPipeline>, String> {
+	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<Rc<SelectedPipeline>, String> {
 		let state = &descriptor.state;
 		let (reads_constant_alpha, reads_constant_color) = state.blend.as_ref().map_or((false, false), read_constant_uses);
 		if reads_constant_alpha && reads_constant_color && !self.has_alpha_factor {
@@ -529,7 +541,7 @@ impl PipelineCache {
 		let pipeline = self.open_state(descriptor, label, program, layout, None)?.wait()?;
 		let is_point = state.topology == Topology::Points;
 		let vertex_plan = plan_vertex_input(program, layout, is_point);
-		let selected = Arc::new(SelectedPipeline {
+		let selected = Rc::new(SelectedPipeline {
 			descriptor: *descriptor,
 			pipeline,
 			root: self.find_root(program, is_point)?,
@@ -548,6 +560,7 @@ impl PipelineCache {
 	/// 지운 프로그램의 파이프라인 놓기. (상태 객체는 GPU 가 다 쓴 뒤에 놓는다)
 	//==============================================================================
 	pub(crate) fn forget_program(&mut self, program: ProgramHandle, serial: u64) {
+		self.recent_list = [const { None }; RECENT_PIPELINE_COUNT];
 		let graveyard = &self.graveyard;
 		self.selected_table.retain(|descriptor, selected| {
 			let is_kept = descriptor.program != program;

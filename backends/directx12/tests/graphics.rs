@@ -1,7 +1,7 @@
 //==============================================================================
 //! 엔진의 2D 그리기를 이 장치로 그려 맥의 OpenGL 로 뜬 기준과 견준다. (장면 172 장: 86 장을 표본 하나와 넷의 판에)
 //! - 두 번 그린다. 한 번은 장치 그대로, 한 번은 엔진의 검사 장치로 감싼다.
-//! - 부름의 수를 재는 시험은 백엔드 사이를 견주는 자료다. 늘 통과하고 표를 적는다.
+//! - 부름의 수를 재는 시험은 백엔드 사이를 견주는 자료로 표를 적는다. 그리기 하나에 부르는 Direct3D 의 함수가 늘면 떨어진다.
 //==============================================================================
 #![cfg(target_os = "windows")]
 mod common;
@@ -61,7 +61,7 @@ fn frame_call_counts() {
 	let mut graphic = create_graphic(Box::new(device));
 	let image_list = create_cost_images();
 	let render_target = RenderTarget::new(graphic.get_gl(), 256, 256, true, Some(RenderTargetOptions { use_stencil: true, ..RenderTargetOptions::default() })).expect("판");
-	println!("| 장면 | 그리기 | 장벽 | 장벽을 낸 부름 | 서술자 복사 | 명령 목록 |\n|---|---|---|---|---|---|");
+	println!("| 장면 | 그리기 | 부른 함수 | 장벽 | 장벽을 낸 부름 | 서술자 복사 | 명령 목록 |\n|---|---|---|---|---|---|---|");
 	for (scene_index, name) in COST_SCENE_NAME_LIST.iter().enumerate() {
 		let mut counts = [monitor.read_call_counts(); 2];
 		// 앞의 프레임은 셰이더와 표의 기억이 자리를 잡는다. 마지막 프레임을 센다.
@@ -78,7 +78,10 @@ fn frame_call_counts() {
 			counts[1] = monitor.read_call_counts();
 		}
 		let [before, after] = counts;
-		println!("| {} | {} | {} | {} | {} | {} |", name, after.draw_count - before.draw_count, after.barrier_count - before.barrier_count, after.barrier_call_count - before.barrier_call_count, after.descriptor_copy_count - before.descriptor_copy_count, after.command_list_count - before.command_list_count);
+		let [draw_count, function_count] = [after.draw_count - before.draw_count, after.function_count - before.function_count];
+		// 끊긴 묶음은 파이프라인과 정점 버퍼와 그리기, 낱장은 텍스처의 표와 정점 버퍼와 그리기다. 값이 그대로인 유니폼은 다시 올리지도 걸지도 않는다.
+		assert!(function_count <= draw_count * 3 + 40, "{}: 그리기 {} 번에 함수를 {} 번 불렀다", name, draw_count, function_count);
+		println!("| {} | {} | {} | {} | {} | {} | {} |", name, draw_count, function_count, after.barrier_count - before.barrier_count, after.barrier_call_count - before.barrier_call_count, after.descriptor_copy_count - before.descriptor_copy_count, after.command_list_count - before.command_list_count);
 	}
 	// 자리를 잡은 프레임의 장벽이 0 인 것은 판이 그리는 상태로 남아서다. 텍스처를 올린 처음의 것은 세어져 있어야 한다.
 	let total = monitor.read_call_counts();

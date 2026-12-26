@@ -65,7 +65,7 @@ impl BufferMemory {
 		commands.transition_static(&slice.chunk, D3D12_RESOURCE_STATE_COPY_DEST, is_ordered);
 		// SAFETY: 두 자리 모두 버퍼 안이고, 고리 버퍼는 이 명령이 끝날 때까지 다시 쓰지 않는다.
 		unsafe {
-			commands.open_prelude().CopyBufferRegion(slice.chunk.get_resource(), (slice.byte_offset + byte_offset) as u64, source.chunk.get_resource(), source.byte_offset as u64, bytes.len() as u64);
+			commands.open_prelude().open().CopyBufferRegion(slice.chunk.get_resource(), (slice.byte_offset + byte_offset) as u64, source.chunk.get_resource(), source.byte_offset as u64, bytes.len() as u64);
 		}
 		Ok(())
 	}
@@ -194,7 +194,7 @@ impl BufferRecord {
 		commands.transition_static(&slice.chunk, D3D12_RESOURCE_STATE_COPY_DEST, false);
 		// SAFETY: 두 자리는 서로 다른 버퍼이고, 크기가 버퍼의 바이트보다 작지 않다.
 		unsafe {
-			commands.open_prelude().CopyBufferRegion(slice.chunk.get_resource(), slice.byte_offset as u64, previous_slice.chunk.get_resource(), previous_slice.byte_offset as u64, self.byte_count as u64);
+			commands.open_prelude().open().CopyBufferRegion(slice.chunk.get_resource(), slice.byte_offset as u64, previous_slice.chunk.get_resource(), previous_slice.byte_offset as u64, self.byte_count as u64);
 		}
 		self.copy_serial = commands.get_serial();
 	}

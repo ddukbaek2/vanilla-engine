@@ -5,6 +5,7 @@
 //!   같은 텍스처를 같은 자리에 건 표는 그 도막이 살아 있는 동안 다시 쓴다. (기억)
 //! - 샘플러의 더미는 하나에 2,048 칸까지다. 값의 조합마다 표 하나를 적어 계속 쓰고, 다 차면 새 더미로 바꾼다.
 //==============================================================================
+use crate::commandlist::CommandList;
 use crate::memory::{explain, Graveyard, Retired};
 use crate::monitor::{add_count, MonitorCounts};
 use crate::quicktable::QuickTable;
@@ -27,7 +28,45 @@ const SAMPLER_HEAP_LENGTH: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 pub(crate) const TABLE_LENGTH: usize = MAXIMUM_STAGE_SAMPLER_COUNT as usize;
 
 /// 표 하나의 열쇠. (칸마다의 서술자 번호, 0 은 빈 칸)
-pub(crate) type TableKey = [u64; TABLE_LENGTH];
+/// - 쓰는 칸만 해시한다. 그리기마다 넷씩 찾으므로 빈 칸까지 섞으면 찾는 값의 대부분이 된다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableKey {
+	number_list: [u64; TABLE_LENGTH],
+	length: usize,
+}
+
+impl TableKey {
+	//==============================================================================
+	/// 빈 칸들의 열쇠.
+	///
+	/// # 인자
+	/// - `length`: 표의 칸 수.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn new(length: usize) -> TableKey {
+		TableKey { number_list: [0; TABLE_LENGTH], length }
+	}
+
+	//==============================================================================
+	/// 한 칸의 서술자 번호 적기.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn set(&mut self, slot: usize, number: u64) {
+		self.number_list[slot] = number;
+	}
+}
+
+impl std::hash::Hash for TableKey {
+	//==============================================================================
+	/// 쓰는 칸만 섞기.
+	//==============================================================================
+	#[inline]
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		for number in &self.number_list[..self.length] {
+			state.write_u64(*number);
+		}
+	}
+}
 
 //==============================================================================
 /// 더미 짓기.
@@ -200,13 +239,13 @@ impl DescriptorTables {
 	//==============================================================================
 	/// 두 더미를 명령 목록에 걸기.
 	//==============================================================================
-	pub(crate) fn bind_heaps(&mut self, list: &ID3D12GraphicsCommandList, serial: u64) {
+	pub(crate) fn bind_heaps(&mut self, list: &CommandList, serial: u64) {
 		self.view_heap.last_use_serial = serial;
 		self.sampler_heap.last_use_serial = serial;
 		self.bound_generation = self.heap_generation;
 		// SAFETY: 갈래가 다른 셰이더가 보는 더미 둘이다.
 		unsafe {
-			list.SetDescriptorHeaps(&[Some(self.view_heap.heap.clone()), Some(self.sampler_heap.heap.clone())]);
+			list.set_descriptor_heaps(&[Some(self.view_heap.heap.clone()), Some(self.sampler_heap.heap.clone())]);
 		}
 	}
 
@@ -240,9 +279,18 @@ impl DescriptorTables {
 		self.cursor += length;
 		self.segment_serial_list[self.segment as usize] = serial;
 		let handle = self.view_heap.write_table(&self.device, start, handle_list);
-		add_count(&self.monitor.descriptor_copy_count, handle_list.iter().flatten().count() as u64);
+		self.count_copies(handle_list);
 		self.view_table.insert(*key, WrittenTable { handle, segment: self.segment });
 		Ok(handle)
+	}
+
+	//==============================================================================
+	/// 표 하나에 옮겨 적은 서술자 세기.
+	//==============================================================================
+	fn count_copies(&self, handle_list: &[Option<D3D12_CPU_DESCRIPTOR_HANDLE>]) {
+		let copy_count = handle_list.iter().flatten().count() as u64;
+		add_count(&self.monitor.descriptor_copy_count, copy_count);
+		add_count(&self.monitor.function_count, copy_count);
 	}
 
 	//==============================================================================
@@ -288,7 +336,7 @@ impl DescriptorTables {
 		}
 		let handle = self.sampler_heap.write_table(&self.device, self.sampler_cursor, handle_list);
 		self.sampler_cursor += length;
-		add_count(&self.monitor.descriptor_copy_count, handle_list.iter().flatten().count() as u64);
+		self.count_copies(handle_list);
 		self.sampler_table.insert(*key, handle);
 		Ok(handle)
 	}

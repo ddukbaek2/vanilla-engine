@@ -7,6 +7,7 @@
 //! - 버퍼는 낼 때마다 COMMON 으로 돌아온다. 올리기 힙의 버퍼는 늘 읽는 상태다. GPU 의 힙의 버퍼는 앞 명령에서만 쓰고 앞 명령의 끝에서 읽는 상태로 옮긴다. 본 명령은 버퍼의 장벽을 내지 않는다.
 //! - GPU 시각은 명령 목록 가운데에서 찍고, 버퍼로 옮기는 것은 다음 묶음의 앞에서 한다. (같은 목록에서 옮기면 값이 나오지 않는 드라이버가 있다)
 //==============================================================================
+use crate::commandlist::CommandList;
 use crate::memory::{explain, take_result, BufferChunk, Graveyard};
 use crate::monitor::{add_count, MonitorCounts};
 use crate::texture::{Subresources, TextureResource};
@@ -31,7 +32,7 @@ const TIMESTAMP_COUNT: u32 = 512;
 #[derive(Clone)]
 struct CommandPair {
 	allocator: ID3D12CommandAllocator,
-	list: ID3D12GraphicsCommandList,
+	list: Rc<CommandList>,
 }
 
 /// 낸 묶음 하나.
@@ -105,12 +106,12 @@ fn create_transition(resource: &ID3D12Resource, subresource: u32, before: D3D12_
 //==============================================================================
 /// 새 명령 목록과 그 메모리. (열린 채로)
 //==============================================================================
-fn create_pair(device: &ID3D12Device) -> windows::core::Result<CommandPair> {
+fn create_pair(device: &ID3D12Device, monitor: &Rc<MonitorCounts>) -> windows::core::Result<CommandPair> {
 	// SAFETY: 막 지은 메모리에 목록 하나만 연다.
 	unsafe {
 		let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
 		let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-		Ok(CommandPair { allocator, list })
+		Ok(CommandPair { allocator, list: Rc::new(CommandList::new(list, monitor.clone())) })
 	}
 }
 
@@ -135,7 +136,7 @@ impl CommandStream {
 			let queue: ID3D12CommandQueue = explain("명령 큐 짓기", device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }))?;
 			let fence: ID3D12Fence = explain("펜스 짓기", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
 			let fence_event = explain("펜스의 사건 짓기", CreateEventW(None, false, false, None))?;
-			let lost_pair = explain("명령 목록 짓기", create_pair(device))?;
+			let lost_pair = explain("명령 목록 짓기", create_pair(device, &monitor))?;
 			let mut query_heap: Option<ID3D12QueryHeap> = None;
 			let timestamp_frequency = queue.GetTimestampFrequency().unwrap_or(0);
 			if timestamp_frequency > 0 && device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: TIMESTAMP_COUNT, NodeMask: 0 }, &mut query_heap).is_err() {
@@ -244,13 +245,13 @@ impl CommandStream {
 		add_count(&self.monitor.list_count, 1);
 		if let Some(pair) = self.free_pair_list.pop() {
 			// SAFETY: 쉬는 목록은 GPU 가 다 끝낸 것이다.
-			let result = unsafe { pair.allocator.Reset().and_then(|_| pair.list.Reset(&pair.allocator, None)) };
+			let result = unsafe { pair.allocator.Reset().and_then(|_| pair.list.open().Reset(&pair.allocator, None)) };
 			if self.check_result("명령 목록 다시 열기", result).is_some() {
 				return pair;
 			}
 		}
 		else {
-			let result = create_pair(&self.device);
+			let result = create_pair(&self.device, &self.monitor);
 			if let Some(pair) = self.check_result("명령 목록 짓기", result) {
 				return pair;
 			}
@@ -294,7 +295,7 @@ impl CommandStream {
 	//==============================================================================
 	/// 본 명령 목록. (없으면 연다, 모아 둔 장벽은 내지 않는다)
 	//==============================================================================
-	pub(crate) fn open_main(&mut self) -> ID3D12GraphicsCommandList {
+	pub(crate) fn open_main(&mut self) -> Rc<CommandList> {
 		if self.main.is_none() {
 			self.main = Some(self.open_pair());
 			self.main_generation += 1;
@@ -305,7 +306,7 @@ impl CommandStream {
 	//==============================================================================
 	/// 모아 둔 장벽을 내고 본 명령 목록 주기. (그리거나 옮기는 명령 앞에)
 	//==============================================================================
-	pub(crate) fn open_ready_main(&mut self) -> ID3D12GraphicsCommandList {
+	pub(crate) fn open_ready_main(&mut self) -> Rc<CommandList> {
 		let list = self.open_main();
 		self.flush_barriers();
 		list
@@ -323,7 +324,7 @@ impl CommandStream {
 		add_count(&self.monitor.barrier_call_count, 1);
 		// SAFETY: 장벽의 자원은 무덤이 이 묶음이 끝날 때까지 붙든다.
 		unsafe {
-			list.ResourceBarrier(&self.barrier_list);
+			list.open().ResourceBarrier(&self.barrier_list);
 		}
 		self.barrier_list.clear();
 	}
@@ -331,7 +332,7 @@ impl CommandStream {
 	//==============================================================================
 	/// 앞 명령 목록. (없으면 연다)
 	//==============================================================================
-	pub(crate) fn open_prelude(&mut self) -> ID3D12GraphicsCommandList {
+	pub(crate) fn open_prelude(&mut self) -> Rc<CommandList> {
 		if self.prelude.is_none() {
 			self.prelude = Some(self.open_pair());
 			self.prelude_generation += 1;
@@ -429,7 +430,7 @@ impl CommandStream {
 		add_count(&self.monitor.barrier_call_count, 1);
 		// SAFETY: 자원은 무덤이 이 묶음이 끝날 때까지 붙든다.
 		unsafe {
-			self.open_prelude().ResourceBarrier(&[create_transition(texture.get_resource(), subresource, before, after)]);
+			self.open_prelude().open().ResourceBarrier(&[create_transition(texture.get_resource(), subresource, before, after)]);
 		}
 	}
 
@@ -448,9 +449,9 @@ impl CommandStream {
 					Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
 					Anonymous: D3D12_RESOURCE_BARRIER_0 { Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER { pResourceBefore: ManuallyDrop::new(None), pResourceAfter: borrowed_resource }) },
 				};
-				list.ResourceBarrier(&[aliasing]);
+				list.open().ResourceBarrier(&[aliasing]);
 			}
-			list.DiscardResource(texture.get_resource(), None);
+			list.open().DiscardResource(texture.get_resource(), None);
 		}
 	}
 
@@ -470,7 +471,7 @@ impl CommandStream {
 				Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
 				Anonymous: D3D12_RESOURCE_BARRIER_0 { Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER { pResourceBefore: ManuallyDrop::new(None), pResourceAfter: borrowed_resource }) },
 			};
-			self.open_prelude().ResourceBarrier(&[aliasing]);
+			self.open_prelude().open().ResourceBarrier(&[aliasing]);
 		}
 	}
 
@@ -494,13 +495,13 @@ impl CommandStream {
 		// SAFETY: 덩어리는 목록이 이 묶음을 낼 때까지 쥔다.
 		unsafe {
 			if current != state {
-				list.ResourceBarrier(&[create_transition(chunk.get_resource(), 0, current, state)]);
+				list.open().ResourceBarrier(&[create_transition(chunk.get_resource(), 0, current, state)]);
 				add_count(&self.monitor.barrier_count, 1);
 				add_count(&self.monitor.barrier_call_count, 1);
 			}
 			else if is_ordered && state == D3D12_RESOURCE_STATE_COPY_DEST {
-				list.ResourceBarrier(&[create_transition(chunk.get_resource(), 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-				list.ResourceBarrier(&[create_transition(chunk.get_resource(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+				list.open().ResourceBarrier(&[create_transition(chunk.get_resource(), 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+				list.open().ResourceBarrier(&[create_transition(chunk.get_resource(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
 				add_count(&self.monitor.barrier_count, 2);
 				add_count(&self.monitor.barrier_call_count, 2);
 			}
@@ -519,7 +520,7 @@ impl CommandStream {
 			add_count(&self.monitor.barrier_call_count, 1);
 			// SAFETY: 덩어리는 아래에서 비울 때까지 산다. (그 뒤는 마지막으로 쓴 차례가 지킨다)
 			unsafe {
-				pair.list.ResourceBarrier(&barrier_list);
+				pair.list.open().ResourceBarrier(&barrier_list);
 			}
 		}
 		self.written_chunk_list.clear();
@@ -531,7 +532,7 @@ impl CommandStream {
 	//==============================================================================
 	fn close_pair(&mut self, pair: CommandPair) -> Option<CommandPair> {
 		// SAFETY: 연 목록을 닫는다.
-		let result = unsafe { pair.list.Close() };
+		let result = unsafe { pair.list.open().Close() };
 		self.check_result("명령 목록 닫기", result).map(|_| pair)
 	}
 
@@ -542,7 +543,7 @@ impl CommandStream {
 		if pair_list.is_empty() {
 			return;
 		}
-		let list: Vec<Option<ID3D12CommandList>> = pair_list.iter().map(|pair| pair.list.cast().ok()).collect();
+		let list: Vec<Option<ID3D12CommandList>> = pair_list.iter().map(|pair| pair.list.open().cast().ok()).collect();
 		// SAFETY: 모두 닫은 목록이고, 메모리는 그 차례가 끝날 때까지 쥔다.
 		unsafe {
 			self.queue.ExecuteCommandLists(&list);
@@ -682,7 +683,7 @@ impl CommandStream {
 		let list = self.open_ready_main();
 		// SAFETY: 칸은 더미 안이다.
 		unsafe {
-			list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query);
+			list.open().EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query);
 		}
 		self.timer_list.push(TimerRecord { index: timer_index, first_query, end_serial: None, resolve_serial: None });
 		true
@@ -703,7 +704,7 @@ impl CommandStream {
 		if let Some(query_heap) = &self.query_heap {
 			// SAFETY: 칸은 더미 안이다.
 			unsafe {
-				list.EndQuery(query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query + 1);
+				list.open().EndQuery(query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query + 1);
 			}
 		}
 	}
@@ -725,7 +726,7 @@ impl CommandStream {
 		for first_query in query_list {
 			// SAFETY: 두 칸 모두 앞서 찍었고 버퍼의 자리는 칸마다 8 바이트다.
 			unsafe {
-				list.ResolveQueryData(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query, 2, self.query_buffer.get_resource(), u64::from(first_query) * 8);
+				list.open().ResolveQueryData(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, first_query, 2, self.query_buffer.get_resource(), u64::from(first_query) * 8);
 			}
 		}
 	}

@@ -5,16 +5,15 @@
 //! - 엔진이 고른 것(고른 값)과 목록에 걸린 것을 따로 들고, 그리기 앞에 바뀐 갈래만 맞춰 건다. 버퍼의 자리가 바뀌거나 샘플러를 고치면 그 갈래를 바뀌었다고 적는다.
 //! - 읽는 텍스처의 상태는 텍스처를 거는 때에 옮긴다. 패스가 그리는 깊이 판을 읽으면(그 패스는 깊이를 쓰지 않는다) 깊이 판을 읽기만 하는 보기로 바꿔 건다.
 //==============================================================================
-use crate::descriptors::TABLE_LENGTH;
+use crate::commandlist::CommandList;
+use crate::descriptors::{TableKey, TABLE_LENGTH};
 use crate::device::DeviceState;
 use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
-use crate::monitor::add_count;
 use crate::pipeline::{count_color_attachments, SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT};
 use crate::quads::{Quad, QuadKind};
-use crate::texture::{Subresources, TargetAttachment};
+use crate::texture::TargetAttachment;
 use std::rc::Rc;
-use std::sync::Arc;
 use vanilla::graphicsdevice::shaderpack::{write_point_constants, FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
 use windows::Win32::Foundation::RECT;
@@ -49,7 +48,7 @@ type UniformBufferChoice = (BufferHandle, Option<(usize, usize)>);
 
 /// 명령 목록에 걸린 것.
 struct BoundState {
-	pipeline: Option<Arc<SelectedPipeline>>,
+	pipeline: Option<Rc<SelectedPipeline>>,
 	topology: D3D_PRIMITIVE_TOPOLOGY,
 	/// 인자마다의 주소나 표. (0 은 걸지 않은 것)
 	parameter_table: [u64; ROOT_PARAMETER_COUNT],
@@ -75,13 +74,13 @@ impl BoundState {
 	/// 유니폼 블록의 주소 걸기. (같으면 하는 일이 없다)
 	//==============================================================================
 	#[inline]
-	fn set_block(&mut self, list: &ID3D12GraphicsCommandList, parameter: u32, address: u64) {
+	fn set_block(&mut self, list: &CommandList, parameter: u32, address: u64) {
 		let bound = &mut self.parameter_table[parameter as usize];
 		if *bound != address {
 			*bound = address;
 			// SAFETY: 인자는 건 뿌리 서명의 것이고, 주소의 버퍼는 이 차례가 끝날 때까지 산다.
 			unsafe {
-				list.SetGraphicsRootConstantBufferView(parameter, address);
+				list.set_constant_buffer(parameter, address);
 			}
 		}
 	}
@@ -90,13 +89,13 @@ impl BoundState {
 	/// 서술자의 표 걸기. (같으면 하는 일이 없다)
 	//==============================================================================
 	#[inline]
-	fn set_table(&mut self, list: &ID3D12GraphicsCommandList, parameter: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE) {
+	fn set_table(&mut self, list: &CommandList, parameter: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE) {
 		let bound = &mut self.parameter_table[parameter as usize];
 		if *bound != table.ptr {
 			*bound = table.ptr;
 			// SAFETY: 표는 지금 건 더미 안이다.
 			unsafe {
-				list.SetGraphicsRootDescriptorTable(parameter, table);
+				list.set_table(parameter, table);
 			}
 		}
 	}
@@ -133,13 +132,15 @@ pub(crate) struct PassState {
 	bound: BoundState,
 	/// 다음 그리기 앞에 맞춰 볼 갈래. (CHANGED_*)
 	pub(crate) changed_mask: u32,
-	pipeline: Option<Arc<SelectedPipeline>>,
+	pipeline: Option<Rc<SelectedPipeline>>,
 	vertex_input: Option<VertexInputHandle>,
 	texture_choice_list: Vec<TextureChoice>,
 	uniform_buffer_list: Vec<Option<UniformBufferChoice>>,
 	constant_attribute_list: [[f32; 4]; CONSTANT_ATTRIBUTE_COUNT],
 	/// 고정 정점 속성을 올린 자리와 그 차례.
 	constant_attribute_slice: Option<(BufferSlice, u64)>,
+	/// 정점 버퍼의 보기를 모으는 자리. (그리기마다 메모리를 새로 받지 않게 돌려 쓴다)
+	view_scratch: Vec<D3D12_VERTEX_BUFFER_VIEW>,
 	viewport: Option<[i32; 4]>,
 	scissor: Option<[i32; 4]>,
 	stencil_reference: u8,
@@ -174,6 +175,7 @@ impl PassState {
 			uniform_buffer_list: Vec::new(),
 			constant_attribute_list: [[0.0, 0.0, 0.0, 1.0]; CONSTANT_ATTRIBUTE_COUNT],
 			constant_attribute_slice: None,
+			view_scratch: Vec::new(),
 			viewport: None,
 			scissor: None,
 			stencil_reference: 0,
@@ -248,7 +250,7 @@ const fn to_rect(rect: [u32; 4]) -> RECT {
 //==============================================================================
 /// 한 장의 내용 버리기. (판에 쓰는 상태에서, 3D 는 한 깊이만 버리지 못해 하지 않는다)
 //==============================================================================
-fn discard_attachment(list: &ID3D12GraphicsCommandList, attachment: &TargetAttachment) {
+fn discard_attachment(list: &CommandList, attachment: &TargetAttachment) {
 	if attachment.is_volume {
 		return;
 	}
@@ -256,7 +258,7 @@ fn discard_attachment(list: &ID3D12GraphicsCommandList, attachment: &TargetAttac
 		let region = D3D12_DISCARD_REGION { NumRects: 0, pRects: std::ptr::null(), FirstSubresource: subresource, NumSubresources: 1 };
 		// SAFETY: 이 자원의 하위 자원이고 서술자는 부르는 동안 산다.
 		unsafe {
-			list.DiscardResource(attachment.resource.get_resource(), Some(&region));
+			list.open().DiscardResource(attachment.resource.get_resource(), Some(&region));
 		}
 	}
 }
@@ -314,7 +316,7 @@ impl DeviceState {
 	//==============================================================================
 	/// 판을 걸고, 처음이면 비우고, 명령 목록 주기. (이미 걸려 있으면 목록만)
 	//==============================================================================
-	fn open_targets(&mut self) -> ID3D12GraphicsCommandList {
+	fn open_targets(&mut self) -> Rc<CommandList> {
 		let list = self.commands.open_main();
 		if self.pass.list_generation == self.commands.main_generation {
 			return list;
@@ -337,7 +339,7 @@ impl DeviceState {
 		self.commands.flush_barriers();
 		// SAFETY: 보기는 이 순간에 읽히고, 붙은 자원은 이 차례가 끝날 때까지 산다.
 		unsafe {
-			list.OMSetRenderTargets(color_count as u32, (color_count > 0).then_some(view_list.as_ptr()), false, depth_view.as_ref().map(|view| view as *const _));
+			list.open().OMSetRenderTargets(color_count as u32, (color_count > 0).then_some(view_list.as_ptr()), false, depth_view.as_ref().map(|view| view as *const _));
 		}
 		if !self.pass.is_started {
 			self.pass.is_started = true;
@@ -351,7 +353,7 @@ impl DeviceState {
 	//==============================================================================
 	/// 열 때 하는 일. (비우기와 버리기)
 	//==============================================================================
-	fn load_attachments(&self, list: &ID3D12GraphicsCommandList) {
+	fn load_attachments(&self, list: &CommandList) {
 		for (index, pass_attachment) in self.pass.color_list.iter().enumerate() {
 			let Some(PassAttachment { attachment, load_action, .. }) = pass_attachment else {
 				continue;
@@ -364,7 +366,7 @@ impl DeviceState {
 					if let Some(view) = &attachment.view {
 						// SAFETY: 판에 쓰는 상태로 옮겼다.
 						unsafe {
-							list.ClearRenderTargetView(view.handle, &color, None);
+							list.open().ClearRenderTargetView(view.handle, &color, None);
 						}
 					}
 				}
@@ -387,7 +389,7 @@ impl DeviceState {
 		if let (true, Some(view)) = (flags.0 != 0, &attachment.view) {
 			// SAFETY: 깊이를 쓰는 상태로 옮겼다.
 			unsafe {
-				list.ClearDepthStencilView(view.handle, flags, self.pass.clear_depth.clamp(0.0, 1.0), self.pass.clear_stencil, None);
+				list.open().ClearDepthStencilView(view.handle, flags, self.pass.clear_depth.clamp(0.0, 1.0), self.pass.clear_stencil, None);
 			}
 		}
 		if *load_action == LoadAction::Discard && stencil_action == LoadAction::Discard {
@@ -488,7 +490,7 @@ impl DeviceState {
 		}
 		let selected = match self.pipelines.find(&descriptor) {
 			Some(selected) => {
-				selected.clone()
+				selected
 			}
 			None => {
 				let Some((label, program)) = self.program_table.get(program_index).and_then(|record| record.find_ready().map(|program| (&record.label, program))) else {
@@ -638,11 +640,10 @@ impl DeviceState {
 			self.encode_points(&list, pipeline, draw_call, viewport, point_index_list);
 			return;
 		}
-		add_count(&self.commands.monitor.draw_count, 1);
 		if !draw_call.is_indexed {
 			// SAFETY: 정점 수가 버퍼 안인지는 GL 과 같이 부르는 쪽의 몫이다. (버퍼 보기의 밖은 0 으로 읽힌다)
 			unsafe {
-				list.DrawInstanced(draw_call.count, draw_call.instance_count, draw_call.first, 0);
+				list.draw(draw_call.count, draw_call.instance_count, draw_call.first, 0);
 			}
 			return;
 		}
@@ -665,9 +666,9 @@ impl DeviceState {
 		unsafe {
 			if self.pass.bound.index_view != index_view {
 				self.pass.bound.index_view = index_view;
-				list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW { BufferLocation: index_view.0, SizeInBytes: index_view.1, Format: index_view.2 }));
+				list.set_index_buffer(&D3D12_INDEX_BUFFER_VIEW { BufferLocation: index_view.0, SizeInBytes: index_view.1, Format: index_view.2 });
 			}
-			list.DrawIndexedInstanced(draw_call.count, draw_call.instance_count, draw_call.first, 0, 0);
+			list.draw_indexed(draw_call.count, draw_call.instance_count, draw_call.first);
 		}
 	}
 
@@ -675,7 +676,7 @@ impl DeviceState {
 	/// 점 그리기. (점마다 정점 넷의 인스턴스 하나, 엔진의 인스턴스마다 한 번씩 부른다)
 	/// - 색인으로 그리면 색인마다 점 하나를 그린다. 인스턴스에는 색인이 없다.
 	//==============================================================================
-	fn encode_points(&mut self, list: &ID3D12GraphicsCommandList, pipeline: &SelectedPipeline, draw_call: &DrawCall, viewport: [i32; 4], point_index_list: &[u32]) {
+	fn encode_points(&mut self, list: &CommandList, pipeline: &SelectedPipeline, draw_call: &DrawCall, viewport: [i32; 4], point_index_list: &[u32]) {
 		let Some(point_constants) = pipeline.root.point_constants else {
 			return;
 		};
@@ -694,18 +695,17 @@ impl DeviceState {
 				}).collect();
 				// SAFETY: 앞서 건 버퍼의 안이다.
 				unsafe {
-					list.IASetVertexBuffers(0, Some(&view_list));
+					list.set_vertex_buffers(0, &view_list);
 				}
 				self.pass.bound.vertex_view_list.clear();
 				self.pass.changed_mask |= CHANGED_VERTEX_INPUT;
 			}
 			let draw = |first: u32, count: u32| {
 				let constants = write_point_constants(viewport_size, first as i32, instance as i32);
-				add_count(&self.commands.monitor.draw_count, 1);
 				// SAFETY: 상수 넷의 자리이고, 점의 수가 버퍼 안인지는 부르는 쪽의 몫이다.
 				unsafe {
-					list.SetGraphicsRoot32BitConstants(point_constants, 4, constants.as_ptr().cast(), 0);
-					list.DrawInstanced(4, count, 0, first);
+					list.set_constants(point_constants, &constants);
+					list.draw(4, count, 0, first);
 				}
 			};
 			if draw_call.is_indexed {
@@ -738,21 +738,21 @@ impl DeviceState {
 	//==============================================================================
 	/// 파이프라인과 뿌리 서명 걸기.
 	//==============================================================================
-	fn apply_pipeline(&mut self, pipeline: &Arc<SelectedPipeline>) {
+	fn apply_pipeline(&mut self, pipeline: &Rc<SelectedPipeline>) {
 		let list = self.commands.open_main();
 		let bound = &mut self.pass.bound;
 		// SAFETY: 상태 객체와 서명은 GPU 가 다 쓸 때까지 산다. (지우면 무덤이 쥔다)
 		unsafe {
-			if bound.pipeline.as_ref().is_none_or(|bound_pipeline| !Arc::ptr_eq(&bound_pipeline.root, &pipeline.root)) {
-				list.SetGraphicsRootSignature(&pipeline.root.signature);
+			if bound.pipeline.as_ref().is_none_or(|bound_pipeline| !Rc::ptr_eq(&bound_pipeline.root, &pipeline.root)) {
+				list.set_root_signature(&pipeline.root.signature);
 				bound.parameter_table = [0; ROOT_PARAMETER_COUNT];
 			}
 			if bound.pipeline.as_ref().is_none_or(|bound_pipeline| bound_pipeline.pipeline != pipeline.pipeline) {
-				list.SetPipelineState(&pipeline.pipeline);
+				list.set_pipeline_state(&pipeline.pipeline);
 			}
 			if bound.topology != pipeline.topology {
 				bound.topology = pipeline.topology;
-				list.IASetPrimitiveTopology(pipeline.topology);
+				list.set_topology(pipeline.topology);
 			}
 		}
 		bound.pipeline = Some(pipeline.clone());
@@ -765,25 +765,22 @@ impl DeviceState {
 		let list = self.commands.open_main();
 		let pass = &mut self.pass;
 		let blend_color = if pipeline.is_blend_alpha_spread { [pass.blend_color[3]; 4] } else { pass.blend_color };
-		// SAFETY: 값만 넘긴다.
-		unsafe {
-			if pass.bound.viewport != Some(viewport) {
-				pass.bound.viewport = Some(viewport);
-				let [left, bottom, width, height] = viewport.map(|length| length as f32);
-				list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: left, TopLeftY: bottom, Width: width, Height: height, MinDepth: 0.0, MaxDepth: 1.0 }]);
-			}
-			if pass.bound.scissor != Some(scissor) {
-				pass.bound.scissor = Some(scissor);
-				list.RSSetScissorRects(&[to_rect(scissor)]);
-			}
-			if pass.bound.stencil_reference != Some(pass.stencil_reference) {
-				pass.bound.stencil_reference = Some(pass.stencil_reference);
-				list.OMSetStencilRef(u32::from(pass.stencil_reference));
-			}
-			if pass.bound.blend_color != Some(blend_color) {
-				pass.bound.blend_color = Some(blend_color);
-				list.OMSetBlendFactor(Some(&blend_color));
-			}
+		if pass.bound.viewport != Some(viewport) {
+			pass.bound.viewport = Some(viewport);
+			let [left, bottom, width, height] = viewport.map(|length| length as f32);
+			list.set_viewport(&D3D12_VIEWPORT { TopLeftX: left, TopLeftY: bottom, Width: width, Height: height, MinDepth: 0.0, MaxDepth: 1.0 });
+		}
+		if pass.bound.scissor != Some(scissor) {
+			pass.bound.scissor = Some(scissor);
+			list.set_scissor(&to_rect(scissor));
+		}
+		if pass.bound.stencil_reference != Some(pass.stencil_reference) {
+			pass.bound.stencil_reference = Some(pass.stencil_reference);
+			list.set_stencil_reference(u32::from(pass.stencil_reference));
+		}
+		if pass.bound.blend_color != Some(blend_color) {
+			pass.bound.blend_color = Some(blend_color);
+			list.set_blend_factor(&blend_color);
 		}
 	}
 
@@ -795,7 +792,8 @@ impl DeviceState {
 		let serials = self.commands.read_serials();
 		let pass = &mut self.pass;
 		let record = pass.vertex_input.and_then(|vertex_input| self.vertex_input_table.get(vertex_input.read_index()));
-		let mut view_list: Vec<D3D12_VERTEX_BUFFER_VIEW> = Vec::with_capacity(pipeline.stride_list.len() + 1);
+		let view_list = &mut pass.view_scratch;
+		view_list.clear();
 		for (slot, stride) in pipeline.stride_list.iter().enumerate() {
 			let choice = record.and_then(|record| record.buffer_list.get(slot)).and_then(|(buffer, byte_offset)| self.buffer_table.get(buffer.read_index()).and_then(|buffer_record| buffer_record.slice.as_ref().map(|slice| (buffer_record, slice, *byte_offset))));
 			view_list.push(match choice {
@@ -821,12 +819,12 @@ impl DeviceState {
 				view_list.push(D3D12_VERTEX_BUFFER_VIEW { BufferLocation: slice.read_address(), SizeInBytes: (CONSTANT_ATTRIBUTE_COUNT * 16) as u32, StrideInBytes: 0 });
 			}
 		}
-		if !view_list.is_empty() && pass.bound.vertex_view_list != view_list {
+		if !view_list.is_empty() && pass.bound.vertex_view_list != *view_list {
 			// SAFETY: 버퍼는 이 차례가 끝날 때까지 산다.
 			unsafe {
-				list.IASetVertexBuffers(0, Some(&view_list));
+				list.set_vertex_buffers(0, view_list);
 			}
-			pass.bound.vertex_view_list = view_list;
+			std::mem::swap(&mut pass.bound.vertex_view_list, view_list);
 		}
 	}
 
@@ -841,33 +839,33 @@ impl DeviceState {
 		if program.sampler_list.is_empty() {
 			return Ok(());
 		}
-		let mut view_key_list = [[0u64; TABLE_LENGTH]; 2];
-		let mut sampler_key_list = [[0u64; TABLE_LENGTH]; 2];
+		let mut view_key_list = pipeline.root.table_lengths.map(TableKey::new);
+		let mut sampler_key_list = view_key_list;
 		let mut view_list = [[None; TABLE_LENGTH]; 2];
 		let mut sampler_list = [[None; TABLE_LENGTH]; 2];
-		let depth_resource = self.pass.depth.as_ref().map(|pass_attachment| pass_attachment.attachment.resource.clone());
 		let mut reads_depth_target = false;
 		for binding in &program.sampler_list {
 			let (texture, sampler) = self.pass.texture_choice_list.get(binding.unit as usize).copied().unwrap_or((None, None));
-			let empty_texture = self.empty_textures.find(binding);
 			let (resource, view, selection, texture_sampler) = match texture.and_then(|texture| self.texture_table.get(texture.read_index())) {
 				Some(record) => {
 					(&record.resource, &record.sampled_view, record.sampled_selection, &record.sampler_state)
 				}
 				None => {
-					(&empty_texture.resource, &empty_texture.view, Subresources::new_single(0, 0), &empty_texture.sampler)
+					let empty_texture = self.empty_textures.find(binding);
+					(&empty_texture.resource, &empty_texture.view, empty_texture.resource.select_all(), &empty_texture.sampler)
 				}
 			};
-			let selection = if Rc::ptr_eq(resource, &empty_texture.resource) { resource.select_all() } else { selection };
-			let is_depth_target = depth_resource.as_ref().is_some_and(|depth_resource| Rc::ptr_eq(depth_resource, resource));
+			let is_depth_target = self.pass.depth.as_ref().is_some_and(|pass_attachment| Rc::ptr_eq(&pass_attachment.attachment.resource, resource));
 			reads_depth_target |= is_depth_target;
 			self.commands.transition(resource, selection, if is_depth_target { DEPTH_READ_STATE } else { SAMPLED_STATE }, false);
 			let sampler_state = sampler.and_then(|sampler| self.sampler_table.get(sampler.read_index())).unwrap_or(texture_sampler);
 			for stage in [VERTEX_STAGE, FRAGMENT_STAGE] {
 				if let Some(slot) = binding.slots[stage] {
 					let slot = slot as usize;
-					(view_key_list[stage][slot], view_list[stage][slot]) = (view.number, Some(view.handle));
-					(sampler_key_list[stage][slot], sampler_list[stage][slot]) = (sampler_state.number, Some(sampler_state.handle));
+					view_key_list[stage].set(slot, view.number);
+					view_list[stage][slot] = Some(view.handle);
+					sampler_key_list[stage].set(slot, sampler_state.number);
+					sampler_list[stage][slot] = Some(sampler_state.handle);
 				}
 			}
 		}
@@ -1011,7 +1009,7 @@ impl DeviceState {
 				if let Some(view) = &attachment.view {
 					// SAFETY: 판에 쓰는 상태로 걸려 있다.
 					unsafe {
-						list.ClearRenderTargetView(view.handle, &color, Some(&clear_rect));
+						list.open().ClearRenderTargetView(view.handle, &color, Some(&clear_rect));
 					}
 				}
 				continue;
@@ -1033,7 +1031,7 @@ impl DeviceState {
 			if let (true, Some(view)) = (flags.0 != 0, &attachment.view) {
 				// SAFETY: 깊이를 쓰는 상태로 걸려 있다.
 				unsafe {
-					list.ClearDepthStencilView(view.handle, flags, depth.unwrap_or(0.0).clamp(0.0, 1.0), stencil.map_or(0, |(value, _)| value), Some(&clear_rect));
+					list.open().ClearDepthStencilView(view.handle, flags, depth.unwrap_or(0.0).clamp(0.0, 1.0), stencil.map_or(0, |(value, _)| value), Some(&clear_rect));
 				}
 			}
 			if let Some((stencil_reference, stencil_write_mask)) = stencil.filter(|(_, write_mask)| *write_mask != u8::MAX) {
@@ -1070,10 +1068,10 @@ impl DeviceState {
 		// SAFETY: 보기는 이 순간에 읽히고, 붙은 자원은 이 차례가 끝날 때까지 산다.
 		unsafe {
 			if is_depth {
-				list.OMSetRenderTargets(0, None, false, Some(&view.handle));
+				list.open().OMSetRenderTargets(0, None, false, Some(&view.handle));
 			}
 			else {
-				list.OMSetRenderTargets(1, Some(&view.handle), false, None);
+				list.open().OMSetRenderTargets(1, Some(&view.handle), false, None);
 			}
 		}
 		self.quads.draw(&mut self.commands, &mut self.descriptor_tables, quad, source)

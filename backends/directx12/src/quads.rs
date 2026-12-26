@@ -6,8 +6,7 @@
 //! - 셰이더를 부르기 앞의 장벽과 판 걸기는 부르는 쪽이 한다. 그린 뒤에는 명령 목록에 걸린 것이 모두 바뀌어 있다.
 //==============================================================================
 use crate::commands::CommandStream;
-use crate::descriptors::{Descriptor, DescriptorTables, TABLE_LENGTH};
-use crate::monitor::add_count;
+use crate::descriptors::{Descriptor, DescriptorTables, TableKey};
 use crate::pipeline::{create_plain_blend, create_root_signature, create_state, StateParts};
 use crate::quicktable::QuickTable;
 use vanilla::graphicsdevice::TargetSignature;
@@ -211,8 +210,8 @@ impl QuadRenderer {
 		let serials = commands.read_serials();
 		let table = match source {
 			Some(source) => {
-				let mut key = [0; TABLE_LENGTH];
-				key[0] = source.number;
+				let mut key = TableKey::new(1);
+				key.set(0, source.number);
 				Some(tables.find_view_table(&key, &[Some(source.handle)], serials)?)
 			}
 			None => {
@@ -222,20 +221,19 @@ impl QuadRenderer {
 		let values = QuadValues { target_rect: quad.target_rect, source_rect: quad.source_rect, target_size: quad.size.map(|length| length as f32), depth: quad.depth, choice: quad.choice, clear_color: quad.clear_color };
 		let list = commands.open_ready_main();
 		tables.bind_heaps(&list, serials[0]);
-		add_count(&commands.monitor.draw_count, 1);
 		// SAFETY: 상수의 크기와 인자의 자리는 이 뿌리 서명의 것이고, 판은 부르는 쪽이 걸었다.
 		unsafe {
-			list.SetGraphicsRootSignature(&self.signature);
-			list.SetPipelineState(&pipeline);
-			list.SetGraphicsRoot32BitConstants(CONSTANT_PARAMETER, (std::mem::size_of::<QuadValues>() / 4) as u32, (&raw const values).cast(), 0);
+			list.set_root_signature(&self.signature);
+			list.set_pipeline_state(&pipeline);
+			list.set_constants(CONSTANT_PARAMETER, std::slice::from_raw_parts((&raw const values).cast(), std::mem::size_of::<QuadValues>() / 4));
 			if let Some(table) = table {
-				list.SetGraphicsRootDescriptorTable(VIEW_PARAMETER, table);
+				list.set_table(VIEW_PARAMETER, table);
 			}
-			list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-			list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: quad.size[0] as f32, Height: quad.size[1] as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
-			list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: quad.size[0] as i32, bottom: quad.size[1] as i32 }]);
-			list.OMSetStencilRef(u32::from(quad.stencil_reference));
-			list.DrawInstanced(4, 1, 0, 0);
+			list.set_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+			list.set_viewport(&D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: quad.size[0] as f32, Height: quad.size[1] as f32, MinDepth: 0.0, MaxDepth: 1.0 });
+			list.set_scissor(&RECT { left: 0, top: 0, right: quad.size[0] as i32, bottom: quad.size[1] as i32 });
+			list.set_stencil_reference(u32::from(quad.stencil_reference));
+			list.draw(4, 1, 0, 0);
 		}
 		Ok(())
 	}
