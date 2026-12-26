@@ -387,9 +387,13 @@ outputColor = vec4(cell / 8.0, mod(cell.x + cell.y, 2.0), 0.25 + coordinate.x * 
 	let (depth_source, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], Some(TextureFormat::Depth24Stencil8));
 	let replace = StencilFace { compare: CompareFunction::Always, operations: [StencilOperation::Replace; 3] };
 	painter.paint(&Paint { state: RenderState { depth: Some((CompareFunction::Always, true)), stencil: Some(StencilFaces { front: replace, back: replace, read_mask: 255, write_mask: 255 }), ..create_state() }, stencil_reference: 9, vertex_list: create_rect([-0.5, -0.75, 0.75, 0.25], -0.5, [1.0; 4]), ..painter.describe(depth_source, [SIZE, SIZE]) });
-	for (name, is_depth, is_stencil, target_rect) in [("깊이와 스텐실", true, true, [0, 0, 32, 32]), ("깊이만", true, false, [0, 0, 32, 32]), ("스텐실만", false, true, [0, 0, 32, 32]), ("깊이 줄이기", true, false, [4, 4, 20, 20])] {
+	for (name, is_depth, is_stencil, target_rect) in [("깊이와 스텐실", true, true, [0, 0, 32, 32]), ("깊이만", true, false, [0, 0, 32, 32]), ("스텐실만", false, true, [0, 0, 32, 32]), ("스텐실 덮기", false, true, [0, 0, 32, 32]), ("깊이 줄이기", true, false, [4, 4, 20, 20])] {
 		let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], Some(TextureFormat::Depth24Stencil8));
 		painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+		if name == "스텐실 덮기" {
+			// 앞서 있던 비트가 남으면 안 된다.
+			painter.paint_in_pass(&Paint { state: RenderState { stencil: Some(StencilFaces { front: replace, back: replace, read_mask: 255, write_mask: 255 }), color_write: [false; 4], ..create_state() }, stencil_reference: 0xF6, ..painter.describe(target, [SIZE, SIZE]) });
+		}
 		device.end_pass();
 		device.blit(&BlitDescriptor { is_depth, is_stencil, ..BlitDescriptor::new_depth(Some(depth_source), FULL_RECT, Some(target), target_rect, is_stencil) });
 		let equal = StencilFace { compare: CompareFunction::Equal, operations: [StencilOperation::Keep; 3] };

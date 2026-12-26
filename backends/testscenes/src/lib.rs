@@ -10,7 +10,7 @@
 //! | pictures.bin | 그림첩. (reference.rs 의 꼴, 장면마다 zlib) |
 //! | dxil.shaderpack | 장면의 셰이더를 DXIL 로 구운 꾸러미 |
 //!
-//! - 둘 자리는 `backends/testscenes/reference` 이고, 환경 변수 `VANILLA_REFERENCE_PATH` 로 바꾼다.
+//! - 둘 자리는 `backends/testscenes/reference` 이고, 환경 변수 `VANILLA_REFERENCE_PATH` 로 바꾼다. 둘을 합쳐 7 MB 남짓이고 다시 뜨면 통째로 바뀌므로 저장소에 넣지 않는다. (.gitignore)
 //! - 새로 뜨는 법(맥): `cargo run -p vanilla-engine-testscenes --bin makereference -- <폴더> --shaderbaker <도구의 경로> --dxc <dxc 의 경로>`. 장면이나 엔진의 셰이더를 고치면 다시 뜬다.
 //! - 장면을 더할 때는 list_device_scenes 의 목록에 넣는다.
 //==============================================================================
@@ -24,7 +24,7 @@ pub mod reference;
 mod resources;
 
 pub use album::{compare_albums, Album, Picture};
-pub use extras::IMAGE_LIST_SOURCE;
+pub use extras::{IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use vanilla::graphicsdevice::*;
@@ -48,7 +48,7 @@ const RANDOM_SCENE_COUNT: u64 = 12;
 //==============================================================================
 pub fn list_device_scenes() -> Vec<DeviceScene> {
 	type SceneFunction = fn(&dyn GraphicsDevice, &Album);
-	let plain_list: [(&str, SceneFunction); 24] = [
+	let plain_list: [(&str, SceneFunction); 25] = [
 		("섞기", drawing::blending),
 		("깊이와 스텐실", drawing::depth_and_stencil),
 		("도형과 뷰포트와 가위", drawing::topology_viewport_and_scissor),
@@ -73,6 +73,7 @@ pub fn list_device_scenes() -> Vec<DeviceScene> {
 		("밉 단계의 보정", extras::biased_mipmap_reads),
 		("지은 밉맵", extras::generated_mipmaps),
 		("샘플러만 바꾸기", extras::sampler_changes_alone),
+		("두 단계의 텍스처", extras::textures_in_both_stages),
 	];
 	let mut scene_list: Vec<DeviceScene> = plain_list.into_iter().map(|(name, draw)| DeviceScene { name: String::from(name), draw: Box::new(draw) }).collect();
 	scene_list.extend((1..=RANDOM_SCENE_COUNT).map(|seed| DeviceScene { name: format!("난수의 부름 {}", seed), draw: Box::new(move |device, album| drawing::random_calls(device, album, seed)) }));

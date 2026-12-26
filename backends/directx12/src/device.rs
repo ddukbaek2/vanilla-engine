@@ -1000,7 +1000,7 @@ impl GraphicsDevice for DirectX12Device {
 		assert!(!state.pass.is_open(), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
-		// 화면을 넘기는 것은 여기다. (화면을 쓴 프레임만, 14-3 에서 붙인다)
+		// 창에 내는 길을 붙일 자리는 여기다. (화면을 쓴 프레임만, is_screen_used)
 		state.buffers.trim(state.commands.read_serials());
 		state.builder.arena.trim();
 		if state.commands.is_device_lost() {

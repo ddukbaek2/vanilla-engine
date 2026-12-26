@@ -873,6 +873,7 @@ impl DeviceState {
 		}
 		for stage in [VERTEX_STAGE, FRAGMENT_STAGE] {
 			if let (Some([view_parameter, sampler_parameter]), Some((view_table, sampler_table))) = (pipeline.root.tables[stage], table_list[stage]) {
+				debug_assert!(self.descriptor_tables.has_bound_tables(view_table, sampler_table), "DirectX 12 장치: 걸리지 않은 더미의 표입니다.");
 				bound.set_table(&list, view_parameter, view_table);
 				bound.set_table(&list, sampler_parameter, sampler_table);
 			}

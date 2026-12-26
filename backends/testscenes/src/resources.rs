@@ -149,6 +149,7 @@ pub(crate) fn samplers(device: &dyn GraphicsDevice, album: &Album) {
 		("줄이기만 선형", SamplerDescriptor { is_minify_linear: true, ..base }, small),
 		("밉 선형", SamplerDescriptor { is_minify_linear: true, mipmap: MipmapFilter::Linear, ..base }, [6.0, 6.0, 0.0, 0.0]),
 		("밉 없음", SamplerDescriptor { mipmap: MipmapFilter::None, ..base }, small),
+		("밉 없이 줄이기만 선형", SamplerDescriptor { is_minify_linear: true, mipmap: MipmapFilter::None, ..base }, small),
 		("단계 1 부터", SamplerDescriptor { level_range: [1, u8::MAX], ..base }, [1.0, 1.0, 0.0, 0.0]),
 		("단계 2 만", SamplerDescriptor { level_range: [2, 2], ..base }, small),
 		("가장 작은 값 2", SamplerDescriptor { lod_range: [2.0, 1000.0], ..base }, [1.0, 1.0, 0.0, 0.0]),

@@ -643,9 +643,9 @@ impl TargetAttachment {
 	}
 
 	//==============================================================================
-	/// 이 장의 하위 자원 번호.
+	/// 이 장의 하위 자원 번호. (색이나 깊이의 면)
 	//==============================================================================
-	pub(crate) fn read_subresource(&self, aspect: Aspect) -> u32 {
-		self.resource.read_subresource(self.level, self.slice, u32::from(aspect == Aspect::Stencil))
+	pub(crate) fn read_subresource(&self) -> u32 {
+		self.resource.read_subresource(self.level, self.slice, 0)
 	}
 }

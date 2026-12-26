@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use std::time::{Duration, Instant};
 use testscenes::painter::*;
-use testscenes::{create_state, select_pipeline, to_bytes, IMAGE_LIST_SOURCE};
+use testscenes::{create_state, select_pipeline, to_bytes, IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
 use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackLibrary, ShaderPackPair, ShaderReflection, ShaderTarget};
 use vanilla::graphicsdevice::*;
 use vanilla_directx12::DirectX12Device;
@@ -349,10 +349,12 @@ fn descriptor_heaps_grow_inside_a_frame() {
 	let own_device = create_device();
 	let device: &dyn GraphicsDevice = &own_device;
 	let painter = Painter::new(device);
-	let program = painter.open_program(VERTEX_SOURCE, IMAGE_LIST_SOURCE);
+	let program = painter.open_program(SHIFTED_VERTEX_SOURCE, IMAGE_LIST_SOURCE);
 	let vertex_input = painter.create_vertex_input(&create_quad(0.0, [1.0; 4]));
 	let nearest = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
-	let texture_list: Vec<TextureHandle> = (0..64u8).map(|index| device.create_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[index, index * 2, 64 - index, 85]] }), ..TextureDescriptor::new_plane("한 텍셀", TextureFormat::Rgba8Unorm, [1, 1], nearest) }).expect("텍스처")).collect();
+	// 예순네 가지 색과, 자리를 옮기지 않는 0. (정점 셰이더가 읽는다)
+	let color_list = (0..64u8).map(|index| [index, index * 2, 64 - index, 85]).chain([[0; 4]]);
+	let texture_list: Vec<TextureHandle> = color_list.map(|color| device.create_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&color] }), ..TextureDescriptor::new_plane("한 텍셀", TextureFormat::Rgba8Unorm, [1, 1], nearest) }).expect("텍스처")).collect();
 	// 값이 다른 샘플러 스물넷. (읽는 색은 모두 같다)
 	let sampler_list: Vec<SamplerHandle> = (0..24).map(|index| device.create_sampler(&SamplerDescriptor { lod_range: [0.0, 1.0 + index as f32], mipmap: MipmapFilter::Nearest, ..nearest }).expect("샘플러")).collect();
 	let size = [64u32, 32u32];
@@ -364,6 +366,9 @@ fn descriptor_heaps_grow_inside_a_frame() {
 	device.set_vertex_input(Some(vertex_input));
 	device.write_uniform(program, &device.find_uniform(program, "transform").expect("유니폼"), UniformValue::Float(4, &[1.0, 1.0, 0.0, 0.0]));
 	device.write_uniform(program, &device.find_uniform(program, "imageList").expect("유니폼"), UniformValue::Int(1, &(0..16).collect::<Vec<i32>>()));
+	// 정점 단계의 표는 늘 같다. 조각 단계의 표가 더미를 바꿔도 새 더미의 것이어야 한다. (장치가 debug_assert 로 본다)
+	device.write_uniform(program, &device.find_uniform(program, "shiftImage").expect("유니폼"), UniformValue::Int(1, &[16]));
+	device.set_texture(16, Some(texture_list[64]), None);
 	for step in 0..2048usize {
 		for (unit, texture) in [0, 1, 5].into_iter().zip(pick(step)) {
 			device.set_texture(unit, Some(texture_list[texture]), Some(sampler_list[(step / 8 + unit as usize * (step / 200 + 1)) % 24]));

@@ -51,6 +51,17 @@
 //! | `VANILLA_DIRECTX12_DEBUG=1` | 윈도우의 검사 층을 켜고 그 글을 표준 오류로 옮긴다. (선택적 기능 '그래픽 도구' 가 있어야 한다) |
 //! | `VANILLA_DIRECTX12_ADAPTER=warp` | 윈도우의 소프트웨어 GPU 로 돈다. (GPU 가 없는 기계의 시험) |
 //! | `VANILLA_SHADER_BAKER`, `VANILLA_SHADER_CACHE` | 꾸러미에 없는 셰이더를 그 자리에서 굽는다. (shaderpack/library.rs) |
+//!
+//! # 시험
+//! | 파일 | 보는 것 |
+//! |---|---|
+//! | tests/scenes.rs | 장치에 바로 넣는 장면을 기준 그림과 견준다. (그대로 한 번, 검사 장치 `CheckDevice` 로 감싸 한 번) |
+//! | tests/graphics.rs | 엔진의 2D 그리기를 같은 법으로 견주고, 한 프레임에 부른 수를 센다 |
+//! | tests/device.rs | 맡긴 짓기, 까닭의 글, GPU 시간, 화면, 지운 자원, 서술자 더미, 늘지 않는 메모리, 한도와 형식 |
+//!
+//! - 장면과 기준 그림은 backends/testscenes 에 있다. 기준은 맥의 OpenGL 로 미리 뜬 것이고 저장소에 넣지 않는다. 자리는 `VANILLA_REFERENCE_PATH` 로 준다. 없으면 그 시험을 건너뛰고, `VANILLA_REQUIRE_REFERENCE=1` 이면 실패한다.
+//! - 셰이더를 고치면 shaders/build.sh 로 다시 짓는다. (단위 시험이 글과 지은 것이 맞는지 본다)
+//! - 맥에서 와인으로 돌릴 때는 `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` 을 준다. 켜져 있으면 한 명령 목록에 그리기가 이백을 넘을 때 옮기는 층(MoltenVK)이 샘플러를 틀리게 건다.
 //==============================================================================
 #![cfg(target_os = "windows")]
 

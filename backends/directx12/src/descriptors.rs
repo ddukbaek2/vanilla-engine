@@ -102,6 +102,7 @@ struct VisibleHeap {
 	cpu_start: usize,
 	gpu_start: u64,
 	increment: usize,
+	length: u32,
 	kind: D3D12_DESCRIPTOR_HEAP_TYPE,
 	last_use_serial: u64,
 }
@@ -114,8 +115,15 @@ impl VisibleHeap {
 		let heap = create_heap(device, kind, length, true)?;
 		// SAFETY: 더미의 첫 칸과 칸 크기를 묻는다.
 		unsafe {
-			Ok(VisibleHeap { cpu_start: heap.GetCPUDescriptorHandleForHeapStart().ptr, gpu_start: heap.GetGPUDescriptorHandleForHeapStart().ptr, increment: device.GetDescriptorHandleIncrementSize(kind) as usize, heap, kind, last_use_serial: 0 })
+			Ok(VisibleHeap { cpu_start: heap.GetCPUDescriptorHandleForHeapStart().ptr, gpu_start: heap.GetGPUDescriptorHandleForHeapStart().ptr, increment: device.GetDescriptorHandleIncrementSize(kind) as usize, length, heap, kind, last_use_serial: 0 })
 		}
+	}
+
+	//==============================================================================
+	/// 이 더미 안의 자리인지.
+	//==============================================================================
+	fn has(&self, table: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+		(self.gpu_start..self.gpu_start + (self.length as usize * self.increment) as u64).contains(&table.ptr)
 	}
 
 	//==============================================================================
@@ -161,6 +169,8 @@ pub(crate) struct DescriptorTables {
 	sampler_table: QuickTable<TableKey, D3D12_GPU_DESCRIPTOR_HANDLE>,
 	/// 더미를 바꾼 횟수. (바뀌면 명령 목록에 다시 걸고 표도 다시 건다)
 	pub(crate) heap_generation: u64,
+	/// 마지막으로 건 더미의 번호.
+	bound_generation: u64,
 	/// 부름의 수.
 	monitor: Rc<MonitorCounts>,
 }
@@ -180,6 +190,7 @@ impl DescriptorTables {
 			sampler_cursor: 0,
 			sampler_table: QuickTable::default(),
 			heap_generation: 1,
+			bound_generation: 0,
 			monitor,
 			device,
 			graveyard,
@@ -192,10 +203,18 @@ impl DescriptorTables {
 	pub(crate) fn bind_heaps(&mut self, list: &ID3D12GraphicsCommandList, serial: u64) {
 		self.view_heap.last_use_serial = serial;
 		self.sampler_heap.last_use_serial = serial;
+		self.bound_generation = self.heap_generation;
 		// SAFETY: 갈래가 다른 셰이더가 보는 더미 둘이다.
 		unsafe {
 			list.SetDescriptorHeaps(&[Some(self.view_heap.heap.clone()), Some(self.sampler_heap.heap.clone())]);
 		}
+	}
+
+	//==============================================================================
+	/// 두 표가 지금 걸린 더미의 것인지. (낡은 더미의 표를 걸어도 그림이 맞는 드라이버가 있어 스스로 본다)
+	//==============================================================================
+	pub(crate) fn has_bound_tables(&self, view_table: D3D12_GPU_DESCRIPTOR_HANDLE, sampler_table: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+		self.bound_generation == self.heap_generation && self.view_heap.has(view_table) && self.sampler_heap.has(sampler_table)
 	}
 
 	//==============================================================================

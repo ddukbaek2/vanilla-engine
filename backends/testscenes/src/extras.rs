@@ -22,6 +22,22 @@ void main() {
 }
 ";
 
+/// 정점 셰이더도 텍스처를 읽는다. (shiftImage 의 빨강과 초록만큼 자리를 옮긴다)
+pub const SHIFTED_VERTEX_SOURCE: &str = "#version 300 es
+layout(location = 0) in vec3 vertexPosition;
+layout(location = 1) in vec4 vertexColor;
+uniform vec4 transform;
+uniform sampler2D shiftImage;
+out vec4 color;
+out vec3 coordinate;
+void main() {
+	color = vertexColor;
+	coordinate = vertexPosition * 0.5 + 0.5;
+	vec2 shift = textureLod(shiftImage, vec2(0.5), 0.0).xy;
+	gl_Position = vec4(vertexPosition.xy * transform.xy + transform.zw + shift, vertexPosition.z, 1.0);
+}
+";
+
 /// 유닛 0 의 깊이 텍스처를 빨강으로.
 const DEPTH_SOURCE: &str = "#version 300 es
 precision highp float;
@@ -199,7 +215,6 @@ void main() {
 	device.begin_frame([SIZE, SIZE]).expect("프레임");
 	let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], None);
 	// 앞선 그리기가 가까운 텍셀의 샘플러를 여러 칸에 걸어 둔다. (장치가 밉맵을 그리는 데 쓰는 칸에 남지 않는지)
-	painter.paint(&Paint { fragment_source: IMAGE_LIST_SOURCE, ..painter.describe(target, [SIZE, SIZE]) });
 	for size in [[64u32, 64u32], [128, 16], [16, 256]] {
 		let bytes: Vec<u8> = (0..size[0] * size[1]).flat_map(|index| {
 			let (x, y) = (index % size[0], index / size[0]);
@@ -239,5 +254,38 @@ pub(crate) fn sampler_changes_alone(device: &dyn GraphicsDevice, album: &Album) 
 	}
 	device.end_pass();
 	album.take(device, "샘플러만 바꾸기", Some(target), 0, FULL_RECT, TextureFormat::Rgba8Unorm);
+	device.end_frame().expect("프레임");
+}
+
+//==============================================================================
+/// 정점 셰이더와 조각 셰이더가 함께 텍스처를 읽는다. (조각 쪽은 열여섯의 배열, 한 쪽만 바꾸기도 한다)
+//==============================================================================
+pub(crate) fn textures_in_both_stages(device: &dyn GraphicsDevice, album: &Album) {
+	let painter = Painter::new(device);
+	device.begin_frame([SIZE, SIZE]).expect("프레임");
+	let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], None);
+	let nearest = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+	let create = |color: [u8; 4]| device.create_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&color] }), ..TextureDescriptor::new_plane("한 텍셀", TextureFormat::Rgba8Unorm, [1, 1], nearest) }).expect("텍스처");
+	let shift_list = [[0, 0, 0, 255], [128, 0, 0, 255], [0, 255, 0, 255], [255, 128, 0, 255]].map(create);
+	let color_list = [[70, 0, 0, 85], [0, 60, 0, 85], [0, 0, 50, 85], [40, 40, 0, 85]].map(create);
+	let program = painter.open_program(SHIFTED_VERTEX_SOURCE, IMAGE_LIST_SOURCE);
+	let vertex_input = painter.create_vertex_input(&create_quad(0.0, [1.0; 4]));
+	painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+	select_pipeline(device, program, vertex_input, create_state(), Some(target));
+	device.set_vertex_input(Some(vertex_input));
+	device.set_viewport(FULL_RECT);
+	device.write_uniform(program, &device.find_uniform(program, "transform").expect("유니폼"), UniformValue::Float(4, &[0.25, 0.25, -0.75, -0.75]));
+	device.write_uniform(program, &device.find_uniform(program, "imageList").expect("유니폼"), UniformValue::Int(1, &(0..16).collect::<Vec<i32>>()));
+	device.write_uniform(program, &device.find_uniform(program, "shiftImage").expect("유니폼"), UniformValue::Int(1, &[16]));
+	// 자리와 색의 고르기. (두 번째는 자리만, 세 번째는 색만 바뀐 뒤 그 자리에 덮는다)
+	for (shift, colors) in [(0, [0, 1, 2]), (1, [0, 1, 2]), (1, [3, 1, 3]), (2, [2, 2, 0]), (3, [1, 3, 0])] {
+		device.set_texture(16, Some(shift_list[shift]), None);
+		for (unit, color) in [0, 1, 5].into_iter().zip(colors) {
+			device.set_texture(unit, Some(color_list[color]), None);
+		}
+		device.draw(&DrawCall { is_indexed: false, first: 0, count: 6, instance_count: 1 });
+	}
+	device.end_pass();
+	album.take(device, "두 단계의 텍스처", Some(target), 0, FULL_RECT, TextureFormat::Rgba8Unorm);
 	device.end_frame().expect("프레임");
 }

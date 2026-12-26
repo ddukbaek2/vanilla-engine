@@ -366,24 +366,27 @@ impl DeviceState {
 			self.resolve_color(&copy.source, &scratch);
 			copy.source = scratch;
 		}
-		let is_whole_only = is_depth || copy.source.sample_count > 1;
-		// 깊이와 스텐실 가운데 하나만 옮기는 것은 그려서 한다. (면 하나만 옮기라고 해도 둘 다 옮기는 드라이버가 있다)
-		let is_all_aspects = is_main_aspect && (is_stencil || !copy.target.format.has_stencil());
-		if is_same_format && copy.source.sample_count == copy.target.sample_count && copy.is_direct() && (!is_whole_only || copy.is_whole()) && is_all_aspects && !self.is_same_plane(&copy) {
-			self.copy_region(&copy.source, copy.source_rect, &copy.target, [copy.target_rect[0] as u32, copy.target_rect[1] as u32], Aspect::Main);
-			if is_stencil {
-				self.copy_region(&copy.source, copy.source_rect, &copy.target, [copy.target_rect[0] as u32, copy.target_rect[1] as u32], Aspect::Stencil);
+		if is_same_format && copy.source.sample_count == copy.target.sample_count && copy.is_direct() && !self.is_same_plane(&copy) {
+			let is_stencil_format = copy.target.format.has_stencil();
+			if is_stencil_format && is_main_aspect && is_stencil && copy.is_whole() && copy.source.resource.count_subresources() == 2 && copy.target.resource.count_subresources() == 2 {
+				self.copy_resource(&copy.source, &copy.target);
+				return Ok(());
 			}
-			return Ok(());
+			// 스텐실이 있는 깊이의 면 하나만 옮기는 것은 그려서 한다. (면을 가리지 않고 둘 다 옮기는 드라이버가 있다)
+			if !is_stencil_format && (copy.is_whole() || !is_depth && copy.source.sample_count == 1) {
+				self.copy_region(&copy.source, copy.source_rect, &copy.target, [copy.target_rect[0] as u32, copy.target_rect[1] as u32]);
+				return Ok(());
+			}
 		}
 		assert!(copy.target.sample_count == 1 && (copy.source.sample_count == 1 || is_depth), "GraphicsDevice::blit: 멀티샘플 판끼리는 크기와 형식이 같고 통째일 때만 옮깁니다. ({:?} 에서 {:?})", copy.source.format, copy.target.format);
 		if copy.source.is_volume || self.is_same_plane(&copy) {
 			// 3D 의 한 깊이는 보기로 읽지 못하고, 같은 장은 읽으면서 그리지 못한다. 임시 판으로 옮겨 읽는다.
 			let scratch = self.create_scratch(copy.source.format, copy.source.size)?;
-			let whole_rect = [0, 0, copy.source.size[0] as i32, copy.source.size[1] as i32];
-			self.copy_region(&copy.source, whole_rect, &scratch, [0, 0], Aspect::Main);
-			if is_stencil {
-				self.copy_region(&copy.source, whole_rect, &scratch, [0, 0], Aspect::Stencil);
+			if copy.source.format.has_stencil() {
+				self.copy_resource(&copy.source, &scratch);
+			}
+			else {
+				self.copy_region(&copy.source, [0, 0, copy.source.size[0] as i32, copy.source.size[1] as i32], &scratch, [0, 0]);
 			}
 			copy.source = scratch;
 		}
@@ -404,16 +407,29 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 같은 형식의 네모를 GPU 의 옮기기로. (깊이와 멀티샘플은 통째로만 부른다)
+	/// 하위 자원의 수와 크기와 형식이 같은 자원을 통째로 옮기기. (깊이와 스텐실이 함께 간다)
 	//==============================================================================
-	fn copy_region(&mut self, source: &TargetAttachment, source_rect: [i32; 4], target: &TargetAttachment, target_origin: [u32; 2], aspect: Aspect) {
+	fn copy_resource(&mut self, source: &TargetAttachment, target: &TargetAttachment) {
+		self.commands.transition(&source.resource, source.resource.select_all(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
+		self.commands.transition(&target.resource, target.resource.select_all(), D3D12_RESOURCE_STATE_COPY_DEST, false);
+		let list = self.commands.open_ready_main();
+		// SAFETY: 두 자원의 꼴이 같다.
+		unsafe {
+			list.CopyResource(target.resource.get_resource(), source.resource.get_resource());
+		}
+	}
+
+	//==============================================================================
+	/// 같은 형식의 네모를 GPU 의 옮기기로. (스텐실이 없는 형식만, 깊이와 멀티샘플은 통째로만 부른다)
+	//==============================================================================
+	fn copy_region(&mut self, source: &TargetAttachment, source_rect: [i32; 4], target: &TargetAttachment, target_origin: [u32; 2]) {
 		self.commands.transition(&source.resource, source.select(), D3D12_RESOURCE_STATE_COPY_SOURCE, false);
 		self.commands.transition(&target.resource, target.select(), D3D12_RESOURCE_STATE_COPY_DEST, false);
 		let list = self.commands.open_ready_main();
 		let [left, bottom, right, top] = source_rect.map(|place| place as u32);
 		let source_box = D3D12_BOX { left, top: bottom, front: source.depth_plane, right, bottom: top, back: source.depth_plane + 1 };
 		let is_whole_only = source.format.is_depth() || source.sample_count > 1;
-		let (source_location, target_location) = (locate_texture(&source.resource, source.read_subresource(aspect)), locate_texture(&target.resource, target.read_subresource(aspect)));
+		let (source_location, target_location) = (locate_texture(&source.resource, source.read_subresource()), locate_texture(&target.resource, target.read_subresource()));
 		// SAFETY: 두 네모가 두 텍스처 안인 것을 부르는 쪽이 보았다.
 		unsafe {
 			list.CopyTextureRegion(&target_location, target_origin[0], target_origin[1], target.depth_plane, &source_location, (!is_whole_only).then_some(&raw const source_box));
@@ -430,7 +446,7 @@ impl DeviceState {
 		let format = find_format_set(target.format).map_or(DXGI_FORMAT_UNKNOWN, |format_set| format_set.target);
 		// SAFETY: 두 장의 크기와 형식이 같다.
 		unsafe {
-			list.ResolveSubresource(target.resource.get_resource(), target.read_subresource(Aspect::Main), source.resource.get_resource(), source.read_subresource(Aspect::Main), format);
+			list.ResolveSubresource(target.resource.get_resource(), target.read_subresource(), source.resource.get_resource(), source.read_subresource(), format);
 		}
 	}
 
@@ -451,7 +467,7 @@ impl DeviceState {
 		let whole_rect = [0, 0, copy.target.size[0] as i32, copy.target.size[1] as i32];
 		let target = if is_drawable { copy.target.clone() } else { self.create_scratch(copy.target.format, copy.target.size)? };
 		if !is_drawable {
-			self.copy_region(&copy.target, whole_rect, &target, [0, 0], Aspect::Main);
+			self.copy_region(&copy.target, whole_rect, &target, [0, 0]);
 		}
 		let kind = match (copy.source.format.is_depth(), copy.source.format.is_integer(), copy.source.sample_count > 1) {
 			(true, _, true) => QuadKind::MultisampleDepth,
@@ -463,7 +479,7 @@ impl DeviceState {
 		let quad = Quad { target_rect: copy.target_rect.map(|place| place as f32), source_rect: copy.source_rect.map(|place| place as f32), choice: u32::from(copy.is_linear), ..Quad::new(kind, describe_plane(&target), target.size) };
 		self.draw_quad(&target, &quad, Some(&view))?;
 		if !is_drawable {
-			self.copy_region(&target, whole_rect, &copy.target, [0, 0], Aspect::Main);
+			self.copy_region(&target, whole_rect, &copy.target, [0, 0]);
 		}
 		Ok(())
 	}
@@ -620,7 +636,7 @@ impl DeviceState {
 		let list = self.commands.open_ready_main();
 		let source_box = D3D12_BOX { left: clipped_left, top: clipped_bottom, front: attachment.depth_plane, right: clipped_left + clipped_width, bottom: clipped_bottom + clipped_height, back: attachment.depth_plane + 1 };
 		let target_location = locate_buffer(&slice, Footprint { format: format_set.copied, size: [clipped_width, clipped_height], row_byte_count: pitch });
-		let source_location = locate_texture(&attachment.resource, attachment.read_subresource(Aspect::Main));
+		let source_location = locate_texture(&attachment.resource, attachment.read_subresource());
 		// SAFETY: 네모를 판 안으로 잘랐고 버퍼의 크기가 그 행들과 같다.
 		unsafe {
 			list.CopyTextureRegion(&target_location, 0, 0, 0, &source_location, Some(&source_box));
