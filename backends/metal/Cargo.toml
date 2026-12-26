@@ -1,0 +1,27 @@
+[package]
+name = "vanilla-engine-metal"
+version = "0.4.4"
+description = "vanilla-engine 의 Metal 그래픽 장치. 엔진의 GraphicsDevice 트레이트를 맥의 Metal 로 구현한다. 맥이 아닌 표적에서는 빈 크레이트다"
+edition = "2021"
+# 저작권자. (LICENSE 의 Copyright 줄과 같다)
+authors = ["vanillapunch"]
+license = "MIT"
+publish = false
+include = ["/src/**/*", "/LICENSE"]
+
+[lib]
+name = "vanilla_metal"
+
+[dependencies]
+# 트레이트와 타입, 구운 셰이더 꾸러미. (엔진 라이브러리는 이 크레이트를 모른다)
+vanilla-engine = { path = "../.." }
+
+# 맥의 Metal. (엔진의 데스크탑이 이미 쓰는 objc2 의 같은 판, 쓰는 기능만 켠다. 더 받는 크레이트는 objc2-metal 하나다)
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSRange", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "MTLAllocation", "MTLArgument", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDepthStencil", "MTLDevice", "MTLLibrary", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# 같은 부름을 넣어 견줄 OpenGL. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+glow = "0.18"

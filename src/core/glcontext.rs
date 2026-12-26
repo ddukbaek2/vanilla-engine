@@ -213,7 +213,8 @@ impl GlContext {
 	/// - `screen_size`: 화면의 가로와 세로. (픽셀, 뷰포트와 가위의 처음 값)
 	//==============================================================================
 	#[cfg(not(target_arch = "wasm32"))]
-	pub(crate) fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
+	#[doc(hidden)]
+	pub fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
 		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device, screen_size))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
 	}
 

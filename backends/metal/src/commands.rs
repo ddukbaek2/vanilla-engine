@@ -1,0 +1,296 @@
+//==============================================================================
+//! 명령의 흐름. (명령 버퍼를 열고 내고 기다리기, GPU 시간 재기)
+//! - 한 번에 내는 묶음은 명령 버퍼 둘까지다: 앞 명령(prelude)과 본 명령(main). 앞 명령에는 아직 본 명령이 쓰지 않은 텍스처의 올리기만 모은다. 그래서 패스가 열린 채로 받은 텍스처 쓰기가 패스를 끊지 않는다.
+//! - 낼 때마다 차례 번호(serial)가 하나 오른다. 자원은 마지막으로 쓴 차례를 기억하고, 끝난 차례(completed_serial)와 견줘 다시 써도 되는지 안다. 기다리는 곳은 프레임 열기, 되읽기, wait_idle 뿐이다.
+//! - 명령 버퍼는 쓰는 자원을 스스로 붙든다. 엔진이 지운 자원의 메모리는 그 자원을 쓴 명령을 GPU 가 끝낸 뒤에 놓인다.
+//! - GPU 시간은 명령 버퍼의 시작과 끝으로 잰다. 이 GPU 들은 그리기 사이에서 시각을 찍지 못해(MTLCounterSamplingPointAtDrawBoundary 가 없다) 재기를 여닫을 때 묶음을 낸다.
+//==============================================================================
+use crate::memory::MetalDeviceObject;
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice};
+use std::collections::VecDeque;
+
+/// 명령 버퍼.
+pub(crate) type MetalCommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+/// 옮기기 명령을 적는 것.
+pub(crate) type MetalBlitEncoder = Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>;
+
+/// GPU 가 끝내지 않은 묶음의 한도. (큐가 받는 명령 버퍼는 64 까지다)
+const MAXIMUM_SUBMISSION_COUNT: usize = 24;
+
+/// 낸 묶음 하나.
+struct Submission {
+	serial: u64,
+	command_buffer_list: Vec<MetalCommandBuffer>,
+}
+
+/// GPU 시간 재기 하나.
+pub(crate) struct TimerRecord {
+	/// 재는 차례의 처음.
+	first_serial: u64,
+	/// 재지 않는 첫 차례. (아직 닫지 않았으면 None)
+	end_serial: Option<u64>,
+	/// 끝난 명령 버퍼의 시작과 끝. (초)
+	span_list: Vec<[f64; 2]>,
+}
+
+/// 명령의 흐름.
+pub(crate) struct CommandStream {
+	queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+	main_buffer: Option<MetalCommandBuffer>,
+	main_blit: Option<MetalBlitEncoder>,
+	prelude_buffer: Option<MetalCommandBuffer>,
+	prelude_blit: Option<MetalBlitEncoder>,
+	/// 이 묶음에서 먼저 낸 앞 명령.
+	committed_list: Vec<MetalCommandBuffer>,
+	/// 지금 모으는 묶음의 차례. (1 부터)
+	serial: u64,
+	completed_serial: u64,
+	submission_list: VecDeque<Submission>,
+	/// 장치를 잃었는지.
+	is_device_lost: bool,
+	/// 재는 중이거나 아직 읽지 않은 것.
+	pub(crate) timer_list: Vec<(u32, TimerRecord)>,
+	/// GPU 가 낸 오류의 수. (시험이 본다)
+	pub(crate) error_count: usize,
+}
+
+impl CommandStream {
+	//==============================================================================
+	/// 큐를 짓고 시작.
+	///
+	/// # 돌려줌
+	/// 흐름. 큐를 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn new(device: &MetalDeviceObject) -> Result<CommandStream, String> {
+		let queue = device.newCommandQueue().ok_or_else(|| String::from("Metal 장치: 명령 큐를 짓지 못했습니다."))?;
+		queue.setLabel(Some(&NSString::from_str("vanilla-engine")));
+		Ok(CommandStream {
+			queue,
+			main_buffer: None,
+			main_blit: None,
+			prelude_buffer: None,
+			prelude_blit: None,
+			committed_list: Vec::new(),
+			serial: 1,
+			completed_serial: 0,
+			submission_list: VecDeque::new(),
+			is_device_lost: false,
+			timer_list: Vec::new(),
+			error_count: 0,
+		})
+	}
+
+	//==============================================================================
+	/// 지금 모으는 묶음의 차례.
+	//==============================================================================
+	#[inline]
+	pub(crate) fn get_serial(&self) -> u64 {
+		self.serial
+	}
+
+	//==============================================================================
+	/// GPU 가 끝낸 마지막 차례. (collect 를 부른 때의 것)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn get_completed_serial(&self) -> u64 {
+		self.completed_serial
+	}
+
+	//==============================================================================
+	/// 장치를 잃었는지.
+	//==============================================================================
+	pub(crate) fn is_device_lost(&self) -> bool {
+		self.is_device_lost
+	}
+
+	//==============================================================================
+	/// 새 명령 버퍼.
+	//==============================================================================
+	fn create_command_buffer(&self, label: &str) -> MetalCommandBuffer {
+		let command_buffer = self.queue.commandBuffer().expect("Metal 의 큐는 자리가 날 때까지 기다렸다가 명령 버퍼를 준다");
+		command_buffer.setLabel(Some(&NSString::from_str(label)));
+		command_buffer
+	}
+
+	//==============================================================================
+	/// 본 명령 버퍼. (없으면 연다, 열린 옮기기는 닫는다)
+	//==============================================================================
+	pub(crate) fn open_main(&mut self) -> &MetalCommandBuffer {
+		self.close_main_blit();
+		if self.main_buffer.is_none() {
+			self.main_buffer = Some(self.create_command_buffer("vanilla-engine 본 명령"));
+		}
+		self.main_buffer.as_ref().expect("위에서 열었다")
+	}
+
+	//==============================================================================
+	/// 본 명령의 옮기기. (이어서 부르면 같은 것을 쓴다)
+	//==============================================================================
+	pub(crate) fn open_main_blit(&mut self) -> &MetalBlitEncoder {
+		if self.main_blit.is_none() {
+			let blit = self.open_main().blitCommandEncoder().expect("열린 명령 버퍼는 옮기기를 받는다");
+			self.main_blit = Some(blit);
+		}
+		self.main_blit.as_ref().expect("위에서 열었다")
+	}
+
+	//==============================================================================
+	/// 앞 명령의 옮기기. (본 명령이 아직 쓰지 않은 텍스처의 올리기)
+	//==============================================================================
+	pub(crate) fn open_prelude_blit(&mut self) -> &MetalBlitEncoder {
+		if self.prelude_blit.is_none() {
+			let command_buffer = self.create_command_buffer("vanilla-engine 앞 명령");
+			self.prelude_blit = Some(command_buffer.blitCommandEncoder().expect("열린 명령 버퍼는 옮기기를 받는다"));
+			self.prelude_buffer = Some(command_buffer);
+		}
+		self.prelude_blit.as_ref().expect("위에서 열었다")
+	}
+
+	//==============================================================================
+	/// 본 명령의 옮기기 닫기.
+	//==============================================================================
+	fn close_main_blit(&mut self) {
+		if let Some(blit) = self.main_blit.take() {
+			blit.endEncoding();
+		}
+	}
+
+	//==============================================================================
+	/// 앞 명령을 먼저 내기. (올릴 것이 많이 쌓였을 때, 차례는 그대로다)
+	//==============================================================================
+	pub(crate) fn commit_prelude(&mut self) {
+		if let Some(blit) = self.prelude_blit.take() {
+			blit.endEncoding();
+		}
+		if let Some(command_buffer) = self.prelude_buffer.take() {
+			command_buffer.commit();
+			self.committed_list.push(command_buffer);
+		}
+	}
+
+	//==============================================================================
+	/// 모은 것을 내기. (그리기 명령은 모두 닫은 뒤에 부른다, 모은 것이 없으면 하는 일이 없다)
+	///
+	/// # 돌려줌
+	/// 낸 차례. (모은 것이 없으면 마지막으로 낸 차례)
+	//==============================================================================
+	pub(crate) fn submit(&mut self) -> u64 {
+		self.commit_prelude();
+		self.close_main_blit();
+		if let Some(command_buffer) = self.main_buffer.take() {
+			command_buffer.commit();
+			self.committed_list.push(command_buffer);
+		}
+		if !self.committed_list.is_empty() {
+			self.submission_list.push_back(Submission { serial: self.serial, command_buffer_list: std::mem::take(&mut self.committed_list) });
+			self.serial += 1;
+		}
+		self.collect();
+		if self.submission_list.len() > MAXIMUM_SUBMISSION_COUNT {
+			let serial = self.submission_list[self.submission_list.len() - MAXIMUM_SUBMISSION_COUNT].serial;
+			self.wait_for(serial);
+		}
+		self.serial - 1
+	}
+
+	//==============================================================================
+	/// 끝난 묶음 거두기. (기다리지 않는다, GPU 의 오류는 표준 오류에 적는다)
+	//==============================================================================
+	pub(crate) fn collect(&mut self) {
+		while let Some(submission) = self.submission_list.front() {
+			let is_completed = submission.command_buffer_list.iter().all(|command_buffer| matches!(command_buffer.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error));
+			if !is_completed {
+				return;
+			}
+			let submission = self.submission_list.pop_front().expect("위에서 보았다");
+			self.completed_serial = submission.serial;
+			for command_buffer in &submission.command_buffer_list {
+				self.finish_command_buffer(submission.serial, command_buffer);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 끝난 명령 버퍼 하나의 오류와 시간 읽기.
+	//==============================================================================
+	fn finish_command_buffer(&mut self, serial: u64, command_buffer: &MetalCommandBuffer) {
+		if command_buffer.status() == MTLCommandBufferStatus::Error {
+			autoreleasepool(|_| {
+				let (code, text) = command_buffer.error().map_or((0, String::from("까닭 없음")), |error| (error.code(), error.localizedDescription().to_string()));
+				self.error_count += 1;
+				let is_lost = [MTLCommandBufferError::DeviceRemoved, MTLCommandBufferError::AccessRevoked].iter().any(|error| error.0 as isize == code);
+				self.is_device_lost |= is_lost;
+				let reason = if code == MTLCommandBufferError::OutOfMemory.0 as isize { "GPU 의 메모리가 모자랍니다. " } else { "" };
+				eprintln!("Metal 장치: GPU 가 명령을 끝내지 못했습니다. {}({}, 코드 {})", reason, text, code);
+			});
+		}
+		for (_, timer) in &mut self.timer_list {
+			if serial >= timer.first_serial && timer.end_serial.is_none_or(|end_serial| serial < end_serial) {
+				timer.span_list.push([command_buffer.GPUStartTime(), command_buffer.GPUEndTime()]);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그 차례가 끝날 때까지 기다리기. (낸 것만)
+	//==============================================================================
+	pub(crate) fn wait_for(&mut self, serial: u64) {
+		for submission in self.submission_list.iter().take_while(|submission| submission.serial <= serial) {
+			for command_buffer in &submission.command_buffer_list {
+				command_buffer.waitUntilCompleted();
+			}
+		}
+		self.collect();
+	}
+
+	//==============================================================================
+	/// 재기 시작. (앞의 것을 낸 뒤에 부른다)
+	//==============================================================================
+	pub(crate) fn begin_timer(&mut self, timer_index: u32) {
+		self.delete_timer(timer_index);
+		self.timer_list.push((timer_index, TimerRecord { first_serial: self.serial, end_serial: None, span_list: Vec::new() }));
+	}
+
+	//==============================================================================
+	/// 재기 끝. (재던 것을 낸 뒤에 부른다, 마지막에 연 것을 닫는다)
+	//==============================================================================
+	pub(crate) fn end_timer(&mut self) {
+		if let Some((_, timer)) = self.timer_list.iter_mut().rev().find(|(_, timer)| timer.end_serial.is_none()) {
+			timer.end_serial = Some(self.serial);
+		}
+	}
+
+	//==============================================================================
+	/// 잰 시간. (겹친 구간은 한 번만 센다)
+	///
+	/// # 돌려줌
+	/// 나노초. 아직 끝나지 않았거나 모르는 재기면 None.
+	//==============================================================================
+	pub(crate) fn read_timer(&mut self, timer_index: u32) -> Option<u64> {
+		self.collect();
+		let (_, timer) = self.timer_list.iter_mut().find(|(index, _)| *index == timer_index)?;
+		if timer.end_serial? > self.completed_serial + 1 {
+			return None;
+		}
+		timer.span_list.sort_by(|left, right| left[0].total_cmp(&right[0]));
+		let (mut second_count, mut last_end) = (0.0, f64::MIN);
+		for [start, end] in &timer.span_list {
+			let start = start.max(last_end);
+			if *end > start {
+				second_count += end - start;
+				last_end = *end;
+			}
+		}
+		Some((second_count * 1.0e9) as u64)
+	}
+
+	//==============================================================================
+	/// 재기 지우기.
+	//==============================================================================
+	pub(crate) fn delete_timer(&mut self, timer_index: u32) {
+		self.timer_list.retain(|(index, _)| *index != timer_index);
+	}
+}

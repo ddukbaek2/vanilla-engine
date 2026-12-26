@@ -15,7 +15,7 @@ pub(crate) mod drawcontext;
 mod drawcontexttests;
 #[cfg(all(test, target_os = "macos"))]
 mod drawpasstests;
-pub(crate) mod gldevice;
+pub mod gldevice;
 pub(crate) mod glrenderstate;
 #[cfg(all(test, target_os = "macos"))]
 mod passtests;

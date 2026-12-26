@@ -674,7 +674,7 @@ struct FormatSupportCache {
 //==============================================================================
 /// OpenGL 장치.
 //==============================================================================
-pub(crate) struct GlDevice {
+pub struct GlDevice {
 	context: glow::Context,
 	limits: OnceLock<DeviceLimits>,
 	format_support_cache: Mutex<FormatSupportCache>,
@@ -694,7 +694,7 @@ impl GlDevice {
 	//==============================================================================
 	/// 생성. (GL 을 부르지 않는다)
 	//==============================================================================
-	pub(crate) fn new(context: glow::Context) -> GlDevice {
+	pub fn new(context: glow::Context) -> GlDevice {
 		GlDevice {
 			context,
 			limits: OnceLock::new(),
