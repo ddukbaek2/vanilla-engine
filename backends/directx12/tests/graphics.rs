@@ -80,5 +80,9 @@ fn frame_call_counts() {
 		let [before, after] = counts;
 		println!("| {} | {} | {} | {} | {} | {} |", name, after.draw_count - before.draw_count, after.barrier_count - before.barrier_count, after.barrier_call_count - before.barrier_call_count, after.descriptor_copy_count - before.descriptor_copy_count, after.command_list_count - before.command_list_count);
 	}
+	// 자리를 잡은 프레임의 장벽이 0 인 것은 판이 그리는 상태로 남아서다. 텍스처를 올린 처음의 것은 세어져 있어야 한다.
+	let total = monitor.read_call_counts();
+	println!("처음부터의 장벽 {} (부름 {}), 서술자 복사 {}", total.barrier_count, total.barrier_call_count, total.descriptor_copy_count);
+	assert!(total.barrier_count > 0 && total.barrier_call_count <= total.barrier_count && total.descriptor_copy_count > 0, "{:?}", total);
 	assert_eq!(monitor.read_error_count(), 0);
 }
