@@ -58,7 +58,7 @@ let location = UniformLocationHandle::from_index(0);
 
 ### 4.1 데스크탑
 
-`Engine::new` 보다 먼저, 같은 스레드(주 스레드)에서 `install_graphics_device` 에 장치를 짓는 함수를 맡긴다. 엔진이 창을 OpenGL 없이 연 뒤 한 번 부른다.
+`Engine::new` 보다 먼저, 같은 스레드(주 스레드)에서 `install_graphics_device` 에 장치를 짓는 함수를 맡긴다. 엔진이 창을 OpenGL 없이 연 뒤 부른다. 도는 중에 장치를 잃으면 같은 창으로 다시 부르므로, 여러 번 불려도 되는 함수라야 한다. (11.1 절)
 
 ```rust
 use vanilla::{install_graphics_device, NativeWindowHandle};
@@ -81,7 +81,7 @@ let engine = vanilla::Engine::new(engine_configuration);
 | `screen_size` | 창 안쪽의 물리 픽셀. 뒤에 바뀌면 `begin_frame` 이 새 크기를 준다. |
 | `scale_factor` | 창의 배율. 맥의 레이어에 배율을 맞출 때 쓴다. |
 | `use_vertical_sync` | 화면을 넘길 때 주사를 기다릴지. 실행 중에 바뀌지 않는다. |
-| `sample_count` | 게임이 바라는 화면의 표본 수. 2 보다 작으면 멀티샘플을 바라지 않는 것이다. 따르지 않아도 되고, 실제로 지은 수를 `read_target_signature(None)` 으로 답한다. |
+| `sample_count` | 게임이 바라는 화면의 표본 수. 2 보다 작으면 멀티샘플을 바라지 않는 것이다. 따르지 않아도 되고, 실제로 지은 수를 `read_target_signature(None)` 으로 답한다. 잃은 장치를 다시 지을 때도 처음과 같은 값이 온다. |
 | `color_space` | 3D 색 공간. 어느 쪽이든 화면 판은 sRGB 로 바꾸지 않는 8 비트 형식으로 짓는다. 셰이더가 곡선을 직접 걸어 낸다. |
 
 환경 변수 `VANILLA_GRAPHICS_DEVICE` 가 끼운 것을 이긴다.
@@ -106,6 +106,7 @@ fn create_screen(&mut self, screen_request: &PlatformScreenRequest) -> Result<Pl
 
 - 화면의 크기는 `read_screen_state` 가 준 것이 `begin_frame` 에 프레임마다 온다.
 - 화면은 장치가 `end_frame` 에서 넘긴다. `present_screen` 은 그 뒤에 그대로 불리니, 할 일이 없으면 `Ok(())` 만 돌려준다.
+- 장치를 잃으면 엔진이 그 장치를 버리고 `create_screen` 을 다시 부른다. 같은 화면에 새 장치를 지어 준다. (11.1 절)
 - 멈춤(`complete_suspend`)은 프레임과 프레임 사이에 온다. 그 앞에 엔진이 `wait_idle` 을 부르지는 않는다. 멈추기 전에 GPU 를 비워야 하는 기기면 플랫폼과 장치가 같은 것을 나눠 쥐고 `complete_suspend` 안에서 비운다.
 
 ## 5. 한 프레임의 차례
@@ -298,9 +299,15 @@ device.begin_frame([640, 360]).unwrap();
 
 엔진의 예제로 견주려면 `backends/runexamples.sh <백엔드>` 를 쓴다. 저장소의 `backends` 아래에 둔 크레이트면 예제를 고치지 않고 `install()` 한 줄을 넣은 사본으로 모두 짓고, `--capture <폴더> <이름표>` 를 주면 숨긴 창에서 돌려 찍는다. 같은 실행 파일을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 돌리면 기준 그림이 나온다.
 
+### 일부러 잃어 보기
+
+`VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=30` 을 주면 서른 번째로 여는 프레임에서 장치를 잃는다. `30,60` 처럼 여러 번도 된다. 끼운 장치에만 걸린다. (`opengl-explicit` 과 `null` 도 된다) 잃게 하고 찍은 그림을 그냥 찍은 그림과 견주면, 백엔드가 같은 창에 다시 붙는지와 게임이 `Restored` 에서 제 자원을 모두 다시 짓는지가 보인다.
+
+엔진은 트레이트의 `lose_device` 를 부른다. 장치를 진짜로 잃게 하는 물음(DirectX 12 의 `ID3D12Device5::RemoveDevice`)이 있으면 그것을 부르고, 없으면 다음 `end_frame` 이나 `begin_frame` 이 `DeviceLost` 를 주게 한다. 구현하지 않으면 엔진이 잃은 척한다.
+
 ### 엔진 저장소의 확인
 
-`tools/checkexternalplatform.sh` 의 셋째와 넷째가 엔진 밖의 크레이트로 두 길을 모두 돌린다.
+`tools/checkexternalplatform.sh` 의 셋째와 넷째가 엔진 밖의 크레이트로 두 길을 모두 돌린다. 도중에 장치를 잃는 것도 든다.
 
 ## 11. 실패와 잃음
 
@@ -310,11 +317,25 @@ device.begin_frame([640, 360]).unwrap();
 | 바깥 플랫폼에서 장치로 엔진의 기본 자원을 짓지 못함 | `Engine::run` 이 한 번 더 `create_screen` 을 부르고, 그때도 실패하면 그 까닭으로 끝난다. |
 | 셰이더 하나를 `create_program` 이나 `finish_program` 이 짓지 못함 | 게임이 지은 것이면 `ShaderProgram::new` 가 그 까닭을 `Err` 로 준다. 엔진의 효과면 그 효과만 빠지고 표준 오류에 적히며, 대부분 `Engine::add_graphic_error_listener` 로도 알린다. |
 | `set_pipeline` 이 `Err` 를 줌 | 까닭을 담아 멈춘다. |
-| `begin_frame` 이 `ScreenOutdated` 를 줌 | 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다. |
+| `begin_frame` 이 `ScreenOutdated` 를 줌 | 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다. 두 번 이어 주면 장치를 잃은 것으로 친다. |
 | `end_frame` 이 `ScreenOutdated` 를 줌 | 넘어간다. 다음 `begin_frame` 에서 다시 지으면 된다. |
-| `begin_frame` 이나 `end_frame` 이 `DeviceLost` 를 줌 | 장치의 이름을 담아 멈춘다. 네이티브에는 자원을 모두 다시 짓는 길이 아직 없다. (웹의 컨텍스트 잃음은 OpenGL 장치 안에서 되살린다) |
+| `begin_frame` 이나 `end_frame` 이 `DeviceLost` 를 줌 | 그 장치를 버리고 같은 화면에 새 장치를 짓게 한다. 게임은 웹에서 컨텍스트를 잃었을 때와 같은 알림을 받는다. (11.1 절) |
 
-GPU 를 바꾸거나 드라이버가 다시 떠서 장치를 잃는 기기에서는, 백엔드가 까닭(DirectX 의 `GetDeviceRemovedReason`)을 스스로 기록한 뒤 `DeviceLost` 를 준다.
+### 11.1 장치를 잃으면
+
+드라이버를 새로 깔거나, GPU 가 멈춰 재설정되거나, 외장 GPU 를 뽑으면 장치를 잃는다. 백엔드는 까닭(DirectX 의 `GetDeviceRemovedReason`)을 스스로 기록하고, 그 프레임의 나머지는 받아 버리고, 닫을 때나 다음에 열 때 `DeviceLost` 를 준다. 그 뒤로 엔진은 그 장치를 부르지 않는다.
+
+엔진은 다음을 프레임 사이에 한다.
+
+1. 게임에 `GraphicContextEvent::Lost` 를 알린다. (`Engine::add_graphic_context_event_listener`)
+2. 잃은 장치를 버린다. 화면 판이 창에서 떨어져야 한다. 창 하나에 화면 판을 하나만 받는 API 가 있어 새것을 짓기 앞에 버린다. 끝나지 않을 명령을 기다리며 서지 않는다.
+3. 데스크탑이면 `install_graphics_device` 의 함수를, 바깥 플랫폼이면 `create_screen` 을 다시 부른다. 그 함수는 GPU 의 목록부터 새로 받는다.
+4. 지어지면 기본 셰이더와 묶어 그리기, 그림 텍스처, 글자 아틀라스, 섞기와 뒤 흐림과 화면 효과의 판을 다시 짓고 `GraphicContextEvent::Restored` 를 알린다. 게임은 이때 스스로 지은 셰이더와 렌더 타깃과 3D 렌더러와 메시를 다시 짓는다. 웹에서 하는 일과 같다.
+5. `Err` 면 1 초마다 다시 부른다. 드라이버를 까는 동안은 몇십 초까지 지어지지 않을 수 있다. 120 번을 넘으면 그 까닭을 담아 게임을 끝낸다. (`Engine::run` 이 `Err` 를 준다) OpenGL 로 물러서지 않는다. 그때는 같은 드라이버의 OpenGL 도 되지 않고, DirectX 12 의 화면 판을 한 번 붙인 창에는 OpenGL 이 다시 그리지 못한다.
+
+되살아날 때까지 창과 입력과 소리와 씬의 갱신은 그대로 돌고 그리지만 않는다. (`Graphic::is_context_lost` 가 참이다)
+
+그동안과 그 뒤에 게임이 앞 장치의 손잡이를 어디에 넘겨도 백엔드에는 오지 않는다. 엔진이 걸러 버린다. 새 장치가 앞 장치와 같은 번호를 다시 주어도 된다. 엔진이 겹치지 않는 이름을 붙인다.
 
 ## 12. 그래픽 API 마다 맞출 것
 
@@ -358,7 +379,8 @@ GPU 를 바꾸거나 드라이버가 다시 떠서 장치를 잃는 기기에서
 - 버퍼의 크기를 바꾸려면(`ResizeBuffers`) GPU 가 버퍼를 다 쓰고, 버퍼를 쥔 참조가 하나도 없어야 한다.
 - flip 모델은 가려졌다는 답(`DXGI_STATUS_OCCLUDED`)을 주지 않는다. 숨기거나 접은 창인지는 창에 묻는다.
 - `MakeWindowAssociation` 으로 DXGI 가 Alt+Enter 를 받지 않게 한다. 전체 화면은 엔진의 창 방식이 맡는다.
-- GPU 를 잃으면(드라이버를 새로 깔거나 GPU 가 멈췄을 때) 모든 부름이 실패하고 펜스가 가장 큰 값이 된다. 프레임의 나머지는 받아 버리고 `end_frame` 이나 다음 `begin_frame` 에서 `DeviceLost` 를 준다. 잃은 장치를 쥔 참조를 모두 놓아야 같은 창에 새 장치를 붙일 수 있다.
+- GPU 를 잃으면(드라이버를 새로 깔거나 GPU 가 멈췄을 때) 모든 부름이 실패하고 펜스가 가장 큰 값이 된다. 프레임의 나머지는 받아 버리고 `end_frame` 이나 다음 `begin_frame` 에서 `DeviceLost` 를 준다. 잃은 장치를 쥔 참조를 모두 놓아야 같은 창에 새 장치를 붙일 수 있다. 윈도우는 GPU 마다 장치를 하나만 두므로, 뒤에서 파이프라인을 짓는 스레드가 잃은 장치를 붙들고 있으면 새로 지어도 잃은 그 장치가 온다. 스레드까지 끝낸 뒤 버린다.
+- 드라이버를 까는 동안에는 윈도우의 소프트웨어 GPU 만 보인다. 그것으로 되살리면 끝까지 느리므로 `Err` 를 주고 진짜 GPU 가 돌아오기를 기다린다.
 
 ## 13. 처음 붙이는 차례
 

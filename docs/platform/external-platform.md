@@ -108,7 +108,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)
 | 함수 | 꼭 | 불리는 때 | 돌려줄 것 | 구현하지 않으면 |
 |---|---|---|---|---|
 | `get_name` | 예 | 기록과 진단 | 플랫폼 이름. | |
-| `create_screen` | 예 | `Engine::new` 안. 실패하면 `Engine::run` 이 한 번 더 | 그리는 데 쓸 `PlatformGraphicSource`. 못 만들면 `Err(까닭 글)`. | |
+| `create_screen` | 예 | `Engine::new` 안. 실패하면 `Engine::run` 이 한 번 더. `Device` 로 준 장치를 잃으면 다시 | 그리는 데 쓸 `PlatformGraphicSource`. 못 만들면 `Err(까닭 글)`. | |
 | `read_screen_state` | 예 | `create_screen` 뒤와 `ScreenChanged` 를 받았을 때, 멈춤에서 돌아온 뒤 | 화면 너비, 높이, 배율, 세이프 에어리어, 손가락이 주된 손인지. | |
 | `poll_events` | 예 | 프레임마다 한 번, 엔진 프레임 앞 | 반환값 없이 `event_list` 에 사건을 온 차례대로 넣는다. 기다리지 않는다. | |
 | `present_screen` | 예 | 프레임마다 한 번, 그린 뒤 | 넘겼으면 `Ok(())`. 실패하면 `Err(까닭 글)` 이고 엔진은 기록만 남기고 다음 프레임을 그린다. | |
@@ -407,7 +407,7 @@ pub fn take_user_changed() -> bool {
 `create_screen` 은 그리는 데 쓸 것을 `PlatformGraphicSource` 로 돌려준다. 둘 가운데 하나다.
 
 - `PlatformGraphicSource::OpenGl`: OpenGL 의 함수 찾개. 이름을 주면 주소를 돌려주는 함수이고, 없는 함수는 널을 준다. 엔진은 그래픽을 지을 때 한 번만 묻는다. 이 문서의 크레이트가 이것이다.
-- `PlatformGraphicSource::Device`: 플랫폼이 지은 그래픽 장치. OpenGL 이 없는 기기에서 쓴다. 장치는 `GraphicsDevice` 트레이트를 구현한 것이고, 짓는 법과 약속은 [external-graphics-device.md](external-graphics-device.md) 에 있다. 화면은 장치가 프레임을 닫으며 넘기므로 `present_screen` 은 `Ok(())` 만 돌려주면 된다. 아래에서 크기와 배율의 줄은 이쪽에도 같고, 컨텍스트와 0 번 프레임버퍼의 줄은 OpenGL 에만 해당한다.
+- `PlatformGraphicSource::Device`: 플랫폼이 지은 그래픽 장치. OpenGL 이 없는 기기에서 쓴다. 장치는 `GraphicsDevice` 트레이트를 구현한 것이고, 짓는 법과 약속은 [external-graphics-device.md](external-graphics-device.md) 에 있다. 화면은 장치가 프레임을 닫으며 넘기므로 `present_screen` 은 `Ok(())` 만 돌려주면 된다. 장치를 잃으면 엔진이 그것을 버리고 `create_screen` 을 다시 불러 새 장치를 받는다. 게임은 웹과 데스크탑에서처럼 `GraphicContextEvent` 의 `Lost` 와 `Restored` 를 듣는다. 아래에서 크기와 배율의 줄은 이쪽에도 같고, 컨텍스트와 0 번 프레임버퍼의 줄은 OpenGL 에만 해당한다.
 
 지킬 것은 다음과 같다.
 

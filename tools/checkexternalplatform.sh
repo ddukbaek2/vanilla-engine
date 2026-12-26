@@ -6,7 +6,7 @@
 # - 2. 바깥 cfg 로 cargo tree 를 돌려 데스크탑 의존(winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows)이 없는지 본다.
 #      대상 셋(맥, 윈도우, 리눅스)에서 본다. cfg 를 주지 않은 맥에는 그 의존이 있어야 하고(검사가 헛돌지 않는지 보려는 것), 있으면 통과한다.
 # - 3, 4. 엔진의 작업 공간 밖에 있는 크레이트(tools/externalgraphicsdevice)가 공개된 이름만으로 그래픽 장치를 지어 끼우고 끝까지 도는지 본다. 장치는 부른 수를 세고 엔진의 빈 장치에 넘기는 것이라 GPU 를 쓰지 않는다.
-#      데스크탑 길(install_graphics_device)은 넷을 돌린다: 끼운 장치, 검사 장치를 겹친 것, 짓지 못해 OpenGL 로 물러서는 것, 환경 변수가 끼운 것을 이기는 것. 창은 숨긴다. (화면 서버가 없는 리눅스에서는 건너뛴다)
+#      데스크탑 길(install_graphics_device)은 다섯을 돌린다: 끼운 장치, 검사 장치를 겹친 것, 도중에 장치를 잃는 것, 짓지 못해 OpenGL 로 물러서는 것, 환경 변수가 끼운 것을 이기는 것. 창은 숨긴다. (화면 서버가 없는 리눅스에서는 건너뛴다)
 #      바깥 플랫폼 길(PlatformGraphicSource::Device)은 창 없이 돈다.
 #      의존은 엔진의 Cargo.lock 을 베껴 그대로 쓴다. 지은 것은 target/externalgraphicsdevice 에 둔다.
 # - 쓰는 법: tools/checkexternalplatform.sh (저장소 어디서 불러도 된다. 하나라도 어긋나면 0 이 아닌 값으로 끝난다)
@@ -89,6 +89,7 @@ if [ "$(uname)" = "Linux" ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
 elif build_device_crate "$NORMAL_CONFIG"; then
 	run_device_crate "끼운 장치" install
 	run_device_crate "검사 장치를 겹친 것" install VANILLA_GRAPHICS_DEVICE_CHECK=1
+	run_device_crate "잃었다 되살아난 장치" install VANILLA_GRAPHICS_DEVICE_CHECK=1 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=2
 	run_device_crate "짓지 못한 장치" fail
 	run_device_crate "환경 변수" ignore VANILLA_GRAPHICS_DEVICE=opengl
 else
@@ -100,6 +101,7 @@ echo "== 4. 엔진 밖의 그래픽 장치 (PlatformGraphicSource::Device, cfg v
 if build_device_crate "$EXTERNAL_CONFIG"; then
 	run_device_crate "바깥 플랫폼의 장치" ""
 	run_device_crate "검사 장치를 겹친 것" "" VANILLA_GRAPHICS_DEVICE_CHECK=1
+	run_device_crate "잃었다 되살아난 장치" "" VANILLA_GRAPHICS_DEVICE_CHECK=1 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=2
 else
 	echo "FAIL: 바깥 플랫폼의 확인 크레이트를 짓지 못했다"
 	FAILED=1

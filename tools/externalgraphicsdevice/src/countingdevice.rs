@@ -17,6 +17,8 @@ pub struct CallRecord {
 	pub draw_count: usize,
 	/// 지은 프로그램의 이름.
 	pub program_name_list: Vec<String>,
+	/// 장치를 지은 수. (잃으면 엔진이 하나 더 청한다)
+	pub device_count: usize,
 	/// 화면의 패스를 연 프레임인지.
 	is_screen_drawn: bool,
 }
@@ -41,6 +43,7 @@ impl CountingDevice {
 	/// - `record`: 적을 곳.
 	//==============================================================================
 	pub fn new(screen_sample_count: u32, record: SharedCallRecord) -> CountingDevice {
+		record.borrow_mut().device_count += 1;
 		CountingDevice { inner: NullDevice::new(screen_sample_count), record }
 	}
 

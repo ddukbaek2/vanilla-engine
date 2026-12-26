@@ -2,23 +2,24 @@
 //! 창에 내기의 시험. (엔진이 지은 창에 장치를 붙이고, 넘긴 버퍼를 화면 텍스처와 견준다)
 //! - 창은 주 스레드에서만 지어지므로 시험 틀 없이 main 으로 돈다. 처음의 확인은 숨긴 창이고, 셰이더 없이 비우기만으로 그린다.
 //! - 환경 변수 VANILLA_WINDOW_TEST_VISIBLE=1 이면 창을 화면에 보이고 크기 바꾸기, 접기, 되돌리기, 기다리는 시간까지 본다. (윈도우의 자동 확인 기계에서 켠다. 사람이 쓰는 화면에는 창이 뜬다)
-//!   이어서 구운 셰이더가 있으면(VANILLA_SHADER_PACK) 엔진의 프레임 고리로 몇 초 돌리며 같은 것을 하고, 도중에 장치를 잃게 해 엔진이 까닭을 담아 멈추는지 본다.
+//!   이어서 구운 셰이더가 있으면(VANILLA_SHADER_PACK) 엔진의 프레임 고리로 몇 초 돌리며 같은 것을 한다.
+//! - 구운 셰이더가 있으면 창을 보이든 아니든, 엔진이 도는 도중에 장치를 잃게 하고 두 번 지어지지 않게 한 뒤 같은 창에서 되살아나는지 본다.
+//! - 장치는 윈도우의 물음(RemoveDevice)으로 진짜로 잃는다. 그것을 받지 않는 기계(와인)에서는 장치가 잃은 척한다.
 //! - 스왑체인을 짓지 못하는 기계(창 없는 와인)에서는 까닭을 적고 건너뛴다. VANILLA_REQUIRE_WINDOW=1 이면 실패한다.
 //==============================================================================
 #[cfg(target_os = "windows")]
 mod checks {
 	use std::cell::{Cell, RefCell};
-	use std::mem::ManuallyDrop;
 	use std::rc::Rc;
 	use std::time::{Duration, Instant};
 	use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderTarget};
 	use vanilla::graphicsdevice::*;
-	use vanilla::{install_graphics_device, Colors, Engine, EngineConfiguration, Graphic, GraphicsDeviceRequest, NativeWindowHandle, Rect, Scene, SceneBase, Vector2};
+	use vanilla::{install_graphics_device, Colors, Engine, EngineConfiguration, Graphic, GraphicContextEvent, GraphicContextEventListener, GraphicsDeviceRequest, NativeWindowHandle, Rect, Scene, SceneBase, Vector2};
 	use vanilla_directx12::{DirectX12Device, DirectX12Monitor};
 	use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 	use windows::Win32::UI::WindowsAndMessaging::*;
 
-	/// 도는 도중에 장치를 잃게 하는 프로세스가 멈추지 않았을 때의 끝 코드.
+	/// 도는 도중에 장치를 잃게 하는 프로세스가 끝나지 않았을 때의 끝 코드.
 	const STUCK_EXIT_CODE: i32 = 3;
 	const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 	const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
@@ -295,14 +296,6 @@ mod checks {
 	}
 
 	//==============================================================================
-	/// 장치를 잃게 하지 못하는 기계에서 건너뛰기. (와인, VANILLA_REQUIRE_WINDOW=1 이면 실패한다)
-	//==============================================================================
-	fn skip_lost_device() {
-		assert!(!is_enabled("VANILLA_REQUIRE_WINDOW"), "장치를 일부러 잃게 하지 못했다");
-		println!("건너뜀: 이 기계의 드라이버는 장치를 일부러 잃게 하는 부름을 받지 않는다");
-	}
-
-	//==============================================================================
 	/// 장치를 잃으면 그 프레임을 끝까지 받고 닫을 때 알리며, 같은 창에 새 장치를 붙일 수 있다.
 	//==============================================================================
 	fn check_lost_device(request: &GraphicsDeviceRequest) {
@@ -314,9 +307,10 @@ mod checks {
 				device.begin_frame(request.screen_size).unwrap();
 				open_pass(&device, None, Some(RED));
 			}
-			if !device.remove_device() {
-				skip_lost_device();
-				return;
+			let is_removed = device.remove_device();
+			assert!(is_removed || !is_enabled("VANILLA_REQUIRE_WINDOW"), "장치를 진짜로 잃게 하지 못했다");
+			if !is_removed {
+				assert!(device.lose_device());
 			}
 			if is_inside_frame {
 				// 잃은 줄 모르는 게임의 나머지 프레임. 멈추지 않고 받는다.
@@ -336,7 +330,7 @@ mod checks {
 			device.keep_presented_screen();
 			assert!(draw_pattern_frame(&device, request.screen_size, 2), "새 장치가 넘기지 않았다");
 			assert_eq!(device.get_monitor().read_error_count(), 0);
-			println!("장치를 잃음 (프레임 안 {}): 알렸고, 같은 창에 새 장치를 붙였다", is_inside_frame);
+			println!("장치를 잃음 (프레임 안 {}, {}): 알렸고, 같은 창에 새 장치를 붙였다", is_inside_frame, if is_removed { "진짜로" } else { "척하기로" });
 		}
 	}
 
@@ -417,7 +411,9 @@ mod checks {
 	//==============================================================================
 	pub fn run() {
 		let is_visible = is_enabled("VANILLA_WINDOW_TEST_VISIBLE");
-		let is_losing = std::env::args().any(|argument| argument == "lose");
+		if std::env::args().any(|argument| argument == "lose") {
+			return run_losing_engine(is_visible);
+		}
 		if !is_visible {
 			// 찍기 모드는 창을 숨긴다. (찍지는 않는다)
 			std::env::set_var("VANILLA_CAPTURE_PATH", std::env::temp_dir().join("vanilla-directx12-window.png"));
@@ -429,39 +425,22 @@ mod checks {
 			let NativeWindowHandle::Windows { window, .. } = request.window_handle else {
 				panic!("윈도우의 창이 아니다");
 			};
-			if !is_losing {
-				shared_is_checked.set(true);
-				check_given_window(request, HWND(window), is_visible)?;
-			}
 			shared_is_checked.set(true);
+			check_given_window(request, HWND(window), is_visible)?;
 			if !is_visible {
 				return Err(String::from("확인이 끝나 장치를 끼우지 않는다"));
 			}
 			let device = DirectX12Device::new_for_window(request)?;
 			*shared_monitor_slot.borrow_mut() = Some((device.get_monitor(), window as usize));
-			if is_losing {
-				// 도는 도중에 잃게 한다. (장치는 엔진이 가져가므로 같은 GPU 의 장치를 하나 더 열어 잃게 한다. Direct3D 12 의 장치는 GPU 마다 하나다)
-				let twin = DirectX12Device::new_with_library(ShaderPackLibrary::new(ShaderTarget::Dxil))?;
-				RUNNING_TWIN.with(|slot| *slot.borrow_mut() = Some(ManuallyDrop::new(twin)));
-			}
 			Ok(Box::new(device))
 		});
 		let engine = Engine::new(EngineConfiguration { window_size: Vector2::create(320.0, 200.0), auto_resize_on_window_resize: true, ..EngineConfiguration::new() });
 		assert!(is_checked.get(), "엔진이 맡긴 함수를 부르지 않았다");
 		let Some((monitor, window_address)) = monitor_slot.borrow().clone() else {
-			println!("창에 내기: 통과 (엔진의 프레임 고리로는 돌리지 않음)");
+			check_losing_engine();
+			println!("창에 내기: 통과 (보이는 창의 프레임 고리로는 돌리지 않음)");
 			return;
 		};
-		if is_losing {
-			// 프레임이 오지 않아도 부른 쪽이 영영 기다리지 않게 한다. (와인의 창 없는 드라이버는 다시 그리라는 알림을 가끔 주지 않는다)
-			std::thread::spawn(|| {
-				std::thread::sleep(Duration::from_secs(40));
-				eprintln!("40 초 동안 멈추지 않았다");
-				std::process::exit(STUCK_EXIT_CODE);
-			});
-			engine.run(Box::new(LosingScene { scene_base: SceneBase::new(), frame_count: 0 })).expect("엔진");
-			unreachable!("장치를 잃었는데 엔진이 멈추지 않았다");
-		}
 		let driver = std::thread::spawn(move || drive_window(window_address));
 		engine.run(Box::new(TestScene { scene_base: SceneBase::new() })).expect("엔진");
 		driver.join().expect("창을 만지는 스레드");
@@ -471,31 +450,70 @@ mod checks {
 		assert!(counts.draw_count > 60 || !is_enabled("VANILLA_REQUIRE_WINDOW"), "엔진이 그리지 않았다");
 		assert_eq!(monitor.read_error_count(), 0, "GPU 나 검사 층의 오류");
 
-		// 엔진이 도는 도중에 장치를 잃으면 까닭을 담아 멈춘다. (다른 프로세스에서, 이벤트 루프는 한 프로세스에 하나다)
+		check_losing_engine();
+		println!("창에 내기: 통과");
+	}
+
+	//==============================================================================
+	/// 엔진이 도는 도중에 장치를 잃으면 같은 창에서 되살아나는지 보기. (다른 프로세스에서, 이벤트 루프는 한 프로세스에 하나다)
+	//==============================================================================
+	fn check_losing_engine() {
+		if std::env::var_os("VANILLA_SHADER_PACK").is_none() {
+			println!("건너뜀: 구운 셰이더가 없어 엔진을 돌리지 못한다 (VANILLA_SHADER_PACK)");
+			return;
+		}
 		let output = std::process::Command::new(std::env::current_exe().expect("실행 파일")).arg("lose").output().expect("다시 돌리기");
 		let text = String::from_utf8_lossy(&output.stderr).into_owned();
 		println!("도는 도중에 장치를 잃게 한 엔진의 글:\n{}", text);
-		if output.status.success() && text.contains("장치를 잃게 함: false") {
-			skip_lost_device();
-			return;
-		}
 		if output.status.code() == Some(STUCK_EXIT_CODE) && !is_enabled("VANILLA_REQUIRE_WINDOW") {
 			println!("건너뜀: 이 기계의 창에는 다시 그리라는 알림이 오지 않았다");
 			return;
 		}
-		assert!(!output.status.success() && text.contains("'directx12'") && (text.contains("를 잃었습니다") || text.contains("DeviceLost")), "엔진이 까닭을 담아 멈추지 않았다");
-		println!("창에 내기: 통과");
+		assert!(output.status.success() && text.contains("같은 창에서 되살아났다"), "엔진이 되살아나지 않았다");
 	}
 
-	thread_local! {
-		/// 도는 도중에 잃게 할 짝 장치. (버리지 않는다. 프로세스를 끝내는 사이에는 다른 스레드가 멈춰 있어 GPU 를 기다리면 영영 선다)
-		static RUNNING_TWIN: RefCell<Option<ManuallyDrop<DirectX12Device>>> = const { RefCell::new(None) };
+	//==============================================================================
+	/// 서른 번째 프레임에서 장치를 잃고, 두 번 지어지지 않다가 되살아나는 엔진. (check_losing_engine 이 띄운 프로세스)
+	//==============================================================================
+	fn run_losing_engine(is_visible: bool) {
+		std::env::set_var("VANILLA_GRAPHICS_DEVICE_LOSE_FRAME", "30");
+		if !is_visible {
+			std::env::set_var("VANILLA_CAPTURE_PATH", std::env::temp_dir().join("vanilla-directx12-lose.png"));
+			std::env::set_var("VANILLA_CAPTURE_FRAMES", "100000");
+		}
+		// 프레임이 오지 않아도 부른 쪽이 영영 기다리지 않게 한다. (와인의 창 없는 드라이버는 다시 그리라는 알림을 가끔 주지 않는다)
+		std::thread::spawn(|| {
+			std::thread::sleep(Duration::from_secs(40));
+			eprintln!("40 초 동안 끝나지 않았다");
+			std::process::exit(STUCK_EXIT_CODE);
+		});
+		let window_list: Rc<RefCell<Vec<NativeWindowHandle>>> = Rc::default();
+		let event_list: Rc<RefCell<Vec<GraphicContextEvent>>> = Rc::default();
+		let shared_window_list = window_list.clone();
+		install_graphics_device(move |request| {
+			let mut window_list = shared_window_list.borrow_mut();
+			window_list.push(request.window_handle);
+			if [2, 3].contains(&window_list.len()) {
+				return Err(String::from("드라이버가 아직 없는 척한다"));
+			}
+			Ok(Box::new(DirectX12Device::new_for_window(request)?))
+		});
+		let engine = Engine::new(EngineConfiguration { window_size: Vector2::create(320.0, 200.0), ..EngineConfiguration::new() });
+		let received_list = event_list.clone();
+		let event_listener: GraphicContextEventListener = Rc::new(RefCell::new(move |event| received_list.borrow_mut().push(event)));
+		engine.add_graphic_context_event_listener(&event_listener);
+		engine.run(Box::new(LosingScene { scene_base: SceneBase::new(), event_list: event_list.clone(), restored_draw_count: 0 })).expect("엔진");
+		assert_eq!(*event_list.borrow(), [GraphicContextEvent::Lost, GraphicContextEvent::Restored]);
+		let window_list = window_list.borrow();
+		assert!(window_list.len() == 4 && window_list.iter().all(|window| *window == window_list[0]), "{:?}", window_list);
+		eprintln!("같은 창에서 되살아났다");
 	}
 
-	/// 몇 프레임 뒤에 장치를 잃게 하는 씬.
+	/// 되살아난 뒤 서른 번 그리고 끝나는 씬.
 	struct LosingScene {
 		scene_base: SceneBase,
-		frame_count: u32,
+		event_list: Rc<RefCell<Vec<GraphicContextEvent>>>,
+		restored_draw_count: u32,
 	}
 
 	impl Scene for LosingScene {
@@ -508,13 +526,10 @@ mod checks {
 		}
 
 		fn draw(&mut self, graphic: &mut Graphic) {
-			self.frame_count += 1;
-			assert!(self.frame_count < 600, "장치를 잃은 줄 모르고 돈다");
-			if self.frame_count == 30 {
-				let is_removed = RUNNING_TWIN.with(|slot| slot.borrow().as_ref().is_some_and(|twin| twin.remove_device()));
-				eprintln!("30 번째 프레임에서 장치를 잃게 함: {}", is_removed);
-				if !is_removed {
-					std::process::exit(0);
+			if self.event_list.borrow().last() == Some(&GraphicContextEvent::Restored) {
+				self.restored_draw_count += 1;
+				if self.restored_draw_count == 30 {
+					Engine::get_engine().expect("엔진").exit_application();
 				}
 			}
 			graphic.set_fill_color(Colors::WHITE);

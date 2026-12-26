@@ -6,6 +6,7 @@
 //!   - install: 끼운 장치로 돈다.
 //!   - fail: 장치를 짓지 못한다고 답한다. 엔진은 OpenGL 로 물러서서 끝까지 돈다.
 //!   - ignore: 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl 과 함께 준다. 끼운 것이 있어도 부르지 않는다.
+//! - 환경 변수 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME 을 주면 그 프레임에서 장치를 잃고, 같은 창(화면)으로 새 장치를 청받아 끝까지 도는지 본다.
 //==============================================================================
 mod countingdevice;
 
@@ -103,11 +104,13 @@ fn check_record(record: &SharedCallRecord, size_list: &[String]) {
 	assert!(record.draw_count >= FRAME_COUNT as usize - 1, "그리기가 {} 번뿐이다", record.draw_count);
 	assert!(record.step_list.iter().any(|step| step.starts_with("begin_pass ") && step != "begin_pass Screen"), "렌더 타깃의 패스가 오지 않았다");
 	assert!(record.program_name_list.iter().all(|name| !name.is_empty()), "이름 없는 프로그램이 있다. {:?}", record.program_name_list);
-	println!("OK: 화면을 넘긴 프레임 {}, 그리기 {}, 프로그램 {}", present_count, record.draw_count, record.program_name_list.len());
+	let expected_device_count = if std::env::var_os("VANILLA_GRAPHICS_DEVICE_LOSE_FRAME").is_some() { 2 } else { 1 };
+	assert_eq!(record.device_count, expected_device_count, "장치를 지은 수");
+	println!("OK: 장치 {}, 화면을 넘긴 프레임 {}, 그리기 {}, 프로그램 {}", record.device_count, present_count, record.draw_count, record.program_name_list.len());
 }
 
 //==============================================================================
-/// 데스크탑. (창을 지은 뒤 한 번 불리는 함수로 끼운다)
+/// 데스크탑. (창을 지은 뒤 불리는 함수로 끼운다, 장치를 잃으면 다시 불린다)
 //==============================================================================
 #[cfg(not(vanilla_external_platform))]
 fn main() {
@@ -124,7 +127,7 @@ fn main() {
 			if mode == "fail" {
 				return Err(String::from("확인하려고 짓지 않았다"));
 			}
-			Ok(Box::new(CountingDevice::new(request.sample_count, record)))
+			Ok(Box::new(CountingDevice::new(request.sample_count, record.clone())))
 		});
 	}
 	run_engine();
@@ -134,7 +137,7 @@ fn main() {
 		println!("OK: 환경 변수가 끼운 장치를 이긴다");
 		return;
 	}
-	assert_eq!(request_list.len(), 1, "끼운 함수는 한 번 불린다");
+	assert!(request_list.iter().all(|request| *request == request_list[0]), "장치를 다시 지을 때 받은 것이 처음과 다르다. {:?}", request_list);
 	let GraphicsDeviceRequest { window_handle, screen_size: [width, height], scale_factor, use_vertical_sync, .. } = &request_list[0];
 	let is_handle_present = match window_handle {
 		NativeWindowHandle::MacOs { view } => !view.is_null(),

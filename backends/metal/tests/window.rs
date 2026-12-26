@@ -2,6 +2,7 @@
 //! 창에 내기의 시험. (엔진이 지은 숨긴 창에 장치를 붙이고, 넘긴 드로어블을 되읽는다)
 //! - 창은 주 스레드에서만 지어지므로 시험 틀 없이 main 으로 돈다. 창은 화면에 보이지 않는다.
 //! - 셰이더 없이 비우기만으로 그린다. 그래서 굽는 도구가 없는 기계에서도 돈다.
+//! - 장치를 잃은 척하게 하고, 버린 뒤 같은 뷰에 새것이 붙는지와 거듭해도 레이어와 메모리가 늘지 않는지 본다.
 //==============================================================================
 #[cfg(target_os = "macos")]
 use std::time::Instant;
@@ -174,6 +175,49 @@ fn check_window(request: &GraphicsDeviceRequest) {
 }
 
 //==============================================================================
+/// 장치를 잃으면 그 프레임을 끝까지 받고 닫을 때 알리며, 버리면 레이어가 떨어져 같은 뷰에 새 장치가 붙는다. (쉰 번)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn check_lost_device(request: &GraphicsDeviceRequest) {
+	let NativeWindowHandle::MacOs { view } = request.window_handle else {
+		panic!("맥의 창이 아니다");
+	};
+	// SAFETY: 엔진이 쥔 창의 뷰이고 주 스레드다. layer 와 sublayers 는 받는 것이 없다.
+	let count_layers = || unsafe {
+		let view = &*view.cast::<objc2_app_kit::NSView>();
+		let root_layer: Option<objc2::rc::Retained<objc2_quartz_core::CALayer>> = objc2::msg_send![view, layer];
+		let layer_list: Option<objc2::rc::Retained<objc2_foundation::NSObject>> = objc2::msg_send![&root_layer.expect("뿌리 레이어"), sublayers];
+		layer_list.map_or(0usize, |layer_list| objc2::msg_send![&layer_list, count])
+	};
+	let mut request = request.clone();
+	request.use_vertical_sync = false;
+	let first_layer_count = count_layers();
+	let mut byte_count_list = Vec::new();
+	// 엔진의 프레임 고리처럼 한 번마다 자동으로 놓이는 물건을 비운다.
+	(0..50).for_each(|index| objc2::rc::autoreleasepool(|_| {
+		let device = MetalDevice::new_for_window_with_library(&request, ShaderPackLibrary::new(ShaderTarget::Msl)).expect("잃은 뒤 같은 뷰에 새 장치를 붙이지 못했다");
+		device.keep_presented_screen();
+		assert_eq!(count_layers(), first_layer_count + 1, "레이어는 하나만 붙는다");
+		device.begin_frame(request.screen_size).unwrap();
+		open_pass(&device, None, Some(if index % 2 == 0 { RED } else { BLUE }));
+		assert!(device.lose_device());
+		// 잃은 줄 모르는 게임의 나머지 프레임. 멈추지 않고 받는다.
+		device.clear_rect([0, 0, 10, 10], &[Some(GREEN)], [true; 4], None, None);
+		device.end_pass();
+		device.flush();
+		assert_eq!(device.end_frame(), Err(DeviceError::DeviceLost), "프레임을 닫을 때 알리지 않았다");
+		assert_eq!(device.begin_frame(request.screen_size), Err(DeviceError::DeviceLost), "프레임을 열 때 알리지 않았다");
+		byte_count_list.push(device.read_allocated_byte_count());
+		drop(device);
+		assert_eq!(count_layers(), first_layer_count, "버린 장치의 레이어가 남았다");
+		// 떼어 낸 레이어의 드로어블은 트랜잭션이 나갈 때 놓인다. 엔진에서는 이벤트 루프가 한 바퀴마다 내보낸다.
+		objc2_quartz_core::CATransaction::flush();
+	}));
+	eprintln!("쉰 번 잃음: 장치가 잡은 바이트 {} -> {}", byte_count_list[4], byte_count_list[49]);
+	assert!(byte_count_list[49] <= byte_count_list[4] + 1024 * 1024, "거듭 잃으면 메모리가 는다: {:?}", byte_count_list);
+}
+
+//==============================================================================
 /// 시작.
 //==============================================================================
 #[cfg(target_os = "macos")]
@@ -184,6 +228,7 @@ fn main() {
 	let shared_is_checked = is_checked.clone();
 	install_graphics_device(move |request| {
 		check_window(request);
+		check_lost_device(request);
 		shared_is_checked.set(true);
 		Err(String::from("확인이 끝나 장치를 끼우지 않는다"))
 	});
