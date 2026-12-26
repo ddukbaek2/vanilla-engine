@@ -9,6 +9,7 @@
 # - 시험의 기준 그림은 맥의 OpenGL 로 뜬 것이라 여기서 만들지 못한다. (backends/testscenes) 두 파일을 묶은 tar.gz 를 reference 의 주소에서 받아 reference_hash 로 확인한다.
 #   주소가 없으면 기준이 있어야 하는 시험은 스스로 건너뛰고 그렇다고 적는다. 주소는 로그에 가린다.
 # - 통과는 검사 층의 오류 0, 2D 예제에서 채널 차이 8 을 넘는 화소 0 이다. 3D 예제는 표만 낸다.
+#   메사는 멀티샘플 창의 표본 자리를 판과 위아래로 다르게 두므로 곡선 가장자리에서 넘을 수 있다. 표의 '모서리 밖' 이 0 이면 다른 것은 가장자리의 짙기뿐이다.
 #
 # 손으로만 돌린다. (workflow_dispatch)
 name: DirectX 12 확인
@@ -435,7 +436,7 @@ jobs:
           # OpenGL 로 물러선 예제가 같은 그림이라고 통과하지 않게 본다.
           if grep -l "끼운 그래픽 장치로 시작하지 못해" "$OUT"/plane/directx12_*.log; then echo "::error::DirectX 12 로 돌지 않은 예제가 있다."; exit 1; fi
           grep -hE "검사 층" "$OUT"/plane/directx12_*.log | sort | uniq -c | sort -rn | head -60 | tee "$OUT/logs/debug_plane.log" || true
-          grep -E "그래픽 장치 검사: 끝까지|그래픽 장치 검사\] 어긋" "$OUT"/plane/directx12_*.log | sed 's#.*/directx12_##' | tee "$OUT/logs/check_plane.log" || true
+          grep -E "그래픽 장치 검사: |그래픽 장치 검사\] 어긋" "$OUT"/plane/directx12_*.log | sed 's#.*/directx12_##' | tee "$OUT/logs/check_plane.log" || true
           ! grep -E "검사 층 열기 에 실패|검사 층: 오류|어긋남 [1-9]" "$OUT/logs/debug_plane.log" "$OUT/logs/check_plane.log"
 
       - name: 창에 내기의 시험 (숨긴 창)
@@ -466,7 +467,7 @@ jobs:
           $env:VANILLA_WINDOW_POSITION = "0,0"
           foreach ($device in "directx12", "opengl") {
             $env:VANILLA_GRAPHICS_DEVICE = if ($device -eq "opengl") { "opengl" } else { "" }
-            $process = Start-Process $example.FullName -PassThru -WorkingDirectory (Get-Location) -RedirectStandardError "$env:OUT/logs/window_$device.log"
+            $process = Start-Process $example.FullName -PassThru -NoNewWindow -WorkingDirectory (Get-Location) -RedirectStandardError "$env:OUT/logs/window_$device.log"
             Start-Sleep -Seconds 12
             $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
@@ -505,7 +506,7 @@ jobs:
           mkdir -p "$OUT/space"
           for example in ${SPACE_EXAMPLES//,/ }; do cp "$OUT/shots/opengl_${example}"_*.png "$OUT/shots/directx12_${example}"_*.png "$OUT/space/" 2> /dev/null || true; done
           grep -l "끼운 그래픽 장치로 시작하지 못해" "$OUT"/shots/directx12_*.log | sed 's#.*/#DirectX 12 로 돌지 않음: #' || true
-          grep -E "그래픽 장치 검사: 끝까지|그래픽 장치 검사\] 어긋" "$OUT"/shots/directx12_*.log | sed 's#.*/directx12_##' | tee "$OUT/logs/check_space.log" || true
+          grep -E "그래픽 장치 검사: |그래픽 장치 검사\] 어긋" "$OUT"/shots/directx12_*.log | sed 's#.*/directx12_##' | tee "$OUT/logs/check_space.log" || true
           node .github/scripts/comparecaptures.cjs "$OUT/space" opengl directx12 | tee "$OUT/logs/compare_space.log"
 
       - name: 결과 올리기
