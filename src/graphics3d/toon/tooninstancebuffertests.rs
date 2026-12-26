@@ -313,8 +313,16 @@ fn instance_buffer_path_matches_array_path() {
 	let glow_context = create_context();
 	let gl: &GlContext = &glow_context;
 	let target = create_target(gl);
-	let array_frames = run_scene(gl, &target, false, 75, 40, 2);
-	let buffer_frames = run_scene(gl, &target, true, 75, 40, 2);
+	let mut array_frames = run_scene(gl, &target, false, 75, 40, 2);
+	let mut buffer_frames = run_scene(gl, &target, true, 75, 40, 2);
+	// 여러 프로세스가 GPU 를 같이 쓰는 동안에는 같은 장면도 드물게 한 프레임의 화소 하나가 다르게 나온다. (맥, 장면 400 번에 두어 번, 길과 그림자와 바깥선에 상관없다) 두 길의 진짜 차이는 다시 그려도 남으므로, 다르면 두 번까지 다시 그려 견준다.
+	for _ in 0..2 {
+		if array_frames.iter().zip(&buffer_frames).all(|(array_frame, buffer_frame)| array_frame.pixels == buffer_frame.pixels) {
+			break;
+		}
+		array_frames = run_scene(gl, &target, false, 75, 40, 2);
+		buffer_frames = run_scene(gl, &target, true, 75, 40, 2);
+	}
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 	eprintln!("툰 인스턴스 버퍼: 프레임 0 올림 array {} / buffer {}, 프레임 40 올림 array {} / buffer {}, 프레임 50 올림 array {} / buffer {}", array_frames[0].upload_count, buffer_frames[0].upload_count, array_frames[40].upload_count, buffer_frames[40].upload_count, array_frames[50].upload_count, buffer_frames[50].upload_count);
 	eprintln!("툰 인스턴스 버퍼: 드로 콜 프레임 0 array {} / buffer {}, 프레임 50 array {} / buffer {}", array_frames[0].draw_call_count, buffer_frames[0].draw_call_count, array_frames[50].draw_call_count, buffer_frames[50].draw_call_count);
