@@ -4,13 +4,14 @@
 //! - 모르는 값이 없다. 컨텍스트를 지을 때 GL 의 처음 값으로 채우고(GlStateCache::new_initial), 밖에서 바꿀 수 없으니 잊지 않는다. (reset 은 하는 일이 없다)
 //! - GL 이 오류를 내고 무시하는 인자를 받으면 앞의 값을 그대로 둔다. 없는 이름이나 지운 이름을 묶는 것도 같다.
 //! - 자원을 짓고 쓰는 앞단 함수가 GL 에서 바꾸는 묶음(올린 텍스처는 지금 유닛에, 지은 판은 그리기에 묶인 채 남는 것 같은)도 같게 기억한다. 엔진과 게임이 보는 상태가 지금 길과 다르지 않게 한다.
+//! - 밖에서 부르는 함수는 모두 #[cold] 와 #[inline(never)] 다. 부르는 상태 함수가 커져 OpenGL 을 바로 부르는 길에서 펼쳐지지 못하면 한 번에 2 ~ 4 ns 늦어진다.
 //! - 값이 정말 바뀔 때만 앞단에 바뀐 갈래를 알린다. (DrawContext::mark_changed) 같은 값을 다시 거는 그리기는 앞단이 아무것도 견주지 않는다.
 //==============================================================================
 use super::{find, find_bound_framebuffer, GlDrawBufferList, GlFacePair, GlStateCache, GlStencilState, GlUniformBlockBinding, BLEND_EQUATION_LIST, BLEND_FACTOR_LIST, REMEMBERED_DRAW_BUFFER_COUNT, TEXTURE_TARGET_LIST};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::drawcontext::{DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VERTEX_INPUT, CHANGED_VIEWPORT};
-use crate::core::graphicsdevice::SamplerHandle;
+use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VERTEX_INPUT, CHANGED_VIEWPORT};
+use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerHandle};
 use std::cell::Cell;
 
 //==============================================================================
@@ -63,6 +64,8 @@ fn replace_face_value<T: Copy + PartialEq>(draw_context: &DrawContext, pair: &Gl
 //==============================================================================
 /// 판 묶기. (지운 판이면 GL 처럼 앞의 것을 그대로 둔다, 패스는 그릴 때 연다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<GlFramebuffer>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if framebuffer.is_some_and(|framebuffer| !draw_context.has_render_target(framebuffer)) {
@@ -84,6 +87,8 @@ pub(crate) fn bind_framebuffer(gl: &GlContext, target: u32, framebuffer: Option<
 /// - `color_count`: 색 판의 수.
 /// - `bound_target`: 지으면서 묶인 대상. (묶지 않았으면 None)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_render_target_created(gl: &GlContext, framebuffer: GlFramebuffer, color_count: usize, bound_target: Option<u32>) {
 	note_draw_buffers(gl, Some(framebuffer), color_count);
 	if let Some(bound_target) = bound_target {
@@ -94,6 +99,8 @@ pub(crate) fn note_render_target_created(gl: &GlContext, framebuffer: GlFramebuf
 //==============================================================================
 /// 판의 색 버퍼가 앞에서부터 모두 켜졌다고 적기.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_draw_buffers(gl: &GlContext, framebuffer: Option<GlFramebuffer>, color_count: usize) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if let Some(draw_buffer_list) = GlDrawBufferList::new_enabled(color_count) {
@@ -106,6 +113,8 @@ pub(crate) fn note_draw_buffers(gl: &GlContext, framebuffer: Option<GlFramebuffe
 //==============================================================================
 /// 지운 판 잊기. (묶여 있었으면 GL 처럼 창으로 돌아간다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_render_target_deleted(gl: &GlContext, framebuffer: GlFramebuffer) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	state_cache.stencil_written_set.borrow_mut().remove(&Some(framebuffer));
@@ -126,6 +135,8 @@ pub(crate) fn note_render_target_deleted(gl: &GlContext, framebuffer: GlFramebuf
 /// 그리기에 묶인 판의 그릴 색 버퍼 고르기. (GL 이 받지 않는 목록이면 그대로 둔다)
 /// - 화면은 BACK 류의 이름이나 NONE 하나만, 판은 NONE 이나 겹치지 않는 COLOR_ATTACHMENTi 만 받는다. 번호가 어긋난 목록은 기억하고, 그릴 때 까닭을 준다.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn draw_buffers(gl: &GlContext, buffer_list: &[u32]) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let framebuffer = read_known(&state_cache.draw_framebuffer);
@@ -150,6 +161,8 @@ pub(super) fn draw_buffers(gl: &GlContext, buffer_list: &[u32]) {
 //==============================================================================
 /// 그리기에 묶인 판의 그릴 색 버퍼. (화면의 처음 값은 BACK 하나다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn read_draw_buffers(gl: &GlContext) -> GlDrawBufferList {
 	let (_, state_cache) = expect_parts(gl);
 	let framebuffer = read_known(&state_cache.draw_framebuffer);
@@ -160,6 +173,8 @@ pub(super) fn read_draw_buffers(gl: &GlContext) -> GlDrawBufferList {
 //==============================================================================
 /// 그리기에 묶인 판에 스텐실이 있는지.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn has_stencil_attachment(gl: &GlContext) -> bool {
 	let framebuffer = find_bound_framebuffer(gl, glow::DRAW_FRAMEBUFFER).flatten();
 	gl.expect_installed().get_device().read_target_signature(framebuffer).depth_stencil.is_some_and(|format| format.has_stencil())
@@ -170,6 +185,8 @@ pub(super) fn has_stencil_attachment(gl: &GlContext) -> bool {
 //==============================================================================
 /// 뷰포트. (크기가 0 보다 작으면 무시하고, 한도로 자른다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn viewport(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
 	if width < 0 || height < 0 {
 		return;
@@ -182,6 +199,8 @@ pub(super) fn viewport(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) 
 //==============================================================================
 /// 가위. (크기가 0 보다 작으면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn scissor(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
 	if width < 0 || height < 0 {
 		return;
@@ -194,6 +213,8 @@ pub(super) fn scissor(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
 /// 켜고 끄기. (기억하는 기능 열 가지)
 /// - 멀티샘플과 큐브의 면 사이 잇기는 장치가 늘 켠 것이라 켜기를 받아 넘긴다. 그 밖의 기능을 켜면 OpenGL 에만 있는 것이라 멈추고, 끄는 것은 이미 꺼져 있어 넘어간다.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn set_capability(gl: &GlContext, capability: u32, is_enabled: bool) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let Some(capability_index) = GlStateCache::find_capability_index(capability) else {
@@ -208,6 +229,8 @@ pub(super) fn set_capability(gl: &GlContext, capability: u32, is_enabled: bool) 
 //==============================================================================
 /// 켜져 있는지.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn is_enabled(gl: &GlContext, capability: u32) -> bool {
 	let (_, state_cache) = expect_parts(gl);
 	match GlStateCache::find_capability_index(capability) {
@@ -226,6 +249,8 @@ pub(super) fn is_enabled(gl: &GlContext, capability: u32) -> bool {
 //==============================================================================
 /// 비우는 색. (비우는 순간에만 읽어 바뀐 갈래가 없다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn clear_color(gl: &GlContext, color: [f32; 4]) {
 	expect_parts(gl).1.clear_color.set(Some(color));
 }
@@ -233,6 +258,8 @@ pub(super) fn clear_color(gl: &GlContext, color: [f32; 4]) {
 //==============================================================================
 /// 색 쓰기 마스크.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn color_mask(gl: &GlContext, mask: [bool; 4]) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	replace_value(draw_context, &state_cache.color_write_mask, mask, CHANGED_FIXED_STATE);
@@ -241,6 +268,8 @@ pub(super) fn color_mask(gl: &GlContext, mask: [bool; 4]) {
 //==============================================================================
 /// 섞기 인자. (모르는 인자가 섞였거나 판의 인자가 SRC_ALPHA_SATURATE 면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn blend_func_separate(gl: &GlContext, factor_list: [u32; 4]) {
 	if !factor_list.iter().all(|factor| BLEND_FACTOR_LIST.contains(factor)) || factor_list[1] == glow::SRC_ALPHA_SATURATE || factor_list[3] == glow::SRC_ALPHA_SATURATE {
 		return;
@@ -252,6 +281,8 @@ pub(super) fn blend_func_separate(gl: &GlContext, factor_list: [u32; 4]) {
 //==============================================================================
 /// 섞기 식. (모르는 식이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn blend_equation_separate(gl: &GlContext, mode_list: [u32; 2]) {
 	if !mode_list.iter().all(|mode| BLEND_EQUATION_LIST.contains(mode)) {
 		return;
@@ -263,6 +294,8 @@ pub(super) fn blend_equation_separate(gl: &GlContext, mode_list: [u32; 2]) {
 //==============================================================================
 /// 섞기 색.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn blend_color(gl: &GlContext, color: [f32; 4]) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	replace_value(draw_context, &state_cache.blend_color, color, CHANGED_FIXED_STATE);
@@ -271,6 +304,8 @@ pub(super) fn blend_color(gl: &GlContext, color: [f32; 4]) {
 //==============================================================================
 /// 섞기 색 읽기.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn read_blend_color(gl: &GlContext) -> [f32; 4] {
 	read_known(&expect_parts(gl).1.blend_color)
 }
@@ -278,6 +313,8 @@ pub(super) fn read_blend_color(gl: &GlContext) -> [f32; 4] {
 //==============================================================================
 /// 깊이 쓰기.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn depth_mask(gl: &GlContext, value: bool) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	replace_value(draw_context, &state_cache.depth_write_mask, value, CHANGED_FIXED_STATE);
@@ -286,6 +323,8 @@ pub(super) fn depth_mask(gl: &GlContext, value: bool) {
 //==============================================================================
 /// 깊이 견주기. (모르는 견주기면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn depth_func(gl: &GlContext, function: u32) {
 	if (glow::NEVER..=glow::ALWAYS).contains(&function) {
 		let (draw_context, state_cache) = expect_parts(gl);
@@ -296,6 +335,8 @@ pub(super) fn depth_func(gl: &GlContext, function: u32) {
 //==============================================================================
 /// 깊이 밀기의 두 값.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn polygon_offset(gl: &GlContext, factor: f32, units: f32) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	replace_value(draw_context, &state_cache.polygon_offset, [factor, units], CHANGED_FIXED_STATE);
@@ -304,6 +345,8 @@ pub(super) fn polygon_offset(gl: &GlContext, factor: f32, units: f32) {
 //==============================================================================
 /// 깊이 밀기의 두 값 읽기.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn read_polygon_offset(gl: &GlContext) -> [f32; 2] {
 	read_known(&expect_parts(gl).1.polygon_offset)
 }
@@ -311,6 +354,8 @@ pub(super) fn read_polygon_offset(gl: &GlContext) -> [f32; 2] {
 //==============================================================================
 /// 스텐실 견주기. (모르는 견주기면 무시한다, face 가 None 이면 두 면)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn stencil_func(gl: &GlContext, face: Option<u32>, function: u32, reference: i32, read_mask: u32) {
 	if (glow::NEVER..=glow::ALWAYS).contains(&function) {
 		let (draw_context, state_cache) = expect_parts(gl);
@@ -321,6 +366,8 @@ pub(super) fn stencil_func(gl: &GlContext, face: Option<u32>, function: u32, ref
 //==============================================================================
 /// 스텐실 연산. (모르는 연산이 섞였으면 무시한다, face 가 None 이면 두 면)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn stencil_op(gl: &GlContext, face: Option<u32>, operation_list: [u32; 3]) {
 	if let Some(operation_list) = super::read_stencil_operation_list(operation_list) {
 		let (draw_context, state_cache) = expect_parts(gl);
@@ -331,6 +378,8 @@ pub(super) fn stencil_op(gl: &GlContext, face: Option<u32>, operation_list: [u32
 //==============================================================================
 /// 스텐실 쓰기 마스크. (face 가 None 이면 두 면)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn stencil_mask(gl: &GlContext, face: Option<u32>, write_mask: u32) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	replace_face_value(draw_context, &state_cache.stencil_write_mask, face, write_mask);
@@ -339,6 +388,8 @@ pub(super) fn stencil_mask(gl: &GlContext, face: Option<u32>, write_mask: u32) {
 //==============================================================================
 /// 앞면과 뒷면의 스텐실.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn read_stencil_faces(gl: &GlContext) -> [GlStencilState; 2] {
 	let (_, state_cache) = expect_parts(gl);
 	[
@@ -350,6 +401,8 @@ pub(super) fn read_stencil_faces(gl: &GlContext) -> [GlStencilState; 2] {
 //==============================================================================
 /// 앞면의 방향. (모르는 방향이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn front_face(gl: &GlContext, mode: u32) {
 	if mode == glow::CW || mode == glow::CCW {
 		let (draw_context, state_cache) = expect_parts(gl);
@@ -360,6 +413,8 @@ pub(super) fn front_face(gl: &GlContext, mode: u32) {
 //==============================================================================
 /// 버릴 면. (모르는 면이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn cull_face(gl: &GlContext, mode: u32) {
 	if mode == glow::FRONT || mode == glow::BACK || mode == glow::FRONT_AND_BACK {
 		let (draw_context, state_cache) = expect_parts(gl);
@@ -370,6 +425,8 @@ pub(super) fn cull_face(gl: &GlContext, mode: u32) {
 //==============================================================================
 /// 픽셀 저장 설정. (장치에 넘길 것이 없어 읽기에 답할 값만 기억한다, 1, 2, 4, 8 이 아닌 맞춤이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn pixel_store_i32(gl: &GlContext, parameter: u32, value: i32) {
 	if (parameter == glow::PACK_ALIGNMENT || parameter == glow::UNPACK_ALIGNMENT) && !matches!(value, 1 | 2 | 4 | 8) {
 		return;
@@ -383,6 +440,8 @@ pub(super) fn pixel_store_i32(gl: &GlContext, parameter: u32, value: i32) {
 /// 프로그램 쓰기. (지었는데 실패했거나 지운 프로그램이면 무시한다, 맡긴 채인 것은 그릴 때 장치가 끝낸다)
 /// - 쓰는 중에 지운 프로그램은 GL 처럼 다른 것을 쓸 때 진짜로 지운다.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn use_program(gl: &GlContext, program: Option<GlProgram>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if program.is_some_and(|program| !draw_context.has_program(program)) || state_cache.program.get() == Some(program) {
@@ -399,6 +458,8 @@ pub(super) fn use_program(gl: &GlContext, program: Option<GlProgram>) {
 //==============================================================================
 /// 프로그램 지우기. (쓰는 중이면 이름만 죽고, 다른 것을 쓸 때까지 그릴 수 있다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn delete_program(gl: &GlContext, program: GlProgram) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if draw_context.note_program_deleted(program) && state_cache.program.get() != Some(Some(program)) {
@@ -409,7 +470,8 @@ pub(crate) fn delete_program(gl: &GlContext, program: GlProgram) {
 //==============================================================================
 /// 지금 쓰는 프로그램.
 //==============================================================================
-#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
+#[cold]
+#[inline(never)]
 pub(crate) fn read_program(gl: &GlContext) -> Option<GlProgram> {
 	read_known(&expect_parts(gl).1.program)
 }
@@ -417,6 +479,8 @@ pub(crate) fn read_program(gl: &GlContext) -> Option<GlProgram> {
 //==============================================================================
 /// 정점 묶음 묶기. (지운 묶음이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArray>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if vertex_array.is_none_or(|vertex_array| draw_context.has_vertex_input(vertex_array)) {
@@ -431,10 +495,12 @@ pub(crate) fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArr
 /// - `bound_vertex_array`: 끝난 뒤 묶여 있는 것.
 /// - `last_buffer`: 마지막에 이은 정점 버퍼. (이은 것이 없으면 None)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_vertex_input_edited(gl: &GlContext, bound_vertex_array: Option<GlVertexArray>, last_buffer: Option<GlBuffer>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	state_cache.vertex_array.set(Some(bound_vertex_array));
-	draw_context.mark_changed(CHANGED_VERTEX_INPUT);
+	draw_context.note_vertex_input_edited();
 	if last_buffer.is_some() {
 		state_cache.array_buffer.set(Some(last_buffer));
 	}
@@ -443,6 +509,8 @@ pub(crate) fn note_vertex_input_edited(gl: &GlContext, bound_vertex_array: Optio
 //==============================================================================
 /// 지운 정점 묶음 잊기. (묶여 있었으면 풀린다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_vertex_input_deleted(gl: &GlContext, vertex_array: GlVertexArray) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if state_cache.vertex_array.get() == Some(Some(vertex_array)) {
@@ -452,9 +520,37 @@ pub(crate) fn note_vertex_input_deleted(gl: &GlContext, vertex_array: GlVertexAr
 }
 
 //==============================================================================
+/// 비우기가 걸리는 마스크.
+//==============================================================================
+pub(crate) struct WriteMask {
+	pub(crate) color: [bool; 4],
+	pub(crate) is_depth_written: bool,
+	/// 앞면의 스텐실 쓰기 마스크. (아래 여덟 비트)
+	pub(crate) stencil: u8,
+	pub(crate) is_rasterizer_discard: bool,
+}
+
+//==============================================================================
+/// 비우기가 걸리는 마스크 읽기.
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn read_write_mask(gl: &GlContext) -> WriteMask {
+	let (_, state_cache) = expect_parts(gl);
+	WriteMask {
+		color: read_known(&state_cache.color_write_mask),
+		is_depth_written: read_known(&state_cache.depth_write_mask),
+		stencil: (read_known(&state_cache.stencil_write_mask.front) & 0xFF) as u8,
+		is_rasterizer_discard: is_enabled(gl, glow::RASTERIZER_DISCARD),
+	}
+}
+
+//==============================================================================
 /// 버퍼 묶기. (ARRAY_BUFFER 와 UNIFORM_BUFFER 의 전역 묶음만, 없는 버퍼면 무시한다)
 /// - ELEMENT_ARRAY_BUFFER 는 정점 묶음을 고치는 GL 식의 일이라 멈춘다. 그 밖의 대상은 기억하지 않는다.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlBuffer>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if buffer.is_some_and(|buffer| draw_context.find_buffer_kind(buffer).is_none()) {
@@ -474,8 +570,9 @@ pub(super) fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlBuffer>)
 //==============================================================================
 /// 짓거나 쓰거나 읽은 버퍼가 묶인 채라고 적기. (색인 버퍼는 정점 묶음이 풀린다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer) {
-	use crate::core::graphicsdevice::BufferKind;
 	let (draw_context, state_cache) = expect_parts(gl);
 	match draw_context.find_buffer_kind(buffer) {
 		Some(BufferKind::Vertex) => {
@@ -495,6 +592,8 @@ pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer) {
 //==============================================================================
 /// 지운 버퍼 잊기. (전역 묶음과 유니폼 블록에서 풀린다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_buffer_deleted(gl: &GlContext, buffer: GlBuffer) {
 	let (_, state_cache) = expect_parts(gl);
 	for binding in [&state_cache.array_buffer, &state_cache.uniform_buffer] {
@@ -507,6 +606,8 @@ pub(crate) fn note_buffer_deleted(gl: &GlContext, buffer: GlBuffer) {
 //==============================================================================
 /// 유니폼 블록에 버퍼 묶기. (없는 버퍼와 맞춤에 어긋난 자리면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_uniform_block(gl: &GlContext, index: u32, buffer: Option<GlBuffer>, byte_range: Option<(i32, i32)>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let is_range_valid = byte_range.is_none_or(|(byte_offset, byte_count)| {
@@ -525,6 +626,8 @@ pub(crate) fn bind_uniform_block(gl: &GlContext, index: u32, buffer: Option<GlBu
 //==============================================================================
 /// 활성 유닛 고르기. (한도 밖이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn active_texture(gl: &GlContext, texture_unit: u32) {
 	if texture_unit >= glow::TEXTURE0 && texture_unit < glow::TEXTURE0 + gl.get_limits().maximum_texture_units {
 		expect_parts(gl).1.active_texture.set(Some(texture_unit));
@@ -541,6 +644,8 @@ fn read_active_unit(state_cache: &GlStateCache) -> u32 {
 //==============================================================================
 /// 활성 유닛에 텍스처 묶기. (없는 텍스처와 꼴이 다른 대상이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn bind_texture(gl: &GlContext, target: u32, texture: Option<GlTexture>) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let Some(shape_index) = TEXTURE_TARGET_LIST.iter().position(|value| *value == target) else {
@@ -554,6 +659,8 @@ pub(crate) fn bind_texture(gl: &GlContext, target: u32, texture: Option<GlTextur
 //==============================================================================
 /// 짓거나 쓴 텍스처가 활성 유닛에 묶인 채라고 적기.
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn note_texture_used(gl: &GlContext, texture: GlTexture) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if let Some(shape_index) = draw_context.find_texture_shape_index(texture) {
@@ -564,6 +671,8 @@ pub(crate) fn note_texture_used(gl: &GlContext, texture: GlTexture) {
 //==============================================================================
 /// 그 유닛에 이 텍스처가 묶여 있는지. (유닛은 glow::TEXTURE0 + i)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn is_texture_bound(gl: &GlContext, texture_unit: u32, shape_index: usize, texture: Option<GlTexture>) -> bool {
 	expect_parts(gl).0.read_unit_texture(texture_unit - glow::TEXTURE0, shape_index) == texture
 }
@@ -571,6 +680,8 @@ pub(super) fn is_texture_bound(gl: &GlContext, texture_unit: u32, shape_index: u
 //==============================================================================
 /// 활성 유닛에 묶인 텍스처. (대상마다, 모르는 대상이면 None)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn read_texture_binding(gl: &GlContext, target: u32) -> Option<GlTexture> {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let shape_index = TEXTURE_TARGET_LIST.iter().position(|value| *value == target)?;
@@ -580,6 +691,8 @@ pub(crate) fn read_texture_binding(gl: &GlContext, target: u32) -> Option<GlText
 //==============================================================================
 /// 유닛에 샘플러 묶기. (없는 샘플러와 한도 밖의 유닛이면 무시한다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn bind_sampler(gl: &GlContext, unit: u32, sampler: Option<SamplerHandle>) {
 	let (draw_context, _) = expect_parts(gl);
 	if unit < gl.get_limits().maximum_texture_units && sampler.is_none_or(|sampler| draw_context.has_sampler(sampler)) {
@@ -592,6 +705,8 @@ pub(super) fn bind_sampler(gl: &GlContext, unit: u32, sampler: Option<SamplerHan
 //==============================================================================
 /// 정수 하나 읽기. (기억과 장치의 한도로 답한다, 모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let limits = gl.get_limits();
@@ -655,6 +770,8 @@ pub(super) fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 //==============================================================================
 /// 참 거짓 하나 읽기. (깊이 쓰기와 켜고 끄는 기능, 모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn get_parameter_bool(gl: &GlContext, parameter: u32) -> bool {
 	let (_, state_cache) = expect_parts(gl);
 	if parameter == glow::DEPTH_WRITEMASK {
@@ -669,6 +786,8 @@ pub(super) fn get_parameter_bool(gl: &GlContext, parameter: u32) -> bool {
 //==============================================================================
 /// 색 쓰기 마스크 읽기. (모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn get_parameter_bool_array<const N: usize>(gl: &GlContext, parameter: u32) -> [bool; N] {
 	if parameter != glow::COLOR_WRITEMASK || N > 4 {
 		gl.stop_opengl_only("get_parameter_bool_array", &format!("(이름 0x{:X})", parameter));
@@ -680,6 +799,8 @@ pub(super) fn get_parameter_bool_array<const N: usize>(gl: &GlContext, parameter
 //==============================================================================
 /// 정수 여럿 읽기. (뷰포트, 가위, 뷰포트의 한도, 모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn get_parameter_i32_slice(gl: &GlContext, parameter: u32, out: &mut [i32]) {
 	let (_, state_cache) = expect_parts(gl);
 	let value_list: &[i32] = match parameter {
@@ -696,6 +817,8 @@ pub(super) fn get_parameter_i32_slice(gl: &GlContext, parameter: u32, out: &mut 
 //==============================================================================
 /// 실수 여럿 읽기. (비우는 색, 섞기 색, 깊이 범위, 모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(super) fn get_parameter_f32_slice(gl: &GlContext, parameter: u32, out: &mut [f32]) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let value_list: &[f32] = match parameter {
@@ -712,6 +835,8 @@ pub(super) fn get_parameter_f32_slice(gl: &GlContext, parameter: u32, out: &mut 
 //==============================================================================
 /// 실수 하나 읽기. (깊이 밀기의 두 값, 비우는 깊이, 이방성의 한도, 모르는 이름이면 멈춘다)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn get_parameter_f32(gl: &GlContext, parameter: u32) -> f32 {
 	let (draw_context, state_cache) = expect_parts(gl);
 	match (parameter, gl.get_limits().maximum_anisotropy) {
@@ -728,6 +853,8 @@ pub(crate) fn get_parameter_f32(gl: &GlContext, parameter: u32) -> f32 {
 //==============================================================================
 /// 그리기에 묶인 판. (엔진 화면 판도 그대로, None 이면 창)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn read_draw_target(gl: &GlContext) -> Option<GlFramebuffer> {
 	read_known(&expect_parts(gl).1.draw_framebuffer)
 }
@@ -735,6 +862,8 @@ pub(crate) fn read_draw_target(gl: &GlContext) -> Option<GlFramebuffer> {
 //==============================================================================
 /// 읽기에 묶인 판. (엔진 화면 판도 그대로, None 이면 창)
 //==============================================================================
+#[cold]
+#[inline(never)]
 pub(crate) fn read_read_target(gl: &GlContext) -> Option<GlFramebuffer> {
 	read_known(&expect_parts(gl).1.read_framebuffer)
 }
@@ -742,7 +871,8 @@ pub(crate) fn read_read_target(gl: &GlContext) -> Option<GlFramebuffer> {
 //==============================================================================
 /// 묶인 정점 묶음.
 //==============================================================================
-#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
+#[cold]
+#[inline(never)]
 pub(crate) fn read_vertex_input(gl: &GlContext) -> Option<GlVertexArray> {
 	read_known(&expect_parts(gl).1.vertex_array)
 }
@@ -750,7 +880,8 @@ pub(crate) fn read_vertex_input(gl: &GlContext) -> Option<GlVertexArray> {
 //==============================================================================
 /// 뷰포트.
 //==============================================================================
-#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
+#[cold]
+#[inline(never)]
 pub(crate) fn read_viewport(gl: &GlContext) -> [i32; 4] {
 	read_known(&expect_parts(gl).1.viewport)
 }
@@ -758,7 +889,99 @@ pub(crate) fn read_viewport(gl: &GlContext) -> [i32; 4] {
 //==============================================================================
 /// 가위. (껐으면 None)
 //==============================================================================
-#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
+#[cold]
+#[inline(never)]
 pub(crate) fn read_scissor(gl: &GlContext) -> Option<[i32; 4]> {
 	is_enabled(gl, glow::SCISSOR_TEST).then(|| read_known(&expect_parts(gl).1.scissor_box))
+}
+
+//==============================================================================
+// 비우기와 그리기와 유니폼.
+//==============================================================================
+/// 그릴 색 버퍼 번호가 가리키는 색 판의 번호. (그리지 않는 번호면 None, 화면은 하나뿐이라 0)
+//==============================================================================
+fn find_drawn_attachment(gl: &GlContext, draw_buffer_index: usize) -> Option<usize> {
+	match read_draw_buffers(gl).0.get(draw_buffer_index).copied()? {
+		glow::NONE => None,
+		glow::BACK | glow::BACK_LEFT => Some(0),
+		draw_buffer => Some((draw_buffer - glow::COLOR_ATTACHMENT0) as usize),
+	}
+}
+
+//==============================================================================
+/// 비우기. (GL 의 glClear, 고른 비우는 색과 깊이와 스텐실로)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn clear(gl: &GlContext, mask: u32) {
+	let (draw_context, state_cache) = expect_parts(gl);
+	let mut request = ClearRequest::default();
+	if mask & glow::COLOR_BUFFER_BIT != 0 {
+		for draw_buffer_index in 0..REMEMBERED_DRAW_BUFFER_COUNT {
+			if let Some(attachment_index) = find_drawn_attachment(gl, draw_buffer_index) {
+				request.colors[attachment_index] = Some(read_known(&state_cache.clear_color));
+			}
+		}
+	}
+	if mask & glow::DEPTH_BUFFER_BIT != 0 {
+		request.depth = Some(draw_context.read_clear_depth());
+	}
+	if mask & glow::STENCIL_BUFFER_BIT != 0 {
+		request.stencil = Some((draw_context.read_clear_stencil() & 0xFF) as u8);
+	}
+	gl.expect_installed().clear(gl, &request);
+}
+
+//==============================================================================
+/// 색 판 하나 비우기. (GL 의 glClearBuffer 의 COLOR, 그리지 않는 번호면 하는 일이 없다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_color_buffer(gl: &GlContext, draw_buffer_index: u32, color: [f32; 4]) {
+	if let Some(attachment_index) = find_drawn_attachment(gl, draw_buffer_index as usize) {
+		let mut request = ClearRequest::default();
+		request.colors[attachment_index] = Some(color);
+		gl.expect_installed().clear(gl, &request);
+	}
+}
+
+//==============================================================================
+/// 깊이와 스텐실 비우기. (GL 의 glClearBuffer 의 DEPTH, STENCIL, DEPTH_STENCIL)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_depth_stencil_buffer(gl: &GlContext, depth: Option<f32>, stencil: Option<i32>) {
+	gl.expect_installed().clear(gl, &ClearRequest { depth, stencil: stencil.map(|stencil| (stencil & 0xFF) as u8), ..ClearRequest::default() });
+}
+
+//==============================================================================
+/// 정점의 차례로 그리기. (수가 0 이거나 받지 않는 수면 그리지 않는다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn draw_arrays(gl: &GlContext, function_name: &str, mode: u32, first: i32, count: i32, instance_count: i32) {
+	if first >= 0 && count > 0 && instance_count > 0 {
+		gl.expect_installed().draw(gl, function_name, mode, &DrawCall { is_indexed: false, first: first as u32, count: count as u32, instance_count: instance_count as u32 }, None);
+	}
+}
+
+//==============================================================================
+/// 색인으로 그리기. (수가 0 이거나 받지 않는 수면 그리지 않는다)
+/// - 16 비트와 32 비트 색인만 되고, 시작 자리는 색인 하나의 배수라야 한다. (Metal 과 DirectX 12 에 여덟 비트 색인이 없다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn draw_elements(gl: &GlContext, function_name: &str, mode: u32, count: i32, element_type: u32, byte_offset: i32, instance_count: i32) {
+	if count <= 0 || byte_offset < 0 || instance_count <= 0 {
+		return;
+	}
+	let (index_format, index_byte_count) = match element_type {
+		glow::UNSIGNED_SHORT => (IndexFormat::Uint16, 2),
+		glow::UNSIGNED_INT => (IndexFormat::Uint32, 4),
+		_ => gl.stop_opengl_only(function_name, &format!("(색인의 형식 0x{:X})", element_type)),
+	};
+	if byte_offset % index_byte_count != 0 {
+		gl.stop_opengl_only(function_name, &format!("(색인 하나의 배수가 아닌 시작 자리 {})", byte_offset));
+	}
+	gl.expect_installed().draw(gl, function_name, mode, &DrawCall { is_indexed: true, first: (byte_offset / index_byte_count) as u32, count: count as u32, instance_count: instance_count as u32 }, Some(index_format));
 }

@@ -1,7 +1,7 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 168 개)을 뺀 273 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 179 개)을 뺀 262 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
@@ -944,17 +944,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `mask`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear(&self, mask: u32) {
-		unsafe { self.read_opengl("clear").clear(mask) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `parameter`: glow 의 같은 인자.
 	/// - `value`: glow 의 같은 인자.
 	//==============================================================================
@@ -1110,59 +1099,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn check_named_framebuffer_status(&self, framebuffer: Option<glow::Framebuffer>, target: u32) -> u32 {
 		unsafe { self.read_opengl("check_named_framebuffer_status").check_named_framebuffer_status(framebuffer, target) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `draw_buffer`: glow 의 같은 인자.
-	/// - `values`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_buffer_i32_slice(&self, target: u32, draw_buffer: u32, values: &[i32]) {
-		unsafe { self.read_opengl("clear_buffer_i32_slice").clear_buffer_i32_slice(target, draw_buffer, values) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `draw_buffer`: glow 의 같은 인자.
-	/// - `values`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_buffer_u32_slice(&self, target: u32, draw_buffer: u32, values: &[u32]) {
-		unsafe { self.read_opengl("clear_buffer_u32_slice").clear_buffer_u32_slice(target, draw_buffer, values) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `draw_buffer`: glow 의 같은 인자.
-	/// - `values`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_buffer_f32_slice(&self, target: u32, draw_buffer: u32, values: &[f32]) {
-		unsafe { self.read_opengl("clear_buffer_f32_slice").clear_buffer_f32_slice(target, draw_buffer, values) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `draw_buffer`: glow 의 같은 인자.
-	/// - `depth`: glow 의 같은 인자.
-	/// - `stencil`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn clear_buffer_depth_stencil(&self, target: u32, draw_buffer: u32, depth: f32, stencil: i32) {
-		unsafe { self.read_opengl("clear_buffer_depth_stencil").clear_buffer_depth_stencil(target, draw_buffer, depth, stencil) }
 	}
 
 	//==============================================================================
@@ -1370,33 +1306,6 @@ impl GlContext {
 	/// - `mode`: glow 의 같은 인자.
 	/// - `first`: glow 의 같은 인자.
 	/// - `count`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn draw_arrays(&self, mode: u32, first: i32, count: i32) {
-		unsafe { self.read_opengl("draw_arrays").draw_arrays(mode, first, count) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `mode`: glow 의 같은 인자.
-	/// - `first`: glow 의 같은 인자.
-	/// - `count`: glow 의 같은 인자.
-	/// - `instance_count`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn draw_arrays_instanced(&self, mode: u32, first: i32, count: i32, instance_count: i32) {
-		unsafe { self.read_opengl("draw_arrays_instanced").draw_arrays_instanced(mode, first, count, instance_count) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `mode`: glow 의 같은 인자.
-	/// - `first`: glow 의 같은 인자.
-	/// - `count`: glow 의 같은 인자.
 	/// - `instance_count`: glow 의 같은 인자.
 	/// - `base_instance`: glow 의 같은 인자.
 	//==============================================================================
@@ -1425,40 +1334,11 @@ impl GlContext {
 	/// - `count`: glow 의 같은 인자.
 	/// - `element_type`: glow 의 같은 인자.
 	/// - `offset`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn draw_elements(&self, mode: u32, count: i32, element_type: u32, offset: i32) {
-		unsafe { self.read_opengl("draw_elements").draw_elements(mode, count, element_type, offset) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `mode`: glow 의 같은 인자.
-	/// - `count`: glow 의 같은 인자.
-	/// - `element_type`: glow 의 같은 인자.
-	/// - `offset`: glow 의 같은 인자.
 	/// - `base_vertex`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
 	pub unsafe fn draw_elements_base_vertex(&self, mode: u32, count: i32, element_type: u32, offset: i32, base_vertex: i32) {
 		unsafe { self.read_opengl("draw_elements_base_vertex").draw_elements_base_vertex(mode, count, element_type, offset, base_vertex) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `mode`: glow 의 같은 인자.
-	/// - `count`: glow 의 같은 인자.
-	/// - `element_type`: glow 의 같은 인자.
-	/// - `offset`: glow 의 같은 인자.
-	/// - `instance_count`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn draw_elements_instanced(&self, mode: u32, count: i32, element_type: u32, offset: i32, instance_count: i32) {
-		unsafe { self.read_opengl("draw_elements_instanced").draw_elements_instanced(mode, count, element_type, offset, instance_count) }
 	}
 
 	//==============================================================================
@@ -1528,14 +1408,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn enable_vertex_attrib_array(&self, index: u32) {
 		unsafe { self.read_opengl("enable_vertex_attrib_array").enable_vertex_attrib_array(index) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	//==============================================================================
-	#[inline]
-	pub unsafe fn flush(&self) {
-		unsafe { self.read_opengl("flush").flush() }
 	}
 
 	//==============================================================================
@@ -2485,14 +2357,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn polygon_mode(&self, face: u32, mode: u32) {
 		unsafe { self.read_opengl("polygon_mode").polygon_mode(face, mode) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	//==============================================================================
-	#[inline]
-	pub unsafe fn finish(&self) {
-		unsafe { self.read_opengl("finish").finish() }
 	}
 
 	//==============================================================================

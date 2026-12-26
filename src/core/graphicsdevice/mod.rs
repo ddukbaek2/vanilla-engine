@@ -1,7 +1,7 @@
 //==============================================================================
 //! 그래픽 장치. (백엔드가 구현하는 트레이트와 그 타입, OpenGL 장치)
 //! - GlContext 가 장치 하나를 든다. 엔진은 한도와 형식을 GlContext::get_limits, GlContext::read_format_support 로 묻고, 기기에 묻는 GL 은 gldevice.rs 에만 있다.
-//! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다.
+//! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다. 끼운 장치(네이티브만)는 앞단(drawcontext.rs)이 GL 식의 호출을 모아 이 트레이트로 부른다. 부르는 차례의 약속과 한 프레임의 보기는 그 파일 머리에 있다.
 //! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
 //==============================================================================
 #[cfg(all(test, target_os = "macos"))]
@@ -13,9 +13,9 @@ mod drawstatetests;
 pub(crate) mod drawcontext;
 #[cfg(all(test, target_os = "macos"))]
 mod drawcontexttests;
+#[cfg(all(test, target_os = "macos"))]
+mod drawpasstests;
 pub(crate) mod gldevice;
-/// 앞단이 그리기를 장치로 넘길 때 쓴다. (지금 앞단은 GL 을 바로 불러 시험만 부른다)
-#[allow(dead_code)]
 pub(crate) mod glrenderstate;
 #[cfg(all(test, target_os = "macos"))]
 mod passtests;
@@ -59,7 +59,7 @@ pub trait GraphicsDevice {
 	/// 텍스처에 붙은 샘플러 바꾸기.
 	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor);
 
-	/// 0 단계로 나머지 밉 단계 짓기.
+	/// 0 단계로 나머지 밉 단계 짓기. (프레임 안, 패스 밖에서 부른다)
 	fn generate_mipmap(&self, texture: TextureHandle);
 
 	/// 텍스처 지우기.
@@ -78,7 +78,7 @@ pub trait GraphicsDevice {
 	/// - is_rest_discarded 면 앞의 내용을 버리고 버퍼가 이 바이트만 담는다. byte_offset 은 0 이고, 크기가 지을 때와 달라도 된다. GPU 가 읽는 중이면 기다리지 않고 새 저장소를 잡는다.
 	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool);
 
-	/// 버퍼의 모든 내용을 기다려 읽기. (자주 부르지 않는다)
+	/// 버퍼의 모든 내용을 기다려 읽기. (프레임 안, 패스 밖에서 부른다, 자주 부르지 않는다)
 	fn read_buffer(&self, buffer: BufferHandle) -> Vec<u8>;
 
 	/// 버퍼 지우기.
@@ -159,6 +159,11 @@ pub trait GraphicsDevice {
 	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료의 속성 타입으로 답한다.
 	fn list_integer_attributes(&self, program: ProgramHandle) -> Vec<String>;
 
+	/// 셰이더가 읽는 샘플러의 이름과 텍스처의 꼴. (차례는 정해지지 않는다, 배열은 하나로 모은다)
+	/// - 앞단이 꼴이 다른 텍스처가 함께 묶인 유닛에서 어느 것을 넘길지 고를 때 프로그램마다 한 번 묻는다. GL 식으로 그린 큐브맵과 2D 가 같은 유닛을 번갈아 쓰면 그렇게 된다.
+	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료의 텍스처 타입으로 답한다.
+	fn list_samplers(&self, program: ProgramHandle) -> Vec<ProgramSampler>;
+
 	/// 유니폼의 자리 찾기. (셰이더가 쓰지 않으면 None)
 	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 찾은 유니폼의 번호를 자리에 담는다. (느슨한 유니폼을 모은 블록 안의 시작 자리와 타입, 샘플러면 텍스처 유닛을 적어 둘 칸)
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
@@ -178,12 +183,15 @@ pub trait GraphicsDevice {
 
 	// 프레임과 패스.
 	/// 프레임 열기. (앞 프레임을 기다리는 유일한 자리, screen_size 는 화면의 픽셀이고 바뀌었으면 화면 판을 다시 짓는다)
+	/// - 첫 프레임 앞(엔진과 게임의 init)이나 프레임 사이에 그리면 앞단이 그 자리에서 연다. 자원을 짓고 쓰는 것은 프레임 밖에서도 온다.
+	/// - ScreenOutdated 를 주면 앞단이 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다.
 	/// - OpenGL 은 기다리지 않는다. 걸린 것의 기억을 모두 잊어 프레임의 첫 그리기가 모두 다시 건다. (프레임 사이에 플랫폼과 게임이 GL 을 부를 수 있다) 컨텍스트를 잃은 동안이면 DeviceLost 다.
 	/// - Metal 은 동시에 도는 프레임 수를 세마포어로 막고 CAMetalLayer 의 nextDrawable 을 받는다. DirectX 12 는 그 프레임 자리의 펜스를 기다리고, 창의 크기가 바뀌었으면 ResizeBuffers 를 부른다.
 	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError>;
 
 	/// 프레임 닫기. (명령을 내고 화면을 넘긴다, 패스를 모두 닫은 뒤에 부른다)
-	/// - OpenGL 은 화면을 넘기지 않는다. 창을 쥔 플랫폼이 넘긴다. (swap_buffers, 웹은 브라우저) 웹에서 지우기를 미룬 프로그램 가운데 링크가 끝난 것을 여기서 지운다.
+	/// - 그 프레임에 화면(target 이 None)의 패스를 연 적이 있을 때만 화면을 넘긴다. 크기가 바뀌어 앞단이 닫은 프레임이나, 그리지 않은 프레임이 빈 화면을 내지 않게 한다.
+	/// - OpenGL 은 화면을 넘기지 않는다. 창을 쥔 플랫폼이 넘긴다. (swap_buffers, 웹은 브라우저) 웹에서 지우기를 미룬 프로그램 가운데 링크가 끝난 것을 여기서 지운다. VANILLA_GL_STATE_CHECK=1 이면 쌓인 GL 오류를 표준 오류에 적는다.
 	/// - Metal 은 명령 버퍼에 presentDrawable 을 넣고 commit 하고, DirectX 12 는 ExecuteCommandLists 뒤에 Present 와 펜스의 Signal 을 부른다. 지운 자원의 메모리는 그 펜스가 지난 뒤에 놓는다.
 	fn end_frame(&self) -> Result<(), DeviceError>;
 
@@ -218,7 +226,7 @@ pub trait GraphicsDevice {
 	/// - Metal 과 DirectX 12 의 백엔드는 묶음에 없는 속성 자리를 걸음이 0 인 작은 버퍼로 채운다. 어느 자리가 비었는지는 파이프라인의 vertex_layout 이 안다.
 	fn set_constant_attribute(&self, location: u32, value: [f32; 4]);
 
-	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것)
+	/// 유닛의 텍스처와 샘플러 고르기. (샘플러가 None 이면 텍스처에 붙은 것, 큐브의 면 사이는 늘 이어서 거른다)
 	/// - Metal 은 setFragmentTexture 와 setFragmentSamplerState(정점 셰이더가 읽으면 setVertex 도), DirectX 12 는 그리기 앞에 서술자 표를 새로 채운다.
 	fn set_texture(&self, texture_unit: u32, texture: Option<TextureHandle>, sampler: Option<SamplerHandle>);
 
@@ -240,14 +248,14 @@ pub trait GraphicsDevice {
 	fn set_blend_color(&self, color: [f32; 4]);
 
 	/// 패스 가운데에 네모 비우기. (colors 는 색 판마다의 색이고 None 이거나 목록에 없는 색 판은 그대로 둔다, depth 와 stencil 도 같다, stencil 은 값과 쓰기 마스크)
-	/// - 앞서 고른 가위와 쓰기 마스크에 걸리지 않고 이 네모와 받은 마스크만 따른다. 끝나면 고른 것이 그대로다.
+	/// - 앞서 고른 가위와 쓰기 마스크에 걸리지 않고 이 네모와 받은 마스크만 따른다. 끝나면 고른 것이 그대로다. 네모가 판 밖으로 나가면 장치가 자른다. (판 전체를 비울 때 앞단은 뷰포트의 한도만 한 네모를 준다)
 	/// - Metal 에는 패스 가운데의 비우기가 없어 백엔드가 그 마스크의 파이프라인으로 네모를 그린다. DirectX 12 는 마스크가 모두 켜져 있으면 네모를 준 ClearRenderTargetView, 아니면 네모를 그린다. 그린 뒤 고른 것을 다시 건다.
 	fn clear_rect(&self, rect: [i32; 4], colors: &[Option<[f32; 4]>], color_write: [bool; 4], depth: Option<f32>, stencil: Option<(u8, u8)>);
 
 	/// 그리기. (색인으로 그리면 first 는 색인의 번호이고 바이트가 아니다, 색인의 폭은 정점 묶음이 안다, 수나 인스턴스가 0 이면 그리지 않는다)
 	fn draw(&self, draw_call: &DrawCall);
 
-	// 패스 밖.
+	// 패스 밖. (프레임 안에서 부른다)
 	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다)
 	/// - GL 의 blit 는 가위에 걸려, OpenGL 장치가 가위를 끄고 옮긴다.
 	fn blit(&self, descriptor: &BlitDescriptor);
@@ -262,7 +270,7 @@ pub trait GraphicsDevice {
 	fn read_target(&self, source: Option<RenderTargetHandle>, attachment_index: usize, rect: [i32; 4], format: TextureFormat, bytes: &mut [u8]) -> Result<(), String>;
 
 	// 재기.
-	/// GPU 시간 재기 시작. (잴 수 없는 기기거나 짓지 못하면 None, 겹쳐 재지 못하니 end_timer 로 닫고 다시 연다)
+	/// GPU 시간 재기 시작. (잴 수 없는 기기거나 짓지 못하면 None, 겹쳐 재지 못하니 end_timer 로 닫고 다시 연다, 패스 안에서도 된다)
 	/// - previous_timer 는 다시 쓸 재기다. (다 읽었거나 버릴 것) None 이면 새로 짓는다.
 	fn begin_timer(&self, previous_timer: Option<TimerHandle>) -> Option<TimerHandle>;
 

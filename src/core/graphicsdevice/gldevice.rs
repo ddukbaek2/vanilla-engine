@@ -151,6 +151,26 @@ fn read_pixel_format(format: TextureFormat) -> (u32, u32) {
 }
 
 //==============================================================================
+/// 샘플러 유니폼의 타입이 읽는 텍스처의 꼴. (샘플러가 아니면 None)
+//==============================================================================
+fn read_sampler_shape(uniform_type: u32) -> Option<TextureShape> {
+	match uniform_type {
+		glow::SAMPLER_2D | glow::SAMPLER_2D_SHADOW | glow::INT_SAMPLER_2D | glow::UNSIGNED_INT_SAMPLER_2D => Some(TextureShape::Flat),
+		glow::SAMPLER_CUBE | glow::SAMPLER_CUBE_SHADOW | glow::INT_SAMPLER_CUBE | glow::UNSIGNED_INT_SAMPLER_CUBE => Some(TextureShape::Cube),
+		glow::SAMPLER_2D_ARRAY | glow::SAMPLER_2D_ARRAY_SHADOW | glow::INT_SAMPLER_2D_ARRAY | glow::UNSIGNED_INT_SAMPLER_2D_ARRAY => Some(TextureShape::Array(0)),
+		glow::SAMPLER_3D | glow::INT_SAMPLER_3D | glow::UNSIGNED_INT_SAMPLER_3D => Some(TextureShape::Volume(0)),
+		_ => None,
+	}
+}
+
+//==============================================================================
+/// 화소를 읽을 때의 GL 형식에 짝인 형식. (장치의 표에 없거나 깊이면 None)
+//==============================================================================
+pub(crate) fn find_pixel_format(pixel_format: u32, component_type: u32) -> Option<TextureFormat> {
+	INTERNAL_FORMAT_TABLE.iter().map(|(format, _)| *format).find(|format| !format.is_depth() && read_pixel_format(*format) == (pixel_format, component_type))
+}
+
+//==============================================================================
 /// 렌더 판을 지으면서 GL 이 묶는 대상. (붙일 것이 없으면 묶지 않아 None, 깊이만 있는 판은 읽을 색 판도 꺼야 해 두 자리에 모두 묶는다)
 //==============================================================================
 pub(crate) fn read_creation_binding(descriptor: &RenderTargetDescriptor) -> Option<u32> {
@@ -2711,6 +2731,16 @@ impl GraphicsDevice for GlDevice {
 	//==============================================================================
 	/// 유니폼의 자리 찾기.
 	//==============================================================================
+	fn list_samplers(&self, program: ProgramHandle) -> Vec<ProgramSampler> {
+		unsafe {
+			let uniform_count = self.context.get_active_uniforms(program);
+			(0..uniform_count).filter_map(|uniform_index| self.context.get_active_uniform(program, uniform_index)).filter_map(|uniform| {
+				let shape = read_sampler_shape(uniform.utype)?;
+				Some(ProgramSampler { name: String::from(uniform.name.split('[').next().unwrap_or_default()), shape, count: uniform.size.max(1) as u32 })
+			}).collect()
+		}
+	}
+
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<GlUniformLocation> {
 		unsafe { self.context.get_uniform_location(program, name) }
 	}

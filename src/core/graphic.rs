@@ -2326,8 +2326,14 @@ impl Graphic {
 	/// 만든 그래픽. 기본 셰이더의 컴파일이나 링크, GL 객체(버텍스 어레이, 버퍼, 텍스처) 만들기에 실패하면 그 오류 글을 담은 Err.
 	//==============================================================================
 	pub fn new(gl: glow::Context, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+		Graphic::new_with_context(Rc::new(GlContext::new(gl)), preserve_drawing_buffer, color_space)
+	}
+
+	//==============================================================================
+	/// 엔진 GL 컨텍스트로 생성. (OpenGL 이나 끼운 그래픽 장치, 나머지는 new 와 같다)
+	//==============================================================================
+	pub(crate) fn new_with_context(gl: Rc<GlContext>, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
 		// 그림 텍스처를 되읽는 쪽(Canvas2D 의 drawImage)도 같은 컨텍스트를 쓴다.
-		let gl = Rc::new(GlContext::new(gl));
 		crate::core::imagetexturecache::register_pixel_read_context(&gl);
 		// 상태 캐시. (원본 WebGLStateCache.attach, 엔진의 상태 함수가 이것을 거쳐 부르고, 그리는 중 상태 읽기는 기억한 값으로 답한다)
 		crate::core::glstatecache::attach(&gl);

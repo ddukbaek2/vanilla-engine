@@ -8,6 +8,7 @@
 //! - 장치가 지은 판은 늘 모든 색 판에 그리는 채로 둔다. 파이프라인이 일부에만 그리면 패스 동안만 고르고 되돌린다.
 //==============================================================================
 use super::{read_context_loss, read_shape_target, GlDevice};
+use crate::core::glstatecache::is_check_enabled;
 use crate::core::graphicsdevice::glrenderstate::{read_blend_factor_value, read_blend_operation_value, read_topology_mode};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
@@ -637,15 +638,27 @@ impl GlDevice {
 		let mut explicit_state = self.borrow_explicit_state();
 		assert!(!explicit_state.pass.is_open, "GraphicsDevice::begin_frame: 앞 프레임의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 		explicit_state.forget_applied();
+		// 큐브의 면 사이는 늘 이어서 거른다. (WebGL2 는 늘 켜져 있고, 데스크탑 GL 은 꺼진 채 시작한다)
+		#[cfg(not(target_arch = "wasm32"))]
+		unsafe {
+			self.context.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
+		}
 		Ok(())
 	}
 
 	//==============================================================================
 	/// 프레임 닫기. (지우기를 미룬 프로그램 가운데 링크가 끝난 것을 지운다, 화면은 플랫폼이 넘긴다)
+	/// - 검사 모드(VANILLA_GL_STATE_CHECK=1)면 이 프레임에 쌓인 GL 오류를 표준 오류에 적는다. 앞단을 거치면 GlContext::get_error 로는 볼 수 없다.
 	//==============================================================================
 	pub(super) fn close_frame(&self) -> Result<(), DeviceError> {
 		assert!(!self.borrow_explicit_state().pass.is_open, "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 		self.delete_settled_programs();
+		if is_check_enabled() {
+			// 잃은 컨텍스트처럼 오류가 끝없이 나올 수 있어 몇 개까지만 읽는다.
+			for error in (0..8).map(|_| unsafe { self.context.get_error() }).take_while(|error| *error != glow::NO_ERROR) {
+				eprintln!("OpenGL 장치 검사: 프레임에서 GL 오류 0x{:X}", error);
+			}
+		}
 		if read_context_loss().0 {
 			return Err(DeviceError::DeviceLost);
 		}

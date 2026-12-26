@@ -1,10 +1,43 @@
 //==============================================================================
 //! 앞단. (GL 식으로 걸어 온 것을 기억했다가 그리는 순간에 그래픽 장치의 말로 넘긴다, 끼운 장치에서만 쓴다)
 //! - 값 하나인 상태(뷰포트, 섞기, 깊이, 프로그램 같은 것)는 상태 캐시(glstatecache)가 기억하고, 유닛의 텍스처와 샘플러, 유니폼 블록, 고정 정점 속성, 비우는 깊이와 스텐실, 자원의 표는 여기서 기억한다.
-//! - 상태 함수(glstatecache/installed.rs)는 값이 정말 바뀔 때만 바뀐 갈래(CHANGED_*)를 알린다.
+//! - 상태 함수(glstatecache/installed.rs)는 값이 정말 바뀔 때만 바뀐 갈래(CHANGED_*)를 알린다. 그리기는 바뀐 갈래만 보고, 앞서 이 패스에 넘긴 것(HandedState)과 다른 것만 장치에 넘긴다.
+//! - 패스는 늦게 연다. 판을 묶는 것은 기억만 하고, 처음 그리거나 네모를 비울 때 연다. 닫는 때는 다음이다. 닫은 판에 다시 그리면 이어서(Load) 연다.
+//!   - 다른 판에 그리거나 비울 때. (묶기만 하고 돌아오면 닫지 않는다)
+//!   - 이 패스의 그리기가 읽은 텍스처나 그리는 판에 붙은 텍스처에 쓸 때, 그리는 판과 그 붙임을 바꾸거나 지울 때.
+//!   - 옮기기, 읽기, 밉맵 짓기, 버퍼 되읽기, flush, 프레임 끝.
+//!   - 아직 읽지 않은 텍스처에 쓰는 것과 버퍼 쓰기와 유니폼 쓰기와 GPU 시간 재기는 패스를 끊지 않고 패스 안에서 부른다.
+//! - 판 전체를 막는 것 없이 비우면 적어 두었다가(PendingClear) 비우며 열기로 합친다. 가위나 마스크가 걸렸거나 이미 연 패스면 clear_rect 다. 적어 둔 것은 다른 판에 그리거나, 그 판을 읽거나 고치거나, 프레임이 끝날 때 패스를 열고 닫아 낸다.
+//! - 프레임은 플랫폼의 프레임 고리가 열고 닫는다. 그 밖에서 그리면(첫 프레임 앞의 init, 프레임 사이) 그 자리에서 열고, 그 프레임은 다음 프레임의 앞부분이 된다.
+//! - 그리는 판의 텍스처를 그 그리기가 읽는 것(되먹임)은 GL 에서도 결과가 정해지지 않는다. 막지 않는다.
+//!
+//! # 장치가 받는 차례 (Metal 과 DirectX 12 의 백엔드를 지을 때)
+//! 엔진이 GL 식으로 `판 A 묶기, 비우기, 텍스처 T 올리기, 그리기 둘, 판 화면 묶기, 비우기, A 의 텍스처로 그리기` 를 한 프레임이면 장치는 다음을 받는다.
+//! ```text
+//! begin_frame(화면 크기)
+//!   write_texture(T)                       비우기는 적어 두었고 T 는 읽지 않았으니 패스 앞이다
+//!   begin_pass(A, 색과 깊이 Clear)         첫 그리기가 연다
+//!     set_pipeline, set_vertex_input, set_texture(0, T), set_uniform_buffer, set_viewport
+//!     write_uniform(프로그램, 자리, 값)
+//!     draw
+//!     write_buffer(정점)                   앞의 draw 는 쓰기 전의 내용을 읽는다
+//!     draw                                 바뀐 것이 없으면 set_* 도 없다
+//!   end_pass
+//!   begin_pass(화면, 색 Clear)
+//!     set_pipeline, set_vertex_input, set_texture(0, A 의 색), set_viewport
+//!     draw
+//!   end_pass
+//! end_frame                                화면의 패스를 열었으니 화면을 넘긴다
+//! ```
+//! - 패스를 열 때마다 쓰는 것을 모두 다시 넘긴다. 그 프로그램이 읽지 않는 유닛의 텍스처와, 비운 유닛의 None 도 넘어온다.
+//! - draw, clear_rect, set_* 는 늘 패스 안이다. blit, copy_target_to_texture, read_target, generate_mipmap, read_buffer, flush, wait_idle 은 늘 패스 밖이다. create_*, delete_*, write_texture, write_buffer, write_uniform, set_texture_sampler 는 둘 다다.
+//! - 꼴이 다른 텍스처를 묶은 적이 있는 유닛(2D 와 큐브가 함께 묶이는 것은 GL 에서만 된다)은 그 프로그램의 샘플러가 읽는 꼴의 것만 넘긴다. (list_samplers 와 샘플러 유니폼에 쓴 유닛 번호로 안다, 그 꼴의 것이 없으면 None) 그 유닛을 읽지 않는 프로그램이면 마지막에 묶은 것이다.
 //==============================================================================
-use crate::core::glstatecache::{self, GlUniformBlockBinding};
+use crate::core::glcontext::GlContext;
+use crate::core::glstatecache::{self, installed, GlUniformBlockBinding};
+use crate::core::graphic::GlUniformLocation;
 use crate::core::graphicsdevice::gldevice::HandleHasher;
+use crate::core::graphicsdevice::glrenderstate::{read_draw_state, DrawState};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use std::cell::{Cell, RefCell};
@@ -32,12 +65,20 @@ const CHANGED_CONSTANT_ATTRIBUTE: u32 = 128;
 /// 손잡이를 열쇠로 하는 표.
 type HandleTable<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 
+/// 유닛 하나에 넘긴 텍스처와 샘플러.
+type TextureChoice = (Option<TextureHandle>, Option<SamplerHandle>);
+
+/// 유니폼 블록 하나에 넘긴 버퍼와 구간.
+type UniformBlockChoice = (BufferHandle, Option<(usize, usize)>);
+
 //==============================================================================
 /// 끼운 장치 하나. (장치와 앞단, 지은 스레드에서만 쓴다)
 //==============================================================================
 pub(crate) struct InstalledDevice {
 	device: ManuallyDrop<Box<dyn GraphicsDevice>>,
 	draw_context: DrawContext,
+	/// 화면의 가로와 세로. (픽셀, 프레임 밖에서 여는 프레임에 쓴다)
+	screen_size: Cell<[u32; 2]>,
 	thread_serial: u64,
 }
 
@@ -50,10 +91,14 @@ impl std::panic::RefUnwindSafe for InstalledDevice {}
 impl InstalledDevice {
 	//==============================================================================
 	/// 장치 끼우기. (지금 스레드의 것이 된다)
+	///
+	/// # 인자
+	/// - `device`: 끼울 장치.
+	/// - `screen_size`: 화면의 가로와 세로. (픽셀)
 	//==============================================================================
 	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-	pub(crate) fn new(device: Box<dyn GraphicsDevice>) -> InstalledDevice {
-		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), thread_serial: glstatecache::ensure_thread_serial() }
+	pub(crate) fn new(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> InstalledDevice {
+		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size), thread_serial: glstatecache::ensure_thread_serial() }
 	}
 
 	//==============================================================================
@@ -106,10 +151,23 @@ struct UnitBinding {
 	texture_list: [Option<TextureHandle>; 4],
 	/// 마지막에 묶은 꼴.
 	last_shape_index: usize,
+	/// 묶은 적이 있는 꼴의 비트.
+	used_shape_mask: u8,
 	/// 따로 묶은 샘플러.
 	sampler: Option<SamplerHandle>,
 	/// 바뀐 목록에 들어 있는지.
 	is_changed: bool,
+	/// 무엇이든 묶은 적이 있는지. (패스를 새로 열 때 다시 넘길 유닛)
+	is_used: bool,
+}
+
+impl UnitBinding {
+	//==============================================================================
+	/// 꼴이 다른 텍스처를 묶은 적이 있는지. (그런 유닛은 프로그램이 읽는 꼴을 보고 넘긴다)
+	//==============================================================================
+	fn is_mixed(&self) -> bool {
+		self.used_shape_mask.count_ones() > 1
+	}
 }
 
 //==============================================================================
@@ -119,6 +177,8 @@ struct UnitBinding {
 struct BindingMemory {
 	unit_list: Vec<UnitBinding>,
 	changed_unit_list: Vec<u32>,
+	/// 꼴이 다른 텍스처를 묶은 적이 있는 유닛의 수.
+	mixed_unit_count: usize,
 	/// 유니폼 블록 번호마다의 버퍼와 구간. (None 이면 묶은 적이 없다)
 	uniform_block_list: Vec<Option<GlUniformBlockBinding>>,
 	changed_block_list: Vec<u32>,
@@ -131,9 +191,133 @@ struct BindingMemory {
 /// 지은 렌더 판 하나.
 //==============================================================================
 struct TargetRecord {
-	/// 색 판의 수.
-	#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
-	color_count: usize,
+	/// 이름. (패스의 이름이 된다)
+	label: String,
+	/// 색 판에 붙인 것.
+	color_list: Vec<Option<RenderTargetAttachment>>,
+	/// 깊이와 스텐실 자리에 붙인 것.
+	depth_stencil: Option<RenderTargetAttachment>,
+}
+
+//==============================================================================
+/// 프로그램의 샘플러 유니폼 하나.
+//==============================================================================
+struct SamplerSlot {
+	/// 샘플러가 읽는 텍스처의 꼴. (glstatecache 의 TEXTURE_TARGET_LIST 차례)
+	shape_index: usize,
+	/// 배열의 첫 원소의 자리.
+	first_location_key: Option<u32>,
+	/// 원소마다의 자리.
+	element_location_key_list: Vec<Option<u32>>,
+}
+
+//==============================================================================
+/// 지은 프로그램 하나.
+//==============================================================================
+#[derive(Default)]
+struct ProgramRecord {
+	/// 자리마다 쓴 정수 유니폼. (샘플러가 읽는 유닛을 알 때 쓴다, 배열이면 첫 원소의 자리에 이어 쓴 것 모두)
+	integer_table: HashMap<u32, Vec<i32>>,
+	/// 샘플러의 목록. (꼴이 다른 텍스처를 묶은 적이 있는 유닛에서 처음 묻는다)
+	sampler_list: Option<Vec<SamplerSlot>>,
+}
+
+//==============================================================================
+/// 유니폼 자리의 번호. (네이티브의 자리는 수 하나다, 웹에는 끼운 장치가 없다)
+//==============================================================================
+fn read_location_key(location: &GlUniformLocation) -> u32 {
+	#[cfg(not(target_arch = "wasm32"))]
+	{
+		location.0
+	}
+	#[cfg(target_arch = "wasm32")]
+	{
+		let _ = location;
+		0
+	}
+}
+
+//==============================================================================
+/// 적어 둔 비우기. (한 판의 것, 판 전체를 비운다)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct PendingClear {
+	target: Option<RenderTargetHandle>,
+	colors: [Option<[f32; 4]>; MAXIMUM_COLOR_ATTACHMENT_COUNT],
+	depth: Option<f32>,
+	stencil: Option<u8>,
+}
+
+//==============================================================================
+/// 비우기 하나. (GL 의 마스크와 가위를 보기 전의 것)
+//==============================================================================
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClearRequest {
+	/// 색 판마다의 색. (정수 판이면 값을 실수로 옮긴 것)
+	pub(crate) colors: [Option<[f32; 4]>; MAXIMUM_COLOR_ATTACHMENT_COUNT],
+	pub(crate) depth: Option<f32>,
+	pub(crate) stencil: Option<u8>,
+}
+
+//==============================================================================
+/// 연 패스.
+//==============================================================================
+#[derive(Clone, Copy)]
+struct OpenPass {
+	target: Option<RenderTargetHandle>,
+	signature: TargetSignature,
+}
+
+//==============================================================================
+/// 이 패스에서 장치에 넘긴 것. (패스를 열면 비어 있다, 가위는 꺼져 있고 스텐실 기준값과 섞기 색은 0 이다)
+//==============================================================================
+#[derive(Default)]
+struct HandedState {
+	pipeline: Option<PipelineDescriptor>,
+	vertex_input: Option<VertexInputHandle>,
+	texture_list: Vec<Option<TextureChoice>>,
+	uniform_block_list: Vec<Option<UniformBlockChoice>>,
+	constant_attribute_list: Vec<Option<[f32; 4]>>,
+	viewport: Option<[i32; 4]>,
+	scissor: Option<[i32; 4]>,
+	stencil_reference: u8,
+	blend_color: [f32; 4],
+}
+
+impl HandedState {
+	//==============================================================================
+	/// 비우기. (목록의 자리는 다시 쓴다)
+	//==============================================================================
+	fn reset(&mut self) {
+		self.pipeline = None;
+		self.vertex_input = None;
+		self.texture_list.clear();
+		self.uniform_block_list.clear();
+		self.constant_attribute_list.clear();
+		self.viewport = None;
+		self.scissor = None;
+		self.stencil_reference = 0;
+		self.blend_color = [0.0; 4];
+	}
+}
+
+//==============================================================================
+/// 프레임과 패스의 기억.
+//==============================================================================
+#[derive(Default)]
+struct PassMemory {
+	/// 연 프레임의 화면 크기. (열지 않았으면 None)
+	frame_size: Option<[u32; 2]>,
+	open_pass: Option<OpenPass>,
+	/// 적어 둔 비우기. (있으면 연 패스가 없다)
+	pending_clear: Option<PendingClear>,
+	/// 이 패스의 그리기가 읽은 텍스처.
+	read_texture_set: HashSet<TextureHandle, BuildHasherDefault<HandleHasher>>,
+	handed: HandedState,
+	/// 마지막 그리기의 도형과 고정 상태. (고정 상태가 바뀌거나 패스를 새로 열면 다시 짓는다)
+	draw_state: Option<(u32, DrawState)>,
+	/// 묶인 정점 묶음의 꼴 번호.
+	vertex_layout: u32,
 }
 
 //==============================================================================
@@ -148,7 +332,7 @@ struct ResourceTable {
 	/// 정점 묶음의 색인 폭.
 	vertex_input_table: HandleTable<VertexInputHandle, Option<IndexFormat>>,
 	target_table: HandleTable<RenderTargetHandle, TargetRecord>,
-	program_set: HashSet<ProgramHandle>,
+	program_table: HandleTable<ProgramHandle, ProgramRecord>,
 }
 
 //==============================================================================
@@ -159,6 +343,7 @@ pub(crate) struct DrawContext {
 	changed_mask: Cell<u32>,
 	binding: RefCell<BindingMemory>,
 	resource: RefCell<ResourceTable>,
+	pass: RefCell<PassMemory>,
 	/// 비우는 깊이.
 	clear_depth: Cell<f32>,
 	/// 비우는 스텐실.
@@ -188,6 +373,7 @@ impl DrawContext {
 			changed_mask: Cell::new(u32::MAX),
 			binding: RefCell::new(BindingMemory::default()),
 			resource: RefCell::new(ResourceTable::default()),
+			pass: RefCell::new(PassMemory::default()),
 			clear_depth: Cell::new(1.0),
 			clear_stencil: Cell::new(0),
 			depth_range: Cell::new([0.0, 1.0]),
@@ -238,6 +424,7 @@ impl DrawContext {
 	//==============================================================================
 	pub(crate) fn set_depth_range(&self, near: f32, far: f32) {
 		self.depth_range.set([near.clamp(0.0, 1.0), far.clamp(0.0, 1.0)]);
+		self.mark_changed(CHANGED_FIXED_STATE);
 	}
 
 	//==============================================================================
@@ -261,7 +448,6 @@ impl DrawContext {
 	//==============================================================================
 	/// 판의 읽을 색 판.
 	//==============================================================================
-	#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
 	pub(crate) fn read_read_attachment(&self, target: Option<RenderTargetHandle>) -> usize {
 		self.read_buffer_table.borrow().get(&target).copied().unwrap_or(0) as usize
 	}
@@ -277,9 +463,14 @@ impl DrawContext {
 		if unit_binding.texture_list[shape_index] == texture && (texture.is_none() || unit_binding.last_shape_index == shape_index) {
 			return;
 		}
+		let was_mixed = unit_binding.is_mixed();
 		unit_binding.texture_list[shape_index] = texture;
 		if texture.is_some() {
 			unit_binding.last_shape_index = shape_index;
+			unit_binding.used_shape_mask |= 1 << shape_index;
+		}
+		if unit_binding.is_mixed() && !was_mixed {
+			binding.mixed_unit_count += 1;
 		}
 		self.mark_unit_changed(&mut binding, unit);
 	}
@@ -315,6 +506,7 @@ impl DrawContext {
 	//==============================================================================
 	fn mark_unit_changed(&self, binding: &mut BindingMemory, unit: u32) {
 		let unit_binding = &mut binding.unit_list[unit as usize];
+		unit_binding.is_used = true;
 		if !unit_binding.is_changed {
 			unit_binding.is_changed = true;
 			binding.changed_unit_list.push(unit);
@@ -389,17 +581,30 @@ impl DrawContext {
 		self.resource.borrow_mut().texture_table.remove(&texture);
 		let mut binding = self.binding.borrow_mut();
 		for unit in 0..binding.unit_list.len() {
-			let mut is_bound = false;
-			for unit_texture in &mut binding.unit_list[unit].texture_list {
-				if *unit_texture == Some(texture) {
-					*unit_texture = None;
-					is_bound = true;
-				}
-			}
-			if is_bound {
+			let unit_binding = &mut binding.unit_list[unit];
+			let Some(shape_index) = unit_binding.texture_list.iter().position(|unit_texture| *unit_texture == Some(texture)) else {
+				continue;
+			};
+			unit_binding.texture_list[shape_index] = None;
+			self.mark_unit_changed(&mut binding, unit as u32);
+		}
+		// 같은 이름을 새 텍스처가 받을 수 있어 넘긴 것에서도 지운다.
+		let mut pass = self.pass.borrow_mut();
+		pass.read_texture_set.remove(&texture);
+		forget_handed_texture(&mut pass.handed, |choice| choice.0 == Some(texture));
+	}
+
+	//==============================================================================
+	/// 텍스처에 붙은 샘플러가 바뀌었다고 적기. (그 텍스처를 든 유닛을 다음 그리기 앞에 다시 넘긴다)
+	//==============================================================================
+	pub(crate) fn note_texture_sampler_changed(&self, texture: TextureHandle) {
+		let mut binding = self.binding.borrow_mut();
+		for unit in 0..binding.unit_list.len() {
+			if binding.unit_list[unit].texture_list.contains(&Some(texture)) {
 				self.mark_unit_changed(&mut binding, unit as u32);
 			}
 		}
+		forget_handed_texture(&mut self.pass.borrow_mut().handed, |choice| choice.0 == Some(texture));
 	}
 
 	//==============================================================================
@@ -428,6 +633,7 @@ impl DrawContext {
 				self.mark_unit_changed(&mut binding, unit as u32);
 			}
 		}
+		forget_handed_texture(&mut self.pass.borrow_mut().handed, |choice| choice.1 == Some(sampler));
 	}
 
 	//==============================================================================
@@ -454,6 +660,11 @@ impl DrawContext {
 				*block_binding = GlUniformBlockBinding::EMPTY;
 			}
 		}
+		for choice in &mut self.pass.borrow_mut().handed.uniform_block_list {
+			if choice.is_some_and(|(handed_buffer, _)| handed_buffer == buffer) {
+				*choice = None;
+			}
+		}
 	}
 
 	//==============================================================================
@@ -471,17 +682,61 @@ impl DrawContext {
 	}
 
 	//==============================================================================
+	/// 정점 묶음의 색인 폭. (색인이 없거나 모르는 묶음이면 None)
+	//==============================================================================
+	fn find_index_format(&self, vertex_input: VertexInputHandle) -> Option<IndexFormat> {
+		self.resource.borrow().vertex_input_table.get(&vertex_input).copied().flatten()
+	}
+
+	//==============================================================================
+	/// 정점 묶음의 안이 바뀌었다고 적기. (다음 그리기 앞에 꼴 번호를 다시 묻고 다시 넘긴다)
+	//==============================================================================
+	pub(crate) fn note_vertex_input_edited(&self) {
+		self.pass.borrow_mut().handed.vertex_input = None;
+		self.mark_changed(CHANGED_VERTEX_INPUT);
+	}
+
+	//==============================================================================
 	/// 지운 정점 묶음 잊기.
 	//==============================================================================
 	pub(crate) fn note_vertex_input_deleted(&self, vertex_input: VertexInputHandle) {
 		self.resource.borrow_mut().vertex_input_table.remove(&vertex_input);
+		self.note_vertex_input_edited();
 	}
 
 	//==============================================================================
 	/// 지은 판 적기.
 	//==============================================================================
 	pub(crate) fn note_target_created(&self, target: RenderTargetHandle, descriptor: &RenderTargetDescriptor) {
-		self.resource.borrow_mut().target_table.insert(target, TargetRecord { color_count: descriptor.colors.len() });
+		self.resource.borrow_mut().target_table.insert(target, TargetRecord { label: String::from(descriptor.label), color_list: descriptor.colors.to_vec(), depth_stencil: descriptor.depth_stencil });
+	}
+
+	//==============================================================================
+	/// 색 판에 붙인 것이 바뀌었다고 적기.
+	//==============================================================================
+	pub(crate) fn note_target_view_changed(&self, target: RenderTargetHandle, attachment_index: usize, view: Option<&TextureView>) {
+		if let Some(record) = self.resource.borrow_mut().target_table.get_mut(&target) {
+			if record.color_list.len() <= attachment_index {
+				record.color_list.resize(attachment_index + 1, None);
+			}
+			record.color_list[attachment_index] = view.map(|view| RenderTargetAttachment::Texture(*view));
+		}
+	}
+
+	//==============================================================================
+	/// 판에 붙인 것 가운데 맞는 것이 있는지. (화면이면 거짓)
+	//==============================================================================
+	fn has_attachment(&self, target: Option<RenderTargetHandle>, is_matched: impl Fn(&RenderTargetAttachment) -> bool) -> bool {
+		let resource = self.resource.borrow();
+		let record = target.and_then(|target| resource.target_table.get(&target));
+		record.is_some_and(|record| record.color_list.iter().chain([&record.depth_stencil]).flatten().any(is_matched))
+	}
+
+	//==============================================================================
+	/// 판에 그 텍스처가 붙어 있는지. (화면이면 거짓)
+	//==============================================================================
+	fn is_texture_attached(&self, target: Option<RenderTargetHandle>, texture: TextureHandle) -> bool {
+		self.has_attachment(target, |attachment| matches!(attachment, RenderTargetAttachment::Texture(view) if view.texture == texture))
 	}
 
 	//==============================================================================
@@ -494,9 +749,8 @@ impl DrawContext {
 	//==============================================================================
 	/// 판의 색 판 수. (화면이면 1)
 	//==============================================================================
-	#[allow(dead_code)] // 그리는 순간의 앞단이 읽는다.
 	pub(crate) fn read_color_count(&self, target: Option<RenderTargetHandle>) -> usize {
-		target.map_or(1, |target| self.resource.borrow().target_table.get(&target).map_or(0, |record| record.color_count))
+		target.map_or(1, |target| self.resource.borrow().target_table.get(&target).map_or(0, |record| record.color_list.len()))
 	}
 
 	//==============================================================================
@@ -511,14 +765,14 @@ impl DrawContext {
 	/// 지은 프로그램 적기.
 	//==============================================================================
 	pub(crate) fn note_program_created(&self, program: ProgramHandle) {
-		self.resource.borrow_mut().program_set.insert(program);
+		self.resource.borrow_mut().program_table.insert(program, ProgramRecord::default());
 	}
 
 	//==============================================================================
 	/// 살아 있는 프로그램인지.
 	//==============================================================================
 	pub(crate) fn has_program(&self, program: ProgramHandle) -> bool {
-		self.resource.borrow().program_set.contains(&program)
+		self.resource.borrow().program_table.contains_key(&program)
 	}
 
 	//==============================================================================
@@ -528,6 +782,489 @@ impl DrawContext {
 	/// 살아 있던 프로그램이면 true.
 	//==============================================================================
 	pub(crate) fn note_program_deleted(&self, program: ProgramHandle) -> bool {
-		self.resource.borrow_mut().program_set.remove(&program)
+		let mut pass = self.pass.borrow_mut();
+		if pass.handed.pipeline.is_some_and(|pipeline| pipeline.program == program) {
+			pass.handed.pipeline = None;
+			self.mark_changed(CHANGED_PROGRAM);
+		}
+		self.resource.borrow_mut().program_table.remove(&program).is_some()
+	}
+
+	//==============================================================================
+	/// 쓴 정수 유니폼 적기. (샘플러가 읽는 유닛일 수 있다)
+	//==============================================================================
+	fn note_integer_uniform(&self, program: ProgramHandle, location: &GlUniformLocation, values: &[i32]) {
+		if let Some(record) = self.resource.borrow_mut().program_table.get_mut(&program) {
+			let slot = record.integer_table.entry(read_location_key(location)).or_default();
+			if slot != values {
+				slot.clear();
+				slot.extend_from_slice(values);
+				if self.binding.borrow().mixed_unit_count > 0 {
+					self.mark_changed(CHANGED_PROGRAM);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 그 프로그램이 유닛에서 읽는 텍스처의 꼴. (읽지 않으면 None, 쓰지 않은 샘플러 유니폼은 유닛 0 이다)
+	//==============================================================================
+	fn find_sampler_shape_index(&self, device: &dyn GraphicsDevice, program: ProgramHandle, unit: u32) -> Option<usize> {
+		let mut resource = self.resource.borrow_mut();
+		let ProgramRecord { integer_table, sampler_list } = resource.program_table.get_mut(&program)?;
+		let sampler_list = sampler_list.get_or_insert_with(|| {
+			let find_key = |name: &str| device.find_uniform(program, name).map(|location| read_location_key(&location));
+			device.list_samplers(program).into_iter().map(|sampler| SamplerSlot {
+				shape_index: glstatecache::read_shape_index(sampler.shape),
+				first_location_key: find_key(&sampler.name),
+				element_location_key_list: (0..sampler.count).map(|index| find_key(&format!("{}[{}]", sampler.name, index))).collect(),
+			}).collect()
+		});
+		let read_integer = |location_key: Option<u32>, index: usize| location_key.and_then(|location_key| integer_table.get(&location_key)).and_then(|values| values.get(index)).copied();
+		sampler_list.iter().find(|slot| {
+			slot.element_location_key_list.iter().enumerate().any(|(index, element_location_key)| {
+				// 원소의 자리에 바로 쓴 것이 없으면 첫 원소부터 이어 쓴 것을 본다.
+				let written_unit = read_integer(*element_location_key, 0).or_else(|| read_integer(slot.first_location_key, index));
+				written_unit.unwrap_or(0) == unit as i32
+			})
+		}).map(|slot| slot.shape_index)
+	}
+}
+
+//==============================================================================
+/// 넘긴 텍스처 가운데 고른 것을 모른다로 두기.
+//==============================================================================
+fn forget_handed_texture(handed: &mut HandedState, is_forgotten: impl Fn(&TextureChoice) -> bool) {
+	for choice in &mut handed.texture_list {
+		if choice.as_ref().is_some_and(&is_forgotten) {
+			*choice = None;
+		}
+	}
+}
+
+//==============================================================================
+// 프레임과 패스.
+//==============================================================================
+impl InstalledDevice {
+	//==============================================================================
+	/// 프레임 열기. (플랫폼의 프레임 고리가 프레임 머리에 부른다)
+	/// - 앞서 프레임 밖에서 그려 이미 열려 있으면 그대로 잇는다. 화면 크기가 그 프레임과 다르면 닫고 새 크기로 연다.
+	///
+	/// # 인자
+	/// - `screen_size`: 화면의 가로와 세로. (픽셀)
+	//==============================================================================
+	pub(crate) fn begin_frame(&self, screen_size: [u32; 2]) {
+		let mut pass = self.get_draw_context().pass.borrow_mut();
+		self.screen_size.set(screen_size);
+		if pass.frame_size.is_some_and(|frame_size| frame_size != screen_size) {
+			self.close_frame(&mut pass);
+		}
+		self.open_frame(&mut pass);
+	}
+
+	//==============================================================================
+	/// 프레임 닫기. (플랫폼의 프레임 고리가 화면을 넘기기 앞에 부른다, 패스를 닫고 적어 둔 비우기를 낸다)
+	//==============================================================================
+	pub(crate) fn end_frame(&self) {
+		let mut pass = self.get_draw_context().pass.borrow_mut();
+		self.close_frame(&mut pass);
+	}
+
+	//==============================================================================
+	/// 열린 프레임이 없으면 열기. (화면 판을 다시 지으라는 답이면 한 번 더 연다)
+	//==============================================================================
+	fn open_frame(&self, pass: &mut PassMemory) {
+		if pass.frame_size.is_some() {
+			return;
+		}
+		let screen_size = self.screen_size.get();
+		let mut result = self.device.begin_frame(screen_size);
+		if result == Err(DeviceError::ScreenOutdated) {
+			result = self.device.begin_frame(screen_size);
+		}
+		if let Err(error) = result {
+			panic!("그래픽 장치 '{}' 가 프레임을 열지 못했습니다. ({:?})", self.device.get_name(), error);
+		}
+		pass.frame_size = Some(screen_size);
+	}
+
+	//==============================================================================
+	/// 열린 프레임이 있으면 닫기. (화면 판이 낡았다는 답은 다음에 열 때 다시 짓는다)
+	//==============================================================================
+	fn close_frame(&self, pass: &mut PassMemory) {
+		self.settle_pass(pass);
+		if pass.frame_size.take().is_some() && self.device.end_frame() == Err(DeviceError::DeviceLost) {
+			panic!("그래픽 장치 '{}' 를 잃었습니다.", self.device.get_name());
+		}
+	}
+
+	//==============================================================================
+	/// 패스 밖에서 할 일의 채비. (패스를 닫고, 적어 둔 비우기를 내고, 프레임을 연다)
+	//==============================================================================
+	pub(crate) fn prepare_command(&self) {
+		let mut pass = self.get_draw_context().pass.borrow_mut();
+		self.settle_pass(&mut pass);
+		self.open_frame(&mut pass);
+	}
+
+	//==============================================================================
+	/// 프레임만 열기. (GPU 시간 재기는 패스 안에서도 된다)
+	//==============================================================================
+	pub(crate) fn prepare_frame(&self) {
+		self.open_frame(&mut self.get_draw_context().pass.borrow_mut());
+	}
+
+	//==============================================================================
+	/// 텍스처에 쓸 채비. (이 패스가 이미 읽었거나 그리는 판에 붙은 것이면 패스를 닫고, 적어 둔 비우기가 그 텍스처의 것이면 먼저 낸다)
+	//==============================================================================
+	pub(crate) fn prepare_texture_write(&self, texture: TextureHandle) {
+		let draw_context = self.get_draw_context();
+		let mut pass = draw_context.pass.borrow_mut();
+		let is_used = pass.open_pass.is_some_and(|open_pass| pass.read_texture_set.contains(&texture) || draw_context.is_texture_attached(open_pass.target, texture)) || pass.pending_clear.is_some_and(|pending_clear| draw_context.is_texture_attached(pending_clear.target, texture));
+		if is_used {
+			self.settle_pass(&mut pass);
+		}
+	}
+
+	//==============================================================================
+	/// 판에 붙은 텍스처나 표면을 지울 채비. (앞서 읽기만 한 것은 백엔드가 다 쓴 뒤에 놓아 패스를 끊지 않는다)
+	//==============================================================================
+	pub(crate) fn prepare_attachment_delete(&self, attachment: &RenderTargetAttachment) {
+		let draw_context = self.get_draw_context();
+		let mut pass = draw_context.pass.borrow_mut();
+		let is_attached = |target: Option<RenderTargetHandle>| match attachment {
+			RenderTargetAttachment::Texture(view) => draw_context.is_texture_attached(target, view.texture),
+			RenderTargetAttachment::Surface(_) => draw_context.has_attachment(target, |target_attachment| target_attachment == attachment),
+		};
+		if pass.open_pass.is_some_and(|open_pass| is_attached(open_pass.target)) || pass.pending_clear.is_some_and(|pending_clear| is_attached(pending_clear.target)) {
+			self.settle_pass(&mut pass);
+		}
+	}
+
+	//==============================================================================
+	/// 판이나 그 붙임을 바꾸거나 지울 채비.
+	//==============================================================================
+	pub(crate) fn prepare_target_change(&self, target: RenderTargetHandle) {
+		let mut pass = self.get_draw_context().pass.borrow_mut();
+		if pass.open_pass.is_some_and(|open_pass| open_pass.target == Some(target)) || pass.pending_clear.is_some_and(|pending_clear| pending_clear.target == Some(target)) {
+			self.settle_pass(&mut pass);
+		}
+	}
+
+	//==============================================================================
+	/// 연 패스를 닫고, 적어 둔 비우기를 내기.
+	//==============================================================================
+	fn settle_pass(&self, pass: &mut PassMemory) {
+		self.close_pass(pass);
+		if let Some(pending_clear) = pass.pending_clear.take() {
+			self.begin_pass(pass, pending_clear.target, Some(&pending_clear));
+			self.close_pass(pass);
+		}
+	}
+
+	//==============================================================================
+	/// 연 패스가 있으면 닫기.
+	//==============================================================================
+	fn close_pass(&self, pass: &mut PassMemory) {
+		if pass.open_pass.take().is_some() {
+			pass.read_texture_set.clear();
+			self.device.end_pass();
+		}
+	}
+
+	//==============================================================================
+	/// 그 판의 패스를 열어 두기. (이미 열려 있으면 그대로, 새로 열면 쓰는 것을 모두 다시 넘기게 한다)
+	//==============================================================================
+	fn open_pass(&self, pass: &mut PassMemory, target: Option<RenderTargetHandle>) {
+		if pass.open_pass.is_some_and(|open_pass| open_pass.target == target) {
+			return;
+		}
+		if pass.pending_clear.is_some_and(|pending_clear| pending_clear.target != target) {
+			self.settle_pass(pass);
+		}
+		self.close_pass(pass);
+		let pending_clear = pass.pending_clear.take();
+		self.begin_pass(pass, target, pending_clear.as_ref());
+	}
+
+	//==============================================================================
+	/// 패스 열기. (비울 것이 있으면 비우며 열고, 묶은 적이 있는 것을 모두 바뀐 것으로 둔다)
+	//==============================================================================
+	fn begin_pass(&self, pass: &mut PassMemory, target: Option<RenderTargetHandle>, clear: Option<&PendingClear>) {
+		self.open_frame(pass);
+		let signature = self.device.read_target_signature(target);
+		let mut color_actions = [(LoadAction::Load, StoreAction::Store); MAXIMUM_COLOR_ATTACHMENT_COUNT];
+		let mut clear_colors = [[0.0; 4]; MAXIMUM_COLOR_ATTACHMENT_COUNT];
+		let mut depth_actions = (LoadAction::Load, StoreAction::Store);
+		let mut stencil_actions = (LoadAction::Load, StoreAction::Store);
+		if let Some(clear) = clear {
+			for (index, color) in clear.colors.iter().enumerate() {
+				if let Some(color) = color {
+					color_actions[index].0 = LoadAction::Clear;
+					clear_colors[index] = *color;
+				}
+			}
+			if clear.depth.is_some() {
+				depth_actions.0 = LoadAction::Clear;
+			}
+			if clear.stencil.is_some() {
+				stencil_actions.0 = LoadAction::Clear;
+			}
+		}
+		{
+			let resource = self.draw_context.resource.borrow();
+			self.device.begin_pass(&PassDescriptor {
+				label: target.map_or("Screen", |target| resource.target_table.get(&target).map_or("", |record| &record.label)),
+				target,
+				color_actions,
+				clear_colors,
+				depth_actions,
+				stencil_actions,
+				clear_depth: clear.and_then(|clear| clear.depth).unwrap_or(1.0),
+				clear_stencil: clear.and_then(|clear| clear.stencil).unwrap_or(0),
+			});
+		}
+		pass.open_pass = Some(OpenPass { target, signature });
+		pass.handed.reset();
+		pass.draw_state = None;
+		self.draw_context.changed_mask.set(u32::MAX);
+		let mut binding = self.draw_context.binding.borrow_mut();
+		let BindingMemory { unit_list, changed_unit_list, uniform_block_list, changed_block_list, constant_attribute_list, changed_attribute_list, .. } = &mut *binding;
+		changed_unit_list.clear();
+		for (unit, unit_binding) in unit_list.iter_mut().enumerate().filter(|(_, unit_binding)| unit_binding.is_used) {
+			unit_binding.is_changed = true;
+			changed_unit_list.push(unit as u32);
+		}
+		changed_block_list.clear();
+		changed_block_list.extend((0..uniform_block_list.len() as u32).filter(|index| uniform_block_list[*index as usize].is_some()));
+		changed_attribute_list.clear();
+		changed_attribute_list.extend((0..constant_attribute_list.len() as u32).filter(|location| constant_attribute_list[*location as usize].is_some()));
+	}
+}
+
+//==============================================================================
+// 비우기와 그리기.
+//==============================================================================
+impl InstalledDevice {
+	//==============================================================================
+	/// 그리기에 묶인 판 비우기. (GL 의 뜻 그대로 가위, 색 쓰기, 깊이 쓰기, 앞면의 스텐실 쓰기 마스크에 걸린다)
+	/// - 그 판의 패스가 열려 있지 않고 막는 것이 없으면 적어 둔다. 색과 깊이와 스텐실은 저마다 합치고 뒤의 것이 앞을 덮는다. 나머지는 clear_rect 다.
+	///
+	/// # 인자
+	/// - `gl`: 이 장치를 든 컨텍스트.
+	/// - `request`: 비울 것. (그릴 색 버퍼로는 이미 거른 것)
+	//==============================================================================
+	pub(crate) fn clear(&self, gl: &GlContext, request: &ClearRequest) {
+		let draw_context = self.get_draw_context();
+		let target = installed::read_draw_target(gl);
+		let mask = installed::read_write_mask(gl);
+		if mask.is_rasterizer_discard {
+			return;
+		}
+		let signature = self.device.read_target_signature(target);
+		let mut colors = request.colors;
+		for (color, format) in colors.iter_mut().zip(signature.colors) {
+			if format.is_none() || mask.color == [false; 4] {
+				*color = None;
+			}
+		}
+		let mut depth = request.depth.filter(|_| mask.is_depth_written && signature.depth_stencil.is_some());
+		let mut stencil = request.stencil.filter(|_| mask.stencil != 0 && signature.depth_stencil.is_some_and(|format| format.has_stencil()));
+		let scissor = installed::read_scissor(gl);
+		let mut pass = draw_context.pass.borrow_mut();
+		let is_open = pass.open_pass.is_some_and(|open_pass| open_pass.target == target);
+		if !is_open && scissor.is_none() {
+			let mut pending_clear = PendingClear { target, colors: [None; MAXIMUM_COLOR_ATTACHMENT_COUNT], depth: depth.take(), stencil: None };
+			if mask.color == [true; 4] {
+				pending_clear.colors = std::mem::take(&mut colors);
+			}
+			if mask.stencil == u8::MAX {
+				pending_clear.stencil = stencil.take();
+			}
+			if pending_clear.depth.is_some() || pending_clear.stencil.is_some() || pending_clear.colors.iter().any(|color| color.is_some()) {
+				if pass.open_pass.is_some() || pass.pending_clear.is_some_and(|previous_clear| previous_clear.target != target) {
+					self.settle_pass(&mut pass);
+				}
+				if let Some(previous_clear) = &pass.pending_clear {
+					for (color, previous_color) in pending_clear.colors.iter_mut().zip(previous_clear.colors) {
+						*color = color.or(previous_color);
+					}
+					pending_clear.depth = pending_clear.depth.or(previous_clear.depth);
+					pending_clear.stencil = pending_clear.stencil.or(previous_clear.stencil);
+				}
+				pass.pending_clear = Some(pending_clear);
+			}
+		}
+		if depth.is_none() && stencil.is_none() && colors.iter().all(|color| color.is_none()) {
+			return;
+		}
+		self.open_pass(&mut pass, target);
+		// 가위가 없으면 어느 판보다도 큰 네모다. (장치가 판 밖을 자른다)
+		let rect = scissor.unwrap_or_else(|| {
+			let [width, height] = self.device.get_limits().maximum_viewport_size.map(|size| size as i32);
+			[0, 0, width, height]
+		});
+		self.device.clear_rect(rect, &colors, mask.color, depth, stencil.map(|stencil| (stencil, mask.stencil)));
+	}
+
+	//==============================================================================
+	/// 유니폼 쓰기. (지금 쓰는 프로그램에, 자리나 프로그램이 없으면 GL 처럼 무시한다)
+	//==============================================================================
+	pub(crate) fn write_uniform(&self, gl: &GlContext, location: Option<&GlUniformLocation>, value: UniformValue) {
+		let draw_context = self.get_draw_context();
+		let (Some(location), Some(program)) = (location, installed::read_program(gl)) else {
+			return;
+		};
+		if let UniformValue::Int(1, values) = value {
+			draw_context.note_integer_uniform(program, location, values);
+		}
+		self.device.write_uniform(program, location, value);
+	}
+
+	//==============================================================================
+	/// 그리기. (패스를 열고, 바뀐 것을 넘기고, 그린다)
+	/// - 프로그램이나 정점 묶음이 없으면 GL 의 코어 프로필처럼 그리지 않는다.
+	///
+	/// # 인자
+	/// - `gl`: 이 장치를 든 컨텍스트.
+	/// - `function_name`: 부른 GL 함수의 이름. (멈출 때 말한다)
+	/// - `mode`: 도형의 GL 값.
+	/// - `draw_call`: 그리기.
+	/// - `index_format`: 색인으로 그리면 GL 함수가 받은 색인의 폭.
+	//==============================================================================
+	pub(crate) fn draw(&self, gl: &GlContext, function_name: &str, mode: u32, draw_call: &DrawCall, index_format: Option<IndexFormat>) {
+		let draw_context = self.get_draw_context();
+		let (Some(program), Some(vertex_input)) = (installed::read_program(gl), installed::read_vertex_input(gl)) else {
+			return;
+		};
+		if index_format.is_some() && index_format != draw_context.find_index_format(vertex_input) {
+			panic!("GlContext::{}: 정점 묶음의 색인은 {:?} 인데 {:?} 로 그리려 합니다.", function_name, draw_context.find_index_format(vertex_input), index_format);
+		}
+		let mut pass = draw_context.pass.borrow_mut();
+		self.open_pass(&mut pass, installed::read_draw_target(gl));
+		let changed_mask = draw_context.changed_mask.get();
+		if changed_mask != 0 || pass.draw_state.is_none_or(|(drawn_mode, _)| drawn_mode != mode) {
+			self.hand_over(gl, &mut pass, function_name, changed_mask, mode, program, vertex_input);
+			draw_context.changed_mask.set(0);
+		}
+		self.device.draw(draw_call);
+	}
+
+	//==============================================================================
+	/// 바뀐 것 넘기기. (이 패스에 넘긴 것과 다른 것만)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn hand_over(&self, gl: &GlContext, pass: &mut PassMemory, function_name: &str, changed_mask: u32, mode: u32, program: ProgramHandle, vertex_input: VertexInputHandle) {
+		let device: &dyn GraphicsDevice = &**self.device;
+		let draw_context = &self.draw_context;
+		let Some(OpenPass { signature, .. }) = pass.open_pass else {
+			unreachable!("패스를 연 뒤에 부른다");
+		};
+
+		// 파이프라인.
+		let draw_state = match pass.draw_state {
+			Some((drawn_mode, draw_state)) if drawn_mode == mode && changed_mask & CHANGED_FIXED_STATE == 0 => {
+				draw_state
+			}
+			_ => {
+				if draw_context.read_depth_range() != [0.0, 1.0] {
+					gl.stop_opengl_only("depth_range", "(처음 값이 아닌 깊이 범위로 그리기)");
+				}
+				let draw_state = read_draw_state(gl, mode, &signature).unwrap_or_else(|error| panic!("GlContext::{}: 그래픽 장치 '{}' 로 넘길 수 없는 상태입니다. {}", function_name, device.get_name(), error));
+				pass.draw_state = Some((mode, draw_state));
+				draw_state
+			}
+		};
+		if changed_mask & CHANGED_VERTEX_INPUT != 0 {
+			pass.vertex_layout = device.read_vertex_layout(vertex_input);
+		}
+		let pipeline = PipelineDescriptor { program, vertex_layout: pass.vertex_layout, state: draw_state.state, target: signature };
+		let handed = &mut pass.handed;
+		if handed.pipeline != Some(pipeline) {
+			if let Err(error) = device.set_pipeline(&pipeline) {
+				panic!("GlContext::{}: 파이프라인을 짓지 못했습니다. {}", function_name, error);
+			}
+			handed.pipeline = Some(pipeline);
+		}
+		if draw_state.state.stencil.is_some() && handed.stencil_reference != draw_state.stencil_reference {
+			handed.stencil_reference = draw_state.stencil_reference;
+			device.set_stencil_reference(draw_state.stencil_reference);
+		}
+		if draw_state.state.blend.is_some_and(|blend| blend.uses_blend_color()) && handed.blend_color != draw_state.blend_color {
+			handed.blend_color = draw_state.blend_color;
+			device.set_blend_color(draw_state.blend_color);
+		}
+
+		// 묶음.
+		if handed.vertex_input != Some(vertex_input) {
+			handed.vertex_input = Some(vertex_input);
+			device.set_vertex_input(Some(vertex_input));
+		}
+		let mut binding = draw_context.binding.borrow_mut();
+		if changed_mask & CHANGED_PROGRAM != 0 && binding.mixed_unit_count > 0 {
+			// 프로그램이 바뀌면 같은 유닛에서 다른 꼴을 읽을 수 있다.
+			for unit in 0..binding.unit_list.len() {
+				if binding.unit_list[unit].is_mixed() {
+					draw_context.mark_unit_changed(&mut binding, unit as u32);
+				}
+			}
+		}
+		let BindingMemory { unit_list, changed_unit_list, uniform_block_list, changed_block_list, constant_attribute_list, changed_attribute_list, .. } = &mut *binding;
+		for unit in changed_unit_list.drain(..) {
+			let unit_binding = &mut unit_list[unit as usize];
+			unit_binding.is_changed = false;
+			let sampler_shape_index = if unit_binding.is_mixed() { draw_context.find_sampler_shape_index(device, program, unit) } else { None };
+			let texture = match sampler_shape_index {
+				// 읽는 꼴의 것이 묶여 있지 않으면 비운다. (GL 은 빈 유닛을 읽어 검정이다)
+				Some(shape_index) => unit_binding.texture_list[shape_index],
+				None => unit_binding.texture_list[unit_binding.last_shape_index].or_else(|| unit_binding.texture_list.iter().flatten().next().copied()),
+			};
+			let choice = (texture, unit_binding.sampler);
+			let slot = grow_slot(&mut handed.texture_list, unit);
+			if *slot != Some(choice) {
+				*slot = Some(choice);
+				device.set_texture(unit, choice.0, choice.1);
+				if let Some(texture) = choice.0 {
+					pass.read_texture_set.insert(texture);
+				}
+			}
+		}
+		for index in changed_block_list.drain(..) {
+			let Some(GlUniformBlockBinding { buffer: Some(buffer), byte_range }) = uniform_block_list[index as usize] else {
+				continue;
+			};
+			let choice = (buffer, byte_range.map(|(byte_offset, byte_count)| (byte_offset as usize, byte_count as usize)));
+			let slot = grow_slot(&mut handed.uniform_block_list, index);
+			if *slot != Some(choice) {
+				*slot = Some(choice);
+				device.set_uniform_buffer(index, choice.0, choice.1);
+			}
+		}
+		for location in changed_attribute_list.drain(..) {
+			let Some(value) = constant_attribute_list[location as usize] else {
+				continue;
+			};
+			let slot = grow_slot(&mut handed.constant_attribute_list, location);
+			if *slot != Some(value) {
+				*slot = Some(value);
+				device.set_constant_attribute(location, value);
+			}
+		}
+
+		// 뷰포트와 가위.
+		if changed_mask & CHANGED_VIEWPORT != 0 {
+			let viewport = installed::read_viewport(gl);
+			if handed.viewport != Some(viewport) {
+				handed.viewport = Some(viewport);
+				device.set_viewport(viewport);
+			}
+		}
+		if changed_mask & CHANGED_SCISSOR != 0 {
+			let scissor = installed::read_scissor(gl);
+			if handed.scissor != scissor {
+				handed.scissor = scissor;
+				device.set_scissor(scissor);
+			}
+		}
 	}
 }

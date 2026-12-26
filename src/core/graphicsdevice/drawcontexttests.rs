@@ -12,7 +12,7 @@ use std::rc::Rc;
 //==============================================================================
 /// 지금 길의 컨텍스트. (상태 캐시를 건다)
 //==============================================================================
-fn create_direct() -> Rc<GlContext> {
+pub(super) fn create_direct() -> Rc<GlContext> {
 	let gl = glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
 	glstatecache::attach(&gl);
 	gl
@@ -21,7 +21,7 @@ fn create_direct() -> Rc<GlContext> {
 //==============================================================================
 /// OpenGL 장치를 끼운 컨텍스트.
 //==============================================================================
-fn create_installed() -> Rc<GlContext> {
+pub(super) fn create_installed() -> Rc<GlContext> {
 	let context = glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트를 짓지 못함");
 	GlContext::new_installed(Box::new(GlDevice::new(context)), [0, 0])
 }
@@ -29,13 +29,13 @@ fn create_installed() -> Rc<GlContext> {
 //==============================================================================
 /// 되풀이되는 난수. (씨앗이 같으면 같은 줄이다)
 //==============================================================================
-struct NumberSequence(u64);
+pub(super) struct NumberSequence(pub(super) u64);
 
 impl NumberSequence {
 	//==============================================================================
 	/// 0 부터 count 앞까지의 수 하나.
 	//==============================================================================
-	fn read(&mut self, count: usize) -> usize {
+	pub(super) fn read(&mut self, count: usize) -> usize {
 		self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 		((self.0 >> 33) as usize) % count
 	}
@@ -43,14 +43,14 @@ impl NumberSequence {
 	//==============================================================================
 	/// 목록에서 하나 고르기.
 	//==============================================================================
-	fn pick<T: Copy>(&mut self, list: &[T]) -> T {
+	pub(super) fn pick<T: Copy>(&mut self, list: &[T]) -> T {
 		list[self.read(list.len())]
 	}
 
 	//==============================================================================
 	/// 넷에 한 번 None.
 	//==============================================================================
-	fn pick_optional<T: Copy>(&mut self, list: &[T]) -> Option<T> {
+	pub(super) fn pick_optional<T: Copy>(&mut self, list: &[T]) -> Option<T> {
 		if self.read(4) == 0 { None } else { Some(self.pick(list)) }
 	}
 }
@@ -405,7 +405,7 @@ fn installed_memory_answers_like_opengl() {
 //==============================================================================
 /// 멈춘 글. (멈추지 않으면 None)
 //==============================================================================
-fn catch_stop(callback: impl FnOnce()) -> Option<String> {
+pub(super) fn catch_stop(callback: impl FnOnce()) -> Option<String> {
 	let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).err()?;
 	error.downcast_ref::<String>().cloned().or_else(|| error.downcast_ref::<&str>().map(|text| text.to_string()))
 }

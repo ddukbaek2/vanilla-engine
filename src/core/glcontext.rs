@@ -11,9 +11,10 @@
 //!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
-//!   상태 캐시를 거쳐 부른다. 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
+//!   상태 캐시를 거쳐 부른다. 게임이 부르는 이름까지 펼쳐지도록 상태 함수마다 #[inline] 을 단다. (빼면 한 번에 2 ~ 3 ns 늦어진다) 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
 //! - 유니폼(uniform_4_f32, uniform_matrix_4_f32_slice 같은 것)은 이 파일의 유니폼 절에 모아 둔다. 상태 캐시와 상관없지만 OpenGL 이 아닌 장치도 받을 자리다. (GraphicsDevice::write_uniform)
-//! - 그 밖의 것(그리기, 버퍼 채우기, 셰이더 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다)
+//! - 비우기, 그리기, flush, finish 와 묻기 몇(get_uniform_location, get_error 같은 것)도 이 파일에 손으로 둔다. OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단으로 간다.
+//! - 그 밖의 것(버퍼 채우기, 셰이더 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다) 끼운 장치에서는 멈추거나 Err 다.
 //! - 안의 glow::Context 를 꺼내는 공개 길은 없다. (Deref, AsRef 를 두지 않는다) 게임 도움 함수는 `&GlContext` 를 받는다.
 //!   `&glow::Context` 를 받는 함수에는 넘기지 못해(컴파일 오류) 상태 캐시를 건너뛰는 길이 생기지 않는다. 엔진 안의 GL 초기화와 상태 캐시만 crate 안 길로 꺼낸다.
 //! - `use glow::HasContext;` 는 없어도 된다. (있어도 고유 메서드가 골리고, GlContext 는 HasContext 를 구현하지 않는다)
@@ -24,7 +25,7 @@ use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::core::graphicsdevice::drawcontext::InstalledDevice;
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -212,7 +213,7 @@ impl GlContext {
 	#[cfg(not(target_arch = "wasm32"))]
 	#[cfg_attr(not(test), allow(dead_code))]
 	pub(crate) fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
-		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
+		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device, screen_size))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
 	}
 
 	//==============================================================================
@@ -513,6 +514,7 @@ impl GlContext {
 	/// - `parameter`: 설정 이름. (UNPACK_FLIP_Y_WEBGL 같은 것)
 	/// - `value`: 값.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn pixel_store_bool(&self, parameter: u32, value: bool) {
 		unsafe { glstatecache::pixel_store_i32(self, parameter, value as i32) }
 	}
@@ -549,6 +551,7 @@ impl GlContext {
 	/// - `target`: FRAMEBUFFER, DRAW_FRAMEBUFFER, READ_FRAMEBUFFER.
 	/// - `framebuffer`: 묶을 프레임 버퍼. None 이면 기본 프레임 버퍼.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn bind_framebuffer(&self, target: u32, framebuffer: Option<GlFramebuffer>) {
 		unsafe { glstatecache::bind_framebuffer(self, target, framebuffer) }
 	}
@@ -572,6 +575,7 @@ impl GlContext {
 	/// - `width`: 너비. (픽셀)
 	/// - `height`: 높이. (픽셀)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn viewport(&self, x: i32, y: i32, width: i32, height: i32) {
 		unsafe { glstatecache::viewport(self, x, y, width, height) }
 	}
@@ -602,6 +606,7 @@ impl GlContext {
 	/// - `width`: 너비. (픽셀)
 	/// - `height`: 높이. (픽셀)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn scissor(&self, x: i32, y: i32, width: i32, height: i32) {
 		unsafe { glstatecache::scissor(self, x, y, width, height) }
 	}
@@ -629,6 +634,7 @@ impl GlContext {
 	/// # 인자
 	/// - `parameter`: 켤 기능. (BLEND, DEPTH_TEST, SCISSOR_TEST 같은 것)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn enable(&self, parameter: u32) {
 		unsafe { glstatecache::enable(self, parameter) }
 	}
@@ -639,6 +645,7 @@ impl GlContext {
 	/// # 인자
 	/// - `parameter`: 끌 기능. (BLEND, DEPTH_TEST, SCISSOR_TEST 같은 것)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn disable(&self, parameter: u32) {
 		unsafe { glstatecache::disable(self, parameter) }
 	}
@@ -680,6 +687,7 @@ impl GlContext {
 	/// # 돌려줌
 	/// 켜졌으면 true.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn is_enabled(&self, parameter: u32) -> bool {
 		unsafe { glstatecache::is_enabled(self, parameter) }
 	}
@@ -693,6 +701,7 @@ impl GlContext {
 	/// - `blue`: 파랑. (0 ~ 1)
 	/// - `alpha`: 알파. (0 ~ 1)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn clear_color(&self, red: f32, green: f32, blue: f32, alpha: f32) {
 		unsafe { glstatecache::clear_color(self, red, green, blue, alpha) }
 	}
@@ -706,6 +715,7 @@ impl GlContext {
 	/// - `blue`: 파랑을 쓰는지.
 	/// - `alpha`: 알파를 쓰는지.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn color_mask(&self, red: bool, green: bool, blue: bool, alpha: bool) {
 		unsafe { glstatecache::color_mask(self, red, green, blue, alpha) }
 	}
@@ -734,6 +744,7 @@ impl GlContext {
 	/// - `src`: 소스 인자. (SRC_ALPHA 같은 것)
 	/// - `dst`: 대상 인자. (ONE_MINUS_SRC_ALPHA 같은 것)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn blend_func(&self, src: u32, dst: u32) {
 		unsafe { glstatecache::blend_func(self, src, dst) }
 	}
@@ -747,6 +758,7 @@ impl GlContext {
 	/// - `src_alpha`: 알파의 소스 인자.
 	/// - `dst_alpha`: 알파의 대상 인자.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn blend_func_separate(&self, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
 		unsafe { glstatecache::blend_func_separate(self, src_rgb, dst_rgb, src_alpha, dst_alpha) }
 	}
@@ -789,6 +801,7 @@ impl GlContext {
 	/// # 인자
 	/// - `mode`: 섞기 식. (FUNC_ADD, FUNC_SUBTRACT, FUNC_REVERSE_SUBTRACT, MIN, MAX)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn blend_equation(&self, mode: u32) {
 		unsafe { glstatecache::blend_equation(self, mode) }
 	}
@@ -800,6 +813,7 @@ impl GlContext {
 	/// - `mode_rgb`: 색의 섞기 식.
 	/// - `mode_alpha`: 알파의 섞기 식.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn blend_equation_separate(&self, mode_rgb: u32, mode_alpha: u32) {
 		unsafe { glstatecache::blend_equation_separate(self, mode_rgb, mode_alpha) }
 	}
@@ -839,6 +853,7 @@ impl GlContext {
 	/// # 인자
 	/// - `value`: 깊이를 쓰는지.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn depth_mask(&self, value: bool) {
 		unsafe { glstatecache::depth_mask(self, value) }
 	}
@@ -849,6 +864,7 @@ impl GlContext {
 	/// # 인자
 	/// - `func`: 견주기. (NEVER ~ ALWAYS)
 	//==============================================================================
+	#[inline]
 	pub unsafe fn depth_func(&self, func: u32) {
 		unsafe { glstatecache::depth_func(self, func) }
 	}
@@ -861,6 +877,7 @@ impl GlContext {
 	/// - `reference`: 기준값.
 	/// - `mask`: 읽기 마스크.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_func(&self, func: u32, reference: i32, mask: u32) {
 		unsafe { glstatecache::stencil_func(self, func, reference, mask) }
 	}
@@ -874,6 +891,7 @@ impl GlContext {
 	/// - `reference`: 기준값.
 	/// - `mask`: 읽기 마스크.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_func_separate(&self, face: u32, func: u32, reference: i32, mask: u32) {
 		unsafe { glstatecache::stencil_func_separate(self, face, func, reference, mask) }
 	}
@@ -884,6 +902,7 @@ impl GlContext {
 	/// # 인자
 	/// - `mask`: 쓰기 마스크.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_mask(&self, mask: u32) {
 		unsafe { glstatecache::stencil_mask(self, mask) }
 	}
@@ -895,6 +914,7 @@ impl GlContext {
 	/// - `face`: FRONT, BACK, FRONT_AND_BACK.
 	/// - `mask`: 쓰기 마스크.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_mask_separate(&self, face: u32, mask: u32) {
 		unsafe { glstatecache::stencil_mask_separate(self, face, mask) }
 	}
@@ -907,6 +927,7 @@ impl GlContext {
 	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
 	/// - `pass`: 통과했을 때의 연산.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_op(&self, stencil_fail: u32, depth_fail: u32, pass: u32) {
 		unsafe { glstatecache::stencil_op(self, stencil_fail, depth_fail, pass) }
 	}
@@ -920,6 +941,7 @@ impl GlContext {
 	/// - `depth_fail`: 깊이에서 떨어졌을 때의 연산.
 	/// - `pass`: 통과했을 때의 연산.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn stencil_op_separate(&self, face: u32, stencil_fail: u32, depth_fail: u32, pass: u32) {
 		unsafe { glstatecache::stencil_op_separate(self, face, stencil_fail, depth_fail, pass) }
 	}
@@ -930,6 +952,7 @@ impl GlContext {
 	/// # 인자
 	/// - `value`: CW 나 CCW.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn front_face(&self, value: u32) {
 		unsafe { glstatecache::front_face(self, value) }
 	}
@@ -940,6 +963,7 @@ impl GlContext {
 	/// # 인자
 	/// - `value`: FRONT, BACK, FRONT_AND_BACK.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn cull_face(&self, value: u32) {
 		unsafe { glstatecache::cull_face(self, value) }
 	}
@@ -1006,6 +1030,7 @@ impl GlContext {
 	/// # 인자
 	/// - `program`: 쓸 프로그램. None 이면 풀기.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn use_program(&self, program: Option<GlProgram>) {
 		unsafe { glstatecache::use_program(self, program) }
 	}
@@ -1036,6 +1061,7 @@ impl GlContext {
 	/// # 인자
 	/// - `vertex_array`: 묶을 버텍스 어레이. None 이면 풀기.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn bind_vertex_array(&self, vertex_array: Option<GlVertexArray>) {
 		unsafe { glstatecache::bind_vertex_array(self, vertex_array) }
 	}
@@ -1068,6 +1094,7 @@ impl GlContext {
 	/// - `target`: 묶을 대상. (ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER 같은 것)
 	/// - `buffer`: 묶을 버퍼. None 이면 풀기.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn bind_buffer(&self, target: u32, buffer: Option<GlBuffer>) {
 		unsafe { glstatecache::bind_buffer(self, target, buffer) }
 	}
@@ -1141,6 +1168,7 @@ impl GlContext {
 	/// # 인자
 	/// - `unit`: TEXTURE0 + 유닛 번호.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn active_texture(&self, unit: u32) {
 		unsafe { glstatecache::active_texture(self, unit) }
 	}
@@ -1152,6 +1180,7 @@ impl GlContext {
 	/// - `target`: TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_3D, TEXTURE_2D_ARRAY.
 	/// - `texture`: 묶을 텍스처. None 이면 풀기.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn bind_texture(&self, target: u32, texture: Option<GlTexture>) {
 		unsafe { glstatecache::bind_texture(self, target, texture) }
 	}
@@ -1187,6 +1216,7 @@ impl GlContext {
 	/// - `parameter`: 설정 이름. (UNPACK_ALIGNMENT, PACK_ALIGNMENT 같은 것)
 	/// - `value`: 값.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn pixel_store_i32(&self, parameter: u32, value: i32) {
 		unsafe { glstatecache::pixel_store_i32(self, parameter, value) }
 	}
@@ -1200,6 +1230,7 @@ impl GlContext {
 	/// # 돌려줌
 	/// 그 값.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn get_parameter_i32(&self, parameter: u32) -> i32 {
 		unsafe { glstatecache::get_parameter_i32(self, parameter) }
 	}
@@ -1213,6 +1244,7 @@ impl GlContext {
 	/// # 돌려줌
 	/// 그 값.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn get_parameter_bool(&self, parameter: u32) -> bool {
 		unsafe { glstatecache::get_parameter_bool(self, parameter) }
 	}
@@ -1226,6 +1258,7 @@ impl GlContext {
 	/// # 돌려줌
 	/// 그 값들.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn get_parameter_bool_array<const N: usize>(&self, parameter: u32) -> [bool; N] {
 		unsafe { glstatecache::get_parameter_bool_array::<N>(self, parameter) }
 	}
@@ -1237,6 +1270,7 @@ impl GlContext {
 	/// - `parameter`: 읽을 값.
 	/// - `out`: 값을 받을 자리.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn get_parameter_i32_slice(&self, parameter: u32, out: &mut [i32]) {
 		unsafe { glstatecache::get_parameter_i32_slice(self, parameter, out) }
 	}
@@ -1248,6 +1282,7 @@ impl GlContext {
 	/// - `parameter`: 읽을 값.
 	/// - `out`: 값을 받을 자리.
 	//==============================================================================
+	#[inline]
 	pub unsafe fn get_parameter_f32_slice(&self, parameter: u32, out: &mut [f32]) {
 		unsafe { glstatecache::get_parameter_f32_slice(self, parameter, out) }
 	}
@@ -1282,6 +1317,9 @@ impl GlContext {
 	/// - `pixels`: 받을 자리.
 	//==============================================================================
 	pub unsafe fn read_pixels(&self, x: i32, y: i32, width: i32, height: i32, format: u32, gltype: u32, pixels: glow::PixelPackData) {
+		if self.find_installed().is_some() {
+			return self.read_installed_pixels([x, y, width, height], format, gltype, pixels);
+		}
 		unsafe { glstatecache::with_screen_read(self, x, y, width, height, || self.read_opengl("read_pixels").read_pixels(x, y, width, height, format, gltype, pixels)) }
 	}
 
@@ -1562,6 +1600,7 @@ impl GlContext {
 				self.note_opengl_upload(device, texture);
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_texture_write(texture);
 				installed_device.get_device().write_texture(texture, region, format, bytes, row_byte_count);
 				installed::note_texture_used(self, texture);
 			}
@@ -1584,6 +1623,7 @@ impl GlContext {
 			DeviceRoute::Installed(installed_device) => {
 				installed_device.get_device().set_texture_sampler(texture, sampler);
 				installed::note_texture_used(self, texture);
+				installed_device.get_draw_context().note_texture_sampler_changed(texture);
 			}
 		}
 	}
@@ -1604,6 +1644,7 @@ impl GlContext {
 				}
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_command();
 				installed_device.get_device().generate_mipmap(texture);
 				installed::note_texture_used(self, texture);
 				if let (true, Some(shape_index)) = (gpumemorytracker::is_enabled(), installed_device.get_draw_context().find_texture_shape_index(texture)) {
@@ -1627,6 +1668,7 @@ impl GlContext {
 				glstatecache::note_texture_deleted(self, texture);
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_attachment_delete(&RenderTargetAttachment::new_plane(texture));
 				installed_device.get_device().delete_texture(texture);
 				installed_device.get_draw_context().note_texture_deleted(texture);
 			}
@@ -1863,6 +1905,7 @@ impl GlContext {
 				bytes
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_command();
 				let bytes = installed_device.get_device().read_buffer(buffer);
 				installed::note_buffer_used(self, buffer);
 				bytes
@@ -2124,6 +2167,7 @@ impl GlContext {
 				device.delete_surface(surface);
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_attachment_delete(&RenderTargetAttachment::Surface(surface));
 				installed_device.get_device().delete_surface(surface);
 			}
 		}
@@ -2200,7 +2244,9 @@ impl GlContext {
 				}
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_target_change(render_target);
 				installed_device.get_device().set_render_target_view(render_target, attachment_index, view);
+				installed_device.get_draw_context().note_target_view_changed(render_target, attachment_index, view);
 				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, Some(render_target));
 			}
 		}
@@ -2303,6 +2349,7 @@ impl GlContext {
 				glstatecache::note_framebuffer_deleted(self, render_target);
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_target_change(render_target);
 				installed_device.get_device().delete_render_target(render_target);
 				installed_device.get_draw_context().note_target_deleted(render_target);
 				installed::note_render_target_deleted(self, render_target);
@@ -2523,8 +2570,19 @@ impl GlContext {
 					glstatecache::note_draw_buffers(self, Some(descriptor.target), GlDrawBufferList::new_enabled(color_count));
 				}
 			}
-			DeviceRoute::Installed(_) => {
-				self.stop_opengl_only("blit_framebuffer", "");
+			DeviceRoute::Installed(installed_device) => {
+				installed::bind_framebuffer(self, glow::READ_FRAMEBUFFER, descriptor.source);
+				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, descriptor.target);
+				installed_device.prepare_command();
+				let color_count = installed_device.get_draw_context().read_color_count(descriptor.target).max(descriptor.target_attachment_index + 1);
+				// 색 판이 하나인 판은 GL 처럼 그릴 색 버퍼를 껐으면 색을 옮기지 않는다. 여럿이면 장치가 고르고, 옮긴 뒤 모두 켜 둔다.
+				let is_color = descriptor.is_color && (color_count > 1 || glstatecache::read_draw_buffers(self).0[0] != glow::NONE);
+				if let Some(clipped_descriptor) = self.clip_installed_blit(descriptor).filter(|_| is_color || descriptor.is_depth || descriptor.is_stencil) {
+					installed_device.get_device().blit(&BlitDescriptor { is_color, ..clipped_descriptor });
+				}
+				if descriptor.is_color && color_count > 1 {
+					installed::note_draw_buffers(self, descriptor.target, color_count);
+				}
 			}
 		}
 	}
@@ -2547,8 +2605,11 @@ impl GlContext {
 				}
 				glstatecache::note_texture_bound(self, device.read_texture_target(texture), Some(texture));
 			}
-			DeviceRoute::Installed(_) => {
-				self.stop_opengl_only("copy_tex_sub_image_2d", "");
+			DeviceRoute::Installed(installed_device) => {
+				let source = self.resolve_installed_source(source, [source_origin[0], source_origin[1], region.size[0] as i32, region.size[1] as i32]);
+				installed_device.prepare_command();
+				installed_device.get_device().copy_target_to_texture(source, source_origin, texture, region);
+				installed::note_texture_used(self, texture);
 			}
 		}
 	}
@@ -2577,10 +2638,68 @@ impl GlContext {
 				}
 				result
 			}
-			DeviceRoute::Installed(_) => {
-				self.stop_opengl_only("read_pixels", "")
+			DeviceRoute::Installed(installed_device) => {
+				let is_current = source == ReadSource::Current;
+				let source = self.resolve_installed_source(source, rect);
+				let draw_context = installed_device.get_draw_context();
+				// 판을 골라 읽으면 그 색 판이고, 묶인 것을 읽으면 read_buffer 로 고른 색 판이다.
+				let is_chosen = attachment_index > 0 || (!is_current && draw_context.read_color_count(source) > 1);
+				let attachment_index = if is_chosen { attachment_index } else { draw_context.read_read_attachment(source) };
+				installed_device.prepare_command();
+				installed_device.get_device().read_target(source, attachment_index, rect, format, bytes)
 			}
 		}
+	}
+
+	//==============================================================================
+	/// 끼운 장치로 옮길 네모를 가위로 자르기. (GL 의 옮기기는 가위에 걸린다)
+	/// - 크기를 바꾸지 않는 옮기기는 대상의 네모를 가위로 자르고 원본도 같은 만큼 자른다. 크기를 바꾸거나 뒤집는 옮기기를 가위가 자르면, 가장자리의 거르기를 같게 할 수 없어 멈춘다.
+	///
+	/// # 돌려줌
+	/// 옮길 것. (남는 것이 없으면 None)
+	//==============================================================================
+	fn clip_installed_blit(&self, descriptor: &BlitDescriptor) -> Option<BlitDescriptor> {
+		let Some([scissor_left, scissor_bottom, scissor_width, scissor_height]) = installed::read_scissor(self) else {
+			return Some(*descriptor);
+		};
+		let [left, bottom, right, top] = descriptor.target_rect;
+		let clipped_rect = [left.max(scissor_left), bottom.max(scissor_bottom), right.min(scissor_left + scissor_width), top.min(scissor_bottom + scissor_height)];
+		if clipped_rect == descriptor.target_rect {
+			return Some(*descriptor);
+		}
+		let [source_left, source_bottom, source_right, source_top] = descriptor.source_rect;
+		if left > right || bottom > top || [source_right - source_left, source_top - source_bottom] != [right - left, top - bottom] {
+			self.stop_opengl_only("blit_framebuffer", "(크기를 바꾸는 옮기기를 가위로 자르기)");
+		}
+		if clipped_rect[0] >= clipped_rect[2] || clipped_rect[1] >= clipped_rect[3] {
+			return None;
+		}
+		let shift = [source_left - left, source_bottom - bottom];
+		Some(BlitDescriptor { source_rect: [clipped_rect[0] + shift[0], clipped_rect[1] + shift[1], clipped_rect[2] + shift[0], clipped_rect[3] + shift[1]], target_rect: clipped_rect, ..*descriptor })
+	}
+
+	//==============================================================================
+	/// 끼운 장치에서 읽을 판 정하기. (읽기에 묶고, 엔진 화면 판이 멀티샘플이면 그 네모를 풀어 푼 판을 준다)
+	///
+	/// # 인자
+	/// - `source`: 원본.
+	/// - `rect`: 읽을 네모. (왼쪽, 아래, 가로, 세로)
+	///
+	/// # 돌려줌
+	/// 장치에 줄 판. (None 이면 화면)
+	//==============================================================================
+	fn resolve_installed_source(&self, source: ReadSource, rect: [i32; 4]) -> Option<GlFramebuffer> {
+		match source {
+			ReadSource::Current => {
+			}
+			ReadSource::Target(render_target) => {
+				installed::bind_framebuffer(self, glow::READ_FRAMEBUFFER, render_target.or_else(|| glstatecache::read_screen_framebuffer(self)));
+			}
+			ReadSource::Canvas => {
+				installed::bind_framebuffer(self, glow::READ_FRAMEBUFFER, None);
+			}
+		}
+		glstatecache::resolve_bound_screen(self, rect[0], rect[1], rect[2], rect[3]).or_else(|| installed::read_read_target(self))
 	}
 
 	//==============================================================================
@@ -2816,6 +2935,7 @@ impl GlContext {
 				GraphicsDevice::flush(device);
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_command();
 				installed_device.get_device().flush();
 			}
 		}
@@ -3322,6 +3442,254 @@ impl GlContext {
 }
 
 //==============================================================================
+// 비우기와 그리기. (OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단이 패스와 파이프라인으로 바꾼다)
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `mask`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear(&self, mask: u32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::clear(self, mask);
+		};
+		unsafe { context.clear(mask) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `draw_buffer`: glow 의 같은 인자.
+	/// - `values`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_buffer_i32_slice(&self, target: u32, draw_buffer: u32, values: &[i32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.clear_installed_buffer(target, draw_buffer, std::array::from_fn(|index| values.get(index).map_or(0.0, |value| *value as f32)), values.first().copied());
+		};
+		unsafe { context.clear_buffer_i32_slice(target, draw_buffer, values) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `draw_buffer`: glow 의 같은 인자.
+	/// - `values`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_buffer_u32_slice(&self, target: u32, draw_buffer: u32, values: &[u32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.clear_installed_buffer(target, draw_buffer, std::array::from_fn(|index| values.get(index).map_or(0.0, |value| *value as f32)), None);
+		};
+		unsafe { context.clear_buffer_u32_slice(target, draw_buffer, values) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `draw_buffer`: glow 의 같은 인자.
+	/// - `values`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_buffer_f32_slice(&self, target: u32, draw_buffer: u32, values: &[f32]) {
+		let Some(context) = self.find_opengl() else {
+			return self.clear_installed_buffer(target, draw_buffer, std::array::from_fn(|index| values.get(index).copied().unwrap_or(0.0)), None);
+		};
+		unsafe { context.clear_buffer_f32_slice(target, draw_buffer, values) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `draw_buffer`: glow 의 같은 인자.
+	/// - `depth`: glow 의 같은 인자.
+	/// - `stencil`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn clear_buffer_depth_stencil(&self, target: u32, draw_buffer: u32, depth: f32, stencil: i32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::clear_depth_stencil_buffer(self, Some(depth), Some(stencil));
+		};
+		unsafe { context.clear_buffer_depth_stencil(target, draw_buffer, depth, stencil) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `mode`: glow 의 같은 인자.
+	/// - `first`: glow 의 같은 인자.
+	/// - `count`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn draw_arrays(&self, mode: u32, first: i32, count: i32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::draw_arrays(self, "draw_arrays", mode, first, count, 1);
+		};
+		unsafe { context.draw_arrays(mode, first, count) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `mode`: glow 의 같은 인자.
+	/// - `first`: glow 의 같은 인자.
+	/// - `count`: glow 의 같은 인자.
+	/// - `instance_count`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn draw_arrays_instanced(&self, mode: u32, first: i32, count: i32, instance_count: i32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::draw_arrays(self, "draw_arrays_instanced", mode, first, count, instance_count);
+		};
+		unsafe { context.draw_arrays_instanced(mode, first, count, instance_count) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `mode`: glow 의 같은 인자.
+	/// - `count`: glow 의 같은 인자.
+	/// - `element_type`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn draw_elements(&self, mode: u32, count: i32, element_type: u32, offset: i32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::draw_elements(self, "draw_elements", mode, count, element_type, offset, 1);
+		};
+		unsafe { context.draw_elements(mode, count, element_type, offset) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `mode`: glow 의 같은 인자.
+	/// - `count`: glow 의 같은 인자.
+	/// - `element_type`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	/// - `instance_count`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn draw_elements_instanced(&self, mode: u32, count: i32, element_type: u32, offset: i32, instance_count: i32) {
+		let Some(context) = self.find_opengl() else {
+			return installed::draw_elements(self, "draw_elements_instanced", mode, count, element_type, offset, instance_count);
+		};
+		unsafe { context.draw_elements_instanced(mode, count, element_type, offset, instance_count) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	//==============================================================================
+	#[inline]
+	pub unsafe fn flush(&self) {
+		self.flush_device();
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	//==============================================================================
+	#[inline]
+	pub unsafe fn finish(&self) {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				device.wait_idle();
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_command();
+				installed_device.get_device().wait_idle();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 장치에서 glClearBuffer 의 대상 하나 비우기. (색 판, 깊이, 스텐실, 받지 않는 짝이면 GL 처럼 무시한다)
+	///
+	/// # 인자
+	/// - `target`: 대상. (COLOR, DEPTH, STENCIL)
+	/// - `draw_buffer`: 그릴 색 버퍼의 번호. (깊이와 스텐실은 0)
+	/// - `values`: 색이나 깊이. (정수는 실수로 옮긴 것)
+	/// - `stencil`: 정수로 받은 첫 값. (스텐실에 쓴다)
+	//==============================================================================
+	fn clear_installed_buffer(&self, target: u32, draw_buffer: u32, values: [f32; 4], stencil: Option<i32>) {
+		match (target, draw_buffer, stencil) {
+			(glow::COLOR, _, _) => {
+				installed::clear_color_buffer(self, draw_buffer, values);
+			}
+			(glow::DEPTH, 0, None) => {
+				installed::clear_depth_stencil_buffer(self, Some(values[0]), None);
+			}
+			(glow::STENCIL, 0, Some(stencil)) => {
+				installed::clear_depth_stencil_buffer(self, None, Some(stencil));
+			}
+			_ => {
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 장치에서 읽기에 묶인 판의 화소 읽기. (행의 맞춤은 PACK_ALIGNMENT 를 따른다)
+	///
+	/// # 인자
+	/// - `rect`: 네모. (왼쪽, 아래, 가로, 세로)
+	/// - `format`, `component_type`: 받을 바이트의 GL 형식. (장치의 색 형식에 짝이 있는 것만)
+	/// - `pixels`: 받을 자리. (바이트 조각만, 픽셀 버퍼는 되지 않는다)
+	//==============================================================================
+	fn read_installed_pixels(&self, rect: [i32; 4], format: u32, component_type: u32, pixels: glow::PixelPackData) {
+		let (Some(texture_format), glow::PixelPackData::Slice(Some(bytes))) = (gldevice::find_pixel_format(format, component_type), pixels) else {
+			self.stop_opengl_only("read_pixels", &format!("(형식 0x{:X}, 0x{:X})", format, component_type));
+		};
+		let [_, _, width, height] = rect.map(|length| length.max(0) as usize);
+		let row_byte_count = texture_format.compute_row_byte_count(width as u32);
+		let aligned_row_byte_count = row_byte_count.next_multiple_of(unsafe { self.get_parameter_i32(glow::PACK_ALIGNMENT) } as usize);
+		let mut tight_bytes = vec![0u8; row_byte_count * height];
+		if let Err(error) = self.read_device_target(ReadSource::Current, 0, rect, texture_format, &mut tight_bytes) {
+			panic!("{}", error);
+		}
+		for (row, tight_row) in tight_bytes.chunks_exact(row_byte_count.max(1)).enumerate() {
+			bytes[row * aligned_row_byte_count..row * aligned_row_byte_count + row_byte_count].copy_from_slice(tight_row);
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 열기. (플랫폼의 프레임 고리가 프레임 머리에 부른다, OpenGL 은 하는 일이 없다)
+	///
+	/// # 인자
+	/// - `screen_size`: 화면의 가로와 세로. (픽셀)
+	//==============================================================================
+	#[cfg_attr(any(target_arch = "wasm32", not(test)), allow(dead_code))]
+	pub(crate) fn begin_device_frame(&self, screen_size: [u32; 2]) {
+		if let Some(installed_device) = self.find_installed() {
+			installed_device.begin_frame(screen_size);
+		}
+	}
+
+	//==============================================================================
+	/// 프레임 닫기. (플랫폼의 프레임 고리가 화면을 넘기기 앞에 부른다, OpenGL 은 하는 일이 없다)
+	//==============================================================================
+	#[cfg_attr(any(target_arch = "wasm32", not(test)), allow(dead_code))]
+	pub(crate) fn end_device_frame(&self) {
+		if let Some(installed_device) = self.find_installed() {
+			installed_device.end_frame();
+		}
+	}
+}
+
+//==============================================================================
 // 유니폼. (엔진과 게임이 같이 부른다, 쓰는 중인 프로그램에 쓴다, f64 를 받는 uniform_1_f64 같은 것은 core/gluniform.rs 가 f32 로 줄여 이 함수를 부른다)
 // - OpenGL 장치는 같은 이름의 GL 함수를 그대로 부른다. 그리기마다 여러 번 도는 길이라 장치의 표를 찾거나 값을 싸지 않는다. (웹에서 uniform1f 를 uniform1fv 로 바꾸면 부를 때마다 배열을 짓는다)
 // - 다른 장치는 GraphicsDevice::write_uniform 으로 받는다. 지금은 장치가 하나라 그 갈래가 없고, 장치를 끼울 때 이 절의 함수에만 붙인다.
@@ -3340,7 +3708,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_1_i32(&self, location: Option<&glow::UniformLocation>, x: i32) {
-		unsafe { self.read_opengl("uniform_1_i32").uniform_1_i32(location, x) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(1, &[x]));
+		};
+		unsafe { context.uniform_1_i32(location, x) }
 	}
 
 	//==============================================================================
@@ -3353,7 +3724,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_2_i32(&self, location: Option<&glow::UniformLocation>, x: i32, y: i32) {
-		unsafe { self.read_opengl("uniform_2_i32").uniform_2_i32(location, x, y) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(2, &[x, y]));
+		};
+		unsafe { context.uniform_2_i32(location, x, y) }
 	}
 
 	//==============================================================================
@@ -3367,7 +3741,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_3_i32(&self, location: Option<&glow::UniformLocation>, x: i32, y: i32, z: i32) {
-		unsafe { self.read_opengl("uniform_3_i32").uniform_3_i32(location, x, y, z) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(3, &[x, y, z]));
+		};
+		unsafe { context.uniform_3_i32(location, x, y, z) }
 	}
 
 	//==============================================================================
@@ -3382,7 +3759,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_4_i32(&self, location: Option<&glow::UniformLocation>, x: i32, y: i32, z: i32, w: i32) {
-		unsafe { self.read_opengl("uniform_4_i32").uniform_4_i32(location, x, y, z, w) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(4, &[x, y, z, w]));
+		};
+		unsafe { context.uniform_4_i32(location, x, y, z, w) }
 	}
 
 	//==============================================================================
@@ -3394,7 +3774,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_1_i32_slice(&self, location: Option<&glow::UniformLocation>, v: &[i32]) {
-		unsafe { self.read_opengl("uniform_1_i32_slice").uniform_1_i32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(1, v));
+		};
+		unsafe { context.uniform_1_i32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3406,7 +3789,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_2_i32_slice(&self, location: Option<&glow::UniformLocation>, v: &[i32]) {
-		unsafe { self.read_opengl("uniform_2_i32_slice").uniform_2_i32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(2, v));
+		};
+		unsafe { context.uniform_2_i32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3418,7 +3804,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_3_i32_slice(&self, location: Option<&glow::UniformLocation>, v: &[i32]) {
-		unsafe { self.read_opengl("uniform_3_i32_slice").uniform_3_i32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(3, v));
+		};
+		unsafe { context.uniform_3_i32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3430,7 +3819,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_4_i32_slice(&self, location: Option<&glow::UniformLocation>, v: &[i32]) {
-		unsafe { self.read_opengl("uniform_4_i32_slice").uniform_4_i32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Int(4, v));
+		};
+		unsafe { context.uniform_4_i32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3442,7 +3834,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_1_f32(&self, location: Option<&glow::UniformLocation>, x: f32) {
-		unsafe { self.read_opengl("uniform_1_f32").uniform_1_f32(location, x) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(1, &[x]));
+		};
+		unsafe { context.uniform_1_f32(location, x) }
 	}
 
 	//==============================================================================
@@ -3455,7 +3850,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_2_f32(&self, location: Option<&glow::UniformLocation>, x: f32, y: f32) {
-		unsafe { self.read_opengl("uniform_2_f32").uniform_2_f32(location, x, y) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(2, &[x, y]));
+		};
+		unsafe { context.uniform_2_f32(location, x, y) }
 	}
 
 	//==============================================================================
@@ -3469,7 +3867,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_3_f32(&self, location: Option<&glow::UniformLocation>, x: f32, y: f32, z: f32) {
-		unsafe { self.read_opengl("uniform_3_f32").uniform_3_f32(location, x, y, z) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(3, &[x, y, z]));
+		};
+		unsafe { context.uniform_3_f32(location, x, y, z) }
 	}
 
 	//==============================================================================
@@ -3484,7 +3885,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_4_f32(&self, location: Option<&glow::UniformLocation>, x: f32, y: f32, z: f32, w: f32) {
-		unsafe { self.read_opengl("uniform_4_f32").uniform_4_f32(location, x, y, z, w) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(4, &[x, y, z, w]));
+		};
+		unsafe { context.uniform_4_f32(location, x, y, z, w) }
 	}
 
 	//==============================================================================
@@ -3496,7 +3900,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_1_f32_slice(&self, location: Option<&glow::UniformLocation>, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_1_f32_slice").uniform_1_f32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(1, v));
+		};
+		unsafe { context.uniform_1_f32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3508,7 +3915,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_2_f32_slice(&self, location: Option<&glow::UniformLocation>, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_2_f32_slice").uniform_2_f32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(2, v));
+		};
+		unsafe { context.uniform_2_f32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3520,7 +3930,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_3_f32_slice(&self, location: Option<&glow::UniformLocation>, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_3_f32_slice").uniform_3_f32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(3, v));
+		};
+		unsafe { context.uniform_3_f32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3532,7 +3945,10 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_4_f32_slice(&self, location: Option<&glow::UniformLocation>, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_4_f32_slice").uniform_4_f32_slice(location, v) }
+		let Some(context) = self.find_opengl() else {
+			return self.expect_installed().write_uniform(self, location, UniformValue::Float(4, v));
+		};
+		unsafe { context.uniform_4_f32_slice(location, v) }
 	}
 
 	//==============================================================================
@@ -3545,7 +3961,13 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_matrix_3_f32_slice(&self, location: Option<&glow::UniformLocation>, transpose: bool, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_matrix_3_f32_slice").uniform_matrix_3_f32_slice(location, transpose, v) }
+		let Some(context) = self.find_opengl() else {
+			if transpose {
+				self.stop_opengl_only("uniform_matrix_3_f32_slice", "(transpose)");
+			}
+			return self.expect_installed().write_uniform(self, location, UniformValue::Matrix3(v));
+		};
+		unsafe { context.uniform_matrix_3_f32_slice(location, transpose, v) }
 	}
 
 	//==============================================================================
@@ -3558,7 +3980,13 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub unsafe fn uniform_matrix_4_f32_slice(&self, location: Option<&glow::UniformLocation>, transpose: bool, v: &[f32]) {
-		unsafe { self.read_opengl("uniform_matrix_4_f32_slice").uniform_matrix_4_f32_slice(location, transpose, v) }
+		let Some(context) = self.find_opengl() else {
+			if transpose {
+				self.stop_opengl_only("uniform_matrix_4_f32_slice", "(transpose)");
+			}
+			return self.expect_installed().write_uniform(self, location, UniformValue::Matrix4(v));
+		};
+		unsafe { context.uniform_matrix_4_f32_slice(location, transpose, v) }
 	}
 }
 
@@ -3581,6 +4009,7 @@ impl GlContext {
 				device.begin_timer(previous_timer)
 			}
 			DeviceRoute::Installed(installed_device) => {
+				installed_device.prepare_frame();
 				installed_device.get_device().begin_timer(previous_timer)
 			}
 		}

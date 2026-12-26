@@ -710,7 +710,6 @@ pub(crate) fn note_draw_buffers(gl: &GlContext, framebuffer: Option<Option<GlFra
 }
 
 /// 지금 그리는 판의 그릴 색 버퍼 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn read_draw_buffers(gl: &GlContext) -> GlDrawBufferList {
 	let Some(context) = gl.find_opengl() else {
@@ -981,7 +980,6 @@ pub(crate) unsafe fn blend_color(gl: &GlContext, red: f32, green: f32, blue: f32
 }
 
 /// 섞기 색 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn read_blend_color(gl: &GlContext) -> [f32; 4] {
 	let Some(context) = gl.find_opengl() else {
@@ -1138,7 +1136,6 @@ pub(crate) unsafe fn polygon_offset(gl: &GlContext, factor: f32, units: f32) {
 }
 
 /// 깊이 밀기의 두 값 읽기. (factor 와 units, 기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn read_polygon_offset(gl: &GlContext) -> [f32; 2] {
 	let Some(context) = gl.find_opengl() else {
@@ -1312,7 +1309,6 @@ pub(crate) unsafe fn apply_stencil_state(gl: &GlContext, stencil_state: &GlStenc
 /// 앞면과 뒷면의 스텐실 견주기, 연산, 쓰기 마스크 읽기. (기억한 값으로 답하고, 모르면 GL 에 한 번 묻고 기억한다)
 /// - GL 은 기준값을 묶인 판의 스텐실 비트로 잘라 답한다. 스텐실이 있는 판이 그리기에 묶였을 때만 부른다.
 /// - 물어서 안 값은 is_stencil_function 같은 견주기에 쓰지 않는다. (두 면을 한 번에 걸 때까지 거짓)
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn read_stencil_faces(gl: &GlContext) -> [GlStencilState; 2] {
 	let Some(context) = gl.find_opengl() else {
@@ -2127,7 +2123,6 @@ pub(crate) unsafe fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 //==============================================================================
 /// 기억한 값으로 답하고, 모르면 물어 적기. (칸이 없으면 물을 때마다 묻는다)
 //==============================================================================
-#[allow(dead_code)]
 #[inline]
 fn remember<T: Copy>(cell: Option<&Cell<Option<T>>>, query: impl FnOnce() -> T) -> T {
 	if let Some(value) = cell.and_then(|cell| cell.get()) {
@@ -2362,25 +2357,23 @@ pub(crate) fn is_screen_framebuffer_bound(gl: &GlContext, target: u32) -> bool {
 	bound_framebuffer == Some(screen_framebuffer)
 }
 
+/// 읽기에 묶인 판이 엔진 화면 판이면 그 영역을 풀기. (푼 판을 준다, 화면 판이 아니거나 풀 것이 없으면 None)
+#[inline]
+pub(crate) fn resolve_bound_screen(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) -> Option<GlFramebuffer> {
+	if !is_screen_framebuffer_bound(gl, glow::READ_FRAMEBUFFER) {
+		return None;
+	}
+	let screen_read_resolver = with_state_cache(gl, |state_cache| state_cache.and_then(|state_cache| state_cache.screen_read_resolver.borrow().clone()));
+	screen_read_resolver.and_then(|screen_read_resolver| screen_read_resolver(gl, x, y, width, height))
+}
+
 /// 화면 판을 읽는 호출 감싸기. (읽기 묶음이 화면 판이면 그 영역을 푼 판을 읽기 묶음으로 두고 부른 뒤 화면 판으로 되돌린다, 아니면 그대로 부른다)
 #[inline]
 pub(crate) unsafe fn with_screen_read<R>(gl: &GlContext, x: i32, y: i32, width: i32, height: i32, read_function: impl FnOnce() -> R) -> R {
-	if !is_screen_framebuffer_bound(gl, glow::READ_FRAMEBUFFER) {
+	let Some(resolve_framebuffer) = resolve_bound_screen(gl, x, y, width, height) else {
 		return read_function();
-	}
+	};
 	let screen_framebuffer = read_screen_framebuffer(gl);
-	let screen_read_resolver = with_state_cache(gl, |state_cache| state_cache.and_then(|state_cache| state_cache.screen_read_resolver.borrow().clone()));
-	let resolve_framebuffer = match screen_read_resolver {
-		Some(screen_read_resolver) => {
-			screen_read_resolver(gl, x, y, width, height)
-		}
-		None => {
-			None
-		}
-	};
-	let Some(resolve_framebuffer) = resolve_framebuffer else {
-		return read_function();
-	};
 	unsafe {
 		bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(resolve_framebuffer));
 	}
@@ -2830,7 +2823,9 @@ pub(crate) fn check_before_draw(gl: &GlContext, draw_name: &str) {
 /// 배열 그리기. (glow draw_arrays)
 #[inline]
 pub(crate) unsafe fn draw_arrays(gl: &GlContext, mode: u32, first: i32, count: i32) {
-	let context = gl.read_opengl("draw_arrays");
+	let Some(context) = gl.find_opengl() else {
+		return installed::draw_arrays(gl, "draw_arrays", mode, first, count, 1);
+	};
 	check_before_draw(gl, "draw_arrays");
 	unsafe {
 		context.draw_arrays(mode, first, count);
@@ -2840,7 +2835,9 @@ pub(crate) unsafe fn draw_arrays(gl: &GlContext, mode: u32, first: i32, count: i
 /// 배열 여럿 그리기. (glow draw_arrays_instanced)
 #[inline]
 pub(crate) unsafe fn draw_arrays_instanced(gl: &GlContext, mode: u32, first: i32, count: i32, instance_count: i32) {
-	let context = gl.read_opengl("draw_arrays_instanced");
+	let Some(context) = gl.find_opengl() else {
+		return installed::draw_arrays(gl, "draw_arrays_instanced", mode, first, count, instance_count);
+	};
 	check_before_draw(gl, "draw_arrays_instanced");
 	unsafe {
 		context.draw_arrays_instanced(mode, first, count, instance_count);
@@ -2850,7 +2847,9 @@ pub(crate) unsafe fn draw_arrays_instanced(gl: &GlContext, mode: u32, first: i32
 /// 인덱스 그리기. (glow draw_elements)
 #[inline]
 pub(crate) unsafe fn draw_elements(gl: &GlContext, mode: u32, count: i32, element_type: u32, offset: i32) {
-	let context = gl.read_opengl("draw_elements");
+	let Some(context) = gl.find_opengl() else {
+		return installed::draw_elements(gl, "draw_elements", mode, count, element_type, offset, 1);
+	};
 	#[cfg(test)]
 	DRAW_RECORD.with(|record| record.borrow_mut().0 += 1);
 	check_before_draw(gl, "draw_elements");
@@ -2874,7 +2873,9 @@ pub(crate) fn take_draw_record() -> (u32, Vec<i32>) {
 /// 인덱스 여럿 그리기. (glow draw_elements_instanced)
 #[inline]
 pub(crate) unsafe fn draw_elements_instanced(gl: &GlContext, mode: u32, count: i32, element_type: u32, offset: i32, instance_count: i32) {
-	let context = gl.read_opengl("draw_elements_instanced");
+	let Some(context) = gl.find_opengl() else {
+		return installed::draw_elements(gl, "draw_elements_instanced", mode, count, element_type, offset, instance_count);
+	};
 	#[cfg(test)]
 	DRAW_RECORD.with(|record| record.borrow_mut().1.push(instance_count));
 	check_before_draw(gl, "draw_elements_instanced");
@@ -2928,10 +2929,16 @@ pub(crate) mod tests {
 			if result != 0 || context.is_null() || CGLSetCurrentContext(context) != 0 {
 				return None;
 			}
-			// RTLD_DEFAULT 는 맥에서 -2.
-			let gl = glow::Context::from_loader_function_cstr(|symbol_name| dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const _);
-			Some(gl)
+			Some(load_current_opengl())
 		}
+	}
+
+	//==============================================================================
+	/// 지금 컨텍스트의 GL 함수 읽기. (같은 컨텍스트를 날것으로 볼 때도 쓴다)
+	//==============================================================================
+	pub(crate) fn load_current_opengl() -> glow::Context {
+		// RTLD_DEFAULT 는 맥에서 -2.
+		unsafe { glow::Context::from_loader_function_cstr(|symbol_name| dlsym(-2isize as *mut c_void, symbol_name.as_ptr()) as *const _) }
 	}
 
 	/// 섞기 쉬운 수. (시험마다 같은 차례)
