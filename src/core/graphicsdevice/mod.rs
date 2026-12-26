@@ -17,6 +17,9 @@ mod drawcontexttests;
 mod drawpasstests;
 pub mod gldevice;
 pub(crate) mod glrenderstate;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(vanilla_external_platform, allow(dead_code))] // 바깥 플랫폼이 이 장치를 고르는 길은 아직 없다.
+pub(crate) mod nulldevice;
 #[cfg(all(test, target_os = "macos"))]
 mod passtests;
 #[cfg(all(test, target_os = "macos"))]
@@ -25,6 +28,8 @@ mod programtests;
 mod rendertargettests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shaderpack;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod shadertext;
 #[cfg(all(test, target_os = "macos"))]
 mod texturetests;
 #[cfg(all(test, target_os = "macos"))]

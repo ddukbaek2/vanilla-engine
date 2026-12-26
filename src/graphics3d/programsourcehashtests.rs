@@ -755,6 +755,9 @@ fn program_source_hash_matches_table() {
 	});
 	let gl_error = unsafe { gl.get_error() };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
+	// 글의 선언을 읽는 것(빈 장치와 검사 장치가 쓴다)이 GL 의 답과 같다.
+	let text_difference_list: Vec<String> = source_table.iter().flat_map(|(name, (vertex_source, fragment_source))| crate::core::graphicsdevice::shadertext::list_opengl_differences(gl, vertex_source, fragment_source).into_iter().map(move |difference| format!("{}: {}", name, difference))).collect();
+	assert!(text_difference_list.is_empty(), "셰이더 글에서 읽은 것이 GL 과 다르다: {}", text_difference_list.join(", "));
 	if let Ok(dump_path) = std::env::var("VANILLA_DUMP_PROGRAM_SOURCE") {
 		let dump_path = std::path::Path::new(&dump_path);
 		std::fs::create_dir_all(dump_path).expect("글 폴더");

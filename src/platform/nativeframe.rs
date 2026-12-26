@@ -11,7 +11,7 @@ use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
-use crate::core::graphicsdevice::gldevice;
+use crate::core::graphicsdevice::{gldevice, GraphicsDevice};
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::platform::external::PlatformTouchPhase;
 use std::time::Duration;
@@ -83,12 +83,25 @@ pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u3
 	}
 	match explicit_screen_size {
 		Some(screen_size) => {
-			Graphic::new_with_context(GlContext::new_installed(Box::new(gldevice::GlDevice::new(gl)), screen_size), preserve_drawing_buffer, color_space)
+			create_device_graphic(Box::new(gldevice::GlDevice::new(gl)), screen_size, preserve_drawing_buffer, color_space)
 		}
 		None => {
 			Graphic::new(gl, preserve_drawing_buffer, color_space)
 		}
 	}
+}
+
+//==============================================================================
+/// 장치를 끼워 그래픽 짓기.
+///
+/// # 인자
+/// - `device`: 끼울 장치.
+/// - `screen_size`: 화면의 가로와 세로. (물리 픽셀)
+/// - `preserve_drawing_buffer`: 다 그린 프레임을 다음 프레임에 남길지.
+/// - `color_space`: 3D 색 공간.
+//==============================================================================
+pub(crate) fn create_device_graphic(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2], preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+	Graphic::new_with_context(GlContext::new_installed(device, screen_size), preserve_drawing_buffer, color_space)
 }
 
 //==============================================================================

@@ -38,6 +38,8 @@
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.
 //!   가려짐 알림은 받지 않는다. 맥은 독 아이콘과 포커스도 가져가지 않는다. 창을 보려면 VANILLA_CAPTURE_SHOW_WINDOW=1.
 //! - 그래픽 장치(VANILLA_GRAPHICS_DEVICE): 없거나 opengl 이면 OpenGL 을 바로 부른다. opengl-explicit 이면 같은 GL 컨텍스트의 OpenGL 장치를 끼운 장치로 넣어, OpenGL 이 아닌 백엔드와 같은 길(앞단이 패스와 파이프라인으로 바꿔 넘기는 길)로 돈다.
+//!   null 이면 GL 컨텍스트를 짓지 않고 아무것도 그리지 않는 빈 장치를 끼운다. (GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌릴 때, 창과 입력과 소리는 그대로다)
+//!   창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다.
 //!   검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.
 //!
 //! # 예제
@@ -58,6 +60,7 @@ use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::nulldevice::NullDevice;
 use crate::platform::external::PlatformTouchPhase;
 use crate::platform::nativeframe::{self, NativeFrame};
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
@@ -562,7 +565,7 @@ pub(crate) fn prepare_graphic(engine: &Engine) -> Option<Graphic> {
 		match &prepared_desktop.window_state {
 			// 앞서 버린 엔진이 지은 창이 남았으면 그 컨텍스트에 그래픽만 새로 짓는다.
 			Some(window_state) => {
-				let graphic = create_graphic(&window_state.context.display(), window_state.window.inner_size(), engine.get_engine_configuration().preserve_drawing_buffer, engine.get_color_space()).ok()?;
+				let graphic = create_graphic(&window_state.output, window_state.window.inner_size(), engine).ok()?;
 				*engine.platform_window.borrow_mut() = Some(window_state.window.clone());
 				Some(graphic)
 			}
@@ -606,9 +609,10 @@ fn create_window_inner_size(window_size: Vector2, is_window_size_physical: bool,
 }
 
 //==============================================================================
-/// 창과 GL 컨텍스트, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
+/// 창과 화면을 내는 길, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
 //==============================================================================
 fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, is_visible: bool) -> Result<(WindowState, Graphic), String> {
+	let device_choice = read_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref())?;
 	let engine_configuration = engine.get_engine_configuration();
 	let window_inner_size = create_window_inner_size(engine_configuration.window_size, engine_configuration.is_window_size_physical, engine_configuration.reference_resolution_size);
 	let mut window_attributes = Window::default_attributes()
@@ -634,6 +638,28 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 				eprintln!("Engine: {}", error);
 			}
 		}
+	}
+
+	if device_choice == DeviceChoice::Null {
+		// GL 설정을 고르지 않는 창이다.
+		let window = match window_event_loop {
+			#[allow(deprecated)] // 돌기 전의 루프에서 창을 짓는 길은 이것뿐이다. (glutin-winit 도 같은 것을 부른다)
+			WindowEventLoop::EventLoop(event_loop) => {
+				event_loop.create_window(window_attributes)
+			}
+			WindowEventLoop::ActiveEventLoop(event_loop) => {
+				event_loop.create_window(window_attributes)
+			}
+		}.map_err(|error| format!("창 생성 실패: {}", error))?;
+		let output = WindowOutput::Device;
+		let graphic = create_graphic(&output, window.inner_size(), engine)?;
+		let window_state = WindowState {
+			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+			wayland_frame_pacer: None,
+			window: Rc::new(window),
+			output,
+		};
+		return Ok((window_state, graphic));
 	}
 
 	// 깊이 24 / 스텐실 8 비트 설정. (원본 WebGL 컨텍스트의 기본 depth: true, 깊이는 3D 가 쓴다)
@@ -706,15 +732,28 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 	if let Err(error) = surface.set_swap_interval(&context, swap_interval) {
 		eprintln!("Engine: 수직 동기 설정 실패: {}", error);
 	}
-	let graphic = create_graphic(&gl_display, window.inner_size(), engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)?;
+	let output = WindowOutput::OpenGl { surface, context };
+	let graphic = create_graphic(&output, window.inner_size(), engine)?;
 	let window_state = WindowState {
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 		wayland_frame_pacer,
 		window: Rc::new(window),
-		surface,
-		context,
+		output,
 	};
 	Ok((window_state, graphic))
+}
+
+//==============================================================================
+/// 고를 수 있는 그래픽 장치.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceChoice {
+	/// OpenGL 을 바로 부른다.
+	OpenGl,
+	/// OpenGL 장치를 끼운 장치로 넣는다.
+	ExplicitOpenGl,
+	/// 그리지 않는 빈 장치. (GL 컨텍스트를 짓지 않는다)
+	Null,
 }
 
 //==============================================================================
@@ -724,31 +763,52 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 /// - `device_name`: 환경 변수의 값. (없으면 None)
 ///
 /// # 돌려줌
-/// OpenGL 장치를 끼운 장치로 넣을지. 모르는 값이면 받는 값을 담은 까닭.
+/// 장치. 모르는 값이면 받는 값을 담은 까닭.
 //==============================================================================
-fn read_explicit_device_choice(device_name: Option<&str>) -> Result<bool, String> {
+fn read_device_choice(device_name: Option<&str>) -> Result<DeviceChoice, String> {
 	match device_name {
 		None | Some("" | "opengl") => {
-			Ok(false)
+			Ok(DeviceChoice::OpenGl)
 		}
 		Some("opengl-explicit") => {
-			Ok(true)
+			Ok(DeviceChoice::ExplicitOpenGl)
+		}
+		Some("null") => {
+			Ok(DeviceChoice::Null)
 		}
 		Some(device_name) => {
-			Err(format!("VANILLA_GRAPHICS_DEVICE 의 값 '{}' 을 모릅니다. 받는 값은 opengl, opengl-explicit 입니다.", device_name))
+			Err(format!("VANILLA_GRAPHICS_DEVICE 의 값 '{}' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.", device_name))
 		}
 	}
 }
 
 //==============================================================================
-/// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니거나 VANILLA_GRAPHICS_DEVICE 의 값을 모르면 실패)
+/// 창에 그래픽 짓기. (GL 3.3 코어가 아니거나 VANILLA_GRAPHICS_DEVICE 의 값을 모르면 실패)
+/// - 창에 붙는 백엔드(Metal, DirectX 12)는 WindowOutput::Device 의 갈래에서 짓는다. 창의 raw_window_handle 로 화면 판을 짓고, 바라는 표본 수와 수직 동기를 함께 준다.
+///
+/// # 인자
+/// - `output`: 창에 화면을 내는 길. (OpenGL 이면 그 컨텍스트가 지금 컨텍스트여야 한다)
+/// - `screen_size`: 창 안쪽의 크기. (물리 픽셀)
+/// - `engine`: 엔진. (설정을 읽는다)
 //==============================================================================
-fn create_graphic(gl_display: &glutin::display::Display, screen_size: winit::dpi::PhysicalSize<u32>, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
-	let is_explicit = read_explicit_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref())?;
-	let gl = unsafe {
-		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
-	};
-	nativeframe::create_graphic(gl, is_explicit.then_some([screen_size.width, screen_size.height]), preserve_drawing_buffer, color_space)
+fn create_graphic(output: &WindowOutput, screen_size: winit::dpi::PhysicalSize<u32>, engine: &Engine) -> Result<Graphic, String> {
+	let screen_size = [screen_size.width, screen_size.height];
+	let preserve_drawing_buffer = engine.get_engine_configuration().preserve_drawing_buffer;
+	let color_space = engine.get_color_space();
+	match output {
+		WindowOutput::OpenGl { context, .. } => {
+			let is_explicit = read_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref())? == DeviceChoice::ExplicitOpenGl;
+			let gl_display = context.display();
+			let gl = unsafe {
+				glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
+			};
+			nativeframe::create_graphic(gl, is_explicit.then_some(screen_size), preserve_drawing_buffer, color_space)
+		}
+		WindowOutput::Device => {
+			let device = NullDevice::new(u32::from(nativeframe::read_screen_sample_count(engine)));
+			nativeframe::create_device_graphic(Box::new(device), screen_size, preserve_drawing_buffer, color_space)
+		}
+	}
 }
 
 //==============================================================================
@@ -1428,7 +1488,17 @@ pub fn request_asset_bytes(asset_location: String, load_handle: AssetLoadHandle,
 }
 
 //==============================================================================
-/// 창과 GL 상태.
+/// 창에 화면을 내는 길.
+//==============================================================================
+enum WindowOutput {
+	/// OpenGL 의 서피스와 컨텍스트. (엔진이 프레임 끝에 swap_buffers 를 부른다)
+	OpenGl { surface: Surface<WindowSurface>, context: PossiblyCurrentContext },
+	/// 끼운 장치가 스스로 낸다. (지을 때 창에 붙고, begin_frame 이 받은 크기로 화면 판을 맞추고, end_frame 에서 넘긴다)
+	Device,
+}
+
+//==============================================================================
+/// 창과 그 창에 화면을 내는 길.
 /// - 필드 차례대로 버린다. 웨이랜드 프레임 콜백 맞추개는 winit 창의 표면과 wl_display 를 빌려 쓰므로 창보다 먼저 버린다.
 //==============================================================================
 struct WindowState {
@@ -1436,8 +1506,7 @@ struct WindowState {
 	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 	wayland_frame_pacer: Option<waylandframecallback::WaylandFramePacer>,
 	window: Rc<Window>,
-	surface: Surface<WindowSurface>,
-	context: PossiblyCurrentContext,
+	output: WindowOutput,
 }
 
 //==============================================================================
@@ -1490,8 +1559,7 @@ impl DesktopApplication {
 					window_state.window.focus_window();
 				}
 				if self.engine_runner.get_graphic().is_none() {
-					let preserve_drawing_buffer = self.engine_runner.engine.get_engine_configuration().preserve_drawing_buffer;
-					let graphic = create_graphic(&window_state.context.display(), window_state.window.inner_size(), preserve_drawing_buffer, self.engine_runner.engine.get_color_space())?;
+					let graphic = create_graphic(&window_state.output, window_state.window.inner_size(), self.engine_runner.engine)?;
 					self.engine_runner.attach_graphic(graphic);
 				}
 				window_state
@@ -1545,8 +1613,9 @@ impl DesktopApplication {
 		};
 		let physical_size = window_state.window.inner_size();
 		let scale_factor = window_state.window.scale_factor();
-		if let (Some(width), Some(height)) = (NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
-			window_state.surface.resize(&window_state.context, width, height);
+		// 끼운 장치는 다음 begin_frame 이 받은 크기로 화면 판을 맞춘다.
+		if let (WindowOutput::OpenGl { surface, context }, Some(width), Some(height)) = (&window_state.output, NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
+			surface.resize(context, width, height);
 		}
 		self.native_frame.resize(&mut self.engine_runner, physical_size.width, physical_size.height, scale_factor, self.virtual_keyboard_inset);
 	}
@@ -1746,8 +1815,10 @@ impl DesktopApplication {
 			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
 				wayland_frame_pacer.prepare_swap(use_vertical_sync);
 			}
-			if let Err(error) = window_state.surface.swap_buffers(&window_state.context) {
-				eprintln!("Engine: 화면 넘기기 실패: {}", error);
+			if let WindowOutput::OpenGl { surface, context } = &window_state.output {
+				if let Err(error) = surface.swap_buffers(context) {
+					eprintln!("Engine: 화면 넘기기 실패: {}", error);
+				}
 			}
 			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
@@ -2220,9 +2291,10 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn graphics_device_names_are_checked() {
-		assert_eq!([None, Some(""), Some("opengl")].map(read_explicit_device_choice), [Ok(false), Ok(false), Ok(false)]);
-		assert_eq!(read_explicit_device_choice(Some("opengl-explicit")), Ok(true));
-		assert_eq!(read_explicit_device_choice(Some("metal")), Err(String::from("VANILLA_GRAPHICS_DEVICE 의 값 'metal' 을 모릅니다. 받는 값은 opengl, opengl-explicit 입니다.")));
+		assert_eq!([None, Some(""), Some("opengl")].map(read_device_choice), [Ok(DeviceChoice::OpenGl), Ok(DeviceChoice::OpenGl), Ok(DeviceChoice::OpenGl)]);
+		assert_eq!(read_device_choice(Some("opengl-explicit")), Ok(DeviceChoice::ExplicitOpenGl));
+		assert_eq!(read_device_choice(Some("null")), Ok(DeviceChoice::Null));
+		assert_eq!(read_device_choice(Some("metal")), Err(String::from("VANILLA_GRAPHICS_DEVICE 의 값 'metal' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.")));
 	}
 
 	//==============================================================================
