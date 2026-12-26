@@ -31,8 +31,9 @@ fn find_record_folder() -> Option<&'static Path> {
 }
 
 //==============================================================================
-/// 적기를 켰는지.
+/// 적기를 켰는지. (데스크탑이 장치를 고를 때만 묻는다)
 //==============================================================================
+#[cfg_attr(any(vanilla_external_platform, target_os = "android", target_os = "ios"), allow(dead_code))]
 pub(crate) fn is_recording() -> bool {
 	find_record_folder().is_some()
 }
