@@ -2729,7 +2729,7 @@ impl GraphicsDevice for GlDevice {
 	}
 
 	//==============================================================================
-	/// 유니폼의 자리 찾기.
+	/// 셰이더가 읽는 샘플러의 이름과 텍스처의 꼴.
 	//==============================================================================
 	fn list_samplers(&self, program: ProgramHandle) -> Vec<ProgramSampler> {
 		unsafe {
@@ -2741,6 +2741,9 @@ impl GraphicsDevice for GlDevice {
 		}
 	}
 
+	//==============================================================================
+	/// 유니폼의 자리 찾기.
+	//==============================================================================
 	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<GlUniformLocation> {
 		unsafe { self.context.get_uniform_location(program, name) }
 	}
