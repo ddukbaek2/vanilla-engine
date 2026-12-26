@@ -2109,6 +2109,8 @@ pub struct Graphic {
 	particle_vertex_data: Vec<f32>,
 	soft_disc_texture: Option<GlTexture>,
 	batch_shader_program: Option<ShaderProgram>,
+	/// 묶음 셰이더의 유니폼 자리와 마지막에 올린 값.
+	batch_uniform_memory: BatchUniformMemory,
 	batch_vertex_array: Option<GlVertexArray>,
 	batch_vertex_buffer: Option<GlBuffer>,
 	image_texture_cache: ImageTextureCache,
@@ -2379,6 +2381,7 @@ impl Graphic {
 			particle_vertex_data: Vec::new(),
 			soft_disc_texture: None,
 			batch_shader_program: None,
+			batch_uniform_memory: BatchUniformMemory::default(),
 			batch_vertex_array: None,
 			batch_vertex_buffer: None,
 			image_texture_cache: ImageTextureCache::new(),
@@ -2607,6 +2610,7 @@ impl Graphic {
 		// 프레임 시작 기준 상태로 리셋. (프레임버퍼의 색 형식은 프레임 사이에 렌더 타겟을 다시 만들었을 수 있어 잊는다)
 		self.state_stack_depth = 0;
 		self.is_uploaded_uniform_known = false;
+		self.batch_uniform_memory.forget_values();
 		self.framebuffer_format_table.clear();
 		self.backdrop_blur_renderer.begin_frame(&self.gl);
 		self.transform_matrix.set_identity();
@@ -2705,6 +2709,16 @@ impl Graphic {
 	//==============================================================================
 	fn apply_draw_state(&self) {
 		let gl: &GlContext = &self.gl;
+		let (source_factor, destination_factor) = self.blend_mode.get_blend_function().unwrap_or((glow::ONE, glow::ONE_MINUS_SRC_ALPHA));
+		// 흔한 때. (섞기 인자만 바뀌거나 아무것도 바뀌지 않은 그리기)
+		if crate::core::glstatecache::is_flat_draw_state(gl, !self.is_clip_scissor_enabled, [0, 0, self.applied_viewport_width, self.applied_viewport_height]) {
+			if !crate::core::glstatecache::is_blend_function(gl, source_factor, destination_factor) {
+				unsafe {
+					crate::core::glstatecache::blend_func(gl, source_factor, destination_factor);
+				}
+			}
+			return;
+		}
 		unsafe {
 			if !crate::core::glstatecache::is_capability_set(gl, glow::BLEND, true) {
 				crate::core::glstatecache::enable(gl, glow::BLEND);
@@ -2721,7 +2735,6 @@ impl Graphic {
 			if !crate::core::glstatecache::is_blend_equation(gl, glow::FUNC_ADD) {
 				crate::core::glstatecache::blend_equation(gl, glow::FUNC_ADD);
 			}
-			let (source_factor, destination_factor) = self.blend_mode.get_blend_function().unwrap_or((glow::ONE, glow::ONE_MINUS_SRC_ALPHA));
 			if !crate::core::glstatecache::is_blend_function(gl, source_factor, destination_factor) {
 				crate::core::glstatecache::blend_func(gl, source_factor, destination_factor);
 			}
@@ -5070,80 +5083,70 @@ impl Graphic {
 			}
 		};
 		self.use_shader_program(batch_shader_program);
-		let projection_matrix_location = batch_shader_program.get_uniform_location(&self.gl, "projectionMatrix");
-		let framebuffer_height_location = batch_shader_program.get_uniform_location(&self.gl, "framebufferHeight");
-		let clip_rect_list_location = batch_shader_program.get_uniform_location(&self.gl, "clipRectList");
 		let vertex_bytes = float_slice_to_bytes(&self.batch_vertex_data[..vertex_count * BATCH_FLOATS_PER_VERTEX]);
-		unsafe {
-			match retained_index {
-				Some(retained_index) => {
-					let (vertex_array, vertex_buffer) = match (self.batch_retained_flush_list[retained_index].vertex_array, self.batch_retained_flush_list[retained_index].vertex_buffer) {
-						(Some(vertex_array), Some(vertex_buffer)) => {
-							(Some(vertex_array), Some(vertex_buffer))
-						}
-						_ => {
-							self.create_batch_vertex_input(batch_shader_program).ok().unzip()
-						}
-					};
-					self.gl.set_device_vertex_input(vertex_array);
-					let retained_flush = &mut self.batch_retained_flush_list[retained_index];
-					retained_flush.vertex_array = vertex_array;
-					retained_flush.vertex_buffer = vertex_buffer;
-					if dirty_range_count == Some(0) {
-						self.retained_batch_count += 1;
+		match retained_index {
+			Some(retained_index) => {
+				let (vertex_array, vertex_buffer) = match (self.batch_retained_flush_list[retained_index].vertex_array, self.batch_retained_flush_list[retained_index].vertex_buffer) {
+					(Some(vertex_array), Some(vertex_buffer)) => {
+						(Some(vertex_array), Some(vertex_buffer))
 					}
-					else if let Some(vertex_buffer) = vertex_buffer {
-						if is_full_upload {
-							// 처음이거나, 지난번보다 정점이 많거나, 모두 바뀌었으면 새 저장소를 잡으며 모두 올린다.
-							self.gl.write_device_buffer(vertex_buffer, 0, vertex_bytes, true);
-							retained_flush.buffer_vertex_count = vertex_count;
-							self.batch_upload_byte_count += vertex_bytes.len() as u64;
-						}
-						else {
-							// 바뀐 범위만 고쳐 올린다.
-							let stride_bytes = BATCH_FLOATS_PER_VERTEX * 4;
-							for (start_vertex, end_vertex) in self.batch_dirty_range_list.iter() {
-								let range_bytes = &vertex_bytes[start_vertex * stride_bytes..end_vertex * stride_bytes];
-								self.gl.write_device_buffer(vertex_buffer, start_vertex * stride_bytes, range_bytes, false);
-								self.batch_upload_byte_count += range_bytes.len() as u64;
-							}
-						}
+					_ => {
+						self.create_batch_vertex_input(batch_shader_program).ok().unzip()
 					}
-					self.batch_retained_flush_list[retained_index].is_valid = vertex_array.is_some() && vertex_buffer.is_some();
+				};
+				self.gl.set_device_vertex_input(vertex_array);
+				let retained_flush = &mut self.batch_retained_flush_list[retained_index];
+				retained_flush.vertex_array = vertex_array;
+				retained_flush.vertex_buffer = vertex_buffer;
+				if dirty_range_count == Some(0) {
+					self.retained_batch_count += 1;
 				}
-				None => {
-					self.gl.set_device_vertex_input(self.batch_vertex_array);
-					if let Some(batch_vertex_buffer) = self.batch_vertex_buffer {
-						self.gl.write_device_buffer(batch_vertex_buffer, 0, vertex_bytes, true);
+				else if let Some(vertex_buffer) = vertex_buffer {
+					if is_full_upload {
+						// 처음이거나, 지난번보다 정점이 많거나, 모두 바뀌었으면 새 저장소를 잡으며 모두 올린다.
+						self.gl.write_device_buffer(vertex_buffer, 0, vertex_bytes, true);
+						retained_flush.buffer_vertex_count = vertex_count;
+						self.batch_upload_byte_count += vertex_bytes.len() as u64;
 					}
-					self.batch_upload_byte_count += vertex_bytes.len() as u64;
+					else {
+						// 바뀐 범위만 고쳐 올린다.
+						let stride_bytes = BATCH_FLOATS_PER_VERTEX * 4;
+						for (start_vertex, end_vertex) in self.batch_dirty_range_list.iter() {
+							let range_bytes = &vertex_bytes[start_vertex * stride_bytes..end_vertex * stride_bytes];
+							self.gl.write_device_buffer(vertex_buffer, start_vertex * stride_bytes, range_bytes, false);
+							self.batch_upload_byte_count += range_bytes.len() as u64;
+						}
+					}
 				}
+				self.batch_retained_flush_list[retained_index].is_valid = vertex_array.is_some() && vertex_buffer.is_some();
 			}
-			self.gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, &self.projection_matrix_array);
-			self.gl.uniform_1_f32(framebuffer_height_location.as_ref(), self.applied_viewport_height as f32);
-			self.gl.uniform_4_f32_slice(clip_rect_list_location.as_ref(), &self.batch_clip_rect_data[..clip_rect_count * 4]);
+			None => {
+				self.gl.set_device_vertex_input(self.batch_vertex_array);
+				if let Some(batch_vertex_buffer) = self.batch_vertex_buffer {
+					self.gl.write_device_buffer(batch_vertex_buffer, 0, vertex_bytes, true);
+				}
+				self.batch_upload_byte_count += vertex_bytes.len() as u64;
+			}
 		}
+		self.batch_uniform_memory.upload(&self.gl, &self.projection_matrix_array, self.applied_viewport_height, &self.batch_clip_rect_data[..clip_rect_count * 4]);
 
 		// 텍스처 묶기. (상태 캐시가 이미 묶였다고 기억하는 유닛은 건너뛴다, 1 번 유닛은 셰이더 섞기의 떠 온 아래와 같이 쓴다)
 		// 데스크탑 GL 은 지운 텍스처 이름을 다시 쓰지만(글자 캐시가 프레임 중에 지운다) 지울 때 상태 캐시가 그 묶음을 잊으므로, 같은 이름의 새 텍스처는 다시 묶는다.
 		self.bind_main_texture(first_texture);
-		let mut is_texture_unit_changed = false;
-		for slot_index in 1..self.batch_texture_slot_count {
-			let texture = if slot_index < texture_count {
-				batch_texture_list[slot_index]
-			}
-			else {
-				Some(self.white_texture)
-			};
-			let texture_unit = glow::TEXTURE0 + slot_index as u32;
-			if crate::core::glstatecache::is_texture_bound(&self.gl, texture_unit, glow::TEXTURE_2D, texture) {
-				continue;
-			}
+		let mut binding_list = [(0u32, None); BATCH_TEXTURE_SLOT_LIMIT];
+		for (slot_index, binding) in binding_list.iter_mut().enumerate() {
+			*binding = (slot_index as u32, if slot_index < texture_count { batch_texture_list[slot_index] } else { Some(self.white_texture) });
+		}
+		let binding_list = &binding_list[1..self.batch_texture_slot_count.max(1)];
+		let mut unbound_mask = crate::core::glstatecache::read_unbound_texture_mask(&self.gl, binding_list);
+		let is_texture_unit_changed = unbound_mask != 0;
+		while unbound_mask != 0 {
+			let (unit, texture) = binding_list[unbound_mask.trailing_zeros() as usize];
+			unbound_mask &= unbound_mask - 1;
 			unsafe {
-				crate::core::glstatecache::active_texture(&self.gl, texture_unit);
+				crate::core::glstatecache::active_texture(&self.gl, glow::TEXTURE0 + unit);
 				crate::core::glstatecache::bind_texture(&self.gl, glow::TEXTURE_2D, texture);
 			}
-			is_texture_unit_changed = true;
 		}
 		if is_texture_unit_changed {
 			unsafe {
@@ -5589,6 +5592,7 @@ impl Graphic {
 			self.gl.uniform_1_i32_slice(main_texture_list_location.as_ref(), &texture_unit_list);
 		}
 		self.apply_image_mipmap_bias(&batch_shader_program);
+		self.batch_uniform_memory = BatchUniformMemory { location_list: ["projectionMatrix", "framebufferHeight", "clipRectList"].map(|name| batch_shader_program.get_uniform_location(&self.gl, name)), ..BatchUniformMemory::default() };
 		self.batch_shader_program = Some(batch_shader_program);
 		Ok(())
 	}
@@ -9283,6 +9287,7 @@ impl Graphic {
 		self.particle_vertex_buffer = None;
 		self.soft_disc_texture = None;
 		self.batch_shader_program = None;
+		self.batch_uniform_memory = BatchUniformMemory::default();
 		self.batch_vertex_array = None;
 		self.batch_vertex_buffer = None;
 		self.blend_shader_program = None;
@@ -9434,6 +9439,57 @@ fn read_default_framebuffer_multisampled(gl: &GlContext) -> Option<bool> {
 			return None;
 		}
 		Some(gl.read_current_sample_count(None) > 1)
+	}
+}
+
+//==============================================================================
+/// 묶음 셰이더의 유니폼 자리와 마지막에 올린 값. (유니폼은 프로그램에 남으므로 같은 값은 다시 올리지 않는다, 프레임을 시작할 때 잊는다)
+//==============================================================================
+#[derive(Default)]
+struct BatchUniformMemory {
+	/// projectionMatrix, framebufferHeight, clipRectList 의 자리.
+	location_list: [Option<GlUniformLocation>; 3],
+	/// 올린 투영 행렬과 드로잉 버퍼의 높이. (모르면 None)
+	projection: Option<([f32; 9], i32)>,
+	/// 올린 자르기 사각형. (앞에서부터, 모르면 비어 있다)
+	clip_rect_data: Vec<f32>,
+}
+
+impl BatchUniformMemory {
+	//==============================================================================
+	/// 올린 값 잊기. (자리는 그대로)
+	//==============================================================================
+	fn forget_values(&mut self) {
+		self.projection = None;
+		self.clip_rect_data.clear();
+	}
+
+	//==============================================================================
+	/// 바뀐 것만 올리기. (묶음 셰이더를 쓰는 중에 부른다)
+	///
+	/// # 인자
+	/// - `projection_matrix`: 투영 행렬.
+	/// - `framebuffer_height`: 드로잉 버퍼의 높이. (픽셀)
+	/// - `clip_rect_data`: 이 묶음이 쓰는 자르기 사각형. (넷씩)
+	//==============================================================================
+	fn upload(&mut self, gl: &GlContext, projection_matrix: &[f32; 9], framebuffer_height: i32, clip_rect_data: &[f32]) {
+		let [projection_matrix_location, framebuffer_height_location, clip_rect_list_location] = &self.location_list;
+		if self.projection != Some((*projection_matrix, framebuffer_height)) {
+			self.projection = Some((*projection_matrix, framebuffer_height));
+			unsafe {
+				gl.uniform_matrix_3_f32_slice(projection_matrix_location.as_ref(), false, projection_matrix);
+				gl.uniform_1_f32(framebuffer_height_location.as_ref(), framebuffer_height as f32);
+			}
+		}
+		if !self.clip_rect_data.starts_with(clip_rect_data) {
+			// 앞서 더 많이 올렸으면 뒤의 것은 그대로 남아 있다.
+			let kept_count = clip_rect_data.len().min(self.clip_rect_data.len());
+			self.clip_rect_data[..kept_count].copy_from_slice(&clip_rect_data[..kept_count]);
+			self.clip_rect_data.extend_from_slice(&clip_rect_data[kept_count..]);
+			unsafe {
+				gl.uniform_4_f32_slice(clip_rect_list_location.as_ref(), clip_rect_data);
+			}
+		}
 	}
 }
 
@@ -10224,6 +10280,65 @@ mod tests {
 			graphic.end_clip_rect();
 			assert_eq!(read_pixel(&mut graphic, 3, 8), BACKGROUND_BYTES, "자르기 밖이 바탕색이 아니다");
 			assert_ne!(read_pixel(&mut graphic, 12, 8), BACKGROUND_BYTES, "자르기 안은 섞여야 한다");
+		}
+
+		/// 묶음 셰이더의 유니폼: 바뀐 것만 올려도 프로그램에 남은 값은 묶음마다 늘 지금 값인지. (자르기 사각형이 늘고 줄고 바뀔 때, 드로잉 버퍼의 크기가 바뀔 때, 프레임을 새로 열 때)
+		#[test]
+		fn batch_uniforms_hold_current_values() {
+			let Some(mut graphic) = create_test_graphic() else {
+				eprintln!("graphic: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+				return;
+			};
+			let check = |graphic: &mut Graphic, clip_list: &[[f32; 4]], size: i32| {
+				graphic.flush_batch();
+				let raw = graphic.gl.read_opengl("raw");
+				let program = graphic.batch_shader_program.as_ref().expect("묶음 셰이더").get_program();
+				let read_values = |name: &str, count: usize| {
+					let mut value_list = vec![0.0f32; count];
+					unsafe {
+						let location = raw.get_uniform_location(program, name).expect("유니폼 자리");
+						raw.get_uniform_f32(program, &location, &mut value_list);
+					}
+					value_list
+				};
+				assert_eq!(read_values("framebufferHeight", 1), [size as f32], "드로잉 버퍼의 높이");
+				assert_eq!(read_values("projectionMatrix", 9)[0], 2.0 / size as f32, "투영 행렬");
+				for (index, clip_rect) in clip_list.iter().enumerate() {
+					assert_eq!(read_values(&format!("clipRectList[{}]", index + 1), 4), clip_rect, "자르기 사각형 {}", index + 1);
+				}
+			};
+			let draw_clipped = |graphic: &mut Graphic, rect: Rect| {
+				graphic.begin_clip_rect(rect, 0.0);
+				graphic.draw_rect(Rect::create(0.0, 0.0, 16.0, 16.0));
+				graphic.end_clip_rect();
+			};
+			draw_clipped(&mut graphic, Rect::create(1.0, 2.0, 3.0, 4.0));
+			check(&mut graphic, &[[1.0, 2.0, 4.0, 6.0]], 16);
+			// 둘로 는다. 하나로 줄며 바뀐다. 다시 둘이다.
+			draw_clipped(&mut graphic, Rect::create(1.0, 2.0, 3.0, 4.0));
+			draw_clipped(&mut graphic, Rect::create(5.0, 6.0, 7.0, 8.0));
+			check(&mut graphic, &[[1.0, 2.0, 4.0, 6.0], [5.0, 6.0, 12.0, 14.0]], 16);
+			draw_clipped(&mut graphic, Rect::create(3.0, 3.0, 3.0, 3.0));
+			check(&mut graphic, &[[3.0, 3.0, 6.0, 6.0]], 16);
+			draw_clipped(&mut graphic, Rect::create(3.0, 3.0, 3.0, 3.0));
+			draw_clipped(&mut graphic, Rect::create(1.0, 1.0, 1.0, 1.0));
+			check(&mut graphic, &[[3.0, 3.0, 6.0, 6.0], [1.0, 1.0, 2.0, 2.0]], 16);
+			graphic.end_frame();
+			graphic.apply_settings(TARGET_SIZE / 2, TARGET_SIZE / 2);
+			draw_clipped(&mut graphic, Rect::create(3.0, 3.0, 3.0, 3.0));
+			check(&mut graphic, &[[3.0, 3.0, 6.0, 6.0]], 8);
+			// 이 프로그램의 유니폼을 밖에서 바꾼 것은 다음 프레임에 바로잡힌다.
+			graphic.end_frame();
+			unsafe {
+				let program = graphic.batch_shader_program.as_ref().expect("묶음 셰이더").get_program();
+				let raw = graphic.gl.read_opengl("raw");
+				let location = raw.get_uniform_location(program, "framebufferHeight");
+				crate::core::glstatecache::use_program(&graphic.gl, Some(program));
+				raw.uniform_1_f32(location.as_ref(), 99.0);
+			}
+			graphic.apply_settings(TARGET_SIZE, TARGET_SIZE);
+			draw_clipped(&mut graphic, Rect::create(3.0, 3.0, 3.0, 3.0));
+			check(&mut graphic, &[[3.0, 3.0, 6.0, 6.0]], 16);
 		}
 
 		/// 투명도 층을 다시 열 때 지난 층의 깊이가 남지 않는지. (층 안의 깊이를 비우지 않는 바깥 패스, 깊이 0.5 의 사각형을 LESS 로, 원본 4e05c55)

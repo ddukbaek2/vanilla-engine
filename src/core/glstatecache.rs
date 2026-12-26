@@ -17,12 +17,10 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::gldevice::HandleHasher;
+use crate::core::graphicsdevice::gldevice::{HandleSet, HandleTable};
 use crate::core::graphicsdevice::{SamplerHandle, TextureShape};
 use glow::HasContext;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -198,8 +196,8 @@ pub(crate) struct GlStateCache {
 	stencil_function: GlFacePair<(u32, i32, u32)>, // 스텐실 견주기. (견주기, 기준값, 읽기 마스크)
 	stencil_operation: GlFacePair<[u32; 3]>, // 스텐실 연산. (떨어짐, 깊이 떨어짐, 통과)
 	stencil_write_mask: GlFacePair<u32>, // 스텐실 쓰기 마스크.
-	stencil_written_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 3D 가 스텐실에 값을 쓴 판. (화면은 None, mark_stencil_written, reset 이 잊지 않는다)
-	stencil_framebuffer_set: RefCell<HashSet<Option<GlFramebuffer>>>, // 스텐실이 붙었다고 안 판. (화면은 None)
+	stencil_written_set: RefCell<HandleSet<Option<GlFramebuffer>>>, // 3D 가 스텐실에 값을 쓴 판. (화면은 None, mark_stencil_written, reset 이 잊지 않는다)
+	stencil_framebuffer_set: RefCell<HandleSet<Option<GlFramebuffer>>>, // 스텐실이 붙었다고 안 판. (화면은 None)
 	front_face: Cell<Option<u32>>,
 	cull_face_mode: Cell<Option<u32>>,
 	program: Cell<Option<Option<GlProgram>>>,
@@ -209,19 +207,19 @@ pub(crate) struct GlStateCache {
 	uniform_block_list: [Cell<Option<GlUniformBlockBinding>>; REMEMBERED_UNIFORM_BLOCK_COUNT], // 유니폼 블록 번호마다의 버퍼와 범위.
 	sampler_binding_list: [Cell<Option<Option<SamplerHandle>>>; REMEMBERED_SAMPLER_UNIT_COUNT], // 유닛마다 따로 묶은 샘플러.
 	constant_attribute_list: [Cell<Option<[f32; 4]>>; REMEMBERED_ATTRIBUTE_COUNT], // 배열을 끈 정점 속성이 읽는 고정 값.
-	draw_buffer_table: RefCell<HashMap<Option<GlFramebuffer>, GlDrawBufferList>>, // 판마다의 그릴 색 버퍼. (화면은 None, 없으면 모른다)
+	draw_buffer_table: RefCell<HandleTable<Option<GlFramebuffer>, GlDrawBufferList>>, // 판마다의 그릴 색 버퍼. (화면은 None, 없으면 모른다)
 	active_texture: Cell<Option<u32>>,
 	capability_list: [Cell<Option<bool>>; 10],
-	texture_binding_table: RefCell<HashMap<u32, Option<GlTexture>>>, // 키 유닛 * 4 + 대상 칸. (없으면 모른다)
-	pixel_store_table: RefCell<HashMap<u32, i32>>,
-	texture_target_table: RefCell<HashMap<GlTexture, usize>>, // 텍스처마다 처음 묶은 대상 칸. (다른 대상으로 묶으면 GL 이 무시한다)
-	program_link_status_table: RefCell<HashMap<GlProgram, bool>>, // 링크에 실패한 프로그램은 쓰게 해도 GL 이 무시한다.
-	deleted_framebuffer_set: RefCell<HashSet<GlFramebuffer>>, // 지운 것. (묶으면 GL 이 무시한다, 이 모듈의 create_* 로 같은 이름을 다시 받으면 뺀다)
-	deleted_texture_set: RefCell<HashSet<GlTexture>>,
-	deleted_vertex_array_set: RefCell<HashSet<GlVertexArray>>,
-	deleted_buffer_set: RefCell<HashSet<GlBuffer, BuildHasherDefault<HandleHasher>>>,
-	deleted_sampler_set: RefCell<HashSet<SamplerHandle>>,
-	buffer_element_table: RefCell<HashMap<GlBuffer, bool, BuildHasherDefault<HandleHasher>>>, // 버퍼마다 처음 묶은 대상이 ELEMENT_ARRAY_BUFFER 인지. (WebGL 은 둘 사이를 오가며 묶지 못하게 한다)
+	texture_binding_table: RefCell<HandleTable<u32, Option<GlTexture>>>, // 키 유닛 * 4 + 대상 칸. (없으면 모른다)
+	pixel_store_table: RefCell<HandleTable<u32, i32>>,
+	texture_target_table: RefCell<HandleTable<GlTexture, usize>>, // 텍스처마다 처음 묶은 대상 칸. (다른 대상으로 묶으면 GL 이 무시한다)
+	program_link_status_table: RefCell<HandleTable<GlProgram, bool>>, // 링크에 실패한 프로그램은 쓰게 해도 GL 이 무시한다.
+	deleted_framebuffer_set: RefCell<HandleSet<GlFramebuffer>>, // 지운 것. (묶으면 GL 이 무시한다, 이 모듈의 create_* 로 같은 이름을 다시 받으면 뺀다)
+	deleted_texture_set: RefCell<HandleSet<GlTexture>>,
+	deleted_vertex_array_set: RefCell<HandleSet<GlVertexArray>>,
+	deleted_buffer_set: RefCell<HandleSet<GlBuffer>>,
+	deleted_sampler_set: RefCell<HandleSet<SamplerHandle>>,
+	buffer_element_table: RefCell<HandleTable<GlBuffer, bool>>, // 버퍼마다 처음 묶은 대상이 ELEMENT_ARRAY_BUFFER 인지. (WebGL 은 둘 사이를 오가며 묶지 못하게 한다)
 	screen_framebuffer: Cell<Option<GlFramebuffer>>, // 엔진 화면 판. (있으면 기본 프레임 버퍼 묶기가 이것을 묶고 묶음 읽기는 None 으로 답한다, 원본 WebGLStateCache 의 #screenFramebuffer, reset 이 잊지 않는다)
 	screen_read_resolver: RefCell<Option<ScreenReadResolver>>, // 화면 판을 읽기 전에 푸는 함수. (화면 판과 같이 단다)
 }
@@ -248,8 +246,8 @@ impl GlStateCache {
 			stencil_function: GlFacePair::new(),
 			stencil_operation: GlFacePair::new(),
 			stencil_write_mask: GlFacePair::new(),
-			stencil_written_set: RefCell::new(HashSet::new()),
-			stencil_framebuffer_set: RefCell::new(HashSet::new()),
+			stencil_written_set: RefCell::default(),
+			stencil_framebuffer_set: RefCell::default(),
 			front_face: Cell::new(None),
 			cull_face_mode: Cell::new(None),
 			program: Cell::new(None),
@@ -259,19 +257,19 @@ impl GlStateCache {
 			uniform_block_list: [const { Cell::new(None) }; REMEMBERED_UNIFORM_BLOCK_COUNT],
 			sampler_binding_list: [const { Cell::new(None) }; REMEMBERED_SAMPLER_UNIT_COUNT],
 			constant_attribute_list: [const { Cell::new(None) }; REMEMBERED_ATTRIBUTE_COUNT],
-			draw_buffer_table: RefCell::new(HashMap::new()),
+			draw_buffer_table: RefCell::default(),
 			active_texture: Cell::new(None),
 			capability_list: Default::default(),
-			texture_binding_table: RefCell::new(HashMap::new()),
-			pixel_store_table: RefCell::new(HashMap::new()),
-			texture_target_table: RefCell::new(HashMap::new()),
-			program_link_status_table: RefCell::new(HashMap::new()),
-			deleted_framebuffer_set: RefCell::new(HashSet::new()),
-			deleted_texture_set: RefCell::new(HashSet::new()),
-			deleted_vertex_array_set: RefCell::new(HashSet::new()),
-			deleted_buffer_set: RefCell::new(HashSet::default()),
-			deleted_sampler_set: RefCell::new(HashSet::new()),
-			buffer_element_table: RefCell::new(HashMap::default()),
+			texture_binding_table: RefCell::default(),
+			pixel_store_table: RefCell::default(),
+			texture_target_table: RefCell::default(),
+			program_link_status_table: RefCell::default(),
+			deleted_framebuffer_set: RefCell::default(),
+			deleted_texture_set: RefCell::default(),
+			deleted_vertex_array_set: RefCell::default(),
+			deleted_buffer_set: RefCell::default(),
+			deleted_sampler_set: RefCell::default(),
+			buffer_element_table: RefCell::default(),
 			screen_framebuffer: Cell::new(None),
 			screen_read_resolver: RefCell::new(None),
 		}
@@ -463,6 +461,14 @@ impl GlStateCacheSlot {
 			return None;
 		}
 		Some(&attached.state_cache)
+	}
+
+	//==============================================================================
+	/// 건 상태 캐시. (끼운 장치의 길에서 앞단을 얻으며 스레드를 이미 본 자리에서, 앞단과 상태 캐시는 같은 스레드의 것으로 함께 짓는다)
+	//==============================================================================
+	#[inline]
+	fn peek(&self) -> Option<&GlStateCache> {
+		self.attached.get().map(|attached| &attached.state_cache)
 	}
 }
 
@@ -2553,6 +2559,25 @@ pub(crate) fn is_blend_equation(gl: &GlContext, mode: u32) -> bool {
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.blend_equations.get() == Some([mode, mode])))
 }
 
+//==============================================================================
+/// 2D 그리기의 상태가 섞기 인자 말고 모두 걸려 있는지. (Graphic 이 그리기마다 하나씩 견주던 것을 한 번에, 모르는 값이 있으면 거짓)
+///
+/// # 인자
+/// - `is_scissor_checked`: 가위도 꺼져 있어야 하는지.
+/// - `viewport`: 뷰포트.
+///
+/// # 돌려줌
+/// 섞기가 켜져 있고 식이 FUNC_ADD 이며, 깊이 시험과 면 버리기가 꺼져 있고 뷰포트가 그것이면 true.
+//==============================================================================
+pub(crate) fn is_flat_draw_state(gl: &GlContext, is_scissor_checked: bool, viewport: [i32; 4]) -> bool {
+	let Some(state_cache) = find(gl) else {
+		return false;
+	};
+	// CAPABILITY_LIST 의 차례다.
+	let [blend, cull_face, depth_test, _, _, _, _, scissor_test, ..] = &state_cache.capability_list;
+	blend.get() == Some(true) && cull_face.get() == Some(false) && depth_test.get() == Some(false) && (!is_scissor_checked || scissor_test.get() == Some(false)) && state_cache.blend_equations.get() == Some([glow::FUNC_ADD; 2]) && state_cache.viewport.get() == Some(viewport)
+}
+
 /// 뷰포트가 그것인지. (원본 isViewport, GL 에 묻지 않는다)
 #[inline]
 pub(crate) fn is_viewport(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) -> bool {
@@ -2585,6 +2610,27 @@ pub(crate) fn is_texture_bound(gl: &GlContext, texture_unit: u32, target: u32, t
 	}
 	let key = (texture_unit - glow::TEXTURE0) * 4 + texture_target_index as u32;
 	with_state_cache(gl, |state_cache| state_cache.is_some_and(|state_cache| state_cache.texture_binding_table.borrow().get(&key) == Some(&texture)))
+}
+
+//==============================================================================
+/// 유닛마다의 2D 텍스처 가운데 아직 묶이지 않은 것 고르기. (is_texture_bound 를 유닛마다 부르는 것과 같은 답을 한 번에, 그리기마다 열 몇 유닛을 견주는 자리에 쓴다)
+///
+/// # 인자
+/// - `binding_list`: 유닛의 번호(0 부터)와 묶을 텍스처. (32 개까지)
+///
+/// # 돌려줌
+/// 묶어야 하는 것의 비트. (목록의 차례, 모르는 유닛도 묶어야 하는 것이다)
+//==============================================================================
+pub(crate) fn read_unbound_texture_mask(gl: &GlContext, binding_list: &[(u32, Option<GlTexture>)]) -> u32 {
+	debug_assert!(binding_list.len() <= 32);
+	if gl.find_installed().is_some() {
+		return installed::read_unbound_texture_mask(gl, binding_list);
+	}
+	let Some(state_cache) = find(gl) else {
+		return ((1u64 << binding_list.len()) - 1) as u32;
+	};
+	let texture_binding_table = state_cache.texture_binding_table.borrow();
+	binding_list.iter().enumerate().fold(0, |mask, (index, (unit, texture))| mask | u32::from(texture_binding_table.get(&(unit * 4)) != Some(texture)) << index)
 }
 
 /// 스텐실 견주기가 그것인지. (원본 isStencilFunction)

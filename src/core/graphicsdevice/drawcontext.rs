@@ -39,7 +39,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache::{self, installed, GlUniformBlockBinding};
 use crate::core::graphic::GlUniformLocation;
-use crate::core::graphicsdevice::gldevice::{edit_sampler, HandleHasher};
+use crate::core::graphicsdevice::gldevice::{edit_sampler, HandleSet, HandleTable};
 use crate::core::graphicsdevice::glrenderstate::{read_draw_state, DrawState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::graphicsdevice::replaceabledevice::ReplaceableDevice;
@@ -49,8 +49,6 @@ use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use crate::graphics3d::stencilstate::CompareFunction;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
 
 pub(crate) mod vertexmemory;
@@ -73,9 +71,6 @@ const CHANGED_TEXTURE: u32 = 32;
 const CHANGED_UNIFORM_BLOCK: u32 = 64;
 /// 고정 정점 속성이 바뀌었다. (어느 자리인지는 changed_attribute_list)
 const CHANGED_CONSTANT_ATTRIBUTE: u32 = 128;
-
-/// 손잡이를 열쇠로 하는 표.
-type HandleTable<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 
 /// 유닛 하나에 넘긴 텍스처와 샘플러.
 type TextureChoice = (Option<TextureHandle>, Option<SamplerHandle>);
@@ -281,7 +276,7 @@ struct SamplerSlot {
 #[derive(Default)]
 struct ProgramRecord {
 	/// 자리마다 쓴 정수 유니폼. (샘플러가 읽는 유닛을 알 때 쓴다, 배열이면 첫 원소의 자리에 이어 쓴 것 모두)
-	integer_table: HashMap<u32, Vec<i32>>,
+	integer_table: HandleTable<u32, Vec<i32>>,
 	/// 샘플러의 목록. (꼴이 다른 텍스처를 묶은 적이 있는 유닛에서 처음 묻는다)
 	sampler_list: Option<Vec<SamplerSlot>>,
 }
@@ -376,7 +371,7 @@ struct PassMemory {
 	/// 적어 둔 비우기. (있으면 연 패스가 없다)
 	pending_clear: Option<PendingClear>,
 	/// 이 패스의 그리기가 읽은 텍스처.
-	read_texture_set: HashSet<TextureHandle, BuildHasherDefault<HandleHasher>>,
+	read_texture_set: HandleSet<TextureHandle>,
 	handed: HandedState,
 	/// 마지막 그리기의 도형과 고정 상태. (고정 상태가 바뀌거나 패스를 새로 열면 다시 짓는다)
 	draw_state: Option<(u32, DrawState)>,
@@ -390,7 +385,7 @@ struct PassMemory {
 #[derive(Default)]
 struct ResourceTable {
 	texture_table: HandleTable<TextureHandle, TextureRecord>,
-	sampler_set: HashSet<SamplerHandle>,
+	sampler_set: HandleSet<SamplerHandle>,
 	target_table: HandleTable<RenderTargetHandle, TargetRecord>,
 	program_table: HandleTable<ProgramHandle, ProgramRecord>,
 }
@@ -415,7 +410,7 @@ pub(crate) struct DrawContext {
 	/// 깊이 범위. (처음 값이 아니면 그리지 않고 멈춘다)
 	depth_range: Cell<[f32; 2]>,
 	/// 판마다의 읽을 색 판. (GL 의 READ_BUFFER, 없으면 첫 색 판)
-	read_buffer_table: RefCell<HashMap<Option<RenderTargetHandle>, u32>>,
+	read_buffer_table: RefCell<HandleTable<Option<RenderTargetHandle>, u32>>,
 	/// 고른 파이프라인을 적는 것. (환경 변수 VANILLA_SHADER_RECORD_PATH 를 주었을 때만 있다)
 	#[cfg(not(target_arch = "wasm32"))]
 	recorder: Option<Box<RefCell<PipelineRecorder>>>,
@@ -468,7 +463,7 @@ impl DrawContext {
 			clear_depth: Cell::new(1.0),
 			clear_stencil: Cell::new(0),
 			depth_range: Cell::new([0.0, 1.0]),
-			read_buffer_table: RefCell::new(HashMap::new()),
+			read_buffer_table: RefCell::default(),
 			#[cfg(not(target_arch = "wasm32"))]
 			recorder: PipelineRecorder::find().map(|recorder| Box::new(RefCell::new(recorder))),
 		}
@@ -573,6 +568,14 @@ impl DrawContext {
 	//==============================================================================
 	pub(crate) fn read_unit_texture(&self, unit: u32, shape_index: usize) -> Option<TextureHandle> {
 		self.binding.borrow().unit_list.get(unit as usize).and_then(|unit_binding| unit_binding.texture_list[shape_index])
+	}
+
+	//==============================================================================
+	/// 유닛마다의 2D 텍스처 가운데 아직 묶이지 않은 것의 비트. (목록의 차례)
+	//==============================================================================
+	pub(crate) fn read_unbound_texture_mask(&self, binding_list: &[(u32, Option<TextureHandle>)]) -> u32 {
+		let binding = self.binding.borrow();
+		binding_list.iter().enumerate().fold(0, |mask, (index, (unit, texture))| mask | u32::from(binding.unit_list.get(*unit as usize).and_then(|unit_binding| unit_binding.texture_list[0]) != *texture) << index)
 	}
 
 	//==============================================================================
@@ -1333,12 +1336,12 @@ impl InstalledDevice {
 	/// 유니폼 쓰기. (지금 쓰는 프로그램에, 자리나 프로그램이 없으면 GL 처럼 무시한다)
 	//==============================================================================
 	pub(crate) fn write_uniform(&self, gl: &GlContext, location: Option<&GlUniformLocation>, value: UniformValue) {
-		let draw_context = self.get_draw_context();
+		// (스레드는 프로그램을 읽으며 본다)
 		let (Some(location), Some(program)) = (location, installed::read_program(gl)) else {
 			return;
 		};
 		if let UniformValue::Int(1, values) = value {
-			draw_context.note_integer_uniform(program, location, values);
+			self.draw_context.note_integer_uniform(program, location, values);
 		}
 		self.device.write_uniform(program, location, value);
 	}
@@ -1355,15 +1358,16 @@ impl InstalledDevice {
 	/// - `index_format`: 색인으로 그리면 GL 함수가 받은 색인의 폭.
 	//==============================================================================
 	pub(crate) fn draw(&self, gl: &GlContext, function_name: &str, mode: u32, draw_call: &DrawCall, index_format: Option<IndexFormat>) {
-		let draw_context = self.get_draw_context();
-		let (Some(program), Some(vertex_array)) = (installed::read_program(gl), installed::read_vertex_array(gl)) else {
+		// (스레드는 묶음을 읽으며 본다)
+		let Some(installed::DrawBinding { program, vertex_array, target }) = installed::find_draw_binding(gl) else {
 			return;
 		};
+		let draw_context = &self.draw_context;
 		let Some(vertex_input) = self.resolve_vertex_input(function_name, vertex_array, index_format) else {
 			return;
 		};
 		let mut pass = draw_context.pass.borrow_mut();
-		self.open_pass(&mut pass, installed::read_draw_target(gl));
+		self.open_pass(&mut pass, target);
 		let changed_mask = draw_context.changed_mask.get();
 		if changed_mask != 0 || pass.draw_state.is_none_or(|(drawn_mode, _)| drawn_mode != mode) {
 			if !self.hand_over(gl, &mut pass, function_name, changed_mask, mode, program, vertex_input) {
@@ -1415,9 +1419,10 @@ impl InstalledDevice {
 		if changed_mask & CHANGED_VERTEX_INPUT != 0 {
 			pass.vertex_layout = device.read_vertex_layout(vertex_input);
 		}
-		let pipeline = PipelineDescriptor { program, vertex_layout: pass.vertex_layout, state: draw_state.state, target: signature };
 		let handed = &mut pass.handed;
-		if handed.pipeline != Some(pipeline) {
+		// 판의 꼴은 패스마다 하나라 견주지 않는다. (패스를 새로 열면 넘긴 것이 비어 있다)
+		if handed.pipeline.is_none_or(|pipeline| pipeline.program != program || pipeline.vertex_layout != pass.vertex_layout || pipeline.state != draw_state.state) {
+			let pipeline = PipelineDescriptor { program, vertex_layout: pass.vertex_layout, state: draw_state.state, target: signature };
 			if let Err(error) = device.set_pipeline(&pipeline) {
 				if self.drop_mismatched(|| error.clone()) {
 					return false;

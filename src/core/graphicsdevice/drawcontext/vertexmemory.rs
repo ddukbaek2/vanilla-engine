@@ -7,7 +7,8 @@
 //! - 지운 버퍼는 지금 묶인 정점 묶음에서만 풀린다. 다른 묶음이 쥐고 있으면 이름만 죽고, 쥔 묶음이 모두 지워지거나 다른 버퍼를 걸 때 장치의 것을 지운다. 그래서 장치가 그리는 묶음은 늘 살아 있는 버퍼만 쥔다.
 //! - 켠 속성에 내용이 있는 버퍼가 없거나, 색인으로 그리는데 색인 버퍼가 없으면 그리지 않는다. (GL 은 INVALID_OPERATION 을 내고 그리지 않는다)
 //==============================================================================
-use super::{DrawContext, HandleTable, InstalledDevice, CHANGED_UNIFORM_BLOCK, CHANGED_VERTEX_INPUT};
+use super::{DrawContext, InstalledDevice, CHANGED_UNIFORM_BLOCK, CHANGED_VERTEX_INPUT};
+use crate::core::graphicsdevice::gldevice::HandleTable;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 

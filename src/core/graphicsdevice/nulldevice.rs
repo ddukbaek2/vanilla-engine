@@ -4,10 +4,12 @@
 //! - GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌리는 데 쓴다. 데스크탑에서 VANILLA_GRAPHICS_DEVICE=null 로 고른다. 이때 창은 있어도 GL 컨텍스트는 짓지 않는다.
 //! - 한도와 형식은 흔한 데스크탑 GPU 의 값이다. 한도가 0 이거나 표본 수가 비면 엔진이 다른 길로 가서 돌려 보는 뜻이 줄어든다.
 //! - 셰이더는 짓지 않고 글의 선언만 읽는다. (shadertext.rs) 유니폼의 자리, 속성의 자리, 샘플러의 목록이 거기서 나온다. 글이 틀려도 대개 모른다. 셰이더가 맞는지는 OpenGL 장치로 본다.
+//! - 그리기마다 묻는 것은 가벼운 표에서 바로 답한다. 이 장치로 재면 엔진만의 CPU 시간이 나온다.
 //! - 부르는 차례의 약속은 보지 않는다. 그것은 검사 장치(checkdevice.rs)를 겹쳐 본다.
 //==============================================================================
 use crate::core::compressedtexture::CompressedTextureFormat;
 use crate::core::graphic::GlUniformLocation;
+use crate::core::graphicsdevice::gldevice::HandleTable;
 use crate::core::graphicsdevice::shaderpack::{ShaderReflection, ShaderUniformLocation};
 use crate::core::graphicsdevice::shadertext;
 use crate::core::graphicsdevice::types::*;
@@ -46,16 +48,17 @@ struct NullLayout {
 struct NullMemory {
 	/// 지금까지 준 번호의 수. (자원의 종류를 가리지 않고 하나씩 는다, 지운 번호는 다시 주지 않는다)
 	handle_count: u32,
-	texture_table: HashMap<TextureHandle, TextureFormat>,
+	texture_table: HandleTable<TextureHandle, TextureFormat>,
 	/// 표면마다의 형식과 표본 수.
-	surface_table: HashMap<SurfaceHandle, (TextureFormat, u32)>,
-	target_table: HashMap<RenderTargetHandle, TargetSignature>,
+	surface_table: HandleTable<SurfaceHandle, (TextureFormat, u32)>,
+	target_table: HandleTable<RenderTargetHandle, TargetSignature>,
 	/// 버퍼마다의 바이트 수.
-	buffer_table: HashMap<BufferHandle, usize>,
-	vertex_input_table: HashMap<VertexInputHandle, NullLayout>,
+	buffer_table: HandleTable<BufferHandle, usize>,
+	/// 정점 묶음마다의 꼴과 그 번호.
+	vertex_input_table: HandleTable<VertexInputHandle, (NullLayout, u32)>,
 	/// 꼴마다의 번호. (1 부터)
 	layout_number_table: HashMap<NullLayout, u32>,
-	program_table: HashMap<ProgramHandle, NullProgram>,
+	program_table: HandleTable<ProgramHandle, NullProgram>,
 }
 
 impl NullMemory {
@@ -84,8 +87,8 @@ impl NullMemory {
 		// 속성의 차례는 꼴에 들지 않는다.
 		layout.attribute_list.sort_by_key(|attribute| attribute.location);
 		let next_number = self.layout_number_table.len() as u32 + 1;
-		self.layout_number_table.entry(layout.clone()).or_insert(next_number);
-		self.vertex_input_table.insert(vertex_input, layout);
+		let number = *self.layout_number_table.entry(layout.clone()).or_insert(next_number);
+		self.vertex_input_table.insert(vertex_input, (layout, number));
 	}
 }
 
@@ -269,7 +272,7 @@ impl GraphicsDevice for NullDevice {
 
 	fn add_vertex_attributes(&self, vertex_input: VertexInputHandle, descriptor: &VertexInputDescriptor) {
 		let mut memory = self.memory.borrow_mut();
-		let mut layout = memory.vertex_input_table.get(&vertex_input).cloned().unwrap_or_default();
+		let mut layout = memory.vertex_input_table.get(&vertex_input).map(|(layout, _)| layout.clone()).unwrap_or_default();
 		let slot_count = layout.layout_list.len() as u32;
 		layout.attribute_list.retain(|attribute| descriptor.attributes.iter().all(|added| added.location != attribute.location));
 		layout.attribute_list.extend(descriptor.attributes.iter().map(|attribute| VertexAttribute { buffer_slot: attribute.buffer_slot + slot_count, ..*attribute }));
@@ -285,7 +288,7 @@ impl GraphicsDevice for NullDevice {
 
 	fn read_vertex_layout(&self, vertex_input: VertexInputHandle) -> u32 {
 		let memory = self.memory.borrow();
-		memory.vertex_input_table.get(&vertex_input).and_then(|layout| memory.layout_number_table.get(layout)).copied().unwrap_or(0)
+		memory.vertex_input_table.get(&vertex_input).map_or(0, |(_, number)| *number)
 	}
 
 	fn delete_vertex_input(&self, vertex_input: VertexInputHandle) {

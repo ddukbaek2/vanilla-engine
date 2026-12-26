@@ -31,7 +31,7 @@ use crate::core::graphicsdevice::GraphicsDevice;
 use crate::graphics3d::stencilstate::CompareFunction;
 use glow::HasContext;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -414,7 +414,7 @@ impl GlTextureRecord {
 struct GlTextureTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 텍스처가 모두 사라져 비운다)
 	loss_count: u32,
-	record_table: HashMap<TextureHandle, GlTextureRecord>,
+	record_table: HandleTable<TextureHandle, GlTextureRecord>,
 }
 
 //==============================================================================
@@ -481,7 +481,9 @@ impl GlBufferRecord {
 }
 
 //==============================================================================
-/// 손잡이를 표에서 찾는 해시. (손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 2D 그리기마다 찾는 버퍼의 표와 판을 옮길 때마다 찾는 판의 표, 상태 캐시가 유니폼 블록을 묶을 때마다 찾는 버퍼의 표에 쓴다, 맥 M2 에서 표준 해시는 한 번에 5 ns, 이것은 1 ns 아래다)
+/// 그리기마다 찾는 표의 해시. (손잡이와 번호와 짧은 이름, 맥 M2 에서 표를 한 번 찾는 데 표준 해시는 번호 6 ns, 유니폼 이름 13 ns 이고 이것은 1.5 ns 와 6 ns 다)
+/// - 손잡이는 GL 이 차례로 주는 작은 수라 곱하기 하나로 충분하다. 이름은 여덟 바이트씩 곱한다.
+/// - 표준 해시와 달리 일부러 겹치게 지은 열쇠를 막지 않는다. 밖에서 온 글을 끝없이 받는 표에는 쓰지 않는다.
 //==============================================================================
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HandleHasher(u64);
@@ -491,14 +493,30 @@ impl Hasher for HandleHasher {
 		self.0
 	}
 
+	#[inline]
 	fn write(&mut self, bytes: &[u8]) {
-		for byte in bytes {
-			self.write_u64(*byte as u64);
+		let mut chunk_list = bytes.chunks_exact(8);
+		for chunk in &mut chunk_list {
+			self.write_u64(u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]));
+		}
+		let rest = chunk_list.remainder();
+		if !rest.is_empty() {
+			self.write_u64(rest.iter().fold(rest.len() as u64, |value, byte| value << 8 | *byte as u64));
 		}
 	}
 
 	#[inline]
+	fn write_u8(&mut self, value: u8) {
+		self.write_u64(value as u64);
+	}
+
+	#[inline]
 	fn write_u32(&mut self, value: u32) {
+		self.write_u64(value as u64);
+	}
+
+	#[inline]
+	fn write_usize(&mut self, value: usize) {
 		self.write_u64(value as u64);
 	}
 
@@ -510,13 +528,19 @@ impl Hasher for HandleHasher {
 	}
 }
 
+/// 그리기마다 찾는 표.
+pub(crate) type HandleTable<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
+
+/// 그리기마다 찾는 묶음.
+pub(crate) type HandleSet<K> = HashSet<K, BuildHasherDefault<HandleHasher>>;
+
 //==============================================================================
 /// 살아 있는 버퍼의 기억.
 //==============================================================================
 struct GlBufferTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 버퍼가 모두 사라져, 다음 버퍼를 지을 때 비운다)
 	loss_count: u32,
-	record_table: HashMap<BufferHandle, GlBufferRecord, BuildHasherDefault<HandleHasher>>,
+	record_table: HandleTable<BufferHandle, GlBufferRecord>,
 }
 
 //==============================================================================
@@ -535,9 +559,9 @@ struct GlVertexInputTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 묶음이 모두 사라져 묶음마다의 기억을 비운다, 꼴의 번호는 그대로다)
 	loss_count: u32,
 	/// 묶음마다의 꼴 번호.
-	layout_number_table: HashMap<VertexInputHandle, u32>,
+	layout_number_table: HandleTable<VertexInputHandle, u32>,
 	/// 묶음마다의 색인 폭. (색인 버퍼가 없으면 없다, 그릴 때 읽는다)
-	index_format_table: HashMap<VertexInputHandle, IndexFormat, BuildHasherDefault<HandleHasher>>,
+	index_format_table: HandleTable<VertexInputHandle, IndexFormat>,
 	/// 지금까지 나온 꼴. (번호는 자리 + 1)
 	layout_list: Vec<GlVertexLayout>,
 	/// 색인 버퍼를 올리고 읽을 때 묶는 버텍스 어레이. (처음 쓸 때 짓는다)
@@ -626,7 +650,7 @@ struct GlRenderTargetTable {
 	loss_count: u32,
 	surface_table: HashMap<SurfaceHandle, GlSurfaceRecord>,
 	/// 장치가 지은 판. (게임이 GL 로 지은 판은 없다)
-	record_table: HashMap<RenderTargetHandle, GlRenderTargetRecord, BuildHasherDefault<HandleHasher>>,
+	record_table: HandleTable<RenderTargetHandle, GlRenderTargetRecord>,
 	/// 창(캔버스)의 꼴. (처음 물을 때 읽는다, 창이 사는 동안 바뀌지 않는다)
 	screen_signature: Option<TargetSignature>,
 }
@@ -668,7 +692,7 @@ struct GlProgramTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 프로그램과 셰이더가 모두 사라져 비운다)
 	loss_count: u32,
 	/// 장치가 지은 프로그램. (게임이 GL 로 지은 것은 없다)
-	record_table: HashMap<ProgramHandle, GlProgramRecord, BuildHasherDefault<HandleHasher>>,
+	record_table: HandleTable<ProgramHandle, GlProgramRecord>,
 	/// 링크가 끝났다는 것을 모르는 채 지우라고 한 프로그램. (웹만, delete_settled_programs 가 끝난 것부터 지운다)
 	deferred_deletion_list: Vec<ProgramHandle>,
 }
@@ -713,11 +737,11 @@ impl GlDevice {
 			limits: OnceLock::new(),
 			format_support_cache: Mutex::new(FormatSupportCache { loss_count: 0, support_table: HashMap::new() }),
 			constant_parameter_list: std::array::from_fn(|_| OnceLock::new()),
-			texture_table: Mutex::new(GlTextureTable { loss_count: 0, record_table: HashMap::new() }),
+			texture_table: Mutex::new(GlTextureTable { loss_count: 0, record_table: HashMap::default() }),
 			changed_unpack_alignment: AtomicI32::new(0),
 			changed_pack_alignment: AtomicI32::new(0),
 			buffer_table: Mutex::new(GlBufferTable { loss_count: 0, record_table: HashMap::default() }),
-			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::new(), index_format_table: HashMap::default(), layout_list: Vec::new(), index_work_vertex_array: None }),
+			vertex_input_table: Mutex::new(GlVertexInputTable { loss_count: 0, layout_number_table: HashMap::default(), index_format_table: HashMap::default(), layout_list: Vec::new(), index_work_vertex_array: None }),
 			render_target_table: Mutex::new(GlRenderTargetTable { loss_count: 0, surface_table: HashMap::new(), record_table: HashMap::default(), screen_signature: None }),
 			program_table: Mutex::new(GlProgramTable { loss_count: 0, record_table: HashMap::default(), deferred_deletion_list: Vec::new() }),
 			explicit_state: Mutex::new(glpass::GlExplicitState::default()),

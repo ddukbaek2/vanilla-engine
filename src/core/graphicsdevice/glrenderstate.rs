@@ -298,9 +298,9 @@ pub(crate) fn build_draw_state(fixed_state: &GlFixedState, mode: u32, target: &T
 		color_attachment_mask = 0;
 		color_write = [false; 4];
 	}
-	let written_format_list: Vec<Option<TextureFormat>> = target.colors.iter().enumerate().filter(|(index, _)| color_attachment_mask & (1 << index) != 0).map(|(_, format)| *format).collect();
-	let is_integer = !written_format_list.is_empty() && written_format_list.iter().all(|format| format.is_some_and(|format| format.is_integer()));
-	let is_clamped = written_format_list.iter().all(|format| format.is_some_and(|format| format.is_normalized()));
+	let is_written_format_all = |is_matched: fn(TextureFormat) -> bool| target.colors.iter().enumerate().filter(|(index, _)| color_attachment_mask & (1 << index) != 0).all(|(_, format)| format.is_some_and(is_matched));
+	let is_integer = color_attachment_mask != 0 && is_written_format_all(|format| format.is_integer());
+	let is_clamped = is_written_format_all(|format| format.is_normalized());
 	let mut blend = None;
 	if fixed_state.is_blend && color_attachment_mask != 0 && !is_integer {
 		let [source_color, target_color, source_alpha, target_alpha] = fixed_state.blend_factors;
@@ -382,6 +382,9 @@ pub(crate) fn build_draw_state(fixed_state: &GlFixedState, mode: u32, target: &T
 /// - `target`: 그리는 판의 꼴.
 //==============================================================================
 pub(crate) fn read_fixed_state(gl: &GlContext, target: &TargetSignature) -> GlFixedState {
+	if gl.find_installed().is_some() {
+		return glstatecache::installed::read_fixed_state(gl, target);
+	}
 	let is_enabled = |capability: u32| unsafe { glstatecache::is_enabled(gl, capability) };
 	let read_value = |parameter: u32| unsafe { glstatecache::get_parameter_i32(gl, parameter) } as u32;
 	let [is_blend, is_cull_face, is_depth_test, is_stencil_test, is_polygon_offset] = [glow::BLEND, glow::CULL_FACE, glow::DEPTH_TEST, glow::STENCIL_TEST, glow::POLYGON_OFFSET_FILL].map(is_enabled);

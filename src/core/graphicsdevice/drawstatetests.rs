@@ -425,3 +425,45 @@ fn draw_state_from_memory_matches_real_gl() {
 	assert!(built_state_list.len() > 200 && error_count > 100, "서로 다른 상태 {} 개, 까닭 {} 번", built_state_list.len(), error_count);
 	assert_eq!(unsafe { gl.read_opengl("raw").get_error() }, glow::NO_ERROR);
 }
+
+//==============================================================================
+/// 파이프라인의 열쇠의 해시는 고정 상태와 판의 꼴의 칸을 모두 본다. (백엔드가 파이프라인을 찾는 표, 한 칸만 달라도 다른 값이다)
+//==============================================================================
+#[test]
+fn pipeline_key_hash_sees_every_field() {
+	use std::hash::{BuildHasher, RandomState};
+	let blend = BlendState { color: [BlendFactor::One, BlendFactor::Zero], alpha: [BlendFactor::One, BlendFactor::Zero], operation: [BlendOperation::Add; 2] };
+	let stencil_face = StencilFace { compare: CompareFunction::Always, operations: [StencilOperation::Keep; 3] };
+	let stencil = StencilFaces { front: stencil_face, back: stencil_face, read_mask: 0xFF, write_mask: 0xFF };
+	let base = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], color_attachment_mask: 1, cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
+	let mut state_list = vec![base];
+	state_list.extend([Topology::TriangleStrip, Topology::Lines, Topology::Points].map(|topology| RenderState { topology, ..base }));
+	state_list.extend((0..4).map(|channel| RenderState { color_write: std::array::from_fn(|index| index != channel), ..base }));
+	state_list.extend([2, 3, 0x80].map(|color_attachment_mask| RenderState { color_attachment_mask, ..base }));
+	state_list.extend([Face::Front, Face::Back].map(|face| RenderState { cull: Some(face), ..base }));
+	state_list.push(RenderState { is_front_counter_clockwise: false, ..base });
+	state_list.push(RenderState { is_alpha_to_coverage: true, ..base });
+	state_list.extend([(CompareFunction::Never, false), (CompareFunction::Never, true), (CompareFunction::Always, false)].map(|depth| RenderState { depth: Some(depth), ..base }));
+	state_list.extend([[0, 0], [1, 0], [0, 1]].map(|depth_bias| RenderState { depth_bias: Some(depth_bias), ..base }));
+	for (color, alpha, operation) in [(blend.color, blend.alpha, blend.operation), ([BlendFactor::Zero, BlendFactor::Zero], blend.alpha, blend.operation), ([BlendFactor::One, BlendFactor::SourceAlphaSaturate], blend.alpha, blend.operation), (blend.color, [BlendFactor::Zero, BlendFactor::Zero], blend.operation), (blend.color, [BlendFactor::One, BlendFactor::One], blend.operation), (blend.color, blend.alpha, [BlendOperation::Maximum, BlendOperation::Add]), (blend.color, blend.alpha, [BlendOperation::Add, BlendOperation::Maximum])] {
+		state_list.push(RenderState { blend: Some(BlendState { color, alpha, operation }), ..base });
+	}
+	let changed_face_list = [StencilFace { compare: CompareFunction::Less, ..stencil_face }, StencilFace { operations: [StencilOperation::Zero, StencilOperation::Keep, StencilOperation::Keep], ..stencil_face }, StencilFace { operations: [StencilOperation::Keep, StencilOperation::DecrementWrap, StencilOperation::Keep], ..stencil_face }, StencilFace { operations: [StencilOperation::Keep, StencilOperation::Keep, StencilOperation::Invert], ..stencil_face }];
+	state_list.push(RenderState { stencil: Some(stencil), ..base });
+	state_list.extend(changed_face_list.iter().flat_map(|face| [StencilFaces { front: *face, ..stencil }, StencilFaces { back: *face, ..stencil }]).chain([StencilFaces { read_mask: 1, ..stencil }, StencilFaces { write_mask: 1, ..stencil }]).map(|stencil| RenderState { stencil: Some(stencil), ..base }));
+	let mut signature = TargetSignature { sample_count: 1, ..TargetSignature::EMPTY };
+	signature.colors[0] = Some(TextureFormat::Rgba8Unorm);
+	let mut signature_list = vec![signature, TargetSignature { sample_count: 4, ..signature }, TargetSignature { depth_stencil: Some(TextureFormat::Depth24Stencil8), ..signature }, TargetSignature { depth_stencil: Some(TextureFormat::Depth24), ..signature }];
+	signature_list.extend([(0, Some(TextureFormat::Rgba16Float)), (1, Some(TextureFormat::Rgba8Unorm)), (7, Some(TextureFormat::Rgba8Unorm)), (0, None)].map(|(index, format)| {
+		let mut changed = signature;
+		changed.colors[index] = format;
+		changed
+	}));
+
+	let hash_builder = RandomState::new();
+	let state_hash_set: std::collections::HashSet<u64> = state_list.iter().map(|state| hash_builder.hash_one(state)).collect();
+	assert_eq!(state_hash_set.len(), state_list.len(), "고정 상태의 한 칸만 다른 것이 같은 해시다");
+	let signature_hash_set: std::collections::HashSet<u64> = signature_list.iter().map(|signature| hash_builder.hash_one(signature)).collect();
+	assert_eq!(signature_hash_set.len(), signature_list.len(), "판의 꼴의 한 칸만 다른 것이 같은 해시다");
+	assert_eq!(hash_builder.hash_one(base), hash_builder.hash_one(RenderState { ..base }));
+}

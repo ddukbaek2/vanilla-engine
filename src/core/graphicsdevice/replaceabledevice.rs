@@ -14,12 +14,10 @@
 //!   장치에 GraphicsDevice::lose_device 를 부르고, 장치가 그것을 하지 못하면 이 자리가 잃은 척한다. 되살린 뒤의 그림을 잃지 않은 그림과 견줄 때 쓴다.
 //==============================================================================
 use crate::core::graphic::GlUniformLocation;
-use crate::core::graphicsdevice::gldevice::HandleHasher;
+use crate::core::graphicsdevice::gldevice::{HandleSet, HandleTable};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 
@@ -69,7 +67,7 @@ struct NameSlot {
 #[derive(Default)]
 struct NameTable {
 	/// 첫 장치에서 지어 아직 지우지 않은 번호. (바꾼 뒤에는 죽은 이름이라, 새 이름이 이것과 겹치지 않게 비켜 준다)
-	first_number_set: HashSet<NonZeroU32, BuildHasherDefault<HandleHasher>>,
+	first_number_set: HandleSet<NonZeroU32>,
 	slot_list: Vec<NameSlot>,
 	free_slot_list: Vec<u32>,
 }
@@ -156,13 +154,13 @@ impl NameTable {
 #[derive(Default)]
 struct LocationTable {
 	/// 첫 장치가 준 번호. (바꾼 뒤에는 죽은 자리라, 새 이름이 이것과 겹치지 않게 비켜 준다)
-	first_number_set: HashSet<u32, BuildHasherDefault<HandleHasher>>,
+	first_number_set: HandleSet<u32>,
 	/// 다음에 줄 이름. (죽은 이름을 다시 주지 않게 늘 앞으로 간다)
 	next_name: u32,
 	/// 이름마다의 프로그램과 장치의 번호.
-	number_table: HashMap<u32, (ProgramHandle, u32), BuildHasherDefault<HandleHasher>>,
+	number_table: HandleTable<u32, (ProgramHandle, u32)>,
 	/// 프로그램과 장치의 번호마다의 이름. (같은 유니폼을 다시 물으면 같은 이름이다)
-	name_table: HashMap<(ProgramHandle, u32), u32, BuildHasherDefault<HandleHasher>>,
+	name_table: HandleTable<(ProgramHandle, u32), u32>,
 }
 
 impl LocationTable {

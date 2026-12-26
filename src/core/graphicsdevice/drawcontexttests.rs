@@ -7,6 +7,7 @@ use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
 use crate::core::graphicsdevice::checkdevice::CheckDevice;
 use crate::core::graphicsdevice::gldevice::GlDevice;
+use crate::core::graphicsdevice::glrenderstate::read_fixed_state;
 use crate::core::graphicsdevice::*;
 use std::rc::Rc;
 
@@ -165,6 +166,13 @@ fn read_answers(gl: &GlContext, stage: &StateStage) -> Vec<(String, String)> {
 			for parameter in [glow::STENCIL_REF, glow::STENCIL_BACK_REF] {
 				add(format!("스텐실 기준값 0x{:X}", parameter), gl.get_parameter_i32(parameter).clamp(0, 0xFF).to_string());
 			}
+			// 그리기의 고정 상태. (지금 길은 상태 함수로 하나씩, 끼운 길은 기억에서 바로 읽는다)
+			let mut fixed_state = read_fixed_state(gl, &gl.read_device_target_signature(Some(stage.target_list[0])));
+			for face in fixed_state.stencil_faces.iter_mut().flatten() {
+				let (function, reference, read_mask) = face.function;
+				(face.function, face.write_mask) = ((function, reference.clamp(0, 0xFF), read_mask & 0xFF), face.write_mask & 0xFF);
+			}
+			add(String::from("고정 상태"), format!("{:?}", fixed_state));
 		}
 		add(String::from("깊이 쓰기"), gl.get_parameter_bool(glow::DEPTH_WRITEMASK).to_string());
 		add(String::from("색 쓰기"), format!("{:?}", gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK)));
@@ -211,6 +219,12 @@ fn read_answers(gl: &GlContext, stage: &StateStage) -> Vec<(String, String)> {
 		for location in [0, 1, 7] {
 			add(format!("고정 속성 {}", location), format!("{:?}", glstatecache::read_constant_attribute(gl, location)));
 		}
+	}
+	// 유닛 여럿을 한 번에 견준 답은 하나씩 견준 답과 같다. (모르는 유닛은 길마다 달라 두 길을 견주지 않는다)
+	let binding_list: Vec<(u32, Option<TextureHandle>)> = (0..12).map(|index| (index % 4, if index < 4 { None } else { Some(stage.texture_list[index as usize / 4 - 1]) })).collect();
+	let unbound_mask = glstatecache::read_unbound_texture_mask(gl, &binding_list);
+	for (index, (unit, texture)) in binding_list.into_iter().enumerate() {
+		assert_eq!(unbound_mask & 1 << index == 0, glstatecache::is_texture_bound(gl, glow::TEXTURE0 + unit, glow::TEXTURE_2D, texture), "유닛 {} 의 텍스처", unit);
 	}
 	answer_list
 }

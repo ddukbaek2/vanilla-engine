@@ -7,24 +7,25 @@
 //! - 밖에서 부르는 함수는 모두 #[cold] 와 #[inline(never)] 다. 부르는 상태 함수가 커져 OpenGL 을 바로 부르는 길에서 펼쳐지지 못하면 한 번에 2 ~ 4 ns 늦어진다.
 //! - 값이 정말 바뀔 때만 앞단에 바뀐 갈래를 알린다. (DrawContext::mark_changed) 같은 값을 다시 거는 그리기는 앞단이 아무것도 견주지 않는다.
 //==============================================================================
-use super::{find, find_bound_framebuffer, GlDrawBufferList, GlFacePair, GlStateCache, GlStencilState, GlUniformBlockBinding, BLEND_EQUATION_LIST, BLEND_FACTOR_LIST, REMEMBERED_DRAW_BUFFER_COUNT, TEXTURE_TARGET_LIST};
+use super::{find_bound_framebuffer, GlDrawBufferList, GlFacePair, GlStateCache, GlStencilState, GlUniformBlockBinding, BLEND_EQUATION_LIST, BLEND_FACTOR_LIST, REMEMBERED_DRAW_BUFFER_COUNT, TEXTURE_TARGET_LIST};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
 use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VIEWPORT};
 use crate::core::graphicsdevice::gldevice;
-use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerDescriptor, SamplerHandle};
+use crate::core::graphicsdevice::glrenderstate::GlFixedState;
+use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerDescriptor, SamplerHandle, TargetSignature};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::graphicsdevice::{DeviceHandle, GraphicsDevice};
 use std::cell::Cell;
 
 //==============================================================================
-/// 끼운 장치의 앞단과 상태 기억. (끼운 장치는 지을 때 상태 캐시를 건다)
+/// 끼운 장치의 앞단과 상태 기억. (끼운 장치는 지을 때 상태 캐시를 건다, 스레드는 앞단을 얻으며 한 번만 본다)
 //==============================================================================
 #[inline]
 fn expect_parts(gl: &GlContext) -> (&DrawContext, &GlStateCache) {
 	let draw_context = gl.expect_installed().get_draw_context();
-	(draw_context, find(gl).expect("끼운 장치는 지은 스레드에서만 씁니다."))
+	(draw_context, gl.get_state_cache_slot().peek().expect("끼운 장치는 지을 때 상태 캐시를 건다"))
 }
 
 //==============================================================================
@@ -813,6 +814,15 @@ pub(super) fn is_texture_bound(gl: &GlContext, texture_unit: u32, shape_index: u
 }
 
 //==============================================================================
+/// 유닛마다의 2D 텍스처 가운데 아직 묶이지 않은 것의 비트. (glstatecache 의 같은 이름 함수)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(super) fn read_unbound_texture_mask(gl: &GlContext, binding_list: &[(u32, Option<GlTexture>)]) -> u32 {
+	expect_parts(gl).0.read_unbound_texture_mask(binding_list)
+}
+
+//==============================================================================
 /// 활성 유닛에 묶인 텍스처. (대상마다, 모르는 대상이면 None)
 //==============================================================================
 #[cold]
@@ -1074,6 +1084,59 @@ pub(crate) fn get_parameter_f32(gl: &GlContext, parameter: u32) -> f32 {
 
 //==============================================================================
 // 앞단이 그리고 비우는 순간에 읽는 것.
+//==============================================================================
+/// 그리기 하나가 쓰는 묶음.
+//==============================================================================
+pub(crate) struct DrawBinding {
+	pub(crate) program: GlProgram,
+	pub(crate) vertex_array: GlVertexArray,
+	/// 그리기에 묶인 판. (None 이면 창)
+	pub(crate) target: Option<GlFramebuffer>,
+}
+
+//==============================================================================
+/// 그리기가 쓰는 묶음 읽기. (프로그램이나 정점 묶음이 없으면 None, 스레드를 여기서 본다)
+//==============================================================================
+#[inline]
+pub(crate) fn find_draw_binding(gl: &GlContext) -> Option<DrawBinding> {
+	let (_, state_cache) = expect_parts(gl);
+	Some(DrawBinding { program: read_known(&state_cache.program)?, vertex_array: read_known(&state_cache.vertex_array)?, target: read_known(&state_cache.draw_framebuffer) })
+}
+
+//==============================================================================
+/// 그리기 하나를 정하는 GL 상태. (glrenderstate 의 같은 이름 함수가 상태 함수를 거쳐 읽는 것과 같은 값을 기억에서 바로)
+///
+/// # 인자
+/// - `target`: 그리는 판의 꼴.
+//==============================================================================
+pub(crate) fn read_fixed_state(gl: &GlContext, target: &TargetSignature) -> GlFixedState {
+	let (_, state_cache) = expect_parts(gl);
+	// CAPABILITY_LIST 의 차례다.
+	let [is_blend, is_cull_face, is_depth_test, _, is_polygon_offset, is_alpha_to_coverage, is_sample_coverage, _, is_stencil_test, is_rasterizer_discard] = state_cache.capability_list.each_ref().map(read_known);
+	let has_stencil = target.depth_stencil.is_some_and(|format| format.has_stencil());
+	GlFixedState {
+		is_blend,
+		blend_factors: if is_blend { read_known(&state_cache.blend_factors) } else { [glow::ONE, glow::ZERO, glow::ONE, glow::ZERO] },
+		blend_equations: if is_blend { read_known(&state_cache.blend_equations) } else { [glow::FUNC_ADD; 2] },
+		blend_color: if is_blend { read_known(&state_cache.blend_color) } else { [0.0; 4] },
+		color_write_mask: read_known(&state_cache.color_write_mask),
+		draw_buffer_list: read_draw_buffers(gl).0,
+		is_cull_face,
+		cull_face_mode: if is_cull_face { read_known(&state_cache.cull_face_mode) } else { glow::BACK },
+		front_face: read_known(&state_cache.front_face),
+		is_depth_test,
+		depth_function: if is_depth_test { read_known(&state_cache.depth_function) } else { glow::LESS },
+		is_depth_written: is_depth_test && read_known(&state_cache.depth_write_mask),
+		is_stencil_test,
+		stencil_faces: (is_stencil_test && has_stencil).then(|| read_stencil_faces(gl)),
+		is_polygon_offset,
+		polygon_offset: if is_polygon_offset { read_known(&state_cache.polygon_offset) } else { [0.0; 2] },
+		is_alpha_to_coverage,
+		is_sample_coverage,
+		is_rasterizer_discard,
+	}
+}
+
 //==============================================================================
 /// 그리기에 묶인 판. (엔진 화면 판도 그대로, None 이면 창)
 //==============================================================================

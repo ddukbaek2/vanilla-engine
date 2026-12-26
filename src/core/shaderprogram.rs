@@ -7,7 +7,7 @@
 use crate::core::glcontext::{GlContext, GlContextIdentity};
 use crate::core::graphicsdevice::ProgramDescriptor;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::core::graphicsdevice::gldevice::HandleTable;
 
 /// 엔진이 이름으로 정한 뼈 행렬 유니폼 블록의 이름. (링크한 프로그램에 이 이름의 블록이 있으면 JOINT_BLOCK_BINDING 자리에 묶는다, 원본 JOINT_BLOCK_NAME)
 /// - 뼈 행렬 같은 큰 배열은 기본 블록 유니폼 한도(WebGL2 가 보장하는 최솟값 256 칸)에 들지 않아 유니폼 블록으로 넘긴다.
@@ -129,8 +129,8 @@ pub(crate) fn describe_caller(location: &std::panic::Location) -> String {
 //==============================================================================
 pub struct ShaderProgram {
 	program: crate::core::graphic::GlProgram,
-	uniform_location_table: RefCell<HashMap<String, Option<crate::core::graphic::GlUniformLocation>>>,
-	attribute_location_table: RefCell<HashMap<String, Option<u32>>>,
+	uniform_location_table: RefCell<HandleTable<String, Option<crate::core::graphic::GlUniformLocation>>>,
+	attribute_location_table: RefCell<HandleTable<String, Option<u32>>>,
 	/// 짓기를 맡긴 채 아직 끝내지 않았는지. (맡긴 셰이더와 끝났다고 확인한 것은 그래픽 장치가 기억한다)
 	is_build_pending: std::cell::Cell<bool>,
 	/// 지은 컨텍스트. (상태 캐시를 걸지 않은 컨텍스트면 None)
@@ -174,8 +174,8 @@ impl ShaderProgram {
 		})?;
 		Ok(ShaderProgram {
 			program,
-			uniform_location_table: RefCell::new(HashMap::new()),
-			attribute_location_table: RefCell::new(HashMap::new()),
+			uniform_location_table: RefCell::default(),
+			attribute_location_table: RefCell::default(),
 			is_build_pending: std::cell::Cell::new(is_deferred),
 			context_identity: gl.read_identity(),
 			program_use: None,

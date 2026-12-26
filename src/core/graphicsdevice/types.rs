@@ -19,6 +19,7 @@ use crate::core::compressedtexture::CompressedTextureFormat;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 #[cfg(not(target_arch = "wasm32"))]
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
 //==============================================================================
@@ -1267,7 +1268,7 @@ pub struct StencilFaces {
 /// assert_ne!(state, shadow_state);
 /// ```
 //==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderState {
 	/// 도형.
 	pub topology: Topology,
@@ -1294,6 +1295,30 @@ pub struct RenderState {
 	pub is_alpha_to_coverage: bool,
 }
 
+impl Hash for RenderState {
+	//==============================================================================
+	/// 해시. (백엔드는 파이프라인이 바뀔 때마다 이 열쇠로 표를 찾는다. 칸마다 따로 넣으면 표준 해시가 스무 번 넘게 돌아, 비트로 모아 많아야 세 번 넣는다)
+	//==============================================================================
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let pack_flags = |flag_list: [bool; 4]| flag_list.iter().enumerate().fold(0u64, |mask, (index, flag)| mask | (*flag as u64) << index);
+		let mut word = self.topology as u64 | pack_flags(self.color_write) << 2 | (self.color_attachment_mask as u64) << 6;
+		word |= self.cull.map_or(0, |face| face as u64 + 1) << 14 | pack_flags([self.is_front_counter_clockwise, self.is_alpha_to_coverage, self.stencil.is_some(), self.depth_bias.is_some()]) << 16;
+		word |= self.depth.map_or(0, |(compare, is_written)| (compare as u64) << 1 | (is_written as u64) << 4 | 1) << 20;
+		if let Some(blend) = &self.blend {
+			let factors = blend.color.iter().chain(&blend.alpha).fold(0u64, |factors, factor| factors << 4 | *factor as u64);
+			word |= (factors << 7 | (blend.operation[0] as u64) << 4 | (blend.operation[1] as u64) << 1 | 1) << 25;
+		}
+		state.write_u64(word);
+		if let Some(stencil) = &self.stencil {
+			let faces = [&stencil.front, &stencil.back].into_iter().fold(0u64, |faces, face| face.operations.iter().fold(faces << 3 | face.compare as u64, |faces, operation| faces << 3 | *operation as u64));
+			state.write_u64(faces << 16 | (stencil.read_mask as u64) << 8 | stencil.write_mask as u64);
+		}
+		if let Some([factor, units]) = self.depth_bias {
+			state.write_u64((factor as u64) << 32 | units as u64);
+		}
+	}
+}
+
 //==============================================================================
 /// 판의 꼴. (파이프라인이 어느 판에 맞는지)
 ///
@@ -1306,7 +1331,7 @@ pub struct RenderState {
 /// assert_eq!((signature.colors[0], signature.sample_count), (Some(TextureFormat::Rgba8Unorm), 4));
 /// ```
 //==============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetSignature {
 	/// 색 판의 형식. (붙인 것이 없거나 엔진의 표에 없는 형식이면 None)
 	pub colors: [Option<TextureFormat>; MAXIMUM_COLOR_ATTACHMENT_COUNT],
@@ -1314,6 +1339,22 @@ pub struct TargetSignature {
 	pub depth_stencil: Option<TextureFormat>,
 	/// 표본 수. (멀티샘플이 아니면 1)
 	pub sample_count: u8,
+}
+
+impl Hash for TargetSignature {
+	//==============================================================================
+	/// 해시. (빈 자리는 넣지 않고 어느 자리가 찼는지만 비트로 넣는다)
+	//==============================================================================
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let format_list = || self.colors.iter().chain([&self.depth_stencil]).enumerate();
+		let used_mask = format_list().filter(|(_, format)| format.is_some()).fold(0u32, |mask, (index, _)| mask | 1 << index);
+		state.write_u32(used_mask << 8 | self.sample_count as u32);
+		for (_, format) in format_list() {
+			if let Some(format) = format {
+				format.hash(state);
+			}
+		}
+	}
 }
 
 impl TargetSignature {
