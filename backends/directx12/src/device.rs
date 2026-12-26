@@ -322,7 +322,7 @@ impl DeviceState {
 		self.commands.collect();
 		let result = window.resize_buffers(screen_size);
 		let is_resized = self.commands.check_result("스왑체인의 크기 바꾸기", result).is_some();
-		let result = if is_resized { window.reopen_buffers(&mut self.builder) } else { Ok(()) };
+		let result = if is_resized { window.open_buffers(&mut self.builder) } else { Ok(()) };
 		self.window = Some(window);
 		if self.commands.is_device_lost() {
 			return Err(DeviceError::DeviceLost);
@@ -519,8 +519,8 @@ impl DirectX12Device {
 	/// 장치. DirectX 12 의 기능 단계 11_0 과 셰이더 모델 6.0 을 받는 GPU 가 없으면 까닭.
 	//==============================================================================
 	pub fn new_with_library(library: ShaderPackLibrary) -> Result<DirectX12Device, String> {
-		if std::env::var("VANILLA_DIRECTX12_DEBUG").is_ok_and(|value| value == "1") {
-			if let Err(error) = enable_debug_layer() {
+		if let Some(value) = std::env::var("VANILLA_DIRECTX12_DEBUG").ok().filter(|value| ["1", "2"].contains(&value.as_str())) {
+			if let Err(error) = enable_debug_layer(value == "2") {
 				eprintln!("{} (윈도우의 선택적 기능 '그래픽 도구' 를 깔아야 합니다)", error);
 			}
 		}
@@ -610,9 +610,7 @@ impl DirectX12Device {
 		let state = device.state.get_mut();
 		state.screen_sample_count = sample_count;
 		// 창에 한 번 붙이면 그 창에는 OpenGL 이 다시 그리지 못한다. 그래서 맨 뒤에 붙인다.
-		if std::env::var("VANILLA_DIRECTX12_PRESENT").map_or(true, |value| value != "0") {
-			state.window = Some(WindowOutput::new(state.commands.get_queue(), &mut state.builder, windows::Win32::Foundation::HWND(window), request.screen_size, request.use_vertical_sync)?);
-		}
+		state.window = Some(WindowOutput::new(state.commands.get_queue(), &mut state.builder, windows::Win32::Foundation::HWND(window), request.screen_size, request.use_vertical_sync)?);
 		Ok(device)
 	}
 
@@ -719,6 +717,11 @@ impl Drop for DirectX12Device {
 		let state = self.state.get_mut();
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
+		// 버퍼를 쥔 것이 남으면 스왑체인이 창에 붙은 채로 남는다. 버퍼를 무덤까지 비운 뒤에 스왑체인을 놓는다.
+		if let Some(mut window) = state.window.take() {
+			window.release_buffers();
+			state.commands.collect();
+		}
 	}
 }
 

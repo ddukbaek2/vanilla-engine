@@ -195,9 +195,9 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
-	/// 버퍼마다 판에 붙을 것 짓기.
+	/// 버퍼마다 판에 붙을 것 짓기. (지은 뒤와 크기를 바꾼 뒤에)
 	//==============================================================================
-	fn open_buffers(&mut self, builder: &mut TextureBuilder) -> Result<(), String> {
+	pub(crate) fn open_buffers(&mut self, builder: &mut TextureBuilder) -> Result<(), String> {
 		for index in 0..WINDOW_BUFFER_COUNT {
 			// SAFETY: 스왑체인을 지을 때 준 수 안의 번호다.
 			let buffer: ID3D12Resource = explain("스왑체인의 버퍼 받기", unsafe { self.swap_chain.GetBuffer(index) })?;
@@ -235,13 +235,6 @@ impl WindowOutput {
 		}
 		self.buffer_size = screen_size;
 		Ok(())
-	}
-
-	//==============================================================================
-	/// 바꾼 크기의 버퍼 열기.
-	//==============================================================================
-	pub(crate) fn reopen_buffers(&mut self, builder: &mut TextureBuilder) -> Result<(), String> {
-		self.open_buffers(builder)
 	}
 
 	//==============================================================================
@@ -314,11 +307,13 @@ impl WindowOutput {
 	/// 넘겼으면 Ok. 장치를 잃었으면 그 오류.
 	//==============================================================================
 	pub(crate) fn present(&mut self) -> windows::core::Result<()> {
-		self.has_turn = self.turn_handle.is_none();
-		self.retry_instant = None;
 		let flags = if self.is_tearing_allowed { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
 		// SAFETY: 버퍼는 넘기는 상태로 옮겼다.
-		unsafe { self.swap_chain.Present(u32::from(self.use_vertical_sync), flags) }.ok()
+		unsafe { self.swap_chain.Present(u32::from(self.use_vertical_sync), flags) }.ok()?;
+		// 넘기지 못했으면 칸을 쓰지 않은 것이라 다음 프레임이 이어 쓴다.
+		self.has_turn = self.turn_handle.is_none();
+		self.retry_instant = None;
+		Ok(())
 	}
 
 	//==============================================================================

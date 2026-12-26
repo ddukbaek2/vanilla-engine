@@ -1,9 +1,10 @@
 //==============================================================================
 // 같은 예제를 두 이름표로 찍은 그림을 화소로 견준다. (captureexamples.cjs 가 <이름표>_<예제>_<프레임>.png 로 남긴 것)
-// - 실행: node .github/scripts/comparecaptures.cjs <저장 폴더> <기준 이름표> <견줄 이름표>
+// - 실행: node .github/scripts/comparecaptures.cjs <저장 폴더> <기준 이름표> <견줄 이름표> [같아야 하는 예제,예제,...]
 // - 그림마다 다른 화소 수, 눈에 띄게 다른 화소 수(채널 차이 NOTICEABLE_DIFFERENCE 넘음), 가장 큰 채널 차이를 찍고 <견줄 이름표>_compare.json 에도 쓴다.
 // - 눈에 띄게 다른 화소가 있는 그림은 차이를 열 배로 밝힌 <견줄 이름표>_<예제>_<프레임>_difference.png 를 남긴다.
 // - 그리는 드라이버가 다르면 가장자리의 반올림이 갈리므로 다름을 실패로 치지 않는다. 짝이 없는 그림과 크기가 다른 그림만 끝 코드 1.
+//   같아야 하는 예제의 이름을 주면, 그 예제의 그림은 눈에 띄게 다른 화소가 하나라도 있으면 실패로 친다.
 //==============================================================================
 const fs = require("fs");
 const path = require("path");
@@ -12,12 +13,13 @@ const { PNG } = require("pngjs");
 const NOTICEABLE_DIFFERENCE = 8;
 const DIFFERENCE_SCALE = 10;
 
-const [directoryText, baseTag, otherTag] = process.argv.slice(2);
+const [directoryText, baseTag, otherTag, strictText] = process.argv.slice(2);
 if (!directoryText || !baseTag || !otherTag) {
-	console.log("쓰는 법: node .github/scripts/comparecaptures.cjs <저장 폴더> <기준 이름표> <견줄 이름표>");
+	console.log("쓰는 법: node .github/scripts/comparecaptures.cjs <저장 폴더> <기준 이름표> <견줄 이름표> [같아야 하는 예제,예제,...]");
 	process.exit(2);
 }
 const directory = path.resolve(directoryText);
+const strictNameList = (strictText || "").split(",").map((name) => name.trim()).filter((name) => name !== "");
 const nameList = fs.readdirSync(directory).filter((fileName) => fileName.startsWith(baseTag + "_") && fileName.endsWith(".png")).map((fileName) => fileName.slice(baseTag.length + 1, -4)).sort();
 const resultList = [];
 let failureCount = 0;
@@ -56,7 +58,10 @@ for (const name of nameList) {
 	if (noticeableCount > 0) {
 		fs.writeFileSync(path.join(directory, `${otherTag}_${name}_difference.png`), PNG.sync.write(difference));
 	}
-	console.log(`${name}: 다른 화소 ${(differentCount / pixelCount * 100).toFixed(3)}%, 눈에 띄는 화소 ${noticeableCount} (${(noticeableCount / pixelCount * 100).toFixed(3)}%), 가장 큰 차이 ${maximumDifference}`);
+	// 그림의 이름은 <예제>_<프레임> 이다.
+	const isFailed = noticeableCount > 0 && strictNameList.includes(name.slice(0, name.lastIndexOf("_")));
+	failureCount += isFailed ? 1 : 0;
+	console.log(`${isFailed ? "실패 " : ""}${name}: 다른 화소 ${(differentCount / pixelCount * 100).toFixed(3)}%, 눈에 띄는 화소 ${noticeableCount} (${(noticeableCount / pixelCount * 100).toFixed(3)}%), 가장 큰 차이 ${maximumDifference}`);
 	resultList.push({ name, pixelCount, differentCount, noticeableCount, maximumDifference });
 }
 fs.writeFileSync(path.join(directory, `${otherTag}_compare.json`), JSON.stringify(resultList, null, "\t"));

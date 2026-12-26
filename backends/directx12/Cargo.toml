@@ -26,8 +26,19 @@ windows = { version = "0.62", default-features = false, features = ["std", "Win3
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 # 백엔드들이 같이 쓰는 시험의 장면과 기준 그림.
 vanilla-engine-testscenes = { path = "../testscenes" }
+# 엔진의 예제를 베껴 짓는 것(backends/runexamples.sh)이 쓴다. (엔진이 이미 쓰는 판)
+glow = "0.18"
+serde_json = "1"
+web-time = "1"
+# 재기(benches/drawcost.rs)가 쓰는 것. (견줄 OpenGL 의 숨긴 창, 스레드의 CPU 시간)
+windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 # 창에 내기. (창은 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 [[test]]
 name = "window"
+harness = false
+
+# 2D 그리기의 CPU 시간. (네 길을 번갈아 재는 표, 시험 틀 없이 main 으로 돈다)
+[[bench]]
+name = "drawcost"
 harness = false

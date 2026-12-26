@@ -129,6 +129,24 @@ mod checks {
 			let mut bytes = [0u8; 4];
 			device.read_target(None, 0, [39, 29, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
 			assert_eq!(bytes, [0, 255, 0, 128], "화면 읽기는 왼쪽 아래에서 잰다");
+			// 화면에서 텍스처로 옮기는 것과 판으로 옮기는 것도 푼 색을 읽는다.
+			let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+			let texture = device.create_texture(&TextureDescriptor::new_target_plane("Window test", TextureFormat::Rgba8Unorm, [8, 8], sampler)).unwrap();
+			let copy_target = device.create_render_target(&RenderTargetDescriptor { label: "Window test", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).unwrap();
+			device.copy_target_to_texture(None, [36, 26], texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: [8, 8] });
+			let read_copies = || [[3, 3], [4, 3], [3, 4]].map(|[x, y]| {
+				let mut bytes = [0u8; 4];
+				device.read_target(Some(copy_target), 0, [x, y, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
+				bytes
+			});
+			let expected_copies = [[0, 255, 0, 128], [255, 0, 0, 255], [255, 0, 0, 255]];
+			assert_eq!(read_copies(), expected_copies, "화면에서 텍스처로 옮기기");
+			open_pass(&device, Some(copy_target), Some(BLUE));
+			device.end_pass();
+			device.blit(&BlitDescriptor::new_color(None, [36, 26, 44, 34], Some(copy_target), [0, 0, 8, 8]));
+			assert_eq!(read_copies(), expected_copies, "화면에서 판으로 옮기기");
+			device.delete_render_target(copy_target);
+			device.delete_texture(texture);
 			open_pass(&device, None, None);
 			device.clear_rect([width as i32 - 20, height as i32 - 10, 20, 10], &[Some(BLUE)], [true; 4], None, None);
 			device.end_pass();

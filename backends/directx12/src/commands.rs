@@ -158,7 +158,7 @@ impl CommandStream {
 				graveyard,
 				is_device_lost: false,
 				monitor,
-				information_queue: device.cast().ok(),
+				information_queue: open_information_queue(device),
 				timestamp_frequency,
 				query_heap,
 				query_buffer,
@@ -171,6 +171,7 @@ impl CommandStream {
 	//==============================================================================
 	/// 명령 큐. (스왑체인이 여기에 넘기기를 적는다)
 	//==============================================================================
+	#[cfg_attr(vanilla_external_platform, allow(dead_code))]
 	pub(crate) fn get_queue(&self) -> &ID3D12CommandQueue {
 		&self.queue
 	}
@@ -740,15 +741,38 @@ impl Drop for CommandStream {
 //==============================================================================
 /// 검사 층 켜기. (장치를 짓기 앞에)
 ///
+/// # 인자
+/// - `is_gpu_checked`: 셰이더가 읽고 쓰는 자리까지 GPU 에서 볼지. (GPU-based validation, 많이 느리다)
+///
 /// # 돌려줌
 /// 켰으면 Ok, 검사 층이 없는 기계면 까닭.
 //==============================================================================
-pub(crate) fn enable_debug_layer() -> Result<(), String> {
+pub(crate) fn enable_debug_layer(is_gpu_checked: bool) -> Result<(), String> {
 	let mut debug: Option<ID3D12Debug> = None;
 	// SAFETY: 결과의 자리를 준다.
 	unsafe {
 		explain("검사 층 열기", D3D12GetDebugInterface(&mut debug))?;
-		take_result("검사 층 열기", debug)?.EnableDebugLayer();
+		let debug = take_result("검사 층 열기", debug)?;
+		debug.EnableDebugLayer();
+		if is_gpu_checked {
+			explain("검사 층의 GPU 쪽 검사 열기", debug.cast::<ID3D12Debug1>())?.SetEnableGPUBasedValidation(true);
+		}
 	}
 	Ok(())
+}
+
+//==============================================================================
+/// 검사 층의 글을 받을 곳. (검사 층을 켰을 때만 있다)
+/// - 물건을 짓고 지운 알림과, 자주 비우는 값이 아닌 색으로 비웠다는 알림은 받지 않는다. 뒤의 것은 틀린 것이 아니라 느릴 수 있다는 말이고, 비우는 색은 게임이 정한다.
+//==============================================================================
+fn open_information_queue(device: &ID3D12Device) -> Option<ID3D12InfoQueue> {
+	let information_queue: ID3D12InfoQueue = device.cast().ok()?;
+	let mut severity_list = [D3D12_MESSAGE_SEVERITY_INFO];
+	let mut number_list = [D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE, D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE];
+	let denied = D3D12_INFO_QUEUE_FILTER_DESC { NumSeverities: severity_list.len() as u32, pSeverityList: severity_list.as_mut_ptr(), NumIDs: number_list.len() as u32, pIDList: number_list.as_mut_ptr(), ..Default::default() };
+	// SAFETY: 목록들은 부르는 동안 살아 있다.
+	unsafe {
+		let _ = information_queue.AddStorageFilterEntries(&D3D12_INFO_QUEUE_FILTER { DenyList: denied, ..Default::default() });
+	}
+	Some(information_queue)
 }
