@@ -326,11 +326,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: 시험 짓기
-        run: cargo test -p vanilla-engine-directx12 --lib --tests --no-run
+        run: cargo test -p vanilla-engine-directx12 -p vanilla-engine-backendshared --lib --tests --no-run
 
       - name: 단위 시험
         if: ${{ !cancelled() }}
-        run: cargo test -p vanilla-engine-directx12 --lib 2>&1 | tee "$OUT/logs/test_lib.log"
+        run: cargo test -p vanilla-engine-directx12 -p vanilla-engine-backendshared --lib 2>&1 | tee "$OUT/logs/test_lib.log"
 
       - name: 장치의 시험 (검사 층)
         if: ${{ !cancelled() }}

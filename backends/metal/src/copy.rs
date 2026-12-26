@@ -57,6 +57,7 @@ fn read_blit_rects(descriptor: &BlitDescriptor, source: &TargetAttachment, targe
 
 /// 멀티샘플 화면을 언제 푸는지. (푼 그림이 있어야 했던 패스를 적어, 다음 프레임에서 그 패스만 닫으면서 푼다)
 /// - 풀 자리를 걸고 연 패스는 닫을 때 늘 풀어야 하고, 이어 그릴 패스면 표본까지 남겨 두 배로 비싸다. 걸지 않고 연 패스가 마지막이면 뒤에 따로 푸는 패스가 하나 는다. 프레임의 패스는 대개 앞 프레임과 같아 둘 다 드물다.
+/// - 앞 프레임에 없던 차례의 패스는 이 프레임에서 앞서 그린 패스의 푼 그림이 쓰였는지를 따른다. 화면이 바뀌어 패스가 갑자기 는 프레임이 그것이다. 모두 걸고 열면 쓰지 않을 그림을 패스마다 풀어, 섞기 모드 예순여덟을 한꺼번에 그리기 시작한 프레임 하나의 GPU 시간이 86 ms 였다. (그 뒤의 프레임은 24 ms, 이렇게 고르면 첫 프레임도 24 ms)
 #[derive(Default)]
 pub(crate) struct ScreenResolves {
 	/// 이 프레임에서 연 화면 패스의 수.
@@ -77,12 +78,15 @@ impl ScreenResolves {
 	/// 화면의 패스를 하나 열기.
 	///
 	/// # 돌려줌
-	/// 풀 자리를 걸고 열지. (앞 프레임에 없던 차례면 건다)
+	/// 풀 자리를 걸고 열지. (앞 프레임에 있던 차례면 그때처럼, 없던 차례면 이 프레임에서 마지막으로 그린 패스처럼 한다. 아직 그린 것이 없으면 건다)
 	//==============================================================================
 	pub(crate) fn open_pass(&mut self) -> bool {
 		let index = self.pass_count;
 		self.pass_count += 1;
-		index >= self.previous_pass_count || self.previous_needed_list.binary_search(&index).is_ok()
+		if index < self.previous_pass_count {
+			return self.previous_needed_list.binary_search(&index).is_ok();
+		}
+		self.drawn_index.is_none_or(|drawn_index| self.needed_list.last() == Some(&drawn_index))
 	}
 
 	//==============================================================================
@@ -753,4 +757,47 @@ impl DeviceState {
 pub(crate) fn create_texture_attachment(record: &TextureRecord, handle: TextureHandle, level: u32, layer: u32) -> TargetAttachment {
 	let (slice, depth_plane) = split_layer(record.shape, layer);
 	TargetAttachment { texture: record.texture.clone(), handle: Some(handle), format: record.format, size: read_level_size(record.size, level), sample_count: 1, level, slice, depth_plane }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::ScreenResolves;
+
+	//==============================================================================
+	/// 한 프레임의 화면 패스들.
+	///
+	/// # 인자
+	/// - `resolves`: 적는 것.
+	/// - `need_list`: 패스마다, 닫은 뒤에 푼 그림이 있어야 하는지.
+	///
+	/// # 돌려줌
+	/// 닫으면서 푼 패스의 수와, 뒤에 따로 푼 수.
+	//==============================================================================
+	fn run_frame(resolves: &mut ScreenResolves, need_list: &[bool]) -> [usize; 2] {
+		let mut counts = [0; 2];
+		for is_needed in need_list {
+			let is_resolved = resolves.open_pass();
+			resolves.close_pass(is_resolved);
+			counts[0] += usize::from(is_resolved);
+			counts[1] += usize::from(*is_needed && resolves.note_need());
+		}
+		resolves.end_frame();
+		counts
+	}
+
+	//==============================================================================
+	/// 패스가 갑자기 늘어도 쓰지 않을 그림을 풀지 않고, 프레임마다 푸는 화면은 첫 프레임부터 닫으면서 푼다. 다음 프레임부터는 쓰는 것만 푼다.
+	//==============================================================================
+	#[test]
+	fn sudden_passes_are_not_resolved_in_vain() {
+		let mut resolves = ScreenResolves::default();
+		assert_eq!([run_frame(&mut resolves, &[true]), run_frame(&mut resolves, &[true])], [[1, 0]; 2], "패스 하나인 화면");
+		// 화면을 표본에서 바로 떠 가는 패스들. 창에 넘기느라 마지막만 푼다.
+		let mut need_list = [false; 69];
+		need_list[68] = true;
+		assert_eq!([run_frame(&mut resolves, &need_list), run_frame(&mut resolves, &need_list)], [[1, 1], [1, 0]]);
+		assert_eq!([run_frame(&mut resolves, &[true]), run_frame(&mut resolves, &[true])], [[0, 1], [1, 0]]);
+		// 패스마다 푼 그림을 읽는 화면. (배경 흐림)
+		assert_eq!([run_frame(&mut resolves, &[true; 9]), run_frame(&mut resolves, &[true; 9])], [[9, 0]; 2]);
+	}
 }
