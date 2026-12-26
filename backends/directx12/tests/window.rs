@@ -292,6 +292,14 @@ mod checks {
 	}
 
 	//==============================================================================
+	/// 장치를 잃게 하지 못하는 기계에서 건너뛰기. (와인, VANILLA_REQUIRE_WINDOW=1 이면 실패한다)
+	//==============================================================================
+	fn skip_lost_device() {
+		assert!(!is_enabled("VANILLA_REQUIRE_WINDOW"), "장치를 일부러 잃게 하지 못했다");
+		println!("건너뜀: 이 기계의 드라이버는 장치를 일부러 잃게 하는 부름을 받지 않는다");
+	}
+
+	//==============================================================================
 	/// 장치를 잃으면 그 프레임을 끝까지 받고 닫을 때 알리며, 같은 창에 새 장치를 붙일 수 있다.
 	//==============================================================================
 	fn check_lost_device(request: &GraphicsDeviceRequest) {
@@ -304,7 +312,7 @@ mod checks {
 				open_pass(&device, None, Some(RED));
 			}
 			if !device.remove_device() {
-				println!("건너뜀: 이 기계의 드라이버는 장치를 일부러 잃게 하는 부름을 받지 않는다");
+				skip_lost_device();
 				return;
 			}
 			if is_inside_frame {
@@ -459,7 +467,7 @@ mod checks {
 		let text = String::from_utf8_lossy(&output.stderr).into_owned();
 		println!("도는 도중에 장치를 잃게 한 엔진의 글:\n{}", text);
 		if output.status.success() && text.contains("장치를 잃게 함: false") {
-			println!("건너뜀: 이 기계의 드라이버는 장치를 일부러 잃게 하는 부름을 받지 않는다");
+			skip_lost_device();
 			return;
 		}
 		assert!(!output.status.success() && text.contains("'directx12'") && (text.contains("를 잃었습니다") || text.contains("DeviceLost")), "엔진이 까닭을 담아 멈추지 않았다");
