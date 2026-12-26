@@ -1,18 +1,20 @@
 //==============================================================================
 //! 글 폴더에서 꾸러미까지. (여럿을 동시에 돌린다)
-//! - 같은 짝은 하나로 모으고, 같은 단계 글은 glslang 을 한 번만, 같은 SPIR-V 는 spirv-cross 를 한 번만 부른다.
+//! - 같은 짝은 하나로 모으고, 같은 단계 글은 glslang 을 한 번만, 같은 SPIR-V 는 spirv-cross 를 한 번만, 같은 HLSL 은 dxc 를 한 번만 부른다.
 //! - 일은 차례표의 번호로 나누고 결과를 그 번호에 담는다. 스레드 수와 끝나는 차례가 달라도 결과가 바이트까지 같다.
 //! - 하나가 실패해도 나머지를 끝까지 굽는다.
 //==============================================================================
+use crate::dxil::check_link;
 use crate::reflection::{link_stages, CompiledStage, LinkedPair};
 use crate::source::prepare_source;
 use crate::spirv::Module;
-use crate::toolchain::Toolchain;
+use crate::toolchain::{ShaderText, Toolchain, DXC_VERSION_PREFIX, STAGE_EXTENSION_LIST};
+use crate::variant::{create_variants, list_integer_attributes, ModuleVariant};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
 
 //==============================================================================
 /// 구울 짝 하나.
@@ -25,6 +27,48 @@ pub struct SourcePair {
 	pub sources: [String; 2],
 	/// 두 글의 해시.
 	pub hashes: [SourceHash; 2],
+}
+
+//==============================================================================
+/// 굽는 선택.
+//==============================================================================
+#[derive(Clone, Debug)]
+pub struct BakeOption {
+	/// 낼 표적. (Dxil 이 들면 Toolchain::find_dxc 를 먼저 거친다)
+	pub target_list: Vec<ShaderTarget>,
+	/// vertexJoints 말고 정수로 받는 변형을 지을 정점 속성의 이름.
+	pub integer_attribute_names: Vec<String>,
+	/// 옮긴 HLSL 글도 BakeResult::hlsl_list 에 담을지. (표적과 상관없다)
+	pub keeps_hlsl: bool,
+	/// 스레드 수. (몇으로 해도 결과가 같다)
+	pub thread_count: usize,
+}
+
+impl BakeOption {
+	//==============================================================================
+	/// 표적과 스레드 수로 생성. (나머지는 처음 값)
+	///
+	/// # 인자
+	/// - `target_list`: 낼 표적.
+	/// - `thread_count`: 스레드 수.
+	///
+	/// # 돌려줌
+	/// 선택.
+	//==============================================================================
+	pub fn new(target_list: &[ShaderTarget], thread_count: usize) -> BakeOption {
+		BakeOption { target_list: target_list.to_vec(), integer_attribute_names: Vec::new(), keeps_hlsl: false, thread_count }
+	}
+}
+
+//==============================================================================
+/// 옮긴 HLSL 글 하나.
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HlslFile {
+	/// 파일 이름. (`<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl`, 변형이면 해시 뒤에 `.integer` 나 `.point`)
+	pub name: String,
+	/// 내용.
+	pub bytes: Vec<u8>,
 }
 
 //==============================================================================
@@ -47,6 +91,8 @@ pub struct BakeResult {
 	pub pair_list: Vec<ShaderPackPair>,
 	/// 굽지 못한 것. (받은 차례)
 	pub failure_list: Vec<BakeFailure>,
+	/// 구운 짝의 HLSL 글. (BakeOption::keeps_hlsl 일 때만, 짝마다 본래 것과 변형들)
+	pub hlsl_list: Vec<HlslFile>,
 }
 
 //==============================================================================
@@ -126,19 +172,63 @@ fn run_parallel<Item: Sync, Output: Send>(item_list: &[Item], thread_count: usiz
 	output_list.into_inner().unwrap().into_iter().flatten().collect()
 }
 
+/// 옮기는 일의 목록. (같은 일은 한 번만 담는다)
+struct WorkList<Work: Clone + Eq + std::hash::Hash> {
+	index_table: HashMap<Work, usize>,
+	work_list: Vec<Work>,
+}
+
+impl<Work: Clone + Eq + std::hash::Hash> WorkList<Work> {
+	//==============================================================================
+	/// 빈 목록.
+	//==============================================================================
+	fn new() -> WorkList<Work> {
+		WorkList { index_table: HashMap::new(), work_list: Vec::new() }
+	}
+
+	//==============================================================================
+	/// 일 하나 담고 번호 받기. (이미 있으면 그 번호)
+	//==============================================================================
+	fn add(&mut self, work: Work) -> usize {
+		*self.index_table.entry(work).or_insert_with_key(|work| {
+			self.work_list.push(work.clone());
+			self.work_list.len() - 1
+		})
+	}
+}
+
+/// 짝 하나가 받을 것들의 번호.
+struct PairPlan {
+	/// Metal 과 Vulkan 의 정점과 조각.
+	code_list: Vec<(ShaderTarget, [usize; 2])>,
+	/// DirectX 의 글들. (본래 것이 앞이고 변형이 뒤, DXIL 도 HLSL 도 내지 않으면 비었다)
+	hlsl_list: Vec<HlslPlan>,
+}
+
+/// DirectX 의 두 단계 하나.
+struct HlslPlan {
+	/// 변형의 갈래와 정수로 받는 속성. (본래 것이면 None)
+	variant: Option<(ShaderVariantKind, Vec<String>)>,
+	vertex: usize,
+	/// 조각. (변형이 본래 것을 쓰면 None)
+	fragment: Option<usize>,
+}
+
 //==============================================================================
 /// 짝들 굽기.
 ///
 /// # 인자
 /// - `toolchain`: 부를 프로그램들.
 /// - `pair_list`: 구울 짝. (remove_same_pairs 를 거친 것)
-/// - `target_list`: 낼 표적.
-/// - `thread_count`: 스레드 수. (몇으로 해도 결과가 같다)
+/// - `option`: 표적과 나머지 선택.
 ///
 /// # 돌려줌
 /// 구운 짝과 굽지 못한 짝.
 //==============================================================================
-pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], target_list: &[ShaderTarget], thread_count: usize) -> BakeResult {
+pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &BakeOption) -> BakeResult {
+	let thread_count = option.thread_count;
+	let is_dxil_baked = option.target_list.contains(&ShaderTarget::Dxil);
+	let is_hlsl_converted = is_dxil_baked || option.keeps_hlsl;
 	// 1. 서로 다른 단계 글마다 glslang.
 	let mut stage_table: HashMap<(usize, SourceHash), usize> = HashMap::new();
 	let mut stage_list: Vec<(usize, &str)> = Vec::new();
@@ -151,45 +241,80 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], target_list: 
 		}
 	}
 	let compiled_list = run_parallel(&stage_list, thread_count, |(stage, source)| compile_source(toolchain, *stage, source));
-	// 2. 짝마다 두 단계를 맞춰 자리를 매긴다.
-	let linked_list: Vec<Result<LinkedPair, String>> = run_parallel(pair_list, thread_count, |pair| {
+	// 2. 짝마다 두 단계를 맞춰 자리를 매기고, DirectX 로 옮기면 변형도 짓는다.
+	let linked_list: Vec<Result<(LinkedPair, Vec<ModuleVariant>), String>> = run_parallel(pair_list, thread_count, |pair| {
 		let get_stage = |stage: usize| compiled_list[stage_table[&(stage, pair.hashes[stage])]].as_ref();
 		match (get_stage(VERTEX_STAGE), get_stage(FRAGMENT_STAGE)) {
-			(Ok(vertex), Ok(fragment)) => link_stages([vertex, fragment]),
+			(Ok(vertex), Ok(fragment)) => {
+				let linked = link_stages([vertex, fragment])?;
+				let variant_list = if is_hlsl_converted { create_variants(&linked, &option.integer_attribute_names) } else { Vec::new() };
+				Ok((linked, variant_list))
+			}
 			(vertex, fragment) => {
 				let error_list: Vec<String> = [("정점", vertex), ("조각", fragment)].into_iter().filter_map(|(stage_name, result)| Some(format!("{} 셰이더 {}", stage_name, result.err()?))).collect();
 				Err(error_list.join("\n    "))
 			}
 		}
 	});
-	// 3. 서로 다른 (SPIR-V, 표적)마다 옮긴다. (정점 글이 같으면 짝이 달라도 대개 SPIR-V 까지 같다)
-	let mut conversion_table: HashMap<Conversion, usize> = HashMap::new();
-	let mut conversion_list: Vec<Conversion> = Vec::new();
-	let conversion_index_list: Vec<Result<Vec<[usize; 2]>, String>> = linked_list.iter().map(|linked| {
-		let linked = linked.as_ref().map_err(String::clone)?;
+	// 3. 서로 다른 (SPIR-V, 옮길 꼴)마다 옮긴다. (정점 글이 같으면 짝이 달라도 대개 SPIR-V 까지 같다)
+	let mut conversion_list: WorkList<Conversion> = WorkList::new();
+	let plan_list: Vec<Option<PairPlan>> = linked_list.iter().map(|linked| {
+		let (linked, variant_list) = linked.as_ref().ok()?;
 		let module_bytes = [linked.modules[VERTEX_STAGE].write(), linked.modules[FRAGMENT_STAGE].write()];
-		Ok(target_list.iter().map(|target| [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| {
-			let conversion = Conversion { stage, target: *target, spirv_bytes: module_bytes[stage].clone() };
-			*conversion_table.entry(conversion.clone()).or_insert_with(|| {
-				conversion_list.push(conversion);
-				conversion_list.len() - 1
-			})
-		})).collect())
+		let mut add = |stage: usize, form: ConversionForm, spirv_bytes: Vec<u8>| conversion_list.add(Conversion { stage, form, spirv_bytes });
+		let mut plan = PairPlan { code_list: Vec::new(), hlsl_list: Vec::new() };
+		for target in &option.target_list {
+			let form = match target {
+				ShaderTarget::Msl => ConversionForm::Text(ShaderText::Msl),
+				ShaderTarget::Spirv => ConversionForm::Spirv,
+				ShaderTarget::Dxil => continue,
+			};
+			plan.code_list.push((*target, [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| add(stage, form, module_bytes[stage].clone()))));
+		}
+		if is_hlsl_converted {
+			let form = ConversionForm::Text(ShaderText::Hlsl);
+			let [vertex_bytes, fragment_bytes] = module_bytes;
+			plan.hlsl_list.push(HlslPlan { variant: None, vertex: add(VERTEX_STAGE, form, vertex_bytes), fragment: Some(add(FRAGMENT_STAGE, form, fragment_bytes)) });
+			plan.hlsl_list.extend(variant_list.iter().map(|variant| HlslPlan { variant: Some((variant.kind, variant.integer_attributes.clone())), vertex: add(VERTEX_STAGE, form, variant.vertex.write()), fragment: variant.fragment.as_ref().map(|fragment| add(FRAGMENT_STAGE, form, fragment.write())) }));
+		}
+		Some(plan)
 	}).collect();
-	let converted_list = run_parallel(&conversion_list, thread_count, |conversion| convert_module(toolchain, conversion));
-	// 4. 모으기.
-	let mut result = BakeResult::default();
-	for ((pair, linked), conversion_indices) in pair_list.iter().zip(linked_list).zip(conversion_index_list) {
-		let collected = conversion_indices.and_then(|conversion_indices| {
-			let mut code_list = Vec::new();
-			for (target, [vertex_index, fragment_index]) in target_list.iter().zip(conversion_indices) {
-				code_list.push(ShaderCode { target: *target, vertex: converted_list[vertex_index].clone()?, fragment: converted_list[fragment_index].clone()? });
+	let converted_list = run_parallel(&conversion_list.work_list, thread_count, |conversion| convert_module(toolchain, conversion));
+	// 4. 서로 다른 HLSL 글마다 dxc.
+	let mut source_list: WorkList<(usize, &[u8])> = WorkList::new();
+	let mut dxil_index_table: HashMap<usize, usize> = HashMap::new();
+	if is_dxil_baked {
+		for (index, (conversion, converted)) in conversion_list.work_list.iter().zip(&converted_list).enumerate() {
+			if let (ConversionForm::Text(ShaderText::Hlsl), Ok(source)) = (conversion.form, converted) {
+				dxil_index_table.insert(index, source_list.add((conversion.stage, source)));
 			}
-			Ok((linked?.reflection, code_list))
+		}
+	}
+	let dxil_list = run_parallel(&source_list.work_list, thread_count, |(stage, source)| toolchain.compile_dxil(source, *stage));
+	let read_dxil = |index: usize| -> Result<Vec<u8>, String> {
+		converted_list[index].as_ref().map_err(String::clone)?;
+		dxil_list[dxil_index_table[&index]].clone()
+	};
+	// 5. 모으기.
+	let mut result = BakeResult::default();
+	for ((pair, linked), plan) in pair_list.iter().zip(linked_list).zip(plan_list) {
+		let collected = linked.and_then(|(linked, _)| {
+			let plan = plan.ok_or("맞춘 짝에 옮길 일이 없다.")?;
+			let mut code_list = Vec::new();
+			for (target, [vertex_index, fragment_index]) in &plan.code_list {
+				code_list.push(ShaderCode { target: *target, vertex: converted_list[*vertex_index].clone()?, fragment: converted_list[*fragment_index].clone()?, variants: Vec::new() });
+			}
+			let hlsl_list = if option.keeps_hlsl { collect_hlsl(pair, &plan.hlsl_list, &converted_list)? } else { Vec::new() };
+			if is_dxil_baked {
+				code_list.push(collect_dxil(&plan.hlsl_list, read_dxil)?);
+			}
+			code_list.sort_by_key(|code| code.target);
+			Ok((ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection: linked.reflection, code_list }, hlsl_list))
 		});
 		match collected {
-			Ok((reflection, code_list)) => {
-				result.pair_list.push(create_pack_pair(pair, reflection, code_list));
+			Ok((pack_pair, hlsl_list)) => {
+				result.pair_list.push(pack_pair);
+				result.hlsl_list.extend(hlsl_list);
 			}
 			Err(error_message) => {
 				result.failure_list.push(BakeFailure { name: pair.name.clone(), error_message });
@@ -200,10 +325,58 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], target_list: 
 }
 
 //==============================================================================
-/// 꾸러미에 담을 짝 짓기.
+/// 변형의 이름. (오류 글에서 앞에 붙인다)
 //==============================================================================
-fn create_pack_pair(pair: &SourcePair, reflection: ShaderReflection, code_list: Vec<ShaderCode>) -> ShaderPackPair {
-	ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection, code_list }
+fn write_variant_text(kind: ShaderVariantKind) -> &'static str {
+	match kind {
+		ShaderVariantKind::IntegerAttributes => "정수로 받는 속성의 변형: ",
+		ShaderVariantKind::PointQuads => "점의 변형: ",
+	}
+}
+
+//==============================================================================
+/// 짝 하나의 DXIL 과 변형들 모으기. (저마다 두 단계가 이어지는지 본다)
+//==============================================================================
+fn collect_dxil(plan_list: &[HlslPlan], read_dxil: impl Fn(usize) -> Result<Vec<u8>, String>) -> Result<ShaderCode, String> {
+	let mut code = ShaderCode { target: ShaderTarget::Dxil, vertex: Vec::new(), fragment: Vec::new(), variants: Vec::new() };
+	for plan in plan_list {
+		let variant_text = plan.variant.as_ref().map_or("", |(kind, _)| write_variant_text(*kind));
+		let add_name = |error_message: String| format!("{}{}", variant_text, error_message);
+		let vertex = read_dxil(plan.vertex).map_err(add_name)?;
+		let fragment = plan.fragment.map(&read_dxil).transpose().map_err(add_name)?;
+		check_link(&vertex, fragment.as_ref().unwrap_or(&code.fragment)).map_err(add_name)?;
+		match &plan.variant {
+			Some((kind, integer_attributes)) => {
+				code.variants.push(ShaderVariant { kind: *kind, integer_attributes: integer_attributes.clone(), vertex, fragment });
+			}
+			None => {
+				code.vertex = vertex;
+				code.fragment = fragment.unwrap_or_default();
+			}
+		}
+	}
+	Ok(code)
+}
+
+//==============================================================================
+/// 짝 하나의 HLSL 글들을 파일 이름과 함께 모으기.
+//==============================================================================
+fn collect_hlsl(pair: &SourcePair, plan_list: &[HlslPlan], converted_list: &[Result<Vec<u8>, String>]) -> Result<Vec<HlslFile>, String> {
+	let base_name = write_pair_file_name(&pair.hashes[VERTEX_STAGE], &pair.hashes[FRAGMENT_STAGE]);
+	let mut file_list = Vec::new();
+	for plan in plan_list {
+		let (variant_name, variant_text) = match &plan.variant {
+			Some((kind, _)) => (if *kind == ShaderVariantKind::PointQuads { ".point" } else { ".integer" }, write_variant_text(*kind)),
+			None => ("", ""),
+		};
+		for (stage, index) in [(VERTEX_STAGE, Some(plan.vertex)), (FRAGMENT_STAGE, plan.fragment)] {
+			if let Some(index) = index {
+				let bytes = converted_list[index].clone().map_err(|error_message| format!("{}{}", variant_text, error_message))?;
+				file_list.push(HlslFile { name: format!("{}{}.{}.hlsl", base_name, variant_name, STAGE_EXTENSION_LIST[stage]), bytes });
+			}
+		}
+	}
+	Ok(file_list)
 }
 
 //==============================================================================
@@ -218,21 +391,30 @@ fn compile_source(toolchain: &Toolchain, stage: usize, source: &str) -> Result<C
 	Ok(CompiledStage { module, prepared })
 }
 
+/// 자리를 매긴 SPIR-V 를 옮길 꼴.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConversionForm {
+	/// spirv-cross 가 내는 글.
+	Text(ShaderText),
+	/// Vulkan 에 줄 SPIR-V.
+	Spirv,
+}
+
 /// 옮길 일 하나. (모두 같으면 한 번만 옮긴다)
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Conversion {
 	stage: usize,
-	target: ShaderTarget,
+	form: ConversionForm,
 	spirv_bytes: Vec<u8>,
 }
 
 //==============================================================================
-/// 자리를 매긴 SPIR-V 를 표적으로 옮기기.
+/// 자리를 매긴 SPIR-V 를 고른 꼴로 옮기기.
 //==============================================================================
 fn convert_module(toolchain: &Toolchain, conversion: &Conversion) -> Result<Vec<u8>, String> {
-	if conversion.target != ShaderTarget::Spirv {
+	if let ConversionForm::Text(text) = conversion.form {
 		toolchain.validate(&conversion.spirv_bytes)?;
-		return toolchain.convert_stage(&conversion.spirv_bytes, conversion.target, conversion.stage);
+		return toolchain.convert_stage(&conversion.spirv_bytes, text, conversion.stage);
 	}
 	// Vulkan 은 판의 첫 행이 y 의 -1 이라 위아래는 이미 맞고, 깊이만 옮긴다.
 	let mut module = Module::read(&conversion.spirv_bytes)?;
@@ -246,16 +428,60 @@ fn convert_module(toolchain: &Toolchain, conversion: &Conversion) -> Result<Vec<
 }
 
 //==============================================================================
-/// 앞서 구운 꾸러미에 이미 있는 짝을 구울 목록에서 빼기. (도구의 판이 같고 청한 표적이 모두 있는 것만)
+/// 도구의 판에서 dxc 의 앞과 dxc 의 판을 나누기.
+//==============================================================================
+fn split_tool_text(tool: &str) -> (&str, Option<&str>) {
+	tool.split_once(DXC_VERSION_PREFIX).map_or((tool, None), |(base, version)| (base, Some(version)))
+}
+
+//==============================================================================
+/// 합친 꾸러미에 적을 도구의 판. (이번에 dxc 를 쓰지 않았으면 앞 꾸러미의 DXIL 을 지은 dxc 의 판을 이어 적는다)
+///
+/// # 인자
+/// - `merged_tool`: 앞서 구운 꾸러미의 판.
+/// - `tool`: 지금 도구의 판. (Toolchain::write_version_text)
+///
+/// # 돌려줌
+/// 적을 글.
+//==============================================================================
+pub fn merge_tool_text(merged_tool: &str, tool: &str) -> String {
+	match (split_tool_text(merged_tool).1, split_tool_text(tool).1) {
+		(Some(version), None) => format!("{}{}{}", tool, DXC_VERSION_PREFIX, version),
+		_ => String::from(tool),
+	}
+}
+
+//==============================================================================
+/// 앞서 구운 꾸러미에 이미 있는 짝을 구울 목록에서 빼기. (도구의 판이 같고 청한 표적과 변형이 모두 있는 것만, dxc 의 판은 DXIL 을 청할 때만 본다)
+/// - HLSL 글을 내면 하나도 빼지 않는다. (글은 꾸러미에 없다)
 ///
 /// # 인자
 /// - `pack`: 앞서 구운 꾸러미.
 /// - `tool`: 지금 도구의 판. (Toolchain::write_version_text)
-/// - `target_list`: 낼 표적.
+/// - `option`: 굽는 선택.
 /// - `pair_list`: 구울 짝.
 //==============================================================================
-pub fn remove_baked_pairs(pack: &ShaderPack, tool: &str, target_list: &[ShaderTarget], pair_list: &mut Vec<SourcePair>) {
-	pair_list.retain(|pair| pack.get_tool() != tool || !pack.find(&pair.hashes[VERTEX_STAGE], &pair.hashes[FRAGMENT_STAGE]).is_some_and(|entry| target_list.iter().all(|target| entry.target_list.contains(target))));
+pub fn remove_baked_pairs(pack: &ShaderPack, tool: &str, option: &BakeOption, pair_list: &mut Vec<SourcePair>) {
+	let is_dxil_baked = option.target_list.contains(&ShaderTarget::Dxil);
+	let (merged_tool, current_tool) = (split_tool_text(pack.get_tool()), split_tool_text(tool));
+	if option.keeps_hlsl || merged_tool.0 != current_tool.0 || (is_dxil_baked && merged_tool.1 != current_tool.1) {
+		return;
+	}
+	pair_list.retain(|pair| {
+		let Some(entry) = pack.find(&pair.hashes[VERTEX_STAGE], &pair.hashes[FRAGMENT_STAGE]).filter(|entry| option.target_list.iter().all(|target| entry.target_list.contains(target))) else {
+			return true;
+		};
+		// 깨져서 읽지 못하면 다시 굽는다.
+		is_dxil_baked && !pack.read_pair(entry).is_ok_and(|baked_pair| has_integer_variant(&baked_pair, &option.integer_attribute_names))
+	});
+}
+
+//==============================================================================
+/// 짝의 DXIL 이 지금 이름들로 지을 정수 속성의 변형을 그대로 가졌는지.
+//==============================================================================
+fn has_integer_variant(pair: &ShaderPackPair, name_list: &[String]) -> bool {
+	let baked_names = pair.code_list.iter().flat_map(|code| &code.variants).find(|variant| variant.kind == ShaderVariantKind::IntegerAttributes).map_or(&[][..], |variant| &variant.integer_attributes);
+	baked_names == list_integer_attributes(&pair.reflection, name_list)
 }
 
 //==============================================================================

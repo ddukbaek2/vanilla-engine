@@ -2,17 +2,19 @@
 //! 셰이더 굽는 명령줄.
 //! - 사용:
 //!   ```text
-//!   cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <파일.shaderpack> [--target msl,hlsl,spirv] [--merge <앞서 구운 꾸러미>] [--glslang <경로>] [--spirv-cross <경로>] [--threads <수>] [--quiet]
+//!   cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <파일.shaderpack> [--target msl,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--threads <수>] [--quiet]
 //!   cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름이나 해시의 앞자리]
 //!   ```
 //!   - 글 폴더: 짝마다 <이름>.vert 와 <이름>.frag. (게임을 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 적는다)
-//!   - --target: 낼 표적. (주지 않으면 셋 모두)
+//!   - --target: 낼 표적. (주지 않으면 셋 모두, dxil 을 낼 때만 dxc 가 있어야 한다)
 //!   - --merge: 앞서 구운 꾸러미의 짝을 합친다. 같은 판의 도구로 구운 짝은 다시 굽지 않는다.
-//!   - --glslang, --spirv-cross: 부를 프로그램. (주지 않으면 PATH)
+//!   - --integer-attribute: vertexJoints 처럼 16 비트 정수로 넣는 실수 정점 속성의 이름. 그 속성을 정수로 받는 DXIL 도 굽는다. (여러 번 줄 수 있다)
+//!   - --hlsl-folder: DXIL 로 짓기 앞의 HLSL 글을 이 폴더에 쓴다. (표적과 상관없다, 저마다의 컴파일러로 짓는 백엔드와 디버그가 쓴다) 이름은 `<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl` 이고 변형은 해시 뒤에 `.integer` 나 `.point` 가 붙는다. --merge 와 같이 주면 이미 구운 짝도 다시 굽는다.
+//!   - --glslang, --spirv-cross, --dxc: 부를 프로그램. (주지 않으면 PATH)
 //!   - --threads: 스레드 수. (처음은 기계의 코어 수, 몇으로 해도 결과는 바이트까지 같다)
 //! - 하나라도 굽지 못하면 까닭을 모두 적고 끝 코드 1 이다. 구운 것은 꾸러미에 담는다.
 //==============================================================================
-use shaderbaker::bake::{bake_pairs, merge_pack, read_source_folder, remove_baked_pairs, remove_same_pairs};
+use shaderbaker::bake::{bake_pairs, merge_pack, merge_tool_text, read_source_folder, remove_baked_pairs, remove_same_pairs, BakeOption};
 use shaderbaker::inspect::{find_entries, write_pack_list, write_pair_text};
 use shaderbaker::toolchain::Toolchain;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use std::time::Instant;
 use vanilla::core::graphicsdevice::shaderpack::{write_shader_pack, write_whole_file, ShaderPack, ShaderTarget};
 
 /// 사용법.
-const USAGE: &str = "사용: shaderbaker <글 폴더>... --output <파일.shaderpack> [--target msl,hlsl,spirv] [--merge <앞서 구운 꾸러미>] [--glslang <경로>] [--spirv-cross <경로>] [--threads <수>] [--quiet]\n      shaderbaker inspect <꾸러미> [이름이나 해시의 앞자리]";
+const USAGE: &str = "사용: shaderbaker <글 폴더>... --output <파일.shaderpack> [--target msl,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--threads <수>] [--quiet]\n      shaderbaker inspect <꾸러미> [이름이나 해시의 앞자리]";
 
 //==============================================================================
 /// 꾸러미 들여다보기.
@@ -59,9 +61,9 @@ fn run() -> Result<(), String> {
 	let mut folder_list: Vec<PathBuf> = Vec::new();
 	let mut output_path: Option<PathBuf> = None;
 	let mut merged_path: Option<PathBuf> = None;
-	let mut target_list = ShaderTarget::ALL.to_vec();
-	let (mut glslang_path, mut spirv_cross_path): (Option<PathBuf>, Option<PathBuf>) = (None, None);
-	let mut thread_count = std::thread::available_parallelism().map_or(1, |count| count.get());
+	let mut hlsl_folder: Option<PathBuf> = None;
+	let mut option = BakeOption::new(&ShaderTarget::ALL, std::thread::available_parallelism().map_or(1, |count| count.get()));
+	let (mut glslang_path, mut spirv_cross_path, mut dxc_path): (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
 	let mut is_quiet = false;
 	let mut argument_list = argument_list.into_iter();
 	while let Some(argument) = argument_list.next() {
@@ -75,9 +77,9 @@ fn run() -> Result<(), String> {
 			}
 			"--target" => {
 				let value = read_value()?;
-				target_list = value.split(',').map(|name| ShaderTarget::find(name.trim()).ok_or_else(|| format!("모르는 표적이다: {} (msl, hlsl, spirv)", name))).collect::<Result<_, _>>()?;
-				target_list.sort();
-				target_list.dedup();
+				option.target_list = value.split(',').map(|name| ShaderTarget::find(name.trim()).ok_or_else(|| format!("모르는 표적이다: {} (msl, dxil, spirv)", name))).collect::<Result<_, _>>()?;
+				option.target_list.sort();
+				option.target_list.dedup();
 			}
 			"--glslang" => {
 				glslang_path = Some(PathBuf::from(read_value()?));
@@ -85,9 +87,19 @@ fn run() -> Result<(), String> {
 			"--spirv-cross" => {
 				spirv_cross_path = Some(PathBuf::from(read_value()?));
 			}
+			"--dxc" => {
+				dxc_path = Some(PathBuf::from(read_value()?));
+			}
+			"--integer-attribute" => {
+				option.integer_attribute_names.push(read_value()?);
+			}
+			"--hlsl-folder" => {
+				hlsl_folder = Some(PathBuf::from(read_value()?));
+				option.keeps_hlsl = true;
+			}
 			"--threads" => {
 				let value = read_value()?;
-				thread_count = value.parse::<usize>().map_err(|_| format!("수가 아니다: {}\n{}", value, USAGE))?.max(1);
+				option.thread_count = value.parse::<usize>().map_err(|_| format!("수가 아니다: {}\n{}", value, USAGE))?.max(1);
 			}
 			"--quiet" => {
 				is_quiet = true;
@@ -109,8 +121,11 @@ fn run() -> Result<(), String> {
 			println!("[{:.1} 초] {}", start_time.elapsed().as_secs_f64(), text);
 		}
 	};
-	let toolchain = Toolchain::find(glslang_path.as_deref(), spirv_cross_path.as_deref())?;
-	let tool = toolchain.write_version_text();
+	let mut toolchain = Toolchain::find(glslang_path.as_deref(), spirv_cross_path.as_deref())?;
+	if option.target_list.contains(&ShaderTarget::Dxil) {
+		toolchain.find_dxc(dxc_path.as_deref())?;
+	}
+	let mut tool = toolchain.write_version_text();
 	report(&tool);
 	for notice in toolchain.list_notices() {
 		report(&notice);
@@ -124,13 +139,14 @@ fn run() -> Result<(), String> {
 	let pair_count = source_list.len();
 	let merged_pack = merged_path.as_deref().map(ShaderPack::open).transpose()?;
 	if let Some(pack) = &merged_pack {
-		remove_baked_pairs(pack, &tool, &target_list, &mut source_list);
+		remove_baked_pairs(pack, &tool, &option, &mut source_list);
 	}
-	report(&format!("이름 {} 개, 서로 다른 짝 {} 개, 구울 짝 {} 개, 표적 {}, 스레드 {} 개", name_count, pair_count, source_list.len(), target_list.iter().map(|target| target.get_name()).collect::<Vec<_>>().join(","), thread_count));
-	let mut result = bake_pairs(&toolchain, &source_list, &target_list, thread_count);
+	report(&format!("이름 {} 개, 서로 다른 짝 {} 개, 구울 짝 {} 개, 표적 {}, 스레드 {} 개", name_count, pair_count, source_list.len(), option.target_list.iter().map(|target| target.get_name()).collect::<Vec<_>>().join(","), option.thread_count));
+	let mut result = bake_pairs(&toolchain, &source_list, &option);
 	let baked_count = result.pair_list.len();
 	if let Some(pack) = &merged_pack {
 		merge_pack(pack, &mut result.pair_list)?;
+		tool = merge_tool_text(pack.get_tool(), &tool);
 	}
 	let bytes = write_shader_pack(&tool, &result.pair_list);
 	if let Some(folder) = output_path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
@@ -138,6 +154,13 @@ fn run() -> Result<(), String> {
 	}
 	write_whole_file(&output_path, &bytes)?;
 	report(&format!("{} 에 짝 {} 개를 썼다. (이번에 구운 것 {} 개, {} 바이트)", output_path.display(), result.pair_list.len(), baked_count, bytes.len()));
+	if let Some(folder) = &hlsl_folder {
+		std::fs::create_dir_all(folder).map_err(|error| format!("{} 을 짓지 못했다. ({})", folder.display(), error))?;
+		for file in &result.hlsl_list {
+			write_whole_file(&folder.join(&file.name), &file.bytes)?;
+		}
+		report(&format!("{} 에 HLSL 글 {} 개를 썼다.", folder.display(), result.hlsl_list.len()));
+	}
 	if result.failure_list.is_empty() {
 		return Ok(());
 	}

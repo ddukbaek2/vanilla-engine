@@ -9,7 +9,7 @@ mod common;
 
 use common::opengl::{create_context, create_program};
 use glow::HasContext;
-use shaderbaker::bake::{bake_pairs, SourcePair};
+use shaderbaker::bake::{bake_pairs, BakeOption, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -557,7 +557,7 @@ fn engine_pairs_build_metal_pipelines() {
 	let Some(pair_list) = common::read_engine_pairs() else {
 		return;
 	};
-	let result = bake_pairs(&toolchain, &pair_list, &[ShaderTarget::Msl], common::get_thread_count());
+	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Msl], common::get_thread_count()));
 	assert_eq!(result.failure_list.iter().map(|failure| failure.name.as_str()).collect::<Vec<_>>(), common::UNBUILDABLE_NAME_LIST);
 	let folder = create_folder("pairs");
 	for pair in &result.pair_list {
@@ -598,7 +598,7 @@ fn scenes_match_gl() {
 		let hashes = [read_sha256(sources[0].as_bytes()), read_sha256(sources[1].as_bytes())];
 		SourcePair { name: String::from(scene.name), sources, hashes }
 	}).collect();
-	let result = bake_pairs(&toolchain, &pair_list, &[ShaderTarget::Msl], common::get_thread_count());
+	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Msl], common::get_thread_count()));
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
 	let folder = create_folder("scenes");
 	for (scene, pair) in scene_list.iter().zip(&result.pair_list) {

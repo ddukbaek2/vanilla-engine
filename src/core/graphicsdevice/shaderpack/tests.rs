@@ -6,6 +6,19 @@
 use super::*;
 
 //==============================================================================
+/// 해시 한 바이트로 정한 변형들. (정수로 받는 속성과 점, DXIL 이 아니면 없다)
+//==============================================================================
+fn create_variants(vertex_byte: u8, fragment_byte: u8, target: ShaderTarget) -> Vec<ShaderVariant> {
+	if target != ShaderTarget::Dxil {
+		return Vec::new();
+	}
+	vec![
+		ShaderVariant { kind: ShaderVariantKind::IntegerAttributes, integer_attributes: vec![String::from("vertexJoints"), String::from("vertexMarks")], vertex: format!("정수 정점 {}", vertex_byte).into_bytes(), fragment: None },
+		ShaderVariant { kind: ShaderVariantKind::PointQuads, integer_attributes: Vec::new(), vertex: format!("점 정점 {}", vertex_byte).into_bytes(), fragment: Some(format!("점 조각 {}", fragment_byte).into_bytes()) },
+	]
+}
+
+//==============================================================================
 /// 해시 한 바이트로 채운 짝.
 //==============================================================================
 fn create_pair(vertex_byte: u8, fragment_byte: u8, target_list: &[ShaderTarget]) -> ShaderPackPair {
@@ -40,7 +53,7 @@ fn create_pair(vertex_byte: u8, fragment_byte: u8, target_list: &[ShaderTarget])
 			outputs: vec![ShaderOutput { name: String::from("fragmentColor"), location: 0, value_type: float_type(1, 4), count: 1 }],
 			features: ShaderFeatures { writes_fragment_depth: vertex_byte == 1, uses_discard: true, writes_point_size: false, reads_point_coordinate: true, reads_vertex_index: false, reads_instance_index: true },
 		},
-		code_list: target_list.iter().map(|target| ShaderCode { target: *target, vertex: format!("정점 {} {}", target.get_name(), vertex_byte).into_bytes(), fragment: format!("조각 {} {}", target.get_name(), fragment_byte).into_bytes() }).collect(),
+		code_list: target_list.iter().map(|target| ShaderCode { target: *target, vertex: format!("정점 {} {}", target.get_name(), vertex_byte).into_bytes(), fragment: format!("조각 {} {}", target.get_name(), fragment_byte).into_bytes(), variants: create_variants(vertex_byte, fragment_byte, *target) }).collect(),
 	}
 }
 
@@ -48,7 +61,7 @@ fn create_pair(vertex_byte: u8, fragment_byte: u8, target_list: &[ShaderTarget])
 /// 시험에 쓰는 짝 셋. (둘은 정점 글이 같다)
 //==============================================================================
 fn create_pair_list() -> Vec<ShaderPackPair> {
-	vec![create_pair(9, 1, &ShaderTarget::ALL), create_pair(1, 7, &[ShaderTarget::Msl]), create_pair(1, 2, &[ShaderTarget::Msl, ShaderTarget::Hlsl])]
+	vec![create_pair(9, 1, &ShaderTarget::ALL), create_pair(1, 7, &[ShaderTarget::Msl]), create_pair(1, 2, &[ShaderTarget::Msl, ShaderTarget::Dxil])]
 }
 
 //==============================================================================
@@ -102,13 +115,37 @@ fn pack_is_read_back() {
 	let entry = pack.find(&[1; 32], &[2; 32]).expect("짝");
 	assert_eq!(pack.read_pair(entry).expect("짝 읽기"), pair_list[2]);
 	assert!(pack.read_code(entry, ShaderTarget::Spirv).expect("없는 표적").is_none());
-	assert_eq!(pack.read_code(entry, ShaderTarget::Hlsl).expect("글").expect("표적").fragment, "조각 hlsl 2".as_bytes());
-	assert_eq!(pack.read_code_size(entry, ShaderTarget::Hlsl).expect("크기").0, ("정점 hlsl 1".len() + "조각 hlsl 2".len()) as u64);
+	assert_eq!(pack.read_code(entry, ShaderTarget::Dxil).expect("글").expect("표적").fragment, "조각 dxil 2".as_bytes());
+	assert_eq!(pack.read_code_size(entry, ShaderTarget::Dxil).expect("크기").0, ["정점 dxil 1", "조각 dxil 2", "정수 정점 1", "점 정점 1", "점 조각 2"].map(str::len).iter().sum::<usize>() as u64);
 	assert!(pack.find(&[1; 32], &[3; 32]).is_none());
-	// 되비추기 자료 셋 가운데 다른 것 둘과, 글 열둘 가운데 정점 글이 같은 두 짝이 나눠 쓰는 MSL 하나를 뺀 열하나.
-	assert_eq!(pack.block_list.len(), 2 + 11);
+	// 되비추기 자료 셋 가운데 다른 것 둘과, 글 열둘 가운데 정점 글이 같은 두 짝이 나눠 쓰는 MSL 하나를 뺀 열하나와, DXIL 이 든 두 짝의 변형 셋씩.
+	assert_eq!(pack.block_list.len(), 2 + 11 + 6);
 	drop(pack);
 	std::fs::remove_dir_all(&folder).expect("치우기");
+}
+
+//==============================================================================
+/// 정점 꼴과 도형으로 두 단계를 고른다. (속성의 차례는 상관없다, 구워 두지 않은 것은 까닭을 준다, 다른 표적은 늘 본래 것이다)
+//==============================================================================
+#[test]
+fn stages_are_chosen() {
+	let pair = create_pair(1, 2, &ShaderTarget::ALL);
+	let [metal_code, dxil_code, vulkan_code] = [ShaderTarget::Msl, ShaderTarget::Dxil, ShaderTarget::Spirv].map(|target| pair.code_list.iter().find(|code| code.target == target).expect("표적"));
+	let expect = |code: &ShaderCode, integer_attributes: &[&str], is_point: bool, texts: [&str; 2]| assert_eq!(code.find_stages(integer_attributes, is_point), Ok(texts.map(str::as_bytes)));
+	expect(dxil_code, &[], false, ["정점 dxil 1", "조각 dxil 2"]);
+	expect(dxil_code, &["vertexMarks", "vertexJoints"], false, ["정수 정점 1", "조각 dxil 2"]);
+	expect(dxil_code, &[], true, ["점 정점 1", "점 조각 2"]);
+	expect(metal_code, &["vertexJoints"], true, ["정점 msl 1", "조각 msl 2"]);
+	expect(vulkan_code, &["other"], false, ["정점 spirv 1", "조각 spirv 2"]);
+	for (integer_attributes, is_point, expected_text) in [(&["vertexJoints", "vertexMarks"][..], true, "점을 그리면서"), (&["vertexJoints"], false, "--integer-attribute"), (&["vertexJoints", "other"], false, "vertexJoints, vertexMarks"), (&["vertexJoints", "vertexMarks", "other"], false, "other")] {
+		let error_message = dxil_code.find_stages(integer_attributes, is_point).expect_err("굽지 않은 것");
+		assert!(error_message.contains(expected_text), "{}", error_message);
+	}
+	let plain_code = ShaderCode { variants: Vec::new(), ..dxil_code.clone() };
+	assert!(plain_code.find_stages(&[], true).expect_err("점").contains("gl_PointSize"));
+	assert!(plain_code.find_stages(&["vertexJoints"], false).expect_err("정수").contains("vertexJoints"));
+	// 점의 상수. (셰이더의 칸은 tools/shaderbaker 의 variant.rs)
+	assert_eq!(write_point_constants([640.0, 0.5], 3, -1), [640.0f32.to_bits(), 0.5f32.to_bits(), 3, u32::MAX]);
 }
 
 //==============================================================================
@@ -322,7 +359,7 @@ fn library_finds_pairs_by_source() {
 		assert!(error_message.contains(expected_text), "'{}' 가 없다. {}", expected_text, error_message);
 	}
 	library.add_pack(create_pack("앞 꾸러미", &ShaderTarget::ALL));
-	library.add_pack(create_pack("다른 표적", &[ShaderTarget::Hlsl]));
+	library.add_pack(create_pack("다른 표적", &[ShaderTarget::Dxil]));
 	let pair = library.find("그림자", vertex_source, fragment_source).expect("찾기");
 	assert_eq!((pair.name.as_str(), pair.code_list.len(), pair.code_list[0].target), ("앞 꾸러미", 1, ShaderTarget::Msl));
 	assert_eq!(pair.reflection, create_pair(1, 2, &[]).reflection);

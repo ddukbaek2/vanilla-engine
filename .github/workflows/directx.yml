@@ -3,7 +3,7 @@
 # - 윈도우 기계에서 같은 실행 파일을 두 번 돌린다. 한 번은 메사 llvmpipe(소프트웨어 GL, platforms.yml 과 같은 것), 한 번은 메사 d3d12. 두 그림을 화소로 견준다.
 # - 이 기계에는 GPU 가 없어 DirectX 12 는 WARP(윈도우의 소프트웨어 DirectX 12)로 돈다. 그래서 보는 것은 셰이더가 지어지는지, 화면이 같은지까지이고 속도는 보지 않는다.
 # - 손으로만 돌린다(workflow_dispatch). 돌릴 일은 work 로 고른다.
-# - work 가 '셰이더' 면 GLon12 대신 구운 HLSL 을 본다. 예제를 GL 로 돌려 적은 셰이더(또는 pack_url 의 꾸러미)를 윈도우의 셰이더 컴파일러(D3DCompile)가 셰이더 모델 5.1 로 짓고 두 단계가 이어지는지 본다. (tools/shaderbaker/tests/hlsl.rs)
+# - work 가 '셰이더' 면 GLon12 대신 셰이더 굽는 도구를 본다. 예제를 GL 로 돌려 적은 셰이더를 윈도우의 dxc 로 DXIL 까지 굽고(해시와 두 단계의 이음은 도구가 본다), 도구의 시험을 dxc 와 함께 돌린다. (tools/shaderbaker/tests/dxil.rs)
 name: DirectX 12 확인
 
 on:
@@ -16,10 +16,6 @@ on:
           - GLon12
           - 셰이더
         default: GLon12
-      pack_url:
-        description: "'셰이더' 에서 볼 꾸러미(.shaderpack)의 주소 (비우면 예제에서 적어 굽는다)"
-        required: false
-        default: ""
       examples:
         description: 찍을 예제 (쉼표로 나눔, 비우면 모두)
         required: false
@@ -39,6 +35,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
   MESA_VERSION: 26.3.3
+  DXC_VERSION: 1.9.2609
+  DXC_FILE_NAME: dxc_2026_09_29.zip
+  DXC_HASH: ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
 
 jobs:
   directx:
@@ -154,7 +153,6 @@ jobs:
           path: vanilla-engine
 
       - name: 원본 vanilla.js 받기 (예제 애셋)
-        if: inputs.pack_url == ''
         uses: actions/checkout@v7
         with:
           repository: ddukbaek2/vanilla.js
@@ -174,22 +172,23 @@ jobs:
         run: |
           workspace_path=$(cygpath -m "$GITHUB_WORKSPACE")
           echo "OUT=$workspace_path/out" >> "$GITHUB_ENV"
-          echo "VANILLA_SHADER_PACK=$workspace_path/out/test.shaderpack" >> "$GITHUB_ENV"
           mkdir -p "$workspace_path/out/shots"
-
-      - name: 꾸러미 받기
-        if: inputs.pack_url != ''
-        env:
-          PACK_URL: ${{ inputs.pack_url }}
-        run: curl -sSfL -o "$VANILLA_SHADER_PACK" "$PACK_URL"
 
       - name: 셰이더 도구 (러너에 깔린 MSYS2 의 glslang, spirv-cross, spirv-val)
         run: |
           /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-glslang mingw-w64-ucrt-x86_64-spirv-cross mingw-w64-ucrt-x86_64-spirv-tools
           cygpath -w /c/msys64/ucrt64/bin >> "$GITHUB_PATH"
 
+      - name: DirectX 의 셰이더 컴파일러 (dxc, 러너의 윈도우 SDK 에 든 것은 해시를 스스로 넣지 못하는 옛 판일 수 있다)
+        run: |
+          temporary_path=$(cygpath -m "$RUNNER_TEMP")
+          curl -sSfL -o "$temporary_path/dxc.zip" "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v$DXC_VERSION/$DXC_FILE_NAME"
+          echo "$DXC_HASH  $temporary_path/dxc.zip" | sha256sum -c -
+          7z x -y -bso0 -o"$temporary_path/dxc" "$temporary_path/dxc.zip"
+          cygpath -w "$temporary_path/dxc/bin/x64" >> "$GITHUB_PATH"
+          "$temporary_path/dxc/bin/x64/dxc.exe" --version
+
       - name: 예제를 GL 로 돌려 셰이더 적기 (메사 llvmpipe)
-        if: inputs.pack_url == ''
         run: |
           temporary_path=$(cygpath -m "$RUNNER_TEMP")
           curl -sSfL -o "$temporary_path/llvmpipe.7z" "https://github.com/mmozeiko/build-mesa/releases/download/$MESA_VERSION/mesa-llvmpipe-x64-$MESA_VERSION.7z"
@@ -198,14 +197,13 @@ jobs:
           cp "$temporary_path/llvmpipe/opengl32.dll" target/debug/examples/
           VANILLA_SHADER_RECORD_PATH="$OUT/shaders" node .github/scripts/captureexamples.cjs "$OUT/shots" record "${{ inputs.examples || 'scene3d,modelviewer,toonshowcase,effectgallery,blendmodes,uigallery' }}"
           ls "$OUT/shaders" | wc -l
-          cargo run -p vanilla-engine-shaderbaker -- "$OUT/shaders" --output "$VANILLA_SHADER_PACK" --target hlsl
+
+      - name: DXIL 까지 굽기
+        run: cargo run -p vanilla-engine-shaderbaker -- "$OUT/shaders" --output "$OUT/test.shaderpack" --target dxil
 
       - name: 도구 시험
-        run: cargo test -p vanilla-engine-shaderbaker -- --nocapture
-
-      - name: HLSL 짓기 (D3DCompile, vs_5_1 과 ps_5_1)
         if: ${{ !cancelled() }}
-        run: cargo test -p vanilla-engine-shaderbaker --test hlsl -- --ignored --nocapture
+        run: cargo test -p vanilla-engine-shaderbaker -- --nocapture
 
       - name: 결과 올리기
         if: always()

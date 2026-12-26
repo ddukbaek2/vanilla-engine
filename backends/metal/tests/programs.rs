@@ -258,7 +258,7 @@ fn errors_name_the_reason() {
 		fragment_hash: read_sha256(COLOR_SOURCE.as_bytes()),
 		name: String::from("틀린 것"),
 		reflection: ShaderReflection::default(),
-		code_list: vec![ShaderCode { target: ShaderTarget::Msl, vertex: b"vertex float4 main0(uint index [[vertex_id]]) { return float4(0.0); }".to_vec(), fragment: b"fragment float4 main0() { return missingName; }".to_vec() }],
+		code_list: vec![ShaderCode { target: ShaderTarget::Msl, vertex: b"vertex float4 main0(uint index [[vertex_id]]) { return float4(0.0); }".to_vec(), fragment: b"fragment float4 main0() { return missingName; }".to_vec(), variants: Vec::new() }],
 	};
 	let mut library = ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, None, std::env::temp_dir());
 	library.add_pack(ShaderPack::from_bytes(write_shader_pack("시험", &[pair])).expect("꾸러미"));

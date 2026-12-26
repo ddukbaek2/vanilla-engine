@@ -45,6 +45,7 @@ pub mod opcode {
 	pub const DECORATE: u16 = 71;
 	pub const MEMBER_DECORATE: u16 = 72;
 	pub const VECTOR_SHUFFLE: u16 = 79;
+	pub const COMPOSITE_CONSTRUCT: u16 = 80;
 	pub const COMPOSITE_EXTRACT: u16 = 81;
 	pub const COMPOSITE_INSERT: u16 = 82;
 	pub const COPY_OBJECT: u16 = 83;
@@ -56,11 +57,21 @@ pub mod opcode {
 	pub const IMAGE_DREF_GATHER: u16 = 97;
 	pub const IMAGE_QUERY_SAMPLES: u16 = 107;
 	pub const CONVERT_F_TO_U: u16 = 109;
+	pub const CONVERT_S_TO_F: u16 = 111;
+	pub const CONVERT_U_TO_F: u16 = 112;
+	pub const I_ADD: u16 = 128;
 	pub const F_ADD: u16 = 129;
+	pub const F_SUB: u16 = 131;
 	pub const F_MUL: u16 = 133;
+	pub const F_DIV: u16 = 136;
+	pub const VECTOR_TIMES_SCALAR: u16 = 142;
 	pub const LOGICAL_OR: u16 = 166;
 	pub const LOGICAL_AND: u16 = 167;
 	pub const LOGICAL_NOT: u16 = 168;
+	pub const SELECT: u16 = 169;
+	pub const F_ORD_LESS_THAN: u16 = 184;
+	pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+	pub const BITWISE_AND: u16 = 199;
 	pub const BIT_COUNT: u16 = 205;
 	pub const DERIVATIVE_X: u16 = 207;
 	pub const FWIDTH_COARSE: u16 = 215;
@@ -83,6 +94,7 @@ pub mod opcode {
 
 /// 꾸밈의 번호.
 pub mod decoration {
+	pub const BLOCK: u32 = 2;
 	pub const ARRAY_STRIDE: u32 = 6;
 	pub const MATRIX_STRIDE: u32 = 7;
 	pub const BUILT_IN: u32 = 11;
@@ -284,7 +296,7 @@ impl Module {
 	//==============================================================================
 	/// 새 번호 하나 받기.
 	//==============================================================================
-	fn create_id(&mut self) -> u32 {
+	pub fn create_id(&mut self) -> u32 {
 		self.header[3] += 1;
 		self.header[3] - 1
 	}
@@ -323,9 +335,29 @@ impl Module {
 			instruction.operands[2] = value;
 			return;
 		}
-		// 꾸밈은 타입 앞에 온다.
+		self.add_annotation(Instruction::new(opcode::DECORATE, &[target, kind, value]));
+	}
+
+	//==============================================================================
+	/// 꾸미는 명령 하나 더하기. (꾸밈은 타입 앞에 온다)
+	///
+	/// # 인자
+	/// - `annotation`: OpDecorate 나 OpMemberDecorate.
+	//==============================================================================
+	pub fn add_annotation(&mut self, annotation: Instruction) {
 		let position = self.instruction_list.iter().position(|instruction| (opcode::TYPE_VOID..=opcode::TYPE_POINTER).contains(&instruction.opcode)).unwrap_or(self.instruction_list.len());
-		self.instruction_list.insert(position, Instruction::new(opcode::DECORATE, &[target, kind, value]));
+		self.instruction_list.insert(position, annotation);
+	}
+
+	//==============================================================================
+	/// 꾸밈 하나 빼기. (없으면 하는 일이 없다)
+	///
+	/// # 인자
+	/// - `target`: 꾸민 것의 번호.
+	/// - `kind`: 꾸밈의 번호.
+	//==============================================================================
+	pub fn remove_decoration(&mut self, target: u32, kind: u32) {
+		self.instruction_list.retain(|instruction| instruction.opcode != opcode::DECORATE || instruction.operands[..2] != [target, kind]);
 	}
 
 	//==============================================================================
@@ -337,11 +369,30 @@ impl Module {
 	//==============================================================================
 	pub fn set_name(&mut self, target: u32, name: &str) {
 		self.instruction_list.retain(|instruction| instruction.opcode != opcode::NAME || instruction.operands[0] != target);
+		self.insert_name(opcode::NAME, &[target], name);
+	}
+
+	//==============================================================================
+	/// 새 구조체의 칸에 이름 붙이기.
+	///
+	/// # 인자
+	/// - `type_id`: 구조체.
+	/// - `member`: 칸의 차례.
+	/// - `name`: 이름.
+	//==============================================================================
+	pub fn set_member_name(&mut self, type_id: u32, member: u32, name: &str) {
+		self.insert_name(opcode::MEMBER_NAME, &[type_id, member], name);
+	}
+
+	//==============================================================================
+	/// 이름 붙이는 명령 넣기. (이름은 꾸밈과 타입 앞에 온다)
+	//==============================================================================
+	fn insert_name(&mut self, opcode: u16, target: &[u32], name: &str) {
 		let position = self.instruction_list.iter().position(|instruction| matches!(instruction.opcode, opcode::NAME | opcode::MEMBER_NAME | opcode::DECORATE | opcode::MEMBER_DECORATE) || instruction.opcode >= opcode::TYPE_VOID && instruction.opcode <= opcode::TYPE_POINTER).unwrap_or(self.instruction_list.len());
 		let mut bytes = name.as_bytes().to_vec();
 		bytes.resize(name.len() / 4 * 4 + 4, 0);
-		let operands: Vec<u32> = std::iter::once(target).chain(bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))).collect();
-		self.instruction_list.insert(position, Instruction { opcode: opcode::NAME, operands });
+		let operands: Vec<u32> = target.iter().copied().chain(bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))).collect();
+		self.instruction_list.insert(position, Instruction { opcode, operands });
 	}
 
 	//==============================================================================
@@ -427,10 +478,10 @@ impl Module {
 	}
 
 	//==============================================================================
-	/// 출력 변수를 셰이더 안의 변수로 바꾸기. (쓰고 읽는 코드는 그대로, 밖으로만 내지 않는다)
+	/// 드나드는 변수를 셰이더 안의 변수로 바꾸기. (쓰고 읽는 코드는 그대로, 밖과만 잇지 않는다)
 	///
 	/// # 인자
-	/// - `variable`: 출력 변수.
+	/// - `variable`: 입력이나 출력 변수.
 	//==============================================================================
 	pub fn make_private(&mut self, variable: &Variable) {
 		let index = ModuleIndex::new(self);
@@ -445,16 +496,24 @@ impl Module {
 				}
 			}
 		}
-		// 새 타입은 변수의 앞에 온다.
+		// 타입은 변수의 앞에 온다. (이미 있는 타입이 변수의 뒤에 적혔으면 앞으로 옮긴다)
 		let mut pointer_type_table: HashMap<u32, u32> = HashMap::new();
 		for pointed_type in pointed_types {
-			let existing_type = self.list_instructions(opcode::TYPE_POINTER).find(|instruction| instruction.operands[1..] == [storage_class::PRIVATE, pointed_type]).map(|instruction| instruction.operands[0]);
-			let pointer_type = existing_type.unwrap_or_else(|| {
-				let pointer_type = self.create_id();
-				let position = self.instruction_list.iter().position(|instruction| instruction.opcode == opcode::VARIABLE && instruction.operands[1] == variable.id).unwrap_or(0);
-				self.instruction_list.insert(position, Instruction::new(opcode::TYPE_POINTER, &[pointer_type, storage_class::PRIVATE, pointed_type]));
-				pointer_type
-			});
+			let find_variable = |module: &Module| module.instruction_list.iter().position(|instruction| instruction.opcode == opcode::VARIABLE && instruction.operands[1] == variable.id).unwrap_or(0);
+			let existing_position = self.instruction_list.iter().position(|instruction| instruction.opcode == opcode::TYPE_POINTER && instruction.operands[1..] == [storage_class::PRIVATE, pointed_type]);
+			let pointer_type = match existing_position {
+				Some(position) => {
+					let instruction = self.instruction_list.remove(position);
+					let pointer_type = instruction.operands[0];
+					self.instruction_list.insert(find_variable(self).min(position), instruction);
+					pointer_type
+				}
+				None => {
+					let pointer_type = self.create_id();
+					self.instruction_list.insert(find_variable(self), Instruction::new(opcode::TYPE_POINTER, &[pointer_type, storage_class::PRIVATE, pointed_type]));
+					pointer_type
+				}
+			};
 			pointer_type_table.insert(pointed_type, pointer_type);
 		}
 		for instruction in &mut self.instruction_list {
@@ -478,11 +537,7 @@ impl Module {
 	//==============================================================================
 	pub fn fix_vertex_depth(&mut self) {
 		let index = ModuleIndex::new(self);
-		let position_place = index.variable_list.iter().filter(|variable| variable.storage_class == storage_class::OUTPUT).find_map(|variable| match index.get_type(variable.type_id) {
-			Some(SpirvType::Struct(member_list)) => (0..member_list.len() as u32).find(|member| index.get_member_decoration(variable.type_id, *member, decoration::BUILT_IN) == Some(built_in::POSITION)).map(|member| (variable.id, member, member_list[member as usize])),
-			_ => None,
-		});
-		let Some((variable_id, member, vector_type)) = position_place else {
+		let Some((variable_id, member, vector_type)) = index.find_output_member(built_in::POSITION) else {
 			return;
 		};
 		let Some(SpirvType::Vector(float_type, 4)) = index.get_type(vector_type).cloned() else {
@@ -519,16 +574,84 @@ impl Module {
 	}
 
 	//==============================================================================
-	/// 같은 타입이나 상수를 찾고 없으면 함수 앞에 더하기. (result_position 은 피연산자에서 결과 번호의 자리)
+	/// 같은 타입이나 상수를 찾고 없으면 함수 앞에 더하기.
+	///
+	/// # 인자
+	/// - `opcode`: 명령의 번호.
+	/// - `create_operands`: 결과의 번호를 받아 피연산자를 짓는 함수.
+	/// - `result_position`: 피연산자에서 결과 번호의 자리. (타입은 0, 상수는 1)
+	///
+	/// # 돌려줌
+	/// 결과의 번호.
 	//==============================================================================
-	fn find_or_create_global(&mut self, opcode: u16, create_operands: impl Fn(u32) -> Vec<u32>, result_position: usize) -> u32 {
+	pub fn find_or_create_global(&mut self, opcode: u16, create_operands: impl Fn(u32) -> Vec<u32>, result_position: usize) -> u32 {
 		if let Some(id) = self.list_instructions(opcode).filter_map(|instruction| instruction.operands.get(result_position).filter(|id| instruction.operands == create_operands(**id)).copied()).next() {
 			return id;
 		}
 		let id = self.create_id();
-		let position = self.find_first_function();
-		self.instruction_list.insert(position, Instruction { opcode, operands: create_operands(id) });
+		self.add_global(Instruction { opcode, operands: create_operands(id) });
 		id
+	}
+
+	//==============================================================================
+	/// 타입, 상수, 전역 변수의 명령 하나를 함수 앞에 더하기.
+	///
+	/// # 인자
+	/// - `instruction`: 명령.
+	//==============================================================================
+	pub fn add_global(&mut self, instruction: Instruction) {
+		let position = self.find_first_function();
+		self.instruction_list.insert(position, instruction);
+	}
+
+	//==============================================================================
+	/// 전역 변수 하나 더하기. (입력과 출력이면 시작하는 함수가 드나드는 목록에도 넣는다)
+	///
+	/// # 인자
+	/// - `storage_class`: 저장 갈래.
+	/// - `type_id`: 담는 것의 타입.
+	/// - `name`: 이름.
+	///
+	/// # 돌려줌
+	/// 변수의 번호.
+	//==============================================================================
+	pub fn add_variable(&mut self, storage_class: u32, type_id: u32, name: &str) -> u32 {
+		let pointer_type = self.find_or_create_global(opcode::TYPE_POINTER, |id| vec![id, storage_class, type_id], 0);
+		let variable_id = self.create_id();
+		self.add_global(Instruction::new(opcode::VARIABLE, &[pointer_type, variable_id, storage_class]));
+		self.set_name(variable_id, name);
+		if matches!(storage_class, storage_class::INPUT | storage_class::OUTPUT) {
+			if let Some(entry_point) = self.instruction_list.iter_mut().find(|instruction| instruction.opcode == opcode::ENTRY_POINT) {
+				entry_point.operands.push(variable_id);
+			}
+		}
+		variable_id
+	}
+
+	//==============================================================================
+	/// 정점 셰이더의 시작하는 함수를 새 함수로 감싸기. (앞의 코드, 원래 함수, 뒤의 코드의 차례로 돈다, 원래 함수가 가운데서 끝나도 뒤의 코드는 돈다)
+	/// - 시작하는 함수는 다른 함수가 부를 수 없어서, 새 함수가 시작하는 함수가 되고 원래 것은 보통 함수가 된다.
+	///
+	/// # 인자
+	/// - `prologue`: 앞의 코드. (갈림이 없는 명령들)
+	/// - `epilogue`: 뒤의 코드.
+	//==============================================================================
+	pub fn wrap_vertex_entry(&mut self, prologue: Vec<Instruction>, epilogue: Vec<Instruction>) {
+		let entry_function = self.get_entry_function();
+		let Some([void_type, function_type]) = self.list_instructions(opcode::FUNCTION).find(|instruction| instruction.operands[1] == entry_function).map(|instruction| [instruction.operands[0], instruction.operands[3]]) else {
+			return;
+		};
+		let [wrapper, label, call] = std::array::from_fn(|_| self.create_id());
+		self.instruction_list.extend([Instruction::new(opcode::FUNCTION, &[void_type, wrapper, 0, function_type]), Instruction::new(opcode::LABEL, &[label])]);
+		self.instruction_list.extend(prologue);
+		self.instruction_list.push(Instruction::new(opcode::FUNCTION_CALL, &[void_type, call, entry_function]));
+		self.instruction_list.extend(epilogue);
+		self.instruction_list.extend([Instruction::new(opcode::RETURN, &[]), Instruction::new(opcode::FUNCTION_END, &[])]);
+		if let Some(entry_point) = self.instruction_list.iter_mut().find(|instruction| instruction.opcode == opcode::ENTRY_POINT) {
+			entry_point.operands[1] = wrapper;
+		}
+		self.set_name(entry_function, "vanillaMain");
+		self.set_name(wrapper, "main");
 	}
 
 	//==============================================================================
@@ -839,6 +962,35 @@ impl ModuleIndex {
 	//==============================================================================
 	pub fn get_member_decoration(&self, type_id: u32, member: u32, kind: u32) -> Option<u32> {
 		self.member_decoration_table.get(&(type_id, member, kind)).copied()
+	}
+
+	//==============================================================================
+	/// 내장 값이 담긴 출력 블록의 칸. (gl_Position 과 gl_PointSize 는 한 블록의 칸이다)
+	///
+	/// # 인자
+	/// - `kind`: 내장 값의 번호.
+	///
+	/// # 돌려줌
+	/// 블록 변수, 칸의 차례, 칸의 타입. 없으면 None.
+	//==============================================================================
+	pub fn find_output_member(&self, kind: u32) -> Option<(u32, u32, u32)> {
+		self.variable_list.iter().filter(|variable| variable.storage_class == storage_class::OUTPUT).find_map(|variable| match self.get_type(variable.type_id) {
+			Some(SpirvType::Struct(member_list)) => (0..member_list.len() as u32).find(|member| self.get_member_decoration(variable.type_id, *member, decoration::BUILT_IN) == Some(kind)).map(|member| (variable.id, member, member_list[member as usize])),
+			_ => None,
+		})
+	}
+
+	//==============================================================================
+	/// 내장 값의 입력 변수.
+	///
+	/// # 인자
+	/// - `kind`: 내장 값의 번호.
+	///
+	/// # 돌려줌
+	/// 변수. 읽지 않으면 None.
+	//==============================================================================
+	pub fn find_built_in_input(&self, kind: u32) -> Option<Variable> {
+		self.variable_list.iter().find(|variable| variable.storage_class == storage_class::INPUT && self.get_decoration(variable.id, decoration::BUILT_IN) == Some(kind)).copied()
 	}
 
 	//==============================================================================

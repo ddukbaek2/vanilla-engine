@@ -1,19 +1,26 @@
 //==============================================================================
 //! 굽기 시험. (glslang 과 spirv-cross 가 있을 때만, 없으면 건너뛰었다고 적는다)
-//! - 엔진 짝 모두가 세 표적으로 구워지고 spirv-val 을 지난다.
+//! - 엔진 짝 모두가 MSL 과 SPIR-V 와 HLSL 글로 구워지고 spirv-val 을 지난다. (DXIL 은 dxil.rs)
 //! - 명령줄: 같은 입력이 같은 바이트, 합치기, 하나가 실패해도 나머지를 굽고 까닭을 모두 적기, 오류의 줄 번호.
 //! - GL 이 받는 글이면 받는다: 줄 가운데에 온 지시문, Vulkan 에서만 예약된 낱말, 쓰지 않는 단계 사이의 값.
 //==============================================================================
 mod common;
 
-use shaderbaker::bake::{bake_pairs, BakeResult, SourcePair};
+use shaderbaker::bake::{bake_pairs, BakeOption, BakeResult, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderPack, ShaderTarget};
+use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderTarget};
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nuniform vec2 offset;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition;\n\tgl_Position = vec4(vertexPosition + offset, 0.0, 1.0);\n}\n";
 const FRAGMENT_SOURCE: &str = "#version 300 es\nprecision highp float;\nin vec2 uv;\nuniform sampler2D mainTexture;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = texture(mainTexture, uv);\n}\n";
+
+//==============================================================================
+/// dxc 없이 구울 수 있는 것 모두. (MSL, SPIR-V, HLSL 글)
+//==============================================================================
+fn create_option(thread_count: usize) -> BakeOption {
+	BakeOption { keeps_hlsl: true, ..BakeOption::new(&[ShaderTarget::Msl, ShaderTarget::Spirv], thread_count) }
+}
 
 //==============================================================================
 /// 이름과 두 글로 짝 짓기.
@@ -23,10 +30,10 @@ fn create_pair(name: &str, vertex_source: &str, fragment_source: &str) -> Source
 }
 
 //==============================================================================
-/// 짝 하나를 세 표적으로 굽기. (도구가 없으면 건너뛴다고 적고 None)
+/// 짝 하나를 굽기. (도구가 없으면 건너뛴다고 적고 None)
 //==============================================================================
 fn bake_one(vertex_source: &str, fragment_source: &str) -> Option<BakeResult> {
-	Some(bake_pairs(&common::find_toolchain()?, &[create_pair("one", vertex_source, fragment_source)], &ShaderTarget::ALL, 1))
+	Some(bake_pairs(&common::find_toolchain()?, &[create_pair("one", vertex_source, fragment_source)], &create_option(1)))
 }
 
 //==============================================================================
@@ -82,7 +89,7 @@ impl Drop for TestFolder {
 }
 
 //==============================================================================
-/// 엔진 짝 모두가 세 표적으로 구워진다. (GL 도 짓지 못하는 조합 하나만 빼고, SPIR-V 는 spirv-val 을 지난다) 꾸러미로 쓰고 읽어도 그대로다.
+/// 엔진 짝 모두가 MSL 과 SPIR-V 와 HLSL 글로 구워진다. (GL 도 짓지 못하는 조합 하나만 빼고, SPIR-V 는 spirv-val 을 지난다) 꾸러미로 쓰고 읽어도 그대로다.
 //==============================================================================
 #[test]
 fn engine_pairs_are_baked() {
@@ -96,12 +103,12 @@ fn engine_pairs_are_baked() {
 		common::skip("spirv-val 이 없어 SPIR-V 검사는 하지 않는다.");
 	}
 	let start_time = Instant::now();
-	let result = bake_pairs(&toolchain, &pair_list, &ShaderTarget::ALL, common::get_thread_count());
+	let result = bake_pairs(&toolchain, &pair_list, &create_option(common::get_thread_count()));
 	let baked_seconds = start_time.elapsed().as_secs_f64();
 	assert_eq!(result.failure_list.iter().map(|failure| failure.name.as_str()).collect::<Vec<_>>(), common::UNBUILDABLE_NAME_LIST, "{:?}", result.failure_list);
 	assert_eq!(result.pair_list.len(), pair_list.len() - common::UNBUILDABLE_NAME_LIST.len());
 	let bytes = write_shader_pack(&toolchain.write_version_text(), &result.pair_list);
-	eprintln!("짝 {} 개를 {:.1} 초에 구움. 꾸러미 {} 바이트", result.pair_list.len(), baked_seconds, bytes.len());
+	eprintln!("짝 {} 개를 {:.1} 초에 구움. 꾸러미 {} 바이트, HLSL 글 {} 개", result.pair_list.len(), baked_seconds, bytes.len(), result.hlsl_list.len());
 	let pack = ShaderPack::from_bytes(bytes).expect("꾸러미");
 	for pair in &result.pair_list {
 		assert_eq!(&pack.read_pair(pack.find(&pair.vertex_hash, &pair.fragment_hash).expect("짝")).expect("읽기"), pair);
@@ -122,9 +129,9 @@ fn command_line_writes_same_bytes() {
 	folder.write_pair("first", "c", VERTEX_SOURCE, FRAGMENT_SOURCE);
 	folder.write_pair("second", "d", &VERTEX_SOURCE.replace("0.0, 1.0", "0.5, 1.0"), FRAGMENT_SOURCE);
 	std::fs::write(folder.path.join("second/d.label"), "이름표\n").expect("이름표");
-	let output = folder.run(&["first", "second", "--output", "one.shaderpack", "--threads", "1"]);
+	let output = folder.run(&["first", "second", "--output", "one.shaderpack", "--target", "msl,spirv", "--threads", "1"]);
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-	assert!(folder.run(&["second", "first", "--output", "deep/two.shaderpack", "--threads", "8", "--quiet"]).status.success());
+	assert!(folder.run(&["second", "first", "--output", "deep/two.shaderpack", "--target", "spirv,msl", "--threads", "8", "--quiet"]).status.success());
 	let bytes = std::fs::read(folder.path.join("one.shaderpack")).expect("꾸러미");
 	assert_eq!(bytes, std::fs::read(folder.path.join("deep/two.shaderpack")).expect("꾸러미"));
 	let pack = ShaderPack::from_bytes(bytes).expect("꾸러미");
@@ -160,8 +167,8 @@ fn packs_are_merged() {
 	run(&["first", "--output", "metal.shaderpack", "--target", "msl"]);
 	let text = run(&["first", "second", "--output", "both.shaderpack", "--target", "msl", "--merge", "metal.shaderpack"]);
 	assert!(text.contains("구울 짝 1 개"), "{}", text);
-	run(&["first", "second", "--output", "every.shaderpack", "--target", "hlsl,spirv", "--merge", "both.shaderpack"]);
-	run(&["first", "second", "--output", "whole.shaderpack"]);
+	run(&["first", "second", "--output", "every.shaderpack", "--target", "spirv", "--merge", "both.shaderpack"]);
+	run(&["first", "second", "--output", "whole.shaderpack", "--target", "msl,spirv"]);
 	assert_eq!(std::fs::read(folder.path.join("every.shaderpack")).unwrap(), std::fs::read(folder.path.join("whole.shaderpack")).unwrap(), "따로 구워 합친 것과 한 번에 구운 것");
 	// 구울 목록에 없는 앞 꾸러미의 짝은 남는다.
 	run(&["second", "--output", "kept.shaderpack", "--target", "msl", "--merge", "metal.shaderpack"]);
@@ -180,7 +187,7 @@ fn failures_are_reported_after_baking_the_rest() {
 	folder.write_pair("sources", "good", VERTEX_SOURCE, FRAGMENT_SOURCE);
 	folder.write_pair("sources", "broken", &VERTEX_SOURCE.replace("+ offset", "+ missing"), &FRAGMENT_SOURCE.replace("void main() {", "void apply() { }#define SCALE 2.0\nvoid main() {").replace("texture(", "teksture("));
 	folder.write_pair("sources", "header", "#version 330 core\nvoid main() { }\n", FRAGMENT_SOURCE);
-	let output = folder.run(&["sources", "--output", "test.shaderpack", "--quiet"]);
+	let output = folder.run(&["sources", "--output", "test.shaderpack", "--target", "msl,spirv", "--quiet"]);
 	let error_text = String::from_utf8_lossy(&output.stderr).into_owned();
 	assert_eq!(output.status.code(), Some(1));
 	for expected_text in ["짝 2 개를 굽지 못했다", "- broken", "정점 셰이더 7 번째 줄: 'missing' : undeclared identifier", "gl_Position = vec4(vertexPosition + missing, 0.0, 1.0);", "조각 셰이더 8 번째 줄: 'teksture'", "- header", "#version 330 core"] {
@@ -268,15 +275,15 @@ fn hlsl_outputs_equal_inputs() {
 		return;
 	};
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
-	let code = result.pair_list[0].code_list.iter().find(|code| code.target == ShaderTarget::Hlsl).expect("HLSL");
-	let read_fields = |bytes: &[u8], struct_name: &str| {
-		let text = String::from_utf8_lossy(bytes).into_owned();
+	let read_fields = |extension: &str, struct_name: &str| {
+		let file = result.hlsl_list.iter().find(|file| file.name.ends_with(extension)).expect("HLSL");
+		let text = String::from_utf8_lossy(&file.bytes).into_owned();
 		let body = text.split_once(&format!("struct {}\n{{\n", struct_name)).expect("구조체").1.split_once("};").expect("끝").0;
 		body.lines().map(|line| String::from(line.trim())).collect::<Vec<_>>()
 	};
-	let output_list = read_fields(&code.vertex, "SPIRV_Cross_Output");
+	let output_list = read_fields(".vert.hlsl", "SPIRV_Cross_Output");
 	assert_eq!(output_list.len(), 3, "{:?}", output_list);
-	for (output, input) in output_list.iter().zip(read_fields(&code.fragment, "SPIRV_Cross_Input")) {
+	for (output, input) in output_list.iter().zip(read_fields(".frag.hlsl", "SPIRV_Cross_Input")) {
 		assert_eq!(output.rsplit(" : ").next(), input.rsplit(" : ").next(), "{} {}", output, input);
 	}
 }
@@ -301,6 +308,42 @@ fn features_are_reflected() {
 }
 
 //==============================================================================
+/// HLSL 글은 표적과 상관없이 짝의 해시로 지은 이름으로 폴더에 쓴다. (관절 번호와 점의 변형까지, dxc 가 없어도 된다)
+//==============================================================================
+#[test]
+fn hlsl_is_written_to_a_folder() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let folder = TestFolder::create("hlsl");
+	let vertex_source = VERTEX_SOURCE.replace("in vec2 vertexPosition;", "in vec2 vertexPosition;\nin vec4 vertexJoints;").replace("uv = vertexPosition;", "uv = vertexPosition + vertexJoints.xy;\n\tgl_PointSize = 3.0;");
+	let fragment_source = FRAGMENT_SOURCE.replace("texture(mainTexture, uv)", "texture(mainTexture, uv + gl_PointCoord)");
+	folder.write_pair("sources", "a", &vertex_source, &fragment_source);
+	let run = |argument_list: &[&str]| {
+		let output = folder.run(argument_list);
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	};
+	run(&["sources", "--output", "test.shaderpack", "--target", "msl", "--hlsl-folder", "texts/hlsl", "--quiet"]);
+	let read_names = || {
+		let mut name_list: Vec<String> = std::fs::read_dir(folder.path.join("texts/hlsl")).expect("폴더").flatten().map(|entry| entry.file_name().into_string().expect("이름")).collect();
+		name_list.sort();
+		name_list
+	};
+	let base_name = write_pair_file_name(&read_sha256(vertex_source.as_bytes()), &read_sha256(fragment_source.as_bytes()));
+	assert_eq!(read_names(), ["frag", "integer.vert", "point.frag", "point.vert", "vert"].map(|kind| format!("{}.{}.hlsl", base_name, kind)));
+	let read_text = |kind: &str| std::fs::read_to_string(folder.path.join(format!("texts/hlsl/{}.{}.hlsl", base_name, kind))).expect("글");
+	assert!(read_text("vert").contains("float4 vertexJoints : TEXCOORD") && read_text("integer.vert").contains("uint4 vertexJoints : TEXCOORD"));
+	assert!(read_text("frag").contains("0.5f") && !read_text("point.frag").contains("0.5f"), "{}", read_text("point.frag"));
+	assert!(read_text("point.vert").contains("register(b0, space4)"), "{}", read_text("point.vert"));
+	// 꾸러미에는 청한 표적만 있고, 이미 구운 짝을 합쳐도 글은 다시 쓴다.
+	assert_eq!(ShaderPack::open(&folder.path.join("test.shaderpack")).expect("꾸러미").list_entries()[0].target_list, [ShaderTarget::Msl]);
+	std::fs::remove_dir_all(folder.path.join("texts")).expect("치우기");
+	run(&["sources", "--output", "again.shaderpack", "--target", "msl", "--merge", "test.shaderpack", "--hlsl-folder", "texts/hlsl", "--quiet"]);
+	assert_eq!(read_names().len(), 5);
+	assert_eq!(std::fs::read(folder.path.join("again.shaderpack")).unwrap(), std::fs::read(folder.path.join("test.shaderpack")).unwrap());
+}
+
+//==============================================================================
 /// 꾸러미를 쓰는 파일이 임시 이름을 남기지 않는다.
 //==============================================================================
 #[test]
@@ -310,7 +353,7 @@ fn output_folder_is_clean() {
 	}
 	let folder = TestFolder::create("clean");
 	folder.write_pair("sources", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
-	assert!(folder.run(&["sources", "--output", "packs/test.shaderpack", "--quiet"]).status.success());
+	assert!(folder.run(&["sources", "--output", "packs/test.shaderpack", "--target", "msl", "--quiet"]).status.success());
 	let read_names = |path: &Path| std::fs::read_dir(path).expect("폴더").flatten().map(|entry| entry.file_name().into_string().expect("이름")).collect::<Vec<_>>();
 	assert_eq!(read_names(&folder.path.join("packs")), ["test.shaderpack"]);
 }

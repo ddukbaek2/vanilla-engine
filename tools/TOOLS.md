@@ -141,25 +141,30 @@ cargo run --release -p vanilla-engine-lightbaker -- <장면.json> --out <낼 폴
 - 시험: `cargo test -p vanilla-engine-lightbaker` (답을 손으로 아는 장면: 하늘, 흰 화로, 점광의 식, 형태 계수, 벽 너머, 스레드 수, 이음매)
 
 ## shaderbaker
-셰이더를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-shaderbaker, 엔진만 의존하고 엔진 라이브러리는 이 도구를 모른다) GLSL ES 3.00 의 정점과 조각 글을 Metal 의 MSL 2.3, DirectX 의 HLSL 5.1, Vulkan 의 SPIR-V 1.3 과 되비추기 자료(유니폼, 샘플러, 속성의 이름과 타입과 자리)로 옮겨 꾸러미(.shaderpack) 하나를 쓴다. OpenGL 과 웹은 글을 그대로 짓기 때문에 쓰지 않는다. OpenGL 이 아닌 그래픽 장치가 두 글의 SHA-256 으로 이 꾸러미에서 찾는다.
+셰이더를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-shaderbaker, 엔진만 의존하고 엔진 라이브러리는 이 도구를 모른다) GLSL ES 3.00 의 정점과 조각 글을 Metal 의 MSL 2.3, DirectX 12 의 DXIL(셰이더 모델 6.0), Vulkan 의 SPIR-V 1.3 과 되비추기 자료(유니폼, 샘플러, 속성의 이름과 타입과 자리)로 옮겨 꾸러미(.shaderpack) 하나를 쓴다. OpenGL 과 웹은 글을 그대로 짓기 때문에 쓰지 않는다. OpenGL 이 아닌 그래픽 장치가 두 글의 SHA-256 으로 이 꾸러미에서 찾는다.
 ```bash
 # 1. 게임을 OpenGL 로 돌려 짓는 셰이더를 모두 적는다. (여러 번 돌려도 겹치지 않는다)
 VANILLA_SHADER_RECORD_PATH=<글 폴더> <게임>
 # 2. 굽는다.
-cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <파일.shaderpack> [--target msl,hlsl,spirv] [--merge <앞서 구운 꾸러미>] [--glslang <경로>] [--spirv-cross <경로>] [--threads <수>] [--quiet]
-# 3. 들여다본다. (이름이나 해시의 앞자리를 주면 되비추기 자료와 옮긴 글)
+cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <파일.shaderpack> [--target msl,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--threads <수>] [--quiet]
+# 3. 들여다본다. (이름이나 해시의 앞자리를 주면 되비추기 자료와 옮긴 글, DXIL 은 드나드는 값)
 cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름이나 해시의 앞자리]
 ```
 - 글 폴더에는 짝마다 <이름>.vert 와 <이름>.frag 가 있다. 엔진이 적은 것에는 지을 때의 이름을 담은 <이름>.label 도 있다. 엔진이 스스로 짓는 프로그램과 미리 짓기(ShaderWarmer, prewarm), 게임의 ShaderProgram, ShaderSprite, FullscreenPass 와 재질 조각까지 적힌다. 게임이 GL 함수(create_shader)로 직접 지은 프로그램은 적히지 않는다.
 - 글을 옮기는 glslang 과 spirv-cross 는 프로그램으로 부른다. 맥은 `brew install glslang spirv-cross`, 윈도우는 `winget install KhronosGroup.VulkanSDK`, 리눅스는 `sudo apt install glslang-tools spirv-cross`. spirv-val(맥은 `brew install spirv-tools`)이 있으면 SPIR-V 를 검사한다. 확인한 판은 glslang 16.7.0 과 2026-12-02 의 spirv-cross 다.
-- 두 프로그램은 엔진과 게임에 실리지 않는다. 라이선스: glslang 은 부분마다 BSD(3 절, 2 절), MIT, Apache 2.0, Bison 예외가 붙은 GPL 3 이고 전처리기에는 NVIDIA 의 조건이 더 있다. SPIRV-Cross 와 SPIRV-Tools 는 Apache 2.0 이다. 도구가 낸 MSL 에는 SPIRV-Cross 가 넣는 짧은 도움 함수(spvUnsafeArray 같은 것)가 들 수 있다.
-- 같은 글이면 몇 번을, 몇 스레드로 구워도 바이트까지 같은 꾸러미가 나온다. (시각과 경로를 넣지 않는다) --merge 는 앞 꾸러미의 짝과 표적을 합치고, 도구와 glslang 의 판이 같은 짝은 다시 굽지 않는다. spirv-cross 는 제 판을 말하지 않으므로, 그것만 올렸을 때는 --merge 없이 처음부터 굽는다.
+- DXIL 은 마이크로소프트의 DirectX Shader Compiler(dxc)가 짓는다. 그래서 `--target` 에 dxil 이 있을 때만(주지 않으면 셋 모두라 있다) dxc 가 PATH 에 있어야 한다. 윈도우는 `winget install Microsoft.DirectX.ShaderCompiler`, 맥은 LunarG 의 Vulkan SDK(https://vulkan.lunarg.com/sdk/home), 리눅스는 그 SDK 나 https://github.com/microsoft/DirectXShaderCompiler/releases 의 linux_dxc 묶음이다. 확인한 판은 맥의 1.10.0.5607 이다. 1.8.2505 부터의 판은 스스로 검증하고 해시를 넣는다. 해시가 없는 DXIL 은 윈도우가 받지 않으므로, 그런 것을 내는 dxc 면 까닭을 말하고 굽지 않는다.
+- 세 프로그램은 엔진과 게임에 실리지 않는다. 라이선스: dxc 는 LLVM 의 University of Illinois/NCSA 다. glslang 은 부분마다 BSD(3 절, 2 절), MIT, Apache 2.0, Bison 예외가 붙은 GPL 3 이고 전처리기에는 NVIDIA 의 조건이 더 있다. SPIRV-Cross 와 SPIRV-Tools 는 Apache 2.0 이다. 도구가 낸 MSL 에는 SPIRV-Cross 가 넣는 짧은 도움 함수(spvUnsafeArray 같은 것)가 들 수 있다.
+- 같은 글이면 몇 번을, 몇 스레드로 구워도 바이트까지 같은 꾸러미가 나온다. (시각과 경로를 넣지 않는다) --merge 는 앞 꾸러미의 짝과 표적을 합치고, 도구와 glslang 의 판이 같은 짝은 다시 굽지 않는다. (DXIL 을 청했으면 dxc 의 판도 본다) spirv-cross 는 제 판을 말하지 않으므로, 그것만 올렸을 때는 --merge 없이 처음부터 굽는다.
+- DirectX 12 에 없는 것 둘은 짝에 덧붙인 셰이더(변형)로 푼다. 그래픽 장치가 정점 꼴과 도형을 보고 고른다.
+  - 16 비트 정수를 실수로 읽는 정점 속성: `vertexJoints` 라는 이름의 실수 속성(엔진의 스킨 메시가 관절 번호를 넣는 이름)을 읽는 정점 셰이더마다 그 속성을 정수로 받는 것을 하나 더 짓는다. 게임이 다른 이름의 속성도 그렇게 넣으면 `--integer-attribute <이름>` 으로 더한다.
+  - 점: gl_PointSize 를 쓰는 셰이더마다 점을 사각형으로 펼치는 것을 하나 더 짓는다. 크기와 자르기와 gl_PointCoord 는 OpenGL ES 3.0 과 같다.
+- `--hlsl-folder <폴더>` 를 주면 DXIL 로 짓기 앞의 HLSL 글(셰이더 모델 5.1 의 글)을 `<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl` 과 `.frag.hlsl` 로 쓴다. 변형은 해시 뒤에 `.integer` 나 `.point` 가 붙는다. 저마다의 컴파일러로 짓는 그래픽 장치와 디버그에 쓰고, 표적과 상관없이 나오며 dxc 가 없어도 된다.
 - 하나가 틀려도 나머지를 끝까지 굽고, 틀린 짝마다 원래 글의 줄 번호와 그 줄을 적고 끝 코드 1 이다.
-- 개발 중에는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 짝을 그 자리에서 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남는다. 아직 이 길을 쓰는 그래픽 장치가 없다.
+- 개발 중에는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 짝을 그 자리에서 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남는다. 짝 하나에 DXIL 이 약 0.1 초다. (맥 M2 Pro, 릴리스 빌드)
 - 게임의 셰이더도 반복문 안에서는 밉이 없는 텍스처(그림자 지도, 깊이 판, 화면 판)를 `textureLod(..., 0.0)` 으로 읽는다. `texture()` 로 읽으면 윈도우의 셰이더 컴파일러가 반복문을 펼치느라 오래 걸리거나 짓지 못할 수 있다. 줄일 때와 늘릴 때의 거르기가 같은 텍스처면 그림도 같다.
 - 받지 못하는 것: 단계 하나에 샘플러 16 개 넘게, 유니폼 블록의 배열. HLSL 은 유니폼 구조체의 칸을 빈틈없이 채우므로, 구조체 안에서 vec2 가 8 바이트에 저절로 맞지 않으면 까닭을 말하고 굽지 않는다. (구조체 밖의 유니폼은 상관없다)
 - 꾸러미의 꼴, 묶는 자리의 번호, 축과 깊이에서 그래픽 장치가 맞출 것은 src/core/graphicsdevice/shaderpack.rs 의 머리말에 있다.
-- 시험: `cargo test -p vanilla-engine-shaderbaker`. glslang 과 spirv-cross 가 없으면 그것이 드는 시험은 건너뛰었다고 적는다. (`VANILLA_REQUIRE_SHADER_TOOLS=1` 이면 건너뛰지 않고 실패한다) 맥에서는 엔진의 셰이더 모두를 떠내 굽고, 되비추기 자료를 진짜 GL 의 답과 견주고, MSL 을 Metal 로 파이프라인까지 짓고, 장면 열하나를 GL 과 Metal 로 그려 견준다. HLSL 은 GitHub Actions 의 'DirectX 12 확인' 에서 work 를 '셰이더' 로 골라 윈도우의 컴파일러로 짓는다.
+- 시험: `cargo test -p vanilla-engine-shaderbaker`. glslang 과 spirv-cross 와 dxc 가 없으면 그것이 드는 시험은 건너뛰었다고 적는다. (`VANILLA_REQUIRE_SHADER_TOOLS=1` 이면 건너뛰지 않고 실패한다) 맥에서는 엔진의 셰이더 모두를 떠내 굽고, 되비추기 자료를 진짜 GL 의 답과 견주고, MSL 을 Metal 로 파이프라인까지 짓고, 장면 열하나를 GL 과 Metal 로 그려 견준다. DXIL 은 엔진의 셰이더 모두를 지어 해시와 두 단계의 이음과 묶는 자원이 되비추기 자료에 있는지 본다. GitHub Actions 의 'DirectX 12 확인' 에서 work 를 '셰이더' 로 고르면 윈도우의 dxc 로도 굽는다.
 
 ## GPU 압축 텍스처(KTX2)
 엔진은 압축 파일을 만들지 않는다. 크로노스의 ktx 도구(KTX-Software, https://github.com/KhronosGroup/KTX-Software/releases )로 만들어 게임 애셋에 넣는다. 아래 명령은 4.4.2 로 만들어 엔진이 읽는 것을 확인했다.

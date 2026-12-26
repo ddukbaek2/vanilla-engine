@@ -10,7 +10,7 @@ mod common;
 
 use common::opengl::{create_context, create_program};
 use glow::HasContext;
-use shaderbaker::bake::{bake_pairs, SourcePair};
+use shaderbaker::bake::{bake_pairs, BakeOption, SourcePair};
 use std::collections::{BTreeMap, BTreeSet};
 use vanilla::core::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderPackPair, ShaderReflection, ShaderSampler, ShaderTarget, ShaderValueType};
 use vanilla::core::graphicsdevice::TextureShape;
@@ -226,7 +226,7 @@ fn engine_reflection_matches_gl() {
 	let Some(pair_list) = common::read_engine_pairs() else {
 		return;
 	};
-	let result = bake_pairs(&toolchain, &pair_list, &[ShaderTarget::Spirv], common::get_thread_count());
+	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Spirv], common::get_thread_count()));
 	let baked_table: BTreeMap<[[u8; 32]; 2], &ShaderPackPair> = result.pair_list.iter().map(|pair| ([pair.vertex_hash, pair.fragment_hash], pair)).collect();
 	let gl = create_context();
 	let (mut comparison, mut failed_names) = (Comparison::default(), BTreeSet::new());
@@ -258,7 +258,7 @@ fn every_kind_matches_gl() {
 	};
 	let sources = [String::from(KIND_VERTEX_SOURCE), String::from(KIND_FRAGMENT_SOURCE)];
 	let hashes = [read_sha256(sources[0].as_bytes()), read_sha256(sources[1].as_bytes())];
-	let result = bake_pairs(&toolchain, &[SourcePair { name: String::from("kinds"), sources: sources.clone(), hashes }], &ShaderTarget::ALL, 1);
+	let result = bake_pairs(&toolchain, &[SourcePair { name: String::from("kinds"), sources: sources.clone(), hashes }], &BakeOption::new(&[ShaderTarget::Msl, ShaderTarget::Spirv], 1));
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
 	let gl = create_context();
 	let program = create_program(&gl, &sources).expect("GL 의 프로그램");

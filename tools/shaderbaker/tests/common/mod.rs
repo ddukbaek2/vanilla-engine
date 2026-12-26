@@ -44,6 +44,18 @@ pub fn find_toolchain() -> Option<Toolchain> {
 }
 
 //==============================================================================
+/// DXIL 까지 굽는 바깥 프로그램 찾기. (dxc 까지, PATH 에서, 없으면 건너뛴다고 적고 None)
+///
+/// # 돌려줌
+/// 프로그램들.
+//==============================================================================
+pub fn find_dxil_toolchain() -> Option<Toolchain> {
+	let mut toolchain = find_toolchain()?;
+	toolchain.find_dxc(None).map_err(|error_message| skip(&error_message)).ok()?;
+	Some(toolchain)
+}
+
+//==============================================================================
 /// 엔진 짝 모두의 글. (서로 다른 짝, 떠내지 못하는 기계면 건너뛴다고 적고 None)
 ///
 /// # 돌려줌

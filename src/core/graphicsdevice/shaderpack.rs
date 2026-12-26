@@ -1,6 +1,6 @@
 //==============================================================================
 //! 구운 셰이더 꾸러미. (.shaderpack, 네이티브만)
-//! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 글(MSL, HLSL)이나 SPIR-V 를 찾는다.
+//! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 것(MSL, DXIL, SPIR-V)을 찾는다.
 //!   꾸러미는 tools/shaderbaker 가 굽는다. 찾기와 그 자리에서 굽기는 shaderpack/library.rs, 무엇을 구울지 적기는 shaderpack/record.rs 다.
 //! - 아직 밖에 열지 않은 자리다. (mod.rs 의 머리말)
 //!
@@ -13,7 +13,7 @@
 //! 28  목록 (zlib)
 //! ..  덩어리들 (저마다 zlib, 내용이 같은 것은 하나만 둔다)
 //! ```
-//! - 목록: 도구의 판, 덩어리마다의 자리와 크기, 짝마다의 두 해시와 이름과 덩어리 번호. 짝은 해시의 차례다.
+//! - 목록: 도구의 판, 덩어리마다의 자리와 크기, 짝마다의 두 해시와 이름과 덩어리 번호(표적마다 두 단계와 변형들). 짝은 해시의 차례다.
 //! - 열 때 머리와 목록만 읽고, 짝을 물을 때 그 덩어리만 푼다. 시각과 경로를 넣지 않아 같은 입력이면 바이트까지 같은 파일이 나온다.
 //!
 //! 묶는 자리 (표적이 달라도 같은 번호다)
@@ -24,25 +24,47 @@
 //! | | 함수 이름 | 유니폼 블록 | 텍스처와 샘플러 | 정점 속성 | 단계 사이 |
 //! |---|---|---|---|---|---|
 //! | MSL 2.3 | main0 | buffer(번호) | texture(번호), sampler(번호) | attribute(자리), 정점 버퍼는 30 번에서 내려가며 건다 | user(locn 자리) |
-//! | HLSL 5.1 | main | b 번호, 정점 space1, 조각 space3 | t 번호와 s 번호, 정점 space0, 조각 space2 | TEXCOORD 자리 (행렬은 TEXCOORD 자리_열) | TEXCOORD 자리 |
+//! | DXIL (셰이더 모델 6.0) | main | b 번호, 정점 space1, 조각 space3 | t 번호와 s 번호, 정점 space0, 조각 space2 | TEXCOORD 의 번호가 자리 (행렬은 의미의 이름이 `TEXCOORD자리_` 이고 번호가 열) | TEXCOORD 의 번호가 자리 |
 //! | SPIR-V 1.3 | main | binding 번호, 정점 set 1, 조각 set 3 | binding 번호, 정점 set 0, 조각 set 2 | location 자리 | location 자리 |
 //!
+//! DirectX 12 의 뿌리 서명 (꾸러미에 없다, 백엔드가 되비추기 자료로 프로그램마다 짓는다)
+//! - 유니폼 블록: 단계마다 loose_blocks 의 binding 과 blocks 의 bindings 가 b 번호다. (정점 space1, 조각 space3)
+//! - 텍스처와 샘플러: samplers 의 하나마다, 쓰는 단계(slots 가 있는 단계)에 SRV 범위 하나와 샘플러 범위 하나다. 범위는 slots 의 번호에서 count 개이고 space 는 정점 0, 조각 2 다. 배열(is_array)은 범위 하나가 통째로 덮어야 한다. (원소마다 나누면 셰이더가 번호로 고를 때 다른 범위로 넘어간다)
+//! - 점의 변형으로 그리면 32 비트 상수 넷이 더 있다. (정점의 b0, space4, write_point_constants)
+//! - 셰이더가 쓰는 자원은 되비추기 자료에 모두 있다. 거꾸로 자료에 있는 것을 셰이더가 쓰지 않을 수는 있다. (컴파일러가 더 줄인다)
+//!
+//! DirectX 12 의 변형 (ShaderVariant, DXIL 에만 있다)
+//! - DirectX 12 에 없는 것 둘을 덧붙인 셰이더로 푼다. 백엔드가 파이프라인을 지을 때 ShaderCode::find_stages 로 고른다.
+//!
+//! | 변형 | 언제 고르나 | 있는 짝 | 달라지는 것 |
+//! |---|---|---|---|
+//! | IntegerAttributes | 셰이더의 실수 속성에 VertexFormat::Uscaled16x4 가 묶였다 (정수를 실수로 읽는 꼴이 DXGI 에 없다) | vertexJoints 라는 이름의 실수 속성을 읽는 정점. 다른 이름은 도구의 --integer-attribute 로 더한다 | 그 속성의 입력이 uint 다. R16G16B16A16_UINT 로 건다. 값은 셰이더가 실수로 바꾼다 (7 은 7.0). 조각은 본래 것 |
+//! | PointQuads | 점을 그린다 (DirectX 12 의 점은 늘 한 화소다) | gl_PointSize 를 쓰는 정점 | 점 하나가 인스턴스 하나이고 정점 넷의 이어진 삼각형이다. 조각은 gl_PointCoord 를 읽을 때만 다르다 |
+//!
+//! - 둘을 함께 쓰는 셰이더는 굽지 않는다. find_stages 가 까닭을 준다.
+//! - 점을 그리는 법: 삼각형 파이프라인(TRIANGLESTRIP)으로 `DrawInstanced(4, 점의 수, 0, first)` 를 부른다. 정점마다의 속성은 모두 인스턴스마다(PER_INSTANCE_DATA, 걸음 1)로 건다. 면 버리기는 끄고 FrontCounterClockwise 는 거짓으로 둔다. (gl_FrontFacing 이 GL 의 점처럼 참이다)
+//!   - 상수 넷은 뷰포트의 폭과 높이(f32), first, 인스턴스 번호(i32)다. SV_InstanceID 와 SV_VertexID 는 first 를 더하지 않아 gl_VertexID 를 셰이더가 first 로 맞추고, gl_InstanceID 는 상수를 그대로 읽는다.
+//!   - 점을 인스턴스로 여러 번 그리면 인스턴스마다 한 번씩 부르며 상수와 인스턴스마다의 속성 자리를 바꾼다. 색인으로 그리는 점은 색인의 차례대로 정점을 옮겨 담아야 한다. (인스턴스에는 색인이 없다)
+//! - 점의 꼴은 OpenGL ES 3.0 의 2.18 과 3.4.1 그대로다. 가운데에서 크기만큼의 네모이고, 화소의 가운데가 그 안이면 그린다. 가운데가 화면 밖이어도 걸친 만큼 그리고(뷰포트에서 잘린다), 가까운 면과 먼 면 밖이면 통째로 버린다.
+//!   - 1 보다 작은 크기는 1 이다. 큰 쪽 한도는 두지 않는다. (GL 은 드라이버마다 다르다, 맥의 크롬은 511, 맥의 데스크탑 GL 은 64)
+//!   - 크롬의 WebGL2 와 화소까지 같다. 맥의 데스크탑 GL 은 크기를 정수로 반올림해, 크기가 정수일 때 같다.
+//!
 //! 축과 깊이의 약속
-//! - 구운 정점 셰이더는 깊이를 0 ~ 1 로 옮기고, 판의 첫 행에 GL 그림의 아래가 오게 한다. (MSL 과 HLSL 은 끝에서 y 를 뒤집고, Vulkan 은 y 의 방향이 이미 그렇다)
+//! - 구운 정점 셰이더는 깊이를 0 ~ 1 로 옮기고, 판의 첫 행에 GL 그림의 아래가 오게 한다. (MSL 과 DXIL 은 끝에서 y 를 뒤집고, Vulkan 은 y 의 방향이 이미 그렇다)
 //!   그래서 텍스처의 줄 차례, 뷰포트와 가위의 아래에서 잰 자리, 읽기와 옮기기의 y 가 GL 과 같다.
-//! - MSL 은 같은 글을 GL 과 Metal 로 그려 그림을 견줘 확인했다. (tools/shaderbaker/tests/metal.rs) HLSL 은 윈도우의 컴파일러로 짓는 것까지(tests/hlsl.rs), SPIR-V 는 spirv-val 까지만 본다.
+//! - MSL 은 같은 글을 GL 과 Metal 로 그려 그림을 견줘 확인했다. (tools/shaderbaker/tests/metal.rs) DXIL 은 짓고 두 단계가 이어지는 것까지(tests/dxil.rs), SPIR-V 는 spirv-val 까지만 본다.
 //!
 //! | 무엇 | 누가 맞추나 | 백엔드가 할 일 |
 //! |---|---|---|
 //! | 깊이의 범위 | 도구 | 뷰포트의 깊이를 0 ~ 1 로 둔다 |
 //! | gl_FragCoord | 저절로 같다 | 없다 |
 //! | dFdx, dFdy, fwidth | 저절로 같다 (첫 행이 아래라 부호가 뒤집히지 않는다) | 없다 |
-//! | gl_PointCoord | 도구 (y 를 1 에서 뺀다) | 없다. HLSL 은 점이 한 화소라 늘 (0.5, 0.5) 이고 gl_PointSize 가 없다. 사각형으로 펼치는 백엔드가 따로 만든다 |
+//! | gl_PointCoord, gl_PointSize | 도구 (y 를 1 에서 뺀다) | 없다. DXIL 은 본래 것이면 점이 한 화소이고 자리가 늘 (0.5, 0.5) 라, 점은 PointQuads 변형으로 그린다 |
 //! | 면의 감는 방향 | 백엔드 | 앞면의 방향을 RenderState 와 반대로 건다. (시계 반대 방향이 앞이면 Metal 은 MTLWindingClockwise) gl_FrontFacing 과 면 버리기가 같이 맞는다 |
 //! | 화면에 내기 | 백엔드 | 화면의 첫 행은 위라, 화면 판을 넘길 때 한 번 위아래를 돌린다 |
 //! | gl_FragDepth | 저절로 같다 | Metal 은 깊이 판이 없는 파이프라인을 짓지 않는다. (GL 은 버린다) ShaderFeatures::writes_fragment_depth 면 깊이 판을 붙인다 |
 //! | 조각 출력의 성분 | 도구 (MSL 은 늘 네 성분으로 낸다) | 없다. (Metal 은 출력의 성분이 판의 형식보다 적으면 짓지 않는다) |
-//! | gl_VertexID | HLSL 만 백엔드 | SV_VertexID 는 0 부터 세어, 색인 없이 first 가 0 이 아니게 그리면 GL 과 다르다. (엔진이 정점 번호로 그리는 것은 모두 0 부터다) |
+//! | gl_VertexID | DXIL 만 백엔드 | SV_VertexID 는 0 부터 세어, 색인 없이 first 가 0 이 아니게 그리면 GL 과 다르다. (엔진이 정점 번호로 그리는 것은 모두 0 부터다, 점의 변형은 상수로 맞춘다) |
 //==============================================================================
 use crate::core::graphicsdevice::{ProgramSampler, TextureShape, UniformValue};
 use std::collections::{BTreeMap, HashMap};
@@ -58,7 +80,7 @@ mod tests;
 /// 꾸러미 파일의 표시. (글 파일로 다루다 줄바꿈이 바뀐 것도 여기서 드러난다)
 pub const SHADER_PACK_MARK: [u8; 8] = *b"VSPACK\r\n";
 /// 꾸러미 꼴의 판. (꼴이 바뀌면 올린다, 다른 판의 꾸러미는 다시 굽는다)
-pub const SHADER_PACK_VERSION: u32 = 1;
+pub const SHADER_PACK_VERSION: u32 = 2;
 /// 머리의 바이트. (표시, 판, 파일의 크기, 목록의 두 크기)
 const HEADER_BYTE_COUNT: usize = 28;
 /// 목록과 덩어리 하나의 푼 크기 한도. (깨진 수로 메모리를 잡지 않게)
@@ -69,6 +91,10 @@ pub const MAXIMUM_STAGE_SAMPLER_COUNT: u32 = 16;
 pub const VERTEX_STAGE: usize = 0;
 /// 단계마다의 칸에서 조각의 자리.
 pub const FRAGMENT_STAGE: usize = 1;
+/// 점의 변형이 받는 상수의 b 번호. (정점 단계)
+pub const POINT_CONSTANT_BINDING: u32 = 0;
+/// 점의 변형이 받는 상수의 space. (유니폼 블록과 겹치지 않게 따로 둔다)
+pub const POINT_CONSTANT_SPACE: u32 = 4;
 
 /// SHA-256 의 값.
 pub type SourceHash = [u8; 32];
@@ -194,26 +220,26 @@ pub fn write_whole_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub enum ShaderTarget {
 	/// Metal 의 글. (MSL 2.3)
 	Msl,
-	/// DirectX 의 글. (HLSL 셰이더 모델 5.1)
-	Hlsl,
+	/// DirectX 12 의 바이트. (셰이더 모델 6.0 의 DXIL, 검증기의 해시가 들어 윈도우가 그대로 받는다)
+	Dxil,
 	/// Vulkan 의 바이트. (SPIR-V 1.3)
 	Spirv,
 }
 
 impl ShaderTarget {
 	/// 표적 모두.
-	pub const ALL: [ShaderTarget; 3] = [ShaderTarget::Msl, ShaderTarget::Hlsl, ShaderTarget::Spirv];
+	pub const ALL: [ShaderTarget; 3] = [ShaderTarget::Msl, ShaderTarget::Dxil, ShaderTarget::Spirv];
 
 	//==============================================================================
 	/// 이름. (도구의 --target 이 받는 것)
 	///
 	/// # 돌려줌
-	/// "msl", "hlsl", "spirv" 가운데 하나.
+	/// "msl", "dxil", "spirv" 가운데 하나.
 	//==============================================================================
 	pub fn get_name(self) -> &'static str {
 		match self {
 			ShaderTarget::Msl => "msl",
-			ShaderTarget::Hlsl => "hlsl",
+			ShaderTarget::Dxil => "dxil",
 			ShaderTarget::Spirv => "spirv",
 		}
 	}
@@ -300,7 +326,7 @@ pub struct ShaderValueType {
 pub struct ShaderLooseBlock {
 	/// 바이트. (16 의 배수)
 	pub byte_count: u32,
-	/// 유니폼 블록의 자리. (MSL 의 buffer, HLSL 의 b, SPIR-V 의 binding)
+	/// 유니폼 블록의 자리. (MSL 의 buffer, DXIL 의 b, SPIR-V 의 binding)
 	pub binding: u32,
 }
 
@@ -377,7 +403,7 @@ pub struct ShaderAttribute {
 	pub name: String,
 	/// 타입. (행렬이면 열마다 자리 하나를 이어 쓴다)
 	pub value_type: ShaderValueType,
-	/// 구운 자리. (MSL 의 attribute, HLSL 의 TEXCOORD, SPIR-V 의 location)
+	/// 구운 자리. (MSL 의 attribute, DXIL 의 TEXCOORD, SPIR-V 의 location)
 	pub location: u32,
 	/// 글에 `layout(location = n)` 으로 적힌 자리. (적혀 있으면 구운 자리와 같다, 없으면 None 이고 프로그램을 지을 때 고른 자리를 이름으로 잇는다)
 	pub source_location: Option<u32>,
@@ -583,7 +609,42 @@ impl ShaderReflection {
 }
 
 //==============================================================================
-/// 표적 하나로 옮긴 두 단계. (MSL 과 HLSL 은 UTF-8 글, SPIR-V 는 리틀 엔디언 32 비트 낱말들)
+/// 덧붙인 셰이더의 갈래. (머리말의 'DirectX 12 의 변형')
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShaderVariantKind {
+	/// 실수 속성을 정수로 받아 바꾸는 정점 셰이더.
+	IntegerAttributes,
+	/// 점 하나를 사각형으로 펼치는 정점 셰이더와, 점 안의 자리를 거기서 받는 조각 셰이더.
+	PointQuads,
+}
+
+impl ShaderVariantKind {
+	//==============================================================================
+	/// 파일의 번호로 찾기.
+	//==============================================================================
+	fn from_byte(byte: u8) -> Result<ShaderVariantKind, String> {
+		[ShaderVariantKind::IntegerAttributes, ShaderVariantKind::PointQuads].get(usize::from(byte)).copied().ok_or_else(|| format!("셰이더 꾸러미가 깨졌다. (모르는 변형 {})", byte))
+	}
+}
+
+//==============================================================================
+/// 짝에 덧붙인 셰이더 하나.
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderVariant {
+	/// 갈래.
+	pub kind: ShaderVariantKind,
+	/// 정수로 받는 속성의 이름. (자리의 차례, IntegerAttributes 가 아니면 비었다)
+	pub integer_attributes: Vec<String>,
+	/// 정점 단계.
+	pub vertex: Vec<u8>,
+	/// 조각 단계. (None 이면 본래 것을 쓴다)
+	pub fragment: Option<Vec<u8>>,
+}
+
+//==============================================================================
+/// 표적 하나로 옮긴 두 단계. (MSL 은 UTF-8 글, DXIL 은 담는 통째의 바이트, SPIR-V 는 리틀 엔디언 32 비트 낱말들)
 //==============================================================================
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderCode {
@@ -593,6 +654,57 @@ pub struct ShaderCode {
 	pub vertex: Vec<u8>,
 	/// 조각 단계.
 	pub fragment: Vec<u8>,
+	/// 덧붙인 셰이더. (갈래의 차례, DXIL 이 아니면 비었다)
+	pub variants: Vec<ShaderVariant>,
+}
+
+impl ShaderCode {
+	//==============================================================================
+	/// 정점 꼴과 도형에 맞는 두 단계 고르기. (파이프라인을 지을 때)
+	/// - DXIL 이 아니면 늘 본래 것이다. (Metal 과 Vulkan 은 점의 크기와 정수를 실수로 읽는 꼴을 받는다)
+	///
+	/// # 인자
+	/// - `integer_attributes`: 셰이더의 실수 속성 가운데 VertexFormat::Uscaled16x4 가 묶인 것의 이름. (차례는 상관없다, 셰이더가 읽지 않는 속성은 넣지 않는다)
+	/// - `is_point`: 점을 그리는지.
+	///
+	/// # 돌려줌
+	/// 정점과 조각. 맞는 변형을 굽지 않았으면 까닭과 할 일.
+	//==============================================================================
+	pub fn find_stages(&self, integer_attributes: &[&str], is_point: bool) -> Result<[&[u8]; 2], String> {
+		if self.target != ShaderTarget::Dxil || (integer_attributes.is_empty() && !is_point) {
+			return Ok([&self.vertex, &self.fragment]);
+		}
+		if is_point && !integer_attributes.is_empty() {
+			return Err(format!("점을 그리면서 정점 속성 {} 를 16 비트 정수로 넣는 셰이더는 굽지 않는다. 그 속성을 실수로 넣는다.", integer_attributes.join(", ")));
+		}
+		let is_match = |variant: &&ShaderVariant| match variant.kind {
+			ShaderVariantKind::IntegerAttributes => !is_point && variant.integer_attributes.len() == integer_attributes.len() && integer_attributes.iter().all(|name| variant.integer_attributes.iter().any(|attribute| attribute == name)),
+			ShaderVariantKind::PointQuads => is_point,
+		};
+		if let Some(variant) = self.variants.iter().find(is_match) {
+			return Ok([&variant.vertex, variant.fragment.as_ref().unwrap_or(&self.fragment)]);
+		}
+		if is_point {
+			return Err(String::from("점의 크기를 정하지 않는 셰이더로 점을 그린다. (정점 셰이더가 gl_PointSize 를 쓰면 점의 변형이 구워진다)"));
+		}
+		let baked_text = self.variants.iter().find(|variant| variant.kind == ShaderVariantKind::IntegerAttributes).map_or(String::from("없다"), |variant| variant.integer_attributes.join(", "));
+		Err(format!("정점 속성 {} 를 16 비트 정수로 넣는데, 꾸러미에 구워 둔 것은 {}. tools/shaderbaker 에 --integer-attribute <이름> 을 속성마다 주어 다시 굽거나, 그 속성을 실수로 넣는다.", integer_attributes.join(", "), baked_text))
+	}
+}
+
+//==============================================================================
+/// 점의 변형이 받는 상수 넷. (정점 단계의 b0, space4 에 32 비트 상수로 건다)
+///
+/// # 인자
+/// - `viewport_size`: 뷰포트의 폭과 높이. (화소)
+/// - `first_vertex`: 그리기의 first. (gl_VertexID 의 시작)
+/// - `instance_index`: 인스턴스의 번호. (gl_InstanceID, 인스턴스로 그리지 않으면 0)
+///
+/// # 돌려줌
+/// 상수의 비트.
+//==============================================================================
+pub fn write_point_constants(viewport_size: [f32; 2], first_vertex: i32, instance_index: i32) -> [u32; 4] {
+	[viewport_size[0].to_bits(), viewport_size[1].to_bits(), first_vertex as u32, instance_index as u32]
 }
 
 //==============================================================================
@@ -626,7 +738,25 @@ pub struct ShaderPackEntry {
 	/// 든 표적. (표적의 차례)
 	pub target_list: Vec<ShaderTarget>,
 	reflection_block: u32,
-	code_blocks: Vec<[u32; 2]>,
+	code_blocks: Vec<CodeBlocks>,
+}
+
+/// 표적 하나의 덩어리 번호들.
+#[derive(Clone, Debug)]
+struct CodeBlocks {
+	/// 정점과 조각.
+	stages: [u32; 2],
+	/// 변형들.
+	variants: Vec<VariantBlocks>,
+}
+
+/// 변형 하나의 덩어리 번호들.
+#[derive(Clone, Debug)]
+struct VariantBlocks {
+	kind: ShaderVariantKind,
+	integer_attributes: Vec<String>,
+	vertex: u32,
+	fragment: Option<u32>,
 }
 
 /// 덩어리 하나의 자리. (첫 덩어리의 시작에서 잰다)
@@ -756,7 +886,17 @@ impl ShaderPack {
 			let (mut target_list, mut code_blocks) = (Vec::new(), Vec::new());
 			for _ in 0..reader.read_u8()? {
 				target_list.push(ShaderTarget::from_byte(reader.read_u8()?)?);
-				code_blocks.push([check_block(reader.read_u32()?)?, check_block(reader.read_u32()?)?]);
+				let stages = [check_block(reader.read_u32()?)?, check_block(reader.read_u32()?)?];
+				let mut variants = Vec::new();
+				for _ in 0..reader.read_u8()? {
+					let kind = ShaderVariantKind::from_byte(reader.read_u8()?)?;
+					let mut integer_attributes = Vec::new();
+					for _ in 0..reader.read_u32()? {
+						integer_attributes.push(reader.read_text()?);
+					}
+					variants.push(VariantBlocks { kind, integer_attributes, vertex: check_block(reader.read_u32()?)?, fragment: reader.read_option()?.map(|[block]| check_block(block)).transpose()? });
+				}
+				code_blocks.push(CodeBlocks { stages, variants });
 			}
 			// 찾기가 이 차례에 기댄다.
 			if entry_list.last().is_some_and(|last| (last.vertex_hash, last.fragment_hash) >= (vertex_hash, fragment_hash)) {
@@ -823,14 +963,18 @@ impl ShaderPack {
 	/// - `target`: 표적.
 	///
 	/// # 돌려줌
-	/// 옮긴 두 단계. 그 표적을 굽지 않았으면 None, 깨졌으면 까닭.
+	/// 옮긴 두 단계와 변형들. 그 표적을 굽지 않았으면 None, 깨졌으면 까닭.
 	//==============================================================================
 	pub fn read_code(&self, entry: &ShaderPackEntry, target: ShaderTarget) -> Result<Option<ShaderCode>, String> {
 		let Some(index) = entry.target_list.iter().position(|entry_target| *entry_target == target) else {
 			return Ok(None);
 		};
-		let [vertex_block, fragment_block] = entry.code_blocks[index];
-		Ok(Some(ShaderCode { target, vertex: self.read_block(vertex_block)?, fragment: self.read_block(fragment_block)? }))
+		let CodeBlocks { stages: [vertex_block, fragment_block], variants: variant_list } = &entry.code_blocks[index];
+		let mut variants = Vec::new();
+		for variant in variant_list {
+			variants.push(ShaderVariant { kind: variant.kind, integer_attributes: variant.integer_attributes.clone(), vertex: self.read_block(variant.vertex)?, fragment: variant.fragment.map(|block| self.read_block(block)).transpose()? });
+		}
+		Ok(Some(ShaderCode { target, vertex: self.read_block(*vertex_block)?, fragment: self.read_block(*fragment_block)?, variants }))
 	}
 
 	//==============================================================================
@@ -858,11 +1002,12 @@ impl ShaderPack {
 	/// - `target`: 표적.
 	///
 	/// # 돌려줌
-	/// 두 단계를 더한 푼 바이트와 줄인 바이트. 그 표적을 굽지 않았으면 None. (다른 짝과 나눠 쓰는 덩어리도 저마다 센다)
+	/// 두 단계와 변형들을 더한 푼 바이트와 줄인 바이트. 그 표적을 굽지 않았으면 None. (다른 짝과 나눠 쓰는 덩어리도 저마다 센다)
 	//==============================================================================
 	pub fn read_code_size(&self, entry: &ShaderPackEntry, target: ShaderTarget) -> Option<(u64, u64)> {
 		let index = entry.target_list.iter().position(|entry_target| *entry_target == target)?;
-		let block_list = entry.code_blocks[index].map(|block| self.block_list[block as usize]);
+		let CodeBlocks { stages, variants } = &entry.code_blocks[index];
+		let block_list: Vec<PackBlock> = stages.iter().copied().chain(variants.iter().flat_map(|variant| std::iter::once(variant.vertex).chain(variant.fragment))).map(|block| self.block_list[block as usize]).collect();
 		Some((block_list.iter().map(|block| u64::from(block.inflated_byte_count)).sum(), block_list.iter().map(|block| u64::from(block.byte_count)).sum()))
 	}
 
@@ -939,6 +1084,16 @@ pub fn write_shader_pack(tool: &str, pair_list: &[ShaderPackPair]) -> Vec<u8> {
 			entry_writer.write_u8(target.to_byte());
 			entry_writer.write_u32(add_block(code.vertex.clone()));
 			entry_writer.write_u32(add_block(code.fragment.clone()));
+			entry_writer.write_u8(code.variants.len() as u8);
+			for variant in &code.variants {
+				entry_writer.write_u8(variant.kind as u8);
+				entry_writer.write_u32(variant.integer_attributes.len() as u32);
+				for name in &variant.integer_attributes {
+					entry_writer.write_text(name);
+				}
+				entry_writer.write_u32(add_block(variant.vertex.clone()));
+				entry_writer.write_option(variant.fragment.as_ref().map(|fragment| [add_block(fragment.clone())]));
+			}
 		}
 	}
 	let mut index_writer = ByteWriter::default();

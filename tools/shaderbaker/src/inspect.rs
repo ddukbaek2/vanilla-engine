@@ -1,8 +1,9 @@
 //==============================================================================
 //! 꾸러미 들여다보기. (목록과 크기, 짝 하나의 되비추기 자료와 글)
 //==============================================================================
+use crate::dxil::{read_signature, INPUT_PART_NAME, OUTPUT_PART_NAME};
 use std::fmt::Write;
-use vanilla::core::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderTarget, ShaderValueType};
+use vanilla::core::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderTarget, ShaderValueType, ShaderVariantKind};
 use vanilla::core::graphicsdevice::TextureShape;
 
 //==============================================================================
@@ -15,7 +16,7 @@ use vanilla::core::graphicsdevice::TextureShape;
 /// 여러 줄의 글.
 //==============================================================================
 pub fn write_pack_list(pack: &ShaderPack) -> String {
-	let mut text = format!("구운 도구: {}\n짝 {} 개. (이름, 정점과 조각 해시의 앞 16 글자, 표적마다 푼 바이트 / 줄인 바이트)\n", pack.get_tool(), pack.list_entries().len());
+	let mut text = format!("구운 도구: {}\n짝 {} 개. (이름, 정점과 조각 해시의 앞 16 글자, 표적마다 변형까지 푼 바이트 / 줄인 바이트)\n", pack.get_tool(), pack.list_entries().len());
 	let mut total_list = [(0, 0); ShaderTarget::ALL.len()];
 	for entry in pack.list_entries() {
 		let _ = write!(text, "{}  {} {}", entry.name, &write_hash_text(&entry.vertex_hash)[..16], &write_hash_text(&entry.fragment_hash)[..16]);
@@ -53,7 +54,7 @@ pub fn find_entries<'a>(pack: &'a ShaderPack, query: &str) -> Vec<&'a ShaderPack
 }
 
 //==============================================================================
-/// 짝 하나의 되비추기 자료와 옮긴 글 쓰기. (SPIR-V 는 크기만)
+/// 짝 하나의 되비추기 자료와 옮긴 글 쓰기. (DXIL 은 드나드는 값, SPIR-V 는 크기만)
 ///
 /// # 인자
 /// - `pair`: 짝.
@@ -94,8 +95,22 @@ pub fn write_pair_text(pair: &ShaderPackPair) -> String {
 	for code in &pair.code_list {
 		for (stage_name, bytes) in [("정점", &code.vertex), ("조각", &code.fragment)] {
 			let _ = writeln!(text, "\n==== {} {} ({} 바이트, 함수 {})", code.target.get_name(), stage_name, bytes.len(), code.target.get_entry_name());
-			if code.target != ShaderTarget::Spirv {
-				text.push_str(&String::from_utf8_lossy(bytes));
+			match code.target {
+				ShaderTarget::Msl => text.push_str(&String::from_utf8_lossy(bytes)),
+				ShaderTarget::Dxil => text.push_str(&write_signature_text(bytes)),
+				ShaderTarget::Spirv => {}
+			}
+		}
+		for variant in &code.variants {
+			let kind_text = match variant.kind {
+				ShaderVariantKind::IntegerAttributes => format!("정수로 받는 속성 {}", variant.integer_attributes.join(", ")),
+				ShaderVariantKind::PointQuads => String::from("점을 사각형으로"),
+			};
+			for (stage_name, bytes) in [("정점", Some(&variant.vertex)), ("조각", variant.fragment.as_ref())] {
+				if let Some(bytes) = bytes {
+					let _ = writeln!(text, "\n==== {} {} 변형 ({}, {} 바이트)", code.target.get_name(), stage_name, kind_text, bytes.len());
+					text.push_str(&write_signature_text(bytes));
+				}
 			}
 		}
 	}
@@ -117,4 +132,18 @@ fn write_value_type(value_type: ShaderValueType) -> String {
 		(1, row_count) => format!("{}vec{}", prefix, row_count),
 		(column_count, row_count) => format!("mat{}x{}", column_count, row_count),
 	}
+}
+
+//==============================================================================
+/// DXIL 의 드나드는 값들. (줄마다 하나)
+//==============================================================================
+fn write_signature_text(bytes: &[u8]) -> String {
+	let mut text = String::new();
+	for (direction, part_name) in [("입력", INPUT_PART_NAME), ("출력", OUTPUT_PART_NAME)] {
+		for element in read_signature(bytes, part_name).unwrap_or_default() {
+			let component_name = ["?", "uint", "int", "float"].get(element.component_type as usize).unwrap_or(&"?");
+			let _ = writeln!(text, "  {} {}{}: {} 성분 {:#x}", direction, element.semantic_name, element.semantic_index, component_name, element.component_mask);
+		}
+	}
+	text
 }

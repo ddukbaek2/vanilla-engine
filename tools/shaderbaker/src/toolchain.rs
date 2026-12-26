@@ -1,8 +1,9 @@
 //==============================================================================
-//! 바깥 프로그램 부르기. (glslang, spirv-cross, 있으면 spirv-val)
+//! 바깥 프로그램 부르기. (glslang, spirv-cross, 있으면 spirv-val, DXIL 을 구울 때만 dxc)
 //! - 크레이트로 엮지 않고 프로그램으로 부른다. 엔진과 게임에는 실리지 않는다. (라이선스는 tools/TOOLS.md)
 //! - 부를 때마다 제 폴더 하나를 짓고 그 안의 짧은 이름만 넘긴다. 그래서 오류 글과 결과에 경로가 들지 않는다.
 //==============================================================================
+use crate::dxil::has_hash;
 use crate::source::{write_compile_errors, PreparedSource};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +19,22 @@ const PADDED_ELEMENT_TEMPLATE: &str = "template <typename T, int stride>\nstruct
 /// 채울 것이 없으면 칸을 두지 않는 같은 이름의 틀.
 const FIXED_ELEMENT_TEMPLATE: &str = "template <typename T, int stride, int padding_count = stride - int(sizeof(T))>\nstruct spvPaddedArrayElement { T data; char padding[padding_count]; };\ntemplate <typename T, int stride>\nstruct spvPaddedArrayElement<T, stride, 0> { T data; };";
 /// 단계마다의 확장자. (정점, 조각)
-const STAGE_EXTENSION_LIST: [&str; 2] = ["vert", "frag"];
+pub(crate) const STAGE_EXTENSION_LIST: [&str; 2] = ["vert", "frag"];
+/// dxc 에 주는 단계마다의 프로파일. (정점, 조각, 셰이더 모델 6.0 이면 DirectX 12 의 모든 기계가 받는다)
+const DXIL_PROFILE_LIST: [&str; 2] = ["vs_6_0", "ps_6_0"];
+/// 도구의 판에서 dxc 의 앞에 오는 글.
+pub(crate) const DXC_VERSION_PREFIX: &str = ", dxc ";
+
+//==============================================================================
+/// spirv-cross 로 옮길 글.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderText {
+	/// Metal 의 글. (MSL 2.3)
+	Msl,
+	/// DirectX 의 글. (HLSL 셰이더 모델 5.1 의 글이라 dxc 와 옛 컴파일러가 모두 받는다)
+	Hlsl,
+}
 
 //==============================================================================
 /// 부를 프로그램들.
@@ -29,6 +45,8 @@ pub struct Toolchain {
 	spirv_cross_path: PathBuf,
 	spirv_val_path: Option<PathBuf>,
 	glslang_version: String,
+	/// dxc 의 경로와 판. (find_dxc 를 거쳤을 때만)
+	dxc: Option<(PathBuf, String)>,
 }
 
 /// 제 폴더. (놓이면 지운다)
@@ -111,17 +129,38 @@ impl Toolchain {
 		let spirv_val_path = run_program(Path::new("spirv-val"), &["--version"], None).ok().map(|_| PathBuf::from("spirv-val"));
 		// 첫 줄은 `Glslang Version: 11:16.7.0` 꼴이다.
 		let glslang_version = version_text.lines().find_map(|line| line.strip_prefix("Glslang Version:")).and_then(|text| text.rsplit(':').next()).map_or(String::from("모르는 판"), |text| String::from(text.trim()));
-		Ok(Toolchain { glslang_path, spirv_cross_path, spirv_val_path, glslang_version })
+		Ok(Toolchain { glslang_path, spirv_cross_path, spirv_val_path, glslang_version, dxc: None })
+	}
+
+	//==============================================================================
+	/// DirectX 의 컴파일러(dxc) 찾기. (DXIL 을 구울 때만, 작은 셰이더 하나를 지어 해시가 드는지까지 본다)
+	/// - 1.8.2505 부터는 dxc 가 스스로 검사하고 해시를 넣는다. 그 앞의 판은 옆에 dxil.dll 이 있어야 넣고, 해시가 없는 셰이더는 윈도우가 받지 않는다.
+	///
+	/// # 인자
+	/// - `path`: dxc 의 경로. (None 이면 PATH)
+	///
+	/// # 돌려줌
+	/// 없으면 까는 법을, 해시를 넣지 못하는 판이면 그 판을 담은 까닭.
+	//==============================================================================
+	pub fn find_dxc(&mut self, path: Option<&Path>) -> Result<(), String> {
+		let program = path.map_or_else(|| PathBuf::from("dxc"), read_absolute_program);
+		let Ok((_, standard_output, standard_error)) = run_program(&program, &["--version"], None) else {
+			let place = path.map_or(String::from("PATH 에 없다"), |path| format!("{} 을 부르지 못한다", path.display()));
+			return Err(format!("dxc 를 찾지 못했다. ({}) DXIL 을 구울 때만 쓴다.\n  까는 법: 윈도우 `winget install Microsoft.DirectX.ShaderCompiler`, 맥은 LunarG 의 Vulkan SDK(https://vulkan.lunarg.com/sdk/home), 리눅스는 그 SDK 나 https://github.com/microsoft/DirectXShaderCompiler/releases 의 linux_dxc 묶음\n  다른 자리에 있으면 --dxc <경로> 로 준다. DXIL 이 필요 없으면 --target msl,spirv 로 굽는다.", place));
+		};
+		self.dxc = Some((program, read_dxc_version(&join_output(&standard_output, &standard_error))));
+		self.compile_dxil(b"float4 main() : SV_Position { return 0.0; }\n", VERTEX_STAGE).map(|_| ())
 	}
 
 	//==============================================================================
 	/// 꾸러미에 적을 도구의 판. (spirv-cross 는 제 판을 말하지 않고 지은 시각만 말해 적지 않는다)
 	///
 	/// # 돌려줌
-	/// "shaderbaker 0.4.4, glslang 16.7.0" 같은 글.
+	/// "shaderbaker 0.4.4, glslang 16.7.0, dxc 1.10.0.5607" 같은 글. (dxc 는 find_dxc 를 거쳤을 때만)
 	//==============================================================================
 	pub fn write_version_text(&self) -> String {
-		format!("shaderbaker {}, glslang {}", env!("CARGO_PKG_VERSION"), self.glslang_version)
+		let dxc_text = self.dxc.as_ref().map_or(String::new(), |(_, version)| format!("{}{}", DXC_VERSION_PREFIX, version));
+		format!("shaderbaker {}, glslang {}{}", env!("CARGO_PKG_VERSION"), self.glslang_version, dxc_text)
 	}
 
 	//==============================================================================
@@ -180,21 +219,21 @@ impl Toolchain {
 	///
 	/// # 인자
 	/// - `spirv_bytes`: 자리를 매긴 SPIR-V.
-	/// - `target`: Msl 이나 Hlsl.
+	/// - `text`: 옮길 글의 갈래.
 	/// - `stage`: 단계.
 	///
 	/// # 돌려줌
 	/// 옮긴 글. 옮기지 못했으면 까닭.
 	//==============================================================================
-	pub fn convert_stage(&self, spirv_bytes: &[u8], target: ShaderTarget, stage: usize) -> Result<Vec<u8>, String> {
+	pub fn convert_stage(&self, spirv_bytes: &[u8], text: ShaderText, stage: usize) -> Result<Vec<u8>, String> {
 		let folder = WorkFolder::create()?;
 		folder.write("shader.spv", spirv_bytes)?;
 		let mut argument_list = vec!["shader.spv"];
-		match target {
+		match text {
 			// 조각 출력은 네 성분으로 채운다. (Metal 은 출력의 성분이 판의 형식보다 적으면 파이프라인을 짓지 않는다, GL 은 봐준다)
-			ShaderTarget::Msl => argument_list.extend(["--msl", "--msl-version", "20300", "--msl-decoration-binding", "--msl-pad-fragment-output"]),
-			// 점의 크기와 점 안의 자리는 DirectX 에 없다. (compat 이면 크기는 버리고 자리는 0.5 다, shaderpack.rs 의 머리말)
-			_ => argument_list.extend(["--hlsl", "--shader-model", "51", "--hlsl-enable-compat"]),
+			ShaderText::Msl => argument_list.extend(["--msl", "--msl-version", "20300", "--msl-decoration-binding", "--msl-pad-fragment-output"]),
+			// 점의 크기와 점 안의 자리는 DirectX 에 없다. (compat 이면 크기는 버리고 자리는 0.5 다, 점을 그릴 때는 variant.rs 의 변형을 쓴다)
+			ShaderText::Hlsl => argument_list.extend(["--hlsl", "--shader-model", "51", "--hlsl-enable-compat"]),
 		}
 		if stage == VERTEX_STAGE {
 			argument_list.extend(["--fixup-clipspace", "--flip-vert-y"]);
@@ -208,13 +247,39 @@ impl Toolchain {
 			else {
 				""
 			};
-			return Err(format!("spirv-cross 가 {} 로 옮기지 못했다. {}{}", target.get_name(), standard_error.trim(), hint));
+			return Err(format!("spirv-cross 가 {} 로 옮기지 못했다. {}{}", if text == ShaderText::Msl { "MSL" } else { "HLSL" }, standard_error.trim(), hint));
 		}
-		let text = unify_line_breaks(standard_output)?;
-		if target != ShaderTarget::Msl {
-			return Ok(text.into_bytes());
+		let converted_text = unify_line_breaks(standard_output)?;
+		if text == ShaderText::Hlsl {
+			return Ok(converted_text.into_bytes());
 		}
-		Ok(text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1).into_bytes())
+		Ok(converted_text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1).into_bytes())
+	}
+
+	//==============================================================================
+	/// HLSL 을 DXIL 로. (셰이더 모델 6.0, 되비추기와 디버그 자료는 뺀다)
+	///
+	/// # 인자
+	/// - `source`: convert_stage 가 낸 HLSL.
+	/// - `stage`: 단계.
+	///
+	/// # 돌려줌
+	/// 검증기의 해시가 든 DXIL. 짓지 못했거나 해시가 없으면 까닭.
+	//==============================================================================
+	pub fn compile_dxil(&self, source: &[u8], stage: usize) -> Result<Vec<u8>, String> {
+		let (program, version) = self.dxc.as_ref().ok_or("dxc 를 찾지 않았다.")?;
+		let folder = WorkFolder::create()?;
+		folder.write("shader.hlsl", source)?;
+		let argument_list = ["-nologo", "-T", DXIL_PROFILE_LIST[stage], "-E", ShaderTarget::Dxil.get_entry_name(), "-Qstrip_reflect", "-Qstrip_debug", "-Fo", "shader.dxil", "shader.hlsl"];
+		let (is_built, standard_output, standard_error) = run_program(program, &argument_list, Some(&folder.path)).map_err(|error| format!("dxc 를 부르지 못했다. ({})", error))?;
+		if !is_built {
+			return Err(format!("dxc 가 옮긴 HLSL 을 짓지 못했다. {}", join_output(&standard_output, &standard_error).lines().take(12).collect::<Vec<_>>().join("\n    ")));
+		}
+		let bytes = std::fs::read(folder.path.join("shader.dxil")).map_err(|error| format!("dxc 가 DXIL 을 내지 않았다. ({})", error))?;
+		if !has_hash(&bytes) {
+			return Err(format!("dxc {} 이 해시가 없는 DXIL 을 냈다. 윈도우가 받지 않는다. dxc 1.8.2505 부터의 판을 쓴다. (앞의 판이면 윈도우에서 dxc.exe 옆에 dxil.dll 이 있어야 한다)", version));
+		}
+		Ok(bytes)
 	}
 
 	//==============================================================================
@@ -241,6 +306,19 @@ impl Toolchain {
 }
 
 //==============================================================================
+/// dxc 가 말한 글에서 판 읽기.
+/// - 첫 줄은 맥과 리눅스가 `libdxcompiler.dylib: 1.10(5607-b6a4228f)(1.10.0.5607)`, 윈도우가 `dxcompiler.dll: 1.9(5512-01b62ad4)(1.9.2609.5) - 1.9.2609.5 (01b62ad47)` 꼴이다. 검증기의 판이 쌍반점 뒤에 더 올 수 있다.
+//==============================================================================
+fn read_dxc_version(text: &str) -> String {
+	let compiler_text = text.lines().next().and_then(|line| line.split(';').next()).unwrap_or("").trim();
+	let version = match compiler_text.split_once(" - ") {
+		Some((_, version_text)) => version_text.split_whitespace().next(),
+		None => compiler_text.strip_suffix(')').and_then(|text| text.rsplit('(').next()),
+	};
+	version.map_or(String::from("모르는 판"), String::from)
+}
+
+//==============================================================================
 /// spirv-cross 가 낸 글의 줄바꿈을 LF 로 맞추기. (윈도우의 spirv-cross 는 표준 출력에 CRLF 로 적는다, 어느 플랫폼에서 구워도 같은 꾸러미가 나오게)
 //==============================================================================
 fn unify_line_breaks(bytes: Vec<u8>) -> Result<String, String> {
@@ -263,6 +341,22 @@ fn read_absolute_program(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 플랫폼마다 다른 dxc 의 말에서 판을 읽는다.
+	//==============================================================================
+	#[test]
+	fn dxc_versions_are_read() {
+		for (text, version) in [
+			("libdxcompiler.dylib: 1.10(5607-b6a4228f)(1.10.0.5607)\nVersion: libdxcompiler.dylib: 1.10(5607-b6a4228f)(1.10.0.5607)\n", "1.10.0.5607"),
+			("dxcompiler.dll: 1.9(5512-01b62ad4)(1.9.2609.5) - 1.9.2609.5 (01b62ad47)\r\n", "1.9.2609.5"),
+			("libdxcompiler.so: 1.7(4321-abcdef12)(1.7.0.4321); libdxil.so: 1.7(1.7.2308.12)\n", "1.7.0.4321"),
+			("", "모르는 판"),
+			("다른 프로그램", "모르는 판"),
+		] {
+			assert_eq!(read_dxc_version(text), version, "{}", text);
+		}
+	}
 
 	//==============================================================================
 	/// 윈도우의 줄바꿈으로 온 글이 맥과 리눅스에서 온 글과 같아진다.

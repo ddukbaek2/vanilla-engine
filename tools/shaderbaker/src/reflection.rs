@@ -407,7 +407,7 @@ fn read_value_type(index: &ModuleIndex, type_id: u32) -> Option<ShaderValueType>
 //==============================================================================
 /// 단계 사이에서 쓰는 자리의 수. (행렬은 열마다, 배열은 원소마다, 구조체는 칸마다)
 //==============================================================================
-fn count_locations(index: &ModuleIndex, type_id: u32) -> u32 {
+pub(crate) fn count_locations(index: &ModuleIndex, type_id: u32) -> u32 {
 	match index.get_type(type_id) {
 		Some(SpirvType::Matrix(_, count)) => *count,
 		Some(SpirvType::Array(element_type, count)) => count * count_locations(index, *element_type),
