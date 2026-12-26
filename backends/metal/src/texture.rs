@@ -4,7 +4,7 @@
 //! - 셰이더에는 보기(view)를 건다. 읽을 밉 단계의 범위(level_range)와, 세 채널 형식의 알파 1 이 보기에 들어 있다. 둘 다 필요 없으면 텍스처 그대로다.
 //! - 샘플러의 상태 객체는 값이 같으면 나눠 쓴다. (장치마다 지을 수 있는 수에 한도가 있다)
 //==============================================================================
-use crate::format::{find_pixel_format, is_alpha_ignored, read_compare_function};
+use crate::format::{find_pixel_format, read_compare_function};
 use crate::memory::MetalDeviceObject;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use vanilla::graphicsdevice::{DeviceLimits, MipmapFilter, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureHandle, TextureShape, WrapMode};
 use vanilla::graphics3d::stencilstate::CompareFunction;
+use vanilla_backendshared::is_alpha_ignored;
 
 /// Metal 의 텍스처.
 pub(crate) type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;

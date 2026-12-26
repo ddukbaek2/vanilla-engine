@@ -17,8 +17,7 @@
 use crate::commands::CommandStream;
 use crate::memory::MetalDeviceObject;
 use crate::pipeline::MetalPipeline;
-use crate::program::MetalLibrary;
-use crate::worker::{log_build, BuildResult, BuildSlot};
+use crate::program::{BuildSlot, MetalLibrary, MetalShaders};
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -31,6 +30,7 @@ use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use vanilla_backendshared::{log_build, BuildResult};
 
 /// 드로어블.
 type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
@@ -235,7 +235,7 @@ impl WindowOutput {
 		let is_ready = self.pipeline.is_finished();
 		encoder.setRenderPipelineState(&self.pipeline.wait().unwrap_or_else(|error| panic!("{}", error)));
 		if !is_ready {
-			log_build("네모", "presentFragment", start_instant);
+			log_build::<MetalShaders>("네모", "presentFragment", start_instant);
 		}
 		// SAFETY: 셰이더는 0 번 텍스처만 읽고 정점은 번호로만 셈한다.
 		unsafe {

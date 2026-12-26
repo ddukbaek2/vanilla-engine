@@ -8,10 +8,10 @@
 use crate::commandlist::CommandList;
 use crate::memory::{explain, Graveyard, Retired};
 use crate::monitor::{add_count, MonitorCounts};
-use crate::quicktable::QuickTable;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vanilla::graphicsdevice::shaderpack::MAXIMUM_STAGE_SAMPLER_COUNT;
+use vanilla_backendshared::QuickTable;
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// CPU 만 보는 더미 하나의 칸 수.

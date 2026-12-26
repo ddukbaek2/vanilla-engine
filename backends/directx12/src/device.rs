@@ -1,9 +1,9 @@
 //==============================================================================
 //! DirectX 12 장치. (자원의 표와 GraphicsDevice 의 구현)
 //! - 트레이트의 함수는 &self 를 받으므로 안의 것은 RefCell 하나(DeviceState)에 담는다. 장치는 지은 스레드에서만 쓴다.
-//! - 실제 일은 pass.rs(패스와 그리기), copy.rs(올리기와 옮기기), texture.rs, vertexinput.rs, program.rs, pipeline.rs 가 나눠 한다.
+//! - 실제 일은 pass.rs(패스와 그리기), copy.rs(올리기와 옮기기), texture.rs, vertexinput.rs, builder.rs, pipeline.rs 가 나눠 한다.
 //==============================================================================
-use crate::builder::ShaderBuilder;
+use crate::builder::{DirectX12Shaders, ProgramRecord, ShaderBuilder};
 use crate::commands::{enable_debug_layer, CommandStream};
 use crate::descriptors::{Descriptor, DescriptorTables};
 use crate::format::{read_support, supports_sample_count};
@@ -11,24 +11,21 @@ use crate::memory::{explain, take_result, BufferChunk, BufferSlice, Graveyard};
 use crate::monitor::{DirectX12Monitor, MonitorCounts};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
 use crate::pipeline::{supports_alpha_factor, PipelineCache};
-use crate::program::{ProgramRecord, ProgramState, SamplerBinding};
 use crate::quads::{Quad, QuadKind, QuadRenderer};
-use crate::slottable::SlotTable;
 use crate::texture::{read_layer_count, read_level_size, ResourcePlan, SurfaceRecord, TargetAttachment, TextureBuilder, TextureRecord, TextureResource};
-use crate::vertexinput::{check_vertex_input_descriptor, BufferMemory, BufferRecord, VertexInputRecord, VertexLayout, VertexLayoutTable};
+use crate::vertexinput::{BufferMemory, BufferRecord};
 use crate::window::{WindowOutput, WINDOW_FORMAT};
-use crate::worker::{log_build, BuildPriority, BuildSlot};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphics3d::stencilstate::CompareFunction;
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
 use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPack, ShaderTarget};
 use vanilla::graphicsdevice::*;
+use vanilla_backendshared::{check_vertex_input_descriptor, EmptyTextureKey, SamplerBinding, SlotTable, VertexInputRecord, VertexLayout, VertexLayoutTable};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -42,9 +39,6 @@ const ZERO_BYTE_COUNT: usize = 64 * 1024;
 const SCREEN_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 /// 화면으로 그리는 판의 깊이 형식.
 const SCREEN_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24Stencil8;
-
-/// 묶은 것이 없는 샘플러에 거는 것의 열쇠. (꼴의 번호, 값의 타입, 깊이 견주기)
-type EmptyTextureKey = (u8, ShaderComponent, bool);
 
 /// 묶은 것이 없는 샘플러에 거는 것 하나.
 pub(crate) struct EmptyTexture {
@@ -61,24 +55,11 @@ pub(crate) struct EmptyTextures {
 
 impl EmptyTextures {
 	//==============================================================================
-	/// 샘플러의 열쇠.
-	//==============================================================================
-	fn read_key(binding: &SamplerBinding) -> EmptyTextureKey {
-		let shape_index = match binding.shape {
-			TextureShape::Flat => 0,
-			TextureShape::Cube => 1,
-			TextureShape::Array(_) => 2,
-			TextureShape::Volume(_) => 3,
-		};
-		(shape_index, binding.component, binding.is_compare)
-	}
-
-	//==============================================================================
 	/// 샘플러에 맞는 것. (프로그램을 다 지을 때 미리 지어 둔다)
 	//==============================================================================
 	#[inline]
 	pub(crate) fn find(&self, binding: &SamplerBinding) -> &EmptyTexture {
-		&self.texture_table[&EmptyTextures::read_key(binding)]
+		&self.texture_table[&binding.read_empty_texture_key()]
 	}
 }
 
@@ -199,7 +180,7 @@ impl DeviceState {
 		let Some(record) = self.program_table.get_mut(index) else {
 			return Err(String::from("GraphicsDevice::finish_program: 짓지 못했거나 지운 프로그램입니다."));
 		};
-		if matches!(record.state, ProgramState::Ready(_)) {
+		if record.find_ready().is_some() {
 			return Ok(());
 		}
 		if let Err(error) = record.finish() {
@@ -239,7 +220,7 @@ impl DeviceState {
 	/// 묶은 것이 없는 샘플러에 걸 텍스처 짓기. (한 텍셀, 0 과 알파 1)
 	//==============================================================================
 	fn prepare_empty_texture(&mut self, binding: &SamplerBinding) -> Result<(), String> {
-		let key = EmptyTextures::read_key(binding);
+		let key = binding.read_empty_texture_key();
 		if self.empty_textures.texture_table.contains_key(&key) {
 			return Ok(());
 		}
@@ -572,7 +553,7 @@ impl DirectX12Device {
 		check_shader_model(&device, &adapter_name)?;
 		let supports = |sample_count: u32| [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT_S8X24_UINT].into_iter().all(|format| supports_sample_count(&device, format, sample_count));
 		let screen_sample_count = [8, 4, 2].into_iter().find(|supported_count| *supported_count <= sample_count && supports(*supported_count)).unwrap_or(1);
-		let shader_builder = ShaderBuilder::new(device.clone(), library, read_screen_signature(screen_sample_count), supports_alpha_factor(&device));
+		let shader_builder = ShaderBuilder::new(DirectX12Shaders::new(device.clone(), supports_alpha_factor(&device)), library, read_screen_signature(screen_sample_count));
 		let graveyard = Rc::new(Graveyard::default());
 		let monitor = Rc::new(MonitorCounts::default());
 		let zero_slice = BufferSlice::new_whole(BufferChunk::new(&device, &graveyard, "vanilla-engine 빈 버퍼", ZERO_BYTE_COUNT, D3D12_HEAP_TYPE_UPLOAD)?);
@@ -658,7 +639,7 @@ impl DirectX12Device {
 		// 프레임마다 쓰는 네모(화면을 창의 버퍼로)가 먼저이고 꾸러미에 든 것이 뒤다.
 		let mut window_target = TargetSignature::EMPTY;
 		window_target.colors[0] = Some(WINDOW_FORMAT);
-		state.quads.prepare(&Quad::new(QuadKind::Float, window_target, [1, 1]), &state.shader_builder.workers);
+		state.quads.prepare(&Quad::new(QuadKind::Float, window_target, [1, 1]), state.shader_builder.get_workers());
 		state.shader_builder.build_ahead();
 		Ok(device)
 	}
@@ -789,8 +770,8 @@ impl Drop for DirectX12Device {
 	//==============================================================================
 	fn drop(&mut self) {
 		let state = self.state.get_mut();
-		// 남은 짓기는 버리고 하던 것만 끝낸다. 잃은 장치를 붙든 스레드가 있으면 새 장치를 짓지 못한다. (worker.rs)
-		state.shader_builder.workers.stop();
+		// 남은 짓기는 버리고 하던 것만 끝낸다. 잃은 장치를 붙든 스레드가 있으면 새 장치를 짓지 못한다. (builder.rs)
+		state.shader_builder.get_workers().stop();
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
 		state.commands.wait_for_lost();
@@ -962,8 +943,7 @@ impl GraphicsDevice for DirectX12Device {
 	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
 		check_vertex_input_descriptor(descriptor)?;
 		let state = &mut *self.state.borrow_mut();
-		let layout_number = state.vertex_layouts.find_number(VertexLayout { attribute_list: descriptor.attributes.to_vec(), buffer_layout_list: descriptor.layouts.to_vec() });
-		Ok(VertexInputHandle::from_index(state.vertex_input_table.insert(VertexInputRecord { layout_number, buffer_list: descriptor.buffers.to_vec(), index: descriptor.index })))
+		Ok(VertexInputHandle::from_index(state.vertex_input_table.insert(state.vertex_layouts.create_record(descriptor))))
 	}
 
 	//==============================================================================
@@ -977,13 +957,7 @@ impl GraphicsDevice for DirectX12Device {
 		let Some(record) = state.vertex_input_table.get_mut(vertex_input.read_index()) else {
 			return;
 		};
-		let mut layout = state.vertex_layouts.get(record.layout_number).cloned().unwrap_or_default();
-		let buffer_slot_count = layout.buffer_layout_list.len() as u32;
-		layout.attribute_list.retain(|attribute| descriptor.attributes.iter().all(|added_attribute| added_attribute.location != attribute.location));
-		layout.attribute_list.extend(descriptor.attributes.iter().map(|attribute| VertexAttribute { buffer_slot: buffer_slot_count + attribute.buffer_slot, ..*attribute }));
-		layout.buffer_layout_list.extend_from_slice(descriptor.layouts);
-		record.layout_number = state.vertex_layouts.find_number(layout);
-		record.buffer_list.extend_from_slice(descriptor.buffers);
+		state.vertex_layouts.extend_record(record, descriptor);
 		state.pass.changed_mask |= CHANGED_VERTEX_INPUT;
 	}
 
@@ -1134,22 +1108,11 @@ impl GraphicsDevice for DirectX12Device {
 	//==============================================================================
 	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
 		let state = &mut *self.state.borrow_mut();
+		let program = ProgramHandle::from_index(state.program_table.insert(state.shader_builder.open_program(descriptor)?));
 		if !descriptor.is_deferred {
-			let start_instant = Instant::now();
-			let (shader, is_ready) = state.shader_builder.build(descriptor.label, descriptor.vertex_source, descriptor.fragment_source)?;
-			if !is_ready {
-				log_build("셰이더", descriptor.label, start_instant);
-			}
-			let program = ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, BuildSlot::new_done(shader))));
 			state.finish_program_build(program)?;
-			return Ok(program);
 		}
-		// 줄에 남은 채 장치를 버릴 수 있어 약하게 쥔다.
-		let shader_builder = Arc::downgrade(&state.shader_builder);
-		let [label, vertex_source, fragment_source] = [descriptor.label, descriptor.vertex_source, descriptor.fragment_source].map(String::from);
-		let slot = BuildSlot::new(move || shader_builder.upgrade().ok_or("장치를 버렸습니다.")?.build(&label, &vertex_source, &fragment_source).map(|(shader, _)| shader));
-		state.shader_builder.workers.add(slot.clone(), BuildPriority::Requested);
-		Ok(ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, slot))))
+		Ok(program)
 	}
 
 	//==============================================================================

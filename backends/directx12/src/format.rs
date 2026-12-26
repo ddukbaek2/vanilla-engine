@@ -65,13 +65,6 @@ fn find_compressed_format(format: CompressedTextureFormat, color_space: ColorSpa
 }
 
 //==============================================================================
-/// 셰이더가 읽을 때 알파를 1 로 바꿔 읽는 형식인지. (채널이 셋인데 알파가 있는 형식으로 지은 것)
-//==============================================================================
-pub(crate) fn is_alpha_ignored(format: TextureFormat) -> bool {
-	matches!(format, TextureFormat::Rgb8Unorm | TextureFormat::Rgb16Float | TextureFormat::Compressed(CompressedTextureFormat::Bc1Rgb, _))
-}
-
-//==============================================================================
 /// 한 형식이 받는 멀티샘플의 표본 수인지.
 //==============================================================================
 pub(crate) fn supports_sample_count(device: &ID3D12Device, format: DXGI_FORMAT, sample_count: u32) -> bool {

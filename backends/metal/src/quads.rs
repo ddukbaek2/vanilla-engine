@@ -8,9 +8,8 @@
 use crate::format::find_pixel_format;
 use crate::memory::MetalDeviceObject;
 use crate::pass::MetalRenderEncoder;
-use crate::pipeline::{describe_target, read_write_mask, MetalPipeline, PipelineCache, QuickTable};
-use crate::program::{build_own_library, MetalLibrary};
-use crate::worker::{log_build, BuildPriority, BuildResult, BuildSlot, WorkerPool};
+use crate::pipeline::{describe_target, read_write_mask, MetalPipeline, PipelineCache};
+use crate::program::{build_own_library, BuildSlot, MetalLibrary, MetalShaders, WorkerPool};
 use crate::texture::MetalTexture;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBuffer, MTLColorWriteMask, MTLCullMode, MTLDevice, MTLLibrary, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPipelineDescriptor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLViewport};
@@ -22,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::{StencilFace, StencilFaces, TargetSignature, TextureFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use vanilla::graphics3d::stencilstate::{CompareFunction, StencilOperation};
+use vanilla_backendshared::{log_build, BuildPriority, BuildResult, QuickTable};
 
 /// 정점 셰이더가 읽는 값. (ownshaders.metal 의 QuadValues 와 같은 배치)
 #[repr(C)]
@@ -188,7 +188,7 @@ impl QuadRenderer {
 		}
 		let start_instant = Instant::now();
 		let pipeline = slot.wait()?;
-		log_build("네모", key.get_function_name(), start_instant);
+		log_build::<MetalShaders>("네모", key.get_function_name(), start_instant);
 		Ok(pipeline)
 	}
 

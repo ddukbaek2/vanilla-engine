@@ -3359,12 +3359,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanilla-engine-backendshared"
+version = "0.4.4"
+dependencies = [
+ "vanilla-engine",
+]
+
+[[package]]
 name = "vanilla-engine-directx12"
 version = "0.4.4"
 dependencies = [
  "glow",
  "serde_json",
  "vanilla-engine",
+ "vanilla-engine-backendshared",
  "vanilla-engine-testscenes",
  "web-time",
  "windows",
@@ -3416,6 +3424,8 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "serde_json",
  "vanilla-engine",
+ "vanilla-engine-backendshared",
+ "vanilla-engine-testscenes",
  "web-time",
 ]
 

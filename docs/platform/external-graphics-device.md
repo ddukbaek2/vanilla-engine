@@ -54,6 +54,88 @@ let location = UniformLocationHandle::from_index(0);
 - 살아 있는 자원끼리 번호가 겹치면 안 된다. 지운 번호는 다시 써도 된다.
 - 버퍼와 정점 묶음의 번호는 `0x8000_0000` 아래만 쓴다. 그 위는 엔진이 쓴다.
 
+### 3.1 같이 쓰는 코드
+
+트레이트를 구현하는 데 드는 일 가운데 그래픽 API 와 상관없는 것은 크레이트 `backends/shared`(vanilla-engine-backendshared)에 모여 있다. `backends/metal` 과 `backends/directx12` 가 이것으로 지어졌다. 쓰지 않아도 되고, 필요한 것만 골라 써도 된다. 엔진 하나에만 기대고 운영체제를 부르는 것이 없어 어느 표적에서나 지어진다.
+
+```toml
+[dependencies]
+vanilla-engine = { path = "../vanilla-engine", default-features = false }
+vanilla-engine-backendshared = { path = "../vanilla-engine/backends/shared" }
+```
+
+| 하는 일 | 타입과 함수 |
+|---|---|
+| 손잡이의 번호로 자원을 찾는 표. 살아 있는 것끼리 번호가 겹치지 않고, 지운 번호로 물으면 None 이다. | `SlotTable` |
+| 파이프라인처럼 큰 열쇠를 그리기마다 찾는 표. | `QuickTable` |
+| 셰이더와 파이프라인을 뒤 스레드에서 짓는 일꾼. 같은 것을 두 번 짓지 않고, 그리는 스레드가 기다리게 된 것은 스스로 짓는다. | `BuildSlot`, `WorkerPool`, `BuildPlatform` |
+| 꾸러미에서 짝을 찾고, 적힌 파이프라인을 미리 짓고, 같은 꼴의 파이프라인을 나눠 쓰는 차례. (9.1 절) | `ShaderBuilder`, `ShaderBackend`, `reduce_state` |
+| 프로그램의 유니폼. 이름 물음, std140 의 자리에 쓰기, 값이 달라진 블록만 다시 올리기, 맡긴 짓기의 답. | `ProgramRecord`, `Program`, `LooseBlock` |
+| 정점 묶음의 꼴 번호, 셰이더의 속성과 묶음의 속성을 맞대기, 묶음에 없는 속성을 고정 값에서 읽기. | `VertexLayoutTable`, `resolve_attributes`, `match_attributes` |
+| 올리고 읽는 텍셀의 꼴 바꾸기. (세 채널을 네 채널로, 24 비트 깊이를 32 비트 실수로) | `convert_upload`, `convert_read`, `split_stencil` |
+
+백엔드가 적는 것은 `ShaderBackend` 의 함수 셋이다. 꾸러미에서 읽은 짝의 두 단계를 짓는 것, 꾸러미에 적힌 파이프라인의 꼴을 정하는 것, 그 꼴로 파이프라인을 짓는 일을 만드는 것이다. 스레드의 등급과 일을 감싸는 법과 글에 넣을 이름은 `BuildPlatform` 에 적는다. 모두 타입으로 정해져 그리는 길에 가상 호출이 늘지 않는다.
+
+```rust
+use std::sync::Arc;
+use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderPackLibrary, ShaderPackPair, ShaderPipeline, ShaderTarget};
+use vanilla::graphicsdevice::{ProgramDescriptor, RenderState, TargetSignature};
+use vanilla_backendshared::*;
+
+struct MyShaders;
+
+impl BuildPlatform for MyShaders {
+	const DEVICE_NAME: &'static str = "My API";
+	const THREAD_NAME: &'static str = "my-shader-builder";
+	const BUILD_LOG_VARIABLE: &'static str = "MY_BUILD_LOG";
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MyShape {
+	state: RenderState,
+	target: TargetSignature,
+}
+
+impl ShaderBackend for MyShaders {
+	type Code = Arc<ShaderCode>;
+	type Shape = MyShape;
+	type Pipeline = Arc<MyShape>;
+	type UniformSlice = (u32, usize);
+
+	fn build_code(&self, label: &str, pair: &mut ShaderPackPair) -> BuildResult<Arc<ShaderCode>> {
+		let index = pair.code_list.iter().position(|code| code.target == ShaderTarget::Spirv).ok_or_else(|| format!("no SPIR-V for {}", label))?;
+		Ok(Arc::new(pair.code_list.swap_remove(index)))
+	}
+
+	fn describe_packed_pipeline(&self, shader: &BuiltShader<Self>, pipeline: &ShaderPipeline, screen_target: &TargetSignature) -> Option<MyShape> {
+		let target = if pipeline.is_screen { *screen_target } else { pipeline.target };
+		Some(MyShape { state: reduce_state(&pipeline.state, &shader.reflection, &target), target })
+	}
+
+	fn plan_pipeline(&self, _label: &str, _shader: &BuiltShader<Self>, shape: &MyShape) -> BuildResult<BuildJob<Arc<MyShape>>> {
+		let shape = shape.clone();
+		// Runs on any thread. Create the pipeline object here.
+		Ok(Box::new(move || Ok(Arc::new(shape))))
+	}
+}
+```
+
+짓고 나면 트레이트의 함수가 이렇게 이어진다.
+
+| 트레이트의 함수 | 부르는 것 |
+|---|---|
+| 장치를 지을 때 | `ShaderBuilder::new`, `build_ahead` |
+| `create_program` | `ShaderBuilder::open_program` 이 준 `ProgramRecord` 를 `SlotTable` 에 담는다. 맡긴 것이 아니면 바로 `ProgramRecord::finish` |
+| `is_program_built`, `finish_program` | `ProgramRecord::is_built`, `finish` |
+| `find_uniform`, `write_uniform`, `find_attribute` | `Program` 의 같은 이름의 함수. `write_uniform` 이 참을 주면 텍스처를 다시 건다 |
+| `prepare_pipeline`, `set_pipeline` | `ShaderBuilder::prepare_pipeline`, `open_pipeline` 이 준 자리를 `wait` |
+| 그리기 앞 | 단계마다 `LooseBlock::find_slice` 로 올린 자리를 건다 |
+| 장치를 버릴 때 | 짓는 일이 장치를 붙들고 있으면 안 되는 API 는 `WorkerPool::stop` |
+
+꾸러미에 적힌 것과 그릴 때 고른 것이 같은 꼴이 되게 한다. 두 길 모두 `reduce_state` 로 뜻이 없는 상태를 지우고, 속성은 `match_attributes` 로 맞댄다. (꾸러미의 것은 `list_baked_attributes`, 그릴 때의 것은 `Program::attribute_list`) 꼴에 손잡이의 번호를 넣지 않는다. 꼴이 다르면 미리 지은 것을 두고 그릴 때 또 짓는다.
+
+명령을 모으고 내기, 자원의 상태와 장벽, 버퍼의 자리, 패스 여닫기, 옮기기는 여기에 없다. 그래픽 API 의 생김새가 그대로 드러나는 일이라 백엔드마다 따로 짓는다.
+
 ## 4. 끼우기
 
 ### 4.1 데스크탑
@@ -295,7 +377,7 @@ device.begin_frame([640, 360]).unwrap();
 
 ### 그림 견주기
 
-같은 게임을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 한 번, 끼운 장치로 한 번 돌려 찍는다. (`VANILLA_CAPTURE_PATH`, `VANILLA_CAPTURE_FRAMES`) 창을 여는 것 말고는 같은 코드라, 다른 것은 백엔드의 몫이다. 장치만 보는 시험은 같은 부름을 두 장치에 넣고 읽은 화소를 견준다. 그 장면들(장치에 바로 넣는 부름, 엔진의 2D 와 3D 그리기)이 `backends/testscenes` 에 있다. OpenGL 이 없는 기계에서는 맥의 OpenGL 로 미리 뜬 기준 그림과 견준다. (`backends/directx12/tests` 가 그 보기다)
+같은 게임을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 한 번, 끼운 장치로 한 번 돌려 찍는다. (`VANILLA_CAPTURE_PATH`, `VANILLA_CAPTURE_FRAMES`) 창을 여는 것 말고는 같은 코드라, 다른 것은 백엔드의 몫이다. 장치만 보는 시험은 같은 부름을 두 장치에 넣고 읽은 화소를 견준다. 그 장면들(장치에 바로 넣는 부름, 엔진의 2D 와 3D 그리기)이 `backends/testscenes` 에 있다. 맥에서는 창 없는 OpenGL(`testscenes::opengl`)로 그 자리에서 그려 견주고(`backends/metal/tests` 가 그 보기다), OpenGL 이 없는 기계에서는 맥의 OpenGL 로 미리 뜬 기준 그림과 견준다. (`backends/directx12/tests`)
 
 다른 GPU 나 다른 드라이버의 그림과 견줄 때 맞출 것:
 

@@ -1,31 +1,26 @@
 //==============================================================================
 //! 파이프라인과 뿌리 서명. (짓기와 기억)
 //! - 뿌리 서명은 되비추기 자료로 짓는다. (shaderpack.rs 의 머리말) 단계마다 텍스처의 표와 샘플러의 표가 하나씩이고, 샘플러 유니폼마다 범위 하나다. 유니폼 블록은 주소를 바로 건다. 꼴이 같은 프로그램은 서명을 나눠 쓴다.
-//! - 트레이트의 PipelineDescriptor 를 열쇠로 고른 것(SelectedPipeline)을 기억한다. 상태 객체는 번호 없는 꼴(PipelineShape)마다 하나이고 ShaderBuilder 가 든다. 도형의 이어짐처럼 상태 객체에 들지 않는 것만 다른 것은 나눠 쓴다.
+//! - 트레이트의 PipelineDescriptor 를 열쇠로 고른 것(SelectedPipeline)을 기억한다. 상태 객체는 번호 없는 꼴(PipelineShape)마다 하나이고 ShaderBuilder(backends/shared)가 든다. 도형의 이어짐처럼 상태 객체에 들지 않는 것만 다른 것은 나눠 쓴다.
 //! - 짓기는 PipelinePlan 하나에 모두 담아 넘긴다. 어느 스레드에서나 지을 수 있어, 꾸러미에 적힌 것(ShaderPipeline)과 prepare_pipeline 은 일꾼에게 맡긴다. set_pipeline 은 이미 있으면 그대로 쓰고, 짓는 중이면 그것만 기다리고, 없으면 그 자리에서 짓는다.
 //! - 앞면의 방향은 RenderState 와 반대로 건다. 구운 정점 셰이더가 끝에서 y 를 뒤집기 때문이다.
 //! - 셰이더의 속성 가운데 정점 묶음에 없는 자리는 고정 값의 버퍼에서 읽는다. 그 버퍼는 묶음의 칸 다음 번호에 걸음 0 으로 걸고, 값은 구운 자리의 차례로 놓는다. (프로그램이 고른 자리가 꼴에 들지 않게)
 //! - 점은 점마다 사각형 하나를 인스턴스로 펼치는 변형으로 그린다. 그래서 정점마다의 속성도 인스턴스마다 넘어가게 짓는다.
 //==============================================================================
-use crate::format::{find_format_set, is_alpha_ignored, read_alpha_blend_factor, read_blend_operation, read_color_blend_factor, read_compare_function, read_stencil_operation, read_topology, read_vertex_format};
-use crate::builder::ShaderBuilder;
+use crate::format::{find_format_set, read_alpha_blend_factor, read_blend_operation, read_color_blend_factor, read_compare_function, read_stencil_operation, read_topology, read_vertex_format};
+use crate::builder::{BuiltShader, Program, ShaderBuilder};
 use crate::memory::{explain, set_label, take_result};
-use crate::program::{create_attribute_binding, AttributeBinding, BuiltShader, Program};
-use crate::quicktable::QuickTable;
-use crate::vertexinput::VertexLayout;
-use crate::worker::BuildPriority;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::Arc;
 use vanilla::graphicsdevice::shaderpack::{ShaderCode, ShaderComponent, ShaderPipeline, ShaderReflection, SourceHash, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
-use vanilla::graphicsdevice::{BlendFactor, BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, VertexFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla::graphicsdevice::{BlendFactor, BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, TargetSignature, Topology, VertexBufferLayout, VertexFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla_backendshared::{is_alpha_ignored, list_baked_attributes, match_attributes, reduce_state, AttributeMatch, QuickTable, VertexLayout, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// 고정 정점 속성의 수. (속성 자리마다 실수 넷)
-pub(crate) const CONSTANT_ATTRIBUTE_COUNT: usize = 32;
 /// 가까이 고른 것으로 기억하는 파이프라인의 수.
 const RECENT_PIPELINE_COUNT: usize = 4;
 
@@ -394,30 +389,28 @@ pub(crate) fn build_pipeline(device: &ID3D12Device, plan: &PipelinePlan) -> Pipe
 }
 
 //==============================================================================
-/// 셰이더의 속성과 정점 묶음의 꼴을 맞대기.
+/// 맞댄 속성을 Direct3D 의 입력으로.
 ///
 /// # 인자
 /// - `reflection`: 되비추기 자료.
-/// - `binding_list`: 셰이더의 속성마다의 자리.
-/// - `source_list`: 묶음의 속성. (자리는 binding_list 의 location 과 같은 것이다)
+/// - `attribute_match`: 셰이더의 속성마다 묶음에서 읽을 것.
 /// - `buffer_layout_list`: 묶음의 칸마다의 걸음.
 /// - `is_point`: 점을 그리는지. (모든 속성이 인스턴스마다 넘어간다)
 //==============================================================================
-fn plan_vertex_input(reflection: &ShaderReflection, binding_list: &[AttributeBinding], source_list: &[VertexAttribute], buffer_layout_list: &[VertexBufferLayout], is_point: bool) -> VertexPlan {
-	let mut plan = VertexPlan { attribute_list: Vec::with_capacity(binding_list.len()), integer_attribute_list: Vec::new(), stride_list: buffer_layout_list.iter().map(|buffer_layout| buffer_layout.stride).collect(), has_constant_attribute: false };
-	for binding in binding_list {
+fn plan_vertex_input(reflection: &ShaderReflection, attribute_match: AttributeMatch, buffer_layout_list: &[VertexBufferLayout], is_point: bool) -> VertexPlan {
+	let mut plan = VertexPlan { attribute_list: Vec::with_capacity(attribute_match.attribute_list.len()), integer_attribute_list: Vec::new(), stride_list: attribute_match.stride_list, has_constant_attribute: attribute_match.has_constant_attribute };
+	for (binding, attribute) in &attribute_match.attribute_list {
 		let (semantic_name, semantic_index) = match binding.matrix_place {
 			Some((location, column)) => (format!("TEXCOORD{}_\0", location), column),
 			None => (String::from("TEXCOORD\0"), binding.baked_location),
 		};
-		let Some(attribute) = source_list.iter().find(|attribute| attribute.location == binding.location) else {
-			plan.has_constant_attribute = true;
+		let Some(attribute) = attribute else {
 			let format = match binding.component {
 				ShaderComponent::Int => DXGI_FORMAT_R32G32B32A32_SINT,
 				ShaderComponent::Uint | ShaderComponent::Bool => DXGI_FORMAT_R32G32B32A32_UINT,
 				ShaderComponent::Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
 			};
-			plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: format.0, buffer_slot: buffer_layout_list.len() as u32, byte_offset: binding.baked_location * 16, is_per_instance: is_point });
+			plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: format.0, buffer_slot: buffer_layout_list.len() as u32, byte_offset: binding.baked_location * CONSTANT_ATTRIBUTE_BYTE_COUNT, is_per_instance: is_point });
 			continue;
 		};
 		if attribute.format == VertexFormat::Uscaled16x4 && binding.component == ShaderComponent::Float {
@@ -425,11 +418,6 @@ fn plan_vertex_input(reflection: &ShaderReflection, binding_list: &[AttributeBin
 			if !plan.integer_attribute_list.contains(name) {
 				plan.integer_attribute_list.push(name.clone());
 			}
-		}
-		let stride = &mut plan.stride_list[attribute.buffer_slot as usize];
-		if *stride == 0 {
-			// 걸음 0 은 GL 에서 빈틈없이 이어진 속성이다.
-			*stride = attribute.format.read_byte_count();
 		}
 		let is_per_instance = is_point || buffer_layout_list[attribute.buffer_slot as usize].is_per_instance;
 		plan.attribute_list.push(AttributePlan { semantic_name, semantic_index, format: read_vertex_format(attribute.format).0, buffer_slot: attribute.buffer_slot, byte_offset: attribute.offset, is_per_instance });
@@ -440,19 +428,11 @@ fn plan_vertex_input(reflection: &ShaderReflection, binding_list: &[AttributeBin
 }
 
 //==============================================================================
-/// 꼴 짓기. (고정 상태에서 이 판과 셰이더에 뜻이 없는 것을 지운다)
+/// 꼴 짓기. (고정 상태에서 이 판과 셰이더와 상태 객체에 뜻이 없는 것을 지운다)
 //==============================================================================
 fn describe_pipeline(shader: &BuiltShader, vertex_plan: VertexPlan, state: &RenderState, target: &TargetSignature) -> PipelineShape {
-	let output_mask = shader.reflection.outputs.iter().fold(0u32, |mask, output| mask | ((1u32 << output.count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) - 1) << output.location.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) as u8;
-	let has_stencil = target.depth_stencil.is_some_and(TextureFormat::has_stencil);
-	let state = RenderState {
-		color_attachment_mask: state.color_attachment_mask & output_mask,
-		depth: state.depth.filter(|_| target.depth_stencil.is_some()),
-		stencil: state.stencil.filter(|_| has_stencil),
-		is_alpha_to_coverage: state.is_alpha_to_coverage && target.sample_count > 1,
-		topology: if state.topology == Topology::TriangleStrip { Topology::Triangles } else { state.topology },
-		..*state
-	};
+	let topology = if state.topology == Topology::TriangleStrip { Topology::Triangles } else { state.topology };
+	let state = RenderState { topology, ..reduce_state(state, &shader.reflection, target) };
 	PipelineShape { hashes: shader.hashes, attribute_list: vertex_plan.attribute_list, integer_attribute_list: vertex_plan.integer_attribute_list, state, target: *target }
 }
 
@@ -465,8 +445,8 @@ fn describe_pipeline(shader: &BuiltShader, vertex_plan: VertexPlan, state: &Rend
 /// - `screen_target`: 이 장치의 화면의 꼴.
 //==============================================================================
 pub(crate) fn describe_packed_pipeline(shader: &BuiltShader, pipeline: &ShaderPipeline, screen_target: &TargetSignature) -> PipelineShape {
-	let binding_list: Vec<AttributeBinding> = shader.reflection.attributes.iter().enumerate().flat_map(|(attribute_index, attribute)| (0..u32::from(attribute.value_type.column_count)).map(move |column| create_attribute_binding(attribute, attribute_index, attribute.location, column))).collect();
-	let vertex_plan = plan_vertex_input(&shader.reflection, &binding_list, &pipeline.attributes, &pipeline.layouts, pipeline.state.topology == Topology::Points);
+	let attribute_match = match_attributes(&list_baked_attributes(&shader.reflection), &pipeline.attributes, &pipeline.layouts);
+	let vertex_plan = plan_vertex_input(&shader.reflection, attribute_match, &pipeline.layouts, pipeline.state.topology == Topology::Points);
 	describe_pipeline(shader, vertex_plan, &pipeline.state, if pipeline.is_screen { screen_target } else { &pipeline.target })
 }
 
@@ -551,9 +531,7 @@ impl PipelineCache {
 			return;
 		}
 		let vertex_plan = plan_program_input(program, layout, descriptor);
-		if let Ok(slot) = self.builder.open_pipeline(label, &program.shader, describe_pipeline(&program.shader, vertex_plan, &descriptor.state, &descriptor.target)) {
-			self.builder.workers.add(slot, BuildPriority::Requested);
-		}
+		self.builder.prepare_pipeline(label, &program.shader, describe_pipeline(&program.shader, vertex_plan, &descriptor.state, &descriptor.target));
 	}
 
 	//==============================================================================
@@ -570,7 +548,7 @@ impl PipelineCache {
 	//==============================================================================
 	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<(Rc<SelectedPipeline>, bool), String> {
 		let state = &descriptor.state;
-		let has_alpha_factor = self.builder.has_alpha_factor;
+		let has_alpha_factor = self.builder.get_backend().has_alpha_factor;
 		let (reads_constant_alpha, reads_constant_color) = state.blend.as_ref().map_or((false, false), read_constant_uses);
 		if reads_constant_alpha && reads_constant_color && !has_alpha_factor {
 			return Err(format!("DirectX 12 장치: 프로그램 '{}' 의 섞기가 색의 인자로 ConstantColor 와 ConstantAlpha 를 함께 씁니다. 이 GPU 는 둘을 함께 받지 않습니다. (WebGL 도 받지 않습니다) 하나로 맞춥니다.", label));
@@ -583,7 +561,7 @@ impl PipelineCache {
 		let selected = Rc::new(SelectedPipeline {
 			descriptor: *descriptor,
 			pipeline: slot.wait()?,
-			root: self.builder.find_root(&program.shader, is_point)?,
+			root: self.builder.get_backend().find_root(&program.shader, is_point)?,
 			topology: read_topology(state.topology),
 			stride_list,
 			instance_slot_list: layout.buffer_layout_list.iter().map(|buffer_layout| buffer_layout.is_per_instance).collect(),
@@ -608,7 +586,7 @@ impl PipelineCache {
 /// 그릴 파이프라인의 정점 입력. (프로그램이 고른 자리로 묶음의 속성을 찾는다)
 //==============================================================================
 fn plan_program_input(program: &Program, layout: &VertexLayout, descriptor: &PipelineDescriptor) -> VertexPlan {
-	plan_vertex_input(&program.shader.reflection, &program.attribute_list, &layout.attribute_list, &layout.buffer_layout_list, descriptor.state.topology == Topology::Points)
+	plan_vertex_input(&program.shader.reflection, match_attributes(&program.attribute_list, &layout.attribute_list, &layout.buffer_layout_list), &layout.buffer_layout_list, descriptor.state.topology == Topology::Points)
 }
 
 #[cfg(test)]

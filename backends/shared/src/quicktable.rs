@@ -1,12 +1,13 @@
 //==============================================================================
-//! 빠른 해시의 표. (파이프라인과 서술자 표의 열쇠)
+//! 빠른 해시의 표. (파이프라인과 서술자 표처럼 큰 열쇠, 그리기마다 찾는다)
+//! - 표준의 해시는 남이 고른 열쇠에 버티느라 느리다. 여기의 열쇠는 엔진이 만든 것이라 버틸 것이 없다.
 //==============================================================================
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// 빠른 해시. (열쇠가 우리 것이라 섞임만 고르면 된다, 곱하고 돌리기)
 #[derive(Default)]
-pub(crate) struct QuickHasher(u64);
+pub struct QuickHasher(u64);
 
 impl QuickHasher {
 	//==============================================================================
@@ -79,4 +80,4 @@ impl Hasher for QuickHasher {
 }
 
 /// 빠른 해시의 표.
-pub(crate) type QuickTable<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;
+pub type QuickTable<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;

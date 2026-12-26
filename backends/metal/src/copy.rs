@@ -5,7 +5,7 @@
 //! - 화면은 첫 행이 위라(pass.rs), 화면과 렌더 판 사이의 옮기기는 화면 쪽 네모를 뒤집어 늘 그려서 한다. 화면 읽기는 행의 차례를 돌려 담는다.
 //==============================================================================
 use crate::device::{DeviceState, ResolveSet};
-use crate::format::{convert_read, convert_upload, find_pixel_format, is_alpha_ignored, split_stencil};
+use crate::format::find_pixel_format;
 use crate::memory::{BufferChunk, BufferSlice};
 use crate::pass::{clip_rect, flip_clipped_rect};
 use crate::quads::{CopyKind, CopySource};
@@ -13,6 +13,7 @@ use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_le
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLCommandBuffer, MTLCommandEncoder, MTLLoadAction, MTLMultisampleDepthResolveFilter, MTLOrigin, MTLRenderPassDescriptor, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureType, MTLTextureUsage};
 use vanilla::graphicsdevice::*;
+use vanilla_backendshared::{convert_read, convert_upload, is_alpha_ignored, split_stencil};
 
 /// 앞 명령에 쌓인 올리기를 먼저 내는 바이트. (올리기가 몰려도 메모리가 끝없이 쌓이지 않게)
 const MAXIMUM_STAGED_BYTE_COUNT: usize = 64 * 1024 * 1024;

@@ -1,30 +1,25 @@
 //==============================================================================
 //! 파이프라인. (파이프라인 상태, 깊이와 스텐실 상태의 짓기와 기억)
-//! - 트레이트의 PipelineDescriptor 를 열쇠로 고른 것(SelectedPipeline)을 기억한다. 상태 객체는 번호 없는 꼴(PipelineShape)마다 하나이고 ShaderBuilder 가 든다. Metal 의 파이프라인에 들지 않는 값(면 버리기, 앞면의 방향, 깊이 밀기, 도형, 깊이와 스텐실)만 다른 것은 나눠 쓴다.
+//! - 트레이트의 PipelineDescriptor 를 열쇠로 고른 것(SelectedPipeline)을 기억한다. 상태 객체는 번호 없는 꼴(PipelineShape)마다 하나이고 ShaderBuilder(backends/shared)가 든다. Metal 의 파이프라인에 들지 않는 값(면 버리기, 앞면의 방향, 깊이 밀기, 도형, 깊이와 스텐실)만 다른 것은 나눠 쓴다.
 //! - 꾸러미에 적힌 파이프라인(ShaderPipeline)도 같은 꼴로 바꿔, 프로그램이 지어지기 전부터 일꾼이 미리 짓는다. set_pipeline 은 이미 있으면 그대로 쓰고, 짓는 중이면 그것만 기다리고, 없으면 그 자리에서 짓는다.
 //! - 앞면의 방향은 RenderState 와 반대로 건다. 구운 정점 셰이더가 끝에서 y 를 뒤집기 때문이다. (shaderpack.rs 의 표) 화면은 뷰포트가 한 번 더 뒤집어 그대로 건다. (pass.rs)
 //! - 셰이더의 속성 가운데 정점 묶음에 없는 자리는 고정 값의 버퍼에서 읽는다. 그 버퍼는 묶음의 칸 다음 번호에 걸고, 값은 구운 자리의 차례로 놓는다. (프로그램이 고른 자리가 꼴에 들지 않게)
 //==============================================================================
-use crate::format::{find_pixel_format, is_alpha_ignored, read_blend_factor, read_blend_operation, read_compare_function, read_primitive_type, read_stencil_operation, read_support, read_vertex_format};
+use crate::format::{find_pixel_format, read_blend_factor, read_blend_operation, read_compare_function, read_primitive_type, read_stencil_operation, read_vertex_format};
 use crate::memory::MetalDeviceObject;
-use crate::program::{BuiltStage, MetalFunction, Program, ShaderBuilder};
-use crate::vertexinput::VertexLayout;
-use crate::worker::{BuildPriority, BuildResult};
+use crate::program::{BuiltShader, BuiltStage, MetalFunction, Program, ShaderBuilder};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLColorWriteMask, MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLPixelFormat, MTLPrimitiveType, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLStencilDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLWinding};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPipeline, ShaderReflection, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
-use vanilla::graphicsdevice::{BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, StencilFaces, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPipeline, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::{BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, StencilFaces, TargetSignature, TextureFormat, Topology, VertexBufferLayout};
 use vanilla::graphics3d::stencilstate::CompareFunction;
+use vanilla_backendshared::{is_alpha_ignored, list_baked_attributes, match_attributes, reduce_state, AttributeMatch, BuildResult, QuickTable, VertexLayout, CONSTANT_ATTRIBUTE_BYTE_COUNT, CONSTANT_ATTRIBUTE_COUNT};
 
 /// 정점 버퍼의 첫 번호. (칸마다 하나씩 내려간다, 유니폼 블록은 0 부터 올라온다)
 pub(crate) const FIRST_VERTEX_BUFFER_INDEX: u32 = 30;
-/// 고정 정점 속성의 수. (속성 자리마다 실수 넷)
-pub(crate) const CONSTANT_ATTRIBUTE_COUNT: usize = 32;
 /// 깊이 판이 없는 판에 깊이를 쓰는 셰이더로 그릴 때 붙이는 버리는 깊이의 형식. (pass.rs)
 pub(crate) const PLACEHOLDER_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24;
 
@@ -32,83 +27,6 @@ pub(crate) const PLACEHOLDER_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth2
 pub(crate) type MetalPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// Metal 의 깊이와 스텐실 상태.
 pub(crate) type MetalDepthStencil = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
-
-/// 빠른 해시. (열쇠가 우리 것이라 섞임만 고르면 된다, 곱하고 돌리기)
-#[derive(Default)]
-pub(crate) struct QuickHasher(u64);
-
-impl QuickHasher {
-	//==============================================================================
-	/// 낱말 하나 섞기.
-	//==============================================================================
-	#[inline]
-	fn mix(&mut self, word: u64) {
-		self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
-	}
-}
-
-impl Hasher for QuickHasher {
-	//==============================================================================
-	/// 값. (곱셈이 섞은 위쪽 비트를 아래로 내린다)
-	//==============================================================================
-	fn finish(&self) -> u64 {
-		self.0 ^ self.0 >> 29
-	}
-
-	//==============================================================================
-	/// 바이트 섞기.
-	//==============================================================================
-	fn write(&mut self, bytes: &[u8]) {
-		for chunk in bytes.chunks(8) {
-			let mut word = [0u8; 8];
-			word[..chunk.len()].copy_from_slice(chunk);
-			self.mix(u64::from_le_bytes(word));
-		}
-	}
-
-	//==============================================================================
-	/// 바이트 하나.
-	//==============================================================================
-	#[inline]
-	fn write_u8(&mut self, value: u8) {
-		self.mix(u64::from(value));
-	}
-
-	//==============================================================================
-	/// 32 비트.
-	//==============================================================================
-	#[inline]
-	fn write_u32(&mut self, value: u32) {
-		self.mix(u64::from(value));
-	}
-
-	//==============================================================================
-	/// 64 비트.
-	//==============================================================================
-	#[inline]
-	fn write_u64(&mut self, value: u64) {
-		self.mix(value);
-	}
-
-	//==============================================================================
-	/// 크기.
-	//==============================================================================
-	#[inline]
-	fn write_usize(&mut self, value: usize) {
-		self.mix(value as u64);
-	}
-
-	//==============================================================================
-	/// 열거의 갈래 번호.
-	//==============================================================================
-	#[inline]
-	fn write_isize(&mut self, value: isize) {
-		self.mix(value as u64);
-	}
-}
-
-/// 빠른 해시의 표.
-pub(crate) type QuickTable<K, V> = HashMap<K, V, BuildHasherDefault<QuickHasher>>;
 
 /// 정점 속성 하나의 읽기.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,14 +96,6 @@ pub(crate) struct SelectedPipeline {
 	pub(crate) has_constant_attribute: bool,
 	/// 조각 셰이더가 화면의 높이를 읽는지. (화면에 그릴 때만)
 	pub(crate) reads_screen_height: bool,
-}
-
-//==============================================================================
-/// 판에 없는 것을 뺀 고정 상태. (깊이 판이 없으면 깊이 시험도 없다, Metal 은 없는 판을 읽는 상태를 받지 않는다)
-//==============================================================================
-fn read_effective_depth_stencil(state: &RenderState, target: &TargetSignature) -> (Option<(CompareFunction, bool)>, Option<StencilFaces>) {
-	let has_stencil = target.depth_stencil.is_some_and(TextureFormat::has_stencil);
-	(state.depth.filter(|_| target.depth_stencil.is_some()), state.stencil.filter(|_| has_stencil))
 }
 
 //==============================================================================
@@ -282,67 +192,62 @@ pub(crate) fn build_pipeline(device: &ProtocolObject<dyn MTLDevice>, plan: &Pipe
 }
 
 //==============================================================================
-/// 셰이더의 속성과 정점 묶음의 꼴을 맞대기.
+/// 맞댄 속성을 Metal 의 정점 입력으로.
 ///
 /// # 인자
-/// - `binding_list`: 셰이더의 속성마다의 구운 자리와 성분, 묶음에서 읽을 속성. (묶음에 없으면 None)
+/// - `attribute_match`: 셰이더의 속성마다 묶음에서 읽을 것.
 /// - `buffer_layout_list`: 묶음의 칸마다의 걸음.
 //==============================================================================
-fn plan_vertex_input(binding_list: impl Iterator<Item = (u32, ShaderComponent, Option<VertexAttribute>)>, buffer_layout_list: &[VertexBufferLayout]) -> VertexInputPlan {
-	let mut attribute_list = Vec::new();
+fn plan_vertex_input(attribute_match: &AttributeMatch, buffer_layout_list: &[VertexBufferLayout]) -> VertexInputPlan {
+	let mut attribute_list = Vec::with_capacity(attribute_match.attribute_list.len());
 	let mut layout_list: Vec<LayoutPlan> = Vec::new();
 	let constant_buffer_index = FIRST_VERTEX_BUFFER_INDEX - buffer_layout_list.len() as u32;
-	let mut has_constant_attribute = false;
-	for (baked_location, component, attribute) in binding_list {
+	for (binding, attribute) in &attribute_match.attribute_list {
+		let baked_location = binding.baked_location;
 		let Some(attribute) = attribute else {
-			has_constant_attribute = true;
-			let format = match component {
+			let format = match binding.component {
 				ShaderComponent::Int => MTLVertexFormat::Int4,
 				ShaderComponent::Uint | ShaderComponent::Bool => MTLVertexFormat::UInt4,
 				ShaderComponent::Float => MTLVertexFormat::Float4,
 			};
-			attribute_list.push(AttributePlan { baked_location, format, byte_offset: baked_location * 16, buffer_index: constant_buffer_index });
+			attribute_list.push(AttributePlan { baked_location, format, byte_offset: baked_location * CONSTANT_ATTRIBUTE_BYTE_COUNT, buffer_index: constant_buffer_index });
 			continue;
 		};
 		let buffer_index = FIRST_VERTEX_BUFFER_INDEX - attribute.buffer_slot;
 		attribute_list.push(AttributePlan { baked_location, format: read_vertex_format(attribute.format), byte_offset: attribute.offset, buffer_index });
 		if layout_list.iter().all(|layout_plan| layout_plan.buffer_index != buffer_index) {
-			let buffer_layout = &buffer_layout_list[attribute.buffer_slot as usize];
-			// 걸음 0 은 GL 에서 빈틈없이 이어진 속성이다.
-			let stride = if buffer_layout.stride == 0 { attribute.format.read_byte_count() } else { buffer_layout.stride };
-			let step_function = if buffer_layout.is_per_instance { MTLVertexStepFunction::PerInstance } else { MTLVertexStepFunction::PerVertex };
-			layout_list.push(LayoutPlan { buffer_index, stride, step_function });
+			let is_per_instance = buffer_layout_list[attribute.buffer_slot as usize].is_per_instance;
+			layout_list.push(LayoutPlan { buffer_index, stride: attribute_match.stride_list[attribute.buffer_slot as usize], step_function: if is_per_instance { MTLVertexStepFunction::PerInstance } else { MTLVertexStepFunction::PerVertex } });
 		}
 	}
-	if has_constant_attribute {
-		layout_list.push(LayoutPlan { buffer_index: constant_buffer_index, stride: (CONSTANT_ATTRIBUTE_COUNT * 16) as u32, step_function: MTLVertexStepFunction::Constant });
+	if attribute_match.has_constant_attribute {
+		layout_list.push(LayoutPlan { buffer_index: constant_buffer_index, stride: CONSTANT_ATTRIBUTE_COUNT as u32 * CONSTANT_ATTRIBUTE_BYTE_COUNT, step_function: MTLVertexStepFunction::Constant });
 	}
 	attribute_list.sort_by_key(|attribute| attribute.baked_location);
 	layout_list.sort_by_key(|layout| layout.buffer_index);
-	VertexInputPlan { attribute_list, layout_list, has_constant_attribute }
+	VertexInputPlan { attribute_list, layout_list, has_constant_attribute: attribute_match.has_constant_attribute }
 }
 
 //==============================================================================
 /// 꼴 짓기. (고정 상태에서는 Metal 의 파이프라인에 드는 것만 고른다)
 ///
 /// # 인자
-/// - `reflection`: 되비추기 자료.
-/// - `stages`: 정점과 조각.
+/// - `shader`: 셰이더.
 /// - `vertex_input`: 정점 입력.
-/// - `state`: 고정 상태.
+/// - `state`: 고정 상태. (reduce_state 를 거친 것)
 /// - `target`: 판의 꼴. (버리는 깊이 판을 붙인 것)
 /// - `is_screen`: 화면에 그리는지.
 //==============================================================================
-fn describe_pipeline(reflection: &ShaderReflection, stages: &[BuiltStage; 2], vertex_input: VertexInputPlan, state: &RenderState, target: &TargetSignature, is_screen: bool) -> PipelineShape {
-	let output_mask = reflection.outputs.iter().fold(0u32, |mask, output| mask | ((1u32 << output.count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) - 1) << output.location.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) as u8;
+fn describe_pipeline(shader: &BuiltShader, vertex_input: VertexInputPlan, state: &RenderState, target: &TargetSignature, is_screen: bool) -> PipelineShape {
+	let stages = &shader.code;
 	PipelineShape {
 		stage_hashes: [stages[VERTEX_STAGE].source_hash, stages[FRAGMENT_STAGE].source_hash],
 		is_screen_function: is_screen && stages[FRAGMENT_STAGE].screen_function.is_some(),
 		vertex_input,
 		blend: state.blend,
 		color_write: state.color_write,
-		color_attachment_mask: state.color_attachment_mask & output_mask,
-		is_alpha_to_coverage: state.is_alpha_to_coverage && target.sample_count > 1,
+		color_attachment_mask: state.color_attachment_mask,
+		is_alpha_to_coverage: state.is_alpha_to_coverage,
 		target: *target,
 	}
 }
@@ -351,35 +256,26 @@ fn describe_pipeline(reflection: &ShaderReflection, stages: &[BuiltStage; 2], ve
 /// 꾸러미에 적힌 파이프라인의 꼴. (그릴 때 고른 것과 같은 꼴이 나온다)
 ///
 /// # 인자
-/// - `reflection`: 되비추기 자료.
-/// - `stages`: 정점과 조각.
+/// - `shader`: 셰이더.
 /// - `pipeline`: 적힌 것.
 /// - `screen_target`: 이 장치의 화면의 꼴.
 //==============================================================================
-pub(crate) fn describe_packed_pipeline(reflection: &ShaderReflection, stages: &[BuiltStage; 2], pipeline: &ShaderPipeline, screen_target: &TargetSignature) -> PipelineShape {
-	let binding_list = reflection.attributes.iter().flat_map(|attribute| (0..u32::from(attribute.value_type.column_count)).map(|column| (attribute.location + column, attribute.value_type.component)));
-	let vertex_input = plan_vertex_input(binding_list.map(|(baked_location, component)| (baked_location, component, pipeline.attributes.iter().find(|attribute| attribute.location == baked_location).copied())), &pipeline.layouts);
+pub(crate) fn describe_packed_pipeline(shader: &BuiltShader, pipeline: &ShaderPipeline, screen_target: &TargetSignature) -> PipelineShape {
+	let reflection = &shader.reflection;
+	let vertex_input = plan_vertex_input(&match_attributes(&list_baked_attributes(reflection), &pipeline.attributes, &pipeline.layouts), &pipeline.layouts);
 	let mut target = if pipeline.is_screen { *screen_target } else { pipeline.target };
 	if reflection.features.writes_fragment_depth && target.depth_stencil.is_none() {
 		target.depth_stencil = Some(PLACEHOLDER_DEPTH_FORMAT);
 	}
-	describe_pipeline(reflection, stages, vertex_input, &pipeline.state, &target, pipeline.is_screen)
+	describe_pipeline(shader, vertex_input, &reduce_state(&pipeline.state, reflection, &target), &target, pipeline.is_screen)
 }
 
 impl PipelineShape {
 	//==============================================================================
-	/// 이 장치가 그릴 수 있는 판인지. (다른 기계에서 적은 파이프라인에는 이 GPU 가 받지 않는 형식과 표본 수가 있을 수 있고, Metal 은 그런 값에 오류 대신 프로세스를 멈출 수 있다)
-	///
-	/// # 인자
-	/// - `device`: 장치.
-	/// - `sample_count_list`: 장치가 받는 표본 수.
+	/// 판의 꼴.
 	//==============================================================================
-	pub(crate) fn is_target_supported(&self, device: &ProtocolObject<dyn MTLDevice>, sample_count_list: &[u32]) -> bool {
-		let sample_count = u32::from(self.target.sample_count);
-		self.target.colors.iter().chain([&self.target.depth_stencil]).flatten().all(|format| {
-			let support = read_support(device, *format, sample_count_list);
-			support.is_render_target && (sample_count <= 1 || support.sample_counts.contains(&sample_count))
-		})
+	pub(crate) fn get_target(&self) -> &TargetSignature {
+		&self.target
 	}
 }
 
@@ -387,7 +283,7 @@ impl PipelineShape {
 /// 그릴 파이프라인의 정점 입력. (프로그램이 고른 자리로 묶음의 속성을 찾는다)
 //==============================================================================
 fn plan_program_input(program: &Program, layout: &VertexLayout) -> VertexInputPlan {
-	plan_vertex_input(program.attribute_list.iter().map(|binding| (binding.baked_location, binding.component, layout.attribute_list.iter().find(|attribute| attribute.location == binding.location).copied())), &layout.buffer_layout_list)
+	plan_vertex_input(&match_attributes(&program.attribute_list, &layout.attribute_list, &layout.buffer_layout_list), &layout.buffer_layout_list)
 }
 
 /// 고른 파이프라인의 기억.
@@ -429,10 +325,10 @@ impl PipelineCache {
 	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, screen_target: &TargetSignature) {
 		let shader = &program.shader;
 		for is_screen in [false, true] {
-			let is_needed = !is_screen || shader.stages[FRAGMENT_STAGE].screen_function.is_some() && descriptor.target == *screen_target;
+			let is_needed = !is_screen || shader.code[FRAGMENT_STAGE].screen_function.is_some() && descriptor.target == *screen_target;
 			if is_needed && !self.selected_table.contains_key(&(*descriptor, is_screen)) {
-				let shape = describe_pipeline(&shader.reflection, &shader.stages, plan_program_input(program, layout), &descriptor.state, &descriptor.target, is_screen);
-				self.builder.workers.add(self.builder.open_pipeline(label, &shader.stages, shape), BuildPriority::Requested);
+				let state = reduce_state(&descriptor.state, &shader.reflection, &descriptor.target);
+				self.builder.prepare_pipeline(label, shader, describe_pipeline(shader, plan_program_input(program, layout), &state, &descriptor.target, is_screen));
 			}
 		}
 	}
@@ -454,17 +350,17 @@ impl PipelineCache {
 		let shader = &program.shader;
 		let vertex_input = plan_program_input(program, layout);
 		let has_constant_attribute = vertex_input.has_constant_attribute;
-		let slot = self.builder.open_pipeline(label, &shader.stages, describe_pipeline(&shader.reflection, &shader.stages, vertex_input, &descriptor.state, &descriptor.target, is_screen));
+		let state = &reduce_state(&descriptor.state, &shader.reflection, &descriptor.target);
+		let slot = self.builder.open_pipeline(label, shader, describe_pipeline(shader, vertex_input, state, &descriptor.target, is_screen))?;
 		let is_ready = slot.is_finished();
 		let pipeline = slot.wait()?;
-		let state = &descriptor.state;
 		// 화면은 뷰포트가 위아래를 한 번 더 뒤집어 감는 방향이 판과 반대다.
 		let is_front_clockwise = state.is_front_counter_clockwise != is_screen;
 		let is_filled = matches!(state.topology, Topology::Triangles | Topology::TriangleStrip);
 		let selected = Arc::new(SelectedPipeline {
 			descriptor: *descriptor,
 			pipeline,
-			depth_stencil: self.find_depth_stencil(read_effective_depth_stencil(state, &descriptor.target))?,
+			depth_stencil: self.find_depth_stencil((state.depth, state.stencil))?,
 			cull_mode: match state.cull {
 				None => MTLCullMode::None,
 				Some(Face::Front) => MTLCullMode::Front,
@@ -476,7 +372,7 @@ impl PipelineCache {
 			primitive_type: read_primitive_type(state.topology),
 			vertex_buffer_count: layout.buffer_layout_list.len() as u32,
 			has_constant_attribute,
-			reads_screen_height: is_screen && shader.stages[FRAGMENT_STAGE].reads_screen_height,
+			reads_screen_height: is_screen && shader.code[FRAGMENT_STAGE].reads_screen_height,
 		});
 		self.selected_table.insert((*descriptor, is_screen), selected.clone());
 		Ok((selected, is_ready))

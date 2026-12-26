@@ -1,5 +1,5 @@
 //==============================================================================
-//! 버퍼와 정점 묶음의 기억.
+//! 버퍼의 기억. (정점 묶음의 꼴과 기억은 backends/shared 의 vertexlayout.rs)
 //! - 쓰기는 앞서 맡긴 그리기가 쓰기 전의 내용을 읽게 한다. GPU 가 아직 읽을 수 있는 자리면 새 자리를 받아 쓰고 다음 그리기부터 그 자리를 건다. 나머지를 버리지 않는 쓰기면 앞의 내용을 옮겨 온다.
 //! - 다만 한 번도 쓰지 않은 자리에 잇는 쓰기는 새 자리를 받지 않는다. 앞서 맡긴 그리기가 읽을 내용이 없던 자리다.
 //! - 거의 고치지 않는 정점과 색인은 GPU 의 힙에 두고 앞 명령에서 옮겨 쓴다. 나머지(유니폼도)는 CPU 가 바로 쓰는 올리기 힙에 둔다.
@@ -8,7 +8,7 @@ use crate::commands::CommandStream;
 use crate::memory::{BufferArena, BufferSlice, Graveyard, StaticBufferArena, BUFFER_ALIGNMENT};
 use std::cell::Cell;
 use std::rc::Rc;
-use vanilla::graphicsdevice::{BufferDescriptor, BufferHandle, BufferKind, BufferUpdate, IndexFormat, VertexAttribute, VertexBufferLayout, VertexInputDescriptor};
+use vanilla::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
 
 /// 버퍼의 메모리 셋.
@@ -210,69 +210,5 @@ impl BufferRecord {
 			return memory.fixed.allocate(&self.label, byte_count, is_alone);
 		}
 		memory.versioned.allocate(byte_count.next_multiple_of(BUFFER_ALIGNMENT), BUFFER_ALIGNMENT, commands.read_serials())
-	}
-}
-
-/// 정점 묶음의 꼴. (같은 꼴이면 번호 하나를 나눠 쓴다)
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct VertexLayout {
-	pub(crate) attribute_list: Vec<VertexAttribute>,
-	pub(crate) buffer_layout_list: Vec<VertexBufferLayout>,
-}
-
-/// 정점 묶음 하나의 기억.
-pub(crate) struct VertexInputRecord {
-	/// 꼴 번호. (1 부터)
-	pub(crate) layout_number: u32,
-	/// 칸마다의 버퍼와 시작 자리.
-	pub(crate) buffer_list: Vec<(BufferHandle, usize)>,
-	pub(crate) index: Option<(BufferHandle, IndexFormat)>,
-}
-
-//==============================================================================
-/// 묶음의 서술자가 맞는지. (칸과 버퍼의 수, 속성의 칸, 겹친 자리)
-//==============================================================================
-pub(crate) fn check_vertex_input_descriptor(descriptor: &VertexInputDescriptor) -> Result<(), String> {
-	if descriptor.layouts.len() != descriptor.buffers.len() {
-		return Err(format!("GraphicsDevice::create_vertex_input: 칸은 {} 개인데 버퍼는 {} 개입니다.", descriptor.layouts.len(), descriptor.buffers.len()));
-	}
-	for (attribute_index, attribute) in descriptor.attributes.iter().enumerate() {
-		if attribute.buffer_slot as usize >= descriptor.layouts.len() {
-			return Err(format!("GraphicsDevice::create_vertex_input: 속성 자리 {} 의 칸 {} 이 없습니다. (칸 {} 개)", attribute.location, attribute.buffer_slot, descriptor.layouts.len()));
-		}
-		if descriptor.attributes[..attribute_index].iter().any(|previous_attribute| previous_attribute.location == attribute.location) {
-			return Err(format!("GraphicsDevice::create_vertex_input: 속성 자리 {} 이 두 번 나옵니다.", attribute.location));
-		}
-	}
-	Ok(())
-}
-
-/// 꼴의 목록. (번호는 1 부터)
-#[derive(Default)]
-pub(crate) struct VertexLayoutTable {
-	layout_list: Vec<VertexLayout>,
-	number_table: std::collections::HashMap<VertexLayout, u32>,
-}
-
-impl VertexLayoutTable {
-	//==============================================================================
-	/// 꼴의 번호. (처음 보는 꼴이면 더한다, 속성은 자리의 차례로 놓아 준 차례와 상관없이 같은 번호다)
-	//==============================================================================
-	pub(crate) fn find_number(&mut self, mut layout: VertexLayout) -> u32 {
-		layout.attribute_list.sort_by_key(|attribute| attribute.location);
-		if let Some(number) = self.number_table.get(&layout) {
-			return *number;
-		}
-		self.layout_list.push(layout.clone());
-		let number = self.layout_list.len() as u32;
-		self.number_table.insert(layout, number);
-		number
-	}
-
-	//==============================================================================
-	/// 번호의 꼴. (모르는 번호면 None)
-	//==============================================================================
-	pub(crate) fn get(&self, number: u32) -> Option<&VertexLayout> {
-		self.layout_list.get((number as usize).wrapping_sub(1))
 	}
 }

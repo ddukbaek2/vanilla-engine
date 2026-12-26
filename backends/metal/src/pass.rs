@@ -13,11 +13,10 @@
 //==============================================================================
 use crate::commands::ScreenTail;
 use crate::device::{DeviceState, ResolveSet};
-use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
-use crate::pipeline::{SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT, FIRST_VERTEX_BUFFER_INDEX, PLACEHOLDER_DEPTH_FORMAT};
+use crate::pipeline::{SelectedPipeline, FIRST_VERTEX_BUFFER_INDEX, PLACEHOLDER_DEPTH_FORMAT};
+use crate::program::MetalShaders;
 use crate::texture::{MetalTexture, TargetAttachment};
-use crate::worker::log_build;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -27,6 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, MSL_SCREEN_HEIGHT_BINDING, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
+use vanilla_backendshared::{is_alpha_ignored, log_build, VertexLayout, CONSTANT_ATTRIBUTE_COUNT};
 
 /// 그리기 명령을 적는 것.
 pub(crate) type MetalRenderEncoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
@@ -622,13 +622,13 @@ impl DeviceState {
 			None => {
 				let record = self.program_table.get(program_index).expect("위에서 보았다");
 				let program = record.find_ready().expect("위에서 끝냈다");
-				let empty_layout = crate::vertexinput::VertexLayout::default();
+				let empty_layout = VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
 				let start_instant = Instant::now();
 				let (selected, is_ready) = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout, is_screen))?;
 				if !is_ready {
 					self.stall_count += 1;
-					log_build("파이프라인", &record.label, start_instant);
+					log_build::<MetalShaders>("파이프라인", &record.label, start_instant);
 				}
 				selected
 			}
@@ -997,13 +997,9 @@ impl DeviceState {
 			let Some(block) = &mut program.loose_block_list[stage] else {
 				continue;
 			};
-			if block.uploaded.as_ref().is_none_or(|(_, upload_serial)| *upload_serial != serial) {
-				let slice = self.transient.upload(block.get_bytes(), serial, completed_serial).unwrap_or_else(|error| panic!("{}", error));
-				block.uploaded = Some((slice, serial));
-			}
-			if let Some((slice, _)) = &block.uploaded {
-				pass.bound.set_buffer(encoder, stage, block.binding, slice, 0);
-			}
+			let binding = block.binding;
+			let slice = block.find_slice(serial, |bytes| self.transient.upload(bytes, serial, completed_serial).unwrap_or_else(|error| panic!("{}", error)));
+			pass.bound.set_buffer(encoder, stage, binding, slice, 0);
 		}
 	}
 

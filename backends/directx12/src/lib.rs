@@ -13,17 +13,16 @@
 //! commandlist.rs  명령 목록의 함수를 부르는 자리 (부른 수를 센다)
 //! memory.rs       버퍼의 덩어리, 텍스처를 나눠 담는 힙, GPU 가 다 쓴 뒤에 놓는 무덤
 //! descriptors.rs  서술자. (보기를 짓는 곳, 셰이더가 보는 고리와 표의 기억)
-//! vertexinput.rs  버퍼와 정점 묶음
+//! vertexinput.rs  버퍼의 기억
 //! texture.rs      텍스처, 샘플러, 표면, 판에 붙은 것, 하위 자원마다의 상태
-//! builder.rs      구운 셰이더 찾기, 파이프라인 미리 짓기
-//! program.rs      프로그램과 유니폼
+//! builder.rs      셰이더의 DXIL 과 뿌리 서명 (짓는 차례와 유니폼은 backends/shared)
 //! pipeline.rs     뿌리 서명과 파이프라인 상태
 //! pass.rs         패스 여닫기, 그리기 앞에 바뀐 것 걸기, 점 펼치기
 //! copy.rs         올리기, 옮기기, 풀기, 읽기, 밉맵
 //! quads.rs        장치가 스스로 그리는 네모 (셰이더는 shaders/ 에 미리 지어 둔 DXIL)
-//! format.rs       형식과 상태의 값 옮기기, bytes.rs 텍셀 바이트 옮기기
-//! worker.rs       뒤에서 짓는 일꾼, monitor.rs 부름과 오류의 수, slottable.rs 자원 번호의 표, quicktable.rs 빠른 해시의 표
+//! format.rs       형식과 상태의 값 옮기기, monitor.rs 부름과 오류의 수
 //! ```
+//! 그래픽 API 와 상관없는 것(뒤에서 짓는 일꾼, 자원 번호의 표, 꾸러미에서 파이프라인까지 짓는 차례, 프로그램의 유니폼, 정점 묶음의 꼴, 텍셀 바이트 옮기기)은 Metal 의 장치와 같이 쓰는 크레이트 backends/shared 에 있다.
 //!
 //! # 약속
 //! - 프레임은 셋까지 겹쳐 돈다. GPU 를 기다리는 곳은 begin_frame, read_target, read_buffer, finish_program(맡긴 셰이더), wait_idle 뿐이다. 색인으로 점을 그리는 것만 예외로 색인을 되읽느라 기다릴 수 있다. 화면의 주사는 end_frame 의 끝에서만 기다린다. (까닭은 window.rs)
@@ -34,7 +33,7 @@
 //! - 자원의 상태는 이 크레이트가 하위 자원마다 센다. 장벽은 모아 두었다가 그리기나 옮기기 앞에 한 번에 낸다.
 //! - GPU 가 읽을 수 있는 버퍼에 쓰면 새 자리에 쓰고 다음 그리기부터 그 자리를 건다. 유니폼은 값이 바뀐 블록만 고리 버퍼에 올려 주소로 건다. 같은 값을 다시 쓴 것은 바뀐 것이 아니다.
 //! - 그리기마다 부르는 Direct3D 의 함수는 바뀐 것뿐이다. 묶음이 끊기는 2D 그리기 하나에 셋(파이프라인이나 텍스처의 표, 정점 버퍼, 그리기)이다. 같은 텍스처들을 건 서술자의 표는 다시 쓰고, 샘플러의 표는 조합마다 한 번 적는다.
-//! - 꾸러미에 적힌 파이프라인은 창을 연 때부터 뒤 스레드가 미리 짓는다. (먼저 쓰인 것부터, builder.rs) 그릴 때 이미 있으면 그대로 쓰고, 짓는 중이면 그것만 기다리고, 없으면 그 자리에서 짓는다. 이 GPU 가 받지 않는 형식과 표본 수의 것은 건너뛴다.
+//! - 꾸러미에 적힌 파이프라인은 창을 연 때부터 뒤 스레드가 미리 짓는다. (먼저 쓰인 것부터, backends/shared 의 builder.rs) 그릴 때 이미 있으면 그대로 쓰고, 짓는 중이면 그것만 기다리고, 없으면 그 자리에서 짓는다. 이 GPU 가 받지 않는 형식과 표본 수의 것은 건너뛴다.
 //!   꾸러미에 든 것을 모두 짓지 않고 게임이 짓는 프로그램의 것만 짓게 하려면 `ShaderPackLibrary::set_build_ahead(false)` 를 부른 모음으로 `DirectX12Device::new_for_window_with_library` 를 부른다.
 //! - 패스 가운데의 텍스처 쓰기는 앞 명령에 적는다. 같은 묶음의 앞선 명령이 이미 쓴 텍스처일 때만 본 명령에 차례대로 적는다.
 //! - 명령 목록은 자원을 붙들지 않는다. 지운 것은 마지막으로 쓴 명령의 펜스가 지난 뒤에 놓는다.
@@ -90,7 +89,6 @@
 #![cfg(target_os = "windows")]
 
 mod builder;
-mod bytes;
 mod commandlist;
 mod commands;
 mod copy;
@@ -101,16 +99,12 @@ mod memory;
 mod monitor;
 mod pass;
 mod pipeline;
-mod program;
 mod quads;
-mod quicktable;
-mod slottable;
 mod texture;
 mod vertexinput;
 // 바깥 플랫폼에는 창을 주는 요청이 없어 짓지 않는다.
 #[cfg_attr(vanilla_external_platform, allow(dead_code))]
 mod window;
-mod worker;
 
 pub use device::DirectX12Device;
 pub use monitor::{DirectX12CallCounts, DirectX12Monitor};

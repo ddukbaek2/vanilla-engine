@@ -5,14 +5,14 @@
 //! - 스텐실은 비트마다 한 번씩 그려 옮긴다. 조각 셰이더가 스텐실의 값을 정하는 기능(SV_StencilRef)이 없는 GPU 가 있기 때문이다. 대상의 네모를 0 으로 비운 뒤, 비트가 꺼진 화소를 버리며 그 비트만 쓰는 마스크로 그린다.
 //! - 셰이더를 부르기 앞의 장벽과 판 걸기는 부르는 쪽이 한다. 그린 뒤에는 명령 목록에 걸린 것이 모두 바뀌어 있다.
 //==============================================================================
+use crate::builder::{BuildSlot, DirectX12Shaders, WorkerPool};
 use crate::commands::CommandStream;
 use crate::descriptors::{Descriptor, DescriptorTables, TableKey};
 use crate::pipeline::{create_plain_blend, create_root_signature, create_state, StateParts};
-use crate::quicktable::QuickTable;
-use crate::worker::{log_build, BuildPriority, BuildSlot, WorkerPool};
 use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::TargetSignature;
+use vanilla_backendshared::{log_build, BuildPriority, QuickTable};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -226,7 +226,7 @@ impl QuadRenderer {
 		let is_ready = slot.is_finished();
 		let pipeline = slot.wait()?;
 		if !is_ready {
-			log_build("네모", &format!("{:?}", quad.kind), start_instant);
+			log_build::<DirectX12Shaders>("네모", &format!("{:?}", quad.kind), start_instant);
 		}
 		let serials = commands.read_serials();
 		let table = match source {

@@ -5,10 +5,9 @@
 //! - 옮기기는 형식과 크기가 같으면 GPU 의 옮기기로, 다르면 네모를 그려 한다. 깊이와 멀티샘플은 한 장을 통째로 옮길 때만 GPU 의 옮기기를 쓴다. (Direct3D 12 의 규칙)
 //! - 멀티샘플 색은 통째면 ResolveSubresource 로, 일부면 임시 판을 거쳐 푼다. 깊이와 스텐실은 첫 표본을 읽는 셰이더로 푼다.
 //==============================================================================
-use crate::bytes::{convert_read, convert_upload, split_stencil};
 use crate::descriptors::Descriptor;
 use crate::device::DeviceState;
-use crate::format::{find_format_set, is_alpha_ignored};
+use crate::format::find_format_set;
 use crate::memory::{BufferChunk, BufferSlice};
 use crate::pass::{clip_rect, CHANGED_TEXTURE, SAMPLED_STATE};
 use crate::quads::{Quad, QuadKind};
@@ -16,6 +15,7 @@ use crate::texture::{read_layer_count, read_level_size, Aspect, ResourcePlan, Su
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use vanilla::graphicsdevice::*;
+use vanilla_backendshared::{convert_read, convert_upload, is_alpha_ignored, split_stencil};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 

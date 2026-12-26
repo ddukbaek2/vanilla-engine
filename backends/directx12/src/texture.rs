@@ -6,13 +6,14 @@
 //! - 압축하지 않았고 밉 단계가 둘 이상인 텍스처는 모두 그릴 수 있게 짓는다. (밉맵을 그려서 짓는다)
 //==============================================================================
 use crate::descriptors::{Descriptor, DescriptorPool};
-use crate::format::{find_format_set, is_alpha_ignored, read_compare_function, supports_sample_count, FormatSet};
+use crate::format::{find_format_set, read_compare_function, supports_sample_count, FormatSet};
 use crate::memory::{Graveyard, HeapLease, Retired, TextureArena};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use vanilla::graphics3d::stencilstate::CompareFunction;
 use vanilla::graphicsdevice::{DeviceLimits, MipmapFilter, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureHandle, TextureRegion, TextureShape, WrapMode};
+use vanilla_backendshared::is_alpha_ignored;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 

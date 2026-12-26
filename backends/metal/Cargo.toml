@@ -20,6 +20,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)
 [target.'cfg(target_os = "macos")'.dependencies]
 # 트레이트와 타입, 구운 셰이더 꾸러미. (엔진 라이브러리는 이 크레이트를 모른다. 엔진의 기능은 게임이 고르므로 기본 기능을 켜지 않는다)
 vanilla-engine = { path = "../..", default-features = false }
+# 백엔드들이 같이 쓰는 코드. (뒤에서 짓는 일꾼, 자원의 표, 유니폼, 짓는 차례)
+vanilla-engine-backendshared = { path = "../shared" }
 # 맥의 Metal. (엔진의 데스크탑이 이미 쓰는 objc2 의 같은 판, 쓰는 기능만 켠다. 더 받는 크레이트는 objc2-metal 하나다)
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSRange", "NSString"] }
@@ -32,7 +34,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-# 같은 부름을 넣어 견줄 OpenGL. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+# 백엔드들이 같이 쓰는 시험의 장면과 견줄 OpenGL.
+vanilla-engine-testscenes = { path = "../testscenes" }
+# 견줄 OpenGL 의 상태를 맞추는 것. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
 glow = "0.18"
 # 엔진의 예제를 베껴 짓는 것(backends/runexamples.sh)이 쓴다. (엔진이 이미 쓰는 판)
 serde_json = "1"

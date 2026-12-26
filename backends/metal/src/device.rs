@@ -9,24 +9,22 @@ use crate::format::{find_pixel_format, read_support};
 use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
 use crate::pipeline::PipelineCache;
-use crate::program::{open_own_library, MetalLibrary, ProgramRecord, ProgramState, SamplerBinding, ShaderBuilder};
+use crate::program::{open_own_library, BuildSlot, MetalLibrary, MetalShaders, ProgramRecord, ShaderBuilder};
 use crate::quads::QuadRenderer;
-use crate::slottable::SlotTable;
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, read_texture_type, MetalSampler, MetalTexture, SamplerCache, SurfaceRecord, TargetAttachment, TextureRecord};
-use crate::vertexinput::{check_vertex_input_descriptor, BufferRecord, VertexInputRecord, VertexLayout, VertexLayoutTable};
+use crate::vertexinput::BufferRecord;
 use crate::window::WindowOutput;
-use crate::worker::{log_build, BuildPriority, BuildSlot};
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
 use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPack, ShaderTarget};
 use vanilla::graphicsdevice::*;
 use vanilla::graphics3d::stencilstate::CompareFunction;
+use vanilla_backendshared::{check_vertex_input_descriptor, BuildPriority, EmptyTextureKey, SamplerBinding, SlotTable, VertexInputRecord, VertexLayout, VertexLayoutTable};
 
 // MTLCreateSystemDefaultDevice 는 CoreGraphics 가 붙어 있어야 장치를 준다. (Metal 의 설명)
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -37,9 +35,6 @@ const FRAME_COUNT_IN_FLIGHT: usize = 3;
 /// 비어 있는 유니폼 블록과 정점 버퍼에 거는 0 의 바이트. (유니폼 블록 하나의 한도)
 const ZERO_BYTE_COUNT: usize = 64 * 1024;
 
-/// 묶은 것이 없는 샘플러에 거는 것의 열쇠. (꼴의 번호, 값의 타입, 깊이 견주기)
-type EmptyTextureKey = (u8, ShaderComponent, bool);
-
 /// 묶은 것이 없는 샘플러에 거는 텍스처. (GL 처럼 검은 불투명으로 읽힌다)
 #[derive(Default)]
 pub(crate) struct EmptyTextures {
@@ -48,24 +43,11 @@ pub(crate) struct EmptyTextures {
 
 impl EmptyTextures {
 	//==============================================================================
-	/// 샘플러의 열쇠.
-	//==============================================================================
-	fn read_key(binding: &SamplerBinding) -> EmptyTextureKey {
-		let shape_index = match binding.shape {
-			TextureShape::Flat => 0,
-			TextureShape::Cube => 1,
-			TextureShape::Array(_) => 2,
-			TextureShape::Volume(_) => 3,
-		};
-		(shape_index, binding.component, binding.is_compare)
-	}
-
-	//==============================================================================
 	/// 샘플러에 맞는 것. (프로그램을 다 지을 때 미리 지어 둔다)
 	//==============================================================================
 	#[inline]
 	pub(crate) fn find(&self, binding: &SamplerBinding) -> &(MetalTexture, MetalSampler) {
-		&self.texture_table[&EmptyTextures::read_key(binding)]
+		&self.texture_table[&binding.read_empty_texture_key()]
 	}
 }
 
@@ -135,8 +117,6 @@ pub(crate) struct DeviceState {
 	pub(crate) device: MetalDeviceObject,
 	pub(crate) commands: CommandStream,
 	shader_builder: Arc<ShaderBuilder>,
-	/// 꾸러미에 든 것을 뒤에서 모두 미리 짓는지. (ShaderPackLibrary::set_build_ahead)
-	is_built_ahead: bool,
 	/// 고를 때 아직 지어지지 않은 파이프라인의 수.
 	pub(crate) stall_count: usize,
 	/// 한 번 쓰고 버리는 자리. (유니폼, 고정 정점 속성, 올릴 바이트)
@@ -182,7 +162,7 @@ impl DeviceState {
 	/// 뒤에서 미리 짓기 시작하기. (장치가 스스로 쓰는 것이 먼저이고 꾸러미에 든 것이 뒤다, 부르고 바로 돌아온다)
 	//==============================================================================
 	fn build_ahead(&mut self) {
-		let workers = &self.shader_builder.workers;
+		let workers = self.shader_builder.get_workers();
 		if let Some(window) = &self.window {
 			workers.add(window.get_pipeline_slot().clone(), BuildPriority::Requested);
 			// 화면을 렌더 판으로 옮길 때는 위아래를 뒤집느라 늘 네모를 그린다.
@@ -190,9 +170,7 @@ impl DeviceState {
 			self.quads.prepare_clear(workers, &screen_signature);
 			screen_signature.colors.iter().flatten().for_each(|format| self.quads.prepare_copy(workers, *format, self.screen_sample_count > 1));
 		}
-		if self.is_built_ahead {
-			self.shader_builder.build_ahead();
-		}
+		self.shader_builder.build_ahead();
 	}
 
 	//==============================================================================
@@ -247,20 +225,13 @@ impl DeviceState {
 		let Some(record) = self.program_table.get_mut(index) else {
 			return Err(String::from("GraphicsDevice::finish_program: 짓지 못했거나 지운 프로그램입니다."));
 		};
-		if matches!(record.state, ProgramState::Ready(_)) {
+		if record.find_ready().is_some() {
 			return Ok(());
 		}
-		let start_instant = Instant::now();
 		if let Err(error) = record.finish() {
 			self.program_table.remove(index);
 			return Err(error);
 		}
-		if start_instant.elapsed().as_micros() > 100 {
-			log_build("맡긴 셰이더", &record.label, start_instant);
-		}
-		let Some(record) = self.program_table.get_mut(index) else {
-			return Ok(());
-		};
 		let binding_list: Vec<SamplerBinding> = record.find_ready().map(|program| program.sampler_list.clone()).unwrap_or_default();
 		let pipeline_list = std::mem::take(&mut record.waiting_pipeline_list);
 		for binding in &binding_list {
@@ -295,7 +266,7 @@ impl DeviceState {
 	/// 묶은 것이 없는 샘플러에 걸 텍스처 짓기. (한 텍셀, 0 과 알파 1)
 	//==============================================================================
 	fn prepare_empty_texture(&mut self, binding: &SamplerBinding) -> Result<(), String> {
-		let key = EmptyTextures::read_key(binding);
+		let key = binding.read_empty_texture_key();
 		if self.empty_textures.texture_table.contains_key(&key) {
 			return Ok(());
 		}
@@ -508,10 +479,9 @@ impl MetalDevice {
 			let sample_count_list: Vec<u32> = [8, 4, 2].into_iter().filter(|sample_count| metal_device.supportsTextureSampleCount(*sample_count)).map(|sample_count| sample_count as u32).collect();
 			let screen_sample_count = sample_count_list.iter().copied().find(|supported_count| *supported_count <= sample_count).unwrap_or(1);
 			let alignment = read_uniform_alignment(&metal_device);
-			let is_built_ahead = library.is_build_ahead();
 			let own_device = metal_device.clone();
 			let own_library = BuildSlot::new(move || open_own_library(&own_device));
-			let shader_builder = ShaderBuilder::new(metal_device.clone(), library, read_screen_signature(screen_sample_count), sample_count_list.clone());
+			let shader_builder = ShaderBuilder::new(MetalShaders::new(metal_device.clone(), sample_count_list.clone()), library, read_screen_signature(screen_sample_count));
 			let zero_slice = BufferSlice::new_whole(BufferChunk::new(&metal_device, "vanilla-engine 빈 버퍼", ZERO_BYTE_COUNT)?);
 			zero_slice.write(0, &vec![0; ZERO_BYTE_COUNT]);
 			let state = DeviceState {
@@ -522,7 +492,6 @@ impl MetalDevice {
 				samplers: SamplerCache::new(metal_device.clone()),
 				pipelines: PipelineCache::new(metal_device.clone(), shader_builder.clone()),
 				shader_builder,
-				is_built_ahead,
 				stall_count: 0,
 				quads: QuadRenderer::new(metal_device.clone(), own_library.clone()),
 				own_library,
@@ -863,8 +832,7 @@ impl GraphicsDevice for MetalDevice {
 	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
 		check_vertex_input_descriptor(descriptor)?;
 		let state = &mut *self.state.borrow_mut();
-		let layout_number = state.vertex_layouts.find_number(VertexLayout { attribute_list: descriptor.attributes.to_vec(), buffer_layout_list: descriptor.layouts.to_vec() });
-		Ok(VertexInputHandle::from_index(state.vertex_input_table.insert(VertexInputRecord { layout_number, buffer_list: descriptor.buffers.to_vec(), index: descriptor.index })))
+		Ok(VertexInputHandle::from_index(state.vertex_input_table.insert(state.vertex_layouts.create_record(descriptor))))
 	}
 
 	//==============================================================================
@@ -878,13 +846,7 @@ impl GraphicsDevice for MetalDevice {
 		let Some(record) = state.vertex_input_table.get_mut(vertex_input.read_index()) else {
 			return;
 		};
-		let mut layout = state.vertex_layouts.get(record.layout_number).cloned().unwrap_or_default();
-		let buffer_slot_count = layout.buffer_layout_list.len() as u32;
-		layout.attribute_list.retain(|attribute| descriptor.attributes.iter().all(|added_attribute| added_attribute.location != attribute.location));
-		layout.attribute_list.extend(descriptor.attributes.iter().map(|attribute| VertexAttribute { buffer_slot: buffer_slot_count + attribute.buffer_slot, ..*attribute }));
-		layout.buffer_layout_list.extend_from_slice(descriptor.layouts);
-		record.layout_number = state.vertex_layouts.find_number(layout);
-		record.buffer_list.extend_from_slice(descriptor.buffers);
+		state.vertex_layouts.extend_record(record, descriptor);
 		state.pass.changed_mask |= CHANGED_VERTEX_INPUT;
 	}
 
@@ -970,7 +932,7 @@ impl GraphicsDevice for MetalDevice {
 		let depth_stencil = resolve(&descriptor.depth_stencil, false)?;
 		let target = TargetRecord::new(color_list, depth_stencil);
 		if target.is_drawable() {
-			let workers = &state.shader_builder.workers;
+			let workers = state.shader_builder.get_workers();
 			state.quads.prepare_clear(workers, &target.signature);
 			target.color_list.iter().flatten().for_each(|attachment| state.quads.prepare_copy(workers, attachment.format, state.screen_sample_count > 1));
 		}
@@ -1039,22 +1001,11 @@ impl GraphicsDevice for MetalDevice {
 	//==============================================================================
 	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
 		let state = &mut *self.state.borrow_mut();
+		let program = ProgramHandle::from_index(state.program_table.insert(state.shader_builder.open_program(descriptor)?));
 		if !descriptor.is_deferred {
-			let start_instant = Instant::now();
-			let (shader, is_ready) = autoreleasepool(|_| state.shader_builder.build(descriptor.label, descriptor.vertex_source, descriptor.fragment_source))?;
-			if !is_ready {
-				log_build("셰이더", descriptor.label, start_instant);
-			}
-			let program = ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, BuildSlot::new_done(shader))));
 			state.finish_program_build(program)?;
-			return Ok(program);
 		}
-		// 줄에 남은 채 장치를 버릴 수 있어 약하게 쥔다.
-		let shader_builder = Arc::downgrade(&state.shader_builder);
-		let [label, vertex_source, fragment_source] = [descriptor.label, descriptor.vertex_source, descriptor.fragment_source].map(String::from);
-		let slot = BuildSlot::new(move || shader_builder.upgrade().ok_or("장치를 버렸습니다.")?.build(&label, &vertex_source, &fragment_source).map(|(shader, _)| shader));
-		state.shader_builder.workers.add(slot.clone(), BuildPriority::Requested);
-		Ok(ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, slot))))
+		Ok(program)
 	}
 
 	//==============================================================================

@@ -1,18 +1,32 @@
 //==============================================================================
 //! 텍셀 바이트 옮기기. (올리는 꼴과 놓이는 꼴이 다를 때, 읽은 것을 청한 꼴로 줄 때)
 //! - 바이트의 형식과 텍스처의 형식이 다르면 텍셀을 실수 넷으로 풀어 다시 담는다. 같은 꼴이면 그대로 옮긴다.
+//! - 세 채널 형식은 네 채널로 짓고 알파를 1 로 읽는 백엔드, 24 비트 깊이를 32 비트 실수로 짓는 백엔드의 것이다. (Metal 과 DirectX 12 에는 세 채널 형식이 없다)
 //==============================================================================
-use crate::format::is_alpha_ignored;
 use std::borrow::Cow;
 use vanilla::graphicsdevice::TextureFormat;
+use vanilla::CompressedTextureFormat;
 
 /// 반 정밀도 실수의 1.
 const HALF_ONE: u16 = 0x3C00;
 
 //==============================================================================
+/// 셰이더가 읽을 때 알파를 1 로 바꿔 읽는 형식인지. (채널이 셋인데 알파가 있는 형식으로 지은 것)
+///
+/// # 인자
+/// - `format`: 형식.
+///
+/// # 돌려줌
+/// 그런 형식이면 true.
+//==============================================================================
+pub fn is_alpha_ignored(format: TextureFormat) -> bool {
+	matches!(format, TextureFormat::Rgb8Unorm | TextureFormat::Rgb16Float | TextureFormat::Compressed(CompressedTextureFormat::Bc1Rgb, _))
+}
+
+//==============================================================================
 /// 반 정밀도 실수로 줄이기. (가까운 쪽으로, 가운데면 짝수로)
 //==============================================================================
-pub(crate) fn to_half(value: f32) -> u16 {
+fn to_half(value: f32) -> u16 {
 	let bits = value.to_bits();
 	let sign = ((bits >> 16) & 0x8000) as u16;
 	let magnitude = bits & 0x7FFF_FFFF;
@@ -36,7 +50,7 @@ pub(crate) fn to_half(value: f32) -> u16 {
 //==============================================================================
 /// 반 정밀도 실수를 실수로.
 //==============================================================================
-pub(crate) fn from_half(value: u16) -> f32 {
+fn from_half(value: u16) -> f32 {
 	let sign = u32::from(value & 0x8000) << 16;
 	let exponent = u32::from(value >> 10) & 0x1F;
 	let mantissa = u32::from(value & 0x03FF);
@@ -134,8 +148,18 @@ fn read_stored_format(format: TextureFormat) -> TextureFormat {
 ///
 /// # 돌려줌
 /// 빈틈없는 바이트와 행 하나의 바이트. (깊이 24 비트는 32 비트 실수다, 스텐실은 split_stencil 이 뽑는다)
+///
+/// # 예제
+/// 세 채널에 알파 채우기
+/// ```rust
+/// use vanilla::graphicsdevice::TextureFormat;
+/// use vanilla_backendshared::convert_upload;
+///
+/// let (bytes, row_byte_count) = convert_upload(TextureFormat::Rgb8Unorm, TextureFormat::Rgb8Unorm, &[1, 2, 3, 4, 5, 6], 2, 6, 1);
+/// assert_eq!((&bytes[..], row_byte_count), (&[1, 2, 3, 255, 4, 5, 6, 255][..], 8));
+/// ```
 //==============================================================================
-pub(crate) fn convert_upload<'a>(texture_format: TextureFormat, source_format: TextureFormat, bytes: &'a [u8], width: u32, row_byte_count: usize, row_count: usize) -> (Cow<'a, [u8]>, usize) {
+pub fn convert_upload<'a>(texture_format: TextureFormat, source_format: TextureFormat, bytes: &'a [u8], width: u32, row_byte_count: usize, row_count: usize) -> (Cow<'a, [u8]>, usize) {
 	let packed_row_byte_count = source_format.compute_row_byte_count(width);
 	let is_same_layout = |left: TextureFormat, right: TextureFormat| {
 		let is_byte_color = |format: TextureFormat| matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb);
@@ -175,8 +199,17 @@ pub(crate) fn convert_upload<'a>(texture_format: TextureFormat, source_format: T
 
 //==============================================================================
 /// 깊이와 스텐실을 한 낱말에 담은 바이트에서 스텐실만 뽑기. (아래 8 비트)
+///
+/// # 인자
+/// - `bytes`: 바이트.
+/// - `width`: 가로. (텍셀)
+/// - `row_byte_count`: 행 하나의 바이트.
+/// - `row_count`: 행 수.
+///
+/// # 돌려줌
+/// 텍셀마다 한 바이트.
 //==============================================================================
-pub(crate) fn split_stencil(bytes: &[u8], width: u32, row_byte_count: usize, row_count: usize) -> Vec<u8> {
+pub fn split_stencil(bytes: &[u8], width: u32, row_byte_count: usize, row_count: usize) -> Vec<u8> {
 	bytes.chunks(row_byte_count.max(1)).take(row_count).flat_map(|row| row.chunks_exact(4).take(width as usize).map(|texel| texel[0])).collect()
 }
 
@@ -189,7 +222,7 @@ pub(crate) fn split_stencil(bytes: &[u8], width: u32, row_byte_count: usize, row
 /// - `format`: 청한 형식.
 /// - `bytes`: 받을 자리.
 //==============================================================================
-pub(crate) fn convert_read(target_format: TextureFormat, source: &[u8], format: TextureFormat, bytes: &mut [u8]) {
+pub fn convert_read(target_format: TextureFormat, source: &[u8], format: TextureFormat, bytes: &mut [u8]) {
 	let stored_format = read_stored_format(target_format);
 	let is_byte_color = |format: TextureFormat| matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb);
 	if stored_format == target_format && (stored_format == format || is_byte_color(stored_format) && is_byte_color(format)) {
@@ -209,6 +242,7 @@ pub(crate) fn convert_read(target_format: TextureFormat, source: &[u8], format: 
 		read_texel.copy_from_slice(&texel_bytes);
 	}
 }
+
 #[cfg(test)]
 mod tests {
 	use super::*;

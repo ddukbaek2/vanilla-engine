@@ -5,19 +5,19 @@
 //! - 엔진이 고른 것(고른 값)과 목록에 걸린 것을 따로 들고, 그리기 앞에 바뀐 갈래만 맞춰 건다. 버퍼의 자리가 바뀌거나 샘플러를 고치면 그 갈래를 바뀌었다고 적는다.
 //! - 읽는 텍스처의 상태는 텍스처를 거는 때에 옮긴다. 패스가 그리는 깊이 판을 읽으면(그 패스는 깊이를 쓰지 않는다) 깊이 판을 읽기만 하는 보기로 바꿔 건다.
 //==============================================================================
+use crate::builder::DirectX12Shaders;
 use crate::commandlist::CommandList;
 use crate::descriptors::{TableKey, TABLE_LENGTH};
 use crate::device::DeviceState;
-use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
-use crate::pipeline::{count_color_attachments, SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT};
+use crate::pipeline::{count_color_attachments, SelectedPipeline};
 use crate::quads::{Quad, QuadKind};
 use crate::texture::TargetAttachment;
-use crate::worker::log_build;
 use std::rc::Rc;
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::{write_point_constants, FRAGMENT_STAGE, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
+use vanilla_backendshared::{is_alpha_ignored, log_build, VertexLayout, CONSTANT_ATTRIBUTE_COUNT};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -498,13 +498,13 @@ impl DeviceState {
 				let Some((label, program)) = self.program_table.get(program_index).and_then(|record| record.find_ready().map(|program| (&record.label, program))) else {
 					return Err(String::from("GraphicsDevice::set_pipeline: 짓지 못했거나 지운 프로그램입니다."));
 				};
-				let empty_layout = crate::vertexinput::VertexLayout::default();
+				let empty_layout = VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
 				let start_instant = Instant::now();
 				let (selected, is_ready) = self.pipelines.select(&descriptor, label, program, layout)?;
 				if !is_ready {
 					self.stall_count += 1;
-					log_build("파이프라인", label, start_instant);
+					log_build::<DirectX12Shaders>("파이프라인", label, start_instant);
 				}
 				selected
 			}
@@ -988,13 +988,8 @@ impl DeviceState {
 			let (Some(block), Some(parameter)) = (&mut program.loose_block_list[stage], pipeline.root.loose_blocks[stage]) else {
 				continue;
 			};
-			if block.uploaded.as_ref().is_none_or(|(_, upload_serial)| *upload_serial != serials[0]) {
-				let slice = self.buffers.transient.upload(block.get_bytes(), serials).unwrap_or_else(|error| panic!("{}", error));
-				block.uploaded = Some((slice, serials[0]));
-			}
-			if let Some((slice, _)) = &block.uploaded {
-				pass.bound.set_block(&list, parameter, slice.read_address());
-			}
+			let slice = block.find_slice(serials[0], |bytes| self.buffers.transient.upload(bytes, serials).unwrap_or_else(|error| panic!("{}", error)));
+			pass.bound.set_block(&list, parameter, slice.read_address());
 		}
 	}
 
