@@ -2,6 +2,7 @@
 //! 굽기 시험. (glslang 과 spirv-cross 가 있을 때만, 없으면 건너뛰었다고 적는다)
 //! - 엔진 짝 모두가 MSL 과 SPIR-V 와 HLSL 글로 구워지고 spirv-val 을 지난다. (DXIL 은 dxil.rs)
 //! - 명령줄: 같은 입력이 같은 바이트, 합치기, 하나가 실패해도 나머지를 굽고 까닭을 모두 적기, 오류의 줄 번호.
+//! - 적은 파이프라인이 구운 자리로 실리고, 셰이더를 다시 굽지 않고 늘어난다. metallib 는 같은 입력이면 같은 바이트다. (애플의 컴파일러가 있을 때만)
 //! - GL 이 받는 글이면 받는다: 줄 가운데에 온 지시문, Vulkan 에서만 예약된 낱말, 쓰지 않는 단계 사이의 값.
 //==============================================================================
 mod common;
@@ -10,7 +11,9 @@ use shaderbaker::bake::{bake_pairs, BakeOption, BakeResult, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
-use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderTarget};
+use vanilla::graphicsdevice::shaderpack::record::{write_recorded_pipeline, RecordedPipeline};
+use vanilla::graphicsdevice::shaderpack::{read_msl_screen_axis, read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderPipeline, ShaderTarget};
+use vanilla::graphicsdevice::{RenderState, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, VertexFormat};
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nuniform vec2 offset;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition;\n\tgl_Position = vec4(vertexPosition + offset, 0.0, 1.0);\n}\n";
 const FRAGMENT_SOURCE: &str = "#version 300 es\nprecision highp float;\nin vec2 uv;\nuniform sampler2D mainTexture;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = texture(mainTexture, uv);\n}\n";
@@ -173,6 +176,107 @@ fn packs_are_merged() {
 	// 구울 목록에 없는 앞 꾸러미의 짝은 남는다.
 	run(&["second", "--output", "kept.shaderpack", "--target", "msl", "--merge", "metal.shaderpack"]);
 	assert_eq!(ShaderPack::open(&folder.path.join("kept.shaderpack")).unwrap().list_entries().len(), 2);
+}
+
+//==============================================================================
+/// 적은 파이프라인 하나. (a 의 셰이더로 그린 것, 자리는 이름으로 이어진다)
+//==============================================================================
+fn create_recorded(format: TextureFormat) -> RecordedPipeline {
+	let mut target = TargetSignature::EMPTY;
+	target.colors[0] = Some(format);
+	let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], color_attachment_mask: 1, cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
+	let attribute = |location: u32, offset: u32| VertexAttribute { location, buffer_slot: 0, format: VertexFormat::Float2, offset };
+	RecordedPipeline {
+		hashes: [VERTEX_SOURCE, FRAGMENT_SOURCE].map(|source| read_sha256(source.as_bytes())),
+		first_use: if format == TextureFormat::Rgba8Unorm { 7 } else { 4 },
+		pipeline: ShaderPipeline { attributes: vec![attribute(6, 8), attribute(7, 0)], layouts: vec![VertexBufferLayout { stride: 16, is_per_instance: false }], state, target, is_screen: false },
+		attribute_names: vec![(String::from("vertexPosition"), 0), (String::from("vertexPosition"), 1)],
+	}
+}
+
+//==============================================================================
+/// 적은 파이프라인은 구운 자리로 바뀌어 실리고, 폴더의 차례와 겹침에 상관없이 같은 바이트다. 새로 적은 것만 늘었으면 셰이더는 다시 굽지 않고, 앞 꾸러미의 것도 남는다.
+//==============================================================================
+#[test]
+fn recorded_pipelines_are_packed() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let folder = TestFolder::create("pipelines");
+	folder.write_pair("first", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
+	folder.write_pair("second", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
+	folder.write_pair("second", "b", VERTEX_SOURCE, &FRAGMENT_SOURCE.replace("uv)", "uv * 2.0)"));
+	for (name, format) in [("first", TextureFormat::Rgba8Unorm), ("second", TextureFormat::Rgba8Unorm), ("second", TextureFormat::Rgba16Float)] {
+		write_recorded_pipeline(&folder.path.join(name), &create_recorded(format)).expect("적기");
+	}
+	// 구울 짝이 없는 것은 넘어간다.
+	write_recorded_pipeline(&folder.path.join("first"), &RecordedPipeline { hashes: [[1; 32], [2; 32]], ..create_recorded(TextureFormat::Rgba8Unorm) }).expect("적기");
+	let run = |argument_list: &[&str]| {
+		let output = folder.run(argument_list);
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		String::from_utf8_lossy(&output.stdout).into_owned()
+	};
+	let text = run(&["first", "--output", "first.shaderpack", "--target", "msl"]);
+	assert!(text.contains("파이프라인 1 개"), "{}", text);
+	let text = run(&["first", "second", "--output", "merged.shaderpack", "--target", "msl", "--merge", "first.shaderpack"]);
+	assert!(text.contains("구울 짝 1 개") && text.contains("짝 2 개와 파이프라인 2 개"), "{}", text);
+	run(&["second", "first", "--output", "whole.shaderpack", "--target", "msl"]);
+	let read_file = |name: &str| std::fs::read(folder.path.join(name)).expect("꾸러미");
+	assert_eq!(read_file("merged.shaderpack"), read_file("whole.shaderpack"));
+	let pack = ShaderPack::from_bytes(read_file("whole.shaderpack")).expect("꾸러미");
+	let hashes = create_recorded(TextureFormat::Rgba8Unorm).hashes;
+	let pair = pack.read_pair(pack.find(&hashes[0], &hashes[1]).expect("짝")).expect("읽기");
+	assert_eq!((pair.pipelines.len(), pair.first_use), (2, 4), "처음 쓰인 차례는 가장 이른 것이다");
+	for pipeline in &pair.pipelines {
+		assert_eq!(pipeline.attributes, [VertexAttribute { location: pair.reflection.find_attribute("vertexPosition").expect("속성"), buffer_slot: 0, format: VertexFormat::Float2, offset: 8 }]);
+	}
+	// 적은 것 없이 합쳐도 앞의 것이 남는다.
+	std::fs::create_dir_all(folder.path.join("third")).expect("폴더");
+	folder.write_pair("third", "b", VERTEX_SOURCE, &FRAGMENT_SOURCE.replace("uv)", "uv * 2.0)"));
+	let text = run(&["third", "--output", "kept.shaderpack", "--target", "msl", "--merge", "whole.shaderpack"]);
+	assert!(text.contains("파이프라인 2 개"), "{}", text);
+	let output = folder.run(&["inspect", "whole.shaderpack", "a"]);
+	let text = String::from_utf8_lossy(&output.stdout).into_owned();
+	assert!(text.contains("파이프라인 Triangles, 판 [Rgba16Float], 깊이 없음, 표본 1") && text.contains("vertexPosition Float2: 칸 0 의 바이트 8 (걸음 16)"), "{}", text);
+	// 다른 파일을 파이프라인이라고 하면 그 파일을 말한다.
+	std::fs::write(folder.path.join("third/odd.pipeline"), "아무것").expect("쓰기");
+	let output = folder.run(&["third", "--output", "odd.shaderpack", "--target", "msl"]);
+	assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("odd.pipeline"));
+}
+
+//==============================================================================
+/// metallib 는 MSL 과 함께 실리고 두 번 구워도 같은 바이트다. 고른 컴파일러가 없으면 까는 법을 말한다.
+//==============================================================================
+#[test]
+fn metal_libraries_are_packed_with_the_source() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let folder = TestFolder::create("metallib");
+	folder.write_pair("first", "a", VERTEX_SOURCE, &FRAGMENT_SOURCE.replace("uv)", "uv + dFdy(uv))"));
+	let output = folder.run(&["first", "--output", "missing.shaderpack", "--target", "metallib", "--metal", "없는/metal"]);
+	let error_text = String::from_utf8_lossy(&output.stderr).into_owned();
+	assert!(!output.status.success() && error_text.contains("없는/metal") && error_text.contains("MetalToolchain"), "{}", error_text);
+	let Some(toolchain) = common::find_metal_toolchain() else {
+		return;
+	};
+	for name in ["one.shaderpack", "two.shaderpack"] {
+		let output = folder.run(&["first", "--output", name, "--target", "metallib"]);
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	}
+	assert_eq!(std::fs::read(folder.path.join("one.shaderpack")).unwrap(), std::fs::read(folder.path.join("two.shaderpack")).unwrap());
+	let pack = ShaderPack::open(&folder.path.join("one.shaderpack")).expect("꾸러미");
+	assert_eq!(pack.get_tool(), toolchain.write_version_text());
+	let pair = pack.read_pair(&pack.list_entries()[0]).expect("짝");
+	assert_eq!(pair.code_list.iter().map(|code| code.target).collect::<Vec<_>>(), [ShaderTarget::Msl, ShaderTarget::Metallib]);
+	assert!([&pair.code_list[1].vertex, &pair.code_list[1].fragment].into_iter().all(|bytes| bytes.starts_with(b"MTLB")));
+	assert_eq!(read_msl_screen_axis(std::str::from_utf8(&pair.code_list[0].fragment).expect("글")), Some(false));
+	// 앞 꾸러미에 metallib 가 없으면 다시 굽고, 있으면 굽지 않는다.
+	assert!(folder.run(&["first", "--output", "text.shaderpack", "--target", "msl"]).status.success());
+	for (merged_name, count_text) in [("text.shaderpack", "구울 짝 1 개"), ("one.shaderpack", "구울 짝 0 개")] {
+		let output = folder.run(&["first", "--output", "merged.shaderpack", "--target", "metallib", "--merge", merged_name]);
+		assert!(String::from_utf8_lossy(&output.stdout).contains(count_text), "{}", String::from_utf8_lossy(&output.stdout));
+	}
 }
 
 //==============================================================================

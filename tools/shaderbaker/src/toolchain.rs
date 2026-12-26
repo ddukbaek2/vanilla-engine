@@ -1,14 +1,15 @@
 //==============================================================================
-//! 바깥 프로그램 부르기. (glslang, spirv-cross, 있으면 spirv-val, DXIL 을 구울 때만 dxc)
+//! 바깥 프로그램 부르기. (glslang, spirv-cross, 있으면 spirv-val, DXIL 을 구울 때만 dxc, metallib 를 구울 때만 애플의 metal)
 //! - 크레이트로 엮지 않고 프로그램으로 부른다. 엔진과 게임에는 실리지 않는다. (라이선스는 tools/TOOLS.md)
 //! - 부를 때마다 제 폴더 하나를 짓고 그 안의 짧은 이름만 넘긴다. 그래서 오류 글과 결과에 경로가 들지 않는다.
 //==============================================================================
 use crate::dxil::has_hash;
+use crate::screenaxis::add_screen_axis;
 use crate::source::{write_compile_errors, PreparedSource};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use vanilla::graphicsdevice::shaderpack::{ShaderTarget, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, ShaderTarget, FRAGMENT_STAGE, VERTEX_STAGE};
 
 /// 이 도구를 확인한 glslang 의 앞자리 판. (다르면 알리기만 한다)
 const VERIFIED_GLSLANG_VERSION: &str = "16.";
@@ -22,8 +23,12 @@ const FIXED_ELEMENT_TEMPLATE: &str = "template <typename T, int stride, int padd
 pub(crate) const STAGE_EXTENSION_LIST: [&str; 2] = ["vert", "frag"];
 /// dxc 에 주는 단계마다의 프로파일. (정점, 조각, 셰이더 모델 6.0 이면 DirectX 12 의 모든 기계가 받는다)
 const DXIL_PROFILE_LIST: [&str; 2] = ["vs_6_0", "ps_6_0"];
+/// metal 에 주는 언어의 판과 가장 낮은 맥. (MSL 2.3 을 읽는 첫 맥이 11 이고, 글로 지을 때도 같은 판이다)
+const METALLIB_ARGUMENT_LIST: [&str; 2] = ["-std=macos-metal2.3", "-mmacosx-version-min=11.0"];
 /// 도구의 판에서 dxc 의 앞에 오는 글.
 pub(crate) const DXC_VERSION_PREFIX: &str = ", dxc ";
+/// 도구의 판에서 metal 의 앞에 오는 글.
+pub(crate) const METAL_VERSION_PREFIX: &str = ", metal ";
 
 //==============================================================================
 /// spirv-cross 로 옮길 글.
@@ -47,6 +52,8 @@ pub struct Toolchain {
 	glslang_version: String,
 	/// dxc 의 경로와 판. (find_dxc 를 거쳤을 때만)
 	dxc: Option<(PathBuf, String)>,
+	/// metal 의 경로와 판. (find_metal 을 거쳤을 때만)
+	metal: Option<(PathBuf, String)>,
 }
 
 /// 제 폴더. (놓이면 지운다)
@@ -129,7 +136,7 @@ impl Toolchain {
 		let spirv_val_path = run_program(Path::new("spirv-val"), &["--version"], None).ok().map(|_| PathBuf::from("spirv-val"));
 		// 첫 줄은 `Glslang Version: 11:16.7.0` 꼴이다.
 		let glslang_version = version_text.lines().find_map(|line| line.strip_prefix("Glslang Version:")).and_then(|text| text.rsplit(':').next()).map_or(String::from("모르는 판"), |text| String::from(text.trim()));
-		Ok(Toolchain { glslang_path, spirv_cross_path, spirv_val_path, glslang_version, dxc: None })
+		Ok(Toolchain { glslang_path, spirv_cross_path, spirv_val_path, glslang_version, dxc: None, metal: None })
 	}
 
 	//==============================================================================
@@ -153,14 +160,41 @@ impl Toolchain {
 	}
 
 	//==============================================================================
+	/// 애플의 Metal 컴파일러 찾기. (metallib 를 구울 때만, 작은 셰이더 하나를 지어 본다)
+	///
+	/// # 인자
+	/// - `path`: metal 의 경로. (None 이면 xcrun 이 고른 것)
+	///
+	/// # 돌려줌
+	/// 없으면 까는 법을 담은 까닭.
+	//==============================================================================
+	pub fn find_metal(&mut self, path: Option<&Path>) -> Result<(), String> {
+		let program = match path {
+			Some(path) => read_absolute_program(path),
+			None => {
+				let found_text = run_program(Path::new("xcrun"), &["--sdk", "macosx", "--find", "metal"], None).ok().filter(|(is_found, _, _)| *is_found).map(|(_, standard_output, _)| String::from_utf8_lossy(&standard_output).trim().to_string());
+				PathBuf::from(found_text.unwrap_or_else(|| String::from("metal")))
+			}
+		};
+		// 컴포넌트를 받지 않은 Xcode 는 metal 이 있어도 판을 말하지 않고 실패한다.
+		let version = run_program(&program, &["--version"], None).ok().filter(|(is_run, _, _)| *is_run).and_then(|(_, standard_output, _)| read_metal_version(&String::from_utf8_lossy(&standard_output)));
+		let Some(version) = version else {
+			return Err(format!("애플의 Metal 컴파일러를 부르지 못했다. ({}) metallib 를 구울 때만 쓴다.\n  까는 법: 맥에 Xcode 를 깔고 `xcodebuild -downloadComponent MetalToolchain`\n  다른 자리에 있으면 --metal <경로> 로 준다. metallib 가 필요 없으면 --target 에서 뺀다.", program.display()));
+		};
+		self.metal = Some((program, version));
+		self.compile_metallib(b"vertex float4 main0() { return 0.0; }\n", VERTEX_STAGE).map(|_| ())
+	}
+
+	//==============================================================================
 	/// 꾸러미에 적을 도구의 판. (spirv-cross 는 제 판을 말하지 않고 지은 시각만 말해 적지 않는다)
 	///
 	/// # 돌려줌
-	/// "shaderbaker 0.4.4, glslang 16.7.0, dxc 1.10.0.5607" 같은 글. (dxc 는 find_dxc 를 거쳤을 때만)
+	/// "shaderbaker 0.4.4, glslang 16.7.0, dxc 1.10.0.5607, metal 32023.922" 같은 글. (dxc 와 metal 은 find_dxc 와 find_metal 을 거쳤을 때만)
 	//==============================================================================
 	pub fn write_version_text(&self) -> String {
 		let dxc_text = self.dxc.as_ref().map_or(String::new(), |(_, version)| format!("{}{}", DXC_VERSION_PREFIX, version));
-		format!("shaderbaker {}, glslang {}{}", env!("CARGO_PKG_VERSION"), self.glslang_version, dxc_text)
+		let metal_text = self.metal.as_ref().map_or(String::new(), |(_, version)| format!("{}{}", METAL_VERSION_PREFIX, version));
+		format!("shaderbaker {}, glslang {}{}{}", env!("CARGO_PKG_VERSION"), self.glslang_version, dxc_text, metal_text)
 	}
 
 	//==============================================================================
@@ -215,7 +249,7 @@ impl Toolchain {
 	}
 
 	//==============================================================================
-	/// SPIR-V 를 MSL 이나 HLSL 로. (정점이면 깊이를 0 ~ 1 로 옮기고 위아래를 뒤집는다)
+	/// SPIR-V 를 MSL 이나 HLSL 로. (정점이면 깊이를 0 ~ 1 로 옮기고 위아래를 뒤집는다, MSL 의 조각이면 화면의 축을 더한다)
 	///
 	/// # 인자
 	/// - `spirv_bytes`: 자리를 매긴 SPIR-V.
@@ -253,7 +287,9 @@ impl Toolchain {
 		if text == ShaderText::Hlsl {
 			return Ok(converted_text.into_bytes());
 		}
-		Ok(converted_text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1).into_bytes())
+		let converted_text = converted_text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1);
+		let screen_text = if stage == FRAGMENT_STAGE { add_screen_axis(&converted_text) } else { None };
+		Ok(screen_text.unwrap_or(converted_text).into_bytes())
 	}
 
 	//==============================================================================
@@ -280,6 +316,34 @@ impl Toolchain {
 			return Err(format!("dxc {} 이 해시가 없는 DXIL 을 냈다. 윈도우가 받지 않는다. dxc 1.8.2505 부터의 판을 쓴다. (앞의 판이면 윈도우에서 dxc.exe 옆에 dxil.dll 이 있어야 한다)", version));
 		}
 		Ok(bytes)
+	}
+
+	//==============================================================================
+	/// MSL 을 metallib 로. (선택은 백엔드가 글로 지을 때와 같다, read_msl_build_options)
+	///
+	/// # 인자
+	/// - `source`: convert_stage 가 낸 MSL.
+	/// - `stage`: 단계.
+	///
+	/// # 돌려줌
+	/// 함수 하나가 든 라이브러리의 바이트. 짓지 못했으면 까닭.
+	//==============================================================================
+	pub fn compile_metallib(&self, source: &[u8], stage: usize) -> Result<Vec<u8>, String> {
+		let (program, _) = self.metal.as_ref().ok_or("Metal 컴파일러를 찾지 않았다.")?;
+		let folder = WorkFolder::create()?;
+		folder.write("shader.metal", source)?;
+		let build_options = read_msl_build_options(stage, &String::from_utf8_lossy(source));
+		let mut argument_list = METALLIB_ARGUMENT_LIST.to_vec();
+		argument_list.push(if build_options.is_math_strict { "-fno-fast-math" } else { "-ffast-math" });
+		if build_options.preserves_invariance {
+			argument_list.push("-fpreserve-invariance");
+		}
+		argument_list.extend(["-w", "-o", "shader.metallib", "shader.metal"]);
+		let (is_built, standard_output, standard_error) = run_program(program, &argument_list, Some(&folder.path)).map_err(|error| format!("Metal 컴파일러를 부르지 못했다. ({})", error))?;
+		if !is_built {
+			return Err(format!("Metal 컴파일러가 옮긴 MSL 을 짓지 못했다. {}", join_output(&standard_output, &standard_error).lines().take(12).collect::<Vec<_>>().join("\n    ")));
+		}
+		std::fs::read(folder.path.join("shader.metallib")).map_err(|error| format!("Metal 컴파일러가 metallib 를 내지 않았다. ({})", error))
 	}
 
 	//==============================================================================
@@ -316,6 +380,13 @@ fn read_dxc_version(text: &str) -> String {
 		None => compiler_text.strip_suffix(')').and_then(|text| text.rsplit('(').next()),
 	};
 	version.map_or(String::from("모르는 판"), String::from)
+}
+
+//==============================================================================
+/// 애플의 metal 이 말한 글에서 판 읽기. (첫 줄이 `Apple metal version 32023.922 (metalfe-32023.922.4)` 꼴이다, 아니면 None)
+//==============================================================================
+fn read_metal_version(text: &str) -> Option<String> {
+	text.lines().next()?.strip_prefix("Apple metal version ")?.split_whitespace().next().map(String::from)
 }
 
 //==============================================================================
@@ -356,6 +427,15 @@ mod tests {
 		] {
 			assert_eq!(read_dxc_version(text), version, "{}", text);
 		}
+	}
+
+	//==============================================================================
+	/// 애플의 metal 이 말한 글에서만 판을 읽는다. (다른 프로그램이 같은 이름일 수 있다)
+	//==============================================================================
+	#[test]
+	fn metal_versions_are_read() {
+		assert_eq!(read_metal_version("Apple metal version 32023.922 (metalfe-32023.922.4)\nTarget: air64-apple-darwin27.2.0\n"), Some(String::from("32023.922")));
+		assert_eq!([read_metal_version(""), read_metal_version("metal 1.0\n")], [None, None]);
 	}
 
 	//==============================================================================

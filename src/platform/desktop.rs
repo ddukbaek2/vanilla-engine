@@ -41,6 +41,7 @@
 //!   null 이면 GL 컨텍스트를 짓지 않고 아무것도 그리지 않는 빈 장치를 끼운다. (GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌릴 때, 창과 입력과 소리는 그대로다)
 //!   값이 없고 install_graphics_device 로 맡긴 함수가 있으면 그 장치를 끼운다. (desktop/graphicsdevicerequest.rs) 짓지 못하면 까닭을 적고 창을 새로 열어 OpenGL 로 그린다.
 //!   창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다. 이때 엔진은 화면을 넘기지도 수직 동기를 기다리지도 않는다.
+//!   셰이더 적기(VANILLA_SHADER_RECORD_PATH)를 켜면 OpenGL 을 고른 때도 opengl-explicit 으로 돈다. 그 길만 파이프라인을 알아 같이 적고, 그림은 바이트까지 같다. GL 식으로 자원을 짓는 게임 코드는 이 길에서 멈추는데, 그런 게임은 꾸러미를 쓰는 장치로도 돌지 못한다.
 //!   끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 까닭을 담아 멈춘다. 데스크탑에는 자원을 모두 다시 짓는 길이 없다.
 //! - 끼운 장치의 약속 검사(VANILLA_GRAPHICS_DEVICE_CHECK=1): 끼운 장치를 검사 장치로 감싸, 앞단이 부르는 차례와 넘기는 값이 약속에 맞는지 보고 어긋난 것을 표준 오류에 적는다.
 //!   검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.
@@ -63,6 +64,7 @@ use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::shaderpack::record;
 use crate::core::graphicsdevice::{GraphicsDevice, NullDevice};
 use crate::platform::external::PlatformTouchPhase;
 use crate::platform::nativeframe::{self, NativeFrame};
@@ -787,7 +789,8 @@ enum DeviceChoice {
 /// 이 실행의 그래픽 장치. (환경 변수가 먼저이고, 없으면 맡긴 함수가 있을 때 그 장치, 없으면 OpenGL)
 //==============================================================================
 fn choose_device() -> Result<DeviceChoice, String> {
-	read_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref(), graphicsdevicerequest::has_graphics_device_factory())
+	let device_choice = read_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref(), graphicsdevicerequest::has_graphics_device_factory())?;
+	Ok(read_recorded_choice(device_choice, record::is_recording()))
 }
 
 //==============================================================================
@@ -818,6 +821,17 @@ fn read_device_choice(device_name: Option<&str>, is_installed: bool) -> Result<D
 			Err(format!("VANILLA_GRAPHICS_DEVICE 의 값 '{}' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.", device_name))
 		}
 	}
+}
+
+//==============================================================================
+/// 셰이더를 적으며 돌 때의 그래픽 장치. (OpenGL 을 바로 부르는 길은 파이프라인을 몰라, 같은 GL 의 장치를 끼워 돈다)
+///
+/// # 인자
+/// - `device_choice`: 고른 장치.
+/// - `is_recording`: 적기를 켰는지. (환경 변수 VANILLA_SHADER_RECORD_PATH)
+//==============================================================================
+fn read_recorded_choice(device_choice: DeviceChoice, is_recording: bool) -> DeviceChoice {
+	if is_recording && device_choice == DeviceChoice::OpenGl { DeviceChoice::ExplicitOpenGl } else { device_choice }
 }
 
 //==============================================================================
@@ -2341,6 +2355,11 @@ mod tests {
 		for is_installed in [false, true] {
 			assert_eq!(read_device_choice(Some("opengl-explicit"), is_installed), Ok(DeviceChoice::ExplicitOpenGl));
 			assert_eq!(read_device_choice(Some("null"), is_installed), Ok(DeviceChoice::Null));
+		}
+		// 셰이더를 적을 때는 OpenGL 만 끼운 길로 옮긴다.
+		for device_choice in [DeviceChoice::OpenGl, DeviceChoice::ExplicitOpenGl, DeviceChoice::Null, DeviceChoice::Installed] {
+			assert_eq!(read_recorded_choice(device_choice, false), device_choice);
+			assert_eq!(read_recorded_choice(device_choice, true), if device_choice == DeviceChoice::OpenGl { DeviceChoice::ExplicitOpenGl } else { device_choice });
 		}
 		assert_eq!(read_device_choice(Some("metal"), true), Err(String::from("VANILLA_GRAPHICS_DEVICE 의 값 'metal' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.")));
 	}

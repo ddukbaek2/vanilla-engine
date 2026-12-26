@@ -39,6 +39,8 @@ use crate::core::glstatecache::{self, installed, GlUniformBlockBinding};
 use crate::core::graphic::GlUniformLocation;
 use crate::core::graphicsdevice::gldevice::{edit_sampler, HandleHasher};
 use crate::core::graphicsdevice::glrenderstate::{read_draw_state, DrawState};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::graphicsdevice::shaderpack::record::PipelineRecorder;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use crate::graphics3d::stencilstate::CompareFunction;
@@ -376,6 +378,9 @@ pub(crate) struct DrawContext {
 	depth_range: Cell<[f32; 2]>,
 	/// 판마다의 읽을 색 판. (GL 의 READ_BUFFER, 없으면 첫 색 판)
 	read_buffer_table: RefCell<HashMap<Option<RenderTargetHandle>, u32>>,
+	/// 고른 파이프라인을 적는 것. (환경 변수 VANILLA_SHADER_RECORD_PATH 를 주었을 때만 있다)
+	#[cfg(not(target_arch = "wasm32"))]
+	recorder: Option<Box<RefCell<PipelineRecorder>>>,
 }
 
 //==============================================================================
@@ -404,6 +409,8 @@ impl DrawContext {
 			clear_stencil: Cell::new(0),
 			depth_range: Cell::new([0.0, 1.0]),
 			read_buffer_table: RefCell::new(HashMap::new()),
+			#[cfg(not(target_arch = "wasm32"))]
+			recorder: PipelineRecorder::find().map(|recorder| Box::new(RefCell::new(recorder))),
 		}
 	}
 
@@ -822,8 +829,14 @@ impl DrawContext {
 	//==============================================================================
 	/// 지은 프로그램 적기.
 	//==============================================================================
-	pub(crate) fn note_program_created(&self, program: ProgramHandle) {
+	pub(crate) fn note_program_created(&self, program: ProgramHandle, descriptor: &ProgramDescriptor) {
 		self.resource.borrow_mut().program_table.insert(program, ProgramRecord::default());
+		#[cfg(not(target_arch = "wasm32"))]
+		if let Some(recorder) = &self.recorder {
+			recorder.borrow_mut().note_program(program, descriptor);
+		}
+		#[cfg(target_arch = "wasm32")]
+		let _ = descriptor;
 	}
 
 	//==============================================================================
@@ -844,6 +857,10 @@ impl DrawContext {
 		if pass.handed.pipeline.is_some_and(|pipeline| pipeline.program == program) {
 			pass.handed.pipeline = None;
 			self.mark_changed(CHANGED_PROGRAM);
+		}
+		#[cfg(not(target_arch = "wasm32"))]
+		if let Some(recorder) = &self.recorder {
+			recorder.borrow_mut().forget_program(program);
 		}
 		self.resource.borrow_mut().program_table.remove(&program).is_some()
 	}
@@ -1242,7 +1259,7 @@ impl InstalledDevice {
 	fn hand_over(&self, gl: &GlContext, pass: &mut PassMemory, function_name: &str, changed_mask: u32, mode: u32, program: ProgramHandle, vertex_input: VertexInputHandle) {
 		let device: &dyn GraphicsDevice = &**self.device;
 		let draw_context = &self.draw_context;
-		let Some(OpenPass { signature, .. }) = pass.open_pass else {
+		let Some(OpenPass { target, signature }) = pass.open_pass else {
 			unreachable!("패스를 연 뒤에 부른다");
 		};
 
@@ -1270,6 +1287,12 @@ impl InstalledDevice {
 				panic!("GlContext::{}: 파이프라인을 짓지 못했습니다. {}", function_name, error);
 			}
 			handed.pipeline = Some(pipeline);
+			#[cfg(not(target_arch = "wasm32"))]
+			if let Some(recorder) = &draw_context.recorder {
+				draw_context.vertex.borrow().read_shape(vertex_input, |attribute_list, layout_list| recorder.borrow_mut().note_pipeline(device, &pipeline, target.is_none(), attribute_list, layout_list));
+			}
+			#[cfg(target_arch = "wasm32")]
+			let _ = target;
 		}
 		if draw_state.state.stencil.is_some() && handed.stencil_reference != draw_state.stencil_reference {
 			handed.stencil_reference = draw_state.stencil_reference;

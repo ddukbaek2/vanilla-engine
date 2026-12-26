@@ -3,7 +3,7 @@
 //==============================================================================
 use crate::dxil::{read_signature, INPUT_PART_NAME, OUTPUT_PART_NAME};
 use std::fmt::Write;
-use vanilla::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderTarget, ShaderValueType, ShaderVariantKind};
+use vanilla::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderPipeline, ShaderTarget, ShaderValueType, ShaderVariantKind};
 use vanilla::graphicsdevice::TextureShape;
 
 //==============================================================================
@@ -16,10 +16,10 @@ use vanilla::graphicsdevice::TextureShape;
 /// 여러 줄의 글.
 //==============================================================================
 pub fn write_pack_list(pack: &ShaderPack) -> String {
-	let mut text = format!("구운 도구: {}\n짝 {} 개. (이름, 정점과 조각 해시의 앞 16 글자, 표적마다 변형까지 푼 바이트 / 줄인 바이트)\n", pack.get_tool(), pack.list_entries().len());
+	let mut text = format!("구운 도구: {}\n짝 {} 개, 파이프라인 {} 개. (이름, 정점과 조각 해시의 앞 16 글자, 파이프라인의 수, 표적마다 변형까지 푼 바이트 / 줄인 바이트)\n", pack.get_tool(), pack.list_entries().len(), pack.list_entries().iter().map(|entry| entry.pipeline_count).sum::<u32>());
 	let mut total_list = [(0, 0); ShaderTarget::ALL.len()];
 	for entry in pack.list_entries() {
-		let _ = write!(text, "{}  {} {}", entry.name, &write_hash_text(&entry.vertex_hash)[..16], &write_hash_text(&entry.fragment_hash)[..16]);
+		let _ = write!(text, "{}  {} {}  파이프라인 {}", entry.name, &write_hash_text(&entry.vertex_hash)[..16], &write_hash_text(&entry.fragment_hash)[..16], entry.pipeline_count);
 		for (target, total) in ShaderTarget::ALL.into_iter().zip(&mut total_list) {
 			if let Some((inflated_byte_count, byte_count)) = pack.read_code_size(entry, target) {
 				let _ = write!(text, "  {} {} / {}", target.get_name(), inflated_byte_count, byte_count);
@@ -54,7 +54,7 @@ pub fn find_entries<'a>(pack: &'a ShaderPack, query: &str) -> Vec<&'a ShaderPack
 }
 
 //==============================================================================
-/// 짝 하나의 되비추기 자료와 옮긴 글 쓰기. (DXIL 은 드나드는 값, SPIR-V 는 크기만)
+/// 짝 하나의 되비추기 자료와 파이프라인과 옮긴 글 쓰기. (DXIL 은 드나드는 값, SPIR-V 와 metallib 는 크기만)
 ///
 /// # 인자
 /// - `pair`: 짝.
@@ -92,13 +92,16 @@ pub fn write_pair_text(pair: &ShaderPackPair) -> String {
 		let _ = writeln!(text, "조각 출력 {} {}: 색 판 {}", write_value_type(output.value_type), write_name(&output.name, output.count > 1, output.count), output.location);
 	}
 	let _ = writeln!(text, "쓰임: {:?}", reflection.features);
+	for pipeline in &pair.pipelines {
+		write_pipeline_text(&mut text, pair, pipeline);
+	}
 	for code in &pair.code_list {
 		for (stage_name, bytes) in [("정점", &code.vertex), ("조각", &code.fragment)] {
 			let _ = writeln!(text, "\n==== {} {} ({} 바이트, 함수 {})", code.target.get_name(), stage_name, bytes.len(), code.target.get_entry_name());
 			match code.target {
 				ShaderTarget::Msl => text.push_str(&String::from_utf8_lossy(bytes)),
 				ShaderTarget::Dxil => text.push_str(&write_signature_text(bytes)),
-				ShaderTarget::Spirv => {}
+				ShaderTarget::Spirv | ShaderTarget::Metallib => {}
 			}
 		}
 		for variant in &code.variants {
@@ -115,6 +118,33 @@ pub fn write_pair_text(pair: &ShaderPackPair) -> String {
 		}
 	}
 	text
+}
+
+//==============================================================================
+/// 파이프라인 하나 쓰기. (판과 정점 한 줄, 처음 값이 아닌 고정 상태 한 줄)
+//==============================================================================
+fn write_pipeline_text(text: &mut String, pair: &ShaderPackPair, pipeline: &ShaderPipeline) {
+	let state = &pipeline.state;
+	let color_text: Vec<String> = pipeline.target.colors.iter().enumerate().filter_map(|(index, format)| Some(format!("{}{:?}", if state.color_attachment_mask & 1 << index == 0 { "그대로 두는 " } else { "" }, format.as_ref()?))).collect();
+	let _ = writeln!(text, "파이프라인 {:?}, {} [{}], 깊이 {}, 표본 {}", state.topology, if pipeline.is_screen { "화면" } else { "판" }, color_text.join(", "), pipeline.target.depth_stencil.map_or(String::from("없음"), |format| format!("{:?}", format)), pipeline.target.sample_count);
+	for attribute in &pipeline.attributes {
+		// 행렬의 둘째 열부터는 앞 이름의 몇째 자리다.
+		let name = pair.reflection.attributes.iter().rev().find(|shader_attribute| shader_attribute.location <= attribute.location).map_or(String::from("?"), |shader_attribute| if shader_attribute.location == attribute.location { shader_attribute.name.clone() } else { format!("{}[{}]", shader_attribute.name, attribute.location - shader_attribute.location) });
+		let layout = &pipeline.layouts[attribute.buffer_slot as usize];
+		let _ = writeln!(text, "  {} {:?}: 칸 {} 의 바이트 {} (걸음 {}{})", name, attribute.format, attribute.buffer_slot, attribute.offset, layout.stride, if layout.is_per_instance { ", 인스턴스마다" } else { "" });
+	}
+	let mut state_list: Vec<String> = Vec::new();
+	state_list.extend(state.blend.map(|blend| format!("섞기 {:?} {:?} {:?}", blend.color, blend.alpha, blend.operation)));
+	state_list.extend((state.color_write != [true; 4]).then(|| format!("쓰는 채널 {:?}", state.color_write)));
+	state_list.extend(state.cull.map(|face| format!("버리는 면 {:?}", face)));
+	state_list.extend((!state.is_front_counter_clockwise).then(|| String::from("시계 방향이 앞면")));
+	state_list.extend(state.depth.map(|(compare, is_written)| format!("깊이 {:?}{}", compare, if is_written { " 쓰기" } else { "" })));
+	state_list.extend(state.stencil.map(|stencil| format!("스텐실 {:?} / {:?} 마스크 {:#x} {:#x}", stencil.front, stencil.back, stencil.read_mask, stencil.write_mask)));
+	state_list.extend(state.depth_bias.map(|bias| format!("깊이 밀기 {:?}", bias.map(f32::from_bits))));
+	state_list.extend(state.is_alpha_to_coverage.then(|| String::from("알파로 덮기")));
+	if !state_list.is_empty() {
+		let _ = writeln!(text, "  {}", state_list.join(", "));
+	}
 }
 
 //==============================================================================

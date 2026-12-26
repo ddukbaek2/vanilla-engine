@@ -56,6 +56,22 @@ pub fn find_dxil_toolchain() -> Option<Toolchain> {
 }
 
 //==============================================================================
+/// metallib 까지 굽는 바깥 프로그램 찾기. (애플의 Metal 컴파일러까지, 없으면 건너뛴다고 적고 None. 맥이 아니면 갖출 수 없는 것이라 꼭 돌리라고 해도 건너뛴다)
+///
+/// # 돌려줌
+/// 프로그램들.
+//==============================================================================
+pub fn find_metal_toolchain() -> Option<Toolchain> {
+	if !cfg!(target_os = "macos") {
+		eprintln!("건너뜀: 애플의 Metal 컴파일러는 맥에만 있다.");
+		return None;
+	}
+	let mut toolchain = find_toolchain()?;
+	toolchain.find_metal(None).map_err(|error_message| skip(&error_message)).ok()?;
+	Some(toolchain)
+}
+
+//==============================================================================
 /// 엔진 짝 모두의 글. (서로 다른 짝, 떠내지 못하는 기계면 건너뛴다고 적고 None)
 ///
 /// # 돌려줌

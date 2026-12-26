@@ -277,17 +277,17 @@ fn dxil_is_merged_into_packs() {
 	let read = |name: &str| std::fs::read(folder.path.join(name)).expect("꾸러미");
 	folder.bake("metal.shaderpack", &["--target", "msl"]);
 	folder.bake("every.shaderpack", &["--target", "dxil,spirv", "--merge", "metal.shaderpack"]);
-	folder.bake("whole.shaderpack", &[]);
+	folder.bake("whole.shaderpack", &["--target", "msl,dxil,spirv"]);
 	assert_eq!(read("every.shaderpack"), read("whole.shaderpack"));
 	let tool = String::from(ShaderPack::open(&folder.path.join("whole.shaderpack")).expect("꾸러미").get_tool());
 	assert!(tool.contains(", dxc 1."), "{}", tool);
 	folder.bake("late.shaderpack", &["--target", "msl", "--merge", "whole.shaderpack"]);
 	assert_eq!(read("late.shaderpack"), read("whole.shaderpack"));
-	let text = folder.bake("same.shaderpack", &["--merge", "whole.shaderpack"]);
+	let text = folder.bake("same.shaderpack", &["--target", "msl,dxil,spirv", "--merge", "whole.shaderpack"]);
 	assert!(text.contains("구울 짝 0 개"), "{}", text);
-	let text = folder.bake("mark.shaderpack", &["--merge", "whole.shaderpack", "--integer-attribute", "vertexMark"]);
+	let text = folder.bake("mark.shaderpack", &["--target", "msl,dxil,spirv", "--merge", "whole.shaderpack", "--integer-attribute", "vertexMark"]);
 	assert!(text.contains("구울 짝 1 개"), "{}", text);
-	let text = folder.bake("again.shaderpack", &["--merge", "mark.shaderpack", "--integer-attribute", "vertexMark"]);
+	let text = folder.bake("again.shaderpack", &["--target", "msl,dxil,spirv", "--merge", "mark.shaderpack", "--integer-attribute", "vertexMark"]);
 	assert!(text.contains("구울 짝 0 개"), "{}", text);
 	// 들여다보기에 변형이 보인다.
 	let output = folder.run(&["inspect", "mark.shaderpack", "a"]);

@@ -1,5 +1,6 @@
 // 구운 MSL 을 맥의 Metal 로 확인하는 프로그램. (창 없음, tests/metal.rs 가 지어 부른다)
 // - check <폴더>: <이름>.vert.msl 과 <이름>.frag.msl 짝마다 라이브러리를 짓고 파이프라인까지 잇는다. <이름>.outputs 에는 색 판마다 한 줄로 번호와 성분(float, int, uint)이 있다.
+//   <이름>.vert.metallib 처럼 미리 컴파일한 것이 있으면 글을 짓지 않고 그것을 읽는다. 화면의 축을 더한 조각이면 화면의 함수로도 잇는다.
 // - draw <폴더> <이름>...: <이름>.scene 대로 텍스처에 그려 <이름>.raw(RGBA8, 첫 행부터)로 쓴다. 뒤 장면은 앞 장면의 그림을 텍스처로 읽을 수 있다.
 // - 자리와 축은 src/core/graphicsdevice/shaderpack.rs 머리말의 약속을 따른다. Metal 백엔드가 할 일의 보기이기도 하다.
 import Foundation
@@ -15,8 +16,21 @@ func readText(_ path: String) throws -> String {
 	return try String(contentsOfFile: path, encoding: .utf8)
 }
 
-func createFunction(_ path: String) throws -> MTLFunction {
-	return try device.makeLibrary(source: readText(path), options: options).makeFunction(name: "main0")!
+// 화면의 축을 더한 글인지. (shaderpack.rs 의 '화면에 바로 그리는 Metal 의 조각 셰이더')
+func hasScreenAxis(_ path: String) throws -> Bool {
+	return try readText(path).contains("vanillaIsScreen")
+}
+
+func createFunction(_ path: String, isScreen: Bool = false) throws -> MTLFunction {
+	let libraryPath = path.replacingOccurrences(of: ".msl", with: ".metallib")
+	let library = FileManager.default.fileExists(atPath: libraryPath) ? try device.makeLibrary(URL: URL(fileURLWithPath: libraryPath)) : try device.makeLibrary(source: readText(path), options: options)
+	if try !hasScreenAxis(path) {
+		return library.makeFunction(name: "main0")!
+	}
+	let values = MTLFunctionConstantValues()
+	var isScreenValue = isScreen
+	values.setConstantValue(&isScreenValue, type: .bool, index: 0)
+	return try library.makeFunction(name: "main0", constantValues: values)
 }
 
 // 오류의 첫 줄. (Metal 컴파일러의 글은 길다)
@@ -66,6 +80,10 @@ func checkPairs(_ folder: String) throws {
 			let start = Date()
 			_ = try device.makeRenderPipelineState(descriptor: descriptor)
 			pipelineSeconds += Date().timeIntervalSince(start)
+			if try hasScreenAxis(folder + "/" + name + ".frag.msl") {
+				descriptor.fragmentFunction = try createFunction(folder + "/" + name + ".frag.msl", isScreen: true)
+				_ = try device.makeRenderPipelineState(descriptor: descriptor)
+			}
 			print("ok", name)
 		}
 		catch {

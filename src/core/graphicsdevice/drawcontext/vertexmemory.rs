@@ -406,6 +406,20 @@ impl VertexMemory {
 	}
 
 	//==============================================================================
+	/// 장치의 묶음의 속성과 걸음 읽기. (파이프라인을 적을 때만 부른다, 묶음 모두를 훑는다)
+	///
+	/// # 인자
+	/// - `vertex_input`: 장치의 묶음.
+	/// - `callback`: 속성과 칸마다의 걸음을 받을 것. (모르는 묶음이면 부르지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(super) fn read_shape(&self, vertex_input: VertexInputHandle, callback: impl FnOnce(&[VertexAttribute], &[VertexBufferLayout])) {
+		if let Some(built) = self.vertex_array_table.values().flat_map(|record| &record.built_list).find(|built| built.vertex_input == vertex_input) {
+			callback(&built.shape.attribute_list, &built.shape.layout_list);
+		}
+	}
+
+	//==============================================================================
 	/// 앞단 함수의 정점 묶음 짓기. (장치의 묶음을 바로 짓고 그 번호를 이름으로 한다, 내용이 없는 GL 식 버퍼가 섞였으면 그릴 때 짓는다)
 	//==============================================================================
 	fn create_vertex_input(&mut self, device: &dyn GraphicsDevice, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {

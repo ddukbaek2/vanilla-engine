@@ -544,11 +544,11 @@ fn run_metal_check(program_path: &Path, argument_list: &[&str], folder: &Path) -
 }
 
 //==============================================================================
-/// 엔진 짝 모두의 MSL 이 라이브러리로 지어지고 파이프라인으로 이어진다.
+/// 엔진 짝 모두의 MSL 이 라이브러리로 지어지고 파이프라인으로 이어진다. 미리 컴파일한 metallib 도 모두 읽히고 이어진다.
 //==============================================================================
 #[test]
 fn engine_pairs_build_metal_pipelines() {
-	let Some(toolchain) = common::find_toolchain() else {
+	let Some(toolchain) = common::find_metal_toolchain() else {
 		return;
 	};
 	let Some(program_path) = build_metal_check() else {
@@ -557,26 +557,34 @@ fn engine_pairs_build_metal_pipelines() {
 	let Some(pair_list) = common::read_engine_pairs() else {
 		return;
 	};
-	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Msl], common::get_thread_count()));
+	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Msl, ShaderTarget::Metallib], common::get_thread_count()));
 	assert_eq!(result.failure_list.iter().map(|failure| failure.name.as_str()).collect::<Vec<_>>(), common::UNBUILDABLE_NAME_LIST);
 	let folder = create_folder("pairs");
+	let write = |pair: &ShaderPackPair, extension: &str, bytes: &[u8]| std::fs::write(folder.join(format!("{}.{}", pair.name, extension)), bytes).expect("쓰기");
 	for pair in &result.pair_list {
-		let write = |extension: &str, bytes: &[u8]| std::fs::write(folder.join(format!("{}.{}", pair.name, extension)), bytes).expect("MSL 쓰기");
-		write("vert.msl", &pair.code_list[0].vertex);
-		write("frag.msl", &pair.code_list[0].fragment);
+		write(pair, "vert.msl", &pair.code_list[0].vertex);
+		write(pair, "frag.msl", &pair.code_list[0].fragment);
 		let output_list: Vec<String> = pair.reflection.outputs.iter().map(|output| format!("{} {}", output.location, match output.value_type.component {
 			ShaderComponent::Uint => "uint",
 			ShaderComponent::Int => "int",
 			_ => "float",
 		})).collect();
-		write("outputs", output_list.join("\n").as_bytes());
+		write(pair, "outputs", output_list.join("\n").as_bytes());
 	}
-	let text = run_metal_check(&program_path, &["check"], &folder);
-	let failed_list: Vec<&str> = text.lines().filter(|line| line.starts_with("failed")).collect();
-	assert!(failed_list.is_empty(), "{} 짝을 Metal 이 받지 않는다.\n{}", failed_list.len(), failed_list.join("\n"));
-	assert_eq!(text.lines().filter(|line| line.starts_with("ok")).count(), result.pair_list.len());
-	for line in text.lines().filter(|line| line.starts_with("device") || line.starts_with("time")) {
-		eprintln!("{}", line);
+	for form_name in ["글", "metallib"] {
+		if form_name == "metallib" {
+			for pair in &result.pair_list {
+				write(pair, "vert.metallib", &pair.code_list[1].vertex);
+				write(pair, "frag.metallib", &pair.code_list[1].fragment);
+			}
+		}
+		let text = run_metal_check(&program_path, &["check"], &folder);
+		let failed_list: Vec<&str> = text.lines().filter(|line| line.starts_with("failed")).collect();
+		assert!(failed_list.is_empty(), "{}: {} 짝을 Metal 이 받지 않는다.\n{}", form_name, failed_list.len(), failed_list.join("\n"));
+		assert_eq!(text.lines().filter(|line| line.starts_with("ok")).count(), result.pair_list.len());
+		for line in text.lines().filter(|line| line.starts_with("device") || line.starts_with("time")) {
+			eprintln!("{}: {}", form_name, line);
+		}
 	}
 	std::fs::remove_dir_all(&folder).expect("치우기");
 }

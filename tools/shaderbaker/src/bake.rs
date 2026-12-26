@@ -1,6 +1,7 @@
 //==============================================================================
 //! 글 폴더에서 꾸러미까지. (여럿을 동시에 돌린다)
-//! - 같은 짝은 하나로 모으고, 같은 단계 글은 glslang 을 한 번만, 같은 SPIR-V 는 spirv-cross 를 한 번만, 같은 HLSL 은 dxc 를 한 번만 부른다.
+//! - 같은 짝은 하나로 모으고, 같은 단계 글은 glslang 을 한 번만, 같은 SPIR-V 는 spirv-cross 를 한 번만, 같은 HLSL 은 dxc 를, 같은 MSL 은 metal 을 한 번만 부른다.
+//! - 적은 파이프라인은 셰이더와 따로 읽어, 다 구운(앞서 구운 것을 합친) 짝의 되비추기 자료로 자리를 바꿔 싣는다. 그래서 새로 그린 파이프라인만 늘었으면 셰이더는 다시 굽지 않는다.
 //! - 일은 차례표의 번호로 나누고 결과를 그 번호에 담는다. 스레드 수와 끝나는 차례가 달라도 결과가 바이트까지 같다.
 //! - 하나가 실패해도 나머지를 끝까지 굽는다.
 //==============================================================================
@@ -8,12 +9,13 @@ use crate::dxil::check_link;
 use crate::reflection::{link_stages, CompiledStage, LinkedPair};
 use crate::source::prepare_source;
 use crate::spirv::Module;
-use crate::toolchain::{ShaderText, Toolchain, DXC_VERSION_PREFIX, STAGE_EXTENSION_LIST};
+use crate::toolchain::{ShaderText, Toolchain, DXC_VERSION_PREFIX, METAL_VERSION_PREFIX, STAGE_EXTENSION_LIST};
 use crate::variant::{create_variants, list_integer_attributes, ModuleVariant};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use vanilla::graphicsdevice::shaderpack::record::RecordedPipeline;
 use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
 
 //==============================================================================
@@ -34,7 +36,7 @@ pub struct SourcePair {
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct BakeOption {
-	/// 낼 표적. (Dxil 이 들면 Toolchain::find_dxc 를 먼저 거친다)
+	/// 낼 표적. (Dxil 이 들면 Toolchain::find_dxc 를, Metallib 가 들면 Toolchain::find_metal 을 먼저 거친다. Metallib 가 들면 Msl 도 있어야 한다)
 	pub target_list: Vec<ShaderTarget>,
 	/// vertexJoints 말고 정수로 받는 변형을 지을 정점 속성의 이름.
 	pub integer_attribute_names: Vec<String>,
@@ -139,6 +141,43 @@ pub fn read_source_folder(folder: &Path) -> Result<Vec<SourcePair>, String> {
 }
 
 //==============================================================================
+/// 폴더에서 적은 파이프라인 읽기. (*.pipeline, 이름의 차례)
+///
+/// # 인자
+/// - `folder`: 폴더.
+///
+/// # 돌려줌
+/// 적은 것들. (없으면 비었다) 읽지 못하거나 이 엔진이 적은 것이 아니면 까닭.
+//==============================================================================
+pub fn read_pipeline_folder(folder: &Path) -> Result<Vec<RecordedPipeline>, String> {
+	let entry_list = std::fs::read_dir(folder).map_err(|error| format!("글 폴더 {} 을 읽지 못했다. ({})", folder.display(), error))?;
+	let mut path_list: Vec<_> = entry_list.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "pipeline")).collect();
+	path_list.sort();
+	path_list.iter().map(|path| std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| RecordedPipeline::read_bytes(&bytes)).map_err(|error| format!("{}: {}", path.display(), error))).collect()
+}
+
+//==============================================================================
+/// 적은 파이프라인을 구운 짝에 싣기. (이미 실린 것은 더하지 않는다)
+///
+/// # 인자
+/// - `recorded_list`: 적은 것들. (구운 짝에 없는 셰이더의 것은 넘어간다)
+/// - `pair_list`: 구운 짝. (앞서 구운 것을 합친 뒤의 것)
+//==============================================================================
+pub fn add_pipelines(recorded_list: &[RecordedPipeline], pair_list: &mut [ShaderPackPair]) {
+	let index_table: HashMap<[SourceHash; 2], usize> = pair_list.iter().enumerate().map(|(index, pair)| ([pair.vertex_hash, pair.fragment_hash], index)).collect();
+	for recorded in recorded_list {
+		if let Some(index) = index_table.get(&recorded.hashes) {
+			let pair = &mut pair_list[*index];
+			let pipeline = recorded.resolve(&pair.reflection);
+			pair.first_use = pair.first_use.min(recorded.first_use);
+			if !pair.pipelines.contains(&pipeline) {
+				pair.pipelines.push(pipeline);
+			}
+		}
+	}
+}
+
+//==============================================================================
 /// 두 글이 같은 짝을 하나로 모으기. (처음 이름이 남는다)
 ///
 /// # 인자
@@ -199,7 +238,7 @@ impl<Work: Clone + Eq + std::hash::Hash> WorkList<Work> {
 
 /// 짝 하나가 받을 것들의 번호.
 struct PairPlan {
-	/// Metal 과 Vulkan 의 정점과 조각.
+	/// Metal 과 Vulkan 의 정점과 조각. (metallib 는 그것을 지을 MSL 의 번호다)
 	code_list: Vec<(ShaderTarget, [usize; 2])>,
 	/// DirectX 의 글들. (본래 것이 앞이고 변형이 뒤, DXIL 도 HLSL 도 내지 않으면 비었다)
 	hlsl_list: Vec<HlslPlan>,
@@ -228,6 +267,8 @@ struct HlslPlan {
 pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &BakeOption) -> BakeResult {
 	let thread_count = option.thread_count;
 	let is_dxil_baked = option.target_list.contains(&ShaderTarget::Dxil);
+	let is_metallib_baked = option.target_list.contains(&ShaderTarget::Metallib);
+	assert!(!is_metallib_baked || option.target_list.contains(&ShaderTarget::Msl), "metallib 를 구우면 MSL 도 구워야 합니다.");
 	let is_hlsl_converted = is_dxil_baked || option.keeps_hlsl;
 	// 1. 서로 다른 단계 글마다 glslang.
 	let mut stage_table: HashMap<(usize, SourceHash), usize> = HashMap::new();
@@ -265,7 +306,7 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 		let mut plan = PairPlan { code_list: Vec::new(), hlsl_list: Vec::new() };
 		for target in &option.target_list {
 			let form = match target {
-				ShaderTarget::Msl => ConversionForm::Text(ShaderText::Msl),
+				ShaderTarget::Msl | ShaderTarget::Metallib => ConversionForm::Text(ShaderText::Msl),
 				ShaderTarget::Spirv => ConversionForm::Spirv,
 				ShaderTarget::Dxil => continue,
 			};
@@ -295,21 +336,36 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 		converted_list[index].as_ref().map_err(String::clone)?;
 		dxil_list[dxil_index_table[&index]].clone()
 	};
-	// 5. 모으기.
+	// 5. 서로 다른 MSL 마다 metal.
+	let mut metal_source_list: WorkList<(usize, &[u8])> = WorkList::new();
+	let mut metallib_index_table: HashMap<usize, usize> = HashMap::new();
+	if is_metallib_baked {
+		for (index, (conversion, converted)) in conversion_list.work_list.iter().zip(&converted_list).enumerate() {
+			if let (ConversionForm::Text(ShaderText::Msl), Ok(source)) = (conversion.form, converted) {
+				metallib_index_table.insert(index, metal_source_list.add((conversion.stage, source)));
+			}
+		}
+	}
+	let metallib_list = run_parallel(&metal_source_list.work_list, thread_count, |(stage, source)| toolchain.compile_metallib(source, *stage));
+	let read_code = |target: ShaderTarget, index: usize| -> Result<Vec<u8>, String> {
+		let converted = converted_list[index].clone()?;
+		if target == ShaderTarget::Metallib { metallib_list[metallib_index_table[&index]].clone() } else { Ok(converted) }
+	};
+	// 6. 모으기.
 	let mut result = BakeResult::default();
 	for ((pair, linked), plan) in pair_list.iter().zip(linked_list).zip(plan_list) {
 		let collected = linked.and_then(|(linked, _)| {
 			let plan = plan.ok_or("맞춘 짝에 옮길 일이 없다.")?;
 			let mut code_list = Vec::new();
 			for (target, [vertex_index, fragment_index]) in &plan.code_list {
-				code_list.push(ShaderCode { target: *target, vertex: converted_list[*vertex_index].clone()?, fragment: converted_list[*fragment_index].clone()?, variants: Vec::new() });
+				code_list.push(ShaderCode { target: *target, vertex: read_code(*target, *vertex_index)?, fragment: read_code(*target, *fragment_index)?, variants: Vec::new() });
 			}
 			let hlsl_list = if option.keeps_hlsl { collect_hlsl(pair, &plan.hlsl_list, &converted_list)? } else { Vec::new() };
 			if is_dxil_baked {
 				code_list.push(collect_dxil(&plan.hlsl_list, read_dxil)?);
 			}
 			code_list.sort_by_key(|code| code.target);
-			Ok((ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection: linked.reflection, code_list }, hlsl_list))
+			Ok((ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection: linked.reflection, pipelines: Vec::new(), first_use: u32::MAX, code_list }, hlsl_list))
 		});
 		match collected {
 			Ok((pack_pair, hlsl_list)) => {
@@ -427,15 +483,27 @@ fn convert_module(toolchain: &Toolchain, conversion: &Conversion) -> Result<Vec<
 	Ok(bytes)
 }
 
-//==============================================================================
-/// 도구의 판에서 dxc 의 앞과 dxc 의 판을 나누기.
-//==============================================================================
-fn split_tool_text(tool: &str) -> (&str, Option<&str>) {
-	tool.split_once(DXC_VERSION_PREFIX).map_or((tool, None), |(base, version)| (base, Some(version)))
+/// 도구의 판을 나눈 것.
+struct ToolText<'a> {
+	/// 늘 쓰는 도구의 판.
+	base: &'a str,
+	/// dxc 의 판. (DXIL 을 구울 때만)
+	dxc: Option<&'a str>,
+	/// 애플의 metal 의 판. (metallib 를 구울 때만)
+	metal: Option<&'a str>,
 }
 
 //==============================================================================
-/// 합친 꾸러미에 적을 도구의 판. (이번에 dxc 를 쓰지 않았으면 앞 꾸러미의 DXIL 을 지은 dxc 의 판을 이어 적는다)
+/// 도구의 판 나누기. (Toolchain::write_version_text 의 꼴)
+//==============================================================================
+fn split_tool_text(tool: &str) -> ToolText<'_> {
+	let (rest, metal) = tool.split_once(METAL_VERSION_PREFIX).map_or((tool, None), |(rest, version)| (rest, Some(version)));
+	let (base, dxc) = rest.split_once(DXC_VERSION_PREFIX).map_or((rest, None), |(base, version)| (base, Some(version)));
+	ToolText { base, dxc, metal }
+}
+
+//==============================================================================
+/// 합친 꾸러미에 적을 도구의 판. (이번에 dxc 나 metal 을 쓰지 않았으면 앞 꾸러미의 것을 지은 판을 이어 적는다)
 ///
 /// # 인자
 /// - `merged_tool`: 앞서 구운 꾸러미의 판.
@@ -445,14 +513,19 @@ fn split_tool_text(tool: &str) -> (&str, Option<&str>) {
 /// 적을 글.
 //==============================================================================
 pub fn merge_tool_text(merged_tool: &str, tool: &str) -> String {
-	match (split_tool_text(merged_tool).1, split_tool_text(tool).1) {
-		(Some(version), None) => format!("{}{}{}", tool, DXC_VERSION_PREFIX, version),
-		_ => String::from(tool),
+	let (merged_tool, tool) = (split_tool_text(merged_tool), split_tool_text(tool));
+	let mut text = String::from(tool.base);
+	for (prefix, version) in [(DXC_VERSION_PREFIX, tool.dxc.or(merged_tool.dxc)), (METAL_VERSION_PREFIX, tool.metal.or(merged_tool.metal))] {
+		if let Some(version) = version {
+			text.push_str(prefix);
+			text.push_str(version);
+		}
 	}
+	text
 }
 
 //==============================================================================
-/// 앞서 구운 꾸러미에 이미 있는 짝을 구울 목록에서 빼기. (도구의 판이 같고 청한 표적과 변형이 모두 있는 것만, dxc 의 판은 DXIL 을 청할 때만 본다)
+/// 앞서 구운 꾸러미에 이미 있는 짝을 구울 목록에서 빼기. (도구의 판이 같고 청한 표적과 변형이 모두 있는 것만, dxc 와 metal 의 판은 그 표적을 청할 때만 본다)
 /// - HLSL 글을 내면 하나도 빼지 않는다. (글은 꾸러미에 없다)
 ///
 /// # 인자
@@ -464,7 +537,8 @@ pub fn merge_tool_text(merged_tool: &str, tool: &str) -> String {
 pub fn remove_baked_pairs(pack: &ShaderPack, tool: &str, option: &BakeOption, pair_list: &mut Vec<SourcePair>) {
 	let is_dxil_baked = option.target_list.contains(&ShaderTarget::Dxil);
 	let (merged_tool, current_tool) = (split_tool_text(pack.get_tool()), split_tool_text(tool));
-	if option.keeps_hlsl || merged_tool.0 != current_tool.0 || (is_dxil_baked && merged_tool.1 != current_tool.1) {
+	let is_metallib_baked = option.target_list.contains(&ShaderTarget::Metallib);
+	if option.keeps_hlsl || merged_tool.base != current_tool.base || (is_dxil_baked && merged_tool.dxc != current_tool.dxc) || (is_metallib_baked && merged_tool.metal != current_tool.metal) {
 		return;
 	}
 	pair_list.retain(|pair| {
@@ -486,7 +560,7 @@ fn has_integer_variant(pair: &ShaderPackPair, name_list: &[String]) -> bool {
 
 //==============================================================================
 /// 앞서 구운 꾸러미의 짝을 합치기.
-/// - 새로 굽지 않은 짝은 그대로 남는다. 새로 구운 짝은 새것이 이기고, 이번에 굽지 않은 표적은 되비추기 자료(자리 번호)가 같을 때만 앞의 것을 남긴다.
+/// - 새로 굽지 않은 짝은 그대로 남는다. 새로 구운 짝은 새것이 이기고, 이번에 굽지 않은 표적과 앞서 실은 파이프라인은 되비추기 자료(자리 번호)가 같을 때만 앞의 것을 남긴다.
 ///
 /// # 인자
 /// - `pack`: 앞서 구운 꾸러미.
@@ -507,6 +581,7 @@ pub fn merge_pack(pack: &ShaderPack, pair_list: &mut Vec<ShaderPackPair>) -> Res
 		if baked_pair.reflection == merged_pair.reflection {
 			let baked_targets: Vec<ShaderTarget> = baked_pair.code_list.iter().map(|code| code.target).collect();
 			baked_pair.code_list.extend(merged_pair.code_list.into_iter().filter(|code| !baked_targets.contains(&code.target)));
+			(baked_pair.pipelines, baked_pair.first_use) = (merged_pair.pipelines, merged_pair.first_use);
 		}
 	}
 	Ok(())

@@ -2803,7 +2803,7 @@ impl GlContext {
 			}
 			DeviceRoute::Installed(installed_device) => {
 				let program = installed_device.get_device().create_program(descriptor)?;
-				installed_device.get_draw_context().note_program_created(program);
+				installed_device.get_draw_context().note_program_created(program, descriptor);
 				program
 			}
 		};

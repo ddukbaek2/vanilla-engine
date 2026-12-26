@@ -7,6 +7,7 @@ pub mod bake;
 pub mod dxil;
 pub mod inspect;
 pub mod reflection;
+mod screenaxis;
 pub mod source;
 pub mod spirv;
 pub mod toolchain;

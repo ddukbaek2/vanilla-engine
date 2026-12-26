@@ -4,6 +4,7 @@
 //! - 꾸러미에 없으면 환경 변수 `VANILLA_SHADER_BAKER=<도구의 경로>` 가 가리키는 shaderbaker 를 불러 그 짝만 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남아 다음부터는 바로 읽는다.
 //!   도구가 구운 것보다 새것이면 다시 굽는다. 출시하는 게임에는 두 환경 변수가 없으므로 꾸러미만 본다.
 //!   도구가 부르는 프로그램(glslang, spirv-cross, DXIL 이면 dxc)은 PATH 에 있어야 하고, DXIL 의 정수 속성 변형은 vertexJoints 의 것만 생긴다. (--integer-attribute 는 꾸러미를 구울 때 준다)
+//! - 백엔드는 장치를 지을 때 is_build_ahead 를 보고, 켜져 있으면 list_packed 의 짝을 뒤 스레드에서 모두 짓기 시작한다. 게임은 set_build_ahead 로 끄고, 견줄 때는 환경 변수 `VANILLA_SHADER_BUILD_AHEAD=0` 으로 끈다.
 //! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더)
 //==============================================================================
 use super::record::write_program_sources;
@@ -32,11 +33,12 @@ pub struct ShaderPackLibrary {
 	pack_list: Vec<ShaderPack>,
 	baker_path: Option<PathBuf>,
 	cache_folder: PathBuf,
+	is_build_ahead: bool,
 }
 
 impl ShaderPackLibrary {
 	//==============================================================================
-	/// 생성. (꾸러미 없이, 그 자리에서 굽기는 환경 변수를 따른다)
+	/// 생성. (꾸러미 없이, 그 자리에서 굽기와 미리 짓기는 환경 변수를 따른다)
 	///
 	/// # 인자
 	/// - `target`: 찾을 표적.
@@ -46,7 +48,9 @@ impl ShaderPackLibrary {
 	//==============================================================================
 	pub fn new(target: ShaderTarget) -> ShaderPackLibrary {
 		let read_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
-		ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER"), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")))
+		let mut library = ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER"), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")));
+		library.is_build_ahead = std::env::var("VANILLA_SHADER_BUILD_AHEAD").map_or(true, |value| value != "0");
+		library
 	}
 
 	//==============================================================================
@@ -112,7 +116,29 @@ impl ShaderPackLibrary {
 	/// 빈 모음.
 	//==============================================================================
 	pub fn new_with_baker(target: ShaderTarget, baker_path: Option<PathBuf>, cache_folder: PathBuf) -> ShaderPackLibrary {
-		ShaderPackLibrary { target, pack_list: Vec::new(), baker_path, cache_folder }
+		ShaderPackLibrary { target, pack_list: Vec::new(), baker_path, cache_folder, is_build_ahead: true }
+	}
+
+	//==============================================================================
+	/// 꾸러미에 든 것을 장치를 지을 때부터 뒤에서 모두 미리 짓게 할지. (처음 값은 켬)
+	/// - 켜면 첫 화면이 뜨는 사이에 뒤 스레드가 셰이더와 적힌 파이프라인을 짓는다. 게임이 쓰지 않을 것까지 짓는다. 끄면 게임이 프로그램을 지을 때 그것만 뒤에서 짓는다.
+	/// - 셰이더가 아주 많은 게임이 메모리나 처음의 CPU 를 아낄 때 끈다. 엔진은 기기를 보고 바꾸지 않는다. 뒤에서 짓지 않는 백엔드는 보지 않는다.
+	///
+	/// # 인자
+	/// - `is_build_ahead`: 미리 짓게 하려면 true.
+	//==============================================================================
+	pub fn set_build_ahead(&mut self, is_build_ahead: bool) {
+		self.is_build_ahead = is_build_ahead;
+	}
+
+	//==============================================================================
+	/// 꾸러미에 든 것을 장치를 지을 때부터 모두 미리 짓는지. (백엔드가 묻는다)
+	///
+	/// # 돌려줌
+	/// set_build_ahead 로 정한 값.
+	//==============================================================================
+	pub fn is_build_ahead(&self) -> bool {
+		self.is_build_ahead
 	}
 
 	//==============================================================================
@@ -134,14 +160,12 @@ impl ShaderPackLibrary {
 	/// - `fragment_source`: 조각 셰이더의 글.
 	///
 	/// # 돌려줌
-	/// 짝. (code_list 에는 이 모음의 표적 하나만 든다) 없고 구울 수도 없으면 이름과 해시와 할 일을 담은 까닭, 꾸러미가 깨졌거나 도구가 굽지 못했으면 그 까닭.
+	/// 짝. (code_list 에는 이 모음의 표적 하나만 든다, MSL 이면 metallib 가 있을 때 그것도) 없고 구울 수도 없으면 이름과 해시와 할 일을 담은 까닭, 꾸러미가 깨졌거나 도구가 굽지 못했으면 그 까닭.
 	//==============================================================================
 	pub fn find(&self, label: &str, vertex_source: &str, fragment_source: &str) -> Result<ShaderPackPair, String> {
 		let (vertex_hash, fragment_hash) = (read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes()));
-		for pack in self.pack_list.iter().rev() {
-			if let Some(pair) = self.read_pack_pair(pack, &vertex_hash, &fragment_hash)? {
-				return Ok(pair);
-			}
+		if let Some(pair) = self.find_packed(&vertex_hash, &fragment_hash)? {
+			return Ok(pair);
 		}
 		let Some(baker_path) = &self.baker_path else {
 			return Err(format!(
@@ -161,6 +185,56 @@ impl ShaderPackLibrary {
 	}
 
 	//==============================================================================
+	/// 꾸러미에 든 짝을 해시로 찾기. (그 자리에서 굽지 않는다)
+	///
+	/// # 인자
+	/// - `vertex_hash`: 정점 글의 해시.
+	/// - `fragment_hash`: 조각 글의 해시.
+	///
+	/// # 돌려줌
+	/// 짝. (code_list 는 find 와 같다) 어느 꾸러미에도 이 표적이 없으면 None, 깨졌으면 까닭.
+	//==============================================================================
+	pub fn find_packed(&self, vertex_hash: &SourceHash, fragment_hash: &SourceHash) -> Result<Option<ShaderPackPair>, String> {
+		for pack in self.pack_list.iter().rev() {
+			if let Some(pair) = self.read_pack_pair(pack, vertex_hash, fragment_hash)? {
+				return Ok(Some(pair));
+			}
+		}
+		Ok(None)
+	}
+
+	//==============================================================================
+	/// 꾸러미들에 든 짝의 목록. (게임이 프로그램을 짓기 전에 백엔드가 모두 미리 지을 때 쓴다)
+	///
+	/// # 돌려줌
+	/// 이 모음의 표적이 든 짝마다의 정점과 조각 글의 해시. (적을 때 먼저 쓰인 것이 앞이고, 파이프라인이 적히지 않은 것이 뒤다. 이 차례로 지으면 첫 화면에 쓰는 것이 먼저 끝난다)
+	///
+	/// # 예제
+	/// 뒤 스레드에서 지을 짝 모두 읽기
+	/// ```rust
+	/// use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderPackPair};
+	///
+	/// fn read_all(library: &ShaderPackLibrary) -> Result<Vec<ShaderPackPair>, String> {
+	/// 	let mut pair_list = Vec::new();
+	/// 	for [vertex_hash, fragment_hash] in library.list_packed() {
+	/// 		pair_list.extend(library.find_packed(&vertex_hash, &fragment_hash)?);
+	/// 	}
+	/// 	Ok(pair_list)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn list_packed(&self) -> Vec<[SourceHash; 2]> {
+		// 뒤에 실은 꾸러미가 앞의 것을 덮는다. (쓰인 차례도 덮은 쪽을 본다)
+		let mut pair_table = std::collections::BTreeMap::new();
+		for entry in self.pack_list.iter().flat_map(ShaderPack::list_entries).filter(|entry| entry.target_list.contains(&self.target)) {
+			pair_table.insert([entry.vertex_hash, entry.fragment_hash], entry.first_use);
+		}
+		let mut pair_list: Vec<([SourceHash; 2], u32)> = pair_table.into_iter().collect();
+		pair_list.sort_by_key(|(_, first_use)| *first_use);
+		pair_list.into_iter().map(|(hashes, _)| hashes).collect()
+	}
+
+	//==============================================================================
 	/// 꾸러미 하나에서 이 표적의 짝 읽기. (짝이 있어도 이 표적을 굽지 않았으면 None)
 	//==============================================================================
 	fn read_pack_pair(&self, pack: &ShaderPack, vertex_hash: &SourceHash, fragment_hash: &SourceHash) -> Result<Option<ShaderPackPair>, String> {
@@ -170,7 +244,11 @@ impl ShaderPackLibrary {
 		let Some(code) = pack.read_code(entry, self.target)? else {
 			return Ok(None);
 		};
-		Ok(Some(ShaderPackPair { vertex_hash: *vertex_hash, fragment_hash: *fragment_hash, name: entry.name.clone(), reflection: pack.read_reflection(entry)?, code_list: vec![code] }))
+		let mut code_list = vec![code];
+		if self.target == ShaderTarget::Msl {
+			code_list.extend(pack.read_code(entry, ShaderTarget::Metallib)?);
+		}
+		Ok(Some(ShaderPackPair { vertex_hash: *vertex_hash, fragment_hash: *fragment_hash, name: entry.name.clone(), reflection: pack.read_reflection(entry)?, pipelines: pack.read_pipelines(entry)?, first_use: entry.first_use, code_list }))
 	}
 
 	//==============================================================================

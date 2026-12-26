@@ -3,7 +3,10 @@
 //! - 쓰고 읽은 것이 같은지, 깨지거나 잘리거나 모르는 판이면 까닭을 주는지, 같은 입력이 같은 바이트인지 본다.
 //! - 되비추기 자료의 물음(이름 찾기, 값 쓰기)이 GL 과 같은 답인지는 tools/shaderbaker/tests/reflection.rs 가 진짜 GL 과 견준다. 여기서는 규칙마다 하나씩 본다.
 //==============================================================================
+use super::pipeline::tests::create_pipeline;
+use super::record::{RecordedPipeline, write_recorded_pipeline};
 use super::*;
+use crate::core::graphicsdevice::{VertexAttribute, VertexFormat};
 
 //==============================================================================
 /// 해시 한 바이트로 정한 변형들. (정수로 받는 속성과 점, DXIL 이 아니면 없다)
@@ -53,6 +56,8 @@ fn create_pair(vertex_byte: u8, fragment_byte: u8, target_list: &[ShaderTarget])
 			outputs: vec![ShaderOutput { name: String::from("fragmentColor"), location: 0, value_type: float_type(1, 4), count: 1 }],
 			features: ShaderFeatures { writes_fragment_depth: vertex_byte == 1, uses_discard: true, writes_point_size: false, reads_point_coordinate: true, reads_vertex_index: false, reads_instance_index: true },
 		},
+		pipelines: Vec::new(),
+		first_use: u32::MAX,
 		code_list: target_list.iter().map(|target| ShaderCode { target: *target, vertex: format!("정점 {} {}", target.get_name(), vertex_byte).into_bytes(), fragment: format!("조각 {} {}", target.get_name(), fragment_byte).into_bytes(), variants: create_variants(vertex_byte, fragment_byte, *target) }).collect(),
 	}
 }
@@ -118,8 +123,8 @@ fn pack_is_read_back() {
 	assert_eq!(pack.read_code(entry, ShaderTarget::Dxil).expect("글").expect("표적").fragment, "조각 dxil 2".as_bytes());
 	assert_eq!(pack.read_code_size(entry, ShaderTarget::Dxil).expect("크기").0, ["정점 dxil 1", "조각 dxil 2", "정수 정점 1", "점 정점 1", "점 조각 2"].map(str::len).iter().sum::<usize>() as u64);
 	assert!(pack.find(&[1; 32], &[3; 32]).is_none());
-	// 되비추기 자료 셋 가운데 다른 것 둘과, 글 열둘 가운데 정점 글이 같은 두 짝이 나눠 쓰는 MSL 하나를 뺀 열하나와, DXIL 이 든 두 짝의 변형 셋씩.
-	assert_eq!(pack.block_list.len(), 2 + 11 + 6);
+	// 되비추기 자료 셋 가운데 다른 것 둘과, 글 열넷 가운데 정점 글이 같은 두 짝이 나눠 쓰는 MSL 하나를 뺀 열셋과, DXIL 이 든 두 짝의 변형 셋씩.
+	assert_eq!(pack.block_list.len(), 2 + 13 + 6);
 	drop(pack);
 	std::fs::remove_dir_all(&folder).expect("치우기");
 }
@@ -268,6 +273,89 @@ fn uniform_values_are_written() {
 }
 
 //==============================================================================
+/// 짝마다의 파이프라인이 그대로 돌아온다. (차례와 겹침이 달라도 같은 바이트, 적은 것이 없는 짝은 비었다)
+//==============================================================================
+#[test]
+fn pipelines_are_read_back() {
+	let (first, mut second) = (create_pipeline(), create_pipeline());
+	second.is_screen = true;
+	let mut pair_list = create_pair_list();
+	pair_list[1].pipelines = vec![second.clone(), first.clone()];
+	pair_list[1].first_use = 12;
+	let bytes = write_shader_pack("shaderbaker 시험", &pair_list);
+	pair_list[1].pipelines = vec![first.clone(), second.clone(), first.clone()];
+	assert_eq!(write_shader_pack("shaderbaker 시험", &pair_list), bytes);
+	let pack = ShaderPack::from_bytes(bytes).expect("열기");
+	let entry = pack.find(&[1; 32], &[7; 32]).expect("짝");
+	let pipelines = pack.read_pipelines(entry).expect("파이프라인");
+	assert!(entry.pipeline_count == 2 && entry.first_use == 12 && pipelines.len() == 2 && pipelines.contains(&first) && pipelines.contains(&second));
+	assert_eq!(pack.read_pair(entry).expect("짝").pipelines, pipelines);
+	let other_entry = pack.find(&[1; 32], &[2; 32]).expect("짝");
+	assert!(other_entry.pipeline_count == 0 && other_entry.first_use == u32::MAX && pack.read_pipelines(other_entry).expect("파이프라인").is_empty());
+}
+
+//==============================================================================
+/// 적은 파이프라인은 되비추기 자료로 구운 자리를 찾고, 셰이더가 읽지 않는 속성은 빠진다. 파일은 같은 것을 한 번만 쓴다.
+//==============================================================================
+#[test]
+fn recorded_pipelines_are_resolved() {
+	let attribute = |location: u32| VertexAttribute { location, buffer_slot: 0, format: VertexFormat::Float4, offset: location * 16 };
+	let value_type = |column_count: u8| ShaderValueType { component: ShaderComponent::Float, column_count, row_count: 4 };
+	let reflection = ShaderReflection {
+		attributes: vec![
+			ShaderAttribute { name: String::from("vertexPosition"), value_type: value_type(1), location: 4, source_location: None },
+			ShaderAttribute { name: String::from("instanceMatrix"), value_type: value_type(4), location: 0, source_location: None },
+		],
+		..ShaderReflection::default()
+	};
+	// 0 은 자리, 1 은 셰이더가 읽지 않는 것, 2 ~ 5 는 행렬의 열, 6 은 행렬 뒤의 읽지 않는 것이다.
+	let recorded = RecordedPipeline {
+		hashes: [[3; 32], [4; 32]],
+		first_use: 5,
+		pipeline: ShaderPipeline { attributes: (0..7).map(attribute).collect(), ..create_pipeline() },
+		attribute_names: [("vertexPosition", 0), ("vertexPosition", 1), ("instanceMatrix", 0), ("instanceMatrix", 1), ("instanceMatrix", 2), ("instanceMatrix", 3), ("instanceMatrix", 4)].map(|(name, column)| (String::from(name), column)).to_vec(),
+	};
+	let resolved = recorded.resolve(&reflection);
+	assert_eq!(resolved.attributes.iter().map(|attribute| (attribute.location, attribute.offset)).collect::<Vec<_>>(), [(0, 32), (1, 48), (2, 64), (3, 80), (4, 0)]);
+	assert_eq!((resolved.layouts, resolved.state, resolved.target), (recorded.pipeline.layouts.clone(), recorded.pipeline.state, recorded.pipeline.target));
+	assert!(recorded.resolve(&ShaderReflection::default()).attributes.is_empty());
+
+	let bytes = recorded.write_bytes().expect("쓰기");
+	assert_eq!(RecordedPipeline::read_bytes(&bytes).expect("읽기"), recorded);
+	assert!(RecordedPipeline::read_bytes(&bytes[..bytes.len() - 1]).is_err() && RecordedPipeline::read_bytes(b"#version 300 es").unwrap_err().contains("표시"));
+	let folder = TestFolder::create("pipeline");
+	let file_name = write_recorded_pipeline(&folder.path, &recorded).expect("적기");
+	assert_eq!(write_recorded_pipeline(&folder.path, &RecordedPipeline { first_use: 9, ..recorded.clone() }).expect("적기"), file_name, "쓰인 차례만 다른 것");
+	assert_eq!(RecordedPipeline::read_bytes(&std::fs::read(folder.path.join(&file_name)).expect("읽기")).expect("적은 것").first_use, 5, "먼저 적은 것이 남는다");
+	assert!(file_name.starts_with(&write_pair_file_name(&[3; 32], &[4; 32])) && file_name.ends_with(".pipeline"));
+	write_recorded_pipeline(&folder.path, &RecordedPipeline { pipeline: ShaderPipeline { is_screen: true, ..recorded.pipeline.clone() }, ..recorded }).expect("적기");
+	assert_eq!(folder.list_names().len(), 2);
+}
+
+//==============================================================================
+/// 꾸러미 모음이 든 짝을 늘어놓는다. (먼저 쓰인 것이 앞이고, 두 꾸러미에 든 짝은 뒤의 꾸러미 것 하나다) MSL 을 찾으면 metallib 도 함께 온다.
+//==============================================================================
+#[test]
+fn library_lists_packed_pairs() {
+	let mut library = library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, None, std::env::temp_dir());
+	assert!(library.list_packed().is_empty() && library.is_build_ahead());
+	library.set_build_ahead(false);
+	assert!(!library.is_build_ahead());
+	let mut drawn_pair = create_pair(9, 1, &[ShaderTarget::Msl]);
+	drawn_pair.pipelines = vec![create_pipeline()];
+	drawn_pair.first_use = 3;
+	let earlier_pair = ShaderPackPair { vertex_hash: [8; 32], first_use: 1, ..drawn_pair.clone() };
+	for pair_list in [vec![drawn_pair.clone(), create_pair(5, 5, &[ShaderTarget::Dxil])], vec![create_pair(1, 7, &[ShaderTarget::Msl]), create_pair(9, 1, &ShaderTarget::ALL)], vec![ShaderPackPair { vertex_hash: [7; 32], ..drawn_pair }, earlier_pair]] {
+		library.add_pack(ShaderPack::from_bytes(write_shader_pack("shaderbaker 시험", &pair_list)).expect("꾸러미"));
+	}
+	assert_eq!(library.list_packed(), [[[8; 32], [1; 32]], [[7; 32], [1; 32]], [[1; 32], [7; 32]], [[9; 32], [1; 32]]]);
+	let read_targets = |vertex_byte: u8, fragment_byte: u8| library.find_packed(&[vertex_byte; 32], &[fragment_byte; 32]).expect("찾기").map(|pair| (pair.pipelines.len(), pair.code_list.iter().map(|code| code.target).collect::<Vec<_>>()));
+	assert_eq!(read_targets(9, 1), Some((0, vec![ShaderTarget::Msl, ShaderTarget::Metallib])));
+	assert_eq!(read_targets(7, 1), Some((1, vec![ShaderTarget::Msl])));
+	assert_eq!((read_targets(5, 5), read_targets(3, 3)), (None, None));
+}
+
+//==============================================================================
 /// 시험마다의 빈 폴더. (놓이면 지운다)
 //==============================================================================
 struct TestFolder {
@@ -345,6 +433,32 @@ fn environment_variable_records_built_programs() {
 }
 
 //==============================================================================
+/// 끼운 장치로 그리면 고른 파이프라인도 적힌다. 속성은 이름으로 적히고, 같은 것은 여러 번 그려도, 다시 돌려도 파일 하나다. (맥, 다른 프로세스로 본다)
+//==============================================================================
+#[cfg(target_os = "macos")]
+#[test]
+fn environment_variable_records_drawn_pipelines() {
+	let folder = TestFolder::create("drawn");
+	let run = || {
+		let output = std::process::Command::new(std::env::current_exe().expect("시험 실행 파일")).args(["--exact", "core::graphicsdevice::drawpasstests::drawing_between_edits_matches_opengl"]).env("VANILLA_SHADER_RECORD_PATH", &folder.path).output().expect("시험 부르기");
+		assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&output.stdout));
+		assert!(!String::from_utf8_lossy(&output.stderr).contains("[셰이더 적기]"), "{}", String::from_utf8_lossy(&output.stderr));
+		folder.list_names()
+	};
+	let name_list = run();
+	let mut recorded_list: Vec<RecordedPipeline> = name_list.iter().filter(|name| name.ends_with(".pipeline")).map(|name| RecordedPipeline::read_bytes(&std::fs::read(folder.path.join(name)).expect("읽기")).expect(name)).collect();
+	assert!(!recorded_list.is_empty(), "{:?}", name_list);
+	recorded_list.sort_by_key(|recorded| recorded.first_use);
+	assert_eq!(recorded_list[0].first_use, 0, "장치마다 처음부터 센다");
+	for recorded in &recorded_list {
+		assert!(name_list.contains(&format!("{}.vert", write_pair_file_name(&recorded.hashes[0], &recorded.hashes[1]))));
+		assert!(recorded.pipeline.target.colors[0].is_some() && !recorded.pipeline.attributes.is_empty() && recorded.attribute_names.len() == recorded.pipeline.attributes.len());
+		assert!(recorded.attribute_names.contains(&(String::from("vertexPosition"), 0)), "{:?}", recorded.attribute_names);
+	}
+	assert_eq!(run(), name_list, "다시 돌려도 늘지 않는다");
+}
+
+//==============================================================================
 /// 두 글로 짝을 찾는다. 뒤에 실은 꾸러미가 먼저이고, 그 표적이 없는 꾸러미는 넘어가고, 어디에도 없으면 이름과 해시와 할 일을 말한다.
 //==============================================================================
 #[test]
@@ -363,7 +477,7 @@ fn library_finds_pairs_by_source() {
 	library.add_pack(create_pack("앞 꾸러미", &ShaderTarget::ALL));
 	library.add_pack(create_pack("다른 표적", &[ShaderTarget::Dxil]));
 	let pair = library.find("그림자", vertex_source, fragment_source).expect("찾기");
-	assert_eq!((pair.name.as_str(), pair.code_list.len(), pair.code_list[0].target), ("앞 꾸러미", 1, ShaderTarget::Msl));
+	assert_eq!((pair.name.as_str(), pair.code_list.iter().map(|code| code.target).collect::<Vec<_>>()), ("앞 꾸러미", vec![ShaderTarget::Msl, ShaderTarget::Metallib]));
 	assert_eq!(pair.reflection, create_pair(1, 2, &[]).reflection);
 	library.add_pack(create_pack("뒤 꾸러미", &[ShaderTarget::Msl]));
 	assert_eq!(library.find("그림자", vertex_source, fragment_source).expect("찾기").name, "뒤 꾸러미");

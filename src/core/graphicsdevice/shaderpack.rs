@@ -1,7 +1,8 @@
 //==============================================================================
 //! 구운 셰이더 꾸러미. (.shaderpack, 네이티브만)
-//! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 것(MSL, DXIL, SPIR-V)을 찾는다.
+//! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 것(MSL, metallib, DXIL, SPIR-V)을 찾는다.
 //!   꾸러미는 tools/shaderbaker 가 굽는다. 찾기와 그 자리에서 굽기는 shaderpack/library.rs, 무엇을 구울지 적기는 shaderpack/record.rs 다.
+//! - 짝마다 개발할 때 그 셰이더로 그린 파이프라인의 꼴(ShaderPipeline, shaderpack/pipeline.rs)도 싣는다. 백엔드가 그리기 전에 뒤에서 미리 지어, 처음 그리는 순간에 서지 않는다. 적은 것이 없는 짝은 그리는 순간에 짓는다.
 //! - 백엔드는 vanilla::graphicsdevice::shaderpack 으로 쓴다. 꾸러미를 쓰는 함수와 지은 셰이더를 적는 함수는 도구만 부르는 것이라 문서에 나오지 않는다.
 //!
 //! 파일의 꼴 (수는 모두 리틀 엔디언)
@@ -13,7 +14,7 @@
 //! 28  목록 (zlib)
 //! ..  덩어리들 (저마다 zlib, 내용이 같은 것은 하나만 둔다)
 //! ```
-//! - 목록: 도구의 판, 덩어리마다의 자리와 크기, 짝마다의 두 해시와 이름과 덩어리 번호(표적마다 두 단계와 변형들). 짝은 해시의 차례다.
+//! - 목록: 도구의 판, 덩어리마다의 자리와 크기, 짝마다의 두 해시와 이름과 덩어리 번호(되비추기 자료, 파이프라인의 꼴들, 표적마다 두 단계와 변형들). 짝은 해시의 차례다.
 //! - 열 때 머리와 목록만 읽고, 짝을 물을 때 그 덩어리만 푼다. 시각과 경로를 넣지 않아 같은 입력이면 바이트까지 같은 파일이 나온다.
 //!
 //! 묶는 자리 (표적이 달라도 같은 번호다)
@@ -26,6 +27,14 @@
 //! | MSL 2.3 | main0 | buffer(번호) | texture(번호), sampler(번호) | attribute(자리), 정점 버퍼는 30 번에서 내려가며 건다 | user(locn 자리) |
 //! | DXIL (셰이더 모델 6.0) | main | b 번호, 정점 space1, 조각 space3 | t 번호와 s 번호, 정점 space0, 조각 space2 | TEXCOORD 의 번호가 자리 (행렬은 의미의 이름이 `TEXCOORD자리_` 이고 번호가 열) | TEXCOORD 의 번호가 자리 |
 //! | SPIR-V 1.3 | main | binding 번호, 정점 set 1, 조각 set 3 | binding 번호, 정점 set 0, 조각 set 2 | location 자리 | location 자리 |
+//!
+//! 미리 컴파일한 Metal 셰이더 (metallib, 표적 ShaderTarget::Metallib)
+//! - 같은 짝의 MSL 을 애플의 컴파일러로 지은 것이다. 묶는 자리와 함수의 이름이 MSL 과 같다. 맥 11 부터 읽는다. 읽지 못하면 같이 든 MSL 로 짓는다. (metallib 가 들면 MSL 도 늘 든다)
+//! - 컴파일하는 선택은 글에서 정해진다. (read_msl_build_options) 도구와 백엔드가 같은 것을 써서 어느 쪽으로 지어도 같은 그림이 나온다.
+//!
+//! 화면에 바로 그리는 Metal 의 조각 셰이더
+//! - 화면의 첫 행은 위라, 렌더 판과 달리 y 의 방향이 반대다. 조각 셰이더가 y 의 방향을 읽는 것(gl_FragCoord, dFdy, gl_PointCoord)은 도구가 MSL 에 함수 상수 vanillaIsScreen(MSL_SCREEN_CONSTANT_INDEX 번, bool)을 더해 둔다. 거짓이면 판에 그릴 때, 참이면 화면에 그릴 때의 셈이다.
+//! - 그런 셰이더는 상수의 값을 정해 함수를 꺼내야 한다. (read_msl_screen_axis 가 글에 상수가 있는지와, 참일 때 화면의 높이를 버퍼 MSL_SCREEN_HEIGHT_BINDING 번에서 읽는지를 답한다)
 //!
 //! DirectX 12 의 뿌리 서명 (꾸러미에 없다, 백엔드가 되비추기 자료로 프로그램마다 짓는다)
 //! - 유니폼 블록: 단계마다 loose_blocks 의 binding 과 blocks 의 bindings 가 b 번호다. (정점 space1, 조각 space3)
@@ -57,7 +66,7 @@
 //! | 무엇 | 누가 맞추나 | 백엔드가 할 일 |
 //! |---|---|---|
 //! | 깊이의 범위 | 도구 | 뷰포트의 깊이를 0 ~ 1 로 둔다 |
-//! | gl_FragCoord | 저절로 같다 | 없다 |
+//! | gl_FragCoord | 저절로 같다 | 없다 (Metal 로 화면에 바로 그릴 때만 위의 함수 상수) |
 //! | dFdx, dFdy, fwidth | 저절로 같다 (첫 행이 아래라 부호가 뒤집히지 않는다) | 없다 |
 //! | gl_PointCoord, gl_PointSize | 도구 (y 를 1 에서 뺀다) | 없다. DXIL 은 본래 것이면 점이 한 화소이고 자리가 늘 (0.5, 0.5) 라, 점은 PointQuads 변형으로 그린다 |
 //! | 면의 감는 방향 | 백엔드 | 앞면의 방향을 RenderState 와 반대로 건다. (시계 반대 방향이 앞이면 Metal 은 MTLWindingClockwise) gl_FrontFacing 과 면 버리기가 같이 맞는다 |
@@ -67,25 +76,28 @@
 //! | gl_VertexID | DXIL 만 백엔드 | SV_VertexID 는 0 부터 세어, 색인 없이 first 가 0 이 아니게 그리면 GL 과 다르다. (엔진이 정점 번호로 그리는 것은 모두 0 부터다, 점의 변형은 상수로 맞춘다) |
 //==============================================================================
 use crate::core::graphicsdevice::{ProgramSampler, TextureShape, UniformValue};
+use pipeline::{read_pipeline_list, write_pipeline_list};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
 pub(crate) mod library;
+mod pipeline;
 #[doc(hidden)]
 pub mod record;
 #[cfg(test)]
 mod tests;
 
 pub use library::ShaderPackLibrary;
+pub use pipeline::ShaderPipeline;
 
 /// 꾸러미 파일의 표시. (글 파일로 다루다 줄바꿈이 바뀐 것도 여기서 드러난다)
 #[doc(hidden)]
 pub const SHADER_PACK_MARK: [u8; 8] = *b"VSPACK\r\n";
 /// 꾸러미 꼴의 판. (꼴이 바뀌면 올린다, 다른 판의 꾸러미는 다시 굽는다)
 #[doc(hidden)]
-pub const SHADER_PACK_VERSION: u32 = 2;
+pub const SHADER_PACK_VERSION: u32 = 3;
 /// 머리의 바이트. (표시, 판, 파일의 크기, 목록의 두 크기)
 const HEADER_BYTE_COUNT: usize = 28;
 /// 목록과 덩어리 하나의 푼 크기 한도. (깨진 수로 메모리를 잡지 않게)
@@ -100,6 +112,14 @@ pub const FRAGMENT_STAGE: usize = 1;
 pub const POINT_CONSTANT_BINDING: u32 = 0;
 /// 점의 변형이 받는 상수의 space. (유니폼 블록과 겹치지 않게 따로 둔다)
 pub const POINT_CONSTANT_SPACE: u32 = 4;
+/// 화면에 그리는지를 담는 MSL 의 함수 상수의 번호. (이름은 vanillaIsScreen, bool, 머리말의 '화면에 바로 그리는 Metal 의 조각 셰이더')
+pub const MSL_SCREEN_CONSTANT_INDEX: u32 = 0;
+/// 화면의 높이(화소, float 하나)를 거는 조각 단계의 버퍼 번호. (유니폼 블록은 0 부터 올라온다)
+pub const MSL_SCREEN_HEIGHT_BINDING: u32 = 30;
+/// MSL 의 함수 상수의 이름.
+const MSL_SCREEN_CONSTANT_NAME: &str = "vanillaIsScreen";
+/// MSL 에서 화면의 높이의 이름.
+const MSL_SCREEN_HEIGHT_NAME: &str = "vanillaScreenHeight";
 
 /// SHA-256 의 값.
 pub type SourceHash = [u8; 32];
@@ -221,6 +241,64 @@ pub fn write_whole_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 //==============================================================================
+/// MSL 을 컴파일하는 선택. (read_msl_build_options 의 답, 글로 짓는 백엔드와 metallib 를 짓는 도구가 같은 것을 쓴다)
+///
+/// # 예제
+/// 정점 셰이더는 셈의 차례를 지킨다
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, FRAGMENT_STAGE, VERTEX_STAGE};
+///
+/// assert!(read_msl_build_options(VERTEX_STAGE, "").is_math_strict);
+/// assert!(!read_msl_build_options(FRAGMENT_STAGE, "").is_math_strict);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MslBuildOptions {
+	/// 셈의 차례를 지키는지. (아니면 빠른 셈이다)
+	pub is_math_strict: bool,
+	/// `invariant` 로 적은 자리를 셰이더가 달라도 같은 값으로 내는지.
+	pub preserves_invariance: bool,
+}
+
+//==============================================================================
+/// 구운 MSL 을 컴파일하는 선택 읽기. (언어의 판은 MSL 2.3)
+/// - 정점 셰이더는 셈의 차례를 지키며 짓는다. 빠른 셈은 곱하기와 더하기를 합쳐 자리의 끝자리가 달라지고, 화소의 가운데에 걸린 모서리가 GL 과 다른 화소를 덮는다. (맥의 GL 도 정점은 차례를 지키고 조각은 빠르게 짓는다. 2D 장면 172 장에서 1 을 넘게 다른 화소가 한 개에서 0 이 됐다)
+///
+/// # 인자
+/// - `stage`: 단계. (VERTEX_STAGE, FRAGMENT_STAGE)
+/// - `source`: 구운 MSL.
+///
+/// # 돌려줌
+/// 선택.
+//==============================================================================
+pub fn read_msl_build_options(stage: usize, source: &str) -> MslBuildOptions {
+	MslBuildOptions { is_math_strict: stage == VERTEX_STAGE, preserves_invariance: source.contains("invariant") }
+}
+
+//==============================================================================
+/// 구운 MSL 이 화면의 축을 따로 보는지. (머리말의 '화면에 바로 그리는 Metal 의 조각 셰이더')
+///
+/// # 인자
+/// - `source`: 구운 MSL.
+///
+/// # 돌려줌
+/// 함수 상수가 있으면, 화면에 그릴 때 화면의 높이까지 읽는지. 없으면 None. (판과 화면이 같은 함수를 쓴다)
+///
+/// # 예제
+/// 화소의 자리를 읽는 셰이더
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::read_msl_screen_axis;
+///
+/// let source = "constant bool vanillaIsScreen [[function_constant(0)]];\nfragment float4 main0(constant float& vanillaScreenHeight [[buffer(30), function_constant(vanillaIsScreen)]])";
+/// assert_eq!(read_msl_screen_axis(source), Some(true));
+/// assert_eq!(read_msl_screen_axis("fragment float4 main0()"), None);
+/// ```
+//==============================================================================
+pub fn read_msl_screen_axis(source: &str) -> Option<bool> {
+	source.contains(MSL_SCREEN_CONSTANT_NAME).then(|| source.contains(MSL_SCREEN_HEIGHT_NAME))
+}
+
+//==============================================================================
 /// 옮긴 셰이더의 표적.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -231,23 +309,26 @@ pub enum ShaderTarget {
 	Dxil,
 	/// Vulkan 의 바이트. (SPIR-V 1.3)
 	Spirv,
+	/// 미리 컴파일한 Metal 의 라이브러리. (MSL 과 함께 든다, 머리말의 '미리 컴파일한 Metal 셰이더')
+	Metallib,
 }
 
 impl ShaderTarget {
 	/// 표적 모두.
-	pub const ALL: [ShaderTarget; 3] = [ShaderTarget::Msl, ShaderTarget::Dxil, ShaderTarget::Spirv];
+	pub const ALL: [ShaderTarget; 4] = [ShaderTarget::Msl, ShaderTarget::Dxil, ShaderTarget::Spirv, ShaderTarget::Metallib];
 
 	//==============================================================================
 	/// 이름. (도구의 --target 이 받는 것)
 	///
 	/// # 돌려줌
-	/// "msl", "dxil", "spirv" 가운데 하나.
+	/// "msl", "dxil", "spirv", "metallib" 가운데 하나.
 	//==============================================================================
 	pub fn get_name(self) -> &'static str {
 		match self {
 			ShaderTarget::Msl => "msl",
 			ShaderTarget::Dxil => "dxil",
 			ShaderTarget::Spirv => "spirv",
+			ShaderTarget::Metallib => "metallib",
 		}
 	}
 
@@ -268,10 +349,10 @@ impl ShaderTarget {
 	/// 셰이더의 함수 이름. (정점과 조각이 같다)
 	///
 	/// # 돌려줌
-	/// MSL 은 "main0", 나머지는 "main".
+	/// MSL 과 metallib 는 "main0", 나머지는 "main".
 	//==============================================================================
 	pub fn get_entry_name(self) -> &'static str {
-		if self == ShaderTarget::Msl { "main0" } else { "main" }
+		if matches!(self, ShaderTarget::Msl | ShaderTarget::Metallib) { "main0" } else { "main" }
 	}
 
 	//==============================================================================
@@ -786,7 +867,7 @@ pub struct ShaderVariant {
 }
 
 //==============================================================================
-/// 표적 하나로 옮긴 두 단계. (MSL 은 UTF-8 글, DXIL 은 담는 통째의 바이트, SPIR-V 는 리틀 엔디언 32 비트 낱말들)
+/// 표적 하나로 옮긴 두 단계. (MSL 은 UTF-8 글, DXIL 은 담는 통째의 바이트, SPIR-V 는 리틀 엔디언 32 비트 낱말들, metallib 는 단계마다 파일 하나의 바이트)
 ///
 /// # 예제
 /// MSL 의 글로 읽기
@@ -901,6 +982,10 @@ pub struct ShaderPackPair {
 	pub name: String,
 	/// 되비추기 자료.
 	pub reflection: ShaderReflection,
+	/// 이 짝으로 그린 파이프라인의 꼴들. (표적과 상관없다, 적은 것이 없으면 비었다)
+	pub pipelines: Vec<ShaderPipeline>,
+	/// 적은 실행에서 이 짝으로 처음 그린 차례. (작을수록 게임이 켜질 때 먼저 쓴다, 적은 것이 없으면 u32::MAX)
+	pub first_use: u32,
 	/// 옮긴 것들. (표적마다 하나)
 	pub code_list: Vec<ShaderCode>,
 }
@@ -928,6 +1013,12 @@ pub struct ShaderPackEntry {
 	pub name: String,
 	/// 든 표적. (표적의 차례)
 	pub target_list: Vec<ShaderTarget>,
+	/// 적힌 파이프라인의 수.
+	pub pipeline_count: u32,
+	/// 처음 그린 차례. (ShaderPackPair 의 것)
+	pub first_use: u32,
+	/// 파이프라인의 덩어리. (하나도 없으면 None)
+	pipeline_block: Option<u32>,
 	reflection_block: u32,
 	code_blocks: Vec<CodeBlocks>,
 }
@@ -1089,6 +1180,8 @@ impl ShaderPack {
 			let (vertex_hash, fragment_hash) = (reader.read_hash()?, reader.read_hash()?);
 			let name = reader.read_text()?;
 			let reflection_block = check_block(reader.read_u32()?)?;
+			let [pipeline_count, pipeline_block, first_use] = reader.read_option()?.unwrap_or([0, 0, u32::MAX]);
+			let pipeline_block = if pipeline_count > 0 { Some(check_block(pipeline_block)?) } else { None };
 			let (mut target_list, mut code_blocks) = (Vec::new(), Vec::new());
 			for _ in 0..reader.read_u8()? {
 				target_list.push(ShaderTarget::from_byte(reader.read_u8()?)?);
@@ -1108,7 +1201,7 @@ impl ShaderPack {
 			if entry_list.last().is_some_and(|last| (last.vertex_hash, last.fragment_hash) >= (vertex_hash, fragment_hash)) {
 				return Err(String::from("셰이더 꾸러미가 깨졌다. (짝의 차례가 어긋났다)"));
 			}
-			entry_list.push(ShaderPackEntry { vertex_hash, fragment_hash, name, target_list, reflection_block, code_blocks });
+			entry_list.push(ShaderPackEntry { vertex_hash, fragment_hash, name, target_list, pipeline_count, first_use, pipeline_block, reflection_block, code_blocks });
 		}
 		reader.finish()?;
 		Ok(ShaderPack { source, tool, data_offset, block_list, entry_list })
@@ -1162,6 +1255,19 @@ impl ShaderPack {
 	}
 
 	//==============================================================================
+	/// 짝으로 그린 파이프라인의 꼴들 읽기.
+	///
+	/// # 인자
+	/// - `entry`: 이 꾸러미의 목록에 있는 줄.
+	///
+	/// # 돌려줌
+	/// 꼴들. (적은 것이 없으면 비었다) 깨졌으면 까닭.
+	//==============================================================================
+	pub fn read_pipelines(&self, entry: &ShaderPackEntry) -> Result<Vec<ShaderPipeline>, String> {
+		entry.pipeline_block.map_or(Ok(Vec::new()), |block| read_pipeline_list(&self.read_block(block)?, entry.pipeline_count))
+	}
+
+	//==============================================================================
 	/// 짝의 옮긴 것 하나 읽기.
 	///
 	/// # 인자
@@ -1197,7 +1303,7 @@ impl ShaderPack {
 		for target in &entry.target_list {
 			code_list.extend(self.read_code(entry, *target)?);
 		}
-		Ok(ShaderPackPair { vertex_hash: entry.vertex_hash, fragment_hash: entry.fragment_hash, name: entry.name.clone(), reflection: self.read_reflection(entry)?, code_list })
+		Ok(ShaderPackPair { vertex_hash: entry.vertex_hash, fragment_hash: entry.fragment_hash, name: entry.name.clone(), reflection: self.read_reflection(entry)?, pipelines: self.read_pipelines(entry)?, first_use: entry.first_use, code_list })
 	}
 
 	//==============================================================================
@@ -1285,6 +1391,8 @@ pub fn write_shader_pack(tool: &str, pair_list: &[ShaderPackPair]) -> Vec<u8> {
 		entry_writer.bytes.extend_from_slice(&pair.fragment_hash);
 		entry_writer.write_text(&pair.name);
 		entry_writer.write_u32(add_block(write_reflection_bytes(&pair.reflection)));
+		let (pipeline_count, pipeline_bytes) = write_pipeline_list(&pair.pipelines).expect("판에 붙일 수 있는 형식의 파이프라인만 싣는다");
+		entry_writer.write_option((pipeline_count > 0).then(|| [pipeline_count, add_block(pipeline_bytes), pair.first_use]));
 		let code_table: BTreeMap<ShaderTarget, &ShaderCode> = pair.code_list.iter().map(|code| (code.target, code)).collect();
 		entry_writer.write_u8(code_table.len() as u8);
 		for (target, code) in code_table {

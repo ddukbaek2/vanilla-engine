@@ -447,7 +447,8 @@ pub trait GraphicsDevice {
 	/// 프로그램 짓기. (짓지 못하면 지은 것을 스스로 지우고 까닭을 준다)
 	/// - is_deferred 가 아니면 다 지어 결과까지 보고 돌아온다. is_deferred 면 맡기기만 하고 셰이더가 틀린 것도 알리지 않는다. finish_program 이 알린다.
 	/// - Metal 과 DirectX 12 의 백엔드는 두 글의 해시로 구운 꾸러미에서 찾는다. 없으면 여기서(맡기기면 finish_program 에서) 까닭을 준다.
-	///   맡기기는 셰이더의 마지막 컴파일을 뒤 스레드에 시작만 시킨다. (Metal 은 MTLDevice 의 newLibraryWithSource 에 끝났을 때 부를 것을 주는 꼴, DirectX 12 는 꾸러미의 DXIL 이 이미 지은 것이라 컴파일이 없고, 파이프라인을 작업 스레드에서 짓는다)
+	///   맡기기는 셰이더의 마지막 컴파일을 뒤 스레드에 시작만 시킨다. (Metal 은 MSL 이나 metallib 를 뒤 스레드에서 짓고, DirectX 12 는 꾸러미의 DXIL 이 이미 지은 것이라 컴파일이 없다)
+	///   맡기기든 아니든, 꾸러미에 그 짝으로 그린 파이프라인(ShaderPackPair::pipelines)이 적혀 있으면 뒤 스레드에서 짓기 시작한다. 처음 그리는 순간에 서지 않게 하는 것이고, 돌아올 때 끝나 있지 않아도 된다.
 	///
 	/// # 인자
 	/// - `descriptor`: 지을 프로그램.
@@ -459,6 +460,7 @@ pub trait GraphicsDevice {
 
 	//==============================================================================
 	/// 맡긴 짓기가 끝났는지. (기다리지 않는다, 잘 지었는지는 finish_program 이 알린다)
+	/// - 꾸러미에 적힌 파이프라인을 미리 짓는 백엔드는 그것까지 다 지어야 참이다. 로딩 동안 이 답을 기다린 게임(ShaderWarmer, ToonRenderer::prewarm_draw_queue 같은 것)이 처음 그릴 때 서지 않는다. 먼저 finish_program 을 부르면 셰이더만 기다린다.
 	/// - 맡기지 않았거나 이미 끝낸 프로그램이면 참이다. 뒤에서 짓지 못하는 장치(한도의 has_parallel_program_build 가 거짓)도 늘 참이라, 부르는 쪽은 기다리지 않고 finish_program 으로 간다.
 	/// - 참은 다시 거짓이 되지 않는다. 장치를 잃어 사라진 프로그램도 참이다. (finish_program 이 까닭을 준다)
 	///
@@ -568,6 +570,7 @@ pub trait GraphicsDevice {
 	//==============================================================================
 	/// 파이프라인 미리 짓기. (패스 밖에서 부른다, 짓지 못하면 다음 set_pipeline 이 까닭을 준다)
 	/// - OpenGL 은 그리는 순간의 상태로 그려 하는 일이 없다.
+	/// - 앞단은 부르지 않는다. 미리 짓기는 꾸러미에 적힌 파이프라인으로 백엔드가 스스로 한다. 장치를 직접 다루는 도구와 시험이 부른다.
 	/// - Metal 과 DirectX 12 의 백엔드는 뒤 스레드에 짓기를 맡기고 서술자를 열쇠로 넣어 둔다. (newRenderPipelineStateWithDescriptor 의 completionHandler 꼴, 작업 스레드의 CreateGraphicsPipelineState) 깊이와 스텐실은 Metal 에서 따로 짓는 MTLDepthStencilState 다.
 	///
 	/// # 인자
