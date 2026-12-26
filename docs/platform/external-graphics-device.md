@@ -2,7 +2,7 @@
 
 엔진 저장소를 고치지 않고 OpenGL 이 아닌 그래픽 API(Metal, DirectX 12, Vulkan, 기기 전용 API)로 vanilla-engine 을 그리게 하려는 사람이 읽는 글이다. 엔진 밖의 크레이트 하나가 `GraphicsDevice` 트레이트를 구현하고, 게임의 시작 파일이나 바깥 플랫폼이 그것을 엔진에 끼운다. 게임의 코드는 그대로다.
 
-보기가 둘 있다. 저장소의 `backends/metal` 은 이 트레이트를 맥의 Metal 로 모두 구현한 크레이트이고, `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
+보기가 둘 있다. 저장소의 `backends/metal` 은 이 트레이트를 맥의 Metal 로 모두 구현하고 창에 내는 크레이트이고(게임은 시작 파일에서 `vanilla_metal::install();` 한 줄을 부른다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
 
 ## 1. 언제 쓰는가
 
@@ -205,7 +205,7 @@ end_frame                                화면의 패스를 열었으니 화면
 
 - 깊이는 -1 ~ 1, 텍스처와 판의 첫 행은 아래다. 뷰포트, 가위, 옮기기, 읽기의 네모도 왼쪽 아래에서 잰다. GL 과 같다.
 - 구운 정점 셰이더가 깊이를 0 ~ 1 로 옮기고 y 를 뒤집어 둔다. 그래서 백엔드는 받은 네모를 그대로 쓰고, 뷰포트의 깊이를 0 ~ 1 로 두면 된다.
-- 백엔드가 맞출 것은 둘이다. 앞면의 감는 방향을 반대로 걸고, 화면에 낼 때 한 번 위아래를 돌린다.
+- 백엔드가 맞출 것은 둘이다. 앞면의 감는 방향을 반대로 걸고, 화면에 낼 때 한 번 위아래를 돌린다. 돌리지 않고 화면만 처음부터 위에서 아래로 그리는 길도 있다. (12 절 Metal)
 - `Rgba8UnormSrgb` 형식의 판은 셰이더가 낸 선형 값을 sRGB 로 바꿔 담고 섞기는 선형에서 한다. Metal 과 DirectX 12 는 형식이 그렇게 한다. 화면 판에는 이 형식을 쓰지 않는다.
 - 세 채널 형식과 24 비트 깊이가 없으면 네 채널(알파 1)과 32 비트 실수로 짓는다. `read_target_signature` 는 엔진이 청한 형식으로 답한다.
 - 빈 유닛을 읽으면 (0, 0, 0, 1) 이다. 깊이 텍스처를 견주지 않고 읽으면 r 만 뜻이 있다.
@@ -218,14 +218,15 @@ end_frame                                화면의 패스를 열었으니 화면
 - `write_buffer` 는 아직 도는 그리기가 읽는 버퍼에도 온다. 백엔드는 새 자리에 쓰고 다음 그리기부터 그 자리를 건다. `BufferUpdate::Cycled` 는 거의 언제나 다 읽은 자리라는 힌트이지 약속은 아니다.
 - 유니폼은 프로그램마다의 그림자 블록에 적어 두고, 바뀐 것만 그리기 앞에 고리 버퍼로 올린다.
 - 기다려도 되는 곳은 `begin_frame`, `read_target`, `read_buffer`, `finish_program`, `wait_idle` 이다. 다른 함수에서 GPU 를 기다리면 화면이 끊긴다.
+- 화면의 주사는 `end_frame` 의 끝, 명령을 내고 화면을 넘긴 뒤에 기다리는 것이 좋다. 엔진은 그 뒤에 창의 사건을 받고 다음 프레임을 열므로 입력이 기다린 만큼 낡지 않는다. `begin_frame` 에서 기다리면 이미 받은 입력을 들고 기다리게 된다. (OpenGL 의 버퍼 바꾸기도 프레임의 끝에서 기다린다)
 
 ## 9. 셰이더 꾸러미
 
 엔진과 게임의 셰이더는 GLSL ES 3.00 의 글이다. 백엔드는 글을 옮기지 않고, 미리 구운 꾸러미에서 두 글의 SHA-256 으로 옮긴 셰이더와 되비추기 자료를 찾는다. 굽는 도구는 `tools/shaderbaker` 다. ([TOOLS.md](../../tools/TOOLS.md) 의 shaderbaker 절)
 
 1. 게임을 OpenGL 로 돌려 짓는 셰이더를 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>`
-2. 굽는다. `shaderbaker <글 폴더> --output game.shaderpack --target dxil`
-3. 장치를 지을 때 싣는다.
+2. 굽는다. `shaderbaker <글 폴더> --output shaders.shaderpack --target dxil`
+3. 장치를 지을 때 싣는다. `ShaderPackLibrary::find_installed` 는 `VANILLA_SHADER_PACK=<파일>` 이나, 실행 파일의 폴더와 맥 앱 묶음의 Resources 와 지금 폴더의 `shaders.shaderpack` 을 찾아 싣고, 없으면 무엇을 해야 하는지 까닭으로 준다. 꾸러미가 게임의 파일 꼴에 들어 있으면 바이트로 연다.
 
 ```rust
 use vanilla::graphicsdevice::shaderpack::{ShaderPack, ShaderPackLibrary, ShaderTarget};
@@ -267,6 +268,8 @@ device.begin_frame([640, 360]).unwrap();
 
 같은 게임을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 한 번, 끼운 장치로 한 번 돌려 찍는다. (`VANILLA_CAPTURE_PATH`, `VANILLA_CAPTURE_FRAMES`) 창을 여는 것 말고는 같은 코드라, 다른 것은 백엔드의 몫이다. 장치만 보는 시험은 `backends/metal/tests` 처럼 같은 부름을 두 장치에 넣고 읽은 화소를 견준다.
 
+엔진의 예제로 견주려면 `backends/runexamples.sh <백엔드>` 를 쓴다. 저장소의 `backends` 아래에 둔 크레이트면 예제를 고치지 않고 `install()` 한 줄을 넣은 사본으로 모두 짓고, `--capture <폴더> <이름표>` 를 주면 숨긴 창에서 돌려 찍는다. 같은 실행 파일을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 돌리면 기준 그림이 나온다.
+
 ### 엔진 저장소의 확인
 
 `tools/checkexternalplatform.sh` 의 셋째와 넷째가 엔진 밖의 크레이트로 두 길을 모두 돌린다.
@@ -296,6 +299,10 @@ GPU 를 바꾸거나 드라이버가 다시 떠서 장치를 잃는 기기에서
 - `Uscaled16x4` 는 `MTLVertexFormatUShort4` 를 `float4` 속성에 걸면 된다.
 - 애플 실리콘은 24 비트 깊이가 없고, 시각을 명령 묶음의 처음과 끝에서만 찍는다. 재기가 패스를 끊는다.
 - 틀린 값에 오류를 주지 않고 프로세스를 멈추므로 한도와 범위를 먼저 본다. 검사 층은 `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`.
+- 화면을 첫 행이 아래인 텍스처에 그려 돌려 내면, 표본의 자리와 딱 겹친 모서리에서 어느 쪽 화소를 덮는지가 맥의 OpenGL 창과 위아래로 갈린다. `backends/metal` 은 화면만 높이가 음수인 뷰포트로 첫 행을 위로 그린다. 그러면 화면의 가위와 네모와 앞면의 방향, 화면을 읽고 옮기는 자리, 그리고 조각 셰이더의 `gl_FragCoord`, `dFdy`, `gl_PointCoord` 를 뒤집어야 한다.
+- CAMetalLayer 의 색 공간은 처음에 sRGB 다. OpenGL 창과 같은 색을 내려면 창의 것(`NSWindow.colorSpace`)을 적고, 창이 다른 화면으로 가면 다시 적는다.
+- 보이지 않는 창(`NSWindow.occlusionState`)에서는 `nextDrawable` 이 1 초씩 설 수 있다. 그런 프레임은 넘기지 않는다.
+- 화면의 표본과 깊이는 다음 프레임에 남지 않는다. 화면의 마지막 패스를 닫을 때 버리면 타일 메모리를 내려 적지 않는다. 마지막인지는 `end_frame` 에서야 알므로 끝내기를 미뤄 둔다.
 
 ### DirectX 12
 

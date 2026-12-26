@@ -81,7 +81,7 @@ impl ShaderPackLibrary {
 	//==============================================================================
 	/// 후보 가운데 처음 있는 꾸러미 싣기. (하나도 없는데 굽는 도구도 없으면 까닭)
 	//==============================================================================
-	fn add_first_pack(&mut self, candidate_list: &[PathBuf]) -> Result<(), String> {
+	pub(super) fn add_first_pack(&mut self, candidate_list: &[PathBuf]) -> Result<(), String> {
 		match candidate_list.iter().find(|path| path.is_file()) {
 			Some(path) => {
 				self.add_pack(ShaderPack::open(path)?);
@@ -195,7 +195,7 @@ impl ShaderPackLibrary {
 /// - `executable_path`: 실행 파일. (모르면 None)
 /// - `current_folder`: 지금 폴더. (모르면 None)
 //==============================================================================
-fn list_installed_paths(executable_path: Option<&Path>, current_folder: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn list_installed_paths(executable_path: Option<&Path>, current_folder: Option<&Path>) -> Vec<PathBuf> {
 	let executable_folder = executable_path.and_then(Path::parent);
 	// 맥의 앱 묶음은 실행 파일이 Contents/MacOS 에, 자원이 Contents/Resources 에 있다.
 	let resource_folder = executable_folder.filter(|folder| folder.ends_with("Contents/MacOS")).and_then(Path::parent).map(|folder| folder.join("Resources"));

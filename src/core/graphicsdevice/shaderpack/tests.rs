@@ -374,3 +374,36 @@ fn library_finds_pairs_by_source() {
 	let error_message = library.find("그림자", vertex_source, fragment_source).expect_err("없는 도구");
 	assert!(error_message.contains("없는/도구"), "{}", error_message);
 }
+
+//==============================================================================
+/// 게임과 함께 실린 꾸러미는 실행 파일의 폴더, 앱 묶음의 Resources, 지금 폴더의 차례로 찾고, 처음 있는 것만 싣는다. 하나도 없고 구울 수도 없으면 찾은 자리와 할 일을 말한다.
+//==============================================================================
+#[test]
+fn installed_packs_are_searched_in_order() {
+	use std::path::{Path, PathBuf};
+	let write_name = |path_list: Vec<PathBuf>| path_list.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect::<Vec<String>>();
+	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/Game.app/Contents/MacOS/game")), Some(Path::new("work")))), ["game/Game.app/Contents/MacOS/shaders.shaderpack", "game/Game.app/Contents/Resources/shaders.shaderpack", "work/shaders.shaderpack"]);
+	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/game.exe")), Some(Path::new("game")))), ["game/shaders.shaderpack"], "같은 자리는 한 번만 본다");
+	assert!(library::list_installed_paths(None, None).is_empty());
+
+	let folder = TestFolder::create("installed");
+	let source_list = [("정점 글", "조각 글")];
+	let write_pack = |name: &str| {
+		let pair = ShaderPackPair { vertex_hash: read_sha256(source_list[0].0.as_bytes()), fragment_hash: read_sha256(source_list[0].1.as_bytes()), name: String::from(name), ..create_pair(1, 2, &[ShaderTarget::Msl]) };
+		let path = folder.path.join(name);
+		std::fs::write(&path, write_shader_pack("shaderbaker 시험", &[pair])).expect("쓰기");
+		path
+	};
+	let candidate_list = [folder.path.join("없는 것"), write_pack("둘째"), write_pack("셋째")];
+	let mut library = library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, None, folder.path.clone());
+	library.add_first_pack(&candidate_list).expect("싣기");
+	assert_eq!(library.find("그림자", source_list[0].0, source_list[0].1).expect("찾기").name, "둘째");
+
+	let error_message = library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, None, folder.path.clone()).add_first_pack(&candidate_list[..1]).expect_err("없는 꾸러미");
+	for expected_text in ["없는 것", "shaders.shaderpack", "VANILLA_SHADER_PACK", "VANILLA_SHADER_RECORD_PATH", "VANILLA_SHADER_BAKER"] {
+		assert!(error_message.contains(expected_text), "'{}' 가 없다. {}", expected_text, error_message);
+	}
+	assert!(library::ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, Some(PathBuf::from("도구")), folder.path.clone()).add_first_pack(&candidate_list[..1]).is_ok(), "도구가 있으면 그 자리에서 굽는다");
+	std::fs::write(folder.path.join("깨진 것"), "아무것").expect("쓰기");
+	assert!(library.add_first_pack(&[folder.path.join("깨진 것")]).is_err());
+}

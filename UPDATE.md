@@ -15,6 +15,8 @@
   - 데스크탑: install_graphics_device 에 장치를 짓는 함수를 맡긴다. 창을 연 뒤 창 손잡이 NativeWindowHandle 과 화면의 크기, 배율, 수직 동기, 표본 수, 색 공간을 담은 GraphicsDeviceRequest 로 한 번 부른다. 짓지 못하면 까닭을 적고 OpenGL 로 그린다. 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl 이면 끼운 것을 쓰지 않는다.
   - 바깥 플랫폼: PlatformGraphicSource::Device 로 장치를 준다.
   - 이 모듈의 약속은 다른 공개 API 와 다르다. 판이 오르면 트레이트의 함수와 구조체의 칸이 늘 수 있고, 늘면 여기에 적는다. 백엔드는 같은 판의 엔진과 짝지어 쓴다.
+- 맥에서 게임을 Metal 로 그리는 크레이트 vanilla-engine-metal(backends/metal). 게임의 시작 파일에서 Engine::new 앞에 `vanilla_metal::install();` 한 줄을 부르면 창에 Metal 로 그린다. 부르지 않은 게임은 전처럼 OpenGL 이고, 기본은 여전히 OpenGL 이다. 게임의 코드는 그대로고, 화면의 크기와 배율과 색과 수직 동기와 멀티샘플도 전과 같다. 2D 는 OpenGL 과 채널마다 1 안에서 같다. 셰이더는 tools/shaderbaker 로 구운 `shaders.shaderpack` 을 실행 파일 옆(앱 묶음이면 Resources)에 두고, 개발 중에는 VANILLA_SHADER_BAKER 로 그 자리에서 굽는다. 꾸러미가 없거나 Metal 을 쓸 수 없으면 까닭을 적고 OpenGL 로 그린다.
+  - ShaderPackLibrary::find_installed: 게임과 함께 실린 꾸러미를 정해 둔 자리(VANILLA_SHADER_PACK=<파일>, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더)에서 찾아 싣는다. 백엔드를 짓는 사람이 쓴다.
 - 부호 없는 정수 유니폼(GlContext::uniform_1_u32 ~ uniform_4_u32 와 _slice)도 어느 그래픽 장치에서나 된다.
 - 데스크탑의 환경 변수 VANILLA_GRAPHICS_DEVICE=null: OpenGL 컨텍스트를 짓지 않고 아무것도 그리지 않는 장치로 게임을 돌린다. 창과 입력과 소리와 프레임은 그대로 돌고, 화면이나 렌더 타깃의 픽셀을 읽으면 0 이다. GPU 가 없는 기계에서 게임이 끝까지 도는지 볼 때 쓴다. 셰이더는 짓지 않으므로 셰이더가 맞는지는 알 수 없다. 찍기(VANILLA_CAPTURE_PATH)도 끝까지 돌고 빈 그림을 낸다.
 - 데스크탑의 환경 변수 VANILLA_GRAPHICS_DEVICE_CHECK=1: 엔진 밖에서 끼운 장치나 VANILLA_GRAPHICS_DEVICE 로 고른 장치(opengl-explicit 이나 null)에 엔진과 게임이 넘기는 것이 Metal 이나 DirectX 에서도 맞는지 보고, 어긋난 것을 자원과 셰이더의 이름과 함께 표준 오류에 적는다. 그리는 판의 텍스처를 같은 그리기에서 읽는 것, 버퍼 밖을 읽는 것, 셰이더와 맞지 않는 텍스처나 유니폼의 타입처럼 OpenGL 은 봐주지만 다른 그래픽 API 는 받지 않는 것이다. 검증용이라 느리고, 주지 않으면 하는 일이 없다.
