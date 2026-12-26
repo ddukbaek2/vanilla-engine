@@ -1,0 +1,23 @@
+[package]
+name = "vanilla-engine-testscenes"
+version = "0.4.4"
+description = "vanilla-engine 의 그래픽 백엔드들이 같이 쓰는 시험의 장면. 같은 부름을 장치에 넣고 그림을 모아, 맥의 OpenGL 로 뜬 기준과 견준다"
+edition = "2021"
+# 저작권자. (LICENSE 의 Copyright 줄과 같다)
+authors = ["vanillapunch"]
+license = "MIT"
+publish = false
+include = ["/src/**/*", "/fonts/*", "/LICENSE"]
+
+[lib]
+name = "testscenes"
+
+[dependencies]
+# 트레이트와 2D 그리기. (장면은 엔진의 공개 API 로만 그린다)
+vanilla-engine = { path = "../..", default-features = false }
+# 기준 그림 묶기. (엔진이 이미 쓰는 판)
+flate2 = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 기준을 뜰 OpenGL. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+glow = "0.18"

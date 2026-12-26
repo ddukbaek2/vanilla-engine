@@ -1,0 +1,24 @@
+[package]
+name = "vanilla-engine-directx12"
+version = "0.4.4"
+description = "vanilla-engine 의 DirectX 12 그래픽 장치. 엔진의 GraphicsDevice 트레이트를 윈도우의 DirectX 12 로 구현한다. 윈도우가 아닌 표적에서는 빈 크레이트다"
+edition = "2021"
+# 저작권자. (LICENSE 의 Copyright 줄과 같다)
+authors = ["vanillapunch"]
+license = "MIT"
+publish = false
+include = ["/src/**/*", "/shaders/*", "/LICENSE"]
+
+[lib]
+name = "vanilla_directx12"
+
+# 윈도우에서만 의존이 있다. (다른 표적에서는 빈 크레이트)
+[target.'cfg(target_os = "windows")'.dependencies]
+# 트레이트와 타입, 구운 셰이더 꾸러미. (엔진 라이브러리는 이 크레이트를 모른다. 엔진의 기능은 게임이 고르므로 기본 기능을 켜지 않는다)
+vanilla-engine = { path = "../..", default-features = false }
+# 윈도우의 DirectX 12. (엔진의 데스크탑이 이미 쓰는 windows 의 같은 판, 쓰는 기능만 켠다)
+windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# 백엔드들이 같이 쓰는 시험의 장면과 기준 그림.
+vanilla-engine-testscenes = { path = "../testscenes" }

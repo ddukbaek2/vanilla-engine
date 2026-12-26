@@ -3359,6 +3359,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanilla-engine-directx12"
+version = "0.4.4"
+dependencies = [
+ "vanilla-engine",
+ "vanilla-engine-testscenes",
+ "windows",
+]
+
+[[package]]
 name = "vanilla-engine-gdkpackage"
 version = "0.4.4"
 dependencies = [
@@ -3411,6 +3420,15 @@ dependencies = [
 name = "vanilla-engine-shaderbaker"
 version = "0.4.4"
 dependencies = [
+ "glow",
+ "vanilla-engine",
+]
+
+[[package]]
+name = "vanilla-engine-testscenes"
+version = "0.4.4"
+dependencies = [
+ "flate2",
  "glow",
  "vanilla-engine",
 ]
