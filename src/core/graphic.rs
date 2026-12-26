@@ -5973,7 +5973,7 @@ impl Graphic {
 
 	//==============================================================================
 	/// GPU 에 올리며 놓은 이미지의 CPU 픽셀을 텍스처에서 다시 읽어 되돌린다. (ShadowImage 굽기처럼 픽셀을 다시 읽어야 할 때)
-	/// - 픽셀이 남아 있으면 그대로 true. 올린 텍스처가 없거나 읽지 못하면 false.
+	/// - 픽셀이 남아 있으면 그대로 true. 올린 텍스처가 없으면(컨텍스트를 잃었다 되살린 뒤) 그림이 기억한 곳에서 다시 얻고, 그것도 없거나 읽지 못하면 false.
 	/// - 텍스처를 프레임버퍼에 붙여 읽고, 그 전에 걸려 있던 프레임버퍼로 되돌린다. (올린 그대로의 프리멀티플라이드 RGBA 가 나온다)
 	//==============================================================================
 	pub(crate) fn restore_image_pixels(&mut self, image: &Rc<Image>) -> bool {
@@ -5985,7 +5985,7 @@ impl Graphic {
 				texture
 			}
 			None => {
-				return false;
+				return image.reload_pixels();
 			}
 		};
 		self.flush_batch();
@@ -9056,8 +9056,8 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// WebGL 컨텍스트를 잃은 상태인지. (원본 isContextLost, 웹이 webglcontextlost 에서 참이 되고 엔진이 기본 자원을 다시 지은 뒤 거짓이 된다)
-	/// - 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다. 데스크탑은 컨텍스트를 잃지 않아 늘 false 다.
+	/// 그래픽 컨텍스트를 잃은 상태인지. (원본 isContextLost, 웹은 webglcontextlost 에서 참이 되고 엔진이 기본 자원을 다시 지은 뒤 거짓이 된다)
+	/// - 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다. 끼운 그래픽 장치(DirectX 12, Metal)로 도는 데스크탑도 장치를 잃으면 같고, OpenGL 로 도는 데스크탑은 늘 false 다.
 	///
 	/// # 돌려줌
 	/// 잃은 동안 true.
@@ -9246,14 +9246,13 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 컨텍스트 되살림에 기본 자원 다시 짓기. (원본 restoreContextResources, 웹 플랫폼이 webglcontextrestored 에서 부른다)
-	/// - 기본 셰이더, 버텍스 어레이, 흰 텍스처, 묶어 그리기, 파티클, 섞기 프로그램, 오프스크린 판, 그림 텍스처 캐시, 글자 캐시를 비우거나 다시 짓는다.
+	/// 컨텍스트 되살림에 기본 자원 다시 짓기. (원본 restoreContextResources, 웹 플랫폼의 webglcontextrestored 와, 잃은 그래픽 장치를 새것으로 바꾼 뒤에 부른다)
+	/// - 기본 셰이더, 버텍스 어레이, 흰 텍스처, 묶어 그리기, 파티클, 섞기 프로그램, 오프스크린 판, 그림 텍스처 캐시, 글자 아틀라스를 비우거나 다시 짓는다. (올린 글꼴은 남는다)
 	///   게임이 지은 GL 객체(툰 렌더러, 메시, 그림자 지도, 자기 셰이더, 렌더 타겟)는 엔진이 다시 못 짓는다. 게임이 Restored 에서 다시 짓는다.
 	///
 	/// # 돌려줌
 	/// 짓지 못하면 그 오류 글. (그리기는 멈춘 채)
 	//==============================================================================
-	#[cfg(target_arch = "wasm32")]
 	pub(crate) fn restore_context_resources(&mut self) -> Result<(), String> {
 		crate::core::glstatecache::reset(&self.gl);
 		self.forget_geometry();
@@ -9265,6 +9264,12 @@ impl Graphic {
 		self.vertex_array = vertex_array;
 		self.vertex_buffer = vertex_buffer;
 		self.white_texture = white_texture;
+		// 새 장치는 다른 GPU 일 수 있어 화면의 표본 수를 다시 읽는다. (웹은 앞과 같은 꼴로 되살아난다)
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&self.gl, glow::SAMPLES) }.max(0);
+			self.framebuffer_sample_state = -1;
+		}
 		self.shader_program_override = None;
 		self.shader_program_cache_table.clear();
 		self.uniform_location_program = None;
@@ -9293,7 +9298,7 @@ impl Graphic {
 		self.applied_viewport_height = 0;
 		self.image_texture_cache = ImageTextureCache::new();
 		self.dynamic_atlas = None;
-		self.text_string_texture_cache = TextStringTextureCache::new();
+		self.text_string_texture_cache.forget_textures();
 		self.clear_batch_textures();
 		self.apply_image_mipmap_bias(&self.shader_program);
 		if self.is_batching_enabled {
@@ -9305,7 +9310,6 @@ impl Graphic {
 	//==============================================================================
 	/// 기하 캐시와 남긴 묶음 잊기. (컨텍스트를 잃거나 되살릴 때, 원본 forgetGeometry)
 	//==============================================================================
-	#[cfg(target_arch = "wasm32")]
 	pub(crate) fn forget_geometry(&mut self) {
 		self.geometry_cache_generation += 1;
 		for retained_flush in self.batch_retained_flush_list.iter_mut() {
@@ -9319,7 +9323,6 @@ impl Graphic {
 	//==============================================================================
 	/// 컨텍스트를 잃었을 때 쌓인 묶음 비우기. (원본 webglcontextlost 핸들러, 잃은 동안 그리지 않으니 쌓인 것을 버린다)
 	//==============================================================================
-	#[cfg(target_arch = "wasm32")]
 	pub(crate) fn discard_batch_for_context_loss(&mut self) {
 		self.batch_vertex_count = 0;
 		self.clear_batch_textures();

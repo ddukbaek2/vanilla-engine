@@ -12,7 +12,7 @@ use crate::core::graphicsdevice::shaderpack::{ShaderReflection, ShaderUniformLoc
 use crate::core::graphicsdevice::shadertext;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
@@ -111,6 +111,8 @@ pub struct NullDevice {
 	limits: DeviceLimits,
 	screen_signature: TargetSignature,
 	memory: RefCell<NullMemory>,
+	/// 일부러 잃게 했는지. (lose_device, 되살리는 길을 GPU 없이 돌려 볼 때)
+	is_lost: Cell<bool>,
 }
 
 impl NullDevice {
@@ -148,6 +150,7 @@ impl NullDevice {
 			},
 			screen_signature,
 			memory: RefCell::new(NullMemory::default()),
+			is_lost: Cell::new(false),
 		}
 	}
 }
@@ -397,11 +400,16 @@ impl GraphicsDevice for NullDevice {
 	}
 
 	fn begin_frame(&self, _screen_size: [u32; 2]) -> Result<(), DeviceError> {
-		Ok(())
+		if self.is_lost.get() { Err(DeviceError::DeviceLost) } else { Ok(()) }
 	}
 
 	fn end_frame(&self) -> Result<(), DeviceError> {
-		Ok(())
+		if self.is_lost.get() { Err(DeviceError::DeviceLost) } else { Ok(()) }
+	}
+
+	fn lose_device(&self) -> bool {
+		self.is_lost.set(true);
+		true
 	}
 
 	fn flush(&self) {

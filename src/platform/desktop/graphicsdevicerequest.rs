@@ -1,8 +1,9 @@
 //==============================================================================
 //! 데스크탑의 창에 그래픽 장치 끼우기.
-//! - 엔진 밖의 크레이트가 지은 장치(GraphicsDevice)를 OpenGL 대신 쓰게 한다. install_graphics_device 로 짓는 함수를 맡겨 두면, 엔진이 창을 연 뒤 그 창을 담은 GraphicsDeviceRequest 로 한 번 부른다.
+//! - 엔진 밖의 크레이트가 지은 장치(GraphicsDevice)를 OpenGL 대신 쓰게 한다. install_graphics_device 로 짓는 함수를 맡겨 두면, 엔진이 창을 연 뒤 그 창을 담은 GraphicsDeviceRequest 로 부른다.
+//! - 도는 중에 장치를 잃으면(DeviceError::DeviceLost) 엔진이 잃은 장치를 버리고 같은 창으로 그 함수를 다시 부른다. 드라이버를 까는 동안처럼 지어지지 않으면 사이를 두고 또 부른다. (platform/nativeframe.rs 의 recover_device)
 //! - 창은 OpenGL 의 컨텍스트 없이 열린다. 화면 판을 짓고 넘기는 일은 장치가 한다. (begin_frame 이 화면의 크기를 주고, end_frame 이 넘긴다)
-//! - 짓는 함수가 실패하거나 지은 장치로 엔진의 기본 자원을 짓지 못하면, 까닭을 표준 오류에 적고 창을 새로 열어 OpenGL 로 그린다.
+//! - 처음 지을 때 함수가 실패하거나 지은 장치로 엔진의 기본 자원을 짓지 못하면, 까닭을 표준 오류에 적고 창을 새로 열어 OpenGL 로 그린다. 맡긴 함수는 버린다.
 //! - 환경 변수 VANILLA_GRAPHICS_DEVICE 가 이긴다. opengl 이면 끼운 것이 있어도 OpenGL 이고, opengl-explicit 과 null 도 끼운 것을 쓰지 않는다. 값이 없을 때 끼운 것을 쓴다.
 //! - VANILLA_GRAPHICS_DEVICE_CHECK=1 이면 끼운 장치도 검사 장치(CheckDevice)로 감싼다.
 //! - 자세한 것은 docs/platform/external-graphics-device.md 에 있다.
@@ -15,16 +16,16 @@ use std::ffi::c_void;
 use winit::window::Window;
 
 /// 장치를 짓는 함수. (install_graphics_device 가 맡아 두는 꼴)
-type GraphicsDeviceFactory = Box<dyn FnOnce(&GraphicsDeviceRequest) -> Result<Box<dyn GraphicsDevice>, String>>;
+type GraphicsDeviceFactory = Box<dyn FnMut(&GraphicsDeviceRequest) -> Result<Box<dyn GraphicsDevice>, String>>;
 
 thread_local! {
-	/// 맡아 둔 함수. (끼운 스레드에서만 보이고, 한 번 부르면 비운다)
+	/// 맡아 둔 함수. (끼운 스레드에서만 보인다, 처음 부를 때 짓지 못하면 비운다)
 	static GRAPHICS_DEVICE_FACTORY: RefCell<Option<GraphicsDeviceFactory>> = const { RefCell::new(None) };
 }
 
 //==============================================================================
 /// 운영체제의 창 손잡이. (장치가 화면 판을 창에 붙일 때 쓴다, 가공하지 않은 포인터다)
-/// - 창은 엔진이 쥐고 있고, 장치가 살아 있는 동안 살아 있다. 장치는 이 손잡이를 지우거나 닫지 않는다.
+/// - 창은 엔진이 쥐고 있고, 장치가 살아 있는 동안 살아 있다. 장치는 이 손잡이를 지우거나 닫지 않는다. 장치를 버리면 창에 붙인 화면 판이 떨어져, 다음에 지은 장치가 같은 창에 붙을 수 있어야 한다.
 /// - 새 운영체제가 늘면 값이 늘 수 있으니, 모르는 것은 `_` 로 받아 까닭을 준다.
 ///
 /// # 예제
@@ -108,7 +109,7 @@ pub struct GraphicsDeviceRequest {
 	/// 수직 동기를 쓸지. (EngineConfiguration::use_vertical_sync, 실행 중에 바뀌지 않는다)
 	/// - 켜면 장치가 화면을 넘길 때나 다음 프레임을 열 때 화면의 주사를 기다린다. 끄면 기다리지 않는다.
 	pub use_vertical_sync: bool,
-	/// 바라는 화면의 표본 수. (품질 항목 screen_msaa_sample_count 의 처음 값, 2 보다 작으면 멀티샘플을 바라지 않는 것)
+	/// 바라는 화면의 표본 수. (품질 항목 screen_msaa_sample_count 의 처음 값, 2 보다 작으면 멀티샘플을 바라지 않는 것, 잃은 장치를 다시 지을 때도 처음과 같은 값이다)
 	/// - 그대로 따르지 않아도 된다. 실제로 지은 수는 `GraphicsDevice::read_target_signature` 에 None 을 주었을 때 답한다.
 	pub sample_count: u32,
 	/// 3D 색 공간. (EngineConfiguration::color_space)
@@ -118,8 +119,10 @@ pub struct GraphicsDeviceRequest {
 
 //==============================================================================
 /// 그래픽 장치 끼우기. (Engine::new 보다 먼저, 같은 스레드에서 한 번 부른다, 데스크탑에만 있다)
-/// - 맡긴 함수는 창이 지어진 뒤 한 번 불린다. 창이 주 스레드에서만 지어지므로 주 스레드에서 부른다. 앞에 맡긴 것이 있으면 그것을 버린다.
-/// - 함수가 Err 를 주면 까닭을 표준 오류에 적고 OpenGL 로 그린다. 그 기계에서도 게임이 돈다.
+/// - 맡긴 함수는 창이 지어진 뒤 불린다. 창이 주 스레드에서만 지어지므로 주 스레드에서 부른다. 앞에 맡긴 것이 있으면 그것을 버린다.
+/// - 처음 부를 때 함수가 Err 를 주면 까닭을 표준 오류에 적고 OpenGL 로 그린다. 그 기계에서도 게임이 돈다.
+/// - 도는 중에 장치를 잃으면(드라이버를 새로 깔거나 GPU 가 재설정되거나 외장 GPU 를 뽑았을 때) 엔진이 잃은 장치를 버리고 같은 창으로 이 함수를 다시 부른다. 그래서 여러 번 불려도 되는 함수라야 한다. 이때의 Err 는 아직 되지 않는다는 뜻이고, 엔진이 1 초마다 다시 부른다.
+///   게임은 웹에서처럼 Engine::add_graphic_context_event_listener 로 Lost 와 Restored 를 듣고, 스스로 지은 자원을 Restored 에서 다시 짓는다.
 /// - 환경 변수 VANILLA_GRAPHICS_DEVICE 가 opengl 이면 맡긴 것을 쓰지 않는다. (그림을 견줄 때)
 /// - 바깥 플랫폼(cfg vanilla_external_platform)에서는 `PlatformGraphicSource::Device` 로 준다. 웹에는 없다.
 ///
@@ -152,7 +155,7 @@ pub struct GraphicsDeviceRequest {
 /// engine.run(Box::new(MainScene { scene_base: SceneBase::new() })).unwrap();
 /// ```
 //==============================================================================
-pub fn install_graphics_device(factory: impl FnOnce(&GraphicsDeviceRequest) -> Result<Box<dyn GraphicsDevice>, String> + 'static) {
+pub fn install_graphics_device(factory: impl FnMut(&GraphicsDeviceRequest) -> Result<Box<dyn GraphicsDevice>, String> + 'static) {
 	GRAPHICS_DEVICE_FACTORY.with(|factory_slot| {
 		*factory_slot.borrow_mut() = Some(Box::new(factory));
 	});
@@ -166,7 +169,7 @@ pub(super) fn has_graphics_device_factory() -> bool {
 }
 
 //==============================================================================
-/// 맡아 둔 함수로 장치 짓기. (한 번 부르면 함수는 사라진다)
+/// 맡아 둔 함수로 장치 짓기. (함수는 남겨 두어, 장치를 잃으면 다시 부른다)
 ///
 /// # 인자
 /// - `window`: 화면 판을 붙일 창.
@@ -178,10 +181,8 @@ pub(super) fn has_graphics_device_factory() -> bool {
 /// 지은 장치. 맡아 둔 것이 없거나, 창의 손잡이를 모르거나, 함수가 짓지 못했으면 까닭.
 //==============================================================================
 pub(super) fn create_requested_device(window: &Window, use_vertical_sync: bool, sample_count: u32, color_space: ColorSpace) -> Result<Box<dyn GraphicsDevice>, String> {
-	// 함수 안에서 다시 맡겨도 되게 먼저 꺼낸다.
-	let factory = GRAPHICS_DEVICE_FACTORY.with(|factory_slot| factory_slot.borrow_mut().take()).ok_or_else(|| String::from("끼울 그래픽 장치가 없습니다. install_graphics_device 에 준 함수는 한 번만 불리므로, 엔진을 다시 지을 때는 다시 부릅니다."))?;
 	let screen_size = window.inner_size();
-	factory(&GraphicsDeviceRequest {
+	call_factory(&GraphicsDeviceRequest {
 		window_handle: read_native_window_handle(window)?,
 		screen_size: [screen_size.width.max(1), screen_size.height.max(1)],
 		scale_factor: window.scale_factor(),
@@ -189,6 +190,26 @@ pub(super) fn create_requested_device(window: &Window, use_vertical_sync: bool, 
 		sample_count,
 		color_space,
 	})
+}
+
+//==============================================================================
+/// 맡아 둔 함수 부르기. (함수 안에서 새로 맡겼으면 새것이 남는다)
+//==============================================================================
+fn call_factory(request: &GraphicsDeviceRequest) -> Result<Box<dyn GraphicsDevice>, String> {
+	// 함수 안에서 다시 맡겨도 되게 먼저 꺼낸다.
+	let mut factory = GRAPHICS_DEVICE_FACTORY.with(|factory_slot| factory_slot.borrow_mut().take()).ok_or_else(|| String::from("끼울 그래픽 장치가 없습니다. install_graphics_device 로 짓는 함수를 맡깁니다."))?;
+	let result = factory(request);
+	GRAPHICS_DEVICE_FACTORY.with(|factory_slot| {
+		factory_slot.borrow_mut().get_or_insert(factory);
+	});
+	result
+}
+
+//==============================================================================
+/// 맡아 둔 함수 버리기. (처음 지을 때 되지 않아 OpenGL 로 물러설 때, 같은 까닭을 되풀이하지 않게)
+//==============================================================================
+pub(super) fn forget_graphics_device_factory() {
+	GRAPHICS_DEVICE_FACTORY.with(|factory_slot| *factory_slot.borrow_mut() = None);
 }
 
 //==============================================================================
@@ -254,17 +275,30 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 맡긴 함수는 뒤에 맡긴 것이 앞의 것을 덮고, 스레드마다 따로다.
+	/// 맡긴 함수는 뒤에 맡긴 것이 앞의 것을 덮고, 여러 번 불리고, 스레드마다 따로다.
 	//==============================================================================
 	#[test]
 	fn factories_belong_to_their_thread() {
 		assert!(!has_graphics_device_factory());
 		install_graphics_device(|_| Err(String::from("앞의 것")));
-		install_graphics_device(|_| Err(String::from("뒤의 것")));
+		let mut call_count = 0;
+		install_graphics_device(move |_| {
+			call_count += 1;
+			Err(format!("뒤의 것 {}", call_count))
+		});
 		assert!(has_graphics_device_factory());
 		std::thread::spawn(|| assert!(!has_graphics_device_factory())).join().unwrap();
 		let request = GraphicsDeviceRequest { window_handle: NativeWindowHandle::MacOs { view: std::ptr::null_mut() }, screen_size: [1, 1], scale_factor: 1.0, use_vertical_sync: true, sample_count: 0, color_space: ColorSpace::Gamma };
-		let factory = GRAPHICS_DEVICE_FACTORY.with(|factory_slot| factory_slot.borrow_mut().take()).unwrap();
-		assert_eq!(factory(&request).err().as_deref(), Some("뒤의 것"));
+		assert_eq!(call_factory(&request).err().as_deref(), Some("뒤의 것 1"));
+		assert_eq!(call_factory(&request).err().as_deref(), Some("뒤의 것 2"), "장치를 잃으면 같은 함수를 다시 부른다");
+		// 함수 안에서 새로 맡기면 다음부터 새것이다.
+		install_graphics_device(|_| {
+			install_graphics_device(|_| Err(String::from("새것")));
+			Err(String::from("앞의 것"))
+		});
+		assert_eq!(call_factory(&request).err().as_deref(), Some("앞의 것"));
+		assert_eq!(call_factory(&request).err().as_deref(), Some("새것"));
+		forget_graphics_device_factory();
+		assert!(!has_graphics_device_factory() && call_factory(&request).is_err());
 	}
 }

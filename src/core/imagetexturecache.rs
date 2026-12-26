@@ -33,6 +33,14 @@ pub(crate) fn register_pixel_read_context(gl: &Rc<GlContext>) {
 }
 
 //==============================================================================
+/// 지금 Graphic 의 컨텍스트를 잃을 수 있는지. (읽어 들인 그림의 바이트를 남겨 둘지 정한다, Graphic 이 없으면 거짓)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_lose_registered_context() -> bool {
+	PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade()).is_some_and(|gl| gl.can_lose_context())
+}
+
+//==============================================================================
 /// GL 컨텍스트의 약한 손잡이 찾기. (Graphic 을 받지 않는 곳에서 GL 자원을 지울 때 쥔다)
 /// - ScreenEffect, HeatHazeEffect 가 처음 GL 자원을 만들 때 쥐고, destroy 와 Drop 에서 올려 지운다.
 ///   Graphic 이 사라졌으면 손잡이를 올릴 수 없고, 그 컨텍스트의 GL 자원도 같이 사라졌으므로 지울 것이 없다.
@@ -77,37 +85,21 @@ pub(crate) fn read_texture_pixels(gl: &GlContext, texture: GlTexture, width: u32
 
 //==============================================================================
 /// GPU 에 올리며 놓은 그림의 CPU 픽셀을 그림이 기억한 텍스처에서 되읽어 되돌린다. (픽셀이 있으면 그대로 true)
+/// - 컨텍스트를 잃어 텍스처가 사라졌으면 그림이 기억한 곳(파일, 바이트, 남긴 픽셀)에서 다시 얻는다. (Image::reload_pixels)
 /// - 올린 적이 없거나, Graphic 이 없거나, 읽지 못하면 false. 되돌린 픽셀은 그림이 계속 든다. (다음에 또 되읽지 않는다)
 //==============================================================================
 pub(crate) fn restore_image_pixels_from_texture(image: &Image) -> bool {
 	if image.has_pixels() {
 		return true;
 	}
-	let texture = match image.get_uploaded_texture() {
-		Some(texture) => {
-			texture
-		}
-		None => {
-			return false;
-		}
-	};
-	let gl = match PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade()) {
-		Some(gl) => {
-			gl
-		}
-		None => {
-			return false;
-		}
-	};
-	match read_texture_pixels(&gl, texture, image.get_width(), image.get_height()) {
-		Some(pixels) => {
+	let gl = PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade());
+	if let (Some(texture), Some(gl)) = (image.get_uploaded_texture(), gl) {
+		if let Some(pixels) = read_texture_pixels(&gl, texture, image.get_width(), image.get_height()) {
 			image.restore_pixels(pixels);
-			true
-		}
-		None => {
-			false
+			return true;
 		}
 	}
+	image.reload_pixels()
 }
 
 struct ImageTextureEntry {
@@ -275,7 +267,7 @@ impl ImageTextureCache {
 		}).ok()?;
 		drop(pixels);
 		gl.generate_device_texture_mipmap(texture);
-		image.release_pixels(texture);
+		image.release_pixels(texture, gl.can_lose_context());
 		self.entry_table.insert(instance_id, ImageTextureEntry {
 			image: Rc::downgrade(image),
 			texture,
@@ -305,7 +297,7 @@ impl ImageTextureCache {
 					None
 				}
 			};
-			image.release_compressed_texture();
+			image.release_compressed_texture(gl.can_lose_context());
 			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, level_count, is_smoothing, is_mipmap });
 		}
 		let entry = self.compressed_entry_table.get_mut(&instance_id)?;
@@ -941,7 +933,7 @@ mod tests {
 	fn released_pixels_are_not_complete() {
 		let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
 		assert!(has_complete_pixels(&image));
-		image.release_pixels(glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name")));
+		image.release_pixels(glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name")), false);
 		assert!(!has_complete_pixels(&image));
 		assert!(!restore_image_pixels_from_texture(&image));
 		assert!(!has_complete_pixels(&image));

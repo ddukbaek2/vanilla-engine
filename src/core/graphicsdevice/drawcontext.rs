@@ -10,6 +10,8 @@
 //!   - 아직 읽지 않은 텍스처에 쓰는 것과 버퍼 쓰기와 유니폼 쓰기와 GPU 시간 재기는 패스를 끊지 않고 패스 안에서 부른다.
 //! - 판 전체를 막는 것 없이 비우면 적어 두었다가(PendingClear) 비우며 열기로 합친다. 가위나 마스크가 걸렸거나 이미 연 패스면 clear_rect 다. 적어 둔 것은 다른 판에 그리거나, 그 판을 읽거나 고치거나, 프레임이 끝날 때 패스를 열고 닫아 낸다.
 //! - 프레임은 플랫폼의 프레임 고리가 열고 닫는다. 그 밖에서 그리면(첫 프레임 앞의 init, 프레임 사이) 그 자리에서 열고, 그 프레임은 다음 프레임의 앞부분이 된다.
+//! - 장치를 잃으면(DeviceError::DeviceLost) 멈추지 않고 웹에서 컨텍스트를 잃은 것과 같은 상태가 된다. (GlContext::is_context_lost) 새 장치를 끼울 때까지 모든 부름이 아무 일도 하지 않고, 끼우면 앞단의 기억을 GL 의 처음 값으로 되돌린다. 잃은 동안과 그 뒤의 옛 손잡이는 장치 자리(replaceabledevice.rs)가 거른다.
+//!   되살린 뒤에는 게임이 옛 자원과 새 자원을 섞어 그릴 수 있다. 그래서 묶이지 않은 채 남은 것끼리 맞지 않는 그리기는 GL 의 INVALID_OPERATION 처럼 버리고, 까닭은 한 번만 적는다. (InstalledDevice::drop_mismatched)
 //! - 그리는 판의 텍스처를 그 그리기가 읽는 것(되먹임)은 GL 에서도 결과가 정해지지 않는다. 막지 않고, 검사 장치(checkdevice.rs)가 찾는다. 무엇이 되먹임인지는 GraphicsDevice::begin_pass 의 설명에 있다.
 //!
 //! # 장치가 받는 차례 (Metal 과 DirectX 12 의 백엔드를 지을 때)
@@ -39,6 +41,8 @@ use crate::core::glstatecache::{self, installed, GlUniformBlockBinding};
 use crate::core::graphic::GlUniformLocation;
 use crate::core::graphicsdevice::gldevice::{edit_sampler, HandleHasher};
 use crate::core::graphicsdevice::glrenderstate::{read_draw_state, DrawState};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::graphicsdevice::replaceabledevice::ReplaceableDevice;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::graphicsdevice::shaderpack::record::PipelineRecorder;
 use crate::core::graphicsdevice::types::*;
@@ -79,14 +83,31 @@ type TextureChoice = (Option<TextureHandle>, Option<SamplerHandle>);
 /// 유니폼 블록 하나에 넘긴 장치의 버퍼와 구간.
 type UniformBlockChoice = (BufferHandle, Option<(usize, usize)>);
 
+/// 장치를 드는 것. (웹에는 끼운 장치가 없어 갈아 끼우지도 않는다)
+#[cfg(not(target_arch = "wasm32"))]
+type DeviceHolder = ReplaceableDevice;
+/// 장치를 드는 것. (웹에는 끼운 장치가 없어 지을 일이 없다)
+#[cfg(target_arch = "wasm32")]
+type DeviceHolder = Box<dyn GraphicsDevice>;
+
+/// 앞단이 부르는 장치.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type FrontDevice = ReplaceableDevice;
+/// 앞단이 부르는 장치. (웹에는 끼운 장치가 없다)
+#[cfg(target_arch = "wasm32")]
+pub(crate) type FrontDevice = dyn GraphicsDevice;
+
 //==============================================================================
 /// 끼운 장치 하나. (장치와 앞단, 지은 스레드에서만 쓴다)
 //==============================================================================
 pub(crate) struct InstalledDevice {
-	device: ManuallyDrop<Box<dyn GraphicsDevice>>,
+	device: ManuallyDrop<DeviceHolder>,
 	draw_context: DrawContext,
 	/// 화면의 가로와 세로. (픽셀, 1 이상, 프레임 밖에서 여는 프레임에 쓴다)
 	screen_size: Cell<[u32; 2]>,
+	/// 되살린 뒤 맞지 않아 버린 그리기의 까닭을 적었는지.
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+	is_mismatch_reported: Cell<bool>,
 	thread_serial: u64,
 }
 
@@ -106,7 +127,9 @@ impl InstalledDevice {
 	//==============================================================================
 	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub(crate) fn new(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> InstalledDevice {
-		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size.map(|length| length.max(1))), thread_serial: glstatecache::ensure_thread_serial() }
+		#[cfg(not(target_arch = "wasm32"))]
+		let device = ReplaceableDevice::new(device);
+		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size.map(|length| length.max(1))), is_mismatch_reported: Cell::new(false), thread_serial: glstatecache::ensure_thread_serial() }
 	}
 
 	//==============================================================================
@@ -121,9 +144,24 @@ impl InstalledDevice {
 	/// 장치.
 	//==============================================================================
 	#[inline]
-	pub(crate) fn get_device(&self) -> &dyn GraphicsDevice {
+	pub(crate) fn get_device(&self) -> &FrontDevice {
 		self.check_thread();
-		&**self.device
+		self.peek_device()
+	}
+
+	//==============================================================================
+	/// 장치. (스레드를 이미 본 자리에서)
+	//==============================================================================
+	#[inline]
+	fn peek_device(&self) -> &FrontDevice {
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			&self.device
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			&**self.device
+		}
 	}
 
 	//==============================================================================
@@ -381,6 +419,28 @@ pub(crate) struct DrawContext {
 	/// 고른 파이프라인을 적는 것. (환경 변수 VANILLA_SHADER_RECORD_PATH 를 주었을 때만 있다)
 	#[cfg(not(target_arch = "wasm32"))]
 	recorder: Option<Box<RefCell<PipelineRecorder>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DrawContext {
+	//==============================================================================
+	/// GL 의 처음 값으로 되돌리기. (새 장치를 끼웠을 때, 앞 장치의 자원을 모두 잊고 앞단이 준 이름은 이어 센다)
+	//==============================================================================
+	fn reset(&self) {
+		*self.binding.borrow_mut() = BindingMemory::default();
+		*self.resource.borrow_mut() = ResourceTable::default();
+		self.vertex.borrow_mut().reset();
+		self.resolved_vertex_input.set(None);
+		*self.pass.borrow_mut() = PassMemory::default();
+		self.clear_depth.set(1.0);
+		self.clear_stencil.set(0);
+		self.depth_range.set([0.0, 1.0]);
+		self.read_buffer_table.borrow_mut().clear();
+		if let Some(recorder) = &self.recorder {
+			recorder.borrow_mut().forget_all();
+		}
+		self.changed_mask.set(u32::MAX);
+	}
 }
 
 //==============================================================================
@@ -959,8 +1019,9 @@ impl InstalledDevice {
 		if result == Err(DeviceError::ScreenOutdated) {
 			result = self.device.begin_frame(screen_size);
 		}
-		if let Err(error) = result {
-			panic!("그래픽 장치 '{}' 가 프레임을 열지 못했습니다. ({:?})", self.device.get_name(), error);
+		// 화면 판을 두 번 이어 짓지 못하는 것도 장치를 새로 지어 푼다.
+		if result.is_err() {
+			self.lose();
 		}
 		pass.frame_size = Some(screen_size);
 	}
@@ -971,8 +1032,67 @@ impl InstalledDevice {
 	fn close_frame(&self, pass: &mut PassMemory) {
 		self.settle_pass(pass);
 		if pass.frame_size.take().is_some() && self.device.end_frame() == Err(DeviceError::DeviceLost) {
-			panic!("그래픽 장치 '{}' 를 잃었습니다.", self.device.get_name());
+			self.lose();
 		}
+	}
+
+	//==============================================================================
+	/// 장치를 잃었다고 적기. (이때부터 새것을 끼울 때까지 장치를 부르지 않는다, 게임에 알리고 새로 짓는 것은 플랫폼이 프레임 사이에 한다)
+	//==============================================================================
+	#[cold]
+	pub(crate) fn lose(&self) {
+		#[cfg(not(target_arch = "wasm32"))]
+		if self.device.lose() {
+			GlContext::set_context_lost(true);
+		}
+	}
+
+	//==============================================================================
+	/// 잃은 장치 버리기. (새것을 짓기 앞에, 창에 붙은 화면 판이 떨어진다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn discard_lost_device(&self) {
+		self.get_device().discard_lost();
+	}
+
+	//==============================================================================
+	/// 새 장치 끼우기. (앞 장치의 자원과 앞단의 기억을 모두 잊는다, 상태 캐시는 부르는 쪽이 되돌린다)
+	///
+	/// # 인자
+	/// - `device`: 새 장치.
+	///
+	/// # 돌려줌
+	/// 화면의 가로와 세로. (픽셀)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn replace_device(&self, device: Box<dyn GraphicsDevice>) -> [u32; 2] {
+		self.get_device().replace(device);
+		self.draw_context.reset();
+		self.is_mismatch_reported.set(false);
+		self.screen_size.get()
+	}
+
+	//==============================================================================
+	/// 맞지 않는 그리기를 버려도 되는지 보고 까닭 적기.
+	/// - 장치를 잃은 적이 없으면 엔진이나 게임의 잘못이라 부르는 쪽이 멈춘다. 잃은 뒤에는 죽은 자원을 묶는 부름이 무시되어 남은 것끼리 맞지 않을 수 있다. (웹의 GL 은 오류를 적고 그리지 않는다)
+	///
+	/// # 인자
+	/// - `describe`: 까닭. (처음 버릴 때만 부른다)
+	///
+	/// # 돌려줌
+	/// 버리면 true.
+	//==============================================================================
+	#[cold]
+	pub(crate) fn drop_mismatched(&self, describe: impl FnOnce() -> String) -> bool {
+		#[cfg(not(target_arch = "wasm32"))]
+		if self.device.has_been_lost() {
+			if !self.is_mismatch_reported.replace(true) {
+				eprintln!("Engine: 되살린 그래픽 장치에서 맞지 않는 그리기를 버렸습니다. 게임이 지은 자원을 GraphicContextEvent::Restored 에서 모두 다시 지었는지 봅니다. ({})", describe());
+			}
+			return true;
+		}
+		let _ = describe;
+		false
 	}
 
 	//==============================================================================
@@ -1246,7 +1366,9 @@ impl InstalledDevice {
 		self.open_pass(&mut pass, installed::read_draw_target(gl));
 		let changed_mask = draw_context.changed_mask.get();
 		if changed_mask != 0 || pass.draw_state.is_none_or(|(drawn_mode, _)| drawn_mode != mode) {
-			self.hand_over(gl, &mut pass, function_name, changed_mask, mode, program, vertex_input);
+			if !self.hand_over(gl, &mut pass, function_name, changed_mask, mode, program, vertex_input) {
+				return;
+			}
 			draw_context.changed_mask.set(0);
 		}
 		self.device.draw(draw_call);
@@ -1254,10 +1376,13 @@ impl InstalledDevice {
 
 	//==============================================================================
 	/// 바뀐 것 넘기기. (이 패스에 넘긴 것과 다른 것만)
+	///
+	/// # 돌려줌
+	/// 그려도 되면 true. 되살린 장치에서 남은 것끼리 맞지 않아 버릴 그리기면 false. (바뀐 갈래는 그대로 두어 다음 그리기가 다시 본다)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn hand_over(&self, gl: &GlContext, pass: &mut PassMemory, function_name: &str, changed_mask: u32, mode: u32, program: ProgramHandle, vertex_input: VertexInputHandle) {
-		let device: &dyn GraphicsDevice = &**self.device;
+	fn hand_over(&self, gl: &GlContext, pass: &mut PassMemory, function_name: &str, changed_mask: u32, mode: u32, program: ProgramHandle, vertex_input: VertexInputHandle) -> bool {
+		let device = self.peek_device();
 		let draw_context = &self.draw_context;
 		let Some(OpenPass { target, signature }) = pass.open_pass else {
 			unreachable!("패스를 연 뒤에 부른다");
@@ -1272,7 +1397,17 @@ impl InstalledDevice {
 				if draw_context.read_depth_range() != [0.0, 1.0] {
 					gl.stop_opengl_only("depth_range", "(처음 값이 아닌 깊이 범위로 그리기)");
 				}
-				let draw_state = read_draw_state(gl, mode, &signature).unwrap_or_else(|error| panic!("GlContext::{}: 그래픽 장치 '{}' 로 넘길 수 없는 상태입니다. {}", function_name, device.get_name(), error));
+				let draw_state = match read_draw_state(gl, mode, &signature) {
+					Ok(draw_state) => {
+						draw_state
+					}
+					Err(error) => {
+						if self.drop_mismatched(|| error.clone()) {
+							return false;
+						}
+						panic!("GlContext::{}: 그래픽 장치 '{}' 로 넘길 수 없는 상태입니다. {}", function_name, device.get_name(), error);
+					}
+				};
 				pass.draw_state = Some((mode, draw_state));
 				draw_state
 			}
@@ -1284,6 +1419,9 @@ impl InstalledDevice {
 		let handed = &mut pass.handed;
 		if handed.pipeline != Some(pipeline) {
 			if let Err(error) = device.set_pipeline(&pipeline) {
+				if self.drop_mismatched(|| error.clone()) {
+					return false;
+				}
 				panic!("GlContext::{}: 파이프라인을 짓지 못했습니다. {}", function_name, error);
 			}
 			handed.pipeline = Some(pipeline);
@@ -1378,5 +1516,6 @@ impl InstalledDevice {
 				device.set_scissor(scissor);
 			}
 		}
+		true
 	}
 }

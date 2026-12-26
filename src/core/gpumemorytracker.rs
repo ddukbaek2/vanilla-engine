@@ -186,7 +186,6 @@ pub(crate) fn enable() {
 }
 
 /// 컨텍스트를 잃으면 GPU 의 객체가 모두 사라진다. (옛 객체를 나중에 지워도 빼지 않게 모두 잊는다)
-#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn forget_all() {
 	ENTRY_TABLE.with(|entry_table| entry_table.borrow_mut().clear());
 }

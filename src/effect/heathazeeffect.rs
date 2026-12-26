@@ -58,6 +58,8 @@ pub struct HeatHazeEffect {
 	capture_texture_height: i32,
 	/// 떠 온 텍스처를 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
 	gl_context: Weak<GlContext>,
+	/// 텍스처를 만든 때까지 컨텍스트를 잃은 수. (달라졌으면 텍스처가 사라진 것이라 새로 만든다)
+	context_loss_count: u32,
 }
 
 #[crate::reflect]
@@ -79,6 +81,7 @@ impl HeatHazeEffect {
 			capture_texture_width: 0,
 			capture_texture_height: 0,
 			gl_context: Weak::new(),
+			context_loss_count: 0,
 		}
 	}
 
@@ -187,6 +190,11 @@ impl HeatHazeEffect {
 	/// 떠 올 텍스처 준비. (크기가 바뀌면 다시 잡는다. 실패하면 None)
 	//==============================================================================
 	fn ensure_capture_texture(&mut self, gl: &GlContext, width: i32, height: i32) -> Option<GlTexture> {
+		let context_loss_count = crate::core::glcontext::read_context_loss().1;
+		if self.context_loss_count != context_loss_count {
+			self.context_loss_count = context_loss_count;
+			self.capture_texture = None;
+		}
 		if let Some(capture_texture) = self.capture_texture {
 			if self.capture_texture_width == width && self.capture_texture_height == height {
 				return Some(capture_texture);

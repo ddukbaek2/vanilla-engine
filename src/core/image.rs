@@ -15,7 +15,8 @@
 //! - GPU 에 올린 뒤에는 CPU 픽셀을 놓아 메모리를 돌려준다. (원본은 브라우저가 HTMLImageElement 를 들고 있다)
 //!   픽셀을 다시 읽어야 하는 그림은 set_pixels_retained(true) 로 남긴다. (ShadowImage 는 그림을 받을 때 스스로 남기고, 이미 놓였으면 텍스처에서 되읽는다)
 //!   그림은 올린 텍스처를 기억해, Canvas2D 처럼 Graphic 이 없는 곳도 놓인 픽셀을 텍스처에서 되읽는다. (imagetexturecache::restore_image_pixels_from_texture)
-//!   이 엔진은 GL 컨텍스트를 잃었다 되살리는 길이 없어서 놓은 픽셀로 텍스처를 다시 올릴 일은 없다.
+//! - 그래픽 컨텍스트를 잃으면(웹, 끼운 그래픽 장치) 올린 텍스처가 사라진다. 그래서 그림은 픽셀을 다시 얻을 곳(ImageSource)을 기억하고, 되살린 뒤 처음 그릴 때 거기서 얻어 다시 올린다. (reload_pixels, 원본은 브라우저의 그림 요소가 그 자리다)
+//!   파일에서 읽은 것은 파일이나 그 바이트, 웹은 브라우저가 푼 그림 요소다. 코드로 지은 그림은 다시 얻을 곳이 없어 픽셀을 남긴다. (has_pixels 는 놓은 것으로 답한다) OpenGL 로 도는 데스크탑은 잃음을 알 길이 없어 남기지 않는다.
 //! - 렌더 타깃 그림(원본 RenderTargetImage, RenderTarget::get_color_image 가 준다)은 픽셀 없이 타깃의 색 텍스처를 복사하지 않고 가리키는 살아 있는 그림이다.
 //!   Sprite, UIImageView, ImageScroller, Frame 과 Graphic 의 그림 그리기(draw_image 와 그 형제들)가 보통 그림처럼 받고, 틴트, 전역 알파, 자르기, 섞기, 조각, 나인 슬라이스가 같게 걸린다.
 //!   타깃의 지금 텍스처와 크기를 따라가고, 타깃을 지우면 크기가 0 이 되어 아무것도 그리지 않는다. 조각 사각형은 보통 그림처럼 왼쪽 위가 원점이다. (텍스처는 아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다)
@@ -29,10 +30,32 @@
 //==============================================================================
 use crate::base::identifier;
 use crate::core::compressedtexture::CompressedTexture;
+use crate::core::glcontext::read_context_loss;
 use crate::core::graphic::GlTexture;
 use std::cell::{Cell, Ref, RefCell};
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::rc::Rc;
+
+//==============================================================================
+/// 놓은 픽셀을 다시 얻을 곳. (컨텍스트를 잃었다 되살린 뒤 그림을 다시 올릴 때)
+//==============================================================================
+pub(crate) enum ImageSource {
+	/// 없음. (코드로 지은 그림, 올리며 놓을 때 잃을 수 있는 컨텍스트면 KeptPixels 가 된다)
+	None,
+	/// 남긴 픽셀. (알파를 곱한 RGBA)
+	KeptPixels(Vec<u8>),
+	/// 그림 파일. (다시 읽어 푼다)
+	#[cfg(not(target_arch = "wasm32"))]
+	File(PathBuf),
+	/// 그림 파일의 바이트. (애셋이 든 것을 나눠 든다, 두 번째는 내용을 보지 않고 SVG 로 푸는지)
+	#[cfg(not(target_arch = "wasm32"))]
+	Bytes(Rc<Vec<u8>>, bool),
+	/// 브라우저가 푼 그림 요소. (캔버스에 그려 픽셀을 읽는다)
+	#[cfg(target_arch = "wasm32")]
+	Element(web_sys::HtmlImageElement),
+}
 
 //==============================================================================
 /// 이미지. (프리멀티플라이드 알파 RGBA 픽셀과 크기, `Rc<Image>` 로 나눠 쓴다)
@@ -70,8 +93,10 @@ pub struct Image {
 	pixels: RefCell<Vec<u8>>,
 	/// GPU 에 올린 뒤에도 CPU 픽셀을 남길지.
 	is_pixels_retained: Cell<bool>,
-	/// GPU 에 올린 텍스처. (놓은 픽셀을 되읽을 때 쓴다, 올리기 전에는 None)
-	uploaded_texture: Cell<Option<GlTexture>>,
+	/// GPU 에 올린 텍스처와 그때까지 컨텍스트를 잃은 수. (놓은 픽셀을 되읽을 때 쓴다, 올리기 전에는 None)
+	uploaded_texture: Cell<Option<(GlTexture, u32)>>,
+	/// 놓은 픽셀을 다시 얻을 곳.
+	source: RefCell<ImageSource>,
 	/// 렌더 타깃 그림인지. (RenderTarget::get_color_image 가 지은 것)
 	is_render_target_image: bool,
 	/// 렌더 타깃의 지금 색 텍스처. (렌더 타깃 그림만, 타깃을 지웠으면 None)
@@ -102,7 +127,17 @@ impl Image {
 		{
 			crate::base::platform::record_loaded_file(&path.to_string_lossy(), bytes.len() as u64);
 		}
-		Image::load_from_memory(&bytes)
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let (width, height, pixels) = Image::decode_premultiplied_pixels(&bytes)?;
+			let image = Image::create_from_premultiplied_pixels(width, height, pixels);
+			image.set_source(ImageSource::File(path.to_path_buf()));
+			Ok(image)
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			Image::load_from_memory(&bytes)
+		}
 	}
 
 	//==============================================================================
@@ -130,7 +165,7 @@ impl Image {
 		#[cfg(not(target_arch = "wasm32"))]
 		{
 			let (width, height, pixels) = Image::decode_premultiplied_pixels(bytes)?;
-			Ok(Image::create_from_premultiplied_pixels(width, height, pixels))
+			Ok(Image::create_from_encoded_bytes(width, height, pixels, bytes, false))
 		}
 		#[cfg(target_arch = "wasm32")]
 		{
@@ -173,7 +208,7 @@ impl Image {
 			#[cfg(not(target_arch = "wasm32"))]
 			{
 				let (width, height, pixels) = decode_svg_pixels(bytes)?;
-				return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
+				return Ok(Image::create_from_encoded_bytes(width, height, pixels, bytes, true));
 			}
 			#[cfg(target_arch = "wasm32")]
 			{
@@ -197,7 +232,19 @@ impl Image {
 	#[cfg(not(target_arch = "wasm32"))]
 	fn load_raster_from_memory(bytes: &[u8]) -> Result<Rc<Image>, String> {
 		let (width, height, pixels) = decode_raster_premultiplied_pixels(bytes)?;
-		Ok(Image::create_from_premultiplied_pixels(width, height, pixels))
+		Ok(Image::create_from_encoded_bytes(width, height, pixels, bytes, false))
+	}
+
+	//==============================================================================
+	/// 바이트에서 푼 픽셀로 생성. (잃을 수 있는 컨텍스트로 돌면 바이트를 베껴 둔다, 푼 픽셀보다 훨씬 작다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	fn create_from_encoded_bytes(width: u32, height: u32, pixels: Vec<u8>, bytes: &[u8], is_svg: bool) -> Rc<Image> {
+		let image = Image::create_from_premultiplied_pixels(width, height, pixels);
+		if crate::core::imagetexturecache::can_lose_registered_context() {
+			image.set_source(ImageSource::Bytes(Rc::new(bytes.to_vec()), is_svg));
+		}
+		image
 	}
 
 	//==============================================================================
@@ -256,6 +303,7 @@ impl Image {
 			pixels: RefCell::new(pixels),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			source: RefCell::new(ImageSource::None),
 			is_render_target_image: false,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
@@ -290,6 +338,7 @@ impl Image {
 			pixels: RefCell::new(pixels),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			source: RefCell::new(ImageSource::None),
 			is_render_target_image: false,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
@@ -310,6 +359,7 @@ impl Image {
 			pixels: RefCell::new(Vec::new()),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			source: RefCell::new(ImageSource::None),
 			is_render_target_image: true,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
@@ -330,6 +380,7 @@ impl Image {
 			pixels: RefCell::new(Vec::new()),
 			is_pixels_retained: Cell::new(false),
 			uploaded_texture: Cell::new(None),
+			source: RefCell::new(ImageSource::None),
 			is_render_target_image: false,
 			render_target_texture: Cell::new(None),
 			render_target_serial: Cell::new(0),
@@ -367,10 +418,13 @@ impl Image {
 	}
 
 	//==============================================================================
-	/// 올린 압축 텍스처 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 부른다, 픽셀을 남기게 했으면 그대로 둔다)
+	/// 올린 압축 텍스처 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 부른다, 픽셀을 남기게 했거나 컨텍스트를 잃을 수 있으면 그대로 둔다)
+	///
+	/// # 인자
+	/// - `can_lose_context`: 올린 컨텍스트를 잃을 수 있는지. (원본의 압축 그림도 푼 것이 아니라 파일의 단계를 들고 있다)
 	//==============================================================================
-	pub(crate) fn release_compressed_texture(&self) {
-		if !self.is_pixels_retained.get() {
+	pub(crate) fn release_compressed_texture(&self, can_lose_context: bool) {
+		if !self.is_pixels_retained.get() && !can_lose_context {
 			*self.compressed_texture.borrow_mut() = None;
 		}
 	}
@@ -505,21 +559,88 @@ impl Image {
 
 	//==============================================================================
 	/// CPU 픽셀 놓기. (ImageTextureCache 가 GPU 에 올린 뒤 그 텍스처와 함께 부른다. 남기게 했으면 그대로 둔다)
+	///
+	/// # 인자
+	/// - `uploaded_texture`: 올린 텍스처.
+	/// - `can_lose_context`: 올린 컨텍스트를 잃을 수 있는지. (다시 얻을 곳이 없는 그림이면 픽셀을 버리지 않고 옮겨 둔다)
 	//==============================================================================
-	pub(crate) fn release_pixels(&self, uploaded_texture: GlTexture) {
-		self.uploaded_texture.set(Some(uploaded_texture));
+	pub(crate) fn release_pixels(&self, uploaded_texture: GlTexture, can_lose_context: bool) {
+		self.uploaded_texture.set(Some((uploaded_texture, read_context_loss().1)));
 		if self.is_pixels_retained.get() {
 			return;
 		}
 		let released_pixels = std::mem::take(&mut *self.pixels.borrow_mut());
-		drop(released_pixels);
+		let mut source = self.source.borrow_mut();
+		if can_lose_context && matches!(*source, ImageSource::None) {
+			*source = ImageSource::KeptPixels(released_pixels);
+		}
 	}
 
 	//==============================================================================
-	/// GPU 에 올린 텍스처. (올리기 전에는 None)
+	/// GPU 에 올린 텍스처. (올리기 전이거나 그 뒤로 컨텍스트를 잃었으면 None)
 	//==============================================================================
 	pub(crate) fn get_uploaded_texture(&self) -> Option<GlTexture> {
-		self.uploaded_texture.get()
+		self.uploaded_texture.get().filter(|(_, loss_count)| read_context_loss() == (false, *loss_count)).map(|(texture, _)| texture)
+	}
+
+	//==============================================================================
+	/// 놓은 픽셀을 다시 얻을 곳 정하기. (읽어 들이는 쪽이 그림을 지은 바로 뒤에)
+	//==============================================================================
+	pub(crate) fn set_source(&self, source: ImageSource) {
+		*self.source.borrow_mut() = source;
+	}
+
+	//==============================================================================
+	/// 놓은 픽셀을 다시 얻기. (텍스처가 사라졌을 때, 파일이나 바이트면 그 자리에서 푼다)
+	///
+	/// # 돌려줌
+	/// 픽셀을 들고 있으면 true. 얻을 곳이 없거나, 파일이 사라졌거나 크기가 바뀌었으면 false.
+	//==============================================================================
+	pub(crate) fn reload_pixels(&self) -> bool {
+		if self.has_pixels() {
+			return true;
+		}
+		let mut source = self.source.borrow_mut();
+		let result = match &mut *source {
+			ImageSource::None => {
+				return false;
+			}
+			ImageSource::KeptPixels(pixels) => {
+				let pixels = std::mem::take(pixels);
+				*source = ImageSource::None;
+				Ok((self.width.get(), self.height.get(), pixels))
+			}
+			#[cfg(not(target_arch = "wasm32"))]
+			ImageSource::File(path) => {
+				crate::platform::assetfile::read_file(path).map_err(|error| format!("{} ({})", error, path.display())).and_then(|bytes| Image::decode_premultiplied_pixels(&bytes))
+			}
+			#[cfg(not(target_arch = "wasm32"))]
+			ImageSource::Bytes(bytes, is_svg) => {
+				if *is_svg { decode_svg_pixels(bytes) } else { Image::decode_premultiplied_pixels(bytes) }
+			}
+			#[cfg(target_arch = "wasm32")]
+			ImageSource::Element(image_element) => {
+				crate::platform::web::read_image_element_pixels(image_element).map(|(width, height, mut pixels)| {
+					premultiply_straight_pixels(&mut pixels);
+					(width, height, pixels)
+				}).ok_or_else(|| String::from("그림 요소를 읽지 못했습니다"))
+			}
+		};
+		drop(source);
+		match result {
+			Ok((width, height, pixels)) if (width, height) == (self.width.get(), self.height.get()) => {
+				self.restore_pixels(pixels);
+				true
+			}
+			Ok((width, height, _)) => {
+				eprintln!("Image: 다시 읽은 그림의 크기가 {} x {} 에서 {} x {} 로 바뀌어 올리지 않습니다.", self.width.get(), self.height.get(), width, height);
+				false
+			}
+			Err(error) => {
+				eprintln!("Image: 놓은 픽셀을 다시 얻지 못했습니다. {}", error);
+				false
+			}
+		}
 	}
 
 	//==============================================================================
@@ -754,17 +875,45 @@ mod tests {
 		assert!(image.get_uploaded_texture().is_none());
 		let uploaded_texture = glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name"));
 		image.set_pixels_retained(true);
-		image.release_pixels(uploaded_texture);
+		image.release_pixels(uploaded_texture, false);
 		assert!(image.has_pixels());
 		image.set_pixels_retained(false);
-		image.release_pixels(uploaded_texture);
-		assert!(!image.has_pixels());
+		image.release_pixels(uploaded_texture, false);
+		assert!(!image.has_pixels() && !image.reload_pixels(), "잃지 않는 컨텍스트에서는 남기지 않는다");
 		assert_eq!(image.get_uploaded_texture(), Some(uploaded_texture));
 		assert!(image.get_pixels().is_empty());
 		assert_eq!(image.get_width(), 2);
 		image.restore_pixels(vec![1, 2, 3, 4, 5, 6, 7, 8]);
 		assert!(image.has_pixels());
 		assert_eq!(image.get_pixels()[4], 5);
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 잃을 수 있으면 놓은 픽셀을 다시 얻는다. (코드로 지은 것은 남긴 것에서 여러 번, 파일은 다시 읽어) 잃은 뒤의 텍스처는 되읽지 않는다.
+	//==============================================================================
+	#[test]
+	#[cfg(not(target_arch = "wasm32"))]
+	fn released_pixels_are_reloaded() {
+		let texture = glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name"));
+		let generated_image = Image::create_from_pixels(1, 1, vec![10, 20, 30, 255]);
+		let file_image = Image::load(Path::new("examples/assets/atlas/icons.png")).expect("그림");
+		let byte_image = Image::load_from_memory(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"1\"><rect width=\"2\" height=\"1\" fill=\"#fff\"/></svg>").expect("SVG");
+		assert!(matches!(&*byte_image.source.borrow(), ImageSource::None), "잃을 컨텍스트가 없으면 바이트를 베끼지 않는다");
+		for image in [&generated_image, &file_image, &byte_image] {
+			let pixels = image.get_pixels().to_vec();
+			for _ in 0..2 {
+				image.release_pixels(texture, true);
+				assert!(!image.has_pixels() && image.get_uploaded_texture() == Some(texture));
+				crate::core::glcontext::GlContext::set_context_lost(true);
+				crate::core::glcontext::GlContext::set_context_lost(false);
+				assert!(image.get_uploaded_texture().is_none(), "잃기 앞의 텍스처다");
+				assert!(image.reload_pixels() && *image.get_pixels() == pixels[..]);
+			}
+		}
+		assert!(matches!(&*file_image.source.borrow(), ImageSource::File(_)));
+		file_image.set_source(ImageSource::File(PathBuf::from("missing/file.png")));
+		file_image.release_pixels(texture, true);
+		assert!(!file_image.reload_pixels());
 	}
 
 	//==============================================================================

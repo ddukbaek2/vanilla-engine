@@ -1,7 +1,7 @@
 //==============================================================================
 //! 끼운 장치의 상태 함수. (OpenGL 이 아닌 그래픽 장치를 끼웠을 때, glstatecache 의 같은 이름 함수가 여기로 온다)
 //! - GL 을 부르지 않고 기억만 한다. 기억한 것은 앞단(graphicsdevice/drawcontext.rs)이 그리는 순간에 장치의 말로 넘긴다.
-//! - 모르는 값이 없다. 컨텍스트를 지을 때 GL 의 처음 값으로 채우고(GlStateCache::new_initial), 밖에서 바꿀 수 없으니 잊지 않는다. (reset 은 하는 일이 없다)
+//! - 모르는 값이 없다. 컨텍스트를 지을 때와 새 장치로 바꿨을 때 GL 의 처음 값으로 채우고(GlStateCache::set_initial), 밖에서 바꿀 수 없으니 잊지 않는다. (reset 은 하는 일이 없다)
 //! - GL 이 오류를 내고 무시하는 인자를 받으면 앞의 값을 그대로 둔다. 없는 이름이나 지운 이름을 묶는 것도 같다.
 //! - 자원을 짓고 쓰는 앞단 함수가 GL 에서 바꾸는 묶음(올린 텍스처는 지금 유닛에, 지은 판은 그리기에 묶인 채 남는 것 같은)도 같게 기억한다. 엔진과 게임이 보는 상태가 지금 길과 다르지 않게 한다.
 //! - 밖에서 부르는 함수는 모두 #[cold] 와 #[inline(never)] 다. 부르는 상태 함수가 커져 OpenGL 을 바로 부르는 길에서 펼쳐지지 못하면 한 번에 2 ~ 4 ns 늦어진다.
@@ -13,9 +13,9 @@ use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVert
 use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
 use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VIEWPORT};
 use crate::core::graphicsdevice::gldevice;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::core::graphicsdevice::DeviceHandle;
 use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerDescriptor, SamplerHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::graphicsdevice::{DeviceHandle, GraphicsDevice};
 use std::cell::Cell;
 
 //==============================================================================
@@ -856,7 +856,9 @@ pub(crate) fn set_texture_parameter(gl: &GlContext, function_name: &str, target:
 		Ok(None) => {
 		}
 		Err(detail) => {
-			gl.stop_opengl_only(function_name, &detail);
+			if !gl.expect_installed().drop_mismatched(|| detail.clone()) {
+				gl.stop_opengl_only(function_name, &detail);
+			}
 		}
 	}
 }
@@ -876,6 +878,9 @@ pub(crate) fn generate_mipmap(gl: &GlContext, target: u32) {
 		return;
 	}
 	if level_count < 2 {
+		if gl.expect_installed().drop_mismatched(|| String::from("밉 단계 하나로 지은 텍스처의 generate_mipmap")) {
+			return;
+		}
 		panic!("GlContext::generate_mipmap: 묶인 텍스처는 밉 단계 하나로 지어 밉맵을 담을 자리가 없습니다. 지금 그래픽 장치 '{}' 는 지을 때 단계 수를 정합니다. Renderer3D::create_texture 에 is_mipmapped 가 참인 ToonTextureOptions 를 주면 밉맵까지 지어 줍니다.", gl.expect_installed().get_device().get_name());
 	}
 	gl.generate_device_texture_mipmap(texture);

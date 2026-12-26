@@ -1530,6 +1530,10 @@ impl GraphicsDevice for CheckDevice {
 		self.inner.end_frame()
 	}
 
+	fn lose_device(&self) -> bool {
+		self.inner.lose_device()
+	}
+
 	fn flush(&self) {
 		self.expect_no_pass(&self.borrow_memory(), "flush");
 		self.inner.flush();

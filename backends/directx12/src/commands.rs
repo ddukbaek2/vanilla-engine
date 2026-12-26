@@ -13,12 +13,15 @@ use crate::texture::{Subresources, TextureResource};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
+/// 잃은 장치를 버리기 앞에 낸 명령을 기다리는 가장 긴 시간.
+const LOST_WAIT_DURATION: Duration = Duration::from_secs(2);
 /// GPU 가 끝내지 않은 묶음의 한도.
 const MAXIMUM_SUBMISSION_COUNT: usize = 24;
 /// 시각을 찍는 칸의 수. (재기 하나에 둘)
@@ -197,6 +200,34 @@ impl CommandStream {
 	//==============================================================================
 	pub(crate) fn is_device_lost(&self) -> bool {
 		self.is_device_lost
+	}
+
+	//==============================================================================
+	/// 장치를 잃은 척하기. (검증용, 다음 begin_frame 이나 end_frame 이 DeviceLost 를 준다)
+	//==============================================================================
+	pub(crate) fn pretend_lost(&mut self) {
+		self.is_device_lost = true;
+	}
+
+	//==============================================================================
+	/// 잃은 장치를 버리기 앞에 낸 명령을 기다리기. (잃지 않았으면 하는 일이 없다)
+	/// - 진짜로 잃은 장치의 펜스는 모든 비트가 켜져 있어 바로 돌아온다. 잃은 척한 장치는 여기서 명령이 끝난다. 어느 쪽도 아니면 LOST_WAIT_DURATION 뒤에 그냥 버린다.
+	//==============================================================================
+	pub(crate) fn wait_for_lost(&mut self) {
+		if !self.is_device_lost || self.submission_list.is_empty() {
+			return;
+		}
+		let last_serial = self.serial - 1;
+		let start_instant = Instant::now();
+		// SAFETY: 이 장치의 펜스와 사건이다. 앞서 건 것이 남아 사건이 먼저 켜질 수 있어 펜스의 값을 다시 본다.
+		unsafe {
+			if self.fence.SetEventOnCompletion(last_serial, self.fence_event).is_ok() {
+				while self.fence.GetCompletedValue() < last_serial && start_instant.elapsed() < LOST_WAIT_DURATION {
+					WaitForSingleObject(self.fence_event, LOST_WAIT_DURATION.saturating_sub(start_instant.elapsed()).as_millis() as u32);
+				}
+			}
+		}
+		self.collect();
 	}
 
 	//==============================================================================

@@ -41,6 +41,8 @@ macro_rules! forward_calls {
 
 #[cfg(all(test, target_os = "macos"))]
 mod buffertests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod devicelosstests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod checkdevice;
 #[cfg(all(test, target_os = "macos"))]
@@ -62,6 +64,8 @@ pub mod installedgraphic;
 pub(crate) mod glrenderstate;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod nulldevice;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod replaceabledevice;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod nulldevicetests;
 #[cfg(all(test, target_os = "macos"))]
@@ -591,7 +595,7 @@ pub trait GraphicsDevice {
 	/// - `screen_size`: 화면의 가로와 세로. (픽셀, 늘 1 이상이다. 최소화한 창이면 앞의 크기가 온다)
 	///
 	/// # 돌려줌
-	/// 열었으면 Ok. 화면 판이 낡아 다시 지어야 하면 ScreenOutdated, 장치를 잃었으면 DeviceLost.
+	/// 열었으면 Ok. 화면 판이 낡아 다시 지어야 하면 ScreenOutdated, 장치를 잃었으면 DeviceLost. (잃은 장치는 엔진이 버리고 새것을 짓는다, 두 번 이어 ScreenOutdated 를 주어도 같다)
 	//==============================================================================
 	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError>;
 
@@ -602,9 +606,21 @@ pub trait GraphicsDevice {
 	/// - Metal 은 명령 버퍼에 presentDrawable 을 넣고 commit 하고, DirectX 12 는 ExecuteCommandLists 뒤에 Present 와 펜스의 Signal 을 부른다. 지운 자원의 메모리는 그 펜스가 지난 뒤에 놓는다.
 	///
 	/// # 돌려줌
-	/// 닫았으면 Ok. ScreenOutdated 는 다음 begin_frame 에서 다시 지으면 되어 앞단이 넘어가고, DeviceLost 면 엔진이 멈춘다.
+	/// 닫았으면 Ok. ScreenOutdated 는 다음 begin_frame 에서 다시 지으면 되어 앞단이 넘어가고, DeviceLost 면 엔진이 이 장치를 버리고 새것을 짓는다.
 	//==============================================================================
 	fn end_frame(&self) -> Result<(), DeviceError>;
+
+	//==============================================================================
+	/// 장치를 일부러 잃게 하기. (검증용, 환경 변수 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME 이 부른다)
+	/// - 부른 뒤에는 이 프레임의 end_frame 이나 다음 begin_frame 이 DeviceLost 를 주어야 한다. 구현하지 않으면 엔진이 잃은 척한다.
+	///
+	/// # 돌려줌
+	/// 잃었으면 true. (처음 구현은 false)
+	//==============================================================================
+	#[doc(hidden)]
+	fn lose_device(&self) -> bool {
+		false
+	}
 
 	//==============================================================================
 	/// 맡긴 명령을 GPU 로 보내기. (기다리지 않는다, 패스 밖에서 부른다)

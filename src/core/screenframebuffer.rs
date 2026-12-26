@@ -431,9 +431,8 @@ impl ScreenFramebuffer {
 	}
 
 	//==============================================================================
-	/// 판 잊기. (컨텍스트를 잃었을 때, GL 객체는 이미 사라졌으니 지우지 않고 기억만 버린다, 웹만 컨텍스트를 되살린다)
+	/// 판 잊기. (컨텍스트를 잃었을 때, GL 객체는 이미 사라졌으니 지우지 않고 기억만 버린다)
 	//==============================================================================
-	#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 	pub(crate) fn forget(&mut self, gl: &GlContext) {
 		crate::core::glstatecache::set_screen_framebuffer(gl, None, None);
 		self.framebuffer = None;

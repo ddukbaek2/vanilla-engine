@@ -218,6 +218,14 @@ fn group_attributes(attribute_list: &[AttributeRecord]) -> Option<VertexInputSha
 
 impl VertexMemory {
 	//==============================================================================
+	/// 버퍼와 정점 묶음을 모두 잊기. (새 장치를 끼웠을 때, 이름과 일련번호는 이어 세어 옛 이름이 다시 나오지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(super) fn reset(&mut self) {
+		*self = VertexMemory { name_count: self.name_count, storage_serial: self.storage_serial, storage_change_count: self.storage_change_count, ..VertexMemory::default() };
+	}
+
+	//==============================================================================
 	/// 살아 있는 버퍼. (지웠거나 모르는 이름이면 None)
 	//==============================================================================
 	fn find_live_buffer(&self, buffer: BufferHandle) -> Option<&BufferRecord> {
@@ -835,11 +843,16 @@ impl InstalledDevice {
 	/// 바이트와 버퍼의 종류.
 	//==============================================================================
 	pub(crate) fn read_buffer(&self, buffer: BufferHandle) -> (Vec<u8>, Option<BufferKind>) {
-		let Some((device_buffer, kind)) = self.get_draw_context().vertex.borrow().find_live_buffer(buffer).map(|record| (record.device_buffer, record.kind)) else {
+		let Some((device_buffer, kind, byte_count)) = self.get_draw_context().vertex.borrow().find_live_buffer(buffer).map(|record| (record.device_buffer, record.kind, record.byte_count)) else {
 			return (Vec::new(), None);
 		};
 		self.prepare_command();
-		(device_buffer.map_or_else(Vec::new, |device_buffer| self.device.read_buffer(device_buffer)), kind)
+		let mut bytes = device_buffer.map_or_else(Vec::new, |device_buffer| self.device.read_buffer(device_buffer));
+		// 장치를 잃은 동안은 읽은 것이 없다. 부르는 쪽이 크기를 믿으므로 0 으로 채운다.
+		if bytes.is_empty() {
+			bytes.resize(byte_count, 0);
+		}
+		(bytes, kind)
 	}
 
 	//==============================================================================
@@ -956,7 +969,7 @@ impl InstalledDevice {
 				return Some(resolved.vertex_input);
 			}
 		}
-		let resolved = match self.draw_context.vertex.borrow_mut().resolve(&**self.device, vertex_array, index_format) {
+		let resolved = match self.draw_context.vertex.borrow_mut().resolve(self.peek_device(), vertex_array, index_format) {
 			Ok(resolved) => resolved?,
 			Err(error) => {
 				panic!("GlContext::{}: 정점 묶음을 짓지 못했습니다. {}", function_name, error);

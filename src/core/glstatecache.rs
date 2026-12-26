@@ -286,6 +286,32 @@ impl GlStateCache {
 	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	fn new_initial(screen_size: [u32; 2]) -> GlStateCache {
 		let state_cache = GlStateCache::new();
+		state_cache.set_initial(screen_size);
+		state_cache
+	}
+
+	//==============================================================================
+	/// GL 의 처음 값으로 되돌리기. (끼운 장치를 지을 때와 새것으로 바꿨을 때, 객체마다의 기억도 비운다)
+	///
+	/// # 인자
+	/// - `screen_size`: 화면의 가로와 세로. (픽셀, 뷰포트와 가위의 처음 값)
+	//==============================================================================
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+	fn set_initial(&self, screen_size: [u32; 2]) {
+		let state_cache = self;
+		state_cache.reset();
+		state_cache.stencil_written_set.borrow_mut().clear();
+		state_cache.stencil_framebuffer_set.borrow_mut().clear();
+		state_cache.texture_target_table.borrow_mut().clear();
+		state_cache.program_link_status_table.borrow_mut().clear();
+		state_cache.deleted_framebuffer_set.borrow_mut().clear();
+		state_cache.deleted_texture_set.borrow_mut().clear();
+		state_cache.deleted_vertex_array_set.borrow_mut().clear();
+		state_cache.deleted_buffer_set.borrow_mut().clear();
+		state_cache.deleted_sampler_set.borrow_mut().clear();
+		state_cache.buffer_element_table.borrow_mut().clear();
+		state_cache.screen_framebuffer.set(None);
+		*state_cache.screen_read_resolver.borrow_mut() = None;
 		let screen_rect = [0, 0, screen_size[0] as i32, screen_size[1] as i32];
 		state_cache.draw_framebuffer.set(Some(None));
 		state_cache.read_framebuffer.set(Some(None));
@@ -312,7 +338,6 @@ impl GlStateCache {
 		for (capability, is_enabled) in CAPABILITY_LIST.iter().zip(&state_cache.capability_list) {
 			is_enabled.set(Some(*capability == glow::DITHER));
 		}
-		state_cache
 	}
 
 	//==============================================================================
@@ -526,6 +551,19 @@ pub(crate) fn read_serial(gl: &GlContext) -> Option<u64> {
 #[inline]
 fn with_state_cache<R>(gl: &GlContext, callback: impl FnOnce(Option<&GlStateCache>) -> R) -> R {
 	callback(find(gl))
+}
+
+//==============================================================================
+/// 끼운 장치의 기억을 GL 의 처음 값으로 되돌리기. (새 장치로 바꿨을 때)
+///
+/// # 인자
+/// - `screen_size`: 화면의 가로와 세로. (픽셀)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_initial(gl: &GlContext, screen_size: [u32; 2]) {
+	if let Some(state_cache) = find(gl) {
+		state_cache.set_initial(screen_size);
+	}
 }
 
 //==============================================================================

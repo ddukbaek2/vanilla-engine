@@ -20,6 +20,7 @@ use crate::worker::{BuildSlot, WorkerPool};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphics3d::stencilstate::CompareFunction;
@@ -409,8 +410,13 @@ pub struct DirectX12Device {
 	state: RefCell<DeviceState>,
 }
 
+/// 이 프로세스가 진짜 GPU 로 장치를 지은 적이 있는지. (그 뒤에는 소프트웨어 GPU 로 되살리지 않는다)
+static HAS_USED_HARDWARE: AtomicBool = AtomicBool::new(false);
+
 //==============================================================================
 /// 쓸 GPU 고르기. (성능이 높은 것부터, 소프트웨어 GPU 는 환경 변수 VANILLA_DIRECTX12_ADAPTER=warp 일 때만)
+/// - 부를 때마다 GPU 의 목록을 새로 받는다. 잃은 장치를 되살릴 때는 드라이버가 바뀌었거나 GPU 가 빠졌을 수 있다.
+/// - 드라이버를 까는 동안에는 윈도우의 소프트웨어 GPU 하나만 보인다. 진짜 GPU 로 돌던 게임이 그것으로 되살아나면 끝까지 느리므로, 까닭을 주고 드라이버가 돌아오기를 기다린다.
 ///
 /// # 돌려줌
 /// 지은 장치와 GPU 의 이름. 기능 단계 11_0 을 받는 GPU 가 없으면 까닭.
@@ -420,7 +426,8 @@ fn create_device() -> Result<(ID3D12Device, String), String> {
 	unsafe {
 		let factory: IDXGIFactory4 = explain("DXGI 열기", CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
 		let mut adapter_list: Vec<IDXGIAdapter1> = Vec::new();
-		if std::env::var("VANILLA_DIRECTX12_ADAPTER").is_ok_and(|value| value.eq_ignore_ascii_case("warp")) {
+		let is_software_wanted = std::env::var("VANILLA_DIRECTX12_ADAPTER").is_ok_and(|value| value.eq_ignore_ascii_case("warp"));
+		if is_software_wanted {
 			adapter_list.push(explain("소프트웨어 GPU 찾기", factory.EnumWarpAdapter())?);
 		}
 		else if let Ok(preference_factory) = windows::core::Interface::cast::<IDXGIFactory6>(&factory) {
@@ -434,13 +441,25 @@ fn create_device() -> Result<(ID3D12Device, String), String> {
 		for adapter in adapter_list {
 			let description = explain("GPU 의 이름 묻기", adapter.GetDesc1())?;
 			let name = String::from_utf16_lossy(description.Description.split(|unit| *unit == 0).next().unwrap_or_default());
-			if DXGI_ADAPTER_FLAG(description.Flags as i32) == DXGI_ADAPTER_FLAG_SOFTWARE && !is_single {
+			let is_software = DXGI_ADAPTER_FLAG(description.Flags as i32) == DXGI_ADAPTER_FLAG_SOFTWARE;
+			if is_software && !is_single {
+				continue;
+			}
+			if is_software && !is_software_wanted && HAS_USED_HARDWARE.load(Ordering::Relaxed) {
+				reason_list.push(format!("{} (소프트웨어 GPU 라 쓰지 않는다)", name));
 				continue;
 			}
 			let mut device: Option<ID3D12Device> = None;
 			match D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) {
 				Ok(()) => {
-					return Ok((take_result("장치 짓기", device)?, name));
+					let device = take_result("장치 짓기", device)?;
+					// 같은 GPU 의 장치는 하나라, 잃은 것이 아직 어딘가 붙들려 있으면 그것을 다시 준다.
+					if let Err(error) = device.GetDeviceRemovedReason() {
+						reason_list.push(format!("{} (잃은 장치가 아직 남아 있다, {:#010x})", name, error.code().0));
+						continue;
+					}
+					HAS_USED_HARDWARE.fetch_or(!is_software, Ordering::Relaxed);
+					return Ok((device, name));
 				}
 				Err(error) => {
 					reason_list.push(format!("{} ({:#010x} {})", name, error.code().0, error.message()));
@@ -711,15 +730,21 @@ impl DirectX12Device {
 
 impl Drop for DirectX12Device {
 	//==============================================================================
-	/// 버리기. (낸 명령이 끝나기를 기다린다)
+	/// 버리기. (낸 명령이 끝나기를 기다린다, 잃은 장치면 끝나지 않을 것을 기다리지 않는다)
 	//==============================================================================
 	fn drop(&mut self) {
 		let state = self.state.get_mut();
+		if state.commands.is_device_lost() {
+			// 새 장치를 짓기 앞에 이 장치를 붙든 스레드까지 끝낸다.
+			state.workers.stop();
+		}
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
+		state.commands.wait_for_lost();
 		// 넘긴 것까지 끝나고 버퍼를 쥔 것이 없어야 스왑체인이 창에서 떨어진다. 버퍼를 무덤까지 비운 뒤에 스왑체인을 놓는다.
 		if let Some(mut window) = state.window.take() {
 			state.commands.drain();
+			state.commands.wait_for_lost();
 			window.release_buffers();
 			state.commands.collect();
 		}
@@ -1214,6 +1239,16 @@ impl GraphicsDevice for DirectX12Device {
 			window.wait_for_next_frame(is_presented);
 		}
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 장치를 일부러 잃게 하기. (윈도우의 물음으로 진짜로 잃고, 그것을 받지 않는 기계에서는 잃은 척한다)
+	//==============================================================================
+	fn lose_device(&self) -> bool {
+		if !self.remove_device() {
+			self.state.borrow_mut().commands.pretend_lost();
+		}
+		true
 	}
 
 	//==============================================================================

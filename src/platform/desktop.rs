@@ -42,7 +42,8 @@
 //!   값이 없고 install_graphics_device 로 맡긴 함수가 있으면 그 장치를 끼운다. (desktop/graphicsdevicerequest.rs) 짓지 못하면 까닭을 적고 창을 새로 열어 OpenGL 로 그린다.
 //!   창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다. 이때 엔진은 화면을 넘기지도 수직 동기를 기다리지도 않는다.
 //!   셰이더 적기(VANILLA_SHADER_RECORD_PATH)를 켜면 OpenGL 을 고른 때도 opengl-explicit 으로 돈다. 그 길만 파이프라인을 알아 같이 적고, 그림은 바이트까지 같다. GL 식으로 자원을 짓는 게임 코드는 이 길에서 멈추는데, 그런 게임은 꾸러미를 쓰는 장치로도 돌지 못한다.
-//!   끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 까닭을 담아 멈춘다. 데스크탑에는 자원을 모두 다시 짓는 길이 없다.
+//!   끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 웹에서 컨텍스트를 잃었을 때와 같다. 게임에 GraphicContextEvent::Lost 를 알리고, 프레임 사이에 같은 창으로 장치를 다시 짓고, 엔진의 자원을 다시 지은 뒤 Restored 를 알린다. 지어지지 않으면 1 초마다 다시 해 보고, 2 분 남짓 되지 않으면 까닭을 담아 게임을 끝낸다. (platform/nativeframe.rs 의 recover_device)
+//!   OpenGL 로 도는 창은 잃음을 알 길이 없어 그대로다. 일부러 잃어 보는 것은 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<프레임> 이다. (core/graphicsdevice/replaceabledevice.rs, 끼운 장치에만 걸린다)
 //! - 끼운 장치의 약속 검사(VANILLA_GRAPHICS_DEVICE_CHECK=1): 끼운 장치를 검사 장치로 감싸, 앞단이 부르는 차례와 넘기는 값이 약속에 맞는지 보고 어긋난 것을 표준 오류에 적는다.
 //!   검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.
 //!
@@ -64,6 +65,7 @@ use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::gldevice::GlDevice;
 use crate::core::graphicsdevice::shaderpack::record;
 use crate::core::graphicsdevice::{GraphicsDevice, NullDevice};
 use crate::platform::external::PlatformTouchPhase;
@@ -652,6 +654,7 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 			Err(error) if device_choice == DeviceChoice::Installed => {
 				// 그 기계에서도 게임이 돌게 물러선다. (장치 없이 연 창은 버렸고, OpenGL 은 제 설정을 고른 창을 새로 연다)
 				eprintln!("Engine: 끼운 그래픽 장치로 시작하지 못해 OpenGL 로 그립니다. {}", error);
+				graphicsdevicerequest::forget_graphics_device_factory();
 			}
 			result => {
 				return result;
@@ -755,7 +758,7 @@ fn create_device_window_state(window_event_loop: &WindowEventLoop<'_>, window_at
 			event_loop.create_window(window_attributes)
 		}
 	}.map_err(|error| format!("창 생성 실패: {}", error))?;
-	let output = WindowOutput::Device;
+	let output = WindowOutput::Device { sample_count: u32::from(nativeframe::read_screen_sample_count(engine)) };
 	let graphic = create_graphic(&output, &window, engine)?;
 	if is_visible {
 		window.set_visible(true);
@@ -850,22 +853,43 @@ fn create_graphic(output: &WindowOutput, window: &Window, engine: &Engine) -> Re
 	match output {
 		WindowOutput::OpenGl { context, .. } => {
 			let is_explicit = choose_device()? == DeviceChoice::ExplicitOpenGl;
-			let gl_display = context.display();
-			let gl = unsafe {
-				glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
-			};
-			nativeframe::create_graphic(gl, is_explicit.then_some(screen_size), preserve_drawing_buffer, color_space)
+			nativeframe::create_graphic(load_opengl(context), is_explicit.then_some(screen_size), preserve_drawing_buffer, color_space)
 		}
-		WindowOutput::Device => {
-			let sample_count = u32::from(nativeframe::read_screen_sample_count(engine));
-			let device: Box<dyn GraphicsDevice> = if choose_device()? == DeviceChoice::Null {
-				Box::new(NullDevice::new(sample_count))
+		WindowOutput::Device { .. } => {
+			nativeframe::create_device_graphic(create_device(output, window, engine)?, screen_size, preserve_drawing_buffer, color_space)
+		}
+	}
+}
+
+//==============================================================================
+/// 지금 GL 컨텍스트의 함수 싣기.
+//==============================================================================
+fn load_opengl(context: &PossiblyCurrentContext) -> glow::Context {
+	let gl_display = context.display();
+	unsafe {
+		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
+	}
+}
+
+//==============================================================================
+/// 창에 끼울 장치 짓기. (처음과, 잃은 장치를 되살릴 때)
+///
+/// # 인자
+/// - `output`: 창에 화면을 내는 길. (OpenGL 이면 같은 컨텍스트로 OpenGL 장치를 짓는다)
+/// - `window`: 창.
+/// - `engine`: 엔진. (설정을 읽는다)
+//==============================================================================
+fn create_device(output: &WindowOutput, window: &Window, engine: &Engine) -> Result<Box<dyn GraphicsDevice>, String> {
+	match output {
+		WindowOutput::OpenGl { context, .. } => {
+			Ok(Box::new(GlDevice::new(load_opengl(context))))
+		}
+		WindowOutput::Device { sample_count } => {
+			if choose_device()? == DeviceChoice::Null {
+				return Ok(Box::new(NullDevice::new(*sample_count)));
 			}
-			else {
-				let use_vertical_sync = engine.get_engine_configuration().use_vertical_sync;
-				graphicsdevicerequest::create_requested_device(window, use_vertical_sync, sample_count, color_space)?
-			};
-			nativeframe::create_device_graphic(device, screen_size, preserve_drawing_buffer, color_space)
+			let use_vertical_sync = engine.get_engine_configuration().use_vertical_sync;
+			graphicsdevicerequest::create_requested_device(window, use_vertical_sync, *sample_count, engine.get_color_space())
 		}
 	}
 }
@@ -1553,7 +1577,10 @@ enum WindowOutput {
 	/// OpenGL 의 서피스와 컨텍스트. (엔진이 프레임 끝에 swap_buffers 를 부른다)
 	OpenGl { surface: Surface<WindowSurface>, context: PossiblyCurrentContext },
 	/// 끼운 장치가 스스로 낸다. (지을 때 창에 붙고, begin_frame 이 받은 크기로 화면 판을 맞추고, end_frame 에서 넘긴다)
-	Device,
+	Device {
+		/// 바라는 화면의 표본 수. (창을 연 때의 값, 잃은 장치를 다시 지을 때도 이것이다)
+		sample_count: u32,
+	},
 }
 
 //==============================================================================
@@ -1835,6 +1862,21 @@ impl DesktopApplication {
 	}
 
 	//==============================================================================
+	/// 잃은 그래픽 장치를 같은 창으로 되살리기. (잃지 않았으면 하는 일이 없다, 끝내 되지 않으면 까닭을 담아 게임을 끝낸다)
+	//==============================================================================
+	fn recover_graphics_device(&mut self) {
+		let Some(window_state) = &self.window_state else {
+			return;
+		};
+		let engine = self.engine_runner.engine;
+		if let Err(error) = self.native_frame.recover_device(&self.engine_runner, || create_device(&window_state.output, &window_state.window, engine)) {
+			eprintln!("Engine: {}", error);
+			self.fatal_error = Some(error);
+			engine.exit_application();
+		}
+	}
+
+	//==============================================================================
 	/// 한 프레임 돌고 화면 넘기기.
 	//==============================================================================
 	fn update_frame(&mut self) {
@@ -1854,6 +1896,7 @@ impl DesktopApplication {
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
+		self.recover_graphics_device();
 		if let Some(window_state) = &self.window_state {
 			let window_size = window_state.window.inner_size();
 			self.native_frame.begin_device_frame(&self.engine_runner, window_size.width, window_size.height);

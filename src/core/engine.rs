@@ -339,7 +339,7 @@ pub enum WindowMode {
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphicContextEvent {
-	/// GL 컨텍스트를 잃음. (GPU 메모리 부족, 드라이버 재설정, 백그라운드 회수. 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다)
+	/// 그래픽 컨텍스트를 잃음. (웹은 GPU 메모리 부족, 드라이버 재설정, 백그라운드 회수. 끼운 그래픽 장치로 도는 데스크탑은 드라이버를 새로 깔거나 GPU 가 재설정되거나 외장 GPU 를 뽑았을 때. 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다)
 	Lost,
 	/// 컨텍스트가 되살아나 엔진이 기본 자원을 다시 지음. (게임이 지은 GL 객체와 3D 렌더러, 렌더 타겟은 죽었으니 이때 다시 짓는다)
 	Restored,
@@ -3323,18 +3323,56 @@ impl EngineRunner {
 	}
 
 	//==============================================================================
-	/// 컨텍스트를 잃음. (웹 플랫폼이 webglcontextlost 에서 부른다, 원본 Graphic 의 webglcontextlost 핸들러와 Engine 의 알림)
-	/// - 잃은 깃발을 세우고, 쌓인 묶음을 버리고, GL 상태 기억을 잊고, 엔진 오류 길(표준 오류)로 한 번 알리고, 리스너에 Lost 를 넘긴다.
+	/// 컨텍스트를 잃음. (웹 플랫폼은 webglcontextlost 에서, 네이티브는 끼운 그래픽 장치를 잃은 프레임 뒤에 부른다, 원본 Graphic 의 webglcontextlost 핸들러와 Engine 의 알림)
+	/// - 잃은 깃발을 세우고(끼운 장치는 앞단이 이미 세웠다), 쌓인 묶음을 버리고, GL 상태 기억을 잊고, 엔진 오류 길(표준 오류)로 한 번 알리고, 리스너에 Lost 를 넘긴다.
 	//==============================================================================
-	#[cfg(target_arch = "wasm32")]
 	pub(crate) fn handle_context_lost(&self) {
+		#[cfg(target_arch = "wasm32")]
 		crate::core::glcontext::GlContext::set_context_lost(true);
 		if let Some(mut graphic) = self.engine.get_graphic_mut() {
 			graphic.discard_batch_for_context_loss();
 			graphic.reset_gl_state_cache();
 		}
+		#[cfg(target_arch = "wasm32")]
 		eprintln!("Engine: WebGL2 context lost. Drawing is paused until the context is restored.");
+		#[cfg(not(target_arch = "wasm32"))]
+		eprintln!("Engine: 그래픽 장치를 잃었습니다. 새 장치를 지을 때까지 그리지 않습니다.");
 		self.engine.dispatch_graphic_context_event(GraphicContextEvent::Lost);
+	}
+
+	//==============================================================================
+	/// 잃은 그래픽 장치 버리기. (새것을 짓기 앞에, 창에 붙은 화면 판이 떨어진다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn discard_lost_device(&self) {
+		if let Some(graphic) = self.engine.get_graphic() {
+			graphic.get_gl().discard_lost_device();
+		}
+	}
+
+	//==============================================================================
+	/// 잃은 그래픽 장치를 새것으로 바꾸기. (네이티브, 웹의 handle_context_restored 자리)
+	/// - 새 장치를 끼우고, 기본 자원을 다시 짓고, 기기의 한도를 다시 읽고, 리스너에 Restored 를 넘긴다.
+	///
+	/// # 인자
+	/// - `device`: 새 장치.
+	///
+	/// # 돌려줌
+	/// 기본 자원을 짓지 못하면 까닭. (새 장치도 버리고 잃은 채로 둔다, 부르는 쪽이 뒤에 다시 해 본다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn replace_lost_device(&self, device: Box<dyn crate::core::graphicsdevice::GraphicsDevice>) -> Result<(), String> {
+		if let Some(mut graphic) = self.engine.get_graphic_mut() {
+			graphic.get_gl().replace_installed_device(device);
+			if let Err(error) = graphic.restore_context_resources() {
+				graphic.get_gl().expect_installed().lose();
+				return Err(error);
+			}
+			self.engine.quality_settings.borrow_mut().read_device_limits_from(graphic.get_gl());
+		}
+		eprintln!("Engine: 새 그래픽 장치를 끼우고 엔진의 자원을 다시 지었습니다. 게임이 지은 그래픽 자원은 게임이 다시 짓습니다.");
+		self.engine.dispatch_graphic_context_event(GraphicContextEvent::Restored);
+		Ok(())
 	}
 
 	//==============================================================================

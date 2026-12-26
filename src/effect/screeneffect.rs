@@ -1257,6 +1257,8 @@ pub struct ScreenEffect {
 	region: Option<ScreenEffectRegion>,
 	/// GL 자원을 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
 	gl_context: Weak<GlContext>,
+	/// GL 자원을 만든 때까지 컨텍스트를 잃은 수. (달라졌으면 자원이 사라진 것이라 새로 만든다)
+	context_loss_count: u32,
 }
 
 impl ScreenEffect {
@@ -1276,6 +1278,7 @@ impl ScreenEffect {
 			is_bound: false,
 			region: None,
 			gl_context: Weak::new(),
+			context_loss_count: 0,
 		};
 		screen_effect.reset_all();
 		screen_effect
@@ -1404,6 +1407,13 @@ impl ScreenEffect {
 		let gl = graphic.get_tracked_gl();
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(gl) {
 			self.gl_context = gl_context;
+		}
+		// 컨텍스트를 잃었다 되살아났으면 앞의 자원은 이미 사라졌다. 잊고 새로 짓는다.
+		let context_loss_count = crate::core::glcontext::read_context_loss().1;
+		if self.context_loss_count != context_loss_count {
+			self.context_loss_count = context_loss_count;
+			self.render_target_set = None;
+			self.pass_table.clear();
 		}
 		if let Err(error) = self.ensure_targets(gl, width, height) {
 			eprintln!("ScreenEffect: render target failed: {}", error);

@@ -760,6 +760,23 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 	let decode_result = wasm_bindgen_futures::JsFuture::from(image_element.decode()).await;
 	let _ = web_sys::Url::revoke_object_url(&object_url);
 	decode_result.ok()?;
+	let (image_width, image_height, pixels) = read_image_element_pixels(&image_element)?;
+	let image = crate::core::image::Image::create_from_pixels(image_width, image_height, pixels);
+	// 컨텍스트를 잃었다 되살리면 원본처럼 그림 요소에서 다시 올린다.
+	image.set_source(crate::core::image::ImageSource::Element(image_element));
+	Some(image)
+}
+
+//==============================================================================
+/// 다 푼 그림 요소의 픽셀 읽기. (캔버스에 그려 읽는다, 곧은 알파 RGBA, 못 읽으면 None)
+///
+/// # 인자
+/// - `image_element`: 그림 요소.
+///
+/// # 돌려줌
+/// (너비, 높이, 픽셀).
+//==============================================================================
+pub(crate) fn read_image_element_pixels(image_element: &web_sys::HtmlImageElement) -> Option<(u32, u32, Vec<u8>)> {
 	let mut image_width = image_element.natural_width();
 	let mut image_height = image_element.natural_height();
 	if image_width == 0 || image_height == 0 {
@@ -773,9 +790,9 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 	let context_options = js_sys::Object::new();
 	js_sys::Reflect::set(&context_options, &JsValue::from_str("willReadFrequently"), &JsValue::TRUE).ok()?;
 	let context: web_sys::CanvasRenderingContext2d = canvas.get_context_with_context_options("2d", &context_options).ok()??.dyn_into().ok()?;
-	context.draw_image_with_html_image_element_and_dw_and_dh(&image_element, 0.0, 0.0, image_width as f64, image_height as f64).ok()?;
+	context.draw_image_with_html_image_element_and_dw_and_dh(image_element, 0.0, 0.0, image_width as f64, image_height as f64).ok()?;
 	let image_data = context.get_image_data(0.0, 0.0, image_width as f64, image_height as f64).ok()?;
-	Some(crate::core::image::Image::create_from_pixels(image_width, image_height, image_data.data().0))
+	Some((image_width, image_height, image_data.data().0))
 }
 
 //==============================================================================

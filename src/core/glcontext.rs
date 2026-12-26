@@ -32,9 +32,9 @@ use glow::HasContext;
 mod generated;
 
 thread_local! {
-	/// WebGL 컨텍스트를 잃은 동안 참. (웹 플랫폼이 webglcontextlost 에서 세우고 되살려 자원을 다시 지은 뒤 내린다. 데스크탑은 늘 거짓)
+	/// 컨텍스트를 잃은 동안 참. (웹은 webglcontextlost 에서 서고 자원을 다시 지은 뒤 내려간다. 네이티브는 끼운 그래픽 장치를 잃을 때 서고 새것을 끼우면 내려간다. OpenGL 을 바로 부르는 데스크탑은 늘 거짓)
 	static IS_CONTEXT_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-	/// WebGL 컨텍스트를 잃은 수. (데스크탑은 늘 0)
+	/// 컨텍스트를 잃은 수. (OpenGL 을 바로 부르는 데스크탑은 늘 0)
 	static CONTEXT_LOSS_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -147,7 +147,8 @@ enum DeviceRoute<'a> {
 impl GlContext {
 	//==============================================================================
 	/// 컨텍스트를 잃은 상태인지. (원본 WebGL2RenderingContext.isContextLost, 웹은 webglcontextlost 에서 참이 되고 엔진이 자원을 다시 지은 뒤 거짓이 된다)
-	/// - 잃은 동안 셰이더를 짓거나 그리는 호출은 GL 이 무시하므로 실패해도 셰이더 탓이 아니다. 데스크탑은 컨텍스트를 잃지 않아 늘 거짓이다.
+	/// - 끼운 그래픽 장치(DirectX 12, Metal)로 도는 데스크탑도 같다. 드라이버를 새로 깔거나 GPU 가 재설정되어 장치를 잃으면 참이고, 엔진이 새 장치를 끼우면 거짓이다. OpenGL 로 도는 데스크탑은 늘 거짓이다.
+	/// - 잃은 동안 셰이더를 짓거나 그리는 호출은 무시되므로 실패해도 셰이더 탓이 아니다.
 	///
 	/// # 돌려줌
 	/// 잃은 동안 true.
@@ -170,14 +171,14 @@ impl GlContext {
 	}
 
 	//==============================================================================
-	/// 컨텍스트를 잃었다고 적기. (웹 플랫폼과 시험이 부른다)
+	/// 컨텍스트를 잃었다고 적기. (웹 플랫폼과, 끼운 장치를 잃은 앞단과, 시험이 부른다)
 	//==============================================================================
-	#[cfg(any(target_arch = "wasm32", test))]
 	pub(crate) fn set_context_lost(is_context_lost: bool) {
 		IS_CONTEXT_LOST.with(|cell| cell.set(is_context_lost));
 		if is_context_lost {
 			CONTEXT_LOSS_COUNT.with(|context_loss_count| context_loss_count.set(context_loss_count.get() + 1));
 			gpumemorytracker::forget_all();
+			crate::core::compressedtexture::forget_two_channel_textures();
 		}
 	}
 
@@ -215,6 +216,36 @@ impl GlContext {
 	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn new_installed(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> std::rc::Rc<GlContext> {
 		std::rc::Rc::new(GlContext { device: DeviceSlot::Installed(Box::new(InstalledDevice::new(device, screen_size))), state_cache: GlStateCacheSlot::new_initial(screen_size) })
+	}
+
+	//==============================================================================
+	/// 컨텍스트를 잃을 수 있는지. (참이면 GPU 에 올린 것을 다시 올릴 길을 남겨 둔다, OpenGL 을 바로 부르는 데스크탑은 잃음을 알 길이 없어 거짓)
+	//==============================================================================
+	pub(crate) fn can_lose_context(&self) -> bool {
+		cfg!(target_arch = "wasm32") || self.find_installed().is_some()
+	}
+
+	//==============================================================================
+	/// 잃은 그래픽 장치 버리기. (새것을 짓기 앞에, 끼운 장치가 아니거나 잃지 않았으면 하는 일이 없다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn discard_lost_device(&self) {
+		if let Some(installed_device) = self.find_installed() {
+			installed_device.discard_lost_device();
+		}
+	}
+
+	//==============================================================================
+	/// 잃은 장치 자리에 새 장치 끼우기. (앞 장치의 자원은 모두 죽고, 상태는 GL 의 처음 값이 되고, 잃은 깃발이 내려간다)
+	///
+	/// # 인자
+	/// - `device`: 새 장치.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn replace_installed_device(&self, device: Box<dyn GraphicsDevice>) {
+		let screen_size = self.expect_installed().replace_device(device);
+		glstatecache::set_initial(self, screen_size);
+		GlContext::set_context_lost(false);
 	}
 
 	//==============================================================================
