@@ -627,7 +627,7 @@ impl GlDevice {
 	//==============================================================================
 	/// 한도를 정한 값으로 두기. (시험이 그 기능이 없는 기기를 흉내 낼 때, 묻기 전에 부른다)
 	//==============================================================================
-	#[cfg(all(test, target_os = "macos"))]
+	#[cfg(test)]
 	pub(crate) fn set_limits_for_test(&self, limits: DeviceLimits) {
 		assert!(self.limits.set(limits).is_ok(), "이미 물은 한도다");
 	}
