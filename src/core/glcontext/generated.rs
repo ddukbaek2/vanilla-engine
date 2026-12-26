@@ -1,7 +1,7 @@
 //==============================================================================
 //! GlContext 의 glow 넘기기 메서드. (기계로 지은 파일, 손으로 고치지 않는다)
 //! - glow 0.18.0 의 HasContext 트레이트 메서드 모두(396 개)와 웹의 glow::Context 고유 메서드 가운데 &self 를 받는 것(45 개) 가운데,
-//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 179 개)을 뺀 262 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
+//!   src/core/glcontext.rs 에 손으로 둔 것(상태 캐시를 거치거나 그 값을 잊게 하는 것과, 끼운 장치도 받는 유니폼과 묻기와 비우기와 그리기, 모두 189 개)을 뺀 252 개다. 같은 이름, 같은 꼴로 OpenGL 장치의 glow::Context 를 그대로 부른다.
 //! - 웹 고유 메서드는 glow 와 같은 cfg(all(target_family = "wasm", not(target_os = "emscripten"))) 로 가른다.
 //! - 지은 법: glow-0.18.0/src/lib.rs 의 `pub trait HasContext` 선언에서 메서드 선언(속성 #[doc(alias)] 와 함께)을 차례대로 읽고,
 //!   glow-0.18.0/src/web_sys.rs 의 첫 `impl Context` 블록에서 `pub fn`, `pub unsafe fn` 가운데 첫 인자가 self 인 것을 읽는다.
@@ -851,20 +851,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `buffer`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn is_buffer(&self, buffer: glow::Buffer) -> bool {
-		unsafe { self.read_opengl("is_buffer").is_buffer(buffer) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `binding_index`: glow 의 같은 인자.
 	/// - `buffer`: glow 의 같은 인자.
 	/// - `offset`: glow 의 같은 인자.
@@ -1004,19 +990,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn named_buffer_data_u8_slice(&self, buffer: glow::Buffer, data: &[u8], usage: u32) {
 		unsafe { self.read_opengl("named_buffer_data_u8_slice").named_buffer_data_u8_slice(buffer, data, usage) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `offset`: glow 의 같은 인자.
-	/// - `src_data`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn buffer_sub_data_u8_slice(&self, target: u32, offset: i32, src_data: &[u8]) {
-		unsafe { self.read_opengl("buffer_sub_data_u8_slice").buffer_sub_data_u8_slice(target, offset, src_data) }
 	}
 
 	//==============================================================================
@@ -1268,17 +1241,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `index`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn disable_vertex_attrib_array(&self, index: u32) {
-		unsafe { self.read_opengl("disable_vertex_attrib_array").disable_vertex_attrib_array(index) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `groups_x`: glow 의 같은 인자.
 	/// - `groups_y`: glow 의 같은 인자.
 	/// - `groups_z`: glow 의 같은 인자.
@@ -1397,17 +1359,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn enable_vertex_array_attrib(&self, vao: glow::VertexArray, index: u32) {
 		unsafe { self.read_opengl("enable_vertex_array_attrib").enable_vertex_array_attrib(vao, index) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `index`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn enable_vertex_attrib_array(&self, index: u32) {
-		unsafe { self.read_opengl("enable_vertex_attrib_array").enable_vertex_attrib_array(index) }
 	}
 
 	//==============================================================================
@@ -1592,20 +1543,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn get_parameter_string(&self, parameter: u32) -> String {
 		unsafe { self.read_opengl("get_parameter_string").get_parameter_string(parameter) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `parameter`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_parameter_buffer(&self, parameter: u32) -> Option<glow::Buffer> {
-		unsafe { self.read_opengl("get_parameter_buffer").get_parameter_buffer(parameter) }
 	}
 
 	//==============================================================================
@@ -2378,32 +2315,6 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `parameter`: glow 의 같은 인자.
-	/// - `value`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn tex_parameter_f32(&self, target: u32, parameter: u32, value: f32) {
-		unsafe { self.read_opengl("tex_parameter_f32").tex_parameter_f32(target, parameter, value) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `parameter`: glow 의 같은 인자.
-	/// - `value`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn tex_parameter_i32(&self, target: u32, parameter: u32, value: i32) {
-		unsafe { self.read_opengl("tex_parameter_i32").tex_parameter_i32(target, parameter, value) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `texture`: glow 의 같은 인자.
 	/// - `parameter`: glow 의 같은 인자.
 	/// - `value`: glow 의 같은 인자.
@@ -2661,55 +2572,12 @@ impl GlContext {
 	///
 	/// # 인자
 	/// - `index`: glow 의 같은 인자.
-	/// - `divisor`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn vertex_attrib_divisor(&self, index: u32, divisor: u32) {
-		unsafe { self.read_opengl("vertex_attrib_divisor").vertex_attrib_divisor(index, divisor) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `index`: glow 의 같은 인자.
 	/// - `pname`: glow 의 같은 인자.
 	/// - `result`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
 	pub unsafe fn get_vertex_attrib_parameter_f32_slice(&self, index: u32, pname: u32, result: &mut [f32]) {
 		unsafe { self.read_opengl("get_vertex_attrib_parameter_f32_slice").get_vertex_attrib_parameter_f32_slice(index, pname, result) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `index`: glow 의 같은 인자.
-	/// - `size`: glow 의 같은 인자.
-	/// - `data_type`: glow 의 같은 인자.
-	/// - `normalized`: glow 의 같은 인자.
-	/// - `stride`: glow 의 같은 인자.
-	/// - `offset`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn vertex_attrib_pointer_f32(&self, index: u32, size: i32, data_type: u32, normalized: bool, stride: i32, offset: i32) {
-		unsafe { self.read_opengl("vertex_attrib_pointer_f32").vertex_attrib_pointer_f32(index, size, data_type, normalized, stride, offset) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `index`: glow 의 같은 인자.
-	/// - `size`: glow 의 같은 인자.
-	/// - `data_type`: glow 의 같은 인자.
-	/// - `stride`: glow 의 같은 인자.
-	/// - `offset`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn vertex_attrib_pointer_i32(&self, index: u32, size: i32, data_type: u32, stride: i32, offset: i32) {
-		unsafe { self.read_opengl("vertex_attrib_pointer_i32").vertex_attrib_pointer_i32(index, size, data_type, stride, offset) }
 	}
 
 	//==============================================================================

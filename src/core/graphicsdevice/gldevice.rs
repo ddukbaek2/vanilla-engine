@@ -23,8 +23,10 @@ use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::FormatFamily;
 use crate::core::glcontext::read_context_loss;
 use crate::core::graphic::{is_gl_binding_present, GlShader, GlUniformLocation};
+use crate::core::graphicsdevice::glrenderstate;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
+use crate::graphics3d::stencilstate::CompareFunction;
 use glow::HasContext;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -277,6 +279,78 @@ fn list_sampler_parameters(sampler: &SamplerDescriptor, last_level: i32) -> [(u3
 }
 
 //==============================================================================
+/// GL 의 텍스처 성질 하나를 샘플러에 적기. (list_sampler_parameters 를 거꾸로, 게임이 tex_parameter_* 로 준 것을 끼운 장치에 넘길 때)
+/// - GL 이 받지 않는 값이면 그대로 둔다.
+///
+/// # 인자
+/// - `sampler`: 고칠 샘플러.
+/// - `compare_function`: 텍스처의 깊이 견주기. (GL 은 견주기를 꺼도 고른 함수를 기억한다)
+/// - `parameter`: 성질의 GL 이름.
+/// - `value`: 값. (열거 값도 실수로)
+///
+/// # 돌려줌
+/// 샘플러에 없는 성질이나 감싸기면, 받은 것을 담은 글. (멈출 때 함수 이름 뒤에 붙인다)
+//==============================================================================
+pub(crate) fn edit_sampler(sampler: &mut SamplerDescriptor, compare_function: &mut CompareFunction, parameter: u32, value: f32) -> Result<(), String> {
+	let enumeration = value.round() as u32;
+	match parameter {
+		glow::TEXTURE_MIN_FILTER => {
+			let filter = [(false, MipmapFilter::None), (true, MipmapFilter::None), (false, MipmapFilter::Nearest), (true, MipmapFilter::Nearest), (false, MipmapFilter::Linear), (true, MipmapFilter::Linear)].into_iter().find(|(is_minify_linear, mipmap)| read_minify_filter(&SamplerDescriptor { is_minify_linear: *is_minify_linear, mipmap: *mipmap, ..*sampler }) == enumeration);
+			if let Some((is_minify_linear, mipmap)) = filter {
+				sampler.is_minify_linear = is_minify_linear;
+				sampler.mipmap = mipmap;
+			}
+		}
+		glow::TEXTURE_MAG_FILTER => {
+			if enumeration == glow::NEAREST || enumeration == glow::LINEAR {
+				sampler.is_magnify_linear = enumeration == glow::LINEAR;
+			}
+		}
+		glow::TEXTURE_WRAP_S | glow::TEXTURE_WRAP_T | glow::TEXTURE_WRAP_R => {
+			let wrap_index = [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T, glow::TEXTURE_WRAP_R].iter().position(|name| *name == parameter).unwrap_or(0);
+			match [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::MirroredRepeat].into_iter().find(|wrap| read_wrap_mode(*wrap) == enumeration) {
+				Some(wrap) => {
+					sampler.wrap[wrap_index] = wrap;
+				}
+				None if enumeration == glow::CLAMP_TO_BORDER || enumeration == glow::MIRROR_CLAMP_TO_EDGE => {
+					return Err(format!("(감싸기 0x{:X})", enumeration));
+				}
+				None => {
+				}
+			}
+		}
+		glow::TEXTURE_COMPARE_MODE => {
+			if enumeration == glow::NONE || enumeration == glow::COMPARE_REF_TO_TEXTURE {
+				sampler.compare = (enumeration != glow::NONE).then_some(*compare_function);
+			}
+		}
+		glow::TEXTURE_COMPARE_FUNC => {
+			if let Ok(function) = glrenderstate::find_compare_function(enumeration) {
+				*compare_function = function;
+				sampler.compare = sampler.compare.map(|_| function);
+			}
+		}
+		glow::TEXTURE_BASE_LEVEL | glow::TEXTURE_MAX_LEVEL => {
+			if value >= 0.0 {
+				sampler.level_range[(parameter == glow::TEXTURE_MAX_LEVEL) as usize] = value as u8;
+			}
+		}
+		glow::TEXTURE_MIN_LOD | glow::TEXTURE_MAX_LOD => {
+			sampler.lod_range[(parameter == glow::TEXTURE_MAX_LOD) as usize] = value;
+		}
+		glow::TEXTURE_MAX_ANISOTROPY_EXT => {
+			if value >= 1.0 {
+				sampler.maximum_anisotropy = value;
+			}
+		}
+		_ => {
+			return Err(format!("(이름 0x{:X})", parameter));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
 /// 행 사이의 빈틈을 뺀 바이트. (빈틈이 없으면 받은 그대로)
 //==============================================================================
 fn pack_rows(bytes: &[u8], row_byte_count: usize, packed_row_byte_count: usize, row_count: usize) -> Cow<'_, [u8]> {
@@ -339,6 +413,36 @@ struct GlTextureTable {
 	/// 기억한 때의 잃은 수. (컨텍스트를 잃으면 텍스처가 모두 사라져 비운다)
 	loss_count: u32,
 	record_table: HashMap<TextureHandle, GlTextureRecord>,
+}
+
+//==============================================================================
+/// GL 의 쓰임 힌트가 말하는 고치는 잦기. (GL 식으로 지은 버퍼를 끼운 장치에 넘길 때)
+//==============================================================================
+pub(crate) fn read_buffer_update(usage: u32) -> BufferUpdate {
+	match usage {
+		glow::STATIC_DRAW | glow::STATIC_READ | glow::STATIC_COPY => BufferUpdate::Rarely,
+		glow::STREAM_DRAW | glow::STREAM_READ | glow::STREAM_COPY => BufferUpdate::EveryFrame,
+		_ => BufferUpdate::Sometimes,
+	}
+}
+
+//==============================================================================
+/// GL 의 성분 수와 형식에 맞는 정점 속성의 꼴. (GlDevice::attach_attribute 를 거꾸로, 표에 없으면 None)
+///
+/// # 인자
+/// - `component_count`: 성분의 수.
+/// - `component_type`: 성분의 GL 형식. (FLOAT 같은 것)
+/// - `is_normalized`: 정수를 0 ~ 1 로 읽는지. (실수에는 뜻이 없다)
+/// - `is_integer`: 셰이더가 정수로 읽는지.
+//==============================================================================
+pub(crate) fn find_vertex_format(component_count: i32, component_type: u32, is_normalized: bool, is_integer: bool) -> Option<VertexFormat> {
+	match (component_type, component_count, is_normalized, is_integer) {
+		(glow::FLOAT, 1..=4, _, false) => Some(VertexFormat::new_float(component_count as usize)),
+		(glow::UNSIGNED_SHORT, 4, false, true) => Some(VertexFormat::Uint16x4),
+		(glow::UNSIGNED_SHORT, 4, false, false) => Some(VertexFormat::Uscaled16x4),
+		(glow::UNSIGNED_BYTE, 4, true, false) => Some(VertexFormat::Unorm8x4),
+		_ => None,
+	}
 }
 
 //==============================================================================
@@ -1188,6 +1292,7 @@ impl GlDevice {
 		if descriptor.sampler.maximum_anisotropy > 1.0 {
 			self.apply_anisotropy(target, descriptor.sampler.maximum_anisotropy);
 		}
+		self.apply_lod_range(target, descriptor.sampler.lod_range, SamplerDescriptor::ALL_LODS);
 		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { target, sampler: Some(descriptor.sampler), last_level, format: Some(descriptor.format) });
 		Ok(texture)
 	}
@@ -1219,6 +1324,19 @@ impl GlDevice {
 		if let Some(maximum_anisotropy) = self.get_limits().maximum_anisotropy {
 			unsafe {
 				self.context.tex_parameter_f32(target, glow::TEXTURE_MAX_ANISOTROPY_EXT, anisotropy.min(maximum_anisotropy).max(1.0));
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 묶인 텍스처에 밉 단계를 자르는 값 걸기. (앞의 값과 다른 것만, 앞의 값을 모르는 텍스처는 처음 값이라고 본다)
+	//==============================================================================
+	fn apply_lod_range(&self, target: u32, lod_range: [f32; 2], previous_lod_range: [f32; 2]) {
+		for (parameter, (value, previous_value)) in [glow::TEXTURE_MIN_LOD, glow::TEXTURE_MAX_LOD].into_iter().zip(lod_range.into_iter().zip(previous_lod_range)) {
+			if value != previous_value {
+				unsafe {
+					self.context.tex_parameter_f32(target, parameter, value);
+				}
 			}
 		}
 	}
@@ -2245,6 +2363,7 @@ impl GraphicsDevice for GlDevice {
 		if record.sampler.is_none_or(|previous_sampler| previous_sampler.maximum_anisotropy != sampler.maximum_anisotropy) {
 			self.apply_anisotropy(record.target, sampler.maximum_anisotropy);
 		}
+		self.apply_lod_range(record.target, sampler.lod_range, record.sampler.map_or(SamplerDescriptor::ALL_LODS, |previous_sampler| previous_sampler.lod_range));
 		self.borrow_texture_table().record_table.insert(texture, GlTextureRecord { sampler: Some(*sampler), ..record });
 	}
 
@@ -2289,6 +2408,13 @@ impl GraphicsDevice for GlDevice {
 			if let Some(maximum_anisotropy) = self.get_limits().maximum_anisotropy {
 				unsafe {
 					context.sampler_parameter_f32(sampler_handle, glow::TEXTURE_MAX_ANISOTROPY_EXT, sampler.maximum_anisotropy.min(maximum_anisotropy));
+				}
+			}
+		}
+		for (parameter, (value, initial_value)) in [glow::TEXTURE_MIN_LOD, glow::TEXTURE_MAX_LOD].into_iter().zip(sampler.lod_range.into_iter().zip(SamplerDescriptor::ALL_LODS)) {
+			if value != initial_value {
+				unsafe {
+					context.sampler_parameter_f32(sampler_handle, parameter, value);
 				}
 			}
 		}

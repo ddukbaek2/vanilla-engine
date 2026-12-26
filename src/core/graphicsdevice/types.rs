@@ -32,6 +32,7 @@ pub type TimerHandle = <glow::Context as glow::HasContext>::Query;
 
 //==============================================================================
 /// 백엔드가 자원 번호로 손잡이를 짓고 되읽는 길. (네이티브만, 웹의 손잡이는 밖에서 지을 수 없다)
+/// - 버퍼와 정점 묶음의 번호는 0x8000_0000 아래를 쓴다. 그 위는 앞단이 GL 식으로 지은 것의 이름에 쓰고 장치에는 넘기지 않는다. (drawcontext/vertexmemory.rs)
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 pub trait DeviceHandle: Copy {
@@ -239,11 +240,16 @@ pub struct SamplerDescriptor {
 	pub maximum_anisotropy: f32,
 	/// 읽을 밉 단계의 처음과 끝. (GL 의 BASE_LEVEL 과 MAX_LEVEL, 텍스처에 붙은 샘플러만 쓴다)
 	pub level_range: [u8; 2],
+	/// 고른 밉 단계를 자르는 가장 작은 값과 가장 큰 값. (GL 의 MIN_LOD 와 MAX_LOD, level_range 의 처음 단계가 0 이다)
+	/// - Metal 은 MTLSamplerDescriptor 의 lodMinClamp 와 lodMaxClamp, DirectX 12 는 D3D12_SAMPLER_DESC 의 MinLOD 와 MaxLOD 다. 두 쪽 다 0 보다 작은 값은 0 으로 본다.
+	pub lod_range: [f32; 2],
 }
 
 impl SamplerDescriptor {
 	/// 처음부터 끝까지의 밉 단계. (끝이 u8::MAX 면 텍스처의 마지막 단계까지다)
 	pub const ALL_LEVELS: [u8; 2] = [0, u8::MAX];
+	/// 자르지 않는 밉 단계의 값. (GL 의 처음 값)
+	pub const ALL_LODS: [f32; 2] = [-1000.0, 1000.0];
 
 	//==============================================================================
 	/// 늘릴 때와 줄일 때를 같게 거르는 샘플러. (모든 방향을 같게 감싸고, 견주지 않고, 이방성이 없고, 모든 단계를 읽는다)
@@ -257,7 +263,7 @@ impl SamplerDescriptor {
 	/// 샘플러의 값.
 	//==============================================================================
 	pub const fn new(is_linear: bool, mipmap: MipmapFilter, wrap: WrapMode) -> SamplerDescriptor {
-		SamplerDescriptor { is_magnify_linear: is_linear, is_minify_linear: is_linear, mipmap, wrap: [wrap; 3], compare: None, maximum_anisotropy: 1.0, level_range: SamplerDescriptor::ALL_LEVELS }
+		SamplerDescriptor { is_magnify_linear: is_linear, is_minify_linear: is_linear, mipmap, wrap: [wrap; 3], compare: None, maximum_anisotropy: 1.0, level_range: SamplerDescriptor::ALL_LEVELS, lod_range: SamplerDescriptor::ALL_LODS }
 	}
 }
 
@@ -362,6 +368,8 @@ pub struct TextureRegion {
 
 //==============================================================================
 /// 버퍼의 종류.
+/// - 거의 언제나 이 쓰임으로만 걸린다. 다만 앞단이 GL 식으로 받은 버퍼는 처음 내용을 넣은 대상의 종류로 짓고, 뒤에 다른 쓰임으로 걸 수 있다. (정점으로 올린 것을 색인으로 거는 것은 GL 에서 된다)
+///   Metal 의 MTLBuffer 는 쓰임을 가리지 않는다. DirectX 12 의 백엔드는 버퍼를 COMMON 상태로 두어 쓰임마다 저절로 옮겨 가게 하고, 유니폼으로도 걸 수 있게 크기를 256 의 배수로 올려 짓는다.
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferKind {

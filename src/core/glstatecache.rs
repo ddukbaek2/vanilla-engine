@@ -1546,7 +1546,10 @@ pub(crate) fn note_vertex_array_bound(gl: &GlContext, vertex_array: Option<GlVer
 /// 버텍스 어레이 만들기. (지운 이름을 GL 이 다시 주면 지운 기억에서 뺀다)
 #[inline]
 pub(crate) unsafe fn create_vertex_array(gl: &GlContext) -> Result<GlVertexArray, String> {
-	let vertex_array = unsafe { gl.request_opengl("create_vertex_array")?.create_vertex_array() }?;
+	let Some(context) = gl.find_opengl() else {
+		return gl.expect_installed().create_front_vertex_array();
+	};
+	let vertex_array = unsafe { context.create_vertex_array() }?;
 	note_vertex_array_created(gl, vertex_array);
 	Ok(vertex_array)
 }
@@ -1772,7 +1775,10 @@ pub(crate) fn note_device_buffer_bound(gl: &GlContext, target: u32, buffer: GlBu
 #[track_caller]
 #[inline]
 pub(crate) unsafe fn create_buffer(gl: &GlContext) -> Result<GlBuffer, String> {
-	let buffer = unsafe { gl.request_opengl("create_buffer")?.create_buffer() }?;
+	let buffer = match gl.find_opengl() {
+		Some(context) => unsafe { context.create_buffer() },
+		None => gl.expect_installed().create_front_buffer(),
+	}?;
 	note_buffer_created(gl, buffer, None);
 	Ok(buffer)
 }

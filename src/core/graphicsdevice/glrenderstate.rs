@@ -93,7 +93,7 @@ fn find_table_entry<T: Copy>(table: &[(T, u32)], value: u32, name: &str) -> Resu
 //==============================================================================
 /// GL 값에 짝인 견주기. (없으면 까닭)
 //==============================================================================
-fn find_compare_function(value: u32) -> Result<CompareFunction, String> {
+pub(crate) fn find_compare_function(value: u32) -> Result<CompareFunction, String> {
 	COMPARE_FUNCTION_LIST.into_iter().find(|compare| compare.to_gl() == value).ok_or_else(|| format!("장치의 표에 없는 견주기입니다. (0x{:X})", value))
 }
 

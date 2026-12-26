@@ -134,6 +134,29 @@ struct Stage {
 	vertex_input_list: Vec<VertexInputHandle>,
 	/// 2D, 큐브, 정수.
 	program_list: Vec<ProgramHandle>,
+	/// GL 식으로 지은 정점 버퍼 셋.
+	front_buffer_list: Vec<BufferHandle>,
+	/// GL 식으로 지은 색인. (32 비트의 작은 수라 16 비트로 읽어도 받는 범위다)
+	front_index_buffer: BufferHandle,
+	/// GL 식으로 지은 정점 묶음 둘과, 색인을 32 비트로도 그릴 수 있는지.
+	front_vertex_array_list: Vec<(VertexInputHandle, bool)>,
+}
+
+//==============================================================================
+/// GL 식 버퍼에 담을 정점. (자리 실수 셋, 색 실수 넷)
+//==============================================================================
+fn build_vertices(seed: usize, vertex_count: usize) -> Vec<u8> {
+	to_bytes(&(0..vertex_count * 7).map(|index| {
+		let value = ((index * 7 + seed * 13) % 19) as f32 / 9.5;
+		if index % 7 < 3 { value - 1.0 } else { value * 0.6 }
+	}).collect::<Vec<f32>>())
+}
+
+//==============================================================================
+/// GL 식 색인의 바이트. (32 비트)
+//==============================================================================
+fn build_wide_indices(seed: usize, index_count: usize) -> Vec<u8> {
+	(0..index_count).flat_map(|index| (((index * 5 + seed) % 9) as u32).to_ne_bytes()).collect()
 }
 
 //==============================================================================
@@ -221,7 +244,7 @@ impl Stage {
 			.iter()
 			.map(|fragment_source| gl.create_device_program(&ProgramDescriptor { label: "시험", vertex_source: VERTEX_SOURCE, fragment_source, attribute_locations: &[("vertexPosition", 0), ("vertexColor", 1)], uniform_blocks: &[("TestBlock", 3)], is_deferred: false }).expect("프로그램"))
 			.collect();
-		let stage = Stage {
+		let mut stage = Stage {
 			target_list,
 			color_texture_table,
 			plane_texture_list: vec![create_plane_texture(gl, 1, false), create_plane_texture(gl, 2, false), create_plane_texture(gl, 3, true)],
@@ -232,8 +255,23 @@ impl Stage {
 			index_buffer,
 			vertex_input_list,
 			program_list,
+			front_buffer_list: Vec::new(),
+			front_index_buffer: index_buffer,
+			front_vertex_array_list: Vec::new(),
 		};
 		unsafe {
+			for seed in 0..3 {
+				let buffer = gl.create_buffer().expect("버퍼");
+				gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(seed, 10), glow::DYNAMIC_DRAW);
+				stage.front_buffer_list.push(buffer);
+			}
+			stage.front_index_buffer = gl.create_buffer().expect("색인");
+			for array_index in 0..2 {
+				let vertex_array = stage.create_front_vertex_array(gl, array_index);
+				stage.front_vertex_array_list.push((vertex_array, true));
+			}
+			gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &build_wide_indices(1, 12), glow::STATIC_DRAW);
 			for program in &stage.program_list {
 				gl.use_program(Some(*program));
 				let find = |name: &str| gl.find_device_uniform(*program, name);
@@ -256,6 +294,40 @@ impl Stage {
 			gl.active_texture(glow::TEXTURE0);
 		}
 		stage
+	}
+
+	//==============================================================================
+	/// GL 식 정점 묶음 하나. (정점 버퍼 하나와 색인을 걸고 묶은 채 둔다)
+	//==============================================================================
+	unsafe fn create_front_vertex_array(&self, gl: &GlContext, buffer_index: usize) -> VertexInputHandle {
+		unsafe {
+			let vertex_array = gl.create_vertex_array().expect("정점 묶음");
+			gl.bind_vertex_array(Some(vertex_array));
+			gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.front_index_buffer));
+			gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.front_buffer_list[buffer_index]));
+			for (location, component_count, byte_offset) in [(0, 3, 0), (1, 4, 12)] {
+				gl.enable_vertex_attrib_array(location);
+				gl.vertex_attrib_pointer_f32(location, component_count, glow::FLOAT, false, VERTEX_BYTE_COUNT as i32, byte_offset);
+			}
+			vertex_array
+		}
+	}
+
+	//==============================================================================
+	/// 그 판에 맞는 프로그램과 GL 식 정점 묶음으로 그리기. (색인으로 그리면 묶음이 받는 폭 가운데 하나로)
+	//==============================================================================
+	unsafe fn draw_front(&self, gl: &GlContext, target_index: usize, is_cube: bool, array_index: usize, is_indexed: bool, instance_count: i32, is_wide_wanted: bool) {
+		let program_index = if target_index == INTEGER { 2 } else { is_cube as usize };
+		let (vertex_array, is_wide_allowed) = self.front_vertex_array_list[array_index];
+		unsafe {
+			gl.use_program(Some(self.program_list[program_index]));
+			gl.bind_vertex_array(Some(vertex_array));
+			match (is_indexed, is_wide_allowed && is_wide_wanted) {
+				(false, _) => gl.draw_arrays_instanced(glow::TRIANGLES, 0, 9, instance_count),
+				(true, true) => gl.draw_elements_instanced(glow::TRIANGLES, 9, glow::UNSIGNED_INT, 12, instance_count),
+				(true, false) => gl.draw_elements_instanced(glow::TRIANGLES, 9, glow::UNSIGNED_SHORT, 6, instance_count),
+			}
+		}
 	}
 
 	//==============================================================================
@@ -660,6 +732,116 @@ fn bindings_and_deletes_match_opengl() {
 }
 
 //==============================================================================
+/// 묶인 정점 묶음의 자리나 색을 버퍼 하나에서 읽게 하기. (꼴과 시작 자리와 나눗수를 마구 고른다, 버퍼는 정점 열 개보다 작지 않다)
+//==============================================================================
+unsafe fn point_random_attribute(gl: &GlContext, buffer: BufferHandle, sequence: &mut NumberSequence, location: u32) {
+	let first_vertex = (sequence.read(2) * VERTEX_BYTE_COUNT) as i32;
+	let stride = VERTEX_BYTE_COUNT as i32;
+	unsafe {
+		gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+		if location == 0 {
+			gl.vertex_attrib_pointer_f32(0, 2 + sequence.read(2) as i32, glow::FLOAT, false, stride, first_vertex);
+			return;
+		}
+		match sequence.read(4) {
+			0 => gl.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_BYTE, true, stride, first_vertex + 12),
+			1 => gl.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_SHORT, false, stride, first_vertex + 12),
+			2 => gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, first_vertex + 12),
+			_ => gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, first_vertex + 12),
+		}
+		gl.vertex_attrib_divisor(1, (sequence.read(3) == 0) as u32);
+	}
+}
+
+//==============================================================================
+/// 마구 고른 정점의 걸음 하나. (GL 식으로 짓기, 고치기, 지우기와, 앞단 함수로 지은 것과 섞기)
+//==============================================================================
+unsafe fn run_random_vertex_step(gl: &GlContext, stage: &mut Stage, sequence: &mut NumberSequence) {
+	let (array_index, buffer_index) = (sequence.read(2), sequence.read(3));
+	let buffer = stage.front_buffer_list[buffer_index];
+	unsafe {
+		match sequence.read(12) {
+			0 | 1 => {
+				gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(sequence.read(50), 10 + sequence.read(3)), sequence.pick(&[glow::STATIC_DRAW, glow::DYNAMIC_DRAW, glow::STREAM_DRAW]));
+			}
+			2 => {
+				gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+				gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (sequence.read(9) * VERTEX_BYTE_COUNT) as i32, &build_vertices(sequence.read(50), 1));
+			}
+			3..=5 => {
+				gl.bind_vertex_array(Some(stage.front_vertex_array_list[array_index].0));
+				let location = sequence.read(3).min(1) as u32;
+				point_random_attribute(gl, buffer, sequence, location);
+			}
+			6 => {
+				gl.bind_vertex_array(Some(stage.front_vertex_array_list[array_index].0));
+				if sequence.read(2) == 0 {
+					gl.disable_vertex_attrib_array(1);
+				}
+				else {
+					gl.enable_vertex_attrib_array(1);
+				}
+			}
+			7 => {
+				gl.bind_vertex_array(Some(stage.front_vertex_array_list[array_index].0));
+				let is_front = sequence.read(3) > 0;
+				gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(if is_front { stage.front_index_buffer } else { stage.index_buffer }));
+				if is_front {
+					gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &build_wide_indices(sequence.read(9), 12 + sequence.read(2) * 3), glow::STATIC_DRAW);
+				}
+				stage.front_vertex_array_list[array_index].1 = is_front;
+			}
+			8 => {
+				// 묶인 묶음에서는 풀리고, 묶이지 않은 묶음은 지운 버퍼를 이어 읽는다.
+				let bound_vertex_array = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+				gl.delete_buffer(buffer);
+				let replacing_buffer = gl.create_buffer().expect("버퍼");
+				stage.front_buffer_list[buffer_index] = replacing_buffer;
+				gl.bind_buffer(glow::ARRAY_BUFFER, Some(replacing_buffer));
+				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(sequence.read(50), 10), glow::STATIC_DRAW);
+				if bound_vertex_array.is_some() {
+					for location in 0..2 {
+						point_random_attribute(gl, replacing_buffer, sequence, location);
+					}
+				}
+			}
+			9 => {
+				gl.delete_vertex_array(stage.front_vertex_array_list[array_index].0);
+				let vertex_array = stage.create_front_vertex_array(gl, buffer_index);
+				stage.front_vertex_array_list[array_index] = (vertex_array, true);
+			}
+			10 => {
+				let vertex_array = stage.front_vertex_array_list[array_index].0;
+				match sequence.read(3) {
+					0 => gl.write_device_buffer(buffer, 0, &build_vertices(sequence.read(50), 10 + sequence.read(2)), true),
+					1 => {
+						gl.set_device_index_buffer(vertex_array, Some((stage.index_buffer, IndexFormat::Uint16)));
+						stage.front_vertex_array_list[array_index].1 = false;
+					}
+					_ => {
+						let mut builder = VertexInputBuilder::new();
+						builder.add_buffer(sequence.pick(&[buffer, stage.vertex_buffer]), VERTEX_BYTE_COUNT, false, [(1, VertexFormat::Float4, 12)]);
+						gl.add_device_vertex_attributes(vertex_array, &builder.get_descriptor());
+					}
+				}
+			}
+			_ => {
+				// 앞단 함수로 지은 묶음을 GL 식으로 고친다. (아홉 정점짜리 버퍼로 되돌리기도 한다)
+				gl.bind_vertex_array(Some(stage.vertex_input_list[sequence.read(2)]));
+				if sequence.read(3) == 0 {
+					gl.bind_buffer(glow::ARRAY_BUFFER, Some(stage.vertex_buffer));
+					gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, VERTEX_BYTE_COUNT as i32, 0);
+				}
+				else {
+					point_random_attribute(gl, buffer, sequence, 0);
+				}
+			}
+		}
+	}
+}
+
+//==============================================================================
 /// 마구 고른 걸음 하나. (상태, 묶기, 비우기, 그리기, 올리기, 판 바꾸기, 지우기)
 ///
 /// # 돌려줌
@@ -679,7 +861,7 @@ unsafe fn run_random_step(gl: &GlContext, stage: &mut Stage, sequence: &mut Numb
 	let compare_list = [glow::ALWAYS, glow::EQUAL, glow::LESS, glow::LEQUAL, glow::GREATER, glow::NEVER];
 	let operation_list = [glow::KEEP, glow::ZERO, glow::REPLACE, glow::INCR_WRAP, glow::DECR, glow::INVERT];
 	unsafe {
-		match sequence.read(34) {
+		match sequence.read(42) {
 			0..=2 => {
 				*target_index = sequence.read(5);
 				gl.bind_framebuffer(glow::FRAMEBUFFER, Some(stage.target_list[*target_index]));
@@ -788,14 +970,21 @@ unsafe fn run_random_step(gl: &GlContext, stage: &mut Stage, sequence: &mut Numb
 					gl.clear(glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 				}
 			},
+			28..=32 => run_random_vertex_step(gl, stage, sequence),
 			_ => {
 				// 그리는 판의 텍스처를 읽는 그리기는 GL 에서도 결과가 정해지지 않는다. 알파 덮기의 무늬도 기기가 정한다.
 				let is_feedback = *target_index == SINGLE && [glow::TEXTURE0, glow::TEXTURE2].iter().any(|unit| glstatecache::is_texture_bound(gl, *unit, glow::TEXTURE_2D, Some(stage.color_texture_table[SINGLE][0])));
 				let is_cube = sequence.read(3) == 0;
 				let (vertex_input_index, is_indexed, instance_count) = (sequence.read(2), coin(sequence), 1 + sequence.read(2) as i32);
+				let (is_front, is_wide_wanted) = (coin(sequence), coin(sequence));
 				if !is_feedback {
 					gl.bind_framebuffer(glow::FRAMEBUFFER, Some(stage.target_list[*target_index]));
-					stage.draw(gl, *target_index, is_cube, vertex_input_index, is_indexed, instance_count);
+					if is_front {
+						stage.draw_front(gl, *target_index, is_cube, vertex_input_index, is_indexed, instance_count, is_wide_wanted);
+					}
+					else {
+						stage.draw(gl, *target_index, is_cube, vertex_input_index, is_indexed, instance_count);
+					}
 				}
 			}
 		}
@@ -997,6 +1186,13 @@ struct DeviceRecord {
 	attachment_table: HashMap<RenderTargetHandle, Vec<Option<TextureHandle>>>,
 	/// 창의 꼴. (창 없는 컨텍스트의 화면에는 붙은 것이 없어 시험이 정한다)
 	screen_signature: Option<TargetSignature>,
+	live_buffer_set: HashSet<BufferHandle>,
+	/// 살아 있는 정점 묶음과 칸마다의 버퍼, 색인 버퍼.
+	vertex_input_table: HashMap<VertexInputHandle, (Vec<BufferHandle>, Option<BufferHandle>)>,
+	/// 연 패스에서 고른 정점 묶음.
+	chosen_vertex_input: Option<VertexInputHandle>,
+	/// 버퍼와 정점 묶음을 짓고 고치고 지운 것. (call_list 와 따로)
+	vertex_call_list: Vec<String>,
 }
 
 //==============================================================================
@@ -1059,14 +1255,7 @@ impl GraphicsDevice for RecordingDevice {
 		set_texture_sampler(texture: TextureHandle, sampler: &SamplerDescriptor);
 		create_sampler(sampler: &SamplerDescriptor) -> Result<SamplerHandle, String>;
 		delete_sampler(sampler: SamplerHandle);
-		create_buffer(descriptor: &BufferDescriptor) -> Result<BufferHandle, String>;
-		delete_buffer(buffer: BufferHandle);
-		create_vertex_input(descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String>;
-		add_vertex_attributes(vertex_input: VertexInputHandle, descriptor: &VertexInputDescriptor);
-		set_vertex_buffer(vertex_input: VertexInputHandle, buffer_slot: u32, buffer: BufferHandle, byte_offset: usize);
-		set_index_buffer(vertex_input: VertexInputHandle, index: Option<(BufferHandle, IndexFormat)>);
 		read_vertex_layout(vertex_input: VertexInputHandle) -> u32;
-		delete_vertex_input(vertex_input: VertexInputHandle);
 		create_surface(descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String>;
 		read_surface_sample_count(surface: SurfaceHandle) -> u32;
 		delete_surface(surface: SurfaceHandle);
@@ -1086,6 +1275,65 @@ impl GraphicsDevice for RecordingDevice {
 		read_timer(timer: TimerHandle) -> Option<u64>;
 		take_timer_disjoint() -> bool;
 		delete_timer(timer: TimerHandle);
+	}
+
+	fn create_buffer(&self, descriptor: &BufferDescriptor) -> Result<BufferHandle, String> {
+		let buffer = self.inner.create_buffer(descriptor)?;
+		let mut record = self.record.borrow_mut();
+		record.live_buffer_set.insert(buffer);
+		record.vertex_call_list.push(format!("create_buffer {:?} {}", descriptor.kind, descriptor.byte_count));
+		Ok(buffer)
+	}
+
+	fn delete_buffer(&self, buffer: BufferHandle) {
+		let mut record = self.record.borrow_mut();
+		assert!(record.live_buffer_set.remove(&buffer), "지운 버퍼를 다시 지웠다");
+		record.vertex_call_list.push(String::from("delete_buffer"));
+		drop(record);
+		self.inner.delete_buffer(buffer);
+	}
+
+	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
+		let vertex_input = self.inner.create_vertex_input(descriptor)?;
+		let mut record = self.record.borrow_mut();
+		record.vertex_input_table.insert(vertex_input, (descriptor.buffers.iter().map(|(buffer, _)| *buffer).collect(), descriptor.index.map(|(buffer, _)| buffer)));
+		record.vertex_call_list.push(format!("create_vertex_input 칸 {} 색인 {:?}", descriptor.buffers.len(), descriptor.index.map(|(_, index_format)| index_format)));
+		Ok(vertex_input)
+	}
+
+	fn add_vertex_attributes(&self, vertex_input: VertexInputHandle, descriptor: &VertexInputDescriptor) {
+		let mut record = self.record.borrow_mut();
+		record.vertex_input_table.get_mut(&vertex_input).expect("지운 정점 묶음을 고쳤다").0.extend(descriptor.buffers.iter().map(|(buffer, _)| *buffer));
+		record.vertex_call_list.push(String::from("add_vertex_attributes"));
+		drop(record);
+		self.inner.add_vertex_attributes(vertex_input, descriptor);
+	}
+
+	fn set_vertex_buffer(&self, vertex_input: VertexInputHandle, buffer_slot: u32, buffer: BufferHandle, byte_offset: usize) {
+		let mut record = self.record.borrow_mut();
+		record.vertex_input_table.get_mut(&vertex_input).expect("지운 정점 묶음을 고쳤다").0[buffer_slot as usize] = buffer;
+		record.vertex_call_list.push(format!("set_vertex_buffer {} {}", buffer_slot, byte_offset));
+		drop(record);
+		self.inner.set_vertex_buffer(vertex_input, buffer_slot, buffer, byte_offset);
+	}
+
+	fn set_index_buffer(&self, vertex_input: VertexInputHandle, index: Option<(BufferHandle, IndexFormat)>) {
+		let mut record = self.record.borrow_mut();
+		record.vertex_input_table.get_mut(&vertex_input).expect("지운 정점 묶음을 고쳤다").1 = index.map(|(buffer, _)| buffer);
+		record.vertex_call_list.push(format!("set_index_buffer {:?}", index.map(|(_, index_format)| index_format)));
+		drop(record);
+		self.inner.set_index_buffer(vertex_input, index);
+	}
+
+	fn delete_vertex_input(&self, vertex_input: VertexInputHandle) {
+		let mut record = self.record.borrow_mut();
+		assert!(record.vertex_input_table.remove(&vertex_input).is_some(), "지운 정점 묶음을 다시 지웠다");
+		if record.chosen_vertex_input == Some(vertex_input) {
+			record.chosen_vertex_input = None;
+		}
+		record.vertex_call_list.push(String::from("delete_vertex_input"));
+		drop(record);
+		self.inner.delete_vertex_input(vertex_input);
 	}
 
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
@@ -1131,6 +1379,7 @@ impl GraphicsDevice for RecordingDevice {
 	}
 
 	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) {
+		assert!(self.record.borrow().live_buffer_set.contains(&buffer), "지운 버퍼에 썼다");
 		self.note(String::from("write_buffer"));
 		self.inner.write_buffer(buffer, byte_offset, bytes, is_rest_discarded);
 	}
@@ -1187,6 +1436,7 @@ impl GraphicsDevice for RecordingDevice {
 		let mut record = self.record.borrow_mut();
 		record.is_pass_open = true;
 		record.open_target = descriptor.target;
+		record.chosen_vertex_input = None;
 		drop(record);
 		self.inner.begin_pass(descriptor);
 	}
@@ -1208,6 +1458,7 @@ impl GraphicsDevice for RecordingDevice {
 
 	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>) {
 		self.note_in_pass(String::from("set_vertex_input"));
+		self.record.borrow_mut().chosen_vertex_input = vertex_input;
 		self.inner.set_vertex_input(vertex_input);
 	}
 
@@ -1255,6 +1506,11 @@ impl GraphicsDevice for RecordingDevice {
 
 	fn draw(&self, draw_call: &DrawCall) {
 		self.note_in_pass(format!("draw {}", draw_call.count));
+		{
+			let record = self.record.borrow();
+			let (buffer_list, index_buffer) = record.chosen_vertex_input.and_then(|vertex_input| record.vertex_input_table.get(&vertex_input)).expect("고른 정점 묶음이 없거나 지운 것이다");
+			assert!(buffer_list.iter().chain(index_buffer).all(|buffer| record.live_buffer_set.contains(buffer)), "그리는 묶음이 지운 버퍼를 쥐고 있다");
+		}
 		self.inner.draw(draw_call);
 	}
 
@@ -1393,6 +1649,80 @@ fn passes_open_late_and_hand_over_only_changes() {
 }
 
 //==============================================================================
+/// GL 식 정점은 처음 내용을 넣을 때와 처음 그릴 때 짓고, 자리만 옮긴 것은 묶음을 새로 짓지 않는다. 크기를 바꾼 버퍼와 색인의 폭, 지운 버퍼도 필요한 만큼만 부른다.
+//==============================================================================
+#[test]
+fn opengl_style_vertices_build_late_and_edit_in_place() {
+	let (gl, record) = create_recorded();
+	let gl: &GlContext = &gl;
+	let stage = Stage::new(gl);
+	let expect = |name: &str, expected: &[&str]| assert_eq!(std::mem::take(&mut record.borrow_mut().vertex_call_list), expected, "{}", name);
+	let stride = VERTEX_BYTE_COUNT as i32;
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(stage.target_list[SINGLE]));
+		gl.use_program(Some(stage.program_list[0]));
+		record.borrow_mut().vertex_call_list.clear();
+		let vertex_buffer = gl.create_buffer().expect("버퍼");
+		let vertex_array = gl.create_vertex_array().expect("정점 묶음");
+		gl.bind_vertex_array(Some(vertex_array));
+		gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
+		for (location, component_count, byte_offset) in [(0, 3, 0), (1, 4, 12)] {
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, component_count, glow::FLOAT, false, stride, byte_offset);
+		}
+		expect("이름만", &[]);
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(1, 10), glow::DYNAMIC_DRAW);
+		expect("내용", &["create_buffer Vertex 280"]);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("첫 그리기", &["create_vertex_input 칸 1 색인 None"]);
+
+		// 같은 것을 다시 고르거나, 묶음을 오가거나, 같은 크기로 다시 올리면 묶음을 고치지 않는다.
+		gl.enable_vertex_attrib_array(0);
+		gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+		gl.bind_vertex_array(Some(stage.vertex_input_list[0]));
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		gl.bind_vertex_array(Some(vertex_array));
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(2, 10), glow::STATIC_DRAW);
+		gl.buffer_data_size(glow::ARRAY_BUFFER, 280, glow::STATIC_DRAW);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("바뀐 것이 없음", &[]);
+
+		// 두 속성의 자리를 같이 옮기면 칸의 시작 자리만 바뀐다.
+		gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, stride);
+		gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, stride + 12);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("자리를 옮김", &["set_vertex_buffer 0 28"]);
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(3, 12), glow::STATIC_DRAW);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("크기를 바꿈", &["create_buffer Vertex 336", "delete_buffer", "set_vertex_buffer 0 28"]);
+
+		// 색인은 있는 묶음에 걸고, 다른 폭은 묶음을 하나 더 둔다.
+		gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(stage.front_index_buffer));
+		gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_INT, 0);
+		gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_SHORT, 0);
+		gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_INT, 0);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("두 폭", &["set_index_buffer Some(Uint32)", "create_vertex_input 칸 1 색인 Some(Uint16)"]);
+
+		// 꼴이 바뀌면 새로 짓고 앞의 것을 지운다.
+		gl.vertex_attrib_divisor(1, 1);
+		gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_INT, 0);
+		expect("나눗수를 바꿈", &["create_vertex_input 칸 2 색인 Some(Uint32)", "delete_vertex_input"]);
+
+		// 묶이지 않은 묶음이 쥔 버퍼는 묶음을 지울 때 지운다.
+		gl.bind_vertex_array(None);
+		gl.delete_buffer(vertex_buffer);
+		expect("쥔 버퍼를 지움", &[]);
+		gl.bind_vertex_array(Some(vertex_array));
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		gl.delete_vertex_array(vertex_array);
+		expect("묶음을 지움", &["delete_vertex_input", "delete_vertex_input", "delete_buffer"]);
+	}
+	gl.end_device_frame();
+	assert_eq!(unsafe { glstatecache::tests::load_current_opengl().get_error() }, glow::NO_ERROR);
+}
+
+//==============================================================================
 /// 프레임 밖에서 그리면 그 자리에서 프레임을 열고 다음 프레임이 잇는다. 화면 크기가 다르면 닫고 새로 연다.
 //==============================================================================
 #[test]
@@ -1498,7 +1828,6 @@ fn unsupported_draws_name_the_reason() {
 		gl.depth_range_f32(0.0, 1.0);
 		expect_stop(&|| gl.draw_arrays(glow::TRIANGLE_FAN, 0, 3), "GlContext::draw_arrays: 그래픽 장치 'opengl' 로 넘길 수 없는 상태입니다. TRIANGLE_FAN 은 Metal 과 DirectX 12 에 없습니다.");
 		expect_stop(&|| gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_BYTE, 0), "GlContext::draw_elements(색인의 형식 0x1401) 는 OpenGL 장치에서만 됩니다.");
-		expect_stop(&|| gl.draw_elements(glow::TRIANGLES, 3, glow::UNSIGNED_INT, 0), "정점 묶음의 색인은 Some(Uint16) 인데 Some(Uint32) 로 그리려 합니다.");
 		expect_stop(&|| gl.read_pixels(0, 0, 1, 1, glow::BGRA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut [0; 4]))), "GlContext::read_pixels(형식 0x80E1, 0x1401) 는 OpenGL 장치에서만 됩니다.");
 		gl.enable(glow::SCISSOR_TEST);
 		gl.scissor(0, 0, 4, 4);

@@ -6,15 +6,15 @@
 //!   앞단 함수마다 get_route 로 한 번 갈라진다. OpenGL 이면 장치를 바로 부르고 바뀐 묶음을 상태 캐시에 적는다. 끼운 장치면 GL 을 하나도 부르지 않고, 앞단(graphicsdevice/drawcontext.rs)이 기억했다가 GraphicsDevice 트레이트의 말로 넘긴다.
 //!   glow 를 부르는 길은 read_opengl(없으면 멈춤), request_opengl(없으면 Err), find_opengl(없으면 None) 셋이다. 앞의 둘은 부르는 GL 함수의 이름을 받아, 끼운 장치에서 어느 함수가 되지 않는지와 대신 쓸 것을 말한다.
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
-//!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다.
+//!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다. (끼운 장치에서는 앞단이 장치의 버퍼와 정점 묶음으로 옮긴다)
 //!   셰이더 프로그램도 create_device_program 같은 앞단 함수로 짓고 묻고 지운다. (ShaderProgram 과 ShaderWarmer 가 부른다) create_shader, link_program 같은 GL 함수는 게임이 쓴다.
 //!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 게임이 부르는 이름까지 펼쳐지도록 상태 함수마다 #[inline] 을 단다. (빼면 한 번에 2 ~ 3 ns 늦어진다) 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
 //! - 유니폼(uniform_4_f32, uniform_matrix_4_f32_slice 같은 것)은 이 파일의 유니폼 절에 모아 둔다. 상태 캐시와 상관없지만 OpenGL 이 아닌 장치도 받을 자리다. (GraphicsDevice::write_uniform)
-//! - 비우기, 그리기, flush, finish 와 묻기 몇(get_uniform_location, get_error 같은 것)도 이 파일에 손으로 둔다. OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단으로 간다.
-//! - 그 밖의 것(버퍼 채우기, 셰이더 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다) 끼운 장치에서는 멈추거나 Err 다.
+//! - 비우기, 그리기, flush, finish 와 묻기 몇(get_uniform_location, get_error 같은 것), 정점을 GL 식으로 짓는 것과 텍스처의 성질(vertex_attrib_pointer_f32, tex_parameter_i32 같은 것)도 이 파일에 손으로 둔다. OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단으로 간다.
+//! - 그 밖의 것(셰이더 짓기, 질의 같은 것)은 glcontext/generated.rs 에 기계로 지어 안의 glow::Context 를 그대로 부른다. (원본도 가로채지 않은 함수는 그대로다) 끼운 장치에서는 멈추거나 Err 다.
 //! - 안의 glow::Context 를 꺼내는 공개 길은 없다. (Deref, AsRef 를 두지 않는다) 게임 도움 함수는 `&GlContext` 를 받는다.
 //!   `&glow::Context` 를 받는 함수에는 넘기지 못해(컴파일 오류) 상태 캐시를 건너뛰는 길이 생기지 않는다. 엔진 안의 GL 초기화와 상태 캐시만 crate 안 길로 꺼낸다.
 //! - `use glow::HasContext;` 는 없어도 된다. (있어도 고유 메서드가 골리고, GlContext 는 HasContext 를 구현하지 않는다)
@@ -23,9 +23,10 @@
 use crate::core::glstatecache::{self, installed, GlDrawBufferList, GlStateCacheSlot, GlStatePart};
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
+use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
 use crate::core::graphicsdevice::drawcontext::InstalledDevice;
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, BufferKind, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -60,11 +61,12 @@ pub(crate) fn read_context_loss() -> (bool, u32) {
 /// - `function_name`: GL 함수의 이름.
 //==============================================================================
 fn describe_replacement(function_name: &str) -> &'static str {
-	const MESH_REPLACEMENT: &str = "정점과 색인은 Renderer3D::create_mesh 로 짓습니다.";
-	const REPLACEMENT_TABLE: [(&[&str], &str); 8] = [
+	const MESH_REPLACEMENT: &str = "정점과 색인은 buffer_data_u8_slice 와 vertex_attrib_pointer_f32, vertex_attrib_pointer_i32 로 올리거나 Renderer3D::create_mesh 로 짓습니다. 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분을 나눗수 0 과 1 로 받습니다.";
+	const REPLACEMENT_TABLE: [(&[&str], &str); 9] = [
 		(&["framebuffer", "renderbuffer"], "그리는 판은 RenderTarget 으로 짓습니다."),
 		(&["query"], "GPU 시간은 Graphic::begin_gpu_scope 와 Engine::read_frame_profile 로 잽니다."),
 		(&["read_pixels"], "판의 내용은 RGBA 의 바이트나 실수로 읽습니다."),
+		(&["vertex_attrib_4_"], "배열을 끈 속성의 고정 값은 vertex_attrib_4_f32 같은 실수 함수로 고릅니다."),
 		(&["vertex"], MESH_REPLACEMENT),
 		(&["tex", "sampler", "mipmap"], "텍스처는 Renderer3D::create_texture 와 Image 로 짓습니다."),
 		(&["buffer"], MESH_REPLACEMENT),
@@ -217,7 +219,8 @@ impl GlContext {
 
 	//==============================================================================
 	/// GL 함수를 모두 부를 수 있는지. (지금 그래픽 장치가 OpenGL 인지)
-	/// - 거짓이면 GL 식으로 자원을 짓는 함수(tex_image_2d, buffer_data_u8_slice, create_shader 같은 것)와 OpenGL 에만 있는 함수가 까닭을 담아 멈추거나 Err 를 준다. 상태 함수, 그리기, 비우기, 유니폼은 어느 장치에서나 된다.
+	/// - 거짓이면 GL 식으로 텍스처와 판과 셰이더를 짓는 함수(tex_image_2d, framebuffer_texture_2d, create_shader 같은 것)와 OpenGL 에만 있는 함수가 까닭을 담아 멈추거나 Err 를 준다.
+	///   상태 함수, 그리기, 비우기, 유니폼, 정점과 색인을 GL 식으로 짓는 함수(create_buffer, buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 것), 묶인 텍스처의 성질(tex_parameter_i32, 밉 단계를 두고 지은 텍스처의 generate_mipmap)은 어느 장치에서나 된다.
 	///
 	/// # 돌려줌
 	/// OpenGL(웹은 WebGL2)이면 true.
@@ -1574,7 +1577,7 @@ impl GlContext {
 			}
 			DeviceRoute::Installed(installed_device) => {
 				let texture = installed_device.get_device().create_texture(descriptor)?;
-				installed_device.get_draw_context().note_texture_created(texture, glstatecache::read_shape_index(descriptor.shape));
+				installed_device.get_draw_context().note_texture_created(texture, descriptor);
 				texture
 			}
 		};
@@ -1620,9 +1623,8 @@ impl GlContext {
 				self.note_opengl_upload(device, texture);
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().set_texture_sampler(texture, sampler);
-				installed::note_texture_used(self, texture);
-				installed_device.get_draw_context().note_texture_sampler_changed(texture);
+				let sampler = installed_device.get_draw_context().replace_engine_sampler(texture, sampler);
+				installed::apply_texture_sampler(self, texture, &sampler);
 			}
 		}
 	}
@@ -1847,10 +1849,9 @@ impl GlContext {
 				buffer
 			}
 			DeviceRoute::Installed(installed_device) => {
-				let buffer = installed_device.get_device().create_buffer(descriptor)?;
+				let buffer = installed_device.create_buffer(descriptor)?;
 				glstatecache::note_buffer_created(self, buffer, None);
-				installed_device.get_draw_context().note_buffer_created(buffer, descriptor.kind);
-				installed::note_buffer_used(self, buffer);
+				installed::note_buffer_used(self, buffer, Some(descriptor.kind));
 				buffer
 			}
 		};
@@ -1878,8 +1879,8 @@ impl GlContext {
 				}
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().write_buffer(buffer, byte_offset, bytes, is_rest_discarded);
-				installed::note_buffer_used(self, buffer);
+				let kind = installed_device.write_buffer(buffer, byte_offset, bytes, is_rest_discarded);
+				installed::note_buffer_used(self, buffer, kind);
 			}
 		}
 		if is_rest_discarded && gpumemorytracker::is_enabled() {
@@ -1904,9 +1905,8 @@ impl GlContext {
 				bytes
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.prepare_command();
-				let bytes = installed_device.get_device().read_buffer(buffer);
-				installed::note_buffer_used(self, buffer);
+				let (bytes, kind) = installed_device.read_buffer(buffer);
+				installed::note_buffer_used(self, buffer, kind);
 				bytes
 			}
 		}
@@ -1926,8 +1926,7 @@ impl GlContext {
 				glstatecache::note_buffer_deleted(self, buffer);
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().delete_buffer(buffer);
-				installed_device.get_draw_context().note_buffer_deleted(buffer);
+				installed_device.delete_buffer(buffer, installed::read_vertex_array(self));
 				installed::note_buffer_deleted(self, buffer);
 			}
 		}
@@ -1953,8 +1952,7 @@ impl GlContext {
 				Ok(vertex_input)
 			}
 			DeviceRoute::Installed(installed_device) => {
-				let vertex_input = installed_device.get_device().create_vertex_input(descriptor)?;
-				installed_device.get_draw_context().note_vertex_input_created(vertex_input, descriptor.index.map(|(_, index_format)| index_format));
+				let vertex_input = installed_device.create_vertex_input(descriptor)?;
 				if !descriptor.layouts.is_empty() || descriptor.index.is_some() {
 					installed::note_vertex_input_edited(self, None, descriptor.buffers.last().map(|(buffer, _)| *buffer));
 				}
@@ -1977,7 +1975,7 @@ impl GlContext {
 				glstatecache::note_vertex_array_edited(self, Some(vertex_input));
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().add_vertex_attributes(vertex_input, descriptor);
+				installed_device.add_vertex_attributes(vertex_input, descriptor);
 				installed::note_vertex_input_edited(self, Some(vertex_input), descriptor.buffers.last().map(|(buffer, _)| *buffer));
 			}
 		}
@@ -1997,8 +1995,7 @@ impl GlContext {
 				glstatecache::note_vertex_array_bound(self, Some(vertex_input));
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().set_index_buffer(vertex_input, index);
-				installed_device.get_draw_context().note_vertex_input_created(vertex_input, index.map(|(_, index_format)| index_format));
+				installed_device.set_index_buffer(vertex_input, index);
 				installed::note_vertex_input_edited(self, Some(vertex_input), None);
 			}
 		}
@@ -2017,8 +2014,7 @@ impl GlContext {
 				glstatecache::note_vertex_array_deleted(self, vertex_input);
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.get_device().delete_vertex_input(vertex_input);
-				installed_device.get_draw_context().note_vertex_input_deleted(vertex_input);
+				installed_device.delete_vertex_array(vertex_input);
 				installed::note_vertex_input_deleted(self, vertex_input);
 			}
 		}
@@ -2086,7 +2082,7 @@ impl GlContext {
 	}
 
 	//==============================================================================
-	/// 지금 묶인 버텍스 어레이의 속성 하나를 버퍼에서 읽게 하기. (게임이 GL 로 짓고 묶은 버텍스 어레이, GL 에만 있는 길)
+	/// 지금 묶인 버텍스 어레이의 속성 하나를 버퍼에서 읽게 하기. (게임이 GL 식으로 짓고 묶은 버텍스 어레이)
 	///
 	/// # 인자
 	/// - `location`: 속성 자리.
@@ -2095,8 +2091,17 @@ impl GlContext {
 	/// - `is_integer`: 실수(f32)가 아니라 셰이더가 정수로 읽는 u16 인지.
 	//==============================================================================
 	pub(crate) fn attach_bound_attribute(&self, location: u32, buffer: GlBuffer, component_count: i32, is_integer: bool) {
-		self.read_opengl_device("vertex_attrib_pointer_f32").attach_bound_attribute(location, buffer, component_count, is_integer);
-		glstatecache::note_device_buffer_bound(self, glow::ARRAY_BUFFER, buffer);
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				device.attach_bound_attribute(location, buffer, component_count, is_integer);
+				glstatecache::note_device_buffer_bound(self, glow::ARRAY_BUFFER, buffer);
+			}
+			DeviceRoute::Installed(_) => {
+				installed::note_buffer_used(self, buffer, Some(BufferKind::Vertex));
+				installed::set_attribute_enabled(self, location, true);
+				installed::set_attribute_source(self, "vertex_attrib_pointer_f32", location, (component_count, if is_integer { glow::UNSIGNED_SHORT } else { glow::FLOAT }), false, is_integer, 0, 0);
+			}
+		}
 	}
 }
 
@@ -3691,6 +3696,181 @@ impl GlContext {
 }
 
 //==============================================================================
+// GL 식으로 짓는 정점과 텍스처의 성질. (게임이 부른다, OpenGL 에서는 glow 를 그대로 부른다)
+// - 끼운 장치에서는 앞단이 GL 의 뜻대로 기억했다가 장치의 버퍼와 정점 묶음으로 짓는다. (graphicsdevice/drawcontext/vertexmemory.rs) 버퍼 짓기와 묶기, buffer_data_*, 정점 묶음 짓기와 묶기는 위와 아래의 다른 절에 있다.
+// - 텍스처의 성질은 묶인 텍스처의 샘플러를 고쳐 장치에 넘긴다. 텍스처를 GL 로 짓는 것(tex_image_2d 같은 것)은 끼운 장치에서 되지 않는다.
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `buffer`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn is_buffer(&self, buffer: glow::Buffer) -> bool {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.is_buffer(buffer) },
+			None => self.expect_installed().get_draw_context().is_buffer_object(buffer),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `parameter`: glow 의 같은 인자.
+	///
+	/// # 돌려줌
+	/// glow 가 돌려주는 값.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn get_parameter_buffer(&self, parameter: u32) -> Option<glow::Buffer> {
+		let Some(context) = self.find_opengl() else {
+			let target = match parameter {
+				glow::ARRAY_BUFFER_BINDING => glow::ARRAY_BUFFER,
+				glow::ELEMENT_ARRAY_BUFFER_BINDING => glow::ELEMENT_ARRAY_BUFFER,
+				glow::UNIFORM_BUFFER_BINDING => glow::UNIFORM_BUFFER,
+				_ => self.stop_opengl_only("get_parameter_buffer", &format!("(이름 0x{:X})", parameter)),
+			};
+			return installed::read_bound_buffer(self, "get_parameter_buffer", target).0;
+		};
+		unsafe { context.get_parameter_buffer(parameter) }
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	/// - `src_data`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn buffer_sub_data_u8_slice(&self, target: u32, offset: i32, src_data: &[u8]) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.buffer_sub_data_u8_slice(target, offset, src_data) },
+			None => installed::write_bound_buffer(self, "buffer_sub_data_u8_slice", target, offset, src_data),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `index`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn enable_vertex_attrib_array(&self, index: u32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.enable_vertex_attrib_array(index) },
+			None => installed::set_attribute_enabled(self, index, true),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `index`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn disable_vertex_attrib_array(&self, index: u32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.disable_vertex_attrib_array(index) },
+			None => installed::set_attribute_enabled(self, index, false),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `index`: glow 의 같은 인자.
+	/// - `size`: glow 의 같은 인자.
+	/// - `data_type`: glow 의 같은 인자.
+	/// - `normalized`: glow 의 같은 인자.
+	/// - `stride`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_pointer_f32(&self, index: u32, size: i32, data_type: u32, normalized: bool, stride: i32, offset: i32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.vertex_attrib_pointer_f32(index, size, data_type, normalized, stride, offset) },
+			None => installed::set_attribute_source(self, "vertex_attrib_pointer_f32", index, (size, data_type), normalized, false, stride, offset),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `index`: glow 의 같은 인자.
+	/// - `size`: glow 의 같은 인자.
+	/// - `data_type`: glow 의 같은 인자.
+	/// - `stride`: glow 의 같은 인자.
+	/// - `offset`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_pointer_i32(&self, index: u32, size: i32, data_type: u32, stride: i32, offset: i32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.vertex_attrib_pointer_i32(index, size, data_type, stride, offset) },
+			None => installed::set_attribute_source(self, "vertex_attrib_pointer_i32", index, (size, data_type), false, true, stride, offset),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `index`: glow 의 같은 인자.
+	/// - `divisor`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn vertex_attrib_divisor(&self, index: u32, divisor: u32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.vertex_attrib_divisor(index, divisor) },
+			None => installed::set_attribute_divisor(self, index, divisor),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `parameter`: glow 의 같은 인자.
+	/// - `value`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn tex_parameter_i32(&self, target: u32, parameter: u32, value: i32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.tex_parameter_i32(target, parameter, value) },
+			None => installed::set_texture_parameter(self, "tex_parameter_i32", target, parameter, value as f32),
+		}
+	}
+
+	//==============================================================================
+	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
+	///
+	/// # 인자
+	/// - `target`: glow 의 같은 인자.
+	/// - `parameter`: glow 의 같은 인자.
+	/// - `value`: glow 의 같은 인자.
+	//==============================================================================
+	#[inline]
+	pub unsafe fn tex_parameter_f32(&self, target: u32, parameter: u32, value: f32) {
+		match self.find_opengl() {
+			Some(context) => unsafe { context.tex_parameter_f32(target, parameter, value) },
+			None => installed::set_texture_parameter(self, "tex_parameter_f32", target, parameter, value),
+		}
+	}
+}
+
+//==============================================================================
 // 유니폼. (엔진과 게임이 같이 부른다, 쓰는 중인 프로그램에 쓴다, f64 를 받는 uniform_1_f64 같은 것은 core/gluniform.rs 가 f32 로 줄여 이 함수를 부른다)
 // - OpenGL 장치는 같은 이름의 GL 함수를 그대로 부른다. 그리기마다 여러 번 도는 길이라 장치의 표를 찾거나 값을 싸지 않는다. (웹에서 uniform1f 를 uniform1fv 로 바꾸면 부를 때마다 배열을 짓는다)
 // - 다른 장치는 GraphicsDevice::write_uniform 으로 받는다. 지금은 장치가 하나라 그 갈래가 없고, 장치를 끼울 때 이 절의 함수에만 붙인다.
@@ -4259,7 +4439,11 @@ impl GlContext {
 	/// - `target`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn generate_mipmap(&self, target: u32) {
-		unsafe { self.read_opengl("generate_mipmap").generate_mipmap(target) }
+		let Some(context) = self.find_opengl() else {
+			installed::generate_mipmap(self, target);
+			return;
+		};
+		unsafe { context.generate_mipmap(target) }
 		if gpumemorytracker::is_enabled() && matches!(target, glow::TEXTURE_2D | glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY | glow::TEXTURE_CUBE_MAP) {
 			gpumemorytracker::set_generated_mipmap(self.read_tracked_texture(target), target);
 		}
@@ -4306,6 +4490,9 @@ impl GlContext {
 
 	/// 버퍼 대상의 지금 묶인 버퍼. (대상이 아니면 None)
 	fn read_tracked_buffer(&self, target: u32) -> Option<GlBuffer> {
+		if self.find_installed().is_some() {
+			return installed::read_bound_buffer(self, "get_parameter_buffer", target).0;
+		}
 		let binding = match target {
 			glow::ARRAY_BUFFER => glow::ARRAY_BUFFER_BINDING,
 			glow::ELEMENT_ARRAY_BUFFER => glow::ELEMENT_ARRAY_BUFFER_BINDING,
@@ -4329,7 +4516,12 @@ impl GlContext {
 	/// - `usage`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn buffer_data_size(&self, target: u32, size: i32, usage: u32) {
-		unsafe { self.read_opengl("buffer_data_size").buffer_data_size(target, size, usage) }
+		match self.find_opengl() {
+			Some(context) => unsafe { context.buffer_data_size(target, size, usage) },
+			None if size >= 0 => installed::define_buffer(self, "buffer_data_size", target, BufferContent::Size(size as usize), usage),
+			None => {
+			}
+		}
 		if gpumemorytracker::is_enabled() {
 			if let Some(buffer) = self.read_tracked_buffer(target) {
 				gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, size.max(0) as u64);
@@ -4346,7 +4538,10 @@ impl GlContext {
 	/// - `usage`: glow 의 같은 인자.
 	//==============================================================================
 	pub unsafe fn buffer_data_u8_slice(&self, target: u32, data: &[u8], usage: u32) {
-		unsafe { self.read_opengl("buffer_data_u8_slice").buffer_data_u8_slice(target, data, usage) }
+		match self.find_opengl() {
+			Some(context) => unsafe { context.buffer_data_u8_slice(target, data, usage) },
+			None => installed::define_buffer(self, "buffer_data_u8_slice", target, BufferContent::Bytes(data), usage),
+		}
 		if gpumemorytracker::is_enabled() {
 			if let Some(buffer) = self.read_tracked_buffer(target) {
 				gpumemorytracker::set_bytes(GpuMemoryKey::Buffer(buffer), None, data.len() as u64);

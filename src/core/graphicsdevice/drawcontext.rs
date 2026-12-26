@@ -1,6 +1,6 @@
 //==============================================================================
 //! 앞단. (GL 식으로 걸어 온 것을 기억했다가 그리는 순간에 그래픽 장치의 말로 넘긴다, 끼운 장치에서만 쓴다)
-//! - 값 하나인 상태(뷰포트, 섞기, 깊이, 프로그램 같은 것)는 상태 캐시(glstatecache)가 기억하고, 유닛의 텍스처와 샘플러, 유니폼 블록, 고정 정점 속성, 비우는 깊이와 스텐실, 자원의 표는 여기서 기억한다.
+//! - 값 하나인 상태(뷰포트, 섞기, 깊이, 프로그램 같은 것)는 상태 캐시(glstatecache)가 기억하고, 유닛의 텍스처와 샘플러, 유니폼 블록, 고정 정점 속성, 비우는 깊이와 스텐실, 자원의 표는 여기서 기억한다. 버퍼와 정점 묶음은 vertexmemory.rs 가 GL 의 뜻(이름으로 쥐기, 그리기가 정하는 색인의 폭)과 함께 기억한다.
 //! - 상태 함수(glstatecache/installed.rs)는 값이 정말 바뀔 때만 바뀐 갈래(CHANGED_*)를 알린다. 그리기는 바뀐 갈래만 보고, 앞서 이 패스에 넘긴 것(HandedState)과 다른 것만 장치에 넘긴다.
 //! - 패스는 늦게 연다. 판을 묶는 것은 기억만 하고, 처음 그리거나 네모를 비울 때 연다. 닫는 때는 다음이다. 닫은 판에 다시 그리면 이어서(Load) 연다.
 //!   - 다른 판에 그리거나 비울 때. (묶기만 하고 돌아오면 닫지 않는다)
@@ -36,21 +36,26 @@
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache::{self, installed, GlUniformBlockBinding};
 use crate::core::graphic::GlUniformLocation;
-use crate::core::graphicsdevice::gldevice::HandleHasher;
+use crate::core::graphicsdevice::gldevice::{edit_sampler, HandleHasher};
 use crate::core::graphicsdevice::glrenderstate::{read_draw_state, DrawState};
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
+use crate::graphics3d::stencilstate::CompareFunction;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
 
+pub(crate) mod vertexmemory;
+
+use vertexmemory::{ResolvedVertexInput, VertexMemory};
+
 /// 고정 상태가 바뀌었다. (섞기, 색 쓰기, 그릴 색 버퍼, 면, 깊이, 스텐실, 깊이 밀기, 알파 덮기)
 pub(crate) const CHANGED_FIXED_STATE: u32 = 1;
 /// 프로그램이 바뀌었다.
 pub(crate) const CHANGED_PROGRAM: u32 = 2;
-/// 정점 묶음이나 그 꼴이 바뀌었다.
-pub(crate) const CHANGED_VERTEX_INPUT: u32 = 4;
+/// 정점 묶음이나 그 꼴이 바뀌었다. (DrawContext::mark_vertex_input_changed 가 알린다)
+const CHANGED_VERTEX_INPUT: u32 = 4;
 /// 뷰포트가 바뀌었다.
 pub(crate) const CHANGED_VIEWPORT: u32 = 8;
 /// 가위가 바뀌었다.
@@ -68,7 +73,7 @@ type HandleTable<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 /// 유닛 하나에 넘긴 텍스처와 샘플러.
 type TextureChoice = (Option<TextureHandle>, Option<SamplerHandle>);
 
-/// 유니폼 블록 하나에 넘긴 버퍼와 구간.
+/// 유니폼 블록 하나에 넘긴 장치의 버퍼와 구간.
 type UniformBlockChoice = (BufferHandle, Option<(usize, usize)>);
 
 //==============================================================================
@@ -185,6 +190,22 @@ struct BindingMemory {
 	/// 자리마다의 고정 정점 속성. (None 이면 고른 적이 없어 GL 의 처음 값이다)
 	constant_attribute_list: Vec<Option<[f32; 4]>>,
 	changed_attribute_list: Vec<u32>,
+}
+
+//==============================================================================
+/// 지은 텍스처 하나.
+//==============================================================================
+struct TextureRecord {
+	/// 꼴. (glstatecache 의 TEXTURE_TARGET_LIST 차례)
+	shape_index: usize,
+	/// 밉 단계 수.
+	level_count: u32,
+	/// 장치에 넘긴 샘플러. (엔진이 고른 것에 게임이 tex_parameter_* 로 고친 것을 얹은 것)
+	sampler: SamplerDescriptor,
+	/// 엔진이 마지막에 고른 샘플러. (엔진이 다시 고르면 이것과 다른 값만 옮긴다. OpenGL 장치처럼 게임이 고친 나머지 값이 남는다)
+	engine_sampler: SamplerDescriptor,
+	/// 깊이 견주기. (GL 은 견주기를 꺼도 고른 함수를 기억한다)
+	compare_function: CompareFunction,
 }
 
 //==============================================================================
@@ -321,16 +342,12 @@ struct PassMemory {
 }
 
 //==============================================================================
-/// 끼운 장치로 지은 자원의 표. (GL 식으로 지은 것은 끼운 장치에 없다)
+/// 끼운 장치로 지은 자원의 표. (버퍼와 정점 묶음은 VertexMemory 에 있다)
 //==============================================================================
 #[derive(Default)]
 struct ResourceTable {
-	/// 텍스처의 꼴. (glstatecache 의 TEXTURE_TARGET_LIST 차례)
-	texture_table: HandleTable<TextureHandle, usize>,
+	texture_table: HandleTable<TextureHandle, TextureRecord>,
 	sampler_set: HashSet<SamplerHandle>,
-	buffer_table: HandleTable<BufferHandle, BufferKind>,
-	/// 정점 묶음의 색인 폭.
-	vertex_input_table: HandleTable<VertexInputHandle, Option<IndexFormat>>,
 	target_table: HandleTable<RenderTargetHandle, TargetRecord>,
 	program_table: HandleTable<ProgramHandle, ProgramRecord>,
 }
@@ -343,6 +360,10 @@ pub(crate) struct DrawContext {
 	changed_mask: Cell<u32>,
 	binding: RefCell<BindingMemory>,
 	resource: RefCell<ResourceTable>,
+	/// 버퍼와 정점 묶음.
+	vertex: RefCell<VertexMemory>,
+	/// 묶인 정점 묶음에서 고른 장치의 묶음. (묶음이나 버퍼가 바뀌면 None 이고 다음 그리기가 다시 고른다)
+	resolved_vertex_input: Cell<Option<ResolvedVertexInput>>,
 	pass: RefCell<PassMemory>,
 	/// 비우는 깊이.
 	clear_depth: Cell<f32>,
@@ -373,6 +394,8 @@ impl DrawContext {
 			changed_mask: Cell::new(u32::MAX),
 			binding: RefCell::new(BindingMemory::default()),
 			resource: RefCell::new(ResourceTable::default()),
+			vertex: RefCell::new(VertexMemory::default()),
+			resolved_vertex_input: Cell::new(None),
 			pass: RefCell::new(PassMemory::default()),
 			clear_depth: Cell::new(1.0),
 			clear_stencil: Cell::new(0),
@@ -563,15 +586,97 @@ impl DrawContext {
 	//==============================================================================
 	/// 지은 텍스처 적기.
 	//==============================================================================
-	pub(crate) fn note_texture_created(&self, texture: TextureHandle, shape_index: usize) {
-		self.resource.borrow_mut().texture_table.insert(texture, shape_index);
+	pub(crate) fn note_texture_created(&self, texture: TextureHandle, descriptor: &TextureDescriptor) {
+		let record = TextureRecord { shape_index: glstatecache::read_shape_index(descriptor.shape), level_count: descriptor.level_count, sampler: descriptor.sampler, engine_sampler: descriptor.sampler, compare_function: descriptor.sampler.compare.unwrap_or(CompareFunction::LessEqual) };
+		self.resource.borrow_mut().texture_table.insert(texture, record);
 	}
 
 	//==============================================================================
 	/// 텍스처의 꼴. (끼운 장치로 짓지 않았거나 지웠으면 None)
 	//==============================================================================
 	pub(crate) fn find_texture_shape_index(&self, texture: TextureHandle) -> Option<usize> {
-		self.resource.borrow().texture_table.get(&texture).copied()
+		self.resource.borrow().texture_table.get(&texture).map(|record| record.shape_index)
+	}
+
+	//==============================================================================
+	/// 텍스처의 밉 단계 수. (모르는 텍스처면 0)
+	//==============================================================================
+	pub(crate) fn read_texture_level_count(&self, texture: TextureHandle) -> u32 {
+		self.resource.borrow().texture_table.get(&texture).map_or(0, |record| record.level_count)
+	}
+
+	//==============================================================================
+	/// 텍스처에 붙은 샘플러의 값 하나를 GL 의 이름으로 고치기.
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `parameter`: 성질의 GL 이름.
+	/// - `value`: 값.
+	///
+	/// # 돌려줌
+	/// 장치에 넘길 샘플러. (바뀌지 않았거나 모르는 텍스처면 None) 샘플러에 없는 성질이면 받은 것을 담은 글.
+	//==============================================================================
+	pub(crate) fn edit_texture_sampler(&self, texture: TextureHandle, parameter: u32, value: f32) -> Result<Option<SamplerDescriptor>, String> {
+		let mut resource = self.resource.borrow_mut();
+		let Some(record) = resource.texture_table.get_mut(&texture) else {
+			return Ok(None);
+		};
+		let mut sampler = record.sampler;
+		edit_sampler(&mut sampler, &mut record.compare_function, parameter, value)?;
+		if sampler == record.sampler {
+			return Ok(None);
+		}
+		record.sampler = sampler;
+		Ok(Some(sampler))
+	}
+
+	//==============================================================================
+	/// 엔진이 텍스처에 샘플러를 다시 고를 때, 앞서 엔진이 고른 것과 다른 값만 옮기기.
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `sampler`: 엔진이 고른 샘플러.
+	///
+	/// # 돌려줌
+	/// 장치에 넘길 샘플러. (모르는 텍스처면 받은 그대로)
+	//==============================================================================
+	pub(crate) fn replace_engine_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor) -> SamplerDescriptor {
+		let mut resource = self.resource.borrow_mut();
+		let Some(record) = resource.texture_table.get_mut(&texture) else {
+			return *sampler;
+		};
+		let previous = std::mem::replace(&mut record.engine_sampler, *sampler);
+		let applied = &mut record.sampler;
+		if (previous.is_minify_linear, previous.mipmap) != (sampler.is_minify_linear, sampler.mipmap) {
+			(applied.is_minify_linear, applied.mipmap) = (sampler.is_minify_linear, sampler.mipmap);
+		}
+		if previous.is_magnify_linear != sampler.is_magnify_linear {
+			applied.is_magnify_linear = sampler.is_magnify_linear;
+		}
+		for (index, wrap) in sampler.wrap.into_iter().enumerate() {
+			if previous.wrap[index] != wrap {
+				applied.wrap[index] = wrap;
+			}
+		}
+		// 견주기를 끄는 샘플러의 함수는 처음 값이다.
+		let [previous_function, compare_function] = [&previous, sampler].map(|engine_sampler| engine_sampler.compare.unwrap_or(CompareFunction::LessEqual));
+		if previous_function != compare_function {
+			record.compare_function = compare_function;
+		}
+		let is_compared = if previous.compare.is_some() != sampler.compare.is_some() { sampler.compare.is_some() } else { applied.compare.is_some() };
+		applied.compare = is_compared.then_some(record.compare_function);
+		if previous.maximum_anisotropy != sampler.maximum_anisotropy {
+			applied.maximum_anisotropy = sampler.maximum_anisotropy;
+		}
+		for index in 0..2 {
+			if previous.level_range[index] != sampler.level_range[index] {
+				applied.level_range[index] = sampler.level_range[index];
+			}
+			if previous.lod_range[index] != sampler.lod_range[index] {
+				applied.lod_range[index] = sampler.lod_range[index];
+			}
+		}
+		*applied
 	}
 
 	//==============================================================================
@@ -637,71 +742,21 @@ impl DrawContext {
 	}
 
 	//==============================================================================
-	/// 지은 버퍼 적기.
+	/// 지울 버퍼를 묶인 유니폼 블록에서 풀기.
 	//==============================================================================
-	pub(crate) fn note_buffer_created(&self, buffer: BufferHandle, kind: BufferKind) {
-		self.resource.borrow_mut().buffer_table.insert(buffer, kind);
-	}
-
-	//==============================================================================
-	/// 버퍼의 종류. (끼운 장치로 짓지 않았거나 지웠으면 None)
-	//==============================================================================
-	pub(crate) fn find_buffer_kind(&self, buffer: BufferHandle) -> Option<BufferKind> {
-		self.resource.borrow().buffer_table.get(&buffer).copied()
-	}
-
-	//==============================================================================
-	/// 지운 버퍼 잊기. (묶인 유니폼 블록에서 풀린다)
-	//==============================================================================
-	pub(crate) fn note_buffer_deleted(&self, buffer: BufferHandle) {
-		self.resource.borrow_mut().buffer_table.remove(&buffer);
-		for block_binding in self.binding.borrow_mut().uniform_block_list.iter_mut().flatten() {
-			if block_binding.buffer == Some(buffer) {
-				*block_binding = GlUniformBlockBinding::EMPTY;
+	fn forget_uniform_buffer(&self, buffer: BufferHandle) {
+		let mut pass = self.pass.borrow_mut();
+		for (index, block_binding) in self.binding.borrow_mut().uniform_block_list.iter_mut().enumerate() {
+			if block_binding.is_some_and(|block_binding| block_binding.buffer == Some(buffer)) {
+				*block_binding = Some(GlUniformBlockBinding::EMPTY);
+			}
+			// 같은 번호를 새 버퍼가 받을 수 있어 넘긴 것에서도 지운다.
+			if let (Some(device_buffer), Some(choice)) = (self.find_device_buffer(buffer), pass.handed.uniform_block_list.get_mut(index)) {
+				if choice.is_some_and(|(handed_buffer, _)| handed_buffer == device_buffer) {
+					*choice = None;
+				}
 			}
 		}
-		for choice in &mut self.pass.borrow_mut().handed.uniform_block_list {
-			if choice.is_some_and(|(handed_buffer, _)| handed_buffer == buffer) {
-				*choice = None;
-			}
-		}
-	}
-
-	//==============================================================================
-	/// 지은 정점 묶음 적기.
-	//==============================================================================
-	pub(crate) fn note_vertex_input_created(&self, vertex_input: VertexInputHandle, index_format: Option<IndexFormat>) {
-		self.resource.borrow_mut().vertex_input_table.insert(vertex_input, index_format);
-	}
-
-	//==============================================================================
-	/// 살아 있는 정점 묶음인지.
-	//==============================================================================
-	pub(crate) fn has_vertex_input(&self, vertex_input: VertexInputHandle) -> bool {
-		self.resource.borrow().vertex_input_table.contains_key(&vertex_input)
-	}
-
-	//==============================================================================
-	/// 정점 묶음의 색인 폭. (색인이 없거나 모르는 묶음이면 None)
-	//==============================================================================
-	fn find_index_format(&self, vertex_input: VertexInputHandle) -> Option<IndexFormat> {
-		self.resource.borrow().vertex_input_table.get(&vertex_input).copied().flatten()
-	}
-
-	//==============================================================================
-	/// 정점 묶음의 안이 바뀌었다고 적기. (다음 그리기 앞에 꼴 번호를 다시 묻고 다시 넘긴다)
-	//==============================================================================
-	pub(crate) fn note_vertex_input_edited(&self) {
-		self.pass.borrow_mut().handed.vertex_input = None;
-		self.mark_changed(CHANGED_VERTEX_INPUT);
-	}
-
-	//==============================================================================
-	/// 지운 정점 묶음 잊기.
-	//==============================================================================
-	pub(crate) fn note_vertex_input_deleted(&self, vertex_input: VertexInputHandle) {
-		self.resource.borrow_mut().vertex_input_table.remove(&vertex_input);
-		self.note_vertex_input_edited();
 	}
 
 	//==============================================================================
@@ -1123,7 +1178,7 @@ impl InstalledDevice {
 
 	//==============================================================================
 	/// 그리기. (패스를 열고, 바뀐 것을 넘기고, 그린다)
-	/// - 프로그램이나 정점 묶음이 없으면 GL 의 코어 프로필처럼 그리지 않는다.
+	/// - 프로그램이나 정점 묶음이 없거나, 묶음의 켠 속성이나 색인에 내용이 있는 버퍼가 없으면 GL 의 코어 프로필처럼 그리지 않는다.
 	///
 	/// # 인자
 	/// - `gl`: 이 장치를 든 컨텍스트.
@@ -1134,12 +1189,12 @@ impl InstalledDevice {
 	//==============================================================================
 	pub(crate) fn draw(&self, gl: &GlContext, function_name: &str, mode: u32, draw_call: &DrawCall, index_format: Option<IndexFormat>) {
 		let draw_context = self.get_draw_context();
-		let (Some(program), Some(vertex_input)) = (installed::read_program(gl), installed::read_vertex_input(gl)) else {
+		let (Some(program), Some(vertex_array)) = (installed::read_program(gl), installed::read_vertex_array(gl)) else {
 			return;
 		};
-		if index_format.is_some() && index_format != draw_context.find_index_format(vertex_input) {
-			panic!("GlContext::{}: 정점 묶음의 색인은 {:?} 인데 {:?} 로 그리려 합니다.", function_name, draw_context.find_index_format(vertex_input), index_format);
-		}
+		let Some(vertex_input) = self.resolve_vertex_input(function_name, vertex_array, index_format) else {
+			return;
+		};
 		let mut pass = draw_context.pass.borrow_mut();
 		self.open_pass(&mut pass, installed::read_draw_target(gl));
 		let changed_mask = draw_context.changed_mask.get();
@@ -1231,6 +1286,10 @@ impl InstalledDevice {
 		}
 		for index in changed_block_list.drain(..) {
 			let Some(GlUniformBlockBinding { buffer: Some(buffer), byte_range }) = uniform_block_list[index as usize] else {
+				continue;
+			};
+			// 내용이 없는 GL 식 버퍼는 넘길 것이 없다. 내용을 넣으면 바뀐 것으로 다시 온다.
+			let Some(buffer) = draw_context.find_device_buffer(buffer) else {
 				continue;
 			};
 			let choice = (buffer, byte_range.map(|(byte_offset, byte_count)| (byte_offset as usize, byte_count as usize)));

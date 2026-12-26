@@ -10,8 +10,10 @@
 use super::{find, find_bound_framebuffer, GlDrawBufferList, GlFacePair, GlStateCache, GlStencilState, GlUniformBlockBinding, BLEND_EQUATION_LIST, BLEND_FACTOR_LIST, REMEMBERED_DRAW_BUFFER_COUNT, TEXTURE_TARGET_LIST};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VERTEX_INPUT, CHANGED_VIEWPORT};
-use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerHandle};
+use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
+use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VIEWPORT};
+use crate::core::graphicsdevice::gldevice;
+use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerDescriptor, SamplerHandle};
 use std::cell::Cell;
 
 //==============================================================================
@@ -209,16 +211,20 @@ pub(super) fn scissor(gl: &GlContext, x: i32, y: i32, width: i32, height: i32) {
 	replace_value(draw_context, &state_cache.scissor_box, [x, y, width, height], CHANGED_SCISSOR);
 }
 
+/// 장치가 늘 켠 기능. (켜기를 받아 넘긴다, 멀티샘플과 큐브의 면 사이 잇기와 셰이더의 gl_PointSize 로 점의 크기를 정하기)
+/// - WebGL2 에도 켜는 이름이 없고 늘 켜져 있다. 데스크탑 GL 만 켜야 듣는다.
+const ALWAYS_ENABLED_CAPABILITY_LIST: [u32; 3] = [glow::MULTISAMPLE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::PROGRAM_POINT_SIZE];
+
 //==============================================================================
 /// 켜고 끄기. (기억하는 기능 열 가지)
-/// - 멀티샘플과 큐브의 면 사이 잇기는 장치가 늘 켠 것이라 켜기를 받아 넘긴다. 그 밖의 기능을 켜면 OpenGL 에만 있는 것이라 멈추고, 끄는 것은 이미 꺼져 있어 넘어간다.
+/// - 장치가 늘 켠 것(ALWAYS_ENABLED_CAPABILITY_LIST)은 켜기를 받아 넘긴다. 그 밖의 기능을 켜면 OpenGL 에만 있는 것이라 멈추고, 끄는 것은 이미 꺼져 있어 넘어간다.
 //==============================================================================
 #[cold]
 #[inline(never)]
 pub(super) fn set_capability(gl: &GlContext, capability: u32, is_enabled: bool) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	let Some(capability_index) = GlStateCache::find_capability_index(capability) else {
-		if is_enabled && capability != glow::MULTISAMPLE && capability != glow::TEXTURE_CUBE_MAP_SEAMLESS {
+		if is_enabled && !ALWAYS_ENABLED_CAPABILITY_LIST.contains(&capability) {
 			gl.stop_opengl_only("enable", &format!("(기능 0x{:X})", capability));
 		}
 		return;
@@ -237,7 +243,7 @@ pub(super) fn is_enabled(gl: &GlContext, capability: u32) -> bool {
 		Some(capability_index) => {
 			read_known(&state_cache.capability_list[capability_index])
 		}
-		None if capability == glow::MULTISAMPLE || capability == glow::TEXTURE_CUBE_MAP_SEAMLESS => {
+		None if ALWAYS_ENABLED_CAPABILITY_LIST.contains(&capability) => {
 			true
 		}
 		None => {
@@ -477,14 +483,23 @@ pub(crate) fn read_program(gl: &GlContext) -> Option<GlProgram> {
 }
 
 //==============================================================================
+/// 묶인 정점 묶음 바꾸기. (정말 바뀔 때만 앞단에 알린다)
+//==============================================================================
+fn replace_vertex_array(draw_context: &DrawContext, state_cache: &GlStateCache, vertex_array: Option<GlVertexArray>) {
+	if state_cache.vertex_array.replace(Some(vertex_array)) != Some(vertex_array) {
+		draw_context.mark_vertex_input_changed();
+	}
+}
+
+//==============================================================================
 /// 정점 묶음 묶기. (지운 묶음이면 무시한다)
 //==============================================================================
 #[cold]
 #[inline(never)]
 pub(crate) fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArray>) {
 	let (draw_context, state_cache) = expect_parts(gl);
-	if vertex_array.is_none_or(|vertex_array| draw_context.has_vertex_input(vertex_array)) {
-		replace_value(draw_context, &state_cache.vertex_array, vertex_array, CHANGED_VERTEX_INPUT);
+	if vertex_array.is_none_or(|vertex_array| draw_context.has_vertex_array(vertex_array)) {
+		replace_vertex_array(draw_context, state_cache, vertex_array);
 	}
 }
 
@@ -499,8 +514,7 @@ pub(crate) fn bind_vertex_array(gl: &GlContext, vertex_array: Option<GlVertexArr
 #[inline(never)]
 pub(crate) fn note_vertex_input_edited(gl: &GlContext, bound_vertex_array: Option<GlVertexArray>, last_buffer: Option<GlBuffer>) {
 	let (draw_context, state_cache) = expect_parts(gl);
-	state_cache.vertex_array.set(Some(bound_vertex_array));
-	draw_context.note_vertex_input_edited();
+	replace_vertex_array(draw_context, state_cache, bound_vertex_array);
 	if last_buffer.is_some() {
 		state_cache.array_buffer.set(Some(last_buffer));
 	}
@@ -514,8 +528,7 @@ pub(crate) fn note_vertex_input_edited(gl: &GlContext, bound_vertex_array: Optio
 pub(crate) fn note_vertex_input_deleted(gl: &GlContext, vertex_array: GlVertexArray) {
 	let (draw_context, state_cache) = expect_parts(gl);
 	if state_cache.vertex_array.get() == Some(Some(vertex_array)) {
-		state_cache.vertex_array.set(Some(None));
-		draw_context.mark_changed(CHANGED_VERTEX_INPUT);
+		replace_vertex_array(draw_context, state_cache, None);
 	}
 }
 
@@ -546,35 +559,155 @@ pub(crate) fn read_write_mask(gl: &GlContext) -> WriteMask {
 }
 
 //==============================================================================
-/// 버퍼 묶기. (ARRAY_BUFFER 와 UNIFORM_BUFFER 의 전역 묶음만, 없는 버퍼면 무시한다)
-/// - ELEMENT_ARRAY_BUFFER 는 정점 묶음을 고치는 GL 식의 일이라 멈춘다. 그 밖의 대상은 기억하지 않는다.
+/// 버퍼 묶기. (없는 버퍼면 무시한다)
+/// - ARRAY_BUFFER 와 UNIFORM_BUFFER 는 전역 묶음이고, ELEMENT_ARRAY_BUFFER 는 묶인 정점 묶음의 것이다. 그 밖의 대상은 기억하지 않는다.
 //==============================================================================
 #[cold]
 #[inline(never)]
 pub(super) fn bind_buffer(gl: &GlContext, target: u32, buffer: Option<GlBuffer>) {
 	let (draw_context, state_cache) = expect_parts(gl);
-	if buffer.is_some_and(|buffer| draw_context.find_buffer_kind(buffer).is_none()) {
+	if buffer.is_some_and(|buffer| !draw_context.note_buffer_bound(buffer)) {
 		return;
 	}
 	match target {
 		glow::ARRAY_BUFFER => state_cache.array_buffer.set(Some(buffer)),
 		glow::UNIFORM_BUFFER => state_cache.uniform_buffer.set(Some(buffer)),
-		glow::ELEMENT_ARRAY_BUFFER => {
-			gl.stop_opengl_only("bind_buffer", "(ELEMENT_ARRAY_BUFFER)");
-		}
+		glow::ELEMENT_ARRAY_BUFFER => gl.expect_installed().bind_index_buffer(read_known(&state_cache.vertex_array), buffer),
 		_ => {
 		}
 	}
 }
 
 //==============================================================================
-/// 짓거나 쓰거나 읽은 버퍼가 묶인 채라고 적기. (색인 버퍼는 정점 묶음이 풀린다)
+/// 대상에 묶인 버퍼. (기억하지 않는 대상이면 멈춘다)
+///
+/// # 인자
+/// - `function_name`: 부른 GL 함수의 이름. (멈출 때 말한다)
+/// - `target`: ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, UNIFORM_BUFFER.
+///
+/// # 돌려줌
+/// 버퍼와 그 대상의 종류.
 //==============================================================================
 #[cold]
 #[inline(never)]
-pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer) {
+pub(crate) fn read_bound_buffer(gl: &GlContext, function_name: &str, target: u32) -> (Option<GlBuffer>, BufferKind) {
 	let (draw_context, state_cache) = expect_parts(gl);
-	match draw_context.find_buffer_kind(buffer) {
+	match target {
+		glow::ARRAY_BUFFER => (read_known(&state_cache.array_buffer), BufferKind::Vertex),
+		glow::UNIFORM_BUFFER => (read_known(&state_cache.uniform_buffer), BufferKind::Uniform),
+		glow::ELEMENT_ARRAY_BUFFER => (draw_context.read_index_buffer(read_known(&state_cache.vertex_array)), BufferKind::Index),
+		_ => gl.stop_opengl_only(function_name, &format!("(대상 0x{:X})", target)),
+	}
+}
+
+//==============================================================================
+/// 묶인 버퍼의 내용을 통째로 바꾸기. (묶은 것이 없으면 GL 처럼 무시한다)
+///
+/// # 인자
+/// - `function_name`: 부른 GL 함수의 이름.
+/// - `target`: 대상.
+/// - `content`: 내용.
+/// - `usage`: GL 의 쓰임 힌트.
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn define_buffer(gl: &GlContext, function_name: &str, target: u32, content: BufferContent, usage: u32) {
+	if let (Some(buffer), kind) = read_bound_buffer(gl, function_name, target) {
+		gl.expect_installed().define_buffer(function_name, buffer, kind, gldevice::read_buffer_update(usage), content);
+	}
+}
+
+//==============================================================================
+/// 묶인 버퍼의 한 자리에 바이트 쓰기. (묶은 것이 없거나 크기를 벗어나면 GL 처럼 무시한다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn write_bound_buffer(gl: &GlContext, function_name: &str, target: u32, byte_offset: i32, bytes: &[u8]) {
+	let (Some(buffer), _) = read_bound_buffer(gl, function_name, target) else {
+		return;
+	};
+	let byte_count = expect_parts(gl).0.read_buffer_byte_count(buffer);
+	if !bytes.is_empty() && byte_offset >= 0 && byte_offset as usize + bytes.len() <= byte_count {
+		gl.expect_installed().write_buffer(buffer, byte_offset as usize, bytes, false);
+	}
+}
+
+//==============================================================================
+// 정점 묶음의 속성. (묶인 정점 묶음이 없거나 속성 자리가 한도 밖이면 GL 처럼 무시한다)
+//==============================================================================
+/// 고칠 정점 묶음. (고칠 것이 없으면 None)
+//==============================================================================
+fn find_editable_vertex_array(gl: &GlContext, location: u32) -> Option<GlVertexArray> {
+	read_vertex_array(gl).filter(|_| location < gl.get_limits().maximum_vertex_attributes)
+}
+
+//==============================================================================
+/// 속성 자리를 버퍼에서 읽을지 고르기.
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn set_attribute_enabled(gl: &GlContext, location: u32, is_enabled: bool) {
+	if let Some(vertex_array) = find_editable_vertex_array(gl, location) {
+		gl.expect_installed().set_attribute_enabled(vertex_array, location, is_enabled);
+	}
+}
+
+//==============================================================================
+/// 속성 자리가 ARRAY_BUFFER 에 묶인 버퍼에서 읽을 꼴과 자리 고르기.
+/// - 버퍼를 묶지 않고 자리만 주는 것은 GL 이 받지 않아 무시한다. 장치의 정점 형식에 없는 꼴이면 멈춘다.
+///
+/// # 인자
+/// - `function_name`: 부른 GL 함수의 이름.
+/// - `location`: 속성 자리.
+/// - `component`: 성분의 수와 GL 형식.
+/// - `is_normalized`: 정수를 0 ~ 1 로 읽는지.
+/// - `is_integer`: 셰이더가 정수로 읽는지.
+/// - `stride`: 걸음. (바이트, 0 이면 꽉 붙은 것)
+/// - `byte_offset`: 버퍼 안의 시작 자리.
+//==============================================================================
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+pub(crate) fn set_attribute_source(gl: &GlContext, function_name: &str, location: u32, component: (i32, u32), is_normalized: bool, is_integer: bool, stride: i32, byte_offset: i32) {
+	let buffer = read_known(&expect_parts(gl).1.array_buffer);
+	let Some(vertex_array) = find_editable_vertex_array(gl, location) else {
+		return;
+	};
+	if stride < 0 || byte_offset < 0 || (buffer.is_none() && byte_offset != 0) {
+		return;
+	}
+	let Some(format) = gldevice::find_vertex_format(component.0, component.1, is_normalized, is_integer) else {
+		gl.stop_opengl_only(function_name, &format!("(성분 {}, 형식 0x{:X}{})", component.0, component.1, if is_normalized { ", 0 ~ 1 로 맞춤" } else { "" }));
+	};
+	gl.expect_installed().set_attribute_source(vertex_array, location, buffer, format, stride as u32, byte_offset as usize);
+}
+
+//==============================================================================
+/// 속성 자리의 나눗수 고르기. (0 이면 정점마다, 1 이면 인스턴스마다, 그 밖이면 멈춘다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn set_attribute_divisor(gl: &GlContext, location: u32, divisor: u32) {
+	if let Some(vertex_array) = find_editable_vertex_array(gl, location) {
+		if divisor > 1 {
+			gl.stop_opengl_only("vertex_attrib_divisor", &format!("(나눗수 {})", divisor));
+		}
+		gl.expect_installed().set_attribute_per_instance(vertex_array, location, divisor == 1);
+	}
+}
+
+//==============================================================================
+/// 짓거나 쓰거나 읽은 버퍼가 묶인 채라고 적기. (색인 버퍼는 정점 묶음이 풀린다)
+///
+/// # 인자
+/// - `buffer`: 버퍼.
+/// - `kind`: 버퍼의 종류. (모르면 None 이고 적지 않는다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer, kind: Option<BufferKind>) {
+	let (draw_context, state_cache) = expect_parts(gl);
+	match kind {
 		Some(BufferKind::Vertex) => {
 			state_cache.array_buffer.set(Some(Some(buffer)));
 		}
@@ -582,7 +715,7 @@ pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer) {
 			state_cache.uniform_buffer.set(Some(Some(buffer)));
 		}
 		Some(BufferKind::Index) => {
-			replace_value(draw_context, &state_cache.vertex_array, None, CHANGED_VERTEX_INPUT);
+			replace_vertex_array(draw_context, state_cache, None);
 		}
 		None => {
 		}
@@ -590,7 +723,7 @@ pub(crate) fn note_buffer_used(gl: &GlContext, buffer: GlBuffer) {
 }
 
 //==============================================================================
-/// 지운 버퍼 잊기. (전역 묶음과 유니폼 블록에서 풀린다)
+/// 지운 버퍼 잊기. (전역 묶음에서 풀린다)
 //==============================================================================
 #[cold]
 #[inline(never)]
@@ -614,7 +747,7 @@ pub(crate) fn bind_uniform_block(gl: &GlContext, index: u32, buffer: Option<GlBu
 		let alignment = gl.get_limits().uniform_offset_alignment.max(1) as i32;
 		byte_count > 0 && byte_offset >= 0 && byte_offset % alignment == 0
 	});
-	if !is_range_valid || buffer.is_some_and(|buffer| draw_context.find_buffer_kind(buffer).is_none()) {
+	if !is_range_valid || buffer.is_some_and(|buffer| !draw_context.note_buffer_bound(buffer)) {
 		return;
 	}
 	state_cache.uniform_buffer.set(Some(buffer));
@@ -686,6 +819,60 @@ pub(crate) fn read_texture_binding(gl: &GlContext, target: u32) -> Option<GlText
 	let (draw_context, state_cache) = expect_parts(gl);
 	let shape_index = TEXTURE_TARGET_LIST.iter().position(|value| *value == target)?;
 	draw_context.read_unit_texture(read_active_unit(state_cache), shape_index)
+}
+
+//==============================================================================
+/// 텍스처의 샘플러를 장치에 넘기기. (텍스처는 활성 유닛에 묶인 채가 되고, 그 텍스처를 든 유닛은 다음 그리기 앞에 다시 넘어간다)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn apply_texture_sampler(gl: &GlContext, texture: GlTexture, sampler: &SamplerDescriptor) {
+	gl.expect_installed().get_device().set_texture_sampler(texture, sampler);
+	note_texture_used(gl, texture);
+	expect_parts(gl).0.note_texture_sampler_changed(texture);
+}
+
+//==============================================================================
+/// 묶인 텍스처의 성질 하나 고르기. (묶은 것이 없으면 하는 일이 없다, 샘플러에 없는 성질이면 멈춘다)
+///
+/// # 인자
+/// - `function_name`: 부른 GL 함수의 이름.
+/// - `target`: 텍스처를 묶은 대상.
+/// - `parameter`: 성질의 GL 이름.
+/// - `value`: 값. (열거 값도 실수로)
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn set_texture_parameter(gl: &GlContext, function_name: &str, target: u32, parameter: u32, value: f32) {
+	let Some(texture) = read_texture_binding(gl, target) else {
+		return;
+	};
+	match expect_parts(gl).0.edit_texture_sampler(texture, parameter, value) {
+		Ok(Some(sampler)) => {
+			apply_texture_sampler(gl, texture, &sampler);
+		}
+		Ok(None) => {
+		}
+		Err(detail) => {
+			gl.stop_opengl_only(function_name, &detail);
+		}
+	}
+}
+
+//==============================================================================
+/// 묶인 텍스처의 0 단계로 나머지 밉 단계 짓기. (묶은 것이 없으면 하는 일이 없다)
+/// - 장치의 텍스처는 단계 수를 지을 때 정한다. 한 단계로 지었으면 GL 처럼 뒤에 늘릴 수 없어 멈춘다.
+//==============================================================================
+#[cold]
+#[inline(never)]
+pub(crate) fn generate_mipmap(gl: &GlContext, target: u32) {
+	let Some(texture) = read_texture_binding(gl, target) else {
+		return;
+	};
+	if expect_parts(gl).0.read_texture_level_count(texture) < 2 {
+		panic!("GlContext::generate_mipmap: 묶인 텍스처는 밉 단계 하나로 지어 밉맵을 담을 자리가 없습니다. 지금 그래픽 장치 '{}' 는 지을 때 단계 수를 정합니다. Renderer3D::create_texture 에 is_mipmapped 가 참인 ToonTextureOptions 를 주면 밉맵까지 지어 줍니다.", gl.expect_installed().get_device().get_name());
+	}
+	gl.generate_device_texture_mipmap(texture);
 }
 
 //==============================================================================
@@ -873,7 +1060,7 @@ pub(crate) fn read_read_target(gl: &GlContext) -> Option<GlFramebuffer> {
 //==============================================================================
 #[cold]
 #[inline(never)]
-pub(crate) fn read_vertex_input(gl: &GlContext) -> Option<GlVertexArray> {
+pub(crate) fn read_vertex_array(gl: &GlContext) -> Option<GlVertexArray> {
 	read_known(&expect_parts(gl).1.vertex_array)
 }
 

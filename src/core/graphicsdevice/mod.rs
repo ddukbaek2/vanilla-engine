@@ -29,6 +29,8 @@ pub mod shaderpack;
 mod texturetests;
 #[cfg(all(test, target_os = "macos"))]
 mod timertests;
+#[cfg(all(test, target_os = "macos"))]
+mod vertexmemorytests;
 pub mod types;
 
 pub use types::*;

@@ -420,15 +420,13 @@ fn opengl_only_functions_name_themselves() {
 	assert!(!gl.is_opengl());
 	let expect = |name: &str, replacement: &str| format!("GlContext::{} 는 OpenGL 장치에서만 됩니다. 지금 장치는 'opengl' 입니다. {}", name, replacement);
 	let texture_text = "텍스처는 Renderer3D::create_texture 와 Image 로 짓습니다.";
-	let mesh_text = "정점과 색인은 Renderer3D::create_mesh 로 짓습니다.";
+	let mesh_text = "정점과 색인은 buffer_data_u8_slice 와 vertex_attrib_pointer_f32, vertex_attrib_pointer_i32 로 올리거나 Renderer3D::create_mesh 로 짓습니다. 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분을 나눗수 0 과 1 로 받습니다.";
 	let target_text = "그리는 판은 RenderTarget 으로 짓습니다.";
 	let shader_text = "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다.";
 	let timer_text = "GPU 시간은 Graphic::begin_gpu_scope 와 Engine::read_frame_profile 로 잽니다.";
 	let common_text = "어느 장치에서나 도는 코드는 GlContext::is_opengl 로 갈라 부르지 않습니다.";
 	unsafe {
 		assert_eq!(gl.create_texture().err(), Some(expect("create_texture", texture_text)));
-		assert_eq!(gl.create_buffer().err(), Some(expect("create_buffer", mesh_text)));
-		assert_eq!(gl.create_vertex_array().err(), Some(expect("create_vertex_array", mesh_text)));
 		assert_eq!(gl.create_framebuffer().err(), Some(expect("create_framebuffer", target_text)));
 		assert_eq!(gl.create_renderbuffer().err(), Some(expect("create_renderbuffer", target_text)));
 		assert_eq!(gl.create_program().err(), Some(expect("create_program", shader_text)));
@@ -438,15 +436,15 @@ fn opengl_only_functions_name_themselves() {
 		assert_eq!(gl.create_named_buffer().err(), Some(expect("create_named_buffer", mesh_text)));
 		let stop_list: Vec<(String, Option<String>)> = vec![
 			(expect("tex_image_2d", texture_text), catch_stop(|| gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None)))),
-			(expect("tex_parameter_i32", texture_text), catch_stop(|| gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, 0))),
-			(expect("buffer_data_u8_slice", mesh_text), catch_stop(|| gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &[0; 4], glow::STATIC_DRAW))),
-			(expect("vertex_attrib_pointer_f32", mesh_text), catch_stop(|| gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 0, 0))),
+			(expect("tex_storage_2d", texture_text), catch_stop(|| gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1, 1))),
+			(expect("vertex_attrib_binding", mesh_text), catch_stop(|| gl.vertex_attrib_binding(0, 0))),
+			(expect("vertex_attrib_4_u32", "배열을 끈 속성의 고정 값은 vertex_attrib_4_f32 같은 실수 함수로 고릅니다."), catch_stop(|| gl.vertex_attrib_4_u32(0, 0, 0, 0, 0))),
 			(expect("framebuffer_texture_2d", target_text), catch_stop(|| gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, None, 0))),
 			(expect("uniform_1_u32", shader_text), catch_stop(|| gl.uniform_1_u32(None, 1))),
 			(expect("version", common_text), catch_stop(|| {
 				gl.version();
 			})),
-			(expect("enable(기능 0x8642)", common_text), catch_stop(|| gl.enable(glow::PROGRAM_POINT_SIZE))),
+			(expect("enable(기능 0x8F9D)", common_text), catch_stop(|| gl.enable(glow::PRIMITIVE_RESTART))),
 			(expect("get_parameter_i32(이름 0x1234)", common_text), catch_stop(|| {
 				gl.get_parameter_i32(0x1234);
 			})),
@@ -460,7 +458,8 @@ fn opengl_only_functions_name_themselves() {
 		// 켜져 있는 것을 켜고, 꺼져 있는 것을 끄는 것은 된다.
 		gl.enable(glow::MULTISAMPLE);
 		gl.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
-		gl.disable(glow::PROGRAM_POINT_SIZE);
+		gl.enable(glow::PROGRAM_POINT_SIZE);
+		gl.disable(glow::PRIMITIVE_RESTART);
 	}
 }
 

@@ -638,10 +638,11 @@ impl GlDevice {
 		let mut explicit_state = self.borrow_explicit_state();
 		assert!(!explicit_state.pass.is_open, "GraphicsDevice::begin_frame: 앞 프레임의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 		explicit_state.forget_applied();
-		// 큐브의 면 사이는 늘 이어서 거른다. (WebGL2 는 늘 켜져 있고, 데스크탑 GL 은 꺼진 채 시작한다)
+		// 큐브의 면 사이는 늘 이어서 거르고, 점의 크기는 늘 셰이더의 gl_PointSize 다. (WebGL2 는 늘 켜져 있고, 데스크탑 GL 은 꺼진 채 시작한다)
 		#[cfg(not(target_arch = "wasm32"))]
 		unsafe {
 			self.context.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
+			self.context.enable(glow::PROGRAM_POINT_SIZE);
 		}
 		Ok(())
 	}

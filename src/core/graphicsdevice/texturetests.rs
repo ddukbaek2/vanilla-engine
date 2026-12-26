@@ -263,6 +263,7 @@ fn sampler_values_reach_gl_and_change_only_differences() {
 		compare: Some(CompareFunction::GreaterEqual),
 		maximum_anisotropy: 2.5,
 		level_range: [1, 3],
+		lod_range: [0.5, 2.25],
 	};
 	let texture = gl.create_device_texture(&TextureDescriptor { level_count: 5, ..TextureDescriptor::new_plane("샘플러", TextureFormat::Depth24, [16, 16], sampler) }).expect("텍스처");
 	check_state(&gl, "샘플러 짓기");
@@ -275,14 +276,20 @@ fn sampler_values_reach_gl_and_change_only_differences() {
 	assert_eq!(read_all(), [glow::NEAREST_MIPMAP_LINEAR, glow::LINEAR, glow::MIRRORED_REPEAT, glow::REPEAT, glow::REPEAT, glow::COMPARE_REF_TO_TEXTURE, glow::GEQUAL, 1, 3]);
 	let maximum_anisotropy = gl.get_limits().maximum_anisotropy.expect("맥의 GL 은 이방성이 있다");
 	assert_eq!(read_anisotropy(), 2.5, "소수 이방성이 그대로 간다");
+	let read_lods = || unsafe {
+		gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+		[glow::TEXTURE_MIN_LOD, glow::TEXTURE_MAX_LOD].map(|parameter| gl.read_opengl("raw").get_tex_parameter_f32(glow::TEXTURE_2D, parameter))
+	};
+	assert_eq!(read_lods(), [0.5, 2.25]);
 
 	// 게임이 GL 로 바꾼 감싸기는 엔진이 다른 값을 바꿔도 남는다.
 	unsafe {
 		gl.bind_texture(glow::TEXTURE_2D, Some(texture));
 		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
 	}
-	gl.set_device_texture_sampler(texture, &SamplerDescriptor { is_minify_linear: true, mipmap: MipmapFilter::None, compare: None, maximum_anisotropy: 1000.0, level_range: SamplerDescriptor::ALL_LEVELS, ..sampler });
+	gl.set_device_texture_sampler(texture, &SamplerDescriptor { is_minify_linear: true, mipmap: MipmapFilter::None, compare: None, maximum_anisotropy: 1000.0, level_range: SamplerDescriptor::ALL_LEVELS, lod_range: SamplerDescriptor::ALL_LODS, ..sampler });
 	check_state(&gl, "샘플러 바꾸기");
+	assert_eq!(read_lods(), SamplerDescriptor::ALL_LODS);
 	assert_eq!(read_all(), [glow::LINEAR, glow::LINEAR, glow::CLAMP_TO_EDGE, glow::REPEAT, glow::REPEAT, glow::NONE, glow::LEQUAL, 0, 1000]);
 	assert_eq!(read_anisotropy(), maximum_anisotropy, "기기 한도로 자른다");
 	gl.set_device_texture_sampler(texture, &SamplerDescriptor { maximum_anisotropy: 0.0, ..NEAREST_SAMPLER });
@@ -293,7 +300,7 @@ fn sampler_values_reach_gl_and_change_only_differences() {
 	let sampler_handle = gl.create_device_sampler(&sampler).expect("샘플러");
 	let read_sampler = |parameter: u32| unsafe { raw.get_sampler_parameter_i32(sampler_handle, parameter) } as u32;
 	assert_eq!([glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER, glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T, glow::TEXTURE_WRAP_R, glow::TEXTURE_COMPARE_MODE, glow::TEXTURE_COMPARE_FUNC].map(read_sampler), [glow::NEAREST_MIPMAP_LINEAR, glow::LINEAR, glow::MIRRORED_REPEAT, glow::REPEAT, glow::CLAMP_TO_EDGE, glow::COMPARE_REF_TO_TEXTURE, glow::GEQUAL]);
-	assert_eq!(unsafe { raw.get_sampler_parameter_f32(sampler_handle, glow::TEXTURE_MAX_ANISOTROPY_EXT) }, 2.5);
+	assert_eq!([glow::TEXTURE_MAX_ANISOTROPY_EXT, glow::TEXTURE_MIN_LOD, glow::TEXTURE_MAX_LOD].map(|parameter| unsafe { raw.get_sampler_parameter_f32(sampler_handle, parameter) }), [2.5, 0.5, 2.25]);
 	gl.delete_device_sampler(sampler_handle);
 	check_state(&gl, "샘플러 객체");
 	unsafe {
