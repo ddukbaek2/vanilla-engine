@@ -13,13 +13,13 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSError, NSString};
-use objc2_metal::{MTLCompileOptions, MTLDataType, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary};
+use objc2_metal::{MTLCompileOptions, MTLDataType, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLanguageVersion, MTLLibrary};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, read_msl_screen_axis, read_sha256, MslBuildOptions, ShaderComponent, ShaderPackLibrary, ShaderPackPair, ShaderReflection, ShaderTarget, ShaderUniformLocation, SourceHash, FRAGMENT_STAGE, MSL_SCREEN_CONSTANT_INDEX, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, read_msl_edge_guard, read_msl_screen_axis, read_sha256, MslBuildOptions, ShaderComponent, ShaderPackLibrary, ShaderPackPair, ShaderReflection, ShaderTarget, ShaderUniformLocation, SourceHash, FRAGMENT_STAGE, MSL_EDGE_CONSTANT_INDEX, MSL_SCREEN_CONSTANT_INDEX, VERTEX_STAGE};
 use vanilla::graphicsdevice::{PipelineDescriptor, ProgramDescriptor, TargetSignature, TextureShape, UniformValue};
 
 /// Metal 의 셰이더 함수.
@@ -239,6 +239,22 @@ impl ShaderBuilder {
 	}
 }
 
+/// 구운 글에 든 함수 상수.
+#[derive(Clone, Copy)]
+struct SourceConstants {
+	/// 화면의 축을 더한 글인지와, 화면의 높이를 읽는지. (read_msl_screen_axis 의 답)
+	screen_axis: Option<bool>,
+	/// 나눠 쓰는 모서리를 바르게 칠하는 글인지. (read_msl_edge_guard 의 답)
+	has_edge_guard: bool,
+}
+
+//==============================================================================
+/// 이웃한 삼각형이 나눠 쓰는 모서리의 화소를 삼각형마다 칠하지 않는 GPU 인지. (애플 GPU, 무게중심 자리를 읽으면 바르다, shaderpack.rs 의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
+//==============================================================================
+fn merges_shared_edges(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+	device.supportsFamily(MTLGPUFamily::Apple1) && device.supportsShaderBarycentricCoordinates()
+}
+
 /// 단계 하나를 짓는 데 드는 것.
 struct StageInput {
 	device: MetalDeviceObject,
@@ -258,9 +274,9 @@ impl StageInput {
 	fn build(self) -> BuildResult<BuiltStage> {
 		let stage_name = STAGE_NAME_LIST[self.stage];
 		let source = std::str::from_utf8(&self.source).map_err(|_| format!("프로그램 '{}' 의 {} 셰이더가 글이 아닙니다.", self.label, stage_name))?;
-		let screen_axis = read_msl_screen_axis(source);
+		let constants = SourceConstants { screen_axis: read_msl_screen_axis(source), has_edge_guard: read_msl_edge_guard(source) };
 		if let Some(library_bytes) = &self.library_bytes {
-			match load_library(&self.device, library_bytes).and_then(|library| self.take_functions(&library, screen_axis)) {
+			match load_library(&self.device, library_bytes).and_then(|library| self.take_functions(&library, constants)) {
 				Ok(built_stage) => {
 					return Ok(built_stage);
 				}
@@ -272,7 +288,7 @@ impl StageInput {
 			}
 		}
 		let library = build_library(&self.device, source, read_msl_build_options(self.stage, source)).map_err(|error| format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더 (MSL)\n{}", self.label, stage_name, error))?;
-		self.take_functions(&library, screen_axis)
+		self.take_functions(&library, constants)
 	}
 
 	//==============================================================================
@@ -280,12 +296,12 @@ impl StageInput {
 	///
 	/// # 인자
 	/// - `library`: 라이브러리.
-	/// - `screen_axis`: 화면의 축을 더한 글인지와 화면의 높이를 읽는지. (read_msl_screen_axis 의 답)
+	/// - `constants`: 글에 든 함수 상수.
 	//==============================================================================
-	fn take_functions(&self, library: &ProtocolObject<dyn MTLLibrary>, screen_axis: Option<bool>) -> BuildResult<BuiltStage> {
-		let function = self.take_function(library, screen_axis.map(|_| false))?;
-		let screen_function = screen_axis.map(|_| self.take_function(library, Some(true))).transpose()?;
-		Ok(BuiltStage { source_hash: self.source_hash, function, screen_function, reads_screen_height: screen_axis == Some(true) })
+	fn take_functions(&self, library: &ProtocolObject<dyn MTLLibrary>, constants: SourceConstants) -> BuildResult<BuiltStage> {
+		let function = self.take_function(library, constants, false)?;
+		let screen_function = constants.screen_axis.map(|_| self.take_function(library, constants, true)).transpose()?;
+		Ok(BuiltStage { source_hash: self.source_hash, function, screen_function, reads_screen_height: constants.screen_axis == Some(true) })
 	}
 
 	//==============================================================================
@@ -293,26 +309,27 @@ impl StageInput {
 	///
 	/// # 인자
 	/// - `library`: 라이브러리.
-	/// - `is_screen`: 화면에 그리는 함수인지. (화면의 축을 더하지 않은 글이면 None)
+	/// - `constants`: 글에 든 함수 상수.
+	/// - `is_screen`: 화면에 그리는 함수인지. (화면의 축을 더하지 않은 글이면 거짓)
 	//==============================================================================
-	fn take_function(&self, library: &ProtocolObject<dyn MTLLibrary>, is_screen: Option<bool>) -> BuildResult<MetalFunction> {
+	fn take_function(&self, library: &ProtocolObject<dyn MTLLibrary>, constants: SourceConstants, mut is_screen: bool) -> BuildResult<MetalFunction> {
 		let stage_name = STAGE_NAME_LIST[self.stage];
 		let entry_name = NSString::from_str(ShaderTarget::Msl.get_entry_name());
 		let write_missing = || format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더에 함수 {} 이 없습니다.", self.label, stage_name, ShaderTarget::Msl.get_entry_name());
-		let function = match is_screen {
-			Some(mut is_screen) => {
-				let values = MTLFunctionConstantValues::new();
-				// SAFETY: 이 번호의 상수는 bool 하나다. (shaderpack.rs 의 약속)
-				unsafe {
-					values.setConstantValue_type_atIndex(NonNull::from(&mut is_screen).cast(), MTLDataType::Bool, MSL_SCREEN_CONSTANT_INDEX as usize);
-				}
-				library.newFunctionWithName_constantValues_error(&entry_name, &values).map_err(|error| format!("{} {}", write_missing(), error.localizedDescription()))?
+		let function = if constants.screen_axis.is_some() || constants.has_edge_guard {
+			let values = MTLFunctionConstantValues::new();
+			let mut is_edge_guarded = merges_shared_edges(&self.device);
+			// SAFETY: 두 번호의 상수는 저마다 bool 하나다. (shaderpack.rs 의 약속)
+			unsafe {
+				values.setConstantValue_type_atIndex(NonNull::from(&mut is_screen).cast(), MTLDataType::Bool, MSL_SCREEN_CONSTANT_INDEX as usize);
+				values.setConstantValue_type_atIndex(NonNull::from(&mut is_edge_guarded).cast(), MTLDataType::Bool, MSL_EDGE_CONSTANT_INDEX as usize);
 			}
-			None => {
-				library.newFunctionWithName(&entry_name).ok_or_else(write_missing)?
-			}
+			library.newFunctionWithName_constantValues_error(&entry_name, &values).map_err(|error| format!("{} {}", write_missing(), error.localizedDescription()))?
+		}
+		else {
+			library.newFunctionWithName(&entry_name).ok_or_else(write_missing)?
 		};
-		function.setLabel(Some(&NSString::from_str(&format!("{} {}{}", self.label, stage_name, if is_screen == Some(true) { " (화면)" } else { "" }))));
+		function.setLabel(Some(&NSString::from_str(&format!("{} {}{}", self.label, stage_name, if is_screen { " (화면)" } else { "" }))));
 		Ok(function)
 	}
 }

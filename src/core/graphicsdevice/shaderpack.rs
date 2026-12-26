@@ -36,6 +36,10 @@
 //! - 화면의 첫 행은 위라, 렌더 판과 달리 y 의 방향이 반대다. 조각 셰이더가 y 의 방향을 읽는 것(gl_FragCoord, dFdy, gl_PointCoord)은 도구가 MSL 에 함수 상수 vanillaIsScreen(MSL_SCREEN_CONSTANT_INDEX 번, bool)을 더해 둔다. 거짓이면 판에 그릴 때, 참이면 화면에 그릴 때의 셈이다.
 //! - 그런 셰이더는 상수의 값을 정해 함수를 꺼내야 한다. (read_msl_screen_axis 가 글에 상수가 있는지와, 참일 때 화면의 높이를 버퍼 MSL_SCREEN_HEIGHT_BINDING 번에서 읽는지를 답한다)
 //!
+//! 나눠 쓰는 모서리와 Metal 의 조각 셰이더
+//! - 애플 GPU 는 색인으로 그려 꼭짓점을 나눠 쓰는 이웃한 삼각형의 모서리를 삼각형마다 따로 칠하지 않는다. 그래서 그 화소들에서 기울기(dFdx, dFdy, fwidth, 밉 단계 고르기)가 틀리고, 멀티샘플이면 보간한 값도 이웃 삼각형의 것이 된다. 조각 셰이더의 결과가 무게중심 자리에 기대면 바르다. (크롬의 ANGLE 도 이렇게 막는다) 색을 내는 셰이더에는 도구가 함수 상수 vanillaReadsBarycentric(MSL_EDGE_CONSTANT_INDEX 번, bool)과 그 자리를 더해 둔다. 색의 값은 바뀌지 않는다.
+//! - 백엔드는 애플 GPU 면 참, 무게중심 자리를 주지 않는 GPU 면 거짓으로 정해 함수를 꺼낸다. (read_msl_edge_guard 가 글에 상수가 있는지를 답한다) 다른 GPU 의 백엔드는 할 일이 없다. (ANGLE 도 애플 GPU 에서만 막는다)
+//!
 //! DirectX 12 의 뿌리 서명 (꾸러미에 없다, 백엔드가 되비추기 자료로 프로그램마다 짓는다)
 //! - 유니폼 블록: 단계마다 loose_blocks 의 binding 과 blocks 의 bindings 가 b 번호다. (정점 space1, 조각 space3)
 //! - 텍스처와 샘플러: samplers 의 하나마다, 쓰는 단계(slots 가 있는 단계)에 SRV 범위 하나와 샘플러 범위 하나다. 범위는 slots 의 번호에서 count 개이고 space 는 정점 0, 조각 2 다. 배열(is_array)은 범위 하나가 통째로 덮어야 한다. (원소마다 나누면 셰이더가 번호로 고를 때 다른 범위로 넘어간다)
@@ -67,7 +71,7 @@
 //! |---|---|---|
 //! | 깊이의 범위 | 도구 | 뷰포트의 깊이를 0 ~ 1 로 둔다 |
 //! | gl_FragCoord | 저절로 같다 | 없다 (Metal 로 화면에 바로 그릴 때만 위의 함수 상수) |
-//! | dFdx, dFdy, fwidth | 저절로 같다 (첫 행이 아래라 부호가 뒤집히지 않는다) | 없다 |
+//! | dFdx, dFdy, fwidth | 저절로 같다 (첫 행이 아래라 부호가 뒤집히지 않는다) | 없다 (Metal 은 위의 함수 상수 둘) |
 //! | gl_PointCoord, gl_PointSize | 도구 (y 를 1 에서 뺀다) | 없다. DXIL 은 본래 것이면 점이 한 화소이고 자리가 늘 (0.5, 0.5) 라, 점은 PointQuads 변형으로 그린다 |
 //! | 면의 감는 방향 | 백엔드 | 앞면의 방향을 RenderState 와 반대로 건다. (시계 반대 방향이 앞이면 Metal 은 MTLWindingClockwise) gl_FrontFacing 과 면 버리기가 같이 맞는다 |
 //! | 화면에 내기 | 백엔드 | 화면의 첫 행은 위라, 화면 판을 넘길 때 한 번 위아래를 돌린다 |
@@ -120,6 +124,10 @@ pub const MSL_SCREEN_HEIGHT_BINDING: u32 = 30;
 const MSL_SCREEN_CONSTANT_NAME: &str = "vanillaIsScreen";
 /// MSL 에서 화면의 높이의 이름.
 const MSL_SCREEN_HEIGHT_NAME: &str = "vanillaScreenHeight";
+/// 조각 셰이더가 무게중심 자리를 읽을지를 담는 MSL 의 함수 상수의 번호. (이름은 vanillaReadsBarycentric, bool, 머리말의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
+pub const MSL_EDGE_CONSTANT_INDEX: u32 = 1;
+/// 그 함수 상수의 이름.
+const MSL_EDGE_CONSTANT_NAME: &str = "vanillaReadsBarycentric";
 
 /// SHA-256 의 값.
 pub type SourceHash = [u8; 32];
@@ -296,6 +304,28 @@ pub fn read_msl_build_options(stage: usize, source: &str) -> MslBuildOptions {
 //==============================================================================
 pub fn read_msl_screen_axis(source: &str) -> Option<bool> {
 	source.contains(MSL_SCREEN_CONSTANT_NAME).then(|| source.contains(MSL_SCREEN_HEIGHT_NAME))
+}
+
+//==============================================================================
+/// 구운 MSL 이 나눠 쓰는 모서리를 바르게 칠하는 글인지. (머리말의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
+///
+/// # 인자
+/// - `source`: 구운 MSL.
+///
+/// # 돌려줌
+/// 함수 상수(MSL_EDGE_CONSTANT_INDEX)가 있으면 참. 그 상수의 값을 정해 함수를 꺼내야 한다.
+///
+/// # 예제
+/// 색을 내는 셰이더
+/// ```rust
+/// use vanilla::graphicsdevice::shaderpack::read_msl_edge_guard;
+///
+/// assert!(read_msl_edge_guard("constant bool vanillaReadsBarycentric [[function_constant(1)]];"));
+/// assert!(!read_msl_edge_guard("fragment float4 main0()"));
+/// ```
+//==============================================================================
+pub fn read_msl_edge_guard(source: &str) -> bool {
+	source.contains(MSL_EDGE_CONSTANT_NAME)
 }
 
 //==============================================================================

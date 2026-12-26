@@ -21,15 +21,22 @@ func hasScreenAxis(_ path: String) throws -> Bool {
 	return try readText(path).contains("vanillaIsScreen")
 }
 
+// 나눠 쓰는 모서리를 바르게 칠하는 글인지. (shaderpack.rs 의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
+func hasEdgeGuard(_ path: String) throws -> Bool {
+	return try readText(path).contains("vanillaReadsBarycentric")
+}
+
 func createFunction(_ path: String, isScreen: Bool = false) throws -> MTLFunction {
 	let libraryPath = path.replacingOccurrences(of: ".msl", with: ".metallib")
 	let library = FileManager.default.fileExists(atPath: libraryPath) ? try device.makeLibrary(URL: URL(fileURLWithPath: libraryPath)) : try device.makeLibrary(source: readText(path), options: options)
-	if try !hasScreenAxis(path) {
+	if try !hasScreenAxis(path) && !hasEdgeGuard(path) {
 		return library.makeFunction(name: "main0")!
 	}
 	let values = MTLFunctionConstantValues()
 	var isScreenValue = isScreen
 	values.setConstantValue(&isScreenValue, type: .bool, index: 0)
+	var isEdgeGuarded = device.supportsFamily(.apple1) && device.supportsShaderBarycentricCoordinates
+	values.setConstantValue(&isEdgeGuarded, type: .bool, index: 1)
 	return try library.makeFunction(name: "main0", constantValues: values)
 }
 

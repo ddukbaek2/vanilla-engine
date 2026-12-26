@@ -350,7 +350,8 @@ device.begin_frame([640, 360]).unwrap();
 - 패스 하나가 `MTLRenderCommandEncoder` 하나다. 남기기와 버리기를 닫을 때 정하려면 `storeAction` 을 `Unknown` 으로 열어 둔다.
 - 풀 텍스처를 건 채 연 패스는 닫을 때 반드시 풀어야 하는데, 앞단은 패스를 열 때 뒤에 풀지 알려 주지 못한다. 앞서 한 번 푼 판만 장치가 둔 임시 자리에 풀게 걸고, `resolve_target` 이 오면 거기서 대상으로 옮긴다.
 - 패스 가운데의 텍스처 쓰기는 따로 연 명령 버퍼의 blit 으로 앞에 낸다. 같은 묶음의 앞선 패스가 이미 쓴 텍스처면 패스를 끊고 이어 연다.
-- 점의 크기는 정점 셰이더의 `[[point_size]]` 다. 이어진 삼각형은 가장 큰 색인에서 늘 끊긴다.
+- 점의 크기는 정점 셰이더의 `[[point_size]]` 다. 크기가 정수가 아니어도 그대로 그린다. (OpenGL ES 3.0 의 명세와 크롬과 메사의 코어 컨텍스트가 그렇다. 맥의 OpenGL 만 정수로 반올림한다) 이어진 삼각형은 가장 큰 색인에서 늘 끊긴다.
+- 애플 GPU 는 색인으로 그려 꼭짓점을 나눠 쓰는 이웃한 삼각형의 모서리를 삼각형마다 따로 칠하지 않는다. 그 화소들에서 `dFdx`, `dFdy`, `fwidth` 와 저절로 고르는 밉 단계가 틀리고, 멀티샘플이면 보간한 값도 이웃 삼각형의 것이 된다. 조각 셰이더의 결과가 `[[barycentric_coord]]` 에 기대면 바르다. 구운 MSL 에는 그 글이 함수 상수와 함께 들어 있다. (`read_msl_edge_guard`) 백엔드는 `supportsFamily(Apple1)` 이고 `supportsShaderBarycentricCoordinates` 면 상수를 참으로 정해 함수를 꺼낸다.
 - `Uscaled16x4` 는 `MTLVertexFormatUShort4` 를 `float4` 속성에 걸면 된다.
 - 애플 실리콘은 24 비트 깊이가 없고, 시각을 명령 묶음의 처음과 끝에서만 찍는다. 재기가 패스를 끊는다.
 - 틀린 값에 오류를 주지 않고 프로세스를 멈추므로 한도와 범위를 먼저 본다. 검사 층은 `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`.

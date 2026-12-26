@@ -320,6 +320,78 @@ fn multisample_resolves_match_opengl() {
 }
 
 //==============================================================================
+/// 색인으로 그려 꼭짓점을 나눠 쓰는 삼각형도 따로 그린 삼각형과 바이트까지 같게 칠한다. (꼭짓점마다 값이 다른 그물, 기울기를 내는 셰이더와 보간한 값을 내는 셰이더, 표본 하나와 넷)
+/// - 애플 GPU 는 그런 모서리의 화소를 묶어 칠한다. 굽는 도구가 넣은 글로 막지 않으면 기울기는 화소 넷에 하나가, 멀티샘플의 보간한 값은 아홉에 하나가 다르다. 맥의 OpenGL 도 묶어 칠해 견주지 않는다. (shaderpack.rs 의 '나눠 쓰는 모서리와 Metal 의 조각 셰이더')
+//==============================================================================
+#[test]
+fn shared_vertices_are_shaded_like_separate_ones() {
+	if !has_shader_tools() {
+		return;
+	}
+	const PLANE_SIZE: u32 = 64;
+	const PLANE_RECT: [i32; 4] = [0, 0, PLANE_SIZE as i32, PLANE_SIZE as i32];
+	const CELL_COUNT: usize = 8;
+	let write_fragment = |expression: &str| format!("#version 300 es\nprecision highp float;\nin vec4 color;\nin vec3 coordinate;\nout vec4 outputColor;\nvoid main() {{\n\toutputColor = vec4({}, coordinate.x, 1.0);\n}}\n", expression);
+	let mut sequence = NumberSequence(7);
+	let mut point_list: Vec<[f32; 7]> = Vec::new();
+	for index in 0..(CELL_COUNT + 1) * (CELL_COUNT + 1) {
+		let [x, y] = [index % (CELL_COUNT + 1), index / (CELL_COUNT + 1)].map(|place| (place as f32 + (sequence.read_ratio() - 0.5) * 0.6) / CELL_COUNT as f32 * 2.0 - 1.0);
+		point_list.push([x, y, 0.0, sequence.read_ratio(), 0.0, 0.0, 1.0]);
+	}
+	let index_list: Vec<u16> = (0..CELL_COUNT * CELL_COUNT).flat_map(|cell| {
+		let corner = (cell / CELL_COUNT * (CELL_COUNT + 1) + cell % CELL_COUNT) as u16;
+		let above = corner + CELL_COUNT as u16 + 1;
+		[corner, corner + 1, above, above, corner + 1, above + 1]
+	}).collect();
+	let shared_bytes = to_bytes(point_list.as_flattened());
+	let separate_bytes = to_bytes(&index_list.iter().flat_map(|index| point_list[usize::from(*index)]).collect::<Vec<f32>>());
+	let index_bytes: Vec<u8> = index_list.iter().flat_map(|index| index.to_le_bytes()).collect();
+
+	let device = create_metal();
+	let painter = Painter::new(&device);
+	device.begin_frame([PLANE_SIZE; 2]).expect("프레임");
+	let index_buffer = device.create_buffer(&BufferDescriptor::new_filled("색인", BufferKind::Index, BufferUpdate::Rarely, &index_bytes)).expect("버퍼");
+	let vertex_input_list = [false, true].map(|is_indexed| {
+		let buffer = device.create_buffer(&BufferDescriptor::new_filled("그물", BufferKind::Vertex, BufferUpdate::Rarely, if is_indexed { &shared_bytes } else { &separate_bytes })).expect("버퍼");
+		let mut builder = VertexInputBuilder::new();
+		builder.add_buffer(buffer, 28, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float4, 12)]);
+		if is_indexed {
+			builder.set_index(index_buffer, IndexFormat::Uint16);
+		}
+		device.create_vertex_input(&builder.get_descriptor()).expect("정점 묶음")
+	});
+	let (target, _) = painter.create_target([PLANE_SIZE; 2], &[TextureFormat::Rgba8Unorm], None);
+	for (name, expression) in [("기울기", "vec2(dFdx(color.r), dFdy(color.r)) * 4.0 + 0.5"), ("보간한 값", "color.r, 0.0")] {
+		let program = painter.open_program(VERTEX_SOURCE, &write_fragment(expression));
+		let transform = device.find_uniform(program, "transform").expect("유니폼");
+		device.write_uniform(program, &transform, UniformValue::Float(4, &[1.0, 1.0, 0.0, 0.0]));
+		for sample_count in [1, 4] {
+			let surface = device.create_surface(&SurfaceDescriptor { label: "그물의 색", format: TextureFormat::Rgba8Unorm, size: [PLANE_SIZE; 2], sample_count }).expect("표면");
+			let source = device.create_render_target(&RenderTargetDescriptor { label: "그물", colors: &[Some(RenderTargetAttachment::Surface(surface))], depth_stencil: None, resolve_source: None }).expect("판");
+			let picture_list = [false, true].map(|is_indexed| {
+				let vertex_input = vertex_input_list[usize::from(is_indexed)];
+				painter.begin_pass(Some(source), LoadAction::Clear, [0.0; 4]);
+				device.set_pipeline(&PipelineDescriptor { program, vertex_layout: device.read_vertex_layout(vertex_input), state: create_state(), target: device.read_target_signature(Some(source)) }).expect("파이프라인");
+				device.set_vertex_input(Some(vertex_input));
+				device.set_viewport(PLANE_RECT);
+				device.draw(&DrawCall { is_indexed, first: 0, count: index_list.len() as u32, instance_count: 1 });
+				device.end_pass();
+				if sample_count > 1 {
+					device.resolve_target(&ResolveDescriptor::new_color(source, Some(target), [PLANE_SIZE; 2]));
+				}
+				let mut bytes = vec![0; (PLANE_SIZE * PLANE_SIZE * 4) as usize];
+				device.read_target(Some(if sample_count > 1 { target } else { source }), 0, PLANE_RECT, TextureFormat::Rgba8Unorm, &mut bytes).expect("읽기");
+				bytes
+			});
+			let different_count = picture_list[0].chunks_exact(4).zip(picture_list[1].chunks_exact(4)).filter(|(separate, shared)| separate != shared).count();
+			println!("나눠 쓰는 꼭짓점 | {} | 표본 {} | 다른 화소 {}", name, sample_count, different_count);
+			assert_eq!(different_count, 0, "{}, 표본 {}", name, sample_count);
+		}
+	}
+	device.end_frame().expect("프레임");
+}
+
+//==============================================================================
 /// 알파로 표본 덮기. (무늬는 장치마다 다르니 평균만 본다)
 //==============================================================================
 #[test]

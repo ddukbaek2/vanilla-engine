@@ -4,6 +4,7 @@
 //! - 부를 때마다 제 폴더 하나를 짓고 그 안의 짧은 이름만 넘긴다. 그래서 오류 글과 결과에 경로가 들지 않는다.
 //==============================================================================
 use crate::dxil::has_hash;
+use crate::edgeguard::add_edge_guard;
 use crate::screenaxis::add_screen_axis;
 use crate::source::{write_compile_errors, PreparedSource};
 use std::path::{Path, PathBuf};
@@ -288,8 +289,11 @@ impl Toolchain {
 			return Ok(converted_text.into_bytes());
 		}
 		let converted_text = converted_text.replacen(PADDED_ELEMENT_TEMPLATE, FIXED_ELEMENT_TEMPLATE, 1);
-		let screen_text = if stage == FRAGMENT_STAGE { add_screen_axis(&converted_text) } else { None };
-		Ok(screen_text.unwrap_or(converted_text).into_bytes())
+		if stage != FRAGMENT_STAGE {
+			return Ok(converted_text.into_bytes());
+		}
+		let guarded_text = add_edge_guard(&converted_text).unwrap_or(converted_text);
+		Ok(add_screen_axis(&guarded_text).unwrap_or(guarded_text).into_bytes())
 	}
 
 	//==============================================================================

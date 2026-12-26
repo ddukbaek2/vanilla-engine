@@ -121,6 +121,13 @@ impl TargetRecord {
 		self.signature = signature;
 		self.size = if size[0] == u32::MAX { [0, 0] } else { size };
 	}
+
+	//==============================================================================
+	/// 그릴 수 있게 지은 것만 붙었고 표본 수가 모두 같은지.
+	//==============================================================================
+	fn is_drawable(&self) -> bool {
+		self.color_list.iter().flatten().chain(&self.depth_stencil).all(|attachment| u32::from(self.signature.sample_count) == attachment.sample_count && objc2_metal::MTLTexture::usage(&*attachment.texture).contains(MTLTextureUsage::RenderTarget))
+	}
 }
 
 /// 장치의 안.
@@ -172,10 +179,14 @@ impl DeviceState {
 	//==============================================================================
 	/// 뒤에서 미리 짓기 시작하기. (장치가 스스로 쓰는 것이 먼저이고 꾸러미에 든 것이 뒤다, 부르고 바로 돌아온다)
 	//==============================================================================
-	fn build_ahead(&self) {
+	fn build_ahead(&mut self) {
 		let workers = &self.shader_builder.workers;
 		if let Some(window) = &self.window {
 			workers.add(window.get_pipeline_slot().clone(), BuildPriority::Requested);
+			// 화면을 렌더 판으로 옮길 때는 위아래를 뒤집느라 늘 네모를 그린다.
+			let screen_signature = read_screen_signature(self.screen_sample_count);
+			self.quads.prepare_clear(workers, &screen_signature);
+			screen_signature.colors.iter().flatten().for_each(|format| self.quads.prepare_copy(workers, *format));
 		}
 		if self.is_built_ahead {
 			self.shader_builder.build_ahead();
@@ -486,7 +497,7 @@ impl MetalDevice {
 	//==============================================================================
 	pub fn new_with_library(library: ShaderPackLibrary) -> Result<MetalDevice, String> {
 		let device = MetalDevice::create(library, 1)?;
-		device.state.borrow().build_ahead();
+		device.state.borrow_mut().build_ahead();
 		Ok(device)
 	}
 
@@ -962,7 +973,13 @@ impl GraphicsDevice for MetalDevice {
 		};
 		let color_list = descriptor.colors.iter().map(|attachment| resolve(attachment, true)).collect::<Result<Vec<Option<TargetAttachment>>, String>>()?;
 		let depth_stencil = resolve(&descriptor.depth_stencil, false)?;
-		Ok(RenderTargetHandle::from_index(state.target_table.insert(TargetRecord::new(color_list, depth_stencil))))
+		let target = TargetRecord::new(color_list, depth_stencil);
+		if target.is_drawable() {
+			let workers = &state.shader_builder.workers;
+			state.quads.prepare_clear(workers, &target.signature);
+			target.color_list.iter().flatten().for_each(|attachment| state.quads.prepare_copy(workers, attachment.format));
+		}
+		Ok(RenderTargetHandle::from_index(state.target_table.insert(target)))
 	}
 
 	//==============================================================================
