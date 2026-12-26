@@ -268,7 +268,8 @@ impl ImageTextureCache {
 		}
 		let texture = gl.create_device_texture(&TextureDescriptor {
 			level_count: read_texture_level_count(size[0], size[1]),
-			usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
+			// 놓은 픽셀을 텍스처에서 되읽을 수 있다. (read_texture_pixels)
+			usage: TextureUsage { is_sampled: true, is_copied: true, is_mipmap_generated: true, ..TextureUsage::default() },
 			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&pixels] }),
 			..TextureDescriptor::new_plane("Image", TextureFormat::Rgba8Unorm, size, create_image_sampler(is_smoothing, is_mipmap))
 		}).ok()?;

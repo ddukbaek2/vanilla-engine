@@ -35,6 +35,8 @@ pub(crate) mod glrenderstate;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(vanilla_external_platform, allow(dead_code))] // 바깥 플랫폼이 이 장치를 고르는 길은 아직 없다.
 pub(crate) mod nulldevice;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod nulldevicetests;
 #[cfg(all(test, target_os = "macos"))]
 mod passtests;
 #[cfg(all(test, target_os = "macos"))]

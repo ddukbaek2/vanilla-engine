@@ -7,6 +7,7 @@ use super::drawcontexttests::{catch_stop, create_direct, create_installed, Numbe
 use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::glstatecache;
 use crate::core::graphic::{Graphic, GlUniformLocation};
+use crate::core::graphicsdevice::checkdevice::CheckDevice;
 use crate::core::graphicsdevice::gldevice::GlDevice;
 use crate::core::graphicsdevice::*;
 use glow::HasContext;
@@ -977,8 +978,8 @@ unsafe fn run_random_step(gl: &GlContext, stage: &mut Stage, sequence: &mut Numb
 			},
 			28..=32 => run_random_vertex_step(gl, stage, sequence),
 			_ => {
-				// 그리는 판의 텍스처를 읽는 그리기는 GL 에서도 결과가 정해지지 않는다. 알파 덮기의 무늬도 기기가 정한다.
-				let is_feedback = *target_index == SINGLE && [glow::TEXTURE0, glow::TEXTURE2].iter().any(|unit| glstatecache::is_texture_bound(gl, *unit, glow::TEXTURE_2D, Some(stage.color_texture_table[SINGLE][0])));
+				// 그리는 판의 텍스처를 읽는 그리기는 GL 에서도 결과가 정해지지 않는다. (판을 새로 지으면 그 색 텍스처가 유닛에 묶인 채 남는다) 알파 덮기의 무늬도 기기가 정한다.
+				let is_feedback = [glow::TEXTURE0, glow::TEXTURE2].iter().any(|unit| stage.color_texture_table[*target_index].iter().any(|texture| glstatecache::is_texture_bound(gl, *unit, glow::TEXTURE_2D, Some(*texture))));
 				let is_cube = sequence.read(3) == 0;
 				let (vertex_input_index, is_indexed, instance_count) = (sequence.read(2), coin(sequence), 1 + sequence.read(2) as i32);
 				let (is_front, is_wide_wanted) = (coin(sequence), coin(sequence));
@@ -1560,7 +1561,7 @@ impl GraphicsDevice for RecordingDevice {
 }
 
 //==============================================================================
-/// 부른 것을 적는 장치를 끼운 컨텍스트와 그 기록.
+/// 부른 것을 적는 장치를 끼운 컨텍스트와 그 기록. (검사 장치로 한 번 더 감싼다)
 //==============================================================================
 fn create_recorded() -> (Rc<GlContext>, Rc<RefCell<DeviceRecord>>) {
 	let inner = Box::new(GlDevice::new(glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트를 짓지 못함")));
@@ -1568,7 +1569,8 @@ fn create_recorded() -> (Rc<GlContext>, Rc<RefCell<DeviceRecord>>) {
 	screen_signature.colors[0] = Some(TextureFormat::Rgba8Unorm);
 	screen_signature.depth_stencil = Some(TextureFormat::Depth24Stencil8);
 	let record = Rc::new(RefCell::new(DeviceRecord { screen_signature: Some(screen_signature), ..DeviceRecord::default() }));
-	(GlContext::new_installed(Box::new(RecordingDevice { inner, record: record.clone() }), [SIZE, SIZE]), record)
+	let recording_device = Box::new(RecordingDevice { inner, record: record.clone() });
+	(GlContext::new_installed(Box::new(CheckDevice::new(recording_device)), [SIZE, SIZE]), record)
 }
 
 //==============================================================================

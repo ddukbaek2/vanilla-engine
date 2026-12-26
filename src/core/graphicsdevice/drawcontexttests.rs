@@ -5,6 +5,7 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::glstatecache;
+use crate::core::graphicsdevice::checkdevice::CheckDevice;
 use crate::core::graphicsdevice::gldevice::GlDevice;
 use crate::core::graphicsdevice::*;
 use std::rc::Rc;
@@ -19,11 +20,11 @@ pub(super) fn create_direct() -> Rc<GlContext> {
 }
 
 //==============================================================================
-/// OpenGL 장치를 끼운 컨텍스트.
+/// OpenGL 장치를 끼운 컨텍스트. (검사 장치로 감싸, 앞단이 약속을 어기면 그 자리에서 멈춘다)
 //==============================================================================
 pub(super) fn create_installed() -> Rc<GlContext> {
 	let context = glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	GlContext::new_installed(Box::new(GlDevice::new(context)), [0, 0])
+	GlContext::new_installed(Box::new(CheckDevice::new(Box::new(GlDevice::new(context)))), [0, 0])
 }
 
 //==============================================================================

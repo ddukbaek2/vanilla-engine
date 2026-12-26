@@ -1631,8 +1631,11 @@ impl GlContext {
 				}
 			}
 			DeviceRoute::Installed(installed_device) => {
-				installed_device.prepare_command();
-				installed_device.get_device().generate_mipmap(texture);
+				// 단계가 하나면 지을 것이 없다. (GL 은 하는 일 없이 지나가고, Metal 은 받지 않는다)
+				if installed_device.get_draw_context().read_texture_level_count(texture).0 > 1 {
+					installed_device.prepare_command();
+					installed_device.get_device().generate_mipmap(texture);
+				}
 				installed::note_texture_used(self, texture);
 				if let (true, Some(shape_index)) = (gpumemorytracker::is_enabled(), installed_device.get_draw_context().find_texture_shape_index(texture)) {
 					gpumemorytracker::set_generated_mipmap(Some(texture), glstatecache::read_shape_target(shape_index));
