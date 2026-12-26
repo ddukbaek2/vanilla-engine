@@ -63,7 +63,7 @@
 //! | `VANILLA_GRAPHICS_DEVICE=opengl` | `install` 한 게임을 OpenGL 로 돌린다. (그림을 견줄 때) |
 //! | `VANILLA_GRAPHICS_DEVICE_CHECK=1` | 엔진이 넘기는 것이 약속에 맞는지 본다. |
 //! | `VANILLA_SHADER_PACK=<파일>` | 꾸러미를 이 파일로 정한다. |
-//! | `VANILLA_DIRECTX12_DEBUG=1` | 윈도우의 검사 층을 켜고 그 글을 표준 오류로 옮긴다. (선택적 기능 '그래픽 도구' 가 있어야 한다) 2 면 셰이더가 읽고 쓰는 자리까지 GPU 에서 본다. (많이 느리다) |
+//! | `VANILLA_DIRECTX12_DEBUG=1` | 윈도우의 검사 층을 켜고 그 글을 표준 오류로 옮긴다. (선택적 기능 '그래픽 도구' 가 있어야 한다) 켜면 그리기마다 읽는 텍스처의 상태도 검사 층에 묻는다. 2 면 셰이더가 읽고 쓰는 자리까지 GPU 에서 본다. (많이 느리다) |
 //! | `VANILLA_DIRECTX12_ADAPTER=warp` | 윈도우의 소프트웨어 GPU 로 돈다. (GPU 가 없는 기계의 시험) |
 //! | `VANILLA_DIRECTX12_PRESENT_HIDDEN=1` | 보이지 않는 창에도 화면을 넘긴다. (시험과 재기) |
 //! | `VANILLA_DIRECTX12_BUILD_LOG=1` | 그리는 스레드가 셰이더나 파이프라인을 짓느라 멈춘 시간을 표준 오류에 적는다. |

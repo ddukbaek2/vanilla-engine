@@ -643,6 +643,9 @@ impl DeviceState {
 	/// 그리기 명령 적기.
 	//==============================================================================
 	fn encode_draw(&mut self, pipeline: &SelectedPipeline, draw_call: &DrawCall, viewport: [i32; 4], point_index_list: &[u32]) {
+		if self.commands.is_state_checked() {
+			self.want_sampled_states(pipeline);
+		}
 		let list = self.commands.open_ready_main();
 		if pipeline.is_point {
 			self.encode_points(&list, pipeline, draw_call, viewport, point_index_list);
@@ -924,6 +927,22 @@ impl DeviceState {
 			}
 		}
 		Ok(())
+	}
+
+	//==============================================================================
+	/// 이 그리기가 읽는 텍스처들이 읽을 상태여야 한다고 적기. (검사 층을 켰을 때만, 앞 그리기에서 걸고 그대로인 것까지)
+	//==============================================================================
+	fn want_sampled_states(&mut self, pipeline: &SelectedPipeline) {
+		let Some(program) = self.program_table.get(pipeline.descriptor.program.read_index()).and_then(|record| record.find_ready()) else {
+			return;
+		};
+		for binding in &program.sampler_list {
+			let (texture, _) = self.pass.texture_choice_list.get(binding.unit as usize).copied().unwrap_or((None, None));
+			if let Some(record) = texture.and_then(|texture| self.texture_table.get(texture.read_index())) {
+				let is_depth_target = self.pass.depth.as_ref().is_some_and(|pass_attachment| Rc::ptr_eq(&pass_attachment.attachment.resource, &record.resource));
+				self.commands.want_state(&record.resource, record.sampled_selection, if is_depth_target { DEPTH_READ_STATE } else { SAMPLED_STATE });
+			}
+		}
 	}
 
 	//==============================================================================

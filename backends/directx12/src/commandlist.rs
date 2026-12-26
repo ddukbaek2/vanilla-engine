@@ -5,6 +5,7 @@
 //==============================================================================
 use crate::monitor::{add_count, MonitorCounts, SKIPPED_ARGUMENTS, SKIPPED_DRAWS, SKIPPED_PIPELINES, SKIPPED_STATES, SKIPPED_VERTICES};
 use std::rc::Rc;
+use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +22,18 @@ impl CommandList {
 	//==============================================================================
 	pub(crate) fn new(list: ID3D12GraphicsCommandList, monitor: Rc<MonitorCounts>) -> CommandList {
 		CommandList { list, monitor }
+	}
+
+	//==============================================================================
+	/// 하위 자원이 지금 그 상태인지 검사 층에 묻기. (검사 층을 켰을 때만 답한다, 세지 않는다)
+	/// - 이 목록에서 상태를 옮긴 자원이면 바로 견준다. 이 목록에서 처음 쓰는 자원이면 그 상태로 알고 있다가, 목록을 큐에 낼 때 검사 층이 견준다.
+	///
+	/// # 돌려줌
+	/// 다르면 false. 검사 층이 없으면 true.
+	//==============================================================================
+	pub(crate) fn has_state(&self, resource: &ID3D12Resource, subresource: u32, state: D3D12_RESOURCE_STATES) -> bool {
+		// SAFETY: 물음뿐이고, 자원은 부르는 동안 살아 있다.
+		self.list.cast::<ID3D12DebugCommandList>().map_or(true, |debug_list| unsafe { debug_list.AssertResourceState(resource, subresource, state.0 as u32) }.as_bool())
 	}
 
 	//==============================================================================

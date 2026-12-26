@@ -12,6 +12,7 @@
 # - 예제는 두 쪽 모두 화면의 표본 하나로 찍는다. (VANILLA_CAPTURE_SAMPLE_COUNT=1) 메사 llvmpipe 의 창은 멀티샘플을 주지 않아, 그대로 두면 표본 넷인 DirectX 12 와 모든 모서리가 다르다.
 # - 통과는 검사 층의 오류 0, 약속의 어긋남 0, 2D 예제에서 채널 차이 8 을 넘는 화소가 1% 아래이고 그 가운데 모서리 밖의 것이 0.02% 아래인 것이다. 래스터가 달라 모서리는 한 화소까지 갈린다. 3D 예제는 표만 낸다.
 #   asyncawait 는 견주지 않는다. (CLOCK_EXAMPLES) 애셋을 다 받은 때부터 시간이 가는 장면이라, 읽는 데 걸린 시간에 따라 화면 전환이 한 프레임쯤 어긋난다. 돌려서 검사 층과 약속만 본다.
+# [되풀이] 장면의 시험을 GPU 쪽 검사를 켜고 여러 번 돌려, 걸린 것이 늘 같은지 센다. (그 검사는 GPU 에서 돌아 답이 흔들릴 수 있다)
 #
 # 손으로만 돌린다. (workflow_dispatch)
 name: DirectX 12 확인
@@ -26,7 +27,12 @@ on:
           - GLon12
           - 셰이더
           - 장치
+          - 되풀이
         default: GLon12
+      rounds:
+        description: GPU 쪽 검사를 켠 시험을 돌릴 횟수 (되풀이)
+        required: false
+        default: "10"
       examples:
         description: 찍을 예제 (쉼표로 나눔, 비우면 모두)
         required: false
@@ -230,6 +236,81 @@ jobs:
         with:
           name: shaders
           path: out
+          retention-days: 14
+
+  repeat:
+    name: 되풀이
+    if: inputs.work == '되풀이'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      VANILLA_DIRECTX12_ADAPTER: warp
+      VANILLA_REFERENCE_LOOSE: 1
+    defaults:
+      run:
+        shell: bash
+        working-directory: vanilla-engine
+    steps:
+      - name: 엔진 받기
+        uses: actions/checkout@v7
+        with:
+          path: vanilla-engine
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 빌드 캐시
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vanilla-engine
+          cache-on-failure: true
+
+      - name: 윈도우의 그래픽 도구 (검사 층)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          Add-WindowsCapability -Online -Name "Tools.Graphics.DirectX~~~~0.0.1.0" -ErrorAction Continue
+          Get-Item "$env:SystemRoot\System32\d3d12SDKLayers.dll" | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
+
+      # 주소는 명령줄이나 env 로 넘기지 않는다. (로그에 그대로 적힌다) 사건 파일에서 읽어 먼저 가린다.
+      - name: 기준 그림 받기
+        run: |
+          temporary_path=$(cygpath -m "$RUNNER_TEMP")
+          reference=$(jq -r '.inputs.reference // ""' "$GITHUB_EVENT_PATH" | tr -d '\r')
+          reference_hash=$(jq -r '.inputs.reference_hash // ""' "$GITHUB_EVENT_PATH" | tr -d '\r')
+          echo "::add-mask::$reference"
+          mkdir -p "$temporary_path/reference"
+          curl -fL --retry 3 -sS -o "$temporary_path/reference.tar.gz" "$reference" 2> /dev/null || { echo "::error::기준 그림을 받지 못했다."; exit 1; }
+          echo "$reference_hash *$temporary_path/reference.tar.gz" | sha256sum -c - > /dev/null 2>&1 || { echo "::error::기준 그림의 해시가 다르다."; exit 1; }
+          tar --force-local -xzf "$temporary_path/reference.tar.gz" -C "$temporary_path/reference"
+          {
+            echo "VANILLA_REFERENCE_PATH=$temporary_path/reference"
+            echo "VANILLA_REQUIRE_REFERENCE=1"
+          } >> "$GITHUB_ENV"
+
+      - name: 시험 짓기
+        run: cargo test -p vanilla-engine-directx12 --test scenes --test graphics --no-run
+
+      - name: 되풀이해 돌리기 (GPU 쪽 검사)
+        env:
+          VANILLA_DIRECTX12_DEBUG: 2
+        run: |
+          mkdir -p out
+          for round in $(seq 1 "$(jq -r '.inputs.rounds // "10"' "$GITHUB_EVENT_PATH" | tr -dc '0-9')"); do
+            cargo test -p vanilla-engine-directx12 --test scenes -- --nocapture > "out/scenes_$round.log" 2>&1 || true
+            echo "$round: 검사 층의 오류 $(grep -c '검사 층: 오류' "out/scenes_$round.log" || true), 목록에서 상태가 다른 것 $(grep -cE '기억한 상태가 다릅니다|상태가 기억과 다릅니다' "out/scenes_$round.log" || true), $(grep -E '^test result' "out/scenes_$round.log" | cut -c1-60)"
+          done
+          echo "걸린 것의 갈래 (번호와 하위 자원)"
+          grep -hoE '오류 [0-9]+: [^:]+: [A-Za-z]+, [^:]+|Subresource Index: \[[0-9]+\]' out/scenes_*.log | sort | uniq -c | sort -rn | head -40 || true
+
+      - name: 결과 올리기
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat
+          path: vanilla-engine/out
           retention-days: 14
 
   device:

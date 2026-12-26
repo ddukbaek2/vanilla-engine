@@ -73,6 +73,8 @@ pub(crate) struct CommandStream {
 	lost_pair: CommandPair,
 	/// 본 명령의 모아 둔 장벽.
 	barrier_list: Vec<D3D12_RESOURCE_BARRIER>,
+	/// 다음 명령 앞에 그 상태여야 하는 하위 자원들. (검사 층을 켰을 때만 모은다)
+	wanted_state_list: Vec<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 	/// 지금 모으는 묶음의 차례. (1 부터)
 	serial: u64,
 	completed_serial: u64,
@@ -156,6 +158,7 @@ impl CommandStream {
 				free_pair_list: Vec::new(),
 				lost_pair,
 				barrier_list: Vec::new(),
+				wanted_state_list: Vec::new(),
 				serial: 1,
 				completed_serial: 0,
 				submission_list: VecDeque::new(),
@@ -309,7 +312,60 @@ impl CommandStream {
 	pub(crate) fn open_ready_main(&mut self) -> Rc<CommandList> {
 		let list = self.open_main();
 		self.flush_barriers();
+		self.check_wanted_states(&list);
 		list
+	}
+
+	//==============================================================================
+	/// 검사 층을 켰는지. (그리기마다 상태를 더 본다)
+	//==============================================================================
+	#[inline]
+	pub(crate) fn is_state_checked(&self) -> bool {
+		self.information_queue.is_some()
+	}
+
+	//==============================================================================
+	/// 다음 명령 앞에 그 상태여야 한다고 적기. (검사 층을 켰을 때만, 같은 하위 자원이면 뒤의 것이 이긴다)
+	///
+	/// # 인자
+	/// - `texture`: 텍스처.
+	/// - `selection`: 하위 자원들.
+	/// - `state`: 바라는 상태.
+	//==============================================================================
+	pub(crate) fn want_state(&mut self, texture: &TextureResource, selection: Subresources, state: D3D12_RESOURCE_STATES) {
+		if !self.is_state_checked() {
+			return;
+		}
+		let state_table = texture.state_table.borrow();
+		for subresource in texture.list_subresources(selection) {
+			// 읽는 상태는 겹쳐 가질 수 있어, 검사 층에는 기억한 상태 그대로를 묻는다.
+			let current = state_table.uniform.unwrap_or_else(|| state_table.state_list[subresource as usize]);
+			if !is_state_covered(current, state) {
+				add_count(&self.monitor.error_count, 1);
+				eprintln!("DirectX 12 장치: 기억한 상태가 다릅니다. (하위 자원 {}, 기억한 것 {:#x}, 바란 것 {:#x})", subresource, current.0, state.0);
+			}
+			match self.wanted_state_list.iter_mut().find(|(resource, wanted_subresource, _)| resource == texture.get_resource() && *wanted_subresource == subresource) {
+				Some((_, _, wanted_state)) => {
+					*wanted_state = current;
+				}
+				None => {
+					self.wanted_state_list.push((texture.get_resource().clone(), subresource, current));
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 적어 둔 상태가 맞는지 검사 층에 묻기.
+	/// - 셰이더가 표로 읽는 텍스처의 상태는 검사 층이 그리기에서 보지 않고, GPU 쪽 검사만 본다. 그 검사는 GPU 에서 돌아 답이 흔들릴 수 있어, 목록에 적는 때에 스스로 묻는다.
+	//==============================================================================
+	fn check_wanted_states(&mut self, list: &CommandList) {
+		for (resource, subresource, state) in self.wanted_state_list.drain(..) {
+			if !list.has_state(&resource, subresource, state) {
+				add_count(&self.monitor.error_count, 1);
+				eprintln!("DirectX 12 장치: 명령 목록의 상태가 기억과 다릅니다. (하위 자원 {}, 기억한 것 {:#x})", subresource, state.0);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -384,6 +440,16 @@ impl CommandStream {
 	/// - `is_prelude`: 앞 명령에 적는지. (본 명령이 이 묶음에서 쓰지 않은 텍스처만)
 	//==============================================================================
 	pub(crate) fn transition(&mut self, texture: &TextureResource, selection: Subresources, state: D3D12_RESOURCE_STATES, is_prelude: bool) {
+		self.change_state(texture, selection, state, is_prelude);
+		if !is_prelude {
+			self.want_state(texture, selection, state);
+		}
+	}
+
+	//==============================================================================
+	/// 기억한 상태를 바꾸고, 달라진 것의 장벽을 적기.
+	//==============================================================================
+	fn change_state(&mut self, texture: &TextureResource, selection: Subresources, state: D3D12_RESOURCE_STATES, is_prelude: bool) {
 		texture.last_use_serial.set(self.serial);
 		if !is_prelude {
 			texture.main_use_serial.set(self.serial);
