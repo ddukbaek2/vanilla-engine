@@ -157,7 +157,8 @@ fn packed_pipelines_are_ready_before_the_first_draw() {
 	let describe = |is_deferred| ProgramDescriptor { label: "미리 짓기", vertex_source: VERTEX_SOURCE, fragment_source: COLOR_SOURCE, attribute_locations: &[], uniform_blocks: &[], is_deferred };
 	let plain = create_device();
 	let expected_pixels = draw_ahead_picture(&plain, plain.create_program(&describe(false)).expect("프로그램"));
-	assert_eq!(expected_pixels, [[128, 128, 0, 191]; 2], "빨강 위에 초록이 반쯤 섞인다");
+	// 알파는 191.25 라 GPU 마다, 판의 형식마다 191 이나 192 로 담긴다.
+	assert!(expected_pixels.iter().flat_map(|pixel| pixel.iter().zip([128u8, 128, 0, 191])).all(|(value, expected)| value.abs_diff(expected) <= 1), "빨강 위에 초록이 반쯤 섞인다. {:?}", expected_pixels);
 	assert_eq!(plain.read_stall_count(), 4, "적은 것이 없으면 처음 그릴 때 짓는다");
 	drop(plain);
 
