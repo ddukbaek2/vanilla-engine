@@ -16,7 +16,9 @@
 //! let engine = vanilla::Engine::new(vanilla::EngineConfiguration::new());
 //! ```
 //! 셰이더는 실행 중에 옮기지 않고 구운 꾸러미에서 찾는다.
-//! - 출시하는 게임: 게임을 OpenGL 로 돌리며 `VANILLA_SHADER_RECORD_PATH=<폴더>` 로 셰이더를 적고, tools/shaderbaker 로 `shaders.shaderpack` 을 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. (찾는 차례는 `ShaderPackLibrary::find_installed`)
+//! - 출시하는 게임: 게임을 OpenGL 로 돌리며 `VANILLA_SHADER_RECORD_PATH=<폴더>` 로 셰이더와 파이프라인을 적고, tools/shaderbaker 로 `shaders.shaderpack` 을 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. (찾는 차례는 `ShaderPackLibrary::find_installed`)
+//!   적힌 파이프라인은 창을 연 때부터 뒤 스레드가 짓는다. 셰이더를 미리 컴파일한 것(--target metallib, 애플의 컴파일러가 있는 맥에서 저절로 든다)까지 있으면 설치하고 처음 켠 때에도 그리는 도중에 서지 않는다.
+//!   꾸러미에 든 것을 모두 짓지 않고 게임이 짓는 프로그램의 것만 짓게 하려면 `ShaderPackLibrary::set_build_ahead(false)` 를 부른 모음으로 `MetalDevice::new_for_window_with_library` 를 부른다.
 //! - 개발 중: `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 것을 그 자리에서 굽는다.
 //! - 둘 다 없거나 Metal 을 쓸 수 없는 기계면 까닭을 표준 오류에 적고 OpenGL 로 그린다.
 //!
@@ -25,6 +27,7 @@
 //! | `VANILLA_GRAPHICS_DEVICE=opengl` | `install` 한 게임을 OpenGL 로 돌린다. (그림을 견줄 때) |
 //! | `VANILLA_GRAPHICS_DEVICE_CHECK=1` | 엔진이 넘기는 것이 약속에 맞는지 본다. |
 //! | `VANILLA_SHADER_PACK=<파일>` | 꾸러미를 이 파일로 정한다. |
+//! | `VANILLA_SHADER_BUILD_AHEAD=0` | 꾸러미에 든 것을 켤 때부터 짓지 않는다. (견줄 때) |
 //! | `VANILLA_METAL_BUILD_LOG=1` | 그리는 스레드가 셰이더나 파이프라인을 짓느라 멈춘 시간을 표준 오류에 적는다. |
 //! | `VANILLA_METAL_PRESENT_HIDDEN=1` | 보이지 않는 창에도 화면을 넘긴다. (시험과 재기) |
 //! | `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1` | Metal 의 검사 층. |
@@ -37,12 +40,12 @@
 //! memory.rs       버퍼의 자리 (한 번 쓰고 버리는 고리, 고칠 때마다 새로 받는 자리)
 //! vertexinput.rs  버퍼와 정점 묶음
 //! texture.rs      텍스처, 샘플러, 표면, 판에 붙은 것
-//! screenshader.rs 화면에 그릴 때의 조각 셰이더 (y 의 방향을 읽는 것만)
 //! program.rs      구운 셰이더 찾기와 짓기, 유니폼
 //! pipeline.rs     파이프라인 상태와 깊이와 스텐실 상태
 //! pass.rs         패스 여닫기와 끊기, 그리기 앞에 바뀐 것 걸기
 //! copy.rs         올리기, 옮기기, 풀기, 읽기, 밉맵
 //! quads.rs        장치가 스스로 그리는 네모 (패스 가운데의 비우기, 크기와 형식을 바꾸는 옮기기)
+//! ownshaders.*    장치가 스스로 쓰는 셰이더의 글과 미리 컴파일한 것 (buildownshaders.sh 가 짓는다)
 //! format.rs       형식 옮기기, worker.rs 뒤에서 짓는 일꾼, slottable.rs 자원 번호의 표
 //! ```
 //!
@@ -51,10 +54,11 @@
 //! - 화면이 멀티샘플이면 화면의 패스를 닫을 때마다 표본 하나로 풀어 두고, 읽기와 옮기기와 창에 넘기기는 그것을 읽는다. 프레임의 마지막 화면 패스는 표본과 깊이를 메모리에 남기지 않는다.
 //! - 화면에 그리거나 옮긴 프레임만 창에 넘긴다. 보이지 않는 창에는 넘기지 않는다. (그리기와 읽기와 찍기는 그대로 된다)
 //! - GPU 가 명령을 끝내지 못하면 까닭을 표준 오류에 적고 그 프레임을 넘긴다. 장치를 떼었거나 쓰지 못하게 됐거나, 실패가 끝없이 이어지면 다음 begin_frame 이나 end_frame 이 DeviceLost 를 준다.
+//! - 셰이더와 파이프라인은 뒤 스레드 셋이 짓는다. (worker.rs) 그리는 스레드가 고른 것이 아직 줄에 있으면 스스로 짓고, 짓는 중이면 그것만 기다린다. 지은 것은 장치가 살아 있는 동안 남는다.
 //! - GPU 가 읽을 수 있는 버퍼에 쓰면 새 자리에 쓰고 다음 그리기부터 그 자리를 건다. 유니폼은 바뀐 블록만 고리 버퍼에 올려 시작 자리로 건다.
 //! - 패스 가운데의 텍스처 쓰기는 앞 명령에 적어 패스를 끊지 않는다. 같은 묶음의 앞선 패스가 이미 쓴 텍스처일 때만 패스를 끊고(남기고 닫고) 다음 그리기에서 이어 연다.
 //! - 축: 렌더 판의 첫 행이 GL 의 아래다. 뷰포트와 가위와 옮기기와 읽기의 자리를 뒤집지 않는다. 앞면의 방향만 반대로 건다. 깊이는 0 ~ 1 이다. (구운 셰이더가 y 와 깊이를 맞춘다)
-//!   화면(target 이 None)만 첫 행이 위다. 높이가 음수인 뷰포트로 한 번 더 뒤집어 그리고, 자리를 뒤집어 읽고 옮긴다. 부르는 쪽에는 드러나지 않는다. (까닭은 pass.rs, 셰이더는 screenshader.rs)
+//!   화면(target 이 None)만 첫 행이 위다. 높이가 음수인 뷰포트로 한 번 더 뒤집어 그리고, 자리를 뒤집어 읽고 옮긴다. 부르는 쪽에는 드러나지 않는다. (까닭은 pass.rs, 셰이더는 굽는 도구가 고쳐 둔다)
 //! - 세 채널 형식은 네 채널로 짓고 알파를 1 로 읽는다. 24 비트 깊이는 32 비트 실수로 짓는다.
 //! - Metal 은 틀린 값에 오류를 주지 않고 프로세스를 멈추므로, 한도와 범위는 이 크레이트가 먼저 보고 까닭을 준다. 검사 층은 환경 변수 `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1` 로 켠다.
 //! - 만드는 도중에 자동으로 놓이는 물건이 생기는 함수는 저마다 autoreleasepool 로 감싼다. 프레임 사이에 쌓이지 않는다.
@@ -70,7 +74,6 @@ mod pass;
 mod pipeline;
 mod program;
 mod quads;
-mod screenshader;
 mod slottable;
 mod texture;
 mod vertexinput;

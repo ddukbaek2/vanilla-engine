@@ -6,7 +6,7 @@
 //!   처음이거나 앞서와 다른 것을 풀라고 하면 남기고 닫은 뒤 따로 푼다. (1440p 표본 넷에서 GPU 시간이 따로 0.93 ms, 임시 자리 0.43 ms, 바로 0.22 ms 였다)
 //! - 렌더 판의 첫 행은 GL 의 아래이고, 화면의 첫 행은 위다. 화면은 높이가 음수인 뷰포트로 한 번 더 뒤집어 그린다. 창에 그대로 옮겨 낼 수 있고, 무엇보다 화소를 덮는 규칙이 맥의 OpenGL 창과 같아진다.
 //!   화면도 첫 행을 아래로 그려 넘길 때 돌리면, 표본의 자리와 딱 겹친 모서리에서 어느 쪽을 덮는지가 위아래로 갈린다. (2D 예제의 그림 30 장 가운데 12 장에서 화소 1 ~ 387 개가 표본 하나만큼 달랐고, 이렇게 그리면 1 을 넘게 다른 화소가 없다)
-//!   그래서 화면에서는 가위와 비우기의 네모, 앞면의 방향, y 의 방향을 읽는 조각 셰이더(screenshader.rs), 읽기와 옮기기(copy.rs)를 뒤집는다.
+//!   그래서 화면에서는 가위와 비우기의 네모, 앞면의 방향, y 의 방향을 읽는 조각 셰이더(굽는 도구가 더한 함수 상수, shaderpack.rs), 읽기와 옮기기(copy.rs)를 뒤집는다.
 //! - 끊기(suspend)는 셋뿐이다: 이 묶음에서 앞선 패스가 쓴 텍스처를 패스 가운데에 고칠 때, 패스 가운데에 GPU 시간을 재기 시작하거나 끝낼 때, 깊이 판이 없는 판에 깊이를 쓰는 셰이더가 처음 올 때. 끊은 패스는 다음 그리기에서 이어서(Load) 연다.
 //! - 엔진이 고른 것(고른 값)과 명령 묶음에 걸린 것(BoundState)을 따로 들고, 그리기 앞에 바뀐 갈래만 맞춰 건다. 버퍼의 자리가 바뀌거나 샘플러를 고치면 그 갈래를 바뀌었다고 적는다.
 //==============================================================================
@@ -14,9 +14,9 @@ use crate::commands::ScreenTail;
 use crate::device::{DeviceState, ResolveSet};
 use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
-use crate::pipeline::{SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT, FIRST_VERTEX_BUFFER_INDEX};
-use crate::screenshader::SCREEN_HEIGHT_BUFFER_INDEX;
+use crate::pipeline::{SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT, FIRST_VERTEX_BUFFER_INDEX, PLACEHOLDER_DEPTH_FORMAT};
 use crate::texture::{MetalTexture, TargetAttachment};
+use crate::worker::log_build;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -24,7 +24,7 @@ use objc2_metal::{MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
-use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, MSL_SCREEN_HEIGHT_BINDING, VERTEX_STAGE};
 use vanilla::graphicsdevice::*;
 
 /// 그리기 명령을 적는 것.
@@ -190,8 +190,8 @@ pub(crate) struct PassState {
 	texture_choice_list: Vec<TextureChoice>,
 	uniform_buffer_list: Vec<Option<UniformBufferChoice>>,
 	constant_attribute_list: [[f32; 4]; CONSTANT_ATTRIBUTE_COUNT],
-	/// 고정 정점 속성을 올린 자리와 그 차례.
-	constant_attribute_slice: Option<(BufferSlice, u64)>,
+	/// 고정 정점 속성을 올린 자리와 그 차례와 내용. (구운 자리의 차례로 놓은 것)
+	constant_attribute_slice: Option<(BufferSlice, u64, [[f32; 4]; CONSTANT_ATTRIBUTE_COUNT])>,
 	viewport: Option<[i32; 4]>,
 	scissor: Option<[i32; 4]>,
 	stencil_reference: u8,
@@ -414,7 +414,7 @@ impl DeviceState {
 		let sample_count = u32::from(self.pass.signature.sample_count);
 		let texture = self.find_placeholder_depth(self.pass.size, sample_count).unwrap_or_else(|error| panic!("{}", error));
 		self.pass.placeholder_depth = Some(texture);
-		self.pass.signature.depth_stencil = Some(TextureFormat::Depth24);
+		self.pass.signature.depth_stencil = Some(PLACEHOLDER_DEPTH_FORMAT);
 		if let Some(record) = self.pass.target.and_then(|target| self.target_table.get_mut(target.read_index())) {
 			record.has_placeholder_depth = true;
 		}
@@ -623,8 +623,11 @@ impl DeviceState {
 				let empty_layout = crate::vertexinput::VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
 				let start_instant = Instant::now();
-				let selected = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout, is_screen))?;
-				self.log_build("파이프라인", &record.label, start_instant);
+				let (selected, is_ready) = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout, is_screen))?;
+				if !is_ready {
+					self.stall_count += 1;
+					log_build("파이프라인", &record.label, start_instant);
+				}
 				selected
 			}
 		};
@@ -818,7 +821,7 @@ impl DeviceState {
 			let height = pass.size[1] as f32;
 			// SAFETY: 화면의 조각 함수가 이 번호에서 실수 하나를 읽는다. 다른 것은 이 번호에 걸지 않는다.
 			unsafe {
-				encoder.setFragmentBytes_length_atIndex(NonNull::from(&height).cast(), std::mem::size_of::<f32>(), SCREEN_HEIGHT_BUFFER_INDEX);
+				encoder.setFragmentBytes_length_atIndex(NonNull::from(&height).cast(), std::mem::size_of::<f32>(), MSL_SCREEN_HEIGHT_BINDING as usize);
 			}
 		}
 		pass.bound.pipeline = Some(pipeline.clone());
@@ -881,13 +884,22 @@ impl DeviceState {
 		if !pipeline.has_constant_attribute {
 			return;
 		}
-		let is_uploaded = pass.constant_attribute_slice.as_ref().is_some_and(|(_, upload_serial)| *upload_serial == serial);
-		if !is_uploaded {
-			let bytes: Vec<u8> = pass.constant_attribute_list.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
-			let slice = self.transient.upload(&bytes, serial, self.commands.get_completed_serial()).unwrap_or_else(|error| panic!("{}", error));
-			pass.constant_attribute_slice = Some((slice, serial));
+		// 셰이더의 구운 자리로 옮겨 놓는다. (프로그램마다 고른 자리가 달라도 대개 값이 같아 다시 올리지 않는다)
+		let mut value_list = [[0.0, 0.0, 0.0, 1.0]; CONSTANT_ATTRIBUTE_COUNT];
+		if let Some(program) = self.program_table.get(pipeline.descriptor.program.read_index()).and_then(|record| record.find_ready()) {
+			for binding in &program.attribute_list {
+				if let (Some(value), Some(chosen_value)) = (value_list.get_mut(binding.baked_location as usize), pass.constant_attribute_list.get(binding.location as usize)) {
+					*value = *chosen_value;
+				}
+			}
 		}
-		if let Some((slice, _)) = &pass.constant_attribute_slice {
+		let is_uploaded = pass.constant_attribute_slice.as_ref().is_some_and(|(_, upload_serial, uploaded_list)| *upload_serial == serial && *uploaded_list == value_list);
+		if !is_uploaded {
+			let bytes: Vec<u8> = value_list.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
+			let slice = self.transient.upload(&bytes, serial, self.commands.get_completed_serial()).unwrap_or_else(|error| panic!("{}", error));
+			pass.constant_attribute_slice = Some((slice, serial, value_list));
+		}
+		if let Some((slice, _, _)) = &pass.constant_attribute_slice {
 			pass.bound.set_buffer(encoder, VERTEX_STAGE, FIRST_VERTEX_BUFFER_INDEX - pipeline.vertex_buffer_count, slice, 0);
 		}
 	}

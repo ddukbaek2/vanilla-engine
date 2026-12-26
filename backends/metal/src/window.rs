@@ -17,7 +17,8 @@
 use crate::commands::CommandStream;
 use crate::memory::MetalDeviceObject;
 use crate::pipeline::MetalPipeline;
-use crate::program::build_library;
+use crate::program::MetalLibrary;
+use crate::worker::{log_build, BuildResult, BuildSlot};
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -28,6 +29,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLStoreAction, MTLTexture};
 use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 드로어블.
@@ -42,18 +44,6 @@ const DRAWABLE_RETRY_DURATION: Duration = Duration::from_secs(4);
 /// 화면의 주사율을 모를 때의 값.
 const FALLBACK_REFRESH_RATE: f64 = 60.0;
 
-/// 화면을 덮는 삼각형 하나로 화면 텍스처를 옮긴다. (화소마다 그대로 읽는다, 불투명한 창이라 알파는 1 이다)
-/// - 드로어블은 BGRA 만 받고 화면 텍스처는 엔진에 알린 RGBA 라 GPU 의 옮기기로는 되지 않는다.
-const PRESENT_SOURCE: &str = "#include <metal_stdlib>
-using namespace metal;
-vertex float4 presentVertex(uint index [[vertex_id]]) {
-	return float4(float(index & 1) * 4.0 - 1.0, float(index >> 1) * 4.0 - 1.0, 0.0, 1.0);
-}
-fragment float4 presentFragment(float4 position [[position]], texture2d<float> screen [[texture(0)]]) {
-	return float4(screen.read(uint2(position.xy)).rgb, 1.0);
-}
-";
-
 //==============================================================================
 /// 레이어의 셈을 움직임 없이 고치기. (따로 붙인 레이어는 자리와 배율이 0.25 초에 걸쳐 바뀐다)
 //==============================================================================
@@ -64,11 +54,25 @@ fn change_layer(change: impl FnOnce()) {
 	CATransaction::commit();
 }
 
+//==============================================================================
+/// 화면을 넘길 파이프라인 짓기. (드로어블은 BGRA 만 받고 화면 텍스처는 엔진에 알린 RGBA 라 GPU 의 옮기기로는 되지 않는다)
+//==============================================================================
+fn build_present_pipeline(device: &MetalDeviceObject, library: &MetalLibrary) -> BuildResult<MetalPipeline> {
+	let descriptor = MTLRenderPipelineDescriptor::new();
+	descriptor.setLabel(Some(&NSString::from_str("vanilla-engine 화면 넘기기")));
+	descriptor.setVertexFunction(library.newFunctionWithName(&NSString::from_str("presentVertex")).as_deref());
+	descriptor.setFragmentFunction(library.newFunctionWithName(&NSString::from_str("presentFragment")).as_deref());
+	// SAFETY: 첫 색 판이다.
+	unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(DRAWABLE_FORMAT);
+	device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| format!("Metal 장치: 화면을 넘길 파이프라인을 짓지 못했습니다. {}", error.localizedDescription()))
+}
+
 /// 창에 내는 것.
 pub(crate) struct WindowOutput {
 	view: Retained<NSView>,
 	layer: Retained<CAMetalLayer>,
-	pipeline: MetalPipeline,
+	/// 화면을 넘길 파이프라인. (장치를 지을 때 일꾼에게 맡기고, 처음 넘길 때 쓴다)
+	pipeline: Arc<BuildSlot<MetalPipeline>>,
 	use_vertical_sync: bool,
 	/// 레이어에 적어 둔 크기. (물리 픽셀)
 	drawable_size: [u32; 2],
@@ -98,6 +102,7 @@ impl WindowOutput {
 	///
 	/// # 인자
 	/// - `device`: 장치.
+	/// - `own_library`: 장치가 스스로 쓰는 셰이더. (ownshaders.metal)
 	/// - `view`: NSView 의 포인터. (살아 있는 것)
 	/// - `scale_factor`: 창의 배율.
 	/// - `use_vertical_sync`: 화면의 주사를 기다리는지.
@@ -105,20 +110,14 @@ impl WindowOutput {
 	/// # 돌려줌
 	/// 창에 내는 것. 주 스레드가 아니거나 뷰에 레이어가 없으면 까닭.
 	//==============================================================================
-	pub(crate) fn new(device: &MetalDeviceObject, view: *mut c_void, scale_factor: f64, use_vertical_sync: bool) -> Result<WindowOutput, String> {
+	pub(crate) fn new(device: &MetalDeviceObject, own_library: Arc<BuildSlot<MetalLibrary>>, view: *mut c_void, scale_factor: f64, use_vertical_sync: bool) -> Result<WindowOutput, String> {
 		if MainThreadMarker::new().is_none() {
 			return Err(String::from("Metal 장치: 창에 붙이는 장치는 주 스레드에서 짓습니다."));
 		}
 		// SAFETY: 엔진이 준 NSView 이고 창이 장치보다 오래 산다. 주 스레드인 것을 위에서 보았다.
 		let view = unsafe { Retained::retain(view.cast::<NSView>()) }.ok_or_else(|| String::from("Metal 장치: 창의 뷰(NSView)가 비어 있습니다."))?;
-		let library = build_library(device, PRESENT_SOURCE, false)?;
-		let descriptor = MTLRenderPipelineDescriptor::new();
-		descriptor.setLabel(Some(&NSString::from_str("vanilla-engine 화면 넘기기")));
-		descriptor.setVertexFunction(library.newFunctionWithName(&NSString::from_str("presentVertex")).as_deref());
-		descriptor.setFragmentFunction(library.newFunctionWithName(&NSString::from_str("presentFragment")).as_deref());
-		// SAFETY: 첫 색 판이다.
-		unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(DRAWABLE_FORMAT);
-		let pipeline = device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| format!("Metal 장치: 화면을 넘길 파이프라인을 짓지 못했습니다. {}", error.localizedDescription()))?;
+		let pipeline_device = device.clone();
+		let pipeline = BuildSlot::new(move || build_present_pipeline(&pipeline_device, &own_library.wait()?));
 		view.setWantsLayer(true);
 		// SAFETY: NSView 의 layer 는 받는 것 없이 CALayer 나 nil 을 준다.
 		let root_layer: Option<Retained<CALayer>> = unsafe { msg_send![&view, layer] };
@@ -139,6 +138,13 @@ impl WindowOutput {
 		});
 		let is_hidden_presented = std::env::var("VANILLA_METAL_PRESENT_HIDDEN").is_ok_and(|value| value == "1");
 		Ok(WindowOutput { view, layer, pipeline, use_vertical_sync, drawable_size: [0, 0], layer_frame, scale_factor, color_space: None, drawable: None, retry_instant: None, last_frame_instant: Instant::now(), has_presented: false, is_hidden_presented, is_presented_kept: false, presented_drawable: None })
+	}
+
+	//==============================================================================
+	/// 화면을 넘길 파이프라인의 자리. (일꾼에게 맡길 때)
+	//==============================================================================
+	pub(crate) fn get_pipeline_slot(&self) -> &Arc<BuildSlot<MetalPipeline>> {
+		&self.pipeline
 	}
 
 	//==============================================================================
@@ -225,7 +231,12 @@ impl WindowOutput {
 		let command_buffer = commands.open_main();
 		let encoder = command_buffer.renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 		encoder.setLabel(Some(&NSString::from_str("vanilla-engine 화면 넘기기")));
-		encoder.setRenderPipelineState(&self.pipeline);
+		let start_instant = Instant::now();
+		let is_ready = self.pipeline.is_finished();
+		encoder.setRenderPipelineState(&self.pipeline.wait().unwrap_or_else(|error| panic!("{}", error)));
+		if !is_ready {
+			log_build("네모", "presentFragment", start_instant);
+		}
 		// SAFETY: 셰이더는 0 번 텍스처만 읽고 정점은 번호로만 셈한다.
 		unsafe {
 			encoder.setFragmentTexture_atIndex(Some(&screen.texture), 0);

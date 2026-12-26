@@ -9,13 +9,13 @@ use crate::format::{find_pixel_format, read_support};
 use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
 use crate::pipeline::PipelineCache;
-use crate::program::{ProgramRecord, ProgramState, SamplerBinding, ShaderBuilder};
+use crate::program::{open_own_library, MetalLibrary, ProgramRecord, ProgramState, SamplerBinding, ShaderBuilder};
 use crate::quads::QuadRenderer;
 use crate::slottable::SlotTable;
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, read_texture_type, MetalSampler, MetalTexture, SamplerCache, SurfaceRecord, TargetAttachment, TextureRecord};
 use crate::vertexinput::{check_vertex_input_descriptor, BufferRecord, VertexInputRecord, VertexLayout, VertexLayoutTable};
 use crate::window::WindowOutput;
-use crate::worker::{BuildSlot, WorkerPool};
+use crate::worker::{log_build, BuildPriority, BuildSlot};
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage};
 use std::cell::RefCell;
@@ -127,8 +127,11 @@ impl TargetRecord {
 pub(crate) struct DeviceState {
 	pub(crate) device: MetalDeviceObject,
 	pub(crate) commands: CommandStream,
-	workers: WorkerPool,
 	shader_builder: Arc<ShaderBuilder>,
+	/// 꾸러미에 든 것을 뒤에서 모두 미리 짓는지. (ShaderPackLibrary::set_build_ahead)
+	is_built_ahead: bool,
+	/// 고를 때 아직 지어지지 않은 파이프라인의 수.
+	pub(crate) stall_count: usize,
 	/// 한 번 쓰고 버리는 자리. (유니폼, 고정 정점 속성, 올릴 바이트)
 	pub(crate) transient: BufferArena,
 	/// 고칠 때마다 새로 받는 버퍼의 자리.
@@ -136,6 +139,8 @@ pub(crate) struct DeviceState {
 	pub(crate) staged_byte_count: usize,
 	samplers: SamplerCache,
 	pub(crate) pipelines: PipelineCache,
+	/// 장치가 스스로 쓰는 셰이더. (ownshaders.metal)
+	own_library: Arc<BuildSlot<MetalLibrary>>,
 	pub(crate) quads: QuadRenderer,
 	pub(crate) empty_textures: EmptyTextures,
 	pub(crate) zero_slice: BufferSlice,
@@ -161,11 +166,22 @@ pub(crate) struct DeviceState {
 	pub(crate) pass: PassState,
 	/// 버리는 깊이 판. (크기와 표본 수마다)
 	placeholder_depth_list: Vec<([u32; 2], u32, MetalTexture)>,
-	/// 그리는 스레드가 짓느라 멈춘 시간을 적는지. (환경 변수 VANILLA_METAL_BUILD_LOG=1)
-	is_build_logged: bool,
 }
 
 impl DeviceState {
+	//==============================================================================
+	/// 뒤에서 미리 짓기 시작하기. (장치가 스스로 쓰는 것이 먼저이고 꾸러미에 든 것이 뒤다, 부르고 바로 돌아온다)
+	//==============================================================================
+	fn build_ahead(&self) {
+		let workers = &self.shader_builder.workers;
+		if let Some(window) = &self.window {
+			workers.add(window.get_pipeline_slot().clone(), BuildPriority::Requested);
+		}
+		if self.is_built_ahead {
+			self.shader_builder.build_ahead();
+		}
+	}
+
 	//==============================================================================
 	/// 판의 기억. (None 이면 화면, 지웠거나 화면이 없으면 None)
 	//==============================================================================
@@ -211,15 +227,6 @@ impl DeviceState {
 	}
 
 	//==============================================================================
-	/// 그리는 스레드가 짓느라 멈춘 시간 적기. (VANILLA_METAL_BUILD_LOG=1 일 때만)
-	//==============================================================================
-	pub(crate) fn log_build(&self, kind_name: &str, label: &str, start_instant: Instant) {
-		if self.is_build_logged {
-			eprintln!("Metal 장치: 그리는 스레드가 {} '{}' 을 짓느라 {:.2} ms 멈췄습니다.", kind_name, label, start_instant.elapsed().as_secs_f64() * 1000.0);
-		}
-	}
-
-	//==============================================================================
 	/// 맡긴 프로그램 끝내기. (끝날 때까지 기다린다, 짓지 못했으면 지우고 까닭을 준다)
 	//==============================================================================
 	pub(crate) fn finish_program_build(&mut self, program: ProgramHandle) -> Result<(), String> {
@@ -235,9 +242,8 @@ impl DeviceState {
 			self.program_table.remove(index);
 			return Err(error);
 		}
-		if self.is_build_logged && start_instant.elapsed().as_micros() > 100 {
-			let label = record.label.clone();
-			self.log_build("맡긴 셰이더", &label, start_instant);
+		if start_instant.elapsed().as_micros() > 100 {
+			log_build("맡긴 셰이더", &record.label, start_instant);
 		}
 		let Some(record) = self.program_table.get_mut(index) else {
 			return Ok(());
@@ -268,7 +274,7 @@ impl DeviceState {
 		}
 		if let Some(program) = record.find_ready() {
 			let screen_target = read_screen_signature(self.screen_sample_count);
-			autoreleasepool(|_| self.pipelines.prepare(descriptor, &record.label, program, layout, &screen_target, &mut self.workers));
+			autoreleasepool(|_| self.pipelines.prepare(descriptor, &record.label, program, layout, &screen_target));
 		}
 	}
 
@@ -470,7 +476,7 @@ impl MetalDevice {
 	}
 
 	//==============================================================================
-	/// 셰이더를 찾을 곳을 정해 생성.
+	/// 셰이더를 찾을 곳을 정해 생성. (꾸러미에 든 것은 모두 뒤에서 미리 짓기 시작한다, ShaderPackLibrary::set_build_ahead 로 끈다)
 	///
 	/// # 인자
 	/// - `library`: 셰이더를 찾을 곳. (표적은 MSL)
@@ -479,22 +485,42 @@ impl MetalDevice {
 	/// 장치. Metal 을 쓸 수 없는 기계면 까닭.
 	//==============================================================================
 	pub fn new_with_library(library: ShaderPackLibrary) -> Result<MetalDevice, String> {
+		let device = MetalDevice::create(library, 1)?;
+		device.state.borrow().build_ahead();
+		Ok(device)
+	}
+
+	//==============================================================================
+	/// 장치 짓기. (미리 짓기는 부르는 쪽이 시작한다)
+	///
+	/// # 인자
+	/// - `library`: 셰이더를 찾을 곳.
+	/// - `sample_count`: 바라는 화면의 표본 수. (넘지 않는 가장 큰 받는 수로 짓는다)
+	//==============================================================================
+	fn create(library: ShaderPackLibrary, sample_count: u32) -> Result<MetalDevice, String> {
 		autoreleasepool(|_| {
 			let metal_device = MTLCreateSystemDefaultDevice().ok_or_else(|| String::from("Metal 장치: 이 기계에는 Metal 을 쓸 수 있는 GPU 가 없습니다."))?;
 			let sample_count_list: Vec<u32> = [8, 4, 2].into_iter().filter(|sample_count| metal_device.supportsTextureSampleCount(*sample_count)).map(|sample_count| sample_count as u32).collect();
+			let screen_sample_count = sample_count_list.iter().copied().find(|supported_count| *supported_count <= sample_count).unwrap_or(1);
 			let alignment = read_uniform_alignment(&metal_device);
+			let is_built_ahead = library.is_build_ahead();
+			let own_device = metal_device.clone();
+			let own_library = BuildSlot::new(move || open_own_library(&own_device));
+			let shader_builder = ShaderBuilder::new(metal_device.clone(), library, read_screen_signature(screen_sample_count), sample_count_list.clone());
 			let zero_slice = BufferSlice::new_whole(BufferChunk::new(&metal_device, "vanilla-engine 빈 버퍼", ZERO_BYTE_COUNT)?);
 			zero_slice.write(0, &vec![0; ZERO_BYTE_COUNT]);
 			let state = DeviceState {
 				commands: CommandStream::new(&metal_device)?,
-				workers: WorkerPool::default(),
-				shader_builder: ShaderBuilder::new(metal_device.clone(), library),
 				transient: BufferArena::new(metal_device.clone(), "vanilla-engine 고리 버퍼", alignment),
 				versioned: BufferArena::new(metal_device.clone(), "vanilla-engine 고치는 버퍼", alignment),
 				staged_byte_count: 0,
 				samplers: SamplerCache::new(metal_device.clone()),
-				pipelines: PipelineCache::new(metal_device.clone()),
-				quads: QuadRenderer::new(metal_device.clone()),
+				pipelines: PipelineCache::new(metal_device.clone(), shader_builder.clone()),
+				shader_builder,
+				is_built_ahead,
+				stall_count: 0,
+				quads: QuadRenderer::new(metal_device.clone(), own_library.clone()),
+				own_library,
 				empty_textures: EmptyTextures::default(),
 				zero_slice,
 				texture_table: SlotTable::new(),
@@ -507,13 +533,12 @@ impl MetalDevice {
 				program_table: SlotTable::new(),
 				timer_table: SlotTable::new(),
 				screen: None,
-				screen_sample_count: 1,
+				screen_sample_count,
 				is_screen_changed: false,
 				window: None,
 				frame_serial_list: VecDeque::new(),
 				pass: PassState::new(),
 				placeholder_depth_list: Vec::new(),
-				is_build_logged: std::env::var("VANILLA_METAL_BUILD_LOG").is_ok_and(|value| value == "1"),
 				device: metal_device.clone(),
 			};
 			Ok(MetalDevice { limits: read_limits(&metal_device, &sample_count_list), adapter_name: metal_device.name().to_string(), sample_count_list, metal_device, state: RefCell::new(state) })
@@ -563,12 +588,11 @@ impl MetalDevice {
 		let vanilla::NativeWindowHandle::MacOs { view } = request.window_handle else {
 			return Err(format!("Metal 장치: 맥의 창이 아닙니다. ({:?})", request.window_handle));
 		};
-		let mut device = MetalDevice::new_with_library(library)?;
-		let sample_count = device.sample_count_list.iter().copied().find(|sample_count| *sample_count <= request.sample_count).unwrap_or(1);
-		let window = autoreleasepool(|_| WindowOutput::new(&device.metal_device, view, request.scale_factor, request.use_vertical_sync))?;
+		let mut device = MetalDevice::create(library, request.sample_count)?;
 		let state = device.state.get_mut();
-		state.screen_sample_count = sample_count;
+		let window = autoreleasepool(|_| WindowOutput::new(&device.metal_device, state.own_library.clone(), view, request.scale_factor, request.use_vertical_sync))?;
 		state.window = Some(window);
+		state.build_ahead();
 		Ok(device)
 	}
 
@@ -632,6 +656,31 @@ impl MetalDevice {
 	pub fn read_resource_counts(&self) -> [usize; 7] {
 		let state = self.state.borrow();
 		[state.texture_table.count(), state.sampler_table.count(), state.buffer_table.count(), state.vertex_input_table.count(), state.surface_table.count(), state.target_table.count(), state.program_table.count()]
+	}
+
+	//==============================================================================
+	/// 맡긴 셰이더와 파이프라인을 모두 짓기를 기다리기. (시험과 재기용, 부른 스레드도 함께 짓는다)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn wait_for_builds(&self) {
+		let shader_builder = self.state.borrow().shader_builder.clone();
+		shader_builder.wait_for_builds();
+	}
+
+	//==============================================================================
+	/// 다 지은 파이프라인의 수. (시험과 재기용)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_pipeline_count(&self) -> usize {
+		self.state.borrow().shader_builder.read_pipeline_count()
+	}
+
+	//==============================================================================
+	/// 고를 때 아직 지어지지 않아 그리는 스레드가 짓거나 기다린 파이프라인의 수. (시험과 재기용)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_stall_count(&self) -> usize {
+		self.state.borrow().stall_count
 	}
 
 	//==============================================================================
@@ -978,37 +1027,29 @@ impl GraphicsDevice for MetalDevice {
 	//==============================================================================
 	fn create_program(&self, descriptor: &ProgramDescriptor) -> Result<ProgramHandle, String> {
 		let state = &mut *self.state.borrow_mut();
-		let slot = BuildSlot::new();
-		let program = ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, slot.clone())));
 		if !descriptor.is_deferred {
 			let start_instant = Instant::now();
-			autoreleasepool(|_| slot.finish(state.shader_builder.build(descriptor.label, descriptor.vertex_source, descriptor.fragment_source)));
-			state.log_build("셰이더", descriptor.label, start_instant);
+			let (shader, is_ready) = autoreleasepool(|_| state.shader_builder.build(descriptor.label, descriptor.vertex_source, descriptor.fragment_source))?;
+			if !is_ready {
+				log_build("셰이더", descriptor.label, start_instant);
+			}
+			let program = ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, BuildSlot::new_done(shader))));
 			state.finish_program_build(program)?;
 			return Ok(program);
 		}
-		let shader_builder = state.shader_builder.clone();
+		// 줄에 남은 채 장치를 버릴 수 있어 약하게 쥔다.
+		let shader_builder = Arc::downgrade(&state.shader_builder);
 		let [label, vertex_source, fragment_source] = [descriptor.label, descriptor.vertex_source, descriptor.fragment_source].map(String::from);
-		state.workers.run(move || {
-			// 짓다 멈춰도 기다리는 쪽이 영영 서지 않게 까닭으로 바꿔 넘긴다.
-			let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shader_builder.build(&label, &vertex_source, &fragment_source)));
-			slot.finish(result.unwrap_or_else(|_| Err(format!("셰이더 컴파일 실패: '{}' 을 짓다가 멈췄습니다.", label))));
-		});
-		Ok(program)
+		let slot = BuildSlot::new(move || shader_builder.upgrade().ok_or("장치를 버렸습니다.")?.build(&label, &vertex_source, &fragment_source).map(|(shader, _)| shader));
+		state.shader_builder.workers.add(slot.clone(), BuildPriority::Requested);
+		Ok(ProgramHandle::from_index(state.program_table.insert(ProgramRecord::new(descriptor, slot))))
 	}
 
 	//==============================================================================
-	/// 맡긴 짓기가 끝났는지.
+	/// 맡긴 짓기가 끝났는지. (꾸러미에 적힌 파이프라인까지)
 	//==============================================================================
 	fn is_program_built(&self, program: ProgramHandle) -> bool {
-		match self.state.borrow().program_table.get(program.read_index()).map(|record| &record.state) {
-			Some(ProgramState::Building(slot)) => {
-				slot.is_finished()
-			}
-			_ => {
-				true
-			}
-		}
+		self.state.borrow().program_table.get(program.read_index()).is_none_or(ProgramRecord::is_built)
 	}
 
 	//==============================================================================

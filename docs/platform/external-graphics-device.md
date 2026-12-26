@@ -90,7 +90,7 @@ let engine = vanilla::Engine::new(engine_configuration);
 |---|---|
 | 없음 | 끼운 것이 있으면 그것, 없으면 OpenGL |
 | `opengl` | OpenGL. 끼운 함수를 부르지 않는다. 그림을 견줄 때 쓴다. |
-| `opengl-explicit` | 엔진의 OpenGL 장치를 끼운 장치처럼 돌린다. 앞단이 넘기는 것이 맞는지 볼 때 쓴다. |
+| `opengl-explicit` | 엔진의 OpenGL 장치를 끼운 장치처럼 돌린다. 앞단이 넘기는 것이 맞는지 볼 때 쓴다. 셰이더를 적을 때(`VANILLA_SHADER_RECORD_PATH`)는 OpenGL 을 고르면 저절로 이 길이다. (9.1 절) |
 | `null` | 아무것도 그리지 않는 빈 장치 (10 절) |
 
 ### 4.2 바깥 플랫폼
@@ -224,7 +224,7 @@ end_frame                                화면의 패스를 열었으니 화면
 
 엔진과 게임의 셰이더는 GLSL ES 3.00 의 글이다. 백엔드는 글을 옮기지 않고, 미리 구운 꾸러미에서 두 글의 SHA-256 으로 옮긴 셰이더와 되비추기 자료를 찾는다. 굽는 도구는 `tools/shaderbaker` 다. ([TOOLS.md](../../tools/TOOLS.md) 의 shaderbaker 절)
 
-1. 게임을 OpenGL 로 돌려 짓는 셰이더를 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>`
+1. 게임을 데스크탑에서 OpenGL 로 돌려 짓는 셰이더와 그리는 파이프라인을 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>` 여러 번, 여러 기계에서 돌려 모아도 된다.
 2. 굽는다. `shaderbaker <글 폴더> --output shaders.shaderpack --target dxil`
 3. 장치를 지을 때 싣는다. `ShaderPackLibrary::find_installed` 는 `VANILLA_SHADER_PACK=<파일>` 이나, 실행 파일의 폴더와 맥 앱 묶음의 Resources 와 지금 폴더의 `shaders.shaderpack` 을 찾아 싣고, 없으면 무엇을 해야 하는지 까닭으로 준다. 꾸러미가 게임의 파일 꼴에 들어 있으면 바이트로 연다.
 
@@ -237,9 +237,37 @@ library.add_pack(ShaderPack::open(std::path::Path::new("game.shaderpack"))?);
 
 `create_program` 은 `library.find(label, vertex_source, fragment_source)` 로 찾는다. 받은 `ShaderPackPair` 의 `code_list` 에 옮긴 셰이더(MSL 의 글, DXIL 이나 SPIR-V 의 바이트)가, `reflection` 에 유니폼과 블록과 샘플러와 속성의 자리가 있다. `ShaderReflection::write_uniform` 이 그림자 블록을 채우고, `find_uniform`, `list_samplers` 같은 함수가 트레이트의 물음에 그대로 답한다.
 
+- 표적이 `ShaderTarget::Msl` 이면 `code_list` 에 MSL 의 글과, 구울 때 애플의 컴파일러가 있었으면 미리 컴파일한 `Metallib` 가 함께 온다. metallib 를 읽지 못하면 글로 짓는다.
 - 개발 중에는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 짝을 그 자리에서 굽는다. 출시하는 게임에는 주지 않는다.
 - 묶는 자리의 번호와 축의 약속은 `vanilla::graphicsdevice::shaderpack` 의 설명에 있는 표가 기준이다.
 - 게임이 지을 때 고른 속성 자리(`ProgramDescriptor::attribute_locations`)는 꾸러미가 모른다. 백엔드가 이름으로 이어 정점 묶음의 자리를 구운 자리로 바꿔 건다.
+
+### 9.1 파이프라인 미리 짓기
+
+Metal 과 DirectX 12 는 파이프라인을 처음 쓸 때 드라이버가 셰이더를 GPU 의 말로 컴파일한다. 그리는 순간에 하면 그 프레임이 선다. 그래서 개발할 때 쓰인 파이프라인을 적어 두고, 게임이 켜질 때 뒤에서 미리 짓는다.
+
+1. 적기: `VANILLA_SHADER_RECORD_PATH` 를 주면 앞단이 `set_pipeline` 을 부를 때마다 처음 보는 꼴을 파일 하나로 적는다. 앞단이 있는 길에서만 적히므로, 데스크탑에서 적기를 켜면 OpenGL 을 고른 때도 `opengl-explicit` 으로 돈다. 그 길은 그림이 OpenGL 을 바로 부른 것과 바이트까지 같고, 파이프라인을 아는 유일한 OpenGL 의 길이다.
+2. 싣기: `shaderbaker` 가 셰이더의 짝마다 목록으로 꾸러미에 넣는다. 새로 적은 파이프라인만 늘었으면 `--merge` 로 셰이더를 다시 굽지 않고 더한다.
+3. 짓기: 백엔드가 `ShaderPackPair::pipelines` 를 받아 뒤 스레드에서 짓는다.
+
+`ShaderPipeline` 에는 손잡이가 없다. 정점 속성은 구운 자리로, 판은 형식으로 적혀 있어 다른 실행과 다른 기계와 다른 백엔드에서 그대로 쓴다. 백엔드가 맞출 것은 셋이다.
+
+| 칸 | 맞출 것 |
+|---|---|
+| `attributes` 의 `location` | 구운 자리다. 프로그램이 고른 자리를 다시 잇지 않고 바로 건다. 셰이더가 읽는데 목록에 없는 속성은 고정 값(`set_constant_attribute`)에서 읽는다. |
+| `is_screen` 과 `target` | 화면에 그린 것이면 `target` 은 적은 기계의 화면이다. 이 장치의 화면의 꼴로 바꾼다. |
+| `state` | 그 API 의 파이프라인에 들지 않는 칸(Metal 의 깊이, 면 버리기 같은 것)만 다른 것이 여럿 올 수 있다. 꼴을 줄인 뒤 같은 것은 한 번만 짓는다. |
+
+백엔드가 지킬 것:
+
+- 짓는 때는 둘이다. `ShaderPackLibrary::is_build_ahead` 가 참이면(처음 값) 장치를 지을 때 `list_packed` 의 짝을 모두 뒤에서 짓기 시작한다. 목록은 적을 때 먼저 쓰인 차례다. 짝 하나의 셰이더와 파이프라인을 끝내고 다음 짝으로 가야 첫 화면의 것이 먼저 끝난다. 거짓이면 `create_program` 이 온 짝만 짓는다. 게임이 `set_build_ahead` 로 고르고, 엔진과 백엔드는 기기를 보고 몰래 바꾸지 않는다.
+- 다른 기계에서 적은 것에는 이 GPU 가 받지 않는 형식과 표본 수가 있을 수 있다. 짓기 앞에 능력을 보고 건너뛴다. (오류 대신 프로세스를 멈추는 API 도 있다)
+- 그릴 때 이미 지어졌으면 그대로 쓴다. 다른 스레드가 짓는 중이면 그것만 기다리고, 줄에 서 있기만 하면 그리는 스레드가 스스로 짓는다. 줄이 다 돌기를 기다리지 않는다.
+- 지은 파이프라인은 프로그램을 지워도 남긴다. 미리 짓기만 하고 프로그램을 지우는 게임(`ShaderWarmer`)이 뒤에 같은 셰이더를 다시 지으면 그것을 쓴다.
+- `is_program_built` 는 그 프로그램의 적힌 파이프라인까지 다 지어야 참이다. `finish_program` 은 셰이더만 기다린다.
+- 뒤 스레드는 그리는 스레드와 소리보다 한 단계 낮은 등급으로 돌린다. (맥의 QoS, 윈도우의 스레드 우선순위) 너무 낮추면 바쁜 기계에서 미리 짓기가 밀려, 그리는 스레드가 그만큼 스스로 짓느라 선다.
+
+적힌 것이 모자라도 게임은 돈다. 적지 않은 파이프라인은 전처럼 그리는 순간에 짓는다. 적은 기계가 고르지 않은 형식이나 표본 수(실수 판, 멀티샘플)를 고르는 기계에서도 그렇다. 품질 단계를 바꿔 가며 적어 모으면 그만큼 준다.
 
 ## 10. 확인하는 법
 
@@ -339,4 +367,4 @@ GPU 를 바꾸거나 드라이버가 다시 떠서 장치를 잃는 기기에서
 3. 화면 판을 붙이고 `install_graphics_device` 로 끼워 2D 예제를 돌린다. OpenGL 로 찍은 것과 견준다.
 4. 옮기기, 풀기, 밉맵, 깊이 견주기 샘플러를 채우고 3D 예제를 돌린다.
 5. `VANILLA_GRAPHICS_DEVICE_CHECK=1` 로 어긋남이 0 인지 본다.
-6. 미리 짓기(`is_deferred`, `prepare_pipeline`)와 재기를 채운다. 없어도 도는 것이라 맨 뒤에 한다.
+6. 미리 짓기(`is_deferred`, 꾸러미에 적힌 파이프라인, 9.1 절)와 재기를 채운다. 없어도 도는 것이라 맨 뒤에 한다.

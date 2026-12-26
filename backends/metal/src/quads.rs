@@ -1,14 +1,15 @@
 //==============================================================================
 //! 장치가 스스로 그리는 네모. (패스 가운데의 비우기, 꼴이나 크기가 다른 판 사이의 옮기기)
-//! - Metal 에는 패스 가운데의 비우기도, 크기를 바꾸거나 형식을 바꾸는 옮기기도 없어 네모를 그린다. 셰이더는 여기 적은 MSL 이고 처음 쓸 때 짓는다.
+//! - Metal 에는 패스 가운데의 비우기도, 크기를 바꾸거나 형식을 바꾸는 옮기기도 없어 네모를 그린다. 셰이더는 ownshaders.metal 이고 파이프라인은 판의 꼴마다 처음 쓸 때 짓는다.
 //! - 자리는 판의 행으로 센다. 첫 행이 GL 의 아래라, 네모의 자리를 뒤집지 않고 그대로 쓴다.
-//! - 색 출력의 타입은 판의 형식을 따라야 해서(정수 판은 uint4) 정수인 색 판의 꼴마다 글을 따로 짓는다.
+//! - 색 출력의 타입은 판의 형식을 따라야 해서(정수 판은 uint4) 정수인 색 판이 있는 판의 비우기는 그 꼴마다 글을 따로 짓는다.
 //==============================================================================
 use crate::format::find_pixel_format;
 use crate::memory::MetalDeviceObject;
 use crate::pass::MetalRenderEncoder;
 use crate::pipeline::{describe_target, read_write_mask, MetalPipeline, PipelineCache, QuickTable};
-use crate::program::build_library;
+use crate::program::{build_own_library, MetalLibrary};
+use crate::worker::{log_build, BuildSlot};
 use crate::texture::MetalTexture;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBuffer, MTLColorWriteMask, MTLCullMode, MTLDevice, MTLLibrary, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPipelineDescriptor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLViewport};
@@ -16,57 +17,12 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::Instant;
 use vanilla::graphicsdevice::{StencilFace, StencilFaces, TargetSignature, TextureFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use vanilla::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 
-/// 네모의 정점 셰이더와 옮기기의 조각 셰이더.
-const COPY_SOURCE: &str = "#include <metal_stdlib>
-using namespace metal;
-struct QuadValues {
-	float4 target;
-	float4 source;
-	float2 size;
-	float depth;
-	uint rowTexelCount;
-};
-struct QuadVertex {
-	float4 position [[position]];
-	float2 coordinate;
-};
-vertex QuadVertex quadVertex(uint index [[vertex_id]], constant QuadValues& values [[buffer(0)]]) {
-	float2 corner = float2(float(index & 1), float(index >> 1));
-	float2 pixel = mix(values.target.xy, values.target.zw, corner);
-	QuadVertex output;
-	output.position = float4(pixel.x / values.size.x * 2.0 - 1.0, 1.0 - pixel.y / values.size.y * 2.0, values.depth, 1.0);
-	output.coordinate = mix(values.source.xy, values.source.zw, corner);
-	return output;
-}
-fragment float4 copyFloat(QuadVertex input [[stage_in]], texture2d<float> source [[texture(0)]], sampler sourceSampler [[sampler(0)]]) {
-	return source.sample(sourceSampler, input.coordinate / float2(source.get_width(), source.get_height()), level(0.0));
-}
-fragment uint4 copyInteger(QuadVertex input [[stage_in]], texture2d<uint> source [[texture(0)]]) {
-	return source.read(uint2(clamp(floor(input.coordinate), 0.0, float2(source.get_width(), source.get_height()) - 1.0)));
-}
-struct DepthOutput {
-	float depth [[depth(any)]];
-};
-fragment DepthOutput copyDepth(QuadVertex input [[stage_in]], depth2d<float> source [[texture(0)]]) {
-	DepthOutput output;
-	output.depth = source.read(uint2(clamp(floor(input.coordinate), 0.0, float2(source.get_width(), source.get_height()) - 1.0)));
-	return output;
-}
-struct StencilOutput {
-	uint stencil [[stencil]];
-};
-fragment StencilOutput copyStencil(QuadVertex input [[stage_in]], const device uchar* source [[buffer(1)]], constant QuadValues& values [[buffer(0)]]) {
-	uint2 texel = uint2(max(floor(input.coordinate), 0.0));
-	StencilOutput output;
-	output.stencil = source[texel.y * values.rowTexelCount + texel.x];
-	return output;
-}
-";
-
-/// 정점 셰이더가 읽는 값. (COPY_SOURCE 의 QuadValues 와 같은 배치)
+/// 정점 셰이더가 읽는 값. (ownshaders.metal 의 QuadValues 와 같은 배치)
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct QuadValues {
@@ -110,9 +66,10 @@ enum QuadKey {
 /// 네모를 그리는 것.
 pub(crate) struct QuadRenderer {
 	device: MetalDeviceObject,
-	copy_library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
+	/// 네모의 정점과 옮기기와 비우기 셰이더. (ownshaders.metal)
+	own_library: Arc<BuildSlot<MetalLibrary>>,
 	/// 정수인 색 판의 비트마다의 비우기 셰이더.
-	clear_library_table: HashMap<u8, Retained<ProtocolObject<dyn MTLLibrary>>>,
+	integer_clear_table: HashMap<u8, MetalLibrary>,
 	pipeline_table: QuickTable<QuadKey, MetalPipeline>,
 	sampler_list: Option<[Retained<ProtocolObject<dyn MTLSamplerState>>; 2]>,
 }
@@ -125,7 +82,7 @@ fn read_integer_mask(target: &TargetSignature) -> u8 {
 }
 
 //==============================================================================
-/// 비우기의 조각 셰이더. (색 판마다 출력 하나, 없는 판의 출력은 버려진다)
+/// 정수인 색 판이 있는 판의 비우기 셰이더. (색 판마다 출력 하나, 없는 판의 출력은 버려진다)
 //==============================================================================
 fn write_clear_source(integer_mask: u8) -> String {
 	let is_integer = |index: usize| integer_mask & 1 << index != 0;
@@ -136,22 +93,14 @@ fn write_clear_source(integer_mask: u8) -> String {
 
 impl QuadRenderer {
 	//==============================================================================
-	/// 생성. (셰이더는 처음 쓸 때 짓는다)
+	/// 생성.
+	///
+	/// # 인자
+	/// - `device`: 장치.
+	/// - `own_library`: 장치가 스스로 쓰는 셰이더.
 	//==============================================================================
-	pub(crate) fn new(device: MetalDeviceObject) -> QuadRenderer {
-		QuadRenderer { device, copy_library: None, clear_library_table: HashMap::new(), pipeline_table: QuickTable::default(), sampler_list: None }
-	}
-
-	//==============================================================================
-	/// 네모의 정점과 옮기기 셰이더.
-	//==============================================================================
-	fn open_copy_library(&mut self) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-		if let Some(library) = &self.copy_library {
-			return Ok(library.clone());
-		}
-		let library = build_library(&self.device, COPY_SOURCE, false)?;
-		self.copy_library = Some(library.clone());
-		Ok(library)
+	pub(crate) fn new(device: MetalDeviceObject, own_library: Arc<BuildSlot<MetalLibrary>>) -> QuadRenderer {
+		QuadRenderer { device, own_library, integer_clear_table: HashMap::new(), pipeline_table: QuickTable::default(), sampler_list: None }
 	}
 
 	//==============================================================================
@@ -161,15 +110,15 @@ impl QuadRenderer {
 		if let Some(pipeline) = self.pipeline_table.get(&key) {
 			return Ok(pipeline.clone());
 		}
-		let copy_library = self.open_copy_library()?;
+		let start_instant = Instant::now();
+		let own_library = self.own_library.wait()?;
 		let (target, fragment_library, fragment_name) = match &key {
 			QuadKey::Clear(target, _, _) => {
 				let integer_mask = read_integer_mask(target);
-				if !self.clear_library_table.contains_key(&integer_mask) {
-					let library = build_library(&self.device, &write_clear_source(integer_mask), false)?;
-					self.clear_library_table.insert(integer_mask, library);
+				if integer_mask != 0 && !self.integer_clear_table.contains_key(&integer_mask) {
+					self.integer_clear_table.insert(integer_mask, build_own_library(&self.device, &write_clear_source(integer_mask))?);
 				}
-				(target, self.clear_library_table[&integer_mask].clone(), "clearColors")
+				(target, self.integer_clear_table.get(&integer_mask).unwrap_or(&own_library).clone(), "clearColors")
 			}
 			QuadKey::Copy(kind, target) => {
 				let name = match kind {
@@ -178,12 +127,12 @@ impl QuadRenderer {
 					CopyKind::Depth => "copyDepth",
 					CopyKind::Stencil => "copyStencil",
 				};
-				(target, copy_library.clone(), name)
+				(target, own_library.clone(), name)
 			}
 		};
 		let descriptor = MTLRenderPipelineDescriptor::new();
 		descriptor.setLabel(Some(&NSString::from_str(fragment_name)));
-		descriptor.setVertexFunction(copy_library.newFunctionWithName(&NSString::from_str("quadVertex")).as_deref());
+		descriptor.setVertexFunction(own_library.newFunctionWithName(&NSString::from_str("quadVertex")).as_deref());
 		descriptor.setFragmentFunction(fragment_library.newFunctionWithName(&NSString::from_str(fragment_name)).as_deref());
 		describe_target(&descriptor, target);
 		for (index, format) in target.colors.iter().enumerate() {
@@ -199,6 +148,7 @@ impl QuadRenderer {
 			});
 		}
 		let pipeline = self.device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| format!("Metal 장치: 네모를 그릴 파이프라인({})을 짓지 못했습니다. {}", fragment_name, error.localizedDescription()))?;
+		log_build("네모", fragment_name, start_instant);
 		self.pipeline_table.insert(key, pipeline.clone());
 		Ok(pipeline)
 	}
@@ -292,7 +242,7 @@ impl QuadRenderer {
 		encoder.setRenderPipelineState(&pipeline);
 		encoder.setDepthStencilState(Some(&depth_stencil));
 		self.draw_quad(encoder, size, &values);
-		// SAFETY: 묶는 번호와 배치는 COPY_SOURCE 와 같다.
+		// SAFETY: 묶는 번호와 배치는 ownshaders.metal 과 같다.
 		unsafe {
 			match source {
 				CopySource::Texture(texture) => {
