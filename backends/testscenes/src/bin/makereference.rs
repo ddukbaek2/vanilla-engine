@@ -10,6 +10,7 @@ mod maker {
 	use std::path::{Path, PathBuf};
 	use testscenes::graphics::draw_scenes;
 	use testscenes::reference::Reference;
+	use testscenes::space::draw_space_scenes;
 	use testscenes::{list_device_scenes, list_program_sources, Album};
 	use vanilla::core::colorspace::ColorSpace;
 	use vanilla::graphicsdevice::gldevice::GlDevice;
@@ -80,7 +81,7 @@ mod maker {
 		let folder = folder.ok_or(USAGE)?;
 		let source_folder = std::env::temp_dir().join(format!("vanilla-testscenes-{}", std::process::id()));
 		std::fs::create_dir_all(&folder).map_err(|error| format!("{} 을 짓지 못했다. ({})", folder.display(), error))?;
-		// 2D 그리기가 짓는 셰이더는 엔진이 적는다. (첫 프로그램을 짓기 앞에 정한다)
+		// 2D 와 3D 그리기가 짓는 셰이더는 엔진이 적는다. (첫 프로그램을 짓기 앞에 정한다)
 		std::env::set_var("VANILLA_SHADER_RECORD_PATH", &source_folder);
 		let mut reference = Reference::default();
 		let device = GlDevice::new(create_opengl());
@@ -105,6 +106,9 @@ mod maker {
 			println!("{} | 그림 {}", name, album.picture_list.borrow().len());
 			reference.album_list.push((String::from(name), album));
 		}
+		let album = draw_space_scenes(&mut graphic);
+		println!("3D | 그림 {}", album.picture_list.borrow().len());
+		reference.album_list.push((String::from("3D"), album));
 		reference.save(&folder.join("pictures.bin"))?;
 		if let (Some(baker_path), Some(compiler_path)) = (baker_path, compiler_path) {
 			bake_shaders(&source_folder, &folder.join("dxil.shaderpack"), &baker_path, &compiler_path)?;

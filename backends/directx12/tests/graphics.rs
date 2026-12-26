@@ -1,5 +1,5 @@
 //==============================================================================
-//! 엔진의 2D 그리기를 이 장치로 그려 맥의 OpenGL 로 뜬 기준과 견준다. (장면 172 장: 86 장을 표본 하나와 넷의 판에)
+//! 엔진의 2D 와 3D 그리기를 이 장치로 그려 맥의 OpenGL 로 뜬 기준과 견준다. (2D 는 86 장을 표본 하나와 넷의 판에, 3D 는 다섯 장)
 //! - 두 번 그린다. 한 번은 장치 그대로, 한 번은 엔진의 검사 장치로 감싼다.
 //! - 부름의 수를 재는 시험은 백엔드 사이를 견주는 자료로 표를 적는다. 그리기 하나에 부르는 Direct3D 의 함수가 늘면 떨어진다.
 //==============================================================================
@@ -9,6 +9,7 @@ mod common;
 use common::*;
 use testscenes::compare_albums;
 use testscenes::graphics::{create_cost_images, draw_cost_scene, draw_scenes, COST_SCENE_NAME_LIST, VIEW_SIZE};
+use testscenes::space::draw_space_scenes;
 use vanilla::core::colorspace::ColorSpace;
 use vanilla::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use vanilla::graphicsdevice::installedgraphic::create_installed_graphic;
@@ -42,6 +43,27 @@ fn graphic_scenes_match_the_reference() {
 			let album = draw_scenes(&mut graphic, sample_count);
 			failure_list.extend(compare_albums(&format!("{}{}", name, if is_checked { " (검사 장치)" } else { "" }), reference.find(name).expect("기준의 장면"), &album));
 		}
+		assert_eq!(monitor.read_error_count(), 0, "GPU 나 검사 층의 오류");
+	}
+	assert!(failure_list.is_empty(), "\n{} 가지가 다르다.\n{}", failure_list.len(), failure_list.join("\n"));
+}
+
+//==============================================================================
+/// 3D 장면(그림자, 환경맵과 실수 판과 후처리, 뼈대, 멀티샘플 풀기, 인스턴스와 밉)이 OpenGL 과 같다. (장면마다 봐줄 화소의 수까지, 8 x 8 화소의 평균은 따로)
+//==============================================================================
+#[test]
+fn space_scenes_match_the_reference() {
+	let _turn = take_turn();
+	let Some(reference) = open_reference() else {
+		return;
+	};
+	let mut failure_list = Vec::new();
+	for is_checked in [false, true] {
+		let device = create_device();
+		let monitor = device.get_monitor();
+		let mut graphic = create_graphic(if is_checked { Box::new(CheckDevice::new(Box::new(device))) } else { Box::new(device) });
+		let album = draw_space_scenes(&mut graphic);
+		failure_list.extend(compare_albums(if is_checked { "3D (검사 장치)" } else { "3D" }, reference.find("3D").expect("기준의 장면"), &album));
 		assert_eq!(monitor.read_error_count(), 0, "GPU 나 검사 층의 오류");
 	}
 	assert!(failure_list.is_empty(), "\n{} 가지가 다르다.\n{}", failure_list.len(), failure_list.join("\n"));

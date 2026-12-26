@@ -3,6 +3,7 @@
 //! - 장면마다 판 하나(깊이와 스텐실이 있다)에 그리고 읽는다. 표본 넷의 판에도 같은 장면을 그려 풀어 읽는다.
 //! - 글자는 이 크레이트가 품은 글꼴로만 그린다. 보통 글자의 그림은 운영체제의 래스터라이저(맥 CoreText, 윈도우 DirectWrite)가 구워 가장자리가 다르므로, 어디서나 엔진이 굽는 색 글자의 글꼴을 쓴다.
 //==============================================================================
+use crate::album::MEAN_NAME_END;
 use crate::Album;
 use std::rc::Rc;
 use vanilla::experimental::tilemap::{Tilemap, Tileset};
@@ -311,7 +312,7 @@ pub fn draw_scenes(graphic: &mut Graphic, sample_count: i32) -> Album {
 				assert!(bytes.chunks_exact(4).collect::<std::collections::HashSet<_>>().len() > 3, "{} 에 그려진 것이 없다", name);
 				let allowed_count = LOOSE_SCENE_LIST.iter().find(|(loose_name, _)| *loose_name == name).map_or(0, |(_, allowed_count)| *allowed_count);
 				if allowed_count > 0 {
-					album.note_loose(format!("{} 의 8 x 8 평균", name), read_block_means(&bytes, [width as usize, height as usize]), 6.0);
+					album.note_loose(format!("{}{}", name, MEAN_NAME_END), read_block_means(&bytes, [width as usize, height as usize]), 6.0);
 				}
 				album.add_loose_bytes(name, width as u32, &bytes, allowed_count);
 			}
@@ -323,7 +324,7 @@ pub fn draw_scenes(graphic: &mut Graphic, sample_count: i32) -> Album {
 //==============================================================================
 /// 8 x 8 화소마다의 평균. (채널 넷)
 //==============================================================================
-fn read_block_means(bytes: &[u8], size: [usize; 2]) -> Vec<f32> {
+pub(crate) fn read_block_means(bytes: &[u8], size: [usize; 2]) -> Vec<f32> {
 	let mut mean_list = Vec::new();
 	for row in (0..size[1]).step_by(8) {
 		for column in (0..size[0]).step_by(8) {

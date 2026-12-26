@@ -1,5 +1,5 @@
 //==============================================================================
-//! 그래픽 백엔드의 시험이 같이 쓰는 장면. (장치에 바로 넣는 부름, 엔진의 2D 그리기)
+//! 그래픽 백엔드의 시험이 같이 쓰는 장면. (장치에 바로 넣는 부름, 엔진의 2D 와 3D 그리기)
 //! - 장면은 `GraphicsDevice` 나 `Graphic` 하나를 받아 그리고, 읽은 화소를 그림첩(Album)에 담는다. 어느 백엔드인지 모르므로 같은 부름이 그대로 들어간다.
 //! - OpenGL 이 없는 기계에서도 견줄 수 있게, 맥의 OpenGL 로 그린 그림첩을 기준으로 파일에 떠 둔다. (src/bin/makereference.rs) 백엔드의 시험은 그 기준과 견준다.
 //! - 셰이더는 만든 것을 모두 적어 두었다가(list_program_sources) 꾸러미로 굽는다. 기준과 한 폴더에 둔다.
@@ -22,6 +22,7 @@ pub mod painter;
 mod programs;
 pub mod reference;
 mod resources;
+pub mod space;
 
 pub use album::{compare_albums, Album, Picture};
 pub use extras::{IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
