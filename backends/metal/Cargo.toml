@@ -25,7 +25,8 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSRange", "NSString"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "MTLAllocation", "MTLArgument", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLFunctionConstantValues", "MTLLibrary", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
 # 창에 내기. (NSView 에 CAMetalLayer 를 붙이고 창의 색 공간을 따른다. app-kit 과 core-* 는 엔진의 데스크탑이 이미 받는 판이고, 더 받는 크레이트는 objc2-quartz-core 하나다)
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColorSpace", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }
+# app-kit 의 objc2-quartz-core 기능은 켜지 않는다. (작업 공간의 기능이 합쳐져 엔진의 의존과 라이선스 고지까지 는다, 뷰의 레이어는 window.rs 가 이름으로 묻는다)
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColorSpace", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }

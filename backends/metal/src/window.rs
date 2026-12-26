@@ -21,12 +21,12 @@ use crate::program::build_library;
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{sel, MainThreadMarker};
+use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{NSColorSpace, NSScreen, NSView, NSWindow, NSWindowOcclusionState};
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLStoreAction, MTLTexture};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
+use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -120,7 +120,9 @@ impl WindowOutput {
 		unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(DRAWABLE_FORMAT);
 		let pipeline = device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(|error| format!("Metal 장치: 화면을 넘길 파이프라인을 짓지 못했습니다. {}", error.localizedDescription()))?;
 		view.setWantsLayer(true);
-		let root_layer = view.layer().ok_or_else(|| String::from("Metal 장치: 창의 뷰에 레이어가 없습니다."))?;
+		// SAFETY: NSView 의 layer 는 받는 것 없이 CALayer 나 nil 을 준다.
+		let root_layer: Option<Retained<CALayer>> = unsafe { msg_send![&view, layer] };
+		let root_layer = root_layer.ok_or_else(|| String::from("Metal 장치: 창의 뷰에 레이어가 없습니다."))?;
 		let layer = CAMetalLayer::new();
 		layer.setName(Some(&NSString::from_str("vanilla-engine Metal")));
 		layer.setDevice(Some(device));
