@@ -385,6 +385,8 @@ pub struct LitMaterial {
 	specular_texture: Cell<Option<GlTexture>>,
 	opacity_texture: Cell<Option<GlTexture>>,
 	extra_texture_bindings: RefCell<Vec<(String, u32, Option<GlTexture>)>>,
+	/// 재질 바탕의 바뀜 번호와, 그때 켜져 있던 텍스처 키워드의 비트. (그리기마다 이름으로 묻지 않으려고, read_mesh_texture_list 의 차례)
+	texture_keyword_memo: Cell<Option<(u32, u8)>>,
 	subsurface_factor: Cell<f64>,
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처. (destroy 가 지운다, create_instance 로 갈라진 사본과 set_*_texture 로 준 것은 빌려 쓴다)
 	owned_texture_list: RefCell<Vec<GlTexture>>,
@@ -604,6 +606,7 @@ impl LitMaterial {
 			specular_texture: Cell::new(None),
 			opacity_texture: Cell::new(None),
 			extra_texture_bindings: RefCell::new(Vec::new()),
+			texture_keyword_memo: Cell::new(None),
 			subsurface_factor: Cell::new(1.0),
 			owned_texture_list: RefCell::new(Vec::new()),
 			is_fallback_textured: Cell::new(false),
@@ -1863,7 +1866,18 @@ impl MeshMaterial for LitMaterial {
 			("specularTexture", "specularTexture", self.specular_texture.get()),
 			("opacityTexture", "opacityTexture", self.opacity_texture.get()),
 		];
-		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = slot_list.into_iter().filter(|(keyword, _, _)| self.material_base.is_keyword_enabled(keyword)).map(|(_, uniform_name, texture)| (Cow::Borrowed(uniform_name), texture)).collect();
+		let version = self.material_base.get_version();
+		let keyword_mask = match self.texture_keyword_memo.get() {
+			Some((memo_version, keyword_mask)) if memo_version == version => {
+				keyword_mask
+			}
+			_ => {
+				let keyword_mask = slot_list.iter().enumerate().fold(0u8, |mask, (index, (keyword, _, _))| mask | u8::from(self.material_base.is_keyword_enabled(keyword)) << index);
+				self.texture_keyword_memo.set(Some((version, keyword_mask)));
+				keyword_mask
+			}
+		};
+		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = slot_list.into_iter().enumerate().filter(|(index, _)| keyword_mask & 1 << index != 0).map(|(_, (_, uniform_name, texture))| (Cow::Borrowed(uniform_name), texture)).collect();
 		texture_list.extend(self.extra_texture_bindings.borrow().iter().map(|(uniform_name, _, texture)| (Cow::Owned(uniform_name.clone()), *texture)));
 		match &self.skin_values {
 			Some(skin_values) => {

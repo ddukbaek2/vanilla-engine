@@ -55,6 +55,7 @@ use std::rc::Rc;
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::gldevice::HandleTable;
 use crate::core::qualitysettings::FrontHairShadowPath;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::hairshadow::{read_hair_shadow_settings, read_hair_shadow_shift, HairShadowSettings, HAIR_SHADOW_STENCIL_BIT};
@@ -151,8 +152,8 @@ struct DrawItem3D<'a> {
 	options: ToonDrawOptions<'a>,
 	is_transparent: bool,
 	depth_position: [f64; 3],
-	/// 재질 블록 번호. (원본 materialBlock, 보통 모형 하나씩인 불투명한 것만, 없으면 0, 정렬과 자동 인스턴싱의 열쇠, 처음 정렬할 때 렌더러에서 읽는다)
-	material_block: Cell<u64>,
+	/// 재질 블록의 자리와 번호. (원본 materialBlock, 보통 모형 하나씩인 불투명한 것만, 없으면 번호가 0, 번호는 정렬과 자동 인스턴싱의 열쇠, 처음 정렬할 때 렌더러에서 읽는다)
+	material_block: Cell<(usize, u64)>,
 	/// 감기. (원본 mirrorSign, 0 이나 1)
 	mirror_sign: Cell<u8>,
 	/// 이번 프레임의 화면 공간 반사 꼴. (원본 reflector 와 isReflectionShare, read_reflectors 가 적는다, 반사하지 않으면 None)
@@ -312,33 +313,40 @@ pub struct DrawQueue3D<'a> {
 	hair_caster_index_list: RefCell<Vec<usize>>,
 }
 
+//==============================================================================
+/// 정렬 번호의 표.
+//==============================================================================
+#[derive(Default)]
+struct SortIdTable {
+	next_sort_id: u64,
+	shader_table: HandleTable<u32, u64>,
+	material_table: HandleTable<u32, u64>,
+	mesh_table: HandleTable<usize, u64>,
+	texture_table: HandleTable<GlTexture, u64>,
+}
+
 thread_local! {
 	/// 정렬 번호. (원본 sortIdTable, 처음 본 차례로 1 부터, 셰이더와 재질은 번호, 모형은 주소, 텍스처는 GL 이름이 키)
-	static SORT_ID_TABLE: RefCell<(u64, HashMap<u32, u64>, HashMap<u32, u64>, HashMap<usize, u64>, HashMap<GlTexture, u64>, HashMap<u64, u64>)> = RefCell::new((1, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()));
+	static SORT_ID_TABLE: RefCell<SortIdTable> = RefCell::new(SortIdTable { next_sort_id: 1, ..SortIdTable::default() });
 }
 
 //==============================================================================
 /// 정렬 번호 다섯 읽기. (원본 readSortId, 셰이더, 재질, 모형, 바탕색 텍스처, 재질 블록, 없으면 0)
+/// - 재질 블록은 렌더러가 지은 차례로 준 번호를 그대로 쓴다. 값이 바뀔 때마다 새 번호라, 표에 담으면 색이 움직이는 재질마다 프레임마다 늘어난다. (원본은 WeakMap 이라 저절로 지워진다)
 //==============================================================================
 fn read_sort_ids(shader: &Shader, item: &DrawItem3D) -> (u64, u64, u64, u64, u64) {
 	SORT_ID_TABLE.with(|sort_id_table| {
 		let mut sort_id_table = sort_id_table.borrow_mut();
-		let (next_sort_id, shader_table, material_table, mesh_table, texture_table, block_table) = &mut *sort_id_table;
-		let shader_id = *shader_table.entry(shader.get_id()).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 });
-		let material_id = match read_draw_material_id(&item.options) {
-			Some(material_id) => *material_table.entry(material_id).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
-			None => 0,
+		let SortIdTable { next_sort_id, shader_table, material_table, mesh_table, texture_table } = &mut *sort_id_table;
+		let mut create_sort_id = || {
+			*next_sort_id += 1;
+			*next_sort_id - 1
 		};
-		let mesh_id = *mesh_table.entry(item.mesh as *const ToonMesh as usize).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 });
-		let texture_id = match read_draw_base_color_texture(&item.options) {
-			Some(texture) => *texture_table.entry(texture).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
-			None => 0,
-		};
-		let block_id = match item.material_block.get() {
-			0 => 0,
-			block => *block_table.entry(block).or_insert_with(|| { *next_sort_id += 1; *next_sort_id - 1 }),
-		};
-		(shader_id, material_id, mesh_id, texture_id, block_id)
+		let shader_id = *shader_table.entry(shader.get_id()).or_insert_with(&mut create_sort_id);
+		let material_id = read_draw_material_id(&item.options).map_or(0, |material_id| *material_table.entry(material_id).or_insert_with(&mut create_sort_id));
+		let mesh_id = *mesh_table.entry(item.mesh as *const ToonMesh as usize).or_insert_with(&mut create_sort_id);
+		let texture_id = read_draw_base_color_texture(&item.options).map_or(0, |texture| *texture_table.entry(texture).or_insert_with(&mut create_sort_id));
+		(shader_id, material_id, mesh_id, texture_id, item.material_block.get().1)
 	})
 }
 
@@ -889,7 +897,7 @@ impl<'a> DrawQueue3D<'a> {
 		let opaque_index_list = self.read_opaque_index_list(gl, renderer);
 		renderer.begin_hair_shadow_draws(gl, HairShadowDraw { kind, color: frame.color, rect: frame.rect, offset: frame.offset, softness: frame.softness, clip_shift: frame.clip_shift });
 		for item in opaque_index_list.iter().map(|item_index| &self.item_list[*item_index]).filter(|item| is_drawn(item)) {
-			DrawQueue3D::draw_item(gl, renderer, item, item.options);
+			DrawQueue3D::draw_item(gl, renderer, item);
 		}
 		renderer.end_hair_shadow_draws(gl);
 	}
@@ -1062,7 +1070,7 @@ impl<'a> DrawQueue3D<'a> {
 		let world_offset = options.world_offset.unwrap_or([0.0; 3]);
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
 
@@ -1140,7 +1148,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
 
@@ -1205,7 +1213,7 @@ impl<'a> DrawQueue3D<'a> {
 		};
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
-		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new(0), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
+		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
 
@@ -1540,7 +1548,7 @@ impl<'a> DrawQueue3D<'a> {
 				let record = &mut record_list[caster_position];
 				caster_position += 1;
 				let is_vertex_animated = read_draw_material_base(&item.options).is_some_and(|material_base| !material_base.get_vertex_chunk().is_empty());
-				let alpha_test_block = if read_draw_alpha_cutoff(&item.options) > 0.0 { renderer.read_material_block(gl, &item.options) } else { 0 };
+				let alpha_test_block = if read_draw_alpha_cutoff(&item.options) > 0.0 { renderer.read_material_block(gl, &item.options).1 } else { 0 };
 				if write_caster_record(record, item, alpha_test_block) || is_vertex_animated {
 					is_cache_stale = is_cache_stale || record.is_static;
 					record.is_static = false;
@@ -1870,7 +1878,7 @@ impl<'a> DrawQueue3D<'a> {
 				transparent_count += 1;
 				continue;
 			}
-			DrawQueue3D::draw_item(gl, renderer, item, item.options);
+			DrawQueue3D::draw_item(gl, renderer, item);
 		}
 		if transparent_count == 0 {
 			return;
@@ -1910,7 +1918,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 			for item_index in entry.item_index_list.iter() {
 				let item = &self.item_list[*item_index];
-				DrawQueue3D::draw_item(gl, renderer, item, item.options);
+				DrawQueue3D::draw_item(gl, renderer, item);
 			}
 		}
 		unsafe {
@@ -2088,7 +2096,7 @@ impl<'a> DrawQueue3D<'a> {
 		renderer.apply_frame_state(gl);
 		renderer.set_mesh_body_pass(ShaderPass::Subsurface);
 		for item in opaque_index_list.iter().map(|item_index| &self.item_list[*item_index]).filter(|item| is_subsurface_scattered(item)) {
-			DrawQueue3D::draw_item(gl, renderer, item, item.options);
+			DrawQueue3D::draw_item(gl, renderer, item);
 		}
 		renderer.set_mesh_body_pass(ShaderPass::Forward);
 		let projected_height = renderer.get_screen_rect().map(|screen_rect| screen_rect.size.y);
@@ -2432,7 +2440,7 @@ impl<'a> DrawQueue3D<'a> {
 					renderer.set_reflection_share_written(is_reflection_share(item));
 				}
 				if item.is_instanced() || (item.options.is_culled && !renderer.is_draw_visible(item.mesh, &item.model_matrix, &item.options)) {
-					DrawQueue3D::draw_item(gl, renderer, item, item.options);
+					DrawQueue3D::draw_item(gl, renderer, item);
 					continue;
 				}
 				let start = batch_matrices.len();
@@ -2440,12 +2448,15 @@ impl<'a> DrawQueue3D<'a> {
 				position = self.collect_batch(gl, renderer, &opaque_index_list, position, item, &mut batch_matrices);
 				let count = batch_matrices.len() - start;
 				// 몸만. (재질 추가 패스는 몸을 다 그린 뒤 몰아 그린다)
+				// 정렬하며 찾은 재질 블록을 다시 쓴다. (셰이더를 든 재질은 단계 콜백이나 두 번째 draw 앞에서 값이 바뀌었을 수 있어 그리기가 다시 찾는다)
+				renderer.set_known_material_block(Some(item.material_block.get()).filter(|(_, serial)| *serial != 0 && item.options.mesh_material.is_none()));
 				if count == 1 {
-					renderer.draw_mesh_body(gl, item.mesh, &item.model_matrix, item.options);
+					renderer.draw_mesh_body(gl, item.mesh, &item.model_matrix, &item.options);
 				}
 				else {
-					renderer.draw_mesh_batch(gl, item.mesh, &batch_matrices[start..], item.options, DRAW_PART_BODY, slot_index);
+					renderer.draw_mesh_batch(gl, item.mesh, &batch_matrices[start..], &item.options, DRAW_PART_BODY, slot_index);
 				}
+				renderer.set_known_material_block(None);
 				if DrawQueue3D::has_extra_pass(item) {
 					extra_pass_batches.push((first_item_index, start, count, slot_index));
 				}
@@ -2522,7 +2533,7 @@ impl<'a> DrawQueue3D<'a> {
 				}
 				for item_index in entry.item_index_list.iter() {
 					let item = &self.item_list[*item_index];
-					DrawQueue3D::draw_item(gl, renderer, item, item.options);
+					DrawQueue3D::draw_item(gl, renderer, item);
 				}
 			}
 			unsafe {
@@ -2545,7 +2556,7 @@ impl<'a> DrawQueue3D<'a> {
 		for item_index in entry.item_index_list.iter() {
 			let item = &self.item_list[*item_index];
 			if read_draw_depth_compare(&item.options) == CompareFunction::LessEqual && !item.options.is_fake_shadow {
-				DrawQueue3D::draw_item(gl, renderer, item, item.options);
+				DrawQueue3D::draw_item(gl, renderer, item);
 			}
 		}
 		renderer.is_depth_prepass = false;
@@ -2590,7 +2601,7 @@ impl<'a> DrawQueue3D<'a> {
 				renderer.draw_mesh_outline(gl, item.mesh, &item.model_matrix, item.options);
 			}
 			else {
-				renderer.draw_mesh_batch(gl, item.mesh, batch_matrices, item.options, DRAW_PART_OUTLINE, slot_index);
+				renderer.draw_mesh_batch(gl, item.mesh, batch_matrices, &item.options, DRAW_PART_OUTLINE, slot_index);
 			}
 		}
 	}
@@ -2599,7 +2610,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 자동 인스턴싱으로 묶을 수 있는지. (원본 isBatchableItem, 같은 모형, 같은 재질 블록, 같은 감기, 선 번호와 묶음 말고 푼 칸이 모두 같은 보통 모형 하나씩)
 	//==============================================================================
 	fn is_batchable_item(item: &DrawItem3D, other: &DrawItem3D) -> bool {
-		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get() == item.material_block.get() && other.mirror_sign.get() == item.mirror_sign.get() && is_reflection_share(other) == is_reflection_share(item) && is_same_batch_state(&item.options, &other.options) && item.options.world_offset == other.options.world_offset
+		std::ptr::eq(other.mesh, item.mesh) && !other.is_instanced() && other.material_block.get().1 == item.material_block.get().1 && other.mirror_sign.get() == item.mirror_sign.get() && is_reflection_share(other) == is_reflection_share(item) && is_same_batch_state(&item.options, &other.options) && item.options.world_offset == other.options.world_offset
 	}
 
 	//==============================================================================
@@ -2609,7 +2620,7 @@ impl<'a> DrawQueue3D<'a> {
 	/// 묶지 않은 첫 자리.
 	//==============================================================================
 	fn collect_batch(&self, gl: &GlContext, renderer: &mut ToonRenderer, index_list: &[usize], mut position: usize, item: &DrawItem3D, batch_matrices: &mut Vec<Matrix4>) -> usize {
-		if item.material_block.get() == 0 || item.mesh.is_skinned_drawable {
+		if item.material_block.get().1 == 0 || item.mesh.is_skinned_drawable {
 			return position;
 		}
 		let mut probe_key: Option<Option<(u64, u64)>> = None; // 비추는 반사 프로브의 열쇠. (묶을 것이 처음 나올 때 읽는다, 프로브를 받지 않는 그리기는 견주지 않는다)
@@ -2631,7 +2642,7 @@ impl<'a> DrawQueue3D<'a> {
 			}
 			position += 1;
 			if other.options.is_culled && !renderer.is_draw_visible(other.mesh, &other.model_matrix, &other.options) {
-				DrawQueue3D::draw_item(gl, renderer, other, other.options);
+				DrawQueue3D::draw_item(gl, renderer, other);
 				continue;
 			}
 			batch_matrices.push(other.model_matrix);
@@ -2650,17 +2661,17 @@ impl<'a> DrawQueue3D<'a> {
 			let item = &self.item_list[caster_index_list[position]];
 			position += 1;
 			if item.is_instanced() || (item.options.is_culled && !renderer.is_draw_visible(item.mesh, &item.model_matrix, &item.options)) {
-				DrawQueue3D::draw_item(gl, renderer, item, item.options);
+				DrawQueue3D::draw_item(gl, renderer, item);
 				continue;
 			}
 			batch_matrices.clear();
 			batch_matrices.push(item.model_matrix);
 			position = self.collect_batch(gl, renderer, caster_index_list, position, item, &mut batch_matrices);
 			if batch_matrices.len() == 1 {
-				DrawQueue3D::draw_item(gl, renderer, item, item.options);
+				DrawQueue3D::draw_item(gl, renderer, item);
 			}
 			else {
-				renderer.draw_mesh_batch(gl, item.mesh, &batch_matrices, item.options, DRAW_PART_ALL, slot_index);
+				renderer.draw_mesh_batch(gl, item.mesh, &batch_matrices, &item.options, DRAW_PART_ALL, slot_index);
 				slot_index += 1;
 			}
 		}
@@ -2670,17 +2681,17 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	/// 하나 그리기. (모형 하나는 draw_mesh, 인스턴스 묶음은 draw_mesh_instanced, 인스턴스 버퍼는 draw_mesh_instance_buffer)
 	//==============================================================================
-	fn draw_item(gl: &GlContext, renderer: &mut ToonRenderer, item: &DrawItem3D, options: ToonDrawOptions) {
+	fn draw_item(gl: &GlContext, renderer: &mut ToonRenderer, item: &DrawItem3D) {
 		if let Some(instance_buffer) = item.instance_buffer {
-			renderer.draw_mesh_instance_buffer(gl, item.mesh, instance_buffer, item.instance_count, options);
+			renderer.draw_mesh_instance_buffer(gl, item.mesh, instance_buffer, item.instance_count, item.options);
 			return;
 		}
 		match item.instance_list {
 			Some(instance_list) => {
-				renderer.draw_mesh_instanced(gl, item.mesh, instance_list, options);
+				renderer.draw_mesh_instanced(gl, item.mesh, instance_list, item.options);
 			}
 			None => {
-				renderer.draw_mesh(gl, item.mesh, &item.model_matrix, options);
+				renderer.draw_mesh_with_options(gl, item.mesh, &item.model_matrix, &item.options);
 			}
 		}
 	}

@@ -142,6 +142,8 @@ pub struct MaterialBase {
 	/// 알파 시험 문턱. (0 이면 끔)
 	alpha_cutoff: Cell<f64>,
 	keyword_set: RefCell<BTreeSet<String>>,
+	/// 셰이더 번호와, 켠 키워드를 그 셰이더의 낱말로 옮긴 것. (렌더러가 그리기마다 묻는다, 키워드가 바뀌면 None)
+	keyword_mask_memo: Cell<Option<(u32, u32)>>,
 	casts_shadow: Cell<bool>,
 	receives_shadow: Cell<bool>,
 	receives_indirect: Cell<IndirectSource>,
@@ -384,6 +386,7 @@ impl MaterialBase {
 			stencil_state: Cell::new(None),
 			alpha_cutoff: Cell::new(0.0),
 			keyword_set: RefCell::new(BTreeSet::new()),
+			keyword_mask_memo: Cell::new(None),
 			casts_shadow: Cell::new(true),
 			receives_shadow: Cell::new(true),
 			receives_indirect: Cell::new(IndirectSource::Auto),
@@ -423,6 +426,7 @@ impl MaterialBase {
 		self.stencil_state.set(source.stencil_state.get());
 		self.alpha_cutoff.set(source.alpha_cutoff.get());
 		self.keyword_set.replace(source.keyword_set.borrow().clone());
+		self.keyword_mask_memo.set(None);
 		self.casts_shadow.set(source.casts_shadow.get());
 		self.receives_shadow.set(source.receives_shadow.get());
 		self.receives_indirect.set(source.receives_indirect.get());
@@ -803,6 +807,7 @@ impl MaterialBase {
 			return;
 		}
 		self.keyword_set.borrow_mut().insert(String::from(keyword));
+		self.keyword_mask_memo.set(None);
 		self.mark_changed();
 	}
 
@@ -816,6 +821,7 @@ impl MaterialBase {
 		if !self.keyword_set.borrow_mut().remove(keyword) {
 			return;
 		}
+		self.keyword_mask_memo.set(None);
 		self.mark_changed();
 	}
 
@@ -830,6 +836,22 @@ impl MaterialBase {
 	//==============================================================================
 	pub fn is_keyword_enabled(&self, keyword: &str) -> bool {
 		self.keyword_set.borrow().contains(keyword)
+	}
+
+	//==============================================================================
+	/// 켠 키워드를 셰이더의 낱말로 옮긴 것 읽기. (키워드가 그대로면 앞서 옮긴 것, 그리기마다 이름을 견주지 않는다)
+	///
+	/// # 인자
+	/// - `shader_id`: 셰이더의 번호.
+	/// - `create_mask`: 처음이거나 다른 셰이더일 때 옮기는 함수.
+	//==============================================================================
+	pub(crate) fn read_keyword_mask(&self, shader_id: u32, create_mask: impl FnOnce() -> u32) -> u32 {
+		if let Some((_, keyword_mask)) = self.keyword_mask_memo.get().filter(|(memo_shader_id, _)| *memo_shader_id == shader_id) {
+			return keyword_mask;
+		}
+		let keyword_mask = create_mask();
+		self.keyword_mask_memo.set(Some((shader_id, keyword_mask)));
+		keyword_mask
 	}
 
 	//==============================================================================

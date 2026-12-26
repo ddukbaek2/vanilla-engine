@@ -299,6 +299,8 @@ struct SamplerBits {
 	scene_bit: u32,
 	required_material_bit: u32,
 	required_scene_bit: u32,
+	/// 앞 칸에 같은 이름이 있는지. (수를 셀 때 이름을 다시 견주지 않으려고)
+	is_name_repeated: bool,
 }
 
 //==============================================================================
@@ -385,13 +387,14 @@ impl Shader {
 		for keyword in shader.keyword_order.iter() {
 			assert!(shader.read_material_keyword_bit(keyword) != 0 || shader.read_scene_keyword_bit(keyword) != 0, "Shader {}: unknown keyword {} in keyword order", shader.name, keyword);
 		}
-		shader.sampler_list = description.sampler_list.iter().map(|sampler| SamplerBits {
+		shader.sampler_list = description.sampler_list.iter().enumerate().map(|(index, sampler)| SamplerBits {
 			name: String::from(sampler.name),
 			is_always_enabled: sampler.keyword.is_empty(),
 			material_bit: shader.read_material_keyword_bit(sampler.keyword),
 			scene_bit: shader.read_scene_keyword_bit(sampler.keyword),
 			required_material_bit: sampler.requires.map(|requires| shader.read_material_keyword_bit(requires)).unwrap_or(0),
 			required_scene_bit: sampler.requires.map(|requires| shader.read_scene_keyword_bit(requires)).unwrap_or(0),
+			is_name_repeated: description.sampler_list[..index].iter().any(|previous| previous.name == sampler.name),
 		}).collect();
 		shader
 	}
@@ -673,7 +676,7 @@ impl Shader {
 	pub fn read_sampler_count(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> usize {
 		// 그리기마다 부르니 목록을 짓지 않고 센다. (앞 칸에 같은 이름이 이미 쓰였으면 세지 않는다)
 		self.sampler_list.iter().enumerate().filter(|(index, sampler)| {
-			Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !self.sampler_list[..*index].iter().any(|previous| previous.name == sampler.name && Shader::is_sampler_used(previous, material_keyword_mask, scene_keyword_mask))
+			Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !(sampler.is_name_repeated && self.sampler_list[..*index].iter().any(|previous| previous.name == sampler.name && Shader::is_sampler_used(previous, material_keyword_mask, scene_keyword_mask)))
 		}).count()
 	}
 

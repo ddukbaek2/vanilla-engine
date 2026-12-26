@@ -1589,3 +1589,34 @@ fn alpha_tested_draws_after_opaque_and_point_lights_appear_without_builds() {
 	assert_eq!(different_count, 0, "점광이 나타난 프레임의 화면이 처음부터 그린 화면과 바이트까지 같다");
 	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
 }
+
+//==============================================================================
+/// 그리기 줄 하나를 렌더러 둘로 이어 그리면 저마다 제 재질 블록으로 그린다. (줄은 처음 정렬할 때 찾은 블록의 자리를 기억한다, 둘째 렌더러의 같은 자리에는 다른 값의 블록이 있다)
+//==============================================================================
+#[test]
+fn one_queue_draws_with_two_renderers() {
+	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+		panic!("창 없는 GL 컨텍스트를 짓지 못함");
+	};
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
+	let target = create_target(gl);
+	let mut first_renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let mut second_renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+	let box_mesh = create_mesh(gl, &mut first_renderer, &create_box_geometry(1.6, 1.6, 1.6), "#c08060");
+	let camera = create_camera();
+	let create_options = |tint_color: [f64; 4]| ToonDrawOptions { tint_color, tint_amount: Some(0.8), ..ToonDrawOptions::default() };
+	let (red, blue) = (create_options([1.0, 0.2, 0.2, 1.0]), create_options([0.2, 0.2, 1.0, 1.0]));
+	let (blue_index, _) = second_renderer.read_material_block(gl, &blue);
+	let mut queue = ToonDrawQueue::new();
+	queue.add_mesh(&box_mesh, &Matrix4::create_identity(), red);
+	let draw = |renderer: &mut ToonRenderer| {
+		target.clear();
+		queue.draw(gl, renderer, &camera);
+		target.read_pixels()
+	};
+	let first_pixels = draw(&mut first_renderer);
+	assert_eq!(first_renderer.read_material_block(gl, &red).0, blue_index, "두 렌더러의 같은 자리에 다른 값의 블록이 있다");
+	assert!(draw(&mut second_renderer) == first_pixels, "둘째 렌더러도 줄에 담은 꼴로 그린다");
+	assert_eq!(unsafe { glow_context_error(&glow_context) }, 0, "GL 오류");
+}

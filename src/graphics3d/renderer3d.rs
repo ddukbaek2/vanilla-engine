@@ -24,13 +24,14 @@ use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
 use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::gldevice::HandleTable;
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::hairshadow::HairShadowTarget;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::GlFramebuffer;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
@@ -200,14 +201,27 @@ struct SavedState {
 }
 
 //==============================================================================
-/// 유니폼 블록 값의 해시. (원본 readBlockHash, FNV-1a, float 의 비트로, 프레임 블록과 재질 블록이 같이 쓴다)
+/// 유니폼 블록 값의 해시. (원본 readBlockHash, float 의 비트로, 프레임 블록과 재질 블록이 같이 쓴다)
+/// - 그리기마다 재질 블록의 76 칸을 읽는다. 네 갈래로 나눠 곱해 앞의 곱셈을 기다리지 않는다. (맥 M2 에서 한 칸씩 곱하는 FNV-1a 의 52 ns 가 17 ns) 값이 같은지는 비트로 다시 견주므로 원본의 해시와 달라도 된다.
 //==============================================================================
 pub(crate) fn read_block_hash(bits: &[u32]) -> u32 {
-	let mut hash: u32 = 2166136261;
-	for bit in bits {
-		hash = (hash ^ bit).wrapping_mul(16777619);
+	const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+	fn mix(lane: u64, low: u32, high: u32) -> u64 {
+		let product = (lane ^ (low as u64 | (high as u64) << 32)).wrapping_mul(MULTIPLIER);
+		product ^ (product >> 32)
 	}
-	hash
+	let mut lane_list: [u64; 4] = [1, 2, 3, 4];
+	let mut chunk_list = bits.chunks_exact(8);
+	for chunk in &mut chunk_list {
+		for (lane, pair) in lane_list.iter_mut().zip(chunk.chunks_exact(2)) {
+			*lane = mix(*lane, pair[0], pair[1]);
+		}
+	}
+	for (lane, pair) in lane_list.iter_mut().zip(chunk_list.remainder().chunks(2)) {
+		*lane = mix(*lane, pair[0], pair.get(1).copied().unwrap_or(0));
+	}
+	let hash = lane_list.into_iter().fold(0u64, |hash, lane| (hash ^ lane).wrapping_mul(MULTIPLIER).rotate_left(29));
+	(hash ^ (hash >> 32)) as u32
 }
 
 //==============================================================================
@@ -1508,6 +1522,13 @@ impl Renderer3D {
 	//==============================================================================
 	pub(crate) fn read_material_block_serial(&self, block_index: usize) -> u64 {
 		self.material_blocks.borrow().blocks[block_index].serial
+	}
+
+	//==============================================================================
+	/// 그 자리가 아직 그 번호의 재질 블록인지. (내보냈거나 모두 비웠거나 다른 렌더러의 것이면 거짓)
+	//==============================================================================
+	pub(crate) fn has_material_block(&self, block_index: usize, serial: u64) -> bool {
+		self.material_blocks.borrow().blocks.get(block_index).is_some_and(|block| block.serial == serial)
 	}
 
 	//==============================================================================
@@ -3701,6 +3722,9 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	}
 }
 
+/// 다음에 지을 유니폼 블록의 번호. (렌더러가 여럿이어도 겹치지 않아, 번호가 같으면 같은 렌더러의 같은 값이다)
+static NEXT_BLOCK_SERIAL: AtomicU64 = AtomicU64::new(1);
+
 //==============================================================================
 /// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)
 //==============================================================================
@@ -3719,13 +3743,12 @@ pub(crate) struct BlockCache {
 	pub(crate) binding: u32,
 	/// 이번에 쓴 값. (read_uniform_block 이 해시로 찾는다)
 	pub(crate) values: Vec<f32>,
-	pub(crate) table: HashMap<u32, Vec<usize>>,
+	pub(crate) table: HandleTable<u32, Vec<usize>>,
 	/// 지은 차례. (내보낼 것을 고르는 고리)
 	pub(crate) blocks: Vec<UniformBlock>,
 	pub(crate) hand: usize,
 	/// 묶었다고 아는 블록의 serial. (같으면 bind_buffer_base 를 건너뛴다)
 	pub(crate) bound_serial: u64,
-	pub(crate) next_serial: u64,
 }
 
 impl BlockCache {
@@ -3733,8 +3756,16 @@ impl BlockCache {
 	/// 새로 만든다.
 	//==============================================================================
 	pub(crate) fn new(binding: u32, float_count: usize) -> BlockCache {
-		BlockCache { binding, values: vec![0.0; float_count], table: HashMap::new(), blocks: Vec::new(), hand: 0, bound_serial: 0, next_serial: 1 }
+		BlockCache { binding, values: vec![0.0; float_count], table: HandleTable::default(), blocks: Vec::new(), hand: 0, bound_serial: 0 }
 	}
+}
+
+//==============================================================================
+/// f32 목록을 비트로 보기. (베끼지 않는다)
+//==============================================================================
+fn read_float_bits(values: &[f32]) -> &[u32] {
+	// SAFETY: f32 와 u32 는 크기와 맞춤이 같고 어느 비트나 u32 의 값이다.
+	unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
 }
 
 //==============================================================================
@@ -3745,12 +3776,7 @@ impl BlockCache {
 /// block_cache.blocks 의 자리.
 //==============================================================================
 pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockCache) -> usize {
-	let value_count = block_cache.values.len();
-	let mut bits_storage = [0u32; MATERIAL_BLOCK_FLOAT_COUNT];
-	for (bit, value) in bits_storage[..value_count].iter_mut().zip(block_cache.values.iter()) {
-		*bit = value.to_bits();
-	}
-	let bits = &bits_storage[..value_count];
+	let bits = read_float_bits(&block_cache.values);
 	let hash = read_block_hash(bits);
 	if let Some(index_list) = block_cache.table.get(&hash) {
 		for &block_index in index_list {
@@ -3759,8 +3785,8 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 			}
 		}
 	}
-	let serial = block_cache.next_serial;
-	block_cache.next_serial += 1;
+	let bits = bits.to_vec();
+	let serial = NEXT_BLOCK_SERIAL.fetch_add(1, Ordering::Relaxed);
 	let block_index;
 	if block_cache.blocks.len() >= MATERIAL_BLOCK_LIMIT {
 		let mut hand = block_cache.hand;
@@ -3786,7 +3812,7 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_upload(1);
 		gl.write_device_buffer(buffer, 0, float_slice_to_bytes(&block_cache.values), false);
-		block_cache.blocks[hand] = UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true };
+		block_cache.blocks[hand] = UniformBlock { buffer, bits, hash, serial, is_used: true };
 		block_cache.hand = (hand + 1) % block_cache.blocks.len();
 		block_index = hand;
 	}
@@ -3802,7 +3828,7 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 		};
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_upload(1);
-		block_cache.blocks.push(UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true });
+		block_cache.blocks.push(UniformBlock { buffer, bits, hash, serial, is_used: true });
 		block_index = block_cache.blocks.len() - 1;
 	}
 	block_cache.table.entry(hash).or_default().push(block_index);
