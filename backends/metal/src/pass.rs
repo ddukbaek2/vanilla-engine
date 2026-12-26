@@ -4,6 +4,9 @@
 //! - 남기고 버리는 것(storeAction)은 열 때 정하지 않고(Unknown) 닫을 때 정한다. 멀티샘플을 푸는 것이 닫는 순간에 오고(resolve_target), 도중에 끊어야 할 때(suspend)는 모두 남겨야 하기 때문이다.
 //! - 풀 텍스처는 열 때 걸어야 하고, 걸었으면 닫을 때 반드시 풀어야 한다. (검사 층이 멈춘다) 엔진이 풀지는 닫을 때에야 알므로 엔진의 판을 바로 걸지 않는다. 그 판이 앞서 푼 것(resolve_habit)만 임시 자리에 풀고, 청이 오면 그 자리에서 엔진의 판으로 옮긴다.
 //!   처음이거나 앞서와 다른 것을 풀라고 하면 남기고 닫은 뒤 따로 푼다. (1440p 표본 넷에서 GPU 시간이 따로 0.93 ms, 임시 자리 0.43 ms, 바로 0.22 ms 였다)
+//! - 렌더 판의 첫 행은 GL 의 아래이고, 화면의 첫 행은 위다. 화면은 높이가 음수인 뷰포트로 한 번 더 뒤집어 그린다. 창에 그대로 옮겨 낼 수 있고, 무엇보다 화소를 덮는 규칙이 맥의 OpenGL 창과 같아진다.
+//!   화면도 첫 행을 아래로 그려 넘길 때 돌리면, 표본의 자리와 딱 겹친 모서리에서 어느 쪽을 덮는지가 위아래로 갈린다. (2D 예제의 그림 30 장 가운데 12 장에서 화소 1 ~ 387 개가 표본 하나만큼 달랐고, 이렇게 그리면 1 을 넘게 다른 화소가 없다)
+//!   그래서 화면에서는 가위와 비우기의 네모, 앞면의 방향, y 의 방향을 읽는 조각 셰이더(screenshader.rs), 읽기와 옮기기(copy.rs)를 뒤집는다.
 //! - 끊기(suspend)는 셋뿐이다: 이 묶음에서 앞선 패스가 쓴 텍스처를 패스 가운데에 고칠 때, 패스 가운데에 GPU 시간을 재기 시작하거나 끝낼 때, 깊이 판이 없는 판에 깊이를 쓰는 셰이더가 처음 올 때. 끊은 패스는 다음 그리기에서 이어서(Load) 연다.
 //! - 엔진이 고른 것(고른 값)과 명령 묶음에 걸린 것(BoundState)을 따로 들고, 그리기 앞에 바뀐 갈래만 맞춰 건다. 버퍼의 자리가 바뀌거나 샘플러를 고치면 그 갈래를 바뀌었다고 적는다.
 //==============================================================================
@@ -12,11 +15,13 @@ use crate::device::{DeviceState, ResolveSet};
 use crate::format::is_alpha_ignored;
 use crate::memory::BufferSlice;
 use crate::pipeline::{SelectedPipeline, CONSTANT_ATTRIBUTE_COUNT, FIRST_VERTEX_BUFFER_INDEX};
+use crate::screenshader::SCREEN_HEIGHT_BUFFER_INDEX;
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLIndexType, MTLLoadAction, MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor, MTLRenderPassDescriptor, MTLSamplerState, MTLScissorRect, MTLStoreAction, MTLTexture, MTLViewport, MTLWinding};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, VERTEX_STAGE};
@@ -59,6 +64,8 @@ struct BoundState {
 	scissor: Option<[u32; 4]>,
 	stencil_reference: u8,
 	blend_color: [f32; 4],
+	/// 화면의 높이를 걸었는지.
+	has_screen_height: bool,
 }
 
 impl BoundState {
@@ -75,6 +82,7 @@ impl BoundState {
 			scissor: None,
 			stencil_reference: 0,
 			blend_color: [0.0; 4],
+			has_screen_height: false,
 		}
 	}
 
@@ -308,6 +316,13 @@ pub(crate) fn clip_rect(rect: [i32; 4], size: [u32; 2]) -> Option<[u32; 4]> {
 	(right > left && top > bottom).then(|| [left as u32, bottom as u32, (right - left) as u32, (top - bottom) as u32])
 }
 
+//==============================================================================
+/// 판 안의 네모를 위아래로 뒤집기. (왼쪽, 아래, 가로, 세로 를 왼쪽, 위, 가로, 세로 로, 거꾸로도 같다)
+//==============================================================================
+pub(crate) fn flip_clipped_rect([left, bottom, width, height]: [u32; 4], target_height: u32) -> [u32; 4] {
+	[left, target_height - bottom - height, width, height]
+}
+
 impl DeviceState {
 	//==============================================================================
 	/// 패스 열기. (고른 것을 비우고, 명령 묶음은 처음 그릴 때 연다)
@@ -418,9 +433,6 @@ impl DeviceState {
 				depth_descriptor.setLoadAction(MTLLoadAction::DontCare);
 				depth_descriptor.setStoreAction(MTLStoreAction::DontCare);
 			}
-			if self.pass.target.is_none() {
-				self.apply_screen_sample_positions(&descriptor);
-			}
 			let encoder = self.commands.open_main().renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 			encoder.setLabel(Some(&NSString::from_str(&self.pass.label)));
 			self.pass.encoder = Some(encoder);
@@ -428,18 +440,6 @@ impl DeviceState {
 		self.pass.bound = BoundState::new();
 		self.pass.changed_mask = u32::MAX;
 		self.pass.is_started = true;
-	}
-
-	//==============================================================================
-	/// 화면을 여는 패스에 표본의 자리 걸기. (화면을 이어 그리거나 깊이를 푸는 패스도 같은 자리여야 한다)
-	//==============================================================================
-	pub(crate) fn apply_screen_sample_positions(&self, descriptor: &MTLRenderPassDescriptor) {
-		if !self.screen_sample_position_list.is_empty() {
-			// SAFETY: 자리의 수가 화면의 표본 수와 같다.
-			unsafe {
-				descriptor.setSamplePositions_count(self.screen_sample_position_list.as_ptr(), self.screen_sample_position_list.len());
-			}
-		}
 	}
 
 	//==============================================================================
@@ -583,7 +583,8 @@ impl DeviceState {
 		if self.pass.pipeline.as_ref().is_some_and(|pipeline| pipeline.descriptor == descriptor) {
 			return Ok(());
 		}
-		let selected = match self.pipelines.find(&descriptor) {
+		let is_screen = self.pass.target.is_none();
+		let selected = match self.pipelines.find(&descriptor, is_screen) {
 			Some(selected) => {
 				selected.clone()
 			}
@@ -593,7 +594,7 @@ impl DeviceState {
 				let empty_layout = crate::vertexinput::VertexLayout::default();
 				let layout = self.vertex_layouts.get(descriptor.vertex_layout).unwrap_or(&empty_layout);
 				let start_instant = Instant::now();
-				let selected = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout))?;
+				let selected = autoreleasepool(|_| self.pipelines.select(&descriptor, &record.label, program, layout, is_screen))?;
 				self.log_build("파이프라인", &record.label, start_instant);
 				selected
 			}
@@ -783,6 +784,14 @@ impl DeviceState {
 		if bound.map_or([0.0; 2], |bound| bound.depth_bias) != pipeline.depth_bias {
 			encoder.setDepthBias_slopeScale_clamp(pipeline.depth_bias[0], pipeline.depth_bias[1], 0.0);
 		}
+		if pipeline.reads_screen_height && !pass.bound.has_screen_height {
+			pass.bound.has_screen_height = true;
+			let height = pass.size[1] as f32;
+			// SAFETY: 화면의 조각 함수가 이 번호에서 실수 하나를 읽는다. 다른 것은 이 번호에 걸지 않는다.
+			unsafe {
+				encoder.setFragmentBytes_length_atIndex(NonNull::from(&height).cast(), std::mem::size_of::<f32>(), SCREEN_HEIGHT_BUFFER_INDEX);
+			}
+		}
 		pass.bound.pipeline = Some(pipeline.clone());
 	}
 
@@ -794,14 +803,16 @@ impl DeviceState {
 		let Some(encoder) = &pass.encoder else {
 			return;
 		};
+		let screen_height = pass.target.is_none().then_some(pass.size[1]);
 		if pass.bound.viewport != Some(viewport) {
 			pass.bound.viewport = Some(viewport);
 			let [left, bottom, width, height] = viewport.map(f64::from);
-			encoder.setViewport(MTLViewport { originX: left, originY: bottom, width, height, znear: 0.0, zfar: 1.0 });
+			let (origin_y, height) = screen_height.map_or((bottom, height), |screen_height| (f64::from(screen_height) - bottom, -height));
+			encoder.setViewport(MTLViewport { originX: left, originY: origin_y, width, height, znear: 0.0, zfar: 1.0 });
 		}
 		if pass.bound.scissor != Some(scissor) {
 			pass.bound.scissor = Some(scissor);
-			let [x, y, width, height] = scissor.map(|value| value as usize);
+			let [x, y, width, height] = screen_height.map_or(scissor, |screen_height| flip_clipped_rect(scissor, screen_height)).map(|value| value as usize);
 			encoder.setScissorRect(MTLScissorRect { x, y, width, height });
 		}
 		if pass.bound.stencil_reference != pass.stencil_reference {
@@ -971,6 +982,7 @@ impl DeviceState {
 		if color_list.iter().all(Option::is_none) && depth.is_none() && stencil.is_none() {
 			return;
 		}
+		let clipped_rect = if self.pass.target.is_none() { flip_clipped_rect(clipped_rect, self.pass.size[1]) } else { clipped_rect };
 		self.open_encoder();
 		let encoder = self.pass.encoder.clone().expect("위에서 열었다");
 		self.quads.draw_clear(&mut self.pipelines, &encoder, &self.pass.signature, self.pass.size, clipped_rect, &color_list, color_write, depth, stencil).unwrap_or_else(|error| panic!("{}", error));

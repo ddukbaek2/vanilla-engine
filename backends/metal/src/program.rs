@@ -5,12 +5,14 @@
 //! - 느슨한 유니폼은 단계마다의 블록 바이트에 적어 두고, 바뀐 블록만 그리기 앞에 고리 버퍼로 올린다.
 //==============================================================================
 use crate::memory::{BufferSlice, MetalDeviceObject};
+use crate::screenshader::add_screen_axis;
 use crate::worker::BuildSlot;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCompileOptions, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary};
+use objc2_metal::{MTLCompileOptions, MTLDataType, MTLDevice, MTLFunction, MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
 use vanilla::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderReflection, ShaderTarget, ShaderUniformLocation, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
@@ -29,7 +31,18 @@ const LOCATION_ELEMENT_BIT_COUNT: u32 = 16;
 pub(crate) struct BuiltShader {
 	pub(crate) reflection: Arc<ShaderReflection>,
 	pub(crate) vertex_function: MetalFunction,
-	pub(crate) fragment_function: MetalFunction,
+	pub(crate) fragment: FragmentShader,
+}
+
+/// 지은 조각 셰이더.
+#[derive(Clone)]
+pub(crate) struct FragmentShader {
+	/// 렌더 판에 그릴 때의 함수.
+	pub(crate) function: MetalFunction,
+	/// 화면에 그릴 때의 함수. (y 의 방향을 읽는 셰이더만 따로 있다, screenshader.rs)
+	pub(crate) screen_function: Option<MetalFunction>,
+	/// 화면의 함수가 화면의 높이를 읽는지.
+	pub(crate) reads_screen_height: bool,
 }
 
 /// 짓기의 결과.
@@ -40,7 +53,8 @@ pub(crate) struct ShaderBuilder {
 	device: MetalDeviceObject,
 	library: ShaderPackLibrary,
 	/// MSL 의 해시마다의 함수.
-	function_table: Mutex<HashMap<SourceHash, MetalFunction>>,
+	vertex_table: Mutex<HashMap<SourceHash, MetalFunction>>,
+	fragment_table: Mutex<HashMap<SourceHash, FragmentShader>>,
 }
 
 impl ShaderBuilder {
@@ -48,7 +62,7 @@ impl ShaderBuilder {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(device: MetalDeviceObject, library: ShaderPackLibrary) -> Arc<ShaderBuilder> {
-		Arc::new(ShaderBuilder { device, library, function_table: Mutex::new(HashMap::new()) })
+		Arc::new(ShaderBuilder { device, library, vertex_table: Mutex::new(HashMap::new()), fragment_table: Mutex::new(HashMap::new()) })
 	}
 
 	//==============================================================================
@@ -66,28 +80,88 @@ impl ShaderBuilder {
 		let pair = self.library.find(label, vertex_source, fragment_source)?;
 		let code = pair.code_list.iter().find(|code| code.target == ShaderTarget::Msl).ok_or_else(|| format!("프로그램 '{}' 의 꾸러미에 MSL 이 없습니다.", label))?;
 		Ok(BuiltShader {
-			vertex_function: self.build_function(label, VERTEX_STAGE, &code.vertex)?,
-			fragment_function: self.build_function(label, FRAGMENT_STAGE, &code.fragment)?,
+			vertex_function: self.build_vertex(label, &code.vertex)?,
+			fragment: self.build_fragment(label, &code.fragment)?,
 			reflection: Arc::new(pair.reflection),
 		})
 	}
 
 	//==============================================================================
-	/// MSL 하나를 짓고 함수 꺼내기. (같은 글이면 앞서 지은 것)
+	/// 정점 셰이더 짓기. (같은 글이면 앞서 지은 것)
 	//==============================================================================
-	fn build_function(&self, label: &str, stage: usize, code: &[u8]) -> Result<MetalFunction, String> {
-		let stage_name = if stage == VERTEX_STAGE { "정점" } else { "조각" };
+	fn build_vertex(&self, label: &str, code: &[u8]) -> Result<MetalFunction, String> {
 		let hash = read_sha256(code);
-		if let Some(function) = self.function_table.lock().unwrap_or_else(PoisonError::into_inner).get(&hash) {
+		if let Some(function) = self.vertex_table.lock().unwrap_or_else(PoisonError::into_inner).get(&hash) {
 			return Ok(function.clone());
 		}
-		let source = std::str::from_utf8(code).map_err(|_| format!("프로그램 '{}' 의 {} 셰이더가 글이 아닙니다.", label, stage_name))?;
-		let library = build_library(&self.device, source, stage == VERTEX_STAGE).map_err(|error| format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더 (MSL)\n{}", label, stage_name, error))?;
-		let function = library.newFunctionWithName(&NSString::from_str(ShaderTarget::Msl.get_entry_name())).ok_or_else(|| format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더에 함수 {} 이 없습니다.", label, stage_name, ShaderTarget::Msl.get_entry_name()))?;
-		function.setLabel(Some(&NSString::from_str(&format!("{} {}", label, stage_name))));
-		self.function_table.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, function.clone());
+		let function = self.build_stage(label, "정점", read_source(label, "정점", code)?, true, None)?;
+		self.vertex_table.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, function.clone());
 		Ok(function)
 	}
+
+	//==============================================================================
+	/// 조각 셰이더 짓기. (같은 글이면 앞서 지은 것, y 의 방향을 읽으면 화면의 함수까지)
+	//==============================================================================
+	fn build_fragment(&self, label: &str, code: &[u8]) -> Result<FragmentShader, String> {
+		let hash = read_sha256(code);
+		if let Some(fragment) = self.fragment_table.lock().unwrap_or_else(PoisonError::into_inner).get(&hash) {
+			return Ok(fragment.clone());
+		}
+		let source = read_source(label, "조각", code)?;
+		let mut screen_function = None;
+		let (function, reads_screen_height) = match add_screen_axis(source) {
+			Some(screen_source) => {
+				let function = self.build_stage(label, "조각", &screen_source.text, false, Some(&mut screen_function))?;
+				(function, screen_source.reads_height)
+			}
+			None => {
+				(self.build_stage(label, "조각", source, false, None)?, false)
+			}
+		};
+		let fragment = FragmentShader { function, screen_function, reads_screen_height };
+		self.fragment_table.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, fragment.clone());
+		Ok(fragment)
+	}
+
+	//==============================================================================
+	/// 글을 짓고 함수 꺼내기.
+	///
+	/// # 인자
+	/// - `label`: 프로그램의 이름.
+	/// - `stage_name`: 단계의 이름. (오류 글에 쓴다)
+	/// - `source`: MSL.
+	/// - `is_math_strict`: 셈의 차례를 지키는지.
+	/// - `screen_function`: 화면의 축을 더한 글이면 화면의 함수가 담길 곳.
+	//==============================================================================
+	fn build_stage(&self, label: &str, stage_name: &str, source: &str, is_math_strict: bool, screen_function: Option<&mut Option<MetalFunction>>) -> Result<MetalFunction, String> {
+		let library = build_library(&self.device, source, is_math_strict).map_err(|error| format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더 (MSL)\n{}", label, stage_name, error))?;
+		let entry_name = NSString::from_str(ShaderTarget::Msl.get_entry_name());
+		let write_missing = || format!("셰이더 컴파일 실패: '{}' 의 {} 셰이더에 함수 {} 이 없습니다.", label, stage_name, ShaderTarget::Msl.get_entry_name());
+		let Some(screen_function) = screen_function else {
+			let function = library.newFunctionWithName(&entry_name).ok_or_else(write_missing)?;
+			function.setLabel(Some(&NSString::from_str(&format!("{} {}", label, stage_name))));
+			return Ok(function);
+		};
+		let specialize = |mut is_screen: bool, place_name: &str| {
+			let values = MTLFunctionConstantValues::new();
+			// SAFETY: 0 번 상수는 bool 하나다. (screenshader.rs)
+			unsafe {
+				values.setConstantValue_type_atIndex(NonNull::from(&mut is_screen).cast(), MTLDataType::Bool, 0);
+			}
+			let function = library.newFunctionWithName_constantValues_error(&entry_name, &values).map_err(|error| format!("{} {}", write_missing(), error.localizedDescription()))?;
+			function.setLabel(Some(&NSString::from_str(&format!("{} {}{}", label, stage_name, place_name))));
+			Ok::<MetalFunction, String>(function)
+		};
+		*screen_function = Some(specialize(true, " (화면)")?);
+		specialize(false, "")
+	}
+}
+
+//==============================================================================
+/// 구운 바이트를 글로.
+//==============================================================================
+fn read_source<'a>(label: &str, stage_name: &str, code: &'a [u8]) -> Result<&'a str, String> {
+	std::str::from_utf8(code).map_err(|_| format!("프로그램 '{}' 의 {} 셰이더가 글이 아닙니다.", label, stage_name))
 }
 
 //==============================================================================

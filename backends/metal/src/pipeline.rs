@@ -2,7 +2,7 @@
 //! 파이프라인. (파이프라인 상태, 깊이와 스텐실 상태의 짓기와 기억)
 //! - 트레이트의 PipelineDescriptor 를 열쇠로 기억한다. Metal 의 파이프라인에 들지 않는 값(면 버리기, 앞면의 방향, 깊이 밀기, 도형, 깊이와 스텐실)만 다른 것은 상태 객체를 나눠 쓴다.
 //! - 짓기는 MetalPipelinePlan 하나에 모두 담아 넘긴다. 어느 스레드에서나 지을 수 있어, prepare_pipeline 은 일꾼에게 맡기고 set_pipeline 은 그 자리에서 짓거나 맡긴 것이 끝나기를 기다린다.
-//! - 앞면의 방향은 RenderState 와 반대로 건다. 구운 정점 셰이더가 끝에서 y 를 뒤집기 때문이다. (shaderpack.rs 의 표)
+//! - 앞면의 방향은 RenderState 와 반대로 건다. 구운 정점 셰이더가 끝에서 y 를 뒤집기 때문이다. (shaderpack.rs 의 표) 화면은 뷰포트가 한 번 더 뒤집어 그대로 건다. (pass.rs)
 //! - 셰이더의 속성 가운데 정점 묶음에 없는 자리는 고정 값의 버퍼에서 읽는다. 그 버퍼는 묶음의 칸 다음 번호에 건다.
 //==============================================================================
 use crate::format::{find_pixel_format, is_alpha_ignored, read_blend_factor, read_blend_operation, read_compare_function, read_primitive_type, read_stencil_operation, read_vertex_format};
@@ -118,6 +118,8 @@ struct PipelineKey {
 	color_attachment_mask: u8,
 	is_alpha_to_coverage: bool,
 	target: TargetSignature,
+	/// 화면의 조각 함수를 쓰는지. (y 의 방향을 읽는 셰이더를 화면에 그릴 때만)
+	is_screen_function: bool,
 }
 
 /// 정점 속성 하나의 읽기.
@@ -170,12 +172,15 @@ pub(crate) struct SelectedPipeline {
 	pub(crate) vertex_buffer_count: u32,
 	/// 고정 값의 버퍼를 읽는지.
 	pub(crate) has_constant_attribute: bool,
+	/// 조각 셰이더가 화면의 높이를 읽는지. (화면에 그릴 때만)
+	pub(crate) reads_screen_height: bool,
 }
 
 /// 파이프라인의 기억.
 pub(crate) struct PipelineCache {
 	device: MetalDeviceObject,
-	selected_table: QuickTable<PipelineDescriptor, Arc<SelectedPipeline>>,
+	/// 파이프라인과 화면에 그리는지마다.
+	selected_table: QuickTable<(PipelineDescriptor, bool), Arc<SelectedPipeline>>,
 	state_table: QuickTable<PipelineKey, Arc<BuildSlot<PipelineResult>>>,
 	depth_stencil_table: QuickTable<(Option<(CompareFunction, bool)>, Option<StencilFaces>), MetalDepthStencil>,
 }
@@ -314,8 +319,8 @@ impl PipelineCache {
 	/// 기억한 것 찾기.
 	//==============================================================================
 	#[inline]
-	pub(crate) fn find(&self, descriptor: &PipelineDescriptor) -> Option<&Arc<SelectedPipeline>> {
-		self.selected_table.get(descriptor)
+	pub(crate) fn find(&self, descriptor: &PipelineDescriptor, is_screen: bool) -> Option<&Arc<SelectedPipeline>> {
+		self.selected_table.get(&(*descriptor, is_screen))
 	}
 
 	//==============================================================================
@@ -326,12 +331,14 @@ impl PipelineCache {
 	/// - `label`: 프로그램의 이름.
 	/// - `program`: 다 지은 프로그램.
 	/// - `layout`: 정점 묶음의 꼴.
+	/// - `is_screen`: 화면에 그리는지.
 	/// - `worker`: 맡길 일꾼. (None 이면 그 자리에서 짓는다)
 	//==============================================================================
-	fn open_state(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, worker: Option<&mut WorkerPool>) -> Arc<BuildSlot<PipelineResult>> {
+	fn open_state(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, is_screen: bool, worker: Option<&mut WorkerPool>) -> Arc<BuildSlot<PipelineResult>> {
 		let output_mask = program.shader.reflection.outputs.iter().fold(0u32, |mask, output| mask | ((1u32 << output.count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) - 1) << output.location.min(MAXIMUM_COLOR_ATTACHMENT_COUNT as u32)) as u8;
 		let state = &descriptor.state;
 		let color_attachment_mask = state.color_attachment_mask & output_mask;
+		let screen_function = program.shader.fragment.screen_function.as_ref().filter(|_| is_screen);
 		let key = PipelineKey {
 			program: descriptor.program,
 			vertex_layout: descriptor.vertex_layout,
@@ -340,6 +347,7 @@ impl PipelineCache {
 			color_attachment_mask,
 			is_alpha_to_coverage: state.is_alpha_to_coverage,
 			target: descriptor.target,
+			is_screen_function: screen_function.is_some(),
 		};
 		if let Some(slot) = self.state_table.get(&key) {
 			return slot.clone();
@@ -348,7 +356,7 @@ impl PipelineCache {
 		let plan = PipelinePlan {
 			label: String::from(label),
 			vertex_function: program.shader.vertex_function.clone(),
-			fragment_function: program.shader.fragment_function.clone(),
+			fragment_function: screen_function.unwrap_or(&program.shader.fragment.function).clone(),
 			attribute_list,
 			layout_list,
 			blend: state.blend,
@@ -374,19 +382,28 @@ impl PipelineCache {
 
 	//==============================================================================
 	/// 미리 짓기. (일꾼에게 맡기고 돌아온다)
+	/// - 서술자에는 화면인지가 없다. 화면과 꼴이 같고 화면의 함수가 따로 있는 셰이더면 둘 다 짓는다.
+	///
+	/// # 인자
+	/// - `screen_target`: 화면의 꼴.
 	//==============================================================================
-	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, worker: &mut WorkerPool) {
-		if !self.selected_table.contains_key(descriptor) {
-			self.open_state(descriptor, label, program, layout, Some(worker));
+	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, screen_target: &TargetSignature, worker: &mut WorkerPool) {
+		for is_screen in [false, true] {
+			let is_needed = !is_screen || program.shader.fragment.screen_function.is_some() && descriptor.target == *screen_target;
+			if is_needed && !self.selected_table.contains_key(&(*descriptor, is_screen)) {
+				self.open_state(descriptor, label, program, layout, is_screen, Some(worker));
+			}
 		}
 	}
 
 	//==============================================================================
 	/// 그릴 파이프라인 짓기. (맡긴 것이 있으면 끝나기를 기다린다)
 	//==============================================================================
-	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout) -> Result<Arc<SelectedPipeline>, String> {
-		let pipeline = self.open_state(descriptor, label, program, layout, None).wait()?;
+	pub(crate) fn select(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, is_screen: bool) -> Result<Arc<SelectedPipeline>, String> {
+		let pipeline = self.open_state(descriptor, label, program, layout, is_screen, None).wait()?;
 		let state = &descriptor.state;
+		// 화면은 뷰포트가 위아래를 한 번 더 뒤집어 감는 방향이 판과 반대다.
+		let is_front_clockwise = state.is_front_counter_clockwise != is_screen;
 		let is_filled = matches!(state.topology, Topology::Triangles | Topology::TriangleStrip);
 		let selected = Arc::new(SelectedPipeline {
 			descriptor: *descriptor,
@@ -397,14 +414,15 @@ impl PipelineCache {
 				Some(Face::Front) => MTLCullMode::Front,
 				Some(Face::Back) => MTLCullMode::Back,
 			},
-			winding: if state.is_front_counter_clockwise { MTLWinding::Clockwise } else { MTLWinding::CounterClockwise },
+			winding: if is_front_clockwise { MTLWinding::Clockwise } else { MTLWinding::CounterClockwise },
 			// GL 의 깊이 밀기(POLYGON_OFFSET_FILL)는 채운 삼각형에만 듣는다.
 			depth_bias: state.depth_bias.filter(|_| is_filled).map_or([0.0; 2], |[factor, units]| [f32::from_bits(units), f32::from_bits(factor)]),
 			primitive_type: read_primitive_type(state.topology),
 			vertex_buffer_count: layout.buffer_layout_list.len() as u32,
 			has_constant_attribute: plan_vertex_input(program, layout).2,
+			reads_screen_height: is_screen && program.shader.fragment.reads_screen_height,
 		});
-		self.selected_table.insert(*descriptor, selected.clone());
+		self.selected_table.insert((*descriptor, is_screen), selected.clone());
 		Ok(selected)
 	}
 
@@ -442,7 +460,7 @@ impl PipelineCache {
 	/// 지운 프로그램의 파이프라인 놓기.
 	//==============================================================================
 	pub(crate) fn forget_program(&mut self, program: ProgramHandle) {
-		self.selected_table.retain(|descriptor, _| descriptor.program != program);
+		self.selected_table.retain(|(descriptor, _), _| descriptor.program != program);
 		self.state_table.retain(|key, _| key.program != program);
 	}
 }

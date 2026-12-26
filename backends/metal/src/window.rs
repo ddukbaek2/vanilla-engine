@@ -1,6 +1,6 @@
 //==============================================================================
 //! 창에 내기. (NSView 에 CAMetalLayer 를 붙이고, 다 그린 화면을 드로어블로 옮겨 넘긴다)
-//! - 엔진은 장치의 화면 텍스처(첫 행이 아래)에 그리고, 프레임을 닫을 때 드로어블에 위아래를 돌려 한 번 옮긴다. 그래서 드로어블이 없는 프레임(가려지거나 숨긴 창)도 그대로 그려지고 읽힌다.
+//! - 엔진은 장치의 화면 텍스처(첫 행이 위, pass.rs)에 그리고, 프레임을 닫을 때 드로어블에 화소 그대로 한 번 옮긴다. 그래서 드로어블이 없는 프레임(가려지거나 숨긴 창)도 그대로 그려지고 읽힌다.
 //! - 레이어는 뷰의 뿌리 레이어에 아랫단으로 붙인다. 뿌리를 바꾸면 창 라이브러리의 뷰가 다시 그리라는 알림(drawRect)을 받지 못한다. 자리와 배율과 색 공간은 프레임마다 뷰와 창의 것과 견줘 달라졌을 때만 고친다.
 //!
 //! # 색
@@ -42,15 +42,15 @@ const DRAWABLE_RETRY_DURATION: Duration = Duration::from_secs(4);
 /// 화면의 주사율을 모를 때의 값.
 const FALLBACK_REFRESH_RATE: f64 = 60.0;
 
-/// 화면을 덮는 삼각형 하나로 화면 텍스처를 위아래로 돌려 옮긴다. (화소마다 그대로 읽는다, 불투명한 창이라 알파는 1 이다)
+/// 화면을 덮는 삼각형 하나로 화면 텍스처를 옮긴다. (화소마다 그대로 읽는다, 불투명한 창이라 알파는 1 이다)
+/// - 드로어블은 BGRA 만 받고 화면 텍스처는 엔진에 알린 RGBA 라 GPU 의 옮기기로는 되지 않는다.
 const PRESENT_SOURCE: &str = "#include <metal_stdlib>
 using namespace metal;
 vertex float4 presentVertex(uint index [[vertex_id]]) {
 	return float4(float(index & 1) * 4.0 - 1.0, float(index >> 1) * 4.0 - 1.0, 0.0, 1.0);
 }
 fragment float4 presentFragment(float4 position [[position]], texture2d<float> screen [[texture(0)]]) {
-	uint2 pixel = uint2(position.xy);
-	return float4(screen.read(uint2(pixel.x, screen.get_height() - 1 - pixel.y)).rgb, 1.0);
+	return float4(screen.read(uint2(position.xy)).rgb, 1.0);
 }
 ";
 

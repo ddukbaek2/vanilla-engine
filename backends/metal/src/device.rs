@@ -17,10 +17,9 @@ use crate::vertexinput::{check_vertex_input_descriptor, BufferRecord, VertexInpu
 use crate::window::WindowOutput;
 use crate::worker::{BuildSlot, WorkerPool};
 use objc2::rc::autoreleasepool;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSamplePosition, MTLSize, MTLStorageMode, MTLTextureUsage};
+use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
 use vanilla::core::graphic::GlUniformLocation;
@@ -149,12 +148,10 @@ pub(crate) struct DeviceState {
 	pub(crate) target_table: SlotTable<TargetRecord>,
 	pub(crate) program_table: SlotTable<ProgramRecord>,
 	timer_table: SlotTable<()>,
-	/// 화면으로 그리는 판. (첫 행이 아래라 창에 낼 때 위아래를 돌린다, 멀티샘플이면 패스를 닫을 때마다 풀어 둘 자리가 resolve_scratch_list 에 있다)
+	/// 화면으로 그리는 판. (렌더 판과 달리 첫 행이 위다, 멀티샘플이면 패스를 닫을 때마다 풀어 둘 자리가 resolve_scratch_list 에 있다)
 	screen: Option<TargetRecord>,
 	/// 화면의 표본 수.
 	screen_sample_count: u32,
-	/// 화면의 패스에 거는 표본의 자리. (비어 있으면 처음 값, read_screen_sample_positions)
-	pub(crate) screen_sample_position_list: Vec<MTLSamplePosition>,
 	/// 이 프레임에 화면의 패스를 열었거나 화면으로 옮겼는지. (그런 프레임만 창에 넘긴다)
 	pub(crate) is_screen_changed: bool,
 	/// 창. (창 없이 지은 장치면 None)
@@ -270,7 +267,8 @@ impl DeviceState {
 			return;
 		}
 		if let Some(program) = record.find_ready() {
-			autoreleasepool(|_| self.pipelines.prepare(descriptor, &record.label, program, layout, &mut self.workers));
+			let screen_target = read_screen_signature(self.screen_sample_count);
+			autoreleasepool(|_| self.pipelines.prepare(descriptor, &record.label, program, layout, &screen_target, &mut self.workers));
 		}
 	}
 
@@ -444,26 +442,12 @@ fn read_uniform_alignment(device: &MetalDeviceObject) -> usize {
 }
 
 //==============================================================================
-/// 화면의 표본 자리. (처음 자리를 위아래로 뒤집은 것)
-/// - 화면을 첫 행이 아래인 텍스처에 그렸다가 창에 낼 때 돌리므로, 처음 자리로 그리면 창에서는 표본이 위아래로 뒤집혀 놓인다. 맥의 OpenGL 은 창에 바로 그려 뒤집히지 않는다.
-///   그래서 도형의 가장자리가 표본 하나(덮인 정도 1/4)만큼 갈린다. 뒤집은 자리로 그려 OpenGL 의 창과 같은 가장자리를 낸다. 판(RenderTarget)은 두 길이 처음부터 같아 그대로 둔다.
-/// - 자리를 고를 수 없는 GPU 면 처음 자리 그대로다. 가장자리만 갈린다.
+/// 화면의 꼴.
 //==============================================================================
-#[cfg_attr(vanilla_external_platform, allow(dead_code))]
-fn read_screen_sample_positions(device: &MetalDeviceObject, sample_count: u32) -> Vec<MTLSamplePosition> {
-	if sample_count < 2 || !device.areProgrammableSamplePositionsSupported() {
-		return Vec::new();
-	}
-	let mut position_list = vec![MTLSamplePosition { x: 0.0, y: 0.0 }; sample_count as usize];
-	// SAFETY: 받는 표본 수이고 자리의 수가 그 수와 같다.
-	unsafe {
-		device.getDefaultSamplePositions_count(NonNull::from(&mut position_list[..]).cast(), sample_count as usize);
-	}
-	for position in &mut position_list {
-		// 자리는 1/16 칸이고 1 은 받지 않는다.
-		position.y = (1.0 - position.y).min(15.0 / 16.0);
-	}
-	position_list
+fn read_screen_signature(sample_count: u32) -> TargetSignature {
+	let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), sample_count: sample_count as u8, ..TargetSignature::EMPTY };
+	signature.colors[0] = Some(SCREEN_COLOR_FORMAT);
+	signature
 }
 
 impl MetalDevice {
@@ -524,7 +508,6 @@ impl MetalDevice {
 				timer_table: SlotTable::new(),
 				screen: None,
 				screen_sample_count: 1,
-				screen_sample_position_list: Vec::new(),
 				is_screen_changed: false,
 				window: None,
 				frame_serial_list: VecDeque::new(),
@@ -585,7 +568,6 @@ impl MetalDevice {
 		let window = autoreleasepool(|_| WindowOutput::new(&device.metal_device, view, request.scale_factor, request.use_vertical_sync))?;
 		let state = device.state.get_mut();
 		state.screen_sample_count = sample_count;
-		state.screen_sample_position_list = read_screen_sample_positions(&device.metal_device, sample_count);
 		state.window = Some(window);
 		Ok(device)
 	}
@@ -979,9 +961,7 @@ impl GraphicsDevice for MetalDevice {
 				state.target_table.get(render_target.read_index()).map_or(TargetSignature::EMPTY, |record| record.signature)
 			}
 			None => {
-				let mut signature = TargetSignature { depth_stencil: Some(SCREEN_DEPTH_FORMAT), sample_count: state.screen_sample_count as u8, ..TargetSignature::EMPTY };
-				signature.colors[0] = Some(SCREEN_COLOR_FORMAT);
-				signature
+				read_screen_signature(state.screen_sample_count)
 			}
 		}
 	}

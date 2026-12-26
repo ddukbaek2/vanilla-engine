@@ -2,10 +2,12 @@
 //! 올리기, 옮기기, 풀기, 읽기, 밉맵.
 //! - 올리기는 고리 버퍼에 바이트를 담고 GPU 가 텍스처로 옮긴다. 이 묶음의 본 명령이 아직 쓰지 않은 텍스처면 앞 명령에 적어 연 패스를 끊지 않는다. 이미 쓴 텍스처면 본 명령에 차례대로 적고, 패스가 열려 있으면 끊는다.
 //! - 옮기기는 형식과 크기가 같으면 GPU 의 옮기기로, 다르면 네모를 그려 한다. 멀티샘플 원본은 먼저 푼다.
+//! - 화면은 첫 행이 위라(pass.rs), 화면과 렌더 판 사이의 옮기기는 화면 쪽 네모를 뒤집어 늘 그려서 한다. 화면 읽기는 행의 차례를 돌려 담는다.
 //==============================================================================
 use crate::device::{DeviceState, ResolveSet};
 use crate::format::{convert_read, convert_upload, find_pixel_format, is_alpha_ignored, split_stencil};
 use crate::memory::{BufferChunk, BufferSlice};
+use crate::pass::{clip_rect, flip_clipped_rect};
 use crate::quads::{CopyKind, CopySource};
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, TargetAttachment, TextureRecord};
 use objc2::rc::autoreleasepool;
@@ -34,6 +36,22 @@ const fn new_size(width: u32, height: u32) -> MTLSize {
 //==============================================================================
 fn split_layer(shape: TextureShape, layer: u32) -> (u32, u32) {
 	if matches!(shape, TextureShape::Volume(_)) { (0, layer) } else { (layer, 0) }
+}
+
+//==============================================================================
+/// 화면 쪽 네모를 위아래로 뒤집기. (왼쪽, 아래, 오른쪽, 위 를 왼쪽, 위, 오른쪽, 아래 의 행으로, 위아래가 뒤집힌 네모가 된다)
+//==============================================================================
+fn flip_edge_rect([left, bottom, right, top]: [i32; 4], screen_height: u32) -> [i32; 4] {
+	[left, screen_height as i32 - bottom, right, screen_height as i32 - top]
+}
+
+//==============================================================================
+/// 옮기기의 두 네모를 텍스처의 행으로. (화면인 쪽만 뒤집는다, 둘 다 화면이면 함께 뒤집히므로 그대로 둔 것과 같다)
+//==============================================================================
+fn read_blit_rects(descriptor: &BlitDescriptor, source: &TargetAttachment, target: &TargetAttachment) -> ([i32; 4], [i32; 4]) {
+	let source_rect = if descriptor.source.is_none() { flip_edge_rect(descriptor.source_rect, source.size[1]) } else { descriptor.source_rect };
+	let target_rect = if descriptor.target.is_none() { flip_edge_rect(descriptor.target_rect, target.size[1]) } else { descriptor.target_rect };
+	(source_rect, target_rect)
 }
 
 /// 판 사이의 옮기기 하나. (색 한 장이나 깊이)
@@ -196,13 +214,15 @@ impl DeviceState {
 			let source = self.find_source_attachment(descriptor.source, Some(descriptor.source_attachment_index));
 			let target = self.find_attachment(descriptor.target, Some(descriptor.target_attachment_index));
 			if let (Some(source), Some(target)) = (source, target) {
-				self.copy_plane(PlaneCopy { source, source_rect: descriptor.source_rect, target, target_rect: descriptor.target_rect, is_linear: descriptor.is_linear }, true, false);
+				let (source_rect, target_rect) = read_blit_rects(descriptor, &source, &target);
+				self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: descriptor.is_linear }, true, false);
 			}
 		}
 		if descriptor.is_depth || descriptor.is_stencil {
 			if let (Some(source), Some(target)) = (self.find_attachment(descriptor.source, None), self.find_attachment(descriptor.target, None)) {
 				let has_stencil = source.format.has_stencil() && target.format.has_stencil();
-				self.copy_plane(PlaneCopy { source, source_rect: descriptor.source_rect, target, target_rect: descriptor.target_rect, is_linear: false }, descriptor.is_depth, descriptor.is_stencil && has_stencil);
+				let (source_rect, target_rect) = read_blit_rects(descriptor, &source, &target);
+				self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: false }, descriptor.is_depth, descriptor.is_stencil && has_stencil);
 			}
 		}
 	}
@@ -420,19 +440,9 @@ impl DeviceState {
 				let color_descriptor = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
 				describe(&color_descriptor);
 			}
-			if self.is_screen_plane(source) {
-				self.apply_screen_sample_positions(&descriptor);
-			}
 			let encoder = self.commands.open_main().renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 			encoder.endEncoding();
 		});
-	}
-
-	//==============================================================================
-	/// 화면에 붙은 판인지.
-	//==============================================================================
-	fn is_screen_plane(&self, attachment: &TargetAttachment) -> bool {
-		self.find_target(None).is_some_and(|screen| screen.color_list.iter().flatten().chain(&screen.depth_stencil).any(|screen_attachment| screen_attachment.texture == attachment.texture))
 	}
 
 	//==============================================================================
@@ -454,24 +464,26 @@ impl DeviceState {
 				Some(_) => (true, false),
 				None => (descriptor.is_depth, descriptor.is_stencil && source.format.has_stencil() && target.format.has_stencil()),
 			};
+			let target_rect = if descriptor.target.is_none() { flip_edge_rect(rect, target.size[1]) } else { rect };
 			// 닫으면서 임시 자리에 푼 것은 거기서 옮긴다.
 			let (is_main_resolved, is_stencil_resolved) = match color_index {
 				Some(index) => (resolved_set.color_mask & 1 << index != 0, false),
 				None => (resolved_set.is_depth, resolved_set.is_stencil),
 			};
 			if let Some(scratch) = scratch_list.get(color_index.unwrap_or(MAXIMUM_COLOR_ATTACHMENT_COUNT)).cloned().flatten() {
-				self.copy_plane(PlaneCopy { source: scratch, source_rect: rect, target: target.clone(), target_rect: rect, is_linear: false }, is_main_aspect && is_main_resolved, is_stencil && is_stencil_resolved);
+				self.copy_plane(PlaneCopy { source: scratch, source_rect: rect, target: target.clone(), target_rect, is_linear: false }, is_main_aspect && is_main_resolved, is_stencil && is_stencil_resolved);
 			}
 			let (is_main_aspect, is_stencil) = (is_main_aspect && !is_main_resolved, is_stencil && !is_stencil_resolved);
 			if !is_main_aspect && !is_stencil {
 				continue;
 			}
-			let is_same_shape = source.size == target.size && find_pixel_format(source.format) == find_pixel_format(target.format);
+			// 푸는 것은 행을 뒤집지 못한다. 화면이면 임시 판에 풀고 그려서 옮긴다.
+			let is_same_shape = descriptor.target.is_some() && source.size == target.size && find_pixel_format(source.format) == find_pixel_format(target.format);
 			if source.sample_count > 1 && is_same_shape {
 				self.resolve_plane(&source, &target, is_main_aspect, is_stencil, descriptor.is_source_discarded);
 				continue;
 			}
-			self.copy_plane(PlaneCopy { source, source_rect: rect, target, target_rect: rect, is_linear: false }, is_main_aspect, is_stencil);
+			self.copy_plane(PlaneCopy { source, source_rect: rect, target, target_rect, is_linear: false }, is_main_aspect, is_stencil);
 		}
 		if is_pass_closed {
 			self.remember_resolve(descriptor);
@@ -515,6 +527,7 @@ impl DeviceState {
 	/// 판의 네모를 텍스처로 옮기기. (판 밖은 옮기지 않는다)
 	//==============================================================================
 	pub(crate) fn copy_target(&mut self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
+		let is_screen = source.is_none();
 		let Some(source) = self.find_source_attachment(source, Some(0)) else {
 			return;
 		};
@@ -535,6 +548,7 @@ impl DeviceState {
 				return;
 			}
 		}
+		let source_rect = if is_screen { flip_edge_rect(source_rect, source.size[1]) } else { source_rect };
 		self.copy_plane(PlaneCopy { source, source_rect, target, target_rect, is_linear: false }, true, false);
 	}
 
@@ -564,9 +578,11 @@ impl DeviceState {
 			return Err(format!("GraphicsDevice::read_target: {:?} 의 판을 {:?} 의 바이트로는 읽지 못합니다.", attachment.format, format));
 		}
 		// 판 밖의 자리는 그대로 둔다.
-		let Some([clipped_left, clipped_bottom, clipped_width, clipped_height]) = crate::pass::clip_rect(rect, attachment.size) else {
+		let Some([clipped_left, clipped_bottom, clipped_width, clipped_height]) = clip_rect(rect, attachment.size) else {
 			return Ok(());
 		};
+		let is_screen = source.is_none();
+		let first_row = if is_screen { flip_clipped_rect([clipped_left, clipped_bottom, clipped_width, clipped_height], attachment.size[1])[1] } else { clipped_bottom };
 		self.mark_plane_used(&attachment);
 		let stored_format = if attachment.format == TextureFormat::Rgb8Unorm { TextureFormat::Rgba8Unorm } else if attachment.format == TextureFormat::Rgb16Float { TextureFormat::Rgba16Float } else { attachment.format };
 		let stored_row_byte_count = stored_format.compute_row_byte_count(clipped_width);
@@ -575,7 +591,7 @@ impl DeviceState {
 		// SAFETY: 네모를 판 안으로 잘랐고 버퍼의 크기가 그 바이트와 같다.
 		autoreleasepool(|_| unsafe {
 			self.commands.open_main_blit().copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-				&attachment.texture, attachment.slice as usize, attachment.level as usize, new_origin(clipped_left, clipped_bottom, attachment.depth_plane), new_size(clipped_width, clipped_height), &chunk.buffer, 0, stored_row_byte_count, stored_byte_count,
+				&attachment.texture, attachment.slice as usize, attachment.level as usize, new_origin(clipped_left, first_row, attachment.depth_plane), new_size(clipped_width, clipped_height), &chunk.buffer, 0, stored_row_byte_count, stored_byte_count,
 			);
 		});
 		let serial = self.submit_commands();
@@ -585,6 +601,7 @@ impl DeviceState {
 		let (skipped_left, skipped_bottom) = ((clipped_left as i32 - left) as usize, (clipped_bottom as i32 - bottom) as usize);
 		let texel_byte_count = format.read_block_size().2 as usize;
 		for (row_index, stored_row) in stored_bytes.chunks_exact(stored_row_byte_count).enumerate() {
+			let row_index = if is_screen { clipped_height as usize - 1 - row_index } else { row_index };
 			let start = (row_index + skipped_bottom) * row_byte_count + skipped_left * texel_byte_count;
 			convert_read(attachment.format, stored_row, format, &mut bytes[start..start + clipped_width as usize * texel_byte_count]);
 		}
