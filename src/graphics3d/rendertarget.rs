@@ -27,7 +27,7 @@
 //==============================================================================
 use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::graphic::{GlTexture, Graphic};
-use crate::core::graphicsdevice::{gldevice, BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{gldevice, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, WrapMode, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use crate::core::image::Image;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::graphics3d::{read_framebuffer_binding, GlFramebuffer, GlRenderbuffer};
@@ -375,25 +375,19 @@ impl RenderTarget {
 			return;
 		};
 		let previous_framebuffer = read_framebuffer_binding(gl);
-		let rect = [0, 0, state.width, state.height];
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(multisample_framebuffer));
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, state.framebuffer);
-			let color_descriptor = BlitDescriptor::new_color(Some(multisample_framebuffer), rect, state.framebuffer, rect);
-			for attachment_index in 0..state.color_attachment_count {
-				gl.blit_device_target(&BlitDescriptor { source_attachment_index: attachment_index, target_attachment_index: attachment_index, ..color_descriptor });
-			}
-			if state.depth_texture.is_some() {
-				gl.blit_device_target(&BlitDescriptor::new_depth(Some(multisample_framebuffer), rect, state.framebuffer, rect, state.use_stencil));
-			}
-			if self.is_multisample_discarded_after_resolve && !is_attachment_kept && gl.is_invalidate_framebuffer_supported() {
-				// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
-				let mut attachment_list: Vec<u32> = (0..state.color_attachment_count).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index as u32).collect();
-				if state.depth_texture.is_some() {
-					attachment_list.push(if state.use_stencil { glow::DEPTH_STENCIL_ATTACHMENT } else { glow::DEPTH_ATTACHMENT });
-				}
-				gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &attachment_list);
-			}
+			// 푼 것만 버린다. 깊이 텍스처 없이 멀티샘플 깊이를 쓰는 길(뒤에서 깊이만 따로 푸는 것)이 있어 깊이는 깊이 텍스처로 풀었을 때만 버린다. (원본 resolve 와 같게)
+			gl.resolve_device_target(&ResolveDescriptor {
+				source: multisample_framebuffer,
+				target: state.framebuffer,
+				size: [state.width as u32, state.height as u32],
+				color_attachment_mask: ((1u32 << state.color_attachment_count.min(MAXIMUM_COLOR_ATTACHMENT_COUNT)) - 1) as u8,
+				is_depth: state.depth_texture.is_some(),
+				is_stencil: state.depth_texture.is_some() && state.use_stencil,
+				is_source_discarded: self.is_multisample_discarded_after_resolve && !is_attachment_kept,
+			});
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 		}
 	}
@@ -1014,7 +1008,7 @@ impl RenderTargetState {
 				self.multisample_depth_renderbuffer = Some(gl.create_device_surface(&SurfaceDescriptor { label: "RenderTargetMultisampleDepth", format: multisample_depth_format, size, sample_count: sample_count as u32 })?);
 			}
 			let color_list: Vec<Option<RenderTargetAttachment>> = self.multisample_color_renderbuffer_list.iter().map(|surface| Some(RenderTargetAttachment::Surface(*surface))).collect();
-			let multisample_framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "RenderTargetMultisample", colors: &color_list, depth_stencil: self.multisample_depth_renderbuffer.map(RenderTargetAttachment::Surface) })?;
+			let multisample_framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "RenderTargetMultisample", colors: &color_list, depth_stencil: self.multisample_depth_renderbuffer.map(RenderTargetAttachment::Surface), resolve_source: None })?;
 			self.multisample_framebuffer = Some(multisample_framebuffer);
 			// 받는 수를 물을 수 없는 데스크탑 GL 은 청한 수보다 크게 지을 수 있어 실제 수를 읽는다. (웹은 고른 수 그대로 짓는다)
 			#[cfg(not(target_arch = "wasm32"))]
@@ -1048,7 +1042,7 @@ impl RenderTargetState {
 			depth_attachment = Some(RenderTargetAttachment::Surface(depth_surface));
 		}
 		let color_list: Vec<Option<RenderTargetAttachment>> = self.color_texture_list.iter().map(|texture| Some(RenderTargetAttachment::new_plane(*texture))).collect();
-		self.framebuffer = Some(gl.create_device_render_target(&RenderTargetDescriptor { label: "RenderTarget", colors: &color_list, depth_stencil: depth_attachment })?);
+		self.framebuffer = Some(gl.create_device_render_target(&RenderTargetDescriptor { label: "RenderTarget", colors: &color_list, depth_stencil: depth_attachment, resolve_source: self.multisample_framebuffer })?);
 		self.width = width;
 		self.height = height;
 		Ok(())

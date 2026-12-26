@@ -733,6 +733,34 @@ impl GlDevice {
 	}
 
 	//==============================================================================
+	/// 멀티샘플 판을 통째로 풀기. (그 판의 패스가 열려 있으면 닫고 푼다, 두 판을 READ_FRAMEBUFFER 와 DRAW_FRAMEBUFFER 에 묶은 채 두고, 명시 길이 켠 가위를 끈다)
+	/// - 패스를 열 때 버리라고 한 붙임은 푼 뒤에 버린다.
+	//==============================================================================
+	pub(super) fn resolve_in_pass(&self, descriptor: &ResolveDescriptor) {
+		let discarded_attachment_list = {
+			let mut explicit_state = self.borrow_explicit_state();
+			let pass = &mut explicit_state.pass;
+			assert!(!pass.is_open || pass.target == Some(descriptor.source), "GraphicsDevice::resolve_target: 다른 판의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
+			pass.is_open.then(|| std::mem::take(&mut pass.discarded_attachment_list))
+		};
+		if discarded_attachment_list.is_some() {
+			self.close_pass();
+		}
+		self.release_explicit_scissor();
+		self.note_binding_changed(CHANGED_TARGET);
+		unsafe {
+			self.context.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(descriptor.source));
+			self.context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, descriptor.target);
+		}
+		self.resolve_bound_target(descriptor);
+		if let Some(discarded_attachment_list) = discarded_attachment_list.filter(|attachment_list| !attachment_list.is_empty() && self.is_invalidate_framebuffer_supported()) {
+			unsafe {
+				self.context.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &discarded_attachment_list);
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 묶인 판의 네모 비우기. (쓰기 마스크와 가위를 이 비우기의 것으로 걸고 그대로 둔다)
 	///
 	/// # 인자

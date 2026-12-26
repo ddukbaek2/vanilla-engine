@@ -87,7 +87,7 @@ fn create_texture(gl: &GlContext, shape: TextureShape) -> TextureHandle {
 fn create_target(gl: &GlContext, color_count: usize, has_depth_stencil: bool) -> RenderTargetHandle {
 	let colors: Vec<Option<RenderTargetAttachment>> = (0..color_count).map(|_| Some(RenderTargetAttachment::new_plane(create_texture(gl, TextureShape::Flat)))).collect();
 	let depth_stencil = has_depth_stencil.then(|| RenderTargetAttachment::Surface(gl.create_device_surface(&SurfaceDescriptor { label: "시험", format: TextureFormat::Depth24Stencil8, size: [4, 4], sample_count: 1 }).expect("표면")));
-	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil }).expect("판")
+	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil, resolve_source: None }).expect("판")
 }
 
 //==============================================================================

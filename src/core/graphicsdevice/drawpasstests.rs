@@ -178,7 +178,7 @@ fn create_target(gl: &GlContext, target_index: usize) -> (RenderTargetHandle, Ve
 		})
 		.collect();
 	let depth_stencil = matches!(target_index, FULL | SINGLE | MULTISAMPLE).then(|| RenderTargetAttachment::Surface(gl.create_device_surface(&SurfaceDescriptor { label, format: TextureFormat::Depth24Stencil8, size: [SIZE, SIZE], sample_count }).expect("표면")));
-	let target = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil }).expect("판");
+	let target = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil, resolve_source: None }).expect("판");
 	assert_eq!(gl.check_device_render_target(target), Ok(()));
 	(target, texture_list)
 }
@@ -695,7 +695,7 @@ fn bindings_and_deletes_match_opengl() {
 			}
 			let texture = stage.color_texture_table[RESOLVE][0];
 			gl.delete_device_render_target(stage.target_list[RESOLVE]);
-			stage.target_list[RESOLVE] = gl.create_device_render_target(&RenderTargetDescriptor { label: "Resolve", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).expect("판");
+			stage.target_list[RESOLVE] = gl.create_device_render_target(&RenderTargetDescriptor { label: "Resolve", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
 		}
 		// 묶인 정점 묶음과 유니폼 버퍼를 지우고 다시 짓는다.
 		gl.delete_device_vertex_input(stage.vertex_input_list[0]);
@@ -932,6 +932,11 @@ unsafe fn run_random_step(gl: &GlContext, stage: &mut Stage, sequence: &mut Numb
 				gl.set_device_uniform_buffer(3, stage.uniform_buffer, sequence.pick(&[None, Some((0, 16)), Some((256, 16))]));
 			}
 			23 => gl.set_device_constant_attribute(1, [sequence.read(5) as f32 * 0.25, 1.0, 0.5, 0.75]),
+			24 if sequence.read(3) == 0 => {
+				// 통째로 푼다. (가위가 걸려 있으면 하나씩 옮기는 길로 간다)
+				gl.resolve_device_target(&ResolveDescriptor::new_color(stage.target_list[MULTISAMPLE], Some(stage.target_list[RESOLVE]), [SIZE, SIZE]));
+				*target_index = RESOLVE;
+			}
 			24 => {
 				let source_index = sequence.pick(&[FULL, SINGLE, MULTISAMPLE]);
 				let shift = if source_index == MULTISAMPLE { 0 } else { sequence.read(4) as i32 };
@@ -1519,6 +1524,24 @@ impl GraphicsDevice for RecordingDevice {
 		self.inner.blit(descriptor);
 	}
 
+	fn resolve_target(&self, descriptor: &ResolveDescriptor) {
+		let is_pass_open = self.record.borrow().is_pass_open;
+		if is_pass_open {
+			let mut record = self.record.borrow_mut();
+			assert_eq!(record.open_target, Some(descriptor.source), "다른 판의 패스가 열린 채 풀었다");
+			let is_target_read = descriptor.target.and_then(|target| record.attachment_table.get(&target)).is_some_and(|texture_list| texture_list.iter().flatten().any(|texture| record.used_texture_set.contains(texture)));
+			assert!(!is_target_read, "연 패스가 읽은 텍스처에 풀었다");
+			record.is_pass_open = false;
+			record.open_target = None;
+			record.used_texture_set.clear();
+		}
+		else {
+			assert!(self.record.borrow().is_frame_open, "프레임 밖에서 풀었다");
+		}
+		self.note(format!("resolve_target {} 색 {:b}{}{}{}", if is_pass_open { "패스에서" } else { "패스 밖" }, descriptor.color_attachment_mask, if descriptor.is_depth { " 깊이" } else { "" }, if descriptor.is_stencil { " 스텐실" } else { "" }, if descriptor.is_source_discarded { " 버림" } else { "" }));
+		self.inner.resolve_target(descriptor);
+	}
+
 	fn copy_target_to_texture(&self, source: Option<RenderTargetHandle>, source_origin: [i32; 2], texture: TextureHandle, region: &TextureRegion) {
 		self.note_between_passes(String::from("copy_target_to_texture"));
 		self.inner.copy_target_to_texture(source, source_origin, texture, region);
@@ -1720,6 +1743,127 @@ fn opengl_style_vertices_build_late_and_edit_in_place() {
 	}
 	gl.end_device_frame();
 	assert_eq!(unsafe { glstatecache::tests::load_current_opengl().get_error() }, glow::NO_ERROR);
+}
+
+//==============================================================================
+/// 멀티샘플 판을 통째로 풀면 열린 패스를 닫지 않고 그 패스에서 풀고, 다른 판의 패스나 풀어 담을 판을 읽은 패스는 닫고 푼다.
+//==============================================================================
+#[test]
+fn resolves_end_the_open_pass() {
+	let (gl, record) = create_recorded();
+	let gl: &GlContext = &gl;
+	let stage = Stage::new(gl);
+	gl.end_device_frame();
+	gl.begin_device_frame([SIZE, SIZE]);
+	take_calls(&record);
+	let expect = |name: &str, expected: &[&str]| {
+		let call_list: Vec<String> = take_calls(&record).into_iter().filter(|call| !call.starts_with("set_")).collect();
+		assert_eq!(call_list, expected, "{}", name);
+	};
+	let (multisample, resolve) = (stage.target_list[MULTISAMPLE], stage.target_list[RESOLVE]);
+	let descriptor = ResolveDescriptor::new_color(multisample, Some(resolve), [SIZE, SIZE]);
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(multisample));
+		gl.clear(glow::COLOR_BUFFER_BIT);
+		stage.draw(gl, MULTISAMPLE, false, 0, false, 1);
+		gl.resolve_device_target(&ResolveDescriptor { is_source_discarded: true, ..descriptor });
+		expect("열린 패스", &["begin_pass Multisample [color0]", "draw 9", "resolve_target 패스에서 색 1 버림"]);
+		assert_eq!(gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), Some(resolve), "OpenGL 처럼 두 판이 묶인 채다");
+
+		// 이미 닫힌 판, 비우기만 적어 둔 판.
+		gl.resolve_device_target(&descriptor);
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(multisample));
+		gl.clear(glow::COLOR_BUFFER_BIT);
+		gl.resolve_device_target(&descriptor);
+		expect("닫힌 판과 비우기만 한 판", &["resolve_target 패스 밖 색 1", "begin_pass Multisample [color0]", "resolve_target 패스에서 색 1"]);
+
+		// 다른 판의 패스가 열려 있으면 그것을 닫는다.
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(stage.target_list[SINGLE]));
+		stage.draw(gl, SINGLE, false, 0, false, 1);
+		gl.resolve_device_target(&descriptor);
+		expect("다른 판의 패스", &["begin_pass Single []", "draw 9", "end_pass", "resolve_target 패스 밖 색 1"]);
+
+		// 앞서 푼 텍스처를 읽으며 이어 그린 패스에서는 풀지 않는다. (타일 GPU 는 읽는 동안 풀어 쓴다)
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(multisample));
+		gl.bind_texture(glow::TEXTURE_2D, Some(stage.color_texture_table[RESOLVE][0]));
+		stage.draw(gl, MULTISAMPLE, false, 0, false, 1);
+		gl.resolve_device_target(&descriptor);
+		expect("풀어 담을 판을 읽은 패스", &["begin_pass Multisample []", "draw 9", "end_pass", "resolve_target 패스 밖 색 1"]);
+
+		// 가위가 일부만 남기면 통째로 푸는 것이 아니다. 판보다 큰 가위는 걸리지 않는다.
+		gl.enable(glow::SCISSOR_TEST);
+		gl.scissor(2, 2, 5, 5);
+		gl.resolve_device_target(&descriptor);
+		gl.scissor(-1, 0, 30, 30);
+		gl.resolve_device_target(&descriptor);
+		expect("가위", &["blit", "resolve_target 패스 밖 색 1"]);
+		gl.disable(glow::SCISSOR_TEST);
+	}
+	gl.end_device_frame();
+	assert_eq!(unsafe { glstatecache::tests::load_current_opengl().get_error() }, glow::NO_ERROR);
+}
+
+//==============================================================================
+/// 엔진의 렌더 타깃(색 하나와 여럿, 깊이 텍스처, 스텐실)을 풀고, 버리고, 이어 그리고 다시 푼 것이 두 길에서 같다.
+//==============================================================================
+#[test]
+fn render_target_resolves_match_opengl() {
+	use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
+	let execute = |gl: &GlContext, options: RenderTargetOptions, is_discarded: bool| {
+		let stage = Stage::new(gl);
+		let size = SIZE as i32;
+		let mut render_target = RenderTarget::new(gl, size, size, true, Some(options)).expect("판");
+		assert!(render_target.get_sample_count() > 1);
+		render_target.set_multisample_discarded_after_resolve(is_discarded);
+		let mut result = Vec::new();
+		for step in 0..4 {
+			gl.begin_device_frame([SIZE, SIZE]);
+			render_target.bind(gl);
+			unsafe {
+				gl.enable(glow::DEPTH_TEST);
+				gl.enable(glow::STENCIL_TEST);
+				gl.stencil_func(glow::ALWAYS, 3 + step, 0xFF);
+				gl.stencil_op(glow::KEEP, glow::KEEP, glow::REPLACE);
+				gl.clear_color(0.1 * step as f32, 0.5, 0.25, 1.0);
+				gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+				stage.draw(gl, FULL, false, 0, step % 2 == 0, 1);
+				// 풀고 나서 같은 판에 이어 그린다. (버리지 않는 풀기로)
+				render_target.resolve_with_attachment_kept(gl, true);
+				assert_eq!(gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), render_target.get_framebuffer(), "앞의 판으로 돌아온다");
+				gl.bind_texture(glow::TEXTURE_2D, if step % 2 == 1 { render_target.get_color_texture(0) } else { Some(stage.plane_texture_list[1]) });
+				gl.uniform_2_f32(gl.find_device_uniform(stage.program_list[0], "shift").as_ref(), 0.2, 0.1 * step as f32);
+				stage.draw(gl, FULL, false, 0, false, 1);
+				gl.disable(glow::DEPTH_TEST);
+				gl.disable(glow::STENCIL_TEST);
+			}
+			render_target.resolve(gl);
+			for attachment_index in 0..options.color_attachment_count {
+				result.push(render_target.read_pixels(gl, attachment_index).2);
+			}
+			if options.use_depth_texture {
+				// 푼 깊이 텍스처를 색으로 그려 읽는다.
+				unsafe {
+					gl.bind_framebuffer(glow::FRAMEBUFFER, Some(stage.target_list[SINGLE]));
+					gl.bind_texture(glow::TEXTURE_2D, render_target.get_depth_texture());
+					stage.draw(gl, SINGLE, false, 1, false, 1);
+				}
+				result.push(read_middle(gl, ReadSource::Target(Some(stage.target_list[SINGLE])), 0, [0, 0, size, size]));
+			}
+			gl.end_device_frame();
+		}
+		render_target.destroy(gl);
+		assert_eq!(unsafe { glstatecache::tests::load_current_opengl().get_error() }, glow::NO_ERROR);
+		result
+	};
+	for (color_attachment_count, use_depth_texture, use_stencil) in [(1, false, false), (3, false, true), (3, true, false), (1, true, true)] {
+		for is_discarded in [false, true] {
+			let options = RenderTargetOptions { color_attachment_count, use_depth_texture, use_stencil, sample_count: 4, depth_bits: 24, ..RenderTargetOptions::default() };
+			let direct = execute(&create_direct(), options, is_discarded);
+			let installed = execute(&create_installed(), options, is_discarded);
+			assert!(direct.iter().any(|bytes| bytes.iter().any(|byte| *byte != bytes[0])), "그린 것이 있다");
+			assert!(direct == installed, "색 {} 깊이 텍스처 {} 스텐실 {} 버림 {}", color_attachment_count, use_depth_texture, use_stencil, is_discarded);
+		}
+	}
 }
 
 //==============================================================================

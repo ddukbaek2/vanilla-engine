@@ -60,7 +60,7 @@ pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<GlContext>> 
 pub(crate) fn read_texture_pixels(gl: &GlContext, texture: GlTexture, width: u32, height: u32) -> Option<Vec<u8>> {
 	let mut pixels = vec![0u8; width as usize * height as usize * 4];
 	let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
-	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "TextureRead", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).ok()?;
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "TextureRead", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).ok()?;
 	let is_complete = gl.check_device_render_target(framebuffer).is_ok();
 	let mut is_read = false;
 	unsafe {

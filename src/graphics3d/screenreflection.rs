@@ -1023,7 +1023,7 @@ impl ScreenReflectionEffect {
 				..TextureDescriptor::new_plane("ScreenReflection", format, [width as u32, height as u32], sampler)
 			})
 			.ok()?;
-		let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenReflection", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }) else {
+		let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenReflection", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }) else {
 			gl.delete_device_texture(texture);
 			return None;
 		};

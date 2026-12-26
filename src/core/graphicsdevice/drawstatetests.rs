@@ -42,7 +42,7 @@ fn check_state(gl: &GlContext, name: &str) {
 fn create_target(gl: &GlContext, format_list: &[TextureFormat], sample_count: u32) -> GlFramebuffer {
 	let create_surface = |format: TextureFormat| RenderTargetAttachment::Surface(gl.create_device_surface(&SurfaceDescriptor { label: "시험", format, size: [4, 4], sample_count }).expect("표면"));
 	let colors: Vec<Option<RenderTargetAttachment>> = format_list.iter().map(|format| Some(create_surface(*format))).collect();
-	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil: Some(create_surface(TextureFormat::Depth24Stencil8)) }).expect("판");
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil: Some(create_surface(TextureFormat::Depth24Stencil8)), resolve_source: None }).expect("판");
 	assert_eq!(gl.check_device_render_target(framebuffer), Ok(()));
 	framebuffer
 }

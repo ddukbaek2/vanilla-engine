@@ -8,7 +8,7 @@
 //! - 엔진은 텍스처와 샘플러를 create_device_texture 같은 앞단 함수로 짓고 쓰고 지운다. (장치를 부르고, 장치가 바꾼 묶음을 상태 캐시에 알린다) tex_image_2d 같은 GL 함수는 게임이 쓴다.
 //!   버퍼와 정점 묶음(버텍스 어레이)도 create_device_buffer, create_device_vertex_input 같은 앞단 함수로 한다. buffer_data_u8_slice, vertex_attrib_pointer_f32 같은 GL 함수는 게임이 쓴다. (끼운 장치에서는 앞단이 장치의 버퍼와 정점 묶음으로 옮긴다)
 //!   셰이더 프로그램도 create_device_program 같은 앞단 함수로 짓고 묻고 지운다. (ShaderProgram 과 ShaderWarmer 가 부른다) create_shader, link_program 같은 GL 함수는 게임이 쓴다.
-//!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
+//!   표면(렌더버퍼)과 렌더 판(프레임버퍼)도 create_device_surface, create_device_render_target 같은 앞단 함수로 짓고 고치고 지운다. 그리려고 판을 묶는 것은 아직 bind_framebuffer 다. 판의 복사와 읽기는 blit_device_target, copy_device_target_to_texture, read_device_target 이고, 멀티샘플 판을 통째로 푸는 것은 resolve_device_target 이다. framebuffer_texture_2d 같은 GL 함수로 판에 붙인 것을 바꾸면 장치가 그 판의 꼴을 잊고 다음부터 GL 에 묻는다.
 //! - 기기의 한도와 형식은 get_limits, read_format_support 로 장치에 묻는다. 엔진은 GL 의 확장 이름과 MAX_ 값을 직접 묻지 않는다. (게임이 부르는 supported_extensions, get_parameter_i32 는 그대로 있다)
 //! - 상태 함수(묶기, 켜고 끄기, 뷰포트, 가위, 섞기, 깊이, 면, 프로그램, 버텍스 어레이, 버퍼 묶기, 텍스처, 비우기 색, 픽셀 저장)는 이 파일에서 손으로 두어
 //!   상태 캐시를 거쳐 부른다. 게임이 부르는 이름까지 펼쳐지도록 상태 함수마다 #[inline] 을 단다. (빼면 한 번에 2 ~ 3 ns 늦어진다) 원본 WebGL2 에 없는 데스크탑 전용 상태 함수(glEnablei, glViewportArrayv 같은 것)는 부른 뒤 상태 캐시가 그 값을 잊는다.
@@ -26,7 +26,7 @@ use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUnif
 use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
 use crate::core::graphicsdevice::drawcontext::InstalledDevice;
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
-use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, BufferKind, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
+use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, BufferKind, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
 use glow::HasContext;
 
 mod generated;
@@ -401,20 +401,6 @@ impl GlContext {
 			}
 			DeviceRoute::Installed(installed_device) => {
 				installed_device.get_device().read_format_support(format)
-			}
-		}
-	}
-
-	//==============================================================================
-	/// 판의 내용을 버리는 invalidate_framebuffer 를 부를 수 있는지. (끼운 장치는 패스를 닫을 때의 StoreAction 으로 버리므로 늘 거짓)
-	//==============================================================================
-	pub(crate) fn is_invalidate_framebuffer_supported(&self) -> bool {
-		match self.get_route() {
-			DeviceRoute::OpenGl(device) => {
-				device.is_invalidate_framebuffer_supported()
-			}
-			DeviceRoute::Installed(_) => {
-				false
 			}
 		}
 	}
@@ -2585,6 +2571,53 @@ impl GlContext {
 					installed_device.get_device().blit(&BlitDescriptor { is_color, ..clipped_descriptor });
 				}
 				if descriptor.is_color && color_count > 1 {
+					installed::note_draw_buffers(self, descriptor.target, color_count);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 멀티샘플 판을 통째로 풀기. (크기가 같은 판에, OpenGL 의 풀기는 가위에 걸리므로 다 풀려면 가위를 끄고 부른다)
+	///
+	/// # 인자
+	/// - `descriptor`: 풀 것. (판이 None 이면 화면, 엔진 화면 판이 있으면 그것이다)
+	//==============================================================================
+	pub(crate) fn resolve_device_target(&self, descriptor: &ResolveDescriptor) {
+		self.resolve_exact_device_target(&ResolveDescriptor { target: descriptor.target.or_else(|| glstatecache::read_screen_framebuffer(self)), ..*descriptor });
+	}
+
+	//==============================================================================
+	/// 멀티샘플 판을 그대로 풀기. (엔진 화면 판으로 돌리지 않는다, 화면 판을 창에 낼 때 쓴다)
+	///
+	/// # 인자
+	/// - `descriptor`: 풀 것. (판이 None 이면 창)
+	//==============================================================================
+	pub(crate) fn resolve_exact_device_target(&self, descriptor: &ResolveDescriptor) {
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				self.bind_opengl_target(glow::READ_FRAMEBUFFER, Some(descriptor.source));
+				self.bind_opengl_target(glow::DRAW_FRAMEBUFFER, descriptor.target);
+				if let Some(color_count) = device.resolve_bound_target(descriptor) {
+					glstatecache::note_draw_buffers(self, Some(descriptor.target), GlDrawBufferList::new_enabled(color_count));
+				}
+			}
+			DeviceRoute::Installed(installed_device) => {
+				installed::bind_framebuffer(self, glow::READ_FRAMEBUFFER, Some(descriptor.source));
+				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, descriptor.target);
+				let color_count = installed_device.get_draw_context().read_color_count(descriptor.target);
+				let is_covered = installed::read_scissor(self).is_none_or(|[left, bottom, width, height]| left <= 0 && bottom <= 0 && left + width >= descriptor.size[0] as i32 && bottom + height >= descriptor.size[1] as i32);
+				let is_color_blocked = descriptor.color_attachment_mask != 0 && color_count <= 1 && glstatecache::read_draw_buffers(self).0[0] == glow::NONE;
+				if !is_covered || is_color_blocked {
+					// 가위가 일부만 남기거나 그릴 색 버퍼를 껐으면 통째로 푸는 것이 아니다. (GL 처럼 걸리게 하나씩 옮긴다)
+					for blit_descriptor in descriptor.list_blits() {
+						self.blit_exact_device_target(&blit_descriptor);
+					}
+					return;
+				}
+				installed_device.prepare_resolve(descriptor.source, descriptor.target);
+				installed_device.get_device().resolve_target(descriptor);
+				if descriptor.color_attachment_mask != 0 && color_count > 1 {
 					installed::note_draw_buffers(self, descriptor.target, color_count);
 				}
 			}

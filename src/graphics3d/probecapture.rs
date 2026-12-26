@@ -144,7 +144,7 @@ impl ProbeCaptureTarget {
 				return Err(error);
 			}
 		};
-		let framebuffer = match gl.create_device_render_target(&RenderTargetDescriptor { label: "ProbeCapture", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(depth_renderbuffer)) }) {
+		let framebuffer = match gl.create_device_render_target(&RenderTargetDescriptor { label: "ProbeCapture", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(depth_renderbuffer)), resolve_source: None }) {
 			Ok(framebuffer) => {
 				framebuffer
 			}

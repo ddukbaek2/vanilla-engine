@@ -2443,7 +2443,7 @@ impl ScreenOutline {
 	//==============================================================================
 	fn create_target_framebuffer(gl: &GlContext, label: &str, color_textures: &[GlTexture], depth_texture: Option<GlTexture>) -> Option<(GlFramebuffer, bool)> {
 		let colors: Vec<Option<RenderTargetAttachment>> = color_textures.iter().map(|color_texture| Some(RenderTargetAttachment::new_plane(*color_texture))).collect();
-		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil: depth_texture.map(RenderTargetAttachment::new_plane) }).ok()?;
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil: depth_texture.map(RenderTargetAttachment::new_plane), resolve_source: None }).ok()?;
 		Some((framebuffer, gl.check_device_render_target(framebuffer).is_ok()))
 	}
 

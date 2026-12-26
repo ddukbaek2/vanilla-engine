@@ -10,7 +10,7 @@ use crate::base::matrix4::Matrix4;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
 use crate::graphics3d::rendertarget::RenderTarget;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
 use crate::graphics3d::GlFramebuffer;
@@ -182,7 +182,7 @@ impl SubsurfaceScatteringPass {
 		let depth_texture = SubsurfaceScatteringPass::create_texture(gl, "ScatteringDepth", target, target.depth_format)?;
 		target.depth_texture = Some(depth_texture);
 		let colors = [irradiance_texture, albedo_texture].map(|texture| Some(RenderTargetAttachment::new_plane(texture)));
-		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Scattering", colors: &colors, depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)) })?;
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Scattering", colors: &colors, depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)), resolve_source: None })?;
 		target.framebuffer = Some(framebuffer);
 		target.is_complete = gl.check_device_render_target(framebuffer).is_ok();
 		Ok(())
@@ -239,8 +239,16 @@ impl SubsurfaceScatteringPass {
 			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_framebuffer());
 			crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, target.framebuffer);
-			let rect = [0, 0, target.width, target.height];
-			gl.blit_device_target(&BlitDescriptor::new_depth(scene_render_target.get_framebuffer(), rect, target.framebuffer, rect, scene_render_target.get_use_stencil()));
+			// 씬 판이 멀티샘플이면 푸는 것이고, 아니면 옮기는 것이다.
+			match scene_render_target.get_framebuffer().filter(|_| scene_render_target.get_sample_count() > 1) {
+				Some(scene_framebuffer) => {
+					gl.resolve_device_target(&ResolveDescriptor::new_depth(scene_framebuffer, target.framebuffer, [target.width as u32, target.height as u32], scene_render_target.get_use_stencil()));
+				}
+				None => {
+					let rect = [0, 0, target.width, target.height];
+					gl.blit_device_target(&BlitDescriptor::new_depth(scene_render_target.get_framebuffer(), rect, target.framebuffer, rect, scene_render_target.get_use_stencil()));
+				}
+			}
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, target.framebuffer);
 			gl.clear_buffer_f32_slice(glow::COLOR, 0, &CLEAR_VALUE);
 			gl.clear_buffer_f32_slice(glow::COLOR, 1, &CLEAR_VALUE);

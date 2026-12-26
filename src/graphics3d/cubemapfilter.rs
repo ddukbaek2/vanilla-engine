@@ -231,7 +231,7 @@ impl CubeMapFilter {
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext) -> Result<CubeMapFilter, String> {
 		// 그릴 면은 그리기마다 붙인다.
-		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "CubeMapFilter", colors: &[None], depth_stencil: None })?;
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "CubeMapFilter", colors: &[None], depth_stencil: None, resolve_source: None })?;
 		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
 		#[cfg(not(target_arch = "wasm32"))]
 		unsafe {

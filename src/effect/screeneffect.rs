@@ -1128,7 +1128,7 @@ fn create_render_target(gl: &GlContext, width: i32, height: i32, use_stencil: bo
 			}
 		}
 	}
-	match gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenEffect", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: stencil_renderbuffer.map(RenderTargetAttachment::Surface) }) {
+	match gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenEffect", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: stencil_renderbuffer.map(RenderTargetAttachment::Surface), resolve_source: None }) {
 		Ok(framebuffer) => {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);

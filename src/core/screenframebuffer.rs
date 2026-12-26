@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture, GlVertexArray};
-use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::ScreenMsaaResolvePath;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::core::shaderprogram::ShaderProgram;
@@ -65,7 +65,7 @@ impl ScreenResolveTarget {
 		let previous_draw_framebuffer = read_draw_framebuffer(gl);
 		let resolve_texture = create_color_texture(gl, self.color_format, self.screen_width, self.screen_height).ok()?;
 		self.resolve_texture = Some(resolve_texture);
-		let create_result = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenResolve", colors: &[Some(RenderTargetAttachment::new_plane(resolve_texture))], depth_stencil: None });
+		let create_result = gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenResolve", colors: &[Some(RenderTargetAttachment::new_plane(resolve_texture))], depth_stencil: None, resolve_source: self.screen_framebuffer });
 		let Ok(resolve_framebuffer) = create_result else {
 			self.destroy(gl);
 			return None;
@@ -324,24 +324,32 @@ impl ScreenFramebuffer {
 			return;
 		}
 		let rect = [0, 0, self.width, self.height];
+		let size = [self.width as u32, self.height as u32];
 		unsafe {
 			let is_scissor_test_enabled = crate::core::glstatecache::is_enabled(gl, glow::SCISSOR_TEST);
 			if is_scissor_test_enabled {
 				crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			}
-			let mut read_framebuffer = Some(framebuffer);
+			let mut resolved_framebuffer = None;
 			if self.resolve_path == ScreenMsaaResolvePath::TwoPass {
 				let resolve_framebuffer = self.resolve_target.borrow_mut().ensure_resolve_framebuffer(gl);
 				if let Some(resolve_framebuffer) = resolve_framebuffer {
 					crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 					crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-					gl.blit_device_target(&BlitDescriptor::new_color(Some(framebuffer), rect, Some(resolve_framebuffer), rect));
-					read_framebuffer = Some(resolve_framebuffer);
+					gl.resolve_device_target(&ResolveDescriptor::new_color(framebuffer, Some(resolve_framebuffer), size));
+					resolved_framebuffer = Some(resolve_framebuffer);
 				}
 			}
-			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, read_framebuffer);
+			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, resolved_framebuffer.or(Some(framebuffer)));
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, None);
-			gl.blit_exact_device_target(&BlitDescriptor::new_color(read_framebuffer, rect, None, rect));
+			match resolved_framebuffer {
+				Some(_) => {
+					gl.blit_exact_device_target(&BlitDescriptor::new_color(resolved_framebuffer, rect, None, rect));
+				}
+				None => {
+					gl.resolve_exact_device_target(&ResolveDescriptor::new_color(framebuffer, None, size));
+				}
+			}
 			crate::core::glstatecache::bind_exact_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 			if is_scissor_test_enabled {
 				crate::core::glstatecache::enable(gl, glow::SCISSOR_TEST);
@@ -389,7 +397,7 @@ impl ScreenFramebuffer {
 						Some(resolve_framebuffer) => {
 							crate::core::glstatecache::bind_exact_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 							crate::core::glstatecache::bind_exact_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(resolve_framebuffer));
-							gl.blit_device_target(&BlitDescriptor::new_color(Some(framebuffer), [0, 0, width, height], Some(resolve_framebuffer), [0, 0, width, height]));
+							gl.resolve_device_target(&ResolveDescriptor::new_color(framebuffer, Some(resolve_framebuffer), [width as u32, height as u32]));
 							resolve_target.resolve_texture
 						}
 						None => {
@@ -590,7 +598,7 @@ fn create_screen_framebuffer(gl: &GlContext, width: i32, height: i32, sample_cou
 		RenderTargetAttachment::new_plane(created_texture)
 	};
 	let depth_stencil_renderbuffer = gl.create_device_surface(&SurfaceDescriptor { label: "ScreenDepthStencil", format: TextureFormat::Depth24Stencil8, size, sample_count: surface_sample_count })?;
-	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Screen", colors: &[Some(color_attachment)], depth_stencil: Some(RenderTargetAttachment::Surface(depth_stencil_renderbuffer)) })?;
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Screen", colors: &[Some(color_attachment)], depth_stencil: Some(RenderTargetAttachment::Surface(depth_stencil_renderbuffer)), resolve_source: None })?;
 	let check_result = gl.check_device_render_target(framebuffer);
 	unsafe {
 		crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, previous_draw_framebuffer);

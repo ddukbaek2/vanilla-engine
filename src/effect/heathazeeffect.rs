@@ -325,7 +325,7 @@ impl Component for HeatHazeEffect {
 			return;
 		}
 
-		// 떠 오기. (GL 은 아래가 0 이라 텍스처 0 줄이 영역 아래쪽이다)
+		// 떠 오기. (GL 은 아래가 0 이라 텍스처 0 줄이 영역 아래쪽이다, 지금 그리는 판이 읽기에도 묶여 있다. 판을 말하면 상태 캐시가 읽기 묶음을 모르는 첫 프레임에 한 번 더 묶는다)
 		let capture_texture = match self.ensure_capture_texture(graphic.get_tracked_gl(), region_width, region_height) {
 			Some(capture_texture) => {
 				capture_texture

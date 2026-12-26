@@ -18,7 +18,7 @@ fn create_context() -> Rc<GlContext> {
 	glstatecache::attach(&gl);
 	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
 	let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("시험", TextureFormat::Rgba16Float, [512, 512], sampler)).expect("텍스처");
-	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).expect("판");
+	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
 	gl
 }
 

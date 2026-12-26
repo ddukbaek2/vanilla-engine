@@ -222,7 +222,7 @@ impl Stage {
 		let create_surface = |format: TextureFormat, sample_count: u32| RenderTargetAttachment::Surface(device.create_surface(&SurfaceDescriptor { label: "시험", format, size: [SIZE, SIZE], sample_count }).expect("표면"));
 		let create_target = |colors: Vec<RenderTargetAttachment>, depth_stencil: Option<RenderTargetAttachment>| {
 			let colors: Vec<Option<RenderTargetAttachment>> = colors.into_iter().map(Some).collect();
-			let target = device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil }).expect("판");
+			let target = device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil, resolve_source: None }).expect("판");
 			assert_eq!(device.check_render_target(target), Ok(()));
 			target
 		};
@@ -515,7 +515,7 @@ fn churn_resources(device: &dyn GraphicsDevice, stage: &Stage) {
 	let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::Repeat);
 	let texture = device.create_texture(&TextureDescriptor::new_target_plane("흔들기", TextureFormat::Rgba8Unorm, [4, 4], sampler)).expect("텍스처");
 	device.set_texture_sampler(texture, &SamplerDescriptor { is_magnify_linear: false, ..sampler });
-	let render_target = device.create_render_target(&RenderTargetDescriptor { label: "흔들기", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).expect("판");
+	let render_target = device.create_render_target(&RenderTargetDescriptor { label: "흔들기", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
 	assert_eq!(device.check_render_target(render_target), Ok(()));
 	let index_buffer = device.create_buffer(&BufferDescriptor::new_filled("흔들기", BufferKind::Index, BufferUpdate::Rarely, &[0; 12])).expect("색인");
 	let mut builder = VertexInputBuilder::new();
@@ -1175,7 +1175,7 @@ fn clears_ignore_previous_masks() {
 	// 정수 판. (색의 값을 정수로 채운다)
 	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
 	let integer_texture = device.create_texture(&TextureDescriptor::new_target_plane("정수", TextureFormat::Rg16Uint, [4, 4], sampler)).expect("정수 텍스처");
-	let integer_target = device.create_render_target(&RenderTargetDescriptor { label: "정수", colors: &[Some(RenderTargetAttachment::new_plane(integer_texture))], depth_stencil: None }).expect("정수 판");
+	let integer_target = device.create_render_target(&RenderTargetDescriptor { label: "정수", colors: &[Some(RenderTargetAttachment::new_plane(integer_texture))], depth_stencil: None, resolve_source: None }).expect("정수 판");
 	device.begin_pass(&create_pass(integer_target, CLEAR_ACTIONS, KEEP_ACTIONS, [513.0, 7.0, 0.0, 0.0]));
 	device.end_pass();
 	let mut texel = [0u8; 16];
@@ -1318,6 +1318,8 @@ fn misuse_ends_with_clear_errors() {
 	device.begin_pass(&pass);
 	assert_eq!(read_panic(&|| device.begin_pass(&pass)), "GraphicsDevice::begin_pass: '시험' 앞의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 	assert_eq!(read_panic(&|| device.end_frame().expect("닫기")), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
+	let resolve_descriptor = ResolveDescriptor::new_color(stage.get_target(TargetKind::Multisample), None, [16, 16]);
+	assert_eq!(read_panic(&|| device.resolve_target(&resolve_descriptor)), "GraphicsDevice::resolve_target: 다른 판의 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
 	assert_eq!(read_panic(&|| device.draw(&draw_call)), "GraphicsDevice::draw: 이 패스에서 고른 파이프라인이 없습니다. 패스를 열 때마다 set_pipeline 을 부릅니다.");
 	let state = RenderState { topology: Topology::Triangles, blend: None, color_write: [true; 4], color_attachment_mask: 1, cull: None, is_front_counter_clockwise: true, depth: None, stencil: None, depth_bias: None, is_alpha_to_coverage: false };
 	let choose = |program: ProgramHandle| device.set_pipeline(&PipelineDescriptor { program, vertex_layout: 0, state, target: TargetSignature::EMPTY });
@@ -1368,4 +1370,21 @@ fn only_requested_attachments_are_discarded() {
 	device.begin_pass(&PassDescriptor { target: None, stencil_actions: KEEP_ACTIONS, ..create_pass(RenderTargetHandle::from_index(std::num::NonZeroU32::MIN), discard, discard, [0.0; 4]) });
 	device.end_pass();
 	assert_eq!(fake_gl::take_invalidated_attachment_list(), [(glow::DRAW_FRAMEBUFFER, vec![glow::COLOR, glow::DEPTH])]);
+
+	// 멀티샘플 판을 풀 때는 버려도 된다고 한 때만, 푼 것만 버린다.
+	let [source, target] = [2, 3].map(|index| RenderTargetHandle::from_index(std::num::NonZeroU32::new(index).expect("번호")));
+	let descriptor = ResolveDescriptor { color_attachment_mask: 0b101, ..ResolveDescriptor::new_color(source, Some(target), [16, 16]) };
+	device.resolve_target(&ResolveDescriptor { is_depth: true, is_stencil: true, ..descriptor });
+	assert_eq!(fake_gl::take_invalidated_attachment_list(), []);
+	for (is_depth, is_stencil, depth_attachment) in [(false, false, None), (true, false, Some(glow::DEPTH_ATTACHMENT)), (false, true, Some(glow::STENCIL_ATTACHMENT)), (true, true, Some(glow::DEPTH_STENCIL_ATTACHMENT))] {
+		device.resolve_target(&ResolveDescriptor { is_depth, is_stencil, is_source_discarded: true, ..descriptor });
+		let expected: Vec<u32> = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT2].into_iter().chain(depth_attachment).collect();
+		assert_eq!(fake_gl::take_invalidated_attachment_list(), [(glow::READ_FRAMEBUFFER, expected)]);
+	}
+	// 열린 패스는 닫으면서 풀고, 패스를 열 때 버리라고 한 것은 푼 뒤에 버린다.
+	device.begin_pass(&create_pass(source, KEEP_ACTIONS, discard, [0.0; 4]));
+	device.resolve_target(&descriptor);
+	assert_eq!(fake_gl::take_invalidated_attachment_list(), [(glow::READ_FRAMEBUFFER, vec![glow::DEPTH_ATTACHMENT, glow::STENCIL_ATTACHMENT])]);
+	device.begin_pass(&create_pass(source, KEEP_ACTIONS, KEEP_ACTIONS, [0.0; 4]));
+	device.end_pass();
 }

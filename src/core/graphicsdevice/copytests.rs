@@ -55,7 +55,7 @@ fn create_plane(gl: &GlContext, format: TextureFormat, size: [u32; 2]) -> GlText
 //==============================================================================
 fn create_target(gl: &GlContext, colors: &[RenderTargetAttachment], depth_stencil: Option<RenderTargetAttachment>) -> GlFramebuffer {
 	let colors: Vec<Option<RenderTargetAttachment>> = colors.iter().copied().map(Some).collect();
-	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil }).expect("판");
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &colors, depth_stencil, resolve_source: None }).expect("판");
 	assert_eq!(gl.check_device_render_target(framebuffer), Ok(()));
 	framebuffer
 }
@@ -464,7 +464,7 @@ fn trait_calls_bind_their_targets() {
 	let gl = glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
 	let device: &dyn GraphicsDevice = gl.read_opengl_device("시험");
 	let texture_list = [0, 1].map(|_| device.create_texture(&TextureDescriptor::new_target_plane("시험", TextureFormat::Rgba8Unorm, [4, 4], NEAREST_SAMPLER)).expect("텍스처"));
-	let framebuffer_list = texture_list.map(|texture| device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).expect("판"));
+	let framebuffer_list = texture_list.map(|texture| device.create_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판"));
 	let raw = gl.read_opengl("raw");
 	unsafe {
 		raw.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer_list[0]));

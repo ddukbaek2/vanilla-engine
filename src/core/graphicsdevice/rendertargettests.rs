@@ -57,7 +57,7 @@ fn create_surface(gl: &GlContext, format: TextureFormat, sample_count: u32) -> S
 /// 판 짓기.
 //==============================================================================
 fn create_target(gl: &GlContext, colors: &[Option<RenderTargetAttachment>], depth_stencil: Option<RenderTargetAttachment>) -> GlFramebuffer {
-	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors, depth_stencil }).expect("판")
+	gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors, depth_stencil, resolve_source: None }).expect("판")
 }
 
 //==============================================================================
@@ -432,7 +432,7 @@ fn impossible_targets_end_with_clear_errors() {
 	let gl = create_context();
 	let color = Some(RenderTargetAttachment::new_plane(create_plane(&gl, TextureFormat::Rgba8Unorm, [4, 4])));
 	let depth = Some(RenderTargetAttachment::Surface(create_surface(&gl, TextureFormat::Depth24, 1)));
-	let create = |colors: &[Option<RenderTargetAttachment>], depth_stencil: Option<RenderTargetAttachment>| gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors, depth_stencil }).expect_err("지을 수 없다");
+	let create = |colors: &[Option<RenderTargetAttachment>], depth_stencil: Option<RenderTargetAttachment>| gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors, depth_stencil, resolve_source: None }).expect_err("지을 수 없다");
 	assert_eq!(create(&[], None), "GraphicsDevice::create_render_target: '시험' 에 붙일 것이 없습니다.");
 	assert_eq!(create(&[depth], None), "GraphicsDevice::create_render_target: '시험' 의 색 자리에 Depth24 을 붙일 수 없습니다.");
 	assert_eq!(create(&[color], color), "GraphicsDevice::create_render_target: '시험' 의 깊이 자리에 Rgba8Unorm 을 붙일 수 없습니다.");

@@ -3914,7 +3914,7 @@ impl Graphic {
 	//==============================================================================
 	fn create_offscreen_target(&self, framebuffer: Option<GlFramebuffer>, offscreen_format: OffscreenFormat, width: i32, height: i32) -> Result<OffscreenTarget, String> {
 		let texture = self.create_offscreen_texture("GraphicOffscreen", offscreen_format.get_texture_format(), width, height)?;
-		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOffscreen", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None })?;
+		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOffscreen", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None })?;
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
 		}
@@ -8385,7 +8385,7 @@ impl Graphic {
 		}
 		let texture = self.create_offscreen_texture("GraphicOpacityLayer", TextureFormat::Rgba8Unorm, viewport_width, viewport_height)?;
 		let stencil_renderbuffer = self.gl.create_device_surface(&SurfaceDescriptor { label: "GraphicOpacityLayerStencil", format: TextureFormat::Depth24Stencil8, size: [viewport_width as u32, viewport_height as u32], sample_count: 1 })?;
-		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOpacityLayer", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(stencil_renderbuffer)) })?;
+		let target_framebuffer = self.gl.create_device_render_target(&RenderTargetDescriptor { label: "GraphicOpacityLayer", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(stencil_renderbuffer)), resolve_source: None })?;
 		let check_result = self.gl.check_device_render_target(target_framebuffer);
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(&self.gl, glow::FRAMEBUFFER, framebuffer);
@@ -8966,7 +8966,7 @@ impl Graphic {
 			}
 			crate::core::glstatecache::pixel_store_i32(&self.gl, glow::PACK_ALIGNMENT, 1);
 			// 화소 하나를 받을 자리가 있으니 늘 된다. (GPU 를 기다리려고 읽어 값은 보지 않는다)
-			let _ = self.gl.read_device_target(ReadSource::Current, 0, [0, 0, 1, 1], TextureFormat::Rgba8Unorm, &mut pixel);
+			let _ = self.gl.read_device_target(ReadSource::Target(None), 0, [0, 0, 1, 1], TextureFormat::Rgba8Unorm, &mut pixel);
 			if previous_read_framebuffer.is_some() {
 				crate::core::glstatecache::bind_framebuffer(&self.gl, glow::READ_FRAMEBUFFER, previous_read_framebuffer);
 			}

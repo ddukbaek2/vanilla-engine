@@ -76,7 +76,7 @@ use crate::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use crate::graphics3d::{read_framebuffer_binding, read_texture_binding, GlFramebuffer, GlRenderbuffer};
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::core::graphic::GlTexture;
-use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, WrapMode};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SurfaceDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, WrapMode};
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::subsurfacescatteringpass::{read_subsurface_scattering_settings, SubsurfaceScatteringPass, SubsurfaceScatteringSettings};
 use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
@@ -3027,7 +3027,7 @@ impl PostProcessStack {
 					None
 				}
 			};
-			match gl.create_device_render_target(&RenderTargetDescriptor { label: "AfterPostProcess", colors: &[color_texture.map(RenderTargetAttachment::new_plane)], depth_stencil }) {
+			match gl.create_device_render_target(&RenderTargetDescriptor { label: "AfterPostProcess", colors: &[color_texture.map(RenderTargetAttachment::new_plane)], depth_stencil, resolve_source: None }) {
 				Ok(created_framebuffer) => {
 					framebuffer = Some(created_framebuffer);
 				}
@@ -3039,10 +3039,10 @@ impl PostProcessStack {
 			self.after_post_process_attachment.set(framebuffer.map(|_| attachment));
 		}
 		unsafe {
-			if let (Some(_), Some(framebuffer)) = (resolved_depth_renderbuffer, framebuffer) {
-				crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, scene_render_target.get_framebuffer());
+			if let (Some(_), Some(framebuffer), Some(scene_framebuffer)) = (resolved_depth_renderbuffer, framebuffer, scene_render_target.get_framebuffer()) {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(scene_framebuffer));
 				crate::core::glstatecache::bind_framebuffer(gl, glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-				gl.blit_device_target(&BlitDescriptor::new_depth(scene_render_target.get_framebuffer(), [0, 0, width, height], Some(framebuffer), [0, 0, width, height], self.use_stencil));
+				gl.resolve_device_target(&ResolveDescriptor::new_depth(scene_framebuffer, Some(framebuffer), [width as u32, height as u32], self.use_stencil));
 			}
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, framebuffer);
 		}
@@ -5772,7 +5772,7 @@ impl PostProcessStack {
 			let sampler = SamplerDescriptor::new(is_linear, MipmapFilter::None, WrapMode::ClampToEdge);
 			let descriptor = TextureDescriptor { is_storage_immutable: true, ..TextureDescriptor::new_target_plane("AmbientOcclusion", TextureFormat::Rgba8Unorm, [texture_width as u32, texture_height as u32], sampler) };
 			let texture = gl.create_device_texture(&descriptor).ok()?;
-			let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "AmbientOcclusion", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }) else {
+			let Ok(framebuffer) = gl.create_device_render_target(&RenderTargetDescriptor { label: "AmbientOcclusion", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }) else {
 				gl.delete_device_texture(texture);
 				is_complete = false;
 				return None;

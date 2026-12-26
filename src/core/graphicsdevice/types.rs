@@ -689,6 +689,10 @@ pub struct RenderTargetDescriptor<'a> {
 	pub colors: &'a [Option<RenderTargetAttachment>],
 	/// 깊이와 스텐실 판. (없으면 None)
 	pub depth_stencil: Option<RenderTargetAttachment>,
+	/// 이 판에 통째로 풀 멀티샘플 판. (미리 알리는 것이고, 없으면 None 이다)
+	/// - Metal 은 패스를 열 때 풀 텍스처를 정한다. 백엔드는 이 판을 지을 때 그 멀티샘플 판의 기억에 이 판을 적어 두고, 그 판의 패스를 열 때 resolveTexture 로 건다. 닫을 때 GraphicsDevice::resolve_target 이 오면 그 패스에서 풀고, 다른 판에 풀라고 하거나 이 판이 먼저 지워졌으면 빈 패스를 따로 연다.
+	/// - OpenGL 과 DirectX 12 는 풀 때 판을 정하므로 보지 않는다.
+	pub resolve_source: Option<RenderTargetHandle>,
 }
 
 //==============================================================================
@@ -1047,6 +1051,71 @@ impl BlitDescriptor {
 	//==============================================================================
 	pub const fn new_depth(source: Option<RenderTargetHandle>, source_rect: [i32; 4], target: Option<RenderTargetHandle>, target_rect: [i32; 4], is_stencil: bool) -> BlitDescriptor {
 		BlitDescriptor { is_color: false, is_depth: true, is_stencil, ..BlitDescriptor::new_color(source, source_rect, target, target_rect) }
+	}
+}
+
+//==============================================================================
+/// 멀티샘플 판을 통째로 풀기. (크기가 같고 멀티샘플이 아닌 판에, 일부만 풀거나 크기가 다르면 BlitDescriptor 다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveDescriptor {
+	/// 멀티샘플 판.
+	pub source: RenderTargetHandle,
+	/// 풀어 담을 판. (None 이면 화면)
+	pub target: Option<RenderTargetHandle>,
+	/// 두 판의 가로와 세로. (픽셀)
+	pub size: [u32; 2],
+	/// 풀 색 판의 비트. (0 번 비트가 0 번 색 판이고, 같은 번호의 색 판에 담는다. 색은 표본의 평균이다)
+	pub color_attachment_mask: u8,
+	/// 깊이를 푼다. (두 판의 형식이 같다, 표본 하나의 값이고 어느 표본인지는 장치가 정한다)
+	pub is_depth: bool,
+	/// 스텐실을 푼다. (깊이와 같다)
+	pub is_stencil: bool,
+	/// 푼 것을 원본에서 버려도 된다. (버린 뒤의 내용은 정해지지 않는다, 풀지 않은 것은 남는다)
+	pub is_source_discarded: bool,
+}
+
+impl ResolveDescriptor {
+	//==============================================================================
+	/// 첫 색 판만 풀고 원본을 남기기. (나머지 칸은 구조체 갱신 문법으로 바꾼다)
+	///
+	/// # 인자
+	/// - `source`: 멀티샘플 판.
+	/// - `target`: 풀어 담을 판. (None 이면 화면)
+	/// - `size`: 두 판의 가로와 세로. (픽셀)
+	///
+	/// # 돌려줌
+	/// 풀기.
+	//==============================================================================
+	pub const fn new_color(source: RenderTargetHandle, target: Option<RenderTargetHandle>, size: [u32; 2]) -> ResolveDescriptor {
+		ResolveDescriptor { source, target, size, color_attachment_mask: 1, is_depth: false, is_stencil: false, is_source_discarded: false }
+	}
+
+	//==============================================================================
+	/// 깊이만 풀고 원본을 남기기.
+	///
+	/// # 인자
+	/// - `source`: 멀티샘플 판.
+	/// - `target`: 풀어 담을 판.
+	/// - `size`: 두 판의 가로와 세로. (픽셀)
+	/// - `is_stencil`: 스텐실도 풀지. (두 판에 모두 있을 때)
+	///
+	/// # 돌려줌
+	/// 풀기.
+	//==============================================================================
+	pub const fn new_depth(source: RenderTargetHandle, target: Option<RenderTargetHandle>, size: [u32; 2], is_stencil: bool) -> ResolveDescriptor {
+		ResolveDescriptor { color_attachment_mask: 0, is_depth: true, is_stencil, ..ResolveDescriptor::new_color(source, target, size) }
+	}
+
+	//==============================================================================
+	/// 풀 것마다의 옮기기. (색 판 차례로 하나씩, 뒤에 깊이와 스텐실을 한 번에)
+	//==============================================================================
+	pub(crate) fn list_blits(&self) -> impl Iterator<Item = BlitDescriptor> + '_ {
+		let rect = [0, 0, self.size[0] as i32, self.size[1] as i32];
+		let color_descriptor = BlitDescriptor::new_color(Some(self.source), rect, self.target, rect);
+		let color_list = (0..MAXIMUM_COLOR_ATTACHMENT_COUNT).filter(|attachment_index| self.color_attachment_mask & (1 << attachment_index) != 0).map(move |attachment_index| BlitDescriptor { source_attachment_index: attachment_index, target_attachment_index: attachment_index, ..color_descriptor });
+		let depth_stencil = (self.is_depth || self.is_stencil).then_some(BlitDescriptor { is_color: false, is_depth: self.is_depth, is_stencil: self.is_stencil, ..color_descriptor });
+		color_list.chain(depth_stencil)
 	}
 }
 

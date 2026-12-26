@@ -6,6 +6,7 @@
 //!   - 다른 판에 그리거나 비울 때. (묶기만 하고 돌아오면 닫지 않는다)
 //!   - 이 패스의 그리기가 읽은 텍스처나 그리는 판에 붙은 텍스처에 쓸 때, 그리는 판과 그 붙임을 바꾸거나 지울 때.
 //!   - 옮기기, 읽기, 밉맵 짓기, 버퍼 되읽기, flush, 프레임 끝.
+//!   - 멀티샘플 판을 통째로 풀 때는 그 판의 패스를 end_pass 로 닫지 않고 resolve_target 이 닫는다. (Metal 은 패스를 닫으면서 푼다)
 //!   - 아직 읽지 않은 텍스처에 쓰는 것과 버퍼 쓰기와 유니폼 쓰기와 GPU 시간 재기는 패스를 끊지 않고 패스 안에서 부른다.
 //! - 판 전체를 막는 것 없이 비우면 적어 두었다가(PendingClear) 비우며 열기로 합친다. 가위나 마스크가 걸렸거나 이미 연 패스면 clear_rect 다. 적어 둔 것은 다른 판에 그리거나, 그 판을 읽거나 고치거나, 프레임이 끝날 때 패스를 열고 닫아 낸다.
 //! - 프레임은 플랫폼의 프레임 고리가 열고 닫는다. 그 밖에서 그리면(첫 프레임 앞의 init, 프레임 사이) 그 자리에서 열고, 그 프레임은 다음 프레임의 앞부분이 된다.
@@ -30,7 +31,7 @@
 //! end_frame                                화면의 패스를 열었으니 화면을 넘긴다
 //! ```
 //! - 패스를 열 때마다 쓰는 것을 모두 다시 넘긴다. 그 프로그램이 읽지 않는 유닛의 텍스처와, 비운 유닛의 None 도 넘어온다.
-//! - draw, clear_rect, set_* 는 늘 패스 안이다. blit, copy_target_to_texture, read_target, generate_mipmap, read_buffer, flush, wait_idle 은 늘 패스 밖이다. create_*, delete_*, write_texture, write_buffer, write_uniform, set_texture_sampler 는 둘 다다.
+//! - resolve_target 은 원본의 패스 안이거나 모든 패스 밖이다. draw, clear_rect, set_* 는 늘 패스 안이다. blit, copy_target_to_texture, read_target, generate_mipmap, read_buffer, flush, wait_idle 은 늘 패스 밖이다. create_*, delete_*, write_texture, write_buffer, write_uniform, set_texture_sampler 는 둘 다다.
 //! - 꼴이 다른 텍스처를 묶은 적이 있는 유닛(2D 와 큐브가 함께 묶이는 것은 GL 에서만 된다)은 그 프로그램의 샘플러가 읽는 꼴의 것만 넘긴다. (list_samplers 와 샘플러 유니폼에 쓴 유닛 번호로 안다, 그 꼴의 것이 없으면 None) 그 유닛을 읽지 않는 프로그램이면 마지막에 묶은 것이다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
@@ -1004,6 +1005,31 @@ impl InstalledDevice {
 		if pass.open_pass.is_some_and(|open_pass| open_pass.target == Some(target)) || pass.pending_clear.is_some_and(|pending_clear| pending_clear.target == Some(target)) {
 			self.settle_pass(&mut pass);
 		}
+	}
+
+	//==============================================================================
+	/// 멀티샘플 판을 통째로 풀 채비. (장치의 resolve_target 을 바로 이어 부른다)
+	/// - 그 판의 패스가 열려 있으면 닫지 않는다. 장치가 풀면서 닫는다. 비우기만 적어 둔 판이면 비우며 열어 그 패스에서 푼다.
+	/// - 연 패스가 풀어 담을 판의 텍스처를 읽었거나 다른 판의 패스면 먼저 닫는다.
+	///
+	/// # 인자
+	/// - `source`: 멀티샘플 판.
+	/// - `target`: 풀어 담을 판. (None 이면 화면)
+	//==============================================================================
+	pub(crate) fn prepare_resolve(&self, source: RenderTargetHandle, target: Option<RenderTargetHandle>) {
+		let draw_context = self.get_draw_context();
+		let mut pass = draw_context.pass.borrow_mut();
+		if pass.pending_clear.is_some_and(|pending_clear| pending_clear.target == Some(source)) {
+			self.open_pass(&mut pass, Some(source));
+		}
+		let is_target_read = draw_context.has_attachment(target, |attachment| matches!(attachment, RenderTargetAttachment::Texture(view) if pass.read_texture_set.contains(&view.texture)));
+		if pass.open_pass.is_some_and(|open_pass| open_pass.target == Some(source)) && !is_target_read {
+			pass.open_pass = None;
+			pass.read_texture_set.clear();
+			return;
+		}
+		self.settle_pass(&mut pass);
+		self.open_frame(&mut pass);
 	}
 
 	//==============================================================================

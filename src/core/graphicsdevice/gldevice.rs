@@ -837,7 +837,7 @@ impl GlDevice {
 	/// 판 버리기(glInvalidateFramebuffer)를 부를 수 있는지. (웹과 GL ES 3.0 은 늘, 데스크탑 GL 은 4.3 이나 GL_ARB_invalidate_subdata 가 있을 때)
 	/// - glow 는 싣지 못한 GL 함수를 부르면 멈추므로 데스크탑 GL 3.3, 4.1 에서는 부르지 않는다.
 	//==============================================================================
-	pub(crate) fn is_invalidate_framebuffer_supported(&self) -> bool {
+	pub(super) fn is_invalidate_framebuffer_supported(&self) -> bool {
 		#[cfg(target_arch = "wasm32")]
 		{
 			true
@@ -1917,6 +1917,36 @@ impl GlDevice {
 	}
 
 	//==============================================================================
+	/// 읽기에 묶인 멀티샘플 판을 그리기에 묶인 판에 통째로 풀기. (GlContext 의 앞단이 부른다, 묶음은 그대로 둔다, GL 의 가위에는 걸린다)
+	/// - 버려도 되면 푼 것만 버린다. 깊이를 뒤에서 따로 푸는 길이 있어, 풀지 않은 깊이는 남긴다.
+	///
+	/// # 인자
+	/// - `descriptor`: 풀 것. (원본이 READ_FRAMEBUFFER 에, 대상이 DRAW_FRAMEBUFFER 에 묶여 있어야 한다)
+	///
+	/// # 돌려줌
+	/// 대상이 그릴 색 버퍼를 고쳤으면, 되돌린 뒤 그리는 색 판의 수. (blit_bound_targets 와 같다)
+	//==============================================================================
+	pub(crate) fn resolve_bound_target(&self, descriptor: &ResolveDescriptor) -> Option<usize> {
+		let mut drawn_color_count = None;
+		for blit_descriptor in descriptor.list_blits() {
+			drawn_color_count = self.blit_bound_targets(&blit_descriptor).or(drawn_color_count);
+		}
+		if descriptor.is_source_discarded && self.is_invalidate_framebuffer_supported() {
+			let mut attachment_list: Vec<u32> = (0..MAXIMUM_COLOR_ATTACHMENT_COUNT as u32).filter(|attachment_index| descriptor.color_attachment_mask & (1 << attachment_index) != 0).map(|attachment_index| glow::COLOR_ATTACHMENT0 + attachment_index).collect();
+			attachment_list.extend(match (descriptor.is_depth, descriptor.is_stencil) {
+				(true, true) => Some(glow::DEPTH_STENCIL_ATTACHMENT),
+				(true, false) => Some(glow::DEPTH_ATTACHMENT),
+				(false, true) => Some(glow::STENCIL_ATTACHMENT),
+				(false, false) => None,
+			});
+			unsafe {
+				self.context.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &attachment_list);
+			}
+		}
+		drawn_color_count
+	}
+
+	//==============================================================================
 	/// 읽기에 묶인 판의 네모를 텍스처로 옮기기. (GlContext 의 앞단이 부른다, 텍스처는 활성 유닛에 묶은 채 둔다)
 	///
 	/// # 인자
@@ -2989,6 +3019,10 @@ impl GraphicsDevice for GlDevice {
 		self.blit_bound_targets(descriptor);
 	}
 
+	fn resolve_target(&self, descriptor: &ResolveDescriptor) {
+		self.resolve_in_pass(descriptor);
+	}
+
 	//==============================================================================
 	/// 판의 네모를 텍스처로 옮기기. (판을 READ_FRAMEBUFFER 에, 텍스처를 활성 유닛에 묶은 채 둔다)
 	//==============================================================================
@@ -3222,7 +3256,7 @@ mod tests {
 		let texture = gl.create_device_texture(&TextureDescriptor::new_plane("시험", TextureFormat::Rgba8Unorm, [2, 2], SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
 		assert!(gl.read_opengl_device("시험").borrow_texture_table().record_table.contains_key(&texture));
 		let surface = gl.create_device_surface(&SurfaceDescriptor { label: "시험", format: TextureFormat::Depth16, size: [2, 2], sample_count: 1 }).expect("표면");
-		let render_target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(surface)) }).expect("판");
+		let render_target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: Some(RenderTargetAttachment::Surface(surface)), resolve_source: None }).expect("판");
 		assert!(gl.read_opengl_device("시험").find_target_signature(render_target).is_some_and(|signature| signature.depth_stencil == Some(TextureFormat::Depth16)));
 		// 다시 잃으면 형식과 텍스처와 표면과 판의 기억을 비운다. 한도는 처음 값 그대로다.
 		GlContext::set_context_lost(true);

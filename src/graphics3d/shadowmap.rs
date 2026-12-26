@@ -586,7 +586,7 @@ pub(crate) fn create_depth_target_with_bits(gl: &crate::GlContext, width: i32, h
 	let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 	let sampler = SamplerDescriptor { compare: Some(CompareFunction::LessEqual), ..SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge) };
 	let depth_texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("ShadowDepth", depth_format, [width as u32, height as u32], sampler))?;
-	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Shadow", colors: &[], depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)) })?;
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "Shadow", colors: &[], depth_stencil: Some(RenderTargetAttachment::new_plane(depth_texture)), resolve_source: None })?;
 	unsafe {
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);

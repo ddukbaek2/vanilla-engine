@@ -194,7 +194,7 @@ pub trait GraphicsDevice {
 	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError>;
 
 	/// 프레임 닫기. (명령을 내고 화면을 넘긴다, 패스를 모두 닫은 뒤에 부른다)
-	/// - 그 프레임에 화면(target 이 None)의 패스를 연 적이 있을 때만 화면을 넘긴다. 크기가 바뀌어 앞단이 닫은 프레임이나, 그리지 않은 프레임이 빈 화면을 내지 않게 한다.
+	/// - 그 프레임에 화면(target 이 None)의 패스를 열었거나, 화면으로 옮기거나(blit) 푼(resolve_target) 적이 있을 때만 화면을 넘긴다. 크기가 바뀌어 앞단이 닫은 프레임이나, 그리지 않은 프레임이 빈 화면을 내지 않게 한다.
 	/// - OpenGL 은 화면을 넘기지 않는다. 창을 쥔 플랫폼이 넘긴다. (swap_buffers, 웹은 브라우저) 웹에서 지우기를 미룬 프로그램 가운데 링크가 끝난 것을 여기서 지운다. VANILLA_GL_STATE_CHECK=1 이면 쌓인 GL 오류를 표준 오류에 적는다.
 	/// - Metal 은 명령 버퍼에 presentDrawable 을 넣고 commit 하고, DirectX 12 는 ExecuteCommandLists 뒤에 Present 와 펜스의 Signal 을 부른다. 지운 자원의 메모리는 그 펜스가 지난 뒤에 놓는다.
 	fn end_frame(&self) -> Result<(), DeviceError>;
@@ -213,7 +213,7 @@ pub trait GraphicsDevice {
 	/// - OpenGL 은 상태가 남는 기계라, 걸린 것을 기억해 두고 새로 고른 것 가운데 다른 것만 건다.
 	fn begin_pass(&self, descriptor: &PassDescriptor);
 
-	/// 패스 닫기. (StoreAction::Discard 인 판의 내용은 정해지지 않는다)
+	/// 패스 닫기. (StoreAction::Discard 인 판의 내용은 정해지지 않는다, 멀티샘플 판을 풀면서 닫는 것은 resolve_target 이다)
 	/// - OpenGL 은 청한 판이 있고 기기가 지원할 때만 glInvalidateFramebuffer 를 부른다. 이 부르기가 오히려 느린 기기가 있어 장치가 스스로 정해 부르지 않는다.
 	fn end_pass(&self);
 
@@ -263,6 +263,14 @@ pub trait GraphicsDevice {
 	/// 판에서 판으로 옮기기. (가위와 쓰기 마스크에 걸리지 않는다)
 	/// - GL 의 blit 는 가위에 걸려, OpenGL 장치가 가위를 끄고 옮긴다.
 	fn blit(&self, descriptor: &BlitDescriptor);
+
+	/// 멀티샘플 판을 통째로 풀기. (가위와 쓰기 마스크에 걸리지 않는다)
+	/// - 원본의 패스가 열린 채로 부르면 그 패스를 닫으면서 푼다. end_pass 는 따로 오지 않고, 돌아오면 패스 밖이다. 패스를 열 때 버리라고 한 것(StoreAction::Discard)은 푼 뒤에 버린다. 열린 패스가 없으면 패스 밖의 일이고, 다른 판의 패스가 열린 채로는 부르지 않는다.
+	/// - 연 패스가 풀어 담을 판의 텍스처를 읽었으면 앞단이 패스를 먼저 닫는다. (타일 GPU 는 다른 타일이 읽는 동안 앞선 타일을 풀어 쓴다)
+	/// - OpenGL 은 색 판마다의 blit 과 깊이의 blit 이고, 버려도 되면 기기가 지원할 때만 invalidate 를 부른다.
+	/// - Metal 은 연 패스의 storeAction 을 미뤄 두었다가(MTLStoreActionUnknown) 여기서 푸는 것은 storeAndMultisampleResolve, 버려도 되면 multisampleResolve, 풀지 않는 것은 store 로 정하고 encoder 를 닫는다. 풀 텍스처는 패스를 열 때 걸려 있어야 하므로 RenderTargetDescriptor 의 resolve_source 로 미리 안다. 패스가 열려 있지 않거나 다른 판에 풀면 Load 로 연 빈 패스로 푼다. 깊이는 depthResolveFilter 를 sample0 으로 둔다.
+	/// - DirectX 12 는 ResolveSubresource 다. 깊이와 스텐실은 평균할 수 없어 ResolveSubresourceRegion 의 MIN 이나 첫 표본을 읽는 패스로 풀고, 버려도 되면 뒤에 DiscardResource 를 부른다.
+	fn resolve_target(&self, descriptor: &ResolveDescriptor);
 
 	/// 판의 네모를 텍스처로 옮기기. (첫 색 판에서, 가위에 걸리지 않는다, source 가 None 이면 화면, source_origin 은 원본의 왼쪽과 아래, region 이 큐브의 면이나 층, 밉 단계도 고른다)
 	/// - 판은 멀티샘플이 아니고, 판의 채널이 텍스처의 채널을 다 갖는다.

@@ -78,7 +78,7 @@ impl Stage {
 	fn new(gl: &GlContext) -> Stage {
 		let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
 		let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("시험", TextureFormat::Rgba8Unorm, [SIZE as u32, SIZE as u32], sampler)).expect("색 판");
-		let target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None }).expect("판");
+		let target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
 		let attribute_locations = [("vertexPosition", 0), ("vertexColor", 1), ("vertexShift", 2), ("vertexNumber", 3)];
 		let [program, number_program] = [VERTEX_SOURCE, NUMBER_VERTEX_SOURCE].map(|vertex_source| gl.create_device_program(&ProgramDescriptor { label: "시험", vertex_source, fragment_source: FRAGMENT_SOURCE, attribute_locations: &attribute_locations, uniform_blocks: &[], is_deferred: false }).expect("프로그램"));
 		unsafe {

@@ -765,7 +765,7 @@ impl BackdropBlurRenderer {
 			return Ok(*target);
 		}
 		let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("BackdropBlur", format, [width as u32, height as u32], LINEAR_SAMPLER))?;
-		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "BackdropBlur", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None })?;
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "BackdropBlur", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None })?;
 		let target = BackdropBlurTarget {
 			texture,
 			framebuffer,
