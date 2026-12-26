@@ -8,7 +8,7 @@ use objc2_metal::{MTLBlendFactor, MTLBlendOperation, MTLCompareFunction, MTLDevi
 use std::borrow::Cow;
 use vanilla::core::colorspace::ColorSpace;
 use vanilla::core::compressedtexture::CompressedTextureFormat;
-use vanilla::core::graphicsdevice::{BlendFactor, BlendOperation, FormatSupport, TextureFormat, Topology, VertexFormat};
+use vanilla::graphicsdevice::{BlendFactor, BlendOperation, FormatSupport, TextureFormat, Topology, VertexFormat};
 use vanilla::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 
 /// 반 정밀도 실수의 1.

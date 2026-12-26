@@ -6,8 +6,8 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::ShaderTarget;
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::ShaderTarget;
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nvoid main() {\n\tgl_Position = vec4(vertexPosition, 0.0, 1.0);\n}\n";
 const FRAGMENT_SOURCE: &str = "#version 300 es\nprecision highp float;\nuniform vec4 mainColor;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = mainColor;\n}\n";

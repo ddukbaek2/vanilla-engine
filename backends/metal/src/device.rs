@@ -21,9 +21,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use vanilla::core::graphic::GlUniformLocation;
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::{ShaderComponent, ShaderPack, ShaderTarget};
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderPack, ShaderTarget};
+use vanilla::graphicsdevice::*;
 use vanilla::graphics3d::stencilstate::CompareFunction;
 
 // MTLCreateSystemDefaultDevice 는 CoreGraphics 가 붙어 있어야 장치를 준다. (Metal 의 설명)
@@ -335,7 +335,7 @@ const SCREEN_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth24Stencil8;
 /// # 예제
 /// ```rust,no_run
 /// use vanilla_metal::MetalDevice;
-/// use vanilla::core::graphicsdevice::GraphicsDevice;
+/// use vanilla::graphicsdevice::GraphicsDevice;
 ///
 /// let device = MetalDevice::new(Vec::new()).expect("Metal");
 /// println!("{} {}", device.get_name(), device.get_adapter_name());

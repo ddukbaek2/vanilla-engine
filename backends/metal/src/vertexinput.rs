@@ -5,7 +5,7 @@
 //==============================================================================
 use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
 use std::cell::Cell;
-use vanilla::core::graphicsdevice::{BufferDescriptor, BufferHandle, BufferUpdate, IndexFormat, VertexAttribute, VertexBufferLayout, VertexInputDescriptor};
+use vanilla::graphicsdevice::{BufferDescriptor, BufferHandle, BufferUpdate, IndexFormat, VertexAttribute, VertexBufferLayout, VertexInputDescriptor};
 
 /// 버퍼 하나의 기억.
 pub(crate) struct BufferRecord {

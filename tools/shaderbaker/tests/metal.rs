@@ -13,8 +13,8 @@ use shaderbaker::bake::{bake_pairs, BakeOption, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_hash_text, ShaderComponent, ShaderPackPair, ShaderTarget, FRAGMENT_STAGE, VERTEX_STAGE};
-use vanilla::core::graphicsdevice::UniformValue;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_hash_text, ShaderComponent, ShaderPackPair, ShaderTarget, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::UniformValue;
 
 /// 그림의 한 변. (metalcheck.swift 의 imageSize)
 const IMAGE_SIZE: i32 = 64;

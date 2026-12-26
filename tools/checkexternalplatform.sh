@@ -1,10 +1,14 @@
 #!/bin/bash
 #==============================================================================
-# 바깥 플랫폼 갈래의 컴파일과 의존 검사. (cfg vanilla_external_platform)
+# 바깥 플랫폼 갈래의 컴파일과 의존 검사(cfg vanilla_external_platform)와, 엔진 밖의 크레이트가 그래픽 장치를 끼우는 확인.
 # - 1. 바깥 cfg 로 윈도우 대상(x86_64-pc-windows-msvc)에 cargo check 가 오류 없이 끝나는지 본다.
 #      윈도우 대상은 데스크탑 윈도우 코드가 딸려 오기 쉬운 자리라 표본으로 쓴다. tls 기능은 C 컴파일러와 대상의 헤더가 필요해 끈다.
 # - 2. 바깥 cfg 로 cargo tree 를 돌려 데스크탑 의존(winit, glutin, gilrs, cpal, arboard, sys-locale, objc2, windows)이 없는지 본다.
 #      대상 셋(맥, 윈도우, 리눅스)에서 본다. cfg 를 주지 않은 맥에는 그 의존이 있어야 하고(검사가 헛돌지 않는지 보려는 것), 있으면 통과한다.
+# - 3, 4. 엔진의 작업 공간 밖에 있는 크레이트(tools/externalgraphicsdevice)가 공개된 이름만으로 그래픽 장치를 지어 끼우고 끝까지 도는지 본다. 장치는 부른 수를 세고 엔진의 빈 장치에 넘기는 것이라 GPU 를 쓰지 않는다.
+#      데스크탑 길(install_graphics_device)은 넷을 돌린다: 끼운 장치, 검사 장치를 겹친 것, 짓지 못해 OpenGL 로 물러서는 것, 환경 변수가 끼운 것을 이기는 것. 창은 숨긴다. (화면 서버가 없는 리눅스에서는 건너뛴다)
+#      바깥 플랫폼 길(PlatformGraphicSource::Device)은 창 없이 돈다.
+#      의존은 엔진의 Cargo.lock 을 베껴 그대로 쓴다. 지은 것은 target/externalgraphicsdevice 에 둔다.
 # - 쓰는 법: tools/checkexternalplatform.sh (저장소 어디서 불러도 된다. 하나라도 어긋나면 0 이 아닌 값으로 끝난다)
 #==============================================================================
 set -u
@@ -54,6 +58,51 @@ if [ -z "$PRESENT" ] || [ "$PRESENT" = "cargo-tree-failed" ]; then
 	FAILED=1
 else
 	echo "OK: cfg 를 주지 않은 맥에는 있다 ($PRESENT)"
+fi
+
+DEVICE_CRATE='tools/externalgraphicsdevice'
+DEVICE_TARGET='target/externalgraphicsdevice'
+DEVICE_PROGRAM="$DEVICE_TARGET/debug/externalgraphicsdevice"
+cp Cargo.lock "$DEVICE_CRATE/Cargo.lock"
+
+# 확인 크레이트를 짓는다. (cfg 를 고르는 설정을 받는다)
+build_device_crate() {
+	cargo build --manifest-path "$DEVICE_CRATE/Cargo.toml" --target-dir "$DEVICE_TARGET" --config "$1"
+}
+
+# 확인 크레이트를 한 번 돌린다. (이름, 인자, 앞에 줄 환경 변수들) 찍기 모드라 창이 숨고, 찍을 프레임은 끝난 뒤라 그림은 나오지 않는다.
+run_device_crate() {
+	local name="$1" mode="$2" output
+	shift 2
+	if output=$(env VANILLA_CAPTURE_PATH="$DEVICE_TARGET/unused.png" VANILLA_CAPTURE_FRAMES=100000 "$@" "$DEVICE_PROGRAM" $mode 2>&1) && echo "$output" | grep -q '^OK' && ! echo "$output" | grep -q '어긋남: '; then
+		echo "$name: $(echo "$output" | grep '^OK')"
+	else
+		echo "FAIL: $name"
+		echo "$output" | grep -v '찍기 진행' | tail -20
+		FAILED=1
+	fi
+}
+
+echo "== 3. 엔진 밖의 그래픽 장치 (install_graphics_device)"
+if [ "$(uname)" = "Linux" ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+	echo "건너뜀: 화면 서버가 없다"
+elif build_device_crate "$NORMAL_CONFIG"; then
+	run_device_crate "끼운 장치" install
+	run_device_crate "검사 장치를 겹친 것" install VANILLA_GRAPHICS_DEVICE_CHECK=1
+	run_device_crate "짓지 못한 장치" fail
+	run_device_crate "환경 변수" ignore VANILLA_GRAPHICS_DEVICE=opengl
+else
+	echo "FAIL: 데스크탑의 확인 크레이트를 짓지 못했다"
+	FAILED=1
+fi
+
+echo "== 4. 엔진 밖의 그래픽 장치 (PlatformGraphicSource::Device, cfg vanilla_external_platform)"
+if build_device_crate "$EXTERNAL_CONFIG"; then
+	run_device_crate "바깥 플랫폼의 장치" ""
+	run_device_crate "검사 장치를 겹친 것" "" VANILLA_GRAPHICS_DEVICE_CHECK=1
+else
+	echo "FAIL: 바깥 플랫폼의 확인 크레이트를 짓지 못했다"
+	FAILED=1
 fi
 
 if [ "$FAILED" -ne 0 ]; then

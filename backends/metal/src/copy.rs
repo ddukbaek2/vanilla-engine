@@ -10,7 +10,7 @@ use crate::quads::{CopyKind, CopySource};
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, TargetAttachment, TextureRecord};
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLCommandBuffer, MTLCommandEncoder, MTLLoadAction, MTLMultisampleDepthResolveFilter, MTLOrigin, MTLRenderPassDescriptor, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureType, MTLTextureUsage};
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::*;
 
 /// 앞 명령에 쌓인 올리기를 먼저 내는 바이트. (올리기가 몰려도 메모리가 끝없이 쌓이지 않게)
 const MAXIMUM_STAGED_BYTE_COUNT: usize = 64 * 1024 * 1024;

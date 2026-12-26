@@ -292,6 +292,13 @@ pub use crate::platform::service::{PlatformService, PlatformServiceError, Platfo
 pub use crate::platform::external::{ExternalPlatform, PlatformAssetFile, PlatformAssetSource, PlatformAudioRenderer, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase, StandardAssetSource};
 #[cfg(vanilla_external_platform)]
 pub use crate::platform::external::install_external_platform;
+// 그래픽 장치. (엔진 밖의 크레이트가 백엔드를 지을 때, 타입이 많아 뿌리에 펼치지 않고 모듈 하나로 둔다)
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::core::graphicsdevice;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::core::graphicsdevice::GraphicsDevice;
+#[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
+pub use crate::platform::desktop::{install_graphics_device, GraphicsDeviceRequest, NativeWindowHandle};
 #[cfg(target_os = "windows")]
 pub use crate::platform::service::gdk::{GdkPlatformService, GdkPlatformServiceOptions};
 #[cfg(not(target_arch = "wasm32"))]

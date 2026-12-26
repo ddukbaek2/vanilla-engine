@@ -13,8 +13,8 @@ mod cost {
 	use super::common::{create_metal, create_opengl};
 	use std::rc::Rc;
 	use vanilla::core::colorspace::ColorSpace;
-	use vanilla::core::graphicsdevice::create_installed_graphic;
-	use vanilla::core::graphicsdevice::gldevice::GlDevice;
+	use vanilla::graphicsdevice::installedgraphic::create_installed_graphic;
+	use vanilla::graphicsdevice::gldevice::GlDevice;
 	use vanilla::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 	use vanilla::*;
 

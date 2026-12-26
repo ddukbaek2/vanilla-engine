@@ -6,7 +6,7 @@
 //==============================================================================
 use crate::reflection::{count_locations, LinkedPair};
 use crate::spirv::{built_in, decoration, opcode, storage_class, Instruction, Module, ModuleIndex, SpirvType};
-use vanilla::core::graphicsdevice::shaderpack::{ShaderComponent, ShaderReflection, ShaderVariantKind, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderReflection, ShaderVariantKind, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
 
 /// 늘 정수 속성의 변형을 짓는 이름. (엔진의 스킨 메시가 관절 번호를 이 이름으로 잇는다)
 pub const JOINT_ATTRIBUTE_NAME: &str = "vertexJoints";

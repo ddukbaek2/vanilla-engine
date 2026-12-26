@@ -7,9 +7,9 @@ mod common;
 use common::painter::*;
 use common::*;
 use std::time::{Duration, Instant};
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget};
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget};
+use vanilla::graphicsdevice::*;
 use vanilla_metal::MetalDevice;
 
 /// 판의 한 변.

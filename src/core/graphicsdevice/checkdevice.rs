@@ -80,7 +80,7 @@ type Finding = (String, &'static str, String);
 //==============================================================================
 /// 검사 장치.
 //==============================================================================
-pub(crate) struct CheckDevice {
+pub struct CheckDevice {
 	inner: Box<dyn GraphicsDevice>,
 	memory: RefCell<CheckMemory>,
 	/// 어긋나면 바로 멈추는지.
@@ -94,8 +94,7 @@ impl CheckDevice {
 	/// # 인자
 	/// - `inner`: 감쌀 장치.
 	//==============================================================================
-	#[cfg_attr(not(test), allow(dead_code))]
-	pub(crate) fn new(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
+	pub fn new(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
 		CheckDevice::new_with_mode(inner, true)
 	}
 
@@ -105,7 +104,7 @@ impl CheckDevice {
 	/// # 인자
 	/// - `inner`: 감쌀 장치.
 	//==============================================================================
-	pub(crate) fn new_reporting(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
+	pub fn new_reporting(inner: Box<dyn GraphicsDevice>) -> CheckDevice {
 		CheckDevice::new_with_mode(inner, false)
 	}
 
@@ -1491,6 +1490,7 @@ impl GraphicsDevice for CheckDevice {
 	fn begin_frame(&self, screen_size: [u32; 2]) -> Result<(), DeviceError> {
 		const NAME: &str = "begin_frame";
 		self.expect(!self.borrow_memory().is_frame_open, NAME, || (String::from("프레임"), "앞 프레임을 닫지 않고 연다.", String::new()));
+		self.expect(!screen_size.contains(&0), NAME, || (String::from("프레임"), "화면의 크기가 0 이다.", format!("{:?}", screen_size)));
 		self.inner.begin_frame(screen_size)?;
 		let mut memory = self.borrow_memory();
 		memory.is_frame_open = true;

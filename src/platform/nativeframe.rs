@@ -11,8 +11,7 @@ use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
-use crate::core::graphicsdevice::checkdevice::CheckDevice;
-use crate::core::graphicsdevice::{gldevice, GraphicsDevice};
+use crate::core::graphicsdevice::{gldevice, CheckDevice, GraphicsDevice};
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::platform::external::PlatformTouchPhase;
 use std::time::Duration;
@@ -88,7 +87,7 @@ pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u3
 		}
 		None => {
 			if is_device_check_requested() {
-				eprintln!("Engine: VANILLA_GRAPHICS_DEVICE_CHECK 는 끼운 그래픽 장치에만 걸립니다. VANILLA_GRAPHICS_DEVICE 를 opengl-explicit 이나 null 로 함께 줍니다.");
+				eprintln!("Engine: VANILLA_GRAPHICS_DEVICE_CHECK 는 끼운 그래픽 장치에만 걸립니다. VANILLA_GRAPHICS_DEVICE 를 opengl-explicit 이나 null 로 함께 주거나, 끼운 장치로 돌립니다.");
 			}
 			Graphic::new(gl, preserve_drawing_buffer, color_space)
 		}
@@ -267,6 +266,7 @@ impl NativeFrame {
 
 	//==============================================================================
 	/// 끼운 그래픽 장치의 프레임 열기. (update_engine 앞에, OpenGL 이면 하는 일이 없다)
+	/// - 최소화해 크기가 0 인 창이면 앞의 크기로 연다. (InstalledDevice::begin_frame)
 	///
 	/// # 인자
 	/// - `engine_runner`: 엔진 실행자.
@@ -375,6 +375,10 @@ impl NativeFrame {
 			}
 		};
 		let gl = graphic.get_tracked_gl();
+		// 최소화한 창은 낼 화면이 없다. (끼운 장치에는 앞의 크기로 프레임을 열어 두었다)
+		if (screen_width <= 0 || screen_height <= 0) && !gl.is_opengl() {
+			return;
+		}
 		if self.render_scaler.is_none() {
 			match renderscaler::RenderScaler::new(gl) {
 				Ok(render_scaler) => {

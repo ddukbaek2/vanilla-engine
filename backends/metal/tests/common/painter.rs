@@ -5,7 +5,7 @@
 use super::{create_state, to_bytes};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::*;
 
 /// 정점 셰이더. (transform 은 배율 둘과 옮김 둘)
 pub const VERTEX_SOURCE: &str = "#version 300 es

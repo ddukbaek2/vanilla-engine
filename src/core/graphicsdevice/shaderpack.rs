@@ -2,7 +2,7 @@
 //! 구운 셰이더 꾸러미. (.shaderpack, 네이티브만)
 //! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 것(MSL, DXIL, SPIR-V)을 찾는다.
 //!   꾸러미는 tools/shaderbaker 가 굽는다. 찾기와 그 자리에서 굽기는 shaderpack/library.rs, 무엇을 구울지 적기는 shaderpack/record.rs 다.
-//! - 아직 밖에 열지 않은 자리다. (mod.rs 의 머리말)
+//! - 백엔드는 vanilla::graphicsdevice::shaderpack 으로 쓴다. 꾸러미를 쓰는 함수와 지은 셰이더를 적는 함수는 도구만 부르는 것이라 문서에 나오지 않는다.
 //!
 //! 파일의 꼴 (수는 모두 리틀 엔디언)
 //! ```text
@@ -72,14 +72,19 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub mod library;
+pub(crate) mod library;
+#[doc(hidden)]
 pub mod record;
 #[cfg(test)]
 mod tests;
 
+pub use library::ShaderPackLibrary;
+
 /// 꾸러미 파일의 표시. (글 파일로 다루다 줄바꿈이 바뀐 것도 여기서 드러난다)
+#[doc(hidden)]
 pub const SHADER_PACK_MARK: [u8; 8] = *b"VSPACK\r\n";
 /// 꾸러미 꼴의 판. (꼴이 바뀌면 올린다, 다른 판의 꾸러미는 다시 굽는다)
+#[doc(hidden)]
 pub const SHADER_PACK_VERSION: u32 = 2;
 /// 머리의 바이트. (표시, 판, 파일의 크기, 목록의 두 크기)
 const HEADER_BYTE_COUNT: usize = 28;
@@ -186,6 +191,7 @@ pub fn write_hash_text(hash: &SourceHash) -> String {
 /// # 돌려줌
 /// 파일 이름의 몸.
 //==============================================================================
+#[doc(hidden)]
 pub fn write_pair_file_name(vertex_hash: &SourceHash, fragment_hash: &SourceHash) -> String {
 	format!("{}-{}", &write_hash_text(vertex_hash)[..16], &write_hash_text(fragment_hash)[..16])
 }
@@ -200,6 +206,7 @@ pub fn write_pair_file_name(vertex_hash: &SourceHash, fragment_hash: &SourceHash
 /// # 돌려줌
 /// 쓰지 못했으면 경로를 담은 까닭.
 //==============================================================================
+#[doc(hidden)]
 pub fn write_whole_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 	static WRITE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 	let write_index = WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1056,6 +1063,7 @@ fn deflate_bytes(bytes: &[u8]) -> Vec<u8> {
 /// # 돌려줌
 /// 파일의 내용. (같은 짝이면 넘긴 차례가 달라도 바이트까지 같다)
 //==============================================================================
+#[doc(hidden)]
 pub fn write_shader_pack(tool: &str, pair_list: &[ShaderPackPair]) -> Vec<u8> {
 	let pair_table: BTreeMap<(SourceHash, SourceHash), &ShaderPackPair> = pair_list.iter().map(|pair| ((pair.vertex_hash, pair.fragment_hash), pair)).collect();
 	// 덩어리는 처음 쓰인 차례다. (내용이 같으면 하나를 나눠 쓴다)

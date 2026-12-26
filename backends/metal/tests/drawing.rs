@@ -6,7 +6,7 @@ mod common;
 
 use common::painter::*;
 use common::*;
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::*;
 use vanilla::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 
 /// 판의 한 변.

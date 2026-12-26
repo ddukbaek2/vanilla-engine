@@ -8,7 +8,7 @@ use shaderbaker::reflection::{link_stages, CompiledStage, LinkedPair};
 use shaderbaker::source::prepare_source;
 use shaderbaker::spirv::{decoration, opcode, storage_class, Module, ModuleIndex};
 use std::collections::{BTreeMap, HashSet};
-use vanilla::core::graphicsdevice::shaderpack::{ShaderComponent, ShaderLooseBlock, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{ShaderComponent, ShaderLooseBlock, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE, VERTEX_STAGE};
 
 const VERTEX_BYTES: &[u8] = include_bytes!("data/locations.vert.spv");
 const FRAGMENT_BYTES: &[u8] = include_bytes!("data/locations.frag.spv");

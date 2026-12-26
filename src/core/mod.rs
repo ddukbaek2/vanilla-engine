@@ -26,8 +26,7 @@ pub mod gamepadmanager;
 pub mod graphic;
 pub mod glcontext;
 pub(crate) mod glstatecache;
-// 그래픽 장치. (백엔드의 트레이트와 타입, OpenGL 장치, 아직 밖에 열지 않아 문서에 나오지 않는다)
-#[doc(hidden)]
+// 그래픽 장치. (백엔드의 트레이트와 타입, 검사 장치와 빈 장치, 게임은 vanilla::graphicsdevice 로 쓴다)
 pub mod graphicsdevice;
 pub mod gpumemorytracker;
 pub mod frameprofiler;

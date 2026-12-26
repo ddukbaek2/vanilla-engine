@@ -12,8 +12,8 @@ use shaderbaker::dxil::{check_link, find_part, has_hash, read_signature, INPUT_P
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Instant;
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget, ShaderVariantKind, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget, ShaderVariantKind, FRAGMENT_STAGE, POINT_CONSTANT_BINDING, POINT_CONSTANT_SPACE, VERTEX_STAGE};
 
 /// 관절 번호와 점의 크기를 고를 수 있는 정점 글.
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nin vec4 vertexJoints;\nin vec2 vertexMark;\nuniform vec2 offset;\nflat out int number;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition + vertexMark;\n\tnumber = gl_VertexID + gl_InstanceID;\n\tgl_Position = vec4(vertexPosition + offset * vertexJoints.x, vertexJoints.w, 1.0);\n}\n";

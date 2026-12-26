@@ -10,10 +10,10 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use vanilla::core::graphicsdevice::gldevice::GlDevice;
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::ShaderTarget;
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::gldevice::GlDevice;
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::ShaderTarget;
+use vanilla::graphicsdevice::*;
 use vanilla_metal::MetalDevice;
 
 #[link(name = "OpenGL", kind = "framework")]

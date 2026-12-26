@@ -1,6 +1,7 @@
 //==============================================================================
 //! 바깥 갈래의 몸. (cfg vanilla_external_platform 일 때 데스크탑 갈래 대신 들어간다)
 //! - 데스크탑, 웹과 같은 이름의 함수를 낸다. 몸은 끼워 둔 ExternalPlatform 하나에 묻는 것이 전부이고, 창에만 있는 일(커서, 제목, 창 크기, 클립보드)은 아무것도 하지 않는다.
+//! - 그래픽은 OpenGL 의 함수 주소나 플랫폼이 지은 그래픽 장치로 짓는다. (PlatformGraphicSource) 장치를 주면 프레임을 열 때 화면의 크기를 넘기고(begin_frame), 닫을 때(end_frame) 장치가 화면을 넘긴다. present_screen 은 그 뒤에 부른다.
 //! - 루프: 최대 FPS 차례 기다리기 → 사건 받기 → 게임에 알리기 → 엔진 프레임 → 화면 넘기기. 크기 맞추기와 입력 넣기, 화면 늘이기는 데스크탑과 같은 코드다. (platform/nativeframe.rs)
 //! - 끝: 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
 //!
@@ -107,7 +108,7 @@ pub(crate) fn prepare_graphic(engine: &Engine) -> Option<Graphic> {
 /// 플랫폼에 화면을 청해 그래픽 짓기.
 ///
 /// # 돌려줌
-/// 지은 그래픽. 끼운 플랫폼이 없거나, 플랫폼이 화면을 만들지 못했거나, OpenGL 3.3 코어가 아니면 Err(까닭 글).
+/// 지은 그래픽. 끼운 플랫폼이 없거나, 플랫폼이 화면을 만들지 못했거나, OpenGL 3.3 코어가 아니거나, 준 장치로 엔진의 기본 자원을 짓지 못하면 Err(까닭 글).
 //==============================================================================
 fn create_graphic(engine: &Engine) -> Result<Graphic, String> {
 	let engine_configuration = engine.get_engine_configuration();
@@ -134,6 +135,10 @@ fn create_graphic(engine: &Engine) -> Result<Graphic, String> {
 				glow::Context::from_loader_function_cstr(find_function)
 			};
 			nativeframe::create_graphic(gl, None, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
+		}
+		PlatformGraphicSource::Device(device) => {
+			let screen_state = read_screen_state().unwrap_or_default();
+			nativeframe::create_device_graphic(device, [screen_state.width, screen_state.height], engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
 		}
 	}
 }

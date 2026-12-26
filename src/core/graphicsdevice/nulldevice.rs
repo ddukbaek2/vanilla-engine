@@ -92,7 +92,7 @@ impl NullMemory {
 //==============================================================================
 /// 빈 장치.
 //==============================================================================
-pub(crate) struct NullDevice {
+pub struct NullDevice {
 	limits: DeviceLimits,
 	screen_signature: TargetSignature,
 	memory: RefCell<NullMemory>,
@@ -105,7 +105,7 @@ impl NullDevice {
 	/// # 인자
 	/// - `screen_sample_count`: 화면의 표본 수. (받는 수 가운데 이것을 넘지 않는 것, 2 보다 작으면 1)
 	//==============================================================================
-	pub(crate) fn new(screen_sample_count: u32) -> NullDevice {
+	pub fn new(screen_sample_count: u32) -> NullDevice {
 		let sample_count = SAMPLE_COUNT_LIST.into_iter().find(|sample_count| *sample_count <= screen_sample_count).unwrap_or(1);
 		let mut screen_signature = TargetSignature { depth_stencil: Some(TextureFormat::Depth24Stencil8), sample_count: sample_count as u8, ..TargetSignature::EMPTY };
 		screen_signature.colors[0] = Some(TextureFormat::Rgba8Unorm);

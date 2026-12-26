@@ -83,7 +83,7 @@ type UniformBlockChoice = (BufferHandle, Option<(usize, usize)>);
 pub(crate) struct InstalledDevice {
 	device: ManuallyDrop<Box<dyn GraphicsDevice>>,
 	draw_context: DrawContext,
-	/// 화면의 가로와 세로. (픽셀, 프레임 밖에서 여는 프레임에 쓴다)
+	/// 화면의 가로와 세로. (픽셀, 1 이상, 프레임 밖에서 여는 프레임에 쓴다)
 	screen_size: Cell<[u32; 2]>,
 	thread_serial: u64,
 }
@@ -104,7 +104,7 @@ impl InstalledDevice {
 	//==============================================================================
 	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	pub(crate) fn new(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> InstalledDevice {
-		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size), thread_serial: glstatecache::ensure_thread_serial() }
+		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size.map(|length| length.max(1))), thread_serial: glstatecache::ensure_thread_serial() }
 	}
 
 	//==============================================================================
@@ -907,12 +907,14 @@ impl InstalledDevice {
 	//==============================================================================
 	/// 프레임 열기. (플랫폼의 프레임 고리가 프레임 머리에 부른다)
 	/// - 앞서 프레임 밖에서 그려 이미 열려 있으면 그대로 잇는다. 화면 크기가 그 프레임과 다르면 닫고 새 크기로 연다.
+	/// - 크기가 0 이면(최소화한 창) 앞의 크기로 연다. 어느 장치도 크기가 0 인 화면 판을 짓지 못하고, 프레임을 열지 않으면 게임이 다른 판에 그리는 명령이 끝나지 않고 쌓인다.
 	///
 	/// # 인자
 	/// - `screen_size`: 화면의 가로와 세로. (픽셀)
 	//==============================================================================
 	pub(crate) fn begin_frame(&self, screen_size: [u32; 2]) {
 		let mut pass = self.get_draw_context().pass.borrow_mut();
+		let screen_size = if screen_size.contains(&0) { self.screen_size.get() } else { screen_size };
 		self.screen_size.set(screen_size);
 		if pass.frame_size.is_some_and(|frame_size| frame_size != screen_size) {
 			self.close_frame(&mut pass);

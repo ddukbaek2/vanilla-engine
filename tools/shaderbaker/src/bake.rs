@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
 
 //==============================================================================
 /// 구울 짝 하나.

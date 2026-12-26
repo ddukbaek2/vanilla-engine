@@ -3,7 +3,7 @@
 //! - GlContext 가 장치 하나를 든다. 엔진은 한도와 형식을 GlContext::get_limits, GlContext::read_format_support 로 묻고, 기기에 묻는 GL 은 gldevice.rs 에만 있다.
 //! - OpenGL 장치는 열거의 갈래(DeviceSlot)로 바로 부른다. 가상 호출이 없다. 끼운 장치(네이티브만)는 앞단(drawcontext.rs)이 GL 식의 호출을 모아 이 트레이트로 부른다. 부르는 차례의 약속과 한 프레임의 보기는 그 파일 머리에 있다.
 //! - 여기와 types.rs 의 설명이 백엔드와 앞단 사이의 약속이다. 검사 장치(checkdevice.rs)가 아무 장치나 감싸 그것을 지키는지 본다. 빈 장치(nulldevice.rs)는 GPU 없이 답만 한다.
-//! - 아직 밖에 열지 않은 자리다. 문서와 API 자료에 나오지 않고, 이름과 꼴이 바뀔 수 있다.
+//! - 게임과 백엔드 크레이트는 vanilla::graphicsdevice 로 쓴다. OpenGL 장치(gldevice.rs)와 앞단은 엔진 안의 것이라 문서에 나오지 않는다.
 //==============================================================================
 /// 안의 장치에 그대로 넘기는 함수들. (감싸는 장치를 짓는 시험이 쓴다)
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -32,10 +32,13 @@ pub(crate) mod drawcontext;
 mod drawcontexttests;
 #[cfg(all(test, target_os = "macos"))]
 mod drawpasstests;
+#[doc(hidden)]
 pub mod gldevice;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod installedgraphic;
 pub(crate) mod glrenderstate;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(vanilla_external_platform, allow(dead_code))] // 바깥 플랫폼이 이 장치를 고르는 길은 아직 없다.
 pub(crate) mod nulldevice;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod nulldevicetests;
@@ -57,6 +60,10 @@ mod timertests;
 mod vertexmemorytests;
 pub mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use checkdevice::CheckDevice;
+#[cfg(not(target_arch = "wasm32"))]
+pub use nulldevice::NullDevice;
 pub use types::*;
 
 //==============================================================================
@@ -200,13 +207,13 @@ pub trait GraphicsDevice {
 
 	/// 유니폼의 자리 찾기. (셰이더가 쓰지 않으면 None)
 	/// - Metal 과 DirectX 12 의 백엔드는 되비추기 자료에서 찾은 유니폼의 번호를 자리에 담는다. (느슨한 유니폼을 모은 블록 안의 시작 자리와 타입, 샘플러면 텍스처 유닛을 적어 둘 칸)
-	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<crate::core::graphic::GlUniformLocation>;
+	fn find_uniform(&self, program: ProgramHandle, name: &str) -> Option<UniformLocationHandle>;
 
 	/// 유니폼 하나 쓰기. (다음 그리기부터 듣는다, 패스 안에서도 밖에서도 된다, 프로그램이 쓰는 중이 아니어도 되고 값은 다시 쓸 때까지 그 프로그램에 남는다)
 	/// - OpenGL 은 쓰는 중이 아니면 그 프로그램을 쓰게 하고 그대로 둔다. 연 패스의 프로그램은 다음 그리기 앞에 되돌린다.
 	/// - 값의 타입과 성분 수는 셰이더의 선언과 같다. (bool 은 실수와 두 정수 모두 된다, 다르면 쓰이지 않는다. 부호 없는 정수에 Int 를 주는 것도 다른 것이다) 배열을 넘는 원소는 버린다.
 	/// - Metal 과 DirectX 12 의 백엔드는 프로그램마다의 그림자 블록에 적고, 바뀐 블록을 다음 그리기 앞에 유니폼 고리에 올린다. 앞서 맡긴 그리기는 쓰기 전의 값을 읽는다.
-	fn write_uniform(&self, program: ProgramHandle, location: &crate::core::graphic::GlUniformLocation, value: UniformValue);
+	fn write_uniform(&self, program: ProgramHandle, location: &UniformLocationHandle, value: UniformValue);
 
 	/// 프로그램 지우기. (짓는 중이어도, 쓰는 중이어도 된다. 이름은 바로 죽고, 짓던 것과 앞서 맡긴 그리기가 읽는 것은 백엔드가 뒤에 놓는다)
 	fn delete_program(&self, program: ProgramHandle);
@@ -346,21 +353,4 @@ pub trait GraphicsDevice {
 	/// 맡긴 명령이 모두 끝나기를 기다리기. (패스 밖에서, 장치를 버리거나 화면을 다시 지을 때 부른다)
 	/// - OpenGL 은 glFinish 다. Metal 은 마지막 명령 버퍼의 waitUntilCompleted, DirectX 12 는 마지막 펜스를 기다린다.
 	fn wait_idle(&self);
-}
-
-//==============================================================================
-/// 장치를 끼운 2D 그래픽 짓기. (창 없이 백엔드를 시험하는 크레이트가 쓴다, 게임이 쓰는 길은 플랫폼이 연다)
-/// - 프레임은 처음 그릴 때 앞단이 연다. 그림은 렌더 판에 그려 읽는다.
-///
-/// # 인자
-/// - `device`: 끼울 장치.
-/// - `screen_size`: 화면의 가로와 세로. (픽셀)
-/// - `color_space`: 3D 색 공간.
-///
-/// # 돌려줌
-/// 그래픽. 기본 셰이더나 자원을 짓지 못하면 까닭.
-//==============================================================================
-#[cfg(not(target_arch = "wasm32"))]
-pub fn create_installed_graphic(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2], color_space: crate::core::colorspace::ColorSpace) -> Result<crate::core::graphic::Graphic, String> {
-	crate::core::graphic::Graphic::new_with_context(crate::core::glcontext::GlContext::new_installed(device, screen_size), false, color_space)
 }

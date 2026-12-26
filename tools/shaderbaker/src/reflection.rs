@@ -8,10 +8,10 @@
 use crate::source::{restore_name, PreparedSource};
 use crate::spirv::{built_in, decoration, opcode, storage_class, Module, ModuleIndex, SpirvType, Variable};
 use std::collections::{HashMap, HashSet};
-use vanilla::core::graphicsdevice::shaderpack::{
+use vanilla::graphicsdevice::shaderpack::{
 	ShaderAttribute, ShaderComponent, ShaderFeatures, ShaderLooseBlock, ShaderOutput, ShaderReflection, ShaderSampler, ShaderUniform, ShaderUniformBlock, ShaderUniformPlace, ShaderValueType, FRAGMENT_STAGE, MAXIMUM_STAGE_SAMPLER_COUNT, VERTEX_STAGE,
 };
-use vanilla::core::graphicsdevice::TextureShape;
+use vanilla::graphicsdevice::TextureShape;
 
 /// glslang 이 느슨한 유니폼을 모은 블록의 이름.
 const GLSLANG_LOOSE_BLOCK_NAME: &str = "gl_DefaultUniformBlock";

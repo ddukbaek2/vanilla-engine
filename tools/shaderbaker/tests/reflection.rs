@@ -12,8 +12,8 @@ use common::opengl::{create_context, create_program};
 use glow::HasContext;
 use shaderbaker::bake::{bake_pairs, BakeOption, SourcePair};
 use std::collections::{BTreeMap, BTreeSet};
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderPackPair, ShaderReflection, ShaderSampler, ShaderTarget, ShaderValueType};
-use vanilla::core::graphicsdevice::TextureShape;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderPackPair, ShaderReflection, ShaderSampler, ShaderTarget, ShaderValueType};
+use vanilla::graphicsdevice::TextureShape;
 
 /// GL 은 살아 있다고 하는데 도구는 없애는 유니폼. (맥의 GL 은 상수로 끈 갈래의 두 꼴을 끝까지 따라가지 않는다)
 /// - shadeStop 넷: `if (!false) { ... return; }` 뒤에 남은 코드에서만 읽는다.

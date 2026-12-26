@@ -12,7 +12,7 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLResource, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType, MTLTextureUsage};
 use std::cell::Cell;
 use std::collections::HashMap;
-use vanilla::core::graphicsdevice::{DeviceLimits, MipmapFilter, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureHandle, TextureShape, WrapMode};
+use vanilla::graphicsdevice::{DeviceLimits, MipmapFilter, SamplerDescriptor, SurfaceDescriptor, TextureDescriptor, TextureFormat, TextureHandle, TextureShape, WrapMode};
 use vanilla::graphics3d::stencilstate::CompareFunction;
 
 /// Metal 의 텍스처.

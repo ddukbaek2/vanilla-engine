@@ -735,6 +735,7 @@ fn broken_pass_contracts_are_caught() {
 	let mut check = |expected: &str, run: &dyn Fn(&Stage, &CheckDevice)| check_case(&mut failure_list, true, expected, run);
 	let in_frame = |device: &CheckDevice| device.begin_frame([SIZE, SIZE]).unwrap();
 	check("앞 프레임을 닫지 않고 연다", &|_, device| { in_frame(device); in_frame(device); });
+	check("화면의 크기가 0 이다", &|_, device| device.begin_frame([SIZE, 0]).unwrap());
 	check(IN_PASS, &|stage, device| { stage.open_pass(None); device.end_frame().unwrap(); });
 	check("열지 않은 프레임을 닫는다", &|_, device| device.end_frame().unwrap());
 	check(IN_PASS, &|stage, device| { stage.open_pass(None); device.flush(); });

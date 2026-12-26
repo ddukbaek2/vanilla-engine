@@ -3,8 +3,8 @@
 //==============================================================================
 use crate::dxil::{read_signature, INPUT_PART_NAME, OUTPUT_PART_NAME};
 use std::fmt::Write;
-use vanilla::core::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderTarget, ShaderValueType, ShaderVariantKind};
-use vanilla::core::graphicsdevice::TextureShape;
+use vanilla::graphicsdevice::shaderpack::{write_hash_text, ShaderComponent, ShaderPack, ShaderPackEntry, ShaderPackPair, ShaderTarget, ShaderValueType, ShaderVariantKind};
+use vanilla::graphicsdevice::TextureShape;
 
 //==============================================================================
 /// 목록 쓰기. (짝마다 한 줄, 끝에 표적마다의 합)

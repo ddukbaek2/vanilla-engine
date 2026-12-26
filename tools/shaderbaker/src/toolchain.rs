@@ -8,7 +8,7 @@ use crate::source::{write_compile_errors, PreparedSource};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use vanilla::core::graphicsdevice::shaderpack::{ShaderTarget, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::{ShaderTarget, VERTEX_STAGE};
 
 /// 이 도구를 확인한 glslang 의 앞자리 판. (다르면 알리기만 한다)
 const VERIFIED_GLSLANG_VERSION: &str = "16.";

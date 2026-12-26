@@ -17,8 +17,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCullMode, MTLIndexType, MTLLoadAction, MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor, MTLRenderPassDescriptor, MTLSamplerState, MTLScissorRect, MTLStoreAction, MTLTexture, MTLViewport, MTLWinding};
 use std::sync::Arc;
-use vanilla::core::graphicsdevice::shaderpack::{FRAGMENT_STAGE, VERTEX_STAGE};
-use vanilla::core::graphicsdevice::*;
+use vanilla::graphicsdevice::shaderpack::{FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::*;
 
 /// 그리기 명령을 적는 것.
 pub(crate) type MetalRenderEncoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;

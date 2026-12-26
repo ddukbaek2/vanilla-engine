@@ -12,9 +12,9 @@ use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use vanilla::core::graphicsdevice::shaderpack::library::ShaderPackLibrary;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderReflection, ShaderTarget, ShaderUniformLocation, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
-use vanilla::core::graphicsdevice::{PipelineDescriptor, ProgramDescriptor, TextureShape, UniformValue};
+use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
+use vanilla::graphicsdevice::shaderpack::{read_sha256, ShaderComponent, ShaderReflection, ShaderTarget, ShaderUniformLocation, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::{PipelineDescriptor, ProgramDescriptor, TextureShape, UniformValue};
 
 /// Metal 의 셰이더 함수.
 pub(crate) type MetalFunction = Retained<ProtocolObject<dyn MTLFunction>>;

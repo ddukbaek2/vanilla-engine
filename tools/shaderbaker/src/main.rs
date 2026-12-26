@@ -20,7 +20,7 @@ use shaderbaker::toolchain::Toolchain;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use vanilla::core::graphicsdevice::shaderpack::{write_shader_pack, write_whole_file, ShaderPack, ShaderTarget};
+use vanilla::graphicsdevice::shaderpack::{write_shader_pack, write_whole_file, ShaderPack, ShaderTarget};
 
 /// 사용법.
 const USAGE: &str = "사용: shaderbaker <글 폴더>... --output <파일.shaderpack> [--target msl,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--threads <수>] [--quiet]\n      shaderbaker inspect <꾸러미> [이름이나 해시의 앞자리]";

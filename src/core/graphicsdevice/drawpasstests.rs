@@ -1943,6 +1943,13 @@ fn drawing_outside_a_frame_opens_it() {
 		gl.finish();
 		gl.end_device_frame();
 		assert_eq!(take_calls(&record), ["wait_idle", "end_frame"]);
+
+		// 최소화해 크기가 0 인 창은 앞의 크기로 연다. (장치에는 0 이 가지 않는다)
+		for screen_size in [[0, 0], [64, 0], [0, 64]] {
+			gl.begin_device_frame(screen_size);
+			gl.end_device_frame();
+			assert_eq!(take_calls(&record), ["begin_frame [32, 8]", "end_frame"], "{:?}", screen_size);
+		}
 	}
 }
 

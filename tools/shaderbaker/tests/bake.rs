@@ -10,7 +10,7 @@ use shaderbaker::bake::{bake_pairs, BakeOption, BakeResult, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
-use vanilla::core::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderTarget};
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderTarget};
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nuniform vec2 offset;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition;\n\tgl_Position = vec4(vertexPosition + offset, 0.0, 1.0);\n}\n";
 const FRAGMENT_SOURCE: &str = "#version 300 es\nprecision highp float;\nin vec2 uv;\nuniform sampler2D mainTexture;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = texture(mainTexture, uv);\n}\n";

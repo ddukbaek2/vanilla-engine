@@ -5,7 +5,7 @@
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::compressedtexture::CompressedTextureFormat;
-use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 #[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroU32;
@@ -23,6 +23,8 @@ pub type BufferHandle = GlBuffer;
 pub type VertexInputHandle = GlVertexArray;
 /// 프로그램의 손잡이.
 pub type ProgramHandle = GlProgram;
+/// 유니폼 자리의 손잡이.
+pub type UniformLocationHandle = GlUniformLocation;
 /// 표면의 손잡이. (셰이더가 읽지 않는 판)
 pub type SurfaceHandle = <glow::Context as glow::HasContext>::Renderbuffer;
 /// 렌더 판의 손잡이.
@@ -62,6 +64,28 @@ macro_rules! implement_device_handle {
 
 #[cfg(not(target_arch = "wasm32"))]
 implement_device_handle!(NativeTexture, NativeSampler, NativeBuffer, NativeVertexArray, NativeProgram, NativeRenderbuffer, NativeFramebuffer, NativeQuery);
+
+//==============================================================================
+/// 백엔드가 제 번호로 유니폼의 자리를 짓고 되읽는 길. (DeviceHandle 과 같고 0 도 된다, 네이티브만)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub trait DeviceUniformLocation {
+	/// 번호로 자리 짓기.
+	fn from_index(index: u32) -> Self;
+	/// 자리의 번호.
+	fn read_index(&self) -> u32;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DeviceUniformLocation for glow::NativeUniformLocation {
+	fn from_index(index: u32) -> glow::NativeUniformLocation {
+		glow::NativeUniformLocation(index)
+	}
+
+	fn read_index(&self) -> u32 {
+		self.0
+	}
+}
 
 //==============================================================================
 /// 텍스처와 판의 형식. (엔진이 쓰는 것 모두)

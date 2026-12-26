@@ -17,8 +17,8 @@ use objc2_metal::{MTLColorWriteMask, MTLCompareFunction, MTLCullMode, MTLDepthSt
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use vanilla::core::graphicsdevice::shaderpack::ShaderComponent;
-use vanilla::core::graphicsdevice::{BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, StencilFaces, TargetSignature, TextureFormat, Topology, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla::graphicsdevice::shaderpack::ShaderComponent;
+use vanilla::graphicsdevice::{BlendState, Face, PipelineDescriptor, ProgramHandle, RenderState, StencilFace, StencilFaces, TargetSignature, TextureFormat, Topology, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use vanilla::graphics3d::stencilstate::CompareFunction;
 
 /// 정점 버퍼의 첫 번호. (칸마다 하나씩 내려간다, 유니폼 블록은 0 부터 올라온다)

@@ -10,7 +10,7 @@ use common::*;
 use glow::HasContext;
 use std::rc::Rc;
 use vanilla::core::colorspace::ColorSpace;
-use vanilla::core::graphicsdevice::create_installed_graphic;
+use vanilla::graphicsdevice::installedgraphic::create_installed_graphic;
 use vanilla::experimental::tilemap::{Tilemap, Tileset};
 use vanilla::graphics3d::rendertarget::{RenderTarget, RenderTargetOptions};
 use vanilla::*;

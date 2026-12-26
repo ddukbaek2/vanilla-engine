@@ -16,7 +16,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use vanilla::core::graphicsdevice::{StencilFace, StencilFaces, TargetSignature, TextureFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
+use vanilla::graphicsdevice::{StencilFace, StencilFaces, TargetSignature, TextureFormat, MAXIMUM_COLOR_ATTACHMENT_COUNT};
 use vanilla::graphics3d::stencilstate::{CompareFunction, StencilOperation};
 
 /// 네모의 정점 셰이더와 옮기기의 조각 셰이더.
