@@ -13,6 +13,8 @@ use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlVert
 use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
 use crate::core::graphicsdevice::drawcontext::{ClearRequest, DrawContext, CHANGED_FIXED_STATE, CHANGED_PROGRAM, CHANGED_SCISSOR, CHANGED_VIEWPORT};
 use crate::core::graphicsdevice::gldevice;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::graphicsdevice::DeviceHandle;
 use crate::core::graphicsdevice::{BufferKind, DrawCall, IndexFormat, SamplerDescriptor, SamplerHandle};
 use std::cell::Cell;
 
@@ -860,7 +862,7 @@ pub(crate) fn set_texture_parameter(gl: &GlContext, function_name: &str, target:
 }
 
 //==============================================================================
-/// 묶인 텍스처의 0 단계로 나머지 밉 단계 짓기. (묶은 것이 없으면 하는 일이 없다)
+/// 묶인 텍스처의 0 단계로 나머지 밉 단계 짓기. (묶은 것이 없거나 압축 텍스처면 GL 처럼 하는 일이 없다)
 /// - 장치의 텍스처는 단계 수를 지을 때 정한다. 한 단계로 지었으면 GL 처럼 뒤에 늘릴 수 없어 멈춘다.
 //==============================================================================
 #[cold]
@@ -869,7 +871,11 @@ pub(crate) fn generate_mipmap(gl: &GlContext, target: u32) {
 	let Some(texture) = read_texture_binding(gl, target) else {
 		return;
 	};
-	if expect_parts(gl).0.read_texture_level_count(texture) < 2 {
+	let (level_count, is_compressed) = expect_parts(gl).0.read_texture_level_count(texture);
+	if is_compressed {
+		return;
+	}
+	if level_count < 2 {
 		panic!("GlContext::generate_mipmap: 묶인 텍스처는 밉 단계 하나로 지어 밉맵을 담을 자리가 없습니다. 지금 그래픽 장치 '{}' 는 지을 때 단계 수를 정합니다. Renderer3D::create_texture 에 is_mipmapped 가 참인 ToonTextureOptions 를 주면 밉맵까지 지어 줍니다.", gl.expect_installed().get_device().get_name());
 	}
 	gl.generate_device_texture_mipmap(texture);
@@ -889,6 +895,20 @@ pub(super) fn bind_sampler(gl: &GlContext, unit: u32, sampler: Option<SamplerHan
 
 //==============================================================================
 // 묻기.
+//==============================================================================
+/// 묶인 것의 번호. (GL 의 정수 묻기처럼 묶은 것이 없으면 0, 웹에는 끼운 장치가 없다)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+fn read_handle_number<T: DeviceHandle>(handle: Option<T>) -> i32 {
+	handle.map_or(0, |handle| handle.read_index().get() as i32)
+}
+
+/// 묶인 것의 번호. (웹에는 끼운 장치가 없어 부르지 않는다)
+#[cfg(target_arch = "wasm32")]
+fn read_handle_number<T>(_handle: Option<T>) -> i32 {
+	0
+}
+
 //==============================================================================
 /// 정수 하나 읽기. (기억과 장치의 한도로 답한다, 모르는 이름이면 멈춘다)
 //==============================================================================
@@ -928,6 +948,18 @@ pub(super) fn get_parameter_i32(gl: &GlContext, parameter: u32) -> i32 {
 		glow::STENCIL_CLEAR_VALUE => draw_context.read_clear_stencil(),
 		glow::DEPTH_WRITEMASK => read_known(&state_cache.depth_write_mask) as i32,
 		glow::DRAW_BUFFER0..=glow::DRAW_BUFFER7 => read_draw_buffers(gl).0.get((parameter - glow::DRAW_BUFFER0) as usize).map_or(glow::NONE, |draw_buffer| *draw_buffer) as i32,
+		glow::CURRENT_PROGRAM => read_handle_number(read_program(gl)),
+		glow::VERTEX_ARRAY_BINDING => read_handle_number(read_vertex_array(gl)),
+		glow::DRAW_FRAMEBUFFER_BINDING => read_handle_number(read_draw_target(gl)),
+		glow::READ_FRAMEBUFFER_BINDING => read_handle_number(read_read_target(gl)),
+		glow::ARRAY_BUFFER_BINDING => read_handle_number(read_known(&state_cache.array_buffer)),
+		glow::ELEMENT_ARRAY_BUFFER_BINDING => read_handle_number(draw_context.read_index_buffer(read_vertex_array(gl))),
+		glow::UNIFORM_BUFFER_BINDING => read_handle_number(read_known(&state_cache.uniform_buffer)),
+		glow::TEXTURE_BINDING_2D => read_handle_number(read_texture_binding(gl, glow::TEXTURE_2D)),
+		glow::TEXTURE_BINDING_CUBE_MAP => read_handle_number(read_texture_binding(gl, glow::TEXTURE_CUBE_MAP)),
+		glow::TEXTURE_BINDING_2D_ARRAY => read_handle_number(read_texture_binding(gl, glow::TEXTURE_2D_ARRAY)),
+		glow::TEXTURE_BINDING_3D => read_handle_number(read_texture_binding(gl, glow::TEXTURE_3D)),
+		glow::SAMPLER_BINDING => read_handle_number(draw_context.read_unit_sampler(read_active_unit(state_cache))),
 		glow::SAMPLES => {
 			// GL 은 멀티샘플이 아닌 판에 0 이라고 답한다.
 			let sample_count = gl.expect_installed().get_device().read_target_signature(read_known(&state_cache.draw_framebuffer)).sample_count;

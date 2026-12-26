@@ -64,6 +64,7 @@ pub trait GraphicsDevice {
 	fn set_texture_sampler(&self, texture: TextureHandle, sampler: &SamplerDescriptor);
 
 	/// 0 단계로 나머지 밉 단계 짓기. (프레임 안, 패스 밖에서 부른다)
+	/// - 게임이 GL 식으로 청할 수도 있어, 쓰임에 is_mipmap_generated 가 없어도 단계가 둘 이상이고 압축하지 않은 텍스처면 온다. DirectX 12 의 백엔드는 그런 텍스처를 모두 렌더 판이나 UAV 로 쓸 수 있게 짓는다.
 	fn generate_mipmap(&self, texture: TextureHandle);
 
 	/// 텍스처 지우기.
@@ -89,6 +90,7 @@ pub trait GraphicsDevice {
 	fn delete_buffer(&self, buffer: BufferHandle);
 
 	/// 정점 묶음 짓기. (버퍼의 내용은 그리는 순간의 것을 읽는다)
+	/// - 게임이 GL 식으로 지은 버텍스 어레이도 앞단이 여기로 짓는다. 색인의 폭이 묶음에 있으므로, 한 버텍스 어레이를 두 폭으로 그리면 둘이 온다.
 	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String>;
 
 	/// 지은 묶음에 칸과 속성 더하기. (descriptor 의 칸은 묶음의 칸 뒤에 잇고, 이미 있는 속성 자리는 새것으로 바꾸고, 색인 버퍼는 보지 않는다. 꼴 번호가 바뀐다)
@@ -223,7 +225,7 @@ pub trait GraphicsDevice {
 	/// - OpenGL 은 프로그램을 쓰고 RenderState 에서 바뀐 것만 건다. Metal 은 setRenderPipelineState, setDepthStencilState, setCullMode, setFrontFacingWinding, setDepthBias 이고, DirectX 12 는 SetPipelineState 와 IASetPrimitiveTopology 다.
 	fn set_pipeline(&self, descriptor: &PipelineDescriptor) -> Result<(), String>;
 
-	/// 정점 묶음 고르기. (None 이면 고른 것을 푼다, 정점 버퍼 없이 정점 번호로 그릴 때도 빈 묶음을 고른다)
+	/// 정점 묶음 고르기. (고른 묶음의 버퍼나 속성을 고치면 앞단이 다시 고른다, None 이면 고른 것을 푼다, 정점 버퍼 없이 정점 번호로 그릴 때도 빈 묶음을 고른다)
 	fn set_vertex_input(&self, vertex_input: Option<VertexInputHandle>);
 
 	/// 배열을 끈 정점 속성의 고정 값. (패스 안에서 정점 묶음을 바꿔도 남는다)

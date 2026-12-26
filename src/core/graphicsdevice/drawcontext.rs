@@ -201,6 +201,8 @@ struct TextureRecord {
 	shape_index: usize,
 	/// 밉 단계 수.
 	level_count: u32,
+	/// 압축 형식인지. (GL 은 압축 텍스처의 밉맵을 짓지 않는다)
+	is_compressed: bool,
 	/// 장치에 넘긴 샘플러. (엔진이 고른 것에 게임이 tex_parameter_* 로 고친 것을 얹은 것)
 	sampler: SamplerDescriptor,
 	/// 엔진이 마지막에 고른 샘플러. (엔진이 다시 고르면 이것과 다른 값만 옮긴다. OpenGL 장치처럼 게임이 고친 나머지 값이 남는다)
@@ -588,7 +590,7 @@ impl DrawContext {
 	/// 지은 텍스처 적기.
 	//==============================================================================
 	pub(crate) fn note_texture_created(&self, texture: TextureHandle, descriptor: &TextureDescriptor) {
-		let record = TextureRecord { shape_index: glstatecache::read_shape_index(descriptor.shape), level_count: descriptor.level_count, sampler: descriptor.sampler, engine_sampler: descriptor.sampler, compare_function: descriptor.sampler.compare.unwrap_or(CompareFunction::LessEqual) };
+		let record = TextureRecord { shape_index: glstatecache::read_shape_index(descriptor.shape), level_count: descriptor.level_count, is_compressed: matches!(descriptor.format, TextureFormat::Compressed(_, _)), sampler: descriptor.sampler, engine_sampler: descriptor.sampler, compare_function: descriptor.sampler.compare.unwrap_or(CompareFunction::LessEqual) };
 		self.resource.borrow_mut().texture_table.insert(texture, record);
 	}
 
@@ -600,10 +602,10 @@ impl DrawContext {
 	}
 
 	//==============================================================================
-	/// 텍스처의 밉 단계 수. (모르는 텍스처면 0)
+	/// 텍스처의 밉 단계 수와 압축 형식인지. (모르는 텍스처면 0 과 거짓)
 	//==============================================================================
-	pub(crate) fn read_texture_level_count(&self, texture: TextureHandle) -> u32 {
-		self.resource.borrow().texture_table.get(&texture).map_or(0, |record| record.level_count)
+	pub(crate) fn read_texture_level_count(&self, texture: TextureHandle) -> (u32, bool) {
+		self.resource.borrow().texture_table.get(&texture).map_or((0, false), |record| (record.level_count, record.is_compressed))
 	}
 
 	//==============================================================================

@@ -2606,7 +2606,7 @@ impl GlContext {
 				installed::bind_framebuffer(self, glow::READ_FRAMEBUFFER, Some(descriptor.source));
 				installed::bind_framebuffer(self, glow::DRAW_FRAMEBUFFER, descriptor.target);
 				let color_count = installed_device.get_draw_context().read_color_count(descriptor.target);
-				let is_covered = installed::read_scissor(self).is_none_or(|[left, bottom, width, height]| left <= 0 && bottom <= 0 && left + width >= descriptor.size[0] as i32 && bottom + height >= descriptor.size[1] as i32);
+				let is_covered = installed::read_scissor(self).is_none_or(|[left, bottom, width, height]| left <= 0 && bottom <= 0 && left.saturating_add(width) >= descriptor.size[0] as i32 && bottom.saturating_add(height) >= descriptor.size[1] as i32);
 				let is_color_blocked = descriptor.color_attachment_mask != 0 && color_count <= 1 && glstatecache::read_draw_buffers(self).0[0] == glow::NONE;
 				if !is_covered || is_color_blocked {
 					// 가위가 일부만 남기거나 그릴 색 버퍼를 껐으면 통째로 푸는 것이 아니다. (GL 처럼 걸리게 하나씩 옮긴다)
@@ -2700,7 +2700,7 @@ impl GlContext {
 			return Some(*descriptor);
 		};
 		let [left, bottom, right, top] = descriptor.target_rect;
-		let clipped_rect = [left.max(scissor_left), bottom.max(scissor_bottom), right.min(scissor_left + scissor_width), top.min(scissor_bottom + scissor_height)];
+		let clipped_rect = [left.max(scissor_left), bottom.max(scissor_bottom), right.min(scissor_left.saturating_add(scissor_width)), top.min(scissor_bottom.saturating_add(scissor_height))];
 		if clipped_rect == descriptor.target_rect {
 			return Some(*descriptor);
 		}

@@ -1191,7 +1191,8 @@ struct DeviceRecord {
 	attachment_table: HashMap<RenderTargetHandle, Vec<Option<TextureHandle>>>,
 	/// 창의 꼴. (창 없는 컨텍스트의 화면에는 붙은 것이 없어 시험이 정한다)
 	screen_signature: Option<TargetSignature>,
-	live_buffer_set: HashSet<BufferHandle>,
+	/// 살아 있는 버퍼와 그 크기.
+	buffer_size_table: HashMap<BufferHandle, usize>,
 	/// 살아 있는 정점 묶음과 칸마다의 버퍼, 색인 버퍼.
 	vertex_input_table: HashMap<VertexInputHandle, (Vec<BufferHandle>, Option<BufferHandle>)>,
 	/// 연 패스에서 고른 정점 묶음.
@@ -1285,20 +1286,24 @@ impl GraphicsDevice for RecordingDevice {
 	fn create_buffer(&self, descriptor: &BufferDescriptor) -> Result<BufferHandle, String> {
 		let buffer = self.inner.create_buffer(descriptor)?;
 		let mut record = self.record.borrow_mut();
-		record.live_buffer_set.insert(buffer);
+		record.buffer_size_table.insert(buffer, descriptor.byte_count);
 		record.vertex_call_list.push(format!("create_buffer {:?} {}", descriptor.kind, descriptor.byte_count));
 		Ok(buffer)
 	}
 
 	fn delete_buffer(&self, buffer: BufferHandle) {
 		let mut record = self.record.borrow_mut();
-		assert!(record.live_buffer_set.remove(&buffer), "지운 버퍼를 다시 지웠다");
+		assert!(record.buffer_size_table.remove(&buffer).is_some(), "지운 버퍼를 다시 지웠다");
 		record.vertex_call_list.push(String::from("delete_buffer"));
 		drop(record);
 		self.inner.delete_buffer(buffer);
 	}
 
 	fn create_vertex_input(&self, descriptor: &VertexInputDescriptor) -> Result<VertexInputHandle, String> {
+		for attribute in descriptor.attributes {
+			let stride = descriptor.layouts[attribute.buffer_slot as usize].stride;
+			assert!(attribute.offset + attribute.format.read_byte_count() <= stride, "속성이 걸음 {} 을 벗어난다. ({:?})", stride, attribute);
+		}
 		let vertex_input = self.inner.create_vertex_input(descriptor)?;
 		let mut record = self.record.borrow_mut();
 		record.vertex_input_table.insert(vertex_input, (descriptor.buffers.iter().map(|(buffer, _)| *buffer).collect(), descriptor.index.map(|(buffer, _)| buffer)));
@@ -1384,7 +1389,14 @@ impl GraphicsDevice for RecordingDevice {
 	}
 
 	fn write_buffer(&self, buffer: BufferHandle, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) {
-		assert!(self.record.borrow().live_buffer_set.contains(&buffer), "지운 버퍼에 썼다");
+		{
+			let mut record = self.record.borrow_mut();
+			let byte_count = record.buffer_size_table.get_mut(&buffer).expect("지운 버퍼에 썼다");
+			if is_rest_discarded {
+				*byte_count = bytes.len();
+			}
+			assert!(byte_offset + bytes.len() <= *byte_count, "버퍼의 크기를 벗어나 썼다");
+		}
 		self.note(String::from("write_buffer"));
 		self.inner.write_buffer(buffer, byte_offset, bytes, is_rest_discarded);
 	}
@@ -1514,7 +1526,7 @@ impl GraphicsDevice for RecordingDevice {
 		{
 			let record = self.record.borrow();
 			let (buffer_list, index_buffer) = record.chosen_vertex_input.and_then(|vertex_input| record.vertex_input_table.get(&vertex_input)).expect("고른 정점 묶음이 없거나 지운 것이다");
-			assert!(buffer_list.iter().chain(index_buffer).all(|buffer| record.live_buffer_set.contains(buffer)), "그리는 묶음이 지운 버퍼를 쥐고 있다");
+			assert!(buffer_list.iter().chain(index_buffer).all(|buffer| record.buffer_size_table.contains_key(buffer)), "그리는 묶음이 지운 버퍼를 쥐고 있다");
 		}
 		self.inner.draw(draw_call);
 	}
@@ -1740,6 +1752,28 @@ fn opengl_style_vertices_build_late_and_edit_in_place() {
 		gl.draw_arrays(glow::TRIANGLES, 0, 3);
 		gl.delete_vertex_array(vertex_array);
 		expect("묶음을 지움", &["delete_vertex_input", "delete_vertex_input", "delete_buffer"]);
+
+		// 한 버퍼의 앞에 자리를, 뒤에 색을 모아 꽉 붙여 담은 것은 칸이 둘이다.
+		let planar_buffer = gl.create_buffer().expect("버퍼");
+		let planar_vertex_array = gl.create_vertex_array().expect("정점 묶음");
+		gl.bind_vertex_array(Some(planar_vertex_array));
+		gl.bind_buffer(glow::ARRAY_BUFFER, Some(planar_buffer));
+		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &build_vertices(1, 10), glow::STATIC_DRAW);
+		for (location, component_count, byte_offset) in [(0, 3, 0), (1, 4, 120)] {
+			gl.enable_vertex_attrib_array(location);
+			gl.vertex_attrib_pointer_f32(location, component_count, glow::FLOAT, false, 0, byte_offset);
+		}
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		expect("모아 담은 버퍼", &["create_buffer Vertex 280", "create_vertex_input 칸 2 색인 None"]);
+
+		// 고른 묶음과 텍스처를 고치면 다시 고른다. 크기를 벗어난 쓰기는 넘어오지 않는다.
+		take_calls(&record);
+		gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 12);
+		gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 272, &[0; 16]);
+		gl.active_texture(glow::TEXTURE0);
+		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+		gl.draw_arrays(glow::TRIANGLES, 0, 3);
+		assert_eq!(take_calls(&record), ["set_vertex_input", "set_texture 0", "draw 3"]);
 	}
 	gl.end_device_frame();
 	assert_eq!(unsafe { glstatecache::tests::load_current_opengl().get_error() }, glow::NO_ERROR);
@@ -1836,7 +1870,26 @@ fn render_target_resolves_match_opengl() {
 				gl.disable(glow::DEPTH_TEST);
 				gl.disable(glow::STENCIL_TEST);
 			}
+			// 색 판이 여럿이면 하나씩 옮기느라 그릴 색 버퍼를 고르고, 끝나면 모두 켜 둔다.
+			let read_draw_buffers = || {
+				unsafe {
+					gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, render_target.get_resolve_framebuffer());
+				}
+				let bytes: Vec<u8> = glstatecache::read_draw_buffers(gl).0.iter().flat_map(|draw_buffer| draw_buffer.to_ne_bytes()).collect();
+				unsafe {
+					gl.bind_framebuffer(glow::FRAMEBUFFER, render_target.get_framebuffer());
+				}
+				bytes
+			};
+			if options.color_attachment_count > 1 {
+				unsafe {
+					gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, render_target.get_resolve_framebuffer());
+					gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+				}
+				result.push(read_draw_buffers());
+			}
 			render_target.resolve(gl);
+			result.push(read_draw_buffers());
 			for attachment_index in 0..options.color_attachment_count {
 				result.push(render_target.read_pixels(gl, attachment_index).2);
 			}

@@ -188,6 +188,10 @@ fn read_answers(gl: &GlContext, stage: &StateStage) -> Vec<(String, String)> {
 		if gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING).is_some() {
 			add(String::from("그릴 색 버퍼"), format!("{:X?}", draw_buffer_list));
 		}
+		// 묶인 것의 번호. (길마다 달라 묶였는지만 본다)
+		for parameter in [glow::CURRENT_PROGRAM, glow::VERTEX_ARRAY_BINDING, glow::DRAW_FRAMEBUFFER_BINDING, glow::READ_FRAMEBUFFER_BINDING, glow::ARRAY_BUFFER_BINDING, glow::UNIFORM_BUFFER_BINDING, glow::TEXTURE_BINDING_2D, glow::TEXTURE_BINDING_CUBE_MAP, glow::TEXTURE_BINDING_2D_ARRAY, glow::TEXTURE_BINDING_3D, glow::SAMPLER_BINDING] {
+			add(format!("묶인 번호 0x{:X}", parameter), (gl.get_parameter_i32(parameter) != 0).to_string());
+		}
 		add(String::from("그리기 판"), describe_handle(&stage.target_list, gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)));
 		add(String::from("읽기 판"), describe_handle(&stage.target_list, gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING)));
 		add(String::from("프로그램"), describe_handle(&stage.program_list, gl.get_parameter_program(glow::CURRENT_PROGRAM)));
