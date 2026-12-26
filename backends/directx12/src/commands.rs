@@ -852,6 +852,8 @@ impl Drop for CommandStream {
 
 //==============================================================================
 /// 검사 층 켜기. (장치를 짓기 앞에)
+/// - GPU 쪽 검사에서 하위 자원의 상태를 따라가는 것은 끈다. 소프트웨어 GPU(WARP)에서 같은 명령을 되풀이하면 스무 번에 한 번쯤 옮긴 상태를 옮기기 앞의 것으로 읽고 틀렸다고 한다. (2026-12-27, 윈도우 서버 2025 의 26100.33648. 그 회에도 명령 목록에 물은 상태는 모두 맞았다)
+///   상태는 명령을 적을 때마다 스스로 묻는다. (CommandStream::check_wanted_states) GPU 쪽 검사는 서술자와 버퍼의 범위를 본다.
 ///
 /// # 인자
 /// - `is_gpu_checked`: 셰이더가 읽고 쓰는 자리까지 GPU 에서 볼지. (GPU-based validation, 많이 느리다)
@@ -868,6 +870,9 @@ pub(crate) fn enable_debug_layer(is_gpu_checked: bool) -> Result<(), String> {
 		debug.EnableDebugLayer();
 		if is_gpu_checked {
 			explain("검사 층의 GPU 쪽 검사 열기", debug.cast::<ID3D12Debug1>())?.SetEnableGPUBasedValidation(true);
+			if let Ok(debug) = debug.cast::<ID3D12Debug2>() {
+				debug.SetGPUBasedValidationFlags(D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
+			}
 		}
 	}
 	Ok(())

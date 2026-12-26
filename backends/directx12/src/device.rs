@@ -405,7 +405,7 @@ static HAS_USED_HARDWARE: AtomicBool = AtomicBool::new(false);
 /// # 돌려줌
 /// 지은 장치와 GPU 의 이름. 기능 단계 11_0 을 받는 GPU 가 없으면 까닭.
 //==============================================================================
-fn create_device() -> Result<(ID3D12Device, String), String> {
+pub(crate) fn create_device() -> Result<(ID3D12Device, String), String> {
 	// SAFETY: 결과의 자리를 주고, 받은 것은 참조 수로 산다.
 	unsafe {
 		let factory: IDXGIFactory4 = explain("DXGI 열기", CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;

@@ -12,7 +12,7 @@
 # - 예제는 두 쪽 모두 화면의 표본 하나로 찍는다. (VANILLA_CAPTURE_SAMPLE_COUNT=1) 메사 llvmpipe 의 창은 멀티샘플을 주지 않아, 그대로 두면 표본 넷인 DirectX 12 와 모든 모서리가 다르다.
 # - 통과는 검사 층의 오류 0, 약속의 어긋남 0, 2D 예제에서 채널 차이 8 을 넘는 화소가 1% 아래이고 그 가운데 모서리 밖의 것이 0.02% 아래인 것이다. 래스터가 달라 모서리는 한 화소까지 갈린다. 3D 예제는 표만 낸다.
 #   asyncawait 는 견주지 않는다. (CLOCK_EXAMPLES) 애셋을 다 받은 때부터 시간이 가는 장면이라, 읽는 데 걸린 시간에 따라 화면 전환이 한 프레임쯤 어긋난다. 돌려서 검사 층과 약속만 본다.
-# [되풀이] 장면의 시험을 GPU 쪽 검사를 켜고 여러 번 돌려, 걸린 것이 늘 같은지 센다. (그 검사는 GPU 에서 돌아 답이 흔들릴 수 있다)
+# [되풀이] 장면의 시험을 GPU 쪽 검사를 켜고 여러 번 돌려, 걸린 것이 늘 같은지 센다. (그 검사는 GPU 에서 돌아 답이 흔들릴 수 있다. WARP 에서 상태를 따라가는 것이 그래서, 그것은 끄고 명령을 적을 때 스스로 묻는다)
 #
 # 손으로만 돌린다. (workflow_dispatch)
 name: DirectX 12 확인
@@ -293,6 +293,11 @@ jobs:
       - name: 시험 짓기
         run: cargo test -p vanilla-engine-directx12 --test scenes --test graphics --no-run
 
+      - name: 상태를 묻는 것이 틀린 것을 틀렸다고 하는지
+        env:
+          VANILLA_REQUIRE_DEBUG_LAYER: 1
+        run: cargo test -p vanilla-engine-directx12 --lib -- --nocapture
+
       - name: 되풀이해 돌리기 (GPU 쪽 검사)
         env:
           VANILLA_DIRECTX12_DEBUG: 2
@@ -411,6 +416,8 @@ jobs:
 
       - name: 단위 시험
         if: ${{ !cancelled() }}
+        env:
+          VANILLA_REQUIRE_DEBUG_LAYER: 1
         run: cargo test -p vanilla-engine-directx12 -p vanilla-engine-backendshared --lib 2>&1 | tee "$OUT/logs/test_lib.log"
 
       - name: 장치의 시험 (검사 층)

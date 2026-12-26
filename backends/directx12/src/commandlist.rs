@@ -232,3 +232,50 @@ impl CommandList {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::commands::enable_debug_layer;
+	use crate::device::create_device;
+	use std::mem::ManuallyDrop;
+	use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+	//==============================================================================
+	/// 상태를 묻는 것이 맞으면 참, 틀리면 거짓을 준다. (검사 층이 없는 기계면 건너뛴다. VANILLA_REQUIRE_DEBUG_LAYER=1 이면 없는 것도 실패다)
+	//==============================================================================
+	#[test]
+	fn debug_layer_answers_the_state() {
+		if let Err(error) = enable_debug_layer(false) {
+			assert!(std::env::var("VANILLA_REQUIRE_DEBUG_LAYER").is_err(), "{}", error);
+			eprintln!("건너뜀: {}", error);
+			return;
+		}
+		let (device, _) = create_device().expect("장치");
+		// SAFETY: 서술자는 부르는 동안 살아 있고, 목록은 내지 않고 버린다.
+		unsafe {
+			let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("메모리");
+			let raw_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("목록");
+			let list = CommandList::new(raw_list, Rc::default());
+			let mut texture: Option<ID3D12Resource> = None;
+			let description = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 2, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+			device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture).expect("텍스처");
+			let texture = texture.expect("텍스처");
+			let mut barrier = D3D12_RESOURCE_BARRIER {
+				Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+				Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+				Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: ManuallyDrop::new(Some(texture.clone())), Subresource: 1, StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET, StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE }) },
+			};
+			list.open().ResourceBarrier(std::slice::from_ref(&barrier));
+			ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+			if list.open().cast::<ID3D12DebugCommandList>().is_err() {
+				assert!(std::env::var("VANILLA_REQUIRE_DEBUG_LAYER").is_err(), "검사 층의 명령 목록이 아니다");
+				eprintln!("건너뜀: 검사 층의 명령 목록이 아니다");
+				return;
+			}
+			assert!(list.has_state(&texture, 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), "옮긴 상태가 맞다고 한다");
+			assert!(!list.has_state(&texture, 1, D3D12_RESOURCE_STATE_RENDER_TARGET), "옮기기 앞의 상태는 틀렸다고 한다");
+			list.open().Close().expect("닫기");
+		}
+	}
+}
