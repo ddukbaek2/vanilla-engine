@@ -252,13 +252,21 @@ impl ShaderPackLibrary {
 	}
 
 	//==============================================================================
-	/// 도구를 불러 짝 하나 굽기. (글은 짝마다의 폴더에 쓰고, 굽지 못했으면 볼 수 있게 남긴다)
+	/// 도구를 불러 짝 하나 굽기. (글은 부를 때마다 다른 폴더에 쓰고, 굽지 못했으면 볼 수 있게 짝마다의 폴더 하나로 남긴다)
 	//==============================================================================
 	fn bake_pair(&self, baker_path: &Path, cache_path: &Path, label: &str, vertex_source: &str, fragment_source: &str) -> Result<(), String> {
-		let source_folder = cache_path.with_extension("source");
+		// 장치 둘이나 함께 켠 게임 둘이 같은 짝을 같은 때 구우면, 먼저 끝난 쪽이 다른 쪽이 읽을 글을 지우지 않게 한다.
+		static BAKE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+		let bake_index = BAKE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let mut source_folder = cache_path.with_extension(format!("{}.{}.source", std::process::id(), bake_index));
 		write_program_sources(&source_folder, label, vertex_source, fragment_source)?;
 		let output = std::process::Command::new(baker_path).arg(&source_folder).arg("--output").arg(cache_path).args(["--target", self.target.get_name(), "--quiet"]).output().map_err(|error| format!("VANILLA_SHADER_BAKER 의 {} 을 부르지 못했다. ({})", baker_path.display(), error))?;
 		if !output.status.success() {
+			let kept_folder = cache_path.with_extension("source");
+			let _ = std::fs::remove_dir_all(&kept_folder);
+			if std::fs::rename(&source_folder, &kept_folder).is_ok() {
+				source_folder = kept_folder;
+			}
 			return Err(format!("프로그램 '{}' 을 굽지 못했다. (글은 {})\n{}{}", label, source_folder.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
 		}
 		let _ = std::fs::remove_dir_all(&source_folder);

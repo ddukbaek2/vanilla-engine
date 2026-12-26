@@ -57,3 +57,30 @@ fn missing_pairs_are_baked_on_the_spot() {
 	assert!(read_names(&cache_folder).iter().any(|name| name.ends_with(".source")));
 	std::fs::remove_dir_all(&cache_folder).expect("치우기");
 }
+
+//==============================================================================
+/// 장치 여럿이 같은 짝을 같은 때 구워도 저마다 읽고, 폴더에는 꾸러미 하나만 남는다.
+//==============================================================================
+#[test]
+fn the_same_pair_can_be_baked_at_the_same_time() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let cache_folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("library-together-{}", std::process::id()));
+	let start = std::sync::Barrier::new(6);
+	std::thread::scope(|scope| {
+		for _ in 0..6 {
+			scope.spawn(|| {
+				let library = ShaderPackLibrary::new_with_baker(ShaderTarget::Msl, Some(PathBuf::from(env!("CARGO_BIN_EXE_shaderbaker"))), cache_folder.clone());
+				start.wait();
+				for index in 0..4 {
+					let fragment_source = format!("{}// {}\n", FRAGMENT_SOURCE, index);
+					library.find("함께 굽는 것", VERTEX_SOURCE, &fragment_source).expect("함께 굽기");
+				}
+			});
+		}
+	});
+	let name_list = read_names(&cache_folder);
+	assert!(name_list.len() == 4 && name_list.iter().all(|name| name.ends_with(".shaderpack")), "{:?}", name_list);
+	std::fs::remove_dir_all(&cache_folder).expect("치우기");
+}
