@@ -108,6 +108,7 @@ pub struct GraphicsDeviceRequest {
 	pub scale_factor: f64,
 	/// 수직 동기를 쓸지. (EngineConfiguration::use_vertical_sync, 실행 중에 바뀌지 않는다)
 	/// - 켜면 장치가 화면을 넘길 때나 다음 프레임을 열 때 화면의 주사를 기다린다. 끄면 기다리지 않는다.
+	/// - 웨이랜드의 창에서는 엔진이 프레임 콜백으로 걸음을 맞추므로, 장치는 서지 않는 길로 넘겨도 된다. 화면을 기다리는 길로 넘기면 창이 가려진 동안 드라이버 안에서 멈출 수 있다.
 	pub use_vertical_sync: bool,
 	/// 바라는 화면의 표본 수. (품질 항목 screen_msaa_sample_count 의 처음 값, 2 보다 작으면 멀티샘플을 바라지 않는 것, 잃은 장치를 다시 지을 때도 처음과 같은 값이다)
 	/// - 그대로 따르지 않아도 된다. 실제로 지은 수는 `GraphicsDevice::read_target_signature` 에 None 을 주었을 때 답한다.

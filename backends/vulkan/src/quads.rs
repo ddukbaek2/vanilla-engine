@@ -5,7 +5,7 @@
 //! - 스텐실은 비트마다 한 번씩 그려 옮긴다. 조각 셰이더가 스텐실의 값을 정하는 확장(VK_EXT_shader_stencil_export)이 없는 GPU 가 있기 때문이다. 대상의 네모를 0 으로 비운 뒤, 비트가 꺼진 화소를 버리며 그 비트만 쓰는 마스크로 그린다.
 //! - 렌더 패스는 부르는 쪽이 연다. 그린 뒤에는 명령 버퍼에 걸린 파이프라인과 집합과 뷰포트가 바뀌어 있다.
 //==============================================================================
-use crate::builder::{BuildSlot, VulkanShaders};
+use crate::builder::{BuildSlot, VulkanShaders, WorkerPool};
 use crate::commands::CommandStream;
 use crate::descriptors::{read_texture_set, DescriptorTables, LayoutKey, LayoutObject, TextureChoice};
 use crate::gpu::Gpu;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::FRAGMENT_STAGE;
 use vanilla::graphicsdevice::TargetSignature;
-use vanilla_backendshared::{log_build, QuickTable};
+use vanilla_backendshared::{log_build, BuildPriority, QuickTable};
 
 const QUAD_VERTEX_CODE: &[u8] = include_bytes!("../shaders/quadVertex.spv");
 const COPY_FLOAT_CODE: &[u8] = include_bytes!("../shaders/copyFloat.spv");
@@ -92,6 +92,8 @@ pub(crate) struct Quad {
 	pub(crate) color_write: [bool; 4],
 	pub(crate) stencil_reference: u8,
 	pub(crate) stencil_write_mask: u8,
+	/// 창의 버퍼에 그리는 것이면 그 형식. (버퍼의 앞 내용은 버린다)
+	pub(crate) window_format: Option<vk::Format>,
 }
 
 impl Quad {
@@ -100,7 +102,7 @@ impl Quad {
 	//==============================================================================
 	pub(crate) fn new(kind: QuadKind, target: TargetSignature, size: [u32; 2]) -> Quad {
 		let rect = [0.0, 0.0, size[0] as f32, size[1] as f32];
-		Quad { kind, target, size, target_rect: rect, source_rect: rect, depth: 0.0, choice: 0, clear_color: [0.0; 4], color_write: [true; 4], stencil_reference: 0, stencil_write_mask: 0 }
+		Quad { kind, target, size, target_rect: rect, source_rect: rect, depth: 0.0, choice: 0, clear_color: [0.0; 4], color_write: [true; 4], stencil_reference: 0, stencil_write_mask: 0, window_format: None }
 	}
 }
 
@@ -111,6 +113,7 @@ struct QuadKey {
 	target: TargetSignature,
 	color_write: [bool; 4],
 	stencil_write_mask: u8,
+	window_format: Option<vk::Format>,
 }
 
 /// 네모를 그리는 것.
@@ -131,10 +134,17 @@ impl QuadRenderer {
 	}
 
 	//==============================================================================
-	/// 파이프라인의 자리. (처음 보는 꼴이면 더한다, 짓기는 자리를 기다릴 때 시작한다)
+	/// 미리 짓기. (일꾼에게 맡기고 돌아온다)
+	//==============================================================================
+	pub(crate) fn prepare(&mut self, quad: &Quad, workers: &WorkerPool) {
+		workers.add(self.open_pipeline(quad), BuildPriority::Requested);
+	}
+
+	//==============================================================================
+	/// 파이프라인의 자리. (처음 보는 꼴이면 더한다, 짓기는 자리를 기다리거나 일꾼에게 맡길 때 시작한다)
 	//==============================================================================
 	fn open_pipeline(&mut self, quad: &Quad) -> Arc<BuildSlot<Arc<PipelineObject>>> {
-		let key = QuadKey { kind: quad.kind, target: quad.target, color_write: quad.color_write, stencil_write_mask: quad.stencil_write_mask };
+		let key = QuadKey { kind: quad.kind, target: quad.target, color_write: quad.color_write, stencil_write_mask: quad.stencil_write_mask, window_format: quad.window_format };
 		self.pipeline_table.entry(key).or_insert_with(|| {
 			let (gpu, render_passes, layout) = (self.gpu.clone(), self.render_passes.clone(), self.layout.clone());
 			BuildSlot::new(move || QuadRenderer::build_pipeline(&gpu, &render_passes, layout.layout, &key))
@@ -173,6 +183,7 @@ impl QuadRenderer {
 			blend_list: &vec![create_plain_blend(quad.color_write); count_color_attachments(&quad.target)],
 			is_alpha_to_coverage: false,
 			target: &quad.target,
+			window_format: quad.window_format,
 		})
 	}
 

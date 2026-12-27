@@ -12,6 +12,10 @@ include = ["/src/**/*", "/shaders/*", "/LICENSE"]
 [lib]
 name = "vanilla_vulkan"
 
+# 바깥 플랫폼의 cfg. (엔진의 Cargo.toml 과 같다)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)'] }
+
 # 로더가 있는 데스크탑에서만 의존이 있다. (다른 표적에서는 빈 크레이트)
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 # 트레이트와 타입, 구운 셰이더 꾸러미. (엔진 라이브러리는 이 크레이트를 모른다. 엔진의 기능은 게임이 고르므로 기본 기능을 켜지 않는다)
@@ -28,3 +32,8 @@ vanilla-engine-testscenes = { path = "../testscenes" }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # 맥에서 견줄 OpenGL 의 상태를 맞추는 것. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
 glow = "0.18"
+
+# 창에 내기. (창은 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
+[[test]]
+name = "window"
+harness = false

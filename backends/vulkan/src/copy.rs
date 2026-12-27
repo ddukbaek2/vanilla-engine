@@ -410,6 +410,35 @@ impl DeviceState {
 	}
 
 	//==============================================================================
+	/// 다 그린 화면을 위아래로 돌려 창의 버퍼에 그리고, 버퍼를 넘길 수 있는 상태로 두기.
+	/// - 화면은 첫 행이 아래이고 창의 버퍼는 첫 행이 위다. 화소마다 그대로 옮긴다.
+	///
+	/// # 인자
+	/// - `screen`: 화면의 색. (표본 하나, 버퍼와 같은 크기)
+	/// - `window_buffer`: 창의 버퍼.
+	/// - `is_kept`: 그린 버퍼의 사본을 남기는지. (시험용, 바이트의 차례는 버퍼의 형식대로다)
+	///
+	/// # 돌려줌
+	/// 남긴 사본. 짓지 못하면 까닭.
+	//==============================================================================
+	pub(crate) fn draw_window_buffer(&mut self, screen: &TargetAttachment, window_buffer: &TargetAttachment, is_kept: bool) -> Result<Option<TargetAttachment>, String> {
+		let [width, height] = screen.size.map(|length| length as f32);
+		let view = self.open_source_view(screen, false)?;
+		let quad = Quad { source_rect: [0.0, height, width, 0.0], window_format: Some(window_buffer.resource.format), ..Quad::new(QuadKind::Float, describe_plane(window_buffer), window_buffer.size) };
+		self.draw_quad(window_buffer, &quad, Some((&view, false)))?;
+		let mut kept_copy = None;
+		if is_kept {
+			let resource = self.builder.create_resource("vanilla-engine 넘긴 화면", &ResourcePlan { format: window_buffer.format, shape: TextureShape::Flat, size: window_buffer.size, level_count: 1, sample_count: 1, is_target: false, own_format: Some(window_buffer.resource.format) })?;
+			let copy = self.builder.create_attachment(&resource, window_buffer.format, window_buffer.size, 1, 0, 0, None, false)?;
+			self.copy_whole(window_buffer, &copy);
+			kept_copy = Some(copy);
+		}
+		self.commands.suspend_rendering();
+		self.commands.transition(&window_buffer.resource, window_buffer.select(), ImageState::Present, false, false);
+		Ok(kept_copy)
+	}
+
+	//==============================================================================
 	/// 스텐실 한 장을 네모로 그려 옮기기. (네모를 0 으로 비우고 비트마다 한 번씩)
 	//==============================================================================
 	fn draw_stencil_copy(&mut self, copy: &PlaneCopy) -> Result<(), String> {
@@ -429,7 +458,7 @@ impl DeviceState {
 	/// 같은 형식과 크기의 임시 판. (이 명령이 끝나면 놓인다)
 	//==============================================================================
 	pub(crate) fn create_scratch(&mut self, format: TextureFormat, size: [u32; 2]) -> Result<TargetAttachment, String> {
-		let resource = self.builder.create_resource("vanilla-engine 옮기기", &ResourcePlan { format, shape: TextureShape::Flat, size, level_count: 1, sample_count: 1, is_target: true, is_signed: false })?;
+		let resource = self.builder.create_resource("vanilla-engine 옮기기", &ResourcePlan { format, shape: TextureShape::Flat, size, level_count: 1, sample_count: 1, is_target: true, own_format: None })?;
 		self.builder.create_attachment(&resource, format, size, 1, 0, 0, None, true)
 	}
 

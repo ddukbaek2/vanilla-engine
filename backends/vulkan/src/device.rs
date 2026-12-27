@@ -12,10 +12,13 @@ use crate::memory::{BufferChunk, BufferSlice, BufferSource, Graveyard, Graveyard
 use crate::monitor::{MonitorCounts, VulkanMonitor};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
 use crate::pipeline::PipelineCache;
-use crate::quads::QuadRenderer;
+use crate::quads::{Quad, QuadKind, QuadRenderer};
 use crate::renderpass::FramebufferTable;
 use crate::texture::{read_layer_count, read_level_size, ImageView, ResourcePlan, Sampler, SurfaceRecord, TargetAttachment, TextureBuilder, TextureRecord, TextureResource};
 use crate::vertexinput::{BufferMemory, BufferRecord};
+use crate::window::{WindowOutput, WINDOW_FORMAT};
+use crate::windowtarget::{WindowSurface, WindowTarget};
+use ash::vk;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -136,6 +139,8 @@ pub(crate) struct DeviceState {
 	pub(crate) is_screen_used: bool,
 	/// 낸 프레임마다의 마지막 차례.
 	frame_serial_list: VecDeque<u64>,
+	/// 창에 내는 것. (창 없이 지었으면 None)
+	window: Option<WindowOutput>,
 	pub(crate) pass: PassState,
 	/// 위의 자원을 모두 놓은 뒤에 무덤을 비운다. (칸은 적은 차례대로 놓인다)
 	_graveyard_closer: GraveyardCloser,
@@ -232,7 +237,7 @@ impl DeviceState {
 			(false, ShaderComponent::Int | ShaderComponent::Uint) => (TextureFormat::Rgba16Uint, &[0, 0, 0, 0, 0, 0, 1, 0][..]),
 			(false, _) => (TextureFormat::Rgba8Unorm, &[0, 0, 0, 255][..]),
 		};
-		let resource = self.builder.create_resource("vanilla-engine 빈 텍스처", &ResourcePlan { format, shape, size: [1, 1], level_count: 1, sample_count: 1, is_target: false, is_signed: binding.component == ShaderComponent::Int })?;
+		let resource = self.builder.create_resource("vanilla-engine 빈 텍스처", &ResourcePlan { format, shape, size: [1, 1], level_count: 1, sample_count: 1, is_target: false, own_format: (binding.component == ShaderComponent::Int).then_some(vk::Format::R16G16B16A16_SINT) })?;
 		self.fill_texel(&resource, format, bytes)?;
 		let selection = resource.select_all();
 		let view = self.builder.create_sampled_view(&resource, format, shape, selection)?;
@@ -255,7 +260,7 @@ impl DeviceState {
 		// 앞 크기의 것을 먼저 놓는다. (크기를 바꾸는 동안 두 벌을 쥐지 않게)
 		(self.screen, self.screen_resolve) = (None, None);
 		let mut create = |label: &str, format: TextureFormat, sample_count: u32| {
-			let resource = self.builder.create_resource(label, &ResourcePlan { format, shape: TextureShape::Flat, size: screen_size, level_count: 1, sample_count, is_target: true, is_signed: false })?;
+			let resource = self.builder.create_resource(label, &ResourcePlan { format, shape: TextureShape::Flat, size: screen_size, level_count: 1, sample_count, is_target: true, own_format: None })?;
 			self.builder.create_attachment(&resource, format, screen_size, sample_count, 0, 0, None, true)
 		};
 		let sample_count = self.screen_sample_count;
@@ -285,6 +290,70 @@ impl DeviceState {
 	}
 
 	//==============================================================================
+	/// 창의 버퍼를 화면의 크기에 맞추기. (프레임 머리에서, GPU 가 버퍼를 다 쓸 때까지 기다린다)
+	/// - 짓지 못해도 프레임은 그린다. 잠시 뒤에 다시 지을 때까지 넘기지 않을 뿐이다.
+	//==============================================================================
+	fn follow_window(&mut self, screen_size: [u32; 2]) {
+		let Some(mut window) = self.window.take_if(|window| window.needs_rebuild(screen_size)) else {
+			return;
+		};
+		// 놓은 버퍼의 보기는 무덤에 들어가 있어, 기다린 뒤에 놓고 한 번 더 거둔다.
+		self.staged_byte_count = 0;
+		self.commands.drain();
+		window.release_buffers();
+		self.commands.collect();
+		let result = window.rebuild(&mut self.builder, screen_size);
+		self.commands.check_result("스왑체인의 크기 바꾸기", result);
+		self.window = Some(window);
+	}
+
+	//==============================================================================
+	/// 다 그린 화면을 창의 버퍼에 옮기는 명령 적기.
+	///
+	/// # 돌려줌
+	/// 옮겼으면 그 명령에 붙일 신호. (명령을 낸 뒤에 넘긴다) 창 없이 지었거나 넘길 수 없는 창이면 None.
+	//==============================================================================
+	fn draw_to_window(&mut self) -> Result<Option<[vk::Semaphore; 2]>, String> {
+		let Some(screen_size) = self.screen.as_ref().map(|screen| screen.size) else {
+			return Ok(None);
+		};
+		if self.commands.is_device_lost() {
+			return Ok(None);
+		}
+		let [_, completed_serial] = self.commands.read_serials();
+		let result = self.window.as_mut().map_or(Ok(None), |window| window.find_next_buffer(screen_size, completed_serial));
+		let Some((window_buffer, is_kept)) = self.commands.check_result("창의 버퍼 받기", result).flatten() else {
+			return Ok(None);
+		};
+		let Some(screen_color) = self.find_screen_color() else {
+			return Ok(None);
+		};
+		let presented_copy = self.draw_window_buffer(&screen_color, &window_buffer, is_kept)?;
+		Ok(self.window.as_mut().and_then(|window| {
+			window.presented_copy = presented_copy;
+			window.read_semaphores()
+		}))
+	}
+
+	//==============================================================================
+	/// 옮겨 둔 버퍼를 창에 넘기기.
+	///
+	/// # 인자
+	/// - `serial`: 그 버퍼에 그린 명령의 차례.
+	//==============================================================================
+	fn present_window(&mut self, serial: u64) -> bool {
+		// 명령을 내지 못했으면 다 그렸다는 신호가 오지 않는다.
+		if self.commands.is_device_lost() {
+			return false;
+		}
+		let Some(window) = &mut self.window else {
+			return false;
+		};
+		let result = window.present(serial);
+		self.commands.check_result("화면 넘기기", result).unwrap_or(false)
+	}
+
+	//==============================================================================
 	/// 붙일 것을 자원과 보기로 풀기.
 	//==============================================================================
 	fn resolve_attachment(&mut self, label: &str, attachment: &RenderTargetAttachment) -> Result<TargetAttachment, String> {
@@ -306,7 +375,7 @@ impl DeviceState {
 
 //==============================================================================
 /// Vulkan 그래픽 장치.
-/// - 창 없이 짓는다. 화면(target 이 None)에 그린 것은 안의 텍스처에만 남고 read_target 으로 읽는다. (창에 내는 것은 아직 없다)
+/// - 게임은 `install` 로 끼운다. `new_for_window` 가 엔진의 창에 붙이고, `new` 는 창 없이 짓는다. 창 없이 지으면 화면(target 이 None)에 그린 것은 안의 텍스처에만 남고 read_target 으로 읽는다.
 ///
 /// # 예제
 /// ```rust,no_run
@@ -400,7 +469,7 @@ impl VulkanDevice {
 	/// 장치. Vulkan 1.1 을 받는 GPU 나 로더가 없으면 까닭.
 	//==============================================================================
 	pub fn new_with_library(library: ShaderPackLibrary) -> Result<VulkanDevice, String> {
-		let device = VulkanDevice::create(library, 1)?;
+		let (device, _) = VulkanDevice::create(library, 1, None)?;
 		device.state.borrow().shader_builder.build_ahead();
 		Ok(device)
 	}
@@ -411,9 +480,13 @@ impl VulkanDevice {
 	/// # 인자
 	/// - `library`: 셰이더를 찾을 곳.
 	/// - `sample_count`: 바라는 화면의 표본 수. (넘지 않는 가장 큰 받는 수로 짓는다)
+	/// - `window_target`: 붙일 창. (창 없이 지으면 None)
+	///
+	/// # 돌려줌
+	/// 장치와, 창을 주었으면 그 표면. 짓지 못하면 까닭.
 	//==============================================================================
-	fn create(library: ShaderPackLibrary, sample_count: u32) -> Result<VulkanDevice, String> {
-		let gpu = Gpu::open()?;
+	fn create(library: ShaderPackLibrary, sample_count: u32, window_target: Option<WindowTarget>) -> Result<(VulkanDevice, Option<WindowSurface>), String> {
+		let (gpu, surface) = Gpu::open(window_target)?;
 		let screen_sample_count = read_sample_count(&gpu, sample_count);
 		let shader_builder = ShaderBuilder::new(VulkanShaders::new(gpu.clone()), library, read_screen_signature(screen_sample_count));
 		let memory = Rc::new(MemoryArena::new(gpu.clone()));
@@ -451,12 +524,109 @@ impl VulkanDevice {
 			is_screen_resolved: false,
 			is_screen_used: false,
 			frame_serial_list: VecDeque::new(),
+			window: None,
 			pass: PassState::new(),
 			_graveyard_closer: GraveyardCloser(graveyard),
 			memory,
 			gpu: gpu.clone(),
 		};
-		Ok(VulkanDevice { limits: read_limits(&gpu, state.commands.has_timer()), gpu, support_table: RefCell::default(), state: RefCell::new(state) })
+		Ok((VulkanDevice { limits: read_limits(&gpu, state.commands.has_timer()), gpu, support_table: RefCell::default(), state: RefCell::new(state) }, surface))
+	}
+
+	//==============================================================================
+	/// 창에 내는 장치 생성. (install_graphics_device 에 준 함수가 받은 것으로)
+	/// - 셰이더는 `ShaderPackLibrary::find_installed` 가 찾는 꾸러미의 것이다. (환경 변수 VANILLA_SHADER_PACK, 실행 파일 옆과 지금 폴더의 shaders.shaderpack)
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	///
+	/// # 돌려줌
+	/// 장치. 이 운영체제의 창이 아니거나, 꾸러미도 굽는 도구도 없거나, 이 창에 넘길 수 있는 Vulkan 1.1 의 GPU 가 없으면 까닭. (엔진이 OpenGL 로 그린다)
+	///
+	/// # 예제
+	/// 게임의 시작 파일에서 (한 줄로 하는 것은 `vanilla_vulkan::install`)
+	/// ```rust,no_run
+	/// use vanilla_vulkan::VulkanDevice;
+	///
+	/// vanilla::install_graphics_device(|request| Ok(Box::new(VulkanDevice::new_for_window(request)?)));
+	/// ```
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window(request: &vanilla::GraphicsDeviceRequest) -> Result<VulkanDevice, String> {
+		VulkanDevice::new_for_window_with_library(request, ShaderPackLibrary::find_installed(ShaderTarget::Spirv)?)
+	}
+
+	//==============================================================================
+	/// 셰이더를 찾을 곳을 정해 창에 내는 장치 생성. (꾸러미를 게임의 파일 꼴에 넣어 두었을 때)
+	///
+	/// # 인자
+	/// - `request`: 엔진이 준 창과 바라는 것.
+	/// - `library`: 셰이더를 찾을 곳. (표적은 SPIR-V)
+	///
+	/// # 돌려줌
+	/// 장치. 이 운영체제의 창이 아니거나 이 창에 넘길 수 있는 Vulkan 1.1 의 GPU 가 없으면 까닭.
+	//==============================================================================
+	#[cfg(not(vanilla_external_platform))]
+	pub fn new_for_window_with_library(request: &vanilla::GraphicsDeviceRequest, library: ShaderPackLibrary) -> Result<VulkanDevice, String> {
+		let (mut device, surface) = VulkanDevice::create(library, request.sample_count, Some(WindowTarget::new(request)?))?;
+		device.attach_window(surface, request.screen_size, request.use_vertical_sync)?;
+		Ok(device)
+	}
+
+	//==============================================================================
+	/// 창에 스왑체인을 붙이고 미리 짓기 시작하기.
+	//==============================================================================
+	#[cfg_attr(vanilla_external_platform, allow(dead_code))]
+	fn attach_window(&mut self, surface: Option<WindowSurface>, screen_size: [u32; 2], use_vertical_sync: bool) -> Result<(), String> {
+		let state = self.state.get_mut();
+		if let Some(surface) = surface {
+			let window = WindowOutput::new(self.gpu.clone(), surface, &mut state.builder, screen_size, use_vertical_sync)?;
+			// 프레임마다 쓰는 네모(화면을 창의 버퍼로)가 먼저이고 꾸러미에 든 것이 뒤다.
+			let mut window_target = TargetSignature::EMPTY;
+			window_target.colors[0] = Some(WINDOW_FORMAT);
+			state.quads.prepare(&Quad { window_format: Some(window.get_format()), ..Quad::new(QuadKind::Float, window_target, [1, 1]) }, state.shader_builder.get_workers());
+			state.window = Some(window);
+		}
+		state.shader_builder.build_ahead();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 넘긴 화면의 사본을 남기기. (시험용, 숨긴 창에도 넘긴다, 다음에 여는 프레임부터)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn keep_presented_screen(&self) {
+		if let Some(window) = &mut self.state.borrow_mut().window {
+			window.keep_presented();
+		}
+	}
+
+	//==============================================================================
+	/// 마지막에 창에 넘긴 버퍼의 바이트. (시험용, 첫 행이 위, RGBA 의 차례, keep_presented_screen 뒤에 넘긴 것만)
+	///
+	/// # 돌려줌
+	/// 가로와 세로와 바이트. 넘긴 것이 없거나 버퍼를 읽지 못하는 창이면 None.
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_presented_screen(&self) -> Option<([u32; 2], Vec<u8>)> {
+		let state = &mut *self.state.borrow_mut();
+		let window = state.window.as_ref()?;
+		let (presented_copy, is_blue_first) = (window.presented_copy.clone()?, window.get_format() == vk::Format::B8G8R8A8_UNORM);
+		let size = presented_copy.size;
+		let mut bytes = vec![0; size[0] as usize * size[1] as usize * 4];
+		state.read_attachment_bytes(&presented_copy, [0, 0, size[0] as i32, size[1] as i32], TextureFormat::Rgba8Unorm, &mut bytes).unwrap_or_else(|error| panic!("{}", error));
+		if is_blue_first {
+			bytes.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
+		}
+		Some((size, bytes))
+	}
+
+	//==============================================================================
+	/// 창의 스왑체인의 값. (시험용, 버퍼의 크기와 지금까지 넘긴 수, 창 없이 지었거나 접은 창이면 None)
+	//==============================================================================
+	#[doc(hidden)]
+	pub fn read_window_values(&self) -> Option<([u32; 2], u32)> {
+		self.state.borrow().window.as_ref().and_then(WindowOutput::read_values)
 	}
 
 	//==============================================================================
@@ -529,7 +699,7 @@ impl VulkanDevice {
 
 impl Drop for VulkanDevice {
 	//==============================================================================
-	/// 버리기. (낸 명령이 끝나기를 기다린다)
+	/// 버리기. (낸 명령이 끝나기를 기다린다, 잃은 장치면 끝나지 않을 것을 오래 기다리지 않는다)
 	//==============================================================================
 	fn drop(&mut self) {
 		let state = self.state.get_mut();
@@ -537,6 +707,12 @@ impl Drop for VulkanDevice {
 		state.shader_builder.get_workers().stop();
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
+		// 넘긴 것까지 끝나고 버퍼를 쥔 것이 없어야 스왑체인이 창에서 떨어진다. 그래야 다음 장치가 같은 창에 붙는다.
+		if let Some(mut window) = state.window.take() {
+			state.commands.drain();
+			window.release_buffers();
+			state.commands.collect();
+		}
 	}
 }
 
@@ -970,23 +1146,47 @@ impl GraphicsDevice for VulkanDevice {
 			eprintln!("{}", error);
 			return Err(DeviceError::DeviceLost);
 		}
-		Ok(())
+		state.follow_window(screen_size);
+		if state.commands.is_device_lost() { Err(DeviceError::DeviceLost) } else { Ok(()) }
 	}
 
 	//==============================================================================
-	/// 프레임 닫기. (모은 명령을 내고, 오래 쉰 것을 놓는다)
+	/// 프레임 닫기. (화면에 그린 것이 있으면 창의 버퍼에 옮기고, 모은 명령을 내고, 창에 넘기고, 오래 쉰 것을 놓고, 다음 프레임을 시작할 때까지 화면의 주사를 기다린다)
 	//==============================================================================
 	fn end_frame(&self) -> Result<(), DeviceError> {
 		let state = &mut *self.state.borrow_mut();
 		assert!(!state.pass.is_open(), "GraphicsDevice::end_frame: 패스가 열려 있습니다. end_pass 로 닫고 부릅니다.");
-		let serial = state.submit_commands();
+		let window_semaphores = if state.is_screen_used {
+			state.draw_to_window().unwrap_or_else(|error| {
+				eprintln!("{}", error);
+				None
+			})
+		}
+		else {
+			None
+		};
+		state.staged_byte_count = 0;
+		let serial = state.commands.submit_with_semaphores(window_semaphores);
 		state.frame_serial_list.push_back(serial);
+		let is_presented = window_semaphores.is_some() && state.present_window(serial);
 		let serials = state.commands.read_serials();
 		state.buffers.trim(serials);
 		state.descriptor_tables.trim(serials);
 		state.framebuffers.sweep();
 		state.memory.trim();
+		if let Some(window) = state.window.as_mut().filter(|_| !state.commands.is_device_lost()) {
+			let result = window.wait_for_next_frame(is_presented);
+			state.commands.check_result("다음 버퍼 기다리기", result);
+		}
 		if state.commands.is_device_lost() { Err(DeviceError::DeviceLost) } else { Ok(()) }
+	}
+
+	//==============================================================================
+	/// 장치를 일부러 잃게 하기. (Vulkan 에는 정말로 잃게 하는 물음이 없어 잃은 척한다)
+	//==============================================================================
+	fn lose_device(&self) -> bool {
+		self.state.borrow_mut().commands.note_lost();
+		true
 	}
 
 	//==============================================================================

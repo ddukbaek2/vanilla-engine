@@ -766,7 +766,7 @@ fn create_device_window_state(window_event_loop: &WindowEventLoop<'_>, window_at
 	}
 	let window_state = WindowState {
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-		wayland_frame_pacer: None,
+		wayland_frame_pacer: waylandframecallback::WaylandFramePacer::new(&window),
 		window: Rc::new(window),
 		output,
 	};
@@ -1726,13 +1726,14 @@ impl DesktopApplication {
 
 	//==============================================================================
 	/// 웨이랜드 프레임 콜백으로 본 가려짐 알리기. (크롬 리눅스 웨이랜드처럼 보낸 콜백이 3 초 넘게 오지 않으면 가려짐, 찍기 모드는 받지 않는다)
+	/// - 끼운 장치의 창에서는 보지 않는다. 장치가 넘기지 않은 프레임에는 콜백이 실리지 않아, 보이는 창도 가려진 것으로 읽힌다.
 	//==============================================================================
 	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 	fn update_frame_callback_occlusion(&mut self) {
 		if self.is_window_hidden {
 			return;
 		}
-		let is_frame_callback_occluded = match self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()) {
+		let is_frame_callback_occluded = match self.window_state.as_mut().filter(|window_state| matches!(window_state.output, WindowOutput::OpenGl { .. })).and_then(|window_state| window_state.wayland_frame_pacer.as_mut()) {
 			Some(wayland_frame_pacer) => {
 				wayland_frame_pacer.is_occluded()
 			}
@@ -1906,15 +1907,27 @@ impl DesktopApplication {
 			let window_size = window_state.window.inner_size();
 			self.native_frame.present_render_scaled(&self.engine_runner, window_size.width, window_size.height);
 		}
-		self.native_frame.end_device_frame(&self.engine_runner);
-		#[cfg(target_os = "windows")]
-		self.update_virtual_keyboard();
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 		let use_vertical_sync = self.engine_runner.engine.get_engine_configuration().use_vertical_sync;
+		// 끼운 장치는 프레임을 닫으면서 넘긴다. 프레임 콜백은 그 앞에 부탁해야 넘기는 것에 실리고, 기다리는 것은 넘긴 뒤에 한다.
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		let is_device_window = self.window_state.as_ref().is_some_and(|window_state| matches!(window_state.output, WindowOutput::Device { .. }));
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		if let Some(wayland_frame_pacer) = self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()).filter(|_| is_device_window) {
+			wayland_frame_pacer.prepare_swap(false);
+		}
+		self.native_frame.end_device_frame(&self.engine_runner);
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		if let Some(wayland_frame_pacer) = self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()).filter(|_| is_device_window) {
+			wayland_frame_pacer.finish_swap();
+			wayland_frame_pacer.wait_swap(use_vertical_sync);
+		}
+		#[cfg(target_os = "windows")]
+		self.update_virtual_keyboard();
 		if let Some(window_state) = &mut self.window_state {
 			self.text_input_state.apply_active_field(&window_state.window, self.engine_runner.engine.get_input_manager().get_text_input());
 			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
+			if let Some(wayland_frame_pacer) = window_state.wayland_frame_pacer.as_mut().filter(|_| !is_device_window) {
 				wayland_frame_pacer.prepare_swap(use_vertical_sync);
 			}
 			if let WindowOutput::OpenGl { surface, context } = &window_state.output {
@@ -1923,7 +1936,7 @@ impl DesktopApplication {
 				}
 			}
 			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
+			if let Some(wayland_frame_pacer) = window_state.wayland_frame_pacer.as_mut().filter(|_| !is_device_window) {
 				wayland_frame_pacer.finish_swap();
 			}
 		}

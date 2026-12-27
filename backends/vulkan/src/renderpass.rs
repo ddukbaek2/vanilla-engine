@@ -55,6 +55,8 @@ pub(crate) struct RenderPassPlan {
 	pub(crate) stencil: LoadKind,
 	/// 깊이 판을 셰이더도 함께 읽는지. (깊이와 스텐실을 쓰지 않는다)
 	pub(crate) is_depth_read_only: bool,
+	/// 창의 버퍼에 그리는 것이면 그 형식. (첫 색 판의 형식을 이것으로 바꾼다, 엔진의 형식에는 파랑이 먼저인 것이 없다)
+	pub(crate) window_format: Option<vk::Format>,
 }
 
 impl RenderPassPlan {
@@ -62,7 +64,7 @@ impl RenderPassPlan {
 	/// 모두 남기며 여는 꼴.
 	//==============================================================================
 	pub(crate) fn new(target: TargetSignature) -> RenderPassPlan {
-		RenderPassPlan { target, colors: [LoadKind::Load; MAXIMUM_COLOR_ATTACHMENT_COUNT], depth: LoadKind::Load, stencil: LoadKind::Load, is_depth_read_only: false }
+		RenderPassPlan { target, colors: [LoadKind::Load; MAXIMUM_COLOR_ATTACHMENT_COUNT], depth: LoadKind::Load, stencil: LoadKind::Load, is_depth_read_only: false, window_format: None }
 	}
 }
 
@@ -132,7 +134,7 @@ fn create_render_pass(device: &ash::Device, formats: &FormatTable, plan: &Render
 		color_reference_list[index] = vk::AttachmentReference { attachment: attachment_list.len() as u32, layout };
 		attachment_list.push(vk::AttachmentDescription {
 			flags: vk::AttachmentDescriptionFlags::empty(),
-			format: find_format(*format)?,
+			format: plan.window_format.map_or_else(|| find_format(*format), Ok)?,
 			samples,
 			load_op: plan.colors[index].read_operation(),
 			store_op: vk::AttachmentStoreOp::STORE,

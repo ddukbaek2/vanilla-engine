@@ -5,6 +5,7 @@
 //! - 이미지의 상태는 하위 자원마다 적는 차례대로 센다. 앞 명령이 쓰는 이미지는 본 명령이 이 묶음에서 아직 쓰지 않은 것이라 두 버퍼의 상태가 이어진다.
 //!   장벽은 버퍼마다 모아 두었다가, 본 명령은 렌더 패스를 열거나 옮기기 앞에, 앞 명령은 옮기기 앞과 끝에 한 번에 낸다. 렌더 패스 안에서는 장벽을 내지 못하므로, 본 명령에 장벽이나 옮기기를 적으려면 연 렌더 패스를 먼저 닫는다. (내용은 남아 이어 그린다)
 //! - 같은 판에 이어 그리는 렌더 패스 사이의 차례는 장벽이 아니라 렌더 패스의 의존이 지킨다. (renderpass.rs)
+//! - 잃은 장치에서도 엔진은 그 프레임을 끝까지 부른다. 명령은 적기만 하고 내지 않으며, 끝나지 않을 것을 오래 기다리지 않는다.
 //! - GPU 시각은 렌더 패스 밖에서만 찍는다. 타일로 그리는 GPU 는 패스 가운데의 시각을 가르지 못한다.
 //==============================================================================
 use crate::gpu::{explain, Gpu};
@@ -20,8 +21,8 @@ use std::sync::Arc;
 const MAXIMUM_SUBMISSION_COUNT: usize = 24;
 /// 시각을 찍는 칸의 수. (재기 하나에 둘)
 const TIMESTAMP_COUNT: u32 = 512;
-/// 잃은 척한 장치를 버리기 앞에 낸 명령을 기다리는 가장 긴 시간. (나노초)
-const LOST_WAIT_NANOSECOND_COUNT: u64 = 2_000_000_000;
+/// 잃은 장치에 앞서 낸 명령을 기다리는 가장 긴 시간. (나노초, 진짜로 잃었으면 바로 돌아오고, 잃은 척한 장치는 그 안에 끝난다)
+pub(crate) const LOST_WAIT_NANOSECOND_COUNT: u64 = 2_000_000_000;
 
 /// 명령 버퍼 하나와 그 메모리.
 #[derive(Clone, Copy)]
@@ -65,6 +66,28 @@ fn is_overlapped(left: &Subresources, right: &Subresources) -> bool {
 	left.first_level < right.first_level + right.level_count && right.first_level < left.first_level + left.level_count && left.first_slice < right.first_slice + right.slice_count && right.first_slice < left.first_slice + left.slice_count
 }
 
+//==============================================================================
+/// 명령 버퍼 열기.
+//==============================================================================
+fn open_buffer(device: &ash::Device, buffer: vk::CommandBuffer) -> Result<(), String> {
+	// SAFETY: 쉬는 버퍼이고, 한 번만 낸다.
+	explain("명령 버퍼 열기", unsafe { device.begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) })
+}
+
+//==============================================================================
+/// 새 명령 버퍼 짓기. (연 채로 준다)
+//==============================================================================
+fn create_pair(gpu: &Gpu) -> Result<CommandPair, String> {
+	let device = &gpu.device;
+	// SAFETY: 이 장치의 것이고, 뒤가 실패하면 앞의 것을 바로 버린다.
+	unsafe {
+		let pool = explain("명령 버퍼의 메모리 받기", device.create_command_pool(&vk::CommandPoolCreateInfo::default().flags(vk::CommandPoolCreateFlags::TRANSIENT).queue_family_index(gpu.queue_family), None))?;
+		let information = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+		let result = explain("명령 버퍼 짓기", device.allocate_command_buffers(&information)).and_then(|buffer_list| open_buffer(device, buffer_list[0]).map(|_| CommandPair { pool, buffer: buffer_list[0] }));
+		result.inspect_err(|_| device.destroy_command_pool(pool, None))
+	}
+}
+
 /// 명령의 흐름.
 pub(crate) struct CommandStream {
 	gpu: Arc<Gpu>,
@@ -91,6 +114,8 @@ pub(crate) struct CommandStream {
 	submission_list: VecDeque<Submission>,
 	pub(crate) graveyard: Rc<Graveyard>,
 	is_device_lost: bool,
+	/// 장치를 잃은 뒤 명령 버퍼를 열지 못할 때 대신 받는 것. (처음부터 열어 두고, 닫지도 내지도 않는다)
+	spare_pair: CommandPair,
 	query_pool: Option<vk::QueryPool>,
 	free_query_list: Vec<u32>,
 	timer_list: Vec<TimerRecord>,
@@ -106,6 +131,7 @@ impl CommandStream {
 	/// 흐름. 짓지 못하면 까닭.
 	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>, graveyard: Rc<Graveyard>, monitor: Rc<MonitorCounts>) -> Result<CommandStream, String> {
+		let spare_pair = create_pair(&gpu)?;
 		let query_pool = match gpu.features.timestamp_period {
 			// SAFETY: 이 장치의 것이다.
 			Some(_) => unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(TIMESTAMP_COUNT), None) }.ok(),
@@ -129,6 +155,7 @@ impl CommandStream {
 			submission_list: VecDeque::new(),
 			graveyard,
 			is_device_lost: false,
+			spare_pair,
 			query_pool,
 			free_query_list: (0..TIMESTAMP_COUNT / 2).rev().map(|index| index * 2).collect(),
 			timer_list: Vec::new(),
@@ -160,6 +187,27 @@ impl CommandStream {
 	}
 
 	//==============================================================================
+	/// 장치를 잃었다고 적기. (다음 begin_frame 이나 end_frame 이 DeviceLost 를 준다, 시험은 이것을 바로 불러 잃은 척한다)
+	/// - 이 뒤로는 낸 명령이 모두 끝난 것으로 친다. 명령이 아직 자원을 쓰고 있으면 안 되므로 여기서 한 번 기다린다.
+	//==============================================================================
+	pub(crate) fn note_lost(&mut self) {
+		if std::mem::replace(&mut self.is_device_lost, true) {
+			return;
+		}
+		let fence_list: Vec<vk::Fence> = self.submission_list.iter().map(|submission| submission.fence).filter(|fence| *fence != vk::Fence::null()).collect();
+		// SAFETY: 이 장치의 펜스와 큐다. 잃은 장치면 끝나지 않아도 돌아온다.
+		unsafe {
+			if !fence_list.is_empty() {
+				let _ = self.gpu.device.wait_for_fences(&fence_list, true, LOST_WAIT_NANOSECOND_COUNT);
+			}
+			// 먼저 낸 앞 명령에는 펜스가 없다.
+			if !self.executed_list.is_empty() {
+				let _ = self.gpu.device.queue_wait_idle(self.gpu.queue);
+			}
+		}
+	}
+
+	//==============================================================================
 	/// GPU 시간을 잴 수 있는지.
 	//==============================================================================
 	pub(crate) fn has_timer(&self) -> bool {
@@ -169,7 +217,7 @@ impl CommandStream {
 	//==============================================================================
 	/// 실패를 적고 세기. (장치를 잃은 뒤의 실패는 모두 그 탓이라 다시 적지 않는다)
 	//==============================================================================
-	fn check_result<T>(&mut self, what: &str, result: Result<T, vk::Result>) -> Option<T> {
+	pub(crate) fn check_result<T>(&mut self, what: &str, result: Result<T, vk::Result>) -> Option<T> {
 		match result {
 			Ok(value) => {
 				Some(value)
@@ -178,7 +226,9 @@ impl CommandStream {
 				if !self.is_device_lost {
 					add_count(&self.monitor.error_count, 1);
 					eprintln!("Vulkan 장치: {} 에 실패했습니다. ({:?} {})", what, error.as_raw(), error);
-					self.is_device_lost |= error == vk::Result::ERROR_DEVICE_LOST;
+					if error == vk::Result::ERROR_DEVICE_LOST {
+						self.note_lost();
+					}
 				}
 				None
 			}
@@ -199,16 +249,26 @@ impl CommandStream {
 					explain("명령 버퍼의 메모리 비우기", device.reset_command_pool(pair.pool, vk::CommandPoolResetFlags::empty())).map(|_| pair)
 				}
 				None => {
-					let pool = explain("명령 버퍼의 메모리 받기", device.create_command_pool(&vk::CommandPoolCreateInfo::default().flags(vk::CommandPoolCreateFlags::TRANSIENT).queue_family_index(self.gpu.queue_family), None));
-					pool.and_then(|pool| {
-						let information = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-						explain("명령 버퍼 짓기", device.allocate_command_buffers(&information)).map(|buffer_list| CommandPair { pool, buffer: buffer_list[0] })
-					})
+					create_pair(&self.gpu)
 				}
 			};
-			pair.and_then(|pair| explain("명령 버퍼 열기", device.begin_command_buffer(pair.buffer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))).map(|_| pair))
+			match pair {
+				// 새것은 열린 채로 온다.
+				Ok(pair) if known_pair.is_some() => open_buffer(device, pair.buffer).map(|_| pair),
+				pair => pair,
+			}
 		};
-		result.unwrap_or_else(|error| panic!("{} 메모리가 모자랍니다.", error))
+		match result {
+			Ok(pair) => {
+				pair
+			}
+			Err(_) if self.is_device_lost => {
+				self.spare_pair
+			}
+			Err(error) => {
+				panic!("{} 메모리가 모자랍니다.", error);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -511,6 +571,9 @@ impl CommandStream {
 	/// 명령 버퍼 닫기. (닫지 못하면 까닭을 적고, 내지 않는다)
 	//==============================================================================
 	fn close_pair(&mut self, pair: CommandPair) -> Option<CommandPair> {
+		if pair.pool == self.spare_pair.pool {
+			return None;
+		}
 		// SAFETY: 연 버퍼를 닫는다.
 		let result = unsafe { self.gpu.device.end_command_buffer(pair.buffer) };
 		if self.check_result("명령 버퍼 닫기", result).is_none() {
@@ -522,14 +585,26 @@ impl CommandStream {
 
 	//==============================================================================
 	/// 닫은 버퍼들을 큐에 내기.
+	/// - 내지 못하면 그 펜스는 영영 켜지지 않는다. 메모리가 모자라 내지 못한 것도 이어 갈 길이 없으므로 장치를 잃은 것으로 친다.
+	///
+	/// # 인자
+	/// - `pair_list`: 닫은 버퍼들.
+	/// - `fence`: 끝나면 켤 펜스.
+	/// - `window_semaphores`: 창의 버퍼에 그린 것이면, 버퍼를 받은 신호와 다 그리면 줄 신호.
 	//==============================================================================
-	fn execute(&mut self, pair_list: Vec<CommandPair>, fence: vk::Fence) {
+	fn execute(&mut self, pair_list: Vec<CommandPair>, fence: vk::Fence, window_semaphores: Option<[vk::Semaphore; 2]>) {
 		let buffer_list: Vec<vk::CommandBuffer> = pair_list.iter().map(|pair| pair.buffer).collect();
 		if !self.is_device_lost {
-			let submit_list = [vk::SubmitInfo::default().command_buffers(&buffer_list)];
+			let [acquired_list, rendered_list] = window_semaphores.map_or([None; 2], |semaphores| semaphores.map(Some));
+			let mut information = vk::SubmitInfo::default().command_buffers(&buffer_list);
+			if let (Some(acquired_semaphore), Some(rendered_semaphore)) = (&acquired_list, &rendered_list) {
+				information = information.wait_semaphores(std::slice::from_ref(acquired_semaphore)).wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT]).signal_semaphores(std::slice::from_ref(rendered_semaphore));
+			}
 			// SAFETY: 모두 닫은 버퍼이고, 메모리는 그 차례가 끝날 때까지 쥔다. 큐는 이 스레드만 쓴다.
-			let result = unsafe { self.gpu.device.queue_submit(self.gpu.queue, &submit_list, fence) };
-			self.check_result("명령 내기", result);
+			let result = unsafe { self.gpu.device.queue_submit(self.gpu.queue, &[information], fence) };
+			if self.check_result("명령 내기", result).is_none() {
+				self.note_lost();
+			}
 		}
 		self.executed_list.extend(pair_list);
 	}
@@ -539,7 +614,7 @@ impl CommandStream {
 	//==============================================================================
 	pub(crate) fn commit_prelude(&mut self) {
 		if let Some(pair) = self.close_prelude() {
-			self.execute(vec![pair], vk::Fence::null());
+			self.execute(vec![pair], vk::Fence::null(), None);
 		}
 	}
 
@@ -550,6 +625,19 @@ impl CommandStream {
 	/// 낸 차례. (모은 것이 없으면 마지막으로 낸 차례)
 	//==============================================================================
 	pub(crate) fn submit(&mut self) -> u64 {
+		self.submit_with_semaphores(None)
+	}
+
+	//==============================================================================
+	/// 모은 것을 신호와 함께 내기. (신호를 주면 모은 것이 있어야 한다)
+	///
+	/// # 인자
+	/// - `window_semaphores`: 창의 버퍼를 받은 신호와 다 그리면 줄 신호.
+	///
+	/// # 돌려줌
+	/// 낸 차례.
+	//==============================================================================
+	pub(crate) fn submit_with_semaphores(&mut self, window_semaphores: Option<[vk::Semaphore; 2]>) -> u64 {
 		self.suspend_rendering();
 		self.flush_main_barriers();
 		let mut pair_list: Vec<CommandPair> = self.close_prelude().into_iter().collect();
@@ -565,7 +653,7 @@ impl CommandStream {
 				}
 			};
 			let fence = self.check_result("펜스 짓기", result).unwrap_or(vk::Fence::null());
-			self.execute(pair_list, fence);
+			self.execute(pair_list, fence, window_semaphores);
 			self.submission_list.push_back(Submission { serial: self.serial, fence, pair_list: std::mem::take(&mut self.executed_list) });
 			self.serial += 1;
 		}
@@ -614,6 +702,17 @@ impl CommandStream {
 			}
 		}
 		self.collect();
+	}
+
+	//==============================================================================
+	/// 모은 것을 내고 큐가 쉴 때까지 기다리기. (넘기는 일이 기다리는 신호까지 끝난다)
+	//==============================================================================
+	pub(crate) fn drain(&mut self) {
+		let serial = self.submit();
+		self.wait_for(serial);
+		// SAFETY: 큐는 이 스레드만 쓴다. 잃은 장치면 오류로 돌아온다.
+		let result = unsafe { self.gpu.device.queue_wait_idle(self.gpu.queue) };
+		self.check_result("큐가 쉬기를 기다리기", result);
 	}
 
 	//==============================================================================
@@ -701,7 +800,7 @@ impl Drop for CommandStream {
 			for fence in fence_list.into_iter().chain(self.free_fence_list.drain(..)) {
 				device.destroy_fence(fence, None);
 			}
-			let pair_list = self.submission_list.iter().flat_map(|submission| submission.pair_list.iter()).chain(&self.free_pair_list).chain(&self.executed_list).chain(&self.main).chain(&self.prelude);
+			let pair_list = self.submission_list.iter().flat_map(|submission| submission.pair_list.iter()).chain(&self.free_pair_list).chain(&self.executed_list).chain(&self.main).chain(&self.prelude).filter(|pair| pair.pool != self.spare_pair.pool).chain([&self.spare_pair]);
 			for pair in pair_list {
 				device.destroy_command_pool(pair.pool, None);
 			}

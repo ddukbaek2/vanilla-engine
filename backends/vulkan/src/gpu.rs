@@ -2,18 +2,23 @@
 //! 로더와 인스턴스와 장치. (GPU 고르기, 있으면 쓰는 기능, 검사 층의 글)
 //! - 로더(libvulkan, vulkan-1.dll)는 실행 중에 연다. 없으면 까닭을 주고 물러선다. 링크하지 않아 Vulkan 이 없는 기계에서도 실행 파일이 켜진다.
 //! - 바닥은 Vulkan 1.1 이다. 그 뒤의 판에 든 것과 확장에는 기대지 않는다. 있으면 나은 것(GpuFeatures)은 장치에 묻고, 없을 때의 길을 따로 둔다.
+//! - 창에 내는 장치는 인스턴스와 장치 사이에 그 창의 표면을 짓고, 그 표면에 넘길 수 있는 GPU 와 큐만 고른다. 창 없이 짓는 장치는 창에 드는 확장을 켜지 않는다.
 //! - 장치와 여기서 나온 것은 여러 스레드가 나눠 쥔다(Arc). 마지막에 놓일 때 장치와 인스턴스를 버린다. 큐에 내는 것은 그리는 스레드만 한다.
 //==============================================================================
 use crate::format::FormatTable;
+use crate::windowtarget::{WindowSurface, WindowTarget};
 use ash::vk;
 use std::ffi::{c_void, CStr, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 검사 층의 이름.
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// 받는 Vulkan 의 가장 낮은 판.
 const MINIMUM_API_VERSION: u32 = vk::API_VERSION_1_1;
+
+/// 이 프로세스가 진짜 GPU 로 장치를 지은 적이 있는지. (그 뒤에는 소프트웨어 GPU 로 되살리지 않는다)
+static HAS_USED_HARDWARE: AtomicBool = AtomicBool::new(false);
 
 //==============================================================================
 /// 무엇을 하다 났는지와 함께 오류를 글로.
@@ -72,7 +77,7 @@ pub(crate) struct Gpu {
 	pub(crate) name: String,
 	pub(crate) pipeline_cache: vk::PipelineCache,
 	/// 로더. (장치와 인스턴스를 버린 뒤에 닫는다)
-	_entry: ash::Entry,
+	pub(crate) entry: ash::Entry,
 }
 
 /// 고른 GPU 하나.
@@ -136,11 +141,12 @@ fn has_name(name_list: &[&CStr], name: &CStr) -> bool {
 /// # 인자
 /// - `entry`: 로더.
 /// - `debug_level`: 0 이면 검사 층을 끄고, 1 이면 켜고, 2 면 명령 사이의 차례까지 본다.
+/// - `window_target`: 붙일 창. (없으면 창에 드는 확장을 켜지 않는다)
 ///
 /// # 돌려줌
 /// 인스턴스와, 검사 층을 켰는지.
 //==============================================================================
-fn create_instance(entry: &ash::Entry, debug_level: u32) -> Result<(ash::Instance, bool), String> {
+fn create_instance(entry: &ash::Entry, debug_level: u32, window_target: Option<&WindowTarget>) -> Result<(ash::Instance, bool), String> {
 	// SAFETY: 로더의 물음들이고, 받은 목록은 이 함수가 쥔다.
 	unsafe {
 		// 1.0 의 로더에는 판을 묻는 함수가 없다.
@@ -163,6 +169,14 @@ fn create_instance(entry: &ash::Entry, debug_level: u32) -> Result<(ash::Instanc
 		if has_name(&extension_name_list, ash::khr::portability_enumeration::NAME) {
 			enabled_name_list.push(ash::khr::portability_enumeration::NAME.as_ptr());
 			flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+		}
+		if let Some(window_target) = window_target {
+			for name in [ash::khr::surface::NAME, window_target.get_extension_name()] {
+				if !has_name(&extension_name_list, name) {
+					return Err(format!("Vulkan 장치: 로더와 드라이버가 이 창에 붙는 확장 {} 을 받지 않습니다.", name.to_string_lossy()));
+				}
+				enabled_name_list.push(name.as_ptr());
+			}
 		}
 		let has_reporter = has_layer && (has_name(&extension_name_list, ash::ext::debug_utils::NAME) || has_name(&layer_extension_name_list, ash::ext::debug_utils::NAME));
 		if has_reporter {
@@ -223,9 +237,10 @@ fn read_kind_order(kind: vk::PhysicalDeviceType) -> u32 {
 
 //==============================================================================
 /// 쓸 GPU 고르기. (따로 단 GPU 가 먼저이고, 환경 변수 VANILLA_VULKAN_ADAPTER 를 주면 이름에 그 글이 든 것만 본다)
-/// - CPU 로 흉내 내는 것(lavapipe)은 이름으로 고르거나 그것 하나뿐일 때만 쓴다.
+/// - CPU 로 흉내 내는 것(lavapipe)은 이름으로 고르거나 그것 하나뿐일 때만 쓴다. 진짜 GPU 로 돌던 게임이 드라이버를 까는 동안 그것으로 되살아나면 끝까지 느리므로, 한 번 진짜로 돈 뒤에는 이름으로 고를 때만 쓴다.
+/// - 표면을 주면 그 창에 넘길 수 있는 것만 본다. 그리는 큐가 넘기기도 하는 것이라야 한다. (데스크탑의 드라이버는 모두 그렇다)
 //==============================================================================
-fn select_physical_device(instance: &ash::Instance) -> Result<Candidate, String> {
+fn select_physical_device(instance: &ash::Instance, surface: Option<&WindowSurface>) -> Result<Candidate, String> {
 	let wanted_name = std::env::var("VANILLA_VULKAN_ADAPTER").ok().filter(|name| !name.is_empty()).map(|name| name.to_lowercase());
 	// SAFETY: 이 인스턴스의 물음들이다.
 	unsafe {
@@ -244,15 +259,27 @@ fn select_physical_device(instance: &ash::Instance) -> Result<Candidate, String>
 				reason_list.push(format!("{} (소프트웨어 GPU 라 쓰지 않는다)", name));
 				continue;
 			}
+			if properties.device_type == vk::PhysicalDeviceType::CPU && wanted_name.is_none() && HAS_USED_HARDWARE.load(Ordering::Relaxed) {
+				reason_list.push(format!("{} (앞서 진짜 GPU 로 돌아 소프트웨어 GPU 로 되살리지 않는다)", name));
+				continue;
+			}
 			if properties.api_version < MINIMUM_API_VERSION {
 				reason_list.push(format!("{} (Vulkan {}.{} 까지만 받는다)", name, vk::api_version_major(properties.api_version), vk::api_version_minor(properties.api_version)));
 				continue;
 			}
 			let family_list = instance.get_physical_device_queue_family_properties(physical_device);
-			let Some((queue_family, family)) = family_list.iter().enumerate().find(|(_, family)| family.queue_flags.contains(vk::QueueFlags::GRAPHICS)) else {
-				reason_list.push(format!("{} (그리는 큐가 없다)", name));
+			let can_present = |queue_family: usize| surface.is_none_or(|surface| surface.supports_queue(physical_device, queue_family as u32));
+			let Some((queue_family, family)) = family_list.iter().enumerate().find(|(queue_family, family)| family.queue_flags.contains(vk::QueueFlags::GRAPHICS) && can_present(*queue_family)) else {
+				reason_list.push(format!("{} ({})", name, if surface.is_some() { "이 창에 넘길 수 있는 그리는 큐가 없다" } else { "그리는 큐가 없다" }));
 				continue;
 			};
+			if surface.is_some() {
+				let extension_list = instance.enumerate_device_extension_properties(physical_device).unwrap_or_default();
+				if !extension_list.iter().any(|extension| extension.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME)) {
+					reason_list.push(format!("{} (창에 넘기는 확장 VK_KHR_swapchain 이 없다)", name));
+					continue;
+				}
+			}
 			candidate_list.push(Candidate { physical_device, properties, name, queue_family: queue_family as u32, timestamp_bit_count: family.timestamp_valid_bits });
 		}
 		// 같은 갈래면 드라이버가 준 차례를 지킨다.
@@ -265,17 +292,21 @@ impl Gpu {
 	//==============================================================================
 	/// 로더를 열고 GPU 를 골라 장치 짓기.
 	///
+	/// # 인자
+	/// - `window_target`: 붙일 창. (창 없이 지으면 None)
+	///
 	/// # 돌려줌
-	/// 장치. Vulkan 1.1 을 받는 GPU 가 없으면 까닭.
+	/// 장치와, 창을 주었으면 그 표면. Vulkan 1.1 을 받는 GPU 가 없거나 창에 붙이지 못하면 까닭.
 	//==============================================================================
-	pub(crate) fn open() -> Result<Arc<Gpu>, String> {
+	pub(crate) fn open(window_target: Option<WindowTarget>) -> Result<(Arc<Gpu>, Option<WindowSurface>), String> {
 		let debug_level = std::env::var("VANILLA_VULKAN_DEBUG").ok().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
 		let entry = open_loader()?;
-		let (instance, has_reporter) = create_instance(&entry, debug_level)?;
-		let result = Gpu::create(&entry, &instance, has_reporter);
+		let (instance, has_reporter) = create_instance(&entry, debug_level, window_target.as_ref())?;
+		let surface = window_target.map(|window_target| WindowSurface::new(&entry, &instance, window_target)).transpose();
+		let result = surface.and_then(|surface| Gpu::create(&entry, &instance, has_reporter, surface.as_ref()).map(|gpu| (gpu, surface)));
 		match result {
-			Ok(gpu) => {
-				Ok(Arc::new(gpu))
+			Ok((gpu, surface)) => {
+				Ok((Arc::new(gpu), surface))
 			}
 			Err(error) => {
 				// SAFETY: 인스턴스에서 나온 것은 모두 버렸다.
@@ -290,8 +321,8 @@ impl Gpu {
 	//==============================================================================
 	/// 인스턴스에서 장치까지 짓기. (짓지 못하면 인스턴스는 부르는 쪽이 버린다)
 	//==============================================================================
-	fn create(entry: &ash::Entry, instance: &ash::Instance, has_reporter: bool) -> Result<Gpu, String> {
-		let candidate = select_physical_device(instance)?;
+	fn create(entry: &ash::Entry, instance: &ash::Instance, has_reporter: bool, surface: Option<&WindowSurface>) -> Result<Gpu, String> {
+		let candidate = select_physical_device(instance, surface)?;
 		let Candidate { physical_device, properties, name, queue_family, timestamp_bit_count } = candidate;
 		let debug_reporter = if has_reporter { Some(open_debug_reporter(entry, instance)?) } else { None };
 		// 있으면 나은 것을 모두 없다고 치는 시험. (이것으로도 같은 그림이 나와야 한다)
@@ -320,9 +351,10 @@ impl Gpu {
 					..Default::default()
 				};
 				// 옮기는 층은 이 확장을 반드시 켜야 하고, 되는 것을 그대로 켠다.
-				let extension_name_list: &[*const std::ffi::c_char] = if is_portable { &[ash::khr::portability_subset::NAME.as_ptr()] } else { &[] };
+				let portability_name = is_portable.then_some(ash::khr::portability_subset::NAME.as_ptr());
+				let extension_name_list: Vec<*const std::ffi::c_char> = portability_name.into_iter().chain(surface.map(|_| ash::khr::swapchain::NAME.as_ptr())).collect();
 				let queue_list = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&[1.0])];
-				let mut information = vk::DeviceCreateInfo::default().queue_create_infos(&queue_list).enabled_features(&enabled).enabled_extension_names(extension_name_list);
+				let mut information = vk::DeviceCreateInfo::default().queue_create_infos(&queue_list).enabled_features(&enabled).enabled_extension_names(&extension_name_list);
 				if is_portable {
 					information = information.push_next(&mut portability);
 				}
@@ -341,6 +373,7 @@ impl Gpu {
 		let (device, supported, is_portable, has_portable_volume_targets) = created.inspect_err(|_| destroy_reporter(&debug_reporter))?;
 		// SAFETY: 이 장치의 것들이고, 큐는 장치와 함께 산다.
 		let (queue, pipeline_cache) = unsafe { (device.get_device_queue(queue_family, 0), device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).unwrap_or(vk::PipelineCache::null())) };
+		HAS_USED_HARDWARE.fetch_or(properties.device_type != vk::PhysicalDeviceType::CPU, Ordering::Relaxed);
 		let limits = properties.limits;
 		let features = GpuFeatures {
 			has_independent_blend: supported.independent_blend == vk::TRUE,
@@ -370,7 +403,7 @@ impl Gpu {
 			features,
 			name,
 			pipeline_cache,
-			_entry: entry.clone(),
+			entry: entry.clone(),
 		})
 	}
 

@@ -950,7 +950,11 @@ impl DeviceState {
 		let is_open = self.quad_rendering.is_some_and(|(render_generation, number)| number == view.number && self.commands.is_rendering_as(render_generation));
 		if !is_open {
 			let color_view_list = if is_depth { [None] } else { [Some(view)] };
-			let render_generation = begin_render_pass(&mut self.commands, &self.shader_builder, &mut self.framebuffers, &RenderPassPlan::new(quad.target), quad.size, &color_view_list, is_depth.then_some(view), &[])?;
+			let mut plan = RenderPassPlan { window_format: quad.window_format, ..RenderPassPlan::new(quad.target) };
+			if quad.window_format.is_some() {
+				plan.colors[0] = LoadKind::Discard;
+			}
+			let render_generation = begin_render_pass(&mut self.commands, &self.shader_builder, &mut self.framebuffers, &plan, quad.size, &color_view_list, is_depth.then_some(view), &[])?;
 			self.quad_rendering = Some((render_generation, view.number));
 		}
 		let is_linear = source.is_some_and(|(_, is_linear)| is_linear);

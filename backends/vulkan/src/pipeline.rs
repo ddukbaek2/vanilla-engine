@@ -132,6 +132,8 @@ pub(crate) struct StateParts<'a> {
 	pub(crate) blend_list: &'a [vk::PipelineColorBlendAttachmentState],
 	pub(crate) is_alpha_to_coverage: bool,
 	pub(crate) target: &'a TargetSignature,
+	/// 창의 버퍼에 그리는 것이면 그 형식.
+	pub(crate) window_format: Option<vk::Format>,
 }
 
 //==============================================================================
@@ -147,7 +149,7 @@ fn create_module(gpu: &Gpu, bytes: &[u8]) -> Result<vk::ShaderModule, vk::Result
 /// 파이프라인 짓기. (어느 스레드에서나)
 //==============================================================================
 pub(crate) fn create_state(gpu: &Arc<Gpu>, render_passes: &RenderPassTable, parts: &StateParts) -> Result<Arc<PipelineObject>, String> {
-	let render_pass = render_passes.find(&RenderPassPlan::new(*parts.target))?;
+	let render_pass = render_passes.find(&RenderPassPlan { window_format: parts.window_format, ..RenderPassPlan::new(*parts.target) })?;
 	let mut module_list: Vec<vk::ShaderModule> = Vec::new();
 	let mut result = Ok(());
 	for bytes in [parts.vertex_code, parts.fragment_code] {
@@ -287,6 +289,7 @@ pub(crate) fn build_pipeline(plan: &PipelinePlan) -> Result<Arc<PipelineObject>,
 		blend_list: &describe_blend(&shape.state, &shape.target),
 		is_alpha_to_coverage: shape.state.is_alpha_to_coverage && shape.target.sample_count > 1,
 		target: &shape.target,
+		window_format: None,
 	})
 }
 

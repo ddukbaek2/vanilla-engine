@@ -19,6 +19,7 @@ use vanilla_backendshared::{lock, BuildJob, BuildPlatform, BuildResult, ShaderBa
 
 /// 백엔드가 같이 쓰는 타입에 Vulkan 의 것을 끼운 이름들.
 pub(crate) type BuildSlot<T> = vanilla_backendshared::BuildSlot<T, VulkanShaders>;
+pub(crate) type WorkerPool = vanilla_backendshared::WorkerPool<VulkanShaders>;
 pub(crate) type ShaderBuilder = vanilla_backendshared::ShaderBuilder<VulkanShaders>;
 pub(crate) type BuiltShader = vanilla_backendshared::BuiltShader<VulkanShaders>;
 pub(crate) type Program = vanilla_backendshared::Program<VulkanShaders>;

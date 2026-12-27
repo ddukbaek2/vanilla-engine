@@ -51,6 +51,10 @@ pub(crate) enum ImageState {
 	CopySource,
 	/// 옮기기의 대상.
 	CopyTarget,
+	/// 스왑체인에서 막 받은 버퍼. (내용은 버린다)
+	Acquired,
+	/// 창에 넘길 수 있는 버퍼.
+	Present,
 }
 
 impl ImageState {
@@ -73,6 +77,9 @@ impl ImageState {
 			(ImageState::SampledInVertex, true) => (Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | depth_stages, Access::SHADER_READ | Access::DEPTH_STENCIL_ATTACHMENT_READ),
 			(ImageState::CopySource, _) => (Layout::TRANSFER_SRC_OPTIMAL, Stage::TRANSFER, Access::TRANSFER_READ),
 			(ImageState::CopyTarget, _) => (Layout::TRANSFER_DST_OPTIMAL, Stage::TRANSFER, Access::TRANSFER_WRITE),
+			// 받은 신호를 색 판의 단계에서 기다리므로 장벽도 그 단계에서 이어야 차례가 끊기지 않는다.
+			(ImageState::Acquired, _) => (Layout::UNDEFINED, Stage::COLOR_ATTACHMENT_OUTPUT, Access::empty()),
+			(ImageState::Present, _) => (Layout::PRESENT_SRC_KHR, Stage::BOTTOM_OF_PIPE, Access::empty()),
 		}
 	}
 
@@ -213,8 +220,8 @@ pub(crate) struct ResourcePlan {
 	pub(crate) sample_count: u32,
 	/// 색 판이나 깊이 판에 붙일 수 있게.
 	pub(crate) is_target: bool,
-	/// 네 정수를 부호 있는 형식으로 짓는지. (부호 있는 정수의 샘플러에 거는 빈 텍스처)
-	pub(crate) is_signed: bool,
+	/// 엔진의 형식 대신 쓸 것. (엔진에 없는 것: 부호 있는 정수의 샘플러에 거는 빈 텍스처, 창의 버퍼의 사본)
+	pub(crate) own_format: Option<vk::Format>,
 }
 
 /// 샘플러의 열쇠. (읽을 밉 단계의 범위는 보기의 것이라 뺀다)
@@ -266,10 +273,8 @@ impl TextureBuilder {
 	/// 이미지 짓기. (내용은 정해지지 않는다)
 	//==============================================================================
 	pub(crate) fn create_resource(&mut self, label: &str, plan: &ResourcePlan) -> Result<Rc<TextureResource>, String> {
-		let mut format = self.gpu.formats.find(plan.format).ok_or_else(|| format!("Vulkan 장치: '{}' 의 형식 {:?} 이 없습니다.", label, plan.format))?;
-		if plan.is_signed {
-			format = vk::Format::R16G16B16A16_SINT;
-		}
+		let known_format = self.gpu.formats.find(plan.format).ok_or_else(|| format!("Vulkan 장치: '{}' 의 형식 {:?} 이 없습니다.", label, plan.format))?;
+		let format = plan.own_format.unwrap_or(known_format);
 		let (slice_count, depth, image_type, mut flags) = match plan.shape {
 			TextureShape::Flat => (1, 1, vk::ImageType::TYPE_2D, vk::ImageCreateFlags::empty()),
 			TextureShape::Cube => (6, 1, vk::ImageType::TYPE_2D, vk::ImageCreateFlags::CUBE_COMPATIBLE),
@@ -320,6 +325,31 @@ impl TextureBuilder {
 			main_use_serial: Cell::new(0),
 			graveyard: self.graveyard.clone(),
 		}))
+	}
+
+	//==============================================================================
+	/// 스왑체인의 이미지 하나를 자원으로. (이미지는 스왑체인의 것이라 버릴 때 놓지 않는다)
+	///
+	/// # 인자
+	/// - `image`: 이미지.
+	/// - `format`: 스왑체인의 형식.
+	//==============================================================================
+	pub(crate) fn adopt_image(&self, image: vk::Image, format: vk::Format) -> Rc<TextureResource> {
+		self.gpu.set_label(image, "vanilla-engine 창의 버퍼");
+		Rc::new(TextureResource {
+			image,
+			lease: Cell::new(None),
+			format,
+			aspects: vk::ImageAspectFlags::COLOR,
+			is_depth: false,
+			is_volume: false,
+			level_count: 1,
+			slice_count: 1,
+			state_table: RefCell::new(StateTable { uniform: Some(ImageState::Acquired), state_list: Vec::new() }),
+			last_use_serial: Rc::new(Cell::new(0)),
+			main_use_serial: Cell::new(0),
+			graveyard: self.graveyard.clone(),
+		})
 	}
 
 	//==============================================================================
@@ -543,7 +573,7 @@ impl TextureRecord {
 		let level_count = descriptor.level_count.clamp(1, 32 - maximum_length.leading_zeros());
 		let is_target_wanted = !is_compressed && (descriptor.usage.is_render_target || descriptor.usage.is_copied || level_count > 1 || descriptor.format.is_depth());
 		let is_target = is_target_wanted && builder.is_target_format(descriptor.format);
-		let resource = builder.create_resource(descriptor.label, &ResourcePlan { format: descriptor.format, shape: descriptor.shape, size: descriptor.size, level_count, sample_count: 1, is_target, is_signed: false })?;
+		let resource = builder.create_resource(descriptor.label, &ResourcePlan { format: descriptor.format, shape: descriptor.shape, size: descriptor.size, level_count, sample_count: 1, is_target, own_format: None })?;
 		let selection = resource.select_all();
 		let sampled_view = builder.create_sampled_view(&resource, descriptor.format, descriptor.shape, selection)?;
 		let mut record = TextureRecord {
@@ -640,7 +670,7 @@ impl SurfaceRecord {
 		let supports = |sample_count: u32| sample_count == 1 || sample_count.is_power_of_two() && supports_sample_count(&builder.gpu.instance, builder.gpu.physical_device, format, descriptor.format.is_depth(), sample_count);
 		let sample_count = (descriptor.sample_count.max(1)..=limits.maximum_sample_count.max(1)).find(|sample_count| supports(*sample_count)).ok_or_else(|| format!("GraphicsDevice::create_surface: '{}' 의 표본 수 {} 은 'vulkan' 장치의 한도 {} 을 넘습니다.", descriptor.label, descriptor.sample_count, limits.maximum_sample_count))?;
 		let size = descriptor.size.map(|length| length.max(1));
-		let resource = builder.create_resource(descriptor.label, &ResourcePlan { format: descriptor.format, shape: TextureShape::Flat, size, level_count: 1, sample_count, is_target: true, is_signed: false })?;
+		let resource = builder.create_resource(descriptor.label, &ResourcePlan { format: descriptor.format, shape: TextureShape::Flat, size, level_count: 1, sample_count, is_target: true, own_format: None })?;
 		Ok(SurfaceRecord { attachment: builder.create_attachment(&resource, descriptor.format, size, sample_count, 0, 0, None, true)? })
 	}
 }
