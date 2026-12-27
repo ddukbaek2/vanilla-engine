@@ -73,7 +73,7 @@ pub(crate) struct CommandStream {
 	lost_pair: CommandPair,
 	/// 본 명령의 모아 둔 장벽.
 	barrier_list: Vec<D3D12_RESOURCE_BARRIER>,
-	/// 다음 명령 앞에 그 상태여야 하는 하위 자원들. (검사 층을 켰을 때만 모은다)
+	/// 다음 명령 앞에 그 상태여야 하는 하위 자원들. (검사 층을 켰을 때만 모으고, 묶음을 낼 때 비운다)
 	wanted_state_list: Vec<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 	/// 지금 모으는 묶음의 차례. (1 부터)
 	serial: u64,
@@ -633,6 +633,11 @@ impl CommandStream {
 	//==============================================================================
 	pub(crate) fn submit(&mut self) -> u64 {
 		self.flush_barriers();
+		// 뒤에 명령이 없어 아직 묻지 않은 상태. (남겨 두면 자원을 쥐어 스왑체인이 크기를 바꾸지 못한다)
+		if let Some(list) = self.main.as_ref().map(|pair| pair.list.clone()) {
+			self.check_wanted_states(&list);
+		}
+		self.wanted_state_list.clear();
 		if self.main.is_some() || self.prelude.is_some() {
 			self.record_timer_resolves();
 		}
