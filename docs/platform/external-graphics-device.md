@@ -307,7 +307,7 @@ end_frame                                화면의 패스를 열었으니 화면
 
 엔진과 게임의 셰이더는 GLSL ES 3.00 의 글이다. 백엔드는 글을 옮기지 않고, 미리 구운 꾸러미에서 두 글의 SHA-256 으로 옮긴 셰이더와 되비추기 자료를 찾는다. 굽는 도구는 `tools/shaderbaker` 다. ([TOOLS.md](../../tools/TOOLS.md) 의 shaderbaker 절)
 
-1. 게임을 데스크탑에서 OpenGL 로 돌려 짓는 셰이더와 그리는 파이프라인을 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>` 여러 번, 여러 기계에서 돌려 모아도 된다.
+1. 게임을 데스크탑에서 OpenGL 로 돌려 짓는 셰이더와 그리는 파이프라인을 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>` 여러 번, 여러 기계에서 돌려 모아도 된다. 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도가 바뀌면 엔진이 지을 셰이더는 그 실행에 나오지 않아도 함께 적힌다. 게임의 내용(재질, 켠 효과, 빛의 꼴)은 그 실행에서 쓴 것만 적히므로 게임의 화면을 골고루 지나간다.
 2. 굽는다. `shaderbaker <글 폴더> --output shaders.shaderpack --target dxil`
 3. 장치를 지을 때 싣는다. `ShaderPackLibrary::find_installed` 는 `VANILLA_SHADER_PACK=<파일>` 이나, 실행 파일의 폴더와 맥 앱 묶음의 Resources 와 지금 폴더의 `shaders.shaderpack` 을 찾아 싣고, 없으면 무엇을 해야 하는지 까닭으로 준다. 꾸러미가 게임의 파일 꼴에 들어 있으면 바이트로 연다.
 

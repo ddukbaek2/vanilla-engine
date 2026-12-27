@@ -2501,7 +2501,8 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 처음 쓸 때 짓는 프로그램을 셰이더 적기에 알리기. (어느 게임에서나 쓸 수 있어 그래픽을 지을 때 적는다)
+	/// 처음 쓸 때 짓는 프로그램을 셰이더 적기에 알리기. (어느 게임에서나 쓸 수 있고 열 남짓한 작은 것이라 그래픽을 지을 때 모두 적는다)
+	/// - 뒤 흐림은 품질 항목 BackdropBlurEnabled 가 끄고, 패스의 갈래는 시그마와 화면의 배율과 해상도 배율이 정한다.
 	/// - 묶어 그리기의 글은 텍스처 칸 수가 정한다. 적는 기계의 칸이 모자라도 다른 기계는 한도까지 쓰므로 가장 많은 것을 적는다. (적는 기계의 것은 지을 때 적힌다)
 	//==============================================================================
 	fn note_reachable_programs(programs: &ReachablePrograms) {
@@ -2509,6 +2510,7 @@ impl Graphic {
 		programs.add("Graphic/blend", VERTEXSHADER_SOURCE, BLEND_FRAGMENTSHADER_SOURCE);
 		programs.add("Graphic/particle", PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_FRAGMENTSHADER_SOURCE);
 		programs.add("Graphic/particle blend", PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_BLEND_FRAGMENTSHADER_SOURCE);
+		BackdropBlurRenderer::note_reachable_programs(programs);
 		crate::core::screenframebuffer::ScreenFramebuffer::note_reachable_programs(programs);
 	}
 
@@ -6492,8 +6494,6 @@ impl Graphic {
 	/// 그리면 참.
 	//==============================================================================
 	pub fn is_backdrop_blur_enabled(&self) -> bool {
-		// 묻는 것은 흐림을 그리려는 것이다. 끈 품질로 적으면 그리지 않아 빠지므로 여기서 적는다.
-		reachableprogram::note_once("BackdropBlurRenderer", BackdropBlurRenderer::note_reachable_programs);
 		self.is_backdrop_blur_enabled
 	}
 
@@ -6646,7 +6646,7 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_backdrop_blur(&mut self, rect: Rect, round_size: f64, sigma: f64) -> bool {
-		if !self.is_backdrop_blur_enabled() || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
+		if !self.is_backdrop_blur_enabled || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
 			return false;
 		}
 		let transform_matrix = self.transform_matrix;

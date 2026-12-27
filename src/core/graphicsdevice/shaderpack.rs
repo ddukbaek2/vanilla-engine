@@ -2,6 +2,7 @@
 //! 구운 셰이더 꾸러미. (.shaderpack, 네이티브만)
 //! - 엔진과 게임의 셰이더 글은 늘 GLSL ES 3.00 이다. OpenGL 과 웹은 그 글을 그대로 짓고, 다른 백엔드는 두 글의 SHA-256 을 열쇠로 이 꾸러미에서 옮긴 것(MSL, metallib, DXIL, SPIR-V)을 찾는다.
 //!   꾸러미는 tools/shaderbaker 가 굽는다. 찾기와 그 자리에서 굽기는 shaderpack/library.rs, 무엇을 구울지 적기는 shaderpack/record.rs 다.
+//!   꾸러미에 없는 셰이더의 기능은 그려지지 않는다. 그래서 적기는 적는 실행에서 지은 것만이 아니라, 품질 설정과 창의 크기와 기계의 한도가 바뀌면 엔진이 지을 것도 함께 적는다. (core/reachableprogram.rs)
 //! - 짝마다 개발할 때 그 셰이더로 그린 파이프라인의 꼴(ShaderPipeline, shaderpack/pipeline.rs)도 싣는다. 백엔드가 그리기 전에 뒤에서 미리 지어, 처음 그리는 순간에 서지 않는다. 적은 것이 없는 짝은 그리는 순간에 짓는다.
 //! - 백엔드는 vanilla::graphicsdevice::shaderpack 으로 쓴다. 꾸러미를 쓰는 함수와 지은 셰이더를 적는 함수는 도구만 부르는 것이라 문서에 나오지 않는다.
 //!

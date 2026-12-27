@@ -198,10 +198,7 @@ impl Scene for PictureScene {
 		graphic.draw_circle(Vector2::create(20.0, 20.0), 12.0);
 		graphic.set_blend_mode(BlendMode::Normal);
 		for (index, sigma) in [0.5, 3.0, 9.0, 40.0].into_iter().enumerate() {
-			// 게임은 켜졌는지 묻고 대신 칠하거나, 묻지 않고 부른다.
-			if index > 0 || graphic.is_backdrop_blur_enabled() {
-				graphic.draw_backdrop_blur(Rect::create(4.0, 10.0, 40.0, 24.0), if index % 2 == 0 { 5.0 } else { 0.0 }, sigma);
-			}
+			graphic.draw_backdrop_blur(Rect::create(4.0, 10.0, 40.0, 24.0), if index % 2 == 0 { 5.0 } else { 0.0 }, sigma);
 		}
 		graphic.set_blend_mode(BlendMode::SourceIn);
 		graphic.draw_backdrop_blur(Rect::create(4.0, 10.0, 40.0, 24.0), 5.0, 6.0);

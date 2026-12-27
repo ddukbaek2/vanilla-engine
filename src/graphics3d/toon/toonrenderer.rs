@@ -7740,20 +7740,18 @@ impl ToonRenderer {
 	#[allow(clippy::too_many_arguments)]
 	fn read_mesh_planned_scene(&self, shader: &Shader, table: &MeshShaderTable, material_base: &MaterialBase, material_keyword_mask: u32, light_environment: &LightEnvironment, is_shadow_received: bool, is_shadow_extinction: bool, lightmap: Option<&Lightmap>) -> (u32, IndirectMode) {
 		let is_environment_planned = light_environment.get_id() == self.light_set.get_light_environment().get_id();
-		if is_environment_planned && light_environment.get_environment_map().is_some() {
-			light_environment.follow_quality_settings();
-		}
 		self.read_mesh_built_scene(shader, table, material_base, material_keyword_mask, light_environment, is_shadow_received, is_shadow_extinction, lightmap, is_environment_planned)
 	}
 
 	//==============================================================================
-	/// 미리 지을 몸의 장면 낱말과 바탕빛 길의 셈. (is_environment_planned 면 장면 빛의 환경맵을 다 지어진 것으로 본다, 품질은 지금 걸린 값이다)
+	/// 미리 지을 몸의 장면 낱말과 바탕빛 길의 셈. (is_environment_planned 면 장면 빛의 환경맵을 다 지어진 것으로 본다)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	fn read_mesh_built_scene(&self, shader: &Shader, table: &MeshShaderTable, material_base: &MaterialBase, material_keyword_mask: u32, light_environment: &LightEnvironment, is_shadow_received: bool, is_shadow_extinction: bool, lightmap: Option<&Lightmap>, is_environment_planned: bool) -> (u32, IndirectMode) {
 		let mut scene_keyword_mask = self.read_mesh_scene_keyword_mask(table, material_base, light_environment, is_shadow_received, is_shadow_extinction);
 		let mut indirect_mode = light_environment.read_active_indirect_mode();
 		if is_environment_planned && light_environment.get_environment_map().is_some() {
+			light_environment.follow_quality_settings();
 			if light_environment.is_reflection_enabled() {
 				scene_keyword_mask |= table.environment_reflection;
 			}
