@@ -29,7 +29,9 @@ struct LooseException {
 /// - 바둑판과 화소로 녹이기와 문턱과 계단 색은 문턱에 걸린 화소가 이쪽저쪽으로 갈린다. 낡은 필름은 보간한 자리의 비트를 해시해 끝자리만 달라도 잡음이 바뀐다.
 /// - 3D 는 모서리의 래스터와 표본의 자리, 그림자의 경계, 반짝임의 끝에서 갈린다. 넓게 달라진 것은 8 x 8 화소의 평균이 잡는다.
 /// - 색을 나누는 섞기(닷지, 번)와 채도 섞기는 0 에 가까운 수로 나눈다. 실수 큐브는 밝은 면과 어두운 면의 이음새에서 거르는 법이 갈린다.
-const LOOSE_EXCEPTION_LIST: [LooseException; 10] = [
+const LOOSE_EXCEPTION_LIST: [LooseException; 12] = [
+	// 살의 경계가 화소의 줄에 걸려, 표본 넷일 때 그 줄이 어느 쪽인지 GPU 마다 갈린다.
+	LooseException { name_start: "효과 blinds", allowed_ratio: 0.005, maximum_difference: 255.0 },
 	LooseException { name_start: "효과 checkerWipe", allowed_ratio: 0.01, maximum_difference: 255.0 },
 	LooseException { name_start: "효과 pixelDissolve", allowed_ratio: 0.006, maximum_difference: 255.0 },
 	LooseException { name_start: "효과 threshold", allowed_ratio: 0.0005, maximum_difference: 255.0 },
@@ -38,6 +40,8 @@ const LOOSE_EXCEPTION_LIST: [LooseException; 10] = [
 	LooseException { name_start: "섞기 saturation", allowed_ratio: 0.0015, maximum_difference: 40.0 },
 	LooseException { name_start: "섞기 color-burn", allowed_ratio: 0.0006, maximum_difference: 16.0 },
 	LooseException { name_start: "섞기 color-dodge", allowed_ratio: 0.0006, maximum_difference: 16.0 },
+	// 뺀 값이 0 에 가까우면 sRGB 의 가장 가파른 데라, 선형의 반올림 하나가 7 까지 벌어진다. (NVIDIA)
+	LooseException { name_start: "Rgba8UnormSrgb 식 ReverseSubtract", allowed_ratio: 0.04, maximum_difference: 8.0 },
 	LooseException { name_start: "3D ", allowed_ratio: 0.02, maximum_difference: 255.0 },
 	LooseException { name_start: "Rgba16Float 큐브", allowed_ratio: 0.02, maximum_difference: 40.0 },
 ];

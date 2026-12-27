@@ -73,7 +73,9 @@ fn deferred_programs_build_in_the_background() {
 	device.set_pipeline(&PipelineDescriptor { state: RenderState { color_write: [true, false, true, true], ..state }, ..descriptor }).expect("파이프라인");
 	println!("파이프라인 고르기: 미리 지은 것 {:?}, 그 자리에서 {:?}", prepared_time, start.elapsed());
 	device.end_pass();
-	assert_eq!(read_pixel(device, Some(target), [16, 16]), [255, 128, 64, 255]);
+	// 0.5 는 GPU 에 따라 127 이나 128 이 된다. (명세가 둘 다 받는다)
+	let color = read_pixel(device, Some(target), [16, 16]);
+	assert!(color == [255, 128, 64, 255] || color == [255, 127, 64, 255], "{:?}", color);
 	// 맡긴 채로 지워도 된다.
 	let abandoned = device.create_program(&describe(COLOR_SOURCE)).expect("맡기기");
 	device.delete_program(abandoned);

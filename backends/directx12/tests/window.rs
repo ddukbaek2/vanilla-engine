@@ -22,7 +22,7 @@ mod checks {
 	/// 도는 도중에 장치를 잃게 하는 프로세스가 끝나지 않았을 때의 끝 코드.
 	const STUCK_EXIT_CODE: i32 = 3;
 	const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
-	const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
+	const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.6];
 	const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 	//==============================================================================
@@ -132,7 +132,7 @@ mod checks {
 			device.end_pass();
 			let mut bytes = [0u8; 4];
 			device.read_target(None, 0, [39, 29, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
-			assert_eq!(bytes, [0, 255, 0, 128], "화면 읽기는 왼쪽 아래에서 잰다");
+			assert_eq!(bytes, [0, 255, 0, 153], "화면 읽기는 왼쪽 아래에서 잰다");
 			// 화면에서 텍스처로 옮기는 것과 판으로 옮기는 것도 푼 색을 읽는다.
 			let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
 			let texture = device.create_texture(&TextureDescriptor::new_target_plane("Window test", TextureFormat::Rgba8Unorm, [8, 8], sampler)).unwrap();
@@ -143,7 +143,7 @@ mod checks {
 				device.read_target(Some(copy_target), 0, [x, y, 1, 1], TextureFormat::Rgba8Unorm, &mut bytes).unwrap();
 				bytes
 			});
-			let expected_copies = [[0, 255, 0, 128], [255, 0, 0, 255], [255, 0, 0, 255]];
+			let expected_copies = [[0, 255, 0, 153], [255, 0, 0, 255], [255, 0, 0, 255]];
 			assert_eq!(read_copies(), expected_copies, "화면에서 텍스처로 옮기기");
 			open_pass(&device, Some(copy_target), Some(BLUE));
 			device.end_pass();
@@ -159,8 +159,8 @@ mod checks {
 			assert_eq!(presented.0, [width, height], "버퍼의 크기");
 			for (x, y, expected_pixel, place) in [
 				(0, 0, [255, 0, 0, 255], "왼쪽 위"),
-				(0, height - 1, [0, 255, 0, 128], "왼쪽 아래"),
-				(39, height - 30, [0, 255, 0, 128], "왼쪽 아래 네모의 끝"),
+				(0, height - 1, [0, 255, 0, 153], "왼쪽 아래"),
+				(39, height - 30, [0, 255, 0, 153], "왼쪽 아래 네모의 끝"),
 				(40, height - 30, [255, 0, 0, 255], "네모의 오른쪽 밖"),
 				(39, height - 31, [255, 0, 0, 255], "네모의 위쪽 밖"),
 				(width - 1, 0, [0, 0, 255, 255], "오른쪽 위"),
@@ -177,7 +177,7 @@ mod checks {
 			device.end_pass();
 			device.end_frame().unwrap();
 			let presented = device.read_presented_screen().expect("넘긴 버퍼");
-			assert_eq!([read_presented_pixel(&presented, 10, 10), read_presented_pixel(&presented, 10, height - 10)], [[0, 0, 0, 0], [0, 255, 0, 128]]);
+			assert_eq!([read_presented_pixel(&presented, 10, 10), read_presented_pixel(&presented, 10, height - 10)], [[0, 0, 0, 0], [0, 255, 0, 153]]);
 
 			// 화면의 크기가 바뀌면 버퍼도 바뀐다.
 			for (step, size) in [[200, 100], [64, 300], [1000, 700], [width, height]].into_iter().enumerate() {
@@ -193,7 +193,7 @@ mod checks {
 				device.end_pass();
 				device.blit(&BlitDescriptor::new_color(Some(target), [0, 0, width as i32, height as i32], None, [0, 0, width as i32, height as i32]));
 				device.end_frame().unwrap();
-				assert_eq!(read_presented_pixel(&device.read_presented_screen().unwrap(), 3, 3), [0, 255, 0, 128]);
+				assert_eq!(read_presented_pixel(&device.read_presented_screen().unwrap(), 3, 3), [0, 255, 0, 153]);
 			}
 			device.wait_idle();
 			assert_eq!(device.get_monitor().read_error_count(), 0, "GPU 나 검사 층의 오류");
