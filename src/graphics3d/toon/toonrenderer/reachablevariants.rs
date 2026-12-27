@@ -3,6 +3,7 @@
 //! - 그리기마다, 하는 사람이 품질을 바꾸면 렌더러가 가질 값 한 벌(ToonQualityState)을 하나씩 걸어 보며 그리기와 같은 함수로 변형을 골라 적는다. 다 본 뒤 앞의 값으로 되돌린다.
 //!   그래서 어느 품질로 적든, 적는 실행이 보여 준 재질과 빛에서 나올 수 있는 것이 다 적힌다.
 //! - 품질을 따르지 않게 한 항목(set_quality_following, set_shadow_filter 같은 것)은 게임이 정한 값만 본다.
+//! - 그리기의 뜨거운 길에서 부르는 것은 펴지 않고 차갑다고 적는다. (적기를 켜지 않은 게임의 그리기가 느려지지 않게)
 //! - 새 품질 항목이 변형을 가르면 ToonQualityState 에 칸을 더하고 list_quality_states 와 apply_quality_state 에 넣는다.
 //! - 툰의 기능을 더는 품질 항목(ToonFeatureMask)은 값이 끝없이 많다. 네 단계의 표에 든 값과 지금 값만 본다. 게임이 다른 값을 실행 중에 고르게 하면 그 값으로도 적는다.
 //==============================================================================
@@ -261,6 +262,8 @@ impl ToonRenderer {
 	/// - `is_morphed`: 모프 타깃을 넣은 칸인지.
 	/// - `is_instanced`: 인스턴스로 그리는지.
 	//==============================================================================
+	#[cold]
+	#[inline(never)]
 	pub(super) fn note_reachable_solid(&mut self, options: &ToonDrawOptions, outline_feature_mask: u32, instance_layout: Option<&ToonInstanceLayout>, is_morphed: bool, is_instanced: bool) {
 		let color_space = self.renderer.color_space;
 		let material = options.material;
@@ -321,6 +324,8 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 셰이더를 든 재질의 그리기 하나가 나중에 지을 수 있는 것 적기. (몸의 변형과 그림자 깊이)
 	//==============================================================================
+	#[cold]
+	#[inline(never)]
 	pub(super) fn note_reachable_mesh(&mut self, draw: &ReachableMeshDraw) {
 		let color_space = self.renderer.color_space;
 		let mesh_material = draw.mesh_material;
@@ -433,6 +438,8 @@ impl ToonRenderer {
 	//==============================================================================
 	/// 가짜 그림자나 앞머리 그림자 하나 적기. (LOD 교차 페이드를 쓰면 디더를 넣은 것도)
 	//==============================================================================
+	#[cold]
+	#[inline(never)]
 	pub(super) fn note_fake_shadow(&self, toon_shader: &Shader, request: &FakeShadowProgramRequest) {
 		for is_lod_faded in ToonRenderer::list_lod_faded(request.program_slot & TOON_DRAW_FEATURE_LOD_FADE != 0) {
 			self.note_fake_shadow_slot(toon_shader, &FakeShadowProgramRequest { program_slot: read_program_slot(request.program_slot & TOON_DRAW_FEATURE_MORPH != 0, *is_lod_faded), ..*request });

@@ -37,6 +37,7 @@ static RECORD_FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
 //==============================================================================
 /// 적을 폴더. (적기를 켜지 않았으면 None)
 //==============================================================================
+#[inline]
 fn find_record_folder() -> Option<&'static Path> {
 	RECORD_FOLDER.get_or_init(|| std::env::var_os("VANILLA_SHADER_RECORD_PATH").filter(|path| !path.is_empty()).map(PathBuf::from)).as_deref()
 }
@@ -44,6 +45,7 @@ fn find_record_folder() -> Option<&'static Path> {
 //==============================================================================
 /// 적기를 켰는지. (데스크탑이 장치를 고를 때와, 엔진이 나중에 지을 수 있는 것을 적을지 볼 때 묻는다, core/reachableprogram.rs)
 //==============================================================================
+#[inline]
 pub(crate) fn is_recording() -> bool {
 	find_record_folder().is_some()
 }
