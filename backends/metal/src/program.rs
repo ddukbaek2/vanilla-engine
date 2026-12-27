@@ -35,6 +35,8 @@ pub(crate) type ProgramRecord = vanilla_backendshared::ProgramRecord<MetalShader
 
 /// 일꾼의 등급. (qos_class_t 의 QOS_CLASS_USER_INITIATED)
 const WORKER_QUALITY_CLASS: u32 = 0x19;
+/// 그리는 스레드가 기다리는 스레드의 등급. (qos_class_t 의 QOS_CLASS_USER_INTERACTIVE, 주 스레드와 같다)
+const FRAME_QUALITY_CLASS: u32 = 0x21;
 /// 단계의 이름. (정점, 조각, 오류 글과 이름표에 쓴다)
 const STAGE_NAME_LIST: [&str; 2] = ["정점", "조각"];
 
@@ -46,6 +48,16 @@ extern "C" {
 	fn dispatch_data_create(buffer: *const c_void, byte_count: usize, queue: *mut c_void, destructor: *mut c_void) -> *mut AnyObject;
 	/// 지금 스레드의 등급 정하기. (libSystem 의 pthread/qos.h)
 	fn pthread_set_qos_class_self_np(quality_class: u32, relative_priority: i32) -> i32;
+}
+
+//==============================================================================
+/// 지금 스레드를 그리는 스레드와 같은 등급으로 올리기. (그리는 스레드가 기다리는 일을 맡은 스레드, 창이 없는 표적에서는 부르지 않는다)
+//==============================================================================
+pub(crate) fn raise_frame_thread() {
+	// SAFETY: 지금 스레드의 등급만 바꾸는 부름이다.
+	unsafe {
+		pthread_set_qos_class_self_np(FRAME_QUALITY_CLASS, 0);
+	}
 }
 
 /// 지은 셰이더의 한 단계.

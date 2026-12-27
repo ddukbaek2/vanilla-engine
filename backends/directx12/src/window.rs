@@ -17,8 +17,8 @@
 //! - 대기 객체는 부를 때마다 칸을 하나씩 준다. 첫 프레임을 넘기기 앞에도 한 번 받아 두어야 깊이가 하나 더 늘지 않는다.
 //! - 수직 동기를 끄면 대기 객체를 쓰지 않고, 받는 기계에서는 찢김을 허용해(ALLOW_TEARING) 바로 넘긴다.
 //! - 보이지 않는 창(숨김, 접음)에는 넘기지 않는다. 그동안은 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
-//! - 다른 창에 가려진 창은 그대로 넘긴다. flip 모델은 가려졌다는 답(DXGI_STATUS_OCCLUDED)을 주지 않는다. 화면이 잠기거나 꺼져 칸이 1 초 안에 돌아오지 않으면, 그 뒤로는 서지 않고 물어보기만 하다가 돌아오면 다시 넘긴다.
-//!   접히는 순간에 넘긴 것의 칸을 돌려주지 않는 드라이버(와인)가 있어, 1 초 더 기다려도 오지 않으면 칸 없이 하나만 넘겨 본다. 칸이 사라진 것이 아니라 늦은 것이었으면 뒤에 하나가 남으므로 그것을 거둬 깊이를 되돌린다.
+//! - 다른 창에 가려진 창은 그대로 넘긴다. flip 모델은 가려졌다는 답(DXGI_STATUS_OCCLUDED)을 주지 않는다. 화면이 잠기거나 꺼져 칸이 0.1 초 안에 돌아오지 않으면, 그 뒤로는 서지 않고 물어보기만 하다가 돌아오면 다시 넘긴다.
+//!   접히는 순간에 넘긴 것의 칸을 돌려주지 않는 드라이버(와인)가 있어, 2 초 더 기다려도 오지 않으면 칸 없이 하나만 넘겨 본다. 칸이 사라진 것이 아니라 늦은 것이었으면 뒤에 하나가 남으므로 그것을 거둬 깊이를 되돌린다.
 //==============================================================================
 use crate::memory::explain;
 use crate::texture::{TargetAttachment, TextureBuilder};
@@ -39,10 +39,10 @@ pub(crate) const WINDOW_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const WINDOW_BUFFER_COUNT: u32 = 3;
 /// 넘기고 아직 화면에 나가지 않은 프레임의 한도.
 const MAXIMUM_FRAME_LATENCY: u32 = 2;
-/// 칸을 기다리는 가장 긴 시간. (밀리초)
-const TURN_WAIT_MILLISECONDS: u32 = 1000;
+/// 칸을 기다리는 가장 긴 시간. (밀리초, 가장 느린 24 Hz 화면의 주사 둘보다 길다. 그보다 늦으면 화면이 잠겼거나 창이 옮겨지는 중이다)
+const TURN_WAIT_MILLISECONDS: u32 = 100;
 /// 칸이 제때 오지 않았을 때, 오지 않아도 한 번 넘겨 볼 때까지. (칸이 사라져도 화면이 영영 멈추지 않게)
-const TURN_RETRY_DURATION: Duration = Duration::from_secs(1);
+const TURN_RETRY_DURATION: Duration = Duration::from_secs(2);
 /// 칸 없이 넘긴 뒤 남는 칸이 있는지 볼 프레임의 수.
 const EXTRA_TURN_CHECK_COUNT: u32 = 8;
 /// 화면의 주사율을 모를 때의 값.

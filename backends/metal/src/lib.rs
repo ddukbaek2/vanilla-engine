@@ -36,6 +36,7 @@
 //! ```text
 //! device.rs       MetalDevice 와 트레이트의 구현, 자원의 표, 프레임 여닫기
 //! window.rs       창에 내기 (CAMetalLayer, 드로어블, 색 공간, 다음 프레임까지 기다리기)
+//! drawabletaker.rs 드로어블을 뒤에서 받는 스레드 (화면이 주지 않을 때 그리는 스레드가 1 초씩 서지 않게)
 //! commands.rs     명령 버퍼 둘(앞 명령, 본 명령)과 차례 번호, 기다리기, GPU 시간 재기
 //! memory.rs       버퍼의 자리 (한 번 쓰고 버리는 고리, 고칠 때마다 새로 받는 자리)
 //! vertexinput.rs  버퍼의 기억
@@ -93,6 +94,7 @@
 mod commands;
 mod copy;
 mod device;
+mod drawabletaker;
 mod format;
 mod memory;
 mod pass;

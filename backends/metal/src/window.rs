@@ -13,13 +13,15 @@
 //!   OpenGL 도 프레임의 끝(flushBuffer)에서 앞의 것이 나갈 때까지 선다. 깊이도 같다: 넘긴 것 하나가 기다리는 동안 다음 것을 그린다. 기다린 뒤에 창의 사건을 받고 다음 프레임을 시작하므로 입력이 기다린 만큼 낡지 않는다. 프레임 머리에서 받으면 받은 입력을 들고 기다리게 된다.
 //! - 주사율을 셈하지 않고 레이어의 displaySyncEnabled 에 맡긴다. 60 Hz 는 주사마다, ProMotion 은 다 그린 때의 가장 가까운 주사에 나간다.
 //! - 보이지 않는 창(가려짐, 최소화, 숨김, 다른 스페이스)은 드로어블을 받지 않는다. 화면에 나가지 않는 창에서는 드로어블이 돌아오지 않을 수 있고, 그러면 nextDrawable 이 1 초까지 선다. 그동안은 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
+//! - 가려지거나 전체 화면으로 넘어가는 그때는 가려졌다는 알림보다 드로어블이 먼저 끊긴다. 그래서 받는 일은 따로 둔 스레드가 하고, 이 스레드는 DRAWABLE_PATIENCE 까지만 선다. 늦으면 넘기지 않고 다음 프레임을 돌며, 온 뒤에 이어서 넘긴다. (drawabletaker.rs)
 //==============================================================================
 use crate::commands::CommandStream;
+use crate::drawabletaker::DrawableTaker;
 use crate::memory::MetalDeviceObject;
 use crate::pipeline::MetalPipeline;
-use crate::program::{BuildSlot, MetalLibrary, MetalShaders};
+use crate::program::{raise_frame_thread, BuildSlot, MetalLibrary, MetalShaders};
 use crate::texture::{MetalTexture, TargetAttachment};
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{NSColorSpace, NSScreen, NSView, NSWindow, NSWindowOcclusionState};
@@ -35,12 +37,27 @@ use vanilla_backendshared::{log_build, BuildResult};
 /// 드로어블.
 type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
 
+/// 스레드 사이로 넘기는 드로어블과 레이어.
+struct Carried<T>(T);
+
+// SAFETY: 애플의 렌더 스레드들이 쓰는 길이다. nextDrawable 은 아무 스레드에서나 부를 수 있고, 받은 드로어블은 한 번에 한 스레드만 쥔다. 받는 스레드가 레이어를 쥐고 있는 동안에는 이 스레드가 레이어를 고치지 않는다. (follow_window)
+unsafe impl<T> Send for Carried<T> {}
+
+impl<T> Carried<T> {
+	//==============================================================================
+	/// 든 것. (닫힘이 칸이 아니라 이것을 통째로 쥐게)
+	//==============================================================================
+	fn get(&self) -> &T {
+		&self.0
+	}
+}
+
 /// 화면 판의 형식.
 const DRAWABLE_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 /// 돌아가는 드로어블의 수. (화면에 나간 것, 넘긴 것, 다음에 그릴 것)
 const DRAWABLE_COUNT: usize = 3;
-/// 보이는 창인데도 드로어블을 1 초 안에 받지 못했을 때 다시 물을 때까지. (화면이 꺼지는 사이처럼 가려졌다는 알림이 아직 오지 않은 때, 프레임마다 1 초씩 서지 않게)
-const DRAWABLE_RETRY_DURATION: Duration = Duration::from_secs(4);
+/// 드로어블을 기다리는 가장 긴 시간. (가장 느린 24 Hz 화면의 주사 둘보다 길다. 그보다 늦으면 화면이 주지 않는 것이다)
+const DRAWABLE_PATIENCE: Duration = Duration::from_millis(100);
 /// 화면의 주사율을 모를 때의 값.
 const FALLBACK_REFRESH_RATE: f64 = 60.0;
 
@@ -83,8 +100,8 @@ pub(crate) struct WindowOutput {
 	color_space: Option<Retained<NSColorSpace>>,
 	/// 다음에 넘길 드로어블. (앞 프레임을 닫으면서 받아 둔다)
 	drawable: Option<MetalDrawable>,
-	/// 드로어블을 다시 물어도 되는 때.
-	retry_instant: Option<Instant>,
+	/// 드로어블을 뒤에서 받는 것.
+	taker: DrawableTaker<Carried<MetalDrawable>>,
 	/// 앞 프레임을 닫은 때.
 	last_frame_instant: Instant,
 	/// 한 번이라도 넘겼는지.
@@ -136,8 +153,10 @@ impl WindowOutput {
 			layer.setContentsScale(scale_factor);
 			root_layer.addSublayer(&layer);
 		});
+		let taker_layer = Carried(layer.clone());
+		let taker = DrawableTaker::new(raise_frame_thread, move || autoreleasepool(|_| taker_layer.get().nextDrawable()).map(Carried));
 		let is_hidden_presented = std::env::var("VANILLA_METAL_PRESENT_HIDDEN").is_ok_and(|value| value == "1");
-		Ok(WindowOutput { view, layer, pipeline, use_vertical_sync, drawable_size: [0, 0], layer_frame, scale_factor, color_space: None, drawable: None, retry_instant: None, last_frame_instant: Instant::now(), has_presented: false, is_hidden_presented, is_presented_kept: false, presented_drawable: None })
+		Ok(WindowOutput { view, layer, pipeline, use_vertical_sync, drawable_size: [0, 0], layer_frame, scale_factor, color_space: None, drawable: None, taker, last_frame_instant: Instant::now(), has_presented: false, is_hidden_presented, is_presented_kept: false, presented_drawable: None })
 	}
 
 	//==============================================================================
@@ -149,11 +168,18 @@ impl WindowOutput {
 
 	//==============================================================================
 	/// 창의 크기, 배율, 색 공간 따라가기. (프레임 머리에서, 달라진 것만 고친다)
+	/// - 드로어블을 받는 중이면 다음 프레임에 고친다. 받는 스레드가 레이어의 자물쇠를 쥐고 있어 같이 서게 된다. 그동안 그린 것은 크기가 맞을 때만 넘어간다.
 	///
 	/// # 인자
 	/// - `screen_size`: 화면의 가로와 세로. (물리 픽셀)
 	//==============================================================================
 	pub(crate) fn follow_window(&mut self, screen_size: [u32; 2]) {
+		if self.taker.is_pending() {
+			self.drawable = self.take_drawable();
+			if self.taker.is_pending() {
+				return;
+			}
+		}
 		if self.drawable_size != screen_size {
 			self.drawable_size = screen_size;
 			self.layer.setDrawableSize(CGSize { width: f64::from(screen_size[0]), height: f64::from(screen_size[1]) });
@@ -189,15 +215,10 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
-	/// 드로어블 받기. (빈 것이 없으면 화면이 하나를 돌려줄 때까지 선다)
+	/// 드로어블 받기. (빈 것이 없으면 화면이 하나를 돌려줄 때까지, 길어야 DRAWABLE_PATIENCE 만큼 선다. 앞의 것이 늦었으면 서지 않는다)
 	//==============================================================================
 	fn take_drawable(&mut self) -> Option<MetalDrawable> {
-		if self.retry_instant.is_some_and(|retry_instant| Instant::now() < retry_instant) {
-			return None;
-		}
-		let drawable = self.layer.nextDrawable();
-		self.retry_instant = drawable.is_none().then(|| Instant::now() + DRAWABLE_RETRY_DURATION);
-		drawable
+		self.taker.take(DRAWABLE_PATIENCE).map(|drawable| drawable.0)
 	}
 
 	//==============================================================================
